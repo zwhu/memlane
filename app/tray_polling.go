@@ -20,23 +20,71 @@ var (
 	foregroundPollInterval atomic.Int64
 )
 
-type trayBackgroundPoller struct {
-	// Guarded by trayPollMu. Each run owns its own stop channel.
-	stop chan struct{}
-}
-
-type foregroundPoller struct {
-	// Guarded by foregroundPollMu. Each run owns its own stop and done channels.
+type tickerPoller struct {
 	stop chan struct{}
 	done chan struct{}
 }
 
-func setTrayBackgroundPollInterval(d time.Duration) {
-	trayPollInterval.Store(int64(d))
+type (
+	trayBackgroundPoller = tickerPoller
+	foregroundPoller     = tickerPoller
+)
+
+func setTrayBackgroundPollInterval(d time.Duration) { trayPollInterval.Store(int64(d)) }
+func setForegroundPollInterval(d time.Duration)     { foregroundPollInterval.Store(int64(d)) }
+
+func startTickerPoller(mu *sync.Mutex, slot **tickerPoller, intervalStore *atomic.Int64, defaultInterval time.Duration, update func(func()), skip func() bool, tick func()) {
+	mu.Lock()
+	defer mu.Unlock()
+	if *slot == nil {
+		*slot = &tickerPoller{}
+	}
+	if (*slot).stop != nil {
+		return
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	(*slot).stop, (*slot).done = stop, done
+	interval := time.Duration(intervalStore.Load())
+	if interval <= 0 {
+		interval = defaultInterval
+	}
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if skip != nil && skip() {
+					continue
+				}
+				update(func() {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					tick()
+				})
+			}
+		}
+	}()
 }
 
-func setForegroundPollInterval(d time.Duration) {
-	foregroundPollInterval.Store(int64(d))
+func stopTickerPoller(mu *sync.Mutex, poll *tickerPoller) {
+	mu.Lock()
+	defer mu.Unlock()
+	if poll != nil && poll.stop != nil {
+		close(poll.stop)
+		poll.stop = nil
+	}
 }
 
 // RefreshForTrayClick reads the tray's status even during a hidden cold start.
@@ -58,51 +106,14 @@ func (a *App) refreshServiceMonitorForTray() {
 
 // StartTrayBackgroundPolling is called on the UI thread after app startup.
 func (a *App) StartTrayBackgroundPolling() {
-	update := a.Update
-	if update == nil {
+	if a.Update == nil {
 		return
 	}
-	trayPollMu.Lock()
-	defer trayPollMu.Unlock()
-	if a.trayPoll == nil {
-		a.trayPoll = &trayBackgroundPoller{}
-	}
-	if a.trayPoll.stop != nil {
-		return
-	}
-	stop := make(chan struct{})
-	a.trayPoll.stop = stop
-	interval := time.Duration(trayPollInterval.Load())
-	if interval <= 0 {
-		interval = defaultTrayBackgroundPollInterval
-	}
-
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				update(func() {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					if a.windowHidden && !a.settingsController.InitialSetup() && !a.Config.GenerationSetupOnly {
-						a.RefreshForTrayClick()
-					}
-				})
-			}
+	startTickerPoller(&trayPollMu, &a.trayPoll, &trayPollInterval, defaultTrayBackgroundPollInterval, a.Update, nil, func() {
+		if a.windowHidden && !a.settingsController.InitialSetup() && !a.Config.GenerationSetupOnly {
+			a.RefreshForTrayClick()
 		}
-	}()
+	})
 	a.StartForegroundPolling()
 }
 
@@ -120,68 +131,20 @@ func (a *App) StopTrayBackgroundPolling() {
 // StartForegroundPolling starts the lightweight foreground status refresh ticker
 // when the desktop window is visible and active.
 func (a *App) StartForegroundPolling() {
-	update := a.Update
-	if update == nil {
+	if a.Update == nil {
 		return
 	}
 	a.foregroundSilent.Store(a.windowHidden || a.windowInactive)
-	foregroundPollMu.Lock()
-	defer foregroundPollMu.Unlock()
-	if a.foregroundPoll == nil {
-		a.foregroundPoll = &foregroundPoller{}
-	}
-	if a.foregroundPoll.stop != nil {
-		return
-	}
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	a.foregroundPoll.stop = stop
-	a.foregroundPoll.done = done
-	interval := time.Duration(foregroundPollInterval.Load())
-	if interval <= 0 {
-		interval = defaultForegroundPollInterval
-	}
-
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				if a.foregroundSilent.Load() {
-					continue
-				}
-				update(func() {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					if !a.windowHidden && !a.windowInactive && !a.settingsController.InitialSetup() && !a.Config.GenerationSetupOnly {
-						a.RefreshVisibleStatus(time.Now())
-					}
-				})
-			}
+	startTickerPoller(&foregroundPollMu, &a.foregroundPoll, &foregroundPollInterval, defaultForegroundPollInterval, a.Update, a.foregroundSilent.Load, func() {
+		if !a.windowHidden && !a.windowInactive && !a.settingsController.InitialSetup() && !a.Config.GenerationSetupOnly {
+			a.RefreshVisibleStatus(time.Now())
 		}
-	}()
+	})
 	a.startEventStream()
 }
 
 // StopForegroundPolling stops the foreground refresh ticker without blocking on UI updates.
 func (a *App) StopForegroundPolling() {
 	a.stopEventStream()
-	foregroundPollMu.Lock()
-	defer foregroundPollMu.Unlock()
-	if poll := a.foregroundPoll; poll != nil && poll.stop != nil {
-		close(poll.stop)
-		poll.stop = nil
-	}
+	stopTickerPoller(&foregroundPollMu, a.foregroundPoll)
 }

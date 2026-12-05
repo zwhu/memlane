@@ -155,22 +155,18 @@ func (a *ControllerOf[T]) RenderFailureDialog(c *ui.Context) {
 					return
 				}
 				ui.Column(c.Key("overview-failure-tech-body")).FillWidth().Padding(sp3).Gap(sp2).Background(tok.Fill1).Radius(radius).Children(func() {
-					metaLines := []string{}
-					if detail.EventKey != "" {
-						metaLines = append(metaLines, "事件 ID："+detail.EventKey)
+					addLine := func(lines []string, prefix, val string) []string {
+						if val != "" {
+							return append(lines, prefix+val)
+						}
+						return lines
 					}
-					if detail.ServiceEndpoint != "" {
-						metaLines = append(metaLines, "官方服务："+detail.ServiceEndpoint)
-					}
-					if detail.ServiceCommit != "" {
-						metaLines = append(metaLines, "记忆引擎版本："+detail.ServiceCommit)
-					}
-					if detail.EventUTC != "" {
-						metaLines = append(metaLines, "事件时间（UTC）："+detail.EventUTC)
-					}
-					if detail.LogDir != "" {
-						metaLines = append(metaLines, "本机日志目录："+detail.LogDir)
-					}
+					var metaLines []string
+					metaLines = addLine(metaLines, "事件 ID：", detail.EventKey)
+					metaLines = addLine(metaLines, "官方服务：", detail.ServiceEndpoint)
+					metaLines = addLine(metaLines, "记忆引擎版本：", detail.ServiceCommit)
+					metaLines = addLine(metaLines, "事件时间（UTC）：", detail.EventUTC)
+					metaLines = addLine(metaLines, "本机日志目录：", detail.LogDir)
 					if len(metaLines) > 0 {
 						ui.Text(c, strings.Join(metaLines, "\n")).Font(kitui.FontMono).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text2).LineHeight(1.55)
 					}
@@ -178,47 +174,26 @@ func (a *ControllerOf[T]) RenderFailureDialog(c *ui.Context) {
 						ui.Text(c, "官方未返回失败详情。").Font(kitui.FontUI).FontSize(fsCaption).TextColor(tok.Text3).LineHeight(1.5)
 					}
 					for _, rec := range detail.TechRecords {
-						lines := []string{}
 						stage := rec.StageLabel
 						if rec.StageRaw != "" && rec.StageRaw != rec.StageLabel {
 							stage = fmt.Sprintf("%s (%s)", rec.StageLabel, rec.StageRaw)
 						}
-						lines = append(lines, "阶段："+stage)
-						if rec.ErrorClass != "" {
-							lines = append(lines, "错误类型："+rec.ErrorClass)
-						}
+						lines := []string{"阶段：" + stage}
+						lines = addLine(lines, "错误类型：", rec.ErrorClass)
 						if rec.IsParentWrapper {
 							lines = append(lines, "说明：外层任务（由子阶段错误触发，未附额外错误类型）")
 						} else {
 							lines = append(lines, "说明："+rec.ReasonLabel)
 						}
-						if rec.ID != "" {
-							lines = append(lines, "记录 ID："+rec.ID)
-						}
-						if rec.Run != "" {
-							lines = append(lines, "运行 ID："+rec.Run)
-						}
-						if rec.Parent != "" {
-							lines = append(lines, "父操作 ID："+rec.Parent)
-						}
-						if rec.Dataset != "" {
-							lines = append(lines, "数据组："+rec.Dataset)
-						}
-						if rec.Origin != "" {
-							lines = append(lines, "来源："+rec.Origin)
-						}
-						if rec.CreatedUTC != "" {
-							lines = append(lines, "记录时间（UTC）："+rec.CreatedUTC)
-						}
-						if rec.StartedUTC != "" {
-							lines = append(lines, "开始（UTC）："+rec.StartedUTC)
-						}
-						if rec.EndedUTC != "" {
-							lines = append(lines, "结束（UTC）："+rec.EndedUTC)
-						}
-						if rec.LogCandidate != "" {
-							lines = append(lines, "日志候选（尚未按任务 ID 精确确认）：\n"+rec.LogCandidate)
-						}
+						lines = addLine(lines, "记录 ID：", rec.ID)
+						lines = addLine(lines, "运行 ID：", rec.Run)
+						lines = addLine(lines, "父操作 ID：", rec.Parent)
+						lines = addLine(lines, "数据组：", rec.Dataset)
+						lines = addLine(lines, "来源：", rec.Origin)
+						lines = addLine(lines, "记录时间（UTC）：", rec.CreatedUTC)
+						lines = addLine(lines, "开始（UTC）：", rec.StartedUTC)
+						lines = addLine(lines, "结束（UTC）：", rec.EndedUTC)
+						lines = addLine(lines, "日志候选（尚未按任务 ID 精确确认）：\n", rec.LogCandidate)
 						ui.Column(c).FillWidth().Padding(sp2, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
 							ui.Text(c, strings.Join(lines, "\n")).Font(kitui.FontMono).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text2).LineHeight(1.55)
 						})

@@ -220,56 +220,28 @@ func commonListPreview(i Item) string {
 }
 
 func (a *App) commonKnowledgeList(c *ui.Context, s *pane) {
-	if !s.Loaded && s.Loading && len(s.Items) == 0 {
-		ui.Column(c).Grow(1).MinHeight(0).Padding(sp2, sp4).Gap(sp3).Label("正在读取通用记忆…").Children(func() {
-			for range 5 {
-				ui.Column(c).FillWidth().Padding(12, sp2).Gap(8).Children(func() {
-					ui.Box(c).FillWidth().Height(11).Radius(radiusSmall).Background(tok.Fill2)
-					ui.Box(c).Width(240).Height(11).Radius(radiusSmall).Background(tok.Fill2)
-					ui.Box(c).Width(140).Height(9).Radius(3).Background(tok.Fill1)
-				})
+	label, hint := "还没有通用记忆", "可新增个人偏好或可复用的经验。"
+	if a.commonCategoryFilter() != "" || a.commonEdit.Category != "" {
+		label, hint = "当前分类没有通用记忆", ""
+	}
+	a.renderReadingList(c, s, readingListSpec{
+		ListKey:      "common-list-" + a.routeKey(),
+		ListLabel:    "通用记忆列表",
+		LoadingLabel: "正在读取通用记忆…",
+		EmptyKey:     "common-list-empty",
+		EmptyTitle:   label,
+		EmptyHint:    hint,
+		RowLabel: func(n int) string {
+			if title := strings.TrimSpace(s.Items[n].Title); title != "" {
+				return title
 			}
-		})
-		return
-	}
-	if s.Loaded && s.Error == "" && len(s.Items) == 0 {
-		label, hint := "还没有通用记忆", "可新增个人偏好或可复用的经验。"
-		if a.commonCategoryFilter() != "" || a.commonEdit.Category != "" {
-			label, hint = "当前分类没有通用记忆", ""
-		}
-		v4EmptyState(c, "common-list-empty", label, hint)
-		return
-	}
-	s.ListSelection = -1
-	for n, item := range s.Items {
-		if s.Selected != nil && s.Selected.Key() == item.Key() {
-			s.ListSelection = n
-			break
-		}
-	}
-	s.WidgetList.Key = func(n int) any { return s.Items[n].Key() }
-	s.WidgetList.KeepOffset = true
-	s.WidgetList.Label = func(n int) string {
-		if title := strings.TrimSpace(s.Items[n].Title); title != "" {
-			return title
-		}
-		return commonListPreview(s.Items[n])
-	}
-	s.WidgetList.Selected = &s.ListSelection
-	if s.Selected != nil && s.RevealItem == s.Selected.Key() && s.ListSelection >= 0 {
-		s.WidgetList.ScrollTo(s.ListSelection, ui.Center)
-		s.RevealItem = ""
-	}
-	ui.Themed(c, listTheme).Grow(1).MinHeight(0).FillWidth().Background(ui.Transparent).Children(func() {
-		ui.List(c.Key("common-list-"+a.routeKey()), &s.WidgetList, len(s.Items), func(n int) {
-			a.commonListItem(c, s, s.Items[n], n, n == s.ListSelection)
-		}).Label("通用记忆列表").Grow(1).MinHeight(0).TrackScroll(&s.ListScroll).Padding(sp1, sp2, sp3, sp2).Gap(4).OnChange(func() {
-			if s.ListSelection < 0 || s.ListSelection >= len(s.Items) {
-				return
-			}
+			return commonListPreview(s.Items[n])
+		},
+		RenderRow: func(n int) { a.commonListItem(c, s, s.Items[n], n, n == s.ListSelection) },
+		OnSelect: func(n int) {
 			a.commonEdit.Open, a.projectUI.InfoOpen = false, false
-			a.selectItem(s, s.Items[s.ListSelection])
-		})
+			a.selectItem(s, s.Items[n])
+		},
 	})
 }
 
@@ -432,13 +404,9 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 				}
 			})
 		})
-		appFooter(c, "通用记忆阅读栏").Padding(0, sp6).Gap(sp2).Children(func() {
-			homeText(c, "跨项目参考 · 项目明确约定优先", homeMeta)
-			ui.Spacer(c)
-			if time.Now().Before(a.projectUI.CopyUntil) {
-				homeText(c, a.projectUI.Copied+"已复制", homeMeta)
-			}
-			v4OutlineButton(c, "复制正文", v4IconCopy, func() { c.WriteClipboard(itemPresentation(i).VisibleBody); a.copyFeedback("正文") }).Disabled(!i.BodyLoaded)
+		a.renderDetailCopyFooter(c, "通用记忆阅读栏", "跨项目参考 · 项目明确约定优先", i.BodyLoaded, false, func() {
+			c.WriteClipboard(itemPresentation(i).VisibleBody)
+			a.copyFeedback("正文")
 		})
 	})
 }

@@ -148,37 +148,19 @@ func DropdownButton(c *mygoui.Context, tok *Tokens, key, label, prefix, value st
 
 // OutlineButton renders the standard V4 secondary action button (height 28, Radius 6).
 func OutlineButton(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG, fn func()) mygoui.Element {
-	b := mygoui.ButtonBase(c).Role(mygoui.RoleButton).Label(label).
-		Cursor(mygoui.CursorPointer).Height(28).Padding(0, Sp3).Gap(Sp2).
-		Radius(Radius).Border(1, tok.BorderStrong).AlignItems(mygoui.Center).Shrink(0)
-	b.Background(HoverColor(b, "btn-bg", mygoui.Transparent, tok.Hover))
-	ButtonPress(b, 0.96)
-	b.Children(func() {
-		if icon != nil {
-			mygoui.Icon(c, icon).FontSize(14).TextColor(tok.Text2).Shrink(0)
-		}
-		mygoui.Text(c, label).Font(FontUI).FontSize(FSFootnote).FontWeight(400).TextColor(tok.Text1).SingleLine()
+	return actionButton(c, label, icon, fn, actionButtonStyle{
+		bgKey: "btn-bg", height: 28, padX: Sp3, gap: Sp2, fontSize: FSFootnote, weight: 400, iconSize: 14,
+		bgNormal: mygoui.Transparent, bgHover: tok.Hover, border: tok.BorderStrong, hasBorder: true,
+		textColor: tok.Text1, iconColor: tok.Text2,
 	})
-	if fn != nil {
-		b.OnClick(fn)
-	}
-	return b
 }
 
 // PrimaryButton renders the V4 accent primary button (height 28, Radius 6).
 func PrimaryButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygoui.Element {
-	b := mygoui.ButtonBase(c).Role(mygoui.RoleButton).Label(label).
-		Cursor(mygoui.CursorPointer).Height(28).Padding(0, Sp3).Gap(Sp2).
-		Radius(Radius).BorderWidth(0).AlignItems(mygoui.Center).Shrink(0)
-	b.Background(HoverColor(b, "pbtn-bg", tok.Accent, tok.AccentHover))
-	ButtonPress(b, 0.96)
-	b.Children(func() {
-		mygoui.Text(c, label).Font(FontUI).FontSize(FSFootnote).FontWeight(500).TextColor(tok.OnAccent).SingleLine()
+	return actionButton(c, label, nil, fn, actionButtonStyle{
+		bgKey: "pbtn-bg", height: 28, padX: Sp3, gap: Sp2, fontSize: FSFootnote, weight: 500,
+		bgNormal: tok.Accent, bgHover: tok.AccentHover, textColor: tok.OnAccent,
 	})
-	if fn != nil {
-		b.OnClick(fn)
-	}
-	return b
 }
 
 // UnderlineTabs renders underline tabs with a paint-only AnimatePose 2px accent bar.

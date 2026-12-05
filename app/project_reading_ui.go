@@ -258,10 +258,7 @@ func (a *App) projectReading(c *ui.Context) {
 	}
 	readingSplit(c, "project-reading-split", &a.layout.ProjectListWidth, func() {
 		ui.Column(c.Key("raw-list-pane")).Fill().Background(tok.Bg).Children(func() {
-			ui.Row(c.Key("project-view-navigation")).Label("项目列表头部").Height(listHeaderH).Shrink(0).Padding(0, sp4).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Children(func() {
-				a.projectTabs(c)
-				ui.Spacer(c)
-			})
+			a.projectNavigation(c)
 			bodyKey := fmt.Sprintf("raw-list-body-%d", a.motionRuns.rawPage)
 			body := ui.Column(c.Key(bodyKey)).Grow(1).MinHeight(0).FillWidth()
 			a.v4PageEnter(c, body, "raw-list-body", a.motionRuns.rawPage)
@@ -299,21 +296,7 @@ func (a *App) projectReading(c *ui.Context) {
 				a.itemList(c, s, false)
 			})
 			totalRaw := max(len(s.RawCatalog), len(s.Items))
-			appFooter(c, "原始记录加载状态").Padding(0, sp4).Children(func() {
-				if s.Loaded || len(s.Items) > 0 {
-					homeText(c, fmt.Sprintf("已载入 %d 项", len(s.Items)), homeMeta)
-				}
-				ui.Spacer(c)
-				switch {
-				case !s.Loaded || s.Error != "":
-				case s.RawV2Mode && s.More:
-					homeText(c, "向下滚动加载更多", homeMeta)
-				case s.More:
-					homeText(c, fmt.Sprintf("共 %d 条 · 向下滚动加载", totalRaw), homeMeta)
-				case totalRaw > 0:
-					homeText(c, fmt.Sprintf("共 %d 条", totalRaw), homeMeta)
-				}
-			})
+			renderReadingCountFooter(c, "原始记录加载状态", len(s.Items), totalRaw, s.Loaded, s.More, s.Error != "", s.RawV2Mode)
 		})
 	}, func() { a.projectDetail(c, s) })
 }

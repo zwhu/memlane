@@ -34,9 +34,8 @@ func (a *App) recheckExternalStoreConnection() {
 	if !a.isExternalManagedStore() {
 		return
 	}
-	a.externalStorePollPaused = false
+	a.externalStorePollPaused, a.externalStoreNotice = false, ""
 	a.settingsController.EnableServicePolling(true)
-	a.externalStoreNotice = ""
 	a.health()
 	a.RefreshProjectDirectory()
 	switch a.page {
@@ -55,35 +54,27 @@ func (a *App) openServiceSettings() {
 }
 
 func externalStoreCommands(config Config) (start, recover string) {
-	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
-	target := " --config " + quote(config.ConfigFile)
+	target := " --config '" + strings.ReplaceAll(config.ConfigFile, "'", "'\"'\"'") + "'"
 	return "sh scripts/go.sh run ./cmd/memlane dev start --no-ui" + target,
 		"sh scripts/go.sh run ./cmd/memlane dev recover" + target
 }
 
-type bannerSurface struct {
-	bg     ui.Color
-	border ui.Color
-	accent ui.Color
-}
+type bannerSurface struct{ bg, border, accent ui.Color }
 
 func dualStateBannerSurface(dotState string) bannerSurface {
+	tint := func(col ui.Color, darkBg, lightBg, darkBd, lightBd float32) bannerSurface {
+		if tok.Dark {
+			return bannerSurface{bg: col.Alpha(darkBg), border: col.Alpha(darkBd), accent: col}
+		}
+		return bannerSurface{bg: col.Alpha(lightBg), border: col.Alpha(lightBd), accent: col}
+	}
 	switch dotState {
 	case "run":
-		if tok.Dark {
-			return bannerSurface{bg: tok.Accent.Alpha(0.11), border: tok.Accent.Alpha(0.26), accent: tok.Accent}
-		}
-		return bannerSurface{bg: tok.Accent.Alpha(0.06), border: tok.Accent.Alpha(0.20), accent: tok.Accent}
+		return tint(tok.Accent, 0.11, 0.06, 0.26, 0.20)
 	case "warn":
-		if tok.Dark {
-			return bannerSurface{bg: tok.Warning.Alpha(0.10), border: tok.Warning.Alpha(0.26), accent: tok.Warning}
-		}
-		return bannerSurface{bg: tok.Warning.Alpha(0.07), border: tok.Warning.Alpha(0.22), accent: tok.Warning}
+		return tint(tok.Warning, 0.10, 0.07, 0.26, 0.22)
 	default:
-		if tok.Dark {
-			return bannerSurface{bg: tok.Danger.Alpha(0.10), border: tok.Danger.Alpha(0.26), accent: tok.Danger}
-		}
-		return bannerSurface{bg: tok.Danger.Alpha(0.06), border: tok.Danger.Alpha(0.20), accent: tok.Danger}
+		return tint(tok.Danger, 0.10, 0.06, 0.26, 0.20)
 	}
 }
 
@@ -127,6 +118,24 @@ func (a *App) externalStoreStoppedBanner(c *ui.Context) {
 	})
 }
 
+func renderDualStateBanner(c *ui.Context, key, dotState, headline, subline string, actions func()) {
+	surface := dualStateBannerSurface(dotState)
+	ui.Row(c.Key(key)).FillWidth().Shrink(0).
+		Padding(sp3, sp4, sp3, sp6).Gap(sp4).AlignItems(ui.Center).
+		Background(surface.bg).BorderWidth(0, 0, 1, 0).BorderColor(surface.border).Children(func() {
+		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Gap(sp2).Children(func() {
+			ui.Box(c).Padding(6, 0, 0, 0).Shrink(0).Children(func() { v4StatusDot(c, dotState) })
+			ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
+				ui.Text(c, headline).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1).LineHeight(1.4)
+				if subline != "" {
+					ui.Text(c, subline).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text2).LineHeight(1.45)
+				}
+			})
+		})
+		ui.Row(c).AlignItems(ui.Center).Gap(sp2).Shrink(0).Children(actions)
+	})
+}
+
 func (a *App) serviceDualStateBanner(c *ui.Context) {
 	if a.isExternalManagedStoreStopped() {
 		return
@@ -136,39 +145,22 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 		return
 	}
 	if summary.EngineStarting {
-		surface := dualStateBannerSurface("run")
-		ui.Row(c.Key("service-engine-starting")).FillWidth().Shrink(0).
-			Padding(sp3, sp4, sp3, sp6).Gap(sp4).AlignItems(ui.Center).
-			Background(surface.bg).BorderWidth(0, 0, 1, 0).BorderColor(surface.border).Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Gap(sp2).Children(func() {
-				ui.Box(c).Padding(6, 0, 0, 0).Shrink(0).Children(func() { v4StatusDot(c, "run") })
-				ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
-					ui.Text(c, "记忆引擎正在启动，已可正常浏览历史记忆并继续采集对话。").
-						Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1).LineHeight(1.4)
-					if counts := summary.QueueCountsText(); counts != "" {
-						ui.Text(c, "采集与提炼队列中，"+counts+"。").
-							Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text2).LineHeight(1.45)
-					}
-				})
-			})
-			ui.Row(c).AlignItems(ui.Center).Gap(sp2).Shrink(0).Children(func() {
+		subline := ""
+		if counts := summary.QueueCountsText(); counts != "" {
+			subline = "采集与提炼队列中，" + counts + "。"
+		}
+		renderDualStateBanner(c, "service-engine-starting", "run",
+			"记忆引擎正在启动，已可正常浏览历史记忆并继续采集对话。", subline, func() {
 				v4SmallButton(c, "查看服务详情", nil, a.openServiceSettings)
 			})
-		})
 		return
 	}
-	if a.page == "设置" && a.settingsController.ShowsHandoffPauseInline(summary) {
+	if (a.page == "设置" && a.settingsController.ShowsHandoffPauseInline(summary)) || (!summary.ExtractionPaused && !summary.EngineFault) {
 		return
 	}
-	if !summary.ExtractionPaused && !summary.EngineFault {
-		return
-	}
-	headline := "记忆引擎连接异常，历史浏览与对话采集仍可继续。"
-	dotState := "fail"
-	key := "service-engine-fault"
+	key, dotState, headline := "service-engine-fault", "fail", "记忆引擎连接异常，历史浏览与对话采集仍可继续。"
 	if summary.ExtractionPaused {
-		key = "service-extraction-paused"
-		headline = "继续接收新消息，暂缓启动新提炼任务。"
+		key, headline = "service-extraction-paused", "继续接收新消息，暂缓启动新提炼任务。"
 		if counts := summary.QueueCountsText(); counts != "" {
 			headline += "采集与提炼队列中，" + counts + "。"
 		}
@@ -176,22 +168,12 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 			dotState = "warn"
 		}
 	}
-	surface := dualStateBannerSurface(dotState)
-	ui.Row(c.Key(key)).FillWidth().Shrink(0).
-		Padding(sp3, sp4, sp3, sp6).Gap(sp4).AlignItems(ui.Center).
-		Background(surface.bg).BorderWidth(0, 0, 1, 0).BorderColor(surface.border).Children(func() {
-		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Gap(sp2).Children(func() {
-			ui.Box(c).Padding(6, 0, 0, 0).Shrink(0).Children(func() { v4StatusDot(c, dotState) })
-			ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
-				ui.Text(c, headline).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1).LineHeight(1.4)
-				if summary.Reason != "" {
-					ui.Text(c, "原因："+summary.Reason).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text2).LineHeight(1.45)
-				}
-			})
-		})
-		ui.Row(c).AlignItems(ui.Center).Gap(sp2).Shrink(0).Children(func() {
-			v4SmallButton(c, "查看服务与日志", nil, a.openServiceSettings)
-			v4SmallButton(c, "重新检查", v4IconRefresh, a.health).Disabled(a.monitor.Polling)
-		})
+	subline := ""
+	if summary.Reason != "" {
+		subline = "原因：" + summary.Reason
+	}
+	renderDualStateBanner(c, key, dotState, headline, subline, func() {
+		v4SmallButton(c, "查看服务与日志", nil, a.openServiceSettings)
+		v4SmallButton(c, "重新检查", v4IconRefresh, a.health).Disabled(a.monitor.Polling)
 	})
 }

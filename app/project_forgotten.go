@@ -266,10 +266,7 @@ func (a *App) restoreForgottenMemory(s *pane, target Item) {
 				return
 			}
 			if err != nil {
-				msg := settings.ControlUserError(err)
-				if msg == "" {
-					msg = err.Error()
-				}
+				msg := formatControlError(err)
 				if readingUnavailable(err) {
 					a.InvalidateReading(dataset)
 				}
@@ -323,62 +320,34 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 	}
 	readingSplit(c, "project-reading-split", &a.layout.ProjectListWidth, func() {
 		ui.Column(c.Key("forgotten-list-pane")).Fill().Background(tok.Bg).Children(func() {
-			ui.Row(c.Key("project-view-navigation")).Label("项目列表头部").Height(listHeaderH).Shrink(0).Padding(0, sp4).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Children(func() {
-				a.projectTabs(c)
-				ui.Spacer(c)
-			})
+			a.projectNavigation(c)
 			ui.Column(c.Key("forgotten-list-body")).Grow(1).MinHeight(0).FillWidth().Children(func() {
 				ui.Row(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).AlignItems(ui.Center).Shrink(0).Children(func() {
 					homeText(c, "已被新结论替代的旧记忆", homeMeta).SingleLine().MinWidth(0)
 					ui.Spacer(c)
 					refreshAction(c, "刷新遗忘盒子", func() { a.loadForgottenMemories(s, false) })
 				})
-				if s.Error != "" {
-					ui.Row(c).FillWidth().Padding(sp1, sp4).Gap(sp2).AlignItems(ui.Center).Shrink(0).Children(func() {
-						homeText(c, "读取未完成 · "+s.Error, homeMeta).MaxLines(2)
-						projectLink(c, "重试读取", func() { a.loadForgottenMemories(s, false) })
-					})
-				}
+				renderReadingErrorRow(c, s.Error, "重试读取", func() { a.loadForgottenMemories(s, false) })
 				ui.Column(c.Key("forgotten-list-viewport")).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() { a.forgottenList(c, s) })
 			})
-			appFooter(c, "遗忘盒子加载状态").Padding(0, sp4).Children(func() {
-				if s.Loaded && len(s.Items) > 0 {
-					homeText(c, fmt.Sprintf("已载入 %d 项", len(s.Items)), homeMeta)
-				}
-				ui.Spacer(c)
-				switch {
-				case !s.Loaded || s.Error != "":
-				case s.More:
-					homeText(c, "向下滚动加载更多", homeMeta)
-				case len(s.Items) > 0:
-					homeText(c, fmt.Sprintf("共 %d 条", len(s.Items)), homeMeta)
-				}
-			})
+			renderReadingCountFooter(c, "遗忘盒子加载状态", len(s.Items), len(s.Items), s.Loaded, s.More, s.Error != "", true)
 		})
 	}, func() { a.forgottenDetail(c, s) })
 }
 
 func (a *App) forgottenList(c *ui.Context, s *pane) {
-	if !s.Loaded && s.Loading && len(s.Items) == 0 {
-		ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Gap(sp1).Label("正在读取遗忘盒子…").Children(func() { v4SkeletonGroup(c, 4, 2, false, false) })
-		return
-	}
-	if s.Loaded && s.Error == "" && len(s.Items) == 0 {
-		v4EmptyState(c, "forgotten-empty", "暂无已遗忘记忆", "")
-		return
-	}
-	s.ListSelection = -1
-	for n, item := range s.Items {
-		if s.Selected != nil && s.Selected.Key() == item.Key() {
-			s.ListSelection = n
-			break
-		}
-	}
-	s.WidgetList.Key = func(n int) any { return s.Items[n].Key() }
-	s.WidgetList.KeepOffset, s.WidgetList.Selected = true, &s.ListSelection
-	s.WidgetList.Label = func(n int) string { return s.Items[n].Title }
-	ui.Themed(c.Key("forgotten-list-content"), listTheme).Grow(1).MinHeight(0).FillWidth().Background(ui.Transparent).Children(func() {
-		ui.List(c.Key("forgotten-list-"+a.routeKey()), &s.WidgetList, len(s.Items), func(n int) {
+	a.renderReadingList(c, s, readingListSpec{
+		ListKey:    "forgotten-list-" + a.routeKey(),
+		ThemeKey:   "forgotten-list-content",
+		ListLabel:  "遗忘盒子列表",
+		EmptyKey:   "forgotten-empty",
+		EmptyTitle: "暂无已遗忘记忆",
+		Gap:        sp1,
+		RenderSkeleton: func() {
+			ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Gap(sp1).Label("正在读取遗忘盒子…").Children(func() { v4SkeletonGroup(c, 4, 2, false, false) })
+		},
+		RowLabel: func(n int) string { return s.Items[n].Title },
+		RenderRow: func(n int) {
 			i := s.Items[n]
 			ui.Column(c.Key("fitem-"+i.Key())).FillWidth().MinWidth(0).Padding(sp3).Gap(sp2).Children(func() {
 				v4InlineMarkdown(c, i.Title, fsFootnote, 500, 1.5, tok.Text1).MaxLines(2)
@@ -389,12 +358,11 @@ func (a *App) forgottenList(c *ui.Context, s *pane) {
 					}
 				})
 			})
-		}).Label("遗忘盒子列表").Grow(1).MinHeight(0).TrackScroll(&s.ListScroll).Padding(sp1, sp2, sp3, sp2).Gap(sp1).OnChange(func() {
-			if s.ListSelection >= 0 && s.ListSelection < len(s.Items) {
-				a.projectUI.InfoOpen = false
-				a.selectForgottenMemory(s, s.Items[s.ListSelection])
-			}
-		})
+		},
+		OnSelect: func(n int) {
+			a.projectUI.InfoOpen = false
+			a.selectForgottenMemory(s, s.Items[n])
+		},
 	})
 }
 
@@ -442,9 +410,7 @@ func (a *App) forgottenDetail(c *ui.Context, s *pane) {
 		})
 		ui.Column(c.Key("forgotten-detail-body")).Grow(1).MinHeight(0).FillWidth().Children(func() {
 			if s.Reading && !i.BodyLoaded {
-				ui.Column(c).Grow(1).FillWidth().Padding(sp3, sp10, sp8, sp10).Children(func() {
-					ui.Column(c).FillWidth().MaxWidth(readerMaxW).Children(func() { v4SkeletonGroup(c, 3, 2, false, false) })
-				})
+				renderDetailSkeleton(c)
 				return
 			}
 			ui.Scroll(c.Key("forgotten-detail-scroll-"+key)).Grow(1).MinHeight(0).FillWidth().TrackScroll(scroll).Padding(sp3, sp10, sp8, sp10).Children(func() {
@@ -460,19 +426,10 @@ func (a *App) forgottenDetail(c *ui.Context, s *pane) {
 			})
 		})
 		_, canCopy := reading.CopyBody(i.Body, i.BodyLoaded && strings.TrimSpace(i.Body) != "", false)
-		appFooter(c, "遗忘盒子阅读栏").Padding(0, sp6).Gap(sp2).Children(func() {
-			homeText(c, "只读 · 已停止参与自动召回", homeMeta)
-			ui.Spacer(c)
-			if time.Now().Before(a.projectUI.CopyUntil) {
-				homeText(c, a.projectUI.Copied+"已复制", homeMeta)
-			}
-			if canCopy {
-				v4OutlineButton(c, "复制正文", v4IconCopy, func() {
-					if s.Selected != nil && s.Selected.Key() == i.Key() {
-						c.WriteClipboard(s.Selected.Body)
-						a.copyFeedback("正文")
-					}
-				})
+		a.renderDetailCopyFooter(c, "遗忘盒子阅读栏", "只读 · 已停止参与自动召回", canCopy, true, func() {
+			if s.Selected != nil && s.Selected.Key() == i.Key() {
+				c.WriteClipboard(s.Selected.Body)
+				a.copyFeedback("正文")
 			}
 		})
 		a.forgottenRestoreDialog(c, s, *i)

@@ -76,6 +76,10 @@ func (g *Controller) RenderView(c *ui.Context) {
 				kitui.SmallButton(c, tok, "重试", kitui.IconRefresh, g.Load).Disabled(g.Loading)
 			})
 		}
+		centeredState := func(key string, body func()) {
+			ui.Column(c.Key(key)).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).
+				Padding(kitui.Sp8).Gap(kitui.Sp3).AlignItems(ui.Center).Justify(ui.Center).Children(body)
+		}
 		switch {
 		case hasFrame && !emptyFrame:
 			ui.Column(c.Key("graph-canvas-wrap")).Grow(1).MinHeight(0).FillWidth().
@@ -86,16 +90,14 @@ func (g *Controller) RenderView(c *ui.Context) {
 				})
 			})
 		case g.Loading:
-			ui.Column(c.Key("graph-loading-state")).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).
-				Padding(kitui.Sp8).Gap(kitui.Sp3).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			centeredState("graph-loading-state", func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 					kitui.Spinner(c, tok)
 					ui.Text(c, "正在加载图谱…").Font(kitui.FontUI).FontSize(kitui.FSBody).FontWeight(500).TextColor(tok.Text2).SingleLine()
 				})
 			})
 		case g.Error != "":
-			ui.Column(c.Key("graph-error-state")).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).
-				Padding(kitui.Sp8).Gap(kitui.Sp3).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			centeredState("graph-error-state", func() {
 				ui.Column(c).MaxWidth(440).FillWidth().Padding(kitui.Sp5).Gap(kitui.Sp3).Radius(kitui.RadiusCard).
 					Background(tok.Fill1).Border(1, tok.Border).AlignItems(ui.Center).Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
@@ -108,11 +110,9 @@ func (g *Controller) RenderView(c *ui.Context) {
 				})
 			})
 		default:
-			emptyTitle, emptyDesc := "当前项目还没有可展示的图谱", "新对话完成记忆提炼后，实体与关系会自动呈现在这里。"
-			ui.Column(c.Key("graph-empty-state")).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).
-				Padding(kitui.Sp8).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			centeredState("graph-empty-state", func() {
 				ui.Column(c).MaxWidth(480).FillWidth().MaxHeight(220).AlignItems(ui.Center).Children(func() {
-					kitui.EmptyState(c, tok, "entity-graph-empty", emptyTitle, emptyDesc)
+					kitui.EmptyState(c, tok, "entity-graph-empty", "当前项目还没有可展示的图谱", "新对话完成记忆提炼后，实体与关系会自动呈现在这里。")
 				})
 			})
 		}

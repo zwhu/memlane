@@ -201,48 +201,33 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 	}
 	recall := s.RawRecall
 	showRecall := sessionMatchesRawRecall(recall, &i)
+	splitQA := func(slot, text string) []string {
+		if shouldVirtualizeMarkdown(text) {
+			return a.detailChunks.GetOrSplitMarkdown(i.Dataset, i.ID, slot, text)
+		}
+		return []string{text}
+	}
 	for _, q := range i.Detail.QAs {
 		qBase := uniqueKey("q:" + q.ID)
-		var qChunks []string
-		if shouldVirtualizeMarkdown(q.Question) {
-			qChunks = a.detailChunks.GetOrSplitMarkdown(i.Dataset, i.ID, qBase, q.Question)
-		} else {
-			qChunks = []string{q.Question}
-		}
+		qChunks := splitQA(qBase, q.Question)
 		role := promptRole
 		if label := codexAuxiliaryLabel(q.AuxiliaryKind); label != "" && (i.Session == nil || i.Session.AuxiliaryKind == "") {
 			role = label
 		}
 		for idx, ch := range qChunks {
 			rows = append(rows, detailRow{
-				kind:      detailRowQAPrompt,
-				key:       fmt.Sprintf("%s:%d", qBase, idx),
-				text:      ch,
-				roleLabel: role,
-				first:     idx == 0,
-				last:      idx == len(qChunks)-1,
-				truncated: q.QuestionTruncated,
-				messageID: q.ArchiveID,
-				recalled:  showRecall && qaMatchesRawRecall(recall, q),
+				kind: detailRowQAPrompt, key: fmt.Sprintf("%s:%d", qBase, idx), text: ch, roleLabel: role,
+				first: idx == 0, last: idx == len(qChunks)-1, truncated: q.QuestionTruncated,
+				messageID: q.ArchiveID, recalled: showRecall && qaMatchesRawRecall(recall, q),
 			})
 		}
 		aBase := uniqueKey("a:" + q.ID)
-		var aChunks []string
-		if shouldVirtualizeMarkdown(q.Answer) {
-			aChunks = a.detailChunks.GetOrSplitMarkdown(i.Dataset, i.ID, aBase, q.Answer)
-		} else {
-			aChunks = []string{q.Answer}
-		}
+		aChunks := splitQA(aBase, q.Answer)
 		for idx, ch := range aChunks {
 			rows = append(rows, detailRow{
-				kind:               detailRowQAAnswer,
-				key:                fmt.Sprintf("%s:%d", aBase, idx),
-				text:               ch,
-				first:              idx == 0,
-				last:               idx == len(aChunks)-1,
-				truncated:          q.AnswerTruncated,
-				messageID:          q.ArchiveID,
-				manualExtractState: q.ManualExtractState,
+				kind: detailRowQAAnswer, key: fmt.Sprintf("%s:%d", aBase, idx), text: ch,
+				first: idx == 0, last: idx == len(aChunks)-1, truncated: q.AnswerTruncated,
+				messageID: q.ArchiveID, manualExtractState: q.ManualExtractState,
 			})
 		}
 	}
@@ -278,6 +263,14 @@ func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey stri
 	}, func(row ui.ListRow) {
 		a.renderDetailRow(row.Context, s, i, rows[row.Index], mdOpts)
 	})
+}
+
+func (a *App) renderQATruncatedNotice(c *ui.Context, s *pane, i Item, messageID string) {
+	if i.Session != nil && i.Session.ArchiveBacked {
+		projectLink(c, "读取完整问答", func() { a.readFullSessionMessage(s, i, messageID, "capture_qa") }).Disabled(s.Reading)
+	} else {
+		ui.Text(c, "官方内容已截断").FontSize(fsCaption).TextColor(tok.Text3)
+	}
 }
 
 func traceStatusColor(trace Trace, tokens *kitui.Tokens) ui.Color {
@@ -356,11 +349,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 				}
 				markdown.View(c.Key(r.key), r.text, mdOpts)
 				if r.last && r.truncated {
-					if i.Session != nil && i.Session.ArchiveBacked {
-						projectLink(c, "读取完整问答", func() { a.readFullSessionMessage(s, i, r.messageID, "capture_qa") }).Disabled(s.Reading)
-					} else {
-						ui.Text(c, "官方内容已截断").FontSize(fsCaption).TextColor(tok.Text3)
-					}
+					a.renderQATruncatedNotice(c, s, i, r.messageID)
 				}
 			})
 		})
@@ -375,11 +364,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 			}
 			markdown.View(c.Key(r.key), r.text, mdOpts)
 			if r.last && r.truncated {
-				if i.Session != nil && i.Session.ArchiveBacked {
-					projectLink(c, "读取完整问答", func() { a.readFullSessionMessage(s, i, r.messageID, "capture_qa") }).Disabled(s.Reading)
-				} else {
-					ui.Text(c, "官方内容已截断").FontSize(fsCaption).TextColor(tok.Text3)
-				}
+				a.renderQATruncatedNotice(c, s, i, r.messageID)
 			}
 			if r.last && r.messageID != "" {
 				switch r.manualExtractState {

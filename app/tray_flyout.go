@@ -30,45 +30,47 @@ var trayIconDangerLight []byte
 var trayIconDangerDark []byte
 
 // SetTrayDark records whether the macOS menu bar hosting the tray icon is dark.
-func (a *App) SetTrayDark(dark bool) {
-	a.desktopPrefs.TrayDark = dark
-}
+func (a *App) SetTrayDark(dark bool) { a.desktopPrefs.TrayDark = dark }
 
 func trayDualStateLabelFor(dual settings.DualStateSummary) string {
 	if !dual.GatewayHealthy {
 		return ""
 	}
-	if dual.EngineStarting {
-		if counts := dual.QueueCountsText(); counts != "" {
+	counts := dual.QueueCountsText()
+	switch {
+	case dual.EngineStarting:
+		if counts != "" {
 			return "采集正常，引擎启动中 · " + counts
 		}
 		return "采集正常，引擎启动中"
-	}
-	if dual.ExtractionPaused {
-		if counts := dual.QueueCountsText(); counts != "" {
+	case dual.ExtractionPaused:
+		if counts != "" {
 			return "新提炼暂缓 · " + counts
 		}
 		return "继续接收消息，新提炼暂缓"
-	}
-	if dual.EngineFault {
+	case dual.EngineFault:
 		return "采集正常，引擎异常"
+	default:
+		return ""
 	}
-	return ""
+}
+
+func (a *App) trayHookErrors() int {
+	if a.monitor.Snapshot != nil && a.monitor.Snapshot.Summary != nil {
+		return a.monitor.Snapshot.Summary.HookErrorsCount
+	}
+	return 0
 }
 
 func (a *App) trayStatusLevelFor(dual settings.DualStateSummary) string {
 	summary := a.settingsController.TrayQueueSummary()
-	hookErrors := 0
-	if a.monitor.Snapshot != nil && a.monitor.Snapshot.Summary != nil {
-		hookErrors = a.monitor.Snapshot.Summary.HookErrorsCount
-	}
 	switch {
 	case (a.monitor.ControlChecked && !a.monitor.ControlReachable) || summary.HasErrorAlert:
 		return "danger"
 	case !dual.EngineStarting && (a.monitor.State == "degraded" || a.monitor.State == "exited" ||
 		(a.monitor.EngineStatus != "" && a.monitor.EngineStatus != "已连接" && a.monitor.EngineStatus != "尚未检查" && a.monitor.EngineStatus != "启动中" && a.monitor.EngineStatus != "状态未知")):
 		return "danger"
-	case dual.EngineStarting || dual.ExtractionPaused || dual.EngineFault || a.monitor.State == "warning" || a.monitor.State == "unknown" || a.trayLowDisk() || hookErrors > 0 || len(summary.Alerts) > 0:
+	case dual.EngineStarting || dual.ExtractionPaused || dual.EngineFault || a.monitor.State == "warning" || a.monitor.State == "unknown" || a.trayLowDisk() || a.trayHookErrors() > 0 || len(summary.Alerts) > 0:
 		return "warn"
 	default:
 		return "ok"
@@ -84,47 +86,43 @@ func (a *App) trayStatusLevel() string {
 func (a *App) TrayIconState() (pngBytes []byte, isTemplate bool, tooltip string) {
 	dual := a.settingsController.DualStateSummary()
 	dualLabel := trayDualStateLabelFor(dual)
+	pickIcon := func(dark, light []byte) []byte {
+		if a.desktopPrefs.TrayDark {
+			return dark
+		}
+		return light
+	}
 	switch a.trayStatusLevelFor(dual) {
 	case "danger":
 		tip := "Memlane · 服务或项目存在异常"
 		if dualLabel != "" {
 			tip = "Memlane · " + dualLabel
 		}
-		if a.desktopPrefs.TrayDark {
-			return trayIconDangerDark, false, tip
-		}
-		return trayIconDangerLight, false, tip
+		return pickIcon(trayIconDangerDark, trayIconDangerLight), false, tip
 	case "warn":
 		tip := "Memlane · 有待处理提醒"
 		if dualLabel != "" {
 			tip = "Memlane · " + dualLabel
 		}
-		if a.desktopPrefs.TrayDark {
-			return trayIconWarnDark, false, tip
-		}
-		return trayIconWarnLight, false, tip
+		return pickIcon(trayIconWarnDark, trayIconWarnLight), false, tip
 	default:
 		return trayIconHealthy, true, "Memlane"
 	}
 }
 
 func (a *App) trayOverallServiceStatusFor(dual settings.DualStateSummary) (dotState, label string) {
-	if dual.GatewayHealthy && dual.EngineStarting {
-		return "run", "采集正常，引擎启动中"
-	}
-	if dual.GatewayHealthy && dual.ExtractionPaused {
-		dot := "warn"
-		if a.monitor.State == "exited" || a.monitor.State == "degraded" {
-			dot = "fail"
+	if dual.GatewayHealthy {
+		switch {
+		case dual.EngineStarting:
+			return "run", "采集正常，引擎启动中"
+		case dual.ExtractionPaused:
+			if a.monitor.State == "exited" || a.monitor.State == "degraded" {
+				return "fail", "继续采集，新提炼暂缓"
+			}
+			return "warn", "继续采集，新提炼暂缓"
+		case dual.EngineFault:
+			return "fail", trayDualStateLabelFor(dual)
 		}
-		return dot, "继续采集，新提炼暂缓"
-	}
-	if dual.GatewayHealthy && dual.EngineFault {
-		return "fail", trayDualStateLabelFor(dual)
-	}
-	hookErrors := 0
-	if a.monitor.Snapshot != nil && a.monitor.Snapshot.Summary != nil {
-		hookErrors = a.monitor.Snapshot.Summary.HookErrorsCount
 	}
 	switch {
 	case a.monitor.State == "starting" || a.monitor.EngineStatus == "启动中":
@@ -134,7 +132,7 @@ func (a *App) trayOverallServiceStatusFor(dual settings.DualStateSummary) (dotSt
 	case a.monitor.State == "degraded" || (a.monitor.EngineStatus != "" && a.monitor.EngineStatus != "已连接" && a.monitor.EngineStatus != "尚未检查" && a.monitor.EngineStatus != "状态未知") ||
 		(a.monitor.ControlChecked && !a.monitor.ControlReachable):
 		return "fail", "服务 · 异常"
-	case a.monitor.State == "warning" || a.trayLowDisk() || hookErrors > 0:
+	case a.monitor.State == "warning" || a.trayLowDisk() || a.trayHookErrors() > 0:
 		return "warn", "服务 · 需关注"
 	case a.monitor.State == "unknown" || a.monitor.EngineStatus == "状态未知":
 		return "neutral", "服务 · 状态未知"
@@ -150,29 +148,32 @@ func (a *App) trayOverallServiceStatus() (dotState, label string) {
 }
 
 func (a *App) trayLowDisk() bool {
-	snap := a.monitor.Snapshot
-	return snap != nil && snap.Disk != nil && snap.Disk.Low
+	return a.monitor.Snapshot != nil && a.monitor.Snapshot.Disk != nil && a.monitor.Snapshot.Disk.Low
 }
 
-func (a *App) trayControlStatus() (dotState, metric string, col ui.Color) {
+func (a *App) trayControlStatus() (string, string, ui.Color) {
 	a.syncSettingsTransport()
 	comp := a.settingsController.ServiceControlComponent()
 	return comp.DotState, comp.CompactStatus, comp.StatusColor
 }
 
-func (a *App) trayChannelStatus() (dotState, metric string, col ui.Color) {
+func (a *App) trayChannelStatus() (string, string, ui.Color) {
 	a.syncSettingsTransport()
 	comp := a.settingsController.ServiceChannelComponent()
 	return comp.DotState, comp.CompactStatus, comp.StatusColor
 }
 
-func (a *App) openSettingsFromTray(section string) {
+func (a *App) showWindowFromTray() {
 	if a.HideTrayFlyoutFn != nil {
 		a.HideTrayFlyoutFn()
 	}
 	if a.ShowMainWindowFn != nil {
 		a.ShowMainWindowFn()
 	}
+}
+
+func (a *App) openSettingsFromTray(section string) {
+	a.showWindowFromTray()
 	a.settingsOrigin = nil
 	a.access.OpenProject = ""
 	a.access.SettingsSection = section
@@ -188,8 +189,15 @@ const (
 	trayAlertGap       = 4
 )
 
+func trayWrappedLinesHeight(text string) int {
+	h := 0
+	for _, line := range strings.Split(text, "\n") {
+		h += 16 * max(1, (len([]rune(line))+23)/24)
+	}
+	return h
+}
+
 // TrayFlyoutHeight fits the flyout sections at the menu bar width.
-// The scroll body absorbs any overflow while the header and footer stay pinned.
 func (a *App) TrayFlyoutHeight() int {
 	const header, components, settings, footer, borderAndBuffer = 44, 88, 168, 44, 8
 	summary := a.settingsController.TrayQueueSummary()
@@ -208,20 +216,14 @@ func (a *App) TrayFlyoutHeight() int {
 			height += 4 + 16*((len([]rune(counts))+23)/24)
 		}
 		if !dual.EngineStarting && dual.Reason != "" {
-			for _, line := range strings.Split(dual.Reason, "\n") {
-				height += 16 * max(1, (len([]rune(line))+23)/24)
-			}
+			height += trayWrappedLinesHeight(dual.Reason)
 		}
 	}
 	if a.KeepAliveOnQuit() {
 		height += 30
 	}
 	if message := a.desktopPrefs.LoginError; message != "" {
-		height += 6
-		for _, line := range strings.Split(message, "\n") {
-			// Estimate wrapped caption lines using full-width glyphs.
-			height += 16 * max(1, (len([]rune(line))+23)/24)
-		}
+		height += 6 + trayWrappedLinesHeight(message)
 	}
 	return max(TrayFlyoutMinHeight, min(TrayFlyoutMaxHeight, height))
 }
@@ -255,14 +257,7 @@ func (a *App) trayFlyoutHeader(c *ui.Context, dual settings.DualStateSummary) {
 			v4StatusDot(c, dotState)
 			ui.Text(c, statusLabel).Font(fontUI).FontSize(fsFootnote).FontWeight(550).TextColor(tok.Text1).SingleLine()
 		})
-		trayIconButton(c, "tray-open-window", "打开主窗口", v4IconWindow, func() {
-			if a.HideTrayFlyoutFn != nil {
-				a.HideTrayFlyoutFn()
-			}
-			if a.ShowMainWindowFn != nil {
-				a.ShowMainWindowFn()
-			}
-		})
+		trayIconButton(c, "tray-open-window", "打开主窗口", v4IconWindow, a.showWindowFromTray)
 		trayIconButton(c, "tray-open-search", "⌘K 搜索", v4IconSearch, func() {
 			if a.HideTrayFlyoutFn != nil {
 				a.HideTrayFlyoutFn()
@@ -289,9 +284,7 @@ func trayIconButton(c *ui.Context, key, label string, icon *ui.SVG, fn func()) u
 	if btn.Hovered() {
 		icoCol = tok.Text1
 	}
-	btn.Children(func() {
-		ui.Icon(c, icon).FontSize(14).TextColor(icoCol)
-	}).OnClick(fn)
+	btn.Children(func() { ui.Icon(c, icon).FontSize(14).TextColor(icoCol) }).OnClick(fn)
 	return btn
 }
 
@@ -302,12 +295,10 @@ func (a *App) trayFlyoutDualStateSection(c *ui.Context, dual settings.DualStateS
 	}
 	title, details := label, ""
 	if dual.Work != nil {
-		details = dual.QueueCountsText()
-		if details != "" {
+		if details = dual.QueueCountsText(); details != "" {
 			title, _, _ = strings.Cut(label, " · ")
 		}
 	}
-
 	dotState := "warn"
 	if dual.EngineStarting {
 		dotState = "run"
@@ -329,14 +320,11 @@ func (a *App) trayFlyoutDualStateSection(c *ui.Context, dual settings.DualStateS
 			if details != "" {
 				ui.Text(c, details).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text1).LineHeight(1.4)
 			}
-
 			if !dual.EngineStarting && dual.Reason != "" {
 				ui.Text(c, dual.Reason).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text2).LineHeight(1.4)
 			}
 		})
-	}).OnClick(func() {
-		a.openSettingsFromTray("服务")
-	})
+	}).OnClick(func() { a.openSettingsFromTray("服务") })
 }
 
 func (a *App) trayFlyoutComponentsSection(c *ui.Context) {
@@ -348,7 +336,6 @@ func (a *App) trayFlyoutComponentsSection(c *ui.Context) {
 	if todayKnown {
 		todayText = fmt.Sprintf("%d 条", todayCount)
 	}
-
 	ui.Column(c.Key("tray-components")).FillWidth().Padding(sp2, sp3).Gap(4).
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
 		trayCompRow(c, ctrl.Name, ctrl.DotState, ctrl.CompactStatus, ctrl.StatusColor)
@@ -371,132 +358,99 @@ func trayCompRow(c *ui.Context, name, dotState, metric string, metricColor ui.Co
 	})
 }
 
+func (a *App) trayQueueActionRow(c *ui.Context, key, bgKey, ariaLabel, dotState, name, badgeText, badgeTone string, projectIndex int) {
+	row := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(ariaLabel).
+		Cursor(ui.CursorPointer).FillWidth().MinHeight(trayAlertRowHeight).Padding(4, 8).Gap(8).
+		Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Start)
+	row.Background(homeHoverColor(row, bgKey, ui.Transparent, tok.Hover))
+	v4ButtonPress(row, 0.99)
+	row.Children(func() {
+		v4StatusDot(c, dotState).Margin(0, 0, 0, 0)
+		ui.Text(c, name).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().Padding(0, 0, 0, 0).Grow(1).MinWidth(0)
+		v4Badge(c, badgeText, badgeTone)
+		ui.Icon(c, v4IconChev).FontSize(12).TextColor(tok.Text4).Shrink(0)
+	}).OnClick(func() {
+		a.showWindowFromTray()
+		if projectIndex >= 0 {
+			a.openProjectQueueStatus(projectIndex)
+		}
+	})
+}
+
 func (a *App) trayFlyoutAlertsSection(c *ui.Context) {
 	summary := a.settingsController.TrayQueueSummary()
-	alerts := summary.Alerts
-	progress := summary.Progress
 	ui.Column(c.Key("tray-alerts")).FillWidth().Padding(sp2, sp3).Gap(trayAlertGap).
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-		if len(alerts) == 0 {
+		if len(summary.Alerts) == 0 {
 			ui.Row(c).FillWidth().MinHeight(24).AlignItems(ui.Center).Gap(8).Children(func() {
 				v4StatusDot(c, "ok")
 				ui.Text(c, "所有项目消息状态正常").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine()
 			})
 		} else {
 			ui.Text(c, "项目待处理提醒").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
-			for _, alert := range alerts {
-				al := alert
-				total := al.ActionCount + al.ErrorCount
-				dotState := "warn"
-				badgeTone := "warn"
+			for _, al := range summary.Alerts {
+				dotState, badgeTone := "warn", "warn"
 				if al.ErrorCount > 0 {
-					dotState = "fail"
-					badgeTone = "danger"
+					dotState, badgeTone = "fail", "danger"
 				}
-				row := ui.ButtonBase(c.Key("tray-alert-"+al.ProjectID)).Role(ui.RoleButton).
-					Label(fmt.Sprintf("打开项目提醒：%s", al.ProjectName)).
-					Cursor(ui.CursorPointer).FillWidth().MinHeight(trayAlertRowHeight).Padding(4, 8).Gap(8).
-					Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Start)
-				row.Background(homeHoverColor(row, "tray-alert-bg", ui.Transparent, tok.Hover))
-				v4ButtonPress(row, 0.99)
-				row.Children(func() {
-					v4StatusDot(c, dotState).Margin(0, 0, 0, 0)
-					ui.Text(c, al.ProjectName).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().Padding(0, 0, 0, 0).Grow(1).MinWidth(0)
-					v4Badge(c, fmt.Sprintf("%d 项待处理", total), badgeTone)
-					ui.Icon(c, v4IconChev).FontSize(12).TextColor(tok.Text4).Shrink(0)
-				}).OnClick(func() {
-					if a.HideTrayFlyoutFn != nil {
-						a.HideTrayFlyoutFn()
-					}
-					if a.ShowMainWindowFn != nil {
-						a.ShowMainWindowFn()
-					}
-					if al.ProjectIndex >= 0 {
-						a.openProjectQueueStatus(al.ProjectIndex)
-					}
-				})
+				a.trayQueueActionRow(c, "tray-alert-"+al.ProjectID, "tray-alert-bg",
+					fmt.Sprintf("打开项目提醒：%s", al.ProjectName), dotState, al.ProjectName,
+					fmt.Sprintf("%d 项待处理", al.ActionCount+al.ErrorCount), badgeTone, al.ProjectIndex)
 			}
 		}
-		if len(progress) > 0 {
+		if len(summary.Progress) > 0 {
 			ui.Row(c).FillWidth().Padding(4, 0, 0, 0).Children(func() {
 				ui.Text(c, "进行中与待提炼").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
 			})
-			for _, item := range progress {
-				prog := item
-				row := ui.ButtonBase(c.Key("tray-progress-"+prog.ProjectID)).Role(ui.RoleButton).
-					Label(fmt.Sprintf("查看项目进度：%s", prog.ProjectName)).
-					Cursor(ui.CursorPointer).FillWidth().MinHeight(trayAlertRowHeight).Padding(4, 8).Gap(8).
-					Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Start)
-				row.Background(homeHoverColor(row, "tray-progress-bg", ui.Transparent, tok.Hover))
-				v4ButtonPress(row, 0.99)
-				row.Children(func() {
-					v4StatusDot(c, "run").Margin(0, 0, 0, 0)
-					ui.Text(c, prog.ProjectName).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().Padding(0, 0, 0, 0).Grow(1).MinWidth(0)
-					v4Badge(c, fmt.Sprintf("%d 项进行中", prog.Count), "accent")
-					ui.Icon(c, v4IconChev).FontSize(12).TextColor(tok.Text4).Shrink(0)
-				}).OnClick(func() {
-					if a.HideTrayFlyoutFn != nil {
-						a.HideTrayFlyoutFn()
-					}
-					if a.ShowMainWindowFn != nil {
-						a.ShowMainWindowFn()
-					}
-					if prog.ProjectIndex >= 0 {
-						a.openProjectQueueStatus(prog.ProjectIndex)
-					}
-				})
+			for _, prog := range summary.Progress {
+				a.trayQueueActionRow(c, "tray-progress-"+prog.ProjectID, "tray-progress-bg",
+					fmt.Sprintf("查看项目进度：%s", prog.ProjectName), "run", prog.ProjectName,
+					fmt.Sprintf("%d 项进行中", prog.Count), "accent", prog.ProjectIndex)
 			}
 		}
 	})
 }
 
 func (a *App) trayFlyoutQuickSettingsSection(c *ui.Context) {
-	mode := a.AppearancePreference()
-	selected := appearanceModeIndex(mode)
-	keepAlive := a.KeepAliveOnQuit()
-	openAtLogin := a.OpenAtLogin()
-
-	ui.Column(c.Key("tray-settings")).FillWidth().Padding(sp2, sp3).Gap(sp1).Children(func() {
-		ui.Row(c).FillWidth().MinHeight(28).AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Text(c, "外观").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text1).SingleLine()
+	selected := appearanceModeIndex(a.AppearancePreference())
+	keepAlive, openAtLogin := a.KeepAliveOnQuit(), a.OpenAtLogin()
+	notifyUpdate := func() {
+		if a.Update != nil {
+			a.Update(nil)
+		}
+	}
+	settingRow := func(minH float32, label string, ctrl func()) {
+		ui.Row(c).FillWidth().MinHeight(minH).AlignItems(ui.Center).Gap(sp2).Children(func() {
+			ui.Text(c, label).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text1).SingleLine()
 			ui.Spacer(c)
+			ctrl()
+		})
+	}
+	ui.Column(c.Key("tray-settings")).FillWidth().Padding(sp2, sp3).Gap(sp1).Children(func() {
+		settingRow(28, "外观", func() {
 			v4Segmented(c, "tray-appearance", "外观模式", &selected, []string{"跟随系统", "浅色", "深色"}, func() {
 				a.setAppearancePreference(appearanceModes[selected])
-				if a.Update != nil {
-					a.Update(nil)
-				}
+				notifyUpdate()
 			})
 		})
-		ui.Row(c).FillWidth().MinHeight(26).AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Text(c, "退出时保持后台运行").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text1).SingleLine()
-			ui.Spacer(c)
+		settingRow(26, "退出时保持后台运行", func() {
 			v4Switch(c, "tray-keep-alive", &keepAlive, "", func() {
 				a.SetKeepAliveOnQuit(keepAlive)
-				if a.Update != nil {
-					a.Update(nil)
-				}
+				notifyUpdate()
 			}).Label("退出时保持后台运行开关")
 		})
-		ui.Row(c).FillWidth().MinHeight(26).AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Text(c, "登录时静默启动").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text1).SingleLine()
-			ui.Spacer(c)
+		settingRow(26, "登录时静默启动", func() {
 			v4Switch(c, "tray-open-at-login", &openAtLogin, "", func() {
 				a.ToggleOpenAtLogin(openAtLogin)
-				if a.Update != nil {
-					a.Update(nil)
-				}
+				notifyUpdate()
 			}).Label("登录时静默启动开关")
 		})
 		if a.desktopPrefs.LoginError != "" {
 			ui.Text(c, a.desktopPrefs.LoginError).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Warning).LineHeight(1.4)
 		}
 		ui.Column(c).FillWidth().Padding(sp1, 0, 0, 0).Gap(0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
-			trayNavLink(c, "tray-go-processing", "记忆提炼设置", func() {
-				a.openSettingsFromTray("记忆提炼")
-			})
-			trayNavLink(c, "tray-go-service", "服务与组件详情", func() {
-				a.openSettingsFromTray("服务")
-			})
+			trayNavLink(c, "tray-go-processing", "记忆提炼设置", func() { a.openSettingsFromTray("记忆提炼") })
+			trayNavLink(c, "tray-go-service", "服务与组件详情", func() { a.openSettingsFromTray("服务") })
 		})
 	})
 }
@@ -507,11 +461,9 @@ func trayNavLink(c *ui.Context, key, label string, fn func()) ui.Element {
 		Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Start)
 	btn.Background(homeHoverColor(btn, key+"-bg", ui.Transparent, tok.Hover))
 	v4ButtonPress(btn, 0.99)
-	txtCol := tok.Text2
-	chevCol := tok.Text4
+	txtCol, chevCol := tok.Text2, tok.Text4
 	if btn.Hovered() {
-		txtCol = tok.Text1
-		chevCol = tok.Text2
+		txtCol, chevCol = tok.Text1, tok.Text2
 	}
 	btn.Children(func() {
 		ui.Text(c, label).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(txtCol).SingleLine().Grow(1).MinWidth(0)
@@ -535,9 +487,7 @@ func (a *App) trayFlyoutFooter(c *ui.Context) {
 		v4ButtonPress(primaryBtn, 0.98)
 		primaryBtn.Children(func() {
 			ui.Text(c, primaryLabel).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine()
-		}).OnClick(func() {
-			a.requestQuit(!keepAlive)
-		})
+		}).OnClick(func() { a.requestQuit(!keepAlive) })
 
 		if keepAlive {
 			hardBtn := ui.ButtonBase(c.Key("tray-quit-hard")).Role(ui.RoleButton).Label("彻底停止并退出").

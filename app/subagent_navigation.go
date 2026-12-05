@@ -167,15 +167,7 @@ func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 	ui.Column(c).FillWidth().Padding(sp3, sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			if hasParent {
-				back := ui.ButtonBase(c.Key("subagent-return-parent-btn")).Role(ui.RoleButton).Label("返回主会话").
-					Cursor(ui.CursorPointer).Height(24).Padding(0, sp2).Gap(4).Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Shrink(0)
-				back.Background(homeHoverColor(back, "sub-back-bg", ui.Transparent, tok.AccentSoft))
-				v4ButtonPress(back, 0.96)
-				back.Children(func() {
-					ui.Icon(c, readingBack).FontSize(12).TextColor(tok.Accent).Shrink(0)
-					ui.Text(c, "返回主会话").Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Accent).SingleLine()
-				}).OnClick(func() { a.returnToParentSession(s) })
-				ui.Box(c).Size(1, 12).Background(tok.Border).Shrink(0)
+				accentContextBackButton(c, "subagent-return-parent-btn", "sub-back-bg", "返回主会话", func() { a.returnToParentSession(s) })
 			}
 			v4SubagentChip(c, badge, "由主会话派生的子会话，可能包含 Agent 对话与工具记录")
 			if parentTitle != "" {

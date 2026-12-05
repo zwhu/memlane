@@ -176,45 +176,12 @@ func invalidateReadingPane(s *pane, dataset string) {
 		}
 	}
 	if len(s.RawCatalog) > 0 {
-		if dataset == "" {
-			clear(s.RawCatalog)
-			s.RawCatalog = nil
+		s.RawCatalog = filterOutDataset(s.RawCatalog, dataset)
+		if len(s.RawCatalog) == 0 {
 			s.More = false
-		} else {
-			kept := s.RawCatalog[:0]
-			for _, row := range s.RawCatalog {
-				if !api.SameDataset(row.Dataset, dataset) {
-					kept = append(kept, row)
-				}
-			}
-			clear(s.RawCatalog[len(kept):])
-			if len(kept) == 0 {
-				s.RawCatalog = nil
-				s.More = false
-			} else {
-				s.RawCatalog = kept
-			}
 		}
 	}
-	if len(s.Knowledge.Catalog) > 0 {
-		if dataset == "" {
-			clear(s.Knowledge.Catalog)
-			s.Knowledge.Catalog = nil
-		} else {
-			kept := s.Knowledge.Catalog[:0]
-			for _, row := range s.Knowledge.Catalog {
-				if !api.SameDataset(row.Dataset, dataset) {
-					kept = append(kept, row)
-				}
-			}
-			clear(s.Knowledge.Catalog[len(kept):])
-			if len(kept) == 0 {
-				s.Knowledge.Catalog = nil
-			} else {
-				s.Knowledge.Catalog = kept
-			}
-		}
-	}
+	s.Knowledge.Catalog = filterOutDataset(s.Knowledge.Catalog, dataset)
 	for k := range s.Knowledge.Measurements {
 		if datasetKeyMatches(k, dataset) {
 			delete(s.Knowledge.Measurements, k)
@@ -224,9 +191,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 		s.HomeAnchor = nil
 	}
 	if s.SubagentParent != nil && (dataset == "" || api.SameDataset(s.SubagentParent.Dataset, dataset)) {
-		s.SubagentParent = nil
-		s.SubagentParentPage = nil
-		s.SessionSubagents = false
+		s.SubagentParent, s.SubagentParentPage, s.SessionSubagents = nil, nil, false
 	}
 	if s.SubagentParentPage != nil && (dataset == "" || api.SameDataset(s.SubagentParentPage.Dataset, dataset)) {
 		s.SubagentParentPage = nil
@@ -238,8 +203,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 		s.readCancel()
 		s.readCancel = nil
 	}
-	s.Reading = false
-	s.ReadingSource = false
+	s.Reading, s.ReadingSource = false, false
 	if dataset == "" || (s.Selected != nil && api.SameDataset(s.Selected.Dataset, dataset)) {
 		s.readRequest++
 		if s.Selected != nil {
@@ -247,14 +211,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 			s.Error = "内容已失效或无权读取，请刷新"
 		}
 	}
-	history := s.History[:0]
-	for _, i := range s.History {
-		if dataset != "" && !api.SameDataset(i.Dataset, dataset) {
-			history = append(history, i)
-		}
-	}
-	clear(s.History[len(history):])
-	s.History = history
+	s.History = filterOutDataset(s.History, dataset)
 	for n, i := range s.Items {
 		if dataset == "" || api.SameDataset(i.Dataset, dataset) {
 			clearUnavailableItem(&s.Items[n])
