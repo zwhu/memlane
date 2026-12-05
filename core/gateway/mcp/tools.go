@@ -27,6 +27,16 @@ type tool struct {
 	call func(context.Context, domain.Agent, json.RawMessage) (any, error)
 }
 
+func bindTool[Args, Result any](def toolDefinition, call func(context.Context, domain.Agent, Args) (Result, error)) tool {
+	return tool{def, func(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
+		var args Args
+		if json.Unmarshal(raw, &args) != nil {
+			return nil, domain.ErrInvalidArgument
+		}
+		return call(ctx, agent, args)
+	}}
+}
+
 func schema(properties map[string]any, required ...string) map[string]any {
 	if required == nil {
 		required = []string{}
@@ -51,8 +61,8 @@ func (s *Server) memoryTools() []tool {
 	remember["then"] = map[string]any{"required": []string{"session_id", "title", "statement", "why_learned", "lesson_type", "source_message_ids"}}
 	remember["else"] = map[string]any{"required": []string{"content"}}
 	return []tool{
-		{toolDefinition{"remember", "Save content to an authorized project.", remember}, s.remember},
-		{toolDefinition{"recall", `Search authorized project and common distilled memories (fast query). Use when you need prior decisions, conventions, bug pitfalls, or component relationships beyond auto-recalled items. Always supply 1–4 queries (synonyms, bilingual terms, exact symbols/paths) when wording may vary. Use mode="graph" for component dependencies or impact analysis. Results include document_id, session_id, and source_entry_ids; call read_archive when you need exact original wording/context.`, schema(map[string]any{
+		bindTool(toolDefinition{"remember", "Save content to an authorized project.", remember}, s.remember),
+		bindTool(toolDefinition{"recall", `Search authorized project and common distilled memories (fast query). Use when you need prior decisions, conventions, bug pitfalls, or component relationships beyond auto-recalled items. Always supply 1–4 queries (synonyms, bilingual terms, exact symbols/paths) when wording may vary. Use mode="graph" for component dependencies or impact analysis. Results include document_id, session_id, and source_entry_ids; call read_archive when you need exact original wording/context.`, schema(map[string]any{
 			"project_id": text, "project_path": text, "query": text, "kind": text,
 			"queries": map[string]any{
 				"type":        "array",
@@ -62,12 +72,12 @@ func (s *Server) memoryTools() []tool {
 			},
 			"mode":  map[string]any{"type": "string", "enum": []string{"hybrid", "graph", "chunks"}, "default": "hybrid"},
 			"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
-		}, "query")}, s.recall},
+		}, "query")}, s.recall),
 		{toolDefinition{"health", "Show engine health and authorized scopes.", schema(map[string]any{})}, s.health},
-		{toolDefinition{"remember_status", "Check the status of a previously submitted remember task.", schema(map[string]any{
+		bindTool(toolDefinition{"remember_status", "Check the status of a previously submitted remember task.", schema(map[string]any{
 			"task_id": text,
-		}, "task_id")}, s.rememberStatus},
-		{readArchiveToolDef(), s.readArchive},
+		}, "task_id")}, s.rememberStatus),
+		bindTool(readArchiveToolDef(), s.cfg.Archive.ReadArchive),
 	}
 }
 
@@ -80,10 +90,7 @@ func (sel projectSelector) empty() bool {
 	return sel.ProjectID == "" && sel.ProjectPath == ""
 }
 
-func selectProject(ctx context.Context, store interface {
-	GetProject(context.Context, string) (domain.Project, error)
-	MatchProjectByPath(context.Context, string) (domain.Project, error)
-}, sel projectSelector) (domain.Project, error) {
+func selectProject(ctx context.Context, store *domain.Store, sel projectSelector) (domain.Project, error) {
 	if sel.empty() {
 		return domain.Project{}, domain.ErrInvalidArgument
 	}
@@ -101,21 +108,27 @@ func selectProject(ctx context.Context, store interface {
 	return project, err
 }
 
-func (s *Server) writableProject(ctx context.Context, sel projectSelector, agent domain.Agent, autoCapture bool) (domain.Project, error) {
-	unlock := s.lockRegistry()
-	defer unlock()
-	project, err := selectProject(ctx, s.store, sel)
+func (s *Server) rememberProject(ctx context.Context, agent domain.Agent, args rememberArgs) (domain.Project, error) {
+	memory := args.Kind == engine.IngestKindMemory
+	if !memory {
+		unlock := s.lockRegistry()
+		defer unlock()
+	}
+	project, err := selectProject(ctx, s.store, args.projectSelector)
 	if err != nil {
 		return project, err
 	}
 	if recall.IsProtectedProject(project) {
 		return project, domain.ErrForbidden
 	}
+	if memory {
+		return project, nil
+	}
 	acl, _, err := s.store.GatewayAccess(ctx, project.ID, project.DatasetID, agent.ID)
 	if err != nil {
 		return project, err
 	}
-	if acl.Access != domain.AccessMaintain || autoCapture && !acl.CanCapture {
+	if acl.Access != domain.AccessMaintain || args.AutoCapture && !acl.CanCapture {
 		return project, domain.ErrForbidden
 	}
 	if strings.TrimSpace(project.DatasetID) == "" {
@@ -149,19 +162,27 @@ func hash(body []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func canonicalRememberContent(raw string, kind engine.IngestKind) (any, any) {
-	if kind != engine.IngestKindDocument && object(json.RawMessage(raw)) && json.Valid([]byte(raw)) {
+func (args rememberArgs) contents() (keyContent, content, rawContent any) {
+	raw := json.RawMessage(args.Content)
+	isObject := args.Kind != engine.IngestKindDocument && object(raw) && json.Valid(raw)
+	if isObject {
+		rawContent = raw
+	}
+	if args.Kind == engine.IngestKindMemory {
+		return args.SessionMemory, args.SessionMemory, rawContent
+	}
+	if isObject {
 		var parsed any
-		dec := json.NewDecoder(strings.NewReader(raw))
+		dec := json.NewDecoder(strings.NewReader(args.Content))
 		dec.UseNumber()
 		if err := dec.Decode(&parsed); err == nil {
 			if canonicalJSON, err := json.Marshal(parsed); err == nil {
-				return parsed, json.RawMessage(canonicalJSON)
+				return parsed, json.RawMessage(canonicalJSON), raw
 			}
-			return parsed, json.RawMessage(raw)
+			return parsed, raw, raw
 		}
 	}
-	return raw, raw
+	return args.Content, args.Content, rawContent
 }
 
 func deterministicRememberKey(agentID, receiptUser, datasetID string, args rememberArgs, canonicalContent any) string {
@@ -190,11 +211,7 @@ func deterministicRememberKey(agentID, receiptUser, datasetID string, args remem
 	return "mcp:" + hash(identity)
 }
 
-func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
-	var args rememberArgs
-	if json.Unmarshal(raw, &args) != nil {
-		return nil, domain.ErrInvalidArgument
-	}
+func (s *Server) remember(ctx context.Context, agent domain.Agent, args rememberArgs) (any, error) {
 	if args.Kind == "" {
 		args.Kind = engine.IngestKindDocument
 	}
@@ -215,16 +232,7 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 	default:
 		return nil, domain.ErrInvalidArgument
 	}
-	var project domain.Project
-	var err error
-	if args.Kind == engine.IngestKindMemory {
-		project, err = selectProject(ctx, s.store, args.projectSelector)
-		if err == nil && recall.IsProtectedProject(project) {
-			err = domain.ErrForbidden
-		}
-	} else {
-		project, err = s.writableProject(ctx, args.projectSelector, agent, args.AutoCapture)
-	}
+	project, err := s.rememberProject(ctx, agent, args)
 	if err != nil {
 		s.observeUnassociatedWorkspace(ctx, agent, args.projectSelector, err, "mcp_remember")
 		return nil, err
@@ -234,14 +242,7 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 	if receiptUser == "" {
 		receiptUser = agent.ID
 	}
-	canonicalForKey, content := canonicalRememberContent(args.Content, args.Kind)
-	var rawContent any
-	if args.Kind != engine.IngestKindDocument && object(json.RawMessage(args.Content)) && json.Valid([]byte(args.Content)) {
-		rawContent = json.RawMessage(args.Content)
-	}
-	if args.Kind == engine.IngestKindMemory {
-		canonicalForKey, content = args.SessionMemory, args.SessionMemory
-	}
+	canonicalForKey, content, rawContent := args.contents()
 	key := deterministicRememberKey(agent.ID, receiptUser, project.DatasetID, args, canonicalForKey)
 	svc := s.rememberService()
 	if svc == nil {
@@ -264,16 +265,18 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 	})
 }
 
-func (s *Server) rememberStatus(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
-	var args struct {
-		TaskID string `json:"task_id"`
-	}
-	if json.Unmarshal(raw, &args) != nil || strings.TrimSpace(args.TaskID) == "" {
+type rememberStatusArgs struct {
+	TaskID string `json:"task_id"`
+}
+
+func (s *Server) rememberStatus(ctx context.Context, agent domain.Agent, args rememberStatusArgs) (any, error) {
+	taskID := strings.TrimSpace(args.TaskID)
+	if taskID == "" {
 		return nil, domain.ErrInvalidArgument
 	}
 	svc := s.rememberService()
 	if svc == nil {
 		return nil, errRememberUnavailable
 	}
-	return svc.LookupTask(ctx, agent, strings.TrimSpace(args.TaskID))
+	return svc.LookupTask(ctx, agent, taskID)
 }

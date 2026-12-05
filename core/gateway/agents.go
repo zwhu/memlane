@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,9 +64,7 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
 		return
 	}
-	if in.ID == "" {
-		in.ID = in.AgentID
-	}
+	in.ID = cmp.Or(in.ID, in.AgentID)
 	if in.ID == "" {
 		in.ID = rand.Text()
 	}
@@ -72,12 +72,7 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
-	if in.Name == "" {
-		in.Name = in.Kind
-		if in.Name == "" {
-			in.Name = in.ID
-		}
-	}
+	in.Name = cmp.Or(in.Name, in.Kind, in.ID)
 	a := domain.Agent{ID: in.ID, Kind: in.Kind, Name: in.Name, PrincipalID: in.PrincipalID, KeyFile: in.KeyFile,
 		ControlTokenFile: in.ControlTokenFile, HostProfile: in.HostProfile, DefaultAccess: domain.AccessNone}
 	s.registryMu.Lock()
@@ -348,9 +343,7 @@ func probeHostHookTrustCached(ctx context.Context, hostKind, executable, profile
 }
 
 func isReceiptStaleAfterHookConfig(kind string, hookStatus managedHookStatus, stats captureActivityStats, trustReport agents.HostHookTrustReport) bool {
-	switch kind {
-	case agents.HostCodex, agents.HostTraeX, agents.HostTraeIDE:
-	default:
+	if !managedHookLayouts[kind].receiptCanStale {
 		return false
 	}
 	if !hookStatus.installed || stats.newSessions <= 0 || stats.lastSavedAt < minRealisticUnixTimestamp || hookStatus.configModAt < minRealisticUnixTimestamp {
@@ -362,15 +355,28 @@ func isReceiptStaleAfterHookConfig(kind string, hookStatus managedHookStatus, st
 	return hookStatus.configModAt-stats.lastSavedAt > hookConfigStaleReceiptGrace.Seconds()
 }
 
-func supportedHookEvent(hostKind, event string) bool {
-	switch hostKind {
-	case agents.HostTraeIDE:
-		return event == hooks.SessionStart || event == hooks.UserPromptSubmit || event == hooks.PostToolUse || event == hooks.Stop
-	case agents.HostAntigravity:
-		return event == hooks.SessionStart || event == hooks.PreInvocation || event == hooks.PostToolUse || event == hooks.Stop
-	default:
-		return true
-	}
+type hookFileLayout struct {
+	events          []string
+	directory       string
+	grouped         bool
+	versioned       bool
+	deprecatedRoot  bool
+	requiresTrust   bool
+	receiptCanStale bool
+}
+
+var managedHookLayouts = map[string]hookFileLayout{
+	agents.HostPi:    {},
+	agents.HostCodex: {requiresTrust: true, receiptCanStale: true},
+	agents.HostTraeX: {directory: "cli", deprecatedRoot: true, requiresTrust: true, receiptCanStale: true},
+	agents.HostTraeIDE: {
+		versioned: true, receiptCanStale: true,
+		events: []string{hooks.SessionStart, hooks.UserPromptSubmit, hooks.PostToolUse, hooks.Stop},
+	},
+	agents.HostAntigravity: {
+		grouped: true,
+		events:  []string{hooks.SessionStart, hooks.PreInvocation, hooks.PostToolUse, hooks.Stop},
+	},
 }
 
 type hookBindingExpectation struct {
@@ -398,10 +404,7 @@ func dynamicHookBindingMatches(hostKind string, diag agents.HookBindingInspectio
 	if strings.TrimSpace(exp.bindingPath) == "" {
 		return false
 	}
-	lookupProfile := strings.TrimSpace(diag.ProfileDir)
-	if lookupProfile == "" {
-		lookupProfile = strings.TrimSpace(exp.profileDir)
-	}
+	lookupProfile := firstNonEmptyString(diag.ProfileDir, exp.profileDir)
 	if lookupProfile == "" {
 		return false
 	}
@@ -412,8 +415,9 @@ func dynamicHookBindingMatches(hostKind string, diag agents.HookBindingInspectio
 	return exp.matches(firstNonEmptyString(entry.GatewayURL, file.GatewayURL), strings.TrimSpace(entry.KeyFile))
 }
 
-func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath string, legacyLayout bool, exp hookBindingExpectation) (installed, needsRepair, bindingMismatch bool) {
+func (status *managedHookStatus) scanEventGroups(groups map[string]any, hostKind, name, binaryPath string, legacyLayout bool, exp hookBindingExpectation) {
 	checkBinding := exp.expectedGatewayURL != "" || exp.expectedKeyFile != ""
+	events := managedHookLayouts[hostKind].events
 	for event, raw := range groups {
 		rows, ok := raw.([]any)
 		if !ok {
@@ -431,7 +435,7 @@ func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath strin
 			if other && !diag.Managed {
 				return
 			}
-			installed = true
+			status.installed = true
 			mismatch := false
 			if checkBinding {
 				switch {
@@ -443,8 +447,8 @@ func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath strin
 					mismatch = other
 				}
 			}
-			bindingMismatch = bindingMismatch || mismatch
-			needsRepair = needsRepair || mismatch || other || legacyLayout || !supportedHookEvent(hostKind, event) ||
+			status.bindingMismatch = status.bindingMismatch || mismatch
+			status.needsRepair = status.needsRepair || mismatch || other || legacyLayout || len(events) != 0 && !slices.Contains(events, event) ||
 				diag.Dynamic && hooks.IsLegacyDevCacheBinary(diag.BinaryPath) ||
 				!diag.Dynamic && kind == agents.HookCommandManagedLegacy && (checkBinding || !diag.Static)
 		}
@@ -460,41 +464,35 @@ func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath strin
 			}
 		}
 	}
-	return installed, needsRepair, bindingMismatch
 }
 
-func scanHooksFile(path, kind, binaryPath string, exp hookBindingExpectation) (installed, needsRepair, bindingMismatch bool) {
+func scanHooksFile(path, kind, binaryPath string, exp hookBindingExpectation) (status managedHookStatus) {
 	raw, err := agents.SafeReadFile(path, managedHookConfigLimit)
 	if err != nil {
-		return false, false, false
+		return status
 	}
 	doc, err := agents.ParseJSONC(raw)
 	if err != nil {
-		return false, false, false
+		return status
 	}
-	wrapper, wrapped := doc["hooks"].(map[string]any)
-	if kind != agents.HostAntigravity {
-		if wrapped {
-			v := doc["version"]
-			legacyLayout := kind == agents.HostTraeIDE && v != float64(1) && v != json.Number("1")
-			return scanHookEventGroups(wrapper, kind, "", binaryPath, legacyLayout, exp)
+	layout := managedHookLayouts[kind]
+	if layout.grouped {
+		status.scanEventGroups(doc, kind, "", binaryPath, true, exp)
+		for name, value := range doc {
+			if group, ok := value.(map[string]any); ok {
+				status.scanEventGroups(group, kind, name, binaryPath, name != "memlane", exp)
+			}
 		}
-		return scanHookEventGroups(doc, kind, "", binaryPath, kind == agents.HostTraeIDE, exp)
-	}
-
-	merge := func(groups map[string]any, name string, legacyLayout bool) {
-		inst, repair, mismatch := scanHookEventGroups(groups, kind, name, binaryPath, legacyLayout, exp)
-		installed = installed || inst
-		needsRepair = needsRepair || repair
-		bindingMismatch = bindingMismatch || mismatch
-	}
-	merge(doc, "", true)
-	for name, value := range doc {
-		if group, ok := value.(map[string]any); ok {
-			merge(group, name, name != "memlane")
+	} else {
+		groups, wrapped := doc["hooks"].(map[string]any)
+		if !wrapped {
+			groups = doc
 		}
+		version := doc["version"]
+		legacy := layout.versioned && (!wrapped || version != float64(1) && version != json.Number("1"))
+		status.scanEventGroups(groups, kind, "", binaryPath, legacy, exp)
 	}
-	return installed, needsRepair, bindingMismatch
+	return status
 }
 
 func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, expectedKeyFile, bindingPath string) managedHookStatus {
@@ -502,41 +500,32 @@ func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, 
 		return managedHookStatus{}
 	}
 	if kind == agents.HostPi {
-		bindingPath, installed, repair, mismatch := hooks.InspectPiExtensionWithExpected(profileDir, expectedGatewayURL, expectedKeyFile)
+		path, installed, repair, mismatch := hooks.InspectPiExtensionWithExpected(profileDir, expectedGatewayURL, expectedKeyFile)
+		status := managedHookStatus{installed: installed, needsRepair: repair, bindingMismatch: mismatch, configPath: path}
 		if installed || mismatch {
-			return managedHookStatus{installed: installed, needsRepair: repair, bindingMismatch: mismatch,
-				pluginVersion: "memlane-pi", configPath: bindingPath, configModAt: fileModUnix(bindingPath)}
+			status.pluginVersion, status.configModAt = "memlane-pi", fileModUnix(path)
 		}
-		return managedHookStatus{needsRepair: repair, bindingMismatch: mismatch, configPath: bindingPath}
+		return status
 	}
-
-	exp := hookBindingExpectation{
-		expectedGatewayURL: expectedGatewayURL,
-		expectedKeyFile:    expectedKeyFile,
-		bindingPath:        bindingPath,
-		profileDir:         profileDir,
-	}
-
 	path := managedHooksPath(kind, profileDir)
-	installed, repair, mismatch := scanHooksFile(path, kind, binaryPath, exp)
-	var status managedHookStatus
-	if installed {
-		status = managedHookStatus{installed: true, needsRepair: repair, bindingMismatch: mismatch,
-			pluginVersion: "memlane-hook", configPath: path, configModAt: fileModUnix(path)}
+	exp := hookBindingExpectation{
+		expectedGatewayURL: expectedGatewayURL, expectedKeyFile: expectedKeyFile,
+		bindingPath: bindingPath, profileDir: profileDir,
 	}
-	if kind == agents.HostTraeX {
-		// Trae CLI ignores managed entries left in the deprecated root file.
-		deprecated, _, _ := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath, hookBindingExpectation{})
-		status.needsRepair = status.needsRepair || deprecated
+	status := scanHooksFile(path, kind, binaryPath, exp)
+	if status.installed {
+		status.configPath, status.pluginVersion, status.configModAt = path, "memlane-hook", fileModUnix(path)
+	}
+	if managedHookLayouts[kind].deprecatedRoot {
+		// Trae CLI ignores the deprecated root file, but repair should still migrate it.
+		deprecated := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath, hookBindingExpectation{})
+		status.needsRepair = status.needsRepair || deprecated.installed
 	}
 	return status
 }
 
 func managedHooksPath(kind, profile string) string {
-	if kind == agents.HostTraeX {
-		return filepath.Join(profile, "cli", "hooks.json")
-	}
-	return filepath.Join(profile, "hooks.json")
+	return filepath.Join(profile, managedHookLayouts[kind].directory, "hooks.json")
 }
 
 type captureActivityStats struct {
@@ -546,12 +535,8 @@ type captureActivityStats struct {
 }
 
 func isCaptureManagedHostKind(kind string) bool {
-	switch kind {
-	case agents.HostCodex, agents.HostPi, agents.HostTraeX, agents.HostTraeIDE, agents.HostAntigravity:
-		return true
-	default:
-		return false
-	}
+	_, ok := managedHookLayouts[kind]
+	return ok
 }
 
 func parseUnixTimestamp(raw string) float64 {
@@ -617,10 +602,8 @@ func mergeCaptureStats(a domain.Agent, inboxByAgent, receiptByUser map[string]ca
 		stats.savedCount = max(stats.savedCount, candidate.savedCount)
 		stats.lastSavedAt = max(stats.lastSavedAt, candidate.lastSavedAt)
 	}
-	if a.PrincipalID != "" {
-		if r, ok := receiptByUser[a.PrincipalID]; ok {
-			merge(r)
-		}
+	if r, ok := receiptByUser[a.PrincipalID]; ok && a.PrincipalID != "" {
+		merge(r)
 	}
 	if r, ok := receiptByUser[a.ID]; ok {
 		merge(r)
@@ -718,12 +701,7 @@ func (s *Server) connectionRows(ctx context.Context, force bool) ([]connectionVi
 	if err != nil {
 		return nil, 0, err
 	}
-	registered := make([]domain.Agent, 0, len(allAgents))
-	for _, a := range allAgents {
-		if strings.TrimSpace(a.RetiredAt) == "" {
-			registered = append(registered, a)
-		}
-	}
+	registered := slices.DeleteFunc(allAgents, func(a domain.Agent) bool { return strings.TrimSpace(a.RetiredAt) != "" })
 	defaults, err := s.store.GetRegistryDefaults(ctx)
 	if err != nil {
 		return nil, 0, err
@@ -747,69 +725,12 @@ func (s *Server) connectionRows(ctx context.Context, force bool) ([]connectionVi
 	out := make([]connectionView, 0, len(hosts)+len(registered))
 	seen := map[string]bool{}
 	for _, a := range registered {
-		row := connectionView{
-			ID:         a.ID,
-			Kind:       a.Kind,
-			Status:     "registered",
-			Registered: true,
-			Profile:    strings.TrimSpace(a.HostProfile),
-		}
-		var detectedHost agents.DetectedHost
-		if host, ok := hostByKind[a.Kind]; ok {
-			detectedHost = host
-			row.Detected = host.Detected
-			row.Version = host.Version
-			if row.Profile == "" {
-				row.Profile = host.ProfileDir
-			}
-		}
+		host := hostByKind[a.Kind]
+		profile := cmp.Or(strings.TrimSpace(a.HostProfile), host.ProfileDir)
+		row := newConnectionRow(a.ID, a.Kind, profile, host, true)
 		stats := mergeCaptureStats(a, inboxByAgent, receiptByUser)
 		row.NewSessions = stats.newSessions
-		if isCaptureManagedHostKind(a.Kind) {
-			row.Status = hookConnectionStatus(true, false)
-		}
-		if isCaptureManagedHostKind(a.Kind) && row.Profile != "" {
-			binaryPath := s.hookBinaryPath(a.Kind, row.Profile)
-			expectedKeyFile := strings.TrimSpace(a.KeyFile)
-			hookStatus := inspectManagedHookStatus(a.Kind, row.Profile, binaryPath, expectedGatewayURL, expectedKeyFile, bindingPath)
-			row.NeedsHookRepair = hookStatus.needsRepair
-			var trustReport agents.HostHookTrustReport
-			if hookStatus.installed && !hookStatus.bindingMismatch && (a.Kind == agents.HostCodex || a.Kind == agents.HostTraeX) {
-				trustReport = probeHostHookTrustCached(ctx, a.Kind, detectedHost.Executable, row.Profile, binaryPath, force)
-			}
-			configured := hookStatus.installed || hookStatus.bindingMismatch
-			row.Status = hookConnectionStatus(true, configured)
-			if configured {
-				capture := observedCapture(stats, checkedAt)
-				switch {
-				case hookStatus.bindingMismatch:
-					row.NeedsHookRepair = true
-					capture.State, capture.Reason = "needs_hook_repair", "hook_binding_mismatch"
-				case trustReport.NeedsTrust():
-					row.NeedsHookTrust = true
-					row.UntrustedHookCount = trustReport.UntrustedCount
-					row.ModifiedHookCount = trustReport.ModifiedCount
-					row.DisabledHookCount = trustReport.DisabledCount
-					row.UntrustedHookEvents = trustReport.UntrustedEvents
-					capture.State, capture.Reason = "needs_hook_trust", "host_hooks_untrusted"
-				case isReceiptStaleAfterHookConfig(a.Kind, hookStatus, stats, trustReport):
-					capture.State, capture.Reason = "waiting_session", "hook_config_updated_after_receipt"
-				case stats.newSessions > 0:
-					capture.State = "healthy"
-					row.EnvironmentVerified = hookStatus.installed
-				default:
-					capture = observedCapture(captureActivityStats{}, checkedAt)
-					capture.State = "waiting_session"
-				}
-				if capture.State != "waiting_session" || capture.Reason != "" {
-					row.LastReceiptAt, row.PluginVersion = stats.lastSavedAt, hookStatus.pluginVersion
-				}
-				row.Capture = &capture
-				if hookStatus.installed && !hookStatus.bindingMismatch && !trustReport.NeedsTrust() {
-					s.applyConnectionHookErrors(ctx, a, hookStatus, stats, checkedAt, &row)
-				}
-			}
-		}
+		s.inspectConnectionCapture(ctx, a, host, expectedGatewayURL, bindingPath, stats, checkedAt, force, &row)
 		seen[a.Kind] = true
 		out = append(out, row)
 	}
@@ -819,21 +740,69 @@ func (s *Server) connectionRows(ctx context.Context, force bool) ([]connectionVi
 			if host.Detected || host.ProfileFound {
 				profile = host.ProfileDir
 			}
-			row := connectionView{
-				ID:       host.Kind,
-				Kind:     host.Kind,
-				Status:   "not_connected",
-				Detected: host.Detected,
-				Version:  host.Version,
-				Profile:  profile,
-			}
-			out = append(out, row)
+			out = append(out, newConnectionRow(host.Kind, host.Kind, profile, host, false))
 		}
 	}
 	for i := range out {
 		s.showPreparedConnection(&out[i])
 	}
 	return out, defaults.Revision, nil
+}
+
+func (s *Server) inspectConnectionCapture(ctx context.Context, a domain.Agent, host agents.DetectedHost, gatewayURL, bindingPath string,
+	stats captureActivityStats, checkedAt float64, force bool, row *connectionView) {
+	layout, managed := managedHookLayouts[a.Kind]
+	if !managed || row.Profile == "" {
+		return
+	}
+	binary := s.hookBinaryPath(a.Kind, row.Profile)
+	status := inspectManagedHookStatus(a.Kind, row.Profile, binary, gatewayURL, strings.TrimSpace(a.KeyFile), bindingPath)
+	row.NeedsHookRepair = status.needsRepair || status.bindingMismatch
+	if !status.installed && !status.bindingMismatch {
+		return
+	}
+	row.Status = hookConnectionStatus(true, true)
+	var trust agents.HostHookTrustReport
+	if status.installed && !status.bindingMismatch && layout.requiresTrust {
+		trust = probeHostHookTrustCached(ctx, a.Kind, host.Executable, row.Profile, binary, force)
+	}
+
+	capture := observedCapture(stats, checkedAt)
+	switch {
+	case status.bindingMismatch:
+		capture.State, capture.Reason = "needs_hook_repair", "hook_binding_mismatch"
+	case trust.NeedsTrust():
+		row.NeedsHookTrust = true
+		row.UntrustedHookCount = trust.UntrustedCount
+		row.ModifiedHookCount = trust.ModifiedCount
+		row.DisabledHookCount = trust.DisabledCount
+		row.UntrustedHookEvents = trust.UntrustedEvents
+		capture.State, capture.Reason = "needs_hook_trust", "host_hooks_untrusted"
+	case isReceiptStaleAfterHookConfig(a.Kind, status, stats, trust):
+		capture.State, capture.Reason = "waiting_session", "hook_config_updated_after_receipt"
+	case stats.newSessions > 0:
+		capture.State = "healthy"
+		row.EnvironmentVerified = status.installed
+	default:
+		capture = observedCapture(captureActivityStats{}, checkedAt)
+		capture.State = "waiting_session"
+	}
+	if capture.State != "waiting_session" || capture.Reason != "" {
+		row.LastReceiptAt, row.PluginVersion = stats.lastSavedAt, status.pluginVersion
+	}
+	row.Capture = &capture
+	if status.installed && !status.bindingMismatch && !row.NeedsHookTrust {
+		s.applyConnectionHookErrors(ctx, a, status, stats, checkedAt, row)
+	}
+}
+
+func newConnectionRow(id, kind, profile string, host agents.DetectedHost, registered bool) connectionView {
+	status := hookConnectionStatus(registered, false)
+	if registered && !isCaptureManagedHostKind(kind) {
+		status = "registered"
+	}
+	return connectionView{ID: id, Kind: kind, Profile: profile, Registered: registered,
+		Status: status, Detected: host.Detected, Version: host.Version}
 }
 
 func observedCapture(stats captureActivityStats, checkedAt float64) connectionCaptureState {
@@ -846,11 +815,7 @@ func (s *Server) applyConnectionHookErrors(ctx context.Context, a domain.Agent, 
 	slots := s.getHookErrors(a.ID)
 	activeCapture, captureErr := s.resolveActiveHookErrorSlot(ctx, a, slots.capture, hookStatus.configModAt)
 	activeRecall, recallErr := s.resolveActiveHookErrorSlot(ctx, a, slots.recall, hookStatus.configModAt)
-	diagnostic := activeCapture
-	if diagnostic == nil {
-		diagnostic = activeRecall
-	}
-	if diagnostic != nil {
+	if diagnostic := cmp.Or(activeCapture, activeRecall); diagnostic != nil {
 		row.LastHookError = &hookErrorView{
 			At: diagnostic.At, Script: diagnostic.Script, ErrorType: diagnostic.ErrorType, Reason: diagnostic.Reason,
 		}

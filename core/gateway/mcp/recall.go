@@ -41,16 +41,17 @@ type RecallObservation struct {
 	Hits       []domain.RecallHit `json:"hits"`
 }
 
-func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
-	var args struct {
-		projectSelector
-		Query   string            `json:"query"`
-		Queries json.RawMessage   `json:"queries"`
-		Kind    string            `json:"kind"`
-		Mode    engine.SearchMode `json:"mode"`
-		Limit   int               `json:"limit"`
-	}
-	if json.Unmarshal(raw, &args) != nil || strings.TrimSpace(args.Query) == "" || args.Limit < 0 {
+type recallArgs struct {
+	projectSelector
+	Query   string            `json:"query"`
+	Queries json.RawMessage   `json:"queries"`
+	Kind    string            `json:"kind"`
+	Mode    engine.SearchMode `json:"mode"`
+	Limit   int               `json:"limit"`
+}
+
+func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs) (any, error) {
+	if strings.TrimSpace(args.Query) == "" || args.Limit < 0 {
 		return nil, domain.ErrInvalidArgument
 	}
 	expandedQueries, err := recall.ParseExpandedQueries(args.Query, args.Queries)

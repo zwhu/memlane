@@ -64,22 +64,26 @@ func NewServer(cfg Config) (*Server, error) {
 
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var method string
+		var handle http.HandlerFunc
 		switch r.URL.Path {
 		case "/health":
-			s.health(w, r)
+			method, handle = http.MethodGet, s.health
 		case "/v1/chat/completions":
-			s.complete(w, r)
+			method, handle = http.MethodPost, s.complete
 		default:
 			writeError(w, "not_found", 404)
+			return
 		}
+		if r.Method != method {
+			writeError(w, "method_not_allowed", 405)
+			return
+		}
+		handle(w, r)
 	})
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, "method_not_allowed", 405)
-		return
-	}
 	body, err := s.exec.Health(r.Context())
 	if err != nil {
 		writeFailure(w, err, "")
@@ -89,10 +93,6 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, "method_not_allowed", 405)
-		return
-	}
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), s.auth) != 1 {
 		writeError(w, "unauthorized", 401)
 		return
@@ -122,11 +122,11 @@ func writeReceipt(w http.ResponseWriter, id, code string) string {
 	if len(id) != 32 {
 		return ""
 	}
-	parts := make([]string, 0, 8)
-	for start := 0; start < len(id); start += 4 {
-		parts = append(parts, id[start:start+4])
+	var parts [8]string
+	for i := range parts {
+		parts[i] = id[i*4 : (i+1)*4]
 	}
-	receipt := "memlane-bridge " + code + " ref:" + strings.Join(parts, ".")
+	receipt := "memlane-bridge " + code + " ref:" + strings.Join(parts[:], ".")
 	w.Header().Set("X-Memlane-Bridge-Request-Id", id)
 	w.Header().Set("X-Memlane-Bridge-Receipt", receipt)
 	return receipt
@@ -145,21 +145,16 @@ func writeCompletionError(w http.ResponseWriter, status int, code, message strin
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message, "type": "completion_error"}})
 }
 
-func writeFailureHeaders(w http.ResponseWriter, err error) {
-	var fault *bridge.BridgeError
-	if !errors.As(err, &fault) || fault == nil {
-		return
-	}
-	if bridge.ValidOutputSchemaLocation(fault.SchemaLocation) {
-		w.Header().Set("X-Memlane-Output-Schema-Location", fault.SchemaLocation)
-	}
-	if bridge.ValidDispatchPhase(string(fault.Phase)) {
-		w.Header().Set("X-Memlane-Bridge-Phase", string(fault.Phase))
-	}
-}
-
 func writeFailure(w http.ResponseWriter, err error, requestID string) {
-	writeFailureHeaders(w, err)
+	var fault *bridge.BridgeError
+	if errors.As(err, &fault) && fault != nil {
+		if bridge.ValidOutputSchemaLocation(fault.SchemaLocation) {
+			w.Header().Set("X-Memlane-Output-Schema-Location", fault.SchemaLocation)
+		}
+		if phase := string(fault.Phase); bridge.ValidDispatchPhase(phase) {
+			w.Header().Set("X-Memlane-Bridge-Phase", phase)
+		}
+	}
 	status, code := failureStatusAndCode(err)
 	message := writeReceipt(w, requestID, code)
 	if message == "" {
@@ -168,22 +163,22 @@ func writeFailure(w http.ResponseWriter, err error, requestID string) {
 	writeCompletionError(w, status, code, message)
 }
 
-func (s *Server) start(addr string) (string, *loopbackServer, error) {
+func (s *Server) StartLoopback(addr string) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || host != "127.0.0.1" {
-		return "", nil, errors.New("completion listener requires 127.0.0.1")
+		return "", errors.New("completion listener requires 127.0.0.1")
 	}
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return "", nil, errors.New("completion listener requires a numeric port")
+		return "", errors.New("completion listener requires a numeric port")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.listener != nil {
-		return "", nil, errors.New("completion listener already started")
+		return "", errors.New("completion listener already started")
 	}
 	ln, err := net.Listen("tcp4", addr)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	instance := &loopbackServer{stop: stop, done: make(chan struct{})}
@@ -197,12 +192,7 @@ func (s *Server) start(addr string) (string, *loopbackServer, error) {
 		}
 		close(instance.done)
 	}()
-	return ln.Addr().String(), instance, nil
-}
-
-func (s *Server) StartLoopback(addr string) (string, error) {
-	actual, _, err := s.start(addr)
-	return actual, err
+	return ln.Addr().String(), nil
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -212,10 +202,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if instance == nil {
 		return nil
 	}
-	return s.shutdownInstance(ctx, instance)
-}
-
-func (s *Server) shutdownInstance(ctx context.Context, instance *loopbackServer) error {
 	instance.stop()
 	if err := instance.server.Shutdown(ctx); err != nil {
 		return err

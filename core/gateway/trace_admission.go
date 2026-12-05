@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/zwhu/memlane/core/hooks"
@@ -38,6 +39,11 @@ func traceAdmissionHost(host string) string {
 	}
 }
 
+var traeDirectTraceTools = map[string]string{
+	"read": "", "read_file": "", "get_file_content": "", "file_read": "",
+	"grep": "search", "glob": "search", "ls": "search", "list_directory": "search", "search": "search",
+}
+
 var directTraceToolsByHost = map[string]map[string]string{
 	hooks.HostCodex: {
 		"view_image": "", "read": "", "read_file": "", "list_directory": "search",
@@ -45,14 +51,8 @@ var directTraceToolsByHost = map[string]map[string]string{
 	"claude": {
 		"read": "", "notebookread": "", "glob": "search", "grep": "search", "ls": "search",
 	},
-	hooks.HostTraeIDE: {
-		"read": "", "read_file": "", "get_file_content": "", "file_read": "",
-		"grep": "search", "glob": "search", "ls": "search", "list_directory": "search", "search": "search",
-	},
-	hooks.HostTraeX: {
-		"read": "", "read_file": "", "get_file_content": "", "file_read": "",
-		"grep": "search", "glob": "search", "ls": "search", "list_directory": "search", "search": "search",
-	},
+	hooks.HostTraeIDE: traeDirectTraceTools,
+	hooks.HostTraeX:   traeDirectTraceTools,
 	hooks.HostAntigravity: {
 		"view_file": "", "view_code_item": "", "grep_search": "search", "find_by_name": "search", "list_dir": "search",
 	},
@@ -74,21 +74,9 @@ func lowSignalAutoTrace(host string, fields map[string]any, command traceCommand
 		return false
 	}
 	name := traceCommandKey(traceTool(fields))
-	for _, key := range []string{"origin_function", "tool_name"} {
-		if value := fields[key]; value != nil {
-			text, ok := value.(string)
-			if !ok || strings.TrimSpace(text) != "" && traceCommandKey(text) != name {
-				return false
-			}
-		}
-	}
-	for _, key := range []string{"host", "agent_kind"} {
-		if value := fields[key]; value != nil {
-			text, ok := value.(string)
-			if !ok || strings.TrimSpace(text) != "" && traceAdmissionHost(text) != host {
-				return false
-			}
-		}
+	if !traceIdentityMatches(fields, name, traceCommandKey, "origin_function", "tool_name") ||
+		!traceIdentityMatches(fields, host, traceAdmissionHost, "host", "agent_kind") {
+		return false
 	}
 	if hooks.IsShellTraceTool(name) {
 		argv, literal := literalTraceArgv(command.Text)
@@ -109,6 +97,18 @@ func lowSignalAutoTrace(host string, fields map[string]any, command traceCommand
 		return true
 	}
 	return false
+}
+
+func traceIdentityMatches(fields map[string]any, expected string, normalize func(string) string, keys ...string) bool {
+	for _, key := range keys {
+		if value := fields[key]; value != nil {
+			text, ok := value.(string)
+			if !ok || strings.TrimSpace(text) != "" && normalize(text) != expected {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func traceAdmissionFailure(host string, fields map[string]any) bool {
@@ -164,20 +164,18 @@ func traceAdmissionParams(fields map[string]any, command, group string) bool {
 
 func passiveTraceParam(key string, value any, command, group string) bool {
 	key = traceCommandKey(key)
+	text, isText := value.(string)
 	if command != "" {
 		switch key {
 		case "command", "cmd", "commandline", "command_line", "input":
-			text, ok := value.(string)
-			return ok && !strings.ContainsAny(text, "\r\n") && strings.TrimSpace(text) == command
+			return isText && !strings.ContainsAny(text, "\r\n") && strings.TrimSpace(text) == command
 		case "shell":
-			text, _ := value.(string)
 			switch text {
 			case "sh", "bash", "zsh", "/bin/sh", "/bin/bash", "/bin/zsh":
 				return true
 			}
 		case "cwd", "workdir", "working_directory", "description", "session_id":
-			_, ok := value.(string)
-			return ok
+			return isText
 		case "timeout", "timeout_ms", "yield_time_ms", "max_output_tokens":
 			return traceNumberParam(value)
 		}
@@ -186,10 +184,9 @@ func passiveTraceParam(key string, value any, command, group string) bool {
 	switch key {
 	case "path", "file", "file_path", "filepath", "filename", "file_name", "directory", "dir", "cwd", "uri",
 		"notebook_path", "absolute_path", "target_file", "symbol", "code_item", "page_token", "cursor":
-		_, ok := value.(string)
-		return ok
+		return isText
 	case "offset", "limit", "start_line", "end_line", "start", "end", "line", "line_start", "line_end", "page", "page_size", "max_results":
-		if text, ok := value.(string); ok {
+		if isText {
 			return traceInteger.MatchString(text)
 		}
 		return traceNumberParam(value)
@@ -198,18 +195,12 @@ func passiveTraceParam(key string, value any, command, group string) bool {
 		return ok && len(bounds) == 2 && traceNumberParam(bounds[0]) && traceNumberParam(bounds[1])
 	case "paths":
 		paths, ok := value.([]any)
-		if !ok {
-			return false
-		}
-		for _, path := range paths {
-			if _, ok := path.(string); !ok {
-				return false
-			}
-		}
-		return true
+		return ok && !slices.ContainsFunc(paths, func(path any) bool {
+			_, isPath := path.(string)
+			return !isPath
+		})
 	case "query", "pattern", "glob", "filter", "include", "exclude", "file_type":
-		_, ok := value.(string)
-		return group == "search" && ok
+		return group == "search" && isText
 	case "recursive", "ignore_case", "case_sensitive", "hidden":
 		_, ok := value.(bool)
 		return group == "search" && ok
@@ -237,49 +228,39 @@ func literalTraceArgv(command string) ([]string, bool) {
 	for i := 0; i < len(command); i++ {
 		c := command[i]
 		switch {
-		case quote == '\'':
-			if c == quote {
-				quote = 0
-			} else {
-				word.WriteByte(c)
-			}
-		case c == '\\':
+		case c == quote:
+			quote = 0
+			continue
+		case c == '\\' && quote != '\'':
 			if i+1 == len(command) {
 				return nil, false
 			}
-			if quote == '"' && !strings.ContainsRune("$`\"\\", rune(command[i+1])) {
-				word.WriteByte(c)
-				continue
+			if quote != '"' || strings.ContainsRune("$`\"\\", rune(command[i+1])) {
+				i++
+				c = command[i]
 			}
-			i++
-			word.WriteByte(command[i])
-			started = true
 		case quote == '"':
-			switch c {
-			case quote:
-				quote = 0
-			case '$', '`':
+			if c == '$' || c == '`' {
 				return nil, false
-			default:
-				word.WriteByte(c)
 			}
-		default:
+		case quote == 0:
 			switch c {
 			case '\'', '"':
 				quote, started = c, true
+				continue
 			case ' ', '\t':
 				if started {
 					argv = append(argv, word.String())
 					word.Reset()
 					started = false
 				}
+				continue
 			case '$', '`', '|', '&', ';', '<', '>', '(', ')', '{', '}', '#', '~', '*', '?', '[', ']':
 				return nil, false
-			default:
-				word.WriteByte(c)
-				started = true
 			}
 		}
+		word.WriteByte(c)
+		started = true
 	}
 	if quote != 0 {
 		return nil, false
@@ -290,29 +271,35 @@ func literalTraceArgv(command string) ([]string, bool) {
 	if len(argv) == 0 {
 		return nil, false
 	}
-	name := path.Base(argv[0])
-	switch argv[0] {
-	case "/bin/" + name, "/usr/bin/" + name, "/opt/homebrew/bin/" + name:
-	case name:
-		if name == "" || strings.ContainsAny(name, "/=") {
-			return nil, false
-		}
-	default:
-		return nil, false
-	}
+	name := traceExecutable(argv[0])
 	switch name {
-	case "sh", "bash", "zsh", "env", "pwsh", "powershell", "powershell.exe", "functions.exec":
+	case "", "sh", "bash", "zsh", "env", "pwsh", "powershell", "powershell.exe", "functions.exec":
 		return nil, false
 	}
 	return argv, true
 }
 
+func traceExecutable(program string) string {
+	name := path.Base(program)
+	switch program {
+	case "/bin/" + name, "/usr/bin/" + name, "/opt/homebrew/bin/" + name:
+		return name
+	case name:
+		if !strings.ContainsAny(name, "/=") {
+			return name
+		}
+	}
+	return ""
+}
+
 type traceArgRule struct {
-	short      string
-	flags      string // space-separated exact flags
-	values     map[string]func(string) bool
-	numberFlag bool
-	separator  bool
+	short       string
+	flags       string // space-separated exact flags
+	values      map[string]func(string) bool
+	numberFlag  bool
+	separator   bool
+	optionModes map[string]traceArgMode
+	optionsOnly bool
 }
 
 var (
@@ -338,31 +325,44 @@ func (r traceArgRule) exact(arg string) bool {
 	return true
 }
 
-func (r traceArgRule) operands(args []string) ([]string, bool) {
+type traceArgMode uint8
+
+const (
+	traceExplicitPattern traceArgMode = 1 << iota
+	traceListFiles
+	traceListRefs
+)
+
+func (r traceArgRule) parse(args []string) ([]string, traceArgMode, bool) {
 	var operands []string
+	var mode traceArgMode
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" && r.separator {
-			return append(operands, args[i+1:]...), true
+			return append(operands, args[i+1:]...), mode, true
 		}
-		if arg == "" || !strings.HasPrefix(arg, "-") {
+		if !strings.HasPrefix(arg, "-") {
+			if r.optionsOnly {
+				return nil, 0, false
+			}
 			operands = append(operands, arg)
 			continue
 		}
+		mode |= r.optionModes[arg]
 		if r.exact(arg) || r.numberFlag && traceInteger.MatchString(arg[1:]) {
 			continue
 		}
 		validate := r.values[arg]
 		if validate == nil || i+1 == len(args) || !validate(args[i+1]) {
-			return nil, false
+			return nil, 0, false
 		}
 		i++
 	}
-	return operands, true
+	return operands, mode, true
 }
 
 func tracePaths(operands []string, minimum, maximum int) bool {
-	if len(operands) < minimum || maximum >= 0 && len(operands) > maximum {
+	if len(operands) < minimum || maximum > 0 && len(operands) > maximum {
 		return false
 	}
 	for _, operand := range operands {
@@ -377,134 +377,127 @@ func traceOptionValue(value string) bool {
 	return value != "" && !strings.HasPrefix(value, "-")
 }
 
+type traceCommandRule struct {
+	options traceArgRule
+	minimum int
+	maximum int // zero means no upper bound
+}
+
+func (r traceCommandRule) accepts(args []string) bool {
+	paths, _, ok := r.options.parse(args)
+	return ok && tracePaths(paths, r.minimum, r.maximum)
+}
+
+var traceLineCountOptions = map[string]func(string) bool{"-n": traceInteger.MatchString}
+
+var traceFileCommands = map[string]traceCommandRule{
+	"cat":   {options: traceArgRule{short: "nbs", separator: true}, minimum: 1},
+	"nl":    {options: traceArgRule{flags: "-ba", values: map[string]func(string) bool{"-b": func(v string) bool { return v == "a" }}}, minimum: 1},
+	"head":  {options: traceArgRule{numberFlag: true, values: traceLineCountOptions}, minimum: 1},
+	"tail":  {options: traceArgRule{numberFlag: true, values: traceLineCountOptions}, minimum: 1},
+	"ls":    {options: traceArgRule{short: "aAlh1FRStrd"}},
+	"tree":  {options: traceArgRule{values: map[string]func(string) bool{"-L": traceInteger.MatchString}}},
+	"wc":    {options: traceArgRule{short: "lwc"}},
+	"stat":  {minimum: 1},
+	"file":  {options: traceArgRule{short: "b"}, minimum: 1},
+	"which": {options: traceArgRule{short: "a"}, minimum: 1},
+	"diff":  {options: traceArgRule{short: "uqr"}, minimum: 2, maximum: 2},
+}
+
+var traceBatOptions = traceArgRule{short: "n", flags: "--plain"}
+
 func readOnlyTraceArgv(argv []string) bool {
 	if len(argv) == 0 {
 		return false
 	}
-	name, args := path.Base(argv[0]), argv[1:]
-	if argv[0] != name && argv[0] != "/bin/"+name && argv[0] != "/usr/bin/"+name && argv[0] != "/opt/homebrew/bin/"+name {
-		return false
-	}
+	name, args := traceExecutable(argv[0]), argv[1:]
 	switch name {
 	case "git":
 		return readOnlyTraceGit(args)
 	case "sed":
 		return len(args) >= 3 && args[0] == "-n" && traceSedPrint.MatchString(args[1]) &&
-			tracePaths(args[2:], 1, -1) && noTraceOptions(args[2:])
+			(traceCommandRule{minimum: 1}).accepts(args[2:])
 	case "find":
 		return readOnlyTraceFind(args)
 	case "rg", "grep":
 		return readOnlyTraceSearch(name, args)
-	}
-	rule := traceArgRule{}
-	minimum, maximum := 1, -1
-	switch name {
-	case "cat":
-		rule.short, rule.separator = "nbs", true
-	case "nl":
-		rule.flags = "-ba"
-		rule.values = map[string]func(string) bool{"-b": func(v string) bool { return v == "a" }}
-	case "bat":
-		rule.short, rule.flags = "n", "--plain"
-	case "head", "tail":
-		rule.numberFlag = true
-		rule.values = map[string]func(string) bool{"-n": traceInteger.MatchString}
-	case "ls":
-		rule.short, minimum = "aAlh1FRStrd", 0
-	case "tree":
-		rule.values, minimum = map[string]func(string) bool{"-L": traceInteger.MatchString}, 0
-	case "wc":
-		rule.short, minimum = "lwc", 0
-	case "stat":
-	case "file":
-		rule.short = "b"
 	case "pwd":
 		return len(args) == 0 || len(args) == 1 && args[0] == "-P"
-	case "which":
-		rule.short = "a"
-	case "diff":
-		rule.short, minimum, maximum = "uqr", 2, 2
-	default:
-		return false
+	case "bat":
+		paths, _, ok := traceBatOptions.parse(args)
+		return ok && tracePaths(paths, 1, 0) && paths[0] != "cache"
 	}
-	operands, ok := rule.operands(args)
-	return ok && tracePaths(operands, minimum, maximum) &&
-		(name != "bat" || len(operands) == 0 || operands[0] != "cache")
+	rule, ok := traceFileCommands[name]
+	return ok && rule.accepts(args)
 }
 
-func noTraceOptions(args []string) bool {
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") {
-			return false
-		}
-	}
-	return true
+var traceFindOptions = traceArgRule{
+	flags: "-print -print0", optionsOnly: true,
+	values: map[string]func(string) bool{
+		"-name": traceOptionValue, "-iname": traceOptionValue, "-path": traceOptionValue,
+		"-maxdepth": traceInteger.MatchString, "-mindepth": traceInteger.MatchString,
+		"-type": func(v string) bool { return len(v) == 1 && strings.Contains("bcdflps", v) },
+	},
 }
 
 func readOnlyTraceFind(args []string) bool {
 	paths := 0
 	for paths < len(args) && traceOptionValue(args[paths]) && args[paths] != "!" {
-		// An escaped or quoted parenthesis is still a find primary.
-		if args[paths] == "(" || args[paths] == ")" || args[paths] == "," {
+		switch args[paths] {
+		case "(", ")", ",":
 			return false
 		}
 		paths++
 	}
-	if paths == 0 {
-		return false
-	}
-	for i := paths; i < len(args); i++ {
-		switch args[i] {
-		case "-print", "-print0":
-			continue
-		case "-name", "-iname", "-path", "-type", "-maxdepth", "-mindepth":
-			if i+1 == len(args) || !traceOptionValue(args[i+1]) {
-				return false
-			}
-			if (args[i] == "-maxdepth" || args[i] == "-mindepth") && !traceInteger.MatchString(args[i+1]) {
-				return false
-			}
-			if args[i] == "-type" && (len(args[i+1]) != 1 || !strings.Contains("bcdflps", args[i+1])) {
-				return false
-			}
-			i++
-		default:
-			return false
-		}
-	}
-	return true
+	_, _, ok := traceFindOptions.parse(args[paths:])
+	return paths > 0 && ok
 }
 
+var traceSearchOptions = map[string]traceArgRule{
+	"grep": {
+		short: "niFEwlHr", separator: true,
+		values:      map[string]func(string) bool{"-e": anyTracePattern},
+		optionModes: map[string]traceArgMode{"-e": traceExplicitPattern},
+	},
+	// ripgrep's -E selects an encoding and -r replaces matches.
+	"rg": {
+		short: "niFwlH", flags: "--hidden --files", separator: true,
+		values:      map[string]func(string) bool{"-e": anyTracePattern, "-g": traceOptionValue},
+		optionModes: map[string]traceArgMode{"-e": traceExplicitPattern, "--files": traceListFiles},
+	},
+}
+
+func anyTracePattern(string) bool { return true }
+
 func readOnlyTraceSearch(name string, args []string) bool {
-	explicitPattern, files := false, false
-	rule := traceArgRule{short: "niFEwlHr", separator: true}
-	rule.values = map[string]func(string) bool{"-e": func(string) bool {
-		explicitPattern = true
-		return true
-	}}
-	if name == "rg" {
-		// ripgrep's -E selects an encoding and -r replaces matches.
-		rule.short, rule.flags = "niFwlH", "--hidden --files"
-		rule.values["-g"] = traceOptionValue
-		// Track --files only when consumed as an option, including when an
-		// argument to -e or -g happens to have that spelling.
-		for i := 0; i < len(args) && args[i] != "--"; i++ {
-			switch args[i] {
-			case "-e", "-g":
-				i++
-			case "--files":
-				files = true
-			}
-		}
-	}
-	operands, ok := rule.operands(args)
-	if !ok || files && explicitPattern {
+	operands, mode, ok := traceSearchOptions[name].parse(args)
+	if !ok || mode == traceExplicitPattern|traceListFiles {
 		return false
 	}
-	if files || explicitPattern {
-		return tracePaths(operands, 0, -1)
+	if mode != 0 {
+		return tracePaths(operands, 0, 0)
 	}
-	return len(operands) > 0 && tracePaths(operands[1:], 0, -1)
+	return len(operands) > 0 && tracePaths(operands[1:], 0, 0)
+}
+
+var traceListRefModes = map[string]traceArgMode{"--list": traceListRefs, "-l": traceListRefs}
+
+var traceGitCommands = map[string]traceCommandRule{
+	"status": {options: traceArgRule{short: "sb", flags: "--short --porcelain --branch", separator: true}},
+	"log": {options: traceArgRule{
+		flags: "--oneline --stat --name-only --name-status --abbrev-ref", separator: true, numberFlag: true,
+		values: map[string]func(string) bool{"-n": traceInteger.MatchString, "-L": traceLineRange.MatchString},
+	}},
+	"diff":      {options: traceArgRule{flags: "--stat --name-only --name-status --cached --staged --exit-code", separator: true}},
+	"show":      {options: traceArgRule{flags: "--oneline --stat --name-only --name-status", separator: true}},
+	"rev-parse": {options: traceArgRule{flags: "--show-toplevel --abbrev-ref --short"}},
+	"ls-files":  {options: traceArgRule{separator: true}},
+	"blame":     {options: traceArgRule{separator: true, values: map[string]func(string) bool{"-L": traceLineRange.MatchString}}, minimum: 1, maximum: 2},
+}
+
+var traceGitRefOptions = map[string]traceArgRule{
+	"branch": {flags: "--list -l -a -r -v -vv", optionModes: traceListRefModes},
+	"tag":    {flags: "--list -l", optionModes: traceListRefModes},
 }
 
 func readOnlyTraceGit(args []string) bool {
@@ -514,45 +507,15 @@ func readOnlyTraceGit(args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
-	rule := traceArgRule{separator: true}
-	switch args[0] {
-	case "status":
-		rule.short, rule.flags = "sb", "--short --porcelain --branch"
-	case "log":
-		rule.flags = "--oneline --stat --name-only --name-status --abbrev-ref"
-		rule.numberFlag = true
-		rule.values = map[string]func(string) bool{"-n": traceInteger.MatchString, "-L": traceLineRange.MatchString}
-	case "diff":
-		rule.flags = "--stat --name-only --name-status --cached --staged --exit-code"
-	case "show":
-		rule.flags = "--oneline --stat --name-only --name-status"
-	case "rev-parse":
-		rule.flags, rule.separator = "--show-toplevel --abbrev-ref --short", false
-	case "ls-files":
-	case "blame":
-		rule.values = map[string]func(string) bool{"-L": traceLineRange.MatchString}
-	case "branch", "tag":
-		list := false
-		rule.separator = false
-		rule.flags = "--list -l"
-		if args[0] == "branch" {
-			rule.flags += " -a -r -v -vv"
-		}
-		for _, arg := range args[1:] {
-			list = list || arg == "--list" || arg == "-l"
-		}
-		operands, ok := rule.operands(args[1:])
-		return ok && (len(operands) == 0 || list && tracePaths(operands, 1, -1))
-	case "config":
-		options := args[1:]
-		return len(options) == 1 && (options[0] == "--list" || options[0] == "-l") ||
-			len(options) == 2 && options[0] == "--get" && traceOptionValue(options[1])
-	default:
-		return false
+	name, args := args[0], args[1:]
+	if name == "config" {
+		return len(args) == 1 && (args[0] == "--list" || args[0] == "-l") ||
+			len(args) == 2 && args[0] == "--get" && traceOptionValue(args[1])
 	}
-	operands, ok := rule.operands(args[1:])
-	if args[0] == "blame" && (len(operands) < 1 || len(operands) > 2) {
-		return false
+	if refs, ok := traceGitRefOptions[name]; ok {
+		paths, mode, valid := refs.parse(args)
+		return valid && (len(paths) == 0 || mode == traceListRefs && tracePaths(paths, 1, 0))
 	}
-	return ok && tracePaths(operands, 0, -1)
+	rule, ok := traceGitCommands[name]
+	return ok && rule.accepts(args)
 }

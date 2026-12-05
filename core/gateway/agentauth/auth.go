@@ -102,14 +102,15 @@ func (a *Authenticator) readSecret(path string) (string, error) {
 }
 
 func (a *Authenticator) Authenticate(ctx context.Context, tokens ...string) (Result, error) {
-	validTokens := make([]string, 0, len(tokens))
+	digests := make([][sha256.Size]byte, 0, len(tokens))
 	for _, token := range tokens {
 		if token != "" && len(token) <= maxSecretBytes {
-			validTokens = append(validTokens, token)
+			digests = append(digests, sha256.Sum256([]byte(token)))
 		}
 	}
-	if len(validTokens) == 0 {
-		return Result{Status: StatusNotRegistered, Code: "agent_not_registered"}, nil
+	unregistered := Result{Status: StatusNotRegistered, Code: "agent_not_registered"}
+	if len(digests) == 0 {
+		return unregistered, nil
 	}
 	all, err := a.store.ListAgents(ctx, true)
 	if err != nil {
@@ -118,28 +119,25 @@ func (a *Authenticator) Authenticate(ctx context.Context, tokens ...string) (Res
 	var matched domain.Agent
 	active, retired := 0, false
 	for _, ag := range all {
-		secrets := make([]string, 0, 3)
-		if memTok := a.tokens[ag.ID]; memTok != "" {
-			secrets = append(secrets, memTok)
+		secrets := [3]string{a.tokens[ag.ID]}
+		for i, path := range [2]string{ag.KeyFile, ag.ControlTokenFile} {
+			if value, err := a.readSecret(path); err == nil {
+				secrets[i+1] = value
+			}
 		}
-		for _, path := range []string{ag.KeyFile, ag.ControlTokenFile} {
-			if path == "" {
+		// Compare every credential before classifying the agent. A later agent may
+		// present an ambiguous or retired credential.
+		found := 0
+		for _, secret := range secrets {
+			if secret == "" {
 				continue
 			}
-			// Only a verified private file can contribute an agent credential.
-			if value, err := a.readSecret(path); err == nil {
-				secrets = append(secrets, value)
+			key := sha256.Sum256([]byte(secret))
+			for _, digest := range digests {
+				found |= subtle.ConstantTimeCompare(digest[:], key[:])
 			}
 		}
-		found := false
-		for _, token := range validTokens {
-			for _, key := range secrets {
-				if SecretMatch(token, key) {
-					found = true
-				}
-			}
-		}
-		if !found {
+		if found == 0 {
 			continue
 		}
 		if ag.Archived || strings.TrimSpace(ag.RetiredAt) != "" {
@@ -156,7 +154,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, tokens ...string) (Res
 	case active > 1:
 		return Result{Status: StatusAmbiguous, Code: "agent_ambiguous"}, nil
 	default:
-		return Result{Status: StatusNotRegistered, Code: "agent_not_registered"}, nil
+		return unregistered, nil
 	}
 }
 
@@ -188,7 +186,6 @@ func statStamp(st *syscall.Stat_t) fileStamp {
 }
 
 type secretFileEntry struct {
-	info  os.FileInfo
 	stamp fileStamp
 	value string
 }
@@ -216,7 +213,7 @@ func (c *SecretFileCache) Read(path string) (string, error) {
 	stamp := statStamp(rawStamp)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if cached, ok := c.entries[path]; ok && os.SameFile(info, cached.info) && cached.stamp == stamp {
+	if cached, ok := c.entries[path]; ok && cached.stamp == stamp {
 		return cached.value, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSecretBytes+1))
@@ -231,14 +228,13 @@ func (c *SecretFileCache) Read(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if afterRaw, ok := after.Sys().(*syscall.Stat_t); ok && statStamp(afterRaw) == stamp {
-		if c.entries == nil || len(c.entries) >= 1024 {
-			c.entries = make(map[string]secretFileEntry)
-		}
-		c.entries[path] = secretFileEntry{info: info, stamp: stamp, value: value}
-	} else {
+	if afterRaw, ok := after.Sys().(*syscall.Stat_t); !ok || statStamp(afterRaw) != stamp {
 		return "", domain.ErrConflict
 	}
+	if c.entries == nil || len(c.entries) >= 1024 {
+		c.entries = make(map[string]secretFileEntry)
+	}
+	c.entries[path] = secretFileEntry{stamp: stamp, value: value}
 	return value, nil
 }
 

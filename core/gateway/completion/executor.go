@@ -2,6 +2,7 @@ package completion
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -94,36 +95,33 @@ func DefaultMemlaneBridgeOptions(opts *bridge.ExecOptions) {
 }
 
 func NewExecutor(cfg ExecutorConfig) (*Executor, error) {
-	if cfg.MaxConcurrency == 0 {
-		cfg.MaxConcurrency = DefaultBridgeMaxConcurrency
-	}
-	if cfg.MaxInflight == 0 {
-		cfg.MaxInflight = MaxBridgeConcurrencyLimit
-	}
+	cfg.MaxConcurrency = cmp.Or(cfg.MaxConcurrency, DefaultBridgeMaxConcurrency)
+	cfg.MaxInflight = cmp.Or(cfg.MaxInflight, MaxBridgeConcurrencyLimit)
 	if cfg.MaxConcurrency < 1 || cfg.MaxConcurrency > cfg.MaxInflight || cfg.MaxInflight > MaxBridgeConcurrencyLimit {
 		return nil, errors.New("completion concurrency or inflight limit invalid")
 	}
-	if cfg.MaxBodyBytes == 0 {
-		cfg.MaxBodyBytes = bridge.MaxBodyBytes
-	}
-	if cfg.IdleTimeout == 0 {
-		cfg.IdleTimeout = bridge.DefaultIdleTimeout
-	}
+	cfg.MaxBodyBytes = cmp.Or(cfg.MaxBodyBytes, bridge.MaxBodyBytes)
+	cfg.IdleTimeout = cmp.Or(cfg.IdleTimeout, bridge.DefaultIdleTimeout)
 	if cfg.MaxBodyBytes < 0 || cfg.IdleTimeout < 0 {
 		return nil, errors.New("completion body or idle limit invalid")
 	}
 	if cfg.Executor == nil {
 		cfg.Executor = bridge.Execute
 	}
-	if cfg.TurnTimeout == 0 {
-		cfg.TurnTimeout = bridge.DefaultTurnTimeout
-	}
-	if cfg.TurnTimeout < 0 || cfg.TurnTimeout > bridge.MaxTurnTimeout {
-		return nil, gatewayError("bridge_turn_timeout_invalid", 400)
+	if err := normalizeTurnTimeout(&cfg.TurnTimeout); err != nil {
+		return nil, err
 	}
 	e := &Executor{cfg: cfg, effectiveLimit: cfg.MaxConcurrency}
 	e.slotCond = sync.NewCond(&e.slotMu)
 	return e, nil
+}
+
+func normalizeTurnTimeout(timeout *time.Duration) error {
+	*timeout = cmp.Or(*timeout, bridge.DefaultTurnTimeout)
+	if *timeout < 0 || *timeout > bridge.MaxTurnTimeout {
+		return gatewayError("bridge_turn_timeout_invalid", 400)
+	}
+	return nil
 }
 
 func (e *Executor) effectiveLimitFor(active *ActiveProfile) int {
@@ -131,13 +129,7 @@ func (e *Executor) effectiveLimitFor(active *ActiveProfile) int {
 	if active != nil && active.MaxConcurrency > 0 {
 		limit = active.MaxConcurrency
 	}
-	if limit < 1 {
-		limit = 1
-	}
-	if limit > e.cfg.MaxInflight {
-		limit = e.cfg.MaxInflight
-	}
-	return limit
+	return min(max(limit, 1), e.cfg.MaxInflight)
 }
 
 func (e *Executor) applyEffectiveLimit(limit int, seq uint64) bool {
@@ -146,12 +138,10 @@ func (e *Executor) applyEffectiveLimit(limit int, seq uint64) bool {
 	if seq < e.appliedSeq {
 		return false
 	}
-	e.appliedSeq = seq
-	if limit > e.effectiveLimit {
-		e.effectiveLimit = limit
+	increased := limit > e.effectiveLimit
+	e.appliedSeq, e.effectiveLimit = seq, limit
+	if increased {
 		e.slotCond.Broadcast()
-	} else {
-		e.effectiveLimit = limit
 	}
 	return true
 }
@@ -169,21 +159,17 @@ func (e *Executor) slotExceeded(limit int) bool {
 }
 
 func (e *Executor) resolveAndSyncLimit(ctx context.Context) (*ActiveProfile, string, int, error) {
-	for attempt := range 2 {
+	for attempt := 0; ; attempt++ {
 		seq := e.resolveSeq.Add(1)
-		active, stamp, err := e.resolve(ctx)
+		active, stamp, err := resolveProfile(ctx, e.cfg.Gate)
 		if err != nil {
 			return nil, "", 0, err
 		}
 		limit := e.effectiveLimitFor(active)
-		if e.applyEffectiveLimit(limit, seq) || attempt == 1 {
-			return active, stamp, limit, nil
-		}
-		if e.currentLimit() == limit {
+		if e.applyEffectiveLimit(limit, seq) || attempt == 1 || e.currentLimit() == limit {
 			return active, stamp, limit, nil
 		}
 	}
-	return nil, "", 0, gatewayError("bridge_profile_mismatch", 409)
 }
 
 func (e *Executor) acquireSlot(ctx context.Context) bool {
@@ -250,13 +236,11 @@ func checkProfile(input *ActiveProfile) (*ActiveProfile, string, error) {
 	} else {
 		defaults = *active.Defaults
 	}
-	if defaults.Model == "" {
+	if defaults.Model == "" || !active.FollowAgentDefaults && defaults.Model != active.Model {
 		return nil, "", gatewayError("bridge_profile_mismatch", 409)
 	}
 	if active.FollowAgentDefaults {
 		active.Model = defaults.Model
-	} else if defaults.Model != active.Model {
-		return nil, "", gatewayError("bridge_profile_mismatch", 409)
 	}
 	provider := map[string]string{"codex": "openai", "traex": "trae", "antigravity": "google"}[active.BridgeKind]
 	if active.BridgeKind == "pi" {
@@ -265,10 +249,8 @@ func checkProfile(input *ActiveProfile) (*ActiveProfile, string, error) {
 			return nil, "", gatewayError("bridge_profile_mismatch", 409)
 		}
 	}
-	if defaults.Provider != "" && defaults.Provider != provider {
-		return nil, "", gatewayError("bridge_profile_mismatch", 409)
-	}
-	if !active.FollowAgentDefaults && active.BridgeProvider != "" && active.BridgeProvider != provider {
+	if defaults.Provider != "" && defaults.Provider != provider ||
+		!active.FollowAgentDefaults && active.BridgeProvider != "" && active.BridgeProvider != provider {
 		return nil, "", gatewayError("bridge_profile_mismatch", 409)
 	}
 	if active.LauncherDir == "" {
@@ -279,34 +261,34 @@ func checkProfile(input *ActiveProfile) (*ActiveProfile, string, error) {
 	return &active, fingerprint, nil
 }
 
-func (e *Executor) resolve(ctx context.Context) (active *ActiveProfile, stamp string, err error) {
+func resolveProfile(ctx context.Context, gate ActiveProfileGate) (active *ActiveProfile, stamp string, err error) {
+	if ctx.Err() != nil {
+		return nil, "", admissionCancelled(ctx)
+	}
 	defer func() {
 		if ctx.Err() != nil {
 			active, stamp, err = nil, "", admissionCancelled(ctx)
 		}
 	}()
-	if ctx.Err() != nil {
-		return nil, "", admissionCancelled(ctx)
-	}
-	switch gate := e.cfg.Gate.(type) {
+	switch gate := gate.(type) {
+	case nil:
+		return nil, "", gatewayError("bridge_inactive", 503)
 	case StaticProfileGate:
 		return checkProfile(gate.Profile)
 	case *StaticProfileGate:
-		if gate != nil {
-			return checkProfile(gate.Profile)
+		if gate == nil {
+			return nil, "", gatewayError("bridge_inactive", 503)
 		}
+		return checkProfile(gate.Profile)
 	}
-	if e.cfg.Gate == nil {
-		return nil, "", gatewayError("bridge_inactive", 503)
-	}
-	gate := reflect.ValueOf(e.cfg.Gate)
-	switch gate.Kind() {
+	value := reflect.ValueOf(gate)
+	switch value.Kind() {
 	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
-		if gate.IsNil() {
+		if value.IsNil() {
 			return nil, "", gatewayError("bridge_inactive", 503)
 		}
 	}
-	profile, err := e.cfg.Gate.ResolveActive(ctx)
+	profile, err := gate.ResolveActive(ctx)
 	if err != nil {
 		var safe *bridge.BridgeError
 		if errors.As(err, &safe) && safe != nil {
@@ -366,10 +348,7 @@ func (e *Executor) execute(ctx context.Context, input ExecuteRequest, readBody f
 			return ExecuteResult{}, err
 		}
 	}
-	req, err := e.parseRequest(active, input)
-	if ctx.Err() != nil {
-		return ExecuteResult{}, admissionCancelled(ctx)
-	}
+	req, err := e.parseRequest(ctx, active, input)
 	if err != nil {
 		return ExecuteResult{}, err
 	}
@@ -390,15 +369,13 @@ func (e *Executor) execute(ctx context.Context, input ExecuteRequest, readBody f
 			return ExecuteResult{}, admissionCancelled(ctx)
 		}
 		queued, queuedStamp, queuedLimit, err = e.resolveAndSyncLimit(ctx)
+		if err == nil && !e.slotExceeded(queuedLimit) {
+			break
+		}
+		e.releaseSlot()
 		if err != nil {
-			e.releaseSlot()
 			return ExecuteResult{}, err
 		}
-		if e.slotExceeded(queuedLimit) {
-			e.releaseSlot()
-			continue
-		}
-		break
 	}
 	defer e.releaseSlot()
 	if active.FollowAgentDefaults != queued.FollowAgentDefaults || active.SelectionDigest != queued.SelectionDigest ||
@@ -406,57 +383,50 @@ func (e *Executor) execute(ctx context.Context, input ExecuteRequest, readBody f
 		active.Executable != queued.Executable || active.ExpectedFingerprint != queued.ExpectedFingerprint {
 		return ExecuteResult{}, gatewayError("bridge_profile_mismatch", 409)
 	}
-	if active.FollowAgentDefaults {
+	switch {
+	case active.FollowAgentDefaults:
 		// Freeze the live Agent model snapshot upon entering the execution slot.
 		active = queued
-	} else {
-		if active.BridgeProvider != queued.BridgeProvider || active.Model != queued.Model {
-			return ExecuteResult{}, gatewayError("bridge_profile_mismatch", 409)
-		}
-		if stamp != queuedStamp {
-			return ExecuteResult{}, gatewayError("generation_bridge_changed_revalidate", 409)
-		}
+	case active.BridgeProvider != queued.BridgeProvider || active.Model != queued.Model:
+		return ExecuteResult{}, gatewayError("bridge_profile_mismatch", 409)
+	case stamp != queuedStamp:
+		return ExecuteResult{}, gatewayError("generation_bridge_changed_revalidate", 409)
 	}
 	return e.run(ctx, active, req, len(input.RawBody), admittedAt, waitDur, queuedLimit, &e.admitted)
 }
 
 func (e *Executor) ExecuteWithProfile(ctx context.Context, candidate *ActiveProfile, req ExecuteRequest) (ExecuteResult, error) {
-	if ctx.Err() != nil {
-		return ExecuteResult{}, admissionCancelled(ctx)
-	}
-	active, _, err := checkProfile(candidate)
-	if ctx.Err() != nil {
-		return ExecuteResult{}, admissionCancelled(ctx)
-	}
+	active, _, err := resolveProfile(ctx, StaticProfileGate{Profile: candidate})
 	if err != nil {
 		return ExecuteResult{}, err
 	}
-	parsed, err := e.parseRequest(active, req)
-	if ctx.Err() != nil {
-		return ExecuteResult{}, admissionCancelled(ctx)
-	}
+	parsed, err := e.parseRequest(ctx, active, req)
 	if err != nil {
 		return ExecuteResult{}, err
 	}
 	return e.run(ctx, active, parsed, len(req.RawBody), time.Now(), 0, 1, nil)
 }
 
-func (e *Executor) parseRequest(active *ActiveProfile, req ExecuteRequest) (*bridge.ParsedRequest, error) {
-	if req.RawBody == nil && req.Parsed != nil {
-		return req.Parsed, nil
-	}
+func (e *Executor) parseRequest(ctx context.Context, active *ActiveProfile, req ExecuteRequest) (*bridge.ParsedRequest, error) {
+	parsed := req.Parsed
+	var err error
 	// A supplied wire payload is authoritative for model and schema validation.
-	raw := req.RawBody
-	expectedModel := active.Model
-	if active.FollowAgentDefaults && active.RouteModel != "" && active.RouteModel != active.Model {
-		var envelope struct {
-			Model string `json:"model"`
+	if req.RawBody != nil || parsed == nil {
+		expectedModel := active.Model
+		if active.FollowAgentDefaults && active.RouteModel != "" && active.RouteModel != active.Model {
+			var envelope struct {
+				Model string `json:"model"`
+			}
+			if json.Unmarshal(req.RawBody, &envelope) == nil && envelope.Model == active.RouteModel {
+				expectedModel = active.RouteModel
+			}
 		}
-		if json.Unmarshal(raw, &envelope) == nil && envelope.Model == active.RouteModel {
-			expectedModel = active.RouteModel
-		}
+		parsed, err = bridge.ParseChatRequest(req.RawBody, expectedModel, e.cfg.MaxBodyBytes)
 	}
-	return bridge.ParseChatRequest(raw, expectedModel, e.cfg.MaxBodyBytes)
+	if ctx.Err() != nil {
+		return nil, admissionCancelled(ctx)
+	}
+	return parsed, err
 }
 
 func (e *Executor) run(ctx context.Context, active *ActiveProfile, req *bridge.ParsedRequest, bodyBytes int, admittedAt time.Time, waitDur time.Duration, limit int, admitted *atomic.Int32) (ExecuteResult, error) {
@@ -473,17 +443,12 @@ func (e *Executor) run(ctx context.Context, active *ActiveProfile, req *bridge.P
 	if ctx.Err() != nil {
 		return ExecuteResult{}, admissionCancelled(ctx)
 	}
-	if opts.IdleTimeout == 0 {
-		opts.IdleTimeout = bridge.DefaultIdleTimeout
-	}
+	opts.IdleTimeout = cmp.Or(opts.IdleTimeout, bridge.DefaultIdleTimeout)
 	if opts.IdleTimeout < 0 {
 		return ExecuteResult{}, gatewayError("bridge_idle_timeout_invalid", 400)
 	}
-	if opts.TurnTimeout == 0 {
-		opts.TurnTimeout = bridge.DefaultTurnTimeout
-	}
-	if opts.TurnTimeout < 0 || opts.TurnTimeout > bridge.MaxTurnTimeout {
-		return ExecuteResult{}, gatewayError("bridge_turn_timeout_invalid", 400)
+	if err := normalizeTurnTimeout(&opts.TurnTimeout); err != nil {
+		return ExecuteResult{}, err
 	}
 	reqClock := bridge.NewExecutionClock(opts.IdleTimeout, opts.TurnTimeout)
 	opts.OnTrace = e.cfg.OnTrace
