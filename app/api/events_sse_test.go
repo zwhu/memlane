@@ -17,15 +17,15 @@ import (
 func TestEventStreamClientAuthRealtimeAndLastEventIDReplay(t *testing.T) {
 	const token = "sse-client-test-token-secret-1234"
 	var (
-		mu             sync.Mutex
-		connectCount   int
-		lastEventIDs   []string
-		authHeaders    []string
+		mu           sync.Mutex
+		connectCount int
+		lastEventIDs []string
+		authHeaders  []string
 	)
 	secondConnected := make(chan struct{}, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/events" {
+		if r.URL.Path != "/api/events" {
 			http.NotFound(w, r)
 			return
 		}

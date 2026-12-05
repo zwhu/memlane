@@ -25,7 +25,7 @@ const (
 
 var errSSEUnsupported = errors.New("sse endpoint unsupported")
 
-// GatewayEvent is a redacted real-time change notification received from GET /v1/events.
+// GatewayEvent is a redacted real-time change notification received from GET /api/events.
 type GatewayEvent struct {
 	Seq         uint64 `json:"seq"`
 	DaemonEpoch string `json:"daemon_epoch"`
@@ -35,7 +35,7 @@ type GatewayEvent struct {
 	RawID       string `json:"-"`
 }
 
-// EventConnected is the initial handshake frame emitted on GET /v1/events.
+// EventConnected is the initial handshake frame emitted on GET /api/events.
 type EventConnected struct {
 	DaemonEpoch string `json:"daemon_epoch"`
 	HeadSeq     uint64 `json:"head_seq"`
@@ -71,7 +71,7 @@ type EventStreamConfig struct {
 	OnModeChange func(fallback bool, reason string)
 }
 
-// EventStreamClient maintains an authenticated SSE connection to GET /v1/events,
+// EventStreamClient maintains an authenticated SSE connection to GET /api/events,
 // falls back to polling when SSE is unsupported or repeatedly unavailable, and
 // probes periodically to recover SSE.
 type EventStreamClient struct {
@@ -193,7 +193,7 @@ func (c *EventStreamClient) LastEventID() string {
 	return c.lastEventID
 }
 
-// Run streams events from GET /v1/events until ctx is cancelled, automatically
+// Run streams events from GET /api/events until ctx is cancelled, automatically
 // reconnecting with Last-Event-ID and falling back to polling when needed.
 func (c *EventStreamClient) Run(ctx context.Context) {
 	if ctx == nil {
@@ -287,7 +287,7 @@ func (c *EventStreamClient) connectOnce(ctx context.Context) sseConnectResult {
 	if err != nil {
 		return sseConnectResult{err: err}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/events", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/events", nil)
 	if err != nil {
 		return sseConnectResult{err: err}
 	}
@@ -335,11 +335,11 @@ func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) s
 	reader := bufio.NewReader(body)
 	started := time.Now()
 	var (
-		frame               sseFrame
-		dataLines           []string
-		sawConnected        bool
-		sawPayload          bool
-		pendingEpochResync  *EventResync
+		frame              sseFrame
+		dataLines          []string
+		sawConnected       bool
+		sawPayload         bool
+		pendingEpochResync *EventResync
 	)
 
 	flushPendingEpochResync := func() {

@@ -24,15 +24,15 @@ func TestRawRecordsScrollAppendsStableSnapshotAndRefreshes(t *testing.T) {
 	var firstPages, cursorPages atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/projects/p/raw-records":
+		case "/api/raw-records":
 			q := r.URL.Query()
 			check(t, !(q.Get("kind") != "all" || q.Get("limit") != "30"), "unexpected raw page request", q)
-			resp := v2RawRecordsResponse{DatasetID: "ds", CacheReady: true}
+			resp := api.RawRecordsPage{}
 			addDoc := func(id, date string) {
-				resp.Items = append(resp.Items, v2RawRecordItem{ItemKind: "document",
-					Document: &Document{ID: id, Dataset: "ds", Name: id + ".md", Created: date}})
+				resp.Items = append(resp.Items, api.RawItem{Kind: "document",
+					DocID: id, DatasetID: "ds", DocName: id + ".md", CreatedAt: date})
 			}
 			start, end := 0, 30
 			switch q.Get("cursor") {
@@ -58,9 +58,8 @@ func TestRawRecordsScrollAppendsStableSnapshotAndRefreshes(t *testing.T) {
 			}
 			resp.HasMore = resp.NextCursor != ""
 			writeJSON(w, resp)
-		case "/v1/datasets/ds/documents/raw-00/body":
-			body := "keep reading"
-			writeJSON(w, v2DocumentBodyResponse{ID: "raw-00", DatasetID: "ds", Body: &body})
+		case "/api/knowledge/ds/raw-00/body":
+			writeJSON(w, api.DocumentBody{DocumentID: "raw-00", DatasetID: "ds", Content: "keep reading"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -146,17 +145,18 @@ func TestRawRecordsColdStartAndSessionOpenPerformanceBudget(t *testing.T) {
 			ToolCalls: 42,
 		})
 	}
-	items := make([]v2RawRecordItem, 0, 30)
+	items := make([]api.RawItem, 0, 30)
 	for _, row := range sessions[:25] {
-		items = append(items, v2RawRecordItem{ItemKind: "session", Session: &v2RawSessionEntry{
-			Session: row.Session, Label: row.Label, MsgCount: row.MsgCount, ToolCalls: row.ToolCalls,
-		}})
+		items = append(items, api.RawItem{
+			Kind: "session", SessionID: row.ID, DatasetID: row.Dataset, UserID: row.User, AgentID: row.Agent,
+			LastActivityAt: row.Updated, Label: row.Label, MsgCount: row.MsgCount, ToolCalls: row.ToolCalls,
+		})
 	}
 	for _, doc := range docs[:5] {
-		items = append(items, v2RawRecordItem{ItemKind: "document", Document: &doc})
+		items = append(items, api.RawItem{Kind: "document", DocID: doc.ID, DatasetID: doc.Dataset, DocName: doc.Name, CreatedAt: doc.Created})
 	}
-	payload, err := json.Marshal(v2RawRecordsResponse{
-		DatasetID: "ds-main", CacheReady: true, Items: items, HasMore: true, NextCursor: "next",
+	payload, err := json.Marshal(api.RawRecordsPage{
+		Items: items, HasMore: true, NextCursor: "next",
 	})
 	requireNoErr(t, err)
 
@@ -166,15 +166,13 @@ func TestRawRecordsColdStartAndSessionOpenPerformanceBudget(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/api/capabilities":
+			http.NotFound(w, r)
 		case r.URL.Path == "/api/raw-records":
-			http.NotFound(w, r)
-		case r.URL.Path == "/v1/capabilities":
-			http.NotFound(w, r)
-		case r.URL.Path == "/v1/projects/p1/raw-records":
 			rawRecordsCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(payload)
-		case r.URL.Path == "/v1/raw-records/session-history":
+		case r.URL.Path == "/api/raw-records/session-history":
 			rawHistoryCalls.Add(1)
 			sid := r.URL.Query().Get("session_id")
 			page := SessionHistoryPage{
@@ -621,7 +619,7 @@ func TestRawPagePreservesSubagentPreviewAndOrphanFlags(t *testing.T) {
 	client := ProjectControlClient{Config: ProjectControlConfig{URL: server.URL, ManagementTokenFile: tokenFile}}
 	resp, err := client.rawPage(context.Background(), "p-sub", "session", "")
 	requireNoErr(t, err)
-	items, err := v2RawRecordsToItems("ds-sub", resp)
+	items, err := rawRecordsToItems("ds-sub", resp)
 	requireNoErr(t, err)
 	requiref(t, len(items) == 2, "expected 2 items, got %d: %+v", len(items), items)
 	parent := items[0]
@@ -642,65 +640,64 @@ func TestScalingP1RawRecordsCursorV2AndSubagentChildrenPagination(t *testing.T) 
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureRawRecords},
+				Features: []string{"raw_records_v2"},
 			})
-		case "/v1/projects/p1/raw-records":
+		case "/api/raw-records":
 			cursor := r.URL.Query().Get("cursor")
 			pageIdx := 0
 			if cursor != "" {
 				_, _ = fmt.Sscanf(cursor, "raw-%d", &pageIdx)
 			}
-			items := make([]v2RawRecordItem, 0, 30)
+			items := make([]api.RawItem, 0, 30)
 			for i := 0; i < 30; i++ {
 				sid := fmt.Sprintf("codex_s-%04d", pageIdx*30+i)
-				entry := &v2RawSessionEntry{
-					Session:  Session{ID: sid, Dataset: "ds-1", User: "u1", Agent: "codex", Updated: "2026-11-21T10:00:00Z"},
-					Label:    "会话 " + sid,
-					MsgCount: 3,
+				entry := api.RawItem{
+					Kind:           "session",
+					SessionID:      sid,
+					DatasetID:      "ds-1",
+					ProjectID:      "p1",
+					UserID:         "u1",
+					AgentID:        "codex",
+					LastActivityAt: "2026-11-21T10:00:00Z",
+					Label:          "会话 " + sid,
+					MsgCount:       3,
 				}
 				if pageIdx == 0 && i == 0 {
 					entry.ChildCount = 7
 					entry.ChildrenHasMore = true
 					for cIdx := 0; cIdx < 5; cIdx++ {
-						entry.ChildrenPreview = append(entry.ChildrenPreview, rawSessionEntry{
-							Session: Session{ID: fmt.Sprintf("codex_sub-%d", cIdx), Dataset: "ds-1", IsSubagent: true, ParentSessionID: sid, Updated: "2026-11-21T10:00:00Z"},
-							Label:   fmt.Sprintf("子会话 %d", cIdx),
+						entry.ChildrenPreview = append(entry.ChildrenPreview, api.RawItem{
+							Kind: "session", SessionID: fmt.Sprintf("codex_sub-%d", cIdx), DatasetID: "ds-1",
+							IsSubagent: true, ParentSessionID: sid, LastActivityAt: "2026-11-21T10:00:00Z",
+							Label: fmt.Sprintf("子会话 %d", cIdx),
 						})
 					}
 				}
-				items = append(items, v2RawRecordItem{ItemKind: "session", SortTSNS: int64(10000 - (pageIdx*30 + i)), Session: entry})
+				items = append(items, entry)
 			}
 			nextCursor := ""
 			hasMore := pageIdx < 11
 			if hasMore {
 				nextCursor = fmt.Sprintf("raw-%d", pageIdx+1)
 			}
-			_ = json.NewEncoder(w).Encode(v2RawRecordsResponse{
-				ProjectID:  "p1",
-				DatasetID:  "ds-1",
-				Kind:       "all",
-				CacheReady: true,
+			_ = json.NewEncoder(w).Encode(api.RawRecordsPage{
 				Items:      items,
 				NextCursor: nextCursor,
 				HasMore:    hasMore,
 			})
-		case "/v1/projects/p1/raw-records/sessions/codex_s-0000/children":
+		case "/api/projects/p1/raw-records/sessions/codex_s-0000/children":
 			childCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(v2SessionChildrenResponse{
-				ProjectID:       "p1",
-				DatasetID:       "ds-1",
-				ParentSessionID: "codex_s-0000",
-				TotalCount:      7,
-				Items: []rawSessionEntry{
-					{Session: Session{ID: "codex_sub-5", Dataset: "ds-1", IsSubagent: true, ParentSessionID: "codex_s-0000"}, Label: "子会话 5"},
-					{Session: Session{ID: "codex_sub-6", Dataset: "ds-1", IsSubagent: true, ParentSessionID: "codex_s-0000"}, Label: "子会话 6"},
+			_ = json.NewEncoder(w).Encode(api.RawRecordsPage{
+				Items: []api.RawItem{
+					{Kind: "session", SessionID: "codex_sub-5", DatasetID: "ds-1", IsSubagent: true, ParentSessionID: "codex_s-0000", Label: "子会话 5"},
+					{Kind: "session", SessionID: "codex_sub-6", DatasetID: "ds-1", IsSubagent: true, ParentSessionID: "codex_s-0000", Label: "子会话 6"},
 				},
 				HasMore: false,
 			})
-		case "/v1/raw-records/session-history":
+		case "/api/raw-records/session-history":
 			_ = json.NewEncoder(w).Encode(SessionHistoryPage{
 				Paging: true, Limit: 20,
 				SessionDetail: SessionDetail{
@@ -737,20 +734,18 @@ func TestV2RawRecordsAcceptsEquivalentDatasetIdentities(t *testing.T) {
 	const compact = "123456789abc4def8123123456789abc"
 	const hyphenated = "12345678-9abc-4def-8123-123456789abc"
 	const other = "22345678-9abc-4def-8123-123456789abc"
-	session := &v2RawSessionEntry{Session: Session{ID: "archived", Dataset: hyphenated, User: "user", Agent: "agent", ArchiveBacked: true}}
-	doc := &Document{ID: "document", Dataset: hyphenated}
-	response := v2RawRecordsResponse{DatasetID: hyphenated, Items: []v2RawRecordItem{
-		{ItemKind: "session", Session: session},
-		{ItemKind: "document", Document: doc},
+	response := api.RawRecordsPage{Items: []api.RawItem{
+		{Kind: "session", SessionID: "archived", DatasetID: hyphenated, UserID: "user", AgentID: "agent", ArchiveBacked: true},
+		{Kind: "document", DocID: "document", DatasetID: hyphenated},
 	}}
-	rows, err := v2RawRecordsToItems(compact, response)
+	rows, err := rawRecordsToItems(compact, response)
 	requiref(t, !(err != nil || len(rows) != 2 || !rows[0].Session.ArchiveBacked), "equivalent datasets rejected: rows=%+v err=%v", rows, err)
-	for _, id := range []*string{&response.DatasetID, &session.Dataset, &doc.Dataset} {
-		*id = other
-		if _, err := v2RawRecordsToItems(compact, response); err == nil {
+	for i := range response.Items {
+		response.Items[i].DatasetID = other
+		if _, err := rawRecordsToItems(compact, response); err == nil {
 			t.Fatal("accepted a different dataset")
 		}
-		*id = hyphenated
+		response.Items[i].DatasetID = hyphenated
 	}
 }
 

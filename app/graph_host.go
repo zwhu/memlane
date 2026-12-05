@@ -73,9 +73,12 @@ func (a *App) configureGraphTransport() {
 }
 
 func (a *App) BindGraphWindow(win *mygo.Window) { a.graphController.BindWindow(win) }
-func (a *App) verifyGraphAssetsAsync()          { a.configureGraphTransport(); a.graphController.VerifyAssetsAsync() }
-func (a *App) EnsureGraphAttached()             { a.configureGraphTransport(); a.graphController.EnsureAttached() }
-func (a *App) PrewarmGraph()                    { a.configureGraphTransport(); a.graphController.Prewarm() }
+func (a *App) verifyGraphAssetsAsync() {
+	a.configureGraphTransport()
+	a.graphController.VerifyAssetsAsync()
+}
+func (a *App) EnsureGraphAttached() { a.configureGraphTransport(); a.graphController.EnsureAttached() }
+func (a *App) PrewarmGraph()        { a.configureGraphTransport(); a.graphController.Prewarm() }
 func (a *App) AttachGraph(win *mygo.Window) error {
 	a.configureGraphTransport()
 	return a.graphController.Attach(win)
@@ -174,7 +177,7 @@ func (a *App) loadGraphPending(p Project) {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		var preview settings.ToolGraphPreview
-		err := client.request(ctx, "GET", "/v1/projects/"+url.PathEscape(p.ID)+"/tool-graph/preview", nil, &preview)
+		err := client.request(ctx, "GET", "/api/projects/"+url.PathEscape(p.ID)+"/tool-graph/preview", nil, &preview)
 		a.Update(func() {
 			s := &a.graphPending
 			if request != s.Request || epoch != a.epoch || identity != a.readingIdentity || revision != a.access.Directory.Revision {

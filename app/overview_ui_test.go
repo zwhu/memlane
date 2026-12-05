@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"image"
 	"image/png"
 	"math"
@@ -275,7 +276,7 @@ func TestOverviewReturnIgnoresHistoryFromBeforeThisVisit(t *testing.T) {
 
 func TestOverviewRefreshFailureKeepsViewAndExpandedPage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/capabilities" {
+		if r.URL.Path == "/api/capabilities" {
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
@@ -321,7 +322,7 @@ func TestOverviewTitleKeepsReadableSentenceForTwoLineLayout(t *testing.T) {
 
 func TestOverviewDirectoryRefreshPreservesDateAndRejectsStaleCallbacks(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/capabilities" {
+		if r.URL.Path == "/api/capabilities" {
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
@@ -372,7 +373,7 @@ func TestOverviewCurrentRuntimeReadOnly(t *testing.T) {
 	resp, err := control.overviewBootstrap(ctx, 365, 20, 50, 50)
 	requireNoErr(t, err)
 	projects := overviewProjects(a.Config)
-	snapshot, days, _, _ := buildOverviewFromV2Bootstrap(projects, resp, 50)
+	snapshot, days, _, _ := buildOverviewFromBootstrap(projects, resp, 50)
 	allowed := map[string]bool{}
 	for _, p := range projects {
 		allowed[p.Dataset] = true
@@ -413,11 +414,11 @@ func TestOverviewRefreshKeepsResolvedTitles(t *testing.T) {
 	const title = "Resolved first sentence."
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/overview/bootstrap":
-			json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
-				RecentItems: []v2KnowledgeItem{{DocID: "k", DatasetID: "p", Title: title, ContentHash: "stable"}},
+		case "/api/overview/bootstrap":
+			json.NewEncoder(w).Encode(overviewBootstrapResponse{
+				RecentItems: []api.CatalogItem{{DocID: "k", DatasetID: "p", Title: title, ContentHash: "stable"}},
 			})
 		default:
 			http.NotFound(w, r)

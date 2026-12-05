@@ -566,7 +566,7 @@ func TestCaptureGraphStatesScreenshots(t *testing.T) {
 		ls.RevealItem = ls.Items[0].Key()
 		save("knowledge-anchored-locate", ui.NewTester(locApp.View, 1200, 820), dark)
 
-		// 8. Tray flyout aligned with live /v1/runtime/monitor today count (overview unloaded)
+		// 8. Tray flyout aligned with live /api/runtime/monitor today count (overview unloaded)
 		trayApp := settingsFixture()
 		trayApp.SetAppearancePreferenceForTest(dark)
 		trayApp.desktopPrefs.Loaded = true

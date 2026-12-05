@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -181,7 +182,7 @@ func TestPerformanceBudgetsFrameTimeAndHeapStability(t *testing.T) {
 
 // TestColdStartOverviewPerformanceBudget enforces the cold-start Overview
 // latency & frame-time budget at realistic daily scale (467 memories, 86
-// sessions, 50 activities) via the single-call /v1/overview/bootstrap path.
+// sessions, 50 activities) via the single-call /api/overview/bootstrap path.
 func TestColdStartOverviewPerformanceBudget(t *testing.T) {
 	now := time.Now()
 	const (
@@ -190,21 +191,21 @@ func TestColdStartOverviewPerformanceBudget(t *testing.T) {
 		totalRuns      = 50
 	)
 	buckets := make(map[string]int)
-	recent := make([]v2KnowledgeItem, 0, 20)
+	recent := make([]api.CatalogItem, 0, 20)
 	for n := 0; n < totalKnowledge; n++ {
 		day := now.AddDate(0, 0, -(n / 5)).Format("2006-01-02")
 		buckets[day]++
 		if n < 20 {
-			recent = append(recent, v2KnowledgeItem{
+			recent = append(recent, api.CatalogItem{
 				DocID: fmt.Sprintf("cold-%04d", n), DatasetID: "ds-main", ProjectID: "p1",
-				Title: fmt.Sprintf("冷启动聚合第 %d 条", n), PreviewText: "正文预览",
-				Kind: "knowledge", EffectiveDate: day, CreatedAt: day + "T08:00:00Z",
+				Title: fmt.Sprintf("冷启动聚合第 %d 条", n),
+				Kind:  "knowledge", EffectiveDate: day, CreatedAt: day + "T08:00:00Z",
 			})
 		}
 	}
-	dayBuckets := make([]v2OverviewDayBucket, 0, len(buckets))
+	dayBuckets := make([]api.DayBucket, 0, len(buckets))
 	for day, count := range buckets {
-		dayBuckets = append(dayBuckets, v2OverviewDayBucket{Day: day, Count: count})
+		dayBuckets = append(dayBuckets, api.DayBucket{Day: day, Count: count})
 	}
 	runs := make([]activityRow, 0, totalRuns)
 	for n := 0; n < totalRuns; n++ {
@@ -217,23 +218,23 @@ func TestColdStartOverviewPerformanceBudget(t *testing.T) {
 			Created:   now.Add(-time.Duration(n) * time.Minute).UTC().Format(time.RFC3339),
 		})
 	}
-	payload := v2OverviewBootstrapResponse{
+	payload := overviewBootstrapResponse{
 		Generation:          1,
 		TotalKnowledgeCount: totalKnowledge,
 		DayBuckets:          dayBuckets,
 		RecentItems:         recent,
-		Projects:            []v2OverviewProjectSummary{{ProjectID: "p1", DatasetID: "ds-main", SessionCount: totalSessions}},
+		Projects:            []api.ProjectSummary{{ProjectID: "p1", DatasetID: "ds-main", SessionCount: totalSessions}},
 		PipelineRuns:        runs,
 	}
 	encoded, err := json.Marshal(payload)
 	requireNoErr(t, err)
 	bootstrapCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/capabilities" {
+		if r.URL.Path == "/api/capabilities" {
 			_ = writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v1/overview/bootstrap") {
+		if strings.HasPrefix(r.URL.Path, "/api/overview/bootstrap") {
 			bootstrapCalls++
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(encoded)
@@ -431,7 +432,7 @@ func TestSwitchProjectToOverviewIsPaintOnlyAndZeroTitleStorm(t *testing.T) {
 }
 
 // TestScale50kDesktopSLABudgets enforces the §6.2 50k-scale desktop SLA gates
-// across /v1/* cursor APIs, <=300 sliding window pagination, 256 KiB profile
+// across /api/* cursor APIs, <=300 sliding window pagination, 256 KiB profile
 // virtualization, multi-project tray flyout caching, Light/Dark frame times
 // (<12ms/<16ms median, <25ms peak), cold-start Overview (<150ms), and bounded
 // heap delta (<=25 MiB) with zero legacy full-catalog fallbacks.
@@ -442,16 +443,16 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 		scaleProjectCount   = 8
 	)
 
-	dayBuckets := make([]v2OverviewDayBucket, 0, 365)
+	dayBuckets := make([]api.DayBucket, 0, 365)
 	for d := 0; d < 365; d++ {
-		dayBuckets = append(dayBuckets, v2OverviewDayBucket{
+		dayBuckets = append(dayBuckets, api.DayBucket{
 			Day:   now.AddDate(0, 0, -d).Format("2006-01-02"),
 			Count: (scaleKnowledgeCount / 365) + (d % 5),
 		})
 	}
 	projects := make([]Project, 0, scaleProjectCount)
 	accessProjects := make([]AccessProject, 0, scaleProjectCount)
-	projectSummaries := make([]v2OverviewProjectSummary, 0, scaleProjectCount)
+	projectSummaries := make([]api.ProjectSummary, 0, scaleProjectCount)
 	for i := 0; i < scaleProjectCount; i++ {
 		pid := fmt.Sprintf("p-50k-%d", i)
 		ds := fmt.Sprintf("ds-50k-%d", i)
@@ -462,7 +463,7 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 		if i == 0 {
 			kCount = 36000
 		}
-		projectSummaries = append(projectSummaries, v2OverviewProjectSummary{
+		projectSummaries = append(projectSummaries, api.ProjectSummary{
 			ProjectID:      pid,
 			DatasetID:      ds,
 			KnowledgeCount: kCount,
@@ -470,25 +471,23 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 			CatalogVersion: "cv-50k-1",
 		})
 	}
-	recentItems := make([]v2KnowledgeItem, 0, 20)
+	recentItems := make([]api.CatalogItem, 0, 20)
 	for i := 0; i < 20; i++ {
 		day := now.AddDate(0, 0, -(i % 7)).Format("2006-01-02")
-		recentItems = append(recentItems, v2KnowledgeItem{
-			DocID:            fmt.Sprintf("k50k-%05d", i),
-			DatasetID:        "ds-50k-0",
-			ProjectID:        "p-50k-0",
-			Title:            fmt.Sprintf("50k 规模总览预览 #%d", i),
-			EffectiveDate:    day,
-			CreatedAt:        day + "T08:00:00Z",
-			UpdatedAt:        day + "T08:00:00Z",
-			ContentHash:      fmt.Sprintf("h-%05d", i),
-			Kind:             "knowledge",
-			Category:         "项目约定",
-			LessonType:       "convention",
-			SessionID:        fmt.Sprintf("codex_s50k-%d", i),
-			RecallCount:      int64(i % 9),
-			PreviewText:      fmt.Sprintf("`app/v2_client.go` 第 %d 条 50k 规模零正文预览摘要。", i),
-			PreviewTruncated: true,
+		recentItems = append(recentItems, api.CatalogItem{
+			DocID:         fmt.Sprintf("k50k-%05d", i),
+			DatasetID:     "ds-50k-0",
+			ProjectID:     "p-50k-0",
+			Title:         fmt.Sprintf("50k 规模总览预览 #%d", i),
+			EffectiveDate: day,
+			CreatedAt:     day + "T08:00:00Z",
+			UpdatedAt:     day + "T08:00:00Z",
+			ContentHash:   fmt.Sprintf("h-%05d", i),
+			Kind:          "knowledge",
+			Category:      "项目约定",
+			LessonType:    "convention",
+			SessionID:     fmt.Sprintf("codex_s50k-%d", i),
+			RecallCount:   i % 9,
 		})
 	}
 	runs := make([]activityRow, 0, 50)
@@ -502,7 +501,7 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 			Created:   now.Add(-time.Duration(i) * time.Minute).UTC().Format(time.RFC3339),
 		})
 	}
-	overviewPayload, err := json.Marshal(v2OverviewBootstrapResponse{
+	overviewPayload, err := json.Marshal(overviewBootstrapResponse{
 		Generation:          50000,
 		LocalTZName:         "Asia/Shanghai",
 		TotalKnowledgeCount: scaleKnowledgeCount,
@@ -518,53 +517,50 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 	var overviewV2Calls, v1BootstrapCalls, legacyDataCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v1/capabilities":
+		case r.URL.Path == "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
 				Features: []string{
-					v2FeatureCatalogIndex,
-					v2FeatureLocalBodyFastpath,
-					v2FeatureOverview,
-					v2FeatureKnowledgeCursor,
-					v2FeatureRawRecords,
-					v2FeatureSearch,
-					v2FeatureMessageSummary,
-					v2FeatureProvenanceBackfill,
+					"catalog_index_v2",
+					"local_body_fastpath_v2",
+					"overview_v2",
+					"knowledge_cursor_v2",
+					"raw_records_v2",
+					"search_v2",
+					"message_summary_v2",
+					"provenance_backfill_v2",
 				},
 			})
-		case r.URL.Path == "/v1/overview/bootstrap":
+		case r.URL.Path == "/api/overview/bootstrap":
 			overviewV2Calls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(overviewPayload)
-		case r.URL.Path == "/v1/projects/p-50k-0/knowledge":
+		case r.URL.Path == "/api/knowledge":
 			pageIdx := 0
 			if cursor := r.URL.Query().Get("cursor"); cursor != "" {
 				_, _ = fmt.Sscanf(cursor, "p50k-%d", &pageIdx)
 			}
-			items := make([]v2KnowledgeItem, 0, 30)
+			items := make([]api.CatalogItem, 0, 30)
 			for i := 0; i < 30; i++ {
 				id := fmt.Sprintf("k50k-%05d", pageIdx*30+i)
-				items = append(items, v2KnowledgeItem{
-					DocID:            id,
-					DatasetID:        "ds-50k-0",
-					ProjectID:        "p-50k-0",
-					Title:            "50k 记忆 " + id,
-					EffectiveDate:    now.Format("2006-01-02"),
-					CreatedAt:        now.UTC().Format(time.RFC3339),
-					ContentHash:      "ch-" + id,
-					Kind:             "knowledge",
-					Category:         "踩坑经验",
-					LessonType:       "pitfall",
-					SessionID:        "codex_s50k-0",
-					RecallCount:      int64(i % 7),
-					PreviewText:      fmt.Sprintf("第 %d 页第 %d 条受控截断预览文本，用于 50k 滑动窗口渲染测试。", pageIdx, i),
-					PreviewTruncated: true,
+				items = append(items, api.CatalogItem{
+					DocID:         id,
+					DatasetID:     "ds-50k-0",
+					ProjectID:     "p-50k-0",
+					Title:         "50k 记忆 " + id,
+					EffectiveDate: now.Format("2006-01-02"),
+					CreatedAt:     now.UTC().Format(time.RFC3339),
+					ContentHash:   "ch-" + id,
+					Kind:          "knowledge",
+					Category:      "踩坑经验",
+					LessonType:    "pitfall",
+					SessionID:     "codex_s50k-0",
+					RecallCount:   i % 7,
 				})
 			}
-			_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
+			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 				ProjectID:      "p-50k-0",
 				DatasetID:      "ds-50k-0",
-				Generation:     50000,
 				CatalogVersion: "cv-50k-1",
 				Sort:           "date",
 				TotalFiltered:  36000,
@@ -573,44 +569,40 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 				NextCursor:     fmt.Sprintf("p50k-%d", pageIdx+1),
 				HasMore:        pageIdx < 20,
 			})
-		case strings.HasSuffix(r.URL.Path, "/body") && strings.HasPrefix(r.URL.Path, "/v1/datasets/"):
-			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/datasets/"), "/")
+		case strings.HasSuffix(r.URL.Path, "/body") && strings.HasPrefix(r.URL.Path, "/api/knowledge/"):
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/knowledge/"), "/")
 			dsID, docID := "ds-50k-0", "k50k-00000"
-			if len(parts) >= 4 {
-				dsID, docID = parts[0], parts[2]
+			if len(parts) >= 3 {
+				dsID, docID = parts[0], parts[1]
 			}
-			bodyText := "# Session learning (session codex_s50k-0)\n\n50k 规模正文直读快路径内容。"
-			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
-				ID:        docID,
-				DatasetID: dsID,
-				Body:      &bodyText,
-				MIMEType:  "text/markdown",
-				Source:    "local_fastpath",
+			_ = json.NewEncoder(w).Encode(api.DocumentBody{
+				DocumentID: docID,
+				DatasetID:  dsID,
+				Content:    "# Session learning (session codex_s50k-0)\n\n50k 规模正文直读快路径内容。",
+				MimeType:   "text/markdown",
 			})
-		case r.URL.Path == "/v1/projects/p-50k-0/raw-records":
-			items := make([]v2RawRecordItem, 0, 30)
+		case r.URL.Path == "/api/raw-records":
+			items := make([]api.RawItem, 0, 30)
 			for i := 0; i < 30; i++ {
 				sid := fmt.Sprintf("codex_raw-%04d", i)
-				items = append(items, v2RawRecordItem{
-					ItemKind: "session",
-					SortTSNS: int64(100000 - i),
-					Session: &v2RawSessionEntry{
-						Session:  Session{ID: sid, Dataset: "ds-50k-0", User: "u1", Agent: "codex", Updated: now.UTC().Format(time.RFC3339)},
-						Label:    "50k 原始会话 " + sid,
-						MsgCount: 5,
-					},
+				items = append(items, api.RawItem{
+					Kind:           "session",
+					SessionID:      sid,
+					DatasetID:      "ds-50k-0",
+					ProjectID:      "p-50k-0",
+					UserID:         "u1",
+					AgentID:        "codex",
+					LastActivityAt: now.UTC().Format(time.RFC3339),
+					Label:          "50k 原始会话 " + sid,
+					MsgCount:       5,
 				})
 			}
-			_ = json.NewEncoder(w).Encode(v2RawRecordsResponse{
-				ProjectID:  "p-50k-0",
-				DatasetID:  "ds-50k-0",
-				Kind:       "all",
-				CacheReady: true,
+			_ = json.NewEncoder(w).Encode(api.RawRecordsPage{
 				Items:      items,
 				HasMore:    true,
 				NextCursor: "raw-1",
 			})
-		case r.URL.Path == "/v1/raw-records/session-history":
+		case r.URL.Path == "/api/raw-records/session-history":
 			_ = json.NewEncoder(w).Encode(SessionHistoryPage{
 				Paging: true, Limit: 20,
 				SessionDetail: SessionDetail{
@@ -618,20 +610,20 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 					Label:   "50k 原始会话详情",
 				},
 			})
-		case strings.HasPrefix(r.URL.Path, "/v1/projects/") && strings.HasSuffix(r.URL.Path, "/message-summary"):
-			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
-				ProjectID:               "p-50k-0",
-				DatasetID:               "ds-50k-0",
-				KnowledgeCatalogVersion: "cv-50k-1",
+		case strings.HasPrefix(r.URL.Path, "/api/projects/"):
+			_ = json.NewEncoder(w).Encode(api.ProjectView{
+				ID:             "p-50k-0",
+				DatasetID:      "ds-50k-0",
+				CatalogVersion: "cv-50k-1",
 			})
-		case r.URL.Path == "/v1/user-profiles":
-			_ = json.NewEncoder(w).Encode(userProfilesDirectory{
-				Profiles: []userProfile{{
-					ID: "prof-50k", Kind: "codex", Name: "Codex", Status: "ready", Method: "manual",
-					Updated: float64(now.Unix()), Document: &userProfileDocument{Dataset: "ds-prof", ID: "doc-prof-50k"},
+		case r.URL.Path == "/api/profiles":
+			_ = json.NewEncoder(w).Encode(api.ListUserProfilesResponse{
+				Profiles: []api.UserProfileView{{
+					Source: "prof-50k", Name: "Codex", Status: "ready", Method: "manual",
+					UpdatedAt: float64(now.Unix()), Document: &api.ProfileDocumentRef{DatasetID: "ds-prof", DataID: "doc-prof-50k"},
 				}},
 			})
-		case strings.HasPrefix(r.URL.Path, "/v1/overview/bootstrap"):
+		case strings.HasPrefix(r.URL.Path, "/api/overview/bootstrap"):
 			v1BootstrapCalls.Add(1)
 			http.Error(w, "unexpected v1 bootstrap", 500)
 		case strings.Contains(r.URL.Path, "/api/v1/datasets/"):
@@ -653,7 +645,7 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 		Projects:        projects,
 	}
 
-	// 1. Cold-start Overview via /v1/overview/bootstrap (<150ms budget).
+	// 1. Cold-start Overview via /api/overview/bootstrap (<150ms budget).
 	tStart := time.Now()
 	a := New(cfg, nil)
 	a.access.Loaded = true

@@ -435,7 +435,8 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 					target.Subagents = nil
 				}
 				children := make([]Item, 0, len(resp.Items))
-				for _, entry := range resp.Items {
+				for _, raw := range resp.Items {
+					entry := rawSessionFromAPI(raw)
 					if entry.ID != "" {
 						child := rawSessionEntryToItem(parent.Dataset, entry, true)
 						child.ParentTitle = parentTitle
@@ -443,7 +444,7 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 					}
 				}
 				target.Subagents = reading.AppendDistinct(target.Subagents, children, Item.Key)
-				target.SubagentTotalCount = max(target.SubagentTotalCount, resp.TotalCount, len(target.Subagents))
+				target.SubagentTotalCount = max(target.SubagentTotalCount, len(target.Subagents))
 				target.Subagents, _ = reading.EnforceSlidingWindowDir(target.Subagents, true)
 				target.SubagentsHasMore, target.SubagentsNextCursor = resp.HasMore, resp.NextCursor
 			}

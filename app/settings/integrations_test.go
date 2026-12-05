@@ -20,7 +20,7 @@ func TestFirstGenerationSetupReadsOnlyConfigurationAndReusesProviderEditor(t *te
 	requests := make(chan string, 10)
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Method + " " + r.URL.Path
-		if r.URL.Path != "/v1/generation" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("x", 40) {
+		if r.URL.Path != "/api/generation" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("x", 40) {
 			http.Error(w, "unexpected first-setup request", 500)
 			return
 		}
@@ -35,7 +35,7 @@ func TestFirstGenerationSetupReadsOnlyConfigurationAndReusesProviderEditor(t *te
 	a.dispatch = func(fn func()) { updates <- fn }
 	a.Start()
 	generationUpdate(t, updates)
-	if got := <-requests; got != "GET /v1/generation" {
+	if got := <-requests; got != "GET /api/generation" {
 		t.Fatalf("first setup sent %q", got)
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
@@ -209,10 +209,10 @@ func TestAgentRefreshUsesForceAndKeepsLayoutStableWhileSpinning(t *testing.T) {
 	var gotQuery string
 	var gotGeneration atomic.Int32
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/generation" {
+		if r.URL.Path == "/api/generation" {
 			gotGeneration.Add(1)
 		}
-		if r.URL.Path == "/v1/connections" {
+		if r.URL.Path == "/api/connections" {
 			gotQuery = r.URL.RawQuery
 			select {
 			case started <- struct{}{}:
@@ -250,7 +250,7 @@ func TestAgentRefreshUsesForceAndKeepsLayoutStableWhileSpinning(t *testing.T) {
 	close(release)
 	drainAndFrame(t, tt, updates, func() bool { return !a.integrations.Loading })
 	requiref(t, gotQuery == "force=1", "expected force=1 query, got %q", gotQuery)
-	require(t, gotGeneration.Load() == 0, "connection recheck unexpectedly blocked on /v1/generation")
+	require(t, gotGeneration.Load() == 0, "connection recheck unexpectedly blocked on /api/generation")
 	require(t, tt.HasText("自动采集正常"), "forced refresh did not update capture status")
 }
 
@@ -276,7 +276,7 @@ func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T)
 			var receiptReady atomic.Bool
 			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "POST" {
-					if strings.HasPrefix(r.URL.Path, "/v1/connections/operations/") && strings.HasSuffix(r.URL.Path, "/reconcile") {
+					if strings.HasPrefix(r.URL.Path, "/api/connections/operations/") && strings.HasSuffix(r.URL.Path, "/reconcile") {
 						var payload map[string]any
 						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload["dry_run"] != true {
 							t.Errorf("receipt review sent a mutating reconcile request: %v, %v", payload, err)
@@ -293,7 +293,7 @@ func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T)
 					w.Write([]byte(`{"error":"unconfirmed"}`))
 					return
 				}
-				if strings.HasPrefix(r.URL.Path, "/v1/connections/operations/") {
+				if strings.HasPrefix(r.URL.Path, "/api/connections/operations/") {
 					if receiptReady.Load() {
 						json.NewEncoder(w).Encode(map[string]any{
 							"recorded": true, "status": "complete", "operation_id": filepath.Base(r.URL.Path), "instance_id": "pi-test", "action": action,
@@ -525,7 +525,7 @@ func TestGenerationAgentApplyClearedOnErrorAndNavigation(t *testing.T) {
 	var putCount atomic.Int32
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/v1/generation/profiles/"):
+		case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/generation/profiles/"):
 			n := putCount.Add(1)
 			if n == 1 {
 				w.WriteHeader(400)
@@ -533,7 +533,7 @@ func TestGenerationAgentApplyClearedOnErrorAndNavigation(t *testing.T) {
 				return
 			}
 			w.Write([]byte(`{"result":{"id":"prov-1","revision":1}}`))
-		case r.Method == "GET" && r.URL.Path == "/v1/generation":
+		case r.Method == "GET" && r.URL.Path == "/api/generation":
 			json.NewEncoder(w).Encode(GenerationDirectory{
 				Revision:         2,
 				HandoffAvailable: false,
@@ -547,11 +547,11 @@ func TestGenerationAgentApplyClearedOnErrorAndNavigation(t *testing.T) {
 				},
 				Validations: map[string]GenerationValidation{},
 			})
-		case r.Method == "PUT" && r.URL.Path == "/v1/generation/next":
+		case r.Method == "PUT" && r.URL.Path == "/api/generation/next":
 			nextRequests.Add(1)
 			w.WriteHeader(200)
 			w.Write([]byte(`{}`))
-		case strings.Contains(r.URL.Path, "/v1/generation/handoffs"):
+		case strings.Contains(r.URL.Path, "/api/generation/handoffs"):
 			handoffRequests.Add(1)
 			w.WriteHeader(200)
 			w.Write([]byte(`{}`))
@@ -626,7 +626,7 @@ func TestGenerationSaveConflictRetainsRevisionGuidanceAndClearsKey(t *testing.T)
 	root := t.TempDir()
 	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		checkf(t, !(r.Method != http.MethodPut || r.URL.Path != "/v1/generation/profiles/api"), "unexpected request %s %s", r.Method, r.URL.Path)
+		checkf(t, !(r.Method != http.MethodPut || r.URL.Path != "/api/generation/profiles/api"), "unexpected request %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusConflict)
 		w.Write([]byte(`{"code":"revision_conflict","phase":"pre_mutation"}`))
 	})}
@@ -673,7 +673,7 @@ func TestOllamaSaveUsesExistingManagementAPIWithoutACloudKeyOrActiveSwitch(t *te
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Method + " " + r.URL.Path
 		check(t, r.Header.Get("Authorization") == "Bearer "+strings.Repeat("x", 40), "missing management authentication")
-		if r.Method == "PUT" && r.URL.Path == "/v1/generation/profiles/local" {
+		if r.Method == "PUT" && r.URL.Path == "/api/generation/profiles/local" {
 			var body map[string]json.RawMessage
 			check(t, !(json.NewDecoder(r.Body).Decode(&body) != nil || body["api_key"] != nil), "local save sent an invalid body or a cloud key")
 			var submitted GenerationProfile
@@ -681,7 +681,7 @@ func TestOllamaSaveUsesExistingManagementAPIWithoutACloudKeyOrActiveSwitch(t *te
 			writeJSON(w, map[string]any{"result": GenerationRef{ID: "local", Revision: 1}})
 			return
 		}
-		if r.Method == "GET" && r.URL.Path == "/v1/generation" {
+		if r.Method == "GET" && r.URL.Path == "/api/generation" {
 			writeJSON(w, GenerationDirectory{Profiles: map[string][]GenerationRow{"local": {{Revision: 1, Profile: profile}}}})
 			return
 		}

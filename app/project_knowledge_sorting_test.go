@@ -25,7 +25,7 @@ func TestProjectKnowledgeSortingKeepsAuthorizedReaderAndUsesGatewayCounts(t *tes
 	bodyRequests := make(chan struct{}, 4)
 	bodyReplies := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path == "/v1/knowledge/recall-counts" {
+		if r.Method != http.MethodGet || r.URL.Path == "/api/knowledge/recall-counts" {
 			t.Errorf("reading the project list made an unrelated request: %s %s", r.Method, r.URL)
 			http.NotFound(w, r)
 			return
@@ -50,7 +50,7 @@ func TestProjectKnowledgeSortingKeepsAuthorizedReaderAndUsesGatewayCounts(t *tes
 				_ = writeJSON(w, api.DocumentBody{DatasetID: "ds", DocumentID: "a", Content: body})
 			case <-r.Context().Done():
 			}
-		case "/v1/knowledge/recalls":
+		case "/api/knowledge/recalls":
 			if q := r.URL.Query(); q.Get("dataset_id") != "ds" || q.Get("document_id") != "a" {
 				t.Errorf("the list re-read a card count instead of using the gateway page: %s", r.URL)
 			}

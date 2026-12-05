@@ -48,7 +48,7 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 	var validationOperation string
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/generation/agent-models":
+		case "GET /api/generation/agent-models":
 			if kind := r.URL.Query().Get("kind"); kind != "traex" {
 				t.Errorf("catalog requested for %q", kind)
 			}
@@ -57,7 +57,7 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 				{Model: "V4 Pro", DisplayName: "DeepSeek V4 Pro", Efforts: []string{"high"}, DefaultEffort: "high"},
 				{Model: "no-effort", DisplayName: "No effort"},
 			}})
-		case "PUT /v1/generation/profiles/agent-traex":
+		case "PUT /api/generation/profiles/agent-traex":
 			calls <- "save"
 			var payload struct {
 				Profile GenerationProfile `json:"profile"`
@@ -67,7 +67,7 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 			checkf(t, !(payload.Profile.MaxConcurrentRequests == nil || *payload.Profile.MaxConcurrentRequests != 3), "new revision lost its existing concurrency: %#v", payload.Profile)
 			service.Profiles[ref.ID] = append(service.Profiles[ref.ID], GenerationRow{Revision: ref.Revision, Digest: "candidate-digest", Profile: payload.Profile})
 			_ = writeJSON(w, map[string]any{"result": ref})
-		case "POST /v1/generation/validations":
+		case "POST /api/generation/validations":
 			calls <- "validate"
 			var payload struct {
 				Operation string        `json:"operation_id"`
@@ -80,15 +80,15 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 			service.Validations = map[string]GenerationValidation{payload.Operation: receipt}
 			w.WriteHeader(http.StatusAccepted)
 			_ = writeJSON(w, GenerationValidation{Status: "queued", Reference: &ref})
-		case "GET /v1/generation/validations/" + validationOperation:
+		case "GET /api/generation/validations/" + validationOperation:
 			calls <- "receipt"
 			_ = writeJSON(w, service.Validations[validationOperation])
-		case "GET /v1/generation":
+		case "GET /api/generation":
 			_ = writeJSON(w, service)
-		case "GET /v1/generation/handoffs":
+		case "GET /api/generation/handoffs":
 			calls <- "review"
 			_ = writeJSON(w, GenerationHandoffDirectory{Running: 1})
-		case "POST /v1/generation/handoffs":
+		case "POST /api/generation/handoffs":
 			calls <- "apply"
 			var payload struct {
 				Operation string        `json:"operation_id"`
@@ -99,7 +99,7 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 			service.Active = &ref
 			handoff = GenerationHandoffReceipt{Operation: payload.Operation, Reference: ref, Status: "applied"}
 			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
-		case "GET /v1/generation/handoffs/" + handoff.Operation:
+		case "GET /api/generation/handoffs/" + handoff.Operation:
 			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -336,7 +336,7 @@ func TestAgentSwitchInlineStatusAndRetry(t *testing.T) {
 			var sent string
 			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch {
-				case r.Method == "POST" && r.URL.Path == "/v1/generation/handoffs":
+				case r.Method == "POST" && r.URL.Path == "/api/generation/handoffs":
 					var body struct {
 						Operation string        `json:"operation_id"`
 						Profile   GenerationRef `json:"profile"`
@@ -345,12 +345,12 @@ func TestAgentSwitchInlineStatusAndRetry(t *testing.T) {
 						t.Error("unexpected retry", body, err)
 					}
 					sent = body.Operation
-				case r.Method == "GET" && r.URL.Path == "/v1/generation":
+				case r.Method == "GET" && r.URL.Path == "/api/generation":
 					out := g
 					out.Active = &ref
 					writeJSON(w, out)
 					return
-				case r.Method == "GET" && r.URL.Path == "/v1/generation/handoffs/"+sent:
+				case r.Method == "GET" && r.URL.Path == "/api/generation/handoffs/"+sent:
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 				}

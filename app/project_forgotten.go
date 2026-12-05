@@ -21,7 +21,7 @@ func isForgottenRouteUnsupported(err error) bool {
 	if errors.As(err, &apiErr) {
 		return apiErr.IsNotFound() || apiErr.IsUnsupportedCapability()
 	}
-	return legacyReadingRouteMissing(err)
+	return false
 }
 
 func forgottenItemFromAPI(dataset string, row api.ForgottenMemory) Item {

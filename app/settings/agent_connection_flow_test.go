@@ -39,7 +39,7 @@ func TestPreparedAgentConnectionUsesFreshPreviewBeforeConfirmation(t *testing.T)
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" {
 			switch r.URL.Path {
-			case "/v1/connections/pi/activate":
+			case "/api/connections/pi/activate":
 				var body map[string]any
 				json.NewDecoder(r.Body).Decode(&body)
 				check(t, !(body["proposed_sha256"] != "reviewed" || body["expected_revision"] != float64(7)), "confirmation lost preview identity")
@@ -51,12 +51,12 @@ func TestPreparedAgentConnectionUsesFreshPreviewBeforeConfirmation(t *testing.T)
 			writeJSON(w, map[string]any{"revision": stage.Load() + 1, "connection": row()})
 			return
 		}
-		if r.Method == http.MethodGet && r.URL.Path == "/v1/connections/pi/preview" {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/connections/pi/preview" {
 			previews.Add(1)
 			writeJSON(w, map[string]any{"revision": 7, "ok": true, "instance_id": "pi", "kind": "pi", "status": "prepared", "proposed_sha256": "reviewed"})
 			return
 		}
-		if r.URL.Path == "/v1/connections" {
+		if r.URL.Path == "/api/connections" {
 			writeJSON(w, ConnectionsDirectory{Revision: int64(stage.Load() + 1), Connections: []AgentConnection{row()}})
 			return
 		}
@@ -166,7 +166,7 @@ func testFocusedOnboardingConnectionBatch(t *testing.T, dark, drift, all bool, l
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		var body any
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/connections/codex/preview", "GET /v1/connections/pi/preview", "GET /v1/connections/trae_ide/preview":
+		case "GET /api/connections/codex/preview", "GET /api/connections/pi/preview", "GET /api/connections/trae_ide/preview":
 			parts := strings.Split(r.URL.Path, "/")
 			current := previews[parts[3]]
 			current.Revision = directory.Revision
@@ -174,9 +174,9 @@ func testFocusedOnboardingConnectionBatch(t *testing.T, dark, drift, all bool, l
 				current.Target = "/changed/trae/hooks.json"
 			}
 			body = current
-		case "POST /v1/connections/codex/prepare", "POST /v1/connections/codex/activate",
-			"POST /v1/connections/pi/prepare", "POST /v1/connections/pi/activate",
-			"POST /v1/connections/trae_ide/prepare", "POST /v1/connections/trae_ide/activate":
+		case "POST /api/connections/codex/prepare", "POST /api/connections/codex/activate",
+			"POST /api/connections/pi/prepare", "POST /api/connections/pi/activate",
+			"POST /api/connections/trae_ide/prepare", "POST /api/connections/trae_ide/activate":
 			parts := strings.Split(r.URL.Path, "/")
 			id, action := parts[3], parts[4]
 			mutations = append(mutations, id+"/"+action)
@@ -200,9 +200,9 @@ func testFocusedOnboardingConnectionBatch(t *testing.T, dark, drift, all bool, l
 			}
 			directory.Revision++
 			body = map[string]any{"revision": directory.Revision, "connection": *row}
-		case "GET /v1/connections":
+		case "GET /api/connections":
 			body = directory
-		case "GET /v1/projects":
+		case "GET /api/projects":
 			body = AccessDirectory{}
 		default:
 			t.Errorf("unexpected connection request %s %s", r.Method, r.URL.Path)
@@ -336,7 +336,7 @@ func TestOnboardingRecheckClearsSkipAfterExternalConnection(t *testing.T) {
 	a.dispatch = func(fn func()) { updates <- fn }
 	row.Status = "configured_pending_new_session"
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/connections" {
+		if r.URL.Path == "/api/connections" {
 			writeJSON(w, ConnectionsDirectory{Connections: []AgentConnection{row}})
 			return
 		}
@@ -428,7 +428,7 @@ func TestSelectingAgentEnvironmentOnlySelectsTarget(t *testing.T) {
 	requests := 0
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		requests++
-		check(t, !(r.Method != "POST" || r.URL.Path != "/v1/connections/environment"), "environment selection unexpectedly installed or activated a host")
+		check(t, !(r.Method != "POST" || r.URL.Path != "/api/connections/environment"), "environment selection unexpectedly installed or activated a host")
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body)
 		check(t, !(body["profile"] != "/synthetic/daily traex" || body["kind"] != "traex" || body["expected_revision"] != float64(4)), "wrong environment selection payload")
@@ -455,7 +455,7 @@ func TestWaitingAgentReceiptSettlesFromIdleViewTimer(t *testing.T) {
 			var requests atomic.Int32
 			server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
-				checkf(t, !(r.Method != "GET" || r.URL.Path != "/v1/connections"), "idle receipt check attempted %s %s", r.Method, r.URL.Path)
+				checkf(t, !(r.Method != "GET" || r.URL.Path != "/api/connections"), "idle receipt check attempted %s %s", r.Method, r.URL.Path)
 				json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 9, Connections: []AgentConnection{{
 					ID: "daily", Kind: "traex", Detected: true, Status: "configured_pending_new_session",
 					NewSessions: 1, EnvironmentVerified: true,
@@ -539,7 +539,7 @@ func TestAgentReceiptPollingPausesWhileHiddenOrInactive(t *testing.T) {
 	var requests atomic.Int32
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		checkf(t, !(r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/connections"), "unexpected receipt request %s %s", r.Method, r.URL)
+		checkf(t, !(r.Method != http.MethodGet || r.URL.RequestURI() != "/api/connections"), "unexpected receipt request %s %s", r.Method, r.URL)
 		writeJSON(w, ConnectionsDirectory{})
 	})}
 	updates := make(chan func(), 8)
@@ -718,15 +718,15 @@ func TestOpenCodeKnownRejectedOperationClearsPendingWithoutMutation(t *testing.T
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/connections/operations/ui-opencode-rejected":
+		case "/api/connections/operations/ui-opencode-rejected":
 			json.NewEncoder(w).Encode(map[string]any{
 				"recorded": true, "status": "complete", "outcome": "rejected", "error_code": "host_configuration_changed",
 				"operation_id": "ui-opencode-rejected", "instance_id": "opencode-test", "action": "activate",
 				"result": map[string]any{"connection": AgentConnection{ID: "opencode-test", Kind: "opencode", Status: "prepared"}},
 			})
-		case "/v1/connections":
+		case "/api/connections":
 			writeJSON(w, ConnectionsDirectory{})
-		case "/v1/generation":
+		case "/api/generation":
 			writeJSON(w, GenerationDirectory{})
 		default:
 			http.Error(w, "unexpected request", 500)

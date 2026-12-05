@@ -2,8 +2,6 @@ package app
 
 import (
 	"context"
-	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/zwhu/memlane/app/reading"
@@ -50,10 +48,6 @@ func (a *App) refreshUserProfiles() {
 		if err == nil {
 			result, err = controller.List(ctx)
 		}
-		gateway := !legacyReadingRouteMissing(err)
-		if !gateway {
-			err = client.request(ctx, "GET", "/v1/user-profiles", nil, &result)
-		}
 
 		a.Update(func() {
 			s.Loading = false
@@ -68,7 +62,7 @@ func (a *App) refreshUserProfiles() {
 				s.Message = "用户画像暂时无法加载，请刷新重试"
 				return
 			}
-			s.Loaded, s.Gateway = true, gateway
+			s.Loaded, s.Gateway = true, true
 			s.Directory = result
 			if p, ok := a.selectedUserProfile(); ok && p.Status == "ready" && s.Message == "结果已接收，正在保存" {
 				s.Message = ""
@@ -132,9 +126,6 @@ func (a *App) readUserProfile() {
 				result.Document = *profile.Document
 			}
 		}
-		if legacyReadingRouteMissing(err) {
-			err = client.request(ctx, "GET", "/v1/user-profiles/"+url.PathEscape(selected)+"/document", nil, &result)
-		}
 
 		a.Update(func() {
 			if generation != s.ReadGeneration || selected != s.Selected || authEpoch != shellAdapter.AuthEpoch() {
@@ -175,17 +166,11 @@ func (a *App) userProfileAction(p userProfile, action, body string) {
 	if p.Status == "saving" && (action == "cancel" || action == "delete") {
 		return
 	}
-	operation := controlplane.NewUIOperationID()
-	payload := map[string]any{"operation_id": operation}
-	if action == "cancel" {
-		payload["operation_id"] = p.Operation
-	}
-	if action == "import" {
-		payload["body"] = body
-	}
 	if action == "reconcile" {
-		delete(payload, "operation_id")
+		a.refreshUserProfiles()
+		return
 	}
+	operation := controlplane.NewUIOperationID()
 	s.Busy, s.Message = true, ""
 	control := ProjectControlClient{Config: *a.Config.ProjectControl, HTTP: a.Client.HTTP}
 	if action == "generate" || action == "import" {
@@ -199,13 +184,8 @@ func (a *App) userProfileAction(p userProfile, action, body string) {
 	go func() {
 		ctx := context.Background()
 		controller, err := profileController(control)
-		if err == nil && action != "reconcile" {
+		if err == nil {
 			err = controller.Act(ctx, p, action, operation, body)
-		}
-		var result userProfilesDirectory
-		legacy := action == "reconcile" || legacyReadingRouteMissing(err) && action != "delete"
-		if legacy {
-			err = control.request(ctx, http.MethodPost, "/v1/user-profiles/"+url.PathEscape(p.ID)+"/"+action, payload, &result)
 		}
 		a.Update(func() {
 			s.Busy = false
@@ -225,11 +205,6 @@ func (a *App) userProfileAction(p userProfile, action, body string) {
 			}
 			if action == "delete" {
 				a.clearUserProfileBody("", "")
-			}
-			if legacy {
-				s.Directory, s.Loaded = result, true
-				a.readUserProfile()
-				return
 			}
 			a.refreshUserProfiles()
 		})

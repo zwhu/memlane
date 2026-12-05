@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"github.com/zwhu/memlane/app/api"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -56,7 +57,7 @@ func TestColdStartGraphAttachesOnceAndAppliesWaitingHTTPResult(t *testing.T) {
 		case "/api/graph":
 			checkf(t, r.URL.Query().Get("dataset_id") == "ds", "unexpected graph query %s", r.URL)
 			_, _ = w.Write([]byte(`{"ok":true,"dataset_id":"ds","nodes":[{"id":"n"}],"edges":[]}`))
-		case "/v1/projects/p/tool-graph/preview", "/v1/generation", "/v1/connections":
+		case "/api/projects/p/tool-graph/preview", "/api/generation", "/api/connections":
 			_, _ = w.Write([]byte(`{}`))
 		default:
 			t.Errorf("unexpected graph request %s", r.URL)
@@ -129,14 +130,14 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 			requests := make(chan string, 64)
 			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case "/v1/projects":
+				case "/api/projects":
 					requests <- r.URL.Path
 					_ = json.NewEncoder(w).Encode(AccessDirectory{
 						Revision: 1, Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
 					})
-				case "/v1/capabilities":
+				case "/api/capabilities":
 					_ = writeJSON(w, ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract})
-				case "/v1/overview/bootstrap":
+				case "/api/overview/bootstrap":
 					bootstrapStarted <- struct{}{}
 					select {
 					case <-releaseBootstrap:
@@ -147,12 +148,12 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 						http.Error(w, "unavailable", http.StatusServiceUnavailable)
 						return
 					}
-					_ = json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
+					_ = json.NewEncoder(w).Encode(overviewBootstrapResponse{
 						Generation: 1, TotalKnowledgeCount: 1,
-						DayBuckets:  []v2OverviewDayBucket{{Day: time.Now().Format("2006-01-02"), Count: 1}},
-						RecentItems: []v2KnowledgeItem{{DocID: "k", DatasetID: "ds", ProjectID: "p", Title: "首屏真实记忆"}},
+						DayBuckets:  []api.DayBucket{{Day: time.Now().Format("2006-01-02"), Count: 1}},
+						RecentItems: []api.CatalogItem{{DocID: "k", DatasetID: "ds", ProjectID: "p", Title: "首屏真实记忆"}},
 					})
-				case "/v1/generation", "/v1/connections", "/health", "/v1/runtime/monitor", "/v1/projects/p/message-summary":
+				case "/api/generation", "/api/connections", "/health", "/api/runtime/monitor", "/api/projects/p":
 					requests <- r.URL.Path
 					_, _ = w.Write([]byte(`{"project_id":"p"}`))
 				default:
@@ -212,7 +213,7 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 				t.Fatal("first directory render did not start overview bootstrap")
 			}
 			require(t, !(!a.coldStartOverviewPending() || a.settingsController.IntegrationState().Request != 0 || a.monitor.Request != 0 || loginReads.Load() != 0 || a.graphController.AssetsCheck != nil || a.existingProjectQueueState(a.access.Directory.Projects[0]) != nil), "noncritical startup work began before bootstrap settled")
-			if request := <-requests; request != "/v1/projects" || len(requests) != 0 {
+			if request := <-requests; request != "/api/projects" || len(requests) != 0 {
 				t.Fatalf("premature request after directory: %s (queued: %d)", request, len(requests))
 			}
 
@@ -240,9 +241,9 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 				t.Fatal("failed bootstrap did not settle in the error state")
 			}
 
-			want := map[string]bool{"/v1/generation": true, "/v1/connections": true, "/v1/runtime/monitor": true}
+			want := map[string]bool{"/api/generation": true, "/api/connections": true, "/api/runtime/monitor": true}
 			if scenario != "settings" {
-				want["/v1/projects/p/message-summary"] = true
+				want["/api/projects/p"] = true
 			}
 			deadline := time.After(3 * time.Second)
 			for len(want) > 0 {
@@ -288,7 +289,7 @@ func TestColdStartHiddenWindowStopsPollingAndRevalidatesOnFocus(t *testing.T) {
 	readingToken := p1TestTokenFile(t)
 	var directoryCalls atomic.Int32
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/projects" {
+		if r.URL.Path == "/api/projects" {
 			directoryCalls.Add(1)
 			_ = writeJSON(w, AccessDirectory{Revision: 1})
 			return
@@ -376,21 +377,21 @@ func TestColdStartSlowDirectoryResetsBootstrapFallbackDeadline(t *testing.T) {
 	defer close(bootstrapRelease)
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/projects":
+		case "/api/projects":
 			<-dirRelease
 			_ = json.NewEncoder(w).Encode(AccessDirectory{
 				Revision: 1, Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
 			})
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = writeJSON(w, ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract})
-		case "/v1/overview/bootstrap":
+		case "/api/overview/bootstrap":
 			bootstrapStarted <- struct{}{}
 			select {
 			case <-bootstrapRelease:
 			case <-r.Context().Done():
 				return
 			}
-			_ = writeJSON(w, v2OverviewBootstrapResponse{Generation: 1, TotalKnowledgeCount: 1})
+			_ = writeJSON(w, overviewBootstrapResponse{Generation: 1, TotalKnowledgeCount: 1})
 		default:
 			_, _ = w.Write([]byte(`{}`))
 		}
@@ -505,18 +506,18 @@ func TestColdStartWaitsForV2OverviewAndActivityBootstrap(t *testing.T) {
 	a := New(Config{ServiceURL: coldStartTestURL, ProjectControl: readingControlConfig(t, coldStartTestURL)}, nil)
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/projects":
+		case "/api/projects":
 			writeJSON(w, AccessDirectory{Projects: []AccessProject{{ID: "p", Dataset: "ds"}}})
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/overview/bootstrap":
+		case "/api/overview/bootstrap":
 			bootstrapStarted <- struct{}{}
 			select {
 			case <-releaseBootstrap:
 			case <-r.Context().Done():
 				return
 			}
-			writeJSON(w, v2OverviewBootstrapResponse{Generation: 1})
+			writeJSON(w, overviewBootstrapResponse{Generation: 1})
 		case "/api/v1/activity/pipeline-runs", "/api/v1/datasets/ds/data", "/api/v1/sessions":
 			t.Error("overview startup requested a legacy route", r.URL)
 			http.NotFound(w, r)
@@ -555,9 +556,9 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 	t.Run("login hidden with failing directory re-arms fallback on reveal", func(t *testing.T) {
 		transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/v1/projects":
+			case "/api/projects":
 				http.Error(w, "directory unavailable", http.StatusServiceUnavailable)
-			case "/health", "/v1/runtime/monitor", "/v1/generation", "/v1/connections":
+			case "/health", "/api/runtime/monitor", "/api/generation", "/api/connections":
 				_, _ = w.Write([]byte(`{}`))
 			default:
 				http.NotFound(w, r)
@@ -581,10 +582,10 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 
 		a.SetWindowHidden(true)
 		a.Start()
-		// Wait for initial failed /v1/projects and the hidden 100ms fallback.
+		// Wait for initial failed /api/projects and the hidden 100ms fallback.
 		drainReading(t, updates, func() bool { return a.startupDeferred.done && !a.access.Loading })
 		require(t, !(a.startupDeferred.visibleDone || a.monitor.PollEnabled || a.startupDeferred.timer != nil), "hidden startup should have deferred visible tasks with stopped timer")
-		// Reveal while /v1/projects is still failing: must re-arm fallback and release visible startup.
+		// Reveal while /api/projects is still failing: must re-arm fallback and release visible startup.
 		a.SetWindowHidden(false)
 		require(t, a.startupDeferred.timer != nil, "reveal with failing directory did not re-arm visible startup fallback")
 		drainReading(t, updates, func() bool { return a.startupDeferred.visibleDone && a.monitor.PollEnabled && attaches == 1 })
@@ -595,20 +596,20 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 		defer close(releaseBootstrap)
 		transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/v1/projects":
+			case "/api/projects":
 				_ = json.NewEncoder(w).Encode(AccessDirectory{
 					Revision: 1, Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
 				})
-			case "/v1/capabilities":
+			case "/api/capabilities":
 				_ = writeJSON(w, ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract})
-			case "/v1/overview/bootstrap":
+			case "/api/overview/bootstrap":
 				bootstrapStarted <- struct{}{}
 				<-releaseBootstrap
-				_ = json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
+				_ = json.NewEncoder(w).Encode(overviewBootstrapResponse{
 					Generation: 1, TotalKnowledgeCount: 1,
-					RecentItems: []v2KnowledgeItem{{DocID: "k", DatasetID: "ds", ProjectID: "p", Title: "settled while hidden"}},
+					RecentItems: []api.CatalogItem{{DocID: "k", DatasetID: "ds", ProjectID: "p", Title: "settled while hidden"}},
 				})
-			case "/health", "/v1/runtime/monitor", "/v1/generation", "/v1/connections", "/v1/projects/p/message-summary":
+			case "/health", "/api/runtime/monitor", "/api/generation", "/api/connections", "/api/projects/p":
 				_, _ = w.Write([]byte(`{"project_id":"p"}`))
 			default:
 				http.NotFound(w, r)
@@ -654,7 +655,7 @@ func TestColdStartManagementTokenRemovalInvalidatesReadingOnUnhide(t *testing.T)
 	managementToken := p1TestTokenFile(t)
 	readingToken := p1TestTokenFile(t)
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/projects" {
+		if r.URL.Path == "/api/projects" {
 			_ = json.NewEncoder(w).Encode(AccessDirectory{
 				Revision: 1, Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
 			})
@@ -700,7 +701,7 @@ func TestOnWindowFocusDebouncesAsyncIntegrationRefresh(t *testing.T) {
 	release := make(chan struct{}, 1)
 	defer close(release)
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		checkf(t, !(r.Method != http.MethodGet || r.URL.Path != "/v1/generation"), "unexpected focus request %s %s", r.Method, r.URL.Path)
+		checkf(t, !(r.Method != http.MethodGet || r.URL.Path != "/api/generation"), "unexpected focus request %s %s", r.Method, r.URL.Path)
 		requests <- struct{}{}
 		<-release
 		w.Write([]byte("{}"))

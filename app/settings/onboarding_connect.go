@@ -433,7 +433,7 @@ func sameReviewedOnboardingPreview(prev, cur controlplane.ConnectionPreview) boo
 }
 
 func refreshReviewedOnboardingPreview(ctx context.Context, client ProjectControlClient, reviewed controlplane.ConnectionPreview) (controlplane.ConnectionPreview, error) {
-	current, err := client.controlPlaneClient().PreviewConnection(ctx, reviewed.InstanceID)
+	current, err := client.previewConnection(ctx, reviewed.InstanceID)
 	if err == nil && !sameReviewedOnboardingPreview(reviewed, current) {
 		err = fmt.Errorf("%s 的配置变更预览已更新，请重新核对", connectionName(reviewed.Kind))
 	}
@@ -481,7 +481,7 @@ func (a *Controller) runNextOnboardingConnection(client ProjectControlClient, ro
 		}
 		pending, journalErr := loadGenerationOperationsFromDir(root)
 		var directory ConnectionsDirectory
-		readErr := client.requestWithTimeout(20*time.Second, http.MethodGet, "/v1/connections", nil, &directory)
+		readErr := client.requestWithTimeout(20*time.Second, http.MethodGet, "/api/connections", nil, &directory)
 		if err == nil && readErr == nil && !slices.ContainsFunc(directory.Connections, func(r AgentConnection) bool {
 			return r.ID == previous.InstanceID && (r.Status == "configured_pending_new_session" || r.Status == "environment_receipt_unconfirmed")
 		}) {

@@ -191,8 +191,13 @@ func (a *Controller) discardGenerationDraft() {
 	a.chooseGenerationSource(mode)
 }
 
-func (s *IntegrationState) availableProcessingBridge(kind string) bool { _, ok := s.Generation.AgentBridges[kind]; return ok }
-func (s *IntegrationState) hasAvailableProcessingBridge() bool         { return len(s.Generation.AgentBridges) > 0 }
+func (s *IntegrationState) availableProcessingBridge(kind string) bool {
+	_, ok := s.Generation.AgentBridges[kind]
+	return ok
+}
+func (s *IntegrationState) hasAvailableProcessingBridge() bool {
+	return len(s.Generation.AgentBridges) > 0
+}
 
 func (s *IntegrationState) showProcessingAgentRows(regular bool) bool {
 	if s.hasAvailableProcessingBridge() {
@@ -222,7 +227,9 @@ func (a *Controller) generationCanUse(ref *GenerationRef) bool {
 // --- Agent model picker logic ---
 
 func (p agentModelPicker) selectedModel() (int, bool) {
-	i := slices.IndexFunc(p.Models, func(opt agentModelOption) bool { return opt.Model == p.Draft.Model && opt.Provider == p.Draft.BridgeProvider })
+	i := slices.IndexFunc(p.Models, func(opt agentModelOption) bool {
+		return opt.Model == p.Draft.Model && opt.Provider == p.Draft.BridgeProvider
+	})
 	return max(0, i), i >= 0
 }
 
@@ -301,7 +308,7 @@ func (a *Controller) loadAgentModels() {
 		var resp struct {
 			Models []agentModelOption `json:"models"`
 		}
-		err := client.request(ctx, "GET", "/v1/generation/agent-models?"+url.Values{"kind": {kind}}.Encode(), nil, &resp)
+		err := client.request(ctx, "GET", "/api/generation/agent-models?"+url.Values{"kind": {kind}}.Encode(), nil, &resp)
 		return func() {
 			if p.Request != req {
 				return
@@ -426,9 +433,13 @@ func v4SelectionIndicator(tok *kitui.Tokens, c *ui.Context, selected bool) {
 	ui.Box(c).Size(18, 18).Radius(9).Border(1, tok.BorderStrong).Background(ui.Transparent).Shrink(0)
 }
 
-func (a *Controller) generationSettings(c *ui.Context)              { a.generationConfigurationFor(c, true, true) }
-func (a *Controller) generationWorkspaceFor(c *ui.Context, e, b bool) { a.generationWorkspaceContent(c, e, b) }
-func (a *Controller) generationValidationStatus(c *ui.Context)       { a.generationValidationStatusFor(c, true) }
+func (a *Controller) generationSettings(c *ui.Context) { a.generationConfigurationFor(c, true, true) }
+func (a *Controller) generationWorkspaceFor(c *ui.Context, e, b bool) {
+	a.generationWorkspaceContent(c, e, b)
+}
+func (a *Controller) generationValidationStatus(c *ui.Context) {
+	a.generationValidationStatusFor(c, true)
+}
 
 func (a *Controller) generationSetupPage(c *ui.Context) {
 	tok := a.tokens()
@@ -998,7 +1009,9 @@ func (a *Controller) generationEditorContent(c *ui.Context) {
 		}
 		ui.Column(c.Key("generation-editor-fields-" + s.ProfileID)).FillWidth().Gap(16).Children(func() {
 			locked := s.Busy || s.SaveOperation != ""
-			fieldKey := func(name string) *ui.Context { return c.Key(fmt.Sprintf("generation-%s-%s-%d", name, s.ProfileID, s.KeyEpoch)) }
+			fieldKey := func(name string) *ui.Context {
+				return c.Key(fmt.Sprintf("generation-%s-%s-%d", name, s.ProfileID, s.KeyEpoch))
+			}
 			textField := func(title, key, label, placeholder string, value *string) {
 				ui.Field(c, title, func() {
 					ui.TextInput(fieldKey(key), value).Label(label).Placeholder(placeholder).FillWidth().Disabled(locked)

@@ -36,7 +36,7 @@ type pane struct {
 	ForgottenUnsupported           bool
 	ForgottenMeta                  map[string]api.ForgottenMemory
 	CommonV2Mode                   bool
-	CommonNav                      []v2KnowledgePageOpts
+	CommonNav                      []api.KnowledgePageOptions
 	CommonCursors                  []string
 	CommonPageIndex                int
 	CommonNextCursor               string

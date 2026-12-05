@@ -122,7 +122,7 @@ func (c Client) overviewActivity(ctx context.Context, want int) ([]overviewEvent
 	}
 	pageSize, rows, known := min(500, max(100, want*5)), []activityRow{}, map[string]bool{}
 	for offset := 0; offset <= 100000; {
-		page, err := control.pipelineRunsV2(ctx, "", pageSize, offset)
+		page, err := control.pipelineRuns(ctx, "", pageSize, offset)
 		if err != nil {
 			return nil, false, err
 		}
@@ -315,28 +315,28 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 	go func() {
 		defer cancel()
 		var (
-			rows, rawItems                  []Item
-			v2Items                         []v2KnowledgeItem
-			found                           Item
-			err                             error
-			more, v2HasPrev                 bool
-			v2Next, v2Prev, v2CatalogVer    string
-			v2TotalFiltered                 int
-			v2CatCounts                     map[string]int
-			latestChange                    api.KnowledgeChange
+			rows, rawItems               []Item
+			v2Items                      []api.CatalogItem
+			found                        Item
+			err                          error
+			more, v2HasPrev              bool
+			v2Next, v2Prev, v2CatalogVer string
+			v2TotalFiltered              int
+			v2CatCounts                  map[string]int
+			latestChange                 api.KnowledgeChange
 		)
 		_ = rawItems
 		if !hasControl {
 			err = fmt.Errorf("控制面服务不可用，无法定位这条记忆")
 		} else if !common {
-			resp, v2Err := control.listKnowledgePage(ctx, p.ID, "date", "", "", "", knowledgeBatch, v2KnowledgePageOpts{AnchorDocID: item.ID})
+			resp, v2Err := control.listKnowledgePage(ctx, p.ID, "date", "", "", "", knowledgeBatch, api.KnowledgePageOptions{AnchorDocID: item.ID})
 			err = v2Err
 			if err == nil {
 				v2Next, v2Prev, v2HasPrev, more = resp.NextCursor, resp.PrevCursor, resp.HasPrev, resp.HasMore
 				v2TotalFiltered, v2CatCounts, v2CatalogVer, latestChange, v2Items = resp.TotalFiltered, resp.CategoryCounts, resp.CatalogVersion, resp.LatestChange, resp.Items
 			}
 		} else {
-			resp, v2Err := control.commonPage(ctx, p.Dataset, category, knowledgeBatch, v2KnowledgePageOpts{AnchorDocID: item.ID})
+			resp, v2Err := control.commonPage(ctx, p.Dataset, category, knowledgeBatch, api.KnowledgePageOptions{AnchorDocID: item.ID})
 			err = v2Err
 			if err == nil {
 				v2Next, v2Prev, v2HasPrev, more = resp.NextCursor, resp.PrevCursor, resp.HasPrev, resp.HasMore
@@ -350,10 +350,10 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 		} else {
 			rows = make([]Item, 0, len(v2Items))
 			for _, r := range v2Items {
-				if r.DocID == "" {
+				if catalogItemDocID(r) == "" {
 					continue
 				}
-				mapped := r.toItem(recallStartedAt)
+				mapped := catalogItemToItem(r, recallStartedAt)
 				if mapped.Key() == item.Key() {
 					found = mapped
 				}
@@ -389,7 +389,7 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 			}
 			s.Error, s.Offset, s.HomeOffset, s.Items, s.More, s.Loaded = "", 0, 0, rows, more, true
 			if common {
-				s.CommonV2Mode, s.CommonNav, s.CommonCursors, s.CommonPageIndex = true, []v2KnowledgePageOpts{{AnchorDocID: found.ID}}, []string{""}, 0
+				s.CommonV2Mode, s.CommonNav, s.CommonCursors, s.CommonPageIndex = true, []api.KnowledgePageOptions{{AnchorDocID: found.ID}}, []string{""}, 0
 				s.CommonNextCursor, s.CommonPrevCursor, s.CommonHasPrev, s.CommonTotalFiltered = v2Next, v2Prev, v2HasPrev, v2TotalFiltered
 			} else {
 				s.Knowledge.V2Mode, s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = true, v2Next, v2Prev, v2HasPrev

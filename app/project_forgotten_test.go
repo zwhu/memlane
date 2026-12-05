@@ -48,12 +48,12 @@ func TestProjectForgottenBoxViewAndRestoreConfirmation(t *testing.T) {
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/capabilities":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"reading_contract": "catalog-cursor-v1",
 				"features":         map[string]bool{"async_capture": true},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
 			_ = json.NewEncoder(w).Encode(AccessDirectory{
 				Revision: 1,
 				Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
@@ -154,7 +154,7 @@ func TestProjectForgottenBoxRestoreCrossProjectSwitchNoPollution(t *testing.T) {
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
 			_ = json.NewEncoder(w).Encode(AccessDirectory{
 				Revision: 1,
 				Projects: []AccessProject{

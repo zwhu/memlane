@@ -34,7 +34,7 @@ func TestServiceMonitorPollAndSettingsCardMetrics(t *testing.T) {
 
 	var monitorMode atomic.Int32
 	control := func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/runtime/monitor" {
+		if r.URL.Path == "/api/runtime/monitor" {
 			state := "ready"
 			var logTail []string
 			if monitorMode.Load() == 1 {
@@ -451,7 +451,7 @@ func TestServiceMonitorGatewayOnlyStartingInboxAndCapabilitiesInvalidation(t *te
 		case "/health":
 			directHealthCalls.Add(1)
 			http.Error(w, "must not probe direct engine /health", http.StatusTeapot)
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			capsCalls.Add(1)
 			ready := phase.Load() == 1
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -464,7 +464,7 @@ func TestServiceMonitorGatewayOnlyStartingInboxAndCapabilitiesInvalidation(t *te
 					"local_body":    ready,
 				},
 			})
-		case "/v1/runtime/monitor":
+		case "/api/runtime/monitor":
 			monitorCalls.Add(1)
 			if phase.Load() == 0 {
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -502,7 +502,7 @@ func TestServiceMonitorGatewayOnlyStartingInboxAndCapabilitiesInvalidation(t *te
 					"extraction_paused": false,
 				},
 			})
-		case "/v1/completion/health":
+		case "/api/completion/health":
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":{"code":"not_configured"}}`))
 		default:
@@ -567,7 +567,7 @@ func TestServiceMonitorIncompleteAndContradictoryPayloads(t *testing.T) {
 
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			capsCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"api_versions":       []string{"v2", "v1"},
@@ -576,9 +576,9 @@ func TestServiceMonitorIncompleteAndContradictoryPayloads(t *testing.T) {
 				"capabilities_epoch": 1,
 				"features":           map[string]bool{"local_body": true},
 			})
-		case "/v1/runtime/monitor":
+		case "/api/runtime/monitor":
 			_, _ = w.Write([]byte(monitorBody.Load().(string)))
-		case "/v1/completion/health":
+		case "/api/completion/health":
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":{"code":"not_configured"}}`))
 		default:
@@ -746,7 +746,7 @@ func TestExternalStoreRecheckOnlyReadsAndRestartsPolling(t *testing.T) {
 	require(t, !(!a.monitor.PollEnabled || a.monitor.Request != 1 || a.access.Request != 1 || a.externalStoreNotice != ""), "explicit recheck did not start both checks")
 	seen := map[string]bool{}
 	deadline := time.After(3 * time.Second)
-	for !seen["/v1/runtime/monitor"] || !seen["/v1/projects"] {
+	for !seen["/api/runtime/monitor"] || !seen["/api/projects"] {
 		select {
 		case path := <-observed:
 			seen[path] = true

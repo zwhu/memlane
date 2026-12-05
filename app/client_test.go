@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"io"
 	"net"
 	"net/http"
@@ -69,15 +70,15 @@ func TestSearchUsesOfficialChunkIdentityAndDocumentReference(t *testing.T) {
 func TestNestedOfficialSourceReturnsToOriginalSearch(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/datasets/d/documents/doc":
-			_, _ = w.Write([]byte(`{"id":"doc","datasetId":"d","name":"lesson","externalMetadata":{"node_set":["session_learnings","session_learnings:session"]},"session_id":"session"}`))
+		case "/api/knowledge/d/doc":
+			_, _ = w.Write([]byte(`{"doc_id":"doc","document_id":"doc","dataset_id":"d","kind":"knowledge","doc_name":"lesson","session_id":"session"}`))
 		case "/api/knowledge/d/doc/body":
 			_, _ = w.Write([]byte(`{"dataset_id":"d","document_id":"doc","content":"# Actual lesson","mime_type":"text/markdown"}`))
 		case "/api/datasets/d/sessions/session":
 			_, _ = w.Write([]byte(`{"session_id":"session","dataset_id":"d","user_id":"owner"}`))
-		case "/v1/raw-records/session-history":
+		case "/api/raw-records/session-history":
 			_, _ = w.Write([]byte(`{"session_id":"session","dataset_id":"d","user_id":"owner","history_paging":true,"page_limit":20,"qas":[{"qa_id":"qa","question":"actual question","answer":"actual answer"}],"msg_count":1}`))
-		case "/v1/provenance/backfill-legacy-dates", "/v1/knowledge/recalls":
+		case "/api/provenance/backfill-legacy-dates", "/api/knowledge/recalls":
 			w.WriteHeader(404)
 		default:
 			t.Errorf("unexpected read %s", r.URL.Path)
@@ -220,7 +221,7 @@ func TestDirectOfficialMemoryReadAndSearch(t *testing.T) {
 	require(t, !(err != nil || len(raw) != 1 || raw[0].ID != material.ID), "project documents promoted or memory duplicated", raw, err)
 	results, err := c.search(context.Background(), []Project{{Dataset: "project"}}, "官方能力", "知识")
 	require(t, !(err != nil || len(results) != 1 || results[0].Kind != "知识片段" || results[0].SourceDocument != direct.ID), results, err)
-	item := (v2KnowledgeItem{DocID: direct.ID, DatasetID: direct.Dataset, Kind: "direct_memory"}).toItem("")
+	item := catalogItemToItem(api.CatalogItem{DocID: direct.ID, DatasetID: direct.Dataset, Kind: "direct_memory"}, "")
 	require(t, !(item.ID != direct.ID || !documentKnowledge(*item.Document) || item.Source != "" || documentKnowledge(material)), "direct memory or raw material classified incorrectly", item)
 }
 
@@ -563,10 +564,10 @@ func TestManagedPointLookupsUseOnlyUnifiedRoutes(t *testing.T) {
 		control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
-			case "/v1/capabilities":
+			case "/api/capabilities":
 				capCalls.Add(1)
 				fmt.Fprint(w, `{"api_versions":["v1"],"reading_contract":"catalog-cursor-v1","features":["document_lookup_v2","session_lookup_v2","code_activity_v2","tool_graph_batched_v2"]}`)
-			case "/v1/datasets/ds-1/documents/doc-1":
+			case "/api/knowledge/ds-1/doc-1":
 				switch docStatus.Load() {
 				case 403:
 					w.WriteHeader(http.StatusForbidden)
@@ -575,12 +576,10 @@ func TestManagedPointLookupsUseOnlyUnifiedRoutes(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 					fmt.Fprint(w, `{"error":"document_not_found"}`)
 				default:
-					fmt.Fprint(w, `{"id":"doc-1","datasetId":"ds-1","name":"lesson.md","mimeType":"text/markdown","externalMetadata":{"node_set":["session_learnings"],"lesson_type":"pitfall","session_id":"sess-1"},"updatedAt":"2026-11-21T08:00:00Z","createdAt":"2026-11-20T08:00:00Z","contentHash":"abc","effective_date":"2026-11-19","category":"踩坑经验","common_category":"","session_id":"sess-1","recall_count":4}`)
+					fmt.Fprint(w, `{"doc_id":"doc-1","document_id":"doc-1","dataset_id":"ds-1","doc_name":"lesson.md","kind":"knowledge","lesson_type":"pitfall","updated_at":"2026-11-21T08:00:00Z","created_at":"2026-11-20T08:00:00Z","content_hash":"abc","effective_date":"2026-11-19","category":"踩坑经验","common_category":"","session_id":"sess-1","recall_count":4}`)
 				}
-			case "/v1/datasets/ds-1/sessions/sess-1":
+			case "/api/datasets/ds-1/sessions/sess-1":
 				fmt.Fprint(w, `{"session_id":"sess-1","dataset_id":"ds-1","user_id":"user-1","agent_id":"codex","last_activity_at":"2026-11-21T09:00:00Z","started_at":"2026-11-21T08:00:00Z","status":"active"}`)
-			case "/v1/projects/proj-1/code-activity":
-				fmt.Fprint(w, `{"project_id":"proj-1","code_dataset_id":"code-ds-1","dataset_created_at":"2026-11-20T00:00:00Z","active":true,"status":"running","run_id":"run-42","latest_created_at":"2026-11-21T09:00:00Z","latest_started_at":"2026-11-21T09:00:00Z","latest_ended_at":""}`)
 			default:
 				http.NotFound(w, r)
 			}
@@ -651,8 +650,8 @@ func TestManagedPointLookupsUseOnlyUnifiedRoutes(t *testing.T) {
 }
 
 // TestReviewFixFailClosedCapability401NoOfficialFallback verifies GO-P0-01 / CC-P0-05:
-// control-plane 401/403 on /v1/capabilities, /v1/overview/bootstrap, or
-// /v1/projects/{id}/message-summary must fail closed with zero fallback to
+// control-plane 401/403 on /api/capabilities, /api/overview/bootstrap, or
+// /api/projects/{id}/message-summary must fail closed with zero fallback to
 // official /api/v1/* and must never cache supported=false.
 func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 
@@ -669,11 +668,11 @@ func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 	capStatus.Store(http.StatusUnauthorized)
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			capCalls.Add(1)
 			w.WriteHeader(int(capStatus.Load()))
 			_ = writeJSON(w, map[string]string{"error": "unauthorized"})
-		case "/v1/overview/bootstrap", "/v1/projects/p1/message-summary":
+		case "/api/overview/bootstrap", "/api/projects/p1/message-summary":
 			w.WriteHeader(http.StatusForbidden)
 			_ = writeJSON(w, map[string]string{"error": "forbidden"})
 		default:
@@ -720,19 +719,19 @@ func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 
 	requiref(t, capCalls.Load() >= 3, "shared contract checks must not cache a 401, got %d probes", capCalls.Load())
 
-	// 3. Also test v1 bootstrap / message-summary 403 when /v1/capabilities returns 404.
+	// 3. Also test v1 bootstrap / message-summary 403 when /api/capabilities returns 404.
 	capStatus.Store(http.StatusNotFound)
 	a.loadOverview()
 	drainReading(t, updates, func() bool { return !a.overviewState.Loading })
 	a.loadProjectQueue(q, a.access.Directory.Projects[0])
 	drainReading(t, updates, func() bool { return !q.Loading })
 
-	// 4. R2-GO-P0-01: HTTP 500 on /v1/capabilities MUST fail closed (never cache false, zero official fallback).
+	// 4. R2-GO-P0-01: HTTP 500 on /api/capabilities MUST fail closed (never cache false, zero official fallback).
 	requireNoErr(t, os.WriteFile(token, []byte("synthetic-replacement-token-"+token), 0600))
 	previousCalls := capCalls.Load()
 	capStatus.Store(http.StatusInternalServerError)
 	if control, _ := a.accessClient(); control.requireReadingContract(ctx) == nil || capCalls.Load() != previousCalls+1 {
-		t.Fatalf("HTTP 500 on /v1/capabilities must fail closed, got nil")
+		t.Fatalf("HTTP 500 on /api/capabilities must fail closed, got nil")
 	}
 
 	// 5. R2-GO-P0-01: Unreadable/missing token file MUST fail closed with zero official fallback.
@@ -751,7 +750,7 @@ func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 	requireNoErr(t, os.WriteFile(rotatedTokenFile, []byte(goodTok), 0600))
 	var rotCapCalls atomic.Int32
 	rotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/capabilities" {
+		if r.URL.Path == "/api/capabilities" {
 			rotCapCalls.Add(1)
 			if r.Header.Get("Authorization") != "Bearer "+goodTok {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -760,7 +759,7 @@ func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureOverview},
+				Features: []string{"overview_v2"},
 			})
 			return
 		}
@@ -769,17 +768,17 @@ func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 	defer rotSrv.Close()
 
 	rotClient := ProjectControlClient{Config: ProjectControlConfig{URL: rotSrv.URL, ManagementTokenFile: rotatedTokenFile}}
-	has1, err := rotClient.probeFeature(ctx, v2FeatureOverview)
+	has1, err := rotClient.probeFeature(ctx, "overview_v2")
 	requiref(t, !(err != nil || !has1 || rotCapCalls.Load() != 1), "initial token probe expected true/nil/1, got has=%v err=%v calls=%d", has1, err, rotCapCalls.Load())
 	// Cached hit with same token content.
-	has2, err := rotClient.probeFeature(ctx, v2FeatureOverview)
+	has2, err := rotClient.probeFeature(ctx, "overview_v2")
 	requiref(t, !(err != nil || !has2 || rotCapCalls.Load() != 1), "cached probe expected true/nil/1, got has=%v err=%v calls=%d", has2, err, rotCapCalls.Load())
 	// Overwrite same path with revoked token -> cache key digest changes -> MUST re-probe and fail closed 401!
 	requireNoErr(t, os.WriteFile(rotatedTokenFile, []byte(revokedTok), 0600))
-	if _, err := rotClient.probeFeature(ctx, v2FeatureOverview); !settings.IsControlAuthDenied(err) {
+	if _, err := rotClient.probeFeature(ctx, "overview_v2"); !settings.IsControlAuthDenied(err) {
 		t.Fatalf("rotated revoked token at same path must bust cache and return 401, got err=%v calls=%d", err, rotCapCalls.Load())
 	}
-	requiref(t, rotCapCalls.Load() == 2, "expected second /v1/capabilities probe after token rotation, got %d", rotCapCalls.Load())
+	requiref(t, rotCapCalls.Load() == 2, "expected second /api/capabilities probe after token rotation, got %d", rotCapCalls.Load())
 
 	requiref(t, officialCalls.Load() == 0, "FAIL-CLOSED VIOLATION: official /api/v1/* received %d requests after control-plane errors", officialCalls.Load())
 }

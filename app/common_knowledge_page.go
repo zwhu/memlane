@@ -169,7 +169,7 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 				}
 				v4SmallButton(c, "上一页", nil, func() {
 					if s.CommonV2Mode {
-						a.stepCommonKnowledgeV2(s, -1)
+						a.stepCommonKnowledge(s, -1)
 					} else {
 						s.Offset = max(0, s.Offset-30)
 						a.load(s)
@@ -178,7 +178,7 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 				ui.Text(c, fmt.Sprint(pageNum)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
 				v4SmallButton(c, "下一页", nil, func() {
 					if s.CommonV2Mode {
-						a.stepCommonKnowledgeV2(s, 1)
+						a.stepCommonKnowledge(s, 1)
 					} else {
 						s.Offset += 30
 						a.load(s)
@@ -446,9 +446,6 @@ func (a *App) confirmCommonDeletion() {
 			controller, err = commonControllerFor(control)
 			if err == nil {
 				_, err = controller.Get(ctx, d.ID)
-			}
-			if legacyReadingRouteMissing(err) {
-				_, err = control.documentLookupV2(ctx, p.Dataset, d.ID)
 			}
 			present = err == nil
 			if reading.Status(err, 404) || settings.IsControlErrorCode(err, http.StatusNotFound, "document_not_found") {

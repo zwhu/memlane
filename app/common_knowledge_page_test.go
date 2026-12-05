@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -124,23 +125,23 @@ func TestCommonEditorSubmittedLockedAndNeverReplaced(t *testing.T) {
 func TestCommonCategoryPagingFiltersBeforeSlicing(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/common/knowledge":
+		case "/api/common":
 			q := r.URL.Query()
-			check(t, !(q.Get("dataset_id") != "common" || q.Get("common_category") != "preference" || q.Get("limit") != "30"), "category must be part of the paginated request", q)
+			check(t, !(q.Get("common_category") != "preference" || q.Get("limit") != "30"), "category must be part of the paginated request", q)
 			start := 0
 			if q.Get("cursor") == "preferences-30" {
 				start = 30
 			} else if q.Has("cursor") {
 				t.Error("unexpected cursor", q)
 			}
-			resp := v2CommonKnowledgeResponse{TotalFiltered: 35, HasMore: start == 0}
+			resp := api.KnowledgePage{TotalFiltered: 35, HasMore: start == 0}
 			if resp.HasMore {
 				resp.NextCursor = "preferences-30"
 			}
 			for n := start; n < min(start+30, 35); n++ {
-				resp.Items = append(resp.Items, v2KnowledgeItem{DocID: fmt.Sprintf("%03d", n+30), DatasetID: "common", CommonCategory: "preference"})
+				resp.Items = append(resp.Items, api.CatalogItem{DocID: fmt.Sprintf("%03d", n+30), DatasetID: "common", CommonCategory: "preference"})
 			}
 			writeJSON(w, resp)
 		default:
@@ -150,9 +151,9 @@ func TestCommonCategoryPagingFiltersBeforeSlicing(t *testing.T) {
 	}))
 	defer server.Close()
 	control := ProjectControlClient{Config: *readingControlConfig(t, server.URL)}
-	rows, err := control.commonKnowledgePageV2(context.Background(), "common", "preference", 30, v2KnowledgePageOpts{})
+	rows, err := control.commonPage(context.Background(), "common", "preference", 30, api.KnowledgePageOptions{})
 	requiref(t, !(err != nil || len(rows.Items) != 30 || !rows.HasMore || rows.TotalFiltered != 35 || rows.Items[0].DocID != "030"), "filtered first page: %+v %v", rows, err)
-	next, err := control.commonKnowledgePageV2(context.Background(), "common", "preference", 30, v2KnowledgePageOpts{Cursor: rows.NextCursor})
+	next, err := control.commonPage(context.Background(), "common", "preference", 30, api.KnowledgePageOptions{Cursor: rows.NextCursor})
 	requiref(t, !(err != nil || len(next.Items) != 5 || next.HasMore || next.Items[0].DocID != "060"), "filtered second page: %+v %v", next, err)
 }
 
@@ -170,9 +171,9 @@ func TestCommonSaveAndConfirmPreserveOriginalOperation(t *testing.T) {
 				"dataset_id": "common", "doc_id": "saved", "document_id": "saved",
 				"common_category": "preference", "content": body, "pipeline_status": "running",
 			})
-		case r.URL.Path == "/v1/common/knowledge", r.URL.Path == "/api/common":
-			writeJSON(w, v2CommonKnowledgeResponse{})
-		case r.URL.Path == "/v1/capabilities":
+		case r.URL.Path == "/api/common/knowledge", r.URL.Path == "/api/common":
+			writeJSON(w, api.KnowledgePage{})
+		case r.URL.Path == "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		default:
 			http.NotFound(w, r)
@@ -208,18 +209,16 @@ func TestCommonDeleteUnknownOnlyChecksOriginal(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/api/common/0":
-			http.NotFound(w, r)
-		case "/v1/capabilities":
-			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/common/knowledge":
-			writeJSON(w, v2CommonKnowledgeResponse{})
-		case "/v1/datasets/common/documents/0":
 			if present {
-				writeJSON(w, documentLookupV2Response{Document: d})
+				writeJSON(w, api.DocumentDetail{CatalogItem: api.CatalogItem{DocID: d.ID, DatasetID: d.Dataset}})
 			} else {
 				w.WriteHeader(http.StatusNotFound)
 				writeJSON(w, map[string]string{"error": "document_not_found"})
 			}
+		case "/api/capabilities":
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
+		case "/api/common":
+			writeJSON(w, api.KnowledgePage{})
 		default:
 			t.Error("unexpected verification request", r.URL.Path)
 			http.NotFound(w, r)
@@ -420,7 +419,7 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 		defer mu.Unlock()
 		if r.Method == "PUT" {
 			writes.Add(1)
-			if r.URL.Path != "/v1/projects/common-1/overrides" {
+			if r.URL.Path != "/api/projects/common-1/overrides" {
 				t.Errorf("unexpected common override path: %s", r.URL.Path)
 				w.WriteHeader(404)
 				return
@@ -462,7 +461,7 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 			_ = writeJSON(w, directory)
 			return
 		}
-		if r.Method == "GET" && r.URL.Path == "/v1/projects" {
+		if r.Method == "GET" && r.URL.Path == "/api/projects" {
 			_ = writeJSON(w, directory)
 			return
 		}
@@ -656,45 +655,43 @@ func TestScalingP1CommonKnowledgeCursorV2AndO1DeleteVerify(t *testing.T) {
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureCommonKnowledgeCursor, "document_lookup_v2"},
+				Features: []string{"common_knowledge_cursor_v2", "document_lookup_v2"},
 			})
-		case "/v1/common/knowledge":
+		case "/api/common":
 			cursor := r.URL.Query().Get("cursor")
 			if cursor == "" {
-				_ = json.NewEncoder(w).Encode(v2CommonKnowledgeResponse{
-					DatasetID:      "ds-common",
-					CommonCategory: r.URL.Query().Get("common_category"),
-					TotalFiltered:  2,
-					Items: []v2KnowledgeItem{
-						{DocID: "c-1", DatasetID: "ds-common", Title: "偏好1", CommonCategory: "preference", PreviewText: "偏好预览1", EffectiveDate: "2026-11-21"},
+				_ = json.NewEncoder(w).Encode(api.KnowledgePage{
+					DatasetID:     "ds-common",
+					TotalFiltered: 2,
+					Items: []api.CatalogItem{
+						{DocID: "c-1", DatasetID: "ds-common", Title: "偏好1", CommonCategory: "preference", EffectiveDate: "2026-11-21"},
 					},
 					NextCursor: "c-page-2",
 					HasMore:    true,
 				})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(v2CommonKnowledgeResponse{
-				DatasetID:      "ds-common",
-				CommonCategory: r.URL.Query().Get("common_category"),
-				TotalFiltered:  2,
-				Items: []v2KnowledgeItem{
-					{DocID: "c-2", DatasetID: "ds-common", Title: "偏好2", CommonCategory: "preference", PreviewText: "偏好预览2", EffectiveDate: "2026-11-20"},
+			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
+				DatasetID:     "ds-common",
+				TotalFiltered: 2,
+				Items: []api.CatalogItem{
+					{DocID: "c-2", DatasetID: "ds-common", Title: "偏好2", CommonCategory: "preference", EffectiveDate: "2026-11-20"},
 				},
 				NextCursor: "",
 				HasMore:    false,
 			})
-		case "/v1/datasets/ds-common/documents/c-1":
+		case "/api/common/c-1":
 			lookupCalls.Add(1)
 			if deleted {
 				w.WriteHeader(http.StatusNotFound)
 				_ = writeJSON(w, map[string]string{"error": "document_not_found"})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(documentLookupV2Response{
-				Document: Document{ID: "c-1", Dataset: "ds-common", Name: "c1.md"},
+			_ = json.NewEncoder(w).Encode(api.DocumentDetail{
+				CatalogItem: api.CatalogItem{DocID: "c-1", DatasetID: "ds-common", DocName: "c1.md"},
 			})
 		default:
 			if strings.Contains(r.URL.Path, "/api/v1/datasets/") {
@@ -717,7 +714,7 @@ func TestScalingP1CommonKnowledgeCursorV2AndO1DeleteVerify(t *testing.T) {
 	a.load(s)
 	drainReading(t, updates, func() bool { return !s.Loading && len(s.Items) == 1 && s.Items[0].ID == "c-2" })
 
-	// O(1) delete verification must use /v1/datasets/ds-common/documents/c-1 (0 full-catalog calls).
+	// O(1) delete verification must use /api/datasets/ds-common/documents/c-1 (0 full-catalog calls).
 	deleted = true
 	a.commonEdit.DeleteSubmitted = true
 	a.commonEdit.Delete = &Document{ID: "c-1", Dataset: "ds-common"}

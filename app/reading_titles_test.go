@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -406,95 +407,79 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureLocalBodyFastpath, v2FeatureKnowledgeCursor},
+				Features: []string{"local_body_fastpath_v2", "knowledge_cursor_v2"},
 			})
-		case "/v1/projects/p1/knowledge":
-			_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
+		case "/api/knowledge":
+			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 				ProjectID:      "p1",
 				DatasetID:      "ds-1",
 				CatalogVersion: "v1",
 				TotalFiltered:  3,
 				CategoryCounts: map[string]int{"项目约定": 3},
-				Items: []v2KnowledgeItem{
+				Items: []api.CatalogItem{
 					{
-						DocID:            "doc-1",
-						DatasetID:        "ds-1",
-						ProjectID:        "p1",
-						Title:            "预览标题一",
-						DocName:          "k1.md",
-						EffectiveDate:    "2026-11-21",
-						CreatedAt:        "2026-11-21T10:00:00Z",
-						UpdatedAt:        "2026-11-21T10:00:00Z",
-						ContentHash:      "hash-1",
-						Kind:             "knowledge",
-						Category:         "项目约定",
-						LessonType:       "convention",
-						SessionID:        "codex_s1",
-						RecallCount:      3,
-						PreviewText:      "服务端截断预览文本，绝对不能当作完整正文或触发已读。",
-						PreviewTruncated: true,
+						DocID:         "doc-1",
+						DatasetID:     "ds-1",
+						ProjectID:     "p1",
+						Title:         "预览标题一",
+						DocName:       "k1.md",
+						EffectiveDate: "2026-11-21",
+						CreatedAt:     "2026-11-21T10:00:00Z",
+						UpdatedAt:     "2026-11-21T10:00:00Z",
+						ContentHash:   "hash-1",
+						Kind:          "knowledge",
+						Category:      "项目约定",
+						LessonType:    "convention",
+						SessionID:     "codex_s1",
+						RecallCount:   3,
 					},
 					{
-						DocID:            "doc-denied",
-						DatasetID:        "ds-1",
-						ProjectID:        "p1",
-						Title:            "受限文档",
-						EffectiveDate:    "2026-11-20",
-						CreatedAt:        "2026-11-20T10:00:00Z",
-						ContentHash:      "hash-denied",
-						Kind:             "knowledge",
-						Category:         "项目约定",
-						LessonType:       "convention",
-						PreviewText:      "受限预览",
-						PreviewTruncated: true,
+						DocID:         "doc-denied",
+						DatasetID:     "ds-1",
+						ProjectID:     "p1",
+						Title:         "受限文档",
+						EffectiveDate: "2026-11-20",
+						CreatedAt:     "2026-11-20T10:00:00Z",
+						ContentHash:   "hash-denied",
+						Kind:          "knowledge",
+						Category:      "项目约定",
+						LessonType:    "convention",
 					},
 					{
-						DocID:            "doc-trunc",
-						DatasetID:        "ds-1",
-						ProjectID:        "p1",
-						Title:            "超大截断文档",
-						DocName:          "k-trunc.md",
-						EffectiveDate:    "2026-11-19",
-						CreatedAt:        "2026-11-19T10:00:00Z",
-						ContentHash:      "hash-trunc",
-						Kind:             "knowledge",
-						Category:         "项目约定",
-						LessonType:       "convention",
-						PreviewText:      "超大文档预览",
-						PreviewTruncated: true,
+						DocID:         "doc-trunc",
+						DatasetID:     "ds-1",
+						ProjectID:     "p1",
+						Title:         "超大截断文档",
+						DocName:       "k-trunc.md",
+						EffectiveDate: "2026-11-19",
+						CreatedAt:     "2026-11-19T10:00:00Z",
+						ContentHash:   "hash-trunc",
+						Kind:          "knowledge",
+						Category:      "项目约定",
+						LessonType:    "convention",
 					},
 				},
 			})
-		case "/v1/datasets/ds-1/documents/doc-1/body":
+		case "/api/knowledge/ds-1/doc-1/body":
 			bodyFastCalls.Add(1)
-			bodyText := "# Session learning (session codex_s1)\n\n这是完整的正文内容。"
-			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
-				ID:          "doc-1",
-				DatasetID:   "ds-1",
-				Body:        &bodyText,
-				MIMEType:    "text/markdown",
-				ContentHash: "hash-1",
-				Truncated:   false,
-				BytesTotal:  int64(len(bodyText)),
-				Source:      "local_fastpath",
+			_ = json.NewEncoder(w).Encode(api.DocumentBody{
+				DocumentID: "doc-1",
+				DatasetID:  "ds-1",
+				Content:    "# Session learning (session codex_s1)\n\n这是完整的正文内容。",
+				MimeType:   "text/markdown",
 			})
-		case "/v1/datasets/ds-1/documents/doc-trunc/body":
+		case "/api/knowledge/ds-1/doc-trunc/body":
 			bodyFastCalls.Add(1)
-			bodyText := "# Session learning (session codex_s1)\n\n这是完整的 8MiB 截断标记测试正文内容。"
-			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
-				ID:          "doc-trunc",
-				DatasetID:   "ds-1",
-				Body:        &bodyText,
-				MIMEType:    "text/markdown",
-				ContentHash: "hash-trunc",
-				Truncated:   true,
-				BytesTotal:  9 * 1024 * 1024,
-				Source:      "local_fastpath",
+			_ = json.NewEncoder(w).Encode(api.DocumentBody{
+				DocumentID: "doc-trunc",
+				DatasetID:  "ds-1",
+				Content:    "# Session learning (session codex_s1)\n\n这是完整的 8MiB 截断标记测试正文内容。",
+				MimeType:   "text/markdown",
 			})
-		case "/v1/datasets/ds-1/documents/doc-denied/body":
+		case "/api/knowledge/ds-1/doc-denied/body":
 			w.WriteHeader(http.StatusForbidden)
 			_ = writeJSON(w, map[string]string{"error": "document_path_denied"})
 		default:
@@ -521,7 +506,7 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 	// Item 1 (unselected) must strictly keep Preview decoupled from Body / BodyLoaded!
 	unselected := s.Items[1]
 	requiref(t, !(unselected.Preview == "" || unselected.Body != "" || unselected.BodyLoaded), "preview/body decoupling violated on unselected item: preview=%q body=%q loaded=%v", unselected.Preview, unselected.Body, unselected.BodyLoaded)
-	// Selected item 0 loaded via /v1/.../body fastpath (0 official /raw calls).
+	// Selected item 0 loaded via /api/.../body fastpath (0 official /raw calls).
 	requiref(t, !(bodyFastCalls.Load() != 1 || officialRawCalls.Load() != 0), "expected 1 fastpath body call and 0 official /raw calls, got fast=%d official=%d", bodyFastCalls.Load(), officialRawCalls.Load())
 	requiref(t, !(s.Selected == nil || !s.Selected.BodyLoaded || s.Selected.BodyTruncated), "expected selected item loaded & non-truncated via fastpath, got %+v", s.Selected)
 	a.selectItem(s, s.Items[0])

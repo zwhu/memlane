@@ -573,10 +573,10 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 	codexIcon := agentBrandIcon("codex")
 	require(t, !(traeIcon == homeDocument || codexIcon == homeDocument || traeIcon == codexIcon), "brand icon fixtures invalid")
 
-	// 1. Raw records list via real gateway -> app/api -> v2RawRecordsToItems.
+	// 1. Raw records list via real gateway -> app/api -> rawRecordsToItems.
 	rawResp, err := control.rawPage(ctx, projectID, "会话", "")
 	check(err)
-	rawItems, err := v2RawRecordsToItems(datasetID, rawResp)
+	rawItems, err := rawRecordsToItems(datasetID, rawResp)
 	check(err)
 	requiref(t, len(rawItems) == 2, "raw items count = %d, want 2", len(rawItems))
 	traeItem, codexItem := rawItems[0], rawItems[1]
@@ -598,15 +598,15 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 	requiref(t, !(sourceSess.Agent != traeAgentID || recentAgentIcon(sourceItem) != traeIcon || itemSessionIdentity(sourceItem) != "TRAE CLI 会话 · 01a2201c…06201848"), "readingSourceSession mismatch: %+v", sourceSess)
 
 	// 4. Knowledge list + Overview bootstrap -> bare-UUID knowledge item resolves TRAE icon & source identity.
-	kPage, err := control.listKnowledgePage(ctx, projectID, "date", "", "", "", 10, v2KnowledgePageOpts{})
+	kPage, err := control.listKnowledgePage(ctx, projectID, "date", "", "", "", 10, api.KnowledgePageOptions{})
 	check(err)
 	requiref(t, len(kPage.Items) == 1, "knowledge items = %d, want 1", len(kPage.Items))
-	kItem := kPage.Items[0].toItem("")
+	kItem := catalogItemToItem(kPage.Items[0], "")
 	requiref(t, !(kItem.SourceAgent != traeAgentID || recentAgentIcon(kItem) != traeIcon || sourceAgentName(kItem) != "TRAE CLI" || sessionIdentityWithAgent(kItem.Source, itemSourceAgentID(kItem)) != "TRAE CLI 会话 · 01a2201c…06201848"), "knowledge item source agent mismatch: source=%q agent=%q name=%q", kItem.Source, kItem.SourceAgent, sourceAgentName(kItem))
 
 	ovResp, err := control.overviewBootstrap(ctx, 30, 10, 10, 10)
 	check(err)
-	ovSnap, _, _, _ := buildOverviewFromV2Bootstrap([]Project{{ID: projectID, Name: "Memlane", Dataset: datasetID}}, ovResp, 10)
+	ovSnap, _, _, _ := buildOverviewFromBootstrap([]Project{{ID: projectID, Name: "Memlane", Dataset: datasetID}}, ovResp, 10)
 	requiref(t, !(len(ovSnap.Knowledge) != 1 || recentAgentIcon(ovSnap.Knowledge[0]) != traeIcon || sourceAgentName(ovSnap.Knowledge[0]) != "TRAE CLI"), "overview recent knowledge mismatch: %+v", ovSnap.Knowledge)
 
 	// 5. Unified search via real gateway -> app/search -> desktopSearchItems preserves TRAE icon & identity.
@@ -786,10 +786,10 @@ func TestAgentKindIconParityWithoutIDPrefix(t *testing.T) {
 	claudeIcon := agentBrandIcon("claude_code")
 
 	// 1. Knowledge list returns agent_kind="codex" -> Codex icon & display name despite "e2e-codex-agent" ID.
-	kPage, err := control.listKnowledgePage(ctx, projectID, "date", "", "", "", 10, v2KnowledgePageOpts{})
+	kPage, err := control.listKnowledgePage(ctx, projectID, "date", "", "", "", 10, api.KnowledgePageOptions{})
 	check(err)
 	requiref(t, !(len(kPage.Items) != 1 || kPage.Items[0].AgentKind != "codex"), "knowledge page missing agent_kind: %+v", kPage.Items)
-	kItem := kPage.Items[0].toItem("")
+	kItem := catalogItemToItem(kPage.Items[0], "")
 	requiref(t, !(recentAgentIcon(kItem) != codexIcon || sourceAgentName(kItem) != "Codex" || sessionSourceAgentDisplay(kItem) != "Codex"), "knowledge item failed non-prefix agent_kind icon/name: kind=%q name=%q display=%q", kItem.SourceAgentKind, sourceAgentName(kItem), sessionSourceAgentDisplay(kItem))
 	if got := sessionIdentityWithAgentKind(kItem.Source, itemSourceAgentID(kItem), itemSourceAgentKind(kItem)); got != "Codex 会话 · e2e-sess…versal-3" {
 		t.Fatalf("source session identity = %q, want Codex 会话 · e2e-sess…versal-3", got)
@@ -804,7 +804,7 @@ func TestAgentKindIconParityWithoutIDPrefix(t *testing.T) {
 	// 3. Raw records list resolves both "e2e-codex-agent" (codex) and random "x9k2m8p1" (claude_code).
 	rawResp, err := control.rawPage(ctx, projectID, "会话", "")
 	check(err)
-	rawItems, err := v2RawRecordsToItems(datasetID, rawResp)
+	rawItems, err := rawRecordsToItems(datasetID, rawResp)
 	check(err)
 	requiref(t, len(rawItems) == 2, "raw items = %d, want 2", len(rawItems))
 	byID := map[string]Item{}

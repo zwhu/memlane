@@ -529,13 +529,13 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 		var response struct {
 			Result GenerationRef `json:"result"`
 		}
-		err := client.request(ctx, "PUT", "/v1/generation/profiles/"+url.PathEscape(id), payload, &response)
+		err := client.request(ctx, "PUT", "/api/generation/profiles/"+url.PathEscape(id), payload, &response)
 		submitted := err == nil
 		key = ""
 		delete(payload, "api_key")
 		var directory GenerationDirectory
 		if err == nil {
-			directory, err = controlDo[GenerationDirectory](ctx, client, "GET", "/v1/generation", nil)
+			directory, err = controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
 		}
 		return func() {
 			s.Busy = false
@@ -620,8 +620,8 @@ func (a *Controller) generationAction(action string) {
 		if action == "next" {
 			method, target = "PUT", &varResult
 		}
-		err := client.request(ctx, method, "/v1/generation/"+action, map[string]any{"expected_revision": revision, "operation_id": op, "profile": ref}, target)
-		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/v1/generation", nil)
+		err := client.request(ctx, method, "/api/generation/"+action, map[string]any{"expected_revision": revision, "operation_id": op, "profile": ref}, target)
+		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
 		return func() {
 			s.Busy = false
 			if readErr == nil {
@@ -669,7 +669,9 @@ func (a *Controller) generationAction(action string) {
 
 func (a *Controller) reviewGenerationNext() {
 	op := a.integrations.NextOperation
-	runGenerationOpReview(a, op, true, func(s *IntegrationState, recorded bool, result struct{ Next *GenerationRef `json:"next"` }, dir GenerationDirectory, err error) {
+	runGenerationOpReview(a, op, true, func(s *IntegrationState, recorded bool, result struct {
+		Next *GenerationRef `json:"next"`
+	}, dir GenerationDirectory, err error) {
 		if err != nil || !recorded || result.Next == nil {
 			s.Error = "待应用设置尚无确认回执，不会重复提交"
 			return
@@ -684,7 +686,7 @@ func (a *Controller) reviewGenerationNext() {
 // --- Validation polling & cancellation ---
 
 func generationValidationPath(operation string) string {
-	return "/v1/generation/validations/" + url.PathEscape(operation)
+	return "/api/generation/validations/" + url.PathEscape(operation)
 }
 
 func (c ProjectControlClient) readGenerationValidation(parent context.Context, operation string, out *GenerationValidation) error {
@@ -744,7 +746,7 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 			var refreshed *GenerationDirectory
 			if agentApply && err == nil && receipt.Status == "passed" {
 				ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-				if dir, dirErr := controlDo[GenerationDirectory](ctx, client, "GET", "/v1/generation", nil); dirErr == nil {
+				if dir, dirErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil); dirErr == nil {
 					refreshed = &dir
 				}
 				cancel()
@@ -884,9 +886,9 @@ func (a *Controller) deleteGeneration() {
 		var reply struct {
 			Result generationDeletionReceipt `json:"result"`
 		}
-		err := client.request(ctx, "POST", "/v1/generation/profiles/"+url.PathEscape(ref.ID)+"/delete",
+		err := client.request(ctx, "POST", "/api/generation/profiles/"+url.PathEscape(ref.ID)+"/delete",
 			map[string]any{"expected_revision": revision, "operation_id": op.Operation, "profile_revision": ref.Revision}, &reply)
-		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/v1/generation", nil)
+		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
 		return func() {
 			s.Busy = false
 			if readErr == nil {
@@ -1030,7 +1032,7 @@ func (a *Controller) openGenerationHandoff(ref *GenerationRef) {
 		return
 	}
 	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		value, err := controlDo[GenerationHandoffDirectory](ctx, client, "GET", "/v1/generation/handoffs", nil)
+		value, err := controlDo[GenerationHandoffDirectory](ctx, client, "GET", "/api/generation/handoffs", nil)
 		return func() {
 			if req != s.HandoffRequest || !s.HandoffOpen {
 				return
@@ -1089,7 +1091,7 @@ func (a *Controller) sendGenerationHandoff(client ProjectControlClient, op gener
 	s.Handoff.Handoff = &GenerationHandoffReceipt{Operation: op.Operation, Reference: ref, Status: "applying"}
 	revision := s.Generation.Revision
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		value, err := controlDo[GenerationHandoffDirectory](ctx, client, "POST", "/v1/generation/handoffs", map[string]any{"profile": ref, "expected_revision": revision, "operation_id": op.Operation})
+		value, err := controlDo[GenerationHandoffDirectory](ctx, client, "POST", "/api/generation/handoffs", map[string]any{"profile": ref, "expected_revision": revision, "operation_id": op.Operation})
 		return func() {
 			s.Busy = false
 			if err != nil {
@@ -1142,7 +1144,7 @@ func (a *Controller) pollGenerationHandoff(operation string) {
 		var value GenerationHandoffDirectory
 		var err error
 		for range 180 {
-			err = client.requestWithTimeout(15*time.Second, "GET", "/v1/generation/handoffs/"+url.PathEscape(operation), nil, &value)
+			err = client.requestWithTimeout(15*time.Second, "GET", "/api/generation/handoffs/"+url.PathEscape(operation), nil, &value)
 			if err != nil || value.Handoff == nil {
 				break
 			}

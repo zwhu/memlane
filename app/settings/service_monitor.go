@@ -98,10 +98,10 @@ type ServiceMonitorSnapshot struct {
 }
 
 type DualStateSummary struct {
-	Work                                                       *api.InboxWorkCounts
+	Work                                                          *api.InboxWorkCounts
 	GatewayHealthy, EngineStarting, ExtractionPaused, EngineFault bool
-	Pending, Processing                                        int
-	Reason                                                     string
+	Pending, Processing                                           int
+	Reason                                                        string
 }
 
 type dualStateCacheKey struct {
@@ -321,7 +321,7 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 		var hasControlLatency bool
 		var snap *ServiceMonitorSnapshot
 		if hasControl {
-			path := ternary(allowLogs && includeLogs, "/v1/runtime/monitor?include_logs=1", "/v1/runtime/monitor")
+			path := ternary(allowLogs && includeLogs, "/api/runtime/monitor?include_logs=1", "/api/runtime/monitor")
 			ctrlStarted := time.Now()
 			var fetched ServiceMonitorSnapshot
 			controlErr = controlClient.request(ctx, "GET", path, nil, &fetched)
@@ -370,7 +370,7 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 			completion = SetupOnlyCompletion
 		case hasControl:
 			started := time.Now()
-			err := controlClient.request(ctx, "GET", "/v1/completion/health", nil, &completionPayload)
+			err := controlClient.request(ctx, "GET", "/api/completion/health", nil, &completionPayload)
 			switch {
 			case err == nil:
 				completionLatencyMs, hasCompletionLatency = float64(time.Since(started).Microseconds())/1000.0, true

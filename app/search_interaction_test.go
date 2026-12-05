@@ -42,26 +42,29 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 	var searches atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/search" {
+			if r.Method == http.MethodGet {
+				writeJSON(w, api.SearchResponse{})
+				return
+			}
 			searches.Add(1)
 			writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
 			return
 		}
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/search/recent":
+		case "/api/search/recent":
 			check(t, r.URL.Query().Get("limit") == "20", "recent search must request a bounded list")
-			var resp v2SearchRecentResponse
+			var resp api.RecentSearchResponse
 			for n := 7; n >= 5; n-- {
-				resp.KnowledgeItems = append(resp.KnowledgeItems, v2KnowledgeItem{DocID: fmt.Sprintf("k%d", n), DatasetID: "ds", Title: fmt.Sprintf("Recent knowledge %d", n)})
-				resp.SessionItems = append(resp.SessionItems, v2SearchSessionItem{SessionID: fmt.Sprintf("r%d", n), DatasetID: "ds", Label: fmt.Sprintf("Recent record %d", n)})
+				resp.RecentItems = append(resp.RecentItems, api.CatalogItem{DocID: fmt.Sprintf("k%d", n), DatasetID: "ds", Kind: "knowledge", Title: fmt.Sprintf("Recent knowledge %d", n)})
 			}
-			resp.KnowledgeItems = append(resp.KnowledgeItems, v2KnowledgeItem{DocID: "foreign", DatasetID: "unrelated"}, resp.KnowledgeItems[0])
-			resp.SessionItems = append(resp.SessionItems, v2SearchSessionItem{SessionID: "foreign", DatasetID: "unrelated"}, resp.SessionItems[0])
+			for n := 7; n >= 5; n-- {
+				resp.RecentItems = append(resp.RecentItems, api.CatalogItem{SessionID: fmt.Sprintf("r%d", n), DatasetID: "ds", Kind: "session", Title: fmt.Sprintf("Recent record %d", n)})
+			}
+			resp.RecentItems = append(resp.RecentItems, api.CatalogItem{DocID: "foreign", DatasetID: "unrelated", Kind: "knowledge"})
 			writeJSON(w, resp)
-		case "/v1/search/metadata":
-			writeJSON(w, v2SearchMetadataResponse{})
-		case "/v1/projects/p/session-drift", "/v1/knowledge/recalls":
+		case "/api/projects/p/session-drift", "/api/knowledge/recalls":
 			http.NotFound(w, r)
 		default:
 			t.Error("unexpected search request", r.URL.Path)
@@ -117,17 +120,15 @@ func TestFirstMemoryOpensDocumentAndArchivedSourceAndReturnsToOverview(t *testin
 		switch r.URL.Path {
 		case "/api/knowledge":
 			writeJSON(w, api.KnowledgePage{ProjectID: "p", DatasetID: catalog, CatalogVersion: "v1", TotalFiltered: 1, Items: []api.CatalogItem{{DocID: doc.ID, DatasetID: catalog, Title: doc.Name}}})
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/datasets/" + catalog + "/documents/lesson":
-			writeJSON(w, documentLookupV2Response{Document: doc, Kind: "knowledge", Title: doc.Name, Content: &body})
+		case "/api/knowledge/" + catalog + "/lesson":
+			writeJSON(w, api.DocumentDetail{CatalogItem: api.CatalogItem{DocID: doc.ID, DocumentID: doc.ID, DatasetID: catalog, Kind: "knowledge", Title: doc.Name}, Content: body})
 		case "/api/knowledge/" + catalog + "/lesson/body":
 			writeJSON(w, api.DocumentBody{DocumentID: doc.ID, DatasetID: catalog, Content: body})
-		case "/v1/datasets/" + catalog + "/documents/lesson/body":
-			writeJSON(w, v2DocumentBodyResponse{ID: doc.ID, DatasetID: catalog, Body: &body})
 		case "/api/raw-records":
 			writeJSON(w, api.RawRecordsPage{Items: []api.RawItem{{ProjectID: "p", DatasetID: catalog, Kind: "session", SessionID: "session", UserID: "owner", AgentID: "pi", ArchiveBacked: true}}})
-		case "/v1/raw-records/session-history":
+		case "/api/raw-records/session-history":
 			q := r.URL.Query()
 			checkf(t, !(q.Get("session_id") != "session" || q.Get("user_id") != "owner" || q.Get("agent_id") != "pi" || !api.SameDataset(q.Get("dataset_id"), catalog)), "source identity %v", q)
 			writeJSON(w, SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: SessionDetail{Session: Session{ID: "session", Dataset: ds, User: "owner", Agent: "pi", ArchiveBacked: true}, Count: 1, QAs: []QA{{Question: "项目怎么安装依赖？", Answer: body}}}})
@@ -169,18 +170,18 @@ func TestSearchSourceDocumentUsesNormalThreePaneReader(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		doc := Document{ID: "document", Dataset: "ds", Name: "Official source.md", Created: "2026-11-12T10:00:00Z"}
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/datasets/ds/documents/document/body":
-			body := "Full official document body."
-			writeJSON(w, v2DocumentBodyResponse{ID: doc.ID, DatasetID: doc.Dataset, Body: &body})
-		case "/v1/datasets/ds/documents/document":
-			writeJSON(w, documentLookupV2Response{Document: doc})
-		case "/v1/projects/p/raw-records":
-			json.NewEncoder(w).Encode(v2RawRecordsResponse{DatasetID: "ds", CacheReady: true,
-				Items: []v2RawRecordItem{{ItemKind: "document", Document: &doc}}})
-		case "/v1/search/recent":
-			writeJSON(w, v2SearchRecentResponse{KnowledgeItems: []v2KnowledgeItem{{DocID: "k", DatasetID: "ds", Title: "Readable title"}}})
+		case "/api/knowledge/ds/document/body":
+			writeJSON(w, api.DocumentBody{DocumentID: doc.ID, DatasetID: doc.Dataset, Content: "Full official document body."})
+		case "/api/knowledge/ds/document":
+			writeJSON(w, api.DocumentDetail{CatalogItem: api.CatalogItem{DocID: doc.ID, DocumentID: doc.ID, DatasetID: doc.Dataset, Kind: "document", DocName: doc.Name, CreatedAt: doc.Created}})
+		case "/api/raw-records":
+			json.NewEncoder(w).Encode(api.RawRecordsPage{
+				Items: []api.RawItem{{Kind: "document", DocID: doc.ID, DatasetID: doc.Dataset, DocName: doc.Name, CreatedAt: doc.Created}},
+			})
+		case "/api/search/recent":
+			writeJSON(w, api.RecentSearchResponse{RecentItems: []api.CatalogItem{{DocID: "k", DatasetID: "ds", Kind: "knowledge", Title: "Readable title"}}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -204,9 +205,10 @@ func TestSearchSourceDocumentUsesNormalThreePaneReader(t *testing.T) {
 	require(t, !(!a.searchUI.Open || a.searchUI.Query != "official" || a.searchUI.Type != "原始记录"), "return lost search state")
 	a.closeUnifiedSearch()
 	// Recent catalog is metadata-only when readable titles already exist.
-	control, _ := a.accessClient()
-	rows, err := searchRecentItemsV2(context.Background(), control, []Project{{ID: "p", Dataset: "ds"}}, "p", "")
-	require(t, !(err != nil || len(rows) != 1 || rows[0].Title != "Readable title" || rows[0].BodyLoaded), "recent catalog should remain metadata-only", rows, err)
+	a.OpenSearch()
+	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
+	rows := a.searchUI.Rows
+	require(t, !(len(rows) != 1 || rows[0].Title != "Readable title" || rows[0].BodyLoaded), "recent catalog should remain metadata-only", rows)
 }
 
 func TestSearchRestingRowsHaveNoSelectionAndHoverShowsContent(t *testing.T) {
@@ -362,12 +364,10 @@ func TestSearchPageUsesGoGatewayEndpoints(t *testing.T) {
 	var searchCalls, recentCalls atomic.Int32
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/search/recent":
-			fmt.Fprint(w, `{"recent_items":[]}`)
 		case "/api/search/recent":
 			recentCalls.Add(1)
 			fmt.Fprint(w, `{"recent_items":[{"doc_id":"recent","dataset_id":"ds","kind":"knowledge"}]}`)
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			fmt.Fprint(w, `{"api_versions":["v2","v1"],"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
 		case "/api/search":
 			searchCalls.Add(1)
@@ -484,33 +484,32 @@ func TestScalingP1ThreeLaneProgressiveSearchAndLexicalSoftTimeout(t *testing.T) 
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureSearch},
+				Features: []string{"search_v2"},
 			})
-		case "/v1/search/recent":
+		case "/api/search/recent":
 			recentV2Calls.Add(1)
-			_ = json.NewEncoder(w).Encode(v2SearchRecentResponse{
-				Generation: 1,
-				KnowledgeItems: []v2KnowledgeItem{
-					{DocID: "rec-k1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近知识", EffectiveDate: "2026-11-21", Kind: "knowledge", PreviewText: "最近知识预览"},
-				},
-				SessionItems: []v2SearchSessionItem{
-					{SessionID: "codex_rec1", DatasetID: "ds-1", ProjectID: "p1", Label: "最近会话主题", MsgCount: 4, ToolCalls: 2, LastActivityAt: "2026-11-21T09:00:00Z"},
-				},
-			})
-		case "/v1/search/metadata":
-			metaCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(v2SearchMetadataResponse{
-				Query:      r.URL.Query().Get("q"),
-				Generation: 1,
-				Items: []v2KnowledgeItem{
-					{DocID: "meta-1", DatasetID: "ds-1", ProjectID: "p1", Title: "WAL 模式配置", EffectiveDate: "2026-11-21", Kind: "knowledge", PreviewText: "SQLite WAL 配置要点", MatchField: "title"},
-					{DocID: "meta-raw-1", DatasetID: "ds-1", ProjectID: "p1", Title: "WAL 原始文档", EffectiveDate: "2026-11-21", Kind: "raw_doc", PreviewText: "raw doc preview", MatchField: "doc_name"},
+			_ = json.NewEncoder(w).Encode(api.RecentSearchResponse{
+				RecentItems: []api.CatalogItem{
+					{DocID: "rec-k1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近知识", EffectiveDate: "2026-11-21", Kind: "knowledge"},
+					{SessionID: "codex_rec1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近会话主题", EffectiveDate: "2026-11-21", Kind: "session"},
 				},
 			})
 		case "/api/search":
+			if r.Method == http.MethodGet {
+				metaCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(api.SearchResponse{
+					OK:    true,
+					Query: r.URL.Query().Get("q"),
+					Items: []api.SearchItem{
+						{CatalogItem: api.CatalogItem{DocID: "meta-1", DatasetID: "ds-1", ProjectID: "p1", Title: "WAL 模式配置", EffectiveDate: "2026-11-21", Kind: "knowledge"}},
+						{CatalogItem: api.CatalogItem{DocID: "meta-raw-1", DatasetID: "ds-1", ProjectID: "p1", Title: "WAL 原始文档", EffectiveDate: "2026-11-21", Kind: "raw_doc"}},
+					},
+				})
+				return
+			}
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			if sem, _ := body["semantic"].(bool); !sem {
@@ -547,10 +546,10 @@ func TestScalingP1ThreeLaneProgressiveSearchAndLexicalSoftTimeout(t *testing.T) 
 	defer cognee.Close()
 
 	a, updates := p1TestApp(t, cognee.URL, control.URL, token)
-	// 1. Empty query hits /v1/search/recent (0 full-catalog calls).
+	// 1. Empty query hits /api/search/recent (0 full-catalog calls).
 	a.openUnifiedSearch(false)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading && a.searchUI.Loaded })
-	requiref(t, !(recentV2Calls.Load() != 1 || overviewDocsCalls.Load() != 0 || len(a.visibleSearchRows()) != 2), "expected /v1/search/recent=1 overview=0 rows=2, got recent=%d overview=%d rows=%d", recentV2Calls.Load(), overviewDocsCalls.Load(), len(a.visibleSearchRows()))
+	requiref(t, !(recentV2Calls.Load() != 1 || overviewDocsCalls.Load() != 0 || len(a.visibleSearchRows()) != 2), "expected /api/search/recent=1 overview=0 rows=2, got recent=%d overview=%d rows=%d", recentV2Calls.Load(), overviewDocsCalls.Load(), len(a.visibleSearchRows()))
 
 	// 2. Non-empty query renders Lane 1 (metadata) progressively while semantic & lexical are still running!
 	a.searchUI.Query = "WAL"
@@ -581,27 +580,30 @@ func TestSearchEmptyScopeStaysLocal(t *testing.T) {
 	var searchCalls atomic.Int32
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureSearch},
+				Features: []string{"search_v2"},
 			})
-		case "/v1/search/recent":
+		case "/api/search/recent":
 			searchCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(v2SearchRecentResponse{
-				KnowledgeItems: []v2KnowledgeItem{
-					{DocID: "r-1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近记忆 1", Kind: "knowledge", PreviewText: "最近摘要"},
-				},
-			})
-		case "/v1/search/metadata":
-			searchCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(v2SearchMetadataResponse{
-				Query: r.URL.Query().Get("q"),
-				Items: []v2KnowledgeItem{
-					{DocID: "m-1", DatasetID: "ds-1", ProjectID: "p1", Title: "命中记忆 1", Kind: "knowledge", PreviewText: "命中内容"},
+			_ = json.NewEncoder(w).Encode(api.RecentSearchResponse{
+				RecentItems: []api.CatalogItem{
+					{DocID: "r-1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近记忆 1", Kind: "knowledge"},
 				},
 			})
 		case "/api/search":
+			if r.Method == http.MethodGet {
+				searchCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(api.SearchResponse{
+					OK:    true,
+					Query: r.URL.Query().Get("q"),
+					Items: []api.SearchItem{
+						{CatalogItem: api.CatalogItem{DocID: "m-1", DatasetID: "ds-1", ProjectID: "p1", Title: "命中记忆 1", Kind: "knowledge"}},
+					},
+				})
+				return
+			}
 			_ = writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
 		default:
 			http.NotFound(w, r)

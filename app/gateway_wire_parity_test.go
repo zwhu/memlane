@@ -145,7 +145,7 @@ func TestGatewayWireParityOverviewRawQARecallHits(t *testing.T) {
 	}
 
 	var ambiguous SessionHistoryPage
-	err = control.request(ctx, "GET", "/v1/raw-records/session-history?dataset_id="+compact+"&session_id=session&user_id=user", nil, &ambiguous)
+	err = control.request(ctx, "GET", "/api/raw-records/session-history?dataset_id="+compact+"&session_id=session&user_id=user", nil, &ambiguous)
 	if status, ok := httpStatusCode(err); !ok || status != http.StatusConflict {
 		t.Fatalf("ambiguous history without agent_id = %v, want 409", err)
 	}
@@ -239,7 +239,7 @@ func TestGatewayWireParity(t *testing.T) {
 		t.Fatalf("desktop directory: %+v", directory)
 	}
 	var updated settings.AccessDirectory
-	check(control.RequestWithHeaders(ctx, "PUT", "/v1/projects/project/overrides", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, "PUT", "/api/projects/project/overrides", nil, map[string]any{
 		"expected_revision": directory.Revision, "agent_id": "agent", "fields": map[string]bool{"capture": false},
 	}, &updated, 0))
 	override := updated.Projects[0].Overrides["agent"]
@@ -261,14 +261,14 @@ func TestGatewayWireParity(t *testing.T) {
 		t.Fatalf("capture metadata differs: %+v / %+v", typedProject, desktopProject)
 	}
 	var connections settings.ConnectionsDirectory
-	check(control.RequestWithHeaders(ctx, "GET", "/v1/connections", nil, nil, &connections, 0))
+	check(control.RequestWithHeaders(ctx, "GET", "/api/connections", nil, nil, &connections, 0))
 	if len(connections.Connections) == 0 || connections.Connections[0].ID != "agent" || !connections.Connections[0].AgentRegistered {
 		t.Fatalf("connections: %+v", connections)
 	}
 
 	zero, slots := 0.0, 1
 	var save struct{ Result settings.GenerationRef }
-	check(control.RequestWithHeaders(ctx, "PUT", "/v1/generation/profiles/provider", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, "PUT", "/api/generation/profiles/provider", nil, map[string]any{
 		"profile": settings.GenerationProfile{Mode: "provider", Provider: "openai", Model: "test", Endpoint: "https://provider.invalid/v1", Temperature: &zero, MaxConcurrentRequests: &slots},
 		"api_key": key, "expected_revision": 0, "operation_id": "save-provider",
 	}, &save, 0))
@@ -279,7 +279,7 @@ func TestGatewayWireParity(t *testing.T) {
 		Recorded bool
 		Result   settings.GenerationRef
 	}
-	check(control.RequestWithHeaders(ctx, "GET", "/v1/generation/operations/save-provider", nil, nil, &receipt, 0))
+	check(control.RequestWithHeaders(ctx, "GET", "/api/generation/operations/save-provider", nil, nil, &receipt, 0))
 	if !receipt.Recorded || receipt.Result != save.Result {
 		t.Fatal(receipt)
 	}
@@ -292,7 +292,7 @@ func TestGatewayWireParity(t *testing.T) {
 		Digest: profile.Digest, RegisteredRevision: 1, Status: "passed", PlainPassed: true, SchemaPassed: true, QualityPassed: true,
 		ErrorCode: key, PayloadJSON: `{"extra":"wire-parity-bridge-token-private"}`}))
 	var generation settings.GenerationDirectory
-	check(control.RequestWithHeaders(ctx, "GET", "/v1/generation", nil, nil, &generation, 0))
+	check(control.RequestWithHeaders(ctx, "GET", "/api/generation", nil, nil, &generation, 0))
 	p := generation.Profiles["provider"][0].Profile
 	if generation.Active == nil || *generation.Active != save.Result || len(generation.Profiles) != 2 || generation.OutputLanguage != "zh-CN" ||
 		generation.ModelStatus == nil || generation.ModelStatus.ModelDigest != "live-digest" || !generation.HandoffAvailable ||
@@ -305,18 +305,16 @@ func TestGatewayWireParity(t *testing.T) {
 	if len(typed.Profiles) != 2 || typed.Validations["passed"].ErrorCode != "" || typed.OutputLanguage != "zh-CN" {
 		t.Fatal("API generation receipt differs")
 	}
-	for _, path := range []string{"/api/generation", "/v1/generation"} {
-		req, err := http.NewRequestWithContext(ctx, "GET", gatewayURL+path, nil)
-		check(err)
-		req.Header.Set("Authorization", "Bearer "+token)
-		res, err := httpClient.Do(req)
-		check(err)
-		raw, err := io.ReadAll(res.Body)
-		check(err)
-		check(res.Body.Close())
-		if res.StatusCode != 200 || !json.Valid(raw) || strings.Contains(string(raw), key) || strings.Contains(string(raw), bridge) {
-			t.Fatal("invalid or unsafe generation response")
-		}
+	req, err := http.NewRequestWithContext(ctx, "GET", gatewayURL+"/api/generation", nil)
+	check(err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := httpClient.Do(req)
+	check(err)
+	raw, err := io.ReadAll(res.Body)
+	check(err)
+	check(res.Body.Close())
+	if res.StatusCode != 200 || !json.Valid(raw) || strings.Contains(string(raw), key) || strings.Contains(string(raw), bridge) {
+		t.Fatal("invalid or unsafe generation response")
 	}
 
 	snapshot, err := desktop.overviewBootstrap(ctx, 7, 10, 10, 10)
@@ -338,19 +336,19 @@ func TestGatewayWireParity(t *testing.T) {
 	if typedOverview.Generation == 0 || hydrated.TotalKnowledge != 2 || hydrated.Buckets[day] != 2 || len(hydrated.Events) != 1 {
 		t.Fatalf("API overview: %+v", hydrated)
 	}
-	knowledge, err := desktop.projectKnowledgeV2(ctx, "project", "date", "", "", "", 10, "")
+	knowledge, err := desktop.listKnowledgePage(ctx, "project", "date", "", "", "", 10, api.KnowledgePageOptions{})
 	check(err)
-	if knowledge.Generation == 0 || knowledge.TotalFiltered != 1 || knowledge.Items[0].DocID != "lesson" || knowledge.Items[0].RecallCount != 1 {
+	if knowledge.TotalFiltered != 1 || catalogItemDocID(knowledge.Items[0]) != "lesson" || knowledge.Items[0].RecallCount != 1 {
 		t.Fatalf("knowledge: %+v", knowledge)
 	}
-	common, err := desktop.commonKnowledgeV2(ctx, "common-ds", "experience", 10, "")
+	common, err := desktop.commonPage(ctx, "common-ds", "experience", 10, api.KnowledgePageOptions{})
 	check(err)
-	if common.DatasetID != "common-ds" || common.TotalFiltered != 1 || common.Items[0].DocID != "shared" {
+	if common.DatasetID != "common-ds" || common.TotalFiltered != 1 || catalogItemDocID(common.Items[0]) != "shared" {
 		t.Fatal(common)
 	}
-	body, err := desktop.documentBodyV2(ctx, "project-ds", "lesson")
+	body, err := desktop.readingBody(ctx, "project-ds", "lesson")
 	check(err)
-	if body.ID != "lesson" || body.Body == nil || *body.Body != "Document text" || body.ContentHash != "body-hash" {
+	if body.DocumentID != "lesson" || body.Content != "Document text" {
 		t.Fatal(body)
 	}
 	typedBody, err := apiClient.GetKnowledgeDocumentBody(ctx, "project-ds", "lesson")
@@ -358,16 +356,16 @@ func TestGatewayWireParity(t *testing.T) {
 	if typedBody.DocumentID != "lesson" || typedBody.Content != "Document text" {
 		t.Fatal(typedBody)
 	}
-	raw, err := desktop.rawRecordsV2(ctx, "project", "", 10, "")
+	rawPageDesktop, err := desktop.rawPage(ctx, "project", "", "")
 	check(err)
-	items, err := v2RawRecordsToItems("project-ds", raw)
+	items, err := rawRecordsToItems("project-ds", rawPageDesktop)
 	check(err)
-	if raw.DatasetID != "project-ds" || !raw.CacheReady || len(items) != 2 {
-		t.Fatal(raw)
+	if len(items) != 2 {
+		t.Fatal(rawPageDesktop)
 	}
-	children, err := desktop.sessionChildrenV2(ctx, "project", "root", "user", 10, "")
+	children, err := desktop.rawChildren(ctx, "project", "project-ds", "root", "user", "", "")
 	check(err)
-	if children.TotalCount != 1 || children.Items[0].ID != "child" {
+	if len(children.Items) != 1 || children.Items[0].SessionID != "child" {
 		t.Fatal(children)
 	}
 	rawController := reading.RawRecordsController{Client: apiClient}
@@ -376,14 +374,13 @@ func TestGatewayWireParity(t *testing.T) {
 	if len(rawPage.Items) != 2 {
 		t.Fatal(rawPage)
 	}
-	recent, err := desktop.searchRecentV2(ctx, 10, "", "")
+	recent, err := apiClient.RecentSearch(ctx, 10)
 	check(err)
-	metadata, err := desktop.searchMetadataV2(ctx, "needle", "knowledge", 10, "project", "")
-	check(err)
+	var metadata api.SearchResponse
+	check(desktop.request(ctx, "GET", queryPath("/api/search", "q", "needle", "filter", "knowledge", "limit", "10", "project_id", "project"), nil, &metadata))
 	results, err := apiClient.Search(ctx, api.SearchRequest{Query: "needle", Filter: "knowledge"})
 	check(err)
-	if recent.Generation == 0 || len(recent.KnowledgeItems) != 2 || len(recent.SessionItems) != 1 ||
-		metadata.Generation == 0 || len(metadata.Items) != 1 || len(search.MapSearchResponse(results, "needle", map[string]bool{"project-ds": true})) != 1 {
+	if len(recent.RecentItems) == 0 || len(metadata.Items) != 1 || len(search.MapSearchResponse(results, "needle", map[string]bool{"project-ds": true})) != 1 {
 		t.Fatal(recent, metadata, results)
 	}
 	profileController := reading.ProfilesController{Client: apiClient}
@@ -393,7 +390,7 @@ func TestGatewayWireParity(t *testing.T) {
 		t.Fatal("profiles not decoded")
 	}
 	var monitor settings.ServiceMonitorSnapshot
-	check(control.RequestWithHeaders(ctx, "GET", "/v1/runtime/monitor", nil, nil, &monitor, 0))
+	check(control.RequestWithHeaders(ctx, "GET", "/api/runtime/monitor", nil, nil, &monitor, 0))
 	typedMonitor, err := apiClient.RuntimeMonitor(ctx)
 	check(err)
 	if typedMonitor.CheckedAtISO == "" || typedMonitor.LastOKAtISO != typedMonitor.CheckedAtISO || typedMonitor.StatusSummary == "" ||
@@ -586,16 +583,16 @@ func TestGatewayWireParityRawRecordsSubagentsAndLabelCleanup(t *testing.T) {
 	// 1. Fetch through real app client control.rawPage -> GET /api/raw-records.
 	rawResp, err := control.rawPage(ctx, projectID, "all", "")
 	check(err)
-	items, err := v2RawRecordsToItems(datasetID, rawResp)
+	items, err := rawRecordsToItems(datasetID, rawResp)
 	check(err)
 	if len(items) != 2 {
 		t.Fatalf("expected 2 top-level sessions (parent + orphan, hiding 2 swarm workers), got %d: %+v", len(items), items)
 	}
 
-	var parentRaw *v2RawSessionEntry
-	for _, entry := range rawResp.Items {
-		if entry.Session != nil && entry.Session.ID == parentSID {
-			parentRaw = entry.Session
+	var parentRaw *api.RawItem
+	for i := range rawResp.Items {
+		if rawResp.Items[i].Kind == "session" && rawResp.Items[i].SessionID == parentSID {
+			parentRaw = &rawResp.Items[i]
 		}
 	}
 	if parentRaw == nil {
@@ -643,7 +640,7 @@ func TestGatewayWireParityRawRecordsSubagentsAndLabelCleanup(t *testing.T) {
 		t.Fatalf("orphan subagent lost IsSubagent/role: %+v", orphanItem.Session)
 	}
 
-	// 2. Fetch via control.rawSessionHistory (/v1/raw-records/session-history) AND direct /api/raw-records/session-history.
+	// 2. Fetch via control.rawSessionHistory (/api/raw-records/session-history) AND direct /api/raw-records/session-history.
 	histPage, err := control.rawSessionHistory(ctx, *parentItem, 0, 0)
 	check(err)
 	if histPage.Label != "/swarm 修复问题" || strings.Contains(histPage.Label, "<USER_REQUEST>") || histPage.Count != 1 {
@@ -668,18 +665,18 @@ func TestGatewayWireParityRawRecordsSubagentsAndLabelCleanup(t *testing.T) {
 		t.Fatalf("/api/raw-records/session-history = %+v", apiHist)
 	}
 
-	// 3. Fetch via /v1/projects/{id}/raw-records/sessions/{sid}/children.
-	children, err := control.sessionChildrenV2(ctx, projectID, parentSID, userID, 10, "")
+	// 3. Fetch via /api/projects/{id}/raw-records/sessions/{sid}/children.
+	children, err := control.rawChildren(ctx, projectID, datasetID, parentSID, userID, "", "")
 	check(err)
-	if children.TotalCount != 2 || len(children.Items) != 2 {
-		t.Fatalf("sessionChildrenV2 = %+v, want 2", children)
+	if len(children.Items) != 2 {
+		t.Fatalf("rawChildren = %+v, want 2", children)
 	}
 	childTools := map[string]int{}
 	for _, ch := range children.Items {
 		childTools[ch.SubagentRole] = ch.ToolCalls
 	}
 	if childTools["verifier"] != 5 || childTools["monitor"] != 3 {
-		t.Fatalf("sessionChildrenV2 roles/tools = %+v, want verifier=5 monitor=3", childTools)
+		t.Fatalf("rawChildren roles/tools = %+v, want verifier=5 monitor=3", childTools)
 	}
 
 	// 4. Render parent session in real MyGo App via ui.NewTester -> verify "子会话 (2)" tab.
@@ -1211,7 +1208,7 @@ func TestGatewayWireParityCompletionHealthMonitorAndUI(t *testing.T) {
 	// 1. Active agent_bridge -> ok / 已连接, displays gatewayURL (never stale :18173).
 	poll()
 	if deadPortHits.Load() != 0 {
-		t.Fatalf("probed stale port :18173 (%d times) instead of gateway /v1/completion/health", deadPortHits.Load())
+		t.Fatalf("probed stale port :18173 (%d times) instead of gateway /api/completion/health", deadPortHits.Load())
 	}
 	if dot, metric, col := a.trayChannelStatus(); dot != "ok" || !strings.HasPrefix(metric, "已连接") || col != tok.Text2 {
 		t.Fatalf("active agent_bridge trayChannelStatus = (%q, %q, %v), want ok/已连接", dot, metric, col)
@@ -1499,11 +1496,11 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 		HTTP:   httpClient,
 	}
 
-	// 1. GET /v1/generation -> real settings.GenerationDirectory decoding + agent_bridge save/validate parity.
+	// 1. GET /api/generation -> real settings.GenerationDirectory decoding + agent_bridge save/validate parity.
 	var genBefore settings.GenerationDirectory
-	check(control.RequestWithHeaders(ctx, http.MethodGet, "/v1/generation", nil, nil, &genBefore, 0))
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation", nil, nil, &genBefore, 0))
 	if len(genBefore.DetectedProcessingCLIs) != 4 || len(genBefore.AgentDefaults) != 4 || len(genBefore.AgentBridges) != 4 {
-		t.Fatalf("GET /v1/generation missing detected CLIs/defaults/bridges: detected=%v defaults=%+v bridges=%+v",
+		t.Fatalf("GET /api/generation missing detected CLIs/defaults/bridges: detected=%v defaults=%+v bridges=%+v",
 			genBefore.DetectedProcessingCLIs, genBefore.AgentDefaults, genBefore.AgentBridges)
 	}
 	wantCodexDef := settings.AgentModelDefaults{
@@ -1516,9 +1513,9 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 		t.Fatalf("unexpected AgentBridges providers: %+v", genBefore.AgentBridges)
 	}
 
-	// Save the exact AgentBridges["codex"] profile via PUT /v1/generation/profiles/agent-codex and validate it.
+	// Save the exact AgentBridges["codex"] profile via PUT /api/generation/profiles/agent-codex and validate it.
 	var saved struct{ Result settings.GenerationRef }
-	check(control.RequestWithHeaders(ctx, http.MethodPut, "/v1/generation/profiles/agent-codex", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, http.MethodPut, "/api/generation/profiles/agent-codex", nil, map[string]any{
 		"profile": genBefore.AgentBridges["codex"], "expected_revision": genBefore.Revision, "operation_id": "wire-save-codex",
 	}, &saved, 0))
 	var valReceipt struct {
@@ -1527,27 +1524,27 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 			OperationID string `json:"operation_id"`
 		} `json:"result"`
 	}
-	check(control.RequestWithHeaders(ctx, http.MethodPost, "/v1/generation/validations", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/validations", nil, map[string]any{
 		"profile": saved.Result, "expected_revision": genBefore.Revision, "operation_id": "wire-val-codex",
 	}, &valReceipt, 0))
 	if valReceipt.Status != "running" || valReceipt.Result.OperationID != "wire-val-codex" {
-		t.Fatalf("POST /v1/generation/validations accepted receipt mismatch: %+v", valReceipt)
+		t.Fatalf("POST /api/generation/validations accepted receipt mismatch: %+v", valReceipt)
 	}
 	var polledVal settings.GenerationValidation
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		check(control.RequestWithHeaders(ctx, http.MethodGet, "/v1/generation/validations/wire-val-codex", nil, nil, &polledVal, 0))
+		check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation/validations/wire-val-codex", nil, nil, &polledVal, 0))
 		if polledVal.Status != "running" && polledVal.Status != "queued" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	if polledVal.Status != "passed" || polledVal.AgentDefaults == nil || *polledVal.AgentDefaults != wantCodexDef {
-		t.Fatalf("GET /v1/generation/validations/wire-val-codex receipt mismatch: %+v", polledVal)
+		t.Fatalf("GET /api/generation/validations/wire-val-codex receipt mismatch: %+v", polledVal)
 	}
 
 	var genAfter settings.GenerationDirectory
-	check(control.RequestWithHeaders(ctx, http.MethodGet, "/v1/generation", nil, nil, &genAfter, 0))
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation", nil, nil, &genAfter, 0))
 	rows := genAfter.Profiles["agent-codex"]
 	if len(rows) != 1 {
 		t.Fatalf("expected 1 saved agent-codex profile row, got %+v", rows)
@@ -1555,13 +1552,13 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 	gotVal, ok := genAfter.Validations["wire-val-codex"]
 	if !ok || gotVal.Status != "passed" || !gotVal.Plain || !gotVal.Schema || !gotVal.Quality ||
 		gotVal.Digest != rows[0].Digest || gotVal.AgentDefaults == nil || *gotVal.AgentDefaults != genAfter.AgentDefaults["codex"] {
-		t.Fatalf("GET /v1/generation validation does not satisfy frontend validated(ref) contract: val=%+v defaults=%+v",
+		t.Fatalf("GET /api/generation validation does not satisfy frontend validated(ref) contract: val=%+v defaults=%+v",
 			gotVal, genAfter.AgentDefaults["codex"])
 	}
 
-	// 2. GET /v1/connections -> real settings.ConnectionsDirectory decoding across all hook & capture states.
+	// 2. GET /api/connections -> real settings.ConnectionsDirectory decoding across all hook & capture states.
 	var conns settings.ConnectionsDirectory
-	check(control.RequestWithHeaders(ctx, http.MethodGet, "/v1/connections", nil, nil, &conns, 0))
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/connections", nil, nil, &conns, 0))
 	if conns.Revision != 4 {
 		t.Fatalf("connections revision = %d, want 4", conns.Revision)
 	}
@@ -1671,14 +1668,14 @@ func TestGatewayWireParityGenerationActiveHandoffAndStartupError(t *testing.T) {
 	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
 	check(err)
 
-	// Trigger real POST /v1/generation/handoffs against transport-timeout engine -> result_unknown.
+	// Trigger real POST /api/generation/handoffs against transport-timeout engine -> result_unknown.
 	var handoffResp settings.GenerationHandoffDirectory
-	check(control.RequestWithHeaders(ctx, http.MethodPost, "/v1/generation/handoffs", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/handoffs", nil, map[string]any{
 		"profile":      map[string]any{"id": p2.ProfileID, "revision": p2.Revision},
 		"operation_id": "wire-handoff-unknown",
 	}, &handoffResp, 0))
 	if handoffResp.Handoff == nil || handoffResp.Handoff.Status != "unknown" || handoffResp.Handoff.Reason != "model_apply_unconfirmed" {
-		t.Fatalf("POST /v1/generation/handoffs = %+v", handoffResp.Handoff)
+		t.Fatalf("POST /api/generation/handoffs = %+v", handoffResp.Handoff)
 	}
 
 	// Verify real GET /api/generation -> app/api decoding parity.
@@ -1693,9 +1690,9 @@ func TestGatewayWireParityGenerationActiveHandoffAndStartupError(t *testing.T) {
 		t.Fatalf("api.GetGeneration active_handoff mismatch: %+v", typedGen.ActiveHandoff)
 	}
 
-	// Verify real GET /v1/generation -> app/settings GenerationDirectory decoding parity.
+	// Verify real GET /api/generation -> app/settings GenerationDirectory decoding parity.
 	var settingsGen settings.GenerationDirectory
-	check(control.RequestWithHeaders(ctx, http.MethodGet, "/v1/generation", nil, nil, &settingsGen, 0))
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation", nil, nil, &settingsGen, 0))
 	if settingsGen.StartupError != "startup_model_apply_failed" {
 		t.Fatalf("settings.GenerationDirectory startup_error = %q", settingsGen.StartupError)
 	}
@@ -2180,11 +2177,11 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 		HTTP:   httpClient,
 	}
 
-	// Seed a provider profile via real PUT /v1/generation/profiles/slow-prov.
+	// Seed a provider profile via real PUT /api/generation/profiles/slow-prov.
 	var saved struct {
 		Result settings.GenerationRef `json:"result"`
 	}
-	check(control.RequestWithHeaders(ctx, http.MethodPut, "/v1/generation/profiles/slow-prov", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, http.MethodPut, "/api/generation/profiles/slow-prov", nil, map[string]any{
 		"profile": settings.GenerationProfile{
 			Mode:     "provider",
 			Provider: "ollama",
@@ -2226,7 +2223,7 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 		t.Fatalf("settings setup view missing validate button: %v", tt.Texts())
 	}
 
-	// Start slow validation via real button click -> POST /v1/generation/validations returns 202.
+	// Start slow validation via real button click -> POST /api/generation/validations returns 202.
 	clickProjectUI(t, tt, "验证（调用模型）")
 	select {
 	case <-eng.started:
@@ -2296,12 +2293,12 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 	}
 
 	// 2. Onboarding request sequence parity against real Go gateway:
-	//    PUT profile -> POST /v1/generation/validations (202) -> GET running -> DELETE cancel (local_process_exited=true)
-	//    -> retry POST (202) -> GET passed -> PUT /v1/generation/next succeeds.
+	//    PUT profile -> POST /api/generation/validations (202) -> GET running -> DELETE cancel (local_process_exited=true)
+	//    -> retry POST (202) -> GET passed -> PUT /api/generation/next succeeds.
 	var onboardSaved struct {
 		Result settings.GenerationRef `json:"result"`
 	}
-	check(control.RequestWithHeaders(ctx, http.MethodPut, "/v1/generation/profiles/onboard-prov", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, http.MethodPut, "/api/generation/profiles/onboard-prov", nil, map[string]any{
 		"profile": settings.GenerationProfile{
 			Mode: "provider", Provider: "ollama", Model: "qwen3-onboard", Endpoint: "http://127.0.0.1:11434",
 		},
@@ -2316,7 +2313,7 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 			OperationID string `json:"operation_id"`
 		} `json:"result"`
 	}
-	check(control.RequestWithHeaders(ctx, http.MethodPost, "/v1/generation/validations", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/validations", nil, map[string]any{
 		"profile": onboardSaved.Result, "expected_revision": 0, "operation_id": "wire-onboard-cancel",
 	}, &acceptResp, 0))
 	if acceptResp.Status != "running" || acceptResp.StartedAt <= 0 || acceptResp.Result.OperationID != "wire-onboard-cancel" {
@@ -2329,7 +2326,7 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 	}
 
 	var runningPoll settings.GenerationValidation
-	check(control.RequestWithHeaders(ctx, http.MethodGet, "/v1/generation/validations/wire-onboard-cancel", nil, nil, &runningPoll, 0))
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation/validations/wire-onboard-cancel", nil, nil, &runningPoll, 0))
 	if runningPoll.Status != "running" || runningPoll.StartedAt <= 0 {
 		t.Fatalf("unexpected onboarding running poll: %+v", runningPoll)
 	}
@@ -2340,7 +2337,7 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 			Exited      bool   `json:"local_process_exited"`
 		} `json:"result"`
 	}
-	check(control.RequestWithHeaders(ctx, http.MethodDelete, "/v1/generation/validations/wire-onboard-cancel", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, http.MethodDelete, "/api/generation/validations/wire-onboard-cancel", nil, map[string]any{
 		"expected_revision": 999, // Stale revision must NOT block stopping validation.
 		"operation_id":      "wire-onboard-delete-req",
 	}, &deleteResp, 0))
@@ -2349,20 +2346,20 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 	}
 
 	var cancelledPoll settings.GenerationValidation
-	check(control.RequestWithHeaders(ctx, http.MethodGet, "/v1/generation/validations/wire-onboard-cancel", nil, nil, &cancelledPoll, 0))
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation/validations/wire-onboard-cancel", nil, nil, &cancelledPoll, 0))
 	if cancelledPoll.Status != "failed" || cancelledPoll.ErrorCode != "validation_interrupted" {
 		t.Fatalf("unexpected onboarding cancelled poll: %+v", cancelledPoll)
 	}
 
-	// Retry onboarding validation with passing probe -> GET passed -> PUT /v1/generation/next succeeds.
+	// Retry onboarding validation with passing probe -> GET passed -> PUT /api/generation/next succeeds.
 	eng.mode.Store("pass")
-	check(control.RequestWithHeaders(ctx, http.MethodPost, "/v1/generation/validations", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/validations", nil, map[string]any{
 		"profile": onboardSaved.Result, "expected_revision": 0, "operation_id": "wire-onboard-pass",
 	}, &acceptResp, 0))
 	var passedPoll settings.GenerationValidation
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		check(control.RequestWithHeaders(ctx, http.MethodGet, "/v1/generation/validations/wire-onboard-pass", nil, nil, &passedPoll, 0))
+		check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation/validations/wire-onboard-pass", nil, nil, &passedPoll, 0))
 		if passedPoll.Status != "running" && passedPoll.Status != "queued" {
 			break
 		}
@@ -2376,11 +2373,11 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 			Next *settings.GenerationRef `json:"next"`
 		} `json:"result"`
 	}
-	check(control.RequestWithHeaders(ctx, http.MethodPut, "/v1/generation/next", nil, map[string]any{
+	check(control.RequestWithHeaders(ctx, http.MethodPut, "/api/generation/next", nil, map[string]any{
 		"profile": onboardSaved.Result, "expected_revision": 0, "operation_id": "wire-onboard-next",
 	}, &nextResp, 0))
 	if nextResp.Result.Next == nil || *nextResp.Result.Next != onboardSaved.Result {
-		t.Fatalf("onboarding PUT /v1/generation/next failed: %+v", nextResp)
+		t.Fatalf("onboarding PUT /api/generation/next failed: %+v", nextResp)
 	}
 }
 
@@ -2531,9 +2528,9 @@ done
 		HTTP:   httpClient,
 	}
 
-	// 1. Direct real gateway GET /v1/connections -> settings.ConnectionsDirectory parity.
+	// 1. Direct real gateway GET /api/connections -> settings.ConnectionsDirectory parity.
 	var settingsConns settings.ConnectionsDirectory
-	check(control.RequestWithHeaders(ctx, http.MethodGet, "/v1/connections", nil, nil, &settingsConns, 0))
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/connections", nil, nil, &settingsConns, 0))
 	byID := map[string]settings.AgentConnection{}
 	for _, row := range settingsConns.Connections {
 		byID[row.ID] = row
@@ -2619,7 +2616,7 @@ done
 		t.Fatalf("clicking 复制 /hooks failed: clip=%q texts=%v", got, tt.Texts())
 	}
 
-	// Simulate user trusting Codex hooks in CLI -> clicking 重新检测 calls real GET /v1/connections?force=1 -> Codex becomes healthy.
+	// Simulate user trusting Codex hooks in CLI -> clicking 重新检测 calls real GET /api/connections?force=1 -> Codex becomes healthy.
 	for _, item := range codexRPCItems {
 		item["trustStatus"] = "trusted"
 	}
@@ -2688,10 +2685,10 @@ func TestGatewayWireParityArchivedHistoryAndManagement(t *testing.T) {
 	secondID := capture("2", "second", "2026-11-29T02:00:00Z")
 	items, err := control.rawPage(ctx, "p", "session", "")
 	check(err)
-	if len(items.Items) != 1 || items.Items[0].Session == nil || !items.Items[0].Session.ArchiveBacked {
+	if len(items.Items) != 1 || items.Items[0].Kind != "session" || !items.Items[0].ArchiveBacked {
 		t.Fatalf("Native raw page lost archive_backed: %+v", items.Items)
 	}
-	session := items.Items[0].Session.Session
+	session := rawSessionFromAPI(items.Items[0]).Session
 	progress, err := apiClient.FirstMemoryProgress(ctx, onboarded)
 	check(err)
 	if progress.State != "captured" || progress.SessionID != session.ID || progress.UserID != session.User ||
@@ -2819,7 +2816,7 @@ func TestGatewayWireParityRawRecordsShowsCodexTypeBeforeOpeningSession(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			items, err := v2RawRecordsToItems("dataset", page)
+			items, err := rawRecordsToItems("dataset", page)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2827,8 +2824,8 @@ func TestGatewayWireParityRawRecordsShowsCodexTypeBeforeOpeningSession(t *testin
 				t.Fatalf("desktop first page: %+v", items)
 			}
 			for _, entry := range page.Items {
-				if entry.Session != nil && entry.Session.ID == "ordinary" {
-					legacyItem := rawSessionEntryToItem("dataset", rawSessionEntry{Session: entry.Session.Session, Label: entry.Session.Label}, false)
+				if entry.Kind == "session" && entry.SessionID == "ordinary" {
+					legacyItem := rawSessionEntryToItem("dataset", rawSessionFromAPI(entry), false)
 					if legacyItem.Title != fullName {
 						t.Errorf("unavailable cache discarded native name: %q", legacyItem.Title)
 					}
@@ -2909,11 +2906,10 @@ func TestGatewayWireParityNativeCapabilities(t *testing.T) {
 		Config: settings.ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile},
 		HTTP:   httpClient,
 	}
-	desktop := ProjectControlClient(control)
 	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
 	check(err)
 
-	// 1. /api/capabilities & /v1/capabilities decoded by app/api and app/settings.
+	// 1. /api/capabilities & /api/capabilities decoded by app/api and app/settings.
 	apiCaps, err := apiClient.Capabilities(ctx)
 	check(err)
 	if apiCaps.Capabilities.ToolGraph || apiCaps.Capabilities.CodeSearch || !apiCaps.Capabilities.FileSync ||
@@ -2921,7 +2917,7 @@ func TestGatewayWireParityNativeCapabilities(t *testing.T) {
 		t.Fatalf("api capabilities mismatch: %+v", apiCaps.Capabilities)
 	}
 	var ctrlCaps settings.ControlCapabilities
-	check(control.RequestWithHeaders(ctx, "GET", "/v1/capabilities", nil, nil, &ctrlCaps, 0))
+	check(control.RequestWithHeaders(ctx, "GET", "/api/capabilities", nil, nil, &ctrlCaps, 0))
 	if !ctrlCaps.EngineReady || ctrlCaps.ToolGraphSupported() || ctrlCaps.CodeSearchSupported() {
 		t.Fatalf("settings capabilities mismatch: ready=%v toolGraph=%v codeSearch=%v",
 			ctrlCaps.EngineReady, ctrlCaps.ToolGraphSupported(), ctrlCaps.CodeSearchSupported())
@@ -2934,28 +2930,14 @@ func TestGatewayWireParityNativeCapabilities(t *testing.T) {
 		t.Fatalf("expected preview.IsSupported()==false, got %+v", preview)
 	}
 
-	// 3. 501 unsupported_capability on POST /tool-graph, GET /code-activity, POST /code-dataset.
+	// 3. 501 unsupported_capability on POST /tool-graph.
 	var dummy map[string]any
 	err = control.RequestWithHeaders(ctx, "POST", "/api/projects/p-native/tool-graph", nil, map[string]any{"operation_id": "op-1", "review_token": "tok"}, &dummy, 0)
 	if !settings.IsUnsupportedCapabilityError(err) {
 		t.Fatalf("expected 501 unsupported_capability on POST /tool-graph, got %v", err)
 	}
-	err = control.RequestWithHeaders(ctx, "GET", "/api/projects/p-native/code-activity", nil, nil, &dummy, 0)
-	if !settings.IsUnsupportedCapabilityError(err) {
-		t.Fatalf("expected 501 unsupported_capability on GET /code-activity, got %v", err)
-	}
-	err = control.RequestWithHeaders(ctx, "POST", "/api/projects/p-native/code-dataset", nil, nil, &dummy, 0)
-	if !settings.IsUnsupportedCapabilityError(err) {
-		t.Fatalf("expected 501 unsupported_capability on POST /code-dataset, got %v", err)
-	}
-	if _, err := desktop.projectCodeActivityV2(ctx, "p-native"); !errors.Is(err, errCodeIndexUnsupported) {
-		t.Fatalf("expected errCodeIndexUnsupported from projectCodeActivityV2, got %v", err)
-	}
-	if _, err := desktop.ensureProjectCodeDatasetV2(ctx, "p-native"); !errors.Is(err, errCodeIndexUnsupported) {
-		t.Fatalf("expected errCodeIndexUnsupported from ensureProjectCodeDatasetV2, got %v", err)
-	}
 
-	// 4. /api/health (setup_required) & /v1/runtime/monitor (vector_mode).
+	// 4. /api/health (setup_required) & /api/runtime/monitor (vector_mode).
 	health, err := apiClient.Health(ctx)
 	check(err)
 	if !health.EngineOK || !health.SetupRequired {
@@ -3063,13 +3045,13 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 	}
 
 	// 2. Project knowledge list & document lookup wire parity for agent_kind.
-	kpDesktop, err := desktop.projectKnowledgeV2(ctx, "proj-1", "date", "", "", "", 10, "")
+	kpDesktop, err := desktop.listKnowledgePage(ctx, "proj-1", "date", "", "", "", 10, api.KnowledgePageOptions{})
 	check(err)
 	if len(kpDesktop.Items) != 1 || kpDesktop.Items[0].AgentKind != "codex" {
-		t.Fatalf("desktop projectKnowledgeV2 mismatch: %+v", kpDesktop.Items)
+		t.Fatalf("desktop listKnowledgePage mismatch: %+v", kpDesktop.Items)
 	}
 	codexIcon := agentBrandIcon("codex")
-	kItem := kpDesktop.Items[0].toItem("")
+	kItem := catalogItemToItem(kpDesktop.Items[0], "")
 	if recentAgentIcon(kItem) != codexIcon || sourceAgentName(kItem) != "Codex" {
 		t.Fatalf("desktop presentation from knowledge item: iconMatch=%v name=%q", recentAgentIcon(kItem) == codexIcon, sourceAgentName(kItem))
 	}
@@ -3085,24 +3067,24 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 	}
 
 	// 3. Raw records, children, and session history wire parity for agent_kind.
-	rawDesktop, err := desktop.rawRecordsV2(ctx, "proj-1", "", 10, "")
+	rawDesktop, err := desktop.rawPage(ctx, "proj-1", "", "")
 	check(err)
-	rawItems, err := v2RawRecordsToItems("proj-1-ds", rawDesktop)
+	rawItems, err := rawRecordsToItems("proj-1-ds", rawDesktop)
 	check(err)
 	if len(rawItems) != 1 || rawItems[0].Session == nil || rawItems[0].Session.AgentKind != "codex" ||
 		itemSourceAgentKind(rawItems[0]) != "codex" || recentAgentIcon(rawItems[0]) != codexIcon ||
 		len(rawItems[0].Subagents) != 1 || rawItems[0].Subagents[0].Session == nil || rawItems[0].Subagents[0].Session.AgentKind != "codex" {
-		t.Fatalf("desktop rawRecordsV2 mismatch: %+v", rawItems)
+		t.Fatalf("desktop rawPage mismatch: %+v", rawItems)
 	}
 	rawAPI, err := apiClient.ListRawRecords(ctx, api.RawRecordsOptions{ProjectID: "proj-1"})
 	check(err)
 	if len(rawAPI.Items) != 1 || rawAPI.Items[0].AgentKind != "codex" {
 		t.Fatalf("api ListRawRecords mismatch: %+v", rawAPI.Items)
 	}
-	childrenDesktop, err := desktop.sessionChildrenV2(ctx, "proj-1", rootSessionID, "user-1", 10, "")
+	childrenDesktop, err := desktop.rawChildren(ctx, "proj-1", "proj-1-ds", rootSessionID, "user-1", "", "")
 	check(err)
 	if len(childrenDesktop.Items) != 1 || childrenDesktop.Items[0].AgentKind != "codex" {
-		t.Fatalf("desktop sessionChildrenV2 mismatch: %+v", childrenDesktop.Items)
+		t.Fatalf("desktop rawChildren mismatch: %+v", childrenDesktop.Items)
 	}
 	histAPI, err := apiClient.RawSessionHistory(ctx, api.SessionHistoryOptions{
 		DatasetID: "proj-1-ds", SessionID: rootSessionID, UserID: "user-1", AgentID: opaqueAgentID,
@@ -3113,16 +3095,15 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 	}
 
 	// 4. Search recent & search query wire parity for agent_kind.
-	recentDesktop, err := desktop.searchRecentV2(ctx, 10, "proj-1", "")
+	recentAPI, err := apiClient.RecentSearch(ctx, 10)
 	check(err)
-	if len(recentDesktop.KnowledgeItems) != 1 || recentDesktop.KnowledgeItems[0].AgentKind != "codex" ||
-		len(recentDesktop.SessionItems) != 1 || recentDesktop.SessionItems[0].AgentKind != "codex" {
-		t.Fatalf("desktop searchRecentV2 mismatch: k=%+v s=%+v", recentDesktop.KnowledgeItems, recentDesktop.SessionItems)
+	if len(recentAPI.RecentItems) == 0 || recentAPI.RecentItems[0].AgentKind != "codex" {
+		t.Fatalf("api RecentSearch mismatch: %+v", recentAPI.RecentItems)
 	}
-	metaDesktop, err := desktop.searchMetadataV2(ctx, "checkpoint", "knowledge", 10, "proj-1", "")
-	check(err)
+	var metaDesktop api.SearchResponse
+	check(desktop.request(ctx, "GET", queryPath("/api/search", "q", "checkpoint", "filter", "knowledge", "limit", "10", "project_id", "proj-1"), nil, &metaDesktop))
 	if len(metaDesktop.Items) != 1 || metaDesktop.Items[0].AgentKind != "codex" {
-		t.Fatalf("desktop searchMetadataV2 mismatch: %+v", metaDesktop.Items)
+		t.Fatalf("desktop GET /api/search mismatch: %+v", metaDesktop.Items)
 	}
 	searchAPI, err := apiClient.Search(ctx, api.SearchRequest{Query: "checkpoint", Filter: "knowledge"})
 	check(err)
@@ -3131,7 +3112,7 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 		t.Fatalf("api Search mapped hit mismatch: %+v", mappedHits)
 	}
 
-	// 5. Real hook 403 -> /v1/discovered-workspaces & /api/discovered-workspaces -> create project clears pending.
+	// 5. Real hook 403 -> /api/discovered-workspaces & /api/discovered-workspaces -> create project clears pending.
 	recallBody := bytes.NewBufferString(fmt.Sprintf(`{"workspace":%q,"query":"hello","top_k":3}`, unregisteredSubdir))
 	recallReq, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+"/recall", recallBody)
 	check(err)
@@ -3298,7 +3279,7 @@ func TestGatewayWireParityProjectCreationACLAndHookDenial(t *testing.T) {
 	}
 
 	var desktopRows settings.ConnectionsDirectory
-	for _, path := range []string{"/api/connections", "/v1/connections"} {
+	for _, path := range []string{"/api/connections"} {
 		check(t, desktop.request(ctx, http.MethodGet, path, nil, &desktopRows))
 		var apiRows api.ListConnectionsResponse
 		check(t, desktop.request(ctx, http.MethodGet, path, nil, &apiRows))
@@ -3510,7 +3491,7 @@ func TestGatewayWireParityMCPAndHostHistoryDiscoveredWorkspaces(t *testing.T) {
 	rows, err := desktop.discoveredWorkspaces(ctx)
 	check(err)
 	if !slices.Equal(rows, want) {
-		t.Fatalf("desktop /v1/discovered-workspaces = %+v, want %+v", rows, want)
+		t.Fatalf("desktop /api/discovered-workspaces = %+v, want %+v", rows, want)
 	}
 	var apiRows []DiscoveredWorkspace
 	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/discovered-workspaces", nil, nil, &apiRows, 0))
@@ -3944,7 +3925,7 @@ func TestGatewayWireParityEventsSSEClient(t *testing.T) {
 	case conn := <-connectedCh:
 		epoch = conn.DaemonEpoch
 		if epoch == "" {
-			t.Fatal("empty daemon_epoch from real gateway /v1/events")
+			t.Fatal("empty daemon_epoch from real gateway /api/events")
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for connected frame from real gateway")
@@ -3970,7 +3951,7 @@ func TestGatewayWireParityEventsSSEClient(t *testing.T) {
 	// Verify reconnect with stale daemon_epoch triggers real gateway resync_required.
 	resyncCtx, resyncCancel := context.WithCancel(ctx)
 	defer resyncCancel()
-	req, err := http.NewRequestWithContext(resyncCtx, http.MethodGet, ts.URL+"/v1/events", nil)
+	req, err := http.NewRequestWithContext(resyncCtx, http.MethodGet, ts.URL+"/api/events", nil)
 	check(err)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Last-Event-ID", "stale-previous-daemon-epoch:1")

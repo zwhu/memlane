@@ -571,7 +571,7 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 	}
 	kitui.TextButton(c, tok, "准备／核对通用记忆", nil).Disabled(!a.access.Loaded || a.access.Busy).OnClick(func() {
 		a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
-			path := ternary(dir.Common != nil, "/v1/common/reconcile", "/v1/common")
+			path := ternary(dir.Common != nil, "/api/common/reconcile", "/api/common")
 			return controlDo[AccessDirectory](ctx, client, "POST", path, map[string]any{"expected_revision": revision})
 		})
 	})
@@ -700,7 +700,7 @@ func (a *Controller) loadProjectRemoveSummary(target AccessProject) {
 	reqID := s.RemoveSummaryRequest
 	s.RemoveSummaryLoading, s.RemoveSummaryLoaded, s.RemoveSummaryError = true, false, ""
 	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		view, err := controlDo[api.ProjectView](ctx, client, "GET", "/v1/projects/"+url.PathEscape(target.ID), nil)
+		view, err := controlDo[api.ProjectView](ctx, client, "GET", "/api/projects/"+url.PathEscape(target.ID), nil)
 		return func() {
 			if reqID != s.RemoveSummaryRequest || s.RemoveTarget == nil || s.RemoveTarget.ID != target.ID {
 				return

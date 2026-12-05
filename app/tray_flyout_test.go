@@ -425,13 +425,13 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 	a.Client.Config = a.Config
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/runtime/monitor":
+		case "/api/runtime/monitor":
 			if phase == 0 {
 				fmt.Fprintf(w, `{"gateway_ok":true,"engine_ok":true,"engine_phase":"ready","state":"ready","summary":{"projects_count":1,"today_day":%q,"today_knowledge_count":19,"project_queues":[{"project_id":%q,"dataset_id":%q,"pending":0,"processing":1,"failed":0,"publish_pending":0,"publish_failed":0}]}}`, today, p.ID, p.Dataset)
 				return
 			}
 			fmt.Fprintf(w, `{"gateway_ok":true,"engine_ok":true,"engine_phase":"ready","state":"ready","summary":{"projects_count":1,"today_day":%q,"today_knowledge_count":20,"project_queues":[{"project_id":%q,"dataset_id":%q,"pending":0,"processing":0,"failed":0,"publish_pending":0,"publish_failed":0}]}}`, today, p.ID, p.Dataset)
-		case "/v1/completion/health":
+		case "/api/completion/health":
 			fmt.Fprint(w, `{"status":"ready"}`)
 		default:
 			http.NotFound(w, r)
@@ -552,11 +552,11 @@ func TestTrayClickRefreshesMonitorAndRecoversDirectoryDuringHiddenColdStart(t *t
 	}, nil)
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.RequestURI() {
-		case "/v1/runtime/monitor":
+		case "/api/runtime/monitor":
 			fmt.Fprint(w, `{"state":"ready","gateway_ok":true,"engine_ok":true,"engine_phase":"ready"}`)
-		case "/v1/completion/health":
+		case "/api/completion/health":
 			fmt.Fprint(w, `{"status":"ready"}`)
-		case "/v1/projects":
+		case "/api/projects":
 			writeJSON(w, AccessDirectory{})
 		default:
 			t.Errorf("unexpected request during tray click: %s %s", r.Method, r.URL.RequestURI())
@@ -704,7 +704,7 @@ func TestForegroundPollingRefreshesActiveInboxAndStopsCleanly(t *testing.T) {
 	var projectCalls atomic.Int32
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
 		case "/api/projects/p":
 			n := projectCalls.Add(1)
@@ -843,16 +843,16 @@ func TestTrayClickRefreshesGatewayOnlyConfigFromStartingToReady(t *testing.T) {
 	}, nil)
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/runtime/monitor":
+		case "/api/runtime/monitor":
 			if !ready.Load() {
 				fmt.Fprint(w, `{"gateway_ok":true,"engine_ok":false,"engine_phase":"starting","state":"starting","inbox":{"pending":2,"processing":0,"extraction_paused":true,"pause_reason":"engine_starting"}}`)
 				return
 			}
 			fmt.Fprint(w, `{"gateway_ok":true,"engine_ok":true,"engine_phase":"ready","state":"ready","inbox":{"pending":0,"processing":0,"extraction_paused":false}}`)
-		case "/v1/completion/health":
+		case "/api/completion/health":
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":{"code":"not_configured"}}`)
-		case "/v1/projects":
+		case "/api/projects":
 			writeJSON(w, AccessDirectory{})
 		default:
 			t.Errorf("unexpected gateway-only tray request: %s %s", r.Method, r.URL.RequestURI())

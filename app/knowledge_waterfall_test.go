@@ -23,28 +23,27 @@ func TestKnowledgeFeedFiltersBeforeBatchAndKeepsScroll(t *testing.T) {
 	const preview = "真实知识全文。第二句必须保留。"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/projects/p/knowledge":
+		case "/api/knowledge":
 			q := r.URL.Query()
 			check(t, q.Get("limit") == "30", "knowledge pages must request a bounded result", q)
 			start, err := strconv.Atoi(q.Get("cursor"))
 			check(t, !(q.Has("cursor") && err != nil), "invalid cursor", q)
 			end := min(start+30, 85)
-			resp := v2ProjectKnowledgeResponse{DatasetID: "dataset", TotalFiltered: 85, HasMore: end < 85}
+			resp := api.KnowledgePage{DatasetID: "dataset", TotalFiltered: 85, HasMore: end < 85}
 			if resp.HasMore {
 				resp.NextCursor = strconv.Itoa(end)
 			}
 			for n := start; n < end; n++ {
-				resp.Items = append(resp.Items, v2KnowledgeItem{
-					DocID: fmt.Sprint(2*n + 1), DatasetID: "dataset", UpdatedAt: "v1", PreviewText: preview,
+				resp.Items = append(resp.Items, api.CatalogItem{
+					DocID: fmt.Sprint(2*n + 1), DatasetID: "dataset", UpdatedAt: "v1", Title: preview, DocName: preview,
 				})
 			}
 			writeJSON(w, resp)
 		default:
-			if r.URL.Path == "/v1/datasets/dataset/documents/1/body" {
-				body := preview
-				writeJSON(w, v2DocumentBodyResponse{ID: "1", DatasetID: "dataset", Body: &body})
+			if r.URL.Path == "/api/knowledge/dataset/1/body" {
+				writeJSON(w, api.DocumentBody{DocumentID: "1", DatasetID: "dataset", Content: preview})
 				return
 			}
 			http.NotFound(w, r)
@@ -63,7 +62,10 @@ func TestKnowledgeFeedFiltersBeforeBatchAndKeepsScroll(t *testing.T) {
 			return false
 		}
 		for _, i := range s.Items {
-			if i.BodyLoaded || i.Preview != preview {
+			if (s.Selected == nil || i.Key() != s.Selected.Key()) && i.BodyLoaded {
+				return false
+			}
+			if i.Title != preview {
 				return false
 			}
 		}
@@ -85,7 +87,7 @@ func TestKnowledgeFeedFiltersBeforeBatchAndKeepsScroll(t *testing.T) {
 	require(t, !(len(seen) != 85 || s.More), "final batch incomplete")
 	a.loadKnowledgeFeed(s)
 	drainReading(t, updates, ready)
-	require(t, !(len(s.Items) != 30 || s.Knowledge.TotalFiltered != 85 || !s.More || s.Items[0].Key() != first || s.ListScroll.Y != 80 || s.Items[0].Preview != preview), "refresh lost content, range or position")
+	require(t, !(len(s.Items) != 30 || s.Knowledge.TotalFiltered != 85 || !s.More || s.Items[0].Key() != first || s.ListScroll.Y != 80 || s.Items[0].Title != preview), "refresh lost content, range or position")
 	drainReading(t, updates, func() bool { return !s.Reading })
 	requiref(t, !(s.Selected == nil || knowledgeCardBody(*s.Selected) != preview), "selected detail did not retain its official body: selected=%+v error=%q", s.Selected, s.Error)
 	// Official denial must remove full text and copy eligibility.
@@ -132,7 +134,7 @@ func TestKnowledgeThreePaneSelectionCopyAndScroll(t *testing.T) {
 func TestKnowledgeFeedRejectsLateProjectReply(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/projects/p/knowledge" {
+		if r.URL.Path != "/api/knowledge" {
 			http.NotFound(w, r)
 			return
 		}
@@ -142,7 +144,7 @@ func TestKnowledgeFeedRejectsLateProjectReply(t *testing.T) {
 			close(started)
 		}
 		<-release
-		writeJSON(w, v2ProjectKnowledgeResponse{Items: []v2KnowledgeItem{{DocID: "old", DatasetID: "dataset"}}})
+		writeJSON(w, api.KnowledgePage{Items: []api.CatalogItem{{DocID: "old", DatasetID: "dataset"}}})
 	}))
 	defer server.Close()
 	a := New(Config{ServiceURL: server.URL, ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Dataset: "dataset"}}}, nil)
@@ -224,7 +226,7 @@ func TestKnowledgeCardRecallsUseExistingReceiptsAndDistinguishUnknown(t *testing
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		check(t, !(r.Method != "GET" || r.URL.Path != "/v1/knowledge/recalls"), "card statistics invoked a write or retrieval")
+		check(t, !(r.Method != "GET" || r.URL.Path != "/api/knowledge/recalls"), "card statistics invoked a write or retrieval")
 		if r.URL.Query().Get("document_id") == "failed" {
 			w.WriteHeader(503)
 			return
@@ -413,7 +415,7 @@ func TestKnowledgeRecallOfficialIdentityAndDisplay(t *testing.T) {
 	token := filepath.Join(t.TempDir(), "control.token")
 	requireNoErr(t, os.WriteFile(token, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0600))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		check(t, !(r.URL.Path != "/v1/knowledge/recalls" || r.URL.Query().Get("dataset_id") != "dataset" || r.URL.Query().Get("document_id") != "document" || r.Header.Get("Authorization") != "Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "wrong stats identity")
+		check(t, !(r.URL.Path != "/api/knowledge/recalls" || r.URL.Query().Get("dataset_id") != "dataset" || r.URL.Query().Get("document_id") != "document" || r.Header.Get("Authorization") != "Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "wrong stats identity")
 		writeJSON(w, KnowledgeRecallStats{Count: 7, StartedAt: "2026-11-14T02:00:00Z"})
 	}))
 	defer server.Close()
@@ -561,12 +563,12 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureKnowledgeCursor, v2FeatureLocalBodyFastpath},
+				Features: []string{"knowledge_cursor_v2", "local_body_fastpath_v2"},
 			})
-		case "/v1/projects/p1/knowledge":
+		case "/api/knowledge":
 			q := r.URL.Query()
 			mu.Lock()
 			if q.Get("recall_agent_id") != "" {
@@ -584,10 +586,10 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 			if cursor != "" {
 				_, _ = fmt.Sscanf(cursor, "p-%d", &pageIdx)
 			}
-			items := make([]v2KnowledgeItem, 0, 30)
+			items := make([]api.CatalogItem, 0, 30)
 			for i := 0; i < 30; i++ {
 				id := fmt.Sprintf("k-%04d", pageIdx*30+i)
-				items = append(items, v2KnowledgeItem{
+				items = append(items, api.CatalogItem{
 					DocID:         id,
 					DatasetID:     "ds-1",
 					ProjectID:     "p1",
@@ -596,8 +598,7 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 					Kind:          "knowledge",
 					Category:      "踩坑经验",
 					LessonType:    "pitfall",
-					PreviewText:   "预览内容 " + id,
-					RecallCount:   int64(i),
+					RecallCount:   i,
 				})
 			}
 			nextCursor := ""
@@ -605,7 +606,7 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 			if hasMore {
 				nextCursor = fmt.Sprintf("p-%d", pageIdx+1)
 			}
-			_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
+			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 				ProjectID:      "p1",
 				DatasetID:      "ds-1",
 				CatalogVersion: "v10",
@@ -616,10 +617,9 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 				NextCursor:     nextCursor,
 				HasMore:        hasMore,
 			})
-		case "/v1/datasets/ds-1/documents/k-0000/body":
-			bodyText := "完整正文 k-0000"
-			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
-				ID: "k-0000", DatasetID: "ds-1", Body: &bodyText, Source: "local_fastpath",
+		case "/api/knowledge/ds-1/k-0000/body":
+			_ = json.NewEncoder(w).Encode(api.DocumentBody{
+				DocumentID: "k-0000", DatasetID: "ds-1", Content: "完整正文 k-0000",
 			})
 		default:
 			http.NotFound(w, r)
