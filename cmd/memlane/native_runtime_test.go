@@ -231,25 +231,30 @@ func TestNativeGatewayStack(t *testing.T) {
 		t.Fatalf("initial monitor = %v", monitor)
 	}
 
-	require(t, store.UpsertProject(ctx, domain.Project{ID: "native-project", Name: "Native", DatasetID: "native-dataset"}))
+	require(t, store.UpsertProject(ctx, domain.Project{ID: "native-project", Name: "Native", DatasetID: "native-dataset", AutoCapture: true}))
+	require(t, store.ConnectAgent(ctx, domain.Agent{ID: "agent", Kind: "codex", Name: "Agent"}))
+	maintain := domain.AccessMaintain
+	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "native-project", AgentID: "agent", Access: &maintain, Capture: new(true), AutoProcess: new(true)}, 0))
 	const legacyPayload = `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`
 	legacy, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
 		ProjectID: "native-project", DatasetID: "native-dataset", MessageID: "legacy", AgentID: "agent", SessionID: "legacy-session",
 		Kind: "capture_trace", PayloadJSON: legacyPayload,
 	})
 	require(t, err)
+	_, err = store.Writer().ExecContext(ctx, `UPDATE messages SET archive_state='available', native_idem_key=task_id WHERE task_id=?`, legacy.ID)
+	require(t, err)
+	// First pass delivers the trace into the archive; extraction pauses while no model is configured.
+	_, err = stack.Gateway.Inbox().ProcessOnce(ctx)
+	require(t, err)
 	worked, err := stack.Gateway.Inbox().ProcessOnce(ctx)
 	require(t, err)
 	item, err := store.GetInboxItem(ctx, legacy.ID)
 	require(t, err)
-	if worked || item.Status != "pending" || item.LastError != "" || item.PayloadJSON != legacyPayload {
+	if worked || item.Status != "pending" || item.LastError != "" {
 		t.Fatalf("legacy tool graph with no active model: worked=%v item=%+v", worked, item)
 	}
 
-	codeIndex := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/code-index", "{}", 501)
-	if codeIndex["error"] != "unsupported_capability" {
-		t.Fatalf("code-index = %v", codeIndex)
-	}
+	testGatewayRequest(t, handler, "POST", "/api/projects/native-project/code-index", nativeTestManagement, "{}", 404)
 	preview := nativeHandlerRequest(t, handler, "GET", "/api/projects/native-project/tool-graph/preview", "", 200)
 	if preview["supported"] != true {
 		t.Fatalf("preview = %v", preview)

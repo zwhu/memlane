@@ -391,8 +391,8 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		t.Fatal("first group was not visible in project knowledge")
 	}
 	var correctArchiveMetadata int
-	check(store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE user_id='principal'
-	    AND json_extract(meta_json,'$.engine_user_id')='engine-subject' AND
+	check(store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE user_id='engine-subject'
+	    AND coalesce(json_extract(meta_json,'$.engine_user_id'),'')='' AND
 	    ((kind='capture_qa' AND json_type(meta_json,'$.archive_title')='text') OR
 	        (kind<>'capture_qa' AND json_type(meta_json,'$.archive_title') IS NULL))`).Scan(&correctArchiveMetadata))
 	if correctArchiveMetadata != 7 {

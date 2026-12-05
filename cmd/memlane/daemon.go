@@ -89,7 +89,7 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 			err = errors.Join(err, adapter.Close())
 		}
 	}()
-	mcpServer, err := mcp.NewServer(mcp.Config{Unified: cfg.Store, Engine: adapter})
+	mcpServer, err := mcp.NewServer(mcp.Config{Store: cfg.Store, Engine: adapter})
 	if err != nil {
 		return nil, err
 	}
@@ -244,9 +244,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 			BridgeTokenFile: cfg.CompletionTokenFile, OutputLanguage: cfg.OutputLanguage,
 			BridgeEndpoint: strings.TrimRight(cfg.GatewayURL, "/") + "/v1",
 			InboxWorkers:   4, SessionExtractFallback: 24 * time.Hour, SessionExtractBatchSize: 150,
-			ConflictReviewInterval:  gateway.DefaultConflictReviewInterval,
-			ConflictReviewIdleDelay: gateway.DefaultConflictReviewIdleDelay,
-			ProbeRuntime:            map[string]any{"output_language": cfg.OutputLanguage},
+			ProbeRuntime:   map[string]any{"output_language": cfg.OutputLanguage},
 		},
 	}
 	if exe, err := os.Executable(); err == nil && filepath.IsAbs(exe) && !isEphemeralExecutable(exe) {

@@ -20,7 +20,6 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/agentauth"
 	"github.com/zwhu/memlane/kit/agents"
-	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
 type Config struct {
@@ -46,8 +45,6 @@ type Config struct {
 	SessionExtractFallback  time.Duration
 	SessionExtractBatchSize int
 	DatasetExtractCooldown  time.Duration
-	ConflictReviewInterval  time.Duration
-	ConflictReviewIdleDelay time.Duration
 	DiscoveryOptions        agents.DiscoveryOptions
 	GatewayURL              string
 	DiscoverHostWorkspaces  bool
@@ -89,8 +86,6 @@ type Server struct {
 	validationMu      sync.Mutex
 	activeValidations map[string]*activeValidation
 	validationClosing bool
-
-	probeBridgeExecutor func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error)
 
 	startupModelMu        sync.Mutex
 	startupModelErr       string
@@ -548,10 +543,7 @@ func (s *Server) start(addr string) (string, *loopback, error) {
 	l.anchorDone = make(chan struct{})
 	go func() {
 		defer close(l.anchorDone)
-		var maintenance sync.WaitGroup
-		maintenance.Go(func() { s.recoverToolGraphBatches(ctx) })
 		s.runAnchorChecks(ctx)
-		maintenance.Wait()
 	}()
 	go func() {
 		if err := l.http.Serve(ln); !errors.Is(err, http.ErrServerClosed) {

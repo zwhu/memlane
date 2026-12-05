@@ -20,7 +20,6 @@ type InstallOptions struct {
 	Host, ProfileDir, HomeDir, BinaryPath, GatewayURL, KeyFile string
 	MCPConfigPath, StoreRoot                                   string
 	Apply                                                      bool
-	ConflictPolicy                                             *agents.ConflictPolicy
 }
 
 // DefaultHostMCPConfigPath returns an out-of-profile MCP config file path when
@@ -50,9 +49,6 @@ func InstallHostConfig(opts InstallOptions) (InstallResult, error)   { return ed
 func UninstallHostConfig(opts InstallOptions) (InstallResult, error) { return editHost(opts, true) }
 
 const marker = "memlane-hook"
-
-// DefaultConflictPolicy is retained for dev sync-hooks.
-func DefaultConflictPolicy(string) agents.ConflictPolicy { return agents.ConflictPolicy{} }
 
 func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	host := CanonicalHost(opts.Host)

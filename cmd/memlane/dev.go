@@ -348,8 +348,6 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	affected := 0
 	for _, opts := range targets {
 		opts.BinaryPath = binaryPath
-		policy := hooks.DefaultConflictPolicy(hooks.ReadSyncedHookBinary(cfg.StoreRoot, opts.Host, opts.ProfileDir))
-		opts.ConflictPolicy = &policy
 		res, err := hooks.InstallHostConfig(opts)
 		if err != nil {
 			return reportError(stderr, fmt.Errorf("%s: %w", opts.Host, err))

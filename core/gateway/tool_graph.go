@@ -35,14 +35,20 @@ type toolGraphJobView struct {
 }
 
 type toolGraphJobPayload struct {
-	ProjectID     string                           `json:"project_id"`
-	SessionIDs    []string                         `json:"session_ids,omitempty"`
-	ToolSteps     int                              `json:"tool_steps,omitempty"`
-	Scope         []engine.ToolGraphSessionPreview `json:"scope,omitempty"`
-	Batched       bool                             `json:"batched,omitempty"`
-	CurrentBatch  *engine.ToolGraphBatchRequest    `json:"current_batch,omitempty"`
-	BatchReceipts []toolGraphBatchReceipt          `json:"batch_receipts,omitempty"`
-	StopOutcome   string                           `json:"stop_outcome,omitempty"`
+	ProjectID   string                           `json:"project_id"`
+	SessionIDs  []string                         `json:"session_ids,omitempty"`
+	ToolSteps   int                              `json:"tool_steps,omitempty"`
+	Scope       []engine.ToolGraphSessionPreview `json:"scope,omitempty"`
+	StopOutcome string                           `json:"stop_outcome,omitempty"`
+}
+
+func (s *Server) persistToolGraphPayload(ctx context.Context, job domain.ToolGraphJob, payload toolGraphJobPayload) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	job.PayloadJSON = string(raw)
+	return s.store.UpsertToolGraphJob(ctx, job)
 }
 
 func decodeToolGraphJob(job domain.ToolGraphJob) (toolGraphJobPayload, error) {
@@ -302,8 +308,7 @@ func toolGraphReviewToken(projectID, datasetID string, sessions []engine.ToolGra
 
 func supportsToolGraphExtraction(e engine.MemoryEngine) bool {
 	_, canPreview := engine.AsToolGraphPreviewer(e)
-	_, canBatch := e.(engine.ToolGraphBatchEngine)
-	return canPreview || canBatch
+	return canPreview
 }
 
 func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
@@ -502,9 +507,7 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := toolGraphNowUTC()
-	runner, batched := s.cfg.Engine.(engine.ToolGraphBatchEngine)
 	payload := toolGraphJobPayload{
-		Batched:    batched,
 		ProjectID:  proj.ID,
 		SessionIDs: plan.SessionIDs,
 		ToolSteps:  plan.ToolSteps,
@@ -524,24 +527,17 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 	}
 	jobCtx, cancel := s.toolGraph.trackJob(dispatchCtx, opID, toolGraphMaxActiveJobTTL)
 
-	go s.runToolGraphJob(jobCtx, cancel, job, plan, digest, runner)
+	go s.runToolGraphJob(jobCtx, cancel, job, plan, digest)
 	writeJSON(w, http.StatusOK, payload.view(job))
 }
 
-func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc, job domain.ToolGraphJob, plan toolGraphPreviewPlan, digest string, runner engine.ToolGraphBatchEngine) {
+func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc, job domain.ToolGraphJob, plan toolGraphPreviewPlan, digest string) {
 	defer func() {
 		s.toolGraph.untrackJob(job.OperationID, cancel)
 		if s.inbox != nil {
 			s.inbox.Notify()
 		}
 	}()
-	if runner != nil {
-		err := s.runBatchedToolGraph(ctx, job, plan, digest, runner)
-		finish, stop := context.WithTimeout(context.Background(), time.Minute)
-		defer stop()
-		_ = s.settleAndCleanupToolGraphBatch(finish, job.OperationID, runner, err)
-		return
-	}
 	var result engine.ExtractResult
 	err := ctx.Err()
 	requestStarted := err == nil
@@ -553,6 +549,7 @@ func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc,
 			ExpectedModelDigest: digest,
 			OutputLanguage:      s.cfg.OutputLanguage,
 			Mode:                engine.ExtractModeToolGraph,
+			AttemptID:           job.OperationID,
 		})
 	}
 	updateCtx, updateCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -624,11 +621,7 @@ func (s *Server) reconcileStaleToolGraphJobs(ctx context.Context) {
 		if !activeGraphJob(job.Status) {
 			continue
 		}
-		if payload, err := decodeToolGraphJob(job); err == nil && payload.Batched {
-			_ = s.finishToolGraphBatch(ctx, job.OperationID, errToolGraphInterrupted)
-		} else {
-			job.Status, job.EndedAt = "result_unknown", now
-			_ = s.store.UpsertToolGraphJob(ctx, job)
-		}
+		job.Status, job.EndedAt = "result_unknown", now
+		_ = s.store.UpsertToolGraphJob(ctx, job)
 	}
 }

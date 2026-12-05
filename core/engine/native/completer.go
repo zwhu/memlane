@@ -362,6 +362,105 @@ func (e *Engine) ProbeModel(ctx context.Context, req engine.ProbeRequest) (engin
 	return e.httpCompleter.Probe(ctx, req)
 }
 
+// ProbeCallOutput holds one step response for RunThreeStageProbe.
+type ProbeCallOutput struct {
+	Content      string
+	FinishReason string
+	Refusal      string
+}
+
+// ParseProbeParams parses optional temperature and max_tokens from probe env.
+func ParseProbeParams(env map[string]string) (*float64, *int, error) {
+	var temp *float64
+	if raw := env["LLM_TEMPERATURE"]; raw != "" {
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, nil, engine.ErrInvalidArgument
+		}
+		temp = &v
+	}
+	var maxTokens *int
+	if raw := env["LLM_MAX_COMPLETION_TOKENS"]; raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return nil, nil, engine.ErrInvalidArgument
+		}
+		maxTokens = &v
+	} else if raw := env["LLM_ARGS"]; raw != "" {
+		var args struct {
+			MaxTokens *int `json:"max_tokens"`
+		}
+		if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			return nil, nil, engine.ErrInvalidArgument
+		}
+		maxTokens = args.MaxTokens
+	}
+	return temp, maxTokens, nil
+}
+
+// RunThreeStageProbe executes the shared Plain -> Schema -> Quality model probe
+// across both HTTP and in-process agent bridge transports.
+func RunThreeStageProbe(
+	ctx context.Context,
+	req engine.ProbeRequest,
+	provider, envModel, endpoint string,
+	call func(prompt, schemaName string, schema json.RawMessage) (ProbeCallOutput, error),
+	onFailure func(context.Context, engine.ProbeResult, error) (engine.ProbeResult, error),
+) (engine.ProbeResult, error) {
+	out := engine.ProbeResult{Status: "failed"}
+	fail := func(code string, err error) (engine.ProbeResult, error) {
+		out.ErrorCode = code
+		if onFailure != nil {
+			return onFailure(ctx, out, err)
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return out, err
+		}
+		return out, nil
+	}
+	invoke := func(prompt, name string, schema json.RawMessage) (ProbeCallOutput, error) {
+		out.AdapterCalls++
+		return call(prompt, name, schema)
+	}
+
+	plain, err := invoke("Reply with OK.", "", nil)
+	if err != nil || strings.TrimSpace(plain.Content) == "" || plain.Refusal != "" {
+		return fail("probe_plain_failed", err)
+	}
+	out.PlainPassed = true
+
+	if provider == "ollama" {
+		var challenge [16]byte
+		if _, err := rand.Read(challenge[:]); err != nil {
+			return fail("ollama_native_schema_unconfirmed", err)
+		}
+		nonce := hex.EncodeToString(challenge[:])
+		schema := fmt.Appendf(nil, `{"type":"object","properties":{"proof":{"type":"string","enum":[%q]},"absent":{"type":"null"}},"required":["proof","absent"],"additionalProperties":false}`, nonce)
+		reply, err := invoke("Return exactly the plain text MEMLANE-SCHEMA-CHECK.", "MemlaneNativeSchemaCheck", schema)
+		var proof map[string]any
+		if err != nil || reply.FinishReason != "stop" || reply.Refusal != "" || json.Unmarshal([]byte(reply.Content), &proof) != nil || len(proof) != 2 || proof["proof"] != nonce || !hasNull(proof, "absent") {
+			return fail("ollama_native_schema_unconfirmed", err)
+		}
+		out.Details = map[string]any{"native_schema_evidence": map[string]any{"contract": "ollama-native-nonce-v1", "status": "verified", "model": envModel, "endpoint_sha256": contentHash(endpoint)}}
+	} else {
+		reply, err := invoke("Return ok=true and a short summary confirming the schema check.", "MemlaneSchemaCheck", probeSchema)
+		if err != nil || reply.Refusal != "" || !validProbeSummary(reply.Content) {
+			return fail("probe_schema_failed", err)
+		}
+	}
+	out.SchemaPassed = true
+	out.StructuredMode = "native_json_schema"
+
+	language := field(req.Runtime, "output_language")
+	reply, err := invoke(ProbeQualityPrompt(language), "MemlaneQualityCheck", probeSchema)
+	if err != nil || reply.Refusal != "" || !validProbeSummary(reply.Content) || !validProbeQuality(reply.Content, language) {
+		return fail("probe_quality_failed", err)
+	}
+	out.QualityPassed = true
+	out.Status = "passed"
+	return out, nil
+}
+
 func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
 	if req.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -374,87 +473,31 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 	if wire == "" {
 		wire = probeWireModel(provider, envModel)
 	}
-	cfg := map[string]any{"mode": req.GenerationMode, "model": wire, "endpoint": endpoint, "api_key": env["LLM_API_KEY"], "provider": provider}
-	for _, pair := range [][2]string{{"LLM_TEMPERATURE", "temperature"}, {"LLM_MAX_COMPLETION_TOKENS", "max_tokens"}} {
-		if v := env[pair[0]]; v != "" {
-			cfg[pair[1]] = v
-		}
-	}
-	out := engine.ProbeResult{Status: "failed"}
-	if _, ok := cfg["max_tokens"]; !ok && env["LLM_ARGS"] != "" {
-		var args struct {
-			MaxTokens *int `json:"max_tokens"`
-		}
-		if json.Unmarshal([]byte(env["LLM_ARGS"]), &args) != nil {
-			out.ErrorCode = "invalid_generation_config"
-			return out, nil
-		}
-		if args.MaxTokens != nil {
-			cfg["max_tokens"] = *args.MaxTokens
-		}
-	}
-	language := field(req.Runtime, "output_language")
-	call, err := configuredCompletion(modelSnapshot{config: cfg, ModelRuntimeSnapshot: ModelRuntimeSnapshot{OutputLanguage: language}}, nil, "", nil)
+	temp, maxTokens, err := ParseProbeParams(env)
 	if err != nil {
-		out.ErrorCode = "invalid_generation_config"
-		return out, nil
+		return engine.ProbeResult{Status: "failed", ErrorCode: "invalid_generation_config"}, nil
 	}
+	cfg := map[string]any{"mode": req.GenerationMode, "model": wire, "endpoint": endpoint, "api_key": env["LLM_API_KEY"], "provider": provider}
 	completion := h.provider(cfg)
-	if completion.Capabilities().RequiresMaxTokens && (call.MaxTokens == nil || *call.MaxTokens < 0) {
-		out.ErrorCode = "invalid_generation_config"
-		return out, nil
+	if completion.Capabilities().RequiresMaxTokens && (maxTokens == nil || *maxTokens < 0) {
+		return engine.ProbeResult{Status: "failed", ErrorCode: "invalid_generation_config"}, nil
 	}
 	if provider == "ollama" && !localOllama(envModel, endpoint) {
-		out.ErrorCode = "ollama_native_schema_unconfirmed"
-		return out, nil
+		return engine.ProbeResult{Status: "failed", ErrorCode: "ollama_native_schema_unconfirmed"}, nil
 	}
-	run := func(prompt, name string, schema json.RawMessage) (CompletionResponse, completionChoice, error) {
-		call.Messages = []CompletionMessage{{Role: "user", Content: prompt}}
-		call.SchemaName, call.JSONSchema = name, schema
-		out.AdapterCalls++
-		return completion.complete(ctx, call)
+	call := CompletionRequest{
+		GenerationConfig: cfg,
+		Temperature:      temp,
+		MaxTokens:        maxTokens,
+		OutputLanguage:   field(req.Runtime, "output_language"),
 	}
-	failed := func(code string, err error) (engine.ProbeResult, error) {
-		out.ErrorCode = code
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return out, err
-		}
-		return out, nil
-	}
-	plain, choice, err := run("Reply with OK.", "", nil)
-	if err != nil || strings.TrimSpace(plain.Content) == "" || choice.Message.Refusal != "" {
-		return failed("probe_plain_failed", err)
-	}
-	out.PlainPassed = true
-
-	if provider == "ollama" {
-		var challenge [16]byte
-		if _, err := rand.Read(challenge[:]); err != nil {
-			return failed("ollama_native_schema_unconfirmed", err)
-		}
-		nonce := hex.EncodeToString(challenge[:])
-		schema := fmt.Appendf(nil, `{"type":"object","properties":{"proof":{"type":"string","enum":[%q]},"absent":{"type":"null"}},"required":["proof","absent"],"additionalProperties":false}`, nonce)
-		reply, choice, err := run("Return exactly the plain text MEMLANE-SCHEMA-CHECK.", "MemlaneNativeSchemaCheck", schema)
-		var proof map[string]any
-		if err != nil || choice.FinishReason != "stop" || choice.Message.Refusal != "" || json.Unmarshal([]byte(reply.Content), &proof) != nil || len(proof) != 2 || proof["proof"] != nonce || !hasNull(proof, "absent") {
-			return failed("ollama_native_schema_unconfirmed", err)
-		}
-		out.Details = map[string]any{"native_schema_evidence": map[string]any{"contract": "ollama-native-nonce-v1", "status": "verified", "model": envModel, "endpoint_sha256": contentHash(endpoint)}}
-	} else {
-		reply, choice, err := run("Return ok=true and a short summary confirming the schema check.", "MemlaneSchemaCheck", probeSchema)
-		if err != nil || choice.Message.Refusal != "" || !validProbeSummary(reply.Content) {
-			return failed("probe_schema_failed", err)
-		}
-	}
-	out.SchemaPassed = true
-	out.StructuredMode = "native_json_schema"
-	reply, choice, err := run(ProbeQualityPrompt(language), "MemlaneQualityCheck", probeSchema)
-	if err != nil || choice.Message.Refusal != "" || !validProbeSummary(reply.Content) || !validProbeQuality(reply.Content, language) {
-		return failed("probe_quality_failed", err)
-	}
-	out.QualityPassed = true
-	out.Status = "passed"
-	return out, nil
+	return RunThreeStageProbe(ctx, req, provider, envModel, endpoint,
+		func(prompt, name string, schema json.RawMessage) (ProbeCallOutput, error) {
+			call.Messages = []CompletionMessage{{Role: "user", Content: prompt}}
+			call.SchemaName, call.JSONSchema = name, schema
+			res, choice, err := completion.complete(ctx, call)
+			return ProbeCallOutput{Content: res.Content, FinishReason: choice.FinishReason, Refusal: choice.Message.Refusal}, err
+		}, nil)
 }
 
 var probeSchema = json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"},"summary":{"type":"string"}},"required":["ok","summary"],"additionalProperties":false}`)

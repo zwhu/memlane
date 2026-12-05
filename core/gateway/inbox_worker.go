@@ -24,11 +24,7 @@ var errExtractionNotStarted = errors.New("extraction request not started")
 var errRetryEngine = errors.New("project retry engine operation")
 var errExtractionResultUnconfirmed = errors.New("extraction result unconfirmed")
 
-const (
-	stopCancelBarrierTimeout       = 7 * time.Second
-	DefaultConflictReviewInterval  = time.Hour
-	DefaultConflictReviewIdleDelay = 2 * time.Minute
-)
+const stopCancelBarrierTimeout = 7 * time.Second
 
 var ErrWorkersStillActive = errors.New("inbox workers still active after shutdown barrier")
 
@@ -464,7 +460,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	if w.server.startupModelError() != "" {
 		return delivered, nil
 	}
-	if w.cfg.Models != nil && item.ExtractMode != string(captureExtractToolGraph) {
+	if w.cfg.Models != nil {
 		model, err := w.cfg.Models.ModelStatus(ctx)
 		if err != nil {
 			return delivered, err
@@ -524,9 +520,6 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 			return domain.ErrConflict
 		}
 		return err
-	}
-	if err := guardToolGraphCleanup(ctx, w.store, item.DatasetID); err != nil {
-		return delivered, w.store.SettleGatewayExtraction(ctx, work, attempt, "retry_backoff", "tool_graph_cleanup_pending", "")
 	}
 	if item.Kind != string(engine.IngestKindDocument) && item.ExtractMode == string(captureExtractToolGraph) {
 		req.Mode = engine.ExtractModeToolGraph
@@ -842,6 +835,13 @@ func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWor
 	}
 	if local, err := store.KeepGatewayDeliveryLocal(ctx, item, item.Automatic && !acl.CanAutoProcess); local || err != nil {
 		return local, err
+	}
+	payload.SourceMeta.SessionID = firstNonEmptyString(payload.SourceMeta.SessionID, item.SessionID)
+	if payload.SourceMeta.ExternalMetadata == nil {
+		payload.SourceMeta.ExternalMetadata = map[string]any{}
+	}
+	if _, ok := payload.SourceMeta.ExternalMetadata["agent_id"]; !ok && item.AgentID != "" {
+		payload.SourceMeta.ExternalMetadata["agent_id"] = item.AgentID
 	}
 	result, err := w.cfg.Engine.Ingest(ctx, engine.IngestRequest{Scope: inboxEngineScope(item), Kind: engine.IngestKind(item.Kind),
 		IdempotencyKey: firstNonEmptyString(item.NativeIdempotencyKey, payload.IdempotencyKey, item.TaskID), Content: payload.Content, SourceMeta: payload.SourceMeta})

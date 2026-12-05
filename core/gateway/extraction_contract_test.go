@@ -212,8 +212,6 @@ func extractionContractPhase(t *testing.T, store *domain.Store, task string) (ca
 func TestInboxConflictReviewAutomaticAndManualModes(t *testing.T) {
 	var modes []engine.ExtractMode
 	s, store, _ := testServer(t, func(cfg *Config) {
-		cfg.ConflictReviewIdleDelay = time.Minute
-		cfg.ConflictReviewInterval = time.Hour
 		cfg.Engine = &extractionContractEngine{fakeEngine: cfg.Engine.(*fakeEngine), extract: func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
 			modes = append(modes, req.Mode)
 			return engine.ExtractResult{OK: true}, nil
