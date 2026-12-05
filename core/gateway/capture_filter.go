@@ -38,11 +38,9 @@ func (s *Server) filterCapture(w http.ResponseWriter, ctx context.Context, req c
 		Reason: result.Reason, NextAction: result.NextAction}
 	var event domain.CaptureFilterEvent
 	var err error
-	if s.cfg.Unified != nil {
-		event, err = s.cfg.Unified.RecordCaptureFilterEvent(ctx, input)
-	} else {
-		event, err = s.cfg.Store.RecordCaptureFilterEvent(ctx, input)
-	}
+
+	event, err = s.store.RecordCaptureFilterEvent(ctx, input)
+
 	if err != nil {
 		writeDomainError(w, err)
 		return true
@@ -58,39 +56,25 @@ func (s *Server) filterCapture(w http.ResponseWriter, ctx context.Context, req c
 
 func (s *Server) listFilteredCaptures(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
-	if store := s.cfg.Unified; store != nil {
-		if _, err := store.GetProject(ctx, id); err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		items, err := store.ListCaptureFilterEvents(ctx, id, parseLimit(r.URL.Query().Get("limit"), 20, 200))
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		count, err := store.CountCaptureFilterEvents(ctx, id)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"items": items, "filtered_count": count})
-		return
-	}
-	if _, err := s.cfg.Store.GetProject(ctx, id); err != nil {
+	store := s.store
+
+	if _, err := store.GetProject(ctx, id); err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	items, err := s.cfg.Store.ListCaptureFilterEvents(ctx, id, parseLimit(r.URL.Query().Get("limit"), 20, 200))
+	items, err := store.ListCaptureFilterEvents(ctx, id, parseLimit(r.URL.Query().Get("limit"), 20, 200))
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	count, err := s.cfg.Store.CountCaptureFilterEvents(ctx, id)
+	count, err := store.CountCaptureFilterEvents(ctx, id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "filtered_count": count})
+	writeJSON(w, 200, map[string]any{"items": items, "filtered_count": count})
+	return
+
 }
 
 var bridgeFailureReceipt = regexp.MustCompile(`(?m)(?:^|: )HTTP 502: ([a-z0-9_]+): bridge_request_id=[a-f0-9]{32}$`)

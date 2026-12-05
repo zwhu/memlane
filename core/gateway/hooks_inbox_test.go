@@ -478,30 +478,6 @@ func (p *relationCheckProjector) ReadLocalBody(context.Context, engine.LocalBody
 	return "", nil
 }
 
-func TestIngestPersistsSessionRelationBeforeInboxWorkerSync(t *testing.T) {
-	proj := &relationCheckProjector{syncDone: make(chan []domain.SessionRelation, 1)}
-	s, store, _ := testServer(t, func(c *Config) {
-		c.Projector = proj
-	})
-	proj.store = store
-	ctx := context.Background()
-	enableToolEvidence(t, store)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	s.Inbox().Start(ctx)
-	agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"race-child","parent_session_id":"race-parent","subagent_role":"worker",
-		"message_id":"race-1","kind":"capture_trace","content":{"origin_function":"apply_patch"}
-	}`, http.StatusAccepted)
-	select {
-	case rels := <-proj.syncDone:
-		if len(rels) != 1 || rels[0].SessionID != "race-child" || rels[0].ParentSessionID != "race-parent" || rels[0].SubagentRole != "worker" {
-			t.Fatalf("SyncCatalog observed missing/incomplete session_relations: %+v", rels)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for InboxWorker SyncCatalog")
-	}
-}
-
 func TestInboxSkipsDefaultExtractForCaptureTrace(t *testing.T) {
 	s, store, fake := testServer(t, func(c *Config) {
 		c.Engine = &previewCapableFakeEngine{fakeEngine: c.Engine.(*fakeEngine)}
@@ -601,9 +577,6 @@ func TestInboxRetrySavedCaptureTraceSkipsIngestAndExtract(t *testing.T) {
 	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
-	// Attempt 1: capture_trace ingests + saves receipt, skips Extract, then fails in catalog publish.
-	// Catalog publish failure is tracked independently in catalog_publish_state while inbox succeeds.
-	fake.syncErr = errors.New("temporary catalog sync error")
 	out := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"sess-trace","message_id":"m-trace",
 		"kind":"capture_trace","content":{"origin_function":"apply_patch"}
@@ -618,29 +591,12 @@ func TestInboxRetrySavedCaptureTraceSkipsIngestAndExtract(t *testing.T) {
 	item, err := store.GetInboxItem(ctx, inboxID)
 	must(t, err)
 	if item.Status != "succeeded" {
-		t.Fatalf("trace inbox item should succeed when only catalog publish fails: %+v", item)
+		t.Fatalf("trace delivery: %+v", item)
 	}
-	pubState, err := store.GetCatalogPublishState(ctx, "ds")
-	must(t, err)
-	if pubState.Status != "failed" || pubState.Attempts != 1 {
-		t.Fatalf("catalog_publish_state = %+v, want failed attempts=1", pubState)
-	}
-
-	// Attempt 2: RetryFailed retries catalog publish directly with zero Ingest and zero Extract calls.
-	fake.syncErr = nil
-	fake.calls = nil
 	retried, err := s.Inbox().RetryFailed(ctx, "p")
 	must(t, err)
-	if len(retried) != 1 || retried[0] != "catalog:ds" {
-		t.Fatalf("RetryFailed = %v, want [catalog:ds]", retried)
-	}
-	if eng.ingestCalls != 1 || len(fake.extract) != 0 || fmt.Sprint(fake.calls) != "[sync]" {
-		t.Fatalf("retried catalog publish should skip Ingest and Extract: ingest=%d extract=%d calls=%v", eng.ingestCalls, len(fake.extract), fake.calls)
-	}
-	pubStateAfter, err := store.GetCatalogPublishState(ctx, "ds")
-	must(t, err)
-	if pubStateAfter.Status != "ok" || pubStateAfter.LastError != "" {
-		t.Fatalf("catalog_publish_state after retry = %+v, want ok", pubStateAfter)
+	if len(retried) != 0 || eng.ingestCalls != 1 || len(fake.extract) != 0 {
+		t.Fatalf("saved trace was retried: tasks=%v ingest=%d extract=%d", retried, eng.ingestCalls, len(fake.extract))
 	}
 }
 

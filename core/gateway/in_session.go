@@ -12,7 +12,7 @@ import (
 	"github.com/zwhu/memlane/core/hooks"
 )
 
-func (m unifiedRememberService) rememberMemory(ctx context.Context, in mcp.RememberRequest) (mcp.RememberResult, error) {
+func (m rememberService) rememberMemory(ctx context.Context, in mcp.RememberRequest) (mcp.RememberResult, error) {
 	var out mcp.RememberResult
 	memory, ok := in.Content.(engine.SessionMemory)
 	if !ok || strings.TrimSpace(in.SessionID) == "" || len(in.IdempotencyKey) > 256 {
@@ -32,7 +32,7 @@ func (m unifiedRememberService) rememberMemory(ctx context.Context, in mcp.Remem
 	safe := func(content any) bool {
 		return !hooks.EvaluateCaptureFilter(hooks.CaptureFilterInput{Host: in.Agent.Kind, Kind: string(engine.IngestKindCaptureQA), Content: content}).Blocked
 	}
-	status, document, replay, err := m.server.cfg.Unified.CommitSessionMemory(ctx, in.Project, in.Agent, in.SessionID,
+	status, document, replay, err := m.server.store.CommitSessionMemory(ctx, in.Project, in.Agent, in.SessionID,
 		in.IdempotencyKey, digest(raw), memory.SourceMessageIDs, func() bool {
 			var incoming any
 			return json.Unmarshal(raw, &incoming) == nil && safe([]any{incoming, in.IdempotencyKey})

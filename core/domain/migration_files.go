@@ -86,17 +86,6 @@ func copyLegacyFile(source, destination string, before os.FileInfo) error {
 	return errors.Join(copyErr, out.Chmod(0o600), os.Chtimes(destination, info.ModTime(), info.ModTime()), out.Sync(), out.Close())
 }
 
-func removeMigrationSQLite(path string) error {
-	var result error
-	for _, suffix := range []string{"-wal", "-shm", ""} {
-		// Unlink only files, never directories, even for stale temporary paths.
-		if err := syscall.Unlink(path + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-			result = errors.Join(result, err)
-		}
-	}
-	return result
-}
-
 func checkpointMigrationDB(db *sql.DB) error {
 	var busy, frames, checkpointed int
 	if err := db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed); err != nil {

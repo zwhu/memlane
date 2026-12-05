@@ -13,10 +13,9 @@ import (
 )
 
 func (s *Server) credentialDir() string {
-	if s.cfg.Unified != nil {
-		return filepath.Join(filepath.Dir(s.cfg.Unified.Path()), "generation-credentials")
-	}
-	return filepath.Join(filepath.Dir(s.cfg.Store.Path()), "generation-credentials")
+
+	return filepath.Join(filepath.Dir(s.store.Path()), "generation-credentials")
+
 }
 
 func (s *Server) generationCredential(p domain.GenerationProfile) (string, error) {

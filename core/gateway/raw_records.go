@@ -91,9 +91,6 @@ func (s *Server) sessionHistoryReader() engine.SessionHistoryReader {
 	if reader, ok := engine.AsSessionHistoryReader(s.cfg.Engine); ok {
 		return reader
 	}
-	if reader, ok := s.cfg.Projector.(engine.SessionHistoryReader); ok {
-		return reader
-	}
 	return nil
 }
 
@@ -178,7 +175,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	var out pageResult[rawItem]
 	var dataset string
 	var total int
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
+	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		args := []any{}
 		var cursorDatasets []string
 		scope := ` JOIN (SELECT dataset_id,id AS project_id FROM projects WHERE kind='project' AND status='active'`
@@ -267,7 +264,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hydratedAttempted, hydratedReady := s.hydrateRawSessions(ctx, out.Items)
-	applyCodexThreadNames(ctx, s.cfg.Store.DB(), out.Items)
+	applyCodexThreadNames(ctx, s.store.Reader(), out.Items)
 	if !strings.HasPrefix(r.URL.Path, "/v1/") {
 		writeJSON(w, 200, out)
 		return
@@ -312,7 +309,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	}
 	ready := hydratedReady
 	if !hydratedAttempted && dataset != "" {
-		if err := s.cfg.Store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM projects WHERE dataset_id=? AND (catalog_version<>'1' OR json_type(config_json,'$.catalog_sync')='object'))", dataset).Scan(&ready); err != nil {
+		if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM projects WHERE dataset_id=? AND (catalog_version<>'1' OR json_type(config_json,'$.catalog_sync')='object'))", dataset).Scan(&ready); err != nil {
 			writeDomainError(w, err)
 			return
 		}
@@ -343,7 +340,7 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 		query += " AND x.agent_id=?"
 		args = append(args, agent)
 	}
-	rows, err := readRows(ctx, s.cfg.Store.DB(), query+" ORDER BY x.user_id,x.agent_id LIMIT 2", args, scanRaw)
+	rows, err := readRows(ctx, s.store.Reader(), query+" ORDER BY x.user_id,x.agent_id LIMIT 2", args, scanRaw)
 	if err != nil {
 		return rawItem{}, err
 	}
@@ -358,7 +355,7 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 	// old identity and exactly one compatible host identity remains.
 	if user != "" && agent == "" {
 		var catalogAgent string
-		err = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT agent_id FROM sessions
+		err = s.store.Reader().QueryRowContext(ctx, `SELECT agent_id FROM sessions
 			WHERE status<>'deleted' AND dataset_id=? AND session_id=? AND user_id=?`, ds, sid, user).Scan(&catalogAgent)
 		if errors.Is(err, sql.ErrNoRows) {
 			return rawItem{}, domain.ErrNotFound
@@ -366,7 +363,7 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 		if err != nil {
 			return rawItem{}, err
 		}
-		rows, err = readRows(ctx, s.cfg.Store.DB(), base+" AND x.archived=1 AND (?='' OR x.agent_id=?) LIMIT 2",
+		rows, err = readRows(ctx, s.store.Reader(), base+" AND x.archived=1 AND (?='' OR x.agent_id=?) LIMIT 2",
 			[]any{ds, sid, catalogAgent, catalogAgent}, scanRaw)
 		if err != nil {
 			return rawItem{}, err
@@ -383,7 +380,7 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 
 func (s *Server) hasLegacySessionProvenance(ctx context.Context, dataset, sessionID string) bool {
 	var exists bool
-	_ = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memories WHERE dataset_id=? AND session_id=? AND lifecycle_state<>'deleted')`,
+	_ = s.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memories WHERE dataset_id=? AND session_id=? AND lifecycle_state<>'deleted')`,
 		dataset, sessionID).Scan(&exists)
 	return exists
 }
@@ -423,7 +420,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(sess.AgentID) == "" {
 		single := []rawItem{sess}
-		if agentErr := backfillRawSessionAgents(ctx, s.cfg.Store.DB(), single); agentErr != nil {
+		if agentErr := backfillRawSessionAgents(ctx, s.store.Reader(), single); agentErr != nil {
 			writeDomainError(w, agentErr)
 			return
 		}
@@ -481,13 +478,13 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	var parentLabel string
 	var parentInScope bool
 	if sess.Archived && sess.ParentSessionID != "" {
-		parentInScope = s.cfg.Store.DB().QueryRowContext(ctx, "SELECT archive_title FROM "+s.rawDirectory()+
+		parentInScope = s.store.Reader().QueryRowContext(ctx, "SELECT archive_title FROM "+s.rawDirectory()+
 			" WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND agent_id=? AND user_id=?",
 			ds, sess.ParentSessionID, sess.AgentID, sess.UserID).Scan(&parentLabel) == nil
 	} else if sess.ParentSessionID != "" {
 		parentUserID := sess.UserID
 		var resolvedParentUser, resolvedParentAgent string
-		if err := s.cfg.Store.DB().QueryRowContext(ctx,
+		if err := s.store.Reader().QueryRowContext(ctx,
 			`SELECT user_id,agent_id FROM sessions WHERE status<>'deleted' AND dataset_id=? AND session_id=? ORDER BY (user_id=?) DESC, user_id LIMIT 1`,
 			ds, sess.ParentSessionID, sess.UserID).Scan(&resolvedParentUser, &resolvedParentAgent); err == nil && resolvedParentUser != "" {
 			parentInScope = resolvedParentUser == sess.UserID && resolvedParentAgent == sess.AgentID
@@ -510,12 +507,12 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 			childQuery += " AND x.agent_id=? AND x.user_id=?"
 			childArgs = append(childArgs, sess.AgentID, sess.UserID)
 		}
-		if rows, err := readRows(ctx, s.cfg.Store.DB(), childQuery+" ORDER BY k1,k3,k4 LIMIT 50", childArgs, scanRaw); err == nil {
+		if rows, err := readRows(ctx, s.store.Reader(), childQuery+" ORDER BY k1,k3,k4 LIMIT 50", childArgs, scanRaw); err == nil {
 			subagents = make([]rawItem, 0, len(rows))
 			for _, child := range rows {
 				subagents = append(subagents, child.item)
 			}
-			if err := backfillRawSessionAgents(ctx, s.cfg.Store.DB(), subagents); err != nil {
+			if err := backfillRawSessionAgents(ctx, s.store.Reader(), subagents); err != nil {
 				writeDomainError(w, err)
 				return
 			}
@@ -531,7 +528,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	if catalogFound {
 		related[0].Label = history.Label
 		related[0].ChildrenPreview = subagents
-		applyCodexThreadNames(ctx, s.cfg.Store.DB(), related)
+		applyCodexThreadNames(ctx, s.store.Reader(), related)
 		history.Label = related[0].Label
 		if len(related) > 1 {
 			parentLabel, parentHostNamed = related[1].Label, related[1].HostNamed
@@ -543,7 +540,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		responseUser = user
 	}
 	if agentID := strings.TrimSpace(sess.AgentID); agentID != "" && strings.TrimSpace(sess.AgentKind) == "" {
-		kinds, kindErr := lookupAgentKinds(ctx, s.cfg.Store.DB(), []string{agentID})
+		kinds, kindErr := lookupAgentKinds(ctx, s.store.Reader(), []string{agentID})
 		if kindErr != nil {
 			writeDomainError(w, kindErr)
 			return
@@ -600,7 +597,7 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	item, err := s.lookupRawSession(ctx, ds, sid, q.Get("user_id"), q.Get("agent_id"))
 	if errors.Is(err, domain.ErrNotFound) && s.hasLegacySessionProvenance(ctx, ds, sid) {
 		var hidden bool
-		if err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT
+		if err := s.store.Reader().QueryRowContext(ctx, `SELECT
 			EXISTS(SELECT 1 FROM messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1) AND session_id=?2 AND archive_state='deleted')`, ds, sid).Scan(&hidden); err != nil {
 			writeDomainError(w, err)
 			return
@@ -616,12 +613,12 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := []rawItem{item}
-	if err := backfillRawSessionAgents(ctx, s.cfg.Store.DB(), items); err != nil {
+	if err := backfillRawSessionAgents(ctx, s.store.Reader(), items); err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	s.hydrateRawSessions(ctx, items)
-	applyCodexThreadNames(ctx, s.cfg.Store.DB(), items)
+	applyCodexThreadNames(ctx, s.store.Reader(), items)
 	writeJSON(w, 200, items[0])
 }
 

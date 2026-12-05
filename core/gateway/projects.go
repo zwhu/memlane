@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
@@ -76,7 +77,7 @@ type projectApplied struct {
 
 func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, kind, appliedJSON string) error {
 	view.Overrides = map[string]aclBody{}
-	overrides, err := s.cfg.Store.ListACLOverrides(ctx, kind, view.ID)
+	overrides, err := s.store.ListACLOverrides(ctx, kind, view.ID)
 	if err != nil {
 		return err
 	}
@@ -119,7 +120,7 @@ func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView
 		AutoCaptureReason: p.AutoCaptureReason, AutoCaptureActor: p.AutoCaptureActor}, ID: p.ID, DatasetName: p.DatasetName,
 		CodeDatasetID: "", CodeEnabled: false, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
 		DesiredRevision: int64(p.DesiredRevision), CodeConfigured: p.CodeConfigured}
-	err := catalogCounts(ctx, s.cfg.Store.Reader(), p.DatasetID, &view.projectSummary)
+	err := catalogCounts(ctx, s.store.Reader(), p.DatasetID, &view.projectSummary)
 	if err != nil {
 		return view, err
 	}
@@ -133,7 +134,7 @@ func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView
 		view.LastError = view.Inbox.RecentFailures[0].LastError
 		view.LastErrorAt = view.Inbox.RecentFailures[0].LastErrorAt
 	}
-	if defaults, derr := s.cfg.Store.GetRegistryDefaults(ctx); derr == nil {
+	if defaults, derr := s.store.GetRegistryDefaults(ctx); derr == nil {
 		tg := p.ToolGraphJSON
 		view.ToolGraph = computeToolGraphSettings(defaults.ToolGraphJSON, &tg)
 	}
@@ -155,12 +156,12 @@ func catalogCounts(ctx context.Context, db sqlRead, ds string, out *projectSumma
 
 func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	defaults, err := s.cfg.Store.GetRegistryDefaults(ctx)
+	defaults, err := s.store.GetRegistryDefaults(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	projects, err := s.cfg.Store.ListProjects(ctx)
+	projects, err := s.store.ListProjects(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -184,7 +185,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		common = &projectView{projectSummary: projectSummary{ProjectID: c.ID, Name: c.Name, DatasetID: c.DatasetID},
 			ID: c.ID, DatasetName: c.DatasetName, Status: c.Status, Aliases: []string{}, DesiredRevision: int64(c.DesiredRevision)}
-		err = catalogCounts(ctx, s.cfg.Store.Reader(), c.DatasetID, &common.projectSummary)
+		err = catalogCounts(ctx, s.store.Reader(), c.DatasetID, &common.projectSummary)
 		if err == nil {
 			err = s.populateProjectAccess(ctx, common, "common", c.AppliedJSON)
 		}
@@ -227,7 +228,7 @@ func (s *Server) checkRegistryRevision(ctx context.Context, expected *int) error
 	if expected == nil {
 		return nil
 	}
-	d, err := s.cfg.Store.GetRegistryDefaults(ctx)
+	d, err := s.store.GetRegistryDefaults(ctx)
 	if err == nil && d.Revision != *expected {
 		return domain.ErrConflict
 	}
@@ -244,7 +245,7 @@ func (s *Server) respondProject(w http.ResponseWriter, r *http.Request, p domain
 }
 
 func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
-	p, err := s.cfg.Store.GetProject(r.Context(), r.PathValue("id"))
+	p, err := s.store.GetProject(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -305,7 +306,7 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 	if canonDS == "" && canonCodeDS == "" {
 		return nil
 	}
-	existingRows, err := readRows(ctx, s.cfg.Store.Reader(), `SELECT dataset_id FROM projects WHERE id<>? AND status<>'unbound' AND kind='project'
+	existingRows, err := readRows(ctx, s.store.Reader(), `SELECT dataset_id FROM projects WHERE id<>? AND status<>'unbound' AND kind='project'
 		UNION ALL SELECT code_dataset_id FROM projects WHERE id<>? AND status<>'unbound' AND kind='project' AND code_dataset_id<>''
 		UNION ALL SELECT dataset_id FROM projects WHERE kind='common' AND status='active'`,
 		[]any{p.ID, p.ID}, func(row rowScanner) (string, error) {
@@ -326,18 +327,6 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 		}
 	}
 	return nil
-}
-
-// Both generation helpers require registryMu to be held.
-func (s *Server) projectBindingGen(projectID string) uint64 {
-	return s.bindingGen[projectID]
-}
-
-func (s *Server) bumpProjectBindingGen(projectID string) {
-	if s.bindingGen == nil {
-		s.bindingGen = make(map[string]uint64)
-	}
-	s.bindingGen[projectID]++
 }
 
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
@@ -378,7 +367,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	p.AutoCaptureVersion = 1
 	ctx := r.Context()
 	s.registryMu.Lock()
-	if _, err := s.cfg.Store.GetProject(ctx, id); !errors.Is(err, domain.ErrNotFound) {
+	if _, err := s.store.GetProject(ctx, id); !errors.Is(err, domain.ErrNotFound) {
 		s.registryMu.Unlock()
 		if err == nil {
 			err = domain.ErrConflict
@@ -391,29 +380,23 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	if err := s.cfg.Store.ValidateProjectInitialACL(ctx, p, in.AgentAccess); err != nil {
+	if err := s.store.ValidateProjectInitialACL(ctx, p, in.AgentAccess); err != nil {
 		s.registryMu.Unlock()
 		writeProjectACLError(w, err)
 		return
 	}
-	if err := s.cfg.Store.CreateProjectWithACL(ctx, p, in.AgentAccess, !reconnected); err != nil {
+	if err := s.store.CreateProjectWithACL(ctx, p, in.AgentAccess, !reconnected); err != nil {
 		s.registryMu.Unlock()
 		writeProjectACLError(w, err)
 		return
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
-	s.bumpProjectBindingGen(p.ID)
 	if reconnectedMain {
-		if err := s.cfg.Store.ClearRemovedSessionOwners(ctx, p.DatasetID); err != nil {
+		if err := s.store.ClearRemovedSessionOwners(ctx, p.DatasetID); err != nil {
 			log.Printf("gateway project reconnect clear removed session owners: %s", sanitizeError(err))
 		}
 	}
 	s.registryMu.Unlock()
-	if reconnectedMain && s.cfg.Projector != nil {
-		if _, err := s.SyncDatasetCatalog(ctx, p.DatasetID); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("gateway project reconnect catalog sync: %s", sanitizeError(err))
-		}
-	}
 	s.getCreatedProject(w, r, id)
 }
 
@@ -426,7 +409,7 @@ func writeProjectACLError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) getCreatedProject(w http.ResponseWriter, r *http.Request, id string) {
-	p, err := s.cfg.Store.GetProject(r.Context(), id)
+	p, err := s.store.GetProject(r.Context(), id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -438,7 +421,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 	ctx := r.Context()
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	p, err := s.cfg.Store.GetProject(ctx, r.PathValue("id"))
+	p, err := s.store.GetProject(ctx, r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -449,7 +432,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 		writeDomainError(w, err)
 		return
 	}
-	if err := s.cfg.Store.UpsertProject(ctx, p); err != nil {
+	if err := s.store.UpsertProject(ctx, p); err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -457,7 +440,6 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 		s.reconcileHookErrorsForProject(ctx, p)
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
-	s.bumpProjectBindingGen(p.ID)
 	s.PublishEvent("project_updated", p.ID, p.DatasetID)
 	s.getProject(w, r)
 }
@@ -501,7 +483,7 @@ func (s *Server) toggleCapture(w http.ResponseWriter, r *http.Request) {
 	}
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	p, err := s.cfg.Store.SetProjectAutoCaptureWithMeta(r.Context(), r.PathValue("id"), *enabled,
+	p, err := s.store.SetProjectAutoCaptureWithMeta(r.Context(), r.PathValue("id"), *enabled,
 		sanitizeError(errors.New(in.Actor)), sanitizeError(errors.New(in.Reason)))
 	if err != nil {
 		writeDomainError(w, err)
@@ -510,7 +492,6 @@ func (s *Server) toggleCapture(w http.ResponseWriter, r *http.Request) {
 	if *enabled {
 		s.reconcileHookErrorsForProject(r.Context(), p)
 	}
-	s.bumpProjectBindingGen(p.ID)
 	s.respondProject(w, r, p, 200)
 }
 
@@ -534,7 +515,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	if expectedDS != "" {
-		p, err := s.cfg.Store.GetProject(r.Context(), id)
+		p, err := s.store.GetProject(r.Context(), id)
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -544,12 +525,11 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.cfg.Store.DeleteProject(r.Context(), id); err != nil {
+	if err := s.store.DeleteProject(r.Context(), id); err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	s.clearHookErrorsForProject(id)
-	s.bumpProjectBindingGen(id)
 	s.PublishEvent("project_updated", id, "")
 	w.WriteHeader(204)
 }
@@ -558,7 +538,7 @@ func (s *Server) activeAgent(ctx context.Context, id string) error {
 	if id == "" {
 		return domain.ErrInvalidArgument
 	}
-	a, err := s.cfg.Store.GetAgent(ctx, id)
+	a, err := s.store.GetAgent(ctx, id)
 	if err == nil && (a.Archived || strings.TrimSpace(a.RetiredAt) != "") {
 		return domain.ErrForbidden
 	}
@@ -581,7 +561,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	targetKind := "project"
 	directory := r.Pattern == "PUT /v1/projects/{id}/overrides"
-	p, err := s.cfg.Store.GetProject(ctx, id)
+	p, err := s.store.GetProject(ctx, id)
 	if err != nil {
 		if !directory || !errors.Is(err, domain.ErrNotFound) {
 			writeDomainError(w, err)
@@ -599,7 +579,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 	}
 	agentID := r.PathValue("agent_id")
 	if r.Method == http.MethodDelete {
-		if err := s.cfg.Store.DeleteACLOverride(ctx, "project", id, agentID); err != nil {
+		if err := s.store.DeleteACLOverride(ctx, "project", id, agentID); err != nil {
 			writeDomainError(w, err)
 			return
 		}
@@ -619,7 +599,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 			writeDomainError(w, err)
 			return
 		}
-		previous, err := s.cfg.Store.GetACLOverride(ctx, targetKind, id, in.AgentID)
+		previous, err := s.store.GetACLOverride(ctx, targetKind, id, in.AgentID)
 		if err != nil && !errors.Is(err, domain.ErrNotFound) {
 			writeDomainError(w, err)
 			return
@@ -642,7 +622,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
-	if err := s.cfg.Store.UpdateACLOverride(ctx, domain.ACLOverride{TargetKind: targetKind, TargetID: id, AgentID: in.AgentID,
+	if err := s.store.UpdateACLOverride(ctx, domain.ACLOverride{TargetKind: targetKind, TargetID: id, AgentID: in.AgentID,
 		Access: in.Access, Capture: in.Capture, AutoProcess: in.AutoProcess}, request.ExpectedRevision); err != nil {
 		writeProjectACLError(w, err)
 		return
@@ -677,14 +657,14 @@ func (s *Server) reconcileHookErrorForProjectAgent(ctx context.Context, projectI
 		(slots.recall == nil || slots.recall.ProjectID != projectID) {
 		return
 	}
-	p, err := s.cfg.Store.GetProject(ctx, projectID)
+	p, err := s.store.GetProject(ctx, projectID)
 	if err == nil {
 		s.reconcileProjectHookErrors(ctx, p, agentID, slots.capture, slots.recall)
 	}
 }
 
 func (s *Server) reconcileProjectHookErrors(ctx context.Context, p domain.Project, agentID string, records ...*agentHookErrorRecord) {
-	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, p.ID, agentID)
+	acl, err := s.store.EvaluateProjectACL(ctx, p.ID, agentID)
 	if err != nil {
 		// Preserve the diagnostics until a live check can confirm the new policy.
 		return
@@ -704,11 +684,11 @@ func (s *Server) dismissProjectExtractionReminder(w http.ResponseWriter, r *http
 		return
 	}
 	ctx, id := r.Context(), r.PathValue("id")
-	if _, err := s.cfg.Store.GetProject(ctx, id); err != nil {
+	if _, err := s.store.GetProject(ctx, id); err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	if err := s.cfg.Store.DismissExtractionReminder(ctx, id, request.Fingerprint); err != nil {
+	if err := s.store.DismissExtractionReminder(ctx, id, request.Fingerprint); err != nil {
 		if errors.Is(err, domain.ErrConflict) {
 			writeError(w, http.StatusConflict, "extraction_reminder_changed", "refresh the extraction reminder")
 		} else {
@@ -722,7 +702,7 @@ func (s *Server) dismissProjectExtractionReminder(w http.ResponseWriter, r *http
 func (s *Server) projectRetryHandler(action func(context.Context, string) ([]string, error), reportPartial bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		if _, err := s.cfg.Store.GetProject(r.Context(), id); err != nil {
+		if _, err := s.store.GetProject(r.Context(), id); err != nil {
 			writeDomainError(w, err)
 			return
 		}
@@ -762,24 +742,13 @@ func (s *Server) managedDataset(ctx context.Context, ds string) error {
 	if ds == "" {
 		return domain.ErrForbidden
 	}
-	if s.cfg.Unified != nil {
-		found, err := s.cfg.Unified.IsManagedProjectDataset(ctx, ds)
-		if err == nil && !found {
-			err = domain.ErrForbidden
-		}
-		return err
+
+	found, err := s.store.IsManagedProjectDataset(ctx, ds)
+	if err == nil && !found {
+		err = domain.ErrForbidden
 	}
-	var found bool
-	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM registered_projects
-		WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1)
-		UNION ALL SELECT 1 FROM common_config WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1))`, ds).Scan(&found)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return domain.ErrForbidden
-	}
-	return nil
+	return err
+
 }
 
 func snapshot(ctx context.Context, store *domain.Store, read func(*sql.Tx) error) error {
@@ -796,4 +765,52 @@ func snapshotDB(ctx context.Context, db *sql.DB, read func(*sql.Tx) error) error
 		return err
 	}
 	return tx.Commit()
+}
+
+func canonicalDatasetID(raw string) string {
+	return domain.CanonicalUUID(raw)
+}
+
+type linkableDatasetView struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func (s *Server) listLinkableDatasets(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	discoverer, ok := engine.AsDatasetDiscoverer(s.cfg.Engine)
+	if !ok {
+		writeJSON(w, http.StatusOK, []linkableDatasetView{})
+		return
+	}
+	discovered, err := discoverer.DiscoverDatasets(ctx)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSON(w, http.StatusOK, []linkableDatasetView{})
+			return
+		}
+		writeEngineError(w, err)
+		return
+	}
+	out := make([]linkableDatasetView, 0, len(discovered))
+	for _, ds := range discovered {
+		id := canonicalDatasetID(ds.ID)
+		if id == "" || ds.Protected || domain.IsProtectedProject(ds.Name, ds.Name) {
+			continue
+		}
+		managed, err := s.store.IsManagedProjectDataset(ctx, id)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if managed {
+			continue
+		}
+		name := strings.TrimSpace(ds.Name)
+		if name == "" {
+			name = id
+		}
+		out = append(out, linkableDatasetView{ID: id, Name: name})
+	}
+	writeJSON(w, http.StatusOK, out)
 }

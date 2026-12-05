@@ -18,14 +18,6 @@ func (s *Store) ClaimNextInboxItemExcludingDatasets(ctx context.Context, exclude
 	return s.claimUnifiedInbox(ctx, excluded, false, false, false)
 }
 
-func (s *Store) ClaimNextFastInboxItemExcludingDatasets(ctx context.Context, excluded []string, allowDeferredQA bool) (CaptureInboxItem, error) {
-	return s.claimUnifiedInbox(ctx, excluded, false, true, allowDeferredQA)
-}
-
-func (s *Store) ClaimNextFastInboxItemInDatasets(ctx context.Context, included []string, allowDeferredQA bool) (CaptureInboxItem, error) {
-	return s.claimUnifiedInbox(ctx, included, true, true, allowDeferredQA)
-}
-
 func (s *Store) claimUnifiedInbox(ctx context.Context, datasets []string, include, fast, allowDeferredQA bool) (p CaptureInboxItem, err error) {
 	ids, err := json.Marshal(datasets)
 	if err != nil {
@@ -44,55 +36,6 @@ func (s *Store) claimUnifiedInbox(ctx context.Context, datasets []string, includ
 		return err
 	})
 	return
-}
-
-func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, head CaptureInboxItem, limit int) (out []CaptureInboxItem, err error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		now := NowUTCMicro()
-		out, err = queryList(ctx, tx, scanUnifiedInboxItem, `UPDATE messages SET capture_phase='claimed',updated_at=?,
-			meta_json=json_set(meta_json,'$.capture_attempts',coalesce(json_extract(meta_json,'$.capture_attempts'),0)+1)
-			WHERE row_id IN (SELECT row_id FROM messages WHERE task_id IS NOT NULL AND project_id=? AND dataset_id=? AND session_id=?
-			AND agent_id=? AND kind='capture_qa' AND capture_phase='pending' AND archive_state<>'deleted' AND extract_result_unknown=0
-			AND `+unifiedInboxActiveProject+` ORDER BY event_at,row_id LIMIT ?) RETURNING `+unifiedInboxCols,
-			now, head.ProjectID, head.DatasetID, head.SessionID, head.AgentID, limit)
-		return err
-	})
-	return
-}
-
-func (s *Store) RequeueInboxItem(ctx context.Context, id string) error {
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := requeueUnifiedInbox(ctx, tx, id, nil, false)
-		return err
-	})
-}
-
-func (s *Store) RequeueInboxItemAttemptWithStatus(ctx context.Context, item CaptureInboxItem) (status string, err error) {
-	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		status, err = requeueUnifiedInbox(ctx, tx, item.ID, &item.Attempts, false)
-		return err
-	})
-	return
-}
-
-func (s *Store) DeferToolGraphBlockedInboxItem(ctx context.Context, id string) error {
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := requeueUnifiedInbox(ctx, tx, id, nil, true)
-		return err
-	})
-}
-
-func requeueUnifiedInbox(ctx context.Context, tx *sql.Tx, id string, attempt *int, restore bool) (status string, err error) {
-	err = tx.QueryRowContext(ctx, `UPDATE messages SET updated_at=?,
-		capture_phase=CASE WHEN NOT `+unifiedInboxActiveProject+` THEN 'cancelled_project_removed' ELSE 'pending' END,
-		meta_json=json_set(meta_json,'$.capture_attempts',max(coalesce(json_extract(meta_json,'$.capture_attempts'),0)-?,0))
-		WHERE task_id=? AND capture_phase='claimed' AND extract_result_unknown=0 AND archive_state<>'deleted'
-		AND (? IS NULL OR coalesce(json_extract(meta_json,'$.capture_attempts'),0)=?) RETURNING capture_phase`,
-		NowUTCMicro(), restore, id, attempt, attempt).Scan(&status)
-	return status, rowError(err)
 }
 
 func (s *Store) RetryInboxItem(ctx context.Context, id string) (out CaptureInboxItem, err error) {
@@ -135,15 +78,6 @@ func settleUnifiedInbox(ctx context.Context, tx *sql.Tx, id, status, lastError s
 		stamp, capture, extract, lastError, errorAt, id))
 }
 
-func (s *Store) CompleteInboxAfterCatalogAttempt(ctx context.Context, id, dataset, project, status, lastError string, attempt CatalogPublishAttempt) error {
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if err := finishUnifiedCatalogPublish(ctx, tx, dataset, project, status, lastError, attempt); err != nil {
-			return err
-		}
-		return settleUnifiedInbox(ctx, tx, id, "succeeded", "")
-	})
-}
-
 func (s *Store) CaptureDocumentID(ctx context.Context, id string) (doc string, err error) {
 	err = s.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(meta_json,'$.document_id'),'') FROM messages WHERE task_id=?`, id).Scan(&doc)
 	return doc, rowError(err)
@@ -151,10 +85,6 @@ func (s *Store) CaptureDocumentID(ctx context.Context, id string) (doc string, e
 
 func (s *Store) ConfirmCaptureStored(ctx context.Context, item CaptureInboxItem, entry, doc string) error {
 	return s.confirmUnifiedCapture(ctx, item, entry, doc, false)
-}
-
-func (s *Store) ConfirmCaptureAndHandoff(ctx context.Context, item CaptureInboxItem, entry, doc string) error {
-	return s.confirmUnifiedCapture(ctx, item, entry, doc, true)
 }
 
 func (s *Store) confirmUnifiedCapture(ctx context.Context, item CaptureInboxItem, entry, doc string, handoff bool) error {
@@ -170,35 +100,6 @@ func (s *Store) confirmUnifiedCapture(ctx context.Context, item CaptureInboxItem
 			AND (entry_id='' OR entry_id=?) AND `+unifiedInboxActiveProject,
 			entry, NowUTCMicro(), handoff, doc, item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.Attempts, entry))
 	})
-}
-
-func (s *Store) MarkArchiveDeliveryUnconfirmed(ctx context.Context, item CaptureInboxItem) error {
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		now := NowUTCMicro()
-		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET capture_phase='historical_unknown',updated_at=?,
-			meta_json=json_set(meta_json,'$.extract_error','capture_delivery_result_unknown','$.extract_error_at',?)
-			WHERE task_id=? AND capture_phase='claimed' AND archive_state='available' AND
-			coalesce(json_extract(meta_json,'$.capture_attempts'),0)=?`, now, now, item.ID, item.Attempts))
-	})
-}
-
-func (s *Store) AbortInlineCaptureAttempt(ctx context.Context, item CaptureInboxItem) error {
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE task_id=? AND capture_key=? AND capture_phase='claimed'
-			AND entry_id='' AND coalesce(json_extract(meta_json,'$.capture_attempts'),0)=?`, item.ID, item.CaptureKey, item.Attempts)
-		if err := affectedOne(res, err); err != nil {
-			return err
-		}
-		return RecomputeSessionSummaryTx(ctx, tx, item.DatasetID, item.SessionID)
-	})
-}
-
-func (s *Store) RememberTaskDeleted(ctx context.Context, item CaptureInboxItem) (deleted bool, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE capture_key=? AND project_id=? AND archive_state='deleted'
-		AND ((task_id=? AND agent_id=?) OR EXISTS(SELECT 1 FROM json_each(meta_json,'$.task_aliases')
-			WHERE json_extract(value,'$.id')=? AND json_extract(value,'$.agent_id')=?)))`,
-		item.CaptureKey, item.ProjectID, item.ID, item.AgentID, item.ID, item.AgentID).Scan(&deleted)
-	return
 }
 
 func (s *Store) GetCaptureTaskDetail(ctx context.Context, id string) (p CaptureTaskDetail, err error) {
@@ -222,6 +123,14 @@ func (s *Store) GetCaptureTaskDetail(ctx context.Context, id string) (p CaptureT
 }
 
 func (s *Store) SubmitRememberCapture(ctx context.Context, in EnqueueCaptureInput, legacyDigests []string, claimInline bool) (EnqueueCaptureResult, error) {
+	// Retired receipts own their idempotency key even after erasure.
+	var deleted bool
+	if err := s.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE capture_key=? AND archive_state='deleted')`, in.Inbox.CaptureKey).Scan(&deleted); err != nil {
+		return EnqueueCaptureResult{}, err
+	}
+	if deleted {
+		return EnqueueCaptureResult{}, ErrConflict
+	}
 	var envelope map[string]json.RawMessage
 	if json.Unmarshal([]byte(in.Inbox.PayloadJSON), &envelope) != nil || envelope == nil {
 		return EnqueueCaptureResult{}, ErrInvalidArgument

@@ -143,11 +143,6 @@ func TestUnifiedGatewayQueryDialects(t *testing.T) {
 	if len(tasks)+len(batches) != 0 {
 		t.Fatal("queued work should not appear as a failed retry")
 	}
-	publication, err := s.ReadInboxCatalogPublication(ctx, "p")
-	must(t, err)
-	if publication.Pending+publication.Failed != 0 {
-		t.Fatal("unexpected legacy catalog publication")
-	}
 	work, err := s.ReadInboxWorkSnapshot(ctx, "p")
 	must(t, err)
 	if work.ExtractionPending != 1 {

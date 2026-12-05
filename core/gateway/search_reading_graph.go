@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -50,9 +49,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	var refs []datasetRef
 	var matchedNames map[codexThreadKey]string
 	if in.Filter == "raw" || in.Filter == "all" {
-		matchedNames = codexThreadNames(ctx, s.cfg.Store.DB(), nil, in.Query)
+		matchedNames = codexThreadNames(ctx, s.store.Reader(), nil, in.Query)
 	}
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
+	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		var err error
 		refs, err = datasetRefs(ctx, tx)
 		if err != nil {
@@ -85,7 +84,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	applyCodexThreadNames(ctx, s.cfg.Store.DB(), sessions)
+	applyCodexThreadNames(ctx, s.store.Reader(), sessions)
 	hits := []engine.SearchHit{}
 	if in.Semantic && len(refs) > 0 {
 		scopes := make([]engine.Scope, 0, len(refs))
@@ -158,7 +157,7 @@ func (s *Server) filterSemanticHits(ctx context.Context, filter string, hits []e
 		index int
 		kind  string
 	}
-	rows, err := readRows(ctx, s.cfg.Store.DB(), query, []any{string(raw)}, func(row rowScanner) (catalogMatch, error) {
+	rows, err := readRows(ctx, s.store.Reader(), query, []any{string(raw)}, func(row rowScanner) (catalogMatch, error) {
 		var match catalogMatch
 		err := row.Scan(&match.index, &match.kind)
 		return match, err
@@ -309,7 +308,7 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 	limit := parseLimit(r.URL.Query().Get("limit"), 20, 50)
 	var items []catalogItem
 	var sessions []rawItem
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
+	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		refs, err := datasetRefs(ctx, tx)
 		if err != nil {
 			return err
@@ -337,48 +336,41 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	applyCodexThreadNames(ctx, s.cfg.Store.DB(), sessions)
+	applyCodexThreadNames(ctx, s.store.Reader(), sessions)
 	writeJSON(w, 200, map[string]any{"recent_searches": s.searches.recent(limit), "recent_items": items, "generation": catalogGeneration, "knowledge_items": items, "session_items": sessions})
 }
 
 func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	ds := q.Get("dataset_id")
 	ctx := r.Context()
-	if id := q.Get("project_id"); id != "" {
-		p, err := s.cfg.Store.GetProject(ctx, id)
-		if err != nil && !errors.Is(err, domain.ErrNotFound) {
+	id := firstNonEmptyString(r.PathValue("id"), r.URL.Query().Get("project_id"))
+	ds := r.URL.Query().Get("dataset_id")
+	if id != "" {
+		p, err := s.store.GetProject(ctx, id)
+		if err != nil {
 			writeDomainError(w, err)
-			return
-		}
-		if err != nil || ds != "" && ds != p.DatasetID && (!p.CodeEnabled || ds != p.CodeDatasetID) {
-			writeDomainError(w, domain.ErrForbidden)
 			return
 		}
 		if ds == "" {
 			ds = p.DatasetID
+		} else if ds != p.DatasetID && ds != p.CodeDatasetID {
+			writeDomainError(w, domain.ErrForbidden)
+			return
 		}
 	}
-	if err := s.managedDataset(ctx, ds); err != nil {
+	managed, err := s.store.IsManagedProjectDataset(ctx, ds)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	payload, err := s.cfg.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: ds}, Filter: q.Get("filter")})
-	if err == nil && !payload.OK {
-		err = engine.ErrUnavailable
+	if !managed {
+		writeDomainError(w, domain.ErrForbidden)
+		return
 	}
+	out, err := s.cfg.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: ds}, Filter: r.URL.Query().Get("filter")})
 	if err != nil {
 		writeEngineError(w, err)
 		return
 	}
-	resp := map[string]any{
-		"ok":         true,
-		"dataset_id": ds,
-		"nodes":      append([]engine.GraphNode{}, payload.Nodes...),
-		"edges":      append([]engine.GraphEdge{}, payload.Edges...),
-	}
-	if len(payload.ColorMaps) > 0 {
-		resp["color_maps"] = payload.ColorMaps
-	}
-	writeJSON(w, 200, resp)
+	writeJSON(w, 200, map[string]any{"ok": out.OK, "dataset_id": ds, "nodes": append([]engine.GraphNode{}, out.Nodes...),
+		"edges": append([]engine.GraphEdge{}, out.Edges...), "color_maps": out.ColorMaps})
 }

@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -24,12 +23,11 @@ import (
 )
 
 type Config struct {
-	RawSessionsFromMessages bool // rollback to the message-based raw directory
+	RawSessionsFromMessages bool // Reserved for callers of the former message-directory rollout.
 	Store                   *domain.Store
-	Unified                 *domain.UnifiedStore
+	Unified                 *domain.Store
 	Engine                  engine.MemoryEngine
 	Models                  engine.ModelController
-	Projector               engine.CatalogProjector
 	CompletionHandler       http.Handler
 	MCPHandler              http.Handler
 	ProfilesHandler         http.Handler
@@ -77,19 +75,6 @@ func (m *registryMutex) token() chan struct{} {
 
 func (m *registryMutex) Lock() { m.token() <- struct{}{} }
 
-func (m *registryMutex) LockContext(ctx context.Context) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case m.token() <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			m.Unlock()
-			return err
-		}
-		return nil
-	}
-}
-
 func (m *registryMutex) TryLock() bool {
 	select {
 	case m.token() <- struct{}{}:
@@ -105,6 +90,7 @@ type Server struct {
 	anchors             anchorChecker
 	preparedConnections map[string]*codexConnectionPreviewView // guarded by registryMu
 
+	store        *domain.Store
 	cfg          Config
 	handler      http.Handler
 	inbox        *InboxWorker
@@ -117,10 +103,7 @@ type Server struct {
 	mu           sync.Mutex
 	listener     *loopback
 	registryMu   registryMutex
-	bindingGen   map[string]uint64 // guarded by registryMu
 	generationMu sync.Mutex
-	commonMu     sync.Mutex
-	catalogSync  catalogSyncCoordinator
 
 	hookErrorsMu   sync.Mutex
 	lastHookErrors map[string]agentHookErrorSlots
@@ -131,9 +114,6 @@ type Server struct {
 	activeValidations map[string]*activeValidation
 	validationClosing bool
 
-	observerStopMu      sync.Mutex
-	observerStop        chan struct{}
-	observerStopped     bool
 	probeBridgeExecutor func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error)
 
 	startupModelMu        sync.Mutex
@@ -145,9 +125,6 @@ type Server struct {
 	reconcileMu           sync.Mutex
 	reconcileNext         time.Time
 	reconcileBackoff      time.Duration
-
-	fileSyncMu     sync.Mutex
-	fileSyncActive map[[2]string]struct{}
 
 	toolGraph      toolGraphCoordinator
 	monitorHistory runtimeMonitorHistory
@@ -253,12 +230,12 @@ type loopback struct {
 }
 
 func NewServer(cfg Config) (*Server, error) {
-	if cfg.Unified == nil && cfg.Store != nil {
-		cfg.Unified = cfg.Store
+	store := cfg.Unified
+	if store == nil {
+		store = cfg.Store
 	}
-	cfg.Store = cfg.Unified
-	cfg.RawSessionsFromMessages = cfg.RawSessionsFromMessages || os.Getenv("MEMLANE_RAW_SESSIONS_FROM_MESSAGES") == "1"
-	if (cfg.Store == nil && cfg.Unified == nil) || cfg.Engine == nil || len(cfg.ManagementToken) < 24 {
+	cfg.Store, cfg.Unified = nil, nil
+	if store == nil || cfg.Engine == nil || len(cfg.ManagementToken) < 24 {
 		return nil, errors.New("store, engine and management token of at least 24 bytes required")
 	}
 	if cfg.MaxBodyBytes < 0 || cfg.SearchTimeout < 0 || cfg.InboxWorkers < 0 || cfg.InboxPollInterval < 0 ||
@@ -297,9 +274,6 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.Models == nil {
 		cfg.Models, _ = engine.AsModelController(cfg.Engine)
 	}
-	if cfg.Projector == nil {
-		cfg.Projector, _ = engine.AsCatalogProjector(cfg.Engine)
-	}
 	secret := slices.Clone(cfg.CursorSecret)
 	if len(secret) == 0 {
 		secret = make([]byte, 32)
@@ -324,12 +298,8 @@ func NewServer(cfg Config) (*Server, error) {
 		policy.WorkspaceDirs = slices.Clone(policy.WorkspaceDirs)
 	}
 	cfg.ConflictPolicy = &policy
-	var agentStore agentauth.AgentLister = cfg.Store
-	if cfg.Unified != nil {
-		agentStore = cfg.Unified
-	}
 	auth := agentauth.New(agentauth.Config{
-		Store:       agentStore,
+		Store:       store,
 		AgentTokens: cfg.AgentTokens,
 	})
 	if setter, ok := cfg.MCPHandler.(interface {
@@ -340,19 +310,17 @@ func NewServer(cfg Config) (*Server, error) {
 	s := &Server{
 		preparedConnections: make(map[string]*codexConnectionPreviewView),
 
+		store:             store,
 		cfg:               cfg,
 		cursors:           cursorCodec{secret},
 		auth:              auth,
 		since:             time.Now(),
 		activeValidations: make(map[string]*activeValidation),
-		observerStop:      make(chan struct{}),
 		events:            newEventBus(),
 	}
-	s.inbox = &InboxWorker{cfg: cfg, wake: make(chan struct{}, cfg.InboxWorkers), server: s}
+	s.inbox = &InboxWorker{cfg: cfg, store: store, wake: make(chan struct{}, cfg.InboxWorkers), server: s}
 	s.toolGraph.resetDispatch()
-	if cfg.Unified == nil {
-		s.reconcileStaleToolGraphJobs(context.Background())
-	}
+	s.reconcileStaleToolGraphJobs(context.Background())
 	s.handler = s.routes()
 	return s, nil
 }
@@ -361,20 +329,9 @@ func (s *Server) routes() http.Handler {
 	const completionPath = "/v1/chat/completions"
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
-	if s.cfg.Unified != nil {
-		mux.HandleFunc("GET /api/projects/{id}/forgotten", s.listForgotten)
-		mux.HandleFunc("POST /api/projects/{id}/forgotten/{memory_id}/restore", s.restoreForgotten)
-	}
-	unified := s.unifiedHandlers()
-	handle := func(pattern string, f http.HandlerFunc) {
-		if s.cfg.Unified != nil && !strings.Contains(pattern, "/generation") {
-			f = unified[pattern]
-			if f == nil {
-				f = unifiedUnsupported
-			}
-		}
-		mux.HandleFunc(pattern, f)
-	}
+	mux.HandleFunc("GET /api/projects/{id}/forgotten", s.listForgotten)
+	mux.HandleFunc("POST /api/projects/{id}/forgotten/{memory_id}/restore", s.restoreForgotten)
+	handle := mux.HandleFunc
 	both := func(method, path string, f http.HandlerFunc) {
 		for _, version := range []string{"/api", "/v1"} {
 			handle(method+" "+version+path, f)
@@ -385,7 +342,7 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/capabilities", s.capabilities)
 	both("GET", "/runtime/monitor", s.monitor)
 	both("GET", "/overview/bootstrap", s.overview)
-	both("GET", "/overview/day", s.overviewDay)
+	both("GET", "/overview/day", unsupportedRoute)
 	both("GET", "/overview/first-memory", s.firstMemory)
 	both("GET", "/projects", s.listProjects)
 	both("GET", "/linkable-datasets", s.listLinkableDatasets)
@@ -403,13 +360,13 @@ func (s *Server) routes() http.Handler {
 	both("POST", "/projects/{id}/retry-failures", s.projectRetryHandler(s.inbox.retryKnownFailures, true))
 	both("POST", "/projects/{id}/reconcile-extractions", s.projectRetryHandler(s.inbox.reconcileUnknownExtractions, true))
 	both("POST", "/projects/{id}/dismiss-extraction-reminder", s.dismissProjectExtractionReminder)
-	both("GET", "/projects/{id}/code-activity", s.projectCodeActivity)
-	both("POST", "/projects/{id}/code-dataset", s.ensureProjectCodeDataset)
-	both("POST", "/projects/{id}/code-index", s.triggerProjectCodeIndex)
-	both("POST", "/projects/{id}/files/sync", s.syncProjectFiles)
-	both("GET", "/projects/{id}/files", s.listProjectFiles)
-	both("POST", "/projects/{id}/files/{doc_id}/extract", s.extractProjectFile)
-	both("GET", "/activity/pipeline-runs", s.listPipelineRuns)
+	both("GET", "/projects/{id}/code-activity", unsupportedRoute)
+	both("POST", "/projects/{id}/code-dataset", unsupportedRoute)
+	both("POST", "/projects/{id}/code-index", unsupportedRoute)
+	both("POST", "/projects/{id}/files/sync", unsupportedRoute)
+	both("GET", "/projects/{id}/files", unsupportedRoute)
+	both("POST", "/projects/{id}/files/{doc_id}/extract", unsupportedRoute)
+	both("GET", "/activity/pipeline-runs", unsupportedRoute)
 	handle("PUT /api/projects/{id}/acl", s.projectACL)
 	handle("PUT /api/projects/{id}/acl/{agent_id}", s.projectACL)
 	handle("PUT /v1/projects/{id}/overrides", s.projectACL)
@@ -421,7 +378,7 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/projects/{id}/knowledge", s.knowledge)
 	handle("GET /api/knowledge/{ds}/{doc}", s.document)
 	handle("GET /api/knowledge/{ds}/{doc}/body", s.document)
-	handle("DELETE /api/knowledge/{ds}/{doc}", s.deleteDocument)
+	handle("DELETE /api/knowledge/{ds}/{doc}", unsupportedRoute)
 	both("GET", "/datasets/{ds}/documents/{doc}", s.document)
 	both("GET", "/datasets/{ds}/documents/{doc}/body", s.document)
 	handle("GET /api/raw-records", s.rawRecords)
@@ -435,12 +392,12 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/datasets/{ds}/sessions/{sid}", s.session)
 	handle("GET /api/common", s.commonList)
 	handle("GET /v1/common/knowledge", s.commonList)
-	handle("GET /api/common/{doc}", s.commonDocument)
-	handle("POST /api/common", s.saveCommon)
-	handle("PATCH /api/common/{doc}", s.saveCommon)
-	handle("PUT /api/common/{doc}", s.saveCommon)
-	handle("DELETE /api/common/{doc}", s.deleteCommon)
-	handle("PUT /api/common/acl/{agent_id}", s.commonACL)
+	handle("GET /api/common/{doc}", unsupportedRoute)
+	handle("POST /api/common", unsupportedRoute)
+	handle("PATCH /api/common/{doc}", unsupportedRoute)
+	handle("PUT /api/common/{doc}", unsupportedRoute)
+	handle("DELETE /api/common/{doc}", unsupportedRoute)
+	handle("PUT /api/common/acl/{agent_id}", unsupportedRoute)
 	handle("GET /api/search", s.search)
 	handle("POST /api/search", s.search)
 	handle("GET /v1/search/metadata", s.search)
@@ -453,11 +410,9 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/projects/{id}/tool-graph/{operation}", s.getToolGraphJob)
 	both("DELETE", "/projects/{id}/tool-graph/{operation}", s.cancelToolGraphJob)
 	both("GET", "/generation", s.generation)
-	if s.cfg.Unified != nil {
-		both("GET", "/generation/state", s.generation)
-		both("GET", "/projects/{id}/graph", s.unifiedGraph)
-		handle("GET /v1/raw-records", s.rawRecords)
-	}
+	both("GET", "/generation/state", s.generation)
+	both("GET", "/projects/{id}/graph", s.graph)
+	handle("GET /v1/raw-records", s.rawRecords)
 	both("GET", "/generation/snapshot", s.generationSnapshot)
 	both("GET", "/generation/agent-models", s.agentModels)
 	both("PUT", "/generation/profiles/{id}", s.saveProfile)
@@ -489,8 +444,8 @@ func (s *Server) routes() http.Handler {
 	}
 	both("POST", "/agents", s.connectAgent)
 	both("POST", "/agents/{id}/retire", s.retireAgent)
-	handle("GET /api/agents/conflicts", s.agentConflicts)
-	handle("POST /api/agents/conflicts", s.agentConflicts)
+	handle("GET /api/agents/conflicts", unsupportedRoute)
+	handle("POST /api/agents/conflicts", unsupportedRoute)
 	handle("POST /ingest", s.agentOnly(s.ingest))
 	handle("POST /recall", s.agentOnly(s.recall))
 	handle("POST /session-end", s.agentOnly(s.sessionEnd))
@@ -534,10 +489,6 @@ func (s *Server) routes() http.Handler {
 
 func isManagementPath(p string) bool {
 	return p == "/api" || p == "/v1" || strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/v1/")
-}
-
-func bearer(r *http.Request) string {
-	return agentauth.BearerToken(r)
 }
 
 func secretMatch(a, b string) bool {
@@ -659,15 +610,14 @@ func (s *Server) start(addr string) (string, *loopback, error) {
 	s.listener = l
 	s.toolGraph.resetDispatch()
 	s.inbox.Start(ctx)
-	if s.cfg.Unified == nil {
-		go s.recoverToolGraphBatches(ctx)
-	} else {
-		l.anchorDone = make(chan struct{})
-		go func() {
-			defer close(l.anchorDone)
-			s.runAnchorChecks(ctx)
-		}()
-	}
+	l.anchorDone = make(chan struct{})
+	go func() {
+		defer close(l.anchorDone)
+		var maintenance sync.WaitGroup
+		maintenance.Go(func() { s.recoverToolGraphBatches(ctx) })
+		s.runAnchorChecks(ctx)
+		maintenance.Wait()
+	}()
 	go func() {
 		if err := l.http.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			l.err = err
@@ -700,34 +650,6 @@ func (s *Server) ListenAndServeLoopback(ctx context.Context, addr string) error 
 	return s.shutdown(stopCtx, l)
 }
 
-func (s *Server) beginObserverShutdown() {
-	s.observerStopMu.Lock()
-	defer s.observerStopMu.Unlock()
-	if s.observerStopped {
-		return
-	}
-	if s.observerStop == nil {
-		s.observerStop = make(chan struct{})
-	}
-	s.observerStopped = true
-	close(s.observerStop)
-}
-
-func (s *Server) isObserverShuttingDown() bool {
-	s.observerStopMu.Lock()
-	defer s.observerStopMu.Unlock()
-	return s.observerStopped
-}
-
-func (s *Server) observerStopChan() <-chan struct{} {
-	s.observerStopMu.Lock()
-	defer s.observerStopMu.Unlock()
-	if s.observerStop == nil {
-		s.observerStop = make(chan struct{})
-	}
-	return s.observerStop
-}
-
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	l := s.listener
@@ -737,7 +659,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Unlock()
 	if l == nil {
 		s.events.Close()
-		s.beginObserverShutdown()
 		return errors.Join(s.stopActiveValidations(ctx), s.inbox.Stop(ctx))
 	}
 	return s.shutdown(ctx, l)
@@ -754,7 +675,6 @@ func (s *Server) shutdown(ctx context.Context, l *loopback) error {
 	}
 	s.toolGraph.stop()
 	s.events.Close()
-	s.beginObserverShutdown()
 	active := s.beginValidationShutdown()
 	httpErr := l.http.Shutdown(ctx)
 	valErr := s.waitActiveValidations(ctx, active)
@@ -779,4 +699,8 @@ func (s *Server) shutdown(ctx context.Context, l *loopback) error {
 	s.listener = nil
 	s.mu.Unlock()
 	return errors.Join(l.err, valErr)
+}
+
+func unsupportedRoute(w http.ResponseWriter, _ *http.Request) {
+	writeEngineError(w, engine.ErrUnsupportedCapability)
 }

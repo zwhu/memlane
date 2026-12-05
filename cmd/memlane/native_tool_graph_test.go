@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
+
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -214,12 +214,8 @@ func TestNativeToolGraphRestartLegacyEmptyGraphReceipt(t *testing.T) {
 
 	after, err := store.GetToolGraphJob(ctx, "control", opID)
 	require(t, err)
-	state, err := store.GetCatalogPublishState(ctx, toolGraphTestDataset)
-	if err != nil && !errors.Is(err, domain.ErrNotFound) {
-		t.Fatal(err)
-	}
-	if after.Status != "completed" || state.Status == "pending" {
-		t.Fatalf("legacy empty graph recovery: job=%s catalog=%+v", after.Status, state)
+	if after.Status != "completed" {
+		t.Fatalf("empty graph recovery: job=%s", after.Status)
 	}
 	preview, err := eng.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{Scope: engine.Scope{DatasetID: toolGraphTestDataset},
 		SessionIDs: []string{session}, ExpectedEntryIDs: []string{receipt.EntryID}, RequireSources: true})

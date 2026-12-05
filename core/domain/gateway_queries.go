@@ -3,7 +3,6 @@ package domain
 import (
 	"context"
 	"database/sql"
-	"errors"
 
 	"time"
 )
@@ -144,23 +143,6 @@ func readStringGatewayRows(ctx context.Context, db sqlReader, query string, args
 	return readGatewayRows(ctx, db, query, func(row scanner) (string, error) { var id string; err := row.Scan(&id); return id, err }, args...)
 }
 
-type InboxCatalogPublication struct {
-	Pending, Failed int
-	Error, ErrorAt  string
-}
-
-func ReadInboxCatalogPublication(ctx context.Context, db sqlReader, project string) (out InboxCatalogPublication, err error) {
-	err = db.QueryRowContext(ctx, `WITH work AS (
-		SELECT status,payload_json,updated_at FROM ops_records WHERE `+unifiedCatalogPublish+`
-		AND (?1='' OR json_extract(payload_json,'$.project_id')=?1)
-	)
-	SELECT count(*) FILTER(WHERE status='pending'),count(*) FILTER(WHERE status='failed'),
-		coalesce((SELECT json_extract(payload_json,'$.last_error') FROM work WHERE status='failed' ORDER BY updated_at DESC LIMIT 1),''),
-		coalesce((SELECT json_extract(payload_json,'$.last_error_at') FROM work WHERE status='failed' ORDER BY updated_at DESC LIMIT 1),'')
-	FROM work`, project).Scan(&out.Pending, &out.Failed, &out.Error, &out.ErrorAt)
-	return
-}
-
 type InboxWorkSnapshot struct {
 	Pending, Processing, Succeeded, Failed                    int
 	FlushPending, FlushProcessing, FlushFailed                int
@@ -198,21 +180,6 @@ func (s *UnifiedStore) IsManagedProjectDataset(ctx context.Context, dataset stri
 		AND is_protected=0 AND ((kind='project' AND (memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?)
 			OR memlane_catalog_identity(code_dataset_id)=memlane_catalog_identity(?)))
 			OR (kind='code' AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))))`, dataset, dataset, dataset).Scan(&exists)
-	return
-}
-
-func (s *UnifiedStore) ArchivedCapturePrompt(ctx context.Context, key, dataset, agent, user, session string) (question, stamp string, err error) {
-	return archivedCapturePrompt(ctx, s.Reader(), "messages", key, dataset, agent, user, session)
-}
-
-func archivedCapturePrompt(ctx context.Context, db sqlReader, table, key, dataset, agent, user, session string) (question, stamp string, err error) {
-	err = db.QueryRowContext(ctx, `SELECT coalesce(json_extract(payload_json,'$.content.question'),''),
-		coalesce(json_extract(payload_json,'$.content.prompt_time'),'') FROM `+table+`
-		WHERE capture_key=? AND dataset_id=? AND agent_id=? AND user_id=? AND session_id=?
-		AND archive_state='available' AND kind='capture_qa'`, key, dataset, agent, user, session).Scan(&question, &stamp)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
 	return
 }
 
@@ -329,10 +296,6 @@ func (s *UnifiedStore) RetryableInboxWork(ctx context.Context, project string) (
 	batches, err := readStringGatewayRows(ctx, s.Reader(), `SELECT DISTINCT extract_batch_id`+where+` AND extract_batch_id<>''
 		AND kind<>'document' AND (extract_phase IN `+unifiedWorkFailed+` OR session_end_phase IN `+unifiedWorkFailed+`) ORDER BY extract_batch_id`, project)
 	return tasks, batches, err
-}
-
-func (s *Store) ReadInboxCatalogPublication(ctx context.Context, project string) (InboxCatalogPublication, error) {
-	return ReadInboxCatalogPublication(ctx, s.Reader(), project)
 }
 
 func (s *UnifiedStore) ReadInboxWorkSnapshot(ctx context.Context, project string) (InboxWorkSnapshot, error) {
@@ -456,7 +419,7 @@ func (s *UnifiedStore) ArchivedSessionMessage(ctx context.Context, dataset, sess
 	return
 }
 
-func GatewayArchiveSource(_ bool) string {
+func GatewayArchiveSource() string {
 	return ` FROM (SELECT row_id AS message_row_id,project_id,dataset_id,entry_id,session_id,agent_id,user_id,
 		kind,event_at,payload_json FROM messages WHERE archive_state='available' AND kind IN ('capture_qa','capture_trace')) WHERE 1=1`
 }

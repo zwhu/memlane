@@ -1100,54 +1100,6 @@ func TestConcurrentSecondSwitchRejectedWhileHandoffUnconfirmed(t *testing.T) {
 	requireCode(t, resActivate, "generation_handoff_in_progress")
 }
 
-func TestExtractHandoff409RequeuesItemAndSessionFlushWithBackoff(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
-
-	// Seed a saved capture receipt so session flush needs consolidation.
-	_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: "flush-key", UserID: "u", DatasetID: "ds", SessionID: "sess-flush",
-		MessageID: "m1", PayloadSHA256: "sha1", EntryType: "capture_trace",
-	})
-	must(t, err)
-	must(t, store.MarkCaptureReceiptSaved(ctx, "flush-key", "entry-1"))
-	if !s.Inbox().ScheduleSessionFlush("ds", "sess-flush") {
-		t.Fatal("failed to schedule session flush")
-	}
-
-	fake.mu.Lock()
-	fake.extractErr = &engine.EngineError{
-		StatusCode: http.StatusConflict,
-		Code:       "conflict",
-		Message:    "generation_handoff_in_progress",
-		Err:        engine.ErrConflict,
-	}
-	fake.mu.Unlock()
-
-	// Session flush hits 409 -> must NOT be dropped and must enter backoff.
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if worked {
-		t.Fatal("expected 409 session flush to pause and return worked=false")
-	}
-	if !s.Inbox().hasQueuedSessionFlushes() {
-		t.Fatal("session flush was dropped on 409 generation_handoff_in_progress")
-	}
-
-	// Recover engine and reset backoff -> session flush succeeds.
-	fake.mu.Lock()
-	fake.extractErr = nil
-	fake.mu.Unlock()
-	s.Inbox().resetExtractBackoff()
-
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked || s.Inbox().hasQueuedSessionFlushes() {
-		t.Fatalf("expected session flush to complete after recovery: worked=%v stillQueued=%v", worked, s.Inbox().hasQueuedSessionFlushes())
-	}
-}
-
 func TestStartupErrorDoesNotBlockPendingHandoffReconcile(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := context.Background()

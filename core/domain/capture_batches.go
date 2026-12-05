@@ -20,13 +20,3 @@ type UnknownExtraction struct {
 
 const SessionFlushAgingThreshold = 15 * time.Minute
 const SessionFlushContinuationAgingThreshold = 5 * time.Minute
-
-func DefaultSessionFlushQuantum() SessionFlushQuantum {
-	return SessionFlushQuantum{
-		MaxQAs:                     16,
-		MaxEntries:                 48,
-		MaxBytes:                   48 * 1024,
-		AgingThreshold:             SessionFlushAgingThreshold,
-		ContinuationAgingThreshold: SessionFlushContinuationAgingThreshold,
-	}
-}

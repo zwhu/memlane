@@ -54,7 +54,7 @@ VALUES ('document','ds','p','doc','2026-12-02',7,5,2,1);
 	n, err := openPrivateSQLite(filepath.Join(root, v30NativeName), true)
 	must(t, err)
 	for _, name := range []string{"schema.sql", "session_work.sql"} {
-		data, err := os.ReadFile(filepath.Join("..", "engine", "native", name))
+		data, err := os.ReadFile(filepath.Join("..", "engine", "native", "legacyupgrade", name))
 		must(t, err)
 		retirementExec(t, n, string(data))
 	}

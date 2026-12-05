@@ -90,12 +90,6 @@ type EnqueueCaptureResult struct {
 	NeedsInboxWake  bool
 }
 
-type rememberCaptureOptions struct {
-	legacyDigests []string
-	claimInline   bool
-	archiveErr    error
-}
-
 func validateRememberContent(kind string, body json.RawMessage) (CaptureArchiveInput, bool) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(body, &fields) != nil || fields == nil {
@@ -129,10 +123,4 @@ func validateRememberContent(kind string, body json.RawMessage) (CaptureArchiveI
 		archive.Title = string(runes[:min(len(runes), 160)])
 	}
 	return archive, true
-}
-
-// ValidRememberContent checks the original message before gateway retention.
-func ValidRememberContent(kind string, body json.RawMessage) bool {
-	_, valid := validateRememberContent(kind, body)
-	return valid
 }

@@ -216,6 +216,9 @@ func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConf
 		if inspection.HasReceipt {
 			return errors.New("store has a stale owner receipt; run memlane dev recover")
 		}
+		if err := refuseLegacyRuntimeStore(ctx, cfg.StoreRoot); err != nil {
+			return err
+		}
 		cmd, err := launchDetached(cfg, "daemon", "--config", cfg.Path)
 		if err != nil {
 			return err

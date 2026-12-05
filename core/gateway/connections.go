@@ -54,7 +54,7 @@ type connectionPlan struct {
 }
 
 func (s *Server) planConnection(ctx context.Context, id string, revision int) (connectionPlan, error) {
-	a, err := s.cfg.Store.GetAgent(ctx, id)
+	a, err := s.store.GetAgent(ctx, id)
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return connectionPlan{}, err
 	}
@@ -107,7 +107,7 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 			return p, nil
 		}
 	}
-	storeRoot := filepath.Dir(s.cfg.Store.Path())
+	storeRoot := filepath.Dir(s.store.Path())
 	keyFile, legacyKey := hooks.BoundAgentKeyPath(storeRoot, kind, host.ProfileDir, a.KeyFile)
 	p.legacyKey = legacyKey
 	registered := a.ID != ""
@@ -237,7 +237,7 @@ func (s *Server) showPreparedConnection(row *connectionView) {
 func (s *Server) previewConnection(w http.ResponseWriter, r *http.Request) {
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	defaults, err := s.cfg.Store.GetRegistryDefaults(r.Context())
+	defaults, err := s.store.GetRegistryDefaults(r.Context())
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -322,7 +322,7 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 	ctx := r.Context()
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	defaults, err := s.cfg.Store.GetRegistryDefaults(ctx)
+	defaults, err := s.store.GetRegistryDefaults(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -405,7 +405,7 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 			reject("reviewed_preview_required")
 			return
 		}
-		storeRoot := filepath.Dir(s.cfg.Store.Path())
+		storeRoot := filepath.Dir(s.store.Path())
 		if err := hooks.ValidateAgentKeyProvision(storeRoot, plan.opts.KeyFile, plan.legacyKey); err != nil {
 			reject("agent_key_unavailable")
 			return
@@ -475,7 +475,7 @@ func (p connectionPlan) repairView() map[string]any {
 }
 
 func (s *Server) applyConnection(ctx context.Context, p connectionPlan, op *storedConnectionOperation) error {
-	storeRoot := filepath.Dir(s.cfg.Store.Path())
+	storeRoot := filepath.Dir(s.store.Path())
 	created, err := hooks.EnsureBoundAgentKey(storeRoot, p.opts.KeyFile, p.legacyKey)
 	if created {
 		op.Phase = "post_mutation"
@@ -514,7 +514,7 @@ func (s *Server) applyConnection(ctx context.Context, p connectionPlan, op *stor
 	if _, err := hooks.InstallHostSkill(hooks.SkillInstallOptions{HomeDir: p.opts.HomeDir}); err != nil {
 		log.Printf("install memlane-recall skill: %s", sanitizeError(err))
 	}
-	return s.cfg.Store.SaveConnectionAgent(ctx, p.agent, p.row.Registered, op.Revision)
+	return s.store.SaveConnectionAgent(ctx, p.agent, p.row.Registered, op.Revision)
 }
 
 func backupConnectionFiles(storeRoot string, previews []agents.EditPreview) (string, error) {

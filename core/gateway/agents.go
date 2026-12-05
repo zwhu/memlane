@@ -38,11 +38,9 @@ func publicAgent(a domain.Agent) agentView {
 func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 	var registered []domain.Agent
 	var err error
-	if s.cfg.Unified != nil {
-		registered, err = s.cfg.Unified.ListAgents(r.Context(), true)
-	} else {
-		registered, err = s.cfg.Store.ListAgents(r.Context(), true)
-	}
+
+	registered, err = s.store.ListAgents(r.Context(), true)
+
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -90,7 +88,7 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	if in.Reconcile {
-		existing, err := s.cfg.Store.GetAgent(r.Context(), in.ID)
+		existing, err := s.store.GetAgent(r.Context(), in.ID)
 		if errors.Is(err, domain.ErrNotFound) {
 			existing, err = s.findConnectionAgent(r.Context(), a)
 		}
@@ -115,7 +113,7 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 				}
 				existing.HostProfile = hostProfile
 			}
-			if err := s.cfg.Store.UpsertAgent(r.Context(), existing); err != nil {
+			if err := s.store.UpsertAgent(r.Context(), existing); err != nil {
 				writeDomainError(w, err)
 				return
 			}
@@ -129,7 +127,7 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.cfg.Store.ConnectAgent(r.Context(), a); err != nil {
+	if err := s.store.ConnectAgent(r.Context(), a); err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -137,7 +135,7 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) findConnectionAgent(ctx context.Context, target domain.Agent) (domain.Agent, error) {
-	registered, err := s.cfg.Store.ListAgents(ctx, false)
+	registered, err := s.store.ListAgents(ctx, false)
 	if err != nil {
 		return domain.Agent{}, err
 	}
@@ -164,36 +162,20 @@ func (s *Server) retireAgent(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	a, err := s.cfg.Store.GetAgent(ctx, r.PathValue("id"))
+	a, err := s.store.GetAgent(ctx, r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	if strings.TrimSpace(a.RetiredAt) == "" {
 		a.RetiredAt = domain.NowUTCNS()
-		if err := s.cfg.Store.UpsertAgent(ctx, a); err != nil {
+		if err := s.store.UpsertAgent(ctx, a); err != nil {
 			writeDomainError(w, err)
 			return
 		}
 	}
 	s.clearHookErrorForAgent(a.ID)
 	writeJSON(w, 200, publicAgent(a))
-}
-
-type conflictFinding struct {
-	Kind    string                `json:"host_kind"`
-	Surface string                `json:"surface"`
-	Name    string                `json:"entry_name"`
-	Path    string                `json:"config_path"`
-	Action  agents.ConflictAction `json:"action"`
-	Blocked bool                  `json:"blocked"`
-}
-
-func appendFindings(out []conflictFinding, source []agents.ConflictFinding) []conflictFinding {
-	for _, f := range source {
-		out = append(out, conflictFinding{f.HostKind, f.Surface, f.EntryName, f.ConfigPath, f.Action, f.Blocked})
-	}
-	return out
 }
 
 func (s *Server) hookBinaryPath(hostKind, profileDir string) string {
@@ -205,41 +187,6 @@ func (s *Server) hookBinaryPath(hostKind, profileDir string) string {
 	return strings.TrimSpace(s.cfg.HookBinaryPath)
 }
 
-func (s *Server) agentConflicts(w http.ResponseWriter, r *http.Request) {
-	in := struct {
-		Kind string `json:"kind"`
-	}{Kind: r.URL.Query().Get("kind")}
-	if r.Method == http.MethodPost && r.ContentLength != 0 && !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
-		return
-	}
-	opts := s.cfg.DiscoveryOptions
-	if in.Kind != "" {
-		opts.Kinds = agents.NormalizeKinds([]string{in.Kind})
-		if len(opts.Kinds) == 0 {
-			writeDomainError(w, domain.ErrInvalidArgument)
-			return
-		}
-	}
-	managed, thirdParty := []conflictFinding{}, []conflictFinding{}
-	total, blocked := 0, false
-	for _, host := range agents.DetectHosts(opts) {
-		policy := *s.cfg.ConflictPolicy
-		if path := s.hookBinaryPath(host.Kind, host.ProfileDir); path != "" {
-			policy.HookBinaryPath = path
-		}
-		report, err := agents.ScanHostConflicts(host, policy)
-		if err != nil {
-			writeError(w, 500, "conflict_scan_failed", "host configuration could not be scanned")
-			return
-		}
-		managed = appendFindings(managed, report.ManagedLegacy)
-		thirdParty = appendFindings(thirdParty, report.ThirdPartyConflicts)
-		total += report.UnrelatedCount
-		blocked = blocked || report.Blocked
-	}
-	writeJSON(w, 200, map[string]any{"managed_legacy": managed, "third_party_conflicts": thirdParty, "unrelated_count": total, "blocked": blocked})
-}
-
 type accessAgent struct {
 	ID            string             `json:"id"`
 	Name          string             `json:"name"`
@@ -248,7 +195,7 @@ type accessAgent struct {
 }
 
 func (s *Server) activeAgents(ctx context.Context) ([]accessAgent, error) {
-	registered, err := s.cfg.Store.ListAgents(ctx, false)
+	registered, err := s.store.ListAgents(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -697,13 +644,13 @@ func (s *Server) loadCaptureActivity(ctx context.Context) (map[string]captureAct
 		err := row.Scan(&r.key, &r.newSessions, &r.savedCount, &r.maxUpdated)
 		return r, err
 	}
-	inboxRows, err := readRows(ctx, s.cfg.Store.Reader(),
+	inboxRows, err := readRows(ctx, s.store.Reader(),
 		`SELECT agent_id, COUNT(DISTINCT session_id), COUNT(*), coalesce(max(coalesce(nullif(json_extract(meta_json,'$.capture_phase_at'),''),updated_at)),'')
 		 FROM messages WHERE agent_id<>'' AND capture_phase='saved' GROUP BY agent_id`, nil, scanRow)
 	if err != nil {
 		return nil, nil, err
 	}
-	receiptRows, err := readRows(ctx, s.cfg.Store.Reader(),
+	receiptRows, err := readRows(ctx, s.store.Reader(),
 		`SELECT user_id, COUNT(DISTINCT session_id), COUNT(*), coalesce(max(coalesce(nullif(json_extract(meta_json,'$.receipt_updated_at'),''),updated_at)),'')
 		 FROM messages WHERE capture_phase='saved' AND entry_id<>'' GROUP BY user_id`, nil, scanRow)
 	if err != nil {
@@ -743,7 +690,7 @@ func mergeCaptureStats(a domain.Agent, inboxByAgent, receiptByUser map[string]ca
 
 func (s *Server) projectLastSavedAt(ctx context.Context, a domain.Agent, p domain.Project) (float64, error) {
 	var inboxAt, receiptAt string
-	err := s.cfg.Store.Reader().QueryRowContext(ctx, `SELECT
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT
 		(SELECT coalesce(max(coalesce(nullif(json_extract(meta_json,'$.capture_phase_at'),''),updated_at)),'') FROM messages
 		 WHERE agent_id=? AND project_id=? AND capture_phase='saved'),
 		(SELECT coalesce(max(coalesce(nullif(json_extract(meta_json,'$.receipt_updated_at'),''),updated_at)),'') FROM messages
@@ -787,7 +734,7 @@ func (s *Server) resolveActiveHookErrorSlot(ctx context.Context, a domain.Agent,
 		s.clearHookErrorIfSame(a.ID, rec)
 		return nil, nil
 	}
-	p, err := s.cfg.Store.GetProject(ctx, rec.ProjectID)
+	p, err := s.store.GetProject(ctx, rec.ProjectID)
 	if errors.Is(err, domain.ErrNotFound) {
 		s.clearHookErrorIfSame(a.ID, rec)
 		return nil, nil
@@ -795,7 +742,7 @@ func (s *Server) resolveActiveHookErrorSlot(ctx context.Context, a domain.Agent,
 	if err != nil {
 		return rec, err
 	}
-	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, p.ID, a.ID)
+	acl, err := s.store.EvaluateProjectACL(ctx, p.ID, a.ID)
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
 		s.clearHookErrorIfSame(a.ID, rec)
@@ -828,7 +775,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) connectionRows(ctx context.Context, force bool) ([]connectionView, int, error) {
-	allAgents, err := s.cfg.Store.ListAgents(ctx, false)
+	allAgents, err := s.store.ListAgents(ctx, false)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -838,7 +785,7 @@ func (s *Server) connectionRows(ctx context.Context, force bool) ([]connectionVi
 			registered = append(registered, a)
 		}
 	}
-	defaults, err := s.cfg.Store.GetRegistryDefaults(ctx)
+	defaults, err := s.store.GetRegistryDefaults(ctx)
 	if err != nil {
 		return nil, 0, err
 	}

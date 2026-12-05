@@ -103,7 +103,7 @@ func TestResolveNativeRuntime(t *testing.T) {
 	require(t, err)
 	canonicalRoot := filepath.Join(canonicalBase, "native-store")
 	want := resolvedRuntime{Engine: "native", CanonicalStoreRoot: canonicalRoot, OwnerLockDir: canonicalRoot,
-		GatewayURL: url, NativeDBPath: filepath.Join(canonicalRoot, "memory.sqlite3"),
+		GatewayURL:       url,
 		GovernanceDBPath: filepath.Join(canonicalRoot, "memlane.sqlite3")}
 	if got != want {
 		t.Fatalf("resolved = %+v, want %+v", got, want)
@@ -215,8 +215,8 @@ func TestNativeGatewayStack(t *testing.T) {
 	t.Cleanup(func() { require(t, eng.Close()) })
 	ctx := t.Context()
 	stack.Gateway.SetManagedEngineGate(false)
-	var settled atomic.Bool
-	runNativeStartup(ctx, stack.Gateway, &settled, time.Second)
+	require(t, stack.Gateway.ApplyActiveGeneration(ctx))
+	stack.Gateway.SetManagedEngineGate(true)
 	t.Cleanup(func() {
 		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -359,7 +359,7 @@ func TestNativeDaemonLoopback(t *testing.T) {
 		case <-time.After(6 * time.Second):
 			t.Error("native daemon did not stop")
 		}
-		if _, err := os.Stat(resolved.NativeDBPath + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(resolved.CanonicalStoreRoot, "memory.sqlite3") + "-wal"); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("native daemon left behind a WAL: %v", err)
 		}
 	})
@@ -733,8 +733,8 @@ func TestNativeDaemonAgentBridgeRestartReconcilesHandoff(t *testing.T) {
 				CompletionToken: token, BridgeTokenFile: tokenFile, BridgeEndpoint: cfg.GatewayURL + "/v1",
 				Native: &native.Config{StorePath: resolved.CanonicalStoreRoot}})
 			require(t, err)
-			var settled atomic.Bool
-			runNativeStartup(ctx, stack.Gateway, &settled, time.Second)
+			require(t, stack.Gateway.ApplyActiveGeneration(ctx))
+			stack.Gateway.SetManagedEngineGate(true)
 			localHandler = stack.Gateway.Handler()
 			shutdown := sync.OnceFunc(func() {
 				require(t, stack.Gateway.Shutdown(context.Background()))
@@ -819,7 +819,7 @@ func TestNativeDaemonAgentBridgeRestartReconcilesHandoff(t *testing.T) {
 	}
 	readDigests := func(query string, args ...any) [2]string {
 		t.Helper()
-		db, err := sql.Open("sqlite", resolved.NativeDBPath)
+		db, err := sql.Open("sqlite", filepath.Join(resolved.CanonicalStoreRoot, "memory.sqlite3"))
 		require(t, err)
 		defer db.Close()
 		var digests [2]string

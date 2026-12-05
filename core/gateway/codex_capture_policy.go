@@ -6,10 +6,6 @@ import (
 	"strings"
 )
 
-func codexTemplatePrompt(question string) bool {
-	return strings.HasPrefix(question, codexTitleTemplate) || strings.HasPrefix(question, codexSummaryTemplate)
-}
-
 func codexAuxiliaryRule(question, answer string) string {
 	for _, spec := range []struct{ prefix, field, rule string }{
 		{codexTitleTemplate, "title", "codex_title"},

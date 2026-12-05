@@ -370,8 +370,8 @@ func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
 		t.Fatalf("expected recovery to ready, got %+v", mon)
 	}
 
-	srv.inbox.markExtractActive(proj.DatasetID)
-	defer srv.inbox.releaseExtract(proj.DatasetID)
+	srv.inbox.active.Store(true)
+	defer srv.inbox.active.Store(false)
 
 	// 4. Transient timeout while alive & actively extracting stays ready within grace window.
 	eng.mu.Lock()

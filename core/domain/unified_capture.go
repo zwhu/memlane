@@ -275,22 +275,3 @@ func upsertUnifiedBinding(ctx context.Context, tx *sql.Tx, key, project string, 
 func (s *Store) UpsertSessionBinding(ctx context.Context, key, project string, updated float64) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error { return upsertUnifiedBinding(ctx, tx, key, project, updated) })
 }
-
-type AuxiliaryCaptureReceipt struct {
-	CaptureKey, ProjectID, DatasetID, AgentID, UserID, SessionID, TurnID, MessageID    string
-	Kind, ArchiveState, ArchiveID, DeliveryPurpose, StopHash, AnswerHash, QuestionHash string
-	InboxID, Status                                                                    string
-}
-
-func (s *Store) GetAuxiliaryCaptureReceipt(ctx context.Context, key string) (r AuxiliaryCaptureReceipt, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT capture_key,project_id,dataset_id,agent_id,user_id,session_id,
-		coalesce(json_extract(meta_json,'$.auxiliary_turn_id'),''),coalesce(json_extract(meta_json,'$.message_id'),''),
-		auxiliary_kind,archive_state,CASE WHEN archive_state='available' THEN cast(row_id AS TEXT) ELSE '' END,delivery_purpose,
-		coalesce(json_extract(meta_json,'$.auxiliary_stop_hash'),''),coalesce(json_extract(meta_json,'$.auxiliary_answer_hash'),''),
-		coalesce(json_extract(meta_json,'$.auxiliary_question_hash'),''),coalesce(task_id,''),
-		CASE WHEN task_id IS NOT NULL THEN `+unifiedInboxStatus+` WHEN capture_phase='saved' THEN 'saved' ELSE 'pending' END
-		FROM messages WHERE capture_key=? AND auxiliary_kind<>''`, key).
-		Scan(&r.CaptureKey, &r.ProjectID, &r.DatasetID, &r.AgentID, &r.UserID, &r.SessionID, &r.TurnID, &r.MessageID,
-			&r.Kind, &r.ArchiveState, &r.ArchiveID, &r.DeliveryPurpose, &r.StopHash, &r.AnswerHash, &r.QuestionHash, &r.InboxID, &r.Status)
-	return r, rowError(err)
-}

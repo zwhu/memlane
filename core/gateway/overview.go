@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -50,118 +51,6 @@ func localZone(now time.Time) string {
 	}
 	name, _ := now.Zone()
 	return name
-}
-
-func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	q := r.URL.Query()
-	days := parseLimit(q.Get("days"), 365, 3650)
-	recent := parseLimit(q.Get("recent_limit"), 20, 50)
-	recall := parseLimit(q.Get("recall_limit"), 20, 50)
-	now := time.Now()
-	out := overviewSnapshot{Generation: catalogGeneration, LocalTZName: localZone(now), Searches: s.searches.recent(parseLimit(q.Get("search_limit"), 20, 50))}
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
-		refs, err := datasetRefs(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if err := out.loadProjects(ctx, tx); err != nil {
-			return err
-		}
-		out.Common, err = commonSummary(ctx, tx)
-		if err != nil {
-			return err
-		}
-		for _, p := range out.Projects {
-			out.TotalKnowledge += p.KnowledgeCount
-			out.TotalRaw += p.RawDocCount + p.SessionCount
-		}
-		if out.Common != nil {
-			out.TotalKnowledge += out.Common.KnowledgeCount
-			out.TotalRaw += out.Common.RawDocCount
-		}
-		out.DayBuckets, err = readRows(ctx, tx, `SELECT effective_date,count(*) FROM catalog_docs d WHERE d.is_knowledge=1
-			AND d.effective_date<>'' AND d.effective_date BETWEEN ? AND ? AND d.dataset_id IN (
-				SELECT dataset_id FROM registered_projects WHERE dataset_id<>'' UNION SELECT dataset_id FROM common_config WHERE dataset_id<>'')
-			GROUP BY effective_date ORDER BY effective_date`,
-			[]any{now.AddDate(0, 0, 1-days).Format(time.DateOnly), now.Format(time.DateOnly)}, func(row rowScanner) (dayBucket, error) {
-				var bucket dayBucket
-				err := row.Scan(&bucket.Day, &bucket.Count)
-				return bucket, err
-			})
-		if err != nil {
-			return err
-		}
-		var firstDay string
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(d.effective_date),'') FROM catalog_docs d
-			WHERE d.is_knowledge=1 AND d.effective_date<>'' AND d.effective_date=date(d.effective_date,'+0 days')
-			AND d.dataset_id IN (SELECT dataset_id FROM registered_projects WHERE dataset_id<>''
-				UNION SELECT dataset_id FROM common_config WHERE dataset_id<>'')`).Scan(&firstDay); err != nil {
-			return err
-		}
-		if first, err := time.Parse(time.DateOnly, firstDay); err == nil {
-			today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-			out.FirstUseDays = max(1, int(today.Sub(first)/(24*time.Hour))+1)
-		}
-		out.RecentItems, err = recentKnowledge(ctx, tx, refs, recent)
-		if err != nil {
-			return err
-		}
-		if err := out.loadRecall(ctx, tx, recall); err != nil {
-			return err
-		}
-		out.Inbox, err = s.inbox.summary(ctx, tx, "")
-		return err
-	})
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, 200, out)
-}
-
-func (out *overviewSnapshot) loadProjects(ctx context.Context, tx *sql.Tx) error {
-	var err error
-	out.Projects, err = readRows(ctx, tx, `SELECT p.id,p.name,p.dataset_id,p.dataset_name,p.auto_capture,p.auto_capture_version,
-		p.auto_capture_updated_at,p.auto_capture_reason,p.auto_capture_actor,
-		(SELECT count(*) FROM capture_work_messages i WHERE i.project_id=p.id AND i.status='pending') +
-		(SELECT count(*) FROM capture_work_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase IN ('queued','debouncing')),
-		(SELECT count(*) FROM capture_work_messages i WHERE i.project_id=p.id AND i.status='processing') +
-		(SELECT count(*) FROM capture_work_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND f.extract_result_unknown=0),
-		(SELECT count(*) FROM capture_work_messages i WHERE i.project_id=p.id AND i.status='failed' AND i.extract_result_unknown=0) +
-		(SELECT count(*) FROM capture_work_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase='failed'),
-		COALESCE((SELECT last_error FROM (
-			SELECT last_error,updated_at,id FROM capture_work_messages WHERE project_id=p.id AND status='failed' AND extract_result_unknown=0
-			UNION ALL
-			SELECT extract_error,extract_work_phase_at,id FROM capture_work_messages WHERE project_id=p.id AND extract_target IN ('session','session_end') AND extract_work_phase='failed'
-		) ORDER BY updated_at DESC,id LIMIT 1),''),
-		COALESCE((SELECT last_error_at FROM (
-			SELECT last_error_at,updated_at,id FROM capture_work_messages WHERE project_id=p.id AND status='failed' AND extract_result_unknown=0
-			UNION ALL
-			SELECT extract_error_at,extract_work_phase_at,id FROM capture_work_messages WHERE project_id=p.id AND extract_target IN ('session','session_end') AND extract_work_phase='failed'
-		) ORDER BY updated_at DESC,id LIMIT 1),''),
-		(SELECT count(*) FROM conversation f WHERE f.record_kind='filter' AND f.project_id=p.id) FROM registered_projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (projectSummary, error) {
-		var p projectSummary
-		var datasetName string
-		err := row.Scan(&p.ProjectID, &p.Name, &p.DatasetID, &datasetName, &p.AutoCapture, &p.AutoCaptureVersion,
-			&p.AutoCaptureUpdatedAt, &p.AutoCaptureReason, &p.AutoCaptureActor, &p.InboxPending, &p.InboxProcessing, &p.InboxFailed, &p.LastError, &p.LastErrorAt, &p.FilteredCount)
-		p.Protected = domain.IsProtectedProject(p.Name, datasetName) || domain.IsProtectedProject(p.ProjectID, p.DatasetID)
-		if p.LastError != "" {
-			p.LastError = sanitizeError(errors.New(p.LastError))
-		}
-		return p, err
-	})
-	if err != nil {
-		return err
-	}
-	for i := range out.Projects {
-		p := &out.Projects[i]
-		if err := catalogCounts(ctx, tx, p.DatasetID, p); err != nil {
-			return err
-		}
-
-	}
-	return nil
 }
 
 func recentKnowledge(ctx context.Context, db sqlRead, refs []datasetRef, limit int) ([]catalogItem, error) {
@@ -344,19 +233,10 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 	return nil
 }
 
-func (s *Server) overviewDay(w http.ResponseWriter, r *http.Request) {
-	day := r.URL.Query().Get("day")
-	if _, err := time.Parse(time.DateOnly, day); err != nil {
-		writeError(w, 400, "invalid_day_parameter", "day must use YYYY-MM-DD")
-		return
-	}
-	s.knowledgePage(w, r, "knowledge", day)
-}
-
 func (s *Server) recallEvents(w http.ResponseWriter, r *http.Request) {
 	var out overviewSnapshot
 	ctx := r.Context()
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
+	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		return out.loadRecall(ctx, tx, parseLimit(r.URL.Query().Get("limit"), 20, 100))
 	})
 	if err != nil {
@@ -381,7 +261,7 @@ func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
 	}
 	var since string
 	var items []count
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
+	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),'') FROM ops_records WHERE kind='recall_event'`).Scan(&since); err != nil {
 			return err
 		}
@@ -415,4 +295,106 @@ func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
 		count
 		StartedAt string `json:"started_at"`
 	}{result, since})
+}
+
+func (s *Server) projectViews(ctx context.Context) ([]projectView, error) {
+	projects, err := s.store.ListProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	views := make([]projectView, 0, len(projects))
+	for _, project := range projects {
+		view, err := s.projectView(ctx, project)
+		if err != nil {
+			return nil, err
+		}
+		views = append(views, view)
+	}
+	return views, nil
+}
+
+func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	views, err := s.projectViews(ctx)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	out := overviewSnapshot{Generation: catalogGeneration, LocalTZName: localZone(time.Now()), Projects: make([]projectSummary, 0, len(views)),
+		DayBuckets: []dayBucket{}, RecentItems: []catalogItem{}, RecallEvents: []overviewRecall{}, RecallStats: []overviewRecallStat{},
+		Searches: s.searches.recent(20)}
+	for _, view := range views {
+		out.Projects = append(out.Projects, view.projectSummary)
+		out.TotalKnowledge += view.KnowledgeCount
+		out.TotalRaw += view.RawDocCount + view.SessionCount
+	}
+	if common, err := s.store.GetCommonConfig(ctx); err == nil {
+		out.Common = &projectSummary{ProjectID: common.ID, Name: common.Name, DatasetID: common.DatasetID}
+		if err := catalogCounts(ctx, s.store.Reader(), common.DatasetID, out.Common); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		out.TotalKnowledge += out.Common.KnowledgeCount
+		out.TotalRaw += out.Common.RawDocCount
+	} else if !errors.Is(err, domain.ErrNotFound) {
+		writeDomainError(w, err)
+		return
+	}
+	now := time.Now()
+	days := parseLimit(r.URL.Query().Get("days"), 365, 3650)
+	heatmap, err := s.store.MemoryHeatmap(ctx, now.AddDate(0, 0, 1-days).Format(time.DateOnly), now.AddDate(0, 0, 1).Format(time.DateOnly))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	for day, count := range heatmap {
+		out.DayBuckets = append(out.DayBuckets, dayBucket{Day: day, Count: count})
+	}
+	var firstDay string
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT coalesce(min(m.effective_date),'') FROM memories m
+  WHERE m.kind IN ('memory','direct','common') AND m.lifecycle_state IN ('active','stale')
+  AND m.effective_date=date(m.effective_date,'+0 days') AND EXISTS (
+   SELECT 1 FROM projects p WHERE p.dataset_id=m.dataset_id AND p.status='active' AND p.kind IN ('project','common')
+  )`).Scan(&firstDay); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if first, err := time.Parse(time.DateOnly, firstDay); err == nil {
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		out.FirstUseDays = max(1, int(today.Sub(first)/(24*time.Hour))+1)
+	}
+	sort.Slice(out.DayBuckets, func(i, j int) bool { return out.DayBuckets[i].Day < out.DayBuckets[j].Day })
+	recent, err := s.store.ListMemoryPage(ctx, "recent", "", nil, parseLimit(r.URL.Query().Get("recent_limit"), 20, 50))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	projects := make(map[string]string, len(views))
+	for _, view := range views {
+		projects[view.DatasetID] = view.ProjectID
+	}
+	if out.Common != nil {
+		projects[out.Common.DatasetID] = out.Common.ProjectID
+	}
+	for _, row := range recent {
+		if project := projects[row.DatasetID]; project != "" {
+			out.RecentItems = append(out.RecentItems, catalogItemFromMemory(project, row))
+		}
+	}
+	err = snapshotDB(ctx, s.store.Reader(), func(tx *sql.Tx) error {
+		if err := backfillCatalogItemAgents(ctx, tx, out.RecentItems); err != nil {
+			return err
+		}
+		return out.loadRecall(ctx, tx, parseLimit(r.URL.Query().Get("recall_limit"), 20, 50))
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	out.Inbox, err = s.inbox.Summary(ctx, "")
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
 }

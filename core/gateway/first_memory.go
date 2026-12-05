@@ -27,7 +27,7 @@ func (s *Server) firstMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var progress firstMemoryProgress
-	err = snapshot(r.Context(), s.cfg.Store, func(tx *sql.Tx) error {
+	err = snapshot(r.Context(), s.store, func(tx *sql.Tx) error {
 		return progress.read(r.Context(), tx, since)
 	})
 	if err != nil {
@@ -91,19 +91,7 @@ func (p *firstMemoryProgress) read(ctx context.Context, tx *sql.Tx, since time.T
 	}
 
 	if p.State == "finished" {
-		var published string
-		err = tx.QueryRowContext(ctx, `SELECT coalesce((SELECT status FROM ops_records
-			WHERE kind='app_config' AND ref_id='catalog_publish' AND scope_id=? ORDER BY updated_at DESC LIMIT 1),'succeeded')`,
-			domain.CatalogIdentityKey(p.DatasetID)).Scan(&published)
-		switch published {
-		case "failed":
-			p.State = "publish_failed"
-		case "pending":
-			p.State = "publishing"
-		default:
-			p.State = "no_memory"
-		}
-		return err
+		p.State = "no_memory"
 	}
 	return nil
 }

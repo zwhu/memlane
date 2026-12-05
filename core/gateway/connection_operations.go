@@ -51,7 +51,7 @@ func (s *Server) connectionOperations() ([]storedConnectionOperation, error) {
 }
 
 func (s *Server) connectionOperationsPath() string {
-	return filepath.Join(filepath.Dir(s.cfg.Store.Path()), "connection-ops.json")
+	return filepath.Join(filepath.Dir(s.store.Path()), "connection-ops.json")
 }
 
 func (s *Server) saveConnectionOperation(op storedConnectionOperation) error {
@@ -141,7 +141,7 @@ func (s *Server) reconcileConnectionOperation(w http.ResponseWriter, r *http.Req
 		writeConnectionConflict(w, "operation_id_conflict", "pre_mutation")
 		return
 	}
-	defaults, err := s.cfg.Store.GetRegistryDefaults(r.Context())
+	defaults, err := s.store.GetRegistryDefaults(r.Context())
 	if err != nil {
 		writeDomainError(w, err)
 		return

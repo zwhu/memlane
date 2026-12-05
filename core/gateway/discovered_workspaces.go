@@ -99,21 +99,21 @@ func (s *Server) observeUnassociatedWorkspace(ctx context.Context, scope hookSco
 	}
 	// If resolving up to the git root lands on an already-managed project, do not record it.
 	// Fail closed on any unexpected DB error rather than recording a potentially managed path.
-	if _, err := s.cfg.Store.MatchProjectByPath(ctx, workspace); err == nil {
+	if _, err := s.store.MatchProjectByPath(ctx, workspace); err == nil {
 		return
 	} else if !errors.Is(err, domain.ErrNotFound) {
 		log.Printf("gateway check discovered workspace: %s", sanitizeError(err))
 		return
 	}
 	if resolved, err := filepath.EvalSymlinks(workspace); err == nil && resolved != workspace {
-		if _, err := s.cfg.Store.MatchProjectByPath(ctx, resolved); err == nil {
+		if _, err := s.store.MatchProjectByPath(ctx, resolved); err == nil {
 			return
 		} else if !errors.Is(err, domain.ErrNotFound) {
 			log.Printf("gateway check resolved discovered workspace: %s", sanitizeError(err))
 			return
 		}
 	}
-	err := s.cfg.Store.RecordDiscoveredWorkspace(ctx, domain.DiscoveredWorkspaceInput{
+	err := s.store.RecordDiscoveredWorkspace(ctx, domain.DiscoveredWorkspaceInput{
 		WorkspacePath: workspace,
 		Name:          filepath.Base(workspace),
 		AgentID:       agent.ID,
@@ -130,7 +130,7 @@ func (s *Server) markProjectWorkspacesLinked(ctx context.Context, projectID stri
 	if len(aliases) == 0 {
 		return
 	}
-	if err := s.cfg.Store.MarkDiscoveredWorkspacesLinked(ctx, projectID, aliases); err != nil {
+	if err := s.store.MarkDiscoveredWorkspacesLinked(ctx, projectID, aliases); err != nil {
 		log.Printf("gateway mark discovered workspaces linked: %s", sanitizeError(err))
 	}
 }
@@ -292,12 +292,12 @@ func (s *Server) scanHostWorkspaceHistory(ctx context.Context, extraProfiles map
 
 func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	rows, err := s.cfg.Store.ListPendingDiscoveredWorkspaces(ctx, 50)
+	rows, err := s.store.ListPendingDiscoveredWorkspaces(ctx, 50)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	projects, err := s.cfg.Store.ListProjects(ctx)
+	projects, err := s.store.ListProjects(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -308,7 +308,7 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 			managedAliases.add(alias)
 		}
 	}
-	registeredAgents, err := s.cfg.Store.ListAgents(ctx, true)
+	registeredAgents, err := s.store.ListAgents(ctx, true)
 	if err != nil {
 		writeDomainError(w, err)
 		return

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
+
 	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/hooks"
@@ -503,183 +503,6 @@ func hookTraceObservation(req captureRequest, host string) *hooks.TraceObservati
 	return o
 }
 
-func traceVersionedDigest(input inboxPayload, fields map[string]any, o *hooks.TraceObservation) string {
-	input.Content, _ = json.Marshal(fields)
-	observation := *o
-	observation.PrimaryResult = nil
-	encoded, _ := json.Marshal(struct {
-		Payload     inboxPayload
-		Observation *hooks.TraceObservation
-	}{input, &observation})
-	return "trace-v1:" + digest(encoded)
-}
-
-// previousTraceExitDigest reconstructs the old projection only when the exit
-// observation is fully accounted for by the result body retained on the wire.
-func previousTraceExitDigest(input inboxPayload, fields map[string]any, host string, o *hooks.TraceObservation) string {
-	if !hooks.IsShellTraceTool(traceTool(fields)) || o.ExitCode == nil || o.ConflictingExit || o.UnparseableExit || o.Ambiguous {
-		return ""
-	}
-	var aliases []string
-	for _, resultKey := range []string{"method_return_value", "result"} {
-		result, _ := fields[resultKey].(map[string]any)
-		for _, exitKey := range []string{"exit_code", "exitCode"} {
-			number, ok := result[exitKey].(json.Number)
-			evidenceKey := "result." + exitKey
-			evidence, observed := o.ExitEvidence[evidenceKey]
-			if !ok || !observed || !hooks.TraceNumberPreserved(number, evidence) ||
-				!hooks.TraceNumberPreserved(number, *o.ExitCode) {
-				continue
-			}
-			if _, err := number.Int64(); err != nil {
-				aliases = append(aliases, evidenceKey)
-			}
-		}
-	}
-	old, missed := o.BeforeIntegralExitAliases(aliases)
-	if !missed {
-		return ""
-	}
-	params := fields["method_params"]
-	if fields["status"] != hooks.TraceStatus(host, traceTool(fields), params, *o, "success") {
-		return ""
-	}
-	previous := maps.Clone(fields)
-	previous["status"] = hooks.TraceStatus(host, traceTool(fields), params, old, "success")
-	return traceVersionedDigest(input, previous, &old)
-}
-
-func traceRequestIdentity(req captureRequest, fields map[string]any, host, legacyHash string) (string, []string, string, func(string) string) {
-	host = traceAdmissionHost(host)
-	o := hookTraceObservation(req, host)
-	input := req.inboxPayload
-	oldFields, oldMetadata, lossless := losslessFloatTracePayload(input, fields)
-	if o == nil {
-		var previous []string
-		if lossless {
-			input.SourceMeta.ExternalMetadata = oldMetadata
-			if fallback := unversionedTraceDigest(input, oldFields); fallback != legacyHash {
-				previous = append(previous, fallback)
-			}
-		}
-		return legacyHash, previous, "", nil
-	}
-	canonical := maps.Clone(fields)
-	stableTime := o.GeneratedTime && o.CallID != "" && req.MessageID == "tool:"+o.CallID
-	if stableTime {
-		delete(canonical, "time")
-	}
-	current := traceVersionedDigest(input, canonical, o)
-	var previous []string
-	if candidate := previousTraceExitDigest(input, canonical, host, o); candidate != "" && candidate != current {
-		previous = append(previous, candidate)
-	}
-	primary := previousPrimaryTraceDigest(input, canonical, host, o)
-	if !lossless {
-		return current, previous, primary, nil
-	}
-	input.SourceMeta.ExternalMetadata = oldMetadata
-	return current, previous, primary, func(firstTime string) string {
-		legacy := maps.Clone(oldFields)
-		legacy["origin_function"] = strings.TrimSpace(traceTool(legacy))
-		legacy["status"] = "success"
-		if o.LegacyFailed {
-			legacy["status"] = "error"
-		}
-		delete(legacy, "error_message")
-		if o.LegacyErrorMessage != "" {
-			legacy["error_message"] = o.LegacyErrorMessage
-		}
-		if stableTime {
-			if _, err := time.Parse(time.RFC3339Nano, firstTime); err != nil {
-				return ""
-			}
-			legacy["time"] = firstTime
-		}
-		return unversionedTraceDigest(input, legacy)
-	}
-}
-
-func previousPrimaryTraceDigest(input inboxPayload, fields map[string]any, host string, o *hooks.TraceObservation) string {
-	name := traceTool(fields)
-	primary := o.PrimaryResult
-	if host != hooks.HostAntigravity || !hooks.IsShellTraceTool(name) || primary == nil ||
-		primary.ExitCode != nil || len(primary.ExitEvidence) != 0 || primary.Failed ||
-		(o.ExitCode == nil && !o.Failed) {
-		return ""
-	}
-	body := hooks.ObserveTrace(host, "", name, nil, fields["method_return_value"])
-	if len(body.ExitEvidence) != 0 || body.Failed {
-		return ""
-	}
-	params := fields["method_params"]
-	if fields["status"] != hooks.TraceStatus(host, name, params, *o, "success") {
-		return ""
-	}
-	oldFields := maps.Clone(fields)
-	oldFields["status"] = hooks.TraceStatus(host, name, params, *primary, "success")
-	delete(oldFields, "error_message")
-	return traceVersionedDigest(input, oldFields, primary)
-}
-
-func losslessFloatTracePayload(input inboxPayload, fields map[string]any) (map[string]any, map[string]any, bool) {
-	raw, _ := json.Marshal(fields)
-	var oldFields map[string]any
-	if json.Unmarshal(raw, &oldFields) != nil || !legacyTraceNumbersMatch(fields, oldFields) {
-		return nil, nil, false
-	}
-	exactMetadata := input.SourceMeta.ExternalMetadata
-	raw, _ = json.Marshal(exactMetadata)
-	var oldMetadata map[string]any
-	if json.Unmarshal(raw, &oldMetadata) != nil || !legacyTraceNumbersMatch(exactMetadata, oldMetadata) {
-		return nil, nil, false
-	}
-	return oldFields, oldMetadata, true
-}
-
-func unversionedTraceDigest(input inboxPayload, fields map[string]any) string {
-	input.Content, _ = json.Marshal(fields)
-	data, _ := json.Marshal(input)
-	return digest(data)
-}
-
-// tracePrivacySupplements collects text exposed by normalization and decoding.
-func tracePrivacySupplements(normalized map[string]any, observation *hooks.TraceObservation, command traceCommandInfo) []any {
-	budget, _ := traceOutputBudget(normalized, command)
-	errorMessage, _ := traceErrorText(normalized, budget == 8192)
-	contents := []any{normalized["call_id"], errorMessage}
-	if observation != nil {
-		contents = append(contents, observation.CallID, observation.ErrorMessage)
-	}
-	for _, field := range traceReturnKeys {
-		contents = appendTracePrivacyContainers(contents, normalized[field])
-	}
-	return appendTracePrivacyContainers(contents, errorMessage)
-}
-
-func appendTracePrivacyContainers(out []any, value any) []any {
-	switch v := value.(type) {
-	case string:
-		if decoded := decodeTraceContainer(v); decoded != nil {
-			out = append(out, decoded)
-		}
-	case []any:
-		for _, child := range v {
-			out = appendTracePrivacyContainers(out, child)
-		}
-	case map[string]any:
-		for _, child := range v {
-			out = appendTracePrivacyContainers(out, child)
-		}
-	}
-	return out
-}
-
-func normalizeTrace(req captureRequest, fields map[string]any, host string) traceCommandInfo {
-	command, _ := normalizeTraceAdmission(req, fields, host)
-	return command
-}
-
 func normalizeTraceAdmission(req captureRequest, fields map[string]any, host string) (traceCommandInfo, bool) {
 	command := resolveTraceCommand(fields)
 	name := traceTool(fields)
@@ -750,4 +573,35 @@ func legacyTraceNumbersMatch(exact, legacy any) bool {
 		}
 	}
 	return true
+}
+
+func tracePrivacySupplements(normalized map[string]any, observation *hooks.TraceObservation, command traceCommandInfo) []any {
+	budget, _ := traceOutputBudget(normalized, command)
+	errorMessage, _ := traceErrorText(normalized, budget == 8192)
+	contents := []any{normalized["call_id"], errorMessage}
+	if observation != nil {
+		contents = append(contents, observation.CallID, observation.ErrorMessage)
+	}
+	for _, field := range traceReturnKeys {
+		contents = appendTracePrivacyContainers(contents, normalized[field])
+	}
+	return appendTracePrivacyContainers(contents, errorMessage)
+}
+
+func appendTracePrivacyContainers(out []any, value any) []any {
+	switch v := value.(type) {
+	case string:
+		if decoded := decodeTraceContainer(v); decoded != nil {
+			out = append(out, decoded)
+		}
+	case []any:
+		for _, child := range v {
+			out = appendTracePrivacyContainers(out, child)
+		}
+	case map[string]any:
+		for _, child := range v {
+			out = appendTracePrivacyContainers(out, child)
+		}
+	}
+	return out
 }

@@ -263,7 +263,7 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		}
 		return nil
 	})}
-	stack, err := MountGatewayStack(StackConfig{Unified: store, Native: &native.Config{StorePath: root, Completer: completer},
+	stack, err := MountGatewayStack(StackConfig{Store: store, Native: &native.Config{StorePath: root, Completer: completer},
 		ManagementToken: management, AgentTokens: map[string]string{"agent": agent}})
 	check(err)
 	srv := stack.Gateway

@@ -460,6 +460,9 @@ func (e *Engine) extractToolGraph(ctx context.Context, req engine.ExtractRequest
 	if err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error { return e.requireToolGraphDataset(ctx, tx, ds) }); err != nil {
 		return out, err
 	}
+	if err := authorizeExtractWork(ctx, req); err != nil {
+		return out, err
+	}
 	if req.OnDispatched != nil {
 		if err := req.OnDispatched(); err != nil {
 			return out, err
@@ -475,6 +478,9 @@ func (e *Engine) extractToolGraph(ctx context.Context, req engine.ExtractRequest
 		return out, err
 	}
 	defer unlock()
+	if err := authorizeExtractWork(ctx, req); err != nil {
+		return out, err
+	}
 	reviews, covered, err := e.planToolGraphExtraction(ctx, req)
 	if err != nil {
 		return out, err
@@ -487,6 +493,9 @@ func (e *Engine) extractToolGraph(ctx context.Context, req engine.ExtractRequest
 
 	out = engine.ExtractResult{ModelDigest: model.ModelDigest, TouchedDocIDs: []string{}}
 	for _, review := range reviews {
+		if err := authorizeExtractWork(ctx, req); err != nil {
+			return out, err
+		}
 		if err := e.extractToolGraphSession(ctx, req.Scope, req.AttemptID, review, model, &out); err != nil {
 			return out, err
 		}

@@ -98,10 +98,6 @@ func recordUnifiedGenerationOperation(ctx context.Context, tx *sql.Tx, id string
 		VALUES('generation-receipt:'||?,'model_receipt','generation',?,'active',json_object('payload',json(?)),?,?)`, id, id, string(raw), stamp, stamp))
 }
 
-func RecordGenerationOperation(ctx context.Context, tx *sql.Tx, id string, result any) error {
-	return recordUnifiedGenerationOperation(ctx, tx, id, result)
-}
-
 func ensureUnifiedGenerationConfig(ctx context.Context, tx *sql.Tx, stamp string) error {
 	return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at)
 		VALUES('config:generation','app_config','global','generation_state','active','{"schema_version":1,"revision":0}',?,?)

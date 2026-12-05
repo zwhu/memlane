@@ -77,6 +77,7 @@ func (e *Engine) v30ReadSession(ctx context.Context, req engine.ExtractRequest) 
  coalesce(json_extract(meta_json,'$.context_date'),''),event_at
  FROM messages WHERE dataset_id=? AND (? OR session_id IN (SELECT value FROM json_each(?))) AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?) AND archive_state='available'
  AND capture_phase='saved' AND entry_id<>'' AND kind IN ('capture_qa','capture_trace')
+ AND (kind<>'capture_trace' OR delivery_purpose<>'archive_only')
 AND (?='' OR (agent_id=? AND user_id=? AND extract_result_unknown=0
 AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0
 AND (entry_id IN (SELECT value FROM json_each(?)) OR extract_phase IN ('succeeded','reviewed_empty'))))

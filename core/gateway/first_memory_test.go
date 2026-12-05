@@ -107,22 +107,14 @@ func TestFirstMemoryReadsMixedDatasetUUIDs(t *testing.T) {
 			start := time.Now().UTC().Add(-time.Minute)
 			endpoint := "/api/overview/first-memory?since=" + url.QueryEscape(start.Format(time.RFC3339Nano))
 			must(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: registered}))
-			_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation(record_kind,id,project_id,dataset_id,session_id,agent_id,user_id,kind,
-				status,capture_phase,receipt_status,entry_id,archive_state,event_at,created_at,extract_work_phase,message_id,payload_json)
-				VALUES ('message','m','p',?1,'session','agent','user','capture_qa','succeeded','saved','saved','entry','available',
-				?2,?2,'succeeded','qa','{"content":{"question":"A question","answer":"The answer"}}')`, archived, domain.FormatUTCMicro(start.Add(time.Second)))
+			_, err := store.Writer().ExecContext(ctx, `INSERT INTO messages(task_id,project_id,dataset_id,session_id,agent_id,user_id,kind,
+     capture_phase,entry_id,archive_state,event_at,updated_at,extract_phase,delivery_purpose,meta_json,payload_json)
+     VALUES ('m','p',?1,'session','agent','user','capture_qa','saved','entry','available',?2,?2,'succeeded','qa',
+     '{"message_id":"qa"}','{"content":{"question":"A question","answer":"The answer"}}')`, archived, domain.FormatUTCMicro(start.Add(time.Second)))
 			must(t, err)
-			must(t, store.MarkCatalogPublishFailed(ctx, registered, "p", "test publish failure"))
-			phase := decodeResponse[firstMemoryProgress](t, manage(t, s, "GET", endpoint, "", 200))
-			if phase.State != "publish_failed" {
-				t.Fatalf("failed publication = %+v", phase)
-			}
-			at := start.Add(time.Second * 2)
-			doc := domain.CatalogDoc{DocID: "lesson", Kind: "knowledge", IsKnowledge: true,
-				SessionID: "session", CreatedAtNS: domain.FormatUTCNS(at), SortTSDescKey: -at.UnixNano()}
-			_, err = store.PublishDatasetCatalog(ctx, domain.CatalogPublishInput{DatasetID: projected, Exists: true,
-				Docs: []domain.CatalogPublishDoc{{CatalogDoc: doc}}})
-			must(t, err)
+			at := start.Add(2 * time.Second)
+			doc := domain.CatalogDoc{DatasetID: projected, DocID: "lesson", Kind: "knowledge", IsKnowledge: true, SessionID: "session", CreatedAtNS: domain.FormatUTCNS(at), SortTSDescKey: -at.UnixNano()}
+			must(t, store.UpsertCatalogDoc(ctx, doc))
 			fake.documents[doc.DocID] = engine.Item{DatasetID: projected, ID: doc.DocID, Content: "The lesson"}
 			ready := decodeResponse[firstMemoryProgress](t, manage(t, s, "GET", endpoint, "", 200))
 			if ready.State != "ready" || ready.ProjectID != "p" || ready.DatasetID != projected || ready.DocID != doc.DocID {

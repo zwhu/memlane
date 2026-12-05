@@ -34,8 +34,8 @@ func configureScopes(t *testing.T, store *domain.Store) {
 	allow(t, store, "project", "write", domain.AccessMaintain)
 	allow(t, store, "project", "read", domain.AccessRead)
 	// Keep exercising the denial paths with a stale grant on the protected project.
-	_, err := store.DB().ExecContext(t.Context(), `INSERT OR REPLACE INTO registry(record_kind,target_kind,target_id,agent_id,access)
-		VALUES('acl','project','protected','active','maintain')`)
+	_, err := store.DB().ExecContext(t.Context(), `INSERT OR REPLACE INTO acl_overrides(target_kind,target_id,agent_id,access,created_at,updated_at)
+		VALUES('project','protected','active','maintain','','')`)
 	requireOK(t, err)
 	requireOK(t, store.UpsertCommonConfig(t.Context(), domain.CommonConfig{ID: "common", Name: "Common", DatasetID: "common-dataset"}))
 }
@@ -251,8 +251,8 @@ func TestRecallAuthorizationFilteringAndTelemetry(t *testing.T) {
 	}
 	emptyID := observations[len(observations)-1].EventID
 	var storedID string
-	requireOK(t, store.DB().QueryRow(`SELECT e.event_id FROM recall_events e WHERE e.agent_id='active' AND e.channel='explicit'
-		AND NOT EXISTS (SELECT 1 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)`).Scan(&storedID))
+	requireOK(t, store.DB().QueryRow(`SELECT ref_id FROM ops_records WHERE kind='recall_event' AND subject_id='active'
+ AND json_extract(payload_json,'$.channel')='explicit' AND json_extract(payload_json,'$.query_hit_count')=0`).Scan(&storedID))
 	if emptyID == "" || storedID != emptyID {
 		t.Fatalf("expected empty MCP query observation %q, stored %q", emptyID, storedID)
 	}
@@ -262,8 +262,8 @@ func TestRecallAuthorizationFilteringAndTelemetry(t *testing.T) {
 		t.Fatalf("query stats after MCP empty query: %+v", stats)
 	}
 
-	_, err = store.DB().Exec(`CREATE TEMP TRIGGER fail_recall_stats BEFORE INSERT ON operations
-		WHEN NEW.kind='recall_stats' BEGIN SELECT RAISE(ABORT,'test recall stats failure'); END;`)
+	_, err = store.DB().Exec(`CREATE TEMP TRIGGER fail_recall_stats BEFORE INSERT ON ops_records
+		WHEN NEW.kind='recall_stat' BEGIN SELECT RAISE(ABORT,'test recall stats failure'); END;`)
 	requireOK(t, err)
 	eng.search = func(context.Context, engine.SearchRequest) (engine.SearchResult, error) {
 		return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: "read-dataset", DocumentID: "read-doc"}}}, nil
@@ -1185,7 +1185,7 @@ func TestRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 			t.Fatalf("recall observations = %+v", observations)
 		}
 		var count int
-		requireOK(t, store.DB().QueryRow("SELECT COUNT(*) FROM recall_events").Scan(&count))
+		requireOK(t, store.DB().QueryRow("SELECT COUNT(*) FROM ops_records WHERE kind='recall_event'").Scan(&count))
 		if count != i+1 {
 			t.Fatalf("after %s, got %d events, want %d", tc.args, count, i+1)
 		}
@@ -1204,7 +1204,7 @@ func TestRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 			t.Fatalf("after %s, stats = %+v", tc.args, stats)
 		}
 		var payloadHash string
-		requireOK(t, store.DB().QueryRow("SELECT payload_hash FROM recall_events WHERE event_id=?", observations[i].EventID).Scan(&payloadHash))
+		requireOK(t, store.DB().QueryRow("SELECT json_extract(payload_json,'$.request_hash') FROM ops_records WHERE kind='recall_event' AND ref_id=?", observations[i].EventID).Scan(&payloadHash))
 		hashes = append(hashes, payloadHash)
 	}
 	legacy := hash([]byte(`["explicit", [["write-dataset", "both"], ["write-dataset", "main"]]]`))
@@ -1236,7 +1236,7 @@ func TestRecallRejectsInvalidExpandedQueriesBeforeACL(t *testing.T) {
 		}
 	}
 	var events int
-	requireOK(t, store.DB().QueryRow("SELECT COUNT(*) FROM recall_events").Scan(&events))
+	requireOK(t, store.DB().QueryRow("SELECT COUNT(*) FROM ops_records WHERE kind='recall_event'").Scan(&events))
 	if searches.Load() != 0 || locker.locks.Load() != 0 || events != 0 {
 		t.Fatalf("invalid queries reached ACL, engine, or audit: locks=%d, searches=%d, events=%d", locker.locks.Load(), searches.Load(), events)
 	}

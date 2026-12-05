@@ -498,24 +498,6 @@ func TestPreIngestTraceExplicitRememberAndArchiveOnlyQA(t *testing.T) {
 	}
 }
 
-func TestPreIngestTraceDeliveryPurpose(t *testing.T) {
-	for _, tc := range []struct {
-		kind                           engine.IngestKind
-		manual, autoProcess, effective bool
-		want                           string
-	}{
-		{engine.IngestKindCaptureQA, false, false, true, "archive_only"},
-		{engine.IngestKindCaptureQA, false, true, false, "qa"},
-		{engine.IngestKindCaptureQA, true, false, false, "qa"},
-		{engine.IngestKindCaptureTrace, false, true, false, "archive_only"},
-		{engine.IngestKindCaptureTrace, true, false, true, "tool_evidence"},
-	} {
-		if got := captureDeliveryPurpose(tc.kind, tc.manual, tc.autoProcess, tc.effective); got != tc.want {
-			t.Errorf("%+v: got %q", tc, got)
-		}
-	}
-}
-
 func TestPreIngestTraceMergesHTTPExitEvidence(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)

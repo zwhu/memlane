@@ -288,27 +288,6 @@ func (s *Server) NotifyEngineStatus(ok bool, errMsg string) {
 	}
 }
 
-// InvalidateHealthCache forces the next health or capabilities read to refresh
-// the cached engine snapshot.
-func (s *Server) InvalidateHealthCache() {
-	s.monitorHistory.mu.Lock()
-	s.monitorHistory.cachedAt = time.Time{}
-	s.monitorHistory.refreshGen++
-	staleCancel := s.monitorHistory.refreshCancel
-	s.monitorHistory.refreshCancel = nil
-	s.monitorHistory.refreshInFlight = false
-	s.monitorHistory.refreshBusyHint = false
-	staleWaiters := s.monitorHistory.refreshWaiters
-	s.monitorHistory.refreshWaiters = nil
-	s.monitorHistory.mu.Unlock()
-	if staleCancel != nil {
-		staleCancel()
-	}
-	for _, ch := range staleWaiters {
-		close(ch)
-	}
-}
-
 // RecordStartupEngineFailure records an engine startup/reachability failure so
 // /api/health and /v1/runtime/monitor expose the exact reason while the gateway stays up.
 func (s *Server) RecordStartupEngineFailure(_ context.Context, err error) {
@@ -493,70 +472,6 @@ func resolveOwnerPID(daemonMap map[string]any) int {
 	return os.Getpid()
 }
 
-func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	inbox, err := s.inbox.Summary(ctx, "")
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	daemonMap, daemonPhase, svcErr, _ := s.inspectDaemonEngine(ctx)
-	startupEngineErr, startupPrepareErr := s.monitorHistory.startupErrors()
-	var health engineHealth
-	status := "ready"
-	engineErr := ""
-	switch daemonPhase {
-	case "starting":
-		status = "starting"
-		if startupEngineErr != "" || startupPrepareErr != "" {
-			status = "degraded"
-			engineErr = firstNonEmptyString(startupEngineErr, "catalog_publish_failed")
-		}
-		health.OK = false
-	case "exited":
-		status = "exited"
-		health.OK = false
-		engineErr = firstNonEmptyString(svcErr, startupEngineErr, "cognee-engine exited")
-	default:
-		health = s.boundedHealthSnapshot(ctx, healthBoundedWaitLimit)
-		startupEngineErr, startupPrepareErr = s.monitorHistory.startupErrors()
-		hasPendingHandoffs, err := s.hasPendingGenerationHandoffs(ctx)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		switch {
-		case hasPendingHandoffs:
-			status, engineErr = "degraded", "model_handoff_unknown"
-		case startupPrepareErr != "" || inbox.CatalogPublishFailed > 0:
-			status, engineErr = "degraded", "catalog_publish_failed"
-		case !health.OK || startupEngineErr != "":
-			status = "degraded"
-			engineErr = firstNonEmptyString(health.Error, svcErr, startupEngineErr)
-		case s.cfg.InProcessBridge && !s.managedEngineGateOpen():
-			status = "starting"
-		}
-	}
-	resp := map[string]any{
-		"ok":             health.OK,
-		"gateway_ok":     true,
-		"gateway_ready":  true,
-		"engine_ok":      health.OK,
-		"engine_ready":   health.OK,
-		"owner_pid":      resolveOwnerPID(daemonMap),
-		"status":         status,
-		"uptime_seconds": s.uptime(),
-		"inbox":          inbox,
-	}
-	if status == "ready" && health.OK && health.Mode == engine.HealthModeSetupReady {
-		resp["setup_required"] = true
-	}
-	if engineErr != "" {
-		resp["engine_error"] = engineErr
-	}
-	writeJSON(w, 200, resp)
-}
-
 func (s *Server) completionHealth(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.CompletionHandler == nil {
 		writeError(w, http.StatusNotFound, "not_configured", "completion handler is not configured")
@@ -615,7 +530,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 			"catalog_cursor":   true,
 			"async_capture":    true,
 			"model_controller": s.cfg.Models != nil,
-			"local_body":       s.cfg.Projector != nil,
+			"local_body":       true,
 			"completion":       s.cfg.CompletionHandler != nil,
 			"mcp":              s.cfg.MCPHandler != nil,
 			"file_sync":        canFileSync,
@@ -662,7 +577,7 @@ func (s *Server) extractionPauseState(ctx context.Context, enginePhase, startupE
 	if code := s.startupModelError(); code != "" {
 		return true, code
 	}
-	if state, err := s.cfg.Store.GetGenerationConfiguration(ctx); err == nil {
+	if state, err := s.store.GetGenerationConfiguration(ctx); err == nil {
 		if strings.TrimSpace(state.StartupError) != "" {
 			return true, strings.TrimSpace(state.StartupError)
 		}
@@ -737,10 +652,10 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 			state, failure = "degraded", checked
 			lastErrorText, pauseOverride = "model_handoff_unknown", "handoff_unconfirmed"
 			statusSummary = "模型交接结果待确认"
-		case startupPrepareErr != "" || inbox.CatalogPublishFailed > 0:
+		case startupPrepareErr != "":
 			state, failure = "degraded", checked
-			lastErrorText = firstNonEmptyString(startupPrepareErr, inbox.CatalogPublishError, "catalog_publish_failed")
-			pauseOverride = firstNonEmptyString(startupPrepareErr, "catalog_publish_failed")
+			lastErrorText = startupPrepareErr
+			pauseOverride = startupPrepareErr
 			statusSummary = "记忆目录发布失败"
 		case !health.OK || startupEngineErr != "":
 			state, enginePhase, failure = "degraded", "degraded", checked
@@ -800,18 +715,18 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 	if owner == nil {
 		owner = os.Getpid()
 	}
-	projects, err := s.cfg.Store.CountRegisteredProjects(ctx)
+	projects, err := s.store.CountRegisteredProjects(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	today := checked.Format(time.DateOnly)
-	todayKnowledge, err := s.cfg.Store.CountDatedKnowledge(ctx, today)
+	todayKnowledge, err := s.store.CountDatedKnowledge(ctx, today)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	projectQueues, err := s.cfg.Store.MonitorProjectQueues(ctx)
+	projectQueues, err := s.store.MonitorProjectQueues(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -819,7 +734,7 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 
 	startupError := firstNonEmptyString(startupEngineErr, startupPrepareErr, s.startupModelError())
 	if startupError == "" {
-		if genState, genErr := s.cfg.Store.GetGenerationConfiguration(ctx); genErr == nil {
+		if genState, genErr := s.store.GetGenerationConfiguration(ctx); genErr == nil {
 			startupError = strings.TrimSpace(genState.StartupError)
 		}
 	}
@@ -828,9 +743,8 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		paused, pauseReason = s.extractionPauseState(ctx, enginePhase, startupEngineErr, startupPrepareErr)
 	}
 	inboxView := monitorInboxView{
-		InboxSummary:     inbox,
-		AwaitingPublish:  inbox.CatalogPublishPending,
-		PublishFailed:    inbox.CatalogPublishFailed,
+		InboxSummary: inbox,
+
 		ExtractionPaused: paused,
 		PauseReason:      pauseReason,
 	}
@@ -873,4 +787,25 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		resp["vector_mode"] = health.VectorMode
 	}
 	writeJSON(w, 200, resp)
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if !s.management(w, r) {
+		return
+	}
+	inbox, err := s.inbox.Summary(r.Context(), "")
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	health := s.engineHealth(r.Context())
+	ok := health.OK
+	status := "ready"
+	if !ok {
+		status = "degraded"
+	}
+	daemonMap, _, _, _ := s.inspectDaemonEngine(r.Context())
+	writeJSON(w, 200, map[string]any{"ok": ok, "gateway_ok": true, "gateway_ready": true, "engine_ok": ok, "engine_ready": ok,
+		"owner_pid": resolveOwnerPID(daemonMap), "status": status, "uptime_seconds": s.uptime(), "inbox": inbox,
+		"setup_required": ok && health.Mode == engine.HealthModeSetupReady})
 }

@@ -380,24 +380,6 @@ func TestCreateProjectInitialAgentAccess(t *testing.T) {
 	}
 }
 
-func TestCreateProjectReattachesOnlyCodeDataset(t *testing.T) {
-	projector := &reconnectProjector{}
-	s, _, _ := testServer(t, func(c *Config) { c.Projector = projector })
-	for _, tc := range []struct {
-		id, grants string
-		want       domain.AccessLevel
-	}{
-		{id: "implicit", want: domain.AccessNone},
-		{id: "explicit", grants: `,"agent_access":{"agent":"maintain"}`, want: domain.AccessMaintain},
-	} {
-		t.Run(tc.id, func(t *testing.T) {
-			codeDataset := "existing-code-" + tc.id
-			body := fmt.Sprintf(`{"name":"Reconnect code","code_enabled":true,"code_dataset_id":%q%s}`, codeDataset, tc.grants)
-			manage(t, s, http.MethodPost, "/api/projects", body, http.StatusNotImplemented)
-		})
-	}
-}
-
 func TestProtectedProjectRejectsACLUpdatesByEveryIdentifier(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	for _, tc := range []struct{ id, fields string }{

@@ -6,13 +6,6 @@ import (
 	"unicode/utf8"
 )
 
-type DocumentProvenance struct {
-	DatasetID, DocumentID, LessonType, StateKey, FirstSourceDate, SourceDateStatus string
-	SourceQAIDs                                                                    []string
-	UpdatedAt                                                                      string
-	SyncSeq                                                                        int64
-}
-
 func parseProvenanceDate(raw string) (time.Time, string) {
 	raw = strings.TrimSpace(raw)
 	if len(raw) < 10 {
@@ -35,11 +28,6 @@ func parseProvenanceDate(raw string) (time.Time, string) {
 		}
 	}
 	return time.Time{}, ""
-}
-
-func CalendarDate(raw string) string {
-	_, date := parseProvenanceDate(raw)
-	return date
 }
 
 func LocalCalendarDate(raw string, loc *time.Location) string {

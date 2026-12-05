@@ -59,7 +59,7 @@ func TestInSessionRememberEndToEnd(t *testing.T) {
 	require(store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
 	const agentToken = "synthetic-slice4a-token"
 	const managementToken = "synthetic-slice4a-management"
-	stack, err := MountGatewayStack(StackConfig{Unified: store, Native: &native.Config{StorePath: root},
+	stack, err := MountGatewayStack(StackConfig{Store: store, Native: &native.Config{StorePath: root},
 		ManagementToken: managementToken, AgentTokens: map[string]string{"actor": agentToken}})
 	require(err)
 	t.Cleanup(func() { _ = stack.EngineCloser.Close() })

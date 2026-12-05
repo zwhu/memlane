@@ -3,7 +3,6 @@ package domain
 import (
 	"context"
 	"database/sql"
-	"errors"
 )
 
 const unifiedToolGraphColumns = `subject_id,ref_id,scope_id,coalesce(json_extract(payload_json,'$.user_id'),''),
@@ -18,10 +17,6 @@ func scanUnifiedToolGraphJob(row scanner) (p ToolGraphJob, err error) {
 }
 
 func (s *Store) UpsertToolGraphJob(ctx context.Context, p ToolGraphJob) error {
-	return s.SaveToolGraphJob(ctx, p, false)
-}
-
-func (s *Store) SaveToolGraphJob(ctx context.Context, p ToolGraphJob, publish bool) error {
 	if requireIDs(p.OperationID) != nil || p.Scope != "control" && p.Scope != "service" {
 		return ErrInvalidArgument
 	}
@@ -39,23 +34,13 @@ func (s *Store) SaveToolGraphJob(ctx context.Context, p ToolGraphJob, publish bo
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		now := NowUTCMicro()
-		if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
+		return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
 			VALUES('tool-graph:'||json_array(?,?),'tool_graph_job',?,?,?,?,?,json_object('legacy_status',?,'user_id',?,'signature',?,
 			'started_at',?,'ended_at',?,'payload',json(?)),?,?)
 			ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
 			status=excluded.status,error_code=excluded.error_code,payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
 			p.Scope, p.OperationID, p.DatasetID, p.Scope, p.OperationID, status, p.ErrorCode, p.Status, p.UserID, p.Signature,
-			p.StartedAt, p.EndedAt, defaultText(p.PayloadJSON, "{}"), defaultText(p.CreatedAt, now), now); err != nil || !publish {
-			return err
-		}
-		project, err := managedCatalogProject(ctx, tx, p.DatasetID)
-		if errors.Is(err, ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		return writeUnifiedCatalogPublish(ctx, tx, CanonicalUUID(p.DatasetID), project, "pending", "")
+			p.StartedAt, p.EndedAt, defaultText(p.PayloadJSON, "{}"), defaultText(p.CreatedAt, now), now)
 	})
 }
 
@@ -77,8 +62,4 @@ func (s *Store) ToolGraphCleanupPending(ctx context.Context, dataset string) (pe
 	err = s.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ops_records WHERE scope_id=? AND `+
 		unresolvedUnifiedToolGraphBatches+`)`, dataset).Scan(&pending)
 	return
-}
-
-func (s *Store) ToolGraphCleanupDatasets(ctx context.Context) ([]string, error) {
-	return readStringGatewayRows(ctx, s.Reader(), `SELECT DISTINCT scope_id FROM ops_records WHERE `+unresolvedUnifiedToolGraphBatches)
 }

@@ -95,10 +95,9 @@ func agentUserID(agent domain.Agent) string {
 }
 
 func (s *Server) selectedProject(ctx context.Context, sel projectSelector) (domain.Project, error) {
-	if s.cfg.Unified != nil {
-		return selectProject(ctx, s.cfg.Unified, sel)
-	}
-	return selectProject(ctx, s.cfg.Store, sel)
+
+	return selectProject(ctx, s.store, sel)
+
 }
 
 func selectProject(ctx context.Context, store interface {
@@ -133,11 +132,9 @@ func (s *Server) writableProject(ctx context.Context, sel projectSelector, agent
 		return project, domain.ErrForbidden
 	}
 	var acl domain.EffectiveACL
-	if s.cfg.Unified != nil {
-		acl, _, err = s.cfg.Unified.GatewayAccess(ctx, project.ID, project.DatasetID, agent.ID)
-	} else {
-		acl, err = s.cfg.Store.EvaluateProjectACL(ctx, project.ID, agent.ID)
-	}
+
+	acl, _, err = s.store.GatewayAccess(ctx, project.ID, project.DatasetID, agent.ID)
+
 	if err != nil {
 		return project, err
 	}
@@ -244,9 +241,7 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 	var project domain.Project
 	var err error
 	if args.Kind == engine.IngestKindMemory {
-		if s.cfg.Unified == nil {
-			return nil, engine.ErrUnsupportedCapability
-		}
+
 		project, err = s.selectedProject(ctx, args.projectSelector)
 		if err == nil && protected(project) {
 			err = domain.ErrForbidden
