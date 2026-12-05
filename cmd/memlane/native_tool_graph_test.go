@@ -157,9 +157,9 @@ func TestNativeToolGraphHistoricalInbox(t *testing.T) {
 	key := postNativeToolGraphTrace(t, server.Handler(), session, "queued-tool-graph", "tool_graph")
 	// Today's ingress normalizes this mode to ordinary capture. Restore the
 	// historical mode and phase on the accepted row before the worker claims it.
-	changed, err := store.DB().ExecContext(ctx, `UPDATE conversation SET payload_json=json_set(payload_json,'$.extract_mode','tool_graph'),
- extract_work_phase='awaiting_capture'
- WHERE record_kind='message' AND capture_key=? AND status='pending'`, key)
+	changed, err := store.DB().ExecContext(ctx, `UPDATE messages SET payload_json=json_set(payload_json,'$.extract_mode','tool_graph'),
+ meta_json=json_set(meta_json,'$.extract_mode','tool_graph'),extract_phase='awaiting_capture'
+ WHERE capture_key=? AND capture_phase='pending'`, key)
 	require(t, err)
 	count, err := changed.RowsAffected()
 	require(t, err)
@@ -172,8 +172,8 @@ func TestNativeToolGraphHistoricalInbox(t *testing.T) {
 	receipt, err := store.GetCaptureReceipt(ctx, key)
 	require(t, err)
 	var status, phase, lastError string
-	require(t, store.DB().QueryRowContext(ctx, `SELECT status,extract_work_phase,last_error FROM conversation
- WHERE record_kind='message' AND capture_key=?`, key).Scan(&status, &phase, &lastError))
+	require(t, store.DB().QueryRowContext(ctx, `SELECT CASE WHEN capture_phase='saved' THEN 'succeeded' ELSE capture_phase END,
+ extract_phase,coalesce(json_extract(meta_json,'$.extract_error'),'') FROM messages WHERE capture_key=?`, key).Scan(&status, &phase, &lastError))
 	if !worked || status != "succeeded" || phase != "succeeded" || receipt.EntryID == "" {
 		t.Fatalf("historical queue: worked=%v status=%s phase=%s error=%q receipt=%+v", worked, status, phase, lastError, receipt)
 	}

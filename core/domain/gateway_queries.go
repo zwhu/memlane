@@ -3,8 +3,9 @@ package domain
 import (
 	"context"
 	"database/sql"
-
 	"time"
+
+	"github.com/zwhu/memlane/core/domain/internal/privatesqlite"
 )
 
 type SessionOwner struct {
@@ -70,20 +71,7 @@ func sessionBindingReferences(ctx context.Context, db sqlReader, query, session,
 }
 
 func readGatewayRows[T any](ctx context.Context, db sqlReader, query string, scan func(scanner) (T, error), args ...any) ([]T, error) {
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []T
-	for rows.Next() {
-		item, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
+	return privatesqlite.QueryList(ctx, db, scan, nil, query, args...)
 }
 
 type UntaggedSession struct {

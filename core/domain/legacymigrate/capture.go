@@ -1,11 +1,5 @@
 package legacymigrate
 
-import (
-	"context"
-	"database/sql"
-	"encoding/json"
-)
-
 const captureInboxV5IndexesDDL = `
 CREATE INDEX IF NOT EXISTS idx_capture_inbox_capture_key ON capture_inbox(capture_key);
 CREATE INDEX IF NOT EXISTS idx_capture_inbox_dataset_session_status ON capture_inbox(dataset_id,session_id,status);
@@ -44,60 +38,3 @@ CREATE INDEX IF NOT EXISTS idx_capture_inbox_status_updated ON capture_inbox(sta
 CREATE INDEX IF NOT EXISTS idx_capture_inbox_project_status ON capture_inbox(project_id,status);
 CREATE INDEX IF NOT EXISTS idx_capture_inbox_claim ON capture_inbox(status,created_at);
 ` + captureInboxV5IndexesDDL + sessionFlushDDL
-
-type CaptureInboxItem struct {
-	ID, ProjectID, DatasetID, AgentID, SessionID, MessageID, CaptureKey, Kind, PayloadJSON string
-	CreatedAt                                                                              string
-}
-
-type CaptureArchiveInput struct {
-	EventAt, Title, DeliveryPurpose, PolicyVersion      string
-	ParentSessionID, SubagentRole, AuxiliaryKind        string
-	AuxiliaryTurnID, StopHash, AnswerHash, QuestionHash string
-	ExplicitManual                                      bool
-}
-
-const inboxColumns = "id,project_id,dataset_id,agent_id,session_id,message_id,capture_key,kind,payload_json,status,last_error,last_error_at,attempts,created_at,updated_at"
-
-func recordCaptureArchiveTx(ctx context.Context, tx *sql.Tx, id, now string, archive CaptureArchiveInput) (string, error) {
-	var manualRequestedAt string
-	if archive.ExplicitManual && archive.DeliveryPurpose != "archive_only" {
-		manualRequestedAt = now
-	}
-	var archiveID string
-	err := tx.QueryRowContext(ctx, `UPDATE conversation AS capture_messages SET archive_state='available',archived_at=?,event_at=?,archive_title=?,archive_parent_id=?,archive_subagent_role=?,archive_auxiliary_kind=?,auxiliary_turn_id=?,auxiliary_stop_hash=?,auxiliary_answer_hash=?,auxiliary_question_hash=?,
-		delivery_purpose=?,delivery_policy_version=?,archive_manual_requested_at=?,
-		status=CASE WHEN ?='archive_only' THEN 'succeeded' ELSE status END,
-		capture_phase=CASE WHEN ?='archive_only' THEN 'historical_unknown' ELSE capture_phase END,
-		extract_work_phase=CASE WHEN ?='archive_only' THEN 'not_required' ELSE extract_work_phase END WHERE capture_messages.record_kind='message' AND id=? AND id<>'' RETURNING CAST(message_row_id AS TEXT)`,
-		now, defaultText(archive.EventAt, now), archive.Title, archive.ParentSessionID, archive.SubagentRole, archive.AuxiliaryKind, archive.AuxiliaryTurnID, archive.StopHash, archive.AnswerHash, archive.QuestionHash, archive.DeliveryPurpose, archive.PolicyVersion, manualRequestedAt,
-		archive.DeliveryPurpose, archive.DeliveryPurpose, archive.DeliveryPurpose, id).Scan(&archiveID)
-	return archiveID, rowError(err)
-}
-
-func initialCapturePhases(item CaptureInboxItem, status string) (phase, extractPhase string) {
-	phase = status
-	if phase == "processing" {
-		phase = "claimed"
-	}
-	extractPhase = "awaiting_capture"
-	var payload struct {
-		ExtractMode string `json:"extract_mode"`
-	}
-	if json.Unmarshal([]byte(item.PayloadJSON), &payload) == nil && item.Kind == "capture_trace" && (payload.ExtractMode == "" || payload.ExtractMode == "default") {
-		extractPhase = "not_required"
-	}
-	return
-}
-
-func insertNewCaptureTx(ctx context.Context, tx *sql.Tx, userID, payloadSHA256 string, item CaptureInboxItem, now string) error {
-	capturePhase, extractPhase := initialCapturePhases(item, "pending")
-	err := execSQL(ctx, tx, `INSERT INTO conversation (`+inboxColumns+`,
-	 user_id,payload_sha256,baseline_count,receipt_status,receipt_updated_at,
-	 capture_phase,capture_phase_at,extract_work_phase,extract_work_phase_at)
-	 VALUES(?,?,?,?,?,?,?,?,?,?,'','',?,?,?,?,?,?,'pending',?,?,?,?,?)`,
-		item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.SessionID, item.MessageID, item.CaptureKey,
-		item.Kind, item.PayloadJSON, "pending", 0, defaultText(item.CreatedAt, now), now, userID, payloadSHA256,
-		nil, now, capturePhase, now, extractPhase, now)
-	return insertError(err)
-}

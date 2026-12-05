@@ -1,22 +1,13 @@
 package legacyupgrade
 
 import (
-	"database/sql"
-	"path/filepath"
 	"testing"
 )
 
 func TestMigrateV3ToV4RetiresStaticCodePreservesKnowledgeAndSessions(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "memory.sqlite3")
-
-	// Build a v3 SQLite fixture containing both ordinary project data and
-	// static code graph derived data (both in a dedicated code dataset and
-	// mixed into a project dataset).
-	rawDB, err := sql.Open("sqlite", dbPath)
-	must(t, err)
-	_, err = rawDB.ExecContext(t.Context(), testV5SchemaSQL)
-	must(t, err)
-	_, err = rawDB.ExecContext(t.Context(), `
+	dbPath, rawDB := openVectorMigrationDB(t)
+	// Seed ordinary project data and code-derived data, including a mixed dataset.
+	execSQL(t, rawDB, `
 INSERT INTO datasets(id, name, kind, created_at) VALUES
   ('ds-proj', 'Project Alpha', 'project', '2026-12-01T00:00:00Z'),
   ('ds-mixed', 'Mixed Legacy Data', 'code', '2026-12-01T00:00:00Z'),
@@ -99,7 +90,6 @@ INSERT INTO file_scan_runs(scan_id, dataset_id, root_id, generation, phase, star
 
 PRAGMA user_version = 3;
 `)
-	must(t, err)
 	assertMigrationValue(t, rawDB, "SELECT count(*) FROM graph_vectors WHERE target_id='edge-ordinary-defines'", 0)
 	must(t, rawDB.Close())
 

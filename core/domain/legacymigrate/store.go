@@ -42,16 +42,8 @@ func FormatUTCMicro(t time.Time) string { return t.UTC().Format(utcMicroLayout) 
 
 func FormatUTCNS(t time.Time) string { return t.UTC().Format(utcNSLayout) }
 
-type scanner interface{ Scan(...any) error }
-
-type sqlReader interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}
-
-type sqlExecer interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
+type scanner = privatesqlite.Scanner
+type sqlReader = privatesqlite.Reader
 
 func rowError(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
@@ -71,10 +63,7 @@ func insertError(err error) error {
 	return err
 }
 
-func execSQL(ctx context.Context, db sqlExecer, query string, args ...any) error {
-	_, err := db.ExecContext(ctx, query, args...)
-	return err
-}
+var execSQL = privatesqlite.Exec
 
 func requireAffected(result sql.Result, err error) error {
 	if err != nil {
@@ -88,20 +77,7 @@ func requireAffected(result sql.Result, err error) error {
 }
 
 func queryList[T any](ctx context.Context, db sqlReader, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := make([]T, 0)
-	for rows.Next() {
-		item, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	return items, rows.Err()
+	return privatesqlite.QueryList(ctx, db, scan, []T{}, query, args...)
 }
 
 func defaultText(value, otherwise string) string {
@@ -183,197 +159,59 @@ func UpgradeDomainToV29(ctx context.Context, path string) error {
 		if err != nil {
 			return err
 		}
-		if published {
-			if version < 24 {
-				if err := migrateArchiveSessions(ctx, tx); err != nil {
-					return fmt.Errorf("migrate archive sessions: %w", err)
-				}
-			}
-			var operationsDDL string
-			if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='table' AND name='operations'`).Scan(&operationsDDL); err != nil {
+		var publicationTime string
+		if !published {
+			publicationTime, err = migrateUnpublishedStore(ctx, tx, version)
+			if err != nil {
 				return err
 			}
-			if version < 25 || !strings.Contains(operationsDDL, discoveredWorkspaceStatusCheck) {
-				if err := migrateDiscoveredWorkspaces(ctx, tx); err != nil {
-					return fmt.Errorf("migrate discovered workspaces: %w", err)
-				}
-			} else if version == SchemaVersion {
-				return nil
+		}
+		// v24 and v25 rebuild tables. Check the v25 constraint even on published
+		// stores carrying a version marker from before the NULL-status repair.
+		if !published || version < 24 {
+			if err := migrateArchiveSessions(ctx, tx); err != nil {
+				return fmt.Errorf("migrate archive sessions: %w", err)
 			}
-			if version == SchemaVersion {
+		}
+		repairWorkspaces := !published || version < 25
+		if published {
+			var ddl string
+			if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='table' AND name='operations'`).Scan(&ddl); err != nil {
+				return err
+			}
+			repairWorkspaces = repairWorkspaces || !strings.Contains(ddl, discoveredWorkspaceStatusCheck)
+		}
+		if repairWorkspaces {
+			if err := migrateDiscoveredWorkspaces(ctx, tx); err != nil {
+				return fmt.Errorf("migrate discovered workspaces: %w", err)
+			}
+		}
+		if published && version == SchemaVersion {
+			if repairWorkspaces {
 				return validatePublishedStore(ctx, tx, SchemaVersion)
 			}
-			if version < 26 {
-				if err := migrateSessionSchedulerColumns(ctx, tx); err != nil {
-					return fmt.Errorf("migrate session scheduler columns: %w", err)
-				}
-			}
-			if version < 27 {
-				if err := migrateFileReadIndex(ctx, tx); err != nil {
-					return fmt.Errorf("migrate file read index: %w", err)
-				}
-			}
-			if version < 28 {
-				migratedRememberArchive = true
-				repaired, err = migrateRememberArchive(ctx, tx)
-				if err != nil {
-					return fmt.Errorf("migrate remember archive: %w", err)
-				}
-			}
-			if version < 29 {
-				if err := migrateRetireFileReads(ctx, tx); err != nil {
-					return err
-				}
-			}
-			if err := PublishVersion(ctx, tx, SchemaVersion, NowUTCNS()); err != nil {
-				return err
-			}
-			return validatePublishedStore(ctx, tx, SchemaVersion)
+			return nil
 		}
 
-		if version < 21 {
-			if err := execSQL(ctx, tx, storeBaseDDL); err != nil {
+		if err := runMigrationSteps(ctx, tx, version, []migrationStep{
+			{26, "migrate session scheduler columns", migrateSessionSchedulerColumns},
+			{27, "migrate file read index", migrateFileReadIndex},
+			{28, "migrate remember archive", func(ctx context.Context, tx *sql.Tx) error {
+				migratedRememberArchive = true
+				var err error
+				repaired, err = migrateRememberArchive(ctx, tx)
 				return err
-			}
-		}
-		if version < 20 {
-			if err := execSQL(ctx, tx, operationsWorkSourcesDDL); err != nil {
-				return err
-			}
-		}
-		if version < 19 {
-			if err := execSQL(ctx, tx, recallDDL+operationsHistoryDDL); err != nil {
-				return err
-			}
-		}
-		if version < 18 {
-			if err := execSQL(ctx, tx, catalogDDL+provenanceDDL+recallDocCountsDDL); err != nil {
-				return err
-			}
-		}
-		if version < 17 {
-			if err := execSQL(ctx, tx, captureMessagesDDL+conversationSessionsDDL); err != nil {
-				return err
-			}
-		}
-		if version < 16 {
-			if err := execSQL(ctx, tx, legacySessionDDL); err != nil {
-				return err
-			}
-		}
-		if version > 0 && version < 9 {
-			if err := execSQL(ctx, tx, captureDDL); err != nil {
-				return err
-			}
-			if err := migrateStoreSchema(ctx, tx, version); err != nil {
-				return err
-			}
-		}
-		if version < 16 {
-			if err := migrateConversationSessions(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version < 10 {
-			if err := migrateCaptureArchive(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version < 11 {
-			if err := migrateAuxiliaryArchiveSchema(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version < 12 {
-			if err := execSQL(ctx, tx, `
-				ALTER TABLE capture_messages ADD COLUMN extract_reminder_ignored_at TEXT NOT NULL DEFAULT '';
-				ALTER TABLE capture_messages ADD COLUMN extract_reminder_ignored_fingerprint TEXT NOT NULL DEFAULT '';
-			`); err != nil {
-				return err
-			}
-		}
-		if version < 13 {
-			if err := migrateAgentModelSelection(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version > 0 && version < 14 {
-			if err := migrateCatalogStates(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version > 0 && version < 15 {
-			if err := execSQL(ctx, tx, retiredHistorySourceDDL); err != nil {
-				return err
-			}
-			if err := archiveRetiredHistory(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version < 17 {
-			if err := migrateConversationMessages(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version < 11 {
-			if err := migrateAuxiliaryArchiveRows(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version < 18 {
-			if err := migrateCatalogDocuments(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version < 19 {
-			if err := migrateOperationsRecall(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if version < 20 {
-			if err := migrateOperationsWork(ctx, tx); err != nil {
-				return err
-			}
-		}
-		now := NowUTCNS()
-		if version < 21 {
-			if err := migrateRegistryRows(ctx, tx); err != nil {
-				return err
-			}
-			if err := execSQL(ctx, tx, `
-				INSERT INTO registry(record_kind,access,capture,auto_process) VALUES('defaults','maintain',1,1)
-					`+registrySingletonConflict+` DO NOTHING;
-				INSERT INTO registry(record_kind,updated_at) VALUES('generation_state',?)
-					`+registrySingletonConflict+` DO NOTHING;`, now); err != nil {
-				return err
-			}
-		}
-		if version < 22 {
-			if err := migrateRegistryGlobal(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if err := migrateArchiveSessions(ctx, tx); err != nil {
-			return fmt.Errorf("migrate archive sessions: %w", err)
-		}
-		if err := migrateDiscoveredWorkspaces(ctx, tx); err != nil {
-			return fmt.Errorf("migrate discovered workspaces: %w", err)
-		}
-		if err := migrateSessionSchedulerColumns(ctx, tx); err != nil {
-			return fmt.Errorf("migrate session scheduler columns: %w", err)
-		}
-		if err := migrateFileReadIndex(ctx, tx); err != nil {
-			return fmt.Errorf("migrate file read index: %w", err)
-		}
-		migratedRememberArchive = true
-		repaired, err = migrateRememberArchive(ctx, tx)
-		if err != nil {
-			return fmt.Errorf("migrate remember archive: %w", err)
-		}
-		if err := migrateRetireFileReads(ctx, tx); err != nil {
+			}},
+			{29, "", migrateRetireFileReads},
+		}); err != nil {
 			return err
 		}
-		if err := migrateStoreVersionMarker(ctx, tx, now); err != nil {
+		if published {
+			err = PublishVersion(ctx, tx, SchemaVersion, NowUTCNS())
+		} else {
+			err = migrateStoreVersionMarker(ctx, tx, publicationTime)
+		}
+		if err != nil {
 			return err
 		}
 		return validatePublishedStore(ctx, tx, SchemaVersion)
@@ -395,18 +233,4 @@ func OpenV29ForTest(path string) (*sql.DB, error) {
 	return privatesqlite.Open(path, false)
 }
 
-func transact(ctx context.Context, db *sql.DB, options *sql.TxOptions, fn func(tx *sql.Tx) error) (err error) {
-	tx, err := db.BeginTx(ctx, options)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-			err = errors.Join(err, rollbackErr)
-		}
-	}()
-	if err = fn(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
+var transact = privatesqlite.Transact

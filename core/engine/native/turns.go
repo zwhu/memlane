@@ -936,10 +936,14 @@ func traceSnippet(trace RawEntryRow) string {
 	return clipped(strings.TrimSpace(tool+" "+strings.Join(parts, " ")), 400)
 }
 
+func (block PhaseBlock) heading() string {
+	return fmt.Sprintf("[Phase: %s, %d ops]\n", block.Phase, block.End-block.Start)
+}
+
 func SummarizeTraces(traces []RawEntryRow) string {
 	var summary strings.Builder
 	for _, block := range BuildPhaseBlocks(traces) {
-		fmt.Fprintf(&summary, "[Phase: %s, %d ops]\n", block.Phase, block.End-block.Start)
+		summary.WriteString(block.heading())
 		for _, trace := range traces[block.Start:block.End] {
 			fmt.Fprintf(&summary, "[entry_id=%s] %s\n", trace.ID, traceSnippet(trace))
 		}
@@ -947,12 +951,14 @@ func SummarizeTraces(traces []RawEntryRow) string {
 	return summary.String()
 }
 
-func turnHeader(turn Turn) string {
-	header := "User: " + clippedHeadTail(turn.Request, MaxQAQuestionRunes) + "\nAssistant: " + clippedHeadTail(turn.FinalAnswer, MaxQAAnswerRunes) + "\n"
+func turnContext(turn Turn) windowQAContext {
+	question := clippedHeadTail(turn.Request, MaxQAQuestionRunes)
+	answer := clippedHeadTail(turn.FinalAnswer, MaxQAAnswerRunes)
+	header := "User: " + question + "\nAssistant: " + answer + "\n"
 	if turn.Feedback != "" {
 		header += "Feedback: " + clipped(turn.Feedback, MaxLeadInRunes) + "\n"
 	}
-	return header
+	return windowQAContext{question: question, answer: answer, header: header}
 }
 
 type windowFragment struct {
@@ -1050,11 +1056,7 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 		active, contexts, ordinal = BudgetWindow{}, nil, 0
 	}
 	for _, turn := range turns {
-		qaContext := windowQAContext{
-			header:   turnHeader(turn),
-			question: clippedHeadTail(turn.Request, MaxQAQuestionRunes),
-			answer:   clippedHeadTail(turn.FinalAnswer, MaxQAAnswerRunes),
-		}
+		qaContext := turnContext(turn)
 		hasContext := strings.TrimSpace(turn.Request+turn.FinalAnswer+turn.Feedback) != ""
 		started, inWindow := false, false
 		lastPhase := -1
@@ -1129,7 +1131,7 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 				readOnly: clipped(turn.Feedback, MaxLeadInRunes)})
 		}
 		for _, block := range BuildPhaseBlocks(turn.Traces) {
-			label := fmt.Sprintf("[Phase: %s, %d ops]\n", block.Phase, block.End-block.Start)
+			label := block.heading()
 			for i := block.Start; i < block.End; {
 				trace := turn.Traces[i]
 				i++

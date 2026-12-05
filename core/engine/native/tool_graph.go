@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 var (
@@ -47,7 +48,7 @@ func (e *Engine) readToolGraphTraces(ctx context.Context, tx *sql.Tx, scope engi
 	if err != nil {
 		return nil, err
 	}
-	return collectRows(rows, func(rows *sql.Rows) (t toolGraphTrace, err error) {
+	return sqliteutil.CollectRows(rows, func(rows *sql.Rows) (t toolGraphTrace, err error) {
 		err = rows.Scan(&t.id, &t.hash, &t.state, &t.documentID, &t.sessionID)
 		return
 	})
@@ -222,7 +223,7 @@ func (e *Engine) ToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRe
 				return out, err
 			}
 		}
-		_, err = e.v30RunToolGraphBatch(ctx, req, toolGraphLanguage(model, req.OutputLanguage), &out)
+		_, err = e.v30RunToolGraphBatch(ctx, req, extractionLanguage(model, req.OutputLanguage), &out)
 		return out, err
 	case "cleanup":
 		if req.Batch == nil || strings.TrimSpace(req.Batch.DocumentID) == "" {
@@ -240,7 +241,7 @@ func (e *Engine) ToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRe
 	}
 }
 
-func toolGraphLanguage(model modelSnapshot, language string) modelSnapshot {
+func extractionLanguage(model modelSnapshot, language string) modelSnapshot {
 	if language != "" {
 		model.OutputLanguage = language
 	}
@@ -265,7 +266,7 @@ func (e *Engine) loadToolGraphBodies(ctx context.Context, tx *sql.Tx, ds string,
 	if err != nil {
 		return nil, err
 	}
-	return collectRows(rows, func(rows *sql.Rows) (r RawEntryRow, err error) {
+	return sqliteutil.CollectRows(rows, func(rows *sql.Rows) (r RawEntryRow, err error) {
 		var payload string
 		if err = rows.Scan(&r.ID, &payload, &r.ContextDate, &r.CreatedAt); err != nil {
 			return r, err
@@ -422,13 +423,13 @@ func validateToolGraphBatchRequest(req engine.ToolGraphBatchRequest) error {
 	return nil
 }
 
-func requireToolGraphRows(res sql.Result, err error, want int) error {
+func requireAffectedRows(res sql.Result, err error, want int, mismatch error) error {
 	if err != nil {
 		return err
 	}
 	count, err := res.RowsAffected()
 	if err == nil && count != int64(want) {
-		return toolGraphScopeChanged()
+		return mismatch
 	}
 	return err
 }
@@ -455,7 +456,7 @@ func (e *Engine) extractToolGraph(ctx context.Context, req engine.ExtractRequest
 		return out, err
 	}
 	defer done()
-	model = toolGraphLanguage(model, req.OutputLanguage)
+	model = extractionLanguage(model, req.OutputLanguage)
 
 	if err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error { return e.requireToolGraphDataset(ctx, tx, ds) }); err != nil {
 		return out, err

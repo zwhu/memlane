@@ -63,7 +63,7 @@ func ReadDomainVersion(ctx context.Context, path string) (int, error) {
 	}
 	defer os.RemoveAll(dir)
 	name := filepath.Base(source)
-	files, err := snapshotLegacyFiles(filepath.Dir(source), dir, []string{name, name + "-journal"})
+	files, err := privatesqlite.SnapshotLegacyFiles(filepath.Dir(source), dir, []string{name, name + "-journal"}, ErrInvalidArgument, ErrConflict)
 	if err != nil {
 		return 0, err
 	}
@@ -75,7 +75,7 @@ func ReadDomainVersion(ctx context.Context, path string) (int, error) {
 }
 
 func readStoreVersionWithMode(ctx context.Context, path, mode string) (int, error) {
-	db, err := openMigrationSQLite(path, mode)
+	db, err := privatesqlite.OpenMigrationSQLite(path, mode)
 	if err != nil {
 		return 0, err
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 type GraphEdgeRepo struct{}
@@ -102,7 +103,7 @@ func (r GraphEdgeRepo) pruneDocumentsTx(ctx context.Context, tx *sql.Tx, dataset
 	if err != nil {
 		return err
 	}
-	edges, err := collectRows(rows, func(rows *sql.Rows) (GraphEdgeRecord, error) {
+	edges, err := sqliteutil.CollectRows(rows, func(rows *sql.Rows) (GraphEdgeRecord, error) {
 		edge := GraphEdgeRecord{DatasetID: dataset}
 		var raw string
 		if err := rows.Scan(&edge.ID, &edge.SourceID, &edge.TargetID, &edge.Relation, &edge.Fact, &edge.SourceDate, &raw); err != nil {
@@ -128,7 +129,7 @@ func (r GraphEdgeRepo) pruneDocumentsTx(ctx context.Context, tx *sql.Tx, dataset
 	if err != nil {
 		return err
 	}
-	predecessors, err := collectRows(rows, func(row *sql.Rows) (edge GraphEdgeRecord, err error) {
+	predecessors, err := sqliteutil.CollectRows(rows, func(row *sql.Rows) (edge GraphEdgeRecord, err error) {
 		err = row.Scan(&edge.ID, &edge.Relation, &edge.Fact)
 		return
 	})

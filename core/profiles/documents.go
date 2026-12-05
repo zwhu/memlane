@@ -3,7 +3,6 @@ package profiles
 import (
 	"context"
 	"crypto/md5"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,10 +17,9 @@ import (
 const markerPrefix = "<!-- memlane-user-profile "
 const markerEnd = " -->\n\n"
 
-func randomID() string {
-	var b [16]byte
-	rand.Read(b[:])
-	return hex.EncodeToString(b[:])
+type markerFields struct {
+	Source    string `json:"source"`
+	Operation string `json:"operation"`
 }
 
 func validateBody(body string) error {
@@ -37,11 +35,7 @@ func (s *Service) save(ctx context.Context, row domain.UserProfile, body string)
 	}
 	meta := map[string]any{"memlane_kind": "user_profile", "profile_source": row.InstanceID, "profile_operation": row.OperationID,
 		"profile_method": row.Method, "generated_at": row.StartedAt}
-	marker, _ := json.Marshal(struct {
-		Source    string `json:"source"`
-		Operation string `json:"operation"`
-	}{row.InstanceID, row.OperationID})
-	marked := markerPrefix + string(marker) + markerEnd + body
+	marked := markerPrefix + marshalJSON(markerFields{row.InstanceID, row.OperationID}) + markerEnd + body
 	sha, md := sha256.Sum256([]byte(marked)), md5.Sum([]byte(marked))
 	digest, legacyDigest := hex.EncodeToString(sha[:]), hex.EncodeToString(md[:])
 	matches := func(hash string) bool {
@@ -58,8 +52,7 @@ func (s *Service) save(ctx context.Context, row domain.UserProfile, body string)
 		!matches(item.ContentHash) {
 		return fail(err)
 	}
-	body = item.Content
-	if body != "" && body != marked ||
+	if body := item.Content; body != "" && body != marked ||
 		body == "" && item.ContentHash == "" && (receipt.Deduplicated || receipt.ContentHash == "") {
 		return fail(nil)
 	}
@@ -69,7 +62,7 @@ func (s *Service) save(ctx context.Context, row domain.UserProfile, body string)
 func stripMarker(body string) string {
 	if rest, ok := strings.CutPrefix(body, markerPrefix); ok {
 		metadata, markdown, found := strings.Cut(rest, markerEnd)
-		var marker struct{ Source, Operation string }
+		var marker markerFields
 		if found && json.Unmarshal([]byte(metadata), &marker) == nil && marker.Source != "" && marker.Operation != "" {
 			return markdown
 		}
@@ -79,6 +72,9 @@ func stripMarker(body string) string {
 
 func (s *Service) profile(ctx context.Context, source string) (domain.UserProfile, error) {
 	id := sourceID(source, "agent")
+	if !knownSource(id) {
+		return domain.UserProfile{}, domain.ErrNotFound
+	}
 	row, err := s.cfg.Store.GetUserProfile(ctx, id)
 	if errors.Is(err, domain.ErrNotFound) && strings.EqualFold(strings.TrimSpace(source), "claude") {
 		return s.cfg.Store.GetUserProfile(ctx, "manual:claude")
@@ -87,59 +83,61 @@ func (s *Service) profile(ctx context.Context, source string) (domain.UserProfil
 }
 
 func (s *Service) Get(ctx context.Context, source string) (domain.UserProfile, string, error) {
-	if !knownSource(sourceID(source, "agent")) {
-		return domain.UserProfile{}, "", domain.ErrNotFound
-	}
 	row, err := s.profile(ctx, source)
+	if err == nil && row.Document.DataID == "" {
+		err = domain.ErrNotFound
+	}
 	if err != nil {
 		return row, "", err
-	}
-	if row.Document.DataID == "" {
-		return row, "", domain.ErrNotFound
 	}
 	scope := engine.Scope{DatasetID: row.Document.DatasetID}
 	item, err := s.cfg.Engine.GetItem(ctx, scope, row.Document.DataID)
 	if err != nil {
 		return row, "", err
 	}
-	body := item.Content
-	body = stripMarker(body)
+	body := stripMarker(item.Content)
 	return row, body, validateBody(body)
 }
 
 func (s *Service) Delete(ctx context.Context, source string) error {
-	if !knownSource(sourceID(source, "agent")) {
-		return domain.ErrNotFound
-	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return engine.ErrUnavailable
-	}
-	id := sourceID(source, "agent")
-	if s.active[id] != nil {
-		s.mu.Unlock()
-		return domain.ErrConflict
-	}
-	row, err := s.profile(ctx, source)
+	op, err := s.beginDelete(ctx, source)
 	if err != nil {
-		s.mu.Unlock()
 		return err
 	}
-	if s.active[row.InstanceID] != nil {
-		s.mu.Unlock()
-		return domain.ErrConflict
-	}
-	op := &operation{row: domain.UserProfile{Status: "saving"}, done: make(chan struct{})}
-	s.active[row.InstanceID] = op
-	s.mu.Unlock()
-	defer s.finish(row.InstanceID, op)
+	defer s.finish(op)
 	ctx = context.WithoutCancel(ctx)
-	if row.Document.DataID != "" {
-		err = s.cfg.Engine.DeleteItem(ctx, engine.Scope{DatasetID: row.Document.DatasetID}, row.Document.DataID)
+	row := op.row
+	if ref := row.Document; ref.DataID != "" {
+		err = s.cfg.Engine.DeleteItem(ctx, engine.Scope{DatasetID: ref.DatasetID}, ref.DataID)
 		if err != nil && !errors.Is(err, engine.ErrNotFound) {
 			return err
 		}
 	}
 	return s.cfg.Store.DeleteUserProfile(ctx, row.InstanceID)
+}
+
+func (s *Service) beginDelete(ctx context.Context, source string) (*operation, error) {
+	id := sourceID(source, "agent")
+	if !knownSource(id) {
+		return nil, domain.ErrNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, engine.ErrUnavailable
+	}
+	if s.active[id] != nil {
+		return nil, domain.ErrConflict
+	}
+	row, err := s.profile(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	if s.active[row.InstanceID] != nil {
+		return nil, domain.ErrConflict
+	}
+	row.Status = "saving"
+	op := &operation{row: row, done: make(chan struct{})}
+	s.active[row.InstanceID] = op
+	return op, nil
 }

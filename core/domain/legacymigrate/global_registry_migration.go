@@ -8,12 +8,17 @@ import (
 
 const operationsModelReceiptDDL = operationsTableStart + operationsWorkKinds + `,'model_receipt')),` +
 	operationsWorkFields + `, receipt_order INTEGER,` + operationsWorkConstraints + `,
+` + modelReceiptConstraint + operationsWorkIndexes + modelReceiptIndex
+
+const modelReceiptConstraint = `
  CHECK(kind<>'model_receipt' OR (
   operation_id IS NOT NULL AND namespace IS NOT NULL AND op_status IS NOT NULL AND
   ((namespace='generation' AND op_status IN ('legacy_object','legacy_other','recorded')) OR
    (namespace='generation_source' AND operation_id='' AND op_status='source'))
  ))
-` + operationsWorkIndexes + `
+`
+
+const modelReceiptIndex = `
 CREATE UNIQUE INDEX idx_operations_model_receipt ON operations(namespace,operation_id) WHERE kind='model_receipt';
 `
 
@@ -64,19 +69,7 @@ func migrateRegistryGlobal(ctx context.Context, tx *sql.Tx) error {
 	if err != nil {
 		return err
 	}
-	if err := execSQL(ctx, tx, `
-		DROP VIEW recall_events;
-		DROP VIEW recall_hits;
-		DROP VIEW recall_query_stats;
-		DROP VIEW generation_validations;
-		DROP VIEW generation_handoffs;
-		DROP VIEW user_profiles;
-		DROP VIEW user_profile_attempts;
-		DROP VIEW tool_graph_jobs;
-		CREATE TEMP TABLE saved_operations AS SELECT `+opsColumns+` FROM operations;
-		DROP TABLE operations;`+operationsModelReceiptDDL+`
-		INSERT INTO operations(`+opsColumns+`) SELECT `+opsColumns+` FROM saved_operations;
-		DROP TABLE saved_operations;`+recallViewsDDL+operationsWorkViews); err != nil {
+	if err := rebuildOperations(ctx, tx, dropOperationsWorkViews, operationsModelReceiptDDL, opsColumns, opsColumns, "", recallViewsDDL+operationsWorkViews); err != nil {
 		return err
 	}
 	if err := execSQL(ctx, tx, `

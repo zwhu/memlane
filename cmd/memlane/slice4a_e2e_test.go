@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +16,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/engine/native"
+	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/mcp"
 )
 
@@ -59,24 +59,17 @@ func TestInSessionRememberEndToEnd(t *testing.T) {
 	require(store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
 	const agentToken = "synthetic-slice4a-token"
 	const managementToken = "synthetic-slice4a-management"
-	stack, err := MountGatewayStack(StackConfig{Store: store, Native: &native.Config{StorePath: root},
-		ManagementToken: managementToken, AgentTokens: map[string]string{"actor": agentToken}})
+	stack, err := MountGatewayStack(StackConfig{Native: &native.Config{StorePath: root}, Config: gateway.Config{Store: store,
+		ManagementToken: managementToken, AgentTokens: map[string]string{"actor": agentToken}}})
 	require(err)
-	t.Cleanup(func() { _ = stack.EngineCloser.Close() })
+	t.Cleanup(func() { _ = stack.Engine.Close() })
 	t.Cleanup(func() { _ = stack.Profiles.Close(context.Background()) })
 	require(stack.Gateway.ApplyActiveGeneration(ctx))
 	request := func(token, path string, body any, status int, out any) {
 		t.Helper()
 		raw, err := json.Marshal(body)
 		require(err)
-		req := httptest.NewRequestWithContext(ctx, "POST", path, strings.NewReader(string(raw)))
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		stack.Gateway.Handler().ServeHTTP(rec, req)
-		if rec.Code != status {
-			t.Fatalf("%s returned %d, want %d", path, rec.Code, status)
-		}
+		rec := testGatewayRequest(t, stack.Gateway.Handler(), "POST", path, token, string(raw), status)
 		if out != nil {
 			require(json.Unmarshal(rec.Body.Bytes(), out))
 		}
@@ -228,7 +221,7 @@ func TestInSessionRememberEndToEnd(t *testing.T) {
 	// This model uses a local harness. The configured completion and worker
 	// still run through the production model and lease APIs.
 	write("UPDATE model_profiles SET provider='custom',model='backup',endpoint=? WHERE is_active=1", provider.URL)
-	_, err = stack.EngineCloser.(*native.Engine).ApplyModel(ctx, engine.ApplyModelRequest{
+	_, err = stack.Engine.ApplyModel(ctx, engine.ApplyModelRequest{
 		OperationID: "fallback-model", GenerationConfig: map[string]any{"mode": "in_session", "provider": "custom", "model": "backup", "endpoint": provider.URL},
 	})
 	require(err)

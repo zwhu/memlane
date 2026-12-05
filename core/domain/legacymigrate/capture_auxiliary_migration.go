@@ -96,18 +96,21 @@ func migrateAuxiliaryRecord(ctx context.Context, tx *sql.Tx, c legacyAuxiliaryRe
 	if c.Status != "pending" {
 		return ErrConflict
 	}
-	item := CaptureInboxItem{ID: "auxiliary:" + c.CaptureKey, ProjectID: c.ProjectID, DatasetID: c.DatasetID, AgentID: c.AgentID, SessionID: c.SessionID,
-		MessageID: c.MessageID, CaptureKey: c.CaptureKey, Kind: "capture_qa", PayloadJSON: c.PayloadJSON, CreatedAt: c.CreatedAt}
-	if err := insertNewCaptureTx(ctx, tx, c.UserID, c.ReceiptHash, item, c.CreatedAt); err != nil {
-		return err
-	}
 	eventAt := c.CreatedAt
 	if event, err := time.Parse(time.RFC3339Nano, payload.Content.Time); err == nil {
 		eventAt = FormatUTCMicro(event)
 	}
-	_, err := recordCaptureArchiveTx(ctx, tx, item.ID, c.CreatedAt, CaptureArchiveInput{EventAt: eventAt, Title: string(title[:min(len(title), 160)]), DeliveryPurpose: "archive_only",
-		PolicyVersion: "legacy_codex_auxiliary", AuxiliaryKind: c.Kind, AuxiliaryTurnID: c.TurnID, StopHash: c.StopHash, AnswerHash: c.AnswerHash, QuestionHash: c.QuestionHash})
-	return err
+	return insertError(execSQL(ctx, tx, `INSERT INTO conversation(
+  id,project_id,dataset_id,agent_id,session_id,message_id,capture_key,user_id,payload_sha256,
+  kind,payload_json,status,receipt_status,receipt_updated_at,created_at,updated_at,
+  capture_phase,capture_phase_at,extract_work_phase,extract_work_phase_at,
+  archive_state,archived_at,event_at,archive_title,delivery_purpose,delivery_policy_version,
+  archive_auxiliary_kind,auxiliary_turn_id,auxiliary_stop_hash,auxiliary_answer_hash,auxiliary_question_hash)
+  VALUES(?,?,?,?,?,?,?,?,?,'capture_qa',?,'succeeded','pending',?,?,?,
+    'historical_unknown',?,'not_required',?,'available',?,?,?,'archive_only','legacy_codex_auxiliary',?,?,?,?,?)`,
+		"auxiliary:"+c.CaptureKey, c.ProjectID, c.DatasetID, c.AgentID, c.SessionID, c.MessageID, c.CaptureKey, c.UserID, c.ReceiptHash,
+		c.PayloadJSON, c.CreatedAt, c.CreatedAt, c.CreatedAt, c.CreatedAt, c.CreatedAt,
+		c.CreatedAt, defaultText(eventAt, c.CreatedAt), string(title[:min(len(title), 160)]), c.Kind, c.TurnID, c.StopHash, c.AnswerHash, c.QuestionHash))
 }
 
 func migrateAuxiliaryTombstone(ctx context.Context, tx *sql.Tx, c legacyAuxiliaryRecord) error {
@@ -141,3 +144,6 @@ func migrateAuxiliaryTombstone(ctx context.Context, tx *sql.Tx, c legacyAuxiliar
 func auxiliaryArchiveDigest(value string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
 }
+
+const captureWorkAllowed = `NOT (archive_auxiliary_kind<>'' AND (archive_state<>'available' OR
+	(delivery_purpose='archive_only' AND archive_manual_requested_at='')))`

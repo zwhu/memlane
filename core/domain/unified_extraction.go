@@ -173,14 +173,14 @@ func (s *Store) BeginSessionExtractionRequest(ctx context.Context, p SessionFlus
 }
 
 func beginUnifiedExtractionRequest(ctx context.Context, tx *sql.Tx, p SessionFlushJob) error {
-	if err := checkUnifiedExtraction(ctx, tx, p, nil, false, true); err != nil {
+	if err := checkUnifiedExtraction(ctx, tx, p, true); err != nil {
 		return err
 	}
 	return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET meta_json=json_set(meta_json,'$.extract_request_started_at',?5)
 		WHERE `+unifiedExtractionBatch+` AND extract_phase='claimed'`, p.ID, p.AttemptID, p.ProjectID, p.DatasetID, NowUTCMicro()))
 }
 
-func checkUnifiedExtraction(ctx context.Context, db sqlReader, p SessionFlushJob, ids []string, documents, checkTool bool) error {
+func checkUnifiedExtraction(ctx context.Context, db sqlReader, p SessionFlushJob, checkTool bool) error {
 	var active bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND dataset_id=? AND kind='project'
 		AND status='active' AND is_protected=0)`, p.ProjectID, p.DatasetID).Scan(&active); err != nil {
@@ -190,13 +190,13 @@ func checkUnifiedExtraction(ctx context.Context, db sqlReader, p SessionFlushJob
 		return ErrForbidden
 	}
 	type member struct {
-		entry, doc, agent, kind, purpose string
-		automatic                        bool
+		agent, kind, purpose string
+		automatic            bool
 	}
 	members, err := queryList(ctx, db, func(row scanner) (m member, err error) {
-		err = row.Scan(&m.entry, &m.doc, &m.agent, &m.kind, &m.purpose, &m.automatic)
+		err = row.Scan(&m.agent, &m.kind, &m.purpose, &m.automatic)
 		return
-	}, `SELECT entry_id,coalesce(nullif(json_extract(meta_json,'$.document_id'),''),entry_id),agent_id,kind,delivery_purpose,
+	}, `SELECT agent_id,kind,delivery_purpose,
 		coalesce(json_extract(meta_json,'$.policy_version'),'')<>'' AND coalesce(json_extract(meta_json,'$.manual_requested_at'),'')=''
 		FROM messages WHERE `+unifiedExtractionBatch, p.ID, p.AttemptID, p.ProjectID, p.DatasetID)
 	if err != nil {
@@ -205,30 +205,17 @@ func checkUnifiedExtraction(ctx context.Context, db sqlReader, p SessionFlushJob
 	if len(members) == 0 {
 		return ErrForbidden
 	}
-	checked := map[string]bool{}
 	actors := map[string]bool{}
 	toolEvidence := false
 	for _, m := range members {
-		if documents {
-			checked[m.doc] = true
-		} else {
-			checked[m.entry] = true
-		}
 		if m.agent != "" {
 			actors[m.agent] = actors[m.agent] || m.automatic
-		} else if documents {
-			return ErrForbidden
 		}
 		if checkTool && m.kind == "capture_trace" && m.purpose != "archive_only" {
 			toolEvidence = true
 		}
 		if checkTool && m.kind == "capture_trace" && m.purpose == "archive_only" && m.automatic {
 			return ErrToolGraphScopeRevoked
-		}
-	}
-	for _, id := range ids {
-		if id == "" || !checked[id] {
-			return ErrForbidden
 		}
 	}
 	if toolEvidence {
@@ -253,19 +240,15 @@ func checkUnifiedExtraction(ctx context.Context, db sqlReader, p SessionFlushJob
 }
 
 func (s *Store) MarkSessionExtractionDispatched(ctx context.Context, p SessionFlushJob) error {
-	return s.markUnifiedExtractionPhase(ctx, p, "dispatched", "claimed", "$.extract_dispatched_at")
-}
-
-func (s *Store) markUnifiedExtractionPhase(ctx context.Context, p SessionFlushJob, phase, from, key string) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if err := checkUnifiedExtraction(ctx, tx, p, nil, false, phase == "engine_started"); err != nil {
+		if err := checkUnifiedExtraction(ctx, tx, p, false); err != nil {
 			return err
 		}
 		stamp := NowUTCMicro()
-		return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET extract_phase=?5,
-			meta_json=json_set(meta_json,?6,?7,'$.extract_phase_at',?7) WHERE `+unifiedExtractionBatch+
-			` AND (extract_phase=?8 OR (extract_phase='dispatched' AND ?5='engine_started'))`,
-			p.ID, p.AttemptID, p.ProjectID, p.DatasetID, phase, key, stamp, from))
+		return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET extract_phase='dispatched',
+			meta_json=json_set(meta_json,'$.extract_dispatched_at',?5,'$.extract_phase_at',?5) WHERE `+unifiedExtractionBatch+
+			` AND extract_phase='claimed'`,
+			p.ID, p.AttemptID, p.ProjectID, p.DatasetID, stamp))
 	})
 }
 

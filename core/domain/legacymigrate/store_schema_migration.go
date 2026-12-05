@@ -8,38 +8,15 @@ import (
 
 func migrateStoreSchema(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 3 {
-		for _, table := range []struct {
-			name    string
-			columns []string
-		}{
-			{"projects", []string{"auto_capture_reason", "auto_capture_actor"}},
-			{"capture_inbox", []string{"last_error_at"}},
-		} {
-			existing, err := queryList(ctx, tx, func(row scanner) (string, error) {
-				var name string
-				var cid, required, primaryKey int
-				var fieldType string
-				var defaultValue sql.NullString
-				err := row.Scan(&cid, &name, &fieldType, &required, &defaultValue, &primaryKey)
-				return name, err
-			}, "PRAGMA table_info("+table.name+")")
-			if err != nil {
-				return fmt.Errorf("inspect %s columns: %w", table.name, err)
-			}
-			present := make(map[string]bool, len(existing))
-			for _, column := range existing {
-				present[column] = true
-			}
-			for _, column := range table.columns {
-				if present[column] {
-					continue
-				}
-				if err := execSQL(ctx, tx, "ALTER TABLE "+table.name+" ADD COLUMN "+column+" TEXT NOT NULL DEFAULT ''"); err != nil {
-					return fmt.Errorf("migrate %s.%s: %w", table.name, column, err)
-				}
-			}
+		const text = "TEXT NOT NULL DEFAULT ''"
+		if err := addMissingColumns(ctx, tx, "projects", schemaColumn{"auto_capture_reason", text}, schemaColumn{"auto_capture_actor", text}); err != nil {
+			return err
+		}
+		if err := addMissingColumns(ctx, tx, "capture_inbox", schemaColumn{"last_error_at", text}); err != nil {
+			return err
 		}
 	}
+
 	if version < 4 {
 		if err := execSQL(ctx, tx, sessionRelationsDDL); err != nil {
 			return fmt.Errorf("migrate session_relations: %w", err)
@@ -83,8 +60,8 @@ DROP INDEX IF EXISTS idx_catalog_docs_unread;
 		return fmt.Errorf("remove retired reading state: %w", err)
 	}
 	for _, column := range []string{"created_at_invalid", "doc_seq"} {
-		var exists bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('catalog_docs') WHERE name=?)", column).Scan(&exists); err != nil {
+		exists, err := columnExists(ctx, tx, "catalog_docs", column)
+		if err != nil {
 			return fmt.Errorf("inspect catalog_docs.%s: %w", column, err)
 		}
 		if exists {
@@ -97,35 +74,12 @@ DROP INDEX IF EXISTS idx_catalog_docs_unread;
 }
 
 func migrateSessionFlushToV7(ctx context.Context, tx *sql.Tx) error {
-	existing, err := queryList(ctx, tx, func(row scanner) (string, error) {
-		var name string
-		var cid, required, primaryKey int
-		var fieldType string
-		var defaultValue sql.NullString
-		err := row.Scan(&cid, &name, &fieldType, &required, &defaultValue, &primaryKey)
-		return name, err
-	}, "PRAGMA table_info(session_flush_jobs)")
-	if err != nil {
-		return fmt.Errorf("inspect session_flush_jobs columns for v7: %w", err)
-	}
-	present := make(map[string]bool, len(existing))
-	for _, col := range existing {
-		present[col] = true
-	}
-	for _, col := range []struct {
-		name string
-		ddl  string
-	}{
-		{"ready_at", "TEXT NOT NULL DEFAULT ''"},
-		{"first_queued_at", "TEXT NOT NULL DEFAULT ''"},
-		{"pending_qa_count", "INTEGER NOT NULL DEFAULT 0"},
-	} {
-		if present[col.name] {
-			continue
-		}
-		if err := execSQL(ctx, tx, "ALTER TABLE session_flush_jobs ADD COLUMN "+col.name+" "+col.ddl); err != nil {
-			return fmt.Errorf("migrate session_flush_jobs.%s: %w", col.name, err)
-		}
+	if err := addMissingColumns(ctx, tx, "session_flush_jobs",
+		schemaColumn{"ready_at", "TEXT NOT NULL DEFAULT ''"},
+		schemaColumn{"first_queued_at", "TEXT NOT NULL DEFAULT ''"},
+		schemaColumn{"pending_qa_count", "INTEGER NOT NULL DEFAULT 0"},
+	); err != nil {
+		return err
 	}
 	return execSQL(ctx, tx, `CREATE INDEX IF NOT EXISTS idx_session_flush_jobs_ready ON session_flush_jobs(status,ready_at,updated_at)`)
 }
@@ -152,23 +106,9 @@ CREATE INDEX IF NOT EXISTS idx_capture_inbox_claim ON capture_inbox(status,creat
 		return fmt.Errorf("migrate capture_inbox to v6: %w", err)
 	}
 
-	flushCols, err := queryList(ctx, tx, func(row scanner) (string, error) {
-		var name string
-		var cid, required, primaryKey int
-		var fieldType string
-		var defaultValue sql.NullString
-		err := row.Scan(&cid, &name, &fieldType, &required, &defaultValue, &primaryKey)
-		return name, err
-	}, "PRAGMA table_info(session_flush_jobs)")
+	hasFlushLastErrorAt, err := columnExists(ctx, tx, "session_flush_jobs", "last_error_at")
 	if err != nil {
 		return fmt.Errorf("inspect session_flush_jobs columns: %w", err)
-	}
-	hasFlushLastErrorAt := false
-	for _, col := range flushCols {
-		if col == "last_error_at" {
-			hasFlushLastErrorAt = true
-			break
-		}
 	}
 	flushLastErrorAtExpr := "''"
 	if hasFlushLastErrorAt {
@@ -254,14 +194,131 @@ func normalizeStoredProjectUUIDsTx(ctx context.Context, tx *sql.Tx) error {
 }
 
 func migrateAgentModelSelection(ctx context.Context, tx *sql.Tx) error {
-	for _, column := range []string{"agent_model_mode", "reasoning_effort"} {
-		var exists bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('generation_profiles') WHERE name=?)", column).Scan(&exists); err != nil {
+	const text = "TEXT NOT NULL DEFAULT ''"
+	return addMissingColumns(ctx, tx, "generation_profiles",
+		schemaColumn{"agent_model_mode", text}, schemaColumn{"reasoning_effort", text})
+}
+
+type migrationStep struct {
+	version int
+	name    string
+	apply   func(context.Context, *sql.Tx) error
+}
+
+func runMigrationSteps(ctx context.Context, tx *sql.Tx, current int, steps []migrationStep) error {
+	for _, step := range steps {
+		if current >= step.version {
+			continue
+		}
+		if err := step.apply(ctx, tx); err != nil {
+			if step.name != "" {
+				return fmt.Errorf("%s: %w", step.name, err)
+			}
 			return err
 		}
-		if !exists {
-			if err := execSQL(ctx, tx, "ALTER TABLE generation_profiles ADD COLUMN "+column+" TEXT NOT NULL DEFAULT ''"); err != nil {
+	}
+	return nil
+}
+
+func migrateUnpublishedStore(ctx context.Context, tx *sql.Tx, version int) (string, error) {
+	// Bootstrap the historical sources before the conversions that read them.
+	for _, source := range []struct {
+		version int
+		ddl     string
+	}{
+		{21, storeBaseDDL},
+		{20, operationsWorkSourcesDDL},
+		{19, recallDDL + operationsHistoryDDL},
+		{18, catalogDDL + provenanceDDL + recallDocCountsDDL},
+		{17, captureMessagesDDL + conversationSessionsDDL},
+		{16, legacySessionDDL},
+	} {
+		if version < source.version {
+			if err := execSQL(ctx, tx, source.ddl); err != nil {
+				return "", err
+			}
+		}
+	}
+	if version > 0 && version < 9 {
+		if err := execSQL(ctx, tx, captureDDL); err != nil {
+			return "", err
+		}
+		if err := migrateStoreSchema(ctx, tx, version); err != nil {
+			return "", err
+		}
+	}
+
+	// The order follows the dependencies between the historical tables.
+	if err := runMigrationSteps(ctx, tx, version, []migrationStep{
+		{16, "", migrateConversationSessions},
+		{10, "", migrateCaptureArchive},
+		{11, "", migrateAuxiliaryArchiveSchema},
+		{12, "", func(ctx context.Context, tx *sql.Tx) error {
+			return execSQL(ctx, tx, `
+				ALTER TABLE capture_messages ADD COLUMN extract_reminder_ignored_at TEXT NOT NULL DEFAULT '';
+				ALTER TABLE capture_messages ADD COLUMN extract_reminder_ignored_fingerprint TEXT NOT NULL DEFAULT '';
+			`)
+		}},
+		{13, "", migrateAgentModelSelection},
+		{14, "", func(ctx context.Context, tx *sql.Tx) error {
+			if version == 0 {
+				return nil
+			}
+			return migrateCatalogStates(ctx, tx)
+		}},
+		{15, "", func(ctx context.Context, tx *sql.Tx) error {
+			if version == 0 {
+				return nil
+			}
+			if err := execSQL(ctx, tx, retiredHistorySourceDDL); err != nil {
 				return err
+			}
+			return archiveRetiredHistory(ctx, tx)
+		}},
+		{17, "", migrateConversationMessages},
+		{11, "", migrateAuxiliaryArchiveRows},
+		{18, "", migrateCatalogDocuments},
+		{19, "", migrateOperationsRecall},
+		{20, "", migrateOperationsWork},
+	}); err != nil {
+		return "", err
+	}
+	now := NowUTCNS()
+	if version < 21 {
+		if err := migrateRegistryRows(ctx, tx); err != nil {
+			return "", err
+		}
+		if err := execSQL(ctx, tx, `
+			INSERT INTO registry(record_kind,access,capture,auto_process) VALUES('defaults','maintain',1,1)
+				`+registrySingletonConflict+` DO NOTHING;
+			INSERT INTO registry(record_kind,updated_at) VALUES('generation_state',?)
+				`+registrySingletonConflict+` DO NOTHING;`, now); err != nil {
+			return "", err
+		}
+	}
+	if version < 22 {
+		return now, migrateRegistryGlobal(ctx, tx)
+	}
+	return now, nil
+}
+
+type schemaColumn struct{ name, ddl string }
+
+func columnExists(ctx context.Context, tx *sql.Tx, table, column string) (exists bool, err error) {
+	err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)", table, column).Scan(&exists)
+	return
+}
+
+// Identifiers and definitions are fixed by the corresponding migration.
+func addMissingColumns(ctx context.Context, tx *sql.Tx, table string, columns ...schemaColumn) error {
+	for _, column := range columns {
+		exists, err := columnExists(ctx, tx, table, column.name)
+		if err != nil {
+			return fmt.Errorf("inspect %s.%s: %w", table, column.name, err)
+		}
+		if !exists {
+			if err := execSQL(ctx, tx, "ALTER TABLE "+table+" ADD COLUMN "+column.name+" "+column.ddl); err != nil {
+				return fmt.Errorf("add %s.%s: %w", table, column.name, err)
 			}
 		}
 	}

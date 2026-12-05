@@ -143,24 +143,9 @@ func InspectV30(ctx context.Context, root string, verify bool) (out V30Inspectio
 }
 
 func v30TableCounts(ctx context.Context, db *sql.DB) (map[string]int, error) {
-	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_list
- WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	names, err := readStringGatewayRows(ctx, db, `SELECT name FROM pragma_table_list
+  WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 	if err != nil {
-		return nil, err
-	}
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		names = append(names, name)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	out := make(map[string]int, len(names))

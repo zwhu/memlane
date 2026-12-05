@@ -178,7 +178,7 @@ func ListStoredAgents(ctx context.Context, path string) ([]Agent, error) {
 	if err := privatesqlite.CheckPath(path); err != nil {
 		return nil, err
 	}
-	db, err := openUnifiedReader(path, false)
+	db, err := openUnifiedReader(path)
 	if err != nil {
 		return nil, err
 	}

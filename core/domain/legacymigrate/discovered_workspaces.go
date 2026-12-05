@@ -10,17 +10,12 @@ const discoveredWorkspaceStatusCheck = `op_status IS NOT NULL AND op_status IN (
 
 const operationsDiscoveredWorkspaceDDL = operationsTableStart + operationsWorkKinds + `,'model_receipt','discovered_workspace')),` +
 	operationsWorkFields + `, receipt_order INTEGER,` + operationsWorkConstraints + `,
- CHECK(kind<>'model_receipt' OR (
-  operation_id IS NOT NULL AND namespace IS NOT NULL AND op_status IS NOT NULL AND
-  ((namespace='generation' AND op_status IN ('legacy_object','legacy_other','recorded')) OR
-   (namespace='generation_source' AND operation_id='' AND op_status='source'))
- )),
+` + modelReceiptConstraint + `,
  CHECK(kind<>'discovered_workspace' OR (
   operation_id IS NOT NULL AND operation_id<>'' AND
   ` + discoveredWorkspaceStatusCheck + `
  ))
-` + operationsWorkIndexes + `
-CREATE UNIQUE INDEX idx_operations_model_receipt ON operations(namespace,operation_id) WHERE kind='model_receipt';
+` + operationsWorkIndexes + modelReceiptIndex + `
 CREATE UNIQUE INDEX idx_operations_discovered_workspace ON operations(operation_id) WHERE kind='discovered_workspace';
 CREATE INDEX idx_operations_discovered_workspace_pending ON operations(updated_at DESC,operation_id) WHERE kind='discovered_workspace' AND op_status='pending';
 `
@@ -44,20 +39,6 @@ func migrateDiscoveredWorkspaces(ctx context.Context, tx *sql.Tx) error {
 			break
 		}
 	}
-	return execSQL(ctx, tx, `
-		DROP VIEW IF EXISTS discovered_workspaces;
-		DROP VIEW IF EXISTS recall_events;
-		DROP VIEW IF EXISTS recall_hits;
-		DROP VIEW IF EXISTS recall_query_stats;
-		DROP VIEW IF EXISTS generation_validations;
-		DROP VIEW IF EXISTS generation_handoffs;
-		DROP VIEW IF EXISTS user_profiles;
-		DROP VIEW IF EXISTS user_profile_attempts;
-		DROP VIEW IF EXISTS tool_graph_jobs;
-		CREATE TEMP TABLE saved_operations AS SELECT `+opsColumns+` FROM operations;
-		DROP TABLE operations;`+operationsDiscoveredWorkspaceDDL+`
-		INSERT INTO operations(`+opsColumns+`)
-		SELECT `+strings.Join(selectColumns, ",")+` FROM saved_operations
-		ORDER BY (kind='recall') DESC, rid ASC;
-		DROP TABLE saved_operations;`+recallViewsDDL+operationsWorkViews+discoveredWorkspacesView)
+	return rebuildOperations(ctx, tx, `DROP VIEW IF EXISTS discovered_workspaces;`+strings.ReplaceAll(dropOperationsWorkViews, "DROP VIEW ", "DROP VIEW IF EXISTS "),
+		operationsDiscoveredWorkspaceDDL, opsColumns, strings.Join(selectColumns, ","), " ORDER BY (kind='recall') DESC, rid ASC", recallViewsDDL+operationsWorkViews+discoveredWorkspacesView)
 }

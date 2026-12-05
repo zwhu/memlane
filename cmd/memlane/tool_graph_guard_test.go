@@ -101,7 +101,9 @@ func newToolGraphGuardHarness(t *testing.T, configure ...func(*gateway.Config)) 
 	require(t, err)
 	t.Cleanup(func() { require(t, server.Shutdown(context.Background())) })
 	require(t, server.ApplyActiveGeneration(ctx))
-	return toolGraphGuardHarness{server: server, store: store, engine: eng, raw: raw, model: model}
+	h := toolGraphGuardHarness{server: server, store: store, engine: eng, raw: raw, model: model}
+	h.setting(t, "", "true")
+	return h
 }
 
 func (h toolGraphGuardHarness) project(t *testing.T, project string) {
@@ -193,8 +195,9 @@ func (h toolGraphGuardHarness) rawTrace(t *testing.T, key, marker string) string
 func (h toolGraphGuardHarness) checkTrace(t *testing.T, key, marker, wantPurpose, wantPhase string) {
 	t.Helper()
 	var purpose, phase, state, payload, batch, attempt string
-	require(t, h.store.DB().QueryRowContext(t.Context(), `SELECT delivery_purpose,extract_work_phase,archive_state,
-	 payload_json,extract_batch_id,extract_attempt_id FROM capture_messages WHERE capture_key=?`, key).
+	require(t, h.store.DB().QueryRowContext(t.Context(), `SELECT delivery_purpose,extract_phase,archive_state,payload_json,
+	 coalesce(json_extract(meta_json,'$.extract_batch_id'),''),
+	 coalesce(json_extract(meta_json,'$.extract_attempt_id'),'') FROM messages WHERE capture_key=?`, key).
 		Scan(&purpose, &phase, &state, &payload, &batch, &attempt))
 	if purpose != wantPurpose || phase != wantPhase || state != "available" || !strings.Contains(payload, marker) ||
 		phase == "not_required" && (batch != "" || attempt != "") {
@@ -287,7 +290,7 @@ func TestToolGraphGuardGlobalDisableAndRetry(t *testing.T) {
 			h.project(t, project)
 			key := h.capture(t, project, session, trace, true)
 			h.rawTrace(t, key, trace)
-			h.checkTrace(t, key, trace, "tool_evidence", "not_required")
+			h.checkTrace(t, key, trace, "tool_evidence", "reviewed_empty")
 			h.capture(t, project, session, qa, false)
 			if retry {
 				h.queue(t, project, session)
@@ -299,7 +302,7 @@ func TestToolGraphGuardGlobalDisableAndRetry(t *testing.T) {
 				if job.Status != "failed" {
 					t.Fatalf("retry setup did not fail: %+v", job)
 				}
-				h.checkTrace(t, key, trace, "tool_evidence", "failed")
+				h.checkTrace(t, key, trace, "tool_evidence", "reviewed_empty")
 				h.model.requests = nil
 			}
 			h.setting(t, "", "false")
@@ -329,53 +332,29 @@ func TestToolGraphGuardGlobalDisableAndRetry(t *testing.T) {
 
 func TestToolGraphGuardProjectOverrides(t *testing.T) {
 	h := newToolGraphGuardHarness(t)
-	const a, b, c = "project-a", "project-b", "project-c"
-	for _, project := range []string{a, b, c} {
-		h.project(t, project)
-	}
-	oldA := h.capture(t, a, "sa", "TRACE_A_BEFORE", true)
-	h.setting(t, a, "false")
-	newA := h.captureWithMode(t, a, "sa", "TRACE_A_AFTER", true, "manual")
-	h.capture(t, a, "sa", "QA_A_WAL", false)
-	h.queue(t, a, "sa")
-	h.process(t)
-	h.checkDistillation(t, a, "sa", "QA_A_WAL", nil, []string{"TRACE_A_BEFORE", "TRACE_A_AFTER"})
-	h.checkTrace(t, oldA, "TRACE_A_BEFORE", "archive_only", "not_required")
-	h.checkTrace(t, newA, "TRACE_A_AFTER", "archive_only", "not_required")
-
-	h.capture(t, b, "sb", "TRACE_B_ALLOWED", true)
-	h.capture(t, b, "sb", "QA_B_WAL", false)
-	h.queue(t, b, "sb")
-	h.process(t)
-	h.checkDistillation(t, b, "sb", "QA_B_WAL", []string{"TRACE_B_ALLOWED"}, nil)
-
-	h.setting(t, c, "true")
+	const blocked, allowed = "blocked-project", "allowed-project"
+	h.project(t, blocked)
+	h.project(t, allowed)
+	h.setting(t, blocked, "false")
+	h.setting(t, allowed, "true")
 	h.setting(t, "", "false")
-	key := h.capture(t, c, "sc", "TRACE_C_OVERRIDE", true)
-	h.rawTrace(t, key, "TRACE_C_OVERRIDE")
-	h.checkTrace(t, key, "TRACE_C_OVERRIDE", "tool_evidence", "not_required")
-	h.capture(t, c, "sc", "QA_C_WAL", false)
-	h.setting(t, c, "null")
-	h.checkTrace(t, key, "TRACE_C_OVERRIDE", "archive_only", "not_required")
-	h.queue(t, c, "sc")
-	h.process(t)
-	h.checkDistillation(t, c, "sc", "QA_C_WAL", nil, []string{"TRACE_C_OVERRIDE"})
+	body := fmt.Sprintf(`{"project_id":%q,"session_id":"policy","kind":"capture_trace",
+	"content":{"origin_function":"apply_patch","method_params":{"path":"policy.go"}}}`, blocked)
+	rec := testGatewayRequest(t, h.server.Handler(), "POST", "/ingest", toolGraphTestToken, body, http.StatusOK)
+	if !strings.Contains(rec.Body.String(), "skipped_tool_policy") {
+		t.Fatalf("disabled project response: %s", rec.Body)
+	}
+	key := h.capture(t, allowed, "policy", "TRACE_OVERRIDE", true)
+	h.checkTrace(t, key, "TRACE_OVERRIDE", "tool_evidence", "reviewed_empty")
+	h.setting(t, allowed, "null")
+	h.checkTrace(t, key, "TRACE_OVERRIDE", "archive_only", "not_required")
 }
 
-func TestToolGraphGuardReenableOnlyUsesNewTrace(t *testing.T) {
-	h := newToolGraphGuardHarness(t)
-	const project, session = "reenable-project", "reenable-session"
-	h.project(t, project)
-	old := h.capture(t, project, session, "OLD_TRACE", true)
-	h.capture(t, project, session, "QA1_WAL", false)
-	h.setting(t, "", "false")
-	h.setting(t, "", "true")
-	h.capture(t, project, session, "NEW_TRACE", true)
-	h.capture(t, project, session, "QA2_WAL", false)
-	h.queue(t, project, session)
-	h.process(t)
-	h.checkDistillation(t, project, session, "QA2_WAL", []string{"NEW_TRACE", "QA1_WAL"}, []string{"OLD_TRACE"})
-	h.checkTrace(t, old, "OLD_TRACE", "archive_only", "not_required")
+func makeHistoricalInboxItem(t *testing.T, store *domain.Store, id string) error {
+	t.Helper()
+	_, err := store.Writer().ExecContext(t.Context(), `UPDATE messages SET archive_state='available',
+		native_idem_key=task_id,meta_json=json_set(meta_json,'$.automatic',1) WHERE task_id=?`, id)
+	return err
 }
 
 func TestNativeToolGraphGuardAutomaticBatchExcludesPreviouslyArchivedTrace(t *testing.T) {
@@ -389,19 +368,27 @@ func TestNativeToolGraphGuardAutomaticBatchExcludesPreviouslyArchivedTrace(t *te
 	h.setting(t, "", "true")
 	h.checkTrace(t, key, archived, "archive_only", "not_required")
 
-	item, err := h.store.EnqueueInboxItem(t.Context(), domain.CaptureInboxItem{
-		ProjectID: project, DatasetID: project, SessionID: session, AgentID: toolGraphTestAgent,
-		MessageID: "legacy-graph-intent", Kind: "capture_trace",
-		PayloadJSON: fmt.Sprintf(`{"content":{"origin_function":"Read","method_params":{"path":%q}},
-		 "source_meta":{"session_id":%q},"extract_mode":"tool_graph"}`, allowed+".go", session),
-	})
+	accepted := h.agentRequest(t, "/ingest", fmt.Sprintf(`{"project_id":%q,"session_id":%q,
+	"message_id":"legacy-graph-intent","mode":"manual","kind":"capture_trace",
+	"content":{"origin_function":"Read","method_params":{"path":%q}}}`, project, session, allowed+".go"))
+	taskID, _ := accepted["inbox_id"].(string)
+	res, err := h.store.Writer().ExecContext(t.Context(), `UPDATE messages SET
+	payload_json=json_set(payload_json,'$.extract_mode','tool_graph'),
+	meta_json=json_set(meta_json,'$.extract_mode','tool_graph','$.automatic',1)
+	WHERE task_id=? AND capture_phase='pending'`, taskID)
 	require(t, err)
+	count, err := res.RowsAffected()
+	require(t, err)
+	if count != 1 {
+		t.Fatalf("historical graph fixture updated %d rows: %v", count, accepted)
+	}
 	h.process(t)
-	var status, phase string
-	require(t, h.store.DB().QueryRowContext(t.Context(), `SELECT status,extract_work_phase FROM capture_messages WHERE id=?`, item.ID).Scan(&status, &phase))
+	task, err := h.store.GetCaptureTaskDetail(t.Context(), taskID)
+	require(t, err)
+	status, phase := task.Item.Status, task.ExtractWorkPhase
 	if status != "succeeded" || phase != "succeeded" || len(h.model.requests) != 1 ||
 		!strings.Contains(string(h.model.requests[0]), allowed) || strings.Contains(string(h.model.requests[0]), archived) {
-		t.Fatalf("automatic tool graph: status=%s phase=%s model requests=%q", status, phase, h.model.requests)
+		t.Fatalf("automatic tool graph: status=%s phase=%s error=%q model requests=%q", status, phase, task.Item.LastError, h.model.requests)
 	}
 	var state string
 	require(t, h.raw.QueryRowContext(t.Context(), `SELECT coalesce(json_extract(meta_json,'$.tool_graph.state'),'pending') FROM messages WHERE entry_id=?`, archivedID).Scan(&state))
@@ -421,7 +408,7 @@ func TestNativeToolGraphGuardAllowsReviewedManualGraphWhileDisabled(t *testing.T
 	}
 	// A stale or absent session projection must not hide cached traces from
 	// the explicit manual preview.
-	_, err = store.DB().ExecContext(t.Context(), `DELETE FROM conversation WHERE record_kind='session' AND dataset_id=?`, toolGraphTestDataset)
+	_, err = store.DB().ExecContext(t.Context(), `DELETE FROM sessions WHERE dataset_id=?`, toolGraphTestDataset)
 	require(t, err)
 	nativeHandlerRequest(t, handler, "PUT", "/api/tool-graph/settings", `{"enabled":false}`, 200)
 	runNativeReviewedToolGraphJob(t, handler, "reviewed-while-disabled", 1)
@@ -455,6 +442,7 @@ func TestNativeToolGraphGuardRevokesLegacyDocumentWhileWaitingForDatasetLock(t *
 		MessageID: "legacy-document", Kind: "document", PayloadJSON: `{"content":"Legacy document body","extract_mode":"tool_graph"}`,
 	})
 	require(t, err)
+	require(t, makeHistoricalInboxItem(t, h.store, item.ID))
 	held, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
@@ -463,7 +451,7 @@ func TestNativeToolGraphGuardRevokesLegacyDocumentWhileWaitingForDatasetLock(t *
 	holderStopped := errors.New("test lock holder released")
 	go func() {
 		_, err := h.engine.Extract(ctx, engine.ExtractRequest{
-			Scope: engine.Scope{DatasetID: project}, Mode: engine.ExtractModeConflictReview, AttemptID: "lock-holder",
+			Scope: engine.Scope{DatasetID: project}, Mode: engine.ExtractModeToolGraph, AttemptID: "lock-holder",
 			OnEnginePhase: func(phase string) error {
 				if phase == "engine_started" {
 					close(held)

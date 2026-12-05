@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -91,41 +92,9 @@ func writePythonJSONValue(buf *bytes.Buffer, v any) error {
 		buf.WriteString(s)
 		return nil
 	case map[string]string:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		buf.WriteByte('{')
-		for i, k := range keys {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			writePythonJSONString(buf, k)
-			buf.WriteByte(':')
-			writePythonJSONString(buf, val[k])
-		}
-		buf.WriteByte('}')
-		return nil
+		return writePythonJSONObject(buf, val)
 	case map[string]any:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		buf.WriteByte('{')
-		for i, k := range keys {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			writePythonJSONString(buf, k)
-			buf.WriteByte(':')
-			if err := writePythonJSONValue(buf, val[k]); err != nil {
-				return err
-			}
-		}
-		buf.WriteByte('}')
-		return nil
+		return writePythonJSONObject(buf, val)
 	case []any:
 		buf.WriteByte('[')
 		for i, item := range val {
@@ -153,6 +122,22 @@ func writePythonJSONValue(buf *bytes.Buffer, v any) error {
 		}
 		return writePythonJSONValue(buf, normalized)
 	}
+}
+
+func writePythonJSONObject[V any](buf *bytes.Buffer, values map[string]V) error {
+	buf.WriteByte('{')
+	for i, key := range slices.Sorted(maps.Keys(values)) {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		writePythonJSONString(buf, key)
+		buf.WriteByte(':')
+		if err := writePythonJSONValue(buf, values[key]); err != nil {
+			return err
+		}
+	}
+	buf.WriteByte('}')
+	return nil
 }
 
 func writePythonJSONString(buf *bytes.Buffer, s string) {
@@ -268,7 +253,7 @@ func (e *Engine) FinishHandoffAndApply(ctx context.Context, r ModelHandoffRecord
 			return err
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE ops_records SET status='applied',payload_json=json_set(payload_json,'$.is_current',1),updated_at=? WHERE kind='model_handoff' AND scope_id='native' AND ref_id=? AND status='running'`, s.UpdatedAt, r.OperationID)
-		return requireToolGraphRows(res, err, 1)
+		return requireAffectedRows(res, err, 1, toolGraphScopeChanged())
 	})
 }
 

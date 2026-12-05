@@ -229,29 +229,11 @@ func prepareSQLiteFileAt(dirFD int, fullPath, name string) (unix.Stat_t, error) 
 			if st.Mode&unix.S_IFMT != unix.S_IFREG {
 				return unix.Stat_t{}, fmt.Errorf("SQLite entry %q must be a regular file", fullPath)
 			}
-			if st.Mode&0o7777 != 0o600 {
-				err := unix.Fchmodat(dirFD, name, 0o600, unix.AT_SYMLINK_NOFOLLOW)
-				if errors.Is(err, unix.ENOENT) {
-					continue
-				}
-				if err != nil {
-					return unix.Stat_t{}, err
-				}
-				var updated unix.Stat_t
-				err = unix.Fstatat(dirFD, name, &updated, unix.AT_SYMLINK_NOFOLLOW)
-				if errors.Is(err, unix.ENOENT) {
-					continue
-				}
-				if err != nil {
-					return unix.Stat_t{}, err
-				}
-				if updated.Mode&unix.S_IFMT != unix.S_IFREG || updated.Mode&0o7777 != 0o600 ||
-					updated.Dev != st.Dev || updated.Ino != st.Ino {
-					return unix.Stat_t{}, fmt.Errorf("invalid or replaced SQLite file %q", fullPath)
-				}
-				st = updated
+			secured, err := secureExistingFileAt(dirFD, fullPath, name, st)
+			if errors.Is(err, unix.ENOENT) {
+				continue
 			}
-			return st, nil
+			return secured, err
 		}
 		if !errors.Is(err, unix.ENOENT) {
 			return unix.Stat_t{}, fmt.Errorf("open SQLite file %q: %w", fullPath, err)
@@ -308,21 +290,29 @@ func VerifyFiles(path string, expectedDir, expectedMain *unix.Stat_t) error {
 		if suffix == "" && expectedMain != nil && (st.Dev != expectedMain.Dev || st.Ino != expectedMain.Ino) {
 			return fmt.Errorf("invalid or replaced SQLite file %q", path)
 		}
-		if st.Mode&0o7777 == 0o600 {
-			continue
-		}
-
-		if err := unix.Fchmodat(dirFD, name, 0o600, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if _, err := secureExistingFileAt(dirFD, path+suffix, name, st); err != nil {
 			return err
-		}
-		var updated unix.Stat_t
-		if err := unix.Fstatat(dirFD, name, &updated, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return err
-		}
-		if updated.Mode&unix.S_IFMT != unix.S_IFREG || updated.Mode&0o7777 != 0o600 ||
-			updated.Dev != st.Dev || updated.Ino != st.Ino {
-			return fmt.Errorf("invalid or replaced SQLite file %q", path+suffix)
 		}
 	}
 	return nil
+}
+
+// Adjust an existing file without opening it, then verify that the name
+// still points to the same regular file with private permissions.
+func secureExistingFileAt(dirFD int, path, name string, st unix.Stat_t) (unix.Stat_t, error) {
+	if st.Mode&0o7777 == 0o600 {
+		return st, nil
+	}
+	if err := unix.Fchmodat(dirFD, name, 0o600, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return unix.Stat_t{}, err
+	}
+	var updated unix.Stat_t
+	if err := unix.Fstatat(dirFD, name, &updated, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return unix.Stat_t{}, err
+	}
+	if updated.Mode&unix.S_IFMT != unix.S_IFREG || updated.Mode&0o7777 != 0o600 ||
+		updated.Dev != st.Dev || updated.Ino != st.Ino {
+		return unix.Stat_t{}, fmt.Errorf("invalid or replaced SQLite file %q", path)
+	}
+	return updated, nil
 }

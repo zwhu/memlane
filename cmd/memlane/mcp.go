@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,43 +38,37 @@ type mcpBridgeConfig struct {
 	Client      *http.Client
 }
 
-type mcpBindingResolver struct {
-	bindingPath string
-	host        string
-	profileDir  string
-}
-
-func (r *mcpBindingResolver) resolve() (endpoint, token string, err error) {
-	_, entry, token, found, err := hooks.ResolveHookBinding(r.bindingPath, r.host, r.profileDir)
+func (cfg mcpBridgeConfig) credentials() (endpoint, token string, err error) {
+	if !cfg.Dynamic {
+		token, err = hooks.ReadPrivateKeyFile(cfg.KeyFile)
+		return cfg.GatewayURL, token, err
+	}
+	_, entry, token, found, err := hooks.ResolveHookBinding(cfg.BindingPath, cfg.Host, cfg.ProfileDir)
 	if err != nil {
 		return "", "", err
 	}
 	if !found {
 		return "", "", errors.New("host binding entry not found")
 	}
-	addr, err := loopbackAddress(entry.GatewayURL)
-	if err != nil {
-		return "", "", err
-	}
-	return "http://" + addr + "/mcp", token, nil
+	endpoint, err = mcpEndpoint(entry.GatewayURL)
+	return endpoint, token, err
+}
+
+func mcpEndpoint(gatewayURL string) (string, error) {
+	addr, err := loopbackAddress(gatewayURL)
+	return "http://" + addr + "/mcp", err
 }
 
 func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags := commandFlags("mcp", stderr)
 	gatewayURL := flags.String("gateway-url", os.Getenv("MEMLANE_GATEWAY_URL"), "loopback gateway URL")
 	keyFile := flags.String("key-file", os.Getenv("MEMLANE_AGENT_KEY_FILE"), "private agent key file")
 	configPath := flags.String("config", "", "runtime configuration fallback")
 	host := flags.String("host", "", "host name when resolving binding or runtime config")
 	profile := flags.String("profile", "", "explicit host profile directory")
 	timeout := flags.Duration("timeout", mcpDefaultTimeout, "gateway request timeout")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return 0
-	} else if err != nil || flags.NArg() != 0 {
-		return 2
-	}
-	if *timeout <= 0 {
-		*timeout = mcpDefaultTimeout
+	if ok, code := parseFlags(flags, args, true); !ok {
+		return code
 	}
 	processing := os.Getenv("MEMLANE_PROCESSING_SESSION") == "1"
 	cfg := mcpBridgeConfig{
@@ -86,29 +79,18 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		Processing: processing,
 	}
 	explicitConfig := strings.TrimSpace(*configPath)
-	if !processing {
-		if cfg.GatewayURL != "" && cfg.KeyFile != "" {
-			// Fixed V1 mode via explicit CLI flags or environment variables.
-		} else if explicitConfig != "" {
-			if runtimeCfg, err := readRuntimeNoCWD(explicitConfig); err == nil {
-				cfg.GatewayURL = firstNonempty(cfg.GatewayURL, runtimeCfg.GatewayURL)
-				if cfg.KeyFile == "" && cfg.Host != "" {
-					cfg.KeyFile = runtimeCfg.agentKeyFile(cfg.Host)
-				}
-			}
-		} else if cfg.Host != "" {
-			// V2 dynamic mode: resolve hook-binding.json per frame so store switches
-			// take effect without restarting long-lived MCP stdio servers.
+	if !processing && (cfg.GatewayURL == "" || cfg.KeyFile == "") {
+		if explicitConfig == "" && cfg.Host != "" {
 			bindingPath, err := hooks.ResolveBindingFilePath("", os.Getenv)
 			if err != nil {
 				return reportError(stderr, err)
 			}
-			cfg.Dynamic = true
-			cfg.BindingPath = bindingPath
+			cfg.Dynamic, cfg.BindingPath = true, bindingPath
 			cfg.ProfileDir = resolveHostProfileDir(cfg.Host, *profile)
-		} else if cfg.GatewayURL == "" || cfg.KeyFile == "" {
-			if runtimeCfg, err := readRuntimeNoCWD(""); err == nil {
-				cfg.GatewayURL = firstNonempty(cfg.GatewayURL, runtimeCfg.GatewayURL)
+		} else if runtimeCfg, err := readRuntimeNoCWD(explicitConfig); err == nil {
+			cfg.GatewayURL = firstNonempty(cfg.GatewayURL, runtimeCfg.GatewayURL)
+			if cfg.Host != "" {
+				cfg.KeyFile = firstNonempty(cfg.KeyFile, runtimeCfg.agentKeyFile(cfg.Host))
 			}
 		}
 	}
@@ -142,21 +124,11 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 			},
 		}
 	}
-	endpoint := ""
-	var resolver *mcpBindingResolver
-	if !cfg.Processing {
-		if cfg.Dynamic {
-			resolver = &mcpBindingResolver{
-				bindingPath: cfg.BindingPath,
-				host:        cfg.Host,
-				profileDir:  cfg.ProfileDir,
-			}
-		} else {
-			addr, err := loopbackAddress(cfg.GatewayURL)
-			if err != nil {
-				return err
-			}
-			endpoint = "http://" + addr + "/mcp"
+	if !cfg.Processing && !cfg.Dynamic {
+		var err error
+		cfg.GatewayURL, err = mcpEndpoint(cfg.GatewayURL)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -210,52 +182,40 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 			}
 			continue
 		}
-		payload := append([]byte(nil), trimmed...)
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			wg.Wait()
 			return nil
 		}
-		wg.Add(1)
-		go func(raw []byte) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			var reply []byte
+		wg.Go(func() {
+			defer func() { <-sem }()
+			raw := trimmed
 			if cfg.Processing {
-				reply = handleProcessingMCP(raw)
-			} else if !utf8.Valid(raw) || !json.Valid(raw) {
-				reply = mcpErrorJSON(nil, -32700, "Parse error")
-			} else if resolver != nil {
-				dynEndpoint, dynToken, err := resolver.resolve()
-				if err != nil {
-					reply = mcpErrorForFrame(raw, -32001, "Memlane MCP binding unavailable")
-				} else {
-					reply = forwardMCPFrame(ctx, client, dynEndpoint, dynToken, cfg.Timeout, raw)
-				}
-			} else {
-				token, err := hooks.ReadPrivateKeyFile(cfg.KeyFile)
-				if err != nil {
-					reply = mcpErrorForFrame(raw, -32001, "Memlane MCP key unavailable")
-				} else {
-					reply = forwardMCPFrame(ctx, client, endpoint, token, cfg.Timeout, raw)
-				}
+				writeLine(handleProcessingMCP(raw))
+				return
 			}
-			if len(reply) > 0 {
-				writeLine(reply)
+			if !utf8.Valid(raw) || !json.Valid(raw) {
+				writeLine(mcpErrorJSON(nil, -32700, "Parse error"))
+				return
 			}
-		}(payload)
+			endpoint, token, err := cfg.credentials()
+			if err != nil {
+				message := "Memlane MCP key unavailable"
+				if cfg.Dynamic {
+					message = "Memlane MCP binding unavailable"
+				}
+				writeLine(mcpErrorForFrame(raw, -32001, message))
+				return
+			}
+			writeLine(forwardMCPFrame(ctx, client, endpoint, token, cfg.Timeout, raw))
+		})
 		if eof {
 			break
 		}
 	}
 	wg.Wait()
-	writeMu.Lock()
-	err := writeErr
-	writeMu.Unlock()
-	return err
+	return writeErr
 }
 
 func readBoundedLine(r *bufio.Reader, limit int) (line []byte, tooLong bool, eof bool, err error) {
@@ -333,24 +293,7 @@ func handleProcessingMCP(raw []byte) []byte {
 	if !utf8.Valid(raw) || !json.Valid(raw) {
 		return mcpErrorJSON(nil, -32700, "Parse error")
 	}
-	if raw[0] == '[' {
-		var batch []json.RawMessage
-		if json.Unmarshal(raw, &batch) != nil || len(batch) == 0 {
-			return mcpErrorJSON(nil, -32600, "Invalid Request")
-		}
-		replies := make([]json.RawMessage, 0, len(batch))
-		for _, item := range batch {
-			if reply := handleProcessingSingle(bytes.TrimSpace(item)); len(reply) > 0 {
-				replies = append(replies, reply)
-			}
-		}
-		if len(replies) == 0 {
-			return nil
-		}
-		out, _ := json.Marshal(replies)
-		return out
-	}
-	return handleProcessingSingle(raw)
+	return mcpFrameReply(raw, handleProcessingSingle)
 }
 
 func validMCPID(raw json.RawMessage) bool {
@@ -362,14 +305,21 @@ func validMCPID(raw json.RawMessage) bool {
 	return first == '"' || first == '-' || (first >= '0' && first <= '9')
 }
 
+type mcpRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+func parseMCPRequest(raw []byte) (req mcpRequest, ok bool) {
+	invalid := len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &req) != nil || req.JSONRPC != "2.0" || req.Method == "" || !validMCPID(req.ID)
+	return req, !invalid
+}
+
 func handleProcessingSingle(raw []byte) []byte {
-	var req struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Method  string          `json:"method"`
-		Params  json.RawMessage `json:"params"`
-	}
-	if len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &req) != nil || req.JSONRPC != "2.0" || req.Method == "" || !validMCPID(req.ID) {
+	req, ok := parseMCPRequest(raw)
+	if !ok {
 		return mcpErrorJSON(nil, -32600, "Invalid Request")
 	}
 	if req.ID == nil {
@@ -406,79 +356,61 @@ func handleProcessingSingle(raw []byte) []byte {
 }
 
 func mcpErrorForFrame(raw []byte, code int, message string) []byte {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	if trimmed[0] == '[' {
-		var batch []json.RawMessage
-		if json.Unmarshal(trimmed, &batch) != nil || len(batch) == 0 {
+	return mcpFrameReply(raw, func(item []byte) []byte {
+		req, ok := parseMCPRequest(item)
+		if !ok {
 			return mcpErrorJSON(nil, -32600, "Invalid Request")
 		}
-		replies := make([]json.RawMessage, 0, len(batch))
-		for _, item := range batch {
-			if reply := mcpErrorForSingle(bytes.TrimSpace(item), code, message); len(reply) > 0 {
-				replies = append(replies, reply)
-			}
-		}
-		if len(replies) == 0 {
+		if req.ID == nil {
 			return nil
 		}
-		out, _ := json.Marshal(replies)
-		return out
-	}
-	return mcpErrorForSingle(trimmed, code, message)
+		return mcpErrorJSON(req.ID, code, message)
+	})
 }
 
-func mcpErrorForSingle(raw []byte, code int, message string) []byte {
-	if len(raw) == 0 || raw[0] != '{' {
-		return mcpErrorJSON(nil, -32600, "Invalid Request")
-	}
-	var env struct {
-		JSONRPC string          `json:"jsonrpc"`
-		Method  string          `json:"method"`
-		ID      json.RawMessage `json:"id"`
-	}
-	if json.Unmarshal(raw, &env) != nil || env.JSONRPC != "2.0" || env.Method == "" || !validMCPID(env.ID) {
-		return mcpErrorJSON(nil, -32600, "Invalid Request")
-	}
-	if env.ID == nil {
+func mcpFrameReply(raw []byte, reply func([]byte) []byte) []byte {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
 		return nil
 	}
-	return mcpErrorJSON(env.ID, code, message)
+	if raw[0] != '[' {
+		return reply(raw)
+	}
+	var batch []json.RawMessage
+	if json.Unmarshal(raw, &batch) != nil || len(batch) == 0 {
+		return mcpErrorJSON(nil, -32600, "Invalid Request")
+	}
+	replies := make([]json.RawMessage, 0, len(batch))
+	for _, item := range batch {
+		if response := reply(bytes.TrimSpace(item)); len(response) > 0 {
+			replies = append(replies, response)
+		}
+	}
+	if len(replies) == 0 {
+		return nil
+	}
+	out, _ := json.Marshal(replies)
+	return out
+}
+
+type mcpRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type mcpResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *mcpRPCError    `json:"error,omitempty"`
 }
 
 func mcpResultJSON(id json.RawMessage, result any) []byte {
-	out, _ := json.Marshal(struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Result  any             `json:"result"`
-	}{
-		JSONRPC: "2.0",
-		ID:      id,
-		Result:  result,
-	})
+	out, _ := json.Marshal(mcpResponse{JSONRPC: "2.0", ID: id, Result: result})
 	return out
 }
 
 func mcpErrorJSON(id json.RawMessage, code int, message string) []byte {
-	if id == nil {
-		id = json.RawMessage("null")
-	}
-	out, _ := json.Marshal(struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Error   struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}{
-		JSONRPC: "2.0",
-		ID:      id,
-		Error: struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		}{Code: code, Message: message},
-	})
+	out, _ := json.Marshal(mcpResponse{JSONRPC: "2.0", ID: id, Error: &mcpRPCError{Code: code, Message: message}})
 	return out
 }

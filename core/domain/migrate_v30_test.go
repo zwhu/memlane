@@ -4,12 +4,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"github.com/zwhu/memlane/kit/daemon"
 )
 
@@ -85,6 +85,11 @@ func TestMigrateV30Samples(t *testing.T) {
 	for _, versions := range [][2]int{{27, 7}, {28, 8}, {29, 8}} {
 		t.Run(fmt.Sprint(versions), func(t *testing.T) {
 			root := seedV30Sources(t, versions[0], versions[1], true)
+			before, err := InspectV30(t.Context(), root, false)
+			must(t, err)
+			if before.DomainVersion != versions[0] || before.NativeVersion == nil || *before.NativeVersion != versions[1] {
+				t.Fatalf("inspect returned unexpected source versions: %+v", before)
+			}
 			report, err := MigrateV30(t.Context(), root)
 			must(t, err)
 			if report.DomainVersion != versions[0] || report.NativeVersion != versions[1] || report.FilteredGraphSources != 2 || report.QuarantinedRawEntries != 2 || report.DiscardedStagedGroups != 2 {
@@ -92,7 +97,12 @@ func TestMigrateV30Samples(t *testing.T) {
 			}
 			path := filepath.Join(root, v30DomainName)
 			must(t, VerifyUnifiedMigration(t.Context(), path, report))
-			db, err := openUnifiedReader(path, false)
+			after, err := InspectV30(t.Context(), root, true)
+			must(t, err)
+			if after.DomainVersion != UnifiedSchemaVersion || len(after.Checks) != 3 {
+				t.Fatalf("inspect returned unexpected verification: %+v", after)
+			}
+			db, err := openUnifiedReader(path)
 			must(t, err)
 			defer db.Close()
 			retirementEqual(t, [][]any{{"{}", int64(0)}, {"{}", int64(1)}}, retirementSnapshot(t, db, "SELECT payload_json,extract_result_unknown FROM messages WHERE task_id IN ('erased','unknown') ORDER BY task_id"))
@@ -236,6 +246,31 @@ func TestMigrateV30EarlierDomain(t *testing.T) {
 	must(t, VerifyUnifiedMigration(t.Context(), filepath.Join(root, v30DomainName), report))
 }
 
+func TestMigrateV30UnpublishedDomain(t *testing.T) {
+	root := seedV30Sources(t, 29, 7, true)
+	path := filepath.Join(root, v30DomainName)
+	must(t, os.Remove(path))
+	db, err := OpenPrivateSQLite(path)
+	must(t, err)
+	retirementExec(t, db, `
+CREATE TABLE schema_meta(singleton INTEGER PRIMARY KEY, schema_version INTEGER, created_at TEXT, updated_at TEXT);
+INSERT INTO schema_meta VALUES(1,7,'2026-12-01T00:00:00Z','2026-12-01T00:00:00Z');
+`)
+	must(t, db.Close())
+
+	before, err := InspectV30(t.Context(), root, false)
+	must(t, err)
+	if before.DomainVersion != 7 {
+		t.Fatalf("inspect returned domain version %d, want 7", before.DomainVersion)
+	}
+	report, err := MigrateV30(t.Context(), root)
+	must(t, err)
+	if report.DomainVersion != 7 || report.NativeVersion != 7 || report.Tables["memories"].Rows != 1 {
+		t.Fatalf("unexpected v7 migration report: %+v", report)
+	}
+	must(t, VerifyUnifiedMigration(t.Context(), path, report))
+}
+
 func TestMigrateV30FutureVersions(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -297,7 +332,7 @@ INSERT INTO edge_sources(dataset_id,edge_id,document_id,content_hash) VALUES ('d
 	if report.QuarantinedRawEntries != 0 {
 		t.Fatalf("quarantined %d valid raw entries", report.QuarantinedRawEntries)
 	}
-	db, err := openUnifiedReader(filepath.Join(root, v30DomainName), false)
+	db, err := openUnifiedReader(filepath.Join(root, v30DomainName))
 	must(t, err)
 	defer db.Close()
 	retirementEqual(t, [][]any{{"raw", "agent", "explicit-key", "engine_started"}}, retirementSnapshot(t, db,

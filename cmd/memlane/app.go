@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"io"
 	"log"
 	"os"
@@ -64,27 +63,13 @@ func lockSingleInstanceFile(lockPath string) (*os.File, bool, error) {
 }
 
 func canonicalPathForLockKey(path string) string {
-	cleaned := filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		if abs, absErr := filepath.Abs(resolved); absErr == nil {
-			return filepath.Clean(abs)
-		}
-		return filepath.Clean(resolved)
+	if canonical, err := canonicalizeExistingOrParent(path); err == nil {
+		return canonical
 	}
-	parent := filepath.Dir(cleaned)
-	if parent != cleaned {
-		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
-			joined := filepath.Join(resolvedParent, filepath.Base(cleaned))
-			if abs, absErr := filepath.Abs(joined); absErr == nil {
-				return filepath.Clean(abs)
-			}
-			return filepath.Clean(joined)
-		}
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
 	}
-	if abs, err := filepath.Abs(cleaned); err == nil {
-		return filepath.Clean(abs)
-	}
-	return cleaned
+	return filepath.Clean(path)
 }
 
 // acquireAppInstanceLock acquires non-blocking locks for a store:
@@ -96,89 +81,64 @@ func canonicalPathForLockKey(path string) string {
 //
 // Different stores remain completely isolated while .app and --config targeting
 // the same store share the same anchor before and after first-install setup.
-func acquireAppInstanceLock(configuration, storeRoot string) (*appInstanceLock, bool, error) {
+func acquireAppInstanceLock(configuration, storeRoot string) (_ *appInstanceLock, acquired bool, err error) {
 	storeRoot = strings.TrimSpace(storeRoot)
-	configuration = strings.TrimSpace(configuration)
-	if storeRoot == "" && configuration == "" {
+	if storeRoot == "" {
 		return nil, true, nil
 	}
+	key := canonicalPathForLockKey(storeRoot)
 	lock := &appInstanceLock{}
-	rollback := func() { _ = lock.Release() }
-
-	if configuration != "" && storeRoot != "" {
-		configDir := filepath.Dir(configuration)
-		if err := os.MkdirAll(configDir, 0o700); err != nil {
-			return nil, false, err
+	defer func() {
+		if err != nil || !acquired {
+			_ = lock.Release()
 		}
-		resolvedConfigDir, err := filepath.EvalSymlinks(configDir)
-		if err != nil {
-			return nil, false, err
+	}()
+	take := func(path string) (bool, error) {
+		file, ok, err := lockSingleInstanceFile(path)
+		if ok {
+			lock.files = append(lock.files, file)
 		}
-		key := canonicalPathForLockKey(storeRoot)
-		sum := sha256.Sum256([]byte(key))
-		anchorPath := filepath.Join(resolvedConfigDir, ".app-instance-"+hex.EncodeToString(sum[:8])+".lock")
-		f, acquired, err := lockSingleInstanceFile(anchorPath)
-		if err != nil {
-			return nil, false, err
-		}
-		if !acquired {
-			return nil, false, nil
-		}
-		lock.files = append(lock.files, f)
+		return ok, err
 	}
-
-	if storeRoot != "" {
-		parent, err := bootstrap.PrepareDefaultStoreParent(canonicalPathForLockKey(storeRoot))
-		if err != nil {
-			rollback()
+	if configuration = strings.TrimSpace(configuration); configuration != "" {
+		dir := filepath.Dir(configuration)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, false, err
 		}
-		if parent != "" {
-			f, acquired, err := lockSingleInstanceFile(filepath.Join(parent, appInstanceLockFilename))
-			if err != nil || !acquired {
-				rollback()
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, false, err
+		}
+		sum := sha256.Sum256([]byte(key))
+		if ok, err := take(filepath.Join(dir, ".app-instance-"+hex.EncodeToString(sum[:8])+".lock")); !ok {
+			return nil, false, err
+		}
+	}
+	parent, err := bootstrap.PrepareDefaultStoreParent(key)
+	if err != nil {
+		return nil, false, err
+	}
+	if parent != "" {
+		if ok, err := take(filepath.Join(parent, appInstanceLockFilename)); !ok {
+			return nil, false, err
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(storeRoot)
+	if err == nil {
+		var info os.FileInfo
+		info, err = os.Stat(resolved)
+		if err == nil {
+			if !info.IsDir() {
+				return nil, false, errors.New("app instance lock store root must be a directory")
+			}
+			if ok, err := take(filepath.Join(resolved, appInstanceLockFilename)); !ok {
 				return nil, false, err
 			}
-			lock.files = append(lock.files, f)
 		}
-		resolved, err := filepath.EvalSymlinks(storeRoot)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				if len(lock.files) == 0 {
-					return nil, true, nil
-				}
-				return lock, true, nil
-			}
-			rollback()
-			return nil, false, err
-		}
-		info, err := os.Stat(resolved)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				if len(lock.files) == 0 {
-					return nil, true, nil
-				}
-				return lock, true, nil
-			}
-			rollback()
-			return nil, false, err
-		}
-		if !info.IsDir() {
-			rollback()
-			return nil, false, errors.New("app instance lock store root must be a directory")
-		}
-		f, acquired, err := lockSingleInstanceFile(filepath.Join(resolved, appInstanceLockFilename))
-		if err != nil {
-			rollback()
-			return nil, false, err
-		}
-		if !acquired {
-			rollback()
-			return nil, false, nil
-		}
-		lock.files = append(lock.files, f)
 	}
-
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
 	if len(lock.files) == 0 {
 		return nil, true, nil
 	}
@@ -271,18 +231,13 @@ func loadAppRuntimeConfig(configuration string, firstDefault bool) (app.Config, 
 	return cfg, resolved, configErr, nil
 }
 
-func appRuntimePath(flagPath string) string {
-	return firstNonempty(flagPath, os.Getenv("MEMLANE_DEV_RUNTIME_CONFIG"))
-}
-
 func runApp(args []string, stderr io.Writer) int {
-	flags := flag.NewFlagSet("app", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags := commandFlags("app", stderr)
 	config := flags.String("config", "", "runtime configuration")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		return 2
+	if ok, code := parseFlags(flags, args, false); !ok {
+		return code
 	}
-	configuration := appRuntimePath(*config)
+	configuration := runtimeConfigPath(*config)
 	firstDefault := configuration == ""
 	var pathError error
 	if firstDefault {
@@ -299,10 +254,8 @@ func runApp(args []string, stderr io.Writer) int {
 	// <storeRoot>/.app-instance.lock so .app and --config launches cannot both
 	// open or kill each other's daemon. firstDefault also keeps native macOS
 	// single-instance wake-up via RequestSingleInstanceLock + OnSecondInstance.
-	if firstDefault {
-		if !mygo.App.RequestSingleInstanceLock() {
-			return 0
-		}
+	if firstDefault && !mygo.App.RequestSingleInstanceLock() {
+		return 0
 	}
 	storeRoot, lockErr := resolveAppStoreRoot(configuration, resolved.CanonicalStoreRoot, cfg.OfficialData, firstDefault)
 	if lockErr != nil {
@@ -316,9 +269,7 @@ func runApp(args []string, stderr io.Writer) int {
 		return 0
 	}
 	ownsInstance := instanceLock != nil
-	if instanceLock != nil {
-		defer func() { _ = instanceLock.Release() }()
-	}
+	defer instanceLock.Release()
 	cfg.FirstInstallDefault = firstDefault
 	// Each UI process verifies and loads the current official graph asset bundle.
 	desktop := app.New(cfg, err)
@@ -390,13 +341,8 @@ func runApp(args []string, stderr io.Writer) int {
 
 		var flyout *mygo.Window
 		var flyoutHeight int
-		var lastIcon []byte
-		var lastTemplate bool
-		var lastTip string
+		lastIcon, lastTemplate, lastTip := initialIcon, initialTemplate, initialTip
 		if tray != nil {
-			lastIcon = initialIcon
-			lastTemplate = initialTemplate
-			lastTip = initialTip
 			desktop.SetTrayDark(tray.Dark())
 		}
 		ensureFlyout := func() *mygo.Window {
@@ -519,20 +465,15 @@ func runApp(args []string, stderr io.Writer) int {
 			}
 		}
 		desktop.SyncTrayIconFn = syncTrayIcon
-		desktop.ReadOpenAtLoginFn = func() bool {
-			return mygo.App.OpenAtLogin()
-		}
-		desktop.SetOpenAtLoginFn = func(enable bool) error {
-			return mygo.App.SetOpenAtLogin(enable)
-		}
-
+		desktop.ReadOpenAtLoginFn = mygo.App.OpenAtLogin
+		desktop.SetOpenAtLoginFn = mygo.App.SetOpenAtLogin
 		desktop.QuitAppFn = quitCoord.RequestQuit
 
 		desktop.ChooseDiagnosticPath = func() (string, error) {
 			return mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: win, Title: "导出安装诊断", DefaultPath: "Memlane-diagnostic.zip", ButtonLabel: "导出", Filters: []mygo.FileFilter{{Name: "ZIP", Extensions: []string{"zip"}}}})
 		}
-		desktop.OpenExistingAgent = func(path string) error { return mygo.Shell.OpenPath(path) }
-		desktop.OpenExternalURL = func(raw string) error { return mygo.Shell.OpenExternal(raw) }
+		desktop.OpenExistingAgent = mygo.Shell.OpenPath
+		desktop.OpenExternalURL = mygo.Shell.OpenExternal
 		desktop.ChooseProjectFolder = func() (string, error) {
 			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择源文件夹", ButtonLabel: "添加", Directory: true})
 			if err != nil || len(paths) == 0 {
@@ -589,11 +530,7 @@ func runApp(args []string, stderr io.Writer) int {
 			desktop.StartTrayBackgroundPolling()
 		}
 	})
-	if err := mygo.App.Run(); err != nil {
-		reportError(stderr, err)
-		return 1
-	}
-	return 0
+	return reportError(stderr, mygo.App.Run())
 }
 
 // appearanceSource is read at startup; dev overrides take precedence over the

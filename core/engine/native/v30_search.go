@@ -7,12 +7,18 @@ import (
 	"strings"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 const v30GraphSource = "m.dataset_id=e.dataset_id AND m.id=json_extract(source.value,'$.document_id') AND m.content_hash=json_extract(source.value,'$.content_hash') AND m.lifecycle_state IN ('active','stale')"
 
-func (e *Engine) v30Search(ctx context.Context, req engine.SearchRequest) (out engine.SearchResult, err error) {
-	out.Hits = []engine.SearchHit{}
+func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+	out := engine.SearchResult{Hits: []engine.SearchHit{}}
+	end, err := e.begin()
+	if err != nil {
+		return out, err
+	}
+	defer end()
 	if req.Mode != engine.SearchModeChunks {
 		out.GraphContext = &engine.GraphSearchContext{}
 	}
@@ -84,7 +90,7 @@ ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.UserID, scope.UserI
 			if err != nil {
 				return err
 			}
-			hits, err := collectRows(rows, func(row *sql.Rows) (hit engine.SearchHit, err error) {
+			hits, err := sqliteutil.CollectRows(rows, func(row *sql.Rows) (hit engine.SearchHit, err error) {
 				var kind string
 				hit.DatasetID = scope.DatasetID
 				err = row.Scan(&hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &hit.Score, &hit.DirectMatch)
@@ -168,4 +174,41 @@ AND EXISTS (SELECT 1 FROM json_each(e.sources_json) source JOIN memories m ON `+
 	})
 	out.OK = err == nil
 	return
+}
+
+const recallNodeSets = ` AND EXISTS(SELECT 1 FROM json_each(?) requested WHERE requested.value IN (
+  WITH tags AS (
+   SELECT value FROM json_each(candidates.meta_json,'$.node_set')
+    WHERE type='text' AND value<>'' AND json_type(candidates.meta_json,'$.node_set') IN ('array','text')
+   UNION ALL
+   SELECT value FROM json_each(candidates.meta_json,'$.node_sets')
+    WHERE type='text' AND value<>'' AND json_type(candidates.meta_json,'$.node_sets') IN ('array','text')
+  )
+  SELECT value FROM tags UNION ALL SELECT 'uncategorized' WHERE NOT EXISTS(SELECT 1 FROM tags)
+ ))`
+
+func recallSessionFilter(filters engine.SearchFilters) string {
+	if filters.IncludeSessionContext {
+		return ""
+	}
+	return strings.TrimSpace(filters.SessionID)
+}
+
+func recallKinds(raw string) []string {
+	var kinds []string
+	for _, value := range strings.Split(strings.ToLower(raw), ",") {
+		kind := strings.TrimSpace(value)
+		switch kind {
+		case "knowledge":
+			kinds = append(kinds, "memory", "direct")
+		case "distilled":
+			kinds = append(kinds, "memory", "common", "direct")
+		case "raw_doc":
+			kinds = append(kinds, "file", "qa")
+		case "":
+		default:
+			kinds = append(kinds, kind)
+		}
+	}
+	return uniqueStrings(kinds)
 }

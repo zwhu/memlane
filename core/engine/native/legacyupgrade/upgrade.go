@@ -45,23 +45,3 @@ func Upgrade(ctx context.Context, path string) (err error) {
 	db.SetMaxOpenConns(1)
 	return upgradeSchema(ctx, db)
 }
-
-func finishTx(tx *sql.Tx, fn func(*sql.Tx) error) error {
-	defer tx.Rollback()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-func collectRows[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) ([]T, error) {
-	defer rows.Close()
-	out := []T{}
-	for rows.Next() {
-		entry, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, entry)
-	}
-	return out, rows.Err()
-}

@@ -26,7 +26,6 @@ func TestDaemonOwnerConfigDualFilenameAndUnifiedCodec(t *testing.T) {
 		Path:       filepath.Join(dailyStore, "runtime.json"),
 		StoreRoot:  dailyStore,
 		GatewayURL: "http://127.0.0.1:18791",
-		raw:        []byte(`{"store_root":"` + dailyStore + `"}`),
 	}
 	dcfg, err := daemonOwnerConfig(dailyCfg, []string{dailyCfg.GatewayURL})
 	require(t, err)
@@ -50,8 +49,8 @@ func TestDaemonOwnerConfigDualFilenameAndUnifiedCodec(t *testing.T) {
 		StoreRoot:  firstStore,
 		Engine:     "native",
 		GatewayURL: "http://127.0.0.1:18792",
-		raw:        rawFirst,
 	}
+	require(t, json.Unmarshal(rawFirst, &firstCfg.firstRuntime))
 	fcfg, err := daemonOwnerConfig(firstCfg, nil)
 	require(t, err)
 	if fcfg.LockConfig.OwnerReceiptFilename != ".memlane-dev-owner.json" {

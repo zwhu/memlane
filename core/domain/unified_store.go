@@ -54,7 +54,7 @@ func OpenUnifiedStore(path string) (*UnifiedStore, error) {
 		if !info.Mode().IsRegular() {
 			return nil, ErrInvalidArgument
 		}
-		db, err := openUnifiedReader(path, false)
+		db, err := openUnifiedReader(path)
 		if err != nil {
 			return nil, err
 		}
@@ -73,20 +73,15 @@ func OpenUnifiedStore(path string) (*UnifiedStore, error) {
 	if err := InitUnifiedSchema(ctx, writer); err != nil {
 		return nil, errors.Join(err, writer.Close())
 	}
-	reader, err := openUnifiedReader(path, false)
+	reader, err := openUnifiedReader(path)
 	if err != nil {
 		return nil, errors.Join(err, writer.Close())
 	}
 	return &Store{WriteCoordinator: NewWriteCoordinator(writer, reader), path: path, publicationGate: make(chan struct{}, 1)}, nil
 }
 
+// Store mutations share a gate in addition to the SQLite writer transaction.
 func (s *Store) WriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	return s.withPublicationGuard(ctx, nil, func() error { return s.WriteCoordinator.WriteTx(ctx, fn) })
-}
-
-// The older publication callbacks invoke engine writes through SQLiteHandles.
-// Keep Store mutations excluded while letting the engine take the writer.
-func (s *Store) withPublicationGuard(ctx context.Context, check, publish func() error) error {
 	select {
 	case s.publicationGate <- struct{}{}:
 		defer func() { <-s.publicationGate }()
@@ -96,22 +91,14 @@ func (s *Store) withPublicationGuard(ctx context.Context, check, publish func() 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if check != nil {
-		if err := check(); err != nil {
-			return err
-		}
-	}
-	return publish()
+	return s.WriteCoordinator.WriteTx(ctx, fn)
 }
 
-func openUnifiedReader(path string, immutable bool) (*sql.DB, error) {
+func openUnifiedReader(path string) (*sql.DB, error) {
 	q := url.Values{"mode": {"ro"}, "_pragma": {
 		"foreign_keys=ON", "query_only=ON", "journal_size_limit=4194304",
 		"busy_timeout=5000", "temp_store=MEMORY", "cache_size=-16384",
 	}}
-	if immutable {
-		q.Set("immutable", "1")
-	}
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: q.Encode()}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
@@ -181,7 +168,7 @@ func IsUnifiedDatabase(ctx context.Context, path string) (bool, error) {
 	} else if !info.Mode().IsRegular() {
 		return false, ErrInvalidArgument
 	}
-	db, err := openUnifiedReader(path, false)
+	db, err := openUnifiedReader(path)
 	if err != nil {
 		return false, err
 	}

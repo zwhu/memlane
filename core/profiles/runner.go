@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,12 +38,8 @@ func isolatedEnv(environ []string) map[string]string {
 	prefixes := []string{"COGNEE_", "MEMLANE_PROJECT_", "LLM_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "OLLAMA_", "FALLBACK_"}
 	for _, entry := range environ {
 		key, value, _ := strings.Cut(entry, "=")
-		upperKey := strings.ToUpper(key)
-		blocked := false
-		for _, prefix := range prefixes {
-			blocked = blocked || strings.HasPrefix(upperKey, prefix)
-		}
-		if !blocked {
+		upper := strings.ToUpper(key)
+		if !slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(upper, prefix) }) {
 			env[key] = value
 		}
 	}
@@ -143,11 +140,10 @@ func memoryFlags(path string) []string {
 }
 
 func isolateAntigravity(work string) error {
-	if err := os.Mkdir(filepath.Join(work, ".git"), 0o700); err != nil {
-		return err
-	}
-	if err := os.Mkdir(filepath.Join(work, ".agents"), 0o700); err != nil {
-		return err
+	for _, dir := range []string{".git", ".agents"} {
+		if err := os.Mkdir(filepath.Join(work, dir), 0o700); err != nil {
+			return err
+		}
 	}
 	if err := os.WriteFile(filepath.Join(work, "AGENTS.md"), []byte("Export from your own stored context. Do not use tools, run commands, or read external files.\n"), 0o600); err != nil {
 		return err
@@ -190,13 +186,13 @@ func exportBody(source string, stdout, stderr []byte) (string, error) {
 			IsError                                  bool `json:"is_error"`
 			Subtype, Result, Status, Response, Error string
 		}
-		if !json.Valid(stdout) || json.Unmarshal(stdout, &result) != nil {
+		if json.Unmarshal(stdout, &result) != nil {
 			return "", agentFailure(nil, stderr)
 		}
-		if source == "claude_code" && !result.IsError && result.Subtype == "success" {
+		switch {
+		case source == "claude_code" && !result.IsError && result.Subtype == "success":
 			return result.Result, nil
-		}
-		if source == "antigravity" && strings.EqualFold(result.Status, "success") && result.Error == "" {
+		case source == "antigravity" && strings.EqualFold(result.Status, "success") && result.Error == "":
 			return result.Response, nil
 		}
 		if result.Error != "" && len(stderr) == 0 {
@@ -209,43 +205,32 @@ func exportBody(source string, stdout, stderr []byte) (string, error) {
 }
 
 type capturedOutput struct {
-	bytes.Buffer
+	buffer   bytes.Buffer
 	overflow bool
+	err      error
+	signal   func()
 }
 
-func (b *capturedOutput) drain(reader io.Reader, signal func()) error {
-	chunk := make([]byte, 32*1024)
-	for {
-		n, err := reader.Read(chunk)
-		if n > 0 {
-			size := min(n, outputLimit-b.Len())
-			b.Write(chunk[:size])
-			b.overflow = b.overflow || size < n
-			signal()
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
-		}
-	}
+func (b *capturedOutput) Write(data []byte) (int, error) {
+	size := min(len(data), outputLimit-b.buffer.Len())
+	b.buffer.Write(data[:size])
+	b.overflow = b.overflow || size < len(data)
+	b.signal()
+	return len(data), nil
 }
 
 func runProcess(ctx context.Context, cmd *exec.Cmd, idle, grace time.Duration, report func(Progress)) ([]byte, []byte, error) {
-	outRead, outWrite, err := os.Pipe()
-	if err != nil {
-		return nil, nil, err
+	var reads, writes [2]*os.File
+	for i := range reads {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return nil, nil, err
+		}
+		defer r.Close()
+		defer w.Close()
+		reads[i], writes[i] = r, w
 	}
-	defer outRead.Close()
-	defer outWrite.Close()
-	errRead, errWrite, err := os.Pipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	defer errRead.Close()
-	defer errWrite.Close()
-	cmd.Stdout, cmd.Stderr = outWrite, errWrite
+	cmd.Stdout, cmd.Stderr = writes[0], writes[1]
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -254,8 +239,9 @@ func runProcess(ctx context.Context, cmd *exec.Cmd, idle, grace time.Duration, r
 	if err := cmd.Start(); err != nil {
 		return nil, nil, agentFailure(nil, []byte(err.Error()))
 	}
-	outWrite.Close()
-	errWrite.Close()
+	for _, w := range writes {
+		w.Close()
+	}
 
 	var last atomic.Int64
 	activity := make(chan struct{}, 1)
@@ -266,24 +252,24 @@ func runProcess(ctx context.Context, cmd *exec.Cmd, idle, grace time.Duration, r
 		default:
 		}
 	}
-	var stdout, stderr capturedOutput
-	var outErr, stderrErr error
+	outputs := [2]capturedOutput{{signal: signal}, {signal: signal}}
 	var readers sync.WaitGroup
-	readers.Add(2)
-	go func() { defer readers.Done(); outErr = stdout.drain(outRead, signal) }()
-	go func() { defer readers.Done(); stderrErr = stderr.drain(errRead, signal) }()
+	for i, r := range reads {
+		readers.Go(func() { _, outputs[i].err = io.Copy(&outputs[i], r) })
+	}
 	drained := make(chan struct{})
 	go func() { readers.Wait(); close(drained) }()
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 	kill := func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	stopReading := func() {
-		outRead.Close()
-		errRead.Close()
+		for _, r := range reads {
+			r.Close()
+		}
 		<-drained
 	}
 	if idle <= 0 {
-		idle = 5 * time.Second
+		idle = defaultIdleThreshold
 	}
 	ticker := time.NewTicker(idle)
 	defer ticker.Stop()
@@ -342,24 +328,23 @@ running:
 		return nil, nil, &AgentFailure{Reason: ErrOutputPipeOpen.Error(), ExitCode: exitCode(waitErr)}
 	case <-drained:
 	}
+	out, stderr := &outputs[0], &outputs[1]
 	if waitErr != nil {
-		return nil, nil, agentFailure(exitCode(waitErr), stderr.Bytes())
+		return nil, nil, agentFailure(exitCode(waitErr), stderr.buffer.Bytes())
 	}
-	if stdout.overflow || outErr != nil || stderrErr != nil {
+	if out.overflow || out.err != nil || stderr.err != nil {
 		return nil, nil, ErrInvalidDocument
 	}
-	return stdout.Bytes(), stderr.Bytes(), nil
+	return out.buffer.Bytes(), stderr.buffer.Bytes(), nil
 }
 
 func exitCode(err error) *int {
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		n := exit.ExitCode()
-		return &n
+	switch exit, ok := errors.AsType[*exec.ExitError](err); {
+	case ok:
+		return new(exit.ExitCode())
+	case err == nil:
+		return new(0)
+	default:
+		return nil
 	}
-	if err == nil {
-		n := 0
-		return &n
-	}
-	return nil
 }

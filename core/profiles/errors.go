@@ -3,7 +3,9 @@ package profiles
 import (
 	"context"
 	"errors"
+	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -69,34 +71,51 @@ func ClassifyFailureReason(stderr string) string {
 		{"connection_failed", []string{"connection refused", "failed to connect", "network is unreachable"}},
 	}
 	for _, group := range groups {
-		for _, term := range group.terms {
-			if strings.Contains(text, term) {
-				return group.reason
-			}
+		if slices.ContainsFunc(group.terms, func(term string) bool { return strings.Contains(text, term) }) {
+			return group.reason
 		}
 	}
 	return "agent_exited"
 }
 
-func errorCode(err error) string {
-	for _, known := range []error{ErrOutputPipeOpen, ErrSaveUnconfirmed, ErrCancelUnavailable, ErrImportUnavailable, ErrInvalidDocument, errInterrupted} {
-		if errors.Is(err, known) {
-			return known.Error()
+// The code and HTTP status have independent precedence for errors joined
+// with underlying engine or store failures. Keep both orders in one table.
+var profileErrors = []struct {
+	target     error
+	code       string
+	statusRank int
+}{
+	{ErrOutputPipeOpen, "", 4}, {ErrSaveUnconfirmed, "", 0},
+	{ErrCancelUnavailable, "", 2}, {ErrImportUnavailable, "", 2},
+	{ErrInvalidDocument, "", 3}, {errInterrupted, "", 4},
+	{nil, "profile_agent_failed", 4},
+	{context.Canceled, "profile_cancelled", 2},
+	{domain.ErrNotFound, "profile_not_found", 1}, {engine.ErrNotFound, "profile_not_found", 1},
+	{domain.ErrConflict, "profile_conflict", 2}, {domain.ErrInvalidArgument, "profile_invalid_request", 3},
+}
+
+func profileError(err error) (string, int) {
+	statuses := [...]int{http.StatusServiceUnavailable, http.StatusNotFound, http.StatusConflict, http.StatusBadRequest, http.StatusServiceUnavailable}
+	rank := len(statuses) - 1
+	var code string
+	for _, rule := range profileErrors {
+		matches := errors.Is(err, rule.target)
+		if rule.target == nil {
+			_, matches = errors.AsType[*AgentFailure](err)
+		}
+		if !matches {
+			continue
+		}
+		rank = min(rank, rule.statusRank)
+		if code == "" {
+			code = rule.code
+			if code == "" {
+				code = rule.target.Error()
+			}
 		}
 	}
-	var agent *AgentFailure
-	switch {
-	case errors.As(err, &agent):
-		return agent.Error()
-	case errors.Is(err, context.Canceled):
-		return "profile_cancelled"
-	case errors.Is(err, domain.ErrNotFound), errors.Is(err, engine.ErrNotFound):
-		return "profile_not_found"
-	case errors.Is(err, domain.ErrConflict):
-		return "profile_conflict"
-	case errors.Is(err, domain.ErrInvalidArgument):
-		return "profile_invalid_request"
-	default:
-		return "profile_unavailable"
+	if code == "" {
+		code = "profile_unavailable"
 	}
+	return code, statuses[rank]
 }

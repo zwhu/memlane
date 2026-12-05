@@ -128,7 +128,7 @@ func migrateV30(ctx context.Context, root string, boundary func(string) error, u
 	}
 	if published, err := loadV30Journal(filepath.Join(root, v30GenerationName)); err == nil {
 		published.Report.AlreadyMigrated = true
-		db, err := openUnifiedReader(filepath.Join(root, v30DomainName), false)
+		db, err := openUnifiedReader(filepath.Join(root, v30DomainName))
 		if err != nil {
 			return published.Report, err
 		}

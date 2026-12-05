@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"maps"
@@ -45,19 +44,19 @@ type uninstalledHost struct {
 }
 
 func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("setup uninstall", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags := commandFlags("setup uninstall", stderr)
 	path := flags.String("config", "", "runtime configuration")
 	host := flags.String("host", "", "host to uninstall")
 	dryRun := flags.Bool("dry-run", false, "preview the changes")
 	apply := flags.Bool("apply", false, "stop runtime and apply changes")
 	jsonOut := flags.Bool("json", false, "print JSON")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return 0
-	} else if err != nil || flags.NArg() != 0 || *apply && *dryRun {
+	if ok, code := parseFlags(flags, args, true); !ok {
+		return code
+	}
+	if *apply && *dryRun {
 		return 2
 	}
-	configPath := firstNonempty(*path, os.Getenv("MEMLANE_DEV_RUNTIME_CONFIG"))
+	configPath := runtimeConfigPath(*path)
 	if configPath == "" {
 		var err error
 		configPath, err = bootstrap.DefaultRuntimeConfig()
@@ -219,11 +218,7 @@ func uninstallHookTargets(home, selected, storeRoot string, binding hooks.HookBi
 	}
 	discovery := agents.DiscoveryOptions{Home: home}
 	if selected != "" {
-		kind := selected
-		if kind == hooks.HostTraeIDE {
-			kind = agents.HostTraeIDE
-		}
-		add(selected, agents.DefaultProfileDir(kind, discovery), "")
+		add(selected, agents.DefaultProfileDir(discoveryHost(selected), discovery), "")
 	} else {
 		for _, item := range agents.DetectHosts(discovery) {
 			if item.ProfileFound {

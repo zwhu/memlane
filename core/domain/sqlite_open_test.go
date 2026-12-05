@@ -55,6 +55,10 @@ func TestOpenPrivateSQLitePermissions(t *testing.T) {
 	if _, err := db.Exec("CREATE TABLE test (id INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
+	var limit int
+	if err := db.QueryRow("PRAGMA journal_size_limit").Scan(&limit); err != nil || limit != 4*1024*1024 {
+		t.Fatalf("WAL journal size limit = %d, err = %v", limit, err)
+	}
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		info, err := os.Stat(path + suffix)
 		if err != nil {

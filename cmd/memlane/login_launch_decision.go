@@ -16,10 +16,8 @@ func shouldStartHiddenAtLogin(mygoReported, appleEventReported bool) bool {
 
 func isLoginLaunchPropDescriptor(descType, enumCode, typeCode uint32) bool {
 	switch descType {
-	case enumeratedDescriptor, keywordDescriptor:
+	case enumeratedDescriptor, keywordDescriptor, typeDescriptor:
 		return enumCode == launchedAsLoginItem || typeCode == launchedAsLoginItem
-	case typeDescriptor:
-		return typeCode == launchedAsLoginItem || enumCode == launchedAsLoginItem
 	default:
 		return false
 	}

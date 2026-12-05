@@ -1,8 +1,8 @@
 package profiles
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -31,16 +31,18 @@ type Runner interface {
 	Run(ctx context.Context, req RunRequest, report func(Progress)) (string, error)
 }
 
-func (s *Service) finish(source string, op *operation) {
+func (s *Service) finish(op *operation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.active, source)
+	delete(s.active, op.row.InstanceID)
 	close(op.done)
 }
 
+var exportStates = map[string]string{"waiting": "running", "activity": "running", "exited": "exited"}
+
 func (s *Service) run(base context.Context, op *operation, body string) error {
 	source := op.row.InstanceID
-	defer s.finish(source, op)
+	defer s.finish(op)
 	ctx, cancel := context.WithCancel(base)
 	defer cancel()
 	s.mu.Lock()
@@ -52,23 +54,18 @@ func (s *Service) run(base context.Context, op *operation, body string) error {
 
 	persistCtx := context.WithoutCancel(base)
 	var progressErr error
+	var last Progress
 	report := func(p Progress) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if op.cancelRequested || progressErr != nil || op.row.Status == "exited" {
+		processState := exportStates[p.State]
+		if op.cancelRequested || progressErr != nil || op.row.Status == "exited" || processState == "" {
 			return
 		}
-		switch p.State {
-		case "waiting", "activity":
-			p.ProcessState = "running"
-		case "exited":
-			p.ProcessState = "exited"
-		default:
-			return
-		}
-		op.row.Status, op.progress = p.State, p
-		raw, _ := json.Marshal(p)
-		op.row.ProgressJSON = string(raw)
+		p.ProcessState = processState
+		last = p
+		op.row.ProgressJSON = marshalJSON(p)
+		op.row.Status = p.State
 		progressErr = s.persist(persistCtx, op.row, nil)
 		if progressErr != nil {
 			cancel()
@@ -78,20 +75,11 @@ func (s *Service) run(base context.Context, op *operation, body string) error {
 	var err error
 	if op.row.Method == "agent" {
 		body, err = s.export(ctx, source, report)
-		if progressErr != nil {
-			err = progressErr
+		if err = cmp.Or(progressErr, err); err == nil {
+			last.State, last.ExitCode = "exited", new(0)
+			report(last)
+			err = cmp.Or(progressErr, validateBody(body))
 		}
-		if err == nil {
-			code := 0
-			report(Progress{State: "exited", LastActivityAt: op.progress.LastActivityAt,
-				ElapsedSeconds: op.progress.ElapsedSeconds, IdleSeconds: op.progress.IdleSeconds, ExitCode: &code})
-		}
-	}
-	if err == nil {
-		err = progressErr
-	}
-	if err == nil {
-		err = validateBody(body)
 	}
 	if err == nil && ctx.Err() == nil {
 		op.row.DatasetID, err = s.dataset(ctx)
@@ -101,30 +89,36 @@ func (s *Service) run(base context.Context, op *operation, body string) error {
 	if op.cancelRequested || base.Err() != nil {
 		err = context.Canceled
 	}
-	if err != nil {
-		defer s.mu.Unlock()
-		op.row.Status = "failed"
-		if errors.Is(err, context.Canceled) {
-			op.row.Status = "cancelled"
-		}
-		return errors.Join(err, s.persist(persistCtx, op.row, err))
+	status := "saving"
+	switch {
+	case errors.Is(err, context.Canceled):
+		status = "cancelled"
+	case err != nil:
+		status = "failed"
 	}
-	op.row.Status = "saving"
-	err = s.persist(persistCtx, op.row, nil)
+	err = s.transition(persistCtx, op, status, err)
 	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
 
-	document, digest, err := s.save(persistCtx, op.row, body)
+	doc, digest, err := s.save(persistCtx, op.row, body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		op.row.Status = "failed"
-		return errors.Join(err, s.persist(persistCtx, op.row, err))
+		return s.transition(persistCtx, op, "failed", err)
 	}
-	op.row.Document, op.row.ContentHash, op.row.Status = document, digest, "saved"
-	return s.persist(persistCtx, op.row, nil)
+	op.row.Document, op.row.ContentHash = doc, digest
+	return s.transition(persistCtx, op, "saved", nil)
+}
+
+func (s *Service) transition(ctx context.Context, op *operation, status string, failure error) error {
+	op.row.Status = status
+	err := s.persist(ctx, op.row, failure)
+	if failure != nil {
+		return errors.Join(failure, err)
+	}
+	return err
 }
 
 func (s *Service) export(ctx context.Context, source string, report func(Progress)) (string, error) {
