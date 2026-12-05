@@ -181,7 +181,7 @@ func TestUserProfileAntigravityDisplaysGeminiAppAndAllowsAutomaticImport(t *test
 	case <-time.After(2 * time.Second):
 		t.Fatal("automatic import update callback missing")
 	}
-	requiref(t, got == "POST /v1/user-profiles/antigravity-test/generate", "expected enabled automatic import request, got %q", got)
+	requiref(t, got == "POST /api/user-profiles/antigravity-test/generate", "expected enabled automatic import request, got %q", got)
 }
 
 func TestUserProfileV4UnifiedMarkdownFormatsAndVerbatimCopy(t *testing.T) {

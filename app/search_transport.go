@@ -13,10 +13,7 @@ import (
 	"github.com/zwhu/memlane/app/settings"
 )
 
-var (
-	lexicalSearchSoftTimeout = 3 * time.Second
-	errGatewaySearchResponse = errors.New("search recent uses the gateway response contract")
-)
+var lexicalSearchSoftTimeout = 3 * time.Second
 
 func keywordMatch(i Item, query string) bool {
 	title, body := searchRowText(i)
@@ -157,18 +154,18 @@ func (c Client) searchType(ctx context.Context, projects []Project, q, searchTyp
 			add(Item{ID: row.SessionID, Dataset: row.DatasetID, Kind: "会话", Title: title, Date: row.LastActivityAt, Session: &sess})
 			continue
 		}
-		catRow := catalogRowFromAPI(row.CatalogItem)
-		if catRow.DocID == "" {
+		if catalogItemDocID(row.CatalogItem) == "" {
 			continue
 		}
-		item := catRow.toItem("")
+		item := catalogItemToItem(row.CatalogItem, "")
 		isKnowledge := item.Kind == "知识"
 		if (filter == "知识" && !isKnowledge) || (filter == "原始材料" && isKnowledge) {
 			continue
 		}
-		if isKnowledge && catRow.Title != "" && readableName(catRow.Title) == "" {
+		if isKnowledge && row.Title != "" && readableName(row.Title) == "" {
+			catRow := row.CatalogItem
 			catRow.Title = ""
-			item = catRow.toItem("")
+			item = catalogItemToItem(catRow, "")
 		}
 		add(item)
 	}
@@ -273,12 +270,7 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 				publishRows(1, searchLaneResult{}, nil, fmt.Errorf("控制面服务不可用，无法加载最近记忆"), true)
 				return
 			}
-			rows, err := searchRecentItemsV2(ctx, control, projects, scope, recallStartedAt)
-			if errors.Is(err, errGatewaySearchResponse) || isControlNotFound(err) {
-				modern(ctx, query, previous, publish)
-				return
-			}
-			publishRows(1, searchLaneResult{}, rows, err, true)
+			modern(ctx, query, previous, publish)
 			return
 		}
 		if hasControl {
@@ -313,12 +305,13 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					resp, err := control.searchMetadataV2(ctx, query, "all", 30, projectID, datasetID)
+					path := queryPath("/api/search", "q", query, "filter", "all", "limit", "30", "project_id", projectID, "dataset_id", datasetID)
+					resp, err := doControlJSON[api.SearchResponse](control, ctx, "GET", path, nil, controlPageLimitBytes)
 					var items []Item
 					if err == nil {
 						for _, row := range resp.Items {
-							if row.DocID != "" && allowedDatasets[row.DatasetID] {
-								items = append(items, row.toItem(recallStartedAt))
+							if catalogItemDocID(row.CatalogItem) != "" && allowedDatasets[row.DatasetID] {
+								items = append(items, catalogItemToItem(row.CatalogItem, recallStartedAt))
 							}
 						}
 					}
@@ -360,45 +353,4 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 		lanes := client.searchLanes(ctx, projects, query, previous)
 		publishRows(1, lanes, lanes.rows(query), lanes.err(), true)
 	}
-}
-
-func searchRecentItemsV2(ctx context.Context, control ProjectControlClient, projects []Project, scope, recallStartedAt string) ([]Item, error) {
-	if len(projects) == 0 {
-		return []Item{}, nil
-	}
-	projectID, datasetID, allowed := searchScopeTargets(projects, scope)
-	resp, err := control.searchRecentV2(ctx, 20, projectID, datasetID)
-	if err != nil {
-		return nil, err
-	}
-	if len(resp.RecentItems) != 0 && string(resp.RecentItems) != "null" {
-		return nil, errGatewaySearchResponse
-	}
-	result, seen := make([]Item, 0, 12), map[string]bool{}
-	appendUpTo := func(items []Item, maxN int) {
-		for _, item := range items {
-			if maxN <= 0 {
-				break
-			}
-			if !seen[item.Key()] {
-				seen[item.Key()] = true
-				result = append(result, item)
-				maxN--
-			}
-		}
-	}
-	var kItems, sItems []Item
-	for _, row := range resp.KnowledgeItems {
-		if row.DocID != "" && allowed[row.DatasetID] {
-			kItems = append(kItems, row.toItem(recallStartedAt))
-		}
-	}
-	for _, row := range resp.SessionItems {
-		if row.SessionID != "" && allowed[row.DatasetID] {
-			sItems = append(sItems, row.toItem())
-		}
-	}
-	appendUpTo(kItems, 6)
-	appendUpTo(sItems, 6)
-	return result, nil
 }

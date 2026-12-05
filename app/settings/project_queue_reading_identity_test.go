@@ -1,13 +1,14 @@
 package settings
 
 import (
-	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zwhu/memlane/app/api"
 )
 
 func TestSettingsProjectQueueFencesRepliesWithManagementCredential(t *testing.T) {
@@ -29,11 +30,11 @@ func TestSettingsProjectQueueFencesRepliesWithManagementCredential(t *testing.T)
 					return
 				}
 				switch r.Method + " " + r.URL.Path {
-				case "GET /v1/capabilities":
+				case "GET /api/capabilities":
 					_ = writeJSON(w, ControlCapabilities{ReadingContract: ReadingContract})
-				case "GET /v1/projects/p/message-summary":
-					_ = json.NewEncoder(w).Encode(ProjectMessageSummary{
-						ProjectID: "p", DatasetID: "ds", PendingDocumentsCount: 3,
+				case "GET /api/projects/p":
+					_ = writeJSON(w, api.ProjectView{
+						ID: "p", DatasetID: "ds", InboxPending: 3,
 					})
 				default:
 					t.Errorf("unexpected queue request %s %s", r.Method, r.URL.Path)
@@ -64,9 +65,9 @@ func TestSettingsProjectQueueFencesRepliesWithManagementCredential(t *testing.T)
 			apply()
 
 			if tc.rotateManagement {
-				requiref(t, !(q.Loaded || q.PendingDocumentsCount != 0), "a gateway reply authenticated by the previous token became visible: loaded=%v pending=%d", q.Loaded, q.PendingDocumentsCount)
-			} else if !q.Loaded || q.PendingDocumentsCount != 3 || q.DocumentError != "" {
-				t.Fatalf("rotating the unused service token invalidated the gateway reply: loaded=%v pending=%d error=%q", q.Loaded, q.PendingDocumentsCount, q.DocumentError)
+				requiref(t, !(q.Loaded || q.InboxPending != 0), "a gateway reply authenticated by the previous token became visible: loaded=%v pending=%d", q.Loaded, q.InboxPending)
+			} else if !q.Loaded || q.InboxPending != 3 || q.DocumentError != "" {
+				t.Fatalf("rotating the unused service token invalidated the gateway reply: loaded=%v pending=%d error=%q", q.Loaded, q.InboxPending, q.DocumentError)
 			}
 		})
 	}

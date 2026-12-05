@@ -42,18 +42,18 @@ func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndNext(t *testing.T) {
 	receipt := GenerationValidation{Digest: row.Digest, RegisteredRevision: 7, Status: "passed", Plain: true, Schema: true, Quality: true}
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == "PUT" && r.URL.Path == "/v1/generation/profiles/"+ref.ID:
+		case r.Method == "PUT" && r.URL.Path == "/api/generation/profiles/"+ref.ID:
 			saved.Add(1)
 			writeJSON(w, map[string]any{"result": ref})
-		case r.Method == "POST" && r.URL.Path == "/v1/generation/validations":
+		case r.Method == "POST" && r.URL.Path == "/api/generation/validations":
 			validated.Add(1)
 			w.Write([]byte("{}"))
-		case r.Method == "PUT" && r.URL.Path == "/v1/generation/next":
+		case r.Method == "PUT" && r.URL.Path == "/api/generation/next":
 			selected.Add(1)
 			w.Write([]byte("{}"))
-		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/v1/generation/validations/"):
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/generation/validations/"):
 			writeJSON(w, receipt)
-		case r.Method == "GET" && r.URL.Path == "/v1/generation":
+		case r.Method == "GET" && r.URL.Path == "/api/generation":
 			result := directory
 			if saved.Load() > 0 {
 				result.Revision = 6
@@ -68,7 +68,7 @@ func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndNext(t *testing.T) {
 				result.Next = &ref
 			}
 			writeJSON(w, result)
-		case r.Method == "GET" && r.URL.Path == "/v1/connections":
+		case r.Method == "GET" && r.URL.Path == "/api/connections":
 			w.Write([]byte("{}"))
 		default:
 			t.Errorf("unexpected generation request %s %s", r.Method, r.URL.Path)
@@ -116,7 +116,7 @@ func TestBeta3EmptyProcessingCLIGuideActions(t *testing.T) {
 	var refreshes atomic.Int32
 	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/generation" {
+		if r.URL.Path == "/api/generation" {
 			refreshes.Add(1)
 			json.NewEncoder(w).Encode(GenerationDirectory{AgentBridges: map[string]GenerationProfile{
 				"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "discovered-model"},
@@ -508,7 +508,7 @@ func TestBeta3SetupOnlyMonitorAndOverview(t *testing.T) {
 		switch {
 		case r.URL.Path == "/health" && r.URL.Port() != "31337":
 			health.Add(1)
-		case r.URL.Path == "/v1/runtime/monitor":
+		case r.URL.Path == "/api/runtime/monitor":
 			monitor.Add(1)
 		default:
 			unexpected.Add(1)
@@ -525,9 +525,9 @@ func TestBeta3SetupOnlyMonitorAndOverview(t *testing.T) {
 	}, 1200, 820)
 	require(t, service.HasText("待配置提炼"), "service settings did not render the neutral model channel")
 	p := AccessProject{ID: "demo"}
-	snap := projectQueueSnapshot{setupOnly: true, v2SummaryOK: true, summaryBacklogErr: "not_found"}
-	if rec := reconcileProjectQueueState(p, snap); rec.BacklogError != "" {
-		t.Fatal("setup mode misreported a missing backlog")
+	snap := projectQueueSnapshot{setupOnly: true}
+	if rec := reconcileProjectQueueState(p, snap); rec.DocumentError != "" {
+		t.Fatal("setup mode misreported queue error")
 	}
 	a.dispatch = nil
 	queue := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
@@ -601,9 +601,9 @@ func TestBeta3GenerationRefreshKeepsCLIWhenConnectionsFail(t *testing.T) {
 	s.Connections.Revision = 4
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/connections" && r.URL.Query().Get("force") == "1":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/connections" && r.URL.Query().Get("force") == "1":
 			w.WriteHeader(http.StatusInternalServerError)
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/generation":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
 			json.NewEncoder(w).Encode(GenerationDirectory{Revision: 12, AgentBridges: map[string]GenerationProfile{
 				"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "discovered-model"},
 			}})
@@ -657,9 +657,9 @@ func TestBeta3GenerationLoadFailureWithConnectionsReady(t *testing.T) {
 	s := &a.integrations
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/connections":
+		case "GET /api/connections":
 			writeJSON(w, ConnectionsDirectory{Revision: 5})
-		case "GET /v1/generation":
+		case "GET /api/generation":
 			w.WriteHeader(http.StatusServiceUnavailable)
 			w.Write([]byte(`{"error":"generation_unavailable"}`))
 		default:
@@ -684,7 +684,7 @@ func TestBeta3ConnectionRefreshDoesNotLoadGeneration(t *testing.T) {
 	root := t.TempDir()
 	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		checkf(t, !(r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/connections?force=1"), "unexpected request %s %s", r.Method, r.URL)
+		checkf(t, !(r.Method != http.MethodGet || r.URL.RequestURI() != "/api/connections?force=1"), "unexpected request %s %s", r.Method, r.URL)
 		writeJSON(w, ConnectionsDirectory{Revision: 5})
 	})}
 	updates := make(chan func(), 8)

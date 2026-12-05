@@ -31,7 +31,7 @@ func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/events":
+		case "/api/events":
 			if r.Header.Get("Authorization") != "Bearer "+tokenBytes {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -59,7 +59,7 @@ func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
 			forgottenCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"items":[{"sort_key":10,"id":"mem-1","title":"旧结论 A","superseded_by_id":"mem-2"}],"next_cursor":""}`)
-		case "/v1/projects":
+		case "/api/projects":
 			directoryCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"revision":2,"projects":[{"id":"p","name":"Memlane","dataset_id":"ds","status":"verified"}]}`)
@@ -134,7 +134,7 @@ func TestAppEventStreamRapidRestartPreservesNewActiveFlag(t *testing.T) {
 	releaseFirst := make(chan struct{}, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/events" {
+		if r.URL.Path != "/api/events" {
 			http.NotFound(w, r)
 			return
 		}

@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -83,11 +84,13 @@ func TestUnifiedSearchRequestsAndNestedReturn(t *testing.T) {
 	var started sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/search/metadata":
-			writeJSON(w, v2SearchMetadataResponse{})
 		case "/api/search":
+			if r.Method == http.MethodGet {
+				writeJSON(w, api.SearchResponse{})
+				return
+			}
 			requests.Add(1)
 			var in struct {
 				Query string `json:"q"`
@@ -105,16 +108,13 @@ func TestUnifiedSearchRequestsAndNestedReturn(t *testing.T) {
 				"ok": true, "items": []any{},
 				"semantic_hits": []map[string]any{{"dataset_id": "ds", "document_id": in.Query, "title": in.Query, "snippet": "A real official snippet"}},
 			})
-		case "/v1/datasets/ds/documents/new":
-			body := "A real official snippet"
-			json.NewEncoder(w).Encode(documentLookupV2Response{
-				Document: Document{ID: "new", Dataset: "ds", Name: "new.md"},
-				Title:    "new",
-				Content:  &body,
+		case "/api/knowledge/ds/new":
+			json.NewEncoder(w).Encode(api.DocumentDetail{
+				CatalogItem: api.CatalogItem{DocID: "new", DocumentID: "new", DatasetID: "ds", DocName: "new.md", Title: "new"},
+				Content:     "A real official snippet",
 			})
-		case "/v1/datasets/ds/documents/new/body":
-			body := "A real official snippet"
-			writeJSON(w, v2DocumentBodyResponse{ID: "new", DatasetID: "ds", Body: &body})
+		case "/api/knowledge/ds/new/body":
+			writeJSON(w, api.DocumentBody{DocumentID: "new", DatasetID: "ds", Content: "A real official snippet"})
 		default:
 			writeJSON(w, map[string]any{"items": []any{}})
 		}
@@ -176,13 +176,13 @@ func TestUnifiedSearchRequestsAndNestedReturn(t *testing.T) {
 func TestRawRecordsCursorAppendsMergedPageWithoutDuplicates(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/projects/p/raw-records":
+		case "/api/raw-records":
 			q := r.URL.Query()
 			check(t, !(q.Get("kind") != "all" || q.Get("limit") != "30"), "unexpected raw records request", q)
-			resp := v2RawRecordsResponse{DatasetID: "ds", CacheReady: true}
-			session := v2RawRecordItem{ItemKind: "session", Session: &v2RawSessionEntry{Session: Session{ID: "s", Dataset: "ds"}, Label: "Session"}}
+			resp := api.RawRecordsPage{}
+			session := api.RawItem{Kind: "session", SessionID: "s", DatasetID: "ds", Label: "Session"}
 			start, end := 0, 29
 			switch q.Get("cursor") {
 			case "":
@@ -195,7 +195,7 @@ func TestRawRecordsCursorAppendsMergedPageWithoutDuplicates(t *testing.T) {
 				t.Error("unexpected cursor", q)
 			}
 			for n := start; n < end; n++ {
-				resp.Items = append(resp.Items, v2RawRecordItem{ItemKind: "document", Document: &Document{ID: fmt.Sprint(n), Dataset: "ds", Name: "raw.md"}})
+				resp.Items = append(resp.Items, api.RawItem{Kind: "document", DocID: fmt.Sprint(n), DatasetID: "ds", DocName: "raw.md"})
 			}
 			writeJSON(w, resp)
 		default:
@@ -356,14 +356,14 @@ func TestSessionTitlesPreloadBeforeSelectionAndReuseTitleOnlyCache(t *testing.T)
 func TestRawFilterReturnRefreshesCachedAllWithoutDroppingReading(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/projects/p/raw-records":
+		case "/api/raw-records":
 			kind := r.URL.Query().Get("kind")
 			check(t, !(kind != "all" && kind != "session"), "unexpected record filter", kind)
-			json.NewEncoder(w).Encode(v2RawRecordsResponse{DatasetID: "ds", CacheReady: true, Items: []v2RawRecordItem{
-				{ItemKind: "session", Session: &v2RawSessionEntry{Session: Session{ID: "today", Dataset: "ds", Updated: "2026-11-15T00:51:00+08:00"}, Label: "Today"}},
-				{ItemKind: "session", Session: &v2RawSessionEntry{Session: Session{ID: "yesterday", Dataset: "ds", Updated: "2026-11-14T22:11:00+08:00"}, Label: "Yesterday"}},
+			json.NewEncoder(w).Encode(api.RawRecordsPage{Items: []api.RawItem{
+				{Kind: "session", SessionID: "today", DatasetID: "ds", LastActivityAt: "2026-11-15T00:51:00+08:00", Label: "Today"},
+				{Kind: "session", SessionID: "yesterday", DatasetID: "ds", LastActivityAt: "2026-11-14T22:11:00+08:00", Label: "Yesterday"},
 			}})
 		default:
 			http.NotFound(w, r)

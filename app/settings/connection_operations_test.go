@@ -97,11 +97,11 @@ func TestPendingConnectionReconcileRequiresExplicitSafeUnlock(t *testing.T) {
 					operation = originalOperation
 				}
 				switch r.URL.Path {
-				case "/v1/connections":
+				case "/api/connections":
 					writeJSON(w, directory)
-				case "/v1/projects":
+				case "/api/projects":
 					writeJSON(w, AccessDirectory{})
-				case "/v1/connections/pi/prepare":
+				case "/api/connections/pi/prepare":
 					mutations.Add(1)
 					var input struct {
 						Operation string `json:"operation_id"`
@@ -110,7 +110,7 @@ func TestPendingConnectionReconcileRequiresExplicitSafeUnlock(t *testing.T) {
 					originalOperation = input.Operation
 					w.WriteHeader(http.StatusConflict)
 					w.Write([]byte(`{"error":"revision_conflict"}`))
-				case "/v1/generation":
+				case "/api/generation":
 					writeJSON(w, GenerationDirectory{})
 				case connectionOperationPath(operation):
 					receipt := controlplane.ConnectionOperationReceipt{Recorded: true, Status: "unknown", InstanceID: op.Profile, OperationID: operation, Action: "prepare"}
@@ -248,9 +248,9 @@ func TestConnectionActionKeeps409PendingWithoutVerifiedRejection(t *testing.T) {
 			var operation string
 			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case "/v1/connections":
+				case "/api/connections":
 					writeJSON(w, ConnectionsDirectory{Revision: 1, Connections: []AgentConnection{row}})
-				case "/v1/connections/pi/prepare":
+				case "/api/connections/pi/prepare":
 					var payload struct {
 						Operation string `json:"operation_id"`
 					}
@@ -260,7 +260,7 @@ func TestConnectionActionKeeps409PendingWithoutVerifiedRejection(t *testing.T) {
 					check(t, !(err != nil || len(ops) != 1 || ops[0].Operation != operation), "prepare preceded durable journal write")
 					w.WriteHeader(http.StatusConflict)
 					writeJSON(w, map[string]string{"error": "revision_conflict", "phase": scenario.phase})
-				case "/v1/projects":
+				case "/api/projects":
 					writeJSON(w, AccessDirectory{})
 				default:
 					reads.Add(1)
@@ -306,9 +306,9 @@ func TestPendingTraeRepairReviewsHostBeforeClearingOriginalOperation(t *testing.
 			var reads, reviews atomic.Int32
 			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
-				case "GET /v1/connections":
+				case "GET /api/connections":
 					writeJSON(w, ConnectionsDirectory{Revision: 9, Connections: []AgentConnection{row}})
-				case "GET /v1/generation":
+				case "GET /api/generation":
 					writeJSON(w, GenerationDirectory{})
 				case "GET " + connectionOperationPath(op.Operation):
 					read := reads.Add(1)
@@ -332,7 +332,7 @@ func TestPendingTraeRepairReviewsHostBeforeClearingOriginalOperation(t *testing.
 					json.NewDecoder(r.Body).Decode(&payload)
 					checkf(t, !(payload["dry_run"] != true || payload["action"] != "repair-trae-hooks"), "unexpected repair reconcile payload %v", payload)
 					w.WriteHeader(http.StatusServiceUnavailable)
-				case "POST /v1/connections/trae/review":
+				case "POST /api/connections/trae/review":
 					reviews.Add(1)
 					var payload map[string]any
 					json.NewDecoder(r.Body).Decode(&payload)
@@ -376,12 +376,12 @@ func TestTraeHookRepairRowOffersHostReviewWithOrWithoutBlockedPreview(t *testing
 		var reviews atomic.Int32
 		a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 			switch r.Method + " " + r.URL.Path {
-			case "GET /v1/connections":
+			case "GET /api/connections":
 				writeJSON(w, directory)
-			case "POST /v1/connections/trae/review":
+			case "POST /api/connections/trae/review":
 				reviews.Add(1)
 				writeJSON(w, map[string]any{"revision": 5, "connection": row})
-			case "GET /v1/projects":
+			case "GET /api/projects":
 				writeJSON(w, AccessDirectory{})
 			default:
 				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -421,7 +421,7 @@ func TestControlCapabilitiesNotReadyShortTTLInvalidateAndEpochRefresh(t *testing
 	client := ProjectControlClient{
 		Config: ProjectControlConfig{URL: controlURL, ManagementTokenFile: tokenFile},
 		HTTP: &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/v1/capabilities" {
+			if r.URL.Path != "/api/capabilities" {
 				http.NotFound(w, r)
 				return
 			}
@@ -494,7 +494,7 @@ func TestControlCapabilitiesConcurrentInvalidationAndEpochMonotonicity(t *testin
 	client := ProjectControlClient{
 		Config: ProjectControlConfig{URL: controlURL, ManagementTokenFile: tokenFile},
 		HTTP: &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/v1/capabilities" {
+			if r.URL.Path != "/api/capabilities" {
 				http.NotFound(w, r)
 				return
 			}

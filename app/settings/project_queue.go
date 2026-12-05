@@ -155,7 +155,9 @@ func (a *Controller) ProjectQueue(p AccessProject) *ProjectQueueState {
 	return q
 }
 
-func (a *Controller) projectQueueStateFor(p AccessProject) *ProjectQueueState { return a.ProjectQueue(p) }
+func (a *Controller) projectQueueStateFor(p AccessProject) *ProjectQueueState {
+	return a.ProjectQueue(p)
+}
 
 const (
 	projectQueueIdleInterval   = 30 * time.Second
@@ -178,13 +180,9 @@ type projectQueueFetchInput struct {
 }
 
 type projectQueueSnapshot struct {
-	setupOnly, gateway, authDenied, v2SummaryOK bool
-	inbox                                       *api.ProjectView
-	v2Summary                                   ProjectMessageSummary
-	summaryBacklogErr, knowledgeVersion         string
-	pendingDocumentsCount                       int
-	documentErr, activityErr                    error
-	activity                                    []activityRow
+	setupOnly, gateway, authDenied bool
+	inbox                          *api.ProjectView
+	documentErr, activityErr       error
 }
 
 type projectQueueApplyMeta struct {
@@ -193,12 +191,10 @@ type projectQueueApplyMeta struct {
 }
 
 type projectQueueReconciled struct {
-	AuthDenied, UpdateBacklog                    bool
-	AuthDeniedError, BacklogError, ActivityError string
-	DocumentError, KnowledgeCatalogVersion       string
-	Backlog                                      *BacklogJob
-	Activity                                     []overviewEvent
-	PendingDocumentsCount                        int
+	AuthDenied                             bool
+	AuthDeniedError, ActivityError         string
+	DocumentError, KnowledgeCatalogVersion string
+	Activity                               []overviewEvent
 }
 
 func (a *Controller) LoadProjectQueue(q *ProjectQueueState, p AccessProject) {
@@ -228,7 +224,7 @@ func (a *Controller) fetchProjectQueueSnapshot(ctx context.Context, in projectQu
 	a.fetchProjectQueueSummary(ctx, in, &snap)
 	snap.authDenied = readingAuthDenied(snap.documentErr) || readingAuthDenied(snap.activityErr) ||
 		IsControlErrorCode(snap.documentErr, 503, "reading_contract_mismatch")
-	if !in.setupOnly && in.control != nil && !snap.authDenied && (snap.gateway || !snap.v2SummaryOK || in.refreshInbox) {
+	if !in.setupOnly && in.control != nil && !snap.authDenied && (snap.gateway || in.refreshInbox) {
 		var err error
 		snap.inbox, err = fetchProjectInbox(ctx, in)
 		if err == nil && isControlNotFound(snap.documentErr) {
@@ -281,68 +277,23 @@ func (a *Controller) fetchProjectQueueSummary(ctx context.Context, in projectQue
 		return
 	}
 	if !in.setupOnly {
-		gateway, err := manager.ProbeFeature(summaryCtx, "async_capture")
-		if err != nil {
-			snap.documentErr, snap.activityErr = err, err
-			return
-		}
-		if gateway {
-			snap.gateway = true
-			return
-		}
-	}
-	v2Res, v2Err := manager.projectMessageSummaryV2(summaryCtx, in.project.ID)
-	if v2Err != nil {
-		snap.documentErr, snap.activityErr = v2Err, v2Err
-		return
-	}
-	snap.v2Summary, snap.v2SummaryOK, snap.summaryBacklogErr = v2Res, true, v2Res.Errors["backlog"]
-	if msg := v2Res.Errors["documents"]; msg != "" {
-		snap.documentErr = fmt.Errorf("%s", msg)
-	} else {
-		snap.pendingDocumentsCount, snap.knowledgeVersion = v2Res.PendingDocumentsCount, v2Res.KnowledgeCatalogVersion
-	}
-	if msg := v2Res.Errors["activity"]; msg != "" {
-		snap.activityErr = fmt.Errorf("%s", msg)
-	} else {
-		snap.activity = v2Res.Activity
+		snap.gateway = true
 	}
 }
 
-func reconcileProjectQueueState(p AccessProject, snap projectQueueSnapshot) projectQueueReconciled {
+func reconcileProjectQueueState(_ AccessProject, snap projectQueueSnapshot) projectQueueReconciled {
 	rec := projectQueueReconciled{AuthDenied: snap.authDenied}
 	if rec.AuthDenied {
 		rec.AuthDeniedError = ControlUserError(snap.documentErr)
 		return rec
 	}
-	if snap.v2SummaryOK {
-		rec.UpdateBacklog = snap.summaryBacklogErr == ""
-		if rec.UpdateBacklog {
-			rec.Backlog = snap.v2Summary.Backlog
-		} else if !snap.setupOnly {
-			rec.BacklogError = "后台采集状态暂时无法读取；任务不会因此重复启动"
-		}
-	}
 	if snap.activityErr != nil {
 		rec.ActivityError = "近期提炼记录暂时无法读取"
-	} else {
-		var rows []activityRow
-		for _, row := range snap.activity {
-			if row.Dataset == p.Dataset {
-				rows = append(rows, row)
-			}
-		}
-		for _, ev := range aggregateActivity(rows, []Project{{ID: p.ID, Name: p.Name, Dataset: p.Dataset}}) {
-			if slices.Contains([]string{"提炼记忆", "处理记忆", "整理知识", "整理记忆"}, ev.Title) {
-				rec.Activity = append(rec.Activity, ev)
-			}
-		}
 	}
 	if snap.documentErr != nil {
 		rec.DocumentError = "提炼状态暂时无法读取"
 		return rec
 	}
-	rec.PendingDocumentsCount, rec.KnowledgeCatalogVersion = snap.pendingDocumentsCount, snap.knowledgeVersion
 	if snap.gateway && snap.inbox != nil {
 		rec.KnowledgeCatalogVersion = snap.inbox.CatalogVersion
 	}
@@ -398,26 +349,12 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 	}
 	if a.isSetupOnlyRuntime() {
 		q.BacklogError = ""
-	} else if snap.v2SummaryOK {
-		q.BacklogError = rec.BacklogError
-	}
-	if snap.v2SummaryOK {
-		q.applyAutoCapture(snap.v2Summary.AutoCapture, snap.v2Summary.AutoCaptureVersion)
-		if rec.UpdateBacklog {
-			q.Backlog, q.BacklogLoaded = rec.Backlog, true
-		}
 	}
 	q.Loaded, q.ActivityError, q.DocumentError = true, rec.ActivityError, rec.DocumentError
 	if rec.ActivityError == "" {
 		q.Activity = rec.Activity
 	}
 	if rec.DocumentError == "" {
-		if snap.v2SummaryOK {
-			q.PendingDocumentsCount = rec.PendingDocumentsCount
-			if q.PendingDocumentsCount == 0 {
-				q.Documents, q.Offset = nil, 0
-			}
-		}
 		if rec.KnowledgeCatalogVersion != "" {
 			q.KnowledgeCatalogVersion = rec.KnowledgeCatalogVersion
 		}
@@ -860,7 +797,9 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "proj-catalog-publish-failed-" + p.ID, Title: "记忆已保存，列表更新失败", Desc: desc, Error: q.InboxRetryError,
 				Leading: func() { kitui.StatusDot(c, tok, "warn") },
-				Control: func() { kitui.SmallPrimaryButton(c, tok, "重试更新列表", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled) },
+				Control: func() {
+					kitui.SmallPrimaryButton(c, tok, "重试更新列表", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled)
+				},
 			})
 		}
 		if count := max(q.PendingDocumentsCount, len(q.Documents)); q.Loaded && q.DocumentError == "" && count > 0 {

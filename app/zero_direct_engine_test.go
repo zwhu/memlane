@@ -298,7 +298,7 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	drainReading(t, updates, func() bool { return appInst.access.Loaded })
 	client.Config = cfg
 
-	// 2. Overview activity via gateway GET /v1/activity/pipeline-runs.
+	// 2. Overview activity via gateway GET /api/activity/pipeline-runs.
 	events, _, err := client.overviewActivity(ctx, 10)
 	requiref(t, !(err != nil || len(events) != 1 || events[0].Project != "ZeroDirect"), "overviewActivity via gateway failed: events=%+v err=%v", events, err)
 
@@ -315,7 +315,7 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 		t.Fatalf("deleteCommon via gateway failed: %v", err)
 	}
 
-	// 6. Session history via gateway GET /v1/raw-records/session-history.
+	// 6. Session history via gateway GET /api/raw-records/session-history.
 	sessItem := Item{ID: "sess-1", Dataset: projectDS, Kind: "会话", Session: &Session{ID: "sess-1", Dataset: projectDS, User: "u1"}}
 	loadedSess, sessPage, err := client.readSessionHistory(ctx, sessItem)
 	requiref(t, !(err != nil || sessPage == nil || loadedSess.Title != "Gateway session title" || len(sessPage.QAs) != 1), "readSessionHistory via gateway failed: item=%+v page=%+v err=%v", loadedSess, sessPage, err)
@@ -503,10 +503,11 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 
 	t.Run("documentInfoByID_preserves_pitfall_category_matching_list", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/datasets/ds/documents/pit-1" {
+			if r.URL.Path == "/api/knowledge/ds/pit-1" {
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"id":          "pit-1",
-					"datasetId":   "ds",
+					"doc_id":      "pit-1",
+					"document_id": "pit-1",
+					"dataset_id":  "ds",
 					"kind":        "knowledge",
 					"lesson_type": "pitfall",
 					"category":    "踩坑经验",
@@ -523,11 +524,11 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 		c := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}
 		lookupItem, err := c.documentInfoByID(context.Background(), "ds", "pit-1")
 		requireNoErr(t, err)
-		listItem := (v2KnowledgeItem{
+		listItem := catalogItemToItem(api.CatalogItem{
 			DocID: "pit-1", DatasetID: "ds", Kind: "knowledge",
 			LessonType: "pitfall", Category: "踩坑经验", StateKey: "db/wal",
 			Title: "Avoid unbuffered WAL writes",
-		}).toItem("")
+		}, "")
 		if got, want := knowledgeCategoryLabel(lookupItem), knowledgeCategoryLabel(listItem); got != "踩坑经验" || got != want {
 			t.Fatalf("documentInfoByID category=%q, list category=%q, want 踩坑经验", got, want)
 		}
@@ -536,7 +537,7 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 	t.Run("single_doc_knowledgeRecall_accepts_empty_ledger_zero_and_rejects_nonzero_without_started_at", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/v1/knowledge/recalls":
+			case "/api/knowledge/recalls":
 				if r.URL.Query().Get("document_id") == "bad-nonzero" {
 					_, _ = w.Write([]byte(`{"count":2,"started_at":""}`))
 					return
@@ -610,9 +611,9 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 
 	controlP0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities", "/v1/projects/p1/message-summary":
+		case "/api/capabilities", "/api/projects/p1":
 			http.NotFound(w, r)
-		case "/v1/projects/p1/processing-notices":
+		case "/api/projects/p1/processing-notices":
 			if denyActivity.Load() {
 				_ = writeJSON(w, map[string]any{"items": []any{}})
 				return
@@ -679,12 +680,11 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	var p2Calls atomic.Int32
 	controlP1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureMessageSummary},
 			})
-		case "/v1/projects/p2/message-summary":
+		case "/api/projects/p2":
 			if p2Calls.Add(1) == 1 {
 				select {
 				case p2Started <- struct{}{}:
@@ -692,8 +692,8 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 				}
 				<-p2Release
 			}
-			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
-				ProjectID: "p2", DatasetID: "ds-2", PendingDocumentsCount: 2,
+			_ = json.NewEncoder(w).Encode(api.ProjectView{
+				ID: "p2", DatasetID: "ds-2", InboxPending: 2,
 			})
 		default:
 			http.NotFound(w, r)
@@ -721,16 +721,16 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	var overviewHits atomic.Int32
 	controlP2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureOverview},
+				Features: []string{"overview_v2"},
 			})
-		case "/v1/overview/bootstrap":
+		case "/api/overview/bootstrap":
 			overviewHits.Add(1)
-			_ = json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
+			_ = json.NewEncoder(w).Encode(overviewBootstrapResponse{
 				Generation: 1, TotalKnowledgeCount: 10,
-				Projects: []v2OverviewProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", KnowledgeCount: 10}},
+				Projects: []api.ProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", KnowledgeCount: 10}},
 			})
 		default:
 			http.NotFound(w, r)
@@ -764,7 +764,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	requireNoErr(t, os.Chtimes(sameMtimeTokFile, fixedTime, fixedTime))
 	var capReqs atomic.Int32
 	srvP6 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/capabilities" {
+		if r.URL.Path == "/api/capabilities" {
 			capReqs.Add(1)
 			if r.Header.Get("Authorization") != "Bearer "+tokA {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -773,7 +773,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureOverview},
+				Features: []string{"overview_v2"},
 			})
 			return
 		}
@@ -782,12 +782,12 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	defer srvP6.Close()
 
 	ctrlP6 := ProjectControlClient{Config: ProjectControlConfig{URL: srvP6.URL, ManagementTokenFile: sameMtimeTokFile}}
-	has, err := ctrlP6.probeFeature(context.Background(), v2FeatureOverview)
+	has, err := ctrlP6.probeFeature(context.Background(), "overview_v2")
 	requiref(t, !(err != nil || !has || capReqs.Load() != 1), "initial probe failed: has=%v err=%v calls=%d", has, err, capReqs.Load())
 	// Replace file with equal-length tokB AND pin exact same mtime!
 	requireNoErr(t, os.WriteFile(sameMtimeTokFile, []byte(tokB), 0600))
 	requireNoErr(t, os.Chtimes(sameMtimeTokFile, fixedTime, fixedTime))
-	if _, err := ctrlP6.probeFeature(context.Background(), v2FeatureOverview); !settings.IsControlAuthDenied(err) || capReqs.Load() != 2 {
+	if _, err := ctrlP6.probeFeature(context.Background(), "overview_v2"); !settings.IsControlAuthDenied(err) || capReqs.Load() != 2 {
 		t.Fatalf("P1-6 VIOLATION: equal-length same-mtime token swap reused stale capabilities cache: err=%v calls=%d", err, capReqs.Load())
 	}
 }

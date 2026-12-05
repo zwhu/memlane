@@ -136,11 +136,11 @@ func TestProjectRenameUnknownConfirmationNeverWritesBindings(t *testing.T) {
 			writes.Add(1)
 			var input map[string]any
 			json.NewDecoder(r.Body).Decode(&input)
-			check(t, !(r.URL.Path != "/v1/projects/p/name" || len(input) != 2 || input["name"] != "新的名称" || input["expected_revision"] != float64(4)), "rename payload includes wrong target or bindings", input)
+			check(t, !(r.URL.Path != "/api/projects/p/name" || len(input) != 2 || input["name"] != "新的名称" || input["expected_revision"] != float64(4)), "rename payload includes wrong target or bindings", input)
 			w.WriteHeader(500)
 			return
 		}
-		check(t, !(r.Method != "GET" || r.URL.Path != "/v1/projects"), "unexpected request", r.Method, r.URL.Path)
+		check(t, !(r.Method != "GET" || r.URL.Path != "/api/projects"), "unexpected request", r.Method, r.URL.Path)
 		result := directory
 		result.Projects = append([]AccessProject(nil), directory.Projects...)
 		if applied.Load() {
@@ -185,8 +185,8 @@ func TestProjectCreationSuggestionUsesOneExistingDataset(t *testing.T) {
 					var input map[string]any
 					json.NewDecoder(r.Body).Decode(&input)
 					check(t, !(input["workspace"] != "/synthetic/new-project" || input["expected_revision"] != float64(4)), "wrong creation fields", input)
-					check(t, !(kind == "dataset" && (r.URL.Path != "/v1/projects" || input["dataset_id"] != "existing" || len(input) != 4)), "dataset suggestion duplicated", input)
-					check(t, !(kind == "project" && (r.URL.Path != "/v1/projects/existing/aliases" || len(input) != 2)), "project suggestion duplicated", input)
+					check(t, !(kind == "dataset" && (r.URL.Path != "/api/projects" || input["dataset_id"] != "existing" || len(input) != 4)), "dataset suggestion duplicated", input)
+					check(t, !(kind == "project" && (r.URL.Path != "/api/projects/existing/aliases" || len(input) != 2)), "project suggestion duplicated", input)
 					project := AccessProject{ID: "existing", Name: "已有项目", Dataset: "existing", Aliases: []string{"/synthetic/new-project"}}
 					directory.Projects = append(directory.Projects, project)
 					directory.Revision++
@@ -219,21 +219,21 @@ func TestExistingRecordsCanBeLinkedWithoutFolderAndCancelledWithoutWrites(t *tes
 			writes.Add(1)
 			var input map[string]any
 			json.NewDecoder(r.Body).Decode(&input)
-			check(t, !(r.URL.Path != "/v1/projects" || len(input) != 3 || input["dataset_id"] != "existing" || input["name"] != "历史项目" || input["expected_revision"] != float64(4)), "association submitted a folder or wrong identity", input)
+			check(t, !(r.URL.Path != "/api/projects" || len(input) != 3 || input["dataset_id"] != "existing" || input["name"] != "历史项目" || input["expected_revision"] != float64(4)), "association submitted a folder or wrong identity", input)
 			directory.Projects = append(directory.Projects, linked)
 			directory.Revision++
 			writeJSON(w, linked)
 			return
 		}
-		if r.Method == "GET" && r.URL.Path == "/v1/linkable-datasets" {
+		if r.Method == "GET" && r.URL.Path == "/api/linkable-datasets" {
 			writeJSON(w, []LinkableDataset{{ID: "existing", Name: "历史项目"}})
 			return
 		}
-		if r.Method == "GET" && r.URL.Path == "/v1/discovered-workspaces" {
+		if r.Method == "GET" && r.URL.Path == "/api/discovered-workspaces" {
 			writeJSON(w, []DiscoveredWorkspace{})
 			return
 		}
-		check(t, !(r.Method != "GET" || r.URL.Path != "/v1/projects"), "unexpected request", r.Method, r.URL.Path)
+		check(t, !(r.Method != "GET" || r.URL.Path != "/api/projects"), "unexpected request", r.Method, r.URL.Path)
 		writeJSON(w, directory)
 	}))
 	defer server.Close()
@@ -525,7 +525,7 @@ func TestProjectCatalogNonDisruptiveRefresh(t *testing.T) {
 			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				v := revision.Load()
 				switch r.URL.Path {
-				case "/v1/capabilities":
+				case "/api/capabilities":
 					_ = writeJSON(w, ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract, Features: []string{"async_capture"}})
 				case "/api/projects/p1":
 					_ = writeJSON(w, api.ProjectView{ID: "p1", DatasetID: "ds-1", CatalogVersion: fmt.Sprint(v)})
@@ -542,6 +542,8 @@ func TestProjectCatalogNonDisruptiveRefresh(t *testing.T) {
 						"total_filtered": count, "items": []api.CatalogItem{row}, "has_more": true, "next_cursor": "next",
 						"latest_change": map[string]string{"doc_id": latest, "changed_at": changed},
 					})
+				case "/api/knowledge/ds-1/old":
+					_ = writeJSON(w, api.DocumentDetail{CatalogItem: old, Content: "正文 old"})
 				case "/api/knowledge/ds-1/old/body", "/api/knowledge/ds-1/added/body":
 					id := strings.Split(r.URL.Path, "/")[4]
 					_ = writeJSON(w, api.DocumentBody{DatasetID: "ds-1", DocumentID: id, Content: "正文 " + id})

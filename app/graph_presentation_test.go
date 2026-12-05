@@ -100,7 +100,7 @@ func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
 
 func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		check(t, !(r.Method != "GET" || r.URL.Path != "/v1/projects/p/tool-graph/preview"), "unexpected mutation or project", r.Method, r.URL.Path)
+		check(t, !(r.Method != "GET" || r.URL.Path != "/api/projects/p/tool-graph/preview"), "unexpected mutation or project", r.Method, r.URL.Path)
 		fmt.Fprint(w, `{"session_count":2,"tool_steps":47,"review_token":"scope"}`)
 	}))
 	defer server.Close()

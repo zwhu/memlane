@@ -139,7 +139,7 @@ func TestProjectCreateAgentAuthorizationOptOut(t *testing.T) {
 		AgentAccess map[string]domain.AccessLevel `json:"agent_access"`
 	}
 	a, updates := newProjectCreationTestApp(t, managementToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/v1/projects" {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/projects" {
 			var body bytes.Buffer
 			if err := json.NewDecoder(io.TeeReader(r.Body, &body)).Decode(&submitted); err != nil {
 				t.Errorf("decode project submission: %v", err)
@@ -197,20 +197,20 @@ func TestProjectCreateAgentToggleAfterRejectedSave(t *testing.T) {
 	rejectSave := make(chan struct{})
 	a, updates := newProjectCreationTestApp(t, "project-create-rejection-management-token", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
 			directory := AccessDirectory{Revision: 1}
 			if agentConnected.Load() {
 				directory.Revision++
 				directory.Agents = []AccessAgent{agent}
 			}
 			_ = writeJSON(w, directory)
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/projects":
 			select {
 			case <-rejectSave:
 				http.Error(w, `{"error":"conflict"}`, http.StatusConflict)
 			case <-t.Context().Done():
 			}
-		case r.URL.Path == "/v1/linkable-datasets" || r.URL.Path == "/v1/discovered-workspaces":
+		case r.URL.Path == "/api/linkable-datasets" || r.URL.Path == "/api/discovered-workspaces":
 			_, _ = io.WriteString(w, `[]`)
 		default:
 			http.NotFound(w, r)
@@ -285,7 +285,7 @@ func TestProjectCreationOmitsAgentAccessAfterRetirementOrForProtectedName(t *tes
 			}
 			submissions := make(chan submission, 1)
 			a, updates := newProjectCreationTestApp(t, managementToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost || r.URL.Path != "/v1/projects" {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/projects" {
 					srv.Handler().ServeHTTP(w, r)
 					return
 				}
@@ -451,20 +451,20 @@ func TestProjectCreateSuggestionRaceAndErrorSurfacing(t *testing.T) {
 	var failDiscovered atomic.Bool
 	httpClient := &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/linkable-datasets":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/linkable-datasets":
 			if !failDiscovered.Load() {
 				<-releaseSuggestions
 			}
 			_ = writeJSON(w, []any{})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/discovered-workspaces":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/discovered-workspaces":
 			if failDiscovered.Load() {
 				http.Error(w, `{"code":"internal_error","message":"db unavailable"}`, http.StatusInternalServerError)
 				return
 			}
 			_ = writeJSON(w, []any{})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/projects":
 			_ = writeJSON(w, AccessProject{ID: "p-new", Name: "demo-proj", Dataset: "ds-new", Aliases: []string{projDir}})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
 			_ = json.NewEncoder(w).Encode(AccessDirectory{
 				Revision: 1,
 				Projects: []AccessProject{{ID: "p-new", Name: "demo-proj", Dataset: "ds-new", Aliases: []string{projDir}}},
@@ -495,7 +495,7 @@ func TestProjectCreateSuggestionRaceAndErrorSurfacing(t *testing.T) {
 	requiref(t, !(a.access.Busy || a.projectCreate.Loading), "stuck state after create while loading suggestions: busy=%v loading=%v", a.access.Busy, a.projectCreate.Loading)
 	close(releaseSuggestions)
 
-	// 2. Reopen when /v1/linkable-datasets succeeds empty but /v1/discovered-workspaces returns 500: error must surface.
+	// 2. Reopen when /api/linkable-datasets succeeds empty but /api/discovered-workspaces returns 500: error must surface.
 	failDiscovered.Store(true)
 	a.openProjectCreation("")
 	drainReading(t, updates, func() bool { return a.projectCreate.Loaded && !a.projectCreate.Loading })

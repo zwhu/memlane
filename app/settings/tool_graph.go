@@ -98,7 +98,7 @@ func (a *Controller) saveToolGraphSetting(project string, enabled *bool) {
 		return
 	}
 	a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
-		path := ternary(project != "", "/v1/projects/"+url.PathEscape(project)+"/tool-graph/settings", "/v1/tool-graph/settings")
+		path := ternary(project != "", "/api/projects/"+url.PathEscape(project)+"/tool-graph/settings", "/api/tool-graph/settings")
 		return controlDo[AccessDirectory](ctx, client, "PUT", path, map[string]any{"expected_revision": revision, "enabled": enabled})
 	})
 }
@@ -151,7 +151,9 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 	supported := a.toolGraphSupported()
 	var headerAction func()
 	if supported {
-		headerAction = func() { kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) }) }
+		headerAction = func() {
+			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
+		}
 	}
 	kitui.Group(c, tok, "工具记录与图谱", "", headerAction, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
@@ -189,7 +191,7 @@ func (a *Controller) PreviewToolGraph(project string) {
 	req := a.toolGraph.Request + 1
 	a.toolGraph = toolGraphUIState{Open: true, Busy: true, Project: project, Request: req}
 	a.goTimeout(45*time.Second, func(ctx context.Context) func() {
-		preview, err := controlDo[ToolGraphPreview](ctx, client, "GET", "/v1/projects/"+url.PathEscape(project)+"/tool-graph/preview", nil)
+		preview, err := controlDo[ToolGraphPreview](ctx, client, "GET", "/api/projects/"+url.PathEscape(project)+"/tool-graph/preview", nil)
 		return func() {
 			if a.toolGraph.Request != req || a.toolGraph.Project != project {
 				return
@@ -214,7 +216,7 @@ func (a *Controller) toolGraphAction(action string) {
 	if a.isSetupOnlyRuntime() || !ok || s.Busy || !a.canDispatch() {
 		return
 	}
-	project, req, method, path, op := s.Project, s.Request, "GET", "/v1/projects/"+url.PathEscape(s.Project)+"/tool-graph", ""
+	project, req, method, path, op := s.Project, s.Request, "GET", "/api/projects/"+url.PathEscape(s.Project)+"/tool-graph", ""
 	var body any
 	if action == "start" {
 		if s.Unsupported || s.Preview == nil || !s.Preview.IsSupported() || s.Preview.Sessions == 0 || s.completedReview() ||

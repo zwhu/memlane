@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -298,18 +299,17 @@ func TestReviewFixQueueReadingAuthorizationIsolation(t *testing.T) {
 	var denySummary atomic.Bool
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureMessageSummary},
 			})
-		case "/v1/projects/p1/message-summary":
+		case "/api/projects/p1":
 			if denySummary.Load() {
 				http.Error(w, `{"error":"project_unconfirmed"}`, http.StatusForbidden)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
-				ProjectID: "p1", DatasetID: "ds-1", PendingDocumentsCount: 3,
+			_ = json.NewEncoder(w).Encode(api.ProjectView{
+				ID: "p1", DatasetID: "ds-1", InboxPending: 3,
 			})
 		default:
 			http.NotFound(w, r)
@@ -326,9 +326,9 @@ func TestReviewFixQueueReadingAuthorizationIsolation(t *testing.T) {
 	q := a.projectQueueStateFor(p)
 	a.loadProjectQueue(q, p)
 	drainReading(t, updates, func() bool { return !q.Loading })
-	if q.DocumentError != "" || q.PendingDocumentsCount != 3 {
+	if q.DocumentError != "" || q.InboxPending != 3 {
 		t.Fatalf("unrelated project blocked queue: err=%q count=%d",
-			q.DocumentError, q.PendingDocumentsCount)
+			q.DocumentError, q.InboxPending)
 	}
 
 	denySummary.Store(true)

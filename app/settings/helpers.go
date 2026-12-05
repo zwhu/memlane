@@ -32,16 +32,16 @@ func (c ProjectControlClient) requestWithTimeout(timeout time.Duration, method, 
 
 func (c ProjectControlClient) getGenerationDirectory(timeout time.Duration) (GenerationDirectory, error) {
 	var dir GenerationDirectory
-	return dir, c.requestWithTimeout(timeout, http.MethodGet, "/v1/generation", nil, &dir)
+	return dir, c.requestWithTimeout(timeout, http.MethodGet, "/api/generation", nil, &dir)
 }
 
 func (c ProjectControlClient) getGenerationOperation(op string, out any, fetchDir bool) (GenerationDirectory, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var dir GenerationDirectory
-	err := c.request(ctx, http.MethodGet, "/v1/generation/operations/"+url.PathEscape(op), nil, out)
+	err := c.request(ctx, http.MethodGet, "/api/generation/operations/"+url.PathEscape(op), nil, out)
 	if err == nil && fetchDir {
-		err = c.request(ctx, http.MethodGet, "/v1/generation", nil, &dir)
+		err = c.request(ctx, http.MethodGet, "/api/generation", nil, &dir)
 	}
 	return dir, err
 }

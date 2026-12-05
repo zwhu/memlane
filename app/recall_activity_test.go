@@ -57,7 +57,7 @@ func TestOpenRecalledQAAnchorsSessionAndHighlightsMessage(t *testing.T) {
 							UserID: session.User, AgentID: session.Agent, ArchiveBacked: true, Title: "召回的会话"})
 					}
 					_ = writeJSON(w, api.RawRecordsPage{Items: items})
-				case "/v1/raw-records/session-history":
+				case "/api/raw-records/session-history":
 					historyCalls.Add(1)
 					q := r.URL.Query()
 					checkf(t, !(q.Get("dataset_id") != compact || q.Get("session_id") != session.ID || q.Get("user_id") != session.User || q.Get("agent_id") != session.Agent), "unexpected history identity: %s", r.URL)
@@ -180,13 +180,13 @@ func TestOpenMixedRecallKnowledgeGroupFiltersOnlyKnowledge(t *testing.T) {
 		}
 		q := r.URL.Query()
 		if q.Get("recall_event_id") == "mixed" && q.Get("recall_agent_id") == "agent" {
-			_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
+			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 				ProjectID: "p1", DatasetID: "ds-1", TotalFiltered: 1,
-				Items: []v2KnowledgeItem{{DocID: "memory", DatasetID: "ds-1", Kind: "knowledge", Title: "召回的记忆"}},
+				Items: []api.CatalogItem{{DocID: "memory", DatasetID: "ds-1", Kind: "knowledge", Title: "召回的记忆"}},
 			})
 			return
 		}
-		_ = writeJSON(w, v2ProjectKnowledgeResponse{ProjectID: "p1", DatasetID: "ds-1"})
+		_ = writeJSON(w, api.KnowledgePage{ProjectID: "p1", DatasetID: "ds-1"})
 	})}
 	a.openRecalledCards(RecallEvent{ID: "mixed", AgentID: "agent", Hits: []RecallHit{
 		{Dataset: "ds-1", Document: "memory", Kind: "knowledge"},
@@ -257,7 +257,7 @@ func TestRawRecallRefreshWithdrawsErasedSession(t *testing.T) {
 							UserID: session.User, AgentID: session.Agent, ArchiveBacked: true}}
 					}
 					_ = writeJSON(w, page)
-				case "/v1/raw-records/session-history":
+				case "/api/raw-records/session-history":
 					historyCalls.Add(1)
 					q := r.URL.Query()
 					if q.Get("dataset_id") != session.Dataset || q.Get("session_id") != session.ID ||
@@ -412,7 +412,7 @@ func TestNonArchivedSubagentReturnsToParent(t *testing.T) {
 			}
 			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
-				if r.URL.Path != "/v1/raw-records/session-history" || q.Get("session_id") != parent.ID ||
+				if r.URL.Path != "/api/raw-records/session-history" || q.Get("session_id") != parent.ID ||
 					q.Get("user_id") != wantUser || q.Get("agent_id") != wantAgent {
 					t.Errorf("wrong parent history request: %s", r.URL)
 				}
@@ -458,7 +458,7 @@ func TestRawRecallAutoAdvancesContiguousHistory(t *testing.T) {
 				switch r.URL.Path {
 				case "/api/raw-records":
 					_ = writeJSON(w, api.RawRecordsPage{})
-				case "/v1/raw-records/session-history":
+				case "/api/raw-records/session-history":
 					call := int(historyCalls.Add(1))
 					q := r.URL.Query()
 					offset, _ := strconv.Atoi(q.Get("qa_offset"))
@@ -528,7 +528,7 @@ func TestManualSessionSwitchStopsRawRecallAutoAdvance(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/raw-records":
 			_ = writeJSON(w, api.RawRecordsPage{})
-		case "/v1/raw-records/session-history":
+		case "/api/raw-records/session-history":
 			q := r.URL.Query()
 			page := SessionHistoryPage{Paging: true, Limit: 20}
 			if q.Get("session_id") == other.ID {

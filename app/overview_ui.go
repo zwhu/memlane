@@ -125,7 +125,7 @@ func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) f
 		if err != nil {
 			return result, err
 		}
-		result.Snapshot, result.Buckets, result.Events, result.More = buildOverviewFromV2Bootstrap(projects, resp, 50)
+		result.Snapshot, result.Buckets, result.Events, result.More = buildOverviewFromBootstrap(projects, resp, 50)
 		result.FirstUseDays = resp.FirstUseDays
 		result.Generation, result.TotalKnowledge, result.RecallStartedAt = resp.Generation, resp.TotalKnowledgeCount, resp.RecallStartedAt
 		for _, project := range resp.Projects {
@@ -144,13 +144,17 @@ func (a *App) overviewDayFetcher() func(context.Context, string, string) (appove
 		if !ok {
 			return result, errors.New("控制面服务不可用，请确认服务已启动")
 		}
-		resp, err := control.overviewDayV2(ctx, day, 30, cursor)
+		client, err := newAppAPIClient(control)
+		if err != nil {
+			return result, err
+		}
+		resp, err := client.OverviewDay(ctx, day, api.KnowledgePageOptions{Cursor: cursor, Limit: 30})
 		if err != nil {
 			return result, err
 		}
 		for _, row := range resp.Items {
-			if row.DocID != "" {
-				result.Items = append(result.Items, row.toItem(recallStartedAt))
+			if catalogItemDocID(row) != "" {
+				result.Items = append(result.Items, catalogItemToItem(row, recallStartedAt))
 			}
 		}
 		result.Total, result.NextCursor, result.HasMore = resp.TotalCount, resp.NextCursor, resp.HasMore
@@ -211,7 +215,7 @@ func (a *App) overviewScope() string { return a.overviewPageController().Scope()
 func (a *App) startOverviewActivity() <-chan struct{} {
 	return a.overviewPageController().LoadActivity()
 }
-func (a *App) loadOverviewDayV2(day string, appendMore bool) {
+func (a *App) loadOverviewDay(day string, appendMore bool) {
 	a.overviewPageController().LoadDay(day, appendMore)
 }
 func (a *App) selectOverviewDay(day string) { a.overviewPageController().SelectDay(day) }

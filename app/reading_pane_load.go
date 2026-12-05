@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 )
@@ -39,11 +40,11 @@ func (a *App) load(s *pane) {
 	page, kind, offset, q := a.page, a.kind, s.Offset, s.Query
 	rawFeed := page == "知识" && isRawRecordKind(kind) && q == ""
 	category, commonPageIdx := a.commonCategoryFilter(), s.CommonPageIndex
-	var commonOpts v2KnowledgePageOpts
+	var commonOpts api.KnowledgePageOptions
 	if commonPageIdx >= 0 && commonPageIdx < len(s.CommonNav) {
 		commonOpts = s.CommonNav[commonPageIdx]
 	} else if commonPageIdx > 0 && commonPageIdx < len(s.CommonCursors) {
-		commonOpts = v2KnowledgePageOpts{Cursor: s.CommonCursors[commonPageIdx]}
+		commonOpts = api.KnowledgePageOptions{Cursor: s.CommonCursors[commonPageIdx]}
 	}
 	commonOpts.RecallAgentID, commonOpts.RecallEventID = s.Knowledge.RecallAgentID, s.Knowledge.RecallEventID
 	recallStartedAt := a.overviewState.V2RecallStartedAt
@@ -85,7 +86,7 @@ func (a *App) load(s *pane) {
 			v2Resp, v2Err := control.commonPage(ctx, p.Dataset, category, 30, commonOpts)
 			if v2Err != nil && isControlInvalidCursor(v2Err) && (commonOpts.Cursor != "" || commonOpts.AnchorDocID != "") {
 				v2CommonCursorReset = true
-				v2Resp, v2Err = control.commonPage(ctx, p.Dataset, category, 30, v2KnowledgePageOpts{
+				v2Resp, v2Err = control.commonPage(ctx, p.Dataset, category, 30, api.KnowledgePageOptions{
 					RecallAgentID: commonOpts.RecallAgentID, RecallEventID: commonOpts.RecallEventID,
 				})
 			}
@@ -104,8 +105,8 @@ func (a *App) load(s *pane) {
 			if resp, readErr := control.rawPage(ctx, p.ID, kind, ""); readErr != nil {
 				err = readErr
 			} else {
-				rows, err = v2RawRecordsToItems(p.Dataset, resp)
-				more, rawCacheReady, v2RawNextCursor = resp.HasMore, resp.CacheReady, resp.NextCursor
+				rows, err = rawRecordsToItems(p.Dataset, resp)
+				more, rawCacheReady, v2RawNextCursor = resp.HasMore, true, resp.NextCursor
 			}
 		case kind == "会话":
 			rows, more, err = client.sessions(ctx, p, offset)
@@ -178,7 +179,7 @@ func (a *App) load(s *pane) {
 				s.CommonV2Mode = usedV2Common
 				if usedV2Common {
 					if v2CommonCursorReset || len(s.CommonNav) == 0 {
-						s.CommonNav, s.CommonCursors, s.CommonPageIndex, s.Offset = []v2KnowledgePageOpts{{}}, []string{""}, 0, 0
+						s.CommonNav, s.CommonCursors, s.CommonPageIndex, s.Offset = []api.KnowledgePageOptions{{}}, []string{""}, 0, 0
 					}
 					s.CommonNextCursor, s.CommonPrevCursor, s.CommonHasPrev, s.CommonTotalFiltered = v2CommonNextCursor, v2CommonPrevCursor, v2CommonHasPrev, v2CommonTotal
 				} else {
@@ -251,7 +252,7 @@ func (a *App) appendRawRecords(s *pane) {
 			resp, err := control.rawPage(ctx, p.ID, kind, cursor)
 			var mapped []Item
 			if err == nil {
-				mapped, err = v2RawRecordsToItems(p.Dataset, resp)
+				mapped, err = rawRecordsToItems(p.Dataset, resp)
 			}
 			a.Update(func() {
 				if !fence.valid(a, s) {

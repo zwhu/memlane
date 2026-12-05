@@ -68,9 +68,9 @@ func TestSettingsAgentHandoffRecoversOriginalConfirmation(t *testing.T) {
 				}
 				writeJSON := func(value any) { _ = writeJSON(w, value) }
 				switch r.Method + " " + r.URL.Path {
-				case "GET /v1/generation/agent-models":
+				case "GET /api/generation/agent-models":
 					writeJSON(map[string]any{"models": []agentModelOption{{Model: "gpt-6.2"}}})
-				case "PUT /v1/generation/profiles/agent-traex":
+				case "PUT /api/generation/profiles/agent-traex":
 					writes = append(writes, "save")
 					var body struct {
 						Profile GenerationProfile `json:"profile"`
@@ -81,7 +81,7 @@ func TestSettingsAgentHandoffRecoversOriginalConfirmation(t *testing.T) {
 					directory.Profiles = map[string][]GenerationRow{active.ID: directory.Profiles[active.ID], target.ID: {candidate}}
 					directory.Revision++
 					writeJSON(map[string]any{"result": target})
-				case "POST /v1/generation/validations":
+				case "POST /api/generation/validations":
 					writes = append(writes, "validate")
 					var body modelOperation
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Operation == "" || body.Profile != target || body.Expected != directory.Revision || directory.Active == nil || *directory.Active != active {
@@ -94,9 +94,9 @@ func TestSettingsAgentHandoffRecoversOriginalConfirmation(t *testing.T) {
 					directory.Validations = map[string]GenerationValidation{body.Operation: receipt}
 					directory.Revision++
 					writeJSON(receipt)
-				case "GET /v1/generation/handoffs":
+				case "GET /api/generation/handoffs":
 					writeJSON(GenerationHandoffDirectory{Running: 2})
-				case "POST /v1/generation/handoffs":
+				case "POST /api/generation/handoffs":
 					writes = append(writes, "switch")
 					var body modelOperation
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Operation == "" || body.Profile != target || body.Expected != directory.Revision || original != "" {
@@ -114,7 +114,7 @@ func TestSettingsAgentHandoffRecoversOriginalConfirmation(t *testing.T) {
 						return
 					}
 					w.WriteHeader(http.StatusServiceUnavailable)
-				case "GET /v1/generation/handoffs/" + original:
+				case "GET /api/generation/handoffs/" + original:
 					checkedOperations = append(checkedOperations, r.URL.Path)
 					if tc.configure || applied {
 						directory.Active, directory.ActiveHandoff = &target, nil
@@ -122,7 +122,7 @@ func TestSettingsAgentHandoffRecoversOriginalConfirmation(t *testing.T) {
 						return
 					}
 					writeJSON(GenerationHandoffDirectory{Handoff: directory.ActiveHandoff})
-				case "GET /v1/generation":
+				case "GET /api/generation":
 					writeJSON(directory)
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)

@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -185,7 +184,7 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 			failClosed(fmt.Errorf("项目正在登记，内容归属尚未确认"))
 			return
 		}
-		var opts v2KnowledgePageOpts
+		var opts api.KnowledgePageOptions
 		if intent == knowledgeOpenChange {
 			opts.AnchorDocID = target.DocID
 		}
@@ -270,11 +269,11 @@ func (a *App) ensureKnowledgeSelection(s *pane) {
 	}
 }
 
-func mapKnowledgePage(rows []v2KnowledgeItem, recallStartedAt string) []Item {
+func mapKnowledgePage(rows []api.CatalogItem, recallStartedAt string) []Item {
 	mapped := make([]Item, 0, len(rows))
 	for _, row := range rows {
-		if row.DocID != "" {
-			mapped = append(mapped, row.toItem(recallStartedAt))
+		if catalogItemDocID(row) != "" {
+			mapped = append(mapped, catalogItemToItem(row, recallStartedAt))
 		}
 	}
 	return mapped
@@ -315,10 +314,10 @@ func (a *App) loadAdjacentKnowledgePage(s *pane, backward, centerJunction bool) 
 	if !ok || !hasControl || p.ID == "" {
 		return
 	}
-	opts := v2KnowledgePageOpts{Cursor: s.Knowledge.NextCursor, Direction: "next"}
+	opts := api.KnowledgePageOptions{Cursor: s.Knowledge.NextCursor, Direction: "next"}
 	if backward {
 		s.Knowledge.Prepending, s.Knowledge.AutoPrependArmed = true, false
-		opts = v2KnowledgePageOpts{Cursor: s.Knowledge.PrevCursor, Direction: "prev"}
+		opts = api.KnowledgePageOptions{Cursor: s.Knowledge.PrevCursor, Direction: "prev"}
 		if opts.Cursor == "" {
 			opts.AnchorDocID = s.Items[0].ID
 		}
@@ -478,7 +477,7 @@ func knowledgeDateLabel(i Item) string {
 
 func (c ProjectControlClient) knowledgeRecall(ctx context.Context, i Item) (*KnowledgeRecallStats, error) {
 	var result KnowledgeRecallStats
-	if err := c.request(ctx, "GET", "/v1/knowledge/recalls?dataset_id="+url.QueryEscape(i.Dataset)+"&document_id="+url.QueryEscape(i.ID), nil, &result); err != nil {
+	if err := c.request(ctx, "GET", "/api/knowledge/recalls?dataset_id="+url.QueryEscape(i.Dataset)+"&document_id="+url.QueryEscape(i.ID), nil, &result); err != nil {
 		return nil, err
 	}
 	if result.Count < 0 || (result.Count > 0 && result.StartedAt == "") {
@@ -565,11 +564,6 @@ func (a *App) loadKnowledgeCardRecalls(s *pane) {
 	}
 }
 
-func legacyReadingRouteMissing(err error) bool {
-	var e *api.APIError
-	return errors.As(err, &e) && e.IsNotFound() && e.Code == ""
-}
-
 func (a *App) syncProjectCatalogVersion(projectID, datasetID, catalogVersion string) {
 	for _, p := range a.access.Directory.Projects {
 		if (projectID != "" && p.ID == projectID) || (datasetID != "" && p.Dataset == datasetID) {
@@ -609,7 +603,7 @@ func newerKnowledgeChange(next, previous api.KnowledgeChange) bool {
 	return next.DocID > previous.DocID
 }
 
-func (a *App) applyCatalogChangeNow(s *pane, page v2ProjectKnowledgeResponse) bool {
+func (a *App) applyCatalogChangeNow(s *pane, page api.KnowledgePage) bool {
 	pending := api.KnowledgeChange{}
 	if newerKnowledgeChange(page.LatestChange, s.Knowledge.LatestChange) {
 		pending = page.LatestChange
@@ -617,7 +611,7 @@ func (a *App) applyCatalogChangeNow(s *pane, page v2ProjectKnowledgeResponse) bo
 	s.Knowledge.PendingChange = pending
 	detailScrolled := s.Selected != nil && s.DetailScroll[s.Selected.Key()] != nil && s.DetailScroll[s.Selected.Key()].Y > 2
 	return reading.ShouldSilentRefreshOnCatalogChange(s.ListScroll.Y, s.Knowledge.Detail || detailScrolled, false) &&
-		(pending.DocID == "" || len(page.Items) > 0 && page.Items[0].DocID == pending.DocID)
+		(pending.DocID == "" || len(page.Items) > 0 && catalogItemDocID(page.Items[0]) == pending.DocID)
 }
 
 func (a *App) verifySelectedKnowledgeVersion(s *pane) {
@@ -638,9 +632,6 @@ func (a *App) verifySelectedKnowledgeVersion(s *pane) {
 		if err == nil {
 			detail, err = (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).Document(ctx, selected.Dataset, selected.ID)
 		}
-		if legacyReadingRouteMissing(err) {
-			return
-		}
 		update(func() {
 			if !fence.Valid(adapter) || s.Knowledge.CatalogCheck != catalogCheck || s.readRequest != request || a.readingRevisions[selected.Key()] != rev ||
 				s.Selected == nil || s.Selected.Key() != selected.Key() {
@@ -650,8 +641,8 @@ func (a *App) verifySelectedKnowledgeVersion(s *pane) {
 				a.handleReadingFailure(selected, err)
 				return
 			}
-			row := catalogRowFromAPI(detail.CatalogItem)
-			if row.DatasetID != selected.Dataset || row.DocID != selected.ID {
+			row := detail.CatalogItem
+			if row.DatasetID != selected.Dataset || catalogItemDocID(row) != selected.ID {
 				a.handleReadingFailure(selected, reading.ErrInvalidBody)
 				return
 			}
@@ -659,7 +650,7 @@ func (a *App) verifySelectedKnowledgeVersion(s *pane) {
 			if reading.BodyVersionChanged(old.ContentHash, row.ContentHash, old.Updated, row.UpdatedAt) ||
 				detail.Content != selected.Body && !selected.BodyTruncated {
 				a.unavailableReadingItem(selected)
-				a.selectReadingItem(s, row.toItem(a.overviewState.V2RecallStartedAt), false)
+				a.selectReadingItem(s, catalogItemToItem(row, a.overviewState.V2RecallStartedAt), false)
 			}
 		})
 	}()

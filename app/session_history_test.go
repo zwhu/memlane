@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +32,7 @@ func TestArchivedSessionActionsWithEquivalentDatasetUUIDs(t *testing.T) {
 	var extractCalls, deleteCalls atomic.Int32
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v1/raw-records/session-history":
+		case r.URL.Path == "/api/raw-records/session-history":
 			_ = json.NewEncoder(w).Encode(SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: SessionDetail{
 				Session: session, Count: 1, QAs: []QA{{ArchiveID: "42", ID: "turn", Question: "已归档的问题",
 					Answer: "已归档的回答", ManualExtractState: "available"}},
@@ -83,7 +84,7 @@ func TestSourceHistoryStartsAtFirstPageAndReturnsToKnowledge(t *testing.T) {
 			writeJSON(w, map[string]any{"dataset_id": "ds", "document_id": "k", "content": originalBody, "mime_type": "text/markdown"})
 		case "/api/datasets/ds/sessions/session":
 			fmt.Fprint(w, `{"session_id":"session","dataset_id":"ds","user_id":"owner"}`)
-		case "/v1/raw-records/session-history":
+		case "/api/raw-records/session-history":
 			offset := 0
 			fmt.Sscan(r.URL.Query().Get("qa_offset"), &offset)
 			traceOffset := 0
@@ -229,7 +230,7 @@ func TestSessionListAndSourceUseSameHistoryReader(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/datasets/ds/sessions/session":
 			fmt.Fprint(w, `{"session_id":"session","dataset_id":"ds","user_id":"owner"}`)
-		case "/v1/raw-records/session-history":
+		case "/api/raw-records/session-history":
 			fmt.Fprint(w, `{"session_id":"session","dataset_id":"ds","user_id":"owner","msg_count":1,"tool_calls":0,"history_paging":true,"page_limit":20,"qas":[{"qa_id":"q","question":"same first question"}]}`)
 		default:
 			t.Errorf("legacy detail endpoint still used: %s", r.URL.Path)
@@ -459,7 +460,7 @@ func TestSessionPaginationHandlesExpiredHistoryWithoutLegacyFallback(t *testing.
 	defer legacyServer.Close()
 
 	controlServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/raw-records/session-history" {
+		if r.URL.Path == "/api/raw-records/session-history" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"session_id":             "codex_expiring-session",
 				"dataset_id":             "ds",
@@ -528,26 +529,25 @@ func TestReviewFixBodyValidationSessionUserIDAndPendingDocs(t *testing.T) {
 	var sawChildrenUserID atomic.Value
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureLocalBodyFastpath, v2FeatureRawRecords},
+				Features: []string{"local_body_fastpath_v2", "raw_records_v2"},
 			})
-		case "/v1/datasets/ds-1/documents/doc-null/body":
-			_, _ = w.Write([]byte(`{"id":"doc-null","dataset_id":"ds-1","body":null}`))
-		case "/v1/datasets/ds-1/documents/doc-mismatch/body":
-			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
-				ID: "other-id", DatasetID: "ds-1", Body: strPtr("wrong doc"),
+		case "/api/knowledge/ds-1/doc-null/body":
+			_, _ = w.Write([]byte(`{"document_id":"doc-null","dataset_id":"ds-1","content":""}`))
+		case "/api/knowledge/ds-1/doc-mismatch/body":
+			_ = json.NewEncoder(w).Encode(api.DocumentBody{
+				DocumentID: "other-id", DatasetID: "ds-1", Content: "wrong doc",
 			})
-		case "/v1/datasets/ds-1/documents/doc-trunc/body":
-			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
-				ID: "doc-trunc", DatasetID: "ds-1", Body: strPtr("truncated content"), Truncated: true, ContentHash: "h-trunc",
+		case "/api/knowledge/ds-1/doc-trunc/body":
+			_ = json.NewEncoder(w).Encode(api.DocumentBody{
+				DocumentID: "doc-trunc", DatasetID: "ds-1", Content: "truncated content",
 			})
-		case "/v1/projects/p1/raw-records/sessions/shared-sid/children":
+		case "/api/projects/p1/raw-records/sessions/shared-sid/children":
 			sawChildrenUserID.Store(r.URL.Query().Get("user_id"))
-			_ = json.NewEncoder(w).Encode(v2SessionChildrenResponse{
-				ProjectID: "p1", DatasetID: "ds-1", ParentSessionID: "shared-sid", TotalCount: 1,
-				Items: []rawSessionEntry{{Session: Session{ID: "child-1", Dataset: "ds-1", User: "user-B", IsSubagent: true}, Label: "子任务"}},
+			_ = json.NewEncoder(w).Encode(api.RawRecordsPage{
+				Items: []api.RawItem{{Kind: "session", SessionID: "child-1", DatasetID: "ds-1", UserID: "user-B", IsSubagent: true, Label: "子任务"}},
 			})
 		default:
 			http.NotFound(w, r)
@@ -681,14 +681,27 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 	extra := rawResp.Sessions[1]
 	extra.ID, extra.Label = "child-extra-2", "child-extra-2"
 	childrenPreview = append(childrenPreview, extra)
-	feed := v2RawRecordsResponse{DatasetID: "ds-sub", CacheReady: true}
+	feed := api.RawRecordsPage{}
 	for _, index := range []int{0, 4} {
 		row := rawResp.Sessions[index]
-		entry := v2RawSessionEntry{Session: row.Session, Label: row.Label, MsgCount: row.MsgCount, ToolCalls: row.ToolCalls}
-		if index == 0 {
-			entry.ChildCount, entry.ChildrenPreview, entry.ChildrenHasMore = 13, childrenPreview, true
+		entry := api.RawItem{
+			Kind: "session", SessionID: row.ID, DatasetID: row.Dataset, UserID: row.User, AgentID: row.Agent,
+			AgentKind: row.AgentKind, StartedAt: row.Started, LastActivityAt: row.Updated,
+			IsSubagent: row.IsSubagent, ParentSessionID: row.ParentSessionID, SubagentRole: row.SubagentRole,
+			NestingDepth: row.NestingDepth, Label: row.Label, MsgCount: row.MsgCount, ToolCalls: row.ToolCalls,
 		}
-		feed.Items = append(feed.Items, v2RawRecordItem{ItemKind: "session", Session: &entry})
+		if index == 0 {
+			entry.ChildCount, entry.ChildrenHasMore = 13, true
+			for _, ch := range childrenPreview {
+				entry.ChildrenPreview = append(entry.ChildrenPreview, api.RawItem{
+					Kind: "session", SessionID: ch.ID, DatasetID: ch.Dataset, UserID: ch.User, AgentID: ch.Agent,
+					AgentKind: ch.AgentKind, StartedAt: ch.Started, LastActivityAt: ch.Updated,
+					IsSubagent: ch.IsSubagent, ParentSessionID: ch.ParentSessionID, SubagentRole: ch.SubagentRole,
+					NestingDepth: ch.NestingDepth, Label: ch.Label, MsgCount: ch.MsgCount, ToolCalls: ch.ToolCalls,
+				})
+			}
+		}
+		feed.Items = append(feed.Items, entry)
 	}
 	histories := map[string]SessionHistoryPage{
 		parentID: {
@@ -750,13 +763,13 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			http.NotFound(w, r)
 		case "/api/raw-records":
 			http.NotFound(w, r)
-		case "/v1/projects/p-sub/raw-records":
+		case "/api/projects/p-sub/raw-records":
 			_ = writeJSON(w, feed)
-		case "/v1/raw-records/session-history":
+		case "/api/raw-records/session-history":
 			sid := r.URL.Query().Get("session_id")
 			page, ok := histories[sid]
 			if !ok {

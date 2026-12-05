@@ -272,7 +272,7 @@ func confirmGatewayCommon(ctx context.Context, client Client, p Project, receipt
 	} else if detail.DatasetID != p.Dataset || detail.Content != body {
 		return Document{}, "正文保存待核对", reading.ErrCommonChanged
 	}
-	doc := catalogRowFromAPI(detail.CatalogItem).toItem("").Document
+	doc := catalogItemToItem(detail.CatalogItem, "").Document
 	if doc == nil || doc.ID != receipt.DataID {
 		return Document{}, "", fmt.Errorf("通用记忆回执不完整")
 	}
@@ -321,7 +321,7 @@ func (a *App) confirmCommonKnowledge() {
 	}()
 }
 
-func (a *App) stepCommonKnowledgeV2(s *pane, delta int) {
+func (a *App) stepCommonKnowledge(s *pane, delta int) {
 	if s == nil || !s.CommonV2Mode || s.Loading {
 		return
 	}
@@ -336,14 +336,14 @@ func (a *App) stepCommonKnowledgeV2(s *pane, delta int) {
 		if !s.CommonHasPrev {
 			return
 		}
-		prevOpts := v2KnowledgePageOpts{Cursor: s.CommonPrevCursor, Direction: "prev"}
+		prevOpts := api.KnowledgePageOptions{Cursor: s.CommonPrevCursor, Direction: "prev"}
 		if prevOpts.Cursor == "" && len(s.Items) > 0 {
 			prevOpts.AnchorDocID = s.Items[0].ID
 		}
 		if len(s.CommonNav) == 0 {
-			s.CommonNav = []v2KnowledgePageOpts{{}}
+			s.CommonNav = []api.KnowledgePageOptions{{}}
 		}
-		s.CommonNav = append([]v2KnowledgePageOpts{prevOpts}, s.CommonNav...)
+		s.CommonNav = append([]api.KnowledgePageOptions{prevOpts}, s.CommonNav...)
 		s.CommonCursors = append([]string{prevOpts.Cursor}, s.CommonCursors...)
 		s.CommonPageIndex, s.Offset = 0, 0
 		a.load(s)
@@ -351,12 +351,12 @@ func (a *App) stepCommonKnowledgeV2(s *pane, delta int) {
 	}
 	if delta > 0 && s.More && s.CommonNextCursor != "" {
 		if len(s.CommonNav) == 0 {
-			s.CommonNav = []v2KnowledgePageOpts{{}}
+			s.CommonNav = []api.KnowledgePageOptions{{}}
 		}
 		if len(s.CommonCursors) == 0 {
 			s.CommonCursors = []string{""}
 		}
-		nextOpts, nextIdx := v2KnowledgePageOpts{Cursor: s.CommonNextCursor, Direction: "next"}, s.CommonPageIndex+1
+		nextOpts, nextIdx := api.KnowledgePageOptions{Cursor: s.CommonNextCursor, Direction: "next"}, s.CommonPageIndex+1
 		if nextIdx < len(s.CommonNav) {
 			s.CommonNav[nextIdx] = nextOpts
 		} else {

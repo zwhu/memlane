@@ -308,7 +308,7 @@ func TestProjectControlConflictMessagesPreserveSafeCodesAndPhases(t *testing.T) 
 			tokenFile := filepath.Join(t.TempDir(), "token")
 			requireNoErr(t, os.WriteFile(tokenFile, []byte(token), 0600))
 			client := ProjectControlClient{HTTP: &http.Client{Transport: transport}, Config: ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: tokenFile}}
-			err := client.request(context.Background(), http.MethodPost, "/v1/projects", nil, nil)
+			err := client.request(context.Background(), http.MethodPost, "/api/projects", nil, nil)
 			response, ok := err.(*ControlResponseError)
 			want := tc.hint
 			if tc.code != "" {
@@ -426,7 +426,7 @@ func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testin
 				Fields   map[string]any `json:"fields"`
 			}
 			json.NewDecoder(r.Body).Decode(&input)
-			check(t, !(r.URL.Path != "/v1/projects/p/overrides" || input.Agent != "agent" || input.Revision != directory.Revision || len(input.Fields) != 1), "wrong target, stale revision or unrelated fields written")
+			check(t, !(r.URL.Path != "/api/projects/p/overrides" || input.Agent != "agent" || input.Revision != directory.Revision || len(input.Fields) != 1), "wrong target, stale revision or unrelated fields written")
 			value, ok := input.Fields["access"].(string)
 			if !ok {
 				t.Error("access update is missing")
@@ -531,7 +531,7 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 func TestToolGraphStartPreservesOriginalOperationAndDoesNotRepeat(t *testing.T) {
 	var posts atomic.Int32
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		check(t, !(r.Method != "POST" || r.URL.Path != "/v1/projects/p/tool-graph"), "unexpected graph operation", r.Method, r.URL.Path)
+		check(t, !(r.Method != "POST" || r.URL.Path != "/api/projects/p/tool-graph"), "unexpected graph operation", r.Method, r.URL.Path)
 		posts.Add(1)
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body)
@@ -557,16 +557,16 @@ func TestToolGraphCompletedScopeClosesOldConfirmation(t *testing.T) {
 	var posts atomic.Int32
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == "GET" && r.URL.Path == "/v1/projects/p/tool-graph/old":
+		case r.Method == "GET" && r.URL.Path == "/api/projects/p/tool-graph/old":
 			json.NewEncoder(w).Encode(ToolGraphJob{
 				Operation: "old", Status: "completed", ReviewToken: "reviewed", Sessions: 1, Steps: 3,
 			})
-		case r.Method == "GET" && r.URL.Path == "/v1/projects/p/tool-graph/preview":
+		case r.Method == "GET" && r.URL.Path == "/api/projects/p/tool-graph/preview":
 			json.NewEncoder(w).Encode(ToolGraphPreview{
 				Sessions: 1, Steps: 1, Token: "new-range",
 				Job: &ToolGraphJob{Operation: "old", Status: "completed", ReviewToken: "reviewed", Sessions: 1, Steps: 3},
 			})
-		case r.Method == "POST" && r.URL.Path == "/v1/projects/p/tool-graph":
+		case r.Method == "POST" && r.URL.Path == "/api/projects/p/tool-graph":
 			posts.Add(1)
 			var body map[string]any
 			json.NewDecoder(r.Body).Decode(&body)

@@ -228,14 +228,14 @@ func TestBeta3StepThreePinsAndPreviewsSelectedAgentsInBothThemes(t *testing.T) {
 					return
 				}
 				switch r.URL.Path {
-				case "/v1/connections":
+				case "/api/connections":
 					json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 8, Connections: []AgentConnection{
 						{ID: "codex", Kind: "codex", Detected: true, HostVersion: "2.0.0", Status: "not_connected"},
 						{ID: "pi", Kind: "pi", Detected: true, HostVersion: "1.0.0", Status: "not_connected"},
 					}})
-				case "/v1/generation":
+				case "/api/generation":
 					writeJSON(w, GenerationDirectory{})
-				case "/v1/connections/pi/preview":
+				case "/api/connections/pi/preview":
 					previews.Add(1)
 					json.NewEncoder(w).Encode(controlplane.ConnectionPreview{
 						OK: true, InstanceID: "pi", Kind: "pi", Target: "/test/pi/settings.json", Status: "not_connected", ProposedSHA256: "reviewed", Revision: 8,
@@ -293,7 +293,7 @@ func TestBeta3IdleStepThreeWakesToRefreshAgentReceipts(t *testing.T) {
 	s.Connections.Connections = []AgentConnection{{ID: "pi", Kind: "pi", Status: "configured_pending_new_session"}}
 	var reads atomic.Int32
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		checkf(t, !(r.Method != http.MethodGet || r.URL.Path != "/v1/connections"), "unexpected request %s %s", r.Method, r.URL.Path)
+		checkf(t, !(r.Method != http.MethodGet || r.URL.Path != "/api/connections"), "unexpected request %s %s", r.Method, r.URL.Path)
 		reads.Add(1)
 		writeJSON(w, ConnectionsDirectory{})
 	})}

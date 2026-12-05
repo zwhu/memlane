@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,15 +21,17 @@ func TestProjectQueueUsesOfficialPendingDocumentsAndPreservesSummaryErrors(t *te
 	var completed, missing bool
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: ReadingContract})
-		case "/v1/projects/p/message-summary":
+		case "/api/projects/p":
 			check(t, r.Method == http.MethodGet, "queue enumeration wrote data")
-			resp := ProjectMessageSummary{ProjectID: "p", DatasetID: "ds", Activity: []activityRow{{Outcome: "succeeded"}}}
 			if missing {
-				resp.Errors = map[string]string{"documents": "文档列表已变化，请重新读取"}
-			} else if !completed {
-				resp.PendingDocumentsCount = 1
+				http.Error(w, `{"error":{"code":"internal_error","message":"文档列表已变化，请重新读取"}}`, http.StatusInternalServerError)
+				return
+			}
+			resp := api.ProjectView{ID: "p", DatasetID: "ds"}
+			if !completed {
+				resp.InboxPending = 1
 			}
 			writeJSON(w, resp)
 		default:
@@ -43,15 +44,13 @@ func TestProjectQueueUsesOfficialPendingDocumentsAndPreservesSummaryErrors(t *te
 	a.client.HTTP = server.client
 	in := projectQueueFetchInput{client: a.client, project: AccessProject{ID: "p", Dataset: "ds"}, control: readingControlConfig(t, server.URL)}
 	fetch := func() projectQueueSnapshot {
-		var snap projectQueueSnapshot
-		a.fetchProjectQueueSummary(context.Background(), in, &snap)
-		return snap
+		return a.fetchProjectQueueSnapshot(context.Background(), in)
 	}
 	snap := fetch()
-	requiref(t, !(snap.documentErr != nil || snap.pendingDocumentsCount != 1), "official pending document was lost: %+v", snap)
+	requiref(t, !(snap.documentErr != nil || snap.inbox == nil || snap.inbox.InboxPending != 1), "official pending document was lost: %+v", snap)
 	completed = true
 	snap = fetch()
-	require(t, !(snap.documentErr != nil || snap.pendingDocumentsCount != 0), "completed document kept pending", snap)
+	require(t, !(snap.documentErr != nil || snap.inbox == nil || snap.inbox.InboxPending != 0), "completed document kept pending", snap)
 	missing = true
 	if snap = fetch(); snap.documentErr == nil {
 		t.Fatal("missing metadata faked successful empty list")
@@ -104,36 +103,19 @@ func TestProjectQueueBothTypesAndCompactPermissionFeedback(t *testing.T) {
 	}
 }
 
-func TestProjectQueueReconcileActivity(t *testing.T) {
-	p := AccessProject{ID: "one", Name: "Project", Dataset: "ds-1"}
-	const at = "2026-11-24T08:00:00Z"
-	snap := projectQueueSnapshot{activity: []activityRow{
-		{ID: "earlier", Run: "extract", Dataset: p.Dataset, Operation: "cognify", Created: at},
-		{ID: "finished", Run: "extract", Dataset: p.Dataset, Operation: "cognify", Created: at, Outcome: "succeeded"},
-		{ID: "unrelated", Run: "extract", Dataset: "ds-2", Operation: "memify", Created: "2026-11-24T09:00:00Z"},
-		{ID: "global", Run: "extract", Operation: "memify", Created: "2026-11-24T10:00:00Z"},
-		{ID: "ignored", Dataset: p.Dataset, Operation: "search", Created: at},
-	}}
-	before := append([]activityRow(nil), snap.activity...)
-	rec := reconcileProjectQueueState(p, snap)
-	requiref(t, !(rec.ActivityError != "" || len(rec.Activity) != 1 || rec.Activity[0].Title != "提炼记忆" || rec.Activity[0].Project != p.Name || rec.Activity[0].Record.ID != "finished" || !slices.Equal(snap.activity, before)), "incorrect activity reconciliation: %+v", rec.Activity)
-}
-
 func TestProjectQueueApplyReadErrorsAndRecovery(t *testing.T) {
 	a := newTestHost(Config{}, nil)
 	p := AccessProject{ID: "one", Dataset: "ds-1"}
-	backlog := &BacklogJob{ProcessingFailed: 1}
-	q := &ProjectQueueState{Loading: true, Backlog: backlog, BacklogLoaded: true}
+	q := &ProjectQueueState{Loading: true, InboxPending: 2}
 	meta := projectQueueApplyMeta{baseIdentity: a.cachedBaseReadingIdentity()}
-	snap := projectQueueSnapshot{v2SummaryOK: true, summaryBacklogErr: "unavailable", documentErr: fmt.Errorf("failed")}
+	snap := projectQueueSnapshot{gateway: true, documentErr: fmt.Errorf("failed")}
 	rec := reconcileProjectQueueState(p, snap)
-	requiref(t, !(rec.UpdateBacklog), "partial failures made the backlog eligible for replacement: %+v", rec)
 	a.applyProjectQueueResult(q, p, meta, snap, rec)
-	require(t, !(q.Loading || !q.Loaded || q.BacklogError == "" || q.DocumentError == "" || q.Backlog != backlog || !q.BacklogLoaded), "failed read discarded an existing queue snapshot")
+	require(t, !(q.Loading || !q.Loaded || q.DocumentError == "" || q.InboxPending != 2), "failed read discarded an existing queue snapshot")
 	snap.documentErr = nil
-	snap.summaryBacklogErr = ""
+	snap.inbox = &api.ProjectView{ID: "one", DatasetID: "ds-1", CatalogVersion: "v2"}
 	a.applyProjectQueueResult(q, p, meta, snap, reconcileProjectQueueState(p, snap))
-	require(t, !(q.BacklogError != "" || q.DocumentError != "" || q.Backlog != nil), "successful read did not replace queue snapshots and clear errors")
+	require(t, !(q.DocumentError != "" || q.InboxPending != 0 || q.KnowledgeCatalogVersion != "v2"), "successful read did not replace queue snapshots and clear errors")
 }
 
 func TestProjectQueueApplyAuthorizationFences(t *testing.T) {
@@ -164,7 +146,7 @@ func TestProjectInboxShowsFailureAndRetriesThroughGateway(t *testing.T) {
 	retryCalls := make(chan struct{}, 4)
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
 		case "/api/projects/p":
 			checkf(t, r.Method == http.MethodGet, "project read used %s", r.Method)
@@ -221,7 +203,7 @@ func TestProjectInboxReconciliationShowsOnlyItsOwnTimeout(t *testing.T) {
 	a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/capabilities":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/capabilities":
 			fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p":
 			fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox":{"extraction_unconfirmed":2,"extraction_checked":1,"extraction_checked_archived":1}}`)
@@ -260,7 +242,7 @@ func TestProjectInboxSuccessfulReconciliationRefreshesRowsWithoutErrors(t *testi
 					fmt.Fprint(w, response)
 				case "/api/projects/p":
 					fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox":{"extraction_unconfirmed":1,"extraction_checked":1,"extraction_checked_archived":1}}`)
-				case "/v1/capabilities":
+				case "/api/capabilities":
 					fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
 				default:
 					http.NotFound(w, r)
@@ -339,7 +321,7 @@ func TestProjectAutoCaptureSwitchWorksWithoutBacklogJob(t *testing.T) {
 	writes := make(chan bool, 2)
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/v1/projects/p/auto-capture":
+		case r.Method == http.MethodPut && r.URL.Path == "/api/projects/p/auto-capture":
 			var body struct {
 				Enabled *bool `json:"enabled"`
 			}
@@ -357,7 +339,7 @@ func TestProjectAutoCaptureSwitchWorksWithoutBacklogJob(t *testing.T) {
 			directory.Revision++
 			writes <- *body.Enabled
 			_ = writeJSON(w, p)
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
 			_ = writeJSON(w, directory)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -433,7 +415,7 @@ func TestProjectRemoveModalSemanticsPendingCountsAndSuccessFlow(t *testing.T) {
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/p-rem":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p-rem":
 			summaryCalls++
 			if failSummary {
 				w.WriteHeader(http.StatusServiceUnavailable)
@@ -441,9 +423,9 @@ func TestProjectRemoveModalSemanticsPendingCountsAndSuccessFlow(t *testing.T) {
 				return
 			}
 			_, _ = w.Write([]byte(summaryBody))
-		case r.Method == http.MethodDelete && r.URL.Path == "/v1/projects/p-rem":
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/projects/p-rem":
 			if gotDS := r.URL.Query().Get("dataset_id"); gotDS != "ds-rem" {
-				t.Errorf("DELETE /v1/projects/p-rem dataset_id = %q, want ds-rem", gotDS)
+				t.Errorf("DELETE /api/projects/p-rem dataset_id = %q, want ds-rem", gotDS)
 			}
 			deleteCalls++
 			if failDelete {
@@ -452,7 +434,7 @@ func TestProjectRemoveModalSemanticsPendingCountsAndSuccessFlow(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
 			_, _ = w.Write([]byte(`{"revision":2,"defaults":{"access":"maintain","capture":true,"auto_process":true},"agents":[],"projects":[]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -797,7 +779,7 @@ func TestProjectExtractionReminderDismissal(t *testing.T) {
 			a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
 			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/v1/capabilities":
+				case r.Method == http.MethodGet && r.URL.Path == "/api/capabilities":
 					fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
 				case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p":
 					switch scenario {

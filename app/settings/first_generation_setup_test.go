@@ -212,14 +212,14 @@ func TestFirstGenerationSetupRetriesSameSavedCandidate(t *testing.T) {
 			directory := s.Generation
 			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch {
-				case r.Method == http.MethodPost && r.URL.Path == "/v1/generation/validations":
+				case r.Method == http.MethodPost && r.URL.Path == "/api/generation/validations":
 					var body request
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 						t.Error(err)
 					}
 					requests <- body
 					w.Write([]byte("{}"))
-				case r.Method == http.MethodGet && r.URL.Path == "/v1/generation":
+				case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
 					writeJSON(w, directory)
 				default:
 					http.NotFound(w, r)
@@ -272,7 +272,7 @@ func TestFirstGenerationSetupPoll404TransitionsToRetryableUnknownState(t *testin
 	tokenPath := filepath.Join(t.TempDir(), "manager")
 	requireNoErr(t, os.WriteFile(tokenPath, []byte(strings.Repeat("a", 40)), 0600))
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/v1/generation/validations/") {
+		if strings.HasPrefix(r.URL.Path, "/api/generation/validations/") {
 			w.WriteHeader(http.StatusNotFound)
 			w.Write([]byte(`{"error":"generation_validation_not_found"}`))
 			return
@@ -342,7 +342,7 @@ func newFocusedGenerationHarness(t *testing.T, outcome string) *focusedGeneratio
 			checkf(t, !(req.Revision != directory.Revision || req.Operation == ""), "stale revision or missing operation for %s: %+v", r.URL.Path, req)
 		}
 		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/v1/generation/profiles/"+ref.ID:
+		case r.Method == http.MethodPut && r.URL.Path == "/api/generation/profiles/"+ref.ID:
 			h.mutations = append(h.mutations, "save")
 			var profile GenerationProfile
 			if err := json.Unmarshal(req.Profile, &profile); err != nil {
@@ -353,7 +353,7 @@ func newFocusedGenerationHarness(t *testing.T, outcome string) *focusedGeneratio
 			directory.Profiles[ref.ID] = []GenerationRow{{Revision: ref.Revision, Digest: digest, Profile: profile}}
 			directory.Revision++
 			writeJSON(w, map[string]any{"result": map[string]any{"id": ref.ID, "revision": ref.Revision, "digest": digest}})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/generation/validations":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/generation/validations":
 			h.mutations = append(h.mutations, "validate")
 			var candidate GenerationRef
 			if err := json.Unmarshal(req.Profile, &candidate); err != nil || candidate != ref {
@@ -364,7 +364,7 @@ func newFocusedGenerationHarness(t *testing.T, outcome string) *focusedGeneratio
 			dirRef := ref
 			directory.Validations[validationOp] = GenerationValidation{Status: "running", Digest: digest, Reference: &dirRef, RegisteredRevision: directory.Revision}
 			writeJSON(w, map[string]any{"result": map[string]any{"operation_id": validationOp, "status": "queued"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/generation/validations/"+validationOp:
+		case r.Method == http.MethodGet && r.URL.Path == "/api/generation/validations/"+validationOp:
 			validation := directory.Validations[validationOp]
 			switch h.outcome.Load().(string) {
 			case "pass", "activation conflict", "activation unknown":
@@ -376,20 +376,20 @@ func newFocusedGenerationHarness(t *testing.T, outcome string) *focusedGeneratio
 			}
 			directory.Validations[validationOp] = validation
 			writeJSON(w, validation)
-		case r.Method == http.MethodDelete && r.URL.Path == "/v1/generation/validations/"+validationOp:
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/generation/validations/"+validationOp:
 			h.mutations = append(h.mutations, "stop")
 			validation := directory.Validations[validationOp]
 			validation.Status, validation.ErrorCode = "failed", "validation_interrupted"
 			directory.Validations[validationOp] = validation
 			directory.Revision++
 			writeJSON(w, map[string]any{"result": map[string]any{"operation_id": validationOp, "local_process_exited": true}})
-		case r.Method == http.MethodPut && r.URL.Path == "/v1/generation/next":
+		case r.Method == http.MethodPut && r.URL.Path == "/api/generation/next":
 			h.mutations = append(h.mutations, "next")
 			checkf(t, !(!directory.validated(&ref) || directory.Active != nil), "next requested before validation or with an earlier active: %+v", directory)
 			directory.Next = &ref
 			directory.Revision++
 			writeJSON(w, map[string]any{"result": map[string]any{"next": directory.Next}})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/generation":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
 			writeJSON(w, directory)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
@@ -538,10 +538,10 @@ func TestOnboardingValidationNotRegisteredCanBeRetried(t *testing.T) {
 	original := a.client.HTTP.Transport
 	var dropped atomic.Bool
 	a.client.HTTP.Transport = generationTestTransport(func(r *http.Request) (*http.Response, error) {
-		if r.Method == http.MethodPost && r.URL.Path == "/v1/generation/validations" && !dropped.Swap(true) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/generation/validations" && !dropped.Swap(true) {
 			return nil, io.ErrUnexpectedEOF
 		}
-		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/generation/validations/") {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/generation/validations/") {
 			h.mu.Lock()
 			unregistered := len(h.mutations) == 1
 			h.mu.Unlock()
@@ -552,7 +552,7 @@ func TestOnboardingValidationNotRegisteredCanBeRetried(t *testing.T) {
 				}).RoundTrip(r)
 			}
 		}
-		if r.URL.Path == "/v1/connections" {
+		if r.URL.Path == "/api/connections" {
 			return queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, ConnectionsDirectory{})
 			}).RoundTrip(r)
@@ -632,7 +632,7 @@ func TestFocusedOnboardingStopValidation404ClearsJournalAndUnlocksRetry(t *testi
 	a := h.a
 	orig := a.client.HTTP.Transport
 	a.client.HTTP.Transport = generationTestTransport(func(r *http.Request) (*http.Response, error) {
-		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/generation/validations/") {
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/generation/validations/") {
 			return queueTestTransport(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusNotFound)
 				w.Write([]byte(`{"error":"generation_validation_not_found"}`))

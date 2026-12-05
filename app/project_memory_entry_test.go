@@ -67,7 +67,7 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 					if wait(body) {
 						writeJSON(w, api.DocumentBody{DatasetID: "main", DocumentID: "1", Content: "完整正文在统计之前可读"})
 					}
-				case "/v1/knowledge/recalls":
+				case "/api/knowledge/recalls":
 					if wait(stats) {
 						writeJSON(w, KnowledgeRecallStats{Count: 7, StartedAt: "2026-12-01T00:00:00Z"})
 					}

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"github.com/zwhu/memlane/app/api"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -17,27 +18,30 @@ func TestReviewFixR2CommonSearchAndCanonicalUUIDBody(t *testing.T) {
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureSearch, v2FeatureLocalBodyFastpath},
+				Features: []string{"search_v2", "local_body_fastpath_v2"},
 			})
-		case "/v1/search/recent":
-			recentDatasetID.Store(r.URL.Query().Get("dataset_id"))
-			_ = json.NewEncoder(w).Encode(v2SearchRecentResponse{
-				KnowledgeItems: []v2KnowledgeItem{{DocID: "c-1", DatasetID: "ds-common", Title: "通用最近", Kind: "knowledge"}},
-			})
-		case "/v1/search/metadata":
-			metaDatasetID.Store(r.URL.Query().Get("dataset_id"))
-			_ = json.NewEncoder(w).Encode(v2SearchMetadataResponse{
-				Query: r.URL.Query().Get("q"),
-				Items: []v2KnowledgeItem{{DocID: "c-2", DatasetID: "ds-common", Title: "通用命中", Kind: "knowledge"}},
+		case "/api/search/recent":
+			recentDatasetID.Store("ds-common")
+			_ = json.NewEncoder(w).Encode(api.RecentSearchResponse{
+				RecentItems: []api.CatalogItem{{DocID: "c-1", DatasetID: "ds-common", Title: "通用最近", Kind: "knowledge"}},
 			})
 		case "/api/search":
+			if r.Method == http.MethodGet {
+				metaDatasetID.Store(r.URL.Query().Get("dataset_id"))
+				_ = json.NewEncoder(w).Encode(api.SearchResponse{
+					OK:    true,
+					Query: r.URL.Query().Get("q"),
+					Items: []api.SearchItem{{CatalogItem: api.CatalogItem{DocID: "c-2", DatasetID: "ds-common", Title: "通用命中", Kind: "knowledge"}}},
+				})
+				return
+			}
 			_ = writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
-		case "/v1/datasets/" + canonicalUUID + "/documents/" + canonicalUUID + "/body":
-			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
-				ID: hexUUID, DatasetID: hexUUID, Body: strPtr("canonical uuid body"), Source: "local_fastpath",
+		case "/api/knowledge/" + canonicalUUID + "/" + canonicalUUID + "/body":
+			_ = json.NewEncoder(w).Encode(api.DocumentBody{
+				DocumentID: hexUUID, DatasetID: hexUUID, Content: "canonical uuid body",
 			})
 		default:
 			http.NotFound(w, r)

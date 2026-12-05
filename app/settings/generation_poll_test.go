@@ -49,7 +49,7 @@ func TestGenerationPollingReceivesOriginalTerminalAfterNinetyRunningReads(t *tes
 			http.Error(w, "unexpected mutation", 500)
 			return
 		}
-		if r.URL.Path == "/v1/generation" {
+		if r.URL.Path == "/api/generation" {
 			writeJSON(w, GenerationDirectory{})
 			return
 		}
@@ -104,18 +104,18 @@ func TestCancelGenerationValidationHandlesExitUnconfirmedAnd404(t *testing.T) {
 		var deleted atomic.Bool
 		a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
 			switch {
-			case r.Method == http.MethodDelete && r.URL.Path == "/v1/generation/validations/ui-long-validation":
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/generation/validations/ui-long-validation":
 				deleted.Store(true)
 				json.NewEncoder(w).Encode(map[string]any{
 					"result": map[string]any{"operation_id": "ui-long-validation", "local_process_exited": true},
 				})
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/generation/validations/ui-long-validation":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/generation/validations/ui-long-validation":
 				if deleted.Load() {
 					writeJSON(w, GenerationValidation{Status: "failed", ErrorCode: "validation_interrupted"})
 					return
 				}
 				writeJSON(w, GenerationValidation{Status: "running"})
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/generation":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
 				writeJSON(w, GenerationDirectory{})
 			default:
 				http.NotFound(w, r)
@@ -250,9 +250,9 @@ func TestValidationCleanupUnconfirmedSurvivesPollAndRefresh(t *testing.T) {
 		var refreshes atomic.Int32
 		a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/v1/generation/validations/ui-long-validation":
+			case "/api/generation/validations/ui-long-validation":
 				writeJSON(w, cleanupReceipt)
-			case "/v1/generation":
+			case "/api/generation":
 				refreshes.Add(1)
 				writeJSON(w, dir)
 			default:
@@ -280,7 +280,7 @@ func TestValidationCleanupUnconfirmedSurvivesPollAndRefresh(t *testing.T) {
 		var refreshes atomic.Int32
 		a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
 			switch {
-			case r.Method == http.MethodPost && r.URL.Path == "/v1/generation/validations":
+			case r.Method == http.MethodPost && r.URL.Path == "/api/generation/validations":
 				var body struct {
 					OperationID string `json:"operation_id"`
 				}
@@ -292,9 +292,9 @@ func TestValidationCleanupUnconfirmedSurvivesPollAndRefresh(t *testing.T) {
 					"operation_id": body.OperationID,
 					"result":       map[string]any{"operation_id": body.OperationID, "status": "running"},
 				})
-			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/generation/validations/"):
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/generation/validations/"):
 				writeJSON(w, cleanupReceipt)
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/generation":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
 				refreshes.Add(1)
 				id, _ := opID.Load().(string)
 				out := dir
@@ -367,9 +367,9 @@ func TestValidationCleanupUnconfirmedSurvivesPollAndRefresh(t *testing.T) {
 	t.Run("sync POST result_unknown validation_cleanup_unconfirmed keeps journal", func(t *testing.T) {
 		a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
 			switch {
-			case r.Method == http.MethodPost && r.URL.Path == "/v1/generation/validations":
+			case r.Method == http.MethodPost && r.URL.Path == "/api/generation/validations":
 				writeJSON(w, cleanupReceipt)
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/generation":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
 				writeJSON(w, dir)
 			default:
 				http.NotFound(w, r)
@@ -411,10 +411,10 @@ func TestDiscardDraftDuringActiveAsyncValidationPreservesProgressAndStopButton(t
 	var pollReads atomic.Int32
 	a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/generation/validations/ui-long-validation":
+		case "/api/generation/validations/ui-long-validation":
 			pollReads.Add(1)
 			writeJSON(w, GenerationValidation{Status: "running", Phase: "probe"})
-		case "/v1/generation":
+		case "/api/generation":
 			writeJSON(w, dir)
 		default:
 			http.NotFound(w, r)
@@ -474,7 +474,7 @@ func TestReopenWithPendingAsyncValidationShowsReviewAndRecoversOrUnlocks(t *test
 	var finished atomic.Bool
 	a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/generation":
+		case "/api/generation":
 			out := dir
 			if finished.Load() {
 				out.Validations = map[string]GenerationValidation{
@@ -489,7 +489,7 @@ func TestReopenWithPendingAsyncValidationShowsReviewAndRecoversOrUnlocks(t *test
 				}
 			}
 			writeJSON(w, out)
-		case "/v1/generation/validations/ui-long-validation":
+		case "/api/generation/validations/ui-long-validation":
 			if finished.Load() {
 				json.NewEncoder(w).Encode(GenerationValidation{
 					Reference: &GenerationRef{ID: "local", Revision: 3},
@@ -590,7 +590,7 @@ func TestProviderDeletionConfirmsExactProfileAndReconcilesUnknownWithoutResendin
 					posts.Add(1)
 					var payload map[string]any
 					json.NewDecoder(r.Body).Decode(&payload)
-					check(t, !(r.URL.Path != "/v1/generation/profiles/provider/delete" || payload["profile_revision"] != float64(2) || payload["expected_revision"] != float64(5)), "delete did not preserve the reviewed profile and directory version")
+					check(t, !(r.URL.Path != "/api/generation/profiles/provider/delete" || payload["profile_revision"] != float64(2) || payload["expected_revision"] != float64(5)), "delete did not preserve the reviewed profile and directory version")
 					if unknown {
 						w.WriteHeader(503)
 						return
@@ -680,17 +680,17 @@ func TestGenerationUnknownOperationsSurviveReopenAndOnlyReadOriginalReceipts(t *
 					return
 				}
 				switch {
-				case r.URL.Path == "/v1/connections":
+				case r.URL.Path == "/api/connections":
 					fmt.Fprint(w, `{"revision":2,"connections":[]}`)
-				case r.URL.Path == "/v1/generation":
+				case r.URL.Path == "/api/generation":
 					writeJSON(w, directory)
-				case strings.HasPrefix(r.URL.Path, "/v1/generation/operations/"):
+				case strings.HasPrefix(r.URL.Path, "/api/generation/operations/"):
 					if kind == "save" {
 						fmt.Fprint(w, `{"recorded":true,"result":{"id":"api","revision":1}}`)
 					} else {
 						fmt.Fprint(w, `{"recorded":true,"result":{"next":{"id":"api","revision":1}}}`)
 					}
-				case strings.HasPrefix(r.URL.Path, "/v1/generation/validations/"):
+				case strings.HasPrefix(r.URL.Path, "/api/generation/validations/"):
 					status := "result_unknown"
 					if confirmed.Load() {
 						status = "passed"

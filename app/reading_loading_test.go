@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -328,11 +329,11 @@ func TestRevocationAndIdentityChangeClearAllMemoryCopiesGraphAndProfile(t *testi
 }
 
 func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
-	bootstrapResp := v2OverviewBootstrapResponse{
+	bootstrapResp := overviewBootstrapResponse{
 		Generation: 1,
-		RecentItems: []v2KnowledgeItem{{
-			DocID: "doc-secret", DatasetID: "ds1", ProjectID: "p1", Title: "confidential",
-			Kind: "knowledge", PreviewText: "SECRET_REVOKED_PREVIEW: confidential memory preview content",
+		RecentItems: []api.CatalogItem{{
+			DocID: "doc-secret", DatasetID: "ds1", ProjectID: "p1", Title: "SECRET_REVOKED_PREVIEW: confidential",
+			Kind: "knowledge",
 		}},
 		PipelineRuns: []activityRow{{
 			ID: "run-1", Run: "run-1", Dataset: "ds1", Operation: "improve", Outcome: "completed",
@@ -340,16 +341,16 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		}},
 	}
 
-	// 1. In-flight /v1/overview/bootstrap is cancelled immediately on InvalidateReading("ds1").
+	// 1. In-flight /api/overview/bootstrap is cancelled immediately on InvalidateReading("ds1").
 	t.Run("bootstrap_cancelled_in_flight", func(t *testing.T) {
 		started := make(chan struct{}, 1)
 		cancelled := make(chan struct{}, 1)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/capabilities" {
+			if r.URL.Path == "/api/capabilities" {
 				_ = writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 				return
 			}
-			if strings.HasPrefix(r.URL.Path, "/v1/overview/bootstrap") {
+			if strings.HasPrefix(r.URL.Path, "/api/overview/bootstrap") {
 				select {
 				case started <- struct{}{}:
 				default:
@@ -400,14 +401,14 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		require(t, !(a.overviewState.Loading || a.overviewState.ActivityLoading), "InvalidateReading left overview loading flags true")
 	})
 
-	// 2. Already-queued /v1/overview/bootstrap callback is dropped after identity/policy revocation.
+	// 2. Already-queued /api/overview/bootstrap callback is dropped after identity/policy revocation.
 	t.Run("bootstrap_queued_callback_dropped_after_policy_revision", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/capabilities" {
+			if r.URL.Path == "/api/capabilities" {
 				_ = writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 				return
 			}
-			if strings.HasPrefix(r.URL.Path, "/v1/overview/bootstrap") {
+			if strings.HasPrefix(r.URL.Path, "/api/overview/bootstrap") {
 				_ = writeJSON(w, bootstrapResp)
 				return
 			}
@@ -449,9 +450,9 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 	t.Run("bootstrap_and_activity_callbacks_dropped_after_invalidation", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
-			case r.URL.Path == "/v1/capabilities":
+			case r.URL.Path == "/api/capabilities":
 				writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-			case r.URL.Path == "/v1/overview/bootstrap":
+			case r.URL.Path == "/api/overview/bootstrap":
 				writeJSON(w, bootstrapResp)
 			case strings.Contains(r.URL.Path, "/pipeline-runs"):
 				_ = writeJSON(w, bootstrapResp.PipelineRuns)
@@ -496,11 +497,11 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 	// 4. Token rotation on disk during in-flight overview bootstrap is rejected by callback identity guard.
 	t.Run("token_rotation_on_disk_drops_in_flight_overview", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/capabilities" {
+			if r.URL.Path == "/api/capabilities" {
 				_ = writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 				return
 			}
-			if strings.HasPrefix(r.URL.Path, "/v1/overview/bootstrap") {
+			if strings.HasPrefix(r.URL.Path, "/api/overview/bootstrap") {
 				_ = writeJSON(w, bootstrapResp)
 				return
 			}
@@ -563,7 +564,7 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		}))
 		defer func() { close(unblock); server.Close() }()
 
-		// 5a. Fast-path /v1/overview/bootstrap timeout clears both Loading and ActivityLoading.
+		// 5a. Fast-path /api/overview/bootstrap timeout clears both Loading and ActivityLoading.
 		dir := t.TempDir()
 		token := filepath.Join(dir, "control.token")
 		requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600))
@@ -601,7 +602,7 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 	t.Run("http_401_preserves_scope_and_prevents_per_frame_storm", func(t *testing.T) {
 		var calls atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/capabilities" {
+			if r.URL.Path == "/api/capabilities" {
 				writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 				return
 			}
@@ -695,7 +696,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 			},
 			Loading: true, Locating: true, Reading: true, RawAppending: true, RawNextCursor: "raw",
 			CommonNextCursor: "next", CommonPrevCursor: "prev", CommonHasPrev: true,
-			CommonNav: []v2KnowledgePageOpts{{Cursor: "page"}}, CommonCursors: []string{"page"}, CommonPageIndex: 1,
+			CommonNav: []api.KnowledgePageOptions{{Cursor: "page"}}, CommonCursors: []string{"page"}, CommonPageIndex: 1,
 		}
 	}
 	p1, p2 := newPane(first), newPane(second)
@@ -913,16 +914,16 @@ func TestReviewFixInvalidateReadingFencesInFlightCallbacks(t *testing.T) {
 	var handlersWG sync.WaitGroup
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
 				Features: []string{
-					v2FeatureOverview, v2FeatureKnowledgeCursor,
-					v2FeatureMessageSummary, v2FeatureSearch,
+					"overview_v2", "knowledge_cursor_v2",
+					"message_summary_v2", "search_v2",
 				},
 			})
 			return
-		case "/v1/overview/bootstrap", "/v1/projects/p1/knowledge", "/v1/projects/p1/message-summary":
+		case "/api/overview/bootstrap", "/api/knowledge", "/api/projects/p1":
 			handlersWG.Add(1)
 			defer handlersWG.Done()
 			inFlight <- r.URL.Path
@@ -936,25 +937,25 @@ func TestReviewFixInvalidateReadingFencesInFlightCallbacks(t *testing.T) {
 			return
 		}
 		switch r.URL.Path {
-		case "/v1/overview/bootstrap":
-			_ = json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
+		case "/api/overview/bootstrap":
+			_ = json.NewEncoder(w).Encode(overviewBootstrapResponse{
 				Generation:          1,
 				TotalKnowledgeCount: 99,
-				RecentItems: []v2KnowledgeItem{
-					{DocID: "revoked-1", DatasetID: "ds-1", ProjectID: "p1", Title: "Secret", PreviewText: "Top Secret", Kind: "knowledge"},
+				RecentItems: []api.CatalogItem{
+					{DocID: "revoked-1", DatasetID: "ds-1", ProjectID: "p1", Title: "Secret", Kind: "knowledge"},
 				},
 			})
-		case "/v1/projects/p1/knowledge":
-			_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
+		case "/api/knowledge":
+			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 				ProjectID: "p1", DatasetID: "ds-1", TotalFiltered: 1,
-				Items: []v2KnowledgeItem{
-					{DocID: "revoked-1", DatasetID: "ds-1", ProjectID: "p1", Title: "Secret", PreviewText: "Top Secret", Kind: "knowledge"},
+				Items: []api.CatalogItem{
+					{DocID: "revoked-1", DatasetID: "ds-1", ProjectID: "p1", Title: "Secret", Kind: "knowledge"},
 				},
 			})
-		case "/v1/projects/p1/message-summary":
-			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
-				ProjectID: "p1", DatasetID: "ds-1",
-				PendingDocumentsCount: 1,
+		case "/api/projects/p1":
+			_ = json.NewEncoder(w).Encode(api.ProjectView{
+				ID: "p1", DatasetID: "ds-1",
+				InboxPending: 1,
 			})
 		}
 	}))
@@ -1039,28 +1040,28 @@ func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
 				Features: []string{
-					v2FeatureOverview, v2FeatureKnowledgeCursor,
-					v2FeatureMessageSummary, v2FeatureRawRecords,
+					"overview_v2", "knowledge_cursor_v2",
+					"message_summary_v2", "raw_records_v2",
 				},
 			})
 		case "/api/v1/search/history":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "sh-1", "text": "secret query", "createdAt": "2026-11-21T10:00:00Z"},
 			})
-		case "/v1/projects/p1/message-summary":
+		case "/api/projects/p1":
 			if st := int(queueStatus.Load()); st != http.StatusOK {
 				w.WriteHeader(st)
 				_ = writeJSON(w, map[string]string{"error": "unauthorized"})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
-				ProjectID: "p1", DatasetID: "ds-1",
+			_ = json.NewEncoder(w).Encode(api.ProjectView{
+				ID: "p1", DatasetID: "ds-1",
 			})
-		case "/v1/raw-records/session-history":
+		case "/api/raw-records/session-history":
 			_ = json.NewEncoder(w).Encode(SessionHistoryPage{
 				Paging: true, Limit: 20,
 				SessionDetail: SessionDetail{
@@ -1068,7 +1069,7 @@ func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 					Label:   "子代理会话",
 				},
 			})
-		case "/v1/projects/p1/raw-records/sessions/parent-1/children":
+		case "/api/projects/p1/raw-records/sessions/parent-1/children":
 			switch int(childStatus.Load()) {
 			case http.StatusUnauthorized:
 				w.WriteHeader(http.StatusUnauthorized)
@@ -1077,9 +1078,8 @@ func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				_ = writeJSON(w, map[string]string{"error": "invalid_cursor"})
 			default:
-				_ = json.NewEncoder(w).Encode(v2SessionChildrenResponse{
-					ProjectID: "p1", DatasetID: "ds-1", ParentSessionID: "parent-1", TotalCount: 2,
-					Items:      []rawSessionEntry{{Session: Session{ID: "sub-1", Dataset: "ds-1", User: "u1", IsSubagent: true}, Label: "子 1"}},
+				_ = json.NewEncoder(w).Encode(api.RawRecordsPage{
+					Items:      []api.RawItem{{Kind: "session", SessionID: "sub-1", DatasetID: "ds-1", UserID: "u1", IsSubagent: true, Label: "子 1"}},
 					NextCursor: "dead-cur", HasMore: true,
 				})
 			}

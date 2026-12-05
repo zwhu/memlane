@@ -640,7 +640,7 @@ func (r *onboardingGenerationRun) save(id string, profile GenerationProfile, key
 			Digest string `json:"digest"`
 		} `json:"result"`
 	}
-	if err := r.mutate(op, http.MethodPut, "/v1/generation/profiles/"+url.PathEscape(id), payload, &receipt); err != nil {
+	if err := r.mutate(op, http.MethodPut, "/api/generation/profiles/"+url.PathEscape(id), payload, &receipt); err != nil {
 		return err
 	}
 	if err := r.refresh(); err != nil {
@@ -663,7 +663,7 @@ func (r *onboardingGenerationRun) validate(parent context.Context, progress func
 			Operation string `json:"operation_id"`
 		} `json:"result"`
 	}
-	if err := r.mutate(op, http.MethodPost, "/v1/generation/validations", map[string]any{"profile": r.ref}, &receipt); err != nil {
+	if err := r.mutate(op, http.MethodPost, "/api/generation/validations", map[string]any{"profile": r.ref}, &receipt); err != nil {
 		if parent.Err() != nil {
 			if _, ok := isPreMutationClientRejection(err); ok {
 				return context.Canceled
@@ -746,7 +746,7 @@ func (r *onboardingGenerationRun) selectNext() error {
 			Next *GenerationRef `json:"next"`
 		} `json:"result"`
 	}
-	if err := r.mutate(op, http.MethodPut, "/v1/generation/next", map[string]any{"profile": r.ref}, &receipt); err != nil {
+	if err := r.mutate(op, http.MethodPut, "/api/generation/next", map[string]any{"profile": r.ref}, &receipt); err != nil {
 		return err
 	}
 	if err := r.refresh(); err != nil {
@@ -883,7 +883,9 @@ func (a *Controller) firstGenerationEnableBlocker() string {
 	return ""
 }
 
-func generationValidationActive(v GenerationValidation) bool { return v.Status == "queued" || v.Status == "running" }
+func generationValidationActive(v GenerationValidation) bool {
+	return v.Status == "queued" || v.Status == "running"
+}
 
 func generationValidationCanFinish(v GenerationValidation) bool {
 	return v.Status == "passed" || v.Status == "failed" ||

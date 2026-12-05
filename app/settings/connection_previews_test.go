@@ -29,7 +29,7 @@ func testTraeHooksRepairPreviewAndConfirmedWrite(t *testing.T, revision *int64, 
 		NeedsHookRepair: true, ErrorCode: "trae_ide_unsupported_hook_events", Capture: &AgentCaptureState{State: "waiting_session"}}
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/connections/trae/repair-trae-hooks":
+		case "/api/connections/trae/repair-trae-hooks":
 			var body struct {
 				DryRun    bool   `json:"dry_run"`
 				Operation string `json:"operation_id"`
@@ -65,11 +65,11 @@ func testTraeHooksRepairPreviewAndConfirmedWrite(t *testing.T, revision *int64, 
 				t.Errorf("repair sent before durable reviewed operation: %+v, %v", body, ops)
 			}
 			writeJSON(w, controlplane.TraeHooksRepairResult{Repaired: true, OperationID: body.Operation})
-		case "/v1/connections":
+		case "/api/connections":
 			repaired := row
 			repaired.NeedsHookRepair, repaired.ErrorCode = false, ""
 			writeJSON(w, ConnectionsDirectory{Revision: 8, Connections: []AgentConnection{repaired}})
-		case "/v1/projects":
+		case "/api/projects":
 			writeJSON(w, AccessDirectory{})
 		default:
 			t.Errorf("unexpected repair request %s %s", r.Method, r.URL.Path)
@@ -127,7 +127,7 @@ func TestConnectionPreviewBindsPrepareAndActivateToReviewedDigest(t *testing.T) 
 			preview := controlplane.ConnectionPreview{OK: true, InstanceID: row.ID, Kind: row.Kind, Status: row.Status, ProposedSHA256: "reviewed", BaselineSHA256: "original", Revision: 7}
 			requiref(t, !(!connectionActionAllowed(row, "prepare") || !previewEligibleForConfirm(preview)), "cannot resume preparation and confirmation for %s", row.Status)
 			require(t, !(row.Status == "staging_not_complete" && connectionStatus(row) != "上次准备未完成"), "incomplete staging did not have a specific status label")
-			path := "/v1/connections/" + row.ID
+			path := "/api/connections/" + row.ID
 			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case path + "/preview":
@@ -157,9 +157,9 @@ func TestConnectionPreviewBindsPrepareAndActivateToReviewedDigest(t *testing.T) 
 						result.Status = "configured_pending_new_session"
 					}
 					writeJSON(w, map[string]any{"revision": revision, "connection": result})
-				case "/v1/connections":
+				case "/api/connections":
 					writeJSON(w, ConnectionsDirectory{})
-				case "/v1/projects":
+				case "/api/projects":
 					writeJSON(w, AccessDirectory{})
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -259,7 +259,7 @@ func TestOpenCodePreparationRequiresFreshSecondConfirmation(t *testing.T) {
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		var result any
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/connections/opencode/preview":
+		case "GET /api/connections/opencode/preview":
 			p := controlplane.ConnectionPreview{OK: true, InstanceID: id, Kind: id, Status: "not_connected",
 				Revision: 1, PlanDigest: "baseline-digest", BaselineSHA256: "baseline-digest"}
 			if prepares.Load() != 0 {
@@ -268,10 +268,10 @@ func TestOpenCodePreparationRequiresFreshSecondConfirmation(t *testing.T) {
 			}
 			previews.Add(1)
 			result = p
-		case "POST /v1/connections/opencode/prepare":
+		case "POST /api/connections/opencode/prepare":
 			prepares.Add(1)
 			result = map[string]any{"revision": 2, "connection": prepared}
-		case "POST /v1/connections/opencode/activate":
+		case "POST /api/connections/opencode/activate":
 			var payload map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil ||
 				payload["expected_revision"] != float64(2) || payload["proposed_sha256"] != "loader-digest" {
@@ -279,13 +279,13 @@ func TestOpenCodePreparationRequiresFreshSecondConfirmation(t *testing.T) {
 			}
 			activates.Add(1)
 			result = map[string]any{"revision": 3, "connection": connected}
-		case "GET /v1/connections":
+		case "GET /api/connections":
 			row, rev := prepared, int64(2)
 			if activates.Load() > 0 {
 				row, rev = connected, 3
 			}
 			result = ConnectionsDirectory{Revision: rev, Connections: []AgentConnection{row}}
-		case "GET /v1/projects":
+		case "GET /api/projects":
 			result = AccessDirectory{}
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -615,12 +615,12 @@ func TestCodexCaptureConsentIsReviewedAndUnknownWriteIsOnlyReconciled(t *testing
 					writeJSON(w, map[string]any{"revision": 2, "connection": row()})
 					return
 				}
-				if strings.HasPrefix(r.URL.Path, "/v1/connections/operations/") {
+				if strings.HasPrefix(r.URL.Path, "/api/connections/operations/") {
 					json.NewEncoder(w).Encode(map[string]any{
 						"recorded": true, "status": "complete", "operation_id": operation, "instance_id": row().ID, "action": "allow_capture",
 						"result": map[string]any{"connection": row()},
 					})
-				} else if r.URL.Path == "/v1/connections" {
+				} else if r.URL.Path == "/api/connections" {
 					value := row()
 					if action == "changed_review" {
 						value.Capture.ReviewSHA = "changed"
@@ -739,7 +739,7 @@ func TestNeedsHookTrustSettingsAndOnboardingGuidance(t *testing.T) {
 	updates := make(chan func(), 32)
 	a.dispatch = func(fn func()) { updates <- fn }
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/connections" {
+		if r.URL.Path == "/api/connections" {
 			refreshCount.Add(1)
 			checkf(t, r.URL.Query().Get("force") == "1", "RefreshConnections did not pass force=1: %s", r.URL.RequestURI())
 			trustedCodex := codexRow

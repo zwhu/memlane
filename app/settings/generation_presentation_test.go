@@ -214,10 +214,10 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 	var handoff GenerationHandoffReceipt
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/generation/agent-models":
+		case "GET /api/generation/agent-models":
 			// A failure to enumerate custom models must still allow follow mode.
 			w.WriteHeader(http.StatusServiceUnavailable)
-		case "PUT /v1/generation/profiles/existing-codex":
+		case "PUT /api/generation/profiles/existing-codex":
 			saves++
 			var body struct {
 				Profile GenerationProfile `json:"profile"`
@@ -229,7 +229,7 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 				Revision: candidate.Revision, Digest: "new-codex", Profile: saved,
 			})
 			_ = writeJSON(w, map[string]any{"result": candidate})
-		case "POST /v1/generation/validations":
+		case "POST /api/generation/validations":
 			validations++
 			var body struct {
 				Operation string        `json:"operation_id"`
@@ -243,9 +243,9 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 			}
 			directory.Validations = map[string]GenerationValidation{body.Operation: receipt}
 			_ = writeJSON(w, receipt)
-		case "GET /v1/generation/handoffs":
+		case "GET /api/generation/handoffs":
 			_ = writeJSON(w, GenerationHandoffDirectory{})
-		case "POST /v1/generation/handoffs":
+		case "POST /api/generation/handoffs":
 			posts++
 			var body struct {
 				Operation string        `json:"operation_id"`
@@ -255,9 +255,9 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 			handoff = GenerationHandoffReceipt{Operation: body.Operation, Reference: body.Profile, Status: "applied"}
 			directory.Active = &handoff.Reference
 			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
-		case "GET /v1/generation/handoffs/" + handoff.Operation:
+		case "GET /api/generation/handoffs/" + handoff.Operation:
 			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
-		case "GET /v1/generation":
+		case "GET /api/generation":
 			_ = writeJSON(w, directory)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -390,12 +390,12 @@ func TestPollGenerationHandoffUnlocksWhenFreshDirectoryConfirmsActive(t *testing
 	targetRef := GenerationRef{ID: "agent-traex", Revision: 1}
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/generation/handoffs/"):
-			op := strings.TrimPrefix(r.URL.Path, "/v1/generation/handoffs/")
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/generation/handoffs/"):
+			op := strings.TrimPrefix(r.URL.Path, "/api/generation/handoffs/")
 			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{
 				Handoff: &GenerationHandoffReceipt{Operation: op, Reference: targetRef, Status: "unknown"},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/generation":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
 			_ = json.NewEncoder(w).Encode(GenerationDirectory{
 				Revision:         4,
 				HandoffAvailable: true,
@@ -492,7 +492,7 @@ func TestGenerationHandoffConfirmsThenRecoversOriginalOperationWithoutResending(
 			w.WriteHeader(503)
 			return
 		}
-		if r.URL.Path == "/v1/generation" {
+		if r.URL.Path == "/api/generation" {
 			value := directory
 			if confirmed.Load() {
 				value.Active = &ref
@@ -506,7 +506,7 @@ func TestGenerationHandoffConfirmsThenRecoversOriginalOperationWithoutResending(
 			if confirmed.Load() {
 				status = "applied"
 			}
-			value.Handoff = &GenerationHandoffReceipt{Operation: strings.TrimPrefix(r.URL.Path, "/v1/generation/handoffs/"), Reference: ref, Status: status}
+			value.Handoff = &GenerationHandoffReceipt{Operation: strings.TrimPrefix(r.URL.Path, "/api/generation/handoffs/"), Reference: ref, Status: status}
 		}
 		writeJSON(w, value)
 	})
@@ -572,14 +572,14 @@ func TestGenerationHandoffMissingAtGatewayRetriesOnlyOnClickWithOriginalID(t *te
 	var posts atomic.Int32
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v1/generation":
+		case r.URL.Path == "/api/generation":
 			directory := GenerationDirectory{Revision: 5, HandoffAvailable: true}
 			if posts.Load() > 0 {
 				directory.Active = &ref
 			}
 			writeJSON(w, directory)
 			return
-		case r.Method == "POST" && r.URL.Path == "/v1/generation/handoffs":
+		case r.Method == "POST" && r.URL.Path == "/api/generation/handoffs":
 			var body struct {
 				Profile   GenerationRef `json:"profile"`
 				Operation string        `json:"operation_id"`
@@ -587,7 +587,7 @@ func TestGenerationHandoffMissingAtGatewayRetriesOnlyOnClickWithOriginalID(t *te
 			json.NewDecoder(r.Body).Decode(&body)
 			check(t, !(body.Profile != ref || body.Operation != op.Operation), "retried a different operation")
 			posts.Add(1)
-		case r.Method == "GET" && r.URL.Path == "/v1/generation/handoffs/"+op.Operation:
+		case r.Method == "GET" && r.URL.Path == "/api/generation/handoffs/"+op.Operation:
 			if posts.Load() == 0 {
 				w.WriteHeader(http.StatusNotFound)
 				writeJSON(w, map[string]string{"error": "not_found"})

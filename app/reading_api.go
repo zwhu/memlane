@@ -21,104 +21,40 @@ type rawSessionEntry struct {
 	ToolCalls int    `json:"tool_calls"`
 }
 
-func rawRecordsAPIKind(kind string) string {
-	switch kind {
-	case "会话":
-		return "session"
-	case "文档":
-		return "document"
-	default:
-		return "all"
-	}
+func (c ProjectControlClient) knowledgePage(ctx context.Context, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
+	return reading.FetchKnowledgePage(ctx, opts, func(ctx context.Context, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
+		client, err := newAppAPIClient(c)
+		if err != nil {
+			return api.KnowledgePage{}, err
+		}
+		return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).List(ctx, opts)
+	})
 }
 
-func withAPIFallback[T any](c ProjectControlClient, modern func(*api.Client) (T, error), legacy func() (T, error)) (T, error) {
+func (c ProjectControlClient) commonPage(ctx context.Context, dataset, category string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
 	client, err := newAppAPIClient(c)
 	if err != nil {
-		var zero T
-		return zero, err
+		return api.KnowledgePage{}, err
 	}
-	res, err := modern(client)
-	if legacyReadingRouteMissing(err) {
-		return legacy()
-	}
-	return res, err
-}
-
-func catalogRowFromAPI(row api.CatalogItem) v2KnowledgeItem {
-	id := row.DocID
-	if id == "" {
-		id = row.DocumentID
-	}
-	return v2KnowledgeItem{
-		DocID: id, DatasetID: row.DatasetID, ProjectID: row.ProjectID,
-		Title: row.Title, DocName: row.DocName, DocLabel: row.DocLabel,
-		EffectiveDate: row.EffectiveDate, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
-		ContentHash: row.ContentHash, Kind: row.Kind, Category: row.Category,
-		CommonCategory: row.CommonCategory, LessonType: row.LessonType, StateKey: row.StateKey,
-		SessionID: row.SessionID, AgentID: row.AgentID, AgentKind: row.AgentKind, RecallCount: int64(row.RecallCount),
-	}
-}
-
-func catalogRowsFromAPI(rows []api.CatalogItem) []v2KnowledgeItem {
-	if rows == nil {
-		return nil
-	}
-	out := make([]v2KnowledgeItem, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, catalogRowFromAPI(row))
-	}
-	return out
-}
-
-func (c ProjectControlClient) knowledgePage(ctx context.Context, opts api.KnowledgePageOptions) (v2ProjectKnowledgeResponse, error) {
-	return reading.FetchKnowledgePage(ctx, opts, func(ctx context.Context, opts api.KnowledgePageOptions) (v2ProjectKnowledgeResponse, error) {
-		return withAPIFallback(c, func(client *api.Client) (v2ProjectKnowledgeResponse, error) {
-			page, err := (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).List(ctx, opts)
-			return v2ProjectKnowledgeResponse{
-				ProjectID: page.ProjectID, DatasetID: page.DatasetID, CatalogVersion: page.CatalogVersion, LatestChange: page.LatestChange,
-				TotalFiltered: page.TotalFiltered, CategoryCounts: page.CategoryCounts, Items: catalogRowsFromAPI(page.Items),
-				NextCursor: page.NextCursor, HasMore: page.HasMore, PrevCursor: page.PrevCursor, HasPrev: page.HasPrev,
-			}, err
-		}, func() (v2ProjectKnowledgeResponse, error) {
-			return c.projectKnowledgePageV2(ctx, opts.ProjectID, opts.Sort, opts.Category,
-				opts.RecallAgentID, opts.RecallEventID, opts.Limit, v2KnowledgePageOpts{
-					Cursor: opts.Cursor, Direction: opts.Direction, AnchorDocID: opts.AnchorDocID,
-				})
-		})
+	return (reading.CommonController{Client: client}).List(ctx, api.KnowledgePageOptions{
+		CommonCategory: category, Limit: limit, Cursor: opts.Cursor, Direction: opts.Direction,
+		AnchorDocID: opts.AnchorDocID, RecallAgentID: opts.RecallAgentID, RecallEventID: opts.RecallEventID,
 	})
 }
 
-func (c ProjectControlClient) commonPage(ctx context.Context, dataset, category string, limit int, opts v2KnowledgePageOpts) (v2CommonKnowledgeResponse, error) {
-	return withAPIFallback(c, func(client *api.Client) (v2CommonKnowledgeResponse, error) {
-		page, err := (reading.CommonController{Client: client}).List(ctx, api.KnowledgePageOptions{
-			CommonCategory: category, Limit: limit, Cursor: opts.Cursor, Direction: opts.Direction,
-			AnchorDocID: opts.AnchorDocID, RecallAgentID: opts.RecallAgentID, RecallEventID: opts.RecallEventID,
-		})
-		return v2CommonKnowledgeResponse{
-			DatasetID: page.DatasetID, CatalogVersion: page.CatalogVersion, TotalFiltered: page.TotalFiltered,
-			CategoryCounts: page.CategoryCounts, Items: catalogRowsFromAPI(page.Items),
-			NextCursor: page.NextCursor, HasMore: page.HasMore, PrevCursor: page.PrevCursor, HasPrev: page.HasPrev,
-		}, err
-	}, func() (v2CommonKnowledgeResponse, error) {
-		return c.commonKnowledgePageV2(ctx, dataset, category, limit, opts)
-	})
-}
-
-func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, sort, category, agent, event string, limit int, opts v2KnowledgePageOpts) (v2ProjectKnowledgeResponse, error) {
+func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, sort, category, agent, event string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
 	return c.knowledgePage(ctx, api.KnowledgePageOptions{
 		ProjectID: project, Sort: sort, Category: category, RecallAgentID: agent, RecallEventID: event,
 		Limit: limit, Cursor: opts.Cursor, Direction: opts.Direction, AnchorDocID: opts.AnchorDocID,
 	})
 }
 
-func (c ProjectControlClient) readingBody(ctx context.Context, dataset, id string) (v2DocumentBodyResponse, error) {
-	return withAPIFallback(c, func(client *api.Client) (v2DocumentBodyResponse, error) {
-		body, err := (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).Body(ctx, dataset, id)
-		return v2DocumentBodyResponse{ID: body.DocumentID, DatasetID: body.DatasetID, Body: &body.Content, MIMEType: body.MimeType}, err
-	}, func() (v2DocumentBodyResponse, error) {
-		return c.documentBodyV2(ctx, dataset, id)
-	})
+func (c ProjectControlClient) readingBody(ctx context.Context, dataset, id string) (api.DocumentBody, error) {
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		return api.DocumentBody{}, err
+	}
+	return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).Body(ctx, dataset, id)
 }
 
 func rawSessionFromAPI(row api.RawItem) rawSessionEntry {
@@ -137,54 +73,20 @@ func rawSessionFromAPI(row api.RawItem) rawSessionEntry {
 	}
 }
 
-func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor string) (v2RawRecordsResponse, error) {
-	return withAPIFallback(c, func(client *api.Client) (v2RawRecordsResponse, error) {
-		page, err := (reading.RawRecordsController{Client: client}).Page(ctx, "", api.RawRecordsOptions{ProjectID: project, Kind: kind, Cursor: cursor})
-		out := v2RawRecordsResponse{CacheReady: true, NextCursor: page.NextCursor, HasMore: page.HasMore}
-		for _, row := range page.Items {
-			entry := v2RawRecordItem{ItemKind: row.Kind}
-			switch row.Kind {
-			case "session":
-				session := rawSessionFromAPI(row)
-				var childrenPreview []rawSessionEntry
-				for _, childRow := range row.ChildrenPreview {
-					childrenPreview = append(childrenPreview, rawSessionFromAPI(childRow))
-				}
-				entry.Session = &v2RawSessionEntry{
-					Session: session.Session, Label: session.Label, MsgCount: session.MsgCount, ToolCalls: session.ToolCalls,
-					ChildCount: row.ChildCount, ChildrenPreview: childrenPreview,
-					ChildrenHasMore: row.ChildrenHasMore || row.ChildCount > len(childrenPreview),
-				}
-			case "document":
-				id, label := row.DocID, row.DocLabel
-				if id == "" {
-					id = row.DocumentID
-				}
-				if label == "" {
-					label = row.Title
-				}
-				entry.Document = &Document{ID: id, Dataset: row.DatasetID, Label: &label, Name: row.DocName,
-					Created: row.CreatedAt, Updated: row.UpdatedAt, FirstSourceDate: row.EffectiveDate}
-			}
-			out.Items = append(out.Items, entry)
-		}
-		return out, err
-	}, func() (v2RawRecordsResponse, error) {
-		return c.rawRecordsV2(ctx, project, kind, reading.RawBatchSize, cursor)
-	})
+func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor string) (api.RawRecordsPage, error) {
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		return api.RawRecordsPage{}, err
+	}
+	return (reading.RawRecordsController{Client: client}).Page(ctx, "", api.RawRecordsOptions{ProjectID: project, Kind: kind, Cursor: cursor})
 }
 
-func (c ProjectControlClient) rawChildren(ctx context.Context, project, dataset, session, user, agent, cursor string) (v2SessionChildrenResponse, error) {
-	return withAPIFallback(c, func(client *api.Client) (v2SessionChildrenResponse, error) {
-		page, err := (reading.RawRecordsController{Client: client}).Page(ctx, session, api.RawRecordsOptions{ProjectID: project, UserID: user, AgentID: agent, Cursor: cursor})
-		out := v2SessionChildrenResponse{ProjectID: project, DatasetID: dataset, ParentSessionID: session, NextCursor: page.NextCursor, HasMore: page.HasMore}
-		for _, item := range page.Items {
-			out.Items = append(out.Items, rawSessionFromAPI(item))
-		}
-		return out, err
-	}, func() (v2SessionChildrenResponse, error) {
-		return c.sessionChildrenV2(ctx, project, session, user, reading.RawBatchSize, cursor)
-	})
+func (c ProjectControlClient) rawChildren(ctx context.Context, project, dataset, session, user, agent, cursor string) (api.RawRecordsPage, error) {
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		return api.RawRecordsPage{}, err
+	}
+	return (reading.RawRecordsController{Client: client}).Page(ctx, session, api.RawRecordsOptions{ProjectID: project, UserID: user, AgentID: agent, Cursor: cursor})
 }
 
 func commonControllerFor(control ProjectControlClient) (reading.CommonController, error) {
@@ -193,13 +95,12 @@ func commonControllerFor(control ProjectControlClient) (reading.CommonController
 }
 
 func (c ProjectControlClient) readingSourceSession(ctx context.Context, dataset, session, user string) (Session, error) {
-	return withAPIFallback(c, func(client *api.Client) (Session, error) {
-		row, err := (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).SourceSession(ctx, dataset, session, user)
-		return rawSessionFromAPI(row).Session, err
-	}, func() (Session, error) {
-		old, err := c.sessionLookupV2(ctx, dataset, session, user)
-		return old.Session, err
-	})
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		return Session{}, err
+	}
+	row, err := (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).SourceSession(ctx, dataset, session, user)
+	return rawSessionFromAPI(row).Session, err
 }
 
 func (c ProjectControlClient) rawSessionHistory(ctx context.Context, item Item, qa, trace int, snapshots ...string) (SessionHistoryPage, error) {
@@ -213,7 +114,7 @@ func (c ProjectControlClient) rawSessionHistory(ctx context.Context, item Item, 
 	if len(snapshots) != 0 {
 		snap = snapshots[0]
 	}
-	path := queryPath("/v1/raw-records/session-history",
+	path := queryPath("/api/raw-records/session-history",
 		"dataset_id", item.Dataset, "session_id", item.ID,
 		"qa_offset", fmt.Sprintf("%d", qa), "trace_offset", fmt.Sprintf("%d", trace), "limit", "20",
 		"user_id", item.Session.User, "agent_id", agent, "history_cursor", snap)
@@ -258,7 +159,7 @@ func (c ProjectControlClient) rawSessionCleanup(ctx context.Context, method, pro
 }
 
 func (c ProjectControlClient) fullSessionMessage(ctx context.Context, item Item, id, kind string) (json.RawMessage, error) {
-	path := queryPath("/v1/raw-records/session-message",
+	path := queryPath("/api/raw-records/session-message",
 		"dataset_id", item.Dataset, "session_id", item.ID, "user_id", item.Session.User,
 		"agent_id", item.Session.Agent, "kind", kind, "archive_id", id)
 	res, err := doControlJSON[struct {

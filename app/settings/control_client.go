@@ -183,13 +183,8 @@ func (c ProjectControlClient) request(ctx context.Context, method, path string, 
 func (c ProjectControlClient) RequestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
 	route, _, _ := strings.Cut(path, "?")
 	requiredReadingField := ""
-	if method == http.MethodGet {
-		switch {
-		case route == "/v1/overview/bootstrap":
-			requiredReadingField = "generation"
-		case strings.HasPrefix(route, "/v1/projects/") && strings.HasSuffix(route, "/message-summary"):
-			requiredReadingField = "project_id"
-		}
+	if method == http.MethodGet && route == "/api/overview/bootstrap" {
+		requiredReadingField = "generation"
 	}
 	if requiredReadingField != "" {
 		if err := c.RequireReadingContract(ctx); err != nil {
@@ -537,10 +532,10 @@ type cachedCapabilitiesEntry struct {
 }
 
 var controlCapabilitiesCache = struct {
-	mu                       sync.Mutex
-	globalGen, writeSeq      uint64
-	urlGen                   map[string]uint64
-	entries                  map[string]cachedCapabilitiesEntry
+	mu                  sync.Mutex
+	globalGen, writeSeq uint64
+	urlGen              map[string]uint64
+	entries             map[string]cachedCapabilitiesEntry
 }{
 	urlGen:  map[string]uint64{},
 	entries: map[string]cachedCapabilitiesEntry{},
@@ -603,7 +598,7 @@ func (c ProjectControlClient) ProbeFeature(ctx context.Context, feature string) 
 			return entry.supported && entry.caps.HasFeature(feature), nil
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		caps, err := controlDo[ControlCapabilities](probeCtx, c, "GET", "/v1/capabilities", nil)
+		caps, err := controlDo[ControlCapabilities](probeCtx, c, "GET", "/api/capabilities", nil)
 		cancel()
 		supported := err == nil
 		if err != nil && !isControlNotFound(err) {
@@ -711,33 +706,20 @@ func readingIdentity(c Client) (string, error) {
 
 // --- Project control & queue endpoints ---
 
-type ProjectMessageSummary struct {
-	ProjectID               string            `json:"project_id"`
-	DatasetID               string            `json:"dataset_id"`
-	AutoCapture             *bool             `json:"auto_capture,omitempty"`
-	AutoCaptureVersion      int64             `json:"auto_capture_version,omitempty"`
-	AutomaticSave           bool              `json:"automatic_save"`
-	Backlog                 *BacklogJob       `json:"backlog"`
-	KnowledgeCatalogVersion string            `json:"knowledge_catalog_version"`
-	PendingDocumentsCount   int               `json:"pending_documents_count"`
-	Activity                []activityRow     `json:"activity"`
-	Errors                  map[string]string `json:"errors"`
-}
-
 func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, error) {
-	return controlDo[AccessDirectory](ctx, c, "GET", "/v1/projects", nil)
+	return controlDo[AccessDirectory](ctx, c, "GET", "/api/projects", nil)
 }
 
 func (c ProjectControlClient) defaults(ctx context.Context, revision int64, policy ProjectPolicy) (AccessDirectory, error) {
-	return controlDo[AccessDirectory](ctx, c, "PUT", "/v1/defaults", map[string]any{"expected_revision": revision, "fields": policy})
+	return controlDo[AccessDirectory](ctx, c, "PUT", "/api/defaults", map[string]any{"expected_revision": revision, "fields": policy})
 }
 
 func (c ProjectControlClient) overrides(ctx context.Context, revision int64, project, agent string, fields map[string]any) (AccessDirectory, error) {
-	return controlDo[AccessDirectory](ctx, c, "PUT", "/v1/projects/"+url.PathEscape(project)+"/overrides", map[string]any{"expected_revision": revision, "agent_id": agent, "fields": fields})
+	return controlDo[AccessDirectory](ctx, c, "PUT", "/api/projects/"+url.PathEscape(project)+"/overrides", map[string]any{"expected_revision": revision, "agent_id": agent, "fields": fields})
 }
 
 func (c ProjectControlClient) SetProjectAutoCapture(ctx context.Context, projectID string, enabled bool) (AccessProject, error) {
-	result, err := controlDo[AccessProject](ctx, c, "PUT", "/v1/projects/"+url.PathEscape(projectID)+"/auto-capture", map[string]bool{"enabled": enabled})
+	result, err := controlDo[AccessProject](ctx, c, "PUT", "/api/projects/"+url.PathEscape(projectID)+"/auto-capture", map[string]bool{"enabled": enabled})
 	if err == nil && (result.ID != projectID || result.AutoCapture == nil || *result.AutoCapture != enabled || result.AutoCaptureVersion < 1) {
 		err = fmt.Errorf("自动采集设置回执不完整")
 	}
@@ -745,18 +727,13 @@ func (c ProjectControlClient) SetProjectAutoCapture(ctx context.Context, project
 }
 
 func (c ProjectControlClient) reconcile(ctx context.Context, revision int64, project string) (AccessDirectory, error) {
-	return controlDo[AccessDirectory](ctx, c, "POST", "/v1/projects/"+url.PathEscape(project)+"/reconcile", map[string]any{"expected_revision": revision})
+	return controlDo[AccessDirectory](ctx, c, "POST", "/api/projects/"+url.PathEscape(project)+"/reconcile", map[string]any{"expected_revision": revision})
 }
 
 func (c ProjectControlClient) deleteProject(ctx context.Context, projectID, datasetID string) error {
-	path := "/v1/projects/" + url.PathEscape(projectID)
+	path := "/api/projects/" + url.PathEscape(projectID)
 	if ds := url.QueryEscape(datasetID); ds != "" {
 		path += "?dataset_id=" + ds
 	}
 	return c.request(ctx, "DELETE", path, nil, nil)
-}
-
-func (c ProjectControlClient) projectMessageSummaryV2(ctx context.Context, projectID string) (ProjectMessageSummary, error) {
-	var out ProjectMessageSummary
-	return out, c.RequestWithHeaders(ctx, "GET", "/v1/projects/"+url.PathEscape(projectID)+"/message-summary", nil, nil, &out, 512*1024)
 }

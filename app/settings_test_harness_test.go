@@ -12,8 +12,6 @@ import (
 	"github.com/zwhu/memlane/app/settings"
 )
 
-type v2MessageSummaryResponse = settings.ProjectMessageSummary
-
 type BacklogJob = settings.BacklogJob
 
 type ServiceMonitorSnapshot = settings.ServiceMonitorSnapshot

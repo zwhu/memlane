@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/zwhu/memlane/app/api"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,17 +31,17 @@ func TestOverviewBootstrapUsesScopedTotalsAndSourceDayBuckets(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		check(t, r.Method == http.MethodGet, "read-only request expected")
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/overview/bootstrap":
+		case "/api/overview/bootstrap":
 			calls++
 			check(t, r.URL.Query().Get("recent_limit") == "20", "overview did not request a bounded recent list")
 			totalRaw := 110
-			json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
+			json.NewEncoder(w).Encode(overviewBootstrapResponse{
 				TotalKnowledgeCount: 103, TotalRawCount: &totalRaw,
-				Projects:   []v2OverviewProjectSummary{{DatasetID: "p", SessionCount: 102, RawDocCount: 1}, {DatasetID: "code", RawDocCount: 7}},
-				DayBuckets: []v2OverviewDayBucket{{Day: "2026-11-13", Count: 103}},
-				RecentItems: []v2KnowledgeItem{
+				Projects:   []api.ProjectSummary{{DatasetID: "p", SessionCount: 102, RawDocCount: 1}, {DatasetID: "code", RawDocCount: 7}},
+				DayBuckets: []api.DayBucket{{Day: "2026-11-13", Count: 103}},
+				RecentItems: []api.CatalogItem{
 					{DocID: "lesson", DatasetID: "p", EffectiveDate: "2026-11-13", CreatedAt: "2026-11-16T23:00:00"},
 					{DocID: "unrelated", DatasetID: "code"},
 				},
@@ -70,9 +71,9 @@ func TestOverviewBootstrapUsesScopedTotalsAndSourceDayBuckets(t *testing.T) {
 func TestOverviewBootstrapFirstUseAndProtectedDirectory(t *testing.T) {
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/overview/bootstrap":
+		case "/api/overview/bootstrap":
 			fmt.Fprint(w, `{"generation":1,"first_use_days":42,"day_buckets":[{"day":"2026-03-08","count":1}]}`)
 		default:
 			http.NotFound(w, r)
@@ -244,24 +245,23 @@ func TestOverviewActivityUsesSingleLargePageAndLinearAggregation(t *testing.T) {
 func TestOverviewOpenLocatesSecondPageAndScrollsToTarget(t *testing.T) {
 	var pages atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/datasets/ds/documents/58/body" {
-			body := "Target knowledge body."
-			writeJSON(w, v2DocumentBodyResponse{ID: "58", DatasetID: "ds", Body: &body})
+		if r.URL.Path == "/api/knowledge/ds/58/body" {
+			writeJSON(w, api.DocumentBody{DocumentID: "58", DatasetID: "ds", Content: "Target knowledge body."})
 			return
 		}
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/v1/projects/p/knowledge":
+		case "/api/knowledge":
 			if r.URL.Query().Get("anchor_doc_id") == "" {
-				writeJSON(w, v2ProjectKnowledgeResponse{})
+				writeJSON(w, api.KnowledgePage{})
 				return
 			}
 			pages.Add(1)
 			check(t, !(r.URL.Query().Get("anchor_doc_id") != "58" || r.URL.Query().Get("limit") != "30"), "locator did not request the target's bounded page", r.URL)
-			resp := v2ProjectKnowledgeResponse{DatasetID: "ds", HasPrev: true, PrevCursor: "page-1", TotalFiltered: 60}
+			resp := api.KnowledgePage{DatasetID: "ds", HasPrev: true, PrevCursor: "page-1", TotalFiltered: 60}
 			for n := 30; n < 60; n++ {
-				resp.Items = append(resp.Items, v2KnowledgeItem{DocID: fmt.Sprint(n), DatasetID: "ds", Title: fmt.Sprintf("Knowledge %d", n), PreviewText: fmt.Sprintf("Knowledge %d", n)})
+				resp.Items = append(resp.Items, api.CatalogItem{DocID: fmt.Sprint(n), DatasetID: "ds", Title: fmt.Sprintf("Knowledge %d", n), DocName: fmt.Sprintf("Knowledge %d", n)})
 			}
 			writeJSON(w, resp)
 		default:
@@ -357,21 +357,20 @@ func TestDetailTitleBackfillsOnlyMatchingOverviewVersion(t *testing.T) {
 func TestOverviewLocateReplyCannotOverrideANewSelection(t *testing.T) {
 	started, release := make(chan struct{}, 1), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/capabilities" {
+		if r.URL.Path == "/api/capabilities" {
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
-		if r.URL.Path == "/v1/datasets/ds/documents/new/body" {
-			body := "New selected content."
-			writeJSON(w, v2DocumentBodyResponse{ID: "new", DatasetID: "ds", Body: &body})
+		if r.URL.Path == "/api/knowledge/ds/new/body" {
+			writeJSON(w, api.DocumentBody{DocumentID: "new", DatasetID: "ds", Content: "New selected content."})
 			return
 		}
-		if r.URL.Path != "/v1/projects/p/knowledge" {
+		if r.URL.Path != "/api/knowledge" {
 			http.NotFound(w, r)
 			return
 		}
 		if r.URL.Query().Get("anchor_doc_id") != "old" {
-			writeJSON(w, v2ProjectKnowledgeResponse{})
+			writeJSON(w, api.KnowledgePage{})
 			return
 		}
 		select {
@@ -379,7 +378,7 @@ func TestOverviewLocateReplyCannotOverrideANewSelection(t *testing.T) {
 		default:
 		}
 		<-release
-		writeJSON(w, v2ProjectKnowledgeResponse{Items: []v2KnowledgeItem{{DocID: "old", DatasetID: "ds", Title: "old"}}})
+		writeJSON(w, api.KnowledgePage{Items: []api.CatalogItem{{DocID: "old", DatasetID: "ds", Title: "old"}}})
 	}))
 	defer server.Close()
 	a := New(Config{ServiceURL: server.URL, ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Dataset: "ds"}}}, nil)
@@ -411,26 +410,25 @@ func TestOverviewLocateIgnoresCancelledDetailReply(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var rawCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/capabilities" {
+		if r.URL.Path == "/api/capabilities" {
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
-		if r.URL.Path == "/v1/datasets/ds/documents/target/body" {
+		if r.URL.Path == "/api/knowledge/ds/target/body" {
 			if rawCount.Add(1) == 1 {
 				close(started)
 				<-r.Context().Done()
 				return
 			}
-			body := "Located content."
-			writeJSON(w, v2DocumentBodyResponse{ID: "target", DatasetID: "ds", Body: &body})
+			writeJSON(w, api.DocumentBody{DocumentID: "target", DatasetID: "ds", Content: "Located content."})
 			return
 		}
-		if r.URL.Path != "/v1/projects/p/knowledge" {
+		if r.URL.Path != "/api/knowledge" {
 			http.NotFound(w, r)
 			return
 		}
 		<-release
-		writeJSON(w, v2ProjectKnowledgeResponse{Items: []v2KnowledgeItem{{DocID: "target", DatasetID: "ds", Title: "target"}}})
+		writeJSON(w, api.KnowledgePage{Items: []api.CatalogItem{{DocID: "target", DatasetID: "ds", Title: "target"}}})
 	}))
 	defer server.Close()
 	a := New(Config{ServiceURL: server.URL, ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Dataset: "ds"}}}, nil)
@@ -462,35 +460,34 @@ func TestOverviewOpenAnchoredAtIndexZeroDoesNotAutoPrependAvalanche(t *testing.T
 	var prevCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v1/capabilities":
+		case r.URL.Path == "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case strings.HasPrefix(r.URL.Path, "/v1/datasets/ds/documents/") && strings.HasSuffix(r.URL.Path, "/body"):
-			docID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/datasets/ds/documents/"), "/body")
-			body := "Body for " + docID
-			writeJSON(w, v2DocumentBodyResponse{ID: docID, DatasetID: "ds", Body: &body})
-		case r.URL.Path == "/v1/projects/p/knowledge":
+		case strings.HasPrefix(r.URL.Path, "/api/knowledge/ds/") && strings.HasSuffix(r.URL.Path, "/body"):
+			docID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/knowledge/ds/"), "/body")
+			writeJSON(w, api.DocumentBody{DocumentID: docID, DatasetID: "ds", Content: "Body for " + docID})
+		case r.URL.Path == "/api/knowledge":
 			q := r.URL.Query()
 			if q.Get("direction") == "prev" {
 				prevCalls.Add(1)
-				resp := v2ProjectKnowledgeResponse{DatasetID: "ds", HasPrev: false, TotalFiltered: 126}
+				resp := api.KnowledgePage{DatasetID: "ds", HasPrev: false, TotalFiltered: 126}
 				for n := 66; n < 96; n++ {
 					id := fmt.Sprintf("k-%03d", n)
-					resp.Items = append(resp.Items, v2KnowledgeItem{DocID: id, DatasetID: "ds", Title: "Knowledge " + id, PreviewText: "Knowledge " + id})
+					resp.Items = append(resp.Items, api.CatalogItem{DocID: id, DatasetID: "ds", Title: "Knowledge " + id, DocName: "Knowledge " + id})
 				}
 				writeJSON(w, resp)
 				return
 			}
 			if q.Get("anchor_doc_id") == "k-096" {
 				// Match real gateway behavior: anchor_doc_id starts at index 0 with HasPrev=true.
-				resp := v2ProjectKnowledgeResponse{DatasetID: "ds", HasPrev: true, PrevCursor: "prev-96", HasMore: true, NextCursor: "next-126", TotalFiltered: 126}
+				resp := api.KnowledgePage{DatasetID: "ds", HasPrev: true, PrevCursor: "prev-96", HasMore: true, NextCursor: "next-126", TotalFiltered: 126}
 				for n := 96; n < 126; n++ {
 					id := fmt.Sprintf("k-%03d", n)
-					resp.Items = append(resp.Items, v2KnowledgeItem{DocID: id, DatasetID: "ds", Title: "Knowledge " + id, PreviewText: "Knowledge " + id})
+					resp.Items = append(resp.Items, api.CatalogItem{DocID: id, DatasetID: "ds", Title: "Knowledge " + id, DocName: "Knowledge " + id})
 				}
 				writeJSON(w, resp)
 				return
 			}
-			writeJSON(w, v2ProjectKnowledgeResponse{DatasetID: "ds"})
+			writeJSON(w, api.KnowledgePage{DatasetID: "ds"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -548,12 +545,12 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureOverview},
+				Features: []string{"overview_v2"},
 			})
-		case "/v1/overview/bootstrap":
+		case "/api/overview/bootstrap":
 			if rebuildFail.Load() {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_ = writeJSON(w, map[string]string{"error": "catalog_index_rebuilding"})
@@ -562,44 +559,42 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 			if al := r.URL.Query().Get("activity_limit"); al != "50" {
 				t.Errorf("expected activity_limit=50 (<=50), got %q", al)
 			}
-			_ = json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
+			_ = json.NewEncoder(w).Encode(overviewBootstrapResponse{
 				Generation:          42,
 				LocalTZName:         "Asia/Shanghai",
 				TotalKnowledgeCount: 50000,
-				DayBuckets: []v2OverviewDayBucket{
+				DayBuckets: []api.DayBucket{
 					{Day: today, Count: 17},
 					{Day: "2026-11-20", Count: 35},
 				},
-				Projects: []v2OverviewProjectSummary{
+				Projects: []api.ProjectSummary{
 					{ProjectID: "p1", DatasetID: "ds-1", KnowledgeCount: 50000, RawDocCount: 1200, CatalogVersion: "cv-9"},
 				},
-				RecentItems: []v2KnowledgeItem{
-					{DocID: "r1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近记忆一", EffectiveDate: today, CreatedAt: today + "T08:00:00Z", Kind: "knowledge", PreviewText: "摘要一", RecallCount: 2},
+				RecentItems: []api.CatalogItem{
+					{DocID: "r1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近记忆一", EffectiveDate: today, CreatedAt: today + "T08:00:00Z", Kind: "knowledge", RecallCount: 2},
 				},
 				RecallStartedAt: "2026-10-01T00:00:00Z",
 			})
-		case "/v1/overview/day":
+		case "/api/overview/day":
 			dayCalls.Add(1)
 			cursor := r.URL.Query().Get("cursor")
 			if cursor == "" {
-				_ = json.NewEncoder(w).Encode(v2OverviewDayResponse{
+				_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 					Day:        r.URL.Query().Get("day"),
-					Generation: 42,
 					TotalCount: 35,
-					Items: []v2KnowledgeItem{
-						{DocID: "d-p1", DatasetID: "ds-1", ProjectID: "p1", Title: "某日第1条", EffectiveDate: "2026-11-20", Kind: "knowledge", PreviewText: "页1摘要"},
+					Items: []api.CatalogItem{
+						{DocID: "d-p1", DatasetID: "ds-1", ProjectID: "p1", Title: "某日第1条", EffectiveDate: "2026-11-20", Kind: "knowledge"},
 					},
 					NextCursor: "day-c2",
 					HasMore:    true,
 				})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(v2OverviewDayResponse{
+			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 				Day:        r.URL.Query().Get("day"),
-				Generation: 42,
 				TotalCount: 35,
-				Items: []v2KnowledgeItem{
-					{DocID: "d-p2", DatasetID: "ds-1", ProjectID: "p1", Title: "某日第2条", EffectiveDate: "2026-11-20", Kind: "knowledge", PreviewText: "页2摘要"},
+				Items: []api.CatalogItem{
+					{DocID: "d-p2", DatasetID: "ds-1", ProjectID: "p1", Title: "某日第2条", EffectiveDate: "2026-11-20", Kind: "knowledge"},
 				},
 				NextCursor: "",
 				HasMore:    false,
@@ -623,11 +618,11 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 	a.selectOverviewDay("2026-11-20")
 	drainReading(t, updates, func() bool { return !a.overviewState.DayLoading && len(a.overviewState.DayItems) == 1 })
 	requiref(t, !(a.overviewState.DayTotal != 35 || !a.overviewState.DayHasMore || a.overviewState.DayNextCursor != "day-c2"), "unexpected day page 1 state: total=%d more=%v cursor=%q", a.overviewState.DayTotal, a.overviewState.DayHasMore, a.overviewState.DayNextCursor)
-	a.loadOverviewDayV2("2026-11-20", true)
+	a.loadOverviewDay("2026-11-20", true)
 	drainReading(t, updates, func() bool { return !a.overviewState.DayLoading && len(a.overviewState.DayItems) == 2 })
 	requiref(t, !(a.overviewState.DayHasMore || dayCalls.Load() != 2), "expected 2 day cursor calls and DayHasMore=false, got calls=%d more=%v", dayCalls.Load(), a.overviewState.DayHasMore)
 
-	// 503 catalog_index_rebuilding must Fail-Closed and NEVER fall back to /v1/overview/bootstrap.
+	// 503 catalog_index_rebuilding must Fail-Closed and NEVER fall back to /api/overview/bootstrap.
 	rebuildFail.Store(true)
 	a.loadOverview()
 	drainReading(t, updates, func() bool { return !a.overviewState.Loading })
@@ -646,17 +641,17 @@ func TestReviewFixOverviewRawCountKPIAndV2DayVirtualization(t *testing.T) {
 	}
 
 	// Case A: explicit total_raw_count preferred when all server datasets allowed.
-	snap1, _, _, _ := buildOverviewFromV2Bootstrap(projects, v2OverviewBootstrapResponse{
+	snap1, _, _, _ := buildOverviewFromBootstrap(projects, overviewBootstrapResponse{
 		TotalRawCount: intPtr(42),
-		Projects:      []v2OverviewProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", RawDocCount: 5, SessionCount: 38}},
-		Common:        &v2OverviewCommonSummary{DatasetID: "ds-common", RawDocCount: 3},
+		Projects:      []api.ProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", RawDocCount: 5, SessionCount: 38}},
+		Common:        &api.ProjectSummary{DatasetID: "ds-common", RawDocCount: 3},
 	}, 50)
 	requiref(t, snap1.Raw == 42, "expected deduped total_raw_count=42, got %d", snap1.Raw)
 
 	// Case B: fallback sum when total_raw_count omitted includes RawDocCount + SessionCount + Common.RawDocCount.
-	snap2, _, _, _ := buildOverviewFromV2Bootstrap(projects, v2OverviewBootstrapResponse{
-		Projects: []v2OverviewProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", RawDocCount: 5, SessionCount: 30}},
-		Common:   &v2OverviewCommonSummary{DatasetID: "ds-common", RawDocCount: 3},
+	snap2, _, _, _ := buildOverviewFromBootstrap(projects, overviewBootstrapResponse{
+		Projects: []api.ProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", RawDocCount: 5, SessionCount: 30}},
+		Common:   &api.ProjectSummary{DatasetID: "ds-common", RawDocCount: 3},
 	}, 50)
 	requiref(t, snap2.Raw == 38, "expected summed raw count 38, got %d", snap2.Raw)
 
@@ -710,20 +705,18 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	var commonCallsMu sync.Mutex
 	var commonCallLog []string
 
-	makeV2Item := func(idx int) v2KnowledgeItem {
-		return v2KnowledgeItem{
+	makeV2Item := func(idx int) api.CatalogItem {
+		return api.CatalogItem{
 			DocID: fmt.Sprintf("k-%04d", idx), DatasetID: "ds-1", ProjectID: "p1",
 			Title: fmt.Sprintf("记忆 %04d", idx), EffectiveDate: "2026-11-21",
 			Kind: "knowledge", Category: "踩坑经验", LessonType: "pitfall",
-			PreviewText: fmt.Sprintf("摘要 %04d", idx),
 		}
 	}
-	makeCommonV2Item := func(idx int) v2KnowledgeItem {
-		return v2KnowledgeItem{
+	makeCommonV2Item := func(idx int) api.CatalogItem {
+		return api.CatalogItem{
 			DocID: fmt.Sprintf("c-%04d", idx), DatasetID: "ds-common", ProjectID: "common-1",
-			Title: fmt.Sprintf("通用记忆 %04d", idx), EffectiveDate: "2026-11-21",
+			Title: fmt.Sprintf("通用记忆 %04d", idx), DocName: fmt.Sprintf("通用记忆 %04d", idx), EffectiveDate: "2026-11-21",
 			Kind: "knowledge", CommonCategory: "通用约定", Category: "通用约定",
-			PreviewText: fmt.Sprintf("通用摘要 %04d", idx),
 		}
 	}
 
@@ -743,12 +736,12 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/capabilities":
+		case "/api/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureKnowledgeCursor, v2FeatureCommonKnowledgeCursor, v2FeatureLocalBodyFastpath},
+				Features: []string{"knowledge_cursor_v2", "common_knowledge_cursor_v2", "local_body_fastpath_v2"},
 			})
-		case "/v1/projects/p1/knowledge":
+		case "/api/knowledge":
 			q := r.URL.Query()
 			anchor := q.Get("anchor_doc_id")
 			dir := q.Get("direction")
@@ -771,11 +764,11 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 			}
 			if anchor != "" && dir == "" {
 				sawAnchor.Store(anchor)
-				items := make([]v2KnowledgeItem, 0, 30)
+				items := make([]api.CatalogItem, 0, 30)
 				for i := 50; i < 80; i++ {
 					items = append(items, makeV2Item(i))
 				}
-				_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
+				_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 					ProjectID: "p1", DatasetID: "ds-1", TotalFiltered: 450,
 					Items: items, PrevCursor: "prev-50", HasPrev: true, NextCursor: "next-80", HasMore: true,
 				})
@@ -786,25 +779,25 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 				if anchor != "" {
 					sawFrontTrimAnchor.Store(anchor)
 				}
-				items := make([]v2KnowledgeItem, 0, 30)
+				items := make([]api.CatalogItem, 0, 30)
 				for i := 20; i < 50; i++ {
 					items = append(items, makeV2Item(i))
 				}
-				_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
+				_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 					ProjectID: "p1", DatasetID: "ds-1", TotalFiltered: 450,
 					Items: items, PrevCursor: "prev-20", HasPrev: true, NextCursor: "next-50", HasMore: true,
 				})
 				return
 			}
-			items := make([]v2KnowledgeItem, 0, 30)
+			items := make([]api.CatalogItem, 0, 30)
 			for i := 0; i < 30; i++ {
 				items = append(items, makeV2Item(i))
 			}
-			_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
+			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 				ProjectID: "p1", DatasetID: "ds-1", TotalFiltered: 450,
 				Items: items, NextCursor: "next-30", HasMore: true,
 			})
-		case "/v1/common/knowledge":
+		case "/api/common":
 			q := r.URL.Query()
 			anchor := q.Get("anchor_doc_id")
 			dir := q.Get("direction")
@@ -817,49 +810,49 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 			commonCallsMu.Unlock()
 			switch {
 			case anchor == "c-0065" && dir == "":
-				items := make([]v2KnowledgeItem, 0, 30)
+				items := make([]api.CatalogItem, 0, 30)
 				for i := 50; i < 80; i++ {
 					items = append(items, makeCommonV2Item(i))
 				}
-				_ = json.NewEncoder(w).Encode(v2CommonKnowledgeResponse{
+				_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 					DatasetID: "ds-common", TotalFiltered: 200,
 					Items: items, PrevCursor: "c-prev-50", HasPrev: true, NextCursor: "c-next-80", HasMore: true,
 				})
 			case cursor == "c-next-80":
-				items := make([]v2KnowledgeItem, 0, 30)
+				items := make([]api.CatalogItem, 0, 30)
 				for i := 80; i < 110; i++ {
 					items = append(items, makeCommonV2Item(i))
 				}
-				_ = json.NewEncoder(w).Encode(v2CommonKnowledgeResponse{
+				_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 					DatasetID: "ds-common", TotalFiltered: 200,
 					Items: items, PrevCursor: "c-prev-80", HasPrev: true, NextCursor: "c-next-110", HasMore: true,
 				})
 			case dir == "prev" && cursor == "c-prev-50":
-				items := make([]v2KnowledgeItem, 0, 30)
+				items := make([]api.CatalogItem, 0, 30)
 				for i := 20; i < 50; i++ {
 					items = append(items, makeCommonV2Item(i))
 				}
-				_ = json.NewEncoder(w).Encode(v2CommonKnowledgeResponse{
+				_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 					DatasetID: "ds-common", TotalFiltered: 200,
 					Items: items, PrevCursor: "c-prev-20", HasPrev: true, NextCursor: "c-next-50", HasMore: true,
 				})
 			default:
-				items := make([]v2KnowledgeItem, 0, 30)
+				items := make([]api.CatalogItem, 0, 30)
 				for i := 0; i < 30; i++ {
 					items = append(items, makeCommonV2Item(i))
 				}
-				_ = json.NewEncoder(w).Encode(v2CommonKnowledgeResponse{
+				_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 					DatasetID: "ds-common", TotalFiltered: 200,
 					Items: items, NextCursor: "c-next-30", HasMore: true,
 				})
 			}
-		case "/v1/datasets/ds-1/documents/k-0065/body":
-			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
-				ID: "k-0065", DatasetID: "ds-1", Body: strPtr("锚点记忆全文 65"), Source: "local_fastpath",
+		case "/api/knowledge/ds-1/k-0065/body":
+			_ = json.NewEncoder(w).Encode(api.DocumentBody{
+				DocumentID: "k-0065", DatasetID: "ds-1", Content: "锚点记忆全文 65",
 			})
-		case "/v1/datasets/ds-common/documents/c-0065/body":
-			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
-				ID: "c-0065", DatasetID: "ds-common", Body: strPtr("通用锚点记忆全文 65"), Source: "local_fastpath",
+		case "/api/knowledge/ds-common/c-0065/body":
+			_ = json.NewEncoder(w).Encode(api.DocumentBody{
+				DocumentID: "c-0065", DatasetID: "ds-common", Content: "通用锚点记忆全文 65",
 			})
 		default:
 			http.NotFound(w, r)
@@ -892,7 +885,7 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	s.Error = ""
 	s.Items = make([]Item, 300)
 	for i := 0; i < 300; i++ {
-		s.Items[i] = makeV2Item(50 + i).toItem("")
+		s.Items[i] = catalogItemToItem(makeV2Item(50+i), "")
 	}
 	s.ListSelection = 10
 	s.Knowledge.V2Mode = true
@@ -930,18 +923,18 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 		a.setAppearancePreference(pref)
 		tt := ui.NewTester(a.View, 1200, 820)
 		tt.Frame()
-		requiref(t, !(!tt.HasText("通用摘要 0065") || !tt.HasText("通用锚点记忆全文 65") || !tt.HasText("上一页") || !tt.HasText("下一页")), "[%s] common anchor view missing expected controls/item", pref)
+		requiref(t, !(!tt.HasText("通用记忆 0065") || !tt.HasText("通用锚点记忆全文 65") || !tt.HasText("上一页") || !tt.HasText("下一页")), "[%s] common anchor view missing expected controls/item", pref)
 	}
 	// Step next -> 80..109.
-	a.stepCommonKnowledgeV2(cs, 1)
+	a.stepCommonKnowledge(cs, 1)
 	drainReading(t, updates, func() bool { return !cs.Loading })
 	requiref(t, !(len(cs.Items) == 0 || cs.Items[0].ID != "c-0080"), "common next page expected c-0080, got %+v", cs.Items)
 	// Step prev -> MUST return to anchor window 50..79 (NOT page 1!).
-	a.stepCommonKnowledgeV2(cs, -1)
+	a.stepCommonKnowledge(cs, -1)
 	drainReading(t, updates, func() bool { return !cs.Loading })
 	requiref(t, !(len(cs.Items) == 0 || cs.Items[0].ID != "c-0050" || !cs.CommonHasPrev || cs.CommonPrevCursor != "c-prev-50"), "common prev from next expected anchor window c-0050, got head=%v hasPrev=%v prev=%q", cs.Items[0].ID, cs.CommonHasPrev, cs.CommonPrevCursor)
 	// Step prev AGAIN from CommonPageIndex==0 with CommonHasPrev==true -> MUST send direction=prev&cursor=c-prev-50 (20..49)!
-	a.stepCommonKnowledgeV2(cs, -1)
+	a.stepCommonKnowledge(cs, -1)
 	drainReading(t, updates, func() bool { return !cs.Loading })
 	requiref(t, !(len(cs.Items) == 0 || cs.Items[0].ID != "c-0020"), "common prev past anchor expected c-0020, got %+v", cs.Items)
 	commonCallsMu.Lock()

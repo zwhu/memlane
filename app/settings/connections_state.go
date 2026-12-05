@@ -1,12 +1,10 @@
 package settings
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -133,9 +131,13 @@ func (s *IntegrationState) clearTraeRepairPreview(id string) {
 	delete(s.TraeRepairHasRevision, id)
 }
 
-func integrationOperation() string               { return controlplane.NewUIOperationID() }
-func connectionOperationPath(op string) string   { return "/v1/connections/operations/" + url.PathEscape(op) }
-func connectionActionPath(id, a string) string   { return "/v1/connections/" + url.PathEscape(id) + "/" + a }
+func integrationOperation() string { return controlplane.NewUIOperationID() }
+func connectionOperationPath(op string) string {
+	return "/api/connections/operations/" + url.PathEscape(op)
+}
+func connectionActionPath(id, a string) string {
+	return "/api/connections/" + url.PathEscape(id) + "/" + a
+}
 
 var connectionDisplayNames = map[string]string{
 	"antigravity": "Gemini App", "codex": "Codex", "pi": "pi", "traex": "TRAE CLI",
@@ -334,7 +336,7 @@ var hookErrorReasonLabels = map[string]string{
 var hookErrorCodedLabels = map[string]string{
 	"installation_not_activated": "插件尚未完成激活", "native_transcript_identity_required": "会话文件路径未通过校验",
 	"existing_conversation_not_captured": "当前仍是安装前的旧会话（仅记录新会话）",
-	"host_workspace_required": "未收到当前项目工作目录", "project_policy_unconfirmed": "无法确认项目权限或控制服务未响应",
+	"host_workspace_required":            "未收到当前项目工作目录", "project_policy_unconfirmed": "无法确认项目权限或控制服务未响应",
 }
 
 func hookErrorSummary(e *AgentHookError) string {
@@ -425,14 +427,14 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				connErr = client.request(ctx, "GET", "/v1/connections?force=1", nil, &connections)
+				connErr = client.request(ctx, "GET", "/api/connections?force=1", nil, &connections)
 			}()
 		}
 		if includeGeneration {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				genErr = client.request(ctx, "GET", "/v1/generation", nil, &generation)
+				genErr = client.request(ctx, "GET", "/api/generation", nil, &generation)
 			}()
 		}
 		wg.Wait()
@@ -509,7 +511,7 @@ func (a *Controller) refreshAgentReceiptsIfDue(now time.Time) {
 	s.NextReceiptCheck, s.ReceiptCheckLoading = now.Add(10*time.Second), true
 	request := s.Request
 	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		result, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/v1/connections", nil)
+		result, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
 		return func() {
 			s.ReceiptCheckLoading = false
 			if request != s.Request || s.Busy || a.config.ProjectControl == nil || *a.config.ProjectControl != client.Config {
@@ -538,7 +540,7 @@ func (a *Controller) selectAgentEnvironment(row AgentConnection, profile string)
 	s.Request++
 	request, revision := s.Request, s.Connections.Revision
 	a.goTimeout(25*time.Second, func(ctx context.Context) func() {
-		result, err := controlDo[ConnectionsDirectory](ctx, client, "POST", "/v1/connections/environment", map[string]any{
+		result, err := controlDo[ConnectionsDirectory](ctx, client, "POST", "/api/connections/environment", map[string]any{
 			"expected_revision": revision, "kind": row.Kind, "profile": profile,
 		})
 		return func() {
@@ -723,7 +725,7 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 				break
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-			current, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/v1/connections", nil)
+			current, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
 			var target *AgentConnection
 			if idx := slices.IndexFunc(current.Connections, func(r AgentConnection) bool { return r.ID == id }); idx >= 0 {
 				v := current.Connections[idx]
@@ -784,7 +786,7 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 					}
 				}
 			}
-			directory, readErr := controlDo[ConnectionsDirectory](ctx, client, "GET", "/v1/connections", nil)
+			directory, readErr := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
 			cancel()
 			a.dispatch(func() {
 				if readErr == nil {
@@ -971,7 +973,7 @@ func applyReviewedConnection(ctx context.Context, client ProjectControlClient, r
 				nextPreviewID = id
 			case prepared.Connection.Status != "prepared" || prepared.Connection.Preview == nil || prepared.Connection.Preview.ProposedSHA != previewSHA ||
 				prepared.Connection.Preview.BaselineSHA256 != preview.BaselineSHA256:
-				if refreshed, readErr := client.controlPlaneClient().PreviewConnection(ctx, id); readErr == nil && refreshed.InstanceID == id {
+				if refreshed, readErr := client.previewConnection(ctx, id); readErr == nil && refreshed.InstanceID == id {
 					refreshedPreview = &refreshed
 				}
 				err = fmt.Errorf("准备后的接入配置或宿主文件已变化，请重新确认连接")
@@ -986,7 +988,7 @@ func applyReviewedConnection(ctx context.Context, client ProjectControlClient, r
 func (a *Controller) updateConnectionMutation(client ProjectControlClient, root, message, nextPreviewID string, refreshedPreview *controlplane.ConnectionPreview, mutationErr error) {
 	pending, journalErr := loadGenerationOperationsFromDir(root)
 	var directory ConnectionsDirectory
-	readErr := client.requestWithTimeout(20*time.Second, http.MethodGet, "/v1/connections", nil, &directory)
+	readErr := client.requestWithTimeout(20*time.Second, http.MethodGet, "/api/connections", nil, &directory)
 	a.dispatch(func() {
 		s := &a.integrations
 		s.Busy, a.onboardingConnection.Writing, s.Message = false, "", message
@@ -1107,34 +1109,52 @@ func connectionReceiptMatches(o generationUIOperation, receipt controlplane.Conn
 		(receipt.InstanceID == "" || receipt.InstanceID == o.Profile) && (receipt.Action == "" || action == wantAction)
 }
 
-type reconcilePreviewTransport struct {
-	http.RoundTripper
-	body bytes.Buffer
+func (c ProjectControlClient) previewConnection(ctx context.Context, id string) (controlplane.ConnectionPreview, error) {
+	return controlDo[controlplane.ConnectionPreview](ctx, c, http.MethodGet, connectionActionPath(id, "preview"), nil)
 }
 
-func (t *reconcilePreviewTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.RoundTripper.RoundTrip(req)
-	if err == nil && resp.Body != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		resp.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.TeeReader(resp.Body, &t.body), resp.Body}
+func (c ProjectControlClient) connectionOperation(ctx context.Context, op string) (controlplane.ConnectionOperationReceipt, error) {
+	return controlDo[controlplane.ConnectionOperationReceipt](ctx, c, http.MethodGet, connectionOperationPath(op), nil)
+}
+
+func (c ProjectControlClient) reviewConnection(ctx context.Context, id string, expectedRevision int64, operationID string) (ConnectionsDirectory, error) {
+	return controlDo[ConnectionsDirectory](ctx, c, http.MethodPost, connectionActionPath(id, "review"), map[string]any{
+		"expected_revision": expectedRevision, "operation_id": operationID,
+	})
+}
+
+func (c ProjectControlClient) reconcilePendingOperationFor(ctx context.Context, operationID string, expectedRevision int64, instanceID, action string) (controlplane.ConnectionOperationReceipt, error) {
+	if expectedRevision < 0 {
+		return controlplane.ConnectionOperationReceipt{}, errors.New("expected_revision must be non-negative")
 	}
-	return resp, err
+	input := map[string]any{"expected_revision": expectedRevision}
+	if instanceID != "" {
+		input["instance_id"] = instanceID
+	}
+	if action != "" {
+		input["action"] = action
+	}
+	return controlDo[controlplane.ConnectionOperationReceipt](ctx, c, http.MethodPost, connectionOperationPath(operationID)+"/reconcile", input)
 }
 
-func previewPendingConnection(ctx context.Context, cp *controlplane.Client, o generationUIOperation) (controlplane.ConnectionOperationReceipt, bool, error) {
-	client := controlplane.NewLoopbackHTTPClient(cp.HTTP, cp.Config.Timeout)
-	capture := &reconcilePreviewTransport{RoundTripper: client.Transport}
-	client.Transport = capture
-	previewClient := *cp
-	previewClient.HTTP = client
-	preview, err := previewClient.PreviewReconcilePendingOperationFor(ctx, o.Operation, o.Profile, controlplane.UIOperation(o).ConnectionAction())
-	if err != nil {
-		return preview, false, err
+func previewPendingConnection(ctx context.Context, client ProjectControlClient, o generationUIOperation) (controlplane.ConnectionOperationReceipt, bool, error) {
+	input := map[string]any{"dry_run": true}
+	if o.Profile != "" {
+		input["instance_id"] = o.Profile
+	}
+	if action := controlplane.UIOperation(o).ConnectionAction(); action != "" {
+		input["action"] = action
+	}
+	var raw json.RawMessage
+	if err := client.request(ctx, http.MethodPost, connectionOperationPath(o.Operation)+"/reconcile", input, &raw); err != nil {
+		return controlplane.ConnectionOperationReceipt{}, false, err
+	}
+	var preview controlplane.ConnectionOperationReceipt
+	if err := json.Unmarshal(raw, &preview); err != nil {
+		return controlplane.ConnectionOperationReceipt{}, false, err
 	}
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(capture.body.Bytes(), &fields); err != nil {
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return preview, false, err
 	}
 	_, hasRevision := fields["revision"]
@@ -1163,15 +1183,14 @@ func (a *Controller) reviewConnectionOperation(o generationUIOperation) {
 	s.Busy, s.Error, s.Message = true, "", ""
 	s.clearPendingReconcile(o.Operation)
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		cp := client.controlPlaneClient()
-		receipt, err := cp.ConnectionOperation(ctx, o.Operation)
+		receipt, err := client.connectionOperation(ctx, o.Operation)
 		var preview controlplane.ConnectionOperationReceipt
 		complete := err == nil && receipt.Recorded && receipt.Status == "complete" && connectionReceiptMatches(o, receipt) &&
 			(receipt.Outcome == "rejected" || receipt.Result == nil || receipt.Result.Connection.ID == "" || receipt.Result.Connection.ID == o.Profile)
 		var previewErr error
 		var hasRevision bool
 		if err == nil && !complete && (!receipt.Recorded || receipt.Status != "complete") && connectionReceiptMatches(o, receipt) {
-			preview, hasRevision, previewErr = previewPendingConnection(ctx, cp, o)
+			preview, hasRevision, previewErr = previewPendingConnection(ctx, client, o)
 		}
 		if !connectionReceiptMatches(o, receipt) || !connectionReceiptMatches(o, preview) || previewErr != nil || preview.Status == "" && !preview.Recorded {
 			preview, hasRevision = controlplane.ConnectionOperationReceipt{}, false
@@ -1223,7 +1242,7 @@ func (a *Controller) reconcilePendingConnectionOperation(o generationUIOperation
 	s.Busy, s.Error, s.Message = true, "", ""
 	revision := ternary(s.PendingReconcileHasRevision[o.Operation], preview.Revision, s.Connections.Revision)
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		receipt, err := client.controlPlaneClient().ReconcilePendingOperationFor(ctx, o.Operation, revision, o.Profile, controlplane.UIOperation(o).ConnectionAction())
+		receipt, err := client.reconcilePendingOperationFor(ctx, o.Operation, revision, o.Profile, controlplane.UIOperation(o).ConnectionAction())
 		return func() {
 			s.Busy = false
 			if err != nil {
@@ -1254,22 +1273,21 @@ func (a *Controller) reviewHostStateForPendingOperation(o generationUIOperation)
 	}
 	s.Busy, s.Error, s.Message = true, "", ""
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		cp := client.controlPlaneClient()
-		directory, reviewErr := controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/v1/connections", nil)
+		directory, reviewErr := controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/api/connections", nil)
 		if reviewErr == nil {
-			_, reviewErr = cp.ReviewConnection(ctx, o.Profile, directory.Revision, integrationOperation())
+			_, reviewErr = client.reviewConnection(ctx, o.Profile, directory.Revision, integrationOperation())
 		}
 		var receipt controlplane.ConnectionOperationReceipt
 		receiptRead := false
 		if reviewErr == nil {
 			var err error
-			receipt, err = cp.ConnectionOperation(ctx, o.Operation)
+			receipt, err = client.connectionOperation(ctx, o.Operation)
 			receiptRead = err == nil && connectionReceiptMatches(o, receipt)
 		}
 		terminal := receiptRead && receipt.Recorded && (receipt.Status == "complete" || receipt.Reconciled || receipt.AlreadyComplete || receipt.SafeToUnlock)
 		var refreshErr error
 		if !terminal {
-			directory, refreshErr = controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/v1/connections", nil)
+			directory, refreshErr = controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/api/connections", nil)
 		}
 		return func() {
 			s.Busy = false
