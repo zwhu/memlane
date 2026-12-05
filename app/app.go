@@ -201,4 +201,6 @@ func parsePaneRoute(key string) (appRoute, bool) {
 	return appRoute{Page: parts[0], Project: index, Kind: parts[2]}, true
 }
 
-func (a *App) currentRoute() appRoute { return appRoute{Page: a.page, Project: a.project, Kind: a.kind} }
+func (a *App) currentRoute() appRoute {
+	return appRoute{Page: a.page, Project: a.project, Kind: a.kind}
+}

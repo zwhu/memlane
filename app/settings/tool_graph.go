@@ -113,7 +113,9 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 	supported := a.toolGraphSupported()
 	var headerAction func()
 	if supported {
-		headerAction = func() { kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) }) }
+		headerAction = func() {
+			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
+		}
 	}
 	kitui.Group(c, tok, "工具记录与图谱", "", headerAction, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
@@ -267,7 +269,7 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 				return
 			}
 			if completed {
-				kitui.Text(c, tok, firstNonEmptyText(toolGraphStatusLabels[s.Job.Status], "已完成"), kitui.RoleHeading).FontSize(fsBody)
+				kitui.Text(c, tok, firstNonEmptyText(toolGraphStatusLabels[s.Job.Status], "已完成"), kitui.RoleHeading).FontSize(kitui.FSBody)
 				if s.Job.Sessions > 0 {
 					kitui.Text(c, tok, fmt.Sprintf("本次已处理：%d 个会话 · %d 条工具记录", s.Job.Sessions, s.Job.Steps), kitui.RoleBody)
 				}
@@ -275,8 +277,8 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 			}
 			kitui.Text(c, tok, "采集到的工具记录会自动保存在「原始记录」中。需要在图谱中查看工具、文件等关系时，可以手动建图。", kitui.RoleBody).TextColor(tok.Text2).LineHeight(1.5)
 			if s.Preview != nil {
-				ui.Column(c).FillWidth().Padding(sp3).Gap(sp1).Background(tok.Fill1).Radius(radius).Children(func() {
-					kitui.Text(c, tok, fmt.Sprintf("可建图：%d 个会话 · %d 条工具记录", s.Preview.Sessions, s.Preview.Steps), kitui.RoleBody).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1)
+				ui.Column(c).FillWidth().Padding(kitui.Sp3).Gap(kitui.Sp1).Background(tok.Fill1).Radius(kitui.Radius).Children(func() {
+					kitui.Text(c, tok, fmt.Sprintf("可建图：%d 个会话 · %d 条工具记录", s.Preview.Sessions, s.Preview.Steps), kitui.RoleBody).FontSize(kitui.FSBody).FontWeight(500).TextColor(tok.Text1)
 					kitui.Text(c, tok, "仅统计本地记忆引擎中仍可用且尚未建图的工具记录。", kitui.RoleMeta)
 				})
 				if s.Preview.Sessions == 0 {
@@ -284,7 +286,7 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 				}
 			}
 			if s.Job != nil && s.Job.Status != "completed" {
-				kitui.Text(c, tok, firstNonEmptyText(toolGraphStatusLabels[s.Job.Status], s.Job.Status), kitui.RoleHeading).FontSize(fsBody)
+				kitui.Text(c, tok, firstNonEmptyText(toolGraphStatusLabels[s.Job.Status], s.Job.Status), kitui.RoleHeading).FontSize(kitui.FSBody)
 			} else if s.Busy {
 				kitui.SkeletonRow(c, tok, 1, false, false)
 				kitui.Text(c, tok, "正在读取可建图的工具记录…", kitui.RoleMeta)

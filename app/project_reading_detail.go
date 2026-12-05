@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 	"time"
 
@@ -44,13 +45,13 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 		if s.Selected == nil {
 			switch {
 			case s.Locating:
-				v4EmptyState(c, "reader-locating", "正在定位记忆…", "")
+				kitui.EmptyState(c, &tok.Tokens, "reader-locating", "正在定位记忆…", "")
 			case !s.Loaded && s.Loading && s.Error == "":
 				ui.Column(c).Grow(1).MinHeight(0).FillWidth()
 			case a.kind != "知识":
-				v4EmptyState(c, "reader-empty", "选择一条原始记录", s.Error)
+				kitui.EmptyState(c, &tok.Tokens, "reader-empty", "选择一条原始记录", s.Error)
 			default:
-				v4EmptyState(c, "reader-empty", "选择一条记忆", s.Error)
+				kitui.EmptyState(c, &tok.Tokens, "reader-empty", "选择一条记忆", s.Error)
 			}
 			appFooter(c, "项目阅读栏").Padding(0, sp6).Children(func() {
 				if a.kind != "知识" {
@@ -99,7 +100,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 		fadeKey := fmt.Sprintf("project-detail-body-%d", a.motionRuns.docBodyFade)
 		bodyHost := ui.Column(c.Key(fadeKey)).Grow(1).MinHeight(0).FillWidth()
 		if !bodyLoading && !previewOnly {
-			a.v4ContentFade(c, bodyHost, "detail-body", a.motionRuns.docBodyFade)
+			a.poseEnter.ContentFade(c, bodyHost, "detail-body", a.motionRuns.docBodyFade)
 		}
 		bodyHost.Children(func() {
 			switch {
@@ -167,10 +168,10 @@ func (a *App) projectDeleteDialog(c *ui.Context, s *pane, i Item) {
 			description = "本地原文已清除。引擎会话的归属待核对，缓存清除尚未完成。"
 		}
 	}
-	v4Dialog(c, &open, v4DialogOptions{
+	kitui.Dialog(c, &tok.Tokens, &open, kitui.DialogOptions{
 		Key:             "project-memory-delete-" + target.Key(),
 		Title:           title,
-		Width:           v4DialogSmall,
+		Width:           kitui.DialogSmall,
 		Danger:          true,
 		CancelText:      cancel,
 		CancelDisabled:  a.projectUI.DeleteBusy,
@@ -344,7 +345,7 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 		}
 		a.contentInformation(c, anchor, *i)
 		if i.Kind == "知识" && i.Document != nil && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
-			v4DangerOutlineButton(c, "删除", true, func() {
+			kitui.DangerOutlineButton(c, &tok.Tokens, "删除", true, func() {
 				itemCopy := *i
 				a.projectUI.InfoOpen = false
 				a.projectUI.DeleteTarget = &itemCopy
@@ -353,7 +354,7 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 		}
 		if p, ok := a.current(); ok && api.SameDataset(p.Dataset, i.Dataset) && p.ID != "" &&
 			i.Session != nil && i.Session.ArchiveBacked && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
-			v4DangerOutlineButton(c, "清除原文", true, func() {
+			kitui.DangerOutlineButton(c, &tok.Tokens, "清除原文", true, func() {
 				itemCopy := *i
 				a.projectUI.InfoOpen = false
 				a.projectUI.DeleteTarget = &itemCopy
@@ -424,13 +425,13 @@ func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 	if i.Source != "" || i.SourceDocument != "" {
 		ui.Row(c).FillWidth().Margin(sp4, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp4, 0, 0, 0).Gap(sp3).AlignItems(ui.Center).Children(func() {
 			if i.Source != "" && i.SourceDocument == "" {
-				if icon := recentAgentIcon(*i); icon != homeDocument {
+				if icon := recentAgentIcon(*i); icon != kitui.IconDoc {
 					agentLogo(c, icon, 16).Shrink(0)
 				} else {
-					ui.Icon(c, v4IconDoc).FontSize(16).TextColor(tok.Text3).Shrink(0)
+					ui.Icon(c, kitui.IconDoc).FontSize(16).TextColor(tok.Text3).Shrink(0)
 				}
 			} else {
-				ui.Icon(c, v4IconDoc).FontSize(16).TextColor(tok.Text3).Shrink(0)
+				ui.Icon(c, kitui.IconDoc).FontSize(16).TextColor(tok.Text3).Shrink(0)
 			}
 			ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 				ui.Text(c, "出处 · "+readingSourceLabel(*i)).Font(fontUI).FontSize(fsFootnote).FontWeight(550).TextColor(tok.Text1).MaxLines(2)
@@ -448,7 +449,7 @@ func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 			if loadingSource {
 				label = "正在读取…"
 			}
-			v4OutlineButton(c, label, nil, func() { a.projectUI.InfoOpen = false; a.source(s) }).Disabled(loadingSource)
+			kitui.OutlineButton(c, &tok.Tokens, label, nil, func() { a.projectUI.InfoOpen = false; a.source(s) }).Disabled(loadingSource)
 		})
 	} else if i.Kind == "知识" {
 		homeText(c, "官方未提供可定位的会话出处", homeMeta).Margin(sp3, 0, 0, 0)

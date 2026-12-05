@@ -555,7 +555,7 @@ func (a *Controller) generationCandidateStatus(c *ui.Context) {
 	needsValidation := bridge && setup && !s.Generation.validated(s.Saved)
 	busy := a.environment.Busy || s.Busy
 	if !current && (!setup || !nextSelected || needsValidation) {
-		ui.Row(c).FillWidth().MinHeight(44).Padding(sp2, sp4).AlignItems(ui.Center).Justify(ui.End).Children(func() {
+		ui.Row(c).FillWidth().MinHeight(44).Padding(kitui.Sp2, kitui.Sp4).AlignItems(ui.Center).Justify(ui.End).Children(func() {
 			available := !bridge || s.availableProcessingBridge(s.BridgeKind)
 			switch {
 			case bridge && !saved:
@@ -573,7 +573,7 @@ func (a *Controller) generationCandidateStatus(c *ui.Context) {
 	showValidation := bridge && setup && s.ValidationOperation != ""
 	showMsg := s.Busy && s.Message != "" && s.MessageScope != "connections"
 	if bridge && (showValidation || s.Error != "" || showMsg) {
-		ui.Column(c).FillWidth().Padding(sp2, sp4).Gap(sp2).Children(func() {
+		ui.Column(c).FillWidth().Padding(kitui.Sp2, kitui.Sp4).Gap(kitui.Sp2).Children(func() {
 			if showValidation {
 				a.generationValidationStatusFor(c, true)
 			}
@@ -609,8 +609,8 @@ func (a *Controller) generationProfileCards(c *ui.Context, editable ...bool) {
 		}
 		for _, group := range groups {
 			if edit && group.Key != "agent" {
-				ui.Row(c).FillWidth().Padding(sp2, sp4, sp1, sp4).Children(func() {
-					ui.Text(c, group.Title).Font(kitui.FontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine()
+				ui.Row(c).FillWidth().Padding(kitui.Sp2, kitui.Sp4, kitui.Sp1, kitui.Sp4).Children(func() {
+					ui.Text(c, group.Title).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(500).TextColor(tok.Text3).SingleLine()
 				})
 			}
 			for _, item := range group.Items {
@@ -646,7 +646,7 @@ func (a *Controller) generationProfileCards(c *ui.Context, editable ...bool) {
 			}
 		}
 		if switchChoice != nil {
-			ui.Row(c).FillWidth().MinHeight(44).Padding(sp2, sp4).AlignItems(ui.Center).Justify(ui.End).Children(func() {
+			ui.Row(c).FillWidth().MinHeight(44).Padding(kitui.Sp2, kitui.Sp4).AlignItems(ui.Center).Justify(ui.End).Children(func() {
 				kitui.SmallPrimaryButton(c, tok, "切换", switchChoice).Disabled(switchDisabled)
 			})
 		}
@@ -686,7 +686,7 @@ func (a *Controller) generationAgentRow(c *ui.Context, item generationProfileIte
 	if inline {
 		label := detail
 		detail, detailExtra = "", func() {
-			ui.Text(c, label).FillWidth().MinWidth(0).Font(kitui.FontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text2).LineHeight(1.45)
+			ui.Text(c, label).FillWidth().MinWidth(0).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(400).TextColor(tok.Text2).LineHeight(1.45)
 		}
 	}
 	agentRow := kitui.Row(c, tok, kitui.RowOptions{
@@ -797,7 +797,7 @@ func (a *Controller) agentModelPickerFields(c *ui.Context, locked bool) {
 		return
 	}
 	if p.Error != "" {
-		ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
 			kitui.Text(c, tok, p.Error, kitui.RoleMeta).TextColor(tok.Danger)
 			kitui.SmallButton(c, tok, "重新读取", kitui.IconRefresh, a.loadAgentModels).Disabled(locked)
 		})
@@ -824,8 +824,8 @@ func (a *Controller) agentModelPickerFields(c *ui.Context, locked bool) {
 	}
 	value := ternary(found, strconv.Itoa(modelIndex), "")
 	effortLabels := map[string]string{"off": "关闭", "none": "无", "minimal": "极低", "low": "低", "medium": "中", "high": "高", "xhigh": "极高", "max": "最高"}
-	ui.Row(c).FillWidth().Gap(sp3).Children(func() {
-		ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
+	ui.Row(c).FillWidth().Gap(kitui.Sp3).Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).Gap(kitui.Sp1).Children(func() {
 			kitui.Text(c, tok, "提炼模型", kitui.RoleMeta).TextColor(tok.Text2)
 			kitui.Select(c, tok, "agent-model-select", "提炼模型", value, models, locked, false, func(next string) {
 				if idx, err := strconv.Atoi(next); err == nil && idx >= 0 && idx < len(p.Models) {
@@ -840,7 +840,7 @@ func (a *Controller) agentModelPickerFields(c *ui.Context, locked bool) {
 				zh := effortLabels[e]
 				efforts = append(efforts, kitui.SelectOption{Value: e, Label: ternary(zh != "", zh+"（"+e+"）", e)})
 			}
-			ui.Column(c).Width(192).Gap(sp1).Children(func() {
+			ui.Column(c).Width(192).Gap(kitui.Sp1).Children(func() {
 				kitui.Text(c, tok, "思考强度", kitui.RoleMeta).TextColor(tok.Text2)
 				kitui.Select(c, tok, "agent-effort-select", "思考强度", p.Draft.ReasoningEffort, efforts, locked, false, func(next string) { p.Draft.ReasoningEffort = next }).FillWidth()
 			})
@@ -853,7 +853,7 @@ func (a *Controller) agentRowChoiceStatus(c *ui.Context) {
 	if !s.Busy && !generationValidationActive(s.Validation) && s.Error == "" {
 		return
 	}
-	ui.Column(c).FillWidth().Padding(sp2, sp4).Gap(sp2).Children(func() {
+	ui.Column(c).FillWidth().Padding(kitui.Sp2, kitui.Sp4).Gap(kitui.Sp2).Children(func() {
 		if s.Busy {
 			kitui.Text(c, tok, "正在保存候选配置…", kitui.RoleMeta).TextColor(tok.Text2)
 		}
@@ -871,8 +871,8 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 		return
 	}
 	locked := busy
-	ui.Column(c.Key("agent-model-picker-"+p.ID)).FillWidth().Padding(sp3, sp4, sp3, sp4).Gap(sp3).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+	ui.Column(c.Key("agent-model-picker-"+p.ID)).FillWidth().Padding(kitui.Sp3, kitui.Sp4, kitui.Sp3, kitui.Sp4).Gap(kitui.Sp3).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 			kitui.Text(c, tok, "模型设置", kitui.RoleBody).FontWeight(500)
 			ui.Spacer(c)
 			mode := ternary(p.Draft.AgentModelMode == "custom", 1, 0)
@@ -903,7 +903,7 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 		if s.Error != "" {
 			kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger)
 		}
-		ui.Row(c).FillWidth().Justify(ui.End).Gap(sp2).Children(func() {
+		ui.Row(c).FillWidth().Justify(ui.End).Gap(kitui.Sp2).Children(func() {
 			kitui.SmallButton(c, tok, "取消", nil, a.closeAgentModelPicker).Disabled(busy)
 			bt := *tok
 			if tok.Dark {
@@ -960,7 +960,7 @@ func (a *Controller) generationEditorContent(c *ui.Context) {
 					}
 				}
 			})
-			ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
 				_, defaultAvailable := s.Generation.AgentBridges[s.BridgeKind]
 				kitui.PrimaryButton(c, tok, ternary(a.initialSetup, "保存草稿", "保存配置"), a.saveGeneration).
 					Disabled(locked || (s.DraftMode == "agent_bridge" && !defaultAvailable))
@@ -996,7 +996,7 @@ func (a *Controller) generationValidationStatusFor(c *ui.Context, retry bool) {
 		if notice := generationValidationSlowNotice(elapsed, s.Validation); notice != "" {
 			kitui.Text(c, tok, notice, kitui.RoleMeta).LineHeight(1.5)
 		}
-		ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
 			kitui.DangerOutlineButton(c, tok, "停止验证", true, a.cancelGenerationValidation).Disabled(s.Busy)
 		})
 	case s.Validation.Status == "passed":
@@ -1013,7 +1013,7 @@ func (a *Controller) generationValidationStatusFor(c *ui.Context, retry bool) {
 			}
 		}
 		if retry {
-			ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
 				kitui.SmallButton(c, tok, "重新验证", kitui.IconRefresh, a.retryGenerationValidation).Disabled(!s.canRetryGenerationValidation())
 			})
 		}
@@ -1080,7 +1080,7 @@ func (a *Controller) generationDeleteModal(c *ui.Context) {
 		ConfirmDisabled: s.Busy || s.generationDeleteBlock(ref.ID) != "",
 		OnCancel:        func() { s.DeleteProfile, s.DeleteOpen = nil, false }, OnConfirm: a.deleteGeneration,
 		Body: func() {
-			kitui.Text(c, tok, generationLabel(s.Generation, &ref), kitui.RoleBody).FontSize(fsBody).TextColor(tok.Text1).MaxLines(3)
+			kitui.Text(c, tok, generationLabel(s.Generation, &ref), kitui.RoleBody).FontSize(kitui.FSBody).TextColor(tok.Text1).MaxLines(3)
 			kitui.Text(c, tok, "已保存在本地记忆库中的历史记忆与原始记录不受影响。", kitui.RoleMeta).LineHeight(1.5)
 			if s.DeleteError != "" {
 				kitui.Text(c, tok, s.DeleteError, kitui.RoleMeta).TextColor(tok.Danger).MaxLines(3)
@@ -1118,8 +1118,8 @@ func (a *Controller) emptyProcessingCLIGuide(c *ui.Context) {
 		suffix := ternary(a.initialSetup, "；也可以改用模型 API / Ollama，或先进入 Memlane 稍后配置。", "，也可以改用模型 API / Ollama。")
 		desc = fmt.Sprintf("已检测到 %s，但尚未读到默认模型配置。请先在终端完成登录并选择默认模型后点击「已登录，重新检测」%s", strings.Join(names, "、"), suffix)
 	}
-	ui.Column(c.Key("empty-processing-cli-guide")).FillWidth().Padding(sp3, sp4).Children(func() {
-		ui.Column(c).FillWidth().Padding(sp3).Gap(sp2).Background(tok.Bg).Border(1, tok.Border).Radius(radius).Children(func() {
+	ui.Column(c.Key("empty-processing-cli-guide")).FillWidth().Padding(kitui.Sp3, kitui.Sp4).Children(func() {
+		ui.Column(c).FillWidth().Padding(kitui.Sp3).Gap(kitui.Sp2).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).Children(func() {
 			kitui.Text(c, tok, heading, kitui.RoleHeading)
 			kitui.Text(c, tok, desc, kitui.RoleMeta).LineHeight(1.5)
 			if len(unconfigured) == 0 {
@@ -1133,7 +1133,7 @@ func (a *Controller) emptyProcessingCLIGuide(c *ui.Context) {
 				}
 				kitui.Row(c, tok, opts)
 			}
-			ui.Row(c).FillWidth().Gap(sp2).Children(func() {
+			ui.Row(c).FillWidth().Gap(kitui.Sp2).Children(func() {
 				kitui.SmallButton(c, tok, recheck, kitui.IconRefresh, a.RefreshIntegrations).Disabled(s.Busy || s.Loading)
 				if len(unconfigured) == 0 {
 					host := a.preferredExistingHostName()
@@ -1159,7 +1159,7 @@ func (a *Controller) recommendedProcessingCLIRows(c *ui.Context, message *string
 			Key: "recommended-cli-" + cl.Kind, Title: cl.DisplayName, Desc: cl.LoginHint,
 			DescExtra: func() {
 				if cl.InstallCommand != "" {
-					ui.Text(c, cl.InstallCommand).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text2).LineHeight(1.45)
+					ui.Text(c, cl.InstallCommand).Font(kitui.FontMono).FontSize(kitui.FSCaption).TextColor(tok.Text2).LineHeight(1.45)
 				}
 			},
 			Control: func() {

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"time"
 
 	"github.com/zwhu/memlane/app/reading"
@@ -15,7 +16,7 @@ type userProfilesDirectory = reading.ProfileDirectory
 
 type userProfilesState = reading.ProfilesState
 
-var userProfileIcon = homeSVG(`<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>`)
+var userProfileIcon = kitui.HomeSVG(`<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>`)
 
 func (a *App) selectedUserProfile() (userProfile, bool) {
 	return a.userProfiles.SelectedProfile()

@@ -33,7 +33,7 @@ func (a *App) initOverview() {
 	adapter := appShellAdapter{app: a}
 	a.overview = appoverview.NewOf(appoverview.DepsOf[Item]{
 		Dispatcher: adapter, Router: adapter, Fence: adapter, Theme: adapter,
-		FetchActivity: a.overviewActivityFetcher,
+		FetchActivity:      a.overviewActivityFetcher,
 		FetchSearchHistory: func() func(context.Context) ([]overviewEvent, error) { return a.Client.overviewSearchHistory },
 		Projects:           a.overviewProjectRefs,
 		CanDispatch:        func() bool { return a.Update != nil },
@@ -53,7 +53,7 @@ func (a *App) initOverview() {
 		Reload:   func() { a.loadOverview(true) },
 		Describe: describeOverviewItem, ItemDate: overviewItemDate, WithdrawItem: clearUnavailableItem,
 		OpenItem: a.openOverviewItem, OpenRecalled: a.openRecalledCards,
-		SourceName: a.overviewSourceName,
+		SourceName:      a.overviewSourceName,
 		RenderAgentIcon: func(c *ui.Context, item Item) { agentLogo(c, recentAgentIcon(item), 20) },
 		RenderItemBadges: func(c *ui.Context, item Item) {
 			v4RecallChip(c, item)

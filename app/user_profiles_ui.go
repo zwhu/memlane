@@ -100,7 +100,7 @@ func (a *App) userProfileSourceColumn(c *ui.Context) {
 	s := &a.userProfiles
 	ui.Column(c.Key("profile-source-col")).Fill().Background(tok.Bg).Children(func() {
 		listPaneHeader(c, "用户画像来源头部", "来源", func() {
-			refreshAction(c, "刷新画像列表", func() { s.BodyKey = ""; a.refreshUserProfiles() }).Disabled(s.Loading)
+			kitui.RefreshAction(c, &tok.Tokens, "刷新画像列表", func() { s.BodyKey = ""; a.refreshUserProfiles() }).Disabled(s.Loading)
 		})
 
 		// Source list with paint-only spring selection indicator
@@ -110,7 +110,7 @@ func (a *App) userProfileSourceColumn(c *ui.Context) {
 		hasList := false
 		ui.Scroll(c.Key("profile-sources")).Grow(1).MinHeight(0).Padding(sp2).Children(func() {
 			if !s.Loaded {
-				v4SkeletonGroup(c, 4, 2, true, false)
+				kitui.SkeletonGroup(c, &tok.Tokens, 4, 2, true, false)
 				return
 			}
 			hasList = true
@@ -151,9 +151,9 @@ func (a *App) userProfileSourceColumn(c *ui.Context) {
 						btn.Background(ui.Transparent)
 						activeBtn = btn
 					} else {
-						btn.Background(homeHoverColor(btn, "profile-src-bg", ui.Transparent, tok.Hover))
+						btn.Background(kitui.HoverColor(btn, "profile-src-bg", ui.Transparent, tok.Hover))
 					}
-					v4ButtonPress(btn, 0.99)
+					kitui.ButtonPress(btn, 0.99)
 					nameCol := tok.Text1
 					if on {
 						nameCol = tok.Accent
@@ -169,7 +169,7 @@ func (a *App) userProfileSourceColumn(c *ui.Context) {
 								ui.Text(c, p.Name).Font(fontUI).FontSize(fsBody).FontWeight(500).
 									TextColor(nameCol).SingleLine().Grow(1).MinWidth(0)
 								if dotState != "" {
-									v4StatusDot(c, dotState).Tooltip(p.Label())
+									kitui.StatusDot(c, &tok.Tokens, dotState).Tooltip(p.Label())
 								}
 							})
 							ui.Text(c, metaText).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").
@@ -252,10 +252,10 @@ func (a *App) userProfileReaderHeader(c *ui.Context, p userProfile, s *userProfi
 			label = fmt.Sprintf("等待 Agent 返回 · %d 秒，%d 秒未收到新输出", p.Progress.Elapsed, p.Progress.Idle)
 		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-			v4StageBlocks(c)
+			kitui.StageBlocks(c, &tok.Tokens)
 			homeText(c, label, homeBody)
 		})
-		v4SkeletonGroup(c, 4, 2, false, false)
+		kitui.SkeletonGroup(c, &tok.Tokens, 4, 2, false, false)
 	}
 
 	// Error / warning banner
@@ -275,7 +275,7 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 	ui.Column(c.Key("profile-reader-pane")).Grow(1).MinWidth(0).MinHeight(0).FillHeight().Background(tok.Bg).Children(func() {
 		p, ok := a.selectedUserProfile()
 		if !ok {
-			v4EmptyState(c, "profile-empty-select", "选择一个 AI，查看它对你的了解", s.Message)
+			kitui.EmptyState(c, &tok.Tokens, "profile-empty-select", "选择一个 AI，查看它对你的了解", s.Message)
 			appFooter(c, "用户画像操作栏").Padding(0, sp6).Children(func() {
 				homeText(c, "独立来源 · 仅作个人参考", homeMeta)
 			})
@@ -301,7 +301,7 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 			TrackScroll(&s.Scroll).Padding(sp6, sp10, sp8, sp10).Children(func() {
 			docKey := fmt.Sprintf("profile-doc-%d-%s", s.DocumentEnter, p.ID)
 			doc := ui.Column(c.Key(docKey)).FillWidth().MaxWidth(readerMaxW).Gap(sp4)
-			a.poseEnter.apply(c, doc, "profile-doc", s.DocumentEnter, ui.Pose{Y: 6, Scale: 1, Fade: 1}, ui.Pose{Scale: 1}, 0, v4Smooth)
+			a.poseEnter.apply(c, doc, "profile-doc", s.DocumentEnter, ui.Pose{Y: 6, Scale: 1, Fade: 1}, ui.Pose{Scale: 1}, 0, kitui.Smooth)
 			doc.Children(func() {
 				a.userProfileReaderHeader(c, p, s)
 
@@ -310,7 +310,7 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 				case s.Body != "":
 					markdown.View(c.Key("user-profile-markdown-"+s.BodyKey), normalized, a.v4MarkdownOptions(fsReading))
 				case s.Reading:
-					v4SkeletonGroup(c, 3, 2, false, false)
+					kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false)
 				case !p.Working():
 					emptyMsg := fmt.Sprintf("尚未从 %s 导入画像，可点击底部「尝试导入」或「手动导入」", p.Name)
 					if !p.CanGenerate {
@@ -322,7 +322,7 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 					case "unknown":
 						emptyMsg = "上次导入结果待核对，请等待确认或使用底部核对操作"
 					}
-					v4EmptyState(c, "profile-empty-body-"+p.ID, emptyMsg, "")
+					kitui.EmptyState(c, &tok.Tokens, "profile-empty-body-"+p.ID, emptyMsg, "")
 				}
 			})
 		})
@@ -374,18 +374,18 @@ func (a *App) userProfileFooterBar(c *ui.Context, p userProfile) {
 			}
 			disabled := s.Busy || p.Status == "saving" || (!p.CanGenerate && !p.SaveUnknown) || (p.Status == "unknown" && !p.SaveUnknown)
 			if p.Working() {
-				v4DangerOutlineButton(c, automatic, false, onAuto).Label(automaticLabel).Tooltip("使用 Agent 默认模型").Disabled(disabled)
+				kitui.DangerOutlineButton(c, &tok.Tokens, automatic, false, onAuto).Label(automaticLabel).Tooltip("使用 Agent 默认模型").Disabled(disabled)
 			} else {
-				v4OutlineButton(c, automatic, v4IconRefresh, onAuto).Label(automaticLabel).Tooltip("使用 Agent 默认模型").Disabled(disabled)
+				kitui.OutlineButton(c, &tok.Tokens, automatic, kitui.IconRefresh, onAuto).Label(automaticLabel).Tooltip("使用 Agent 默认模型").Disabled(disabled)
 			}
 		}
-		v4OutlineButton(c, "手动导入", v4IconUpload, func() { a.beginProfileImport(p) }).
+		kitui.OutlineButton(c, &tok.Tokens, "手动导入", v4IconUpload, func() { a.beginProfileImport(p) }).
 			Label("导入此来源画像").Disabled(s.Busy || p.Working() || p.SaveUnknown)
 		if s.Gateway && p.Document != nil {
-			v4DangerOutlineButton(c, "删除画像", false, func() { s.DeleteOpen = true }).Disabled(s.Busy || p.Working())
+			kitui.DangerOutlineButton(c, &tok.Tokens, "删除画像", false, func() { s.DeleteOpen = true }).Disabled(s.Busy || p.Working())
 		}
 
-		v4OutlineButton(c, "复制正文", v4IconCopy, func() {
+		kitui.OutlineButton(c, &tok.Tokens, "复制正文", kitui.IconCopy, func() {
 			if body, ok := reading.ProfileCopy(s.Body); ok {
 				c.WriteClipboard(body)
 			}
@@ -394,7 +394,7 @@ func (a *App) userProfileFooterBar(c *ui.Context, p userProfile) {
 		}).Disabled(s.Body == "")
 	})
 	if s.DeleteOpen {
-		v4Dialog(c, &s.DeleteOpen, v4DialogOptions{
+		kitui.Dialog(c, &tok.Tokens, &s.DeleteOpen, kitui.DialogOptions{
 			Key: "profile-delete-" + p.ID, Title: "删除此来源的画像？", Danger: true,
 			CancelText: "保留画像", ConfirmText: "删除画像", ConfirmDisabled: s.Busy || p.Working(),
 			OnConfirm: func() { s.DeleteOpen = false; a.userProfileAction(p, "delete", "") },
@@ -414,10 +414,10 @@ func (a *App) userProfileImportDialog(c *ui.Context) {
 			source = p
 		}
 	}
-	v4Dialog(c, &s.Open, v4DialogOptions{
+	kitui.Dialog(c, &tok.Tokens, &s.Open, kitui.DialogOptions{
 		Key:             "user-profile-import-" + s.DraftSource,
 		Title:           "手动导入 " + source.Name + " 用户画像",
-		Width:           v4DialogLarge,
+		Width:           kitui.DialogLarge,
 		ScrollBody:      true,
 		Hint:            "支持直接粘贴任意 Markdown 正文，保留原文不做改写",
 		CancelText:      "取消",
@@ -430,7 +430,7 @@ func (a *App) userProfileImportDialog(c *ui.Context) {
 		Body: func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 				homeText(c, "先将提示词发给 "+source.Name+"，再把返回的 Markdown 粘贴到下方：", homeBody).Grow(1).MinWidth(0)
-				v4SmallButton(c, "复制提示词", v4IconCopy, func() { c.WriteClipboard(s.Directory.Prompt) }).Disabled(s.Directory.Prompt == "")
+				kitui.SmallButton(c, &tok.Tokens, "复制提示词", kitui.IconCopy, func() { c.WriteClipboard(s.Directory.Prompt) }).Disabled(s.Directory.Prompt == "")
 			})
 			ui.TextArea(c.Key("profile-import-body-"+s.DraftSource), &s.Draft).
 				Label("用户画像文档").Placeholder("粘贴 " + source.Name + " 返回的用户画像正文…").

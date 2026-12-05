@@ -1,6 +1,7 @@
 package app
 
 import (
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -88,7 +89,7 @@ func (a *App) externalStoreStoppedBanner(c *ui.Context) {
 		Padding(sp3, sp4, sp3, sp6).Gap(sp2).
 		Background(surface.bg).BorderWidth(0, 0, 1, 0).BorderColor(surface.border).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-			v4StatusDot(c, "warn")
+			kitui.StatusDot(c, &tok.Tokens, "warn")
 			ui.Text(c, "外部托管记忆库服务尚未运行").Font(fontUI).FontSize(fsBody).FontWeight(600).TextColor(tok.Text1)
 		})
 		ui.Text(c, "当前配置指向已有外部或开发态记忆库，缺少 first_install 托管标记。为保护现有库归属与数据安全，打包版应用不会自动启动或接管该后台服务。").
@@ -102,12 +103,12 @@ func (a *App) externalStoreStoppedBanner(c *ui.Context) {
 			}
 		})
 		ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
-			v4SmallPrimaryButton(c, "重新检查连接", a.recheckExternalStoreConnection).Disabled(a.monitor.Polling)
-			v4SmallButton(c, "复制启动命令", v4IconCopy, func() {
+			kitui.SmallPrimaryButton(c, &tok.Tokens, "重新检查连接", a.recheckExternalStoreConnection).Disabled(a.monitor.Polling)
+			kitui.SmallButton(c, &tok.Tokens, "复制启动命令", kitui.IconCopy, func() {
 				c.WriteClipboard(start)
 				a.externalStoreNotice = "已复制启动命令"
 			})
-			v4SmallButton(c, "复制恢复命令", v4IconCopy, func() {
+			kitui.SmallButton(c, &tok.Tokens, "复制恢复命令", kitui.IconCopy, func() {
 				c.WriteClipboard(recover)
 				a.externalStoreNotice = "已复制恢复命令"
 			})
@@ -124,7 +125,7 @@ func renderDualStateBanner(c *ui.Context, key, dotState, headline, subline strin
 		Padding(sp3, sp4, sp3, sp6).Gap(sp4).AlignItems(ui.Center).
 		Background(surface.bg).BorderWidth(0, 0, 1, 0).BorderColor(surface.border).Children(func() {
 		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Gap(sp2).Children(func() {
-			ui.Box(c).Padding(6, 0, 0, 0).Shrink(0).Children(func() { v4StatusDot(c, dotState) })
+			ui.Box(c).Padding(6, 0, 0, 0).Shrink(0).Children(func() { kitui.StatusDot(c, &tok.Tokens, dotState) })
 			ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
 				ui.Text(c, headline).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1).LineHeight(1.4)
 				if subline != "" {
@@ -151,7 +152,7 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 		}
 		renderDualStateBanner(c, "service-engine-starting", "run",
 			"记忆引擎正在启动，已可正常浏览历史记忆并继续采集对话。", subline, func() {
-				v4SmallButton(c, "查看服务详情", nil, a.openServiceSettings)
+				kitui.SmallButton(c, &tok.Tokens, "查看服务详情", nil, a.openServiceSettings)
 			})
 		return
 	}
@@ -173,7 +174,7 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 		subline = "原因：" + summary.Reason
 	}
 	renderDualStateBanner(c, key, dotState, headline, subline, func() {
-		v4SmallButton(c, "查看服务与日志", nil, a.openServiceSettings)
-		v4SmallButton(c, "重新检查", v4IconRefresh, a.health).Disabled(a.monitor.Polling)
+		kitui.SmallButton(c, &tok.Tokens, "查看服务与日志", nil, a.openServiceSettings)
+		kitui.SmallButton(c, &tok.Tokens, "重新检查", kitui.IconRefresh, a.health).Disabled(a.monitor.Polling)
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/zwhu/memlane/app/api"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -190,7 +191,7 @@ func TestV4DangerDialogConsumesEnterWithoutLeakingToBackground(t *testing.T) {
 		ui.Column(c).Fill().Children(func() {
 			ui.Button(c, "背景按钮").OnClick(func() { bgClicks++ })
 		})
-		v4Dialog(c, &open, v4DialogOptions{
+		kitui.Dialog(c, &tok.Tokens, &open, kitui.DialogOptions{
 			Key:         "danger-enter-test",
 			Title:       "危险确认",
 			Danger:      true,

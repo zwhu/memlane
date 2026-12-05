@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -192,7 +193,7 @@ func renderReadingListSkeleton(c *ui.Context, label string) {
 func renderDetailSkeleton(c *ui.Context) {
 	ui.Column(c).Grow(1).FillWidth().Padding(sp3, sp10, sp8, sp10).Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Children(func() {
-			v4SkeletonGroup(c, 3, 2, false, false)
+			kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false)
 		})
 	})
 }
@@ -229,7 +230,7 @@ func (a *App) renderDetailCopyFooter(c *ui.Context, label, leftText string, canC
 			homeText(c, a.projectUI.Copied+"已复制", homeMeta)
 		}
 		if canCopy || !hideWhenDisabled {
-			btn := v4OutlineButton(c, "复制正文", v4IconCopy, onCopy)
+			btn := kitui.OutlineButton(c, &tok.Tokens, "复制正文", kitui.IconCopy, onCopy)
 			if !hideWhenDisabled {
 				btn.Disabled(!canCopy)
 			}
@@ -267,7 +268,7 @@ func (a *App) renderReadingList(c *ui.Context, s *pane, spec readingListSpec) {
 		return
 	}
 	if s.Loaded && s.Error == "" && len(s.Items) == 0 {
-		v4EmptyState(c, spec.EmptyKey, spec.EmptyTitle, spec.EmptyHint)
+		kitui.EmptyState(c, &tok.Tokens, spec.EmptyKey, spec.EmptyTitle, spec.EmptyHint)
 		return
 	}
 	if spec.SelectedIndex != nil {
@@ -305,7 +306,7 @@ func (a *App) renderReadingList(c *ui.Context, s *pane, spec readingListSpec) {
 	}
 	themed := ui.Themed(themeCtx, listTheme).Grow(1).MinHeight(0).FillWidth().Background(ui.Transparent)
 	if spec.UseColdStart {
-		a.v4ColdStartPageEnter(c, themed, "knowledge-list-content", spec.EnterRun)
+		a.poseEnter.ColdStartPageEnter(c, themed, "knowledge-list-content", spec.EnterRun)
 	}
 	themed.Children(func() {
 		ui.List(c.Key(spec.ListKey), &s.WidgetList, len(s.Items), spec.RenderRow).

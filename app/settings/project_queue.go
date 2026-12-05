@@ -44,13 +44,13 @@ type ProjectQueueState struct {
 	Next                                       time.Time
 	Documents                                  []Item
 	DocumentError                              string
-	Offset                                  int
-	AutoCapture                             *bool
-	AutoCaptureVersion                      int64
-	AutoCaptureBusy                         bool
-	AutoCaptureError                        string
-	AutoCaptureUpdatedAt, AutoCaptureReason string
-	AutoCaptureActor                        string
+	Offset                                     int
+	AutoCapture                                *bool
+	AutoCaptureVersion                         int64
+	AutoCaptureBusy                            bool
+	AutoCaptureError                           string
+	AutoCaptureUpdatedAt, AutoCaptureReason    string
+	AutoCaptureActor                           string
 }
 
 func (q *ProjectQueueState) hasExtractionReminder() bool {
@@ -726,8 +726,8 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 					},
 				})
 				if q.ShowFailureTech && tech != "" {
-					ui.Column(c.Key("proj-inbox-tech-"+p.ID)).FillWidth().Padding(0, sp4, sp3, sp4+20).Children(func() {
-						ui.Column(c).FillWidth().Padding(sp2, sp3).Gap(sp1).Background(tok.Bg).Border(1, tok.Border).Radius(radius).Children(func() {
+					ui.Column(c.Key("proj-inbox-tech-"+p.ID)).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+20).Children(func() {
+						ui.Column(c).FillWidth().Padding(kitui.Sp2, kitui.Sp3).Gap(kitui.Sp1).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).Children(func() {
 							for _, line := range strings.Split(tech, "\n") {
 								if line != "" {
 									kitui.Text(c, tok, line, kitui.RoleBody)

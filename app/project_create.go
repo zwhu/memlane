@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,11 +16,11 @@ import (
 )
 
 type projectCreateState struct {
-	Open, Focus, Loading, Saving, Loaded              bool
-	Name, Folder, TargetProject, Message, LoadError   string
-	Workspaces                                        []DiscoveredWorkspace
-	AgentAccess                                       map[string]string
-	Request, SuggestionRequest                        uint64
+	Open, Focus, Loading, Saving, Loaded            bool
+	Name, Folder, TargetProject, Message, LoadError string
+	Workspaces                                      []DiscoveredWorkspace
+	AgentAccess                                     map[string]string
+	Request, SuggestionRequest                      uint64
 }
 
 var (
@@ -308,7 +309,7 @@ func discoveredWorkspaceLeading(c *ui.Context, ws DiscoveredWorkspace) {
 		agentLogo(c, agentBrandIcon(kind), 18).Shrink(0)
 		return
 	}
-	ui.Icon(c, v4IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
+	ui.Icon(c, kitui.IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
 }
 
 func v4GroupBox(c *ui.Context, rows func()) {
@@ -324,12 +325,12 @@ func (a *App) discoveredWorkspaceSection(c *ui.Context, title string, workspaces
 		ui.Text(c, title).Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3)
 		v4GroupBox(c, func() {
 			for _, ws := range workspaces {
-				v4Row(c, v4RowOptions{
+				kitui.Row(c, &tok.Tokens, kitui.RowOptions{
 					Key: "discovered-ws-" + ws.Path, Title: ws.Name, Desc: discoveredWorkspaceSummary(ws),
 					HideChevron: true, Disabled: s.Saving,
 					Leading: func() { discoveredWorkspaceLeading(c, ws) },
 					Control: func() {
-						v4SmallButton(c, "加入项目", v4IconPlus, func() { a.quickAddDiscoveredWorkspace(ws) }).
+						kitui.SmallButton(c, &tok.Tokens, "加入项目", kitui.IconPlus, func() { a.quickAddDiscoveredWorkspace(ws) }).
 							Label("一键加入项目：" + ws.Name).Disabled(s.Saving || !a.access.Loaded || a.access.Busy)
 					},
 				})
@@ -358,7 +359,7 @@ func (a *App) projectCreateAgentSection(c *ui.Context) {
 		v4GroupBox(c, func() {
 			for _, agent := range a.access.Directory.Agents {
 				displayName, enabled := projectCreateAgentDisplayName(agent), s.AgentAccess[agent.ID] != "none"
-				v4Row(c, v4RowOptions{
+				kitui.Row(c, &tok.Tokens, kitui.RowOptions{
 					Key: "create-project-agent-" + agent.ID, Title: displayName, HideChevron: true, Disabled: disabled,
 					Leading: func() { agentLogo(c, agentBrandIconFor(agent.Kind, agent.Name), 18).Shrink(0) },
 					Control: func() {
@@ -367,8 +368,8 @@ func (a *App) projectCreateAgentSection(c *ui.Context) {
 							if enabled {
 								badge = "读写"
 							}
-							v4Badge(c, badge, "")
-							v4Switch(c, "create-project-agent-switch-"+agent.ID, &enabled, "", func() {
+							kitui.Badge(c, &tok.Tokens, badge, "")
+							kitui.Switch(c, &tok.Tokens, "create-project-agent-switch-"+agent.ID, &enabled, "", func() {
 								level := "none"
 								if enabled {
 									level = "maintain"
@@ -402,8 +403,8 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 		confirmText = "保存中…"
 	}
 	confirmDisabled := s.Saving || strings.TrimSpace(s.Name) == "" || (s.TargetProject == "" && s.Folder == "") || !a.access.Loaded
-	v4Dialog(c, &s.Open, v4DialogOptions{
-		Key: "project-editor-modal", Title: title, Label: "项目编辑弹框", Width: v4DialogLarge, ScrollBody: true,
+	kitui.Dialog(c, &tok.Tokens, &s.Open, kitui.DialogOptions{
+		Key: "project-editor-modal", Title: title, Label: "项目编辑弹框", Width: kitui.DialogLarge, ScrollBody: true,
 		CancelText: "取消", ConfirmText: confirmText, ConfirmDisabled: confirmDisabled, OnConfirm: a.submitProjectCreation,
 		Body: func() {
 			ui.Column(c).FillWidth().Gap(sp4).Children(func() {
@@ -420,15 +421,15 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 						zone := ui.Column(c).FillWidth().MinHeight(104).Padding(sp4).Gap(sp3).Border(1, tok.Border).Radius(radius).Background(tok.Fill1).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 							if s.Folder == "" {
 								ui.Text(c, "选择或拖入这台电脑上的项目文件夹").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3)
-								v4SmallButton(c, "添加文件夹", v4IconPlus, a.selectProjectFolder).Disabled(s.Saving || a.ChooseProjectFolder == nil)
+								kitui.SmallButton(c, &tok.Tokens, "添加文件夹", kitui.IconPlus, a.selectProjectFolder).Disabled(s.Saving || a.ChooseProjectFolder == nil)
 							} else {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp3).Children(func() {
-									ui.Icon(c, v4IconFolder).FontSize(20).TextColor(tok.Text2).Shrink(0)
+									ui.Icon(c, kitui.IconFolder).FontSize(20).TextColor(tok.Text2).Shrink(0)
 									ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 										ui.Text(c, filepath.Base(s.Folder)).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1)
 										ui.Text(c, s.Folder).Font(fontMono).FontSize(fsCaption).TextColor(tok.Text3).SingleLine().Tooltip(s.Folder)
 									})
-									v4GhostButton(c, "", v4IconClose, func() { s.Folder = "" }).Label("移除源文件夹").Disabled(s.Saving)
+									kitui.GhostButton(c, &tok.Tokens, "", kitui.IconClose, func() { s.Folder = "" }).Label("移除源文件夹").Disabled(s.Saving)
 								})
 							}
 						})
@@ -457,7 +458,7 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 					if s.LoadError != "" {
 						ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
 							ui.Text(c, s.LoadError).Font(fontUI).FontSize(fsCaption).TextColor(tok.Danger).Grow(1).MinWidth(0)
-							v4SmallButton(c, "重新读取", v4IconRefresh, a.loadProjectSuggestions).Disabled(s.Saving || s.Loading)
+							kitui.SmallButton(c, &tok.Tokens, "重新读取", kitui.IconRefresh, a.loadProjectSuggestions).Disabled(s.Saving || s.Loading)
 						})
 					} else if s.Loaded && len(s.Workspaces) == 0 {
 						ui.Column(c).FillWidth().Gap(sp1).Children(func() {

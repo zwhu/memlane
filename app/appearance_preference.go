@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -15,8 +16,8 @@ const (
 
 var (
 	appearanceModes = []string{appearanceSystem, appearanceLight, appearanceDark}
-	v4IconSun       = v4IconSVG(`<circle cx="10" cy="10" r="3.5"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M4.7 15.3l1.4-1.4M13.9 6.1l1.4-1.4"/>`)
-	v4IconMoon      = v4IconSVG(`<path d="M15.75 11.75A6.25 6.25 0 0 1 8.25 4.25a6.25 6.25 0 1 0 7.5 7.5z"/>`)
+	v4IconSun       = kitui.IconSVG(`<circle cx="10" cy="10" r="3.5"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M4.7 15.3l1.4-1.4M13.9 6.1l1.4-1.4"/>`)
+	v4IconMoon      = kitui.IconSVG(`<path d="M15.75 11.75A6.25 6.25 0 0 1 8.25 4.25a6.25 6.25 0 1 0 7.5 7.5z"/>`)
 )
 
 type appearancePreferenceFile struct {
@@ -105,8 +106,8 @@ func (a *App) sidebarAppearanceButton(c *ui.Context) {
 	btn := ui.ButtonBase(c.Key("sidebar-appearance-toggle")).Role(ui.RoleButton).Label("外观模式").
 		Cursor(ui.CursorPointer).Size(26, 26).Radius(radiusSmall).BorderWidth(0).
 		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Tooltip(tip)
-	btn.Background(homeHoverColor(btn, "app-toggle-bg", ui.Transparent, tok.Hover))
-	v4ButtonPress(btn, 0.92)
+	btn.Background(kitui.HoverColor(btn, "app-toggle-bg", ui.Transparent, tok.Hover))
+	kitui.ButtonPress(btn, 0.92)
 	icoColor := tok.Text3
 	if btn.Hovered() {
 		icoColor = tok.Text1

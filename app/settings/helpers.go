@@ -112,7 +112,7 @@ func statusDotRow(c *ui.Context, tok *kitui.Tokens, key, title, desc, dot string
 }
 
 func paddedMetaRow(c *ui.Context, tok *kitui.Tokens, text string, color ui.Color) {
-	ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {
+	ui.Row(c).FillWidth().Padding(kitui.Sp2, kitui.Sp4).Children(func() {
 		kitui.Text(c, tok, text, kitui.RoleMeta).TextColor(color).LineHeight(1.5)
 	})
 }

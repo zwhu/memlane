@@ -603,7 +603,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 			DetailLists: map[string]*ui.ListState{hyphenated + "/one": {}, "ds-2/two": {}},
 			Knowledge: knowledgeFeedState{
 				Measurements: map[string]knowledgeCardMeasurement{hyphenated + "/one": {}, "ds-2/two": {}},
-				Appending: true, Prepending: true, NextCursor: "next", PrevCursor: "prev", HasPrev: true,
+				Appending:    true, Prepending: true, NextCursor: "next", PrevCursor: "prev", HasPrev: true,
 			},
 			Loading: true, Locating: true, Reading: true, RawAppending: true, RawNextCursor: "raw",
 			CommonNextCursor: "next", CommonPrevCursor: "prev", CommonHasPrev: true,

@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 	"time"
 
@@ -39,7 +40,7 @@ func knowledgeBasis(c *ui.Context, i Item) {
 	}
 	ui.Column(c.Key("knowledge-basis-"+i.Key())).FillWidth().Gap(8).Margin(sp4, 0, 0, 0).Padding(sp4, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Icon(c, v4IconInfo).FontSize(14).TextColor(tok.Text3).Shrink(0)
+			ui.Icon(c, kitui.IconInfo).FontSize(14).TextColor(tok.Text3).Shrink(0)
 			ui.Text(c, "记忆点").Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Text1)
 		})
 		var missing []string
@@ -89,7 +90,7 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 					catValue = "全部"
 				}
 				total, counts := a.knowledgeCategoryCounts(s)
-				v4DropdownButton(c, "knowledge-category-btn", "记忆分类筛选", "分类", catValue, s.Knowledge.CategoryFilter != "").Shrink(1).MinWidth(0).PopoverMenuButton(func(m *ui.Menu) {
+				kitui.DropdownButton(c, &tok.Tokens, "knowledge-category-btn", "记忆分类筛选", "分类", catValue, s.Knowledge.CategoryFilter != "").Shrink(1).MinWidth(0).PopoverMenuButton(func(m *ui.Menu) {
 					check := func(lbl string, active bool) string {
 						if active {
 							return "✓ " + lbl
@@ -113,7 +114,7 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 			if s.Knowledge.SortByRecalls {
 				sortLabel = "按召回次数"
 			}
-			v4DropdownButton(c, "knowledge-sort-btn", "记忆排序", "", sortLabel, false).Tooltip("按时间或已记录的检索命中次数排序").PopoverMenuButton(func(m *ui.Menu) {
+			kitui.DropdownButton(c, &tok.Tokens, "knowledge-sort-btn", "记忆排序", "", sortLabel, false).Tooltip("按时间或已记录的检索命中次数排序").PopoverMenuButton(func(m *ui.Menu) {
 				tLbl, rLbl := "按时间", "按召回次数"
 				if !s.Knowledge.SortByRecalls {
 					tLbl = "✓ " + tLbl
@@ -138,7 +139,7 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 		})
 		if len(s.Knowledge.RecallFilter) > 0 {
 			ui.Row(c).FillWidth().Padding(8, sp2, 8, sp3).Radius(radius).Background(tok.AccentSofter).AlignItems(ui.Center).Gap(sp2).Children(func() {
-				ui.Icon(c, v4IconRecall).FontSize(13).TextColor(tok.Accent).Shrink(0)
+				ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(tok.Accent).Shrink(0)
 				ui.Text(c, fmt.Sprintf("本次召回 · %d 条", len(s.Knowledge.RecallFilter))).Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Accent).SingleLine()
 				if s.Loaded && !s.Loading {
 					if missing := len(s.Knowledge.RecallFilter) - s.Knowledge.TotalFiltered; missing > 0 && s.Knowledge.CategoryFilter == "" {
@@ -146,19 +147,19 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 					}
 				}
 				ui.Spacer(c)
-				homeLink(c, "显示全部记忆", func() {
+				kitui.TextButton(c, &tok.Tokens, "显示全部记忆", func() {
 					clearRecallFilter(s)
 					a.reorderKnowledge(s)
 				})
-				homeLink(c, "返回动态", func() { a.navigate("总览", 0) })
+				kitui.TextButton(c, &tok.Tokens, "返回动态", func() { a.navigate("总览", 0) })
 			})
 		}
 		if s.Knowledge.CountsError != "" {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 				homeText(c, "已记录的检索命中次数读取失败", homeMeta)
-				homeLink(c, "重试", func() { a.loadKnowledgeFeed(s) })
+				kitui.TextButton(c, &tok.Tokens, "重试", func() { a.loadKnowledgeFeed(s) })
 				if s.Knowledge.SortByRecalls {
-					homeLink(c, "改按时间", func() { s.Knowledge.SortByRecalls = false; a.reorderKnowledge(s) })
+					kitui.TextButton(c, &tok.Tokens, "改按时间", func() { s.Knowledge.SortByRecalls = false; a.reorderKnowledge(s) })
 				}
 			})
 		}
@@ -186,7 +187,7 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 				a.knowledgeFilterBar(c, s)
 				if s.Knowledge.PendingChange.DocID != "" {
 					reading.CatalogUpdateBanner(c, &tok.Tokens, func() {
-						homeLink(c, "查看记忆", func() { a.requestKnowledgeFeed(s, knowledgeOpenChange) })
+						kitui.TextButton(c, &tok.Tokens, "查看记忆", func() { a.requestKnowledgeFeed(s, knowledgeOpenChange) })
 					})
 				}
 				if s.Knowledge.HasPrev {
@@ -196,7 +197,7 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 						} else {
 							homeText(c, "上方仍有更近的记忆", homeMeta)
 							ui.Spacer(c)
-							homeLink(c, "加载上一批", func() { a.prependKnowledgeBatchWithReveal(s, true) })
+							kitui.TextButton(c, &tok.Tokens, "加载上一批", func() { a.prependKnowledgeBatchWithReveal(s, true) })
 						}
 					})
 				}
@@ -268,8 +269,8 @@ func (a *App) knowledgeList(c *ui.Context, s *pane) {
 
 func (a *App) knowledgeListItem(c *ui.Context, s *pane, i Item, index int, selected bool) {
 	col := ui.Column(c.Key("kitem-" + i.Key())).FillWidth().MinWidth(0).Padding(sp3).Gap(sp2)
-	if time.Since(s.Knowledge.ListEnterAt) < v4Smooth.Spring.Duration && !s.Knowledge.Appending && !s.Knowledge.Prepending {
-		a.v4ColdStartStaggerEnter(c, col, "kitem-"+i.Key(), index, s.Knowledge.ListEnter, false)
+	if time.Since(s.Knowledge.ListEnterAt) < kitui.Smooth.Spring.Duration && !s.Knowledge.Appending && !s.Knowledge.Prepending {
+		a.poseEnter.ColdStartStaggerEnter(c, col, "kitem-"+i.Key(), index, s.Knowledge.ListEnter, false)
 	}
 	col.Children(func() {
 		a.knowledgeListPreview(c, s, i)
@@ -298,11 +299,11 @@ func (a *App) knowledgeListPreview(c *ui.Context, s *pane, i Item) {
 			homeText(c, "记忆暂不可读", homeMeta)
 			projectLink(c, "重试读取正文", func() { a.selectItem(s, i) })
 		case i.BodyLoaded:
-			v4InlineMarkdown(c, knowledgeCardBody(i), fsFootnote, 400, 1.55, tok.Text1).MaxLines(knowledgePreviewLines)
+			kitui.InlineMarkdown(c, &tok.Tokens, knowledgeCardBody(i), fsFootnote, 400, 1.55, tok.Text1).MaxLines(knowledgePreviewLines)
 		case preview != "":
-			v4InlineMarkdown(c, preview, fsFootnote, 400, 1.55, tok.Text1).MaxLines(knowledgePreviewLines)
+			kitui.InlineMarkdown(c, &tok.Tokens, preview, fsFootnote, 400, 1.55, tok.Text1).MaxLines(knowledgePreviewLines)
 		case strings.TrimSpace(i.Title) != "":
-			v4InlineMarkdown(c, i.Title, fsFootnote, 400, 1.55, tok.Text2).MaxLines(knowledgePreviewLines)
+			kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 400, 1.55, tok.Text2).MaxLines(knowledgePreviewLines)
 		default:
 			slot.Gap(sp2)
 			ui.Box(c).FillWidth().Height(fsFootnote).Radius(radiusSmall).Background(tok.Fill2)

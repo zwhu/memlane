@@ -29,7 +29,7 @@ func compactHomePath(path string) string {
 }
 
 func insetMeta(c *ui.Context, tok *kitui.Tokens, text string, color ui.Color, lineHeight float32) {
-	ui.Row(c).FillWidth().Padding(0, sp4, sp2, sp4+36).Children(func() {
+	ui.Row(c).FillWidth().Padding(0, kitui.Sp4, kitui.Sp2, kitui.Sp4+36).Children(func() {
 		t := kitui.Text(c, tok, text, kitui.RoleMeta)
 		if color != (ui.Color{}) {
 			t.TextColor(color)
@@ -41,8 +41,8 @@ func insetMeta(c *ui.Context, tok *kitui.Tokens, text string, color ui.Color, li
 }
 
 func insetCard(c *ui.Context, tok *kitui.Tokens, key string, gap float32, fn func()) {
-	ui.Column(c.Key(key)).FillWidth().Padding(0, sp4, sp3, sp4+36).Children(func() {
-		ui.Column(c).FillWidth().Padding(sp3).Gap(gap).Background(tok.Bg).Border(1, tok.Border).Radius(radius).Children(fn)
+	ui.Column(c.Key(key)).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+36).Children(func() {
+		ui.Column(c).FillWidth().Padding(kitui.Sp3).Gap(gap).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).Children(fn)
 	})
 }
 
@@ -66,7 +66,9 @@ func (a *Controller) agentConnectionSettingsContent(c *ui.Context) {
 		if connectionsError != "" && len(s.Connections.Connections) == 0 {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Title: "连接状态暂时不可用", Desc: connectionsError,
-				Control: func() { kitui.SmallButton(c, tok, "重试", kitui.IconRefresh, a.RefreshIntegrations).Disabled(s.Busy || s.Loading) },
+				Control: func() {
+					kitui.SmallButton(c, tok, "重试", kitui.IconRefresh, a.RefreshIntegrations).Disabled(s.Busy || s.Loading)
+				},
 			})
 		} else if !s.Loaded {
 			kitui.SkeletonGroup(c, tok, 3, 2, true, true)
@@ -91,7 +93,9 @@ func (a *Controller) agentConnectionSettingsContent(c *ui.Context) {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "agents-toggle-unavailable", Title: ternary(s.ShowUnavailable, "收起其他 Agent", fmt.Sprintf("其他 Agent（%d）", len(unavailable))),
 				Clickable: true, HideChevron: true,
-				Control: func() { ui.Icon(c, ternary(s.ShowUnavailable, kitui.IconDown, kitui.IconChev)).FontSize(14).TextColor(tok.Text3).Shrink(0) },
+				Control: func() {
+					ui.Icon(c, ternary(s.ShowUnavailable, kitui.IconDown, kitui.IconChev)).FontSize(14).TextColor(tok.Text3).Shrink(0)
+				},
 				OnClick: func() { s.ShowUnavailable = !s.ShowUnavailable },
 			})
 			if s.ShowUnavailable {
@@ -196,7 +200,7 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key: "agent-row-" + row.ID, Title: name, Desc: desc, DescMono: descMono,
 			TitleExtra: func() {
-				ui.Text(c, version).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3).Label(name + " 版本：" + version).SingleLine()
+				ui.Text(c, version).Font(kitui.FontMono).FontSize(kitui.FSCaption).TextColor(tok.Text3).Label(name + " 版本：" + version).SingleLine()
 			},
 			Leading: func() {
 				ui.Box(c).Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
@@ -231,7 +235,7 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 			},
 		})
 		if row.Status == "prepared" && row.Preview != nil && !previewOpen && !repair {
-			ui.Column(c).FillWidth().Padding(0, sp4, sp3, sp4+36).Gap(4).Children(func() {
+			ui.Column(c).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+36).Gap(4).Children(func() {
 				kitui.Text(c, tok, "将为 "+name+" 添加 Memlane 连接，确认后生效。", kitui.RoleMeta)
 				if len(row.Preview.DisabledPlugins) > 0 {
 					kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧 Cognee 连接。", len(row.Preview.DisabledPlugins)), kitui.RoleMeta)
@@ -256,7 +260,7 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 		}
 		if repair || review || row.ErrorCode != "" || s.ItemMessages[row.ID] != "" || row.Status == "check_failed" ||
 			(row.Capture != nil && row.Capture.State == "check_failed") || row.LastHookError != nil && !captureVerifiedHealthy(row) {
-			ui.Row(c).Padding(0, sp4, sp2, sp4+36).Children(func() { copyConnectionTroubleshooting(tok, c, row.Kind) })
+			ui.Row(c).Padding(0, kitui.Sp4, kitui.Sp2, kitui.Sp4+36).Children(func() { copyConnectionTroubleshooting(tok, c, row.Kind) })
 		}
 		if row.Profile != "" || row.EnvironmentIssue != "" || len(row.Environments) > 0 {
 			a.agentEnvironmentDetails(c, row)
@@ -276,7 +280,7 @@ func copyConnectionTroubleshooting(tok *kitui.Tokens, c *ui.Context, kind string
 
 func (a *Controller) traeHooksRepairDetails(c *ui.Context, id string, preview controlplane.TraeHooksRepairResult, review bool) {
 	tok, s := a.tokens(), &a.integrations
-	insetCard(c, tok, "repair-preview-"+id, sp1, func() {
+	insetCard(c, tok, "repair-preview-"+id, kitui.Sp1, func() {
 		if summary := firstNonEmptyText(preview.Summary, preview.RepairSummary); summary != "" {
 			kitui.Text(c, tok, summary, kitui.RoleBody).FontWeight(500)
 		}
@@ -291,7 +295,7 @@ func (a *Controller) traeHooksRepairDetails(c *ui.Context, id string, preview co
 			kitui.Text(c, tok, "备份原配置为 "+preview.BackupPlan, kitui.RoleMeta)
 		}
 		renderPreviewBlockers(c, tok, preview.Blockers, nil)
-		ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
 			kitui.SmallPrimaryButton(c, tok, "确认修复", func() { a.applyTraeHooksRepair(id) }).Disabled(s.Busy || s.Loading || !preview.Repairable || preview.ReviewedSHA == "" || len(preview.Blockers) != 0)
 			if review && (!preview.Repairable || len(preview.Blockers) != 0) {
 				kitui.SmallButton(c, tok, "核对连接状态", nil, func() { a.connectAgents("review", []string{id}) }).Disabled(s.Busy || s.Loading)
@@ -344,7 +348,7 @@ func renderConnectionPreviewSummary(c *ui.Context, tok *kitui.Tokens, preview co
 func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection, preview controlplane.ConnectionPreview) {
 	tok, s := a.tokens(), &a.integrations
 	sha := preview.EffectiveProposedSHA()
-	insetCard(c, tok, "connection-preview-"+row.ID, sp1, func() {
+	insetCard(c, tok, "connection-preview-"+row.ID, kitui.Sp1, func() {
 		kitui.Text(c, tok, "将为 "+connectionName(row.Kind)+" 添加 Memlane 连接。", kitui.RoleBody).FontWeight(500)
 		if preview.NeedsHookRepair {
 			msg := "请重新检测连接，然后打开「一键修复 TRAE Hooks」预览。"
@@ -365,7 +369,7 @@ func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection
 		if !prepared && (sha == "" || preview.Kind == "opencode") {
 			label = "准备连接"
 		}
-		ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
 			kitui.SmallPrimaryButton(c, tok, label, func() { a.confirmPrepareAndActivateConnection(row.ID, sha) }).
 				Disabled(s.Busy || s.Loading || !preview.OK || preview.NeedsHookRepair || (prepared && sha == ""))
 			kitui.TextButton(c, tok, "取消", func() { delete(s.ConnectionPreviews, row.ID) })
@@ -381,8 +385,8 @@ func (a *Controller) agentEnvironmentDetails(c *ui.Context, row AgentConnection)
 	if !s.EnvironmentOpen[row.ID] {
 		return
 	}
-	ui.Column(c.Key("environment-"+row.ID)).Label("Agent目录详情："+connectionName(row.Kind)).FillWidth().Padding(0, sp4, sp3, sp4+36).Children(func() {
-		ui.Column(c).FillWidth().Padding(sp3).Gap(8).Background(tok.Bg).Border(1, tok.Border).Radius(radius).Children(func() {
+	ui.Column(c.Key("environment-"+row.ID)).Label("Agent目录详情："+connectionName(row.Kind)).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+36).Children(func() {
+		ui.Column(c).FillWidth().Padding(kitui.Sp3).Gap(8).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).Children(func() {
 			if row.Profile != "" {
 				kitui.Text(c, tok, "配置目录："+row.Profile, kitui.RoleMeta).FillWidth().MinWidth(0).SingleLine().Tooltip(row.Profile)
 			}
@@ -500,7 +504,7 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 		} else {
 			kitui.Text(c, tok, "2. "+newSessionStep, kitui.RoleMeta)
 		}
-		ui.Row(c).Gap(sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
+		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
 			if canConsent && !consentOpen && row.Capture.State == "needs_permission" {
 				a.capturePermissionButton(c, row, "允许自动采集")
 			}
@@ -520,17 +524,17 @@ func (a *Controller) hookTrustStepsCard(c *ui.Context, row AgentConnection, inse
 		}
 	}
 	renderCard := func() {
-		ui.Column(c.Key("hook-trust-card-"+copyKey)).FillWidth().Padding(sp3).Gap(sp2).Background(tok.Bg).Border(1, tok.Border).Radius(radius).Children(func() {
+		ui.Column(c.Key("hook-trust-card-"+copyKey)).FillWidth().Padding(kitui.Sp3).Gap(kitui.Sp2).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).Children(func() {
 			kitui.Text(c, tok, "1. 新开或重启 "+hostName+"；如弹出「Hooks need review」，选择「Trust all and continue」。", kitui.RoleMeta).FontWeight(500).TextColor(tok.Text1).LineHeight(1.5)
 			kitui.Text(c, tok, "2. 若未自动弹窗（或此前选过跳过），在 CLI 中输入 /hooks，选择 trust all（或批准带 Memlane 的条目）。", kitui.RoleMeta).LineHeight(1.5)
 			kitui.Text(c, tok, "3. 在已添加的项目目录发送一条新消息，再点击下方「重新检测」确认变绿。", kitui.RoleMeta).LineHeight(1.5)
-			ui.Row(c).Gap(sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
+			ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
 				kitui.SmallButton(c, tok, "复制 /hooks", kitui.IconCopy, func() {
 					c.WriteClipboard("/hooks")
 					setMap(&s.HookCommandCopiedAt, copyKey, c.Now())
 				}).Label("复制 /hooks：" + hostName)
 				if copiedRecently {
-					ui.Row(c).Gap(sp1).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).Gap(kitui.Sp1).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, kitui.IconCheck).FontSize(12).TextColor(tok.OK)
 						kitui.Text(c, tok, "已复制", kitui.RoleMeta).TextColor(tok.OK).SingleLine()
 					})
@@ -540,8 +544,8 @@ func (a *Controller) hookTrustStepsCard(c *ui.Context, row AgentConnection, inse
 		})
 	}
 	if inset {
-		ui.Column(c.Key("hook-trust-steps-"+copyKey)).FillWidth().Padding(0, sp4, sp3, sp4+36).Children(renderCard)
+		ui.Column(c.Key("hook-trust-steps-"+copyKey)).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+36).Children(renderCard)
 		return
 	}
-	ui.Column(c.Key("hook-trust-steps-"+copyKey)).FillWidth().Padding(0, 0, sp2, 0).Children(renderCard)
+	ui.Column(c.Key("hook-trust-steps-"+copyKey)).FillWidth().Padding(0, 0, kitui.Sp2, 0).Children(renderCard)
 }

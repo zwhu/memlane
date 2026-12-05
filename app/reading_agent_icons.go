@@ -1,6 +1,7 @@
 package app
 
 import (
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -89,11 +90,11 @@ func recentAgentIcon(item Item) *ui.SVG {
 	}
 	session := itemSourceSession(item)
 	if session == "" {
-		return homeDocument
+		return kitui.IconDoc
 	}
 	name, _, ok := strings.Cut(sessionIdentity(session), " 会话")
 	if !ok {
-		return homeDocument
+		return kitui.IconDoc
 	}
 	if kind, found := map[string]string{
 		"Codex":       "codex",
@@ -110,7 +111,7 @@ func recentAgentIcon(item Item) *ui.SVG {
 	}[name]; found {
 		return agentBrandIcon(kind)
 	}
-	return homeDocument
+	return kitui.IconDoc
 }
 
 func sourceAgentName(item Item) string {

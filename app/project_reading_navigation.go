@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -100,5 +101,5 @@ func projectListStatus(s *pane) string {
 }
 
 func projectLink(c *ui.Context, label string, fn func()) ui.Element {
-	return homeLink(c, label, fn).AlignSelf(ui.Start).Justify(ui.Start)
+	return kitui.TextButton(c, &tok.Tokens, label, fn).AlignSelf(ui.Start).Justify(ui.Start)
 }

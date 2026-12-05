@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 	"time"
 
@@ -169,7 +170,7 @@ func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 			if hasParent {
 				accentContextBackButton(c, "subagent-return-parent-btn", "sub-back-bg", "返回主会话", func() { a.returnToParentSession(s) })
 			}
-			v4SubagentChip(c, badge, "由主会话派生的子会话，可能包含 Agent 对话与工具记录")
+			kitui.AccentChip(c, &tok.Tokens, badge, "由主会话派生的子会话，可能包含 Agent 对话与工具记录")
 			if parentTitle != "" {
 				homeText(c, parentTitle, homeMeta).SingleLine().Grow(1).MinWidth(0)
 			} else {
@@ -193,13 +194,13 @@ func (a *App) renderSubagentCard(c *ui.Context, s *pane, parent, child Item) {
 	} else {
 		card.Background(tok.BgElevated)
 	}
-	v4ButtonPress(card, 0.99)
+	kitui.ButtonPress(card, 0.99)
 	card.Children(func() {
 		childIdentity := itemSessionIdentity(child)
 		ui.Column(c).FillWidth().Gap(8).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 				agentLogo(c, recentAgentIcon(child), 14)
-				v4SubagentChip(c, subagentBadgeLabel(child.Session), childIdentity)
+				kitui.AccentChip(c, &tok.Tokens, subagentBadgeLabel(child.Session), childIdentity)
 				if child.Session != nil && child.Session.NestingDepth > 1 {
 					v4CategoryChip(c, fmt.Sprintf("L%d", child.Session.NestingDepth))
 				}
@@ -207,7 +208,7 @@ func (a *App) renderSubagentCard(c *ui.Context, s *pane, parent, child Item) {
 				ui.Text(c, displayDate(child.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
 			})
 			if sessionHasTopic(child) {
-				v4InlineMarkdown(c, strings.TrimSpace(child.Title), fsBody, 500, 1.45, tok.Text1).MaxLines(2)
+				kitui.InlineMarkdown(c, &tok.Tokens, strings.TrimSpace(child.Title), fsBody, 500, 1.45, tok.Text1).MaxLines(2)
 			} else {
 				homeText(c, childIdentity, homeBody).TextColor(tok.Text2).SingleLine()
 			}

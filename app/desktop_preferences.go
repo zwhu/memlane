@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,11 +17,11 @@ type desktopPreferencesFile struct {
 }
 
 type desktopPreferencesState struct {
-	loginRefreshSeq                     uint64
-	KeepAliveOnQuit, OpenAtLogin        bool
-	LoginError, Path                    string
-	LoginSynced, Loaded, TrayDark       bool
-	ForceQuitOpen                       bool
+	loginRefreshSeq               uint64
+	KeepAliveOnQuit, OpenAtLogin  bool
+	LoginError, Path              string
+	LoginSynced, Loaded, TrayDark bool
+	ForceQuitOpen                 bool
 }
 
 func (a *App) clientStateSiblingPath(filename, errMsg string) (string, error) {
@@ -187,8 +188,8 @@ func (a *App) openForceQuitConfirm() {
 }
 
 func (a *App) forceQuitConfirmDialog(c *ui.Context) {
-	v4Dialog(c, &a.desktopPrefs.ForceQuitOpen, v4DialogOptions{
-		Key: "force-quit-confirm", Title: "彻底停止并退出 Memlane？", Width: v4DialogSmall,
+	kitui.Dialog(c, &tok.Tokens, &a.desktopPrefs.ForceQuitOpen, kitui.DialogOptions{
+		Key: "force-quit-confirm", Title: "彻底停止并退出 Memlane？", Width: kitui.DialogSmall,
 		Danger: true, ConfirmText: "彻底停止并退出", CancelText: "取消",
 		Hint: "危险操作不响应回车，请手动点击确认",
 		Body: func() {

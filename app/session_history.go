@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"net/http"
 	"slices"
 	"strings"
@@ -515,8 +516,8 @@ func (a *App) sessionLoadMore(c *ui.Context, s *pane, item Item) {
 func accentContextBackButton(c *ui.Context, key, bgKey, label string, onClick func()) {
 	back := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(label).
 		Cursor(ui.CursorPointer).Height(24).Padding(0, sp2).Gap(4).Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Shrink(0)
-	back.Background(homeHoverColor(back, bgKey, ui.Transparent, tok.AccentSoft))
-	v4ButtonPress(back, 0.96)
+	back.Background(kitui.HoverColor(back, bgKey, ui.Transparent, tok.AccentSoft))
+	kitui.ButtonPress(back, 0.96)
 	back.Children(func() {
 		ui.Icon(c, readingBack).FontSize(12).TextColor(tok.Accent).Shrink(0)
 		ui.Text(c, label).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Accent).SingleLine()
@@ -526,7 +527,7 @@ func accentContextBackButton(c *ui.Context, key, bgKey, label string, onClick fu
 
 func (a *App) sourceContext(c *ui.Context, s *pane) {
 	origin := s.History[len(s.History)-1]
-	summary := stripInlineBackticks(knowledgePreview(overviewReadingTitle(origin)))
+	summary := kitui.StripInlineBackticks(knowledgePreview(overviewReadingTitle(origin)))
 	if summary == "" {
 		summary = projectDisplayTitle(origin)
 	}
@@ -537,7 +538,7 @@ func (a *App) sourceContext(c *ui.Context, s *pane) {
 			ui.Spacer(c)
 			if a.page == "知识" && a.kind == "知识" && s.Selected != nil && s.Selected.Session != nil {
 				selectedCopy, pageCopy := *s.Selected, s.SourcePage
-				homeLink(c, "在原始记录中打开", func() { a.openSourceRecord(s, origin, selectedCopy, pageCopy) }).FontSize(fsCaption).Shrink(0)
+				kitui.TextButton(c, &tok.Tokens, "在原始记录中打开", func() { a.openSourceRecord(s, origin, selectedCopy, pageCopy) }).FontSize(fsCaption).Shrink(0)
 			}
 		})
 		if summary != "" {
@@ -573,7 +574,7 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 		statusText = fmt.Sprintf("工具记录 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
 	}
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp3).Margin(sp1, 0, sp1, 0).Children(func() {
-		v4Segmented(c, "session-content-type", "会话内容类型", &selected, labels, func() {
+		kitui.Segmented(c, &tok.Tokens, "session-content-type", "会话内容类型", &selected, labels, func() {
 			s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = selected == 1, hasSubs && selected == 2, 0
 		})
 		homeText(c, statusText, homeMeta).FontFeatures("tnum")
@@ -587,7 +588,7 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 				a.renderSessionLoadMoreAction(c, s, name, projectDetailScroll(s, scrollKey), true)
 			}
 		}
-		refreshAction(c, "重新读取会话", func() { s.SessionLoadMaxY = 0; a.loadSessionPage(s, 0, 0) }).Disabled(s.Reading)
+		kitui.RefreshAction(c, &tok.Tokens, "重新读取会话", func() { s.SessionLoadMaxY = 0; a.loadSessionPage(s, 0, 0) }).Disabled(s.Reading)
 	})
 	return true
 }

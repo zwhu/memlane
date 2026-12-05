@@ -231,7 +231,7 @@ func TestProjectInboxSuccessfulReconciliationRefreshesRowsWithoutErrors(t *testi
 			a, q := projectQueueFixture()
 			p := a.access.Directory.Projects[0]
 			q.ExtractionUnconfirmed, q.InboxFailed = 2, 0
-					a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
+			a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
 			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/projects/p/reconcile-extractions":
@@ -770,7 +770,7 @@ func TestProjectExtractionReminderDismissal(t *testing.T) {
 			p := a.access.Directory.Projects[0]
 			q.InboxFailed = 0
 			q.ExtractionReminder = &api.ExtractionReminder{Fingerprint: "visible-attempts", Count: 22, Interrupted: 22, Archived: 22}
-					a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
+			a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
 			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/api/capabilities":

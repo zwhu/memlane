@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -96,17 +97,17 @@ func (a *App) restoreReadingLocation(v *readingLocation) {
 	}
 }
 
-var readingBack = homeSVG(`<path d="m15 5-7 7 7 7"/>`)
-var readingMore = homeSVG(`<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>`)
-var readingInfo = homeSVG(`<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 6v1"/>`)
-var readingCopy = homeSVG(`<path d="M8 8h12v13H8zM4 16V3h12"/>`)
-var readingClose = homeSVG(`<path d="m6 6 12 12M18 6 6 18"/>`)
+var readingBack = kitui.HomeSVG(`<path d="m15 5-7 7 7 7"/>`)
+var readingMore = kitui.HomeSVG(`<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>`)
+var readingInfo = kitui.HomeSVG(`<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 6v1"/>`)
+var readingCopy = kitui.HomeSVG(`<path d="M8 8h12v13H8zM4 16V3h12"/>`)
+var readingClose = kitui.HomeSVG(`<path d="m6 6 12 12M18 6 6 18"/>`)
 
 func readingAction(c *ui.Context, label string, icon *ui.SVG, fn func()) ui.Element {
 	b := ui.ButtonBase(c).Role(ui.RoleButton).Cursor(ui.CursorPointer).Label(label).Tooltip(label).
 		MinWidth(26).MinHeight(26).Padding(4).Gap(8).Radius(radius).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Center)
-	b.Background(homeHoverColor(b, "reading-act-bg", ui.Transparent, tok.Hover))
-	v4ButtonPress(b, 0.94)
+	b.Background(kitui.HoverColor(b, "reading-act-bg", ui.Transparent, tok.Hover))
+	kitui.ButtonPress(b, 0.94)
 	icoCol := tok.Text3
 	if b.Hovered() {
 		icoCol = tok.Text1
@@ -150,21 +151,21 @@ func (a *App) projectHeader(c *ui.Context) {
 		case a.page == "总览":
 			homeText(c, "总览", homeTopTitle).SingleLine()
 		case a.page == "通用知识":
-			ui.Icon(c, v4IconCommon).FontSize(16).TextColor(tok.Text2).Shrink(0)
+			ui.Icon(c, kitui.IconCommon).FontSize(16).TextColor(tok.Text2).Shrink(0)
 			homeText(c, "通用记忆", homeTopTitle).SingleLine()
 		case a.page == "用户画像":
-			ui.Icon(c, v4IconProfile).FontSize(16).TextColor(tok.Text2).Shrink(0)
+			ui.Icon(c, kitui.IconProfile).FontSize(16).TextColor(tok.Text2).Shrink(0)
 			homeText(c, "用户画像", homeTopTitle).SingleLine()
 		case a.page == "设置":
 			title := "设置"
 			if a.settingsOrigin != nil {
 				title = "项目设置"
 			}
-			ui.Icon(c, v4IconSettings).FontSize(16).TextColor(tok.Text2).Shrink(0)
+			ui.Icon(c, kitui.IconSettings).FontSize(16).TextColor(tok.Text2).Shrink(0)
 			homeText(c, title, homeTopTitle).SingleLine()
 		case a.page == "知识" || a.page == "图谱":
 			if p, ok := a.current(); ok {
-				ui.Icon(c, v4IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
+				ui.Icon(c, kitui.IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
 				homeText(c, p.Name, homeTopTitle).SingleLine()
 				if p.Path != "" {
 					homeText(c, p.Path, homeMeta).SingleLine().MaxLines(1).MinWidth(0)
@@ -177,7 +178,7 @@ func (a *App) projectHeader(c *ui.Context) {
 			ui.Row(c).AlignItems(ui.Center).Gap(sp2).Shrink(0).Children(func() {
 				if a.Config.ProjectControl != nil && a.access.Loaded {
 					if label := a.settingsController.CommonAccessLabel(); label != "" {
-						v4SmallButton(c, label, nil, func() { a.commonPage.MenuOpen = !a.commonPage.MenuOpen }).
+						kitui.SmallButton(c, &tok.Tokens, label, nil, func() { a.commonPage.MenuOpen = !a.commonPage.MenuOpen }).
 							Tooltip("按 Agent 设置通用记忆的只读访问权限")
 					}
 				}
@@ -221,7 +222,7 @@ func (a *App) projectTabs(c *ui.Context) {
 	case a.kind != "知识":
 		selected = 2
 	}
-	v4UnderlineTabs(c, "project-view-tabs", "项目视图", &selected, labels, func() {
+	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, labels, func() {
 		a.projectUI.InfoOpen = false
 		switch selected {
 		case 0:
@@ -261,7 +262,7 @@ func (a *App) projectReading(c *ui.Context) {
 			a.projectNavigation(c)
 			bodyKey := fmt.Sprintf("raw-list-body-%d", a.motionRuns.rawPage)
 			body := ui.Column(c.Key(bodyKey)).Grow(1).MinHeight(0).FillWidth()
-			a.v4PageEnter(c, body, "raw-list-body", a.motionRuns.rawPage)
+			a.poseEnter.PageEnter(c, body, "raw-list-body", a.motionRuns.rawPage)
 			body.Children(func() {
 				ui.Column(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).Shrink(0).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
@@ -272,7 +273,7 @@ func (a *App) projectReading(c *ui.Context) {
 						} else if a.kind == "文档" {
 							selected = 2
 						}
-						v4Segmented(c, "raw-kind-seg", "原始记录筛选", &selected, labels, func() {
+						kitui.Segmented(c, &tok.Tokens, "raw-kind-seg", "原始记录筛选", &selected, labels, func() {
 							kind := labels[selected]
 							if selected == 0 {
 								kind = "原始记录"
@@ -280,7 +281,7 @@ func (a *App) projectReading(c *ui.Context) {
 							a.switchProjectKind(kind)
 						})
 						ui.Spacer(c)
-						refreshAction(c, "刷新列表", func() { a.load(s) })
+						kitui.RefreshAction(c, &tok.Tokens, "刷新列表", func() { a.load(s) })
 					})
 					if s.RawRecall != nil {
 						a.rawRecallBanner(c, s)
@@ -310,7 +311,7 @@ func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 	ui.Column(c.Key("raw-recall-banner")).FillWidth().Shrink(0).Padding(sp2, sp3).
 		Radius(radius).Background(tok.AccentSofter).Gap(sp1).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Icon(c, v4IconRecall).FontSize(fsBody).TextColor(tok.Accent).Shrink(0)
+			ui.Icon(c, kitui.IconRecall).FontSize(fsBody).TextColor(tok.Accent).Shrink(0)
 			ui.Text(c, title).Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Accent).MinWidth(0).MaxLines(2)
 			if !recall.UnavailableOnly && recall.UnavailableCount > 0 {
 				homeText(c, fmt.Sprintf("%d 条暂不可用", recall.UnavailableCount), homeMeta).Shrink(0)
@@ -318,13 +319,13 @@ func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 		})
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			if count := len(recall.Sessions); count > 1 {
-				homeLink(c, fmt.Sprintf("切换会话 (%d/%d)", recall.SessionIndex+1, count), func() {
+				kitui.TextButton(c, &tok.Tokens, fmt.Sprintf("切换会话 (%d/%d)", recall.SessionIndex+1, count), func() {
 					a.openRawRecallSession(s, (recall.SessionIndex+1)%count)
 				})
 			}
 			ui.Spacer(c)
-			homeLink(c, "返回动态", func() { a.navigate("总览", 0) })
-			homeLink(c, "关闭", func() { s.RawRecall = nil })
+			kitui.TextButton(c, &tok.Tokens, "返回动态", func() { a.navigate("总览", 0) })
+			kitui.TextButton(c, &tok.Tokens, "关闭", func() { s.RawRecall = nil })
 		})
 	})
 }

@@ -275,7 +275,9 @@ func (a *Controller) serviceMonitorDetails(c *ui.Context) {
 		ui.Column(c.Key("svc-diag-wrap")).FillWidth().Gap(0).Children(func() {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "svc-diag-toggle", Title: "服务日志与诊断信息", Desc: rowDesc, Clickable: true, HideChevron: true,
-				Control: func() { ui.Icon(c, ternary(expanded, kitui.IconDown, kitui.IconChev)).FontSize(14).TextColor(tok.Text3).Shrink(0) },
+				Control: func() {
+					ui.Icon(c, ternary(expanded, kitui.IconDown, kitui.IconChev)).FontSize(14).TextColor(tok.Text3).Shrink(0)
+				},
 				OnClick: func() {
 					m.Expanded = !m.Expanded
 					if m.Expanded {
@@ -286,7 +288,7 @@ func (a *Controller) serviceMonitorDetails(c *ui.Context) {
 			if !expanded {
 				return
 			}
-			ui.Column(c.Key("svc-diag-panel")).FillWidth().Padding(0, sp4, sp4, sp4).Gap(sp2).Children(func() {
+			ui.Column(c.Key("svc-diag-panel")).FillWidth().Padding(0, kitui.Sp4, kitui.Sp4, kitui.Sp4).Gap(kitui.Sp2).Children(func() {
 				if m.LastError != "" && m.State != "ready" {
 					kitui.Text(c, tok, "最近技术错误："+m.LastError, kitui.RoleMeta).LineHeight(1.5)
 				}
@@ -298,11 +300,11 @@ func (a *Controller) serviceMonitorDetails(c *ui.Context) {
 				if len(lines) > 8 {
 					lines = lines[len(lines)-8:]
 				}
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 					kitui.Text(c, tok, ternary(m.ShowRawLogs, "最近服务原始日志（已脱敏）：", "最近服务动态（已脱敏）："), kitui.RoleMeta).Grow(1).MinWidth(0)
 					kitui.SmallButton(c, tok, ternary(m.ShowRawLogs, "查看可读摘要", "查看原始日志"), nil, func() { m.ShowRawLogs = !m.ShowRawLogs })
 				})
-				ui.Column(c).FillWidth().Padding(sp3).Gap(4).Background(tok.Bg).Border(1, tok.Border).Radius(radius).Children(func() {
+				ui.Column(c).FillWidth().Padding(kitui.Sp3).Gap(4).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).Children(func() {
 					for _, line := range lines {
 						display, col := stripANSIEscapes(line), tok.Text2
 						if !m.ShowRawLogs {
@@ -316,7 +318,7 @@ func (a *Controller) serviceMonitorDetails(c *ui.Context) {
 								col = tok.Warning
 							}
 						}
-						ui.Text(c, display).Font(kitui.FontMono).FontSize(fsCaption).FontFeatures("tnum").TextColor(col).LineHeight(1.55)
+						ui.Text(c, display).Font(kitui.FontMono).FontSize(kitui.FSCaption).FontFeatures("tnum").TextColor(col).LineHeight(1.55)
 					}
 				})
 			})

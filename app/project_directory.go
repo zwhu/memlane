@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -38,7 +39,7 @@ func (a *App) accessClient() (ProjectControlClient, bool) {
 }
 
 func (a *App) projectAddMenu(c *ui.Context) {
-	readingAction(c, "新建项目", v4IconPlus, func() { a.openProjectCreation("") }).Size(28, 28).BorderWidth(0).Background(ui.Transparent)
+	readingAction(c, "新建项目", kitui.IconPlus, func() { a.openProjectCreation("") }).Size(28, 28).BorderWidth(0).Background(ui.Transparent)
 }
 
 func (a *App) reconcileProjectReading(oldProjects, oldCommon []Project) {
@@ -208,7 +209,7 @@ func (a *App) projectVisibilityMenu(c *ui.Context, item ui.Element, project Proj
 		if hidden {
 			label = "取消隐藏"
 		}
-		v4BuildMenu(m, []v4MenuItem{{
+		kitui.BuildMenu(m, []kitui.MenuItem{{
 			Label: label,
 			OnSelect: func() {
 				if err := a.setProjectHidden(project, !hidden); err != nil {
@@ -234,8 +235,8 @@ func (a *App) allProjectsDialog(c *ui.Context) {
 	}
 	_, h := c.Size()
 	maxListH := max(float32(180), h-240)
-	v4Dialog(c, &a.allProjectsOpen, v4DialogOptions{
-		Key: "all-projects-modal", Title: "全部项目", Width: v4DialogLarge,
+	kitui.Dialog(c, &tok.Tokens, &a.allProjectsOpen, kitui.DialogOptions{
+		Key: "all-projects-modal", Title: "全部项目", Width: kitui.DialogLarge,
 		Hint: "右键可清空项目通知或隐藏 / 恢复显示", CancelText: "关闭", HideConfirm: true,
 		Body: func() {
 			ui.Scroll(c.Key("all-projects-list")).FillWidth().MaxHeight(maxListH).MinHeight(0).TrackScroll(&a.allProjectsScroll).Children(func() {
@@ -252,10 +253,10 @@ func (a *App) allProjectsDialog(c *ui.Context) {
 						row.Children(func() {
 							open := ui.ButtonBase(c.Key("all-project-open-"+project.ID)).Role(ui.RoleButton).Label("打开项目："+project.Name).
 								Grow(1).MinWidth(0).Justify(ui.Start).AlignItems(ui.Center).Gap(10).Padding(sp2, sp1).Radius(radius).BorderWidth(0).Cursor(ui.CursorPointer)
-							open.Background(homeHoverColor(open, "all-project-surface", ui.Transparent, tok.Hover))
-							v4ButtonPress(open, 0.995)
+							open.Background(kitui.HoverColor(open, "all-project-surface", ui.Transparent, tok.Hover))
+							kitui.ButtonPress(open, 0.995)
 							open.Children(func() {
-								ui.Icon(c, v4IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
+								ui.Icon(c, kitui.IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
 								ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 									ui.Text(c, project.Name).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1).MaxLines(2)
 									path := project.Path
@@ -267,8 +268,8 @@ func (a *App) allProjectsDialog(c *ui.Context) {
 							}).OnClick(func() { a.allProjectsOpen = false; a.navigate("知识", index) })
 							if hidden {
 								ui.Row(c).Shrink(0).Gap(sp2).AlignItems(ui.Center).Children(func() {
-									v4Badge(c, "已隐藏", "")
-									v4SmallButton(c, "取消隐藏", nil, func() {
+									kitui.Badge(c, &tok.Tokens, "已隐藏", "")
+									kitui.SmallButton(c, &tok.Tokens, "取消隐藏", nil, func() {
 										if err := a.setProjectHidden(project, false); err != nil {
 											c.Toast(err.Error())
 										} else {

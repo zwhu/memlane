@@ -25,14 +25,14 @@ func settingsTabs(tok *kitui.Tokens, c *ui.Context, current *string, labels []st
 			displayLabels[n] = "记忆提炼"
 		}
 	}
-	ui.Row(c).Height(listHeaderH).FillWidth().Shrink(0).Padding(0, sp8).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Height(kitui.ListHeaderH).FillWidth().Shrink(0).Padding(0, kitui.Sp8).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Children(func() {
 		kitui.UnderlineTabs(c, tok, "settings-tabs", "设置分类", &selected, displayLabels, func() { *current = labels[selected] })
 	})
 }
 
 func settingsCard(tok *kitui.Tokens, c *ui.Context, title, description string, content func()) {
 	kitui.Group(c, tok, title, description, nil, func() {
-		ui.Column(c).FillWidth().Gap(sp2).Padding(sp3, sp4).Children(content)
+		ui.Column(c).FillWidth().Gap(kitui.Sp2).Padding(kitui.Sp3, kitui.Sp4).Children(content)
 	})
 }
 
@@ -42,7 +42,7 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 		a.access.SettingsSection = alias
 	}
 	settingsTabs(tok, c, &a.access.SettingsSection, []string{"记忆提炼", "Agent 连接", "服务", "通用"})
-	ui.Scroll(c.Key("global-settings-"+a.access.SettingsSection)).Grow(1).MinHeight(0).Padding(sp6, sp8, sp10, sp8).Background(tok.Bg).Children(func() {
+	ui.Scroll(c.Key("global-settings-"+a.access.SettingsSection)).Grow(1).MinHeight(0).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
 		kitui.GroupWrap(c, func() {
 			switch a.access.SettingsSection {
 			case "记忆提炼":
@@ -142,7 +142,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 	}
 	p := a.access.Directory.Projects[idx]
 	q := a.ProjectQueue(p)
-	ui.Scroll(c.Key("project-settings-"+p.ID)).Grow(1).MinHeight(0).TrackScroll(&q.Scroll).Padding(sp6, sp8, sp10, sp8).Background(tok.Bg).Children(func() {
+	ui.Scroll(c.Key("project-settings-"+p.ID)).Grow(1).MinHeight(0).TrackScroll(&q.Scroll).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
 		kitui.GroupWrap(c, func() {
 			a.projectQueueSection(c, p)
 			kitui.Group(c, tok, "项目信息", "", nil, func() {

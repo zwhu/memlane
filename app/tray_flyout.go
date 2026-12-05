@@ -3,6 +3,7 @@ package app
 import (
 	_ "embed"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 	"time"
 
@@ -10,7 +11,7 @@ import (
 	"github.com/zwhu/memlane/app/settings"
 )
 
-var v4IconWindow = v4IconSVG(`<rect x="3" y="4" width="14" height="12" rx="2"/><path d="M3 8h14"/>`)
+var v4IconWindow = kitui.IconSVG(`<rect x="3" y="4" width="14" height="12" rx="2"/><path d="M3 8h14"/>`)
 
 // 32x32 (@2x Retina) slim tilted Fusion H1 sea otter silhouettes (H1-C) with corner status dots.
 //
@@ -254,11 +255,11 @@ func (a *App) trayFlyoutHeader(c *ui.Context, dual settings.DualStateSummary) {
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
 		ui.Image(c, tok.BrandMark).Size(18, 18).Fit(ui.Contain).Shrink(0)
 		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(8).Children(func() {
-			v4StatusDot(c, dotState)
+			kitui.StatusDot(c, &tok.Tokens, dotState)
 			ui.Text(c, statusLabel).Font(fontUI).FontSize(fsFootnote).FontWeight(550).TextColor(tok.Text1).SingleLine()
 		})
 		trayIconButton(c, "tray-open-window", "打开主窗口", v4IconWindow, a.showWindowFromTray)
-		trayIconButton(c, "tray-open-search", "⌘K 搜索", v4IconSearch, func() {
+		trayIconButton(c, "tray-open-search", "⌘K 搜索", kitui.IconSearch, func() {
 			if a.HideTrayFlyoutFn != nil {
 				a.HideTrayFlyoutFn()
 			}
@@ -278,8 +279,8 @@ func trayIconButton(c *ui.Context, key, label string, icon *ui.SVG, fn func()) u
 	btn := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(label).Tooltip(label).
 		Cursor(ui.CursorPointer).Size(24, 24).Radius(radiusSmall).BorderWidth(0).
 		AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
-	btn.Background(homeHoverColor(btn, key+"-bg", ui.Transparent, tok.Hover))
-	v4ButtonPress(btn, 0.92)
+	btn.Background(kitui.HoverColor(btn, key+"-bg", ui.Transparent, tok.Hover))
+	kitui.ButtonPress(btn, 0.92)
 	icoCol := tok.Text2
 	if btn.Hovered() {
 		icoCol = tok.Text1
@@ -309,13 +310,13 @@ func (a *App) trayFlyoutDualStateSection(c *ui.Context, dual settings.DualStateS
 	row := ui.ButtonBase(c.Key("tray-dual-state")).Role(ui.RoleButton).Label(label).
 		Cursor(ui.CursorPointer).FillWidth().Padding(sp2, sp3).Gap(4).
 		BorderWidth(0, 0, 1, 0).BorderColor(surface.border).AlignItems(ui.Stretch).Justify(ui.Start)
-	row.Background(homeHoverColor(row, "tray-dual-state-bg", surface.bg, tok.Hover))
+	row.Background(kitui.HoverColor(row, "tray-dual-state-bg", surface.bg, tok.Hover))
 	row.Children(func() {
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				v4StatusDot(c, dotState)
+				kitui.StatusDot(c, &tok.Tokens, dotState)
 				ui.Text(c, title).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text1).SingleLine().Grow(1).MinWidth(0)
-				ui.Icon(c, v4IconChev).FontSize(12).TextColor(tok.Text3).Shrink(0)
+				ui.Icon(c, kitui.IconChev).FontSize(12).TextColor(tok.Text3).Shrink(0)
 			})
 			if details != "" {
 				ui.Text(c, details).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text1).LineHeight(1.4)
@@ -351,7 +352,7 @@ func (a *App) trayFlyoutComponentsSection(c *ui.Context) {
 
 func trayCompRow(c *ui.Context, name, dotState, metric string, metricColor ui.Color) {
 	ui.Row(c).FillWidth().MinHeight(20).AlignItems(ui.Center).Gap(8).Children(func() {
-		v4StatusDot(c, dotState)
+		kitui.StatusDot(c, &tok.Tokens, dotState)
 		ui.Text(c, name).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text1).SingleLine()
 		ui.Spacer(c)
 		ui.Text(c, metric).Font(fontMono).FontSize(fsCaption).FontWeight(400).FontFeatures("tnum").TextColor(metricColor).SingleLine()
@@ -362,13 +363,13 @@ func (a *App) trayQueueActionRow(c *ui.Context, key, bgKey, ariaLabel, dotState,
 	row := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(ariaLabel).
 		Cursor(ui.CursorPointer).FillWidth().MinHeight(trayAlertRowHeight).Padding(4, 8).Gap(8).
 		Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Start)
-	row.Background(homeHoverColor(row, bgKey, ui.Transparent, tok.Hover))
-	v4ButtonPress(row, 0.99)
+	row.Background(kitui.HoverColor(row, bgKey, ui.Transparent, tok.Hover))
+	kitui.ButtonPress(row, 0.99)
 	row.Children(func() {
-		v4StatusDot(c, dotState).Margin(0, 0, 0, 0)
+		kitui.StatusDot(c, &tok.Tokens, dotState).Margin(0, 0, 0, 0)
 		ui.Text(c, name).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().Padding(0, 0, 0, 0).Grow(1).MinWidth(0)
-		v4Badge(c, badgeText, badgeTone)
-		ui.Icon(c, v4IconChev).FontSize(12).TextColor(tok.Text4).Shrink(0)
+		kitui.Badge(c, &tok.Tokens, badgeText, badgeTone)
+		ui.Icon(c, kitui.IconChev).FontSize(12).TextColor(tok.Text4).Shrink(0)
 	}).OnClick(func() {
 		a.showWindowFromTray()
 		if projectIndex >= 0 {
@@ -383,7 +384,7 @@ func (a *App) trayFlyoutAlertsSection(c *ui.Context) {
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
 		if len(summary.Alerts) == 0 {
 			ui.Row(c).FillWidth().MinHeight(24).AlignItems(ui.Center).Gap(8).Children(func() {
-				v4StatusDot(c, "ok")
+				kitui.StatusDot(c, &tok.Tokens, "ok")
 				ui.Text(c, "所有项目消息状态正常").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine()
 			})
 		} else {
@@ -428,19 +429,19 @@ func (a *App) trayFlyoutQuickSettingsSection(c *ui.Context) {
 	}
 	ui.Column(c.Key("tray-settings")).FillWidth().Padding(sp2, sp3).Gap(sp1).Children(func() {
 		settingRow(28, "外观", func() {
-			v4Segmented(c, "tray-appearance", "外观模式", &selected, []string{"跟随系统", "浅色", "深色"}, func() {
+			kitui.Segmented(c, &tok.Tokens, "tray-appearance", "外观模式", &selected, []string{"跟随系统", "浅色", "深色"}, func() {
 				a.setAppearancePreference(appearanceModes[selected])
 				notifyUpdate()
 			})
 		})
 		settingRow(26, "退出时保持后台运行", func() {
-			v4Switch(c, "tray-keep-alive", &keepAlive, "", func() {
+			kitui.Switch(c, &tok.Tokens, "tray-keep-alive", &keepAlive, "", func() {
 				a.SetKeepAliveOnQuit(keepAlive)
 				notifyUpdate()
 			}).Label("退出时保持后台运行开关")
 		})
 		settingRow(26, "登录时静默启动", func() {
-			v4Switch(c, "tray-open-at-login", &openAtLogin, "", func() {
+			kitui.Switch(c, &tok.Tokens, "tray-open-at-login", &openAtLogin, "", func() {
 				a.ToggleOpenAtLogin(openAtLogin)
 				notifyUpdate()
 			}).Label("登录时静默启动开关")
@@ -459,15 +460,15 @@ func trayNavLink(c *ui.Context, key, label string, fn func()) ui.Element {
 	btn := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(label).
 		Cursor(ui.CursorPointer).FillWidth().MinHeight(26).Padding(4, 4).Gap(sp2).
 		Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Start)
-	btn.Background(homeHoverColor(btn, key+"-bg", ui.Transparent, tok.Hover))
-	v4ButtonPress(btn, 0.99)
+	btn.Background(kitui.HoverColor(btn, key+"-bg", ui.Transparent, tok.Hover))
+	kitui.ButtonPress(btn, 0.99)
 	txtCol, chevCol := tok.Text2, tok.Text4
 	if btn.Hovered() {
 		txtCol, chevCol = tok.Text1, tok.Text2
 	}
 	btn.Children(func() {
 		ui.Text(c, label).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(txtCol).SingleLine().Grow(1).MinWidth(0)
-		ui.Icon(c, v4IconChev).FontSize(12).TextColor(chevCol).Shrink(0)
+		ui.Icon(c, kitui.IconChev).FontSize(12).TextColor(chevCol).Shrink(0)
 	}).OnClick(fn)
 	return btn
 }
@@ -483,8 +484,8 @@ func (a *App) trayFlyoutFooter(c *ui.Context) {
 		primaryBtn := ui.ButtonBase(c.Key("tray-quit-primary")).Role(ui.RoleButton).Label(primaryLabel).
 			Cursor(ui.CursorPointer).FillWidth().Height(28).Padding(0, sp3).
 			Radius(radius).Border(1, tok.BorderStrong).AlignItems(ui.Center).Justify(ui.Center)
-		primaryBtn.Background(homeHoverColor(primaryBtn, "tray-quit-bg", tok.Fill1, tok.Hover))
-		v4ButtonPress(primaryBtn, 0.98)
+		primaryBtn.Background(kitui.HoverColor(primaryBtn, "tray-quit-bg", tok.Fill1, tok.Hover))
+		kitui.ButtonPress(primaryBtn, 0.98)
 		primaryBtn.Children(func() {
 			ui.Text(c, primaryLabel).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine()
 		}).OnClick(func() { a.requestQuit(!keepAlive) })
@@ -493,8 +494,8 @@ func (a *App) trayFlyoutFooter(c *ui.Context) {
 			hardBtn := ui.ButtonBase(c.Key("tray-quit-hard")).Role(ui.RoleButton).Label("彻底停止并退出").
 				Cursor(ui.CursorPointer).FillWidth().Height(24).Padding(0, sp2).
 				Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Center)
-			hardBtn.Background(homeHoverColor(hardBtn, "tray-quit-hard-bg", ui.Transparent, tok.Danger.Alpha(0.10)))
-			v4ButtonPress(hardBtn, 0.98)
+			hardBtn.Background(kitui.HoverColor(hardBtn, "tray-quit-hard-bg", ui.Transparent, tok.Danger.Alpha(0.10)))
+			kitui.ButtonPress(hardBtn, 0.98)
 			hardBtn.Children(func() {
 				ui.Text(c, "彻底停止并退出").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Danger).SingleLine()
 			}).OnClick(a.openForceQuitConfirm)

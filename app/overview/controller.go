@@ -173,7 +173,7 @@ func (a *ControllerOf[T]) Load() {
 			Day: v.Day, Offset: v.Offset, ActivityLimit: v.ActivityLimit, AllProjects: v.AllProjects, ActivityExpanded: v.ActivityExpanded, Scroll: v.Scroll, SidebarScroll: v.SidebarScroll, LastNavIndY: v.LastNavIndY,
 			KnowledgeScroll: v.KnowledgeScroll, ActivityScroll: v.ActivityScroll, SearchHistory: v.SearchHistory,
 			SnapshotVersion: v.SnapshotVersion + 1,
-			PageRun: v.PageRun, KnowledgeRun: v.KnowledgeRun, ActivityRun: v.ActivityRun}
+			PageRun:         v.PageRun, KnowledgeRun: v.KnowledgeRun, ActivityRun: v.ActivityRun}
 	}
 	timeout := 90 * time.Second
 	if a.BootstrapTimeout != nil {
