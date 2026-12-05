@@ -59,8 +59,7 @@
 | [管理页核对提炼结果超时](engineering/project-extraction-reconcile-timeout-20261130.md) | 项目级重试的引入与漏验原因、历史提炼回执的判断依据，以及长提炼期间 22 条原记录的日常实窗验收 |
 | [工具补图阻塞采集](engineering/tool-graph-capture-timeout-20261130.md) | 会话锁冲突的引入与漏检原因、日常实例并发验收、7 条超时问答恢复结果，以及取消状态提前完成的待办 |
 | [个人库位置与迁移](engineering/database-location-todo.md) | 历史迁移与回滚、原生默认库及旧库保护 |
-| [四表收敛记录](engineering/database-consolidation-todo.md) | v23 收敛分批记录与验收 |
-| [四表 DDL](engineering/database-four-table-design.sql) | Domain v29 表、索引、视图及触发器 |
+| [单库 v30 DDL](../core/domain/unified_schema.sql) | Unified Schema v30：11 张窄业务表 + 1 张统一 `search_fts` FTS5（0 视图 / 0 触发器） |
 | [agent-workflow-efficiency-retrospective-20261125.md](engineering/agent-workflow-efficiency-retrospective-20261125.md) | `v0.1.0-beta.3` 多 Agent 研发、双审与 UTM 验收耗时复盘及提速改进方案 |
 | [beta-install-issues.md](engineering/beta-install-issues.md) | Beta 安装问题、根因、修复与 UTM 复验边界 |
 | [defect-postmortems.md](engineering/defect-postmortems.md) | 近期关键缺陷复盘汇总（登录启动窗、画像文档误入项目队列、Codex 重试通知） |

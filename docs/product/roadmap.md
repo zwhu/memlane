@@ -4,27 +4,22 @@
 
 ---
 
-## 业务数据库
+## 统一单库与原生记忆引擎
 
-- [x] 日常库在 v23 收敛为四张物理表，当前 Domain Schema 为 **v29**。v26 增加四个调度诊断字段，v28 回填历史显式归档，v29 退役文件读取派生索引。 [收敛与验收记录](../engineering/database-consolidation-todo.md) · [当前 DDL](../engineering/database-four-table-design.sql)
-
-- [x] 原生新库默认 `~/.memlane/library-native`，开发与桌面按运行配置共用同一库。历史 `~/.memlane/library` 只读保护。 [迁移与回滚](../engineering/database-location-todo.md)
-
-## 原生记忆引擎
-
-- [x] **Native Schema v7**。v4 退役静态代码图谱，v5 将核验过的来源短语纳入 FTS5，v6 退役向量检索和 `graph_vec`，保留词法检索、普通知识图谱与工具补图。v7 增加会话提炼暂存。 [v4](../../core/engine/native/migration_v4.go) · [v5](../../core/engine/native/migration_v5.go) · [v6](../../core/engine/native/migration_v6.go) · [v7 暂存结构](../../core/engine/native/session_work.sql)
+- [x] **Unified Schema v30 单库收口（`memlane.sqlite3`）**：合并原双 SQLite 库与四表 STI 为统一单库，含 11 张窄业务表 + 1 张统一 `search_fts` FTS5 虚表（0 视图 / 0 触发器），由 `WriteCoordinator` 与 `core/engine.SQLiteHandles` 共享事务与读写池。v30 前在线/离线迁移代码已退役；全仓零向量 RAG、零 `modernc.org/sqlite/vec` 依赖、零静态代码图谱。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [单库打开守卫](../../core/domain/unified_store.go) · [共享事务句柄](../../core/engine/tx_handles.go)
+- [x] 原生新库默认 `~/.memlane/library-native/memlane.sqlite3`，开发与桌面按运行配置共用同一库。历史 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及非 v30 旧库只读保护，启动拒绝打开。[迁移与回滚](../engineering/database-location-todo.md)
 
 ### 本期检索精简待办（2026-12-03）
 
-- [x] 提炼时核验来源原话，按条目 ID 与角色匹配后写入 FTS5，召回展示记忆结论。 [来源短语回归](../../core/engine/native/source_phrases_test.go)
-- [x] 普通 Hook 自动召回最多 5 条有权读取的相关提炼记忆，零命中留空。 [普通 Hook 回归](../../core/gateway/recall_1b_2b_test.go)
-  - [x] 压缩恢复独立组装近期问答并去重，随后普通召回零命中时留空。 [连续回归](../../core/gateway/recall_1b_2b_test.go)
-- [x] 移除向量相似度查询，由 FTS5 与普通知识图谱提供直接命中及一跳来源扩展。 [原生检索](../../core/engine/native/search.go) · [图谱召回回归](../../core/engine/native/graph_recall_regression_test.go)
-- [x] 移除向量生成、回填、持久化及运行配置，原生 v6 卸载历史派生向量数据。 [v6 迁移](../../core/engine/native/migration_v6.go)
-- [x] 退役静态代码图谱设置、任务、图谱入口及 `mode=code`。 [桌面图谱](../../app/graph/view.go) · [MCP 工具定义](../../core/gateway/mcp/tools.go)
-- [x] 迁移历史静态代码图谱派生数据与项目绑定，保留普通知识与会话。 [原生 v4 迁移回归](../../core/engine/native/migration_v4_test.go)
-- [x] 退役 `query_file_reads` 与文件读取派生索引，保留原始 Trace 和 `read_archive`。自动 Trace 入库前检查工具设置、自动处理权限及信号强度。 [迁移](../../core/domain/migration_v29.go) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
-- [x] 受管 `memlane-recall` Skill 指导 Agent 改词、追查组件依赖及通过 `read_archive` 核对原话。 [Skill](../../engine/skills/memlane-recall/SKILL.md)
+- [x] 提炼时核验来源原话，按条目 ID 与角色匹配后写入统一 `search_fts`，召回展示记忆结论。[来源短语](../../core/engine/native/source_phrases.go)
+- [x] 普通 Hook 自动召回最多 5 条有权读取的相关提炼记忆，零命中留空。[普通 Hook 回归](../../core/gateway/recall_1b_2b_test.go)
+  - [x] 压缩恢复独立组装近期问答并去重，随后普通召回零命中时留空。[连续回归](../../core/gateway/recall_1b_2b_test.go)
+- [x] 移除向量相似度查询，由统一 `search_fts`（FTS5）与普通知识图谱提供直接命中及一跳来源扩展。[原生检索](../../core/engine/native/v30_search.go) · [单库引擎回归](../../core/engine/native/v30_engine_test.go)
+- [x] 移除向量生成、回填、持久化、运行配置及 `modernc.org/sqlite/vec` 依赖。[单库 v30 DDL](../../core/domain/unified_schema.sql)
+- [x] 退役静态代码图谱设置、任务、图谱入口及 `mode=code`。[桌面图谱](../../app/graph/view.go) · [MCP 工具定义](../../core/gateway/mcp/tools.go)
+- [x] 退役历史静态代码图谱派生数据与 v30 前迁移路径，保留普通知识与会话。
+- [x] 退役 `query_file_reads` 与文件读取派生索引，保留原始 Trace 和 `read_archive`。自动 Trace 入库前检查工具设置、自动处理权限及信号强度。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
+- [x] 受管 `memlane-recall` Skill 指导 Agent 改词、追查组件依赖及通过 `read_archive` 核对原话。[Skill](../../engine/skills/memlane-recall/SKILL.md)
 
 ### 写入时去重
 
@@ -52,7 +47,7 @@
 
 ## P2 · 性能与体积优化
 
-- [x] **会话提炼防饿死调度。** 同会话批次按 FIFO 处理，单次领取按完整轮次限量，同数据集其他会话可在切片之间运行。调度按大小分档，并对等候过久的首片和续片提权。隔离基准使用真实 Go 调度和 SQLite 领取与结项，以每窗 41 秒继承历史案例的模型用时。候选 A/B 各连续运行 3 次，结果一致。同步就绪场景的模型基线 → 候选为 `S_wait` 343 → 0 秒、`L_max_hold` 328 → 82 秒、`both_done` 384 → 369 秒。中途到达场景为 825 → 72 秒、820 → 82 秒、876 → 861 秒。这些数字是调度模拟口径，实际模型和磁盘耗时另计。 [基准](../../core/gateway/inbox_scheduler_benchmark_test.go) · [调度规则](../architecture/memory-extraction-pipeline.md)
+- [x] **会话提炼防饿死调度。** 同会话批次按 FIFO 处理，单次领取按完整轮次限量，同数据集其他会话可在切片之间运行。调度按大小分档，并对等候过久的首片和续片提权。隔离基准使用真实 Go 调度和 SQLite 领取与结项，以每窗 41 秒继承历史案例的模型用时。候选 A/B 各连续运行 3 次，结果一致。同步就绪场景的模型基线 → 候选为 `S_wait` 343 → 0 秒、`L_max_hold` 328 → 82 秒、`both_done` 384 → 369 秒。中途到达场景为 825 → 72 秒、820 → 82 秒、876 → 861 秒。这些数字是调度模拟口径，实际模型和磁盘耗时另计。[调度实现](../../core/gateway/inbox_worker.go) · [调度规则](../architecture/memory-extraction-pipeline.md)
 - ~~评估 Agent 快速模型提炼的实际收益，包括整批耗时、短会话等待、失败重试和关键经验召回。~~ 暂缓，现阶段这项评估作用有限。[模型选择与启用契约](../architecture/agent-effective-model-contract-20261118.md)
 
 - [ ] **复测原生冷启动与大项目首屏。** 启动时阻塞显示和首屏前预热已调整。复测从启动到可见首帧、从选择大项目到首批内容可读的时间，按当前耗时决定后续优化。[首屏测量口径](../research/native-first-screen-performance-20261122.md) · [启动调度回归](../../app/cold_start_scheduling_test.go)

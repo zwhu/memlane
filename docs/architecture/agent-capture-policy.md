@@ -4,7 +4,7 @@
 
 ## 工具状态、留存和慢查
 
-工具结果状态记录在 `content.status`。宿主明确失败优先，随后采用可信的结构化 shell 退出码，再采用宿主明确成功。确认直接执行 `grep`、`rg` 或 `diff` 时，退出码 1 按无匹配或存在差异处理。Codex 的 Bash、`exec_command`、shell 若只返回 stdout，状态为 `unknown`，正文中的失败词和伪退出码不参与判断。Domain v29 退役文件读取派生索引，既有读取 Trace 仍可按权限回读。 [状态判定](../../core/hooks/trace_outcome.go)
+工具结果状态记录在 `content.status`。宿主明确失败优先，随后采用可信的结构化 shell 退出码，再采用宿主明确成功。确认直接执行 `grep`、`rg` 或 `diff` 时，退出码 1 按无匹配或存在差异处理。Codex 的 Bash、`exec_command`、shell 若只返回 stdout，状态为 `unknown`，正文中的失败词和伪退出码不参与判断。统一单库 v30 不建立文件读取派生索引，既有读取 Trace 仍可按权限回读。 [状态判定](../../core/hooks/trace_outcome.go)
 
 Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权限和内容验证后再次过滤自动请求，覆盖 Pi 和旧客户端。手动采集与 MCP `remember` 仍可显式保存这些工具材料。
 
@@ -69,7 +69,7 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 
 #### 1. 一条汇总记录代表什么
 
-在现有 `conversation` 增加记录类型 `archive_session`。唯一键为 `(dataset_id, agent_id, user_id, session_id)`。数据集用 `CatalogIdentityKey` 统一合法 UUID 的历史拼写，其他标识保持原值。消息行是重建依据，问答和工具正文只保存在消息行。引擎目录行 `record_kind='session'` 继续独立维护，目录发布会按数据集替换这些行，且其唯一键没有 Agent 这一维。[库结构](../engineering/database-four-table-design.sql) · [目录写入](../../core/domain/catalog_publish.go) · [身份规范化](../../core/domain/registry.go)
+在统一单库 v30 中，归档会话汇总由独立物理表 `sessions` 承载，消息原文与采集/提炼状态保存在 `messages`（历史 v24–v29 曾存于 `conversation` 表的 `archive_session` 记录类型）。数据集用 `CatalogIdentityKey` 统一合法 UUID 的历史拼写，其他标识保持原值。消息行是重建依据，问答和工具正文只保存在消息行。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [身份规范化](../../core/domain/registry.go)
 
 | 汇总内容 | 取值与用途 |
 | --- | --- |
@@ -102,7 +102,7 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 
 #### 4. 从 v23 日常库切换
 
-1. **演练结构升级。** v23 把允许的 `record_kind` 写入了 `CHECK`，当前已发布库也有显式版本校验。为下一可用版本增加迁移入口，事务内按新定义建表、显式复制原列和 `message_row_id`，重建依赖索引、视图、触发器，校验后再发布版本。测量停写时间和临时磁盘峰值。在空库、v23 同源快照以及支持的更早版本上验证四张业务表、全部历史 ID、外键与回执。[版本校验](../../core/domain/store_version.go) · [SQLite 的表结构迁移流程](https://www.sqlite.org/lang_altertable.html#making_other_kinds_of_table_schema_changes)
+1. **演练结构升级（历史 v24 记录；v30 前迁移已退役）。** 早期 v23→v24 曾在事务内重建 `conversation` 表与依赖索引、视图和触发器并校验版本；当前 Unified v30 单库已将 `sessions` 与 `messages` 拆分为独立窄表（0 视图 / 0 触发器），由 [单库打开守卫](../../core/domain/unified_store.go) 校验版本。[SQLite 的表结构迁移流程](https://www.sqlite.org/lang_altertable.html#making_other_kinds_of_table_schema_changes)
 2. **原子回填。** v24 在改表的同一个 SQLite 写事务中从原消息生成汇总，装好增量维护触发器，最后发布版本。其他连接只能看到完整的 v23 或 v24。进程中断后，SQLite 回滚整次迁移，重启从头回填。获取写锁前已提交的归档参与回填，之后提交的归档由触发器维护。这个实现适合当前日常库规模。若单次写锁时间超出可用停服窗口，再拆分为带游标、可续跑的后台回填。
 3. **用完整响应核对两种读法。** 候选和旧版从同一快照分别运行，逐字段比较跨项目列表、分页、预览、详情和搜索。网关默认用汇总，设置 `MEMLANE_RAW_SESSIONS_FROM_MESSAGES=1` 后重启会切回按消息聚合的读法。两种读取模式共用同一套写入逻辑，消息和汇总在同一事务内提交。
 4. **可恢复地回退。** 升级前验证备份可读并保存版本。读结果异常时在兼容新结构的网关内切回旧查询，原文和新写入继续保留。v23 程序会拒绝更高版本库。需要回退二进制时，先保全升级后的新增记录，只有在可完整回放新增归档、删除及授权变更并通过对账时才恢复旧版备份，否则继续用兼容新结构的旧查询，向前修复。旧查询保留到迁移和日常验收通过，之后只保留按原文重建、对账所需的代码。
@@ -126,13 +126,13 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 
 **建议预算，供实施验收。** 采用同源快照、同一机器、相同请求交替对照。热读至少 50 对，单列冷启动首读和并发采集时的 P95。首屏 30 条和单会话详情各以 P50 ≤35 ms、P95 ≤70 ms 为目标。搜索 `btw` 先以 P50 ≤160 ms 为目标，无结果查询的 P95 以同轮基线为上限，记录波动。单条归档提交 P95 的增量上限建议取 1 ms 与基线的 15% 中较大者。同步记录批量回填的最长持锁时间、WAL 峰值、库体积与 UI 可操作时间。17 ms 和 19 ms 只证明此前实验的热读潜力，写入和迁移指标尚待实测。
 
-存储迁移和网关切读按跨层切片交付。每批运行增量门禁，候选冻结后统一跑全量门禁。任何对账差异先保留旧读。同一具体问题累计第四次验收仍失败，按仓库规则保留证据并停止该问题的实施。[原文与清除回归](../../core/gateway/raw_archive_test.go) · [历史与主体回归](../../core/gateway/raw_session_history_test.go) · [标题与搜索回归](../../core/gateway/codex_thread_names_test.go) · [工程门禁](../engineering/workflow.md)
+存储迁移和网关切读按跨层切片交付。每批运行增量门禁，候选冻结后统一跑全量门禁。任何对账差异先保留旧读。同一具体问题累计第四次验收仍失败，按仓库规则保留证据并停止该问题的实施。[原文与清除回归](../../core/gateway/raw_archive_test.go) · [历史与主体回归](../../core/gateway/raw_session_history_test.go) · [工程门禁](../engineering/workflow.md)
 
-### v24 迁移演练与已知边界
+### v24 迁移演练与已知边界（历史基准）
 
-2026-12-02，从 v23 日常库冻结快照升级。四张业务表的原记录逐列对账，保留 44,595 条原 `conversation` 记录及行号，新增 209 条汇总。唯一预期的全局行变化是升级时间。外键与 SQLite 完整性检查通过。在写入 WAL 时强制终止升级，重新查询得到原 v23 数据，随后重新打开可完成升级。空库、受支持的早期版本和重复打开另有存储层回归。[升级实现](../../core/domain/archive_sessions_migration.go) · [迁移回归](../../core/domain/archive_sessions_migration_test.go)
+2026-12-02，从 v23 日常库冻结快照升级。原记录逐列对账，保留 44,595 条原会话记录及行号，新增 209 条汇总。外键与 SQLite 完整性检查通过。在写入 WAL 时强制终止升级，重新查询得到原 v23 数据，随后重新打开可完成升级。现行单库 v30 结构见 [单库 v30 DDL](../../core/domain/unified_schema.sql)。
 
-这份快照首次打开并完成升级用时 3.95 秒，再打开为 20 ms。主库文件从 228.71 MiB 增至 344.96 MiB，其中约 153 MiB 是 SQLite 可复用的空闲页。每 10 ms 采样，WAL 最大 180.85 MiB，主库和 WAL 合计额外占用的最高观测值为 297.10 MiB。按全库规模计算迁移空间，升级前备份另占空间。批量清除 3,771 条消息的专项测试中，在第 1,000 条注入失败可同时恢复原文与汇总，同名的另一位用户始终可读。[批量清除与回滚](../../core/domain/archive_session_summary_test.go)
+这份快照首次打开并完成升级用时 3.95 秒，再打开为 20 ms。主库文件从 228.71 MiB 增至 344.96 MiB，其中约 153 MiB 是 SQLite 可复用的空闲页。每 10 ms 采样，WAL 最大 180.85 MiB，主库和 WAL 合计额外占用的最高观测值为 297.10 MiB。按全库规模计算迁移空间，升级前备份另占空间。批量清除 3,771 条消息的专项测试中，在第 1,000 条注入失败可同时恢复原文与汇总，同名的另一位用户始终可读。[原文清除与回执](../../core/domain/capture_archive_delete.go)
 
 在同一 v23 快照上对比旧版与最终候选，用同一份冻结的 Codex 名称索引。每条读请求预热两次，之后随机打乱场景顺序，交替执行 50 对。数据取自离线网关的实际 handler，不包含模型、网络或桌面绘制。54 个分页、预览、历史与搜索响应的完整业务字段及数组顺序一致，分页游标用来继续翻页。
 
@@ -145,11 +145,11 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 | 搜索 `a` | 114 / 132 ms | 31 / 39 ms |
 | 大会话追加，150 对 | 9.55 / 13.51 ms | 4.07 / 9.18 ms |
 
-读进程重启后的首次首屏为 1,146 / 27 ms（旧／新），操作系统文件缓存未清空。每约 100 ms 发起一次后台写入时，连续 50 次首屏的 P95 为 344 / 20 ms。长会话写入变快的原因还包括采集时的删除检查：初版 v24 即使有索引，SQLite 仍可能扫描同主体的大量正常消息。固定同库、同触发器，显式命中删除标记索引后，另 150 次真实归档的 P95 从 18.55 ms 降至 6.68 ms。重复提交均返回已有回执。首次实现与并行编译同时测得首屏 P95 307 ms，收口后正式测量错开了编译；这里的值适用于这份快照和测量条件。[归档入库检查](../../core/domain/capture.go) · [会话目录](../../core/gateway/raw_archive.go) · [批量预览](../../core/gateway/raw_children.go)
+读进程重启后的首次首屏为 1,146 / 27 ms（旧／新），操作系统文件缓存未清空。每约 100 ms 发起一次后台写入时，连续 50 次首屏的 P95 为 344 / 20 ms。长会话写入变快的原因还包括采集时的删除检查：初版 v24 即使有索引，SQLite 仍可能扫描同主体的大量正常消息。固定同库、同触发器，显式命中删除标记索引后，另 150 次真实归档的 P95 从 18.55 ms 降至 6.68 ms。重复提交均返回已有回执。首次实现与并行编译同时测得首屏 P95 307 ms，收口后正式测量错开了编译；这里的值适用于这份快照和测量条件。[归档入库检查](../../core/domain/capture.go) · [会话目录](../../core/gateway/raw_archive.go) · [列表与预览查询](../../core/gateway/raw_records.go)
 
 日常库已升级到 v24，切换后有 210 条汇总，网关和记忆引擎均恢复就绪。日常窗口中，Codex 主会话显示真实标题；打开两条 `btw` 中的一条，可读 1 轮问答与全部 5 条工具记录，再返回主会话。当前项目搜索 `btw` 得到 19 个关键词结果，点首项能打开对应原文。增量与全量工程门禁均通过。
 
-历史无连字符 UUID 导致的正文漏召回已修复。正文搜索通过 `idx_capture_messages_archive` 做松散索引跳扫，以 `CatalogIdentityKey` 匹配历史 UUID 拼写，保持数据集、会话、Agent 与用户隔离。非 UUID 按原标识区分，已删除或缺失正文的归档不会命中。 [查询实现](../../core/gateway/search_reading_graph.go) · [等价匹配与索引回归](../../core/gateway/search_uuid_raw_body_test.go)
+历史无连字符 UUID 导致的正文漏召回已修复。正文搜索以 `CatalogIdentityKey` 匹配历史 UUID 拼写，保持数据集、会话、Agent 与用户隔离。非 UUID 按原标识区分，已删除或缺失正文的归档不会命中。[查询实现](../../core/gateway/search_reading_graph.go)
 
 ## 后续宿主如何接入
 

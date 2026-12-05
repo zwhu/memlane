@@ -24,8 +24,8 @@
    - 升级 Memlane 二进制即自动升级全部 Hook 逻辑，彻底消灭多代旧插件降级兼容分支与历史插件清单快照。
 3. **产品与状态模型边界（极简两层模型，砍掉重型消息/补采状态机）**
    - 内容流收敛为极简两层：**原始采集记录（Capture） → 结构化记忆（Memory）**。
-   - 宿主上报后，Go 网关校验项目与权限，在同一事务中将获准的问答、工具原文及当时的投递决定写入 `conversation` 的消息行。schema v10 起，桌面可立即阅读已接收的会话。待投递材料由 worker 按消息领取，同一数据集的重提炼串行，不同项目可并行。多 worker 配置给快写入保留至少一个执行槽。自动 Trace 在写入前先检查项目生效设置和自动处理权限（L1），再跳过低信号调用（L2）。只有通过判断的候选进入隐私检查，命中才产生过滤审计。获准保存的自动工具记录作为会话证据投递到原生引擎。手动采集和显式保存沿用各自规则。手动工具建图限于缓存中仍可处理的已预览范围。桌面知识目录的发布阶段与最近可见快照记在 `catalog` 的同一条数据集记录。
-   - 异常仅表达“最近失败原因 + 一键重试”，不再维护重型消息运营后台；当 `Ingest` + `Extract` 已全部成功、仅最后的目录发布失败时，独立记录至 `catalog.publish_phase` 和 `catalog.publish_error`（重试仅重跑目录发布，零重调 LLM）。
+   - 宿主上报后，Go 网关校验项目与权限，在同一事务中将获准的问答、工具原文及当时的投递决定写入 `messages` 表并同步维护 `sessions` 汇总，桌面可立即阅读已接收的会话。待投递材料由 worker 按消息领取，同一数据集的重提炼串行，不同项目可并行。多 worker 配置给快写入保留至少一个执行槽。自动 Trace 在写入前先检查项目生效设置和自动处理权限（L1），再跳过低信号调用（L2）。只有通过判断的候选进入隐私检查，命中才产生过滤审计。获准保存的自动工具记录作为会话证据投递到原生引擎。手动采集和显式保存沿用各自规则。手动工具建图限于缓存中仍可处理的已预览范围。
+   - 异常仅表达“最近失败原因 + 一键重试”，不再维护重型消息运营后台。统一单库 v30 中，记忆、图谱、词法索引、组回执与原文处理状态在同一次 `WriteCoordinator` 事务内原子提交，提交后即可召回与浏览，不再需要独立的跨库目录发布阶段；单组失败重试依据已提交组回执复用前序小组结果，零重调已通过小组的 LLM。
 4. **记忆引擎边界（引擎无关 6 组原语）**
    - Go 领域层与接入网关经由 `core/engine` 的 `MemoryEngine` 接口交互，引擎内部实现保持隔离。
    - 唯一运行实现为内嵌的 `core/engine/native`。配置 `Engine == ""` 时默认 `native`，显式配置 `cognee` 返回退役错误。
@@ -47,8 +47,8 @@
   kit/daemon        .service-owner flock 单实例锁、Setsid 进程组守护、日志截尾与退出策略
 
 =========================== Memlane 领域与应用层 (Go 单二进制) ===========================
-  core/engine       引擎无关抽象接口 MemoryEngine（6 原语）+ 进程内原生实现 core/engine/native
-  core/domain       极简两层模型、项目注册与独立主体 ACL、单点私有 SQLite WAL (memlane.sqlite3)
+  core/engine       引擎无关抽象接口 MemoryEngine（6 原语）+ 共享句柄 SQLiteHandles + 原生实现 core/engine/native
+  core/domain       极简两层模型、项目注册与独立主体 ACL、统一单库 v30 (memlane.sqlite3) 与 WriteCoordinator
   core/gateway      本地唯一入口：/api/* (/v1/*)、/ingest、/recall、/mcp、/v1/chat/completions
   core/profiles     各 AI 来源独立用户画像导出与存储
   core/hooks        方案 C 宿主 Hook 事件解析与无状态转发
@@ -111,21 +111,22 @@
 
 **原生引擎能力**：
 
-- **检索范围**涵盖 FTS5 记忆和授权知识图谱。原生 v4 退役静态代码结构索引。 [迁移](../../core/engine/native/migration_v4.go) · [检索](../../core/engine/native/search.go)
-- **`tool_graph=true`**：原生实现 `ToolGraphPreviewer`、`ToolGraphBatchEngine` 与 `Extract(tool_graph)`。`raw_entries` 以 `tool_graph_state`、`tool_graph_doc_id`、`tool_graph_op_id` 维护独立于 `distill_state` 的水位。补图保留源 `node_set` 标签并与 `tool_graph` 合并，空图标记为 `skipped`。重启时将未提交的 `staged` 释放回 `pending`。图谱清理按文档溯源回收失去有效来源的边和无边实体。[工具图谱](../../core/engine/native/tool_graph.go) · [引擎恢复](../../core/engine/native/model.go) · [图谱溯源](../../core/engine/native/graph.go)
+- **检索范围**涵盖统一 `search_fts`（FTS5）记忆和授权知识图谱；全仓零静态代码图谱、零向量 RAG、零 `modernc.org/sqlite/vec` 依赖。[检索](../../core/engine/native/v30_search.go)
+- **`tool_graph=true`**：原生实现 `ToolGraphPreviewer`、`ToolGraphBatchEngine` 与 `Extract(tool_graph)`。`messages.meta_json` 中的 `tool_graph` 维护独立于会话提炼的水位，批次意图与回执记在 `ops_records`。补图保留源 `node_set` 标签并与 `tool_graph` 合并，空图标记为 `skipped`。重启时将未提交的 `staged` 释放回 `pending`。图谱清理按文档溯源回收失去有效来源的边和无边实体。[工具图谱](../../core/engine/native/tool_graph.go) · [引擎恢复](../../core/engine/native/model.go) · [图谱边与溯源](../../core/engine/native/v30_graph_edges.go)
 
 **存储真相与记忆日期边界**：
 
-- **原生记忆存储。** `memory.sqlite3` 使用 Native Schema v7、`0600`、WAL 与 `journal_size_limit`，包含记忆文档、来源条目、分块、实体、关系和提炼回执，词法索引为 `chunks_fts` 与 `graph_fts`。v5 加入来源短语，v6 卸载历史 vec0 虚表并把图谱索引改为 `graph_lexical`。v7 增加引擎私有的会话提炼暂存。 [原生 DDL](../../core/engine/native/schema.sql) · [会话工作暂存](../../core/engine/native/session_work.sql)
-- **Memlane 自有治理状态**：Go 网关单点独占读写 `memlane.sqlite3`（`0600`、WAL 与 `journal_size_limit`）。新建原生库默认 `~/.memlane/library-native`。旧 `~/.memlane/library`、`.local/daily/official-store` 及带 `cognee_db`、`cache.db`、`cognee.lancedb`、`cognee_graph_kuzu` 等标记的历史库只读保护，原生启动拒绝打开。
-- **词法图谱索引。** `graph_fts` 索引 `graph_lexical` 的实体及关系文本。混合检索还可从 FTS5 命中文档经 `edge_sources` 做一跳跨文档扩展，支持分块排在直接词法命中之后。 [检索编排](../../core/engine/native/search.go)
-  - 受来源约束的事实、冲突及通过边溯源得到的支持分块，均须有符合当前检索过滤条件的有效非代码文档来源。查询带有 `node_sets`、`kind`、`session_id` 等文档过滤条件时，无边独立实体也必须有符合条件的当前有效非代码支撑文档，通过文档的 `graph_entity_ids` 校验。
-  - `PureLegacy` 兼容例外适用于没有代码文档历史的非代码数据集，且查询未附加文档过滤条件。早期未写入 `graph_entity_ids` 的无边历史实体可以作为独立实体出现在实体列表中。事实、冲突和支持分块仍须满足来源要求。[检索编排](../../core/engine/native/search.go)
-- **物理表与版本**。`memlane.sqlite3` Schema v29 共四张物理表。`registry` 保存项目、Agent、授权、模型配置和全局设置。`catalog` 保存数据集快照与发布、文档、来源证据和召回计数。`conversation` 保存会话归属、归档消息、每个数据集／Agent／用户／会话的一条归档汇总、过滤记录。`operations` 保存操作、回执、命中明细及未关联工作区发现记录。`discovered_workspace` 记录强制满足 `op_status IS NOT NULL AND op_status IN ('pending','linked','dismissed')`，启动时修补缺少此约束的旧 v25 库，将历史 `NULL` 状态回填为 `'pending'`。SQLite 的 `PRAGMA user_version` 与 `schema_meta` 视图共同记录库版本，`registry` 全局行保存建库与升级时间。旧名称作为只读视图提供现有字段，模型操作回执按各自的编号和命名空间索引。[可执行表结构](../engineering/database-four-table-design.sql) · [工作区发现迁移](../../core/domain/discovered_workspaces.go) · [迁移与读写成本](../engineering/database-consolidation-todo.md)
-- **v28 归档回填。** 启动事务在归档触发器就绪后，依据 MCP 的稳定任务 ID 和完整主体定位历史显式保存。正文可用的 QA、Trace 补登记归档，正文缺失的标为 `legacy_missing`。同主体已有墓碑时，将已证实的历史 MCP 行转为保留任务身份的墓碑并清空正文。缺失正文且无法证明引擎用户为空时，清除进入 `needs_review`。来源无法证明的行保持原状态。回填与版本在同一事务提交，之后才启动 worker。四张物理表、索引、触发器和 Native Schema 沿用原结构。 [数据迁移](../../core/domain/remember_archive.go)
-- **记忆日期口径与同键刷新契约**：目录展示日期优先取 `core/domain`（`memlane.sqlite3`）锁定日期（`system_metadata` 优先于用户可编辑 `external_metadata`，GET 目录纯只读无写副作用），其次取原生 `session_date`，缺失时回退 `createdAt` 对应本地日历日（`createdAt` 单独保留）。对同 `doc_id` 重扫/回填锁定该文档自身最早来源日期；对 `state` / `pitfall` 且带 `state_key` 的同键自动替换，新 `doc_id` 采用本次来源证据日期并同步更新 `catalog` 中的同键来源证据，同时原子迁移旧文档的召回计数，避免「新内容、新出处、旧日期」倒挂。旧读接口分别通过 `keyed_provenance` 和 `recall_doc_counts` 视图取数。其他类型（`convention` / `constraint` / `location` / `change`）可并存。
-- **v29 文件读取索引退役。** 启动事务删除 `file_read` 派生行、查询视图和四个专用索引。保留原始 Trace、归档汇总、entry 索引以及两列和相关 CHECK。升级提交后回退需恢复一致的升级前备份。 [迁移](../../core/domain/migration_v29.go)
-- **后台自动遗忘（已确认，待实现）。** 空闲审查发现图谱冲突后，核对同一项目中新旧提炼记忆的正文及原始证据。若两者适用范围一致，且新结论已完整取代旧结论，即使 `state_key` 不同也自动将旧条目标为 `superseded`，记录接替它的新条目，保留旧正文供遗忘盒子读取。仅替代一条图谱关系、仅部分结论过期或证据不足时，保留旧记忆。除同键自动刷新及本项自动遗忘外，AI 提出的合并、覆盖、删除或跨项目移动仍须用户明确确认。[遗忘盒子](../product/product.md#遗忘盒子)
+- **统一单库 v30（`memlane.sqlite3`）**：运行期仅打开单一 SQLite 库（不再存在 `memory.sqlite3` 或旧四表 STI），使用 Unified Schema v30（`PRAGMA user_version = 30`）、`0600` 权限、WAL 与 `journal_size_limit`。`core/domain` 托管 `WriteCoordinator` 并通过 `core/engine.SQLiteHandles` 向 `core/engine/native` 借出共享读写连接池与事务入口。新库默认 `~/.memlane/library-native/memlane.sqlite3`。v30 前在线/离线迁移代码已退役；旧 `~/.memlane/library`、`.local/daily/official-store`、带 `cognee_db`、`cache.db`、`cognee.lancedb`、`cognee_graph_kuzu` 等标记的历史库以及非 v30 旧库只读保护，启动拒绝打开。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [单库打开守卫](../../core/domain/unified_store.go) · [共享事务句柄](../../core/engine/tx_handles.go)
+- **物理表结构（11 张窄业务表 + 1 张统一 FTS5，0 视图 / 0 触发器）**：
+  - 治理与配置：`projects`（以不可变 `dataset_id` 为主键，活跃逻辑 `id` 偏唯一索引）、`agents`、`acl_overrides`（独立三维可空权限表）、`model_profiles`（单例 `active`/`next` 约束与可空参数契约）。
+  - 会话与原文：`sessions`（归档会话汇总与顶层/父子关系）、`messages`（归档问答/工具/文档与采集/提炼状态字段）。
+  - 记忆、检索与图谱：`memories`（结构化记忆、来源日期、召回计数、`state_key` 与遗忘状态）、`search_chunks` + `search_fts`（统一 FTS5 外部内容虚表，覆盖记忆分块、来源短语与图谱词法）、`graph_entities`、`graph_edges`（同数据集复合外键与成对 `sources_json`）。
+  - 运维与回执：`ops_records`（操作回执、小组提炼回执、绑定墓碑、未关联工作区发现记录等，其中工作区发现强制 `status IN ('pending','linked','dismissed')`）。[工作区发现](../../core/domain/discovered_workspaces.go)
+- **词法图谱索引**：统一 `search_fts`（外部内容指向 `search_chunks`）同时索引记忆分块、来源短语与图谱实体/关系文本。混合检索还可从 FTS5 命中记忆沿 `graph_edges` 做一跳跨记忆扩展，支持分块排在直接词法命中之后。[检索编排](../../core/engine/native/v30_search.go)
+  - 受来源约束的事实、冲突及通过边溯源得到的支持分块，均须有符合当前检索过滤条件的有效记忆文档来源。查询带有 `node_sets`、`kind`、`session_id` 等文档过滤条件时，无边独立实体也必须有符合条件的当前有效支撑文档校验。[检索编排](../../core/engine/native/v30_search.go)
+- **记忆日期口径与同键刷新契约**：目录展示日期优先取 `memories` 中锁定的 `source_date`（系统元数据优先于用户可编辑元数据，GET 目录纯只读无写副作用），缺失时回退 `created_at` 对应本地日历日（`created_at` 单独保留）。对同 `id` 重扫/回填锁定该记忆自身最早来源日期；对 `state` / `pitfall` 且带 `state_key` 的同键自动替换，新记忆采用本次来源证据日期并在同一事务原子迁移旧记忆的 `recall_count`，避免「新内容、新出处、旧日期」倒挂。其他类型（`convention` / `constraint` / `location` / `change`）可并存。
+- **文件读取索引退役**：v30 单库不建立 `file_read` 派生索引，原始读取 Trace 保留在 `messages` 中，仍可按权限经 MCP `read_archive` 回读。
+- **后台自动遗忘（已确认，遗忘盒子与恢复已在 v30 单库落地）**：空闲审查发现图谱冲突后，核对同一项目中新旧提炼记忆的正文及原始证据。若两者适用范围一致，且新结论已完整取代旧结论，即使 `state_key` 不同也自动将旧条目标为 `superseded`，记录接替它的新条目，保留旧正文供遗忘盒子读取与恢复。仅替代一条图谱关系、仅部分结论过期或证据不足时，保留旧记忆。除同键自动刷新及本项自动遗忘外，AI 提出的合并、覆盖、删除或跨项目移动仍须用户明确确认。[遗忘盒子](../product/product.md#遗忘盒子) · [遗忘与恢复](../../core/domain/unified_forgotten.go)
 
 ---
 
@@ -145,46 +146,38 @@
 
 | 要查的问题 | 查哪里 |
 | --- | --- |
-| 原文有没有保存，属于谁 | `conversation` 的消息行按 `capture_key` 查消息，按 `id` 查已发给宿主的任务。核对项目、数据集、Agent、原始消息 ID、采集阶段和引擎条目 ID。 |
-| 这条问答是否已经提炼 | 同一行的 `extract_phase` 记录消息本身的提炼阶段。会话可以一次处理多条问答。只有本次认领且有对应引擎证据的成员才能确认成功。 |
-| 为什么还在等待 | 查本次作业的到期时间、批次和尝试标识、最后确认阶段与错误。同一会话中新到的消息可以进入后一批。 |
-| 本批何时开始排队、为何入队 | v26 的 `extract_queued_at` 是实际就绪入队时刻，`extract_trigger_reason` 区分等待、自动阈值、兜底、冷却、会话结束、手工、重试或旧库回填。 |
-| 一次领取属于哪片、上次推进在何时 | v26 的 `extract_slice_index` 标识批内领取片序号（0 为尚未分配），`extract_last_progress_at` 记录前片成功后续片等待的起点。 |
-| 已归档工具读取了什么 | 在授权会话内使用 `read_archive` 读取原始 Trace，可用 `contains` 筛选已保存的正文。 |
-| 提炼结果未知的提醒是否已忽略 | 查该尝试的 `extract_reminder_ignored_at`。忽略会解除同一会话后续批次的等待条件，原文、提炼结果和核对时间各自保留。新尝试再次出现未知时重新提醒。 |
-| 为什么已保存的内容还没有出现在列表 | 按 `dataset_id` 查 `catalog` 的 `dataset` 行，读取 `catalog_version`、`publish_phase` 与 `publish_error`。发布失败后只刷新目录。 |
-| 旧记录能证明什么 | v8 的回执、收件项与会话作业升级时归并。只有保存回执的旧记录仍可去重；缺少逐条提炼证据的历史材料保留未知。 |
+| 原文有没有保存，属于谁 | `messages` 按 `capture_key` 查消息，按 `task_id` 查已发给宿主的任务。核对 `project_id`、`dataset_id`、`agent_id`、`capture_phase` 和 `entry_id`。 |
+| 这条问答是否已经提炼 | 同一行的 `extract_phase` 记录消息本身的提炼阶段（`session_end_phase` 独立记录会话收尾阶段）。只有本次认领且有对应已提交组回执的成员才能确认成功。 |
+| 为什么还在等待 | 查 `extract_ready_at`、`extract_batch_id`、`extract_attempt_id`、`extract_result_unknown` 与 `meta_json` 中的最后确认阶段与错误。同一会话中新到的消息可以进入后一批。 |
+| 本批何时开始排队、为何入队 | `messages.meta_json` 的 `queued_at` 记录实际就绪入队时刻，`trigger_reason` 区分等待、自动阈值、兜底、冷却、会话结束、手工或重试。 |
+| 一次领取属于哪片、上次推进在何时 | `messages.meta_json` 的 `slice_index` 标识批内领取片序号（0 为尚未分配），`last_progress_at` 记录前片成功后续片等待的起点。 |
+| 已归档工具读取了什么 | 在授权会话内使用 `read_archive` 读取 `messages` 中的原始 Trace，可用 `contains` 筛选已保存的正文。 |
+| 提炼结果未知的提醒是否已忽略 | 查 `messages.meta_json` 中该尝试的 `reminder_ignored_at`。忽略会解除同一会话后续批次的等待条件，原文、提炼结果和核对时间各自保留。新尝试再次出现未知时重新提醒。 |
+| 记忆是否已可浏览与召回 | 统一单库 v30 中，小组提交在同一事务写入 `memories`、`search_chunks`/`search_fts`、`graph_edges`、`ops_records` 组回执与 `messages` 状态，提交后即刻可见、无需单独发布目录。 |
 
 项目详情的 `inbox.extraction_reminder` 提供当前可见提醒及其快照指纹。忽略时只核对并隐藏当时的尝试，后来到达的提醒继续显示。如果原尝试已被替换，则刷新提醒。相同指纹可重复提交。核对接口仍可独立检查提炼回执。
 
-查一条消息时，采集键能定位同一份保存回执。下面的只读查询同时给出消息结果、批次尝试及最后一次引擎确认。
+查一条消息时，采集键能定位同一份保存回执。下面的只读查询同时给出消息结果、批次尝试及 `meta_json` 中的阶段诊断。
 
 ```sql
-SELECT message_id, capture_phase, entry_id, extract_phase,
-       extract_work_phase, extract_batch_id, extract_attempt_id,
-       extract_ready_at, extract_queued_at, extract_trigger_reason,
-       extract_slice_index, extract_last_progress_at, extract_dispatched_at, extract_engine_waiting_at,
-       extract_engine_started_at, extract_result_unknown, extract_error,
-       extract_checked_at, extract_reminder_ignored_at
-FROM conversation
-WHERE record_kind = 'message' AND capture_key = ? AND capture_key <> '';
+SELECT row_id, task_id, entry_id, capture_phase, extract_phase,
+       session_end_phase, extract_batch_id, extract_attempt_id,
+       extract_ready_at, extract_result_unknown, meta_json
+FROM messages
+WHERE capture_key = ? AND capture_key <> '';
 ```
 
-`dispatched` 表示 Go 已发出请求。`engine_waiting` 表示引擎已收到该次请求，正在等待数据集执行锁。`engine_started` 表示引擎确认已取得锁并进入该次执行。Go 按尝试标识采样进度，极短的阶段可能在两次读取之间结束。请求中断时，`extract_result_unknown` 与最后确认的阶段一起解释结果。会话收尾可以借用已有消息关联批次，`extract_phase` 仍单独表示这条消息的提炼事实。
+`dispatched` 表示 Go 已发出请求。`engine_waiting` 表示引擎已收到该次请求，正在等待数据集执行锁。`engine_started` 表示引擎确认已取得锁并进入该次执行。Go 按尝试标识采样进度，极短的阶段可能在两次读取之间结束。请求中断时，`extract_result_unknown` 与最后确认的阶段一起解释结果。会话收尾由独立列 `session_end_phase` 表达，`extract_phase` 仍单独表示这条消息的提炼事实。
 
-### 会话提炼暂存与重试
+### 会话提炼分提交与重试（EX-09 · v30 单库）
 
-v29 会话提炼按项目、逻辑批次、作用域和已领取成员标识同一份工作。引擎在开始前保存分组顺序、本次参考词表和相似经验，按原文版本、模型、输出语言和提示词核对复用条件。每组通过校验即可保存，包括没有新经验的结果。只有所有组齐备，记忆、图谱、逐条回执和暂存清理才在同一事务提交；目录发布继续使用已有的发布回执。
-
-**EX-09（v30 单库）**：每个小组独立提交。记忆、图谱、词法索引、组回执和该组原文处理状态在同一事务写入，提交后即可召回和浏览。无新经验的小组也提交回执。后续组失败时保留已提交结果，重试依据原文版本、组输入摘要和已提交回执复用结果。提交事务重新核对项目与 Agent 授权、领取批次及原文版本。撤权生效后，未提交的小组不得发布。迟到结果仅在领取仍有效时可以提交，匹配的已提交回执用于幂等确认，旧领取不得覆盖新领取的状态。
+在 Unified v30 单库中，每个提炼小组独立提交：记忆（`memories`）、图谱（`graph_entities`/`graph_edges`）、词法索引（`search_chunks`/`search_fts`）、组回执（`ops_records`）和该组原文处理状态（`messages`）在同一 `WriteCoordinator` 事务内原子写入，提交后即可召回和浏览。无新经验的小组也提交回执。后续组失败时保留已提交结果，重试依据原文版本、组输入摘要和已提交回执复用结果。提交事务重新核对项目与 Agent 授权、领取批次及原文版本。撤权生效后，未提交的小组不得发布。迟到结果仅在领取仍有效时可以提交，匹配的已提交回执用于幂等确认，旧领取不得覆盖新领取的状态。
 
 每组限定可引用的真实原文编号。工具记录中的可摘录值与字段标签分开。引文明确只匹配本组另一条原文时，该组需要纠正。留空、无法匹配和多处匹配在安全诊断中区分。明确的生成结果错误允许自动纠正一次，开始纠正时即保存此次领取；耗尽后由新的手动重试授权。单次答复格式错误只影响该组，确认模型拒绝合并输出格式后才记住拆分策略。
 
-核对提炼结果会读取正式回执。v29 引擎能证明原尝试在重启前终止且整批尚未发布时，核对将该尝试标为可重试的已知失败。手动重试继续使用仍有效的小组暂存。旧失败批次首次重试需要计算原有小组。
+项目页的“核对并重试失败项”会核对问答的处理进度，并重试该项目已明确失败的任务。直接文档和显式工具图谱请求发生超时后，若缺少足以确认该次完成的证据，记录保持待核对。
 
-项目页的“核对并重试失败项”会核对问答的官方处理进度，并重试该项目已明确失败的任务。引擎能够给问答提供逐条进度证据。直接文档和显式工具图谱请求发生超时后，若缺少足以确认该次完成的证据，记录保持待核对。
-
-字段及索引以 [四表字段与索引](../engineering/database-four-table-design.sql)和[消息迁移](../../core/domain/conversation_messages_migration.go) 为准，认领与结项见 [会话批次调度](../../core/domain/capture_batches.go)。
+字段及索引以 [单库 v30 DDL](../../core/domain/unified_schema.sql) 为准，认领与结项见 [会话批次调度](../../core/domain/unified_extraction.go)。
 
 ---
 
@@ -208,5 +201,5 @@ v29 会话提炼按项目、逻辑批次、作用域和已领取成员标识同�
 
 - **`kit/ui`**：MyGo 桌面自绘基础组件、双外观令牌、动效原语、虚拟列表、托盘与窗口框架。
 - **`kit/agents`**：各家 Coding Agent 自动检测、版本识别、受管配置预览与原子读写、三级第三方冲突识别、CLI 模型代理封装（`kit/agents/bridge`）。
-- **`kit/aiinstaller`**：负责本地归档校验、私有文件操作、系统代理及脱敏诊断输出（含 `kit/aiinstaller/cli`）。发行包内嵌原生引擎，首次启动直接打开或创建双 SQLite 库。
+- **`kit/aiinstaller`**：负责本地归档校验、私有文件操作、系统代理及脱敏诊断输出（含 `kit/aiinstaller/cli`）。发行包内嵌原生引擎，首次启动直接打开或创建统一单库 `memlane.sqlite3`。
 - **`kit/daemon`**：macOS 单实例独占锁、进程组生命周期管理、日志截尾与防抖健康检查。

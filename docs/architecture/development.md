@@ -31,11 +31,11 @@ sh scripts/go.sh run ./cmd/memlane setup doctor --json
 
 ### 开发态运维约束
 
-- **单一日常库与重启边界**：日常运行、桌面与真机验证使用同一配置库。新库默认 `~/.memlane/library-native`。旧 `~/.memlane/library`、`.local/daily/official-store` 与带 Cognee 标记的历史库只读保护，原生启动拒绝打开。修改服务源码、模型或配置时先用原配置 `dev stop`，再修改并 `dev start`。电脑重启后手动启动，开发态不注册 helper。
+- **单一日常库与重启边界**：日常运行、桌面与真机验证使用同一配置库。新库默认 `~/.memlane/library-native/memlane.sqlite3`（Unified Schema v30 统一单库）。v30 前迁移代码已退役；旧 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及非 v30 旧库只读保护，原生启动拒绝打开。修改服务源码、模型或配置时先用原配置 `dev stop`，再修改并 `dev start`。电脑重启后手动启动，开发态不注册 helper。
 - **磁盘门禁与仓库钩子**：受管开发任务经 `sh scripts/devtool.sh task -- <cmd>` 执行，至少保留 `50 GiB` 可用磁盘空间（运行中低于 `55 GiB` 自动停止；独立 `.app` 安装态监控阈值为最低 `2 GiB` / 告警线 `5 GiB`）。首次提交前执行 `sh scripts/install-hooks.sh` 启用局部 `.githooks` 与仓库级提交身份守卫（不改全局 `~/.gitconfig`）。除非用户明确要求，开发阶段不执行 DMG 打包、签名、公证、更新或 helper 安装。
 - **MyGo 字体抗锯齿补丁**：首页字体抗锯齿通过 `scripts/patches/mygo-antialiased.json` 固定 MyGo 0.7.4 两个源文件及其 SHA，`scripts/go.sh` 经 `sh scripts/devtool.sh go-exec` 调用 [MyGo SDK 工具](../../tools/devtool/mygo_sdk.go)，在 `.local/mygo-sdk/` 准备私有 SDK 并通过 `-modfile` 编译（不改模块缓存与 `go.mod`/`go.sum`）；升级 MyGo 前需先评审该补丁，上游支持等价主题标志后移除。
 - **检索调试。** Hook 快查、主动图谱查询和归档回读共用网关权限。通过 MCP `read_archive` 核对出处并查看授权会话中保存的工具记录。 [MCP 工具](mcp.md)
-- **调度默认值。** `InboxWorkers=4`（保留 1 个快采集槽），`CompletionMaxConcurrency=4`，`SessionExtractFallback=24h`，`SessionExtractBatchSize=150`，`DatasetExtractCooldown=0`。同会话成功后 24h 自动冷却单独适用于后继批次。默认量子为 16 轮、48 条、48 KiB，首片和续片老化阈值分别为 15 分钟、5 分钟。 [守护默认值](../../cmd/memlane/daemon.go) · [切片参数](../../core/domain/capture_batches.go)
+- **调度默认值。** `InboxWorkers=4`（保留 1 个快采集槽），`CompletionMaxConcurrency=4`，`SessionExtractFallback=24h`，`SessionExtractBatchSize=150`，`DatasetExtractCooldown=0`。同会话成功后 24h 自动冷却单独适用于后继批次。默认量子为 16 轮、48 条、48 KiB，首片和续片老化阈值分别为 15 分钟、5 分钟。 [守护默认值](../../cmd/memlane/daemon.go) · [切片与调度](../../core/domain/unified_extraction.go)
 
 ## 统一门禁与静态检查
 
@@ -69,7 +69,7 @@ sh scripts/go.sh test ./tools/devtool/...
 
 | 关键字段 | 配置含义 |
 | --- | --- |
-| `store_root` | 持久绝对路径，持有 `.service-owner` 锁、治理库 `memlane.sqlite3` 与原生库 `memory.sqlite3`，新库默认 `~/.memlane/library-native`。严禁将日常库指向临时目录。 |
+| `store_root` | 持久绝对路径，持有 `.service-owner` 锁与统一单库 `memlane.sqlite3`（Unified Schema v30），新库默认 `~/.memlane/library-native`。严禁将日常库指向临时目录。 |
 | `engine` | 省略或为空时使用 `native`，显式配置 `cognee` 返回退役错误。 |
 | `gateway_url` / `project_control.url` | Go 接入网关唯一 loopback origin（默认 `http://127.0.0.1:18790`），承接 `/api/*`、`/ingest`、`/recall`、`/mcp` 与 `/v1/chat/completions`。 |
 | `management_token_file` / `completion_token_file` | 分别用于网关管理面与 Agent 模型代理，使用独立的 `0600` 凭据文件。 |
@@ -93,19 +93,13 @@ sh scripts/go.sh test ./tools/devtool/...
 
 ## 纯 Go 首启与发版验证
 
-安装后的 App 与 CLI 复用同一启动路径。通过首页或 `start --json` 创建或打开原生双 SQLite 库，以 `doctor --json` 和 `/api/health` 核对网关与引擎状态。产品运行时零 Python、Cognee、uv、venv。库迁移工具 [scripts/store-move/](../../scripts/store-move/) 同时处理 `memlane.sqlite3` 与 `memory.sqlite3`，校验 WAL/SHM，并处理原生配置的 `store_root`。
+安装后的 App 与 CLI 复用同一启动路径。通过首页或 `start --json` 创建或打开原生统一单库 `memlane.sqlite3`（Unified Schema v30），以 `doctor --json` 和 `/api/health` 核对网关与引擎状态。产品运行时零 Python、Cognee、uv、venv。库迁移工具 [scripts/store-move/](../../scripts/store-move/) 处理 `memlane.sqlite3`、校验 WAL/SHM，并更新原生配置的 `store_root`。
 
-Stage 2 发版入口为 `sh scripts/devtool.sh build-release`，官网物料入口为 `sh scripts/devtool.sh prepare-release-site`。[发版构建](../../tools/devtool/release/build_release.go)校验 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、`web/official-graph/dist` SHA-256 清单、Info.plist 与 codesign，运行随包 CLI 的 `verify_packaged_cli_doctor`（`doctor --json`）及 Level 0 `TestReleaseContractSmoke`，并复核 DMG 与 `SHA256SUMS.txt`。发行包已移除 Cognee/Python 及首装归档，原 `--check-first-store-resources` Python 探针已退役。官网物料实现见 [prepare_release_site.go](../../tools/devtool/site/prepare_release_site.go)。完整发版要求见[首装发版门禁](../engineering/workflow.md#首装发版门禁)。
+Stage 2 发版入口为 `sh scripts/devtool.sh build-release`，官网物料入口为 `sh scripts/devtool.sh prepare-release-site`。[发版构建](../../tools/devtool/build_release.go)校验 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、`web/official-graph/dist` SHA-256 清单、Info.plist 与 codesign，运行随包 CLI 的 `verify_packaged_cli_doctor`（`doctor --json`）及 Level 0 `TestReleaseContractSmoke`，并复核 DMG 与 `SHA256SUMS.txt`。发行包已移除 Cognee/Python 及首装归档，原 `--check-first-store-resources` Python 探针已退役。官网物料实现见 [prepare_release_site.go](../../tools/devtool/prepare_release_site.go)。完整发版要求见[首装发版门禁](../engineering/workflow.md#首装发版门禁)。
 
-## v30 离线迁移与记忆生命周期
+## v30 单库与记忆生命周期
 
-```sh
-memlane setup migrate-v30 --store-root <dir> --dry-run
-memlane setup migrate-v30 --store-root <dir> --apply
-memlane setup migrate-v30 --store-root <dir> --verify
-```
-
-默认模式为 `--dry-run`，输出版本、表行数、历史库和所有者锁的检查结果。先停止目标库的服务，再使用 `--apply`。迁移在隔离副本上运行历史升级链，对账通过后原子发布，并在目标目录的 `backups/` 下保留只读备份。`--verify` 在私有副本上检查 SQLite 完整性、外键和 FTS5 外部内容索引，在源库落盘零写入。
+统一单库 `memlane.sqlite3` 直接采用 Unified Schema v30（`PRAGMA user_version = 30`）。v30 前的在线与离线迁移代码已退役；历史 Cognee 库（`~/.memlane/library`、`.local/daily/official-store` 及带 Cognee 标记的目录）与非 v30 旧库保持只读保护，启动时拒绝打开。
 
 v30 网关启动后每五分钟检查一次项目所绑定 Git 工作树的 `HEAD`。项目别名需要解析到同一工作树。锚点的相对文件在提交中修改或删除后，记忆仍可检索，分数乘以 `0.75`。
 
