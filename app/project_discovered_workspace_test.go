@@ -226,9 +226,9 @@ func TestProjectCreateAgentToggleAfterRejectedSave(t *testing.T) {
 	a.RefreshProjectDirectory()
 	a.submitProjectCreation()
 	drainReading(t, updates, func() bool { return !a.access.Loading })
-	requiref(t, !(!s.Saving || !s.Submitted || len(a.access.Directory.Agents) != 1 || s.AgentAccess != nil), "expected one agent with an uninitialized map during save, got state %+v, agents %v", s, a.access.Directory.Agents)
+	requiref(t, !(!s.Saving || len(a.access.Directory.Agents) != 1 || s.AgentAccess != nil), "expected one agent with an uninitialized map during save, got state %+v, agents %v", s, a.access.Directory.Agents)
 	close(rejectSave)
-	drainReading(t, updates, func() bool { return !s.Saving && !s.Submitted })
+	drainReading(t, updates, func() bool { return !s.Saving })
 	requiref(t, !(!s.Open || s.Message == ""), "expected the dialog to reopen for editing with a rejection message, got %+v", s)
 
 	assertToggle := func(t *testing.T) {
@@ -499,9 +499,9 @@ func TestProjectCreateSuggestionRaceAndErrorSurfacing(t *testing.T) {
 	failDiscovered.Store(true)
 	a.openProjectCreation("")
 	drainReading(t, updates, func() bool { return a.projectCreate.Loaded && !a.projectCreate.Loading })
-	require(t, a.projectCreate.SuggestionError != "", "expected SuggestionError when discovered-workspaces returns 500")
+	require(t, a.projectCreate.LoadError != "", "expected LoadError when discovered-workspaces returns 500")
 	tt := ui.NewTester(a.View, 1200, 820)
-	requiref(t, !(!tt.HasText(a.projectCreate.SuggestionError) || !tt.HasText("重新读取")), "expected error + retry button in dialog, got %v", tt.Texts())
+	requiref(t, !(!tt.HasText(a.projectCreate.LoadError) || !tt.HasText("重新读取")), "expected error + retry button in dialog, got %v", tt.Texts())
 	requiref(t, !(tt.HasText("没有发现尚未关联的项目")), "must not display false empty message when discovered-workspaces failed: %v", tt.Texts())
 }
 
@@ -615,7 +615,7 @@ func TestDiscoveredWorkspaceMixedSectionsAndHostHistoryAdd(t *testing.T) {
 	const hostName = "history-project"
 	clickProjectUI(t, tt, "一键加入项目："+hostName)
 	drainReading(t, updates, func() bool { return !a.projectCreate.Saving && !a.projectCreate.Open })
-	requiref(t, !(a.access.Busy || a.projectCreate.Submitted || a.projectCreate.Message != ""), "host history save left the dialog in an unfinished state: busy=%v, state=%+v", a.access.Busy, a.projectCreate)
+	requiref(t, !(a.access.Busy || a.projectCreate.Message != ""), "host history save left the dialog in an unfinished state: busy=%v, state=%+v", a.access.Busy, a.projectCreate)
 	projects := a.Config.Projects
 	requiref(t, !(len(projects) != 1 || projects[0].Name != hostName || projects[0].Path != filepath.Join(base, hostName)), "expected the host history project to be created and applied, got %+v", projects)
 	a.openProjectCreation("")

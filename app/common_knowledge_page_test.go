@@ -88,40 +88,6 @@ func TestCommonPageCompactEditorAndDraftContinuity(t *testing.T) {
 	}
 }
 
-func TestCommonEditorSubmittedLockedAndNeverReplaced(t *testing.T) {
-	a := commonUIFixture()
-	i := a.state().Items[0]
-	a.beginCommonDraft(&i)
-	a.commonEdit.Submitted = true
-	a.commonEdit.Receipt = CommonWriteReceipt{PipelineRunID: "original-operation", OutcomeUnknown: true}
-	a.commonEdit.Message = "保存结果未知，请核对原操作，不要重复提交"
-	a.commonEdit.Open = false
-	a.beginCommonDraft(&a.state().Items[1])
-	require(t, !(a.commonEdit.Receipt.PipelineRunID != "original-operation" || a.commonEdit.Draft.Title != i.Title), "unresolved operation overwritten by another editor")
-	tt := ui.NewTester(a.View, 1200, 820)
-	before := a.commonEdit.Draft
-	clickProjectUI(t, tt, "通用记忆标题")
-	tt.Type("should not edit")
-	hasSave := false
-	for _, label := range tt.Texts() {
-		if label == "保存" {
-			hasSave = true
-		}
-	}
-	require(t, !(a.commonEdit.Draft != before || tt.HasText("放弃草稿") || hasSave), "submitted draft can change or resubmit")
-	commonFixtureImage(t, tt, "1200x820-unknown-save")
-	a.commonEdit.SaveVerified = true
-	a.commonEdit.Processing = "STARTED"
-	a.commonEdit.Message = "官方正文已核对；提炼状态：STARTED"
-	tt.Frame()
-	commonFixtureImage(t, tt, "1200x820-saved-processing")
-	require(t, !(tt.HasText("完成")), "running processing shown as complete")
-	a.commonEdit.Processing = "已完成"
-	tt.Frame()
-	clickProjectUI(t, tt, "完成")
-	require(t, !(commonHasDraft(a.commonEdit) || a.commonEdit.Open), "known result cannot finish")
-}
-
 func TestCommonCategoryPagingFiltersBeforeSlicing(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -157,24 +123,16 @@ func TestCommonCategoryPagingFiltersBeforeSlicing(t *testing.T) {
 	requiref(t, !(err != nil || len(next.Items) != 5 || next.HasMore || next.Items[0].DocID != "060"), "filtered second page: %+v %v", next, err)
 }
 
-func TestCommonSaveAndConfirmPreserveOriginalOperation(t *testing.T) {
+func TestCommonSaveAtomicSuccess(t *testing.T) {
 	var writes atomic.Int32
 	draft := CommonDraft{Title: "A reusable preference", Body: "Use the applicable project command.", Category: "preference"}
-	body, _ := draft.FormatDocument()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "POST" && r.URL.Path == "/api/common":
 			writes.Add(1)
 			writeJSON(w, map[string]any{"ok": true, "dataset_id": "common", "document_id": "saved", "doc_id": "saved", "common_category": "preference"})
-		case r.Method == "GET" && r.URL.Path == "/api/common/saved":
-			json.NewEncoder(w).Encode(map[string]any{
-				"dataset_id": "common", "doc_id": "saved", "document_id": "saved",
-				"common_category": "preference", "content": body, "pipeline_status": "running",
-			})
 		case r.URL.Path == "/api/common/knowledge", r.URL.Path == "/api/common":
 			writeJSON(w, api.KnowledgePage{})
-		case r.URL.Path == "/api/capabilities":
-			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		default:
 			http.NotFound(w, r)
 		}
@@ -191,61 +149,7 @@ func TestCommonSaveAndConfirmPreserveOriginalOperation(t *testing.T) {
 	a.saveCommonKnowledge()
 	a.saveCommonKnowledge()
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	require(t, !(writes.Load() != 1 || !a.commonEdit.Submitted || a.commonEdit.SaveVerified), "duplicate write or accepted confused with verified")
-	a.confirmCommonKnowledge()
-	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	requiref(t, !(!a.commonEdit.SaveVerified || a.commonEdit.Processing == "已完成" || writes.Load() != 1), "confirmation resubmitted or confused processing with saved content: writes=%d message=%q processing=%q", writes.Load(), a.commonEdit.Message, a.commonEdit.Processing)
-}
-
-func TestCommonDeleteUnknownOnlyChecksOriginal(t *testing.T) {
-	var deletes atomic.Int32
-	present := true
-	d := Document{ID: "0", Dataset: "common", Metadata: map[string]any{"memlane_kind": "common_knowledge", "category": "preference"}}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "DELETE" {
-			deletes.Add(1)
-			w.WriteHeader(500)
-			return
-		}
-		switch r.URL.Path {
-		case "/api/common/0":
-			if present {
-				writeJSON(w, api.DocumentDetail{CatalogItem: api.CatalogItem{DocID: d.ID, DatasetID: d.Dataset}})
-			} else {
-				w.WriteHeader(http.StatusNotFound)
-				writeJSON(w, map[string]string{"error": "document_not_found"})
-			}
-		case "/api/capabilities":
-			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
-		case "/api/common":
-			writeJSON(w, api.KnowledgePage{})
-		default:
-			t.Error("unexpected verification request", r.URL.Path)
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-	a := commonUIFixture()
-	a.Config.ProjectControl = readingControlConfig(t, server.URL)
-	a.Client.Config = a.Config
-	a.syncReadingIdentity()
-	updates := make(chan func(), 20)
-	a.Update = func(fn func()) { updates <- fn }
-	a.deleteCommonKnowledge(d)
-	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	a.deleteCommonKnowledge(d)
-	require(t, !(deletes.Load() != 1 || !a.commonEdit.DeleteSubmitted), "unknown deletion automatically retried")
-	a.confirmCommonDeletion()
-	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	require(t, !(deletes.Load() != 1 || a.commonEdit.DeleteSubmitted), "read-only verification did not restore explicit confirmation after finding original")
-	// Simulate a still-unknown original whose target is now absent. No second DELETE.
-	a.commonEdit.DeleteSubmitted = true
-	a.commonEdit.Delete = &d
-	a.commonEdit.DeleteTarget = Project{Dataset: "common"}
-	present = false
-	a.confirmCommonDeletion()
-	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	require(t, !(a.commonEdit.Delete != nil || a.state().Selected != nil || deletes.Load() != 1), "verified absence kept stale content or resent deletion")
+	require(t, writes.Load() == 1 && !a.commonEdit.Open && a.commonEdit.Message == "已保存", "atomic save failed")
 }
 
 func TestCommonDeleteAndDiscardV4DialogsIgnoreEnterAndCancelOnEsc(t *testing.T) {
@@ -256,7 +160,7 @@ func TestCommonDeleteAndDiscardV4DialogsIgnoreEnterAndCancelOnEsc(t *testing.T) 
 	clickProjectUI(t, tt, "删除")
 	require(t, !(a.commonEdit.Delete == nil || !tt.HasText("删除这条通用记忆？") || !tt.HasText("确认删除此条")), "delete v4Dialog did not open")
 	tt.Key(0, ui.KeyEnter)
-	require(t, !(a.commonEdit.DeleteSubmitted || a.commonEdit.Busy), "Enter unexpectedly confirmed destructive common knowledge delete")
+	require(t, !a.commonEdit.Busy, "Enter unexpectedly confirmed destructive common knowledge delete")
 	tt.Key(0, ui.KeyEscape)
 	require(t, a.commonEdit.Delete == nil, "Escape did not cancel common knowledge delete dialog")
 
@@ -637,7 +541,7 @@ func TestCommonEditorChangedSourceVersionNeverSubmitsPatch(t *testing.T) {
 	a.commonEdit = commonEditorState{Open: true, Draft: CommonDraft{Title: "Updated title", Body: "New body", Category: "preference"}, Existing: &d, Target: Project{Dataset: "common"}, Baseline: sha256.Sum256([]byte("old body"))}
 	a.saveCommonKnowledge()
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	require(t, !(writes.Load() != 0 || a.commonEdit.Submitted || !strings.Contains(a.commonEdit.Message, "本次未提交")), "stale editor overwrote official content")
+	require(t, !(writes.Load() != 0 || !strings.Contains(a.commonEdit.Message, "本次未提交")), "stale editor overwrote official content")
 }
 
 func TestDesignV3UnselectedCommonHasNoFirstMemoryAction(t *testing.T) {
@@ -713,14 +617,5 @@ func TestScalingP1CommonKnowledgeCursorV2AndO1DeleteVerify(t *testing.T) {
 	s.CommonPageIndex = 1
 	a.load(s)
 	drainReading(t, updates, func() bool { return !s.Loading && len(s.Items) == 1 && s.Items[0].ID == "c-2" })
-
-	// O(1) delete verification must use /api/datasets/ds-common/documents/c-1 (0 full-catalog calls).
-	deleted = true
-	a.commonEdit.DeleteSubmitted = true
-	a.commonEdit.Delete = &Document{ID: "c-1", Dataset: "ds-common"}
-	a.commonEdit.DeleteTarget = a.Config.Common[0]
-	a.confirmCommonDeletion()
-	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	requiref(t, !(lookupCalls.Load() != 1 || overviewDocsCalls.Load() != 0), "expected O(1) lookup=1 and full-catalog=0, got lookup=%d overview=%d", lookupCalls.Load(), overviewDocsCalls.Load())
-	requiref(t, !(a.commonEdit.Delete != nil || !strings.Contains(a.commonEdit.Message, "已核对")), "expected confirmed deletion, got msg=%q delete=%v", a.commonEdit.Message, a.commonEdit.Delete)
+	requiref(t, overviewDocsCalls.Load() == 0, "expected 0 full-catalog calls, got %d", overviewDocsCalls.Load())
 }

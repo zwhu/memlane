@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/zwhu/memlane/app/reading"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func profileUpdatedDay(ts float64) string {
@@ -179,18 +180,7 @@ func (a *App) userProfileSourceColumn(c *ui.Context) {
 			})
 		})
 		if hasList {
-			hostBox := listHost.Bounds()
-			rowBox := activeBtn.Bounds()
-			hasActive := rowBox.H > 0 && hostBox.W > 0
-			targetY := s.LastIndicatorY
-			fade := float32(1)
-			if hasActive {
-				targetY = rowBox.Y - hostBox.Y
-				s.LastIndicatorY = targetY
-				fade = 0
-				ind.Width(rowBox.W).Height(rowBox.H)
-			}
-			ind.AnimatePose(ui.Pose{Y: targetY, Scale: 1, Fade: fade}, v4Snappy)
+			kitui.SyncSpringIndicator(ind, listHost, activeBtn, &s.LastIndicatorY, true)
 		}
 		appFooter(c, "用户画像来源状态").Padding(0, sp4).Children(func() {
 			if !s.Loaded && s.Loading {

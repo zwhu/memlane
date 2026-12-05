@@ -23,13 +23,13 @@ import (
 func TestPolicyRevisionWithdrawsCommonBodyWithoutClaimingDenial(t *testing.T) {
 	a := New(Config{ServiceURL: "http://127.0.0.1:60000"}, nil)
 	a.syncReadingIdentity()
-	a.commonEdit = commonEditorState{Open: true, Submitted: true, SaveVerified: true,
+	a.commonEdit = commonEditorState{Open: true,
 		Existing: &Document{ID: "saved", Dataset: "common"}, Target: Project{Dataset: "common"},
 		Draft:   CommonDraft{Title: "Saved title", Body: "Previous body"},
 		Receipt: CommonWriteReceipt{DataID: "saved", PipelineRunID: "original-operation"}}
 	a.SetReadingPolicyRevision("unrelated-project-revision")
 	require(t, !(a.commonEdit.Open || a.commonEdit.Existing != nil || a.commonEdit.Draft.Body != ""), "configuration change retained old editable content")
-	require(t, !(!a.commonEdit.Submitted || !a.commonEdit.SaveVerified || a.commonEdit.Receipt.PipelineRunID != "original-operation"), "configuration change lost the original save receipt")
+	require(t, a.commonEdit.Receipt.PipelineRunID == "original-operation", "configuration change lost the original save receipt")
 	require(t, !(!strings.Contains(a.commonEdit.Message, "配置已变化") || strings.Contains(a.commonEdit.Message, "无权")), "an identity revision was reported as a confirmed denial")
 }
 
@@ -625,7 +625,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	}
 
 	a.commonEdit = commonEditorState{Open: true, Existing: &Document{Dataset: first.Dataset}, Draft: CommonDraft{Body: first.Body},
-		Submitted: true, Receipt: CommonWriteReceipt{DataID: "keep"}}
+		Receipt: CommonWriteReceipt{DataID: "keep"}}
 	a.searchUI = unifiedSearchState{Open: true, Loading: true, Rows: []Item{first, second}, Submitted: "search"}
 	a.searchOrigin, a.searchAnchor, a.searchPane = &readingLocation{}, &second, p2
 	a.projectUI.InfoOpen = true
@@ -667,7 +667,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 		t.Fatalf("scoped invalidation calls = %v, cancellations = %d", customCalls, cancelCount)
 	}
 	if a.commonEdit.Open || a.commonEdit.Existing != nil || a.commonEdit.Draft.Body != "" ||
-		!a.commonEdit.Submitted || a.commonEdit.Receipt.DataID != "keep" ||
+		a.commonEdit.Receipt.DataID != "keep" ||
 		a.userProfiles.Reading || a.userProfiles.Body != "" || a.userProfiles.ReadGeneration != 1 {
 		t.Fatal("scoped invalidation did not withdraw editor/profile content and preserve the save receipt")
 	}

@@ -25,7 +25,7 @@ func (a *App) settingsHost() settings.Host {
 		},
 		RuntimeReady: a.startRuntime,
 		ProjectsChanged: func(previous, _ Config) {
-			if s := &a.projectCreate; s.Open && s.TargetProject == "" && !s.Saving && !s.Submitted {
+			if s := &a.projectCreate; s.Open && s.TargetProject == "" && !s.Saving {
 				a.syncProjectCreateAgentAccess()
 			}
 			a.reconcileProjectReading(previous.Projects, previous.Common)

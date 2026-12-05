@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane/app/reading"
 )
 
 func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
@@ -133,9 +131,8 @@ func TestReadingInvalidationClosesAllThreeLeaks(t *testing.T) {
 		Open:            true,
 		Target:          Project{Dataset: "ds-1"},
 		Draft:           CommonDraft{Title: "New Draft", Body: "Draft Body", Category: "preference"},
-		Delete:          &Document{ID: "d1", Dataset: "ds-1"},
-		DeleteTarget:    Project{Dataset: "ds-1"},
-		DeleteSubmitted: false,
+		Delete:       &Document{ID: "d1", Dataset: "ds-1"},
+		DeleteTarget: Project{Dataset: "ds-1"},
 	}
 
 	// Leak 2: overview single-dataset invalidation clears V2DayBuckets, V2TotalKnowledge, Snapshot.Raw
@@ -290,14 +287,6 @@ func TestCredentialRotationAbortsConfirmAndDeletesWithoutPanic(t *testing.T) {
 	a.Update = func(func()) {}
 	a.syncReadingIdentity()
 
-	// Case 1: confirmCommonDeletion after rotation must not panic and must not send requests.
-	a.commonEdit.DeleteSubmitted = true
-	a.commonEdit.Delete = &commonDoc
-	a.commonEdit.DeleteTarget = Project{Dataset: "common-ds"}
-	a.Client.Config.ProjectControl.URL = "http://127.0.0.1:19991" // rotate endpoint/identity
-	a.confirmCommonDeletion()
-	requiref(t, !(a.commonEdit.Busy || a.commonEdit.Delete != nil || requests.Load() != 0), "R2-02: confirmCommonDeletion did not abort safely on rotation: busy=%v del=%v reqs=%d", a.commonEdit.Busy, a.commonEdit.Delete, requests.Load())
-
 	// Case 2: deleteCommonKnowledge after rotation must not send DELETE.
 	a.page = "通用知识"
 	a.Client.Config.ProjectControl.URL = "http://127.0.0.1:19992"
@@ -356,42 +345,4 @@ func TestCommonDeleteAuthEpochFenceAndReconcileNoDoubleDecrement(t *testing.T) {
 	// R1-09: reconciliation path (allowOptimisticStats=false) must not decrement V2TotalKnowledge.
 	a.applyKnowledgeDocumentDeleted(Item{ID: commonDoc.ID, Dataset: commonDoc.Dataset, Kind: "知识", Date: "2026-11-20"}, false)
 	requiref(t, a.overviewState.V2TotalKnowledge == 5, "R1-09: reconciliation double-decremented overview total to %d", a.overviewState.V2TotalKnowledge)
-}
-
-func TestSubmittedCommonDraftVerifiesBySHA256AfterWithdrawal(t *testing.T) {
-	// R1-07: After withdrawal clears Draft plaintext, confirmGatewayCommon verifies via ExpectedSHA256.
-	draft := CommonDraft{Title: "Saved Title", Body: "Saved Body", Category: "preference"}
-	formatted, err := draft.FormatDocument()
-	requireNoErr(t, err)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/common/doc-sha" {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"dataset_id":      "common-ds",
-				"doc_id":          "doc-sha",
-				"document_id":     "doc-sha",
-				"content":         formatted,
-				"pipeline_status": "completed",
-			})
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
-
-	client := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}
-	receipt := CommonWriteReceipt{
-		Gateway:          true,
-		DatasetID:        "common-ds",
-		DataID:           "doc-sha",
-		ExpectedSHA256:   sha256SumTrimmed(formatted),
-		HasExpectedSHA:   true,
-		ExpectedCategory: "preference",
-	}
-	// Pass an empty Draft (as after withdrawCommonEditor).
-	doc, msg, err := confirmGatewayCommon(t.Context(), client, Project{Dataset: "common-ds"}, receipt, CommonDraft{})
-	requiref(t, !(err != nil || doc.ID != "doc-sha" || !strings.Contains(msg, "已核对")), "R1-07: expected SHA-256 verification to succeed after draft withdrawal: doc=%+v msg=%q err=%v", doc, msg, err)
-}
-
-func sha256SumTrimmed(s string) [32]byte {
-	return reading.BaselineSHA256(strings.TrimSuffix(s, "\n"))
 }

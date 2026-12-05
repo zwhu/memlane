@@ -309,7 +309,7 @@ func TestDirectoryDropFillsDraftOnlyAndCannotChangeLinkedProject(t *testing.T) {
 	a.acceptProjectFolderDrop([]string{dir, dir})
 	require(t, a.projectCreate.Folder == "", "multiple directories accepted")
 	a.acceptProjectFolderDrop([]string{dir})
-	require(t, !(a.projectCreate.Folder != dir || a.projectCreate.Submitted), "directory drop submitted or failed to fill draft")
+	require(t, a.projectCreate.Folder == dir && !a.projectCreate.Saving, "directory drop submitted or failed to fill draft")
 	a.projectCreate.TargetProject = "p"
 	a.projectCreate.Folder = "fixed"
 	a.acceptProjectFolderDrop([]string{dir})
