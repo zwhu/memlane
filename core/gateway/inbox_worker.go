@@ -2,12 +2,13 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
-
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -109,11 +110,11 @@ func (w *InboxWorker) Notify() {
 
 func (w *InboxWorker) Start(ctx context.Context) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.run != nil {
 		select {
 		case <-w.run.done:
 		default:
-			w.mu.Unlock()
 			return
 		}
 	}
@@ -509,10 +510,19 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	if w.server.startupModelError() != "" {
 		return delivered, nil
 	}
+	if w.cfg.Models != nil && item.ExtractMode != string(captureExtractToolGraph) {
+		model, err := w.cfg.Models.ModelStatus(ctx)
+		if err != nil {
+			return delivered, err
+		}
+		if model.Mode == engine.HealthModeSetupReady {
+			return delivered, nil
+		}
+	}
 	attempt := uuid.NewString()
 	lease, err := store.ClaimGatewayExtraction(ctx, work, attempt)
 	if errors.Is(err, domain.ErrForbidden) {
-		return true, store.SettleGatewayExtraction(ctx, work, "", "failed_permanent", "forbidden")
+		return true, store.SettleGatewayExtraction(ctx, work, "", "failed_permanent", "forbidden", "")
 	}
 	if errors.Is(err, domain.ErrConflict) {
 		return true, nil
@@ -561,7 +571,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		return err
 	}
 	if err := guardToolGraphCleanup(ctx, w.store, item.DatasetID); err != nil {
-		return delivered, w.store.SettleGatewayExtraction(ctx, work, attempt, "retry_backoff", "tool_graph_cleanup_pending")
+		return delivered, w.store.SettleGatewayExtraction(ctx, work, attempt, "retry_backoff", "tool_graph_cleanup_pending", "")
 	}
 	switch captureExtractMode(item.ExtractMode) {
 	case captureExtractConflictReview:
@@ -589,7 +599,13 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	if err == nil {
 		w.markConflictReviewDirty(item.DatasetID)
 	}
-	persistErr := store.SettleGatewayExtraction(finish, work, attempt, phase, code)
+	var detail string
+	if phase == "failed_permanent" {
+		if _, _, _, validation := describeNativeValidationFailure(code); validation {
+			detail = formatExtractionDiagnostic(result, code, err)
+		}
+	}
+	persistErr := store.SettleGatewayExtraction(finish, work, attempt, phase, code, detail)
 	if errors.Is(err, domain.ErrForbidden) {
 		return true, errors.Join(err, persistErr)
 	}
@@ -609,7 +625,14 @@ func unifiedExtractionOutcome(ctx context.Context, result engine.ExtractResult, 
 		return "failed_permanent", code
 	case isPreDispatchCancellation(err):
 		return "queued", ""
-	case ctx.Err() != nil || extractionTransportUnconfirmed(err) || errors.Is(err, context.Canceled) || (result.PendingGroups > 0 && code == "" && !errors.Is(err, domain.ErrForbidden)):
+	case ctx.Err() != nil || extractionTransportUnconfirmed(err) || errors.Is(err, context.Canceled):
+		return "unknown", "result_unconfirmed"
+	}
+	if validationCode := extractionValidationCode(result, err, code); validationCode != "" {
+		return "failed_permanent", validationCode
+	}
+	switch {
+	case result.PendingGroups > 0 && code == "" && !errors.Is(err, domain.ErrForbidden):
 		return "unknown", "result_unconfirmed"
 	case isRetryableEnginePause(err):
 		return "retry_backoff", code
@@ -617,8 +640,6 @@ func unifiedExtractionOutcome(ctx context.Context, result engine.ExtractResult, 
 		return "failed_permanent", "unsupported_capability"
 	case errors.Is(err, domain.ErrForbidden):
 		return "failed_permanent", "authorization_failed"
-	case false:
-		return "unknown", "result_unconfirmed"
 	case code == "engine_internal_error" || errors.Is(err, engine.ErrInternal):
 		detail := strings.ToLower(err.Error())
 		if strings.Contains(detail, "fd_limit_exceeded") || strings.Contains(detail, "too many open files") {
@@ -641,6 +662,48 @@ func unifiedExtractionOutcome(ctx context.Context, result engine.ExtractResult, 
 		}
 	}
 	return "failed_permanent", code
+}
+
+func extractionValidationCode(result engine.ExtractResult, err error, structuredCode string) string {
+	if structuredCode != "" {
+		code, _, _, _ := describeNativeValidationFailure(structuredCode)
+		return code
+	}
+	code, _, _, ok := describeNativeValidationFailure(strings.ToLower(err.Error()))
+	if ok || result.Failure == nil || errors.Is(err, engine.ErrUnavailable) {
+		return code
+	}
+	switch kind, _, _ := describeInboxFailure(err.Error()); kind {
+	case "engine_timeout", "extract_timeout", "engine_unavailable":
+		return ""
+	}
+	code, _, _, _ = describeNativeValidationFailure(result.Failure.Code)
+	return code
+}
+
+var extractionDiagnosticField = regexp.MustCompile(`^(lessons|entities|edges)(\[[0-9]+\])?(\.[a-z_]+(\[[0-9]+\])?)*$`)
+
+func formatExtractionDiagnostic(result engine.ExtractResult, code string, err error) string {
+	message := code
+	if receipt := bridgeFailureReceipt.FindStringSubmatch(err.Error()); len(receipt) != 0 && receipt[1] == code {
+		message = strings.TrimPrefix(receipt[0], ": ")
+	}
+	detail := result.Failure
+	if detail == nil || detail.Group <= 0 || detail.Code != code {
+		return message
+	}
+	location := fmt.Sprintf("group %d", detail.Group)
+	if extractionDiagnosticField.MatchString(detail.Field) {
+		location += " " + detail.Field
+	}
+	if detail.SourcePosition > 0 {
+		location += fmt.Sprintf(" source %d", detail.SourcePosition)
+	}
+	if detail.OtherPosition > 0 {
+		location += fmt.Sprintf(" matched source %d", detail.OtherPosition)
+	}
+	return sanitizeError(fmt.Errorf("%s %s (%d pending, %d reused, %d model calls): %s",
+		location, code, result.PendingGroups, result.ReusedGroups, result.ModelCalls, message))
 }
 
 func inboxFailureViews(failures []domain.InboxFailureRow) []InboxFailure {
@@ -672,6 +735,25 @@ func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWor
 	var payload inboxPayload
 	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
 		return true, errors.Join(err, store.FailGatewayDelivery(ctx, item, "invalid_argument"))
+	}
+	if item.Automatic && item.Kind == string(engine.IngestKindCaptureQA) {
+		var manual bool
+		if err := store.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(meta_json,'$.manual_requested_at'),'')<>''
+			FROM messages WHERE row_id=?`, item.RowID).Scan(&manual); err != nil {
+			return false, err
+		}
+		if manual {
+			// Archive selection promotes the existing capture. Persist its manual policy
+			// before delivery so extraction uses the same policy and can run immediately.
+			if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `UPDATE messages SET extract_ready_at='',meta_json=json_set(meta_json,'$.automatic',0)
+					WHERE row_id=? AND capture_phase='pending' AND archive_state='available'`, item.RowID)
+				return err
+			}); err != nil {
+				return false, err
+			}
+			item.Automatic = false
+		}
 	}
 	acl, _, err := store.GatewayAccess(ctx, item.ProjectID, item.DatasetID, item.AgentID)
 	if err == nil && (acl.Access != domain.AccessMaintain || item.Automatic && !acl.CanCapture) {

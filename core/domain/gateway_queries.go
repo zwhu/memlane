@@ -340,7 +340,7 @@ func ReadInboxFailures(ctx context.Context, db sqlReader, project string) ([]Inb
 
 func unifiedInboxFailures(ctx context.Context, db sqlReader, project string) ([]InboxFailureRow, error) {
 	return readGatewayRows(ctx, db, `SELECT coalesce(task_id,nullif(extract_batch_id,''),CAST(row_id AS TEXT)),project_id,
-		coalesce(nullif(json_extract(meta_json,'$.extract_error_code'),''),json_extract(meta_json,'$.extract_error'),'processing_failed'),
+		coalesce(nullif(json_extract(meta_json,'$.extract_error'),''),nullif(json_extract(meta_json,'$.extract_error_code'),''),'processing_failed'),
 		max(coalesce(json_extract(meta_json,'$.extract_attempts'),0),coalesce(json_extract(meta_json,'$.capture_attempts'),0),1),
 		updated_at,coalesce(json_extract(meta_json,'$.extract_error_at'),updated_at),
 		archive_state='available',capture_phase='saved' AND archive_state<>'deleted',extract_attempt_id,extract_phase

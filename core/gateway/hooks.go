@@ -151,6 +151,19 @@ func (p *pendingPromptStore) last(agentID, sessionID string) (pendingPrompt, boo
 	return out, true
 }
 
+func (p *pendingPromptStore) clear(agentID, sessionID string) {
+	key := sessionPromptKey{agentID: strings.TrimSpace(agentID), sessionID: strings.TrimSpace(sessionID)}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.entries, key)
+	for i, existing := range p.order {
+		if existing == key {
+			p.order = slices.Delete(p.order, i, i+1)
+			break
+		}
+	}
+}
+
 type hookScope struct {
 	ProjectID string `json:"project_id"`
 	Workspace string `json:"workspace"`
@@ -979,6 +992,9 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if req.Kind == "" {
 		req.Kind = engine.IngestKindCaptureQA
 	}
+	if req.Kind == engine.IngestKindDocument && strings.TrimSpace(req.SessionID) == "" {
+		req.SessionID = agent.ID
+	}
 	var content any
 	decoder := json.NewDecoder(strings.NewReader(string(req.Content)))
 	decoder.UseNumber()
@@ -1161,21 +1177,95 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &req) {
 		return
 	}
-	ctx := r.Context()
-	if strings.TrimSpace(req.SessionID) == "" {
-		writeDomainError(w, domain.ErrInvalidArgument)
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	if req.SessionID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_session_end", "session_id required")
 		return
 	}
-	p, err := s.store.ResolveGatewayProject(ctx, req.ProjectID, req.Workspace, sessionBindingKey(agent.ID, req.SessionID), req.SessionID)
+	ctx := r.Context()
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
+	p, err := s.hookProject(ctx, req.hookScope, agent.ID)
+	if errors.Is(err, domain.ErrNotFound) {
+		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_session_end")
+		writeError(w, http.StatusForbidden, "project_access_denied", "managed project required")
+		return
+	}
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if recall.IsProtectedProject(p) {
+		s.recordHookError(agent.ID, "session_end", "project_write_denied", "project_protected", p.ID)
+		writeError(w, http.StatusForbidden, "project_protected", "host capture is disabled for protected projects")
+		return
+	}
+	if p.DatasetID == "" {
+		writeError(w, http.StatusForbidden, "project_access_denied", "managed project required")
+		return
+	}
+	acl, _, err := s.store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
+	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
+		s.recordHookError(agent.ID, "session_end", "project_write_denied", "dataset_write_denied", p.ID)
+		writeError(w, http.StatusForbidden, "dataset_write_denied", "project maintain access required")
+		return
+	}
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	manual := req.Mode == "manual" || strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
-	if err := s.store.EndGatewaySession(ctx, p, agent.ID, firstNonEmptyString(agent.PrincipalID, agent.ID), req.SessionID, !manual); err != nil {
+	if !manual && !acl.CanCapture {
+		s.recordHookError(agent.ID, "session_end", "project_disabled", "capture_paused", p.ID)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "capture_paused", "message": "automatic capture is paused",
+			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
+		return
+	}
+	userID := firstNonEmptyString(agent.PrincipalID, agent.ID)
+	resp := map[string]any{"ok": true, "accepted": true, "project_id": p.ID, "dataset_id": p.DatasetID, "session_id": req.SessionID}
+	if len(req.ArchiveIDs) > 0 {
+		if !manual || len(req.ArchiveIDs) > 50 {
+			writeDomainError(w, domain.ErrInvalidArgument)
+			return
+		}
+		scope := domain.CaptureArchiveScope{DatasetID: p.DatasetID, SessionID: req.SessionID, AgentID: agent.ID, UserID: userID}
+		queued, err := s.store.QueueArchivedQA(ctx, p.ID, scope, dedupeTrimmedStrings(req.ArchiveIDs), s.captureLimits())
+		if errors.Is(err, domain.ErrInboxCapacityExceeded) {
+			writeError(w, http.StatusInsufficientStorage, "inbox_capacity_exceeded", "capture inbox capacity limit reached")
+			return
+		}
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		resp["queued"], resp["archive_qa_queued"] = queued > 0, queued
+		s.inbox.Notify()
+		writeJSON(w, http.StatusAccepted, resp)
+		return
+	}
+	s.prompts.clear(agent.ID, req.SessionID)
+	flushStatus := "skipped"
+	if manual || acl.CanAutoProcess {
+		// v30 releases deferred QA in place. Report whether this session end releases
+		// work or the actor's QA is already eligible for the worker.
+		err = s.store.Reader().QueryRowContext(ctx, `SELECT CASE
+			WHEN count(*) FILTER (WHERE extract_ready_at<>'') > 0 THEN 'queued'
+			WHEN count(*) > 0 THEN 'deduplicated' ELSE 'skipped' END
+			FROM messages WHERE project_id=? AND dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+			AND archive_state='available' AND kind='capture_qa' AND delivery_purpose='qa'
+			AND extract_phase IN ('awaiting_capture','queued') AND extract_result_unknown=0
+			AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0`,
+			p.ID, p.DatasetID, req.SessionID, agent.ID, userID).Scan(&flushStatus)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	}
+	if err := s.store.EndGatewaySession(ctx, p, agent.ID, userID, req.SessionID, !manual); err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	s.inbox.Notify()
-	writeJSON(w, 202, map[string]any{"ok": true, "accepted": true, "project_id": p.ID, "dataset_id": p.DatasetID})
+	resp["queued"], resp["flush_status"], resp["archive_qa_queued"] = flushStatus == "queued", flushStatus, 0
+	writeJSON(w, http.StatusAccepted, resp)
 }
