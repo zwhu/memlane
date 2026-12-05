@@ -1,21 +1,16 @@
 package settings
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/internal/bootstrap"
-	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func beta3ControlConfig(t *testing.T, root string) *ProjectControlConfig {
@@ -32,13 +27,13 @@ func beta3GenerationTester(a *testHost) *ui.Tester {
 	}, 1200, 820)
 }
 
-func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndNext(t *testing.T) {
+func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndActivate(t *testing.T) {
 	root := t.TempDir()
 	profile := GenerationProfile{Mode: "agent_bridge", BridgeKind: "codex", Model: "codex-model"}
 	ref := GenerationRef{ID: "agent-codex", Revision: 1}
 	row := GenerationRow{Revision: 1, Profile: profile, Digest: strings.Repeat("a", 64)}
 	directory := GenerationDirectory{Revision: 5, AgentBridges: map[string]GenerationProfile{"codex": profile}}
-	var saved, validated, selected atomic.Int32
+	var saved, validated, activated atomic.Int32
 	receipt := GenerationValidation{Digest: row.Digest, RegisteredRevision: 7, Status: "passed", Plain: true, Schema: true, Quality: true}
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -48,8 +43,8 @@ func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndNext(t *testing.T) {
 		case r.Method == "POST" && r.URL.Path == "/api/generation/validations":
 			validated.Add(1)
 			w.Write([]byte("{}"))
-		case r.Method == "PUT" && r.URL.Path == "/api/generation/next":
-			selected.Add(1)
+		case r.Method == "POST" && r.URL.Path == "/api/generation/activate":
+			activated.Add(1)
 			w.Write([]byte("{}"))
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/generation/validations/"):
 			writeJSON(w, receipt)
@@ -63,9 +58,9 @@ func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndNext(t *testing.T) {
 				result.Revision = 7
 				result.Validations = map[string]GenerationValidation{"probe": receipt}
 			}
-			if selected.Load() > 0 {
+			if activated.Load() > 0 {
 				result.Revision = 8
-				result.Next = &ref
+				result.Active = &ref
 			}
 			writeJSON(w, result)
 		case r.Method == "GET" && r.URL.Path == "/api/connections":
@@ -86,29 +81,19 @@ func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndNext(t *testing.T) {
 	tt := beta3GenerationTester(a)
 	clickProjectUI(t, tt, "配置模型："+ref.ID)
 	require(t, !(s.ProfileID != ref.ID || s.BridgeKind != "codex" || !s.availableProcessingBridge("codex")), "CLI was not selectable independently of capture")
-	assertInactive := func() {
-		t.Helper()
-		require(t, !(s.Generation.Active != nil || a.firstGenerationEnableBlocker() == ""), "activation became possible before the explicit prerequisites")
-	}
-	assertInactive()
-	// A stale apply intent must not make save perform the next operation.
 	s.GenerationAgentApply = true
 	clickProjectUI(t, tt, "保存配置")
 	drainReading(t, updates, func() bool { return !s.Busy })
-	require(t, !(saved.Load() != 1 || validated.Load() != 0 || selected.Load() != 0 || !s.cleanSaved() || s.GenerationAgentApply), "save did more than persist the draft")
-	require(t, !(a.generationCanUse(&ref) || a.firstGenerationEnableBlocker() != "草稿已保存，请先进行真实验证。"), "unvalidated bridge can be used or lacks guidance")
-	a.generationAction("next")
-	require(t, !(s.Busy || selected.Load() != 0), "the direct next action accepted an unvalidated bridge")
-	assertInactive()
+	require(t, !(saved.Load() != 1 || validated.Load() != 0 || activated.Load() != 0 || !s.cleanSaved() || s.GenerationAgentApply), "save did more than persist the draft")
+	require(t, !a.generationCanUse(&ref), "unvalidated bridge can be used")
 	tt.Frame()
 	clickProjectUI(t, tt, "验证（会消耗额度）")
 	drainReading(t, updates, func() bool { return s.Validation.Status == "passed" && !s.Loading })
-	require(t, !(validated.Load() != 1 || selected.Load() != 0 || !a.generationCanUse(&ref)), "verification did not publish eligibility or submitted an extra action")
-	assertInactive()
+	require(t, !(validated.Load() != 1 || activated.Load() != 0 || !a.generationCanUse(&ref)), "verification did not publish eligibility")
 	tt.Frame()
-	clickProjectUI(t, tt, "设为待启用")
+	clickProjectUI(t, tt, "启用")
 	drainReading(t, updates, func() bool { return !s.Busy })
-	require(t, !(selected.Load() != 1 || s.Generation.Next == nil || *s.Generation.Next != ref || s.Generation.Active != nil || a.firstGenerationEnableBlocker() != ""), "setting Next did not enable the final action without activating")
+	require(t, !(activated.Load() != 1 || s.Generation.Active == nil || *s.Generation.Active != ref), "activate did not activate validated profile")
 }
 
 func TestBeta3EmptyProcessingCLIGuideActions(t *testing.T) {
@@ -127,7 +112,7 @@ func TestBeta3EmptyProcessingCLIGuideActions(t *testing.T) {
 	})}
 	updates := make(chan func(), 8)
 	a.dispatch = func(fn func()) { updates <- fn }
-	a.environment.Hosts = []bootstrap.DetectedHost{{Kind: "trae_ide", DisplayName: "TRAE CN", Detected: true}}
+	a.integrations.Connections.Connections = []AgentConnection{{Kind: "trae_ide", Detected: true}}
 	a.chooseGenerationSource("agent_bridge")
 	var docs string
 	a.host.OpenExternalURL = func(url string) error { docs = url; return nil }
@@ -160,438 +145,27 @@ func TestBeta3EmptyProcessingCLIGuideActions(t *testing.T) {
 	require(t, !(refreshes.Load() != 1 || !tt.HasText("Codex CLI") || tt.HasText("已装好，重新检测")), "live detection did not replace the guide with the new CLI")
 }
 
-func beta3SetupRuntimeConfig(t *testing.T) (Config, func(bool)) {
-	t.Helper()
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	requireNoErr(t, err)
-	storeID := strings.Repeat("a", 32)
-	configPath := filepath.Join(root, "runtime.json")
-	generationFile := filepath.Join(root, "generation.json")
-	write := func(name string, value any) {
-		t.Helper()
-		b, err := json.Marshal(value)
-		requireNoErr(t, err)
-		requireNoErr(t, os.WriteFile(filepath.Join(root, name), b, 0600))
-	}
-	write("store-identity.json", bootstrap.StoreReceipt{Schema: 1, StoreID: storeID, SourceCommit: "fixed", OwnerID: "test-owner", KeyID: "test-key", StorageInitialized: true})
-	control := beta3ControlConfig(t, root)
-	writeConfig := func(setup bool) {
-		mode, model := "unconfigured", ""
-		if !setup {
-			mode, model = "agent_bridge", "codex-model"
-			write("generation.json", map[string]any{
-				"schema_version": 2,
-				"active":         GenerationRef{ID: "agent-codex", Revision: 1},
-				"profiles": map[string][]GenerationRow{
-					"agent-codex": {{Revision: 1, Profile: GenerationProfile{Mode: mode, Model: model}}},
-				},
-			})
-			write("client-state.json", map[string]any{
-				"schema_version": 1, "initialization_completed_at": "2026-11-25T12:34:56Z",
-				"first_used_date": "2026-11-25", "first_used_timezone": "UTC",
-			})
-		}
-		write("runtime.json", map[string]any{
-			"first_install": bootstrap.FirstInstallation{Schema: 1, StoreID: storeID, Setup: setup},
-			"official_data": root, "service_commit": "fixed", "token_file": filepath.Join(root, "owner.token"),
-			"service_url": coldStartTestURL, "generation_mode": mode, "model": model,
-			"generation_file": generationFile, "project_control": control,
-		})
-	}
-	writeConfig(true)
-	config, err := LoadConfig(configPath)
-	requireNoErr(t, err)
-	return config, writeConfig
-}
-
-func beta3RequireWindowLabels(t *testing.T, tt *ui.Tester, labels ...string) {
-	t.Helper()
-	for _, label := range labels {
-		r, ok := tt.Find(label)
-		checkf(t, !(!ok || r.W <= 0 || r.H <= 0 || r.X < 0 || r.Y < 0 || r.X+r.W > 1200 || r.Y+r.H > 820), "element %q escaped the 1200×820 window: %+v, found=%v", label, r, ok)
-	}
-}
-
 func TestBeta3UnconfiguredProcessingCLIGuide(t *testing.T) {
 	const heading = "已检测到本机 CLI，请先完成登录与默认模型配置"
-	const setupDesc = "已检测到 Codex、pi、TRAE CLI，但尚未读到默认模型配置。请先在终端完成登录并选择默认模型后点击「已登录，重新检测」；也可以改用模型 API / Ollama，或先进入 Memlane 稍后配置。"
-	const settingsDesc = "已检测到 Codex、pi、TRAE CLI，但尚未读到默认模型配置。请先在终端完成登录并选择默认模型后点击「已登录，重新检测」，也可以改用模型 API / Ollama。"
 	for _, mode := range []string{"light", "dark"} {
 		t.Run(mode, func(t *testing.T) {
-			config, _ := beta3SetupRuntimeConfig(t)
-			a := newTestHost(config, nil)
+			a := newTestHost(Config{}, nil)
 			a.appearance = mode
-			a.environment.RuntimeStarted = true
-			a.environment.Hosts = []bootstrap.DetectedHost{
-				{Kind: "pi", Detected: true, SupportsProcessingCLI: true, Executable: "/test/pi"},
-				{Kind: "antigravity", Detected: true, SupportsProcessingCLI: true},
-			}
 			s := &a.integrations
-			s.Loaded = true
-			requireNoErr(t, json.Unmarshal([]byte(`{"detected_processing_clis":["codex","codex","opencode"]}`), &s.Generation))
-			s.Connections.Connections = []AgentConnection{
-				{ID: "traex", Kind: "traex", Detected: true},
-				{ID: "antigravity", Kind: "antigravity", Status: "configured_pending_new_session"},
-			}
-			require(t, !(!a.isDetectedProcessingCLI("pi") || !a.isDetectedProcessingCLI("traex") || a.isDetectedProcessingCLI("antigravity") || a.isDetectedProcessingCLI("opencode")), "startup fallback should detect TRAE CLI from connections and executable pi from hosts")
+			s.Loaded, s.GenerationLoaded = true, true
+			requireNoErr(t, json.Unmarshal([]byte(`{"detected_processing_clis":["codex","pi","traex","opencode"]}`), &s.Generation))
 			a.chooseGenerationSource("agent_bridge")
-			if got := a.firstGenerationEnableBlocker(); got != "已检测到 Codex，请先在终端完成登录并选择默认模型后重新检测。" {
-				t.Fatalf("wrong matching blocker: %q", got)
-			}
-			s.BridgeKind = "antigravity"
-			if got := a.firstGenerationEnableBlocker(); got != "已检测到本机 CLI，请先在终端完成登录并选择默认模型后重新检测。" {
-				t.Fatalf("wrong fallback blocker: %q", got)
-			}
-
-			preloadGuide := beta3GenerationTester(a)
-			beta3RequireWindowLabels(t, preloadGuide, heading, setupDesc, "已登录，重新检测")
-
-			s.GenerationLoaded = true
-			require(t, !(!a.hasDetectedProcessingCLI() || !a.isDetectedProcessingCLI("codex") || a.isDetectedProcessingCLI("pi") || a.isDetectedProcessingCLI("traex")), "successful generation response should detect only Codex")
-			s.Generation.DetectedProcessingCLIs = append(s.Generation.DetectedProcessingCLIs, "pi", "traex")
-			a.onboarding.page = onboardingProcess
-			wizard := ui.NewTester(a.View, 1200, 820)
-			wizard.SetPreferences(ui.Preferences{ReduceMotion: true})
-			beta3RequireWindowLabels(t, wizard, "用哪个 Agent 提炼", "Codex", "重新检测", "稍后配置，先进入 Memlane")
-			requiref(t, wizard.HasText("尚未登录"), "wizard did not show CLI login status: %v", wizard.Texts())
-
-			clickProjectUI(t, wizard, "稍后配置，先进入 Memlane")
-			require(t, !(a.initialSetup || a.page != "总览"), "unconfigured CLI blocked the user from deferring setup")
-			a.openSettingsFromDeferredBanner()
-			settings := ui.NewTester(a.View, 1200, 820)
-			settings.Advance(time.Second)
-			beta3RequireWindowLabels(t, settings, heading, settingsDesc, "已登录，重新检测", "改用模型 API / Ollama")
-			require(t, !(settings.HasText("或先进入 Memlane 稍后配置")), "settings offered to enter Memlane again")
-
+			require(t, a.hasDetectedProcessingCLI() && a.isDetectedProcessingCLI("codex") && a.isDetectedProcessingCLI("pi") && a.isDetectedProcessingCLI("traex") && !a.isDetectedProcessingCLI("opencode"), "unexpected detected processing CLIs")
 			guide := beta3GenerationTester(a)
-			beta3RequireWindowLabels(t, guide, "Codex", "pi", "TRAE CLI")
-			for _, forbidden := range []string{"未检测到可用于记忆提炼的本地 CLI 工具", "Antigravity", "OpenCode", "安装", "知识"} {
-				checkf(t, !(guide.HasText(forbidden)), "unexpected guide copy %q: %v", forbidden, guide.Texts())
-			}
+			requiref(t, guide.HasText(heading) && guide.HasText("Codex") && guide.HasText("pi") && guide.HasText("TRAE CLI") && guide.HasText("已登录，重新检测"), "missing unconfigured CLI guide: %v", guide.Texts())
 			s.Generation.AgentBridges = map[string]GenerationProfile{"pi": {}}
 			unconfigured := a.detectedUnconfiguredProcessingCLIs()
 			requiref(t, !(len(unconfigured) != 2 || unconfigured[0].Kind != "codex" || unconfigured[1].Kind != "traex"), "available bridge was not filtered in recommendation order: %+v", unconfigured)
-			s.Generation.Profiles = map[string][]GenerationRow{
-				"agent-traex": {{Revision: 1, Profile: GenerationProfile{Mode: "agent_bridge", BridgeKind: "traex"}}},
-			}
-			guide.Frame()
-			beta3RequireWindowLabels(t, guide, "待登录配置")
-
 			s.Generation = GenerationDirectory{}
 			requireNoErr(t, json.Unmarshal([]byte(`{"detected_processing_clis":[]}`), &s.Generation))
-			require(t, !(s.Generation.DetectedProcessingCLIs == nil || len(s.Generation.DetectedProcessingCLIs) != 0), "explicit empty array should decode to a non-nil empty slice")
-			s.Connections.Connections[0] = AgentConnection{ID: "codex", Kind: "codex", Detected: true}
-			require(t, !(a.hasDetectedProcessingCLI() || a.isDetectedProcessingCLI("codex") || a.isDetectedProcessingCLI("pi")), "successful empty generation response should ignore stale Codex and pi detections")
-			guide.Frame()
-			beta3RequireWindowLabels(t, guide, "未检测到可用于记忆提炼的本地 CLI 工具")
-			a.navigate("总览", 0)
-			settings.Frame()
-			beta3RequireWindowLabels(t, settings, "尚未安装记忆提炼 CLI")
-
-			s.Generation = GenerationDirectory{}
-			requireNoErr(t, json.Unmarshal([]byte(`{}`), &s.Generation))
-			require(t, s.Generation.DetectedProcessingCLIs == nil, "omitted field should decode to a nil slice")
-			require(t, !(!a.hasDetectedProcessingCLI() || !a.isDetectedProcessingCLI("codex") || !a.isDetectedProcessingCLI("pi")), "legacy response should detect Codex from connections and pi from hosts")
-
-			s.Generation.DetectedProcessingCLIs = []string{}
-			for _, state := range []struct {
-				name      string
-				loaded    bool
-				loadError string
-			}{
-				{name: "preload"},
-				{name: "load error", loaded: true, loadError: "offline"},
-			} {
-				t.Run(state.name, func(t *testing.T) {
-					s.GenerationLoaded, s.GenerationError = state.loaded, state.loadError
-					require(t, !(!a.hasDetectedProcessingCLI() || !a.isDetectedProcessingCLI("codex") || !a.isDetectedProcessingCLI("pi")), "fallback should detect Codex from connections and pi from hosts")
-				})
-			}
+			require(t, !a.hasDetectedProcessingCLI(), "explicit empty detected_processing_clis should report none")
 		})
 	}
-}
-
-func TestBeta3SkipAndReopenOverview(t *testing.T) {
-	config, _ := beta3SetupRuntimeConfig(t)
-	a := newTestHost(config, nil)
-	a.environment.RuntimeStarted = true
-	require(t, !(!a.initialSetup || a.environment.InitialStep != 3), "test requires a fresh Step 3")
-	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
-	a.onboarding.page = onboardingProcess
-	tt := ui.NewTester(a.View, 1200, 820)
-	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-	clickProjectUI(t, tt, "使用本机 Agent 的模型")
-	requiref(t, !(!tt.HasText("未检测到可用于提炼的本机 CLI") || !tt.HasText("改用模型 API")), "missing CLI did not offer installation and alternative model source: %v", tt.Texts())
-	a.setupDeferredToastDismissed = true
-	clickProjectUI(t, tt, "稍后配置，先进入 Memlane")
-	require(t, !(a.initialSetup || !a.setupDeferredMode || a.page != "总览"), "Skip did not open the main Overview")
-	beta3RequireWindowLabels(t, tt, "尚未安装记忆提炼 CLI")
-	if deferred, err := bootstrap.FirstSetupDeferred(config.ConfigFile); err != nil || !deferred {
-		t.Fatalf("defer receipt not saved: %v, %v", deferred, err)
-	}
-	if complete, err := bootstrap.FirstInitializationComplete(config.ConfigFile); err != nil || complete {
-		t.Fatalf("Skip changed activation state: %v, %v", complete, err)
-	}
-	reopened := newTestHost(config, nil)
-	require(t, !(reopened.initialSetup || !reopened.setupDeferredMode || reopened.page != "总览" || reopened.integrations.GenerationLoaded), "reopening did not restore deferred Overview")
-	reopenedView := ui.NewTester(reopened.View, 1200, 820)
-	beta3RequireWindowLabels(t, reopenedView, "尚未配置记忆提炼", "去配置", "知道了")
-	if _, shown := reopenedView.Find("尚未安装记忆提炼 CLI"); shown {
-		t.Fatal("reopened Overview showed an installation warning before generation loaded")
-	}
-	reopened.integrations.GenerationLoaded = true
-	reopenedView.Frame()
-	beta3RequireWindowLabels(t, reopenedView, "尚未安装记忆提炼 CLI")
-}
-
-func TestBeta3DeferredToastCopyAndActions(t *testing.T) {
-	const neutralTitle = "尚未配置记忆提炼"
-	const neutralDesc = "已先进入主界面，新会话暂不自动整理成记忆。完成 CLI 登录或配置模型 API 后即可开启。"
-	const missingTitle = "尚未安装记忆提炼 CLI"
-	for _, mode := range []string{"light", "dark"} {
-		for _, fixture := range []struct {
-			kind, title, desc, action string
-			loaded                    bool
-			loadError                 string
-			generation                GenerationDirectory
-		}{
-			{"loading", neutralTitle, neutralDesc, "知道了", false, "", GenerationDirectory{}},
-			{"load-error", neutralTitle, neutralDesc, "知道了", true, "offline", GenerationDirectory{}},
-			{"absent", missingTitle, "已先进入主界面，对话采集可正常使用；如需自动整理成记忆，请安装本机 CLI 或配置模型 API。", "知道了", true, "", GenerationDirectory{}},
-			{"unconfigured", neutralTitle, neutralDesc, "去配置", true, "", GenerationDirectory{DetectedProcessingCLIs: []string{"codex"}}},
-			{"bridge", neutralTitle, neutralDesc, "关闭记忆提炼提示", true, "", GenerationDirectory{AgentBridges: map[string]GenerationProfile{"codex": {}}}},
-		} {
-			t.Run(mode+"/"+fixture.kind, func(t *testing.T) {
-				a := newTestHost(Config{GenerationMode: "unconfigured"}, nil)
-				a.appearance = mode
-				a.integrations.Generation = fixture.generation
-				a.integrations.GenerationLoaded = fixture.loaded
-				a.integrations.GenerationError = fixture.loadError
-				if allocs := testing.AllocsPerRun(100, func() { _ = a.hasDetectedProcessingCLI() }); allocs != 0 {
-					t.Fatalf("processing CLI detection allocated %g times per call", allocs)
-				}
-				if allocs := testing.AllocsPerRun(100, func() { _ = a.isDetectedProcessingCLI("codex") }); allocs != 0 {
-					t.Fatalf("Codex detection allocated %g times per call", allocs)
-				}
-				tt := ui.NewTester(a.View, 1200, 820)
-				tt.Advance(time.Second)
-				beta3RequireWindowLabels(t, tt, fixture.title, fixture.desc, "去配置", "知道了", "关闭记忆提炼提示")
-				if closeButton, _ := tt.Find("关闭记忆提炼提示"); closeButton.W != 24 || closeButton.H != 24 {
-					t.Fatalf("close button is not 24×24: %+v", closeButton)
-				}
-				if _, shown := tt.Find(missingTitle); shown != (fixture.title == missingTitle) {
-					t.Fatal("unexpected installation warning visibility")
-				}
-				banner, _ := tt.Find("立即配置")
-				a.openSettingsFromDeferredBanner()
-				tt.Frame()
-				if _, shown := tt.Find(fixture.title); shown || a.setupDeferredToastDismissed {
-					t.Fatal("generation settings should hide the toast without dismissing it")
-				}
-				a.navigate("总览", 0)
-				tt.Frame()
-				a.integrations.Generation.Active = &GenerationRef{ID: "active", Revision: 1}
-				tt.Frame()
-				if _, shown := tt.Find(fixture.title); shown {
-					t.Fatal("toast remained visible with active generation")
-				}
-				a.integrations.Generation.Active = nil
-				tt.Frame()
-				clickProjectUI(t, tt, fixture.action)
-				if fixture.action == "去配置" {
-					require(t, !(a.page != "设置" || a.access.SettingsSection != "记忆提炼"), "configure did not open generation settings")
-					a.navigate("总览", 0)
-					tt.Frame()
-				}
-				if _, shown := tt.Find(fixture.title); a.page != "总览" || !a.setupDeferredToastDismissed || shown ||
-					!tt.HasText("尚未配置记忆提炼模型，新会话暂不自动提炼") {
-					t.Fatal("toast did not stay dismissed while preserving the Overview banner")
-				}
-				tt.Advance(time.Second)
-				if after, _ := tt.Find("立即配置"); after != banner {
-					t.Fatalf("toast shifted the Overview banner: before=%+v after=%+v", banner, after)
-				}
-			})
-		}
-	}
-}
-
-func TestBeta3DeferredToastContrast(t *testing.T) {
-	originalDark := testTokens.Dark
-	t.Cleanup(func() { applyAppearance(originalDark) })
-	linear := func(channel uint8) float64 {
-		srgb := float64(channel) / 255
-		if srgb <= 0.04045 {
-			return srgb / 12.92
-		}
-		return math.Pow((srgb+0.055)/1.055, 2.4)
-	}
-	luminance := func(color ui.Color) float64 {
-		return 0.2126*linear(color.R) + 0.7152*linear(color.G) + 0.0722*linear(color.B)
-	}
-	for _, mode := range []string{"light", "dark"} {
-		t.Run(mode, func(t *testing.T) {
-			applyAppearance(mode == "dark")
-			for _, pair := range []struct {
-				name   string
-				fg, bg ui.Color
-			}{
-				{"title", kitui.BuildTypography(testTokens)[kitui.RolePanelHeading].Color, testTokens.BgElevated},
-				{"body", kitui.BuildTypography(testTokens)[kitui.RoleBody].Color, testTokens.BgElevated},
-				{"知道了", testTokens.Text1, testTokens.BgElevated},
-				{"去配置", toastPrimaryButtonTextColor(testTokens), testTokens.Accent},
-				{"去配置 hover", toastPrimaryButtonTextColor(testTokens), testTokens.AccentHover},
-				{"close icon", testTokens.Text2, testTokens.BgElevated},
-			} {
-				fg, bg := luminance(pair.fg), luminance(pair.bg)
-				ratio := (max(fg, bg) + 0.05) / (min(fg, bg) + 0.05)
-				checkf(t, ratio >= 4.5, "%s contrast %.3f:1 is below 4.5:1", pair.name, ratio)
-			}
-		})
-	}
-}
-
-func TestBeta3DeferredSettingsActivatesValidatedNextAndClearsReceipt(t *testing.T) {
-	config, writeConfig := beta3SetupRuntimeConfig(t)
-	requireNoErr(t, bootstrap.SaveFirstSetupDeferred(config.ConfigFile))
-	a := newTestHost(config, nil)
-	a.page, a.access.SettingsSection = "设置", "记忆提炼"
-	a.environment.RuntimeStarted = true
-	a.environment.RuntimePreparation.ConfigPath = config.ConfigFile
-	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })}
-	updates := make(chan func(), 32)
-	a.dispatch = func(fn func()) { updates <- fn }
-	ref := GenerationRef{ID: "agent-codex", Revision: 1}
-	profile := GenerationProfile{Mode: "agent_bridge", BridgeKind: "codex", Model: "codex-model"}
-	digest := strings.Repeat("b", 64)
-	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
-	g := &a.integrations.Generation
-	*g = GenerationDirectory{Revision: 12, Next: &ref,
-		AgentBridges: map[string]GenerationProfile{"codex": profile},
-		Profiles:     map[string][]GenerationRow{ref.ID: {{Revision: 1, Digest: digest, Profile: profile}}},
-	}
-	var activations atomic.Int32
-	a.activateFirstRuntime = func(_ context.Context, prepared bootstrap.FirstRuntime, reference bootstrap.FirstGenerationReference, gotDigest string, revision int64) error {
-		if prepared.ConfigPath != config.ConfigFile || reference.ID != ref.ID || reference.Revision != ref.Revision || gotDigest != digest || revision != 12 {
-			return errors.New("wrong activation request")
-		}
-		activations.Add(1)
-		writeConfig(false)
-		return nil
-	}
-	tt := ui.NewTester(a.View, 1200, 820)
-	clickProjectUI(t, tt, "启用记忆提炼")
-	require(t, !(a.environment.Busy || activations.Load() != 0), "Settings started activation before validation")
-	g.Validations = map[string]GenerationValidation{"probe": {Digest: digest, Status: "passed", Plain: true, Schema: true, Quality: true}}
-	tt.Frame()
-	clickProjectUI(t, tt, "启用记忆提炼")
-	drainReading(t, updates, func() bool { return !a.environment.Busy })
-	requiref(t, !(activations.Load() != 1 || a.isSetupOnlyRuntime() || a.initialSetup || a.client.Config.GenerationMode != "agent_bridge" || !a.environment.RuntimeStarted || a.environment.RuntimeStage != ""), "Settings failed to adopt the activated runtime: %s", a.environment.Error)
-	if deferred, err := bootstrap.FirstSetupDeferred(config.ConfigFile); err != nil || deferred {
-		t.Fatalf("defer receipt remained after verified activation: %v, %v", deferred, err)
-	}
-	reopened := newTestHost(a.config, nil)
-	require(t, !(reopened.initialSetup || reopened.isSetupOnlyRuntime()), "confirmed active runtime reopened in first setup")
-	tt.Frame()
-	require(t, !(tt.HasText("尚未配置记忆提炼模型") || tt.HasText("启用记忆提炼")), "Settings still shows first-activation UI after completion")
-	require(t, !(reopened.showSetupDeferredToast(false)), "completed setup reopened with a deferred toast")
-}
-
-func TestBeta3SetupOnlyMonitorAndOverview(t *testing.T) {
-	root := t.TempDir()
-	token := filepath.Join(root, "owner.token")
-	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("a", 40)), 0600))
-	a := newTestHost(Config{GenerationMode: "unconfigured", ServiceURL: coldStartTestURL, TokenFile: token,
-		CompletionURL: "http://127.0.0.1:31337", ProjectControl: beta3ControlConfig(t, root)}, nil)
-	var health, monitor, unexpected atomic.Int32
-	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/health" && r.URL.Port() != "31337":
-			health.Add(1)
-		case r.URL.Path == "/api/runtime/monitor":
-			monitor.Add(1)
-		default:
-			unexpected.Add(1)
-		}
-		w.Write([]byte("{}"))
-	})}
-	updates := make(chan func(), 16)
-	a.dispatch = func(fn func()) { updates <- fn }
-	a.PollServiceMonitor(true)
-	drainReading(t, updates, func() bool { return !a.monitor.Polling })
-	requiref(t, !(a.monitor.CompletionStatus != SetupOnlyCompletion || health.Load() != 0 || monitor.Load() != 1 || unexpected.Load() != 0), "setup mode probed completion/direct /health or skipped gateway monitor: health=%d monitor=%d unexpected=%d", health.Load(), monitor.Load(), unexpected.Load())
-	service := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.ViewServiceOverview(c) })
-	}, 1200, 820)
-	require(t, service.HasText("待配置提炼"), "service settings did not render the neutral model channel")
-	p := AccessProject{ID: "demo"}
-	snap := projectQueueSnapshot{setupOnly: true}
-	if rec := reconcileProjectQueueState(p, snap); rec.DocumentError != "" {
-		t.Fatal("setup mode misreported queue error")
-	}
-	a.dispatch = nil
-	queue := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
-	requiref(t, !(!queue.HasText("待配置记忆提炼") || queue.HasText("自动采集")), "setup-only project offered capture controls: %v", queue.Texts())
-	clickProjectUI(t, queue, "立即配置")
-	require(t, !(a.page != "设置" || a.access.SettingsSection != "记忆提炼"), "project queue did not open generation settings")
-	a.navigate("总览", 0)
-	a.access.OpenProject = "demo"
-	tt := ui.NewTester(a.View, 1200, 820)
-	requiref(t, !(tt.HasText("使用时间暂不可用。") || !tt.HasText("尚未配置记忆提炼模型，新会话暂不自动提炼")), "unexpected Overview copy: %v", tt.Texts())
-	clickProjectUI(t, tt, "立即配置")
-	require(t, !(a.page != "设置" || a.access.SettingsSection != "记忆提炼" || a.access.OpenProject != "" || tt.HasText("立即配置") || !tt.HasText("尚未配置记忆提炼模型")), "Overview banner did not open the correct Settings tab")
-}
-
-func TestBeta3DeferredAndEmptyCLIStayWithinV4Window(t *testing.T) {
-	for _, mode := range []string{"light", "dark"} {
-		t.Run(mode, func(t *testing.T) {
-			a := newTestHost(Config{GenerationMode: "unconfigured"}, nil)
-			a.appearance = mode
-			a.chooseGenerationSource("agent_bridge")
-			for _, fixture := range []struct {
-				name   string
-				tester *ui.Tester
-				labels []string
-			}{
-				{"empty-cli", beta3GenerationTester(a), []string{"未检测到可用于记忆提炼的本地 CLI 工具", "已装好，重新检测", "改用模型 API / Ollama"}},
-				{"overview", ui.NewTester(a.View, 1200, 820), []string{"尚未配置记忆提炼模型，新会话暂不自动提炼", "立即配置"}},
-			} {
-				fixture.tester.Advance(time.Second)
-				for _, label := range fixture.labels {
-					r, ok := fixture.tester.Find(label)
-					checkf(t, !(!ok || r.W <= 0 || r.H <= 0 || r.X < 0 || r.Y < 0 || r.X+r.W > 1200 || r.Y+r.H > 820), "%s element %q escaped the window: %+v", fixture.name, label, r)
-				}
-				fixtureImage(t, fixture.tester, "beta3-"+fixture.name+"-"+mode)
-			}
-		})
-	}
-}
-
-func TestBeta3DeferredReopenRetriesOwnerInspectionOnOverviewFocus(t *testing.T) {
-	config, _ := beta3SetupRuntimeConfig(t)
-	requireNoErr(t, bootstrap.SaveFirstSetupDeferred(config.ConfigFile))
-	// Make startup terminate before it can launch a daemon. This test observes
-	// the real startup entry point; activation has a separate validated test.
-	t.Setenv("MEMLANE_BOOTSTRAP_ROOT", config.ConfigFile)
-	a := newTestHost(config, nil)
-	s := &a.environment
-	updates := make(chan func(), 32)
-	a.dispatch = func(fn func()) { updates <- fn }
-	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })}
-	var checks atomic.Int32
-	a.inspectOwnerRuntimeStatusHook = func(context.Context, string, string) (bootstrap.OwnerRuntimeStatus, error) {
-		if checks.Add(1) == 1 {
-			return bootstrap.OwnerRuntimeStatus{}, errors.New("synthetic first inspection failure")
-		}
-		return bootstrap.OwnerRuntimeStatus{StaleVersionDetected: false}, nil
-	}
-	a.Start()
-	drainReading(t, updates, func() bool { return !s.ownerInspecting })
-	require(t, !(a.initialSetup || a.page != "总览" || s.OwnerStatusChecked || s.Busy || checks.Load() != 1), "a failed inspection was recorded as checked or started the daemon")
-	a.RefreshOnFocus(a.page == "设置")
-	drainReading(t, updates, func() bool { return !s.ownerInspecting })
-	require(t, !(checks.Load() != 2 || !s.OwnerStatusChecked || !s.Busy || s.RuntimeStage != "启动记忆服务"), "successful focus retry did not proceed to start the runtime")
-	drainReading(t, updates, func() bool { return !s.Busy })
 }
 
 func TestBeta3GenerationRefreshKeepsCLIWhenConnectionsFail(t *testing.T) {
@@ -624,33 +198,6 @@ func TestBeta3GenerationRefreshKeepsCLIWhenConnectionsFail(t *testing.T) {
 	require(t, connections.HasText("连接状态暂时不可用"), "connection settings did not show its read error")
 }
 
-func TestBeta3SetupOnlyToolGraphSettingsAndActions(t *testing.T) {
-	root := t.TempDir()
-	a := newTestHost(Config{GenerationSetupOnly: true, ProjectControl: beta3ControlConfig(t, root)}, nil)
-	a.initialSetup, a.setupDeferredMode = false, true
-	var requests atomic.Int32
-	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		t.Errorf("unexpected tool graph request %s %s", r.Method, r.URL.Path)
-		http.NotFound(w, r)
-	})}
-	a.dispatch = func(func()) {}
-	// A stale dialog must neither poll its job nor start a new one.
-	a.toolGraph = toolGraphUIState{Open: true, Project: "p1",
-		Preview: &ToolGraphPreview{Sessions: 1}, Job: &ToolGraphJob{Status: "running"}}
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.projectToolGraphSettings(c, AccessProject{ID: "p1"})
-		a.toolGraphDialog(c)
-	}, 1200, 820)
-	requiref(t, !(!tt.HasText("待配置记忆提炼") || !tt.HasText("启用记忆提炼后可选择让工具消息作为会话证据，缓存中的工具记录也可手动建图") || tt.HasText("预览建图范围")), "unexpected setup-only tool graph settings: %v", tt.Texts())
-	a.PreviewToolGraph("p1")
-	a.toolGraphAction("start")
-	require(t, !(a.toolGraph.Busy || a.toolGraph.Request != 0 || requests.Load() != 0), "setup-only tool graph scheduled a request")
-	a.dispatch = nil // Entering Settings may refresh the generation directory.
-	clickProjectUI(t, tt, "前往配置记忆提炼")
-	require(t, !(a.page != "设置" || a.access.SettingsSection != "记忆提炼"), "tool graph CTA did not navigate to generation settings")
-}
-
 func TestBeta3GenerationLoadFailureWithConnectionsReady(t *testing.T) {
 	root := t.TempDir()
 	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
@@ -672,12 +219,8 @@ func TestBeta3GenerationLoadFailureWithConnectionsReady(t *testing.T) {
 	a.RefreshIntegrations()
 	drainReading(t, updates, func() bool { return !s.Loading })
 	requiref(t, !(!s.Loaded || !s.ConnectionsLoaded || s.Connections.Revision != 5 || s.generationReady() || s.GenerationError == "" || s.Error != s.GenerationError), "connection success hid generation load failure: %+v", s)
-	for _, view := range []func(*ui.Context){
-		func(c *ui.Context) { a.generationConfigurationFor(c, true, true) },
-	} {
-		tt := ui.NewTester(view, 1200, 820)
-		requiref(t, !(!tt.HasText("记忆提炼配置尚未载入") || !tt.HasText(s.GenerationError) || !tt.HasText("读取记忆提炼配置") || tt.HasText("尚未检测到可用于记忆提炼的本机 CLI")), "unexpected first-load generation UI: %v", tt.Texts())
-	}
+	tt := ui.NewTester(func(c *ui.Context) { a.generationConfigurationFor(c, true, true) }, 1200, 820)
+	requiref(t, !(!tt.HasText("记忆提炼配置尚未载入") || !tt.HasText(s.GenerationError) || !tt.HasText("读取记忆提炼配置")), "unexpected first-load generation UI: %v", tt.Texts())
 }
 
 func TestBeta3ConnectionRefreshDoesNotLoadGeneration(t *testing.T) {
@@ -690,44 +233,9 @@ func TestBeta3ConnectionRefreshDoesNotLoadGeneration(t *testing.T) {
 	updates := make(chan func(), 8)
 	a.dispatch = func(fn func()) { updates <- fn }
 	s := &a.integrations
-
 	a.RefreshConnections()
 	drainReading(t, updates, func() bool { return !s.Loading })
 	requiref(t, !(!s.ConnectionsLoaded || s.Connections.Revision != 5 || s.GenerationLoaded || s.generationReady()), "connection refresh changed generation readiness: %+v", s)
-	if got := a.settingsFirstActivationBlocker(); got != "请先读取记忆提炼配置。" {
-		t.Fatalf("connection refresh left the wrong activation blocker: %q", got)
-	}
 	tt := ui.NewTester(func(c *ui.Context) { a.generationConfigurationFor(c, true, true) }, 1200, 820)
-	requiref(t, !(!tt.HasText("记忆提炼配置尚未载入") || tt.HasText("尚未检测到可用于记忆提炼的本机 CLI")), "connection refresh rendered the wrong generation state: %v", tt.Texts())
-}
-
-func TestBeta3DeferredGlobalToolGraphSettingsCannotMutate(t *testing.T) {
-	for _, mode := range []string{"deferred", "first_install"} {
-		t.Run(mode, func(t *testing.T) {
-			a := newTestHost(Config{ProjectControl: beta3ControlConfig(t, t.TempDir())}, nil)
-			a.page, a.access.SettingsSection = "设置", "记忆提炼"
-			a.access.Loaded = true
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).Fill().Children(func() { a.globalSettingsPage(c) })
-			}, 1200, 820)
-			require(t, tt.HasText("工具消息参与会话提炼"), "global tool graph setting was absent before entering deferred setup")
-			if mode == "deferred" {
-				a.setupDeferredMode = true
-			} else {
-				a.config.FirstInstall = &bootstrap.FirstInstallation{Setup: true}
-			}
-			var requests atomic.Int32
-			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
-				t.Errorf("unexpected tool graph request %s %s", r.Method, r.URL.Path)
-				http.NotFound(w, r)
-			})}
-			a.dispatch = func(func()) {}
-			tt.Frame()
-			requiref(t, !(!tt.HasText("记忆提炼") || tt.HasText("工具消息参与会话提炼")), "unexpected global settings in setup-only runtime: %v", tt.Texts())
-			enabled := true
-			a.saveToolGraphSetting("", &enabled)
-			require(t, !(a.access.Busy || a.access.Request != 0 || requests.Load() != 0), "setup-only runtime scheduled a tool graph settings mutation")
-		})
-	}
+	requiref(t, tt.HasText("记忆提炼配置尚未载入"), "connection refresh rendered the wrong generation state: %v", tt.Texts())
 }

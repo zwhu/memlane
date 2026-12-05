@@ -97,7 +97,7 @@ func (s *IntegrationState) rememberGenerationDraft() {
 	setMap(&s.GenerationDrafts, s.ProfileID, generationEditorDraft{
 		Profile: s.draftProfile(), Model: s.Model, Endpoint: s.Endpoint, ProviderLabel: s.ProviderLabel,
 		APIKey: s.APIKey, Temperature: s.Temperature, MaxOutputTokens: s.MaxOutputTokens,
-		Saved: s.Saved, SavedSignature: s.SavedSignature, SaveOperation: s.SaveOperation,
+		Saved: s.Saved, SavedSignature: s.SavedSignature,
 		ValidationOperation: s.ValidationOperation, ValidationStartedAt: s.ValidationStartedAt,
 		CredentialConfigured: s.CredentialConfigured, Validation: s.Validation, Error: s.Error, Message: s.Message,
 	})
@@ -111,8 +111,6 @@ func (a *Controller) selectGenerationProfile(id string, row GenerationRow) {
 		return
 	}
 	s.rememberGenerationDraft()
-	s.HandoffOpen, s.HandoffRef = false, nil
-	s.HandoffRequest++
 	s.editProfile(id, row)
 	s.Error, s.Message = "", ""
 	if row.Revision == 0 {
@@ -123,7 +121,7 @@ func (a *Controller) selectGenerationProfile(id string, row GenerationRow) {
 		s.AgentModelMode, s.ReasoningEffort, s.MaxConcurrentRequests = d.Profile.AgentModelMode, d.Profile.ReasoningEffort, d.Profile.MaxConcurrentRequests
 		s.Model, s.Endpoint, s.ProviderLabel, s.APIKey = d.Model, d.Endpoint, d.ProviderLabel, d.APIKey
 		s.Temperature, s.MaxOutputTokens, s.CredentialVersion, s.CredentialConfigured = d.Temperature, d.MaxOutputTokens, d.Profile.CredentialVersion, d.CredentialConfigured
-		s.Saved, s.SavedSignature, s.SaveOperation = d.Saved, d.SavedSignature, d.SaveOperation
+		s.Saved, s.SavedSignature = d.Saved, d.SavedSignature
 		s.ValidationOperation, s.Validation, s.ValidationStartedAt = d.ValidationOperation, d.Validation, d.ValidationStartedAt
 		s.Error, s.Message = d.Error, d.Message
 	}
@@ -150,7 +148,7 @@ func (a *Controller) chooseGenerationSource(mode string) {
 			return
 		}
 	}
-	regular := !a.initialSetup && !a.canActivateFirstRuntimeFromSettings()
+	regular := !a.initialSetup
 	for _, grp := range generationWorkspaceGroups(s.Generation, mode, regular) {
 		for _, item := range grp.Items {
 			if mode == "agent_bridge" && ((!s.availableProcessingBridge(item.Icon) && !(regular && s.Generation.hasAgentModelCatalog(item.Icon))) || (regular && !supportsAgentModelPicker(item.Icon))) {
@@ -170,7 +168,7 @@ func (a *Controller) newGenerationProfile(mode string) {
 
 func (a *Controller) discardGenerationDraft() {
 	s := &a.integrations
-	if s.SaveOperation != "" || s.Busy {
+	if s.Busy {
 		return
 	}
 	s.GenerationAgentApply = false
@@ -217,7 +215,7 @@ func (a *Controller) generationCanUse(ref *GenerationRef) bool {
 		if !s.Generation.agentProfileAvailable(row.Profile) {
 			return false
 		}
-		if row.Profile.AgentModelMode != "custom" && !a.initialSetup && !a.canActivateFirstRuntimeFromSettings() {
+		if row.Profile.AgentModelMode != "custom" && !a.initialSetup {
 			return true
 		}
 	}
@@ -350,10 +348,7 @@ func (p *agentModelPicker) selectModel(i int) {
 }
 
 func (a *Controller) canStartAgentChoice() bool {
-	s := &a.integrations
-	h := s.activeHandoffReceipt()
-	return !a.environment.Busy && !s.Busy && !s.HandoffOpen && s.HandoffOperation == "" &&
-		s.SaveOperation == "" && s.Generation.HandoffAvailable && !s.hasPendingGeneration() && (h == nil || !isConfirmingHandoffStatus(h.Status))
+	return !a.environment.Busy && !a.integrations.Busy
 }
 
 func (a *Controller) useAgentModelRow(id string, row GenerationRow) {
@@ -387,7 +382,7 @@ func (a *Controller) applyAgentChoice(id string, profile GenerationProfile) {
 	draft := s.draftProfile()
 	if s.cleanSaved() && draft.Model == row.Profile.Model && draft.BridgeProvider == row.Profile.BridgeProvider {
 		if s.Generation.validated(s.Saved) {
-			a.openGenerationHandoff(s.Saved)
+			a.activateGenerationProfile(*s.Saved)
 		} else {
 			a.validateAgentModelCandidate()
 		}
@@ -418,7 +413,7 @@ func (a *Controller) finishAgentModelValidation(operation string, receipt Genera
 		s.Error = "已收到验证结果，尚未能核对候选配置。"
 		return
 	}
-	a.openGenerationHandoff(s.Saved)
+	a.activateGenerationProfile(*s.Saved)
 }
 
 // --- Generation settings UI ---
@@ -463,45 +458,15 @@ func (a *Controller) generationConfigurationFor(c *ui.Context, edit, enable bool
 		kitui.TextButton(c, tok, "读取记忆提炼配置", a.RefreshIntegrations)
 		return
 	}
-	if edit {
-		a.generationPendingExcept(c, nil)
-	}
 	ui.Column(c).FillWidth().Gap(0).Children(func() { a.generationWorkspaceContent(c, edit, enable) })
 	if edit {
 		a.generationDeleteModal(c)
 	}
 }
 
-func (a *Controller) generationPendingExcept(c *ui.Context, covered *GenerationHandoffReceipt) {
-	tok, s := a.tokens(), &a.integrations
-	var visible []generationUIOperation
-	for _, p := range s.PendingOperations {
-		if p.IsConnection() || (covered != nil && p.Kind == "handoffs" && p.Operation == covered.Operation) ||
-			(p.Kind == "validations" && s.ValidationOperation == p.Operation && generationValidationActive(s.Validation)) {
-			continue
-		}
-		visible = append(visible, p)
-	}
-	if len(visible) == 0 {
-		return
-	}
-	kindLabels := map[string]string{"save": "保存配置", "next": "下次启动设置", "handoffs": "切换提炼模型", "delete": "删除配置", "validations": "验证配置"}
-	settingsCard(tok, c, "待核对操作", "上次操作尚未确认，点击核对最新状态。", func() {
-		for _, op := range visible {
-			o := op
-			name := ternary(o.Kind == "handoffs", s.Generation.handoffTarget(GenerationRef{ID: o.Profile, Revision: o.Revision}), o.Profile)
-			ui.Row(c.Key("pending-generation-" + o.Operation)).Gap(12).Children(func() {
-				kitui.Text(c, tok, kindLabels[o.Kind]+" · "+name, kitui.RoleMeta).Grow(1)
-				action := s.pendingActionLabel(o)
-				kitui.TextButton(c, tok, action, nil).Label(action + "：" + o.Operation).Disabled(s.Busy).OnClick(func() { a.reviewPendingGeneration(o) })
-			})
-		}
-	})
-}
-
 func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool) {
 	tok, s := a.tokens(), &a.integrations
-	if !s.Editor && (a.initialSetup || a.canActivateFirstRuntimeFromSettings()) {
+	if !s.Editor && a.initialSetup {
 		if row, ok := s.Generation.row(s.Generation.Next); ok {
 			a.selectGenerationProfile(s.Generation.Next.ID, row)
 		}
@@ -510,18 +475,14 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 		mode := s.GenerationDraftMode
 		if mode == "" {
 			mode = "provider"
-			ref := s.Generation.Active
-			if pending := s.activeHandoffReceipt(); !edit && pending != nil && (isConfirmingHandoffStatus(pending.Status) || pending.Status == "not_registered") {
-				ref = &pending.Reference
-			}
-			if row, ok := s.Generation.row(ref); ok {
+			if row, ok := s.Generation.row(s.Generation.Active); ok {
 				mode = row.Profile.Mode
 			}
 		}
 		a.chooseGenerationSource(mode)
 	}
-	title, desc, activeHandoff := ternary(enable, "提炼方式", "模型配置"), "", s.activeHandoffReceipt()
-	if enable && (activeHandoff == nil || !isConfirmingHandoffStatus(activeHandoff.Status)) {
+	title, desc := ternary(enable, "提炼方式", "模型配置"), ""
+	if enable {
 		active, ok := s.Generation.row(s.Generation.Active)
 		if edit || !ok || active.Profile.Mode != "agent_bridge" || s.DraftMode != "agent_bridge" || !supportsAgentModelPicker(active.Profile.BridgeKind) {
 			desc = "当前：" + generationLabel(s.Generation, s.Generation.Active)
@@ -529,7 +490,7 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 	}
 	selected := ternary(s.DraftMode == "provider", 1, 0)
 	sourceDesc := ternary(s.DraftMode == "provider", "直连 OpenAI 兼容或 Ollama 接口", "复用本机已登录的 CLI，无需 API Key")
-	regular := !edit && !a.initialSetup && !a.canActivateFirstRuntimeFromSettings()
+	regular := !edit && !a.initialSetup
 	var groupActions func()
 	if !edit && s.DraftMode == "provider" {
 		groupActions = func() {
@@ -539,19 +500,7 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 			}).Disabled(s.Busy)
 		}
 	}
-	var inline *GenerationHandoffReceipt
-	if !edit && enable {
-		inline = a.inlineAgentHandoff()
-		covered := inline
-		if activeHandoff != nil && isConfirmingHandoffStatus(activeHandoff.Status) {
-			covered = activeHandoff
-		}
-		a.generationPendingExcept(c, covered)
-	}
 	kitui.Group(c, tok, title, desc, groupActions, func() {
-		if enable && activeHandoff != nil && inline == nil {
-			ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() { a.generationHandoffStatus(c) })
-		}
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key: "generation-source-row", Title: "提炼来源", Desc: sourceDesc,
 			NoBorder: s.DraftMode == "agent_bridge" && !s.showProcessingAgentRows(regular),
@@ -577,10 +526,6 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 	if enable && edit && s.DraftMode != "agent_bridge" {
 		a.generationCandidateStatus(c)
 	}
-	if enable && s.HandoffOpen {
-		a.generationHandoffPanel(c)
-		return
-	}
 	if edit {
 		a.generationProfileCards(c, true)
 		if s.DraftMode != "agent_bridge" {
@@ -600,7 +545,7 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 
 func (a *Controller) generationCandidateStatus(c *ui.Context) {
 	tok, s := a.tokens(), &a.integrations
-	setup, bridge := a.initialSetup || a.canActivateFirstRuntimeFromSettings(), s.DraftMode == "agent_bridge"
+	setup, bridge := a.initialSetup, s.DraftMode == "agent_bridge"
 	if bridge && (!s.hasAvailableProcessingBridge() || !setup) {
 		return
 	}
@@ -608,8 +553,7 @@ func (a *Controller) generationCandidateStatus(c *ui.Context) {
 	current := saved && s.Generation.Active != nil && *s.Generation.Active == *s.Saved
 	nextSelected := saved && s.Generation.Next != nil && *s.Generation.Next == *s.Saved
 	needsValidation := bridge && setup && !s.Generation.validated(s.Saved)
-	h := s.activeHandoffReceipt()
-	busy := a.environment.Busy || s.Busy || s.HandoffOpen || s.HandoffOperation != "" || s.SaveOperation != "" || (h != nil && isConfirmingHandoffStatus(h.Status))
+	busy := a.environment.Busy || s.Busy
 	if !current && (!setup || !nextSelected || needsValidation) {
 		ui.Row(c).FillWidth().MinHeight(44).Padding(sp2, sp4).AlignItems(ui.Center).Justify(ui.End).Children(func() {
 			available := !bridge || s.availableProcessingBridge(s.BridgeKind)
@@ -618,15 +562,11 @@ func (a *Controller) generationCandidateStatus(c *ui.Context) {
 				kitui.SmallPrimaryButton(c, tok, "保存配置", a.saveGeneration).Disabled(busy || !available)
 			case needsValidation:
 				kitui.SmallPrimaryButton(c, tok, "验证（会消耗额度）", func() { a.generationAction("validations") }).
-					Disabled(busy || !available || generationValidationActive(s.Validation) || s.hasPendingGeneration())
+					Disabled(busy || !available || generationValidationActive(s.Validation))
 			default:
-				kitui.SmallPrimaryButton(c, tok, ternary(setup, "设为待启用", "切换"), func() {
-					if !setup && s.Generation.HandoffAvailable {
-						a.openGenerationHandoff(s.Saved)
-					} else {
-						a.generationAction("next")
-					}
-				}).Disabled(busy || !saved || !a.generationCanUse(s.Saved) || s.pendingGenerationProfile(s.ProfileID))
+				kitui.SmallPrimaryButton(c, tok, ternary(setup, "启用", "切换"), func() {
+					a.activateGenerationProfile(*s.Saved)
+				}).Disabled(busy || !saved || !a.generationCanUse(s.Saved))
 			}
 		})
 	}
@@ -648,15 +588,14 @@ func (a *Controller) generationCandidateStatus(c *ui.Context) {
 
 func (a *Controller) generationProfileCards(c *ui.Context, editable ...bool) {
 	tok, s := a.tokens(), &a.integrations
-	edit, setup := len(editable) == 0 || editable[0], a.initialSetup || a.canActivateFirstRuntimeFromSettings()
+	edit, setup := len(editable) == 0 || editable[0], a.initialSetup
 	regular := !edit && !setup
 	if s.DraftMode == "agent_bridge" && !s.showProcessingAgentRows(regular) {
 		a.emptyProcessingCLIGuide(c)
 		return
 	}
-	groups, handoff, inlineHandoff := generationWorkspaceGroups(s.Generation, s.DraftMode, regular), s.activeHandoffReceipt(), a.inlineAgentHandoff()
-	confirmingModel := handoff != nil && isConfirmingHandoffStatus(handoff.Status)
-	busy := a.environment.Busy || s.Busy || s.HandoffOpen || s.HandoffOperation != "" || s.SaveOperation != "" || confirmingModel
+	groups := generationWorkspaceGroups(s.Generation, s.DraftMode, regular)
+	busy := a.environment.Busy || s.Busy
 
 	renderRows := func() {
 		var switchChoice func()
@@ -677,34 +616,31 @@ func (a *Controller) generationProfileCards(c *ui.Context, editable ...bool) {
 			for _, item := range group.Items {
 				id, row := item.ID, item.Row
 				ref := &GenerationRef{ID: id, Revision: row.Revision}
-				isActive, isSelected, isTarget := s.Generation.Active != nil && *s.Generation.Active == *ref, s.ProfileID == id, confirmingModel && handoff.Reference == *ref
+				isActive, isSelected := s.Generation.Active != nil && *s.Generation.Active == *ref, s.ProfileID == id
 				choiceID := &s.ProviderChoiceID
 				if item.Icon != "" {
 					choiceID = &s.AgentChoiceID
 					if regular && s.Generation.Active != nil {
 						isActive = s.Generation.Active.ID == id
 					}
-					if regular && confirmingModel {
-						isTarget = handoff.Reference.ID == id
-					}
 				}
 				if regular {
-					isSelected = ternary(confirmingModel, isTarget, ternary(*choiceID != "", *choiceID == id, isActive))
+					isSelected = ternary(*choiceID != "", *choiceID == id, isActive)
 				}
 				selectChoice := func() {
-					if busy || s.hasPendingGeneration() {
+					if busy {
 						return
 					}
 					a.closeAgentModelPicker()
 					*choiceID = ternary(isActive, "", id)
 				}
 				if item.Icon != "" {
-					if fn, dis := a.generationAgentRow(c, item, ref, regular, setup, confirmingModel, busy, isActive, isSelected, isTarget, inlineHandoff, selectChoice); fn != nil {
+					if fn, dis := a.generationAgentRow(c, item, ref, regular, setup, busy, isActive, isSelected, selectChoice); fn != nil {
 						switchChoice, switchDisabled = fn, dis
 					}
 					continue
 				}
-				if fn, dis := a.generationProviderRow(c, group.Title, item, ref, edit, setup, regular, confirmingModel, busy, isActive, isSelected, isTarget, selectChoice); fn != nil {
+				if fn, dis := a.generationProviderRow(c, group.Title, item, ref, edit, setup, regular, busy, isActive, isSelected, selectChoice); fn != nil {
 					switchChoice, switchDisabled = fn, dis
 				}
 			}
@@ -720,11 +656,11 @@ func (a *Controller) generationProfileCards(c *ui.Context, editable ...bool) {
 		return
 	}
 	kitui.Group(c, tok, ternary(s.DraftMode == "agent_bridge", "选择本机 Agent CLI", "选择模型"), "", func() {
-		kitui.SmallButton(c, tok, "添加配置", kitui.IconPlus, func() { a.newGenerationProfile(s.DraftMode) }).Disabled(s.Busy || s.SaveOperation != "")
+		kitui.SmallButton(c, tok, "添加配置", kitui.IconPlus, func() { a.newGenerationProfile(s.DraftMode) }).Disabled(s.Busy)
 	}, renderRows)
 }
 
-func (a *Controller) generationAgentRow(c *ui.Context, item generationProfileItem, ref *GenerationRef, regular, setup, confirmingModel, busy, isActive, isSelected, isTarget bool, inlineHandoff *GenerationHandoffReceipt, selectChoice func()) (func(), bool) {
+func (a *Controller) generationAgentRow(c *ui.Context, item generationProfileItem, ref *GenerationRef, regular, setup, busy, isActive, isSelected bool, selectChoice func()) (func(), bool) {
 	tok, s, id, row, iconKind := a.tokens(), &a.integrations, item.ID, item.Row, item.Icon
 	inline, disabledAgent := regular && supportsAgentModelPicker(iconKind), regular && !supportsAgentModelPicker(iconKind)
 	available := s.availableProcessingBridge(iconKind) || (inline && s.Generation.hasAgentModelCatalog(iconKind))
@@ -734,19 +670,13 @@ func (a *Controller) generationAgentRow(c *ui.Context, item generationProfileIte
 	}
 	if regular && isActive && inline {
 		if active, ok := s.Generation.row(s.Generation.Active); ok {
-			detail = ternary(confirmingModel, "上次使用 · ", "使用中 · ") + agentSwitchModel(s.Generation, active.Profile)
+			detail = "使用中 · " + agentSwitchModel(s.Generation, active.Profile)
 		}
 	}
-	rowHandoff, waiting, retry := inline && inlineHandoff != nil && inlineHandoff.Reference.ID == id, false, false
-	if rowHandoff {
-		if status := a.agentSwitchDetail(inlineHandoff); status != "" {
-			detail, waiting, retry = status, isConfirmingHandoffStatus(inlineHandoff.Status), inlineHandoff.Status == "not_registered" || inlineHandoff.Status == "not_applied"
-		}
-	}
-	canConfigure := inline && !waiting && !(rowHandoff && inlineHandoff.Status == "not_registered")
+	canConfigure := inline
 	usingRow := s.AgentModelPicker.ID == id && s.AgentModelPicker.UsingSaved
 	isOpen := canConfigure && s.AgentModelPicker.ID == id && !usingRow
-	canUse := inline && available && !isActive && !waiting && !retry && s.Generation.agentProfileAvailable(row.Profile)
+	canUse := inline && available && !isActive && s.Generation.agentProfileAvailable(row.Profile)
 	var switchChoice func()
 	var switchDisabled bool
 	if regular && isSelected && canUse && (s.AgentModelPicker.ID == "" || s.AgentModelPicker.UsingSaved) {
@@ -775,22 +705,17 @@ func (a *Controller) generationAgentRow(c *ui.Context, item generationProfileIte
 		},
 		Control: func() {
 			switch {
-			case inline && (rowHandoff || isActive):
-				if retry {
-					disabled := s.Busy || !s.Generation.HandoffAvailable || (inlineHandoff.Status == "not_applied" && (!a.generationCanUse(&inlineHandoff.Reference) || s.hasPendingGeneration()))
-					kitui.SmallButton(c, tok, "重试", kitui.IconRefresh, func() { a.retryAgentHandoff(inlineHandoff) }).Disabled(disabled)
-				}
-			case isTarget:
-				kitui.Badge(c, tok, "切换目标", "warn")
+			case inline && isActive:
+				// Status shown in detail text.
 			case isActive:
-				kitui.Badge(c, tok, ternary(confirmingModel, "上次确认使用", "使用中"), ternary(confirmingModel, "warn", "ok"))
+				kitui.Badge(c, tok, "使用中", "ok")
 			case !available:
 				kitui.Text(c, tok, ternary(a.isDetectedProcessingCLI(iconKind), "待登录配置", "未检测到 CLI"), kitui.RoleMeta).SingleLine()
 			case setup:
 				validated := s.Generation.validated(ref)
 				kitui.Badge(c, tok, ternary(validated, "已验证", "未验证"), ternary(validated, "ok", ""))
 			}
-			if canConfigure && available && !isActive && !retry && !s.Generation.agentProfileAvailable(row.Profile) {
+			if canConfigure && available && !isActive && !s.Generation.agentProfileAvailable(row.Profile) {
 				kitui.Text(c, tok, "请先配置", kitui.RoleMeta).TextColor(tok.Text2)
 			}
 			if canConfigure || disabledAgent {
@@ -805,20 +730,18 @@ func (a *Controller) generationAgentRow(c *ui.Context, item generationProfileIte
 	}
 	if isOpen {
 		a.agentModelPickerContent(c, busy)
-	} else if usingRow && !waiting && !retry {
+	} else if usingRow {
 		a.agentRowChoiceStatus(c)
 	}
 	return switchChoice, switchDisabled
 }
 
-func (a *Controller) generationProviderRow(c *ui.Context, groupTitle string, item generationProfileItem, ref *GenerationRef, edit, setup, regular, confirmingModel, busy, isActive, isSelected, isTarget bool, selectChoice func()) (func(), bool) {
+func (a *Controller) generationProviderRow(c *ui.Context, groupTitle string, item generationProfileItem, ref *GenerationRef, edit, setup, regular, busy, isActive, isSelected bool, selectChoice func()) (func(), bool) {
 	tok, s, id, row := a.tokens(), &a.integrations, item.ID, item.Row
 	validated := s.Generation.validated(ref)
 	state, tone := ternary(validated, "已验证", "未验证"), ternary(validated, "ok", "")
-	if isTarget {
-		state, tone = "切换目标", "warn"
-	} else if isActive {
-		state, tone = ternary(confirmingModel, "上次确认使用", ternary(edit, "当前使用", "使用中")), ternary(confirmingModel, "warn", "ok")
+	if isActive {
+		state, tone = ternary(edit, "当前使用", "使用中"), "ok"
 	}
 	openDelete := func() { s.DeleteProfile, s.DeleteOpen, s.DeleteError = ref, true, "" }
 	reason := s.generationDeleteBlock(id)
@@ -829,26 +752,21 @@ func (a *Controller) generationProviderRow(c *ui.Context, groupTitle string, ite
 				kitui.Badge(c, tok, state, tone)
 				kitui.SmallButton(c, tok, ternary(isSelected, "已选", "选择"), ternary(isSelected, kitui.IconCheck, (*ui.SVG)(nil)), func() { a.selectGenerationProfile(id, row) }).Label("配置模型：" + id).Disabled(s.Busy)
 				if row.Profile.Mode == "provider" {
-					kitui.DangerOutlineButton(c, tok, "删除", true, openDelete).Label("删除模型：" + id).Disabled(s.Busy || s.SaveOperation != "" || reason != "").Tooltip(reason)
+					kitui.DangerOutlineButton(c, tok, "删除", true, openDelete).Label("删除模型：" + id).Disabled(s.Busy || reason != "").Tooltip(reason)
 				}
 			},
 		})
 		return nil, false
 	}
 	desc := groupTitle + ternary(item.Detail != "", " · "+item.Detail, "")
-	canSwitch := !isActive && a.generationCanUse(ref) && !s.pendingGenerationProfile(id)
-	nextSelected := s.Generation.Next != nil && *s.Generation.Next == *ref
+	canSwitch := !isActive && a.generationCanUse(ref)
 	var switchChoice func()
 	var switchDisabled bool
 	if regular && isSelected && !isActive {
-		switchDisabled = busy || !canSwitch || s.hasPendingGeneration()
+		switchDisabled = busy || !canSwitch
 		switchChoice = func() {
 			a.selectGenerationProfile(id, row)
-			if s.Generation.HandoffAvailable {
-				a.openGenerationHandoff(ref)
-			} else {
-				a.generationAction("next")
-			}
+			a.activateGenerationProfile(*ref)
 		}
 	}
 	pRow := kitui.Row(c, tok, kitui.RowOptions{
@@ -856,11 +774,11 @@ func (a *Controller) generationProviderRow(c *ui.Context, groupTitle string, ite
 		Clickable: regular, HideChevron: true, OnClick: selectChoice,
 		Control: func() {
 			kitui.Badge(c, tok, state, tone)
-			if setup && canSwitch && !nextSelected {
-				kitui.SmallPrimaryButton(c, tok, "设为待启用", func() { a.selectGenerationProfile(id, row); a.generationAction("next") }).Label("设为待启用：" + id).Disabled(busy)
+			if setup && canSwitch {
+				kitui.SmallPrimaryButton(c, tok, "启用", func() { a.selectGenerationProfile(id, row); a.activateGenerationProfile(*ref) }).Label("启用：" + id).Disabled(busy)
 			}
 			kitui.SmallButton(c, tok, "配置", nil, func() { a.selectGenerationProfile(id, row); s.GenerationProviderDialog = true }).Label("配置模型：" + id).Disabled(s.Busy)
-			kitui.DangerOutlineButton(c, tok, "删除", true, openDelete).Label("删除模型：" + id).Disabled(s.Busy || s.SaveOperation != "" || reason != "").Tooltip(reason)
+			kitui.DangerOutlineButton(c, tok, "删除", true, openDelete).Label("删除模型：" + id).Disabled(s.Busy || reason != "").Tooltip(reason)
 			if regular {
 				v4SelectionIndicator(tok, c, isSelected)
 			}
@@ -936,7 +854,7 @@ func (a *Controller) agentRowChoiceStatus(c *ui.Context) {
 		return
 	}
 	ui.Column(c).FillWidth().Padding(sp2, sp4).Gap(sp2).Children(func() {
-		if s.Busy && s.SaveOperation != "" {
+		if s.Busy {
 			kitui.Text(c, tok, "正在保存候选配置…", kitui.RoleMeta).TextColor(tok.Text2)
 		}
 		a.generationValidationStatusFor(c, false)
@@ -952,7 +870,7 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 	if p.ID == "" {
 		return
 	}
-	locked := busy || s.hasPendingGeneration()
+	locked := busy
 	ui.Column(c.Key("agent-model-picker-"+p.ID)).FillWidth().Padding(sp3, sp4, sp3, sp4).Gap(sp3).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			kitui.Text(c, tok, "模型设置", kitui.RoleBody).FontWeight(500)
@@ -976,7 +894,7 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 		} else {
 			kitui.Text(c, tok, "CLI 默认模型暂不能用于提炼，请单独选择提炼模型。", kitui.RoleMeta).TextColor(tok.Text2)
 		}
-		if s.Busy && s.SaveOperation != "" {
+		if s.Busy {
 			kitui.Text(c, tok, "正在保存候选配置…", kitui.RoleMeta).TextColor(tok.Text2)
 		}
 		if s.ProfileID == p.ID && sameAgentModelControls(p.Draft, s.draftProfile()) {
@@ -985,16 +903,13 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 		if s.Error != "" {
 			kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger)
 		}
-		if !s.Generation.HandoffAvailable {
-			kitui.Text(c, tok, "当前服务暂不支持启用此配置", kitui.RoleMeta).TextColor(tok.Text2)
-		}
 		ui.Row(c).FillWidth().Justify(ui.End).Gap(sp2).Children(func() {
 			kitui.SmallButton(c, tok, "取消", nil, a.closeAgentModelPicker).Disabled(busy)
 			bt := *tok
 			if tok.Dark {
 				bt.OnAccent = tok.Bg
 			}
-			kitui.SmallPrimaryButton(c, &bt, "验证并启用", a.applyAgentModelPicker).Disabled(locked || !s.Generation.HandoffAvailable || !p.canApply(s.Generation))
+			kitui.SmallPrimaryButton(c, &bt, "验证并启用", a.applyAgentModelPicker).Disabled(locked || !p.canApply(s.Generation))
 		})
 	})
 }
@@ -1008,7 +923,7 @@ func (a *Controller) generationEditorContent(c *ui.Context) {
 			})
 		}
 		ui.Column(c.Key("generation-editor-fields-" + s.ProfileID)).FillWidth().Gap(16).Children(func() {
-			locked := s.Busy || s.SaveOperation != ""
+			locked := s.Busy
 			fieldKey := func(name string) *ui.Context {
 				return c.Key(fmt.Sprintf("generation-%s-%s-%d", name, s.ProfileID, s.KeyEpoch))
 			}
@@ -1048,18 +963,12 @@ func (a *Controller) generationEditorContent(c *ui.Context) {
 			ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
 				_, defaultAvailable := s.Generation.AgentBridges[s.BridgeKind]
 				kitui.PrimaryButton(c, tok, ternary(a.initialSetup, "保存草稿", "保存配置"), a.saveGeneration).
-					Disabled(locked || s.pendingGenerationProfile(s.ProfileID) || (s.DraftMode == "agent_bridge" && !defaultAvailable))
-				if s.SaveOperation != "" {
-					kitui.SmallButton(c, tok, "核对保存结果", kitui.IconRefresh, a.reviewGenerationSave).Disabled(s.Busy)
-				}
+					Disabled(locked || (s.DraftMode == "agent_bridge" && !defaultAvailable))
 				kitui.OutlineButton(c, tok, ternary(s.draftProfile().Provider == "ollama", "验证（调用模型）", "验证（会消耗额度）"), nil, func() { a.generationAction("validations") }).
-					Disabled(s.Busy || !s.cleanSaved() || generationValidationActive(s.Validation) || s.pendingGenerationProfile(s.ProfileID))
-				if s.NextOperation != "" {
-					kitui.SmallButton(c, tok, "核对待应用设置", kitui.IconRefresh, a.reviewGenerationNext).Disabled(s.Busy)
-				}
-				kitui.GhostButton(c, tok, "取消修改", nil, a.discardGenerationDraft).Disabled(s.Busy || s.SaveOperation != "")
+					Disabled(s.Busy || !s.cleanSaved() || generationValidationActive(s.Validation))
+				kitui.GhostButton(c, tok, "取消修改", nil, a.discardGenerationDraft).Disabled(s.Busy)
 			})
-			if !s.cleanSaved() && s.SaveOperation == "" {
+			if !s.cleanSaved() {
 				kitui.Text(c, tok, "配置有未保存修改。", kitui.RoleMeta)
 			}
 			a.generationValidationStatusFor(c, true)
@@ -1183,83 +1092,12 @@ func (a *Controller) generationDeleteModal(c *ui.Context) {
 	}
 }
 
-func (a *Controller) generationHandoffPanel(c *ui.Context) {
-	tok, s := a.tokens(), &a.integrations
-	if !s.HandoffOpen {
-		return
-	}
-	confirmDisabled := s.Busy || !s.HandoffReady || s.HandoffLoading || s.HandoffRef == nil ||
-		(s.HandoffRef != nil && s.Generation.Active != nil && *s.HandoffRef == *s.Generation.Active)
-	kitui.Dialog(c, tok, &s.HandoffOpen, kitui.DialogOptions{
-		Key: "generation-enable-review", Title: "切换提炼方式？", Width: kitui.DialogSmall,
-		CancelText: "取消", ConfirmText: "确认启用", CancelDisabled: s.Busy, ConfirmDisabled: confirmDisabled,
-		OnCancel: func() {
-			s.HandoffOpen = false
-			if s.AgentModelPicker.UsingSaved {
-				a.closeAgentModelPicker()
-			}
-		},
-		OnConfirm: a.startGenerationHandoff,
-		Body: func() {
-			kitui.Text(c, tok, generationLabel(s.Generation, s.HandoffRef), kitui.RoleBody).FontSize(fsBody).TextColor(tok.Text1).MaxLines(2)
-			if s.HandoffLoading {
-				kitui.SkeletonRow(c, tok, 1, false, false)
-				kitui.Text(c, tok, "正在读取任务状态…", kitui.RoleMeta)
-			} else {
-				if s.Handoff.Running > 0 {
-					kitui.Text(c, tok, fmt.Sprintf("正在提炼 %d 个会话，切换后将接续提炼。", s.Handoff.Running), kitui.RoleMeta)
-				}
-				if s.Handoff.Unknown > 0 {
-					kitui.Text(c, tok, fmt.Sprintf("另有 %d 个会话结果待核对。", s.Handoff.Unknown), kitui.RoleMeta)
-				}
-			}
-			if s.Error != "" {
-				kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger).MaxLines(3)
-			}
-		},
-	})
-}
-
-func (a *Controller) generationHandoffStatus(c *ui.Context) {
-	tok, s := a.tokens(), &a.integrations
-	row := s.activeHandoffReceipt()
-	if row == nil {
-		return
-	}
-	target := s.Generation.handoffTarget(row.Reference)
-	label := map[string]string{
-		"queued": "切换已登记", "preparing": "正在准备新模型", "stopping": "正在等待旧模型任务结束",
-		"applying": "正在切换到 " + target, "reconciling": "正在恢复剩余会话提炼",
-		"applied": "已切换，剩余会话继续提炼", "not_applied": "未切换，仍使用原模型",
-		"not_registered": "服务尚未收到上次切换，可重试原操作",
-		"unknown":        "等待引擎确认 " + target + " 是否已生效", "result_unknown": "等待引擎确认 " + target + " 是否已生效",
-	}[row.Status]
-	if row.Status == "not_applied" && row.Reason == "generation_stop_unconfirmed" {
-		label = "引擎尚未确认旧任务已结束，本次未切换。稍后可以重试。"
-	} else if row.Status == "not_applied" && row.Reason == "generation_provider_unavailable" {
-		label = "新模型服务无法连接，仍使用原模型"
-	}
-	if label != "" {
-		ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() { kitui.Text(c, tok, label, kitui.RoleMeta) })
-	}
-}
-
 func (a *Controller) preferredExistingHostName() string {
 	for _, r := range a.integrations.Connections.Connections {
 		if r.Detected || a.integrations.Selected[r.ID] || captureConnection(r) {
 			if name := takeoverAgentName(r.Kind); name != "" {
 				return name
 			}
-		}
-	}
-	for _, h := range a.environment.Hosts {
-		if h.Detected && h.DisplayName != "" {
-			return h.DisplayName
-		}
-	}
-	for _, kind := range a.environment.SelectedAgents {
-		if name := takeoverAgentName(kind); name != "" {
-			return name
 		}
 	}
 	return "当前 Agent"

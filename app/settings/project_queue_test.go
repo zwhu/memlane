@@ -640,7 +640,7 @@ func TestMissingCodexModelOpensSettingsForManualChange(t *testing.T) {
 		fixtureImage(t, tt, "missing-codex-model-"+appearance)
 	}
 	clickProjectUI(t, tt, "打开提炼设置")
-	require(t, !(a.access.SettingsSection != "记忆提炼" || a.access.OpenProject != "" || q.InboxRetryBusy || a.integrations.HandoffOpen), "expected navigation to model settings only")
+	require(t, !(a.access.SettingsSection != "记忆提炼" || a.access.OpenProject != "" || q.InboxRetryBusy), "expected navigation to model settings only")
 }
 
 func TestProjectQueueShowsExtractionAttemptEvidence(t *testing.T) {

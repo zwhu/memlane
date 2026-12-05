@@ -190,9 +190,9 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 			requiref(t, !(!tt.HasText("Gemini App") || !tt.HasText("收起步骤")), "[%s] Agent 连接 missing expected hosts or checklist toggle: %v", appearance, tt.Texts())
 			fixtureImage(t, tt, "settings-tab2-agents-"+appearance)
 
-			// Tab 3 (服务): pure service & environment without general settings.
+			// Tab 3 (服务): pure service & diagnostics without general settings.
 			clickProjectUI(t, tt, "服务")
-			requiref(t, !(!tt.HasText("组件状态") || !tt.HasText("诊断") || !tt.HasText("运行环境")), "[%s] 服务 tab missing core sections: %v", appearance, tt.Texts())
+			requiref(t, !(!tt.HasText("组件状态") || !tt.HasText("诊断")), "[%s] 服务 tab missing core sections: %v", appearance, tt.Texts())
 			requiref(t, !(tt.HasText("桌面端运行方式") || tt.HasText("外观与语言")), "[%s] 服务 tab still includes general settings: %v", appearance, tt.Texts())
 			fixtureImage(t, tt, "settings-tab3-service-"+appearance)
 

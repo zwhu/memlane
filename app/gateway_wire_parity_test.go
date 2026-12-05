@@ -2246,9 +2246,6 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 	if !eng.probeExited.Load() {
 		t.Fatal("DELETE completed before slow ProbeModel exited")
 	}
-	if len(s.PendingOperations) != 0 {
-		t.Fatalf("cancelled validation left pending UI operations: %+v", s.PendingOperations)
-	}
 	tt.Frame()
 	if !tt.HasText("验证已停止。") || !tt.HasText("重新验证") {
 		t.Fatalf("cancelled settings UI missing interrupted copy or retry button: %v", tt.Texts())
@@ -2260,9 +2257,6 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 	drainReading(t, updates, func() bool {
 		return !s.Busy && !s.Loading && s.Validation.Status == "passed"
 	})
-	if len(s.PendingOperations) != 0 {
-		t.Fatalf("passed validation left pending UI operations: %+v", s.PendingOperations)
-	}
 	valid, err := store.IsGenerationDigestValidated(ctx, profile.Digest)
 	check(err)
 	if !valid {

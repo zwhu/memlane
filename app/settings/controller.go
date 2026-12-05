@@ -1,7 +1,6 @@
 package settings
 
 import (
-	"context"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -107,31 +106,20 @@ type Controller struct {
 	baseReadingIdentity string
 	fallbackTokens      *kitui.Tokens
 
-	environment                 EnvironmentSetupState
-	initialSetup                bool
-	onboarding                  onboardingState
-	firstMemory                 firstMemoryGuide
-	onboardingConnection        onboardingConnectionState
-	onboardingGeneration        onboardingGenerationState
-	setupDeferredMode           bool
-	setupDeferredToastDismissed bool
-	integrations                IntegrationState
-	access                      ProjectAccessState
-	toolGraph                   toolGraphUIState
-	poseEnter                   kitui.PoseTracker
-	commonAccessScroll          ui.ScrollState
-	monitor                     ServiceMonitorState
-	loginError                  string
-	trayCache                   trayFlyoutCache
-	codeBusy                    bool
-
-	detectLocalHosts              func(bootstrap.HostDetectOptions) []bootstrap.DetectedHost
-	prepareAndStartFirstRuntime   func(context.Context, Config, EnvironmentSetupState) (bootstrap.FirstRuntime, error)
-	activateFirstRuntime          func(context.Context, bootstrap.FirstRuntime, bootstrap.FirstGenerationReference, string, int64) error
-	firstInitComplete             func(string) (bool, error)
-	inspectOwnerRuntimeStatusHook func(context.Context, string, string) (bootstrap.OwnerRuntimeStatus, error)
-	restartStaleRuntimeOwnerHook  func(context.Context, bootstrap.FirstRuntime, string) error
-	inspectLocalRuntime           func(context.Context, string, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error)
+	environment        EnvironmentSetupState
+	initialSetup       bool
+	onboarding         onboardingState
+	firstMemory        firstMemoryGuide
+	setupDeferredMode  bool
+	integrations       IntegrationState
+	access             ProjectAccessState
+	toolGraph          toolGraphUIState
+	poseEnter          kitui.PoseTracker
+	commonAccessScroll ui.ScrollState
+	monitor            ServiceMonitorState
+	loginError         string
+	trayCache          trayFlyoutCache
+	codeBusy           bool
 }
 
 func New(c Config, err error, host Host) *Controller {
@@ -204,7 +192,7 @@ func (a *Controller) SetupOnlyRuntime() bool              { return a.isSetupOnly
 func (a *Controller) SetSection(section string)           { a.access.SettingsSection = section }
 func (a *Controller) ViewGlobal(c *ui.Context)            { a.globalSettingsPage(c) }
 func (a *Controller) ViewCommonPermissions(c *ui.Context) { a.commonDatasetSettings(c) }
-func (a *Controller) ViewDeferredBanner(c *ui.Context)    { a.setupDeferredGenerationBanner(c, true) }
+func (a *Controller) ViewDeferredBanner(c *ui.Context)    {}
 func (a *Controller) ViewFirstGeneration(c *ui.Context)   { a.generationSetupPage(c) }
 func (a *Controller) OnboardingShortcuts(c *ui.Context)   { a.onboardingShortcuts(c) }
 func (a *Controller) RefreshServiceMonitor()              { a.refreshServiceMonitor() }
@@ -266,27 +254,12 @@ func (a *Controller) loadRuntimeConfig(config Config) {
 
 func (a *Controller) Start() {
 	if a.initialSetup {
-		if a.onboardingPage() == onboardingDone {
-			return
+		if a.config.ProjectControl != nil {
+			a.RefreshIntegrations()
 		}
-		a.refreshLocalHosts()
-		if a.config.FirstInstall != nil {
-			a.InspectOwnerRuntimeStatusAsync()
-			if a.environment.RuntimeStarted && a.environment.InitialStep == 3 {
-				a.refreshWizardIntegrations()
-			}
-		}
-		if !a.environment.RuntimeStarted {
-			a.refreshEnvironment()
-		}
-		return
-	}
-	if a.config.FirstInstall != nil && !a.environment.RuntimeStarted && !a.environment.OwnerStatusChecked {
-		a.InspectOwnerRuntimeStatusAsync()
 		return
 	}
 	if a.config.GenerationSetupOnly && !a.setupDeferredMode {
-		a.InspectOwnerRuntimeStatusAsync()
 		a.RefreshIntegrations()
 		return
 	}
@@ -429,34 +402,11 @@ func (a *Controller) RefreshOnFocus(inSettings bool) {
 	if a.environment.RuntimeStarted || (!a.initialSetup && inSettings) {
 		a.RefreshIntegrations()
 	}
-	if a.initialSetup {
-		a.refreshLocalHosts()
-		a.InspectOwnerRuntimeStatusAsync()
-		a.refreshEnvironmentAfterFocus()
-		return
-	}
-	if a.shouldInspectDailyRuntimeOwner() {
-		a.InspectOwnerRuntimeStatusAsync()
-	}
-	if inSettings && a.access.SettingsSection == "服务" {
-		a.refreshEnvironmentAfterFocus()
-	}
 }
 
-func (a *Controller) ViewRuntimeAlerts(c *ui.Context) {
-	if a.environment.staleRuntimeOwner() || a.canRetryDailyRuntimeStartup() {
-		ui.Column(c).FillWidth().Shrink(0).Margin(0, 0, sp3, 0).Children(func() {
-			a.staleDaemonBanner(c)
-			a.dailyRuntimeStartupError(c)
-		})
-	}
-}
+func (a *Controller) ViewRuntimeAlerts(*ui.Context) {}
 
-func (a *Controller) ViewDeferredToast(c *ui.Context, inSettings bool) {
-	if a.showSetupDeferredToast(inSettings) {
-		a.setupDeferredToast(c)
-	}
-}
+func (a *Controller) ViewDeferredToast(*ui.Context, bool) {}
 
 func (a *Controller) RefreshVisibleStatus(now time.Time) {
 	if a.windowIsHidden() || a.windowIsInactive() || a.initialSetup || a.UseFirstGenerationView() {
@@ -465,7 +415,6 @@ func (a *Controller) RefreshVisibleStatus(now time.Time) {
 	if !now.Before(a.access.Next) {
 		a.RefreshProjectDirectory()
 	}
-	a.refreshGenerationHandoffIfDue(now)
 	a.refreshCurrentProjectQueueIfDue(now)
 	a.RefreshSidebarQueueIfDue(now)
 	a.RefreshServiceMonitorIfDue(now)

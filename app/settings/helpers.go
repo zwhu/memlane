@@ -88,7 +88,7 @@ func toggleMap[K comparable](m *map[K]bool, k K) {
 }
 
 func (s *IntegrationState) needsConnectionAttention(row AgentConnection) bool {
-	return s.pendingConnection(row.ID) != nil || connectionNeedsReview(row) ||
+	return connectionNeedsReview(row) ||
 		needsHookRepair(row) || needsHookTrust(row) || s.ConnectionPreviews[row.ID].NeedsHookRepair
 }
 

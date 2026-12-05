@@ -44,14 +44,9 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 	settingsTabs(tok, c, &a.access.SettingsSection, []string{"记忆提炼", "Agent 连接", "服务", "通用"})
 	ui.Scroll(c.Key("global-settings-"+a.access.SettingsSection)).Grow(1).MinHeight(0).Padding(sp6, sp8, sp10, sp8).Background(tok.Bg).Children(func() {
 		kitui.GroupWrap(c, func() {
-			a.setupDeferredGenerationBanner(c, false)
 			switch a.access.SettingsSection {
 			case "记忆提炼":
-				setup := a.canActivateFirstRuntimeFromSettings()
-				if setup {
-					a.settingsFirstActivationBar(c)
-				}
-				a.generationConfigurationFor(c, setup, true)
+				a.generationConfigurationFor(c, false, true)
 				kitui.Group(c, tok, "提炼策略", "", nil, func() { a.globalToolGraphSettings(c) })
 			case "Agent 连接":
 				if a.config.ProjectControl != nil {
@@ -61,14 +56,11 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 					a.agentConnectionSettings(c)
 				}
 			case "服务":
-				a.staleDaemonBanner(c)
-				a.dailyRuntimeStartupError(c)
 				if a.host.RenderServiceOverview != nil {
 					a.host.RenderServiceOverview(c)
 				} else {
 					a.ViewServiceOverview(c)
 				}
-				a.environmentSetup(c, false)
 			case "通用":
 				a.generalAppearanceAndLanguageSettings(c)
 				a.desktopRuntimeSettings(c)
@@ -200,25 +192,6 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 			if !p.IsProtected() {
 				a.projectRemoveSection(c, p)
 			}
-		})
-	})
-}
-
-func (a *Controller) settingsFirstActivationBar(c *ui.Context) {
-	tok, blocker := a.tokens(), a.settingsFirstActivationBlocker()
-	kitui.Group(c.Key("settings-first-generation-activation"), tok, "首次启用记忆提炼", "", nil, func() {
-		kitui.Row(c, tok, kitui.RowOptions{
-			Title: "启用记忆提炼服务", Desc: blocker, Error: a.environment.Error,
-			Control: func() {
-				if a.canRetryDailyRuntimeStartup() {
-					kitui.SmallButton(c, tok, a.environment.dailyRuntimeRecoveryAction(), kitui.IconRefresh, a.retryDailyRuntimeStartup).
-						Disabled(a.environment.ownerInspecting || a.environment.Busy || a.environment.Loading)
-				} else if a.shouldInspectDailyRuntimeOwner() && !a.environment.staleRuntimeOwner() {
-					kitui.SmallButton(c, tok, "重新检查", kitui.IconRefresh, a.InspectOwnerRuntimeStatusAsync).
-						Disabled(a.environment.ownerInspecting || a.environment.Busy)
-				}
-				kitui.SmallPrimaryButton(c, tok, "启用记忆提炼", a.activateFirstRuntimeFromSettings).Disabled(blocker != "")
-			},
 		})
 	})
 }

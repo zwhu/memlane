@@ -258,13 +258,8 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 	return summary
 }
 
-func (a *Controller) ShowsHandoffPauseInline(summary DualStateSummary) bool {
-	if summary.EngineFault || !summary.ExtractionPaused || summary.Reason != handoffPauseReason ||
-		a.access.SettingsSection != "记忆提炼" || !a.integrations.generationReady() {
-		return false
-	}
-	row := a.inlineAgentHandoff()
-	return row != nil && isConfirmingHandoffStatus(row.Status)
+func (a *Controller) ShowsHandoffPauseInline(DualStateSummary) bool {
+	return false
 }
 
 func humanDualStateReason(startupErr, statusSummary, snapLastErr, monitorLastErr, pauseReason string) string {
