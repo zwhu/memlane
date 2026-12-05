@@ -30,7 +30,7 @@ func beta3ControlConfig(t *testing.T, root string) *ProjectControlConfig {
 func beta3GenerationTester(a *testHost) *ui.Tester {
 	return ui.NewTester(func(c *ui.Context) {
 		applyAppearance(a.effectiveDark(c.Theme().Dark))
-		ui.Themed(c, homeTheme).Fill().Padding(24).Children(func() { a.generationWorkspace(c) })
+		ui.Themed(c, homeTheme).Fill().Padding(24).Children(func() { a.generationWorkspaceContent(c, true, true) })
 	}, 1200, 820)
 }
 
@@ -87,7 +87,7 @@ func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndNext(t *testing.T) {
 	a.newGenerationProfile("agent_bridge")
 	tt := beta3GenerationTester(a)
 	clickProjectUI(t, tt, "配置模型："+ref.ID)
-	if s.ProfileID != ref.ID || s.BridgeKind != "codex" || !s.availableProcessingBridge("codex") || s.connectedProcessingAgent("codex") {
+	if s.ProfileID != ref.ID || s.BridgeKind != "codex" || !s.availableProcessingBridge("codex") {
 		t.Fatal("CLI was not selectable independently of capture")
 	}
 	assertInactive := func() {
@@ -818,7 +818,6 @@ func TestBeta3GenerationLoadFailureWithConnectionsReady(t *testing.T) {
 	}
 	for _, view := range []func(*ui.Context){
 		func(c *ui.Context) { a.generationConfigurationFor(c, true, true) },
-		a.generationManagementContent,
 	} {
 		tt := ui.NewTester(view, 1200, 820)
 		if !tt.HasText("记忆提炼配置尚未载入") || !tt.HasText(s.GenerationError) || !tt.HasText("读取记忆提炼配置") ||

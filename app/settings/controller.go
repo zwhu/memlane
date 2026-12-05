@@ -196,18 +196,20 @@ func (a *Controller) TraySummaryComputations() uint64           { return a.trayC
 func (a *Controller) ResetTraySummaryCache()                    { a.trayCache = trayFlyoutCache{} }
 func (a *Controller) SetInitialSetupForHost(initial bool)       { a.initialSetup = initial }
 func (a *Controller) CurrentConfig() Config                     { return a.config }
-func (a *Controller) UseFirstGenerationView() bool              { return a.config.GenerationSetupOnly && !a.setupDeferredMode }
-func (a *Controller) InitialSetup() bool                        { return a.initialSetup }
-func (a *Controller) SetupOnlyRuntime() bool                    { return a.isSetupOnlyRuntime() }
-func (a *Controller) SetSection(section string)                 { a.access.SettingsSection = section }
-func (a *Controller) ViewGlobal(c *ui.Context)                  { a.globalSettingsPage(c) }
-func (a *Controller) ViewCommonPermissions(c *ui.Context)       { a.commonDatasetSettings(c) }
-func (a *Controller) ViewDeferredBanner(c *ui.Context)          { a.setupDeferredGenerationBanner(c, true) }
-func (a *Controller) ViewFirstGeneration(c *ui.Context)         { a.generationSetupPage(c) }
-func (a *Controller) OnboardingShortcuts(c *ui.Context)         { a.onboardingShortcuts(c) }
-func (a *Controller) RefreshServiceMonitor()                    { a.refreshServiceMonitor() }
-func (a *Controller) EnableServicePolling(enabled bool)         { a.monitor.PollEnabled = enabled }
-func (a *Controller) health()                                   { a.refreshServiceMonitor() }
+func (a *Controller) UseFirstGenerationView() bool {
+	return a.config.GenerationSetupOnly && !a.setupDeferredMode
+}
+func (a *Controller) InitialSetup() bool                  { return a.initialSetup }
+func (a *Controller) SetupOnlyRuntime() bool              { return a.isSetupOnlyRuntime() }
+func (a *Controller) SetSection(section string)           { a.access.SettingsSection = section }
+func (a *Controller) ViewGlobal(c *ui.Context)            { a.globalSettingsPage(c) }
+func (a *Controller) ViewCommonPermissions(c *ui.Context) { a.commonDatasetSettings(c) }
+func (a *Controller) ViewDeferredBanner(c *ui.Context)    { a.setupDeferredGenerationBanner(c, true) }
+func (a *Controller) ViewFirstGeneration(c *ui.Context)   { a.generationSetupPage(c) }
+func (a *Controller) OnboardingShortcuts(c *ui.Context)   { a.onboardingShortcuts(c) }
+func (a *Controller) RefreshServiceMonitor()              { a.refreshServiceMonitor() }
+func (a *Controller) EnableServicePolling(enabled bool)   { a.monitor.PollEnabled = enabled }
+func (a *Controller) health()                             { a.refreshServiceMonitor() }
 
 func (a *Controller) ViewOnboarding(c *ui.Context) {
 	if a.host.Theme != nil && a.host.Theme.ReduceMotion() {
@@ -233,9 +235,15 @@ func (a *Controller) tokens() *kitui.Tokens {
 	return a.fallbackTokens
 }
 
-func (a *Controller) windowIsHidden() bool           { return a.host.WindowHidden != nil && a.host.WindowHidden() }
-func (a *Controller) windowIsInactive() bool         { return a.host.WindowInactive != nil && a.host.WindowInactive() }
-func (a *Controller) coldStartOverviewPending() bool { return a.host.OverviewPending != nil && a.host.OverviewPending() }
+func (a *Controller) windowIsHidden() bool {
+	return a.host.WindowHidden != nil && a.host.WindowHidden()
+}
+func (a *Controller) windowIsInactive() bool {
+	return a.host.WindowInactive != nil && a.host.WindowInactive()
+}
+func (a *Controller) coldStartOverviewPending() bool {
+	return a.host.OverviewPending != nil && a.host.OverviewPending()
+}
 
 func (a *Controller) setConfig(config Config) {
 	changed := a.client.Config.ServiceURL != config.ServiceURL || a.client.Config.TokenFile != config.TokenFile

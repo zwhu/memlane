@@ -309,7 +309,9 @@ func parseControlError(body []byte, token string) (code, phase string) {
 		if json.Unmarshal(payload.Error, &errStr) == nil {
 			candidates = append(candidates, errStr)
 		} else {
-			var nested struct{ Code string `json:"code"` }
+			var nested struct {
+				Code string `json:"code"`
+			}
 			if json.Unmarshal(payload.Error, &nested) == nil {
 				candidates = append(candidates, nested.Code)
 			}

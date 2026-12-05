@@ -905,7 +905,7 @@ func TestGenerationOperationRecoveryProcess(t *testing.T) {
 func TestGenerationJournalSharesAtomicRepairRecordsWithControlPlane(t *testing.T) {
 	a := newTestHost(Config{GenerationFile: filepath.Join(t.TempDir(), "generation.json")}, nil)
 	op := generationUIOperation{Operation: "ui-trae-repair", Kind: "connection_repair_trae_hooks", Profile: "trae"}
-	if !op.valid() || !op.connection() {
+	if !op.Valid() || !op.IsConnection() {
 		t.Fatal("repair journal kind must be recognized as a connection operation")
 	}
 	if err := a.recordGenerationOperation(op); err != nil {

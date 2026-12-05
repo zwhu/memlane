@@ -116,7 +116,7 @@ func (a *Controller) agentConnectionSettingsContent(c *ui.Context) {
 			}
 		}
 		for _, pending := range s.PendingOperations {
-			if !pending.connection() {
+			if !pending.IsConnection() {
 				continue
 			}
 			found := false

@@ -98,7 +98,7 @@ func canSafelyUnlockPreview(p controlplane.ConnectionOperationReceipt) bool {
 func (a *Controller) reviewConnectionOperation(o generationUIOperation) {
 	s := &a.integrations
 	client, ok := a.accessClient()
-	if !ok || s.Busy || s.Loading || !a.canDispatch() || !o.connection() || !o.valid() {
+	if !ok || s.Busy || s.Loading || !a.canDispatch() || !o.IsConnection() || !o.Valid() {
 		return
 	}
 	s.Busy = true
@@ -175,7 +175,7 @@ func (a *Controller) reconcilePendingConnectionOperation(o generationUIOperation
 	preview := s.PendingReconcile[o.Operation]
 	pending := s.pendingConnection(o.Profile)
 	if !ok || s.Busy || s.Loading || !a.canDispatch() || pending == nil || *pending != o ||
-		!o.valid() || !canSafelyUnlockPreview(preview) {
+		!o.Valid() || !canSafelyUnlockPreview(preview) {
 		return
 	}
 	s.Busy = true
@@ -215,7 +215,7 @@ func (a *Controller) reconcilePendingConnectionOperation(o generationUIOperation
 func (a *Controller) reviewHostStateForPendingOperation(o generationUIOperation) {
 	s := &a.integrations
 	client, ok := a.accessClient()
-	if !ok || s.Busy || s.Loading || !a.canDispatch() || !o.connection() || !o.valid() {
+	if !ok || s.Busy || s.Loading || !a.canDispatch() || !o.IsConnection() || !o.Valid() {
 		return
 	}
 	s.Busy = true

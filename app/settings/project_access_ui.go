@@ -27,16 +27,16 @@ type ProjectAccessState struct {
 	Queues                       map[string]*ProjectQueueState
 	CheckboxPending              map[string]*ProjectCheckboxPending
 	SidebarQueueIndex            int
-	RemoveTarget         *AccessProject
-	RemoveOpen           bool
-	RemoveBusy           bool
-	RemoveError          string
-	RemoveSummaryLoading bool
-	RemoveSummaryLoaded  bool
-	RemoveSummaryError   string
-	RemoveSummaryRequest uint64
-	RemovePending        int
-	RemoveProcessing     int
+	RemoveTarget                 *AccessProject
+	RemoveOpen                   bool
+	RemoveBusy                   bool
+	RemoveError                  string
+	RemoveSummaryLoading         bool
+	RemoveSummaryLoaded          bool
+	RemoveSummaryError           string
+	RemoveSummaryRequest         uint64
+	RemovePending                int
+	RemoveProcessing             int
 }
 
 func (a *Controller) accessClient() (ProjectControlClient, bool) {
