@@ -18,8 +18,6 @@ func searchHitText(i Item, query string) (string, string) {
 	return title, appsearch.HitExcerpt(preview, query)
 }
 
-type searchLaneResult struct{}
-
 func (c Client) search(ctx context.Context, projects []Project, q string, filters ...string) ([]Item, error) {
 	validDataset := map[string]bool{}
 	for _, p := range projects {
@@ -124,7 +122,7 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 	return items, nil
 }
 
-func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult] {
+func (a *App) searchFetch(scope string) appsearch.Fetcher {
 	projects, client := a.searchCatalog(scope), a.Client
 	control, hasControl := a.accessClient()
 	page := a.searchPage
@@ -137,16 +135,16 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 		}
 	}
 	modern := page.APIFetcher(scope)
-	return func(ctx context.Context, query string, previous searchLaneResult, publish func(appsearch.Publication[Item, searchLaneResult])) {
+	return func(ctx context.Context, query string, publish func(appsearch.Publication)) {
 		if len(projects) == 0 {
-			publish(appsearch.Publication[Item, searchLaneResult]{Sequence: 1, Rows: []Item{}, Loaded: true, Done: true})
+			publish(appsearch.Publication{Sequence: 1, Rows: []Item{}, Loaded: true, Done: true})
 			return
 		}
 		if !hasControl {
 			err := fmt.Errorf("控制面服务不可用，无法加载最近记忆")
-			publish(appsearch.Publication[Item, searchLaneResult]{Sequence: 1, Err: err, Message: settings.ControlUserError(err), Done: true})
+			publish(appsearch.Publication{Sequence: 1, Err: err, Message: settings.ControlUserError(err), Done: true})
 			return
 		}
-		modern(ctx, query, previous, publish)
+		modern(ctx, query, publish)
 	}
 }

@@ -48,7 +48,7 @@ func overviewEventMatchesDataset(ev Event, dataset string) bool {
 	}
 	return false
 }
-func (a *ControllerOf[T]) Invalidate(dataset string) {
+func (a *Controller) Invalidate(dataset string) {
 	v := a.State
 	v.SnapshotVersion++
 	// Fence overview, activity, & day in-flight requests so late callbacks cannot repopulate revoked data.
@@ -143,9 +143,9 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 		}
 	}
 	if a.WithdrawItem == nil {
-		var kept []T
+		var kept []Item
 		for _, item := range v.Snapshot.Knowledge {
-			if dataset != "" && !api.SameDataset(a.Describe(item).Dataset, dataset) {
+			if dataset != "" && !api.SameDataset(item.Dataset, dataset) {
 				kept = append(kept, item)
 			}
 		}
@@ -153,13 +153,13 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 		return
 	}
 	for n, i := range v.Snapshot.Knowledge {
-		if dataset == "" || api.SameDataset(a.Describe(i).Dataset, dataset) {
+		if dataset == "" || api.SameDataset(i.Dataset, dataset) {
 			a.WithdrawItem(&v.Snapshot.Knowledge[n])
 		}
 	}
 }
 
-func (a *ControllerOf[T]) CancelAll() {
+func (a *Controller) CancelAll() {
 	v := a.State
 	if v.BootstrapCancel != nil {
 		v.BootstrapCancel()

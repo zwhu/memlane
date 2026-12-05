@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"image/color"
 	"image/png"
 	"math"
@@ -25,8 +26,8 @@ func TestSessionIdentityAndRecentAgentIcon(t *testing.T) {
 	codexIcon := agentBrandIcon("codex")
 	agyIcon := agentBrandIcon("antigravity")
 	geminiIcon := agentBrandIcon("gemini")
-	require(t, !(agyIcon == codexIcon || agyIcon == homeDocument), "Agy icon must not be Codex or fallback document icon")
-	require(t, !(geminiIcon == codexIcon || geminiIcon == homeDocument), "Gemini icon must not be Codex or fallback document icon")
+	require(t, !(agyIcon == codexIcon || agyIcon == kitui.IconDoc), "Agy icon must not be Codex or fallback document icon")
+	require(t, !(geminiIcon == codexIcon || geminiIcon == kitui.IconDoc), "Gemini icon must not be Codex or fallback document icon")
 
 	cases := []struct {
 		id       string
@@ -136,7 +137,7 @@ func TestSessionIdentityAndRecentAgentIcon(t *testing.T) {
 			id:       "plain-session-id",
 			identity: "Agent 会话 · plain-session-id",
 			agent:    "Agent 未记录",
-			icon:     homeDocument,
+			icon:     kitui.IconDoc,
 			notCodex: true,
 		},
 	}
@@ -198,7 +199,7 @@ func TestAgentBrandIconAgyAndGeminiAliases(t *testing.T) {
 func TestTraeXIconUsesMonochromeCurrentColorInLightAndDarkAppearances(t *testing.T) {
 	traeIcon := agentBrandIcon("traex")
 	codexIcon := agentBrandIcon("codex")
-	requiref(t, !(traeIcon == nil || traeIcon == homeDocument || traeIcon == codexIcon), "unexpected TraeX icon: %v", traeIcon)
+	requiref(t, !(traeIcon == nil || traeIcon == kitui.IconDoc || traeIcon == codexIcon), "unexpected TraeX icon: %v", traeIcon)
 	if got := agentBrandIcon("traex"); got != traeIcon {
 		t.Fatal("agentBrandIcon(\"traex\") did not match agentBrandIcon(\"traex\")")
 	}
@@ -364,7 +365,7 @@ func TestBareUUIDSessionAgentIDResolution(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		requiref(t, !(tc.wantIcon == nil || tc.wantIcon == homeDocument), "expected real brand icon for %q", tc.agentID)
+		requiref(t, !(tc.wantIcon == nil || tc.wantIcon == kitui.IconDoc), "expected real brand icon for %q", tc.agentID)
 		sessItem := Item{
 			ID:      bareUUID,
 			Kind:    "会话",
@@ -419,8 +420,8 @@ func TestBareUUIDSessionAgentIDResolution(t *testing.T) {
 		Title:   bareUUID,
 		Session: &Session{ID: bareUUID, Agent: "pixel-123"},
 	}
-	if got := recentAgentIcon(unknown); got != homeDocument {
-		t.Fatal("unrecognized agent_id pixel-123 must fall back to homeDocument")
+	if got := recentAgentIcon(unknown); got != kitui.IconDoc {
+		t.Fatal("unrecognized agent_id pixel-123 must fall back to kitui.IconDoc")
 	}
 	if got := sourceAgentName(unknown); got != "Agent 未记录" {
 		t.Fatalf("sourceAgentName(pixel-123) = %q, want Agent 未记录", got)
@@ -571,7 +572,7 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 
 	traeIcon := agentBrandIcon("traex")
 	codexIcon := agentBrandIcon("codex")
-	require(t, !(traeIcon == homeDocument || codexIcon == homeDocument || traeIcon == codexIcon), "brand icon fixtures invalid")
+	require(t, !(traeIcon == kitui.IconDoc || codexIcon == kitui.IconDoc || traeIcon == codexIcon), "brand icon fixtures invalid")
 
 	// 1. Raw records list via real gateway -> app/api -> rawRecordsToItems.
 	rawResp, err := control.rawPage(ctx, projectID, "会话", "")
@@ -612,8 +613,7 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 	// 5. Unified search via real gateway -> app/search -> desktopSearchItems preserves TRAE icon & identity.
 	searchResp, err := apiClient.Search(ctx, api.SearchRequest{Query: traeUUID, Filter: "all", Limit: 10})
 	check(err)
-	mapped := appsearch.MapSearchResponse(searchResp, traeUUID, map[string]bool{datasetID: true})
-	desktopItems := desktopSearchItems(mapped)
+	desktopItems := appsearch.MapSearchResponse(searchResp, traeUUID, map[string]bool{datasetID: true})
 	requiref(t, len(desktopItems) >= 2, "unified search desktop items = %d, want >=2", len(desktopItems))
 	for _, item := range desktopItems {
 		if recentAgentIcon(item) != traeIcon || sourceAgentName(item) != "TRAE CLI" {
@@ -823,7 +823,7 @@ func TestAgentKindIconParityWithoutIDPrefix(t *testing.T) {
 	// 5. Unified search preserves agent_kind="codex" on both knowledge & session hits.
 	searchResp, err := apiClient.Search(ctx, api.SearchRequest{Query: sessionID, Filter: "all", Limit: 10})
 	check(err)
-	desktopItems := desktopSearchItems(appsearch.MapSearchResponse(searchResp, sessionID, map[string]bool{datasetID: true}))
+	desktopItems := appsearch.MapSearchResponse(searchResp, sessionID, map[string]bool{datasetID: true})
 	requiref(t, len(desktopItems) >= 2, "search items = %d, want >=2", len(desktopItems))
 	for _, item := range desktopItems {
 		requiref(t, !(recentAgentIcon(item) != codexIcon || sourceAgentName(item) != "Codex"), "search item (%s %s) lost codex kind: kind=%q agent=%q", item.Kind, item.ID, item.SourceAgentKind, item.SourceAgent)

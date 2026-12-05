@@ -4,6 +4,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"strings"
+
+	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/app/shell"
 )
 
 type CommonDraft struct {
@@ -74,27 +77,41 @@ func HasDraft(draft CommonDraft, open, existing bool) bool {
 func FormatDocument(draft CommonDraft) (string, error) { return draft.FormatDocument() }
 func BaselineSHA256(body string) [32]byte              { return sha256.Sum256([]byte(body)) }
 
-type CommonEditorState[D, P, R any] struct {
+type CommonWriteReceipt struct {
+	Gateway          bool     `json:"-"`
+	Status           string   `json:"status"`
+	DatasetID        string   `json:"dataset_id"`
+	DataID           string   `json:"data_id"`
+	PipelineRunID    string   `json:"pipeline_run_id"`
+	ContentHash      string   `json:"content_hash"`
+	HTTPStatus       int      `json:"-"`
+	OutcomeUnknown   bool     `json:"-"`
+	ExpectedSHA256   [32]byte `json:"-"`
+	HasExpectedSHA   bool     `json:"-"`
+	ExpectedCategory string   `json:"-"`
+}
+
+type CommonEditorState struct {
 	Generation   uint64
-	DeleteTarget P
+	DeleteTarget shell.ProjectRef
 	Draft        CommonDraft
-	Existing     *D
+	Existing     *api.Document
 	Open, Busy   bool
 	Message      string
-	Receipt      R
-	Target       P
+	Receipt      CommonWriteReceipt
+	Target       shell.ProjectRef
 	Category     string
-	Delete       *D
+	Delete       *api.Document
 	Baseline     [32]byte
 }
 
-func (e CommonEditorState[D, P, R]) HasDraft() bool {
+func (e CommonEditorState) HasDraft() bool {
 	return HasDraft(e.Draft, e.Open, e.Existing != nil)
 }
 
-func (e CommonEditorState[D, P, R]) CanDiscard() bool { return !e.Busy }
+func (e CommonEditorState) CanDiscard() bool { return !e.Busy }
 
-func (e *CommonEditorState[D, P, R]) StartSave() bool {
+func (e *CommonEditorState) StartSave() bool {
 	if !e.CanDiscard() {
 		return false
 	}

@@ -28,11 +28,15 @@ type Config struct {
 type APIError struct {
 	Status   int
 	Code     string
+	Phase    string
 	Message  string
 	Endpoint string
 }
 
 func (e *APIError) Error() string {
+	if e.Endpoint == "" && e.Message != "" {
+		return e.Message
+	}
 	return fmt.Sprintf("%s: HTTP %d (%s): %s", e.Endpoint, e.Status, e.Code, e.Message)
 }
 
@@ -195,6 +199,74 @@ func requestValue[T any](ctx context.Context, c *Client, method, path string, qu
 	var out T
 	err := c.request(ctx, method, path, query, input, &out)
 	return out, err
+}
+
+// RequestWithHeaders executes a control-plane JSON request with optional extra headers and response size cap.
+func (c *Client) RequestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
+	var body io.Reader
+	if input != nil {
+		raw, err := json.Marshal(input)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		req.Header.Set("X-Memlane-Management", c.token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		if k != "" && v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		if method != http.MethodGet {
+			return fmt.Errorf("设置结果未确认，请刷新核对原操作；不会自动重复提交")
+		}
+		return fmt.Errorf("项目目录暂时不可用，保留已载入项目")
+	}
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		snippet, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		code, phase := ParseControlError(snippet, c.token)
+		msg := fmt.Sprintf("项目管理请求未确认（HTTP %d），请核对原操作", res.StatusCode)
+		if res.StatusCode == http.StatusConflict {
+			msg = FormatControlConflictMessage(code, phase)
+		}
+		return &APIError{Status: res.StatusCode, Code: code, Phase: phase, Message: msg}
+	}
+	if output == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		return nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = 2 * 1024 * 1024
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
+	if err != nil || int64(len(data)) > maxBytes {
+		return &ReceiptError{Message: "项目管理回执未确认，请刷新核对"}
+	}
+	if json.Unmarshal(data, output) != nil {
+		return &ReceiptError{Message: "项目管理回执未确认，请刷新核对"}
+	}
+	return nil
+}
+
+func Do[T any](ctx context.Context, c *Client, method, path string, input any) (T, error) {
+	var out T
+	return out, c.RequestWithHeaders(ctx, method, path, nil, input, &out, 0)
+}
+
+func DoWithLimit[T any](ctx context.Context, c *Client, method, path string, input any, maxBytes int64) (T, error) {
+	var out T
+	return out, c.RequestWithHeaders(ctx, method, path, nil, input, &out, maxBytes)
 }
 
 func (c *Client) Health(ctx context.Context) (HealthResponse, error) {

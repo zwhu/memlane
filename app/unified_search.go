@@ -12,7 +12,7 @@ import (
 	"github.com/zwhu/memlane/app/shell"
 )
 
-type unifiedSearchState = appsearch.StateOf[Item, searchLaneResult]
+type unifiedSearchState = appsearch.State
 
 func stripSearchWrapperPrefixes(s string) string { return appsearch.StripWrapperPrefixes(s) }
 
@@ -45,7 +45,6 @@ func (c *searchController) closeUnifiedSearch() {
 func (c *searchController) invalidateUnifiedSearch(dataset string) {
 	if c.searchPage.State == nil {
 		c.searchPage.State = &c.searchUI
-		c.searchPage.Describe = func(i Item) appsearch.ResultItem { return appsearch.ResultItem{DatasetID: i.Dataset} }
 	}
 	c.searchPage.Invalidate(dataset)
 }
@@ -192,9 +191,9 @@ func searchRowText(i Item) (string, string) {
 func (a *App) initSearch() {
 	a.searchType = "全部类型"
 	adapter := appShellAdapter{a}
-	a.searchPage = appsearch.ControllerOf[Item, searchLaneResult]{
+	a.searchPage = appsearch.Controller{
 		State: &a.searchUI,
-		DepsOf: appsearch.DepsOf[Item, searchLaneResult]{
+		Deps: appsearch.Deps{
 			Dispatcher: adapter, Router: adapter, Fence: adapter, Theme: adapter,
 			CanDispatch: func() bool { return a.Update != nil },
 			Catalog: func(scope string) []shell.ProjectRef {
@@ -214,43 +213,18 @@ func (a *App) initSearch() {
 			OnRestoreOrigin: func() { a.restoreReadingLocation(a.searchOrigin) },
 			OnTrigger:       a.OpenSearch,
 			ReadingDenied:   readingUnavailable,
-			Describe:        a.describeSearchItem,
-			FromResults:     desktopSearchItems,
 			Fetch:           a.searchFetch,
 			RenderIcon:      func(c *ui.Context, i Item) { agentLogo(c, recentAgentIcon(i), 20) },
 			RenderMetadata:  renderSearchMetadata,
 			ItemText:        searchItemPrimaryText,
+			ItemDate: func(i Item) string {
+				if strings.Contains(i.Kind, "知识") {
+					return knowledgeDateLabel(i)
+				}
+				return displayDate(i.Date)
+			},
 		},
 	}
-}
-
-func (a *App) describeSearchItem(i Item) appsearch.ResultItem {
-	date := displayDate(i.Date)
-	knowledge := strings.Contains(i.Kind, "知识")
-	if knowledge {
-		date = knowledgeDateLabel(i)
-	}
-	user := ""
-	if i.Session != nil {
-		user = i.Session.User
-	}
-	return appsearch.ResultItem{ID: i.ID, DatasetID: i.Dataset, Kind: i.Kind, Title: i.Title, Date: date,
-		Preview: i.Preview, SourceDocument: i.SourceDocument, UserID: user,
-		AgentID: itemSourceAgentID(i), AgentKind: itemSourceAgentKind(i), SessionID: itemSourceSession(i), SearchMatch: i.SearchMatch,
-		Unavailable: i.ReadingState == "unavailable", IsSession: i.Session != nil}
-}
-
-func desktopSearchItems(rows []appsearch.ResultItem) []Item {
-	out := make([]Item, 0, len(rows))
-	for _, row := range rows {
-		item := Item{ID: row.ID, Dataset: row.DatasetID, Kind: row.Kind, Title: row.Title, Date: row.Date,
-			Preview: row.Preview, Source: row.SessionID, SourceAgent: row.AgentID, SourceAgentKind: row.AgentKind, SourceDocument: row.SourceDocument, SearchMatch: row.SearchMatch}
-		if row.IsSession {
-			item.Session = &Session{ID: row.ID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID, AgentKind: row.AgentKind}
-		}
-		out = append(out, item)
-	}
-	return out
 }
 
 func renderSearchMetadata(c *ui.Context, i Item) {

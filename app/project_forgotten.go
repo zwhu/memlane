@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 	"time"
 
@@ -316,7 +317,7 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 				ui.Row(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).AlignItems(ui.Center).Shrink(0).Children(func() {
 					homeText(c, "已被新结论替代的旧记忆", homeMeta).SingleLine().MinWidth(0)
 					ui.Spacer(c)
-					refreshAction(c, "刷新遗忘盒子", func() { a.loadForgottenMemories(s, false) })
+					kitui.RefreshAction(c, &tok.Tokens, "刷新遗忘盒子", func() { a.loadForgottenMemories(s, false) })
 				})
 				renderReadingErrorRow(c, s.Error, "重试读取", func() { a.loadForgottenMemories(s, false) })
 				ui.Column(c.Key("forgotten-list-viewport")).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() { a.forgottenList(c, s) })
@@ -331,13 +332,13 @@ func (a *App) forgottenList(c *ui.Context, s *pane) {
 		ListKey: "forgotten-list-" + a.routeKey(), ThemeKey: "forgotten-list-content",
 		ListLabel: "遗忘盒子列表", EmptyKey: "forgotten-empty", EmptyTitle: "暂无已遗忘记忆", Gap: sp1,
 		RenderSkeleton: func() {
-			ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Gap(sp1).Label("正在读取遗忘盒子…").Children(func() { v4SkeletonGroup(c, 4, 2, false, false) })
+			ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Gap(sp1).Label("正在读取遗忘盒子…").Children(func() { kitui.SkeletonGroup(c, &tok.Tokens, 4, 2, false, false) })
 		},
 		RowLabel: func(n int) string { return s.Items[n].Title },
 		RenderRow: func(n int) {
 			i := s.Items[n]
 			ui.Column(c.Key("fitem-" + i.Key())).FillWidth().MinWidth(0).Padding(sp3).Gap(sp2).Children(func() {
-				v4InlineMarkdown(c, i.Title, fsFootnote, 500, 1.5, tok.Text1).MaxLines(2)
+				kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 500, 1.5, tok.Text1).MaxLines(2)
 				ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
 					v4CategoryChip(c, "已遗忘")
 					if i.SourceDocument != "" {
@@ -357,9 +358,9 @@ func (a *App) forgottenDetail(c *ui.Context, s *pane) {
 			case !s.Loaded && s.Loading && s.Error == "":
 				ui.Column(c).Grow(1).MinHeight(0).FillWidth()
 			case s.Loaded && len(s.Items) == 0 && s.Error == "":
-				v4EmptyState(c, "forgotten-reader-empty", "遗忘盒子为空", "被新结论完整替代的旧记忆会收纳在这里，随时可查阅或恢复。")
+				kitui.EmptyState(c, &tok.Tokens, "forgotten-reader-empty", "遗忘盒子为空", "被新结论完整替代的旧记忆会收纳在这里，随时可查阅或恢复。")
 			default:
-				v4EmptyState(c, "forgotten-reader-select", "选择一条已遗忘记忆", s.Error)
+				kitui.EmptyState(c, &tok.Tokens, "forgotten-reader-select", "选择一条已遗忘记忆", s.Error)
 			}
 			appFooter(c, "遗忘盒子阅读栏").Padding(0, sp6).Children(func() { homeText(c, "只读查看 · 可随时恢复", homeMeta) })
 			return
@@ -377,7 +378,7 @@ func (a *App) forgottenDetail(c *ui.Context, s *pane) {
 				}
 				ui.Spacer(c)
 				if a.Config.ProjectControl != nil {
-					v4SmallPrimaryButton(c, "恢复记忆", func() {
+					kitui.SmallPrimaryButton(c, &tok.Tokens, "恢复记忆", func() {
 						itemCopy := *i
 						a.projectUI.RestoreTarget, a.projectUI.RestoreError = &itemCopy, ""
 					}).Label("恢复已遗忘记忆").Disabled(a.projectUI.RestoreBusy)
@@ -412,16 +413,10 @@ func (a *App) forgottenDetail(c *ui.Context, s *pane) {
 }
 
 func (a *App) forgottenSupersededNote(c *ui.Context, i Item) {
-	metaRow := func(label, val string) {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-			homeText(c, label, homeMeta).Shrink(0)
-			ui.Text(c, val).Font(fontMono).FontSize(fsFootnote).TextColor(tok.Text2).SingleLine().MinWidth(0)
-		})
-	}
 	ui.Column(c).FillWidth().Margin(sp4, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp4, 0, 0, 0).Gap(sp2).Children(func() {
-		metaRow("记忆标识", i.ID)
+		kitui.KVRow(c, &tok.Tokens, "记忆标识", i.ID, true, nil)
 		if i.SourceDocument != "" {
-			metaRow("替代记忆", i.SourceDocument)
+			kitui.KVRow(c, &tok.Tokens, "替代记忆", i.SourceDocument, true, nil)
 		}
 	})
 }
@@ -431,9 +426,9 @@ func (a *App) forgottenRestoreDialog(c *ui.Context, s *pane, i Item) {
 		return
 	}
 	open, target := true, *a.projectUI.RestoreTarget
-	v4Dialog(c, &open, v4DialogOptions{
+	kitui.Dialog(c, &tok.Tokens, &open, kitui.DialogOptions{
 		Key: "project-forgotten-restore-" + target.Key(), Title: fmt.Sprintf("恢复『%s』？", projectDeleteTitle(target)),
-		Width: v4DialogSmall, CancelText: "取消", CancelDisabled: a.projectUI.RestoreBusy,
+		Width: kitui.DialogSmall, CancelText: "取消", CancelDisabled: a.projectUI.RestoreBusy,
 		ConfirmText: "确认恢复", ConfirmLabel: "确认恢复已遗忘记忆", ConfirmDisabled: a.projectUI.RestoreBusy,
 		OnCancel: func() {
 			if !a.projectUI.RestoreBusy {

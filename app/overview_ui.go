@@ -18,11 +18,11 @@ var (
 	overviewActivityTimeout = 60 * time.Second
 )
 
-type overviewViewState = appoverview.StateOf[Item]
+type overviewViewState = appoverview.State
 type overviewFirstUseState = appoverview.FirstUseState
 type overviewFirstUseKey = appoverview.FirstUseKey
 
-func (a *App) overviewPageController() *appoverview.ControllerOf[Item] {
+func (a *App) overviewPageController() *appoverview.Controller {
 	if a.overview.State == nil {
 		a.initOverview()
 	}
@@ -31,9 +31,9 @@ func (a *App) overviewPageController() *appoverview.ControllerOf[Item] {
 
 func (a *App) initOverview() {
 	adapter := appShellAdapter{app: a}
-	a.overview = appoverview.NewOf(appoverview.DepsOf[Item]{
+	a.overview = appoverview.NewWithState(appoverview.Deps{
 		Dispatcher: adapter, Router: adapter, Fence: adapter, Theme: adapter,
-		FetchActivity: a.overviewActivityFetcher,
+		FetchActivity:      a.overviewActivityFetcher,
 		FetchSearchHistory: func() func(context.Context) ([]overviewEvent, error) { return a.Client.overviewSearchHistory },
 		Projects:           a.overviewProjectRefs,
 		CanDispatch:        func() bool { return a.Update != nil },
@@ -46,14 +46,17 @@ func (a *App) initOverview() {
 		BootstrapTimeout:   func() time.Duration { return overviewLoadTimeout },
 		ActivityTimeout:    func() time.Duration { return overviewActivityTimeout },
 		OnBootstrapSettled: a.onOverviewBootstrapSettled,
-		OnBootstrapApplied: func(snapshot appoverview.Hydration[Item]) {
+		OnBootstrapApplied: func(snapshot appoverview.Hydration) {
 			a.overviewFirstUse.FallbackDays = snapshot.FirstUseDays
 			a.applyOverviewV2ProjectSummaries(snapshot.Projects)
 		},
 		Reload:   func() { a.loadOverview(true) },
-		Describe: describeOverviewItem, ItemDate: overviewItemDate, WithdrawItem: clearUnavailableItem,
+		ItemDate: overviewItemDate, WithdrawItem: clearUnavailableItem,
+		TitlePending: func(i Item) bool {
+			return i.ReadingState != "ready" && i.Preview == "" && (i.Document == nil || readableDocumentTitle(*i.Document) == "")
+		},
 		OpenItem: a.openOverviewItem, OpenRecalled: a.openRecalledCards,
-		SourceName: a.overviewSourceName,
+		SourceName:      a.overviewSourceName,
 		RenderAgentIcon: func(c *ui.Context, item Item) { agentLogo(c, recentAgentIcon(item), 20) },
 		RenderItemBadges: func(c *ui.Context, item Item) {
 			v4RecallChip(c, item)
@@ -63,12 +66,6 @@ func (a *App) initOverview() {
 		},
 		RenderTopBanners: a.overviewTopBanners,
 	}, &a.overviewState, &a.overviewFirstUse)
-}
-
-func describeOverviewItem(i Item) appoverview.Item {
-	return appoverview.Item{ID: i.ID, Dataset: i.Dataset, Kind: i.Kind, Title: i.Title,
-		Date: i.Date, Preview: i.Preview, SourceDocument: i.SourceDocument, ReadingState: i.ReadingState,
-		TitlePending: i.ReadingState != "ready" && i.Preview == "" && (i.Document == nil || readableDocumentTitle(*i.Document) == "")}
 }
 
 func overviewItemDate(item Item, loc *time.Location) (string, bool) {
@@ -104,16 +101,16 @@ func (a *App) loadOverview(identityChecked ...bool) {
 		return
 	}
 	a.resetDeferredStartupFallback()
-	page.FetchBootstrap = func() func(context.Context) (appoverview.Hydration[Item], error) {
+	page.FetchBootstrap = func() func(context.Context) (appoverview.Hydration, error) {
 		return a.overviewBootstrap(control, hasControl)
 	}
 	page.Load()
 }
 
-func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) func(context.Context) (appoverview.Hydration[Item], error) {
+func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) func(context.Context) (appoverview.Hydration, error) {
 	projects := overviewProjects(a.Config)
-	return func(ctx context.Context) (appoverview.Hydration[Item], error) {
-		var result appoverview.Hydration[Item]
+	return func(ctx context.Context) (appoverview.Hydration, error) {
+		var result appoverview.Hydration
 		if !hasControl {
 			return result, errors.New("控制面服务不可用，请确认服务已启动")
 		}
@@ -196,9 +193,6 @@ func (a *App) overviewCachedBuckets(now time.Time) map[string]int {
 func (a *App) overviewHome(c *ui.Context) { a.overviewPageController().RenderHome(c) }
 func (a *App) overviewHeatmap(c *ui.Context, now time.Time) {
 	a.overviewPageController().RenderHeatmap(c, now)
-}
-func (a *App) overviewActivities(c *ui.Context, now time.Time) {
-	a.overviewPageController().RenderActivities(c, now)
 }
 func (a *App) openOverviewFailureDetail(ev overviewEvent, loc *time.Location) {
 	a.overviewPageController().OpenFailureDetail(ev, loc)

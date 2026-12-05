@@ -7,13 +7,13 @@ import (
 )
 
 type actionButtonStyle struct {
-	bgKey                                      string
-	height, padX, gap, fontSize, iconSize      float32
-	weight                                     int
-	bgNormal, bgHover, border                  mygoui.Color
-	hasBorder                                  bool
-	textColor, hoverTextColor, iconColor       mygoui.Color
-	hoverTextDiff                              bool
+	bgKey                                 string
+	height, padX, gap, fontSize, iconSize float32
+	weight                                int
+	bgNormal, bgHover, border             mygoui.Color
+	hasBorder                             bool
+	textColor, hoverTextColor, iconColor  mygoui.Color
+	hoverTextDiff                         bool
 }
 
 func actionButton(c *mygoui.Context, label string, icon *mygoui.SVG, fn func(), st actionButtonStyle) mygoui.Element {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"io"
 	"net/http"
 	"net/url"
@@ -24,9 +25,9 @@ const (
 )
 
 type updateCheckState struct {
-	Checking, Checked, HasUpdate                                 bool
-	LatestVersion, ReleaseURL, ReleaseName, Error, apiURL        string
-	CheckedAt                                                    time.Time
+	Checking, Checked, HasUpdate                          bool
+	LatestVersion, ReleaseURL, ReleaseName, Error, apiURL string
+	CheckedAt                                             time.Time
 }
 
 type githubReleaseRecord struct {
@@ -226,21 +227,21 @@ func (a *App) OpenUpdateDownloadPage() {
 
 func (a *App) versionUpdateSettings(c *ui.Context) {
 	u := &a.updateCheck
-	v4Group(c, "版本与更新", "", func() {
+	kitui.Group(c, &tok.Tokens, "版本与更新", "", func() {
 		if u.Checking {
-			v4Spinner(c)
+			kitui.Spinner(c, &tok.Tokens)
 		} else if u.Checked && u.Error == "" {
 			if u.HasUpdate {
-				v4Badge(c, "发现新版本", "accent")
+				kitui.Badge(c, &tok.Tokens, "发现新版本", "accent")
 			} else {
-				v4Badge(c, "已是最新", "ok")
+				kitui.Badge(c, &tok.Tokens, "已是最新", "ok")
 			}
 		}
-		v4SmallButton(c, "检查更新", v4IconRefresh, a.CheckForUpdates).Disabled(u.Checking)
+		kitui.SmallButton(c, &tok.Tokens, "检查更新", kitui.IconRefresh, a.CheckForUpdates).Disabled(u.Checking)
 		if u.HasUpdate {
-			v4SmallPrimaryButton(c, "前往下载页面", a.OpenUpdateDownloadPage)
+			kitui.SmallPrimaryButton(c, &tok.Tokens, "前往下载页面", a.OpenUpdateDownloadPage)
 		} else {
-			v4SmallButton(c, "查看发布页", nil, a.OpenUpdateDownloadPage)
+			kitui.SmallButton(c, &tok.Tokens, "查看发布页", nil, a.OpenUpdateDownloadPage)
 		}
 	}, func() {
 		desc, valCol := "仅在点击「检查更新」时向 GitHub Releases 查询新版信息（含公测预发布版本）", tok.Text2
@@ -251,7 +252,7 @@ func (a *App) versionUpdateSettings(c *ui.Context) {
 		} else if u.Checked && u.Error == "" {
 			desc = "当前已是最新版本（" + u.CheckedAt.Format("15:04:05") + " 已检查）"
 		}
-		v4Row(c, v4RowOptions{
+		kitui.Row(c, &tok.Tokens, kitui.RowOptions{
 			Key: "settings-version-current", Title: "当前版本", Desc: desc,
 			Value: formatDisplayVersion(AppVersion), ValueColor: valCol, Error: u.Error,
 		})

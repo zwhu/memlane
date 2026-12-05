@@ -219,7 +219,7 @@ func TestInlineCopyHoverFocusGeometryAndClipboard(t *testing.T) {
 func TestRefreshIconKeepsLabelKeyboardAndDisabledState(t *testing.T) {
 	count, disabled := 0, false
 	tt := ui.NewTester(func(c *ui.Context) {
-		refreshAction(c, "刷新待处理文档", func() { count++ }).Disabled(disabled)
+		kitui.RefreshAction(c, &tok.Tokens, "刷新待处理文档", func() { count++ }).Disabled(disabled)
 	}, 160, 80)
 	r, ok := tt.Find("刷新待处理文档")
 	require(t, !(!ok || r.W != 24 || r.H != 24), "refresh icon or accessible label missing", r)
@@ -319,7 +319,7 @@ func TestDirectoryDropFillsDraftOnlyAndCannotChangeLinkedProject(t *testing.T) {
 func TestTextButtonKeepsKeyboardActivationAndDisabledState(t *testing.T) {
 	clicks, disabled := 0, false
 	tt := ui.NewTester(func(c *ui.Context) {
-		textButton(c, "查看项目", func() { clicks++ }).Disabled(disabled)
+		kitui.TextButton(c, &tok.Tokens, "查看项目", func() { clicks++ }).Disabled(disabled)
 	}, 300, 100)
 	tt.Key(0, ui.KeyTab)
 	require(t, tt.Focused("查看项目"), "text action is not keyboard focusable")

@@ -9,11 +9,13 @@ import (
 
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
+	"github.com/zwhu/memlane/app/shell"
 )
 
 type (
-	CommonDraft       = reading.CommonDraft
-	commonEditorState = reading.CommonEditorState[Document, Project, CommonWriteReceipt]
+	CommonDraft        = reading.CommonDraft
+	CommonWriteReceipt = reading.CommonWriteReceipt
+	commonEditorState  = reading.CommonEditorState
 )
 
 func commonCategory(d Document) string { return reading.CommonCategory(d.Metadata) }
@@ -25,20 +27,6 @@ func (c Client) commonAPI() (reading.CommonController, bool, error) {
 	}
 	client, err := newAppAPIClient(control)
 	return reading.CommonController{Client: client}, true, err
-}
-
-type CommonWriteReceipt struct {
-	Gateway          bool     `json:"-"`
-	Status           string   `json:"status"`
-	DatasetID        string   `json:"dataset_id"`
-	DataID           string   `json:"data_id"`
-	PipelineRunID    string   `json:"pipeline_run_id"`
-	ContentHash      string   `json:"content_hash"`
-	HTTPStatus       int      `json:"-"`
-	OutcomeUnknown   bool     `json:"-"`
-	ExpectedSHA256   [32]byte `json:"-"`
-	HasExpectedSHA   bool     `json:"-"`
-	ExpectedCategory string   `json:"-"`
 }
 
 func (c Client) writeCommon(ctx context.Context, p Project, draft CommonDraft, existing *Document) (CommonWriteReceipt, error) {
@@ -100,12 +88,12 @@ func (c Client) deleteCommon(ctx context.Context, p Project, d Document) error {
 
 func (a *App) withdrawCommonEditor(dataset string) {
 	e := &a.commonEdit
-	if e.Delete != nil && (dataset == "" || api.SameDataset(e.Delete.Dataset, dataset) || api.SameDataset(e.DeleteTarget.Dataset, dataset)) {
-		e.Delete, e.DeleteTarget = nil, Project{}
+	if e.Delete != nil && (dataset == "" || api.SameDataset(e.Delete.Dataset, dataset) || api.SameDataset(e.DeleteTarget.DatasetID, dataset)) {
+		e.Delete, e.DeleteTarget = nil, shell.ProjectRef{}
 	}
-	existingMatches := e.Existing != nil && (dataset == "" || api.SameDataset(e.Target.Dataset, dataset) || api.SameDataset(e.Existing.Dataset, dataset))
+	existingMatches := e.Existing != nil && (dataset == "" || api.SameDataset(e.Target.DatasetID, dataset) || api.SameDataset(e.Existing.Dataset, dataset))
 	hasUnsaved := e.Open || strings.TrimSpace(e.Draft.Title+e.Draft.Body+e.Draft.Applicability+e.Draft.Source) != ""
-	if existingMatches || (hasUnsaved && (dataset == "" || api.SameDataset(e.Target.Dataset, dataset))) {
+	if existingMatches || (hasUnsaved && (dataset == "" || api.SameDataset(e.Target.DatasetID, dataset))) {
 		e.Open, e.Existing, e.Draft, e.Baseline = false, nil, CommonDraft{}, [32]byte{}
 		e.Message = "原记忆已失效或无权读取，编辑内容已撤下。"
 	}
@@ -138,7 +126,7 @@ func (a *App) deleteCommonKnowledge(document Document) {
 	if !a.syncReadingIdentity() {
 		return
 	}
-	a.commonEdit.Busy, a.commonEdit.Delete, a.commonEdit.DeleteTarget = true, &document, p
+	a.commonEdit.Busy, a.commonEdit.Delete, a.commonEdit.DeleteTarget = true, &document, projectRef(p)
 	deletedItem := Item{ID: document.ID, Dataset: p.Dataset, Kind: "知识", Date: documentDate(document), Document: &document}
 	op, authEpoch, client := a.commonEdit.Generation, a.authEpoch, a.Client
 	go func() {
@@ -186,7 +174,7 @@ func (a *App) saveCommonKnowledge() {
 		return
 	}
 	op, authEpoch := e.Generation, a.authEpoch
-	client, p, draft, existing, baseline := a.Client, e.Target, e.Draft, e.Existing, e.Baseline
+	client, p, draft, existing, baseline := a.Client, desktopProject(e.Target), e.Draft, e.Existing, e.Baseline
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 125*time.Second)
 		defer cancel()

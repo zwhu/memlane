@@ -53,16 +53,14 @@ func catalogItem(row api.CatalogItem) Item {
 	if id == "" {
 		id = row.DocumentID
 	}
-	return Item{ID: id, ProjectID: row.ProjectID, Dataset: row.DatasetID, Kind: row.Kind,
-		Title: row.Title, Date: row.EffectiveDate, SourceDocument: row.DocName,
-		RecallCount: row.RecallCount, Category: row.Category}
+	return Item{ID: id, Dataset: row.DatasetID, Kind: row.Kind, Title: row.Title, Date: row.EffectiveDate, SourceDocument: row.DocName}
 }
 
-func catalogItems[T any](rows []api.CatalogItem, convert func(Item) T) []T {
-	items := make([]T, 0, len(rows))
+func catalogItems(rows []api.CatalogItem) []Item {
+	items := make([]Item, 0, len(rows))
 	for _, row := range rows {
 		if item := catalogItem(row); item.ID != "" {
-			items = append(items, convert(item))
+			items = append(items, item)
 		}
 	}
 	return items
@@ -78,11 +76,7 @@ func SearchEvents(rows []api.SearchHistoryEntry) []Event {
 	return events
 }
 
-func FromBootstrap(source api.OverviewSnapshot, projects []shell.ProjectRef) Hydration[Item] {
-	return fromBootstrap(source, projects, func(i Item) Item { return i })
-}
-
-func fromBootstrap[T any](source api.OverviewSnapshot, projects []shell.ProjectRef, convert func(Item) T) Hydration[T] {
+func FromBootstrap(source api.OverviewSnapshot, projects []shell.ProjectRef) Hydration {
 	buckets := make(map[string]int, len(source.DayBuckets))
 	for _, b := range source.DayBuckets {
 		if b.Day != "" && b.Count > 0 {
@@ -103,33 +97,33 @@ func fromBootstrap[T any](source api.OverviewSnapshot, projects []shell.ProjectR
 		recalls = append(recalls, recall)
 	}
 	events, more := MergeRecallActivity(nil, recalls, projects, activityLimit)
-	return Hydration[T]{
-		Snapshot:       SnapshotOf[T]{Knowledge: catalogItems(source.RecentItems, convert), Raw: source.TotalRaw},
+	return Hydration{
+		Snapshot:       Snapshot{Knowledge: catalogItems(source.RecentItems), Raw: source.TotalRaw},
 		TotalKnowledge: source.TotalKnowledge, Buckets: buckets, RecallStartedAt: source.RecallStartedAt,
 		Projects: source.Projects, Events: events, More: more || source.RecallEventsMore,
 		History: SearchEvents(source.Searches), HistoryLoaded: true,
 	}
 }
 
-func (a *ControllerOf[T]) fetchBootstrap(projects []shell.ProjectRef) func(context.Context) (Hydration[T], error) {
+func (a *Controller) fetchBootstrap(projects []shell.ProjectRef) func(context.Context) (Hydration, error) {
 	if fetch := a.FetchBootstrap; fetch != nil {
 		return fetch()
 	}
-	factory, convert := a.clientFactory(), a.FromItem
-	return func(ctx context.Context) (Hydration[T], error) {
+	factory := a.clientFactory()
+	return func(ctx context.Context) (Hydration, error) {
 		client, err := factory()
 		if err != nil {
-			return Hydration[T]{}, err
+			return Hydration{}, err
 		}
 		source, err := client.OverviewBootstrap(ctx, api.OverviewOptions{Days: 365, RecentLimit: 20, RecallLimit: 50, SearchLimit: 50})
 		if err != nil {
-			return Hydration[T]{}, err
+			return Hydration{}, err
 		}
-		return fromBootstrap(source, projects, convert), nil
+		return FromBootstrap(source, projects), nil
 	}
 }
 
-func (a *ControllerOf[T]) fetchHistory() func(context.Context) ([]Event, error) {
+func (a *Controller) fetchHistory() func(context.Context) ([]Event, error) {
 	if fetch := a.FetchSearchHistory; fetch != nil {
 		return fetch()
 	}

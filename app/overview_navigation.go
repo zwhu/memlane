@@ -84,16 +84,16 @@ func (a *App) overviewNavigation(c *ui.Context) {
 					}
 					ui.Themed(c.Key("nav-wrap-"+id), itemTheme).FillWidth().Background(ui.Transparent).Children(buildItem)
 				}
-				navEntry("总览", "总览", v4IconOverview, tok.SolidOverview)
-				navEntry("通用知识", "通用记忆", v4IconCommon, tok.SolidCommon)
-				navEntry("用户画像", "用户画像", v4IconProfile, tok.SolidProfile)
+				navEntry("总览", "总览", kitui.IconOverview, tok.SolidOverview)
+				navEntry("通用知识", "通用记忆", kitui.IconCommon, tok.SolidCommon)
+				navEntry("用户画像", "用户画像", kitui.IconProfile, tok.SolidProfile)
 
 				ui.Row(c).Padding(sp5, sp1, sp1, sp2).AlignItems(ui.Center).Gap(sp1).Children(func() {
 					ui.Text(c, "项目").Font(fontUI).FontSize(fsCaption).FontWeight(550).TextColor(tok.Text3)
 					ui.Spacer(c)
 					allBtn := ui.ButtonBase(c).Role(ui.RoleButton).Label(fmt.Sprintf("全部 %d", len(a.Config.Projects))).
 						Cursor(ui.CursorPointer).Height(22).Padding(0, 8).Radius(radiusSmall).BorderWidth(0)
-					allBtn.Background(homeHoverColor(allBtn, "all-proj-bg", ui.Transparent, tok.Hover)).Children(func() {
+					allBtn.Background(kitui.HoverColor(allBtn, "all-proj-bg", ui.Transparent, tok.Hover)).Children(func() {
 						ui.Text(c, fmt.Sprintf("全部 %d", len(a.Config.Projects))).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine()
 					}).OnClick(a.openAllProjects)
 					a.projectAddMenu(c)
@@ -108,7 +108,7 @@ func (a *App) overviewNavigation(c *ui.Context) {
 					id := "project:" + proj.ID
 					on := selected == id
 					buildProject := func() {
-						icon := v4IconFolder
+						icon := kitui.IconFolder
 						if on {
 							icon = tok.SolidFolder
 						}
@@ -165,15 +165,15 @@ func (a *App) overviewNavigation(c *ui.Context) {
 			if on {
 				entry.Background(tok.AccentSoft)
 			} else {
-				entry.Background(homeHoverColor(entry, "settings-nav-bg", ui.Transparent, tok.Hover))
+				entry.Background(kitui.HoverColor(entry, "settings-nav-bg", ui.Transparent, tok.Hover))
 			}
-			v4ButtonPress(entry, 0.98)
+			kitui.ButtonPress(entry, 0.98)
 			icoColor, txtColor, weight := tok.Text2, tok.Text1, 400
 			if on {
 				icoColor, txtColor, weight = tok.Accent, tok.Accent, 500
 			}
 			entry.Children(func() {
-				ui.Icon(c, v4IconSettings).FontSize(16).TextColor(icoColor)
+				ui.Icon(c, kitui.IconSettings).FontSize(16).TextColor(icoColor)
 				ui.Text(c, "设置").Font(fontUI).FontSize(fsBody).FontWeight(weight).TextColor(txtColor)
 			}).OnClick(func() { a.settingsOrigin = nil; a.access.OpenProject = ""; a.navigate("设置", 0) })
 		}).Height(40).Shrink(0).Padding(0, sp2)
@@ -185,8 +185,8 @@ func (a *App) overviewNavigation(c *ui.Context) {
 				AlignItems(ui.Center).Justify(ui.Start).Gap(sp2)
 			btnHovered := svcBtn.Hovered()
 			btnFocused := svcBtn.Focused()
-			svcBtn.Background(homeHoverColor(svcBtn, "svc-foot-bg", ui.Transparent, tok.Hover)).Children(func() {
-				v4StatusDot(c, overallDot)
+			svcBtn.Background(kitui.HoverColor(svcBtn, "svc-foot-bg", ui.Transparent, tok.Hover)).Children(func() {
+				kitui.StatusDot(c, &tok.Tokens, overallDot)
 				homeText(c, overallLabel, homeMeta).SingleLine()
 			}).OnClick(func() {
 				a.servicePopover.hoverIntent().MarkClicked()
@@ -250,14 +250,14 @@ func (a *App) sidebarServicePopover(c *ui.Context, anchor ui.Element, overallDot
 		panel.AttachTo(anchor, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 8, 0).
 			Width(312).Padding(0).Gap(0).Radius(radiusPopover).Background(tok.BgElevated).
 			Border(1, tok.Border).Shadow(0, 10, 28, 0, tok.ShadowLift).
-			Label("服务组件状态").Transition(v4DialogTransition())
+			Label("服务组件状态").Transition(kitui.DialogTransition())
 		panelHovered = panel.Hovered() || panel.FocusWithin()
 		a.servicePopover.panelBounds = panel.Bounds()
 		panel.Children(func() {
 			// Header
 			ui.Row(c).FillWidth().Padding(sp3, sp3, sp2, sp3).Gap(sp2).AlignItems(ui.Center).
 				BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-				v4StatusDot(c, overallDot)
+				kitui.StatusDot(c, &tok.Tokens, overallDot)
 				ui.Text(c, overallLabel).Font(fontUI).FontSize(fsBody).FontWeight(600).TextColor(tok.Text1).SingleLine()
 				ui.Spacer(c)
 				ui.Text(c, checkedLabel).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
@@ -273,7 +273,7 @@ func (a *App) sidebarServicePopover(c *ui.Context, anchor ui.Element, overallDot
 					}
 					ui.Row(c).FillWidth().Padding(sp2, 0).Gap(sp2).AlignItems(ui.Start).
 						BorderWidth(0, 0, borderBottom, 0).BorderColor(tok.Border).Children(func() {
-						ui.Box(c).Padding(4, 0, 0, 0).Shrink(0).Children(func() { v4StatusDot(c, comp.DotState) })
+						ui.Box(c).Padding(4, 0, 0, 0).Shrink(0).Children(func() { kitui.StatusDot(c, &tok.Tokens, comp.DotState) })
 						ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 								ui.Text(c, comp.Name).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).LineHeight(1.35).Grow(1).MinWidth(0).SingleLine()
@@ -292,9 +292,9 @@ func (a *App) sidebarServicePopover(c *ui.Context, anchor ui.Element, overallDot
 				detailBtn := ui.ButtonBase(c.Key("sp-go-service")).Role(ui.RoleButton).Label("在设置中查看详情").
 					Cursor(ui.CursorPointer).FillWidth().Height(28).Padding(0, sp2).Radius(radius).BorderWidth(0).
 					AlignItems(ui.Center).Justify(ui.SpaceBetween)
-				detailBtn.Background(homeHoverColor(detailBtn, "sp-go-bg", ui.Transparent, tok.AccentSofter)).Children(func() {
+				detailBtn.Background(kitui.HoverColor(detailBtn, "sp-go-bg", ui.Transparent, tok.AccentSofter)).Children(func() {
 					ui.Text(c, "在设置中查看详情").Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Accent).SingleLine()
-					ui.Icon(c, v4IconChev).FontSize(14).TextColor(tok.Accent).Shrink(0)
+					ui.Icon(c, kitui.IconChev).FontSize(14).TextColor(tok.Accent).Shrink(0)
 				}).OnClick(a.openSidebarServiceSettings)
 			})
 		})

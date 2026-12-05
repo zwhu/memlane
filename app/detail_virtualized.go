@@ -404,9 +404,9 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 				}
 				toolKey := r.toolKey
 				head.Children(func() {
-					ico := v4IconChev
+					ico := kitui.IconChev
 					if r.expanded {
-						ico = v4IconDown
+						ico = kitui.IconDown
 					}
 					ui.Icon(c, ico).FontSize(12).TextColor(tok.Text3).Shrink(0)
 					ui.Box(c).Size(6, 6).Radius(3).Background(statusCol).Shrink(0)

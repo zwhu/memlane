@@ -82,7 +82,7 @@ func (a *Controller) initialSetupShell(c *ui.Context) {
 	}
 	ui.Column(c.Key("onboarding-shell")).Fill().Background(tok.Bg).Children(func() {
 		// Header with 2-step indicator
-		ui.Row(c).FillWidth().Height(48).Padding(0, sp8).AlignItems(ui.Center).Gap(sp4).
+		ui.Row(c).FillWidth().Height(48).Padding(0, kitui.Sp8).AlignItems(ui.Center).Gap(kitui.Sp4).
 			BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Shrink(0).Children(func() {
 			kitui.Text(c, tok, "欢迎使用 Memlane", kitui.RoleHeading)
 			ui.Spacer(c)
@@ -99,12 +99,12 @@ func (a *Controller) initialSetupShell(c *ui.Context) {
 				if active {
 					color, weight = tok.Accent, 600
 				}
-				ui.Text(c, st.label).Font(kitui.FontUI).FontSize(fsFootnote).FontWeight(weight).TextColor(color).SingleLine()
+				ui.Text(c, st.label).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(weight).TextColor(color).SingleLine()
 			}
 		})
 		// Main scrollable step body (reusing unified Settings panels!)
 		ui.Scroll(c.Key("onboarding-body")).Grow(1).MinHeight(0).FillWidth().TrackScroll(&a.onboarding.Scroll).
-			Padding(sp6, sp8, sp8, sp8).Background(tok.Bg).Children(func() {
+			Padding(kitui.Sp6, kitui.Sp8, kitui.Sp8, kitui.Sp8).Background(tok.Bg).Children(func() {
 			kitui.GroupWrap(c, func() {
 				if step == onboardingStepGeneration {
 					a.generationConfigurationFor(c, true, true)
@@ -114,7 +114,7 @@ func (a *Controller) initialSetupShell(c *ui.Context) {
 			})
 		})
 		// Footer navigation bar
-		ui.Row(c).FillWidth().Height(56).Padding(0, sp8).AlignItems(ui.Center).Gap(sp3).
+		ui.Row(c).FillWidth().Height(56).Padding(0, kitui.Sp8).AlignItems(ui.Center).Gap(kitui.Sp3).
 			BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Shrink(0).Children(func() {
 			if step == onboardingStepConnect {
 				kitui.OutlineButton(c, tok, "上一步", nil, func() {
@@ -286,7 +286,7 @@ func (a *Controller) ViewFirstMemoryGuide(c *ui.Context) {
 		hint, action = "暂时无法读取首条记忆进度。", ""
 	}
 	tok := a.tokens()
-	ui.Row(c.Key("first-memory-guide")).FillWidth().AlignItems(ui.Center).Padding(sp2, sp3).Gap(sp2).Radius(radius).Background(tok.AccentSofter).Children(func() {
+	ui.Row(c.Key("first-memory-guide")).FillWidth().AlignItems(ui.Center).Padding(kitui.Sp2, kitui.Sp3).Gap(kitui.Sp2).Radius(kitui.Radius).Background(tok.AccentSofter).Children(func() {
 		kitui.Text(c, tok, hint, kitui.RoleMeta).TextColor(tok.Text2).Grow(1).MinWidth(0)
 		if action == "重新检测" {
 			kitui.SmallButton(c, tok, action, kitui.IconRefresh, a.RefreshConnections).Disabled(a.integrations.Loading || a.integrations.Busy)

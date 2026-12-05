@@ -2,13 +2,14 @@ package app
 
 import (
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 )
 
 func projectOverlayMotion() ui.ElementTransition {
-	return v4ModalTransition()
+	return kitui.ModalTransition()
 }
 
 const appFooterHeight float32 = 48
@@ -79,7 +80,7 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 			itemKey := fmt.Sprintf("ritem-%d-%s", a.motionRuns.rawList, i.Key())
 			col := ui.Column(c.Key(itemKey)).FillWidth().MinWidth(0).Padding(12, sp3).Gap(8)
 			if !common {
-				a.v4StaggerEnter(c, col, "ritem-"+i.Key(), n, a.motionRuns.rawList, false)
+				a.poseEnter.StaggerEnter(c, col, "ritem-"+i.Key(), n, a.motionRuns.rawList, false)
 			}
 			col.Children(func() {
 				if i.Session != nil {
@@ -87,7 +88,7 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 					ui.Column(c.Key("session-title-slot")).FillWidth().Height(38).Shrink(0).Justify(ui.Start).Children(func() {
 						switch {
 						case hasTopic:
-							v4InlineMarkdown(c, strings.TrimSpace(i.Title), fsFootnote, 400, 1.55, tok.Text1).MaxLines(2).Tooltip(idLabel)
+							kitui.InlineMarkdown(c, &tok.Tokens, strings.TrimSpace(i.Title), fsFootnote, 400, 1.55, tok.Text1).MaxLines(2).Tooltip(idLabel)
 						case i.ReadingState == "pending":
 							ui.Column(c).FillWidth().Gap(8).Children(func() {
 								ui.Box(c).FillWidth().Height(11).Radius(radiusSmall).Background(tok.Fill2)
@@ -110,12 +111,12 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 							if subagentRoleLabel(i.Session) == "btw" {
 								label = "btw"
 							}
-							v4SubagentChip(c, label, subagentBadgeLabel(i.Session))
+							kitui.AccentChip(c, &tok.Tokens, label, subagentBadgeLabel(i.Session))
 						} else {
 							v4CategoryChip(c, "会话")
 						}
 						if total := max(i.SubagentTotalCount, len(i.Subagents)); total > 0 {
-							v4SubagentChip(c, fmt.Sprintf("含 %d 子会话", total), fmt.Sprintf("关联了 %d 个子会话", total))
+							kitui.AccentChip(c, &tok.Tokens, fmt.Sprintf("含 %d 子会话", total), fmt.Sprintf("关联了 %d 个子会话", total))
 						}
 						if summary := sessionDisplaySummary(i); summary != "" {
 							homeText(c, summary, homeReadableMeta).SingleLine().Grow(1).MinWidth(0)
@@ -132,7 +133,7 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 					return
 				}
 				ui.Column(c.Key("raw-doc-title-slot")).FillWidth().Height(38).Shrink(0).Justify(ui.Start).Children(func() {
-					v4InlineMarkdown(c, i.Title, fsFootnote, 400, 1.55, tok.Text1).MaxLines(2).Tooltip(i.Title)
+					kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 400, 1.55, tok.Text1).MaxLines(2).Tooltip(i.Title)
 				})
 				kind := memoryKindLabel(i.Kind)
 				if common {

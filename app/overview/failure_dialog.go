@@ -9,7 +9,7 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-func (a *ControllerOf[T]) OpenFailureDetail(ev Event, loc *time.Location) {
+func (a *Controller) OpenFailureDetail(ev Event, loc *time.Location) {
 	v := a.State
 	var source DiagnosticSource
 	if a.Diagnostics != nil {
@@ -26,14 +26,14 @@ func (a *ControllerOf[T]) OpenFailureDetail(ev Event, loc *time.Location) {
 	v.ExpandedTechOpen = false
 }
 
-func (a *ControllerOf[T]) CloseFailureDetail() {
+func (a *Controller) CloseFailureDetail() {
 	v := a.State
 	v.ExpandedEvent = ""
 	v.ExpandedDetail = nil
 	v.ExpandedTechOpen = false
 }
 
-func (a *ControllerOf[T]) RenderFailureDialog(c *ui.Context) {
+func (a *Controller) RenderFailureDialog(c *ui.Context) {
 	tok := a.tokens()
 	v := a.State
 	if v.ExpandedEvent == "" || v.ExpandedDetail == nil {

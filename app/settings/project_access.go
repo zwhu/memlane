@@ -534,9 +534,9 @@ func (a *Controller) agentPolicyEditor(c *ui.Context, p AccessProject, agent Acc
 		errText = a.pendingAccessError()
 	}
 	agentName := AgentDisplayName(agent.Name)
-	ui.Row(c.Key("agent-policy-" + key)).AlignItems(ui.Center).Gap(sp2).Children(func() {
+	ui.Row(c.Key("agent-policy-" + key)).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 		ui.Column(c.Key("project-access-" + key + "-wrap")).AlignItems(ui.End).Gap(4).Shrink(0).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(sp2).Shrink(0).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(kitui.Sp2).Shrink(0).Children(func() {
 				if saving {
 					ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
 						kitui.Spinner(c, tok)
@@ -560,7 +560,7 @@ func (a *Controller) agentPolicyEditor(c *ui.Context, p AccessProject, agent Acc
 
 func (a *Controller) commonDatasetSettings(c *ui.Context) {
 	tok, dir := a.tokens(), a.access.Directory
-	ui.Text(c, "通用记忆数据组").Font(kitui.FontUI).FontSize(fsBody).FontWeight(600).TextColor(tok.Text1)
+	ui.Text(c, "通用记忆数据组").Font(kitui.FontUI).FontSize(kitui.FSBody).FontWeight(600).TextColor(tok.Text1)
 	switch {
 	case !a.access.Loaded:
 		kitui.Text(c, tok, "正在读取通用记忆权限配置…", kitui.RoleMeta)
@@ -579,8 +579,8 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 		return
 	}
 	common := *dir.Common
-	ui.Column(c).FillWidth().Padding(sp3, 0, 0, 0).Gap(sp2).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
-		ui.Text(c, "Agent 访问权限").Font(kitui.FontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Text1)
+	ui.Column(c).FillWidth().Padding(kitui.Sp3, 0, 0, 0).Gap(kitui.Sp2).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
+		ui.Text(c, "Agent 访问权限").Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(600).TextColor(tok.Text1)
 		kitui.Text(c, tok, "新接入的 Agent 默认不可访问；可按需开启只读权限（通用记忆不支持 Agent 写入）。", kitui.RoleMeta).LineHeight(1.45)
 		if len(dir.Agents) == 0 {
 			kitui.Text(c, tok, "尚未连接任何 Agent", kitui.RoleMeta)
@@ -598,10 +598,10 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 				}
 				selected, disabled := ternary(displayVal == "read", 1, 0), a.access.Busy || pending != nil
 				ui.Column(c.Key("common-access-row-" + key)).FillWidth().Gap(4).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 						agentLogo(tok, c, accessAgentIcon(agent), 18)
 						ui.Column(c).Grow(1).MinWidth(0).Gap(0).Children(func() {
-							ui.Text(c, AgentDisplayName(agent.Name)).Font(kitui.FontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().MaxLines(1)
+							ui.Text(c, AgentDisplayName(agent.Name)).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().MaxLines(1)
 							switch {
 							case saving:
 								ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
@@ -629,7 +629,7 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 						}
 					})
 					if pending != nil && !a.access.Busy {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 							kitui.Text(c, tok, a.pendingAccessError(), kitui.RoleMeta).TextColor(tok.Danger).Grow(1).MinWidth(0).MaxLines(2)
 							kitui.SmallButton(c, tok, "重新核对", kitui.IconRefresh, a.RefreshProjectDirectory).Disabled(a.access.Loading)
 						})
@@ -638,9 +638,9 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 			}
 		}
 		if len(dir.Agents) > 6 {
-			ui.Scroll(c.Key("common-access-scroll")).FillWidth().MaxHeight(260).TrackScroll(&a.commonAccessScroll).Gap(sp2).Children(renderRows)
+			ui.Scroll(c.Key("common-access-scroll")).FillWidth().MaxHeight(260).TrackScroll(&a.commonAccessScroll).Gap(kitui.Sp2).Children(renderRows)
 		} else {
-			ui.Column(c).FillWidth().Gap(sp2).Children(renderRows)
+			ui.Column(c).FillWidth().Gap(kitui.Sp2).Children(renderRows)
 		}
 		if a.access.Message != "" && len(a.access.CheckboxPending) == 0 {
 			kitui.Text(c, tok, a.access.Message, kitui.RoleMeta).LineHeight(1.45)
@@ -739,12 +739,12 @@ func (a *Controller) projectRemoveModal(c *ui.Context) {
 		},
 		OnConfirm: a.confirmRemoveProject,
 		Body: func() {
-			kitui.Text(c, tok, "移除项目仅解除 Memlane 托管，引擎中已有记忆与已留存原始会话会保留；后续可在「新建项目」中选择已有数据组重新接回。", kitui.RoleBody).FontSize(fsBody).TextColor(tok.Text1).LineHeight(1.6)
+			kitui.Text(c, tok, "移除项目仅解除 Memlane 托管，引擎中已有记忆与已留存原始会话会保留；后续可在「新建项目」中选择已有数据组重新接回。", kitui.RoleBody).FontSize(kitui.FSBody).TextColor(tok.Text1).LineHeight(1.6)
 			switch {
 			case s.RemoveSummaryLoading:
 				kitui.Text(c, tok, "正在获取当前待处理任务数…", kitui.RoleMeta).LineHeight(1.5)
 			case s.RemoveSummaryError != "":
-				ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).FillWidth().Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
 					kitui.Text(c, tok, "无法获取待处理任务数："+s.RemoveSummaryError, kitui.RoleMeta).TextColor(tok.Danger).LineHeight(1.5).Grow(1)
 					kitui.SmallButton(c, tok, "重试", kitui.IconRefresh, func() { a.loadProjectRemoveSummary(target) }).Disabled(s.RemoveSummaryLoading || s.RemoveBusy)
 				})

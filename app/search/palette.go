@@ -81,7 +81,7 @@ func scrimBg(tok *kitui.Tokens) ui.Color {
 	return tok.Backdrop
 }
 
-func (a *ControllerOf[T, L]) RenderDialog(c *ui.Context) {
+func (a *Controller) RenderDialog(c *ui.Context) {
 	tok := a.tokens(c)
 	s := a.State
 	if !s.Open {
@@ -172,7 +172,7 @@ func (a *ControllerOf[T, L]) RenderDialog(c *ui.Context) {
 					case q != "" && s.Loaded && s.Submitted == signature:
 						keywords := 0
 						for _, row := range rows {
-							if a.Describe(row).SearchMatch == "关键词匹配" {
+							if row.SearchMatch == "关键词匹配" {
 								keywords++
 							}
 						}
@@ -231,7 +231,7 @@ func (a *ControllerOf[T, L]) RenderDialog(c *ui.Context) {
 						for n, row := range rows {
 							i, index := row, n
 							kind := "原始记录"
-							if a.Describe(i).knowledge() {
+							if isKnowledge(i) {
 								kind = "记忆"
 							}
 							if kind != group {
@@ -248,7 +248,7 @@ func (a *ControllerOf[T, L]) RenderDialog(c *ui.Context) {
 								group = kind
 							}
 							selected := s.KeyboardSelection && s.Selection == index
-							el := a.cmdkResultRow(c, tok, i, index, q, selected, s.Submitted != signature || a.Describe(i).Unavailable)
+							el := a.cmdkResultRow(c, tok, i, index, q, selected, s.Submitted != signature || i.ReadingState == "unavailable")
 							if selected {
 								activeRow = el
 								if s.Reveal {
@@ -319,16 +319,15 @@ func (a *ControllerOf[T, L]) RenderDialog(c *ui.Context) {
 	}
 }
 
-func (a *ControllerOf[T, L]) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row T, index int, query string, selected, disabled bool) ui.Element {
-	i := a.Describe(row)
-	title, preview := i.Title, i.Preview
+func (a *Controller) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row Item, index int, query string, selected, disabled bool) ui.Element {
+	title, preview := row.Title, row.Preview
 	if a.ItemText != nil {
 		title, preview = a.ItemText(row, query)
 	} else {
-		title, preview = resultText(i, query)
+		title, preview = resultText(row, query)
 	}
 
-	b := ui.ButtonBase(c.Key("search-hit-"+i.key())).Role(ui.RoleButton).Cursor(ui.CursorPointer).
+	b := ui.ButtonBase(c.Key("search-hit-"+itemKey(row))).Role(ui.RoleButton).Cursor(ui.CursorPointer).
 		Label(title).FillWidth().MinWidth(0).Justify(ui.Start).AlignItems(ui.Start).
 		Padding(9, kitui.Sp3).BorderWidth(0).Radius(kitui.Radius).Gap(kitui.Sp3).Disabled(disabled)
 	if selected {
@@ -364,20 +363,22 @@ func (a *ControllerOf[T, L]) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row
 
 			ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 				if a.ProjectName != nil {
-					if name := a.ProjectName(i.DatasetID); name != "" {
+					if name := a.ProjectName(row.Dataset); name != "" {
 						ui.Text(c, name).Font(kitui.FontUI).FontSize(kitui.FSCaption).TextColor(tok.Text3).SingleLine().Shrink(0)
 					}
 				}
 				if a.RenderMetadata != nil {
 					a.RenderMetadata(c, row)
-				} else if i.Category != "" {
-					kitui.CategoryChip(c, tok, i.Category, i.Category)
 				}
-				if i.SearchMatch != "" {
-					kitui.Badge(c, tok, i.SearchMatch, "accent")
+				if row.SearchMatch != "" {
+					kitui.Badge(c, tok, row.SearchMatch, "accent")
 				}
 				ui.Spacer(c)
-				ui.Text(c, i.Date).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
+				date := row.Date
+				if a.ItemDate != nil {
+					date = a.ItemDate(row)
+				}
+				ui.Text(c, date).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
 			})
 		})
 	}).OnClick(func() {
@@ -387,7 +388,7 @@ func (a *ControllerOf[T, L]) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row
 	return b
 }
 
-func (a *ControllerOf[T, L]) RenderTrigger(c *ui.Context) {
+func (a *Controller) RenderTrigger(c *ui.Context) {
 	tok := a.tokens(c)
 	b := ui.ButtonBase(c.Key("unified-search-trigger")).Role(ui.RoleButton).Cursor(ui.CursorPointer).
 		Label("搜索记忆与原始记录").Width(260).Height(28).Padding(0, kitui.Sp2).Gap(kitui.Sp2).
@@ -413,14 +414,14 @@ func (a *ControllerOf[T, L]) RenderTrigger(c *ui.Context) {
 	})
 }
 
-func (a *ControllerOf[T, L]) targetProject() (shell.ProjectRef, bool) {
+func (a *Controller) targetProject() (shell.ProjectRef, bool) {
 	if a.TargetProject == nil {
 		return shell.ProjectRef{}, false
 	}
 	return a.TargetProject()
 }
 
-func resultText(i ResultItem, query string) (string, string) {
+func resultText(i Item, query string) (string, string) {
 	title, preview := StripWrapperPrefixes(i.Title), StripWrapperPrefixes(i.Preview)
 	if i.SearchMatch == "关键词匹配" {
 		preview = HitExcerpt(preview, query)
@@ -431,7 +432,7 @@ func resultText(i ResultItem, query string) (string, string) {
 	}
 	if title == "" {
 		title = "原始记录"
-		if i.knowledge() {
+		if isKnowledge(i) {
 			title = "记忆"
 		}
 	}

@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -37,7 +38,7 @@ func (a *App) beginCommonDraft(item *Item) {
 		return
 	}
 	a.commonGeneration++
-	next := commonEditorState{Generation: a.commonGeneration, Open: true, Target: p, Category: e.Category, Draft: CommonDraft{Category: "preference"}}
+	next := commonEditorState{Generation: a.commonGeneration, Open: true, Target: projectRef(p), Category: e.Category, Draft: CommonDraft{Category: "preference"}}
 	if f := a.commonCategoryFilter(); f != "" {
 		next.Draft.Category = f
 	}
@@ -66,14 +67,14 @@ func (a *App) discardCommonDraft() {
 func (a *App) commonListHeader(c *ui.Context) {
 	s, e := a.state(), &a.commonEdit
 	listPaneHeader(c, "通用记忆列表头部", "记忆库", func() {
-		label, icon := "新增通用记忆", v4IconPlus
+		label, icon := "新增通用记忆", kitui.IconPlus
 		if commonHasDraft(*e) {
 			label, icon = "继续草稿", nil
 		}
 		p, ok := a.current()
-		v4SmallButton(c, label, icon, func() { a.beginCommonDraft(nil) }).
+		kitui.SmallButton(c, &tok.Tokens, label, icon, func() { a.beginCommonDraft(nil) }).
 			Disabled(a.Config.ProjectControl == nil || !ok || p.Dataset == "")
-		refreshAction(c, "刷新通用记忆", func() { resetCommonPagination(s); a.load(s) })
+		kitui.RefreshAction(c, &tok.Tokens, "刷新通用记忆", func() { resetCommonPagination(s); a.load(s) })
 	})
 }
 
@@ -85,7 +86,7 @@ func (a *App) commonFilterBar(c *ui.Context) {
 			selected = n
 		}
 	}
-	v4Segmented(c, "common-category-seg", "通用记忆分类", &selected, labels, func() {
+	kitui.Segmented(c, &tok.Tokens, "common-category-seg", "通用记忆分类", &selected, labels, func() {
 		e.Category, e.Open = "", false
 		if selected > 0 {
 			e.Category = labels[selected]
@@ -96,11 +97,11 @@ func (a *App) commonFilterBar(c *ui.Context) {
 	if len(a.Config.Common) > 1 {
 		options := settings.ProjectLabels(a.Config.Common)
 		sel := options[min(max(a.project, 0), len(options)-1)]
-		selectOpts := make([]v4SelectOption, len(options))
+		selectOpts := make([]kitui.SelectOption, len(options))
 		for i, opt := range options {
-			selectOpts[i] = v4SelectOption{Value: opt, Label: opt}
+			selectOpts[i] = kitui.SelectOption{Value: opt, Label: opt}
 		}
-		v4Select(c, "common-library-select", "通用记忆库", sel, selectOpts,
+		kitui.Select(c, &tok.Tokens, "common-library-select", "通用记忆库", sel, selectOpts,
 			e.Open || e.Busy, false,
 			func(next string) {
 				for n, label := range options {
@@ -124,12 +125,12 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Padding(sp1, 0, 0, 0).Children(func() {
 						ui.Text(c, fmt.Sprintf("本次召回 · %d 条", len(s.Knowledge.RecallFilter))).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Accent).SingleLine()
 						ui.Spacer(c)
-						v4SmallButton(c, "显示全部记忆", nil, func() {
+						kitui.SmallButton(c, &tok.Tokens, "显示全部记忆", nil, func() {
 							clearRecallFilter(s)
 							resetCommonPagination(s)
 							a.load(s)
 						})
-						v4SmallButton(c, "返回动态", nil, func() { a.navigate("总览", 0) })
+						kitui.SmallButton(c, &tok.Tokens, "返回动态", nil, func() { a.navigate("总览", 0) })
 					})
 				}
 				if s.Error != "" {
@@ -139,7 +140,7 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 					}
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 						ui.Text(c, msg).Font(fontUI).FontSize(fsCaption).TextColor(tok.Danger).Grow(1).MinWidth(0).MaxLines(2)
-						v4SmallButton(c, "重试读取", nil, func() { a.load(s) })
+						kitui.SmallButton(c, &tok.Tokens, "重试读取", nil, func() { a.load(s) })
 					})
 				}
 				if !e.Open && e.Message != "" {
@@ -151,11 +152,11 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 				homeText(c, projectListStatus(s), homeMeta)
 				ui.Spacer(c)
 				pageNum, prevDisabled := s.CommonPageIndex+1, (s.CommonPageIndex == 0 && !s.CommonHasPrev) || s.Loading
-				v4SmallButton(c, "上一页", nil, func() {
+				kitui.SmallButton(c, &tok.Tokens, "上一页", nil, func() {
 					a.stepCommonKnowledge(s, -1)
 				}).Disabled(prevDisabled)
 				ui.Text(c, fmt.Sprint(pageNum)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
-				v4SmallButton(c, "下一页", nil, func() {
+				kitui.SmallButton(c, &tok.Tokens, "下一页", nil, func() {
 					a.stepCommonKnowledge(s, 1)
 				}).Disabled(!s.More || s.Loading || s.CommonNextCursor == "")
 			})
@@ -229,7 +230,7 @@ func (a *App) commonListItem(c *ui.Context, s *pane, i Item, index int, selected
 		switch {
 		case i.ReadingState == "failed":
 			homeText(c, "标题读取失败", homeMeta)
-			v4SmallButton(c, "重试读取", nil, func() { a.selectItem(s, i) })
+			kitui.SmallButton(c, &tok.Tokens, "重试读取", nil, func() { a.selectItem(s, i) })
 		case preview == "":
 			ui.Column(c).FillWidth().MinHeight(38).Gap(8).Justify(ui.Center).Children(func() {
 				ui.Box(c).FillWidth().Height(11).Radius(radiusSmall).Background(tok.Fill2)
@@ -240,7 +241,7 @@ func (a *App) commonListItem(c *ui.Context, s *pane, i Item, index int, selected
 			if !i.BodyLoaded && strings.TrimSpace(i.Preview) == "" {
 				colText = tok.Text2
 			}
-			v4InlineMarkdown(c, preview, fsFootnote, 400, 1.55, colText).MaxLines(knowledgePreviewLines)
+			kitui.InlineMarkdown(c, &tok.Tokens, preview, fsFootnote, 400, 1.55, colText).MaxLines(knowledgePreviewLines)
 		}
 		ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
 			ui.Row(c).Grow(1).MinWidth(0).Clip().AlignItems(ui.Center).Gap(sp2).Children(func() {
@@ -255,7 +256,7 @@ func (a *App) commonListItem(c *ui.Context, s *pane, i Item, index int, selected
 
 func commonEmptyWithAction(c *ui.Context, key, message, hint string, action func()) {
 	ui.Column(c).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Center).Justify(ui.Center).Gap(sp3).Padding(sp6).Children(func() {
-		ui.Column(c).FillWidth().MaxHeight(200).AlignItems(ui.Center).Children(func() { v4EmptyState(c, key, message, hint) })
+		ui.Column(c).FillWidth().MaxHeight(200).AlignItems(ui.Center).Children(func() { kitui.EmptyState(c, &tok.Tokens, key, message, hint) })
 		if action != nil {
 			action()
 		}
@@ -271,8 +272,8 @@ func (a *App) commonReadActions(c *ui.Context, i Item) {
 	if commonHasDraft(*e) {
 		label = "继续草稿"
 	}
-	v4SmallButton(c, label, nil, func() { a.beginCommonDraft(&i) }).Disabled(e.Busy)
-	v4DangerOutlineButton(c, "删除", true, func() { d := *i.Document; e.Delete = &d; e.Message = "" }).Disabled(e.Busy)
+	kitui.SmallButton(c, &tok.Tokens, label, nil, func() { a.beginCommonDraft(&i) }).Disabled(e.Busy)
+	kitui.DangerOutlineButton(c, &tok.Tokens, "删除", true, func() { d := *i.Document; e.Delete = &d; e.Message = "" }).Disabled(e.Busy)
 }
 
 func commonReadingParts(i Item) (CommonDraft, bool) {
@@ -290,25 +291,25 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 		if s.Selected == nil {
 			switch {
 			case len(a.Config.Common) == 0:
-				commonEmptyWithAction(c, "common-unconnected", "尚未连接记忆库", "", func() { v4OutlineButton(c, "前往设置", nil, func() { a.navigate("设置", 0) }) })
+				commonEmptyWithAction(c, "common-unconnected", "尚未连接记忆库", "", func() { kitui.OutlineButton(c, &tok.Tokens, "前往设置", nil, func() { a.navigate("设置", 0) }) })
 			case !s.Loaded:
 				if s.Error != "" {
-					v4EmptyState(c, "common-loading", "读取失败", "")
+					kitui.EmptyState(c, &tok.Tokens, "common-loading", "读取失败", "")
 				} else {
 					ui.Column(c).Grow(1).MinHeight(0).FillWidth()
 				}
 			case len(s.Items) > 0:
-				v4EmptyState(c, "common-select", "选择一条记忆", "")
+				kitui.EmptyState(c, &tok.Tokens, "common-select", "选择一条记忆", "")
 			case s.Error != "":
-				v4EmptyState(c, "common-refresh", "未能刷新，显示上次结果", "")
+				kitui.EmptyState(c, &tok.Tokens, "common-refresh", "未能刷新，显示上次结果", "")
 			case e.Category != "" || s.Offset > 0:
 				commonEmptyWithAction(c, "common-filter-empty", "当前分类没有记忆", "", func() {
-					v4OutlineButton(c, "显示全部", nil, func() { e.Category = ""; s.Offset = 0; a.load(s) })
+					kitui.OutlineButton(c, &tok.Tokens, "显示全部", nil, func() { e.Category = ""; s.Offset = 0; a.load(s) })
 				})
 			default:
 				commonEmptyWithAction(c, "common-empty", "还没有通用记忆", "个人偏好和跨项目经验放在这里。", func() {
 					if a.Config.ProjectControl != nil {
-						v4PrimaryButton(c, "添加记忆", func() { a.beginCommonDraft(nil) })
+						kitui.PrimaryButton(c, &tok.Tokens, "添加记忆", func() { a.beginCommonDraft(nil) })
 					}
 				})
 			}
@@ -349,7 +350,7 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 				homeText(c, "内容未刷新 · "+s.Error, homeMeta)
 			}
 			if !i.BodyLoaded && s.Reading {
-				v4SkeletonGroup(c, 3, 2, false, false)
+				kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false)
 			} else if canonical {
 				a.commonMarkdown(c, "common-body-"+i.Key(), parts.Body)
 				if parts.Applicability != "" {
@@ -409,7 +410,7 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 					catIdx = 1
 				}
 				catDisabled := locked || e.Existing != nil
-				seg := v4Segmented(c, "common-edit-category", "记忆分类", &catIdx, []string{"个人偏好", "通用经验"}, func() {
+				seg := kitui.Segmented(c, &tok.Tokens, "common-edit-category", "记忆分类", &catIdx, []string{"个人偏好", "通用经验"}, func() {
 					if !catDisabled {
 						if catIdx == 0 {
 							e.Draft.Category = "preference"
@@ -439,7 +440,7 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 					if a.commonPage.Options {
 						label = "收起补充信息"
 					}
-					v4SmallButton(c, label, nil, func() { a.commonPage.Options = !a.commonPage.Options })
+					kitui.SmallButton(c, &tok.Tokens, label, nil, func() { a.commonPage.Options = !a.commonPage.Options })
 					if a.commonPage.Options {
 						ui.Field(c, "适用条件", func() {
 							ui.TextArea(c.Key("common-draft-applicability-"+gen), &e.Draft.Applicability).Label("通用记忆适用条件").Placeholder("例如：适用于 TypeScript 项目").FillWidth().Height(72).FontSize(fsFootnote).Disabled(locked)
@@ -463,8 +464,8 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 				status = "正在保存…"
 			}
 			homeText(c, status, homeMeta).Grow(1).MinWidth(0).MaxLines(2)
-			v4SmallButton(c, "放弃草稿", nil, func() { a.commonPage.Discard = true }).Disabled(e.Busy)
-			v4OutlineButton(c, "返回阅读", nil, func() { e.Open = false }).Disabled(e.Busy)
+			kitui.SmallButton(c, &tok.Tokens, "放弃草稿", nil, func() { a.commonPage.Discard = true }).Disabled(e.Busy)
+			kitui.OutlineButton(c, &tok.Tokens, "返回阅读", nil, func() { e.Open = false }).Disabled(e.Busy)
 			_, err := e.Draft.FormatDocument()
 			ui.PrimaryButton(c, "保存").OnClick(a.saveCommonKnowledge).Disabled(e.Busy || err != nil)
 		})

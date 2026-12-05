@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -266,4 +268,53 @@ func (c *Client) CancelUserProfileImport(ctx context.Context, source, operationI
 
 func (c *Client) DeleteUserProfile(ctx context.Context, source string) (ProfileDeleteResponse, error) {
 	return requestValue[ProfileDeleteResponse](ctx, c, http.MethodDelete, profilePath(source), nil, nil)
+}
+
+type DiscoveredWorkspace struct {
+	Path       string `json:"path"`
+	Name       string `json:"name"`
+	AgentID    string `json:"agent_id,omitempty"`
+	AgentKind  string `json:"agent_kind,omitempty"`
+	LastSource string `json:"last_source,omitempty"`
+	LastSeenAt string `json:"last_seen_at,omitempty"`
+	SeenCount  int    `json:"seen_count"`
+}
+
+func (c *Client) DiscoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
+	return Do[[]DiscoveredWorkspace](ctx, c, http.MethodGet, "/api/discovered-workspaces", nil)
+}
+
+func (c *Client) ExtractRawSessionQA(ctx context.Context, projectID, sessionID, agentID, userID, archiveID string) error {
+	path := projectPath(projectID) + "/raw-records/sessions/" + segment(sessionID) + "/extract-qa"
+	return c.RequestWithHeaders(ctx, http.MethodPost, path, nil, map[string]string{
+		"agent_id": agentID, "user_id": userID, "archive_id": archiveID,
+	}, nil, 0)
+}
+
+func (c *Client) RawSessionCleanup(ctx context.Context, method, projectID, sessionID, datasetID, agentID, userID string) (string, error) {
+	q := queryStrings("dataset_id", datasetID, "agent_id", agentID, "user_id", userID)
+	path := projectPath(projectID) + "/raw-records/sessions/" + segment(sessionID)
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	res, err := Do[struct {
+		Deleted bool   `json:"archive_deleted"`
+		Cleanup string `json:"cache_cleanup"`
+	}](ctx, c, method, path, nil)
+	if err != nil {
+		return "", err
+	}
+	if !res.Deleted {
+		return "", fmt.Errorf("会话清除回执未确认")
+	}
+	return res.Cleanup, nil
+}
+
+func (c *Client) FullSessionMessage(ctx context.Context, datasetID, sessionID, userID, agentID, kind, archiveID string) (json.RawMessage, error) {
+	q := queryStrings("dataset_id", datasetID, "session_id", sessionID, "user_id", userID,
+		"agent_id", agentID, "kind", kind, "archive_id", archiveID)
+	res, err := DoWithLimit[struct {
+		Content json.RawMessage `json:"content"`
+	}](ctx, c, http.MethodGet, "/api/raw-records/session-message?"+q.Encode(), nil, 32*1024*1024)
+	return res.Content, err
 }

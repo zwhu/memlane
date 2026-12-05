@@ -2,9 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -16,10 +19,11 @@ import (
 type (
 	ControlResponseError = settings.ControlResponseError
 	ControlCapabilities  = settings.ControlCapabilities
+	DiscoveredWorkspace  = api.DiscoveredWorkspace
 )
 
 const (
-	readingContract       = settings.ReadingContract
+	readingContract       = api.ReadingContract
 	maxActiveListItems    = reading.MaxActiveListItems
 	controlPageLimitBytes = 512 * 1024
 )
@@ -59,6 +63,237 @@ func intParam(n, capMax int) string {
 	return strconv.Itoa(n)
 }
 
+func (c ProjectControlClient) request(ctx context.Context, method, path string, input, output any) error {
+	return settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, nil, input, output, 2*1024*1024)
+}
+
+func doControlJSON[T any](c ProjectControlClient, ctx context.Context, method, path string, input any, maxBytes int64) (T, error) {
+	var out T
+	return out, settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, nil, input, &out, maxBytes)
+}
+
+func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, error) {
+	return doControlJSON[AccessDirectory](c, ctx, http.MethodGet, "/api/projects", nil, 0)
+}
+
+func (c ProjectControlClient) create(ctx context.Context, revision int64, name, workspace, dataset string, agentAccess map[string]string) (AccessProject, error) {
+	input := map[string]any{"expected_revision": revision, "name": name}
+	if workspace != "" {
+		input["workspace"] = workspace
+	}
+	if dataset != "" {
+		input["dataset_id"] = dataset
+	}
+	if agentAccess != nil {
+		input["agent_access"] = agentAccess
+	}
+	return doControlJSON[AccessProject](c, ctx, http.MethodPost, "/api/projects", input, 0)
+}
+
+func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
+	return doControlJSON[[]DiscoveredWorkspace](c, ctx, http.MethodGet, "/api/discovered-workspaces", nil, 0)
+}
+
+func (c ProjectControlClient) rename(ctx context.Context, revision int64, project, name string) (AccessProject, error) {
+	return doControlJSON[AccessProject](c, ctx, http.MethodPut, "/api/projects/"+url.PathEscape(project)+"/name", map[string]any{"expected_revision": revision, "name": name}, 0)
+}
+
+func (c ProjectControlClient) pipelineRuns(ctx context.Context, datasetID string, limit, offset int) ([]activityRow, error) {
+	path := queryPath("/api/activity/pipeline-runs", "dataset_id", strings.TrimSpace(datasetID), "limit", intParam(limit, 0), "offset", intParam(offset, 0))
+	return doControlJSON[[]activityRow](c, ctx, http.MethodGet, path, nil, 8*1024*1024)
+}
+
+func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, sort, category, agent, event string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
+	return reading.FetchKnowledgePage(ctx, api.KnowledgePageOptions{
+		ProjectID: project, Sort: sort, Category: category, RecallAgentID: agent, RecallEventID: event,
+		Limit: limit, Cursor: opts.Cursor, Direction: opts.Direction, AnchorDocID: opts.AnchorDocID,
+	}, func(ctx context.Context, o api.KnowledgePageOptions) (api.KnowledgePage, error) {
+		client, err := newAppAPIClient(c)
+		if err != nil {
+			return api.KnowledgePage{}, err
+		}
+		return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).List(ctx, o)
+	})
+}
+
+func (c ProjectControlClient) commonPage(ctx context.Context, _, category string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		return api.KnowledgePage{}, err
+	}
+	return (reading.CommonController{Client: client}).List(ctx, api.KnowledgePageOptions{
+		CommonCategory: category, Limit: limit, Cursor: opts.Cursor, Direction: opts.Direction,
+		AnchorDocID: opts.AnchorDocID, RecallAgentID: opts.RecallAgentID, RecallEventID: opts.RecallEventID,
+	})
+}
+
+func (c ProjectControlClient) readingBody(ctx context.Context, dataset, id string) (api.DocumentBody, error) {
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		return api.DocumentBody{}, err
+	}
+	return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).Body(ctx, dataset, id)
+}
+
+func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor string) (api.RawRecordsPage, error) {
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		return api.RawRecordsPage{}, err
+	}
+	return (reading.RawRecordsController{Client: client}).Page(ctx, "", api.RawRecordsOptions{ProjectID: project, Kind: kind, Cursor: cursor})
+}
+
+func (c ProjectControlClient) rawChildren(ctx context.Context, project, _, session, user, agent, cursor string) (api.RawRecordsPage, error) {
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		return api.RawRecordsPage{}, err
+	}
+	return (reading.RawRecordsController{Client: client}).Page(ctx, session, api.RawRecordsOptions{ProjectID: project, UserID: user, AgentID: agent, Cursor: cursor})
+}
+
+func (c ProjectControlClient) readingSourceSession(ctx context.Context, dataset, session, user string) (Session, error) {
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		return Session{}, err
+	}
+	row, err := (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).SourceSession(ctx, dataset, session, user)
+	return rawSessionFromAPI(row).Session, err
+}
+
+func (c ProjectControlClient) rawSessionHistory(ctx context.Context, item Item, qa, trace int, snapshots ...string) (SessionHistoryPage, error) {
+	if item.Session == nil || item.Dataset == "" || item.ID == "" || qa < 0 || trace < 0 {
+		return SessionHistoryPage{}, fmt.Errorf("来源会话身份无效")
+	}
+	agent, snap := "", ""
+	if item.Session.ArchiveBacked {
+		agent = item.Session.Agent
+	}
+	if len(snapshots) != 0 {
+		snap = snapshots[0]
+	}
+	path := queryPath("/api/raw-records/session-history",
+		"dataset_id", item.Dataset, "session_id", item.ID,
+		"qa_offset", strconv.Itoa(qa), "trace_offset", strconv.Itoa(trace), "limit", "20",
+		"user_id", item.Session.User, "agent_id", agent, "history_cursor", snap)
+	page, err := doControlJSON[SessionHistoryPage](c, ctx, http.MethodGet, path, nil, 8*1024*1024)
+	if err != nil {
+		return page, err
+	}
+	if err := validateSessionHistoryPage(page, item.Dataset, item.ID, item.Session.User, qa, trace); err != nil {
+		return SessionHistoryPage{}, err
+	}
+	return page, nil
+}
+
+func (c ProjectControlClient) extractRawSessionQA(ctx context.Context, projectID string, item Item, archiveID string) error {
+	path := "/api/projects/" + url.PathEscape(projectID) + "/raw-records/sessions/" + url.PathEscape(item.ID) + "/extract-qa"
+	return c.request(ctx, http.MethodPost, path, map[string]string{
+		"agent_id": item.Session.Agent, "user_id": item.Session.User, "archive_id": archiveID,
+	}, nil)
+}
+
+func (c ProjectControlClient) deleteRawSession(ctx context.Context, projectID string, item Item) (string, error) {
+	return c.rawSessionCleanup(ctx, http.MethodDelete, projectID, item)
+}
+
+func (c ProjectControlClient) rawSessionCleanupStatus(ctx context.Context, projectID string, item Item) (string, error) {
+	return c.rawSessionCleanup(ctx, http.MethodGet, projectID, item)
+}
+
+func (c ProjectControlClient) rawSessionCleanup(ctx context.Context, method, projectID string, item Item) (string, error) {
+	path := queryPath("/api/projects/"+url.PathEscape(projectID)+"/raw-records/sessions/"+url.PathEscape(item.ID),
+		"dataset_id", item.Dataset, "agent_id", item.Session.Agent, "user_id", item.Session.User)
+	res, err := doControlJSON[struct {
+		Deleted bool   `json:"archive_deleted"`
+		Cleanup string `json:"cache_cleanup"`
+	}](c, ctx, method, path, nil, 0)
+	if err != nil {
+		return "", err
+	}
+	if !res.Deleted {
+		return "", fmt.Errorf("会话清除回执未确认")
+	}
+	return res.Cleanup, nil
+}
+
+func (c ProjectControlClient) fullSessionMessage(ctx context.Context, item Item, id, kind string) (json.RawMessage, error) {
+	path := queryPath("/api/raw-records/session-message",
+		"dataset_id", item.Dataset, "session_id", item.ID, "user_id", item.Session.User,
+		"agent_id", item.Session.Agent, "kind", kind, "archive_id", id)
+	res, err := doControlJSON[struct {
+		Content json.RawMessage `json:"content"`
+	}](c, ctx, http.MethodGet, path, nil, 32*1024*1024)
+	return res.Content, err
+}
+
+type rawSessionEntry struct {
+	Session
+	Label     string `json:"label"`
+	MsgCount  int    `json:"msg_count"`
+	ToolCalls int    `json:"tool_calls"`
+}
+
+func rawSessionFromAPI(row api.RawItem) rawSessionEntry {
+	label := row.Label
+	if label == "" && row.Title != row.SessionID {
+		label = row.Title
+	}
+	return rawSessionEntry{
+		Session: Session{
+			ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID, AgentKind: row.AgentKind,
+			ArchiveBacked: row.ArchiveBacked, AuxiliaryKind: row.AuxiliaryKind, HostNamed: row.HostNamed,
+			Started: row.StartedAt, Updated: row.LastActivityAt, IsSubagent: row.IsSubagent || row.ParentSessionID != "",
+			ParentSessionID: row.ParentSessionID, SubagentRole: row.SubagentRole, NestingDepth: row.NestingDepth,
+		},
+		Label: label, MsgCount: row.MsgCount, ToolCalls: row.ToolCalls,
+	}
+}
+
+func rawSessionEntryToItem(dataset string, entry rawSessionEntry, cacheReady bool) Item {
+	sess := entry.Session
+	if sess.Dataset == "" {
+		sess.Dataset = dataset
+	}
+	title, summary, readingState := entry.ID, "", ""
+	if cacheReady {
+		readingState = "ready"
+		summary = sessionCoverage(SessionDetail{Count: entry.MsgCount, ToolCount: entry.ToolCalls})
+	}
+	if (cacheReady || entry.HostNamed) && strings.TrimSpace(entry.Label) != "" {
+		title = sessionLabelTitle(entry.Label, entry.HostNamed)
+	}
+	return Item{
+		ID: entry.ID, Dataset: sess.Dataset, Kind: "会话", Title: title,
+		SessionSummary: summary, Date: entry.Updated, Session: &sess, ReadingState: readingState,
+	}
+}
+
+func rawSessionEntriesToItems(dataset string, entries []rawSessionEntry, cacheReady bool) []Item {
+	out := make([]Item, 0, len(entries))
+	for _, entry := range entries {
+		if entry.ID != "" {
+			out = append(out, rawSessionEntryToItem(dataset, entry, cacheReady))
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, _ := officialTime(out[i].Date)
+		b, _ := officialTime(out[j].Date)
+		if a.Equal(b) {
+			return out[i].Key() < out[j].Key()
+		}
+		return a.After(b)
+	})
+	return out
+}
+
+func shouldFallbackFromRawControlError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var ce *ControlResponseError
+	return !(errors.As(err, &ce) && (ce.Status == 401 || ce.Status == 403 || ce.Status >= 500))
+}
+
 func mergeKnowledgeMeta(existing map[string]any, lowerKind, commonCat, category, lessonType, stateKey, sessionID string) map[string]any {
 	meta := existing
 	if meta == nil {
@@ -96,59 +331,6 @@ func mergeKnowledgeMeta(existing map[string]any, lowerKind, commonCat, category,
 		set("state_key", stateKey)
 	}
 	return meta
-}
-
-func (c ProjectControlClient) request(ctx context.Context, method, path string, input, output any) error {
-	return c.requestWithHeaders(ctx, method, path, nil, input, output, 2*1024*1024)
-}
-func (c ProjectControlClient) requestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
-	return settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, headers, input, output, maxBytes)
-}
-
-func doControlJSON[T any](c ProjectControlClient, ctx context.Context, method, path string, input any, maxBytes int64) (T, error) {
-	var out T
-	if maxBytes <= 0 {
-		maxBytes = 2 * 1024 * 1024
-	}
-	return out, c.requestWithHeaders(ctx, method, path, nil, input, &out, maxBytes)
-}
-
-type DiscoveredWorkspace struct {
-	Path       string `json:"path"`
-	Name       string `json:"name"`
-	AgentID    string `json:"agent_id,omitempty"`
-	AgentKind  string `json:"agent_kind,omitempty"`
-	LastSource string `json:"last_source,omitempty"`
-	LastSeenAt string `json:"last_seen_at,omitempty"`
-	SeenCount  int    `json:"seen_count"`
-}
-
-func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, error) {
-	return doControlJSON[AccessDirectory](c, ctx, "GET", "/api/projects", nil, 0)
-}
-func (c ProjectControlClient) create(ctx context.Context, revision int64, name, workspace, dataset string, agentAccess map[string]string) (AccessProject, error) {
-	input := map[string]any{"expected_revision": revision, "name": name}
-	if workspace != "" {
-		input["workspace"] = workspace
-	}
-	if dataset != "" {
-		input["dataset_id"] = dataset
-	}
-	if agentAccess != nil {
-		input["agent_access"] = agentAccess
-	}
-	return doControlJSON[AccessProject](c, ctx, "POST", "/api/projects", input, 0)
-}
-func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
-	return doControlJSON[[]DiscoveredWorkspace](c, ctx, "GET", "/api/discovered-workspaces", nil, 0)
-}
-func (c ProjectControlClient) rename(ctx context.Context, revision int64, project, name string) (AccessProject, error) {
-	return doControlJSON[AccessProject](c, ctx, "PUT", "/api/projects/"+url.PathEscape(project)+"/name", map[string]any{"expected_revision": revision, "name": name}, 0)
-}
-
-func (c ProjectControlClient) pipelineRuns(ctx context.Context, datasetID string, limit, offset int) ([]activityRow, error) {
-	path := queryPath("/api/activity/pipeline-runs", "dataset_id", strings.TrimSpace(datasetID), "limit", intParam(limit, 0), "offset", intParam(offset, 0))
-	return doControlJSON[[]activityRow](c, ctx, "GET", path, nil, 8*1024*1024)
 }
 
 func catalogItemDocID(row api.CatalogItem) string {
@@ -222,7 +404,7 @@ func (c ProjectControlClient) overviewBootstrap(ctx context.Context, days, recen
 	path := queryPath("/api/overview/bootstrap",
 		"days", intParam(days, 0), "recent_limit", intParam(recentLimit, 50),
 		"activity_limit", intParam(activityLimit, 50), "recall_limit", intParam(recallLimit, 50))
-	return doControlJSON[overviewBootstrapResponse](c, ctx, "GET", path, nil, controlPageLimitBytes)
+	return doControlJSON[overviewBootstrapResponse](c, ctx, http.MethodGet, path, nil, controlPageLimitBytes)
 }
 
 func buildOverviewFromBootstrap(projects []Project, resp overviewBootstrapResponse, wantActivity int) (overviewSnapshot, map[string]int, []overviewEvent, bool) {

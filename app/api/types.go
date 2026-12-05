@@ -339,26 +339,26 @@ type KnowledgePageOptions struct {
 }
 
 type KnowledgeChange struct {
-	DocID string `json:"doc_id"`
-	ChangedAt string `json:"changed_at"`
+	DocID       string `json:"doc_id"`
+	ChangedAt   string `json:"changed_at"`
 	ContentHash string `json:"content_hash"`
 }
 
 type KnowledgePage struct {
-	LatestChange KnowledgeChange `json:"latest_change"`
-	ProjectID      string         `json:"project_id"`
-	DatasetID      string         `json:"dataset_id"`
-	Sort           string         `json:"sort"`
-	Day            string         `json:"day"`
-	Items          []CatalogItem  `json:"items"`
-	NextCursor     string         `json:"next_cursor"`
-	PrevCursor     string         `json:"prev_cursor"`
-	HasMore        bool           `json:"has_more"`
-	HasPrev        bool           `json:"has_prev"`
-	TotalFiltered  int            `json:"total_filtered"`
-	TotalCount     int            `json:"total_count"`
-	CategoryCounts map[string]int `json:"category_counts"`
-	CatalogVersion string         `json:"catalog_version"`
+	LatestChange   KnowledgeChange `json:"latest_change"`
+	ProjectID      string          `json:"project_id"`
+	DatasetID      string          `json:"dataset_id"`
+	Sort           string          `json:"sort"`
+	Day            string          `json:"day"`
+	Items          []CatalogItem   `json:"items"`
+	NextCursor     string          `json:"next_cursor"`
+	PrevCursor     string          `json:"prev_cursor"`
+	HasMore        bool            `json:"has_more"`
+	HasPrev        bool            `json:"has_prev"`
+	TotalFiltered  int             `json:"total_filtered"`
+	TotalCount     int             `json:"total_count"`
+	CategoryCounts map[string]int  `json:"category_counts"`
+	CatalogVersion string          `json:"catalog_version"`
 }
 
 type DocumentDetail struct {

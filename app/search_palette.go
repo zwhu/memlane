@@ -1,13 +1,14 @@
 package app
 
 import (
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 	appsearch "github.com/zwhu/memlane/app/search"
 )
 
-var v4IconUpload = v4IconSVG(`<path d="M10 13V4.5M6.5 8L10 4.5 13.5 8M4 15.5h12"/>`)
+var v4IconUpload = kitui.IconSVG(`<path d="M10 13V4.5M6.5 8L10 4.5 13.5 8M4 15.5h12"/>`)
 
 func (a *App) searchProjectName(dataset string) string {
 	for _, p := range overviewProjects(a.Config) {

@@ -20,7 +20,7 @@ import (
 // and reading-page search filters.
 type searchController struct {
 	searchUI            unifiedSearchState
-	searchPage          appsearch.ControllerOf[Item, searchLaneResult]
+	searchPage          appsearch.Controller
 	searchOrigin        *readingLocation
 	searchPane          *pane
 	searchAnchor        *Item
@@ -167,7 +167,7 @@ type overviewController struct {
 	overviewFirstUse         overviewFirstUseState
 	overviewFirstScreenReady bool
 	startupDeferred          deferredStartupState
-	overview                 appoverview.ControllerOf[Item]
+	overview                 appoverview.Controller
 	focusRefreshAt           time.Time
 	focusRefreshNow          func() time.Time
 	windowActivation         uint64

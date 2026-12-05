@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"fmt"
+	kitui "github.com/zwhu/memlane/kit/ui"
 	"image/png"
 	"net/http"
 	"os"
@@ -131,7 +132,7 @@ func TestV4BadgeAndTrayAlertVerticalAlignment(t *testing.T) {
 	var badgeBox, kbdBox ui.Rect
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Row(c).Padding(10).Gap(12).AlignItems(ui.Center).Children(func() {
-			b := v4Badge(c, "提炼异常", "danger")
+			b := kitui.Badge(c, &tok.Tokens, "提炼异常", "danger")
 			k := ui.Row(c).Children(func() { v4KbdHint(c, "↵", "打开") })
 			badgeBox = b.Bounds()
 			kbdBox = k.Bounds()

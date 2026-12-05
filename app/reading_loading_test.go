@@ -24,7 +24,7 @@ func TestPolicyRevisionWithdrawsCommonBodyWithoutClaimingDenial(t *testing.T) {
 	a := New(Config{ServiceURL: "http://127.0.0.1:60000"}, nil)
 	a.syncReadingIdentity()
 	a.commonEdit = commonEditorState{Open: true,
-		Existing: &Document{ID: "saved", Dataset: "common"}, Target: Project{Dataset: "common"},
+		Existing: &Document{ID: "saved", Dataset: "common"}, Target: projectRef(Project{Dataset: "common"}),
 		Draft:   CommonDraft{Title: "Saved title", Body: "Previous body"},
 		Receipt: CommonWriteReceipt{DataID: "saved", PipelineRunID: "original-operation"}}
 	a.SetReadingPolicyRevision("unrelated-project-revision")
@@ -603,7 +603,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 			DetailLists: map[string]*ui.ListState{hyphenated + "/one": {}, "ds-2/two": {}},
 			Knowledge: knowledgeFeedState{
 				Measurements: map[string]knowledgeCardMeasurement{hyphenated + "/one": {}, "ds-2/two": {}},
-				Appending: true, Prepending: true, NextCursor: "next", PrevCursor: "prev", HasPrev: true,
+				Appending:    true, Prepending: true, NextCursor: "next", PrevCursor: "prev", HasPrev: true,
 			},
 			Loading: true, Locating: true, Reading: true, RawAppending: true, RawNextCursor: "raw",
 			CommonNextCursor: "next", CommonPrevCursor: "prev", CommonHasPrev: true,
