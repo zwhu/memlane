@@ -15,14 +15,12 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 type runtimeAssets struct {
 	id    string
 	files map[string][]byte
-	names []string
+	dirs  map[string]bool
 }
 
 // PrepareRuntimeResources stages bundled code and manifests.
@@ -40,13 +38,13 @@ func prepareRuntimeResources(ctx context.Context, root string, assets fs.FS, loc
 
 func (bundle runtimeAssets) prepare(ctx context.Context, root string, locked bool) (string, error) {
 	destination := filepath.Join(root, "runtime-"+bundle.id[:16])
-	stage := func() error { return bundle.materialize(ctx, destination) }
+	stage := func() error { return bundle.check(ctx, destination, true) }
 	var err error
 	switch info, statErr := os.Lstat(root); {
 	case locked:
 		err = stage()
 	case !filepath.IsAbs(root), statErr != nil, !info.IsDir(), info.Mode().Perm()&0077 != 0, !bundle.verify(ctx, destination):
-		err = (aiinstaller.Installer{Root: root}).WithLock(stage)
+		err = (installerLock{Root: root}).WithLock(stage)
 	}
 	if err != nil {
 		return "", err
@@ -54,18 +52,13 @@ func (bundle runtimeAssets) prepare(ctx context.Context, root string, locked boo
 	return destination, nil
 }
 
-func bundledRuntimeSHA256(assets fs.FS) (string, error) {
-	bundle, err := readRuntimeAssets(context.Background(), assets)
-	return bundle.id, err
-}
-
 // BundledRuntimeHash returns the short generation hash without materializing assets.
 func BundledRuntimeHash(assets fs.FS) (string, error) {
-	id, err := bundledRuntimeSHA256(assets)
+	bundle, err := readRuntimeAssets(context.Background(), assets)
 	if err != nil {
 		return "", err
 	}
-	return id[:16], nil
+	return bundle.id[:16], nil
 }
 
 func readRuntimeAssets(ctx context.Context, assets fs.FS) (runtimeAssets, error) {
@@ -76,17 +69,19 @@ func readRuntimeAssets(ctx context.Context, assets fs.FS) (runtimeAssets, error)
 		return runtimeAssets{}, errors.New("runtime assets missing")
 	}
 	data := map[string][]byte{}
+	dirs := map[string]bool{".": true}
+
 	err := fs.WalkDir(assets, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() {
-			return nil
-		}
 		if strings.HasSuffix(name, ".py") {
 			return errors.New("unexpected python runtime asset")
 		}
-		if !fs.ValidPath(name) || entry.Type()&fs.ModeSymlink != 0 {
+		if entry.IsDir() {
+			return nil
+		}
+		if !fs.ValidPath(name) || !entry.Type().IsRegular() {
 			return errors.New("invalid runtime asset")
 		}
 		b, err := fs.ReadFile(assets, name)
@@ -94,6 +89,9 @@ func readRuntimeAssets(ctx context.Context, assets fs.FS) (runtimeAssets, error)
 			return err
 		}
 		data[name] = b
+		for parent := path.Dir(name); !dirs[parent]; parent = path.Dir(parent) {
+			dirs[parent] = true
+		}
 		return ctx.Err()
 	})
 	switch {
@@ -102,35 +100,58 @@ func readRuntimeAssets(ctx context.Context, assets fs.FS) (runtimeAssets, error)
 	case len(data) == 0:
 		return runtimeAssets{}, errors.New("runtime assets missing")
 	}
-	names := slices.Sorted(maps.Keys(data))
 	hash := sha256.New()
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(data)) {
 		hash.Write([]byte(name + "\x00"))
 		digest := sha256.Sum256(data[name])
 		hash.Write(digest[:])
 	}
-	return runtimeAssets{id: hex.EncodeToString(hash.Sum(nil)), files: data, names: names}, nil
+	return runtimeAssets{id: hex.EncodeToString(hash.Sum(nil)), files: data, dirs: dirs}, nil
 }
 
 const runtimeResourceMarker = ".memlane-runtime.json"
 
-var runtimeWritableDirs = [...]string{".cache", "build", "build/disk-cleanup"}
-
-func (bundle runtimeAssets) materialize(ctx context.Context, destination string) error {
-	if err := aiinstaller.ClaimComponentRoot(destination, runtimeResourceMarker, bundle.marker()); err != nil {
-		return err
-	}
-	if err := checkRuntimeResourceTree(destination, bundle.files); err != nil {
-		return err
-	}
-	if err := bundle.checkFiles(ctx, destination, true); err != nil {
-		return err
-	}
-	return checkResourceWorkspace(destination, true)
+func (bundle runtimeAssets) verify(ctx context.Context, destination string) bool {
+	info, err := os.Lstat(destination)
+	return err == nil && info.IsDir() && isPrivate(info) &&
+		filepath.Base(destination) == "runtime-"+bundle.id[:16] && bundle.check(ctx, destination, false) == nil
 }
 
-func (bundle runtimeAssets) checkFiles(ctx context.Context, destination string, stage bool) error {
-	for _, name := range bundle.names {
+func (bundle runtimeAssets) check(ctx context.Context, destination string, stage bool) error {
+	identity, _ := json.Marshal(map[string]string{"sha256": bundle.id})
+	if stage {
+		if err := claimComponentRoot(destination, runtimeResourceMarker, identity); err != nil {
+			return err
+		}
+	} else if marker, err := privateRead(filepath.Join(destination, runtimeResourceMarker)); err != nil || !bytes.Equal(marker, identity) {
+		return errors.New("runtime resource identity differs")
+	}
+	// Inspect the bundle's directories directly. An unknown directory never becomes
+	// part of the executable generation, and old private workspace dirs are ignored.
+	for dir := range bundle.dirs {
+		target := filepath.Join(destination, filepath.FromSlash(dir))
+		if err := validateManagedResourcePath(target); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(target)
+		if stage && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			name := path.Join(dir, entry.Name())
+			_, expected := bundle.files[name]
+			switch {
+			case entry.IsDir() && (bundle.dirs[name] || name == ".cache" || name == "build"):
+			case entry.Type().IsRegular() && (name == runtimeResourceMarker || expected):
+			default:
+				return errors.New("unexpected runtime resource retained: " + name)
+			}
+		}
+	}
+	for name, expected := range bundle.files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -140,83 +161,17 @@ func (bundle runtimeAssets) checkFiles(ctx context.Context, destination string, 
 				return err
 			}
 		}
-		b, err := aiinstaller.PrivateReadBounded(target, 8<<20)
+		actual, err := privateReadBounded(target, 8<<20)
 		if stage && errors.Is(err, os.ErrNotExist) {
-			err = aiinstaller.AtomicPrivateFile(target, bundle.files[name])
-		} else if err == nil && !bytes.Equal(b, bundle.files[name]) {
-			err = errors.New("runtime resource modified: " + path.Base(name))
+			err = atomicPrivateFile(target, expected)
+		} else if err == nil && !bytes.Equal(actual, expected) {
+			err = errors.New("runtime resource modified: " + name)
 		}
 		if err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func checkResourceWorkspace(destination string, stage bool) error {
-	for _, name := range runtimeWritableDirs {
-		dir := filepath.Join(destination, name)
-		if stage {
-			if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-				return err
-			}
-		}
-		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-			return errors.New("runtime workspace must be an unlinked directory: " + name)
-		}
-	}
-	return nil
-}
-
-func verifyPreparedRuntimeResources(destination string, assets fs.FS) bool {
-	ctx := context.Background()
-	bundle, err := readRuntimeAssets(ctx, assets)
-	return err == nil && bundle.verify(ctx, destination)
-}
-
-func (bundle runtimeAssets) marker() []byte {
-	identity, _ := json.Marshal(map[string]string{"sha256": bundle.id})
-	return identity
-}
-
-func (bundle runtimeAssets) verify(ctx context.Context, destination string) bool {
-	if filepath.Base(destination) != "runtime-"+bundle.id[:16] ||
-		checkRuntimeResourceTree(destination, bundle.files) != nil || checkResourceWorkspace(destination, false) != nil {
-		return false
-	}
-	marker, err := aiinstaller.PrivateRead(filepath.Join(destination, runtimeResourceMarker))
-	return err == nil && bytes.Equal(marker, bundle.marker()) && bundle.checkFiles(ctx, destination, false) == nil
-}
-
-func checkRuntimeResourceTree(destination string, data map[string][]byte) error {
-	// Unexpected files invalidate the resource generation even when every expected file
-	// still matches. Reject them before executing anything from this directory.
-	return filepath.WalkDir(destination, func(target string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.Type()&fs.ModeSymlink != 0 {
-			return errors.New("linked runtime resource retained")
-		}
-		relative, err := filepath.Rel(destination, target)
-		if err != nil {
-			return err
-		}
-		name := filepath.ToSlash(relative)
-		// The reused dev resource guard writes only its lock and small receipts
-		// here. These directories are for runtime state.
-		_, expected := data[name]
-		switch {
-		case entry.IsDir() && (name == ".cache" || name == "build"):
-			return filepath.SkipDir
-		case entry.IsDir(), entry.Type().IsRegular() && (expected || name == runtimeResourceMarker):
-			return nil
-		case !entry.Type().IsRegular():
-			return errors.New("runtime resource is not a regular file: " + name)
-		default:
-			return errors.New("unexpected runtime resource retained: " + name)
-		}
-	})
 }
 
 var runtimeDirPattern = regexp.MustCompile(`^runtime-([0-9a-f]{16})$`)

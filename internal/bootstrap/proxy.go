@@ -1,8 +1,10 @@
-package aiinstaller
+package bootstrap
 
 import (
 	"cmp"
 	"context"
+	"golang.org/x/net/http/httpproxy"
+	"net"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -51,7 +53,7 @@ func ParseScutilProxy(output string) SystemProxyConfig {
 			return ""
 		}
 		if port != "" && port != "0" {
-			host += ":" + port
+			host = net.JoinHostPort(strings.Trim(host, "[]"), port)
 		}
 		return scheme + "://" + host
 	}
@@ -76,45 +78,25 @@ func ResolveSystemProxy(ctx context.Context) SystemProxyConfig {
 	return ParseScutilProxy(string(out))
 }
 
-func (c SystemProxyConfig) MatchException(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "" {
-		return false
-	}
-	for _, pattern := range c.Exceptions {
-		p := strings.ToLower(strings.TrimSpace(pattern))
-		suffix := strings.TrimPrefix(p, "*")
-		if p == h || (strings.HasPrefix(suffix, ".") && strings.HasSuffix(h, suffix)) {
-			return true
-		}
-	}
-	return false
-}
-
-func (c SystemProxyConfig) ProxyURLFor(req *http.Request) (*url.URL, error) {
-	if req == nil || req.URL == nil || c.MatchException(req.URL.Hostname()) {
-		return nil, nil
-	}
-	raw := c.SOCKSProxy
-	switch req.URL.Scheme {
-	case "https":
-		raw = cmp.Or(c.HTTPSProxy, c.HTTPProxy, raw)
-	case "http":
-		raw = cmp.Or(c.HTTPProxy, raw)
-	}
-	if raw == "" {
-		return nil, nil
-	}
-	return url.Parse(raw)
+func (c SystemProxyConfig) proxyFunc(noProxy string) func(*url.URL) (*url.URL, error) {
+	return (&httpproxy.Config{
+		HTTPProxy:  cmp.Or(c.HTTPProxy, c.SOCKSProxy),
+		HTTPSProxy: cmp.Or(c.HTTPSProxy, c.HTTPProxy, c.SOCKSProxy),
+		NoProxy:    strings.Join(c.Exceptions, ",") + "," + noProxy,
+	}).ProxyFunc()
 }
 
 // ProxyFunc returns a proxy selector honoring environment variables and macOS system proxy settings.
 func ProxyFunc(ctx context.Context) func(*http.Request) (*url.URL, error) {
 	sys := ResolveSystemProxy(ctx)
+	systemProxy := sys.proxyFunc(httpproxy.FromEnvironment().NoProxy)
 	return func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil {
+			return nil, nil
+		}
 		if u, err := http.ProxyFromEnvironment(req); err != nil || u != nil {
 			return u, err
 		}
-		return sys.ProxyURLFor(req)
+		return systemProxy(req.URL)
 	}
 }

@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 type StoreIdentity struct {
@@ -39,12 +37,12 @@ type StoreResult struct {
 // fallback. It refuses any environment already bound to a daily content store.
 // The store identity and credentials can be reused after an interrupted setup.
 func (e *environment) InitializeStore(ctx context.Context, root string, assets fs.FS) (StoreResult, error) {
+	if !filepath.IsAbs(root) {
+		return StoreResult{}, errors.New("首次存储位置必须为绝对路径")
+	}
 	var result StoreResult
 	if e.Options.ProtectedStore != "" {
 		return result, errors.New("已有日常库必须沿用现有配置，不能创建另一套库")
-	}
-	if !filepath.IsAbs(root) {
-		return result, errors.New("首次存储位置必须为绝对路径")
 	}
 	if err := validateComponentLocation(e.Options.Root, root); err != nil {
 		return result, err
@@ -54,9 +52,6 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 	}
 	installer := e.installer()
 	err := installer.WithLock(func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if err := checkNativeStoreLocation(root); err != nil {
 			return err
 		}
@@ -78,22 +73,19 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 		}
 		if found {
 			id, decodeErr := hex.DecodeString(existing.StoreID)
-			if decodeErr != nil || len(id) != 16 || existing.Schema != 1 || existing.SourceCommit != identity.SourceCommit || existing.ModelDigest != identity.ModelDigest {
+			if decodeErr != nil || len(id) != 16 || existing.Schema != identity.Schema || existing.SourceCommit != identity.SourceCommit || existing.ModelDigest != identity.ModelDigest {
 				return errors.New("首次存储归属或固定组件已变化，保留原目录")
 			}
 			identity = existing
 		} else {
-			var id [16]byte
-			if _, err := rand.Read(id[:]); err != nil {
+			id, err := newStoreID()
+			if err != nil {
 				return err
 			}
-			identity.StoreID = hex.EncodeToString(id[:])
+			identity.StoreID = id
 		}
-		b, err := json.Marshal(identity)
-		if err != nil {
-			return err
-		}
-		if err := aiinstaller.ClaimComponentRoot(root, ".memlane-first-store.json", b); err != nil {
+		b, _ := json.Marshal(identity)
+		if err := claimComponentRoot(root, ".memlane-first-store.json", b); err != nil {
 			return err
 		}
 		tokenFile := filepath.Join(root, "owner.token")
@@ -102,22 +94,27 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 		}
 		receipt := StoreReceipt{Schema: 1, StoreID: identity.StoreID, OwnerID: "native-local", KeyID: "native-local", SourceCommit: "native", StorageInitialized: true}
 		receiptPath := filepath.Join(root, "store-identity.json")
-		raw, err := aiinstaller.PrivateRead(receiptPath)
-		if errors.Is(err, os.ErrNotExist) {
-			err = writeFirstRuntimeJSON(receiptPath, receipt)
-		} else if err == nil {
-			var existing StoreReceipt
-			if json.Unmarshal(raw, &existing) != nil || existing != receipt {
-				return errors.New("原生存储初始化回执与内容库身份不同")
-			}
-		}
-		if err != nil {
+		current, found, err := readOptionalJSON[StoreReceipt](receiptPath)
+		switch {
+		case err != nil:
 			return err
+		case found && current != receipt:
+			return errors.New("原生存储初始化回执与内容库身份不同")
+		case !found:
+			if err := writeFirstRuntimeJSON(receiptPath, receipt); err != nil {
+				return err
+			}
 		}
 		result = StoreResult{Receipt: receipt, Root: root, TokenFile: tokenFile, Resources: resources}
 		return nil
 	})
 	return result, err
+}
+
+func newStoreID() (string, error) {
+	var id [16]byte
+	_, err := rand.Read(id[:])
+	return hex.EncodeToString(id[:]), err
 }
 
 // CheckNativeStoreLocation rejects historical libraries without writing to disk.

@@ -13,7 +13,6 @@ import (
 
 	"github.com/zwhu/memlane/core/setup"
 	"github.com/zwhu/memlane/internal/supervisor"
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 type LocalRuntimeStatus struct {
@@ -55,30 +54,18 @@ func inspectLiveLocalRuntime(ctx context.Context, configPath string, config firs
 	if !inspection.HasReceipt {
 		return starting, nil
 	}
-	ready, err := FirstRuntimeReady(ctx, configPath)
-	if err != nil {
+	ready, health, err := config.runtimeHealth(ctx, configPath)
+	switch {
+	case err != nil:
 		return runtimeStatusError(err.Error()), nil
-	}
-	if ready {
+	case ready:
 		return LocalRuntimeStatus{State: "ready", Plan: NativeEnginePlan(config.Root, Ready, "")}, nil
+	case health["status"] == "starting", health["status"] == "pending", health["status"] == "initializing",
+		health == nil && inspection.Record.Phase == "starting":
+		return starting, nil
 	}
-	if awaitingOwner(inspection.Record.Phase) {
-		health, err := config.checkControl(ctx, "/api/health")
-		if err == nil {
-			switch health["status"] {
-			case "starting", "pending", "initializing":
-				return starting, nil
-			default:
-				detail, _ := health["engine_error"].(string)
-				detail = cmp.Or(detail, "网关或记忆引擎健康检查未通过")
-				return runtimeStatusError(detail), nil
-			}
-		}
-		if inspection.Record.Phase == "starting" {
-			return starting, nil
-		}
-	}
-	return LocalRuntimeStatus{State: "error", Detail: "已运行的服务未通过健康检查"}, nil
+	detail, _ := health["engine_error"].(string)
+	return runtimeStatusError(cmp.Or(detail, "已运行的服务未通过健康检查")), nil
 }
 
 func runtimeStatusError(detail string) LocalRuntimeStatus {
@@ -117,85 +104,69 @@ func runtimeBinding(configPath, root, resources, executable string) (FirstRuntim
 
 // PrepareLocalRuntime prepares the native store binding and bundled resources.
 func PrepareLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions) (FirstRuntime, error) {
+	return prepareLocalRuntime(ctx, configPath, executable, assets, options, false)
+}
+
+// PrepareLocalRuntimeForUpgrade stages assets without publishing the resource binding.
+func PrepareLocalRuntimeForUpgrade(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions) (FirstRuntime, error) {
+	return prepareLocalRuntime(ctx, configPath, executable, assets, options, true)
+}
+
+func prepareLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions, upgrade bool) (FirstRuntime, error) {
 	config, existing, err := localRuntimeConfig(configPath)
 	if err != nil {
 		return FirstRuntime{}, err
 	}
-	prepared, err := prepareLocalRuntime(ctx, configPath, executable, assets, options, config, existing, false)
-	var binding concurrentRuntimeBinding
-	if !errors.As(err, &binding) {
-		return prepared, err
+	if upgrade && !existing {
+		return FirstRuntime{}, os.ErrNotExist
 	}
-	config, err = loadFirstRuntimeConfig(configPath)
-	if err != nil {
-		return FirstRuntime{}, err
-	}
-	if err := binding.verify(config); err != nil {
-		return FirstRuntime{}, err
-	}
-	options.ProtectedStore = binding.root
-	return prepareLocalRuntime(ctx, configPath, executable, assets, options, config, true, false)
+	return prepareRuntimeBinding(ctx, configPath, executable, assets, options, config, existing, upgrade)
 }
 
-func prepareLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions, config firstRuntimeConfig, existing, upgrade bool) (FirstRuntime, error) {
+func prepareRuntimeBinding(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions, config firstRuntimeConfig, existing, upgrade bool) (FirstRuntime, error) {
 	env, err := localRuntimeEnvironment(ctx, configPath, assets, options, config, existing)
 	if err != nil {
 		return FirstRuntime{}, err
 	}
 	result, err := env.prepareFirstRuntime(ctx, configPath, assets, upgrade)
+	var peer concurrentRuntimeBinding
+	if errors.As(err, &peer) {
+		config, err = loadFirstRuntimeConfig(configPath)
+		if err == nil {
+			err = peer.verify(config)
+		}
+		if err != nil {
+			return FirstRuntime{}, err
+		}
+		env.Options.ProtectedStore, env.prospectiveStore = peer.root, ""
+		result, err = env.prepareFirstRuntime(ctx, configPath, assets, upgrade)
+	}
 	if executable != "" {
 		result.Executable = executable
 	}
 	return result, err
 }
 
-// PrepareLocalRuntimeForUpgrade stages a new runtime generation for a verified
-// existing store without changing its running owner.
-func PrepareLocalRuntimeForUpgrade(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions) (FirstRuntime, error) {
-	config, existing, err := localRuntimeConfig(configPath)
-	if err != nil {
-		return FirstRuntime{}, err
-	}
-	if !existing {
-		return FirstRuntime{}, os.ErrNotExist
-	}
-	return prepareLocalRuntime(ctx, configPath, executable, assets, options, config, true, true)
-}
-
 // StartLocalRuntime joins a concurrent startup or launches the stopped service.
 func StartLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions) error {
-	var adopted *concurrentRuntimeBinding
 	for {
-		err := startLocalRuntime(ctx, configPath, executable, assets, options, adopted)
-		var binding concurrentRuntimeBinding
-		if errors.As(err, &binding) {
-			adopted = &binding
-			options.ProtectedStore = binding.root
-			continue
-		}
+		err := startLocalRuntime(ctx, configPath, executable, assets, options)
 		if !errors.Is(err, ErrPreparationBusy) && !errors.Is(err, supervisor.ErrUpgradeLocked) &&
 			!errors.Is(err, supervisor.ErrOwnerLocked) && !errors.Is(err, supervisor.ErrOwnerBusy) {
 			return err
 		}
-		timer := time.NewTimer(250 * time.Millisecond)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return ctx.Err()
-		case <-timer.C:
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 }
 
-func startLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions, adopted *concurrentRuntimeBinding) error {
+func startLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions) error {
 	config, existing, err := localRuntimeConfig(configPath)
 	if err != nil {
 		return err
-	}
-	if adopted != nil {
-		if err := adopted.verify(config); err != nil {
-			return err
-		}
 	}
 	if options.ProtectedStore != "" && (!existing || config.Root != options.ProtectedStore) {
 		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
@@ -217,7 +188,7 @@ func startLocalRuntime(ctx context.Context, configPath, executable string, asset
 			return errors.New(state.Detail)
 		}
 	}
-	prepared, err := prepareLocalRuntime(ctx, configPath, executable, assets, options, config, existing, false)
+	prepared, err := prepareRuntimeBinding(ctx, configPath, executable, assets, options, config, existing, false)
 	if err != nil {
 		return err
 	}
@@ -229,14 +200,13 @@ func localRuntimeConfig(configPath string) (firstRuntimeConfig, bool, error) {
 	if !filepath.IsAbs(configPath) {
 		return config, false, errors.New("首次运行配置需要绝对路径")
 	}
-	_, err := os.Lstat(configPath)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return config, false, nil
-	case err != nil:
+	if _, err := os.Lstat(configPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
 		return config, false, err
 	}
-	config, err = loadFirstRuntimeConfig(configPath)
+	config, err := loadFirstRuntimeConfig(configPath)
 	return config, true, err
 }
 
@@ -253,12 +223,12 @@ type environment struct {
 	prospectiveStore string
 }
 
-func (e *environment) installer() aiinstaller.Installer {
+func (e *environment) installer() installerLock {
 	return componentInstaller(e.Options.Root)
 }
 
-func componentInstaller(root string) aiinstaller.Installer {
-	return aiinstaller.Installer{Root: filepath.Join(root, "installation")}
+func componentInstaller(root string) installerLock {
+	return installerLock{Root: filepath.Join(root, "installation")}
 }
 
 func validateComponentLocation(componentRoot, protectedStore string) error {
@@ -284,28 +254,18 @@ func prospectivePath(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tail := []string{}
-	for {
-		resolved, err := filepath.EvalSymlinks(p)
-		if err == nil {
-			for n := len(tail) - 1; n >= 0; n-- {
-				resolved = filepath.Join(resolved, tail[n])
-			}
-			return resolved, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-		if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
-			return "", err
-		}
-		parent := filepath.Dir(p)
-		if parent == p {
-			return "", err
-		}
-		tail = append(tail, filepath.Base(p))
-		p = parent
+	resolved, err := filepath.EvalSymlinks(p)
+	if !errors.Is(err, os.ErrNotExist) {
+		return resolved, err
 	}
+	if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) || filepath.Dir(p) == p {
+		return "", err
+	}
+	parent, err := prospectivePath(filepath.Dir(p))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(p)), nil
 }
 
 func NativeEnginePlan(storeRoot string, status Status, reason string) Plan {
@@ -335,21 +295,21 @@ func localRuntimeEnvironment(ctx context.Context, configPath string, assets fs.F
 	}
 	options.Root = root
 	storeRoot := config.Root
-	var prospectiveStore string
-	switch {
-	case existing:
+	prospectiveStore := ""
+	if existing {
 		if options.ProtectedStore != "" && options.ProtectedStore != storeRoot {
 			return nil, errors.New("已有内容库绑定不同")
 		}
 		options.ProtectedStore = storeRoot
-	case options.ProtectedStore != "":
-		return nil, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
-	default:
-		prospectiveStore, err = ProspectiveStoreRoot(configPath)
+	} else {
+		if options.ProtectedStore != "" {
+			return nil, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
+		}
+		storeRoot, err = ProspectiveStoreRoot(configPath)
 		if err != nil {
 			return nil, err
 		}
-		storeRoot = prospectiveStore
+		prospectiveStore = storeRoot
 	}
 	if err := validateComponentLocation(root, storeRoot); err != nil {
 		return nil, err
@@ -366,35 +326,3 @@ func localRuntimeEnvironment(ctx context.Context, configPath string, assets fs.F
 		plan:             NativeEnginePlan(storeRoot, Available, ""),
 	}, nil
 }
-
-type Status = aiinstaller.Status
-type Requirement = aiinstaller.ComponentSpec
-
-const (
-	Available    = aiinstaller.Available
-	Missing      = aiinstaller.Missing
-	Incompatible = aiinstaller.Incompatible
-	Installing   = aiinstaller.Installing
-	Failed       = aiinstaller.Failed
-	Cancelled    = aiinstaller.Cancelled
-	Ready        = aiinstaller.Ready
-)
-
-type Observation = aiinstaller.Observation
-type Item = aiinstaller.Item
-type Plan = aiinstaller.Plan
-
-var ErrPreparationBusy = aiinstaller.ErrPreparationBusy
-
-type DiagnosticInput = aiinstaller.DiagnosticInput
-
-func RedactInstallerText(s string) string { return aiinstaller.RedactText(s) }
-
-func Diagnostics(input DiagnosticInput) (string, string, error) {
-	return setup.Diagnostics(input)
-}
-func ExportDiagnostic(path string, input DiagnosticInput) error {
-	return setup.ExportDiagnostic(path, input)
-}
-
-var ProxyFunc = aiinstaller.ProxyFunc

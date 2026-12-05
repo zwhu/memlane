@@ -1,7 +1,6 @@
 package bootstrap
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -16,7 +15,6 @@ import (
 	"syscall"
 
 	"github.com/zwhu/memlane/internal/supervisor"
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 type firstRuntimeConfig struct {
@@ -98,8 +96,7 @@ func (binding concurrentRuntimeBinding) verify(config firstRuntimeConfig) error 
 }
 
 func (e *environment) concurrentBinding(config firstRuntimeConfig) error {
-	if config.Root != e.prospectiveStore ||
-		config.GenerationFile != filepath.Join(config.Root, "generation.json") {
+	if config.Root != e.prospectiveStore {
 		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
 	}
 	return concurrentRuntimeBinding{root: config.Root, receipt: config.receipt}
@@ -111,43 +108,49 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 	if err != nil {
 		return prepared, err
 	}
-	if upgrade && !existing {
+	root := config.Root
+	switch {
+	case existing && e.prospectiveStore != "":
+		return prepared, e.concurrentBinding(config)
+	case existing && e.Options.ProtectedStore != root:
+		return prepared, errors.New("已有内容库绑定不同，不能切换或新建另一套库")
+	case !existing && upgrade:
 		return prepared, os.ErrNotExist
-	}
-	root, err := e.preparationStore(configPath, config, existing, upgrade)
-	if err != nil {
-		return prepared, err
+	case !existing && e.Options.ProtectedStore != "":
+		return prepared, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
+	case !existing:
+		root = e.prospectiveStore
+		if root == "" {
+			root, err = ProspectiveStoreRoot(configPath)
+			if err != nil {
+				return prepared, err
+			}
+		}
 	}
 	prepared.Plan = e.plan
-	if err := ctx.Err(); err != nil {
-		return prepared, err
-	}
-	if !e.plan.Complete() {
-		return prepared, errors.New("环境组件尚未全部准备完成")
-	}
 	executable, err := os.Executable()
 	if err != nil {
 		return prepared, err
 	}
 	binding, err := runtimeBinding(configPath, root, "", executable)
-	binding.Plan = e.plan
 	if err != nil {
 		return prepared, err
 	}
+	if err := ctx.Err(); err != nil {
+		return prepared, err
+	}
+	binding.Plan = e.plan
 	var resources string
 	if existing {
 		if err := checkNativeStoreLocation(root); err != nil {
 			return prepared, err
-		}
-		if config.GenerationFile != filepath.Join(root, "generation.json") {
-			return prepared, errors.New("首次运行的提炼配置位置不同")
 		}
 		resources, err = PrepareRuntimeResources(ctx, e.installer().Root, assets)
 		if err != nil {
 			return prepared, err
 		}
 		if !upgrade {
-			if _, err := RefreshManagedGraphAssets(configPath, e.installer().Root, resources); err != nil {
+			if err := updateRuntimeResources(configPath, config, resources); err != nil {
 				return prepared, err
 			}
 		}
@@ -160,23 +163,6 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 	}
 	binding.Resources = resources
 	return binding, nil
-}
-
-func (e *environment) preparationStore(configPath string, config firstRuntimeConfig, existing, upgrade bool) (string, error) {
-	switch {
-	case existing && !upgrade && e.prospectiveStore != "":
-		return "", e.concurrentBinding(config)
-	case existing && e.Options.ProtectedStore == config.Root:
-		return config.Root, nil
-	case existing:
-		return "", errors.New("已有内容库绑定不同，不能切换或新建另一套库")
-	case e.Options.ProtectedStore != "":
-		return "", errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
-	case e.prospectiveStore != "":
-		return e.prospectiveStore, nil
-	default:
-		return ProspectiveStoreRoot(configPath)
-	}
 }
 
 // Serialize cold initialization and publication across callers that may use
@@ -216,24 +202,8 @@ func writeFirstRuntimeConfig(configPath string, store StoreResult) error {
 		return err
 	}
 	defer owner.Release()
-	if _, err := os.Lstat(configPath); err == nil {
-		config, err := loadFirstRuntimeConfig(configPath)
-		if err != nil {
-			return err
-		}
-		if config.Root != root || config.First.StoreID != store.Receipt.StoreID || config.GenerationFile != filepath.Join(root, "generation.json") {
-			return errors.New("首次运行配置已绑定到不同的内容库")
-		}
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	receipt, err := readJSON[StoreReceipt](filepath.Join(root, "store-identity.json"))
-	if err != nil {
-		return err
-	}
-	if receipt != store.Receipt || !receipt.StorageInitialized {
-		return errors.New("首次安装内容库身份已变化")
+	if _, err := os.Lstat(configPath); !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(errors.New("首次运行配置已存在或无法核对"), err)
 	}
 	if err := validatePrivateToken(store.TokenFile); err != nil {
 		return err
@@ -256,7 +226,7 @@ func writeFirstRuntimeConfig(configPath string, store StoreResult) error {
 		"store_root":    root, "resources_dir": store.Resources,
 		"completion_url": gateway, "completion_token_file": completionToken, "management_token_file": managementToken, "gateway_url": gateway,
 		"generation_file": filepath.Join(root, "generation.json"), "generation_mode": "unconfigured", "model": "",
-		"client_state_file": filepath.Join(root, "client-state.json"), "graph_assets": filepath.Join(store.Resources, graphAssetsSuffix),
+		"client_state_file": filepath.Join(root, "app-state.json"), "graph_assets": filepath.Join(store.Resources, graphAssetsSuffix),
 		"projects": []any{}, "common_datasets": []any{},
 		"project_control": map[string]any{
 			"url": gateway, "registry_file": filepath.Join(root, "projects.json"), "management_token_file": managementToken,
@@ -273,7 +243,7 @@ func readFirstRuntimeSecretFile(path string) ([]byte, error) {
 	if info.Mode() != 0600 {
 		return nil, errors.New("首次运行凭据文件需要权限 0600")
 	}
-	return aiinstaller.PrivateRead(path)
+	return privateRead(path)
 }
 
 func validatePrivateToken(path string) error {
@@ -295,31 +265,10 @@ func ensurePrivateToken(path string) error {
 	if _, err := rand.Read(secret[:]); err != nil {
 		return err
 	}
-	return aiinstaller.AtomicPrivateFile(path, []byte(base64.RawURLEncoding.EncodeToString(secret[:])))
+	return atomicPrivateFile(path, []byte(base64.RawURLEncoding.EncodeToString(secret[:])))
 }
 
 const graphAssetsSuffix = "web/official-graph/dist"
-
-func managedGraphAssetsHash(root, path string) (string, bool) {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return "", false
-	}
-	runtimeDir := filepath.Dir(filepath.Dir(filepath.Dir(path)))
-	if filepath.Dir(runtimeDir) != root || filepath.Join(runtimeDir, graphAssetsSuffix) != path {
-		return "", false
-	}
-	// Old generations may have been removed. Reject symlinks in the existing prefix.
-	for p := path; p != root; p = filepath.Dir(p) {
-		info, err := os.Lstat(p)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil || !info.IsDir() {
-			return "", false
-		}
-	}
-	return RuntimeHashFromDir(runtimeDir)
-}
 
 func validateManagedResourcePath(path string) error {
 	if !filepath.IsAbs(path) {
@@ -339,94 +288,52 @@ func validateManagedResourcePath(path string) error {
 	}
 }
 
-// RefreshManagedGraphAssets updates managed graph assets and the native resource binding.
-func RefreshManagedGraphAssets(configPath, installationRoot, newResourcesDir string) (bool, error) {
-	for _, p := range []string{configPath, installationRoot, newResourcesDir} {
-		if err := validateManagedResourcePath(p); err != nil {
-			return false, err
-		}
-	}
-	installationRoot = filepath.Clean(installationRoot)
-	newResourcesDir = filepath.Clean(newResourcesDir)
-	if _, ok := RuntimeHashFromDir(newResourcesDir); !ok || filepath.Dir(newResourcesDir) != installationRoot {
-		return false, errors.New("runtime resources must be a managed generation under installation root")
-	}
-	// The parent directory inode stays stable across the atomic config rename.
-	// Locking it serializes concurrent refreshes without creating a lock file.
-	unlock, err := lockRuntimeConfigDir(configPath, syscall.LOCK_EX)
-	if err != nil {
-		return false, err
-	}
-	defer unlock()
-	original, err := aiinstaller.PrivateRead(configPath)
-	if err != nil {
-		return false, err
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(original, &doc); err != nil {
-		return false, err
-	}
-	if doc == nil {
-		return false, errors.New("runtime configuration must be an object")
-	}
-	changes := map[string]any{}
-	target := filepath.Join(newResourcesDir, graphAssetsSuffix)
-	graphPath, hasGraphPath := jsonString(doc["graph_assets"])
-	if (hasGraphPath || doc["graph_assets"] == nil) && graphPath != target {
-		if _, managed := managedGraphAssetsHash(installationRoot, graphPath); graphPath == "" || managed {
-			changes["graph_assets"] = target
-		}
-	}
-	if resources, ok := jsonString(doc["resources_dir"]); ok && resources != newResourcesDir {
-		if _, managed := RuntimeHashFromDir(resources); resources == "" || managed && filepath.Dir(resources) == installationRoot {
-			changes["resources_dir"] = newResourcesDir
-		}
-	}
-	if len(changes) == 0 {
-		return false, nil
-	}
-	if err := setJSONFields(doc, changes); err != nil {
-		return false, err
-	}
-	updated, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	current, err := aiinstaller.PrivateRead(configPath)
-	if err != nil {
-		return false, err
-	}
-	if !bytes.Equal(original, current) {
-		return false, errors.New("runtime configuration changed during graph assets refresh")
-	}
-	if err := aiinstaller.AtomicPrivateFile(configPath, append(updated, '\n')); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 func lockRuntimeConfigDir(configPath string, flags int) (func(), error) {
-	return lockRuntimePath(filepath.Dir(configPath), os.O_RDONLY|syscall.O_DIRECTORY, flags, false)
+	return lockDirectory(filepath.Dir(configPath), flags)
 }
 
-func lockRuntimePath(path string, openFlags, lockFlags int, privateFile bool) (func(), error) {
-	file, err := os.OpenFile(path, openFlags|syscall.O_NOFOLLOW, 0600)
+func lockDirectory(path string, flags int) (func(), error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
-	if privateFile {
-		info, statErr := file.Stat()
-		err = statErr
-		if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0) {
-			err = errors.New("首次启用锁必须是私有文件")
-		}
-	}
-	if err == nil {
-		err = syscall.Flock(int(file.Fd()), lockFlags)
-	}
-	if err != nil {
+	if err := syscall.Flock(int(file.Fd()), flags); err != nil {
 		file.Close()
 		return nil, err
 	}
 	return func() { file.Close() }, nil
+}
+
+func updateRuntimeResources(configPath string, config firstRuntimeConfig, resources string) error {
+	if config.ResourcesDir == resources {
+		return nil
+	}
+	if config.ResourcesDir != "" {
+		if _, managed := RuntimeHashFromDir(config.ResourcesDir); !managed || filepath.Dir(config.ResourcesDir) != filepath.Dir(resources) {
+			return nil
+		}
+	}
+	unlock, err := lockRuntimeConfigDir(configPath, syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	latest, err := loadFirstRuntimeConfig(configPath)
+	if err != nil {
+		return err
+	}
+	if latest.Root != config.Root || latest.First.StoreID != config.First.StoreID {
+		return errors.New("运行资源绑定已变化")
+	}
+	if latest.ResourcesDir == resources {
+		return nil
+	}
+	if latest.ResourcesDir != config.ResourcesDir {
+		return errors.New("运行资源绑定已变化")
+	}
+	fields := map[string]any{"resources_dir": resources}
+	if currentGraph, ok := jsonString(latest.GraphAssets); !ok || currentGraph == "" || strings.HasPrefix(currentGraph, filepath.Dir(resources)+string(filepath.Separator)) {
+		fields["graph_assets"] = filepath.Join(resources, graphAssetsSuffix)
+	}
+	return updateRuntimeJSON(configPath, fields)
 }

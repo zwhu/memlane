@@ -1,4 +1,4 @@
-package aiinstaller
+package bootstrap
 
 import (
 	"bytes"
@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -23,9 +24,9 @@ const (
 	Ready        Status = "ready"
 )
 
-// ComponentSpec is immutable installation consent scope. Unknown sizes must be
+// Requirement is immutable installation consent scope. Unknown sizes must be
 // explicit in the UI; zero never means an unmeasured download is free.
-type ComponentSpec struct {
+type Requirement struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
 	Purpose        string `json:"purpose"`
@@ -50,8 +51,8 @@ type Observation struct {
 }
 
 type Item struct {
-	Requirement ComponentSpec `json:"requirement"`
-	Observation Observation   `json:"observation"`
+	Requirement Requirement `json:"requirement"`
+	Observation Observation `json:"observation"`
 }
 
 type Plan struct {
@@ -66,10 +67,10 @@ func (p Plan) Digest() string {
 
 var ErrPreparationBusy = errors.New("runtime preparation is already in progress")
 
-type Installer struct{ Root string }
+type installerLock struct{ Root string }
 
-func (i Installer) WithLock(fn func() error) error {
-	if err := PreparePrivateDir(i.Root); err != nil {
+func (i installerLock) WithLock(fn func() error) error {
+	if err := preparePrivateDir(i.Root); err != nil {
 		return err
 	}
 	f, _, err := openPrivateFile(filepath.Join(i.Root, "installation.lock"), os.O_CREATE|os.O_RDWR,
@@ -85,7 +86,6 @@ func (i Installer) WithLock(fn func() error) error {
 		}
 		return err
 	}
-	defer syscall.Flock(fd, syscall.LOCK_UN)
 	return fn()
 }
 
@@ -101,11 +101,8 @@ func (p Plan) Complete() bool {
 	return true
 }
 
-func PreparePrivateDir(root string) error {
-	if !filepath.IsAbs(root) {
-		return errors.New("absolute installation state path required")
-	}
-	if err := checkPathParents(filepath.Clean(root), true, "installation state path traverses symlink"); err != nil {
+func preparePrivateDir(root string) error {
+	if err := validateManagedResourcePath(root); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(root, 0700); err != nil {
@@ -115,25 +112,22 @@ func PreparePrivateDir(root string) error {
 	if err != nil {
 		return err
 	}
-	if !isPrivate(info) {
+	if !info.IsDir() || !isPrivate(info) {
 		return errors.New("installation state directory must be private")
 	}
 	return nil
 }
 
-func ClaimComponentRoot(root, marker string, identity []byte) error {
-	if !filepath.IsAbs(root) {
-		return errors.New("absolute managed component destination required")
-	}
+func claimComponentRoot(root, marker string, identity []byte) error {
 	root = filepath.Clean(root)
-	if err := checkPathParents(root, true, "component destination traverses symlink"); err != nil {
+	if err := validateManagedResourcePath(root); err != nil {
 		return err
 	}
 	if info, err := os.Lstat(root); err == nil {
 		if !info.IsDir() || !isPrivate(info) {
 			return errors.New("component destination must be a private directory")
 		}
-		b, err := PrivateRead(filepath.Join(root, marker))
+		b, err := privateRead(filepath.Join(root, marker))
 		if err != nil || !bytes.Equal(b, identity) {
 			return errors.New("unowned component destination retained unchanged")
 		}
@@ -147,7 +141,7 @@ func ClaimComponentRoot(root, marker string, identity []byte) error {
 	if err := os.Mkdir(root, 0700); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(root, marker), identity, 0600)
+	return atomicPrivateFile(filepath.Join(root, marker), identity)
 }
 
 func openPrivateFile(path string, flags int, invalid string) (*os.File, os.FileInfo, error) {
@@ -170,19 +164,57 @@ func isPrivate(info os.FileInfo) bool {
 	return info.Mode().Perm()&0077 == 0
 }
 
-func checkPathParents(path string, allowMissing bool, symlinkError string) error {
-	for {
-		info, err := os.Lstat(path)
-		if err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return errors.New(symlinkError)
-		}
-		if err != nil && !(allowMissing && errors.Is(err, os.ErrNotExist)) {
-			return err
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			return nil
-		}
-		path = parent
+func privateRead(path string) ([]byte, error) {
+	return privateReadBounded(path, 2<<20)
+}
+
+func privateReadBounded(path string, maxBytes int64) ([]byte, error) {
+	if err := validateManagedResourcePath(filepath.Dir(path)); err != nil {
+		return nil, err
 	}
+	const invalid = "private state must be a bounded private regular file"
+	f, info, err := openPrivateFile(path, os.O_RDONLY, invalid)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info.Size() > maxBytes {
+		return nil, errors.New(invalid)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New(invalid)
+	}
+	return data, err
+}
+
+func atomicPrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := validateManagedResourcePath(dir); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".memlane-state-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

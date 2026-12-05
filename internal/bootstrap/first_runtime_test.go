@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -29,7 +28,6 @@ func TestFirstRuntimeReadyRequiresGatewayAndEngine(t *testing.T) {
 	root := filepath.Join(parent, "library")
 	requireNoError(t, os.Mkdir(root, 0o700))
 	var healthOwnerPID atomic.Int64
-	var monitorOwnerPID atomic.Int64
 	var engineReady atomic.Bool
 	var engineExited atomic.Bool
 	healthOwnerPID.Store(int64(os.Getpid()))
@@ -52,13 +50,6 @@ func TestFirstRuntimeReadyRequiresGatewayAndEngine(t *testing.T) {
 				resp["owner_pid"] = pid
 			}
 			_ = json.NewEncoder(w).Encode(resp)
-		case "/v1/runtime/monitor":
-			pid := monitorOwnerPID.Load()
-			if pid <= 0 {
-				http.NotFound(w, r)
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"owner_pid": pid})
 		default:
 			http.NotFound(w, r)
 		}
@@ -89,27 +80,26 @@ func TestFirstRuntimeReadyRequiresGatewayAndEngine(t *testing.T) {
 			Config: configPath, OfficialData: root, Phase: phase,
 		})
 		for _, tc := range []struct {
-			name            string
-			engine          bool
-			health, monitor int
-			want            bool
+			name   string
+			engine bool
+			health int
+			want   bool
 		}{
-			{"gateway only", false, os.Getpid(), 0, false},
-			{"both ready", true, os.Getpid(), 0, true},
-			{"stale gateway", true, os.Getpid() + 99999, 0, false},
-			{"no owner pid", true, 0, 0, false},
-			{"legacy health with monitor pid", true, 0, os.Getpid(), true},
+			{"gateway only", false, os.Getpid(), false},
+			{"both ready", true, os.Getpid(), true},
+			{"stale gateway", true, os.Getpid() + 99999, false},
+			{"no owner pid", true, 0, false},
 		} {
 			t.Run(phase+"/"+tc.name, func(t *testing.T) {
 				engineReady.Store(tc.engine)
 				healthOwnerPID.Store(int64(tc.health))
-				monitorOwnerPID.Store(int64(tc.monitor))
 				ready, err := FirstRuntimeReady(t.Context(), configPath)
 				requireNoError(t, err)
 				requireEqual(t, ready, tc.want)
 			})
 		}
 	}
+	healthOwnerPID.Store(int64(os.Getpid()))
 	engineReady.Store(false)
 	engineExited.Store(true)
 	ready, err := FirstRuntimeReady(context.Background(), configPath)
@@ -136,7 +126,9 @@ func TestFirstRuntimeDoesNotReplaceExistingOrBrokenConfigurations(t *testing.T) 
 
 func TestFirstRuntimeRefusesRemoteOriginsBeforeReadingCredentials(t *testing.T) {
 	t.Parallel()
-	if _, err := loopbackJSON(context.Background(), "https://example.invalid:443", "/api/health", "/nonexistent/private-key"); err == nil || strings.Contains(err.Error(), "no such file") {
+	cfg := firstRuntimeConfig{}
+	cfg.Control.URL, cfg.Control.TokenFile = "https://example.invalid:443", "/nonexistent/private-key"
+	if _, err := cfg.checkControl(context.Background(), "/api/health"); err == nil || strings.Contains(err.Error(), "no such file") {
 		t.Fatal("remote origin not rejected first", err)
 	}
 	requireTest(t, StartFirstRuntime(context.Background(), FirstRuntime{}) != nil, "incomplete runtime accepted")
@@ -330,39 +322,6 @@ func TestStartFirstRuntimeCrashRedactsSecretsAndLeavesNoLiveHandle(t *testing.T)
 	joined := strings.Join(tail, "\n")
 	requireTestf(t, !strings.Contains(joined, "leak-me-never-token") && !strings.Contains(joined, "super-secret-value"), "secrets leaked in redacted tail: %q", joined)
 	requireTestf(t, strings.Contains(joined, "Bearer [REDACTED]") && strings.Contains(joined, "api_key=[REDACTED]"), "expected redacted credentials in tail, got %q", joined)
-}
-
-func TestStartFirstRuntimeCompletedActivationReplay(t *testing.T) {
-	requireRuntimeOwnerTestSupport(t)
-	for _, running := range []bool{false, true} {
-		t.Run(fmt.Sprintf("owner running=%t", running), func(t *testing.T) {
-			fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher_activate", nil)
-			ctx := testContext(t, 15*time.Second)
-			t.Cleanup(func() {
-				cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err := shutdownRuntimeForTest(cleanup, fix.configPath); err != nil {
-					t.Error(err)
-				}
-			})
-			requireNoError(t, StartFirstRuntimeDetached(ctx, prepared))
-			owner, err := supervisor.VerifyOwnerRecord(ctx, fix.storeRoot, fix.configPath)
-			requireNoError(t, err)
-			if !running {
-				requireNoError(t, shutdownRuntimeForTest(ctx, fix.configPath))
-				waitPIDDead(t, owner.PID)
-			}
-			prepared.ActivationFile = filepath.Join(fix.storeRoot, "first-install-activation.json")
-			writeBootstrapTestJSON(t, prepared.ActivationFile, FirstActivationRequest{
-				Schema: 1, StoreID: fix.storeID, Operation: "first-replay", Status: "completed",
-			})
-			handle, err := StartFirstRuntimeHandle(ctx, prepared, func(opts *firstRuntimeOptions) { opts.readyPollInterval = 25 * time.Millisecond })
-			requireTestf(t, err == nil && handle != nil && handle.attached == running && handle.Owned() != running, "completed replay handle = %+v, %v", handle, err)
-			post, err := supervisor.VerifyOwnerRecord(ctx, fix.storeRoot, fix.configPath)
-			requireTestf(t, err == nil && (supervisor.OwnerFingerprint(post) == supervisor.OwnerFingerprint(owner)) == running, "owner after completed replay = %+v, %v", post, err)
-			requireRuntimeReady(t, ctx, fix.configPath)
-		})
-	}
 }
 
 func TestAttachedExternalOwnerShutdownStopsVerifiedOwnerAndRefusesForeign(t *testing.T) {

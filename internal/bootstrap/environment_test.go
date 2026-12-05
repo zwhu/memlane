@@ -3,7 +3,6 @@ package bootstrap
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/zwhu/memlane/kit/aiinstaller"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,7 +17,7 @@ func TestPrivateReadRejectsFIFOWithoutBlocking(t *testing.T) {
 	requireNoError(t, syscall.Mkfifo(path, 0600))
 	done := make(chan error, 1)
 	go func() {
-		_, err := aiinstaller.PrivateRead(path)
+		_, err := privateRead(path)
 		done <- err
 	}()
 	select {

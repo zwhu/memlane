@@ -7,8 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 func ComponentRoot(root string) (string, error) {
@@ -27,7 +25,7 @@ func ComponentRoot(root string) (string, error) {
 
 func readJSON[T any](path string) (T, error) {
 	var value T
-	raw, err := aiinstaller.PrivateRead(path)
+	raw, err := privateRead(path)
 	if err == nil {
 		err = json.Unmarshal(raw, &value)
 	}
@@ -47,7 +45,7 @@ func writeFirstRuntimeJSON(path string, doc any) error {
 	if err != nil {
 		return err
 	}
-	return aiinstaller.AtomicPrivateFile(path, raw)
+	return atomicPrivateFile(path, raw)
 }
 
 func jsonString(raw json.RawMessage) (string, bool) {
@@ -56,35 +54,18 @@ func jsonString(raw json.RawMessage) (string, bool) {
 	return value, ok
 }
 
-func readJSONObject(path string) (map[string]json.RawMessage, error) {
+func updateRuntimeJSON(path string, fields map[string]any) error {
 	doc, err := readJSON[map[string]json.RawMessage](path)
 	if err != nil {
-		return nil, err
-	}
-	if doc == nil {
-		return nil, errors.New("首次启用状态文件必须为 JSON 对象")
-	}
-	return doc, nil
-}
-
-func updateActivationJSON(path string, fields map[string]any) error {
-	doc, err := readJSONObject(path)
-	if errors.Is(err, os.ErrNotExist) {
-		doc = make(map[string]json.RawMessage)
-	} else if err != nil {
 		return err
 	}
 	return writeJSONObject(path, doc, fields)
 }
 
 func writeJSONObject(path string, doc map[string]json.RawMessage, fields map[string]any) error {
-	if err := setJSONFields(doc, fields); err != nil {
-		return err
+	if doc == nil {
+		return errors.New("状态文件必须为 JSON 对象")
 	}
-	return writeFirstRuntimeJSON(path, doc)
-}
-
-func setJSONFields(doc map[string]json.RawMessage, fields map[string]any) error {
 	for key, value := range fields {
 		raw, err := json.Marshal(value)
 		if err != nil {
@@ -92,7 +73,7 @@ func setJSONFields(doc map[string]json.RawMessage, fields map[string]any) error 
 		}
 		doc[key] = raw
 	}
-	return nil
+	return writeFirstRuntimeJSON(path, doc)
 }
 
 // Selections contains user-selected host agent choices and configuration binding
@@ -155,29 +136,27 @@ func SaveSelectedAgents(root, configPath string, agents []string) error {
 func saveSelections(root, configPath string, agents []string, preserveFields bool) error {
 	return componentInstaller(root).WithLock(func() error {
 		path := selectionPath(root, configPath)
-		selection := Selections{Schema: 1, Binding: selectionBinding(configPath)}
-		raw, err := aiinstaller.PrivateRead(path)
-		if err == nil {
-			selection = Selections{}
-			if err := json.Unmarshal(raw, &selection); err != nil {
-				return err
-			}
+		selection, found, err := readOptionalJSON[Selections](path)
+		if err != nil {
+			return err
+		}
+		if found {
 			if err := selection.validate(configPath); err != nil {
 				return err
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
+		} else {
+			selection.Schema, selection.Binding = 1, selectionBinding(configPath)
 		}
 		if preserveFields || agents != nil {
 			selection.SelectedAgents = NormalizeSelectedAgents(agents)
 			selection.SelectedAgentsConfigured = true
 		}
-		if !preserveFields || raw == nil {
+		if !preserveFields || !found {
 			return writeFirstRuntimeJSON(path, selection)
 		}
-		var doc map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
-			return errors.New("dependency selection must be a JSON object")
+		doc, err := readJSON[map[string]json.RawMessage](path)
+		if err != nil {
+			return err
 		}
 		fields := map[string]any{"selected_agents_configured": true}
 		delete(doc, "selected_agents")
