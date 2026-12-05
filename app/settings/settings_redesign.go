@@ -2,6 +2,7 @@ package settings
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,23 +13,11 @@ import (
 var appearanceModes = []string{"system", "light", "dark"}
 
 func appearanceModeIndex(mode string) int {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "light":
-		return 1
-	case "dark":
-		return 2
-	default:
-		return 0
-	}
+	return max(0, slices.Index(appearanceModes, strings.ToLower(strings.TrimSpace(mode))))
 }
 
 func settingsTabs(tok *kitui.Tokens, c *ui.Context, current *string, labels []string) {
-	selected := 0
-	for n, label := range labels {
-		if *current == label {
-			selected = n
-		}
-	}
+	selected := max(0, slices.Index(labels, *current))
 	*current = labels[selected]
 	displayLabels := append([]string(nil), labels...)
 	for n, label := range displayLabels {
@@ -49,13 +38,8 @@ func settingsCard(tok *kitui.Tokens, c *ui.Context, title, description string, c
 
 func (a *Controller) globalSettingsPage(c *ui.Context) {
 	tok := a.tokens()
-	switch a.access.SettingsSection {
-	case "服务与连接":
-		a.access.SettingsSection = "服务"
-	case "知识处理", "记忆处理":
-		a.access.SettingsSection = "记忆提炼"
-	case "Agent 与模型":
-		a.access.SettingsSection = "Agent 连接"
+	if alias := map[string]string{"服务与连接": "服务", "知识处理": "记忆提炼", "记忆处理": "记忆提炼", "Agent 与模型": "Agent 连接"}[a.access.SettingsSection]; alias != "" {
+		a.access.SettingsSection = alias
 	}
 	settingsTabs(tok, c, &a.access.SettingsSection, []string{"记忆提炼", "Agent 连接", "服务", "通用"})
 	ui.Scroll(c.Key("global-settings-"+a.access.SettingsSection)).Grow(1).MinHeight(0).Padding(sp6, sp8, sp10, sp8).Background(tok.Bg).Children(func() {
@@ -121,8 +105,7 @@ func (a *Controller) desktopRuntimeSettings(c *ui.Context) {
 }
 
 func (a *Controller) generalAppearanceAndLanguageSettings(c *ui.Context) {
-	tok := a.tokens()
-	selected := appearanceModeIndex(a.AppearancePreference())
+	tok, selected := a.tokens(), appearanceModeIndex(a.AppearancePreference())
 	kitui.Group(c, tok, "外观与语言", "", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key: "settings-appearance-row", Title: "外观模式", Desc: "可与侧栏右下角外观按钮实时同步切换",
@@ -141,13 +124,10 @@ func (a *Controller) generalAppearanceAndLanguageSettings(c *ui.Context) {
 
 // OpenProjectManagement requests the project's inline Management tab by stable ID.
 func (a *Controller) OpenProjectManagement(projectID string) {
-	for _, project := range a.config.Projects {
-		if project.ID == projectID {
-			a.access.OpenProject = projectID
-			if a.host.OpenProjectManagement != nil {
-				a.host.OpenProjectManagement(projectID)
-			}
-			return
+	if slices.ContainsFunc(a.config.Projects, func(p Project) bool { return p.ID == projectID }) {
+		a.access.OpenProject = projectID
+		if a.host.OpenProjectManagement != nil {
+			a.host.OpenProjectManagement(projectID)
 		}
 	}
 }
@@ -162,20 +142,13 @@ func (a *Controller) OpenProjectQueue(projectID string) {
 
 func (a *Controller) projectSettingsPage(c *ui.Context) {
 	tok := a.tokens()
-	var project *AccessProject
-	for _, row := range a.access.Directory.Projects {
-		if row.ID == a.access.OpenProject {
-			p := row
-			project = &p
-			break
-		}
-	}
-	if project == nil {
+	idx := slices.IndexFunc(a.access.Directory.Projects, func(row AccessProject) bool { return row.ID == a.access.OpenProject })
+	if idx < 0 {
 		kitui.Text(c, tok, "项目设置尚未载入", kitui.RoleHeading).Margin(28)
 		kitui.RefreshAction(c, tok, "重新读取项目", a.RefreshProjectDirectory)
 		return
 	}
-	p := *project
+	p := a.access.Directory.Projects[idx]
 	q := a.ProjectQueue(p)
 	ui.Scroll(c.Key("project-settings-"+p.ID)).Grow(1).MinHeight(0).TrackScroll(&q.Scroll).Padding(sp6, sp8, sp10, sp8).Background(tok.Bg).Children(func() {
 		kitui.GroupWrap(c, func() {
@@ -185,16 +158,13 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 					Key: "proj-info-name-" + p.ID, Title: "项目名称", Value: p.Name,
 					Control: func() { kitui.SmallButton(c, tok, "编辑名称", nil, func() { a.openProjectCreation(p.ID) }) },
 				})
-				for idx, path := range p.Aliases {
+				for i, path := range p.Aliases {
 					if path == "" {
 						continue
 					}
-					pathCopy, title := path, "项目路径"
-					if idx > 0 {
-						title = "关联路径"
-					}
+					pathCopy := path
 					kitui.Row(c, tok, kitui.RowOptions{
-						Key: "proj-info-path-" + pathCopy, Title: title, Desc: pathCopy, DescMono: true,
+						Key: "proj-info-path-" + pathCopy, Title: ternary(i == 0, "项目路径", "关联路径"), Desc: pathCopy, DescMono: true,
 						Control: func() {
 							kitui.SmallButton(c, tok, "复制路径", kitui.IconCopy, func() { c.WriteClipboard(pathCopy) }).Label("复制项目路径")
 						},
@@ -203,9 +173,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 			})
 			ready := p.PermissionsReady(a.access.Directory.Agents...)
 			var permActions func()
-			permDesc := "三档权限立即保存并核对"
 			if !ready {
-				permDesc = "权限尚未同步完成"
 				permActions = func() {
 					kitui.SmallButton(c, tok, "核对权限", kitui.IconRefresh, func() {
 						a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
@@ -214,7 +182,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 					}).Disabled(a.access.Busy)
 				}
 			}
-			kitui.Group(c, tok, "Agent 访问权限", permDesc, permActions, func() {
+			kitui.Group(c, tok, "Agent 访问权限", ternary(ready, "三档权限立即保存并核对", "权限尚未同步完成"), permActions, func() {
 				if len(a.access.Directory.Agents) == 0 {
 					kitui.Row(c, tok, kitui.RowOptions{Title: "尚无已连接的 Agent", Desc: "请先在全局设置中连接 Agent。"})
 				}
@@ -222,12 +190,10 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 					a.projectPermissionCard(c, p, row)
 				}
 				if len(a.access.CheckboxPending) == 0 && a.access.Message != "" && a.access.Message != "设置已保存；生效状态以官方核对结果为准" {
-					ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() { kitui.Text(c, tok, a.access.Message, kitui.RoleMeta).LineHeight(1.5) })
+					paddedMetaRow(c, tok, a.access.Message, tok.Text3)
 				}
 				if a.access.DirectoryError != "" {
-					ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {
-						kitui.Text(c, tok, a.access.DirectoryError, kitui.RoleMeta).TextColor(tok.Danger).LineHeight(1.5)
-					})
+					paddedMetaRow(c, tok, a.access.DirectoryError, tok.Danger)
 				}
 			})
 			a.projectToolGraphSettings(c, p)
@@ -239,8 +205,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 }
 
 func (a *Controller) settingsFirstActivationBar(c *ui.Context) {
-	tok := a.tokens()
-	blocker := a.settingsFirstActivationBlocker()
+	tok, blocker := a.tokens(), a.settingsFirstActivationBlocker()
 	kitui.Group(c.Key("settings-first-generation-activation"), tok, "首次启用记忆提炼", "", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Title: "启用记忆提炼服务", Desc: blocker, Error: a.environment.Error,

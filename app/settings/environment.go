@@ -131,10 +131,8 @@ func loadEnvironmentOptions(config Config, _ EnvironmentSetupState) (bootstrap.E
 	return opts, nil
 }
 
-func (a *Controller) applyEnvironmentOptions(_ bootstrap.EnvironmentOptions) {
-	a.environment.SelectionLoaded = true
-}
-func (a *Controller) refreshEnvironment() { a.detectEnvironment(false) }
+func (a *Controller) applyEnvironmentOptions(_ bootstrap.EnvironmentOptions) { a.environment.SelectionLoaded = true }
+func (a *Controller) refreshEnvironment()                                   { a.detectEnvironment(false) }
 
 func (a *Controller) refreshEnvironmentAfterFocus() {
 	if a.environment.Loading || a.environment.Busy {
@@ -199,9 +197,7 @@ func (a *Controller) detectEnvironment(saveSelection bool) {
 			return bootstrap.InspectLocalRuntime(ctx, path, exe, a.host.RuntimeAssets, opts)
 		}
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
+	a.goTimeout(3*time.Minute, func(ctx context.Context) func() {
 		opts, err := loadEnvironmentOptions(config, selection)
 		path := config.ConfigFile
 		if err == nil && path == "" {
@@ -232,7 +228,7 @@ func (a *Controller) detectEnvironment(saveSelection bool) {
 				issueOwner = &owner
 			}
 		}
-		a.dispatch(func() {
+		return func() {
 			if s.Generation != gen || config.ConfigFile != a.config.ConfigFile {
 				s.Loading = false
 				return
@@ -271,8 +267,8 @@ func (a *Controller) detectEnvironment(saveSelection bool) {
 				return
 			}
 			a.advanceFirstRuntimeStartup()
-		})
-	}()
+		}
+	})
 }
 
 // --- Diagnostics & recovery ---
@@ -326,23 +322,13 @@ func (a *Controller) exportEnvironmentDiagnostic() {
 	}()
 }
 
+var environmentStatusLabels = map[bootstrap.Status]string{
+	bootstrap.Available: "可用", bootstrap.Ready: "可用", bootstrap.Installing: "正在安装",
+	bootstrap.Failed: "失败", bootstrap.Cancelled: "已停止", "unconfirmed": "准备结果待核对", bootstrap.Incompatible: "不兼容",
+}
+
 func environmentLabel(status bootstrap.Status) string {
-	switch status {
-	case bootstrap.Available, bootstrap.Ready:
-		return "可用"
-	case bootstrap.Installing:
-		return "正在安装"
-	case bootstrap.Failed:
-		return "失败"
-	case bootstrap.Cancelled:
-		return "已停止"
-	case "unconfirmed":
-		return "准备结果待核对"
-	case bootstrap.Incompatible:
-		return "不兼容"
-	default:
-		return "需要安装"
-	}
+	return firstNonEmptyText(environmentStatusLabels[status], "需要安装")
 }
 
 func (s *EnvironmentSetupState) recoverableLockedRuntime() bool {
@@ -420,11 +406,7 @@ func (a *Controller) environmentSetup(c *ui.Context, initial bool) {
 				kitui.Spinner(c, tok)
 			}
 			kitui.SmallButton(c, tok, "重新检测", kitui.IconRefresh, a.refreshEnvironment).Disabled(s.Loading || s.Busy)
-			label := "查看详情"
-			if s.Details {
-				label = "收起详情"
-			}
-			kitui.SmallButton(c, tok, label, nil, func() { s.Details = !s.Details })
+			kitui.SmallButton(c, tok, ternary(s.Details, "收起详情", "查看详情"), nil, func() { s.Details = !s.Details })
 		}, func() {
 			if s.Loading && !s.Loaded {
 				kitui.SkeletonGroup(c, tok, 3, 2, true, true)

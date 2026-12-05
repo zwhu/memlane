@@ -19,6 +19,11 @@ type ServiceComponentView struct {
 	DetailMetrics                  string
 }
 
+var serviceStateMeta = map[string][2]string{
+	"ready": {"ok", "已连接"}, "starting": {"run", "启动中"}, "unknown": {"neutral", "状态未知"},
+	"warning": {"warn", "短暂波动"}, "exited": {"fail", "服务已退出"}, "degraded": {"fail", "响应异常"},
+}
+
 func serviceStatusColor(tok *kitui.Tokens, dotState string) ui.Color {
 	switch dotState {
 	case "ok":
@@ -54,10 +59,7 @@ func completionSourceLabel(m ServiceMonitorState) string {
 	if model := strings.TrimSpace(m.CompletionModel); model != "" {
 		return label + " · " + model
 	}
-	if m.CompletionAgentDefault {
-		return label + " 默认"
-	}
-	return label
+	return label + ternary(m.CompletionAgentDefault, " 默认", "")
 }
 
 func (a *Controller) hasChannelComponent() bool {
@@ -76,23 +78,13 @@ func (a *Controller) ServiceControlComponent() ServiceComponentView {
 	case m.ControlChecked && !m.ControlReachable:
 		dot, status = "fail", "异常"
 	case m.ControlReachable || m.Snapshot != nil:
-		switch m.State {
-		case "starting":
-			dot, status = "run", "启动中"
-		case "unknown":
-			dot, status = "neutral", "状态未知"
-		case "exited":
-			dot, status = "fail", "服务已退出"
-		case "degraded":
-			dot, status = "fail", "响应异常"
-		default:
+		if meta, ok := serviceStateMeta[m.State]; ok {
+			dot, status = meta[0], meta[1]
+		} else {
 			dot, status = "ok", "已连接"
 		}
 	}
-	compactStatus := status
-	if dot == "ok" && m.HasControlLatency {
-		compactStatus = "已连接 · " + FormatDurationCompact(m.ControlLatencyMs)
-	}
+	compactStatus := ternary(dot == "ok" && m.HasControlLatency, "已连接 · "+FormatDurationCompact(m.ControlLatencyMs), status)
 	var compactParts []string
 	if m.ControlReachable && m.HasControlLatency {
 		compactParts = append(compactParts, "延迟 "+FormatDurationCompact(m.ControlLatencyMs))
@@ -119,11 +111,7 @@ func (a *Controller) ServiceControlComponent() ServiceComponentView {
 			detailParts = append(detailParts, "最近模型生成 "+FormatDurationCompact(*s.RecentProcessingMs))
 		}
 		if s.GenerationReceiptVerified != nil {
-			if *s.GenerationReceiptVerified {
-				detailParts = append(detailParts, "配置回执一致")
-			} else {
-				detailParts = append(detailParts, "配置回执待核对")
-			}
+			detailParts = append(detailParts, ternary(*s.GenerationReceiptVerified, "配置回执一致", "配置回执待核对"))
 		}
 	}
 	if a.config.ProjectControl != nil {
@@ -131,10 +119,7 @@ func (a *Controller) ServiceControlComponent() ServiceComponentView {
 			detailParts = append(detailParts, addr)
 		}
 	}
-	return ServiceComponentView{
-		ID: "control", Name: "接入网关", DotState: dot, StatusText: status, StatusColor: serviceStatusColor(tok, dot),
-		CompactStatus: compactStatus, CompactMetrics: strings.Join(compactParts, " · "), DetailMetrics: strings.Join(detailParts, " · "),
-	}
+	return ServiceComponentView{"control", "接入网关", dot, status, serviceStatusColor(tok, dot), compactStatus, strings.Join(compactParts, " · "), strings.Join(detailParts, " · ")}
 }
 
 func (a *Controller) ServiceChannelComponent() ServiceComponentView {
@@ -155,10 +140,7 @@ func (a *Controller) ServiceChannelComponent() ServiceComponentView {
 	default:
 		dot, status = "warn", "待检查"
 	}
-	compactStatus := status
-	if dot == "ok" && m.HasCompletionLatency {
-		compactStatus = "已连接 · " + FormatDurationCompact(m.CompletionLatencyMs)
-	}
+	compactStatus := ternary(dot == "ok" && m.HasCompletionLatency, "已连接 · "+FormatDurationCompact(m.CompletionLatencyMs), status)
 	var compactParts []string
 	switch {
 	case dot == "ok":
@@ -192,10 +174,7 @@ func (a *Controller) ServiceChannelComponent() ServiceComponentView {
 			detailParts = append(detailParts, u)
 		}
 	}
-	return ServiceComponentView{
-		ID: "channel", Name: "Agent 模型代理", DotState: dot, StatusText: status, StatusColor: serviceStatusColor(tok, dot),
-		CompactStatus: compactStatus, CompactMetrics: strings.Join(compactParts, " · "), DetailMetrics: strings.Join(detailParts, " · "),
-	}
+	return ServiceComponentView{"channel", "Agent 模型代理", dot, status, serviceStatusColor(tok, dot), compactStatus, strings.Join(compactParts, " · "), strings.Join(detailParts, " · ")}
 }
 
 func (a *Controller) ServiceDiskComponent() (ServiceComponentView, bool) {
@@ -209,10 +188,7 @@ func (a *Controller) ServiceDiskComponent() (ServiceComponentView, bool) {
 		dot, compactMetrics, detailMetrics = "fail", fmt.Sprintf("低于 %s 预警线", stopLabel), fmt.Sprintf("低于 %s 预警线，请及时清理磁盘空间", stopLabel)
 	}
 	statusText := FormatBytesGiB(disk.FreeBytes)
-	return ServiceComponentView{
-		ID: "disk", Name: "磁盘空间", DotState: dot, StatusText: statusText, StatusColor: serviceStatusColor(tok, dot),
-		CompactStatus: statusText, CompactMetrics: compactMetrics, DetailMetrics: detailMetrics,
-	}, true
+	return ServiceComponentView{"disk", "磁盘空间", dot, statusText, serviceStatusColor(tok, dot), statusText, compactMetrics, detailMetrics}, true
 }
 
 func (a *Controller) ServiceComponents() []ServiceComponentView {
@@ -229,20 +205,9 @@ func (a *Controller) ServiceComponents() []ServiceComponentView {
 func (a *Controller) ServiceEngineStatus() (dotState, status string, color ui.Color) {
 	tok, m := a.tokens(), a.monitor
 	dotState, status = "neutral", m.EngineStatus
-	switch m.State {
-	case "ready":
-		dotState, status = "ok", "已连接"
-	case "starting":
-		dotState, status = "run", "启动中"
-	case "unknown":
-		dotState, status = "neutral", "状态未知"
-	case "warning":
-		dotState, status = "warn", "短暂波动"
-	case "exited":
-		dotState, status = "fail", "服务已退出"
-	case "degraded":
-		dotState, status = "fail", "响应异常"
-	default:
+	if meta, ok := serviceStateMeta[m.State]; ok {
+		dotState, status = meta[0], meta[1]
+	} else {
 		switch {
 		case m.EngineStatus == "已连接":
 			dotState, status = "ok", "已连接"
@@ -257,10 +222,7 @@ func (a *Controller) ServiceEngineStatus() (dotState, status string, color ui.Co
 
 func (a *Controller) ViewServiceOverview(c *ui.Context) {
 	tok, m := a.tokens(), &a.monitor
-	checkedDesc := ""
-	if !m.LastCheckedAt.IsZero() {
-		checkedDesc = "更新于 " + m.LastCheckedAt.Local().Format("15:04:05")
-	}
+	checkedDesc := ternary(!m.LastCheckedAt.IsZero(), "更新于 "+m.LastCheckedAt.Local().Format("15:04:05"), "")
 	kitui.Group(c, tok, "组件状态", checkedDesc, func() {
 		kitui.SmallButton(c, tok, "重新检查", kitui.IconRefresh, a.health).Disabled(m.Polling)
 	}, func() {
@@ -282,11 +244,7 @@ func (a *Controller) ViewServiceOverview(c *ui.Context) {
 func (a *Controller) serviceMonitorAlerts(c *ui.Context) {
 	tok, m := a.tokens(), &a.monitor
 	if m.State == "exited" || m.State == "degraded" || m.State == "warning" {
-		color := tok.Danger
-		if m.State == "warning" {
-			color = tok.Warning
-		}
-		ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() { kitui.Text(c, tok, m.alertText(), kitui.RoleMeta).TextColor(color).LineHeight(1.5) })
+		paddedMetaRow(c, tok, m.alertText(), ternary(m.State == "warning", tok.Warning, tok.Danger))
 	}
 	if m.Snapshot == nil || m.Snapshot.Summary == nil {
 		return
@@ -294,17 +252,13 @@ func (a *Controller) serviceMonitorAlerts(c *ui.Context) {
 	s := m.Snapshot.Summary
 	if len(s.HookErrors) > 0 {
 		for _, he := range s.HookErrors {
-			ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {
-				kitui.Text(c, tok, formatMonitorHookErrorLine(he), kitui.RoleMeta).TextColor(tok.Warning).LineHeight(1.5)
-			})
+			paddedMetaRow(c, tok, formatMonitorHookErrorLine(he), tok.Warning)
 		}
 	} else if s.HookErrorsCount > 0 {
-		ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {
-			kitui.Text(c, tok, fmt.Sprintf("Hook 未记录（%d 项）：请展开「Agent 连接」核对对应 Agent 状态。", s.HookErrorsCount), kitui.RoleMeta).TextColor(tok.Warning).LineHeight(1.5)
-		})
+		paddedMetaRow(c, tok, fmt.Sprintf("Hook 未记录（%d 项）：请展开「Agent 连接」核对对应 Agent 状态。", s.HookErrorsCount), tok.Warning)
 	}
 	if s.FilteredCount > 0 || len(s.RecentFiltered) > 0 {
-		kitui.Row(c, tok, kitui.RowOptions{Key: "svc-filtered", Title: "因采集规则未采集", Desc: filteredCaptureDescription(s.RecentFiltered), Leading: func() { kitui.StatusDot(c, tok, "warn") }})
+		statusDotRow(c, tok, "svc-filtered", "因采集规则未采集", filteredCaptureDescription(s.RecentFiltered), "warn", nil)
 	}
 }
 
@@ -317,20 +271,11 @@ func (a *Controller) serviceMonitorDetails(c *ui.Context) {
 	kitui.Group(c, tok, "诊断", firstNonEmptyText(m.CopiedNotice, "日志默认收起，已脱敏"), func() {
 		kitui.SmallButton(c, tok, "复制诊断", kitui.IconCopy, func() { c.WriteClipboard(a.ServiceDiagnosticText()); m.CopiedNotice = "已复制诊断信息" }).Label("复制服务诊断")
 	}, func() {
-		rowDesc := fmt.Sprintf("最近 %d 条记录 · 点击展开详情", logCount)
-		if expanded {
-			rowDesc = fmt.Sprintf("最近 %d 条记录 · 点击收起详情", logCount)
-		}
+		rowDesc := fmt.Sprintf("最近 %d 条记录 · 点击%s详情", logCount, ternary(expanded, "收起", "展开"))
 		ui.Column(c.Key("svc-diag-wrap")).FillWidth().Gap(0).Children(func() {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "svc-diag-toggle", Title: "服务日志与诊断信息", Desc: rowDesc, Clickable: true, HideChevron: true,
-				Control: func() {
-					ico := kitui.IconChev
-					if expanded {
-						ico = kitui.IconDown
-					}
-					ui.Icon(c, ico).FontSize(14).TextColor(tok.Text3).Shrink(0)
-				},
+				Control: func() { ui.Icon(c, ternary(expanded, kitui.IconDown, kitui.IconChev)).FontSize(14).TextColor(tok.Text3).Shrink(0) },
 				OnClick: func() {
 					m.Expanded = !m.Expanded
 					if m.Expanded {
@@ -353,29 +298,23 @@ func (a *Controller) serviceMonitorDetails(c *ui.Context) {
 				if len(lines) > 8 {
 					lines = lines[len(lines)-8:]
 				}
-				heading, toggleLabel := "最近服务动态（已脱敏）：", "查看原始日志"
-				if m.ShowRawLogs {
-					heading, toggleLabel = "最近服务原始日志（已脱敏）：", "查看可读摘要"
-				}
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-					kitui.Text(c, tok, heading, kitui.RoleMeta).Grow(1).MinWidth(0)
-					kitui.SmallButton(c, tok, toggleLabel, nil, func() { m.ShowRawLogs = !m.ShowRawLogs })
+					kitui.Text(c, tok, ternary(m.ShowRawLogs, "最近服务原始日志（已脱敏）：", "最近服务动态（已脱敏）："), kitui.RoleMeta).Grow(1).MinWidth(0)
+					kitui.SmallButton(c, tok, ternary(m.ShowRawLogs, "查看可读摘要", "查看原始日志"), nil, func() { m.ShowRawLogs = !m.ShowRawLogs })
 				})
 				ui.Column(c).FillWidth().Padding(sp3).Gap(4).Background(tok.Bg).Border(1, tok.Border).Radius(radius).Children(func() {
 					for _, line := range lines {
-						if m.ShowRawLogs {
-							ui.Text(c, stripANSIEscapes(line)).Font(kitui.FontMono).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text2).LineHeight(1.55)
-							continue
-						}
-						display, level := formatServiceLogLine(line)
-						if display == "" {
-							continue
-						}
-						col := tok.Text2
-						if level == "error" {
-							col = tok.Danger
-						} else if level == "warning" {
-							col = tok.Warning
+						display, col := stripANSIEscapes(line), tok.Text2
+						if !m.ShowRawLogs {
+							var level string
+							if display, level = formatServiceLogLine(line); display == "" {
+								continue
+							}
+							if level == "error" {
+								col = tok.Danger
+							} else if level == "warning" {
+								col = tok.Warning
+							}
 						}
 						ui.Text(c, display).Font(kitui.FontMono).FontSize(fsCaption).FontFeatures("tnum").TextColor(col).LineHeight(1.55)
 					}

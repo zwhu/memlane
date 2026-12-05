@@ -98,59 +98,40 @@ type ServiceMonitorSnapshot struct {
 }
 
 type DualStateSummary struct {
-	Work             *api.InboxWorkCounts
-	GatewayHealthy   bool
-	EngineStarting   bool
-	ExtractionPaused bool
-	EngineFault      bool
-	Pending          int
-	Processing       int
-	Reason           string
+	Work                                                       *api.InboxWorkCounts
+	GatewayHealthy, EngineStarting, ExtractionPaused, EngineFault bool
+	Pending, Processing                                        int
+	Reason                                                     string
 }
 
 type dualStateCacheKey struct {
-	state            string
-	controlChecked   bool
-	controlReachable bool
-	controlErrorKind string
-	lastError        string
-	snapshot         *ServiceMonitorSnapshot
+	state, controlErrorKind, lastError string
+	controlChecked, controlReachable   bool
+	snapshot                           *ServiceMonitorSnapshot
 }
 
 type ServiceMonitorState struct {
-	EngineStatus, CompletionStatus string
-	CompletionEndpoint             string
-	CompletionErrorCode            string
-	CompletionProvider             string
-	CompletionModel                string
-	CompletionAgentDefault         bool
-	State                          string
-	ConsecutiveFailures            int
-	LastLatencyMs                  float64
-	HasLatency                     bool
-	ControlLatencyMs               float64
-	HasControlLatency              bool
-	CompletionLatencyMs            float64
-	HasCompletionLatency           bool
-	LastOKAt                       time.Time
-	LastCheckedAt                  time.Time
-	LastError                      string
-	ControlReachable               bool
-	ControlChecked                 bool
-	ControlError                   string
-	ControlErrorKind               string
-	HealthErrorKind                string
-	Snapshot                       *ServiceMonitorSnapshot
-	Expanded                       bool
-	ShowRawLogs                    bool
-	CopiedNotice                   string
-	Polling                        bool
-	PollEnabled                    bool
-	NextPollAt                     time.Time
-	Request                        uint64
-	dualCacheKey                   dualStateCacheKey
-	dualCacheValid                 bool
-	dualCacheVal                   DualStateSummary
+	EngineStatus, CompletionStatus                       string
+	CompletionEndpoint, CompletionErrorCode              string
+	CompletionProvider, CompletionModel                  string
+	CompletionAgentDefault                               bool
+	State                                                string
+	ConsecutiveFailures                                  int
+	LastLatencyMs, ControlLatencyMs, CompletionLatencyMs float64
+	HasLatency, HasControlLatency, HasCompletionLatency  bool
+	LastOKAt, LastCheckedAt                              time.Time
+	LastError, ControlError                              string
+	ControlReachable, ControlChecked                     bool
+	ControlErrorKind, HealthErrorKind                    string
+	Snapshot                                             *ServiceMonitorSnapshot
+	Expanded, ShowRawLogs                                bool
+	CopiedNotice                                         string
+	Polling, PollEnabled                                 bool
+	NextPollAt                                           time.Time
+	Request                                              uint64
+	dualCacheKey                                         dualStateCacheKey
+	dualCacheValid                                       bool
+	dualCacheVal                                         DualStateSummary
 }
 
 func BoolPtr(v bool) *bool { return &v }
@@ -160,31 +141,23 @@ func (s *ServiceMonitorSnapshot) GatewayHealthy() bool {
 }
 
 func HasServiceMonitorEndpoint(cfg Config) bool {
-	return strings.TrimSpace(cfg.ServiceURL) != "" ||
-		(cfg.ProjectControl != nil && strings.TrimSpace(cfg.ProjectControl.URL) != "")
+	return strings.TrimSpace(cfg.ServiceURL) != "" || (cfg.ProjectControl != nil && strings.TrimSpace(cfg.ProjectControl.URL) != "")
 }
 
 func (s DualStateSummary) QueueCountsText() string {
 	if work := s.Work; work != nil {
 		var parts []string
-		if work.ExtractionBatches > 0 {
-			parts = append(parts, fmt.Sprintf("%d 个提炼批次处理中（%d 条记录）", work.ExtractionBatches, work.ExtractionRecords))
+		add := func(n int, format string, args ...any) {
+			if n > 0 {
+				parts = append(parts, fmt.Sprintf(format, args...))
+			}
 		}
-		if work.ExtractionUnbatched > 0 {
-			parts = append(parts, fmt.Sprintf("%d 条未分批提炼记录处理中", work.ExtractionUnbatched))
-		}
-		if work.ExtractionPending > 0 {
-			parts = append(parts, fmt.Sprintf("%d 条待提炼", work.ExtractionPending))
-		}
-		if work.CaptureProcessing > 0 {
-			parts = append(parts, fmt.Sprintf("%d 条正在投递", work.CaptureProcessing))
-		}
-		if work.CapturePending > 0 {
-			parts = append(parts, fmt.Sprintf("%d 条等待采集", work.CapturePending))
-		}
-		if work.ExtractionUnknown > 0 {
-			parts = append(parts, fmt.Sprintf("%d 条提炼结果待确认", work.ExtractionUnknown))
-		}
+		add(work.ExtractionBatches, "%d 个提炼批次处理中（%d 条记录）", work.ExtractionBatches, work.ExtractionRecords)
+		add(work.ExtractionUnbatched, "%d 条未分批提炼记录处理中", work.ExtractionUnbatched)
+		add(work.ExtractionPending, "%d 条待提炼", work.ExtractionPending)
+		add(work.CaptureProcessing, "%d 条正在投递", work.CaptureProcessing)
+		add(work.CapturePending, "%d 条等待采集", work.CapturePending)
+		add(work.ExtractionUnknown, "%d 条提炼结果待确认", work.ExtractionUnknown)
 		return strings.Join(parts, "，")
 	}
 	if s.Pending == 0 && s.Processing == 0 {
@@ -223,15 +196,9 @@ func classifyHealthError(err error) string {
 	}
 	var httpErr *OfficialHTTPError
 	if errors.As(err, &httpErr) && httpErr != nil {
-		if httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden {
-			return "auth"
-		}
-		return "response"
+		return ternary(httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden, "auth", "response")
 	}
-	if strings.Contains(err.Error(), "official credential unavailable") {
-		return "auth"
-	}
-	return "unreachable"
+	return ternary(strings.Contains(err.Error(), "official credential unavailable"), "auth", "unreachable")
 }
 
 func monitorSnapshotOutcome(snap *ServiceMonitorSnapshot) (string, error) {
@@ -241,43 +208,32 @@ func monitorSnapshotOutcome(snap *ServiceMonitorSnapshot) (string, error) {
 	if snap.GatewayOK != nil && !*snap.GatewayOK {
 		return "degraded", errors.New(firstNonEmptyText(snap.LastError, snap.StartupError, "gateway_not_ready"))
 	}
-	if snap.State == "starting" || snap.EnginePhase == "starting" {
+	switch {
+	case snap.State == "starting" || snap.EnginePhase == "starting":
 		return "starting", nil
-	}
-	if snap.State == "exited" || snap.EnginePhase == "exited" {
+	case snap.State == "exited" || snap.EnginePhase == "exited":
 		return "exited", nil
-	}
-	if snap.State == "degraded" || snap.EnginePhase == "degraded" {
+	case snap.State == "degraded" || snap.EnginePhase == "degraded":
 		return "degraded", errors.New(firstNonEmptyText(snap.LastError, snap.StartupError, "engine_unavailable"))
-	}
-	if snap.EngineOK != nil {
+	case snap.EngineOK != nil:
 		if *snap.EngineOK {
 			return "ready", nil
 		}
 		return "degraded", errors.New(firstNonEmptyText(snap.LastError, snap.StartupError, "engine_not_ready"))
-	}
-	if snap.State == "ready" || snap.EnginePhase == "ready" {
+	case snap.State == "ready" || snap.EnginePhase == "ready":
 		return "ready", nil
 	}
 	return "unknown", nil
 }
 
 func (a *Controller) DualStateSummary() DualStateSummary {
-	m := &a.monitor
-	snap := m.Snapshot
-	key := dualStateCacheKey{
-		state: m.State, controlChecked: m.ControlChecked, controlReachable: m.ControlReachable,
-		controlErrorKind: m.ControlErrorKind, lastError: m.LastError, snapshot: snap,
-	}
+	m, snap := &a.monitor, a.monitor.Snapshot
+	key := dualStateCacheKey{m.State, m.ControlErrorKind, m.LastError, m.ControlChecked, m.ControlReachable, snap}
 	if m.dualCacheValid && m.dualCacheKey == key {
 		return m.dualCacheVal
 	}
-	gatewayHealthy := m.ControlReachable || (!m.ControlChecked && snap.GatewayHealthy())
-	if snap != nil && snap.GatewayOK != nil && !*snap.GatewayOK {
-		gatewayHealthy = false
-	}
-	engineStarting := gatewayHealthy && (m.State == "starting" ||
-		(m.State == "" && snap != nil && (snap.State == "starting" || snap.EnginePhase == "starting")))
+	gatewayHealthy := (m.ControlReachable || (!m.ControlChecked && snap.GatewayHealthy())) && (snap == nil || snap.GatewayOK == nil || *snap.GatewayOK)
+	engineStarting := gatewayHealthy && (m.State == "starting" || (m.State == "" && snap != nil && (snap.State == "starting" || snap.EnginePhase == "starting")))
 	var pending, processing int
 	var work *api.InboxWorkCounts
 	var startupErr, snapLastErr, pauseReason, statusSummary string
@@ -292,19 +248,12 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 	}
 	engineFault := gatewayHealthy && !engineStarting && (m.State == "degraded" || m.State == "exited" ||
 		(snap != nil && (snap.EnginePhase == "degraded" || snap.EnginePhase == "exited" || (snap.EngineOK != nil && !*snap.EngineOK))))
-	extractionPaused := engineFault
-	if hasInbox {
-		extractionPaused = gatewayHealthy && inboxPaused
-	}
+	extractionPaused := ternary(hasInbox, gatewayHealthy && inboxPaused, engineFault)
 	reason := ""
 	if engineStarting || extractionPaused || engineFault {
 		reason = humanDualStateReason(startupErr, statusSummary, snapLastErr, strings.TrimSpace(m.LastError), pauseReason)
 	}
-	summary := DualStateSummary{
-		Work: work, GatewayHealthy: gatewayHealthy, EngineStarting: engineStarting,
-		ExtractionPaused: extractionPaused, EngineFault: engineFault,
-		Pending: pending, Processing: processing, Reason: reason,
-	}
+	summary := DualStateSummary{work, gatewayHealthy, engineStarting, extractionPaused, engineFault, pending, processing, reason}
 	m.dualCacheKey, m.dualCacheVal, m.dualCacheValid = key, summary, true
 	return summary
 }
@@ -359,35 +308,26 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 	if !a.canDispatch() || a.monitor.Polling {
 		return
 	}
-	client := a.client
-	completionURL, setupOnly := a.config.CompletionURL, a.isSetupOnlyRuntime()
+	client, completionURL, setupOnly := a.client, a.config.CompletionURL, a.isSetupOnlyRuntime()
 	controlClient, hasControl := a.accessClient()
 	a.monitor.Request++
 	request := a.monitor.Request
-	a.monitor.Polling = true
-	a.monitor.NextPollAt = time.Now().Add(10 * time.Second)
+	a.monitor.Polling, a.monitor.NextPollAt = true, time.Now().Add(10*time.Second)
 	includeLogs := a.monitor.Expanded || a.monitor.State == "degraded" || a.monitor.State == "exited"
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
+	a.goTimeout(10*time.Second, func(ctx context.Context) func() {
 		var healthErr, controlErr error
 		var latencyMs, controlLatencyMs float64
 		var hasControlLatency bool
 		var snap *ServiceMonitorSnapshot
 		if hasControl {
-			var fetched ServiceMonitorSnapshot
-			path := "/v1/runtime/monitor"
-			if allowLogs && includeLogs {
-				path += "?include_logs=1"
-			}
+			path := ternary(allowLogs && includeLogs, "/v1/runtime/monitor?include_logs=1", "/v1/runtime/monitor")
 			ctrlStarted := time.Now()
+			var fetched ServiceMonitorSnapshot
 			controlErr = controlClient.request(ctx, "GET", path, nil, &fetched)
 			if controlErr == nil {
 				controlLatencyMs = float64(time.Since(ctrlStarted).Microseconds()) / 1000.0
-				hasControlLatency, snap = true, &fetched
-				latencyMs = controlLatencyMs
+				hasControlLatency, snap, latencyMs = true, &fetched, controlLatencyMs
 				if snap.LatencyMs != nil {
 					latencyMs = *snap.LatencyMs
 				}
@@ -418,9 +358,7 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 			cc := Client{Config: Config{ServiceURL: completionURL}, HTTP: client.HTTP}
 			started := time.Now()
 			if body, e := cc.request(ctx, "GET", "/health", nil); e == nil {
-				completionLatencyMs = float64(time.Since(started).Microseconds()) / 1000.0
-				hasCompletionLatency = true
-				completion = "端点已连接（登录状态以实际请求为准）"
+				completionLatencyMs, hasCompletionLatency, completion = float64(time.Since(started).Microseconds())/1000.0, true, "端点已连接（登录状态以实际请求为准）"
 				_ = json.Unmarshal(body, &completionPayload)
 			} else {
 				completion = e.Error()
@@ -435,16 +373,14 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 			err := controlClient.request(ctx, "GET", "/v1/completion/health", nil, &completionPayload)
 			switch {
 			case err == nil:
-				completionLatencyMs = float64(time.Since(started).Microseconds()) / 1000.0
-				hasCompletionLatency = true
+				completionLatencyMs, hasCompletionLatency = float64(time.Since(started).Microseconds())/1000.0, true
 				completion, completionEndpoint = "端点已连接（登录状态以实际请求为准）", controlClient.Config.URL
 			case IsControlErrorCode(err, http.StatusServiceUnavailable, "bridge_inactive"):
 				completion, completionEndpoint = CompletionInactiveStatus, controlClient.Config.URL
 			case IsControlErrorCode(err, http.StatusNotFound, "not_configured"):
 				completion, completionEndpoint = "未配置", ""
 			case isControlStatus(err, http.StatusNotFound):
-				normComp := strings.TrimRight(strings.TrimSpace(completionURL), "/")
-				normCtrl := strings.TrimRight(strings.TrimSpace(controlClient.Config.URL), "/")
+				normComp, normCtrl := normalizeControlURL(completionURL), normalizeControlURL(controlClient.Config.URL)
 				if normComp != "" && normComp != normCtrl {
 					probeStandalone()
 				} else if normComp != "" {
@@ -461,22 +397,21 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 			probeStandalone()
 		}
 
-		a.dispatch(func() {
+		return func() {
 			if request != a.monitor.Request {
 				return
 			}
 			a.monitor.CompletionEndpoint, a.monitor.CompletionErrorCode = completionEndpoint, completionErrorCode
 			if strings.HasPrefix(completion, "端点已连接") {
-				a.monitor.CompletionProvider = strings.TrimSpace(completionPayload.Provider)
-				a.monitor.CompletionModel = strings.TrimSpace(completionPayload.Model)
+				a.monitor.CompletionProvider, a.monitor.CompletionModel = strings.TrimSpace(completionPayload.Provider), strings.TrimSpace(completionPayload.Model)
 				rawDefault := strings.TrimSpace(string(completionPayload.AgentDefault))
 				a.monitor.CompletionAgentDefault = rawDefault != "" && rawDefault != "null" && rawDefault != "false" && rawDefault != "{}"
 			} else {
 				a.monitor.CompletionProvider, a.monitor.CompletionModel, a.monitor.CompletionAgentDefault = "", "", false
 			}
 			a.ApplyServiceMonitorResult(time.Now(), healthErr, latencyMs, completion, completionLatencyMs, hasCompletionLatency, hasControl, snap, controlErr, controlLatencyMs, hasControlLatency)
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) ApplyServiceMonitorResult(now time.Time, healthErr error, latencyMs float64, completion string, completionLatencyMs float64, hasCompletionLatency bool, hasControl bool, snap *ServiceMonitorSnapshot, controlErr error, controlLatencyMs float64, hasControlLatency bool) {
@@ -484,16 +419,10 @@ func (a *Controller) ApplyServiceMonitorResult(now time.Time, healthErr error, l
 	prevEngineReady := m.State == "ready"
 	m.CompletionStatus, m.Polling, m.LastCheckedAt = completion, false, now
 	m.ControlChecked, m.ControlReachable = hasControl, hasControl && controlErr == nil
-	if m.ControlReachable && hasControlLatency {
-		m.ControlLatencyMs, m.HasControlLatency = controlLatencyMs, true
-	} else {
-		m.ControlLatencyMs, m.HasControlLatency = 0, false
-	}
-	if strings.HasPrefix(completion, "端点已连接") && hasCompletionLatency {
-		m.CompletionLatencyMs, m.HasCompletionLatency = completionLatencyMs, true
-	} else {
-		m.CompletionLatencyMs, m.HasCompletionLatency = 0, false
-	}
+	m.HasControlLatency = m.ControlReachable && hasControlLatency
+	m.ControlLatencyMs = ternary(m.HasControlLatency, controlLatencyMs, 0)
+	m.HasCompletionLatency = strings.HasPrefix(completion, "端点已连接") && hasCompletionLatency
+	m.CompletionLatencyMs = ternary(m.HasCompletionLatency, completionLatencyMs, 0)
 	if hasControl && controlErr != nil {
 		m.ControlError, m.ControlErrorKind = controlplane.RedactSecretText(controlErr.Error()), classifyControlError(controlErr)
 	} else {
@@ -564,7 +493,7 @@ func FormatBytesGiB(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/
 func FormatBytesCompact(b int64) string {
 	switch {
 	case b >= 1024*1024*1024:
-		return fmt.Sprintf("%.1f GiB", float64(b)/(1024*1024*1024))
+		return FormatBytesGiB(b)
 	case b >= 1024*1024:
 		return fmt.Sprintf("%.1f MB", float64(b)/(1024*1024))
 	case b >= 1024:
@@ -585,15 +514,11 @@ func FormatDurationCompact(ms float64) string {
 }
 
 func SanitizedMonitorURL(raw string) string {
-	if raw == "" {
-		return "未配置"
+	if u, err := url.Parse(raw); err == nil && raw != "" && u.Host != "" {
+		u.User, u.RawQuery, u.Fragment = nil, "", ""
+		return u.String()
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return "未配置"
-	}
-	u.User, u.RawQuery, u.Fragment = nil, "", ""
-	return u.String()
+	return "未配置"
 }
 
 var (
@@ -608,13 +533,9 @@ var (
 	neighborhoodRe     = regexp.MustCompile(`^Neighborhood retrieval \(1-hop\):\s*(\d+)\s+nodes and\s*(\d+)\s+edges in\s*([^\s]+)$`)
 	recallRe           = regexp.MustCompile(`^recall:\s*(\d+)\s+results across\b`)
 	humanEngineTasks   = map[string]string{
-		"build_document_index":          "建立文档索引",
-		"load_dataset_content":          "加载项目内容",
-		"add_data_points":               "写入知识图谱节点",
-		"extract_graph_and_summarize":   "提炼图谱与摘要",
-		"find_indexed_chunks":           "检查已索引片段",
-		"extract_chunks_from_documents": "切分文档片段",
-		"classify_documents":            "分类文档",
+		"build_document_index": "建立文档索引", "load_dataset_content": "加载项目内容",
+		"add_data_points": "写入知识图谱节点", "extract_graph_and_summarize": "提炼图谱与摘要",
+		"find_indexed_chunks": "检查已索引片段", "extract_chunks_from_documents": "切分文档片段", "classify_documents": "分类文档",
 	}
 )
 
@@ -629,19 +550,19 @@ func formatServiceLogTimestamp(raw string) string {
 	return unknownEventTime
 }
 
-func humanEngineTask(name string) string {
-	if label, ok := humanEngineTasks[name]; ok {
-		return label
-	}
-	return name
-}
+func humanEngineTask(name string) string { return firstNonEmptyText(humanEngineTasks[name], name) }
 
 func translateEngineInfoMessage(msg string) string {
+	switch {
+	case msg == "improve: global context index updated":
+		return "全局上下文索引已更新"
+	case strings.HasPrefix(msg, "Skipping startup recovery for "):
+		return "跳过启动恢复（存在进行中的提炼任务）"
+	case pipelineCompleteRe.MatchString(msg):
+		return "记忆提炼管线完成一条记录"
+	}
 	if m := routingIndexRe.FindStringSubmatch(msg); m != nil {
-		if m[1] == "0" && m[2] == "0" {
-			return "更新项目索引路由（无变更）"
-		}
-		return fmt.Sprintf("更新项目索引路由（写入 %s 条，移除 %s 条）", m[1], m[2])
+		return ternary(m[1] == "0" && m[2] == "0", "更新项目索引路由（无变更）", fmt.Sprintf("更新项目索引路由（写入 %s 条，移除 %s 条）", m[1], m[2]))
 	}
 	if m := taskStartedRe.FindStringSubmatch(msg); m != nil {
 		return "开始后台任务：" + humanEngineTask(m[1])
@@ -649,20 +570,11 @@ func translateEngineInfoMessage(msg string) string {
 	if m := taskCompletedRe.FindStringSubmatch(msg); m != nil {
 		return "完成后台任务：" + humanEngineTask(m[1])
 	}
-	if pipelineCompleteRe.MatchString(msg) {
-		return "记忆提炼管线完成一条记录"
-	}
-	if msg == "improve: global context index updated" {
-		return "全局上下文索引已更新"
-	}
 	if m := neighborhoodRe.FindStringSubmatch(msg); m != nil {
 		return fmt.Sprintf("图谱关联检索（%s 个节点、%s 条关系，耗时 %s）", m[1], m[2], m[3])
 	}
 	if m := recallRe.FindStringSubmatch(msg); m != nil {
 		return fmt.Sprintf("记忆召回完成（命中 %s 条）", m[1])
-	}
-	if strings.HasPrefix(msg, "Skipping startup recovery for ") {
-		return "跳过启动恢复（存在进行中的提炼任务）"
 	}
 	return msg
 }
@@ -672,11 +584,8 @@ func formatStructuredServiceLog(cleaned string) (string, string, bool) {
 		return "", "", false
 	}
 	var entry struct {
-		Event       string   `json:"event"`
-		At          string   `json:"at"`
-		ElapsedMs   *float64 `json:"elapsed_ms"`
-		BackendKind string   `json:"backend_kind"`
-		Component   string   `json:"component"`
+		Event, At, BackendKind, Component string
+		ElapsedMs                         *float64 `json:"elapsed_ms"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &entry); err != nil || entry.Event == "" {
 		return "", "", false
@@ -697,11 +606,7 @@ func formatStructuredServiceLog(cleaned string) (string, string, bool) {
 		parts = append(parts, entry.Component)
 	}
 	if entry.ElapsedMs != nil {
-		if *entry.ElapsedMs >= 1000 {
-			parts = append(parts, fmt.Sprintf("耗时 %.1fs", *entry.ElapsedMs/1000.0))
-		} else {
-			parts = append(parts, fmt.Sprintf("耗时 %.0f ms", *entry.ElapsedMs))
-		}
+		parts = append(parts, ternary(*entry.ElapsedMs >= 1000, fmt.Sprintf("耗时 %.1fs", *entry.ElapsedMs/1000.0), fmt.Sprintf("耗时 %.0f ms", *entry.ElapsedMs)))
 	}
 	detail := "完成处理请求"
 	if len(parts) > 0 {
@@ -723,18 +628,14 @@ func formatServiceLogLine(raw string) (string, string) {
 		if lm := structlogLoggerRe.FindStringSubmatch(msg); lm != nil && lm[1] != "REDACTED" {
 			msg = strings.TrimSpace(msg[:len(msg)-len(lm[0])])
 		}
-		level, levelLabel := "info", "正常"
-		switch rawLevel {
-		case "warning", "warn":
-			level, levelLabel = "warning", "警告"
-		case "error", "critical":
-			level, levelLabel = "error", "错误"
-		case "debug":
-			level, levelLabel = "debug", "调试"
-		default:
-			msg = translateEngineInfoMessage(msg)
+		meta, ok := map[string][2]string{
+			"warning": {"warning", "警告"}, "warn": {"warning", "警告"},
+			"error": {"error", "错误"}, "critical": {"error", "错误"}, "debug": {"debug", "调试"},
+		}[rawLevel]
+		if !ok {
+			meta, msg = [2]string{"info", "正常"}, translateEngineInfoMessage(msg)
 		}
-		return fmt.Sprintf("%s · %s · %s", ts, levelLabel, msg), level
+		return fmt.Sprintf("%s · %s · %s", ts, meta[1], msg), meta[0]
 	}
 	lower, level := strings.ToLower(cleaned), ""
 	switch {
@@ -770,10 +671,7 @@ func plainServiceLogParts(cleaned string) (string, string) {
 }
 
 func formatMonitorHookErrorLine(e MonitorHookError) string {
-	agentLabel := "Agent"
-	if e.Kind != "" {
-		agentLabel = connectionName(e.Kind)
-	}
+	agentLabel := ternary(e.Kind != "", connectionName(e.Kind), "Agent")
 	reason := firstNonEmptyText(hookErrorSummary(&AgentHookError{ErrorType: e.ErrorType, Reason: e.Reason}), "未记录原因")
 	return fmt.Sprintf("Hook 未记录（%s · %s）：%s", agentLabel, formatUnixTimeLocal(e.At), reason)
 }
@@ -803,9 +701,8 @@ func (a *Controller) ServiceSummary() string {
 func (a *Controller) ServiceDiagnosticText() string {
 	m := a.monitor
 	var b strings.Builder
-	fmt.Fprintf(&b, "记忆引擎状态: %s\n", firstNonEmptyText(m.State, m.EngineStatus))
-	fmt.Fprintf(&b, "服务地址: %s\n", SanitizedMonitorURL(a.config.ServiceURL))
-	fmt.Fprintf(&b, "最近检查时间：%s\n最近正常时间：%s\n", m.checkedTime(), m.lastOKTime())
+	fmt.Fprintf(&b, "记忆引擎状态: %s\n服务地址: %s\n最近检查时间：%s\n最近正常时间：%s\n",
+		firstNonEmptyText(m.State, m.EngineStatus), SanitizedMonitorURL(a.config.ServiceURL), m.checkedTime(), m.lastOKTime())
 	if m.HasLatency {
 		fmt.Fprintf(&b, "健康检查延迟: %.1f ms\n", m.LastLatencyMs)
 	}
@@ -817,11 +714,7 @@ func (a *Controller) ServiceDiagnosticText() string {
 	}
 	if m.ControlChecked {
 		if m.ControlReachable {
-			if m.HasControlLatency {
-				fmt.Fprintf(&b, "接入网关状态: 已连接 (延迟 %.1f ms)\n", m.ControlLatencyMs)
-			} else {
-				b.WriteString("接入网关状态: 已连接\n")
-			}
+			b.WriteString(ternary(m.HasControlLatency, fmt.Sprintf("接入网关状态: 已连接 (延迟 %.1f ms)\n", m.ControlLatencyMs), "接入网关状态: 已连接\n"))
 		} else if m.ControlError != "" {
 			fmt.Fprintf(&b, "接入网关状态: 异常 (%s)\n", m.ControlError)
 		}
@@ -923,10 +816,9 @@ func formatAutoCaptureStatus(enabled bool, updatedAt, actor, reason string) (tit
 		return "自动采集已开启 · 正常", desc, "ok"
 	}
 	why := "原因未记录"
-	switch {
-	case actor == "system":
+	if actor == "system" {
 		why = "由系统暂停"
-	case reason == "user_disabled" || actor == "user":
+	} else if reason == "user_disabled" || actor == "user" {
 		why = "由用户关闭"
 	}
 	return "自动采集已关闭", fmt.Sprintf("自动采集已暂停 · %s · %s；关闭期间的新会话不会自动采集，开启右侧开关可恢复。", ts, why), "neutral"
@@ -941,41 +833,27 @@ func readableFailure(raw, fallback string) string {
 			return fallback
 		}
 	}
-	if han {
-		return raw
-	}
-	return fallback
+	return ternary(han, raw, fallback)
 }
 
 func formatInboxFailureUI(rawErr, lastErrorAt string, recent []api.InboxFailure) (headline, detail, tech string) {
-	headline = readableFailure(rawErr, "采集记录暂未处理完成")
-	detail = "点击右侧「一键重试」重新处理，或展开技术详情排查。"
+	headline, detail = readableFailure(rawErr, "采集记录暂未处理完成"), "点击右侧「一键重试」重新处理，或展开技术详情排查。"
 	var diagnostics []string
 	if len(recent) > 0 {
-		failure := recent[0]
-		if failure.Summary != "" {
-			headline = failure.Summary
-		}
-		if lastErrorAt == "" {
-			lastErrorAt = failure.LastErrorAt
-		}
-		if failure.NextAction != "" {
-			detail = failure.NextAction
-		}
+		f0 := recent[0]
+		headline = firstNonEmptyText(f0.Summary, headline)
+		lastErrorAt = firstNonEmptyText(lastErrorAt, f0.LastErrorAt)
+		detail = firstNonEmptyText(f0.NextAction, detail)
 		for _, f := range recent {
 			attempt := ""
 			if f.ExtractAttemptID != "" {
-				attempt = "\n提炼尝试 " + f.ExtractAttemptID
-				if f.ExtractFailedPhase != "" {
-					attempt += " · " + f.ExtractFailedPhase
-				}
+				attempt = "\n提炼尝试 " + f.ExtractAttemptID + ternary(f.ExtractFailedPhase != "", " · "+f.ExtractFailedPhase, "")
 			}
 			technical := controlplane.RedactSecretText(f.LastError)
 			if f.ErrorCode != "" && !strings.Contains(technical, f.ErrorCode) {
 				technical = f.ErrorCode + " · " + technical
 			}
-			diagnostics = append(diagnostics, fmt.Sprintf("%s · 尝试 %d 次 · %s%s\n%s", f.ID, f.Attempts,
-				formatEventTimeLocal(f.LastErrorAt), attempt, technical))
+			diagnostics = append(diagnostics, fmt.Sprintf("%s · 尝试 %d 次 · %s%s\n%s", f.ID, f.Attempts, formatEventTimeLocal(f.LastErrorAt), attempt, technical))
 		}
 	} else if rawErr != "" {
 		if strings.Contains(rawErr, "official_extract_failed") {
@@ -987,11 +865,7 @@ func formatInboxFailureUI(rawErr, lastErrorAt string, recent []api.InboxFailure)
 }
 
 func formatFilteredCaptureLine(ev api.CaptureFilterEvent) string {
-	line := formatEventTimeLocal(ev.OccurredAt) + " · " + ev.Reason
-	if ev.NextAction != "" {
-		line += " " + ev.NextAction
-	}
-	return line
+	return formatEventTimeLocal(ev.OccurredAt) + " · " + ev.Reason + ternary(ev.NextAction != "", " "+ev.NextAction, "")
 }
 
 func filteredCaptureDescription(events []api.CaptureFilterEvent) string {
@@ -1002,16 +876,16 @@ func filteredCaptureDescription(events []api.CaptureFilterEvent) string {
 }
 
 func monitorDisplayTime(iso string, unix float64, observed time.Time) string {
-	if iso != "" {
+	switch {
+	case iso != "":
 		return formatEventTimeLocal(iso)
-	}
-	if unix > 0 {
+	case unix > 0:
 		return formatUnixTimeLocal(unix)
-	}
-	if !observed.IsZero() {
+	case !observed.IsZero():
 		return observed.Local().Format(eventTimeLayout)
+	default:
+		return unknownEventTime
 	}
-	return unknownEventTime
 }
 
 func (m *ServiceMonitorState) checkedTime() string {
@@ -1045,12 +919,8 @@ func (m *ServiceMonitorState) alertText() string {
 	}
 	action, ts := "请展开服务日志核对原因，必要时手动重启服务。", m.checkedTime()
 	if snap := m.Snapshot; snap != nil && (m.State == "exited" && snap.State == "exited" || m.State != "exited" && snap.State == "degraded") {
-		if snap.StatusSummary != "" {
-			cause = snap.StatusSummary
-		}
-		if snap.NextAction != "" {
-			action = snap.NextAction
-		}
+		cause = firstNonEmptyText(snap.StatusSummary, cause)
+		action = firstNonEmptyText(snap.NextAction, action)
 		if snap.LastErrorAt != "" {
 			ts = formatEventTimeLocal(snap.LastErrorAt)
 		} else if m.State == "exited" {
