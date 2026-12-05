@@ -24,9 +24,6 @@ func runSetup(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if len(args) == 0 {
 		args = []string{"help"}
 	}
-	if args[0] == "migrate-v30" {
-		return runMigrateV30(ctx, args[1:], stdout)
-	}
 	if args[0] == "uninstall" {
 		return runUninstall(ctx, args[1:], stdout, stderr)
 	}

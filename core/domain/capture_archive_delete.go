@@ -34,9 +34,9 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 		if err := tx.QueryRowContext(ctx, `SELECT count(*)>0,
 			coalesce(max(entry_id<>'' OR capture_phase IN ('claimed','failed','historical_unknown')
 				OR native_idem_key<>'' AND capture_phase='saved' AND delivery_purpose<>'archive_only'
-				OR archive_state='legacy_missing'),0),
+				OR archive_state<>'available'),0),
 			coalesce(max(coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),json_extract(payload_json,'$.engine_user_id'),'')<>''),0)
-			FROM messages WHERE `+unifiedArchiveScope+` AND archive_state IN ('available','legacy_missing')`, a.args()...).
+			FROM messages WHERE `+unifiedArchiveScope+` AND archive_state NOT IN ('','deleted')`, a.args()...).
 			Scan(&existing, &delivered, &alternativeOwner); err != nil {
 			return err
 		}
@@ -56,7 +56,7 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 			}
 		}
 		datasets, err := readStringGatewayRows(ctx, tx, `SELECT DISTINCT dataset_id FROM messages WHERE `+unifiedArchiveScope+
-			` AND archive_state IN ('available','legacy_missing')`, a.args()...)
+			` AND archive_state NOT IN ('','deleted')`, a.args()...)
 		if err != nil {
 			return err
 		}
@@ -67,7 +67,7 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 			meta_json=json_set(json_remove(meta_json,'$.archive_title','$.auxiliary_stop_hash','$.auxiliary_answer_hash',
 				'$.auxiliary_question_hash'),'$.archive_cleanup_state',?1)
 			WHERE memlane_catalog_identity(dataset_id)=?3 AND session_id=?4 AND agent_id=?5 AND user_id=?6
-			AND archive_state IN ('available','legacy_missing','deleted')`, args...); err != nil {
+			AND archive_state<>''`, args...); err != nil {
 			return err
 		}
 		for _, dataset := range datasets {
@@ -84,7 +84,7 @@ func unifiedArchiveCleanupAmbiguous(ctx context.Context, db sqlReader, a Capture
 	args := append([]any{a.SessionID}, a.args()...)
 	args = append(args, a.SessionID, CatalogIdentityKey(a.DatasetID), a.AgentID, a.UserID)
 	err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND NOT (`+unifiedArchiveScope+`)
-		AND (entry_id<>'' OR capture_phase IN ('claimed','historical_unknown','saved') OR archive_state='legacy_missing'))
+		AND (entry_id<>'' OR capture_phase IN ('claimed','historical_unknown','saved') OR archive_state NOT IN ('','available','deleted')))
 		OR EXISTS(SELECT 1 FROM sessions WHERE session_id=? AND status<>'deleted'
 			AND (memlane_catalog_identity(dataset_id)<>? OR agent_id<>? OR user_id<>?))`, args...).Scan(&ambiguous)
 	return

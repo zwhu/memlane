@@ -38,7 +38,7 @@ func RecomputeSessionSummaryTx(ctx context.Context, tx *sql.Tx, datasetID, sessi
 	}
 	if err := execSQL(ctx, tx, `WITH archived AS (
 		SELECT *,memlane_v30_sort(event_at) AS sort_key FROM messages WHERE dataset_id=? AND session_id=?
-		AND kind IN ('capture_qa','capture_trace') AND archive_state IN ('available','legacy_missing')
+		AND kind IN ('capture_qa','capture_trace') AND archive_state='available'
 	), times AS (
 		SELECT DISTINCT agent_id,user_id,
 			first_value(event_at) OVER timeline AS last_at,

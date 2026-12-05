@@ -412,7 +412,7 @@ func UntaggedSessionsForTitles(ctx context.Context, db sqlReader, idsJSON string
 	return readGatewayRows(ctx, db, `WITH wanted(id) AS (SELECT value FROM json_each(?))
 		SELECT dataset_id,session_id,user_id FROM sessions WHERE agent_id='' AND status<>'deleted' AND session_id IN wanted
 		UNION SELECT memlane_catalog_identity(dataset_id),session_id,user_id FROM messages
-		WHERE archive_state IN ('available','legacy_missing') AND agent_id='' AND session_id IN wanted`,
+		WHERE archive_state='available' AND agent_id='' AND session_id IN wanted`,
 		func(row scanner) (item UntaggedSession, err error) {
 			err = row.Scan(&item.DatasetID, &item.SessionID, &item.UserID)
 			return

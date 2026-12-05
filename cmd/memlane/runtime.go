@@ -230,7 +230,7 @@ func refuseLegacyRuntimeStore(ctx context.Context, root string) error {
 	}
 	for _, path := range []string{current, filepath.Join(root, "memory.sqlite3")} {
 		if _, err := os.Lstat(path); err == nil {
-			return fmt.Errorf("pre-v30 database requires memlane setup migrate-v30 before startup: %w", domain.ErrConflict)
+			return fmt.Errorf("unsupported native store; expected a v30 database: %w", domain.ErrConflict)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}

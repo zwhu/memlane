@@ -2,24 +2,8 @@ package domain
 
 import (
 	"database/sql"
-	"os"
-	"reflect"
 	"testing"
-
-	"github.com/zwhu/memlane/core/domain/legacymigrate"
 )
-
-func restoreV27FileReadObjects(t *testing.T, tx *sql.Tx, version int) error {
-	t.Helper()
-	ddl, err := os.ReadFile("testdata/v27_file_read_objects.sql")
-	if err != nil {
-		return err
-	}
-	if err := execSQL(t.Context(), tx, string(ddl)); err != nil {
-		return err
-	}
-	return legacymigrate.PublishVersion(t.Context(), tx, version, NowUTCNS())
-}
 
 func retirementSnapshot(t *testing.T, db *sql.DB, query string, args ...any) [][]any {
 	t.Helper()
@@ -40,18 +24,6 @@ func retirementSnapshot(t *testing.T, db *sql.DB, query string, args ...any) [][
 	}
 	must(t, rows.Err())
 	return snapshot
-}
-
-func retirementEqual(t *testing.T, before, after [][]any) {
-	t.Helper()
-	if len(before) != len(after) {
-		t.Fatalf("row count changed from %d to %d", len(before), len(after))
-	}
-	for i := range before {
-		if !reflect.DeepEqual(before[i], after[i]) {
-			t.Fatalf("row %d changed\nbefore: %v\nafter:  %v", i, before[i], after[i])
-		}
-	}
 }
 
 func retirementExec(t *testing.T, db *sql.DB, query string, args ...any) {

@@ -249,11 +249,11 @@ func resolveArchiveDatasetSpellings(ctx context.Context, db sqlRead, refs []data
 	}
 	const q = `WITH RECURSIVE raw_ds(dataset_id) AS (
 		SELECT MIN(dataset_id) FROM messages
-		WHERE archive_state IN ('available','legacy_missing')
+		WHERE archive_state='available'
 		UNION ALL
 		SELECT (
 			SELECT MIN(m.dataset_id) FROM messages m
-			WHERE m.archive_state IN ('available','legacy_missing')
+			WHERE m.archive_state='available'
 			  AND m.dataset_id > raw_ds.dataset_id
 		)
 		FROM raw_ds WHERE raw_ds.dataset_id IS NOT NULL

@@ -345,7 +345,7 @@ func insertUnifiedMessage(ctx context.Context, tx *sql.Tx, m UnifiedMessage, row
 	if err != nil {
 		return err
 	}
-	if m.ArchiveState == "available" || m.ArchiveState == "legacy_missing" {
+	if m.ArchiveState == "available" {
 		return RecomputeSessionSummaryTx(ctx, tx, m.DatasetID, m.SessionID)
 	}
 	return nil

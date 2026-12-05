@@ -219,9 +219,9 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 				if userID := q.Get("user_id"); userID != "" {
 					filterUser := agentID != ""
 					if !filterUser {
-						// Archived children belong to the parent's subject. A unique legacy parent may have cross-user children.
+						// Archived children and ambiguous parent sessions require user scoping.
 						if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-							SELECT 1 FROM messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND archive_state IN ('available','legacy_missing')
+							SELECT 1 FROM messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND archive_state NOT IN ('','deleted')
 						) OR (SELECT COUNT(DISTINCT user_id) > 1 FROM sessions WHERE status<>'deleted' AND dataset_id=? AND session_id=?)`,
 							dataset, parent, dataset, parent).Scan(&filterUser); err != nil {
 							return err
@@ -372,13 +372,6 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 	return rawItem{}, domain.ErrNotFound
 }
 
-func (s *Server) hasLegacySessionProvenance(ctx context.Context, dataset, sessionID string) bool {
-	var exists bool
-	_ = s.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memories WHERE dataset_id=? AND session_id=? AND lifecycle_state<>'deleted')`,
-		dataset, sessionID).Scan(&exists)
-	return exists
-}
-
 func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	ds := strings.TrimSpace(q.Get("dataset_id"))
@@ -424,9 +417,6 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	historyAvailable := false
 	historyMissingReason := "expired_or_missing"
-	if !catalogFound && s.hasLegacySessionProvenance(ctx, ds, sid) {
-		historyMissingReason = "legacy_missing"
-	}
 	reader := s.sessionHistoryReader()
 	var historyCursor string
 	if sess.Archived {
@@ -437,13 +427,11 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		historyAvailable = history.MsgCount > 0 || history.ToolCalls > 0
-		historyMissingReason = "legacy_missing"
 	} else if q.Get("history_cursor") != "" {
 		writeDomainError(w, domain.ErrNotFound)
 		return
 	}
-	// Never query cache.db without a verified catalog_sessions row: an empty
-	// UserID would scan globally across datasets/users in cache.db.
+	// Require a catalog session before querying the engine to keep history scoped.
 	if catalogFound && !sess.Archived && reader != nil {
 		readResult, readErr := reader.ReadSessionHistory(ctx, engine.SessionHistoryRequest{
 			DatasetID:   sess.DatasetID,
@@ -584,19 +572,6 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	item, err := s.lookupRawSession(ctx, ds, sid, q.Get("user_id"), q.Get("agent_id"))
-	if errors.Is(err, domain.ErrNotFound) && s.hasLegacySessionProvenance(ctx, ds, sid) {
-		var hidden bool
-		if err := s.store.Reader().QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1) AND session_id=?2 AND archive_state='deleted')`, ds, sid).Scan(&hidden); err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		item, err = rawItem{Kind: "session", DatasetID: ds, SessionID: sid, UserID: q.Get("user_id"), IsTopLevel: true}, nil
-		if hidden {
-			writeJSON(w, http.StatusOK, item)
-			return
-		}
-	}
 	if writeDomainError(w, err) {
 		return
 	}

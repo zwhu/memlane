@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
+	_ "modernc.org/sqlite"
 )
 
 const v30MessageUser = `coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)`

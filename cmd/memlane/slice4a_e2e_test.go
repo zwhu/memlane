@@ -147,8 +147,18 @@ func TestInSessionRememberEndToEnd(t *testing.T) {
 	if !slices.ContainsFunc(rawRecalled.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == "rawqa:"+main }) {
 		t.Fatalf("in_session_pending QA %q was absent from recall: %+v", main, rawRecalled.Hits)
 	}
-	if inspected, err := domain.InspectV30(ctx, root, true); err != nil {
-		t.Fatalf("InspectV30(verify=true) failed on in_session_pending QA: %+v err=%v", inspected, err)
+	rows, err := store.Reader().QueryContext(ctx, "PRAGMA foreign_key_check")
+	require(err)
+	violated := rows.Next()
+	require(rows.Err())
+	require(rows.Close())
+	if violated {
+		t.Fatal("foreign_key_check reported a violation on in_session_pending QA")
+	}
+	var integrity string
+	require(store.Reader().QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity))
+	if integrity != "ok" {
+		t.Fatalf("integrity_check on in_session_pending QA: %s", integrity)
 	}
 	first := remember("live", "first", "", []string{main}, "saved")
 	phase(main, "in_session_committed")
