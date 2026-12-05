@@ -31,16 +31,12 @@ func TestKnowledgeAPIFiltersSortWindowAndRefreshPolicy(t *testing.T) {
 	c := KnowledgeController{KnowledgeDeps: KnowledgeDeps{Client: client}}
 	page, err := c.List(t.Context(), api.KnowledgePageOptions{ProjectID: "p", Sort: "recall", Category: "state",
 		RecallAgentID: "agent", RecallEventID: "event"})
-	if err != nil || page.CatalogVersion != "v2" {
-		t.Fatalf("page: %+v, %v", page, err)
-	}
+	reqf(t, !(err != nil || page.CatalogVersion != "v2"), "page: %+v, %v", page, err)
 	key := func(i api.CatalogItem) string { return i.DocID }
 	keep := FilterKnowledge(page.Items, KnowledgeFilter{"state", map[string]bool{"older": true, "newer": true, "other": true}}, key,
 		func(i api.CatalogItem) string { return i.Category })
 	SortByRecalls(keep, true, key, func(i api.CatalogItem) string { return i.EffectiveDate }, func(i api.CatalogItem) int64 { return int64(i.RecallCount) })
-	if len(keep) != 2 || keep[0].DocID != "older" {
-		t.Fatalf("filter/sort: %+v", keep)
-	}
+	reqf(t, !(len(keep) != 2 || keep[0].DocID != "older"), "filter/sort: %+v", keep)
 	if day, ok := KnowledgeDay(time.FixedZone("UTC+8", 8*3600), "2026-11-25T19:00:00Z", "2026-11-20", "2026-11-21"); !ok || day != "2026-11-20" {
 		t.Fatalf("locked reading date = %s", day)
 	}
@@ -88,8 +84,6 @@ func readingTestClient(t *testing.T, h http.HandlerFunc) *api.Client {
 		t.Fatal(err)
 	}
 	client, err := api.NewClient(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	req(t, err == nil, err)
 	return client
 }

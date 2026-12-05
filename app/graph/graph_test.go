@@ -25,9 +25,7 @@ func TestGraphPayloadFormatsAndLimits(t *testing.T) {
 	standard := `{"nodes":[{"id":"a","label":"Alpha"},{"id":"b"}],"edges":[{"source":"a","target":"b","relationship":"calls"}]}`
 	for _, raw := range []string{pinned, standard} {
 		payload, err := DecodePayload(json.RawMessage(raw))
-		if err != nil || len(payload.nodes) != 2 || !strings.Contains(string(payload.raw), `"color_maps"`) || !strings.Contains(string(payload.raw), `"links"`) {
-			t.Fatalf("decode %s: %+v %v", raw, payload, err)
-		}
+		reqf(t, !(err != nil || len(payload.nodes) != 2 || !strings.Contains(string(payload.raw), `"color_maps"`) || !strings.Contains(string(payload.raw), `"links"`)), "decode %s: %+v %v", raw, payload, err)
 	}
 	for _, raw := range []string{
 		`null`, `{"nodes":`, `{"nodes":[]}`,
@@ -97,9 +95,7 @@ func TestValidateAssets(t *testing.T) {
 				tc.change(files)
 			}
 			assets, err := ValidateAssets(func(name string) ([]byte, error) { return fs.ReadFile(files, name) })
-			if (err == nil) != (tc.change == nil) || err == nil && len(assets) != 4 {
-				t.Fatalf("unexpected asset result: %v %v", assets, err)
-			}
+			reqf(t, !((err == nil) != (tc.change == nil) || err == nil && len(assets) != 4), "unexpected asset result: %v %v", assets, err)
 		})
 	}
 	var bridge officialGraphBridge
@@ -107,9 +103,7 @@ func TestValidateAssets(t *testing.T) {
 	bridge.host.Store(host)
 	reply := httptest.NewRecorder()
 	bridge.serveProtocol(reply, httptest.NewRequest(http.MethodGet, "memlanegraph://graph/app.js", nil))
-	if reply.Code != http.StatusNotFound {
-		t.Fatal("protocol served assets before publishing a sandboxed page")
-	}
+	req(t, reply.Code == http.StatusNotFound, "protocol served assets before publishing a sandboxed page")
 }
 
 func awaitGraph[T any](t *testing.T, ch <-chan T) T {
@@ -154,9 +148,7 @@ func TestHostCoalescesAndFencesSelection(t *testing.T) {
 	if err := host.ApplyRaw(ctx, project, "new", raw, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !host.IsRendering() || !host.HasPending() || len(scripts) != 0 {
-		t.Fatal("updates did not coalesce")
-	}
+	req(t, !(!host.IsRendering() || !host.HasPending() || len(scripts) != 0), "updates did not coalesce")
 	close(release)
 	awaitGraph(t, updates)()
 	if script := awaitGraph(t, scripts); !strings.Contains(script, `"dataset":"new"`) {
@@ -176,15 +168,11 @@ func TestHostCoalescesAndFencesSelection(t *testing.T) {
 			t.Fatalf("unexpected selection result: %+v %v", selection, err)
 		}
 	}
-	if !strings.Contains(got, `"id":"a"`) {
-		t.Fatal("valid selection did not reach inspector")
-	}
+	req(t, strings.Contains(got, `"id":"a"`), "valid selection did not reach inspector")
 	host.Close()
 	awaitGraph(t, canceled)
 	awaitGraph(t, updates)()
-	if host.IsRendering() || host.HasPending() {
-		t.Fatal("closed graph retained work")
-	}
+	req(t, !(host.IsRendering() || host.HasPending()), "closed graph retained work")
 }
 
 type graphFence struct{ epoch uint64 }
@@ -221,9 +209,7 @@ func graphAPI(t *testing.T, handler http.Handler) *api.Client {
 		})}
 	}
 	client, err := api.NewClient(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	req(t, err == nil, err)
 	return client
 }
 
@@ -249,26 +235,18 @@ func TestControllerLoadsAPIAndDropsStaleEpoch(t *testing.T) {
 	}
 	fence.epoch++
 	awaitGraph(t, updates)()
-	if g.Host.HasFrame() || g.Loading {
-		t.Fatal("stale graph crossed the session fence")
-	}
+	req(t, !(g.Host.HasFrame() || g.Loading), "stale graph crossed the session fence")
 	g.ResetView(ModeEntity)
 	g.Load()
 	if got := awaitGraph(t, requests); got != "entity" {
 		t.Fatalf("entity mode requested %q", got)
 	}
 	awaitGraph(t, updates)()
-	if g.Host.Dataset() != "entity" || g.Host.Node("node") == nil || g.Loading || g.Error != "" {
-		t.Fatalf("graph response not applied: %+v", g)
-	}
+	reqf(t, !(g.Host.Dataset() != "entity" || g.Host.Node("node") == nil || g.Loading || g.Error != ""), "graph response not applied: %+v", g)
 	g.InvalidateReading("other")
-	if !g.Host.HasFrame() {
-		t.Fatal("unrelated dataset invalidation cleared entity graph")
-	}
+	req(t, g.Host.HasFrame(), "unrelated dataset invalidation cleared entity graph")
 	g.InvalidateReading("entity")
-	if g.Host.HasFrame() {
-		t.Fatal("invalidated entity graph remained visible")
-	}
+	req(t, !(g.Host.HasFrame()), "invalidated entity graph remained visible")
 }
 
 func TestGraphViewRendersBothAppearances(t *testing.T) {
@@ -343,5 +321,19 @@ func TestGraphViewRendersBothAppearances(t *testing.T) {
 	}
 	if got := SourceDocumentID(`{"id":"doc-3","stage":"document","type":"TextDocument"}`); got != "doc-3" {
 		t.Fatalf("document node id got %q", got)
+	}
+}
+
+func req(t *testing.T, cond bool, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatal(args...)
+	}
+}
+
+func reqf(t *testing.T, cond bool, format string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatalf(format, args...)
 	}
 }

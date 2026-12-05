@@ -64,9 +64,7 @@ func searchAPI(t *testing.T, handler http.Handler) *api.Client {
 		})}
 	}
 	client, err := api.NewClient(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	req(t, err == nil, err)
 	return client
 }
 
@@ -125,35 +123,23 @@ func TestSearchExplicitEnterRecentAndContext(t *testing.T) {
 		Fence: fence, Catalog: searchProjects, OnRestoreOrigin: func() { restoreCount++ }})
 	c.Open(false, "graph", p, true)
 	awaitSearch(t, updates)()
-	if c.State.Scope != "p" || len(c.VisibleRows()) != 1 || c.VisibleRows()[0].ID != "recent" {
-		t.Fatal("fresh graph search did not show scoped recent results")
-	}
+	req(t, !(c.State.Scope != "p" || len(c.VisibleRows()) != 1 || c.VisibleRows()[0].ID != "recent"), "fresh graph search did not show scoped recent results")
 	c.State.Query = "wal"
 	c.CancelChanged()
-	if len(c.VisibleRows()) != 0 || c.State.Loading || searches.Load() != 0 {
-		t.Fatal("query editing fetched or exposed old rows")
-	}
+	req(t, !(len(c.VisibleRows()) != 0 || c.State.Loading || searches.Load() != 0), "query editing fetched or exposed old rows")
 	c.ToggleCurrentProject(p.ID)
-	if c.State.Scope != "" || searches.Load() != 0 {
-		t.Fatal("scope change submitted uncommitted query")
-	}
+	req(t, !(c.State.Scope != "" || searches.Load() != 0), "scope change submitted uncommitted query")
 	c.ToggleCurrentProject(p.ID)
 	c.SubmitOrOpen()
 	awaitSearch(t, updates)()
 	input := awaitSearch(t, requests)
-	if input.ProjectID != "p" || input.DatasetID != "ds" || len(c.VisibleRows()) != 3 {
-		t.Fatalf("search scope or result mapping changed: %+v %+v", input, c.VisibleRows())
-	}
+	reqf(t, !(input.ProjectID != "p" || input.DatasetID != "ds" || len(c.VisibleRows()) != 3), "search scope or result mapping changed: %+v %+v", input, c.VisibleRows())
 	c.SetType("原始记录")
 	visible := c.VisibleRows()
-	if len(visible) != 1 || visible[0].ID != "s" || visible[0].UserID != "u" {
-		t.Fatalf("type filter or session identity lost: %+v", visible)
-	}
+	reqf(t, !(len(visible) != 1 || visible[0].ID != "s" || visible[0].UserID != "u"), "type filter or session identity lost: %+v", visible)
 	c.State.KeyboardSelection, c.State.Scroll.Y = true, 48
 	c.SubmitOrOpen()
-	if router.target.ItemID != "s" || c.State.Open || searches.Load() != 1 {
-		t.Fatalf("Enter did not open the selected row: %+v", router.target)
-	}
+	reqf(t, !(router.target.ItemID != "s" || c.State.Open || searches.Load() != 1), "Enter did not open the selected row: %+v", router.target)
 	c.ReturnToSearch()
 	if restoreCount != 1 || !c.State.Open || c.State.Scroll.Y != 48 || c.State.Query != "wal" ||
 		c.State.Scope != p.ID || c.State.Type != "原始记录" || !c.State.KeyboardSelection || len(c.VisibleRows()) != 1 {
@@ -181,9 +167,7 @@ func TestInFlightSearchIsCanceledWhenQueryChanges(t *testing.T) {
 	c.CancelChanged()
 	awaitSearch(t, canceled)
 	awaitSearch(t, updates)()
-	if c.State.Loading || c.State.Submitted != "" || len(c.State.Rows) != 0 {
-		t.Fatal("canceled results crossed request fence")
-	}
+	req(t, !(c.State.Loading || c.State.Submitted != "" || len(c.State.Rows) != 0), "canceled results crossed request fence")
 }
 
 func TestSearchReadingFenceAndAuthorization(t *testing.T) {
@@ -216,12 +200,8 @@ func TestSearchReadingFenceAndAuthorization(t *testing.T) {
 				tc.change(f)
 			}
 			finish()
-			if len(c.State.Rows) != 0 || c.State.Loading {
-				t.Fatal("stale or denied search exposed its rows")
-			}
-			if tc.change == nil && (c.State.Open || f.authEpoch != 1) {
-				t.Fatal("authorization rejection did not invalidate reading")
-			}
+			req(t, !(len(c.State.Rows) != 0 || c.State.Loading), "stale or denied search exposed its rows")
+			req(t, !(tc.change == nil && (c.State.Open || f.authEpoch != 1)), "authorization rejection did not invalidate reading")
 		})
 	}
 }
@@ -231,12 +211,8 @@ func TestSearchText(t *testing.T) {
 	if got := StripWrapperPrefixes(wrapped); got != "WAL fix" {
 		t.Fatal(got)
 	}
-	if !LooksLikeBareUUID("b416c2c6-7d13-4ef0-87c4-3b2662aa0a01") || LooksLikeBareUUID("readable document") {
-		t.Fatal("UUID recognition changed")
-	}
-	if !KeywordMatch("WAL", "日志", "wal 日志") || KeywordMatch("WAL", "日志", "wal missing") || KeywordMatch("WAL", "", "") {
-		t.Fatal("keyword matching changed")
-	}
+	req(t, !(!LooksLikeBareUUID("b416c2c6-7d13-4ef0-87c4-3b2662aa0a01") || LooksLikeBareUUID("readable document")), "UUID recognition changed")
+	req(t, !(!KeywordMatch("WAL", "日志", "wal 日志") || KeywordMatch("WAL", "日志", "wal missing") || KeywordMatch("WAL", "", "")), "keyword matching changed")
 	preview := strings.Repeat("界", 90) + " WAL " + strings.Repeat("体", 150)
 	if excerpt := HitExcerpt(preview, "wal"); !strings.HasPrefix(excerpt, "…") || !strings.HasSuffix(excerpt, "…") || !strings.Contains(excerpt, "WAL") {
 		t.Fatal(excerpt)
@@ -250,9 +226,7 @@ func TestSearchText(t *testing.T) {
 				found += span.Text
 			}
 		}
-		if joined != row.text || found != row.want {
-			t.Fatalf("highlighting %q produced %q / %q", row.text, joined, found)
-		}
+		reqf(t, !(joined != row.text || found != row.want), "highlighting %q produced %q / %q", row.text, joined, found)
 	}
 }
 
@@ -311,32 +285,32 @@ func TestMapCatalogItemKindNormalizationAndMachineNameFiltering(t *testing.T) {
 
 	for _, id := range []string{"k-upper", "k-common", "k-direct", "k-uctx", "k-mem", "k-cat", "k-machine-title", "k-machine-fallback"} {
 		item, ok := byID[id]
-		if !ok || item.Kind != "知识" || !item.knowledge() {
-			t.Fatalf("item %s did not normalize to 知识: %+v", id, item)
-		}
+		reqf(t, !(!ok || item.Kind != "知识" || !item.knowledge()), "item %s did not normalize to 知识: %+v", id, item)
 	}
-	if byID["d-raw"].Kind != "文档" || byID["d-raw"].Title != "README.md" {
-		t.Fatalf("raw_doc mapping failed: %+v", byID["d-raw"])
-	}
-	if byID["d-rawdoc"].Kind != "文档" || byID["d-rawdoc"].Title != "" {
-		t.Fatalf("raw_document leaked machine name or wrong kind: %+v", byID["d-rawdoc"])
-	}
-	if byID["k-machine-title"].Title != "" {
-		t.Fatalf("machine title leaked into ResultItem: %+v", byID["k-machine-title"])
-	}
+	reqf(t, !(byID["d-raw"].Kind != "文档" || byID["d-raw"].Title != "README.md"), "raw_doc mapping failed: %+v", byID["d-raw"])
+	reqf(t, !(byID["d-rawdoc"].Kind != "文档" || byID["d-rawdoc"].Title != ""), "raw_document leaked machine name or wrong kind: %+v", byID["d-rawdoc"])
+	reqf(t, byID["k-machine-title"].Title == "", "machine title leaked into ResultItem: %+v", byID["k-machine-title"])
 	if title, _ := resultText(byID["k-machine-title"], ""); title != "记忆" {
 		t.Fatalf("palette fallback leaked machine name: %q", title)
 	}
-	if byID["k-machine-fallback"].Title != "Readable label" {
-		t.Fatalf("readable DocLabel fallback lost: %+v", byID["k-machine-fallback"])
-	}
-	if byID["sess-1"].Kind != "会话" || !byID["sess-1"].IsSession || byID["sess-1"].Title != "" {
-		t.Fatalf("raw_session normalization failed: %+v", byID["sess-1"])
-	}
-	if byID["sem-1"].Title != "" {
-		t.Fatalf("semantic hit leaked machine name: %+v", byID["sem-1"])
-	}
+	reqf(t, byID["k-machine-fallback"].Title == "Readable label", "readable DocLabel fallback lost: %+v", byID["k-machine-fallback"])
+	reqf(t, !(byID["sess-1"].Kind != "会话" || !byID["sess-1"].IsSession || byID["sess-1"].Title != ""), "raw_session normalization failed: %+v", byID["sess-1"])
+	reqf(t, byID["sem-1"].Title == "", "semantic hit leaked machine name: %+v", byID["sem-1"])
 	if title, _ := resultText(byID["sem-1"], "WAL"); title != "WAL checkpoint tuning" {
 		t.Fatalf("semantic hit fallback did not use snippet: %q", title)
+	}
+}
+
+func req(t *testing.T, cond bool, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatal(args...)
+	}
+}
+
+func reqf(t *testing.T, cond bool, format string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatalf(format, args...)
 	}
 }

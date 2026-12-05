@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -38,17 +37,17 @@ func TestProjectKnowledgeSortingKeepsAuthorizedReaderAndUsesGatewayCounts(t *tes
 			case result := <-pageReplies:
 				if result.status != http.StatusOK {
 					w.WriteHeader(result.status)
-					_ = json.NewEncoder(w).Encode(map[string]string{"error": "project_page_unavailable"})
+					_ = writeJSON(w, map[string]string{"error": "project_page_unavailable"})
 					return
 				}
-				_ = json.NewEncoder(w).Encode(result.page)
+				_ = writeJSON(w, result.page)
 			case <-r.Context().Done():
 			}
 		case "/api/knowledge/ds/a/body":
 			bodyRequests <- struct{}{}
 			select {
 			case body := <-bodyReplies:
-				_ = json.NewEncoder(w).Encode(api.DocumentBody{DatasetID: "ds", DocumentID: "a", Content: body})
+				_ = writeJSON(w, api.DocumentBody{DatasetID: "ds", DocumentID: "a", Content: body})
 			case <-r.Context().Done():
 			}
 		case "/v1/knowledge/recalls":
@@ -76,9 +75,7 @@ func TestProjectKnowledgeSortingKeepsAuthorizedReaderAndUsesGatewayCounts(t *tes
 		t.Helper()
 		select {
 		case q := <-pageRequests:
-			if q.Get("project_id") != "p" || q.Get("sort") != sort || q.Get("category") != category || q.Get("cursor") != "" {
-				t.Fatalf("wrong first-page query for sort=%q category=%q: %v", sort, category, q)
-			}
+			requiref(t, !(q.Get("project_id") != "p" || q.Get("sort") != sort || q.Get("category") != category || q.Get("cursor") != ""), "wrong first-page query for sort=%q category=%q: %v", sort, category, q)
 		case <-time.After(5 * time.Second):
 			t.Fatalf("gateway did not receive project list request with sort=%q category=%q", sort, category)
 		}
@@ -94,15 +91,11 @@ func TestProjectKnowledgeSortingKeepsAuthorizedReaderAndUsesGatewayCounts(t *tes
 	clickProjectUI(t, tt, "排序验证项目")
 	checkPageRequest("date", "")
 	s := app.state()
-	if !tt.HasText("正在读取记忆…") || tt.HasText("此项目暂无记忆") || tt.HasText("召回 0") || s.Selected != nil {
-		t.Fatalf("the first frame claimed a result without a gateway response: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("正在读取记忆…") || tt.HasText("此项目暂无记忆") || tt.HasText("召回 0") || s.Selected != nil), "the first frame claimed a result without a gateway response: %v", tt.Texts())
 	pageReplies <- pageReply{status: http.StatusServiceUnavailable}
 	drainReading(t, updates, func() bool { return !s.Loading })
 	tt.Frame()
-	if !tt.HasText("重试读取记忆") || tt.HasText("此项目暂无记忆") || tt.HasText("召回 0") || len(s.Items) != 0 || s.Selected != nil {
-		t.Fatalf("a failed first page was presented as an empty catalog or a count: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("重试读取记忆") || tt.HasText("此项目暂无记忆") || tt.HasText("召回 0") || len(s.Items) != 0 || s.Selected != nil), "a failed first page was presented as an empty catalog or a count: %v", tt.Texts())
 
 	a := api.CatalogItem{DocID: "a", DatasetID: "ds", Kind: "knowledge", DocLabel: "近期约定", Title: "近期约定", Category: "踩坑经验", ContentHash: "original-hash", RecallCount: 0}
 	b := api.CatalogItem{DocID: "b", DatasetID: "ds", Kind: "knowledge", DocLabel: "早期约定", Title: "早期约定", Category: "项目约定", ContentHash: "older-hash", RecallCount: 5}
@@ -119,9 +112,7 @@ func TestProjectKnowledgeSortingKeepsAuthorizedReaderAndUsesGatewayCounts(t *tes
 		for _, row := range s.Items {
 			ids = append(ids, row.ID)
 		}
-		if !slices.Equal(ids, want) {
-			t.Fatalf("rendered list order=%v, want %v", ids, want)
-		}
+		requiref(t, slices.Equal(ids, want), "rendered list order=%v, want %v", ids, want)
 	}
 	clickProjectUI(t, tt, "重试读取记忆")
 	checkPageRequest("date", "")
@@ -133,27 +124,19 @@ func TestProjectKnowledgeSortingKeepsAuthorizedReaderAndUsesGatewayCounts(t *tes
 	tt.Frame()
 	assertRows("a", "b")
 	label, tip := knowledgeCardRecall(s.Items[0])
-	if label != "召回 0" || strings.Contains(tip, "自 ") || !strings.Contains(tip, "已记录的检索命中次数") ||
-		!tt.HasText("召回 0") || !tt.HasText("召回 5") || !tt.HasText(firstBody) {
-		t.Fatalf("confirmed zero or initial reading differs from the gateway response: label=%q tooltip=%q texts=%v", label, tip, tt.Texts())
-	}
+	requiref(t, !(label != "召回 0" || strings.Contains(tip, "自 ") || !strings.Contains(tip, "已记录的检索命中次数") || !tt.HasText("召回 0") || !tt.HasText("召回 5") || !tt.HasText(firstBody)), "confirmed zero or initial reading differs from the gateway response: label=%q tooltip=%q texts=%v", label, tip, tt.Texts())
 	entranceRun, bodyFade := s.Knowledge.ListEnter, app.motionRuns.docBodyFade
 
 	clickProjectUI(t, tt, "记忆排序")
 	clickProjectUI(t, tt, "按召回次数")
 	checkPageRequest("recall", "")
-	if !tt.HasText(firstBody) {
-		t.Fatal("starting a new sort hid the selected body while the previous revision was still authorized")
-	}
+	require(t, tt.HasText(firstBody), "starting a new sort hid the selected body while the previous revision was still authorized")
 	b.RecallCount = 9
 	replyPage("reordered", b, a)
 	drainReading(t, updates, func() bool { return !s.Loading })
 	tt.Frame()
 	assertRows("b", "a")
-	if s.Selected == nil || s.Selected.ID != "a" || s.Reading || !tt.HasText(firstBody) || !tt.HasText("召回 9") || tt.HasText("召回 5") ||
-		s.Knowledge.ListEnter != entranceRun || app.motionRuns.docBodyFade != bodyFade {
-		t.Fatalf("reordering replaced the selected body, replayed its entrance, or retained a stale count: %v", tt.Texts())
-	}
+	requiref(t, !(s.Selected == nil || s.Selected.ID != "a" || s.Reading || !tt.HasText(firstBody) || !tt.HasText("召回 9") || tt.HasText("召回 5") || s.Knowledge.ListEnter != entranceRun || app.motionRuns.docBodyFade != bodyFade), "reordering replaced the selected body, replayed its entrance, or retained a stale count: %v", tt.Texts())
 
 	clickProjectUI(t, tt, "记忆分类筛选")
 	clickProjectUI(t, tt, "踩坑经验 (1)")
@@ -163,16 +146,12 @@ func TestProjectKnowledgeSortingKeepsAuthorizedReaderAndUsesGatewayCounts(t *tes
 	drainReading(t, updates, func() bool { return !s.Loading })
 	tt.Frame()
 	assertRows("a")
-	if tt.HasText(firstBody) || !s.Reading || s.Selected == nil || s.Selected.BodyLoaded || !tt.HasText("召回 7") {
-		t.Fatalf("changed revision kept stale content or hid the new row's count: %v", tt.Texts())
-	}
+	requiref(t, !(tt.HasText(firstBody) || !s.Reading || s.Selected == nil || s.Selected.BodyLoaded || !tt.HasText("召回 7")), "changed revision kept stale content or hid the new row's count: %v", tt.Texts())
 	waitForBodyRequest()
 	bodyReplies <- revisedBody
 	drainReading(t, updates, func() bool { return !s.Reading })
 	tt.Frame()
-	if !tt.HasText(revisedBody) {
-		t.Fatalf("replacement body did not become readable: %v", tt.Texts())
-	}
+	requiref(t, tt.HasText(revisedBody), "replacement body did not become readable: %v", tt.Texts())
 	fixtureImage(t, tt, "recall-sorted-three-pane")
 
 	clickProjectUI(t, tt, "记忆分类筛选")
@@ -181,7 +160,5 @@ func TestProjectKnowledgeSortingKeepsAuthorizedReaderAndUsesGatewayCounts(t *tes
 	pageReplies <- pageReply{status: http.StatusForbidden}
 	drainReading(t, updates, func() bool { return !s.Loading })
 	tt.Frame()
-	if tt.HasText(revisedBody) || tt.HasText("召回 7") || tt.HasText("此项目暂无记忆") || s.Selected != nil {
-		t.Fatalf("permission denial left the old reply on screen or was presented as empty data: %v", tt.Texts())
-	}
+	requiref(t, !(tt.HasText(revisedBody) || tt.HasText("召回 7") || tt.HasText("此项目暂无记忆") || s.Selected != nil), "permission denial left the old reply on screen or was presented as empty data: %v", tt.Texts())
 }

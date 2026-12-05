@@ -98,11 +98,7 @@ func (a *App) stepUserProfile(delta int) {
 func (a *App) userProfileSourceColumn(c *ui.Context) {
 	s := &a.userProfiles
 	ui.Column(c.Key("profile-source-col")).Fill().Background(tok.Bg).Children(func() {
-		// Header (36px)
-		ui.Row(c).Label("用户画像来源头部").Height(listHeaderH).Shrink(0).Padding(0, sp3, 0, sp4).AlignItems(ui.Center).
-			BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-			ui.Text(c, "来源").Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).SingleLine()
-			ui.Spacer(c)
+		listPaneHeader(c, "用户画像来源头部", "来源", func() {
 			refreshAction(c, "刷新画像列表", func() { s.BodyKey = ""; a.refreshUserProfiles() }).Disabled(s.Loading)
 		})
 

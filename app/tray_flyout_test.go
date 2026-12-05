@@ -2,7 +2,6 @@ package app
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"image/png"
 	"net/http"
@@ -24,50 +23,30 @@ func TestTrayIconPNGVariantsAndCaching(t *testing.T) {
 	a.monitor.State = "ready"
 
 	healthy1, tmpl1, tip1 := a.TrayIconState()
-	if !tmpl1 {
-		t.Fatal("healthy tray icon must be a template image")
-	}
-	if tip1 != "Memlane" {
-		t.Fatalf("unexpected healthy tooltip: %q", tip1)
-	}
+	require(t, tmpl1, "healthy tray icon must be a template image")
+	requiref(t, tip1 == "Memlane", "unexpected healthy tooltip: %q", tip1)
 	img, err := png.Decode(bytes.NewReader(healthy1))
-	if err != nil {
-		t.Fatalf("healthy icon is not valid PNG: %v", err)
-	}
-	if img.Bounds().Dx() != 32 || img.Bounds().Dy() != 32 {
-		t.Fatalf("expected 32x32 Retina tray icon, got %dx%d", img.Bounds().Dx(), img.Bounds().Dy())
-	}
+	requiref(t, err == nil, "healthy icon is not valid PNG: %v", err)
+	requiref(t, !(img.Bounds().Dx() != 32 || img.Bounds().Dy() != 32), "expected 32x32 Retina tray icon, got %dx%d", img.Bounds().Dx(), img.Bounds().Dy())
 	healthy2, _, _ := a.TrayIconState()
-	if &healthy1[0] != &healthy2[0] {
-		t.Fatal("expected cached tray PNG bytes to be reused with zero re-encoding")
-	}
+	require(t, &healthy1[0] == &healthy2[0], "expected cached tray PNG bytes to be reused with zero re-encoding")
 
 	// Warning state (light and dark menu bar variants, non-template).
 	a.monitor.State = "warning"
 	a.SetTrayDark(false)
 	warnLight, tmplWarnLight, _ := a.TrayIconState()
-	if tmplWarnLight {
-		t.Fatal("warning tray icon must not be a template image")
-	}
+	require(t, !(tmplWarnLight), "warning tray icon must not be a template image")
 	a.SetTrayDark(true)
 	warnDark, tmplWarnDark, _ := a.TrayIconState()
-	if tmplWarnDark {
-		t.Fatal("dark warning tray icon must not be a template image")
-	}
-	if bytes.Equal(warnLight, warnDark) {
-		t.Fatal("light and dark warning tray icons should differ in foreground ink")
-	}
+	require(t, !(tmplWarnDark), "dark warning tray icon must not be a template image")
+	require(t, !(bytes.Equal(warnLight, warnDark)), "light and dark warning tray icons should differ in foreground ink")
 
 	// Danger state.
 	a.monitor.State = "degraded"
 	a.SetTrayDark(false)
 	dangerLight, tmplDanger, _ := a.TrayIconState()
-	if tmplDanger {
-		t.Fatal("danger tray icon must not be a template image")
-	}
-	if bytes.Equal(dangerLight, warnLight) {
-		t.Fatal("danger and warning tray icons should differ")
-	}
+	require(t, !(tmplDanger), "danger tray icon must not be a template image")
+	require(t, !(bytes.Equal(dangerLight, warnLight)), "danger and warning tray icons should differ")
 }
 
 func TestTrayFlyoutViewStructureAlertsSyncAndQuitActions(t *testing.T) {
@@ -106,69 +85,39 @@ func TestTrayFlyoutViewStructureAlertsSyncAndQuitActions(t *testing.T) {
 	a.QuitAppFn = func(stopServices bool) { quitCalls = append(quitCalls, stopServices) }
 
 	tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
-	if tt.HasText("原生记忆引擎") {
-		t.Fatalf("tray flyout must not display redundant 原生记忆引擎 row; got %v", tt.Texts())
-	}
-	for _, want := range []string{
-		"服务 · 已连接",
-		"接入网关",
-		"Agent 模型代理",
-		"今日新增记忆",
-		"2 条",
-		"项目待处理提醒",
-		"memlane",
-		"退出界面（后台保活）",
-		"彻底停止并退出",
-	} {
-		if !tt.HasText(want) {
-			t.Fatalf("tray flyout missing expected text %q; got %v", want, tt.Texts())
-		}
-	}
+	requiref(t, !(tt.HasText("原生记忆引擎")), "tray flyout must not display redundant 原生记忆引擎 row; got %v", tt.Texts())
+	assertHasText(t, tt, "服务 · 已连接", "接入网关", "Agent 模型代理", "今日新增记忆", "2 条", "项目待处理提醒", "memlane", "退出界面（后台保活）", "彻底停止并退出")
 
 	// Clicking project alert hides flyout, shows main window, and opens project queue status.
 	if err := tt.Click("打开项目提醒：memlane"); err != nil {
 		t.Fatalf("failed to click project alert quick-jump button: %v", err)
 	}
-	if !hidFlyout || !shownMain {
-		t.Fatalf("expected flyout hide and main window show, got hide=%v show=%v", hidFlyout, shownMain)
-	}
-	if a.kind != "管理" || a.access.RevealQueueProject != "p" {
-		t.Fatalf("expected openProjectQueueStatus for project p, got kind=%q reveal=%q", a.kind, a.access.RevealQueueProject)
-	}
+	requiref(t, !(!hidFlyout || !shownMain), "expected flyout hide and main window show, got hide=%v show=%v", hidFlyout, shownMain)
+	requiref(t, !(a.kind != "管理" || a.access.RevealQueueProject != "p"), "expected openProjectQueueStatus for project p, got kind=%q reveal=%q", a.kind, a.access.RevealQueueProject)
 
 	// Toggling keep-alive off switches footer button to 退出并停止服务 and hides 彻底停止并退出.
 	if err := tt.Click("退出时保持后台运行开关"); err != nil {
 		t.Fatalf("failed to click keep-alive switch in tray flyout: %v", err)
 	}
-	if a.KeepAliveOnQuit() {
-		t.Fatal("expected KeepAliveOnQuit=false after clicking switch")
-	}
-	if !tt.HasText("退出并停止服务") || tt.HasText("彻底停止并退出") {
-		t.Fatalf("footer should update when KeepAliveOnQuit=false; texts=%v", tt.Texts())
-	}
+	require(t, !(a.KeepAliveOnQuit()), "expected KeepAliveOnQuit=false after clicking switch")
+	requiref(t, !(!tt.HasText("退出并停止服务") || tt.HasText("彻底停止并退出")), "footer should update when KeepAliveOnQuit=false; texts=%v", tt.Texts())
 
 	// Clicking primary quit button invokes QuitApp(true) when keep-alive is false.
 	if err := tt.Click("退出并停止服务"); err != nil {
 		t.Fatalf("failed to click 退出并停止服务 button: %v", err)
 	}
-	if len(quitCalls) != 1 || !quitCalls[0] {
-		t.Fatalf("expected QuitApp(true), got %v", quitCalls)
-	}
+	requiref(t, !(len(quitCalls) != 1 || !quitCalls[0]), "expected QuitApp(true), got %v", quitCalls)
 
 	// Clicking ⌘K search icon invokes OpenGlobalSearchFn.
 	if err := tt.Click("⌘K 搜索"); err != nil {
 		t.Fatalf("failed to click ⌘K 搜索 icon button: %v", err)
 	}
-	if !openedSearch {
-		t.Fatal("expected OpenGlobalSearchFn to be called")
-	}
+	require(t, openedSearch, "expected OpenGlobalSearchFn to be called")
 
 	// Clearing alerts shows quiet healthy row.
 	q.InboxFailed = 0
 	tt.Frame()
-	if !tt.HasText("所有项目消息状态正常") {
-		t.Fatalf("expected quiet healthy message when no alerts exist; texts=%v", tt.Texts())
-	}
+	requiref(t, tt.HasText("所有项目消息状态正常"), "expected quiet healthy message when no alerts exist; texts=%v", tt.Texts())
 }
 
 func TestV4BadgeAndTrayAlertVerticalAlignment(t *testing.T) {
@@ -200,16 +149,10 @@ func TestV4BadgeAndTrayAlertVerticalAlignment(t *testing.T) {
 		{"v4KbdHint", "↵", kbdBox},
 	} {
 		tr, ok := tt.Find(tc.text)
-		if !ok {
-			t.Fatalf("%s text %q not found in %v", tc.name, tc.text, tt.Texts())
-		}
+		requiref(t, ok, "%s text %q not found in %v", tc.name, tc.text, tt.Texts())
 		ob := tc.outer
-		if ob.H <= 0 || tr.H <= 0 {
-			t.Fatalf("%s invalid bounds outer=%+v text=%+v", tc.name, ob, tr)
-		}
-		if tr.Y <= ob.Y {
-			t.Fatalf("%s text %q is pinned to top instead of vertically centered: outer=%+v text=%+v", tc.name, tc.text, ob, tr)
-		}
+		requiref(t, !(ob.H <= 0 || tr.H <= 0), "%s invalid bounds outer=%+v text=%+v", tc.name, ob, tr)
+		requiref(t, tr.Y > ob.Y, "%s text %q is pinned to top instead of vertically centered: outer=%+v text=%+v", tc.name, tc.text, ob, tr)
 		outerCenter := ob.Y + ob.H/2
 		textCenter := tr.Y + tr.H/2
 		if diff := abs(textCenter - outerCenter); diff > 1.0 {
@@ -226,13 +169,9 @@ func TestV4BadgeAndTrayAlertVerticalAlignment(t *testing.T) {
 	q.InboxFailed = 1
 	ttTray := ui.NewTester(a.TrayFlyoutView, 300, 480)
 	memRect, ok := ttTray.Find("memlane")
-	if !ok {
-		t.Fatalf("missing memlane alert text: %v", ttTray.Texts())
-	}
+	requiref(t, ok, "missing memlane alert text: %v", ttTray.Texts())
 	badgeRect, ok := ttTray.Find("1 项待处理")
-	if !ok {
-		t.Fatalf("missing tray badge text: %v", ttTray.Texts())
-	}
+	requiref(t, ok, "missing tray badge text: %v", ttTray.Texts())
 	memVisualCenter := memRect.Y + (memRect.H-1)/2
 	badgeCenter := badgeRect.Y + badgeRect.H/2
 	if diff := abs(badgeCenter - memVisualCenter); diff > 1.5 {
@@ -270,9 +209,7 @@ func TestTrayIconAndFlyoutTreatInProgressStateAsHealthyLightAndDark(t *testing.T
 
 			// 1. Menu bar tray icon must stay healthy template icon (no warning/danger badge dot).
 			_, isTemplate, tip := a.TrayIconState()
-			if !isTemplate || tip != "Memlane" {
-				t.Fatalf("[%s] expected healthy template tray icon for pure in-progress queue, got isTemplate=%v tip=%q", tc.name, isTemplate, tip)
-			}
+			requiref(t, !(!isTemplate || tip != "Memlane"), "[%s] expected healthy template tray icon for pure in-progress queue, got isTemplate=%v tip=%q", tc.name, isTemplate, tip)
 
 			var shownMain, hidFlyout bool
 			a.ShowMainWindowFn = func() { shownMain = true }
@@ -280,37 +217,23 @@ func TestTrayIconAndFlyoutTreatInProgressStateAsHealthyLightAndDark(t *testing.T
 
 			// 2. Flyout must show quiet healthy status + 进行中与待提炼 section, never 项目待处理提醒.
 			tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
-			for _, want := range []string{"所有项目消息状态正常", "进行中与待提炼", "memlane", "2 项进行中"} {
-				if !tt.HasText(want) {
-					t.Fatalf("[%s] tray flyout missing %q; texts=%v", tc.name, want, tt.Texts())
-				}
-			}
+			assertHasText(t, tt, "所有项目消息状态正常", "进行中与待提炼", "memlane", "2 项进行中")
 			for _, unwanted := range []string{"项目待处理提醒", "2 项待处理", "1 项待处理"} {
-				if tt.HasText(unwanted) {
-					t.Fatalf("[%s] tray flyout unexpectedly showed alert text %q; texts=%v", tc.name, unwanted, tt.Texts())
-				}
+				requiref(t, !(tt.HasText(unwanted)), "[%s] tray flyout unexpectedly showed alert text %q; texts=%v", tc.name, unwanted, tt.Texts())
 			}
 
 			// Clicking the progress item jumps to the project's Manage tab.
 			if err := tt.Click("查看项目进度：memlane"); err != nil {
 				t.Fatalf("[%s] failed to click progress row: %v", tc.name, err)
 			}
-			if !hidFlyout || !shownMain || a.kind != "管理" || a.access.RevealQueueProject != p.ID {
-				t.Fatalf("[%s] click did not open project queue status: hide=%v show=%v kind=%q reveal=%q", tc.name, hidFlyout, shownMain, a.kind, a.access.RevealQueueProject)
-			}
+			requiref(t, !(!hidFlyout || !shownMain || a.kind != "管理" || a.access.RevealQueueProject != p.ID), "[%s] click did not open project queue status: hide=%v show=%v kind=%q reveal=%q", tc.name, hidFlyout, shownMain, a.kind, a.access.RevealQueueProject)
 
 			// 3. Mixed state: adding 1 real anomaly switches tray icon to danger and shows both sections accurately.
 			q.InboxFailed = 1
 			_, isTemplateMixed, mixedTip := a.TrayIconState()
-			if isTemplateMixed || mixedTip != "Memlane · 服务或项目存在异常" {
-				t.Fatalf("[%s] expected danger tray icon when real anomaly exists, got isTemplate=%v tip=%q", tc.name, isTemplateMixed, mixedTip)
-			}
+			requiref(t, !(isTemplateMixed || mixedTip != "Memlane · 服务或项目存在异常"), "[%s] expected danger tray icon when real anomaly exists, got isTemplate=%v tip=%q", tc.name, isTemplateMixed, mixedTip)
 			tt.Frame()
-			for _, want := range []string{"项目待处理提醒", "1 项待处理", "进行中与待提炼", "2 项进行中"} {
-				if !tt.HasText(want) {
-					t.Fatalf("[%s] mixed tray flyout missing %q; texts=%v", tc.name, want, tt.Texts())
-				}
-			}
+			assertHasText(t, tt, "项目待处理提醒", "1 项待处理", "进行中与待提炼", "2 项进行中")
 		})
 	}
 }
@@ -342,35 +265,21 @@ func TestTrayFlyoutControlAndChannelLatencies(t *testing.T) {
 	}
 
 	ctrlDot, ctrlMetric, _ := a.trayControlStatus()
-	if ctrlDot != "ok" || ctrlMetric != "已连接 · 18 ms" {
-		t.Fatalf("trayControlStatus() = (%q, %q), want (%q, %q)", ctrlDot, ctrlMetric, "ok", "已连接 · 18 ms")
-	}
+	requiref(t, !(ctrlDot != "ok" || ctrlMetric != "已连接 · 18 ms"), "trayControlStatus() = (%q, %q), want (%q, %q)", ctrlDot, ctrlMetric, "ok", "已连接 · 18 ms")
 	chDot, chMetric, _ := a.trayChannelStatus()
-	if chDot != "ok" || chMetric != "已连接 · 3 ms" {
-		t.Fatalf("trayChannelStatus() = (%q, %q), want (%q, %q)", chDot, chMetric, "ok", "已连接 · 3 ms")
-	}
+	requiref(t, !(chDot != "ok" || chMetric != "已连接 · 3 ms"), "trayChannelStatus() = (%q, %q), want (%q, %q)", chDot, chMetric, "ok", "已连接 · 3 ms")
 
 	tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
-	if tt.HasText("原生记忆引擎") || tt.HasText("已连接 · 9 ms") {
-		t.Fatalf("tray flyout must not render retired engine row; texts=%v", tt.Texts())
-	}
-	for _, want := range []string{"已连接 · 18 ms", "已连接 · 3 ms"} {
-		if !tt.HasText(want) {
-			t.Fatalf("tray flyout missing %q; texts=%v", want, tt.Texts())
-		}
-	}
-	if tt.HasText("41494") {
-		t.Fatalf("tray flyout must not leak RecentProcessingMs onto gateway row: %v", tt.Texts())
-	}
+	requiref(t, !(tt.HasText("原生记忆引擎") || tt.HasText("已连接 · 9 ms")), "tray flyout must not render retired engine row; texts=%v", tt.Texts())
+	assertHasText(t, tt, "已连接 · 18 ms", "已连接 · 3 ms")
+	requiref(t, !(tt.HasText("41494")), "tray flyout must not leak RecentProcessingMs onto gateway row: %v", tt.Texts())
 }
 
 func TestTrayFlyoutHeightFitsContentAndCapsScrollableBody(t *testing.T) {
 	check := func(t *testing.T, a *App, capped bool) int {
 		t.Helper()
 		height := a.TrayFlyoutHeight()
-		if height < TrayFlyoutMinHeight || height > TrayFlyoutMaxHeight || (height == TrayFlyoutMaxHeight) != capped {
-			t.Fatalf("height=%d, capped=%t", height, capped)
-		}
+		requiref(t, !(height < TrayFlyoutMinHeight || height > TrayFlyoutMaxHeight || (height == TrayFlyoutMaxHeight) != capped), "height=%d, capped=%t", height, capped)
 		quit := "退出并停止服务"
 		if a.KeepAliveOnQuit() {
 			quit = "彻底停止并退出"
@@ -383,16 +292,12 @@ func TestTrayFlyoutHeightFitsContentAndCapsScrollableBody(t *testing.T) {
 			fullLast, _ := tt.Find("服务与组件详情")
 			tt.SetSize(TrayFlyoutWidth, height)
 			footer, ok := tt.Find(quit)
-			if !ok || footer.H <= 0 || footer.H != fullFooter.H || footer.Y+footer.H > float32(height) {
-				t.Fatalf("footer clipped at %d DIP (dark=%t): %+v", height, dark, footer)
-			}
+			requiref(t, !(!ok || footer.H <= 0 || footer.H != fullFooter.H || footer.Y+footer.H > float32(height)), "footer clipped at %d DIP (dark=%t): %+v", height, dark, footer)
 			if capped {
 				tt.Scroll(150, 150, 0, 2000)
 			}
 			last, ok := tt.Find("服务与组件详情")
-			if !ok || last.H <= 0 || last.H != fullLast.H || last.Y+last.H > footer.Y || last.Y < 44 {
-				t.Fatalf("last setting outside scroll body at %d DIP (dark=%t): last=%+v footer=%+v", height, dark, last, footer)
-			}
+			requiref(t, !(!ok || last.H <= 0 || last.H != fullLast.H || last.Y+last.H > footer.Y || last.Y < 44), "last setting outside scroll body at %d DIP (dark=%t): last=%+v footer=%+v", height, dark, last, footer)
 			if fixed, _ := tt.Find(quit); fixed != footer {
 				t.Fatalf("footer moved when scrolling: before=%+v after=%+v", footer, fixed)
 			}
@@ -441,22 +346,16 @@ func TestSlowSidebarProjectDoesNotBlockOtherProjectBadges(t *testing.T) {
 	slow.Loading = true
 	fast := a.projectQueueStateFor(a.access.Directory.Projects[1])
 	a.refreshSidebarQueueIfDue(time.Now())
-	if !fast.Loading {
-		t.Fatal("a slow project blocked the entire sidebar queue")
-	}
+	require(t, fast.Loading, "a slow project blocked the entire sidebar queue")
 	active := 0
 	for _, q := range a.access.Queues {
 		if q.Loading {
 			active++
 		}
 	}
-	if active != 3 || a.projectQueueStateFor(a.access.Directory.Projects[3]).Loading {
-		t.Fatal("sidebar project reads exceeded the concurrency limit")
-	}
+	require(t, !(active != 3 || a.projectQueueStateFor(a.access.Directory.Projects[3]).Loading), "sidebar project reads exceeded the concurrency limit")
 	drainReading(t, updates, func() bool { return !fast.Loading })
-	if !fast.Loaded || !slow.Loading {
-		t.Fatal("independent project could not finish while the slow project remained pending")
-	}
+	require(t, !(!fast.Loaded || !slow.Loading), "independent project could not finish while the slow project remained pending")
 }
 
 func TestProjectInboxFailureShowsTrayAndManagementAlerts(t *testing.T) {
@@ -473,9 +372,7 @@ func TestProjectInboxFailureShowsTrayAndManagementAlerts(t *testing.T) {
 		applyAppearance(dark)
 		tt.SetDark(dark)
 		tt.Frame()
-		if tt.HasText("待处理文档：memlane") {
-			t.Fatalf("sidebar showed a project alert in dark=%t", dark)
-		}
+		requiref(t, !(tt.HasText("待处理文档：memlane")), "sidebar showed a project alert in dark=%t", dark)
 		name := "project-sidebar-no-alert-dot-light"
 		if dark {
 			name = "project-sidebar-no-alert-dot-dark"
@@ -484,9 +381,7 @@ func TestProjectInboxFailureShowsTrayAndManagementAlerts(t *testing.T) {
 	}
 	a.openProjectSettings(0)
 	tt.Frame()
-	if !tt.HasText("采集队列有 1 项失败") {
-		t.Fatal("project management lost the anomaly")
-	}
+	require(t, tt.HasText("采集队列有 1 项失败"), "project management lost the anomaly")
 }
 
 func TestTrayAlertRevealsInboxFailure(t *testing.T) {
@@ -498,13 +393,9 @@ func TestTrayAlertRevealsInboxFailure(t *testing.T) {
 		tt.SetDark(dark)
 		a.openProjectQueueStatus(0)
 		tt.Frame()
-		if a.page != "知识" || a.kind != "管理" || a.access.RevealQueueProject != "" {
-			t.Fatal("tray alert did not open the project queue")
-		}
+		require(t, !(a.page != "知识" || a.kind != "管理" || a.access.RevealQueueProject != ""), "tray alert did not open the project queue")
 		row, ok := tt.Find("采集队列有 1 项失败")
-		if !ok || row.Y < 80 || row.Y+row.H > 820 {
-			t.Fatalf("failure not visible after reveal: %+v", row)
-		}
+		requiref(t, !(!ok || row.Y < 80 || row.Y+row.H > 820), "failure not visible after reveal: %+v", row)
 		q.Scroll.Y = 300
 		tt.Frame()
 	}
@@ -522,9 +413,7 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 
 	// 1. Before monitor or overview loads, show neutral placeholder instead of false "0 条".
 	tt := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, a.TrayFlyoutHeight())
-	if tt.HasText("0 条") || !tt.HasText("—") {
-		t.Fatalf("unloaded tray must show placeholder instead of false 0 条: texts=%v", tt.Texts())
-	}
+	requiref(t, !(tt.HasText("0 条") || !tt.HasText("—")), "unloaded tray must show placeholder instead of false 0 条: texts=%v", tt.Texts())
 
 	// 2. Monitor poll delivers live today_knowledge_count & project_queues even while overview is unloaded
 	// and per-project queue q.Next is throttled far in the future.
@@ -562,9 +451,7 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 	a.RefreshForTrayClick()
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
 	tt.Frame()
-	if !tt.HasText("19 条") || !tt.HasText("1 项进行中") {
-		t.Fatalf("tray did not reflect live monitor today count and project progress: texts=%v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("19 条") || !tt.HasText("1 项进行中")), "tray did not reflect live monitor today count and project progress: texts=%v", tt.Texts())
 
 	// 3. Stale overview state (loaded earlier with 5) must NOT downgrade newer monitor count (19),
 	// and InvalidateReading("") wiping overviewState must NOT drop tray back to 0 条.
@@ -585,12 +472,8 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 	a.RefreshForTrayClick()
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
 	tt.Frame()
-	if !tt.HasText("20 条") || tt.HasText("1 项进行中") {
-		t.Fatalf("tray did not update count to 20 and clear completed progress: texts=%v", tt.Texts())
-	}
-	if a.monitor.Snapshot == nil || a.monitor.Snapshot.Summary == nil || a.monitor.Snapshot.Summary.TodayKnowledgeCount == nil {
-		t.Fatal("expected typed monitor summary today count")
-	}
+	requiref(t, !(!tt.HasText("20 条") || tt.HasText("1 项进行中")), "tray did not update count to 20 and clear completed progress: texts=%v", tt.Texts())
+	require(t, !(a.monitor.Snapshot == nil || a.monitor.Snapshot.Summary == nil || a.monitor.Snapshot.Summary.TodayKnowledgeCount == nil), "expected typed monitor summary today count")
 	_ = settings.MonitorProjectQueueSummary{}
 }
 
@@ -629,21 +512,15 @@ func TestTrayFlyoutCachesSummaryAndTodayCountAcrossFrames(t *testing.T) {
 		_ = a.trayTodayMemoryCount(now)
 		tt.Frame()
 	}
-	if a.settingsController.TraySummaryComputations() != 1 {
-		t.Fatalf("expected single cached summary computation across trayStatusLevel + flyout frames, got %d", a.settingsController.TraySummaryComputations())
-	}
-	if a.trayCache.todayComputations != 1 {
-		t.Fatalf("expected single cached todayCount computation across frames, got %d", a.trayCache.todayComputations)
-	}
+	requiref(t, a.settingsController.TraySummaryComputations() == 1, "expected single cached summary computation across trayStatusLevel + flyout frames, got %d", a.settingsController.TraySummaryComputations())
+	requiref(t, a.trayCache.todayComputations == 1, "expected single cached todayCount computation across frames, got %d", a.trayCache.todayComputations)
 
 	// Mutating queue state invalidates the cached summary immediately.
 	q.InboxFailed = 0
 	if level := a.trayStatusLevel(); level != "ok" {
 		t.Fatalf("expected trayStatusLevel=ok after observe cleared anomaly, got %q", level)
 	}
-	if a.settingsController.TraySummaryComputations() != 2 {
-		t.Fatalf("expected summary cache invalidation after observe, got %d computations", a.settingsController.TraySummaryComputations())
-	}
+	requiref(t, a.settingsController.TraySummaryComputations() == 2, "expected summary cache invalidation after observe, got %d computations", a.settingsController.TraySummaryComputations())
 
 	// Advancing overview generation invalidates todayCount cache.
 	a.overviewState.Generation++
@@ -652,9 +529,7 @@ func TestTrayFlyoutCachesSummaryAndTodayCountAcrossFrames(t *testing.T) {
 	if got := a.trayTodayMemoryCount(now); got != 3 {
 		t.Fatalf("expected updated today count=3, got %d", got)
 	}
-	if a.trayCache.todayComputations != 2 {
-		t.Fatalf("expected today cache invalidation on generation bump, got %d", a.trayCache.todayComputations)
-	}
+	requiref(t, a.trayCache.todayComputations == 2, "expected today cache invalidation on generation bump, got %d", a.trayCache.todayComputations)
 }
 
 func receiveTrayUpdate(t *testing.T, updates <-chan func()) func() {
@@ -670,9 +545,7 @@ func receiveTrayUpdate(t *testing.T, updates <-chan func()) func() {
 
 func TestTrayClickRefreshesMonitorAndRecoversDirectoryDuringHiddenColdStart(t *testing.T) {
 	token := filepath.Join(t.TempDir(), "management.token")
-	if err := os.WriteFile(token, []byte("synthetic-tray-management-token-for-tests"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte("synthetic-tray-management-token-for-tests"), 0600))
 	a := New(Config{
 		ServiceURL:     "http://tray-service.test",
 		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:61257", ManagementTokenFile: token},
@@ -684,7 +557,7 @@ func TestTrayClickRefreshesMonitorAndRecoversDirectoryDuringHiddenColdStart(t *t
 		case "/v1/completion/health":
 			fmt.Fprint(w, `{"status":"ready"}`)
 		case "/v1/projects":
-			json.NewEncoder(w).Encode(AccessDirectory{})
+			writeJSON(w, AccessDirectory{})
 		default:
 			t.Errorf("unexpected request during tray click: %s %s", r.Method, r.URL.RequestURI())
 			w.WriteHeader(http.StatusNotFound)
@@ -697,22 +570,16 @@ func TestTrayClickRefreshesMonitorAndRecoversDirectoryDuringHiddenColdStart(t *t
 	a.monitor.Expanded = true
 	updates := make(chan func(), 8)
 	a.Update = func(fn func()) { updates <- fn }
-	if !a.coldStartOverviewPending() {
-		t.Fatal("fixture must start before the overview is ready")
-	}
+	require(t, a.coldStartOverviewPending(), "fixture must start before the overview is ready")
 
 	a.RefreshForTrayClick()
-	if !a.access.Loading || !a.monitor.Polling {
-		t.Fatal("tray click did not bypass the normal refresh guards")
-	}
+	require(t, !(!a.access.Loading || !a.monitor.Polling), "tray click did not bypass the normal refresh guards")
 	drainReading(t, updates, func() bool { return !a.access.Loading && !a.monitor.Polling })
 	if !a.access.Loaded || a.monitor.State != "ready" || !a.monitor.ControlReachable {
 		t.Fatalf("tray click did not recover live status: directory=%t (%s) monitor=%s control=%t (%s)",
 			a.access.Loaded, a.access.DirectoryError, a.monitor.State, a.monitor.ControlReachable, a.monitor.ControlError)
 	}
-	if a.overviewFirstScreenReady || a.overviewState.Loading || a.monitor.PollEnabled || !a.coldStartOverviewPending() {
-		t.Fatal("tray click changed cold-start scheduling")
-	}
+	require(t, !(a.overviewFirstScreenReady || a.overviewState.Loading || a.monitor.PollEnabled || !a.coldStartOverviewPending()), "tray click changed cold-start scheduling")
 }
 
 func TestTrayBackgroundPollingWaitsForTickAndOnlyRefreshesHiddenMainWindow(t *testing.T) {
@@ -721,9 +588,7 @@ func TestTrayBackgroundPollingWaitsForTickAndOnlyRefreshesHiddenMainWindow(t *te
 
 	a := New(Config{ServiceURL: "http://tray-service.test"}, nil)
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/health" {
-			t.Errorf("unexpected background read: %s", r.URL)
-		}
+		checkf(t, r.URL.Path == "/health", "unexpected background read: %s", r.URL)
 		fmt.Fprint(w, `{"ok":true}`)
 	})}
 	updates := make(chan func(), 16)
@@ -742,9 +607,7 @@ func TestTrayBackgroundPollingWaitsForTickAndOnlyRefreshesHiddenMainWindow(t *te
 	a.StartTrayBackgroundPolling()
 	stop := a.trayPoll.stop
 	a.StartTrayBackgroundPolling()
-	if stop != a.trayPoll.stop {
-		t.Fatal("starting twice replaced the active poller")
-	}
+	require(t, stop == a.trayPoll.stop, "starting twice replaced the active poller")
 	a.windowHidden = false
 	receiveTrayUpdate(t, updates)()
 	a.windowHidden = true
@@ -753,16 +616,12 @@ func TestTrayBackgroundPollingWaitsForTickAndOnlyRefreshesHiddenMainWindow(t *te
 	a.settingsController.SetInitialSetupForHost(false)
 	a.Config.GenerationSetupOnly = true
 	receiveTrayUpdate(t, updates)()
-	if a.monitor.Request != 0 {
-		t.Fatal("background poll ran while visible or during setup")
-	}
+	require(t, a.monitor.Request == 0, "background poll ran while visible or during setup")
 	a.Config.GenerationSetupOnly = false
 	receiveTrayUpdate(t, updates)()
 	a.StopTrayBackgroundPolling()
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
-	if a.monitor.Request != 1 || a.monitor.State != "ready" || a.monitor.PollEnabled || a.overviewState.Loading {
-		t.Fatalf("unexpected background poll outcome: requests=%d state=%s", a.monitor.Request, a.monitor.State)
-	}
+	requiref(t, !(a.monitor.Request != 1 || a.monitor.State != "ready" || a.monitor.PollEnabled || a.overviewState.Loading), "unexpected background poll outcome: requests=%d state=%s", a.monitor.Request, a.monitor.State)
 }
 
 func TestTrayBackgroundPollingStopDoesNotWaitForUISynchronousUpdate(t *testing.T) {
@@ -791,9 +650,7 @@ func TestTrayBackgroundPollingStopDoesNotWaitForUISynchronousUpdate(t *testing.T
 	case <-time.After(time.Second):
 		t.Fatal("update did not return after UI was released")
 	}
-	if a.monitor.Request != 0 {
-		t.Fatal("a queued poll refreshed after shutdown")
-	}
+	require(t, a.monitor.Request == 0, "a queued poll refreshed after shutdown")
 }
 
 func TestTrayClickRefreshesDueQueuesWithBoundedConcurrency(t *testing.T) {
@@ -826,14 +683,10 @@ func TestTrayClickRefreshesDueQueuesWithBoundedConcurrency(t *testing.T) {
 		}
 		return count
 	}
-	if loading() != 3 || alreadyFresh.Loading || a.monitor.Request != 0 {
-		t.Fatalf("tray queue fanout=%d, fresh queue loading=%t, monitor requests=%d", loading(), alreadyFresh.Loading, a.monitor.Request)
-	}
+	requiref(t, !(loading() != 3 || alreadyFresh.Loading || a.monitor.Request != 0), "tray queue fanout=%d, fresh queue loading=%t, monitor requests=%d", loading(), alreadyFresh.Loading, a.monitor.Request)
 	drainReading(t, updates, func() bool { return loading() == 0 })
 	a.RefreshForTrayClick()
-	if loading() != 1 {
-		t.Fatalf("tray did not continue from the next due project: fanout=%d", loading())
-	}
+	requiref(t, loading() == 1, "tray did not continue from the next due project: fanout=%d", loading())
 	drainReading(t, updates, func() bool { return loading() == 0 })
 }
 
@@ -883,9 +736,7 @@ func TestForegroundPollingRefreshesActiveInboxAndStopsCleanly(t *testing.T) {
 	stop := a.foregroundPoll.stop
 	done := a.foregroundPoll.done
 	a.StartForegroundPolling()
-	if stop != a.foregroundPoll.stop {
-		t.Fatal("starting foreground polling twice replaced the active poller")
-	}
+	require(t, stop == a.foregroundPoll.stop, "starting foreground polling twice replaced the active poller")
 
 	// Visible & active: next tick must refresh the due project queue and keep 5s cadence.
 	receiveTrayUpdate(t, updates)()
@@ -910,9 +761,7 @@ func TestForegroundPollingRefreshesActiveInboxAndStopsCleanly(t *testing.T) {
 		t.Fatalf("hidden window woke UI thread for foreground polling")
 	case <-time.After(45 * time.Millisecond):
 	}
-	if projectCalls.Load() != beforeHidden {
-		t.Fatalf("hidden window triggered project queue refresh: %d -> %d", beforeHidden, projectCalls.Load())
-	}
+	requiref(t, projectCalls.Load() == beforeHidden, "hidden window triggered project queue refresh: %d -> %d", beforeHidden, projectCalls.Load())
 
 	// Visible but inactive (blurred): also completely silent.
 	a.SetWindowHidden(false)
@@ -932,9 +781,7 @@ func TestForegroundPollingRefreshesActiveInboxAndStopsCleanly(t *testing.T) {
 		t.Fatalf("inactive window woke UI thread for foreground polling")
 	case <-time.After(45 * time.Millisecond):
 	}
-	if projectCalls.Load() != beforeInactive {
-		t.Fatalf("inactive window triggered project queue refresh: %d -> %d", beforeInactive, projectCalls.Load())
-	}
+	requiref(t, projectCalls.Load() == beforeInactive, "inactive window triggered project queue refresh: %d -> %d", beforeInactive, projectCalls.Load())
 
 	// StopForegroundPolling must be idempotent and exit the goroutine cleanly.
 	a.StopForegroundPolling()
@@ -988,9 +835,7 @@ func TestTrayAndForegroundPollingConcurrentStartStopNoLeak(t *testing.T) {
 
 func TestTrayClickRefreshesGatewayOnlyConfigFromStartingToReady(t *testing.T) {
 	token := filepath.Join(t.TempDir(), "management.token")
-	if err := os.WriteFile(token, []byte("synthetic-tray-gateway-only-token-for-tests"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte("synthetic-tray-gateway-only-token-for-tests"), 0600))
 	var ready atomic.Bool
 	a := New(Config{
 		ServiceURL:     "",
@@ -1008,7 +853,7 @@ func TestTrayClickRefreshesGatewayOnlyConfigFromStartingToReady(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":{"code":"not_configured"}}`)
 		case "/v1/projects":
-			json.NewEncoder(w).Encode(AccessDirectory{})
+			writeJSON(w, AccessDirectory{})
 		default:
 			t.Errorf("unexpected gateway-only tray request: %s %s", r.Method, r.URL.RequestURI())
 			w.WriteHeader(http.StatusNotFound)
@@ -1019,13 +864,9 @@ func TestTrayClickRefreshesGatewayOnlyConfigFromStartingToReady(t *testing.T) {
 	a.Update = func(fn func()) { updates <- fn }
 
 	a.RefreshForTrayClick()
-	if !a.monitor.Polling {
-		t.Fatal("RefreshForTrayClick skipped gateway-only config with empty ServiceURL")
-	}
+	require(t, a.monitor.Polling, "RefreshForTrayClick skipped gateway-only config with empty ServiceURL")
 	drainReading(t, updates, func() bool { return !a.monitor.Polling && !a.access.Loading })
-	if a.monitor.State != "starting" || a.monitor.EngineStatus != "启动中" || a.trayStatusLevel() == "danger" {
-		t.Fatalf("unexpected starting tray state: state=%q engine=%q level=%q", a.monitor.State, a.monitor.EngineStatus, a.trayStatusLevel())
-	}
+	requiref(t, !(a.monitor.State != "starting" || a.monitor.EngineStatus != "启动中" || a.trayStatusLevel() == "danger"), "unexpected starting tray state: state=%q engine=%q level=%q", a.monitor.State, a.monitor.EngineStatus, a.trayStatusLevel())
 
 	ready.Store(true)
 	a.RefreshForTrayClick()
@@ -1071,25 +912,17 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 			mainTT := ui.NewTester(a.View, 1200, 820)
 			mainTT.SetDark(appearance.dark)
 			mainTT.Frame()
-			if !mainTT.HasText("记忆引擎正在启动，已可正常浏览历史记忆并继续采集对话。") {
-				t.Fatalf("missing starting progress banner in %s mode: %v", appearance.name, mainTT.Texts())
-			}
-			if mainTT.HasText("外部托管记忆库服务尚未运行") {
-				t.Fatalf("must not show stopped banner while gateway is reachable and engine starting: %v", mainTT.Texts())
-			}
+			requiref(t, mainTT.HasText("记忆引擎正在启动，已可正常浏览历史记忆并继续采集对话。"), "missing starting progress banner in %s mode: %v", appearance.name, mainTT.Texts())
+			requiref(t, !(mainTT.HasText("外部托管记忆库服务尚未运行")), "must not show stopped banner while gateway is reachable and engine starting: %v", mainTT.Texts())
 			if level := a.trayStatusLevel(); level == "danger" {
 				t.Fatalf("starting engine must not report tray danger level")
 			}
 			_, _, tip := a.TrayIconState()
-			if !strings.Contains(tip, "采集正常，引擎启动中") {
-				t.Fatalf("unexpected starting tray tooltip: %q", tip)
-			}
+			requiref(t, strings.Contains(tip, "采集正常，引擎启动中"), "unexpected starting tray tooltip: %q", tip)
 			trayTT := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, a.TrayFlyoutHeight())
 			trayTT.SetDark(appearance.dark)
 			trayTT.Frame()
-			if !trayTT.HasText("采集正常，引擎启动中 · 2 项待处理，0 项处理中") || !trayTT.HasText("启动中") {
-				t.Fatalf("missing starting dual-state copy in tray flyout (%s): %v", appearance.name, trayTT.Texts())
-			}
+			requiref(t, !(!trayTT.HasText("采集正常，引擎启动中 · 2 项待处理，0 项处理中") || !trayTT.HasText("启动中")), "missing starting dual-state copy in tray flyout (%s): %v", appearance.name, trayTT.Texts())
 
 			// 2. Extraction paused + backlog N=5 + startup/fault reason.
 			a.monitor.State = "exited"
@@ -1121,30 +954,20 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 				"原因：cognee_boot_failed: port 18171 in use",
 				"查看服务与日志",
 			} {
-				if !mainTT.HasText(want) {
-					t.Fatalf("missing paused dual-state text %q in %s main window: %v", want, appearance.name, mainTT.Texts())
-				}
+				requiref(t, mainTT.HasText(want), "missing paused dual-state text %q in %s main window: %v", want, appearance.name, mainTT.Texts())
 			}
-			if mainTT.HasText("外部托管记忆库服务尚未运行") {
-				t.Fatalf("must not show stopped banner when gateway is healthy and engine exited: %v", mainTT.Texts())
-			}
+			requiref(t, !(mainTT.HasText("外部托管记忆库服务尚未运行")), "must not show stopped banner when gateway is healthy and engine exited: %v", mainTT.Texts())
 
 			_, _, pausedTip := a.TrayIconState()
-			if !strings.Contains(pausedTip, "新提炼暂缓 · 1 个提炼批次处理中（464 条记录），1 条等待采集") {
-				t.Fatalf("unexpected paused tray tooltip: %q", pausedTip)
-			}
+			requiref(t, strings.Contains(pausedTip, "新提炼暂缓 · 1 个提炼批次处理中（464 条记录），1 条等待采集"), "unexpected paused tray tooltip: %q", pausedTip)
 			trayPausedTT := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, pausedHeight)
 			trayPausedTT.SetDark(appearance.dark)
 			trayPausedTT.Frame()
-			if !trayPausedTT.HasText("新提炼暂缓") || !trayPausedTT.HasText("1 个提炼批次处理中（464 条记录），1 条等待采集") {
-				t.Fatalf("missing paused dual-state text in %s tray flyout: %v", appearance.name, trayPausedTT.Texts())
-			}
+			requiref(t, !(!trayPausedTT.HasText("新提炼暂缓") || !trayPausedTT.HasText("1 个提炼批次处理中（464 条记录），1 条等待采集")), "missing paused dual-state text in %s tray flyout: %v", appearance.name, trayPausedTT.Texts())
 
 			// Click shortcut to Settings -> 服务.
 			clickProjectUI(t, mainTT, "查看服务与日志")
-			if a.page != "设置" || a.access.SettingsSection != "服务" {
-				t.Fatalf("shortcut did not jump to 设置 › 服务: page=%q section=%q", a.page, a.access.SettingsSection)
-			}
+			requiref(t, !(a.page != "设置" || a.access.SettingsSection != "服务"), "shortcut did not jump to 设置 › 服务: page=%q section=%q", a.page, a.access.SettingsSection)
 
 			// 3. Engine recovers -> dual-state banner disappears automatically and tray height shrinks back.
 			a.monitor.State = "ready"
@@ -1162,13 +985,9 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 				},
 			}
 			recoveredHeight := a.TrayFlyoutHeight()
-			if recoveredHeight >= pausedHeight {
-				t.Fatalf("expected TrayFlyoutHeight to account for dual-state strip: paused=%d recovered=%d", pausedHeight, recoveredHeight)
-			}
+			requiref(t, recoveredHeight < pausedHeight, "expected TrayFlyoutHeight to account for dual-state strip: paused=%d recovered=%d", pausedHeight, recoveredHeight)
 			mainTT.Frame()
-			if mainTT.HasText("继续接收新消息，暂缓启动新提炼任务。") || mainTT.HasText("记忆引擎正在启动") {
-				t.Fatalf("dual-state banner did not clear after engine recovery: %v", mainTT.Texts())
-			}
+			requiref(t, !(mainTT.HasText("继续接收新消息，暂缓启动新提炼任务。") || mainTT.HasText("记忆引擎正在启动")), "dual-state banner did not clear after engine recovery: %v", mainTT.Texts())
 		})
 	}
 }
@@ -1191,22 +1010,14 @@ func TestWave4DFirstProbeFailureDoesNotDeadlockPolling(t *testing.T) {
 		time.Now(), http.ErrHandlerTimeout, 0, "未配置", 0, false,
 		true, nil, http.ErrHandlerTimeout, 0, false,
 	)
-	if !a.isExternalManagedStoreStopped() {
-		t.Fatal("expected external store stopped state when gateway probe fails")
-	}
+	require(t, a.isExternalManagedStoreStopped(), "expected external store stopped state when gateway probe fails")
 
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
-	if !a.monitor.PollEnabled {
-		t.Fatal("first probe failure must never disable PollEnabled")
-	}
-	if a.monitor.Request == 0 {
-		t.Fatal("expected due service monitor poll to fire automatically while gateway is down")
-	}
+	require(t, a.monitor.PollEnabled, "first probe failure must never disable PollEnabled")
+	require(t, a.monitor.Request != 0, "expected due service monitor poll to fire automatically while gateway is down")
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
-	if !a.monitor.PollEnabled {
-		t.Fatal("polling became disabled after failed retry")
-	}
+	require(t, a.monitor.PollEnabled, "polling became disabled after failed retry")
 }
 
 func TestWave4DEngineFaultWithoutExtractionPauseAndStaleStartingPrecedence(t *testing.T) {
@@ -1234,17 +1045,11 @@ func TestWave4DEngineFaultWithoutExtractionPauseAndStaleStartingPrecedence(t *te
 		},
 	}
 	dual := a.settingsController.DualStateSummary()
-	if dual.ExtractionPaused || !dual.EngineFault {
-		t.Fatalf("expected EngineFault=true and ExtractionPaused=false, got %+v", dual)
-	}
+	requiref(t, !(dual.ExtractionPaused || !dual.EngineFault), "expected EngineFault=true and ExtractionPaused=false, got %+v", dual)
 	mainTT := ui.NewTester(a.View, 1200, 820)
-	if !mainTT.HasText("记忆引擎连接异常，历史浏览与对话采集仍可继续。") || mainTT.HasText("提炼已暂停") {
-		t.Fatalf("unexpected main window copy for engine fault without pause: %v", mainTT.Texts())
-	}
+	requiref(t, !(!mainTT.HasText("记忆引擎连接异常，历史浏览与对话采集仍可继续。") || mainTT.HasText("提炼已暂停")), "unexpected main window copy for engine fault without pause: %v", mainTT.Texts())
 	trayTT := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, a.TrayFlyoutHeight())
-	if !trayTT.HasText("采集正常，引擎异常") || trayTT.HasText("提炼暂停") {
-		t.Fatalf("unexpected tray copy for engine fault without pause: %v", trayTT.Texts())
-	}
+	requiref(t, !(!trayTT.HasText("采集正常，引擎异常") || trayTT.HasText("提炼暂停")), "unexpected tray copy for engine fault without pause: %v", trayTT.Texts())
 
 	// 2. Long fault reason increases TrayFlyoutHeight relative to no/short reason and clamps at TrayFlyoutMaxHeight.
 	a.SetKeepAliveOnQuit(false)
@@ -1324,13 +1129,9 @@ func TestWave4DEngineFaultWithoutExtractionPauseAndStaleStartingPrecedence(t *te
 		},
 	}
 	modelPaused := a.settingsController.DualStateSummary()
-	if modelPaused.EngineFault || !modelPaused.ExtractionPaused {
-		t.Fatalf("model startup_error with engine_ok=true must not set EngineFault: %+v", modelPaused)
-	}
+	requiref(t, !(modelPaused.EngineFault || !modelPaused.ExtractionPaused), "model startup_error with engine_ok=true must not set EngineFault: %+v", modelPaused)
 	dot, label := a.trayOverallServiceStatus()
-	if dot != "warn" || a.trayStatusLevel() != "warn" || label != "继续采集，新提炼暂缓" {
-		t.Fatalf("expected consistent warn styling for model-paused extraction: dot=%q level=%q label=%q", dot, a.trayStatusLevel(), label)
-	}
+	requiref(t, !(dot != "warn" || a.trayStatusLevel() != "warn" || label != "继续采集，新提炼暂缓"), "expected consistent warn styling for model-paused extraction: dot=%q level=%q label=%q", dot, a.trayStatusLevel(), label)
 }
 
 func TestWave4DDualStateHumanizesRawEngineTimeoutReason(t *testing.T) {
@@ -1355,13 +1156,9 @@ func TestWave4DDualStateHumanizesRawEngineTimeoutReason(t *testing.T) {
 		Inbox:         &settings.MonitorInboxSummary{ExtractionPaused: false},
 	}
 	dual := a.settingsController.DualStateSummary()
-	if dual.Reason != "提炼服务连接超时" {
-		t.Fatalf("expected Chinese StatusSummary reason, got %q", dual.Reason)
-	}
+	requiref(t, dual.Reason == "提炼服务连接超时", "expected Chinese StatusSummary reason, got %q", dual.Reason)
 	mainTT := ui.NewTester(a.View, 1200, 820)
-	if !mainTT.HasText("原因：提炼服务连接超时") || mainTT.HasText("engine_timeout") {
-		t.Fatalf("banner leaked raw engine_timeout instead of Chinese summary: %v", mainTT.Texts())
-	}
+	requiref(t, !(!mainTT.HasText("原因：提炼服务连接超时") || mainTT.HasText("engine_timeout")), "banner leaked raw engine_timeout instead of Chinese summary: %v", mainTT.Texts())
 
 	// 2. Fallback without StatusSummary still maps raw engine_timeout to readable Chinese.
 	a.monitor.Snapshot = &ServiceMonitorSnapshot{
@@ -1373,7 +1170,5 @@ func TestWave4DDualStateHumanizesRawEngineTimeoutReason(t *testing.T) {
 		Inbox:       &settings.MonitorInboxSummary{ExtractionPaused: false},
 	}
 	dualFallback := a.settingsController.DualStateSummary()
-	if !strings.Contains(dualFallback.Reason, "响应超时") || strings.Contains(dualFallback.Reason, "engine_timeout") {
-		t.Fatalf("expected humanized Chinese fallback reason, got %q", dualFallback.Reason)
-	}
+	requiref(t, !(!strings.Contains(dualFallback.Reason, "响应超时") || strings.Contains(dualFallback.Reason, "engine_timeout")), "expected humanized Chinese fallback reason, got %q", dualFallback.Reason)
 }

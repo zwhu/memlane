@@ -16,9 +16,7 @@ import (
 func TestThemesAndTypography(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		tok := TokensFor(dark)
-		if tok.Dark != dark || tok.Heat[0] != tok.Fill2 {
-			t.Fatalf("incorrect palette for dark=%v: %+v", dark, tok)
-		}
+		reqf(t, !(tok.Dark != dark || tok.Heat[0] != tok.Fill2), "incorrect palette for dark=%v: %+v", dark, tok)
 		home, sidebar, selected, list := HomeTheme(tok), SidebarTheme(tok), SidebarSelectedTheme(tok), ListTheme(tok)
 		if home.Background != tok.Bg || home.Text != tok.Text1 || home.FontSize != FSBody ||
 			sidebar.Accent != tok.Text2 || selected.Accent != tok.Accent || list.Accent != tok.AccentSoft {
@@ -29,19 +27,13 @@ func TestThemesAndTypography(t *testing.T) {
 			t.Fatalf("incorrect Markdown theme for dark=%v", dark)
 		}
 		roles := BuildTypography(tok)
-		if roles[RoleHeading].Size != FSHeading || roles[RoleMeta].Color != tok.Text3 || roles[RoleAction].Color != tok.Accent {
-			t.Fatalf("incorrect typography for dark=%v: %+v", dark, roles)
-		}
+		reqf(t, !(roles[RoleHeading].Size != FSHeading || roles[RoleMeta].Color != tok.Text3 || roles[RoleAction].Color != tok.Accent), "incorrect typography for dark=%v: %+v", dark, roles)
 		tt := mygoui.NewTester(func(c *mygoui.Context) { Text(c, tok, "Heading", RoleHeading) }, 160, 50)
-		if !tt.HasText("Heading") {
-			t.Fatal("typography helper did not render text")
-		}
+		req(t, tt.HasText("Heading"), "typography helper did not render text")
 	}
 	light := LightTokens()
 	light.Accent = mygoui.Transparent
-	if LightTokens().Accent == light.Accent || DarkTokens().Accent == LightTokens().Accent {
-		t.Fatal("palette factories shared mutable colors")
-	}
+	req(t, !(LightTokens().Accent == light.Accent || DarkTokens().Accent == LightTokens().Accent), "palette factories shared mutable colors")
 }
 
 func TestPoseTrackerArmsLaunchesAndHonorsReduceMotion(t *testing.T) {
@@ -56,29 +48,21 @@ func TestPoseTrackerArmsLaunchesAndHonorsReduceMotion(t *testing.T) {
 		})
 	}, 160, 100)
 
-	if len(tracker.armed) != 0 || tt.FramePending() {
-		t.Fatal("run zero armed an entrance")
-	}
+	req(t, !(len(tracker.armed) != 0 || tt.FramePending()), "run zero armed an entrance")
 	run = 1
 	tt.Frame()
 	for _, key := range []string{"page:page", "row:row", "fade:content"} {
-		if tracker.armed[key] != 1 || tracker.launched[key] != 1 {
-			t.Fatalf("entrance %q did not arm and launch", key)
-		}
+		reqf(t, !(tracker.armed[key] != 1 || tracker.launched[key] != 1), "entrance %q did not arm and launch", key)
 	}
 	if _, ok := tracker.armed["row:outside"]; ok {
 		t.Fatal("staggered entrance armed outside the animated range")
 	}
 	tt.Advance(time.Second)
-	if tt.FramePending() {
-		t.Fatal("entrance requested frames after settling")
-	}
+	req(t, !(tt.FramePending()), "entrance requested frames after settling")
 	tt.SetPreferences(mygoui.Preferences{ReduceMotion: true})
 	run = 2
 	tt.Frame()
-	if tracker.armed["page:page"] != 1 || tracker.launched["fade:content"] != 1 || tt.FramePending() {
-		t.Fatal("reduced motion armed another entrance")
-	}
+	req(t, !(tracker.armed["page:page"] != 1 || tracker.launched["fade:content"] != 1 || tt.FramePending()), "reduced motion armed another entrance")
 }
 
 func TestAnimatedWidgetsAndHeatmapWave(t *testing.T) {
@@ -92,15 +76,11 @@ func TestAnimatedWidgetsAndHeatmapWave(t *testing.T) {
 	for name, widget := range widgets {
 		t.Run(name, func(t *testing.T) {
 			tt := mygoui.NewTester(widget, 400, 220)
-			if !tt.FramePending() {
-				t.Fatal("visible animation did not request a frame")
-			}
+			req(t, tt.FramePending(), "visible animation did not request a frame")
 			tt.SetPreferences(mygoui.Preferences{ReduceMotion: true})
 			before := tt.Image()
 			tt.Advance(150 * time.Millisecond)
-			if tt.FramePending() || !bytes.Equal(before.Pix, tt.Image().Pix) {
-				t.Fatal("reduced motion did not stabilize the widget")
-			}
+			req(t, !(tt.FramePending() || !bytes.Equal(before.Pix, tt.Image().Pix)), "reduced motion did not stabilize the widget")
 		})
 	}
 
@@ -113,22 +93,14 @@ func TestAnimatedWidgetsAndHeatmapWave(t *testing.T) {
 			elapsed, playing = HeatmapWaveElapsed(c, p, start, duration)
 		})
 	}, 80, 80)
-	if playing || elapsed != duration.Seconds() {
-		t.Fatal("zero start time should show the settled wave")
-	}
+	req(t, !(playing || elapsed != duration.Seconds()), "zero start time should show the settled wave")
 	start = tt.Now()
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
-	if !playing || math.Abs(elapsed-0.1) > 1e-6 || !tt.FramePending() {
-		t.Fatalf("wave did not advance: playing=%v elapsed=%v", playing, elapsed)
-	}
+	reqf(t, !(!playing || math.Abs(elapsed-0.1) > 1e-6 || !tt.FramePending()), "wave did not advance: playing=%v elapsed=%v", playing, elapsed)
 	tt.SetPreferences(mygoui.Preferences{ReduceMotion: true})
-	if playing || elapsed != duration.Seconds() || tt.FramePending() {
-		t.Fatal("reduced motion did not settle the wave")
-	}
-	if BouncyScale(0) != 0 || BouncyScale(1) != 1 || BouncyScale(0.21) <= 0 || SmoothPoseProgress(1) != 1 {
-		t.Fatal("spring curves lost their endpoints or motion")
-	}
+	req(t, !(playing || elapsed != duration.Seconds() || tt.FramePending()), "reduced motion did not settle the wave")
+	req(t, !(BouncyScale(0) != 0 || BouncyScale(1) != 1 || BouncyScale(0.21) <= 0 || SmoothPoseProgress(1) != 1), "spring curves lost their endpoints or motion")
 }
 
 func TestButtonsTabsAndSelect(t *testing.T) {
@@ -165,9 +137,7 @@ func TestButtonsTabsAndSelect(t *testing.T) {
 		click(label)
 	}
 	click("Refresh")
-	if clicks != 6 {
-		t.Fatalf("button or loading refresh activation changed: clicks=%d", clicks)
-	}
+	reqf(t, clicks == 6, "button or loading refresh activation changed: clicks=%d", clicks)
 	loading = false
 	tt.Frame()
 	click("Refresh")
@@ -197,21 +167,15 @@ func TestRecallChipAndHoverCopy(t *testing.T) {
 	}
 	tt := mygoui.NewTester(row, 300, 120)
 	plain, ok := tt.Find("Recalls")
-	if !ok {
-		t.Fatal("zero-count recall label missing")
-	}
+	req(t, ok, "zero-count recall label missing")
 	count = 3
 	tt.Frame()
 	pill, ok := tt.Find("Recalls")
-	if !ok || pill.X <= plain.X {
-		t.Fatalf("positive count did not add the leading icon and inset: plain=%v pill=%v", plain, pill)
-	}
+	reqf(t, !(!ok || pill.X <= plain.X), "positive count did not add the leading icon and inset: plain=%v pill=%v", plain, pill)
 
 	text, _ := tt.Find("Original")
 	copyButton, ok := tt.Find("Copy")
-	if !ok || copyButton.W != IconBox || copyButton.H != IconBox {
-		t.Fatalf("copy button lost its hit target: %v", copyButton)
-	}
+	reqf(t, !(!ok || copyButton.W != IconBox || copyButton.H != IconBox), "copy button lost its hit target: %v", copyButton)
 	hidden := tt.Image()
 	tt.Move(text.X+2, text.Y+2)
 	tt.Frame()
@@ -239,9 +203,7 @@ func TestDialogAndGroupedRow(t *testing.T) {
 		})
 	}, 800, 600)
 	for _, text := range []string{"Confirm changes", "Settings", "One row", "Description"} {
-		if !tt.HasText(text) {
-			t.Fatalf("dialog or group missing %q", text)
-		}
+		reqf(t, tt.HasText(text), "dialog or group missing %q", text)
 	}
 	if err := tt.Click("Editable"); err != nil || clicks != 1 {
 		t.Fatalf("group row did not activate: %v, clicks=%d", err, clicks)
@@ -252,9 +214,7 @@ func TestDialogAndGroupedRow(t *testing.T) {
 	open, danger = true, true
 	tt.Frame()
 	tt.Key(0, mygoui.KeyEnter)
-	if confirmations != 1 || !open {
-		t.Fatal("Enter activated danger confirm")
-	}
+	req(t, !(confirmations != 1 || !open), "Enter activated danger confirm")
 	if err := tt.Click("Apply"); err != nil || confirmations != 2 || open {
 		t.Fatalf("explicit danger confirm failed: %v, confirmations=%d open=%v", err, confirmations, open)
 	}
@@ -263,9 +223,7 @@ func TestDialogAndGroupedRow(t *testing.T) {
 func TestInlineMarkdownUsesExplicitAppearance(t *testing.T) {
 	const raw = "# Intro\n> `snake_case` [link](https://example.org) ~~old~~"
 	preview := PreviewMarkdownSource(raw)
-	if preview != "Intro `snake_case` [link](https://example.org) ~~old~~" {
-		t.Fatalf("unexpected preview: %q", preview)
-	}
+	reqf(t, preview == "Intro `snake_case` [link](https://example.org) ~~old~~", "unexpected preview: %q", preview)
 	for _, tok := range []*Tokens{LightTokens(), DarkTokens()} {
 		spans := ParseInlineMarkdown(preview, FSBody, tok.Text1, tok.Fill2, tok.Accent)
 		if len(spans) != 6 || spans[1].Text != "snake_case" || spans[1].Color != tok.Text1 || spans[1].Background != tok.Fill2 ||
@@ -275,9 +233,7 @@ func TestInlineMarkdownUsesExplicitAppearance(t *testing.T) {
 		tt := mygoui.NewTester(func(c *mygoui.Context) {
 			InlineMarkdown(c, tok, raw, FSBody, 400, 1.4, tok.Text1)
 		}, 480, 60)
-		if !tt.HasText("snake_case") || !tt.HasText("link") {
-			t.Fatalf("inline preview did not render with dark=%v: %v", tok.Dark, tt.Texts())
-		}
+		reqf(t, !(!tt.HasText("snake_case") || !tt.HasText("link")), "inline preview did not render with dark=%v: %v", tok.Dark, tt.Texts())
 	}
 }
 
@@ -294,51 +250,33 @@ func TestChunkCacheBoundsAndInvalidation(t *testing.T) {
 	load("a", "recent", "2222")
 	load("a", "old", "1111")
 	load("b", "new", "3333")
-	if loads != 3 || cache.Clock() != 4 || cache.Len() != 2 || cache.TotalBytes() != 8 {
-		t.Fatalf("unexpected cache accounting: loads=%d clock=%d len=%d bytes=%d", loads, cache.Clock(), cache.Len(), cache.TotalBytes())
-	}
+	reqf(t, !(loads != 3 || cache.Clock() != 4 || cache.Len() != 2 || cache.TotalBytes() != 8), "unexpected cache accounting: loads=%d clock=%d len=%d bytes=%d", loads, cache.Clock(), cache.Len(), cache.TotalBytes())
 	load("a", "old", "1111")
-	if loads != 3 {
-		t.Fatal("LRU eviction dropped the recently reused entry")
-	}
+	req(t, loads == 3, "LRU eviction dropped the recently reused entry")
 	load("a", "recent", "2222")
-	if loads != 4 {
-		t.Fatal("stale entry survived eviction")
-	}
+	req(t, loads == 4, "stale entry survived eviction")
 	if got := load("a", "old", "too-large-for-cache"); got[0] != "too-large-for-cache" || cache.TotalBytes() > cache.MaxBytes() {
 		t.Fatalf("oversize entry did not bypass the cache: %v", got)
 	}
 	load("b", "new", "3333")
 	cache.InvalidateObject("a", "recent")
-	if cache.HasDataset("a") || !cache.HasDataset("b") {
-		t.Fatal("object invalidation affected the wrong cache entries")
-	}
+	req(t, !(cache.HasDataset("a") || !cache.HasDataset("b")), "object invalidation affected the wrong cache entries")
 	cache.Invalidate("b")
-	if cache.Len() != 0 || cache.TotalBytes() != 0 {
-		t.Fatal("dataset invalidation left cached bytes")
-	}
-	if PartsContentKey([]byte("ab"), []byte("c")) == PartsContentKey([]byte("a"), []byte("bc")) {
-		t.Fatal("content key lost part boundaries")
-	}
+	req(t, !(cache.Len() != 0 || cache.TotalBytes() != 0), "dataset invalidation left cached bytes")
+	req(t, PartsContentKey([]byte("ab"), []byte("c")) != PartsContentKey([]byte("a"), []byte("bc")), "content key lost part boundaries")
 }
 
 func TestVirtualizedMarkdownAndTrace(t *testing.T) {
 	const table = "| Name | Value |\n| --- | --- |\n| a | b |"
 	src := "```go\n" + strings.Repeat("var sample = 1\n", 80) + "```\n\n" + table + "\n\n" + strings.Repeat("界", 3000)
 	chunks := SplitMarkdownChunks(src)
-	if len(chunks) < 4 || !IsFenceSplitBoundary(chunks[0], chunks[1]) {
-		t.Fatalf("fenced content was not split into renderable chunks: %d chunks", len(chunks))
-	}
+	reqf(t, !(len(chunks) < 4 || !IsFenceSplitBoundary(chunks[0], chunks[1])), "fenced content was not split into renderable chunks: %d chunks", len(chunks))
 	foundTable := false
 	for _, chunk := range chunks {
-		if !utf8.ValidString(chunk) || strings.Count(chunk, "```")%2 != 0 {
-			t.Fatal("chunk has broken UTF-8 or unbalanced fences")
-		}
+		req(t, !(!utf8.ValidString(chunk) || strings.Count(chunk, "```")%2 != 0), "chunk has broken UTF-8 or unbalanced fences")
 		foundTable = foundTable || strings.Contains(chunk, table)
 	}
-	if !foundTable {
-		t.Fatal("Markdown table was split across chunks")
-	}
+	req(t, foundTable, "Markdown table was split across chunks")
 	cache := NewChunkCache()
 	trace := cache.GetOrSplitJSONTrace("docs", "trace", "body", []byte(`{"input":1}`), []byte(`{"output":2}`), "trace error")
 	if len(trace) != 1 || !strings.Contains(trace[0], "```json\n{\"output\":2}\n```\n\ntrace error") {
@@ -351,9 +289,7 @@ func TestVirtualizedMarkdownAndTrace(t *testing.T) {
 	var lists map[string]*mygoui.ListState
 	var scrolls map[string]*mygoui.ScrollState
 	list, scroll := ListStateFor(&lists, "doc"), ScrollStateFor(&scrolls, "doc")
-	if list != ListStateFor(&lists, "doc") || scroll != ScrollStateFor(&scrolls, "doc") {
-		t.Fatal("scroll/list state was recreated for the same key")
-	}
+	req(t, !(list != ListStateFor(&lists, "doc") || scroll != ScrollStateFor(&scrolls, "doc")), "scroll/list state was recreated for the same key")
 	opts := VirtualizedMarkdownOptions{
 		Cache: cache, Dataset: "docs", ID: "doc", Slot: "body", MaxWidth: 500,
 		Markdown: MarkdownOptions(DarkTokens(), 15, func(c *mygoui.Context, block *markdown.CodeBlockView) {
@@ -363,14 +299,10 @@ func TestVirtualizedMarkdownAndTrace(t *testing.T) {
 	tt := mygoui.NewTester(func(c *mygoui.Context) {
 		RenderVirtualizedMarkdownList(c, "doc", list, scroll, src, opts)
 	}, 650, 480)
-	if !tt.HasText("Injected code renderer") || cache.Len() != 2 || !cache.HasDataset("docs") {
-		t.Fatalf("injected cache or Markdown options were not used: %v, cache len=%d", tt.Texts(), cache.Len())
-	}
+	reqf(t, !(!tt.HasText("Injected code renderer") || cache.Len() != 2 || !cache.HasDataset("docs")), "injected cache or Markdown options were not used: %v, cache len=%d", tt.Texts(), cache.Len())
 	clock := cache.Clock()
 	tt.Frame()
-	if cache.Clock() <= clock || cache.Len() != 2 {
-		t.Fatal("rendering another frame did not reuse the cached chunks")
-	}
+	req(t, !(cache.Clock() <= clock || cache.Len() != 2), "rendering another frame did not reuse the cached chunks")
 }
 
 func TestGroupedRowMultilineDescAndNoBorder(t *testing.T) {
@@ -397,19 +329,11 @@ func TestGroupedRowMultilineDescAndNoBorder(t *testing.T) {
 			})
 		}, 1200, 300)
 		rowBox, ok := tt.Find("source-row")
-		if !ok {
-			t.Fatalf("dark=%v missing source-row", dark)
-		}
+		reqf(t, ok, "dark=%v missing source-row", dark)
 		descBox, ok := tt.Find(desc)
-		if !ok {
-			t.Fatalf("dark=%v missing wrapped description text", dark)
-		}
-		if rowBox.H <= 52 {
-			t.Fatalf("dark=%v multiline row did not expand beyond 52px: row=%+v desc=%+v", dark, rowBox, descBox)
-		}
-		if descBox.Y+descBox.H > rowBox.Y+rowBox.H-8 {
-			t.Fatalf("dark=%v multiline description crowded row bottom: row=%+v desc=%+v", dark, rowBox, descBox)
-		}
+		reqf(t, ok, "dark=%v missing wrapped description text", dark)
+		reqf(t, rowBox.H > 52, "dark=%v multiline row did not expand beyond 52px: row=%+v desc=%+v", dark, rowBox, descBox)
+		reqf(t, descBox.Y+descBox.H <= rowBox.Y+rowBox.H-8, "dark=%v multiline description crowded row bottom: row=%+v desc=%+v", dark, rowBox, descBox)
 	}
 }
 
@@ -450,17 +374,13 @@ func TestHoverIntentSafeTriangleDefersClose(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("timed out waiting for open delay")
 	}
-	if !h.Open() {
-		t.Fatal("expected HoverIntent to open after OpenDelay")
-	}
+	req(t, h.Open(), "expected HoverIntent to open after OpenDelay")
 
 	// Move diagonally toward submenu: safe triangle keeps it open.
 	mid := Point{X: 165, Y: 145}
 	h.Sync(false, false, false, &mid, submenu, update)
 	time.Sleep(40 * time.Millisecond)
-	if !h.Open() {
-		t.Fatal("expected safe triangle to hold HoverIntent open")
-	}
+	req(t, h.Open(), "expected safe triangle to hold HoverIntent open")
 
 	// Move clearly outside triangle: closes after CloseDelay.
 	away := Point{X: 120, Y: 290}
@@ -470,7 +390,19 @@ func TestHoverIntentSafeTriangleDefersClose(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("timed out waiting for close delay")
 	}
-	if h.Open() {
-		t.Fatal("expected HoverIntent to close after leaving safe triangle")
+	req(t, !(h.Open()), "expected HoverIntent to close after leaving safe triangle")
+}
+
+func req(t *testing.T, cond bool, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatal(args...)
+	}
+}
+
+func reqf(t *testing.T, cond bool, format string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatalf(format, args...)
 	}
 }

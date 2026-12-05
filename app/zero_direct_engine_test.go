@@ -30,52 +30,34 @@ import (
 func TestLoadConfigAcceptsPureGatewayWithoutServiceURL(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "management.token")
-	if err := os.WriteFile(tokenFile, []byte("pure-gateway-management-token-0123456789"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte("pure-gateway-management-token-0123456789"), 0o600))
 
 	pureGatewayPath := filepath.Join(dir, "runtime-pure-gateway.json")
 	raw := `{"project_control":{"url":"http://127.0.0.1:18910","management_token_file":` + strconv.Quote(tokenFile) + `},"projects":[{"id":"p1","name":"P1","dataset_id":"ds1"}]}`
-	if err := os.WriteFile(pureGatewayPath, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(pureGatewayPath, []byte(raw), 0o600))
 	cfg, err := LoadConfig(pureGatewayPath)
-	if err != nil {
-		t.Fatalf("LoadConfig failed for pure gateway config without service_url: %v", err)
-	}
-	if cfg.ServiceURL != "" || cfg.TokenFile != "" || cfg.ProjectControl == nil || cfg.ProjectControl.URL != "http://127.0.0.1:18910" {
-		t.Fatalf("unexpected loaded config: %+v", cfg)
-	}
+	requiref(t, err == nil, "LoadConfig failed for pure gateway config without service_url: %v", err)
+	requiref(t, !(cfg.ServiceURL != "" || cfg.TokenFile != "" || cfg.ProjectControl == nil || cfg.ProjectControl.URL != "http://127.0.0.1:18910"), "unexpected loaded config: %+v", cfg)
 
 	// Reading identity must work cleanly without service_url or token_file.
 	id1, err := readingIdentity(Client{Config: cfg})
-	if err != nil || id1 == "" || !strings.HasPrefix(id1, "http://127.0.0.1:18910/") {
-		t.Fatalf("pure gateway readingIdentity failed: id=%q err=%v", id1, err)
-	}
-	if err := os.WriteFile(tokenFile, []byte("rotated-gateway-management-token-98765432"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requiref(t, !(err != nil || id1 == "" || !strings.HasPrefix(id1, "http://127.0.0.1:18910/")), "pure gateway readingIdentity failed: id=%q err=%v", id1, err)
+	requireNoErr(t, os.WriteFile(tokenFile, []byte("rotated-gateway-management-token-98765432"), 0o600))
 	future := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(tokenFile, future, future)
 	id2, err := readingIdentity(Client{Config: cfg})
-	if err != nil || id2 == "" || id2 == id1 {
-		t.Fatalf("pure gateway readingIdentity did not reflect token rotation: id1=%q id2=%q err=%v", id1, id2, err)
-	}
+	requiref(t, !(err != nil || id2 == "" || id2 == id1), "pure gateway readingIdentity did not reflect token rotation: id1=%q id2=%q err=%v", id1, id2, err)
 
 	// Both project_control.url and service_url missing must still be rejected.
 	emptyPath := filepath.Join(dir, "runtime-empty.json")
-	if err := os.WriteFile(emptyPath, []byte(`{"projects":[]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(emptyPath, []byte(`{"projects":[]}`), 0o600))
 	if _, err := LoadConfig(emptyPath); err == nil {
 		t.Fatal("LoadConfig accepted config with neither project_control.url nor service_url")
 	}
 
 	// Non-loopback or path-bearing project_control.url must be rejected (matches ValidateLoopbackOrigin).
 	badPath := filepath.Join(dir, "runtime-bad-control-url.json")
-	if err := os.WriteFile(badPath, []byte(`{"project_control":{"url":"http://127.0.0.1:18790/wrong"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(badPath, []byte(`{"project_control":{"url":"http://127.0.0.1:18790/wrong"}}`), 0o600))
 	if _, err := LoadConfig(badPath); err == nil {
 		t.Fatal("LoadConfig accepted project_control.url with path")
 	}
@@ -221,20 +203,14 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	repoDir := filepath.Join(dir, "repo")
-	if err := os.MkdirAll(repoDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.MkdirAll(repoDir, 0o755))
 	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 
 	const token = "zero-direct-gateway-management-token-1234"
 	tokenFile := filepath.Join(dir, "management.token")
-	if err := os.WriteFile(tokenFile, []byte(token), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(token), 0o600))
 
 	const (
 		projectID = "proj-zero"
@@ -286,9 +262,7 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 		Engine:          stub,
 		ManagementToken: token,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 
 	var bodyCalls atomic.Int32
 	// Wrap gateway handler to fail immediately if ANY /api/v1/* path is ever requested.
@@ -326,22 +300,16 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 
 	// 2. Overview activity via gateway GET /v1/activity/pipeline-runs.
 	events, _, err := client.overviewActivity(ctx, 10)
-	if err != nil || len(events) != 1 || events[0].Project != "ZeroDirect" {
-		t.Fatalf("overviewActivity via gateway failed: events=%+v err=%v", events, err)
-	}
+	requiref(t, !(err != nil || len(events) != 1 || events[0].Project != "ZeroDirect"), "overviewActivity via gateway failed: events=%+v err=%v", events, err)
 
 	// 5. Common memory create, update & delete via gateway /api/common.
 	draft := CommonDraft{Title: "Gateway Pref", Body: "Always use gateway.", Category: "preference"}
 	receipt, err := client.writeCommon(ctx, cfg.Common[0], draft, nil)
-	if err != nil || !receipt.Gateway || receipt.DataID == "" || receipt.DatasetID != commonDS {
-		t.Fatalf("writeCommon create via gateway failed: receipt=%+v err=%v", receipt, err)
-	}
+	requiref(t, !(err != nil || !receipt.Gateway || receipt.DataID == "" || receipt.DatasetID != commonDS), "writeCommon create via gateway failed: receipt=%+v err=%v", receipt, err)
 	createdDoc := Document{ID: receipt.DataID, Dataset: commonDS, Metadata: map[string]any{"memlane_kind": "common_knowledge", "category": "preference"}}
 	draft.Body = "Updated via gateway."
 	receipt2, err := client.writeCommon(ctx, cfg.Common[0], draft, &createdDoc)
-	if err != nil || !receipt2.Gateway || receipt2.DataID == "" || receipt2.DatasetID != commonDS {
-		t.Fatalf("writeCommon update via gateway failed: receipt=%+v err=%v", receipt2, err)
-	}
+	requiref(t, !(err != nil || !receipt2.Gateway || receipt2.DataID == "" || receipt2.DatasetID != commonDS), "writeCommon update via gateway failed: receipt=%+v err=%v", receipt2, err)
 	createdDoc.ID = receipt2.DataID
 	if err := client.deleteCommon(ctx, cfg.Common[0], createdDoc); err != nil {
 		t.Fatalf("deleteCommon via gateway failed: %v", err)
@@ -350,33 +318,23 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	// 6. Session history via gateway GET /v1/raw-records/session-history.
 	sessItem := Item{ID: "sess-1", Dataset: projectDS, Kind: "会话", Session: &Session{ID: "sess-1", Dataset: projectDS, User: "u1"}}
 	loadedSess, sessPage, err := client.readSessionHistory(ctx, sessItem)
-	if err != nil || sessPage == nil || loadedSess.Title != "Gateway session title" || len(sessPage.QAs) != 1 {
-		t.Fatalf("readSessionHistory via gateway failed: item=%+v page=%+v err=%v", loadedSess, sessPage, err)
-	}
+	requiref(t, !(err != nil || sessPage == nil || loadedSess.Title != "Gateway session title" || len(sessPage.QAs) != 1), "readSessionHistory via gateway failed: item=%+v page=%+v err=%v", loadedSess, sessPage, err)
 
 	// 7. Document lookup & reading via gateway: must classify kind=knowledge as "知识" and reuse content
 	//    through selectItem without issuing any redundant /body fetch.
 	beforeBodyCalls := bodyCalls.Load()
 	docItem, err := client.documentByID(ctx, projectDS, "doc-1")
-	if err != nil || docItem.ID != "doc-1" || docItem.Kind != "知识" || docItem.Body != "# Gateway Document Body" {
-		t.Fatalf("documentByID via gateway failed: item=%+v err=%v", docItem, err)
-	}
+	requiref(t, !(err != nil || docItem.ID != "doc-1" || docItem.Kind != "知识" || docItem.Body != "# Gateway Document Body"), "documentByID via gateway failed: item=%+v err=%v", docItem, err)
 	appInst.page, appInst.kind = "知识", "知识"
 	detailPane := appInst.state()
 	appInst.selectItem(detailPane, docItem)
 	drainReading(t, updates, func() bool { return !detailPane.Reading })
-	if detailPane.Selected == nil || detailPane.Selected.ID != "doc-1" || detailPane.Selected.Body != "# Gateway Document Body" {
-		t.Fatalf("selectItem failed to reuse BodyLoaded item: selected=%+v err=%q", detailPane.Selected, detailPane.Error)
-	}
-	if bodyCalls.Load() != beforeBodyCalls {
-		t.Fatalf("documentByID + selectItem issued redundant /body fetch: calls=%d", bodyCalls.Load()-beforeBodyCalls)
-	}
+	requiref(t, !(detailPane.Selected == nil || detailPane.Selected.ID != "doc-1" || detailPane.Selected.Body != "# Gateway Document Body"), "selectItem failed to reuse BodyLoaded item: selected=%+v err=%q", detailPane.Selected, detailPane.Error)
+	requiref(t, bodyCalls.Load() == beforeBodyCalls, "documentByID + selectItem issued redundant /body fetch: calls=%d", bodyCalls.Load()-beforeBodyCalls)
 
 	// 8. Search via gateway POST /api/search: verify target semantic snippet & source doc are returned.
 	searchRows, err := client.search(ctx, cfg.Projects, "Zero")
-	if err != nil {
-		t.Fatalf("search via gateway failed: err=%v", err)
-	}
+	requiref(t, err == nil, "search via gateway failed: err=%v", err)
 	foundSemantic := false
 	for _, row := range searchRows {
 		if row.SourceDocument == "doc-1" && strings.Contains(row.Body, "gateway semantic snippet for Zero") {
@@ -384,20 +342,14 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 			break
 		}
 	}
-	if !foundSemantic {
-		t.Fatalf("search via gateway missing expected semantic snippet hit: rows=%+v", searchRows)
-	}
+	requiref(t, foundSemantic, "search via gateway missing expected semantic snippet hit: rows=%+v", searchRows)
 
 	// 9. Graph loading via gateway GET /api/graph.
 	control, _ := client.controlClient()
 	apiClient, err := newAppAPIClient(control)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	graphResp, err := apiClient.Graph(ctx, projectID, projectDS, "")
-	if err != nil || !graphResp.OK || len(graphResp.Nodes) != 1 || graphResp.Nodes[0].ID != "node-1" {
-		t.Fatalf("graph via gateway failed: resp=%+v err=%v", graphResp, err)
-	}
+	requiref(t, !(err != nil || !graphResp.OK || len(graphResp.Nodes) != 1 || graphResp.Nodes[0].ID != "node-1"), "graph via gateway failed: resp=%+v err=%v", graphResp, err)
 	// Verify graph controller normalizes the gateway response cleanly without any RawFetcher.
 	if _, err := appgraph.NormalizeGraphResponse(graphResp); err != nil {
 		t.Fatalf("NormalizeGraphResponse failed: err=%v", err)
@@ -440,9 +392,7 @@ func TestAppProductionCodeZeroDirectEngineV1Literals(t *testing.T) {
 		})
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	// Silence unused json import if needed.
 	var _ json.RawMessage
 }
@@ -452,12 +402,8 @@ func TestR1ReviewRegressionFixes(t *testing.T) {
 		dir := t.TempDir()
 		mgmtToken := filepath.Join(dir, "mgmt.token")
 		legacyToken := filepath.Join(dir, "legacy.token")
-		if err := os.WriteFile(mgmtToken, []byte("management-token-initial-0123456789abcdef"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(legacyToken, []byte("legacy-token-value"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.WriteFile(mgmtToken, []byte("management-token-initial-0123456789abcdef"), 0o600))
+		requireNoErr(t, os.WriteFile(legacyToken, []byte("legacy-token-value"), 0o600))
 
 		// 1. Pure gateway: rotating ManagementTokenFile triggers pollViewReadingIdentity withdrawal.
 		a := New(Config{
@@ -473,9 +419,7 @@ func TestR1ReviewRegressionFixes(t *testing.T) {
 		s.Items = []Item{item}
 		s.Selected = &item
 
-		if err := os.WriteFile(mgmtToken, []byte("management-token-rotated-9876543210fedcba"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.WriteFile(mgmtToken, []byte("management-token-rotated-9876543210fedcba"), 0o600))
 		future := time.Now().Add(2 * time.Second)
 		_ = os.Chtimes(mgmtToken, future, future)
 		a.nextViewIdentityCheck = time.Time{}
@@ -489,16 +433,10 @@ func TestR1ReviewRegressionFixes(t *testing.T) {
 			ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:61301", ManagementTokenFile: mgmtToken},
 		}, nil)
 		idBefore, err := readingIdentity(b.Client)
-		if err != nil || idBefore == "" {
-			t.Fatalf("dual-URL readingIdentity failed before legacy removal: %q %v", idBefore, err)
-		}
-		if err := os.Remove(legacyToken); err != nil {
-			t.Fatal(err)
-		}
+		requiref(t, !(err != nil || idBefore == ""), "dual-URL readingIdentity failed before legacy removal: %q %v", idBefore, err)
+		requireNoErr(t, os.Remove(legacyToken))
 		idAfter, err := readingIdentity(b.Client)
-		if err != nil || idAfter != idBefore {
-			t.Fatalf("removing unused legacy TokenFile broke dual-URL readingIdentity: before=%q after=%q err=%v", idBefore, idAfter, err)
-		}
+		requiref(t, !(err != nil || idAfter != idBefore), "removing unused legacy TokenFile broke dual-URL readingIdentity: before=%q after=%q err=%v", idBefore, idAfter, err)
 	})
 
 	t.Run("common_404_never_double_sends_write_or_delete", func(t *testing.T) {
@@ -520,9 +458,7 @@ func TestR1ReviewRegressionFixes(t *testing.T) {
 		if _, err := saveCommonDraft(context.Background(), client, Project{Dataset: "common"}, draft, nil, [32]byte{}); err == nil {
 			t.Fatal("expected 404 save error")
 		}
-		if postCalls.Load() != 1 {
-			t.Fatalf("404 save sent %d POST requests, want 1", postCalls.Load())
-		}
+		requiref(t, postCalls.Load() == 1, "404 save sent %d POST requests, want 1", postCalls.Load())
 
 		a := commonUIFixture()
 		a.Config.ProjectControl = ctrl
@@ -533,9 +469,7 @@ func TestR1ReviewRegressionFixes(t *testing.T) {
 		d := Document{ID: "doc-404", Dataset: "common", Metadata: map[string]any{"memlane_kind": "common_knowledge", "category": "preference"}}
 		a.deleteCommonKnowledge(d)
 		drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-		if deleteCalls.Load() != 1 {
-			t.Fatalf("404 delete sent %d DELETE requests, want 1", deleteCalls.Load())
-		}
+		requiref(t, deleteCalls.Load() == 1, "404 delete sent %d DELETE requests, want 1", deleteCalls.Load())
 	})
 }
 
@@ -543,9 +477,7 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 	t.Run("clearing_management_token_path_triggers_poll_withdrawal", func(t *testing.T) {
 		dir := t.TempDir()
 		mgmtToken := filepath.Join(dir, "mgmt.token")
-		if err := os.WriteFile(mgmtToken, []byte("management-token-initial-0123456789abcdef"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.WriteFile(mgmtToken, []byte("management-token-initial-0123456789abcdef"), 0o600))
 		a := New(Config{
 			ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:61302", ManagementTokenFile: mgmtToken},
 			Projects:       []Project{{ID: "p", Dataset: "ds"}},
@@ -590,9 +522,7 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 
 		c := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}
 		lookupItem, err := c.documentInfoByID(context.Background(), "ds", "pit-1")
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, err)
 		listItem := (v2KnowledgeItem{
 			DocID: "pit-1", DatasetID: "ds", Kind: "knowledge",
 			LessonType: "pitfall", Category: "踩坑经验", StateKey: "db/wal",
@@ -613,7 +543,7 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 				}
 				_, _ = w.Write([]byte(`{"count":0,"started_at":""}`))
 			case "/api/knowledge/ds/k-zero/body":
-				_ = json.NewEncoder(w).Encode(map[string]any{"dataset_id": "ds", "document_id": "k-zero", "content": "# Zero recall doc"})
+				_ = writeJSON(w, map[string]any{"dataset_id": "ds", "document_id": "k-zero", "content": "# Zero recall doc"})
 			default:
 				http.NotFound(w, r)
 			}
@@ -637,9 +567,7 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 		drainReading(t, updates, func() bool {
 			return !s.Reading && s.Selected != nil && s.Selected.RecallStats != nil
 		})
-		if s.Selected == nil || s.Selected.RecallStats == nil || s.Selected.RecallStats.Count != 0 {
-			t.Fatalf("expected valid zero RecallStats on empty ledger, got %+v", s.Selected)
-		}
+		requiref(t, !(s.Selected == nil || s.Selected.RecallStats == nil || s.Selected.RecallStats.Count != 0), "expected valid zero RecallStats on empty ledger, got %+v", s.Selected)
 		if label, tip := knowledgeCardRecall(*s.Selected); label != "召回 0" || !strings.Contains(tip, "已记录的检索命中次数") {
 			t.Fatalf("unexpected recall label/tip on empty ledger: label=%q tip=%q", label, tip)
 		}
@@ -673,7 +601,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
-			_ = json.NewEncoder(w).Encode([]any{})
+			_ = writeJSON(w, []any{})
 		default:
 			http.NotFound(w, r)
 		}
@@ -686,11 +614,11 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 			http.NotFound(w, r)
 		case "/v1/projects/p1/processing-notices":
 			if denyActivity.Load() {
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+				_ = writeJSON(w, map[string]any{"items": []any{}})
 				return
 			}
 			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden"})
+			_ = writeJSON(w, map[string]string{"error": "forbidden"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -703,9 +631,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	q1 := a0.projectQueueStateFor(p1)
 	a0.loadProjectQueue(q1, p1)
 	drainReading(t, updates0, func() bool { return !q1.Loading })
-	if len(q1.Documents) != 0 || q1.DocumentError == "" {
-		t.Fatalf("P0-3 VIOLATION: 403 processing-notices wrote concurrent official documents: docs=%d err=%q", len(q1.Documents), q1.DocumentError)
-	}
+	requiref(t, !(len(q1.Documents) != 0 || q1.DocumentError == ""), "P0-3 VIOLATION: 403 processing-notices wrote concurrent official documents: docs=%d err=%q", len(q1.Documents), q1.DocumentError)
 
 	// A successful parallel document response must also be discarded on activity 403.
 	denyActivity.Store(true)
@@ -738,22 +664,14 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 
 	// Partial invalidate ds-1: drops ds-1 event + ds-1 recall, keeps ds-2 event and ds-common editor.
 	a0.InvalidateReading("ds-1")
-	if len(a0.overviewState.Events) != 1 || a0.overviewState.Events[0].Key != "ev-ds2" || a0.overviewState.GroupedEvents != nil {
-		t.Fatalf("InvalidateReading(ds-1) did not cleanly filter Events: %+v", a0.overviewState.Events)
-	}
-	if !a0.commonEdit.Open || a0.commonEdit.Existing == nil {
-		t.Fatalf("InvalidateReading(ds-1) unexpectedly closed unrelated ds-common editor")
-	}
+	requiref(t, !(len(a0.overviewState.Events) != 1 || a0.overviewState.Events[0].Key != "ev-ds2" || a0.overviewState.GroupedEvents != nil), "InvalidateReading(ds-1) did not cleanly filter Events: %+v", a0.overviewState.Events)
+	requiref(t, !(!a0.commonEdit.Open || a0.commonEdit.Existing == nil), "InvalidateReading(ds-1) unexpectedly closed unrelated ds-common editor")
 	// Partial invalidate ds-common: withdraws ds-common editor immediately.
 	a0.InvalidateReading("ds-common")
-	if a0.commonEdit.Open || a0.commonEdit.Existing != nil || a0.commonEdit.Draft.Body != "" {
-		t.Fatalf("InvalidateReading(ds-common) failed to withdraw commonEdit: %+v", a0.commonEdit)
-	}
+	requiref(t, !(a0.commonEdit.Open || a0.commonEdit.Existing != nil || a0.commonEdit.Draft.Body != ""), "InvalidateReading(ds-common) failed to withdraw commonEdit: %+v", a0.commonEdit)
 	// Global invalidate "": clears all remaining Events and History.
 	a0.InvalidateReading("")
-	if len(a0.overviewState.Events) != 0 || len(a0.overviewState.History) != 0 || a0.overviewState.HistoryLoaded || a0.overviewState.ActivityLoaded {
-		t.Fatalf("InvalidateReading(\"\") leaked Events/History: events=%d history=%d", len(a0.overviewState.Events), len(a0.overviewState.History))
-	}
+	requiref(t, !(len(a0.overviewState.Events) != 0 || len(a0.overviewState.History) != 0 || a0.overviewState.HistoryLoaded || a0.overviewState.ActivityLoaded), "InvalidateReading(\"\") leaked Events/History: events=%d history=%d", len(a0.overviewState.Events), len(a0.overviewState.History))
 
 	// --- 2. P1-1: Partial InvalidateReading(ds-1) must NOT stall unrelated project ds-2 q.Loading ---
 	p2Started := make(chan struct{}, 1)
@@ -794,9 +712,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	a1.InvalidateReading("ds-1")
 	close(p2Release)
 	drainReading(t, updates1, func() bool { return !q2.Loading })
-	if q2.Loading {
-		t.Fatalf("P1-1 VIOLATION: unrelated project p2 q.Loading stuck true after InvalidateReading(ds-1)")
-	}
+	requiref(t, !(q2.Loading), "P1-1 VIOLATION: unrelated project p2 q.Loading stuck true after InvalidateReading(ds-1)")
 	// Verify p2 can immediately be polled again and loads cleanly.
 	a1.loadProjectQueue(q2, p2)
 	drainReading(t, updates1, func() bool { return !q2.Loading && q2.PendingDocumentsCount == 2 })
@@ -829,9 +745,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	})
 	a2.loadOverview()
 	drainReading(t, updates2, func() bool { return !a2.overviewState.Loading })
-	if a2.overviewState.Error != "" || overviewHits.Load() != 1 {
-		t.Fatalf("P1-2 VIOLATION: unconfirmed project blocked verified overview load: err=%q hits=%d", a2.overviewState.Error, overviewHits.Load())
-	}
+	requiref(t, !(a2.overviewState.Error != "" || overviewHits.Load() != 1), "P1-2 VIOLATION: unconfirmed project blocked verified overview load: err=%q hits=%d", a2.overviewState.Error, overviewHits.Load())
 
 	// An empty directory leaves only the fallback config, which has no verified status.
 	aConfig, configUpdates := p1TestApp(t, controlP2.URL, controlP2.URL, tokenP2)
@@ -840,27 +754,21 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	aConfig.loadOverview()
 	drainReading(t, configUpdates, func() bool { return !aConfig.overviewState.Loading })
 
-	if overviewHits.Load() != 2 {
-		t.Fatal("config fallback did not load overview")
-	}
+	require(t, overviewHits.Load() == 2, "config fallback did not load overview")
 	// --- 4. P1-6: equal-length, identical-mtime token replacement immediately busts capabilities cache ---
 	sameMtimeTokFile := filepath.Join(t.TempDir(), "same-mtime.token")
 	tokA := strings.Repeat("x", 40)
 	tokB := strings.Repeat("y", 40)
 	fixedTime := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-	if err := os.WriteFile(sameMtimeTokFile, []byte(tokA), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(sameMtimeTokFile, fixedTime, fixedTime); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(sameMtimeTokFile, []byte(tokA), 0600))
+	requireNoErr(t, os.Chtimes(sameMtimeTokFile, fixedTime, fixedTime))
 	var capReqs atomic.Int32
 	srvP6 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/capabilities" {
 			capReqs.Add(1)
 			if r.Header.Get("Authorization") != "Bearer "+tokA {
 				w.WriteHeader(http.StatusUnauthorized)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+				_ = writeJSON(w, map[string]string{"error": "unauthorized"})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
@@ -875,16 +783,10 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 
 	ctrlP6 := ProjectControlClient{Config: ProjectControlConfig{URL: srvP6.URL, ManagementTokenFile: sameMtimeTokFile}}
 	has, err := ctrlP6.probeFeature(context.Background(), v2FeatureOverview)
-	if err != nil || !has || capReqs.Load() != 1 {
-		t.Fatalf("initial probe failed: has=%v err=%v calls=%d", has, err, capReqs.Load())
-	}
+	requiref(t, !(err != nil || !has || capReqs.Load() != 1), "initial probe failed: has=%v err=%v calls=%d", has, err, capReqs.Load())
 	// Replace file with equal-length tokB AND pin exact same mtime!
-	if err := os.WriteFile(sameMtimeTokFile, []byte(tokB), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(sameMtimeTokFile, fixedTime, fixedTime); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(sameMtimeTokFile, []byte(tokB), 0600))
+	requireNoErr(t, os.Chtimes(sameMtimeTokFile, fixedTime, fixedTime))
 	if _, err := ctrlP6.probeFeature(context.Background(), v2FeatureOverview); !settings.IsControlAuthDenied(err) || capReqs.Load() != 2 {
 		t.Fatalf("P1-6 VIOLATION: equal-length same-mtime token swap reused stale capabilities cache: err=%v calls=%d", err, capReqs.Load())
 	}

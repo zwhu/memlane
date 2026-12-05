@@ -28,42 +28,28 @@ func TestProjectRefreshKeepsListAndReadingGeometry(t *testing.T) {
 	s.Selected.Body = "Stable reading body"
 	tt := ui.NewTester(a.View, 1200, 820)
 	list, ok := tt.Find("Stable reading body")
-	if !ok {
-		t.Fatal("list title absent")
-	}
+	require(t, ok, "list title absent")
 	s.Loading, s.Reading = true, true
 	tt.Frame()
 	afterList, _ := tt.Find("Stable reading body")
-	if list != afterList {
-		t.Fatalf("refresh moved content: list %+v -> %+v", list, afterList)
-	}
+	requiref(t, list == afterList, "refresh moved content: list %+v -> %+v", list, afterList)
 }
 
 func TestGraphIdenticalRefreshPreservesCanvasEpoch(t *testing.T) {
 	g := &GraphHost{}
 	p := shell.ProjectRef{ID: "p"}
 	raw := []byte(`{"nodes":[{"id":"a","name":"A"}],"links":[],"color_maps":{}}`)
-	if err := g.ApplyRaw(context.Background(), p, "ds", raw, nil); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, g.ApplyRaw(context.Background(), p, "ds", raw, nil))
 	epoch := g.Epoch()
-	if err := g.ApplyRaw(context.Background(), p, "ds", raw, &epoch); err != nil {
-		t.Fatal(err)
-	}
-	if g.Epoch() != epoch {
-		t.Fatal("identical refresh replaces the official canvas frame")
-	}
+	requireNoErr(t, g.ApplyRaw(context.Background(), p, "ds", raw, &epoch))
+	require(t, g.Epoch() == epoch, "identical refresh replaces the official canvas frame")
 	stale := epoch - 1
 	if err := g.ApplyRaw(context.Background(), p, "ds", raw, &stale); err == nil {
 		t.Fatal("identical payload bypassed stale-result rejection")
 	}
 	changed := []byte(`{"nodes":[{"id":"a","name":"Updated"}],"links":[],"color_maps":{}}`)
-	if err := g.ApplyRaw(context.Background(), p, "ds", changed, &epoch); err != nil {
-		t.Fatal(err)
-	}
-	if g.Epoch() != epoch+1 {
-		t.Fatal("changed graph was not published")
-	}
+	requireNoErr(t, g.ApplyRaw(context.Background(), p, "ds", changed, &epoch))
+	require(t, g.Epoch() == epoch+1, "changed graph was not published")
 }
 
 func TestProjectHeaderDividerAndFilterInsets(t *testing.T) {
@@ -71,41 +57,25 @@ func TestProjectHeaderDividerAndFilterInsets(t *testing.T) {
 	tt := ui.NewTester(a.View, 1200, 820)
 	clickProjectUI(t, tt, "原始记录")
 	recordTab, ok := tt.Find("记忆")
-	if !ok {
-		t.Fatal("record navigation absent")
-	}
+	require(t, ok, "record navigation absent")
 	divider, ok := tt.Find("Divider")
-	if !ok {
-		t.Fatal("raw-record split divider absent")
-	}
+	require(t, ok, "raw-record split divider absent")
 	img := tt.Image()
 	x := int(divider.X + divider.W/2)
 	top, body := img.At(x, int(titlebarH+6)), img.At(x, 300)
-	if top != body {
-		t.Fatalf("divider stops below project tabs: x=%d header=%v body=%v", x, top, body)
-	}
+	requiref(t, top == body, "divider stops below project tabs: x=%d header=%v body=%v", x, top, body)
 	clickProjectUI(t, tt, "原始记录")
 	filter, ok := tt.Find("全部")
-	if !ok {
-		t.Fatal("record filter absent")
-	}
+	require(t, ok, "record filter absent")
 	clickProjectUI(t, tt, "图谱")
-	if !tt.HasText("实体关系") {
-		t.Fatal("graph heading absent")
-	}
-	if tt.HasText("代码图谱") {
-		t.Fatal("retired code graph mode still visible")
-	}
+	require(t, tt.HasText("实体关系"), "graph heading absent")
+	require(t, !(tt.HasText("代码图谱")), "retired code graph mode still visible")
 	_ = filter
 	graphTab, ok := tt.Find("记忆")
-	if !ok || graphTab.X != recordTab.X || graphTab.Y != recordTab.Y {
-		t.Fatalf("project tabs shifted between records and graph: %v %v", recordTab, graphTab)
-	}
+	requiref(t, !(!ok || graphTab.X != recordTab.X || graphTab.Y != recordTab.Y), "project tabs shifted between records and graph: %v %v", recordTab, graphTab)
 	clickProjectUI(t, tt, "记忆")
 	knowledgeTab, ok := tt.Find("记忆")
-	if !ok || knowledgeTab.X != recordTab.X || knowledgeTab.Y != recordTab.Y {
-		t.Fatalf("project tabs shifted between records and knowledge: %v %v", recordTab, knowledgeTab)
-	}
+	requiref(t, !(!ok || knowledgeTab.X != recordTab.X || knowledgeTab.Y != recordTab.Y), "project tabs shifted between records and knowledge: %v %v", recordTab, knowledgeTab)
 }
 
 func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
@@ -115,39 +85,27 @@ func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
 	a.graphController.Mode = "实体关系"
 	tt := ui.NewTester(a.View, 1200, 820)
 
-	if !tt.HasText("预览建图范围") || !tt.HasText("刷新图谱") {
-		t.Fatal("entity graph toolbar missing V4 action buttons")
-	}
+	require(t, !(!tt.HasText("预览建图范围") || !tt.HasText("刷新图谱")), "entity graph toolbar missing V4 action buttons")
 
 	// Entity node source lookup sets SourceError without polluting graph-level Error.
 	a.graphController.Error = ""
 	a.graphController.Selection = `{"id":"ent-1","name":"drainreading","stage":"entity","type":"Entity"}`
 	a.Update = func(fn func()) { fn() }
 	a.graphSource()
-	if a.graphController.Error != "" {
-		t.Fatalf("graphSource on entity node polluted graph-level Error: %q", a.graphController.Error)
-	}
-	if a.graphController.SourceError == "" {
-		t.Fatal("graphSource on entity node did not set SourceError")
-	}
+	requiref(t, a.graphController.Error == "", "graphSource on entity node polluted graph-level Error: %q", a.graphController.Error)
+	require(t, a.graphController.SourceError != "", "graphSource on entity node did not set SourceError")
 	tt.Frame()
-	if tt.HasText("代码图谱") || tt.HasText("关闭代码索引") || tt.HasText("更新代码图谱") {
-		t.Fatal("retired static code graph controls still visible in graph toolbar")
-	}
+	require(t, !(tt.HasText("代码图谱") || tt.HasText("关闭代码索引") || tt.HasText("更新代码图谱")), "retired static code graph controls still visible in graph toolbar")
 }
 
 func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" || r.URL.Path != "/v1/projects/p/tool-graph/preview" {
-			t.Error("unexpected mutation or project", r.Method, r.URL.Path)
-		}
+		check(t, !(r.Method != "GET" || r.URL.Path != "/v1/projects/p/tool-graph/preview"), "unexpected mutation or project", r.Method, r.URL.Path)
 		fmt.Fprint(w, `{"session_count":2,"tool_steps":47,"review_token":"scope"}`)
 	}))
 	defer server.Close()
 	token := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("synthetic", 5)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("synthetic", 5)), 0600))
 	a := projectUIFixture()
 	a.Config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}
 	updates := make(chan func(), 4)
@@ -161,39 +119,27 @@ func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing
 	// MyGo Texts includes both the button's accessibility label and its visible text.
 	hasSinglePreviewButton := func() bool { return strings.Count(strings.Join(tt.Texts(), "\n"), "预览建图范围") == 2 }
 	const pending = "当前可建图：缓存中的 2 个会话 · 47 条工具记录 · 建图消耗较多 LLM Token"
-	if !tt.HasText(pending) || !hasSinglePreviewButton() {
-		t.Fatal("pending official scope is not visible", tt.Texts())
-	}
+	require(t, !(!tt.HasText(pending) || !hasSinglePreviewButton()), "pending official scope is not visible", tt.Texts())
 	fixtureImage(t, tt, "graph-pending-hint")
 	for _, status := range []string{"queued", "running", "stopping"} {
 		a.graphPending.Preview.Job = &settings.ToolGraphJob{Status: status}
 		tt.Frame()
-		if !tt.HasText(pending+"（已有建图任务进行中）") || !hasSinglePreviewButton() {
-			t.Fatalf("active scope %s did not retain a single preview action: %v", status, tt.Texts())
-		}
+		requiref(t, !(!tt.HasText(pending+"（已有建图任务进行中）") || !hasSinglePreviewButton()), "active scope %s did not retain a single preview action: %v", status, tt.Texts())
 	}
 	a.graphPending.Preview.Steps = 0
 	tt.Frame()
-	if !tt.HasText("已有建图任务进行中") || !hasSinglePreviewButton() {
-		t.Fatal("active job should remain visible when there is no new scope", tt.Texts())
-	}
+	require(t, !(!tt.HasText("已有建图任务进行中") || !hasSinglePreviewButton()), "active job should remain visible when there is no new scope", tt.Texts())
 	a.graphPending.Preview.Job = nil
 	tt.Frame()
-	if tt.HasText(pending) || tt.HasText("已有建图任务进行中") || !hasSinglePreviewButton() {
-		t.Fatal("empty scope should keep only the toolbar preview action", tt.Texts())
-	}
+	require(t, !(tt.HasText(pending) || tt.HasText("已有建图任务进行中") || !hasSinglePreviewButton()), "empty scope should keep only the toolbar preview action", tt.Texts())
 	a.graphPending.Preview = nil
 	a.graphPending.Error = "暂无法核对可建图的工具记录"
 	tt.Frame()
-	if !tt.HasText("暂无法核对可建图的工具记录") {
-		t.Fatal("failure silently shown as no pending work")
-	}
+	require(t, tt.HasText("暂无法核对可建图的工具记录"), "failure silently shown as no pending work")
 	other := p
 	other.ID = "another"
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, other) }) }, 1200, 820)
-	if tt.HasText("暂无法核对可建图的工具记录") {
-		t.Fatal("scope leaked across projects")
-	}
+	require(t, !(tt.HasText("暂无法核对可建图的工具记录")), "scope leaked across projects")
 
 	// Busy state renders compact V4 banner without action button.
 	a.graphPending = graphPendingState{
@@ -204,9 +150,7 @@ func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing
 		Busy:     true,
 	}
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, p) }) }, 1200, 820)
-	if !tt.HasText("正在核对可建图的工具记录…") || tt.HasText("预览建图范围") {
-		t.Fatal("busy graph pending banner state unexpected")
-	}
+	require(t, !(!tt.HasText("正在核对可建图的工具记录…") || tt.HasText("预览建图范围")), "busy graph pending banner state unexpected")
 }
 
 func graphTestReceive[T any](t *testing.T, ch <-chan T) T {
@@ -233,9 +177,7 @@ func TestGraphBlockedJSDoesNotBlockUIAndCoalescesLatest(t *testing.T) {
 		return nil, errors.New("old renderer failed")
 	})
 	raw := json.RawMessage(`{"nodes":[{"id":"node"}],"links":[],"color_maps":{}}`)
-	if err := g.ApplyRaw(context.Background(), shell.ProjectRef{ID: "old"}, "old-dataset", raw, nil); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, g.ApplyRaw(context.Background(), shell.ProjectRef{ID: "old"}, "old-dataset", raw, nil))
 	graphTestReceive(t, sent)
 	done := make(chan struct{})
 	go func() {
@@ -247,30 +189,18 @@ func TestGraphBlockedJSDoesNotBlockUIAndCoalescesLatest(t *testing.T) {
 		close(done)
 	}()
 	graphTestReceive(t, done)
-	if !g.IsRendering() || !g.HasPending() {
-		t.Fatal("latest frame not retained")
-	}
-	if len(sent) != 0 {
-		t.Fatal("started overlapping render workers")
-	}
+	require(t, !(!g.IsRendering() || !g.HasPending()), "latest frame not retained")
+	require(t, len(sent) == 0, "started overlapping render workers")
 	var reported []error
 	g.SetOnRenderError(func(err error) { reported = append(reported, err) })
 	close(release)
 	graphTestReceive(t, updates)()
 	code := graphTestReceive(t, sent)
-	if !strings.Contains(code, `"project":"latest"`) || !strings.Contains(code, `"dataset":"latest-dataset"`) {
-		t.Fatalf("stale pending frame rendered: %s", code)
-	}
-	if len(reported) != 0 {
-		t.Fatal("old render error leaked into new scope")
-	}
+	requiref(t, !(!strings.Contains(code, `"project":"latest"`) || !strings.Contains(code, `"dataset":"latest-dataset"`)), "stale pending frame rendered: %s", code)
+	require(t, len(reported) == 0, "old render error leaked into new scope")
 	graphTestReceive(t, updates)()
-	if g.IsRendering() || g.HasPending() {
-		t.Fatal("render queue did not settle")
-	}
-	if len(reported) != 1 {
-		t.Fatal("current render failure was not reported")
-	}
+	require(t, !(g.IsRendering() || g.HasPending()), "render queue did not settle")
+	require(t, len(reported) == 1, "current render failure was not reported")
 }
 
 func TestGraphBindingStateIsDispatchedAndCancellationIsSafe(t *testing.T) {
@@ -281,15 +211,9 @@ func TestGraphBindingStateIsDispatchedAndCancellationIsSafe(t *testing.T) {
 	mutated := false
 	go func() { done <- g.OnUI(ctx, func() error { mutated = true; return nil }) }()
 	update := graphTestReceive(t, updates)
-	if mutated {
-		t.Fatal("binding modified UI state on SDK worker")
-	}
+	require(t, !(mutated), "binding modified UI state on SDK worker")
 	cancel()
-	if !errors.Is(graphTestReceive(t, done), context.Canceled) {
-		t.Fatal("binding did not cancel")
-	}
+	require(t, errors.Is(graphTestReceive(t, done), context.Canceled), "binding did not cancel")
 	update()
-	if mutated {
-		t.Fatal("canceled binding changed UI state")
-	}
+	require(t, !(mutated), "canceled binding changed UI state")
 }

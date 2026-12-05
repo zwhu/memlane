@@ -47,9 +47,7 @@ func TestArchivedSessionActionsWithEquivalentDatasetUUIDs(t *testing.T) {
 		case r.Method == http.MethodDelete && r.URL.Path == sessionPath:
 			deleteCalls.Add(1)
 			q := r.URL.Query()
-			if q.Get("dataset_id") != canonical || q.Get("user_id") != session.User || q.Get("agent_id") != session.Agent {
-				t.Errorf("wrong deletion target: %s", r.URL)
-			}
+			checkf(t, !(q.Get("dataset_id") != canonical || q.Get("user_id") != session.User || q.Get("agent_id") != session.Agent), "wrong deletion target: %s", r.URL)
 			fmt.Fprint(w, `{"archive_deleted":true,"cache_cleanup":"pending"}`)
 		default:
 			http.NotFound(w, r)
@@ -61,25 +59,19 @@ func TestArchivedSessionActionsWithEquivalentDatasetUUIDs(t *testing.T) {
 	s.Items, s.Loaded = []Item{item}, true
 	a.selectItem(s, item)
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if s.Selected == nil || s.Selected.Dataset != canonical || s.SourcePage == nil {
-		t.Fatalf("history did not return the canonical dataset: selected=%+v error=%q", s.Selected, s.Error)
-	}
+	requiref(t, !(s.Selected == nil || s.Selected.Dataset != canonical || s.SourcePage == nil), "history did not return the canonical dataset: selected=%+v error=%q", s.Selected, s.Error)
 
 	tester := ui.NewTester(a.projectReading, 1200, 820)
 	tester.Advance(time.Second)
 	clickProjectUI(t, tester, "提炼这条问答")
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if extractCalls.Load() != 1 || s.SourcePage.QAs[0].ManualExtractState != "queued" {
-		t.Fatalf("extraction did not submit: calls=%d error=%q", extractCalls.Load(), s.Error)
-	}
+	requiref(t, !(extractCalls.Load() != 1 || s.SourcePage.QAs[0].ManualExtractState != "queued"), "extraction did not submit: calls=%d error=%q", extractCalls.Load(), s.Error)
 	tester.Frame()
 	clickProjectUI(t, tester, "清除原文")
 	tester.Frame()
 	clickProjectUI(t, tester, "确认清除会话原文")
 	drainReading(t, updates, func() bool { return !a.projectUI.DeleteBusy })
-	if deleteCalls.Load() != 1 || a.projectUI.ArchiveCleanup != "pending" {
-		t.Fatalf("clear did not submit: calls=%d error=%q", deleteCalls.Load(), a.projectUI.DeleteError)
-	}
+	requiref(t, !(deleteCalls.Load() != 1 || a.projectUI.ArchiveCleanup != "pending"), "clear did not submit: calls=%d error=%q", deleteCalls.Load(), a.projectUI.DeleteError)
 }
 
 func TestSourceHistoryStartsAtFirstPageAndReturnsToKnowledge(t *testing.T) {
@@ -88,7 +80,7 @@ func TestSourceHistoryStartsAtFirstPageAndReturnsToKnowledge(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/knowledge/ds/k/body":
-			json.NewEncoder(w).Encode(map[string]any{"dataset_id": "ds", "document_id": "k", "content": originalBody, "mime_type": "text/markdown"})
+			writeJSON(w, map[string]any{"dataset_id": "ds", "document_id": "k", "content": originalBody, "mime_type": "text/markdown"})
 		case "/api/datasets/ds/sessions/session":
 			fmt.Fprint(w, `{"session_id":"session","dataset_id":"ds","user_id":"owner"}`)
 		case "/v1/raw-records/session-history":
@@ -126,49 +118,33 @@ func TestSourceHistoryStartsAtFirstPageAndReturnsToKnowledge(t *testing.T) {
 	a.source(s)
 	drainReading(t, updates, func() bool { return !s.Reading })
 	s = a.state()
-	if a.kind != "知识" || s != knowledgePane || !sourceSession(s) {
-		t.Fatal("source did not stay in place under the knowledge tab")
-	}
-	if s.Selected.Detail.QAs[0].Question != "source question 0" {
-		t.Fatal("source still opens an arbitrary recent tail")
-	}
+	require(t, !(a.kind != "知识" || s != knowledgePane || !sourceSession(s)), "source did not stay in place under the knowledge tab")
+	require(t, s.Selected.Detail.QAs[0].Question == "source question 0", "source still opens an arbitrary recent tail")
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("来源记忆") || !tt.HasText("在原始记录中打开") || !tt.HasText("项目视图") {
-		t.Fatal("opening source in place missing context bar or project tabs")
-	}
-	if s.ListSelection != 0 || !tt.HasText("返回来源记忆") {
-		t.Fatal("source lost the originating knowledge highlight or return action")
-	}
+	require(t, !(!tt.HasText("来源记忆") || !tt.HasText("在原始记录中打开") || !tt.HasText("项目视图")), "opening source in place missing context bar or project tabs")
+	require(t, !(s.ListSelection != 0 || !tt.HasText("返回来源记忆")), "source lost the originating knowledge highlight or return action")
 	fixtureImage(t, tt, "source-history-first-page")
 	scroll := s.DetailScroll[s.Selected.Key()]
 	scroll.Y = scroll.MaxY
 	tt.Frame()
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if len(s.Selected.Detail.QAs) != 40 || s.Selected.Detail.QAs[20].Question != "source question 20" {
-		t.Fatal("next source page did not load")
-	}
+	require(t, !(len(s.Selected.Detail.QAs) != 40 || s.Selected.Detail.QAs[20].Question != "source question 20"), "next source page did not load")
 	scroll.Y = 0
 	tt.Frame()
 	clickProjectUI(t, tt, "工具记录")
-	if !s.SessionTools || !tt.HasText("继续加载工具记录") {
-		t.Fatal("source tool pages are not reachable through the UI")
-	}
+	require(t, !(!s.SessionTools || !tt.HasText("继续加载工具记录")), "source tool pages are not reachable through the UI")
 	fixtureImage(t, tt, "source-history-tools")
 	toolScroll := s.DetailScroll[s.Selected.Key()+"/tools"]
 	toolScroll.Y = toolScroll.MaxY
 	tt.Frame()
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if len(s.Selected.Detail.Traces) != 40 || len(s.Selected.Detail.QAs) != 40 || s.Selected.Detail.Traces[20].ID != "20" {
-		t.Fatal("tool append replaced previous records or QA reading")
-	}
+	require(t, !(len(s.Selected.Detail.Traces) != 40 || len(s.Selected.Detail.QAs) != 40 || s.Selected.Detail.Traces[20].ID != "20"), "tool append replaced previous records or QA reading")
 	toolScroll.Y = 0
 	tt.Frame()
 	clickProjectUI(t, tt, "返回来源记忆")
 	drainReading(t, updates, func() bool { return !s.Reading })
 	s = a.state()
-	if a.kind != "知识" || s != knowledgePane || s.Selected == nil || s.Selected.Key() != key || s.DetailScroll[key].Y != 90 || len(s.History) != 0 {
-		t.Fatal("source navigation lost original knowledge state")
-	}
+	require(t, !(a.kind != "知识" || s != knowledgePane || s.Selected == nil || s.Selected.Key() != key || s.DetailScroll[key].Y != 90 || len(s.History) != 0), "source navigation lost original knowledge state")
 }
 
 func TestHistoryPageRejectsDifferentIdentity(t *testing.T) {
@@ -178,9 +154,7 @@ func TestHistoryPageRejectsDifferentIdentity(t *testing.T) {
 	defer s.Close()
 	c := Client{Config: Config{ProjectControl: readingControlConfig(t, s.URL)}}
 	_, err := c.sessionHistory(context.Background(), Item{ID: "session", Dataset: "ds", Session: &Session{User: "owner"}}, 0, 0)
-	if err == nil {
-		t.Fatal("history accepted another dataset")
-	}
+	require(t, err != nil, "history accepted another dataset")
 }
 
 func TestHistoryRevocationClearsPagedContent(t *testing.T) {
@@ -195,9 +169,7 @@ func TestHistoryRevocationClearsPagedContent(t *testing.T) {
 	a.panes["source"] = s
 	a.loadSessionPage(s, 20, 0)
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if s.Selected != nil || s.SourcePage != nil {
-		t.Fatal("revoked session retained its page or copyable content")
-	}
+	require(t, !(s.Selected != nil || s.SourcePage != nil), "revoked session retained its page or copyable content")
 }
 
 func TestSessionCopyMatchesSelectedRecordType(t *testing.T) {
@@ -207,9 +179,7 @@ func TestSessionCopyMatchesSelectedRecordType(t *testing.T) {
 		t.Fatal("tool tab copied unrelated QAs", got)
 	}
 	s.SessionTools = false
-	if sessionCopyBody(s, item) != item.Body {
-		t.Fatal("QA tab lost its visible page")
-	}
+	require(t, sessionCopyBody(s, item) == item.Body, "QA tab lost its visible page")
 }
 
 func TestHistoryReadIgnoredAfterReturningToKnowledge(t *testing.T) {
@@ -235,9 +205,7 @@ func TestHistoryReadIgnoredAfterReturningToKnowledge(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("history completion missing")
 	}
-	if s.Selected.ID != "knowledge" {
-		t.Fatal("late history replaced the current knowledge")
-	}
+	require(t, s.Selected.ID == "knowledge", "late history replaced the current knowledge")
 }
 
 func TestSourceReturnsToKnowledgeFeedForAnotherSelection(t *testing.T) {
@@ -253,9 +221,7 @@ func TestSourceReturnsToKnowledgeFeedForAnotherSelection(t *testing.T) {
 	s.Selected = &Item{ID: "session", Dataset: "ds", Session: &Session{ID: "session", Dataset: "ds"}, Detail: &SessionDetail{Session: Session{ID: "session", Dataset: "ds"}}}
 	tt := ui.NewTester(a.View, 1200, 820)
 	clickProjectUI(t, tt, "Another knowledge entry")
-	if s.Selected == nil || s.Selected.Key() != other.Key() || len(s.History) != 0 {
-		t.Fatal("cannot read another knowledge after source return")
-	}
+	require(t, !(s.Selected == nil || s.Selected.Key() != other.Key() || len(s.History) != 0), "cannot read another knowledge after source return")
 }
 
 func TestSessionListAndSourceUseSameHistoryReader(t *testing.T) {
@@ -281,13 +247,9 @@ func TestSessionListAndSourceUseSameHistoryReader(t *testing.T) {
 	item := Item{ID: "session", Dataset: "ds", Kind: "会话", Session: &Session{ID: "session", Dataset: "ds", User: "owner"}}
 	a.selectItem(s, item)
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if s.SourcePage == nil || s.Selected.Detail.QAs[0].Question != "same first question" {
-		t.Fatal("list did not use shared history reader")
-	}
+	require(t, !(s.SourcePage == nil || s.Selected.Detail.QAs[0].Question != "same first question"), "list did not use shared history reader")
 	fromSource, page, err := a.Client.sourceWithHistory(context.Background(), Item{Dataset: "ds", Source: "session"})
-	if err != nil || page == nil || fromSource.Detail.QAs[0].Question != s.Selected.Detail.QAs[0].Question {
-		t.Fatal("source and direct session differ", err)
-	}
+	require(t, !(err != nil || page == nil || fromSource.Detail.QAs[0].Question != s.Selected.Detail.QAs[0].Question), "source and direct session differ", err)
 }
 
 func TestSessionDetailStationaryPanelTabSwitchAndVirtualization(t *testing.T) {
@@ -397,12 +359,8 @@ func TestSessionDetailStationaryPanelTabSwitchAndVirtualization(t *testing.T) {
 
 			toolbarBefore, okBar := tt.Find("项目内容工具栏")
 			tabsBefore, okTabs := tt.Find("会话内容类型")
-			if !okBar || !okTabs || !tt.HasText("history question 000") {
-				t.Fatalf("[%s] missing stationary header or initial QA row: bar=%v tabs=%v", appearance, okBar, okTabs)
-			}
-			if tt.HasText("history question 159") {
-				t.Fatalf("[%s] QA history should be virtualized without building row 159", appearance)
-			}
+			requiref(t, !(!okBar || !okTabs || !tt.HasText("history question 000")), "[%s] missing stationary header or initial QA row: bar=%v tabs=%v", appearance, okBar, okTabs)
+			requiref(t, !(tt.HasText("history question 159")), "[%s] QA history should be virtualized without building row 159", appearance)
 			assertHeaderStationary := func(stage string) {
 				t.Helper()
 				toolbarNow, ok1 := tt.Find("项目内容工具栏")
@@ -426,9 +384,7 @@ func TestSessionDetailStationaryPanelTabSwitchAndVirtualization(t *testing.T) {
 				t.Fatalf("[%s] expected no docEnter replay (%d->%d) and incremented docBodyFade (%d->%d)",
 					appearance, docEnter0, a.motionRuns.docEnter, fade0, a.motionRuns.docBodyFade)
 			}
-			if !tt.HasText("history tool 000") || tt.HasText("history tool 199") {
-				t.Fatalf("[%s] tool history should virtualize rows", appearance)
-			}
+			requiref(t, !(!tt.HasText("history tool 000") || tt.HasText("history tool 199")), "[%s] tool history should virtualize rows", appearance)
 			toolFrames := make([]time.Duration, 0, 15)
 			for n := 0; n < 15; n++ {
 				t0 := time.Now()
@@ -445,12 +401,8 @@ func TestSessionDetailStationaryPanelTabSwitchAndVirtualization(t *testing.T) {
 			clickProjectUI(t, tt, "history tool 000 · success")
 			tt.Frame()
 			fixtureImage(t, tt, "raw-session-tools-expanded-"+appearance)
-			if !s.Tools[item1.Key()+"/"+item1.Detail.Traces[0].ID] || !tt.HasText("step 000") {
-				t.Fatalf("[%s] expanding trace 0 did not reveal JSON body: %v", appearance, tt.Texts())
-			}
-			if a.motionRuns.docBodyFade != fadeBeforeExpand {
-				t.Fatalf("[%s] expanding trace must not trigger docBodyFade (%d->%d)", appearance, fadeBeforeExpand, a.motionRuns.docBodyFade)
-			}
+			requiref(t, !(!s.Tools[item1.Key()+"/"+item1.Detail.Traces[0].ID] || !tt.HasText("step 000")), "[%s] expanding trace 0 did not reveal JSON body: %v", appearance, tt.Texts())
+			requiref(t, a.motionRuns.docBodyFade == fadeBeforeExpand, "[%s] expanding trace must not trigger docBodyFade (%d->%d)", appearance, fadeBeforeExpand, a.motionRuns.docBodyFade)
 			assertHeaderStationary("expanding trace")
 
 			// 2. Switch 工具记录 -> 子会话 (3) -> 问答.
@@ -458,21 +410,15 @@ func TestSessionDetailStationaryPanelTabSwitchAndVirtualization(t *testing.T) {
 			clickProjectUI(t, tt, "子会话 (3)")
 			tt.Advance(350 * time.Millisecond)
 			tt.Frame()
-			if !s.SessionSubagents || !tt.HasText("subagent topic 0") || a.motionRuns.docEnter != docEnter0 || a.motionRuns.docBodyFade <= fadeBeforeSub {
-				t.Fatalf("[%s] subagents switch failed stationary/fade invariants", appearance)
-			}
+			requiref(t, !(!s.SessionSubagents || !tt.HasText("subagent topic 0") || a.motionRuns.docEnter != docEnter0 || a.motionRuns.docBodyFade <= fadeBeforeSub), "[%s] subagents switch failed stationary/fade invariants", appearance)
 			assertHeaderStationary("subagents switch")
 
 			fadeBeforeQA := a.motionRuns.docBodyFade
 			clickProjectUI(t, tt, "问答")
 			tt.Advance(350 * time.Millisecond)
 			tt.Frame()
-			if s.SessionTools || s.SessionSubagents || !tt.HasText("history question 000") || tt.HasText("history question 159") {
-				t.Fatalf("[%s] switching back to 问答 failed virtualization or state", appearance)
-			}
-			if a.motionRuns.docEnter != docEnter0 || a.motionRuns.docBodyFade <= fadeBeforeQA {
-				t.Fatalf("[%s] switching back to 问答 replayed docEnter or missed docBodyFade", appearance)
-			}
+			requiref(t, !(s.SessionTools || s.SessionSubagents || !tt.HasText("history question 000") || tt.HasText("history question 159")), "[%s] switching back to 问答 failed virtualization or state", appearance)
+			requiref(t, !(a.motionRuns.docEnter != docEnter0 || a.motionRuns.docBodyFade <= fadeBeforeQA), "[%s] switching back to 问答 replayed docEnter or missed docBodyFade", appearance)
 			assertHeaderStationary("switching back to QA")
 			qaFrames := make([]time.Duration, 0, 15)
 			for n := 0; n < 15; n++ {
@@ -494,15 +440,9 @@ func TestSessionDetailStationaryPanelTabSwitchAndVirtualization(t *testing.T) {
 			tt.Advance(350 * time.Millisecond)
 			tt.Frame()
 			toolbarItem2, _ := tt.Find("项目内容工具栏")
-			if toolbarItem2.Y != toolbarBefore.Y {
-				t.Fatalf("[%s] switching item shifted header toolbar Y: %v -> %v", appearance, toolbarBefore.Y, toolbarItem2.Y)
-			}
-			if !tt.HasText("Second session title") || !tt.HasText("second session question") {
-				t.Fatalf("[%s] second record content missing: %v", appearance, tt.Texts())
-			}
-			if a.motionRuns.docEnter <= docEnter0 || a.motionRuns.docBodyFade <= fadeBeforeItem2 {
-				t.Fatalf("[%s] switching item did not arm docBodyFade/docEnter", appearance)
-			}
+			requiref(t, toolbarItem2.Y == toolbarBefore.Y, "[%s] switching item shifted header toolbar Y: %v -> %v", appearance, toolbarBefore.Y, toolbarItem2.Y)
+			requiref(t, !(!tt.HasText("Second session title") || !tt.HasText("second session question")), "[%s] second record content missing: %v", appearance, tt.Texts())
+			requiref(t, !(a.motionRuns.docEnter <= docEnter0 || a.motionRuns.docBodyFade <= fadeBeforeItem2), "[%s] switching item did not arm docBodyFade/docEnter", appearance)
 
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 			tt.Frame()
@@ -545,9 +485,7 @@ func TestSessionPaginationHandlesExpiredHistoryWithoutLegacyFallback(t *testing.
 	defer controlServer.Close()
 
 	tokenFile := filepath.Join(t.TempDir(), "mgmt.token")
-	if err := os.WriteFile(tokenFile, []byte("test-pagination-management-token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte("test-pagination-management-token\n"), 0o600))
 	a := New(Config{
 		ServiceURL:     legacyServer.URL,
 		ProjectControl: &ProjectControlConfig{URL: controlServer.URL, ManagementTokenFile: tokenFile},
@@ -579,15 +517,9 @@ func TestSessionPaginationHandlesExpiredHistoryWithoutLegacyFallback(t *testing.
 	a.readSessionBatch(s, 20, 0, true)
 	drainReading(t, updates, func() bool { return !s.Reading })
 
-	if legacyHit {
-		t.Fatal("pagination on expired session must not fall back to legacy /api/v1/sessions route")
-	}
-	if s.Error != "" || s.Selected == nil || !sessionHistoryMissing(*s.Selected) {
-		t.Fatalf("expected clean missing-history transition, got err=%q selected=%+v", s.Error, s.Selected)
-	}
-	if len(s.Selected.Detail.QAs) != 0 || s.Selected.SessionSummary != "原始会话原文已过期或未留存" {
-		t.Fatalf("stale QAs or summary not cleared: qas=%d summary=%q", len(s.Selected.Detail.QAs), s.Selected.SessionSummary)
-	}
+	require(t, !(legacyHit), "pagination on expired session must not fall back to legacy /api/v1/sessions route")
+	requiref(t, !(s.Error != "" || s.Selected == nil || !sessionHistoryMissing(*s.Selected)), "expected clean missing-history transition, got err=%q selected=%+v", s.Error, s.Selected)
+	requiref(t, !(len(s.Selected.Detail.QAs) != 0 || s.Selected.SessionSummary != "原始会话原文已过期或未留存"), "stale QAs or summary not cleared: qas=%d summary=%q", len(s.Selected.Detail.QAs), s.Selected.SessionSummary)
 }
 
 // TestReviewFixBodyValidationSessionUserIDAndPendingDocs verifies GO-P1-01, GO-P1-05, GO-P1-06.
@@ -630,37 +562,25 @@ func TestReviewFixBodyValidationSessionUserIDAndPendingDocs(t *testing.T) {
 	// 1. Body null & mismatched ID must fail and NEVER set BodyLoaded=true.
 	dNull := Document{ID: "doc-null", Dataset: "ds-1"}
 	resNull, errNull := a.Client.read(ctx, Item{ID: "doc-null", Dataset: "ds-1", Kind: "知识", Document: &dNull})
-	if errNull == nil || resNull.BodyLoaded {
-		t.Fatalf("body=null must fail without BodyLoaded=true: err=%v loaded=%v", errNull, resNull.BodyLoaded)
-	}
+	requiref(t, !(errNull == nil || resNull.BodyLoaded), "body=null must fail without BodyLoaded=true: err=%v loaded=%v", errNull, resNull.BodyLoaded)
 	dMis := Document{ID: "doc-mismatch", Dataset: "ds-1"}
 	resMis, errMis := a.Client.read(ctx, Item{ID: "doc-mismatch", Dataset: "ds-1", Kind: "知识", Document: &dMis})
-	if errMis == nil || resMis.BodyLoaded {
-		t.Fatalf("mismatched id must fail without BodyLoaded=true: err=%v loaded=%v", errMis, resMis.BodyLoaded)
-	}
+	requiref(t, !(errMis == nil || resMis.BodyLoaded), "mismatched id must fail without BodyLoaded=true: err=%v loaded=%v", errMis, resMis.BodyLoaded)
 
 	// 2. ReadingTitles cache hits preserve BodyTruncated=true.
 	dTrunc := Document{ID: "doc-trunc", Dataset: "ds-1", ContentHash: "h-trunc"}
 	itemTrunc := Item{ID: "doc-trunc", Dataset: "ds-1", Kind: "知识", Document: &dTrunc}
 	firstRead, err := a.titles.read(ctx, a.Client, itemTrunc, "g1", true, true)
-	if err != nil || !firstRead.BodyTruncated {
-		t.Fatalf("first read expected BodyTruncated=true, got err=%v trunc=%v", err, firstRead.BodyTruncated)
-	}
+	requiref(t, !(err != nil || !firstRead.BodyTruncated), "first read expected BodyTruncated=true, got err=%v trunc=%v", err, firstRead.BodyTruncated)
 	cachedRead, err := a.titles.read(ctx, a.Client, itemTrunc, "g1", false, true)
-	if err != nil || !cachedRead.BodyTruncated {
-		t.Fatalf("titles.read cache hit dropped BodyTruncated: err=%v trunc=%v", err, cachedRead.BodyTruncated)
-	}
+	requiref(t, !(err != nil || !cachedRead.BodyTruncated), "titles.read cache hit dropped BodyTruncated: err=%v trunc=%v", err, cachedRead.BodyTruncated)
 	cachedFast, ok := a.titles.cachedItem(a.Client, itemTrunc, "g1")
-	if !ok || !cachedFast.BodyTruncated {
-		t.Fatalf("titles.cachedItem dropped BodyTruncated: ok=%v trunc=%v", ok, cachedFast.BodyTruncated)
-	}
+	requiref(t, !(!ok || !cachedFast.BodyTruncated), "titles.cachedItem dropped BodyTruncated: ok=%v trunc=%v", ok, cachedFast.BodyTruncated)
 
 	// 3. Session Item.Key() distinguishes same session_id across different user_id owners, and loadMoreSubagents sends user_id.
 	sA := Item{ID: "shared-sid", Dataset: "ds-1", Kind: "会话", Session: &Session{ID: "shared-sid", Dataset: "ds-1", User: "user-A"}}
 	sB := Item{ID: "shared-sid", Dataset: "ds-1", Kind: "会话", Session: &Session{ID: "shared-sid", Dataset: "ds-1", User: "user-B"}}
-	if sA.Key() == sB.Key() {
-		t.Fatalf("sessions with distinct user_id collided on key %q", sA.Key())
-	}
+	requiref(t, sA.Key() != sB.Key(), "sessions with distinct user_id collided on key %q", sA.Key())
 	a.page, a.kind = "知识", "原始记录"
 	pane := a.state()
 	pane.Items = []Item{sA, sB}
@@ -676,9 +596,7 @@ func TestReviewFixBodyValidationSessionUserIDAndPendingDocs(t *testing.T) {
 	q := a.projectQueueStateFor(p)
 	q.Loaded, q.PendingDocumentsCount = true, 42
 	progress := a.settingsController.TrayQueueSummary().Progress
-	if len(progress) != 1 || progress[0].Count != 42 {
-		t.Fatalf("pending document count was not preserved: %+v", progress)
-	}
+	requiref(t, !(len(progress) != 1 || progress[0].Count != 42), "pending document count was not preserved: %+v", progress)
 }
 
 func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
@@ -837,7 +755,7 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 		case "/api/raw-records":
 			http.NotFound(w, r)
 		case "/v1/projects/p-sub/raw-records":
-			_ = json.NewEncoder(w).Encode(feed)
+			_ = writeJSON(w, feed)
 		case "/v1/raw-records/session-history":
 			sid := r.URL.Query().Get("session_id")
 			page, ok := histories[sid]
@@ -845,7 +763,7 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 				http.Error(w, "not found", 404)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(page)
+			_ = writeJSON(w, page)
 		default:
 			http.Error(w, "unexpected path: "+r.URL.Path, 500)
 		}
@@ -854,9 +772,7 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "manager.token")
-	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(strings.Repeat("m", 40)), 0600))
 
 	for _, appearance := range []string{"light", "dark"} {
 		t.Run(appearance, func(t *testing.T) {
@@ -884,18 +800,10 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 			tt.Frame()
 
 			// 1. Left list collapses linked children under parent badge and keeps orphan flagged cleanly.
-			if len(s.Items) != 2 {
-				t.Fatalf("[%s] expected 2 items in list (parent + orphan), got %d", appearance, len(s.Items))
-			}
-			if len(s.Items[0].Subagents) != 5 {
-				t.Fatalf("[%s] expected five preview children: %+v", appearance, s.Items[0].Subagents)
-			}
-			if !tt.HasText("含 13 子会话") || tt.HasText("含 5 子会话") || !tt.HasText("子会话 · explorer") {
-				t.Fatalf("[%s] missing subagent badges in left list: %v", appearance, tt.Texts())
-			}
-			if !tt.HasText("子会话 (13)") {
-				t.Fatalf("[%s] expected 3-way tab with 子会话 (13) on parent session: %v", appearance, tt.Texts())
-			}
+			requiref(t, len(s.Items) == 2, "[%s] expected 2 items in list (parent + orphan), got %d", appearance, len(s.Items))
+			requiref(t, len(s.Items[0].Subagents) == 5, "[%s] expected five preview children: %+v", appearance, s.Items[0].Subagents)
+			requiref(t, !(!tt.HasText("含 13 子会话") || tt.HasText("含 5 子会话") || !tt.HasText("子会话 · explorer")), "[%s] missing subagent badges in left list: %v", appearance, tt.Texts())
+			requiref(t, tt.HasText("子会话 (13)"), "[%s] expected 3-way tab with 子会话 (13) on parent session: %v", appearance, tt.Texts())
 
 			tt.Advance(time.Second)
 			tt.Frame()
@@ -905,17 +813,13 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 
 			// 2. Switch to 子会话 (13) tab -> see BOTH QA+tool subagent and 0-QA tool-only subagent.
 			clickProjectUI(t, tt, "子会话 (13)")
-			if !s.SessionSubagents || !tt.HasText("共 13 个关联子会话") || !tt.HasText("排查子会话并发") || !tt.HasText("已保存 1 轮问答 · 2 条工具记录") || !tt.HasText("已保存 0 轮问答 · 1 条工具记录") {
-				t.Fatalf("[%s] subagents list view missing QA/tool subagent cards: %v", appearance, tt.Texts())
-			}
+			requiref(t, !(!s.SessionSubagents || !tt.HasText("共 13 个关联子会话") || !tt.HasText("排查子会话并发") || !tt.HasText("已保存 1 轮问答 · 2 条工具记录") || !tt.HasText("已保存 0 轮问答 · 1 条工具记录")), "[%s] subagents list view missing QA/tool subagent cards: %v", appearance, tt.Texts())
 			clickProjectUI(t, tt, "btw：汇报进度")
 			drainReading(t, updates, func() bool {
 				return !s.Reading && s.Selected != nil && s.Selected.ID == btwChild.ID && s.SourcePage != nil
 			})
 			tt.Frame()
-			if !tt.HasText("btw") || !tt.HasText("用户") || tt.HasText("上游消息") {
-				t.Fatalf("btw reader lost its label or question author: %v", tt.Texts())
-			}
+			requiref(t, !(!tt.HasText("btw") || !tt.HasText("用户") || tt.HasText("上游消息")), "btw reader lost its label or question author: %v", tt.Texts())
 			fixtureImage(t, tt, "btw-reader-"+appearance)
 			clickProjectUI(t, tt, "返回主会话")
 			tt.Frame()
@@ -926,24 +830,16 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 				return !s.Reading && s.Selected != nil && s.Selected.ID == childQAID && s.SourcePage != nil
 			})
 			tt.Frame()
-			if s.SessionTools {
-				t.Fatalf("[%s] QA-containing subagent should default to 问答 tab, not 工具记录", appearance)
-			}
-			if !tt.HasText("返回主会话") || !tt.HasText("上游消息") || !tt.HasText("Research prompt from coordinator") || !tt.HasText("Agent-to-agent finding details") {
-				t.Fatalf("[%s] QA subagent reader missing expected dialogue or parent bar: %v", appearance, tt.Texts())
-			}
+			requiref(t, !(s.SessionTools), "[%s] QA-containing subagent should default to 问答 tab, not 工具记录", appearance)
+			requiref(t, !(!tt.HasText("返回主会话") || !tt.HasText("上游消息") || !tt.HasText("Research prompt from coordinator") || !tt.HasText("Agent-to-agent finding details")), "[%s] QA subagent reader missing expected dialogue or parent bar: %v", appearance, tt.Texts())
 			// Can also switch to 工具记录 on the same subagent!
 			clickProjectUI(t, tt, "工具记录")
-			if !s.SessionTools || !tt.HasText("Grep") {
-				t.Fatalf("[%s] failed switching to 工具记录 on QA+tools subagent: %v", appearance, tt.Texts())
-			}
+			requiref(t, !(!s.SessionTools || !tt.HasText("Grep")), "[%s] failed switching to 工具记录 on QA+tools subagent: %v", appearance, tt.Texts())
 
 			// 4. Click 返回主会话 -> instantaneously returns to parent's 子会话 (13) tab.
 			clickProjectUI(t, tt, "返回主会话")
 			tt.Frame()
-			if s.Selected == nil || s.Selected.ID != parentID || !s.SessionSubagents {
-				t.Fatalf("[%s] expected immediate return to parent subagents tab, got selected=%v subagentsTab=%v", appearance, s.Selected, s.SessionSubagents)
-			}
+			requiref(t, !(s.Selected == nil || s.Selected.ID != parentID || !s.SessionSubagents), "[%s] expected immediate return to parent subagents tab, got selected=%v subagentsTab=%v", appearance, s.Selected, s.SessionSubagents)
 
 			// 5. Click 0-QA tool-only subagent -> opens full reader defaulting to 工具记录 tab, with 问答 still reachable.
 			clickProjectUI(t, tt, fmt.Sprintf("子会话 · image-generator：子会话 · image-generator"))
@@ -951,13 +847,9 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 				return !s.Reading && s.Selected != nil && s.Selected.ID == childToolsID && s.SourcePage != nil
 			})
 			tt.Frame()
-			if !s.SessionTools || !tt.HasText("generate_image") {
-				t.Fatalf("[%s] 0-QA subagent should default to 工具记录 and show traces: %v", appearance, tt.Texts())
-			}
+			requiref(t, !(!s.SessionTools || !tt.HasText("generate_image")), "[%s] 0-QA subagent should default to 工具记录 and show traces: %v", appearance, tt.Texts())
 			clickProjectUI(t, tt, "问答")
-			if s.SessionTools || !tt.HasText("此会话尚无已保存的问答") {
-				t.Fatalf("[%s] 问答 tab should still be inspectable on tool-only subagent: %v", appearance, tt.Texts())
-			}
+			requiref(t, !(s.SessionTools || !tt.HasText("此会话尚无已保存的问答")), "[%s] 问答 tab should still be inspectable on tool-only subagent: %v", appearance, tt.Texts())
 
 			// 6. Direct jump to child subagent (no cached SubagentParent) -> 返回主会话 loads parent cleanly.
 			a.selectItem(s, s.Items[0].Subagents[0])
@@ -965,17 +857,13 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 				return !s.Reading && s.Selected != nil && s.Selected.ID == childQAID && s.SourcePage != nil
 			})
 			tt.Frame()
-			if s.SubagentParent != nil {
-				t.Fatal("selectItem must clear SubagentParent")
-			}
+			require(t, s.SubagentParent == nil, "selectItem must clear SubagentParent")
 			clickProjectUI(t, tt, "返回主会话")
 			drainReading(t, updates, func() bool {
 				return !s.Reading && s.Selected != nil && s.Selected.ID == parentID && s.SourcePage != nil
 			})
 			tt.Frame()
-			if !tt.HasText("多 Agent 主会话规划与验证") {
-				t.Fatalf("[%s] direct-jump return to parent failed: %v", appearance, tt.Texts())
-			}
+			requiref(t, tt.HasText("多 Agent 主会话规划与验证"), "[%s] direct-jump return to parent failed: %v", appearance, tt.Texts())
 		})
 	}
 }

@@ -21,9 +21,7 @@ func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
 
 	tokenFile := p1TestTokenFile(t)
 	tokenBytes, err := readCachedToken(tokenFile, 32, true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 
 	var (
 		forgottenCalls atomic.Int32
@@ -93,9 +91,7 @@ func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
 	for !a.EventStreamConnected() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !a.EventStreamConnected() {
-		t.Fatal("EventStreamConnected() = false after connected frame")
-	}
+	require(t, a.EventStreamConnected(), "EventStreamConnected() = false after connected frame")
 
 	// 1. forgotten_updated event refreshes the active forgotten box pane immediately.
 	streamCh <- "id: app-ep-1:2\nevent: forgotten_updated\ndata: {\"seq\":2,\"daemon_epoch\":\"app-ep-1\",\"kind\":\"forgotten_updated\",\"project_id\":\"p\",\"dataset_id\":\"ds\"}\n\n"
@@ -115,9 +111,7 @@ func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
 		t.Fatal("hidden window dispatched SSE update to UI thread")
 	case <-time.After(60 * time.Millisecond):
 	}
-	if forgottenCalls.Load() != beforeHidden {
-		t.Fatal("hidden window refreshed forgotten list from SSE")
-	}
+	require(t, forgottenCalls.Load() == beforeHidden, "hidden window refreshed forgotten list from SSE")
 
 	// 4. Clean stop exits goroutine without leaking.
 	eventStreamMu.Lock()
@@ -130,9 +124,7 @@ func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("event stream goroutine did not exit after StopEventStream")
 	}
-	if a.EventStreamConnected() {
-		t.Fatal("EventStreamConnected() remained true after StopEventStream")
-	}
+	require(t, !(a.EventStreamConnected()), "EventStreamConnected() remained true after StopEventStream")
 }
 
 func TestAppEventStreamRapidRestartPreservesNewActiveFlag(t *testing.T) {
@@ -199,9 +191,7 @@ func TestAppEventStreamRapidRestartPreservesNewActiveFlag(t *testing.T) {
 	for !a.EventStreamConnected() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !a.EventStreamConnected() {
-		t.Fatal("second event stream did not become active")
-	}
+	require(t, a.EventStreamConnected(), "second event stream did not become active")
 
 	// Now let the first goroutine exit; it must NOT clobber the second runner's active state.
 	releaseFirst <- struct{}{}
@@ -210,7 +200,5 @@ func TestAppEventStreamRapidRestartPreservesNewActiveFlag(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("first event stream goroutine did not exit")
 	}
-	if !a.EventStreamConnected() {
-		t.Fatal("exiting old SSE goroutine clobbered new runner's EventStreamConnected flag")
-	}
+	require(t, a.EventStreamConnected(), "exiting old SSE goroutine clobbered new runner's EventStreamConnected flag")
 }

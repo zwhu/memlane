@@ -78,28 +78,20 @@ func TestReadingSchedulerConcurrencyDedupAndCache(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	if calls.Load() != 4 {
-		t.Fatalf("unbounded concurrency %d", calls.Load())
-	}
+	requiref(t, calls.Load() == 4, "unbounded concurrency %d", calls.Load())
 	close(gate)
 	wg.Wait()
-	if peak.Load() > 4 || calls.Load() != 30 {
-		t.Fatalf("peak %d calls %d", peak.Load(), calls.Load())
-	}
+	requiref(t, !(peak.Load() > 4 || calls.Load() != 30), "peak %d calls %d", peak.Load(), calls.Load())
 	for n := 0; n < 2; n++ {
 		if _, e := r.read(context.Background(), c, readingTestItem("0", "v1"), "next-page", false, true); e != nil {
 			t.Fatal(e)
 		}
 	}
-	if calls.Load() != 30 {
-		t.Fatal("valid version cache not reused")
-	}
+	require(t, calls.Load() == 30, "valid version cache not reused")
 	if _, e := r.read(context.Background(), c, readingTestItem("0", "v2"), "next-page", false, true); e != nil {
 		t.Fatal(e)
 	}
-	if calls.Load() != 31 {
-		t.Fatal("version reused stale raw")
-	}
+	require(t, calls.Load() == 31, "version reused stale raw")
 }
 
 func TestReadingMergeCancelTimeoutAndDenied(t *testing.T) {
@@ -142,9 +134,7 @@ func TestReadingMergeCancelTimeoutAndDenied(t *testing.T) {
 		if waiters == 2 {
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("merge not registered")
-		}
+		require(t, !(time.Now().After(deadline)), "merge not registered")
 		time.Sleep(time.Millisecond)
 	}
 	cancel()
@@ -155,9 +145,7 @@ func TestReadingMergeCancelTimeoutAndDenied(t *testing.T) {
 	if e := <-done; e != nil {
 		t.Fatal(e)
 	}
-	if calls.Load() != 1 {
-		t.Fatal("selected item duplicated preheat")
-	}
+	require(t, calls.Load() == 1, "selected item duplicated preheat")
 	status.Store(403)
 	if _, e := r.read(context.Background(), c, i, "1", true, false); !readingUnavailable(e) {
 		t.Fatal(e)
@@ -165,9 +153,7 @@ func TestReadingMergeCancelTimeoutAndDenied(t *testing.T) {
 	r.mu.Lock()
 	cached := len(r.cache)
 	r.mu.Unlock()
-	if cached != 0 {
-		t.Fatal("denied body cached")
-	}
+	require(t, cached == 0, "denied body cached")
 	status.Store(404)
 	if _, e := r.read(context.Background(), c, i, "1", true, false); !readingUnavailable(e) {
 		t.Fatal(e)
@@ -193,14 +179,10 @@ func TestReadingCredentialAndInvalidationBounds(t *testing.T) {
 	r.read(context.Background(), c, i, "1", false, true)
 	os.WriteFile(token, []byte("second-management-token-9876543210fedcba"), 0600)
 	r.read(context.Background(), c, i, "1", false, true)
-	if calls.Load() != 2 {
-		t.Fatal("credentials reused cache")
-	}
+	require(t, calls.Load() == 2, "credentials reused cache")
 	r.Invalidate("dataset")
 	r.mu.Lock()
-	if len(r.cache) != 0 {
-		t.Fatal("revocation kept raw")
-	}
+	require(t, len(r.cache) == 0, "revocation kept raw")
 	r.mu.Unlock()
 	r.mu.Lock()
 	for n := 0; n < 200; n++ {
@@ -208,9 +190,7 @@ func TestReadingCredentialAndInvalidationBounds(t *testing.T) {
 		item.Body = strings.Repeat("a", 100000)
 		r.putLocked(readingKey{ID: fmt.Sprint(n)}, item)
 	}
-	if len(r.cache) > 128 || r.bytes > 8*1024*1024 {
-		t.Fatal("unbounded cache")
-	}
+	require(t, !(len(r.cache) > 128 || r.bytes > 8*1024*1024), "unbounded cache")
 	r.mu.Unlock()
 }
 
@@ -239,17 +219,13 @@ func TestReadingCredentialRotationRejectsInflightRaw(t *testing.T) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.cache) != 0 {
-		t.Fatal("old credential raw retained")
-	}
+	require(t, len(r.cache) == 0, "old credential raw retained")
 }
 
 func TestBaseReadingIdentityCachedAndSyncedOnTokenChange(t *testing.T) {
 	root := t.TempDir()
 	tokenPath := filepath.Join(root, "official.token")
-	if err := os.WriteFile(tokenPath, []byte("initial-token\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenPath, []byte("initial-token\n"), 0600))
 	project := Project{ID: "p1", Name: "memlane", Dataset: "ds1"}
 	a := New(Config{
 		ServiceURL: "http://127.0.0.1:61255",
@@ -259,49 +235,29 @@ func TestBaseReadingIdentityCachedAndSyncedOnTokenChange(t *testing.T) {
 	a.Client.PolicyRevision = "rev-1"
 
 	baseIdentity, err := readingIdentity(Client{Config: a.Client.Config})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(tokenPath); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
+	requireNoErr(t, os.Remove(tokenPath))
 	if got := a.cachedBaseReadingIdentity(); got != baseIdentity {
 		t.Fatalf("cached base identity changed on render-path lookup: got %q", got)
 	}
-	if err := os.WriteFile(tokenPath, []byte("rotated-token\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if a.syncReadingIdentity() {
-		t.Fatal("expected syncReadingIdentity to report identity change after token rotation")
-	}
-	if !a.syncReadingIdentity() {
-		t.Fatal("expected subsequent syncReadingIdentity to confirm valid stable token")
-	}
+	requireNoErr(t, os.WriteFile(tokenPath, []byte("rotated-token\n"), 0600))
+	require(t, !(a.syncReadingIdentity()), "expected syncReadingIdentity to report identity change after token rotation")
+	require(t, a.syncReadingIdentity(), "expected subsequent syncReadingIdentity to confirm valid stable token")
 	rotatedBase, err := readingIdentity(Client{Config: a.Client.Config})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	rotatedFull, err := readingIdentity(a.Client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rotatedBase == baseIdentity {
-		t.Fatal("rotated token did not change base reading identity")
-	}
+	requireNoErr(t, err)
+	require(t, rotatedBase != baseIdentity, "rotated token did not change base reading identity")
 	if got := a.cachedBaseReadingIdentity(); got != rotatedBase {
 		t.Fatalf("cached base identity %q != expected %q", got, rotatedBase)
 	}
-	if a.readingIdentity != rotatedFull {
-		t.Fatalf("full readingIdentity %q != expected %q", a.readingIdentity, rotatedFull)
-	}
+	requiref(t, a.readingIdentity == rotatedFull, "full readingIdentity %q != expected %q", a.readingIdentity, rotatedFull)
 }
 
 func TestRenderPathQueueHelpersAvoidSyncTokenAndLocalJSONReads(t *testing.T) {
 	root := t.TempDir()
 	tokenPath := filepath.Join(root, "official.token")
-	if err := os.WriteFile(tokenPath, []byte("cached-token-value\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenPath, []byte("cached-token-value\n"), 0600))
 	stateFile := filepath.Join(root, "client-state.json")
 	project := Project{ID: "p1", Name: "memlane", Dataset: "ds1"}
 	accessProject := AccessProject{ID: "p1", Name: "memlane", Dataset: "ds1"}
@@ -316,34 +272,24 @@ func TestRenderPathQueueHelpersAvoidSyncTokenAndLocalJSONReads(t *testing.T) {
 
 	// Remove token file after initial cache population: render-path helpers must use cachedBaseReadingIdentity
 	// and never synchronously read local JSON state files on missing queue entries.
-	if err := os.Remove(tokenPath); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.Remove(tokenPath))
 	if alerts := a.settingsController.TrayQueueSummary().Alerts; len(alerts) != 0 {
 		t.Fatalf("expected 0 tray alerts for unloaded queue without sync disk reads, got %+v", alerts)
 	}
 	if progress := a.settingsController.TrayQueueSummary().Progress; len(progress) != 0 {
 		t.Fatalf("expected 0 tray progress for unloaded queue, got %+v", progress)
 	}
-	if a.existingProjectQueueState(accessProject) != nil {
-		t.Fatal("tray read paths unexpectedly allocated queue state on cache miss")
-	}
+	require(t, a.existingProjectQueueState(accessProject) == nil, "tray read paths unexpectedly allocated queue state on cache miss")
 
 	// projectQueueStateForAsync allocates without reading local JSON synchronously.
 	q := a.projectQueueStateForAsync(accessProject)
-	if q == nil {
-		t.Fatalf("projectQueueStateForAsync unexpectedly read disk synchronously: %+v", q)
-	}
+	requiref(t, q != nil, "projectQueueStateForAsync unexpectedly read disk synchronously: %+v", q)
 	q.Next = time.Now().Add(time.Hour)
 	a.refreshSidebarQueueIfDue(time.Now())
 
 	// Meanwhile syncReadingIdentity must immediately detect the removed token file via readCachedToken.
-	if a.syncReadingIdentity() {
-		t.Fatal("expected syncReadingIdentity to detect removed token file")
-	}
-	if a.readingIdentity != "unavailable" {
-		t.Fatalf("expected readingIdentity=unavailable after token removal, got %q", a.readingIdentity)
-	}
+	require(t, !(a.syncReadingIdentity()), "expected syncReadingIdentity to detect removed token file")
+	requiref(t, a.readingIdentity == "unavailable", "expected readingIdentity=unavailable after token removal, got %q", a.readingIdentity)
 }
 
 // Opt-in read-only evidence against the already running official service.
@@ -354,20 +300,14 @@ func TestReadingOfficialReadonly(t *testing.T) {
 		t.Skip("requires explicit existing official config")
 	}
 	config, err := LoadConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	desktop := New(config, nil)
 	control, ok := desktop.accessClient()
-	if !ok {
-		t.Fatal("official reading check requires the project directory")
-	}
+	require(t, ok, "official reading check requires the project directory")
 	directory, err := control.directory(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	desktop.applyAccessDirectory(directory)
 	loader := newReadingTitles()
 	type receipt struct {
@@ -381,18 +321,12 @@ func TestReadingOfficialReadonly(t *testing.T) {
 	receipts := []receipt{}
 	for _, project := range desktop.Config.Projects {
 		items, _, err := desktop.Client.documents(ctx, project, 0, false)
-		if err != nil {
-			t.Fatalf("list knowledge for project %s: %v", project.ID, err)
-		}
+		requiref(t, err == nil, "list knowledge for project %s: %v", project.ID, err)
 		for _, item := range items {
 			read, err := loader.read(ctx, desktop.Client, item, "official-readonly", false, false)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, err)
 			p := itemPresentation(read)
-			if read.Body == "" || !read.BodyLoaded || p.DisplayTitle == "" {
-				t.Fatal("missing official readable data")
-			}
+			require(t, !(read.Body == "" || !read.BodyLoaded || p.DisplayTitle == ""), "missing official readable data")
 			receipts = append(receipts, receipt{read.ID, fmt.Sprintf("%x", sha256.Sum256([]byte(read.Body))), read.Document.ContentHash != "" || read.Document.Updated != "", p.WrapperRecognized, read.Title == p.DisplayTitle, p.VisibleBody != read.Body})
 		}
 	}
@@ -460,18 +394,10 @@ func TestStartTitlesCapsAt30EvenWithRawCatalogAndInvalidateReadingClearsPreviewA
 	}
 
 	a.InvalidateReading("ds")
-	if s.Items[0].Preview != "" || s.Items[0].Body != "" || s.Items[0].BodyLoaded || s.Items[0].Document.Metadata != nil {
-		t.Fatalf("InvalidateReading leaked s.Items fields: %+v doc=%+v", s.Items[0], s.Items[0].Document)
-	}
-	if len(s.Knowledge.Catalog) != 0 {
-		t.Fatalf("InvalidateReading retained revoked rows in s.Knowledge.Catalog: %+v", s.Knowledge.Catalog)
-	}
-	if a.overviewState.Snapshot.Knowledge[0].Preview != "" || a.overviewState.Snapshot.Knowledge[0].Body != "" || a.overviewState.Snapshot.Knowledge[0].Document.Metadata != nil {
-		t.Fatalf("InvalidateReading leaked overview knowledge fields: %+v doc=%+v", a.overviewState.Snapshot.Knowledge[0], a.overviewState.Snapshot.Knowledge[0].Document)
-	}
-	if s.Items[1].Preview != "keep preview" || s.Items[1].Document.Metadata == nil || a.overviewState.Snapshot.Knowledge[1].Preview != "other preview" {
-		t.Fatalf("InvalidateReading(ds) unexpectedly cleared unrelated dataset")
-	}
+	requiref(t, !(s.Items[0].Preview != "" || s.Items[0].Body != "" || s.Items[0].BodyLoaded || s.Items[0].Document.Metadata != nil), "InvalidateReading leaked s.Items fields: %+v doc=%+v", s.Items[0], s.Items[0].Document)
+	requiref(t, len(s.Knowledge.Catalog) == 0, "InvalidateReading retained revoked rows in s.Knowledge.Catalog: %+v", s.Knowledge.Catalog)
+	requiref(t, !(a.overviewState.Snapshot.Knowledge[0].Preview != "" || a.overviewState.Snapshot.Knowledge[0].Body != "" || a.overviewState.Snapshot.Knowledge[0].Document.Metadata != nil), "InvalidateReading leaked overview knowledge fields: %+v doc=%+v", a.overviewState.Snapshot.Knowledge[0], a.overviewState.Snapshot.Knowledge[0].Document)
+	requiref(t, !(s.Items[1].Preview != "keep preview" || s.Items[1].Document.Metadata == nil || a.overviewState.Snapshot.Knowledge[1].Preview != "other preview"), "InvalidateReading(ds) unexpectedly cleared unrelated dataset")
 }
 
 func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
@@ -570,7 +496,7 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 			})
 		case "/v1/datasets/ds-1/documents/doc-denied/body":
 			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "document_path_denied"})
+			_ = writeJSON(w, map[string]string{"error": "document_path_denied"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -590,24 +516,14 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 	s := a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading && !s.Reading })
 
-	if !s.Knowledge.V2Mode {
-		t.Fatalf("expected V2Mode enabled on project knowledge pane")
-	}
-	if len(s.Items) != 3 {
-		t.Fatalf("expected 3 items, got %d", len(s.Items))
-	}
+	requiref(t, s.Knowledge.V2Mode, "expected V2Mode enabled on project knowledge pane")
+	requiref(t, len(s.Items) == 3, "expected 3 items, got %d", len(s.Items))
 	// Item 1 (unselected) must strictly keep Preview decoupled from Body / BodyLoaded!
 	unselected := s.Items[1]
-	if unselected.Preview == "" || unselected.Body != "" || unselected.BodyLoaded {
-		t.Fatalf("preview/body decoupling violated on unselected item: preview=%q body=%q loaded=%v", unselected.Preview, unselected.Body, unselected.BodyLoaded)
-	}
+	requiref(t, !(unselected.Preview == "" || unselected.Body != "" || unselected.BodyLoaded), "preview/body decoupling violated on unselected item: preview=%q body=%q loaded=%v", unselected.Preview, unselected.Body, unselected.BodyLoaded)
 	// Selected item 0 loaded via /v1/.../body fastpath (0 official /raw calls).
-	if bodyFastCalls.Load() != 1 || officialRawCalls.Load() != 0 {
-		t.Fatalf("expected 1 fastpath body call and 0 official /raw calls, got fast=%d official=%d", bodyFastCalls.Load(), officialRawCalls.Load())
-	}
-	if s.Selected == nil || !s.Selected.BodyLoaded || s.Selected.BodyTruncated {
-		t.Fatalf("expected selected item loaded & non-truncated via fastpath, got %+v", s.Selected)
-	}
+	requiref(t, !(bodyFastCalls.Load() != 1 || officialRawCalls.Load() != 0), "expected 1 fastpath body call and 0 official /raw calls, got fast=%d official=%d", bodyFastCalls.Load(), officialRawCalls.Load())
+	requiref(t, !(s.Selected == nil || !s.Selected.BodyLoaded || s.Selected.BodyTruncated), "expected selected item loaded & non-truncated via fastpath, got %+v", s.Selected)
 	a.selectItem(s, s.Items[0])
 	drainReading(t, updates, func() bool { return !s.Reading })
 	drainReading(t, updates, func() bool { return true })
@@ -615,25 +531,17 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 	// in both Light and Dark modes!
 	a.selectItem(s, s.Items[2])
 	drainReading(t, updates, func() bool { return !s.Reading && s.Selected != nil && s.Selected.ID == "doc-trunc" })
-	if s.Selected == nil || !s.Selected.BodyLoaded || !s.Selected.BodyTruncated {
-		t.Fatalf("expected truncated item loaded with BodyTruncated=true, got %+v", s.Selected)
-	}
+	requiref(t, !(s.Selected == nil || !s.Selected.BodyLoaded || !s.Selected.BodyTruncated), "expected truncated item loaded with BodyTruncated=true, got %+v", s.Selected)
 	// Render both Light and Dark modes to verify preview card & truncation notice UI build cleanly.
 	for _, pref := range []string{appearanceLight, appearanceDark} {
 		a.setAppearancePreference(pref)
 		tt := ui.NewTester(a.View, 1200, 820)
 		tt.Frame()
-		if !tt.HasText("正文超过 8 MiB，已截断显示") {
-			t.Fatalf("[%s] missing 8MiB truncation notice in reader", pref)
-		}
+		requiref(t, tt.HasText("正文超过 8 MiB，已截断显示"), "[%s] missing 8MiB truncation notice in reader", pref)
 	}
 
 	// Fail-Closed check: 403 document_path_denied must NEVER fall back to Cognee /raw.
 	_, err := a.Client.read(context.Background(), unselected)
-	if !settings.IsControlErrorCode(err, http.StatusForbidden, "document_path_denied") {
-		t.Fatalf("expected 403 document_path_denied Fail-Closed error, got %v", err)
-	}
-	if officialRawCalls.Load() != 0 {
-		t.Fatalf("403 document_path_denied leaked fallback to official /raw (%d calls)", officialRawCalls.Load())
-	}
+	requiref(t, settings.IsControlErrorCode(err, http.StatusForbidden, "document_path_denied"), "expected 403 document_path_denied Fail-Closed error, got %v", err)
+	requiref(t, officialRawCalls.Load() == 0, "403 document_path_denied leaked fallback to official /raw (%d calls)", officialRawCalls.Load())
 }

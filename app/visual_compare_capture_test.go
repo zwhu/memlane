@@ -41,9 +41,7 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		}
 		path := filepath.Join(outDir, name+"-"+suffix+".png")
 		f, err := os.Create(path)
-		if err != nil {
-			t.Fatalf("create %s: %v", path, err)
-		}
+		requiref(t, err == nil, "create %s: %v", path, err)
 		if err := png.Encode(f, img); err != nil {
 			_ = f.Close()
 			t.Fatalf("encode %s: %v", path, err)
@@ -192,14 +190,10 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		panel.Items, panel.Selected, panel.SourcePage = []Item{record}, &record, page
 		tArchive := ui.NewTester(archive.View, 1200, 820)
 		save("session-archive", tArchive, dark)
-		if !tArchive.HasText("Memlane 本地归档") || !tArchive.HasText("提炼这条问答") {
-			t.Fatal("archived read surface is missing its source label or per-QA action")
-		}
+		require(t, !(!tArchive.HasText("Memlane 本地归档") || !tArchive.HasText("提炼这条问答")), "archived read surface is missing its source label or per-QA action")
 		archive.projectUI.DeleteTarget = panel.Selected
 		save("session-archive-clear-confirmation", tArchive, dark)
-		if !tArchive.HasText("清除会话原文？") || !tArchive.HasText("已生成的记忆会保留。") {
-			t.Fatal("archive clear confirmation is missing its scope")
-		}
+		require(t, !(!tArchive.HasText("清除会话原文？") || !tArchive.HasText("已生成的记忆会保留。")), "archive clear confirmation is missing its scope")
 		archive.projectUI.DeleteTarget = nil
 		panel.RawRecall = &rawRecallContext{
 			Dataset: session.Dataset, SessionID: session.ID, UserID: session.User, AgentID: session.Agent,
@@ -212,9 +206,7 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		panel.Items = nil
 		withdrawRawRecallSession(panel)
 		save("raw-recall-unavailable", tArchive, dark)
-		if !tArchive.HasText("本次召回的原始问答已清除或暂不可用") {
-			t.Fatal("raw recall screenshot is missing the unavailable banner")
-		}
+		require(t, tArchive.HasText("本次召回的原始问答已清除或暂不可用"), "raw recall screenshot is missing the unavailable banner")
 
 		// 3. Common knowledge 3-column
 		cm := commonUIFixture()
@@ -239,9 +231,7 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ttSt.Frame()
 		ttSt.Scroll(900, 650, 0, 2000)
 		save("settings-global-tool-graph", ttSt, dark)
-		if !ttSt.HasText(toolGraphOff) {
-			t.Fatal("global tool settings are missing the recording policy")
-		}
+		require(t, ttSt.HasText(toolGraphOff), "global tool settings are missing the recording policy")
 
 		projectSettings, _ := projectQueueFixture()
 		projectSettings.SetAppearancePreferenceForTest(dark)
@@ -250,22 +240,14 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ttProject.Frame()
 		ttProject.Scroll(900, 650, 0, 580)
 		save("settings-project-tool-graph", ttProject, dark)
-		if !ttProject.HasText(toolGraphOff) {
-			t.Fatal("project tool settings are missing the recording policy")
-		}
+		require(t, ttProject.HasText(toolGraphOff), "project tool settings are missing the recording policy")
 
 		st.access.SettingsSection = "服务"
 		tokenDir, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(tokenDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, err)
+		requireNoErr(t, os.Chmod(tokenDir, 0o700))
 		tokenFile := filepath.Join(tokenDir, "mgmt.token")
-		if err := os.WriteFile(tokenFile, []byte("visual-capture-service-management-token-0123"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.WriteFile(tokenFile, []byte("visual-capture-service-management-token-0123"), 0o600))
 		st.Config.OfficialData = "/Users/demo/.memlane/library-native"
 		st.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777", ManagementTokenFile: tokenFile}
 		st.Config.CompletionURL = "http://127.0.0.1:18777"
@@ -378,9 +360,7 @@ func TestCaptureDualStateBannerScreenshots(t *testing.T) {
 		}
 		path := filepath.Join(outDir, name+"-"+suffix+".png")
 		f, err := os.Create(path)
-		if err != nil {
-			t.Fatalf("create %s: %v", path, err)
-		}
+		requiref(t, err == nil, "create %s: %v", path, err)
 		if err := png.Encode(f, tt.Image()); err != nil {
 			_ = f.Close()
 			t.Fatalf("encode %s: %v", path, err)
@@ -513,9 +493,7 @@ func TestCaptureGraphStatesScreenshots(t *testing.T) {
 		}
 		path := filepath.Join(outDir, name+"-"+suffix+".png")
 		f, err := os.Create(path)
-		if err != nil {
-			t.Fatalf("create %s: %v", path, err)
-		}
+		requiref(t, err == nil, "create %s: %v", path, err)
 		if err := png.Encode(f, tt.Image()); err != nil {
 			_ = f.Close()
 			t.Fatalf("encode %s: %v", path, err)

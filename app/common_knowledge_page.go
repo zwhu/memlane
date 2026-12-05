@@ -72,10 +72,7 @@ func (a *App) discardCommonDraft() {
 
 func (a *App) commonListHeader(c *ui.Context) {
 	s, e := a.state(), &a.commonEdit
-	ui.Row(c).Label("通用记忆列表头部").Height(listHeaderH).Shrink(0).Padding(0, sp3, 0, sp4).
-		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(sp2).Children(func() {
-		ui.Text(c, "记忆库").Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).SingleLine()
-		ui.Spacer(c)
+	listPaneHeader(c, "通用记忆列表头部", "记忆库", func() {
 		label, icon := "新增通用记忆", v4IconPlus
 		if commonHasDraft(*e) {
 			label, icon = "继续草稿", nil
@@ -138,7 +135,7 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 						ui.Text(c, fmt.Sprintf("本次召回 · %d 条", len(s.Knowledge.RecallFilter))).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Accent).SingleLine()
 						ui.Spacer(c)
 						v4SmallButton(c, "显示全部记忆", nil, func() {
-							s.Knowledge.RecallFilter, s.Knowledge.RecallAgentID, s.Knowledge.RecallEventID = nil, "", ""
+							clearRecallFilter(s)
 							resetCommonPagination(s)
 							a.load(s)
 						})

@@ -87,30 +87,22 @@ func TestNativeFrozenGraphFixturePayloadParity(t *testing.T) {
 	}
 
 	normalized, err := NormalizeGraphResponse(resp)
-	if err != nil {
-		t.Fatalf("NormalizeGraphResponse failed: %v", err)
-	}
+	reqf(t, err == nil, "NormalizeGraphResponse failed: %v", err)
 	decoded, err := DecodePayload(json.RawMessage(nativeFrozenGraphFixtureJSON))
-	if err != nil {
-		t.Fatalf("DecodePayload failed: %v", err)
-	}
+	reqf(t, err == nil, "DecodePayload failed: %v", err)
 
 	for name, payload := range map[string]Payload{"normalized": normalized, "decoded": decoded} {
 		raw, err := payload.MarshalJSON()
-		if err != nil {
-			t.Fatalf("%s MarshalJSON: %v", name, err)
-		}
+		reqf(t, err == nil, "%s MarshalJSON: %v", name, err)
 		var wire struct {
-			Nodes     []map[string]any            `json:"nodes"`
-			Links     []map[string]any            `json:"links"`
-			ColorMaps map[string]map[string]any   `json:"color_maps"`
+			Nodes     []map[string]any          `json:"nodes"`
+			Links     []map[string]any          `json:"links"`
+			ColorMaps map[string]map[string]any `json:"color_maps"`
 		}
 		if err := json.Unmarshal(raw, &wire); err != nil {
 			t.Fatalf("%s unmarshal normalized payload: %v", name, err)
 		}
-		if len(wire.Nodes) != 3 || len(wire.Links) != 2 {
-			t.Fatalf("%s unexpected counts: nodes=%d links=%d", name, len(wire.Nodes), len(wire.Links))
-		}
+		reqf(t, !(len(wire.Nodes) != 3 || len(wire.Links) != 2), "%s unexpected counts: nodes=%d links=%d", name, len(wire.Nodes), len(wire.Links))
 		nodeIDs := map[string]bool{}
 		stages := map[string]int{}
 		for _, n := range wire.Nodes {
@@ -125,24 +117,16 @@ func TestNativeFrozenGraphFixturePayloadParity(t *testing.T) {
 				t.Fatalf("%s node %q missing node_sets", name, id)
 			}
 		}
-		if stages["entity"] != 2 || stages["document"] != 1 {
-			t.Fatalf("%s unexpected stages: %+v", name, stages)
-		}
+		reqf(t, !(stages["entity"] != 2 || stages["document"] != 1), "%s unexpected stages: %+v", name, stages)
 		edgeClasses := map[string]int{}
 		for _, l := range wire.Links {
 			src, _ := l["source"].(string)
 			dst, _ := l["target"].(string)
-			if !nodeIDs[src] || !nodeIDs[dst] {
-				t.Fatalf("%s dangling edge %s -> %s", name, src, dst)
-			}
+			reqf(t, !(!nodeIDs[src] || !nodeIDs[dst]), "%s dangling edge %s -> %s", name, src, dst)
 			ec, _ := l["edge_class"].(string)
 			edgeClasses[ec]++
 		}
-		if edgeClasses["semantic"] != 1 || edgeClasses["provenance"] != 1 {
-			t.Fatalf("%s unexpected edge classes: %+v", name, edgeClasses)
-		}
-		if wire.ColorMaps["node_set"]["architecture"] != "#4F86C6" {
-			t.Fatalf("%s missing color_maps.node_set.architecture: %+v", name, wire.ColorMaps)
-		}
+		reqf(t, !(edgeClasses["semantic"] != 1 || edgeClasses["provenance"] != 1), "%s unexpected edge classes: %+v", name, edgeClasses)
+		reqf(t, wire.ColorMaps["node_set"]["architecture"] == "#4F86C6", "%s missing color_maps.node_set.architecture: %+v", name, wire.ColorMaps)
 	}
 }

@@ -35,9 +35,7 @@ func newFrameBudgetTester(t *testing.T, view func(*ui.Context), width, height in
 		// Frame() repeatedly rebuilds at a frozen clock while animation is active.
 		tt.Advance(refresh)
 		elapsed := time.Since(start)
-		if builds-before != 1 {
-			t.Fatalf("expected one view build per frame sample, got %d", builds-before)
-		}
+		requiref(t, builds-before == 1, "expected one view build per frame sample, got %d", builds-before)
 		return elapsed
 	}
 }
@@ -46,9 +44,7 @@ func perfFixture(t *testing.T) *App {
 	t.Helper()
 	a := overviewFixture(t)
 	tokenFile := filepath.Join(t.TempDir(), "official.token")
-	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("k", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(strings.Repeat("k", 40)), 0600))
 	a.Config.TokenFile = tokenFile
 	a.Client.Config.TokenFile = tokenFile
 	a.syncReadingIdentity()
@@ -141,9 +137,7 @@ func TestPerformanceBudgetsFrameTimeAndHeapStability(t *testing.T) {
 		}
 		sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
 		median := samples[len(samples)/2]
-		if median > 16*time.Millisecond {
-			t.Errorf("%s median frame build %v exceeds 16ms (60fps) budget", label, median)
-		}
+		checkf(t, median <= 16*time.Millisecond, "%s median frame build %v exceeds 16ms (60fps) budget", label, median)
 		return median
 	}
 
@@ -182,9 +176,7 @@ func TestPerformanceBudgetsFrameTimeAndHeapStability(t *testing.T) {
 		delta = int64(after.HeapAlloc - before.HeapAlloc)
 	}
 	const maxHeapGrowth = 25 * 1024 * 1024
-	if delta > maxHeapGrowth {
-		t.Fatalf("heap grew by %.1f MiB across 20 page/theme switches (budget <= 25 MiB)", float64(delta)/(1024*1024))
-	}
+	requiref(t, delta <= maxHeapGrowth, "heap grew by %.1f MiB across 20 page/theme switches (budget <= 25 MiB)", float64(delta)/(1024*1024))
 }
 
 // TestColdStartOverviewPerformanceBudget enforces the cold-start Overview
@@ -234,13 +226,11 @@ func TestColdStartOverviewPerformanceBudget(t *testing.T) {
 		PipelineRuns:        runs,
 	}
 	encoded, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	bootstrapCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/capabilities" {
-			_ = json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			_ = writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/v1/overview/bootstrap") {
@@ -255,13 +245,9 @@ func TestColdStartOverviewPerformanceBudget(t *testing.T) {
 
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "manager.token")
-	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(strings.Repeat("m", 40)), 0600))
 	officialTokenFile := filepath.Join(dir, "official.token")
-	if err := os.WriteFile(officialTokenFile, []byte(strings.Repeat("k", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(officialTokenFile, []byte(strings.Repeat("k", 40)), 0600))
 	cfg := Config{
 		ServiceURL:      server.URL,
 		TokenFile:       officialTokenFile,
@@ -289,24 +275,16 @@ func TestColdStartOverviewPerformanceBudget(t *testing.T) {
 	_, measureFrame := newFrameBudgetTester(t, a.View, 1200, 820)
 	coldReady := time.Since(tStart)
 
-	if bootstrapCalls != 1 {
-		t.Fatalf("expected 1 single bootstrap HTTP call, got %d", bootstrapCalls)
-	}
-	if coldReady > 150*time.Millisecond {
-		t.Errorf("cold-start Overview ready time %v exceeds 150ms budget", coldReady)
-	}
-	if a.overviewState.V2TotalKnowledge != totalKnowledge || a.overviewState.Snapshot.Raw != totalSessions {
-		t.Fatalf("unexpected cold-start snapshot: knowledge=%d raw=%d", len(a.overviewState.Snapshot.Knowledge), a.overviewState.Snapshot.Raw)
-	}
+	requiref(t, bootstrapCalls == 1, "expected 1 single bootstrap HTTP call, got %d", bootstrapCalls)
+	checkf(t, coldReady <= 150*time.Millisecond, "cold-start Overview ready time %v exceeds 150ms budget", coldReady)
+	requiref(t, !(a.overviewState.V2TotalKnowledge != totalKnowledge || a.overviewState.Snapshot.Raw != totalSessions), "unexpected cold-start snapshot: knowledge=%d raw=%d", len(a.overviewState.Snapshot.Knowledge), a.overviewState.Snapshot.Raw)
 	readyTop := 0
 	for _, item := range a.overviewState.Snapshot.Knowledge[:20] {
 		if item.ReadingState == "ready" {
 			readyTop++
 		}
 	}
-	if readyTop < 20 {
-		t.Errorf("cold-start top-20 titles not atomically ready: %d/20", readyTop)
-	}
+	checkf(t, readyTop >= 20, "cold-start top-20 titles not atomically ready: %d/20", readyTop)
 
 	// Measure 15 frames during active Page Rise + Wave Grow + Stagger Cascade.
 	frames := make([]time.Duration, 0, 15)
@@ -338,9 +316,7 @@ func TestSwitchProjectToOverviewIsPaintOnlyAndZeroTitleStorm(t *testing.T) {
 				"session_date": day,
 			},
 		}
-		if readableDocumentTitle(d) != "" {
-			t.Fatalf("expected opaque fixture filename for item %d", n)
-		}
+		requiref(t, readableDocumentTitle(d) == "", "expected opaque fixture filename for item %d", n)
 		body := fmt.Sprintf("`app/perf_%d.go` 在返回总览时保持行高稳定。", n)
 		items = append(items, Item{
 			ID:           d.ID,
@@ -393,9 +369,7 @@ func TestSwitchProjectToOverviewIsPaintOnlyAndZeroTitleStorm(t *testing.T) {
 		a.View(c)
 	}, 1200, 820)
 	tt.Frame()
-	if len(a.overviewState.BucketCache) == 0 || len(a.overviewState.HeatmapCache) == 0 {
-		t.Fatalf("expected overview heatmap caches to be populated on initial render")
-	}
+	requiref(t, !(len(a.overviewState.BucketCache) == 0 || len(a.overviewState.HeatmapCache) == 0), "expected overview heatmap caches to be populated on initial render")
 
 	// Switch to empty project dcim-fe and confirm v4EmptyState animates on paint-only path.
 	if err := tt.Click("dcim-fe"); err != nil {
@@ -404,12 +378,8 @@ func TestSwitchProjectToOverviewIsPaintOnlyAndZeroTitleStorm(t *testing.T) {
 	tt.Frame()
 	builds = 0
 	tt.Advance(300 * time.Millisecond)
-	if !tt.FramePending() {
-		t.Fatalf("expected empty project breathing animation to keep running")
-	}
-	if builds != 0 {
-		t.Fatalf("empty project breathing animation triggered %d App.View rebuilds, want 0", builds)
-	}
+	requiref(t, tt.FramePending(), "expected empty project breathing animation to keep running")
+	requiref(t, builds == 0, "empty project breathing animation triggered %d App.View rebuilds, want 0", builds)
 
 	// Switch back to Overview via sidebar click: no title goroutine/Update storm, Overview
 	// animations launch cleanly and advance purely on paint-only frames until settling.
@@ -418,60 +388,34 @@ func TestSwitchProjectToOverviewIsPaintOnlyAndZeroTitleStorm(t *testing.T) {
 	if err := tt.Click("总览"); err != nil {
 		t.Fatalf("click overview: %v", err)
 	}
-	if a.page != "总览" {
-		t.Fatalf("expected page 总览, got %q", a.page)
-	}
-	if a.recentRequest != prevReq || updateCalls.Load() != 0 {
-		t.Fatalf("returning to overview restarted ready titles: req %d->%d updates=%d", prevReq, a.recentRequest, updateCalls.Load())
-	}
-	if a.overviewState.HeatmapGrowStart.IsZero() {
-		t.Fatalf("expected heatmapGrowStart to latch on frame 1")
-	}
+	requiref(t, a.page == "总览", "expected page 总览, got %q", a.page)
+	requiref(t, !(a.recentRequest != prevReq || updateCalls.Load() != 0), "returning to overview restarted ready titles: req %d->%d updates=%d", prevReq, a.recentRequest, updateCalls.Load())
+	requiref(t, !(a.overviewState.HeatmapGrowStart.IsZero()), "expected heatmapGrowStart to latch on frame 1")
 	imgStart := tt.Image()
 
 	builds = 0
 	tt.Advance(150 * time.Millisecond)
-	if !tt.FramePending() {
-		t.Fatalf("expected Overview enter/wave animations to remain active at 150ms")
-	}
-	if builds != 0 {
-		t.Fatalf("Overview enter animation triggered %d App.View rebuilds in first 150ms, want 0", builds)
-	}
+	requiref(t, tt.FramePending(), "expected Overview enter/wave animations to remain active at 150ms")
+	requiref(t, builds == 0, "Overview enter animation triggered %d App.View rebuilds in first 150ms, want 0", builds)
 	imgMid := tt.Image()
 
 	tt.Advance(850 * time.Millisecond)
-	if builds != 0 {
-		t.Fatalf("Overview enter animation triggered %d App.View rebuilds across 1000ms, want 0", builds)
-	}
-	if tt.FramePending() {
-		t.Fatalf("Overview still requesting frames after 1000ms settle (idle CPU not zero)")
-	}
+	requiref(t, builds == 0, "Overview enter animation triggered %d App.View rebuilds across 1000ms, want 0", builds)
+	requiref(t, !(tt.FramePending()), "Overview still requesting frames after 1000ms settle (idle CPU not zero)")
 	imgEnd := tt.Image()
-	if bytes.Equal(imgStart.Pix, imgMid.Pix) {
-		t.Fatalf("Overview animation pixels did not change between 0ms and 150ms (animation broken/static)")
-	}
-	if bytes.Equal(imgMid.Pix, imgEnd.Pix) {
-		t.Fatalf("Overview animation pixels did not progress between 150ms and 1000ms")
-	}
+	requiref(t, !(bytes.Equal(imgStart.Pix, imgMid.Pix)), "Overview animation pixels did not change between 0ms and 150ms (animation broken/static)")
+	requiref(t, !(bytes.Equal(imgMid.Pix, imgEnd.Pix)), "Overview animation pixels did not progress between 150ms and 1000ms")
 
 	// Heatmap Cell Tap must also animate purely on paint frames and settle cleanly.
 	a.selectOverviewDay(time.Now().Format("2006-01-02"))
 	tt.Frame()
 	builds = 0
 	tt.Advance(150 * time.Millisecond)
-	if !tt.FramePending() {
-		t.Fatalf("expected Cell Tap animation to be active at 150ms")
-	}
-	if builds != 0 {
-		t.Fatalf("Cell Tap animation triggered %d App.View rebuilds at 150ms, want 0", builds)
-	}
+	requiref(t, tt.FramePending(), "expected Cell Tap animation to be active at 150ms")
+	requiref(t, builds == 0, "Cell Tap animation triggered %d App.View rebuilds at 150ms, want 0", builds)
 	tt.Advance(600 * time.Millisecond)
-	if builds != 0 {
-		t.Fatalf("Cell Tap animation triggered %d App.View rebuilds to settle, want 0", builds)
-	}
-	if tt.FramePending() {
-		t.Fatalf("Cell Tap animation still pending after 750ms")
-	}
+	requiref(t, builds == 0, "Cell Tap animation triggered %d App.View rebuilds to settle, want 0", builds)
+	requiref(t, !(tt.FramePending()), "Cell Tap animation still pending after 750ms")
 
 	// ReduceMotion must settle both empty state and Overview immediately.
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
@@ -479,15 +423,11 @@ func TestSwitchProjectToOverviewIsPaintOnlyAndZeroTitleStorm(t *testing.T) {
 		t.Fatalf("click dcim-fe under ReduceMotion: %v", err)
 	}
 	tt.Frame()
-	if tt.FramePending() {
-		t.Fatalf("ReduceMotion empty project still requesting frames")
-	}
+	requiref(t, !(tt.FramePending()), "ReduceMotion empty project still requesting frames")
 	if err := tt.Click("总览"); err != nil {
 		t.Fatalf("click overview under ReduceMotion: %v", err)
 	}
-	if tt.FramePending() {
-		t.Fatalf("ReduceMotion Overview still requesting frames")
-	}
+	requiref(t, !(tt.FramePending()), "ReduceMotion Overview still requesting frames")
 }
 
 // TestScale50kDesktopSLABudgets enforces the §6.2 50k-scale desktop SLA gates
@@ -572,12 +512,8 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 		PipelineRuns:        runs,
 		RecallStartedAt:     "2026-10-01T00:00:00Z",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(overviewPayload) >= 128*1024 {
-		t.Fatalf("50k overview v2 payload %d bytes exceeds 128 KiB budget", len(overviewPayload))
-	}
+	requireNoErr(t, err)
+	requiref(t, len(overviewPayload) < 128*1024, "50k overview v2 payload %d bytes exceeds 128 KiB budget", len(overviewPayload))
 
 	var overviewV2Calls, v1BootstrapCalls, legacyDataCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -709,9 +645,7 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "manager.token")
-	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(strings.Repeat("m", 40)), 0600))
 	cfg := Config{
 		ServiceURL:      server.URL,
 		ClientStateFile: filepath.Join(dir, "state.json"),
@@ -736,15 +670,9 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 	tt, measureFrame := newFrameBudgetTester(t, a.View, 1200, 820)
 	coldReady := time.Since(tStart)
 
-	if overviewV2Calls.Load() != 1 || v1BootstrapCalls.Load() != 0 || legacyDataCalls.Load() != 0 {
-		t.Fatalf("expected overviewV2=1 v1=0 legacy=0, got v2=%d v1=%d legacy=%d", overviewV2Calls.Load(), v1BootstrapCalls.Load(), legacyDataCalls.Load())
-	}
-	if !a.overviewState.V2Mode || a.overviewState.V2TotalKnowledge != scaleKnowledgeCount || len(a.overviewState.Snapshot.Knowledge) != 20 {
-		t.Fatalf("unexpected 50k overview v2 state: mode=%v total=%d recent=%d", a.overviewState.V2Mode, a.overviewState.V2TotalKnowledge, len(a.overviewState.Snapshot.Knowledge))
-	}
-	if !raceDetectorEnabled && coldReady > 150*time.Millisecond {
-		t.Errorf("50k cold-start Overview ready time %v exceeds 150ms budget", coldReady)
-	}
+	requiref(t, !(overviewV2Calls.Load() != 1 || v1BootstrapCalls.Load() != 0 || legacyDataCalls.Load() != 0), "expected overviewV2=1 v1=0 legacy=0, got v2=%d v1=%d legacy=%d", overviewV2Calls.Load(), v1BootstrapCalls.Load(), legacyDataCalls.Load())
+	requiref(t, !(!a.overviewState.V2Mode || a.overviewState.V2TotalKnowledge != scaleKnowledgeCount || len(a.overviewState.Snapshot.Knowledge) != 20), "unexpected 50k overview v2 state: mode=%v total=%d recent=%d", a.overviewState.V2Mode, a.overviewState.V2TotalKnowledge, len(a.overviewState.Snapshot.Knowledge))
+	checkf(t, !(!raceDetectorEnabled && coldReady > 150*time.Millisecond), "50k cold-start Overview ready time %v exceeds 150ms budget", coldReady)
 
 	// 2. Navigate to Project Knowledge and paginate deeply past 300 items (15 pages = 450 items -> capped at 300).
 	a.navigate("知识", 0)
@@ -755,9 +683,7 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 		a.appendKnowledgeBatch(s)
 		drainReading(t, updates, func() bool { return !s.Knowledge.Appending })
 	}
-	if len(s.Items) != maxActiveListItems || len(s.Knowledge.Catalog) != 0 {
-		t.Fatalf("expected 50k sliding window=%d and empty client catalog, got items=%d catalog=%d", maxActiveListItems, len(s.Items), len(s.Knowledge.Catalog))
-	}
+	requiref(t, !(len(s.Items) != maxActiveListItems || len(s.Knowledge.Catalog) != 0), "expected 50k sliding window=%d and empty client catalog, got items=%d catalog=%d", maxActiveListItems, len(s.Items), len(s.Knowledge.Catalog))
 
 	// 3. Prepare 256 KiB virtualized User Profile body.
 	var profileBuf strings.Builder
@@ -818,9 +744,7 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 		measureFrames("50k-profile-256k-"+appearance, 15, 16*time.Millisecond, 25*time.Millisecond)
 		first, last := a.userProfiles.ReaderList.Visible()
 		_, profileChunks := profileCachedMarkdownChunks(&a.userProfiles)
-		if len(profileChunks) < 20 || (last-first+1) >= len(profileChunks) {
-			t.Fatalf("[%s] 256 KiB profile was not virtualized: chunks=%d visible=%d..%d", appearance, len(profileChunks), first, last)
-		}
+		requiref(t, !(len(profileChunks) < 20 || (last-first+1) >= len(profileChunks)), "[%s] 256 KiB profile was not virtualized: chunks=%d visible=%d..%d", appearance, len(profileChunks), first, last)
 	}
 
 	// 5. Multi-project Tray Flyout caching & frame budget (8 projects, 20 frames -> 1 computation).
@@ -831,12 +755,8 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 		trayFrames = append(trayFrames, measureTrayFrame())
 	}
 	sort.Slice(trayFrames, func(i, j int) bool { return trayFrames[i] < trayFrames[j] })
-	if a.settingsController.TraySummaryComputations() != 1 {
-		t.Fatalf("expected tray summary cached across 20 frames (1 computation), got %d", a.settingsController.TraySummaryComputations())
-	}
-	if !raceDetectorEnabled && trayFrames[len(trayFrames)/2] > 12*time.Millisecond {
-		t.Errorf("50k multi-project tray median frame %v exceeds 12ms budget", trayFrames[len(trayFrames)/2])
-	}
+	requiref(t, a.settingsController.TraySummaryComputations() == 1, "expected tray summary cached across 20 frames (1 computation), got %d", a.settingsController.TraySummaryComputations())
+	checkf(t, !(!raceDetectorEnabled && trayFrames[len(trayFrames)/2] > 12*time.Millisecond), "50k multi-project tray median frame %v exceeds 12ms budget", trayFrames[len(trayFrames)/2])
 
 	// 6. Page switches + deep pagination + Light/Dark toggles heap delta <= 25 MiB.
 	runtime.GC()
@@ -879,10 +799,6 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 		delta = int64(after.HeapAlloc - before.HeapAlloc)
 	}
 	const maxHeapGrowth = 25 * 1024 * 1024
-	if delta > maxHeapGrowth {
-		t.Fatalf("50k scale page/scroll/theme switch heap grew by %.1f MiB (budget <= 25 MiB)", float64(delta)/(1024*1024))
-	}
-	if legacyDataCalls.Load() != 0 {
-		t.Fatalf("50k scale SLA run triggered %d forbidden legacy dataset scans", legacyDataCalls.Load())
-	}
+	requiref(t, delta <= maxHeapGrowth, "50k scale page/scroll/theme switch heap grew by %.1f MiB (budget <= 25 MiB)", float64(delta)/(1024*1024))
+	requiref(t, legacyDataCalls.Load() == 0, "50k scale SLA run triggered %d forbidden legacy dataset scans", legacyDataCalls.Load())
 }

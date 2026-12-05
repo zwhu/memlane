@@ -30,12 +30,8 @@ func TestProjectDirectoryCatalog(t *testing.T) {
 		next := syntheticAccessDirectory()
 		next.Revision = 2
 		a.applyAccessDirectory(next)
-		if len(a.Config.Projects) != 1 || a.Config.Projects[0].ID != "p" || a.project != 0 || a.state() != pane {
-			t.Fatal("catalog removal changed selected identity", a.Config.Projects, a.project)
-		}
-		if pane.Selected == nil || pane.Selected.Body != "kept" || pane.ListScroll.Y != 42 {
-			t.Fatal("valid reading was lost")
-		}
+		require(t, !(len(a.Config.Projects) != 1 || a.Config.Projects[0].ID != "p" || a.project != 0 || a.state() != pane), "catalog removal changed selected identity", a.Config.Projects, a.project)
+		require(t, !(pane.Selected == nil || pane.Selected.Body != "kept" || pane.ListScroll.Y != 42), "valid reading was lost")
 		if rows := a.searchCatalog(""); len(rows) != 1 || rows[0].Dataset != "dataset" {
 			t.Fatal("obsolete search scope", rows)
 		}
@@ -50,16 +46,12 @@ func TestProjectDirectoryCatalog(t *testing.T) {
 		next.Revision = 2
 		next.Projects[0].Dataset = "replacement"
 		a.applyAccessDirectory(next)
-		if a.page != "总览" || pane.Selected != nil || a.Config.Projects[0].Dataset != "replacement" {
-			t.Fatal("old association survived")
-		}
+		require(t, !(a.page != "总览" || pane.Selected != nil || a.Config.Projects[0].Dataset != "replacement"), "old association survived")
 	})
 	t.Run("registry alone supplies code and common associations", func(t *testing.T) {
 		a := New(Config{ServiceURL: "http://127.0.0.1:18999", Projects: []Project{{ID: "p", Dataset: "dataset", CodeDataset: "stale-code", CodeEnabled: true}}, Common: []Project{{ID: "stale", Dataset: "stale-common"}}}, nil)
 		a.applyAccessDirectory(syntheticAccessDirectory())
-		if len(a.Config.Common) != 0 || a.Config.Projects[0].CodeDataset != "" || a.Config.Projects[0].CodeEnabled {
-			t.Fatal("local associations overrode registry")
-		}
+		require(t, !(len(a.Config.Common) != 0 || a.Config.Projects[0].CodeDataset != "" || a.Config.Projects[0].CodeEnabled), "local associations overrode registry")
 	})
 }
 
@@ -69,38 +61,20 @@ func TestAllProjectsSidebarClickRevealsRestorableHiddenCard(t *testing.T) {
 	a.Config.Projects[0].Name = "hidden-first"
 	p := a.Config.Projects[0]
 	a.overviewState.AllProjects = false
-	if err := a.setProjectHidden(p, true); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, a.setProjectHidden(p, true))
 	tt := ui.NewTester(a.View, 1200, 820)
-	if err := tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))))
 	tt.Frame()
 	label := "全部项目：" + p.Name
 	box, found := tt.Find(label)
-	if !found || box.W <= 0 || box.H <= 0 || box.Y < 48 || box.Y+box.H > 820 {
-		t.Fatalf("all click left the hidden project's recovery card outside the viewport: found=%v box=%+v scroll=%+v", found, box, a.overviewState.Scroll)
-	}
+	requiref(t, !(!found || box.W <= 0 || box.H <= 0 || box.Y < 48 || box.Y+box.H > 820), "all click left the hidden project's recovery card outside the viewport: found=%v box=%+v scroll=%+v", found, box, a.overviewState.Scroll)
 	fixtureImage(t, tt, "all-projects-modal-1200")
-	if err := tt.RightClick(label); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.ChooseMenuItem("取消隐藏"); err != nil {
-		t.Fatal(err)
-	}
-	if a.projectIsHidden(p) {
-		t.Fatal("all-project entry did not restore the hidden project")
-	}
-	if !a.allProjectsOpen {
-		t.Fatal("restoring unexpectedly closed the project list")
-	}
-	if err := tt.Click("关闭全部项目"); err != nil {
-		t.Fatal(err)
-	}
-	if a.allProjectsOpen || a.page != "总览" || a.overviewState.Scroll.Y != 0 {
-		t.Fatal("closing all-projects changed the original page or scroll")
-	}
+	requireNoErr(t, tt.RightClick(label))
+	requireNoErr(t, tt.ChooseMenuItem("取消隐藏"))
+	require(t, !(a.projectIsHidden(p)), "all-project entry did not restore the hidden project")
+	require(t, a.allProjectsOpen, "restoring unexpectedly closed the project list")
+	requireNoErr(t, tt.Click("关闭全部项目"))
+	require(t, !(a.allProjectsOpen || a.page != "总览" || a.overviewState.Scroll.Y != 0), "closing all-projects changed the original page or scroll")
 }
 
 func TestAllProjectsOpenKeepsCurrentProjectAndReadingPosition(t *testing.T) {
@@ -112,18 +86,10 @@ func TestAllProjectsOpenKeepsCurrentProjectAndReadingPosition(t *testing.T) {
 	tt := ui.NewTester(a.View, 1200, 820)
 	page, project := a.page, a.project
 	scroll := s.ListScroll.Y
-	if err := tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))); err != nil {
-		t.Fatal(err)
-	}
-	if !a.allProjectsOpen || a.page != page || a.project != project || s.ListScroll.Y != scroll {
-		t.Fatal("opening all projects changed the current reading context")
-	}
-	if err := tt.Click("关闭全部项目"); err != nil {
-		t.Fatal(err)
-	}
-	if a.allProjectsOpen || a.page != page || a.project != project {
-		t.Fatal("closing all projects changed the current project")
-	}
+	requireNoErr(t, tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))))
+	require(t, !(!a.allProjectsOpen || a.page != page || a.project != project || s.ListScroll.Y != scroll), "opening all projects changed the current reading context")
+	requireNoErr(t, tt.Click("关闭全部项目"))
+	require(t, !(a.allProjectsOpen || a.page != page || a.project != project), "closing all projects changed the current project")
 }
 
 func TestAllProjectsDismissPreservesOverviewScroll(t *testing.T) {
@@ -135,21 +101,15 @@ func TestAllProjectsDismissPreservesOverviewScroll(t *testing.T) {
 			a.overviewState.Scroll.Y = 120
 			tt.Frame()
 			before := a.overviewState.Scroll.Y
-			if before <= 0 {
-				t.Fatal("fixture has no real overview scroll position")
-			}
-			if err := tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))); err != nil {
-				t.Fatal(err)
-			}
+			require(t, before > 0, "fixture has no real overview scroll position")
+			requireNoErr(t, tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))))
 			if method == "escape" {
 				tt.Key(0, ui.KeyEscape)
 			} else {
 				tt.Press(20, 20)
 				tt.Release(20, 20)
 			}
-			if a.allProjectsOpen || a.page != "总览" || a.overviewState.Scroll.Y != before {
-				t.Fatal("dismiss changed the original page or scroll")
-			}
+			require(t, !(a.allProjectsOpen || a.page != "总览" || a.overviewState.Scroll.Y != before), "dismiss changed the original page or scroll")
 		})
 	}
 }
@@ -159,17 +119,11 @@ func TestAllProjectsUsesCurrentIndexAfterDirectoryChanges(t *testing.T) {
 	a.Update = nil
 	p := a.Config.Projects[2]
 	tt := ui.NewTester(a.View, 1200, 820)
-	if err := tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))))
 	a.Config.Projects = a.Config.Projects[1:]
 	tt.Frame()
-	if err := tt.Click("打开项目：" + p.Name); err != nil {
-		t.Fatal(err)
-	}
-	if a.allProjectsOpen || a.project != 1 || a.Config.Projects[a.project].ID != p.ID {
-		t.Fatal("project list used an obsolete index")
-	}
+	requireNoErr(t, tt.Click("打开项目："+p.Name))
+	require(t, !(a.allProjectsOpen || a.project != 1 || a.Config.Projects[a.project].ID != p.ID), "project list used an obsolete index")
 }
 
 func TestProjectRenameUnknownConfirmationNeverWritesBindings(t *testing.T) {
@@ -182,22 +136,18 @@ func TestProjectRenameUnknownConfirmationNeverWritesBindings(t *testing.T) {
 			writes.Add(1)
 			var input map[string]any
 			json.NewDecoder(r.Body).Decode(&input)
-			if r.URL.Path != "/v1/projects/p/name" || len(input) != 2 || input["name"] != "新的名称" || input["expected_revision"] != float64(4) {
-				t.Error("rename payload includes wrong target or bindings", input)
-			}
+			check(t, !(r.URL.Path != "/v1/projects/p/name" || len(input) != 2 || input["name"] != "新的名称" || input["expected_revision"] != float64(4)), "rename payload includes wrong target or bindings", input)
 			w.WriteHeader(500)
 			return
 		}
-		if r.Method != "GET" || r.URL.Path != "/v1/projects" {
-			t.Error("unexpected request", r.Method, r.URL.Path)
-		}
+		check(t, !(r.Method != "GET" || r.URL.Path != "/v1/projects"), "unexpected request", r.Method, r.URL.Path)
 		result := directory
 		result.Projects = append([]AccessProject(nil), directory.Projects...)
 		if applied.Load() {
 			result.Projects[0].Name = "新的名称"
 			result.Revision++
 		}
-		json.NewEncoder(w).Encode(result)
+		writeJSON(w, result)
 	}))
 	defer server.Close()
 	token := filepath.Join(t.TempDir(), "control.token")
@@ -211,24 +161,16 @@ func TestProjectRenameUnknownConfirmationNeverWritesBindings(t *testing.T) {
 	a.projectCreate.Folder = "/synthetic/do-not-link"
 	a.submitProjectCreation()
 	drainReading(t, updates, func() bool { return !a.projectCreate.Saving })
-	if !a.projectCreate.Submitted || writes.Load() != 1 {
-		t.Fatal("unknown rename not locked")
-	}
+	require(t, !(!a.projectCreate.Submitted || writes.Load() != 1), "unknown rename not locked")
 	a.submitProjectCreation()
 	a.confirmProjectCreation()
 	drainReading(t, updates, func() bool { return !a.projectCreate.Saving })
-	if !a.projectCreate.Open || !a.projectCreate.Submitted || writes.Load() != 1 {
-		t.Fatal("old name falsely confirmed or rename resent")
-	}
+	require(t, !(!a.projectCreate.Open || !a.projectCreate.Submitted || writes.Load() != 1), "old name falsely confirmed or rename resent")
 	applied.Store(true)
 	a.confirmProjectCreation()
 	drainReading(t, updates, func() bool { return !a.projectCreate.Saving })
-	if a.projectCreate.Open || writes.Load() != 1 || a.Config.Projects[0].Name != "新的名称" {
-		t.Fatal("GET confirmation failed")
-	}
-	if a.access.Directory.Projects[0].Dataset != "ds" || a.access.Directory.Projects[0].Aliases[0] != "/synthetic/memlane" {
-		t.Fatal("rename changed bindings")
-	}
+	require(t, !(a.projectCreate.Open || writes.Load() != 1 || a.Config.Projects[0].Name != "新的名称"), "GET confirmation failed")
+	require(t, !(a.access.Directory.Projects[0].Dataset != "ds" || a.access.Directory.Projects[0].Aliases[0] != "/synthetic/memlane"), "rename changed bindings")
 }
 
 func TestProjectCreationSuggestionUsesOneExistingDataset(t *testing.T) {
@@ -242,22 +184,16 @@ func TestProjectCreationSuggestionUsesOneExistingDataset(t *testing.T) {
 					writes.Add(1)
 					var input map[string]any
 					json.NewDecoder(r.Body).Decode(&input)
-					if input["workspace"] != "/synthetic/new-project" || input["expected_revision"] != float64(4) {
-						t.Error("wrong creation fields", input)
-					}
-					if kind == "dataset" && (r.URL.Path != "/v1/projects" || input["dataset_id"] != "existing" || len(input) != 4) {
-						t.Error("dataset suggestion duplicated", input)
-					}
-					if kind == "project" && (r.URL.Path != "/v1/projects/existing/aliases" || len(input) != 2) {
-						t.Error("project suggestion duplicated", input)
-					}
+					check(t, !(input["workspace"] != "/synthetic/new-project" || input["expected_revision"] != float64(4)), "wrong creation fields", input)
+					check(t, !(kind == "dataset" && (r.URL.Path != "/v1/projects" || input["dataset_id"] != "existing" || len(input) != 4)), "dataset suggestion duplicated", input)
+					check(t, !(kind == "project" && (r.URL.Path != "/v1/projects/existing/aliases" || len(input) != 2)), "project suggestion duplicated", input)
 					project := AccessProject{ID: "existing", Name: "已有项目", Dataset: "existing", Aliases: []string{"/synthetic/new-project"}}
 					directory.Projects = append(directory.Projects, project)
 					directory.Revision++
-					json.NewEncoder(w).Encode(project)
+					writeJSON(w, project)
 					return
 				}
-				json.NewEncoder(w).Encode(directory)
+				writeJSON(w, directory)
 			}))
 			defer server.Close()
 			token := filepath.Join(t.TempDir(), "control.token")
@@ -268,9 +204,7 @@ func TestProjectCreationSuggestionUsesOneExistingDataset(t *testing.T) {
 			a.projectCreate = projectCreateState{Open: true, Loaded: true, Name: "已有项目", Folder: "/synthetic/new-project", Selected: &projectSuggestion{ID: "existing", Name: "已有项目", Kind: kind}}
 			a.submitProjectCreation()
 			drainReading(t, updates, func() bool { return !a.projectCreate.Saving })
-			if a.projectCreate.Open || writes.Load() != 1 {
-				t.Fatal("creation not confirmed", a.projectCreate.Message)
-			}
+			require(t, !(a.projectCreate.Open || writes.Load() != 1), "creation not confirmed", a.projectCreate.Message)
 		})
 	}
 }
@@ -285,26 +219,22 @@ func TestExistingRecordsCanBeLinkedWithoutFolderAndCancelledWithoutWrites(t *tes
 			writes.Add(1)
 			var input map[string]any
 			json.NewDecoder(r.Body).Decode(&input)
-			if r.URL.Path != "/v1/projects" || len(input) != 3 || input["dataset_id"] != "existing" || input["name"] != "历史项目" || input["expected_revision"] != float64(4) {
-				t.Error("association submitted a folder or wrong identity", input)
-			}
+			check(t, !(r.URL.Path != "/v1/projects" || len(input) != 3 || input["dataset_id"] != "existing" || input["name"] != "历史项目" || input["expected_revision"] != float64(4)), "association submitted a folder or wrong identity", input)
 			directory.Projects = append(directory.Projects, linked)
 			directory.Revision++
-			json.NewEncoder(w).Encode(linked)
+			writeJSON(w, linked)
 			return
 		}
 		if r.Method == "GET" && r.URL.Path == "/v1/linkable-datasets" {
-			json.NewEncoder(w).Encode([]LinkableDataset{{ID: "existing", Name: "历史项目"}})
+			writeJSON(w, []LinkableDataset{{ID: "existing", Name: "历史项目"}})
 			return
 		}
 		if r.Method == "GET" && r.URL.Path == "/v1/discovered-workspaces" {
-			json.NewEncoder(w).Encode([]DiscoveredWorkspace{})
+			writeJSON(w, []DiscoveredWorkspace{})
 			return
 		}
-		if r.Method != "GET" || r.URL.Path != "/v1/projects" {
-			t.Error("unexpected request", r.Method, r.URL.Path)
-		}
-		json.NewEncoder(w).Encode(directory)
+		check(t, !(r.Method != "GET" || r.URL.Path != "/v1/projects"), "unexpected request", r.Method, r.URL.Path)
+		writeJSON(w, directory)
 	}))
 	defer server.Close()
 	token := filepath.Join(t.TempDir(), "control.token")
@@ -319,24 +249,16 @@ func TestExistingRecordsCanBeLinkedWithoutFolderAndCancelledWithoutWrites(t *tes
 	clickProjectUI(t, tt, "新建项目")
 	clickProjectUI(t, tt, "添加文件夹")
 	clickProjectUI(t, tt, "建议关联：历史项目")
-	if tt.HasText("源文件夹") || tt.HasText("添加文件夹") || a.projectCreate.Folder != "" {
-		t.Fatal("existing records still require or retain a folder")
-	}
+	require(t, !(tt.HasText("源文件夹") || tt.HasText("添加文件夹") || a.projectCreate.Folder != ""), "existing records still require or retain a folder")
 	clickProjectUI(t, tt, "取消选择")
-	if a.projectCreate.Selected != nil || !tt.HasText("源文件夹") {
-		t.Fatal("cancel selection did not restore new-project form")
-	}
+	require(t, !(a.projectCreate.Selected != nil || !tt.HasText("源文件夹")), "cancel selection did not restore new-project form")
 	clickProjectUI(t, tt, "建议关联：历史项目")
 	clickProjectUI(t, tt, "取消")
-	if a.projectCreate.Open || writes.Load() != 0 {
-		t.Fatal("cancel wrote association")
-	}
+	require(t, !(a.projectCreate.Open || writes.Load() != 0), "cancel wrote association")
 	clickProjectUI(t, tt, "新建项目")
 	clickProjectUI(t, tt, "关联项目")
 	drainReading(t, updates, func() bool { return !a.projectCreate.Saving })
-	if a.projectCreate.Open || writes.Load() != 1 || a.Config.Projects[a.project].ID != "linked" {
-		t.Fatal("folderless association did not complete", a.projectCreate.Message)
-	}
+	require(t, !(a.projectCreate.Open || writes.Load() != 1 || a.Config.Projects[a.project].ID != "linked"), "folderless association did not complete", a.projectCreate.Message)
 }
 
 func TestFolderlessAssociationUnknownReceiptCanBeConfirmedWithoutResubmit(t *testing.T) {
@@ -351,7 +273,7 @@ func TestFolderlessAssociationUnknownReceiptCanBeConfirmedWithoutResubmit(t *tes
 			w.WriteHeader(500)
 			return
 		}
-		json.NewEncoder(w).Encode(directory)
+		writeJSON(w, directory)
 	}))
 	defer server.Close()
 	token := filepath.Join(t.TempDir(), "control.token")
@@ -362,14 +284,10 @@ func TestFolderlessAssociationUnknownReceiptCanBeConfirmedWithoutResubmit(t *tes
 	a.projectCreate = projectCreateState{Open: true, Loaded: true, Name: "历史项目", Selected: &projectSuggestion{ID: "existing", Name: "历史项目", Kind: "dataset"}}
 	a.submitProjectCreation()
 	drainReading(t, updates, func() bool { return !a.projectCreate.Saving })
-	if !a.projectCreate.Submitted {
-		t.Fatal("unknown receipt was cleared")
-	}
+	require(t, a.projectCreate.Submitted, "unknown receipt was cleared")
 	a.confirmProjectCreation()
 	drainReading(t, updates, func() bool { return !a.projectCreate.Saving })
-	if a.projectCreate.Open || writes.Load() != 1 {
-		t.Fatal("confirmation missed folderless project or repeated write")
-	}
+	require(t, !(a.projectCreate.Open || writes.Load() != 1), "confirmation missed folderless project or repeated write")
 }
 
 func TestProjectCreateConflictUnlocksFormByHTTPStatus(t *testing.T) {
@@ -381,11 +299,11 @@ func TestProjectCreateConflictUnlocksFormByHTTPStatus(t *testing.T) {
 				if r.Method == http.MethodPost {
 					writes.Add(1)
 					w.WriteHeader(http.StatusConflict)
-					json.NewEncoder(w).Encode(map[string]string{"error": code, "phase": "pre_mutation"})
+					writeJSON(w, map[string]string{"error": code, "phase": "pre_mutation"})
 					return
 				}
 				reads.Add(1)
-				json.NewEncoder(w).Encode(AccessDirectory{})
+				writeJSON(w, AccessDirectory{})
 			})
 			a.Client.HTTP = &http.Client{Transport: transport}
 			a.Config.ProjectControl = &ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: p1TestTokenFile(t)}
@@ -395,10 +313,7 @@ func TestProjectCreateConflictUnlocksFormByHTTPStatus(t *testing.T) {
 			a.submitProjectCreation()
 			drainReading(t, updates, func() bool { return !a.projectCreate.Saving && !a.access.Loading })
 			state := a.projectCreate
-			if !state.Open || state.Submitted || writes.Load() != 1 || reads.Load() != 1 ||
-				!strings.Contains(state.Message, code) || strings.Contains(state.Message, "设置已变化") {
-				t.Fatalf("did not recover a known conflict: %+v", state)
-			}
+			requiref(t, !(!state.Open || state.Submitted || writes.Load() != 1 || reads.Load() != 1 || !strings.Contains(state.Message, code) || strings.Contains(state.Message, "设置已变化")), "did not recover a known conflict: %+v", state)
 		})
 	}
 }
@@ -410,46 +325,30 @@ func TestProjectMenuOwnsCreationAndCommonOwnsStorage(t *testing.T) {
 	a.ChooseProjectFolder = func() (string, error) { return "/synthetic/new-project", nil }
 	tt := ui.NewTester(a.View, 1200, 820)
 	clickProjectUI(t, tt, "新建项目")
-	if !a.projectCreate.Open || !tt.HasText("创建项目") || tt.HasText("关联已有官方数据组") {
-		t.Fatal("single creation dialog not opened")
-	}
+	require(t, !(!a.projectCreate.Open || !tt.HasText("创建项目") || tt.HasText("关联已有官方数据组")), "single creation dialog not opened")
 	fixtureImage(t, tt, "project-create-empty")
 	clickProjectUI(t, tt, "添加文件夹")
-	if a.projectCreate.Folder != "/synthetic/new-project" {
-		t.Fatal("directory picker result lost")
-	}
+	require(t, a.projectCreate.Folder == "/synthetic/new-project", "directory picker result lost")
 	clickProjectUI(t, tt, "建议关联：历史项目")
-	if a.projectCreate.Selected == nil || a.projectCreate.Selected.ID != "old" {
-		t.Fatal("suggestion did not reuse existing record")
-	}
+	require(t, !(a.projectCreate.Selected == nil || a.projectCreate.Selected.ID != "old"), "suggestion did not reuse existing record")
 	fixtureImage(t, tt, "project-create-suggestion")
 	tt.Key(0, ui.KeyEscape)
 	clickProjectUI(t, tt, "管理")
-	if !tt.HasText("编辑名称") || !tt.HasText("/synthetic/memlane") {
-		t.Fatal("project context missing directory and actions")
-	}
+	require(t, !(!tt.HasText("编辑名称") || !tt.HasText("/synthetic/memlane")), "project context missing directory and actions")
 	fixtureImage(t, tt, "project-context-menu")
 	clickProjectUI(t, tt, "编辑名称")
-	if a.projectCreate.TargetProject != "p" || a.projectCreate.Selected == nil || a.projectCreate.Selected.ID != "p" {
-		t.Fatal("editing did not pin current project")
-	}
-	if tt.HasText("源文件夹") || tt.HasText("添加文件夹") || !tt.HasText("保存名称") {
-		t.Fatal("linked project exposes binding editor")
-	}
+	require(t, !(a.projectCreate.TargetProject != "p" || a.projectCreate.Selected == nil || a.projectCreate.Selected.ID != "p"), "editing did not pin current project")
+	require(t, !(tt.HasText("源文件夹") || tt.HasText("添加文件夹") || !tt.HasText("保存名称")), "linked project exposes binding editor")
 	fixtureImage(t, tt, "project-edit-name-only")
 	tt.Key(0, ui.KeyEscape)
 	clickProjectUI(t, tt, "设置")
 	for _, label := range []string{"项目关联", "检查未保存的会话", "准备／核对通用记忆", "通用记忆存储"} {
-		if tt.HasText(label) {
-			t.Fatal("scoped action remains global", label)
-		}
+		require(t, !(tt.HasText(label)), "scoped action remains global", label)
 	}
 	common := commonUIFixture()
 	ct := ui.NewTester(common.View, 1200, 820)
 	clickProjectUI(t, ct, "通用记忆菜单")
-	if !ct.HasText("通用记忆数据组") || !ct.HasText("准备／核对通用记忆") {
-		t.Fatal("common storage controls missing")
-	}
+	require(t, !(!ct.HasText("通用记忆数据组") || !ct.HasText("准备／核对通用记忆")), "common storage controls missing")
 	fixtureImage(t, ct, "common-storage-menu")
 }
 
@@ -461,20 +360,14 @@ func TestProjectMenuReturnsToGlobalSettingsAndPreservesCreationDraft(t *testing.
 	tt := ui.NewTester(a.View, 1200, 820)
 	a.openProjectSettings(0)
 	tt.Frame()
-	if a.page != "知识" || a.kind != "管理" || a.access.OpenProject != "p" {
-		t.Fatal("openProjectSettings did not open inline management tab")
-	}
+	require(t, !(a.page != "知识" || a.kind != "管理" || a.access.OpenProject != "p"), "openProjectSettings did not open inline management tab")
 	clickProjectUI(t, tt, "设置")
-	if a.page != "设置" || a.settingsOrigin != nil || a.access.OpenProject != "" {
-		t.Fatal("project settings return loop")
-	}
+	require(t, !(a.page != "设置" || a.settingsOrigin != nil || a.access.OpenProject != ""), "project settings return loop")
 	a.openProjectCreation("")
 	a.projectCreate.Folder = "/synthetic/new-workspace"
 	a.projectCreate.Open = false
 	a.openProjectCreation("")
-	if a.projectCreate.Folder != "/synthetic/new-workspace" {
-		t.Fatal("closing dialog discarded draft")
-	}
+	require(t, a.projectCreate.Folder == "/synthetic/new-workspace", "closing dialog discarded draft")
 }
 
 func TestProjectSettingsBackLabelMatchesCommonKnowledgeOrigin(t *testing.T) {
@@ -485,13 +378,9 @@ func TestProjectSettingsBackLabelMatchesCommonKnowledgeOrigin(t *testing.T) {
 	tt := ui.NewTester(a.View, 1200, 820)
 	a.openProjectSettings(0)
 	tt.Frame()
-	if tt.HasText("返回项目") {
-		t.Fatal("back label names a different destination")
-	}
+	require(t, !(tt.HasText("返回项目")), "back label names a different destination")
 	clickProjectUI(t, tt, "返回通用记忆")
-	if a.page != "通用知识" {
-		t.Fatal("back did not restore the common knowledge page")
-	}
+	require(t, a.page == "通用知识", "back did not restore the common knowledge page")
 }
 
 func TestProjectVisibilityPersistsWithoutChangingProjectsOrNotices(t *testing.T) {
@@ -499,38 +388,22 @@ func TestProjectVisibilityPersistsWithoutChangingProjectsOrNotices(t *testing.T)
 	p := a.Config.Projects[0]
 	before := append([]Project(nil), a.Config.Projects...)
 	failed, job := q.InboxFailed, q.Backlog
-	if err := a.setProjectHidden(p, true); err != nil {
-		t.Fatal(err)
-	}
-	if !a.projectIsHidden(p) || !reflect.DeepEqual(before, a.Config.Projects) || failed != q.InboxFailed || job != q.Backlog {
-		t.Fatal("hiding changed project, notification or task data")
-	}
+	requireNoErr(t, a.setProjectHidden(p, true))
+	require(t, !(!a.projectIsHidden(p) || !reflect.DeepEqual(before, a.Config.Projects) || failed != q.InboxFailed || job != q.Backlog), "hiding changed project, notification or task data")
 	other := p
 	other.ID = "another-project"
-	if a.projectIsHidden(other) {
-		t.Fatal("another project inherited hiding")
-	}
+	require(t, !(a.projectIsHidden(other)), "another project inherited hiding")
 	other = p
 	other.Dataset = "another-dataset"
-	if a.projectIsHidden(other) {
-		t.Fatal("another dataset inherited hiding")
-	}
+	require(t, !(a.projectIsHidden(other)), "another dataset inherited hiding")
 	reopened := New(a.Config, nil)
 	reopened.Client.PolicyRevision = "new-policy"
-	if !reopened.projectIsHidden(p) {
-		t.Fatal("reopening lost hiding preference")
-	}
-	if err := reopened.setProjectHidden(p, false); err != nil {
-		t.Fatal(err)
-	}
-	if New(a.Config, nil).projectIsHidden(p) {
-		t.Fatal("restoring did not persist")
-	}
+	require(t, reopened.projectIsHidden(p), "reopening lost hiding preference")
+	requireNoErr(t, reopened.setProjectHidden(p, false))
+	require(t, !(New(a.Config, nil).projectIsHidden(p)), "restoring did not persist")
 	path, _ := a.projectVisibilityPath()
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0600 {
-		t.Fatal("visibility state is not private", err)
-	}
+	require(t, !(err != nil || info.Mode().Perm() != 0600), "visibility state is not private", err)
 }
 
 func projectVisibilityFixture(t *testing.T) (*App, *ProjectQueueState, AccessProject) {
@@ -559,54 +432,28 @@ func TestProjectVisibilityMenuHideRestoreAndFilteredNavigation(t *testing.T) {
 	a.Config.Projects[1].Name = "visible-target"
 	p, second := a.Config.Projects[0], a.Config.Projects[1]
 	tt := projectVisibilityTester(a)
-	if err := tt.RightClick(p.Name); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, tt.RightClick(p.Name))
 	tt.CloseMenu()
-	if a.projectIsHidden(p) {
-		t.Fatal("closing menu hid project")
-	}
+	require(t, !(a.projectIsHidden(p)), "closing menu hid project")
 	page, project := a.page, a.project
-	if err := tt.RightClick(p.Name); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.ChooseMenuItem("隐藏项目"); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, tt.RightClick(p.Name))
+	requireNoErr(t, tt.ChooseMenuItem("隐藏项目"))
 	if _, listed := tt.Find(p.Name); !a.projectIsHidden(p) || listed || a.page != page || a.project != project {
 		t.Fatal("project did not hide or reading location changed")
 	}
-	if err := tt.Click(second.Name); err != nil {
-		t.Fatal(err)
-	}
-	if a.project != 1 || a.page != "知识" {
-		t.Fatal("filtered sidebar navigated to the wrong project")
-	}
+	requireNoErr(t, tt.Click(second.Name))
+	require(t, !(a.project != 1 || a.page != "知识"), "filtered sidebar navigated to the wrong project")
 	all := fmt.Sprintf("全部 %d", len(a.Config.Projects))
-	if err := tt.Click(all); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.RightClick("全部项目：" + p.Name); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.ChooseMenuItem("取消隐藏"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("关闭全部项目"); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, tt.Click(all))
+	requireNoErr(t, tt.RightClick("全部项目："+p.Name))
+	requireNoErr(t, tt.ChooseMenuItem("取消隐藏"))
+	requireNoErr(t, tt.Click("关闭全部项目"))
 	if _, listed := tt.Find(p.Name); a.projectIsHidden(p) || !listed || a.project != 1 {
 		t.Fatal("project did not return to sidebar or reading location changed")
 	}
-	if err := tt.Click(all); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("打开项目：" + p.Name); err != nil {
-		t.Fatal(err)
-	}
-	if a.project != 0 || a.allProjectsOpen {
-		t.Fatal("opening the restored project did not navigate and close the dialog")
-	}
+	requireNoErr(t, tt.Click(all))
+	requireNoErr(t, tt.Click("打开项目："+p.Name))
+	require(t, !(a.project != 0 || a.allProjectsOpen), "opening the restored project did not navigate and close the dialog")
 }
 
 func TestProjectVisibilityRestoresWhenEveryProjectIsHidden(t *testing.T) {
@@ -614,28 +461,18 @@ func TestProjectVisibilityRestoresWhenEveryProjectIsHidden(t *testing.T) {
 	a.Update = nil
 	a.Config.Projects = a.Config.Projects[:1]
 	p := a.Config.Projects[0]
-	if err := a.setProjectHidden(p, true); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, a.setProjectHidden(p, true))
 	tt := projectVisibilityTester(a)
 	if _, listed := tt.Find(p.Name); listed {
 		t.Fatal("hidden project is visible in the sidebar")
 	}
-	if err := tt.Click("全部 1"); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, tt.Click("全部 1"))
 	if _, found := tt.Find("全部项目：" + p.Name); !found {
 		t.Fatal("all-hidden projects cannot be recovered")
 	}
-	if err := tt.Click("取消隐藏项目：" + p.Name); err != nil {
-		t.Fatal(err)
-	}
-	if a.projectIsHidden(p) || !a.allProjectsOpen || a.page != "总览" {
-		t.Fatal("restoring the only project changed the overview or closed the dialog")
-	}
-	if err := tt.Click("关闭全部项目"); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, tt.Click("取消隐藏项目："+p.Name))
+	require(t, !(a.projectIsHidden(p) || !a.allProjectsOpen || a.page != "总览"), "restoring the only project changed the overview or closed the dialog")
+	requireNoErr(t, tt.Click("关闭全部项目"))
 	if _, listed := tt.Find(p.Name); !listed {
 		t.Fatal("restored project did not appear in the sidebar")
 	}
@@ -644,13 +481,9 @@ func TestProjectVisibilityRestoresWhenEveryProjectIsHidden(t *testing.T) {
 func TestProjectVisibilityCorruptStateIsNotOverwritten(t *testing.T) {
 	a := overviewFixture(t)
 	path, _ := a.projectVisibilityPath()
-	if err := os.WriteFile(path, []byte("corrupt"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(path, []byte("corrupt"), 0600))
 	p := a.Config.Projects[0]
-	if a.projectIsHidden(p) {
-		t.Fatal("unreadable preference hid a project")
-	}
+	require(t, !(a.projectIsHidden(p)), "unreadable preference hid a project")
 	if err := a.setProjectHidden(p, true); err == nil {
 		t.Fatal("corrupt state reported success")
 	}
@@ -663,12 +496,8 @@ func TestWritePrivateJSONFileRejectsSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "original.json")
 	path := filepath.Join(dir, "preference.json")
-	if err := os.WriteFile(target, []byte(`{"original":true}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, path); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(target, []byte(`{"original":true}`), 0600))
+	requireNoErr(t, os.Symlink(target, path))
 	if err := writePrivateJSONFile(path, []byte(`{"original":false}`)); err == nil {
 		t.Fatal("successfully replaced a symlink")
 	}
@@ -684,7 +513,7 @@ func TestProjectCatalogNonDisruptiveRefresh(t *testing.T) {
 	added := api.CatalogItem{DocID: "added", DatasetID: "ds-1", ProjectID: "p1", Title: "补录的记忆", EffectiveDate: "2026-12-03", Kind: "knowledge"}
 	for _, tc := range []struct {
 		name string
-		add bool
+		add  bool
 	}{
 		{"only project activity changed", false},
 		{"new memory on a later page", true},
@@ -697,9 +526,9 @@ func TestProjectCatalogNonDisruptiveRefresh(t *testing.T) {
 				v := revision.Load()
 				switch r.URL.Path {
 				case "/v1/capabilities":
-					_ = json.NewEncoder(w).Encode(ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract, Features: []string{"async_capture"}})
+					_ = writeJSON(w, ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract, Features: []string{"async_capture"}})
 				case "/api/projects/p1":
-					_ = json.NewEncoder(w).Encode(api.ProjectView{ID: "p1", DatasetID: "ds-1", CatalogVersion: fmt.Sprint(v)})
+					_ = writeJSON(w, api.ProjectView{ID: "p1", DatasetID: "ds-1", CatalogVersion: fmt.Sprint(v)})
 				case "/api/knowledge":
 					row, latest, changed, count := old, old.DocID, "2026-12-04T01:00:00Z", 35
 					if v > 1 && tc.add {
@@ -715,7 +544,7 @@ func TestProjectCatalogNonDisruptiveRefresh(t *testing.T) {
 					})
 				case "/api/knowledge/ds-1/old/body", "/api/knowledge/ds-1/added/body":
 					id := strings.Split(r.URL.Path, "/")[4]
-					_ = json.NewEncoder(w).Encode(api.DocumentBody{DatasetID: "ds-1", DocumentID: id, Content: "正文 " + id})
+					_ = writeJSON(w, api.DocumentBody{DatasetID: "ds-1", DocumentID: id, Content: "正文 " + id})
 				default:
 					http.NotFound(w, r)
 				}
@@ -732,24 +561,16 @@ func TestProjectCatalogNonDisruptiveRefresh(t *testing.T) {
 			a.loadProjectQueue(q, p)
 			drainReading(t, updates, func() bool { return !q.Loading && !s.Loading && s.Knowledge.CheckedVersion == "2" })
 			if !tc.add {
-				if s.Knowledge.PendingChange.DocID != "" {
-					t.Fatal("identical memories triggered the new-memory banner")
-				}
+				require(t, s.Knowledge.PendingChange.DocID == "", "identical memories triggered the new-memory banner")
 				return
 			}
 			drainReading(t, updates, func() bool { return s.Knowledge.PendingChange.DocID != "" })
-			if s.Selected.ID != old.DocID || s.ListScroll.Y != 320 {
-				t.Fatal("notification interrupted the current reader")
-			}
+			require(t, !(s.Selected.ID != old.DocID || s.ListScroll.Y != 320), "notification interrupted the current reader")
 			tt := ui.NewTester(a.View, 1200, 820)
 			tt.Frame()
-			if err := tt.Click("查看记忆"); err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, tt.Click("查看记忆"))
 			drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-			if len(s.Items) == 0 || s.Items[0].ID != added.DocID || s.Selected == nil || s.Selected.Body != "正文 added" {
-				t.Fatalf("clicked banner but list and reader did not open the newly published memory: first=%v selected=%v", s.Items, s.Selected)
-			}
+			requiref(t, !(len(s.Items) == 0 || s.Items[0].ID != added.DocID || s.Selected == nil || s.Selected.Body != "正文 added"), "clicked banner but list and reader did not open the newly published memory: first=%v selected=%v", s.Items, s.Selected)
 		})
 	}
 }

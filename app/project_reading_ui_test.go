@@ -36,9 +36,7 @@ func clickProjectUI(t *testing.T, tt *ui.Tester, label string) {
 		tt.Move(r.X+r.W/2, r.Y+r.H/2)
 		tt.Frame()
 	}
-	if err := tt.Click(label); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, tt.Click(label))
 }
 
 func TestProjectReadingModalFocusCopyAndIndependentGeometry(t *testing.T) {
@@ -48,52 +46,32 @@ func TestProjectReadingModalFocusCopyAndIndependentGeometry(t *testing.T) {
 			a.state().Knowledge.Detail = true
 			tt := ui.NewTester(a.View, wh[0], wh[1])
 			fixtureImage(t, tt, fmt.Sprintf("project-%dx%d-reading", wh[0], wh[1]))
-			if tt.HasText("搜索当前内容") || tt.HasText("技术详情") {
-				t.Fatal("old search/technical layout remains")
-			}
+			require(t, !(tt.HasText("搜索当前内容") || tt.HasText("技术详情")), "old search/technical layout remains")
 			before, ok := tt.Find("Development runtime configuration")
-			if !ok {
-				t.Fatal("reader title missing")
-			}
+			require(t, ok, "reader title missing")
 			clickProjectUI(t, tt, "内容信息")
-			if !tt.HasText("复制文档 ID") || tt.HasText("复制诊断信息") {
-				t.Fatal("information panel did not open")
-			}
+			require(t, !(!tt.HasText("复制文档 ID") || tt.HasText("复制诊断信息")), "information panel did not open")
 			clickProjectUI(t, tt, "复制文档 ID")
-			if tt.Clipboard() != "k" {
-				t.Fatal("field copy changed value")
-			}
+			require(t, tt.Clipboard() == "k", "field copy changed value")
 			fixtureImage(t, tt, fmt.Sprintf("project-%dx%d-information", wh[0], wh[1]))
 			tt.Key(0, ui.KeyEscape)
 			after, _ := tt.Find("Development runtime configuration")
-			if before != after {
-				t.Fatal("information panel moved reading geometry")
-			}
+			require(t, before == after, "information panel moved reading geometry")
 			clickProjectUI(t, tt, "搜索记忆与原始记录")
-			if a.page != "知识" || !tt.Focused("搜索关键词") {
-				t.Fatal("opening search navigated or did not focus input")
-			}
+			require(t, !(a.page != "知识" || !tt.Focused("搜索关键词")), "opening search navigated or did not focus input")
 			tt.Key(0, ui.KeyTab)
-			if tt.Focused("总览") {
-				t.Fatal("dialog let focus escape")
-			}
+			require(t, !(tt.Focused("总览")), "dialog let focus escape")
 			tt.Key(0, ui.KeyEscape)
 			if !a.searchUI.Open { // Escape may first dismiss a Select popup; either way do not close the reader.
-				if !tt.Focused("搜索记忆与原始记录") {
-					t.Fatal("search did not return focus")
-				}
+				require(t, tt.Focused("搜索记忆与原始记录"), "search did not return focus")
 			} else {
 				tt.Key(0, ui.KeyEscape)
 			}
-			if a.searchUI.Open || a.page != "知识" {
-				t.Fatal("escape did not restore reader")
-			}
+			require(t, !(a.searchUI.Open || a.page != "知识"), "escape did not restore reader")
 			clickProjectUI(t, tt, "搜索记忆与原始记录")
 			fixtureImage(t, tt, fmt.Sprintf("project-%dx%d-search-empty", wh[0], wh[1]))
 			tt.ClickAt(225, 80)
-			if a.searchUI.Open {
-				t.Fatal("outside click did not close search")
-			}
+			require(t, !(a.searchUI.Open), "outside click did not close search")
 		})
 	}
 }
@@ -106,9 +84,9 @@ func TestUnifiedSearchRequestsAndNestedReturn(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/search/metadata":
-			json.NewEncoder(w).Encode(v2SearchMetadataResponse{})
+			writeJSON(w, v2SearchMetadataResponse{})
 		case "/api/search":
 			requests.Add(1)
 			var in struct {
@@ -136,9 +114,9 @@ func TestUnifiedSearchRequestsAndNestedReturn(t *testing.T) {
 			})
 		case "/v1/datasets/ds/documents/new/body":
 			body := "A real official snippet"
-			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: "new", DatasetID: "ds", Body: &body})
+			writeJSON(w, v2DocumentBodyResponse{ID: "new", DatasetID: "ds", Body: &body})
 		default:
-			json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			writeJSON(w, map[string]any{"items": []any{}})
 		}
 	}))
 	defer server.Close()
@@ -155,18 +133,12 @@ func TestUnifiedSearchRequestsAndNestedReturn(t *testing.T) {
 	origin.Loaded = true
 	origin.ListScroll.Y = 42
 	a.OpenSearch()
-	if a.searchUI.Scope != a.Config.Projects[0].ID {
-		t.Fatalf("expected project scope by default from project page, got %q", a.searchUI.Scope)
-	}
+	requiref(t, a.searchUI.Scope == a.Config.Projects[0].ID, "expected project scope by default from project page, got %q", a.searchUI.Scope)
 	// Toggle off "仅当前项目" to verify the global search catalog.
 	a.searchUI.Scope = ""
-	if requests.Load() != 0 {
-		t.Fatal("opening search issued request")
-	}
+	require(t, requests.Load() == 0, "opening search issued request")
 	a.submitUnifiedSearch()
-	if requests.Load() != 0 {
-		t.Fatal("empty word issued request")
-	}
+	require(t, requests.Load() == 0, "empty word issued request")
 	a.searchUI.Query = "old"
 	a.submitUnifiedSearch()
 	select {
@@ -179,50 +151,36 @@ func TestUnifiedSearchRequestsAndNestedReturn(t *testing.T) {
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
 	release.Do(func() { close(oldRelease) })
 	// The old completion is cancelled before it can overwrite this generation.
-	if len(a.searchUI.Rows) != 1 || a.searchUI.Rows[0].ID != "new" {
-		t.Fatal("latest request missing")
-	}
+	require(t, !(len(a.searchUI.Rows) != 1 || a.searchUI.Rows[0].ID != "new"), "latest request missing")
 	a.openSearchResult(a.searchUI.Rows[0])
 	drainReading(t, updates, func() bool {
 		s := a.state()
 		return s.Selected != nil && s.Selected.Document != nil && !s.Reading && !s.Loading
 	})
-	if a.page != "知识" || a.searchOrigin == nil {
-		t.Fatal("result origin missing")
-	}
+	require(t, !(a.page != "知识" || a.searchOrigin == nil), "result origin missing")
 	a.state().History = []Item{*a.state().Selected}
 	a.state().Selected = &Item{ID: "source", Dataset: "ds", Kind: "文档", BodyLoaded: true}
 	a.returnFromSource(a.state())
 	drainReading(t, updates, func() bool { return !a.state().Reading })
-	if len(a.state().History) != 0 {
-		t.Fatal("source return did not unwind")
-	}
+	require(t, len(a.state().History) == 0, "source return did not unwind")
 	a.returnToSearch()
-	if a.page != "知识" || a.kind != "文档" || a.state() != origin || origin.ListScroll.Y != 42 || !a.searchUI.Open || a.searchUI.Query != "new" {
-		t.Fatal("search return lost original route, list or query")
-	}
+	require(t, !(a.page != "知识" || a.kind != "文档" || a.state() != origin || origin.ListScroll.Y != 42 || !a.searchUI.Open || a.searchUI.Query != "new"), "search return lost original route, list or query")
 	a.searchUI.Query = "failure"
 	a.submitUnifiedSearch()
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
-	if a.searchUI.Error == "" || len(a.searchUI.Rows) != 0 {
-		t.Fatal("failed new query exposed previous query results")
-	}
+	require(t, !(a.searchUI.Error == "" || len(a.searchUI.Rows) != 0), "failed new query exposed previous query results")
 	a.InvalidateReading("ds")
-	if len(a.searchUI.Rows) != 0 || a.searchUI.Open {
-		t.Fatal("withdrawal retained searchable content")
-	}
+	require(t, !(len(a.searchUI.Rows) != 0 || a.searchUI.Open), "withdrawal retained searchable content")
 }
 
 func TestRawRecordsCursorAppendsMergedPageWithoutDuplicates(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/projects/p/raw-records":
 			q := r.URL.Query()
-			if q.Get("kind") != "all" || q.Get("limit") != "30" {
-				t.Error("unexpected raw records request", q)
-			}
+			check(t, !(q.Get("kind") != "all" || q.Get("limit") != "30"), "unexpected raw records request", q)
 			resp := v2RawRecordsResponse{DatasetID: "ds", CacheReady: true}
 			session := v2RawRecordItem{ItemKind: "session", Session: &v2RawSessionEntry{Session: Session{ID: "s", Dataset: "ds"}, Label: "Session"}}
 			start, end := 0, 29
@@ -239,7 +197,7 @@ func TestRawRecordsCursorAppendsMergedPageWithoutDuplicates(t *testing.T) {
 			for n := start; n < end; n++ {
 				resp.Items = append(resp.Items, v2RawRecordItem{ItemKind: "document", Document: &Document{ID: fmt.Sprint(n), Dataset: "ds", Name: "raw.md"}})
 			}
-			json.NewEncoder(w).Encode(resp)
+			writeJSON(w, resp)
 		default:
 			http.NotFound(w, r)
 		}
@@ -253,19 +211,13 @@ func TestRawRecordsCursorAppendsMergedPageWithoutDuplicates(t *testing.T) {
 	a.Update = func(fn func()) { updates <- fn }
 	a.load(s)
 	drainReading(t, updates, func() bool { return !s.Loading })
-	if s.Error != "" || !s.More || len(s.Items) != 30 || s.Items[0].ID != "s" {
-		t.Fatalf("first merged page: %v %v %s", len(s.Items), s.More, s.Error)
-	}
+	requiref(t, !(s.Error != "" || !s.More || len(s.Items) != 30 || s.Items[0].ID != "s"), "first merged page: %v %v %s", len(s.Items), s.More, s.Error)
 	a.appendRawRecords(s)
 	drainReading(t, updates, func() bool { return !s.RawAppending })
-	if s.Error != "" || s.More || len(s.Items) != 36 {
-		t.Fatalf("second merged page: %d %v %s", len(s.Items), s.More, s.Error)
-	}
+	requiref(t, !(s.Error != "" || s.More || len(s.Items) != 36), "second merged page: %d %v %s", len(s.Items), s.More, s.Error)
 	seen := map[string]bool{}
 	for _, i := range s.Items {
-		if seen[i.Key()] || i.Dataset != "ds" {
-			t.Fatal("duplicated or foreign merged item", i)
-		}
+		require(t, !(seen[i.Key()] || i.Dataset != "ds"), "duplicated or foreign merged item", i)
 		seen[i.Key()] = true
 	}
 }
@@ -287,13 +239,9 @@ func TestProjectLongTitleSearchKeyboardAndStateFixtures(t *testing.T) {
 			tt := ui.NewTester(a.View, wh[0], wh[1])
 			fixtureImage(t, tt, fmt.Sprintf("project-%dx%d-long-title", wh[0], wh[1]))
 			titleBefore := projectDisplayTitle(i)
-			if titleBefore != i.Title {
-				t.Fatal("official title was rewritten")
-			}
+			require(t, titleBefore == i.Title, "official title was rewritten")
 			clickProjectUI(t, tt, "展开完整标题")
-			if !a.projectUI.Expanded[i.Key()] || projectDisplayTitle(i) != titleBefore {
-				t.Fatal("expansion altered title")
-			}
+			require(t, !(!a.projectUI.Expanded[i.Key()] || projectDisplayTitle(i) != titleBefore), "expansion altered title")
 			clickProjectUI(t, tt, "收起标题")
 			clickProjectUI(t, tt, "搜索记忆与原始记录")
 			a.searchUI.Query = "凭据配置"
@@ -304,21 +252,13 @@ func TestProjectLongTitleSearchKeyboardAndStateFixtures(t *testing.T) {
 			tt.Frame()
 			fixtureImage(t, tt, fmt.Sprintf("project-%dx%d-search-results", wh[0], wh[1]))
 			tt.Key(0, ui.KeyDown)
-			if a.searchUI.Selection != 0 || !a.searchUI.KeyboardSelection {
-				t.Fatal("first down key did not select the first result")
-			}
+			require(t, !(a.searchUI.Selection != 0 || !a.searchUI.KeyboardSelection), "first down key did not select the first result")
 			tt.Key(0, ui.KeyDown)
-			if a.searchUI.Selection != 1 {
-				t.Fatal("down key did not select next result")
-			}
+			require(t, a.searchUI.Selection == 1, "down key did not select next result")
 			clickProjectUI(t, tt, "搜索内容类型")
-			if a.searchUI.Submitted != a.searchSignature() {
-				t.Fatal("local type switch invalidated completed results")
-			}
+			require(t, a.searchUI.Submitted == a.searchSignature(), "local type switch invalidated completed results")
 			tt.Key(0, ui.KeyEscape)
-			if a.searchUI.Open {
-				t.Fatal("escape left search open")
-			}
+			require(t, !(a.searchUI.Open), "escape left search open")
 			s.Selected = nil
 			s.Items = nil
 			s.Loaded = true
@@ -346,13 +286,9 @@ func TestProjectKindSwitchCancelsInFlightAndKeepsPane(t *testing.T) {
 	docs.ListScroll.Y = 91
 	a.kind = "知识"
 	a.switchProjectKind("文档")
-	if !cancelledList || !cancelledRead || original.Loading || original.Reading || a.state() != docs || docs.ListScroll.Y != 91 {
-		t.Fatal("kind switch orphaned a pending pane or lost position")
-	}
+	require(t, !(!cancelledList || !cancelledRead || original.Loading || original.Reading || a.state() != docs || docs.ListScroll.Y != 91), "kind switch orphaned a pending pane or lost position")
 	a.switchProjectKind("知识")
-	if a.state() != original || original.Selected == nil {
-		t.Fatal("return to knowledge discarded selection")
-	}
+	require(t, !(a.state() != original || original.Selected == nil), "return to knowledge discarded selection")
 }
 
 func TestProjectCodeGraphEmptyDoesNotStartWork(t *testing.T) {
@@ -360,9 +296,7 @@ func TestProjectCodeGraphEmptyDoesNotStartWork(t *testing.T) {
 		a := projectUIFixture()
 		a.page = "图谱"
 		tt := ui.NewTester(a.View, wh[0], wh[1])
-		if !tt.HasText("实体关系") || tt.HasText("代码图谱") || tt.HasText("更新代码图谱") || tt.HasText("开启代码图谱") {
-			t.Fatal("retired static code graph controls still visible")
-		}
+		require(t, !(!tt.HasText("实体关系") || tt.HasText("代码图谱") || tt.HasText("更新代码图谱") || tt.HasText("开启代码图谱")), "retired static code graph controls still visible")
 	}
 }
 
@@ -386,16 +320,14 @@ func TestProjectTitlePreparationKeepsFullSentenceWithoutRawRows(t *testing.T) {
 	s.Items = []Item{{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Document: &d}}
 	a.startTitles(s)
 	drainReading(t, updates, func() bool { return s.Items[0].ReadingState != "pending" })
-	if s.Items[0].Title != title || s.Items[0].Body != "" {
-		t.Fatal("project title truncated before visual layout, or raw copied into row")
-	}
+	require(t, !(s.Items[0].Title != title || s.Items[0].Body != ""), "project title truncated before visual layout, or raw copied into row")
 }
 
 func TestSessionTitlesPreloadBeforeSelectionAndReuseTitleOnlyCache(t *testing.T) {
 	var reads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reads.Add(1)
-		json.NewEncoder(w).Encode(SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: SessionDetail{Session: Session{ID: "codex_session", Dataset: "dataset", User: "owner"}, Count: 1, ToolCount: 1, QAs: []QA{{Question: "自动载入会话的可读标题", Answer: "Private answer"}}, Traces: []Trace{{ID: "private-tool"}}}})
+		writeJSON(w, SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: SessionDetail{Session: Session{ID: "codex_session", Dataset: "dataset", User: "owner"}, Count: 1, ToolCount: 1, QAs: []QA{{Question: "自动载入会话的可读标题", Answer: "Private answer"}}, Traces: []Trace{{ID: "private-tool"}}}})
 	}))
 	defer server.Close()
 	a := New(Config{ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Dataset: "dataset"}}}, nil)
@@ -411,19 +343,13 @@ func TestSessionTitlesPreloadBeforeSelectionAndReuseTitleOnlyCache(t *testing.T)
 		s.Items[0].ReadingState = ""
 		a.startTitles(s)
 		drainReading(t, updates, func() bool { return s.Items[0].ReadingState != "pending" })
-		if s.Selected != nil || s.Items[0].Title != "自动载入会话的可读标题" || s.Items[0].Body != "" || s.Items[0].Detail != nil {
-			t.Fatal("title requires selection or raw leaked into list")
-		}
+		require(t, !(s.Selected != nil || s.Items[0].Title != "自动载入会话的可读标题" || s.Items[0].Body != "" || s.Items[0].Detail != nil), "title requires selection or raw leaked into list")
 	}
-	if reads.Load() != 1 {
-		t.Fatalf("cached title fetched again: %d", reads.Load())
-	}
+	requiref(t, reads.Load() == 1, "cached title fetched again: %d", reads.Load())
 	a.titles.mu.Lock()
 	defer a.titles.mu.Unlock()
 	for _, entry := range a.titles.cache {
-		if entry.item.Detail != nil || entry.item.Body != "" {
-			t.Fatal("session preheat retained answers or tools")
-		}
+		require(t, !(entry.item.Detail != nil || entry.item.Body != ""), "session preheat retained answers or tools")
 	}
 }
 
@@ -431,12 +357,10 @@ func TestRawFilterReturnRefreshesCachedAllWithoutDroppingReading(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/projects/p/raw-records":
 			kind := r.URL.Query().Get("kind")
-			if kind != "all" && kind != "session" {
-				t.Error("unexpected record filter", kind)
-			}
+			check(t, !(kind != "all" && kind != "session"), "unexpected record filter", kind)
 			json.NewEncoder(w).Encode(v2RawRecordsResponse{DatasetID: "ds", CacheReady: true, Items: []v2RawRecordItem{
 				{ItemKind: "session", Session: &v2RawSessionEntry{Session: Session{ID: "today", Dataset: "ds", Updated: "2026-11-15T00:51:00+08:00"}, Label: "Today"}},
 				{ItemKind: "session", Session: &v2RawSessionEntry{Session: Session{ID: "yesterday", Dataset: "ds", Updated: "2026-11-14T22:11:00+08:00"}, Label: "Yesterday"}},
@@ -472,14 +396,8 @@ func TestRawFilterReturnRefreshesCachedAllWithoutDroppingReading(t *testing.T) {
 		t.Fatal("new session is absent from session filter")
 	}
 	a.switchProjectKind("原始记录")
-	if a.state() != all || all.Selected == nil || all.Selected.Body != "keep reading" || all.ListScroll.Y != 42 {
-		t.Fatal("filter return discarded cached reading or scroll")
-	}
-	if !all.Loading {
-		t.Fatal("all filter reused stale cache after session filter saw today's session")
-	}
+	require(t, !(a.state() != all || all.Selected == nil || all.Selected.Body != "keep reading" || all.ListScroll.Y != 42), "filter return discarded cached reading or scroll")
+	require(t, all.Loading, "all filter reused stale cache after session filter saw today's session")
 	drainReading(t, updates, func() bool { return !all.Loading })
-	if len(all.Items) != 2 || all.Items[0].ID != "today" {
-		t.Fatal("today's session missing from refreshed all filter")
-	}
+	require(t, !(len(all.Items) != 2 || all.Items[0].ID != "today"), "today's session missing from refreshed all filter")
 }

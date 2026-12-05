@@ -26,9 +26,7 @@ func overviewFixture(t *testing.T) *App {
 	t.Helper()
 	state := filepath.Join(t.TempDir(), "client-state.json")
 	b, _ := json.Marshal(firstUseState{Version: 1, Completed: time.Now().UTC().Format(time.RFC3339), Date: time.Now().Format("2006-01-02"), Zone: "fixture"})
-	if err := os.WriteFile(state, b, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(state, b, 0600))
 	cfg := Config{ClientStateFile: state}
 	for n := 0; n < 13; n++ {
 		name := fmt.Sprintf("Project %02d", n)
@@ -70,13 +68,9 @@ func overviewFixture(t *testing.T) *App {
 func fixtureImage(t *testing.T, tt *ui.Tester, name string) {
 	t.Helper()
 	if dir := os.Getenv("MEMLANE_OVERVIEW_UI_EVIDENCE"); dir != "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.MkdirAll(dir, 0755))
 		f, err := os.Create(filepath.Join(dir, "fixture-"+name+".png"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, err)
 		defer f.Close()
 		if err = png.Encode(f, tt.Image()); err != nil {
 			t.Fatal(err)
@@ -146,67 +140,31 @@ func TestOverviewLayoutAndContinuousUIFixture(t *testing.T) {
 			// Exclude lifecycle polling; exercise the actual homepage and sidebar.
 			tt := ui.NewTester(a.overviewShell, size[0], size[1])
 			fixtureImage(t, tt, fmt.Sprintf("%dx%d-home", size[0], size[1]))
-			if a.overviewState.Scroll.MaxX != 0 || a.overviewState.SidebarScroll.MaxX != 0 {
-				t.Fatal("horizontal overflow")
-			}
+			require(t, !(a.overviewState.Scroll.MaxX != 0 || a.overviewState.SidebarScroll.MaxX != 0), "horizontal overflow")
 			knowledge, _ := tt.Find(a.overviewState.Snapshot.Knowledge[0].Title)
 			dynamic, _ := tt.Find("近期动态")
-			if knowledge.X+knowledge.W > dynamic.X || knowledge.W < 200 || dynamic.X > float32(size[0]-200) {
-				t.Fatalf("columns overlap or squeeze: knowledge=%+v dynamic=%+v", knowledge, dynamic)
-			}
+			requiref(t, !(knowledge.X+knowledge.W > dynamic.X || knowledge.W < 200 || dynamic.X > float32(size[0]-200)), "columns overlap or squeeze: knowledge=%+v dynamic=%+v", knowledge, dynamic)
 			day := time.Now().Format("2006-01-02")
-			if err := tt.Click(day + " · 新增 4 条记忆"); err != nil {
-				t.Fatal(err)
-			}
-			if a.overviewState.Day != day {
-				t.Fatal("date not selected")
-			}
-			if err := tt.Click("返回最近记忆"); err != nil {
-				t.Fatal(err)
-			}
-			if a.overviewState.Day != "" {
-				t.Fatal("date not cleared")
-			}
-			if err := tt.Click("失败操作：failed"); err != nil {
-				t.Fatal(err)
-			}
-			if !tt.HasText("连接管道已断开") || !tt.HasText("BrokenPipeError") || !tt.HasText("展开技术信息") {
-				t.Fatal("failure detail dialog missing human-readable explanation or collapsed tech toggle")
-			}
-			if tt.HasText("fixture-row") {
-				t.Fatal("technical row ID should be collapsed by default")
-			}
-			if err := tt.Click("展开技术信息"); err != nil {
-				t.Fatal(err)
-			}
-			if !tt.HasText("fixture-row") || !tt.HasText("收起技术信息") {
-				t.Fatal("expanded technical section missing record ID")
-			}
-			if err := tt.Click("复制诊断信息"); err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(tt.Clipboard(), "fixture-run") || a.overviewState.CopiedEvent != "failed" || !tt.HasText("已复制诊断信息 · 不含凭据或会话正文") {
-				t.Fatal("diagnostic clipboard/feedback missing")
-			}
+			requireNoErr(t, tt.Click(day+" · 新增 4 条记忆"))
+			require(t, a.overviewState.Day == day, "date not selected")
+			requireNoErr(t, tt.Click("返回最近记忆"))
+			require(t, a.overviewState.Day == "", "date not cleared")
+			requireNoErr(t, tt.Click("失败操作：failed"))
+			require(t, !(!tt.HasText("连接管道已断开") || !tt.HasText("BrokenPipeError") || !tt.HasText("展开技术信息")), "failure detail dialog missing human-readable explanation or collapsed tech toggle")
+			require(t, !(tt.HasText("fixture-row")), "technical row ID should be collapsed by default")
+			requireNoErr(t, tt.Click("展开技术信息"))
+			require(t, !(!tt.HasText("fixture-row") || !tt.HasText("收起技术信息")), "expanded technical section missing record ID")
+			requireNoErr(t, tt.Click("复制诊断信息"))
+			require(t, !(!strings.Contains(tt.Clipboard(), "fixture-run") || a.overviewState.CopiedEvent != "failed" || !tt.HasText("已复制诊断信息 · 不含凭据或会话正文")), "diagnostic clipboard/feedback missing")
 			// Close diagnostic modal before checking project layout.
-			if err := tt.Click("关闭"); err != nil {
-				t.Fatal(err)
-			}
-			if a.overviewState.ExpandedEvent != "" || tt.HasText("任务失败详情") {
-				t.Fatal("failure detail dialog did not close")
-			}
+			requireNoErr(t, tt.Click("关闭"))
+			require(t, !(a.overviewState.ExpandedEvent != "" || tt.HasText("任务失败详情")), "failure detail dialog did not close")
 			footer, _ := tt.Find("服务 · 已连接")
-			if footer.Y > float32(size[1]) || footer.Y < float32(size[1]-70) {
-				t.Fatalf("sidebar footer moved: %+v", footer)
-			}
+			requiref(t, !(footer.Y > float32(size[1]) || footer.Y < float32(size[1]-70)), "sidebar footer moved: %+v", footer)
 			a.overviewState.SidebarScroll.Y = a.overviewState.SidebarScroll.MaxY
 			tt.Frame()
-			if err := tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))); err != nil {
-				t.Fatal(err)
-			}
-			if !tt.HasText("Project 12") {
-				t.Fatal("all projects dialog missing Project 12")
-			}
+			requireNoErr(t, tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))))
+			require(t, tt.HasText("Project 12"), "all projects dialog missing Project 12")
 		})
 	}
 }
@@ -222,9 +180,7 @@ func TestOverviewLoadingEmptyAndPartialFailureUI(t *testing.T) {
 	v.Snapshot = overviewSnapshot{}
 	v.Events = nil
 	tt := ui.NewTester(a.overviewHome, 980, 758)
-	if !tt.HasText("读取中…") || tt.HasText("暂无记忆") || !tt.HasText("—") {
-		t.Fatal("loading masquerades as zero/empty")
-	}
+	require(t, !(!tt.HasText("读取中…") || tt.HasText("暂无记忆") || !tt.HasText("—")), "loading masquerades as zero/empty")
 	fixtureImage(t, tt, "loading")
 	v.Loaded = true
 	v.RawLoaded = true
@@ -232,9 +188,7 @@ func TestOverviewLoadingEmptyAndPartialFailureUI(t *testing.T) {
 	v.ActivityLoaded = true
 	v.ActivityLoading = false
 	tt.Frame()
-	if !tt.HasText("暂无记忆") || !tt.HasText("暂无动态") {
-		t.Fatal("successful empty missing")
-	}
+	require(t, !(!tt.HasText("暂无记忆") || !tt.HasText("暂无动态")), "successful empty missing")
 	fixtureImage(t, tt, "empty")
 	v.Snapshot.Knowledge = []Item{{ID: "kept", Title: "Last valid knowledge"}}
 	v.Snapshot.Raw = 9
@@ -242,9 +196,7 @@ func TestOverviewLoadingEmptyAndPartialFailureUI(t *testing.T) {
 	v.ActivityError = "fixture unavailable"
 	v.Loading = true
 	tt.Frame()
-	if !tt.HasText("Last valid knowledge") || !tt.HasText("9") {
-		t.Fatal("partial failure removed good content")
-	}
+	require(t, !(!tt.HasText("Last valid knowledge") || !tt.HasText("9")), "partial failure removed good content")
 	fixtureImage(t, tt, "partial-refresh")
 }
 
@@ -263,23 +215,15 @@ func TestOverviewFixedListsAreCappedAndScrollIndependently(t *testing.T) {
 			left, _ := tt.Find("最近记忆内容")
 			right, _ := tt.Find("近期动态内容")
 			// V4: dual columns fill remaining height rather than a fixed 280px cap.
-			if left.H < 350 || right.H < 350 || left.H-right.H < -2 || left.H-right.H > 2 {
-				t.Fatalf("dual columns did not fill remaining height evenly: %+v %+v", left, right)
-			}
+			requiref(t, !(left.H < 350 || right.H < 350 || left.H-right.H < -2 || left.H-right.H > 2), "dual columns did not fill remaining height evenly: %+v %+v", left, right)
 			if d := left.Y - right.Y; d < -2 || d > 2 {
 				t.Fatal("panel tops differ", left, right)
 			}
-			if len(a.overviewDisplayedRows(time.Now())) != 20 || !tt.HasText("Synthetic event 49") || tt.HasText("Synthetic event 50") {
-				t.Fatal("list caps incorrect")
-			}
+			require(t, !(len(a.overviewDisplayedRows(time.Now())) != 20 || !tt.HasText("Synthetic event 49") || tt.HasText("Synthetic event 50")), "list caps incorrect")
 			tt.Scroll(right.X+20, right.Y+80, 0, 180)
-			if v.ActivityScroll.Y <= 0 || v.KnowledgeScroll.Y != 0 {
-				t.Fatal("activity scroll leaked")
-			}
+			require(t, !(v.ActivityScroll.Y <= 0 || v.KnowledgeScroll.Y != 0), "activity scroll leaked")
 			tt.Scroll(left.X+20, left.Y+80, 0, 180)
-			if v.KnowledgeScroll.Y <= 0 {
-				t.Fatal("knowledge scroll failed")
-			}
+			require(t, v.KnowledgeScroll.Y > 0, "knowledge scroll failed")
 			fixtureImage(t, tt, fmt.Sprintf("%dx%d-v4-lists", size[0], size[1]))
 		})
 	}
@@ -292,12 +236,8 @@ func TestOverviewHeaderUsesContentInsets(t *testing.T) {
 		t.Fatal("V4 fused titlebar should show page title")
 	}
 	search, ok := tt.Find("搜索记忆与原始记录")
-	if !ok {
-		t.Fatal("missing search trigger")
-	}
-	if search.X+search.W < 980-sp4-1 || search.X+search.W > 980-sp4+1 {
-		t.Fatalf("toolbar does not align with V4 titlebar right inset: search=%+v", search)
-	}
+	require(t, ok, "missing search trigger")
+	requiref(t, !(search.X+search.W < 980-sp4-1 || search.X+search.W > 980-sp4+1), "toolbar does not align with V4 titlebar right inset: search=%+v", search)
 }
 
 func TestOverviewReturnIgnoresHistoryFromBeforeThisVisit(t *testing.T) {
@@ -313,44 +253,30 @@ func TestOverviewReturnIgnoresHistoryFromBeforeThisVisit(t *testing.T) {
 	a.overviewState.Offset = 3
 	a.overviewState.Scroll.Y = 123
 	a.navigate("知识", 0)
-	if a.overviewSourceFloor[p] != 2 {
-		t.Fatal("visit did not capture the old source boundary")
-	}
+	require(t, a.overviewSourceFloor[p] == 2, "visit did not capture the old source boundary")
 	// A newly followed source still unwinds once, stopping at that boundary.
 	p.History = append(p.History, Item{ID: "new-source-parent"})
 	a.returnToOverview()
-	if a.page != "知识" || len(p.History) != 2 || a.overviewSourceFloor[p] != 2 {
-		t.Fatal("new source did not stop at the visit boundary")
-	}
+	require(t, !(a.page != "知识" || len(p.History) != 2 || a.overviewSourceFloor[p] != 2), "new source did not stop at the visit boundary")
 	a.returnToOverview()
-	if a.page != "总览" || len(p.History) != 2 {
-		t.Fatal("old reading history consumed the homepage return")
-	}
-	if a.overviewState.Day != "2026-11-13" || a.overviewState.Offset != 3 || a.overviewState.Scroll.Y != 123 {
-		t.Fatal("homepage state lost")
-	}
+	require(t, !(a.page != "总览" || len(p.History) != 2), "old reading history consumed the homepage return")
+	require(t, !(a.overviewState.Day != "2026-11-13" || a.overviewState.Offset != 3 || a.overviewState.Scroll.Y != 123), "homepage state lost")
 	// A new explicit item selection owns a fresh source stack, even if this
 	// pane had an older stack when it was re-entered from the homepage.
 	a.navigate("知识", 0)
 	a.selectItem(p, Item{ID: "new-item"})
-	if a.overviewSourceFloor[p] != 0 {
-		t.Fatal("new item retained the old source boundary")
-	}
+	require(t, a.overviewSourceFloor[p] == 0, "new item retained the old source boundary")
 	p.History = []Item{{ID: "new-item"}}
 	a.returnToOverview()
-	if a.page != "知识" || len(p.History) != 0 {
-		t.Fatal("fresh source did not return to its item")
-	}
+	require(t, !(a.page != "知识" || len(p.History) != 0), "fresh source did not return to its item")
 	a.returnToOverview()
-	if a.page != "总览" {
-		t.Fatal("fresh item did not return to homepage")
-	}
+	require(t, a.page == "总览", "fresh item did not return to homepage")
 }
 
 func TestOverviewRefreshFailureKeepsViewAndExpandedPage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/capabilities" {
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -379,12 +305,8 @@ func TestOverviewRefreshFailureKeepsViewAndExpandedPage(t *testing.T) {
 	// A later selection while requests are in flight must survive their callbacks.
 	v.Day = "2026-11-12"
 	drainReading(t, updates, func() bool { return !v.Loading && !v.ActivityLoading })
-	if v.Snapshot.Raw != 9 || len(v.Snapshot.Knowledge) != 1 || v.Day != "2026-11-12" || v.Offset != 3 || v.Scroll.Y != 123 || v.ActivityScroll.Y != 42 || v.ActivityLimit != 60 || v.ExpandedEvent != "failed" || v.ExpandedReport != "kept report" || !v.ActivityExpanded || !v.AllProjects {
-		t.Fatal("refresh reset valid content or view state")
-	}
-	if v.Error == "" || v.ActivityError == "" {
-		t.Fatal("refresh failure hidden")
-	}
+	require(t, !(v.Snapshot.Raw != 9 || len(v.Snapshot.Knowledge) != 1 || v.Day != "2026-11-12" || v.Offset != 3 || v.Scroll.Y != 123 || v.ActivityScroll.Y != 42 || v.ActivityLimit != 60 || v.ExpandedEvent != "failed" || v.ExpandedReport != "kept report" || !v.ActivityExpanded || !v.AllProjects), "refresh reset valid content or view state")
+	require(t, !(v.Error == "" || v.ActivityError == ""), "refresh failure hidden")
 }
 
 func TestOverviewTitleKeepsReadableSentenceForTwoLineLayout(t *testing.T) {
@@ -393,18 +315,14 @@ func TestOverviewTitleKeepsReadableSentenceForTwoLineLayout(t *testing.T) {
 	// Reuse the existing readable sentence parser, with a homepage-only bound.
 	i.Document.Name = ""
 	got := overviewReadingTitle(i)
-	if got != strings.Split(body, ". Another")[0]+"." {
-		t.Fatalf("unexpected title %q", got)
-	}
-	if len([]rune(firstReadingSentence(body))) > 81 {
-		t.Fatal("other reading title limit changed")
-	}
+	requiref(t, got == strings.Split(body, ". Another")[0]+".", "unexpected title %q", got)
+	require(t, len([]rune(firstReadingSentence(body))) <= 81, "other reading title limit changed")
 }
 
 func TestOverviewDirectoryRefreshPreservesDateAndRejectsStaleCallbacks(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/capabilities" {
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -424,9 +342,7 @@ func TestOverviewDirectoryRefreshPreservesDateAndRejectsStaleCallbacks(t *testin
 	v.ExpandedEvent = "kept"
 	a.Config.Projects[0].Name = "renamed"
 	a.loadOverview()
-	if v.Day != "2026-11-13" || v.ExpandedEvent != "kept" {
-		t.Fatal("display metadata changed content identity")
-	}
+	require(t, !(v.Day != "2026-11-13" || v.ExpandedEvent != "kept"), "display metadata changed content identity")
 	// Hold the bootstrap response, change the range, then execute the old callback.
 	oldBootstrap := <-updates
 	a.Config.Common = []Project{{Dataset: "new-common"}}
@@ -434,9 +350,7 @@ func TestOverviewDirectoryRefreshPreservesDateAndRejectsStaleCallbacks(t *testin
 	a.loadOverview()
 	v.Day = "2026-11-12"
 	oldBootstrap()
-	if !v.Loading || !v.ActivityLoading || v.Day != "2026-11-12" || v.Offset != 3 || v.Scroll.Y != 100 || v.ActivityLimit != 40 {
-		t.Fatal("old callback changed new range/selection")
-	}
+	require(t, !(!v.Loading || !v.ActivityLoading || v.Day != "2026-11-12" || v.Offset != 3 || v.Scroll.Y != 100 || v.ActivityLimit != 40), "old callback changed new range/selection")
 	drainReading(t, updates, func() bool { return !v.Loading && !v.ActivityLoading })
 }
 
@@ -446,25 +360,17 @@ func TestOverviewCurrentRuntimeReadOnly(t *testing.T) {
 		t.Skip("explicit live read-only check only")
 	}
 	cfg, err := LoadConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	a := New(cfg, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	control, ok := a.accessClient()
-	if !ok {
-		t.Fatal("explicit live overview check requires the control plane")
-	}
+	require(t, ok, "explicit live overview check requires the control plane")
 	directory, err := control.directory(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	a.applyAccessDirectory(directory)
 	resp, err := control.overviewBootstrap(ctx, 365, 20, 50, 50)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	projects := overviewProjects(a.Config)
 	snapshot, days, _, _ := buildOverviewFromV2Bootstrap(projects, resp, 50)
 	allowed := map[string]bool{}
@@ -481,20 +387,14 @@ func TestOverviewCurrentRuntimeReadOnly(t *testing.T) {
 	if resp.Common != nil && allowed[resp.Common.DatasetID] {
 		documents += resp.Common.RawDocCount
 	}
-	if snapshot.Raw != sessions+documents || len(snapshot.Knowledge) > min(20, resp.TotalKnowledgeCount) {
-		t.Fatal("bootstrap totals or recent limit inconsistent with the rendered overview")
-	}
+	require(t, !(snapshot.Raw != sessions+documents || len(snapshot.Knowledge) > min(20, resp.TotalKnowledgeCount)), "bootstrap totals or recent limit inconsistent with the rendered overview")
 	seen := map[string]bool{}
 	for _, item := range snapshot.Knowledge {
-		if !allowed[item.Dataset] || seen[item.Key()] {
-			t.Fatal("recent knowledge contains a foreign or duplicate document", item.Key())
-		}
+		require(t, !(!allowed[item.Dataset] || seen[item.Key()]), "recent knowledge contains a foreign or duplicate document", item.Key())
 		seen[item.Key()] = true
 	}
 	first, err := firstUseDays(a.Config, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	statePath := cfg.ClientStateFile
 	if statePath == "" {
 		statePath = filepath.Join(filepath.Dir(path), "client-state.json")
@@ -503,12 +403,8 @@ func TestOverviewCurrentRuntimeReadOnly(t *testing.T) {
 	receipt := map[string]any{"checked_at": time.Now().UTC().Format(time.RFC3339), "source": "live official read-only; client date association only, no official/model/index writes", "knowledge": resp.TotalKnowledgeCount, "raw_sessions": sessions, "raw_documents": documents, "raw_total": snapshot.Raw, "knowledge_dates": days, "used_days": first, "client_state_sha256": fmt.Sprintf("%x", sha256.Sum256(state)), "projects": len(a.Config.Projects), "scopes": len(overviewProjects(a.Config))}
 	data, _ := json.MarshalIndent(receipt, "", "  ")
 	if dir := os.Getenv("MEMLANE_OVERVIEW_UI_EVIDENCE"); dir != "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "official-readonly.json"), data, 0644); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.MkdirAll(dir, 0755))
+		requireNoErr(t, os.WriteFile(filepath.Join(dir, "official-readonly.json"), data, 0644))
 	}
 	t.Log(string(data))
 }
@@ -518,7 +414,7 @@ func TestOverviewRefreshKeepsResolvedTitles(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/overview/bootstrap":
 			json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
 				RecentItems: []v2KnowledgeItem{{DocID: "k", DatasetID: "p", Title: title, ContentHash: "stable"}},
@@ -535,18 +431,12 @@ func TestOverviewRefreshKeepsResolvedTitles(t *testing.T) {
 	a.loadOverview()
 	drainReading(t, updates, func() bool { return !a.overviewState.Loading && !a.overviewState.ActivityLoading })
 	v := &a.overviewState
-	if len(v.Snapshot.Knowledge) != 1 || v.Snapshot.Knowledge[0].Title != title {
-		t.Fatal("bootstrap did not provide the resolved title", v.Snapshot.Knowledge, v.Error)
-	}
+	require(t, !(len(v.Snapshot.Knowledge) != 1 || v.Snapshot.Knowledge[0].Title != title), "bootstrap did not provide the resolved title", v.Snapshot.Knowledge, v.Error)
 	a.recentScope = "already preheated old catalog"
 	a.loadOverview()
-	if v.Snapshot.Knowledge[0].Title != title {
-		t.Fatal("refresh hid the resolved title before publication")
-	}
+	require(t, v.Snapshot.Knowledge[0].Title == title, "refresh hid the resolved title before publication")
 	drainReading(t, updates, func() bool { return !v.Loading && !v.ActivityLoading })
-	if v.Snapshot.Knowledge[0].Title != "Resolved first sentence." || a.recentScope != "" {
-		t.Fatal("catalog publication lost readable title or blocked title hydration")
-	}
+	require(t, !(v.Snapshot.Knowledge[0].Title != "Resolved first sentence." || a.recentScope != ""), "catalog publication lost readable title or blocked title hydration")
 }
 
 func TestOverviewFailureDetailDialogReadabilityAndAppearances(t *testing.T) {
@@ -599,35 +489,17 @@ func TestOverviewFailureDetailDialogReadabilityAndAppearances(t *testing.T) {
 				},
 			}
 			tt := ui.NewTester(a.overviewShell, 1200, 820)
-			if err := tt.Click("失败操作：" + parent.Run); err != nil {
-				t.Fatal(err)
-			}
-			for _, want := range []string{"提炼记忆 · 失败详情", "连接超时", "ConnectTimeout", "提炼记忆流水线", "23 分 53 秒", "展开技术信息"} {
-				if !tt.HasText(want) {
-					t.Fatalf("%s collapsed dialog missing %q", tc.name, want)
-				}
-			}
-			if tt.HasText(child.Run) {
-				t.Fatalf("%s dialog leaked raw child run ID before expanding tech info", tc.name)
-			}
+			requireNoErr(t, tt.Click("失败操作："+parent.Run))
+			assertHasText(t, tt, "提炼记忆 · 失败详情", "连接超时", "ConnectTimeout", "提炼记忆流水线", "23 分 53 秒", "展开技术信息")
+			requiref(t, !(tt.HasText(child.Run)), "%s dialog leaked raw child run ID before expanding tech info", tc.name)
 			fixtureImage(t, tt, "failure-dialog-"+tc.name+"-collapsed")
 
-			if err := tt.Click("展开技术信息"); err != nil {
-				t.Fatal(err)
-			}
-			for _, want := range []string{"收起技术信息", child.Run, a.Config.ServiceCommit} {
-				if !tt.HasText(want) {
-					t.Fatalf("%s expanded dialog missing %q", tc.name, want)
-				}
-			}
+			requireNoErr(t, tt.Click("展开技术信息"))
+			assertHasText(t, tt, "收起技术信息", child.Run, a.Config.ServiceCommit)
 			fixtureImage(t, tt, "failure-dialog-"+tc.name+"-expanded")
 
-			if err := tt.Click("关闭"); err != nil {
-				t.Fatal(err)
-			}
-			if a.overviewState.ExpandedEvent != "" {
-				t.Fatalf("%s dialog did not close", tc.name)
-			}
+			requireNoErr(t, tt.Click("关闭"))
+			requiref(t, a.overviewState.ExpandedEvent == "", "%s dialog did not close", tc.name)
 		})
 	}
 }
@@ -642,17 +514,11 @@ func TestDesignV3DateExpansionAndReset(t *testing.T) {
 		v.Snapshot.Knowledge = append(v.Snapshot.Knowledge, Item{ID: d.ID, Dataset: d.Dataset, Document: &d, Title: fmt.Sprintf("Dated sample %d", n)})
 	}
 	tt := ui.NewTester(a.overviewHome, 980, 758)
-	if !tt.HasText("已显示 20 条，共 80 条") || len(a.overviewDisplayedRows(time.Now())) != 20 {
-		t.Fatal("initial range not clear")
-	}
+	require(t, !(!tt.HasText("已显示 20 条，共 80 条") || len(a.overviewDisplayedRows(time.Now())) != 20), "initial range not clear")
 	clickProjectUI(t, tt, "显示全部")
-	if !tt.HasText("已显示 80 条，共 80 条") || len(a.overviewDisplayedRows(time.Now())) != 80 {
-		t.Fatal("show-all did not expose the full date")
-	}
+	require(t, !(!tt.HasText("已显示 80 条，共 80 条") || len(a.overviewDisplayedRows(time.Now())) != 80), "show-all did not expose the full date")
 	clickProjectUI(t, tt, "返回最近记忆")
-	if v.Day != "" || v.ShowAllForDay || len(a.overviewDisplayedRows(time.Now())) != 20 {
-		t.Fatal("recent range did not reset")
-	}
+	require(t, !(v.Day != "" || v.ShowAllForDay || len(a.overviewDisplayedRows(time.Now())) != 20), "recent range did not reset")
 }
 
 func TestOverviewLoadingCompletionKeepsHeatmapPosition(t *testing.T) {
@@ -664,15 +530,11 @@ func TestOverviewLoadingCompletionKeepsHeatmapPosition(t *testing.T) {
 	now := time.Now()
 	heading := now.AddDate(0, 0, -364).Format("2006.01") + " — " + now.Format("2006.01")
 	before, ok := tt.Find(heading)
-	if !ok {
-		t.Fatal("calendar heading missing")
-	}
+	require(t, ok, "calendar heading missing")
 	v.Loaded, v.RawLoaded, v.Loading = true, true, false
 	tt.Frame()
 	after, _ := tt.Find(heading)
-	if math.Abs(float64(before.X-after.X)) > .5 || math.Abs(float64(before.Y-after.Y)) > .5 || math.Abs(float64(before.H-after.H)) > .5 {
-		t.Fatalf("statistics loading completion shifts heatmap: before=%+v after=%+v", before, after)
-	}
+	requiref(t, !(math.Abs(float64(before.X-after.X)) > .5 || math.Abs(float64(before.Y-after.Y)) > .5 || math.Abs(float64(before.H-after.H)) > .5), "statistics loading completion shifts heatmap: before=%+v after=%+v", before, after)
 }
 
 func TestDesktopPagesSuppressTransientLoadingAndRefreshFlicker(t *testing.T) {
@@ -688,9 +550,7 @@ func TestDesktopPagesSuppressTransientLoadingAndRefreshFlicker(t *testing.T) {
 			s.Selected = nil
 			tt := ui.NewTester(a.View, 1200, 820)
 			for _, unwanted := range []string{"正在读取…", "已载入 0 项", "更新中"} {
-				if tt.HasText(unwanted) {
-					t.Fatalf("[%s] initial knowledge load flashed %q: %v", appearance, unwanted, tt.Texts())
-				}
+				requiref(t, !(tt.HasText(unwanted)), "[%s] initial knowledge load flashed %q: %v", appearance, unwanted, tt.Texts())
 			}
 
 			s.Loaded = true
@@ -698,9 +558,7 @@ func TestDesktopPagesSuppressTransientLoadingAndRefreshFlicker(t *testing.T) {
 			s.Items = []Item{{ID: "pending-k", Dataset: "ds", Kind: "知识"}}
 			tt.Frame()
 			for _, unwanted := range []string{"正在读取…", "更新中", "正在刷新"} {
-				if tt.HasText(unwanted) {
-					t.Fatalf("[%s] knowledge refresh flashed %q: %v", appearance, unwanted, tt.Texts())
-				}
+				requiref(t, !(tt.HasText(unwanted)), "[%s] knowledge refresh flashed %q: %v", appearance, unwanted, tt.Texts())
 			}
 
 			// 2. 项目 -> 原始记录：切回与刷新无“更新中”/“正在读取…”，空态不闪烁消失。
@@ -714,25 +572,19 @@ func TestDesktopPagesSuppressTransientLoadingAndRefreshFlicker(t *testing.T) {
 			raw.Selected = &raw.Items[0]
 			tt.Frame()
 			for _, unwanted := range []string{"更新中", "正在读取…", "已载入 1 条 · 更新中"} {
-				if tt.HasText(unwanted) {
-					t.Fatalf("[%s] raw records refresh flashed %q: %v", appearance, unwanted, tt.Texts())
-				}
+				requiref(t, !(tt.HasText(unwanted)), "[%s] raw records refresh flashed %q: %v", appearance, unwanted, tt.Texts())
 			}
 			raw.Items = nil
 			raw.Selected = nil
 			tt.Frame()
-			if !tt.HasText("此项目暂无文档") {
-				t.Fatalf("[%s] empty raw records disappeared during background refresh: %v", appearance, tt.Texts())
-			}
+			requiref(t, tt.HasText("此项目暂无文档"), "[%s] empty raw records disappeared during background refresh: %v", appearance, tt.Texts())
 
 			// 3. 项目 -> 图谱：a.graphController.Loading=true 时工具栏无“正在读取…”。
 			a.page = "图谱"
 			a.graphController.Mode = "实体关系"
 			a.graphController.Loading = true
 			tt.Frame()
-			if tt.HasText("正在读取…") || !tt.HasText("刷新图谱") {
-				t.Fatalf("[%s] graph toolbar flashed loading text or hid action: %v", appearance, tt.Texts())
-			}
+			requiref(t, !(tt.HasText("正在读取…") || !tt.HasText("刷新图谱")), "[%s] graph toolbar flashed loading text or hid action: %v", appearance, tt.Texts())
 
 			// 4. 项目 -> 管理：q.Loading 与未载入消息状态不闪“更新中…”/“正在读取消息状态…”。
 			sa := settingsFixture()
@@ -747,17 +599,13 @@ func TestDesktopPagesSuppressTransientLoadingAndRefreshFlicker(t *testing.T) {
 			q.BacklogLoading = true
 			stt := ui.NewTester(sa.View, 1200, 820)
 			for _, unwanted := range []string{"更新中…", "正在读取消息状态…", "0 条记录", "0 份文档"} {
-				if stt.HasText(unwanted) {
-					t.Fatalf("[%s] unloaded project queue flashed %q: %v", appearance, unwanted, stt.Texts())
-				}
+				requiref(t, !(stt.HasText(unwanted)), "[%s] unloaded project queue flashed %q: %v", appearance, unwanted, stt.Texts())
 			}
 
 			q.Loaded = true
 			q.Loading = true
 			stt.Frame()
-			if stt.HasText("更新中…") {
-				t.Fatalf("[%s] loaded project queue flashed 更新中…: %v", appearance, stt.Texts())
-			}
+			requiref(t, !(stt.HasText("更新中…")), "[%s] loaded project queue flashed 更新中…: %v", appearance, stt.Texts())
 
 			// 5. 全局设置 -> Agent 连接 / 服务：按钮不抖动为“检测中…”，未载入不用“正在读取连接状态…”。
 			sa.page = "设置"
@@ -767,17 +615,13 @@ func TestDesktopPagesSuppressTransientLoadingAndRefreshFlicker(t *testing.T) {
 			sa.settingsController.IntegrationState().Loading = true
 			sa.settingsController.IntegrationState().Error = ""
 			stt.Frame()
-			if !stt.HasText("重新检测") || stt.HasText("检测中…") || stt.HasText("正在读取连接状态…") {
-				t.Fatalf("[%s] agent settings flashed loading text: %v", appearance, stt.Texts())
-			}
+			requiref(t, !(!stt.HasText("重新检测") || stt.HasText("检测中…") || stt.HasText("正在读取连接状态…")), "[%s] agent settings flashed loading text: %v", appearance, stt.Texts())
 
 			sa.access.SettingsSection = "服务"
 			sa.monitor.Polling = true
 			sa.monitor.LastCheckedAt = time.Now()
 			stt.Frame()
-			if !stt.HasText("重新检查") || stt.HasText("检测中…") {
-				t.Fatalf("[%s] service card check button flashed 检测中…: %v", appearance, stt.Texts())
-			}
+			requiref(t, !(!stt.HasText("重新检查") || stt.HasText("检测中…")), "[%s] service card check button flashed 检测中…: %v", appearance, stt.Texts())
 
 			// 6. 用户画像：切到已生成来源但正文读取中时，不闪出“尚未从 … 导入画像”。
 			pa := profileUIFixture(t)
@@ -785,9 +629,7 @@ func TestDesktopPagesSuppressTransientLoadingAndRefreshFlicker(t *testing.T) {
 			pa.userProfiles.Body = ""
 			pa.userProfiles.Reading = true
 			ptt := ui.NewTester(pa.View, 1200, 820)
-			if ptt.HasText("尚未从 Codex 导入画像") {
-				t.Fatalf("[%s] user profile flashed empty import CTA while body was loading: %v", appearance, ptt.Texts())
-			}
+			requiref(t, !(ptt.HasText("尚未从 Codex 导入画像")), "[%s] user profile flashed empty import CTA while body was loading: %v", appearance, ptt.Texts())
 		})
 	}
 }
@@ -809,18 +651,12 @@ BrokenPipeError: private-error-payload
 	event := overviewEvent{Key: "run-id", Title: "召回记忆", State: "失败", Project: "Project", At: time.Date(2026, 11, 13, 3, 34, 38, 0, time.UTC), Failures: []activityRow{failed}}
 	report := failureReport(event, Config{OfficialData: root, ServiceURL: "http://user:secret-url-password@127.0.0.1:61255/?key=secret-query-token", TokenFile: "secret-token-file", ServiceCommit: "fixed-commit"})
 	for _, want := range []string{"BrokenPipeError", "run-id", "failure-row", "_flush_std_streams", "fixed-commit", "127.0.0.1:61255"} {
-		if !strings.Contains(report, want) {
-			t.Fatalf("missing %q in report", want)
-		}
+		requiref(t, strings.Contains(report, want), "missing %q in report", want)
 	}
 	for _, secret := range []string{"secret-log-token", "private-session-text", "private-error-payload", "secret-url-password", "secret-query-token", "secret-token-file", "Authorization:"} {
-		if strings.Contains(report, secret) {
-			t.Fatalf("sensitive payload copied: %s", secret)
-		}
+		requiref(t, !(strings.Contains(report, secret)), "sensitive payload copied: %s", secret)
 	}
-	if !strings.Contains(report, "尚未按任务 ID 精确确认") {
-		t.Fatal("temporal candidate claimed to be an exact join")
-	}
+	require(t, strings.Contains(report, "尚未按任务 ID 精确确认"), "temporal candidate claimed to be an exact join")
 	failed.Created = "2026-11-13T06:00:00Z"
 	if got := failureLogCandidate(root, failed); got != "" {
 		t.Fatal("unrelated historical log matched")
@@ -830,9 +666,7 @@ BrokenPipeError: private-error-payload
 func TestOverviewFailureReportDoesNotInventMissingDetails(t *testing.T) {
 	event := overviewEvent{Key: "x", State: "失败"}
 	report := failureReport(event, Config{})
-	if !strings.Contains(report, "官方未返回失败详情") || !strings.Contains(report, "发生时间：时间未知") || strings.Contains(report, "BrokenPipeError") {
-		t.Fatal("invented failure context")
-	}
+	require(t, !(!strings.Contains(report, "官方未返回失败详情") || !strings.Contains(report, "发生时间：时间未知") || strings.Contains(report, "BrokenPipeError")), "invented failure context")
 }
 
 func TestOverviewChildFailureRetainsItsOriginalDiagnosticIdentity(t *testing.T) {
@@ -841,12 +675,8 @@ func TestOverviewChildFailureRetainsItsOriginalDiagnosticIdentity(t *testing.T) 
 		{ID: "failed-row", Run: "pipeline", Parent: "operation", Dataset: "p", Pipeline: "memify_pipeline", ErrorClass: "BrokenPipeError", Outcome: "failed", Status: "DATASET_PROCESSING_ERRORED", Created: "2026-11-13T03:30:52Z"},
 	}
 	events := aggregateActivity(rows, []Project{{Dataset: "p", Name: "Project"}})
-	if len(events) != 1 || events[0].State != "失败" || len(events[0].Failures) != 1 || events[0].Failures[0].Run != "pipeline" {
-		t.Fatalf("child failure lost: %+v", events)
-	}
-	if eventFailureReason(events[0]) != "连接管道已断开" {
-		t.Fatal("human readable error missing")
-	}
+	requiref(t, !(len(events) != 1 || events[0].State != "失败" || len(events[0].Failures) != 1 || events[0].Failures[0].Run != "pipeline"), "child failure lost: %+v", events)
+	require(t, eventFailureReason(events[0]) == "连接管道已断开", "human readable error missing")
 }
 
 func TestOverviewFailureDetailCollapsesParentWrapperAndFormatsScreenshotScenario(t *testing.T) {
@@ -893,21 +723,11 @@ func TestOverviewFailureDetailCollapsesParentWrapperAndFormatsScreenshotScenario
 	}
 	cst := time.FixedZone("CST", 8*3600)
 	detail := buildFailureDetail(event, cfg, cst)
-	if detail.ReasonLabel != "连接超时" || detail.ErrorClass != "ConnectTimeout" {
-		t.Fatalf("unexpected primary reason: %+v", detail)
-	}
-	if detail.StageLabel != "提炼记忆流水线" || detail.StageRaw != "memify_pipeline" {
-		t.Fatalf("unexpected stage: %+v", detail)
-	}
-	if detail.FailureCount != 1 || len(detail.Items) != 1 {
-		t.Fatalf("expected parent wrapper collapsed from Items, got count=%d items=%+v", detail.FailureCount, detail.Items)
-	}
-	if detail.Items[0].LocalTime != "2026/11/21 04:20:26 – 04:21:42" || detail.Items[0].Duration != "1 分 16 秒" {
-		t.Fatalf("unexpected child local time/duration: %+v", detail.Items[0])
-	}
-	if len(detail.TechRecords) != 2 || detail.TechRecords[0].StageRaw != "memify_pipeline" || !detail.TechRecords[1].IsParentWrapper {
-		t.Fatalf("unexpected tech records ordering/wrapper flag: %+v", detail.TechRecords)
-	}
+	requiref(t, !(detail.ReasonLabel != "连接超时" || detail.ErrorClass != "ConnectTimeout"), "unexpected primary reason: %+v", detail)
+	requiref(t, !(detail.StageLabel != "提炼记忆流水线" || detail.StageRaw != "memify_pipeline"), "unexpected stage: %+v", detail)
+	requiref(t, !(detail.FailureCount != 1 || len(detail.Items) != 1), "expected parent wrapper collapsed from Items, got count=%d items=%+v", detail.FailureCount, detail.Items)
+	requiref(t, !(detail.Items[0].LocalTime != "2026/11/21 04:20:26 – 04:21:42" || detail.Items[0].Duration != "1 分 16 秒"), "unexpected child local time/duration: %+v", detail.Items[0])
+	requiref(t, !(len(detail.TechRecords) != 2 || detail.TechRecords[0].StageRaw != "memify_pipeline" || !detail.TechRecords[1].IsParentWrapper), "unexpected tech records ordering/wrapper flag: %+v", detail.TechRecords)
 
 	// Child missing Started/Ended borrows outer parent timing window for readability (23m53s)
 	// while TechRecords keeps raw empty UTC fields untouched.
@@ -916,20 +736,14 @@ func TestOverviewFailureDetailCollapsesParentWrapperAndFormatsScreenshotScenario
 	eventBorrowed := event
 	eventBorrowed.Failures = []activityRow{parent, childNoTiming}
 	borrowed := buildFailureDetail(eventBorrowed, cfg, cst)
-	if borrowed.LocalTime != "2026/11/21 03:57:53 – 04:21:46" || borrowed.Duration != "23 分 53 秒" {
-		t.Fatalf("unexpected borrowed window: time=%q dur=%q", borrowed.LocalTime, borrowed.Duration)
-	}
-	if borrowed.TechRecords[0].StartedUTC != "" || borrowed.TechRecords[0].EndedUTC != "" {
-		t.Fatalf("raw tech record fabricated child timestamps: %+v", borrowed.TechRecords[0])
-	}
+	requiref(t, !(borrowed.LocalTime != "2026/11/21 03:57:53 – 04:21:46" || borrowed.Duration != "23 分 53 秒"), "unexpected borrowed window: time=%q dur=%q", borrowed.LocalTime, borrowed.Duration)
+	requiref(t, !(borrowed.TechRecords[0].StartedUTC != "" || borrowed.TechRecords[0].EndedUTC != ""), "raw tech record fabricated child timestamps: %+v", borrowed.TechRecords[0])
 
 	report := failureReport(event, cfg)
 	if idxErr, idxParent := strings.Index(report, "ConnectTimeout"), strings.Index(report, "操作：提炼记忆任务（improve）"); idxErr < 0 || idxParent < 0 || idxErr > idxParent {
 		t.Fatalf("expected ConnectTimeout prioritized before improve wrapper in report:\n%s", report)
 	}
-	if strings.Contains(report, "错误类型：\n") || strings.Contains(report, "父操作 ID：\n") {
-		t.Fatalf("report retained blank label lines:\n%s", report)
-	}
+	requiref(t, !(strings.Contains(report, "错误类型：\n") || strings.Contains(report, "父操作 ID：\n")), "report retained blank label lines:\n%s", report)
 }
 
 func TestOverviewFailureDetailMergedMultipleFailures(t *testing.T) {
@@ -944,12 +758,8 @@ func TestOverviewFailureDetailMergedMultipleFailures(t *testing.T) {
 		Failures: []activityRow{earlier, later},
 	}
 	detail := buildFailureDetail(event, Config{}, time.UTC)
-	if detail.FailureCount != 2 || len(detail.Items) != 2 {
-		t.Fatalf("expected 2 merged failures, got %+v", detail)
-	}
-	if detail.Items[0].ErrorClass != "BadGatewayError" || detail.Items[1].ErrorClass != "ConnectTimeout" {
-		t.Fatalf("expected newest failure first, got %+v", detail.Items)
-	}
+	requiref(t, !(detail.FailureCount != 2 || len(detail.Items) != 2), "expected 2 merged failures, got %+v", detail)
+	requiref(t, !(detail.Items[0].ErrorClass != "BadGatewayError" || detail.Items[1].ErrorClass != "ConnectTimeout"), "expected newest failure first, got %+v", detail.Items)
 }
 
 func TestOverviewFailureDurationLocalWindowAndExplanations(t *testing.T) {
@@ -970,13 +780,9 @@ func TestOverviewFailureDurationLocalWindowAndExplanations(t *testing.T) {
 	}
 	cst := time.FixedZone("CST", 8*3600)
 	win, dur := formatLocalWindow("2026-11-20T15:50:00Z", "2026-11-20T16:10:00Z", "", time.Time{}, cst)
-	if win != "2026/11/20 23:50:00 – 2026/11/21 00:10:00" || dur != "20 分钟" {
-		t.Fatalf("cross-day window=%q dur=%q", win, dur)
-	}
+	requiref(t, !(win != "2026/11/20 23:50:00 – 2026/11/21 00:10:00" || dur != "20 分钟"), "cross-day window=%q dur=%q", win, dur)
 	fb, fbDur := formatLocalWindow("", "", "", time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC), cst)
-	if fb != "2026/11/20 20:00:00" || fbDur != "" {
-		t.Fatalf("fallback=%q dur=%q", fb, fbDur)
-	}
+	requiref(t, !(fb != "2026/11/20 20:00:00" || fbDur != ""), "fallback=%q dur=%q", fb, fbDur)
 	if unk, _ := formatLocalWindow("", "", "", time.Time{}, cst); unk != "时间未知" {
 		t.Fatalf("unknown=%q", unk)
 	}
@@ -999,9 +805,7 @@ func TestOverviewFailureDurationLocalWindowAndExplanations(t *testing.T) {
 		"capture_filtered":          "因采集规则未采集",
 	} {
 		exp := describeFailureClass(class)
-		if exp.Label != want || exp.Summary == "" || exp.Hint == "" {
-			t.Fatalf("class=%q got=%+v wantLabel=%q", class, exp, want)
-		}
+		requiref(t, !(exp.Label != want || exp.Summary == "" || exp.Hint == ""), "class=%q got=%+v wantLabel=%q", class, exp, want)
 	}
 }
 
@@ -1033,9 +837,7 @@ func TestOverviewAntialiasingKeepsGeometryAndSiblingRendering(t *testing.T) {
 	}
 	normal, nBox, nSibling := render(false)
 	flat, fBox, fSibling := render(true)
-	if nBox != fBox || nSibling != fSibling {
-		t.Fatal("antialiasing changed layout geometry")
-	}
+	require(t, !(nBox != fBox || nSibling != fSibling), "antialiasing changed layout geometry")
 	coverage := func(im *image.RGBA, box ui.Rect) uint64 {
 		var sum uint64
 		for y := int(box.Y); y < int(box.Y+box.H); y++ {
@@ -1047,14 +849,10 @@ func TestOverviewAntialiasingKeepsGeometryAndSiblingRendering(t *testing.T) {
 		return sum
 	}
 	n, f := coverage(normal, nBox), coverage(flat, fBox)
-	if f >= n {
-		t.Fatalf("opt-in did not reduce Core Text smoothing coverage: normal=%d flat=%d", n, f)
-	}
+	requiref(t, f < n, "opt-in did not reduce Core Text smoothing coverage: normal=%d flat=%d", n, f)
 	for y := 70; y < 120; y++ {
 		for x := 0; x < 400; x++ {
-			if normal.RGBAAt(x, y) != flat.RGBAAt(x, y) {
-				t.Fatal("homepage antialiasing leaked into sibling rendering")
-			}
+			require(t, normal.RGBAAt(x, y) == flat.RGBAAt(x, y), "homepage antialiasing leaked into sibling rendering")
 		}
 	}
 	t.Logf("same geometry, coverage normal=%d antialiased=%d, sibling unchanged", n, f)
@@ -1070,28 +868,18 @@ func TestOverviewFailureGroupingPreservesDiagnosticsAndProjectBoundaries(t *test
 		{Key: "same-name-other-dataset", Project: "daily-cli", State: "失败", At: at, Record: activityRow{Run: "separate", Dataset: "other-project", ErrorClass: "BrokenPipeError"}},
 	}
 	grouped := groupOverviewFailures(rows)
-	if len(grouped) != 4 || grouped[0].Title != "daily-cli 失败 ×2" || len(grouped[0].Failures) != 2 {
-		t.Fatal("same failure was not grouped independently per project")
-	}
+	require(t, !(len(grouped) != 4 || grouped[0].Title != "daily-cli 失败 ×2" || len(grouped[0].Failures) != 2), "same failure was not grouped independently per project")
 	report := failureReport(grouped[0], Config{})
-	if !strings.Contains(report, "one") || !strings.Contains(report, "two") || len(rows[0].Failures) != 0 {
-		t.Fatal("grouping lost diagnostics or modified original activity data")
-	}
+	require(t, !(!strings.Contains(report, "one") || !strings.Contains(report, "two") || len(rows[0].Failures) != 0), "grouping lost diagnostics or modified original activity data")
 }
 
 func TestProjectMiddleNamesAndKnowledgePreview(t *testing.T) {
 	a := middleProjectName("memlane-ollama-thinking-coding-model-a")
 	b := middleProjectName("memlane-ollama-thinking-coding-model-b")
-	if a == b || !strings.HasSuffix(a, "del-a") || !strings.Contains(a, "…") {
-		t.Fatal("project suffix identity was lost")
-	}
-	if knowledgePreview("python3 -m unittest -v passes 4 tests with 0 failures") != "python3 -m unittest -v passes 4 tests with 0 failures" {
-		t.Fatal("test output was rewritten")
-	}
+	require(t, !(a == b || !strings.HasSuffix(a, "del-a") || !strings.Contains(a, "…")), "project suffix identity was lost")
+	require(t, knowledgePreview("python3 -m unittest -v passes 4 tests with 0 failures") == "python3 -m unittest -v passes 4 tests with 0 failures", "test output was rewritten")
 	item := Item{Kind: "知识", Title: "python3 -m unittest -v passes 4 tests with 0 failures"}
-	if projectDisplayTitle(item) != "" {
-		t.Fatal("list preview became a fabricated detail title")
-	}
+	require(t, projectDisplayTitle(item) == "", "list preview became a fabricated detail title")
 }
 
 func TestOverviewRefreshAutomaticAndPreservesView(t *testing.T) {
@@ -1115,31 +903,19 @@ func TestOverviewRefreshAutomaticAndPreservesView(t *testing.T) {
 	now := time.Now()
 	a.overview.RefreshAt = now.Add(-time.Second)
 	a.windowInactive = true
-	if a.refreshOverviewIfDue(now) {
-		t.Fatal("background window polled")
-	}
+	require(t, !(a.refreshOverviewIfDue(now)), "background window polled")
 	a.windowInactive = false
 	a.searchUI.Open = true
-	if a.refreshOverviewIfDue(now) {
-		t.Fatal("search overlay triggered refresh")
-	}
+	require(t, !(a.refreshOverviewIfDue(now)), "search overlay triggered refresh")
 	a.searchUI.Open = false
-	if !a.refreshOverviewIfDue(now) || a.refreshOverviewIfDue(now) {
-		t.Fatal("due refresh missing or overlapped")
-	}
+	require(t, !(!a.refreshOverviewIfDue(now) || a.refreshOverviewIfDue(now)), "due refresh missing or overlapped")
 	drainReading(t, updates, func() bool { return !v.Loading && !v.ActivityLoading })
-	if v.Day != "2026-11-13" || v.Offset != 3 || v.Scroll.Y != 81 || v.ActivityScroll.Y != 29 || !v.ActivityExpanded || v.ExpandedEvent != "kept" || v.Snapshot.Raw != 17 {
-		t.Fatal("automatic refresh lost valid content or reading state")
-	}
-	if a.refreshOverviewIfDue(time.Now()) {
-		t.Fatal("failure ignored poll interval")
-	}
+	require(t, !(v.Day != "2026-11-13" || v.Offset != 3 || v.Scroll.Y != 81 || v.ActivityScroll.Y != 29 || !v.ActivityExpanded || v.ExpandedEvent != "kept" || v.Snapshot.Raw != 17), "automatic refresh lost valid content or reading state")
+	require(t, !(a.refreshOverviewIfDue(time.Now())), "failure ignored poll interval")
 	a.overview.RefreshAt = now.Add(-overviewRefreshInterval)
 	a.SetWindowActive(false)
 	a.SetWindowActive(true)
 	drainReading(t, updates, func() bool { return v.Loading })
-	if !v.Loading {
-		t.Fatal("foreground did not refresh stale homepage")
-	}
+	require(t, v.Loading, "foreground did not refresh stale homepage")
 	drainReading(t, updates, func() bool { return !v.Loading && !v.ActivityLoading })
 }

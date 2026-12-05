@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"image/color"
 	"image/png"
 	"math"
@@ -26,12 +25,8 @@ func TestSessionIdentityAndRecentAgentIcon(t *testing.T) {
 	codexIcon := agentBrandIcon("codex")
 	agyIcon := agentBrandIcon("antigravity")
 	geminiIcon := agentBrandIcon("gemini")
-	if agyIcon == codexIcon || agyIcon == homeDocument {
-		t.Fatal("Agy icon must not be Codex or fallback document icon")
-	}
-	if geminiIcon == codexIcon || geminiIcon == homeDocument {
-		t.Fatal("Gemini icon must not be Codex or fallback document icon")
-	}
+	require(t, !(agyIcon == codexIcon || agyIcon == homeDocument), "Agy icon must not be Codex or fallback document icon")
+	require(t, !(geminiIcon == codexIcon || geminiIcon == homeDocument), "Gemini icon must not be Codex or fallback document icon")
 
 	cases := []struct {
 		id       string
@@ -166,12 +161,8 @@ func TestSessionIdentityAndRecentAgentIcon(t *testing.T) {
 				t.Errorf("%s sourceAgentName(%q) = %q, want %q", label, tc.id, got, tc.agent)
 			}
 			gotIcon := recentAgentIcon(item)
-			if gotIcon != tc.icon {
-				t.Errorf("%s recentAgentIcon(%q) mismatch", label, tc.id)
-			}
-			if tc.notCodex && gotIcon == codexIcon {
-				t.Errorf("%s recentAgentIcon(%q) unexpectedly resolved to Codex icon", label, tc.id)
-			}
+			checkf(t, gotIcon == tc.icon, "%s recentAgentIcon(%q) mismatch", label, tc.id)
+			checkf(t, !(tc.notCodex && gotIcon == codexIcon), "%s recentAgentIcon(%q) unexpectedly resolved to Codex icon", label, tc.id)
 		}
 	}
 }
@@ -207,9 +198,7 @@ func TestAgentBrandIconAgyAndGeminiAliases(t *testing.T) {
 func TestTraeXIconUsesMonochromeCurrentColorInLightAndDarkAppearances(t *testing.T) {
 	traeIcon := agentBrandIcon("traex")
 	codexIcon := agentBrandIcon("codex")
-	if traeIcon == nil || traeIcon == homeDocument || traeIcon == codexIcon {
-		t.Fatalf("unexpected TraeX icon: %v", traeIcon)
-	}
+	requiref(t, !(traeIcon == nil || traeIcon == homeDocument || traeIcon == codexIcon), "unexpected TraeX icon: %v", traeIcon)
 	if got := agentBrandIcon("traex"); got != traeIcon {
 		t.Fatal("agentBrandIcon(\"traex\") did not match agentBrandIcon(\"traex\")")
 	}
@@ -259,9 +248,7 @@ func TestTraeXIconUsesMonochromeCurrentColorInLightAndDarkAppearances(t *testing
 			for y := b.Min.Y; y < b.Max.Y; y++ {
 				for x := b.Min.X; x < b.Max.X; x++ {
 					p := img.RGBAAt(x, y)
-					if int(p.G)-int(p.R) > 25 && int(p.G)-int(p.B) > 25 {
-						t.Fatalf("found bright green pixel at (%d,%d): %+v", x, y, p)
-					}
+					requiref(t, !(int(p.G)-int(p.R) > 25 && int(p.G)-int(p.B) > 25), "found bright green pixel at (%d,%d): %+v", x, y, p)
 					if closeColor(p, tok.Text1) {
 						fgCount++
 						if x < minX {
@@ -279,9 +266,7 @@ func TestTraeXIconUsesMonochromeCurrentColorInLightAndDarkAppearances(t *testing
 					}
 				}
 			}
-			if fgCount == 0 {
-				t.Fatalf("expected foreground pixels matching tok.Text1 (%+v), found none", tok.Text1)
-			}
+			requiref(t, fgCount != 0, "expected foreground pixels matching tok.Text1 (%+v), found none", tok.Text1)
 			innerBgCount := 0
 			for y := minY; y <= maxY; y++ {
 				for x := minX; x <= maxX; x++ {
@@ -290,9 +275,7 @@ func TestTraeXIconUsesMonochromeCurrentColorInLightAndDarkAppearances(t *testing
 					}
 				}
 			}
-			if innerBgCount == 0 {
-				t.Fatalf("expected inner background cutout pixels matching tok.Bg (%+v) within icon bbox (%d,%d)-(%d,%d)", tok.Bg, minX, minY, maxX, maxY)
-			}
+			requiref(t, innerBgCount != 0, "expected inner background cutout pixels matching tok.Bg (%+v) within icon bbox (%d,%d)-(%d,%d)", tok.Bg, minX, minY, maxX, maxY)
 		})
 	}
 }
@@ -300,18 +283,12 @@ func TestTraeXIconUsesMonochromeCurrentColorInLightAndDarkAppearances(t *testing
 func TestTraeCNIconAcceptsHistoricalNames(t *testing.T) {
 	icon := agentBrandIcon("trae_ide")
 	for _, name := range []string{"TRAE CN", "traecn", "TRAE IDE", "本机 TRAE IDE"} {
-		if agentBrandIconFor("", name) != icon {
-			t.Errorf("display name %q did not resolve to TRAE CN", name)
-		}
+		checkf(t, agentBrandIconFor("", name) == icon, "display name %q did not resolve to TRAE CN", name)
 	}
 	for _, key := range []string{"trae_ide", "TRAE CN", "traecn", "TRAE IDE"} {
-		if agentBrandIcon(key) != icon {
-			t.Errorf("host key %q did not resolve to TRAE CN", key)
-		}
+		checkf(t, agentBrandIcon(key) == icon, "host key %q did not resolve to TRAE CN", key)
 	}
-	if settings.AgentDisplayName("本机 TRAE IDE") != "TRAE CN" {
-		t.Fatal("historical registered name did not use the current display name")
-	}
+	require(t, settings.AgentDisplayName("本机 TRAE IDE") == "TRAE CN", "historical registered name did not use the current display name")
 }
 
 func TestBareUUIDSessionAgentIDResolution(t *testing.T) {
@@ -387,9 +364,7 @@ func TestBareUUIDSessionAgentIDResolution(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		if tc.wantIcon == nil || tc.wantIcon == homeDocument {
-			t.Fatalf("expected real brand icon for %q", tc.agentID)
-		}
+		requiref(t, !(tc.wantIcon == nil || tc.wantIcon == homeDocument), "expected real brand icon for %q", tc.agentID)
 		sessItem := Item{
 			ID:      bareUUID,
 			Kind:    "会话",
@@ -468,16 +443,12 @@ func TestSessionPreloadKeepsListRowGeometry(t *testing.T) {
 	s.Selected = nil
 	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.itemList(c, s, false) }) }, 300, 820)
 	before, ok := tt.Find(sessionIdentity(next.ID))
-	if !ok {
-		t.Fatal("second row missing")
-	}
+	require(t, ok, "second row missing")
 	s.Items[0].Title = "An asynchronously loaded preview that wraps over two lines in the list"
 	s.Items[0].SessionSummary = "已保存 2 轮问答 · 3 条工具记录"
 	tt.Frame()
 	after, _ := tt.Find(sessionIdentity(next.ID))
-	if math.Abs(float64(before.X-after.X)) > .5 || math.Abs(float64(before.Y-after.Y)) > .5 || math.Abs(float64(before.H-after.H)) > .5 {
-		t.Fatalf("title hydration shifts following row: before=%+v after=%+v", before, after)
-	}
+	requiref(t, !(math.Abs(float64(before.X-after.X)) > .5 || math.Abs(float64(before.Y-after.Y)) > .5 || math.Abs(float64(before.H-after.H)) > .5), "title hydration shifts following row: before=%+v after=%+v", before, after)
 }
 
 type rawAgentParityEngine struct {
@@ -505,9 +476,7 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 	ctx := context.Background()
 	check := func(err error) {
 		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, err)
 	}
 
 	dir := t.TempDir()
@@ -602,78 +571,50 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 
 	traeIcon := agentBrandIcon("traex")
 	codexIcon := agentBrandIcon("codex")
-	if traeIcon == homeDocument || codexIcon == homeDocument || traeIcon == codexIcon {
-		t.Fatal("brand icon fixtures invalid")
-	}
+	require(t, !(traeIcon == homeDocument || codexIcon == homeDocument || traeIcon == codexIcon), "brand icon fixtures invalid")
 
 	// 1. Raw records list via real gateway -> app/api -> v2RawRecordsToItems.
 	rawResp, err := control.rawPage(ctx, projectID, "会话", "")
 	check(err)
 	rawItems, err := v2RawRecordsToItems(datasetID, rawResp)
 	check(err)
-	if len(rawItems) != 2 {
-		t.Fatalf("raw items count = %d, want 2", len(rawItems))
-	}
+	requiref(t, len(rawItems) == 2, "raw items count = %d, want 2", len(rawItems))
 	traeItem, codexItem := rawItems[0], rawItems[1]
-	if traeItem.Session == nil || traeItem.Session.Agent != traeAgentID {
-		t.Fatalf("trae raw item agent = %+v, want %q", traeItem.Session, traeAgentID)
-	}
-	if codexItem.Session == nil || codexItem.Session.Agent != codexAgentID {
-		t.Fatalf("codex raw item agent = %+v, want %q", codexItem.Session, codexAgentID)
-	}
-	if recentAgentIcon(traeItem) != traeIcon || sourceAgentName(traeItem) != "TRAE CLI" ||
-		itemSessionIdentity(traeItem) != "TRAE CLI 会话 · 01a2201c…06201848" {
-		t.Fatalf("trae raw item presentation mismatch: name=%q id=%q", sourceAgentName(traeItem), itemSessionIdentity(traeItem))
-	}
-	if recentAgentIcon(codexItem) != codexIcon || sourceAgentName(codexItem) != "Codex" ||
-		itemSessionIdentity(codexItem) != "Codex 会话 · 01a2201c…06209999" {
-		t.Fatalf("codex raw item presentation mismatch: name=%q id=%q", sourceAgentName(codexItem), itemSessionIdentity(codexItem))
-	}
+	requiref(t, !(traeItem.Session == nil || traeItem.Session.Agent != traeAgentID), "trae raw item agent = %+v, want %q", traeItem.Session, traeAgentID)
+	requiref(t, !(codexItem.Session == nil || codexItem.Session.Agent != codexAgentID), "codex raw item agent = %+v, want %q", codexItem.Session, codexAgentID)
+	requiref(t, !(recentAgentIcon(traeItem) != traeIcon || sourceAgentName(traeItem) != "TRAE CLI" || itemSessionIdentity(traeItem) != "TRAE CLI 会话 · 01a2201c…06201848"), "trae raw item presentation mismatch: name=%q id=%q", sourceAgentName(traeItem), itemSessionIdentity(traeItem))
+	requiref(t, !(recentAgentIcon(codexItem) != codexIcon || sourceAgentName(codexItem) != "Codex" || itemSessionIdentity(codexItem) != "Codex 会话 · 01a2201c…06209999"), "codex raw item presentation mismatch: name=%q id=%q", sourceAgentName(codexItem), itemSessionIdentity(codexItem))
 
 	// 2. Session history detail via real gateway.
 	histPage, err := control.rawSessionHistory(ctx, traeItem, 0, 0)
 	check(err)
 	detailItem, _ := sessionItemFromHistoryPage(traeItem, histPage)
-	if detailItem.Session == nil || detailItem.Session.Agent != traeAgentID ||
-		recentAgentIcon(detailItem) != traeIcon || sessionSourceAgentDisplay(detailItem) != "TRAE CLI" {
-		t.Fatalf("session history presentation mismatch: %+v", detailItem.Session)
-	}
+	requiref(t, !(detailItem.Session == nil || detailItem.Session.Agent != traeAgentID || recentAgentIcon(detailItem) != traeIcon || sessionSourceAgentDisplay(detailItem) != "TRAE CLI"), "session history presentation mismatch: %+v", detailItem.Session)
 
 	// 3. Source session jump via real gateway.
 	sourceSess, err := control.readingSourceSession(ctx, datasetID, traeUUID, "")
 	check(err)
 	sourceItem := Item{ID: sourceSess.ID, Dataset: sourceSess.Dataset, Kind: "会话", Session: &sourceSess}
-	if sourceSess.Agent != traeAgentID || recentAgentIcon(sourceItem) != traeIcon || itemSessionIdentity(sourceItem) != "TRAE CLI 会话 · 01a2201c…06201848" {
-		t.Fatalf("readingSourceSession mismatch: %+v", sourceSess)
-	}
+	requiref(t, !(sourceSess.Agent != traeAgentID || recentAgentIcon(sourceItem) != traeIcon || itemSessionIdentity(sourceItem) != "TRAE CLI 会话 · 01a2201c…06201848"), "readingSourceSession mismatch: %+v", sourceSess)
 
 	// 4. Knowledge list + Overview bootstrap -> bare-UUID knowledge item resolves TRAE icon & source identity.
 	kPage, err := control.listKnowledgePage(ctx, projectID, "date", "", "", "", 10, v2KnowledgePageOpts{})
 	check(err)
-	if len(kPage.Items) != 1 {
-		t.Fatalf("knowledge items = %d, want 1", len(kPage.Items))
-	}
+	requiref(t, len(kPage.Items) == 1, "knowledge items = %d, want 1", len(kPage.Items))
 	kItem := kPage.Items[0].toItem("")
-	if kItem.SourceAgent != traeAgentID || recentAgentIcon(kItem) != traeIcon || sourceAgentName(kItem) != "TRAE CLI" ||
-		sessionIdentityWithAgent(kItem.Source, itemSourceAgentID(kItem)) != "TRAE CLI 会话 · 01a2201c…06201848" {
-		t.Fatalf("knowledge item source agent mismatch: source=%q agent=%q name=%q", kItem.Source, kItem.SourceAgent, sourceAgentName(kItem))
-	}
+	requiref(t, !(kItem.SourceAgent != traeAgentID || recentAgentIcon(kItem) != traeIcon || sourceAgentName(kItem) != "TRAE CLI" || sessionIdentityWithAgent(kItem.Source, itemSourceAgentID(kItem)) != "TRAE CLI 会话 · 01a2201c…06201848"), "knowledge item source agent mismatch: source=%q agent=%q name=%q", kItem.Source, kItem.SourceAgent, sourceAgentName(kItem))
 
 	ovResp, err := control.overviewBootstrap(ctx, 30, 10, 10, 10)
 	check(err)
 	ovSnap, _, _, _ := buildOverviewFromV2Bootstrap([]Project{{ID: projectID, Name: "Memlane", Dataset: datasetID}}, ovResp, 10)
-	if len(ovSnap.Knowledge) != 1 || recentAgentIcon(ovSnap.Knowledge[0]) != traeIcon || sourceAgentName(ovSnap.Knowledge[0]) != "TRAE CLI" {
-		t.Fatalf("overview recent knowledge mismatch: %+v", ovSnap.Knowledge)
-	}
+	requiref(t, !(len(ovSnap.Knowledge) != 1 || recentAgentIcon(ovSnap.Knowledge[0]) != traeIcon || sourceAgentName(ovSnap.Knowledge[0]) != "TRAE CLI"), "overview recent knowledge mismatch: %+v", ovSnap.Knowledge)
 
 	// 5. Unified search via real gateway -> app/search -> desktopSearchItems preserves TRAE icon & identity.
 	searchResp, err := apiClient.Search(ctx, api.SearchRequest{Query: traeUUID, Filter: "all", Limit: 10})
 	check(err)
 	mapped := appsearch.MapSearchResponse(searchResp, traeUUID, map[string]bool{datasetID: true})
 	desktopItems := desktopSearchItems(mapped)
-	if len(desktopItems) < 2 {
-		t.Fatalf("unified search desktop items = %d, want >=2", len(desktopItems))
-	}
+	requiref(t, len(desktopItems) >= 2, "unified search desktop items = %d, want >=2", len(desktopItems))
 	for _, item := range desktopItems {
 		if recentAgentIcon(item) != traeIcon || sourceAgentName(item) != "TRAE CLI" {
 			t.Fatalf("unified search item (%s %s) lost TRAE brand: name=%q session=%+v sourceAgent=%q",
@@ -761,23 +702,19 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 
 func TestSessionSubjectUsesOfficialFirstLabelNotRecentTail(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{"session_id": "codex_real-session", "dataset_id": "ds", "user_id": "owner", "label": "会话最初的问题", "msg_count": 1, "tool_calls": 0, "history_paging": true, "page_limit": 20, "qas": []QA{{Question: "带有首条label的保存问答", Answer: "saved"}}})
+		writeJSON(w, map[string]any{"session_id": "codex_real-session", "dataset_id": "ds", "user_id": "owner", "label": "会话最初的问题", "msg_count": 1, "tool_calls": 0, "history_paging": true, "page_limit": 20, "qas": []QA{{Question: "带有首条label的保存问答", Answer: "saved"}}})
 	}))
 	defer server.Close()
 	s := Session{ID: "codex_real-session", Dataset: "ds", User: "owner"}
 	i, err := (Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}).read(context.Background(), Item{ID: s.ID, Dataset: s.Dataset, Kind: "会话", Session: &s})
-	if err != nil || i.Title != "会话最初的问题" {
-		t.Fatalf("session subject followed a moving tail: %q %v", i.Title, err)
-	}
+	requiref(t, !(err != nil || i.Title != "会话最初的问题"), "session subject followed a moving tail: %q %v", i.Title, err)
 }
 
 func TestAgentKindIconParityWithoutIDPrefix(t *testing.T) {
 	ctx := context.Background()
 	check := func(err error) {
 		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, err)
 	}
 
 	const (
@@ -851,13 +788,9 @@ func TestAgentKindIconParityWithoutIDPrefix(t *testing.T) {
 	// 1. Knowledge list returns agent_kind="codex" -> Codex icon & display name despite "e2e-codex-agent" ID.
 	kPage, err := control.listKnowledgePage(ctx, projectID, "date", "", "", "", 10, v2KnowledgePageOpts{})
 	check(err)
-	if len(kPage.Items) != 1 || kPage.Items[0].AgentKind != "codex" {
-		t.Fatalf("knowledge page missing agent_kind: %+v", kPage.Items)
-	}
+	requiref(t, !(len(kPage.Items) != 1 || kPage.Items[0].AgentKind != "codex"), "knowledge page missing agent_kind: %+v", kPage.Items)
 	kItem := kPage.Items[0].toItem("")
-	if recentAgentIcon(kItem) != codexIcon || sourceAgentName(kItem) != "Codex" || sessionSourceAgentDisplay(kItem) != "Codex" {
-		t.Fatalf("knowledge item failed non-prefix agent_kind icon/name: kind=%q name=%q display=%q", kItem.SourceAgentKind, sourceAgentName(kItem), sessionSourceAgentDisplay(kItem))
-	}
+	requiref(t, !(recentAgentIcon(kItem) != codexIcon || sourceAgentName(kItem) != "Codex" || sessionSourceAgentDisplay(kItem) != "Codex"), "knowledge item failed non-prefix agent_kind icon/name: kind=%q name=%q display=%q", kItem.SourceAgentKind, sourceAgentName(kItem), sessionSourceAgentDisplay(kItem))
 	if got := sessionIdentityWithAgentKind(kItem.Source, itemSourceAgentID(kItem), itemSourceAgentKind(kItem)); got != "Codex 会话 · e2e-sess…versal-3" {
 		t.Fatalf("source session identity = %q, want Codex 会话 · e2e-sess…versal-3", got)
 	}
@@ -866,47 +799,33 @@ func TestAgentKindIconParityWithoutIDPrefix(t *testing.T) {
 	client := Client{Config: Config{ProjectControl: &control.Config}, HTTP: httpClient}
 	docItem, err := client.documentInfoByID(ctx, datasetID, docID)
 	check(err)
-	if recentAgentIcon(docItem) != codexIcon || sourceAgentName(docItem) != "Codex" {
-		t.Fatalf("documentInfoByID failed agent_kind: kind=%q name=%q", docItem.SourceAgentKind, sourceAgentName(docItem))
-	}
+	requiref(t, !(recentAgentIcon(docItem) != codexIcon || sourceAgentName(docItem) != "Codex"), "documentInfoByID failed agent_kind: kind=%q name=%q", docItem.SourceAgentKind, sourceAgentName(docItem))
 
 	// 3. Raw records list resolves both "e2e-codex-agent" (codex) and random "x9k2m8p1" (claude_code).
 	rawResp, err := control.rawPage(ctx, projectID, "会话", "")
 	check(err)
 	rawItems, err := v2RawRecordsToItems(datasetID, rawResp)
 	check(err)
-	if len(rawItems) != 2 {
-		t.Fatalf("raw items = %d, want 2", len(rawItems))
-	}
+	requiref(t, len(rawItems) == 2, "raw items = %d, want 2", len(rawItems))
 	byID := map[string]Item{}
 	for _, it := range rawItems {
 		byID[it.ID] = it
 	}
-	if recentAgentIcon(byID[sessionID]) != codexIcon || sourceAgentName(byID[sessionID]) != "Codex" {
-		t.Fatalf("raw codex session lost brand: %+v", byID[sessionID].Session)
-	}
-	if recentAgentIcon(byID[claudeSess]) != claudeIcon || sourceAgentName(byID[claudeSess]) != "Claude Code" {
-		t.Fatalf("raw random-ID claude session lost brand: %+v", byID[claudeSess].Session)
-	}
+	requiref(t, !(recentAgentIcon(byID[sessionID]) != codexIcon || sourceAgentName(byID[sessionID]) != "Codex"), "raw codex session lost brand: %+v", byID[sessionID].Session)
+	requiref(t, !(recentAgentIcon(byID[claudeSess]) != claudeIcon || sourceAgentName(byID[claudeSess]) != "Claude Code"), "raw random-ID claude session lost brand: %+v", byID[claudeSess].Session)
 
 	// 4. Session history detail preserves agent_kind="codex".
 	histPage, err := control.rawSessionHistory(ctx, byID[sessionID], 0, 0)
 	check(err)
 	detailItem, _ := sessionItemFromHistoryPage(byID[sessionID], histPage)
-	if detailItem.Session == nil || detailItem.Session.AgentKind != "codex" || recentAgentIcon(detailItem) != codexIcon {
-		t.Fatalf("session history lost agent_kind: %+v", detailItem.Session)
-	}
+	requiref(t, !(detailItem.Session == nil || detailItem.Session.AgentKind != "codex" || recentAgentIcon(detailItem) != codexIcon), "session history lost agent_kind: %+v", detailItem.Session)
 
 	// 5. Unified search preserves agent_kind="codex" on both knowledge & session hits.
 	searchResp, err := apiClient.Search(ctx, api.SearchRequest{Query: sessionID, Filter: "all", Limit: 10})
 	check(err)
 	desktopItems := desktopSearchItems(appsearch.MapSearchResponse(searchResp, sessionID, map[string]bool{datasetID: true}))
-	if len(desktopItems) < 2 {
-		t.Fatalf("search items = %d, want >=2", len(desktopItems))
-	}
+	requiref(t, len(desktopItems) >= 2, "search items = %d, want >=2", len(desktopItems))
 	for _, item := range desktopItems {
-		if recentAgentIcon(item) != codexIcon || sourceAgentName(item) != "Codex" {
-			t.Fatalf("search item (%s %s) lost codex kind: kind=%q agent=%q", item.Kind, item.ID, item.SourceAgentKind, item.SourceAgent)
-		}
+		requiref(t, !(recentAgentIcon(item) != codexIcon || sourceAgentName(item) != "Codex"), "search item (%s %s) lost codex kind: kind=%q agent=%q", item.Kind, item.ID, item.SourceAgentKind, item.SourceAgent)
 	}
 }

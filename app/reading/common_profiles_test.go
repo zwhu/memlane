@@ -52,9 +52,7 @@ func TestCommonMemoryCRUDAndDraftProtection(t *testing.T) {
 		t.Fatalf("list: %+v %v", page, err)
 	}
 	item, err := c.Get(ctx, "doc")
-	if err != nil || item.Content != content || ProcessingStatus(CommonSaveStatus(item.PipelineStatus)) != "进行中" {
-		t.Fatalf("save and processing outcomes: %+v %v", item, err)
-	}
+	reqf(t, !(err != nil || item.Content != content || ProcessingStatus(CommonSaveStatus(item.PipelineStatus)) != "进行中"), "save and processing outcomes: %+v %v", item, err)
 	if _, err := c.Save(ctx, "doc", draft, BaselineSHA256("stale")); !errors.Is(err, ErrCommonChanged) || writes != 1 {
 		t.Fatalf("stale baseline wrote: %v, writes=%d", err, writes)
 	}
@@ -94,14 +92,10 @@ func TestProfilesAPIVerbatimImportManualCancelAndDelete(t *testing.T) {
 	c := ProfilesController{Client: client}
 	ctx := t.Context()
 	list, err := c.List(ctx)
-	if err != nil || len(list.Profiles) != 1 {
-		t.Fatalf("list: %+v %v", list, err)
-	}
+	reqf(t, !(err != nil || len(list.Profiles) != 1), "list: %+v %v", list, err)
 	p, savedBody, err := c.Get(ctx, list.Profiles[0].ID)
 	copied, ok := ProfileCopy(savedBody)
-	if err != nil || !ok || copied != body || UnwrapExportEnvelope(savedBody) != inner {
-		t.Fatalf("verbatim copy/unwrap: %q %v", savedBody, err)
-	}
+	reqf(t, !(err != nil || !ok || copied != body || UnwrapExportEnvelope(savedBody) != inner), "verbatim copy/unwrap: %q %v", savedBody, err)
 	if err := c.Act(ctx, p, "generate", "op", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +118,19 @@ func TestProfilesAPIVerbatimImportManualCancelAndDelete(t *testing.T) {
 	}
 	want := []string{"GET /api/profiles", "GET /api/profiles/codex", "POST /api/profiles/codex/import",
 		"POST /api/profiles/codex/cancel", "POST /api/profiles/codex/manual", "DELETE /api/profiles/codex"}
-	if !reflect.DeepEqual(calls, want) {
-		t.Fatalf("profile calls: got %v want %v", calls, want)
+	reqf(t, reflect.DeepEqual(calls, want), "profile calls: got %v want %v", calls, want)
+}
+
+func req(t *testing.T, cond bool, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatal(args...)
+	}
+}
+
+func reqf(t *testing.T, cond bool, format string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatalf(format, args...)
 	}
 }

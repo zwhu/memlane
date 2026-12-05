@@ -1,11 +1,14 @@
 package app
 
 import (
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/settings"
 )
 
@@ -109,8 +112,58 @@ func intPtr(v int) *int { return &v }
 func p1TempToken(t *testing.T) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(p, []byte("synthetic-management-test-token-"+p), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(p, []byte("synthetic-management-test-token-"+p), 0600))
 	return p
+}
+
+func writeJSON(w http.ResponseWriter, v any) error { return json.NewEncoder(w).Encode(v) }
+
+func assertHasText(t *testing.T, tt *ui.Tester, texts ...string) {
+	t.Helper()
+	for _, text := range texts {
+		if !tt.HasText(text) {
+			t.Fatalf("missing expected text %q", text)
+		}
+	}
+}
+
+func require(t *testing.T, cond bool, args ...any) {
+	t.Helper()
+	if !cond {
+		if len(args) == 0 {
+			t.Fatal("assertion failed")
+		}
+		t.Fatal(args...)
+	}
+}
+
+func requiref(t *testing.T, cond bool, format string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatalf(format, args...)
+	}
+}
+
+func requireNoErr(t *testing.T, err error, args ...any) {
+	t.Helper()
+	if err != nil {
+		if len(args) == 0 {
+			t.Fatal(err)
+		}
+		t.Fatal(append(args, err)...)
+	}
+}
+
+func check(t *testing.T, cond bool, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Error(args...)
+	}
+}
+
+func checkf(t *testing.T, cond bool, format string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Errorf(format, args...)
+	}
 }

@@ -22,7 +22,7 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 			deleteCalls.Add(1)
 			if failDelete.Load() {
 				w.WriteHeader(http.StatusInternalServerError)
-				_ = json.NewEncoder(w).Encode(map[string]any{"error": "delete_failed", "message": "后端删除失败"})
+				_ = writeJSON(w, map[string]any{"error": "delete_failed", "message": "后端删除失败"})
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -58,50 +58,30 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 	a.overviewState.DayTotal = 1
 
 	tt := ui.NewTester(a.View, 1200, 820)
-	if tt.HasText("原生记忆引擎提供 · 只读") || tt.HasText("原生记忆引擎提供") {
-		t.Fatal("project knowledge detail footer must not display retired engine attribution")
-	}
-	if !tt.HasText("复制正文") {
-		t.Fatal("project knowledge detail footer copy button missing")
-	}
+	require(t, !(tt.HasText("原生记忆引擎提供 · 只读") || tt.HasText("原生记忆引擎提供")), "project knowledge detail footer must not display retired engine attribution")
+	require(t, tt.HasText("复制正文"), "project knowledge detail footer copy button missing")
 
 	// Open confirmation dialog and verify agreed wording.
 	clickProjectUI(t, tt, "删除记忆")
-	if !tt.HasText("产生这条记忆的原始对话会保留。") || !tt.HasText("删除『Development runtime configur…』？") {
-		t.Fatalf("confirmation dialog wording missing: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("产生这条记忆的原始对话会保留。") || !tt.HasText("删除『Development runtime configur…』？")), "confirmation dialog wording missing: %v", tt.Texts())
 
 	// 1. Failing delete must keep item selected and in list, and display error.
 	authBefore := a.authEpoch
 	clickProjectUI(t, tt, "确认删除记忆")
 	drainReading(t, updates, func() bool { return !a.projectUI.DeleteBusy })
-	if deleteCalls.Load() != 1 || a.projectUI.DeleteError == "" {
-		t.Fatalf("expected failed delete with error, calls=%d err=%q", deleteCalls.Load(), a.projectUI.DeleteError)
-	}
-	if s.Selected == nil || len(s.Items) != 1 || a.overviewState.V2TotalKnowledge != 10 || a.authEpoch != authBefore {
-		t.Fatal("failed delete mutated UI state")
-	}
+	requiref(t, !(deleteCalls.Load() != 1 || a.projectUI.DeleteError == ""), "expected failed delete with error, calls=%d err=%q", deleteCalls.Load(), a.projectUI.DeleteError)
+	require(t, !(s.Selected == nil || len(s.Items) != 1 || a.overviewState.V2TotalKnowledge != 10 || a.authEpoch != authBefore), "failed delete mutated UI state")
 
 	// 2. Succeeding delete must remove item, sync overview + heatmap, and advance authEpoch.
 	failDelete.Store(false)
 	tt.Frame()
 	clickProjectUI(t, tt, "确认删除记忆")
 	drainReading(t, updates, func() bool { return !a.projectUI.DeleteBusy && a.projectUI.DeleteTarget == nil })
-	if deleteCalls.Load() != 2 {
-		t.Fatalf("expected 2 delete calls, got %d", deleteCalls.Load())
-	}
-	if s.Selected != nil || len(s.Items) != 0 || len(s.Knowledge.Catalog) != 0 {
-		t.Fatalf("deleted item remained in project pane: selected=%v items=%d catalog=%d", s.Selected, len(s.Items), len(s.Knowledge.Catalog))
-	}
-	if a.overviewState.V2TotalKnowledge != 9 || a.overviewState.V2DayBuckets[day] != 1 || a.overviewState.DayTotal != 0 || len(a.overviewState.DayItems) != 0 {
-		t.Fatalf("overview state not synced after delete: total=%d buckets=%v dayTotal=%d", a.overviewState.V2TotalKnowledge, a.overviewState.V2DayBuckets, a.overviewState.DayTotal)
-	}
-	if len(a.recent) != 1 || a.recent[0].ID != "other-doc" {
-		t.Fatalf("recent list not synced after delete: %+v", a.recent)
-	}
-	if a.authEpoch <= authBefore {
-		t.Fatalf("authEpoch did not advance: before=%d after=%d", authBefore, a.authEpoch)
-	}
+	requiref(t, deleteCalls.Load() == 2, "expected 2 delete calls, got %d", deleteCalls.Load())
+	requiref(t, !(s.Selected != nil || len(s.Items) != 0 || len(s.Knowledge.Catalog) != 0), "deleted item remained in project pane: selected=%v items=%d catalog=%d", s.Selected, len(s.Items), len(s.Knowledge.Catalog))
+	requiref(t, !(a.overviewState.V2TotalKnowledge != 9 || a.overviewState.V2DayBuckets[day] != 1 || a.overviewState.DayTotal != 0 || len(a.overviewState.DayItems) != 0), "overview state not synced after delete: total=%d buckets=%v dayTotal=%d", a.overviewState.V2TotalKnowledge, a.overviewState.V2DayBuckets, a.overviewState.DayTotal)
+	requiref(t, !(len(a.recent) != 1 || a.recent[0].ID != "other-doc"), "recent list not synced after delete: %+v", a.recent)
+	requiref(t, a.authEpoch > authBefore, "authEpoch did not advance: before=%d after=%d", authBefore, a.authEpoch)
 }
 
 func TestCommonDeleteSyncsOverviewHeatmapAndAuthEpoch(t *testing.T) {
@@ -143,16 +123,12 @@ func TestCommonDeleteSyncsOverviewHeatmapAndAuthEpoch(t *testing.T) {
 	a.deleteCommonKnowledge(commonDoc)
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
 
-	if deletedPath != "/api/common/cm-1" {
-		t.Fatalf("expected gateway DELETE /api/common/cm-1, got %q", deletedPath)
-	}
+	requiref(t, deletedPath == "/api/common/cm-1", "expected gateway DELETE /api/common/cm-1, got %q", deletedPath)
 	if a.overviewState.V2TotalKnowledge != 4 || len(a.overviewState.V2DayBuckets) != 0 || a.overviewState.DayTotal != 0 {
 		t.Fatalf("overview stats not synced after common delete: total=%d buckets=%v dayTotal=%d",
 			a.overviewState.V2TotalKnowledge, a.overviewState.V2DayBuckets, a.overviewState.DayTotal)
 	}
-	if a.authEpoch <= authBefore {
-		t.Fatalf("authEpoch did not advance on common delete: before=%d after=%d", authBefore, a.authEpoch)
-	}
+	requiref(t, a.authEpoch > authBefore, "authEpoch did not advance on common delete: before=%d after=%d", authBefore, a.authEpoch)
 }
 
 func TestReadingInvalidationClosesAllThreeLeaks(t *testing.T) {
@@ -232,12 +208,8 @@ func TestReadingInvalidationClosesAllThreeLeaks(t *testing.T) {
 		t.Fatalf("leak 3 userProfiles not closed: refreshCanceled=%v readCanceled=%v loaded=%v open=%v deleteOpen=%v draft=%q selected=%q",
 			profileRefreshCanceled, profileReadCanceled, a.userProfiles.Loaded, a.userProfiles.Open, a.userProfiles.DeleteOpen, a.userProfiles.Draft, a.userProfiles.Selected)
 	}
-	if len(a.recent) != 1 || a.recent[0].Dataset != "ds-2" {
-		t.Fatalf("leak 3 recent not filtered for ds-1: %+v", a.recent)
-	}
-	if a.projectUI.DeleteTarget != nil || a.projectUI.DeleteError != "" {
-		t.Fatalf("project delete dialog state not cleared on invalidation: %+v", a.projectUI)
-	}
+	requiref(t, !(len(a.recent) != 1 || a.recent[0].Dataset != "ds-2"), "leak 3 recent not filtered for ds-1: %+v", a.recent)
+	requiref(t, !(a.projectUI.DeleteTarget != nil || a.projectUI.DeleteError != ""), "project delete dialog state not cleared on invalidation: %+v", a.projectUI)
 }
 
 func TestDeleteSyncFencesOtherLoadingPane(t *testing.T) {
@@ -266,9 +238,7 @@ func TestDeleteSyncFencesOtherLoadingPane(t *testing.T) {
 
 	a.applyKnowledgeDocumentDeleted(deletedItem, true)
 
-	if !paneBCanceled {
-		t.Fatal("R1-04: in-flight load on visible pane B was not canceled")
-	}
+	require(t, paneBCanceled, "R1-04: in-flight load on visible pane B was not canceled")
 	if !overviewBootstrapCanceled || !overviewActivityCanceled ||
 		a.overviewState.Generation <= genBefore+1 || a.overviewState.ActivityRun <= actRunBefore {
 		t.Fatalf("R1-04: overview in-flight loading not reset and restarted on authEpoch++: bootCancel=%v actCancel=%v gen=%d/%d actRun=%d/%d",
@@ -281,7 +251,7 @@ func TestProjectDelete403ShowsErrorAfterInvalidation(t *testing.T) {
 	// R1-08: 403 on project delete must both invalidate reading AND show error on the page.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{"error": "forbidden", "message": "无权删除此记忆"})
+		_ = writeJSON(w, map[string]any{"error": "forbidden", "message": "无权删除此记忆"})
 	}))
 	defer server.Close()
 
@@ -300,16 +270,10 @@ func TestProjectDelete403ShowsErrorAfterInvalidation(t *testing.T) {
 	a.deleteProjectKnowledge(s, target)
 	drainReading(t, updates, func() bool { return !a.projectUI.DeleteBusy })
 
-	if s.Selected != nil {
-		t.Fatal("403 should have withdrawn selected item")
-	}
-	if !strings.Contains(s.Error, "删除失败") {
-		t.Fatalf("R1-08: expected visible page error after 403 invalidation, got %q", s.Error)
-	}
+	require(t, s.Selected == nil, "403 should have withdrawn selected item")
+	requiref(t, strings.Contains(s.Error, "删除失败"), "R1-08: expected visible page error after 403 invalidation, got %q", s.Error)
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("删除失败") {
-		t.Fatalf("R1-08: error message not rendered in empty state after 403: %v", tt.Texts())
-	}
+	requiref(t, tt.HasText("删除失败"), "R1-08: error message not rendered in empty state after 403: %v", tt.Texts())
 }
 
 func TestCredentialRotationAbortsConfirmAndDeletesWithoutPanic(t *testing.T) {
@@ -342,17 +306,13 @@ func TestCredentialRotationAbortsConfirmAndDeletesWithoutPanic(t *testing.T) {
 	a.commonEdit.DeleteTarget = Project{Dataset: "common-ds"}
 	a.Client.Config.ProjectControl.URL = "http://127.0.0.1:19991" // rotate endpoint/identity
 	a.confirmCommonDeletion()
-	if a.commonEdit.Busy || a.commonEdit.Delete != nil || requests.Load() != 0 {
-		t.Fatalf("R2-02: confirmCommonDeletion did not abort safely on rotation: busy=%v del=%v reqs=%d", a.commonEdit.Busy, a.commonEdit.Delete, requests.Load())
-	}
+	requiref(t, !(a.commonEdit.Busy || a.commonEdit.Delete != nil || requests.Load() != 0), "R2-02: confirmCommonDeletion did not abort safely on rotation: busy=%v del=%v reqs=%d", a.commonEdit.Busy, a.commonEdit.Delete, requests.Load())
 
 	// Case 2: deleteCommonKnowledge after rotation must not send DELETE.
 	a.page = "通用知识"
 	a.Client.Config.ProjectControl.URL = "http://127.0.0.1:19992"
 	a.deleteCommonKnowledge(commonDoc)
-	if a.commonEdit.Busy || requests.Load() != 0 {
-		t.Fatalf("R2-03: deleteCommonKnowledge sent DELETE after rotation: busy=%v reqs=%d", a.commonEdit.Busy, requests.Load())
-	}
+	requiref(t, !(a.commonEdit.Busy || requests.Load() != 0), "R2-03: deleteCommonKnowledge sent DELETE after rotation: busy=%v reqs=%d", a.commonEdit.Busy, requests.Load())
 
 	// Case 3: deleteProjectKnowledge after rotation must not send DELETE.
 	a.page, a.kind = "知识", "知识"
@@ -361,9 +321,7 @@ func TestCredentialRotationAbortsConfirmAndDeletesWithoutPanic(t *testing.T) {
 	a.projectUI.DeleteTarget = &target
 	a.Client.Config.ProjectControl.URL = "http://127.0.0.1:19993"
 	a.deleteProjectKnowledge(a.state(), target)
-	if a.projectUI.DeleteBusy || a.projectUI.DeleteTarget != nil || requests.Load() != 0 {
-		t.Fatalf("R2-03: deleteProjectKnowledge sent DELETE after rotation: busy=%v target=%v reqs=%d", a.projectUI.DeleteBusy, a.projectUI.DeleteTarget, requests.Load())
-	}
+	requiref(t, !(a.projectUI.DeleteBusy || a.projectUI.DeleteTarget != nil || requests.Load() != 0), "R2-03: deleteProjectKnowledge sent DELETE after rotation: busy=%v target=%v reqs=%d", a.projectUI.DeleteBusy, a.projectUI.DeleteTarget, requests.Load())
 }
 
 func TestCommonDeleteAuthEpochFenceAndReconcileNoDoubleDecrement(t *testing.T) {
@@ -404,24 +362,18 @@ func TestCommonDeleteAuthEpochFenceAndReconcileNoDoubleDecrement(t *testing.T) {
 	close(release)
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
 
-	if a.overviewState.V2TotalKnowledge != 5 {
-		t.Fatalf("R1-06: stale delete callback mutated overview total to %d", a.overviewState.V2TotalKnowledge)
-	}
+	requiref(t, a.overviewState.V2TotalKnowledge == 5, "R1-06: stale delete callback mutated overview total to %d", a.overviewState.V2TotalKnowledge)
 
 	// R1-09: reconciliation path (allowOptimisticStats=false) must not decrement V2TotalKnowledge.
 	a.applyKnowledgeDocumentDeleted(Item{ID: commonDoc.ID, Dataset: commonDoc.Dataset, Kind: "知识", Date: "2026-11-20"}, false)
-	if a.overviewState.V2TotalKnowledge != 5 {
-		t.Fatalf("R1-09: reconciliation double-decremented overview total to %d", a.overviewState.V2TotalKnowledge)
-	}
+	requiref(t, a.overviewState.V2TotalKnowledge == 5, "R1-09: reconciliation double-decremented overview total to %d", a.overviewState.V2TotalKnowledge)
 }
 
 func TestSubmittedCommonDraftVerifiesBySHA256AfterWithdrawal(t *testing.T) {
 	// R1-07: After withdrawal clears Draft plaintext, confirmGatewayCommon verifies via ExpectedSHA256.
 	draft := CommonDraft{Title: "Saved Title", Body: "Saved Body", Category: "preference"}
 	formatted, err := draft.FormatDocument()
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/common/doc-sha" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -448,9 +400,7 @@ func TestSubmittedCommonDraftVerifiesBySHA256AfterWithdrawal(t *testing.T) {
 	}
 	// Pass an empty Draft (as after withdrawCommonEditor).
 	doc, msg, err := confirmGatewayCommon(t.Context(), client, Project{Dataset: "common-ds"}, receipt, CommonDraft{})
-	if err != nil || doc.ID != "doc-sha" || !strings.Contains(msg, "已核对") {
-		t.Fatalf("R1-07: expected SHA-256 verification to succeed after draft withdrawal: doc=%+v msg=%q err=%v", doc, msg, err)
-	}
+	requiref(t, !(err != nil || doc.ID != "doc-sha" || !strings.Contains(msg, "已核对")), "R1-07: expected SHA-256 verification to succeed after draft withdrawal: doc=%+v msg=%q err=%v", doc, msg, err)
 }
 
 func sha256SumTrimmed(s string) [32]byte {

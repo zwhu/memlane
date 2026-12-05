@@ -212,7 +212,7 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 				}
 				ui.Spacer(c)
 				homeLink(c, "显示全部记忆", func() {
-					s.Knowledge.RecallFilter, s.Knowledge.RecallAgentID, s.Knowledge.RecallEventID = nil, "", ""
+					clearRecallFilter(s)
 					a.reorderKnowledge(s)
 				})
 				homeLink(c, "返回动态", func() { a.navigate("总览", 0) })

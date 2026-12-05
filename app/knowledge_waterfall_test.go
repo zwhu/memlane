@@ -24,16 +24,12 @@ func TestKnowledgeFeedFiltersBeforeBatchAndKeepsScroll(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/projects/p/knowledge":
 			q := r.URL.Query()
-			if q.Get("limit") != "30" {
-				t.Error("knowledge pages must request a bounded result", q)
-			}
+			check(t, q.Get("limit") == "30", "knowledge pages must request a bounded result", q)
 			start, err := strconv.Atoi(q.Get("cursor"))
-			if q.Has("cursor") && err != nil {
-				t.Error("invalid cursor", q)
-			}
+			check(t, !(q.Has("cursor") && err != nil), "invalid cursor", q)
 			end := min(start+30, 85)
 			resp := v2ProjectKnowledgeResponse{DatasetID: "dataset", TotalFiltered: 85, HasMore: end < 85}
 			if resp.HasMore {
@@ -44,11 +40,11 @@ func TestKnowledgeFeedFiltersBeforeBatchAndKeepsScroll(t *testing.T) {
 					DocID: fmt.Sprint(2*n + 1), DatasetID: "dataset", UpdatedAt: "v1", PreviewText: preview,
 				})
 			}
-			json.NewEncoder(w).Encode(resp)
+			writeJSON(w, resp)
 		default:
 			if r.URL.Path == "/v1/datasets/dataset/documents/1/body" {
 				body := preview
-				json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: "1", DatasetID: "dataset", Body: &body})
+				writeJSON(w, v2DocumentBodyResponse{ID: "1", DatasetID: "dataset", Body: &body})
 				return
 			}
 			http.NotFound(w, r)
@@ -74,42 +70,28 @@ func TestKnowledgeFeedFiltersBeforeBatchAndKeepsScroll(t *testing.T) {
 		return true
 	}
 	drainReading(t, updates, ready)
-	if len(s.Items) != 30 || s.Knowledge.TotalFiltered != 85 || len(s.Knowledge.Catalog) != 0 || !s.More {
-		t.Fatalf("first batch=%d total=%d more=%v", len(s.Items), s.Knowledge.TotalFiltered, s.More)
-	}
+	requiref(t, !(len(s.Items) != 30 || s.Knowledge.TotalFiltered != 85 || len(s.Knowledge.Catalog) != 0 || !s.More), "first batch=%d total=%d more=%v", len(s.Items), s.Knowledge.TotalFiltered, s.More)
 	first := s.Items[0].Key()
 	a.appendKnowledgeBatch(s)
 	drainReading(t, updates, ready)
-	if len(s.Items) != 60 || s.ListScroll.Y != 80 || s.Items[0].Key() != first {
-		t.Fatal("append replaced batch or lost scroll")
-	}
+	require(t, !(len(s.Items) != 60 || s.ListScroll.Y != 80 || s.Items[0].Key() != first), "append replaced batch or lost scroll")
 	a.appendKnowledgeBatch(s)
 	drainReading(t, updates, ready)
 	seen := map[string]bool{}
 	for _, i := range s.Items {
-		if seen[i.Key()] || !documentKnowledge(*i.Document) {
-			t.Fatal("duplicate or raw material in feed")
-		}
+		require(t, !(seen[i.Key()] || !documentKnowledge(*i.Document)), "duplicate or raw material in feed")
 		seen[i.Key()] = true
 	}
-	if len(seen) != 85 || s.More {
-		t.Fatal("final batch incomplete")
-	}
+	require(t, !(len(seen) != 85 || s.More), "final batch incomplete")
 	a.loadKnowledgeFeed(s)
 	drainReading(t, updates, ready)
-	if len(s.Items) != 30 || s.Knowledge.TotalFiltered != 85 || !s.More || s.Items[0].Key() != first || s.ListScroll.Y != 80 || s.Items[0].Preview != preview {
-		t.Fatal("refresh lost content, range or position")
-	}
+	require(t, !(len(s.Items) != 30 || s.Knowledge.TotalFiltered != 85 || !s.More || s.Items[0].Key() != first || s.ListScroll.Y != 80 || s.Items[0].Preview != preview), "refresh lost content, range or position")
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if s.Selected == nil || knowledgeCardBody(*s.Selected) != preview {
-		t.Fatalf("selected detail did not retain its official body: selected=%+v error=%q", s.Selected, s.Error)
-	}
+	requiref(t, !(s.Selected == nil || knowledgeCardBody(*s.Selected) != preview), "selected detail did not retain its official body: selected=%+v error=%q", s.Selected, s.Error)
 	// Official denial must remove full text and copy eligibility.
 	a.InvalidateReading("dataset")
 	for _, i := range s.Items {
-		if i.BodyLoaded || i.Preview != "" || knowledgeCardBody(i) != "" {
-			t.Fatal("revoked content retained")
-		}
+		require(t, !(i.BodyLoaded || i.Preview != "" || knowledgeCardBody(i) != ""), "revoked content retained")
 	}
 }
 
@@ -131,27 +113,19 @@ func TestKnowledgeThreePaneSelectionCopyAndScroll(t *testing.T) {
 		tt := ui.NewTester(a.View, wh[0], wh[1])
 		fixtureImage(t, tt, fmt.Sprintf("knowledge-three-pane-%d", wh[0]))
 		for _, obsolete := range []string{"最近知识", "最近更新", "上一页", "下一页", "展开完整标题", "搜索当前内容"} {
-			if tt.HasText(obsolete) {
-				t.Fatalf("obsolete control %s", obsolete)
-			}
+			requiref(t, !(tt.HasText(obsolete)), "obsolete control %s", obsolete)
 		}
 		clickProjectUI(t, tt, "复制正文")
-		if tt.Clipboard() != knowledgeCardBody(s.Items[0]) {
-			t.Fatal("copy did not use complete visible statement")
-		}
+		require(t, tt.Clipboard() == knowledgeCardBody(s.Items[0]), "copy did not use complete visible statement")
 		if _, ok := tt.Find("记忆列表"); !ok {
 			t.Fatal("three-pane list missing")
 		}
-		if a.page != "知识" || a.kind != "知识" {
-			t.Fatal("copy navigated away")
-		}
+		require(t, !(a.page != "知识" || a.kind != "知识"), "copy navigated away")
 		s.ListScroll.Y = min(float32(100), s.ListScroll.MaxY)
 		tt.Frame()
 		beforeScroll := s.ListScroll.Y
 		clickProjectUI(t, tt, knowledgeCardBody(s.Items[4]))
-		if s.Selected == nil || s.Selected.ID != "4" || s.ListScroll.Y != beforeScroll {
-			t.Fatalf("selecting visible item changed feed scroll: sel=%v scroll=%v before=%v", s.Selected, s.ListScroll.Y, beforeScroll)
-		}
+		requiref(t, !(s.Selected == nil || s.Selected.ID != "4" || s.ListScroll.Y != beforeScroll), "selecting visible item changed feed scroll: sel=%v scroll=%v before=%v", s.Selected, s.ListScroll.Y, beforeScroll)
 	}
 }
 
@@ -168,7 +142,7 @@ func TestKnowledgeFeedRejectsLateProjectReply(t *testing.T) {
 			close(started)
 		}
 		<-release
-		json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{Items: []v2KnowledgeItem{{DocID: "old", DatasetID: "dataset"}}})
+		writeJSON(w, v2ProjectKnowledgeResponse{Items: []v2KnowledgeItem{{DocID: "old", DatasetID: "dataset"}}})
 	}))
 	defer server.Close()
 	a := New(Config{ServiceURL: server.URL, ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Dataset: "dataset"}}}, nil)
@@ -186,9 +160,7 @@ func TestKnowledgeFeedRejectsLateProjectReply(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("missing callback")
 	}
-	if s.Loaded || len(s.Items) != 0 {
-		t.Fatal("late old-project catalog applied")
-	}
+	require(t, !(s.Loaded || len(s.Items) != 0), "late old-project catalog applied")
 }
 
 func TestKnowledgeThreePaneAsyncHydrationUpdatesListAndReader(t *testing.T) {
@@ -212,9 +184,7 @@ func TestKnowledgeThreePaneAsyncHydrationUpdatesListAndReader(t *testing.T) {
 	}
 	s.Selected = &s.Items[0]
 	tt.Frame()
-	if !tt.HasText("水合完成条目 0 正文") || !tt.HasText("水合完成条目 4 正文") {
-		t.Fatal("hydrated bodies missing in three-pane list")
-	}
+	require(t, !(!tt.HasText("水合完成条目 0 正文") || !tt.HasText("水合完成条目 4 正文")), "hydrated bodies missing in three-pane list")
 	fixtureImage(t, tt, "three-pane-hydrated")
 }
 
@@ -233,17 +203,13 @@ func TestKnowledgeThreePanePendingAppendKeepsExistingRows(t *testing.T) {
 	s.Selected = &s.Items[0]
 	tt := ui.NewTester(a.View, 1200, 820)
 	before, ok := tt.Find(knowledgeCardBody(s.Items[0]))
-	if !ok {
-		t.Fatal("existing row missing")
-	}
+	require(t, ok, "existing row missing")
 	for n := 5; n < 10; n++ {
 		s.Items = append(s.Items, Item{ID: fmt.Sprint(n), Dataset: "ds", Kind: "知识", ReadingState: "pending"})
 	}
 	tt.Frame()
 	after, _ := tt.Find(knowledgeCardBody(s.Items[0]))
-	if after != before {
-		t.Fatalf("pending append moved an existing row: %+v -> %+v", before, after)
-	}
+	requiref(t, after == before, "pending append moved an existing row: %+v -> %+v", before, after)
 	for n := 5; n < 10; n++ {
 		s.Items[n].Body = fmt.Sprintf("条目%d 新批次完成。", n)
 		s.Items[n].BodyLoaded = true
@@ -251,18 +217,14 @@ func TestKnowledgeThreePanePendingAppendKeepsExistingRows(t *testing.T) {
 	}
 	tt.Frame()
 	final, _ := tt.Find(knowledgeCardBody(s.Items[0]))
-	if final != before {
-		t.Fatalf("completed append moved an existing row: %+v -> %+v", before, final)
-	}
+	requiref(t, final == before, "completed append moved an existing row: %+v -> %+v", before, final)
 }
 
 func TestKnowledgeCardRecallsUseExistingReceiptsAndDistinguishUnknown(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.Method != "GET" || r.URL.Path != "/v1/knowledge/recalls" {
-			t.Error("card statistics invoked a write or retrieval")
-		}
+		check(t, !(r.Method != "GET" || r.URL.Path != "/v1/knowledge/recalls"), "card statistics invoked a write or retrieval")
 		if r.URL.Query().Get("document_id") == "failed" {
 			w.WriteHeader(503)
 			return
@@ -271,13 +233,11 @@ func TestKnowledgeCardRecallsUseExistingReceiptsAndDistinguishUnknown(t *testing
 		if r.URL.Query().Get("document_id") == "zero" {
 			count = 0
 		}
-		json.NewEncoder(w).Encode(KnowledgeRecallStats{Count: count, StartedAt: "2026-11-14T02:00:00Z"})
+		writeJSON(w, KnowledgeRecallStats{Count: count, StartedAt: "2026-11-14T02:00:00Z"})
 	}))
 	defer server.Close()
 	token := filepath.Join(t.TempDir(), "manager.token")
-	if err := os.WriteFile(token, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0600))
 	a := New(Config{Projects: []Project{{ID: "p", Dataset: "ds"}}, ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
 	a.page, a.kind = "知识", "知识"
 	a.syncReadingIdentity()
@@ -291,33 +251,21 @@ func TestKnowledgeCardRecallsUseExistingReceiptsAndDistinguishUnknown(t *testing
 	for n, want := range []string{"召回 7", "召回 0", "召回 —"} {
 		label, tip := knowledgeCardRecall(s.Items[n])
 		if n == 2 {
-			if tip != "已记录的检索命中次数尚未读到，请稍后重试。" {
-				t.Fatal("missing default-value explanation")
-			}
+			require(t, tip == "已记录的检索命中次数尚未读到，请稍后重试。", "missing default-value explanation")
 		} else {
 			wantTip := "已记录的检索命中次数（仅统计已落账的 Agent 检索命中，人工阅读不计入；统计写入失败不阻断召回）。自 " + displayDate("2026-11-14T02:00:00Z") + " 起记录，旧历史不补算。"
-			if tip != wantTip {
-				t.Fatalf("card %d: tooltip lost full specification: got %q want %q", n, tip, wantTip)
-			}
+			requiref(t, tip == wantTip, "card %d: tooltip lost full specification: got %q want %q", n, tip, wantTip)
 		}
-		if label != want {
-			t.Fatalf("card %d: %s, want %s", n, label, want)
-		}
+		requiref(t, label == want, "card %d: %s, want %s", n, label, want)
 	}
 	a.loadKnowledgeCardRecalls(s)
-	if calls.Load() != 3 {
-		t.Fatal("repaint retried every statistic")
-	}
+	require(t, calls.Load() == 3, "repaint retried every statistic")
 	s.Items = append(s.Items, Item{ID: "new-card", Dataset: "ds", Kind: "知识"})
 	a.loadKnowledgeCardRecalls(s)
 	drainReading(t, updates, func() bool { return s.Knowledge.RecallPending == 0 })
-	if calls.Load() != 4 {
-		t.Fatal("new batch reloaded previously checked statistics")
-	}
+	require(t, calls.Load() == 4, "new batch reloaded previously checked statistics")
 	a.InvalidateReading("ds")
-	if s.Items[0].RecallStats != nil {
-		t.Fatal("invalidated card retained statistics")
-	}
+	require(t, s.Items[0].RecallStats == nil, "invalidated card retained statistics")
 }
 
 func TestKnowledgeCardRecallShortLabelAndFullTooltip(t *testing.T) {
@@ -332,9 +280,7 @@ func TestKnowledgeCardRecallShortLabelAndFullTooltip(t *testing.T) {
 		},
 	}
 	label, tip := knowledgeCardRecall(item)
-	if label != "召回 4" {
-		t.Fatalf("got label %q, want %q", label, "召回 4")
-	}
+	requiref(t, label == "召回 4", "got label %q, want %q", label, "召回 4")
 	for _, want := range []string{
 		"已记录的检索命中次数",
 		"仅统计已落账的 Agent 检索命中",
@@ -342,9 +288,7 @@ func TestKnowledgeCardRecallShortLabelAndFullTooltip(t *testing.T) {
 		"自 " + displayDate("2026-11-14T02:00:00Z") + " 起记录",
 		"最近命中：" + displayDate("2026-11-21T08:30:00Z"),
 	} {
-		if !strings.Contains(tip, want) {
-			t.Fatalf("tooltip %q missing %q", tip, want)
-		}
+		requiref(t, strings.Contains(tip, want), "tooltip %q missing %q", tip, want)
 	}
 	item.RecallStats = &KnowledgeRecallStats{Count: 0, StartedAt: "2026-11-14T02:00:00Z"}
 	if label, tip := knowledgeCardRecall(item); label != "召回 0" || !strings.Contains(tip, "已记录的检索命中次数") {
@@ -433,101 +377,61 @@ func TestKnowledgeCardMetadataRowFitsNarrowAndDefaultPane(t *testing.T) {
 			tt.Frame()
 
 			paneRect, ok := tt.Find("项目列表头部")
-			if !ok {
-				t.Fatal("list pane header missing")
-			}
+			require(t, ok, "list pane header missing")
 			paneRight := paneRect.X + paneRect.W
 
 			recallRect, ok := tt.Find("召回 4")
-			if !ok {
-				t.Fatal("compact recall label '召回 4' missing")
-			}
+			require(t, ok, "compact recall label '召回 4' missing")
 			dateHitRect, ok := tt.Find("2026-11-21")
-			if !ok {
-				t.Fatal("date '2026-11-21' missing")
-			}
+			require(t, ok, "date '2026-11-21' missing")
 			dateLongRect, ok := tt.Find("2026-11-20")
-			if !ok {
-				t.Fatal("date '2026-11-20' missing for extra-long category card")
-			}
+			require(t, ok, "date '2026-11-20' missing for extra-long category card")
 			catRect, ok := tt.Find("代码位置与关联")
-			if !ok {
-				t.Fatal("category chip '代码位置与关联' missing")
-			}
+			require(t, ok, "category chip '代码位置与关联' missing")
 			sortRect, ok := tt.Find("按召回次数")
-			if !ok {
-				t.Fatal("short sort label '按召回次数' missing")
-			}
+			require(t, ok, "short sort label '按召回次数' missing")
 
-			if dateHitRect.W < 55 {
-				t.Fatalf("date '2026-11-21' unexpectedly narrow/truncated: %+v", dateHitRect)
-			}
-			if dateHitRect.X+dateHitRect.W > paneRight+0.5 {
-				t.Fatalf("date '2026-11-21' overflowed list pane right edge %.1f: %+v", paneRight, dateHitRect)
-			}
-			if dateLongRect.W < 55 || dateLongRect.X+dateLongRect.W > paneRight+0.5 {
-				t.Fatalf("date '2026-11-20' clipped or overflowed with long category (paneRight=%.1f): %+v", paneRight, dateLongRect)
-			}
-			if recallRect.X+recallRect.W > dateHitRect.X-4 {
-				t.Fatalf("recall chip %+v squeezed/overlapped date %+v", recallRect, dateHitRect)
-			}
-			if catRect.X+catRect.W > dateHitRect.X-4 {
-				t.Fatalf("category chip %+v squeezed/overlapped date %+v", catRect, dateHitRect)
-			}
-			if sortRect.X+sortRect.W > paneRight+0.5 {
-				t.Fatalf("sort dropdown %+v overflowed list pane right edge %.1f", sortRect, paneRight)
-			}
+			requiref(t, dateHitRect.W >= 55, "date '2026-11-21' unexpectedly narrow/truncated: %+v", dateHitRect)
+			requiref(t, dateHitRect.X+dateHitRect.W <= paneRight+0.5, "date '2026-11-21' overflowed list pane right edge %.1f: %+v", paneRight, dateHitRect)
+			requiref(t, !(dateLongRect.W < 55 || dateLongRect.X+dateLongRect.W > paneRight+0.5), "date '2026-11-20' clipped or overflowed with long category (paneRight=%.1f): %+v", paneRight, dateLongRect)
+			requiref(t, recallRect.X+recallRect.W <= dateHitRect.X-4, "recall chip %+v squeezed/overlapped date %+v", recallRect, dateHitRect)
+			requiref(t, catRect.X+catRect.W <= dateHitRect.X-4, "category chip %+v squeezed/overlapped date %+v", catRect, dateHitRect)
+			requiref(t, sortRect.X+sortRect.W <= paneRight+0.5, "sort dropdown %+v overflowed list pane right edge %.1f", sortRect, paneRight)
 
 			// Verify filter toolbar still keeps sort trigger inside pane even with longest category selected.
 			a.state().Knowledge.CategoryFilter = "代码位置与关联"
 			a.reorderKnowledge(a.state())
 			tt.Frame()
 			sortBtnRect, ok := tt.Find("记忆排序")
-			if !ok {
-				t.Fatal("sort dropdown button missing after selecting long category")
-			}
-			if sortBtnRect.X+sortBtnRect.W > paneRight+0.5 {
-				t.Fatalf("sort dropdown button %+v overflowed paneRight %.1f with long category filter", sortBtnRect, paneRight)
-			}
+			require(t, ok, "sort dropdown button missing after selecting long category")
+			requiref(t, sortBtnRect.X+sortBtnRect.W <= paneRight+0.5, "sort dropdown button %+v overflowed paneRight %.1f with long category filter", sortBtnRect, paneRight)
 		})
 	}
 }
 
 func TestKnowledgeRecallOfficialIdentityAndDisplay(t *testing.T) {
 	token := filepath.Join(t.TempDir(), "control.token")
-	if err := os.WriteFile(token, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0600))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/knowledge/recalls" || r.URL.Query().Get("dataset_id") != "dataset" || r.URL.Query().Get("document_id") != "document" || r.Header.Get("Authorization") != "Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
-			t.Error("wrong stats identity")
-		}
-		json.NewEncoder(w).Encode(KnowledgeRecallStats{Count: 7, StartedAt: "2026-11-14T02:00:00Z"})
+		check(t, !(r.URL.Path != "/v1/knowledge/recalls" || r.URL.Query().Get("dataset_id") != "dataset" || r.URL.Query().Get("document_id") != "document" || r.Header.Get("Authorization") != "Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "wrong stats identity")
+		writeJSON(w, KnowledgeRecallStats{Count: 7, StartedAt: "2026-11-14T02:00:00Z"})
 	}))
 	defer server.Close()
 	i := Item{Dataset: "dataset", ID: "document", Kind: "知识"}
 	stats, err := (ProjectControlClient{Config: ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}).knowledgeRecall(context.Background(), i)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	i.RecallStats = stats
 	tt := ui.NewTester(func(c *ui.Context) { knowledgeRecallLabel(c, i) }, 500, 100)
-	if !tt.HasText("召回 7") {
-		t.Fatal("count absent")
-	}
+	require(t, tt.HasText("召回 7"), "count absent")
 	if _, tip := knowledgeCardRecall(i); tip == "" || tip == "召回 7" {
 		t.Fatalf("full tooltip absent: %q", tip)
 	}
 	i.RecallStats = nil
 	tt = ui.NewTester(func(c *ui.Context) { knowledgeRecallLabel(c, i) }, 500, 100)
-	if !tt.HasText("召回 —") {
-		t.Fatal("unknown count displayed as zero")
-	}
+	require(t, tt.HasText("召回 —"), "unknown count displayed as zero")
 	i.Kind = "原始记录"
 	tt = ui.NewTester(func(c *ui.Context) { knowledgeRecallLabel(c, i) }, 500, 100)
-	if tt.HasText("召回 —") {
-		t.Fatal("raw records counted as knowledge")
-	}
+	require(t, !(tt.HasText("召回 —")), "raw records counted as knowledge")
 }
 
 func recallSortFixture() (*App, *pane) {
@@ -550,25 +454,17 @@ func recallSortFixture() (*App, *pane) {
 
 func TestRecallSortIncludesUndisplayedCatalogAndStableTimeTies(t *testing.T) {
 	a, s := recallSortFixture()
-	if len(s.Items) != knowledgeBatch {
-		t.Fatal("fixture did not paginate")
-	}
+	require(t, len(s.Items) == knowledgeBatch, "fixture did not paginate")
 	s.Knowledge.SortByRecalls = true
 	a.reorderKnowledge(s)
-	if s.Items[0].ID != "44" || !s.More {
-		t.Fatal("sorted only displayed batch")
-	}
+	require(t, !(s.Items[0].ID != "44" || !s.More), "sorted only displayed batch")
 	s.ListScroll.Y = 120
 	s.Knowledge.SortByRecalls = false
 	a.reorderKnowledge(s)
-	if s.ListScroll.Y != 0 || s.Items[0].Date != "2026-11-27" {
-		t.Fatal("time order or scroll reset failed")
-	}
+	require(t, !(s.ListScroll.Y != 0 || s.Items[0].Date != "2026-11-27"), "time order or scroll reset failed")
 	s.Knowledge.RecallFilter = map[string]bool{"44": true, "40": true}
 	a.reorderKnowledge(s)
-	if len(s.Items) != 2 || s.More {
-		t.Fatal("recall event filter leaked unrelated memories")
-	}
+	require(t, !(len(s.Items) != 2 || s.More), "recall event filter leaked unrelated memories")
 }
 
 func TestRecallActivityFiltersExactReceiptsWithoutRunningRetrieval(t *testing.T) {
@@ -580,41 +476,27 @@ func TestRecallActivityFiltersExactReceiptsWithoutRunningRetrieval(t *testing.T)
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Children(func() { a.overviewActivities(c, time.Now()) })
 	}, 400, 300)
-	if tt.HasText("查看 2 条记忆") {
-		t.Fatal("redundant recall link line should not appear in V4 overview activity")
-	}
+	require(t, !(tt.HasText("查看 2 条记忆")), "redundant recall link line should not appear in V4 overview activity")
 	clickProjectUI(t, tt, "Codex 自动召回 · 项目 · 2 条记忆")
-	if a.page != "知识" || len(s.Items) != 2 || !s.Knowledge.RecallFilter["44"] {
-		t.Fatal("activity failed to locate exact cards")
-	}
+	require(t, !(a.page != "知识" || len(s.Items) != 2 || !s.Knowledge.RecallFilter["44"]), "activity failed to locate exact cards")
 	for _, i := range s.Items {
-		if i.ID != "44" && i.ID != "40" {
-			t.Fatal("unrelated card present")
-		}
+		require(t, !(i.ID != "44" && i.ID != "40"), "unrelated card present")
 	}
 	a.navigate("知识", 0)
-	if len(s.Knowledge.RecallFilter) != 0 {
-		t.Fatal("temporary recall filter survived normal navigation")
-	}
+	require(t, len(s.Knowledge.RecallFilter) == 0, "temporary recall filter survived normal navigation")
 }
 
 func TestRecallActivityReplacesGenericSuccessWithExactReceiptIDs(t *testing.T) {
 	rows := []overviewEvent{{Key: "raw", State: "已完成", Record: activityRow{Operation: "recall"}}, {Key: "failure", State: "失败", Record: activityRow{Operation: "recall"}}}
 	receipts := []RecallEvent{{ID: "one", AgentID: "a", AgentKind: "codex", Channel: "automatic", Received: "2026-11-18T01:00:00Z", Hits: []RecallHit{{Dataset: "dataset", Document: "44"}}}, {ID: "one", AgentID: "b", AgentKind: "pi", Received: "2026-11-18T01:00:00Z", Hits: []RecallHit{{Dataset: "dataset", Document: "40"}}}}
 	merged, _ := mergeRecallActivity(rows, receipts, []Project{{Name: "项目", Dataset: "dataset"}}, 50)
-	if len(merged) != 3 {
-		t.Fatal("duplicated raw successful calls or dropped failed calls")
-	}
+	require(t, len(merged) == 3, "duplicated raw successful calls or dropped failed calls")
 	keys := map[string]bool{}
 	for _, row := range merged {
-		if keys[row.Key] {
-			t.Fatal("receipt identities merged")
-		}
+		require(t, !(keys[row.Key]), "receipt identities merged")
 		keys[row.Key] = true
 	}
-	if keys["raw"] {
-		t.Fatal("request success counted as a delivered recall")
-	}
+	require(t, !(keys["raw"]), "request success counted as a delivered recall")
 }
 
 func knowledgeTestDoc(id string) Document {
@@ -644,7 +526,7 @@ func TestKnowledgeCatalogVersionWithdrawsOnlyChangedBody(t *testing.T) {
 		case "/api/knowledge/ds-1/doc/body":
 			close(bodyStarted)
 			<-releaseBody
-			_ = json.NewEncoder(w).Encode(api.DocumentBody{DatasetID: doc.Dataset, DocumentID: doc.ID, Content: content})
+			_ = writeJSON(w, api.DocumentBody{DatasetID: doc.Dataset, DocumentID: doc.ID, Content: content})
 		default:
 			http.NotFound(w, r)
 		}
@@ -660,9 +542,7 @@ func TestKnowledgeCatalogVersionWithdrawsOnlyChangedBody(t *testing.T) {
 	}
 	a.verifySelectedKnowledgeVersion(s)
 	apply()
-	if s.Selected == nil || !s.Selected.BodyLoaded || s.Selected.Body != "旧正文" {
-		t.Fatal("catalog-only change unmounted the valid selected body")
-	}
+	require(t, !(s.Selected == nil || !s.Selected.BodyLoaded || s.Selected.Body != "旧正文"), "catalog-only change unmounted the valid selected body")
 	hash, content = "new", "新正文"
 	a.verifySelectedKnowledgeVersion(s)
 	apply()
@@ -671,9 +551,7 @@ func TestKnowledgeCatalogVersionWithdrawsOnlyChangedBody(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("updated body did not start loading")
 	}
-	if s.Selected == nil || s.Selected.BodyLoaded || s.Selected.Body != "" {
-		t.Fatal("previous version stayed copyable while the new body was loading")
-	}
+	require(t, !(s.Selected == nil || s.Selected.BodyLoaded || s.Selected.Body != ""), "previous version stayed copyable while the new body was loading")
 }
 
 func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
@@ -699,7 +577,7 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 			cursor := q.Get("cursor")
 			if cursor == "bad-cursor" {
 				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_cursor"})
+				_ = writeJSON(w, map[string]string{"error": "invalid_cursor"})
 				return
 			}
 			pageIdx := 0
@@ -754,13 +632,9 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 	s := a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading && !s.Reading })
 
-	if len(s.Knowledge.Catalog) != 0 {
-		t.Fatalf("expected empty client Catalog in V2Mode, got %d", len(s.Knowledge.Catalog))
-	}
+	requiref(t, len(s.Knowledge.Catalog) == 0, "expected empty client Catalog in V2Mode, got %d", len(s.Knowledge.Catalog))
 	baseTotal, counts := a.knowledgeCategoryCounts(s)
-	if baseTotal != 450 || counts["踩坑经验"] != 300 {
-		t.Fatalf("unexpected server category counts: total=%d counts=%v", baseTotal, counts)
-	}
+	requiref(t, !(baseTotal != 450 || counts["踩坑经验"] != 300), "unexpected server category counts: total=%d counts=%v", baseTotal, counts)
 
 	// Seed per-item measurement & scroll state for early items to verify eviction.
 	s.Knowledge.Measurements = map[string]knowledgeCardMeasurement{s.Items[0].Key(): {Height: 80}}
@@ -772,12 +646,8 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 		a.appendKnowledgeBatch(s)
 		drainReading(t, updates, func() bool { return !s.Knowledge.Appending })
 	}
-	if len(s.Items) != maxActiveListItems {
-		t.Fatalf("expected sliding window cap %d, got %d", maxActiveListItems, len(s.Items))
-	}
-	if s.Items[len(s.Items)-1].ID != "k-0449" {
-		t.Fatalf("expected tail item k-0449, got %s", s.Items[len(s.Items)-1].ID)
-	}
+	requiref(t, len(s.Items) == maxActiveListItems, "expected sliding window cap %d, got %d", maxActiveListItems, len(s.Items))
+	requiref(t, s.Items[len(s.Items)-1].ID == "k-0449", "expected tail item k-0449, got %s", s.Items[len(s.Items)-1].ID)
 	if _, stillMeasured := s.Knowledge.Measurements[firstKey]; stillMeasured {
 		t.Fatalf("expected evicted item %s pruned from Measurements", firstKey)
 	}
@@ -789,9 +659,7 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 	drainReading(t, updates, func() bool {
 		return !s.Knowledge.Appending && !s.Loading && len(s.Items) == 30 && s.Items[0].ID == "k-0000"
 	})
-	if !s.Knowledge.V2Mode || s.Error != "" {
-		t.Fatalf("expected invalid_cursor to reset cleanly to page 1 in V2Mode, v2=%v err=%q", s.Knowledge.V2Mode, s.Error)
-	}
+	requiref(t, !(!s.Knowledge.V2Mode || s.Error != ""), "expected invalid_cursor to reset cleanly to page 1 in V2Mode, v2=%v err=%q", s.Knowledge.V2Mode, s.Error)
 
 	// Verify openRecalledCards sends paired recall_agent_id + recall_event_id.
 	a.openRecalledCards(RecallEvent{
@@ -804,7 +672,5 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 	mu.Lock()
 	gotAgent, gotEvent := sawRecallAgent, sawRecallEvent
 	mu.Unlock()
-	if gotAgent != "ag-codex" || gotEvent != "ev-99" {
-		t.Fatalf("expected paired recall_agent_id/recall_event_id, got agent=%q event=%q", gotAgent, gotEvent)
-	}
+	requiref(t, !(gotAgent != "ag-codex" || gotEvent != "ev-99"), "expected paired recall_agent_id/recall_event_id, got agent=%q event=%q", gotAgent, gotEvent)
 }

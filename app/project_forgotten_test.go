@@ -26,18 +26,12 @@ func TestProjectForgottenBoxLegacy404DegradesCalmly(t *testing.T) {
 	a.loadForgottenMemories(s, false)
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading })
 
-	if s.Error != "" || !s.ForgottenUnsupported || len(s.Items) != 0 {
-		t.Fatalf("legacy 404 did not degrade cleanly: err=%q unsupported=%v items=%d", s.Error, s.ForgottenUnsupported, len(s.Items))
-	}
+	requiref(t, !(s.Error != "" || !s.ForgottenUnsupported || len(s.Items) != 0), "legacy 404 did not degrade cleanly: err=%q unsupported=%v items=%d", s.Error, s.ForgottenUnsupported, len(s.Items))
 
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
-	if !tt.HasText("遗忘盒子") || !tt.HasText("暂无已遗忘记忆") {
-		t.Fatalf("expected calm empty state for 404 legacy backend, texts=%v", tt.Texts())
-	}
-	if tt.HasText("读取未完成") {
-		t.Fatalf("404 legacy backend must not show an error banner")
-	}
+	requiref(t, !(!tt.HasText("遗忘盒子") || !tt.HasText("暂无已遗忘记忆")), "expected calm empty state for 404 legacy backend, texts=%v", tt.Texts())
+	requiref(t, !(tt.HasText("读取未完成")), "404 legacy backend must not show an error banner")
 }
 
 func TestProjectForgottenBoxViewAndRestoreConfirmation(t *testing.T) {
@@ -65,7 +59,7 @@ func TestProjectForgottenBoxViewAndRestoreConfirmation(t *testing.T) {
 				Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p":
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": "p", "project_id": "p", "name": "Memlane", "dataset_id": "ds"})
+			_ = writeJSON(w, map[string]any{"id": "p", "project_id": "p", "name": "Memlane", "dataset_id": "ds"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p/forgotten":
 			forgottenCalls.Add(1)
 			if restored.Load() {
@@ -91,7 +85,7 @@ func TestProjectForgottenBoxViewAndRestoreConfirmation(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/projects/p/forgotten/mem-old/restore":
 			restoreCalls.Add(1)
 			restored.Store(true)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "memory_id": "mem-old"})
+			_ = writeJSON(w, map[string]any{"ok": true, "memory_id": "mem-old"})
 		case r.Method == http.MethodGet && (r.URL.Path == "/api/knowledge" || strings.HasSuffix(r.URL.Path, "/knowledge")):
 			knowledgeCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -122,25 +116,17 @@ func TestProjectForgottenBoxViewAndRestoreConfirmation(t *testing.T) {
 	fp := a.state()
 	drainReading(t, updates, func() bool { return fp.Loaded && !fp.Loading && fp.Selected != nil && fp.Selected.BodyLoaded })
 
-	if len(fp.Items) != 1 || fp.Selected.ID != "mem-old" || !strings.Contains(fp.Selected.Body, "模型曾设置为 A") {
-		t.Fatalf("unexpected forgotten box state: items=%+v selected=%+v", fp.Items, fp.Selected)
-	}
+	requiref(t, !(len(fp.Items) != 1 || fp.Selected.ID != "mem-old" || !strings.Contains(fp.Selected.Body, "模型曾设置为 A")), "unexpected forgotten box state: items=%+v selected=%+v", fp.Items, fp.Selected)
 
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
-	if !tt.HasText("旧结论：默认使用模型 A") || !tt.HasText("恢复记忆") || !tt.HasText("已被新结论替代") {
-		t.Fatalf("forgotten box UI missing expected content: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("旧结论：默认使用模型 A") || !tt.HasText("恢复记忆") || !tt.HasText("已被新结论替代")), "forgotten box UI missing expected content: %v", tt.Texts())
 
 	// Click 「恢复记忆」 -> must open secondary confirmation dialog (does not restore immediately).
 	clickProjectUI(t, tt, "恢复已遗忘记忆")
 	tt.Frame()
-	if restoreCalls.Load() != 0 {
-		t.Fatal("restore executed before secondary confirmation")
-	}
-	if a.projectUI.RestoreTarget == nil || !tt.HasText("确认恢复") {
-		t.Fatalf("secondary confirmation dialog did not open: target=%+v", a.projectUI.RestoreTarget)
-	}
+	require(t, restoreCalls.Load() == 0, "restore executed before secondary confirmation")
+	requiref(t, !(a.projectUI.RestoreTarget == nil || !tt.HasText("确认恢复")), "secondary confirmation dialog did not open: target=%+v", a.projectUI.RestoreTarget)
 
 	// Confirm restore -> executes POST /restore and immediately refreshes both forgotten and knowledge lists.
 	clickProjectUI(t, tt, "确认恢复已遗忘记忆")
@@ -182,7 +168,7 @@ func TestProjectForgottenBoxRestoreCrossProjectSwitchNoPollution(t *testing.T) {
 			default:
 			}
 			<-releaseRestore
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "memory_id": "mem-a"})
+			_ = writeJSON(w, map[string]any{"ok": true, "memory_id": "mem-a"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p2/forgotten":
 			p2ForgottenCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -252,8 +238,6 @@ func TestProjectForgottenBoxRestoreCrossProjectSwitchNoPollution(t *testing.T) {
 			kpA.Loaded, kpA.Knowledge.Initialized, kpA.Knowledge.CheckedVersion)
 	}
 	for _, row := range kpA.Items {
-		if row.Dataset == "ds2" {
-			t.Fatalf("Project A knowledge pane polluted with Project B item: %+v", row)
-		}
+		requiref(t, row.Dataset != "ds2", "Project A knowledge pane polluted with Project B item: %+v", row)
 	}
 }

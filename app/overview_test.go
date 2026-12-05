@@ -21,26 +21,20 @@ import (
 func readingControlConfig(t *testing.T, url string) *ProjectControlConfig {
 	t.Helper()
 	token := filepath.Join(t.TempDir(), "manager.token")
-	if err := os.WriteFile(token, []byte("synthetic-management-test-token-"+token), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte("synthetic-management-test-token-"+token), 0600))
 	return &ProjectControlConfig{URL: url, ManagementTokenFile: token}
 }
 
 func TestOverviewBootstrapUsesScopedTotalsAndSourceDayBuckets(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			t.Error("read-only request expected")
-		}
+		check(t, r.Method == http.MethodGet, "read-only request expected")
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/overview/bootstrap":
 			calls++
-			if r.URL.Query().Get("recent_limit") != "20" {
-				t.Error("overview did not request a bounded recent list")
-			}
+			check(t, r.URL.Query().Get("recent_limit") == "20", "overview did not request a bounded recent list")
 			totalRaw := 110
 			json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
 				TotalKnowledgeCount: 103, TotalRawCount: &totalRaw,
@@ -77,7 +71,7 @@ func TestOverviewBootstrapFirstUseAndProtectedDirectory(t *testing.T) {
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/overview/bootstrap":
 			fmt.Fprint(w, `{"generation":1,"first_use_days":42,"day_buckets":[{"day":"2026-03-08","count":1}]}`)
 		default:
@@ -102,14 +96,10 @@ func TestOverviewBootstrapFirstUseAndProtectedDirectory(t *testing.T) {
 	if got := a.Config.Projects; len(got) != 1 || got[0].ID != "visible" {
 		t.Fatalf("sidebar projects = %+v", got)
 	}
-	if directory.Projects[1].ID != "profiles-by-name" {
-		t.Fatal("filter mutated the caller's directory")
-	}
+	require(t, directory.Projects[1].ID == "profiles-by-name", "filter mutated the caller's directory")
 	a.loadOverview()
 	drainReading(t, updates, func() bool { return !a.overviewState.Loading })
-	if !a.overviewState.Loaded {
-		t.Fatalf("bootstrap failed: %s", a.overviewState.Error)
-	}
+	requiref(t, a.overviewState.Loaded, "bootstrap failed: %s", a.overviewState.Error)
 	now := time.Now()
 	if days, err, ready := a.overviewFirstUseDays(now); days != 42 || err != nil || !ready {
 		t.Fatalf("bootstrap fallback = %d, %v, %v", days, err, ready)
@@ -120,9 +110,7 @@ func TestOverviewBootstrapFirstUseAndProtectedDirectory(t *testing.T) {
 	}
 	view := ui.NewTester(a.overviewHome, 1200, 820)
 	view.Frame()
-	if !view.HasText("42") || view.HasText("使用时间暂不可用。") {
-		t.Fatalf("overview did not render the bootstrap fallback: %v", view.Texts())
-	}
+	requiref(t, !(!view.HasText("42") || view.HasText("使用时间暂不可用。")), "overview did not render the bootstrap fallback: %v", view.Texts())
 	a.overviewFirstUse.FallbackDays = 0
 	a.overviewState.V2DayBuckets = map[string]int{now.AddDate(0, 0, -2).Format(time.DateOnly): 1, "invalid": 1}
 	if days, err, ready := a.overviewFirstUseDays(now); days != 3 || err != nil || !ready {
@@ -141,18 +129,14 @@ func TestOverviewFirstUseCalendarAndMissingState(t *testing.T) {
 	b, _ := json.Marshal(state)
 	os.WriteFile(path, b, 0600)
 	loc, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	for _, check := range []struct {
 		date string
 		want int
 	}{{"2026-03-08", 1}, {"2026-03-09", 2}, {"2026-03-07", 1}} {
 		now, _ := time.ParseInLocation("2006-01-02", check.date, loc)
 		got, err := firstUseDays(c, now)
-		if err != nil || got != check.want {
-			t.Fatalf("%s got %d %v", check.date, got, err)
-		}
+		requiref(t, !(err != nil || got != check.want), "%s got %d %v", check.date, got, err)
 	}
 	state.Date = "bad"
 	b, _ = json.Marshal(state)
@@ -173,18 +157,10 @@ func TestOverviewActivityGroupsRunsAndNeverAssumesBackgroundCompletion(t *testin
 		{ID: "other", Run: "other", Dataset: "unrelated", Operation: "recall", Outcome: "succeeded", Created: "2026-11-13T04:00:00Z"},
 	}
 	events := aggregateActivity(rows, projects)
-	if len(events) != 3 {
-		t.Fatalf("events=%+v", events)
-	}
-	if events[0].Title != "召回记忆" || events[0].State != "失败" || events[0].Project != "全局" {
-		t.Fatalf("failed recall lost: %+v", events[0])
-	}
-	if events[1].State != "已启动" {
-		t.Fatalf("background accepted became completion: %+v", events[1])
-	}
-	if events[2].State != "已完成" {
-		t.Fatalf("terminal run missing: %+v", events[2])
-	}
+	requiref(t, len(events) == 3, "events=%+v", events)
+	requiref(t, !(events[0].Title != "召回记忆" || events[0].State != "失败" || events[0].Project != "全局"), "failed recall lost: %+v", events[0])
+	requiref(t, events[1].State == "已启动", "background accepted became completion: %+v", events[1])
+	requiref(t, events[2].State == "已完成", "terminal run missing: %+v", events[2])
 }
 
 func TestOverviewActivityReadsBeyondOnePageAndFiltersScope(t *testing.T) {
@@ -200,32 +176,22 @@ func TestOverviewActivityReadsBeyondOnePageAndFiltersScope(t *testing.T) {
 			}
 			rows = append(rows, activityRow{ID: fmt.Sprint(i), Run: fmt.Sprint("run", i), Dataset: dataset, Operation: "remember", Outcome: "succeeded", Created: time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC).Add(-time.Duration(i) * time.Minute).Format(time.RFC3339)})
 		}
-		json.NewEncoder(w).Encode(rows)
+		writeJSON(w, rows)
 	}))
 	defer server.Close()
 	events, more, err := (Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{Dataset: "p", Name: "P"}}}}).overviewActivity(context.Background(), 20)
-	if err != nil || calls != 2 || len(events) != 20 || !more {
-		t.Fatalf("events=%d calls=%d more=%v err=%v", len(events), calls, more, err)
-	}
+	requiref(t, !(err != nil || calls != 2 || len(events) != 20 || !more), "events=%d calls=%d more=%v err=%v", len(events), calls, more, err)
 }
 
 func TestCompletedBackgroundOperationUsesOfficialEndTime(t *testing.T) {
 	row := activityRow{ID: "dcim-improve", Operation: "improve", Background: true, Outcome: "succeeded"}
-	if activityState(row) != "已启动" {
-		t.Fatal("submission alone was treated as completed")
-	}
+	require(t, activityState(row) == "已启动", "submission alone was treated as completed")
 	row.Ended = "unknown"
-	if activityState(row) != "已启动" {
-		t.Fatal("invalid timestamp was treated as completion")
-	}
+	require(t, activityState(row) == "已启动", "invalid timestamp was treated as completion")
 	row.Ended = "2026-11-15T01:51:05.610946"
-	if activityState(row) != "已完成" {
-		t.Fatal("completed background operation still shows started")
-	}
+	require(t, activityState(row) == "已完成", "completed background operation still shows started")
 	row.Outcome = "failed"
-	if activityState(row) != "失败" {
-		t.Fatal("end time hid failure")
-	}
+	require(t, activityState(row) == "失败", "end time hid failure")
 }
 
 func TestOverviewActivityUsesSingleLargePageAndLinearAggregation(t *testing.T) {
@@ -251,13 +217,11 @@ func TestOverviewActivityUsesSingleLargePageAndLinearAggregation(t *testing.T) {
 				Created:   base.Add(-time.Duration(i) * time.Second).Format(time.RFC3339),
 			})
 		}
-		json.NewEncoder(w).Encode(rows)
+		writeJSON(w, rows)
 	}))
 	defer server.Close()
 	events, more, err := (Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{Dataset: "p", Name: "P"}}}}).overviewActivity(context.Background(), 50)
-	if err != nil || calls != 1 || gotLimit != "250" || len(events) != 50 || !more {
-		t.Fatalf("expected 1 single page with limit=250: calls=%d limit=%q events=%d more=%v err=%v", calls, gotLimit, len(events), more, err)
-	}
+	requiref(t, !(err != nil || calls != 1 || gotLimit != "250" || len(events) != 50 || !more), "expected 1 single page with limit=250: calls=%d limit=%q events=%d more=%v err=%v", calls, gotLimit, len(events), more, err)
 
 	// Verify O(N) aggregateActivity handles 2000 parent/child rows quickly.
 	projects := []Project{{Dataset: "p", Name: "P"}}
@@ -273,12 +237,8 @@ func TestOverviewActivityUsesSingleLargePageAndLinearAggregation(t *testing.T) {
 	t0 := time.Now()
 	agg := aggregateActivity(many, projects)
 	elapsed := time.Since(t0)
-	if len(agg) != 1000 || agg[0].State != "失败" || len(agg[0].Failures) != 1 {
-		t.Fatalf("unexpected aggregation: len=%d first=%+v", len(agg), agg[0])
-	}
-	if elapsed > 200*time.Millisecond {
-		t.Fatalf("aggregateActivity too slow for 2000 rows: %v", elapsed)
-	}
+	requiref(t, !(len(agg) != 1000 || agg[0].State != "失败" || len(agg[0].Failures) != 1), "unexpected aggregation: len=%d first=%+v", len(agg), agg[0])
+	requiref(t, elapsed <= 200*time.Millisecond, "aggregateActivity too slow for 2000 rows: %v", elapsed)
 }
 
 func TestOverviewOpenLocatesSecondPageAndScrollsToTarget(t *testing.T) {
@@ -286,26 +246,24 @@ func TestOverviewOpenLocatesSecondPageAndScrollsToTarget(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/datasets/ds/documents/58/body" {
 			body := "Target knowledge body."
-			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: "58", DatasetID: "ds", Body: &body})
+			writeJSON(w, v2DocumentBodyResponse{ID: "58", DatasetID: "ds", Body: &body})
 			return
 		}
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/projects/p/knowledge":
 			if r.URL.Query().Get("anchor_doc_id") == "" {
-				json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{})
+				writeJSON(w, v2ProjectKnowledgeResponse{})
 				return
 			}
 			pages.Add(1)
-			if r.URL.Query().Get("anchor_doc_id") != "58" || r.URL.Query().Get("limit") != "30" {
-				t.Error("locator did not request the target's bounded page", r.URL)
-			}
+			check(t, !(r.URL.Query().Get("anchor_doc_id") != "58" || r.URL.Query().Get("limit") != "30"), "locator did not request the target's bounded page", r.URL)
 			resp := v2ProjectKnowledgeResponse{DatasetID: "ds", HasPrev: true, PrevCursor: "page-1", TotalFiltered: 60}
 			for n := 30; n < 60; n++ {
 				resp.Items = append(resp.Items, v2KnowledgeItem{DocID: fmt.Sprint(n), DatasetID: "ds", Title: fmt.Sprintf("Knowledge %d", n), PreviewText: fmt.Sprintf("Knowledge %d", n)})
 			}
-			json.NewEncoder(w).Encode(resp)
+			writeJSON(w, resp)
 		default:
 			http.NotFound(w, r)
 		}
@@ -320,24 +278,16 @@ func TestOverviewOpenLocatesSecondPageAndScrollsToTarget(t *testing.T) {
 	a.openOverviewItem(Item{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Title: d.Name, Document: &d})
 	s := a.state()
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-	if !s.Knowledge.HasPrev || s.Knowledge.PrevCursor != "page-1" || s.Selected == nil || s.Selected.ID != "58" || s.Error != "" || !containsReadingItem(s.Items, s.Selected.Key()) {
-		t.Fatalf("overview did not locate the target page: offset=%d selected=%v error=%s", s.Offset, s.Selected, s.Error)
-	}
-	if pages.Load() != 1 || s.Selected.Body != "Target knowledge body." {
-		t.Fatal("target page was never read")
-	}
+	requiref(t, !(!s.Knowledge.HasPrev || s.Knowledge.PrevCursor != "page-1" || s.Selected == nil || s.Selected.ID != "58" || s.Error != "" || !containsReadingItem(s.Items, s.Selected.Key())), "overview did not locate the target page: offset=%d selected=%v error=%s", s.Offset, s.Selected, s.Error)
+	require(t, !(pages.Load() != 1 || s.Selected.Body != "Target knowledge body."), "target page was never read")
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Advance(time.Second)
 	tt.Frame()
 	r, ok := tt.Find("Knowledge 58")
-	if !ok || r.H <= 0 || r.Y < 96 || r.Y+r.H > 800 || s.ListSelection != 28 {
-		t.Fatalf("target is not visible and selected: rect=%+v listSelection=%d texts=%v", r, s.ListSelection, tt.Texts())
-	}
+	requiref(t, !(!ok || r.H <= 0 || r.Y < 96 || r.Y+r.H > 800 || s.ListSelection != 28), "target is not visible and selected: rect=%+v listSelection=%d texts=%v", r, s.ListSelection, tt.Texts())
 	a.load(s)
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-	if s.Selected == nil || s.Selected.ID != "58" || s.Error != "" {
-		t.Fatal("refresh lost a located target", s.Error)
-	}
+	require(t, !(s.Selected == nil || s.Selected.ID != "58" || s.Error != ""), "refresh lost a located target", s.Error)
 }
 
 func TestOverviewTitlesCoverAllTwentyDisplayedRows(t *testing.T) {
@@ -373,9 +323,7 @@ func TestOverviewTitlesCoverAllTwentyDisplayedRows(t *testing.T) {
 		}
 		return true
 	})
-	if reads.Load() != 20 || a.overviewState.Snapshot.Knowledge[19].Title != "A real readable knowledge title." {
-		t.Fatal("displayed titles beyond the eighth row were skipped", reads.Load())
-	}
+	require(t, !(reads.Load() != 20 || a.overviewState.Snapshot.Knowledge[19].Title != "A real readable knowledge title."), "displayed titles beyond the eighth row were skipped", reads.Load())
 }
 
 func TestDetailTitleBackfillsOnlyMatchingOverviewVersion(t *testing.T) {
@@ -397,29 +345,25 @@ func TestDetailTitleBackfillsOnlyMatchingOverviewVersion(t *testing.T) {
 	s := a.state()
 	a.selectItem(s, i)
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if a.overviewState.Snapshot.Knowledge[0].Title != "Resolved title from the body." {
-		t.Fatal("detail title was not published to overview")
-	}
+	require(t, a.overviewState.Snapshot.Knowledge[0].Title == "Resolved title from the body.", "detail title was not published to overview")
 	changed := d
 	changed.ContentHash = "version-b"
 	stale := i
 	stale.Document, stale.Body, stale.BodyLoaded = &changed, "Different content.", true
 	a.publishOverviewTitle(stale)
-	if a.overviewState.Snapshot.Knowledge[0].Title != "Resolved title from the body." {
-		t.Fatal("different-version title overwrote overview")
-	}
+	require(t, a.overviewState.Snapshot.Knowledge[0].Title == "Resolved title from the body.", "different-version title overwrote overview")
 }
 
 func TestOverviewLocateReplyCannotOverrideANewSelection(t *testing.T) {
 	started, release := make(chan struct{}, 1), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/capabilities" {
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
 		if r.URL.Path == "/v1/datasets/ds/documents/new/body" {
 			body := "New selected content."
-			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: "new", DatasetID: "ds", Body: &body})
+			writeJSON(w, v2DocumentBodyResponse{ID: "new", DatasetID: "ds", Body: &body})
 			return
 		}
 		if r.URL.Path != "/v1/projects/p/knowledge" {
@@ -427,7 +371,7 @@ func TestOverviewLocateReplyCannotOverrideANewSelection(t *testing.T) {
 			return
 		}
 		if r.URL.Query().Get("anchor_doc_id") != "old" {
-			json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{})
+			writeJSON(w, v2ProjectKnowledgeResponse{})
 			return
 		}
 		select {
@@ -435,7 +379,7 @@ func TestOverviewLocateReplyCannotOverrideANewSelection(t *testing.T) {
 		default:
 		}
 		<-release
-		json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{Items: []v2KnowledgeItem{{DocID: "old", DatasetID: "ds", Title: "old"}}})
+		writeJSON(w, v2ProjectKnowledgeResponse{Items: []v2KnowledgeItem{{DocID: "old", DatasetID: "ds", Title: "old"}}})
 	}))
 	defer server.Close()
 	a := New(Config{ServiceURL: server.URL, ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Dataset: "ds"}}}, nil)
@@ -457,9 +401,7 @@ func TestOverviewLocateReplyCannotOverrideANewSelection(t *testing.T) {
 		case fn := <-updates:
 			fn()
 		case <-deadline.C:
-			if s.Selected == nil || s.Selected.ID != "new" || s.Selected.Body != "New selected content." || s.HomeAnchor != nil {
-				t.Fatal("late locator replaced explicit new selection")
-			}
+			require(t, !(s.Selected == nil || s.Selected.ID != "new" || s.Selected.Body != "New selected content." || s.HomeAnchor != nil), "late locator replaced explicit new selection")
 			return
 		}
 	}
@@ -470,7 +412,7 @@ func TestOverviewLocateIgnoresCancelledDetailReply(t *testing.T) {
 	var rawCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/capabilities" {
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			return
 		}
 		if r.URL.Path == "/v1/datasets/ds/documents/target/body" {
@@ -480,7 +422,7 @@ func TestOverviewLocateIgnoresCancelledDetailReply(t *testing.T) {
 				return
 			}
 			body := "Located content."
-			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: "target", DatasetID: "ds", Body: &body})
+			writeJSON(w, v2DocumentBodyResponse{ID: "target", DatasetID: "ds", Body: &body})
 			return
 		}
 		if r.URL.Path != "/v1/projects/p/knowledge" {
@@ -488,7 +430,7 @@ func TestOverviewLocateIgnoresCancelledDetailReply(t *testing.T) {
 			return
 		}
 		<-release
-		json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{Items: []v2KnowledgeItem{{DocID: "target", DatasetID: "ds", Title: "target"}}})
+		writeJSON(w, v2ProjectKnowledgeResponse{Items: []v2KnowledgeItem{{DocID: "target", DatasetID: "ds", Title: "target"}}})
 	}))
 	defer server.Close()
 	a := New(Config{ServiceURL: server.URL, ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Dataset: "ds"}}}, nil)
@@ -511,13 +453,9 @@ func TestOverviewLocateIgnoresCancelledDetailReply(t *testing.T) {
 	}
 	oldError := s.Error
 	close(release)
-	if oldError != "" {
-		t.Fatal("cancelled detail polluted the locator", oldError)
-	}
+	require(t, oldError == "", "cancelled detail polluted the locator", oldError)
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-	if s.Error != "" || s.Selected == nil || s.Selected.ID != "target" {
-		t.Fatal("location failed after cancelling detail", s.Error)
-	}
+	require(t, !(s.Error != "" || s.Selected == nil || s.Selected.ID != "target"), "location failed after cancelling detail", s.Error)
 }
 
 func TestOverviewOpenAnchoredAtIndexZeroDoesNotAutoPrependAvalanche(t *testing.T) {
@@ -525,11 +463,11 @@ func TestOverviewOpenAnchoredAtIndexZeroDoesNotAutoPrependAvalanche(t *testing.T
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case strings.HasPrefix(r.URL.Path, "/v1/datasets/ds/documents/") && strings.HasSuffix(r.URL.Path, "/body"):
 			docID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/datasets/ds/documents/"), "/body")
 			body := "Body for " + docID
-			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: docID, DatasetID: "ds", Body: &body})
+			writeJSON(w, v2DocumentBodyResponse{ID: docID, DatasetID: "ds", Body: &body})
 		case r.URL.Path == "/v1/projects/p/knowledge":
 			q := r.URL.Query()
 			if q.Get("direction") == "prev" {
@@ -539,7 +477,7 @@ func TestOverviewOpenAnchoredAtIndexZeroDoesNotAutoPrependAvalanche(t *testing.T
 					id := fmt.Sprintf("k-%03d", n)
 					resp.Items = append(resp.Items, v2KnowledgeItem{DocID: id, DatasetID: "ds", Title: "Knowledge " + id, PreviewText: "Knowledge " + id})
 				}
-				json.NewEncoder(w).Encode(resp)
+				writeJSON(w, resp)
 				return
 			}
 			if q.Get("anchor_doc_id") == "k-096" {
@@ -549,10 +487,10 @@ func TestOverviewOpenAnchoredAtIndexZeroDoesNotAutoPrependAvalanche(t *testing.T
 					id := fmt.Sprintf("k-%03d", n)
 					resp.Items = append(resp.Items, v2KnowledgeItem{DocID: id, DatasetID: "ds", Title: "Knowledge " + id, PreviewText: "Knowledge " + id})
 				}
-				json.NewEncoder(w).Encode(resp)
+				writeJSON(w, resp)
 				return
 			}
-			json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{DatasetID: "ds"})
+			writeJSON(w, v2ProjectKnowledgeResponse{DatasetID: "ds"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -576,12 +514,8 @@ func TestOverviewOpenAnchoredAtIndexZeroDoesNotAutoPrependAvalanche(t *testing.T
 	s = a.state()
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
 
-	if s.Knowledge.PendingChange.DocID != "" {
-		t.Fatal("locateOverviewItem left stale NewCatalogAvailable banner visible")
-	}
-	if !s.Knowledge.HasPrev || len(s.Items) != 30 || s.Items[0].ID != "k-096" {
-		t.Fatalf("unexpected anchored window: len=%d hasPrev=%v head=%v", len(s.Items), s.Knowledge.HasPrev, s.Items)
-	}
+	require(t, s.Knowledge.PendingChange.DocID == "", "locateOverviewItem left stale NewCatalogAvailable banner visible")
+	requiref(t, !(!s.Knowledge.HasPrev || len(s.Items) != 30 || s.Items[0].ID != "k-096"), "unexpected anchored window: len=%d hasPrev=%v head=%v", len(s.Items), s.Knowledge.HasPrev, s.Items)
 
 	tt := ui.NewTester(a.View, 1200, 820)
 	for range 8 {
@@ -591,29 +525,19 @@ func TestOverviewOpenAnchoredAtIndexZeroDoesNotAutoPrependAvalanche(t *testing.T
 			(<-updates)()
 		}
 	}
-	if prevCalls.Load() != 0 {
-		t.Fatalf("anchored view at index 0 auto-prepended %d times without user scroll", prevCalls.Load())
-	}
-	if s.ListSelection != 0 || s.Selected == nil || s.Selected.ID != "k-096" {
-		t.Fatalf("anchored target lost selection: listSelection=%d selected=%v", s.ListSelection, s.Selected)
-	}
+	requiref(t, prevCalls.Load() == 0, "anchored view at index 0 auto-prepended %d times without user scroll", prevCalls.Load())
+	requiref(t, !(s.ListSelection != 0 || s.Selected == nil || s.Selected.ID != "k-096"), "anchored target lost selection: listSelection=%d selected=%v", s.ListSelection, s.Selected)
 	r, ok := tt.Find("Knowledge k-096")
-	if !ok || r.H <= 0 || r.Y < 96 || r.Y+r.H > 800 {
-		t.Fatalf("anchored target k-096 not visible in list: rect=%+v", r)
-	}
+	requiref(t, !(!ok || r.H <= 0 || r.Y < 96 || r.Y+r.H > 800), "anchored target k-096 not visible in list: rect=%+v", r)
 
 	// Explicitly clicking "加载上一批" fetches one previous batch and keeps target selected & centered.
 	a.prependKnowledgeBatchWithReveal(s, true)
 	drainReading(t, updates, func() bool { return !s.Knowledge.Prepending })
 	tt.Advance(100 * time.Millisecond)
 	tt.Frame()
-	if prevCalls.Load() != 1 || len(s.Items) != 60 || s.ListSelection != 30 {
-		t.Fatalf("manual prepend mismatch: prevCalls=%d len=%d listSel=%d", prevCalls.Load(), len(s.Items), s.ListSelection)
-	}
+	requiref(t, !(prevCalls.Load() != 1 || len(s.Items) != 60 || s.ListSelection != 30), "manual prepend mismatch: prevCalls=%d len=%d listSel=%d", prevCalls.Load(), len(s.Items), s.ListSelection)
 	r2, ok2 := tt.Find("Body for k-096")
-	if !ok2 || r2.H <= 0 || r2.Y < 96 || r2.Y+r2.H > 800 {
-		t.Fatalf("target k-096 drifted out of viewport after manual prepend: rect=%+v", r2)
-	}
+	requiref(t, !(!ok2 || r2.H <= 0 || r2.Y < 96 || r2.Y+r2.H > 800), "target k-096 drifted out of viewport after manual prepend: rect=%+v", r2)
 }
 
 func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
@@ -632,7 +556,7 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 		case "/v1/overview/bootstrap":
 			if rebuildFail.Load() {
 				w.WriteHeader(http.StatusServiceUnavailable)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "catalog_index_rebuilding"})
+				_ = writeJSON(w, map[string]string{"error": "catalog_index_rebuilding"})
 				return
 			}
 			if al := r.URL.Query().Get("activity_limit"); al != "50" {
@@ -690,9 +614,7 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 	a.loadOverview()
 	drainReading(t, updates, func() bool { return a.overviewState.Loaded && !a.overviewState.Loading })
 
-	if !a.overviewState.V2Mode || a.overviewState.V2TotalKnowledge != 50000 || a.overviewState.Snapshot.Raw != 1200 {
-		t.Fatalf("unexpected overview v2 state: v2=%v total=%d raw=%d", a.overviewState.V2Mode, a.overviewState.V2TotalKnowledge, a.overviewState.Snapshot.Raw)
-	}
+	requiref(t, !(!a.overviewState.V2Mode || a.overviewState.V2TotalKnowledge != 50000 || a.overviewState.Snapshot.Raw != 1200), "unexpected overview v2 state: v2=%v total=%d raw=%d", a.overviewState.V2Mode, a.overviewState.V2TotalKnowledge, a.overviewState.Snapshot.Raw)
 	if got := a.trayTodayMemoryCount(time.Now()); got != 17 {
 		t.Fatalf("expected trayTodayMemoryCount=17 from V2DayBuckets, got %d", got)
 	}
@@ -700,22 +622,16 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 	// Day drilldown page 1 + cursor page 2.
 	a.selectOverviewDay("2026-11-20")
 	drainReading(t, updates, func() bool { return !a.overviewState.DayLoading && len(a.overviewState.DayItems) == 1 })
-	if a.overviewState.DayTotal != 35 || !a.overviewState.DayHasMore || a.overviewState.DayNextCursor != "day-c2" {
-		t.Fatalf("unexpected day page 1 state: total=%d more=%v cursor=%q", a.overviewState.DayTotal, a.overviewState.DayHasMore, a.overviewState.DayNextCursor)
-	}
+	requiref(t, !(a.overviewState.DayTotal != 35 || !a.overviewState.DayHasMore || a.overviewState.DayNextCursor != "day-c2"), "unexpected day page 1 state: total=%d more=%v cursor=%q", a.overviewState.DayTotal, a.overviewState.DayHasMore, a.overviewState.DayNextCursor)
 	a.loadOverviewDayV2("2026-11-20", true)
 	drainReading(t, updates, func() bool { return !a.overviewState.DayLoading && len(a.overviewState.DayItems) == 2 })
-	if a.overviewState.DayHasMore || dayCalls.Load() != 2 {
-		t.Fatalf("expected 2 day cursor calls and DayHasMore=false, got calls=%d more=%v", dayCalls.Load(), a.overviewState.DayHasMore)
-	}
+	requiref(t, !(a.overviewState.DayHasMore || dayCalls.Load() != 2), "expected 2 day cursor calls and DayHasMore=false, got calls=%d more=%v", dayCalls.Load(), a.overviewState.DayHasMore)
 
 	// 503 catalog_index_rebuilding must Fail-Closed and NEVER fall back to /v1/overview/bootstrap.
 	rebuildFail.Store(true)
 	a.loadOverview()
 	drainReading(t, updates, func() bool { return !a.overviewState.Loading })
-	if !strings.Contains(a.overviewState.Error, "索引正在构建中") {
-		t.Fatalf("expected rebuilding user error, got %q", a.overviewState.Error)
-	}
+	requiref(t, strings.Contains(a.overviewState.Error, "索引正在构建中"), "expected rebuilding user error, got %q", a.overviewState.Error)
 
 }
 
@@ -735,18 +651,14 @@ func TestReviewFixOverviewRawCountKPIAndV2DayVirtualization(t *testing.T) {
 		Projects:      []v2OverviewProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", RawDocCount: 5, SessionCount: 38}},
 		Common:        &v2OverviewCommonSummary{DatasetID: "ds-common", RawDocCount: 3},
 	}, 50)
-	if snap1.Raw != 42 {
-		t.Fatalf("expected deduped total_raw_count=42, got %d", snap1.Raw)
-	}
+	requiref(t, snap1.Raw == 42, "expected deduped total_raw_count=42, got %d", snap1.Raw)
 
 	// Case B: fallback sum when total_raw_count omitted includes RawDocCount + SessionCount + Common.RawDocCount.
 	snap2, _, _, _ := buildOverviewFromV2Bootstrap(projects, v2OverviewBootstrapResponse{
 		Projects: []v2OverviewProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", RawDocCount: 5, SessionCount: 30}},
 		Common:   &v2OverviewCommonSummary{DatasetID: "ds-common", RawDocCount: 3},
 	}, 50)
-	if snap2.Raw != 38 {
-		t.Fatalf("expected summed raw count 38, got %d", snap2.Raw)
-	}
+	requiref(t, snap2.Raw == 38, "expected summed raw count 38, got %d", snap2.Raw)
 
 	// Case C: V2 Day virtualization + zero secondary /raw reads in Light & Dark modes.
 	var bodyHits atomic.Int32
@@ -778,13 +690,9 @@ func TestReviewFixOverviewRawCountKPIAndV2DayVirtualization(t *testing.T) {
 		a.setAppearancePreference(pref)
 		tt := ui.NewTester(a.View, 1200, 820)
 		tt.Frame()
-		if !tt.HasText("当日记忆 000") || !tt.HasText("加载更多") {
-			t.Fatalf("[%s] virtualized v2 day list did not render expected rows/load-more", pref)
-		}
+		requiref(t, !(!tt.HasText("当日记忆 000") || !tt.HasText("加载更多")), "[%s] virtualized v2 day list did not render expected rows/load-more", pref)
 	}
-	if bodyHits.Load() != 0 {
-		t.Fatalf("expected 0 secondary body HTTP calls for v2 overview rows, got %d", bodyHits.Load())
-	}
+	requiref(t, bodyHits.Load() == 0, "expected 0 secondary body HTTP calls for v2 overview rows, got %d", bodyHits.Load())
 }
 
 // TestReviewFixAnchorPositioningAndBidirectionalWindow300 verifies CC-P0-04 / GO-P1-03 / CC-P1-06:
@@ -822,12 +730,12 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	enforceContract1 := func(w http.ResponseWriter, anchor, dir, cursor string) bool {
 		if anchor != "" && cursor != "" {
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_cursor"})
+			_ = writeJSON(w, map[string]string{"error": "invalid_cursor"})
 			return false
 		}
 		if dir == "prev" && cursor == "" && anchor == "" {
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_cursor"})
+			_ = writeJSON(w, map[string]string{"error": "invalid_cursor"})
 			return false
 		}
 		return true
@@ -850,12 +758,12 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 			}
 			if anchor == "missing-doc" {
 				w.WriteHeader(http.StatusNotFound)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "document_not_found"})
+				_ = writeJSON(w, map[string]string{"error": "document_not_found"})
 				return
 			}
 			if cursor == "expired-cursor" && invalidCursorOnce.Swap(false) {
 				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_cursor"})
+				_ = writeJSON(w, map[string]string{"error": "invalid_cursor"})
 				return
 			}
 			if cursor == "" && q.Get("category") != "" {
@@ -971,17 +879,13 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	if got, _ := sawAnchor.Load().(string); got != "k-0065" {
 		t.Fatalf("expected anchor_doc_id=k-0065, got %q", got)
 	}
-	if !s.Knowledge.HasPrev || s.Knowledge.PrevCursor != "prev-50" || s.Selected == nil || s.Selected.ID != "k-0065" {
-		t.Fatalf("unexpected anchored pane state: hasPrev=%v prev=%q sel=%v", s.Knowledge.HasPrev, s.Knowledge.PrevCursor, s.Selected)
-	}
+	requiref(t, !(!s.Knowledge.HasPrev || s.Knowledge.PrevCursor != "prev-50" || s.Selected == nil || s.Selected.ID != "k-0065"), "unexpected anchored pane state: hasPrev=%v prev=%q sel=%v", s.Knowledge.HasPrev, s.Knowledge.PrevCursor, s.Selected)
 
 	// 2. Anchor 404 surfaces explicit error without fabricating a row.
 	missingDoc := Document{ID: "missing-doc", Dataset: "ds-1"}
 	a.locateOverviewItem(s, Item{ID: "missing-doc", Dataset: "ds-1", Kind: "知识", Document: &missingDoc})
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Locating })
-	if s.Error == "" {
-		t.Fatalf("expected explicit error when anchor_doc_id returns 404")
-	}
+	requiref(t, s.Error != "", "expected explicit error when anchor_doc_id returns 404")
 
 	// 3. Bidirectional sliding window: prependKnowledgeBatch after front-trim (PrevCursor=="")
 	// MUST pass direction=prev&anchor_doc_id=<head.ID> (without cursor) per Contract #1.
@@ -996,9 +900,7 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	s.Knowledge.PrevCursor = "" // Simulates front-trimmed window!
 	a.prependKnowledgeBatch(s)
 	drainReading(t, updates, func() bool { return !s.Knowledge.Prepending })
-	if !sawPrevDir.Load() || sawFrontTrimAnchor.Load() != "k-0050" || len(s.Items) != maxActiveListItems || s.Items[0].ID != "k-0020" || !s.More || s.ListSelection != 40 {
-		t.Fatalf("front-trim bidirectional prepend failed: prevDir=%v anchor=%v len=%d head=%s more=%v sel=%d", sawPrevDir.Load(), sawFrontTrimAnchor.Load(), len(s.Items), s.Items[0].ID, s.More, s.ListSelection)
-	}
+	requiref(t, !(!sawPrevDir.Load() || sawFrontTrimAnchor.Load() != "k-0050" || len(s.Items) != maxActiveListItems || s.Items[0].ID != "k-0020" || !s.More || s.ListSelection != 40), "front-trim bidirectional prepend failed: prevDir=%v anchor=%v len=%d head=%s more=%v sel=%d", sawPrevDir.Load(), sawFrontTrimAnchor.Load(), len(s.Items), s.Items[0].ID, s.More, s.ListSelection)
 
 	// 4. R2-GO-P1-04: V2 item with non-empty Title and EMPTY Preview must NOT block knowledgePage rendering.
 	s.Items[0].Preview = ""
@@ -1006,9 +908,7 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	a.setAppearancePreference(appearanceLight)
 	ttV2 := ui.NewTester(a.View, 1200, 820)
 	ttV2.Frame()
-	if !ttV2.HasText("记忆 0020") {
-		t.Fatalf("V2 knowledge item with empty Preview failed to render in knowledgePage")
-	}
+	requiref(t, ttV2.HasText("记忆 0020"), "V2 knowledge item with empty Preview failed to render in knowledgePage")
 
 	// 5. 400 invalid_cursor resets to page 1 under the SAME category filter without leaving V2Mode.
 	s.Knowledge.CategoryFilter = "踩坑经验"
@@ -1016,9 +916,7 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	s.More = true
 	a.appendKnowledgeBatch(s)
 	drainReading(t, updates, func() bool { return !s.Knowledge.Appending && !s.Loading && resetFilterCategory.Load() != nil })
-	if !s.Knowledge.V2Mode || resetFilterCategory.Load() != "踩坑经验" {
-		t.Fatalf("invalid_cursor must stay in V2Mode and reload same filter, v2=%v cat=%v", s.Knowledge.V2Mode, resetFilterCategory.Load())
-	}
+	requiref(t, !(!s.Knowledge.V2Mode || resetFilterCategory.Load() != "踩坑经验"), "invalid_cursor must stay in V2Mode and reload same filter, v2=%v cat=%v", s.Knowledge.V2Mode, resetFilterCategory.Load())
 
 	// 6. CC2-P0-03: Common Knowledge deep-page anchor supports bidirectional paging:
 	// locate(c-0065) -> next (80..109) -> prev (back to anchor 50..79, NOT page 1!) -> prev (20..49 via PrevCursor).
@@ -1027,35 +925,25 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	commonTargetDoc := Document{ID: "c-0065", Dataset: "ds-common"}
 	a.locateOverviewItem(cs, Item{ID: "c-0065", Dataset: "ds-common", Kind: "知识", CommonCategory: "通用约定", Document: &commonTargetDoc})
 	drainReading(t, updates, func() bool { return !cs.Loading && !cs.Locating && cs.Loaded && !cs.Reading })
-	if !cs.CommonV2Mode || !cs.CommonHasPrev || cs.CommonPrevCursor != "c-prev-50" || cs.Selected == nil || cs.Selected.ID != "c-0065" {
-		t.Fatalf("unexpected common anchor state: v2=%v hasPrev=%v prev=%q sel=%v", cs.CommonV2Mode, cs.CommonHasPrev, cs.CommonPrevCursor, cs.Selected)
-	}
+	requiref(t, !(!cs.CommonV2Mode || !cs.CommonHasPrev || cs.CommonPrevCursor != "c-prev-50" || cs.Selected == nil || cs.Selected.ID != "c-0065"), "unexpected common anchor state: v2=%v hasPrev=%v prev=%q sel=%v", cs.CommonV2Mode, cs.CommonHasPrev, cs.CommonPrevCursor, cs.Selected)
 	for _, pref := range []string{appearanceLight, appearanceDark} {
 		a.setAppearancePreference(pref)
 		tt := ui.NewTester(a.View, 1200, 820)
 		tt.Frame()
-		if !tt.HasText("通用摘要 0065") || !tt.HasText("通用锚点记忆全文 65") || !tt.HasText("上一页") || !tt.HasText("下一页") {
-			t.Fatalf("[%s] common anchor view missing expected controls/item", pref)
-		}
+		requiref(t, !(!tt.HasText("通用摘要 0065") || !tt.HasText("通用锚点记忆全文 65") || !tt.HasText("上一页") || !tt.HasText("下一页")), "[%s] common anchor view missing expected controls/item", pref)
 	}
 	// Step next -> 80..109.
 	a.stepCommonKnowledgeV2(cs, 1)
 	drainReading(t, updates, func() bool { return !cs.Loading })
-	if len(cs.Items) == 0 || cs.Items[0].ID != "c-0080" {
-		t.Fatalf("common next page expected c-0080, got %+v", cs.Items)
-	}
+	requiref(t, !(len(cs.Items) == 0 || cs.Items[0].ID != "c-0080"), "common next page expected c-0080, got %+v", cs.Items)
 	// Step prev -> MUST return to anchor window 50..79 (NOT page 1!).
 	a.stepCommonKnowledgeV2(cs, -1)
 	drainReading(t, updates, func() bool { return !cs.Loading })
-	if len(cs.Items) == 0 || cs.Items[0].ID != "c-0050" || !cs.CommonHasPrev || cs.CommonPrevCursor != "c-prev-50" {
-		t.Fatalf("common prev from next expected anchor window c-0050, got head=%v hasPrev=%v prev=%q", cs.Items[0].ID, cs.CommonHasPrev, cs.CommonPrevCursor)
-	}
+	requiref(t, !(len(cs.Items) == 0 || cs.Items[0].ID != "c-0050" || !cs.CommonHasPrev || cs.CommonPrevCursor != "c-prev-50"), "common prev from next expected anchor window c-0050, got head=%v hasPrev=%v prev=%q", cs.Items[0].ID, cs.CommonHasPrev, cs.CommonPrevCursor)
 	// Step prev AGAIN from CommonPageIndex==0 with CommonHasPrev==true -> MUST send direction=prev&cursor=c-prev-50 (20..49)!
 	a.stepCommonKnowledgeV2(cs, -1)
 	drainReading(t, updates, func() bool { return !cs.Loading })
-	if len(cs.Items) == 0 || cs.Items[0].ID != "c-0020" {
-		t.Fatalf("common prev past anchor expected c-0020, got %+v", cs.Items)
-	}
+	requiref(t, !(len(cs.Items) == 0 || cs.Items[0].ID != "c-0020"), "common prev past anchor expected c-0020, got %+v", cs.Items)
 	commonCallsMu.Lock()
 	gotLog := append([]string(nil), commonCallLog...)
 	commonCallsMu.Unlock()
@@ -1065,7 +953,5 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 		"dir=|cursor=|anchor=c-0065",
 		"dir=prev|cursor=c-prev-50|anchor=",
 	}
-	if strings.Join(gotLog, ",") != strings.Join(wantLog, ",") {
-		t.Fatalf("unexpected common bidirectional call sequence:\n got: %v\nwant: %v", gotLog, wantLog)
-	}
+	requiref(t, strings.Join(gotLog, ",") == strings.Join(wantLog, ","), "unexpected common bidirectional call sequence:\n got: %v\nwant: %v", gotLog, wantLog)
 }

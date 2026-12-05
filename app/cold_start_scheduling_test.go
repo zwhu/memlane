@@ -29,16 +29,10 @@ func nextStartupUpdate(t *testing.T, updates <-chan func()) func() {
 func TestColdStartGraphVerificationFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	manifest := `{"protocol":1,"upstream":"8853378eae5366addb064e758e560a456146ae1a","files":{"app.js":"bad-hash"}}`
-	if err := os.WriteFile(filepath.Join(dir, "assets.json"), []byte(manifest), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "app.js"), []byte("tampered"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(filepath.Join(dir, "assets.json"), []byte(manifest), 0600))
+	requireNoErr(t, os.WriteFile(filepath.Join(dir, "app.js"), []byte("tampered"), 0600))
 	a := New(Config{GraphAssets: dir}, nil)
-	if !mygo.Protocol.IsHandled("memlanegraph") || a.graphController.Host != nil || a.graphController.Error != "" || a.graphController.AssetsChecked {
-		t.Fatal("New must register the protocol and leave verification pending")
-	}
+	require(t, !(!mygo.Protocol.IsHandled("memlanegraph") || a.graphController.Host != nil || a.graphController.Error != "" || a.graphController.AssetsChecked), "New must register the protocol and leave verification pending")
 	updates := make(chan func(), 4)
 	a.Update = func(fn func()) { updates <- fn }
 	a.graphController.AttachHost = func(*GraphHost) error {
@@ -48,14 +42,9 @@ func TestColdStartGraphVerificationFailsClosed(t *testing.T) {
 	a.graphController.PendingLoad = &graphLoad{}
 	a.graphController.Loading = true
 	a.EnsureGraphAttached()
-	if a.graphController.AssetsChecked {
-		t.Fatal("verification published before the UI callback")
-	}
+	require(t, !(a.graphController.AssetsChecked), "verification published before the UI callback")
 	nextStartupUpdate(t, updates)()
-	if !a.graphController.AssetsChecked || a.graphController.AssetsErr == nil || a.graphController.Error != "图组件校验失败" ||
-		a.graphController.Host != nil || a.graphController.PendingLoad != nil || a.graphController.Loading {
-		t.Fatalf("verification did not fail closed: %q", a.graphController.Error)
-	}
+	requiref(t, !(!a.graphController.AssetsChecked || a.graphController.AssetsErr == nil || a.graphController.Error != "图组件校验失败" || a.graphController.Host != nil || a.graphController.PendingLoad != nil || a.graphController.Loading), "verification did not fail closed: %q", a.graphController.Error)
 	if err := a.AttachGraph(nil); err == nil {
 		t.Fatal("synchronous attachment accepted failed verification")
 	}
@@ -65,9 +54,7 @@ func TestColdStartGraphAttachesOnceAndAppliesWaitingHTTPResult(t *testing.T) {
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/graph":
-			if r.URL.Query().Get("dataset_id") != "ds" {
-				t.Errorf("unexpected graph query %s", r.URL)
-			}
+			checkf(t, r.URL.Query().Get("dataset_id") == "ds", "unexpected graph query %s", r.URL)
 			_, _ = w.Write([]byte(`{"ok":true,"dataset_id":"ds","nodes":[{"id":"n"}],"edges":[]}`))
 		case "/v1/projects/p/tool-graph/preview", "/v1/generation", "/v1/connections":
 			_, _ = w.Write([]byte(`{}`))
@@ -89,15 +76,11 @@ func TestColdStartGraphAttachesOnceAndAppliesWaitingHTTPResult(t *testing.T) {
 			a.PrewarmGraph()
 			check := a.graphController.AssetsCheck
 			a.navigate("图谱", 0)
-			if check == nil || a.graphController.AssetsCheck != check || attaches != 0 || a.graphController.Host != nil {
-				t.Fatal("graph entry did not share the asynchronous verification")
-			}
+			require(t, !(check == nil || a.graphController.AssetsCheck != check || attaches != 0 || a.graphController.Host != nil), "graph entry did not share the asynchronous verification")
 			publishAssets := nextStartupUpdate(t, updates)
 			a.loadGraph()
 			drainReading(t, updates, func() bool { return a.graphController.PendingLoad != nil })
-			if a.graphController.PendingLoad == nil || !a.graphController.Loading || a.graphController.Host != nil {
-				t.Fatal("HTTP result was lost before asset publication")
-			}
+			require(t, !(a.graphController.PendingLoad == nil || !a.graphController.Loading || a.graphController.Host != nil), "HTTP result was lost before asset publication")
 			switch scenario {
 			case "closed":
 				a.graphController.WindowClosed = true
@@ -109,30 +92,20 @@ func TestColdStartGraphAttachesOnceAndAppliesWaitingHTTPResult(t *testing.T) {
 			case "invalidate":
 				a.InvalidateReading("ds")
 			case "sync attach":
-				if err := a.AttachGraph(nil); err != nil {
-					t.Fatal(err)
-				}
+				requireNoErr(t, a.AttachGraph(nil))
 			}
 			publishAssets()
 			a.EnsureGraphAttached()
 			a.PrewarmGraph()
-			if !a.graphController.AssetsChecked || a.graphController.AssetsErr != nil || a.graphController.PendingLoad != nil || a.graphController.Loading {
-				t.Fatal("graph did not settle")
-			}
+			require(t, !(!a.graphController.AssetsChecked || a.graphController.AssetsErr != nil || a.graphController.PendingLoad != nil || a.graphController.Loading), "graph did not settle")
 			if scenario == "closed" {
-				if a.graphController.Host != nil || attaches != 0 {
-					t.Fatal("closed window was attached")
-				}
+				require(t, !(a.graphController.Host != nil || attaches != 0), "closed window was attached")
 				return
 			}
-			if a.graphController.Host == nil || attaches != 1 || a.graphController.Host.Asset("index.html") == nil {
-				t.Fatalf("expected one verified attach, got %d", attaches)
-			}
+			requiref(t, !(a.graphController.Host == nil || attaches != 1 || a.graphController.Host.Asset("index.html") == nil), "expected one verified attach, got %d", attaches)
 			t.Cleanup(a.graphController.Host.Close)
 			if scenario == "attach" || scenario == "sync attach" {
-				if a.graphController.Host.Project() != "p" || a.graphController.Host.Dataset() != "ds" || a.graphController.Host.Node("n") == nil {
-					t.Fatal("pending graph was not published")
-				}
+				require(t, !(a.graphController.Host.Project() != "p" || a.graphController.Host.Dataset() != "ds" || a.graphController.Host.Node("n") == nil), "pending graph was not published")
 			} else if a.graphController.Host.HasFrame() {
 				t.Fatal("superseded graph result was published")
 			}
@@ -162,7 +135,7 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 						Revision: 1, Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
 					})
 				case "/v1/capabilities":
-					_ = json.NewEncoder(w).Encode(ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract})
+					_ = writeJSON(w, ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract})
 				case "/v1/overview/bootstrap":
 					bootstrapStarted <- struct{}{}
 					select {
@@ -214,14 +187,10 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 			tt := ui.NewTester(a.View, 1200, 820)
 			if hidden {
 				// No scope-triggered refresh may start from a hidden repaint.
-				if len(bootstrapStarted) != 0 || a.overviewState.Loading {
-					t.Fatal("hidden repaint started overview bootstrap")
-				}
+				require(t, !(len(bootstrapStarted) != 0 || a.overviewState.Loading), "hidden repaint started overview bootstrap")
 				nextStartupUpdate(t, updates)()
 				drainReading(t, updates, func() bool { return a.settingsController.IntegrationState().Loaded && a.OpenAtLogin() })
-				if a.monitor.Request != 0 || a.graphController.AssetsCheck != nil || a.graphController.Host != nil || a.overviewFirstScreenReady || a.monitor.PollEnabled {
-					t.Fatal("hidden startup started visible monitor, prewarm, or marked first screen ready")
-				}
+				require(t, !(a.monitor.Request != 0 || a.graphController.AssetsCheck != nil || a.graphController.Host != nil || a.overviewFirstScreenReady || a.monitor.PollEnabled), "hidden startup started visible monitor, prewarm, or marked first screen ready")
 				// First reveal must run overview bootstrap BEFORE releasing monitor/sidebar/prewarm.
 				a.SetWindowHidden(false)
 				select {
@@ -229,14 +198,10 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 				case <-time.After(3 * time.Second):
 					t.Fatal("first reveal did not start overview bootstrap")
 				}
-				if a.monitor.Polling || a.monitor.Request != 0 || a.graphController.AssetsCheck != nil || attaches != 0 || !a.coldStartOverviewPending() {
-					t.Fatal("first reveal overlapped monitor/prewarm with initial overview bootstrap")
-				}
+				require(t, !(a.monitor.Polling || a.monitor.Request != 0 || a.graphController.AssetsCheck != nil || attaches != 0 || !a.coldStartOverviewPending()), "first reveal overlapped monitor/prewarm with initial overview bootstrap")
 				releaseBootstrap <- struct{}{}
 				drainReading(t, updates, func() bool { return a.overviewState.Loaded && a.monitor.PollEnabled })
-				if attaches != 0 {
-					t.Fatal("first reveal attached WebView before post-first-frame delay")
-				}
+				require(t, attaches == 0, "first reveal attached WebView before post-first-frame delay")
 				drainReading(t, updates, func() bool { return attaches == 1 })
 				return
 			}
@@ -246,10 +211,7 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("first directory render did not start overview bootstrap")
 			}
-			if !a.coldStartOverviewPending() || a.settingsController.IntegrationState().Request != 0 || a.monitor.Request != 0 ||
-				loginReads.Load() != 0 || a.graphController.AssetsCheck != nil || a.existingProjectQueueState(a.access.Directory.Projects[0]) != nil {
-				t.Fatal("noncritical startup work began before bootstrap settled")
-			}
+			require(t, !(!a.coldStartOverviewPending() || a.settingsController.IntegrationState().Request != 0 || a.monitor.Request != 0 || loginReads.Load() != 0 || a.graphController.AssetsCheck != nil || a.existingProjectQueueState(a.access.Directory.Projects[0]) != nil), "noncritical startup work began before bootstrap settled")
 			if request := <-requests; request != "/v1/projects" || len(requests) != 0 {
 				t.Fatalf("premature request after directory: %s (queued: %d)", request, len(requests))
 			}
@@ -257,9 +219,7 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 			switch scenario {
 			case "fallback":
 				nextStartupUpdate(t, updates)()
-				if !a.overviewState.Loading {
-					t.Fatal("fallback case must still have bootstrap in flight")
-				}
+				require(t, a.overviewState.Loading, "fallback case must still have bootstrap in flight")
 			case "settings":
 				// Simulate the race where AfterFunc has enqueued a UI update
 				// just before the user opens settings.
@@ -271,17 +231,10 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 				releaseBootstrap <- struct{}{}
 				nextStartupUpdate(t, updates)()
 			}
-			if !a.startupDeferred.done || a.startupDeferred.timer != nil || !a.overviewFirstScreenReady ||
-				!a.monitor.PollEnabled || a.settingsController.IntegrationState().Request != 1 || a.monitor.Request != 1 {
-				t.Fatal("settlement did not release deferred work exactly once")
-			}
+			require(t, !(!a.startupDeferred.done || a.startupDeferred.timer != nil || !a.overviewFirstScreenReady || !a.monitor.PollEnabled || a.settingsController.IntegrationState().Request != 1 || a.monitor.Request != 1), "settlement did not release deferred work exactly once")
 			if scenario == "success" {
-				if attaches != 0 || loginReads.Load() != 0 {
-					t.Fatalf("main-thread prewarm/login ran before post-first-frame delay: attaches=%d loginReads=%d", attaches, loginReads.Load())
-				}
-				if !a.overviewState.ColdStartMotion {
-					t.Fatal("first payload did not arm cold-start motion")
-				}
+				requiref(t, !(attaches != 0 || loginReads.Load() != 0), "main-thread prewarm/login ran before post-first-frame delay: attaches=%d loginReads=%d", attaches, loginReads.Load())
+				require(t, a.overviewState.ColdStartMotion, "first payload did not arm cold-start motion")
 				assertColdStartHeatmapPainted(t, tt)
 			} else if scenario == "fail closed" && (a.overviewState.Error == "" || a.overviewState.Loading) {
 				t.Fatal("failed bootstrap did not settle in the error state")
@@ -295,24 +248,18 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 			for len(want) > 0 {
 				select {
 				case request := <-requests:
-					if !want[request] {
-						t.Fatalf("unexpected or duplicated request %s", request)
-					}
+					requiref(t, want[request], "unexpected or duplicated request %s", request)
 					delete(want, request)
 				case <-deadline:
 					t.Fatalf("missing released requests: %v", want)
 				}
 			}
 			drainReading(t, updates, func() bool { return a.OpenAtLogin() && attaches == 1 })
-			if loginReads.Load() != 1 {
-				t.Fatalf("unexpected login reads: %d", loginReads.Load())
-			}
+			requiref(t, loginReads.Load() == 1, "unexpected login reads: %d", loginReads.Load())
 			if scenario == "success" {
 				a.navigate("设置", 0)
 				a.navigate("总览", 0)
-				if a.overviewState.ColdStartMotion {
-					t.Fatal("Overview return kept cold-start motion")
-				}
+				require(t, !(a.overviewState.ColdStartMotion), "Overview return kept cold-start motion")
 			}
 		})
 	}
@@ -322,9 +269,7 @@ func assertColdStartHeatmapPainted(t *testing.T, tt *ui.Tester) {
 	t.Helper()
 	tt.Frame()
 	canvas, ok := tt.Find("记忆分布热力图")
-	if !ok || !tt.HasText("首屏真实记忆") {
-		t.Fatal("real overview content is missing on the first data frame")
-	}
+	require(t, !(!ok || !tt.HasText("首屏真实记忆")), "real overview content is missing on the first data frame")
 	// The last week is still waiting for its spring at time zero. Its cell
 	// center must already be painted in a different color from the gutter.
 	x := int(canvas.X + canvas.W - 5)
@@ -345,7 +290,7 @@ func TestColdStartHiddenWindowStopsPollingAndRevalidatesOnFocus(t *testing.T) {
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/projects" {
 			directoryCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(AccessDirectory{Revision: 1})
+			_ = writeJSON(w, AccessDirectory{Revision: 1})
 			return
 		}
 		http.NotFound(w, r)
@@ -362,9 +307,7 @@ func TestColdStartHiddenWindowStopsPollingAndRevalidatesOnFocus(t *testing.T) {
 
 	firstRequest := a.access.Request
 	a.SetWindowActive(true)
-	if a.access.Request != firstRequest || directoryCalls.Load() != 1 {
-		t.Fatal("focus ignored startup directory throttle")
-	}
+	require(t, !(a.access.Request != firstRequest || directoryCalls.Load() != 1), "focus ignored startup directory throttle")
 
 	// Visible but blurred window must STILL check credentials on its 2s timer.
 	a.SetWindowActive(false)
@@ -379,20 +322,14 @@ func TestColdStartHiddenWindowStopsPollingAndRevalidatesOnFocus(t *testing.T) {
 		a.View(c)
 	}, 1200, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-	if err := os.Remove(managementToken); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.Remove(managementToken))
 	builds = 0
 	tt.Advance(2 * time.Second)
 	drainReading(t, updates, func() bool { return a.readingIdentity != identity })
-	if builds == 0 || a.readingIdentity == identity || p.Loaded || p.Selected != nil {
-		t.Fatal("visible unfocused window failed to withdraw content after credential removal")
-	}
+	require(t, !(builds == 0 || a.readingIdentity == identity || p.Loaded || p.Selected != nil), "visible unfocused window failed to withdraw content after credential removal")
 
 	// Restore token, then hide the window (⌘W): all periodic polling must stop.
-	if err := os.WriteFile(managementToken, []byte("rotated-token-value-12345678901234567890"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(managementToken, []byte("rotated-token-value-12345678901234567890"), 0600))
 	a.SetWindowActive(true)
 	drainReading(t, updates, func() bool { return a.readingIdentity != "unavailable" && !a.overviewState.Loading })
 	identity = a.readingIdentity
@@ -401,38 +338,25 @@ func TestColdStartHiddenWindowStopsPollingAndRevalidatesOnFocus(t *testing.T) {
 	p.Selected = &p.Items[0]
 	a.SetWindowHidden(true)
 	a.access.Next = time.Now().Add(time.Hour) // Still within normal throttle window.
-	if err := os.WriteFile(managementToken, []byte("rotated-again-token-0123456789abcdef012345"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(managementToken, []byte("rotated-again-token-0123456789abcdef012345"), 0600))
 	future := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(managementToken, future, future)
 	tt.Frame()
 	builds = 0
 	tt.Advance(20 * time.Second)
-	if builds != 0 || tt.FramePending() || a.access.Request != firstRequest ||
-		a.readingIdentity != identity || !p.Loaded || a.overviewState.Loading {
-		t.Fatalf("hidden view polled or revalidated: builds=%d directory=%d", builds, a.access.Request)
-	}
+	requiref(t, !(builds != 0 || tt.FramePending() || a.access.Request != firstRequest || a.readingIdentity != identity || !p.Loaded || a.overviewState.Loading), "hidden view polled or revalidated: builds=%d directory=%d", builds, a.access.Request)
 	// Reopening a hidden window must IMMEDIATELY withdraw removed credentials AND
 	// bypass access.Next to revalidate server-side authorization.
 	a.SetWindowHidden(false)
 	bodyVisible := len(p.Items) > 0 && (p.Items[0].BodyLoaded || p.Items[0].Body != "")
-	if a.readingIdentity == identity || p.Loaded || p.Selected != nil || bodyVisible {
-		t.Fatal("reopening hidden window did not immediately withdraw content after credential removal")
-	}
-	if a.access.Request != firstRequest+1 {
-		t.Fatal("reopening hidden window did not immediately revalidate project directory")
-	}
+	require(t, !(a.readingIdentity == identity || p.Loaded || p.Selected != nil || bodyVisible), "reopening hidden window did not immediately withdraw content after credential removal")
+	require(t, a.access.Request == firstRequest+1, "reopening hidden window did not immediately revalidate project directory")
 	tt.Frame()
 	builds = 0
 	tt.Advance(2 * time.Second)
-	if builds == 0 {
-		t.Fatal("active view failed to re-arm periodic checks")
-	}
+	require(t, builds != 0, "active view failed to re-arm periodic checks")
 	drainReading(t, updates, func() bool { return !a.access.Loading })
-	if directoryCalls.Load() != 2 {
-		t.Fatalf("expected two directory requests, got %d", directoryCalls.Load())
-	}
+	requiref(t, directoryCalls.Load() == 2, "expected two directory requests, got %d", directoryCalls.Load())
 	a.cancelOverviewRequests()
 }
 
@@ -458,7 +382,7 @@ func TestColdStartSlowDirectoryResetsBootstrapFallbackDeadline(t *testing.T) {
 				Revision: 1, Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
 			})
 		case "/v1/capabilities":
-			_ = json.NewEncoder(w).Encode(ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract})
+			_ = writeJSON(w, ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract})
 		case "/v1/overview/bootstrap":
 			bootstrapStarted <- struct{}{}
 			select {
@@ -466,7 +390,7 @@ func TestColdStartSlowDirectoryResetsBootstrapFallbackDeadline(t *testing.T) {
 			case <-r.Context().Done():
 				return
 			}
-			_ = json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{Generation: 1, TotalKnowledgeCount: 1})
+			_ = writeJSON(w, v2OverviewBootstrapResponse{Generation: 1, TotalKnowledgeCount: 1})
 		default:
 			_, _ = w.Write([]byte(`{}`))
 		}
@@ -498,9 +422,7 @@ func TestColdStartSlowDirectoryResetsBootstrapFallbackDeadline(t *testing.T) {
 	for len(updates) > 0 {
 		(<-updates)()
 	}
-	if a.startupDeferred.done || a.settingsController.IntegrationState().Request != 0 {
-		t.Fatal("original directory fallback fired prematurely during fresh bootstrap")
-	}
+	require(t, !(a.startupDeferred.done || a.settingsController.IntegrationState().Request != 0), "original directory fallback fired prematurely during fresh bootstrap")
 }
 
 func TestColdStartFirstUseLoadsOnceAndRendersAfterPublication(t *testing.T) {
@@ -508,12 +430,8 @@ func TestColdStartFirstUseLoadsOnceAndRendersAfterPublication(t *testing.T) {
 	now := time.Now()
 	state := firstUseState{Version: 1, Date: now.AddDate(0, 0, -16).Format("2006-01-02"), Zone: "UTC", Completed: now.Format(time.RFC3339)}
 	data, err := json.Marshal(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(statePath, data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
+	requireNoErr(t, os.WriteFile(statePath, data, 0600))
 	a := New(Config{ClientStateFile: statePath}, nil)
 	updates := make(chan func(), 8)
 	a.Update = func(fn func()) { updates <- fn }
@@ -525,9 +443,7 @@ func TestColdStartFirstUseLoadsOnceAndRendersAfterPublication(t *testing.T) {
 	}
 	nextStartupUpdate(t, updates)()
 	tt.Frame()
-	if !tt.HasText("17") || tt.HasText("使用时间暂不可用。") {
-		t.Fatalf("first-use count did not render: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("17") || tt.HasText("使用时间暂不可用。")), "first-use count did not render: %v", tt.Texts())
 
 	// Two different keys finish out of order. The older publication must
 	// leave the newer count intact.
@@ -554,13 +470,9 @@ func TestColdStartLoginReadDoesNotOverwriteToggle(t *testing.T) {
 	a.ReadOpenAtLoginFn = func() bool { return true }
 	a.RefreshOpenAtLoginAsync()
 	first := nextStartupUpdate(t, updates)
-	if a.OpenAtLogin() {
-		t.Fatal("login read escaped UI publication")
-	}
+	require(t, !(a.OpenAtLogin()), "login read escaped UI publication")
 	first()
-	if !a.OpenAtLogin() {
-		t.Fatal("async login result was not applied")
-	}
+	require(t, a.OpenAtLogin(), "async login result was not applied")
 
 	started, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
@@ -581,15 +493,11 @@ func TestColdStartLoginReadDoesNotOverwriteToggle(t *testing.T) {
 		t.Fatal("login query did not start on worker")
 	}
 	a.ToggleOpenAtLogin(false)
-	if a.OpenAtLogin() {
-		t.Fatal("toggle did not publish its OS receipt")
-	}
+	require(t, !(a.OpenAtLogin()), "toggle did not publish its OS receipt")
 	// Let the older read finish only after ToggleOpenAtLogin returned.
 	release <- struct{}{}
 	nextStartupUpdate(t, updates)()
-	if a.OpenAtLogin() || !a.desktopPrefs.LoginSynced {
-		t.Fatal("late login read overwrote the toggle")
-	}
+	require(t, !(a.OpenAtLogin() || !a.desktopPrefs.LoginSynced), "late login read overwrote the toggle")
 }
 
 func TestColdStartWaitsForV2OverviewAndActivityBootstrap(t *testing.T) {
@@ -598,9 +506,9 @@ func TestColdStartWaitsForV2OverviewAndActivityBootstrap(t *testing.T) {
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/projects":
-			json.NewEncoder(w).Encode(AccessDirectory{Projects: []AccessProject{{ID: "p", Dataset: "ds"}}})
+			writeJSON(w, AccessDirectory{Projects: []AccessProject{{ID: "p", Dataset: "ds"}}})
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/overview/bootstrap":
 			bootstrapStarted <- struct{}{}
 			select {
@@ -608,7 +516,7 @@ func TestColdStartWaitsForV2OverviewAndActivityBootstrap(t *testing.T) {
 			case <-r.Context().Done():
 				return
 			}
-			json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{Generation: 1})
+			writeJSON(w, v2OverviewBootstrapResponse{Generation: 1})
 		case "/api/v1/activity/pipeline-runs", "/api/v1/datasets/ds/data", "/api/v1/sessions":
 			t.Error("overview startup requested a legacy route", r.URL)
 			http.NotFound(w, r)
@@ -628,15 +536,10 @@ func TestColdStartWaitsForV2OverviewAndActivityBootstrap(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("bootstrap request did not start")
 	}
-	if !a.overviewState.Loading || !a.overviewState.ActivityLoading || a.startupDeferred.done || a.monitor.PollEnabled {
-		t.Fatal("overview released startup before the combined response settled")
-	}
+	require(t, !(!a.overviewState.Loading || !a.overviewState.ActivityLoading || a.startupDeferred.done || a.monitor.PollEnabled), "overview released startup before the combined response settled")
 	close(releaseBootstrap)
 	drainReading(t, updates, func() bool { return a.overviewState.Loaded && a.overviewState.ActivityLoaded })
-	if !a.overviewState.ColdStartMotion || !a.startupDeferred.done ||
-		a.startupDeferred.timer != nil || !a.monitor.PollEnabled {
-		t.Fatal("overview did not release deferred startup after both results")
-	}
+	require(t, !(!a.overviewState.ColdStartMotion || !a.startupDeferred.done || a.startupDeferred.timer != nil || !a.monitor.PollEnabled), "overview did not release deferred startup after both results")
 }
 
 func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
@@ -680,14 +583,10 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 		a.Start()
 		// Wait for initial failed /v1/projects and the hidden 100ms fallback.
 		drainReading(t, updates, func() bool { return a.startupDeferred.done && !a.access.Loading })
-		if a.startupDeferred.visibleDone || a.monitor.PollEnabled || a.startupDeferred.timer != nil {
-			t.Fatal("hidden startup should have deferred visible tasks with stopped timer")
-		}
+		require(t, !(a.startupDeferred.visibleDone || a.monitor.PollEnabled || a.startupDeferred.timer != nil), "hidden startup should have deferred visible tasks with stopped timer")
 		// Reveal while /v1/projects is still failing: must re-arm fallback and release visible startup.
 		a.SetWindowHidden(false)
-		if a.startupDeferred.timer == nil {
-			t.Fatal("reveal with failing directory did not re-arm visible startup fallback")
-		}
+		require(t, a.startupDeferred.timer != nil, "reveal with failing directory did not re-arm visible startup fallback")
 		drainReading(t, updates, func() bool { return a.startupDeferred.visibleDone && a.monitor.PollEnabled && attaches == 1 })
 	})
 
@@ -701,7 +600,7 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 					Revision: 1, Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
 				})
 			case "/v1/capabilities":
-				_ = json.NewEncoder(w).Encode(ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract})
+				_ = writeJSON(w, ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract})
 			case "/v1/overview/bootstrap":
 				bootstrapStarted <- struct{}{}
 				<-releaseBootstrap
@@ -740,17 +639,13 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 		a.SetWindowHidden(true)
 		releaseBootstrap <- struct{}{}
 		drainReading(t, updates, func() bool { return a.overviewState.Loaded && a.startupDeferred.done })
-		if a.startupDeferred.visibleDone || a.monitor.PollEnabled {
-			t.Fatal("hidden settlement should keep visible polling paused until reveal")
-		}
+		require(t, !(a.startupDeferred.visibleDone || a.monitor.PollEnabled), "hidden settlement should keep visible polling paused until reveal")
 
 		// Quick reopen (within 3s, with search overlay open so overview reload is skipped):
 		// must immediately release visible startup tasks & monitor polling.
 		a.searchUI.Open = true
 		a.SetWindowHidden(false)
-		if !a.startupDeferred.visibleDone || !a.monitor.PollEnabled || !a.monitor.Polling {
-			t.Fatal("reopening after hidden bootstrap settlement deadlocked visible startup")
-		}
+		require(t, !(!a.startupDeferred.visibleDone || !a.monitor.PollEnabled || !a.monitor.Polling), "reopening after hidden bootstrap settlement deadlocked visible startup")
 		drainReading(t, updates, func() bool { return attaches == 1 })
 	})
 }
@@ -791,19 +686,13 @@ func TestColdStartManagementTokenRemovalInvalidatesReadingOnUnhide(t *testing.T)
 
 	// Hide window, remove ONLY ManagementTokenFile (official TokenFile stays valid), then unhide.
 	a.SetWindowHidden(true)
-	if err := os.Remove(managementToken); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.Remove(managementToken))
 	a.SetWindowHidden(false)
 	drainReading(t, updates, func() bool { return !a.access.Loading })
 
-	if a.access.DirectoryError != "项目管理连接凭据不可用" {
-		t.Fatalf("unexpected DirectoryError: %q", a.access.DirectoryError)
-	}
+	requiref(t, a.access.DirectoryError == "项目管理连接凭据不可用", "unexpected DirectoryError: %q", a.access.DirectoryError)
 	bodyVisible := len(p.Items) > 0 && (p.Items[0].BodyLoaded || p.Items[0].Body != "")
-	if p.Selected != nil || bodyVisible {
-		t.Fatalf("missing ManagementTokenFile failed to withdraw cached reading content: selected=%v item=%+v", p.Selected, p.Items)
-	}
+	requiref(t, !(p.Selected != nil || bodyVisible), "missing ManagementTokenFile failed to withdraw cached reading content: selected=%v item=%+v", p.Selected, p.Items)
 }
 
 func TestOnWindowFocusDebouncesAsyncIntegrationRefresh(t *testing.T) {
@@ -811,9 +700,7 @@ func TestOnWindowFocusDebouncesAsyncIntegrationRefresh(t *testing.T) {
 	release := make(chan struct{}, 1)
 	defer close(release)
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v1/generation" {
-			t.Errorf("unexpected focus request %s %s", r.Method, r.URL.Path)
-		}
+		checkf(t, !(r.Method != http.MethodGet || r.URL.Path != "/v1/generation"), "unexpected focus request %s %s", r.Method, r.URL.Path)
 		requests <- struct{}{}
 		<-release
 		w.Write([]byte("{}"))
@@ -829,9 +716,7 @@ func TestOnWindowFocusDebouncesAsyncIntegrationRefresh(t *testing.T) {
 	a.focusRefreshNow = func() time.Time { return now }
 	a.windowInactive = true
 	a.OnWindowFocus()
-	if a.windowInactive || !a.settingsController.IntegrationState().Loading || a.settingsController.IntegrationState().Request != 1 {
-		t.Fatal("focus did not start an asynchronous refresh")
-	}
+	require(t, !(a.windowInactive || !a.settingsController.IntegrationState().Loading || a.settingsController.IntegrationState().Request != 1), "focus did not start an asynchronous refresh")
 	waitRequest := func() {
 		t.Helper()
 		select {
@@ -845,14 +730,10 @@ func TestOnWindowFocusDebouncesAsyncIntegrationRefresh(t *testing.T) {
 	waitRequest()
 	now = now.Add(focusRefreshDebounce - time.Nanosecond)
 	a.OnWindowFocus()
-	if a.settingsController.IntegrationState().Request != 1 {
-		t.Fatal("focus inside the debounce window refreshed")
-	}
+	require(t, a.settingsController.IntegrationState().Request == 1, "focus inside the debounce window refreshed")
 	now = now.Add(time.Nanosecond)
 	a.OnWindowFocus()
-	if a.settingsController.IntegrationState().Request != 2 {
-		t.Fatal("focus at the debounce boundary did not refresh")
-	}
+	require(t, a.settingsController.IntegrationState().Request == 2, "focus at the debounce boundary did not refresh")
 	waitRequest()
 }
 
@@ -867,17 +748,11 @@ func TestOnWindowFocusRefreshesIdleSetupEnvironment(t *testing.T) {
 	now := time.Now()
 	a.focusRefreshNow = func() time.Time { return now }
 	a.OnWindowFocus()
-	if a.settingsController.EnvironmentState().Loading {
-		t.Fatal("focus interrupted the setup worker")
-	}
+	require(t, !(a.settingsController.EnvironmentState().Loading), "focus interrupted the setup worker")
 	a.settingsController.EnvironmentState().Busy = false
 	now = now.Add(focusRefreshDebounce)
 	a.OnWindowFocus()
-	if !a.settingsController.EnvironmentState().Loading || a.settingsController.EnvironmentState().Loaded {
-		t.Fatal("environment read did not run asynchronously")
-	}
+	require(t, !(!a.settingsController.EnvironmentState().Loading || a.settingsController.EnvironmentState().Loaded), "environment read did not run asynchronously")
 	drainReading(t, updates, func() bool { return !a.settingsController.EnvironmentState().Loading })
-	if !a.settingsController.EnvironmentState().Loaded || a.settingsController.EnvironmentState().Error == "" {
-		t.Fatal("environment refresh did not report the fixture's missing file")
-	}
+	require(t, !(!a.settingsController.EnvironmentState().Loaded || a.settingsController.EnvironmentState().Error == ""), "environment refresh did not report the fixture's missing file")
 }

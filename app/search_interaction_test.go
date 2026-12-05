@@ -28,20 +28,14 @@ func TestSearchTypeSwitchKeepsResultsClickableAndOpensReader(t *testing.T) {
 	tt := ui.NewTester(a.View, 1200, 820)
 	clickProjectUI(t, tt, "搜索内容类型") // middle segment: knowledge
 	clickProjectUI(t, tt, "A knowledge result")
-	if a.searchUI.Open {
-		t.Fatal("switching result type disabled an already returned result")
-	}
-	if a.page != "知识" || a.project != 0 || a.kind != "知识" || !tt.HasText("项目内容工具栏") || !tt.HasText("A knowledge result") {
-		t.Fatal("result did not open the corresponding knowledge reader", a.page, a.kind)
-	}
+	require(t, !(a.searchUI.Open), "switching result type disabled an already returned result")
+	require(t, !(a.page != "知识" || a.project != 0 || a.kind != "知识" || !tt.HasText("项目内容工具栏") || !tt.HasText("A knowledge result")), "result did not open the corresponding knowledge reader", a.page, a.kind)
 }
 
 func TestSearchSessionHeaderIsNotTheHitTitle(t *testing.T) {
 	i := Item{Title: "Session ID: codex_123", Preview: "Session ID: codex_123\n\nThe actual matching content.", Body: "original bytes"}
 	title, preview := searchRowText(i)
-	if title != "The actual matching content." || strings.Contains(preview, "Session ID:") || i.Body != "original bytes" {
-		t.Fatal(title, preview)
-	}
+	require(t, !(title != "The actual matching content." || strings.Contains(preview, "Session ID:") || i.Body != "original bytes"), title, preview)
 }
 
 func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
@@ -49,16 +43,14 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/search" {
 			searches.Add(1)
-			json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
+			writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
 			return
 		}
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/search/recent":
-			if r.URL.Query().Get("limit") != "20" {
-				t.Error("recent search must request a bounded list")
-			}
+			check(t, r.URL.Query().Get("limit") == "20", "recent search must request a bounded list")
 			var resp v2SearchRecentResponse
 			for n := 7; n >= 5; n-- {
 				resp.KnowledgeItems = append(resp.KnowledgeItems, v2KnowledgeItem{DocID: fmt.Sprintf("k%d", n), DatasetID: "ds", Title: fmt.Sprintf("Recent knowledge %d", n)})
@@ -66,9 +58,9 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 			}
 			resp.KnowledgeItems = append(resp.KnowledgeItems, v2KnowledgeItem{DocID: "foreign", DatasetID: "unrelated"}, resp.KnowledgeItems[0])
 			resp.SessionItems = append(resp.SessionItems, v2SearchSessionItem{SessionID: "foreign", DatasetID: "unrelated"}, resp.SessionItems[0])
-			json.NewEncoder(w).Encode(resp)
+			writeJSON(w, resp)
 		case "/v1/search/metadata":
-			json.NewEncoder(w).Encode(v2SearchMetadataResponse{})
+			writeJSON(w, v2SearchMetadataResponse{})
 		case "/v1/projects/p/session-drift", "/v1/knowledge/recalls":
 			http.NotFound(w, r)
 		default:
@@ -87,12 +79,8 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 	a.Update = func(fn func()) { updates <- fn }
 	a.OpenSearch()
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
-	if searches.Load() != 0 || len(a.searchUI.Rows) != 6 {
-		t.Fatal("recent defaults issued search or wrong bound", searches.Load(), len(a.searchUI.Rows))
-	}
-	if a.searchUI.Rows[0].ID != "k7" || a.searchUI.Rows[3].ID != "r7" {
-		t.Fatal("recent category order not chronological", a.searchUI.Rows)
-	}
+	require(t, !(searches.Load() != 0 || len(a.searchUI.Rows) != 6), "recent defaults issued search or wrong bound", searches.Load(), len(a.searchUI.Rows))
+	require(t, !(a.searchUI.Rows[0].ID != "k7" || a.searchUI.Rows[3].ID != "r7"), "recent category order not chronological", a.searchUI.Rows)
 	for _, kind := range []string{"知识", "原始记录", "全部"} {
 		a.searchUI.Type = kind
 		rows := a.visibleSearchRows()
@@ -100,9 +88,7 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 		if kind == "全部" {
 			want = 6
 		}
-		if len(rows) != want || a.searchUI.Submitted != a.searchSignature() || searches.Load() != 0 {
-			t.Fatal("local category changed remote catalog")
-		}
+		require(t, !(len(rows) != want || a.searchUI.Submitted != a.searchSignature() || searches.Load() != 0), "local category changed remote catalog")
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
 	fixtureImage(t, tt, "search-recent-defaults")
@@ -110,17 +96,13 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 	tt.Frame()
 	tt.Type("new")
 	tt.Advance(time.Second)
-	if searches.Load() != 0 || a.searchUI.Loading {
-		t.Fatal("typing submitted a search")
-	}
+	require(t, !(searches.Load() != 0 || a.searchUI.Loading), "typing submitted a search")
 	if rows, err := a.Client.manualSearchHistory(); err != nil || len(rows) != 0 {
 		t.Fatal("typing recorded an unsubmitted query", rows, err)
 	}
 	tt.Key(0, ui.KeyEnter)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
-	if searches.Load() != 2 {
-		t.Fatal("Enter did not submit both retrieval lanes once")
-	}
+	require(t, searches.Load() == 2, "Enter did not submit both retrieval lanes once")
 	if rows, err := a.Client.manualSearchHistory(); err != nil || len(rows) != 1 || rows[0].Query != "new" {
 		t.Fatal("Enter did not record the submitted query", rows, err)
 	}
@@ -134,23 +116,21 @@ func TestFirstMemoryOpensDocumentAndArchivedSourceAndReturnsToOverview(t *testin
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/knowledge":
-			json.NewEncoder(w).Encode(api.KnowledgePage{ProjectID: "p", DatasetID: catalog, CatalogVersion: "v1", TotalFiltered: 1, Items: []api.CatalogItem{{DocID: doc.ID, DatasetID: catalog, Title: doc.Name}}})
+			writeJSON(w, api.KnowledgePage{ProjectID: "p", DatasetID: catalog, CatalogVersion: "v1", TotalFiltered: 1, Items: []api.CatalogItem{{DocID: doc.ID, DatasetID: catalog, Title: doc.Name}}})
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/datasets/" + catalog + "/documents/lesson":
-			json.NewEncoder(w).Encode(documentLookupV2Response{Document: doc, Kind: "knowledge", Title: doc.Name, Content: &body})
+			writeJSON(w, documentLookupV2Response{Document: doc, Kind: "knowledge", Title: doc.Name, Content: &body})
 		case "/api/knowledge/" + catalog + "/lesson/body":
-			json.NewEncoder(w).Encode(api.DocumentBody{DocumentID: doc.ID, DatasetID: catalog, Content: body})
+			writeJSON(w, api.DocumentBody{DocumentID: doc.ID, DatasetID: catalog, Content: body})
 		case "/v1/datasets/" + catalog + "/documents/lesson/body":
-			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: doc.ID, DatasetID: catalog, Body: &body})
+			writeJSON(w, v2DocumentBodyResponse{ID: doc.ID, DatasetID: catalog, Body: &body})
 		case "/api/raw-records":
-			json.NewEncoder(w).Encode(api.RawRecordsPage{Items: []api.RawItem{{ProjectID: "p", DatasetID: catalog, Kind: "session", SessionID: "session", UserID: "owner", AgentID: "pi", ArchiveBacked: true}}})
+			writeJSON(w, api.RawRecordsPage{Items: []api.RawItem{{ProjectID: "p", DatasetID: catalog, Kind: "session", SessionID: "session", UserID: "owner", AgentID: "pi", ArchiveBacked: true}}})
 		case "/v1/raw-records/session-history":
 			q := r.URL.Query()
-			if q.Get("session_id") != "session" || q.Get("user_id") != "owner" || q.Get("agent_id") != "pi" || !api.SameDataset(q.Get("dataset_id"), catalog) {
-				t.Errorf("source identity %v", q)
-			}
-			json.NewEncoder(w).Encode(SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: SessionDetail{Session: Session{ID: "session", Dataset: ds, User: "owner", Agent: "pi", ArchiveBacked: true}, Count: 1, QAs: []QA{{Question: "项目怎么安装依赖？", Answer: body}}}})
+			checkf(t, !(q.Get("session_id") != "session" || q.Get("user_id") != "owner" || q.Get("agent_id") != "pi" || !api.SameDataset(q.Get("dataset_id"), catalog)), "source identity %v", q)
+			writeJSON(w, SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: SessionDetail{Session: Session{ID: "session", Dataset: ds, User: "owner", Agent: "pi", ArchiveBacked: true}, Count: 1, QAs: []QA{{Question: "项目怎么安装依赖？", Answer: body}}}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -171,9 +151,7 @@ func TestFirstMemoryOpensDocumentAndArchivedSourceAndReturnsToOverview(t *testin
 			target.ItemID, target.Kind, target.SourceDocument = "session", "会话", ""
 			target.ArchiveSession, target.AgentID, target.UserID = true, "pi", "owner"
 		}
-		if err := (appShellAdapter{a}).OpenItem(target); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, (appShellAdapter{a}).OpenItem(target))
 		s := a.state()
 		drainReading(t, updates, func() bool {
 			if source {
@@ -183,9 +161,7 @@ func TestFirstMemoryOpensDocumentAndArchivedSourceAndReturnsToOverview(t *testin
 		})
 		tt := ui.NewTester(a.projectHeader, 1200, 820)
 		clickProjectUI(t, tt, "返回总览")
-		if a.searchUI.Open || a.page != "总览" {
-			t.Fatal("guide return opened wrong page", a.page)
-		}
+		require(t, !(a.searchUI.Open || a.page != "总览"), "guide return opened wrong page", a.page)
 	}
 }
 
@@ -194,17 +170,17 @@ func TestSearchSourceDocumentUsesNormalThreePaneReader(t *testing.T) {
 		doc := Document{ID: "document", Dataset: "ds", Name: "Official source.md", Created: "2026-11-12T10:00:00Z"}
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/datasets/ds/documents/document/body":
 			body := "Full official document body."
-			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: doc.ID, DatasetID: doc.Dataset, Body: &body})
+			writeJSON(w, v2DocumentBodyResponse{ID: doc.ID, DatasetID: doc.Dataset, Body: &body})
 		case "/v1/datasets/ds/documents/document":
-			json.NewEncoder(w).Encode(documentLookupV2Response{Document: doc})
+			writeJSON(w, documentLookupV2Response{Document: doc})
 		case "/v1/projects/p/raw-records":
 			json.NewEncoder(w).Encode(v2RawRecordsResponse{DatasetID: "ds", CacheReady: true,
 				Items: []v2RawRecordItem{{ItemKind: "document", Document: &doc}}})
 		case "/v1/search/recent":
-			json.NewEncoder(w).Encode(v2SearchRecentResponse{KnowledgeItems: []v2KnowledgeItem{{DocID: "k", DatasetID: "ds", Title: "Readable title"}}})
+			writeJSON(w, v2SearchRecentResponse{KnowledgeItems: []v2KnowledgeItem{{DocID: "k", DatasetID: "ds", Title: "Readable title"}}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -223,20 +199,14 @@ func TestSearchSourceDocumentUsesNormalThreePaneReader(t *testing.T) {
 	drainReading(t, updates, func() bool {
 		return a.state().Selected != nil && a.state().Selected.ID == "document" && !a.state().Reading
 	})
-	if a.page != "知识" || a.kind != "原始记录" || a.state().Selected.Body != "Full official document body." || !containsReadingItem(a.state().Items, a.state().Selected.Key()) {
-		t.Fatal("source resolution lost real reader or selection")
-	}
+	require(t, !(a.page != "知识" || a.kind != "原始记录" || a.state().Selected.Body != "Full official document body." || !containsReadingItem(a.state().Items, a.state().Selected.Key())), "source resolution lost real reader or selection")
 	a.returnToSearch()
-	if !a.searchUI.Open || a.searchUI.Query != "official" || a.searchUI.Type != "原始记录" {
-		t.Fatal("return lost search state")
-	}
+	require(t, !(!a.searchUI.Open || a.searchUI.Query != "official" || a.searchUI.Type != "原始记录"), "return lost search state")
 	a.closeUnifiedSearch()
 	// Recent catalog is metadata-only when readable titles already exist.
 	control, _ := a.accessClient()
 	rows, err := searchRecentItemsV2(context.Background(), control, []Project{{ID: "p", Dataset: "ds"}}, "p", "")
-	if err != nil || len(rows) != 1 || rows[0].Title != "Readable title" || rows[0].BodyLoaded {
-		t.Fatal("recent catalog should remain metadata-only", rows, err)
-	}
+	require(t, !(err != nil || len(rows) != 1 || rows[0].Title != "Readable title" || rows[0].BodyLoaded), "recent catalog should remain metadata-only", rows, err)
 }
 
 func TestSearchRestingRowsHaveNoSelectionAndHoverShowsContent(t *testing.T) {
@@ -248,18 +218,12 @@ func TestSearchRestingRowsHaveNoSelectionAndHoverShowsContent(t *testing.T) {
 	a.searchUI.Loading = false
 	a.searchUI.Submitted = a.searchSignature()
 	tt := ui.NewTester(a.View, 1200, 820)
-	if a.searchUI.KeyboardSelection || tt.HasText("The complete conversation preview") {
-		t.Fatal("recent content should be compact and unselected at rest")
-	}
+	require(t, !(a.searchUI.KeyboardSelection || tt.HasText("The complete conversation preview")), "recent content should be compact and unselected at rest")
 	r, ok := tt.Find("Recent conversation")
-	if !ok {
-		t.Fatal("missing result")
-	}
+	require(t, ok, "missing result")
 	tt.Move(r.X+r.W/2, r.Y+r.H/2)
 	tt.Advance(700 * time.Millisecond)
-	if !tt.HasText("Recent conversation\n\nThe complete conversation preview") {
-		t.Fatal("official hover tooltip did not show the content", tt.Texts())
-	}
+	require(t, tt.HasText("Recent conversation\n\nThe complete conversation preview"), "official hover tooltip did not show the content", tt.Texts())
 	fixtureImage(t, tt, "search-hover-preview")
 }
 
@@ -269,9 +233,7 @@ func TestSearchPaletteV4ProjectScopeChipAndPersistence(t *testing.T) {
 	a.page = "知识"
 	a.project = 0
 	a.OpenSearch()
-	if a.searchUI.Scope != a.Config.Projects[0].ID {
-		t.Fatalf("expected project scope %q when opened from project page, got %q", a.Config.Projects[0].ID, a.searchUI.Scope)
-	}
+	requiref(t, a.searchUI.Scope == a.Config.Projects[0].ID, "expected project scope %q when opened from project page, got %q", a.Config.Projects[0].ID, a.searchUI.Scope)
 	a.searchUI.Query = "sandbox"
 	a.searchUI.Rows = []Item{
 		{ID: "k1", Dataset: "ds", Kind: "知识片段", Title: "Sandbox listener rule", Body: "Sandbox listener requires explicit opt-in.", Preview: "Sandbox listener requires explicit opt-in.", BodyLoaded: true, SearchMatch: "关键词匹配", Date: "2026-11-20"},
@@ -282,49 +244,35 @@ func TestSearchPaletteV4ProjectScopeChipAndPersistence(t *testing.T) {
 	a.searchUI.Submitted = a.searchSignature()
 
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("仅当前项目") || !tt.HasText("共 2 项") {
-		t.Fatalf("V4 palette controls missing: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("仅当前项目") || !tt.HasText("共 2 项")), "V4 palette controls missing: %v", tt.Texts())
 	// Verify ~120px top offset regardless of window height.
 	if panel, ok := tt.Find("搜索记忆与原始记录弹框"); !ok || panel.Y < 110 || panel.Y > 130 {
 		t.Fatalf("expected ⌘K panel positioned ~120px from top, got ok=%v rect=%+v", ok, panel)
 	}
 	// Raw UUID must not leak as the row title.
-	if tt.HasText("123e4567-e89b-12d3-a456-426614174000") {
-		t.Fatal("bare UUID leaked in search palette row")
-	}
+	require(t, !(tt.HasText("123e4567-e89b-12d3-a456-426614174000")), "bare UUID leaked in search palette row")
 
 	// Clicking v4Segmented keeps ↑↓ working via overlay shortcuts, and ⌘↵ no longer navigates to 检索结果.
 	clickProjectUI(t, tt, "搜索内容类型")
 	tt.Key(0, ui.KeyDown)
-	if !a.searchUI.KeyboardSelection || a.searchUI.Selection != 0 {
-		t.Fatalf("↑↓ keyboard selection broke after clicking segmented filter: kb=%v sel=%d", a.searchUI.KeyboardSelection, a.searchUI.Selection)
-	}
+	requiref(t, !(!a.searchUI.KeyboardSelection || a.searchUI.Selection != 0), "↑↓ keyboard selection broke after clicking segmented filter: kb=%v sel=%d", a.searchUI.KeyboardSelection, a.searchUI.Selection)
 	tt.Key(ui.Cmd, ui.KeyEnter)
-	if a.page == "检索结果" || !a.searchUI.Open {
-		t.Fatalf("⌘↵ should not open removed 检索结果 page: page=%q open=%v", a.page, a.searchUI.Open)
-	}
+	requiref(t, !(a.page == "检索结果" || !a.searchUI.Open), "⌘↵ should not open removed 检索结果 page: page=%q open=%v", a.page, a.searchUI.Open)
 
 	// Closing and reopening ⌘K preserves last non-empty query, scope, type, rows, selection, and scroll.
 	a.searchUI.Scroll.Y = 48
 	a.closeUnifiedSearch()
 	a.navigate("总览", 0)
 	a.OpenSearch()
-	if !a.searchUI.Open || a.searchUI.Query != "sandbox" || a.searchUI.Scope != a.Config.Projects[0].ID || a.searchUI.Type != "知识" || !a.searchUI.KeyboardSelection || a.searchUI.Selection != 0 || a.searchUI.Scroll.Y != 48 || len(a.searchUI.Rows) != 2 {
-		t.Fatalf("reopening ⌘K lost last search context: %+v", a.searchUI)
-	}
+	requiref(t, !(!a.searchUI.Open || a.searchUI.Query != "sandbox" || a.searchUI.Scope != a.Config.Projects[0].ID || a.searchUI.Type != "知识" || !a.searchUI.KeyboardSelection || a.searchUI.Selection != 0 || a.searchUI.Scroll.Y != 48 || len(a.searchUI.Rows) != 2), "reopening ⌘K lost last search context: %+v", a.searchUI)
 
 	// Clearing query resets cached search; subsequent reopen on overview defaults to global scope.
 	tt.Frame()
 	clickProjectUI(t, tt, "清空关键词")
-	if a.searchUI.Query != "" {
-		t.Fatalf("clear button did not empty query: %q", a.searchUI.Query)
-	}
+	requiref(t, a.searchUI.Query == "", "clear button did not empty query: %q", a.searchUI.Query)
 	a.closeUnifiedSearch()
 	a.OpenSearch()
-	if a.searchUI.Scope != "" {
-		t.Fatalf("expected global scope when reopened with empty query on overview, got %q", a.searchUI.Scope)
-	}
+	requiref(t, a.searchUI.Scope == "", "expected global scope when reopened with empty query on overview, got %q", a.searchUI.Scope)
 }
 
 func TestSearchPaletteFromProjectManageTabAndCommonMemoryJump(t *testing.T) {
@@ -339,9 +287,7 @@ func TestSearchPaletteFromProjectManageTabAndCommonMemoryJump(t *testing.T) {
 			break
 		}
 	}
-	if !hasCommon {
-		t.Fatalf("searchCatalog(\"\") missing common memory dataset: %+v", catalog)
-	}
+	requiref(t, hasCommon, "searchCatalog(\"\") missing common memory dataset: %+v", catalog)
 
 	// Mark first project hidden; second project is visible.
 	p0 := a.Config.Projects[0]
@@ -366,14 +312,10 @@ func TestSearchPaletteFromProjectManageTabAndCommonMemoryJump(t *testing.T) {
 	a.searchUI.Submitted = a.searchSignature()
 
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("清空") {
-		t.Fatal("distinct clear text button missing when query is non-empty")
-	}
+	require(t, tt.HasText("清空"), "distinct clear text button missing when query is non-empty")
 	tt.Key(0, ui.KeyDown)
 	a.searchSubmitOrOpen()
-	if a.searchUI.Open || a.page != "通用知识" || a.project != 0 || a.state().Selected == nil || a.state().Selected.ID != "cm-1" {
-		t.Fatalf("Enter on common memory hit did not open 通用知识 and select item: open=%v page=%q proj=%d sel=%+v", a.searchUI.Open, a.page, a.project, a.state().Selected)
-	}
+	requiref(t, !(a.searchUI.Open || a.page != "通用知识" || a.project != 0 || a.state().Selected == nil || a.state().Selected.ID != "cm-1"), "Enter on common memory hit did not open 通用知识 and select item: open=%v page=%q proj=%d sel=%+v", a.searchUI.Open, a.page, a.project, a.state().Selected)
 }
 
 func TestSearchPaletteLoadingSkeletonAndReduceMotion(t *testing.T) {
@@ -382,9 +324,7 @@ func TestSearchPaletteLoadingSkeletonAndReduceMotion(t *testing.T) {
 	a.searchUI.Loading = true
 	a.searchUI.Rows = nil
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("搜索中…") {
-		t.Fatal("loading state missing skeleton status")
-	}
+	require(t, tt.HasText("搜索中…"), "loading state missing skeleton status")
 }
 
 func TestSearchSpaceCollapsedWrapperStrippingAndNoKnowledgeTitleDuplication(t *testing.T) {
@@ -399,9 +339,7 @@ func TestSearchSpaceCollapsedWrapperStrippingAndNoKnowledgeTitleDuplication(t *t
 		SearchMatch: "关键词匹配",
 	}
 	title, preview := searchRowText(item)
-	if title != "Window stays 1200x820 by default." || preview != "" || item.Body != raw {
-		t.Fatalf("space-collapsed wrapper leaked or source mutated: title=%q preview=%q body=%q", title, preview, item.Body)
-	}
+	requiref(t, !(title != "Window stays 1200x820 by default." || preview != "" || item.Body != raw), "space-collapsed wrapper leaked or source mutated: title=%q preview=%q body=%q", title, preview, item.Body)
 
 	// Knowledge hit with multi-sentence body and non-empty query must not duplicate "title — preview".
 	longBody := "First sentence explains the rule. Second sentence mentions sandbox opt-in details."
@@ -415,9 +353,7 @@ func TestSearchSpaceCollapsedWrapperStrippingAndNoKnowledgeTitleDuplication(t *t
 		SearchMatch: "关键词匹配",
 	}
 	primary, secondary := searchItemPrimaryText(knowledgeHit, "sandbox")
-	if secondary != "" || !strings.Contains(primary, "sandbox") || strings.Contains(primary, " — ") {
-		t.Fatalf("knowledge hit duplicated title and preview: primary=%q secondary=%q", primary, secondary)
-	}
+	requiref(t, !(secondary != "" || !strings.Contains(primary, "sandbox") || strings.Contains(primary, " — ")), "knowledge hit duplicated title and preview: primary=%q secondary=%q", primary, secondary)
 }
 
 func TestSearchPageUsesGoGatewayEndpoints(t *testing.T) {
@@ -469,9 +405,7 @@ func TestDesignV3SearchErrorIsNotEmptyResult(t *testing.T) {
 	s.Query, s.Error = "query", "搜索失败"
 	s.Submitted = a.searchSignature()
 	tt := ui.NewTester(a.searchDialog, 1200, 820)
-	if tt.HasText("没有匹配内容") || tt.HasText("没有找到结果") {
-		t.Fatal("search failure rendered as a completed zero result")
-	}
+	require(t, !(tt.HasText("没有匹配内容") || tt.HasText("没有找到结果")), "search failure rendered as a completed zero result")
 }
 
 func TestOverviewSearchHistoryOnlyRecordsEditedDialogInput(t *testing.T) {
@@ -479,30 +413,22 @@ func TestOverviewSearchHistoryOnlyRecordsEditedDialogInput(t *testing.T) {
 	a.searchUI.Query = "agent search must not appear"
 	a.rememberManualSearch()
 	rows, err := a.Client.overviewSearchHistory(context.Background())
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("untyped query recorded: %+v %v", rows, err)
-	}
+	requiref(t, !(err != nil || len(rows) != 0), "untyped query recorded: %+v %v", rows, err)
 	for _, query := range []string{"first search", "second search", "first search"} {
 		a.searchUI.Query, a.searchUI.HistoryDirty = query, true
 		a.rememberManualSearch()
 	}
 	reopened := New(a.Config, nil)
 	rows, err = reopened.Client.overviewSearchHistory(context.Background())
-	if err != nil || len(rows) != 2 || rows[0].Title != "first search" || rows[1].Title != "second search" || rows[0].At.IsZero() {
-		t.Fatalf("persisted history incorrect: %+v %v", rows, err)
-	}
+	requiref(t, !(err != nil || len(rows) != 2 || rows[0].Title != "first search" || rows[1].Title != "second search" || rows[0].At.IsZero()), "persisted history incorrect: %+v %v", rows, err)
 	reopened.searchUI.Query, reopened.searchUI.HistoryDirty = "  ", true
 	reopened.rememberManualSearch()
 	rows, err = reopened.Client.overviewSearchHistory(context.Background())
-	if err != nil || len(rows) != 2 {
-		t.Fatal("empty query recorded")
-	}
+	require(t, !(err != nil || len(rows) != 2), "empty query recorded")
 	other := reopened.Client
 	other.Config.ServiceURL = "http://another-instance"
 	rows, err = other.overviewSearchHistory(context.Background())
-	if err != nil || len(rows) != 0 {
-		t.Fatal("history crossed service identities")
-	}
+	require(t, !(err != nil || len(rows) != 0), "history crossed service identities")
 }
 
 func TestOverviewSearchHistoryRenderingAndExpansion(t *testing.T) {
@@ -516,9 +442,7 @@ func TestOverviewSearchHistoryRenderingAndExpansion(t *testing.T) {
 		tt := ui.NewTester(a.overviewShell, size[0], size[1])
 		v.Scroll.Y = 120
 		tt.Frame()
-		if !tt.HasText("最近搜索") || !tt.HasText("question one") || !tt.HasText("older fourth question") || !tt.HasText("2026/01/02 03:04") {
-			t.Fatal("history type, questions, or historical date missing")
-		}
+		require(t, !(!tt.HasText("最近搜索") || !tt.HasText("question one") || !tt.HasText("older fourth question") || !tt.HasText("2026/01/02 03:04")), "history type, questions, or historical date missing")
 		fixtureImage(t, tt, "search-history")
 	}
 }
@@ -530,20 +454,12 @@ func TestOverviewHistoryEmptyStateStaysInsidePanel(t *testing.T) {
 	tt := ui.NewTester(a.overviewShell, 1200, 820)
 	tt.Frame()
 	panel, ok := tt.Find("近期动态内容")
-	if !ok {
-		t.Fatal("missing activity panel")
-	}
+	require(t, ok, "missing activity panel")
 	message, ok := tt.Find("暂无搜索历史")
-	if !ok {
-		t.Fatal("missing empty state")
-	}
-	if message.Y < panel.Y || message.Y+message.H > panel.Y+panel.H {
-		t.Fatalf("empty message outside panel: message=%+v panel=%+v", message, panel)
-	}
+	require(t, ok, "missing empty state")
+	requiref(t, !(message.Y < panel.Y || message.Y+message.H > panel.Y+panel.H), "empty message outside panel: message=%+v panel=%+v", message, panel)
 	delta := message.Y + message.H/2 - (panel.Y + panel.H/2)
-	if delta < -35 || delta > 35 {
-		t.Fatalf("empty message not centered in panel: delta=%v", delta)
-	}
+	requiref(t, !(delta < -35 || delta > 35), "empty message not centered in panel: delta=%v", delta)
 }
 
 func TestOverviewSearchHistoryDiscardsUnsubmittedTypingOnClose(t *testing.T) {
@@ -552,13 +468,9 @@ func TestOverviewSearchHistoryDiscardsUnsubmittedTypingOnClose(t *testing.T) {
 	tt := ui.NewTester(a.searchDialog, 1200, 820)
 	tt.Frame()
 	tt.Type("manual dialog question")
-	if err := tt.Click("关闭搜索"); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, tt.Click("关闭搜索"))
 	rows, err := a.Client.overviewSearchHistory(context.Background())
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("unsubmitted dialog input was persisted: %+v %v", rows, err)
-	}
+	requiref(t, !(err != nil || len(rows) != 0), "unsubmitted dialog input was persisted: %+v %v", rows, err)
 }
 
 func TestScalingP1ThreeLaneProgressiveSearchAndLexicalSoftTimeout(t *testing.T) {
@@ -607,7 +519,7 @@ func TestScalingP1ThreeLaneProgressiveSearchAndLexicalSoftTimeout(t *testing.T) 
 				case <-r.Context().Done():
 					return
 				case <-time.After(300 * time.Millisecond):
-					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
+					_ = writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
 				}
 				return
 			}
@@ -638,45 +550,29 @@ func TestScalingP1ThreeLaneProgressiveSearchAndLexicalSoftTimeout(t *testing.T) 
 	// 1. Empty query hits /v1/search/recent (0 full-catalog calls).
 	a.openUnifiedSearch(false)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading && a.searchUI.Loaded })
-	if recentV2Calls.Load() != 1 || overviewDocsCalls.Load() != 0 || len(a.visibleSearchRows()) != 2 {
-		t.Fatalf("expected /v1/search/recent=1 overview=0 rows=2, got recent=%d overview=%d rows=%d", recentV2Calls.Load(), overviewDocsCalls.Load(), len(a.visibleSearchRows()))
-	}
+	requiref(t, !(recentV2Calls.Load() != 1 || overviewDocsCalls.Load() != 0 || len(a.visibleSearchRows()) != 2), "expected /v1/search/recent=1 overview=0 rows=2, got recent=%d overview=%d rows=%d", recentV2Calls.Load(), overviewDocsCalls.Load(), len(a.visibleSearchRows()))
 
 	// 2. Non-empty query renders Lane 1 (metadata) progressively while semantic & lexical are still running!
 	a.searchUI.Query = "WAL"
 	a.submitUnifiedSearch()
 	drainReading(t, updates, func() bool { return len(a.visibleSearchRows()) >= 1 })
-	if !a.searchUI.Loading {
-		t.Fatalf("expected Loading=true while semantic & lexical lanes are still in flight")
-	}
-	if a.visibleSearchRows()[0].ID != "meta-1" {
-		t.Fatalf("expected progressive Lane 1 metadata hit meta-1 first, got %+v", a.visibleSearchRows())
-	}
+	requiref(t, a.searchUI.Loading, "expected Loading=true while semantic & lexical lanes are still in flight")
+	requiref(t, a.visibleSearchRows()[0].ID == "meta-1", "expected progressive Lane 1 metadata hit meta-1 first, got %+v", a.visibleSearchRows())
 
 	// Unblock semantic lane; lexical lane will exceed 80ms soft timeout and yield non-blocking hint.
 	close(semanticGate)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
-	if metaCalls.Load() != 1 || semanticCalls.Load() != 1 || lexicalCalls.Load() != 1 {
-		t.Fatalf("expected 3 search lanes fired, got meta=%d sem=%d lex=%d", metaCalls.Load(), semanticCalls.Load(), lexicalCalls.Load())
-	}
-	if len(a.visibleSearchRows()) < 3 {
-		t.Fatalf("expected merged metadata (knowledge+raw_doc) + semantic rows >=3, got %d", len(a.visibleSearchRows()))
-	}
+	requiref(t, !(metaCalls.Load() != 1 || semanticCalls.Load() != 1 || lexicalCalls.Load() != 1), "expected 3 search lanes fired, got meta=%d sem=%d lex=%d", metaCalls.Load(), semanticCalls.Load(), lexicalCalls.Load())
+	requiref(t, len(a.visibleSearchRows()) >= 3, "expected merged metadata (knowledge+raw_doc) + semantic rows >=3, got %d", len(a.visibleSearchRows()))
 	foundRawDoc := false
 	for _, row := range a.visibleSearchRows() {
 		if row.ID == "meta-raw-1" {
 			foundRawDoc = true
-			if row.Kind != "文档" {
-				t.Fatalf("expected raw_doc mapped to Kind=文档, got %q", row.Kind)
-			}
+			requiref(t, row.Kind == "文档", "expected raw_doc mapped to Kind=文档, got %q", row.Kind)
 		}
 	}
-	if !foundRawDoc {
-		t.Fatalf("missing raw_doc metadata search hit meta-raw-1")
-	}
-	if !a.searchUI.Lanes.KeywordTimedOut || !strings.Contains(a.searchUI.Error, "词法全文检索超时") {
-		t.Fatalf("expected non-blocking lexical soft-timeout hint, got timedOut=%v err=%q", a.searchUI.Lanes.KeywordTimedOut, a.searchUI.Error)
-	}
+	requiref(t, foundRawDoc, "missing raw_doc metadata search hit meta-raw-1")
+	requiref(t, !(!a.searchUI.Lanes.KeywordTimedOut || !strings.Contains(a.searchUI.Error, "词法全文检索超时")), "expected non-blocking lexical soft-timeout hint, got timedOut=%v err=%q", a.searchUI.Lanes.KeywordTimedOut, a.searchUI.Error)
 }
 
 // TestSearchEmptyScopeStaysLocal verifies GO-P1-10.
@@ -706,7 +602,7 @@ func TestSearchEmptyScopeStaysLocal(t *testing.T) {
 				},
 			})
 		case "/api/search":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
+			_ = writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -721,9 +617,7 @@ func TestSearchEmptyScopeStaysLocal(t *testing.T) {
 	a.searchUI.Query = "anything"
 	a.runUnifiedSearch(false)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
-	if len(a.searchUI.Rows) != 0 || searchCalls.Load() != 0 {
-		t.Fatalf("invalid project scope must return empty without hitting backend: rows=%d calls=%d", len(a.searchUI.Rows), searchCalls.Load())
-	}
+	requiref(t, !(len(a.searchUI.Rows) != 0 || searchCalls.Load() != 0), "invalid project scope must return empty without hitting backend: rows=%d calls=%d", len(a.searchUI.Rows), searchCalls.Load())
 
 	// A valid empty query reaches the recent search endpoint.
 	a.searchUI.Scope = ""
@@ -735,9 +629,7 @@ func TestSearchEmptyScopeStaysLocal(t *testing.T) {
 	a.searchUI.Query = "命中"
 	a.runUnifiedSearch(false)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading && a.searchUI.Loaded })
-	if len(a.searchUI.Rows) == 0 || searchCalls.Load() != 2 {
-		t.Fatalf("valid scope did not load search results: rows=%d calls=%d", len(a.searchUI.Rows), searchCalls.Load())
-	}
+	requiref(t, !(len(a.searchUI.Rows) == 0 || searchCalls.Load() != 2), "valid scope did not load search results: rows=%d calls=%d", len(a.searchUI.Rows), searchCalls.Load())
 }
 
 func searchSourceFixture() (*App, *pane) {
@@ -762,13 +654,9 @@ func TestSourceRecordReturnRestoresSearchControlsAndQuery(t *testing.T) {
 	a.returnFromSource(a.state())
 	a.closeKnowledgeDetail(a.state())
 	tt := ui.NewTester(func(c *ui.Context) { a.projectHeader(c) }, 1200, 820)
-	if a.state() != origin || !tt.HasText("返回搜索") {
-		t.Fatal("source return removed the search return control")
-	}
+	require(t, !(a.state() != origin || !tt.HasText("返回搜索")), "source return removed the search return control")
 	clickProjectUI(t, tt, "返回搜索")
-	if !a.searchUI.Open || a.searchUI.Query != "development" || a.searchUI.Type != "知识" || a.searchUI.Scroll.Y != 123 || len(a.searchUI.Rows) != 1 {
-		t.Fatal("return lost the same search query, filter, position or results")
-	}
+	require(t, !(!a.searchUI.Open || a.searchUI.Query != "development" || a.searchUI.Type != "知识" || a.searchUI.Scroll.Y != 123 || len(a.searchUI.Rows) != 1), "return lost the same search query, filter, position or results")
 }
 
 func TestSourceSearchContextDoesNotSurviveIdentityChangeOrOrdinaryNavigation(t *testing.T) {
@@ -776,13 +664,9 @@ func TestSourceSearchContextDoesNotSurviveIdentityChangeOrOrdinaryNavigation(t *
 	location := a.state().SourceReturn
 	a.Client.Config.ServiceURL = "http://127.0.0.1:1"
 	a.restoreReadingLocation(location)
-	if a.searchOrigin != nil || a.searchPane != nil || a.searchAnchor != nil {
-		t.Fatal("source return restored a search from the previous identity")
-	}
+	require(t, !(a.searchOrigin != nil || a.searchPane != nil || a.searchAnchor != nil), "source return restored a search from the previous identity")
 	a, _ = searchSourceFixture()
 	a.returnFromSource(a.state())
 	a.navigate("知识", 1)
-	if a.searchOrigin != nil || a.searchPane != nil || a.searchAnchor != nil {
-		t.Fatal("ordinary navigation retained the previous search context")
-	}
+	require(t, !(a.searchOrigin != nil || a.searchPane != nil || a.searchAnchor != nil), "ordinary navigation retained the previous search context")
 }

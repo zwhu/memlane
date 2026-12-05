@@ -57,50 +57,32 @@ func TestCommonPageCompactEditorAndDraftContinuity(t *testing.T) {
 			size := fmt.Sprintf("%dx%d", wh[0], wh[1])
 			commonFixtureImage(t, tt, size+"-reading")
 			clickProjectUI(t, tt, "新增通用记忆")
-			if !a.commonEdit.Open || a.commonEdit.Existing != nil {
-				t.Fatal("new editor not opened")
-			}
-			if tt.HasText("通用记忆适用条件") {
-				t.Fatal("optional fields expanded by default")
-			}
+			require(t, !(!a.commonEdit.Open || a.commonEdit.Existing != nil), "new editor not opened")
+			require(t, !(tt.HasText("通用记忆适用条件")), "optional fields expanded by default")
 			clickProjectUI(t, tt, "通用记忆标题")
 			tt.Type("保留编辑草稿")
 			clickProjectUI(t, tt, "通用记忆正文")
 			tt.Type("阅读其他内容后仍可继续编辑。")
 			generation := a.commonEdit.Generation
 			footer, ok := tt.Find("保存")
-			if !ok || footer.Y+footer.H > float32(wh[1]) {
-				t.Fatal("save action below viewport")
-			}
+			require(t, !(!ok || footer.Y+footer.H > float32(wh[1])), "save action below viewport")
 			commonFixtureImage(t, tt, size+"-new")
 			clickProjectUI(t, tt, "补充适用条件与来源（可选）")
 			commonFixtureImage(t, tt, size+"-optional")
 			tt.Scroll(float32(wh[0]-100), 400, 0, 280)
 			after, _ := tt.Find("保存")
-			if after != footer {
-				t.Fatal("editor content scroll moved footer")
-			}
+			require(t, after == footer, "editor content scroll moved footer")
 			clickProjectUI(t, tt, "返回阅读")
-			if a.commonEdit.Open {
-				t.Fatal("editor did not close")
-			}
+			require(t, !(a.commonEdit.Open), "editor did not close")
 			clickProjectUI(t, tt, "继续草稿")
-			if a.commonEdit.Draft.Title != "保留编辑草稿" || a.commonEdit.Draft.Body != "阅读其他内容后仍可继续编辑。" || a.commonEdit.Generation != generation {
-				t.Fatal("return discarded or replaced draft")
-			}
+			require(t, !(a.commonEdit.Draft.Title != "保留编辑草稿" || a.commonEdit.Draft.Body != "阅读其他内容后仍可继续编辑。" || a.commonEdit.Generation != generation), "return discarded or replaced draft")
 			clickProjectUI(t, tt, "放弃草稿")
-			if a.commonEdit.Draft.Body == "" {
-				t.Fatal("discarded without confirmation")
-			}
+			require(t, a.commonEdit.Draft.Body != "", "discarded without confirmation")
 			clickProjectUI(t, tt, "继续编辑")
-			if !a.commonEdit.Open {
-				t.Fatal("discard cancellation closed editor")
-			}
+			require(t, a.commonEdit.Open, "discard cancellation closed editor")
 			clickProjectUI(t, tt, "放弃草稿")
 			clickProjectUI(t, tt, "放弃并返回")
-			if a.commonEdit.Open || commonHasDraft(a.commonEdit) {
-				t.Fatal("explicit discard failed")
-			}
+			require(t, !(a.commonEdit.Open || commonHasDraft(a.commonEdit)), "explicit discard failed")
 		})
 	}
 }
@@ -114,9 +96,7 @@ func TestCommonEditorSubmittedLockedAndNeverReplaced(t *testing.T) {
 	a.commonEdit.Message = "保存结果未知，请核对原操作，不要重复提交"
 	a.commonEdit.Open = false
 	a.beginCommonDraft(&a.state().Items[1])
-	if a.commonEdit.Receipt.PipelineRunID != "original-operation" || a.commonEdit.Draft.Title != i.Title {
-		t.Fatal("unresolved operation overwritten by another editor")
-	}
+	require(t, !(a.commonEdit.Receipt.PipelineRunID != "original-operation" || a.commonEdit.Draft.Title != i.Title), "unresolved operation overwritten by another editor")
 	tt := ui.NewTester(a.View, 1200, 820)
 	before := a.commonEdit.Draft
 	clickProjectUI(t, tt, "通用记忆标题")
@@ -127,36 +107,28 @@ func TestCommonEditorSubmittedLockedAndNeverReplaced(t *testing.T) {
 			hasSave = true
 		}
 	}
-	if a.commonEdit.Draft != before || tt.HasText("放弃草稿") || hasSave {
-		t.Fatal("submitted draft can change or resubmit")
-	}
+	require(t, !(a.commonEdit.Draft != before || tt.HasText("放弃草稿") || hasSave), "submitted draft can change or resubmit")
 	commonFixtureImage(t, tt, "1200x820-unknown-save")
 	a.commonEdit.SaveVerified = true
 	a.commonEdit.Processing = "STARTED"
 	a.commonEdit.Message = "官方正文已核对；提炼状态：STARTED"
 	tt.Frame()
 	commonFixtureImage(t, tt, "1200x820-saved-processing")
-	if tt.HasText("完成") {
-		t.Fatal("running processing shown as complete")
-	}
+	require(t, !(tt.HasText("完成")), "running processing shown as complete")
 	a.commonEdit.Processing = "已完成"
 	tt.Frame()
 	clickProjectUI(t, tt, "完成")
-	if commonHasDraft(a.commonEdit) || a.commonEdit.Open {
-		t.Fatal("known result cannot finish")
-	}
+	require(t, !(commonHasDraft(a.commonEdit) || a.commonEdit.Open), "known result cannot finish")
 }
 
 func TestCommonCategoryPagingFiltersBeforeSlicing(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/common/knowledge":
 			q := r.URL.Query()
-			if q.Get("dataset_id") != "common" || q.Get("common_category") != "preference" || q.Get("limit") != "30" {
-				t.Error("category must be part of the paginated request", q)
-			}
+			check(t, !(q.Get("dataset_id") != "common" || q.Get("common_category") != "preference" || q.Get("limit") != "30"), "category must be part of the paginated request", q)
 			start := 0
 			if q.Get("cursor") == "preferences-30" {
 				start = 30
@@ -170,7 +142,7 @@ func TestCommonCategoryPagingFiltersBeforeSlicing(t *testing.T) {
 			for n := start; n < min(start+30, 35); n++ {
 				resp.Items = append(resp.Items, v2KnowledgeItem{DocID: fmt.Sprintf("%03d", n+30), DatasetID: "common", CommonCategory: "preference"})
 			}
-			json.NewEncoder(w).Encode(resp)
+			writeJSON(w, resp)
 		default:
 			t.Error("unexpected request", r.URL.Path)
 			http.NotFound(w, r)
@@ -179,13 +151,9 @@ func TestCommonCategoryPagingFiltersBeforeSlicing(t *testing.T) {
 	defer server.Close()
 	control := ProjectControlClient{Config: *readingControlConfig(t, server.URL)}
 	rows, err := control.commonKnowledgePageV2(context.Background(), "common", "preference", 30, v2KnowledgePageOpts{})
-	if err != nil || len(rows.Items) != 30 || !rows.HasMore || rows.TotalFiltered != 35 || rows.Items[0].DocID != "030" {
-		t.Fatalf("filtered first page: %+v %v", rows, err)
-	}
+	requiref(t, !(err != nil || len(rows.Items) != 30 || !rows.HasMore || rows.TotalFiltered != 35 || rows.Items[0].DocID != "030"), "filtered first page: %+v %v", rows, err)
 	next, err := control.commonKnowledgePageV2(context.Background(), "common", "preference", 30, v2KnowledgePageOpts{Cursor: rows.NextCursor})
-	if err != nil || len(next.Items) != 5 || next.HasMore || next.Items[0].DocID != "060" {
-		t.Fatalf("filtered second page: %+v %v", next, err)
-	}
+	requiref(t, !(err != nil || len(next.Items) != 5 || next.HasMore || next.Items[0].DocID != "060"), "filtered second page: %+v %v", next, err)
 }
 
 func TestCommonSaveAndConfirmPreserveOriginalOperation(t *testing.T) {
@@ -196,16 +164,16 @@ func TestCommonSaveAndConfirmPreserveOriginalOperation(t *testing.T) {
 		switch {
 		case r.Method == "POST" && r.URL.Path == "/api/common":
 			writes.Add(1)
-			json.NewEncoder(w).Encode(map[string]any{"ok": true, "dataset_id": "common", "document_id": "saved", "doc_id": "saved", "common_category": "preference"})
+			writeJSON(w, map[string]any{"ok": true, "dataset_id": "common", "document_id": "saved", "doc_id": "saved", "common_category": "preference"})
 		case r.Method == "GET" && r.URL.Path == "/api/common/saved":
 			json.NewEncoder(w).Encode(map[string]any{
 				"dataset_id": "common", "doc_id": "saved", "document_id": "saved",
 				"common_category": "preference", "content": body, "pipeline_status": "running",
 			})
 		case r.URL.Path == "/v1/common/knowledge", r.URL.Path == "/api/common":
-			json.NewEncoder(w).Encode(v2CommonKnowledgeResponse{})
+			writeJSON(w, v2CommonKnowledgeResponse{})
 		case r.URL.Path == "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		default:
 			http.NotFound(w, r)
 		}
@@ -222,14 +190,10 @@ func TestCommonSaveAndConfirmPreserveOriginalOperation(t *testing.T) {
 	a.saveCommonKnowledge()
 	a.saveCommonKnowledge()
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	if writes.Load() != 1 || !a.commonEdit.Submitted || a.commonEdit.SaveVerified {
-		t.Fatal("duplicate write or accepted confused with verified")
-	}
+	require(t, !(writes.Load() != 1 || !a.commonEdit.Submitted || a.commonEdit.SaveVerified), "duplicate write or accepted confused with verified")
 	a.confirmCommonKnowledge()
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	if !a.commonEdit.SaveVerified || a.commonEdit.Processing == "已完成" || writes.Load() != 1 {
-		t.Fatalf("confirmation resubmitted or confused processing with saved content: writes=%d message=%q processing=%q", writes.Load(), a.commonEdit.Message, a.commonEdit.Processing)
-	}
+	requiref(t, !(!a.commonEdit.SaveVerified || a.commonEdit.Processing == "已完成" || writes.Load() != 1), "confirmation resubmitted or confused processing with saved content: writes=%d message=%q processing=%q", writes.Load(), a.commonEdit.Message, a.commonEdit.Processing)
 }
 
 func TestCommonDeleteUnknownOnlyChecksOriginal(t *testing.T) {
@@ -246,15 +210,15 @@ func TestCommonDeleteUnknownOnlyChecksOriginal(t *testing.T) {
 		case "/api/common/0":
 			http.NotFound(w, r)
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/common/knowledge":
-			json.NewEncoder(w).Encode(v2CommonKnowledgeResponse{})
+			writeJSON(w, v2CommonKnowledgeResponse{})
 		case "/v1/datasets/common/documents/0":
 			if present {
-				json.NewEncoder(w).Encode(documentLookupV2Response{Document: d})
+				writeJSON(w, documentLookupV2Response{Document: d})
 			} else {
 				w.WriteHeader(http.StatusNotFound)
-				json.NewEncoder(w).Encode(map[string]string{"error": "document_not_found"})
+				writeJSON(w, map[string]string{"error": "document_not_found"})
 			}
 		default:
 			t.Error("unexpected verification request", r.URL.Path)
@@ -271,14 +235,10 @@ func TestCommonDeleteUnknownOnlyChecksOriginal(t *testing.T) {
 	a.deleteCommonKnowledge(d)
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
 	a.deleteCommonKnowledge(d)
-	if deletes.Load() != 1 || !a.commonEdit.DeleteSubmitted {
-		t.Fatal("unknown deletion automatically retried")
-	}
+	require(t, !(deletes.Load() != 1 || !a.commonEdit.DeleteSubmitted), "unknown deletion automatically retried")
 	a.confirmCommonDeletion()
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	if deletes.Load() != 1 || a.commonEdit.DeleteSubmitted {
-		t.Fatal("read-only verification did not restore explicit confirmation after finding original")
-	}
+	require(t, !(deletes.Load() != 1 || a.commonEdit.DeleteSubmitted), "read-only verification did not restore explicit confirmation after finding original")
 	// Simulate a still-unknown original whose target is now absent. No second DELETE.
 	a.commonEdit.DeleteSubmitted = true
 	a.commonEdit.Delete = &d
@@ -286,9 +246,7 @@ func TestCommonDeleteUnknownOnlyChecksOriginal(t *testing.T) {
 	present = false
 	a.confirmCommonDeletion()
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	if a.commonEdit.Delete != nil || a.state().Selected != nil || deletes.Load() != 1 {
-		t.Fatal("verified absence kept stale content or resent deletion")
-	}
+	require(t, !(a.commonEdit.Delete != nil || a.state().Selected != nil || deletes.Load() != 1), "verified absence kept stale content or resent deletion")
 }
 
 func TestCommonDeleteAndDiscardV4DialogsIgnoreEnterAndCancelOnEsc(t *testing.T) {
@@ -297,34 +255,22 @@ func TestCommonDeleteAndDiscardV4DialogsIgnoreEnterAndCancelOnEsc(t *testing.T) 
 
 	// Delete confirmation dialog must be danger (no Enter confirm) and cancel on Esc.
 	clickProjectUI(t, tt, "删除")
-	if a.commonEdit.Delete == nil || !tt.HasText("删除这条通用记忆？") || !tt.HasText("确认删除此条") {
-		t.Fatal("delete v4Dialog did not open")
-	}
+	require(t, !(a.commonEdit.Delete == nil || !tt.HasText("删除这条通用记忆？") || !tt.HasText("确认删除此条")), "delete v4Dialog did not open")
 	tt.Key(0, ui.KeyEnter)
-	if a.commonEdit.DeleteSubmitted || a.commonEdit.Busy {
-		t.Fatal("Enter unexpectedly confirmed destructive common knowledge delete")
-	}
+	require(t, !(a.commonEdit.DeleteSubmitted || a.commonEdit.Busy), "Enter unexpectedly confirmed destructive common knowledge delete")
 	tt.Key(0, ui.KeyEscape)
-	if a.commonEdit.Delete != nil {
-		t.Fatal("Escape did not cancel common knowledge delete dialog")
-	}
+	require(t, a.commonEdit.Delete == nil, "Escape did not cancel common knowledge delete dialog")
 
 	// Discard draft confirmation dialog must also ignore Enter and cancel on Esc.
 	clickProjectUI(t, tt, "新增通用记忆")
 	clickProjectUI(t, tt, "通用记忆正文")
 	tt.Type("草稿内容")
 	clickProjectUI(t, tt, "放弃草稿")
-	if !a.commonPage.Discard || !tt.HasText("放弃未保存的草稿？") {
-		t.Fatal("discard v4Dialog did not open")
-	}
+	require(t, !(!a.commonPage.Discard || !tt.HasText("放弃未保存的草稿？")), "discard v4Dialog did not open")
 	tt.Key(0, ui.KeyEnter)
-	if !a.commonPage.Discard || !a.commonEdit.Open || !commonHasDraft(a.commonEdit) {
-		t.Fatal("Enter unexpectedly confirmed or dismissed destructive draft discard")
-	}
+	require(t, !(!a.commonPage.Discard || !a.commonEdit.Open || !commonHasDraft(a.commonEdit)), "Enter unexpectedly confirmed or dismissed destructive draft discard")
 	tt.Key(0, ui.KeyEscape)
-	if a.commonPage.Discard || !a.commonEdit.Open || !commonHasDraft(a.commonEdit) {
-		t.Fatal("Escape did not cancel discard dialog cleanly")
-	}
+	require(t, !(a.commonPage.Discard || !a.commonEdit.Open || !commonHasDraft(a.commonEdit)), "Escape did not cancel discard dialog cleanly")
 }
 
 func TestV4DangerDialogConsumesEnterWithoutLeakingToBackground(t *testing.T) {
@@ -366,27 +312,17 @@ func TestCommonKnowledgeV4ThreePaneAndEditImmutability(t *testing.T) {
 	tt := ui.NewTester(a.View, 1200, 820)
 
 	// Verify V4 three-pane chrome: list segmented filter, reading pane hairline sections & copy footer.
-	for _, want := range []string{"记忆库", "全部", "个人偏好", "通用经验", "适用条件", "原始来源", "复制正文", "跨项目参考 · 项目明确约定优先"} {
-		if !tt.HasText(want) {
-			t.Fatalf("missing expected V4 common knowledge text %q", want)
-		}
-	}
+	assertHasText(t, tt, "记忆库", "全部", "个人偏好", "通用经验", "适用条件", "原始来源", "复制正文", "跨项目参考 · 项目明确约定优先")
 
 	// Editing an existing memory must preserve its category even if segmented control is clicked.
 	clickProjectUI(t, tt, "编辑")
-	if !a.commonEdit.Open || a.commonEdit.Existing == nil {
-		t.Fatal("edit mode did not open for existing common knowledge")
-	}
+	require(t, !(!a.commonEdit.Open || a.commonEdit.Existing == nil), "edit mode did not open for existing common knowledge")
 	beforeCat := a.commonEdit.Draft.Category
-	if beforeCat != "preference" {
-		t.Fatalf("unexpected initial category: %q", beforeCat)
-	}
+	requiref(t, beforeCat == "preference", "unexpected initial category: %q", beforeCat)
 	if el, ok := tt.Find("记忆分类"); ok {
 		tt.ClickAt(el.X+el.W*0.75, el.Y+el.H/2)
 	}
-	if a.commonEdit.Draft.Category != beforeCat {
-		t.Fatalf("editing existing memory mutated category: %q -> %q", beforeCat, a.commonEdit.Draft.Category)
-	}
+	requiref(t, a.commonEdit.Draft.Category == beforeCat, "editing existing memory mutated category: %q -> %q", beforeCat, a.commonEdit.Draft.Category)
 
 	// Empty state renders V4 empty state with primary CTA "添加记忆".
 	a.commonEdit.Open = false
@@ -397,9 +333,7 @@ func TestCommonKnowledgeV4ThreePaneAndEditImmutability(t *testing.T) {
 	s.Loaded = true
 	s.Loading = false
 	tt.Frame()
-	if !tt.HasText("还没有通用记忆") || !tt.HasText("添加记忆") {
-		t.Fatal("empty common knowledge state missing V4 empty state or primary CTA")
-	}
+	require(t, !(!tt.HasText("还没有通用记忆") || !tt.HasText("添加记忆")), "empty common knowledge state missing V4 empty state or primary CTA")
 }
 
 func TestCommonKnowledgeRefreshNoTransientTextOrLayoutShift(t *testing.T) {
@@ -408,30 +342,20 @@ func TestCommonKnowledgeRefreshNoTransientTextOrLayoutShift(t *testing.T) {
 	s := a.state()
 	tt := ui.NewTester(a.View, 1200, 820)
 	firstItemBefore, ok := tt.Find("提交前运行项目约定的检查")
-	if !ok {
-		t.Fatal("missing second common item before refresh")
-	}
+	require(t, ok, "missing second common item before refresh")
 	readerTitleBefore, ok := tt.Find("代码示例使用 TypeScript")
-	if !ok {
-		t.Fatal("missing reader title before refresh")
-	}
+	require(t, ok, "missing reader title before refresh")
 
 	s.Loading = true
 	s.Reading = true
 	tt.Frame()
 	for _, unwanted := range []string{"正在刷新，保留现有内容", "正在读取正文…", "正在刷新…", "正在读取…"} {
-		if tt.HasText(unwanted) {
-			t.Fatalf("common knowledge flashed transient loading text %q during background refresh; texts=%v", unwanted, tt.Texts())
-		}
+		requiref(t, !(tt.HasText(unwanted)), "common knowledge flashed transient loading text %q during background refresh; texts=%v", unwanted, tt.Texts())
 	}
 	firstItemAfter, _ := tt.Find("提交前运行项目约定的检查")
 	readerTitleAfter, _ := tt.Find("代码示例使用 TypeScript")
-	if firstItemBefore != firstItemAfter {
-		t.Fatalf("background refresh shifted list geometry: %+v -> %+v", firstItemBefore, firstItemAfter)
-	}
-	if readerTitleBefore != readerTitleAfter {
-		t.Fatalf("background refresh shifted reader geometry: %+v -> %+v", readerTitleBefore, readerTitleAfter)
-	}
+	requiref(t, firstItemBefore == firstItemAfter, "background refresh shifted list geometry: %+v -> %+v", firstItemBefore, firstItemAfter)
+	requiref(t, readerTitleBefore == readerTitleAfter, "background refresh shifted reader geometry: %+v -> %+v", readerTitleBefore, readerTitleAfter)
 
 	// 2. Empty common library revisiting while background refresh runs: keeps empty state cleanly.
 	s.Selected = nil
@@ -441,21 +365,15 @@ func TestCommonKnowledgeRefreshNoTransientTextOrLayoutShift(t *testing.T) {
 	s.Reading = false
 	s.Error = ""
 	tt.Frame()
-	if !tt.HasText("还没有通用记忆") || tt.HasText("正在刷新…") || tt.HasText("正在读取…") {
-		t.Fatalf("empty common page flashed refresh state: texts=%v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("还没有通用记忆") || tt.HasText("正在刷新…") || tt.HasText("正在读取…")), "empty common page flashed refresh state: texts=%v", tt.Texts())
 
 	// 3. Initial load before Loaded=true: no transient "正在读取…" text or false "已载入 0 条".
 	s.Loaded = false
 	s.Loading = true
 	tt.Frame()
-	if tt.HasText("正在读取…") || tt.HasText("正在刷新") || tt.HasText("已载入 0 条") {
-		t.Fatalf("initial common load showed unwanted text: texts=%v", tt.Texts())
-	}
+	requiref(t, !(tt.HasText("正在读取…") || tt.HasText("正在刷新") || tt.HasText("已载入 0 条")), "initial common load showed unwanted text: texts=%v", tt.Texts())
 	for _, txt := range tt.Texts() {
-		if txt == "正在读取" {
-			t.Fatalf("initial common load showed unwanted status text %q: texts=%v", txt, tt.Texts())
-		}
+		requiref(t, txt != "正在读取", "initial common load showed unwanted status text %q: texts=%v", txt, tt.Texts())
 	}
 
 	// 4. Unhydrated item title uses silent placeholder bars rather than "正在读取…".
@@ -463,9 +381,7 @@ func TestCommonKnowledgeRefreshNoTransientTextOrLayoutShift(t *testing.T) {
 	s.Loading = false
 	s.Items = []Item{{ID: "pending-doc", Dataset: "common", Kind: "知识", CommonCategory: "preference"}}
 	tt.Frame()
-	if tt.HasText("正在读取…") {
-		t.Fatalf("unhydrated common list card showed raw loading text: texts=%v", tt.Texts())
-	}
+	requiref(t, !(tt.HasText("正在读取…")), "unhydrated common list card showed raw loading text: texts=%v", tt.Texts())
 }
 
 func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testing.T) {
@@ -543,11 +459,11 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 			for _, ag := range directory.Agents {
 				directory.Common.Applied[ag.ID] = AccessApplied{Status: "verified", Revision: directory.Revision}
 			}
-			_ = json.NewEncoder(w).Encode(directory)
+			_ = writeJSON(w, directory)
 			return
 		}
 		if r.Method == "GET" && r.URL.Path == "/v1/projects" {
-			_ = json.NewEncoder(w).Encode(directory)
+			_ = writeJSON(w, directory)
 			return
 		}
 		w.WriteHeader(404)
@@ -555,9 +471,7 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 	defer server.Close()
 
 	token := filepath.Join(t.TempDir(), "control.token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600))
 
 	a := commonUIFixture()
 	a.Config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}
@@ -575,18 +489,10 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 		a.setAppearancePreference(pref)
 		a.commonPage.MenuOpen = false
 		tt := ui.NewTester(a.View, 1200, 820)
-		if !tt.HasText("Agent 权限 · 1/2 只读") {
-			t.Fatalf("%s mode missing titlebar common access badge; texts=%v", pref, tt.Texts())
-		}
+		requiref(t, tt.HasText("Agent 权限 · 1/2 只读"), "%s mode missing titlebar common access badge; texts=%v", pref, tt.Texts())
 		clickProjectUI(t, tt, "Agent 权限 · 1/2 只读")
-		if !a.commonPage.MenuOpen {
-			t.Fatalf("%s mode clicking titlebar badge did not open common menu popover", pref)
-		}
-		for _, want := range []string{"通用记忆数据组", "Agent 访问权限", "Codex", "Claude Code", "不可访问", "只读"} {
-			if !tt.HasText(want) {
-				t.Fatalf("%s mode popover missing %q; texts=%v", pref, want, tt.Texts())
-			}
-		}
+		requiref(t, a.commonPage.MenuOpen, "%s mode clicking titlebar badge did not open common menu popover", pref)
+		assertHasText(t, tt, "通用记忆数据组", "Agent 访问权限", "Codex", "Claude Code", "不可访问", "只读")
 	}
 	a.setAppearancePreference(appearanceLight)
 	tt := ui.NewTester(a.View, 1200, 820)
@@ -595,59 +501,39 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 
 	// 1. Grant read access to newly connected Codex agent (none -> read) via UI segmented control.
 	codexSeg, ok := tt.Find("Codex 通用记忆访问权限")
-	if !ok {
-		t.Fatal("missing Codex common access segmented control")
-	}
+	require(t, ok, "missing Codex common access segmented control")
 	tt.ClickAt(codexSeg.X+codexSeg.W*0.75, codexSeg.Y+codexSeg.H/2)
 	drainReading(t, updates, func() bool { return !a.access.Busy })
 	tt.Frame()
 	mu.Lock()
 	gotAgent, gotAccess := lastAgent, lastAccess
 	mu.Unlock()
-	if writes.Load() != 1 || gotAgent != "codex" || gotAccess != "read" {
-		t.Fatalf("grant read sent unexpected request: writes=%d agent=%q access=%q", writes.Load(), gotAgent, gotAccess)
-	}
-	if settings.CommonAgentAccess(*a.access.Directory.Common, "codex") != "read" {
-		t.Fatal("directory state did not update codex common access to read")
-	}
-	if a.access.CheckboxPending["common-1/codex"] != nil {
-		t.Fatal("verified common access grant stayed pending")
-	}
-	if !tt.HasText("Agent 权限 · 2/2 只读") || !tt.HasText("已保存") {
-		t.Fatalf("UI did not reflect 2/2 readable after grant; texts=%v", tt.Texts())
-	}
+	requiref(t, !(writes.Load() != 1 || gotAgent != "codex" || gotAccess != "read"), "grant read sent unexpected request: writes=%d agent=%q access=%q", writes.Load(), gotAgent, gotAccess)
+	require(t, settings.CommonAgentAccess(*a.access.Directory.Common, "codex") == "read", "directory state did not update codex common access to read")
+	require(t, a.access.CheckboxPending["common-1/codex"] == nil, "verified common access grant stayed pending")
+	requiref(t, !(!tt.HasText("Agent 权限 · 2/2 只读") || !tt.HasText("已保存")), "UI did not reflect 2/2 readable after grant; texts=%v", tt.Texts())
 
 	// 2. Revoke Claude Code common access (read -> none) via UI segmented control.
 	claudeSeg, ok := tt.Find("Claude Code 通用记忆访问权限")
-	if !ok {
-		t.Fatal("missing Claude Code common access segmented control")
-	}
+	require(t, ok, "missing Claude Code common access segmented control")
 	tt.ClickAt(claudeSeg.X+claudeSeg.W*0.25, claudeSeg.Y+claudeSeg.H/2)
 	drainReading(t, updates, func() bool { return !a.access.Busy })
 	tt.Frame()
 	mu.Lock()
 	gotAgent, gotAccess = lastAgent, lastAccess
 	mu.Unlock()
-	if writes.Load() != 2 || gotAgent != "claude" || gotAccess != "none" {
-		t.Fatalf("revoke read sent unexpected request: writes=%d agent=%q access=%q", writes.Load(), gotAgent, gotAccess)
-	}
-	if settings.CommonAgentAccess(*a.access.Directory.Common, "claude") != "none" || !tt.HasText("Agent 权限 · 1/2 只读") {
-		t.Fatalf("UI did not reflect 1/2 readable after revoke; texts=%v", tt.Texts())
-	}
+	requiref(t, !(writes.Load() != 2 || gotAgent != "claude" || gotAccess != "none"), "revoke read sent unexpected request: writes=%d agent=%q access=%q", writes.Load(), gotAgent, gotAccess)
+	requiref(t, !(settings.CommonAgentAccess(*a.access.Directory.Common, "claude") != "none" || !tt.HasText("Agent 权限 · 1/2 只读")), "UI did not reflect 1/2 readable after revoke; texts=%v", tt.Texts())
 
 	// 3. Client-side guard must reject invalid "maintain" tier for common memory without network write.
 	a.settingsController.SaveCommonAgentAccess("common-1", "codex", "maintain")
-	if writes.Load() != 2 {
-		t.Fatalf("maintain tier unexpectedly triggered write: writes=%d", writes.Load())
-	}
+	requiref(t, writes.Load() == 2, "maintain tier unexpectedly triggered write: writes=%d", writes.Load())
 
 	// 4. Definitive 400/403/404 rejection releases pending lock immediately (nothing mutated).
 	failStatus.Store(404)
 	a.settingsController.SaveCommonAgentAccess("common-1", "claude", "read")
 	drainReading(t, updates, func() bool { return !a.access.Busy })
-	if writes.Load() != 3 || a.access.CheckboxPending["common-1/claude"] != nil {
-		t.Fatalf("definite 404 rejection kept pending locked: writes=%d pending=%v", writes.Load(), a.access.CheckboxPending["common-1/claude"])
-	}
+	requiref(t, !(writes.Load() != 3 || a.access.CheckboxPending["common-1/claude"] != nil), "definite 404 rejection kept pending locked: writes=%d pending=%v", writes.Load(), a.access.CheckboxPending["common-1/claude"])
 
 	// 5. Failed/unconfirmed 500 write must lock control, preserve server-confirmed value, and never auto-retry.
 	failStatus.Store(500)
@@ -655,20 +541,12 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 	tt.ClickAt(claudeSeg.X+claudeSeg.W*0.75, claudeSeg.Y+claudeSeg.H/2)
 	drainReading(t, updates, func() bool { return !a.access.Busy })
 	tt.Frame()
-	if writes.Load() != 4 || a.access.CheckboxPending["common-1/claude"] == nil {
-		t.Fatalf("failed write did not stay locked pending verification: writes=%d pending=%v", writes.Load(), a.access.CheckboxPending["common-1/claude"])
-	}
-	if settings.CommonAgentAccess(*a.access.Directory.Common, "claude") != "none" {
-		t.Fatal("failed write falsely mutated displayed common access")
-	}
-	if !tt.HasText("待核对") || !tt.HasText("重新核对") {
-		t.Fatalf("failed write missing unconfirmed rollback hint or verify action; texts=%v", tt.Texts())
-	}
+	requiref(t, !(writes.Load() != 4 || a.access.CheckboxPending["common-1/claude"] == nil), "failed write did not stay locked pending verification: writes=%d pending=%v", writes.Load(), a.access.CheckboxPending["common-1/claude"])
+	require(t, settings.CommonAgentAccess(*a.access.Directory.Common, "claude") == "none", "failed write falsely mutated displayed common access")
+	requiref(t, !(!tt.HasText("待核对") || !tt.HasText("重新核对")), "failed write missing unconfirmed rollback hint or verify action; texts=%v", tt.Texts())
 	// Clicking again while unconfirmed must not send a duplicate PUT.
 	a.settingsController.SaveCommonAgentAccess("common-1", "claude", "read")
-	if writes.Load() != 4 {
-		t.Fatalf("unconfirmed common access write was retried: writes=%d", writes.Load())
-	}
+	requiref(t, writes.Load() == 4, "unconfirmed common access write was retried: writes=%d", writes.Load())
 
 	// 6. Explicit GET verification resolves pending state once backend revision advances.
 	failStatus.Store(0)
@@ -681,9 +559,7 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 	mu.Unlock()
 	clickProjectUI(t, tt, "重新核对")
 	drainReading(t, updates, func() bool { return !a.access.Loading })
-	if a.access.CheckboxPending["common-1/claude"] != nil || writes.Load() != 4 {
-		t.Fatalf("explicit GET verification did not clear pending without extra write: pending=%v writes=%d", a.access.CheckboxPending["common-1/claude"], writes.Load())
-	}
+	requiref(t, !(a.access.CheckboxPending["common-1/claude"] != nil || writes.Load() != 4), "explicit GET verification did not clear pending without extra write: pending=%v writes=%d", a.access.CheckboxPending["common-1/claude"], writes.Load())
 }
 
 func TestCommonKnowledgePermissionsHonorDefaultsAndAgentDefaultAccess(t *testing.T) {
@@ -730,18 +606,14 @@ func TestCommonKnowledgePermissionsHonorDefaultsAndAgentDefaultAccess(t *testing
 		t.Fatalf("CommonAccessLabel() = %q, want %q", got, "Agent 权限 · 2/4 只读")
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("Agent 权限 · 2/4 只读") {
-		t.Fatalf("common knowledge titlebar badge mismatch; texts=%v", tt.Texts())
-	}
+	requiref(t, tt.HasText("Agent 权限 · 2/4 只读"), "common knowledge titlebar badge mismatch; texts=%v", tt.Texts())
 }
 
 func TestCommonNormalDocumentPresentationPreservesRawAndUsesTitle(t *testing.T) {
 	raw := "# A common preference\n\nUse the applicable convention.\n\n## 来源\n\nManual verification"
 	d := Document{ID: "common-doc", Dataset: "common", Name: "text_0123456789abcdef0123456789abcdef.txt", Metadata: map[string]any{"memlane_kind": "common_knowledge", "category": "preference", "source": "Manual verification"}}
 	p := itemPresentation(Item{Kind: "知识", Document: &d, Body: raw})
-	if p.DisplayTitle != "A common preference" || p.VisibleBody != raw || p.Unrecognized || p.WrapperRecognized {
-		t.Fatalf("normal common document treated as a session wrapper: %#v", p)
-	}
+	requiref(t, !(p.DisplayTitle != "A common preference" || p.VisibleBody != raw || p.Unrecognized || p.WrapperRecognized), "normal common document treated as a session wrapper: %#v", p)
 }
 
 func TestCommonEditorChangedSourceVersionNeverSubmitsPatch(t *testing.T) {
@@ -766,9 +638,7 @@ func TestCommonEditorChangedSourceVersionNeverSubmitsPatch(t *testing.T) {
 	a.commonEdit = commonEditorState{Open: true, Draft: CommonDraft{Title: "Updated title", Body: "New body", Category: "preference"}, Existing: &d, Target: Project{Dataset: "common"}, Baseline: sha256.Sum256([]byte("old body"))}
 	a.saveCommonKnowledge()
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	if writes.Load() != 0 || a.commonEdit.Submitted || !strings.Contains(a.commonEdit.Message, "本次未提交") {
-		t.Fatal("stale editor overwrote official content")
-	}
+	require(t, !(writes.Load() != 0 || a.commonEdit.Submitted || !strings.Contains(a.commonEdit.Message, "本次未提交")), "stale editor overwrote official content")
 }
 
 func TestDesignV3UnselectedCommonHasNoFirstMemoryAction(t *testing.T) {
@@ -776,9 +646,7 @@ func TestDesignV3UnselectedCommonHasNoFirstMemoryAction(t *testing.T) {
 	s := a.state()
 	s.Selected = nil
 	tt := ui.NewTester(func(c *ui.Context) { a.commonKnowledgeReader(c, s) }, 800, 700)
-	if tt.HasText("新增第一条记忆") || tt.HasText("添加记忆") {
-		t.Fatal("existing content with no selection masquerades as an empty library")
-	}
+	require(t, !(tt.HasText("新增第一条记忆") || tt.HasText("添加记忆")), "existing content with no selection masquerades as an empty library")
 }
 
 func TestScalingP1CommonKnowledgeCursorV2AndO1DeleteVerify(t *testing.T) {
@@ -822,7 +690,7 @@ func TestScalingP1CommonKnowledgeCursorV2AndO1DeleteVerify(t *testing.T) {
 			lookupCalls.Add(1)
 			if deleted {
 				w.WriteHeader(http.StatusNotFound)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "document_not_found"})
+				_ = writeJSON(w, map[string]string{"error": "document_not_found"})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(documentLookupV2Response{
@@ -842,9 +710,7 @@ func TestScalingP1CommonKnowledgeCursorV2AndO1DeleteVerify(t *testing.T) {
 	s := a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading })
 
-	if !s.CommonV2Mode || len(s.Items) != 1 || s.Items[0].ID != "c-1" || s.Items[0].BodyLoaded {
-		t.Fatalf("unexpected common v2 page 1: mode=%v items=%+v", s.CommonV2Mode, s.Items)
-	}
+	requiref(t, !(!s.CommonV2Mode || len(s.Items) != 1 || s.Items[0].ID != "c-1" || s.Items[0].BodyLoaded), "unexpected common v2 page 1: mode=%v items=%+v", s.CommonV2Mode, s.Items)
 	// Cursor forward to page 2.
 	s.CommonCursors = []string{"", s.CommonNextCursor}
 	s.CommonPageIndex = 1
@@ -858,10 +724,6 @@ func TestScalingP1CommonKnowledgeCursorV2AndO1DeleteVerify(t *testing.T) {
 	a.commonEdit.DeleteTarget = a.Config.Common[0]
 	a.confirmCommonDeletion()
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
-	if lookupCalls.Load() != 1 || overviewDocsCalls.Load() != 0 {
-		t.Fatalf("expected O(1) lookup=1 and full-catalog=0, got lookup=%d overview=%d", lookupCalls.Load(), overviewDocsCalls.Load())
-	}
-	if a.commonEdit.Delete != nil || !strings.Contains(a.commonEdit.Message, "已核对") {
-		t.Fatalf("expected confirmed deletion, got msg=%q delete=%v", a.commonEdit.Message, a.commonEdit.Delete)
-	}
+	requiref(t, !(lookupCalls.Load() != 1 || overviewDocsCalls.Load() != 0), "expected O(1) lookup=1 and full-catalog=0, got lookup=%d overview=%d", lookupCalls.Load(), overviewDocsCalls.Load())
+	requiref(t, !(a.commonEdit.Delete != nil || !strings.Contains(a.commonEdit.Message, "已核对")), "expected confirmed deletion, got msg=%q delete=%v", a.commonEdit.Message, a.commonEdit.Delete)
 }

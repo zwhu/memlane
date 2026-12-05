@@ -37,36 +37,22 @@ func TestUserProfileReadManualImportAndDraftContinuity(t *testing.T) {
 			a := profileUIFixture(t)
 			tt := ui.NewTester(a.View, wh[0], wh[1])
 			fixtureImage(t, tt, fmt.Sprintf("profiles-%dx%d-read", wh[0], wh[1]))
-			if !tt.HasText("Codex 对你的了解") || !tt.HasText("用户原话：先给结论，再说明依据。") {
-				t.Fatal("saved profile not presented")
-			}
+			require(t, !(!tt.HasText("Codex 对你的了解") || !tt.HasText("用户原话：先给结论，再说明依据。")), "saved profile not presented")
 			clickProjectUI(t, tt, "Grok用户画像")
-			if a.userProfiles.Body != "" || tt.HasText("用户原话：先给结论，再说明依据。") {
-				t.Fatal("previous source body leaked into new source")
-			}
+			require(t, !(a.userProfiles.Body != "" || tt.HasText("用户原话：先给结论，再说明依据。")), "previous source body leaked into new source")
 			clickProjectUI(t, tt, "导入此来源画像")
-			if !a.userProfiles.Open {
-				t.Fatal("import action did not open dialog")
-			}
+			require(t, a.userProfiles.Open, "import action did not open dialog")
 			fixtureImage(t, tt, fmt.Sprintf("profiles-%dx%d-import", wh[0], wh[1]))
-			if !tt.HasText("复制提示词") {
-				t.Fatal("manual import prompt action missing")
-			}
+			require(t, tt.HasText("复制提示词"), "manual import prompt action missing")
 			clickProjectUI(t, tt, "复制提示词")
-			if tt.Clipboard() != a.userProfiles.Directory.Prompt {
-				t.Fatal("wrong manual prompt copied")
-			}
+			require(t, tt.Clipboard() == a.userProfiles.Directory.Prompt, "wrong manual prompt copied")
 			footer, ok := tt.Find("保存画像")
-			if !ok || footer.Y+footer.H > float32(wh[1]) {
-				t.Fatal("save action below viewport")
-			}
+			require(t, !(!ok || footer.Y+footer.H > float32(wh[1])), "save action below viewport")
 			clickProjectUI(t, tt, "用户画像文档")
 			tt.Type("# Grok 对我的了解\n\n保留原话。")
 			clickProjectUI(t, tt, "取消")
 			clickProjectUI(t, tt, "导入此来源画像")
-			if !strings.Contains(a.userProfiles.Draft, "保留原话") {
-				t.Fatal("draft lost when reopening import")
-			}
+			require(t, strings.Contains(a.userProfiles.Draft, "保留原话"), "draft lost when reopening import")
 		})
 	}
 }
@@ -77,9 +63,7 @@ func TestUserProfileBusyAndUnknownNeverOfferAnotherAutomaticRun(t *testing.T) {
 	a.userProfiles.Directory.Profiles[0].Status = "unknown"
 	a.userProfiles.Directory.Profiles[0].SaveUnknown = true
 	tt := ui.NewTester(a.View, 1200, 820)
-	if tt.HasText("自动生成") || tt.HasText("重新生成") || !tt.HasText("核对保存结果") {
-		t.Fatal("unknown operation can be silently replayed")
-	}
+	require(t, !(tt.HasText("自动生成") || tt.HasText("重新生成") || !tt.HasText("核对保存结果")), "unknown operation can be silently replayed")
 }
 
 func TestUserProfileLateReadCannotReplaceAnotherSource(t *testing.T) {
@@ -94,9 +78,7 @@ func TestUserProfileLateReadCannotReplaceAnotherSource(t *testing.T) {
 	}))
 	defer server.Close()
 	key := filepath.Join(t.TempDir(), "manager-token")
-	if err := os.WriteFile(key, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(key, []byte(strings.Repeat("m", 40)), 0600))
 	a.Config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: key}
 	updates := make(chan func(), 1)
 	a.Update = func(fn func()) { updates <- fn }
@@ -110,9 +92,7 @@ func TestUserProfileLateReadCannotReplaceAnotherSource(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("document callback missing")
 	}
-	if a.userProfiles.Body != "" || a.userProfiles.Selected != "manual:grok" {
-		t.Fatal("late read crossed source boundaries")
-	}
+	require(t, !(a.userProfiles.Body != "" || a.userProfiles.Selected != "manual:grok"), "late read crossed source boundaries")
 }
 
 func TestUserProfileExplicitImportEntryAfterFailure(t *testing.T) {
@@ -124,20 +104,12 @@ func TestUserProfileExplicitImportEntryAfterFailure(t *testing.T) {
 	exit := 1
 	a.userProfiles.Directory.Profiles[0].ExitCode = &exit
 	tt := ui.NewTester(a.View, 1200, 820)
-	if (!tt.HasText("尝试导入") && !tt.HasText("重新导入")) || !tt.HasText("手动导入") || tt.HasText("自动生成") {
-		t.Fatal("explicit attempt or paste fallback missing")
-	}
-	if !tt.HasText("导入失败：Error loading config.toml: invalid transport（退出码 1）") {
-		t.Fatal("actual CLI error missing")
-	}
-	if a.userProfiles.Busy {
-		t.Fatal("view started a profile operation")
-	}
+	require(t, !((!tt.HasText("尝试导入") && !tt.HasText("重新导入")) || !tt.HasText("手动导入") || tt.HasText("自动生成")), "explicit attempt or paste fallback missing")
+	require(t, tt.HasText("导入失败：Error loading config.toml: invalid transport（退出码 1）"), "actual CLI error missing")
+	require(t, !(a.userProfiles.Busy), "view started a profile operation")
 	a.userProfiles.Directory.Profiles[0].Status = "unknown"
 	tt = ui.NewTester(a.View, 1200, 820)
-	if tt.HasText("尝试导入") || tt.HasText("重新导入") {
-		t.Fatal("unknown result offered another attempt")
-	}
+	require(t, !(tt.HasText("尝试导入") || tt.HasText("重新导入")), "unknown result offered another attempt")
 }
 
 func TestUserProfileWrappedMarkdownUsesTheSameReadingStyle(t *testing.T) {
@@ -147,19 +119,13 @@ func TestUserProfileWrappedMarkdownUsesTheSameReadingStyle(t *testing.T) {
 	if _, ok := tt.Find("代码横向滚动"); ok {
 		t.Fatal("entire profile rendered as a horizontal code block")
 	}
-	if !tt.HasText("Instructions") || !tt.HasText("[unknown] - 保留用户原话。") {
-		t.Fatal("Markdown exported inside an outer text fence is displayed as source code")
-	}
-	if !tt.HasText("This is the complete set.") {
-		t.Fatal("export completeness note was lost")
-	}
+	require(t, !(!tt.HasText("Instructions") || !tt.HasText("[unknown] - 保留用户原话。")), "Markdown exported inside an outer text fence is displayed as source code")
+	require(t, tt.HasText("This is the complete set."), "export completeness note was lost")
 }
 
 func TestProfileExportEnvelopeKeepsInnerCodeAndSavedSource(t *testing.T) {
 	for _, source := range []string{"## Instructions\n\nplain", "```go\npackage main\n```", "Before\n```text\n## sample\n```", "```text\nno closing fence"} {
-		if profileReadingMarkdown(source) != source {
-			t.Fatal("non-envelope content changed", source)
-		}
+		require(t, profileReadingMarkdown(source) == source, "non-envelope content changed", source)
 	}
 	body := "```markdown\n## Instructions\n\n- 原话\n```\n\nComplete."
 	if got := profileReadingMarkdown(body); got != "## Instructions\n\n- 原话\n\nComplete." {
@@ -186,9 +152,7 @@ func TestUserProfileAntigravityDisplaysGeminiAppAndAllowsAutomaticImport(t *test
 	}))
 	defer server.Close()
 	key := filepath.Join(t.TempDir(), "manager-token")
-	if err := os.WriteFile(key, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(key, []byte(strings.Repeat("m", 40)), 0600))
 	a := profileUIFixture(t)
 	a.Config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: key}
 	updates := make(chan func(), 4)
@@ -199,12 +163,8 @@ func TestUserProfileAntigravityDisplaysGeminiAppAndAllowsAutomaticImport(t *test
 	a.userProfiles.Selected = "antigravity-test"
 	a.userProfiles.Body, a.userProfiles.BodyKey = "", ""
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("Gemini App") || !tt.HasText("Gemini App 对你的了解") {
-		t.Fatal("Gemini App label missing for antigravity source")
-	}
-	if tt.HasText("antigravity") || tt.HasText("antigravity 对你的了解") {
-		t.Fatal("raw antigravity identifier leaked into UI")
-	}
+	require(t, !(!tt.HasText("Gemini App") || !tt.HasText("Gemini App 对你的了解")), "Gemini App label missing for antigravity source")
+	require(t, !(tt.HasText("antigravity") || tt.HasText("antigravity 对你的了解")), "raw antigravity identifier leaked into UI")
 	if _, ok := tt.Find("尝试导入"); !ok {
 		t.Fatal("automatic import button missing")
 	}
@@ -221,21 +181,15 @@ func TestUserProfileAntigravityDisplaysGeminiAppAndAllowsAutomaticImport(t *test
 	case <-time.After(2 * time.Second):
 		t.Fatal("automatic import update callback missing")
 	}
-	if got != "POST /v1/user-profiles/antigravity-test/generate" {
-		t.Fatalf("expected enabled automatic import request, got %q", got)
-	}
+	requiref(t, got == "POST /v1/user-profiles/antigravity-test/generate", "expected enabled automatic import request, got %q", got)
 }
 
 func TestUserProfileV4UnifiedMarkdownFormatsAndVerbatimCopy(t *testing.T) {
 	// Source meta must show only "<day> · 自动生成" or "<day> · 手动导入" with no entry count.
 	autoMeta, autoFail, autoDot := profileSourceMeta(userProfile{Status: "ready", Method: "automatic", Updated: 1794830400})
-	if autoFail || autoDot != "ok" || !strings.HasSuffix(autoMeta, " · 自动生成") || strings.Contains(autoMeta, "条") {
-		t.Fatalf("unexpected automatic profile source meta: text=%q fail=%v dot=%q", autoMeta, autoFail, autoDot)
-	}
+	requiref(t, !(autoFail || autoDot != "ok" || !strings.HasSuffix(autoMeta, " · 自动生成") || strings.Contains(autoMeta, "条")), "unexpected automatic profile source meta: text=%q fail=%v dot=%q", autoMeta, autoFail, autoDot)
 	manualMeta, manualFail, manualDot := profileSourceMeta(userProfile{Status: "ready", Method: "manual", Updated: 1794830400})
-	if manualFail || manualDot != "ok" || !strings.HasSuffix(manualMeta, " · 手动导入") || strings.Contains(manualMeta, "条") {
-		t.Fatalf("unexpected manual profile source meta: text=%q fail=%v dot=%q", manualMeta, manualFail, manualDot)
-	}
+	requiref(t, !(manualFail || manualDot != "ok" || !strings.HasSuffix(manualMeta, " · 手动导入") || strings.Contains(manualMeta, "条")), "unexpected manual profile source meta: text=%q fail=%v dot=%q", manualMeta, manualFail, manualDot)
 
 	cases := []struct {
 		name     string
@@ -266,19 +220,13 @@ func TestUserProfileV4UnifiedMarkdownFormatsAndVerbatimCopy(t *testing.T) {
 			a.userProfiles.BodyKey = "codex/synthetic/" + tc.name
 			tt := ui.NewTester(a.View, 1200, 820)
 			for _, want := range tc.expected {
-				if !tt.HasText(want) {
-					t.Fatalf("missing expected markdown text %q in %v", want, tt.Texts())
-				}
+				requiref(t, tt.HasText(want), "missing expected markdown text %q in %v", want, tt.Texts())
 			}
 			for _, text := range tt.Texts() {
-				if strings.Contains(text, "条记录") || strings.Contains(text, " · 3 条") {
-					t.Fatalf("unexpected entry count leaked in UI: %q", text)
-				}
+				requiref(t, !(strings.Contains(text, "条记录") || strings.Contains(text, " · 3 条")), "unexpected entry count leaked in UI: %q", text)
 			}
 			clickProjectUI(t, tt, "复制正文")
-			if tt.Clipboard() != tc.body {
-				t.Fatalf("copy body did not copy raw profile body verbatim: got %q want %q", tt.Clipboard(), tc.body)
-			}
+			requiref(t, tt.Clipboard() == tc.body, "copy body did not copy raw profile body verbatim: got %q want %q", tt.Clipboard(), tc.body)
 		})
 	}
 
@@ -286,20 +234,14 @@ func TestUserProfileV4UnifiedMarkdownFormatsAndVerbatimCopy(t *testing.T) {
 	a := profileUIFixture(t)
 	tt := ui.NewTester(a.View, 1200, 820)
 	clickProjectUI(t, tt, "导入此来源画像")
-	if !tt.HasText("支持直接粘贴任意 Markdown 正文，保留原文不做改写") {
-		t.Fatalf("import dialog hint not updated: %v", tt.Texts())
-	}
+	requiref(t, tt.HasText("支持直接粘贴任意 Markdown 正文，保留原文不做改写"), "import dialog hint not updated: %v", tt.Texts())
 	clickProjectUI(t, tt, "取消")
 
 	// Window-level ↑↓ keyboard switch works immediately upon entering the profile page.
 	tt.Key(0, ui.KeyDown)
-	if a.userProfiles.Selected != "manual:grok" {
-		t.Fatalf("KeyDown did not select next source: %q", a.userProfiles.Selected)
-	}
+	requiref(t, a.userProfiles.Selected == "manual:grok", "KeyDown did not select next source: %q", a.userProfiles.Selected)
 	tt.Key(0, ui.KeyUp)
-	if a.userProfiles.Selected != "codex" {
-		t.Fatalf("KeyUp did not return to previous source: %q", a.userProfiles.Selected)
-	}
+	requiref(t, a.userProfiles.Selected == "codex", "KeyUp did not return to previous source: %q", a.userProfiles.Selected)
 
 	// Failed profile without a prior document must still show "重新导入" consistently.
 	a.userProfiles.Body, a.userProfiles.BodyKey = "", ""
@@ -307,9 +249,7 @@ func TestUserProfileV4UnifiedMarkdownFormatsAndVerbatimCopy(t *testing.T) {
 	a.userProfiles.Directory.Profiles[0].Status = "failed"
 	a.userProfiles.Directory.Profiles[0].CanGenerate = true
 	tt.Frame()
-	if !tt.HasText("重新导入") {
-		t.Fatalf("failed profile without document should show 重新导入, got: %v", tt.Texts())
-	}
+	requiref(t, tt.HasText("重新导入"), "failed profile without document should show 重新导入, got: %v", tt.Texts())
 }
 
 func TestUserProfileLargeMarkdownVirtualizedRenderingLightAndDark(t *testing.T) {
@@ -327,14 +267,10 @@ func TestUserProfileLargeMarkdownVirtualizedRenderingLightAndDark(t *testing.T) 
 		sb.WriteString("```\n\n")
 	}
 	largeBody := sb.String()
-	if len(largeBody) < 40*1024 {
-		t.Fatalf("expected large profile body > 40KiB, got %d", len(largeBody))
-	}
+	requiref(t, len(largeBody) >= 40*1024, "expected large profile body > 40KiB, got %d", len(largeBody))
 
 	chunks := splitProfileMarkdownChunks(largeBody)
-	if len(chunks) < 10 {
-		t.Fatalf("expected large profile split into multiple chunks, got %d", len(chunks))
-	}
+	requiref(t, len(chunks) >= 10, "expected large profile split into multiple chunks, got %d", len(chunks))
 	for idx, ch := range chunks {
 		// Every chunk must have balanced ``` fences (never split inside a code block).
 		if count := strings.Count(ch, "```"); count%2 != 0 {
@@ -364,13 +300,9 @@ func TestUserProfileLargeMarkdownVirtualizedRenderingLightAndDark(t *testing.T) 
 			tt.Frame()
 			tt.Frame()
 
-			if !tt.HasText("Codex 对你的了解") || !tt.HasText("大篇幅用户画像基线") {
-				t.Fatalf("[%s] virtualized large profile missing header/title text", tc.name)
-			}
+			requiref(t, !(!tt.HasText("Codex 对你的了解") || !tt.HasText("大篇幅用户画像基线")), "[%s] virtualized large profile missing header/title text", tc.name)
 			firstVis, lastVis := a.userProfiles.ReaderList.Visible()
-			if lastVis < firstVis || lastVis >= len(chunks) {
-				t.Fatalf("[%s] expected virtualized subset of %d chunks, got visible=[%d,%d]", tc.name, len(chunks), firstVis, lastVis)
-			}
+			requiref(t, !(lastVis < firstVis || lastVis >= len(chunks)), "[%s] expected virtualized subset of %d chunks, got visible=[%d,%d]", tc.name, len(chunks), firstVis, lastVis)
 
 			// Measure 10 frames and verify virtualized rendering stays well within 16ms budget.
 			samples := make([]time.Duration, 0, 10)
@@ -388,9 +320,7 @@ func TestUserProfileLargeMarkdownVirtualizedRenderingLightAndDark(t *testing.T) 
 
 			// Verbatim copy still copies the entire raw body.
 			clickProjectUI(t, tt, "复制正文")
-			if tt.Clipboard() != largeBody {
-				t.Fatalf("[%s] verbatim copy truncated or altered large body (got %d bytes want %d)", tc.name, len(tt.Clipboard()), len(largeBody))
-			}
+			requiref(t, tt.Clipboard() == largeBody, "[%s] verbatim copy truncated or altered large body (got %d bytes want %d)", tc.name, len(tt.Clipboard()), len(largeBody))
 		})
 	}
 }

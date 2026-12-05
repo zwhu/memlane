@@ -27,15 +27,9 @@ func TestPolicyRevisionWithdrawsCommonBodyWithoutClaimingDenial(t *testing.T) {
 		Draft:   CommonDraft{Title: "Saved title", Body: "Previous body"},
 		Receipt: CommonWriteReceipt{DataID: "saved", PipelineRunID: "original-operation"}}
 	a.SetReadingPolicyRevision("unrelated-project-revision")
-	if a.commonEdit.Open || a.commonEdit.Existing != nil || a.commonEdit.Draft.Body != "" {
-		t.Fatal("configuration change retained old editable content")
-	}
-	if !a.commonEdit.Submitted || !a.commonEdit.SaveVerified || a.commonEdit.Receipt.PipelineRunID != "original-operation" {
-		t.Fatal("configuration change lost the original save receipt")
-	}
-	if !strings.Contains(a.commonEdit.Message, "配置已变化") || strings.Contains(a.commonEdit.Message, "无权") {
-		t.Fatal("an identity revision was reported as a confirmed denial")
-	}
+	require(t, !(a.commonEdit.Open || a.commonEdit.Existing != nil || a.commonEdit.Draft.Body != ""), "configuration change retained old editable content")
+	require(t, !(!a.commonEdit.Submitted || !a.commonEdit.SaveVerified || a.commonEdit.Receipt.PipelineRunID != "original-operation"), "configuration change lost the original save receipt")
+	require(t, !(!strings.Contains(a.commonEdit.Message, "配置已变化") || strings.Contains(a.commonEdit.Message, "无权")), "an identity revision was reported as a confirmed denial")
 }
 
 func drainReading(t *testing.T, updates chan func(), ready func() bool) {
@@ -107,36 +101,24 @@ func TestReadingPaneAutomaticBoundedAndContinuous(t *testing.T) {
 		}
 		return true
 	})
-	if len(s.Items) != 30 || rawCalls.Load() != 30 || !s.More || s.ListScroll.Y != 45 || !s.Technical["saved"] || !s.Tools["tool"] {
-		t.Fatalf("auto title altered continuity/count: %d calls%d", len(s.Items), rawCalls.Load())
-	}
+	requiref(t, !(len(s.Items) != 30 || rawCalls.Load() != 30 || !s.More || s.ListScroll.Y != 45 || !s.Technical["saved"] || !s.Tools["tool"]), "auto title altered continuity/count: %d calls%d", len(s.Items), rawCalls.Load())
 	for _, i := range s.Items {
-		if i.Title != "Readable knowledge." || i.Body != "" {
-			t.Fatal("title incomplete or raw copied into row")
-		}
+		require(t, !(i.Title != "Readable knowledge." || i.Body != ""), "title incomplete or raw copied into row")
 	}
 	a.selectItem(s, s.Items[0])
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if s.Selected == nil || !s.Selected.BodyLoaded || itemPresentation(*s.Selected).VisibleBody == s.Selected.Body {
-		t.Fatal("detail/visible copy missing")
-	}
+	require(t, !(s.Selected == nil || !s.Selected.BodyLoaded || itemPresentation(*s.Selected).VisibleBody == s.Selected.Body), "detail/visible copy missing")
 	s.DetailScroll[s.Selected.Key()] = &ui.ScrollState{Y: 80}
 	selectedKey := s.Selected.Key()
 	a.load(s)
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-	if s.Selected == nil || s.Selected.Key() != selectedKey || s.DetailScroll[selectedKey].Y != 80 {
-		t.Fatal("refresh lost reader")
-	}
+	require(t, !(s.Selected == nil || s.Selected.Key() != selectedKey || s.DetailScroll[selectedKey].Y != 80), "refresh lost reader")
 	deny.Store(true)
 	a.selectItem(s, *s.Selected)
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if s.Selected != nil || s.Items[0].ReadingState != "unavailable" || len(s.Items) != 30 || s.Items[1].ReadingState == "unavailable" {
-		t.Fatal("denial retained body/copy or affected unrelated rows")
-	}
+	require(t, !(s.Selected != nil || s.Items[0].ReadingState != "unavailable" || len(s.Items) != 30 || s.Items[1].ReadingState == "unavailable"), "denial retained body/copy or affected unrelated rows")
 	a.SetReadingPolicyRevision("revoked")
-	if s.Selected != nil || s.Loaded {
-		t.Fatal("policy revision not invalidated")
-	}
+	require(t, !(s.Selected != nil || s.Loaded), "policy revision not invalidated")
 }
 
 func TestReadingLateReplyDoesNotCrossPaneOrRefillCache(t *testing.T) {
@@ -145,7 +127,7 @@ func TestReadingLateReplyDoesNotCrossPaneOrRefillCache(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		entered <- struct{}{}
 		<-release
-		json.NewEncoder(w).Encode(map[string]any{"dataset_id": "dataset", "document_id": "old", "content": "# Session learning (session s)\n\nOld content."})
+		writeJSON(w, map[string]any{"dataset_id": "dataset", "document_id": "old", "content": "# Session learning (session s)\n\nOld content."})
 	}))
 	defer server.Close()
 	a := New(Config{ProjectControl: readingControlConfig(t, server.URL)}, nil)
@@ -171,39 +153,31 @@ func TestReadingLateReplyDoesNotCrossPaneOrRefillCache(t *testing.T) {
 		fn := <-updates
 		fn()
 	}
-	if s.Items[0].Title != "New page" {
-		t.Fatal("late result replaced page")
-	}
+	require(t, s.Items[0].Title == "New page", "late result replaced page")
 	a.titles.mu.Lock()
 	count := len(a.titles.cache)
 	a.titles.mu.Unlock()
-	if count != 0 {
-		t.Fatal("canceled result refilled cache")
-	}
+	require(t, count == 0, "canceled result refilled cache")
 }
 
 func TestReadingVersionlessRefreshAndOversize(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		calls.Add(1)
-		json.NewEncoder(w).Encode(map[string]any{"dataset_id": "dataset", "document_id": "d", "content": strings.Repeat("x", 256*1024+1)})
+		writeJSON(w, map[string]any{"dataset_id": "dataset", "document_id": "d", "content": strings.Repeat("x", 256*1024+1)})
 	}))
 	defer server.Close()
 	r := newReadingTitles()
 	c := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}
 	i := readingTestItem("d", "")
 	i.Document.Updated = ""
-	if keyForReading("s", i, "1") == keyForReading("s", i, "2") {
-		t.Fatal("versionless reused across catalogs")
-	}
+	require(t, keyForReading("s", i, "1") != keyForReading("s", i, "2"), "versionless reused across catalogs")
 	for n := 0; n < 2; n++ {
 		if _, e := r.read(context.Background(), c, i, "1", false, true); e != nil {
 			t.Fatal(e)
 		}
 	}
-	if calls.Load() != 2 {
-		t.Fatal("oversize cached")
-	}
+	require(t, calls.Load() == 2, "oversize cached")
 }
 
 func TestReadingTimeoutKeepsConfirmedBody(t *testing.T) {
@@ -221,17 +195,13 @@ func TestReadingTimeoutKeepsConfirmedBody(t *testing.T) {
 	s.Selected = &i
 	a.selectItem(s, i)
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if s.Selected == nil || s.Selected.Body != i.Body || !s.Selected.BodyLoaded || s.Error == "" || len(s.Items) != 1 {
-		t.Fatal("timeout erased valid body or claimed success")
-	}
+	require(t, !(s.Selected == nil || s.Selected.Body != i.Body || !s.Selected.BodyLoaded || s.Error == "" || len(s.Items) != 1), "timeout erased valid body or claimed success")
 }
 
 func TestRevocationAndIdentityChangeClearAllMemoryCopiesGraphAndProfile(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "official.token")
-	if err := os.WriteFile(tokenFile, []byte("initial-secret-token\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte("initial-secret-token\n"), 0600))
 
 	makePopulatedApp := func() (*App, *pane, Item, Item) {
 		a := New(Config{
@@ -297,9 +267,7 @@ func TestRevocationAndIdentityChangeClearAllMemoryCopiesGraphAndProfile(t *testi
 		// Graph canvas + selection.
 		a.graphController.Host = graphFixtureHost(t, "ds1")
 		a.graphController.Host.Clear()
-		if err := a.graphController.Host.ApplyRaw(context.Background(), shell.ProjectRef{ID: "p1"}, "ds1", json.RawMessage(`{"nodes":[{"id":"n1"}],"links":[],"color_maps":{}}`), nil); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, a.graphController.Host.ApplyRaw(context.Background(), shell.ProjectRef{ID: "p1"}, "ds1", json.RawMessage(`{"nodes":[{"id":"n1"}],"links":[],"color_maps":{}}`), nil))
 		a.graphController.Selection = `{"id":"n1","dataset":"ds1"}`
 		a.graphController.Loading = true
 
@@ -326,67 +294,37 @@ func TestRevocationAndIdentityChangeClearAllMemoryCopiesGraphAndProfile(t *testi
 	//    HomeAnchor, searchAnchor, and overview body WITHOUT panicking on nil Document.
 	a, s, parentItem, _ := makePopulatedApp()
 	a.unavailableReadingItem(parentItem)
-	if s.SubagentParent != nil || s.SubagentParentPage != nil {
-		t.Fatal("unavailableReadingItem retained SubagentParent or SubagentParentPage")
-	}
-	if s.HomeAnchor != nil || a.searchAnchor != nil {
-		t.Fatal("unavailableReadingItem retained HomeAnchor or searchAnchor")
-	}
-	if s.Items[0].Body != "" || s.Items[0].BodyLoaded || s.Items[0].Detail != nil || s.Items[0].Preview != "" || len(s.Items[0].Subagents) != 0 {
-		t.Fatalf("unavailableReadingItem retained item content copies: %+v", s.Items[0])
-	}
-	if a.overviewState.Snapshot.Knowledge[0].Body != "" || a.overviewState.Snapshot.Knowledge[0].BodyLoaded {
-		t.Fatalf("unavailableReadingItem retained overview knowledge body: %+v", a.overviewState.Snapshot.Knowledge[0])
-	}
+	require(t, !(s.SubagentParent != nil || s.SubagentParentPage != nil), "unavailableReadingItem retained SubagentParent or SubagentParentPage")
+	require(t, !(s.HomeAnchor != nil || a.searchAnchor != nil), "unavailableReadingItem retained HomeAnchor or searchAnchor")
+	requiref(t, !(s.Items[0].Body != "" || s.Items[0].BodyLoaded || s.Items[0].Detail != nil || s.Items[0].Preview != "" || len(s.Items[0].Subagents) != 0), "unavailableReadingItem retained item content copies: %+v", s.Items[0])
+	requiref(t, !(a.overviewState.Snapshot.Knowledge[0].Body != "" || a.overviewState.Snapshot.Knowledge[0].BodyLoaded), "unavailableReadingItem retained overview knowledge body: %+v", a.overviewState.Snapshot.Knowledge[0])
 
 	// 2. Dataset-level InvalidateReading("ds1") clears all ds1 state & graph while preserving ds2.
 	a, s, _, _ = makePopulatedApp()
 	a.InvalidateReading("ds1")
-	if s.SubagentParent != nil || s.SubagentParentPage != nil || s.HomeAnchor != nil || a.searchAnchor != nil {
-		t.Fatal("InvalidateReading(ds1) retained parent/anchor pointers")
-	}
-	if s.Items[0].Detail != nil || s.Items[0].Preview != "" || len(s.Items[0].Subagents) != 0 || s.Items[0].Body != "" {
-		t.Fatalf("InvalidateReading(ds1) retained ds1 item copies: %+v", s.Items[0])
-	}
-	if s.Items[1].Body != "ds2 body" || !s.Items[1].BodyLoaded {
-		t.Fatal("InvalidateReading(ds1) unexpectedly cleared unrelated ds2 item")
-	}
-	if len(s.Knowledge.Catalog) != 1 || s.Knowledge.Catalog[0].Dataset != "ds2" {
-		t.Fatalf("InvalidateReading(ds1) did not strip ds1 from Knowledge.Catalog: %+v", s.Knowledge.Catalog)
-	}
-	if a.graphController.Host.HasFrame() || a.graphController.Host.Node("n1") != nil || a.graphController.Host.Epoch() <= 3 || a.graphController.Selection != "" || a.graphController.Loading {
-		t.Fatalf("InvalidateReading(ds1) did not clear graph canvas/selection: frame=%v nodes=%v epoch=%d sel=%q", a.graphController.Host.HasFrame(), a.graphController.Host.Node("n1"), a.graphController.Host.Epoch(), a.graphController.Selection)
-	}
-	if a.overviewState.Snapshot.Knowledge[0].Body != "" || a.overviewState.Snapshot.Knowledge[0].BodyLoaded {
-		t.Fatal("InvalidateReading(ds1) retained overview body")
-	}
+	require(t, !(s.SubagentParent != nil || s.SubagentParentPage != nil || s.HomeAnchor != nil || a.searchAnchor != nil), "InvalidateReading(ds1) retained parent/anchor pointers")
+	requiref(t, !(s.Items[0].Detail != nil || s.Items[0].Preview != "" || len(s.Items[0].Subagents) != 0 || s.Items[0].Body != ""), "InvalidateReading(ds1) retained ds1 item copies: %+v", s.Items[0])
+	require(t, !(s.Items[1].Body != "ds2 body" || !s.Items[1].BodyLoaded), "InvalidateReading(ds1) unexpectedly cleared unrelated ds2 item")
+	requiref(t, !(len(s.Knowledge.Catalog) != 1 || s.Knowledge.Catalog[0].Dataset != "ds2"), "InvalidateReading(ds1) did not strip ds1 from Knowledge.Catalog: %+v", s.Knowledge.Catalog)
+	requiref(t, !(a.graphController.Host.HasFrame() || a.graphController.Host.Node("n1") != nil || a.graphController.Host.Epoch() <= 3 || a.graphController.Selection != "" || a.graphController.Loading), "InvalidateReading(ds1) did not clear graph canvas/selection: frame=%v nodes=%v epoch=%d sel=%q", a.graphController.Host.HasFrame(), a.graphController.Host.Node("n1"), a.graphController.Host.Epoch(), a.graphController.Selection)
+	require(t, !(a.overviewState.Snapshot.Knowledge[0].Body != "" || a.overviewState.Snapshot.Knowledge[0].BodyLoaded), "InvalidateReading(ds1) retained overview body")
 
 	// 3. Global revocation / identity change via SetReadingPolicyRevision clears EVERYTHING including userProfiles.Body/BodyKey
 	//    and immediately disables the "复制正文" copy button.
 	a, s, _, _ = makePopulatedApp()
 	prevGen := a.userProfiles.ReadGeneration
 	a.SetReadingPolicyRevision("revoked-v2")
-	if a.userProfiles.Body != "" || a.userProfiles.BodyKey != "" || a.userProfiles.ReadGeneration <= prevGen {
-		t.Fatalf("identity change retained user profile body/key: body=%q key=%q gen=%d", a.userProfiles.Body, a.userProfiles.BodyKey, a.userProfiles.ReadGeneration)
-	}
-	if a.graphController.Host.HasFrame() || a.graphController.Host.Node("n1") != nil || a.graphController.Selection != "" {
-		t.Fatal("identity change retained graph canvas or selection")
-	}
-	if s.SubagentParent != nil || s.SubagentParentPage != nil || s.HomeAnchor != nil || len(s.Knowledge.Catalog) != 0 || a.searchAnchor != nil {
-		t.Fatal("identity change retained pane/search/catalog state")
-	}
+	requiref(t, !(a.userProfiles.Body != "" || a.userProfiles.BodyKey != "" || a.userProfiles.ReadGeneration <= prevGen), "identity change retained user profile body/key: body=%q key=%q gen=%d", a.userProfiles.Body, a.userProfiles.BodyKey, a.userProfiles.ReadGeneration)
+	require(t, !(a.graphController.Host.HasFrame() || a.graphController.Host.Node("n1") != nil || a.graphController.Selection != ""), "identity change retained graph canvas or selection")
+	require(t, !(s.SubagentParent != nil || s.SubagentParentPage != nil || s.HomeAnchor != nil || len(s.Knowledge.Catalog) != 0 || a.searchAnchor != nil), "identity change retained pane/search/catalog state")
 	for n, row := range s.Items {
-		if row.Body != "" || row.BodyLoaded || row.Detail != nil || row.Preview != "" || len(row.Subagents) != 0 {
-			t.Fatalf("identity change retained item %d content: %+v", n, row)
-		}
+		requiref(t, !(row.Body != "" || row.BodyLoaded || row.Detail != nil || row.Preview != "" || len(row.Subagents) != 0), "identity change retained item %d content: %+v", n, row)
 	}
 	// Verify "复制正文" button on 用户画像 page is disabled after revocation.
 	a.page = "用户画像"
 	tt := ui.NewTester(a.View, 1200, 820)
 	_ = tt.Click("复制正文")
-	if tt.Clipboard() != "" {
-		t.Fatalf("revoked user profile body was still copyable: %q", tt.Clipboard())
-	}
+	requiref(t, tt.Clipboard() == "", "revoked user profile body was still copyable: %q", tt.Clipboard())
 }
 
 func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
@@ -408,7 +346,7 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		cancelled := make(chan struct{}, 1)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/capabilities" {
-				_ = json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+				_ = writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 				return
 			}
 			if strings.HasPrefix(r.URL.Path, "/v1/overview/bootstrap") {
@@ -429,9 +367,7 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 
 		dir := t.TempDir()
 		token := filepath.Join(dir, "control.token")
-		if err := os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600))
 		a := New(Config{
 			ServiceURL:     server.URL,
 			Projects:       []Project{{ID: "p1", Name: "P1", Dataset: "ds1"}},
@@ -461,20 +397,18 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 			t.Fatalf("InvalidateReading did not bump overview generations: gen %d->%d act %d->%d",
 				genBefore, a.overviewState.Generation, actGenBefore, a.overviewState.ActivityGeneration)
 		}
-		if a.overviewState.Loading || a.overviewState.ActivityLoading {
-			t.Fatal("InvalidateReading left overview loading flags true")
-		}
+		require(t, !(a.overviewState.Loading || a.overviewState.ActivityLoading), "InvalidateReading left overview loading flags true")
 	})
 
 	// 2. Already-queued /v1/overview/bootstrap callback is dropped after identity/policy revocation.
 	t.Run("bootstrap_queued_callback_dropped_after_policy_revision", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/capabilities" {
-				_ = json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+				_ = writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 				return
 			}
 			if strings.HasPrefix(r.URL.Path, "/v1/overview/bootstrap") {
-				_ = json.NewEncoder(w).Encode(bootstrapResp)
+				_ = writeJSON(w, bootstrapResp)
 				return
 			}
 			w.WriteHeader(404)
@@ -483,9 +417,7 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 
 		dir := t.TempDir()
 		token := filepath.Join(dir, "control.token")
-		if err := os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600))
 		a := New(Config{
 			ServiceURL:     server.URL,
 			Projects:       []Project{{ID: "p1", Name: "P1", Dataset: "ds1"}},
@@ -518,13 +450,13 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.URL.Path == "/v1/capabilities":
-				json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+				writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			case r.URL.Path == "/v1/overview/bootstrap":
-				json.NewEncoder(w).Encode(bootstrapResp)
+				writeJSON(w, bootstrapResp)
 			case strings.Contains(r.URL.Path, "/pipeline-runs"):
-				_ = json.NewEncoder(w).Encode(bootstrapResp.PipelineRuns)
+				_ = writeJSON(w, bootstrapResp.PipelineRuns)
 			default:
-				_ = json.NewEncoder(w).Encode([]any{})
+				_ = writeJSON(w, []any{})
 			}
 		}))
 		defer server.Close()
@@ -565,11 +497,11 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 	t.Run("token_rotation_on_disk_drops_in_flight_overview", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/capabilities" {
-				_ = json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+				_ = writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 				return
 			}
 			if strings.HasPrefix(r.URL.Path, "/v1/overview/bootstrap") {
-				_ = json.NewEncoder(w).Encode(bootstrapResp)
+				_ = writeJSON(w, bootstrapResp)
 				return
 			}
 			w.WriteHeader(404)
@@ -579,12 +511,8 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		dir := t.TempDir()
 		controlToken := filepath.Join(dir, "control.token")
 		officialToken := filepath.Join(dir, "official.key")
-		if err := os.WriteFile(controlToken, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(officialToken, []byte("token-v1-secret"), 0600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.WriteFile(controlToken, []byte(strings.Repeat("m", 40)), 0600))
+		requireNoErr(t, os.WriteFile(officialToken, []byte("token-v1-secret"), 0600))
 		a := New(Config{
 			ServiceURL:     server.URL,
 			TokenFile:      officialToken,
@@ -604,9 +532,7 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		}
 
 		// Rotate management credential file on disk (different size + mtime) without calling InvalidateReading manually.
-		if err := os.WriteFile(controlToken, []byte(strings.Repeat("r", 48)), 0600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.WriteFile(controlToken, []byte(strings.Repeat("r", 48)), 0600))
 		future := time.Now().Add(2 * time.Second)
 		_ = os.Chtimes(controlToken, future, future)
 
@@ -640,9 +566,7 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		// 5a. Fast-path /v1/overview/bootstrap timeout clears both Loading and ActivityLoading.
 		dir := t.TempDir()
 		token := filepath.Join(dir, "control.token")
-		if err := os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600))
 		a := New(Config{
 			ServiceURL:     server.URL,
 			Projects:       []Project{{ID: "p1", Name: "P1", Dataset: "ds1"}},
@@ -678,7 +602,7 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		var calls atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/capabilities" {
-				json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+				writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 				return
 			}
 			calls.Add(1)
@@ -702,18 +626,10 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 		a.loadOverview()
 		drainReading(t, updates, func() bool { return !a.overviewState.Loading && !a.overviewState.ActivityLoading })
 
-		if calls.Load() != 1 {
-			t.Fatal("bootstrap did not observe the HTTP 401")
-		}
-		if a.overviewState.ScopeKey != a.overviewScope() {
-			t.Fatalf("401 cleared overview scope: got %q want %q", a.overviewState.ScopeKey, a.overviewScope())
-		}
-		if a.overviewState.Error == "" && a.overviewState.ActivityError == "" {
-			t.Fatal("401 did not preserve visible error state")
-		}
-		if (len(a.overviewState.Snapshot.Knowledge) > 0 && a.overviewState.Snapshot.Knowledge[0].Body != "") || len(a.overviewState.Events) != 0 {
-			t.Fatal("401 failed to withdraw overview bodies/events")
-		}
+		require(t, calls.Load() == 1, "bootstrap did not observe the HTTP 401")
+		requiref(t, a.overviewState.ScopeKey == a.overviewScope(), "401 cleared overview scope: got %q want %q", a.overviewState.ScopeKey, a.overviewScope())
+		require(t, !(a.overviewState.Error == "" && a.overviewState.ActivityError == ""), "401 did not preserve visible error state")
+		require(t, !((len(a.overviewState.Snapshot.Knowledge) > 0 && a.overviewState.Snapshot.Knowledge[0].Body != "") || len(a.overviewState.Events) != 0), "401 failed to withdraw overview bodies/events")
 		genAfter401 := a.overviewState.Generation
 
 		// Render multiple frames: scope matches so App.View must NOT re-trigger loadOverview().
@@ -742,12 +658,8 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 
 		a.InvalidateReading("ds1")
 
-		if len(a.overviewState.Events) != 1 || a.overviewState.Events[0].Key != "ev-ds2-keep" {
-			t.Fatalf("dataset invalidation left revoked events or dropped unrelated ds2 event: %+v", a.overviewState.Events)
-		}
-		if a.overviewState.ExpandedEvent != "" || a.overviewState.ExpandedReport != "" || a.overviewState.ExpandedDetail != nil {
-			t.Fatal("dataset invalidation retained expanded detail of revoked event")
-		}
+		requiref(t, !(len(a.overviewState.Events) != 1 || a.overviewState.Events[0].Key != "ev-ds2-keep"), "dataset invalidation left revoked events or dropped unrelated ds2 event: %+v", a.overviewState.Events)
+		require(t, !(a.overviewState.ExpandedEvent != "" || a.overviewState.ExpandedReport != "" || a.overviewState.ExpandedDetail != nil), "dataset invalidation retained expanded detail of revoked event")
 	})
 }
 
@@ -757,9 +669,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 		a := &App{}
 		a.InvalidateReading("ds-1")
 		a.InvalidateReading("")
-		if a.authEpoch != 2 || len(a.readingInvalidators) != len(wantOrder) {
-			t.Fatal("zero-value App did not install and run its hooks")
-		}
+		require(t, !(a.authEpoch != 2 || len(a.readingInvalidators) != len(wantOrder)), "zero-value App did not install and run its hooks")
 	})
 
 	a := New(Config{}, nil)
@@ -767,9 +677,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	for _, entry := range a.readingInvalidators {
 		names = append(names, entry.name)
 	}
-	if !slices.Equal(names, wantOrder) {
-		t.Fatalf("built-in hook order = %v, want %v", names, wantOrder)
-	}
+	requiref(t, slices.Equal(names, wantOrder), "built-in hook order = %v, want %v", names, wantOrder)
 
 	const compact = "123456789abc4def8123123456789abc"
 	const hyphenated = "12345678-9abc-4def-8123-123456789abc"
@@ -877,10 +785,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 		len(p1.RawCatalog) != 1 || p1.RawCatalog[0].ID != second.ID {
 		t.Fatal("scoped invalidation did not reset the matched pane exactly once")
 	}
-	if p2.request != 0 || p2.readRequest != 0 || p2.titleRequest != 1 || p2.Loading || p2.Reading || p2.Selected == nil ||
-		p2.Items[0].Body != second.Body {
-		t.Fatal("scoped invalidation changed unrelated pane data, or left loading stuck")
-	}
+	require(t, !(p2.request != 0 || p2.readRequest != 0 || p2.titleRequest != 1 || p2.Loading || p2.Reading || p2.Selected == nil || p2.Items[0].Body != second.Body), "scoped invalidation changed unrelated pane data, or left loading stuck")
 	if v.SnapshotVersion != 1 || v.Generation != 1 || v.ActivityGeneration != 1 || v.DayRequest != 1 ||
 		v.BootstrapCancel != nil || v.ActivityCancel != nil || v.DayCancel != nil || v.RecallCancel != nil ||
 		v.Loading || v.ActivityLoading || v.DayLoading || v.GroupedEvents != nil ||
@@ -895,16 +800,11 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	}
 	checkQueueReset := func(q *ProjectQueueState, version uint64) {
 		t.Helper()
-		if q.Loading || q.Request != version || q.StateVersion != version ||
-			q.Activity != nil || q.Documents != nil || q.PendingDocumentsCount != 0 {
-			t.Fatalf("queue did not reset at generation %d", version)
-		}
+		requiref(t, !(q.Loading || q.Request != version || q.StateVersion != version || q.Activity != nil || q.Documents != nil || q.PendingDocumentsCount != 0), "queue did not reset at generation %d", version)
 	}
 	checkQueueReset(q1, 1)
 	checkQueueReset(qAlias, 1)
-	if !q2.Loading || q2.Request != 0 || q2.StateVersion != 0 || len(q2.Documents) != 1 {
-		t.Fatal("unrelated queue changed")
-	}
+	require(t, !(!q2.Loading || q2.Request != 0 || q2.StateVersion != 0 || len(q2.Documents) != 1), "unrelated queue changed")
 
 	a.commonEdit.Open, a.commonEdit.Existing = true, &Document{Dataset: second.Dataset}
 	a.userProfiles.Body, a.userProfiles.BodyKey = second.Body, "profile/ds-2/two"
@@ -955,27 +855,17 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 		app.graphController.Loading = true
 
 		app.InvalidateReading("ds-1")
-		if app.overviewState.ExpandedEvent != "" || app.overviewState.ExpandedReport != "" ||
-			app.overviewState.ExpandedDetail != nil || app.overviewState.CopiedEvent != "" {
-			t.Fatal("revoking ds-1 retained evicted failure dialog or copy report")
-		}
-		if app.graphController.Loading || app.graphController.LoadRequest != 1 || app.graphController.Host.Dataset() != "ds-2" ||
-			app.graphController.Host.Epoch() != 1 || app.graphController.Selection != "node-ds2" {
-			t.Fatal("revoking ds-1 left ds-2 graphLoading stuck or cleared ds-2 graph canvas")
-		}
+		require(t, !(app.overviewState.ExpandedEvent != "" || app.overviewState.ExpandedReport != "" || app.overviewState.ExpandedDetail != nil || app.overviewState.CopiedEvent != ""), "revoking ds-1 retained evicted failure dialog or copy report")
+		require(t, !(app.graphController.Loading || app.graphController.LoadRequest != 1 || app.graphController.Host.Dataset() != "ds-2" || app.graphController.Host.Epoch() != 1 || app.graphController.Selection != "node-ds2"), "revoking ds-1 left ds-2 graphLoading stuck or cleared ds-2 graph canvas")
 
 		// 2. Open ds-2 failure detail, evict it from v.Events, then revoke ds-1: ds-2 detail stays open.
 		app.openOverviewFailureDetail(evDS2, time.UTC)
 		app.overviewState.Events = nil
 		app.InvalidateReading("ds-1")
-		if app.overviewState.ExpandedEvent != evDS2.Key || app.overviewState.ExpandedDetail == nil || app.overviewState.ExpandedReport == "" {
-			t.Fatal("revoking ds-1 unexpectedly closed evicted ds-2 failure dialog")
-		}
+		require(t, !(app.overviewState.ExpandedEvent != evDS2.Key || app.overviewState.ExpandedDetail == nil || app.overviewState.ExpandedReport == ""), "revoking ds-1 unexpectedly closed evicted ds-2 failure dialog")
 		// Revoking ds-2 clears it immediately.
 		app.InvalidateReading("ds-2")
-		if app.overviewState.ExpandedEvent != "" || app.overviewState.ExpandedDetail != nil || app.overviewState.ExpandedReport != "" {
-			t.Fatal("revoking ds-2 did not close evicted ds-2 failure dialog")
-		}
+		require(t, !(app.overviewState.ExpandedEvent != "" || app.overviewState.ExpandedDetail != nil || app.overviewState.ExpandedReport != ""), "revoking ds-2 did not close evicted ds-2 failure dialog")
 	})
 
 	t.Run("session title excerpt cleared and empty/unrelated pane loading unfrozen", func(t *testing.T) {
@@ -1000,24 +890,16 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 		pOther.cancel = func() { otherCancelled = true }
 
 		app.InvalidateReading("ds-1")
-		if pSess.Items[0].Title != "" || pSess.Items[0].ParentTitle != "" || pSess.Items[0].ReadingState != "unavailable" {
-			t.Fatalf("revoked session retained title excerpt: %+v", pSess.Items[0])
-		}
-		if pEmpty.Loading || pEmpty.Knowledge.Appending {
-			t.Fatal("empty pane stayed stuck in loading after dataset invalidation")
-		}
-		if !otherCancelled || pOther.Loading || pOther.Reading || pOther.Selected == nil || pOther.Items[0].Title != "keep-ds2" {
-			t.Fatal("unrelated pane stayed stuck loading or lost its already-loaded ds-2 data")
-		}
+		requiref(t, !(pSess.Items[0].Title != "" || pSess.Items[0].ParentTitle != "" || pSess.Items[0].ReadingState != "unavailable"), "revoked session retained title excerpt: %+v", pSess.Items[0])
+		require(t, !(pEmpty.Loading || pEmpty.Knowledge.Appending), "empty pane stayed stuck in loading after dataset invalidation")
+		require(t, !(!otherCancelled || pOther.Loading || pOther.Reading || pOther.Selected == nil || pOther.Items[0].Title != "keep-ds2"), "unrelated pane stayed stuck loading or lost its already-loaded ds-2 data")
 	})
 }
 
 func graphFixtureHost(t *testing.T, dataset string) *GraphHost {
 	t.Helper()
 	h := &GraphHost{}
-	if err := h.ApplyRaw(context.Background(), shell.ProjectRef{ID: "p"}, dataset, json.RawMessage(`{"nodes":[],"links":[],"color_maps":{}}`), nil); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, h.ApplyRaw(context.Background(), shell.ProjectRef{ID: "p"}, dataset, json.RawMessage(`{"nodes":[],"links":[],"color_maps":{}}`), nil))
 	return h
 }
 
@@ -1137,15 +1019,9 @@ func TestReviewFixInvalidateReadingFencesInFlightCallbacks(t *testing.T) {
 		}
 	}
 checked:
-	if len(a.overviewState.Snapshot.Knowledge) != 0 || a.overviewState.V2TotalKnowledge != 0 {
-		t.Fatalf("overview repopulated after InvalidateReading: %+v", a.overviewState.Snapshot.Knowledge)
-	}
-	if len(s.Items) != 0 || s.HomeAnchor != nil || s.SubagentParent != nil || a.searchAnchor != nil {
-		t.Fatalf("pane leaked state after InvalidateReading: items=%d home=%v sub=%v search=%v", len(s.Items), s.HomeAnchor, s.SubagentParent, a.searchAnchor)
-	}
-	if len(q.Documents) != 0 {
-		t.Fatalf("queue repopulated after InvalidateReading: docs=%d", len(q.Documents))
-	}
+	requiref(t, !(len(a.overviewState.Snapshot.Knowledge) != 0 || a.overviewState.V2TotalKnowledge != 0), "overview repopulated after InvalidateReading: %+v", a.overviewState.Snapshot.Knowledge)
+	requiref(t, !(len(s.Items) != 0 || s.HomeAnchor != nil || s.SubagentParent != nil || a.searchAnchor != nil), "pane leaked state after InvalidateReading: items=%d home=%v sub=%v search=%v", len(s.Items), s.HomeAnchor, s.SubagentParent, a.searchAnchor)
+	requiref(t, len(q.Documents) == 0, "queue repopulated after InvalidateReading: docs=%d", len(q.Documents))
 }
 
 // TestReviewFixR2InvalidateQueuedCallbacksAndSubagents verifies R2-GO-P0-02 & R2-GO-P2-01:
@@ -1178,7 +1054,7 @@ func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 		case "/v1/projects/p1/message-summary":
 			if st := int(queueStatus.Load()); st != http.StatusOK {
 				w.WriteHeader(st)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+				_ = writeJSON(w, map[string]string{"error": "unauthorized"})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
@@ -1196,10 +1072,10 @@ func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 			switch int(childStatus.Load()) {
 			case http.StatusUnauthorized:
 				w.WriteHeader(http.StatusUnauthorized)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+				_ = writeJSON(w, map[string]string{"error": "unauthorized"})
 			case http.StatusBadRequest:
 				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_cursor"})
+				_ = writeJSON(w, map[string]string{"error": "invalid_cursor"})
 			default:
 				_ = json.NewEncoder(w).Encode(v2SessionChildrenResponse{
 					ProjectID: "p1", DatasetID: "ds-1", ParentSessionID: "parent-1", TotalCount: 2,
@@ -1239,17 +1115,13 @@ func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 	for len(updates) < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if len(updates) < 2 {
-		t.Fatalf("expected >=2 queued callbacks before InvalidateReading, got %d", len(updates))
-	}
+	requiref(t, len(updates) >= 2, "expected >=2 queued callbacks before InvalidateReading, got %d", len(updates))
 
 	// Now revoke ds-1 while those 200-OK callbacks are ALREADY sitting in `updates`!
 	a.InvalidateReading("ds-1")
 
 	// Per-dataset DayItems filtering must drop ds-1 and retain ds-2.
-	if len(a.overviewState.DayItems) != 1 || a.overviewState.DayItems[0].Dataset != "ds-2" {
-		t.Fatalf("InvalidateReading(ds-1) did not cleanly filter DayItems: %+v", a.overviewState.DayItems)
-	}
+	requiref(t, !(len(a.overviewState.DayItems) != 1 || a.overviewState.DayItems[0].Dataset != "ds-2"), "InvalidateReading(ds-1) did not cleanly filter DayItems: %+v", a.overviewState.DayItems)
 
 	// Drain the already-queued callbacks: NONE may repopulate revoked state!
 	for {
@@ -1261,12 +1133,8 @@ func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 		}
 	}
 drainedQueued:
-	if len(a.overviewState.History) != 0 || len(a.overviewState.Events) != 0 {
-		t.Fatalf("queued startOverviewActivity callback repopulated activity after InvalidateReading: history=%+v events=%+v", a.overviewState.History, a.overviewState.Events)
-	}
-	if s.Selected != nil && s.Selected.ID == "sub-1" {
-		t.Fatalf("queued openSubagentSession callback repopulated revoked subagent after InvalidateReading")
-	}
+	requiref(t, !(len(a.overviewState.History) != 0 || len(a.overviewState.Events) != 0), "queued startOverviewActivity callback repopulated activity after InvalidateReading: history=%+v events=%+v", a.overviewState.History, a.overviewState.Events)
+	requiref(t, !(s.Selected != nil && s.Selected.ID == "sub-1"), "queued openSubagentSession callback repopulated revoked subagent after InvalidateReading")
 
 	// 3. project_queue.go 401 on message-summary must trigger InvalidateReading clearing cached documents.
 	p := a.access.Directory.Projects[0]
@@ -1275,9 +1143,7 @@ drainedQueued:
 	queueStatus.Store(http.StatusUnauthorized)
 	a.loadProjectQueue(q, p)
 	drainReading(t, updates, func() bool { return !q.Loading })
-	if len(q.Documents) != 0 {
-		t.Fatalf("project_queue 401 failed to invalidate cached documents: %d", len(q.Documents))
-	}
+	requiref(t, len(q.Documents) == 0, "project_queue 401 failed to invalidate cached documents: %d", len(q.Documents))
 
 	// 4a. loadMoreSubagents 400 invalid_cursor clears dead cursor.
 	parentLoaded := parent
@@ -1289,9 +1155,7 @@ drainedQueued:
 	childStatus.Store(http.StatusBadRequest)
 	a.loadMoreSubagents(s, parentLoaded)
 	drainReading(t, updates, func() bool { return s.Selected == nil || !s.Selected.SubagentsLoading })
-	if s.Selected == nil || s.Selected.SubagentsNextCursor != "" || s.Error == "" {
-		t.Fatalf("loadMoreSubagents 400 invalid_cursor must clear cursor and surface error: sel=%+v err=%q", s.Selected, s.Error)
-	}
+	requiref(t, !(s.Selected == nil || s.Selected.SubagentsNextCursor != "" || s.Error == ""), "loadMoreSubagents 400 invalid_cursor must clear cursor and surface error: sel=%+v err=%q", s.Selected, s.Error)
 
 	// 4b. loadMoreSubagents 401 clears Selected AND scrubs cached Subagents/cursor/count on pane item.
 	parentLoaded.Subagents = []Item{sub}
@@ -1303,7 +1167,5 @@ drainedQueued:
 	childStatus.Store(http.StatusUnauthorized)
 	a.loadMoreSubagents(s, parentLoaded)
 	drainReading(t, updates, func() bool { return s.Selected == nil || !s.Selected.SubagentsLoading })
-	if s.Selected != nil || len(s.Items) != 1 || s.Items[0].ReadingState != "unavailable" || len(s.Items[0].Subagents) != 0 || s.Items[0].SubagentsHasMore || s.Items[0].SubagentsNextCursor != "" || s.Items[0].SubagentTotalCount != 0 {
-		t.Fatalf("loadMoreSubagents 401 must clear Selected and scrub item Subagents, got sel=%v item=%+v", s.Selected, s.Items[0])
-	}
+	requiref(t, !(s.Selected != nil || len(s.Items) != 1 || s.Items[0].ReadingState != "unavailable" || len(s.Items[0].Subagents) != 0 || s.Items[0].SubagentsHasMore || s.Items[0].SubagentsNextCursor != "" || s.Items[0].SubagentTotalCount != 0), "loadMoreSubagents 401 must clear Selected and scrub item Subagents, got sel=%v item=%+v", s.Selected, s.Items[0])
 }

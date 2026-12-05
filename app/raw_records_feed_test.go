@@ -25,12 +25,10 @@ func TestRawRecordsScrollAppendsStableSnapshotAndRefreshes(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
-			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 		case "/v1/projects/p/raw-records":
 			q := r.URL.Query()
-			if q.Get("kind") != "all" || q.Get("limit") != "30" {
-				t.Error("unexpected raw page request", q)
-			}
+			check(t, !(q.Get("kind") != "all" || q.Get("limit") != "30"), "unexpected raw page request", q)
 			resp := v2RawRecordsResponse{DatasetID: "ds", CacheReady: true}
 			addDoc := func(id, date string) {
 				resp.Items = append(resp.Items, v2RawRecordItem{ItemKind: "document",
@@ -59,10 +57,10 @@ func TestRawRecordsScrollAppendsStableSnapshotAndRefreshes(t *testing.T) {
 				addDoc(fmt.Sprintf("raw-%02d", n), "2026-11-16T00:00:00Z")
 			}
 			resp.HasMore = resp.NextCursor != ""
-			json.NewEncoder(w).Encode(resp)
+			writeJSON(w, resp)
 		case "/v1/datasets/ds/documents/raw-00/body":
 			body := "keep reading"
-			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: "raw-00", DatasetID: "ds", Body: &body})
+			writeJSON(w, v2DocumentBodyResponse{ID: "raw-00", DatasetID: "ds", Body: &body})
 		default:
 			http.NotFound(w, r)
 		}
@@ -84,9 +82,7 @@ func TestRawRecordsScrollAppendsStableSnapshotAndRefreshes(t *testing.T) {
 	})
 	a.load(s)
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-	if len(s.Items) != 30 || !s.More {
-		t.Fatalf("first batch %d more=%v", len(s.Items), s.More)
-	}
+	requiref(t, !(len(s.Items) != 30 || !s.More), "first batch %d more=%v", len(s.Items), s.More)
 	selected := s.Items[0]
 	selected.BodyLoaded = true
 	selected.Body = "keep reading"
@@ -100,31 +96,18 @@ func TestRawRecordsScrollAppendsStableSnapshotAndRefreshes(t *testing.T) {
 			drainReading(t, updates, func() bool { return !s.RawAppending })
 		}
 	}
-	if len(s.Items) != 65 || s.More {
-		t.Fatalf("scroll did not append all records: %d more=%v", len(s.Items), s.More)
-	}
-	if tt.HasText("下一页") || tt.HasText("上一页") {
-		t.Fatal("manual paging remains")
-	}
-	if firstPages.Load() != 1 || cursorPages.Load() != 2 {
-		t.Fatal("append did not follow the two cursor pages", firstPages.Load(), cursorPages.Load())
-	}
+	requiref(t, !(len(s.Items) != 65 || s.More), "scroll did not append all records: %d more=%v", len(s.Items), s.More)
+	require(t, !(tt.HasText("下一页") || tt.HasText("上一页")), "manual paging remains")
+	require(t, !(firstPages.Load() != 1 || cursorPages.Load() != 2), "append did not follow the two cursor pages", firstPages.Load(), cursorPages.Load())
 	seen := map[string]bool{}
 	for _, i := range s.Items {
-		if seen[i.Key()] || i.ID == "new" {
-			t.Fatal("snapshot drift or duplicate")
-		}
+		require(t, !(seen[i.Key()] || i.ID == "new"), "snapshot drift or duplicate")
 		seen[i.Key()] = true
 	}
-	if s.Selected == nil || s.Selected.Body != "keep reading" {
-		t.Fatal("append lost reader")
-	}
+	require(t, !(s.Selected == nil || s.Selected.Body != "keep reading"), "append lost reader")
 	a.load(s)
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-	if len(s.Items) != 30 || s.Items[0].ID != "new" || !s.More || s.RawNextCursor != "updated-29" ||
-		s.Selected == nil || s.Selected.Body != "keep reading" || firstPages.Load() != 2 {
-		t.Fatalf("refresh did not replace the cursor snapshot and retain the reader: %d %v", len(s.Items), s.More)
-	}
+	requiref(t, !(len(s.Items) != 30 || s.Items[0].ID != "new" || !s.More || s.RawNextCursor != "updated-29" || s.Selected == nil || s.Selected.Body != "keep reading" || firstPages.Load() != 2), "refresh did not replace the cursor snapshot and retain the reader: %d %v", len(s.Items), s.More)
 }
 
 func TestRawRecordsColdStartAndSessionOpenPerformanceBudget(t *testing.T) {
@@ -175,9 +158,7 @@ func TestRawRecordsColdStartAndSessionOpenPerformanceBudget(t *testing.T) {
 	payload, err := json.Marshal(v2RawRecordsResponse{
 		DatasetID: "ds-main", CacheReady: true, Items: items, HasMore: true, NextCursor: "next",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 
 	var rawRecordsCalls atomic.Int32
 	var rawHistoryCalls atomic.Int32
@@ -226,7 +207,7 @@ func TestRawRecordsColdStartAndSessionOpenPerformanceBudget(t *testing.T) {
 				},
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(page)
+			_ = writeJSON(w, page)
 		default:
 			legacyFallbackCalls.Add(1)
 			http.Error(w, "unexpected fallback: "+r.URL.Path, 500)
@@ -236,9 +217,7 @@ func TestRawRecordsColdStartAndSessionOpenPerformanceBudget(t *testing.T) {
 
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "manager.token")
-	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(strings.Repeat("m", 40)), 0600))
 	cfg := Config{
 		ServiceURL:     server.URL,
 		ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: tokenFile},
@@ -259,24 +238,12 @@ func TestRawRecordsColdStartAndSessionOpenPerformanceBudget(t *testing.T) {
 	tt := ui.NewTester(a.View, 1200, 820)
 	coldReady := time.Since(t0)
 
-	if rawRecordsCalls.Load() != 1 {
-		t.Fatalf("expected 1 fast raw-records call, got %d", rawRecordsCalls.Load())
-	}
-	if rawHistoryCalls.Load() != 1 {
-		t.Fatalf("expected 1 fast history call for auto-selected item (0 N+1 title calls), got %d", rawHistoryCalls.Load())
-	}
-	if legacyFallbackCalls.Load() != 0 {
-		t.Fatalf("unexpected legacy HTTP fallback calls: %d", legacyFallbackCalls.Load())
-	}
-	if coldReady > 150*time.Millisecond {
-		t.Errorf("cold-start Raw Records ready time %v exceeds 150ms budget", coldReady)
-	}
-	if !s.Loaded || len(s.Items) != 30 || !s.More || s.Selected == nil || s.Selected.Detail == nil {
-		t.Fatalf("raw records state incomplete: loaded=%v items=%d more=%v selected=%v", s.Loaded, len(s.Items), s.More, s.Selected != nil)
-	}
-	if s.Items[0].Title == s.Items[0].ID || s.Items[0].SessionSummary == "" {
-		t.Fatalf("session list item did not hydrate title/summary atomically: %+v", s.Items[0])
-	}
+	requiref(t, rawRecordsCalls.Load() == 1, "expected 1 fast raw-records call, got %d", rawRecordsCalls.Load())
+	requiref(t, rawHistoryCalls.Load() == 1, "expected 1 fast history call for auto-selected item (0 N+1 title calls), got %d", rawHistoryCalls.Load())
+	requiref(t, legacyFallbackCalls.Load() == 0, "unexpected legacy HTTP fallback calls: %d", legacyFallbackCalls.Load())
+	checkf(t, coldReady <= 150*time.Millisecond, "cold-start Raw Records ready time %v exceeds 150ms budget", coldReady)
+	requiref(t, !(!s.Loaded || len(s.Items) != 30 || !s.More || s.Selected == nil || s.Selected.Detail == nil), "raw records state incomplete: loaded=%v items=%d more=%v selected=%v", s.Loaded, len(s.Items), s.More, s.Selected != nil)
+	requiref(t, !(s.Items[0].Title == s.Items[0].ID || s.Items[0].SessionSummary == ""), "session list item did not hydrate title/summary atomically: %+v", s.Items[0])
 
 	frames := make([]time.Duration, 0, 15)
 	for n := 0; n < 15; n++ {
@@ -317,13 +284,9 @@ func TestRawRecordsUIParityAndMotionWithKnowledge(t *testing.T) {
 			s.Items = nil
 			s.Selected = nil
 			tt := ui.NewTester(a.View, 1200, 820)
-			if !tt.HasText("正在读取原始记录…") {
-				t.Fatalf("[%s] missing 5-row skeleton placeholder matching knowledge view: %v", appearance, tt.Texts())
-			}
+			requiref(t, tt.HasText("正在读取原始记录…"), "[%s] missing 5-row skeleton placeholder matching knowledge view: %v", appearance, tt.Texts())
 			for _, unwanted := range []string{"选择一条原始记录", "已载入 0 项", "已载入 0 条", "更新中"} {
-				if tt.HasText(unwanted) {
-					t.Fatalf("[%s] raw records loading flashed %q: %v", appearance, unwanted, tt.Texts())
-				}
+				requiref(t, !(tt.HasText(unwanted)), "[%s] raw records loading flashed %q: %v", appearance, unwanted, tt.Texts())
 			}
 
 			// 2. Loaded state: V4 footer, KeepOffset enabled, Page Rise + Stagger Cascade + Doc Glide armed.
@@ -343,15 +306,9 @@ func TestRawRecordsUIParityAndMotionWithKnowledge(t *testing.T) {
 			a.motionRuns.rawList++
 			tt.Frame()
 			tt.Frame()
-			if !s.WidgetList.KeepOffset {
-				t.Fatalf("[%s] raw-records list must enable WidgetList.KeepOffset", appearance)
-			}
-			if a.motionRuns.rawPage == 0 || a.motionRuns.rawList == 0 || a.motionRuns.docEnter == 0 {
-				t.Fatalf("[%s] expected Page Rise, Stagger Cascade, and Doc Glide runs armed: %+v", appearance, a.motionRuns)
-			}
-			if !tt.HasText("已载入 2 项") || !tt.HasText("共 2 条") {
-				t.Fatalf("[%s] footer did not match knowledge V4 format: %v", appearance, tt.Texts())
-			}
+			requiref(t, s.WidgetList.KeepOffset, "[%s] raw-records list must enable WidgetList.KeepOffset", appearance)
+			requiref(t, !(a.motionRuns.rawPage == 0 || a.motionRuns.rawList == 0 || a.motionRuns.docEnter == 0), "[%s] expected Page Rise, Stagger Cascade, and Doc Glide runs armed: %+v", appearance, a.motionRuns)
+			requiref(t, !(!tt.HasText("已载入 2 项") || !tt.HasText("共 2 条")), "[%s] footer did not match knowledge V4 format: %v", appearance, tt.Texts())
 
 			// 3. Sub-filter switch (全部 -> 会话 -> 文档) keeps rawPage fixed and seeds immediately without skeleton flash.
 			pageRunBefore := a.motionRuns.rawPage
@@ -362,9 +319,7 @@ func TestRawRecordsUIParityAndMotionWithKnowledge(t *testing.T) {
 				t.Fatalf("[%s] sub-filter switch should only replay rawList (%d->%d), keep rawPage (%d->%d)",
 					appearance, listRunBefore, a.motionRuns.rawList, pageRunBefore, a.motionRuns.rawPage)
 			}
-			if tt.HasText("正在读取原始记录…") || len(a.state().Items) != 1 || a.state().Items[0].Kind != "会话" {
-				t.Fatalf("[%s] sub-filter switch flashed skeleton or failed immediate seed", appearance)
-			}
+			requiref(t, !(tt.HasText("正在读取原始记录…") || len(a.state().Items) != 1 || a.state().Items[0].Kind != "会话"), "[%s] sub-filter switch flashed skeleton or failed immediate seed", appearance)
 
 			// 4. Empty state renders v4EmptyState cleanly.
 			a.switchProjectKind("原始记录")
@@ -375,9 +330,7 @@ func TestRawRecordsUIParityAndMotionWithKnowledge(t *testing.T) {
 			emptyPane.Loading = false
 			emptyPane.Loaded = true
 			tt.Frame()
-			if !tt.HasText("此项目暂无原始记录") {
-				t.Fatalf("[%s] empty raw records missing V4 empty state message: %v", appearance, tt.Texts())
-			}
+			requiref(t, tt.HasText("此项目暂无原始记录"), "[%s] empty raw records missing V4 empty state message: %v", appearance, tt.Texts())
 
 			// 5. ReduceMotion settles immediately without crashing or leaving frames unrendered.
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
@@ -432,14 +385,10 @@ func TestRawRecordsLargeDocumentVirtualizationAndPerfBudget(t *testing.T) {
 		body = big.String()
 	}
 	body += "\nEND_TAIL_MARKER_SECTION_079\n"
-	if len(body) < 500*1024 {
-		t.Fatalf("expected >500KB test document, got %d bytes", len(body))
-	}
+	requiref(t, len(body) >= 500*1024, "expected >500KB test document, got %d bytes", len(body))
 
 	chunks := splitMarkdownChunks(body)
-	if len(chunks) <= 50 {
-		t.Fatalf("expected >50 markdown chunks, got %d", len(chunks))
-	}
+	requiref(t, len(chunks) > 50, "expected >50 markdown chunks, got %d", len(chunks))
 	for idx, ch := range chunks {
 		fences := 0
 		for _, line := range strings.Split(ch, "\n") {
@@ -447,15 +396,11 @@ func TestRawRecordsLargeDocumentVirtualizationAndPerfBudget(t *testing.T) {
 				fences++
 			}
 		}
-		if fences%2 != 0 {
-			t.Fatalf("chunk %d has unbalanced code fence (%d fence lines):\n%s", idx, fences, ch)
-		}
+		requiref(t, fences%2 == 0, "chunk %d has unbalanced code fence (%d fence lines):\n%s", idx, fences, ch)
 	}
 	joined := strings.Join(chunks, "\n")
 	for _, marker := range []string{"TOP_MARKER", "func longBlockLine179()", "END_TAIL_MARKER_SECTION_079"} {
-		if !strings.Contains(joined, marker) {
-			t.Fatalf("chunking dropped expected marker %q", marker)
-		}
+		requiref(t, strings.Contains(joined, marker), "chunking dropped expected marker %q", marker)
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -476,12 +421,8 @@ func TestRawRecordsLargeDocumentVirtualizationAndPerfBudget(t *testing.T) {
 			tt.Advance(200 * time.Millisecond)
 			tt.Frame()
 			fixtureImage(t, tt, "raw-large-doc-"+appearance)
-			if !tt.HasText("Doc Section 000 TOP_MARKER") {
-				t.Fatalf("[%s] missing top marker in virtualized document", appearance)
-			}
-			if tt.HasText("END_TAIL_MARKER_SECTION_079") {
-				t.Fatalf("[%s] tail marker should not be built while scrolled at top", appearance)
-			}
+			requiref(t, tt.HasText("Doc Section 000 TOP_MARKER"), "[%s] missing top marker in virtualized document", appearance)
+			requiref(t, !(tt.HasText("END_TAIL_MARKER_SECTION_079")), "[%s] tail marker should not be built while scrolled at top", appearance)
 
 			scroll := projectDetailScroll(s, item.Key())
 			frames := make([]time.Duration, 0, 15)
@@ -500,12 +441,8 @@ func TestRawRecordsLargeDocumentVirtualizationAndPerfBudget(t *testing.T) {
 			scroll.Y = scroll.MaxY
 			tt.Frame()
 			tt.Frame()
-			if !tt.HasText("END_TAIL_MARKER_SECTION_079") {
-				t.Fatalf("[%s] scrolling to bottom did not render tail marker (scrollY=%v maxY=%v)", appearance, scroll.Y, scroll.MaxY)
-			}
-			if tt.HasText("Doc Section 000 TOP_MARKER") {
-				t.Fatalf("[%s] top marker should be unmounted when scrolled to bottom", appearance)
-			}
+			requiref(t, tt.HasText("END_TAIL_MARKER_SECTION_079"), "[%s] scrolling to bottom did not render tail marker (scrollY=%v maxY=%v)", appearance, scroll.Y, scroll.MaxY)
+			requiref(t, !(tt.HasText("Doc Section 000 TOP_MARKER")), "[%s] top marker should be unmounted when scrolled to bottom", appearance)
 
 			a.InvalidateReading("ds-main")
 			if a.detailChunks.Len() != 0 || len(s.DetailLists) != 0 {
@@ -528,39 +465,27 @@ func TestDetailChunkCacheHitSessionQATraceAndByteEviction(t *testing.T) {
 	}
 	c1 := cache.GetOrSplit("ds", "id1", "s1", markdownContentKey("a"), makeChunk("a", 120))
 	c1Again := cache.GetOrSplit("ds", "id1", "s1", markdownContentKey("a"), makeChunk("a", 120))
-	if splits != 1 || len(c1) != 1 || c1[0] != c1Again[0] {
-		t.Fatalf("expected cache hit with 1 split, got splits=%d", splits)
-	}
+	requiref(t, !(splits != 1 || len(c1) != 1 || c1[0] != c1Again[0]), "expected cache hit with 1 split, got splits=%d", splits)
 	// Insert s2 (120B, total 240B), then touch s1 so s2 becomes oldest, then insert s3 (120B -> evicts s2).
 	cache.GetOrSplit("ds", "id1", "s2", markdownContentKey("b"), makeChunk("b", 120))
 	cache.GetOrSplit("ds", "id1", "s1", markdownContentKey("a"), makeChunk("a", 120))
 	cache.GetOrSplit("ds", "id1", "s3", markdownContentKey("c"), makeChunk("c", 120))
-	if cache.TotalBytes() > cache.MaxBytes() || cache.Len() != 2 {
-		t.Fatalf("byte eviction violated cap: entries=%d totalBytes=%d maxBytes=%d", cache.Len(), cache.TotalBytes(), cache.MaxBytes())
-	}
+	requiref(t, !(cache.TotalBytes() > cache.MaxBytes() || cache.Len() != 2), "byte eviction violated cap: entries=%d totalBytes=%d maxBytes=%d", cache.Len(), cache.TotalBytes(), cache.MaxBytes())
 	// s1 should still hit (was refreshed); s2 should have been evicted.
 	before := splits
 	cache.GetOrSplit("ds", "id1", "s1", markdownContentKey("a"), makeChunk("a", 120))
-	if splits != before {
-		t.Fatalf("recently used entry s1 was evicted prematurely (splits %d->%d)", before, splits)
-	}
+	requiref(t, splits == before, "recently used entry s1 was evicted prematurely (splits %d->%d)", before, splits)
 	// Oversize entry (> maxBytes) must be returned without exceeding cap or being stored.
 	oversize := cache.GetOrSplit("ds", "id1", "big", markdownContentKey("big"), makeChunk("z", 500))
-	if len(oversize) != 1 || len(oversize[0]) != 500 || cache.TotalBytes() > cache.MaxBytes() {
-		t.Fatalf("oversize entry broke cache bounds: totalBytes=%d maxBytes=%d", cache.TotalBytes(), cache.MaxBytes())
-	}
+	requiref(t, !(len(oversize) != 1 || len(oversize[0]) != 500 || cache.TotalBytes() > cache.MaxBytes()), "oversize entry broke cache bounds: totalBytes=%d maxBytes=%d", cache.TotalBytes(), cache.MaxBytes())
 	cache.InvalidateObject("ds", "id1")
-	if cache.Len() != 0 || cache.TotalBytes() != 0 {
-		t.Fatalf("InvalidateObject left entries=%d totalBytes=%d", cache.Len(), cache.TotalBytes())
-	}
+	requiref(t, !(cache.Len() != 0 || cache.TotalBytes() != 0), "InvalidateObject left entries=%d totalBytes=%d", cache.Len(), cache.TotalBytes())
 
 	// 2. Session with 12 large QAs (24 slots) + 4 expanded traces fits without thrashing; short QAs stay uncached.
 	a := projectUIFixture()
 	s := a.state()
 	largeText := strings.Repeat("Large session markdown paragraph with `code` and **bold** text.\n\n", 140)
-	if !shouldVirtualizeMarkdown(largeText) {
-		t.Fatal("test largeText must trigger virtualization")
-	}
+	require(t, shouldVirtualizeMarkdown(largeText), "test largeText must trigger virtualization")
 	qas := make([]QA, 0, 13)
 	qas = append(qas, QA{ID: "short", Question: "short question", Answer: "short answer"})
 	for n := 0; n < 12; n++ {
@@ -593,20 +518,12 @@ func TestDetailChunkCacheHitSessionQATraceAndByteEviction(t *testing.T) {
 	item.Detail.Traces = traces
 
 	rows1 := buildSessionDetailRows(a, s, item, false)
-	if len(rows1) == 0 {
-		t.Fatal("expected session detail rows")
-	}
-	if a.detailChunks.Len() != 28 {
-		t.Fatalf("expected 28 cached slots (24 large QA + 4 expanded traces, excluding short QA), got %d", a.detailChunks.Len())
-	}
+	require(t, len(rows1) != 0, "expected session detail rows")
+	requiref(t, a.detailChunks.Len() == 28, "expected 28 cached slots (24 large QA + 4 expanded traces, excluding short QA), got %d", a.detailChunks.Len())
 	clockBefore := a.detailChunks.Clock()
 	rows2 := buildSessionDetailRows(a, s, item, false)
-	if len(rows2) != len(rows1) || a.detailChunks.Len() != 28 {
-		t.Fatalf("second build altered row/cache count: rows %d->%d entries=%d", len(rows1), len(rows2), a.detailChunks.Len())
-	}
-	if a.detailChunks.Clock() != clockBefore+28 {
-		t.Fatalf("expected 28 pure cache hits advancing clock by 28, got %d->%d", clockBefore, a.detailChunks.Clock())
-	}
+	requiref(t, !(len(rows2) != len(rows1) || a.detailChunks.Len() != 28), "second build altered row/cache count: rows %d->%d entries=%d", len(rows1), len(rows2), a.detailChunks.Len())
+	requiref(t, a.detailChunks.Clock() == clockBefore+28, "expected 28 pure cache hits advancing clock by 28, got %d->%d", clockBefore, a.detailChunks.Clock())
 	// Mutating trace Error must invalidate that trace's content key and update output.
 	item.Detail.Traces[0].Error = "trace error changed"
 	rows3 := buildSessionDetailRows(a, s, item, false)
@@ -617,9 +534,7 @@ func TestDetailChunkCacheHitSessionQATraceAndByteEviction(t *testing.T) {
 			break
 		}
 	}
-	if !foundUpdated {
-		t.Fatal("mutated trace content did not invalidate cached trace chunks")
-	}
+	require(t, foundUpdated, "mutated trace content did not invalidate cached trace chunks")
 }
 
 func TestRawSessionFromAPIPreservesCountsAndSuppressesRawIDLabel(t *testing.T) {
@@ -631,9 +546,7 @@ func TestRawSessionFromAPIPreservesCountsAndSuppressesRawIDLabel(t *testing.T) {
 		MsgCount:  2,
 		ToolCalls: 216,
 	})
-	if hydrated.Label != "之前有个设计是 mcp 和 hooks 的取舍" || hydrated.MsgCount != 2 || hydrated.ToolCalls != 216 {
-		t.Fatalf("unexpected hydrated entry: %+v", hydrated)
-	}
+	requiref(t, !(hydrated.Label != "之前有个设计是 mcp 和 hooks 的取舍" || hydrated.MsgCount != 2 || hydrated.ToolCalls != 216), "unexpected hydrated entry: %+v", hydrated)
 
 	rawOnly := rawSessionFromAPI(api.RawItem{
 		SessionID: "antigravity-c9f08ea7",
@@ -643,9 +556,7 @@ func TestRawSessionFromAPIPreservesCountsAndSuppressesRawIDLabel(t *testing.T) {
 		MsgCount:  0,
 		ToolCalls: 1,
 	})
-	if rawOnly.Label != "" || rawOnly.ToolCalls != 1 {
-		t.Fatalf("expected empty label when title equals raw session_id, got %+v", rawOnly)
-	}
+	requiref(t, !(rawOnly.Label != "" || rawOnly.ToolCalls != 1), "expected empty label when title equals raw session_id, got %+v", rawOnly)
 }
 
 func TestRawPagePreservesSubagentPreviewAndOrphanFlags(t *testing.T) {
@@ -706,21 +617,13 @@ func TestRawPagePreservesSubagentPreviewAndOrphanFlags(t *testing.T) {
 	defer server.Close()
 
 	tokenFile := filepath.Join(t.TempDir(), "manager.token")
-	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("t", 32)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(strings.Repeat("t", 32)), 0o600))
 	client := ProjectControlClient{Config: ProjectControlConfig{URL: server.URL, ManagementTokenFile: tokenFile}}
 	resp, err := client.rawPage(context.Background(), "p-sub", "session", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	items, err := v2RawRecordsToItems("ds-sub", resp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(items) != 2 {
-		t.Fatalf("expected 2 items, got %d: %+v", len(items), items)
-	}
+	requireNoErr(t, err)
+	requiref(t, len(items) == 2, "expected 2 items, got %d: %+v", len(items), items)
 	parent := items[0]
 	if parent.SubagentTotalCount != 6 || !parent.SubagentsHasMore || len(parent.Subagents) != 1 {
 		t.Fatalf("parent subagents mapping failed: total=%d hasMore=%v subs=%+v",
@@ -730,9 +633,7 @@ func TestRawPagePreservesSubagentPreviewAndOrphanFlags(t *testing.T) {
 		t.Fatalf("mapped preview child = %+v", child)
 	}
 	orphan := items[1]
-	if orphan.Session == nil || !orphan.Session.IsSubagent || orphan.Session.SubagentRole != "explorer" {
-		t.Fatalf("orphan subagent flag lost through /api/raw-records: %+v", orphan.Session)
-	}
+	requiref(t, !(orphan.Session == nil || !orphan.Session.IsSubagent || orphan.Session.SubagentRole != "explorer"), "orphan subagent flag lost through /api/raw-records: %+v", orphan.Session)
 }
 
 func TestScalingP1RawRecordsCursorV2AndSubagentChildrenPagination(t *testing.T) {
@@ -818,24 +719,18 @@ func TestScalingP1RawRecordsCursorV2AndSubagentChildrenPagination(t *testing.T) 
 	s := a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading && !s.Reading })
 
-	if !s.RawV2Mode || len(s.Items) != 30 || len(s.Items[0].Subagents) != 5 || !s.Items[0].SubagentsHasMore {
-		t.Fatalf("unexpected raw records v2 page 1: mode=%v len=%d sub=%d hasMore=%v", s.RawV2Mode, len(s.Items), len(s.Items[0].Subagents), s.Items[0].SubagentsHasMore)
-	}
+	requiref(t, !(!s.RawV2Mode || len(s.Items) != 30 || len(s.Items[0].Subagents) != 5 || !s.Items[0].SubagentsHasMore), "unexpected raw records v2 page 1: mode=%v len=%d sub=%d hasMore=%v", s.RawV2Mode, len(s.Items), len(s.Items[0].Subagents), s.Items[0].SubagentsHasMore)
 	// Load more subagent children via /children.
 	a.loadMoreSubagents(s, *s.Selected)
 	drainReading(t, updates, func() bool { return s.Selected != nil && !s.Selected.SubagentsLoading })
-	if childCalls.Load() != 1 || len(s.Selected.Subagents) != 7 || s.Selected.SubagentsHasMore {
-		t.Fatalf("expected 7 children after /children call, got calls=%d len=%d more=%v", childCalls.Load(), len(s.Selected.Subagents), s.Selected.SubagentsHasMore)
-	}
+	requiref(t, !(childCalls.Load() != 1 || len(s.Selected.Subagents) != 7 || s.Selected.SubagentsHasMore), "expected 7 children after /children call, got calls=%d len=%d more=%v", childCalls.Load(), len(s.Selected.Subagents), s.Selected.SubagentsHasMore)
 
 	// Paginate 11 more pages (360 total) and assert <=300 sliding window.
 	for page := 1; page < 12; page++ {
 		a.appendRawRecords(s)
 		drainReading(t, updates, func() bool { return !s.RawAppending })
 	}
-	if len(s.Items) != maxActiveListItems {
-		t.Fatalf("expected raw records sliding window %d, got %d", maxActiveListItems, len(s.Items))
-	}
+	requiref(t, len(s.Items) == maxActiveListItems, "expected raw records sliding window %d, got %d", maxActiveListItems, len(s.Items))
 }
 
 func TestV2RawRecordsAcceptsEquivalentDatasetIdentities(t *testing.T) {
@@ -849,9 +744,7 @@ func TestV2RawRecordsAcceptsEquivalentDatasetIdentities(t *testing.T) {
 		{ItemKind: "document", Document: doc},
 	}}
 	rows, err := v2RawRecordsToItems(compact, response)
-	if err != nil || len(rows) != 2 || !rows[0].Session.ArchiveBacked {
-		t.Fatalf("equivalent datasets rejected: rows=%+v err=%v", rows, err)
-	}
+	requiref(t, !(err != nil || len(rows) != 2 || !rows[0].Session.ArchiveBacked), "equivalent datasets rejected: rows=%+v err=%v", rows, err)
 	for _, id := range []*string{&response.DatasetID, &session.Dataset, &doc.Dataset} {
 		*id = other
 		if _, err := v2RawRecordsToItems(compact, response); err == nil {
@@ -876,16 +769,12 @@ func TestTraceRetentionStatusAndExpandedStoredContent(t *testing.T) {
 		Params: json.RawMessage(`{"command":"cat README.md"}`),
 		Result: json.RawMessage(`"kept head ⟦omitted 5000 runes⟧ kept tail"`), Error: "real diagnostic"}
 	rows := appendTraceRows(nil, a, s, i, []Trace{trace}, func(key string) string { return key })
-	if len(rows) < 2 || !rows[0].expanded || rows[0].trace.Truncated {
-		t.Fatalf("storage omission requested another transport read: %+v", rows[0])
-	}
+	requiref(t, !(len(rows) < 2 || !rows[0].expanded || rows[0].trace.Truncated), "storage omission requested another transport read: %+v", rows[0])
 	var body strings.Builder
 	for _, row := range rows[1:] {
 		body.WriteString(row.text)
 	}
 	for _, text := range []string{"cat README.md", "kept head", "omitted 5000 runes", "kept tail", "real diagnostic"} {
-		if !strings.Contains(body.String(), text) {
-			t.Errorf("expanded record lost %q", text)
-		}
+		checkf(t, strings.Contains(body.String(), text), "expanded record lost %q", text)
 	}
 }

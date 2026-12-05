@@ -62,9 +62,7 @@ func overviewTestClient(t *testing.T, handler http.HandlerFunc) *api.Client {
 		t.Fatal(err)
 	}
 	client, err := api.NewClient(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	req(t, err == nil, err)
 	return client
 }
 
@@ -141,14 +139,10 @@ func TestBootstrapAndSearchHistoryFromAPI(t *testing.T) {
 	if err := tester.Click("Codex 自动召回 · Project · 1 条记忆"); err != nil {
 		t.Fatal(err)
 	}
-	if selected != "recall/ds/knowledge" {
-		t.Fatalf("recall callback = %q", selected)
-	}
+	reqf(t, selected == "recall/ds/knowledge", "recall callback = %q", selected)
 	c.SetSearchHistory(true)
 	applyNext(t, queued)
-	if historyCalls.Load() != 1 || bootstrapCalls.Load() != 1 || v.History[0].Title != "new user search" || v.Events[0].Recall == nil {
-		t.Fatal("search history refresh crossed into agent recall")
-	}
+	req(t, !(historyCalls.Load() != 1 || bootstrapCalls.Load() != 1 || v.History[0].Title != "new user search" || v.Events[0].Recall == nil), "search history refresh crossed into agent recall")
 }
 
 func TestRecallActivityLabelsGroupsAndNavigation(t *testing.T) {
@@ -186,9 +180,7 @@ func TestRecallActivityLabelsGroupsAndNavigation(t *testing.T) {
 				}
 			}
 			events, _ := MergeRecallActivity(nil, []RecallEvent{recall}, projects, 1)
-			if len(events) != 1 || events[0].Title != tt.explicit || events[0].Project != "Project" {
-				t.Fatalf("explicit recall = %+v", events)
-			}
+			reqf(t, !(len(events) != 1 || events[0].Title != tt.explicit || events[0].Project != "Project"), "explicit recall = %+v", events)
 			recall.Channel = "automatic"
 			var opened []string
 			c := New(Deps{
@@ -201,24 +193,18 @@ func TestRecallActivityLabelsGroupsAndNavigation(t *testing.T) {
 			c.State.Events, _ = MergeRecallActivity(nil, []RecallEvent{recall}, projects, 1)
 			tester := ui.NewTester(func(ctx *ui.Context) { c.RenderActivities(ctx, now) }, 450, 300)
 			tester.Advance(time.Second)
-			if !tester.HasText(tt.summary) {
-				t.Fatalf("recall subtitle %q not rendered", tt.summary)
-			}
+			reqf(t, tester.HasText(tt.summary), "recall subtitle %q not rendered", tt.summary)
 			for i, group := range tt.groups {
 				if err := tester.Click("Codex 自动召回 · " + tt.summary); err != nil {
 					t.Fatal(err)
 				}
 				if len(tt.groups) > 1 {
-					if len(opened) != i {
-						t.Fatalf("recall opened before choosing a group: %v", opened)
-					}
+					reqf(t, len(opened) == i, "recall opened before choosing a group: %v", opened)
 					if err := tester.Click(tt.menuLabels[i]); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if len(opened) != i+1 || opened[i] != "recall/"+dataset+"/"+group.Kind {
-					t.Fatalf("recall callback = %v, want kind %q", opened, group.Kind)
-				}
+				reqf(t, !(len(opened) != i+1 || opened[i] != "recall/"+dataset+"/"+group.Kind), "recall callback = %v, want kind %q", opened, group.Kind)
 			}
 		})
 	}
@@ -289,23 +275,17 @@ func TestDayClickPaginationAndInvalidCursor(t *testing.T) {
 	}
 	applyNext(t, queued)
 	v := c.State
-	if v.Day != day || v.DayTotal != 390 || len(v.DayItems) != 30 || v.DayNextCursor != "1" {
-		t.Fatalf("initial day page: %+v", v)
-	}
+	reqf(t, !(v.Day != day || v.DayTotal != 390 || len(v.DayItems) != 30 || v.DayNextCursor != "1"), "initial day page: %+v", v)
 	for n := 0; n < 10; n++ {
 		c.LoadDay(day, true)
 		applyNext(t, queued)
 	}
-	if len(v.DayItems) != maxDayItems || v.DayItems[0].ID != "doc-030" || v.DayItems[len(v.DayItems)-1].ID != "doc-329" {
-		t.Fatalf("incorrect sliding window: len=%d", len(v.DayItems))
-	}
+	reqf(t, !(len(v.DayItems) != maxDayItems || v.DayItems[0].ID != "doc-030" || v.DayItems[len(v.DayItems)-1].ID != "doc-329"), "incorrect sliding window: len=%d", len(v.DayItems))
 	v.DayNextCursor = "invalid"
 	c.LoadDay(day, true)
 	applyNext(t, queued)
 	applyNext(t, queued)
-	if firstPages.Load() != 2 || len(v.DayItems) != 30 || v.DayItems[0].ID != "doc-000" || v.DayError != "" {
-		t.Fatal("invalid cursor did not recover to the first page")
-	}
+	req(t, !(firstPages.Load() != 2 || len(v.DayItems) != 30 || v.DayItems[0].ID != "doc-000" || v.DayError != ""), "invalid cursor did not recover to the first page")
 }
 
 func TestFenceDropsQueuedResultsAndWithdrawsOnDenial(t *testing.T) {
@@ -322,20 +302,14 @@ func TestFenceDropsQueuedResultsAndWithdrawsOnDenial(t *testing.T) {
 	c.Load()
 	fence.InvalidateReading()
 	applyNext(t, queued)
-	if c.State.Loaded || len(c.State.Snapshot.Knowledge) != 0 {
-		t.Fatal("revoked callback populated overview")
-	}
+	req(t, !(c.State.Loaded || len(c.State.Snapshot.Knowledge) != 0), "revoked callback populated overview")
 	c.Load()
 	applyNext(t, queued)
-	if !c.State.Loaded {
-		t.Fatal("fresh request did not publish")
-	}
+	req(t, c.State.Loaded, "fresh request did not publish")
 	deny.Store(true)
 	c.Load()
 	applyNext(t, queued)
-	if fence.auth != 2 || c.State.Loaded || c.State.Loading || len(c.State.Snapshot.Knowledge) != 0 || c.State.Error == "" {
-		t.Fatal("403 did not invalidate scope and clear cached data")
-	}
+	req(t, !(fence.auth != 2 || c.State.Loaded || c.State.Loading || len(c.State.Snapshot.Knowledge) != 0 || c.State.Error == ""), "403 did not invalidate scope and clear cached data")
 }
 
 func TestFailureDetailRedactsServiceAndLogs(t *testing.T) {
@@ -358,9 +332,7 @@ Question: private-session-body
 	}}}
 	cfg := DiagnosticSource{OfficialData: root, ServiceURL: "http://user:private-password@127.0.0.1:9999/?token=query-token"}
 	detail := BuildFailureDetail(event, cfg, time.UTC)
-	if !detail.HasLogCandidate || detail.ReasonLabel != "连接管道已断开" || detail.FailureCount != 1 {
-		t.Fatalf("unexpected detail: %+v", detail)
-	}
+	reqf(t, !(!detail.HasLogCandidate || detail.ReasonLabel != "连接管道已断开" || detail.FailureCount != 1), "unexpected detail: %+v", detail)
 	report := FailureReport(event, cfg)
 	for _, expected := range []string{"run-id", "127.0.0.1:9999", "main.py", "BrokenPipeError"} {
 		if !strings.Contains(report, expected) {
@@ -398,9 +370,7 @@ func TestHeatmapCanvasFrameBudget(t *testing.T) {
 			for range 4 {
 				tester.Frame()
 			}
-			if len(v.HeatmapCache) != 365 {
-				t.Fatalf("paint cache contains %d cells", len(v.HeatmapCache))
-			}
+			reqf(t, len(v.HeatmapCache) == 365, "paint cache contains %d cells", len(v.HeatmapCache))
 			if _, ok := tester.Find("记忆分布热力图"); !ok {
 				t.Fatal("canvas missing")
 			}
@@ -412,25 +382,19 @@ func TestHeatmapCanvasFrameBudget(t *testing.T) {
 			}
 			c.StartEntrance(false)
 			tester.Frame()
-			if !tester.FramePending() {
-				t.Fatal("wave did not request a paint frame")
-			}
+			req(t, tester.FramePending(), "wave did not request a paint frame")
 			tester.Advance(time.Second)
 			samples := make([]time.Duration, 15)
 			for i := range samples {
 				before, start := builds, time.Now()
 				tester.Advance(sampleTick)
 				samples[i] = time.Since(start)
-				if builds-before != 1 {
-					t.Fatalf("expected one full frame per sample, got %d", builds-before)
-				}
+				reqf(t, builds-before == 1, "expected one full frame per sample, got %d", builds-before)
 			}
 			slices.Sort(samples)
 			median := samples[len(samples)/2]
 			t.Logf("median frame %v", median)
-			if median >= 16*time.Millisecond {
-				t.Fatalf("median exceeds 16ms: %v", median)
-			}
+			reqf(t, median < 16*time.Millisecond, "median exceeds 16ms: %v", median)
 		})
 	}
 }
@@ -446,7 +410,19 @@ func TestRecallGroupsSkipsCommonQA(t *testing.T) {
 		{Name: "Project", DatasetID: "project"},
 	})
 	want := []RecallGroup{{"common", "Common", "knowledge", 1}, {"project", "Project", "qa", 1}}
-	if !slices.Equal(groups, want) {
-		t.Fatalf("recall groups = %+v, want %+v", groups, want)
+	reqf(t, slices.Equal(groups, want), "recall groups = %+v, want %+v", groups, want)
+}
+
+func req(t *testing.T, cond bool, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatal(args...)
+	}
+}
+
+func reqf(t *testing.T, cond bool, format string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatalf(format, args...)
 	}
 }

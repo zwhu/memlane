@@ -44,9 +44,7 @@ func TestOpenRecalledQAAnchorsSessionAndHighlightsMessage(t *testing.T) {
 			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/raw-records":
-					if r.URL.Query().Get("project_id") != "p1" {
-						t.Errorf("unexpected raw records project: %s", r.URL)
-					}
+					checkf(t, r.URL.Query().Get("project_id") == "p1", "unexpected raw records project: %s", r.URL)
 					if !wait(r, listReady) {
 						return
 					}
@@ -58,13 +56,11 @@ func TestOpenRecalledQAAnchorsSessionAndHighlightsMessage(t *testing.T) {
 						items = append(items, api.RawItem{Kind: "session", DatasetID: dataset, SessionID: session.ID,
 							UserID: session.User, AgentID: session.Agent, ArchiveBacked: true, Title: "召回的会话"})
 					}
-					_ = json.NewEncoder(w).Encode(api.RawRecordsPage{Items: items})
+					_ = writeJSON(w, api.RawRecordsPage{Items: items})
 				case "/v1/raw-records/session-history":
 					historyCalls.Add(1)
 					q := r.URL.Query()
-					if q.Get("dataset_id") != compact || q.Get("session_id") != session.ID || q.Get("user_id") != session.User || q.Get("agent_id") != session.Agent {
-						t.Errorf("unexpected history identity: %s", r.URL)
-					}
+					checkf(t, !(q.Get("dataset_id") != compact || q.Get("session_id") != session.ID || q.Get("user_id") != session.User || q.Get("agent_id") != session.Agent), "unexpected history identity: %s", r.URL)
 					if !wait(r, historyReady) {
 						return
 					}
@@ -83,16 +79,12 @@ func TestOpenRecalledQAAnchorsSessionAndHighlightsMessage(t *testing.T) {
 				{Dataset: compact, Document: "rawqa:entry", Kind: "qa", SessionID: session.ID, UserID: session.User, AgentID: session.Agent, MessageID: "repeated-message", ArchiveID: "108"},
 			}}, compact, "qa")
 			s := a.state()
-			if a.page != "知识" || a.kind != "原始记录" || len(s.Knowledge.RecallFilter) != 0 || s.Selected == nil || s.Selected.ID != session.ID {
-				t.Fatalf("wrong recall destination: %s/%s, selection=%+v, filter=%v", a.page, a.kind, s.Selected, s.Knowledge.RecallFilter)
-			}
+			requiref(t, !(a.page != "知识" || a.kind != "原始记录" || len(s.Knowledge.RecallFilter) != 0 || s.Selected == nil || s.Selected.ID != session.ID), "wrong recall destination: %s/%s, selection=%+v, filter=%v", a.page, a.kind, s.Selected, s.Knowledge.RecallFilter)
 			request := s.readRequest
 			if tc.listArrivesFirst {
 				close(listReady)
 				drainReading(t, updates, func() bool { return !s.Loading })
-				if s.Selected == nil || s.Selected.ID != session.ID || !s.Reading || s.readRequest != request || s.Error != "" {
-					t.Fatalf("list update interrupted in-flight history: selected=%+v reading=%v error=%q", s.Selected, s.Reading, s.Error)
-				}
+				requiref(t, !(s.Selected == nil || s.Selected.ID != session.ID || !s.Reading || s.readRequest != request || s.Error != ""), "list update interrupted in-flight history: selected=%+v reading=%v error=%q", s.Selected, s.Reading, s.Error)
 				close(historyReady)
 			} else {
 				close(historyReady)
@@ -100,28 +92,20 @@ func TestOpenRecalledQAAnchorsSessionAndHighlightsMessage(t *testing.T) {
 				if tc.listed {
 					tester := ui.NewTester(a.projectReading, 1200, 820)
 					tester.Advance(time.Second)
-					if !s.Loading || s.RevealItem != s.Selected.Key() {
-						t.Fatal("intermediate frame consumed the list reveal before the list settled")
-					}
+					require(t, !(!s.Loading || s.RevealItem != s.Selected.Key()), "intermediate frame consumed the list reveal before the list settled")
 				}
 				close(listReady)
 			}
 			drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-			if s.Selected == nil || s.Selected.Detail == nil || s.Selected.ID != session.ID || s.Error != "" || s.readRequest != request || historyCalls.Load() != 1 {
-				t.Fatalf("recall history was lost or loaded again: selected=%+v error=%q calls=%d", s.Selected, s.Error, historyCalls.Load())
-			}
+			requiref(t, !(s.Selected == nil || s.Selected.Detail == nil || s.Selected.ID != session.ID || s.Error != "" || s.readRequest != request || historyCalls.Load() != 1), "recall history was lost or loaded again: selected=%+v error=%q calls=%d", s.Selected, s.Error, historyCalls.Load())
 			matching := 0
 			for _, row := range s.Items {
 				if matchesSessionItem(*s.Selected, row) {
 					matching++
-					if row.Key() != s.Selected.Key() {
-						t.Fatalf("list kept a stale session key: %q vs %q", row.Key(), s.Selected.Key())
-					}
+					requiref(t, row.Key() == s.Selected.Key(), "list kept a stale session key: %q vs %q", row.Key(), s.Selected.Key())
 				}
 			}
-			if matching != 1 || s.RevealItem != s.Selected.Key() || (!tc.listed && s.Items[0].ID != session.ID) {
-				t.Fatalf("session anchor = %q, matching rows = %d, list = %+v", s.RevealItem, matching, s.Items)
-			}
+			requiref(t, !(matching != 1 || s.RevealItem != s.Selected.Key() || (!tc.listed && s.Items[0].ID != session.ID)), "session anchor = %q, matching rows = %d, list = %+v", s.RevealItem, matching, s.Items)
 			rows := buildSessionDetailRows(a, s, *s.Selected, true)
 			for _, row := range rows {
 				if want := row.kind == detailRowQAPrompt && row.messageID == "108"; row.recalled != want {
@@ -136,15 +120,11 @@ func TestOpenRecalledQAAnchorsSessionAndHighlightsMessage(t *testing.T) {
 			}
 			if tc.listed {
 				first, last := s.WidgetList.Visible()
-				if s.ListSelection != 15 || first > 15 || last < 15 || s.RevealItem != "" {
-					t.Fatalf("settled list did not scroll to recalled row 15, selection=%d visible=%d..%d reveal=%q", s.ListSelection, first, last, s.RevealItem)
-				}
+				requiref(t, !(s.ListSelection != 15 || first > 15 || last < 15 || s.RevealItem != ""), "settled list did not scroll to recalled row 15, selection=%d visible=%d..%d reveal=%q", s.ListSelection, first, last, s.RevealItem)
 			}
 			if tc.listed && !tc.listArrivesFirst {
 				key := s.Selected.Key()
-				if s.Selected.Dataset != dataset || s.SourcePage.Dataset != dataset || len(s.DetailLists) == 0 {
-					t.Fatal("history did not populate the hyphenated detail state")
-				}
+				require(t, !(s.Selected.Dataset != dataset || s.SourcePage.Dataset != dataset || len(s.DetailLists) == 0), "history did not populate the hyphenated detail state")
 				a.detailChunks.GetOrSplitMarkdown(dataset, s.Selected.ID, "prompt", s.Selected.Body)
 				s.Items[15].Detail, s.Items[15].Body = s.Selected.Detail, s.Selected.Body
 				a.readingRevisions = map[string]uint64{key: 1}
@@ -167,42 +147,27 @@ func TestOpenRecalledQAUnavailableAndCleanup(t *testing.T) {
 		t.Helper()
 		a.openRecalledCards(event, "ds", "qa")
 		s := a.state()
-		if a.page != "知识" || a.kind != "原始记录" || s.Selected != nil || s.RawRecall == nil ||
-			!s.RawRecall.UnavailableOnly || s.RawRecall.UnavailableCount != 1 || len(s.Knowledge.RecallFilter) != 0 {
-			t.Fatalf("unavailable recall did not stay on raw records: %s/%s, recall=%+v", a.page, a.kind, s.RawRecall)
-		}
+		requiref(t, !(a.page != "知识" || a.kind != "原始记录" || s.Selected != nil || s.RawRecall == nil || !s.RawRecall.UnavailableOnly || s.RawRecall.UnavailableCount != 1 || len(s.Knowledge.RecallFilter) != 0), "unavailable recall did not stay on raw records: %s/%s, recall=%+v", a.page, a.kind, s.RawRecall)
 		return s
 	}
 	s := open()
 	tester := ui.NewTester(a.projectReading, 1200, 820)
-	if !tester.HasText("本次召回的原始问答已清除或暂不可用") {
-		t.Fatalf("unavailable banner missing: %v", tester.Texts())
-	}
+	requiref(t, tester.HasText("本次召回的原始问答已清除或暂不可用"), "unavailable banner missing: %v", tester.Texts())
 	clickProjectUI(t, tester, "关闭")
-	if s.RawRecall != nil {
-		t.Fatal("close retained recall context")
-	}
+	require(t, s.RawRecall == nil, "close retained recall context")
 	open()
 	tester.Frame()
 	clickProjectUI(t, tester, "返回动态")
-	if a.page != "总览" || s.RawRecall != nil {
-		t.Fatal("return to activity retained recall context")
-	}
+	require(t, !(a.page != "总览" || s.RawRecall != nil), "return to activity retained recall context")
 	open()
 	a.switchProjectKind("知识")
-	if a.kind != "知识" || s.RawRecall != nil || a.state().RawRecall != nil {
-		t.Fatal("switching tabs retained recall context")
-	}
+	require(t, !(a.kind != "知识" || s.RawRecall != nil || a.state().RawRecall != nil), "switching tabs retained recall context")
 	open()
 	a.navigateKind("知识", 1, "原始记录")
-	if s.RawRecall != nil || a.state().RawRecall != nil {
-		t.Fatal("switching projects retained recall context")
-	}
+	require(t, !(s.RawRecall != nil || a.state().RawRecall != nil), "switching projects retained recall context")
 	open()
 	invalidateReadingPane(s, "ds")
-	if s.RawRecall != nil {
-		t.Fatal("invalidating an empty pane retained recall context")
-	}
+	require(t, s.RawRecall == nil, "invalidating an empty pane retained recall context")
 }
 
 func TestOpenMixedRecallKnowledgeGroupFiltersOnlyKnowledge(t *testing.T) {
@@ -221,7 +186,7 @@ func TestOpenMixedRecallKnowledgeGroupFiltersOnlyKnowledge(t *testing.T) {
 			})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{ProjectID: "p1", DatasetID: "ds-1"})
+		_ = writeJSON(w, v2ProjectKnowledgeResponse{ProjectID: "p1", DatasetID: "ds-1"})
 	})}
 	a.openRecalledCards(RecallEvent{ID: "mixed", AgentID: "agent", Hits: []RecallHit{
 		{Dataset: "ds-1", Document: "memory", Kind: "knowledge"},
@@ -231,14 +196,9 @@ func TestOpenMixedRecallKnowledgeGroupFiltersOnlyKnowledge(t *testing.T) {
 	}}, "ds-1", "knowledge")
 	s := a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading })
-	if a.page != "知识" || a.kind != "知识" || s.RawRecall != nil || len(s.Knowledge.RecallFilter) != 1 ||
-		!s.Knowledge.RecallFilter["memory"] || s.Knowledge.TotalFiltered != 1 {
-		t.Fatalf("knowledge recall used the wrong filter: %+v", s.Knowledge)
-	}
+	requiref(t, !(a.page != "知识" || a.kind != "知识" || s.RawRecall != nil || len(s.Knowledge.RecallFilter) != 1 || !s.Knowledge.RecallFilter["memory"] || s.Knowledge.TotalFiltered != 1), "knowledge recall used the wrong filter: %+v", s.Knowledge)
 	tester := ui.NewTester(func(c *ui.Context) { a.knowledgeFilterBar(c, s) }, 700, 180)
-	if !tester.HasText("本次召回 · 1 条") || tester.HasText("条暂不可用") {
-		t.Fatalf("mixed recall showed a false unavailable count: %v", tester.Texts())
-	}
+	requiref(t, !(!tester.HasText("本次召回 · 1 条") || tester.HasText("条暂不可用")), "mixed recall showed a false unavailable count: %v", tester.Texts())
 }
 
 func TestRawRecallCyclesDistinctSessions(t *testing.T) {
@@ -257,17 +217,11 @@ func TestRawRecallCyclesDistinctSessions(t *testing.T) {
 		t.Fatalf("incorrect session grouping: %+v", s.RawRecall)
 	}
 	tester := ui.NewTester(a.projectReading, 1200, 820)
-	if !tester.HasText("1 条暂不可用") {
-		t.Fatal("partial unavailability missing from banner")
-	}
+	require(t, tester.HasText("1 条暂不可用"), "partial unavailability missing from banner")
 	clickProjectUI(t, tester, "切换会话 (1/2)")
-	if s.Selected.ID != "second" || !s.RawRecall.MessageIDs["c"] || s.RawRecall.MessageIDs["a"] {
-		t.Fatalf("session switch retained previous targets: %+v", s.RawRecall)
-	}
+	requiref(t, !(s.Selected.ID != "second" || !s.RawRecall.MessageIDs["c"] || s.RawRecall.MessageIDs["a"]), "session switch retained previous targets: %+v", s.RawRecall)
 	clickProjectUI(t, tester, "切换会话 (2/2)")
-	if s.Selected.ID != "first" || len(s.Items) != 2 {
-		t.Fatalf("cycling sessions did not reuse existing rows: selected=%+v items=%+v", s.Selected, s.Items)
-	}
+	requiref(t, !(s.Selected.ID != "first" || len(s.Items) != 2), "cycling sessions did not reuse existing rows: selected=%+v items=%+v", s.Selected, s.Items)
 }
 
 func TestRawRecallRefreshWithdrawsErasedSession(t *testing.T) {
@@ -302,7 +256,7 @@ func TestRawRecallRefreshWithdrawsErasedSession(t *testing.T) {
 						page.Items = []api.RawItem{{Kind: "session", DatasetID: session.Dataset, SessionID: session.ID,
 							UserID: session.User, AgentID: session.Agent, ArchiveBacked: true}}
 					}
-					_ = json.NewEncoder(w).Encode(page)
+					_ = writeJSON(w, page)
 				case "/v1/raw-records/session-history":
 					historyCalls.Add(1)
 					q := r.URL.Query()
@@ -320,7 +274,7 @@ func TestRawRecallRefreshWithdrawsErasedSession(t *testing.T) {
 						http.Error(w, "history read failed", tc.historyStatus)
 						return
 					}
-					_ = json.NewEncoder(w).Encode(page)
+					_ = writeJSON(w, page)
 				default:
 					http.NotFound(w, r)
 				}
@@ -329,14 +283,10 @@ func TestRawRecallRefreshWithdrawsErasedSession(t *testing.T) {
 				SessionID: session.ID, UserID: session.User, AgentID: session.Agent, ArchiveID: "42"}}}, session.Dataset)
 			s := a.state()
 			drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-			if s.Selected == nil || sessionCopyBody(s, *s.Selected) == "" {
-				t.Fatal("setup did not load a copyable recall")
-			}
+			require(t, !(s.Selected == nil || sessionCopyBody(s, *s.Selected) == ""), "setup did not load a copyable recall")
 			tester := ui.NewTester(a.projectReading, 1200, 820)
 			tester.Advance(time.Second)
-			if !tester.HasText("原本可读的旧问题") {
-				t.Fatal("setup did not render recalled QA")
-			}
+			require(t, tester.HasText("原本可读的旧问题"), "setup did not render recalled QA")
 			s.RawRecall.RevealMessage = true
 			phase.Store(1)
 			if tc.directHistory {
@@ -358,22 +308,14 @@ func TestRawRecallRefreshWithdrawsErasedSession(t *testing.T) {
 			}
 			phase.Store(2)
 			if tc.unavailable {
-				if len(s.Items) != 0 || s.RevealItem != "" || tester.HasText("重试读取") ||
-					!tester.HasText("本次召回的原始问答已清除或暂不可用") {
-					t.Fatalf("confirmed removal did not withdraw the recalled row: %v", tester.Texts())
-				}
+				requiref(t, !(len(s.Items) != 0 || s.RevealItem != "" || tester.HasText("重试读取") || !tester.HasText("本次召回的原始问答已清除或暂不可用")), "confirmed removal did not withdraw the recalled row: %v", tester.Texts())
 				a.load(s)
 				drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
-				if historyCalls.Load() != wantCalls || s.Selected != nil || !s.RawRecall.UnavailableOnly {
-					t.Fatal("refresh reopened a confirmed unavailable recall")
-				}
+				require(t, !(historyCalls.Load() != wantCalls || s.Selected != nil || !s.RawRecall.UnavailableOnly), "refresh reopened a confirmed unavailable recall")
 				return
 			}
 			recall := s.RawRecall
-			if s.Error == "" || !tester.HasText("重试读取") || recall.SessionID != session.ID || recall.UserID != session.User ||
-				recall.AgentID != session.Agent || !recall.ArchiveBacked || !recall.ArchiveIDs["42"] || len(recall.Sessions) != 1 {
-				t.Fatalf("transient failure lost the retry or recall target: error=%q recall=%+v", s.Error, recall)
-			}
+			requiref(t, !(s.Error == "" || !tester.HasText("重试读取") || recall.SessionID != session.ID || recall.UserID != session.User || recall.AgentID != session.Agent || !recall.ArchiveBacked || !recall.ArchiveIDs["42"] || len(recall.Sessions) != 1), "transient failure lost the retry or recall target: error=%q recall=%+v", s.Error, recall)
 			clickProjectUI(t, tester, "重试读取")
 			drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
 			tester.Frame()
@@ -398,21 +340,14 @@ func TestRawRecallKeepsDistinctSubjectsAndParentBinding(t *testing.T) {
 		{Dataset: "ds", Kind: "qa", SessionID: "child", UserID: "one", ArchiveID: "4"},
 	}}, "ds")
 	s := a.state()
-	if len(s.RawRecall.Sessions) != 4 {
-		t.Fatalf("ambiguous and distinct subjects were merged: %+v", s.RawRecall.Sessions)
-	}
+	requiref(t, len(s.RawRecall.Sessions) == 4, "ambiguous and distinct subjects were merged: %+v", s.RawRecall.Sessions)
 	wantSubjects := [][3]string{{"one", "alpha", "1"}, {"one", "beta", "2"}, {"two", "alpha", "3"}, {"one", "", "4"}}
 	for i, want := range wantSubjects {
 		a.openRawRecallSession(s, i)
-		if s.Selected.Session.User != want[0] || s.Selected.Session.Agent != want[1] ||
-			!s.Selected.Session.ArchiveBacked || !s.RawRecall.ArchiveIDs[want[2]] {
-			t.Fatalf("target %d used wrong subject: %+v", i, s.Selected.Session)
-		}
+		requiref(t, !(s.Selected.Session.User != want[0] || s.Selected.Session.Agent != want[1] || !s.Selected.Session.ArchiveBacked || !s.RawRecall.ArchiveIDs[want[2]]), "target %d used wrong subject: %+v", i, s.Selected.Session)
 	}
 	a.openRawRecallSession(s, 0)
-	if !s.RawRecall.ArchiveIDs["5"] || len(s.RawRecall.ArchiveIDs) != 2 {
-		t.Fatalf("compatible hits did not merge: %+v", s.RawRecall)
-	}
+	requiref(t, !(!s.RawRecall.ArchiveIDs["5"] || len(s.RawRecall.ArchiveIDs) != 2), "compatible hits did not merge: %+v", s.RawRecall)
 	child := *s.Selected
 	childSession := *child.Session
 	childSession.IsSubagent, childSession.ParentSessionID = true, "parent"
@@ -425,10 +360,7 @@ func TestRawRecallKeepsDistinctSubjectsAndParentBinding(t *testing.T) {
 	s.Items = []Item{parent("other", "alpha", "wrong user"), parent("one", "beta", "wrong agent")}
 	assertParent := func() {
 		t.Helper()
-		if s.Selected.ID != "parent" || s.Selected.Session.User != "one" ||
-			s.Selected.Session.Agent != "alpha" || !s.Selected.Session.ArchiveBacked {
-			t.Fatalf("parent lost the child's subject: %+v", s.Selected.Session)
-		}
+		requiref(t, !(s.Selected.ID != "parent" || s.Selected.Session.User != "one" || s.Selected.Session.Agent != "alpha" || !s.Selected.Session.ArchiveBacked), "parent lost the child's subject: %+v", s.Selected.Session)
 	}
 	s.Selected = &child
 	a.returnToParentSession(s)
@@ -437,9 +369,7 @@ func TestRawRecallKeepsDistinctSubjectsAndParentBinding(t *testing.T) {
 	s.Selected = &child
 	a.returnToParentSession(s)
 	assertParent()
-	if s.Selected.Title != "listed parent" {
-		t.Fatal("V2 return did not use the matching listed parent")
-	}
+	require(t, s.Selected.Title == "listed parent", "V2 return did not use the matching listed parent")
 }
 
 func TestNonArchivedSubagentReturnsToParent(t *testing.T) {
@@ -486,17 +416,12 @@ func TestNonArchivedSubagentReturnsToParent(t *testing.T) {
 					q.Get("user_id") != wantUser || q.Get("agent_id") != wantAgent {
 					t.Errorf("wrong parent history request: %s", r.URL)
 				}
-				_ = json.NewEncoder(w).Encode(SessionHistoryPage{SessionDetail: SessionDetail{Session: parent}, Paging: true, Limit: 20})
+				_ = writeJSON(w, SessionHistoryPage{SessionDetail: SessionDetail{Session: parent}, Paging: true, Limit: 20})
 			})}
 			a.returnToParentSession(s)
-			if s.Selected == nil || s.Selected.Session == nil || s.Selected.Session.ArchiveBacked != tc.archived ||
-				(tc.listed && s.Selected.Session.Agent != parent.Agent) || (!tc.listed && s.Selected.Session.Agent != "") {
-				t.Fatalf("parent selection lost or inherited the wrong subject: %+v", s.Selected)
-			}
+			requiref(t, !(s.Selected == nil || s.Selected.Session == nil || s.Selected.Session.ArchiveBacked != tc.archived || (tc.listed && s.Selected.Session.Agent != parent.Agent) || (!tc.listed && s.Selected.Session.Agent != "")), "parent selection lost or inherited the wrong subject: %+v", s.Selected)
 			drainReading(t, updates, func() bool { return !s.Reading })
-			if s.Error != "" || s.SourcePage == nil || s.SourcePage.Session != parent {
-				t.Fatalf("parent history did not resolve: page=%+v error=%q", s.SourcePage, s.Error)
-			}
+			requiref(t, !(s.Error != "" || s.SourcePage == nil || s.SourcePage.Session != parent), "parent history did not resolve: page=%+v error=%q", s.SourcePage, s.Error)
 		})
 	}
 }
@@ -505,13 +430,9 @@ func TestRawRecallDoesNotHighlightArchivedRowByLegacyMessageID(t *testing.T) {
 	recall := &rawRecallContext{ArchiveIDs: map[string]bool{}, MessageIDs: map[string]bool{"m1": true}}
 	legacy := QA{ID: "m1"}
 	archived := QA{ID: "m1", ArchiveID: "42"}
-	if qaMatchesRawRecall(recall, archived) || !qaMatchesRawRecall(recall, legacy) {
-		t.Fatal("cached legacy recall matched the wrong history row")
-	}
+	require(t, !(qaMatchesRawRecall(recall, archived) || !qaMatchesRawRecall(recall, legacy)), "cached legacy recall matched the wrong history row")
 	recall.ArchiveIDs["42"] = true
-	if !qaMatchesRawRecall(recall, archived) {
-		t.Fatal("archive identity did not match its history row")
-	}
+	require(t, qaMatchesRawRecall(recall, archived), "archive identity did not match its history row")
 }
 
 func TestRawRecallAutoAdvancesContiguousHistory(t *testing.T) {
@@ -536,7 +457,7 @@ func TestRawRecallAutoAdvancesContiguousHistory(t *testing.T) {
 			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/raw-records":
-					_ = json.NewEncoder(w).Encode(api.RawRecordsPage{})
+					_ = writeJSON(w, api.RawRecordsPage{})
 				case "/v1/raw-records/session-history":
 					call := int(historyCalls.Add(1))
 					q := r.URL.Query()
@@ -568,46 +489,30 @@ func TestRawRecallAutoAdvancesContiguousHistory(t *testing.T) {
 			if tc.failAutoPage {
 				wantTurns = 20
 			}
-			if int(historyCalls.Load()) != 1+tc.wantPages || s.RawRecall.AutoAdvancePages != tc.wantPages ||
-				s.RawRecall.RevealMessage != tc.wantMatch || s.Selected == nil || s.SourcePage == nil || len(s.SourcePage.QAs) != wantTurns {
-				t.Fatalf("wrong auto-advance: calls=%d recall=%+v", historyCalls.Load(), s.RawRecall)
-			}
+			requiref(t, !(int(historyCalls.Load()) != 1+tc.wantPages || s.RawRecall.AutoAdvancePages != tc.wantPages || s.RawRecall.RevealMessage != tc.wantMatch || s.Selected == nil || s.SourcePage == nil || len(s.SourcePage.QAs) != wantTurns), "wrong auto-advance: calls=%d recall=%+v", historyCalls.Load(), s.RawRecall)
 			for i, qa := range s.SourcePage.QAs {
-				if qa.ArchiveID != strconv.Itoa(i+1) {
-					t.Fatalf("noncontiguous history at %d: %+v", i, qa)
-				}
+				requiref(t, qa.ArchiveID == strconv.Itoa(i+1), "noncontiguous history at %d: %+v", i, qa)
 			}
 			rows := buildSessionDetailRows(a, s, *s.Selected, true)
 			match := -1
 			for i, row := range rows {
 				if row.recalled {
-					if match >= 0 || row.messageID != strconv.Itoa(tc.target) {
-						t.Fatalf("duplicate host message highlighted the wrong turn: %+v", row)
-					}
+					requiref(t, !(match >= 0 || row.messageID != strconv.Itoa(tc.target)), "duplicate host message highlighted the wrong turn: %+v", row)
 					match = i
 				}
 			}
-			if (match >= 0) != tc.wantMatch {
-				t.Fatalf("target visibility = %d, want match=%v", match, tc.wantMatch)
-			}
+			requiref(t, (match >= 0) == tc.wantMatch, "target visibility = %d, want match=%v", match, tc.wantMatch)
 			tester := ui.NewTester(a.projectReading, 1200, 820)
 			tester.Advance(time.Second)
-			if s.RawRecall.RevealMessage {
-				t.Fatal("reveal flag survived completion")
-			}
+			require(t, !(s.RawRecall.RevealMessage), "reveal flag survived completion")
 			if tc.wantMatch {
 				first, last := s.DetailLists[s.Selected.Key()].Visible()
-				if first > match || last < match {
-					t.Fatalf("recalled row %d not scrolled into visible range %d..%d", match, first, last)
-				}
+				requiref(t, !(first > match || last < match), "recalled row %d not scrolled into visible range %d..%d", match, first, last)
 			}
 			if tc.target > wantTurns && s.SourcePage.QAMore && !tc.failAutoPage {
 				a.readSessionBatch(s, len(s.SourcePage.QAs), 0, true)
 				drainReading(t, updates, func() bool { return !s.Reading })
-				if s.RawRecall.RevealMessage || !sessionHasRecalledQA(s.RawRecall, s.Selected.Detail.QAs) ||
-					!strings.Contains(sessionCopyBody(s, *s.Selected), "问答位置 225") {
-					t.Fatal("manual paging failed to show the target without rearming its scroll")
-				}
+				require(t, !(s.RawRecall.RevealMessage || !sessionHasRecalledQA(s.RawRecall, s.Selected.Detail.QAs) || !strings.Contains(sessionCopyBody(s, *s.Selected), "问答位置 225")), "manual paging failed to show the target without rearming its scroll")
 			}
 		})
 	}
@@ -622,7 +527,7 @@ func TestManualSessionSwitchStopsRawRecallAutoAdvance(t *testing.T) {
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/raw-records":
-			_ = json.NewEncoder(w).Encode(api.RawRecordsPage{})
+			_ = writeJSON(w, api.RawRecordsPage{})
 		case "/v1/raw-records/session-history":
 			q := r.URL.Query()
 			page := SessionHistoryPage{Paging: true, Limit: 20}
@@ -643,7 +548,7 @@ func TestManualSessionSwitchStopsRawRecallAutoAdvance(t *testing.T) {
 					page.QAs = append(page.QAs, QA{ArchiveID: strconv.Itoa(turn), Question: fmt.Sprintf("问答 %d", turn), Answer: "本轮回答"})
 				}
 			}
-			_ = json.NewEncoder(w).Encode(page)
+			_ = writeJSON(w, page)
 		default:
 			http.NotFound(w, r)
 		}
@@ -652,15 +557,11 @@ func TestManualSessionSwitchStopsRawRecallAutoAdvance(t *testing.T) {
 		UserID: session.User, AgentID: session.Agent, ArchiveID: "25"}}}, session.Dataset)
 	s := a.state()
 	drainReading(t, updates, func() bool { return !s.Loading && s.RawRecall.AutoAdvancePages == 1 })
-	if !s.Reading || !s.RawRecall.RevealMessage || s.Selected == nil {
-		t.Fatal("setup did not auto-advance toward turn 25")
-	}
+	require(t, !(!s.Reading || !s.RawRecall.RevealMessage || s.Selected == nil), "setup did not auto-advance toward turn 25")
 	original := *s.Selected
 	a.selectItem(s, Item{ID: other.ID, Dataset: other.Dataset, Kind: "会话", Session: &other})
 	drainReading(t, updates, func() bool { return !s.Reading })
-	if s.Selected == nil || s.Selected.ID != other.ID || s.RawRecall.RevealMessage || s.RawRecall.AutoAdvancePages != 0 {
-		t.Fatalf("manual switch retained the recall scroll: %+v", s.RawRecall)
-	}
+	requiref(t, !(s.Selected == nil || s.Selected.ID != other.ID || s.RawRecall.RevealMessage || s.RawRecall.AutoAdvancePages != 0), "manual switch retained the recall scroll: %+v", s.RawRecall)
 	a.selectItem(s, original)
 	drainReading(t, updates, func() bool { return !s.Reading || s.RawRecall.AutoAdvancePages != 0 })
 	if s.Reading || s.Error != "" || s.Selected == nil || s.Selected.ID != session.ID ||

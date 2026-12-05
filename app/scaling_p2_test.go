@@ -34,7 +34,7 @@ func TestReviewFixR2CommonSearchAndCanonicalUUIDBody(t *testing.T) {
 				Items: []v2KnowledgeItem{{DocID: "c-2", DatasetID: "ds-common", Title: "通用命中", Kind: "knowledge"}},
 			})
 		case "/api/search":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
+			_ = writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
 		case "/v1/datasets/" + canonicalUUID + "/documents/" + canonicalUUID + "/body":
 			_ = json.NewEncoder(w).Encode(v2DocumentBodyResponse{
 				ID: hexUUID, DatasetID: hexUUID, Body: strPtr("canonical uuid body"), Source: "local_fastpath",
@@ -64,7 +64,5 @@ func TestReviewFixR2CommonSearchAndCanonicalUUIDBody(t *testing.T) {
 
 	docUUID := Document{ID: canonicalUUID, Dataset: canonicalUUID}
 	readItem, readErr := a.Client.read(context.Background(), Item{ID: canonicalUUID, Dataset: canonicalUUID, Kind: "知识", Document: &docUUID})
-	if readErr != nil || !readItem.BodyLoaded || readItem.Body != "canonical uuid body" {
-		t.Fatalf("canonical UUID matching failed: err=%v loaded=%v body=%q", readErr, readItem.BodyLoaded, readItem.Body)
-	}
+	requiref(t, !(readErr != nil || !readItem.BodyLoaded || readItem.Body != "canonical uuid body"), "canonical UUID matching failed: err=%v loaded=%v body=%q", readErr, readItem.BodyLoaded, readItem.Body)
 }

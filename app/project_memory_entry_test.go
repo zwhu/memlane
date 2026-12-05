@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -59,18 +58,18 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 						}
 						response.TotalFiltered = 2
 					}
-					json.NewEncoder(w).Encode(response)
+					writeJSON(w, response)
 				case "/api/knowledge/main/1/body":
 					if holdReread.Load() {
 						close(rereadStarted)
 						<-rereadRelease
 					}
 					if wait(body) {
-						json.NewEncoder(w).Encode(api.DocumentBody{DatasetID: "main", DocumentID: "1", Content: "完整正文在统计之前可读"})
+						writeJSON(w, api.DocumentBody{DatasetID: "main", DocumentID: "1", Content: "完整正文在统计之前可读"})
 					}
 				case "/v1/knowledge/recalls":
 					if wait(stats) {
-						json.NewEncoder(w).Encode(KnowledgeRecallStats{Count: 7, StartedAt: "2026-12-01T00:00:00Z"})
+						writeJSON(w, KnowledgeRecallStats{Count: 7, StartedAt: "2026-12-01T00:00:00Z"})
 					}
 				default:
 					http.NotFound(w, r)
@@ -105,9 +104,7 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 			assertVisible := func(label string) ui.Rect {
 				t.Helper()
 				r, ok := tt.Find(label)
-				if !ok || r.W <= 0 || r.H <= 0 {
-					t.Fatalf("%s is missing from the rendered window", label)
-				}
+				requiref(t, !(!ok || r.W <= 0 || r.H <= 0), "%s is missing from the rendered window", label)
 				return r
 			}
 			assertStationary := func(label string, before ui.Rect) {
@@ -119,9 +116,7 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 			s := a.state()
 			tabs, filters, footer := assertVisible("项目列表头部"), assertVisible("记忆分类筛选"), assertVisible("记忆加载状态")
 			assertVisible("正在读取记忆…")
-			if s.Knowledge.ListEnter != 0 || tt.HasText("此项目暂无记忆") || tt.HasText("选择一条记忆") {
-				t.Fatal("loading showed settled empty or started the list entrance")
-			}
+			require(t, !(s.Knowledge.ListEnter != 0 || tt.HasText("此项目暂无记忆") || tt.HasText("选择一条记忆")), "loading showed settled empty or started the list entrance")
 			fixtureImage(t, tt, "project-entry-loading-"+tc.name)
 
 			close(firstPage)
@@ -136,9 +131,7 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 			list := assertVisible("记忆列表")
 			header := assertVisible("项目内容工具栏")
 			run, fade := s.Knowledge.ListEnter, a.motionRuns.docBodyFade
-			if s.Selected == nil || s.Selected.ID != "1" || run == 0 || !s.Reading || tt.HasText("完整正文在统计之前可读") {
-				t.Fatal("first page lacked its entrance, default selection or pending body")
-			}
+			require(t, !(s.Selected == nil || s.Selected.ID != "1" || run == 0 || !s.Reading || tt.HasText("完整正文在统计之前可读")), "first page lacked its entrance, default selection or pending body")
 			fixtureImage(t, tt, "project-entry-first-batch-"+tc.name)
 
 			close(body)
@@ -149,17 +142,13 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 			assertVisible("完整正文在统计之前可读")
 			assertStationary("记忆列表", list)
 			assertStationary("项目内容工具栏", header)
-			if s.Knowledge.ListEnter != run || a.motionRuns.docBodyFade != fade+1 || s.Selected.RecallStats.Count == 7 {
-				t.Fatal("the body replayed list entry, did not fade, or waited on recall stats")
-			}
+			require(t, !(s.Knowledge.ListEnter != run || a.motionRuns.docBodyFade != fade+1 || s.Selected.RecallStats.Count == 7), "the body replayed list entry, did not fade, or waited on recall stats")
 			fixtureImage(t, tt, "project-entry-body-"+tc.name)
 			fade++
 			close(stats)
 			drainReading(t, updates, func() bool { return s.Selected.RecallStats.Count == 7 })
 			tt.Frame()
-			if a.motionRuns.docBodyFade != fade {
-				t.Fatal("late recall metadata replayed the body entrance")
-			}
+			require(t, a.motionRuns.docBodyFade == fade, "late recall metadata replayed the body entrance")
 
 			clickProjectUI(t, tt, "迟到项目")
 			select {
@@ -175,33 +164,25 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 			drainReading(t, updates, func() bool { return !s.Loading })
 			tt.Frame()
 			assertStationary("记忆列表", list)
-			if a.state() != s || s.Knowledge.ListEnter != 0 || late.Loaded || tt.HasText("第一条 late") {
-				t.Fatal("hot entry replayed the list entrance or accepted the prior project's reply")
-			}
+			require(t, !(a.state() != s || s.Knowledge.ListEnter != 0 || late.Loaded || tt.HasText("第一条 late")), "hot entry replayed the list entrance or accepted the prior project's reply")
 
 			clickProjectUI(t, tt, "空项目")
 			empty := a.state()
 			drainReading(t, updates, func() bool { return empty.Loaded })
 			tt.Frame()
 			assertVisible("此项目暂无记忆")
-			if tt.HasText("正在读取记忆…") || empty.Knowledge.ListEnter != 0 {
-				t.Fatal("empty project retained its loading state or started a row entrance")
-			}
+			require(t, !(tt.HasText("正在读取记忆…") || empty.Knowledge.ListEnter != 0), "empty project retained its loading state or started a row entrance")
 
 			clickProjectUI(t, tt, "重试项目")
 			failed := a.state()
 			drainReading(t, updates, func() bool { return failed.Error != "" })
 			tt.Frame()
 			assertVisible("重试读取记忆")
-			if tt.HasText("此项目暂无记忆") || failed.Knowledge.ListEnter != 0 {
-				t.Fatal("failed load appeared empty or started a row entrance")
-			}
+			require(t, !(tt.HasText("此项目暂无记忆") || failed.Knowledge.ListEnter != 0), "failed load appeared empty or started a row entrance")
 			clickProjectUI(t, tt, "重试读取记忆")
 			drainReading(t, updates, func() bool { return failed.Loaded })
 			tt.Frame()
-			if !tt.HasText("第一条 retry") || failed.Knowledge.ListEnter <= run {
-				t.Fatal("successful retry did not enter with newly loaded rows")
-			}
+			require(t, !(!tt.HasText("第一条 retry") || failed.Knowledge.ListEnter <= run), "successful retry did not enter with newly loaded rows")
 
 			clickProjectUI(t, tt, "有记忆项目")
 			drainReading(t, updates, func() bool { return !s.Loading })
@@ -220,9 +201,7 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 			drainReading(t, updates, func() bool { return !s.Loading })
 			tt.Frame()
 			assertVisible("此项目暂无记忆")
-			if s.Selected != nil || s.Reading || s.readRequest <= previousRead || tt.HasText("完整正文在统计之前可读") {
-				t.Fatal("authoritative empty result left the previous text or its request in the reader")
-			}
+			require(t, !(s.Selected != nil || s.Reading || s.readRequest <= previousRead || tt.HasText("完整正文在统计之前可读")), "authoritative empty result left the previous text or its request in the reader")
 			close(rereadRelease)
 		})
 	}
