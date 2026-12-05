@@ -124,7 +124,7 @@ func IsSelfCaptureTool(name string) bool {
 	name = traceName(name)
 	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
 		server, tool, found := strings.Cut(rest, "__")
-		return found && tool != "" && (server == "memlane" || server == "cognee" || slices.Contains(legacyNames, server))
+		return found && tool != "" && (server == "memlane" || server == "cognee" || slices.Contains([]string{"memlane-cognee", "memlane_cognee", "memlane-memory"}, server))
 	}
 	for _, server := range []string{"memlane", "cognee"} {
 		if rest, ok := strings.CutPrefix(name, "mcp_"+server+"_"); ok {

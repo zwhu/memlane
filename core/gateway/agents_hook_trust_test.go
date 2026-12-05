@@ -251,10 +251,9 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 	const matchingURL = "http://localhost:18174"
 	const wrongPort = "http://localhost:18175"
 	for _, tc := range []struct {
-		name, host, hookURL, variant string
-		oldKey, deprecated           bool
-		missingAsset, modifiedAsset  bool
-		noExpectations, wantMismatch bool
+		name, host, hookURL, variant         string
+		oldKey, noExpectations, wantMismatch bool
+		missingAsset, modifiedAsset          bool
 	}{
 		{name: "Codex old key", host: agents.HostCodex, hookURL: matchingURL, oldKey: true, wantMismatch: true},
 		{name: "Codex wrong port", host: agents.HostCodex, hookURL: wrongPort, wantMismatch: true},
@@ -272,7 +271,6 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 		{name: "Pi stale binding and missing index", host: agents.HostPi, hookURL: wrongPort, missingAsset: true, wantMismatch: true},
 		{name: "Pi stale binding and modified tools", host: agents.HostPi, hookURL: matchingURL, oldKey: true, modifiedAsset: true, wantMismatch: true},
 		{name: "TRAE CLI wrong port", host: agents.HostTraeX, hookURL: wrongPort, wantMismatch: true},
-		{name: "TRAE CLI deprecated file only affects repair", host: agents.HostTraeX, hookURL: matchingURL, deprecated: true},
 		{name: "Antigravity named group", host: agents.HostAntigravity, hookURL: wrongPort, wantMismatch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -326,10 +324,6 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 					group = "memlane"
 				}
 				writeHookStatusConfig(t, hookPath, fmt.Sprintf(`{%q:{"Stop":[{"hooks":[{"type":"command","command":%q}]}]%s}}`, group, command, extraEvent))
-				if tc.deprecated {
-					oldCommand := strings.Replace(command, matchingURL, wrongPort, 1)
-					writeHookStatusConfig(t, filepath.Join(profile, "hooks.json"), fmt.Sprintf(`{"hooks":{"Stop":[{"type":"command","command":%q}]}}`, oldCommand))
-				}
 				trustStatus := "trusted"
 				if tc.wantMismatch {
 					trustStatus = "untrusted"
@@ -374,7 +368,7 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 					break
 				}
 			}
-			wantRepair := tc.wantMismatch || tc.deprecated || tc.variant != "" || tc.host != agents.HostPi
+			wantRepair := tc.wantMismatch || tc.noExpectations
 			assertHookConnection(t, row, tc.host, "configured_pending_new_session", wantRepair)
 			capture, _ := row["capture"].(map[string]any)
 			lastReceipt, _ := row["last_receipt_at"].(float64)
@@ -750,8 +744,6 @@ func TestConnectionsHookOwnershipThroughInstallAndUninstall(t *testing.T) {
 			}
 			options := hooks.InstallOptions{Host: host, ProfileDir: profile, BinaryPath: "/bin/memlane",
 				KeyFile: "/tmp/k", GatewayURL: "http://localhost:18174", Apply: true}
-			hostConfig := agents.DetectedHost{Kind: host, ProfileDir: profile}
-			policy := agents.ConflictPolicy{ManagedMarkers: []string{"memlane"}, ConflictKeywords: []string{"cognee"}}
 			check := func(status string, wantManaged int) {
 				t.Helper()
 				assertHookConnection(t, row(), host, status, false)
@@ -760,19 +752,7 @@ func TestConnectionsHookOwnershipThroughInstallAndUninstall(t *testing.T) {
 						t.Fatalf("trust identifies managed hooks = %v, want %d managed", got, wantManaged)
 					}
 				}
-				report, err := agents.ScanHostConflicts(hostConfig, policy)
-				managed, users := 0, 3
-				for _, finding := range report.ManagedLegacy {
-					if finding.Surface == "hook" {
-						managed++
-					}
-				}
-				if host == agents.HostTraeX {
-					users *= 2
-				}
-				if err != nil || report.Blocked || managed != wantManaged || report.UnrelatedCount != users {
-					t.Fatalf("hook conflict scan = %+v, %v, want %d managed hooks and %d user commands", report, err, wantManaged, users)
-				}
+
 			}
 			check("staging_not_complete", 0)
 			if _, err := hooks.InstallHostConfig(options); err != nil {
@@ -800,49 +780,20 @@ func TestConnectionsHookOwnershipThroughInstallAndUninstall(t *testing.T) {
 	}
 }
 
-func TestConnectionsLegacyAndMisplacedManagedHooksNeedRepair(t *testing.T) {
-	const flags = " --gateway-url http://localhost:18174 --key-file /tmp/k"
-	const codexCurrent = "/bin/memlane hook codex Stop" + flags
-	const traexCurrent = "/bin/memlane hook traex Stop" + flags
-	const ideCurrent = "/bin/memlane hook trae_ide Stop" + flags
-	const agyStop = "/bin/memlane hook antigravity Stop" + flags
-	const ideLegacy = "python3 -B /old/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py Stop"
-	rows := func(event, command string) string {
-		return fmt.Sprintf(`{%q:[{"type":"command","command":%q}]}`, event, command)
-	}
-	wrap := func(group, events string) string {
-		return fmt.Sprintf(`{%q:%s}`, group, events)
-	}
+func TestConnectionsUnsupportedManagedEventsNeedRepair(t *testing.T) {
 	store := openHookConnectionStore(t)
 	eng := newContractMockEngine()
-	for _, tc := range []struct{ name, host, file, content, status string }{
-		{"codex script", agents.HostCodex, "hooks.json", wrap("hooks", rows("Stop", "/old/memlane-cognee/scripts/hook.py Stop")), ""},
-		{"codex legacy executable", agents.HostCodex, "hooks.json", wrap("hooks", rows("Stop", "/old/memlane-hook codex Stop")), ""},
-		{"codex legacy helper", agents.HostCodex, "hooks.json", wrap("hooks", rows("Stop", "/old/memlane-memory/legacy-hook Stop")), ""},
-		{"codex marked four words", agents.HostCodex, "hooks.json", `{"hooks":{"Stop":[{"type":"command","command":"/bin/memlane hook codex Stop","_memlane_managed":"memlane-hook"}]}}`, ""},
-		{"codex wrong event", agents.HostCodex, "hooks.json", wrap("hooks", rows("SessionStart", codexCurrent)), "staging_not_complete"},
-		{"traex script", agents.HostTraeX, "cli/hooks.json", wrap("hooks", rows("Stop", "/old/memlane-cognee/scripts/traex_hook.py Stop")), ""},
-		{"traex deprecated file", agents.HostTraeX, "hooks.json", wrap("hooks", rows("Stop", traexCurrent)), "staging_not_complete"},
-		{"ide script", agents.HostTraeIDE, "hooks.json", `{"version":1,"hooks":` + rows("Stop", ideLegacy) + "}", ""},
-		{"ide missing version", agents.HostTraeIDE, "hooks.json", wrap("hooks", rows("Stop", ideCurrent)), ""},
-		{"ide wrong version", agents.HostTraeIDE, "hooks.json", `{"version":2,"hooks":` + rows("Stop", ideCurrent) + "}", ""},
-		{"ide flat", agents.HostTraeIDE, "hooks.json", rows("Stop", ideCurrent), ""},
-		{"ide unsupported event", agents.HostTraeIDE, "hooks.json", `{"version":1,"hooks":` +
-			rows("PreCompact", "/bin/memlane hook trae-ide PreCompact"+flags) + "}", ""},
-		{"agy old named group", agents.HostAntigravity, "hooks.json", fmt.Sprintf(`{"memlane":%s,"memlane-cognee":%s}`, rows("Stop", agyStop), rows("PreInvocation", "./scripts/run-agy-hook")), ""},
-		{"agy wrapper alongside healthy group", agents.HostAntigravity, "hooks.json", fmt.Sprintf(`{"memlane":%s,"hooks":%s}`, rows("Stop", agyStop), rows("Stop", agyStop)), ""},
-		{"agy wrong name", agents.HostAntigravity, "hooks.json", wrap("alternate", rows("Stop", agyStop)), ""},
-		{"agy flat", agents.HostAntigravity, "hooks.json", rows("Stop", agyStop), ""},
-		{"agy unsupported event", agents.HostAntigravity, "hooks.json", wrap("memlane", rows("UserPromptSubmit", "/bin/memlane hook antigravity UserPromptSubmit"+flags)), ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			row, profile := hookConnectionHarness(t, tc.host, store, eng)
-			writeHookStatusConfig(t, filepath.Join(profile, tc.file), tc.content)
-			status := tc.status
-			if status == "" {
-				status = "configured_pending_new_session"
+	for _, host := range []string{agents.HostTraeIDE, agents.HostAntigravity} {
+		t.Run(host, func(t *testing.T) {
+			row, profile := hookConnectionHarness(t, host, store, eng)
+			command := "/bin/memlane hook " + hooks.CanonicalHost(host) + " PreCompact"
+			events := fmt.Sprintf(`{"PreCompact":[{"type":"command","command":%q}]}`, command)
+			config := fmt.Sprintf(`{"version":1,"hooks":%s}`, events)
+			if host == agents.HostAntigravity {
+				config = fmt.Sprintf(`{"memlane":%s}`, events)
 			}
-			assertHookConnection(t, row(), tc.host, status, tc.name != "codex wrong event" && tc.name != "codex marked four words")
+			writeHookStatusConfig(t, filepath.Join(profile, "hooks.json"), config)
+			assertHookConnection(t, row(), host, "configured_pending_new_session", true)
 		})
 	}
 }

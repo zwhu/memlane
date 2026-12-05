@@ -43,13 +43,6 @@ func TestDynamicHookBindingGatewayDiagnostics(t *testing.T) {
 	if err := os.WriteFile(stableBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	legacyDevBin := filepath.Join(storeA, "cache", "dev-bin", "Memlane.app", "Contents", "MacOS", "Memlane")
-	if err := os.MkdirAll(filepath.Dir(legacyDevBin), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(legacyDevBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
 
 	keyA := filepath.Join(storeA, "agent-keys", "codex-a.token")
 	keyB := filepath.Join(storeB, "agent-keys", "codex-b.token")
@@ -183,37 +176,7 @@ func TestDynamicHookBindingGatewayDiagnostics(t *testing.T) {
 		t.Fatalf("V2 missing binding should report needs_hook_repair/hook_binding_mismatch, got %+v capture=%+v", row, row.Capture)
 	}
 
-	// 4. V2 dynamic hook pointing to legacy cache/dev-bin with matching binding => NeedsHookRepair=true, NOT mismatch.
-	if _, err := hooks.InstallHostConfig(hooks.InstallOptions{
-		Host:       agents.HostCodex,
-		ProfileDir: profileDir,
-		HomeDir:    home,
-		BinaryPath: legacyDevBin,
-		GatewayURL: gatewayA,
-		KeyFile:    keyA,
-		Apply:      true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := hooks.UpsertHookBinding(bindingPath, storeA, gatewayA, hooks.HookBindingUpdate{
-		Host:       agents.HostCodex,
-		ProfileDir: profileDir,
-		AgentID:    "codex-a",
-		KeyFile:    keyA,
-		GatewayURL: gatewayA,
-		BinaryPath: legacyDevBin,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	row = fetchCodex(t)
-	if !row.NeedsHookRepair {
-		t.Fatalf("V2 legacy cache/dev-bin should set NeedsHookRepair=true: %+v", row)
-	}
-	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
-		t.Fatalf("V2 legacy cache/dev-bin with matching binding should not be hook_binding_mismatch: %+v", row.Capture)
-	}
-
-	// 5. V1 static hook matching current store => NeedsHookRepair=true, NOT mismatch.
+	// A static command can still be diagnosed against the active store.
 	v1Match := map[string]any{
 		"hooks": map[string]any{
 			"SessionStart": []any{
@@ -237,8 +200,8 @@ func TestDynamicHookBindingGatewayDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 	row = fetchCodex(t)
-	if !row.NeedsHookRepair {
-		t.Fatalf("V1 matching static hook should set NeedsHookRepair=true for V2 upgrade: %+v", row)
+	if row.NeedsHookRepair {
+		t.Fatalf("matching static hook should not require migration: %+v", row)
 	}
 	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
 		t.Fatalf("V1 matching static hook should NOT be hook_binding_mismatch: %+v", row.Capture)

@@ -84,9 +84,6 @@ func IsDevHookBinary(binaryPath, home string, env []string) bool {
 	if binaryPath == "" {
 		return false
 	}
-	if IsLegacyDevCacheBinary(binaryPath) {
-		return true
-	}
 	lookupEnv := func(key string) string {
 		for _, entry := range env {
 			if name, value, ok := strings.Cut(entry, "="); ok && name == key {
@@ -203,6 +200,21 @@ func cleanSystemPath(path string) string {
 	return path
 }
 
+// boundHookBinary reads the executable registered for this host and profile.
+func boundHookBinary(home, host, profile string) string {
+	path, err := ResolveBindingFilePath(home, os.Getenv)
+	if err != nil {
+		return ""
+	}
+	file, err := readHookBindingFile(path)
+	if err != nil {
+		return ""
+	}
+	cleaned, canonical := CanonicalHookProfileKey(profile)
+	entry, _ := lookupHookHostBinding(file.Hosts[host], cleaned, canonical)
+	return entry.BinaryPath
+}
+
 // ReadHookBinding safely loads hook-binding.json and optionally resolves the
 // binding entry for (host, profileDir) using CanonicalHookProfileKey.
 func ReadHookBinding(bindingPath, host, profileDir string) (HookBindingFile, HookHostBinding, bool, error) {
@@ -305,19 +317,6 @@ func sameHookProfile(key, cleaned, canonical string) bool {
 func NewHookBindingUpdate(opts InstallOptions, agentID string, hooksVersion int) HookBindingUpdate {
 	return HookBindingUpdate{Host: opts.Host, ProfileDir: opts.ProfileDir, AgentID: agentID,
 		GatewayURL: opts.GatewayURL, KeyFile: opts.KeyFile, BinaryPath: opts.BinaryPath, HooksVersion: hooksVersion}
-}
-
-// PreviewHookBindingUpsert computes the next HookBindingFile and reports whether
-// applying the updates would change the persisted binding state.
-func PreviewHookBindingUpsert(bindingPath, storeRoot, gatewayURL string, updates []HookBindingUpdate, replaceStore bool) (bool, HookBindingFile, error) {
-	preview, err := PlanHookBindingUpsert(bindingPath, storeRoot, gatewayURL, updates, replaceStore)
-	if err != nil {
-		return false, HookBindingFile{}, err
-	}
-	if err := preview.Validate(); err != nil {
-		return false, HookBindingFile{}, err
-	}
-	return preview.Changed, preview.Target, nil
 }
 
 // HookBindingPlan snapshots the reviewed change without timestamps.
@@ -478,13 +477,8 @@ func editLockedBinding(path string, create bool, edit func(HookBindingFile, []by
 
 // UpsertHookBinding atomically updates one host profile entry in hook-binding.json.
 func UpsertHookBinding(bindingPath, storeRoot, gatewayURL string, update HookBindingUpdate) (bool, error) {
-	return SyncStoreHookBindings(bindingPath, storeRoot, gatewayURL, []HookBindingUpdate{update}, false)
-}
-
-// SyncStoreHookBindings atomically merges or replaces host bindings in hook-binding.json.
-func SyncStoreHookBindings(bindingPath, storeRoot, gatewayURL string, updates []HookBindingUpdate, replaceStore bool) (bool, error) {
 	return editLockedBinding(bindingPath, true, func(existing HookBindingFile, raw []byte) (HookBindingFile, bool, error) {
-		next, changed, err := computeNextHookBinding(existing, raw != nil, storeRoot, gatewayURL, updates, replaceStore)
+		next, changed, err := computeNextHookBinding(existing, raw != nil, storeRoot, gatewayURL, []HookBindingUpdate{update}, false)
 		if err == nil {
 			err = validateHookBindingEntries(next)
 		}

@@ -228,7 +228,6 @@ type Runner struct {
 	DiskFreeFn             func(string) (uint64, error)
 
 	DetectAgentsFn      func(agents.DiscoveryOptions) []agents.DetectedHost
-	ScanConflictsFn     func(agents.DetectedHost, agents.ConflictPolicy) (agents.ConflictReport, error)
 	ProbeHookTrustFn    func(context.Context, string, string, string, []string) agents.HostHookTrustReport
 	InstallHostConfigFn func(hooks.InstallOptions) (hooks.InstallResult, error)
 
@@ -274,7 +273,6 @@ func (r *Runner) defaults() {
 	defaultProbe(&r.DefaultComponentRootFn, components)
 	defaultProbe(&r.DiskFreeFn, diskFree)
 	defaultProbe(&r.DetectAgentsFn, agents.DetectHosts)
-	defaultProbe(&r.ScanConflictsFn, agents.ScanHostConflicts)
 	defaultProbe(&r.InstallHostConfigFn, hooks.InstallHostConfig)
 	defaultProbe(&r.InspectOwnerStatusFn, bootstrap.InspectOwnerRuntimeStatus)
 	defaultProbe(&r.PrepareRuntimeForUpgradeFn, bootstrap.PrepareLocalRuntimeForUpgrade)

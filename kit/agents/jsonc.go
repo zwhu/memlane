@@ -11,10 +11,6 @@ import (
 	"strings"
 )
 
-func sortedKeys[V any](m map[string]V) []string {
-	return slices.Sorted(maps.Keys(m))
-}
-
 type jsonNode struct {
 	start, end, close int
 	members           []jsonMember
@@ -174,7 +170,7 @@ func jsonSpans(node jsonNode, before, after map[string]any) ([]spanEdit, error) 
 		}
 	}
 	additions := []string{}
-	for _, key := range sortedKeys(after) {
+	for _, key := range slices.Sorted(maps.Keys(after)) {
 		if present[key] {
 			continue
 		}

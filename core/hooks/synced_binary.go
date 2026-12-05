@@ -133,16 +133,9 @@ func DevStagedExecutablePath(stateDir string) string {
 	return filepath.Join(clean, "dev", "memlane")
 }
 
-// IsLegacyDevCacheBinary reports whether path points into the deprecated
-// <store_root>/cache/dev-bin/ directory.
-func IsLegacyDevCacheBinary(path string) bool {
-	slashed := filepath.ToSlash(filepath.Clean(path))
-	return strings.Contains(slashed, "/cache/dev-bin/")
-}
-
 func isEphemeralHookExecutable(path string) bool {
 	clean := filepath.Clean(strings.TrimSpace(path))
-	if !filepath.IsAbs(clean) || IsLegacyDevCacheBinary(clean) {
+	if !filepath.IsAbs(clean) {
 		return true
 	}
 	slashed := filepath.ToSlash(clean)
@@ -166,7 +159,7 @@ func pathAtOrBelow(path, dir string) bool {
 
 // ResolveStableHookBinary resolves the stable executable path to embed in host
 // hook and MCP configurations. Installed app binaries are used directly;
-// ephemeral development builds (go-build, $TMPDIR, or legacy cache/dev-bin)
+// ephemeral development builds (go-build or $TMPDIR)
 // resolve to <UserStateDir>/dev/... so rebuilding or switching stores never
 // changes the configured hook command.
 func ResolveStableHookBinary(currentExe, home string, env func(string) string) (path string, isDev bool, err error) {
@@ -189,17 +182,4 @@ func ResolveStableHookBinary(currentExe, home string, env func(string) string) (
 		return DevStagedExecutablePath(stateDir), true, nil
 	}
 	return clean, false, nil
-}
-
-// ResolveHookBinary uses the synced path when available, or the caller's default.
-// Deprecated <store_root>/cache/dev-bin/ records are ignored when fallback is a
-// non-ephemeral executable so installed apps are never hijacked back to cache.
-func ResolveHookBinary(storeRoot, host, configDir, fallback string) string {
-	fb := strings.TrimSpace(fallback)
-	if path := ReadSyncedHookBinary(storeRoot, host, configDir); path != "" {
-		if !IsLegacyDevCacheBinary(path) || fb == "" || isEphemeralHookExecutable(fb) {
-			return path
-		}
-	}
-	return fb
 }

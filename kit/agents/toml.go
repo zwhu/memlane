@@ -285,11 +285,11 @@ func putTOML(root map[string]any, path []string, value any) bool {
 	return true
 }
 
-func parseTOML(data []byte) (map[string]any, []tomlEntry, error) {
-	if !utf8.Valid(data) {
+func parseTOML(data string) (map[string]any, []tomlEntry, error) {
+	if !utf8.ValidString(data) {
 		return nil, nil, errTOML
 	}
-	p := tomlParser{s: string(data)}
+	p := tomlParser{s: data}
 	doc := map[string]any{}
 	current := doc
 	var path []string
@@ -367,6 +367,6 @@ func parseTOML(data []byte) (map[string]any, []tomlEntry, error) {
 }
 
 func ParseTOML(data []byte) (map[string]any, error) {
-	doc, _, err := parseTOML(data)
+	doc, _, err := parseTOML(string(data))
 	return doc, err
 }

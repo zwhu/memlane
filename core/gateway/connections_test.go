@@ -189,23 +189,22 @@ func readConnectionFile(t *testing.T, path string) string {
 
 func repairTraeConnection(t *testing.T, s *Server, path, hookFile string) {
 	t.Helper()
-	legacy := decodeTestJSON[map[string]any](t, []byte(readConnectionFile(t, hookFile)))
-	groups := legacy["hooks"].(map[string]any)
-	groups["Stop"] = append(groups["Stop"].([]any), map[string]any{"hooks": []map[string]string{{"type": "command", "command": "echo third-party"}}})
-	data, err := json.Marshal(groups)
+	doc := decodeTestJSON[map[string]any](t, []byte(readConnectionFile(t, hookFile)))
+	groups := doc["hooks"].(map[string]any)
+	groups["Stop"] = []any{map[string]any{"hooks": []map[string]string{{"type": "command", "command": "echo third-party"}}}}
+	data, err := json.Marshal(doc)
 	must(t, err)
 	must(t, os.WriteFile(hookFile, data, 0o600))
 	requireConnectionStatus(t, s, agents.HostTraeIDE, "configured_pending_new_session")
 	path += "/repair-trae-hooks"
 	preview := decodeResponse[struct {
-		Repairable                bool   `json:"repairable"`
-		NeedsRepair               bool   `json:"needs_hook_repair"`
-		ReviewedSHA               string `json:"reviewed_sha"`
-		BaselineSHA               string `json:"baseline_sha256"`
-		PreservedThirdPartyGroups int    `json:"preserved_third_party_groups"`
+		Repairable  bool   `json:"repairable"`
+		NeedsRepair bool   `json:"needs_hook_repair"`
+		ReviewedSHA string `json:"reviewed_sha"`
+		BaselineSHA string `json:"baseline_sha256"`
 	}](t, manage(t, s, http.MethodPost, path, `{"dry_run":true}`, 200))
 	if !preview.Repairable || !preview.NeedsRepair || preview.ReviewedSHA == "" || preview.BaselineSHA == "" ||
-		preview.PreservedThirdPartyGroups == 0 || readConnectionFile(t, hookFile) != string(data) {
+		readConnectionFile(t, hookFile) != string(data) {
 		t.Fatalf("TRAE repair preview: %+v", preview)
 	}
 	body := func(rev int, operation, sha string) string {
@@ -223,11 +222,11 @@ func repairTraeConnection(t *testing.T, s *Server, path, hookFile string) {
 		t.Fatalf("TRAE repair result: %+v", repaired)
 	}
 	got := readConnectionFile(t, hookFile)
-	migrated := decodeTestJSON[map[string]json.RawMessage](t, []byte(got))
-	if migrated["hooks"] == nil || migrated["Stop"] != nil {
-		t.Fatalf("TRAE events still flat: %s", got)
+	repairedDoc := decodeTestJSON[map[string]json.RawMessage](t, []byte(got))
+	if repairedDoc["hooks"] == nil || repairedDoc["Stop"] != nil {
+		t.Fatalf("TRAE hooks lost their current layout: %s", got)
 	}
-	if !strings.Contains(got, `"version": 1`) || !strings.Contains(got, "echo third-party") ||
+	if string(repairedDoc["version"]) != "1" || !strings.Contains(got, "echo third-party") || !strings.Contains(got, "hook trae-ide Stop") ||
 		readConnectionFile(t, filepath.Join(repaired.BackupPath, "0-hooks.json")) != string(data) {
 		t.Fatalf("TRAE repair lost config or backup: %s", got)
 	}
@@ -246,7 +245,8 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 	for _, dir := range []string{codex, trae} {
 		must(t, os.Mkdir(dir, 0o700))
 	}
-	must(t, os.WriteFile(filepath.Join(codex, "config.toml"), []byte("[plugins.memlane-cognee]\nenabled = true\n"), 0o600))
+	const otherPlugin = "[plugins.memlane-cognee]\nenabled = true\n"
+	must(t, os.WriteFile(filepath.Join(codex, "config.toml"), []byte(otherPlugin), 0o600))
 	must(t, store.UpsertRegistryDefaults(t.Context(), domain.RegistryDefaults{Access: domain.AccessNone, Revision: 3}))
 	cfg := Config{Store: store, Engine: newFakeEngine(), ManagementToken: testManagement, GatewayURL: "http://127.0.0.1:18790",
 		HookBinaryPath: "/usr/bin/true", DiscoveryOptions: agents.DiscoveryOptions{
@@ -312,8 +312,8 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 
 	codexPreview, err := previewConnection(agents.HostCodex)
 	must(t, err)
-	if len(codexPreview.DisabledPlugins) != 1 || codexPreview.DisabledPlugins[0] != "memlane-cognee" {
-		t.Fatalf("Codex migration missing from preview: %+v", codexPreview)
+	if len(codexPreview.DisabledPlugins) != 0 || readConnectionFile(t, filepath.Join(codex, "config.toml")) != otherPlugin {
+		t.Fatalf("Codex preview reported unrelated plugin changes: %+v", codexPreview)
 	}
 	traePreview, err := previewConnection(agents.HostTraeIDE)
 	must(t, err)

@@ -4,9 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -20,9 +17,10 @@ type RetainedHook struct {
 }
 
 type hookEdit struct {
-	host     string
-	opts     InstallOptions
-	retained func(event string)
+	host        string
+	opts        InstallOptions
+	boundBinary string
+	retained    func(event string)
 }
 
 var (
@@ -39,95 +37,38 @@ func (e hookEdit) grouped(doc object, remove bool) error {
 		} else if version != float64(1) && version != json.Number("1") {
 			return errors.New("unsupported Trae IDE hooks version")
 		}
-		if _, ok := doc["hooks"]; !ok {
-			groups := object{}
-			for _, event := range hookEvents {
-				if rows, ok := doc[event].([]any); ok {
-					groups[event] = rows
-					delete(doc, event)
-				}
-			}
-			doc["hooks"] = groups
-		}
 	}
-	groups := doc
-	if _, nested := doc["hooks"]; nested || len(doc) == 0 && !remove {
-		var err error
-		groups, err = configGroup(doc, "hooks", !remove)
-		if err != nil {
-			return err
-		}
+	groups, err := configGroup(doc, "hooks", !remove)
+	if err != nil {
+		return err
 	}
 	var installEvents []string
 	if !remove {
 		installEvents = hostSpecs[e.host].events
 	}
-	_, err := e.events(groups, "", installEvents)
+	_, err = e.events(groups, installEvents)
 	return err
 }
 
 func (e hookEdit) antigravity(doc object, remove bool) error {
-	if wrapper, ok := doc["hooks"].(object); ok {
-		changed, err := e.events(wrapper, "", nil)
-		if err != nil {
-			return err
-		}
-		if changed && len(wrapper) == 0 {
-			delete(doc, "hooks")
-		}
-	}
-
-	// Older configs put event arrays alongside the named groups.
-	flat := object{}
-	for _, event := range hookEvents {
-		if rows, ok := doc[event].([]any); ok {
-			flat[event] = rows
-		}
-	}
-	if _, err := e.events(flat, "", nil); err != nil {
+	group, err := configGroup(doc, "memlane", !remove)
+	if err != nil || group == nil {
 		return err
 	}
-	for _, event := range hookEvents {
-		if _, ok := doc[event].([]any); ok {
-			delete(doc, event)
-		}
+	var installEvents []string
+	if !remove {
+		installEvents = hostSpecs[e.host].events
 	}
-	maps.Copy(doc, flat)
-
-	for _, name := range slices.Sorted(maps.Keys(doc)) {
-		group, ok := doc[name].(object)
-		if name == "hooks" || !ok {
-			continue
-		}
-		var events []string
-		if name == "memlane" && !remove {
-			events = hostSpecs[e.host].events
-		}
-		changed, err := e.events(group, name, events)
-		if err != nil {
-			return err
-		}
-		if changed && len(group) == 0 {
-			delete(doc, name)
-		}
+	changed, err := e.events(group, installEvents)
+	if changed && len(group) == 0 {
+		delete(doc, "memlane")
 	}
-	if remove {
-		return nil
-	}
-	if existing, exists := doc["memlane"]; exists {
-		if _, ok := existing.(object); !ok {
-			return errors.New("hook named memlane already exists")
-		}
-		return nil
-	}
-	doc["memlane"] = object{}
-	_, err := e.events(doc["memlane"].(object), "memlane", hostSpecs[e.host].events)
 	return err
 }
 
 // events edits individual commands, retaining the order and attributes of each
 // surviving row. Installation replaces the first matching command in place.
-func (e hookEdit) events(groups object, name string, installEvents []string) (bool, error) {
+func (e hookEdit) events(groups object, installEvents []string) (bool, error) {
 	changed := false
 	for _, event := range hookEvents {
 		raw, exists := groups[event]
@@ -139,10 +80,11 @@ func (e hookEdit) events(groups object, name string, installEvents []string) (bo
 		if slices.Contains(installEvents, event) {
 			command = e.command(event)
 		}
+		ctx := agents.HookCommandContext{HostKind: e.host, Event: event, BinaryPath: e.opts.BinaryPath}
 		removeCommand := func(item any) bool {
 			row, _ := item.(object)
-			if !e.managed(row, event, name) {
-				if e.suspect(row) {
+			if !e.ownsCommand(row, ctx) {
+				if row["_memlane_managed"] == marker || agents.InspectManagedHookBinding(row, ctx).Managed {
 					e.retained(event)
 				}
 				return false
@@ -191,6 +133,17 @@ func (e hookEdit) events(groups object, name string, installEvents []string) (bo
 	return changed, nil
 }
 
+func (e hookEdit) ownsCommand(row object, ctx agents.HookCommandContext) bool {
+	if agents.IsCurrentHookEntry(row, ctx) {
+		return true
+	}
+	if e.boundBinary == "" || e.boundBinary == ctx.BinaryPath {
+		return false
+	}
+	ctx.BinaryPath = e.boundBinary
+	return agents.IsCurrentHookEntry(row, ctx)
+}
+
 var hookStatusMessages = map[string]string{
 	SessionStart:       "Memlane · 会话恢复",
 	UserPromptSubmit:   "Memlane · 记忆召回",
@@ -227,49 +180,3 @@ func (e hookEdit) newRow(event string, command object) object {
 }
 
 func shellWord(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
-
-var legacyIDEScript = regexp.MustCompile(`/managed-marketplaces/trae_ide-[a-f0-9]{24}/[a-f0-9]{20}/plugins/cognee/scripts/trae_ide_hook\.py$`)
-var pythonExecutable = regexp.MustCompile(`^python(?:3(?:\.[0-9]+)?)?$`)
-
-func (e hookEdit) managed(row object, event, name string) bool {
-	ctx := agents.HookCommandContext{
-		HostKind: e.host, Event: event, GroupName: name, BinaryPath: e.opts.BinaryPath,
-	}
-	if agents.ClassifyHookEntry(row, ctx) != agents.HookCommandOther {
-		return true
-	}
-	policy := e.opts.ConflictPolicy
-	if policy == nil || policy.HookBinaryPath == "" || policy.HookBinaryPath == ctx.BinaryPath {
-		return false
-	}
-	ctx.BinaryPath = policy.HookBinaryPath
-	return agents.ClassifyHookEntry(row, ctx) != agents.HookCommandOther
-}
-
-func (e hookEdit) suspect(row object) bool {
-	if row["_memlane_managed"] == marker {
-		return true
-	}
-	tokens := shellTokens(stringField(row, "command"))
-	if len(tokens) == 0 {
-		return false
-	}
-	program := tokens[0].text
-	name := filepath.Base(program)
-	if strings.EqualFold(name, "memlane") {
-		return len(tokens) > 1 && tokens[1].text == "hook"
-	}
-	if strings.EqualFold(name, "memlane-hook") {
-		return true
-	}
-	if pythonExecutable.MatchString(name) && len(tokens) > 1 {
-		script := tokens[1].text
-		if script == "-B" && len(tokens) > 2 {
-			script = tokens[2].text
-		}
-		if legacyIDEScript.MatchString(script) {
-			return true
-		}
-	}
-	return slices.ContainsFunc(legacyNames, func(name string) bool { return strings.Contains(program, "/"+name+"/") })
-}

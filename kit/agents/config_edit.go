@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -337,6 +338,11 @@ func DeleteKey(table []string, key string) TOMLChange {
 func DeleteTable(table []string) TOMLChange { return TOMLChange{TablePath: table, Delete: true} }
 
 func quoteTOML(key string) string {
+	if key != "" && !strings.ContainsFunc(key, func(r rune) bool {
+		return r > 127 || !isBareKey(byte(r))
+	}) {
+		return key
+	}
 	raw, _ := json.Marshal(key)
 	return string(raw)
 }
@@ -353,7 +359,7 @@ func tomlValue(value any) (string, error) {
 	switch v := value.(type) {
 	case map[string]any:
 		parts := []string{}
-		for _, key := range sortedKeys(v) {
+		for _, key := range slices.Sorted(maps.Keys(v)) {
 			encoded, err := tomlValue(v[key])
 			if err != nil {
 				return "", err
@@ -415,7 +421,7 @@ func deleteTOMLEntry(data string, entry tomlEntry) spanEdit {
 }
 
 func applyTOMLChange(data string, change TOMLChange) (string, error) {
-	_, entries, err := parseTOML([]byte(data))
+	_, entries, err := parseTOML(data)
 	if err != nil {
 		return "", err
 	}
@@ -466,15 +472,10 @@ func applyTOMLChange(data string, change TOMLChange) (string, error) {
 	return applySpans(data, []spanEdit{{insert, insert, header + quoteTOML(change.Key) + " = " + encoded + "\n"}}), nil
 }
 
-func PreviewTOMLEdit(path string, edits []TOMLChange, summary string) (EditPreview, error) {
-	before, err := SafeReadFile(path, configLimit)
-	if errors.Is(err, os.ErrNotExist) {
-		return EditPreview{}, fmt.Errorf("config required: %w", err)
-	}
-	if err != nil {
-		return EditPreview{}, err
-	}
+// PreviewTOMLEdit edits the same snapshot the caller used to select changes.
+func PreviewTOMLEdit(path string, before []byte, edits []TOMLChange, summary string) (EditPreview, error) {
 	after := string(before)
+	var err error
 	for _, edit := range edits {
 		after, err = applyTOMLChange(after, edit)
 		if err != nil {

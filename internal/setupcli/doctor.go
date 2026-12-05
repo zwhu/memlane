@@ -126,37 +126,8 @@ func (s *session) inspectHostHooks(hosts []agents.DetectedHost) {
 		if !found || hooks.CanonicalHost(host.Kind) == "" {
 			continue
 		}
-		report, err := s.ScanConflictsFn(host, s.hookConflictPolicyFor(host))
-		if s.reject(err != nil, ExitNeedsReview, "connection_config_unreadable") {
-			continue
-		}
-		if report.Blocked {
-			s.showHookConflict()
-			continue
-		}
-		if len(report.ManagedLegacy) > 0 {
-			opts, ok := s.hostHookOptions(host)
-			repair := !ok
-			if ok {
-				result, err := s.InstallHostConfigFn(opts)
-				if !s.hookResultOK(result, err) {
-					continue
-				}
-				repair = len(result.Previews) != 0
-			}
-			if repair {
-				summaries[i].NeedsHookRepair = true
-				s.Block(ExitActionRequired, "hook_repair_required")
-				if host.Kind == agents.HostTraeIDE {
-					s.action(readOnly, "repair", "trae-hooks", "--dry-run")
-				} else {
-					s.action(readOnly, "connect", "--agent", host.Kind, "--dry-run")
-				}
-				continue
-			}
-		}
 		files, _ := agents.HookTrustConfigFiles(host.Kind, host.ProfileDir)
-		if supportsHookTrust(host.Kind) && agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, files, s.hookBinaryPath(host)) {
+		if supportsHookTrust(host.Kind) && agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, files, s.syncedOrCurrentHookBinary(host)) {
 			probes.Go(func() {
 				ctx, cancel := context.WithTimeout(s.ctx, doctorHookTrustProbeTimeout)
 				defer cancel()

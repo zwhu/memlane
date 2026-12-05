@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,12 +78,6 @@ func (def *hostDefinition) hookTrustPaths(profileDir string) (hookPaths, tomlPat
 	return hookPaths, tomlPaths
 }
 
-// IsManagedHookCommand reports whether a hook command string belongs to a
-// Memlane-managed hook entry.
-func IsManagedHookCommand(command string) bool {
-	return ClassifyHookCommand(command, false, HookCommandContext{}) != HookCommandOther
-}
-
 // HasManagedHostHooks reports whether any hook configuration file for the
 // given host contains at least one Memlane-managed hook entry.
 func HasManagedHostHooks(hostKind, profileDir string, hookPaths []string) bool {
@@ -141,8 +136,7 @@ type managedHookIdentity struct {
 
 type managedHookFileEntry struct {
 	managedHookIdentity
-	command           string
-	hasExplicitMarker bool
+	command string
 }
 
 func (id managedHookIdentity) stateKey() string {
@@ -189,7 +183,7 @@ func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath str
 		if wrapped := object(doc["hooks"]); wrapped != nil {
 			groups = wrapped
 		}
-		for _, event := range sortedKeys(groups) {
+		for _, event := range slices.Sorted(maps.Keys(groups)) {
 			rows, ok := groups[event].([]any)
 			if !ok {
 				continue
@@ -199,26 +193,27 @@ func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath str
 				continue
 			}
 			ctx := HookCommandContext{HostKind: hostKind, Event: eventName, BinaryPath: binaryPath}
-			visitHookRows(rows, func(groupIdx int, row any, children []any, nested bool) {
+			for groupIdx, row := range rows {
 				add := func(obj map[string]any, handlerIdx int) {
-					if ClassifyHookEntry(obj, ctx) == HookCommandOther {
+					command, _ := obj["command"].(string)
+					if obj["type"] != "command" || !isTrustHookCommand(command, ctx) {
 						return
 					}
 					entry := managedHookFileEntry{
 						managedHookIdentity: managedHookIdentity{cleaned, eventName, groupIdx, handlerIdx},
-						command:             strings.TrimSpace(obj["command"].(string)),
-						hasExplicitMarker:   obj["_memlane_managed"] == "memlane-hook",
+						command:             strings.TrimSpace(command),
 					}
 					index.entries = append(index.entries, entry)
 					index.handlers[managedHookIdentity{canon, eventName, groupIdx, handlerIdx}] = entry
 				}
-				if !nested {
+				if children, nested := object(row)["hooks"].([]any); nested {
+					for handlerIdx, child := range children {
+						add(object(child), handlerIdx)
+					}
+				} else {
 					add(object(row), 0)
 				}
-				for handlerIdx, child := range children {
-					add(object(child), handlerIdx)
-				}
-			})
+			}
 		}
 	}
 	return index
@@ -495,9 +490,9 @@ func matchesManagedRPCHook(hostKind, event, command, sourcePath, binaryPath stri
 	ctx := HookCommandContext{HostKind: hostKind, Event: event, BinaryPath: binaryPath}
 	entry, exists := index.handlers[id]
 	if hasID && (!exists || entry.command != strings.TrimSpace(command)) {
-		return false, allowed && (exists || ClassifyHookCommand(command, true, ctx) != HookCommandOther)
+		return false, allowed && (exists || isTrustHookCommand(command, ctx))
 	}
-	return ClassifyHookCommand(command, hasID && entry.hasExplicitMarker, ctx) != HookCommandOther, false
+	return isTrustHookCommand(command, ctx), false
 }
 
 func recordHookTrustEntry(report *HostHookTrustReport, entry HostHookTrustEntry) {

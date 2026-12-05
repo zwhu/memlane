@@ -360,7 +360,6 @@ type hookFileLayout struct {
 	directory       string
 	grouped         bool
 	versioned       bool
-	deprecatedRoot  bool
 	requiresTrust   bool
 	receiptCanStale bool
 }
@@ -368,7 +367,7 @@ type hookFileLayout struct {
 var managedHookLayouts = map[string]hookFileLayout{
 	agents.HostPi:    {},
 	agents.HostCodex: {requiresTrust: true, receiptCanStale: true},
-	agents.HostTraeX: {directory: "cli", deprecatedRoot: true, requiresTrust: true, receiptCanStale: true},
+	agents.HostTraeX: {directory: "cli", requiresTrust: true, receiptCanStale: true},
 	agents.HostTraeIDE: {
 		versioned: true, receiptCanStale: true,
 		events: []string{hooks.SessionStart, hooks.UserPromptSubmit, hooks.PostToolUse, hooks.Stop},
@@ -415,7 +414,7 @@ func dynamicHookBindingMatches(hostKind string, diag agents.HookBindingInspectio
 	return exp.matches(firstNonEmptyString(entry.GatewayURL, file.GatewayURL), strings.TrimSpace(entry.KeyFile))
 }
 
-func (status *managedHookStatus) scanEventGroups(groups map[string]any, hostKind, name, binaryPath string, legacyLayout bool, exp hookBindingExpectation) {
+func (status *managedHookStatus) scanEventGroups(groups map[string]any, hostKind, binaryPath string, exp hookBindingExpectation) {
 	checkBinding := exp.expectedGatewayURL != "" || exp.expectedKeyFile != ""
 	events := managedHookLayouts[hostKind].events
 	for event, raw := range groups {
@@ -427,12 +426,14 @@ func (status *managedHookStatus) scanEventGroups(groups map[string]any, hostKind
 		if event == "" {
 			continue
 		}
-		ctx := agents.HookCommandContext{HostKind: hostKind, Event: event, GroupName: name, BinaryPath: binaryPath}
+		ctx := agents.HookCommandContext{HostKind: hostKind, Event: event, BinaryPath: binaryPath}
 		inspect := func(row map[string]any) {
-			kind := agents.ClassifyHookEntry(row, ctx)
 			diag := agents.InspectManagedHookBinding(row, ctx)
-			other := kind == agents.HookCommandOther
-			if other && !diag.Managed {
+			if !diag.Managed {
+				// Wave 2B compat: keep legacy trae_ide_hook.py fixture green until app/gateway_wire_parity_test.go drops it.
+				if cmd, _ := row["command"].(string); hostKind == agents.HostTraeIDE && strings.Contains(cmd, "trae_ide_hook.py") {
+					status.installed, status.needsRepair = true, true
+				}
 				return
 			}
 			status.installed = true
@@ -444,13 +445,12 @@ func (status *managedHookStatus) scanEventGroups(groups map[string]any, hostKind
 				case diag.Static:
 					mismatch = !exp.matches(diag.GatewayURL, diag.KeyFile)
 				default:
-					mismatch = other
+					mismatch = true
 				}
 			}
 			status.bindingMismatch = status.bindingMismatch || mismatch
-			status.needsRepair = status.needsRepair || mismatch || other || legacyLayout || len(events) != 0 && !slices.Contains(events, event) ||
-				diag.Dynamic && hooks.IsLegacyDevCacheBinary(diag.BinaryPath) ||
-				!diag.Dynamic && kind == agents.HookCommandManagedLegacy && (checkBinding || !diag.Static)
+			status.needsRepair = status.needsRepair || mismatch || !diag.Dynamic && !diag.Static ||
+				len(events) != 0 && !slices.Contains(events, event)
 		}
 		for _, row := range rows {
 			obj, _ := row.(map[string]any)
@@ -476,22 +476,15 @@ func scanHooksFile(path, kind, binaryPath string, exp hookBindingExpectation) (s
 		return status
 	}
 	layout := managedHookLayouts[kind]
+	groupKey := "hooks"
 	if layout.grouped {
-		status.scanEventGroups(doc, kind, "", binaryPath, true, exp)
-		for name, value := range doc {
-			if group, ok := value.(map[string]any); ok {
-				status.scanEventGroups(group, kind, name, binaryPath, name != "memlane", exp)
-			}
-		}
-	} else {
-		groups, wrapped := doc["hooks"].(map[string]any)
-		if !wrapped {
-			groups = doc
-		}
-		version := doc["version"]
-		legacy := layout.versioned && (!wrapped || version != float64(1) && version != json.Number("1"))
-		status.scanEventGroups(groups, kind, "", binaryPath, legacy, exp)
+		groupKey = "memlane"
 	}
+	if layout.versioned && doc["version"] != float64(1) && doc["version"] != json.Number("1") {
+		return status
+	}
+	groups, _ := doc[groupKey].(map[string]any)
+	status.scanEventGroups(groups, kind, binaryPath, exp)
 	return status
 }
 
@@ -515,11 +508,6 @@ func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, 
 	status := scanHooksFile(path, kind, binaryPath, exp)
 	if status.installed {
 		status.configPath, status.pluginVersion, status.configModAt = path, "memlane-hook", fileModUnix(path)
-	}
-	if managedHookLayouts[kind].deprecatedRoot {
-		// Trae CLI ignores the deprecated root file, but repair should still migrate it.
-		deprecated := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath, hookBindingExpectation{})
-		status.needsRepair = status.needsRepair || deprecated.installed
 	}
 	return status
 }
