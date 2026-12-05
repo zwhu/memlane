@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 func TestInspectOwnerReadOnlyCreatesNoFiles(t *testing.T) {
@@ -40,7 +42,7 @@ func TestInspectOwnerReadOnlyCreatesNoFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = lock.Release() })
-	path := filepath.Join(store, ownerLockFilename)
+	path := filepath.Join(store, ownerLocks.OwnerLockFilename)
 	// A mode other than 0600 detects any attempted permission normalization.
 	if err := os.Chmod(path, 0o640); err != nil {
 		t.Fatal(err)
@@ -169,7 +171,7 @@ func TestStopVerifiedOwnerBound(t *testing.T) {
 			if err := StopVerifiedOwnerBound(ctx, attempt, tc.pid, tc.started); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
-			if matched, err := ProcessStartMatches(ctx, pid, started); err != nil || !matched {
+			if matched, err := daemon.ProcessStartMatches(ctx, pid, started); err != nil || !matched {
 				t.Fatalf("owner changed after rejected stop: %v, %v", matched, err)
 			}
 		})
@@ -184,14 +186,14 @@ func TestStopVerifiedOwnerBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer act.Close()
-	if err := flock(act, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := daemon.Flock(act, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
 	opts.AllowStarting = true
 	if err := StopVerifiedOwnerBound(ctx, opts, pid, started); !errors.Is(err, ErrOwnerBusy) {
 		t.Fatalf("locked activation: %v", err)
 	}
-	if err := flock(act, syscall.LOCK_UN); err != nil {
+	if err := daemon.Flock(act, syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
 	released := make(chan error, 1)
@@ -278,80 +280,12 @@ func TestStopVerifiedOwnerBoundRefusesEscalationAfterReceiptReplacement(t *testi
 	if err := StopVerifiedOwnerBound(ctx, opts, pid, started); !errors.Is(err, ErrOwnerFingerprintMismatch) {
 		t.Fatalf("receipt replacement during shutdown: %v", err)
 	}
-	if matched, err := ProcessStartMatches(ctx, pid, started); err != nil || !matched {
+	if matched, err := daemon.ProcessStartMatches(ctx, pid, started); err != nil || !matched {
 		t.Fatalf("owner changed after refused escalation: %v, %v", matched, err)
 	}
 	current, _, err := ReadOwnerRecord(store)
 	if err != nil || current.PID != 2 {
 		t.Fatalf("replacement receipt changed: %+v, %v", current, err)
-	}
-}
-
-func TestTrackAndStopDescendantsProtectsAgainstPIDReuse(t *testing.T) {
-	known := map[int]string{
-		7001: "Sat Nov 21 10:00:00 2026", // still owned under parent 500
-		7002: "Sat Nov 21 10:00:00 2026", // reparented to PID 1 (detached setsid grandchild)
-		7003: "Sat Nov 21 09:00:00 2026", // exited and PID reused with newer lstart!
-	}
-	table := map[int]ProcessInfo{
-		500:  {PID: 500, PPID: 1, PGID: 500, Started: "Sat Nov 21 09:59:00 2026"},
-		7001: {PID: 7001, PPID: 500, PGID: 7001, Started: "Sat Nov 21 10:00:00 2026"},
-		7002: {PID: 7002, PPID: 1, PGID: 7002, Started: "Sat Nov 21 10:00:00 2026"},
-		7003: {PID: 7003, PPID: 1, PGID: 7003, Started: "Sat Nov 21 11:30:00 2026"}, // reused!
-		7004: {PID: 7004, PPID: 7001, PGID: 7004, Started: "Sat Nov 21 10:05:00 2026"},
-	}
-
-	changed := trackDescendantsFromTable([]int{500}, known, table)
-	if !changed {
-		t.Fatal("expected known map to change after adding 7004 and pruning reused 7003")
-	}
-	if _, reusedKept := known[7003]; reusedKept {
-		t.Fatal("expected reused PID 7003 with mismatched lstart to be pruned")
-	}
-	if known[7002] != "Sat Nov 21 10:00:00 2026" {
-		t.Fatalf("expected detached reparented descendant 7002 preserved, got %q", known[7002])
-	}
-	if known[7004] != "Sat Nov 21 10:05:00 2026" {
-		t.Fatalf("expected nested descendant 7004 captured, got %q", known[7004])
-	}
-
-	// Verify stopTrackedDescendantsWith never signals a reused PID even if caller passes it.
-	signaled := make(map[int][]syscall.Signal)
-	targetKnown := map[int]string{
-		7001: "Sat Nov 21 10:00:00 2026",
-		7003: "Sat Nov 21 09:00:00 2026", // stale lstart; table holds newer 11:30:00
-	}
-	live7001 := true
-	err := stopTrackedDescendantsWith(
-		context.Background(),
-		targetKnown,
-		150*time.Millisecond,
-		150*time.Millisecond,
-		func(context.Context) (map[int]ProcessInfo, error) {
-			out := map[int]ProcessInfo{
-				7003: {PID: 7003, PPID: 1, PGID: 7003, Started: "Sat Nov 21 11:30:00 2026"},
-			}
-			if live7001 {
-				out[7001] = ProcessInfo{PID: 7001, PPID: 500, PGID: 7001, Started: "Sat Nov 21 10:00:00 2026"}
-			}
-			return out, nil
-		},
-		func(pid int, sig syscall.Signal) error {
-			signaled[pid] = append(signaled[pid], sig)
-			if pid == 7001 && sig == syscall.SIGKILL {
-				live7001 = false
-			}
-			return nil
-		},
-	)
-	if err != nil {
-		t.Fatalf("stopTrackedDescendantsWith failed: %v", err)
-	}
-	if len(signaled[7003]) != 0 {
-		t.Fatalf("PID reuse guard failed: signaled mismatched PID 7003 with %v", signaled[7003])
-	}
-	if len(signaled[7001]) != 2 || signaled[7001][0] != syscall.SIGTERM || signaled[7001][1] != syscall.SIGKILL {
-		t.Fatalf("expected SIGTERM then SIGKILL on 7001, got %v", signaled[7001])
 	}
 }
 
@@ -374,33 +308,6 @@ func TestLoopbackClientDisablesProxy(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	headers := map[string]string{"X-Api-Key": "test-key", "Authorization": "Bearer test-token"}
-	client := NewLoopbackClient(time.Second)
-	// net/http bypasses proxies for literal loopback hosts by default, so
-	// also verify that this client has explicitly disabled proxy selection.
-	tr, ok := client.Transport.(*http.Transport)
-	if !ok || tr.Proxy != nil {
-		t.Fatalf("client transport does not explicitly disable proxying: %T", client.Transport)
-	}
-	for _, tc := range []struct {
-		path   string
-		status int
-	}{{"/ok", http.StatusOK}, {"/redirect", http.StatusFound}} {
-		req, err := http.NewRequest(http.MethodGet, target.URL+tc.path, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for key, value := range headers {
-			req.Header.Set(key, value)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != tc.status {
-			t.Fatalf("GET %s returned HTTP %d, want %d", tc.path, resp.StatusCode, tc.status)
-		}
-	}
 	result, err := LoopbackGetJSON(context.Background(), target.URL, "/ok", headers, time.Second)
 	if err != nil || result["ok"] != true {
 		t.Fatalf("LoopbackGetJSON: %v, %v", result, err)
@@ -435,8 +342,6 @@ func TestLegacyOwnerReceiptRoundTrip(t *testing.T) {
 		ResourcesHash: "hash", RuntimeConfig: "/example/runtime.json", GenerationMode: "mode",
 		GenerationReference: &GenerationReference{ID: "profile", Revision: 3},
 		Children:            []int{1235}, ServiceChildren: map[string]int{"worker": 1235},
-		ChildStartTimes:     map[string]string{"1235": "child start"},
-		ObservedDescendants: map[string]string{"1236": "descendant start"},
 	}
 
 	lock, err := AcquireOwner(store)
@@ -463,7 +368,7 @@ func TestLegacyOwnerReceiptRoundTrip(t *testing.T) {
 		"pid", "started", "phase", "config", "official_data", "service_url",
 		"completion_url", "project_control_url", "resources_dir", "resources_hash",
 		"runtime_config", "generation_mode", "generation_reference", "children",
-		"service_children", "child_start_times", "observed_descendants",
+		"service_children",
 	}
 	if len(data) != len(wantKeys) {
 		t.Fatalf("unexpected receipt schema: %s", raw)

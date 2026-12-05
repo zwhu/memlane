@@ -59,12 +59,16 @@ func TestDaemonOwnerConfigDualFilenameAndUnifiedCodec(t *testing.T) {
 	if fcfg.PhaseOnReady != "first_install_setup" {
 		t.Fatalf("unexpected first-install phase: %q", fcfg.PhaseOnReady)
 	}
-	sup := daemon.New(fcfg)
-	require(t, sup.StartOwner(context.Background()))
-	defer func() { _ = sup.Stop(context.Background()) }()
+	owner, err := daemon.AcquireOwnerSession(context.Background(), fcfg)
+	require(t, err)
+	t.Cleanup(func() { require(t, owner.Stop()) })
+	require(t, owner.MarkReady())
 
 	read, _, err := owners.ReadOwnerRecord(firstStore)
 	require(t, err)
+	if read.Phase != fcfg.PhaseOnReady {
+		t.Fatalf("unexpected first-install receipt phase: %q", read.Phase)
+	}
 	if read.ServiceURL != "" || read.CompletionURL != firstCfg.GatewayURL || read.ProjectControlURL != firstCfg.GatewayURL {
 		t.Fatalf("unexpected first-install owner endpoints: service=%q completion=%q project control=%q", read.ServiceURL, read.CompletionURL, read.ProjectControlURL)
 	}

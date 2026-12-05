@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -53,100 +52,11 @@ func assertOwner(t *testing.T, store string, locked, receipt bool, phase string)
 	}
 }
 
-func TestSupervisorAsyncServiceLifecycle(t *testing.T) {
-	for _, state := range []ServiceState{StateReady, StateExited} {
-		t.Run(string(state), func(t *testing.T) {
-			store := t.TempDir()
-			sup := testSupervisor(t, store, Config{MonitorInterval: 50 * time.Millisecond, ReadyPollInterval: 20 * time.Millisecond})
-			must(t, sup.StartOwner(t.Context()))
-			assertOwner(t, store, true, true, "starting")
-
-			spec := sleepingService(store, "engine")
-			spec.ReadyCheck = func(context.Context) (bool, error) { return state == StateReady, nil }
-			if state == StateExited {
-				spec.Command, spec.Args = "/bin/sh", []string{"-c", "echo engine boom >&2; exit 2"}
-			}
-			events := make(chan ServiceStatus, 4)
-			must(t, sup.StartServicesAsync(t.Context(), []ServiceSpec{spec}, func(st ServiceStatus) {
-				if st.State == state {
-					select {
-					case events <- st:
-					default:
-					}
-				}
-			}))
-			if got := receive(t, events); got.Role != spec.Role || got.State != state || got.PID <= 0 {
-				t.Fatalf("event = %+v", got)
-			}
-			if state == StateReady {
-				until(t, func() bool {
-					insp, err := InspectOwnerReadOnly(store)
-					return err == nil && insp.Record.Phase == "ready" && insp.Record.ServiceChildren[spec.Role] > 0
-				})
-			} else {
-				time.Sleep(150 * time.Millisecond)
-				assertOwner(t, store, true, true, "starting")
-				snap := sup.Snapshot()
-				if snap.State != StateExited || len(snap.Services) != 1 || snap.Services[0].State != StateExited {
-					t.Fatalf("expected one exited service without restart, got %+v", snap)
-				}
-			}
-			stopSupervisor(t, sup)
-			assertOwner(t, store, false, false, "")
-		})
-	}
-}
-
-func TestSupervisorStopCancelsInFlightAsyncStartup(t *testing.T) {
-	store := t.TempDir()
-	sup := testSupervisor(t, store, Config{ReadyPollInterval: 20 * time.Millisecond})
-	must(t, sup.StartOwner(t.Context()))
-	entered := make(chan struct{})
-	started := sync.OnceFunc(func() { close(entered) })
-	spec := sleepingService(store, "engine")
-	spec.ReadyTimeout = 30 * time.Second
-	spec.ReadyCheck = func(context.Context) (bool, error) {
-		started()
-		return false, nil
-	}
-	must(t, sup.StartServicesAsync(t.Context(), []ServiceSpec{spec}, nil))
-	receive(t, entered)
-	stopSupervisor(t, sup)
-	assertOwner(t, store, false, false, "")
-}
-
-func TestSupervisorRejectsMixingSyncAndAsyncStart(t *testing.T) {
-	sup := testSupervisor(t, t.TempDir(), Config{})
-	for _, active := range []bool{false, true} {
-		if active {
-			must(t, sup.Start(t.Context(), nil))
-		}
-		if err := sup.StartServicesAsync(t.Context(), nil, nil); err == nil {
-			t.Fatalf("StartServicesAsync accepted synchronous supervisor (active=%t)", active)
-		}
-	}
-	if err := sup.StartOwner(t.Context()); err == nil {
-		t.Fatal("StartOwner accepted active supervisor")
-	}
-}
-
-func TestSupervisorUpdateOwnerMetadataPersists(t *testing.T) {
-	store := t.TempDir()
-	sup := testSupervisor(t, store, Config{})
-	must(t, sup.StartOwner(t.Context()))
-	meta := json.RawMessage(`{"ResourcesHash":"deadbeef"}`)
-	must(t, sup.UpdateOwnerMetadata(meta))
-	rec, _, err := ReadOwnerRecord(store)
-	if err != nil || !bytes.Equal(rec.Metadata, meta) {
-		t.Fatalf("metadata = %s, %v; want %s", rec.Metadata, err, meta)
-	}
-}
-
 func TestManagedProcessStopGroupSkipsClearedAndRecycledPID(t *testing.T) {
 	// 1. After clean exit, groupCleared is set and StopGroup returns nil immediately.
 	spec := sleepingService(t.TempDir(), "short-lived")
 	spec.Command, spec.Args = "/bin/sh", []string{"-c", "exit 0"}
-	proc, err := StartManagedProcess(spec, nil)
+	proc, err := startManagedProcess(spec)
 	must(t, err)
 	receive(t, proc.Done())
 	if !proc.groupCleared {
@@ -162,7 +72,6 @@ func TestManagedProcessStopGroupSkipsClearedAndRecycledPID(t *testing.T) {
 		pid:           os.Getpid(),
 		startIdentity: "stale-kernel-start-identity-never-matches",
 		done:          done,
-		exited:        true,
 	}
 	must(t, recycled.StopGroup(t.Context(), time.Second, time.Second))
 }
@@ -202,10 +111,10 @@ func TestCustomOwnershipFiles(t *testing.T) {
 			got.Started = "  " + got.Started + " "
 			if err != nil || len(fingerprint) != 64 || OwnerFingerprint(got) != fingerprint ||
 				got.StoreRoot != rec.StoreRoot || got.ConfigPath != rec.ConfigPath ||
-				!bytes.Equal(got.Metadata, rec.Metadata) || got.Children == nil || got.ServiceChildren == nil {
+				!bytes.Equal(got.Metadata, rec.Metadata) || got.Children == nil {
 				t.Fatalf("read owner = %+v, %v", got, err)
 			}
-			inspection, err = cfg.InspectOwner(store)
+			inspection, err = cfg.InspectOwnerReadOnly(store)
 			if err != nil || !inspection.Locked || !inspection.HasReceipt || inspection.ReceiptErr != nil ||
 				OwnerFingerprint(inspection.Record) != fingerprint {
 				t.Fatalf("locked owner inspection = %+v, %v", inspection, err)
@@ -233,7 +142,7 @@ func TestCustomOwnershipFiles(t *testing.T) {
 			if archived, err := os.ReadFile(result.Archive); err != nil || !bytes.Equal(archived, raw) {
 				t.Fatalf("archive = %q, %v", archived, err)
 			}
-			normalized, err := cfg.normalized()
+			normalized, _, err := cfg.resolveStore(store)
 			must(t, err)
 			assertStoreFiles(t, store, archive, normalized.OwnerLockFilename, normalized.UpgradeLockFilename)
 		})
@@ -256,7 +165,7 @@ func assertStoreFiles(t *testing.T, store string, want ...string) {
 
 func checkUpgradeAndOwnerLocks(t *testing.T, cfg LockConfig, store string) {
 	t.Helper()
-	normalized, err := cfg.normalized()
+	normalized, _, err := cfg.resolveStore(store)
 	must(t, err)
 	locked, exists, err := ProbeFileLockedReadOnly(filepath.Join(store, normalized.OwnerLockFilename))
 	if err != nil || !locked || !exists {
@@ -282,7 +191,9 @@ func versionedReceiptCodec() ReceiptCodec {
 			if !ok {
 				return OwnerRecord{}, errors.New("receipt version missing")
 			}
-			return unmarshalOwnerRecord(body)
+			var rec OwnerRecord
+			err := json.Unmarshal(body, &rec)
+			return rec, err
 		},
 	}
 }
@@ -307,10 +218,10 @@ func TestLockConfigRejectsNonBaseNames(t *testing.T) {
 func TestProcessGroupLifecycle(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "logs", "worker.log")
 	redactor := NewLogRedactor(customHeaderPattern())
-	proc, err := StartManagedProcess(ServiceSpec{
+	proc, err := startManagedProcess(ServiceSpec{
 		Role: "worker", Command: "/bin/sh", LogPath: logPath, LogRedactor: redactor,
 		Args: []string{"-c", `trap 'wait; exit 0' TERM; /bin/sleep 60 & echo "$!"; echo 'X-Example: hidden'; wait`},
-	}, nil)
+	})
 	must(t, err)
 	stop := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -348,8 +259,8 @@ func TestProcessGroupLifecycle(t *testing.T) {
 func TestHealthDebouncesAndRecovers(t *testing.T) {
 	store := t.TempDir()
 	probes := make(chan chan error)
-	sup := testSupervisor(t, store, Config{ExternalOwner: true, MonitorInterval: 5 * time.Millisecond,
-		HealthFailureMax: 2, HealthTimeout: 5 * time.Second})
+	sup := testSupervisor(t, store, Config{ExternalOwner: true, OwnerSessionConfig: OwnerSessionConfig{MonitorInterval: 5 * time.Millisecond},
+		HealthTimeout: 5 * time.Second})
 	spec := sleepingService(store, "worker")
 	spec.HealthCheck = func(ctx context.Context) error {
 		reply := make(chan error, 1)
@@ -374,7 +285,7 @@ func TestHealthDebouncesAndRecovers(t *testing.T) {
 		state    ServiceState
 	}{
 		{failed, StateReady}, {nil, StateReady}, {failed, StateReady},
-		{failed, StateDegraded}, {nil, StateReady},
+		{failed, StateReady}, {failed, StateDegraded}, {nil, StateReady},
 	} {
 		reply <- step.probeErr
 		reply = receive(t, probes)
@@ -420,7 +331,7 @@ func TestLiveLogRotation(t *testing.T) {
 	if _, err := log.WriteString("Bearer " + strings.Repeat("x", 64)); err != nil {
 		t.Fatal(err)
 	}
-	if lines, err := ReadLogTail(path, 1, 16); err != nil || len(lines) != 0 {
+	if lines, err := (*LogRedactor)(nil).ReadLogTail(path, 1, 16); err != nil || len(lines) != 0 {
 		t.Fatalf("partial credential exposed in tail: %v, %v", lines, err)
 	}
 }

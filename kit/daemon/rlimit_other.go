@@ -6,3 +6,5 @@ package daemon
 func EnsureFileDescriptorLimit(uint64) (uint64, error) {
 	return 0, nil
 }
+
+const DefaultTargetNoFileLimit uint64 = 65536

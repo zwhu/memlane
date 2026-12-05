@@ -196,8 +196,8 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	if err := ensureNativeStoreRoot(cfg.StoreRoot); err != nil {
 		return err
 	}
-	supervisor := daemon.New(daemonConfig)
-	if err := supervisor.StartOwner(ctx); err != nil {
+	owner, err := daemon.AcquireOwnerSession(ctx, daemonConfig)
+	if err != nil {
 		return err
 	}
 	var store *domain.Store
@@ -217,7 +217,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 			err = errors.Join(err, gatewayStopErr)
 			err = errors.Join(err, stack.Profiles.Close(stop))
 		}
-		err = errors.Join(err, supervisor.Stop(stop))
+		err = errors.Join(err, owner.Stop())
 		bridge.CloseAllPools()
 		if errors.Is(gatewayStopErr, gateway.ErrWorkersStillActive) {
 			log.Printf("daemon shutdown: background workers still active after drain timeout; skipping engine/store close")
@@ -276,7 +276,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 
 	var nativeStartupSettled atomic.Bool
 	stackCfg.DaemonStatus = func(context.Context) map[string]any {
-		s := supervisor.Snapshot()
+		s := owner.Snapshot()
 		state := s.State
 		if !nativeStartupSettled.Load() {
 			state = daemon.StateStarting
@@ -326,7 +326,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	if _, err := stack.Gateway.StartLoopback(address); err != nil {
 		return err
 	}
-	if err := supervisor.StartServicesAsync(ctx, nil, nil); err != nil {
+	if err := owner.MarkReady(); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(stdout, "Memlane gateway listening on %s\n", address); err != nil {
@@ -367,11 +367,11 @@ func ensureNativeStoreRoot(root string) error {
 // daemonOwnerConfig keeps first-install owners visible to bootstrap across process boundaries.
 // Daily/dev stores (first_install == nil) use .daemon-owner.json; first-install stores
 // (first_install != nil) use .memlane-dev-owner.json via the unified owners.OwnerCodec.
-func daemonOwnerConfig(cfg runtimeConfig, endpoints []string) (daemon.Config, error) {
+func daemonOwnerConfig(cfg runtimeConfig, endpoints []string) (daemon.OwnerSessionConfig, error) {
 	if cfg.firstRuntimeErr != nil {
-		return daemon.Config{}, cfg.firstRuntimeErr
+		return daemon.OwnerSessionConfig{}, cfg.firstRuntimeErr
 	}
-	config := daemon.Config{StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, Endpoints: endpoints, LogDir: filepath.Join(cfg.StoreRoot, "logs")}
+	config := daemon.OwnerSessionConfig{StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, Endpoints: endpoints, LogDir: filepath.Join(cfg.StoreRoot, "logs")}
 	first := cfg.firstRuntime
 	if first.Installation == nil {
 		return config, nil
