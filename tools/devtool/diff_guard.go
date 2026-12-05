@@ -10,7 +10,6 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
-	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -51,12 +50,15 @@ type guardOptions struct {
 	Lock, Allow, AllowNewPy, AllowContract []string
 }
 
-var guardPatternOrder = []string{"--lock", "--allow", "--allow-new-py", "--allow-contract"}
+type guardPattern struct {
+	flag   string
+	values *[]string
+}
 
-func (opts *guardOptions) guardPatterns() map[string]*[]string {
-	return map[string]*[]string{
-		"--lock": &opts.Lock, "--allow": &opts.Allow,
-		"--allow-new-py": &opts.AllowNewPy, "--allow-contract": &opts.AllowContract,
+func (opts *guardOptions) guardPatterns() [4]guardPattern {
+	return [4]guardPattern{
+		{"--lock", &opts.Lock}, {"--allow", &opts.Allow},
+		{"--allow-new-py", &opts.AllowNewPy}, {"--allow-contract", &opts.AllowContract},
 	}
 }
 
@@ -89,24 +91,15 @@ func gitComparison(root string, staged bool, ref string) ([]string, error) {
 	if staged {
 		return []string{"--cached"}, nil
 	}
-	if ref == "" {
-		ref = "HEAD"
-		if _, err := gitOutput(root, "rev-parse", "--verify", "HEAD"); err != nil {
-			if _, symbolicErr := gitOutput(root, "symbolic-ref", "-q", "HEAD"); symbolicErr != nil {
-				return nil, err
+	tree, err := gitOutput(root, "rev-parse", "--verify", "--end-of-options", cmp.Or(ref, "HEAD")+"^{tree}")
+	if ref == "" && err != nil {
+		if _, headErr := gitOutput(root, "rev-parse", "--verify", "HEAD"); headErr != nil {
+			if _, symbolicErr := gitOutput(root, "symbolic-ref", "-q", "HEAD"); symbolicErr == nil {
+				tree, err = gitOutput(root, "hash-object", "-t", "tree", "--stdin")
 			}
-			tree, treeErr := gitOutput(root, "hash-object", "-t", "tree", "--stdin")
-			if treeErr != nil {
-				return nil, treeErr
-			}
-			ref = strings.TrimSpace(tree)
 		}
 	}
-	resolved, err := gitOutput(root, "rev-parse", "--verify", "--end-of-options", ref+"^{tree}")
-	if err != nil {
-		return nil, err
-	}
-	return []string{strings.TrimSpace(resolved)}, nil
+	return []string{strings.TrimSpace(tree)}, err
 }
 
 func collectGitChanges(root string, staged bool, baseRef string) (map[string]string, error) {
@@ -125,14 +118,13 @@ func gitChanges(root string, staged bool, baseRef string) (map[string]string, []
 		return nil, nil, err
 	}
 	changes := make(map[string]string)
-	if raw != "" {
-		fields := strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00")
-		if len(fields)%2 != 0 {
+	for raw != "" {
+		status, rest, _ := strings.Cut(raw, "\x00")
+		rel, rest, ok := strings.Cut(rest, "\x00")
+		if !ok {
 			return nil, nil, fmt.Errorf("invalid git name-status output")
 		}
-		for i := 0; i < len(fields); i += 2 {
-			changes[fields[i+1]] = fields[i]
-		}
+		changes[rel], raw = status, rest
 	}
 	if !staged {
 		raw, err = gitOutput(root, "ls-files", "--others", "--exclude-standard", "-z")
@@ -165,10 +157,7 @@ func addedGoLines(root, rel, source string, newFile bool, comparison []string) (
 	}
 	for _, m := range addedHunk.FindAllStringSubmatch(diff, -1) {
 		first, _ := strconv.Atoi(m[1])
-		count := 1
-		if m[2] != "" {
-			count, _ = strconv.Atoi(m[2])
-		}
+		count, _ := strconv.Atoi(cmp.Or(m[2], "1"))
 		for i := range count {
 			lines[first+i] = true
 		}
@@ -179,7 +168,7 @@ func addedGoLines(root, rel, source string, newFile bool, comparison []string) (
 func matchesGuardPattern(rel, pattern string, acrossDirectories bool) bool {
 	pattern = strings.TrimSpace(strings.ReplaceAll(pattern, "\\", "/"))
 	for strings.HasPrefix(pattern, "./") {
-		pattern = strings.TrimPrefix(pattern, "./")
+		pattern = pattern[2:]
 	}
 	if rel == pattern || strings.HasSuffix(pattern, "/") && strings.HasPrefix(rel, pattern) {
 		return true
@@ -213,17 +202,18 @@ func devtoolImportAllowed(imported string) bool {
 }
 
 func goImportBoundary(rel, imported string) string {
-	inPackage := func(pkg string) bool {
-		prefix := memlaneModule + "/" + pkg
-		return imported == prefix || strings.HasPrefix(imported, prefix+"/")
+	pkg, local := strings.CutPrefix(imported, memlaneModule+"/")
+	inPackage := func(prefix string) bool {
+		return local && (pkg == prefix || strings.HasPrefix(pkg, prefix+"/"))
 	}
-	local := imported == memlaneModule || strings.HasPrefix(imported, memlaneModule+"/")
+	devtool := strings.HasPrefix(rel, "tools/devtool/")
+	native := strings.HasPrefix(rel, "core/engine/native/")
 	switch {
 	case inPackage("core/engine/cognee"):
 		return "Cognee 引擎已退役，禁止导入 " + imported
-	case strings.HasPrefix(rel, "core/engine/native/") && local && imported != memlaneModule+"/core/engine" && !inPackage("core/engine/native"):
+	case native && (local || imported == memlaneModule) && pkg != "core/engine" && !inPackage("core/engine/native"):
 		return "core/engine/native 禁止导入 " + imported
-	case inPackage("core/engine/native") && !hasPathPrefix(rel, "core/engine/native/", "cmd/") && path.Dir(rel) != "core/engine":
+	case inPackage("core/engine/native") && !native && !strings.HasPrefix(rel, "cmd/") && path.Dir(rel) != "core/engine":
 		return "只有原生引擎、引擎工厂和 cmd 可以导入 " + imported
 	case strings.HasPrefix(rel, "core/engine/") && inPackage("core/domain"):
 		return "core/engine 禁止导入 " + imported
@@ -231,9 +221,9 @@ func goImportBoundary(rel, imported string) string {
 		return "kit 禁止导入 " + imported
 	case strings.HasPrefix(rel, "core/") && (inPackage("app") || inPackage("kit/ui")):
 		return "core 禁止导入 " + imported
-	case strings.HasPrefix(rel, "tools/devtool/") && !devtoolImportAllowed(imported):
+	case devtool && !devtoolImportAllowed(imported):
 		return "tools/devtool 仅允许导入 Go 标准库或 tools/devtool 内部包，禁止导入 " + imported
-	case !strings.HasPrefix(rel, "tools/devtool/") && inPackage("tools/devtool"):
+	case !devtool && inPackage("tools/devtool"):
 		return "只有 tools/devtool 可以导入 " + imported
 	}
 	return ""
@@ -279,16 +269,14 @@ func swallowsGoError(stmt ast.Stmt) bool {
 	case *ast.BranchStmt:
 		return stmt.Tok == token.CONTINUE || stmt.Tok == token.BREAK
 	case *ast.ReturnStmt:
-		switch len(stmt.Results) {
-		case 0:
-			return true
-		case 1:
-			switch result := stmt.Results[0].(type) {
-			case *ast.Ident:
-				return result.Name == "nil" || result.Name == "false"
-			case *ast.BasicLit:
-				return result.Value == "0" || result.Value == `""`
-			}
+		if len(stmt.Results) != 1 {
+			return len(stmt.Results) == 0
+		}
+		switch result := stmt.Results[0].(type) {
+		case *ast.Ident:
+			return result.Name == "nil" || result.Name == "false"
+		case *ast.BasicLit:
+			return result.Value == "0" || result.Value == `""`
 		}
 	}
 	return false
@@ -299,40 +287,49 @@ func (r *guardReport) analyzeGo(rel, source, baseline string, added map[int]bool
 	test := strings.HasSuffix(rel, "_test.go")
 	contract := test && isProtectedContractPath(rel)
 	lines := strings.Split(source, "\n")
-	clean := strings.Split(stripGoComments(source), "\n")
 	waivers := map[int]string{}
+	mode := parser.ImportsOnly
 	if tier || contract {
-		positions := token.NewFileSet()
-		file := positions.AddFile(rel, -1, len(source))
+		mode = 0
+	}
+	positions, file, parseErr := parseGuardGo(rel, source, mode)
+	importPositions, importFile := positions, file
+	if mode != parser.ImportsOnly && parseErr != nil {
+		// Keep import checks independent of malformed declarations.
+		importPositions, importFile, _ = parseGuardGo(rel, source, parser.ImportsOnly)
+	}
+	physicalLine := func(pos token.Pos) int { return positions.PositionFor(pos, false).Line }
+	if tier || contract {
 		var lexer scanner.Scanner
-		lexer.Init(file, []byte(source), nil, scanner.ScanComments)
+		lexFile := token.NewFileSet().AddFile(rel, -1, len(source))
+		lexer.Init(lexFile, []byte(source), nil, scanner.ScanComments)
 		for pos, tok, literal := lexer.Scan(); tok != token.EOF; pos, tok, literal = lexer.Scan() {
 			if tok != token.COMMENT {
 				continue
 			}
-			line := file.Line(pos)
+			line := lexFile.Line(pos)
 			changed := false
 			for i, commentLine := range strings.Split(literal, "\n") {
-				changed = changed || added[line+i]
+				commentLineNo := line + i
+				changed = changed || added[commentLineNo]
 				for _, match := range guardWaiver.FindAllStringSubmatch(commentLine, -1) {
 					reason := strings.TrimSpace(match[1])
 					if reason != "" {
-						waivers[line+i] = reason
+						waivers[commentLineNo] = reason
 					}
-					if tier && added[line+i] && reason == "" {
-						r.block("DG003", rel, line+i, "memlane:allow-guard() 必须填写具体理由，禁止空白豁免")
+					if tier && added[commentLineNo] && reason == "" {
+						r.block("DG003", rel, commentLineNo, "memlane:allow-guard() 必须填写具体理由，禁止空白豁免")
 					}
 				}
 			}
-			waiver := guardWaiver.FindStringSubmatch(literal)
 			if tier && changed {
-				reason := ""
-				if waiver != nil {
-					reason = strings.TrimSpace(waiver[1])
-				}
-				if reason != "" {
-					r.audit("allow_guard", rel, line, "豁免声明: "+reason)
-				} else if waiver == nil && temporaryComment.MatchString(literal) {
+				waiver := guardWaiver.FindStringSubmatch(literal)
+				switch {
+				case waiver != nil:
+					if reason := strings.TrimSpace(waiver[1]); reason != "" {
+						r.audit("allow_guard", rel, line, "豁免声明: "+reason)
+					}
+				case temporaryComment.MatchString(literal):
 					first, _, _ := strings.Cut(literal, "\n")
 					r.block("DG003", rel, line, "新增生产代码包含临时补丁/TODO 注释: "+strings.TrimSpace(first))
 				}
@@ -345,32 +342,23 @@ func (r *guardReport) analyzeGo(rel, source, baseline string, added map[int]bool
 	}
 	exemption := func(line int) string { return cmp.Or(waivers[line], waivers[line-1]) }
 	importsAt := map[int]bool{}
-	positions := token.NewFileSet()
-	importFile, _ := parser.ParseFile(positions, rel, source, parser.ImportsOnly|parser.SkipObjectResolution)
 	if importFile != nil {
 		for _, spec := range importFile.Imports {
-			line := positions.PositionFor(spec.Path.Pos(), false).Line
+			line := importPositions.PositionFor(spec.Path.Pos(), false).Line
 			imported, err := strconv.Unquote(spec.Path.Value)
 			if !added[line] || err != nil {
 				continue
 			}
 			importsAt[line] = true
 			r.audit("new_import", rel, line, strings.TrimSpace(lines[line-1]))
-			if test {
-				continue
-			}
-			if message := goImportBoundary(rel, imported); message != "" {
-				r.block("DG006", rel, line, message)
+			if !test {
+				if message := goImportBoundary(rel, imported); message != "" {
+					r.block("DG006", rel, line, message)
+				}
 			}
 		}
 	}
-	if !tier && !contract {
-		return
-	}
-	positions = token.NewFileSet()
-	file, _ := parser.ParseFile(positions, rel, source, parser.SkipObjectResolution)
-	if file != nil {
-		physicalLine := func(pos token.Pos) int { return positions.PositionFor(pos, false).Line }
+	if file != nil && mode != parser.ImportsOnly {
 		for node := range ast.Preorder(file) {
 			switch node := node.(type) {
 			case *ast.IfStmt:
@@ -418,26 +406,30 @@ func (r *guardReport) analyzeGo(rel, source, baseline string, added map[int]bool
 		}
 	}
 	if tier {
-		for _, line := range slices.Sorted(maps.Keys(added)) {
-			if line < 1 || line > len(clean) || importsAt[line] || !fallbackAudit.MatchString(clean[line-1]) {
-				continue
+		clean := strings.Split(stripGoComments(source), "\n")
+		for _, line := range sortedKeys(added) {
+			if line >= 1 && line <= len(clean) && !importsAt[line] && fallbackAudit.MatchString(clean[line-1]) {
+				detail := []rune(strings.TrimSpace(lines[line-1]))
+				r.audit("fallback_or_sleep", rel, line, string(detail[:min(120, len(detail))]))
 			}
-			detail := []rune(strings.TrimSpace(lines[line-1]))
-			r.audit("fallback_or_sleep", rel, line, string(detail[:min(120, len(detail))]))
 		}
 	}
 	if contract && baseline != "" {
-		oldPositions := token.NewFileSet()
-		oldFile, _ := parser.ParseFile(oldPositions, rel, baseline, parser.SkipObjectResolution)
+		oldPositions, oldFile, _ := parseGuardGo(rel, baseline, 0)
 		before, after := goTestFunctions(oldFile, oldPositions), goTestFunctions(file, positions)
-		for _, name := range slices.Sorted(maps.Keys(before)) {
-			if _, ok := after[name]; ok {
-				continue
+		for _, name := range sortedKeys(before) {
+			if _, ok := after[name]; !ok {
+				r.contractChange(rel, before[name], contractWaived, "移除契约测试函数 "+name,
+					"禁止从受保护的契约测试中删除测试函数 "+name+"；如确属契约重构请经确认并通过 --allow-contract 放行")
 			}
-			r.contractChange(rel, before[name], contractWaived, "移除契约测试函数 "+name,
-				"禁止从受保护的契约测试中删除测试函数 "+name+"；如确属契约重构请经确认并通过 --allow-contract 放行")
 		}
 	}
+}
+
+func parseGuardGo(rel, source string, mode parser.Mode) (*token.FileSet, *ast.File, error) {
+	positions := token.NewFileSet()
+	file, err := parser.ParseFile(positions, rel, source, mode|parser.SkipObjectResolution)
+	return positions, file, err
 }
 
 func isGoIdent(expr ast.Expr, name string) bool {
@@ -458,14 +450,11 @@ func diffGuard(root string, opts guardOptions) (guardReport, error) {
 	if opts.Staged {
 		baselineRef = "HEAD"
 	}
-	report.ChangedFiles = append(report.ChangedFiles, slices.Sorted(maps.Keys(changes))...)
+	report.ChangedFiles = sortedKeys(changes)
 	for _, rel := range report.ChangedFiles {
 		status := changes[rel]
-		for _, pattern := range opts.Lock {
-			if matchesGuardPattern(rel, pattern, false) {
-				report.block("DG004", rel, 1, fmt.Sprintf("禁止修改已锁定的骨架/契约文件 (匹配 --lock %s)；若架子撑不住请停下来找主控改设计", pattern))
-				break
-			}
+		if index := slices.IndexFunc(opts.Lock, func(pattern string) bool { return matchesGuardPattern(rel, pattern, false) }); index >= 0 {
+			report.block("DG004", rel, 1, fmt.Sprintf("禁止修改已锁定的骨架/契约文件 (匹配 --lock %s)；若架子撑不住请停下来找主控改设计", opts.Lock[index]))
 		}
 		if len(opts.Allow) > 0 && !matchesGuardPatterns(rel, opts.Allow, false) {
 			report.block("DG004", rel, 1, fmt.Sprintf("改动越界：文件不在允许范围 (--allow %s) 内", strings.Join(opts.Allow, ", ")))
@@ -525,10 +514,10 @@ func runDiffGuard(args []string) int {
 	flags.BoolVar(&opts.Staged, "staged", false, "inspect the index")
 	flags.StringVar(&opts.BaseRef, "base", "", "compare against REF")
 	jsonOutput := flags.Bool("json", false, "print a JSON report")
-	for name, target := range opts.guardPatterns() {
-		flags.Func(name[2:], "path pattern", func(value string) error {
+	for _, pattern := range opts.guardPatterns() {
+		flags.Func(pattern.flag[2:], "path pattern", func(value string) error {
 			if strings.TrimSpace(value) != "" {
-				*target = append(*target, value)
+				*pattern.values = append(*pattern.values, value)
 			}
 			return nil
 		})
@@ -544,7 +533,7 @@ func runDiffGuard(args []string) int {
 	return inRepo(func(root string) int {
 		report, err := diffGuard(root, opts)
 		if err != nil {
-			return reportError(os.Stderr, err)
+			return printError(os.Stderr, 1, err)
 		}
 		code := 0
 		if !report.OK {

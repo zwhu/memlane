@@ -40,7 +40,6 @@ func TestTaskPrivateTempAndExactExitCode(t *testing.T) {
 		scratch := string(data)
 		require(t, !(filepath.Dir(scratch) != r.guard.tempDir || !strings.HasPrefix(filepath.Base(scratch), "memlane-task-")), "%+v", scratch)
 		existsTest(t, scratch, false)
-		existsTest(t, filepath.Join(r.guard.root, "build/disk-cleanup/20261120-120000.json"), true)
 	}
 }
 

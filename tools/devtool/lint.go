@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -63,13 +62,13 @@ func appMethod(name string) *regexp.Regexp {
 	return regexp.MustCompile(`\bfunc\s*\(\s*\w+\s+\*App\s*\)\s*` + name + `\s*\([^)]*\)\s*\{`)
 }
 
-func braceEnd(source string, start int) int {
+func blockEnd(source string, start int, open, close byte) int {
 	depth := 0
 	for i := start; i < len(source); i++ {
 		switch source[i] {
-		case '{':
+		case open:
 			depth++
-		case '}':
+		case close:
 			depth--
 			if depth == 0 {
 				return i + 1
@@ -82,7 +81,7 @@ func braceEnd(source string, start int) int {
 func insideBlock(source string, header *regexp.Regexp, offset int, accepts func(string, string, int) bool) bool {
 	for _, match := range header.FindAllStringIndex(source[:offset], -1) {
 		start := match[1] - 1
-		if end := braceEnd(source, start); offset < end && accepts(source[match[0]:match[1]], source[start:end], offset-start) {
+		if end := blockEnd(source, start, '{', '}'); offset < end && accepts(source[match[0]:match[1]], source[start:end], offset-start) {
 			return true
 		}
 	}
@@ -97,19 +96,10 @@ func insideAfterFuncCallback(source string, offset int) bool {
 		if callback == nil {
 			continue
 		}
-		depth := 1
-		for _, char := range args[:callback[1]] {
-			switch char {
-			case '(':
-				depth++
-			case ')':
-				depth--
-			}
-			if depth == 0 {
-				break
-			}
-		}
-		if depth == 1 && offset < braceEnd(source, call[1]+callback[1]-1) {
+		before := args[:callback[1]]
+		start := call[1] + callback[1] - 1
+		if strings.Count(before, "(") == strings.Count(before, ")") &&
+			blockEnd(prefix, call[1]-1, '(', ')') > start && offset < blockEnd(source, start, '{', '}') {
 			return true
 		}
 	}
@@ -131,7 +121,7 @@ func checkGoSource(source, relPath string) []lintViolation {
 		start, end := 0, 0
 		for _, header := range goFunction.FindAllStringIndex(clean[:pos], -1) {
 			brace := header[1] - 1
-			if limit := braceEnd(clean, brace); pos < limit {
+			if limit := blockEnd(clean, brace, '{', '}'); pos < limit {
 				start, end = brace, limit
 			}
 		}
@@ -163,7 +153,7 @@ func checkGoSource(source, relPath string) []lintViolation {
 	} {
 		for _, match := range rule.header.FindAllStringIndex(clean, -1) {
 			start := match[1] - 1
-			for _, call := range blockingCall.FindAllStringIndex(clean[start:braceEnd(clean, start)], -1) {
+			for _, call := range blockingCall.FindAllStringIndex(clean[start:blockEnd(clean, start, '{', '}')], -1) {
 				report(start+call[0], rule.code, rule.message)
 			}
 		}
@@ -179,13 +169,13 @@ func checkGoSource(source, relPath string) []lintViolation {
 	}
 	for _, match := range overviewMethod.FindAllStringIndex(clean, -1) {
 		start := match[1] - 1
-		if !overviewBootstrap.MatchString(clean[start:braceEnd(clean, start)]) {
+		if !overviewBootstrap.MatchString(clean[start:blockEnd(clean, start, '{', '}')]) {
 			report(match[0], "ML012", "loadOverview 必须优先走控制面单次只读聚合接口 overviewBootstrap，禁止冷启动直接扇出多库 HTTP")
 		}
 	}
 	for _, match := range startMethod.FindAllStringIndex(clean, -1) {
 		start := match[1] - 1
-		body := clean[start:braceEnd(clean, start)]
+		body := clean[start:blockEnd(clean, start, '{', '}')]
 		for _, call := range refreshIntegrations.FindAllStringIndex(body, -1) {
 			if insideAfterFuncCallback(body, call[0]) ||
 				insideBlock(body, ifHeader, call[0], func(_, block string, _ int) bool { return finalReturn.MatchString(block) }) {
@@ -216,11 +206,9 @@ func sortLint(issues []lintViolation) {
 
 func lintRepo(root string) ([]lintViolation, error) {
 	var issues []lintViolation
-	for _, scan := range []struct {
-		dir   string
-		check func(string, string) []lintViolation
-	}{{"kit/ui", lintGo}, {"app", lintGo}, {"docs", lintMarkdown}} {
-		base := filepath.Join(root, scan.dir)
+	root = filepath.Clean(root)
+	for _, dir := range []string{"kit/ui", "app", "docs"} {
+		base := filepath.Join(root, dir)
 		if err := filepath.WalkDir(base, func(file string, entry fs.DirEntry, err error) error {
 			switch {
 			case file == base && os.IsNotExist(err):
@@ -238,14 +226,17 @@ func lintRepo(root string) ([]lintViolation, error) {
 				if slices.Contains([]string{".local", "__pycache__"}, entry.Name()) || rel == "docs/process" || rel == "docs/archive" {
 					return filepath.SkipDir
 				}
-			case entry.Type().IsRegular():
-				if scan.dir == "docs" && rel != "docs/README.md" && strings.EqualFold(filepath.Ext(rel), ".md") ||
-					scan.dir != "docs" && strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go") {
-					source, err := os.ReadFile(file)
-					if err != nil {
-						return err
-					}
-					issues = append(issues, scan.check(rel, string(source))...)
+			case !entry.Type().IsRegular():
+			case dir == "docs" && rel != "docs/README.md" && strings.EqualFold(filepath.Ext(rel), ".md"),
+				dir != "docs" && strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go"):
+				source, err := os.ReadFile(file)
+				if err != nil {
+					return err
+				}
+				if dir == "docs" {
+					issues = append(issues, lintMarkdown(rel, string(source))...)
+				} else {
+					issues = append(issues, checkGoSource(string(source), rel)...)
 				}
 			}
 			return nil
@@ -257,22 +248,21 @@ func lintRepo(root string) ([]lintViolation, error) {
 	return issues, nil
 }
 
-func lintGo(path, source string) []lintViolation { return checkGoSource(source, path) }
-
 func runLint(args []string) int {
-	if len(args) > 1 {
-		return printError(os.Stderr, 2, errors.New("usage: devtool lint [ROOT]"))
+	switch len(args) {
+	case 0:
+		return inRepo(printLint)
+	case 1:
+		return printLint(args[0])
+	default:
+		return printError(os.Stderr, 2, fmt.Errorf("usage: devtool lint [ROOT]"))
 	}
-	var root string
-	var err error
-	if len(args) == 1 {
-		root = args[0]
-	} else if root, err = repoRoot(); err != nil {
-		return reportError(os.Stderr, err)
-	}
+}
+
+func printLint(root string) int {
 	issues, err := lintRepo(root)
 	if err != nil {
-		return reportError(os.Stderr, err)
+		return printError(os.Stderr, 1, err)
 	}
 	for _, item := range issues {
 		fmt.Printf("%s:%d: %s %s\n", item.Path, item.Line, item.Code, item.Message)
