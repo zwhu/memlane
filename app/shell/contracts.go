@@ -15,10 +15,9 @@ func (f DispatchFunc) Dispatch(fn func()) {
 }
 
 type ProjectRef struct {
-	ID, Name, DatasetID, CodeDatasetID string
-	CodeEnabled                        bool
-	Path                               string
-	Hidden, Common                     bool
+	ID, Name, DatasetID string
+	Path                string
+	Hidden, Common      bool
 }
 
 type ItemTarget struct {
@@ -63,4 +62,13 @@ func (s FenceSnapshot) Valid(f SessionFence) bool {
 type ThemeProvider interface {
 	Tokens() *kitui.Tokens
 	ReduceMotion() bool
+}
+
+// Context bundles the shared shell capabilities passed to feature packages.
+type Context struct {
+	Router     Router
+	Dispatcher Dispatcher
+	Fence      SessionFence
+	Theme      ThemeProvider
+	Notify     func(tone, message string)
 }

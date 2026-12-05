@@ -225,7 +225,7 @@ func TestControllerLoadsAPIAndDropsStaleEpoch(t *testing.T) {
 	}))
 	updates := make(chan func(), 4)
 	fence := &graphFence{}
-	p := shell.ProjectRef{ID: "p", DatasetID: "entity", CodeDatasetID: "code", CodeEnabled: true}
+	p := shell.ProjectRef{ID: "p", DatasetID: "entity"}
 	g := New(Deps{Client: client, Fence: fence, Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn }),
 		CurrentProject: func() (shell.ProjectRef, bool) { return p, true }})
 	g.Host = &Host{}

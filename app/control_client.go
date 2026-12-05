@@ -113,11 +113,6 @@ func doControlJSON[T any](c ProjectControlClient, ctx context.Context, method, p
 	return out, c.requestWithHeaders(ctx, method, path, nil, input, &out, maxBytes)
 }
 
-type LinkableDataset struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
 type DiscoveredWorkspace struct {
 	Path       string `json:"path"`
 	Name       string `json:"name"`
@@ -144,14 +139,8 @@ func (c ProjectControlClient) create(ctx context.Context, revision int64, name, 
 	}
 	return doControlJSON[AccessProject](c, ctx, "POST", "/api/projects", input, 0)
 }
-func (c ProjectControlClient) linkableDatasets(ctx context.Context) ([]LinkableDataset, error) {
-	return doControlJSON[[]LinkableDataset](c, ctx, "GET", "/api/linkable-datasets", nil, 0)
-}
 func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
 	return doControlJSON[[]DiscoveredWorkspace](c, ctx, "GET", "/api/discovered-workspaces", nil, 0)
-}
-func (c ProjectControlClient) alias(ctx context.Context, revision int64, project, workspace string) (AccessProject, error) {
-	return doControlJSON[AccessProject](c, ctx, "POST", "/api/projects/"+url.PathEscape(project)+"/aliases", map[string]any{"expected_revision": revision, "workspace": workspace}, 0)
 }
 func (c ProjectControlClient) rename(ctx context.Context, revision int64, project, name string) (AccessProject, error) {
 	return doControlJSON[AccessProject](c, ctx, "PUT", "/api/projects/"+url.PathEscape(project)+"/name", map[string]any{"expected_revision": revision, "name": name}, 0)

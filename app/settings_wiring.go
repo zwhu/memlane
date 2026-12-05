@@ -162,3 +162,25 @@ func (a *App) isSetupOnlyRuntime() bool {
 }
 
 type ProjectQueueState = settings.ProjectQueueState
+
+func (a *App) openProjectSettings(index int) {
+	if index < 0 || index >= len(a.Config.Projects) {
+		return
+	}
+	id, origin := a.Config.Projects[index].ID, a.readingLocation()
+	a.navigateKind("知识", index, "管理")
+	a.access.OpenProject, a.settingsOrigin = id, origin
+	a.access.RevealQueueProject = ""
+}
+
+func (a *App) openProjectQueueStatus(index int) {
+	if index < 0 || index >= len(a.Config.Projects) {
+		return
+	}
+	a.syncSettingsTransport()
+	a.settingsController.OpenProjectQueue(a.Config.Projects[index].ID)
+}
+
+func (a *App) openSettingsFromDeferredBanner() {
+	appShellAdapter{a}.NavigateSettings("记忆提炼")
+}
