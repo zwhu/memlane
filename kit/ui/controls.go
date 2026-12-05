@@ -6,59 +6,73 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 )
 
-// SmallButton renders a compact 24px V4 outlined button for inline row/header actions.
-func SmallButton(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG, fn func()) mygoui.Element {
-	bgNormal := mygoui.Transparent
-	if !tok.Dark {
-		bgNormal = tok.BgElevated
-	}
+type actionButtonStyle struct {
+	bgKey                                      string
+	height, padX, gap, fontSize, iconSize      float32
+	weight                                     int
+	bgNormal, bgHover, border                  mygoui.Color
+	hasBorder                                  bool
+	textColor, hoverTextColor, iconColor       mygoui.Color
+	hoverTextDiff                              bool
+}
+
+func actionButton(c *mygoui.Context, label string, icon *mygoui.SVG, fn func(), st actionButtonStyle) mygoui.Element {
 	b := mygoui.ButtonBase(c).Role(mygoui.RoleButton).Label(label).
-		Cursor(mygoui.CursorPointer).Height(24).Padding(0, Sp2).Gap(Sp1).
-		Radius(Radius).Border(1, tok.BorderStrong).AlignItems(mygoui.Center).Shrink(0)
-	b.Background(HoverColor(b, "sbtn-bg", bgNormal, tok.Hover))
+		Cursor(mygoui.CursorPointer).Height(st.height).Padding(0, st.padX).Gap(st.gap).
+		Radius(Radius).AlignItems(mygoui.Center).Shrink(0)
+	if st.hasBorder {
+		b.Border(1, st.border)
+	} else {
+		b.BorderWidth(0)
+	}
+	b.Background(HoverColor(b, st.bgKey, st.bgNormal, st.bgHover))
 	ButtonPress(b, 0.96)
+	txtCol, icoCol := st.textColor, st.iconColor
+	if st.hoverTextDiff && b.Hovered() {
+		txtCol, icoCol = st.hoverTextColor, st.hoverTextColor
+	}
 	b.Children(func() {
 		if icon != nil {
-			mygoui.Icon(c, icon).FontSize(12).TextColor(tok.Text2).Shrink(0)
+			mygoui.Icon(c, icon).FontSize(st.iconSize).TextColor(icoCol).Shrink(0)
 		}
-		mygoui.Text(c, label).Font(FontUI).FontSize(FSCaption).FontWeight(500).TextColor(tok.Text1).SingleLine()
+		mygoui.Text(c, label).Font(FontUI).FontSize(st.fontSize).FontWeight(st.weight).TextColor(txtCol).SingleLine()
 	})
 	if fn != nil {
 		b.OnClick(fn)
 	}
 	return b
+}
+
+func elevatedOrTransparent(tok *Tokens) mygoui.Color {
+	if !tok.Dark {
+		return tok.BgElevated
+	}
+	return mygoui.Transparent
+}
+
+// SmallButton renders a compact 24px V4 outlined button for inline row/header actions.
+func SmallButton(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG, fn func()) mygoui.Element {
+	return actionButton(c, label, icon, fn, actionButtonStyle{
+		bgKey: "sbtn-bg", height: 24, padX: Sp2, gap: Sp1, fontSize: FSCaption, weight: 500, iconSize: 12,
+		bgNormal: elevatedOrTransparent(tok), bgHover: tok.Hover, border: tok.BorderStrong, hasBorder: true,
+		textColor: tok.Text1, iconColor: tok.Text2,
+	})
 }
 
 // SmallPrimaryButton renders a compact 24px V4 accent primary button.
 func SmallPrimaryButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygoui.Element {
-	b := mygoui.ButtonBase(c).Role(mygoui.RoleButton).Label(label).
-		Cursor(mygoui.CursorPointer).Height(24).Padding(0, Sp2).Gap(Sp1).
-		Radius(Radius).BorderWidth(0).AlignItems(mygoui.Center).Shrink(0)
-	b.Background(HoverColor(b, "spbtn-bg", tok.Accent, tok.AccentHover))
-	ButtonPress(b, 0.96)
-	b.Children(func() {
-		mygoui.Text(c, label).Font(FontUI).FontSize(FSCaption).FontWeight(500).TextColor(tok.OnAccent).SingleLine()
+	return actionButton(c, label, nil, fn, actionButtonStyle{
+		bgKey: "spbtn-bg", height: 24, padX: Sp2, gap: Sp1, fontSize: FSCaption, weight: 500,
+		bgNormal: tok.Accent, bgHover: tok.AccentHover, textColor: tok.OnAccent,
 	})
-	if fn != nil {
-		b.OnClick(fn)
-	}
-	return b
 }
 
 // DangerButton renders a solid 28px V4 destructive primary button for confirmation dialogs.
 func DangerButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygoui.Element {
-	b := mygoui.ButtonBase(c).Role(mygoui.RoleButton).Label(label).
-		Cursor(mygoui.CursorPointer).Height(28).Padding(0, Sp3).Gap(Sp2).
-		Radius(Radius).BorderWidth(0).AlignItems(mygoui.Center).Shrink(0)
-	b.Background(HoverColor(b, "dbtn-bg", tok.Danger, tok.Danger.Alpha(0.88)))
-	ButtonPress(b, 0.96)
-	b.Children(func() {
-		mygoui.Text(c, label).Font(FontUI).FontSize(FSFootnote).FontWeight(500).TextColor(tok.OnAccent).SingleLine()
+	return actionButton(c, label, nil, fn, actionButtonStyle{
+		bgKey: "dbtn-bg", height: 28, padX: Sp3, gap: Sp2, fontSize: FSFootnote, weight: 500,
+		bgNormal: tok.Danger, bgHover: tok.Danger.Alpha(0.88), textColor: tok.OnAccent,
 	})
-	if fn != nil {
-		b.OnClick(fn)
-	}
-	return b
 }
 
 // DangerOutlineButton renders a danger-outlined button for inline delete actions.
@@ -67,45 +81,20 @@ func DangerOutlineButton(c *mygoui.Context, tok *Tokens, label string, small boo
 	if small {
 		h, padX, fs = 24, Sp2, FSCaption
 	}
-	bgNormal := mygoui.Transparent
-	if !tok.Dark {
-		bgNormal = tok.BgElevated
-	}
-	b := mygoui.ButtonBase(c).Role(mygoui.RoleButton).Label(label).
-		Cursor(mygoui.CursorPointer).Height(h).Padding(0, padX).Gap(Sp1).
-		Radius(Radius).Border(1, tok.Danger).AlignItems(mygoui.Center).Shrink(0)
-	b.Background(HoverColor(b, "dobtn-bg", bgNormal, tok.Danger.Alpha(0.10)))
-	ButtonPress(b, 0.96)
-	b.Children(func() {
-		mygoui.Text(c, label).Font(FontUI).FontSize(fs).FontWeight(500).TextColor(tok.Danger).SingleLine()
+	return actionButton(c, label, nil, fn, actionButtonStyle{
+		bgKey: "dobtn-bg", height: h, padX: padX, gap: Sp1, fontSize: fs, weight: 500,
+		bgNormal: elevatedOrTransparent(tok), bgHover: tok.Danger.Alpha(0.10), border: tok.Danger, hasBorder: true,
+		textColor: tok.Danger,
 	})
-	if fn != nil {
-		b.OnClick(fn)
-	}
-	return b
 }
 
 // GhostButton renders a borderless V4 action button with subtle hover tint.
 func GhostButton(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG, fn func()) mygoui.Element {
-	b := mygoui.ButtonBase(c).Role(mygoui.RoleButton).Label(label).
-		Cursor(mygoui.CursorPointer).Height(28).Padding(0, Sp2).Gap(Sp1).
-		Radius(Radius).BorderWidth(0).AlignItems(mygoui.Center).Shrink(0)
-	b.Background(HoverColor(b, "gbtn-bg", mygoui.Transparent, tok.Hover))
-	ButtonPress(b, 0.96)
-	txtCol := tok.Text2
-	if b.Hovered() {
-		txtCol = tok.Text1
-	}
-	b.Children(func() {
-		if icon != nil {
-			mygoui.Icon(c, icon).FontSize(14).TextColor(txtCol).Shrink(0)
-		}
-		mygoui.Text(c, label).Font(FontUI).FontSize(FSFootnote).FontWeight(500).TextColor(txtCol).SingleLine()
+	return actionButton(c, label, icon, fn, actionButtonStyle{
+		bgKey: "gbtn-bg", height: 28, padX: Sp2, gap: Sp1, fontSize: FSFootnote, weight: 500, iconSize: 14,
+		bgNormal: mygoui.Transparent, bgHover: tok.Hover,
+		textColor: tok.Text2, hoverTextColor: tok.Text1, iconColor: tok.Text2, hoverTextDiff: true,
 	})
-	if fn != nil {
-		b.OnClick(fn)
-	}
-	return b
 }
 
 // StatusDot draws a 6px semantic status dot ("ok", "warn", "fail", "run", or neutral).
