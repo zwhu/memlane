@@ -278,12 +278,8 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 			Summary: &MonitorBusinessSummary{ProjectsCount: 1},
 		}
 		ttSt.Frame()
-		drainReading(t, stUpdates, func() bool {
-			ttSt.Frame()
-			return ttSt.HasText("Memlane 原生记忆引擎")
-		})
 		save("settings-service", ttSt, dark)
-		clickProjectUI(t, ttSt, "查看详情")
+		clickProjectUI(t, ttSt, "服务日志与诊断信息")
 		save("settings-service-details", ttSt, dark)
 
 		// 5. Command Palette (⌘K) with populated search hits
