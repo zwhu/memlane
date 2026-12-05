@@ -67,21 +67,11 @@ type StateOf[T any] struct {
 	cachedGroupedHistory                          bool
 	cachedGroupedCount                            int
 	GroupedEvents                                 []Event
-	V2Mode                                        bool
 	V2Generation                                  int64
 	V2TotalKnowledge                              int
 	V2DayBuckets                                  map[string]int
 	V2LoadedAt                                    time.Time
 	V2RecallStartedAt                             string
-	DayItems                                      []T
-	DayList                                       ui.ListState
-	DayTotal                                      int
-	DayNextCursor                                 string
-	DayHasMore                                    bool
-	DayLoading                                    bool
-	DayError                                      string
-	DayRequest                                    uint64
-	DayCancel                                     context.CancelFunc
 }
 
 type HeatmapCell struct {
@@ -192,13 +182,6 @@ type Hydration[T any] struct {
 	Events, History     []Event
 	More, HistoryLoaded bool
 	Projects            []api.ProjectSummary
-}
-
-type DayPage[T any] struct {
-	Items      []T
-	Total      int
-	NextCursor string
-	HasMore    bool
 }
 
 type RecallGroup struct {

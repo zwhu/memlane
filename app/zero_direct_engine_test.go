@@ -715,7 +715,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	requiref(t, !(q2.Loading), "P1-1 VIOLATION: unrelated project p2 q.Loading stuck true after InvalidateReading(ds-1)")
 	// Verify p2 can immediately be polled again and loads cleanly.
 	a1.loadProjectQueue(q2, p2)
-	drainReading(t, updates1, func() bool { return !q2.Loading && q2.PendingDocumentsCount == 2 })
+	drainReading(t, updates1, func() bool { return !q2.Loading && q2.InboxPending == 2 })
 
 	// --- 3. P1-2: transitional project B does not block overview for verified A ---
 	var overviewHits atomic.Int32

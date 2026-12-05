@@ -367,7 +367,6 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 // Keep the knowledge pane intact while showing the source in its actual record tab.
 func (a *App) openSourceRecord(origin *pane, knowledge, session Item, page *SessionHistoryPage) {
 	location := a.readingLocation()
-	a.cancelTitles(origin)
 	cancelPaneLoad(origin)
 	origin.Loading = false
 	a.epoch++

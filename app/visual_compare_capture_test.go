@@ -555,7 +555,6 @@ func TestCaptureGraphStatesScreenshots(t *testing.T) {
 		ls := locApp.state()
 		ls.Loaded = true
 		ls.Knowledge.Initialized = true
-		ls.Knowledge.V2Mode = true
 		ls.Knowledge.HasPrev = true
 		ls.Knowledge.TotalFiltered = 126
 		ls.Items = []Item{

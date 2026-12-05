@@ -139,16 +139,12 @@ func TestProfileExportEnvelopeKeepsInnerCodeAndSavedSource(t *testing.T) {
 func TestUserProfileAntigravityDisplaysGeminiAppAndAllowsAutomaticImport(t *testing.T) {
 	called := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/profiles") {
-			http.NotFound(w, r)
-			return
-		}
 		select {
 		case called <- r.Method + " " + r.URL.Path:
 		default:
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"profiles":[{"instance_id":"antigravity-test","kind":"antigravity","name":"Gemini App","status":"queued","can_generate":true}],"prompt":"p"}`)
+		fmt.Fprint(w, `{"profile":{"source":"antigravity-test","kind":"antigravity","name":"Gemini App","status":"queued","can_generate":true}}`)
 	}))
 	defer server.Close()
 	key := filepath.Join(t.TempDir(), "manager-token")
@@ -181,7 +177,7 @@ func TestUserProfileAntigravityDisplaysGeminiAppAndAllowsAutomaticImport(t *test
 	case <-time.After(2 * time.Second):
 		t.Fatal("automatic import update callback missing")
 	}
-	requiref(t, got == "POST /api/user-profiles/antigravity-test/generate", "expected enabled automatic import request, got %q", got)
+	requiref(t, got == "POST /api/profiles/antigravity-test/import", "expected enabled automatic import request, got %q", got)
 }
 
 func TestUserProfileV4UnifiedMarkdownFormatsAndVerbatimCopy(t *testing.T) {

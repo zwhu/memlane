@@ -1,12 +1,78 @@
 package app
 
 import (
+	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 )
+
+type readingKey struct{ Identity, Dataset, ID, Version string }
+
+func readingIdentityPair(c Client) (full, base string, err error) {
+	return settings.ReadingIdentityPair(c.Config, c.PolicyRevision)
+}
+
+func readingIdentity(c Client) (string, error) {
+	full, _, err := readingIdentityPair(c)
+	return full, err
+}
+
+func keyForReading(identity string, i Item, catalogGeneration string) readingKey {
+	version := ""
+	if i.Document != nil {
+		version = i.Document.ContentHash + "/" + i.Document.Updated
+	}
+	if version == "/" || version == "" {
+		version = "catalog/" + catalogGeneration
+	}
+	return readingKey{identity, i.Dataset, i.ID, version}
+}
+
+func readDocumentItem(ctx context.Context, client Client, i Item) (Item, error) {
+	if err := ctx.Err(); err != nil {
+		return i, err
+	}
+	if _, err := readingIdentity(client); err != nil {
+		return i, err
+	}
+	result, err := client.read(ctx, i)
+	if err != nil {
+		return i, err
+	}
+	if _, err := readingIdentity(client); err != nil {
+		return i, err
+	}
+	result.ReadingState = "ready"
+	return result, nil
+}
+
+func (a *App) readingGeneration(s *pane) string { return fmt.Sprintf("%d/%d", a.epoch, s.request) }
+
+func (a *App) SetReadingPolicyRevision(revision string) {
+	if a.Client.PolicyRevision == revision {
+		return
+	}
+	a.Client.PolicyRevision = revision
+	a.syncReadingIdentity()
+}
+
+func (a *App) handleReadingFailure(i Item, err error) {
+	if !readingUnavailable(err) {
+		return
+	}
+	a.withdrawCommonEditor(i.Dataset)
+	status, ok := httpStatusCode(err)
+	if (ok && status == 401) || strings.Contains(err.Error(), "identity changed") || strings.Contains(err.Error(), "credential unavailable") {
+		appShellAdapter{a}.InvalidateReading()
+		return
+	}
+	a.unavailableReadingItem(i)
+}
 
 func (a *App) cachedBaseReadingIdentity() string {
 	endpointURL, tokenFile, _ := settings.EffectiveReadingEndpoint(a.Client.Config)
@@ -68,7 +134,6 @@ func (a *App) applyReadingIdentity(identity, base string, err error) bool {
 		a.readingIdentity = identity
 		a.epoch++
 		for _, s := range a.panes {
-			a.cancelTitles(s)
 			if s.cancel != nil {
 				s.cancel()
 			}

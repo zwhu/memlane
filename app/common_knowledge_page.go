@@ -163,27 +163,14 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 			appFooter(c, "通用记忆分页栏").Padding(0, sp4).Gap(sp2).Children(func() {
 				homeText(c, projectListStatus(s), homeMeta)
 				ui.Spacer(c)
-				pageNum, prevDisabled := s.Offset/30+1, s.Offset == 0 || s.Loading
-				if s.CommonV2Mode {
-					pageNum, prevDisabled = s.CommonPageIndex+1, (s.CommonPageIndex == 0 && !s.CommonHasPrev) || s.Loading
-				}
+				pageNum, prevDisabled := s.CommonPageIndex+1, (s.CommonPageIndex == 0 && !s.CommonHasPrev) || s.Loading
 				v4SmallButton(c, "上一页", nil, func() {
-					if s.CommonV2Mode {
-						a.stepCommonKnowledge(s, -1)
-					} else {
-						s.Offset = max(0, s.Offset-30)
-						a.load(s)
-					}
+					a.stepCommonKnowledge(s, -1)
 				}).Disabled(prevDisabled)
 				ui.Text(c, fmt.Sprint(pageNum)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
 				v4SmallButton(c, "下一页", nil, func() {
-					if s.CommonV2Mode {
-						a.stepCommonKnowledge(s, 1)
-					} else {
-						s.Offset += 30
-						a.load(s)
-					}
-				}).Disabled(!s.More || s.Loading || (s.CommonV2Mode && s.CommonNextCursor == ""))
+					a.stepCommonKnowledge(s, 1)
+				}).Disabled(!s.More || s.Loading || s.CommonNextCursor == "")
 			})
 		})
 	}, func() {
@@ -255,7 +242,7 @@ func (a *App) commonListItem(c *ui.Context, s *pane, i Item, index int, selected
 		switch {
 		case i.ReadingState == "failed":
 			homeText(c, "标题读取失败", homeMeta)
-			v4SmallButton(c, "重试读取", nil, func() { a.retryReadingTitle(s, i) })
+			v4SmallButton(c, "重试读取", nil, func() { a.selectItem(s, i) })
 		case preview == "":
 			ui.Column(c).FillWidth().MinHeight(38).Gap(8).Justify(ui.Center).Children(func() {
 				ui.Box(c).FillWidth().Height(11).Radius(radiusSmall).Background(tok.Fill2)

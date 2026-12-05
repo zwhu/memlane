@@ -296,7 +296,7 @@ func (a *App) projectReading(c *ui.Context) {
 				a.itemList(c, s, false)
 			})
 			totalRaw := max(len(s.RawCatalog), len(s.Items))
-			renderReadingCountFooter(c, "原始记录加载状态", len(s.Items), totalRaw, s.Loaded, s.More, s.Error != "", s.RawV2Mode)
+			renderReadingCountFooter(c, "原始记录加载状态", len(s.Items), totalRaw, s.Loaded, s.More, s.Error != "", true)
 		})
 	}, func() { a.projectDetail(c, s) })
 }

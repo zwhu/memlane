@@ -300,59 +300,6 @@ func TestProjectCodeGraphEmptyDoesNotStartWork(t *testing.T) {
 	}
 }
 
-func TestProjectTitlePreparationKeepsFullSentenceWithoutRawRows(t *testing.T) {
-	title := strings.Repeat("Long technical sentence ", 15) + "ends here."
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{
-			"dataset_id":  "dataset",
-			"document_id": "doc",
-			"content":     "# Session learning (session s)\n\n" + title,
-			"mime_type":   "text/markdown",
-		})
-	}))
-	defer server.Close()
-	a := New(Config{ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Dataset: "dataset"}}}, nil)
-	a.page = "知识"
-	updates := make(chan func(), 10)
-	a.Update = func(fn func()) { updates <- fn }
-	d := lessonDocument()
-	s := a.state()
-	s.Items = []Item{{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Document: &d}}
-	a.startTitles(s)
-	drainReading(t, updates, func() bool { return s.Items[0].ReadingState != "pending" })
-	require(t, !(s.Items[0].Title != title || s.Items[0].Body != ""), "project title truncated before visual layout, or raw copied into row")
-}
-
-func TestSessionTitlesPreloadBeforeSelectionAndReuseTitleOnlyCache(t *testing.T) {
-	var reads atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reads.Add(1)
-		writeJSON(w, SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: SessionDetail{Session: Session{ID: "codex_session", Dataset: "dataset", User: "owner"}, Count: 1, ToolCount: 1, QAs: []QA{{Question: "自动载入会话的可读标题", Answer: "Private answer"}}, Traces: []Trace{{ID: "private-tool"}}}})
-	}))
-	defer server.Close()
-	a := New(Config{ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Dataset: "dataset"}}}, nil)
-	a.page = "知识"
-	a.kind = "原始记录"
-	updates := make(chan func(), 10)
-	a.Update = func(fn func()) { updates <- fn }
-	session := Session{ID: "codex_session", Dataset: "dataset", User: "owner"}
-	s := a.state()
-	s.Items = []Item{{ID: session.ID, Dataset: session.Dataset, Kind: "会话", Title: session.ID, Session: &session}}
-	for round := 0; round < 2; round++ {
-		// Wait for this round's callback, including the title-cache hit.
-		s.Items[0].ReadingState = ""
-		a.startTitles(s)
-		drainReading(t, updates, func() bool { return s.Items[0].ReadingState != "pending" })
-		require(t, !(s.Selected != nil || s.Items[0].Title != "自动载入会话的可读标题" || s.Items[0].Body != "" || s.Items[0].Detail != nil), "title requires selection or raw leaked into list")
-	}
-	requiref(t, reads.Load() == 1, "cached title fetched again: %d", reads.Load())
-	a.titles.mu.Lock()
-	defer a.titles.mu.Unlock()
-	for _, entry := range a.titles.cache {
-		require(t, !(entry.item.Detail != nil || entry.item.Body != ""), "session preheat retained answers or tools")
-	}
-}
-
 func TestRawFilterReturnRefreshesCachedAllWithoutDroppingReading(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -381,7 +328,6 @@ func TestRawFilterReturnRefreshesCachedAllWithoutDroppingReading(t *testing.T) {
 	all.ListScroll.Y = 42
 	t.Cleanup(func() {
 		for _, pane := range a.panes {
-			a.cancelTitles(pane)
 			if pane.cancel != nil {
 				pane.cancel()
 			}

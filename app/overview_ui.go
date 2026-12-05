@@ -33,7 +33,7 @@ func (a *App) initOverview() {
 	adapter := appShellAdapter{app: a}
 	a.overview = appoverview.NewOf(appoverview.DepsOf[Item]{
 		Dispatcher: adapter, Router: adapter, Fence: adapter, Theme: adapter,
-		FetchDay: a.overviewDayFetcher, FetchActivity: a.overviewActivityFetcher,
+		FetchActivity: a.overviewActivityFetcher,
 		FetchSearchHistory: func() func(context.Context) ([]overviewEvent, error) { return a.Client.overviewSearchHistory },
 		Projects:           a.overviewProjectRefs,
 		CanDispatch:        func() bool { return a.Update != nil },
@@ -42,19 +42,18 @@ func (a *App) initOverview() {
 		ValidateReading:    a.syncReadingIdentity,
 		FirstUseFiles:      func() (string, string) { return a.Config.ClientStateFile, a.Config.ConfigFile },
 		Diagnostics:        func() appoverview.DiagnosticSource { return overviewDiagnosticSource(a.Config) },
-		ErrorMessage:       settings.ControlUserError, ReadingDenied: readingUnavailable, InvalidCursor: isControlInvalidCursor,
+		ErrorMessage:       settings.ControlUserError, ReadingDenied: readingUnavailable,
 		BootstrapTimeout:   func() time.Duration { return overviewLoadTimeout },
 		ActivityTimeout:    func() time.Duration { return overviewActivityTimeout },
 		OnBootstrapSettled: a.onOverviewBootstrapSettled,
 		OnBootstrapApplied: func(snapshot appoverview.Hydration[Item]) {
 			a.overviewFirstUse.FallbackDays = snapshot.FirstUseDays
-			a.recentScope = ""
 			a.applyOverviewV2ProjectSummaries(snapshot.Projects)
 		},
 		Reload:   func() { a.loadOverview(true) },
 		Describe: describeOverviewItem, ItemDate: overviewItemDate, WithdrawItem: clearUnavailableItem,
-		OpenItem: a.openOverviewItem, RetryTitle: a.retryRecentTitle, OpenRecalled: a.openRecalledCards,
-		SourceName: a.overviewSourceName, PrepareTitles: a.startRecentTitles,
+		OpenItem: a.openOverviewItem, OpenRecalled: a.openRecalledCards,
+		SourceName: a.overviewSourceName,
 		RenderAgentIcon: func(c *ui.Context, item Item) { agentLogo(c, recentAgentIcon(item), 20) },
 		RenderItemBadges: func(c *ui.Context, item Item) {
 			v4RecallChip(c, item)
@@ -136,32 +135,6 @@ func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) f
 	}
 }
 
-func (a *App) overviewDayFetcher() func(context.Context, string, string) (appoverview.DayPage[Item], error) {
-	control, ok := a.accessClient()
-	recallStartedAt := a.overviewState.V2RecallStartedAt
-	return func(ctx context.Context, day, cursor string) (appoverview.DayPage[Item], error) {
-		var result appoverview.DayPage[Item]
-		if !ok {
-			return result, errors.New("控制面服务不可用，请确认服务已启动")
-		}
-		client, err := newAppAPIClient(control)
-		if err != nil {
-			return result, err
-		}
-		resp, err := client.OverviewDay(ctx, day, api.KnowledgePageOptions{Cursor: cursor, Limit: 30})
-		if err != nil {
-			return result, err
-		}
-		for _, row := range resp.Items {
-			if catalogItemDocID(row) != "" {
-				result.Items = append(result.Items, catalogItemToItem(row, recallStartedAt))
-			}
-		}
-		result.Total, result.NextCursor, result.HasMore = resp.TotalCount, resp.NextCursor, resp.HasMore
-		return result, nil
-	}
-}
-
 func (a *App) overviewActivityFetcher() func(context.Context) (appoverview.ActivityPage, error) {
 	control, hasControl := a.accessClient()
 	client := a.Client
@@ -214,9 +187,6 @@ func (a *App) overviewFirstUseDays(now time.Time) (int, error, bool) {
 func (a *App) overviewScope() string { return a.overviewPageController().Scope() }
 func (a *App) startOverviewActivity() <-chan struct{} {
 	return a.overviewPageController().LoadActivity()
-}
-func (a *App) loadOverviewDay(day string, appendMore bool) {
-	a.overviewPageController().LoadDay(day, appendMore)
 }
 func (a *App) selectOverviewDay(day string) { a.overviewPageController().SelectDay(day) }
 func (a *App) overviewDisplayedRows(now time.Time) []Item {

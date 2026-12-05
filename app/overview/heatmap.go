@@ -25,7 +25,7 @@ func (a *ControllerOf[T]) RenderHeatmap(c *ui.Context, now time.Time) {
 	}
 	knowledge, raw := "—", "—"
 	if v.Loaded {
-		if v.V2Mode {
+		if v.V2TotalKnowledge > 0 || len(v.Snapshot.Knowledge) == 0 {
 			knowledge = fmt.Sprint(v.V2TotalKnowledge)
 		} else {
 			knowledge = fmt.Sprint(len(v.Snapshot.Knowledge))

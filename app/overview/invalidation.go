@@ -66,10 +66,6 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 		v.ActivityError = ""
 		v.HistoryError = ""
 		v.RecallError = ""
-		v.DayItems = nil
-		v.DayNextCursor = ""
-		v.DayHasMore = false
-		v.DayTotal = 0
 		v.V2DayBuckets = nil
 		v.V2TotalKnowledge = 0
 		v.Events = nil
@@ -78,18 +74,6 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 		v.ActivityLoaded = false
 		v.More = false
 	} else {
-		if len(v.DayItems) > 0 {
-			keptDay := make([]T, 0, len(v.DayItems))
-			for _, i := range v.DayItems {
-				if !api.SameDataset(a.Describe(i).Dataset, dataset) {
-					keptDay = append(keptDay, i)
-				}
-			}
-			v.DayItems = keptDay
-			v.DayNextCursor = ""
-			v.DayHasMore = false
-		}
-		v.DayTotal = len(v.DayItems)
 		v.V2DayBuckets = nil
 		v.V2TotalKnowledge = 0
 		v.Snapshot.Raw = 0
@@ -188,5 +172,4 @@ func (a *ControllerOf[T]) CancelAll() {
 	v.Generation++
 	v.Loading = false
 	a.CancelActivity()
-	a.cancelDay()
 }

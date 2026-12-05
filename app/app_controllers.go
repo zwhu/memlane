@@ -56,20 +56,14 @@ type graphController struct {
 
 func (c *graphController) invalidateReading(dataset string) { c.InvalidateReading(dataset) }
 
-// readingController owns reading panes, title cache, reading identity tracking,
-// reading revisions, and recent-title hydration state.
+// readingController owns reading panes, reading identity tracking, and reading revisions.
 type readingController struct {
-	titles                *ReadingTitles
 	detailChunks          *detailChunkCache
 	readingIdentity       string
 	nextViewIdentityCheck time.Time
 	baseReadingIdentity   string
 	baseIdentityURL       string
 	baseIdentityTokenFile string
-	recentCancel          context.CancelFunc
-	recentCtx             context.Context
-	recentRequest         uint64
-	recentScope           string
 	readingRevisions      map[string]uint64
 	panes                 map[string]*pane
 	recent                []Item
@@ -77,7 +71,6 @@ type readingController struct {
 
 func (c *readingController) initReading(client Client) {
 	c.panes = map[string]*pane{}
-	c.titles = newReadingTitles()
 	c.detailChunks = newDetailChunkCache()
 	if full, base, err := readingIdentityPair(client); err == nil {
 		c.readingIdentity = full
@@ -108,12 +101,6 @@ func (c *readingController) paneFor(key string) *pane {
 	}
 	return s
 }
-func (c *readingController) cancelRecentTitles() {
-	if c.recentCancel != nil {
-		c.recentCancel()
-		c.recentRequest++
-	}
-}
 func (c *readingController) cancelAndResetPanes() {
 	for _, state := range c.panes {
 		if state.cancel != nil {
@@ -126,9 +113,6 @@ func (c *readingController) cancelAndResetPanes() {
 	c.panes = map[string]*pane{}
 }
 func (c *readingController) invalidateReading(dataset string) {
-	if c.titles != nil {
-		c.titles.Invalidate(dataset)
-	}
 	spellings := map[string]bool{dataset: true}
 	collect := func(ds string) {
 		if dataset != "" && api.SameDataset(ds, dataset) {
@@ -142,12 +126,6 @@ func (c *readingController) invalidateReading(dataset string) {
 			delete(c.readingRevisions, key)
 		}
 	}
-	c.recentScope = ""
-	if c.recentCancel != nil {
-		c.recentCancel()
-		c.recentCancel = nil
-	}
-	c.recentRequest++
 	if dataset == "" {
 		c.recent = nil
 	} else if len(c.recent) > 0 {

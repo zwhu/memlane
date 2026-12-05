@@ -205,9 +205,6 @@ func TestRoutes(t *testing.T) {
 			func(c *Client) (any, error) {
 				return c.OverviewBootstrap(ctx, OverviewOptions{Days: 7, RecentLimit: 4, RecallLimit: 3, SearchLimit: 5})
 			}},
-		{"GET", "/api/overview/day?day=2026-01-01&limit=10", 200,
-			``, `{"day":"2026-01-01","total_filtered":1}`,
-			func(c *Client) (any, error) { return c.OverviewDay(ctx, "2026-01-01", KnowledgePageOptions{Limit: 10}) }},
 		{"GET", "/api/projects", 200,
 			``, `{"projects":[{"id":"p","overrides":{"agent":{"agent_id":"agent","access":"read"}},"inbox_failed":1,"last_error":"failed"}]}`,
 			func(c *Client) (any, error) { return c.ListProjects(ctx) }},

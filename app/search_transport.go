@@ -2,23 +2,13 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/zwhu/memlane/app/api"
 	appsearch "github.com/zwhu/memlane/app/search"
 	"github.com/zwhu/memlane/app/settings"
 )
-
-var lexicalSearchSoftTimeout = 3 * time.Second
-
-func keywordMatch(i Item, query string) bool {
-	title, body := searchRowText(i)
-	return appsearch.KeywordMatch(title, body, query)
-}
 
 func searchHitText(i Item, query string) (string, string) {
 	title, preview := searchRowText(i)
@@ -28,72 +18,9 @@ func searchHitText(i Item, query string) (string, string) {
 	return title, appsearch.HitExcerpt(preview, query)
 }
 
-type searchLaneResult struct {
-	Metadata, Keyword, Semantic                []Item
-	MetadataOK, KeywordOK, SemanticOK          bool
-	MetadataError, KeywordError, SemanticError error
-	KeywordTimedOut                            bool
-}
-
-func (r searchLaneResult) err() error {
-	return errors.Join(r.MetadataError, r.KeywordError, r.SemanticError)
-}
-func (r searchLaneResult) hasAnySuccess() bool { return r.MetadataOK || r.KeywordOK || r.SemanticOK }
-
-func (r searchLaneResult) message() string {
-	switch {
-	case r.KeywordTimedOut && (r.MetadataOK || r.SemanticOK):
-		if r.SemanticError != nil && !r.MetadataOK {
-			return "词法全文检索超时，请稍后重试"
-		}
-		return "词法全文检索超时，已展示元数据与语义结果"
-	case r.MetadataOK && r.KeywordError != nil && r.SemanticError != nil:
-		return "语义与词法检索暂不可用，已展示元数据匹配"
-	case r.KeywordError != nil && r.SemanticError != nil:
-		return "搜索失败"
-	case r.SemanticError != nil:
-		return "暂时只能按关键词查找"
-	case r.KeywordError != nil:
-		return "暂时无法按关键词匹配"
-	case r.MetadataError != nil && !r.KeywordOK && !r.SemanticOK:
-		return settings.ControlUserError(r.MetadataError)
-	default:
-		return ""
-	}
-}
-
-func (r searchLaneResult) rows(query string) []Item {
-	rows, seen := []Item{}, map[string]bool{}
-	add := func(i Item, match string) {
-		if seen[i.Key()] {
-			return
-		}
-		i.SearchMatch, seen[i.Key()] = match, true
-		rows = append(rows, i)
-	}
-	for _, i := range r.Metadata {
-		add(i, "关键词匹配")
-	}
-	for _, i := range r.Keyword {
-		if keywordMatch(i, query) {
-			add(i, "关键词匹配")
-		}
-	}
-	for _, i := range r.Semantic {
-		match := "语义相关"
-		if keywordMatch(i, query) {
-			match = "关键词匹配"
-		}
-		add(i, match)
-	}
-	return rows
-}
+type searchLaneResult struct{}
 
 func (c Client) search(ctx context.Context, projects []Project, q string, filters ...string) ([]Item, error) {
-	return c.searchType(ctx, projects, q, "CHUNKS", filters...)
-}
-
-func (c Client) searchType(ctx context.Context, projects []Project, q, searchType string, filters ...string) ([]Item, error) {
 	validDataset := map[string]bool{}
 	for _, p := range projects {
 		if p.Dataset != "" {
@@ -118,7 +45,7 @@ func (c Client) searchType(ctx context.Context, projects []Project, q, searchTyp
 	if filter == "原始材料" {
 		apiFilter = "raw"
 	}
-	req := api.SearchRequest{Query: q, Filter: apiFilter, Limit: 30, Semantic: searchType != "CHUNKS_LEXICAL"}
+	req := api.SearchRequest{Query: q, Filter: apiFilter, Limit: 30, Semantic: true}
 	if len(projects) == 1 {
 		req.DatasetID = projects[0].Dataset
 	}
@@ -197,48 +124,10 @@ func (c Client) searchType(ctx context.Context, projects []Project, q, searchTyp
 	return items, nil
 }
 
-func (c Client) searchLanes(ctx context.Context, projects []Project, query string, previous searchLaneResult) searchLaneResult {
-	r := previous
-	var wg sync.WaitGroup
-	if !r.KeywordOK {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r.Keyword, r.KeywordError = c.searchType(ctx, projects, query, "CHUNKS_LEXICAL")
-			r.KeywordOK = r.KeywordError == nil
-		}()
-	}
-	if !r.SemanticOK {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r.Semantic, r.SemanticError = c.search(ctx, projects, query)
-			r.SemanticOK = r.SemanticError == nil
-		}()
-	}
-	wg.Wait()
-	return r
-}
-
-func searchScopeTargets(projects []Project, scope string) (projectID, datasetID string, allowed map[string]bool) {
-	if len(projects) == 1 {
-		if scope == "@common" {
-			datasetID = projects[0].Dataset
-		} else if scope != "" {
-			projectID = projects[0].ID
-		}
-	}
-	allowed = make(map[string]bool, len(projects))
-	for _, p := range projects {
-		allowed[p.Dataset] = true
-	}
-	return
-}
-
 func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult] {
 	projects, client := a.searchCatalog(scope), a.Client
 	control, hasControl := a.accessClient()
-	recallStartedAt, page := a.overviewState.V2RecallStartedAt, a.searchPage
+	page := a.searchPage
 	if hasControl {
 		page.ClientFactory = func() (appsearch.Searcher, error) {
 			if _, err := readingIdentity(Client{Config: client.Config}); err != nil {
@@ -249,108 +138,15 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 	}
 	modern := page.APIFetcher(scope)
 	return func(ctx context.Context, query string, previous searchLaneResult, publish func(appsearch.Publication[Item, searchLaneResult])) {
-		publishRows := func(seq uint64, lanes searchLaneResult, rows []Item, err error, done bool) {
-			msg := ""
-			if err != nil {
-				if query == "" {
-					msg = "最近内容读取失败：" + settings.ControlUserError(err)
-				} else if done || lanes.KeywordTimedOut {
-					msg = lanes.message()
-				}
-			}
-			publish(appsearch.Publication[Item, searchLaneResult]{Sequence: seq, Lanes: lanes, Rows: rows, Err: err, Message: msg,
-				Loaded: err == nil || query != "" && lanes.hasAnySuccess(), Done: done})
-		}
 		if len(projects) == 0 {
-			publishRows(1, searchLaneResult{MetadataOK: true, SemanticOK: true, KeywordOK: true}, []Item{}, nil, true)
+			publish(appsearch.Publication[Item, searchLaneResult]{Sequence: 1, Rows: []Item{}, Loaded: true, Done: true})
 			return
 		}
-		if query == "" {
-			if !hasControl {
-				publishRows(1, searchLaneResult{}, nil, fmt.Errorf("控制面服务不可用，无法加载最近记忆"), true)
-				return
-			}
-			modern(ctx, query, previous, publish)
+		if !hasControl {
+			err := fmt.Errorf("控制面服务不可用，无法加载最近记忆")
+			publish(appsearch.Publication[Item, searchLaneResult]{Sequence: 1, Err: err, Message: settings.ControlUserError(err), Done: true})
 			return
 		}
-		if hasControl {
-			if err := control.requireReadingContract(ctx); err != nil {
-				if isControlNotFound(err) {
-					modern(ctx, query, previous, publish)
-					return
-				}
-				publishRows(1, searchLaneResult{MetadataError: err}, nil, err, true)
-				return
-			}
-			if useGateway, err := control.probeFeature(ctx, "async_capture"); err != nil {
-				publishRows(1, searchLaneResult{MetadataError: err}, nil, err, true)
-				return
-			} else if useGateway {
-				modern(ctx, query, previous, publish)
-				return
-			}
-			projectID, datasetID, allowedDatasets := searchScopeTargets(projects, scope)
-			var mu sync.Mutex
-			var seq uint64
-			lanes := previous
-			publishProgressive := func(done bool) {
-				mu.Lock()
-				seq++
-				mySeq, snap := seq, lanes
-				mu.Unlock()
-				publishRows(mySeq, snap, snap.rows(query), snap.err(), done)
-			}
-			var wg sync.WaitGroup
-			if !lanes.MetadataOK {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					path := queryPath("/api/search", "q", query, "filter", "all", "limit", "30", "project_id", projectID, "dataset_id", datasetID)
-					resp, err := doControlJSON[api.SearchResponse](control, ctx, "GET", path, nil, controlPageLimitBytes)
-					var items []Item
-					if err == nil {
-						for _, row := range resp.Items {
-							if catalogItemDocID(row.CatalogItem) != "" && allowedDatasets[row.DatasetID] {
-								items = append(items, catalogItemToItem(row.CatalogItem, recallStartedAt))
-							}
-						}
-					}
-					mu.Lock()
-					lanes.Metadata, lanes.MetadataError, lanes.MetadataOK = items, err, err == nil
-					mu.Unlock()
-					publishProgressive(false)
-				}()
-			}
-			if !lanes.SemanticOK {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					items, err := client.search(ctx, projects, query)
-					mu.Lock()
-					lanes.Semantic, lanes.SemanticError, lanes.SemanticOK = items, err, err == nil
-					mu.Unlock()
-					publishProgressive(false)
-				}()
-			}
-			if !lanes.KeywordOK {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					lexCtx, lexCancel := context.WithTimeout(ctx, lexicalSearchSoftTimeout)
-					items, err := client.searchType(lexCtx, projects, query, "CHUNKS_LEXICAL")
-					timedOut := err != nil && ctx.Err() == nil && (lexCtx.Err() == context.DeadlineExceeded || strings.Contains(err.Error(), context.DeadlineExceeded.Error()))
-					lexCancel()
-					mu.Lock()
-					lanes.Keyword, lanes.KeywordError, lanes.KeywordOK, lanes.KeywordTimedOut = items, err, err == nil, timedOut
-					mu.Unlock()
-					publishProgressive(false)
-				}()
-			}
-			wg.Wait()
-			publishProgressive(true)
-			return
-		}
-		lanes := client.searchLanes(ctx, projects, query, previous)
-		publishRows(1, lanes, lanes.rows(query), lanes.err(), true)
+		modern(ctx, query, previous, publish)
 	}
 }

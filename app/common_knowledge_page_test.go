@@ -707,7 +707,7 @@ func TestScalingP1CommonKnowledgeCursorV2AndO1DeleteVerify(t *testing.T) {
 	s := a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading })
 
-	requiref(t, !(!s.CommonV2Mode || len(s.Items) != 1 || s.Items[0].ID != "c-1" || s.Items[0].BodyLoaded), "unexpected common v2 page 1: mode=%v items=%+v", s.CommonV2Mode, s.Items)
+	requiref(t, !(len(s.Items) != 1 || s.Items[0].ID != "c-1" || s.Items[0].BodyLoaded), "unexpected common v2 page 1: items=%+v", s.Items)
 	// Cursor forward to page 2.
 	s.CommonCursors = []string{"", s.CommonNextCursor}
 	s.CommonPageIndex = 1

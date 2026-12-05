@@ -38,9 +38,9 @@ func (a *App) trayTodayMemoryStatus(now time.Time) (int, bool) {
 	if !monitorHas && !overviewHas {
 		return 0, false
 	}
-	totalCount := len(v.Snapshot.Knowledge)
-	if v.V2Mode {
-		totalCount = v.V2TotalKnowledge
+	totalCount := v.V2TotalKnowledge
+	if totalCount == 0 && len(v.Snapshot.Knowledge) > 0 {
+		totalCount = len(v.Snapshot.Knowledge)
 	}
 	key := trayTodayCacheKey{
 		gen: v.Generation, loaded: v.Loaded, knowledgeCount: totalCount, day: day,

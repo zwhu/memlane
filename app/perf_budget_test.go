@@ -113,8 +113,8 @@ func perfFixture(t *testing.T) *App {
 	s.Loaded = true
 	s.Knowledge.Initialized = true
 	s.Knowledge.CountsLoaded = true
-	s.Knowledge.Catalog = items
-	a.reorderKnowledge(s)
+	s.Items = append([]Item(nil), items[:min(knowledgeBatch, len(items))]...)
+	s.More = len(s.Items) < len(items)
 	s.Selected = &s.Items[0]
 	a.navigate("总览", 0)
 	return a
@@ -384,13 +384,12 @@ func TestSwitchProjectToOverviewIsPaintOnlyAndZeroTitleStorm(t *testing.T) {
 
 	// Switch back to Overview via sidebar click: no title goroutine/Update storm, Overview
 	// animations launch cleanly and advance purely on paint-only frames until settling.
-	prevReq := a.recentRequest
 	updateCalls.Store(0)
 	if err := tt.Click("总览"); err != nil {
 		t.Fatalf("click overview: %v", err)
 	}
 	requiref(t, a.page == "总览", "expected page 总览, got %q", a.page)
-	requiref(t, !(a.recentRequest != prevReq || updateCalls.Load() != 0), "returning to overview restarted ready titles: req %d->%d updates=%d", prevReq, a.recentRequest, updateCalls.Load())
+	requiref(t, updateCalls.Load() == 0, "returning to overview triggered unexpected updates=%d", updateCalls.Load())
 	requiref(t, !(a.overviewState.HeatmapGrowStart.IsZero()), "expected heatmapGrowStart to latch on frame 1")
 	imgStart := tt.Image()
 
@@ -663,7 +662,7 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 	coldReady := time.Since(tStart)
 
 	requiref(t, !(overviewV2Calls.Load() != 1 || v1BootstrapCalls.Load() != 0 || legacyDataCalls.Load() != 0), "expected overviewV2=1 v1=0 legacy=0, got v2=%d v1=%d legacy=%d", overviewV2Calls.Load(), v1BootstrapCalls.Load(), legacyDataCalls.Load())
-	requiref(t, !(!a.overviewState.V2Mode || a.overviewState.V2TotalKnowledge != scaleKnowledgeCount || len(a.overviewState.Snapshot.Knowledge) != 20), "unexpected 50k overview v2 state: mode=%v total=%d recent=%d", a.overviewState.V2Mode, a.overviewState.V2TotalKnowledge, len(a.overviewState.Snapshot.Knowledge))
+	requiref(t, !(a.overviewState.V2TotalKnowledge != scaleKnowledgeCount || len(a.overviewState.Snapshot.Knowledge) != 20), "unexpected 50k overview v2 state: total=%d recent=%d", a.overviewState.V2TotalKnowledge, len(a.overviewState.Snapshot.Knowledge))
 	checkf(t, !(!raceDetectorEnabled && coldReady > 150*time.Millisecond), "50k cold-start Overview ready time %v exceeds 150ms budget", coldReady)
 
 	// 2. Navigate to Project Knowledge and paginate deeply past 300 items (15 pages = 450 items -> capped at 300).
@@ -675,7 +674,7 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 		a.appendKnowledgeBatch(s)
 		drainReading(t, updates, func() bool { return !s.Knowledge.Appending })
 	}
-	requiref(t, !(len(s.Items) != maxActiveListItems || len(s.Knowledge.Catalog) != 0), "expected 50k sliding window=%d and empty client catalog, got items=%d catalog=%d", maxActiveListItems, len(s.Items), len(s.Knowledge.Catalog))
+	requiref(t, len(s.Items) == maxActiveListItems, "expected 50k sliding window=%d, got items=%d", maxActiveListItems, len(s.Items))
 
 	// 3. Prepare 256 KiB virtualized User Profile body.
 	var profileBuf strings.Builder

@@ -134,9 +134,6 @@ func (a *App) openRecalledCards(event RecallEvent, dataset, kind string) {
 		s.Knowledge.RecallAgentID = event.AgentID
 		s.Knowledge.RecallEventID = event.ID
 		s.Knowledge.Detail = false
-		if !s.Knowledge.V2Mode {
-			a.reorderKnowledge(s)
-		}
 		a.loadKnowledgeFeed(s)
 		return
 	}

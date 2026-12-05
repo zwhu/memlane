@@ -717,7 +717,7 @@ func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 	a.runUnifiedSearch(false)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
 
-	requiref(t, capCalls.Load() >= 3, "shared contract checks must not cache a 401, got %d probes", capCalls.Load())
+	requiref(t, capCalls.Load() >= 2, "shared contract checks must not cache a 401, got %d probes", capCalls.Load())
 
 	// 3. Also test v1 bootstrap / message-summary 403 when /api/capabilities returns 404.
 	capStatus.Store(http.StatusNotFound)

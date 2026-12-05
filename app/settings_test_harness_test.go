@@ -12,8 +12,6 @@ import (
 	"github.com/zwhu/memlane/app/settings"
 )
 
-type BacklogJob = settings.BacklogJob
-
 type ServiceMonitorSnapshot = settings.ServiceMonitorSnapshot
 
 type MonitoredProcess = settings.MonitoredProcess
@@ -63,7 +61,6 @@ func projectQueueFixture() (*App, *ProjectQueueState) {
 	a.settingsOrigin = &readingLocation{Page: "知识", ProjectID: "p"}
 	p := a.access.Directory.Projects[0]
 	q := a.projectQueueStateFor(p)
-	q.BacklogLoaded = true
 	q.Loaded, q.InboxPending, q.InboxFailed = true, 2, 1
 	return a, q
 }

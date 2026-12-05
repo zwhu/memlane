@@ -66,79 +66,18 @@ func knowledgeBasisTag(c *ui.Context, i Item) {
 	}
 }
 
-func sortKnowledgeRows(rows []Item, byRecalls bool) {
-	reading.SortByRecalls(rows, byRecalls, Item.Key, func(i Item) string { return i.Date }, func(i Item) int64 {
-		if i.RecallStats == nil {
-			return -1
-		}
-		return i.RecallStats.Count
-	})
-}
-
-func (a *App) knowledgeBaseRows(s *pane) []Item {
-	rows := s.Knowledge.Catalog
-	if len(rows) == 0 && len(s.Items) > 0 {
-		rows = s.Items
-	}
-	return reading.FilterKnowledge(rows, reading.KnowledgeFilter{RecallFilter: s.Knowledge.RecallFilter},
-		func(i Item) string { return i.ID }, knowledgeCategoryLabel)
-}
-
-func (a *App) filteredKnowledgeCatalog(s *pane) []Item {
-	return reading.FilterKnowledge(a.knowledgeBaseRows(s), reading.KnowledgeFilter{CategoryFilter: s.Knowledge.CategoryFilter},
-		func(i Item) string { return i.ID }, knowledgeCategoryLabel)
-}
-
 func (a *App) knowledgeCategoryCounts(s *pane) (int, map[string]int) {
-	if s.Knowledge.V2Mode {
-		counts := s.Knowledge.ServerCategoryCounts
-		if counts == nil {
-			counts = map[string]int{}
-		}
-		return s.Knowledge.ServerBaseTotal, counts
+	counts := s.Knowledge.ServerCategoryCounts
+	if counts == nil {
+		counts = map[string]int{}
 	}
-	base, counts := a.knowledgeBaseRows(s), map[string]int{}
-	for _, row := range base {
-		if cat := knowledgeCategoryLabel(row); cat != "" {
-			counts[cat]++
-		}
-	}
-	return len(base), counts
+	return s.Knowledge.ServerBaseTotal, counts
 }
 
 func (a *App) reorderKnowledge(s *pane) {
-	if s.Knowledge.V2Mode {
-		s.ListScroll.Y, s.Knowledge.NextCursor, s.Knowledge.RecallOrderPending = 0, "", false
-		s.Knowledge.Columns = map[string]int{}
-		a.loadKnowledgeFeed(s)
-		return
-	}
-	a.startKnowledgeListEntrance(s)
-	a.reorderKnowledgeRange(s, knowledgeBatch, true)
-}
-
-func (a *App) reorderKnowledgeRange(s *pane, limit int, resetScroll bool) {
-	before := map[string]Item{}
-	for _, row := range s.Items {
-		before[row.Key()] = row
-	}
-	sortKnowledgeRows(s.Knowledge.Catalog, s.Knowledge.SortByRecalls)
-	rows := a.filteredKnowledgeCatalog(s)
-	s.Items = append([]Item(nil), rows[:min(limit, len(rows))]...)
-	for n, row := range s.Items {
-		if old, ok := before[row.Key()]; ok {
-			s.Items[n].Body, s.Items[n].BodyLoaded, s.Items[n].ReadingState = old.Body, old.BodyLoaded, old.ReadingState
-		}
-	}
-	s.More = len(s.Items) < len(rows)
-	if resetScroll {
-		s.ListScroll.Y = 0
-		if len(s.Items) > 0 {
-			s.WidgetList.ScrollTo(0, ui.Start)
-		}
-	}
-	s.Knowledge.RecallOrderPending, s.Knowledge.Columns = false, map[string]int{}
-	a.hydrateKnowledgeCards(s)
+	s.ListScroll.Y, s.Knowledge.NextCursor = 0, ""
+	s.Knowledge.Columns = map[string]int{}
+	a.loadKnowledgeFeed(s)
 }
 
 func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
@@ -202,11 +141,7 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 				ui.Icon(c, v4IconRecall).FontSize(13).TextColor(tok.Accent).Shrink(0)
 				ui.Text(c, fmt.Sprintf("本次召回 · %d 条", len(s.Knowledge.RecallFilter))).Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Accent).SingleLine()
 				if s.Loaded && !s.Loading {
-					shown := s.Knowledge.TotalFiltered
-					if !s.Knowledge.V2Mode {
-						shown = len(a.filteredKnowledgeCatalog(s))
-					}
-					if missing := len(s.Knowledge.RecallFilter) - shown; missing > 0 && s.Knowledge.CategoryFilter == "" {
+					if missing := len(s.Knowledge.RecallFilter) - s.Knowledge.TotalFiltered; missing > 0 && s.Knowledge.CategoryFilter == "" {
 						homeText(c, fmt.Sprintf("%d 条暂不可用", missing), homeMeta)
 					}
 				}
@@ -234,35 +169,13 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 	if !s.Knowledge.Initialized {
 		a.loadKnowledgeFeed(s)
 	}
-	if s.titleCtx != nil && s.titleCtx.Err() != nil {
-		for n := range s.Items {
-			if s.Items[n].ReadingState == "pending" {
-				s.Items[n].ReadingState = ""
-			}
-		}
-		a.hydrateKnowledgeCards(s)
-	}
-	if !s.Knowledge.V2Mode {
-		a.loadKnowledgeCardRecalls(s)
-		if s.Knowledge.RecallOrderPending && s.ListScroll.Y <= 0 {
-			a.reorderKnowledgeRange(s, max(knowledgeBatch, len(s.Items)), false)
-		}
-	}
-	ready := true
-	if !s.Knowledge.V2Mode {
-		for _, i := range s.Items {
-			if !i.BodyLoaded && i.Preview == "" && i.ReadingState != "failed" && i.ReadingState != "unavailable" {
-				ready = false
-			}
-		}
-	}
-	if s.More && s.Loaded && ready && s.ListScroll.MaxY > 0 && s.ListScroll.Y >= s.ListScroll.MaxY-160 {
+	if s.More && s.Loaded && s.ListScroll.MaxY > 0 && s.ListScroll.Y >= s.ListScroll.MaxY-160 {
 		a.appendKnowledgeBatch(s)
 	}
-	if s.Knowledge.V2Mode && s.Knowledge.HasPrev && s.ListScroll.Y > 160 {
+	if s.Knowledge.HasPrev && s.ListScroll.Y > 160 {
 		s.Knowledge.AutoPrependArmed = true
 	}
-	if s.Knowledge.V2Mode && s.Knowledge.HasPrev && s.Knowledge.AutoPrependArmed && !s.Knowledge.Prepending && s.Loaded && s.RevealItem == "" && s.ListScroll.MaxY > 0 && s.ListScroll.Y <= 120 {
+	if s.Knowledge.HasPrev && s.Knowledge.AutoPrependArmed && !s.Knowledge.Prepending && s.Loaded && s.RevealItem == "" && s.ListScroll.MaxY > 0 && s.ListScroll.Y <= 120 {
 		s.Knowledge.AutoPrependArmed = false
 		a.prependKnowledgeBatchWithReveal(s, false)
 	}
@@ -276,7 +189,7 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 						homeLink(c, "查看记忆", func() { a.requestKnowledgeFeed(s, knowledgeOpenChange) })
 					})
 				}
-				if s.Knowledge.V2Mode && s.Knowledge.HasPrev {
+				if s.Knowledge.HasPrev {
 					ui.Row(c.Key("knowledge-prev-window-banner")).FillWidth().Padding(sp1, sp4).Gap(sp2).AlignItems(ui.Center).Background(tok.Fill1).Shrink(0).Children(func() {
 						if s.Knowledge.Prepending {
 							homeText(c, "正在加载上一批记忆…", homeMeta)
@@ -290,11 +203,7 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 				renderReadingErrorRow(c, s.Error, "重试读取记忆", func() { a.loadKnowledgeFeed(s) })
 				ui.Column(c.Key("knowledge-list-viewport")).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() { a.knowledgeList(c, s) })
 			})
-			totalFiltered := s.Knowledge.TotalFiltered
-			if !s.Knowledge.V2Mode {
-				totalFiltered = len(a.filteredKnowledgeCatalog(s))
-			}
-			renderReadingCountFooter(c, "记忆加载状态", len(s.Items), totalFiltered, s.Loaded, s.More, false, false)
+			renderReadingCountFooter(c, "记忆加载状态", len(s.Items), s.Knowledge.TotalFiltered, s.Loaded, s.More, false, false)
 		})
 	}, func() { a.projectDetail(c, s) })
 }
@@ -380,21 +289,14 @@ func (a *App) knowledgeListItem(c *ui.Context, s *pane, i Item, index int, selec
 func (a *App) knowledgeListPreview(c *ui.Context, s *pane, i Item) {
 	slot := ui.Column(c.Key("knowledge-card-preview")).FillWidth().MinWidth(0)
 	preview := strings.TrimSpace(i.Preview)
-	if !i.BodyLoaded && (preview == "" || (s.Knowledge.V2Mode && i.Document != nil && readableDocumentTitle(*i.Document) == "")) {
+	if !i.BodyLoaded && (preview == "" || (i.Document != nil && readableDocumentTitle(*i.Document) == "")) {
 		slot.MinHeight(knowledgePreviewHeight)
 	}
 	slot.Children(func() {
 		switch {
 		case i.ReadingState == "failed" || i.ReadingState == "unavailable":
 			homeText(c, "记忆暂不可读", homeMeta)
-			projectLink(c, "重试读取正文", func() {
-				for n, row := range s.Items {
-					if row.Key() == i.Key() {
-						s.Items[n].ReadingState = ""
-					}
-				}
-				a.hydrateKnowledgeCards(s)
-			})
+			projectLink(c, "重试读取正文", func() { a.selectItem(s, i) })
 		case i.BodyLoaded:
 			v4InlineMarkdown(c, knowledgeCardBody(i), fsFootnote, 400, 1.55, tok.Text1).MaxLines(knowledgePreviewLines)
 		case preview != "":

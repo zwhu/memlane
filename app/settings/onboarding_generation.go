@@ -929,13 +929,6 @@ func generationValidationSlowNotice(elapsed time.Duration, v GenerationValidatio
 }
 
 var (
-	validationNetworkErrors = map[string]string{
-		"gaierror": "DNS 解析失败", "ConnectTimeout": "连接超时", "ReadTimeout": "读取超时", "WriteTimeout": "写入超时",
-		"PoolTimeout": "等待连接超时", "TimeoutError": "等待超时", "ConnectError": "连接失败", "ConnectionRefusedError": "连接被拒绝",
-		"ConnectionError": "连接异常", "ConnectionResetError": "连接已重置", "ConnectionAbortedError": "连接中止",
-		"BrokenPipeError": "连接已关闭", "ProxyError": "代理连接失败", "OSError": "系统连接异常",
-		"ReadError": "读取连接失败", "WriteError": "写入连接失败", "RemoteProtocolError": "远端协议异常",
-	}
 	validationDiagnosticCodes = map[string]string{
 		"dns_resolution_failed": "DNS 解析失败", "connection_refused": "连接被拒绝", "connection_error": "连接异常",
 		"probe_output_too_large": "验证回执超过大小上限", "probe_output_invalid_json": "验证回执无法解析",
@@ -960,9 +953,6 @@ func generationValidationDiagnosticLine(v GenerationValidation) string {
 	}
 	if v.HTTPStatus >= 100 && v.HTTPStatus <= 599 {
 		parts = append(parts, fmt.Sprintf("HTTP %d", v.HTTPStatus))
-	}
-	if label := validationNetworkErrors[v.NetworkError]; label != "" {
-		parts = append(parts, label)
 	}
 	if label := validationDiagnosticCodes[v.DiagnosticCode]; label != "" && !slices.Contains(parts, label) {
 		parts = append(parts, label)

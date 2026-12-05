@@ -21,7 +21,6 @@ func (a *App) switchProjectKind(kind string) {
 	oldKind := a.kind
 	old := a.state()
 	old.RawRecall = nil
-	a.cancelTitles(old)
 	if old.cancel != nil {
 		old.cancel()
 	}

@@ -27,7 +27,6 @@ type pane struct {
 	ListScroll                     ui.ScrollState
 	Knowledge                      knowledgeFeedState
 	RawCatalog                     []Item
-	RawV2Mode                      bool
 	RawNextCursor                  string
 	RawAppending                   bool
 	RawRecall                      *rawRecallContext
@@ -35,7 +34,6 @@ type pane struct {
 	ForgottenAppending             bool
 	ForgottenUnsupported           bool
 	ForgottenMeta                  map[string]api.ForgottenMemory
-	CommonV2Mode                   bool
 	CommonNav                      []api.KnowledgePageOptions
 	CommonCursors                  []string
 	CommonPageIndex                int
@@ -65,9 +63,6 @@ type pane struct {
 	readRequest                    uint64
 	readCancel                     context.CancelFunc
 	cancel                         context.CancelFunc
-	titleCancel                    context.CancelFunc
-	titleCtx                       context.Context
-	titleRequest                   uint64
 	Technical                      map[string]bool
 }
 type App struct {

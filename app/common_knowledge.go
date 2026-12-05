@@ -322,7 +322,7 @@ func (a *App) confirmCommonKnowledge() {
 }
 
 func (a *App) stepCommonKnowledge(s *pane, delta int) {
-	if s == nil || !s.CommonV2Mode || s.Loading {
+	if s == nil || s.Loading {
 		return
 	}
 	s.HomeAnchor = nil

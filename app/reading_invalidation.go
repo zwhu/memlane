@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"strings"
 	"time"
 
@@ -101,7 +100,7 @@ func datasetKeyMatches(key, dataset string) bool {
 }
 
 func visitPaneDatasets(s *pane, visit func(string)) {
-	for _, rows := range [][]Item{s.Items, s.RawCatalog, s.Knowledge.Catalog, s.History} {
+	for _, rows := range [][]Item{s.Items, s.RawCatalog, s.History} {
 		for _, row := range rows {
 			visit(row.Dataset)
 		}
@@ -141,7 +140,6 @@ func paneMatchesDataset(s *pane, dataset string) bool {
 }
 
 func invalidateReadingPane(s *pane, dataset string) {
-	cancelTitles(s)
 	cancelPaneLoad(s)
 	cancelPaneRead(s)
 	s.Loading, s.Locating, s.Reading, s.ReadingSource = false, false, false, false
@@ -169,7 +167,6 @@ func invalidateReadingPane(s *pane, dataset string) {
 			s.More = false
 		}
 	}
-	s.Knowledge.Catalog = filterOutDataset(s.Knowledge.Catalog, dataset)
 	matchesDS := func(ds string) bool { return dataset == "" || api.SameDataset(ds, dataset) }
 	if s.HomeAnchor != nil && matchesDS(s.HomeAnchor.Dataset) {
 		s.HomeAnchor = nil
@@ -272,7 +269,6 @@ func (a *App) unavailableReadingItem(i Item) {
 	} else if a.graphController.Selection != "" && (strings.Contains(a.graphController.Selection, i.ID) || (i.Dataset != "" && strings.Contains(a.graphController.Selection, i.Dataset))) {
 		a.graphController.Selection = ""
 	}
-	a.titles.InvalidateObject(i.Dataset, i.ID)
 	spellings := map[string]bool{i.Dataset: true}
 	if a.readingRevisions == nil {
 		a.readingRevisions = map[string]uint64{}
@@ -323,7 +319,7 @@ func (a *App) unavailableReadingItem(i Item) {
 			s.Selected, s.Reading, s.SessionSubagents = nil, false, false
 		}
 		s.History, _ = spliceDeletedItem(s.History, i)
-		for _, rows := range [][]Item{s.Items, s.RawCatalog, s.Knowledge.Catalog} {
+		for _, rows := range [][]Item{s.Items, s.RawCatalog} {
 			for n, row := range rows {
 				if sameReadingItem(row, i) {
 					clearUnavailableItem(&rows[n])
@@ -334,12 +330,10 @@ func (a *App) unavailableReadingItem(i Item) {
 	for ds := range spellings {
 		a.detailChunks.InvalidateObject(ds, i.ID)
 	}
-	for _, rows := range [][]Item{a.overviewState.Snapshot.Knowledge, a.overviewState.DayItems} {
-		for n, row := range rows {
-			if sameReadingItem(row, i) || (row.Session == nil && i.Session != nil &&
-				api.SameDataset(row.Dataset, i.Dataset) && row.Kind == i.Kind && row.ID == i.ID) {
-				clearUnavailableItem(&rows[n])
-			}
+	for n, row := range a.overviewState.Snapshot.Knowledge {
+		if sameReadingItem(row, i) || (row.Session == nil && i.Session != nil &&
+			api.SameDataset(row.Dataset, i.Dataset) && row.Kind == i.Kind && row.ID == i.ID) {
+			clearUnavailableItem(&a.overviewState.Snapshot.Knowledge[n])
 		}
 	}
 }
@@ -396,10 +390,9 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 			s.request++
 		}
 		s.Reading, s.Knowledge.Appending, s.Knowledge.Prepending, s.RawAppending = false, false, false, false
-		var removedItems, removedCatalog bool
+		var removedItems bool
 		s.Items, removedItems = spliceDeletedItem(s.Items, item)
-		s.Knowledge.Catalog, removedCatalog = spliceDeletedItem(s.Knowledge.Catalog, item)
-		existedLocally = existedLocally || removedItems || removedCatalog
+		existedLocally = existedLocally || removedItems
 	}
 	a.recent, _ = spliceDeletedItem(a.recent, item)
 
@@ -408,10 +401,9 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 	if !ok && len(item.Date) >= 10 {
 		day = item.Date[:10]
 	}
-	var removedSnap, removedDay bool
+	var removedSnap bool
 	v.Snapshot.Knowledge, removedSnap = spliceDeletedItem(v.Snapshot.Knowledge, item)
-	v.DayItems, removedDay = spliceDeletedItem(v.DayItems, item)
-	existedLocally = existedLocally || removedSnap || removedDay
+	existedLocally = existedLocally || removedSnap
 
 	overviewReloaded := false
 	if allowOptimisticStats && existedLocally {
@@ -432,9 +424,6 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 			a.monitor.Snapshot.Summary.TodayKnowledgeCount = &next
 		}
 		v.V2LoadedAt = time.Now()
-		if (removedDay || (day != "" && v.Day == day)) && v.DayTotal > 0 {
-			v.DayTotal--
-		}
 	} else if v.Loaded && a.Update != nil {
 		a.loadOverview(true)
 		overviewReloaded = true
@@ -448,38 +437,4 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 	if curPane != nil && curPaneWasLoading && !api.SameDataset(curDataset, item.Dataset) && a.Update != nil {
 		a.load(curPane)
 	}
-}
-
-func (a *App) retryReadingTitle(s *pane, i Item) {
-	parent := s.titleCtx
-	if parent == nil {
-		parent = context.Background()
-	}
-	ctx, cancel := context.WithCancel(parent)
-	for n, row := range s.Items {
-		if sameReadingItem(row, i) {
-			s.Items[n].ReadingState, s.Items[n].ReadingError = "pending", ""
-		}
-	}
-	fence := a.captureTitleFence(s, i.Key())
-	client, generation := a.Client, a.readingGeneration(s)
-	go func() {
-		defer cancel()
-		result, err := a.titles.read(ctx, client, i, generation, true, false)
-		a.Update(func() {
-			if ctx.Err() != nil || !fence.valid(a, s) {
-				return
-			}
-			a.handleReadingFailure(i, err)
-			for n, row := range s.Items {
-				if sameReadingItem(row, i) {
-					if err != nil {
-						s.Items[n].ReadingState = "failed"
-						return
-					}
-					s.Items[n].Title, s.Items[n].ReadingState, s.Items[n].ReadingError = result.Title, "ready", ""
-				}
-			}
-		})
-	}()
 }

@@ -387,9 +387,9 @@ func TestProjectVisibilityPersistsWithoutChangingProjectsOrNotices(t *testing.T)
 	a, q, _ := projectVisibilityFixture(t)
 	p := a.Config.Projects[0]
 	before := append([]Project(nil), a.Config.Projects...)
-	failed, job := q.InboxFailed, q.Backlog
+	failed := q.InboxFailed
 	requireNoErr(t, a.setProjectHidden(p, true))
-	require(t, !(!a.projectIsHidden(p) || !reflect.DeepEqual(before, a.Config.Projects) || failed != q.InboxFailed || job != q.Backlog), "hiding changed project, notification or task data")
+	require(t, !(!a.projectIsHidden(p) || !reflect.DeepEqual(before, a.Config.Projects) || failed != q.InboxFailed), "hiding changed project, notification or task data")
 	other := p
 	other.ID = "another-project"
 	require(t, !(a.projectIsHidden(other)), "another project inherited hiding")
@@ -411,7 +411,7 @@ func projectVisibilityFixture(t *testing.T) (*App, *ProjectQueueState, AccessPro
 	a, q := projectQueueFixture()
 	a.Config.ClientStateFile = filepath.Join(t.TempDir(), "client-state.json")
 	a.Update = nil
-	q.Next, q.BacklogNext = time.Now().Add(time.Hour), time.Now().Add(time.Hour)
+	q.Next = time.Now().Add(time.Hour)
 	return a, q, a.access.Directory.Projects[0]
 }
 

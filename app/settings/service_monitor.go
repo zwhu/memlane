@@ -522,21 +522,8 @@ func SanitizedMonitorURL(raw string) string {
 }
 
 var (
-	ansiEscapeRe       = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
-	controlCharRe      = regexp.MustCompile(`[\x00-\x08\x0b-\x1f\x7f]`)
-	structlogLineRe    = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)\s+\[\s*(info|warning|warn|error|critical|debug)\s*\]\s*(.+)$`)
-	structlogLoggerRe  = regexp.MustCompile(`\s+\[([A-Za-z0-9_.:()-]+)\]\s*$`)
-	routingIndexRe     = regexp.MustCompile(`^Dataset routing index for [^:]+:\s*(\d+)\s+row\(s\)\s+written,\s*(\d+)\s+removed$`)
-	taskStartedRe      = regexp.MustCompile("^(?:Coroutine|Async Generator) task started:\\s*`([^`]+)`$")
-	taskCompletedRe    = regexp.MustCompile("^(?:Coroutine|Async Generator) task completed:\\s*`([^`]+)`$")
-	pipelineCompleteRe = regexp.MustCompile("^Pipeline item completed:\\s*`[^`]+`$")
-	neighborhoodRe     = regexp.MustCompile(`^Neighborhood retrieval \(1-hop\):\s*(\d+)\s+nodes and\s*(\d+)\s+edges in\s*([^\s]+)$`)
-	recallRe           = regexp.MustCompile(`^recall:\s*(\d+)\s+results across\b`)
-	humanEngineTasks   = map[string]string{
-		"build_document_index": "建立文档索引", "load_dataset_content": "加载项目内容",
-		"add_data_points": "写入知识图谱节点", "extract_graph_and_summarize": "提炼图谱与摘要",
-		"find_indexed_chunks": "检查已索引片段", "extract_chunks_from_documents": "切分文档片段", "classify_documents": "分类文档",
-	}
+	ansiEscapeRe  = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+	controlCharRe = regexp.MustCompile(`[\x00-\x08\x0b-\x1f\x7f]`)
 )
 
 func stripANSIEscapes(s string) string {
@@ -548,35 +535,6 @@ func formatServiceLogTimestamp(raw string) string {
 		return t.Local().Format("2006/01/02 15:04:05")
 	}
 	return unknownEventTime
-}
-
-func humanEngineTask(name string) string { return firstNonEmptyText(humanEngineTasks[name], name) }
-
-func translateEngineInfoMessage(msg string) string {
-	switch {
-	case msg == "improve: global context index updated":
-		return "全局上下文索引已更新"
-	case strings.HasPrefix(msg, "Skipping startup recovery for "):
-		return "跳过启动恢复（存在进行中的提炼任务）"
-	case pipelineCompleteRe.MatchString(msg):
-		return "记忆提炼管线完成一条记录"
-	}
-	if m := routingIndexRe.FindStringSubmatch(msg); m != nil {
-		return ternary(m[1] == "0" && m[2] == "0", "更新项目索引路由（无变更）", fmt.Sprintf("更新项目索引路由（写入 %s 条，移除 %s 条）", m[1], m[2]))
-	}
-	if m := taskStartedRe.FindStringSubmatch(msg); m != nil {
-		return "开始后台任务：" + humanEngineTask(m[1])
-	}
-	if m := taskCompletedRe.FindStringSubmatch(msg); m != nil {
-		return "完成后台任务：" + humanEngineTask(m[1])
-	}
-	if m := neighborhoodRe.FindStringSubmatch(msg); m != nil {
-		return fmt.Sprintf("图谱关联检索（%s 个节点、%s 条关系，耗时 %s）", m[1], m[2], m[3])
-	}
-	if m := recallRe.FindStringSubmatch(msg); m != nil {
-		return fmt.Sprintf("记忆召回完成（命中 %s 条）", m[1])
-	}
-	return msg
 }
 
 func formatStructuredServiceLog(cleaned string) (string, string, bool) {
@@ -623,20 +581,6 @@ func formatServiceLogLine(raw string) (string, string) {
 	}
 	if display, level, ok := formatStructuredServiceLog(cleaned); ok {
 		return display, level
-	}
-	if m := structlogLineRe.FindStringSubmatch(cleaned); m != nil {
-		ts, rawLevel, msg := formatServiceLogTimestamp(m[1]), strings.ToLower(m[2]), strings.TrimSpace(m[3])
-		if lm := structlogLoggerRe.FindStringSubmatch(msg); lm != nil && lm[1] != "REDACTED" {
-			msg = strings.TrimSpace(msg[:len(msg)-len(lm[0])])
-		}
-		meta, ok := map[string][2]string{
-			"warning": {"warning", "警告"}, "warn": {"warning", "警告"},
-			"error": {"error", "错误"}, "critical": {"error", "错误"}, "debug": {"debug", "调试"},
-		}[rawLevel]
-		if !ok {
-			meta, msg = [2]string{"info", "正常"}, translateEngineInfoMessage(msg)
-		}
-		return fmt.Sprintf("%s · %s · %s", ts, meta[1], msg), meta[0]
 	}
 	lower, level := strings.ToLower(cleaned), ""
 	switch {

@@ -213,17 +213,15 @@ func syntheticAccessDirectory() AccessDirectory {
 }
 
 func TestProjectDiscoveryKeepsReadingAndPolicyChangeInvalidates(t *testing.T) {
-	a := newTestHost(Config{ServiceURL: "http://127.0.0.1:18999", Projects: []Project{{ID: "p", Name: "Project", Dataset: "dataset", CodeDataset: "code", CodeEnabled: true}}}, nil)
+	a := newTestHost(Config{ServiceURL: "http://127.0.0.1:18999", Projects: []Project{{ID: "p", Name: "Project", Dataset: "dataset"}}}, nil)
 	first := syntheticAccessDirectory()
-	first.Projects[0].CodeConfigured, first.Projects[0].CodeEnabled, first.Projects[0].CodeDataset = true, true, "code"
 	a.ApplyAccessDirectory(first)
 	initialAuth := a.authVersion
 	discovered := syntheticAccessDirectory()
-	discovered.Projects[0].CodeConfigured, discovered.Projects[0].CodeEnabled, discovered.Projects[0].CodeDataset = true, true, "code"
 	discovered.Revision = 2
 	discovered.Projects = append(discovered.Projects, AccessProject{ID: "new", Name: "New", Dataset: "new-dataset", Status: "verified", DesiredRevision: 2})
 	a.ApplyAccessDirectory(discovered)
-	require(t, !(len(a.config.Projects) != 2 || !a.config.Projects[0].CodeEnabled || a.config.Projects[1].CodeEnabled), "code defaults or original association changed")
+	require(t, len(a.config.Projects) == 2 && a.config.Projects[0].Dataset == "dataset" && a.config.Projects[1].Dataset == "new-dataset", "project discovery did not preserve associations")
 	a.ApplyAccessDirectory(discovered)
 	require(t, a.authVersion == initialAuth, "unchanged permissions invalidated reading")
 	changed := syntheticAccessDirectory()

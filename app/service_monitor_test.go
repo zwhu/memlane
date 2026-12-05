@@ -199,7 +199,7 @@ func TestServiceMonitorFormatsANSILogsAndHookErrors(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).FillWidth().Padding(24).Children(func() { a.settingsController.ViewServiceOverview(c) })
 	}, 1000, 700)
-	assertHasText(t, tt, "Hook 未记录 1 项", "Gemini App", "当前仍是安装前的旧会话", "最近服务动态（已脱敏）：", "更新项目索引路由（无变更）", "完成后台任务：写入知识图谱节点", "全局上下文索引已更新", "记忆召回完成（命中 1 条）", "完成处理请求（codex，耗时 1.5s）", "failed with Bearer [REDACTED]", "查看原始日志")
+	assertHasText(t, tt, "Hook 未记录 1 项", "Gemini App", "当前仍是安装前的旧会话", "最近服务动态（已脱敏）：", "完成处理请求（codex，耗时 1.5s）", "failed with Bearer [REDACTED]", "查看原始日志")
 	require(t, !(tt.HasText("[2m") || tt.HasText("\x1b")), "ANSI escape codes leaked into monitor UI")
 
 	clickProjectUI(t, tt, "查看原始日志")

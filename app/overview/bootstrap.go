@@ -129,25 +129,6 @@ func (a *ControllerOf[T]) fetchBootstrap(projects []shell.ProjectRef) func(conte
 	}
 }
 
-func (a *ControllerOf[T]) fetchDay() func(context.Context, string, string) (DayPage[T], error) {
-	if fetch := a.FetchDay; fetch != nil {
-		return fetch()
-	}
-	factory, convert := a.clientFactory(), a.FromItem
-	return func(ctx context.Context, day, cursor string) (DayPage[T], error) {
-		client, err := factory()
-		if err != nil {
-			return DayPage[T]{}, err
-		}
-		page, err := client.OverviewDay(ctx, day, api.KnowledgePageOptions{Cursor: cursor, Limit: 30})
-		if err != nil {
-			return DayPage[T]{}, err
-		}
-		return DayPage[T]{Items: catalogItems(page.Items, convert), Total: page.TotalCount,
-			NextCursor: page.NextCursor, HasMore: page.HasMore}, nil
-	}
-}
-
 func (a *ControllerOf[T]) fetchHistory() func(context.Context) ([]Event, error) {
 	if fetch := a.FetchSearchHistory; fetch != nil {
 		return fetch()

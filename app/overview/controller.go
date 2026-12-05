@@ -34,7 +34,6 @@ type DepsOf[T any] struct {
 
 	// Adapters capture configuration on the dispatcher before returning a worker.
 	FetchBootstrap                                            func() func(context.Context) (Hydration[T], error)
-	FetchDay                                                  func() func(context.Context, string, string) (DayPage[T], error)
 	FetchActivity                                             func() func(context.Context) (ActivityPage, error)
 	FetchSearchHistory                                        func() func(context.Context) ([]Event, error)
 	Projects                                                  func() []shell.ProjectRef
@@ -42,7 +41,7 @@ type DepsOf[T any] struct {
 	FirstUseFiles                                             func() (clientState, config string)
 	Diagnostics                                               func() DiagnosticSource
 	ErrorMessage                                              func(error) string
-	ReadingDenied, InvalidCursor                              func(error) bool
+	ReadingDenied                                             func(error) bool
 	BootstrapTimeout, ActivityTimeout                         func() time.Duration
 	OnBootstrapApplied                                        func(Hydration[T])
 	OnBootstrapSettled, OnReadingDenied                       func()
@@ -50,13 +49,12 @@ type DepsOf[T any] struct {
 
 	FromItem                          func(Item) T
 	Describe                          func(T) Item
-	OpenItem, RetryTitle              func(T)
+	OpenItem                          func(T)
 	OpenRecalled                      func(RecallEvent, string, string)
 	NavigateProject                   func(string)
 	SourceName                        func(T) string
 	ItemDate                          func(T, *time.Location) (string, bool)
 	WithdrawItem                      func(*T)
-	PrepareTitles                     func([]T)
 	RenderAgentIcon, RenderItemBadges func(*ui.Context, T)
 	RenderTopBanners                  func(*ui.Context)
 	PageEnter                         func(*ui.Context, ui.Element, string, uint64, bool)
@@ -174,7 +172,7 @@ func (a *ControllerOf[T]) Load() {
 		*v = StateOf[T]{ScopeKey: scope, Generation: v.Generation, ActivityGeneration: v.ActivityGeneration,
 			Day: v.Day, Offset: v.Offset, ActivityLimit: v.ActivityLimit, AllProjects: v.AllProjects, ActivityExpanded: v.ActivityExpanded, Scroll: v.Scroll, SidebarScroll: v.SidebarScroll, LastNavIndY: v.LastNavIndY,
 			KnowledgeScroll: v.KnowledgeScroll, ActivityScroll: v.ActivityScroll, SearchHistory: v.SearchHistory,
-			DayRequest: v.DayRequest, SnapshotVersion: v.SnapshotVersion + 1,
+			SnapshotVersion: v.SnapshotVersion + 1,
 			PageRun: v.PageRun, KnowledgeRun: v.KnowledgeRun, ActivityRun: v.ActivityRun}
 	}
 	timeout := 90 * time.Second
@@ -221,7 +219,7 @@ func (a *ControllerOf[T]) applyBootstrap(data Hydration[T], err error, activityG
 		return
 	}
 	wasLoaded := v.Loaded
-	v.Loaded, v.RawLoaded, v.V2Mode = true, true, true
+	v.Loaded, v.RawLoaded = true, true
 	v.Error = ""
 	v.Snapshot = data.Snapshot
 	v.SnapshotVersion++
@@ -246,9 +244,48 @@ func (a *ControllerOf[T]) applyBootstrap(data Hydration[T], err error, activityG
 	if a.OnBootstrapApplied != nil {
 		a.OnBootstrapApplied(data)
 	}
-	if v.Day != "" {
-		a.LoadDay(v.Day, false)
+}
+
+func (a *ControllerOf[T]) SelectDay(day string) {
+	v := a.State
+	v.heatmapTapDay, v.heatmapRingPrevDay = day, v.Day
+	if day == "" {
+		v.heatmapTapDay = v.Day
 	}
+	v.heatmapTapStart, v.heatmapRingStart = time.Time{}, time.Time{}
+	v.heatmapTapPending, v.heatmapRingPending = true, true
+	v.Day, v.ShowAllForDay, v.KnowledgeScroll.Y = day, false, 0
+	v.KnowledgeRun++
+}
+
+func (a *ControllerOf[T]) date(item T, loc *time.Location) (string, bool) {
+	if a.ItemDate != nil {
+		return a.ItemDate(item, loc)
+	}
+	day := a.Describe(item).Date
+	return day, day != ""
+}
+
+func (a *ControllerOf[T]) KnowledgeRows(now time.Time) []T {
+	v := a.State
+	if v.Day == "" {
+		return v.Snapshot.Knowledge
+	}
+	var rows []T
+	for _, item := range v.Snapshot.Knowledge {
+		if day, ok := a.date(item, now.Location()); ok && day == v.Day {
+			rows = append(rows, item)
+		}
+	}
+	return rows
+}
+
+func (a *ControllerOf[T]) DisplayedRows(now time.Time) []T {
+	rows := a.KnowledgeRows(now)
+	if a.State.Day != "" && a.State.ShowAllForDay {
+		return rows
+	}
+	return rows[:min(20, len(rows))]
 }
 
 func (a *ControllerOf[T]) CancelActivity() {

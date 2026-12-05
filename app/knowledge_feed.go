@@ -44,24 +44,17 @@ type knowledgeFeedState struct {
 	Initialized, Detail  bool
 	ListEnter            uint64
 	ListEnterAt          time.Time
-	Catalog              []Item
 	Columns              map[string]int
 	Measurements         map[string]knowledgeCardMeasurement
 	Copied               string
 	CopyUntil            time.Time
-	RecallPending        int
-	RecallRequest        uint64
-	RecallChecked        map[string]bool
-	RecallNext           time.Time
 	SortByRecalls        bool
 	CountsLoaded         bool
-	RecallOrderPending   bool
 	CountsError          string
 	RecallFilter         map[string]bool
 	RecallAgentID        string
 	RecallEventID        string
 	CategoryFilter       string
-	V2Mode               bool
 	NextCursor           string
 	PrevCursor           string
 	HasPrev              bool
@@ -103,16 +96,12 @@ func enforceListSlidingWindowDir(s *pane, trimFront bool) {
 		return
 	}
 	if trimFront {
-		if s.Knowledge.V2Mode {
-			s.Knowledge.HasPrev, s.Knowledge.PrevCursor = true, ""
-		}
+		s.Knowledge.HasPrev, s.Knowledge.PrevCursor = true, ""
 		if s.ListSelection >= 0 {
 			s.ListSelection = max(-1, s.ListSelection-len(evicted))
 		}
 	} else {
-		if s.Knowledge.V2Mode {
-			s.More, s.Knowledge.NextCursor = true, ""
-		}
+		s.More, s.Knowledge.NextCursor = true, ""
 		if s.ListSelection >= maxActiveListItems {
 			s.ListSelection = -1
 		}
@@ -151,15 +140,10 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 		return
 	}
 	target := s.Knowledge.PendingChange
-	if intent != knowledgeCheckForChanges {
-		a.cancelTitles(s)
-	}
 	ctx, cancel, _, _, _ := a.beginPaneLoad(s, 45*time.Second)
 	fence := a.captureLoadFence(s)
 	s.Knowledge.Initialized, s.Loading, s.Error = true, true, ""
 	s.Knowledge.Appending, s.Knowledge.Prepending, s.Knowledge.AutoPrependArmed = false, false, false
-	s.Knowledge.RecallRequest++
-	s.Knowledge.RecallPending, s.Knowledge.RecallChecked = 0, nil
 	control, hasControl := a.accessClient()
 	query, recallStartedAt := s.Knowledge.currentQuery(), a.overviewState.V2RecallStartedAt
 	go func() {
@@ -172,7 +156,6 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 				s.Loading, s.Error = false, settings.ControlUserError(err)
 				if readingUnavailable(err) {
 					a.InvalidateReading(p.Dataset)
-					s.Knowledge.Catalog = nil
 				}
 			})
 		}
@@ -217,12 +200,12 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 			if emptyProject {
 				a.clearEmptyProjectReading(s)
 			}
-			if !emptyProject && intent == knowledgeKeepRange && s.Loaded && s.Knowledge.V2Mode && query == s.Knowledge.LoadedQuery &&
+			if !emptyProject && intent == knowledgeKeepRange && s.Loaded && query == s.Knowledge.LoadedQuery &&
 				v2Resp.CatalogVersion != "" && v2Resp.CatalogVersion == s.Knowledge.CatalogVersion {
 				a.ensureKnowledgeSelection(s)
 				return
 			}
-			s.Knowledge.V2Mode, s.Knowledge.LoadedQuery = true, query
+			s.Knowledge.LoadedQuery = query
 			s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = v2Resp.NextCursor, v2Resp.PrevCursor, v2Resp.HasPrev
 			s.Knowledge.Prepending, s.Knowledge.TotalFiltered = false, v2Resp.TotalFiltered
 			s.Knowledge.ServerCategoryCounts, s.Knowledge.ServerBaseTotal = v2Resp.CategoryCounts, baseTotal
@@ -231,7 +214,7 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 			if intent == knowledgeOpenChange && newerKnowledgeChange(v2Resp.LatestChange, target) {
 				s.Knowledge.PendingChange = v2Resp.LatestChange
 			}
-			s.Knowledge.CountsLoaded, s.Knowledge.CountsError, s.Knowledge.Catalog = true, "", nil
+			s.Knowledge.CountsLoaded, s.Knowledge.CountsError = true, ""
 			a.withdrawChangedReadingBody(s, mapped)
 			if !s.Loaded && len(s.Items) == 0 && len(mapped) > 0 {
 				a.startKnowledgeListEntrance(s)
@@ -246,7 +229,6 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 			} else {
 				a.ensureKnowledgeSelection(s)
 			}
-			a.hydrateKnowledgeCards(s)
 		})
 	}()
 }
@@ -280,29 +262,16 @@ func mapKnowledgePage(rows []api.CatalogItem, recallStartedAt string) []Item {
 }
 
 func (a *App) appendKnowledgeBatch(s *pane) {
-	if s.Loading || s.Error != "" || !s.More {
+	if s.Loading || s.Error != "" || !s.More || s.Knowledge.Appending || a.Update == nil || (s.Knowledge.NextCursor == "" && len(s.Items) == 0) {
 		return
 	}
-	if s.Knowledge.V2Mode {
-		if !s.Knowledge.Appending && a.Update != nil && (s.Knowledge.NextCursor != "" || len(s.Items) > 0) {
-			a.loadAdjacentKnowledgePage(s, false, false)
-		}
-		return
-	}
-	rows := a.filteredKnowledgeCatalog(s)
-	end := min(len(s.Items)+knowledgeBatch, len(rows))
-	if end <= len(s.Items) {
-		s.More = false
-		return
-	}
-	s.Items, s.More = append(s.Items, rows[len(s.Items):end]...), end < len(rows)
-	a.hydrateKnowledgeCards(s)
+	a.loadAdjacentKnowledgePage(s, false, false)
 }
 
 func (a *App) prependKnowledgeBatch(s *pane) { a.prependKnowledgeBatchWithReveal(s, false) }
 
 func (a *App) prependKnowledgeBatchWithReveal(s *pane, centerJunction bool) {
-	if s.Loading || s.Error != "" || !s.Knowledge.V2Mode || !s.Knowledge.HasPrev || s.Knowledge.Prepending || a.Update == nil || len(s.Items) == 0 {
+	if s.Loading || s.Error != "" || !s.Knowledge.HasPrev || s.Knowledge.Prepending || a.Update == nil || len(s.Items) == 0 {
 		return
 	}
 	a.loadAdjacentKnowledgePage(s, true, centerJunction)
@@ -375,79 +344,8 @@ func (a *App) loadAdjacentKnowledgePage(s *pane, backward, centerJunction bool) 
 				s.Knowledge.NextCursor, s.More = resp.NextCursor, resp.HasMore
 			}
 			s.Knowledge.TotalFiltered = resp.TotalFiltered
-			a.hydrateKnowledgeCards(s)
 		})
 	}()
-}
-
-func (a *App) hydrateKnowledgeCards(s *pane) {
-	if a.Update == nil {
-		return
-	}
-	if s.titleCtx == nil || s.titleCtx.Err() != nil {
-		s.titleCtx, s.titleCancel = context.WithCancel(context.Background())
-	}
-	ctx, generation, client, v2Mode := s.titleCtx, a.readingGeneration(s), a.Client, s.Knowledge.V2Mode
-	scheduleIndex := func(n int) bool {
-		row := s.Items[n]
-		if row.BodyLoaded || row.Preview != "" || row.ReadingState == "ready" || row.ReadingState == "pending" || row.ReadingState == "failed" || row.ReadingState == "unavailable" {
-			return false
-		}
-		i, fence := row, a.captureTitleFence(s, row.Key())
-		s.Items[n].ReadingState = "pending"
-		go func() {
-			result, err := a.titles.read(ctx, client, i, generation, false, true)
-			a.Update(func() {
-				if ctx.Err() != nil || !fence.valid(a, s) {
-					return
-				}
-				if err != nil {
-					a.handleReadingFailure(i, err)
-				}
-				for idx, cur := range s.Items {
-					if cur.Key() != i.Key() {
-						continue
-					}
-					if err != nil {
-						s.Items[idx].ReadingState = "failed"
-						if readingUnavailable(err) {
-							s.Items[idx].ReadingState = "unavailable"
-						}
-						return
-					}
-					if v2Mode {
-						s.Items[idx].Preview = firstReadingSentenceLimit(strings.TrimSpace(itemPresentation(result).VisibleBody), 240)
-						s.Items[idx].ReadingState = "ready"
-						if s.Items[idx].Title == "" {
-							s.Items[idx].Title = result.Title
-						}
-					} else {
-						s.Items[idx].Body, s.Items[idx].BodyLoaded, s.Items[idx].BodyTruncated, s.Items[idx].ReadingState = result.Body, true, result.BodyTruncated, "ready"
-					}
-					if s.Selected != nil && s.Selected.Key() == i.Key() && !s.Selected.BodyLoaded && !s.Reading {
-						updated := result
-						s.Selected = &updated
-					}
-					return
-				}
-			})
-		}()
-		return true
-	}
-	start, end := titlePreheatRange(s)
-	scheduled := 0
-	for n := start; n < end && scheduled < maxTitlePreheatWindow; n++ {
-		if scheduleIndex(n) {
-			scheduled++
-		}
-	}
-	if !v2Mode && scheduled < maxTitlePreheatWindow {
-		for n := 0; n < len(s.Items) && scheduled < maxTitlePreheatWindow; n++ {
-			if (n < start || n >= end) && scheduleIndex(n) {
-				scheduled++
-			}
-		}
-	}
 }
 
 func knowledgeCardBody(i Item) string {
@@ -504,64 +402,6 @@ func knowledgeCardRecall(i Item) (string, string) {
 		tip += " 最近命中：" + displayDate(i.RecallStats.LastRecalledAt)
 	}
 	return fmt.Sprintf("召回 %d", i.RecallStats.Count), tip
-}
-
-func (a *App) loadKnowledgeCardRecalls(s *pane) {
-	client, ok := a.accessClient()
-	if s.Knowledge.V2Mode || !ok || a.Update == nil || s.Loading || !s.Loaded || s.Knowledge.RecallPending != 0 {
-		return
-	}
-	if s.Knowledge.RecallChecked == nil || time.Now().After(s.Knowledge.RecallNext) {
-		s.Knowledge.RecallChecked, s.Knowledge.RecallNext = map[string]bool{}, time.Now().Add(30*time.Second)
-	}
-	var rows []Item
-	for _, i := range s.Items {
-		if i.ReadingState != "unavailable" && !s.Knowledge.RecallChecked[i.Key()] {
-			rows, s.Knowledge.RecallChecked[i.Key()] = append(rows, i), true
-		}
-	}
-	if len(rows) == 0 {
-		return
-	}
-	s.Knowledge.RecallRequest++
-	request, epoch, parent := s.Knowledge.RecallRequest, a.epoch, s.titleCtx
-	s.Knowledge.RecallPending = len(rows)
-	if parent == nil {
-		parent = context.Background()
-	}
-	jobs := make(chan Item, len(rows))
-	for _, i := range rows {
-		jobs <- i
-	}
-	close(jobs)
-	for range min(4, len(rows)) {
-		go func() {
-			for i := range jobs {
-				ctx, cancel := context.WithTimeout(parent, 2*time.Second)
-				stats, _ := client.knowledgeRecall(ctx, i)
-				cancel()
-				a.Update(func() {
-					if epoch != a.epoch || request != s.Knowledge.RecallRequest {
-						return
-					}
-					s.Knowledge.RecallPending--
-					if !a.syncReadingIdentity() {
-						return
-					}
-					for n, row := range s.Items {
-						if row.Key() == i.Key() {
-							if row.ReadingState == "unavailable" {
-								s.Items[n].RecallStats = nil
-							} else {
-								s.Items[n].RecallStats = stats
-							}
-							return
-						}
-					}
-				})
-			}
-		}()
-	}
 }
 
 func (a *App) syncProjectCatalogVersion(projectID, datasetID, catalogVersion string) {

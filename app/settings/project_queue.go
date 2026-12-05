@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"slices"
 	"strings"
 	"time"
 
@@ -14,29 +13,6 @@ import (
 	"github.com/zwhu/memlane/app/api"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
-
-type BacklogJob struct {
-	ProcessingActive    int    `json:"processing_active"`
-	ProcessingPartial   int    `json:"processing_partial"`
-	Automatic           bool   `json:"automatic"`
-	ProcessingPending   int    `json:"processing_pending"`
-	ReviewFailed        int    `json:"review_failed"`
-	Operation           string `json:"operation_id"`
-	Status              string `json:"status"`
-	Reason              string `json:"reason"`
-	Saved               int    `json:"saved"`
-	Handled             int    `json:"handled"`
-	Isolated            int    `json:"isolated"`
-	Remaining           int    `json:"remaining"`
-	Total               int    `json:"total"`
-	ProcessingSubmitted int    `json:"processing_submitted"`
-	ProcessingFailed    int    `json:"processing_failed"`
-	ProcessingDisabled  int    `json:"processing_disabled"`
-}
-
-func (j *BacklogJob) active() bool {
-	return j != nil && slices.Contains([]string{"queued", "reviewing", "running", "waiting", "stopping", "processing"}, j.Status)
-}
 
 type ProjectQueueState struct {
 	InboxPending, InboxProcessing, InboxFailed int
@@ -68,17 +44,13 @@ type ProjectQueueState struct {
 	Next                                       time.Time
 	Documents                                  []Item
 	DocumentError                              string
-	Offset                                     int
-	Backlog                                    *BacklogJob
-	AutoCapture                                *bool
-	AutoCaptureVersion                         int64
-	AutoCaptureBusy                            bool
-	AutoCaptureError                           string
-	BacklogLoading, BacklogBusy, BacklogLoaded bool
-	BacklogNext                                time.Time
-	BacklogError, BacklogOperation             string
-	AutoCaptureUpdatedAt, AutoCaptureReason    string
-	AutoCaptureActor                           string
+	Offset                                  int
+	AutoCapture                             *bool
+	AutoCaptureVersion                      int64
+	AutoCaptureBusy                         bool
+	AutoCaptureError                        string
+	AutoCaptureUpdatedAt, AutoCaptureReason string
+	AutoCaptureActor                        string
 }
 
 func (q *ProjectQueueState) hasExtractionReminder() bool {
@@ -204,7 +176,7 @@ func (a *Controller) LoadProjectQueue(q *ProjectQueueState, p AccessProject) {
 	q.Loading = true
 	q.Request++
 	req, authEpoch := q.Request, a.authEpoch()
-	q.Next = time.Now().Add(ternary(q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0 || q.Backlog.active(), projectQueueActiveInterval, projectQueueIdleInterval))
+	q.Next = time.Now().Add(ternary(q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0, projectQueueActiveInterval, projectQueueIdleInterval))
 	var control *ProjectControlConfig
 	if ctrl, ok := a.accessClient(); ok {
 		cfg := ctrl.Config
@@ -347,9 +319,6 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 			q.InboxRetryError, q.ShowFailureTech = "", false
 		}
 	}
-	if a.isSetupOnlyRuntime() {
-		q.BacklogError = ""
-	}
 	q.Loaded, q.ActivityError, q.DocumentError = true, rec.ActivityError, rec.DocumentError
 	if rec.ActivityError == "" {
 		q.Activity = rec.Activity
@@ -359,7 +328,7 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 			q.KnowledgeCatalogVersion = rec.KnowledgeCatalogVersion
 		}
 	}
-	if q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0 || q.Backlog.active() {
+	if q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0 {
 		if activeNext := time.Now().Add(projectQueueActiveInterval); q.Next.IsZero() || q.Next.After(activeNext) {
 			q.Next = activeNext
 		}
@@ -492,7 +461,7 @@ func (a *Controller) changeProjectAutoCapture(q *ProjectQueueState, p AccessProj
 			} else {
 				q.AutoCaptureError = "自动采集设置暂未确认，将重新读取当前设置。"
 			}
-			q.Next, q.BacklogNext = time.Time{}, time.Time{}
+			q.Next = time.Time{}
 			a.RefreshProjectDirectory()
 		}
 	})
@@ -501,7 +470,7 @@ func (a *Controller) changeProjectAutoCapture(q *ProjectQueueState, p AccessProj
 func (a *Controller) reconcileProjectPolicy(q *ProjectQueueState, p AccessProject) {
 	a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
 		return client.reconcile(ctx, revision, p.ID)
-	}, func() { q.BacklogNext, q.Next = time.Time{}, time.Time{} })
+	}, func() { q.Next = time.Time{} })
 }
 
 // --- Sidebar & tray queue summary ---
