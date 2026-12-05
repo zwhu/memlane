@@ -119,14 +119,7 @@ type projectVisibilityState struct {
 }
 
 func (a *App) projectVisibilityPath() (string, error) {
-	base := a.Config.ClientStateFile
-	if base == "" {
-		base = a.Config.ConfigFile
-	}
-	if base == "" {
-		return "", fmt.Errorf("项目隐藏设置存储位置不可用")
-	}
-	return filepath.Join(filepath.Dir(base), "project-visibility.json"), nil
+	return a.clientStateSiblingPath("project-visibility.json", "项目隐藏设置存储位置不可用")
 }
 
 func readProjectVisibility(path string) (projectVisibilityState, error) {

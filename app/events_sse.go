@@ -141,9 +141,31 @@ func (a *App) eventMatchesCurrentProject(ev api.GatewayEvent) bool {
 	return false
 }
 
+func (a *App) refreshCurrentKnowledgeOrForgottenPane() {
+	if a.page != "知识" {
+		return
+	}
+	s := a.state()
+	if s == nil || s.Loading {
+		return
+	}
+	switch a.kind {
+	case "知识":
+		if s.Loaded {
+			a.requestKnowledgeFeed(s, knowledgeCheckForChanges)
+		}
+	case "遗忘盒子":
+		a.loadForgottenMemories(s, true)
+	}
+}
+
+func (a *App) gatewayEventsSuppressed() bool {
+	return a.windowHidden || a.windowInactive || a.settingsController.InitialSetup() ||
+		a.Config.GenerationSetupOnly || a.isExternalManagedStoreStopped()
+}
+
 func (a *App) handleGatewayEvent(ev api.GatewayEvent) {
-	if a.windowHidden || a.windowInactive || a.settingsController.InitialSetup() ||
-		a.Config.GenerationSetupOnly || a.isExternalManagedStoreStopped() {
+	if a.gatewayEventsSuppressed() {
 		return
 	}
 	now := time.Now()
@@ -153,33 +175,13 @@ func (a *App) handleGatewayEvent(ev api.GatewayEvent) {
 		if a.page == "总览" {
 			a.refreshOverviewIfDue(now)
 		}
-		if a.page == "知识" && a.eventMatchesCurrentProject(ev) {
-			s := a.state()
-			switch a.kind {
-			case "知识":
-				if s != nil && s.Loaded && !s.Loading {
-					a.requestKnowledgeFeed(s, knowledgeCheckForChanges)
-				}
-			case "遗忘盒子":
-				if s != nil && !s.Loading {
-					a.loadForgottenMemories(s, true)
-				}
-			}
+		if a.eventMatchesCurrentProject(ev) {
+			a.refreshCurrentKnowledgeOrForgottenPane()
 		}
 	case "forgotten_updated":
 		a.overview.RefreshAt = time.Time{}
-		if a.page == "知识" && a.eventMatchesCurrentProject(ev) {
-			s := a.state()
-			switch a.kind {
-			case "遗忘盒子":
-				if s != nil && !s.Loading {
-					a.loadForgottenMemories(s, true)
-				}
-			case "知识":
-				if s != nil && s.Loaded && !s.Loading {
-					a.requestKnowledgeFeed(s, knowledgeCheckForChanges)
-				}
-			}
+		if a.eventMatchesCurrentProject(ev) {
+			a.refreshCurrentKnowledgeOrForgottenPane()
 		}
 	case "session_updated":
 		a.overview.RefreshAt = time.Time{}
@@ -210,25 +212,12 @@ func (a *App) handleGatewayEvent(ev api.GatewayEvent) {
 }
 
 func (a *App) handleGatewayResync(_ api.EventResync) {
-	if a.windowHidden || a.windowInactive || a.settingsController.InitialSetup() ||
-		a.Config.GenerationSetupOnly || a.isExternalManagedStoreStopped() {
+	if a.gatewayEventsSuppressed() {
 		return
 	}
 	now := time.Now()
 	a.overview.RefreshAt = time.Time{}
 	a.RefreshProjectDirectory()
 	a.RefreshVisibleStatus(now)
-	if a.page == "知识" {
-		s := a.state()
-		switch a.kind {
-		case "知识":
-			if s != nil && s.Loaded && !s.Loading {
-				a.requestKnowledgeFeed(s, knowledgeCheckForChanges)
-			}
-		case "遗忘盒子":
-			if s != nil && !s.Loading {
-				a.loadForgottenMemories(s, true)
-			}
-		}
-	}
+	a.refreshCurrentKnowledgeOrForgottenPane()
 }

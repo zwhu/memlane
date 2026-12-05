@@ -35,6 +35,7 @@ const (
 	v2FeatureMessageSummary        = "message_summary_v2"
 	v2FeatureProvenanceBackfill    = "provenance_backfill_v2"
 	maxActiveListItems             = reading.MaxActiveListItems
+	controlPageLimitBytes          = 512 * 1024
 )
 
 var (
@@ -48,7 +49,6 @@ var (
 func isControlInvalidCursor(err error) bool {
 	return reading.InvalidCursor(err) || settings.IsControlErrorCode(err, http.StatusBadRequest, "invalid_cursor")
 }
-
 func isControlNotFound(err error) bool {
 	return settings.IsControlErrorCode(err, http.StatusNotFound, "") || reading.Status(err, http.StatusNotFound)
 }
@@ -74,6 +74,13 @@ func intParam(n, capMax int) string {
 		n = capMax
 	}
 	return strconv.Itoa(n)
+}
+
+func directionParam(dir string) string {
+	if dir == "prev" || dir == "next" {
+		return dir
+	}
+	return ""
 }
 
 func mergeKnowledgeMeta(existing map[string]any, lowerKind, commonCat, category, lessonType, stateKey, sessionID string) map[string]any {
@@ -131,6 +138,23 @@ func (c ProjectControlClient) probeFeature(ctx context.Context, feature string) 
 	return settings.ProjectControlClient(c).ProbeFeature(ctx, feature)
 }
 
+func doControlJSON[T any](c ProjectControlClient, ctx context.Context, method, path string, input any, maxBytes int64) (T, error) {
+	var out T
+	if maxBytes <= 0 {
+		maxBytes = 2 * 1024 * 1024
+	}
+	return out, c.requestWithHeaders(ctx, method, path, nil, input, &out, maxBytes)
+}
+
+func doCodeEndpoint[T any](c ProjectControlClient, ctx context.Context, method, path string) (T, error) {
+	r, err := doControlJSON[T](c, ctx, method, path, nil, 0)
+	if settings.IsUnsupportedCapabilityError(err) {
+		var zero T
+		return zero, errCodeIndexUnsupported
+	}
+	return r, err
+}
+
 type LinkableDataset struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -147,11 +171,9 @@ type DiscoveredWorkspace struct {
 }
 
 func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, error) {
-	var r AccessDirectory
-	return r, c.request(ctx, "GET", "/v1/projects", nil, &r)
+	return doControlJSON[AccessDirectory](c, ctx, "GET", "/v1/projects", nil, 0)
 }
 func (c ProjectControlClient) create(ctx context.Context, revision int64, name, workspace, dataset string, agentAccess map[string]string) (AccessProject, error) {
-	var r AccessProject
 	input := map[string]any{"expected_revision": revision, "name": name}
 	if workspace != "" {
 		input["workspace"] = workspace
@@ -162,23 +184,19 @@ func (c ProjectControlClient) create(ctx context.Context, revision int64, name, 
 	if agentAccess != nil {
 		input["agent_access"] = agentAccess
 	}
-	return r, c.request(ctx, "POST", "/v1/projects", input, &r)
+	return doControlJSON[AccessProject](c, ctx, "POST", "/v1/projects", input, 0)
 }
 func (c ProjectControlClient) linkableDatasets(ctx context.Context) ([]LinkableDataset, error) {
-	var r []LinkableDataset
-	return r, c.request(ctx, "GET", "/v1/linkable-datasets", nil, &r)
+	return doControlJSON[[]LinkableDataset](c, ctx, "GET", "/v1/linkable-datasets", nil, 0)
 }
 func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
-	var r []DiscoveredWorkspace
-	return r, c.request(ctx, "GET", "/v1/discovered-workspaces", nil, &r)
+	return doControlJSON[[]DiscoveredWorkspace](c, ctx, "GET", "/v1/discovered-workspaces", nil, 0)
 }
 func (c ProjectControlClient) alias(ctx context.Context, revision int64, project, workspace string) (AccessProject, error) {
-	var r AccessProject
-	return r, c.request(ctx, "POST", "/v1/projects/"+url.PathEscape(project)+"/aliases", map[string]any{"expected_revision": revision, "workspace": workspace}, &r)
+	return doControlJSON[AccessProject](c, ctx, "POST", "/v1/projects/"+url.PathEscape(project)+"/aliases", map[string]any{"expected_revision": revision, "workspace": workspace}, 0)
 }
 func (c ProjectControlClient) rename(ctx context.Context, revision int64, project, name string) (AccessProject, error) {
-	var r AccessProject
-	return r, c.request(ctx, "PUT", "/v1/projects/"+url.PathEscape(project)+"/name", map[string]any{"expected_revision": revision, "name": name}, &r)
+	return doControlJSON[AccessProject](c, ctx, "PUT", "/v1/projects/"+url.PathEscape(project)+"/name", map[string]any{"expected_revision": revision, "name": name}, 0)
 }
 
 type documentLookupV2Response struct {
@@ -199,8 +217,7 @@ type documentLookupV2Response struct {
 }
 
 func (c ProjectControlClient) documentLookupV2(ctx context.Context, datasetID, docID string) (documentLookupV2Response, error) {
-	var r documentLookupV2Response
-	return r, c.request(ctx, "GET", "/v1/datasets/"+url.PathEscape(datasetID)+"/documents/"+url.PathEscape(docID), nil, &r)
+	return doControlJSON[documentLookupV2Response](c, ctx, "GET", "/v1/datasets/"+url.PathEscape(datasetID)+"/documents/"+url.PathEscape(docID), nil, 0)
 }
 
 type sessionLookupV2Response struct {
@@ -209,8 +226,7 @@ type sessionLookupV2Response struct {
 }
 
 func (c ProjectControlClient) sessionLookupV2(ctx context.Context, datasetID, sessionID, userID string) (sessionLookupV2Response, error) {
-	var r sessionLookupV2Response
-	return r, c.request(ctx, "GET", queryPath("/v1/datasets/"+url.PathEscape(datasetID)+"/sessions/"+url.PathEscape(sessionID), "user_id", userID), nil, &r)
+	return doControlJSON[sessionLookupV2Response](c, ctx, "GET", queryPath("/v1/datasets/"+url.PathEscape(datasetID)+"/sessions/"+url.PathEscape(sessionID), "user_id", userID), nil, 0)
 }
 
 type codeActivityV2Response struct {
@@ -232,31 +248,14 @@ type codeDatasetV2Response struct {
 }
 
 func (c ProjectControlClient) projectCodeActivityV2(ctx context.Context, projectID string) (codeActivityV2Response, error) {
-	var r codeActivityV2Response
-	if err := c.request(ctx, "GET", "/v1/projects/"+url.PathEscape(projectID)+"/code-activity", nil, &r); err != nil {
-		if settings.IsUnsupportedCapabilityError(err) {
-			return codeActivityV2Response{}, errCodeIndexUnsupported
-		}
-		return codeActivityV2Response{}, err
-	}
-	return r, nil
+	return doCodeEndpoint[codeActivityV2Response](c, ctx, "GET", "/v1/projects/"+url.PathEscape(projectID)+"/code-activity")
 }
-
 func (c ProjectControlClient) ensureProjectCodeDatasetV2(ctx context.Context, projectID string) (codeDatasetV2Response, error) {
-	var r codeDatasetV2Response
-	if err := c.request(ctx, "POST", "/v1/projects/"+url.PathEscape(projectID)+"/code-dataset", nil, &r); err != nil {
-		if settings.IsUnsupportedCapabilityError(err) {
-			return codeDatasetV2Response{}, errCodeIndexUnsupported
-		}
-		return codeDatasetV2Response{}, err
-	}
-	return r, nil
+	return doCodeEndpoint[codeDatasetV2Response](c, ctx, "POST", "/v1/projects/"+url.PathEscape(projectID)+"/code-dataset")
 }
-
 func (c ProjectControlClient) pipelineRunsV2(ctx context.Context, datasetID string, limit, offset int) ([]activityRow, error) {
-	var rows []activityRow
 	path := queryPath("/v1/activity/pipeline-runs", "dataset_id", strings.TrimSpace(datasetID), "limit", intParam(limit, 0), "offset", intParam(offset, 0))
-	return rows, c.requestWithLimit(ctx, "GET", path, nil, &rows, 8*1024*1024)
+	return doControlJSON[[]activityRow](c, ctx, "GET", path, nil, 8*1024*1024)
 }
 
 type v2DocumentBodyResponse struct {
@@ -271,9 +270,7 @@ type v2DocumentBodyResponse struct {
 }
 
 func (c ProjectControlClient) documentBodyV2(ctx context.Context, datasetID, docID string) (v2DocumentBodyResponse, error) {
-	var out v2DocumentBodyResponse
-	path := "/v1/datasets/" + url.PathEscape(datasetID) + "/documents/" + url.PathEscape(docID) + "/body"
-	return out, c.requestWithLimit(ctx, "GET", path, nil, &out, 24*1024*1024)
+	return doControlJSON[v2DocumentBodyResponse](c, ctx, "GET", "/v1/datasets/"+url.PathEscape(datasetID)+"/documents/"+url.PathEscape(docID)+"/body", nil, 24*1024*1024)
 }
 
 type v2KnowledgeItem struct {
@@ -372,21 +369,15 @@ type v2ProjectKnowledgeResponse struct {
 func (c ProjectControlClient) projectKnowledgeV2(ctx context.Context, projectID, sortBy, category, recallAgentID, recallEventID string, limit int, cursor string) (v2ProjectKnowledgeResponse, error) {
 	return c.projectKnowledgePageV2(ctx, projectID, sortBy, category, recallAgentID, recallEventID, limit, v2KnowledgePageOpts{Cursor: cursor})
 }
-
 func (c ProjectControlClient) projectKnowledgePageV2(ctx context.Context, projectID, sortBy, category, recallAgentID, recallEventID string, limit int, opts v2KnowledgePageOpts) (v2ProjectKnowledgeResponse, error) {
-	var out v2ProjectKnowledgeResponse
-	dir := ""
-	if opts.Direction == "prev" || opts.Direction == "next" {
-		dir = opts.Direction
-	}
 	ra, re := "", ""
 	if recallAgentID != "" && recallEventID != "" {
 		ra, re = recallAgentID, recallEventID
 	}
 	path := queryPath("/v1/projects/"+url.PathEscape(projectID)+"/knowledge",
 		"sort", sortBy, "category", category, "recall_agent_id", ra, "recall_event_id", re,
-		"limit", intParam(limit, 50), "cursor", opts.Cursor, "direction", dir, "anchor_doc_id", opts.AnchorDocID)
-	return out, c.requestWithHeaders(ctx, "GET", path, nil, nil, &out, 512*1024)
+		"limit", intParam(limit, 50), "cursor", opts.Cursor, "direction", directionParam(opts.Direction), "anchor_doc_id", opts.AnchorDocID)
+	return doControlJSON[v2ProjectKnowledgeResponse](c, ctx, "GET", path, nil, controlPageLimitBytes)
 }
 
 type v2CommonKnowledgeResponse struct {
@@ -406,15 +397,9 @@ type v2CommonKnowledgeResponse struct {
 func (c ProjectControlClient) commonKnowledgeV2(ctx context.Context, datasetID, commonCategory string, limit int, cursor string) (v2CommonKnowledgeResponse, error) {
 	return c.commonKnowledgePageV2(ctx, datasetID, commonCategory, limit, v2KnowledgePageOpts{Cursor: cursor})
 }
-
 func (c ProjectControlClient) commonKnowledgePageV2(ctx context.Context, datasetID, commonCategory string, limit int, opts v2KnowledgePageOpts) (v2CommonKnowledgeResponse, error) {
-	var out v2CommonKnowledgeResponse
 	if commonCategory == "" {
 		commonCategory = "all"
-	}
-	dir := ""
-	if opts.Direction == "prev" || opts.Direction == "next" {
-		dir = opts.Direction
 	}
 	ra, re := "", ""
 	if opts.RecallEventID != "" {
@@ -422,9 +407,9 @@ func (c ProjectControlClient) commonKnowledgePageV2(ctx context.Context, dataset
 	}
 	path := queryPath("/v1/common/knowledge",
 		"dataset_id", datasetID, "common_category", commonCategory, "limit", intParam(limit, 50),
-		"cursor", opts.Cursor, "direction", dir, "anchor_doc_id", opts.AnchorDocID,
+		"cursor", opts.Cursor, "direction", directionParam(opts.Direction), "anchor_doc_id", opts.AnchorDocID,
 		"recall_agent_id", ra, "recall_event_id", re)
-	return out, c.requestWithLimit(ctx, "GET", path, nil, &out, 512*1024)
+	return doControlJSON[v2CommonKnowledgeResponse](c, ctx, "GET", path, nil, controlPageLimitBytes)
 }
 
 type v2OverviewBootstrapResponse struct {
@@ -445,11 +430,10 @@ type v2OverviewBootstrapResponse struct {
 }
 
 func (c ProjectControlClient) overviewBootstrap(ctx context.Context, days, recentLimit, activityLimit, recallLimit int) (v2OverviewBootstrapResponse, error) {
-	var out v2OverviewBootstrapResponse
 	path := queryPath("/v1/overview/bootstrap",
 		"days", intParam(days, 0), "recent_limit", intParam(recentLimit, 50),
 		"activity_limit", intParam(activityLimit, 50), "recall_limit", intParam(recallLimit, 50))
-	return out, c.requestWithHeaders(ctx, "GET", path, nil, nil, &out, 512*1024)
+	return doControlJSON[v2OverviewBootstrapResponse](c, ctx, "GET", path, nil, controlPageLimitBytes)
 }
 
 type v2OverviewDayResponse struct {
@@ -462,8 +446,7 @@ type v2OverviewDayResponse struct {
 }
 
 func (c ProjectControlClient) overviewDayV2(ctx context.Context, day string, limit int, cursor string) (v2OverviewDayResponse, error) {
-	var out v2OverviewDayResponse
-	return out, c.requestWithHeaders(ctx, "GET", queryPath("/v1/overview/day", "day", day, "limit", intParam(limit, 0), "cursor", cursor), nil, nil, &out, 512*1024)
+	return doControlJSON[v2OverviewDayResponse](c, ctx, "GET", queryPath("/v1/overview/day", "day", day, "limit", intParam(limit, 0), "cursor", cursor), nil, controlPageLimitBytes)
 }
 
 func buildOverviewFromV2Bootstrap(projects []Project, resp v2OverviewBootstrapResponse, wantActivity int) (overviewSnapshot, map[string]int, []overviewEvent, bool) {
@@ -471,9 +454,10 @@ func buildOverviewFromV2Bootstrap(projects []Project, resp v2OverviewBootstrapRe
 	for _, p := range projects {
 		allowed[p.Dataset] = true
 	}
+	allowDS := func(ds string) bool { return len(allowed) == 0 || allowed[ds] }
 	recent := make([]Item, 0, len(resp.RecentItems))
 	for _, row := range resp.RecentItems {
-		if row.DocID != "" && (len(allowed) == 0 || allowed[row.DatasetID]) {
+		if row.DocID != "" && allowDS(row.DatasetID) {
 			recent = append(recent, row.toItem(resp.RecallStartedAt))
 		}
 	}
@@ -494,11 +478,11 @@ func buildOverviewFromV2Bootstrap(projects []Project, resp v2OverviewBootstrapRe
 		rawTotal = *resp.TotalRawCount
 	} else {
 		for _, proj := range resp.Projects {
-			if len(allowed) == 0 || allowed[proj.DatasetID] {
+			if allowDS(proj.DatasetID) {
 				rawTotal += proj.RawDocCount + proj.SessionCount
 			}
 		}
-		if resp.Common != nil && (len(allowed) == 0 || allowed[resp.Common.DatasetID]) {
+		if resp.Common != nil && allowDS(resp.Common.DatasetID) {
 			rawTotal += resp.Common.RawDocCount
 		}
 	}
@@ -556,9 +540,8 @@ type v2SearchRecentResponse struct {
 }
 
 func (c ProjectControlClient) searchRecentV2(ctx context.Context, limit int, projectID, datasetID string) (v2SearchRecentResponse, error) {
-	var out v2SearchRecentResponse
 	path := queryPath("/v1/search/recent", "limit", intParam(limit, 0), "project_id", projectID, "dataset_id", datasetID)
-	return out, c.requestWithHeaders(ctx, "GET", path, nil, nil, &out, 512*1024)
+	return doControlJSON[v2SearchRecentResponse](c, ctx, "GET", path, nil, controlPageLimitBytes)
 }
 
 type v2SearchMetadataResponse struct {
@@ -569,12 +552,11 @@ type v2SearchMetadataResponse struct {
 }
 
 func (c ProjectControlClient) searchMetadataV2(ctx context.Context, query, filter string, limit int, projectID, datasetID string) (v2SearchMetadataResponse, error) {
-	var out v2SearchMetadataResponse
 	if filter == "" {
 		filter = "all"
 	}
 	path := queryPath("/v1/search/metadata", "q", query, "filter", filter, "limit", intParam(limit, 0), "project_id", projectID, "dataset_id", datasetID)
-	return out, c.requestWithHeaders(ctx, "GET", path, nil, nil, &out, 512*1024)
+	return doControlJSON[v2SearchMetadataResponse](c, ctx, "GET", path, nil, controlPageLimitBytes)
 }
 
 type v2RawSessionEntry struct {
@@ -605,9 +587,8 @@ type v2RawRecordsResponse struct {
 }
 
 func (c ProjectControlClient) rawRecordsV2(ctx context.Context, projectID, kind string, limit int, cursor string) (v2RawRecordsResponse, error) {
-	var out v2RawRecordsResponse
 	path := queryPath("/v1/projects/"+url.PathEscape(projectID)+"/raw-records", "kind", rawRecordsAPIKind(kind), "limit", intParam(limit, 0), "cursor", cursor)
-	return out, c.requestWithLimit(ctx, "GET", path, nil, &out, 512*1024)
+	return doControlJSON[v2RawRecordsResponse](c, ctx, "GET", path, nil, controlPageLimitBytes)
 }
 
 type v2SessionChildrenResponse struct {
@@ -621,10 +602,9 @@ type v2SessionChildrenResponse struct {
 }
 
 func (c ProjectControlClient) sessionChildrenV2(ctx context.Context, projectID, sessionID, userID string, limit int, cursor string) (v2SessionChildrenResponse, error) {
-	var out v2SessionChildrenResponse
 	path := queryPath("/v1/projects/"+url.PathEscape(projectID)+"/raw-records/sessions/"+url.PathEscape(sessionID)+"/children",
 		"user_id", userID, "limit", intParam(limit, 0), "cursor", cursor)
-	return out, c.requestWithLimit(ctx, "GET", path, nil, &out, 512*1024)
+	return doControlJSON[v2SessionChildrenResponse](c, ctx, "GET", path, nil, controlPageLimitBytes)
 }
 
 func v2RawRecordsToItems(dataset string, resp v2RawRecordsResponse) ([]Item, error) {
@@ -654,12 +634,11 @@ func v2RawRecordsToItems(dataset string, resp v2RawRecordsResponse) ([]Item, err
 				parentTitle := sessionReadableParentTitle(item)
 				kids := make([]Item, 0, len(entry.Session.ChildrenPreview))
 				for _, childEntry := range entry.Session.ChildrenPreview {
-					if childEntry.ID == "" {
-						continue
+					if childEntry.ID != "" {
+						child := rawSessionEntryToItem(ds, childEntry, resp.CacheReady)
+						child.ParentTitle = parentTitle
+						kids = append(kids, child)
 					}
-					child := rawSessionEntryToItem(ds, childEntry, resp.CacheReady)
-					child.ParentTitle = parentTitle
-					kids = append(kids, child)
 				}
 				item.Subagents = kids
 				item.SubagentTotalCount = max(item.SubagentTotalCount, len(kids))
@@ -676,13 +655,12 @@ func v2RawRecordsToItems(dataset string, resp v2RawRecordsResponse) ([]Item, err
 			if ds != "" && !api.SameDataset(docCopy.Dataset, ds) {
 				return nil, fmt.Errorf("官方内容身份不匹配")
 			}
-			if documentKnowledge(docCopy) || derivedMaterial(docCopy) {
-				continue
+			if !documentKnowledge(docCopy) && !derivedMaterial(docCopy) {
+				out = append(out, Item{
+					ID: docCopy.ID, Dataset: docCopy.Dataset, Kind: "文档",
+					Title: documentTitle(docCopy), Date: documentDate(docCopy), Document: &docCopy,
+				})
 			}
-			out = append(out, Item{
-				ID: docCopy.ID, Dataset: docCopy.Dataset, Kind: "文档",
-				Title: documentTitle(docCopy), Date: documentDate(docCopy), Document: &docCopy,
-			})
 		}
 	}
 	return out, nil

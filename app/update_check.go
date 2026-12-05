@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -23,15 +24,9 @@ const (
 )
 
 type updateCheckState struct {
-	Checking      bool
-	Checked       bool
-	HasUpdate     bool
-	LatestVersion string
-	ReleaseURL    string
-	ReleaseName   string
-	Error         string
-	CheckedAt     time.Time
-	apiURL        string
+	Checking, Checked, HasUpdate                                 bool
+	LatestVersion, ReleaseURL, ReleaseName, Error, apiURL        string
+	CheckedAt                                                    time.Time
 }
 
 type githubReleaseRecord struct {
@@ -48,23 +43,16 @@ type semverParts struct {
 }
 
 func parseSemver(raw string) (semverParts, bool) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "v")
-	s = strings.TrimPrefix(s, "V")
-	if plus := strings.IndexByte(s, '+'); plus >= 0 {
-		s = s[:plus]
+	s := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(raw), "v"), "V")
+	if core, _, ok := strings.Cut(s, "+"); ok {
+		s = core
 	}
 	if s == "" {
 		return semverParts{}, false
 	}
-	var prePart string
-	core := s
-	if dash := strings.IndexByte(s, '-'); dash >= 0 {
-		core = s[:dash]
-		prePart = s[dash+1:]
-		if prePart == "" {
-			return semverParts{}, false
-		}
+	core, prePart, hasDash := strings.Cut(s, "-")
+	if hasDash && prePart == "" {
+		return semverParts{}, false
 	}
 	nums := strings.Split(core, ".")
 	if len(nums) != 3 {
@@ -104,47 +92,22 @@ func isDigitsOnly(s string) bool {
 func compareSemver(a, b string) int {
 	pa, okA := parseSemver(a)
 	pb, okB := parseSemver(b)
-	if !okA && !okB {
-		return 0
-	}
-	if !okA {
-		return -1
-	}
-	if !okB {
-		return 1
-	}
-	if pa.major != pb.major {
-		if pa.major > pb.major {
+	if !okA || !okB {
+		if okA == okB {
+			return 0
+		}
+		if okA {
 			return 1
 		}
 		return -1
 	}
-	if pa.minor != pb.minor {
-		if pa.minor > pb.minor {
-			return 1
-		}
-		return -1
+	if c := cmp.Or(cmp.Compare(pa.major, pb.major), cmp.Compare(pa.minor, pb.minor), cmp.Compare(pa.patch, pb.patch)); c != 0 {
+		return c
 	}
-	if pa.patch != pb.patch {
-		if pa.patch > pb.patch {
-			return 1
-		}
-		return -1
+	if len(pa.pre) == 0 || len(pb.pre) == 0 {
+		return cmp.Compare(len(pb.pre), len(pa.pre))
 	}
-	if len(pa.pre) == 0 && len(pb.pre) == 0 {
-		return 0
-	}
-	if len(pa.pre) == 0 {
-		return 1
-	}
-	if len(pb.pre) == 0 {
-		return -1
-	}
-	limit := len(pa.pre)
-	if len(pb.pre) < limit {
-		limit = len(pb.pre)
-	}
-	for i := 0; i < limit; i++ {
+	for i := 0; i < min(len(pa.pre), len(pb.pre)); i++ {
 		ia, ib := pa.pre[i], pb.pre[i]
 		if ia == ib {
 			continue
@@ -154,43 +117,24 @@ func compareSemver(a, b string) int {
 		case numA && numB:
 			va, _ := strconv.Atoi(ia)
 			vb, _ := strconv.Atoi(ib)
-			if va > vb {
-				return 1
-			}
-			if va < vb {
-				return -1
+			if c := cmp.Compare(va, vb); c != 0 {
+				return c
 			}
 		case numA != numB:
-			// Per SemVer 2.0.0, numeric prerelease identifiers sort lower than non-numeric.
 			if numA {
 				return -1
 			}
 			return 1
 		default:
-			if ia > ib {
-				return 1
-			}
-			return -1
+			return cmp.Compare(ia, ib)
 		}
 	}
-	if len(pa.pre) > len(pb.pre) {
-		return 1
-	}
-	if len(pa.pre) < len(pb.pre) {
-		return -1
-	}
-	return 0
+	return cmp.Compare(len(pa.pre), len(pb.pre))
 }
 
 func isSafeReleaseURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return false
-	}
-	if u.Scheme != "https" || u.Host != "github.com" || u.User != nil {
-		return false
-	}
-	return strings.HasPrefix(u.String(), releasesPagePrefix)
+	return err == nil && u.Scheme == "https" && u.Host == "github.com" && u.User == nil && strings.HasPrefix(u.String(), releasesPagePrefix)
 }
 
 func fetchLatestRelease(ctx context.Context, client *http.Client, apiURL, currentVersion string) (latestVersion, releaseURL, releaseName string, hasUpdate bool, err error) {
@@ -215,13 +159,10 @@ func fetchLatestRelease(ctx context.Context, client *http.Client, apiURL, curren
 	var best *githubReleaseRecord
 	for i := range records {
 		rec := &records[i]
-		if rec.Draft {
+		if rec.Draft || !isSafeReleaseURL(rec.HTMLURL) {
 			continue
 		}
 		if _, ok := parseSemver(rec.TagName); !ok {
-			continue
-		}
-		if !isSafeReleaseURL(rec.HTMLURL) {
 			continue
 		}
 		if best == nil || compareSemver(rec.TagName, best.TagName) > 0 {
@@ -250,33 +191,22 @@ func (a *App) CheckForUpdates() {
 	if a.updateCheck.Checking || a.Update == nil {
 		return
 	}
-	apiURL := a.updateCheck.apiURL
-	if apiURL == "" {
-		apiURL = defaultReleasesAPIURL
-	}
-	a.updateCheck.Checking = true
-	a.updateCheck.Error = ""
+	apiURL := cmp.Or(a.updateCheck.apiURL, defaultReleasesAPIURL)
+	a.updateCheck.Checking, a.updateCheck.Error = true, ""
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.Proxy = bootstrap.ProxyFunc(ctx)
-		client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
-		latest, relURL, relName, hasUpdate, err := fetchLatestRelease(ctx, client, apiURL, AppVersion)
+		latest, relURL, relName, hasUpdate, err := fetchLatestRelease(ctx, &http.Client{Timeout: 10 * time.Second, Transport: transport}, apiURL, AppVersion)
 		a.Update(func() {
-			a.updateCheck.Checking = false
-			a.updateCheck.Checked = true
-			a.updateCheck.CheckedAt = time.Now()
+			u := &a.updateCheck
+			u.Checking, u.Checked, u.CheckedAt = false, true, time.Now()
 			if err != nil {
-				a.updateCheck.Error = "检查更新失败，请稍后重试或前往发布页查看"
-				a.updateCheck.HasUpdate = false
+				u.Error, u.HasUpdate = "检查更新失败，请稍后重试或前往发布页查看", false
 				return
 			}
-			a.updateCheck.Error = ""
-			a.updateCheck.HasUpdate = hasUpdate
-			a.updateCheck.LatestVersion = latest
-			a.updateCheck.ReleaseURL = relURL
-			a.updateCheck.ReleaseName = relName
+			u.Error, u.HasUpdate, u.LatestVersion, u.ReleaseURL, u.ReleaseName = "", hasUpdate, latest, relURL, relName
 		})
 	}()
 }
@@ -313,23 +243,17 @@ func (a *App) versionUpdateSettings(c *ui.Context) {
 			v4SmallButton(c, "查看发布页", nil, a.OpenUpdateDownloadPage)
 		}
 	}, func() {
-		desc := "仅在点击「检查更新」时向 GitHub Releases 查询新版信息（含公测预发布版本）"
-		valCol := tok.Text2
+		desc, valCol := "仅在点击「检查更新」时向 GitHub Releases 查询新版信息（含公测预发布版本）", tok.Text2
 		if u.Checking {
 			desc = "正在向 GitHub Releases 查询最新版本…"
 		} else if u.HasUpdate {
-			desc = "发现可用新版本 " + formatDisplayVersion(u.LatestVersion) + "，可点击「前往下载页面」下载安装包"
-			valCol = tok.Accent
+			desc, valCol = "发现可用新版本 "+formatDisplayVersion(u.LatestVersion)+"，可点击「前往下载页面」下载安装包", tok.Accent
 		} else if u.Checked && u.Error == "" {
 			desc = "当前已是最新版本（" + u.CheckedAt.Format("15:04:05") + " 已检查）"
 		}
 		v4Row(c, v4RowOptions{
-			Key:        "settings-version-current",
-			Title:      "当前版本",
-			Desc:       desc,
-			Value:      formatDisplayVersion(AppVersion),
-			ValueColor: valCol,
-			Error:      u.Error,
+			Key: "settings-version-current", Title: "当前版本", Desc: desc,
+			Value: formatDisplayVersion(AppVersion), ValueColor: valCol, Error: u.Error,
 		})
 	})
 }

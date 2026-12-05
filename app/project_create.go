@@ -50,6 +50,14 @@ func isProtectedProjectName(name string) bool {
 	return strings.EqualFold(strings.TrimSpace(name), "ml-user-profiles")
 }
 
+func (a *App) setProjectCreateFolder(path string) {
+	s := &a.projectCreate
+	s.Folder, s.Message = filepath.Clean(path), ""
+	if strings.TrimSpace(s.Name) == "" {
+		s.Name = filepath.Base(s.Folder)
+	}
+}
+
 func (a *App) openProjectCreation(projectID string) {
 	a.projectUI.SidebarMenuOpen = false
 	a.closeUnifiedSearch()
@@ -110,10 +118,8 @@ func (a *App) loadProjectSuggestions() {
 		defer cancel()
 		rows, dsErr := client.linkableDatasets(ctx)
 		wsRows, wsErr := client.discoveredWorkspaces(ctx)
-		if wsErr != nil {
-			if status, ok := httpStatusCode(wsErr); ok && status == http.StatusNotFound {
-				wsRows, wsErr = nil, nil
-			}
+		if status, ok := httpStatusCode(wsErr); ok && status == http.StatusNotFound {
+			wsRows, wsErr = nil, nil
 		}
 		known, knownAliases := map[string]bool{}, map[string]bool{}
 		for _, p := range registered {
@@ -189,12 +195,8 @@ func (a *App) selectProjectFolder() {
 		s.Message = "暂时无法打开文件夹选择器"
 		return
 	}
-	if path == "" {
-		return
-	}
-	s.Folder, s.Message = filepath.Clean(path), ""
-	if strings.TrimSpace(s.Name) == "" {
-		s.Name = filepath.Base(s.Folder)
+	if path != "" {
+		a.setProjectCreateFolder(path)
 	}
 }
 
@@ -218,11 +220,11 @@ func (a *App) submitProjectCreation() {
 		if agents := a.access.Directory.Agents; len(agents) > 0 {
 			agentAccess = make(map[string]string, len(agents))
 			for _, agent := range agents {
-				level := s.AgentAccess[agent.ID]
-				if level != "none" {
-					level = "maintain"
+				if s.AgentAccess[agent.ID] == "none" {
+					agentAccess[agent.ID] = "none"
+				} else {
+					agentAccess[agent.ID] = "maintain"
 				}
-				agentAccess[agent.ID] = level
 			}
 		}
 	}
@@ -374,17 +376,18 @@ func (a *App) acceptProjectFolderDrop(paths []string) {
 		s.Message = "请拖入文件夹"
 		return
 	}
-	s.Folder, s.Message = filepath.Clean(paths[0]), ""
-	if strings.TrimSpace(s.Name) == "" {
-		s.Name = filepath.Base(s.Folder)
+	a.setProjectCreateFolder(paths[0])
+}
+
+func resolveAgentBrand(kind, id string) (string, string, bool) {
+	if k, name, ok := agentBrandFromKind(kind); ok {
+		return k, name, true
 	}
+	return agentBrandFromID(id)
 }
 
 func discoveredWorkspaceSummary(ws DiscoveredWorkspace) string {
-	_, brand, ok := agentBrandFromKind(ws.AgentKind)
-	if !ok {
-		_, brand, ok = agentBrandFromID(ws.AgentID)
-	}
+	_, brand, ok := resolveAgentBrand(ws.AgentKind, ws.AgentID)
 	source, summary := "对话发现", "近期对话发现"
 	if ws.LastSource == "host_history" {
 		source, summary = "本机历史", "本机历史项目"
@@ -398,15 +401,15 @@ func discoveredWorkspaceSummary(ws DiscoveredWorkspace) string {
 }
 
 func discoveredWorkspaceLeading(c *ui.Context, ws DiscoveredWorkspace) {
-	if kind, _, ok := agentBrandFromKind(ws.AgentKind); ok {
-		agentLogo(c, agentBrandIcon(kind), 18).Shrink(0)
-		return
-	}
-	if kind, _, ok := agentBrandFromID(ws.AgentID); ok {
+	if kind, _, ok := resolveAgentBrand(ws.AgentKind, ws.AgentID); ok {
 		agentLogo(c, agentBrandIcon(kind), 18).Shrink(0)
 		return
 	}
 	ui.Icon(c, v4IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
+}
+
+func v4GroupBox(c *ui.Context, rows func()) {
+	ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(rows)
 }
 
 func (a *App) discoveredWorkspaceSection(c *ui.Context, title string, workspaces []DiscoveredWorkspace) {
@@ -416,7 +419,7 @@ func (a *App) discoveredWorkspaceSection(c *ui.Context, title string, workspaces
 	s := &a.projectCreate
 	ui.Column(c).FillWidth().Gap(sp2).Children(func() {
 		ui.Text(c, title).Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3)
-		ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(func() {
+		v4GroupBox(c, func() {
 			for _, ws := range workspaces {
 				v4Row(c, v4RowOptions{
 					Key: "discovered-ws-" + ws.Path, Title: ws.Name, Desc: discoveredWorkspaceSummary(ws),
@@ -436,10 +439,7 @@ func projectCreateAgentDisplayName(agent AccessAgent) string {
 	if name := strings.TrimSpace(agent.Name); name != "" {
 		return name
 	}
-	if _, name, ok := agentBrandFromKind(agent.Kind); ok {
-		return name
-	}
-	if _, name, ok := agentBrandFromID(agent.ID); ok {
+	if _, name, ok := resolveAgentBrand(agent.Kind, agent.ID); ok {
 		return name
 	}
 	return agent.ID
@@ -452,7 +452,7 @@ func (a *App) projectCreateAgentSection(c *ui.Context) {
 			ui.Text(c, "授权 Agent").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text2)
 			ui.Text(c, "新建或一键加入时默认开启读写，可按需取消").Font(fontUI).FontSize(fsCaption).TextColor(tok.Text2)
 		})
-		ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(func() {
+		v4GroupBox(c, func() {
 			for _, agent := range a.access.Directory.Agents {
 				displayName, enabled := projectCreateAgentDisplayName(agent), s.AgentAccess[agent.ID] != "none"
 				v4Row(c, v4RowOptions{
@@ -598,7 +598,7 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 									})
 								}
 								if len(s.Suggestions) > 0 {
-									ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(func() {
+									v4GroupBox(c, func() {
 										for _, row := range s.Suggestions {
 											suggestion := row
 											v4Row(c, v4RowOptions{
