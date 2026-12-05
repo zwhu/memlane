@@ -16,12 +16,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/core/setup"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
-	"github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/agents"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 const DefaultVersion = setup.DefaultVersion
@@ -237,8 +238,8 @@ type Runner struct {
 
 	PrepareRuntimeForUpgradeFn func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.FirstRuntime, error)
 	RestartStaleOwnerFn        func(context.Context, bootstrap.FirstRuntime, string, fs.FS) error
-	RecoverStaleOwnerFn        func(context.Context, string) (supervisor.RecoverResult, error)
-	StopOwnerBoundFn           func(context.Context, supervisor.StopOwnerOptions, int, string) error
+	RecoverStaleOwnerFn        func(context.Context, string) (daemon.RecoverResult, error)
+	StopOwnerBoundFn           func(context.Context, daemon.StopOwnerOptions) error
 	ControlClientFn            func(controlplane.Config) *controlplane.Client
 
 	ReadLogTailFn func(string, int, int64) ([]string, error)
@@ -278,11 +279,11 @@ func (r *Runner) defaults() {
 	defaultProbe(&r.PrepareRuntimeForUpgradeFn, bootstrap.PrepareLocalRuntimeForUpgrade)
 	defaultProbe(&r.RestartStaleOwnerFn, bootstrap.RestartStaleRuntimeOwnerDetached)
 	defaultProbe(&r.RecoverStaleOwnerFn, bootstrap.RecoverFirstRuntimeOwner)
-	defaultProbe(&r.StopOwnerBoundFn, supervisor.StopVerifiedOwnerBound)
+	defaultProbe(&r.StopOwnerBoundFn, daemon.Stop)
 	defaultProbe(&r.ControlClientFn, controlplane.NewClient)
 	defaultProbe(&r.InspectLocalRuntimeFn, bootstrap.InspectLocalRuntime)
 	defaultProbe(&r.StartLocalRuntimeFn, bootstrap.StartLocalRuntime)
-	defaultProbe(&r.ReadLogTailFn, supervisor.ReadLogTail)
+	defaultProbe(&r.ReadLogTailFn, bootstrap.ReadLauncherLogTail)
 }
 
 type session struct {
@@ -345,9 +346,9 @@ type runtimeConfig struct {
 	Control        controlplane.Config          `json:"project_control"`
 }
 
-func (cfg runtimeConfig) firstInstall() bool {
+func (cfg runtimeConfig) firstInstall(ctx context.Context, configPath string) bool {
 	if cfg.First == nil || cfg.First.Schema != 1 || len(cfg.First.StoreID) != 32 ||
-		CheckPath(cfg.Root) != nil || bootstrap.CheckNativeStoreLocation(cfg.Root) != nil {
+		CheckPath(cfg.Root) != nil || domain.ValidateStorePath(ctx, cfg.Root, configPath) != nil {
 		return false
 	}
 	var receipt bootstrap.StoreReceipt
@@ -386,7 +387,7 @@ func (s *session) loadPaths() bool {
 	case err == nil:
 		s.config.Root = cmp.Or(s.config.StoreRoot, s.config.Root)
 		switch {
-		case !s.config.firstInstall():
+		case !s.config.firstInstall(s.ctx, s.configPath):
 			s.Environment.StoreMode = "external_readonly"
 		case s.config.First.Setup:
 			s.Environment.StoreMode = "first_install_setup"
@@ -619,7 +620,7 @@ func (s *session) inspectOwner() (bootstrap.OwnerRuntimeStatus, bool) {
 	for name, value := range map[string]string{
 		"gateway_url": cmp.Or(s.config.GatewayURL, s.config.Control.URL), "project_control_url": s.config.Control.URL, "completion_url": s.config.CompletionURL,
 	} {
-		if origin, err := supervisor.ValidateLoopbackURL(value); err == nil {
+		if origin, err := daemon.ValidateLoopbackURL(value); err == nil {
 			s.Daemon.Endpoints[name] = origin
 		}
 	}
@@ -635,7 +636,10 @@ func (s *session) liveClient(owner bootstrap.OwnerRuntimeStatus) *controlplane.C
 		return nil
 	}
 	if owner.Record != nil {
-		boundURL, err := controlplane.ValidateLoopbackOrigin(owner.Record.ProjectControlURL)
+		if len(owner.Record.Endpoints) == 0 {
+			return nil
+		}
+		boundURL, err := controlplane.ValidateLoopbackOrigin(owner.Record.Endpoints[0])
 		if err != nil || boundURL != url {
 			return nil
 		}
@@ -724,13 +728,13 @@ func (s *session) matchFingerprint() bool {
 func (s *session) ownerMutationError(err error) {
 	switch {
 	case err == nil:
-	case errors.Is(err, supervisor.ErrOwnerFingerprintMismatch), errors.Is(err, supervisor.ErrOwnerProcessChanged):
+	case errors.Is(err, daemon.ErrOwnerFingerprintMismatch), errors.Is(err, daemon.ErrOwnerProcessChanged):
 		s.Block(ExitPreflightBlocked, "owner_fingerprint_mismatch")
 	case ownerBusy(err):
 		s.runtimeBusy("owner_busy")
-	case errors.Is(err, supervisor.ErrRecoveryRefused):
+	case errors.Is(err, daemon.ErrRecoveryRefused):
 		s.Block(ExitNeedsReview, "owner_recovery_refused")
-	case errors.Is(err, supervisor.ErrOwnerMismatch):
+	case errors.Is(err, daemon.ErrOwnerMismatch):
 		s.Block(ExitFatal, "owner_mismatch")
 	default:
 		s.Block(ExitFatal, "owner_operation_failed")
@@ -738,7 +742,7 @@ func (s *session) ownerMutationError(err error) {
 }
 
 func ownerBusy(err error) bool {
-	return errors.Is(err, supervisor.ErrUpgradeLocked) || errors.Is(err, supervisor.ErrOwnerBusy) || errors.Is(err, supervisor.ErrOwnerLocked)
+	return errors.Is(err, daemon.ErrUpgradeLocked) || errors.Is(err, daemon.ErrOwnerBusy) || errors.Is(err, daemon.ErrOwnerLocked)
 }
 
 func (s *session) repairStaleOwner() {
@@ -787,9 +791,11 @@ func (s *session) stop() {
 	if !s.matchFingerprint() {
 		return
 	}
-	err := s.StopOwnerBoundFn(s.ctx, supervisor.StopOwnerOptions{
+	err := s.StopOwnerBoundFn(s.ctx, daemon.StopOwnerOptions{
 		StoreRoot: s.storeRoot(), ConfigPath: s.configPath, ExpectedFingerprint: owner.OwnerFingerprint,
-	}, owner.OwnerPID, owner.OwnerStarted)
+		PID: owner.OwnerPID, Started: owner.OwnerStarted,
+		ActivationLockPath: filepath.Join(s.storeRoot(), "first-install-activation.lock"),
+	})
 	if err != nil {
 		s.ownerMutationError(err)
 		return

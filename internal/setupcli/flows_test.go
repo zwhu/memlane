@@ -25,8 +25,8 @@ import (
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
-	"github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/agents"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 func TestExternalSetupDiagnosesPrerequisitesAndReusesReadyService(t *testing.T) {
@@ -129,8 +129,8 @@ func TestOwnerRepairAndStop(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
 		code int
-	}{{supervisor.ErrUpgradeLocked, ExitInProgressOrBusy},
-		{supervisor.ErrOwnerFingerprintMismatch, ExitPreflightBlocked}, {nil, ExitOK}} {
+	}{{daemon.ErrUpgradeLocked, ExitInProgressOrBusy},
+		{daemon.ErrOwnerFingerprintMismatch, ExitPreflightBlocked}, {nil, ExitOK}} {
 		restartErr = tc.err
 		f.command(tc.code, append(slices.Clone(args), testFingerprint)...)
 	}
@@ -142,22 +142,22 @@ func TestOwnerRepairAndStop(t *testing.T) {
 	f.owner = bootstrap.OwnerRuntimeStatus{State: "stale_owner", HasReceipt: true}
 	f.command(ExitActionRequired, "repair", "stale-owner")
 	var recoverErr error
-	f.r.RecoverStaleOwnerFn = func(_ context.Context, config string) (supervisor.RecoverResult, error) {
+	f.r.RecoverStaleOwnerFn = func(_ context.Context, config string) (daemon.RecoverResult, error) {
 		failIf(t, config != f.config, "recovery config mismatch")
-		return supervisor.RecoverResult{}, recoverErr
+		return daemon.RecoverResult{}, recoverErr
 	}
 	for _, tc := range []struct {
 		err  error
 		code int
-	}{{supervisor.ErrOwnerLocked, ExitInProgressOrBusy},
-		{supervisor.ErrRecoveryRefused, ExitNeedsReview}, {supervisor.ErrOwnerMismatch, ExitFatal}, {nil, ExitOK}} {
+	}{{daemon.ErrOwnerLocked, ExitInProgressOrBusy},
+		{daemon.ErrRecoveryRefused, ExitNeedsReview}, {daemon.ErrOwnerMismatch, ExitFatal}, {nil, ExitOK}} {
 		recoverErr = tc.err
 		f.command(tc.code, "repair", "stale-owner", "--apply")
 	}
 
 	f.owner = bootstrap.OwnerRuntimeStatus{State: "ready", OwnerLocked: true, OwnerPID: 99, OwnerStarted: "bound-start", OwnerFingerprint: testFingerprint}
-	f.r.StopOwnerBoundFn = func(_ context.Context, opts supervisor.StopOwnerOptions, pid int, started string) error {
-		failIf(t, opts.ConfigPath != f.config || opts.StoreRoot != f.store || opts.ExpectedFingerprint != testFingerprint || pid != 99 || started != "bound-start", "stop did not bind reviewed owner: %+v pid=%d started=%q", opts, pid, started)
+	f.r.StopOwnerBoundFn = func(_ context.Context, opts daemon.StopOwnerOptions) error {
+		failIf(t, opts.ConfigPath != f.config || opts.StoreRoot != f.store || opts.ExpectedFingerprint != testFingerprint || opts.PID != 99 || opts.Started != "bound-start", "stop did not bind reviewed owner: %+v", opts)
 		f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
 		return nil
 	}
@@ -237,7 +237,7 @@ func readTestFile(t *testing.T, path string) []byte {
 
 func TestRepairRespectsRuntimePreparationLocks(t *testing.T) {
 	t.Parallel()
-	for _, cause := range []error{supervisor.ErrUpgradeLocked, supervisor.ErrOwnerBusy, supervisor.ErrOwnerLocked} {
+	for _, cause := range []error{daemon.ErrUpgradeLocked, daemon.ErrOwnerBusy, daemon.ErrOwnerLocked} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)

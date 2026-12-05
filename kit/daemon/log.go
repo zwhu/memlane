@@ -61,18 +61,23 @@ func OpenPrivateLog(path string) (*os.File, error) {
 	return file, nil
 }
 
+func openLog(path string, flags int) (*os.File, os.FileInfo, error) {
+	if !filepath.IsAbs(path) {
+		return nil, nil, errors.New("service log path must be absolute")
+	}
+	file, info, err := openRegularFile(path, flags, true)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	return file, info, err
+}
+
 // TrimServiceLog copies up to limit trailing bytes into path+".previous" and
 // truncates path in place so active O_APPEND child descriptors keep the inode.
 func (r *LogRedactor) TrimServiceLog(path string, limit int64) error {
 	limit = positiveOr(limit, DefaultLogLimitBytes)
-	if !filepath.IsAbs(path) {
-		return errors.New("service log path must be absolute")
-	}
-	file, info, err := openRegularFile(path, os.O_RDWR, true)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	file, info, err := openLog(path, os.O_RDWR)
+	if file == nil {
 		return err
 	}
 	defer file.Close()
@@ -105,7 +110,7 @@ func (r *LogRedactor) TrimServiceLogDir(dir string, limit int64, skip ...string)
 	if !filepath.IsAbs(dir) {
 		return errors.New("service log directory must be absolute")
 	}
-	if err := checkPrivateLogDir(dir); !errors.Is(err, os.ErrNotExist) && err != nil {
+	if err := checkPrivateLogDir(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	entries, err := os.ReadDir(dir)
@@ -157,14 +162,8 @@ func (r *LogRedactor) RedactLine(line string) string {
 func (r *LogRedactor) ReadLogTail(path string, maxLines int, maxBytes int64) ([]string, error) {
 	maxLines = positiveOr(maxLines, 50)
 	maxBytes = positiveOr(maxBytes, 64*1024)
-	if !filepath.IsAbs(path) {
-		return nil, errors.New("service log path must be absolute")
-	}
-	f, info, err := openRegularFile(path, os.O_RDONLY, true)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
+	f, info, err := openLog(path, os.O_RDONLY)
+	if f == nil {
 		return nil, err
 	}
 	defer f.Close()
@@ -185,18 +184,12 @@ func (r *LogRedactor) ReadLogTail(path string, maxLines int, maxBytes int64) ([]
 // readBoundedLogTail discards a split first line before redaction so a
 // credential suffix cannot survive without its identifying prefix.
 func readBoundedLogTail(file *os.File, size, limit int64) ([]byte, error) {
-	if size <= limit {
-		return io.ReadAll(io.LimitReader(file, size))
+	offset := max(0, size-limit-1)
+	raw, err := io.ReadAll(io.NewSectionReader(file, offset, size-offset))
+	if size > limit {
+		_, raw, _ = bytes.Cut(raw, []byte{'\n'})
 	}
-	if _, err := file.Seek(size-limit-1, io.SeekStart); err != nil {
-		return nil, err
-	}
-	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil || len(raw) <= 1 {
-		return nil, err
-	}
-	_, lineAligned, _ := bytes.Cut(raw, []byte{'\n'})
-	return lineAligned, nil
+	return raw, err
 }
 
 func RedactLogLine(line string) string {

@@ -159,7 +159,7 @@ func (cfg firstRuntimeConfig) generationFileComplete() (bool, error) {
 	if cfg.GenerationFile != filepath.Join(cfg.Root, "generation.json") {
 		return false, nil
 	}
-	var file struct {
+	type generationFile struct {
 		Schema   int                       `json:"schema_version"`
 		Active   *FirstGenerationReference `json:"active"`
 		Profiles map[string][]struct {
@@ -170,21 +170,10 @@ func (cfg firstRuntimeConfig) generationFileComplete() (bool, error) {
 			} `json:"profile"`
 		} `json:"profiles"`
 	}
-	raw, found, err := readOptionalJSON[struct {
-		Schema   int                       `json:"schema_version"`
-		Active   *FirstGenerationReference `json:"active"`
-		Profiles map[string][]struct {
-			Revision int64 `json:"revision"`
-			Profile  struct {
-				Mode  string `json:"mode"`
-				Model string `json:"model"`
-			} `json:"profile"`
-		} `json:"profiles"`
-	}](cfg.GenerationFile)
-	if !found || err != nil {
+	file, found, err := readOptionalJSON[generationFile](cfg.GenerationFile)
+	if !found {
 		return false, err
 	}
-	file = raw
 	if file.Schema != 2 {
 		return false, errors.New("首次提炼配置格式不同")
 	}

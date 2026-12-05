@@ -3,12 +3,12 @@ package bootstrap
 import (
 	"context"
 	"fmt"
-	"github.com/zwhu/memlane/internal/supervisor"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 func TestFirstActivationUsesSQLiteSelectionAndValidation(t *testing.T) {
@@ -40,7 +40,13 @@ func TestFirstActivationUsesSQLiteSelectionAndValidation(t *testing.T) {
 	requireMissing(t, config.GenerationFile)
 }
 
-func stageSQLiteGeneration(t *testing.T, root string) (FirstActivationRequest, *domain.Store) {
+type stagedGeneration struct {
+	Reference FirstGenerationReference
+	Digest    string
+	Revision  int64
+}
+
+func stageSQLiteGeneration(t *testing.T, root string) (stagedGeneration, *domain.Store) {
 	t.Helper()
 	store, err := domain.OpenStore(filepath.Join(root, "memlane.sqlite3"))
 	requireNoError(t, err)
@@ -57,7 +63,7 @@ func stageSQLiteGeneration(t *testing.T, root string) (FirstActivationRequest, *
 	requireNoError(t, store.SelectNextGeneration(t.Context(), profile.ProfileID, profile.Revision, "case-select", nil))
 	state, err := store.GetGenerationConfiguration(t.Context())
 	requireNoError(t, err)
-	return FirstActivationRequest{
+	return stagedGeneration{
 		Reference: FirstGenerationReference{ID: profile.ProfileID, Revision: int64(profile.Revision)},
 		Digest:    profile.Digest, Revision: int64(state.Revision),
 	}, store
@@ -79,7 +85,7 @@ func TestFirstActivationStartsStoppedOwnerAndHotActivatesRunningOwner(t *testing
 			var pid int
 			if running {
 				requireNoError(t, StartFirstRuntimeDetached(ctx, prepared))
-				owner, err := supervisor.VerifyOwnerRecord(ctx, fix.storeRoot, fix.configPath)
+				owner, err := daemon.VerifyOwnerRecord(ctx, fix.storeRoot, fix.configPath)
 				requireNoError(t, err)
 				pid = owner.PID
 			}
@@ -87,7 +93,7 @@ func TestFirstActivationStartsStoppedOwnerAndHotActivatesRunningOwner(t *testing
 				return ActivateFirstRuntime(ctx, prepared, request.Reference, request.Digest, request.Revision)
 			}
 			requireNoError(t, activate())
-			owner, err := supervisor.VerifyOwnerRecord(ctx, fix.storeRoot, fix.configPath)
+			owner, err := daemon.VerifyOwnerRecord(ctx, fix.storeRoot, fix.configPath)
 			requireNoError(t, err)
 			if running {
 				requireEqual(t, owner.PID, pid)

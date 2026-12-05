@@ -10,18 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 type Status string
 
 const (
-	Available    Status = "available"
-	Missing      Status = "missing"
-	Incompatible Status = "incompatible"
-	Installing   Status = "installing"
-	Failed       Status = "failed"
-	Cancelled    Status = "cancelled"
-	Ready        Status = "ready"
+	Available Status = "available"
+	Missing   Status = "missing"
+	Ready     Status = "ready"
 )
 
 // Requirement is immutable installation consent scope. Unknown sizes must be
@@ -73,17 +71,16 @@ func (i installerLock) WithLock(fn func() error) error {
 	if err := preparePrivateDir(i.Root); err != nil {
 		return err
 	}
-	f, _, err := openPrivateFile(filepath.Join(i.Root, "installation.lock"), os.O_CREATE|os.O_RDWR,
+	f, _, err := openStateFile(filepath.Join(i.Root, "installation.lock"), os.O_CREATE|os.O_RDWR, true,
 		"installation lock must be a private regular file")
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	fd := int(f.Fd())
-	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return ErrPreparationBusy
-		}
+	switch err := daemon.Flock(f, syscall.LOCK_EX|syscall.LOCK_NB); {
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		return ErrPreparationBusy
+	case err != nil:
 		return err
 	}
 	return fn()
@@ -144,13 +141,13 @@ func claimComponentRoot(root, marker string, identity []byte) error {
 	return atomicPrivateFile(filepath.Join(root, marker), identity)
 }
 
-func openPrivateFile(path string, flags int, invalid string) (*os.File, os.FileInfo, error) {
+func openStateFile(path string, flags int, requirePrivate bool, invalid string) (*os.File, os.FileInfo, error) {
 	f, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, nil, err
 	}
 	info, err := f.Stat()
-	if err == nil && (!info.Mode().IsRegular() || !isPrivate(info)) {
+	if err == nil && (!info.Mode().IsRegular() || requirePrivate && !isPrivate(info)) {
 		err = errors.New(invalid)
 	}
 	if err != nil {
@@ -172,8 +169,12 @@ func privateReadBounded(path string, maxBytes int64) ([]byte, error) {
 	if err := validateManagedResourcePath(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
+	return readStateFile(path, maxBytes, true)
+}
+
+func readStateFile(path string, maxBytes int64, requirePrivate bool) ([]byte, error) {
 	const invalid = "private state must be a bounded private regular file"
-	f, info, err := openPrivateFile(path, os.O_RDONLY, invalid)
+	f, info, err := openStateFile(path, os.O_RDONLY, requirePrivate, invalid)
 	if err != nil {
 		return nil, err
 	}

@@ -14,30 +14,61 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
-type firstRuntimeConfig struct {
-	First          *FirstInstallation `json:"first_install"`
-	Root           string             `json:"official_data"`
-	Commit         string             `json:"service_commit"`
-	StoreRoot      string             `json:"store_root"`
-	ResourcesDir   string             `json:"resources_dir"`
-	Engine         string             `json:"engine"`
-	GatewayURL     string             `json:"gateway_url"`
-	GraphAssets    json.RawMessage    `json:"graph_assets"`
-	CompletionURL  string             `json:"completion_url"`
-	TokenFile      string             `json:"token_file"`
-	GenerationFile string             `json:"generation_file"`
-	GenerationMode string             `json:"generation_mode"`
-	Model          string             `json:"model"`
-	Control        struct {
-		URL          string `json:"url"`
-		RegistryFile string `json:"registry_file"`
-		TokenFile    string `json:"management_token_file"`
-	} `json:"project_control"`
+type RuntimeConfig struct {
+	Embedding           json.RawMessage           `json:"embedding,omitempty"`
+	ControlURL          string                    `json:"control_url"`
+	ManagementTokenFile string                    `json:"management_token_file"`
+	EngineWorkDir       string                    `json:"engine_work_dir"`
+	CompletionTokenFile string                    `json:"completion_token_file"`
+	OutputLanguage      string                    `json:"output_language"`
+	AgentKeyFiles       map[string]string         `json:"agent_key_files"`
+	GenerationReference *FirstGenerationReference `json:"generation_reference"`
+	First               *FirstInstallation        `json:"first_install"`
+	OfficialData        string                    `json:"official_data"`
+	Commit              string                    `json:"service_commit"`
+	StoreRoot           string                    `json:"store_root"`
+	ResourcesDir        string                    `json:"resources_dir"`
+	Engine              string                    `json:"engine"`
+	GatewayURL          string                    `json:"gateway_url"`
+	GraphAssets         json.RawMessage           `json:"graph_assets"`
+	CompletionURL       string                    `json:"completion_url"`
+	TokenFile           string                    `json:"token_file"`
+	GenerationFile      string                    `json:"generation_file"`
+	GenerationMode      string                    `json:"generation_mode"`
+	Model               string                    `json:"model"`
+	Control             ProjectControlConfig      `json:"project_control"`
 
+	ExplicitStore, ExplicitGateway, Path string `json:"-"`
+}
+
+type ProjectControlConfig struct {
+	URL                 string            `json:"url"`
+	RegistryFile        string            `json:"registry_file"`
+	ManagementTokenFile string            `json:"management_token_file"`
+	AgentKeyFiles       map[string]string `json:"agent_control_token_files"`
+}
+
+type firstRuntimeConfig struct {
+	RuntimeConfig
+	Root    string `json:"-"`
 	receipt StoreReceipt
+}
+
+type RuntimeOwnerMetadata struct {
+	ResourcesDir        string                    `json:"resources_dir,omitempty"`
+	ResourcesHash       string                    `json:"resources_hash,omitempty"`
+	RuntimeConfig       string                    `json:"runtime_config,omitempty"`
+	GenerationMode      string                    `json:"generation_mode,omitempty"`
+	GenerationReference *FirstGenerationReference `json:"generation_reference,omitempty"`
+}
+
+func (m RuntimeOwnerMetadata) Encode() json.RawMessage {
+	raw, _ := json.Marshal(m)
+	return raw
 }
 
 const defaultRuntimeConfigRelativePath = "Library/Application Support/Memlane/runtime.json"
@@ -55,8 +86,9 @@ func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
 	if err != nil {
 		return config, err
 	}
-	config.Root = cmp.Or(config.StoreRoot, config.Root)
-	config.Control.URL = cmp.Or(config.Control.URL, config.GatewayURL)
+	config.Root = cmp.Or(config.StoreRoot, config.OfficialData)
+	config.Control.URL = cmp.Or(config.Control.URL, config.GatewayURL, config.ControlURL)
+	config.Control.ManagementTokenFile = cmp.Or(config.Control.ManagementTokenFile, config.ManagementTokenFile)
 	if config.First == nil || config.First.Schema != 1 || len(config.First.StoreID) != 32 || !filepath.IsAbs(config.Root) {
 		return config, errors.New("已有配置不属于首次安装，保留原配置与内容库")
 	}
@@ -76,31 +108,16 @@ func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
 func loadWritableRuntimeConfig(path string) (firstRuntimeConfig, error) {
 	config, err := loadFirstRuntimeConfig(path)
 	if err == nil {
-		err = checkNativeStoreLocation(config.Root)
+		err = domain.ValidateStorePath(context.Background(), config.Root, path)
 	}
 	return config, err
 }
 
-type concurrentRuntimeBinding struct {
-	root    string
-	receipt StoreReceipt
+func (config firstRuntimeConfig) sameStore(other firstRuntimeConfig) bool {
+	return config.Root == other.Root && config.receipt == other.receipt
 }
 
-func (concurrentRuntimeBinding) Error() string { return "first runtime was bound concurrently" }
-
-func (binding concurrentRuntimeBinding) verify(config firstRuntimeConfig) error {
-	if config.Root != binding.root || config.receipt != binding.receipt {
-		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
-	}
-	return nil
-}
-
-func (e *environment) concurrentBinding(config firstRuntimeConfig) error {
-	if config.Root != e.prospectiveStore {
-		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
-	}
-	return concurrentRuntimeBinding{root: config.Root, receipt: config.receipt}
-}
+var errStoreBindingChanged = errors.New("已有内容库绑定不同，不能切换或新建另一套库")
 
 func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string, assets fs.FS, upgrade bool) (FirstRuntime, error) {
 	var prepared FirstRuntime
@@ -110,10 +127,8 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 	}
 	root := config.Root
 	switch {
-	case existing && e.prospectiveStore != "":
-		return prepared, e.concurrentBinding(config)
-	case existing && e.Options.ProtectedStore != root:
-		return prepared, errors.New("已有内容库绑定不同，不能切换或新建另一套库")
+	case existing && cmp.Or(e.Options.ProtectedStore, e.prospectiveStore) != root:
+		return prepared, errStoreBindingChanged
 	case !existing && upgrade:
 		return prepared, os.ErrNotExist
 	case !existing && e.Options.ProtectedStore != "":
@@ -140,64 +155,65 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 		return prepared, err
 	}
 	binding.Plan = e.plan
-	var resources string
-	if existing {
-		if err := checkNativeStoreLocation(root); err != nil {
-			return prepared, err
-		}
-		resources, err = PrepareRuntimeResources(ctx, e.installer().Root, assets)
+	if !existing {
+		binding.Resources, config, err = e.initializeRuntimeBinding(ctx, configPath, root, assets)
 		if err != nil {
 			return prepared, err
 		}
-		if !upgrade {
-			if err := updateRuntimeResources(configPath, config, resources); err != nil {
-				return prepared, err
-			}
+		if config.First == nil {
+			return binding, nil
 		}
-	} else {
-		store, err := e.initializeRuntimeBinding(ctx, configPath, root, assets)
-		if err != nil {
-			return prepared, err
-		}
-		resources = store.Resources
 	}
-	binding.Resources = resources
+	if err := domain.ValidateStorePath(ctx, root, configPath); err != nil {
+		return prepared, err
+	}
+	binding.Resources, err = PrepareRuntimeResources(ctx, e.installer().Root, assets)
+	if err == nil && !upgrade {
+		err = updateRuntimeResources(configPath, config, binding.Resources)
+	}
+	if err != nil {
+		return prepared, err
+	}
 	return binding, nil
 }
 
-// Serialize cold initialization and publication across callers that may use
-// different component directories. The parent inode survives the config rename.
-func (e *environment) initializeRuntimeBinding(ctx context.Context, configPath, root string, assets fs.FS) (StoreResult, error) {
+// Serialize publication on the parent inode, which survives replacing the config.
+// A matching peer binding is returned for the normal existing-store path.
+func (e *environment) initializeRuntimeBinding(ctx context.Context, configPath, root string, assets fs.FS) (string, firstRuntimeConfig, error) {
+	var peer firstRuntimeConfig
 	parentPath := filepath.Dir(configPath)
 	if err := validateManagedResourcePath(parentPath); err != nil {
-		return StoreResult{}, err
+		return "", peer, err
 	}
 	if err := os.MkdirAll(parentPath, 0700); err != nil {
-		return StoreResult{}, err
+		return "", peer, err
 	}
-	unlock, err := lockRuntimeConfigDir(configPath, syscall.LOCK_EX|syscall.LOCK_NB)
+	unlock, err := lockDirectory(parentPath, syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		err = ErrPreparationBusy
 	}
 	if err != nil {
-		return StoreResult{}, err
+		return "", peer, err
 	}
 	defer unlock()
 	if config, existing, err := localRuntimeConfig(configPath); err != nil {
-		return StoreResult{}, err
+		return "", peer, err
 	} else if existing {
-		return StoreResult{}, e.concurrentBinding(config)
+		if config.Root != root {
+			return "", peer, errStoreBindingChanged
+		}
+		return "", config, nil
 	}
-	store, err := e.InitializeStore(ctx, root, assets)
+	store, err := e.InitializeStore(ctx, root, configPath, assets)
 	if err != nil {
-		return StoreResult{}, err
+		return "", peer, err
 	}
-	return store, writeFirstRuntimeConfig(configPath, store)
+	return store.Resources, peer, writeFirstRuntimeConfig(configPath, store)
 }
 
 func writeFirstRuntimeConfig(configPath string, store StoreResult) error {
 	root := store.Root
-	owner, err := supervisor.AcquireOwner(root)
+	owner, err := daemon.AcquireOwner(root)
 	if err != nil {
 		return err
 	}
@@ -226,8 +242,8 @@ func writeFirstRuntimeConfig(configPath string, store StoreResult) error {
 		"store_root":    root, "resources_dir": store.Resources,
 		"completion_url": gateway, "completion_token_file": completionToken, "management_token_file": managementToken, "gateway_url": gateway,
 		"generation_file": filepath.Join(root, "generation.json"), "generation_mode": "unconfigured", "model": "",
-		"client_state_file": filepath.Join(root, "app-state.json"), "graph_assets": filepath.Join(store.Resources, graphAssetsSuffix),
-		"projects": []any{}, "common_datasets": []any{},
+		"client_state_file": filepath.Join(root, "app-state.json"),
+		"projects":          []any{}, "common_datasets": []any{},
 		"project_control": map[string]any{
 			"url": gateway, "registry_file": filepath.Join(root, "projects.json"), "management_token_file": managementToken,
 			"agent_control_token_files": map[string]string{},
@@ -262,9 +278,7 @@ func ensurePrivateToken(path string) error {
 		return err
 	}
 	var secret [48]byte
-	if _, err := rand.Read(secret[:]); err != nil {
-		return err
-	}
+	rand.Read(secret[:])
 	return atomicPrivateFile(path, []byte(base64.RawURLEncoding.EncodeToString(secret[:])))
 }
 
@@ -288,24 +302,36 @@ func validateManagedResourcePath(path string) error {
 	}
 }
 
-func lockRuntimeConfigDir(configPath string, flags int) (func(), error) {
-	return lockDirectory(filepath.Dir(configPath), flags)
-}
-
 func lockDirectory(path string, flags int) (func(), error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(file.Fd()), flags); err != nil {
+	if err := daemon.Flock(file, flags); err != nil {
 		file.Close()
 		return nil, err
 	}
 	return func() { file.Close() }, nil
 }
 
+func lockBoundConfig(path string, expected firstRuntimeConfig, bindingErr error) (firstRuntimeConfig, func(), error) {
+	unlock, err := lockDirectory(filepath.Dir(path), syscall.LOCK_EX)
+	if err != nil {
+		return firstRuntimeConfig{}, nil, err
+	}
+	current, err := loadFirstRuntimeConfig(path)
+	if err == nil && !current.sameStore(expected) {
+		err = bindingErr
+	}
+	if err != nil {
+		unlock()
+		return firstRuntimeConfig{}, nil, err
+	}
+	return current, unlock, nil
+}
+
 func updateRuntimeResources(configPath string, config firstRuntimeConfig, resources string) error {
-	if config.ResourcesDir == resources {
+	if config.ResourcesDir == resources && len(config.GraphAssets) == 0 {
 		return nil
 	}
 	if config.ResourcesDir != "" {
@@ -313,27 +339,18 @@ func updateRuntimeResources(configPath string, config firstRuntimeConfig, resour
 			return nil
 		}
 	}
-	unlock, err := lockRuntimeConfigDir(configPath, syscall.LOCK_EX)
+	bindingErr := errors.New("运行资源绑定已变化")
+	latest, unlock, err := lockBoundConfig(configPath, config, bindingErr)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	latest, err := loadFirstRuntimeConfig(configPath)
-	if err != nil {
-		return err
-	}
-	if latest.Root != config.Root || latest.First.StoreID != config.First.StoreID {
-		return errors.New("运行资源绑定已变化")
-	}
-	if latest.ResourcesDir == resources {
-		return nil
-	}
-	if latest.ResourcesDir != config.ResourcesDir {
-		return errors.New("运行资源绑定已变化")
+	if latest.ResourcesDir != config.ResourcesDir && latest.ResourcesDir != resources {
+		return bindingErr
 	}
 	fields := map[string]any{"resources_dir": resources}
-	if currentGraph, ok := jsonString(latest.GraphAssets); !ok || currentGraph == "" || strings.HasPrefix(currentGraph, filepath.Dir(resources)+string(filepath.Separator)) {
-		fields["graph_assets"] = filepath.Join(resources, graphAssetsSuffix)
+	if currentGraph, ok := jsonString(latest.GraphAssets); ok && filepath.Clean(currentGraph) == filepath.Join(latest.ResourcesDir, graphAssetsSuffix) {
+		fields["graph_assets"] = ""
 	}
 	return updateRuntimeJSON(configPath, fields)
 }

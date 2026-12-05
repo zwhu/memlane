@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 func TestDetectTraeCLIAlias(t *testing.T) {
@@ -17,7 +19,7 @@ func TestDetectTraeCLIAlias(t *testing.T) {
 			requireNoError(t, os.WriteFile(executable, []byte("#!/bin/sh\n"), 0700))
 			wantOrder := []string{"traecli", "traex", "trae-cli"}
 			var lookups []string
-			hosts := DetectLocalHosts(HostDetectOptions{
+			hosts := agents.DetectHosts(agents.DiscoveryOptions{
 				Home: home, AppDirs: []string{}, Environ: func(string) string { return "" },
 				LookPath: func(name string) (string, error) {
 					if slices.Contains(wantOrder, name) {
@@ -29,7 +31,7 @@ func TestDetectTraeCLIAlias(t *testing.T) {
 					return "", os.ErrNotExist
 				},
 			})
-			index := slices.IndexFunc(hosts, func(host DetectedHost) bool { return host.Kind == "traex" })
+			index := slices.IndexFunc(hosts, func(host agents.DetectedHost) bool { return host.Kind == "traex" })
 			requireTestf(t, slices.Equal(lookups, wantOrder) && index >= 0 && hosts[index].Executable == executable, "Trae CLI discovery = %+v, looked up %v", hosts, lookups)
 		})
 	}
@@ -64,10 +66,11 @@ func TestHostDetectFixesTraeCN(t *testing.T) {
 				requireTest(t, name != "", "looked up an empty command")
 				return "", os.ErrNotExist
 			}
-			opts := HostDetectOptions{Home: home, AppDirs: []string{apps}, LookPath: lookup, Environ: func(string) string { return "" }, BetaPrimaryOnly: true}
-			hosts := DetectLocalHosts(opts)
+			opts := agents.DiscoveryOptions{Home: home, AppDirs: []string{apps}, LookPath: lookup, Environ: func(string) string { return "" },
+				Kinds: []string{"trae_ide", "codex", "pi", "traex", "antigravity"}}
+			hosts := agents.DetectHosts(opts)
 			requireTest(t, len(hosts) == 5, hosts)
-			byKind := map[string]DetectedHost{}
+			byKind := map[string]agents.DetectedHost{}
 			for _, host := range hosts {
 				byKind[host.Kind] = host
 			}
@@ -81,7 +84,7 @@ func TestHostDetectFixesTraeCN(t *testing.T) {
 			}
 			bunCodex := filepath.Join(home, ".bun/bin/codex")
 			executable(bunCodex)
-			if got := DetectLocalHosts(opts)[1]; got.Executable != bunCodex || got.Application != filepath.Join(apps, variant.codex) {
+			if got := agents.DetectHosts(opts)[1]; got.Executable != bunCodex || got.Application != filepath.Join(apps, variant.codex) {
 				t.Fatal(got)
 			}
 			if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -124,7 +127,7 @@ func TestHostProcessingCapabilities(t *testing.T) {
 	for _, cli := range want {
 		processing[cli.Kind] = cli
 	}
-	hosts := DetectLocalHosts(HostDetectOptions{
+	hosts := agents.DetectHosts(agents.DiscoveryOptions{
 		Home: t.TempDir(), AppDirs: []string{},
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 		Environ:  func(string) string { return "" },
@@ -139,7 +142,7 @@ func TestHostProcessingCapabilities(t *testing.T) {
 		}
 		if !host.SupportsCapture || host.SupportsProcessingCLI != supported ||
 			host.BundlesProcessingCLI != cli.BundlesProcessingCLI || host.InstallCommand != cli.InstallCommand ||
-			host.DocsURL != docsURL || host.LoginHint != cli.LoginHint {
+			host.DocsURL != docsURL {
 			t.Errorf("unexpected capabilities for %s: %+v", host.Kind, host)
 		}
 	}

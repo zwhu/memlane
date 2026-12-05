@@ -18,10 +18,9 @@ import (
 )
 
 type RecoverOptions struct {
-	LockConfig            LockConfig
 	StoreRoot, ConfigPath string
 	CheckURLs, LockFiles  []string
-	ProcessTable          func(context.Context) (map[int]ProcessInfo, error)
+	processRemains        func(context.Context, int, string) (bool, error)
 }
 
 type RecoverResult struct {
@@ -34,24 +33,23 @@ func RecoverStaleOwner(ctx context.Context, opts RecoverOptions) (RecoverResult,
 }
 
 func recoverOwner(ctx context.Context, opts RecoverOptions, verify func(OwnerRecord) error) (RecoverResult, error) {
-	cfg, store, err := opts.LockConfig.resolveStore(opts.StoreRoot)
-	if err != nil {
-		return RecoverResult{}, err
-	}
-	path := filepath.Join(store, cfg.OwnerReceiptFilename)
-	lock, err := lockFile(filepath.Join(store, cfg.OwnerLockFilename), false, ErrOwnerLocked)
+	lock, err := lockOwner(opts.StoreRoot)
 	if err != nil {
 		return RecoverResult{}, err
 	}
 	defer lock.Release()
-	rec, raw, err := cfg.readRecord(store)
+	path, err := receiptPath(lock.store)
 	if errors.Is(err, os.ErrNotExist) {
 		return RecoverResult{Status: "already_released"}, nil
 	}
 	if err != nil {
+		return RecoverResult{}, err
+	}
+	rec, raw, err := readRecordAt(path)
+	if err != nil {
 		return RecoverResult{}, errors.Join(ErrRecoveryRefused, err)
 	}
-	if !ownerTargets(rec, store, opts.ConfigPath) {
+	if !ownerTargets(rec, lock.store, opts.ConfigPath) {
 		return RecoverResult{}, ErrOwnerMismatch
 	}
 	if verify != nil {
@@ -76,11 +74,12 @@ func recoverOwner(ctx context.Context, opts RecoverOptions, verify func(OwnerRec
 		}
 		defer lock.Release()
 	}
-	_, current, err := cfg.readRecord(store)
-	if err != nil || !bytes.Equal(current, raw) {
+	latest, pathErr := receiptPath(lock.store)
+	_, current, err := readRecordAt(path)
+	if pathErr != nil || latest != path || err != nil || !bytes.Equal(current, raw) {
 		return RecoverResult{}, errors.Join(ErrRecoveryRefused, errors.New("owner receipt changed during recovery"), err)
 	}
-	archive := filepath.Join(store, fmt.Sprintf("%s%d.json", cfg.RecoveredReceiptPrefix, time.Now().UnixNano()))
+	archive := fmt.Sprintf("%s-recovered-%d.json", strings.TrimSuffix(path, ".json"), time.Now().UnixNano())
 	if err := os.Rename(path, archive); err != nil {
 		return RecoverResult{}, err
 	}
@@ -94,10 +93,8 @@ func checkRecovery(ctx context.Context, opts RecoverOptions, rec OwnerRecord, ra
 		Children    map[string]string `json:"child_start_times"`
 		Descendants map[string]string `json:"observed_descendants"`
 	}
-	if json.Valid(raw) {
-		if err := json.Unmarshal(raw, &legacy); err != nil {
-			return err
-		}
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return err
 	}
 	starts := make(map[int]string)
 	for _, pid := range rec.Children {
@@ -116,27 +113,19 @@ func checkRecovery(ctx context.Context, opts RecoverOptions, rec OwnerRecord, ra
 		}
 	}
 	starts[rec.PID] = strings.TrimSpace(rec.Started)
-	tableFn := opts.ProcessTable
-	if tableFn == nil {
-		tableFn = ProcessTable
-	}
-	table, err := tableFn(ctx)
-	if err != nil {
-		return err
+	check := opts.processRemains
+	if check == nil {
+		check = recordedProcessRemains
 	}
 	for pid, start := range starts {
 		if pid <= 1 {
 			return ErrOwnerProcessChanged
 		}
-		if p, ok := table[pid]; ok && start != "" && p.Started != "" && start != p.Started {
-			if opts.ProcessTable != nil {
-				continue
-			}
-			if match, err := boundedStartMatch(ctx, pid, start); err == nil && !match {
-				continue // The original PID and its session have been recycled.
-			}
+		remains, err := check(ctx, pid, start)
+		if err != nil {
+			return err
 		}
-		if _, exists := table[pid]; exists || tableHasGroup(table, pid) {
+		if remains {
 			return fmt.Errorf("recorded process or group %d remains", pid)
 		}
 	}
@@ -150,13 +139,19 @@ func checkRecovery(ctx context.Context, opts RecoverOptions, rec OwnerRecord, ra
 	return nil
 }
 
-func tableHasGroup(table map[int]ProcessInfo, pid int) bool {
-	for _, process := range table {
-		if process.PGID == pid {
-			return true
-		}
+// A matching PID or a surviving group can still own resources after a crash.
+func recordedProcessRemains(ctx context.Context, pid int, start string) (bool, error) {
+	err := syscall.Kill(pid, 0)
+	switch {
+	case errors.Is(err, syscall.ESRCH):
+		return ProcessGroupExists(pid), nil
+	case err != nil:
+		return false, err
 	}
-	return false
+	if start == "" {
+		return true, nil
+	}
+	return boundedStartMatch(ctx, pid, start)
 }
 
 func checkPortFree(endpoint string) error {
@@ -172,42 +167,29 @@ func checkPortFree(endpoint string) error {
 }
 
 type StopOwnerOptions struct {
-	LockConfig            LockConfig
+	PID                   int
+	Started               string
 	StoreRoot, ConfigPath string
 	Grace, KillWait       time.Duration
 	ExpectedFingerprint   string
-	AllowStarting         bool
 	ActivationLockPath    string
 }
 
-func (cfg LockConfig) StopVerifiedOwner(ctx context.Context, root, path string, grace, killWait time.Duration) error {
-	return stopOwner(ctx, StopOwnerOptions{LockConfig: cfg, StoreRoot: root, ConfigPath: path, Grace: grace, KillWait: killWait, AllowStarting: true}, 0, "")
-}
-
-func StopVerifiedOwnerBound(ctx context.Context, opts StopOwnerOptions, pid int, started string) error {
-	if pid <= 1 || pid == os.Getpid() || strings.TrimSpace(started) == "" {
+func Stop(ctx context.Context, opts StopOwnerOptions) error {
+	ctx = backgroundIfNil(ctx)
+	pid, started := opts.PID, strings.TrimSpace(opts.Started)
+	bound := pid != 0 || started != "" || opts.ExpectedFingerprint != ""
+	if bound && (pid <= 1 || pid == os.Getpid() || started == "") {
 		return ErrOwnerFingerprintMismatch
 	}
-	return stopOwner(ctx, opts, pid, strings.TrimSpace(started))
-}
-
-func stopOwner(ctx context.Context, opts StopOwnerOptions, pid int, started string) error {
-	ctx = backgroundIfNil(ctx)
-	cfg, root, path := opts.LockConfig, opts.StoreRoot, opts.ConfigPath
-	inspect := func() (OwnerInspection, error) { return cfg.InspectOwnerReadOnly(root) }
-	bound := pid != 0
-	in, err := inspect()
-	if err != nil {
+	inspect := func() (OwnerInspection, error) { return InspectOwnerReadOnly(opts.StoreRoot) }
+	var in OwnerInspection
+	if err := pollUntil(ctx, time.Second, 40*time.Millisecond, func() (bool, error) {
+		var err error
+		in, err = inspect()
+		return bound || !in.Locked || in.HasReceipt, err
+	}); err != nil {
 		return err
-	}
-	if !bound && in.Locked && !in.HasReceipt {
-		err = pollUntil(ctx, time.Second, 40*time.Millisecond, func() (bool, error) {
-			in, err = inspect()
-			return !in.Locked || in.HasReceipt, err
-		})
-		if err != nil {
-			return err
-		}
 	}
 	if !in.HasReceipt {
 		switch {
@@ -223,7 +205,7 @@ func stopOwner(ctx context.Context, opts StopOwnerOptions, pid int, started stri
 		return in.ReceiptErr
 	}
 	rec := in.Record
-	if !ownerTargets(rec, root, path) {
+	if !ownerTargets(rec, opts.StoreRoot, opts.ConfigPath) {
 		return ErrOwnerMismatch
 	}
 	fingerprint := OwnerFingerprint(rec)
@@ -239,19 +221,15 @@ func stopOwner(ctx context.Context, opts StopOwnerOptions, pid int, started stri
 	}
 	pid, started = rec.PID, rec.Started
 	parent := os.Getppid() == pid && slices.Contains(rec.Children, os.Getpid())
-	activation := opts.ActivationLockPath
-	if bound && activation == "" && cfg.ActivationLockFilename != "" {
-		activation = filepath.Join(in.StoreRoot, cfg.ActivationLockFilename)
-	}
 	verify := func(current OwnerRecord) error {
 		if OwnerFingerprint(current) != fingerprint {
 			return ErrOwnerFingerprintMismatch
 		}
-		if bound && (parent || !opts.AllowStarting && current.Phase == "starting") {
+		if bound && (parent || current.Phase == "starting") {
 			return ErrOwnerBusy
 		}
-		if bound && activation != "" {
-			locked, _, err := ProbeFileLockedReadOnly(activation)
+		if bound && opts.ActivationLockPath != "" {
+			locked, _, err := ProbeFileLockedReadOnly(opts.ActivationLockPath)
 			if locked {
 				return ErrOwnerBusy
 			}
@@ -267,7 +245,7 @@ func stopOwner(ctx context.Context, opts StopOwnerOptions, pid int, started stri
 	}
 	match := func() (bool, error) {
 		alive, err := boundedStartMatch(context.WithoutCancel(ctx), pid, started)
-		if err != nil && !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		if err != nil && !processGone(pid) {
 			return false, errors.Join(ErrOwnerProcessChanged, err)
 		}
 		return alive, nil
@@ -294,10 +272,7 @@ func stopOwner(ctx context.Context, opts StopOwnerOptions, pid int, started stri
 		if err != nil || !alive {
 			return err
 		}
-		if err := syscall.Kill(pid, sig); !errors.Is(err, syscall.ESRCH) {
-			return err
-		}
-		return nil
+		return signal(pid, sig)
 	}
 	if alive, err := match(); err != nil || !alive && bound {
 		return cmp.Or(err, ErrOwnerProcessChanged)
@@ -305,12 +280,12 @@ func stopOwner(ctx context.Context, opts StopOwnerOptions, pid int, started stri
 	if parent {
 		return send(syscall.SIGTERM)
 	}
-	err = terminate(ctx, opts.Grace, opts.KillWait, send, released)
-	if err == nil && dirty {
-		reconcile, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		_, err = recoverOwner(reconcile, RecoverOptions{LockConfig: cfg, StoreRoot: root, ConfigPath: path}, verify)
+	if err := terminate(ctx, opts.Grace, opts.KillWait, send, released); err != nil || !dirty {
+		return err
 	}
+	reconcile, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_, err := recoverOwner(reconcile, RecoverOptions{StoreRoot: opts.StoreRoot, ConfigPath: opts.ConfigPath}, verify)
 	return err
 }
 
@@ -358,4 +333,54 @@ func pollUntil(ctx context.Context, duration, interval time.Duration, check func
 		case <-ticker.C:
 		}
 	}
+}
+
+// StopDetached stops the session started by SpawnDetached while its leader is
+// still owned by the caller. done must be closed immediately after Cmd.Wait.
+func StopDetached(ctx context.Context, process *os.Process, done <-chan struct{}, grace, killWait time.Duration) error {
+	ctx = backgroundIfNil(ctx)
+	probeCtx := context.WithoutCancel(ctx)
+	exited := func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	if exited() {
+		return nil
+	}
+	probe, cancel := context.WithTimeout(probeCtx, time.Second)
+	start, err := ProcessStartTime(probe, process.Pid)
+	cancel()
+	if err != nil {
+		if exited() || processGone(process.Pid) {
+			return nil
+		}
+		return err
+	}
+	send := func(sig syscall.Signal) error {
+		if exited() {
+			return nil
+		}
+		match, err := boundedStartMatch(probeCtx, process.Pid, start)
+		if !match {
+			if exited() || processGone(process.Pid) {
+				return nil
+			}
+			return cmp.Or(err, ErrOwnerProcessChanged)
+		}
+		return signal(-process.Pid, sig)
+	}
+	return terminate(ctx, grace, killWait, send, func() (bool, error) { return exited(), nil })
+}
+
+func processGone(pid int) bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }
+
+func signal(pid int, sig syscall.Signal) error {
+	if err := syscall.Kill(pid, sig); !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
 }

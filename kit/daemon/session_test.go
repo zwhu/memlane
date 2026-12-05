@@ -24,7 +24,7 @@ func TestOwnerSessionLifecycle(t *testing.T) {
 	if _, err := AcquireOwnerSession(t.Context(), cfg); !errors.Is(err, ErrOwnerLocked) {
 		t.Fatalf("second owner: %v", err)
 	}
-	rec, err := cfg.LockConfig.VerifyOwnerRecord(t.Context(), store, cfg.ConfigPath)
+	rec, err := VerifyOwnerRecord(t.Context(), store, cfg.ConfigPath)
 	must(t, err)
 	if rec.PID != os.Getpid() || session.Snapshot().State != StateStarting {
 		t.Fatalf("starting owner: %+v", rec)
@@ -86,9 +86,9 @@ func TestRecoverStaleOwnerPreservesReceiptWhileLegacyGroupExists(t *testing.T) {
 	must(t, os.WriteFile(lock.ReceiptPath(), legacy, 0o600))
 	must(t, lock.Release())
 
-	table := map[int]ProcessInfo{49003: {PID: 49003, PGID: 49002, Started: "surviving group member"}}
-	opts := RecoverOptions{StoreRoot: store, ConfigPath: config, ProcessTable: func(context.Context) (map[int]ProcessInfo, error) {
-		return table, nil
+	groupAlive := true
+	opts := RecoverOptions{StoreRoot: store, ConfigPath: config, processRemains: func(_ context.Context, pid int, start string) (bool, error) {
+		return groupAlive && pid == 49002 && start == "old launcher", nil
 	}}
 	if _, err := RecoverStaleOwner(t.Context(), opts); !errors.Is(err, ErrRecoveryRefused) {
 		t.Fatalf("recovery with a surviving legacy group: %v", err)
@@ -96,7 +96,7 @@ func TestRecoverStaleOwnerPreservesReceiptWhileLegacyGroupExists(t *testing.T) {
 	if _, err := os.Stat(lock.ReceiptPath()); err != nil {
 		t.Fatalf("recovery removed the receipt: %v", err)
 	}
-	clear(table)
+	groupAlive = false
 	result, err := RecoverStaleOwner(t.Context(), opts)
 	if err != nil || result.Status != "released" {
 		t.Fatalf("recovery after group exit: %+v, %v", result, err)

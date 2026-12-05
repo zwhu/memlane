@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 )
@@ -83,8 +84,8 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 				if !filepath.IsAbs(runtime.StoreRoot) {
 					return reportError(stderr, errors.New("fallback runtime has no absolute store root"))
 				}
-				expected, bindingErr := canonicalizeExistingOrParent(binding.StoreRoot)
-				actual, runtimeErr := canonicalizeExistingOrParent(runtime.StoreRoot)
+				expected, bindingErr := domain.CanonicalStorePath(binding.StoreRoot)
+				actual, runtimeErr := domain.CanonicalStorePath(runtime.StoreRoot)
 				if err := errors.Join(bindingErr, runtimeErr); err != nil {
 					return reportError(stderr, err)
 				}

@@ -6,29 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/internal/controlplane"
-	"github.com/zwhu/memlane/internal/supervisor"
 )
 
-type FirstGenerationReference = supervisor.GenerationReference
-type FirstActivationRequest struct {
-	Schema    int                      `json:"schema"`
-	StoreID   string                   `json:"store_id"`
-	Operation string                   `json:"operation_id"`
-	Reference FirstGenerationReference `json:"reference"`
-	Digest    string                   `json:"digest"`
-	Revision  int64                    `json:"revision"`
-	Status    string                   `json:"status"`
-	Phase     string                   `json:"phase,omitempty"`
+type FirstGenerationReference struct {
+	ID       string `json:"id"`
+	Revision int64  `json:"revision"`
 }
 
 var ErrFirstActivationRejected = errors.New("首次启用在写入前被拒绝，请核对最新提炼配置")
-
-func PendingFirstActivation(string) (*FirstActivationRequest, error) { return nil, nil }
 
 func validGenerationMode(mode string) bool { return mode == "provider" || mode == "agent_bridge" }
 
@@ -81,7 +70,7 @@ func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, ref FirstG
 	if _, err := validateFirstRuntimeLaunch(prepared); err != nil {
 		return err
 	}
-	_, unlock, err := lockFirstRuntimeStore(prepared.StoreRoot)
+	store, unlock, err := lockFirstRuntimeStore(prepared.StoreRoot)
 	if err != nil {
 		return err
 	}
@@ -97,11 +86,11 @@ func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, ref FirstG
 	if err != nil {
 		return errors.Join(ErrFirstActivationRejected, err)
 	}
-	if err := startFirstRuntimeDetachedLocked(ctx, prepared, config); err != nil {
+	if _, err := launchFirstRuntime(ctx, prepared, config, defaultFirstRuntimeOptions(), store); err != nil {
 		return err
 	}
 	if !active {
-		client := controlplane.NewClient(controlplane.Config{URL: config.Control.URL, ManagementTokenFile: config.Control.TokenFile})
+		client := controlplane.NewClient(controlplane.Config{URL: config.Control.URL, ManagementTokenFile: config.Control.ManagementTokenFile})
 		// The gateway reconciles this same handoff if the original response was lost.
 		id := sha256.Sum256(fmt.Appendf(nil, "%s/%d/%s/%d", ref.ID, ref.Revision, digest, revision))
 		input := map[string]any{"profile_id": ref.ID, "revision": ref.Revision, "expected_revision": revision, "operation_id": fmt.Sprintf("first-%x", id[:16])}
@@ -121,18 +110,11 @@ func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, ref FirstG
 			return errors.Join(errors.New("SQLite 尚未确认首次提炼配置"), err)
 		}
 	}
-	unlockConfig, err := lockRuntimeConfigDir(prepared.ConfigPath, syscall.LOCK_EX)
+	latest, unlockConfig, err := lockBoundConfig(prepared.ConfigPath, config, errors.New("首次运行配置在切换前已变化"))
 	if err != nil {
 		return err
 	}
 	defer unlockConfig()
-	latest, err := loadFirstRuntimeConfig(prepared.ConfigPath)
-	if err != nil {
-		return err
-	}
-	if latest.Root != config.Root || latest.First.StoreID != config.First.StoreID {
-		return errors.New("首次运行配置在切换前已变化")
-	}
 	latest.First.Setup = false
 	existing, err := config.initializationReceipt()
 	if err != nil {

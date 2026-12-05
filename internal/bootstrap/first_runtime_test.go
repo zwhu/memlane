@@ -19,7 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 func TestFirstRuntimeReadyRequiresGatewayAndEngine(t *testing.T) {
@@ -75,9 +75,9 @@ func TestFirstRuntimeReadyRequiresGatewayAndEngine(t *testing.T) {
 	requireNoError(t, err)
 	ownerPath := filepath.Join(root, ".memlane-dev-owner.json")
 	for _, phase := range []string{"starting", "first_install_setup", "ready"} {
-		writeBootstrapTestJSON(t, ownerPath, supervisor.OwnerRecord{
+		writeBootstrapTestJSON(t, ownerPath, daemon.OwnerRecord{
 			PID: os.Getpid(), Started: strings.TrimSpace(string(started)),
-			Config: configPath, OfficialData: root, Phase: phase,
+			ConfigPath: configPath, StoreRoot: root, Phase: phase,
 		})
 		for _, tc := range []struct {
 			name   string
@@ -127,11 +127,11 @@ func TestFirstRuntimeDoesNotReplaceExistingOrBrokenConfigurations(t *testing.T) 
 func TestFirstRuntimeRefusesRemoteOriginsBeforeReadingCredentials(t *testing.T) {
 	t.Parallel()
 	cfg := firstRuntimeConfig{}
-	cfg.Control.URL, cfg.Control.TokenFile = "https://example.invalid:443", "/nonexistent/private-key"
+	cfg.Control.URL, cfg.Control.ManagementTokenFile = "https://example.invalid:443", "/nonexistent/private-key"
 	if _, err := cfg.checkControl(context.Background(), "/api/health"); err == nil || strings.Contains(err.Error(), "no such file") {
 		t.Fatal("remote origin not rejected first", err)
 	}
-	requireTest(t, StartFirstRuntime(context.Background(), FirstRuntime{}) != nil, "incomplete runtime accepted")
+	requireTest(t, StartFirstRuntimeDetached(context.Background(), FirstRuntime{}) != nil, "incomplete runtime accepted")
 }
 
 func TestStartFirstRuntimeDelegatesLifecycleLogRotationAndGracefulShutdown(t *testing.T) {
@@ -149,20 +149,20 @@ func TestStartFirstRuntimeDelegatesLifecycleLogRotationAndGracefulShutdown(t *te
 	fix.cleanup(t)
 
 	ctx := testContext(t, 10*time.Second)
-	handle, err := startTestRuntime(ctx, prepared, func(opts *firstRuntimeOptions) {
-		opts.logLimitBytes, opts.monitorInterval = 256, 40*time.Millisecond
-	})
+	handle, err := startTestRuntime(ctx, prepared)
 	requireTestf(t, err == nil, "StartFirstRuntimeHandle failed: %v", err)
-	requireTestf(t, handle.Owned() && handle.sup != nil, "expected owned handle with backing supervisor")
+	requireTestf(t, handle.Owned(), "expected owned launcher")
 	got, registered := runtimeHandleForTest(fix.configPath)
 	requireTest(t, registered && got == handle, "expected active owned handle", got)
 	requireRuntimeReady(t, ctx, fix.configPath)
 
-	launcherPID := handle.Snapshot().Services[0].PID
+	launcherPID := handle.process.Pid
 	requireTestf(t, launcherPID > 1, "unexpected launcher PID %d", launcherPID)
 
 	// Second StartFirstRuntimeHandle while running must reuse the live handle without spawning another process.
-	handle2, err := StartFirstRuntimeHandle(ctx, prepared, func(opts *firstRuntimeOptions) { opts.readyPollInterval = 25 * time.Millisecond })
+	opts := defaultFirstRuntimeOptions()
+	opts.readyPollInterval = 25 * time.Millisecond
+	handle2, err := startFirstRuntime(ctx, prepared, opts)
 	requireTestf(t, err == nil, "second StartFirstRuntimeHandle failed: %v", err)
 	requireTestf(t, handle2 == handle, "expected second start to reuse live owned handle")
 	requireSingleSpawn(t, spawnCountFile)
@@ -210,7 +210,7 @@ func TestStartFirstRuntimeRecoversStaleOwnerAndRefusesForeignOrLiveReceipt(t *te
 	fix.cleanup(t)
 	receiptPath := filepath.Join(fix.storeRoot, ".memlane-dev-owner.json")
 
-	started, err := supervisor.ProcessStartTime(t.Context(), os.Getpid())
+	started, err := daemon.ProcessStartTime(t.Context(), os.Getpid())
 	requireNoError(t, err)
 	for _, tc := range []struct {
 		name, config, started string
@@ -218,14 +218,14 @@ func TestStartFirstRuntimeRecoversStaleOwnerAndRefusesForeignOrLiveReceipt(t *te
 		want                  error
 	}{
 		{"foreign", filepath.Join(fix.parent, "other-runtime.json"), "synthetic-dead", 999991, nil},
-		{"live without flock", fix.configPath, started, os.Getpid(), supervisor.ErrRecoveryRefused},
+		{"live without flock", fix.configPath, started, os.Getpid(), daemon.ErrRecoveryRefused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			writeBootstrapTestJSON(t, receiptPath, supervisor.OwnerRecord{
-				PID: tc.pid, Started: tc.started, Phase: "ready", Config: tc.config, OfficialData: fix.storeRoot,
+			writeBootstrapTestJSON(t, receiptPath, daemon.OwnerRecord{
+				PID: tc.pid, Started: tc.started, Phase: "ready", ConfigPath: tc.config, StoreRoot: fix.storeRoot,
 			})
 			before := readTestFile(t, receiptPath)
-			if _, err := StartFirstRuntimeHandle(t.Context(), prepared); err == nil || tc.want != nil && !errors.Is(err, tc.want) {
+			if _, err := startFirstRuntime(t.Context(), prepared, defaultFirstRuntimeOptions()); err == nil || tc.want != nil && !errors.Is(err, tc.want) {
 				t.Fatalf("startup did not refuse receipt: %v", err)
 			}
 			requireTest(t, bytes.Equal(readTestFile(t, receiptPath), before), "refused receipt changed")
@@ -233,14 +233,13 @@ func TestStartFirstRuntimeRecoversStaleOwnerAndRefusesForeignOrLiveReceipt(t *te
 	}
 
 	// Case C: stale dead-PID receipt with matching config/store and free ports is archived and recovered automatically.
-	stale, _ := json.Marshal(supervisor.OwnerRecord{
-		PID:               999992,
-		Started:           "synthetic-dead",
-		Phase:             "ready",
-		Config:            fix.configPath,
-		OfficialData:      fix.storeRoot,
-		ServiceURL:        "http://" + fix.serviceAddr,
-		ProjectControlURL: "http://" + fix.controlAddr,
+	stale, _ := json.Marshal(daemon.OwnerRecord{
+		PID:        999992,
+		Started:    "synthetic-dead",
+		Phase:      "ready",
+		ConfigPath: fix.configPath,
+		StoreRoot:  fix.storeRoot,
+		Endpoints:  []string{"http://" + fix.serviceAddr, "http://" + fix.controlAddr},
 	})
 	requireNoError(t, os.WriteFile(receiptPath, stale, 0o600))
 
@@ -267,11 +266,9 @@ func TestStartFirstRuntimeAdoptsInFlightLauncher(t *testing.T) {
 			})
 			fix.cleanup(t)
 			short := testContext(t, 140*time.Millisecond)
-			inFlight, err := startTestRuntime(short, prepared, func(opts *firstRuntimeOptions) {
-				opts.monitorInterval = 30 * time.Millisecond
-			})
+			inFlight, err := startTestRuntime(short, prepared)
 			requireTest(t, err != nil && inFlight != nil, "expected timeout with preserved handle", inFlight, err)
-			pid := inFlight.Snapshot().Services[0].PID
+			pid := inFlight.process.Pid
 			requireNoError(t, syscall.Kill(pid, 0))
 
 			if outcome == "crash" {
@@ -292,7 +289,7 @@ func TestStartFirstRuntimeAdoptsInFlightLauncher(t *testing.T) {
 				requireTest(t, adopted == nil && err != nil, "expected retry crash", adopted, err)
 				requireErrorContains(t, err, "首次运行入口退出")
 				requireNoRuntimeHandle(t, fix.configPath)
-				requireEqual(t, inFlight.Snapshot().State, supervisor.StateStopped)
+				<-inFlight.done
 			} else {
 				requireNoError(t, err)
 				requireEqual(t, adopted, inFlight)
@@ -311,13 +308,15 @@ func TestStartFirstRuntimeCrashRedactsSecretsAndLeavesNoLiveHandle(t *testing.T)
 	fix.cleanup(t)
 
 	ctx := testContext(t, 5*time.Second)
-	handle, err := StartFirstRuntimeHandle(ctx, prepared, func(opts *firstRuntimeOptions) { opts.readyPollInterval = 20 * time.Millisecond })
+	opts := defaultFirstRuntimeOptions()
+	opts.readyPollInterval = 20 * time.Millisecond
+	handle, err := startFirstRuntime(ctx, prepared, opts)
 	requireTestf(t, err != nil && handle == nil, "expected crash failure, got handle=%v err=%v", handle, err)
 	requireErrorContains(t, err, "首次运行入口退出")
 	requireNoRuntimeHandle(t, fix.configPath)
 
 	logPath := filepath.Join(fix.parent, "runtime-logs", "launcher.log")
-	tail, err := supervisor.ReadLogTail(logPath, 50, 64*1024)
+	tail, err := ReadLauncherLogTail(logPath, 50, 64*1024)
 	requireTestf(t, err == nil, "ReadLogTail failed: %v", err)
 	joined := strings.Join(tail, "\n")
 	requireTestf(t, !strings.Contains(joined, "leak-me-never-token") && !strings.Contains(joined, "super-secret-value"), "secrets leaked in redacted tail: %q", joined)
@@ -354,7 +353,7 @@ func TestAttachedExternalOwnerShutdownStopsVerifiedOwnerAndRefusesForeign(t *tes
 	// Wait until the external owner acquires .service-owner and reaches ready state.
 	waitCtx := testContext(t, 10*time.Second)
 	for {
-		insp, inspErr := supervisor.InspectOwner(fix.storeRoot)
+		insp, inspErr := daemon.InspectOwnerReadOnly(fix.storeRoot)
 		ready, _ := FirstRuntimeReady(waitCtx, fix.configPath)
 		if inspErr == nil && insp.Locked && ready {
 			break
@@ -369,14 +368,13 @@ func TestAttachedExternalOwnerShutdownStopsVerifiedOwnerAndRefusesForeign(t *tes
 	handle, err := startTestRuntime(waitCtx, prepared)
 	requireTestf(t, err == nil, "StartFirstRuntimeHandle attach failed: %v", err)
 	requireTest(t, !handle.Owned(), "expected attached handle to report Owned()=false")
-	requireTest(t, handle.attached, "expected attached handle to report Attached()=true")
 	if got, ok := runtimeHandleForTest(fix.configPath); !ok || got != handle {
 		t.Fatalf("expected attached handle registered in FirstRuntimeSupervisor, got %v %v", got, ok)
 	}
 
 	// Foreign config must never stop this external owner.
 	foreignCfg := filepath.Join(fix.parent, "foreign-runtime.json")
-	if err := supervisor.StopVerifiedOwner(waitCtx, fix.storeRoot, foreignCfg, time.Second, time.Second); !errors.Is(err, supervisor.ErrOwnerMismatch) {
+	if err := daemon.Stop(waitCtx, daemon.StopOwnerOptions{StoreRoot: fix.storeRoot, ConfigPath: foreignCfg}); !errors.Is(err, daemon.ErrOwnerMismatch) {
 		t.Fatalf("expected ErrOwnerMismatch for foreign config, got %v", err)
 	}
 	if err := syscall.Kill(extPID, 0); err != nil {
@@ -398,7 +396,7 @@ func TestAttachedExternalOwnerShutdownStopsVerifiedOwnerAndRefusesForeign(t *tes
 		_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
 	}
 
-	lock, err := supervisor.AcquireOwner(fix.storeRoot)
+	lock, err := daemon.AcquireOwner(fix.storeRoot)
 	requireTestf(t, err == nil, "expected .service-owner cleanly released after attached shutdown, got %v", err)
 	_ = lock.Release()
 	requireNoRuntimeHandle(t, fix.configPath)
@@ -431,7 +429,7 @@ func TestShutdownAllFirstRuntimesCancelsInFlightStartupWithoutOrphan(t *testing.
 	var launcherPID, grandchildPID int
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if rec, _, readErr := supervisor.ReadOwnerRecord(fix.storeRoot); readErr == nil && rec.PID > 1 {
+		if rec, _, readErr := daemon.ReadOwnerRecord(fix.storeRoot); readErr == nil && rec.PID > 1 {
 			launcherPID = rec.PID
 		}
 		if b, readErr := os.ReadFile(grandchildFile); readErr == nil && len(bytes.TrimSpace(b)) > 0 {
@@ -462,7 +460,7 @@ func TestShutdownAllFirstRuntimesCancelsInFlightStartupWithoutOrphan(t *testing.
 	waitPIDDead(t, grandchildPID)
 
 	requireNoRuntimeHandle(t, fix.configPath)
-	lock, err := supervisor.AcquireOwner(fix.storeRoot)
+	lock, err := daemon.AcquireOwner(fix.storeRoot)
 	requireTestf(t, err == nil, "expected .service-owner released after in-flight startup shutdown, got %v", err)
 	_ = lock.Release()
 }
@@ -482,7 +480,7 @@ func newReadOnlyRuntimeFixture(t *testing.T) FirstRuntime {
 	storeID := strings.Repeat("c", 32)
 	configPath := filepath.Join(home, "runtime.json")
 	writeTestStoreReceipt(t, store, storeID, "owner", "key")
-	writeBootstrapTestJSON(t, configPath, firstRuntimeConfig{
+	writeBootstrapTestJSON(t, configPath, RuntimeConfig{
 		StoreRoot: store, Engine: "native", TokenFile: filepath.Join(store, "owner.token"),
 		First: &FirstInstallation{Schema: 1, StoreID: storeID, Setup: true},
 	})
@@ -495,15 +493,18 @@ func newReadOnlyRuntimeFixture(t *testing.T) FirstRuntime {
 func TestStartFirstRuntimeRefusesHeldUpgradeLock(t *testing.T) {
 	t.Parallel()
 	prepared := newReadOnlyRuntimeFixture(t)
-	lock, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
+	lock, err := daemon.AcquireUpgradeLock(prepared.StoreRoot)
 	requireNoError(t, err)
 	defer lock.Release()
 	ctx := t.Context()
 	for name, start := range map[string]func() error{
-		"handle":   func() error { _, err := StartFirstRuntimeHandle(ctx, prepared); return err },
+		"handle": func() error {
+			_, err := startFirstRuntime(ctx, prepared, defaultFirstRuntimeOptions())
+			return err
+		},
 		"detached": func() error { return StartFirstRuntimeDetached(ctx, prepared) },
 	} {
-		if err := start(); !errors.Is(err, supervisor.ErrUpgradeLocked) {
+		if err := start(); !errors.Is(err, daemon.ErrUpgradeLocked) {
 			t.Errorf("%s startup returned %v", name, err)
 		}
 	}
@@ -572,7 +573,7 @@ func TestStartFirstRuntimeDetachedObservesOwnerAfterLauncherExit(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- StartFirstRuntimeDetached(ctx, prepared) }()
 				signal := openDetachedTestSignal(t, signalDeadline, fifo, done, ticker.C)
-				owner, err := supervisor.AcquireOwner(prepared.StoreRoot)
+				owner, err := daemon.AcquireOwner(prepared.StoreRoot)
 				requireNoError(t, err)
 				defer owner.Release()
 				if _, err := signal.WriteString("\n"); err != nil {
@@ -588,15 +589,15 @@ func TestStartFirstRuntimeDetachedObservesOwnerAfterLauncherExit(t *testing.T) {
 						t.Fatalf("detached startup = %v, want competing owner exit", err)
 					}
 				} else {
-					writeBootstrapTestJSON(t, filepath.Join(prepared.StoreRoot, ".memlane-dev-owner.json"), supervisor.OwnerRecord{
-						PID: os.Getpid(), Config: filepath.Join(prepared.HostHome, "foreign.json"),
-						OfficialData: prepared.StoreRoot, Phase: "starting",
+					writeBootstrapTestJSON(t, filepath.Join(prepared.StoreRoot, ".memlane-dev-owner.json"), daemon.OwnerRecord{
+						PID: os.Getpid(), ConfigPath: filepath.Join(prepared.HostHome, "foreign.json"),
+						StoreRoot: prepared.StoreRoot, Phase: "starting",
 					})
-					if err := <-done; !errors.Is(err, supervisor.ErrOwnerMismatch) {
+					if err := <-done; !errors.Is(err, daemon.ErrOwnerMismatch) {
 						t.Fatalf("detached startup = %v, want owner mismatch", err)
 					}
 				}
-				upgrade, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
+				upgrade, err := daemon.AcquireUpgradeLock(prepared.StoreRoot)
 				requireTestf(t, err == nil, "upgrade lock retained: %v", err)
 				upgrade.Release()
 			})
@@ -608,8 +609,8 @@ func TestStartFirstRuntimeDetachedCompetingOwner(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, want string }{
 		{"releases lock", "competing runtime owner exited before readiness"},
-		{"different config", supervisor.ErrOwnerMismatch.Error()},
-		{"different process", supervisor.ErrOwnerProcessChanged.Error()},
+		{"different config", daemon.ErrOwnerMismatch.Error()},
+		{"different process", daemon.ErrOwnerProcessChanged.Error()},
 		{"invalid receipt", "unexpected end of JSON input"},
 		{"unexpected phase", `competing runtime owner entered unexpected phase "stopping" before readiness`},
 	} {
@@ -618,14 +619,14 @@ func TestStartFirstRuntimeDetachedCompetingOwner(t *testing.T) {
 			verify := func(t *testing.T) {
 				t.Helper()
 				prepared := newReadOnlyRuntimeFixture(t)
-				lock, err := supervisor.AcquireOwner(prepared.StoreRoot)
+				lock, err := daemon.AcquireOwner(prepared.StoreRoot)
 				requireNoError(t, err)
 				t.Cleanup(func() { lock.Release() })
 				path := filepath.Join(prepared.StoreRoot, ".memlane-dev-owner.json")
-				rec := supervisor.OwnerRecord{PID: os.Getpid(), Config: prepared.ConfigPath, OfficialData: prepared.StoreRoot, Phase: "starting"}
+				rec := daemon.OwnerRecord{PID: os.Getpid(), ConfigPath: prepared.ConfigPath, StoreRoot: prepared.StoreRoot, Phase: "starting"}
 				switch tc.name {
 				case "different config":
-					rec.Config = filepath.Join(prepared.HostHome, "foreign.json")
+					rec.ConfigPath = filepath.Join(prepared.HostHome, "foreign.json")
 				case "different process":
 					rec.Started = "different kernel identity"
 				case "unexpected phase":
@@ -677,7 +678,7 @@ func TestWaitFirstRuntimeDetachedRejectsInvalidConfig(t *testing.T) {
 	prepared := newReadOnlyRuntimeFixture(t)
 	writeTestText(t, prepared.ConfigPath, "{")
 	ctx := testContext(t, 3*time.Second)
-	err := waitFirstRuntimeDetached(ctx, prepared.StoreRoot, prepared.ConfigPath, make(chan error))
+	err := waitFirstRuntime(ctx, &FirstRuntimeHandle{storeRoot: prepared.StoreRoot, configPath: prepared.ConfigPath, done: make(chan struct{})}, time.Millisecond)
 	var syntaxErr *json.SyntaxError
 	requireTestf(t, errors.As(err, &syntaxErr), "detached readiness = %v, want invalid configuration error", err)
 }
@@ -690,7 +691,7 @@ func requireRuntimeOwnerTestSupport(t *testing.T) {
 	}
 	requireNoError(t, err)
 	listener.Close()
-	if _, err := supervisor.ProcessStartTime(context.Background(), os.Getpid()); errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+	if _, err := daemon.ProcessStartTime(context.Background(), os.Getpid()); errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 		t.Skipf("ps unavailable in sandbox: %v", err)
 	} else if err != nil {
 		t.Fatal(err)

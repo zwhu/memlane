@@ -14,7 +14,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 func TestFirstRuntimeLauncherEnvUsesNativeSettings(t *testing.T) {
@@ -76,7 +76,7 @@ func requireTestf(t *testing.T, ok bool, format string, detail ...any) {
 }
 
 func testRuntimeAssets(prompt string) fstest.MapFS {
-	return fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte(prompt)}}
+	return fstest.MapFS{piExtensionPath: {Data: []byte("export {}")}, "engine/prompts/runtime.txt": {Data: []byte(prompt)}}
 }
 
 func withInstallationLock(t *testing.T, installer installerLock, check func()) {
@@ -128,9 +128,7 @@ func newRuntimePreparationFixture(t *testing.T) (FirstRuntime, *environment, fst
 		Options: EnvironmentOptions{Root: root, ProtectedStore: prepared.StoreRoot},
 		plan:    Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
 	}
-	assets := fstest.MapFS{
-		"engine/prompts/runtime.txt": {Data: []byte("# upgraded runtime")},
-	}
+	assets := testRuntimeAssets("# upgraded runtime")
 	return prepared, &env, assets
 }
 
@@ -187,7 +185,7 @@ func TestInspectOwnerRuntimeStatusReadOnly(t *testing.T) {
 	if entries, err := os.ReadDir(prepared.StoreRoot); err != nil || len(entries) != 1 || entries[0].Name() != "store-identity.json" {
 		t.Fatal(entries, err)
 	}
-	lock, err := supervisor.AcquireOwner(prepared.StoreRoot)
+	lock, err := daemon.AcquireOwner(prepared.StoreRoot)
 	requireNoError(t, err)
 	defer lock.Release()
 	status, err = InspectOwnerRuntimeStatus(context.Background(), prepared.ConfigPath, component, assets)
@@ -197,7 +195,7 @@ func TestInspectOwnerRuntimeStatusReadOnly(t *testing.T) {
 func TestInspectOwnerRuntimeStatusReportsStaleLiveOwner(t *testing.T) {
 	t.Parallel()
 	pid := os.Getpid()
-	started, err := supervisor.ProcessStartTime(t.Context(), pid)
+	started, err := daemon.ProcessStartTime(t.Context(), pid)
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 		t.Skipf("ps unavailable in sandbox: %v", err)
 	}
@@ -211,20 +209,20 @@ func TestInspectOwnerRuntimeStatusReportsStaleLiveOwner(t *testing.T) {
 	graphPath := filepath.Join(oldRuntime, graphAssetsSuffix)
 	config.GraphAssets, _ = json.Marshal(graphPath)
 	writeBootstrapTestJSON(t, prepared.ConfigPath, config)
-	lock, err := supervisor.AcquireOwner(prepared.StoreRoot)
+	lock, err := daemon.AcquireOwner(prepared.StoreRoot)
 	requireNoError(t, err)
 	defer lock.Release()
 	defer lock.RemoveRecord()
-	record := supervisor.OwnerRecord{
-		PID: pid, Started: started, Phase: "ready", Config: prepared.ConfigPath,
-		OfficialData: prepared.StoreRoot, ResourcesDir: oldRuntime, ResourcesHash: oldHash,
+	record := daemon.OwnerRecord{
+		PID: pid, Started: started, Phase: "ready", ConfigPath: prepared.ConfigPath,
+		StoreRoot: prepared.StoreRoot, Metadata: (RuntimeOwnerMetadata{ResourcesDir: oldRuntime, ResourcesHash: oldHash}).Encode(),
 	}
 	requireNoError(t, lock.WriteRecord(record))
 	status, err := InspectOwnerRuntimeStatus(t.Context(), prepared.ConfigPath, component, testRuntimeAssets("new runtime"))
 	requireNoError(t, err)
 	requireTest(t, status.GraphAssetsPath == graphPath && !status.GraphAssetsStale, "graph assets status was not populated")
 	if status.State != "stale_runtime" || !status.OwnerLocked || !status.HasReceipt || status.OwnerPID != pid ||
-		status.OwnerFingerprint != supervisor.OwnerFingerprint(record) || status.RunningRuntimeHash != oldHash || !status.StaleVersionDetected {
+		status.OwnerFingerprint != daemon.OwnerFingerprint(record) || status.RunningRuntimeHash != oldHash || !status.StaleVersionDetected {
 		t.Fatalf("unexpected live owner status: %+v", status)
 	}
 }
@@ -237,15 +235,18 @@ func TestDetectOwnerRuntimeUsesNativeResourceRecord(t *testing.T) {
 	for _, dir := range []string{managed, checkout} {
 		requireNoError(t, os.MkdirAll(dir, 0700))
 	}
-	rec := supervisor.OwnerRecord{ResourcesDir: managed, ResourcesHash: strings.Repeat("1", 64)}
+	meta := RuntimeOwnerMetadata{ResourcesDir: managed, ResourcesHash: strings.Repeat("1", 64)}
+	rec := daemon.OwnerRecord{Metadata: meta.Encode()}
 	var status OwnerRuntimeStatus
 	detectOwnerRuntime(&status, install, rec)
 	requireTest(t, status.RunningRuntimeDir == managed && status.RunningRuntimeHash == "1111111111111111" && !status.DeveloperCheckout, status)
-	rec.ResourcesHash = strings.Repeat("2", 64)
+	meta.ResourcesHash = strings.Repeat("2", 64)
+	rec.Metadata = meta.Encode()
 	status = OwnerRuntimeStatus{}
 	detectOwnerRuntime(&status, install, rec)
 	requireTest(t, status.RunningRuntimeDir == "" && status.RunningRuntimeHash == "", "accepted a mismatched resource hash", status)
-	rec.ResourcesDir = checkout
+	meta.ResourcesDir = checkout
+	rec.Metadata = meta.Encode()
 	status = OwnerRuntimeStatus{}
 	detectOwnerRuntime(&status, install, rec)
 	requireTest(t, status.DeveloperCheckout && status.RunningRuntimeDir == "", status)
@@ -258,16 +259,16 @@ func TestRestartStaleRuntimeOwnerRejectsUnboundOwner(t *testing.T) {
 	prepared.Resources = filepath.Join(install, "runtime-1111111111111111")
 	requireNoError(t, os.Mkdir(install, 0700))
 	ctx := context.Background()
-	if _, err := RestartStaleRuntimeOwner(ctx, prepared, "", nil); err == nil {
+	if err := RestartStaleRuntimeOwnerDetached(ctx, prepared, "", nil); err == nil {
 		t.Fatal("empty fingerprint accepted")
 	}
-	lock, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
+	lock, err := daemon.AcquireUpgradeLock(prepared.StoreRoot)
 	requireNoError(t, err)
-	if err := RestartStaleRuntimeOwnerDetached(ctx, prepared, "fingerprint", nil); !errors.Is(err, supervisor.ErrUpgradeLocked) {
+	if err := RestartStaleRuntimeOwnerDetached(ctx, prepared, "fingerprint", nil); !errors.Is(err, daemon.ErrUpgradeLocked) {
 		t.Fatal(err)
 	}
 	requireNoError(t, lock.Release())
-	if _, err := RestartStaleRuntimeOwner(ctx, prepared, "fingerprint", nil); !errors.Is(err, supervisor.ErrOwnerFingerprintMismatch) {
+	if err := RestartStaleRuntimeOwnerDetached(ctx, prepared, "fingerprint", nil); !errors.Is(err, daemon.ErrOwnerFingerprintMismatch) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(prepared.Resources); !os.IsNotExist(err) {
@@ -324,18 +325,18 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 		_ = shutdownRuntimeForTest(cleanup, prepared.ConfigPath)
 	})
 	requireNoError(t, StartFirstRuntimeDetached(ctx, prepared))
-	oldOwner, err := supervisor.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
+	oldOwner, err := daemon.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
 	requireNoError(t, err)
-	fingerprint := supervisor.OwnerFingerprint(oldOwner)
+	fingerprint := daemon.OwnerFingerprint(oldOwner)
 	installer := installerLock{Root: install}
 	bundledHash, err := BundledRuntimeHash(newAssets)
 	requireNoError(t, err)
 	prepared.Resources = filepath.Join(install, "runtime-"+bundledHash)
 	if err := installer.WithLock(func() error {
-		handle, err := RestartStaleRuntimeOwner(ctx, prepared, fingerprint, newAssets)
-		requireTestf(t, handle == nil && errors.Is(err, ErrPreparationBusy), "restart without staging while installation.lock held = %v, %v", handle, err)
-		owner, err := supervisor.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
-		requireTestf(t, err == nil && supervisor.OwnerFingerprint(owner) == fingerprint, "unstaged restart disturbed existing owner: %+v, %v", owner, err)
+		err := RestartStaleRuntimeOwnerDetached(ctx, prepared, fingerprint, newAssets)
+		requireTestf(t, errors.Is(err, ErrPreparationBusy), "restart without staging while installation.lock held = %v", err)
+		owner, err := daemon.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
+		requireTestf(t, err == nil && daemon.OwnerFingerprint(owner) == fingerprint, "unstaged restart disturbed existing owner: %+v, %v", owner, err)
 		requireRuntimeReady(t, ctx, prepared.ConfigPath)
 		return nil
 	}); err != nil {
@@ -345,18 +346,19 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := installer.WithLock(func() error {
-		handle, err := RestartStaleRuntimeOwner(ctx, prepared, fingerprint, newAssets,
-			shortTestStop)
+		opts := defaultFirstRuntimeOptions()
+		shortTestStop(&opts)
+		handle, err := restartStaleRuntimeOwner(ctx, prepared, fingerprint, newAssets, opts)
 		requireTestf(t, err == nil && handle != nil && handle.Owned(), "restart with staged resources while installation.lock held = %v, %v", handle, err)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	newOwner, err := supervisor.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
-	requireTest(t, err == nil && supervisor.OwnerFingerprint(newOwner) != supervisor.OwnerFingerprint(oldOwner), newOwner, err)
+	newOwner, err := daemon.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
+	requireTest(t, err == nil && daemon.OwnerFingerprint(newOwner) != daemon.OwnerFingerprint(oldOwner), newOwner, err)
 	status, err := InspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, filepath.Dir(install), newAssets)
 	if err != nil || status.RunningRuntimeHash != status.BundledRuntimeHash || status.GraphAssetsStale ||
-		status.GraphAssetsPath != filepath.Join(prepared.Resources, graphAssetsSuffix) {
+		status.GraphAssetsPath != "" {
 		t.Fatal(status, err)
 	}
 }

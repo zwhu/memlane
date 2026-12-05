@@ -1,10 +1,13 @@
 package bootstrap
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/zwhu/memlane/core/domain"
 )
 
 // ProspectiveStoreRoot resolves the store for a runtime configuration that has
@@ -18,7 +21,7 @@ func ProspectiveStoreRoot(configPath string) (string, error) {
 	if err != nil {
 		return adjacent, nil
 	}
-	canonicalHome, err := prospectivePath(home)
+	canonicalHome, err := domain.CanonicalStorePath(home)
 	if err != nil {
 		if filepath.Clean(configPath) != filepath.Join(home, defaultRuntimeConfigRelativePath) {
 			return adjacent, nil
@@ -59,7 +62,7 @@ func CheckProspectiveStoreLocation(componentRoot, configPath string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkNativeStoreLocation(store); err != nil {
+	if err := domain.ValidateStorePath(context.Background(), store, configPath); err != nil {
 		return err
 	}
 	return validateComponentLocation(root, store)
@@ -73,7 +76,7 @@ func PrepareDefaultStoreParent(root string) (string, error) {
 	if err != nil {
 		return "", nil
 	}
-	home, err = prospectivePath(home)
+	home, err = domain.CanonicalStorePath(home)
 	if err != nil {
 		return "", nil
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app"
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/kit/daemon"
 )
@@ -52,7 +53,7 @@ func lockSingleInstanceFile(lockPath string) (_ *os.File, acquired bool, err err
 	if err != nil {
 		return nil, false, err
 	}
-	if !info.Mode().IsRegular() || hasMultipleLinks(info) {
+	if !info.Mode().IsRegular() || multipleLinks(info) {
 		return nil, false, errors.New("app instance lock must be a regular file with a single link")
 	}
 	if err := file.Chmod(0o600); err != nil {
@@ -69,7 +70,7 @@ func lockSingleInstanceFile(lockPath string) (_ *os.File, acquired bool, err err
 }
 
 func canonicalPathForLockKey(path string) string {
-	if canonical, err := canonicalizeExistingOrParent(path); err == nil {
+	if canonical, err := domain.CanonicalStorePath(path); err == nil {
 		return canonical
 	}
 	if abs, err := filepath.Abs(path); err == nil {
@@ -539,4 +540,9 @@ func themeSourceForMode(value string) mygo.ThemeSource {
 		return mygo.ThemeDark
 	}
 	return mygo.ThemeSystem
+}
+
+func multipleLinks(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink > 1
 }

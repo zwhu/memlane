@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/zwhu/memlane/core/domain"
 )
 
 func TestProspectiveStoreRoot(t *testing.T) {
@@ -67,15 +69,14 @@ func TestCheckNativeStoreLocationRejectsLegacyOverlapCaseVariantsAndMarkers(t *t
 	alias := filepath.Join(home, "alias")
 	requireNoError(t, os.Symlink(legacy, alias))
 
-	const overlap = "原生日常库必须与旧版内容库分开"
 	caseVariant := filepath.Join(parent, "Library", "sub")
 	paths := []string{legacy, parent, alias, filepath.Join(alias, "sub")}
 	if runtime.GOOS == "darwin" {
 		paths = append(paths, filepath.Join(parent, "Library"), filepath.Join(parent, "LIBRARY", "sub"))
 	}
 	for _, root := range paths {
-		if err := checkNativeStoreLocation(root); err == nil || err.Error() != overlap {
-			t.Errorf("checkNativeStoreLocation(%q) = %v, want %q", root, err, overlap)
+		if err := domain.ValidateStorePath(t.Context(), root, ""); !errors.Is(err, domain.ErrConflict) {
+			t.Errorf("CheckNativeStoreLocation(%q) = %v, want historical-store conflict", root, err)
 		}
 	}
 
@@ -84,7 +85,7 @@ func TestCheckNativeStoreLocationRejectsLegacyOverlapCaseVariantsAndMarkers(t *t
 		path := filepath.Join(root, marker)
 		requireNoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 		writeTestText(t, path, "legacy")
-		if err := checkNativeStoreLocation(root); err == nil || err.Error() != "检测到旧版内容库，请使用独立的原生库目录" {
+		if err := domain.ValidateStorePath(t.Context(), root, ""); !errors.Is(err, domain.ErrConflict) {
 			t.Errorf("checkNativeStoreLocation with marker %q = %v", marker, err)
 		}
 	}
@@ -94,8 +95,8 @@ func TestCheckNativeStoreLocationRejectsLegacyOverlapCaseVariantsAndMarkers(t *t
 		env, err := localRuntimeEnvironment(t.Context(), filepath.Join(home, "runtime.json"), assets,
 			EnvironmentOptions{Root: filepath.Join(home, "components")}, firstRuntimeConfig{}, false)
 		requireNoError(t, err)
-		if _, err := env.InitializeStore(t.Context(), caseVariant, assets); err == nil || err.Error() != overlap {
-			t.Errorf("InitializeStore(%q) = %v, want %q", caseVariant, err, overlap)
+		if _, err := env.InitializeStore(t.Context(), caseVariant, "", assets); !errors.Is(err, domain.ErrConflict) {
+			t.Errorf("InitializeStore(%q) = %v, want historical-store conflict", caseVariant, err)
 		}
 		if _, err := os.Lstat(caseVariant); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("initialization created %q or it could not be checked: %v", caseVariant, err)
@@ -104,7 +105,7 @@ func TestCheckNativeStoreLocationRejectsLegacyOverlapCaseVariantsAndMarkers(t *t
 	entries, err := os.ReadDir(legacy)
 	requireTestf(t, err == nil && len(entries) == 1 && entries[0].Name() == "sentinel", "legacy directory entries changed: %v, %v", entries, err)
 	requireFileContent(t, sentinel, []byte("existing content"))
-	if err := checkNativeStoreLocation(filepath.Join(parent, "library-native")); err != nil {
+	if err := domain.ValidateStorePath(t.Context(), filepath.Join(parent, "library-native"), ""); err != nil {
 		t.Fatalf("separate native store rejected: %v", err)
 	}
 }
@@ -115,11 +116,11 @@ func TestInitializeNativeStoreReusesIdentityAndToken(t *testing.T) {
 		plan: Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
 	}
 	root := filepath.Join(parent, "library")
-	first, err := env.InitializeStore(t.Context(), root, nativeTestAssets())
+	first, err := env.InitializeStore(t.Context(), root, "", nativeTestAssets())
 	requireNoError(t, err)
 	token, err := readFirstRuntimeSecretFile(first.TokenFile)
 	requireNoError(t, err)
-	second, err := env.InitializeStore(t.Context(), root, nativeTestAssets())
+	second, err := env.InitializeStore(t.Context(), root, "", nativeTestAssets())
 	if err != nil || first != second || second.Receipt.SourceCommit != "native" ||
 		second.Receipt.OwnerID != "native-local" || second.Receipt.KeyID != "native-local" || !second.Receipt.StorageInitialized {
 		t.Fatalf("native receipt changed on retry: %+v, %v", second, err)
@@ -136,7 +137,7 @@ func TestInitializeNativeStoreRejectsLegacyLocations(t *testing.T) {
 		plan: Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
 	}
 	legacy := filepath.Join(home, ".memlane", "library")
-	if _, err := env.InitializeStore(t.Context(), legacy, nativeTestAssets()); err == nil {
+	if _, err := env.InitializeStore(t.Context(), legacy, "", nativeTestAssets()); err == nil {
 		t.Fatal("native initialization accepted the legacy default library")
 	}
 	for _, marker := range []string{"cognee_db", "cache.db", "system/databases/cognee_db", "cognee.lancedb", "cognee_graph_kuzu"} {
@@ -144,7 +145,7 @@ func TestInitializeNativeStoreRejectsLegacyLocations(t *testing.T) {
 		path := filepath.Join(root, marker)
 		requireNoError(t, os.MkdirAll(filepath.Dir(path), 0700))
 		writeTestText(t, path, "legacy")
-		if _, err := env.InitializeStore(t.Context(), root, nativeTestAssets()); err == nil {
+		if _, err := env.InitializeStore(t.Context(), root, "", nativeTestAssets()); err == nil {
 			t.Fatalf("native initialization accepted legacy marker %s", marker)
 		}
 		requireFileContent(t, path, []byte("legacy"))
@@ -156,7 +157,7 @@ func TestInitializeNativeStoreRejectsLegacyLocations(t *testing.T) {
 func TestFirstStoreNeverCreatesAnotherLibraryForExistingDailyEnvironment(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "must-not-create")
 	env := environment{Options: EnvironmentOptions{Root: root, ProtectedStore: "/existing/daily"}}
-	if _, err := env.InitializeStore(context.Background(), filepath.Join(root, "new-library"), nil); err == nil {
+	if _, err := env.InitializeStore(context.Background(), filepath.Join(root, "new-library"), "", nil); err == nil {
 		t.Fatal("existing daily environment created a second store")
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {

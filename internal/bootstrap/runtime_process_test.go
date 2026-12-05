@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 const (
@@ -86,12 +86,17 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 		}
 	}
 
-	lock, err := supervisor.AcquireOwner(storeRoot)
+	resources, _ := os.Getwd()
+	hash, _ := RuntimeHashFromDir(resources)
+	sessionCfg := daemon.OwnerSessionConfig{
+		StoreRoot: storeRoot, ConfigPath: configPath, PhaseOnReady: "first_install_setup",
+		Endpoints:     []string{"http://" + serviceAddr, "http://" + controlAddr},
+		OwnerMetadata: (RuntimeOwnerMetadata{ResourcesDir: resources, ResourcesHash: hash}).Encode(),
+		LogLimitBytes: 256, MonitorInterval: 40 * time.Millisecond,
+	}
+	ConfigureLauncherLogs(&sessionCfg)
+	owner, err := daemon.AcquireOwnerSession(context.Background(), sessionCfg)
 	helperCheck(err, 3, "acquire owner failed")
-	defer func() { _ = lock.Release() }()
-
-	started, err := supervisor.ProcessStartTime(context.Background(), os.Getpid())
-	helperCheck(err, 4, "lstart failed")
 
 	if grandchildFile != "" {
 		exe, err := os.Executable()
@@ -103,24 +108,6 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 			}
 		}
 	}
-
-	rec := supervisor.OwnerRecord{
-		PID:               os.Getpid(),
-		Started:           started,
-		Phase:             "starting",
-		Config:            configPath,
-		OfficialData:      storeRoot,
-		ServiceURL:        "http://" + serviceAddr,
-		ProjectControlURL: "http://" + controlAddr,
-		Children:          []int{},
-		ServiceChildren:   map[string]int{},
-	}
-	if resources, err := os.Getwd(); err == nil {
-		if hash, managed := RuntimeHashFromDir(resources); managed {
-			rec.ResourcesDir, rec.ResourcesHash = resources, hash
-		}
-	}
-	helperCheck(lock.WriteRecord(rec), 5, "write starting owner failed")
 
 	svcLn, err := net.Listen("tcp4", serviceAddr)
 	helperCheck(err, 6, "service listen error")
@@ -172,8 +159,7 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 	stop := func() {
 		_ = svcSrv.Close()
 		_ = ctlSrv.Close()
-		_ = lock.RemoveRecord()
-		_ = lock.Release()
+		_ = owner.Stop()
 		os.Exit(0)
 	}
 
@@ -199,9 +185,7 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 		}
 	}
 
-	rec.Phase = "first_install_setup"
-
-	helperCheck(lock.WriteRecord(rec), 10, "write ready owner failed")
+	helperCheck(owner.MarkReady(), 10, "write ready owner failed")
 
 	if logNoiseBytes > 0 {
 		fmt.Fprintln(os.Stderr, "Authorization: Bearer super-secret-runtime-token")
@@ -337,12 +321,11 @@ func testContext(t *testing.T, timeout time.Duration) context.Context {
 	return ctx
 }
 
-func startTestRuntime(ctx context.Context, prepared FirstRuntime, extras ...firstRuntimeOption) (*FirstRuntimeHandle, error) {
-	defaults := func(opts *firstRuntimeOptions) {
-		opts.readyPollInterval = 25 * time.Millisecond
-		shortTestStop(opts)
-	}
-	return StartFirstRuntimeHandle(ctx, prepared, append([]firstRuntimeOption{defaults}, extras...)...)
+func startTestRuntime(ctx context.Context, prepared FirstRuntime) (*FirstRuntimeHandle, error) {
+	opts := defaultFirstRuntimeOptions()
+	opts.readyPollInterval = 25 * time.Millisecond
+	shortTestStop(&opts)
+	return startFirstRuntime(ctx, prepared, opts)
 }
 
 func shortTestStop(opts *firstRuntimeOptions) {
@@ -374,14 +357,14 @@ func requireNoRuntimeHandle(t *testing.T, config string) {
 
 func requireReleasedOwner(t *testing.T, root string) {
 	t.Helper()
-	lock, err := supervisor.AcquireOwner(root)
+	lock, err := daemon.AcquireOwner(root)
 	requireNoError(t, err)
 	requireNoError(t, lock.Release())
 }
 
 func requireReleasedUpgradeLock(t *testing.T, root string) {
 	t.Helper()
-	lock, err := supervisor.AcquireUpgradeLock(root)
+	lock, err := daemon.AcquireUpgradeLock(root)
 	requireNoError(t, err)
 	requireNoError(t, lock.Release())
 }

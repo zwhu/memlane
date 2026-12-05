@@ -6,13 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -25,7 +23,6 @@ import (
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/core/profiles"
 	"github.com/zwhu/memlane/internal/bootstrap"
-	owners "github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/agents/bridge"
 	"github.com/zwhu/memlane/kit/daemon"
@@ -189,13 +186,10 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 			return fmt.Errorf("completion token: %w", err)
 		}
 	}
-	if err := cfg.validateNativeStore(); err != nil {
+	if err := cfg.validateNativeStore(ctx); err != nil {
 		return err
 	}
-	daemonConfig, err := daemonOwnerConfig(cfg, []string{cfg.GatewayURL})
-	if err != nil {
-		return err
-	}
+	daemonConfig := daemonOwnerConfig(cfg)
 	if err := ensureNativeStoreRoot(cfg.StoreRoot); err != nil {
 		return err
 	}
@@ -203,12 +197,13 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	if err != nil {
 		return err
 	}
+	defer func() { err = errors.Join(err, owner.Stop()) }()
 	var store *domain.Store
 	var stack *GatewayStack
-	var tokenDir string
+	var tokenPath string
 	defer func() {
-		if tokenDir != "" {
-			err = errors.Join(err, os.RemoveAll(tokenDir))
+		if tokenPath != "" {
+			err = errors.Join(err, os.Remove(tokenPath))
 		}
 	}()
 	defer func() {
@@ -219,7 +214,6 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 			gatewayStopErr = stack.Gateway.Shutdown(stop)
 			err = errors.Join(err, gatewayStopErr, stack.Profiles.Close(stop))
 		}
-		err = errors.Join(err, owner.Stop())
 		bridge.CloseAllPools()
 		if errors.Is(gatewayStopErr, gateway.ErrWorkersStillActive) {
 			log.Printf("daemon shutdown: background workers still active after drain timeout; skipping engine/store close")
@@ -233,18 +227,13 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 		}
 	}()
 
-	cleanupStaleDaemonRunDirs(cfg.StoreRoot)
-
 	if cfg.CompletionTokenFile == "" {
-		tokenDir, err = canonicalStoreRuntimeDir(cfg.StoreRoot)
+		completionToken = randomHex(32)
+		tokenPath, err = writeDaemonToken(cfg.StoreRoot, completionToken)
 		if err != nil {
 			return err
 		}
-		completionToken = randomHex(32)
-		cfg.CompletionTokenFile = filepath.Join(tokenDir, "completion.token")
-		if err := os.WriteFile(cfg.CompletionTokenFile, []byte(completionToken), 0o600); err != nil {
-			return err
-		}
+		cfg.CompletionTokenFile = tokenPath
 	}
 	stackCfg := StackConfig{
 		CompletionToken: completionToken, CompletionMaxConcurrency: completion.DefaultBridgeMaxConcurrency,
@@ -280,12 +269,9 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	}
 	stackCfg.DaemonStatus = func(context.Context) map[string]any {
 		s := owner.Snapshot()
-		return map[string]any{"owner_pid": s.OwnerPID, "phase": s.Phase, "state": s.State, "services": s.Services}
+		return map[string]any{"owner_pid": s.OwnerPID, "phase": s.Phase, "state": s.State, "services": []any{}}
 	}
-	if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
-		return err
-	}
-	if err := refuseLegacyRuntimeStore(ctx, resolved.CanonicalStoreRoot); err != nil {
+	if err := domain.ValidateStorePath(ctx, cfg.StoreRoot, cfg.Path); err != nil {
 		return err
 	}
 	store, err = domain.OpenStore(resolved.GovernanceDBPath)
@@ -323,7 +309,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 }
 
 func ensureNativeStoreRoot(root string) error {
-	if err := validateNativeAncestors(root); err != nil {
+	if err := domain.ValidateStorePath(context.Background(), root, ""); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -339,7 +325,7 @@ func ensureNativeStoreRoot(root string) error {
 	if err := errors.Join(statErr, pathErr); err != nil {
 		return err
 	}
-	if err := validateNativeRootInfo(root, opened); err != nil {
+	if err := domain.ValidateStoreRootInfo(root, opened); err != nil {
 		return err
 	}
 	if !os.SameFile(info, opened) {
@@ -348,31 +334,25 @@ func ensureNativeStoreRoot(root string) error {
 	return nil
 }
 
-// First-install owners use bootstrap's .memlane-dev-owner.json codec.
-func daemonOwnerConfig(cfg runtimeConfig, endpoints []string) (daemon.OwnerSessionConfig, error) {
-	if cfg.firstRuntimeErr != nil {
-		return daemon.OwnerSessionConfig{}, cfg.firstRuntimeErr
+func daemonOwnerConfig(cfg runtimeConfig) daemon.OwnerSessionConfig {
+	config := daemon.OwnerSessionConfig{StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, Endpoints: []string{cfg.GatewayURL}}
+	if cfg.First == nil {
+		return config
 	}
-	config := daemon.OwnerSessionConfig{StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, Endpoints: endpoints, LogDir: filepath.Join(cfg.StoreRoot, "logs")}
-	first := cfg.firstRuntime
-	if first.Installation == nil {
-		return config, nil
-	}
-	resourcesDir := cfg.localPath(firstNonempty(first.ResourcesDir, cfg.EngineWorkDir))
-	hash, _ := bootstrap.RuntimeHashFromDir(resourcesDir)
-	if first.Installation.Setup {
+	if cfg.First.Setup {
 		config.PhaseOnReady = "first_install_setup"
 	}
-	config.Endpoints = []string{"", firstNonempty(first.CompletionURL, cfg.GatewayURL), cfg.GatewayURL}
-	config.OwnerMetadata = owners.OwnerMetadata{
-		ResourcesDir:        resourcesDir,
-		ResourcesHash:       hash,
-		RuntimeConfig:       cfg.Path,
-		GenerationMode:      first.GenerationMode,
-		GenerationReference: first.GenerationReference,
+	bootstrap.ConfigureLauncherLogs(&config)
+	resourcesDir := cfg.localPath(firstNonempty(cfg.ResourcesDir, cfg.EngineWorkDir))
+	hash, _ := bootstrap.RuntimeHashFromDir(resourcesDir)
+	config.OwnerMetadata = bootstrap.RuntimeOwnerMetadata{
+		ResourcesDir: resourcesDir, ResourcesHash: hash, RuntimeConfig: cfg.Path,
+		GenerationMode: cfg.GenerationMode, GenerationReference: cfg.GenerationReference,
 	}.Encode()
-	config.LockConfig = owners.FirstInstallLockConfig()
-	return config, nil
+	if cfg.CompletionURL != "" && cfg.CompletionURL != cfg.GatewayURL {
+		config.Endpoints = append(config.Endpoints, cfg.CompletionURL)
+	}
+	return config
 }
 
 func loopbackAddress(raw string) (string, error) {
@@ -386,102 +366,16 @@ func loopbackAddress(raw string) (string, error) {
 	return "127.0.0.1:" + u.Port(), nil
 }
 
-const managedDaemonRunPrefix = "memlane-completion-"
-
-// Anchor each component to its parent and verify that OpenRoot opened the
-// directory inspected by Lstat. In-root symlink redirects are unsafe here too.
-func openSafeDaemonRunRoot(storeRoot string, create bool) (*os.Root, error) {
-	canonical, err := canonicalizeExistingOrParent(storeRoot)
-	if err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(canonical)
-	if err != nil {
-		return nil, err
-	}
-	for _, name := range []string{"cache", "daemon-run"} {
-		child, err := openDaemonRunChild(root, name, create)
-		_ = root.Close()
-		if err != nil {
-			return nil, err
-		}
-		root = child
-	}
-	return root, nil
-}
-
-func openDaemonRunChild(parent *os.Root, name string, create bool) (*os.Root, error) {
-	if create {
-		if err := parent.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-	}
-	info, err := parent.Lstat(name)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("managed runtime %s must be a non-symlink directory", name)
-	}
-	child, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, err
-	}
-	opened, err := child.Stat(".")
-	if err == nil && os.SameFile(info, opened) {
-		return child, nil
-	}
-	return nil, errors.Join(fmt.Errorf("managed runtime %s changed during validation", name), err, child.Close())
-}
-
-func canonicalStoreRuntimeDir(storeRoot string) (string, error) {
-	root, err := openSafeDaemonRunRoot(storeRoot, true)
+// Keep the bridge token beside the private store so it outlives the launching
+// command's scratch directory. Each owner removes only the file it created.
+func writeDaemonToken(store, token string) (string, error) {
+	f, err := os.CreateTemp(store, ".completion-*.token")
 	if err != nil {
 		return "", err
 	}
-	defer root.Close()
-	for range 8 {
-		name := managedDaemonRunPrefix + randomHex(8)
-		err := root.Mkdir(name, 0o700)
-		if err == nil {
-			return filepath.Join(root.Name(), name), nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
+	_, writeErr := f.WriteString(token)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return "", errors.Join(err, os.Remove(f.Name()))
 	}
-	return "", errors.New("failed to allocate unique managed runtime directory")
-}
-
-// Called after acquiring the exclusive service-owner lock.
-func cleanupStaleDaemonRunDirs(storeRoot string, keepDirs ...string) {
-	root, err := openSafeDaemonRunRoot(storeRoot, false)
-	if errors.Is(err, os.ErrNotExist) {
-		return
-	}
-	if err != nil {
-		log.Printf("daemon-run cleanup skipped: %v", err)
-		return
-	}
-	defer root.Close()
-	entries, err := fs.ReadDir(root.FS(), ".")
-	if err != nil {
-		log.Printf("daemon-run cleanup read dir failed: %v", err)
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		kept := slices.ContainsFunc(keepDirs, func(dir string) bool {
-			return filepath.Clean(dir) == filepath.Join(root.Name(), name)
-		})
-		if !strings.HasPrefix(name, managedDaemonRunPrefix) || kept {
-			continue
-		}
-		if info, err := root.Lstat(name); err != nil || !info.IsDir() {
-			continue
-		}
-		if err := root.RemoveAll(name); err != nil {
-			log.Printf("daemon-run cleanup remove %s failed: %v", name, err)
-		}
-	}
+	return f.Name(), nil
 }
