@@ -194,9 +194,6 @@ func (a *App) overviewHome(c *ui.Context) { a.overviewPageController().RenderHom
 func (a *App) overviewHeatmap(c *ui.Context, now time.Time) {
 	a.overviewPageController().RenderHeatmap(c, now)
 }
-func (a *App) overviewActivities(c *ui.Context, now time.Time) {
-	a.overviewPageController().RenderActivities(c, now)
-}
 func (a *App) openOverviewFailureDetail(ev overviewEvent, loc *time.Location) {
 	a.overviewPageController().OpenFailureDetail(ev, loc)
 }

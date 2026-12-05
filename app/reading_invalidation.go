@@ -9,10 +9,7 @@ import (
 
 func (a *App) cancelOverviewRequests() { a.overviewPageController().CancelAll() }
 
-type readingInvalidator interface {
-	invalidateReading(dataset string)
-}
-
+type readingInvalidator interface{ invalidateReading(dataset string) }
 type readingInvalidatorFunc func(dataset string)
 
 func (f readingInvalidatorFunc) invalidateReading(dataset string) { f(dataset) }
@@ -22,7 +19,6 @@ type namedReadingInvalidator struct {
 	invalidator readingInvalidator
 }
 
-// The registry and controller state belong to the UI thread, like authEpoch.
 func (a *App) registerReadingInvalidator(name string, inv readingInvalidator) {
 	a.ensureReadingInvalidators()
 	for i := range a.readingInvalidators {
@@ -45,7 +41,11 @@ func (a *App) ensureReadingInvalidators() []namedReadingInvalidator {
 			{"graph", &a.graphController},
 			{"reading", &a.readingController},
 			{"overview", &a.overviewController},
-			{"project-queues", readingInvalidatorFunc(a.invalidateProjectQueues)},
+			{"project-queues", readingInvalidatorFunc(func(ds string) {
+				if a.settingsController != nil {
+					a.settingsController.ClearProjectQueues(ds)
+				}
+			})},
 		}
 	}
 	return a.readingInvalidators
@@ -63,8 +63,7 @@ func (a *App) invalidateProjectUI(dataset string) {
 	}
 }
 
-// InvalidateReading must be called on the UI thread when access is revoked.
-// It withdraws cached content and fences in-flight callbacks before any reset.
+// InvalidateReading withdraws cached content and fences in-flight callbacks on the UI thread.
 func (a *App) InvalidateReading(dataset string) {
 	a.authEpoch++
 	for s, floor := range a.overviewSourceFloor {
@@ -84,12 +83,6 @@ func (a *App) InvalidateReading(dataset string) {
 }
 
 func (c *overviewController) invalidateReading(dataset string) { c.overview.Invalidate(dataset) }
-
-func (a *App) invalidateProjectQueues(dataset string) {
-	if a.settingsController != nil {
-		a.settingsController.ClearProjectQueues(dataset)
-	}
-}
 
 func datasetKeyMatches(key, dataset string) bool {
 	if dataset == "" {
@@ -121,22 +114,24 @@ func visitPaneDatasets(s *pane, visit func(string)) {
 }
 
 func paneMatchesDataset(s *pane, dataset string) bool {
-	if dataset == "" ||
-		(s.RawRecall != nil && api.SameDataset(s.RawRecall.Dataset, dataset)) ||
-		(s.SourcePage != nil && api.SameDataset(s.SourcePage.Dataset, dataset)) {
+	if dataset == "" {
 		return true
 	}
-	for _, item := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
-		if item != nil && api.SameDataset(item.Dataset, dataset) {
-			return true
+	matched := false
+	visitPaneDatasets(s, func(ds string) {
+		if !matched && api.SameDataset(ds, dataset) {
+			matched = true
+		}
+	})
+	return matched
+}
+
+func deleteMatchingKeys[V any](m map[string]V, match func(string) bool) {
+	for k := range m {
+		if match(k) {
+			delete(m, k)
 		}
 	}
-	for _, item := range s.Items {
-		if api.SameDataset(item.Dataset, dataset) {
-			return true
-		}
-	}
-	return false
 }
 
 func invalidateReadingPane(s *pane, dataset string) {
@@ -151,19 +146,11 @@ func invalidateReadingPane(s *pane, dataset string) {
 		s.ForgottenNextCursor, s.ForgottenMeta = "", nil
 		resetCommonPagination(s)
 	}
-	for k := range s.DetailLists {
-		if datasetKeyMatches(k, dataset) {
-			delete(s.DetailLists, k)
-		}
-	}
-	for k := range s.Knowledge.Measurements {
-		if datasetKeyMatches(k, dataset) {
-			delete(s.Knowledge.Measurements, k)
-		}
-	}
+	matchKey := func(k string) bool { return datasetKeyMatches(k, dataset) }
+	deleteMatchingKeys(s.DetailLists, matchKey)
+	deleteMatchingKeys(s.Knowledge.Measurements, matchKey)
 	if len(s.RawCatalog) > 0 {
-		s.RawCatalog = filterOutDataset(s.RawCatalog, dataset)
-		if len(s.RawCatalog) == 0 {
+		if s.RawCatalog = filterOutDataset(s.RawCatalog, dataset); len(s.RawCatalog) == 0 {
 			s.More = false
 		}
 	}
@@ -180,10 +167,12 @@ func invalidateReadingPane(s *pane, dataset string) {
 	if s.SourcePage != nil && matchesDS(s.SourcePage.Dataset) {
 		s.SourcePage = nil
 	}
-	if dataset == "" || (s.Selected != nil && api.SameDataset(s.Selected.Dataset, dataset)) {
-		s.readRequest++
-		if s.Selected != nil {
-			s.Selected, s.Error = nil, "内容已失效或无权读取，请刷新"
+	if matchesDS("") || (s.Selected != nil && matchesDS(s.Selected.Dataset)) {
+		if dataset == "" || (s.Selected != nil && api.SameDataset(s.Selected.Dataset, dataset)) {
+			s.readRequest++
+			if s.Selected != nil {
+				s.Selected, s.Error = nil, "内容已失效或无权读取，请刷新"
+			}
 		}
 	}
 	s.History = filterOutDataset(s.History, dataset)
@@ -209,8 +198,7 @@ func clearUnavailableItem(item *Item) {
 }
 
 func (a *App) allReadingPanes() []*pane {
-	seen := make(map[*pane]bool, len(a.panes))
-	out := make([]*pane, 0, len(a.panes))
+	seen, out := make(map[*pane]bool, len(a.panes)), make([]*pane, 0, len(a.panes))
 	for _, s := range a.panes {
 		if s != nil && !seen[s] {
 			seen[s] = true
@@ -279,6 +267,7 @@ func (a *App) unavailableReadingItem(i Item) {
 			a.readingRevisions[key]++
 		}
 	}
+	matchItemKey := func(k string) bool { return readingItemKeyMatches(k, i) }
 	for _, s := range a.allReadingPanes() {
 		visitPaneDatasets(s, func(ds string) {
 			if api.SameDataset(ds, i.Dataset) {
@@ -286,17 +275,13 @@ func (a *App) unavailableReadingItem(i Item) {
 			}
 		})
 		for key := range s.DetailLists {
-			if readingItemKeyMatches(key, i) {
+			if matchItemKey(key) {
 				ds, _, _ := strings.Cut(key, "/")
 				spellings[ds] = true
 				delete(s.DetailLists, key)
 			}
 		}
-		for key := range s.Knowledge.Measurements {
-			if readingItemKeyMatches(key, i) {
-				delete(s.Knowledge.Measurements, key)
-			}
-		}
+		deleteMatchingKeys(s.Knowledge.Measurements, matchItemKey)
 		if s.SourcePage != nil && s.SourcePage.ID == i.ID && api.SameDataset(s.SourcePage.Dataset, i.Dataset) {
 			s.SourcePage = nil
 		}
@@ -360,8 +345,6 @@ func spliceDeletedItem(items []Item, item Item) ([]Item, bool) {
 	return kept, true
 }
 
-// applyKnowledgeDocumentDeleted synchronizes panes, overview totals/heatmap,
-// and advances authEpoch to fence any in-flight reads after a confirmed knowledge deletion.
 func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool) {
 	var curPane *pane
 	curPaneWasLoading, curDataset := false, ""
@@ -377,7 +360,6 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 		a.overviewState.Loading, a.overviewState.ActivityLoading = false, false
 		a.overviewState.ActivityRun++
 	}
-
 	a.authEpoch++
 	a.unavailableReadingItem(item)
 
@@ -390,9 +372,9 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 			s.request++
 		}
 		s.Reading, s.Knowledge.Appending, s.Knowledge.Prepending, s.RawAppending = false, false, false, false
-		var removedItems bool
-		s.Items, removedItems = spliceDeletedItem(s.Items, item)
-		existedLocally = existedLocally || removedItems
+		var removed bool
+		s.Items, removed = spliceDeletedItem(s.Items, item)
+		existedLocally = existedLocally || removed
 	}
 	a.recent, _ = spliceDeletedItem(a.recent, item)
 
@@ -430,7 +412,6 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 	}
 	v.SnapshotVersion++
 	v.BucketCache, v.HeatmapCache = nil, nil
-
 	if overviewWasBusy && !overviewReloaded && a.Update != nil {
 		a.loadOverview(true)
 	}

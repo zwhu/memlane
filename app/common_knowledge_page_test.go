@@ -539,7 +539,7 @@ func TestCommonEditorChangedSourceVersionNeverSubmitsPatch(t *testing.T) {
 	updates := make(chan func(), 10)
 	a.Update = func(fn func()) { updates <- fn }
 	d := Document{ID: "document", Dataset: "common", Metadata: map[string]any{"memlane_kind": "common_knowledge", "category": "preference"}}
-	a.commonEdit = commonEditorState{Open: true, Draft: CommonDraft{Title: "Updated title", Body: "New body", Category: "preference"}, Existing: &d, Target: Project{Dataset: "common"}, Baseline: sha256.Sum256([]byte("old body"))}
+	a.commonEdit = commonEditorState{Open: true, Draft: CommonDraft{Title: "Updated title", Body: "New body", Category: "preference"}, Existing: &d, Target: projectRef(Project{Dataset: "common"}), Baseline: sha256.Sum256([]byte("old body"))}
 	a.saveCommonKnowledge()
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
 	require(t, !(writes.Load() != 0 || !strings.Contains(a.commonEdit.Message, "本次未提交")), "stale editor overwrote official content")

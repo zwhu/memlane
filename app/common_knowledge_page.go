@@ -38,7 +38,7 @@ func (a *App) beginCommonDraft(item *Item) {
 		return
 	}
 	a.commonGeneration++
-	next := commonEditorState{Generation: a.commonGeneration, Open: true, Target: p, Category: e.Category, Draft: CommonDraft{Category: "preference"}}
+	next := commonEditorState{Generation: a.commonGeneration, Open: true, Target: projectRef(p), Category: e.Category, Draft: CommonDraft{Category: "preference"}}
 	if f := a.commonCategoryFilter(); f != "" {
 		next.Draft.Category = f
 	}

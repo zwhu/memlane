@@ -413,16 +413,10 @@ func (a *App) forgottenDetail(c *ui.Context, s *pane) {
 }
 
 func (a *App) forgottenSupersededNote(c *ui.Context, i Item) {
-	metaRow := func(label, val string) {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-			homeText(c, label, homeMeta).Shrink(0)
-			ui.Text(c, val).Font(fontMono).FontSize(fsFootnote).TextColor(tok.Text2).SingleLine().MinWidth(0)
-		})
-	}
 	ui.Column(c).FillWidth().Margin(sp4, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp4, 0, 0, 0).Gap(sp2).Children(func() {
-		metaRow("记忆标识", i.ID)
+		kitui.KVRow(c, &tok.Tokens, "记忆标识", i.ID, true, nil)
 		if i.SourceDocument != "" {
-			metaRow("替代记忆", i.SourceDocument)
+			kitui.KVRow(c, &tok.Tokens, "替代记忆", i.SourceDocument, true, nil)
 		}
 	})
 }

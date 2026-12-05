@@ -160,11 +160,6 @@ func (c ProjectControlClient) readingSourceSession(ctx context.Context, dataset,
 	return rawSessionFromAPI(row).Session, err
 }
 
-func commonControllerFor(control ProjectControlClient) (reading.CommonController, error) {
-	client, err := newAppAPIClient(control)
-	return reading.CommonController{Client: client}, err
-}
-
 func (c ProjectControlClient) rawSessionHistory(ctx context.Context, item Item, qa, trace int, snapshots ...string) (SessionHistoryPage, error) {
 	if item.Session == nil || item.Dataset == "" || item.ID == "" || qa < 0 || trace < 0 {
 		return SessionHistoryPage{}, fmt.Errorf("来源会话身份无效")
