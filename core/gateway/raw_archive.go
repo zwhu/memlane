@@ -15,8 +15,6 @@ import (
 	"github.com/zwhu/memlane/core/gateway/mcp"
 )
 
-const rawSessionCleanupRetryInterval = time.Minute
-
 func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (engine.SessionHistoryResult, string, error) {
 	out := engine.SessionHistoryResult{Label: sess.Label, QAs: []engine.SessionQA{}, Traces: []engine.SessionTrace{}}
 	binding := cursorBinding{Endpoint: "raw-session-history", Dataset: sess.DatasetID, Filter: tupleDigest(sess.SessionID, sess.AgentID, sess.UserID)}
@@ -224,26 +222,9 @@ func (s *Server) queueArchivedQA(w http.ResponseWriter, ctx context.Context, pro
 	return queued, true
 }
 
-func (s *Server) retryDueRawSessionCleanup(ctx context.Context, now time.Time) (bool, error) {
-	cleaner, ok := s.cfg.Engine.(engine.SessionCacheCleaner)
-	if !ok {
-		return false, nil
-	}
-	scope, ready, err := s.store.ClaimDueCaptureArchiveCleanup(ctx,
-		domain.FormatUTCMicro(now.Add(-rawSessionCleanupRetryInterval)), domain.FormatUTCMicro(now), nil)
-	if err != nil || !ready {
-		return false, err
-	}
-	outcome := "complete"
-	if err = cleaner.DeleteSessionCache(ctx, engine.Scope{DatasetID: scope.DatasetID}, scope.SessionID); err != nil {
-		if !errors.Is(err, engine.ErrConflict) {
-			return false, err
-		}
-		outcome = "needs_review"
-	}
-	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	return true, s.store.SetCaptureArchiveCleanupOutcome(finish, scope, outcome)
+// The inbox worker still calls this entry point. Native archives have no session cache.
+func (s *Server) retryDueRawSessionCleanup(context.Context, time.Time) (bool, error) {
+	return false, nil
 }
 
 // ReadArchive exposes the gateway's read-only slow-query archive readback service

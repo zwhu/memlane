@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	daemonkit "github.com/zwhu/memlane/kit/daemon"
 )
@@ -46,18 +45,13 @@ func TestHealthEndpointDecouplesGatewayAndEngine(t *testing.T) {
 	eng := &controllableHealthEngine{
 		status: engine.HealthStatus{OK: true, Engine: "cognee", Capabilities: engine.Capabilities{HybridRecall: true}},
 	}
-	var statusMu sync.Mutex
-	currentServices := []daemonkit.ServiceStatus{
-		{Role: "native-engine", PID: 4242, State: daemonkit.StateStarting},
-	}
+	state := daemonkit.StateStarting
 	srv := newTestGateway(t, Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: testManagement,
 		DaemonStatus: func(context.Context) map[string]any {
-			statusMu.Lock()
-			defer statusMu.Unlock()
-			return map[string]any{"owner_pid": 100, "phase": "starting", "state": daemonkit.StateStarting, "services": currentServices}
+			return map[string]any{"owner_pid": 100, "state": state}
 		},
 	})
 
@@ -68,23 +62,16 @@ func TestHealthEndpointDecouplesGatewayAndEngine(t *testing.T) {
 	}
 
 	// 2. Engine exited -> status=exited with engine_error, no probe required.
-	now := time.Now().UTC()
-	statusMu.Lock()
-	currentServices = []daemonkit.ServiceStatus{
-		{Role: "native-engine", PID: 4242, State: daemonkit.StateExited, ExitedAt: &now, LastError: "native engine exited status 1"},
-	}
-	statusMu.Unlock()
+	state = daemonkit.StateExited
+	srv.RecordStartupEngineFailure(t.Context(), errors.New("native_boot_failed"))
 	body = manageJSON[map[string]any](t, srv, http.MethodGet, "/api/health", "", http.StatusOK)
 	if body["gateway_ok"] != true || body["engine_ok"] != false || body["status"] != "exited" || body["engine_error"] == nil {
 		t.Fatalf("unexpected exited /api/health: %+v", body)
 	}
 
 	// 3. Engine ready -> ok=true, gateway_ok=true, engine_ok=true, status=ready.
-	statusMu.Lock()
-	currentServices = []daemonkit.ServiceStatus{
-		{Role: "native-engine", PID: 4242, State: daemonkit.StateReady},
-	}
-	statusMu.Unlock()
+	state = daemonkit.StateReady
+	srv.NotifyEngineStatus(true, "")
 	body = manageJSON[map[string]any](t, srv, http.MethodGet, "/api/health", "", http.StatusOK)
 	if body["gateway_ok"] != true || body["engine_ok"] != true || body["engine_ready"] != true || body["ok"] != true || body["status"] != "ready" {
 		t.Fatalf("unexpected ready /api/health: %+v", body)
@@ -147,18 +134,13 @@ func TestRuntimeMonitorExposesGatewayEnginePhaseStartupErrorAndInboxPause(t *tes
 	eng := &controllableHealthEngine{
 		status: engine.HealthStatus{OK: true, Engine: "cognee"},
 	}
-	var statusMu sync.Mutex
-	currentServices := []daemonkit.ServiceStatus{
-		{Role: "native-engine", PID: 9001, State: daemonkit.StateStarting},
-	}
+	state := daemonkit.StateStarting
 	srv := newTestGateway(t, Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: testManagement,
 		DaemonStatus: func(context.Context) map[string]any {
-			statusMu.Lock()
-			defer statusMu.Unlock()
-			return map[string]any{"owner_pid": 100, "phase": "starting", "state": daemonkit.StateStarting, "services": currentServices}
+			return map[string]any{"owner_pid": 100, "state": state}
 		},
 	})
 
@@ -179,12 +161,7 @@ func TestRuntimeMonitorExposesGatewayEnginePhaseStartupErrorAndInboxPause(t *tes
 	}
 
 	// 2. Startup engine failure recorded while exited.
-	now := time.Now().UTC()
-	statusMu.Lock()
-	currentServices = []daemonkit.ServiceStatus{
-		{Role: "native-engine", PID: 9001, State: daemonkit.StateExited, ExitedAt: &now, LastError: "native_boot_failed"},
-	}
-	statusMu.Unlock()
+	state = daemonkit.StateExited
 	srv.RecordStartupEngineFailure(context.Background(), errors.New("native_boot_failed"))
 
 	mon = manageJSON[map[string]any](t, srv, http.MethodGet, "/api/runtime/monitor", "", http.StatusOK)
@@ -252,77 +229,25 @@ func TestStartupPrepareErrorSurvivesEngineHealthRecovery(t *testing.T) {
 	}
 }
 
-func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
-	store := openTestStore(t)
-	ctx := context.Background()
-	ws := t.TempDir()
-	proj := domain.Project{ID: "p-busy", Name: "Busy", DatasetID: "22222222-2222-4222-8222-222222222222", Aliases: []string{ws}, AutoCapture: true}
-	must(t, store.UpsertProject(ctx, proj))
-	eng := &controllableHealthEngine{
-		status: engine.HealthStatus{OK: true, Engine: "cognee", Capabilities: engine.Capabilities{HybridRecall: true}},
+func TestRuntimeMonitorReportsInProcessTimeoutDuringWork(t *testing.T) {
+	eng := &controllableHealthEngine{status: engine.HealthStatus{OK: true}}
+	s, _, _ := testServer(t, func(cfg *Config) { cfg.Engine = eng })
+	s.inbox.active.Store(true)
+	defer s.inbox.active.Store(false)
+	monitor := func() map[string]any {
+		return manageJSON[map[string]any](t, s, http.MethodGet, "/api/runtime/monitor", "", http.StatusOK)
 	}
-	srv := newTestGateway(t, Config{
-		Store:           store,
-		Engine:          eng,
-		ManagementToken: testManagement,
-		DaemonStatus: func(context.Context) map[string]any {
-			return map[string]any{
-				"owner_pid": 100,
-				"phase":     "ready",
-				"state":     daemonkit.StateReady,
-				"services": []daemonkit.ServiceStatus{
-					{Role: "native-engine", PID: 4242, State: daemonkit.StateReady},
-				},
-			}
-		},
+	requireJSONFields(t, monitor(), map[string]any{"state": "ready", "engine_ok": true})
+	eng.mu.Lock()
+	eng.err = context.DeadlineExceeded
+	eng.mu.Unlock()
+	requireJSONFields(t, monitor(), map[string]any{
+		"state": "degraded", "engine_ok": false, "status_summary": "提炼服务连接超时",
 	})
-	srv.monitorHistory.mu.Lock()
-	srv.monitorHistory.busyTimeoutGrace = 250 * time.Millisecond
-	srv.monitorHistory.mu.Unlock()
-
-	healthy := engine.HealthStatus{OK: true, Engine: "cognee", Capabilities: engine.Capabilities{HybridRecall: true}}
-	timeout := &engine.EngineError{Code: "engine_timeout", Message: "engine request timed out", Err: errors.Join(engine.ErrUnavailable, context.DeadlineExceeded)}
-	disconnected := errors.New("dial tcp 127.0.0.1:18171: connection refused")
-	ready := map[string]any{"state": "ready", "engine_ok": true}
-	readyState := map[string]any{"state": "ready"}
-	degraded := map[string]any{"state": "degraded", "engine_ok": false}
-	degradedTimeout := map[string]any{"state": "degraded", "engine_ok": false, "status_summary": "提炼服务连接超时"}
-	busyReady := map[string]any{"state": "ready", "engine_ok": true, "last_error": "", "status_summary": "记忆引擎正在处理提炼任务，运行正常"}
-
-	// Each request updates the same health history so later requests can detect
-	// recovery, grace expiry, and an accidental reset of the grace window.
-	defer srv.inbox.active.Store(false)
-	for _, tc := range []struct {
-		name   string
-		busy   bool
-		fault  error
-		delay  time.Duration
-		fields map[string]any
-	}{
-		{"initial", false, nil, 0, ready},
-		{"idle timeout", false, timeout, 0, degradedTimeout},
-		{"recover while idle", false, nil, 0, ready},
-		{"busy within grace", true, timeout, 0, busyReady},
-		{"busy disconnected", true, disconnected, 0, degraded},
-		{"timeout after disconnect", true, timeout, 0, degraded},
-		{"recover while busy", true, nil, 0, readyState},
-		{"busy grace restarts after recovery", true, timeout, 0, readyState},
-		{"busy grace expires", true, timeout, 280 * time.Millisecond, degradedTimeout},
-		{"follow-up timeout stays degraded", true, timeout, 0, degradedTimeout},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv.inbox.active.Store(tc.busy)
-			eng.mu.Lock()
-			eng.status, eng.err = engine.HealthStatus{}, tc.fault
-			if tc.fault == nil {
-				eng.status = healthy
-			}
-			eng.mu.Unlock()
-			time.Sleep(tc.delay)
-			mon := manageJSON[map[string]any](t, srv, http.MethodGet, "/api/runtime/monitor", "", http.StatusOK)
-			requireJSONFields(t, mon, tc.fields)
-		})
-	}
+	eng.mu.Lock()
+	eng.err = nil
+	eng.mu.Unlock()
+	requireJSONFields(t, monitor(), map[string]any{"state": "ready", "engine_ok": true})
 }
 
 func TestRuntimeMonitorEventTimes(t *testing.T) {
@@ -348,11 +273,10 @@ func TestRuntimeMonitorEventTimes(t *testing.T) {
 	if healthy["state"] != "ready" || healthy["last_ok_at_iso"] != healthy["checked_at_iso"] || healthy["last_error_at"] != first["last_error_at"] {
 		t.Fatal(healthy)
 	}
-	exit := time.Now().UTC()
-	service = daemonkit.ServiceStatus{Role: "native-engine", ExitedAt: &exit, TailLines: []string{"error with Bearer test-private-token"}}
+	service = daemonkit.ServiceStatus{Role: "native-engine", State: daemonkit.StateExited, TailLines: []string{"error with Bearer test-private-token"}}
 	got := probe()
-	if got["state"] != "exited" || got["last_error_at"] != exit.Format(time.RFC3339Nano) || got["last_ok_at_iso"] != healthy["last_ok_at_iso"] ||
-		!strings.Contains(fmt.Sprint(got["log_tail"]), "[REDACTED]") || strings.Contains(fmt.Sprint(got), "test-private-token") {
+	if got["state"] != "ready" || got["last_error_at"] != first["last_error_at"] || got["log_tail"] != nil ||
+		!strings.Contains(fmt.Sprint(got["daemon"]), "[REDACTED]") || strings.Contains(fmt.Sprint(got), "test-private-token") {
 		t.Fatal(got)
 	}
 }

@@ -166,42 +166,87 @@ func DirectTraceCommand(params any) string {
 	if command == "" {
 		command, _ = params.(string)
 	}
-	command = strings.Trim(command, " \t")
-	var executable strings.Builder
-	var quote rune
-	first := true
-	for _, c := range command {
-		if quote != '\'' && (c == '\n' || c == '\r' || c == '\\') {
-			return ""
-		}
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			} else if quote == '"' && (c == '$' || c == '`') {
-				return ""
-			} else if first {
-				executable.WriteRune(c)
-			}
-			continue
-		}
-		switch c {
-		case '\'', '"':
-			quote = c
-		case '$', '`', '|', '&', ';', '<', '>', '(', ')', '#', '~', '*', '?', '[', '{', '}':
-			return ""
-		case ' ', '\t':
-			first = false
-		default:
-			if first {
-				executable.WriteRune(c)
-			}
-		}
+	argv, ok := parseTraceCommand(strings.Trim(command, " \t"), false)
+	if !ok {
+		return ""
 	}
-	name := executable.String()
-	if quote != 0 || strings.Contains(name, "/") && (!path.IsAbs(name) || strings.HasSuffix(name, "/")) {
+	name := argv[0]
+	if strings.Contains(name, "/") && (!path.IsAbs(name) || strings.HasSuffix(name, "/")) {
 		return ""
 	}
 	return path.Base(name)
+}
+
+// LiteralTraceArgv parses one command without evaluating shell syntax.
+func LiteralTraceArgv(command string) ([]string, bool) {
+	return parseTraceCommand(command, true)
+}
+
+// The read-only classifier needs literal operands. Outcome handling uses
+// the first word and keeps the stricter legacy rules for shell escapes.
+func parseTraceCommand(command string, fullArgv bool) ([]string, bool) {
+	if fullArgv && strings.ContainsAny(command, "\r\n\x00") {
+		return nil, false
+	}
+	var argv []string
+	var word strings.Builder
+	var quote byte
+	started := false
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		switch {
+		case !fullArgv && quote != '\'' && (c == '\n' || c == '\r'):
+			return nil, false
+		case quote != 0 && c == quote:
+			quote = 0
+			continue
+		case c == '\\' && quote != '\'':
+			if !fullArgv || i+1 == len(command) {
+				return nil, false
+			}
+			if quote != '"' || strings.ContainsRune("$`\"\\", rune(command[i+1])) {
+				i++
+				c = command[i]
+			}
+		case quote == '"':
+			if c == '$' || c == '`' {
+				return nil, false
+			}
+		case quote == 0:
+			switch c {
+			case '\'', '"':
+				quote, started = c, true
+				continue
+			case ' ', '\t':
+				if started && (fullArgv || len(argv) == 0) {
+					argv = append(argv, word.String())
+					word.Reset()
+				}
+				started = false
+				continue
+			case ']':
+				if fullArgv {
+					return nil, false
+				}
+			case '$', '`', '|', '&', ';', '<', '>', '(', ')', '{', '}', '#', '~', '*', '?', '[':
+				return nil, false
+			}
+		}
+		if fullArgv || len(argv) == 0 {
+			word.WriteByte(c)
+		}
+		started = true
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if started && (fullArgv || len(argv) == 0) {
+		argv = append(argv, word.String())
+	}
+	if len(argv) == 0 {
+		return nil, false
+	}
+	return argv, true
 }
 
 // TraceNumberPreserved compares the exact decimal value before and after a
@@ -289,6 +334,28 @@ func traceControl(o *TraceObservation, fields object) {
 	}
 	o.Failed = o.Failed || failed
 	o.Succeeded = o.Succeeded || traceSucceeded(status) || fields["is_error"] == false || fields["isError"] == false
+}
+
+// MergeControl combines outcome evidence from a trusted hook with its projection.
+func (o *TraceObservation) MergeControl(other TraceObservation) {
+	o.Ambiguous = o.Ambiguous || other.Ambiguous
+	o.UnparseableExit = o.UnparseableExit || other.UnparseableExit
+	o.Failed = o.Failed || other.Failed
+	o.Succeeded = o.Succeeded || other.Succeeded
+	o.ConflictingExit = o.ConflictingExit || other.ConflictingExit
+	if o.ExitCode == nil {
+		o.ExitCode = other.ExitCode
+	} else if other.ExitCode != nil && *o.ExitCode != *other.ExitCode {
+		o.ConflictingExit = true
+	}
+	o.ErrorMessage = cmp.Or(o.ErrorMessage, other.ErrorMessage)
+}
+
+// TraceControlFailed recognizes failure details without trusting tool identity.
+func TraceControlFailed(fields map[string]any) bool {
+	var o TraceObservation
+	traceControl(&o, fields)
+	return o.Failed
 }
 
 func (o *TraceObservation) recordExit(key string, value any) {
@@ -454,3 +521,7 @@ func TraceStatus(host, name string, params any, o TraceObservation, fallback str
 	}
 	return fallback
 }
+
+// TraceCommandKey normalizes ASCII identifiers used by trace producers.
+// TraceCommandKey normalizes an ASCII trace field or tool identifier.
+func TraceCommandKey(key string) string { return traceCommandKey(key) }

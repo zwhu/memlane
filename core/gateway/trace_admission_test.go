@@ -14,7 +14,7 @@ import (
 )
 
 func TestPreIngestTraceLiteralArgv(t *testing.T) {
-	argv, ok := literalTraceArgv(`'/usr/bin/grep' -e '\.go$' "" "a b" a\ b 'a'"b"`)
+	argv, ok := hooks.LiteralTraceArgv(`'/usr/bin/grep' -e '\.go$' "" "a b" a\ b 'a'"b"`)
 	if !ok || !slices.Equal(argv, []string{"/usr/bin/grep", "-e", `\.go$`, "", "a b", "a b", "ab"}) {
 		t.Fatalf("literal argv = %q, %t", argv, ok)
 	}
@@ -25,7 +25,7 @@ func TestPreIngestTraceLiteralArgv(t *testing.T) {
 		`sh -c 'cat a'`, `bash -c 'cat a'`, `zsh -c 'cat a'`, `env cat a`, `pwsh cat a`,
 		`functions.exec "cat a"`, "./cat a", "/custom/bin/cat a", "tools/cat a",
 	} {
-		if argv, ok := literalTraceArgv(command); ok {
+		if argv, ok := hooks.LiteralTraceArgv(command); ok {
 			t.Errorf("accepted %q as %q", command, argv)
 		}
 	}
@@ -68,7 +68,7 @@ func TestPreIngestTraceClosedCommandTables(t *testing.T) {
 		}},
 	} {
 		for _, command := range group.commands {
-			argv, ok := literalTraceArgv(command)
+			argv, ok := hooks.LiteralTraceArgv(command)
 			if got := ok && readOnlyTraceArgv(argv); got != group.drop {
 				t.Errorf("%q drop = %t, want %t", command, got, group.drop)
 			}
