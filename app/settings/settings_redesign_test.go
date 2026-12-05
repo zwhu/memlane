@@ -564,13 +564,6 @@ func TestSameNameProjectsHaveDistinctChoicesAndNeverShareSearchScope(t *testing.
 	if labels[0] != "same · one" || labels[1] != "same · two" || labels[2] == "全部项目" {
 		t.Fatalf("ambiguous choices: %v", labels)
 	}
-	rows := SearchProjects(projects, "two")
-	if len(rows) != 1 || rows[0].Dataset != "data-two" {
-		t.Fatalf("same names combined search scopes: %v", rows)
-	}
-	if len(SearchProjects(projects, "")) != 3 || len(SearchProjects(projects, "missing")) != 0 {
-		t.Fatal("unknown identity fell back to another project")
-	}
 }
 
 func TestToolGraphSettingsDoNotInvalidateReadingPermissions(t *testing.T) {

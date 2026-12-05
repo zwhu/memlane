@@ -97,15 +97,6 @@ func (a *Controller) toolGraphSupported() bool {
 	return !a.toolGraph.Unsupported
 }
 
-func (a *Controller) codeSearchSupported() bool {
-	if client, ok := a.accessClient(); ok {
-		if caps, ok := client.CachedCapabilities(); ok {
-			return caps.CodeSearchSupported()
-		}
-	}
-	return true
-}
-
 func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProject) {
 	tok := a.toolGraphTokens()
 	if a.isSetupOnlyRuntime() {

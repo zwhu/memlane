@@ -2,11 +2,25 @@ package settings
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
+
+var appearanceModes = []string{"system", "light", "dark"}
+
+func appearanceModeIndex(mode string) int {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "light":
+		return 1
+	case "dark":
+		return 2
+	default:
+		return 0
+	}
+}
 
 func settingsTabs(tok *kitui.Tokens, c *ui.Context, current *string, labels []string) {
 	selected := 0
@@ -15,7 +29,6 @@ func settingsTabs(tok *kitui.Tokens, c *ui.Context, current *string, labels []st
 			selected = n
 		}
 	}
-	// Retired tabs held by a hot-reloaded window return to a real page.
 	*current = labels[selected]
 	displayLabels := append([]string(nil), labels...)
 	for n, label := range displayLabels {
@@ -55,9 +68,7 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 					a.settingsFirstActivationBar(c)
 				}
 				a.generationConfigurationFor(c, setup, true)
-				kitui.Group(c, tok, "提炼策略", "", nil, func() {
-					a.globalToolGraphSettings(c)
-				})
+				kitui.Group(c, tok, "提炼策略", "", nil, func() { a.globalToolGraphSettings(c) })
 			case "Agent 连接":
 				if a.config.ProjectControl != nil {
 					if !a.windowIsHidden() && !a.windowIsInactive() && a.integrations.hasPendingAgentReceipts() {
@@ -87,32 +98,23 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 
 func (a *Controller) desktopRuntimeSettings(c *ui.Context) {
 	tok := a.tokens()
-	keepAlive := a.KeepAliveOnQuit()
-	openAtLogin := a.OpenAtLogin()
-	loginError := a.loginError
+	keepAlive, openAtLogin, loginError := a.KeepAliveOnQuit(), a.OpenAtLogin(), a.loginError
 	if a.host.OpenAtLoginError != nil {
 		loginError = a.host.OpenAtLoginError()
 	}
 	kitui.Group(c, tok, "桌面端运行方式", "与顶部菜单栏状态面板实时同步", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
-			Key:   "settings-keep-alive-row",
-			Title: "退出时保持后台运行",
-			Desc:  "关闭桌面窗口或退出界面时，本地原生记忆引擎与接入网关继续在后台运行",
+			Key: "settings-keep-alive-row", Title: "退出时保持后台运行",
+			Desc: "关闭桌面窗口或退出界面时，本地原生记忆引擎与接入网关继续在后台运行",
 			Control: func() {
-				kitui.Switch(c, tok, "settings-keep-alive", &keepAlive, "", func() {
-					a.SetKeepAliveOnQuit(keepAlive)
-				}).Label("退出时保持后台运行开关")
+				kitui.Switch(c, tok, "settings-keep-alive", &keepAlive, "", func() { a.SetKeepAliveOnQuit(keepAlive) }).Label("退出时保持后台运行开关")
 			},
 		})
 		kitui.Row(c, tok, kitui.RowOptions{
-			Key:   "settings-open-at-login-row",
-			Title: "登录时静默启动",
-			Desc:  "系统登录时在后台启动 Memlane 与顶部菜单栏图标，不自动弹出主窗口",
-			Error: loginError,
+			Key: "settings-open-at-login-row", Title: "登录时静默启动",
+			Desc: "系统登录时在后台启动 Memlane 与顶部菜单栏图标，不自动弹出主窗口", Error: loginError,
 			Control: func() {
-				kitui.Switch(c, tok, "settings-open-at-login", &openAtLogin, "", func() {
-					a.ToggleOpenAtLogin(openAtLogin)
-				}).Label("登录时静默启动开关")
+				kitui.Switch(c, tok, "settings-open-at-login", &openAtLogin, "", func() { a.ToggleOpenAtLogin(openAtLogin) }).Label("登录时静默启动开关")
 			},
 		})
 	})
@@ -120,34 +122,33 @@ func (a *Controller) desktopRuntimeSettings(c *ui.Context) {
 
 func (a *Controller) generalAppearanceAndLanguageSettings(c *ui.Context) {
 	tok := a.tokens()
-	mode := a.AppearancePreference()
-	selected := appearanceModeIndex(mode)
+	selected := appearanceModeIndex(a.AppearancePreference())
 	kitui.Group(c, tok, "外观与语言", "", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
-			Key:   "settings-appearance-row",
-			Title: "外观模式",
-			Desc:  "可与侧栏右下角外观按钮实时同步切换",
+			Key: "settings-appearance-row", Title: "外观模式", Desc: "可与侧栏右下角外观按钮实时同步切换",
 			Control: func() {
 				kitui.Segmented(c, tok, "settings-appearance", "外观模式", &selected, []string{"跟随系统", "浅色", "深色"}, func() {
 					a.setAppearancePreference(appearanceModes[selected])
 				})
 			},
 		})
-		languageSettingsCard(tok, c)
+		kitui.Row(c, tok, kitui.RowOptions{
+			Key: "settings-language-row", Title: "记忆语言",
+			Desc: "中文提炼指令在模型请求出口自动注入，原生记忆引擎默认输出简体中文", Value: "简体中文",
+		})
 	})
 }
 
 // OpenProjectManagement requests the project's inline Management tab by stable ID.
 func (a *Controller) OpenProjectManagement(projectID string) {
 	for _, project := range a.config.Projects {
-		if project.ID != projectID {
-			continue
+		if project.ID == projectID {
+			a.access.OpenProject = projectID
+			if a.host.OpenProjectManagement != nil {
+				a.host.OpenProjectManagement(projectID)
+			}
+			return
 		}
-		a.access.OpenProject = projectID
-		if a.host.OpenProjectManagement != nil {
-			a.host.OpenProjectManagement(projectID)
-		}
-		return
 	}
 }
 
@@ -178,43 +179,33 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 	q := a.ProjectQueue(p)
 	ui.Scroll(c.Key("project-settings-"+p.ID)).Grow(1).MinHeight(0).TrackScroll(&q.Scroll).Padding(sp6, sp8, sp10, sp8).Background(tok.Bg).Children(func() {
 		kitui.GroupWrap(c, func() {
-			// 1. 消息与采集状态（固定顶部展示，不再随状态变化在顶部与底部之间跳动）
 			a.projectQueueSection(c, p)
-
-			// 2. 项目信息
 			kitui.Group(c, tok, "项目信息", "", nil, func() {
 				kitui.Row(c, tok, kitui.RowOptions{
-					Key:   "proj-info-name-" + p.ID,
-					Title: "项目名称",
-					Value: p.Name,
-					Control: func() {
-						kitui.SmallButton(c, tok, "编辑名称", nil, func() { a.openProjectCreation(p.ID) })
-					},
+					Key: "proj-info-name-" + p.ID, Title: "项目名称", Value: p.Name,
+					Control: func() { kitui.SmallButton(c, tok, "编辑名称", nil, func() { a.openProjectCreation(p.ID) }) },
 				})
 				for idx, path := range p.Aliases {
 					if path == "" {
 						continue
 					}
-					pathCopy := path
-					title := "项目路径"
+					pathCopy, title := path, "项目路径"
 					if idx > 0 {
 						title = "关联路径"
 					}
 					kitui.Row(c, tok, kitui.RowOptions{
-						Key:      "proj-info-path-" + pathCopy,
-						Title:    title,
-						Desc:     pathCopy,
-						DescMono: true,
+						Key: "proj-info-path-" + pathCopy, Title: title, Desc: pathCopy, DescMono: true,
 						Control: func() {
 							kitui.SmallButton(c, tok, "复制路径", kitui.IconCopy, func() { c.WriteClipboard(pathCopy) }).Label("复制项目路径")
 						},
 					})
 				}
 			})
-
-			// 2. Agent 访问权限（Q5 三档权限下拉）
+			ready := p.PermissionsReady(a.access.Directory.Agents...)
 			var permActions func()
-			if !p.PermissionsReady(a.access.Directory.Agents...) {
+			permDesc := "三档权限立即保存并核对"
+			if !ready {
+				permDesc = "权限尚未同步完成"
 				permActions = func() {
 					kitui.SmallButton(c, tok, "核对权限", kitui.IconRefresh, func() {
 						a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
@@ -223,24 +214,15 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 					}).Disabled(a.access.Busy)
 				}
 			}
-			permDesc := "三档权限立即保存并核对"
-			if !p.PermissionsReady(a.access.Directory.Agents...) {
-				permDesc = "权限尚未同步完成"
-			}
 			kitui.Group(c, tok, "Agent 访问权限", permDesc, permActions, func() {
 				if len(a.access.Directory.Agents) == 0 {
-					kitui.Row(c, tok, kitui.RowOptions{
-						Title: "尚无已连接的 Agent",
-						Desc:  "请先在全局设置中连接 Agent。",
-					})
+					kitui.Row(c, tok, kitui.RowOptions{Title: "尚无已连接的 Agent", Desc: "请先在全局设置中连接 Agent。"})
 				}
 				for _, row := range a.access.Directory.Agents {
 					a.projectPermissionCard(c, p, row)
 				}
 				if len(a.access.CheckboxPending) == 0 && a.access.Message != "" && a.access.Message != "设置已保存；生效状态以官方核对结果为准" {
-					ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {
-						kitui.Text(c, tok, a.access.Message, kitui.RoleMeta).LineHeight(1.5)
-					})
+					ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() { kitui.Text(c, tok, a.access.Message, kitui.RoleMeta).LineHeight(1.5) })
 				}
 				if a.access.DirectoryError != "" {
 					ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {
@@ -248,11 +230,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 					})
 				}
 			})
-
-			// 4. 工具记录关系图谱
 			a.projectToolGraphSettings(c, p)
-
-			// 5. 危险操作（移除项目，仅非受保护项目）
 			if !p.IsProtected() {
 				a.projectRemoveSection(c, p)
 			}
