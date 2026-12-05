@@ -15,21 +15,21 @@ func ProspectiveStoreRoot(configPath string) (string, error) {
 	if !filepath.IsAbs(configPath) {
 		return "", errors.New("首次运行配置需要绝对路径")
 	}
-	legacy := filepath.Join(filepath.Dir(configPath), "library")
+	adjacent := filepath.Join(filepath.Dir(configPath), "library")
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return legacy, nil
+		return adjacent, nil
 	}
 	canonicalHome, err := prospectivePath(home)
 	if err != nil {
 		if filepath.Clean(configPath) != filepath.Join(home, defaultRuntimeConfigRelativePath) {
-			return legacy, nil
+			return adjacent, nil
 		}
 		return "", err
 	}
 	configPath = filepath.Clean(configPath)
 	if configPath != filepath.Join(home, defaultRuntimeConfigRelativePath) && configPath != filepath.Join(canonicalHome, defaultRuntimeConfigRelativePath) {
-		return legacy, nil
+		return adjacent, nil
 	}
 	parent := filepath.Join(canonicalHome, ".memlane")
 	return filepath.Join(parent, "library-native"), checkDefaultStoreParent(parent)
@@ -59,6 +59,9 @@ func CheckProspectiveStoreLocation(componentRoot, configPath string) error {
 	}
 	store, err := ProspectiveStoreRoot(configPath)
 	if err != nil {
+		return err
+	}
+	if err := checkNativeStoreLocation(store); err != nil {
 		return err
 	}
 	return validateComponentLocation(root, store)

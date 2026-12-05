@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -104,9 +103,6 @@ func TestVerifyConnectionRequiresPostActivationEvidence(t *testing.T) {
 	f.row.Capture.State = "healthy"
 	f.leaveFirstSetup()
 	f.command(ExitOK, args...)
-	f.row.AwaitingPostUpgradeReceipt = true
-	checkHuman()
-	f.row.AwaitingPostUpgradeReceipt = false
 	for _, state := range []string{"awaiting_generation_activation", "waiting_session", "waiting_for_first_session", "awaiting_first_session", "permission_pending", "check_failed"} {
 		f.row.Capture = &controlplane.AgentCaptureState{State: state}
 		checkHuman()
@@ -1090,78 +1086,6 @@ func TestHealthyConnectionValidatesExplicitReviewedSHA(t *testing.T) {
 	failIf(t, previews != 4 || f.writes != 0, "unexpected reviewed connection requests: previews=%d writes=%d", previews, f.writes)
 	if _, err := os.Lstat(f.ops); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("healthy connection created an operation journal: %v", err)
-	}
-}
-
-func TestCorruptUpgradeReceiptDoesNotHideOwnerStatus(t *testing.T) {
-	t.Parallel()
-	for _, mode := range []string{"fixture", "real inspector"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
-			f := newFixture(t)
-			receiptPath, err := bootstrap.RuntimeUpgradeReceiptPath(f.root, f.config)
-			requireNoError(t, err)
-			corrupt := []byte(`{"token":"corrupt-receipt-canary",`)
-			writeFile(t, receiptPath, corrupt)
-			f.owner.UpgradeReceiptError = "fixture-receipt-canary"
-			if mode == "real inspector" {
-				f.owner.State = "stopped"
-				f.r.InspectOwnerStatusFn = bootstrap.InspectOwnerRuntimeStatus
-				for _, tc := range []struct {
-					args []string
-					exit int
-				}{
-					{[]string{"doctor"}, ExitActionRequired},
-					{[]string{"stop", "--dry-run"}, ExitOK},
-					{[]string{"repair", "stale-daemon", "--dry-run"}, ExitOK},
-				} {
-					e := f.command(tc.exit, tc.args...)
-					failIf(t, e.Daemon.State != "stopped" || hasBlocker(e, "upgrade_receipt_unreadable"), "%v did not report the stopped owner: %+v", tc.args, e)
-				}
-			}
-			t.Run("live owner", func(t *testing.T) {
-				f.t = t
-				const oldHash = "1111111111111111"
-				fingerprint := testFingerprint
-				f.owner.State, f.owner.RunningRuntimeHash = "stale_runtime", oldHash
-				f.owner.StaleVersionDetected = true
-				if mode == "real inspector" {
-					pid := os.Getpid()
-					started, err := supervisor.ProcessStartTime(t.Context(), pid)
-					if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-						t.Skipf("process inspection unavailable in sandbox: %v", err)
-					}
-					requireNoError(t, err)
-					oldRuntime := filepath.Join(filepath.Dir(receiptPath), "runtime-"+oldHash)
-					requireNoError(t, os.MkdirAll(oldRuntime, 0700))
-					lock, err := supervisor.AcquireOwner(f.store)
-					requireNoError(t, err)
-					defer lock.Release()
-					defer lock.RemoveRecord()
-					record := supervisor.OwnerRecord{
-						PID: pid, Started: started, Phase: "ready", Config: f.config,
-						OfficialData: f.store, ResourcesDir: oldRuntime, ResourcesHash: oldHash,
-						ProjectControlURL: f.doc.Control.URL,
-					}
-					requireNoError(t, lock.WriteRecord(record))
-					fingerprint = supervisor.OwnerFingerprint(record)
-				}
-				for _, tc := range []struct {
-					args    []string
-					blocker string
-				}{
-					{[]string{"doctor"}, "stale_daemon_runtime"},
-					{[]string{"stop", "--dry-run"}, "daemon_stop_confirmation_required"},
-					{[]string{"repair", "stale-daemon", "--dry-run"}, "stale_daemon_runtime"},
-				} {
-					e := f.command(ExitActionRequired, tc.args...)
-					failIf(t, !hasBlocker(e, tc.blocker) || hasBlocker(e, "owner_status_unavailable") ||
-						e.Daemon.State != "stale_runtime" || !e.Daemon.OwnerLocked || e.Daemon.OwnerFingerprint != fingerprint ||
-						e.Daemon.RunningRuntimeHash != oldHash || !e.Daemon.StaleVersionDetected, "%v lost live status: %+v", tc.args, e)
-				}
-				failIf(t, f.writes != 0 || !bytes.Equal(corrupt, readTestFile(t, receiptPath)), "inspection mutated the corrupt receipt or sent a mutating request")
-			})
-		})
 	}
 }
 

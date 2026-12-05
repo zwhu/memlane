@@ -5,7 +5,6 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
@@ -32,7 +31,7 @@ func (s *session) localOptions() (bootstrap.EnvironmentOptions, error) {
 		}
 		within := func(parent, path string) bool {
 			rel, err := filepath.Rel(parent, path)
-			return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+			return err == nil && filepath.IsLocal(rel)
 		}
 		if within(s.root, store) || within(store, s.root) {
 			return opts, errUnsafePath
@@ -77,7 +76,6 @@ func (s *session) inspectOwner() (bootstrap.OwnerRuntimeStatus, bool) {
 		s.Block(ExitFatal, "owner_status_unavailable")
 		return owner, false
 	}
-	// Upgrade receipt errors affect verification evidence only. Keep reporting live owner state.
 	s.Daemon.State = cmp.Or(cli.Known(owner.State, "stopped", "starting", "ready", "stale_runtime", "stale_owner", "mismatch", "unknown"), "unknown")
 	s.Daemon.OwnerLocked = owner.OwnerLocked
 	s.Daemon.OwnerFingerprint = cli.SafeHash(owner.OwnerFingerprint, false)
@@ -123,7 +121,7 @@ func (s *session) requireClient() *controlplane.Client {
 		return client
 	}
 	switch {
-	case owner.State == "starting" || owner.OwnerPhase == "starting":
+	case ownerStarting(owner):
 		s.Busy("daemon_starting")
 	case owner.State == "mismatch":
 		s.Block(ExitNeedsReview, "owner_mismatch")

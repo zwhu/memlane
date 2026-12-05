@@ -44,9 +44,6 @@ func (s *session) doctor() {
 		if owner.State != "stopped" {
 			s.ownerAdvice(owner)
 		}
-		if !owner.DeveloperCheckout {
-			s.inspectUpgradeCleanup(owner)
-		}
 	}
 	ops, opsOK := s.pendingOperations()
 	client := s.liveClient(owner)
@@ -61,23 +58,18 @@ func (s *session) doctor() {
 			s.Block(ExitNeedsReview, "deferred_setup_receipt_unavailable")
 		}
 	}
-	genOK := false
+	var genOK bool
 	controlCoveredHosts := map[string]bool{}
 	if client != nil && s.config.Control.PluginDir != "" {
 		dir, ok := s.readConnectionDirectory(client, false)
 		if ok {
 			s.showConnections(dir)
 			for _, row := range dir.Connections {
-				if isAgent(row.Kind) {
-					controlCoveredHosts[row.Kind] = true
-				}
-				if !isAgent(row.Kind) || !s.wantsAgent(row.Kind) {
+				if !isAgent(row.Kind) {
 					continue
 				}
-				needsActivation := unprepared(row.Status) || oneOf(row.Status, "prepared", "ready_to_activate")
-				inScope := s.has("agent") || slices.Contains(s.Environment.SelectedAgents, row.Kind) ||
-					(s.Environment.StoreMode == "first_install_setup" && row.Detected && captureMonitoredHost(row.Kind))
-				if row.NeedsHookRepair || rowNeedsHookTrust(row) || unknownConnection(row.Status) || s.activationPending(row) || (needsActivation && inScope) {
+				controlCoveredHosts[row.Kind] = true
+				if s.wantsAgent(row.Kind) && s.needsConnectionAdvice(row) {
 					s.connectionOutcome(row, false)
 				}
 			}
@@ -113,22 +105,31 @@ func (s *session) doctor() {
 	if client != nil && s.config.Control.PluginDir == "" {
 		s.attachHookReceipts(client, hosts, false)
 	}
-	if (client == nil || genOK) && len(s.Generation.AvailableBridges) == 0 && s.Generation.Active == nil {
-		detected := s.Generation.DetectedUnconfiguredCLIs
-		recommendations := bootstrap.RecommendedProcessingCLIs()
-		if len(detected) == 0 {
-			s.Generation.RecommendedProcessingCLIs = recommendations
-			s.Generation.MissingProcessingCLIHint = processingHint
-			return
-		}
-		s.Generation.MissingProcessingCLIHint = fmt.Sprintf(unconfiguredProcessingHintFormat, strings.Join(detected, "、"))
-		for _, rec := range recommendations {
-			if slices.Contains(detected, rec.Kind) {
-				rec.InstallCommand = ""
-				s.recommendProcessingCLI(rec)
-			}
+	if (client != nil && !genOK) || len(s.Generation.AvailableBridges) > 0 || s.Generation.Active != nil {
+		return
+	}
+	detected := s.Generation.DetectedUnconfiguredCLIs
+	if len(detected) == 0 {
+		s.Generation.RecommendedProcessingCLIs = bootstrap.RecommendedProcessingCLIs()
+		s.Generation.MissingProcessingCLIHint = processingHint
+		return
+	}
+	s.Generation.MissingProcessingCLIHint = fmt.Sprintf(unconfiguredProcessingHintFormat, strings.Join(detected, "、"))
+	for _, rec := range bootstrap.RecommendedProcessingCLIs() {
+		if slices.Contains(detected, rec.Kind) {
+			rec.InstallCommand = ""
+			s.recommendProcessingCLI(rec)
 		}
 	}
+}
+
+func (s *session) needsConnectionAdvice(row controlplane.AgentConnection) bool {
+	if row.NeedsHookRepair || rowNeedsHookTrust(row) || unknownConnection(row.Status) || activationPending(row) {
+		return true
+	}
+	inScope := s.has("agent") || slices.Contains(s.Environment.SelectedAgents, row.Kind) ||
+		s.Environment.StoreMode == "first_install_setup" && row.Detected && captureMonitoredHost(row.Kind)
+	return inScope && (unprepared(row.Status) || oneOf(row.Status, "prepared", "ready_to_activate"))
 }
 
 func (s *session) gatewayGeneration(client *controlplane.Client) bool {
@@ -162,16 +163,6 @@ func (s *session) gatewayGeneration(client *controlplane.Client) bool {
 	return true
 }
 
-func (s *session) inspectUpgradeCleanup(owner bootstrap.OwnerRuntimeStatus) {
-	plan, err := s.PlanUpgradeCleanupFn(s.upgradeCleanupOptions(owner))
-	if err != nil || !plan.NeedsCleanup {
-		return
-	}
-	s.Artifacts.UpgradeCleanup = upgradeCleanupSummaryFromPlan(plan)
-	s.Block(ExitActionRequired, "legacy_upgrade_artifacts_present")
-	s.action(readOnly, "repair", "upgrade", "--dry-run")
-}
-
 func (s *session) inspectHostConflicts(hosts []agents.DetectedHost) {
 	for _, host := range hosts {
 		if !host.Detected || hooks.CanonicalHost(host.Kind) == "" || !filepath.IsAbs(host.ProfileDir) ||
@@ -184,7 +175,7 @@ func (s *session) inspectHostConflicts(hosts []agents.DetectedHost) {
 			continue
 		}
 		if report.Blocked {
-			s.showHookConflict(host, report)
+			s.showHookConflict(host, &report)
 			continue
 		}
 		if len(report.ManagedLegacy) == 0 {
@@ -195,11 +186,7 @@ func (s *session) inspectHostConflicts(hosts []agents.DetectedHost) {
 		if ok {
 			result, err := s.InstallHostConfigFn(opts)
 			if result.Blocked || errors.Is(err, hooks.ErrConflictBlocked) {
-				if result.Conflicts != nil {
-					s.showHookConflict(host, *result.Conflicts)
-				} else {
-					s.Block(ExitPreflightBlocked, "third_party_cognee_conflict")
-				}
+				s.showHookConflict(host, result.Conflicts)
 				continue
 			}
 			if err == nil && len(result.Previews) == 0 {
@@ -212,24 +199,18 @@ func (s *session) inspectHostConflicts(hosts []agents.DetectedHost) {
 			}
 		}
 		s.Block(ExitActionRequired, "hook_repair_required")
-		if host.Kind == agents.HostTraeIDE {
-			s.action(readOnly, "repair", "trae-hooks", "--dry-run")
-		} else {
+		if host.Kind != agents.HostTraeIDE {
 			s.action(readOnly, "connect", "--agent", host.Kind, "--dry-run")
+			continue
 		}
+		s.action(readOnly, "repair", "trae-hooks", "--dry-run")
 	}
 }
 
 func (s *session) inspectHostHookTrust(baseCtx context.Context, hosts []agents.DetectedHost, controlCovered map[string]bool) {
-	type probeTarget struct {
-		host      agents.DetectedHost
-		hookPaths []string
-	}
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	var targets []probeTarget
-	for _, host := range hosts {
+	reports := make([]agents.HostHookTrustReport, len(hosts))
+	var wg sync.WaitGroup
+	for i, host := range hosts {
 		if !host.Detected || !supportsHookTrust(host.Kind) || !filepath.IsAbs(host.ProfileDir) ||
 			!s.wantsAgent(host.Kind) || controlCovered[host.Kind] {
 			continue
@@ -243,44 +224,23 @@ func (s *session) inspectHostHookTrust(baseCtx context.Context, hosts []agents.D
 		if !agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, hookPaths, s.hookBinaryPath(host)) {
 			continue
 		}
-		targets = append(targets, probeTarget{host: host, hookPaths: hookPaths})
-	}
-	if len(targets) == 0 {
-		return
-	}
-
-	reports := make([]agents.HostHookTrustReport, len(targets))
-	var wg sync.WaitGroup
-	for i, target := range targets {
 		wg.Go(func() {
 			probeCtx, cancel := context.WithTimeout(baseCtx, doctorHookTrustProbeTimeout)
 			defer cancel()
-			reports[i] = s.probeHookTrust(probeCtx, target.host, target.hookPaths)
+			reports[i] = s.probeHookTrust(probeCtx, host, hookPaths)
 		})
 	}
 	wg.Wait()
 
-	for i, target := range targets {
-		report := reports[i]
+	for i, report := range reports {
 		if !report.NeedsTrust() {
 			continue
 		}
 		for j := range s.Connections.Hosts {
-			if s.Connections.Hosts[j].Kind == target.host.Kind {
+			if s.Connections.Hosts[j].Kind == hosts[i].Kind {
 				s.Connections.Hosts[j].recordHookTrust(report)
 			}
 		}
-		s.hookTrustAdvice(target.host.Kind, report.UntrustedCount, report.ModifiedCount, report.DisabledCount)
+		s.hookTrustAdvice(hosts[i].Kind, report.UntrustedCount, report.ModifiedCount, report.DisabledCount)
 	}
-}
-
-func supportsHookTrust(kind string) bool {
-	return kind == agents.HostCodex || kind == agents.HostTraeX
-}
-
-func (h *hostSummary) recordHookTrust(report agents.HostHookTrustReport) {
-	h.NeedsHookTrust = true
-	h.UntrustedHookCount = report.UntrustedCount
-	h.ModifiedHookCount = report.ModifiedCount
-	h.DisabledHookCount = report.DisabledCount
 }

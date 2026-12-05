@@ -35,7 +35,7 @@ func FirstInitializationComplete(configPath string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if generation.Schema != 2 && !(generation.sqlite && generation.Schema == 1) {
+	if !generation.supportedSchema() {
 		return false, errors.New("首次提炼配置格式不同")
 	}
 	if generation.Active == nil {
@@ -46,6 +46,7 @@ func FirstInitializationComplete(configPath string) (bool, error) {
 		if row.Revision == generation.Active.Revision &&
 			(generation.sqlite || row.Profile.Mode == config.GenerationMode && row.Profile.Model == config.Model) {
 			applied = true
+			break
 		}
 	}
 	if !applied {
@@ -137,7 +138,7 @@ func SaveFirstWizardState(configPath string, step int, stage string) error {
 	if !validWizardStage(stage) {
 		return errors.New("无效的首次配置阶段")
 	}
-	config, err := loadFirstRuntimeConfig(configPath)
+	config, err := loadWritableRuntimeConfig(configPath)
 	if err != nil {
 		return err
 	}
@@ -163,7 +164,7 @@ func FirstMemoryGuideSince(configPath string) (time.Time, error) {
 }
 
 func DismissFirstMemoryGuide(configPath string, since time.Time) error {
-	config, err := loadFirstRuntimeConfig(configPath)
+	config, err := loadWritableRuntimeConfig(configPath)
 	if err != nil {
 		return err
 	}
@@ -188,7 +189,7 @@ type firstSetupDeferredReceipt struct {
 }
 
 func SaveFirstSetupDeferred(configPath string) error {
-	config, err := loadFirstRuntimeConfig(configPath)
+	config, err := loadWritableRuntimeConfig(configPath)
 	if err != nil {
 		return err
 	}
@@ -215,7 +216,7 @@ func FirstSetupDeferred(configPath string) (bool, error) {
 }
 
 func ClearFirstSetupDeferred(configPath string) error {
-	config, err := loadFirstRuntimeConfig(configPath)
+	config, err := loadWritableRuntimeConfig(configPath)
 	if err != nil {
 		return err
 	}

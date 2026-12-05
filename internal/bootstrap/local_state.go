@@ -42,6 +42,59 @@ func readOptionalJSON[T any](path string) (value T, found bool, err error) {
 	return value, err == nil, err
 }
 
+func writeFirstRuntimeJSON(path string, doc any) error {
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return aiinstaller.AtomicPrivateFile(path, raw)
+}
+
+func jsonString(raw json.RawMessage) (string, bool) {
+	var value string
+	ok := len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &value) == nil
+	return value, ok
+}
+
+func readJSONObject(path string) (map[string]json.RawMessage, error) {
+	doc, err := readJSON[map[string]json.RawMessage](path)
+	if err != nil {
+		return nil, err
+	}
+	if doc == nil {
+		return nil, errors.New("首次启用状态文件必须为 JSON 对象")
+	}
+	return doc, nil
+}
+
+func updateActivationJSON(path string, fields map[string]any) error {
+	doc, err := readJSONObject(path)
+	if errors.Is(err, os.ErrNotExist) {
+		doc = make(map[string]json.RawMessage)
+	} else if err != nil {
+		return err
+	}
+	return writeJSONObject(path, doc, fields)
+}
+
+func writeJSONObject(path string, doc map[string]json.RawMessage, fields map[string]any) error {
+	if err := setJSONFields(doc, fields); err != nil {
+		return err
+	}
+	return writeFirstRuntimeJSON(path, doc)
+}
+
+func setJSONFields(doc map[string]json.RawMessage, fields map[string]any) error {
+	for key, value := range fields {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		doc[key] = raw
+	}
+	return nil
+}
+
 // Selections contains user-selected host agent choices and configuration binding
 // metadata, never environment variables, account credentials, memory data, or
 // installation permission.
@@ -64,23 +117,19 @@ func LoadSelections(root, configPath string) (Selections, error) {
 	if err != nil {
 		return Selections{}, err
 	}
-	b, err := aiinstaller.PrivateRead(selectionPath(root, configPath))
-	if err != nil {
-		return Selections{}, err
+	s, err := readJSON[Selections](selectionPath(root, configPath))
+	if err == nil {
+		err = s.validate(configPath)
 	}
-	return decodeSelections(b, configPath)
+	return s, err
 }
 
-func decodeSelections(b []byte, configPath string) (Selections, error) {
-	var s Selections
-	if err := json.Unmarshal(b, &s); err != nil {
-		return s, err
-	}
+func (s *Selections) validate(configPath string) error {
 	if s.Schema != 1 || s.Binding != selectionBinding(configPath) {
-		return s, errors.New("dependency selection binding differs; original file retained")
+		return errors.New("dependency selection binding differs; original file retained")
 	}
 	s.SelectedAgents = NormalizeSelectedAgents(s.SelectedAgents)
-	return s, nil
+	return nil
 }
 
 func SaveSelections(options EnvironmentOptions, configPath string) error {
@@ -108,13 +157,15 @@ func saveSelections(root, configPath string, agents []string, preserveFields boo
 		path := selectionPath(root, configPath)
 		selection := Selections{Schema: 1, Binding: selectionBinding(configPath)}
 		raw, err := aiinstaller.PrivateRead(path)
-		switch {
-		case err == nil:
-			selection, err = decodeSelections(raw, configPath)
-		case errors.Is(err, os.ErrNotExist):
-			err = nil
-		}
-		if err != nil {
+		if err == nil {
+			selection = Selections{}
+			if err := json.Unmarshal(raw, &selection); err != nil {
+				return err
+			}
+			if err := selection.validate(configPath); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if preserveFields || agents != nil {
@@ -125,8 +176,8 @@ func saveSelections(root, configPath string, agents []string, preserveFields boo
 			return writeFirstRuntimeJSON(path, selection)
 		}
 		var doc map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return err
+		if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+			return errors.New("dependency selection must be a JSON object")
 		}
 		fields := map[string]any{"selected_agents_configured": true}
 		delete(doc, "selected_agents")

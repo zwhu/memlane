@@ -2,15 +2,8 @@ package setupcli
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"log"
 	"maps"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -57,11 +50,11 @@ func (s *session) showConnections(dir controlplane.ConnectionsDirectory) {
 		s.Connections.Hosts = append(s.Connections.Hosts, hostSummary{
 			ID: cli.SafeInstanceID(row.ID), Kind: row.Kind, Status: cli.Known(row.Status, connectionStatuses...),
 			Detected: row.Detected, NeedsHookRepair: row.NeedsHookRepair,
-			NeedsHookTrust:             rowNeedsHookTrust(row),
-			UntrustedHookCount:         row.UntrustedHookCount,
-			ModifiedHookCount:          row.ModifiedHookCount,
-			DisabledHookCount:          row.DisabledHookCount,
-			AwaitingPostUpgradeReceipt: row.AwaitingPostUpgradeReceipt, Capabilities: caps,
+			NeedsHookTrust:     rowNeedsHookTrust(row),
+			UntrustedHookCount: row.UntrustedHookCount,
+			ModifiedHookCount:  row.ModifiedHookCount,
+			DisabledHookCount:  row.DisabledHookCount,
+			Capabilities:       caps,
 		})
 	}
 }
@@ -140,7 +133,7 @@ func previewReconcilable(res controlplane.ConnectionOperationReceipt) bool {
 }
 
 func (s *session) pendingAdvice(client *controlplane.Client, op controlplane.UIOperation, dir controlplane.ConnectionsDirectory) {
-	res, err := client.PreviewReconcilePendingOperationFor(s.ctx, op.Operation, op.Profile, op.ConnectionAction())
+	res, err := s.previewPendingConnection(client, op)
 	if err != nil || !previewReconcilable(res) {
 		s.Block(ExitNeedsReview, "pending_connection_operation_ambiguous")
 		s.pendingReviewAdvice(op, dir)
@@ -149,6 +142,10 @@ func (s *session) pendingAdvice(client *controlplane.Client, op controlplane.UIO
 	s.Block(ExitActionRequired, "pending_connection_operation")
 	s.action(readOnly, "repair", "pending-ops", "--operation-id", op.Operation, "--dry-run")
 	s.pendingApplyAdvice(op.Operation)
+}
+
+func (s *session) previewPendingConnection(client *controlplane.Client, op controlplane.UIOperation) (controlplane.ConnectionOperationReceipt, error) {
+	return client.PreviewReconcilePendingOperationFor(s.ctx, op.Operation, op.Profile, op.ConnectionAction())
 }
 
 func (s *session) pendingApplyAdvice(id string) {
@@ -176,21 +173,23 @@ func (s *session) unavailableConnectionTarget(kind string) {
 	s.Block(ExitActionRequired, "connection_target_unavailable")
 
 	var steps []string
-	recommendations := bootstrap.RecommendedProcessingCLIs()
-	if i := slices.IndexFunc(recommendations, func(rec bootstrap.RecommendedProcessingCLI) bool { return rec.Kind == kind }); i >= 0 && kind != "" {
-		recommendation := recommendations[i]
-		s.recommendProcessingCLI(recommendation)
-		install := "运行 " + recommendation.InstallCommand
-		if recommendation.InstallCommand == "" {
-			install = "按 " + recommendation.DocsURL + " 的说明安装"
+	for _, rec := range bootstrap.RecommendedProcessingCLIs() {
+		if rec.Kind != kind {
+			continue
 		}
-		steps = append(steps, "本机未检测到 "+recommendation.DisplayName+"。请"+install+"，安装完成后重新接入 Memlane 记忆采集。")
-		if hint := recommendation.LoginHint; hint != "" {
+		s.recommendProcessingCLI(rec)
+		install := "按 " + rec.DocsURL + " 的说明安装"
+		if rec.InstallCommand != "" {
+			install = "运行 " + rec.InstallCommand
+		}
+		steps = append(steps, "本机未检测到 "+rec.DisplayName+"。请"+install+"，安装完成后重新接入 Memlane 记忆采集。")
+		if hint := rec.LoginHint; hint != "" {
 			steps = append(steps, strings.TrimSuffix(hint, "。")+"。")
 		}
-	} else {
-		name := hostDisplayName(kind)
-		steps = append(steps, "本机未检测到 "+name+"。请先安装，再重新接入 Memlane 记忆采集。")
+		break
+	}
+	if len(steps) == 0 {
+		steps = append(steps, "本机未检测到 "+hostDisplayName(kind)+"。请先安装，再重新接入 Memlane 记忆采集。")
 	}
 	if isAgent(kind) && !s.hasExplicitPaths() {
 		steps = append(steps, "安装完成后运行 connect --agent "+kind+" --dry-run --json 检查接入预览。")
@@ -205,28 +204,30 @@ func (s *session) recommendProcessingCLI(rec bootstrap.RecommendedProcessingCLI)
 }
 
 func (s *session) target(dir controlplane.ConnectionsDirectory, kind string) (controlplane.AgentConnection, bool) {
-	var matches []controlplane.AgentConnection
-	unavailable := false
+	instance := s.get("instance-id")
+	var match controlplane.AgentConnection
+	var unavailable bool
 	for _, row := range dir.Connections {
-		if row.Kind == kind && cli.SafeInstanceID(row.ID) != "" && (!s.has("instance-id") || s.get("instance-id") == row.ID) {
-			if unavailableConnection(row) {
-				unavailable = true
-			} else {
-				matches = append(matches, row)
-			}
+		if row.Kind != kind || cli.SafeInstanceID(row.ID) == "" || instance != "" && instance != row.ID {
+			continue
 		}
+		if unavailableConnection(row) {
+			unavailable = true
+			continue
+		}
+		if match.ID != "" {
+			s.Block(ExitInvalidArguments, "connection_instance_required")
+			return controlplane.AgentConnection{}, false
+		}
+		match = row
 	}
-	switch len(matches) {
-	case 1:
-		return matches[0], true
-	case 0:
-		if unavailable || !s.has("instance-id") {
-			s.unavailableConnectionTarget(kind)
-		} else {
-			s.Block(ExitInvalidArguments, "unknown_connection_target")
-		}
-	default:
-		s.Block(ExitInvalidArguments, "connection_instance_required")
+	if match.ID != "" {
+		return match, true
+	}
+	if unavailable || instance == "" {
+		s.unavailableConnectionTarget(kind)
+	} else {
+		s.Block(ExitInvalidArguments, "unknown_connection_target")
 	}
 	return controlplane.AgentConnection{}, false
 }
@@ -266,7 +267,7 @@ func (s *session) connect() {
 			return
 		}
 	}
-	healthy := phase == "" && s.connectionVerified(row)
+	healthy := phase == "" && connectionVerified(row)
 	if healthy && !s.has("reviewed-sha") {
 		return
 	}
@@ -453,15 +454,16 @@ func (s *session) connectAdvice(row controlplane.AgentConnection, phase, value s
 
 func (s *session) connectionMutation(client *controlplane.Client, id, phase string, rev int64, sha string) (controlplane.ConnectionActionResult, bool) {
 	var res controlplane.ConnectionActionResult
-	kind := "connection_" + strings.ReplaceAll(phase, "-", "_")
-	ok := s.recordMutation(client, id, kind, rev, func(opID string) error {
+	if !oneOf(phase, "prepare", "activate") {
+		s.Block(ExitInvalidArguments, "invalid_arguments")
+		return res, false
+	}
+	ok := s.recordMutation(client, id, "connection_"+phase, rev, func(opID string) error {
 		var err error
-		switch phase {
-		case "prepare":
+		if phase == "prepare" {
 			res, err = client.PrepareConnection(s.ctx, id, rev, opID)
-		case "activate":
+		} else {
 			res, err = client.ActivateConnection(s.ctx, id, rev, opID, sha)
-
 		}
 		return err
 	})
@@ -526,18 +528,18 @@ func hostDisplayName(kind string) string {
 	return kind
 }
 
-func (s *session) activationPending(row controlplane.AgentConnection) bool {
-	if s.connectionVerified(row) {
+func activationPending(row controlplane.AgentConnection) bool {
+	if connectionVerified(row) {
 		return false
 	}
-	return rowNeedsHookTrust(row) || row.AwaitingPostUpgradeReceipt || oneOf(row.Status, "configured_pending_new_session", "environment_receipt_unconfirmed",
+	return rowNeedsHookTrust(row) || oneOf(row.Status, "configured_pending_new_session", "environment_receipt_unconfirmed",
 		"first_install_setup", "awaiting_generation_activation") ||
 		row.Capture != nil && oneOf(row.Capture.State, "awaiting_generation_activation", "waiting_session",
 			"waiting_for_first_session", "awaiting_first_session", "permission_pending", "check_failed", "needs_hook_trust")
 }
 
-func (s *session) connectionVerified(row controlplane.AgentConnection) bool {
-	if row.NeedsHookRepair || rowNeedsHookTrust(row) || row.AwaitingPostUpgradeReceipt || row.Status != "configured_pending_new_session" {
+func connectionVerified(row controlplane.AgentConnection) bool {
+	if row.NeedsHookRepair || rowNeedsHookTrust(row) || row.Status != "configured_pending_new_session" {
 		return false
 	}
 	if captureMonitoredHost(row.Kind) {
@@ -558,13 +560,17 @@ func (s *session) connectionOutcome(row controlplane.AgentConnection, applied bo
 		s.Block(ExitNeedsReview, "connection_state_unknown")
 	case unavailableConnection(row):
 		s.unavailableConnectionTarget(row.Kind)
-	case s.connectionVerified(row):
-	case applied || s.activationPending(row):
-		s.Block(ExitHumanRequired, "connection_receipt_required")
-		s.reloadSteps(row.Kind)
+	case connectionVerified(row):
+	case applied || activationPending(row):
+		s.requireCaptureReceipt(row.Kind)
 	default:
 		s.connectionPreviewAdvice(row.Kind, "connection_not_activated")
 	}
+}
+
+func (s *session) requireCaptureReceipt(kind string) {
+	s.Block(ExitHumanRequired, "connection_receipt_required")
+	s.reloadSteps(kind)
 }
 
 func (s *session) connectionPreviewAdvice(kind, reason string) {
@@ -606,7 +612,7 @@ func (s *session) reloadSteps(kind string) {
 	if kind == "trae_ide" {
 		steps = append(steps, "在 TRAE 的「设置 → Hooks」中确认「全局开关」已开启。")
 	}
-	if kind == agents.HostCodex || kind == agents.HostTraeX {
+	if supportsHookTrust(kind) {
 		name := hostDisplayName(kind)
 		steps = append(steps, "新开或重启 "+name+"；如弹出「Hooks need review」选择「Trust all and continue」，或在 CLI 中输入 /hooks 并选择 Trust all（trust all）确认信任 Memlane Hook。")
 	}
@@ -655,399 +661,33 @@ func (s *session) generation(client *controlplane.Client) bool {
 	return true
 }
 
-func (s *session) hookConflictPolicyFor(host agents.DetectedHost) agents.ConflictPolicy {
-	return hooks.DefaultConflictPolicy(s.syncedOrCurrentHookBinary(host))
-}
-
-func (s *session) localHosts() []agents.DetectedHost {
-	return s.DetectAgentsFn(agents.DiscoveryOptions{Home: s.HomeDir, Environ: s.Environ})
-}
-
-func (s *session) detectedHost(kind string) (agents.DetectedHost, bool) {
-	return findHost(s.localHosts(), func(host agents.DetectedHost) bool {
-		return host.Kind == kind && host.Detected && filepath.IsAbs(host.ProfileDir)
-	})
-}
-
-func findHost(hosts []agents.DetectedHost, match func(agents.DetectedHost) bool) (agents.DetectedHost, bool) {
-	if i := slices.IndexFunc(hosts, match); i >= 0 {
-		return hosts[i], true
-	}
-	return agents.DetectedHost{}, false
-}
-
-func (s *session) useHostHooks(kind string) bool {
-	if s.config.Control.PluginDir == "" || s.has("profile") {
-		return true
-	}
-	_, ok := s.detectedHost(kind)
-	return ok
-}
-
-func (s *session) showHookConflict(host agents.DetectedHost, report agents.ConflictReport) {
-	s.Block(ExitPreflightBlocked, "third_party_cognee_conflict")
-	for _, item := range report.ThirdPartyConflicts {
-		surface := cli.Known(item.Surface, "hook", "plugin", "mcp_server", "extension", "package")
-		name := "名称已隐藏"
-		if conflictEntryName.MatchString(item.EntryName) &&
-			strings.Contains(strings.ToLower(item.EntryName), "cognee") && SanitizeString(item.EntryName, "") == item.EntryName {
-			name = item.EntryName
-		}
-		s.HumanSteps = append(s.HumanSteps, fmt.Sprintf("%s 的 %s 项 %s 与 Memlane 接入冲突。", host.Kind, surface, name))
-	}
-	s.HumanSteps = append(s.HumanSteps, "在宿主配置中检查并停用第三方 Cognee 接入，然后重新运行预览。")
-}
-
-var conflictEntryName = regexp.MustCompile(`^[A-Za-z0-9_.@-]{1,48}$`)
-
-func (s *session) hostHookOptions(host agents.DetectedHost) (hooks.InstallOptions, bool) {
-	root := s.storeRoot()
-	if !filepath.IsAbs(root) || cli.CheckPath(root) != nil || hooks.ValidateGatewayURL(s.config.Control.URL) != nil {
-		return hooks.InstallOptions{}, false
-	}
-	policy := s.hookConflictPolicyFor(host)
-	return hooks.InstallOptions{
-		Host: host.Kind, ProfileDir: host.ProfileDir, HomeDir: s.HomeDir, BinaryPath: s.hookBinaryPath(host),
-		GatewayURL: s.config.Control.URL, KeyFile: hooks.AgentKeyPath(root, host.Kind, host.ProfileDir),
-		MCPConfigPath:  hooks.DefaultHostMCPConfigPath(host.Kind, s.HomeDir),
-		ConflictPolicy: &policy,
-	}, true
-}
-
-func (s *session) previewHostHooks(host agents.DetectedHost) (hooks.InstallOptions, hooks.InstallResult, bool) {
-	opts, ok := s.hostHookOptions(host)
-	if !ok {
-		s.startAdvice("runtime_config_required")
-		return opts, hooks.InstallResult{}, false
-	}
-	report, err := s.ScanConflictsFn(host, *opts.ConflictPolicy)
-	if err != nil {
-		s.Block(ExitNeedsReview, "connection_config_unreadable")
-		return opts, hooks.InstallResult{}, false
-	}
-	if report.Blocked {
-		s.showHookConflict(host, report)
-		return opts, hooks.InstallResult{}, false
-	}
-	res, err := s.InstallHostConfigFn(opts)
-	if !s.hookResultOK(host, res, err) {
-		return opts, res, false
-	}
-	res.Conflicts = &report
-	return opts, res, true
-}
-
-func (s *session) hookResultOK(host agents.DetectedHost, result hooks.InstallResult, err error) bool {
-	if result.Blocked || errors.Is(err, hooks.ErrConflictBlocked) {
-		var report agents.ConflictReport
-		if result.Conflicts != nil {
-			report = *result.Conflicts
-		}
-		s.showHookConflict(host, report)
-		return false
-	}
-	return !s.reject(err != nil, ExitNeedsReview, "connection_config_unreadable")
-}
-
-func hookPreviewSHA(previews []agents.EditPreview, binding ...hooks.HookBindingPlan) string {
-	type digest struct{ Path, Before, After string }
-	rows := make([]digest, 0, len(previews))
-	for _, p := range previews {
-		rows = append(rows, digest{p.Path, p.BeforeSHA256, p.AfterSHA256})
-	}
-	slices.SortFunc(rows, func(a, b digest) int {
-		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Before, b.Before), strings.Compare(a.After, b.After))
-	})
-	data, _ := json.Marshal(rows)
-	if len(binding) > 0 && binding[0].Changed {
-		bindingData, _ := json.Marshal(binding[0])
-		data = append(data, bindingData...)
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-func (s *session) configureHostHooks(kind string, repair bool) {
-	host, ok := s.detectedHost(kind)
-	if profile := s.get("profile"); profile != "" {
-		resolved, err := resolveSafePath(profile)
-		if err != nil {
-			s.Block(ExitFatal, "unsafe_local_path")
-			return
-		}
-		host, ok = agents.DetectedHost{Kind: kind, ProfileDir: resolved, Detected: true}, true
-	}
-	if !ok {
-		s.unavailableConnectionTarget(kind)
+func (s *session) verifyConnections() {
+	client := s.requireClient()
+	if client == nil || !s.loadSelections() {
 		return
 	}
-	opts, res, ok := s.previewHostHooks(host)
+	dir, ok := s.readConnectionDirectory(client, true)
 	if !ok {
 		return
 	}
-	plan, err := s.previewHookBindingChange(host, opts)
-	if err != nil {
-		s.Block(ExitNeedsReview, "hook_binding_update_failed")
-		return
+	targets := controlplane.ConnectionsDirectory{Revision: dir.Revision}
+	missing := slices.Clone(s.Environment.SelectedAgents)
+	if s.has("agent") {
+		missing = []string{s.get("agent")}
 	}
-	sha := hookPreviewSHA(res.ReviewedFiles(), plan)
-	s.Artifacts.ReviewedSHA = sha
-	needsEdit := len(res.Previews) != 0 || plan.Changed
-	if repair {
-		s.Artifacts.HookRepair = &hookRepairSummary{
-			NeedsHookRepair: needsEdit, Repairable: true, PreservedThirdPartyGroups: res.Conflicts.UnrelatedCount,
+	for _, row := range dir.Connections {
+		if !isAgent(row.Kind) || !s.wantsAgent(row.Kind) {
+			continue
+		}
+		if s.has("agent") || row.Detected || row.AgentRegistered || !unprepared(row.Status) && row.Status != "not_detected" && row.Status != "component_unavailable" ||
+			slices.Contains(s.Environment.SelectedAgents, row.Kind) {
+			targets.Connections = append(targets.Connections, row)
+			missing = slices.DeleteFunc(missing, func(kind string) bool { return kind == row.Kind })
+			s.connectionOutcome(row, false)
 		}
 	}
-	if s.applying() && !s.matchReviewedSHA(sha) {
-		return
-	}
-	if !s.applying() {
-		needsReconcile := !needsEdit && s.hookRegistrationNeedsReconcile(host, opts.KeyFile)
-		if needsEdit || needsReconcile {
-			code, args := "connection_confirmation_required", []string{"connect", "--agent", kind}
-			if repair && needsEdit {
-				code, args = "trae_hooks_repair_required", []string{"repair", "trae-hooks"}
-			}
-			s.Block(ExitActionRequired, code)
-			if s.has("profile") {
-				if SanitizeString(s.get("profile"), "") != s.get("profile") {
-					s.HumanSteps = append(s.HumanSteps, "使用原 --profile 参数和本次 reviewed_sha 重新运行 --apply。")
-					return
-				}
-				args = append(args, "--profile", s.get("profile"))
-			}
-			s.action(confirmation, append(args, "--apply", "--reviewed-sha", sha)...)
-		}
-		return
-	}
-	if _, err := hooks.EnsureBoundAgentKey(s.storeRoot(), opts.KeyFile, ""); err != nil {
-		s.Block(ExitFatal, "agent_key_unavailable")
-		return
-	}
-	hostEditFailed := false
-	editHost := func() error {
-		if err := hooks.ApplyHostInstallResult(res); !s.hookResultOK(host, res, err) {
-			hostEditFailed = true
-			return errors.New("host configuration edit failed")
-		}
-		return nil
-	}
-	if plan.Path == "" {
-		if _, err := hooks.ValidateBoundKeyFile(s.storeRoot(), opts.KeyFile); err != nil {
-			s.Block(ExitFatal, "agent_key_unavailable")
-			return
-		}
-		if editHost() != nil {
-			return
-		}
-	} else if _, err := plan.Apply(editHost); err != nil {
-		if errors.Is(err, hooks.ErrHookBindingChanged) {
-			s.Block(ExitPreflightBlocked, "reviewed_sha_mismatch")
-		} else if !hostEditFailed {
-			s.Block(ExitNeedsReview, "hook_binding_update_failed")
-		}
-		return
-	}
-	if repair {
-		s.Artifacts.HookRepair.Repaired = needsEdit
-		s.Artifacts.HookRepair.NeedsHookRepair = false
-	}
-	// Best-effort install managed memlane-recall SKILL.md without blocking hook/MCP setup.
-	if _, skillErr := hooks.InstallHostSkill(hooks.SkillInstallOptions{HomeDir: s.HomeDir}); skillErr != nil {
-		log.Printf("memlane-recall skill install skipped: %v", skillErr)
-	}
-	registered := s.registerHookAgent(host, opts.KeyFile)
-	if needsEdit || !registered {
-		s.Block(ExitHumanRequired, "connection_receipt_required")
-		s.reloadSteps(kind)
-	}
-}
-
-func (s *session) previewHookBindingChange(host agents.DetectedHost, opts hooks.InstallOptions) (hooks.HookBindingPlan, error) {
-	if host.Kind == agents.HostPi {
-		return hooks.HookBindingPlan{}, nil
-	}
-	bindingPath, err := hooks.ResolveBindingFilePath(s.HomeDir, s.Environ)
-	if err != nil {
-		return hooks.HookBindingPlan{}, err
-	}
-	return hooks.PlanHookBindingUpsert(bindingPath, s.storeRoot(), opts.GatewayURL, []hooks.HookBindingUpdate{hooks.NewHookBindingUpdate(opts, s.hookAgentID(host, opts.KeyFile), hooks.ManagedHooksVersion)}, false)
-}
-
-func (s *session) hookRegistrationNeedsReconcile(host agents.DetectedHost, keyFile string) bool {
-	id := hookIDFromKeyFile(keyFile)
-	for _, row := range s.hookConnections() {
-		matchesProfile := matchesHookProfile(host, row)
-		if matchesProfile || row.ID == id && row.Kind == host.Kind {
-			return row.NeedsHookRepair || (row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch") ||
-				(strings.TrimSpace(host.ProfileDir) != "" && strings.TrimSpace(row.Profile) != "" &&
-					!matchesProfile)
-		}
-	}
-	return false
-}
-
-func matchesHookProfile(host agents.DetectedHost, row controlplane.AgentConnection) bool {
-	_, profile := hooks.CanonicalHookProfileKey(host.ProfileDir)
-	_, registeredProfile := hooks.CanonicalHookProfileKey(row.Profile)
-	return row.AgentRegistered && row.Kind == host.Kind && profile != "" && registeredProfile == profile
-}
-
-func (s *session) hookAgentID(host agents.DetectedHost, keyFile string) string {
-	for _, row := range s.hookConnections() {
-		if matchesHookProfile(host, row) {
-			return row.ID
-		}
-	}
-	return hookIDFromKeyFile(keyFile)
-}
-
-func hookIDFromKeyFile(keyFile string) string {
-	return strings.TrimSuffix(filepath.Base(keyFile), ".token")
-}
-
-func (s *session) hookConnections() []controlplane.AgentConnection {
-	if owner, ok := s.inspectOwner(); ok {
-		if client := s.liveClient(owner); client != nil {
-			var directory controlplane.ConnectionsDirectory
-			if err := client.Request(s.ctx, "GET", "/api/connections", nil, &directory); err == nil {
-				return directory.Connections
-			}
-		}
-	}
-	return nil
-}
-
-// Registration grants the Agent a principal with default access set to none.
-func (s *session) registerHookAgent(host agents.DetectedHost, keyFile string) bool {
-	owner, ok := s.inspectOwner()
-	if !ok {
-		return false
-	}
-	client := s.liveClient(owner)
-	if client == nil {
-		s.HumanSteps = append(s.HumanSteps, "启动 Memlane 服务后，重新预览并确认接入，以登记 Agent 身份。")
-		return false
-	}
-	id := s.hookAgentID(host, keyFile)
-	var directory struct {
-		Agents []struct {
-			ID        string `json:"id"`
-			Kind      string `json:"kind"`
-			Archived  bool   `json:"archived"`
-			RetiredAt string `json:"retired_at"`
-		} `json:"registered_agents"`
-	}
-	if err := client.Request(s.ctx, "GET", "/api/agents", nil, &directory); err != nil {
-		return false
-	}
-	request := map[string]any{"id": id, "kind": host.Kind, "key_file": keyFile, "host_profile": host.ProfileDir, "reconcile": true}
-	reconcile := false
-	for _, row := range directory.Agents {
-		if row.ID == id {
-			if row.Kind != host.Kind || row.Archived || row.RetiredAt != "" {
-				return false
-			}
-			reconcile = true
-			break
-		}
-	}
-	if err := client.Request(s.ctx, "POST", "/api/agents", request, nil); err != nil {
-		s.HumanSteps = append(s.HumanSteps, "Memlane 尚未确认 Agent 登记，请检查服务后重新预览接入。")
-		return false
-	}
-	return reconcile
-}
-
-func (s *session) verifyHostHooks() {
-	if !s.loadSelections() {
-		return
-	}
-	targets := s.Environment.SelectedAgents
-	if kind := s.get("agent"); kind != "" {
-		targets = []string{kind}
-	} else if len(targets) == 0 {
-		for _, host := range s.localHosts() {
-			if host.Detected && hooks.CanonicalHost(host.Kind) != "" {
-				targets = append(targets, host.Kind)
-			}
-		}
-	}
-	if len(targets) == 0 {
+	s.showConnections(targets)
+	if len(targets.Connections) == 0 || len(missing) > 0 {
 		s.Block(ExitActionRequired, "connection_target_unavailable")
-	}
-	var verifiedHosts []agents.DetectedHost
-	for _, kind := range targets {
-		host, ok := s.detectedHost(kind)
-		if !ok || hooks.CanonicalHost(kind) == "" {
-			s.unavailableConnectionTarget(kind)
-			continue
-		}
-		opts, result, ok := s.previewHostHooks(host)
-		if !ok {
-			continue
-		}
-		plan, bindingErr := s.previewHookBindingChange(host, opts)
-		needsRepair := len(result.Previews) != 0 || bindingErr != nil || plan.Changed
-		summary := hostSummary{
-			Kind: kind, Detected: true, NeedsHookRepair: needsRepair,
-		}
-		if needsRepair {
-			s.Connections.Hosts = append(s.Connections.Hosts, summary)
-			s.connectionPreviewAdvice(kind, "connection_confirmation_required")
-			continue
-		}
-		if supportsHookTrust(kind) {
-			hookPaths, _ := agents.HookTrustConfigFiles(kind, host.ProfileDir)
-			report := s.probeHookTrust(s.ctx, host, hookPaths)
-			if report.NeedsTrust() {
-				summary.recordHookTrust(report)
-				s.hookTrustAdvice(kind, report.UntrustedCount, report.ModifiedCount, report.DisabledCount)
-			}
-		}
-		verifiedHosts = append(verifiedHosts, host)
-		s.Connections.Hosts = append(s.Connections.Hosts, summary)
-	}
-	if len(verifiedHosts) > 0 {
-		if client := s.requireClient(); client != nil {
-			s.attachHookReceipts(client, verifiedHosts, true)
-		}
-	}
-}
-
-// attachHookReceipts joins the local Hook configuration with evidence from the
-// same registered Agent. Another profile of the same kind may also be active.
-func (s *session) attachHookReceipts(client *controlplane.Client, hosts []agents.DetectedHost, verify bool) {
-	if len(s.Connections.Hosts) == 0 {
-		return
-	}
-	directory, err := client.Connections(s.ctx, verify)
-	if err != nil {
-		if verify {
-			s.controlOK(err)
-		}
-		return
-	}
-	for i := range s.Connections.Hosts {
-		out := &s.Connections.Hosts[i]
-		if !out.Detected || out.NeedsHookRepair || out.NeedsHookTrust {
-			continue
-		}
-		host, _ := findHost(hosts, func(h agents.DetectedHost) bool { return h.Kind == out.Kind })
-		for _, row := range directory.Connections {
-			if !matchesHookProfile(host, row) {
-				continue
-			}
-			out.ID = cli.SafeInstanceID(row.ID)
-			out.Status = cli.Known(row.Status, connectionStatuses...)
-			if row.Capture != nil && row.Capture.State == "healthy" && !row.NeedsHookRepair && !rowNeedsHookTrust(row) && !row.AwaitingPostUpgradeReceipt {
-				out.Status = "connected"
-			}
-			break
-		}
-		if verify && out.Status != "connected" {
-			s.Block(ExitHumanRequired, "connection_receipt_required")
-			s.reloadSteps(out.Kind)
-		}
 	}
 }

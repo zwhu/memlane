@@ -40,33 +40,28 @@ type firstRuntimeOptions struct {
 	logLimitBytes     int64
 	monitorInterval   time.Duration
 	readyPollInterval time.Duration
-	healthFailureMax  int
-	healthTimeout     time.Duration
 	stopGrace         time.Duration
 	killWait          time.Duration
 }
 
 func defaultFirstRuntimeOptions() firstRuntimeOptions {
 	return firstRuntimeOptions{
-		logLimitBytes:     supervisor.DefaultLogLimitBytes,
-		monitorInterval:   time.Second,
 		readyPollInterval: 150 * time.Millisecond,
-		healthFailureMax:  3,
-		healthTimeout:     3 * time.Second,
 		stopGrace:         10 * time.Second,
 		killWait:          3 * time.Second,
 	}
 }
 
-// FirstRuntimeHandle exposes the supervisor handle and explicit graceful shutdown hook
-// for a first-runtime instance. Callers retain full control over when to terminate
-// (for example, explicit application quit rather than macOS window close/hide).
+func (opts firstRuntimeOptions) stopOwner(ctx context.Context, root, config string) error {
+	return supervisor.StopVerifiedOwner(ctx, root, config, opts.stopGrace, opts.killWait)
+}
+
+// FirstRuntimeHandle supports inspection and explicit shutdown of a supervised runtime.
 type FirstRuntimeHandle struct {
 	configPath string
 	storeRoot  string
 	attached   bool
-	stopGrace  time.Duration
-	killWait   time.Duration
+	options    firstRuntimeOptions
 	sup        *supervisor.Supervisor
 
 	mu                sync.Mutex
@@ -87,9 +82,7 @@ func (h *FirstRuntimeHandle) Snapshot() supervisor.SupervisorSnapshot {
 	return h.sup.Snapshot()
 }
 
-// Shutdown performs an idempotent explicit graceful shutdown (reverse-order SIGTERM -> SIGKILL
-// for owned handles, or verified same-store owner shutdown for attached handles), cancels any
-// in-flight startup wait, and unregisters the handle.
+// Shutdown cancels startup and stops the supervised process group or verified external owner.
 func (h *FirstRuntimeHandle) Shutdown(ctx context.Context) error {
 	if h == nil {
 		return nil
@@ -104,7 +97,7 @@ func (h *FirstRuntimeHandle) Shutdown(ctx context.Context) error {
 	h.mu.Unlock()
 
 	firstRuntimeHandles.unregister(h)
-	if h.sup != nil {
+	if h.Owned() {
 		h.sup.MarkStopping()
 	}
 	if cancel != nil {
@@ -114,16 +107,16 @@ func (h *FirstRuntimeHandle) Shutdown(ctx context.Context) error {
 		return h.sup.Stop(ctx)
 	}
 	if h.attached && h.storeRoot != "" && h.configPath != "" {
-		return supervisor.StopVerifiedOwner(ctx, h.storeRoot, h.configPath, h.stopGrace, h.killWait)
+		return h.options.stopOwner(ctx, h.storeRoot, h.configPath)
 	}
 	return nil
 }
 
 type runtimeHandleRegistry struct {
+	locks          sync.Map // canonical store -> *sync.Mutex
 	mu             sync.Mutex
 	handles        map[string]*FirstRuntimeHandle
 	active         map[*FirstRuntimeHandle]struct{}
-	locks          map[string]*sync.Mutex
 	nextStartupID  uint64
 	startupCancels map[uint64]context.CancelFunc
 }
@@ -131,19 +124,12 @@ type runtimeHandleRegistry struct {
 var firstRuntimeHandles = &runtimeHandleRegistry{
 	handles:        make(map[string]*FirstRuntimeHandle),
 	active:         make(map[*FirstRuntimeHandle]struct{}),
-	locks:          make(map[string]*sync.Mutex),
 	startupCancels: make(map[uint64]context.CancelFunc),
 }
 
 func (r *runtimeHandleRegistry) storeMutex(canonicalStore string) *sync.Mutex {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	m := r.locks[canonicalStore]
-	if m == nil {
-		m = &sync.Mutex{}
-		r.locks[canonicalStore] = m
-	}
-	return m
+	mutex, _ := r.locks.LoadOrStore(canonicalStore, new(sync.Mutex))
+	return mutex.(*sync.Mutex)
 }
 
 func (r *runtimeHandleRegistry) get(canonicalStore string) *FirstRuntimeHandle {
@@ -152,16 +138,11 @@ func (r *runtimeHandleRegistry) get(canonicalStore string) *FirstRuntimeHandle {
 	return r.handles[canonicalStore]
 }
 
-func (r *runtimeHandleRegistry) register(h *FirstRuntimeHandle, replace bool) {
-	if h == nil || h.storeRoot == "" {
-		return
-	}
+func (r *runtimeHandleRegistry) register(h *FirstRuntimeHandle) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.active[h] = struct{}{}
-	if replace || r.handles[h.storeRoot] == nil {
-		r.handles[h.storeRoot] = h
-	}
+	r.handles[h.storeRoot] = h
 }
 
 func (r *runtimeHandleRegistry) unregister(h *FirstRuntimeHandle) {
@@ -171,24 +152,8 @@ func (r *runtimeHandleRegistry) unregister(h *FirstRuntimeHandle) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.active, h)
-	if h.storeRoot != "" && r.handles[h.storeRoot] == h {
+	if r.handles[h.storeRoot] == h {
 		delete(r.handles, h.storeRoot)
-	}
-}
-
-func (r *runtimeHandleRegistry) all() []*FirstRuntimeHandle {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	// Every preferred handle is also registered as active.
-	return slices.Collect(maps.Keys(r.active))
-}
-
-func (r *runtimeHandleRegistry) cancelAllStartups() {
-	r.mu.Lock()
-	cancels := slices.Collect(maps.Values(r.startupCancels))
-	r.mu.Unlock()
-	for _, fn := range cancels {
-		fn()
 	}
 }
 
@@ -219,10 +184,7 @@ func canonicalRuntimePath(path string) string {
 		return ""
 	}
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
-	}
-	if abs, err := filepath.Abs(path); err == nil {
-		return abs
+		return resolved
 	}
 	return filepath.Clean(path)
 }
@@ -231,8 +193,14 @@ func canonicalRuntimePath(path string) string {
 // every owned or attached supervised runtime tracked by this process.
 // Intended as the explicit-quit shutdown hook for desktop callers.
 func ShutdownAllFirstRuntimes(ctx context.Context) error {
-	firstRuntimeHandles.cancelAllStartups()
-	handles := firstRuntimeHandles.all()
+	registry := firstRuntimeHandles
+	registry.mu.Lock()
+	cancels := slices.Collect(maps.Values(registry.startupCancels))
+	handles := slices.Collect(maps.Keys(registry.active))
+	registry.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	var errs []error
 	for _, h := range handles {
 		errs = append(errs, h.Shutdown(ctx))
@@ -273,8 +241,10 @@ func ShutdownExternalRuntime(ctx context.Context, configPath string) error {
 	if _, statErr := os.Stat(cfg.Root); errors.Is(statErr, os.ErrNotExist) {
 		return nil
 	}
-	opts := defaultFirstRuntimeOptions()
-	return supervisor.StopVerifiedOwner(ctx, cfg.Root, configPath, opts.stopGrace, opts.killWait)
+	if err := checkNativeStoreLocation(cfg.Root); err != nil {
+		return err
+	}
+	return defaultFirstRuntimeOptions().stopOwner(ctx, cfg.Root, configPath)
 }
 
 func buildRecoverOptions(config firstRuntimeConfig, configPath string) supervisor.RecoverOptions {
@@ -298,22 +268,29 @@ func buildRecoverOptions(config firstRuntimeConfig, configPath string) superviso
 // RecoverFirstRuntimeOwner safely archives a stale .memlane-dev-owner.json receipt
 // after confirming via internal/supervisor that no recorded process, port, or lock remains active.
 func RecoverFirstRuntimeOwner(ctx context.Context, configPath string) (supervisor.RecoverResult, error) {
-	config, err := loadFirstRuntimeConfig(configPath)
+	config, err := loadWritableRuntimeConfig(configPath)
 	if err != nil {
 		return supervisor.RecoverResult{}, err
 	}
 	return supervisor.RecoverStaleOwner(ctx, buildRecoverOptions(config, configPath))
 }
 
-func firstRuntimeLaunchCommand(prepared FirstRuntime) (command string, args []string, err error) {
-	command = prepared.Executable
+func (prepared FirstRuntime) launcher() (supervisor.ServiceSpec, error) {
+	command := prepared.Executable
+	var err error
 	if command == "" {
 		command, err = os.Executable()
 	}
-	if err == nil && !filepath.IsAbs(command) {
-		err = errors.New("首次运行入口必须为绝对路径")
+	if err != nil {
+		return supervisor.ServiceSpec{}, err
 	}
-	return command, []string{"daemon", "--config", prepared.ConfigPath}, err
+	if !filepath.IsAbs(command) {
+		return supervisor.ServiceSpec{}, errors.New("首次运行入口必须为绝对路径")
+	}
+	return supervisor.ServiceSpec{
+		Role: "launcher", Command: command, Args: []string{"daemon", "--config", prepared.ConfigPath},
+		Dir: prepared.Resources, Env: firstRuntimeLauncherEnv(prepared.HostHome), LogPath: launcherLogPath(prepared.ConfigPath),
+	}, nil
 }
 
 func (config firstRuntimeConfig) checkControl(ctx context.Context, endpoint string) (map[string]any, error) {
@@ -332,8 +309,7 @@ func loopbackJSON(ctx context.Context, origin, endpoint, tokenFile string) (map[
 	result, err := supervisor.LoopbackGetJSON(
 		ctx, validOrigin, endpoint, map[string]string{"Authorization": "Bearer " + strings.TrimSpace(string(token))}, 3*time.Second,
 	)
-	var statusErr *supervisor.HTTPStatusError
-	if errors.As(err, &statusErr) {
+	if statusErr, ok := errors.AsType[*supervisor.HTTPStatusError](err); ok {
 		err = fmt.Errorf("首次服务身份核对返回 %d: %w", statusErr.StatusCode, err)
 	}
 	return result, err
@@ -395,14 +371,12 @@ func FirstRuntimeReady(ctx context.Context, configPath string) (bool, error) {
 		return false, nil
 	}
 	if owner.Phase == "starting" {
-		var fatal fatalFirstRuntimeReadiness
-		if errors.As(err, &fatal) {
+		if _, fatal := errors.AsType[fatalFirstRuntimeReadiness](err); fatal {
 			return false, err
 		}
 		return false, nil
 	}
-	var statusErr *supervisor.HTTPStatusError
-	if !errors.As(err, &statusErr) || statusErr.StatusCode != 404 {
+	if statusErr, ok := errors.AsType[*supervisor.HTTPStatusError](err); !ok || statusErr.StatusCode != 404 {
 		return false, err
 	}
 	projects, err := config.checkControl(ctx, "/v1/projects")
@@ -415,36 +389,56 @@ func FirstRuntimeReady(ctx context.Context, configPath string) (bool, error) {
 	return true, nil
 }
 
-// StartFirstRuntime keeps the dev owner's existing process and recovery rules
-// while delegating owner inspection/recovery, Setsid process-group lifecycle,
-// live-inode log truncation/redaction, and readiness/health monitoring to internal/supervisor.
-// A timeout does not kill or replace an owner whose startup is still in flight.
+// StartFirstRuntime starts or attaches to a supervised runtime, preserving it on timeout.
 func StartFirstRuntime(ctx context.Context, prepared FirstRuntime) error {
 	_, err := StartFirstRuntimeHandle(ctx, prepared)
 	return err
 }
 
-// StartFirstRuntimeHandle starts (or attaches to) the first-runtime service stack
-// via internal/supervisor and returns a handle supporting status inspection and explicit graceful shutdown.
+// StartFirstRuntimeHandle starts or attaches to the service stack and returns a handle.
 func StartFirstRuntimeHandle(ctx context.Context, prepared FirstRuntime, opts ...firstRuntimeOption) (*FirstRuntimeHandle, error) {
+	ctx, release := TrackStartupContext(ctx)
+	defer release()
+	return startFirstRuntime(ctx, prepared, false, opts)
+}
+
+// StartFirstRuntimeDetached leaves the launcher running if readiness outlasts ctx.
+func StartFirstRuntimeDetached(ctx context.Context, prepared FirstRuntime) error {
+	_, err := startFirstRuntime(ctx, prepared, true, nil)
+	return err
+}
+
+func startFirstRuntime(ctx context.Context, prepared FirstRuntime, detached bool, opts []firstRuntimeOption) (*FirstRuntimeHandle, error) {
 	config, err := validateFirstRuntimeLaunch(prepared)
 	if err != nil {
 		return nil, err
 	}
+	if detached && prepared.ActivationFile != "" {
+		return nil, errors.New("detached runtime startup cannot perform activation")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if prepared.ActivationFile != "" && prepared.ActivationFile != filepath.Join(prepared.StoreRoot, firstActivationFilename) {
+	if prepared.ActivationFile != "" && prepared.ActivationFile != filepath.Join(config.Root, firstActivationFilename) {
 		return nil, errors.New("首次启用回执位置不同")
 	}
 
-	cfgOpts := resolveFirstRuntimeOptions(opts)
+	options := resolveFirstRuntimeOptions(opts)
 	canonicalStore, unlock, err := lockFirstRuntimeStore(prepared.StoreRoot)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	return startFirstRuntimeHandleLocked(ctx, prepared, config, cfgOpts, canonicalStore)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if detached {
+		return nil, startFirstRuntimeDetachedLocked(ctx, prepared, config)
+	}
+	if prepared.ActivationFile != "" {
+		return startFirstRuntimeActivation(ctx, prepared, config, options, canonicalStore)
+	}
+	return startFirstRuntimeHandleLocked(ctx, prepared, config, options, canonicalStore)
 }
 
 func lockFirstRuntimeStore(storeRoot string) (string, func(), error) {
@@ -462,7 +456,6 @@ func lockFirstRuntimeStore(storeRoot string) (string, func(), error) {
 	}, nil
 }
 
-// startFirstRuntimeHandleLocked requires both the store mutex and upgrade lock.
 var errFirstRuntimePending = errors.New("首次服务就绪尚未确认，进度及所有权记录已保留")
 
 func interruptedStartup(err error) bool {
@@ -470,8 +463,7 @@ func interruptedStartup(err error) bool {
 }
 
 func launcherExitError(err error) error {
-	var exited *supervisor.ExitedBeforeReadyError
-	if errors.As(err, &exited) {
+	if exited, ok := errors.AsType[*supervisor.ExitedBeforeReadyError](err); ok {
 		return fmt.Errorf("首次运行入口退出，保留日志与原库：%v", exited)
 	}
 	return err
@@ -481,10 +473,8 @@ func awaitingOwner(phase string) bool {
 	return phase == "" || phase == "starting" || phase == "first_install_setup" || phase == "ready"
 }
 
+// startFirstRuntimeHandleLocked requires both the store mutex and upgrade lock.
 func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, config firstRuntimeConfig, cfgOpts firstRuntimeOptions, canonicalStore string) (*FirstRuntimeHandle, error) {
-	if prepared.ActivationFile != "" {
-		return startFirstRuntimeActivation(ctx, prepared, config, cfgOpts, canonicalStore)
-	}
 	readyCheck := func(checkCtx context.Context) (bool, error) {
 		return FirstRuntimeReady(checkCtx, prepared.ConfigPath)
 	}
@@ -505,7 +495,7 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		return nil, err
 	}
 
-	if existing != nil && existing.Owned() {
+	if existing.Owned() {
 		snap := existing.Snapshot()
 		if snap.State == supervisor.StateStarting || snap.State == supervisor.StateReady || snap.State == supervisor.StateDegraded {
 			// Reuse this process's in-flight or live handle instead of spawning a duplicate
@@ -527,8 +517,7 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 				if interruptedStartup(err) {
 					return existing, errFirstRuntimePending
 				}
-				var exitErr *supervisor.ExitedBeforeReadyError
-				if errors.As(err, &exitErr) {
+				if _, exited := errors.AsType[*supervisor.ExitedBeforeReadyError](err); exited {
 					_ = existing.Shutdown(context.Background())
 					return nil, launcherExitError(err)
 				}
@@ -542,26 +531,19 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 	}
 	handle := &FirstRuntimeHandle{
 		configPath: prepared.ConfigPath, storeRoot: canonicalStore,
-		stopGrace: cfgOpts.stopGrace, killWait: cfgOpts.killWait,
+		options: cfgOpts, attached: inspection.Locked,
 	}
-	if inspection.Locked {
-		handle.attached = true
+	if handle.attached {
 		return handle.start(ctx, func(waitCtx context.Context) error {
 			return supervisor.WaitReady(waitCtx, nil, readyCheck, 0, cfgOpts.readyPollInterval, false)
 		})
 	}
-	if existing != nil && !existing.Owned() {
-		firstRuntimeHandles.unregister(existing)
-	}
-	if inspection.HasReceipt {
-		if _, recErr := supervisor.RecoverStaleOwner(ctx, buildRecoverOptions(config, prepared.ConfigPath)); recErr != nil {
-			return nil, fmt.Errorf("首次服务所有权恢复未通过，保留现场：%w", recErr)
-		}
+	firstRuntimeHandles.unregister(existing)
+	if err := recoverRuntimeOwner(ctx, inspection, config, prepared.ConfigPath); err != nil {
+		return nil, fmt.Errorf("首次服务所有权恢复未通过，保留现场：%w", err)
 	}
 
-	logPath := launcherLogPath(prepared.ConfigPath)
-
-	command, arguments, err := firstRuntimeLaunchCommand(prepared)
+	spec, err := prepared.launcher()
 	if err != nil {
 		return nil, err
 	}
@@ -570,48 +552,40 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		phaseOnReady = "first_install_setup"
 	}
 
-	sup := supervisor.New(supervisor.Config{
+	spec.ReadyCheck, spec.HealthCheck = readyCheck, healthCheck
+	spec.StopGrace, spec.KillWait = cfgOpts.stopGrace, cfgOpts.killWait
+	handle.sup = supervisor.New(supervisor.Config{
 		StoreRoot:         prepared.StoreRoot,
 		ConfigPath:        prepared.ConfigPath,
 		PhaseOnReady:      phaseOnReady,
 		CompletionURL:     config.CompletionURL,
 		ControlURL:        config.Control.URL,
-		GenerationMode:    config.GenerationMode,
-		LogDir:            filepath.Dir(logPath),
+		LogDir:            filepath.Dir(spec.LogPath),
 		LogLimitBytes:     cfgOpts.logLimitBytes,
 		MonitorInterval:   cfgOpts.monitorInterval,
 		ReadyPollInterval: cfgOpts.readyPollInterval,
-		HealthFailureMax:  cfgOpts.healthFailureMax,
-		HealthTimeout:     cfgOpts.healthTimeout,
+		HealthTimeout:     3 * time.Second,
 		ExternalOwner:     true,
 		KeepOnTimeout:     true,
 	})
-
-	spec := supervisor.ServiceSpec{
-		Role:          "launcher",
-		Command:       command,
-		Args:          arguments,
-		Dir:           prepared.Resources,
-		Env:           firstRuntimeLauncherEnv(prepared.HostHome),
-		LogPath:       logPath,
-		LogLimitBytes: cfgOpts.logLimitBytes,
-		ReadyCheck:    readyCheck,
-		HealthCheck:   healthCheck,
-		StopGrace:     cfgOpts.stopGrace,
-		KillWait:      cfgOpts.killWait,
-	}
-
-	handle.sup = sup
 	return handle.start(ctx, func(startCtx context.Context) error {
-		return sup.Start(startCtx, []supervisor.ServiceSpec{spec})
+		return handle.sup.Start(startCtx, []supervisor.ServiceSpec{spec})
 	})
+}
+
+func recoverRuntimeOwner(ctx context.Context, inspection supervisor.OwnerInspection, config firstRuntimeConfig, configPath string) error {
+	if !inspection.HasReceipt {
+		return nil
+	}
+	_, err := supervisor.RecoverStaleOwner(ctx, buildRecoverOptions(config, configPath))
+	return err
 }
 
 // Register before waiting or spawning so explicit shutdown can cancel startup.
 func (h *FirstRuntimeHandle) start(ctx context.Context, wait func(context.Context) error) (*FirstRuntimeHandle, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	h.cancelStart = cancel
-	firstRuntimeHandles.register(h, h.attached)
+	firstRuntimeHandles.register(h)
 	err := wait(ctx)
 	cancel()
 
@@ -631,9 +605,6 @@ func (h *FirstRuntimeHandle) start(ctx context.Context, wait func(context.Contex
 		}
 		return nil, err
 	}
-	if !h.attached {
-		firstRuntimeHandles.register(h, true)
-	}
 	return h, err
 }
 
@@ -643,7 +614,7 @@ func validateFirstRuntimeLaunch(prepared FirstRuntime) (firstRuntimeConfig, erro
 			return firstRuntimeConfig{}, errors.New("首次运行参数必须为明确的绝对路径")
 		}
 	}
-	config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
+	config, err := loadWritableRuntimeConfig(prepared.ConfigPath)
 	if err != nil {
 		return config, err
 	}
@@ -674,27 +645,6 @@ func firstRuntimeLauncherEnv(home string) []string {
 		"PATH=" + filepath.Join(home, ".local/bin") + ":" + envPath,
 		"LANG=en_US.UTF-8",
 	}
-
-}
-
-// StartFirstRuntimeDetached leaves the launcher running if readiness outlasts ctx.
-func StartFirstRuntimeDetached(ctx context.Context, prepared FirstRuntime) error {
-	config, err := validateFirstRuntimeLaunch(prepared)
-	if err != nil {
-		return err
-	}
-	if prepared.ActivationFile != "" {
-		return errors.New("detached runtime startup cannot perform activation")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	_, unlock, err := lockFirstRuntimeStore(prepared.StoreRoot)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return startFirstRuntimeDetachedLocked(ctx, prepared, config)
 }
 
 // startFirstRuntimeDetachedLocked requires both the store mutex and upgrade lock.
@@ -706,10 +656,8 @@ func startFirstRuntimeDetachedLocked(ctx context.Context, prepared FirstRuntime,
 	if inspection.Locked {
 		return waitFirstRuntimeDetached(ctx, prepared.StoreRoot, prepared.ConfigPath, nil)
 	}
-	if inspection.HasReceipt {
-		if _, err := supervisor.RecoverStaleOwner(ctx, buildRecoverOptions(config, prepared.ConfigPath)); err != nil {
-			return err
-		}
+	if err := recoverRuntimeOwner(ctx, inspection, config, prepared.ConfigPath); err != nil {
+		return err
 	}
 	logPath := launcherLogPath(prepared.ConfigPath)
 	if err := validateManagedResourcePath(filepath.Dir(logPath)); err != nil {
@@ -723,20 +671,19 @@ func startFirstRuntimeDetachedLocked(ctx context.Context, prepared FirstRuntime,
 	if err := supervisor.TrimServiceLog(logPath, supervisor.DefaultLogLimitBytes); err != nil {
 		return err
 	}
-	command, args, err := firstRuntimeLaunchCommand(prepared)
+	spec, err := prepared.launcher()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(command, args...)
-	cmd.Dir = prepared.Resources
-	cmd.Env = firstRuntimeLauncherEnv(prepared.HostHome)
+	cmd := exec.Command(spec.Command, spec.Args...)
+	cmd.Dir, cmd.Env = spec.Dir, spec.Env
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	err = ctx.Err()
-	if err == nil {
-		err = cmd.Start()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	logFile.Close()
+	err = cmd.Start()
+	_ = logFile.Close()
 	if err != nil {
 		return err
 	}
@@ -753,16 +700,8 @@ func waitFirstRuntimeDetached(ctx context.Context, storeRoot, configPath string,
 			return err
 		}
 		if exited == nil {
-			insp, err := supervisor.InspectOwnerReadOnly(storeRoot)
-			switch {
-			case err != nil:
+			if err := inspectCompetingRuntimeOwner(storeRoot); err != nil {
 				return err
-			case !insp.Locked:
-				return errors.New("competing runtime owner exited before readiness")
-			case insp.ReceiptErr != nil:
-				return insp.ReceiptErr
-			case insp.HasReceipt && !awaitingOwner(insp.Record.Phase):
-				return fmt.Errorf("competing runtime owner entered unexpected phase %q before readiness", insp.Record.Phase)
 			}
 		}
 		ready, readyErr := FirstRuntimeReady(ctx, configPath)
@@ -772,8 +711,7 @@ func waitFirstRuntimeDetached(ctx context.Context, storeRoot, configPath string,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var fatal fatalFirstRuntimeReadiness
-		if errors.As(readyErr, &fatal) {
+		if _, fatal := errors.AsType[fatalFirstRuntimeReadiness](readyErr); fatal {
 			return readyErr
 		}
 		select {
@@ -783,8 +721,7 @@ func waitFirstRuntimeDetached(ctx context.Context, storeRoot, configPath string,
 			if ready, _ := FirstRuntimeReady(ctx, configPath); ready {
 				return nil
 			}
-			insp, inspErr := supervisor.InspectOwnerReadOnly(storeRoot)
-			if inspErr == nil && insp.Locked && (!insp.HasReceipt || insp.ReceiptErr == nil) && awaitingOwner(insp.Record.Phase) {
+			if inspectCompetingRuntimeOwner(storeRoot) == nil {
 				exited = nil
 				continue
 			}
@@ -794,5 +731,21 @@ func waitFirstRuntimeDetached(ctx context.Context, storeRoot, configPath string,
 			return errors.New("detached runtime launcher exited before readiness")
 		case <-ticker.C:
 		}
+	}
+}
+
+func inspectCompetingRuntimeOwner(storeRoot string) error {
+	inspection, err := supervisor.InspectOwnerReadOnly(storeRoot)
+	switch {
+	case err != nil:
+		return err
+	case !inspection.Locked:
+		return errors.New("competing runtime owner exited before readiness")
+	case inspection.ReceiptErr != nil:
+		return inspection.ReceiptErr
+	case inspection.HasReceipt && !awaitingOwner(inspection.Record.Phase):
+		return fmt.Errorf("competing runtime owner entered unexpected phase %q before readiness", inspection.Record.Phase)
+	default:
+		return nil
 	}
 }

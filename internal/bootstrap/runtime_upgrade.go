@@ -2,52 +2,15 @@ package bootstrap
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/zwhu/memlane/internal/supervisor"
 )
-
-// RuntimeUpgradeReceipt records a verified owner replacement and its download evidence.
-type RuntimeUpgradeReceipt struct {
-	Schema           int    `json:"schema"`
-	StoreID          string `json:"store_id"`
-	FromRuntimeHash  string `json:"from_runtime_hash,omitempty"`
-	ToRuntimeHash    string `json:"to_runtime_hash"`
-	OwnerFingerprint string `json:"owner_fingerprint"`
-	CompletedAt      string `json:"completed_at"`
-	ZeroDownloads    bool   `json:"zero_downloads"`
-}
-
-// RuntimeUpgradeReceiptPath returns the receipt location for this runtime configuration.
-func RuntimeUpgradeReceiptPath(componentRoot, configPath string) (string, error) {
-	root, err := ComponentRoot(componentRoot)
-	if err != nil {
-		return "", err
-	}
-	return runtimeUpgradeReceiptPath(filepath.Join(root, "installation"), configPath), nil
-}
-
-func runtimeUpgradeReceiptPath(installationRoot, configPath string) string {
-	return filepath.Join(installationRoot, "upgrade-receipt-"+selectionBinding(configPath)[:16]+".json")
-}
-
-func readRuntimeUpgradeReceipt(path string) (RuntimeUpgradeReceipt, error) {
-	receipt, err := readJSON[RuntimeUpgradeReceipt](path)
-	if err != nil {
-		return RuntimeUpgradeReceipt{}, err
-	}
-	if receipt.Schema != 1 || receipt.StoreID == "" || receipt.ToRuntimeHash == "" || receipt.OwnerFingerprint == "" {
-		return RuntimeUpgradeReceipt{}, errors.New("invalid runtime upgrade receipt")
-	}
-	return receipt, nil
-}
 
 type OwnerRuntimeStatus struct {
 	State                string                  `json:"state"`
@@ -64,8 +27,6 @@ type OwnerRuntimeStatus struct {
 	GraphAssetsPath      string                  `json:"graph_assets_path,omitempty"`
 	GraphAssetsStale     bool                    `json:"graph_assets_stale"`
 	DeveloperCheckout    bool                    `json:"developer_checkout,omitempty"`
-	UpgradeReceipt       *RuntimeUpgradeReceipt  `json:"upgrade_receipt,omitempty"`
-	UpgradeReceiptError  string                  `json:"upgrade_receipt_error,omitempty"`
 	Record               *supervisor.OwnerRecord `json:"-"`
 }
 
@@ -95,14 +56,7 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 	if err != nil {
 		return status, err
 	}
-	receipt, err := readRuntimeUpgradeReceipt(runtimeUpgradeReceiptPath(installationRoot, configPath))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		status.UpgradeReceiptError = RedactInstallerText(err.Error())
-	}
-	if err == nil && receipt.StoreID == config.First.StoreID && (bundledHash == "" || receipt.ToRuntimeHash == bundledHash) {
-		status.UpgradeReceipt = &receipt
-	}
-	_ = json.Unmarshal(config.GraphAssets, &status.GraphAssetsPath)
+	status.GraphAssetsPath, _ = jsonString(config.GraphAssets)
 	if graphHash, ok := managedGraphAssetsHash(installationRoot, status.GraphAssetsPath); ok {
 		status.GraphAssetsStale = bundledHash != "" && graphHash != bundledHash
 	}
@@ -208,11 +162,13 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 		return err
 	}
 	bundledHash, managed := RuntimeHashFromDir(prepared.Resources)
+	var bundle runtimeAssets
 	if assets != nil {
-		bundledHash, err = BundledRuntimeHash(assets)
+		bundle, err = readRuntimeAssets(ctx, assets)
 		if err != nil {
 			return err
 		}
+		bundledHash = bundle.id[:16]
 	} else if !managed {
 		return errors.New("restart requires a prepared managed runtime generation")
 	}
@@ -234,8 +190,8 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 		if err != nil || !marker.Mode().IsRegular() {
 			return errors.New("prepared runtime marker is missing or invalid")
 		}
-	case filepath.Clean(prepared.Resources) != target || !verifyPreparedRuntimeResources(target, assets):
-		prepared.Resources, err = PrepareRuntimeResources(ctx, installationRoot, assets)
+	case filepath.Clean(prepared.Resources) != target || !bundle.verify(ctx, target):
+		prepared.Resources, err = bundle.prepare(ctx, installationRoot, false)
 		if err != nil {
 			return err
 		}
@@ -253,11 +209,11 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 	if err := supervisor.StopVerifiedOwnerBound(ctx, opts, status.OwnerPID, status.OwnerStarted); err != nil {
 		return err
 	}
-	if h != nil && h.Owned() {
+	if h.Owned() {
 		if err := h.Shutdown(ctx); err != nil {
 			return err
 		}
-	} else if h != nil {
+	} else {
 		firstRuntimeHandles.unregister(h)
 	}
 	if _, err := RefreshManagedGraphAssets(prepared.ConfigPath, installationRoot, prepared.Resources); err != nil {
@@ -277,16 +233,7 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 	if err != nil {
 		return fmt.Errorf("verify restarted runtime generation: %w", err)
 	}
-	if err := verifyRestartedRuntimeGeneration(post, bundledHash); err != nil {
-		return err
-	}
-	receipt := RuntimeUpgradeReceipt{
-		Schema: 1, StoreID: config.First.StoreID, FromRuntimeHash: status.RunningRuntimeHash,
-		ToRuntimeHash: bundledHash, OwnerFingerprint: post.OwnerFingerprint,
-		CompletedAt:   time.Now().UTC().Format(time.RFC3339Nano),
-		ZeroDownloads: true,
-	}
-	return writeFirstRuntimeJSON(runtimeUpgradeReceiptPath(installationRoot, prepared.ConfigPath), receipt)
+	return verifyRestartedRuntimeGeneration(post, bundledHash)
 }
 
 func verifyRestartedRuntimeGeneration(post OwnerRuntimeStatus, bundledHash string) error {

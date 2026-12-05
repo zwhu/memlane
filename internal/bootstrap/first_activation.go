@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -78,7 +77,7 @@ func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, reference 
 	if reference.ID == "" || reference.Revision < 1 || len(digest) != 64 || revision < 1 {
 		return errors.New("请先验证并选择待启用的记忆提炼配置")
 	}
-	config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
+	config, err := validateFirstRuntimeLaunch(prepared)
 	if err != nil {
 		return err
 	}
@@ -110,7 +109,7 @@ func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, reference 
 			return err
 		}
 		attempted = FirstActivationRequest{Schema: 1, StoreID: config.First.StoreID, Operation: "first-" + hex.EncodeToString(identifier[:]), Reference: reference, Digest: digest, Revision: revision, Status: "approved"}
-		return writePrivateJSON(requestPath, attempted, json.Marshal)
+		return writeFirstRuntimeJSON(requestPath, attempted)
 	})
 	if err != nil {
 		return err
@@ -140,8 +139,7 @@ func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, reference 
 // startFirstRuntimeActivation serializes the handoff until its receipt is durable.
 func startFirstRuntimeActivation(ctx context.Context, prepared FirstRuntime, config firstRuntimeConfig, opts firstRuntimeOptions, canonicalStore string) (*FirstRuntimeHandle, error) {
 	path := prepared.ActivationFile
-	if path != filepath.Join(config.Root, firstActivationFilename) ||
-		config.GenerationFile != filepath.Join(config.Root, "generation.json") {
+	if config.GenerationFile != filepath.Join(config.Root, "generation.json") {
 		return nil, errors.New("首次启用回执不属于当前内容库")
 	}
 	unlock, err := lockRuntimePath(filepath.Join(config.Root, "first-install-activation.lock"),
@@ -155,7 +153,6 @@ func startFirstRuntimeActivation(ctx context.Context, prepared FirstRuntime, con
 	if err != nil {
 		return nil, err
 	}
-	prepared.ActivationFile = ""
 	switch {
 	case request.Status == "completed":
 		if complete, err := FirstInitializationComplete(prepared.ConfigPath); err != nil || !complete {
@@ -168,15 +165,15 @@ func startFirstRuntimeActivation(ctx context.Context, prepared FirstRuntime, con
 		return nil, errors.New("首次启用回执需要核对")
 	}
 
-	check := func() (activationGeneration, error) {
-		state, err := checkActivationGeneration(ctx, config, request)
+	check := func() error {
+		_, err := checkActivationGeneration(ctx, config, request)
 		if err != nil && request.Status != "starting" {
 			request.Status, request.Phase = "rejected", "pre_mutation"
 			err = errors.Join(ErrFirstActivationRejected, err, writeFirstRuntimeJSON(path, request))
 		}
-		return state, err
+		return err
 	}
-	if _, err := check(); err != nil {
+	if err := check(); err != nil {
 		return nil, err
 	}
 	owner, err := supervisor.InspectOwnerReadOnly(config.Root)
@@ -188,10 +185,10 @@ func startFirstRuntimeActivation(ctx context.Context, prepared FirstRuntime, con
 		if err := writeFirstRuntimeJSON(path, request); err != nil {
 			return nil, err
 		}
-		if existing := firstRuntimeHandles.get(canonicalStore); existing != nil && existing.Owned() {
+		if existing := firstRuntimeHandles.get(canonicalStore); existing.Owned() {
 			err = existing.Shutdown(ctx)
 		} else {
-			err = supervisor.StopVerifiedOwner(ctx, config.Root, prepared.ConfigPath, opts.stopGrace, opts.killWait)
+			err = opts.stopOwner(ctx, config.Root, prepared.ConfigPath)
 		}
 		if err != nil {
 			return nil, err
@@ -228,7 +225,7 @@ func startFirstRuntimeActivation(ctx context.Context, prepared FirstRuntime, con
 	return handle, writeFirstRuntimeJSON(path, request)
 }
 
-func flipFirstRuntimeSetup(config firstRuntimeConfig, configPath, receiptPath string, request *FirstActivationRequest, check func() (activationGeneration, error)) error {
+func flipFirstRuntimeSetup(config firstRuntimeConfig, configPath, receiptPath string, request *FirstActivationRequest, check func() error) error {
 	lock, err := supervisor.AcquireOwner(config.Root)
 	if err != nil {
 		return err
@@ -245,7 +242,7 @@ func flipFirstRuntimeSetup(config firstRuntimeConfig, configPath, receiptPath st
 		(!latest.First.Setup && request.Status != "starting") {
 		return errors.New("首次运行配置在切换前已变化")
 	}
-	if _, err := check(); err != nil {
+	if err := check(); err != nil {
 		return err
 	}
 	unlock, err := lockRuntimeConfigDir(configPath, syscall.LOCK_EX)
@@ -253,7 +250,7 @@ func flipFirstRuntimeSetup(config firstRuntimeConfig, configPath, receiptPath st
 		return err
 	}
 	defer unlock()
-	doc, err := readActivationJSON(configPath)
+	doc, err := readJSONObject(configPath)
 	if err != nil {
 		return err
 	}
@@ -263,36 +260,4 @@ func flipFirstRuntimeSetup(config firstRuntimeConfig, configPath, receiptPath st
 		return err
 	}
 	return writeJSONObject(configPath, doc, map[string]any{"first_install": latest.First})
-}
-
-func readActivationJSON(path string) (map[string]json.RawMessage, error) {
-	doc, err := readJSON[map[string]json.RawMessage](path)
-	if err != nil {
-		return nil, err
-	}
-	if doc == nil {
-		return nil, errors.New("首次启用状态文件必须为 JSON 对象")
-	}
-	return doc, nil
-}
-
-func updateActivationJSON(path string, fields map[string]any) error {
-	doc, err := readActivationJSON(path)
-	if errors.Is(err, os.ErrNotExist) {
-		doc = make(map[string]json.RawMessage)
-	} else if err != nil {
-		return err
-	}
-	return writeJSONObject(path, doc, fields)
-}
-
-func writeJSONObject(path string, doc map[string]json.RawMessage, fields map[string]any) error {
-	for key, value := range fields {
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return err
-		}
-		doc[key] = raw
-	}
-	return writeFirstRuntimeJSON(path, doc)
 }

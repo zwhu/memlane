@@ -27,7 +27,6 @@ type firstRuntimeConfig struct {
 	ResourcesDir   string             `json:"resources_dir"`
 	Engine         string             `json:"engine"`
 	GatewayURL     string             `json:"gateway_url"`
-	EngineWorkDir  string             `json:"engine_work_dir"`
 	GraphAssets    json.RawMessage    `json:"graph_assets"`
 	CompletionURL  string             `json:"completion_url"`
 	TokenFile      string             `json:"token_file"`
@@ -59,7 +58,6 @@ func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
 		return config, err
 	}
 	config.Root = cmp.Or(config.StoreRoot, config.Root)
-	config.ResourcesDir = cmp.Or(config.ResourcesDir, config.EngineWorkDir)
 	config.Control.URL = cmp.Or(config.Control.URL, config.GatewayURL)
 	if config.First == nil || config.First.Schema != 1 || len(config.First.StoreID) != 32 || !filepath.IsAbs(config.Root) {
 		return config, errors.New("已有配置不属于首次安装，保留原配置与内容库")
@@ -75,6 +73,14 @@ func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
 	}
 	config.receipt = receipt
 	return config, nil
+}
+
+func loadWritableRuntimeConfig(path string) (firstRuntimeConfig, error) {
+	config, err := loadFirstRuntimeConfig(path)
+	if err == nil {
+		err = checkNativeStoreLocation(config.Root)
+	}
+	return config, err
 }
 
 type concurrentRuntimeBinding struct {
@@ -108,28 +114,9 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 	if upgrade && !existing {
 		return prepared, os.ErrNotExist
 	}
-	var root string
-	if existing {
-		if !upgrade && e.prospectiveStore != "" {
-			return prepared, e.concurrentBinding(config)
-		}
-		root = config.Root
-		if e.Options.ProtectedStore != root {
-			return prepared, errors.New("已有内容库绑定不同，不能切换或新建另一套库")
-		}
-	} else if e.Options.ProtectedStore != "" {
-		return prepared, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
-	} else {
-		root = e.prospectiveStore
-		if root == "" {
-			root, err = ProspectiveStoreRoot(configPath)
-			if err != nil {
-				return prepared, err
-			}
-		}
-		if err := validateComponentLocation(e.Options.Root, root); err != nil {
-			return prepared, err
-		}
+	root, err := e.preparationStore(configPath, config, existing, upgrade)
+	if err != nil {
+		return prepared, err
 	}
 	prepared.Plan = e.plan
 	if err := ctx.Err(); err != nil {
@@ -142,7 +129,8 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 	if err != nil {
 		return prepared, err
 	}
-	home, err := os.UserHomeDir()
+	binding, err := runtimeBinding(configPath, root, "", executable)
+	binding.Plan = e.plan
 	if err != nil {
 		return prepared, err
 	}
@@ -170,7 +158,25 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 		}
 		resources = store.Resources
 	}
-	return FirstRuntime{ConfigPath: configPath, StoreRoot: root, Resources: resources, HostHome: home, Executable: executable, Plan: e.plan}, nil
+	binding.Resources = resources
+	return binding, nil
+}
+
+func (e *environment) preparationStore(configPath string, config firstRuntimeConfig, existing, upgrade bool) (string, error) {
+	switch {
+	case existing && !upgrade && e.prospectiveStore != "":
+		return "", e.concurrentBinding(config)
+	case existing && e.Options.ProtectedStore == config.Root:
+		return config.Root, nil
+	case existing:
+		return "", errors.New("已有内容库绑定不同，不能切换或新建另一套库")
+	case e.Options.ProtectedStore != "":
+		return "", errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
+	case e.prospectiveStore != "":
+		return e.prospectiveStore, nil
+	default:
+		return ProspectiveStoreRoot(configPath)
+	}
 }
 
 // Serialize cold initialization and publication across callers that may use
@@ -292,18 +298,6 @@ func ensurePrivateToken(path string) error {
 	return aiinstaller.AtomicPrivateFile(path, []byte(base64.RawURLEncoding.EncodeToString(secret[:])))
 }
 
-func writeFirstRuntimeJSON(path string, doc any) error {
-	return writePrivateJSON(path, doc, func(doc any) ([]byte, error) { return json.MarshalIndent(doc, "", "  ") })
-}
-
-func writePrivateJSON(path string, doc any, marshal func(any) ([]byte, error)) error {
-	raw, err := marshal(doc)
-	if err != nil {
-		return err
-	}
-	return aiinstaller.AtomicPrivateFile(path, raw)
-}
-
 const graphAssetsSuffix = "web/official-graph/dist"
 
 func managedGraphAssetsHash(root, path string) (string, bool) {
@@ -368,38 +362,31 @@ func RefreshManagedGraphAssets(configPath, installationRoot, newResourcesDir str
 	if err != nil {
 		return false, err
 	}
-	var doc map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(original))
-	decoder.UseNumber()
-	if !json.Valid(original) {
-		return false, errors.New("invalid runtime configuration JSON")
-	}
-	if err := decoder.Decode(&doc); err != nil {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(original, &doc); err != nil {
 		return false, err
 	}
 	if doc == nil {
 		return false, errors.New("runtime configuration must be an object")
 	}
-	changed := false
+	changes := map[string]any{}
 	target := filepath.Join(newResourcesDir, graphAssetsSuffix)
-	existing, graphIsString := doc["graph_assets"].(string)
-	if _, present := doc["graph_assets"]; (!present || graphIsString) && existing != target {
-		if _, managed := managedGraphAssetsHash(installationRoot, existing); existing == "" || managed {
-			doc["graph_assets"] = target
-			changed = true
+	graphPath, hasGraphPath := jsonString(doc["graph_assets"])
+	if (hasGraphPath || doc["graph_assets"] == nil) && graphPath != target {
+		if _, managed := managedGraphAssetsHash(installationRoot, graphPath); graphPath == "" || managed {
+			changes["graph_assets"] = target
 		}
 	}
-	// The native daemon reads resources_dir to advertise its running generation.
-	// Keep it in sync even when graph_assets points at a custom location.
-	if current, ok := doc["resources_dir"].(string); ok && current != newResourcesDir {
-		_, managed := RuntimeHashFromDir(current)
-		if current == "" || (managed && filepath.Dir(current) == installationRoot) {
-			doc["resources_dir"] = newResourcesDir
-			changed = true
+	if resources, ok := jsonString(doc["resources_dir"]); ok && resources != newResourcesDir {
+		if _, managed := RuntimeHashFromDir(resources); resources == "" || managed && filepath.Dir(resources) == installationRoot {
+			changes["resources_dir"] = newResourcesDir
 		}
 	}
-	if !changed {
+	if len(changes) == 0 {
 		return false, nil
+	}
+	if err := setJSONFields(doc, changes); err != nil {
+		return false, err
 	}
 	updated, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
