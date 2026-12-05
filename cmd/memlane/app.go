@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,7 +29,7 @@ type appInstanceLock struct {
 	files []*os.File
 }
 
-func lockSingleInstanceFile(lockPath string) (*os.File, bool, error) {
+func lockSingleInstanceFile(lockPath string) (_ *os.File, acquired bool, err error) {
 	if linfo, statErr := os.Lstat(lockPath); statErr == nil {
 		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
 			return nil, false, errors.New("app instance lock must be a regular file")
@@ -40,20 +41,22 @@ func lockSingleInstanceFile(lockPath string) (*os.File, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	defer func() {
+		if !acquired {
+			_ = file.Close()
+		}
+	}()
 	info, err := file.Stat()
 	if err == nil && (!info.Mode().IsRegular() || hasMultipleLinks(info)) {
 		err = errors.New("app instance lock must be a regular file with a single link")
 	}
 	if err != nil {
-		_ = file.Close()
 		return nil, false, err
 	}
 	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
 		return nil, false, err
 	}
 	if err := daemon.Flock(file, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return nil, false, nil
 		}
@@ -152,11 +155,7 @@ func (l *appInstanceLock) Release() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var errs []error
-	for i := len(l.files) - 1; i >= 0; i-- {
-		f := l.files[i]
-		if f == nil {
-			continue
-		}
+	for _, f := range slices.Backward(l.files) {
 		errs = append(errs, daemon.Flock(f, syscall.LOCK_UN), f.Close())
 	}
 	l.files = nil
@@ -222,9 +221,7 @@ func loadAppRuntimeConfig(configuration string, firstDefault bool) (app.Config, 
 	}
 	cfg.ProjectControl = &app.ProjectControlConfig{URL: resolved.GatewayURL, ManagementTokenFile: rt.ManagementTokenFile}
 	cfg.ServiceURL = ""
-	if strings.TrimSpace(resolved.CanonicalStoreRoot) != "" {
-		cfg.OfficialData = resolved.CanonicalStoreRoot
-	}
+	cfg.OfficialData = resolved.CanonicalStoreRoot
 	if configErr != nil && configErr.Error() == "project_control.url or service_url required" {
 		configErr = nil
 	}
@@ -280,257 +277,261 @@ func runApp(args []string, stderr io.Writer) int {
 		mygo.Theme.SetSource(themeSourceForMode(mode))
 	}
 	mygo.App.OnReady(func() {
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:         "Memlane",
-			Width:         1200,
-			Height:        820,
-			MinWidth:      1200,
-			MinHeight:     820,
-			Hidden:        true,
-			TitleBarStyle: mygo.TitleBarHidden,
-			Vibrancy:      mygo.VibrancySidebar,
-			Content:       ui.View(desktop.View),
-		})
-
-		quitCoord := newQuitCoordinator(
-			desktop.KeepAliveOnQuit,
-			func(ctx context.Context) error {
-				desktop.StopTrayBackgroundPolling()
-				desktop.StopForegroundPolling()
-				return shutdownAppRuntimeOnQuit(
-					ctx,
-					ownsInstance,
-					*config != "" || resolved.Engine == "native",
-					configuration,
-					bootstrap.ShutdownAllFirstRuntimes,
-					func(stopCtx context.Context, cfgPath string) error {
-						rt, loadErr := readRuntime(cfgPath)
-						if loadErr != nil {
-							return loadErr
-						}
-						return stopOwner(stopCtx, rt)
-					},
-					bootstrap.ShutdownExternalRuntime,
-				)
-			},
-			mygo.App.Quit,
-			defaultShutdownTimeout,
-			log.Printf,
-		)
-		mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-			quitCoord.HandleBeforeQuit(e.PreventDefault)
-		})
-
-		initialIcon, initialTemplate, initialTip := desktop.TrayIconState()
-		tray, trayErr := mygo.NewTray(mygo.TrayOptions{
-			ID:             "memlane-tray",
-			Icon:           initialIcon,
-			IconIsTemplate: initialTemplate,
-			ToolTip:        initialTip,
-		})
-		if trayErr != nil {
-			log.Printf("菜单栏状态图标不可用：%v", trayErr)
-		}
-		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
-			desktop.StopTrayBackgroundPolling()
-			desktop.StopForegroundPolling()
-			if tray != nil {
-				tray.Destroy()
-			}
-		})
-
-		var flyout *mygo.Window
-		var flyoutHeight int
-		lastIcon, lastTemplate, lastTip := initialIcon, initialTemplate, initialTip
-		if tray != nil {
-			desktop.SetTrayDark(tray.Dark())
-		}
-		ensureFlyout := func() *mygo.Window {
-			if tray == nil {
-				return nil
-			}
-			if flyout != nil && !flyout.IsDestroyed() {
-				return flyout
-			}
-			flyoutHeight = desktop.TrayFlyoutHeight()
-			f := mygo.NewFlyout(mygo.FlyoutOptions{
-				Tray:         tray,
-				Placement:    mygo.PlacementBottom,
-				Gap:          4,
-				Width:        app.TrayFlyoutWidth,
-				Height:       flyoutHeight,
-				Focusable:    true,
-				Shadow:       true,
-				CornerRadius: 10,
-				Hidden:       true,
-				Content:      ui.View(desktop.TrayFlyoutView),
-			})
-			// Closing by blur/outside click/Escape would destroy a focusable flyout
-			// and break subsequent tray clicks unless prevented and hidden instead.
-			f.OnClose(func(event *mygo.CloseEvent) {
-				if !quitCoord.IsQuitting() {
-					event.PreventDefault()
-					f.Hide()
-				}
-			})
-			flyout = f
-			return f
-		}
-
-		syncTrayIcon := func() {
-			if tray == nil {
-				return
-			}
-			pngBytes, isTemplate, tip := desktop.TrayIconState()
-			if !bytes.Equal(pngBytes, lastIcon) || isTemplate != lastTemplate {
-				if err := tray.SetIcon(pngBytes, isTemplate); err == nil {
-					lastIcon = pngBytes
-					lastTemplate = isTemplate
-				} else {
-					log.Printf("更新菜单栏图标失败：%v", err)
-				}
-			}
-			if tip != lastTip {
-				tray.SetToolTip(tip)
-				lastTip = tip
-			}
-		}
-
-		// Revalidate reading credentials and flush withdrawn UI state before revealing a retained window.
-		showMainWindow := func(action func()) {
-			win.Update(func() {
-				desktop.SetWindowHidden(false)
-				if action != nil {
-					action()
-				}
-			})
-			win.Update(func() {
-				win.Show()
-				win.Focus()
-			})
-		}
-
-		if tray != nil {
-			syncTrayIcon()
-			tray.OnClick(func() {
-				desktop.SetTrayDark(tray.Dark())
-				syncTrayIcon()
-				f := ensureFlyout()
-				if f == nil {
-					showMainWindow(nil)
-					return
-				}
-				if f.IsVisible() {
-					f.Hide()
-					return
-				}
-				desktop.RefreshOpenAtLoginAsync()
-				desktop.RefreshForTrayClick()
-				// Re-anchor against the live clicked tray icon bounds (handles
-				// initial layout, icon shifts, and multi-monitor menu bars).
-				flyoutHeight = desktop.TrayFlyoutHeight()
-				f.SetSize(app.TrayFlyoutWidth, flyoutHeight)
-				f.Update(func() {})
-				f.Show()
-			})
-			tray.OnAppearanceChange(func() {
-				desktop.SetTrayDark(tray.Dark())
-				syncTrayIcon()
-				if flyout != nil && !flyout.IsDestroyed() && flyout.IsVisible() {
-					flyout.Update(func() {})
-				}
-			})
-		}
-
-		desktop.Update = func(fn func()) {
-			win.Update(func() {
-				if fn != nil {
-					fn()
-				}
-				syncTrayIcon()
-				if flyout != nil && !flyout.IsDestroyed() && flyout.IsVisible() {
-					if h := desktop.TrayFlyoutHeight(); h != flyoutHeight {
-						flyoutHeight = h
-						flyout.SetSize(app.TrayFlyoutWidth, h)
-					}
-					flyout.Update(func() {})
-				}
-			})
-		}
-		desktop.ShowMainWindowFn = func() { showMainWindow(nil) }
-		desktop.OpenGlobalSearchFn = func() { showMainWindow(desktop.OpenSearch) }
-		desktop.HideTrayFlyoutFn = func() {
-			if flyout != nil && !flyout.IsDestroyed() {
-				flyout.Hide()
-			}
-		}
-		desktop.SyncTrayIconFn = syncTrayIcon
-		desktop.ReadOpenAtLoginFn = mygo.App.OpenAtLogin
-		desktop.SetOpenAtLoginFn = mygo.App.SetOpenAtLogin
-		desktop.QuitAppFn = quitCoord.RequestQuit
-
-		desktop.ChooseDiagnosticPath = func() (string, error) {
-			return mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: win, Title: "导出安装诊断", DefaultPath: "Memlane-diagnostic.zip", ButtonLabel: "导出", Filters: []mygo.FileFilter{{Name: "ZIP", Extensions: []string{"zip"}}}})
-		}
-		desktop.OpenExistingAgent = mygo.Shell.OpenPath
-		desktop.OpenExternalURL = mygo.Shell.OpenExternal
-		desktop.ChooseProjectFolder = func() (string, error) {
-			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择源文件夹", ButtonLabel: "添加", Directory: true})
-			if err != nil || len(paths) == 0 {
-				return "", err
-			}
-			return paths[0], nil
-		}
-		// Keep the reading tree alive when the user closes the main window.
-		// An explicit app quit must still close it so dev reloads can finish.
-		win.OnClose(func(event *mygo.CloseEvent) {
-			if !quitCoord.IsQuitting() {
-				event.PreventDefault()
-				win.Hide()
-			}
-		})
-		win.OnFocus(func() {
-			win.Update(func() {
-				desktop.SetWindowActive(true)
-				desktop.OnWindowFocus()
-			})
-		})
-		win.OnBlur(func() { win.Update(func() { desktop.SetWindowActive(false) }) })
-		win.OnHide(func() { win.Update(func() { desktop.SetWindowHidden(true) }) })
-		desktop.BindGraphWindow(win)
-		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-			{Role: mygo.RoleAppMenu},
-			{Label: "文件", Submenu: []*mygo.MenuItem{
-				{Label: "搜索记忆", Accelerator: "CmdOrCtrl+K", Click: func(*mygo.MenuItem, *mygo.Window) { desktop.OpenGlobalSearchFn() }},
-				{Label: "打开 Memlane", Click: func(*mygo.MenuItem, *mygo.Window) { desktop.ShowMainWindowFn() }},
-				{Label: "关闭窗口", Accelerator: "CmdOrCtrl+W", Click: func(*mygo.MenuItem, *mygo.Window) { win.Close() }},
-			}},
-			{Role: mygo.RoleEditMenu},
-			{Role: mygo.RoleWindowMenu},
-		}))
-		mygo.App.OnActivate(func(visible bool) {
-			if !visible || !win.IsVisible() {
-				desktop.ShowMainWindowFn()
-			}
-		})
-		if firstDefault {
-			mygo.App.OnSecondInstance(func(_ []string, _ string) {
-				desktop.ShowMainWindowFn()
-			})
-		}
-
-		if shouldStartHiddenAtLogin(mygo.App.WasOpenedAtLogin(), wasOpenedAtLoginAtReady()) {
-			desktop.SetWindowHidden(true)
-		} else {
-			win.Show()
-		}
-		desktop.Start()
-		desktop.StartForegroundPolling()
-		if tray != nil {
-			desktop.StartTrayBackgroundPolling()
-		}
+		openDesktop(desktop, configuration, firstDefault, ownsInstance, *config != "" || resolved.Engine == "native")
 	})
 	return reportError(stderr, mygo.App.Run())
+}
+
+func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInstance, explicitConfig bool) {
+	win := mygo.NewWindow(mygo.WindowOptions{
+		Title:         "Memlane",
+		Width:         1200,
+		Height:        820,
+		MinWidth:      1200,
+		MinHeight:     820,
+		Hidden:        true,
+		TitleBarStyle: mygo.TitleBarHidden,
+		Vibrancy:      mygo.VibrancySidebar,
+		Content:       ui.View(desktop.View),
+	})
+
+	quitCoord := newQuitCoordinator(
+		desktop.KeepAliveOnQuit,
+		func(ctx context.Context) error {
+			desktop.StopTrayBackgroundPolling()
+			desktop.StopForegroundPolling()
+			return shutdownAppRuntimeOnQuit(
+				ctx,
+				ownsInstance,
+				explicitConfig,
+				configuration,
+				bootstrap.ShutdownAllFirstRuntimes,
+				func(stopCtx context.Context, cfgPath string) error {
+					rt, loadErr := readRuntime(cfgPath)
+					if loadErr != nil {
+						return loadErr
+					}
+					return stopOwner(stopCtx, rt)
+				},
+				bootstrap.ShutdownExternalRuntime,
+			)
+		},
+		mygo.App.Quit,
+		defaultShutdownTimeout,
+		log.Printf,
+	)
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		quitCoord.HandleBeforeQuit(e.PreventDefault)
+	})
+
+	initialIcon, initialTemplate, initialTip := desktop.TrayIconState()
+	tray, trayErr := mygo.NewTray(mygo.TrayOptions{
+		ID:             "memlane-tray",
+		Icon:           initialIcon,
+		IconIsTemplate: initialTemplate,
+		ToolTip:        initialTip,
+	})
+	if trayErr != nil {
+		log.Printf("菜单栏状态图标不可用：%v", trayErr)
+	}
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		desktop.StopTrayBackgroundPolling()
+		desktop.StopForegroundPolling()
+		if tray != nil {
+			tray.Destroy()
+		}
+	})
+
+	var flyout *mygo.Window
+	var flyoutHeight int
+	lastIcon, lastTemplate, lastTip := initialIcon, initialTemplate, initialTip
+	if tray != nil {
+		desktop.SetTrayDark(tray.Dark())
+	}
+	ensureFlyout := func() *mygo.Window {
+		if tray == nil {
+			return nil
+		}
+		if flyout != nil && !flyout.IsDestroyed() {
+			return flyout
+		}
+		flyoutHeight = desktop.TrayFlyoutHeight()
+		f := mygo.NewFlyout(mygo.FlyoutOptions{
+			Tray:         tray,
+			Placement:    mygo.PlacementBottom,
+			Gap:          4,
+			Width:        app.TrayFlyoutWidth,
+			Height:       flyoutHeight,
+			Focusable:    true,
+			Shadow:       true,
+			CornerRadius: 10,
+			Hidden:       true,
+			Content:      ui.View(desktop.TrayFlyoutView),
+		})
+		// Closing by blur/outside click/Escape would destroy a focusable flyout
+		// and break subsequent tray clicks unless prevented and hidden instead.
+		f.OnClose(func(event *mygo.CloseEvent) {
+			if !quitCoord.IsQuitting() {
+				event.PreventDefault()
+				f.Hide()
+			}
+		})
+		flyout = f
+		return f
+	}
+
+	syncTrayIcon := func() {
+		if tray == nil {
+			return
+		}
+		pngBytes, isTemplate, tip := desktop.TrayIconState()
+		if !bytes.Equal(pngBytes, lastIcon) || isTemplate != lastTemplate {
+			if err := tray.SetIcon(pngBytes, isTemplate); err == nil {
+				lastIcon = pngBytes
+				lastTemplate = isTemplate
+			} else {
+				log.Printf("更新菜单栏图标失败：%v", err)
+			}
+		}
+		if tip != lastTip {
+			tray.SetToolTip(tip)
+			lastTip = tip
+		}
+	}
+
+	// Revalidate reading credentials and flush withdrawn UI state before revealing a retained window.
+	showMainWindow := func(action func()) {
+		win.Update(func() {
+			desktop.SetWindowHidden(false)
+			if action != nil {
+				action()
+			}
+		})
+		win.Update(func() {
+			win.Show()
+			win.Focus()
+		})
+	}
+
+	if tray != nil {
+		syncTrayIcon()
+		tray.OnClick(func() {
+			desktop.SetTrayDark(tray.Dark())
+			syncTrayIcon()
+			f := ensureFlyout()
+			if f == nil {
+				showMainWindow(nil)
+				return
+			}
+			if f.IsVisible() {
+				f.Hide()
+				return
+			}
+			desktop.RefreshOpenAtLoginAsync()
+			desktop.RefreshForTrayClick()
+			// Re-anchor against the live clicked tray icon bounds (handles
+			// initial layout, icon shifts, and multi-monitor menu bars).
+			flyoutHeight = desktop.TrayFlyoutHeight()
+			f.SetSize(app.TrayFlyoutWidth, flyoutHeight)
+			f.Update(func() {})
+			f.Show()
+		})
+		tray.OnAppearanceChange(func() {
+			desktop.SetTrayDark(tray.Dark())
+			syncTrayIcon()
+			if flyout != nil && !flyout.IsDestroyed() && flyout.IsVisible() {
+				flyout.Update(func() {})
+			}
+		})
+	}
+
+	desktop.Update = func(fn func()) {
+		win.Update(func() {
+			if fn != nil {
+				fn()
+			}
+			syncTrayIcon()
+			if flyout != nil && !flyout.IsDestroyed() && flyout.IsVisible() {
+				if h := desktop.TrayFlyoutHeight(); h != flyoutHeight {
+					flyoutHeight = h
+					flyout.SetSize(app.TrayFlyoutWidth, h)
+				}
+				flyout.Update(func() {})
+			}
+		})
+	}
+	desktop.ShowMainWindowFn = func() { showMainWindow(nil) }
+	desktop.OpenGlobalSearchFn = func() { showMainWindow(desktop.OpenSearch) }
+	desktop.HideTrayFlyoutFn = func() {
+		if flyout != nil && !flyout.IsDestroyed() {
+			flyout.Hide()
+		}
+	}
+	desktop.SyncTrayIconFn = syncTrayIcon
+	desktop.ReadOpenAtLoginFn = mygo.App.OpenAtLogin
+	desktop.SetOpenAtLoginFn = mygo.App.SetOpenAtLogin
+	desktop.QuitAppFn = quitCoord.RequestQuit
+
+	desktop.ChooseDiagnosticPath = func() (string, error) {
+		return mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: win, Title: "导出安装诊断", DefaultPath: "Memlane-diagnostic.zip", ButtonLabel: "导出", Filters: []mygo.FileFilter{{Name: "ZIP", Extensions: []string{"zip"}}}})
+	}
+	desktop.OpenExistingAgent = mygo.Shell.OpenPath
+	desktop.OpenExternalURL = mygo.Shell.OpenExternal
+	desktop.ChooseProjectFolder = func() (string, error) {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择源文件夹", ButtonLabel: "添加", Directory: true})
+		if err != nil || len(paths) == 0 {
+			return "", err
+		}
+		return paths[0], nil
+	}
+	// Keep the reading tree alive when the user closes the main window.
+	// An explicit app quit must still close it so dev reloads can finish.
+	win.OnClose(func(event *mygo.CloseEvent) {
+		if !quitCoord.IsQuitting() {
+			event.PreventDefault()
+			win.Hide()
+		}
+	})
+	win.OnFocus(func() {
+		win.Update(func() {
+			desktop.SetWindowActive(true)
+			desktop.OnWindowFocus()
+		})
+	})
+	win.OnBlur(func() { win.Update(func() { desktop.SetWindowActive(false) }) })
+	win.OnHide(func() { win.Update(func() { desktop.SetWindowHidden(true) }) })
+	desktop.BindGraphWindow(win)
+	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+		{Role: mygo.RoleAppMenu},
+		{Label: "文件", Submenu: []*mygo.MenuItem{
+			{Label: "搜索记忆", Accelerator: "CmdOrCtrl+K", Click: func(*mygo.MenuItem, *mygo.Window) { desktop.OpenGlobalSearchFn() }},
+			{Label: "打开 Memlane", Click: func(*mygo.MenuItem, *mygo.Window) { desktop.ShowMainWindowFn() }},
+			{Label: "关闭窗口", Accelerator: "CmdOrCtrl+W", Click: func(*mygo.MenuItem, *mygo.Window) { win.Close() }},
+		}},
+		{Role: mygo.RoleEditMenu},
+		{Role: mygo.RoleWindowMenu},
+	}))
+	mygo.App.OnActivate(func(visible bool) {
+		if !visible || !win.IsVisible() {
+			desktop.ShowMainWindowFn()
+		}
+	})
+	if firstDefault {
+		mygo.App.OnSecondInstance(func(_ []string, _ string) {
+			desktop.ShowMainWindowFn()
+		})
+	}
+
+	if shouldStartHiddenAtLogin(mygo.App.WasOpenedAtLogin(), wasOpenedAtLoginAtReady()) {
+		desktop.SetWindowHidden(true)
+	} else {
+		win.Show()
+	}
+	desktop.Start()
+	desktop.StartForegroundPolling()
+	if tray != nil {
+		desktop.StartTrayBackgroundPolling()
+	}
 }
 
 // appearanceSource is read at startup; dev overrides take precedence over the

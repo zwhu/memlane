@@ -209,6 +209,24 @@ func (h HTTPCompleter) Complete(ctx context.Context, req CompletionRequest) (Com
 	return response, nil
 }
 
+// OpenAIPayload builds the wire request shared by HTTP and in-process bridges.
+func (req CompletionRequest) OpenAIPayload(model string, schema json.RawMessage) map[string]any {
+	payload := map[string]any{"model": model, "messages": req.Messages}
+	if req.Temperature != nil {
+		payload["temperature"] = *req.Temperature
+	}
+	if req.MaxTokens != nil {
+		payload["max_tokens"] = *req.MaxTokens
+	}
+	if len(schema) > 0 {
+		payload["response_format"] = map[string]any{
+			"type":        "json_schema",
+			"json_schema": map[string]any{"name": req.SchemaName, "strict": true, "schema": schema},
+		}
+	}
+	return payload
+}
+
 func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (CompletionResponse, completionChoice, error) {
 	var out CompletionResponse
 	var choice completionChoice
@@ -234,21 +252,12 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 		u.Path += "/chat/completions"
 	}
 
-	payload := map[string]any{"model": completeWireModel(field(cfg, "provider"), field(cfg, "mode"), model), "messages": req.Messages}
-	if req.Temperature != nil {
-		payload["temperature"] = *req.Temperature
-	}
-	if req.MaxTokens != nil {
-		payload["max_tokens"] = *req.MaxTokens
-	}
+	schema := req.JSONSchema
 	sessionSchema := usesSessionSchema(req)
-	if len(req.JSONSchema) > 0 {
-		schema := req.JSONSchema
-		if !bridge && sessionSchema {
-			schema = strictSessionSchema(schema)
-		}
-		payload["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": req.SchemaName, "strict": true, "schema": schema}}
+	if !bridge && sessionSchema && len(schema) > 0 {
+		schema = strictSessionSchema(schema)
 	}
+	payload := req.OpenAIPayload(completeWireModel(field(cfg, "provider"), field(cfg, "mode"), model), schema)
 	res, start, err := h.sendCompletion(ctx, u, payload, key, bridge, false)
 	if err != nil {
 		return out, choice, err
@@ -256,52 +265,7 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	body := res.Body
 	defer body.Close()
 	if res.StatusCode != http.StatusOK {
-		var providerCode string
-		if bridge || len(req.JSONSchema) > 0 {
-			var rejected struct {
-				Error struct{ Code, Param string }
-			}
-			data, readErr := readBodyWithIdleTimeout(ctx, body, 16384, h.IdleReadTimeout)
-			if readErr != nil {
-				return out, choice, readErr
-			}
-			if json.Unmarshal(data, &rejected) == nil {
-				code := rejected.Error.Code
-				providerCode = code
-				if bridge {
-					if len(req.JSONSchema) > 0 && isDefiniteSessionOutputCode(code) {
-						path := res.Header.Get("X-Memlane-Output-Schema-Location")
-						return out, choice, bridgeOutputError(code, path)
-					}
-					switch code {
-					case "codex_schema_unsupported", "codex_response_format_unsupported", "pi_provider_schema_unsupported":
-						return out, choice, &schemaError{"completion_schema_unsupported"}
-					}
-					if isAllowedBridgeHTTPCode(code) {
-						var message string
-						id := res.Header.Get("X-Memlane-Bridge-Request-Id")
-						if engine.IsBridgeExtractionFailure(code) && bridgeRequestIDPattern.MatchString(id) {
-							message = "bridge_request_id=" + id
-						}
-						return out, choice, &engine.EngineError{StatusCode: res.StatusCode, Code: code, Message: message}
-					}
-				}
-				if len(req.JSONSchema) > 0 && (res.StatusCode == 400 || res.StatusCode == 422) {
-					switch code {
-					case "invalid_json_schema", "json_schema_unsupported", "response_format_unsupported":
-						return out, choice, &schemaError{"completion_schema_unsupported"}
-					case "unsupported_value", "unsupported_parameter":
-						if rejected.Error.Param == "response_format" {
-							return out, choice, &schemaError{"completion_schema_unsupported"}
-						}
-					}
-				}
-			}
-		}
-		if code, _ := engine.ExtractionCompletionClass(providerCode, res.StatusCode); sessionSchema && code != "" {
-			return out, choice, &engine.EngineError{StatusCode: res.StatusCode, Code: code}
-		}
-		return out, choice, fmt.Errorf("completion HTTP status %d", res.StatusCode)
+		return out, choice, h.openAIError(ctx, res, bridge, len(req.JSONSchema) > 0, sessionSchema)
 	}
 	var reply struct {
 		ID      string
@@ -317,6 +281,45 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	}
 	choice = reply.Choices[0]
 	return CompletionResponse{Content: choice.Message.Content, Model: reply.Model, RequestID: reply.ID, LatencyMS: time.Since(start).Milliseconds()}, choice, nil
+}
+
+func (h HTTPCompleter) openAIError(ctx context.Context, res *http.Response, bridge, structured, session bool) error {
+	status := res.StatusCode
+	var rejected struct{ Code, Param string }
+	if bridge || structured {
+		if err := readCompletionError(ctx, res, h.IdleReadTimeout, &rejected); err != nil {
+			return err
+		}
+	}
+	code := rejected.Code
+	if bridge {
+		switch {
+		case structured && isDefiniteSessionOutputCode(code):
+			return bridgeOutputError(code, res.Header.Get("X-Memlane-Output-Schema-Location"))
+		case code == "codex_schema_unsupported", code == "codex_response_format_unsupported", code == "pi_provider_schema_unsupported":
+			return &schemaError{"completion_schema_unsupported"}
+		case isAllowedBridgeHTTPCode(code):
+			failure := &engine.EngineError{StatusCode: status, Code: code}
+			if id := res.Header.Get("X-Memlane-Bridge-Request-Id"); engine.IsBridgeExtractionFailure(code) && bridgeRequestIDPattern.MatchString(id) {
+				failure.Message = "bridge_request_id=" + id
+			}
+			return failure
+		}
+	}
+	if structured && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+		switch code {
+		case "invalid_json_schema", "json_schema_unsupported", "response_format_unsupported":
+			return &schemaError{"completion_schema_unsupported"}
+		case "unsupported_value", "unsupported_parameter":
+			if rejected.Param == "response_format" {
+				return &schemaError{"completion_schema_unsupported"}
+			}
+		}
+	}
+	if class, _ := engine.ExtractionCompletionClass(code, status); session && class != "" {
+		return &engine.EngineError{StatusCode: status, Code: class}
+	}
+	return fmt.Errorf("completion HTTP status %d", status)
 }
 
 func configuredCompletion(s modelSnapshot, messages []CompletionMessage, name string, schema json.RawMessage) (CompletionRequest, error) {
@@ -447,11 +450,7 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 	}
 	out.SchemaPassed = true
 	out.StructuredMode = "native_json_schema"
-	prompt := "Extract the durable decision as a short summary. Set ok=true. User: Which port is reserved? Assistant: Use port 8743 for the local catalog."
-	if language != "" {
-		prompt += " Write the summary in " + language + "."
-	}
-	reply, choice, err := run(prompt, "MemlaneQualityCheck", probeSchema)
+	reply, choice, err := run(ProbeQualityPrompt(language), "MemlaneQualityCheck", probeSchema)
 	if err != nil || choice.Message.Refusal != "" || !validProbeSummary(reply.Content) || !validProbeQuality(reply.Content, language) {
 		return failed("probe_quality_failed", err)
 	}
@@ -481,7 +480,12 @@ func validProbeQuality(raw, language string) bool {
 	if json.Unmarshal([]byte(raw), &result) != nil {
 		return false
 	}
-	summary := strings.ToLower(result.Summary)
+	return ProbeQuality(result.Summary, language)
+}
+
+// ProbeQuality checks the durable decision in the shared model probe.
+func ProbeQuality(summary, language string) bool {
+	summary = strings.ToLower(summary)
 	if !strings.Contains(summary, "8743") || strings.Contains(summary, "set ok=true") ||
 		strings.Contains(summary, "extract the durable decision") {
 		return false
@@ -495,8 +499,29 @@ func validProbeQuality(raw, language string) bool {
 	return true
 }
 
+// ProbeQualityPrompt supplies the same evidence to both completion transports.
+func ProbeQualityPrompt(language string) string {
+	prompt := "Extract the durable decision as a short summary. Set ok=true. User: Which port is reserved? Assistant: Use port 8743 for the local catalog."
+	if language != "" {
+		prompt += " Write the summary in " + language + "."
+	}
+	return prompt
+}
+
 func usesSessionSchema(req CompletionRequest) bool {
 	return req.SchemaName == "CodingDistillAndGraph" || req.SchemaName == "CodingDistillOnly" || bytes.Equal(req.JSONSchema, sessionGraphSchema)
+}
+
+func readCompletionError[T any](ctx context.Context, res *http.Response, idle time.Duration, target *T) error {
+	data, err := readBodyWithIdleTimeout(ctx, res.Body, 16<<10, idle)
+	if err != nil {
+		return err
+	}
+	var response struct{ Error T }
+	if json.Unmarshal(data, &response) == nil {
+		*target = response.Error
+	}
+	return nil
 }
 
 func (h HTTPCompleter) sendCompletion(ctx context.Context, u *url.URL, payload map[string]any, key string, bridge, anthropic bool) (*http.Response, time.Time, error) {

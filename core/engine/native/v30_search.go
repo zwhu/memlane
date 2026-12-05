@@ -10,7 +10,7 @@ import (
 	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
-const v30GraphSource = "m.dataset_id=e.dataset_id AND m.id=json_extract(source.value,'$.document_id') AND m.content_hash=json_extract(source.value,'$.content_hash') AND m.lifecycle_state IN ('active','stale')"
+const liveGraphSourceSQL = "m.dataset_id=e.dataset_id AND m.id=json_extract(source.value,'$.document_id') AND m.content_hash=json_extract(source.value,'$.content_hash') AND m.lifecycle_state IN ('active','stale')"
 
 func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
 	out := engine.SearchResult{Hits: []engine.SearchHit{}}
@@ -38,21 +38,22 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	for _, term := range append(query.Terms, query.ExactTerms...) {
 		match += " OR {title synonym_tokens}:" + ftsLiteral(term)
 	}
-	out, err = e.v30SearchMatch(ctx, req, out, match)
+	out, err = e.searchMatch(ctx, req, out, match)
 	if err == nil && len(out.Hits) == 0 && query.ChunkFallbackMatch != "" && query.ChunkMatch != "" {
-		return e.v30SearchMatch(ctx, req, out, query.ChunkFallbackMatch)
+		return e.searchMatch(ctx, req, out, query.ChunkFallbackMatch)
 	}
 	return out, err
 }
 
-func (e *Engine) v30SearchMatch(ctx context.Context, req engine.SearchRequest, out engine.SearchResult, match string) (engine.SearchResult, error) {
+func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out engine.SearchResult, match string) (engine.SearchResult, error) {
 	limit := min(pageLimit(req.Limit, pageLimit(req.Filters.Limit, 20)), 1000)
 	if req.Filters.Limit > 0 {
 		limit = min(limit, req.Filters.Limit)
 	}
 	seen := map[[2]string]engine.SearchHit{}
 	facts := map[[2]string]bool{}
-	err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+	session, kinds, tags := recallSessionFilter(req.Filters), jsonList(recallKinds(req.Filters.Kind)), jsonList(req.Filters.NodeSets)
+	err := e.readTx(ctx, func(tx *sql.Tx) error {
 		for _, scope := range req.Scopes {
 			rows, err := tx.QueryContext(ctx, `
 WITH matches AS MATERIALIZED (
@@ -63,12 +64,12 @@ WITH matches AS MATERIALIZED (
  FROM matches c JOIN memories m ON m.id=c.memory_id
  WHERE m.lifecycle_state IN ('active','stale') AND m.kind IN ('memory','direct','common','file') AND ?<>'graph'
  UNION ALL
- SELECT q.entry_id,'qa',c.title,c.content,'active',q.session_id,json_patch(CASE WHEN json_type(q.payload_json,'$.source_meta')='object' THEN json_extract(q.payload_json,'$.source_meta') ELSE '{}' END,  `+strings.ReplaceAll(v30MessageContent, "payload_json", "q.payload_json")+`),1.0 + c.relevance,true
+ SELECT q.entry_id,'qa',c.title,c.content,'active',q.session_id,json_patch(CASE WHEN json_type(q.payload_json,'$.source_meta')='object' THEN json_extract(q.payload_json,'$.source_meta') ELSE '{}' END,  `+strings.ReplaceAll(messageContentSQL, "payload_json", "q.payload_json")+`),1.0 + c.relevance,true
  FROM matches c JOIN messages q ON q.row_id=c.message_row_id
  WHERE q.kind='capture_qa' AND q.archive_state='available' AND q.delivery_purpose IN ('qa','in_session_pending') AND q.extract_result_unknown=0 AND coalesce(json_extract(q.meta_json,'$.session_end_result_unknown'),0)=0 AND q.entry_id<>'' AND (?='' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''),q.user_id)=?) AND ?<>'graph'
  UNION ALL
  SELECT m.id,m.kind,m.title,e.fact_text,m.lifecycle_state,m.session_id,m.meta_json,0.5,false
- FROM graph_edges e JOIN json_each(e.sources_json) source JOIN memories m ON `+v30GraphSource+`
+ FROM graph_edges e JOIN json_each(e.sources_json) source JOIN memories m ON `+liveGraphSourceSQL+`
  WHERE e.dataset_id=? AND e.superseded_by IS NULL AND ?<>'chunks' AND EXISTS (
  SELECT 1 FROM matches c WHERE c.edge_id=e.id OR c.entity_id IN (e.src_id,e.dst_id) OR
  EXISTS (
@@ -86,7 +87,7 @@ AND (coalesce(json_array_length(?),0)=0 OR EXISTS (
  SELECT 1 FROM (SELECT 1) WHERE 1=1 `+recallNodeSets+`
 ))
 ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.UserID, scope.UserID, req.Mode, scope.DatasetID, req.Mode,
-				recallSessionFilter(req.Filters), recallSessionFilter(req.Filters), jsonList(recallKinds(req.Filters.Kind)), jsonList(recallKinds(req.Filters.Kind)), jsonList(req.Filters.NodeSets), jsonList(req.Filters.NodeSets))
+				session, session, kinds, kinds, tags, tags)
 			if err != nil {
 				return err
 			}
@@ -145,11 +146,11 @@ func (e *Engine) Graph(ctx context.Context, req engine.GraphRequest) (out engine
 		return out, err
 	}
 	defer end()
-	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+	err = e.readTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT e.id,e.src_id,e.dst_id,e.rel,e.fact_text,a.name,a.entity_type,b.name,b.entity_type
 FROM graph_edges e JOIN graph_entities a ON a.dataset_id=e.dataset_id AND a.id=e.src_id JOIN graph_entities b ON b.dataset_id=e.dataset_id AND b.id=e.dst_id
 WHERE e.dataset_id=? AND e.superseded_by IS NULL AND (?='' OR instr(lower(a.name||' '||b.name||' '||e.fact_text),lower(?))>0)
-AND EXISTS (SELECT 1 FROM json_each(e.sources_json) source JOIN memories m ON `+v30GraphSource+`) ORDER BY e.seq LIMIT 2000`, req.Scope.DatasetID, req.Filter, req.Filter)
+AND EXISTS (SELECT 1 FROM json_each(e.sources_json) source JOIN memories m ON `+liveGraphSourceSQL+`) ORDER BY e.seq LIMIT 2000`, req.Scope.DatasetID, req.Filter, req.Filter)
 		if err != nil {
 			return err
 		}

@@ -24,6 +24,8 @@ import (
 
 var deprecatedEmbeddingWarnOnce sync.Once
 
+const defaultGatewayURL = "http://127.0.0.1:18790"
+
 type runtimeConfig struct {
 	Engine              string            `json:"engine,omitempty"`
 	Embedding           json.RawMessage   `json:"embedding,omitempty"`
@@ -121,7 +123,7 @@ func readRuntimeWithOptions(path string, allowCWD bool) (runtimeConfig, error) {
 	cfg.OfficialData = cfg.localPath(strings.TrimSpace(cfg.OfficialData))
 	cfg.GatewayURL = strings.TrimRight(cfg.ExplicitGateway, "/")
 	if cfg.Engine == "" && cfg.GatewayURL == "" {
-		cfg.GatewayURL = "http://127.0.0.1:18790"
+		cfg.GatewayURL = defaultGatewayURL
 	}
 	cfg.ManagementTokenFile = cfg.localPath(firstNonempty(cfg.ManagementTokenFile, cfg.Control.ManagementTokenFile))
 	cfg.EngineWorkDir = cfg.localPath(cfg.EngineWorkDir)
@@ -175,9 +177,7 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 		} else {
 			storeRoot = cfg.localPath(storeRoot)
 		}
-		if gatewayURL == "" {
-			gatewayURL = "http://127.0.0.1:18790"
-		}
+		gatewayURL = firstNonempty(gatewayURL, defaultGatewayURL)
 	}
 	if !filepath.IsAbs(storeRoot) {
 		return resolvedRuntime{}, errors.New("native engine requires an explicit absolute store_root")
@@ -322,35 +322,36 @@ func validateNativeStoreFiles(root, configPath string) error {
 		if err := check(target); err != nil {
 			return err
 		}
-		if name != "" {
-			for _, forbidden := range forbiddenRoots {
-				for _, oldName := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm", "cache.db", "cognee_db", ".service-owner", appInstanceLockFilename} {
-					oldInfo, err := os.Stat(filepath.Join(forbidden, oldName))
-					if errors.Is(err, os.ErrNotExist) {
-						continue
-					}
-					if err != nil {
-						return err
-					}
-					if os.SameFile(info, oldInfo) {
-						return fmt.Errorf("native store path %q is a hard link to a Cognee library file", path)
-					}
+		if name == "" {
+			continue
+		}
+		for _, forbidden := range forbiddenRoots {
+			for _, oldName := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm", "cache.db", "cognee_db", ".service-owner", appInstanceLockFilename} {
+				oldInfo, err := os.Stat(filepath.Join(forbidden, oldName))
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if os.SameFile(info, oldInfo) {
+					return fmt.Errorf("native store path %q is a hard link to a Cognee library file", path)
 				}
 			}
-			f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-			if err != nil {
-				return err
-			}
-			opened, statErr := f.Stat()
-			if err := errors.Join(statErr, f.Close()); err != nil {
-				return err
-			}
-			if hasMultipleLinks(opened) {
-				return fmt.Errorf("native store path %q has multiple hard links", path)
-			}
-			if !os.SameFile(info, opened) {
-				return fmt.Errorf("native store entry %q changed during validation", path)
-			}
+		}
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return err
+		}
+		opened, statErr := f.Stat()
+		if err := errors.Join(statErr, f.Close()); err != nil {
+			return err
+		}
+		if hasMultipleLinks(opened) {
+			return fmt.Errorf("native store path %q has multiple hard links", path)
+		}
+		if !os.SameFile(info, opened) {
+			return fmt.Errorf("native store entry %q changed during validation", path)
 		}
 	}
 	return nil

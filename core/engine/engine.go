@@ -192,30 +192,18 @@ type SearchHit struct {
 }
 
 func (h *SearchHit) UnmarshalJSON(data []byte) error {
-	type rawSearchHit struct {
-		DatasetID  string         `json:"dataset_id"`
-		DocumentID string         `json:"document_id"`
-		Title      string         `json:"title"`
-		Snippet    string         `json:"snippet"`
-		Score      *float64       `json:"score"`
-		Metadata   map[string]any `json:"metadata,omitempty"`
+	type searchHit SearchHit
+	var raw struct {
+		searchHit
+		Score *float64 `json:"score"`
 	}
-	var raw rawSearchHit
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	h.DatasetID = raw.DatasetID
-	h.DocumentID = raw.DocumentID
-	h.Title = raw.Title
-	h.Snippet = raw.Snippet
-	h.Metadata = raw.Metadata
-	h.DirectMatch = false
-	if raw.Score == nil {
-		h.Score = 0
-		h.ScoreMissing = true
-	} else {
+	*h = SearchHit(raw.searchHit)
+	h.ScoreMissing = raw.Score == nil
+	if raw.Score != nil {
 		h.Score = *raw.Score
-		h.ScoreMissing = false
 	}
 	return nil
 }

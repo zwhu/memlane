@@ -1,6 +1,28 @@
 package sqliteutil
 
-import "database/sql"
+import (
+	"context"
+	"database/sql"
+)
+
+type Queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func Query[T any](ctx context.Context, db Queryer, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return CollectRows(rows, scan)
+}
+
+func Strings(ctx context.Context, db Queryer, query string, args ...any) ([]string, error) {
+	return Query(ctx, db, func(row *sql.Rows) (value string, err error) {
+		err = row.Scan(&value)
+		return
+	}, query, args...)
+}
 
 // FinishTx commits after fn succeeds and rolls back on all other exits.
 func FinishTx(tx *sql.Tx, fn func(*sql.Tx) error) error {

@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
@@ -29,20 +28,7 @@ type bridgeCompleter struct {
 var _ native.Completer = bridgeCompleter{}
 
 func bridgeCompletionRequest(model string, req native.CompletionRequest) (completion.ExecuteRequest, error) {
-	payload := map[string]any{"model": model, "messages": req.Messages}
-	if req.Temperature != nil {
-		payload["temperature"] = *req.Temperature
-	}
-	if req.MaxTokens != nil {
-		payload["max_tokens"] = *req.MaxTokens
-	}
-	if len(req.JSONSchema) > 0 {
-		payload["response_format"] = map[string]any{
-			"type":        "json_schema",
-			"json_schema": map[string]any{"name": req.SchemaName, "strict": true, "schema": req.JSONSchema},
-		}
-	}
-	raw, err := json.Marshal(payload)
+	raw, err := json.Marshal(req.OpenAIPayload(model, req.JSONSchema))
 	if err != nil {
 		return completion.ExecuteRequest{}, bridge.NewBridgeError("invalid_request", 400, bridge.DispatchPhasePreDispatch, nil)
 	}
@@ -167,13 +153,9 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 	out.StructuredMode = "native_json_schema"
 
 	language, _ := req.Runtime["output_language"].(string)
-	prompt := "Extract the durable decision as a short summary. Set ok=true. User: Which port is reserved? Assistant: Use port 8743 for the local catalog."
-	if language != "" {
-		prompt += " Write the summary in " + language + "."
-	}
 	out.ErrorCode = "probe_quality_failed"
-	quality, err := run(prompt, "MemlaneQualityCheck")
-	if err != nil || !bridgeProbeQuality(bridgeProbeSummary(quality), language) {
+	quality, err := run(native.ProbeQualityPrompt(language), "MemlaneQualityCheck")
+	if err != nil || !native.ProbeQuality(bridgeProbeSummary(quality), language) {
 		return probeStageFailure(ctx, out, err)
 	}
 	out.QualityPassed = true
@@ -205,21 +187,4 @@ func bridgeProbeSummary(raw string) string {
 		return ""
 	}
 	return strings.TrimSpace(response.Summary)
-}
-
-func bridgeProbeQuality(summary, language string) bool {
-	summary = strings.ToLower(summary)
-	if !strings.Contains(summary, "8743") || strings.Contains(summary, "set ok=true") ||
-		strings.Contains(summary, "extract the durable decision") {
-		return false
-	}
-	hasHan := strings.ContainsFunc(summary, func(r rune) bool { return unicode.Is(unicode.Han, r) })
-	switch language = strings.ToLower(strings.TrimSpace(language)); {
-	case strings.HasPrefix(language, "zh"), strings.Contains(language, "中文"), language == "chinese":
-		return hasHan
-	case language == "en", strings.HasPrefix(language, "en-"), language == "english":
-		return !hasHan && strings.Contains(summary, "port") && strings.Contains(summary, "catalog")
-	default:
-		return true
-	}
 }

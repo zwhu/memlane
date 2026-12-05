@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 func parseSourceIndex(raw json.RawMessage) int {
@@ -279,18 +280,5 @@ func (e *Engine) filterSessionGraph(ctx context.Context, ds string, graph *graph
 }
 
 func (e *Engine) queryEntityTypes(ctx context.Context, dataset, name string) ([]string, error) {
-	rows, err := e.store.Reader().QueryContext(ctx, "SELECT entity_type FROM graph_entities WHERE dataset_id=? AND norm_name=?", dataset, name)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var types []string
-	for rows.Next() {
-		var kind string
-		if err := rows.Scan(&kind); err != nil {
-			return nil, err
-		}
-		types = append(types, kind)
-	}
-	return types, rows.Err()
+	return sqliteutil.Strings(ctx, e.store.Reader(), "SELECT entity_type FROM graph_entities WHERE dataset_id=? AND norm_name=?", dataset, name)
 }

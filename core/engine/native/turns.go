@@ -153,11 +153,6 @@ create_file delete_file update_file`)
 file find grep head hexdump hostname id jq less ll locate look ls lsof md5sum mdfind more nl od
 printenv printf ps pwd readlink realpath rev rg sha256sum shasum sort stat strings tac tail test top
 tr tree type uname uniq wc whereis which whoami xxd yq gofmt`)
-	verifyPrograms = wordSet(`ab bash behave black bun bundle cargo clang cmake conda coverage curl cypress deno docker dotnet
-eslint flake8 gcc go gradle gradlew hatch http httpie hypothesis isort java javac jest kubectl make
-mocha mvn mypy node nox npm npx pdm pip pip3 pipx playwright pnpm poetry pre-commit prettier pylint
-pyright pytest python python3 rake rspec ruff sh swift terraform tox tsc ty uv uvx vitest wget wrk
-xcodebuild yarn zsh`)
 	fileModifyingPrograms = wordSet(`bzip2 chgrp chmod chown cp dd gunzip gzip install ln mkdir mv patch rm rmdir rsync shred sqlite3 tar
 tee touch truncate unzip xz zip apply_patch`)
 	readOnlyGit = wordSet(`blame cat-file check-ignore config count-objects describe diff diff-index diff-tree for-each-ref
@@ -289,22 +284,10 @@ func splitShell(command string) []shellPart {
 			flushPart(piped)
 			if ch == '\n' {
 				for _, doc := range heredocs {
-					bodyStart := min(i+1, len(command))
-					bodyEnd := bodyStart
-					for i+1 < len(command) {
-						start := i + 1
-						offset := strings.IndexByte(command[start:], '\n')
-						i = len(command)
-						if offset >= 0 {
-							i = start + offset
-						}
-						if strings.TrimLeft(command[start:i], "\t") == doc.delimiter {
-							break
-						}
-						bodyEnd = min(i+1, len(command))
-					}
+					var body string
+					body, i = readHeredoc(command, i+1, doc.delimiter)
 					if doc.partIndex < len(parts) {
-						parts[doc.partIndex].heredoc += command[bodyStart:bodyEnd]
+						parts[doc.partIndex].heredoc += body
 					}
 				}
 				heredocs = nil
@@ -348,6 +331,22 @@ func splitShell(command string) []shellPart {
 	return parts
 }
 
+func readHeredoc(command string, start int, delimiter string) (string, int) {
+	start = min(start, len(command))
+	for offset := start; offset < len(command); {
+		line, rest, newline := strings.Cut(command[offset:], "\n")
+		lineEnd := offset + len(line)
+		if strings.TrimLeft(line, "\t") == delimiter {
+			return command[start:offset], lineEnd
+		}
+		if !newline {
+			break
+		}
+		offset = len(command) - len(rest)
+	}
+	return command[start:], len(command)
+}
+
 func scratch(name string) bool {
 	if strings.HasPrefix(name, "$") {
 		return true
@@ -373,41 +372,24 @@ func scratchOnly(args []string) bool {
 	return found
 }
 
-func phaseRank(phase TracePhase) int {
-	switch phase {
-	case PhaseChange:
-		return 3
-	case PhaseVerify:
-		return 2
-	case PhaseExplore:
-		return 1
-	default:
-		return 0
-	}
-}
+var phaseRank = map[TracePhase]int{PhaseExplore: 1, PhaseVerify: 2, PhaseChange: 3}
 
 func shellPhase(command string, depth int) TracePhase {
 	var highest TracePhase
 	for _, part := range splitShell(command) {
 		phase := commandPhase(part, depth)
-		if phaseRank(phase) > phaseRank(highest) {
+		if phaseRank[phase] > phaseRank[highest] {
 			highest = phase
 		}
 	}
 	return highest
 }
-func wrapperOptionTakesValue(program, option string) bool {
-	switch program {
-	case "sudo":
-		return slices.Contains([]string{"-u", "--user", "-g", "--group"}, option)
-	case "nice":
-		return option == "-n" || option == "--adjustment"
-	case "timeout":
-		return option == "-k" || option == "--kill-after" || option == "-s" || option == "--signal"
-	case "env":
-		return option == "-u" || option == "--unset" || option == "-C" || option == "--chdir"
-	}
-	return false
+
+var wrapperOptionsWithValue = map[string][]string{
+	"sudo":    {"-u", "--user", "-g", "--group"},
+	"nice":    {"-n", "--adjustment"},
+	"timeout": {"-k", "--kill-after", "-s", "--signal"},
+	"env":     {"-u", "--unset", "-C", "--chdir"},
 }
 
 func commandPhase(part shellPart, depth int) TracePhase {
@@ -426,7 +408,7 @@ func commandPhase(part shellPart, depth int) TracePhase {
 		for len(words) > 0 && strings.HasPrefix(words[0], "-") {
 			opt := words[0]
 			words = words[1:]
-			if wrapperOptionTakesValue(program, opt) && len(words) > 0 {
+			if len(words) > 0 && slices.Contains(wrapperOptionsWithValue[program], opt) {
 				words = words[1:]
 			}
 		}
@@ -472,7 +454,8 @@ func commandPhase(part shellPart, depth int) TracePhase {
 			return ""
 		}
 		return PhaseChange
-	case program == "find" && (slices.Contains(args, "-delete") || slices.Contains(args, "-exec")):
+	case program == "find" && (slices.Contains(args, "-delete") || slices.Contains(args, "-exec")),
+		program == "gofmt" && slices.Contains(args, "-w"):
 		return PhaseChange
 	case fileModifyingPrograms[program]:
 		if scratchOnly(args) {
@@ -481,12 +464,8 @@ func commandPhase(part shellPart, depth int) TracePhase {
 		return PhaseChange
 	case noPhasePrograms[program]:
 		return ""
-	case program == "gofmt" && slices.Contains(args, "-w"):
-		return PhaseChange
 	case readOnlyPrograms[program] || filterPrograms[program]:
 		return PhaseExplore
-	case verifyPrograms[program]:
-		return PhaseVerify
 	}
 	return PhaseVerify // A project CLI or script is a run.
 }
@@ -542,21 +521,13 @@ func pythonScriptPhase(script string) TracePhase {
 
 func toolTrace(row RawEntryRow) (string, map[string]any) {
 	p := row.Payload
-	tool := field(p, "origin_function")
-	if tool == "" {
-		tool = field(p, "tool_name")
+	tool := cmp.Or(field(p, "origin_function"), field(p, "tool_name"), field(p, "tool"))
+	for _, key := range []string{"method_params", "tool_input"} {
+		if params, _ := p[key].(map[string]any); params != nil {
+			return tool, params
+		}
 	}
-	if tool == "" {
-		tool = field(p, "tool")
-	}
-	params, _ := p["method_params"].(map[string]any)
-	if params == nil {
-		params, _ = p["tool_input"].(map[string]any)
-	}
-	if params == nil {
-		params = p
-	}
-	return tool, params
+	return tool, p
 }
 
 func ClassifyTracePhase(row RawEntryRow) TracePhase {
@@ -997,18 +968,13 @@ func renderWindowLeadIn(blocks []windowQAContext, budget int) (string, []string,
 		body := clipped(block.header, bodyBudget)
 		leadIn.WriteString(block.label)
 		bodyRunes := utf8.RuneCountInString(body)
-		separatorRunes := 0
+		written := bodyRunes
 		if !strings.HasSuffix(body, "\n") {
-			if bodyRunes == bodyBudget {
-				bodyRunes--
-				body = clipped(body, bodyRunes)
-			}
-			separatorRunes = 1
+			bodyRunes = min(bodyRunes, bodyBudget-1)
+			body = clipped(body, bodyRunes) + "\n"
+			written = bodyRunes + 1
 		}
 		leadIn.WriteString(body)
-		if separatorRunes > 0 {
-			leadIn.WriteByte('\n')
-		}
 		if question := clipped(block.question, max(0, bodyRunes-len(userLabel))); question != "" {
 			texts = append(texts, question)
 		}
@@ -1016,7 +982,7 @@ func renderWindowLeadIn(blocks []windowQAContext, budget int) (string, []string,
 		if answer := clipped(block.answer, max(0, bodyRunes-answerStart)); answer != "" {
 			texts = append(texts, answer)
 		}
-		budget -= labelRunes + bodyRunes + separatorRunes
+		budget -= labelRunes + written
 		labels -= labelRunes
 	}
 	return leadIn.String(), texts, allFit
@@ -1029,14 +995,6 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 	for _, id := range expected {
 		remaining[id] = true
 	}
-	take := func(id string) bool {
-		if !remaining[id] {
-			return false
-		}
-		delete(remaining, id)
-		return true
-	}
-
 	var windows []BudgetWindow
 	var deferred []string
 	var active BudgetWindow
@@ -1125,7 +1083,8 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 				return
 			}
 		}
-		if take(turn.QAEntryID) {
+		if remaining[turn.QAEntryID] {
+			delete(remaining, turn.QAEntryID)
 			query := clipped(turn.Request, MaxQAQuestionRunes) + "\n" + clipped(turn.FinalAnswer, MaxQAAnswerRunes)
 			add(windowFragment{ids: []string{turn.QAEntryID}, query: strings.TrimSpace(query), qa: true,
 				readOnly: clipped(turn.Feedback, MaxLeadInRunes)})
@@ -1135,9 +1094,10 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 			for i := block.Start; i < block.End; {
 				trace := turn.Traces[i]
 				i++
-				if !take(trace.ID) {
+				if !remaining[trace.ID] {
 					continue
 				}
+				delete(remaining, trace.ID)
 				fragment := windowFragment{ids: []string{trace.ID}, phaseStart: block.Start, phaseLabel: label}
 				key := explorationRunKey(trace)
 				limit := max(1, MaxEntriesPerWindow-len(active.ClaimedEntryIDs))
@@ -1146,7 +1106,7 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 					if !remaining[next.ID] || explorationRunKey(next) != key {
 						break
 					}
-					take(next.ID)
+					delete(remaining, next.ID)
 					fragment.ids = append(fragment.ids, next.ID)
 					i++
 				}

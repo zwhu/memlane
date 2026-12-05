@@ -47,8 +47,7 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	flags := commandFlags("hook", stderr)
 	var profileDir string
 	flags.StringVar(&profileDir, "profile", "", "explicit host profile directory")
-	flags.StringVar(&cfg.GatewayURL, "gateway-url", os.Getenv("MEMLANE_GATEWAY_URL"), "loopback gateway URL")
-	flags.StringVar(&cfg.KeyFile, "key-file", os.Getenv("MEMLANE_AGENT_KEY_FILE"), "private agent key file")
+	gatewayFlags(flags, &cfg.GatewayURL, &cfg.KeyFile)
 	if ms, err := strconv.Atoi(os.Getenv("MEMLANE_HOOK_TIMEOUT_MS")); err == nil && ms > 0 && uint64(ms) <= uint64((1<<63-1)/time.Millisecond) {
 		cfg.Timeout = time.Duration(ms) * time.Millisecond
 	}
@@ -58,8 +57,7 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return code
 	}
 	var binding hooks.HookBindingFile
-	host := args[0]
-	event := args[1]
+	host, event := args[0], args[1]
 	if cfg.GatewayURL == "" || cfg.KeyFile == "" {
 		bindingPath, err := hooks.ResolveBindingFilePath("", os.Getenv)
 		if err != nil {

@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
-
 	"github.com/zwhu/memlane/core/engine/native"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
@@ -143,13 +142,11 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return reportError(stderr, err)
 	}
 	if *store != "" {
-		cfg.StoreRoot = *store
 		cfg.ExplicitStore = strings.TrimSpace(*store)
 	}
 	cfg.ManagementTokenFile = firstNonempty(*managementKey, cfg.ManagementTokenFile)
 	if *listen != "" {
-		cfg.GatewayURL = "http://" + *listen
-		cfg.ExplicitGateway = cfg.GatewayURL
+		cfg.ExplicitGateway = "http://" + *listen
 	}
 	resolved, err := resolveRuntime(cfg)
 	if err != nil {
@@ -207,11 +204,11 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	var stack *GatewayStack
 	var tokenDir string
 	defer func() {
-		defer func() {
-			if tokenDir != "" {
-				err = errors.Join(err, os.RemoveAll(tokenDir))
-			}
-		}()
+		if tokenDir != "" {
+			err = errors.Join(err, os.RemoveAll(tokenDir))
+		}
+	}()
+	defer func() {
 		stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		var gatewayStopErr error

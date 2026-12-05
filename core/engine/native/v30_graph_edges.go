@@ -26,6 +26,21 @@ type GraphEdgeRecord struct {
 	Sources                                                       []GraphSource
 }
 
+func loadActiveEdge(ctx context.Context, tx *sql.Tx, edge *GraphEdgeRecord) error {
+	var raw string
+	err := tx.QueryRowContext(ctx, `SELECT id,sources_json FROM graph_edges
+		WHERE dataset_id=? AND src_id=? AND dst_id=? AND rel=? AND fact_text=? AND superseded_by IS NULL`,
+		edge.DatasetID, edge.SourceID, edge.TargetID, edge.Relation, edge.Fact).Scan(&edge.ID, &raw)
+	if isMissing(err) {
+		edge.ID = uuid.NewString()
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal([]byte(raw), &edge.Sources)
+}
+
 func validateGraphSources(ctx context.Context, tx *sql.Tx, dataset string, sources []GraphSource) (string, error) {
 	if len(sources) == 0 {
 		return "", fmt.Errorf("%w: edge requires evidence", engine.ErrInvalidArgument)
@@ -82,13 +97,7 @@ func (GraphEdgeRepo) UpsertEdgeSourcesTx(ctx context.Context, tx *sql.Tx, edge G
 	} else if n == 0 {
 		return engine.ErrNotFound
 	}
-	index := SearchIndexRepo{}
-	if err := index.DeleteSourceTx(ctx, tx, edge.DatasetID, "edge", edge.ID); err != nil {
-		return err
-	}
-	_, err = index.InsertTx(ctx, tx, SearchIndexChunk{EdgeID: edge.ID,
-		ChunkRecord: ChunkRecord{DatasetID: edge.DatasetID, Kind: "edge", Title: edge.Relation, Text: edge.Fact}})
-	return err
+	return indexGraphEdge(ctx, tx, edge.DatasetID, edge)
 }
 
 func (r GraphEdgeRepo) PruneDocumentTx(ctx context.Context, tx *sql.Tx, dataset, documentID string) error {
@@ -96,21 +105,17 @@ func (r GraphEdgeRepo) PruneDocumentTx(ctx context.Context, tx *sql.Tx, dataset,
 }
 
 func (r GraphEdgeRepo) pruneDocumentsTx(ctx context.Context, tx *sql.Tx, dataset string, documentIDs []string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT e.id,e.src_id,e.dst_id,e.rel,e.fact_text,e.source_date,e.sources_json
-		FROM graph_edges e WHERE e.dataset_id=? AND EXISTS (
-		SELECT 1 FROM json_each(e.sources_json) WHERE json_extract(value,'$.document_id') IN (SELECT value FROM json_each(?)))`,
-		dataset, jsonList(documentIDs))
-	if err != nil {
-		return err
-	}
-	edges, err := sqliteutil.CollectRows(rows, func(rows *sql.Rows) (GraphEdgeRecord, error) {
+	edges, err := sqliteutil.Query(ctx, tx, func(rows *sql.Rows) (GraphEdgeRecord, error) {
 		edge := GraphEdgeRecord{DatasetID: dataset}
 		var raw string
 		if err := rows.Scan(&edge.ID, &edge.SourceID, &edge.TargetID, &edge.Relation, &edge.Fact, &edge.SourceDate, &raw); err != nil {
 			return edge, err
 		}
 		return edge, json.Unmarshal([]byte(raw), &edge.Sources)
-	})
+	}, `SELECT e.id,e.src_id,e.dst_id,e.rel,e.fact_text,e.source_date,e.sources_json
+		FROM graph_edges e WHERE e.dataset_id=? AND EXISTS (
+		SELECT 1 FROM json_each(e.sources_json) WHERE json_extract(value,'$.document_id') IN (SELECT value FROM json_each(?)))`,
+		dataset, jsonList(documentIDs))
 	if err != nil {
 		return err
 	}
@@ -123,16 +128,12 @@ func (r GraphEdgeRepo) pruneDocumentsTx(ctx context.Context, tx *sql.Tx, dataset
 		}
 	}
 	// Find surviving predecessors before removing their replacement edges.
-	rows, err = tx.QueryContext(ctx, `SELECT id,rel,fact_text FROM graph_edges
-     WHERE dataset_id=? AND superseded_by IN (SELECT value FROM json_each(?))
-       AND id NOT IN (SELECT value FROM json_each(?))`, dataset, jsonList(removed), jsonList(removed))
-	if err != nil {
-		return err
-	}
-	predecessors, err := sqliteutil.CollectRows(rows, func(row *sql.Rows) (edge GraphEdgeRecord, err error) {
+	predecessors, err := sqliteutil.Query(ctx, tx, func(row *sql.Rows) (edge GraphEdgeRecord, err error) {
 		err = row.Scan(&edge.ID, &edge.Relation, &edge.Fact)
 		return
-	})
+	}, `SELECT id,rel,fact_text FROM graph_edges
+     WHERE dataset_id=? AND superseded_by IN (SELECT value FROM json_each(?))
+       AND id NOT IN (SELECT value FROM json_each(?))`, dataset, jsonList(removed), jsonList(removed))
 	if err != nil {
 		return err
 	}
@@ -174,10 +175,7 @@ func (r GraphEdgeRepo) pruneDocumentsTx(ctx context.Context, tx *sql.Tx, dataset
 		if !active {
 			continue
 		}
-		if err := index.DeleteSourceTx(ctx, tx, dataset, "edge", edge.ID); err != nil {
-			return err
-		}
-		if _, err := index.InsertTx(ctx, tx, SearchIndexChunk{EdgeID: edge.ID, ChunkRecord: ChunkRecord{DatasetID: dataset, Kind: "edge", Title: edge.Relation, Text: edge.Fact}}); err != nil {
+		if err := indexGraphEdge(ctx, tx, dataset, edge); err != nil {
 			return err
 		}
 	}

@@ -1,6 +1,7 @@
 package native
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -17,7 +18,7 @@ const (
 )
 
 // SourcePhrase is a short verbatim snippet from a claimed raw entry that is
-// verified against the original entry text before being indexed in chunks_fts.
+// verified against the original entry text before being indexed in search_fts.
 type SourcePhrase struct {
 	SourceIndex int    `json:"source_index,omitempty"`
 	EntryID     string `json:"entry_id"`
@@ -44,10 +45,7 @@ func (p *SourcePhrase) UnmarshalJSON(raw []byte) error {
 		return nil
 	}
 	if fields.Index != nil {
-		p.SourceIndex = parseSourceIndex(fields.Index)
-		if p.SourceIndex == 0 {
-			p.SourceIndex = -1
-		}
+		p.SourceIndex = cmp.Or(parseSourceIndex(fields.Index), -1)
 	}
 	return nil
 }
@@ -168,13 +166,7 @@ func sufficientSourceWideningEvidence(phrase string) bool {
 }
 
 func normalizeForPhraseMatch(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
-		return ""
-	}
-	joined := strings.Join(fields, " ")
+	joined := strings.Join(strings.Fields(s), " ")
 	var b strings.Builder
 	b.Grow(len(joined))
 	for i := 0; i < len(joined); i++ {

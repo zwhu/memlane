@@ -128,16 +128,13 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			}
 		}
 		item := uninstalledHost{
-			Host: out.Host, Applied: out.Applied, Files: make([]string, 0, len(out.Previews)),
+			Host: out.Host, Applied: out.Applied, Files: previewPaths(out.Previews),
 			RetainedHooks: out.RetainedHooks,
 		}
 		if !*jsonOut {
 			for _, hook := range item.RetainedHooks {
 				fmt.Fprintf(stderr, "Retained Hook with uncertain Memlane ownership in %s (%s %s). Review it in the host configuration.\n", hook.Path, item.Host, hook.Event)
 			}
-		}
-		for _, p := range out.Previews {
-			item.Files = append(item.Files, p.Path)
 		}
 		count += len(item.Files)
 		results = append(results, item)
