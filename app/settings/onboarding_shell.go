@@ -1162,26 +1162,14 @@ func (a *Controller) staleDaemonBanner(c *ui.Context) {
 	if !s.staleRuntimeOwner() {
 		return
 	}
-	ui.Column(c.Key("stale-daemon-banner")).FillWidth().Padding(sp4).Gap(sp2).
-		Radius(radius).Background(tok.Warning.Alpha(0.08)).Border(1, tok.Warning.Alpha(0.25)).Children(func() {
-		kitui.Text(c, tok, "检测到旧版后台仍在运行", kitui.RoleBody).FontWeight(600).TextColor(tok.Warning)
-		kitui.Text(c, tok, "为兼容新版功能并保留现有记忆库，请一键切换至新版服务。", kitui.RoleMeta)
-		ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-			kitui.SmallPrimaryButton(c, tok, "立即切换至新版服务", a.restartStaleRuntimeOwner).
-				Disabled(!s.OwnerStatusChecked || s.RestartingStaleDaemon || s.ownerInspecting || s.Busy || s.selectedAgentsSaving || a.integrations.Busy || s.OwnerStatus.OwnerFingerprint == "")
-			if !s.OwnerStatusChecked && !s.ownerInspecting && !s.RestartingStaleDaemon {
-				kitui.SmallButton(c, tok, "重新检查", kitui.IconRefresh, a.inspectOwnerRuntimeStatusOnlyAsync)
-			}
-			kitui.SmallButton(c, tok, "复制救援指令交给 Agent", kitui.IconCopy, func() {
-				c.WriteClipboard(agentTakeoverBeta2RescuePrompt())
-				s.StaleRescueCopied = true
-			})
-		})
+	kitui.Banner(c, tok, "stale-daemon-banner", "warn", "检测到旧版后台仍在运行", "请一键切换至新版服务。", func() {
+		kitui.SmallPrimaryButton(c, tok, "立即切换至新版服务", a.restartStaleRuntimeOwner).
+			Disabled(!s.OwnerStatusChecked || s.RestartingStaleDaemon || s.ownerInspecting || s.Busy || s.selectedAgentsSaving || a.integrations.Busy || s.OwnerStatus.OwnerFingerprint == "")
+		if !s.OwnerStatusChecked && !s.ownerInspecting && !s.RestartingStaleDaemon {
+			kitui.SmallButton(c, tok, "重新检查", kitui.IconRefresh, a.inspectOwnerRuntimeStatusOnlyAsync)
+		}
 		if s.RestartingStaleDaemon {
 			kitui.Text(c, tok, "正在切换后台服务…", kitui.RoleMeta)
-		}
-		if s.StaleRescueCopied {
-			kitui.Text(c, tok, "已复制救援指令，请在 Agent 的新会话中粘贴执行", kitui.RoleMeta)
 		}
 		if s.StaleDaemonError != "" {
 			kitui.Text(c, tok, s.StaleDaemonError, kitui.RoleMeta).TextColor(tok.Danger)

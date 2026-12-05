@@ -1321,17 +1321,6 @@ const agentSetupPrompt = `请帮我在这台 Mac 上配好 Memlane，让我能�
 
 最后简短列出环境检查结果、服务是否就绪、每个所选 Agent 的连接状态，以及当前启用的提炼模型。某一步卡住时，继续完成其他独立步骤，再报告具体错误和我需要做的下一步。全程保留已有记忆库。使用 Memlane 提供的诊断和认证能力，不读取或展示密钥、令牌和真实对话正文。`
 
-func agentTakeoverBeta2RescuePrompt() string {
-	return `帮我安全升级或恢复本机 Memlane（保留原记忆库，零手工删文件）：
-【本次要更新/安装】：仅使用已替换的新版 /Applications/Memlane.app、刷新内嵌运行资源 runtime-<新hash> 与方案 C 宿主 Hook。
-【本次要安全清理】：仅通过内置命令清理已停用旧版 runtime-*，以及旧版 Memlane 宿主条目。
-【严禁清理或修改】：个人记忆库（library-native/、library/、official-store/、memlane.sqlite3、memory.sqlite3）、migration-backup-* 备份、模型凭据与各宿主原有第三方插件/Hooks/MCP。
-执行步骤：
-1. 先只读运行：/Applications/Memlane.app/Contents/MacOS/Memlane doctor --json
-2. 严格按 blockers 与 next_actions 顺序，先运行对应 repair（如 repair upgrade / repair stale-daemon / repair trae-hooks）与 connect 的 --dry-run --json 给我确认（保留原记忆库、已下载组件和未知回执，严禁手工 rm、不手工改文件、不读凭据）；经我确认后带对应 reviewed-sha / owner-fingerprint 执行 --apply。
-3. 完成后运行 /Applications/Memlane.app/Contents/MacOS/Memlane verify --stage setup --expect-runtime-current --json 复验；若返回退出码 11 或 40（需人工核对）或重试 3 次失败，立刻停止并把 human_steps 交给我处理。`
-}
-
 func agentTakeoverConnectionTroubleshootPrompt(kind string) string {
 	if takeoverAgentName(kind) == "" {
 		kind = "<kind>"

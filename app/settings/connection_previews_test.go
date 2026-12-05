@@ -218,7 +218,6 @@ func TestAgentTakeoverPromptsUseMemoryAndAskBeforeChanges(t *testing.T) {
 		prompt   string
 		required []string
 	}{
-		{agentTakeoverBeta2RescuePrompt(), []string{"保留原记忆库", "不读凭据", "--dry-run --json 给我确认"}},
 		{agentTakeoverConnectionTroubleshootPrompt("pi"), []string{"不手工编辑宿主配置文件或读取凭据", "先预览、经我确认再 --apply", "--agent pi --json"}},
 		{agentTakeoverInstallCLIPrompt("TRAE CN"), []string{"记忆", "请勿读取或输出密钥", "等我确认后再执行"}},
 	} {

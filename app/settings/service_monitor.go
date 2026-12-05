@@ -584,8 +584,9 @@ func formatStructuredServiceLog(cleaned string) (string, string, bool) {
 		return "", "", false
 	}
 	var entry struct {
-		Event, At, BackendKind, Component string
-		ElapsedMs                         *float64 `json:"elapsed_ms"`
+		Event, At, Component string
+		BackendKind          string   `json:"backend_kind"`
+		ElapsedMs            *float64 `json:"elapsed_ms"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &entry); err != nil || entry.Event == "" {
 		return "", "", false

@@ -183,8 +183,6 @@ func TestBeta3LegacyWizardOnlyRestartsStaleOwnerOnClick(t *testing.T) {
 	require(t, !(s.InitialStep != 2 || s.Busy || s.RuntimeStarted || restarts.Load() != 0 || !tt.HasText("检测到旧版后台仍在运行") || !tt.HasText("立即切换至新版服务")), "ready legacy installation did not offer explicit recovery on the home screen")
 	wizard, err := bootstrap.ReadFirstWizardState(config.ConfigFile)
 	requiref(t, !(err != nil || wizard.Stage != bootstrap.WizardStagePrepareEnv), "fast-lane progress was not persisted: %+v %v", wizard, err)
-	clickProjectUI(t, tt, "复制救援指令交给 Agent")
-	require(t, !(tt.Clipboard() != agentTakeoverBeta2RescuePrompt() || !tt.HasText("已复制救援指令") || restarts.Load() != 0), "rescue copy started a restart or copied a different prompt")
 	tt.Advance(700 * time.Millisecond)
 	fixtureImage(t, tt, "beta3-setup-stale-owner")
 	daily := setupLayoutFixture()
