@@ -36,11 +36,3 @@ func BasisFields(direct bool, meta map[string]any) []BasisField {
 	}
 	return append(fields, BasisField{"学习情境", why}, BasisField{"具体接受理由", "未记录"})
 }
-
-// CategoryLabel returns the official category label for filtering.
-func CategoryLabel(fields []BasisField) string {
-	if len(fields) == 0 {
-		return ""
-	}
-	return fields[0].Value
-}

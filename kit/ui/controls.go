@@ -282,12 +282,6 @@ func TextButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygoui.
 	return b
 }
 
-func IconButton(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG, fn func()) mygoui.Element {
-	b := mygoui.Button(c, "").Cursor(mygoui.CursorPointer).Label(label).Tooltip(label).Radius(Radius).Children(func() { mygoui.Icon(c, icon).FontSize(14).TextColor(tok.Text2) }).OnClick(fn)
-	ButtonPress(b, 0.96)
-	return b
-}
-
 // Use the SDK button for focus, disabled state, tooltips and activation.
 func SmallIconAction(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG, fn func()) mygoui.Element {
 	return mygoui.Button(c, "").Label(label).Tooltip(label).Cursor(mygoui.CursorPointer).

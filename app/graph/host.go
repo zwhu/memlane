@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 
 	"github.com/egoist/mygo"
-	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/shell"
 )
 
@@ -313,20 +312,6 @@ func (g *Host) SetOnRenderError(fn func(error)) { g.onRenderError = fn }
 func (g *Host) IsClosed() bool                  { return g.closed }
 func (g *Host) IsRendering() bool               { return g.rendering }
 func (g *Host) HasPending() bool                { return g.pending != nil }
-
-func (g *Host) ApplyGraphResponse(ctx context.Context, project shell.ProjectRef, dataset string, resp api.GraphResponse, ticket *uint64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if resp.DatasetID != "" && resp.DatasetID != dataset {
-		return fmt.Errorf("官方图数据集身份不匹配")
-	}
-	data, err := NormalizeGraphResponse(resp)
-	if err != nil {
-		return err
-	}
-	return g.ApplyParsed(project, dataset, data, ticket)
-}
 
 func NewTestHost(update func(func()), eval func(context.Context, string) (any, error)) *Host {
 	return &Host{update: update, eval: eval, ready: eval != nil, testTransport: true}

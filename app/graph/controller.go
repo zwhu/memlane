@@ -13,10 +13,7 @@ import (
 	"github.com/zwhu/memlane/app/shell"
 )
 
-const (
-	ModeEntity = "实体关系"
-	ModeCode   = "代码结构"
-)
+const ModeEntity = "实体关系"
 
 type Deps struct {
 	Dispatcher                                                                       shell.Dispatcher
@@ -372,13 +369,6 @@ func (g *Controller) InvalidateReading(dataset string) {
 		g.Host.Clear()
 		g.Selection, g.SourceError = "", ""
 	}
-}
-
-func (g *Controller) CodeIndexBlocked() bool {
-	if g.CodeSearchSupported != nil && !g.CodeSearchSupported() {
-		return true
-	}
-	return g.CodeBusy || g.CodeUnknown || g.CodeRemoteActive
 }
 
 func (g *Controller) project() (shell.ProjectRef, bool) {

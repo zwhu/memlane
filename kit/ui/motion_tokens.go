@@ -227,19 +227,6 @@ func SkeletonBar(c *mygoui.Context, tok *Tokens, width, height, cornerRadius flo
 	})
 }
 
-// RowInteractive applies the V4 hover lift (-1px) and press scale (0.99)
-// via AnimatePose, which runs on the paint pass without rebuilding the view.
-func RowInteractive(el mygoui.Element) mygoui.Element {
-	pose := mygoui.Pose{Scale: 1}
-	switch {
-	case el.Pressed():
-		pose.Scale = 0.99
-	case el.Hovered():
-		pose.Y = -1
-	}
-	return el.AnimatePose(pose, Snappy)
-}
-
 // ButtonPress applies a subtle 0.96 press scale to buttons and nav items.
 func ButtonPress(el mygoui.Element, pressedScale float32) mygoui.Element {
 	pose := mygoui.Pose{Scale: 1}

@@ -255,8 +255,3 @@ func run(fn func()) {
 		fn()
 	}
 }
-func runToggle(fn func(bool), enabled bool) {
-	if fn != nil {
-		fn(enabled)
-	}
-}

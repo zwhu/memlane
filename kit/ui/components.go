@@ -33,21 +33,6 @@ func IconSVG(paths string) *mygoui.SVG {
 	return mygoui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(2 2)">` + paths + `</g></svg>`))
 }
 
-// IconFrame draws an SVG icon centered inside a fixed transparent square frame
-// (defaults to IconBox = 24x24 with IconGlyph = 18px glyph) so rows of icons
-// share one visual center line regardless of path aspect ratio.
-func IconFrame(c *mygoui.Context, icon *mygoui.SVG, glyphSize float32, color mygoui.Color) mygoui.Element {
-	if glyphSize <= 0 {
-		glyphSize = IconGlyph
-	}
-	return mygoui.Box(c).Size(IconBox, IconBox).Shrink(0).
-		AlignItems(mygoui.Center).Justify(mygoui.Center).
-		Background(mygoui.Transparent).
-		Children(func() {
-			mygoui.Icon(c, icon).FontSize(glyphSize).TextColor(color).Shrink(0)
-		})
-}
-
 var (
 	IconOverview = IconSVG(PathOverview)
 	IconCommon   = IconSVG(PathCommon)

@@ -109,13 +109,6 @@ func ValidateBody(dataset, id, resultDataset, resultID string, body *string) err
 	return nil
 }
 
-func (c KnowledgeController) OpenSource(target shell.ItemTarget) error {
-	if c.Router == nil {
-		return errors.New("阅读导航不可用")
-	}
-	return c.Router.OpenItem(target)
-}
-
 func (c KnowledgeController) SourceSession(ctx context.Context, dataset, session, user string) (api.RawItem, error) {
 	if c.Client == nil {
 		return api.RawItem{}, errors.New("来源会话服务不可用")

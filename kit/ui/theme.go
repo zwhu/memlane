@@ -258,25 +258,6 @@ func HoverColor(b mygoui.Element, key string, normal, hover mygoui.Color) mygoui
 	return b.AnimateColor(key, target, Fast)
 }
 
-func NavSurface(b mygoui.Element, tok *Tokens, active bool) mygoui.Element {
-	if active {
-		return b.Background(tok.AccentSoft)
-	}
-	return b.Background(HoverColor(b, "nav-surface", mygoui.Transparent, tok.Hover))
-}
-
-func PaneHeading(c *mygoui.Context, tok *Tokens, title string, actions func()) mygoui.Element {
-	return mygoui.Row(c).Height(32).Shrink(0).AlignItems(mygoui.Center).Children(func() {
-		Text(c, tok, title, RoleHeading).FontSize(FSReading).FontWeight(600)
-		mygoui.Spacer(c)
-		actions()
-	})
-}
-
-func ListSurface(c *mygoui.Context, tok *Tokens, content func()) {
-	mygoui.Column(c).FillWidth().Gap(0).Background(tok.Bg).Border(1, tok.Border).Radius(Radius).Padding(Sp2, Sp4).Children(content)
-}
-
 type TextRole uint8
 
 const (

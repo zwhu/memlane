@@ -60,12 +60,6 @@ func (c *RawRecordsController) Append(ctx context.Context) {
 	}
 }
 
-func (c *RawRecordsController) AutoLoad(ctx context.Context, y, maxY float32) {
-	if NearRawListEnd(y, maxY) {
-		c.Append(ctx)
-	}
-}
-
 func (c *RawRecordsController) fetch(ctx context.Context, appendPage bool) {
 	opts := c.Options
 	opts.Cursor = ""
