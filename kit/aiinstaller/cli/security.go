@@ -24,6 +24,8 @@ type SecretGuard struct {
 	EnvNames []string
 }
 
+var secretFlag = regexp.MustCompile(`(?s)^(?:api-key|apikey|token|bearer|secret|password|passwd|credential|private-key|.*-(?:api-key|token|secret|password))$`)
+
 // ContainsSecretInput reports whether a flag or configured environment name
 // supplies credential input.
 func (g SecretGuard) ContainsSecretInput(args []string, environ func(string) string) bool {
@@ -33,14 +35,8 @@ func (g SecretGuard) ContainsSecretInput(args []string, environ func(string) str
 		}
 		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
 		name = strings.ReplaceAll(strings.ToLower(name), "_", "-")
-		if slices.Contains([]string{"api-key", "apikey", "llm-api-key", "openai-api-key", "anthropic-api-key", "deepseek-api-key", "gemini-api-key",
-			"token", "access-token", "bearer", "x-api-key", "secret", "password", "passwd", "credential", "private-key"}, name) {
+		if secretFlag.MatchString(name) {
 			return true
-		}
-		for _, suffix := range []string{"-api-key", "-token", "-secret", "-password"} {
-			if strings.HasSuffix(name, suffix) {
-				return true
-			}
 		}
 	}
 	if environ == nil {

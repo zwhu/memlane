@@ -4,22 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/zwhu/memlane/kit/agents"
 )
 
-const (
-	defaultCodexMaxUsesPerWorker = 64
-	defaultCodexIdleTimeout      = 150 * time.Second
-	defaultCodexMaxIdlePerKey    = 6
-	defaultCodexSweepInterval    = 30 * time.Second
-)
+const defaultCodexSweepInterval = 30 * time.Second
 
 type codexPoolConfig struct {
 	maxUsesPerWorker int
@@ -31,11 +23,8 @@ type codexPoolConfig struct {
 
 func defaultCodexPoolConfig() codexPoolConfig {
 	return codexPoolConfig{
-		maxUsesPerWorker: defaultCodexMaxUsesPerWorker,
-		idleTimeout:      defaultCodexIdleTimeout,
-		maxIdlePerKey:    defaultCodexMaxIdlePerKey,
-		sweepInterval:    defaultCodexSweepInterval,
-		elapsed:          elapsedNow,
+		maxUsesPerWorker: 64, idleTimeout: 150 * time.Second, maxIdlePerKey: 6,
+		sweepInterval: defaultCodexSweepInterval, elapsed: elapsedNow,
 	}
 }
 
@@ -46,55 +35,25 @@ type codexPoolScope struct {
 }
 
 type codexPoolKey struct {
-	bridgeKind        string
-	executable        string
-	execDev           uint64
-	execIno           uint64
-	execSize          int64
-	execModTimeNS     int64
-	authHome          string
-	authSHA256        [32]byte
-	provider          string
-	model             string
-	reasoningEffort   string
-	serviceTier       string
-	permissionProfile string
-	clientName        string
-	features          string
-	envSHA256         [32]byte
+	identity                                                                                         featureKey
+	authHome, provider, model, reasoningEffort, serviceTier, permissionProfile, clientName, features string
+	authSHA256, envSHA256                                                                            [32]byte
 }
 
 func buildCodexPoolKey(opts ExecOptions, fk featureKey, authSHA256 [32]byte, provider string, features []string, envSHA256 [32]byte) codexPoolKey {
 	return codexPoolKey{
-		bridgeKind:        opts.BridgeKind,
-		executable:        fk.executable,
-		execDev:           fk.dev,
-		execIno:           fk.ino,
-		execSize:          fk.size,
-		execModTimeNS:     fk.modified,
-		authHome:          opts.AuthHome,
-		authSHA256:        authSHA256,
-		provider:          provider,
-		model:             opts.Model,
-		reasoningEffort:   opts.Defaults.ReasoningEffort,
-		serviceTier:       opts.Defaults.ServiceTier,
-		permissionProfile: opts.PermissionProfile,
-		clientName:        opts.ClientName,
-		features:          strings.Join(features, ","),
-		envSHA256:         envSHA256,
+		identity: fk, authHome: opts.AuthHome, provider: provider, model: opts.Model,
+		reasoningEffort: opts.Defaults.ReasoningEffort, serviceTier: opts.Defaults.ServiceTier,
+		permissionProfile: opts.PermissionProfile, clientName: opts.ClientName, features: strings.Join(features, ","),
+		authSHA256: authSHA256, envSHA256: envSHA256,
 	}
 }
 
-func readCodexAuth(opts ExecOptions) ([]byte, [32]byte, error) {
-	path := filepath.Join(opts.AuthHome, "auth.json")
+func codexAuthPath(opts ExecOptions) string {
 	if opts.BridgeKind == "traex" {
-		path = filepath.Join(opts.AuthHome, "cli", "auth.json")
+		return filepath.Join(opts.AuthHome, "cli", "auth.json")
 	}
-	raw, err := agents.SafeReadFile(path, 1<<20)
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
-	return raw, sha256.Sum256(raw), nil
+	return filepath.Join(opts.AuthHome, "auth.json")
 }
 
 func codexEnvDigest(opts ExecOptions) [32]byte {
@@ -112,7 +71,7 @@ func codexEnvDigest(opts ExecOptions) [32]byte {
 	writeField("WorkspaceRoot", opts.WorkspaceRoot)
 	writeField("TempPrefix", opts.TempPrefix)
 	writeField("ProcessingEnvKey", opts.ProcessingEnvKey)
-	for _, key := range []string{"LANG", "LC_ALL", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"} {
+	for _, key := range forwardedEnv {
 		writeField("ENV:"+key, opts.Environ(key))
 	}
 	var sum [32]byte
@@ -139,18 +98,11 @@ func (w *codexWorker) alive() bool {
 
 func (w *codexWorker) destroyWithErr(err *error) bool {
 	w.closeOnce.Do(func() {
-		clean := w.rpc.cleanup(err)
-		if clean {
-			_ = os.RemoveAll(w.w.root)
-		}
-		w.clean = clean
+		// A worker owns its workspace after initialization.
+		w.w.transport = w.rpc.transport
+		w.clean = w.w.close(err)
 	})
 	return w.clean
-}
-
-func (w *codexWorker) destroy() bool {
-	var discard error
-	return w.destroyWithErr(&discard)
 }
 
 func (w *codexWorker) runTurn(ctx context.Context, opts ExecOptions, req *ParsedRequest, provider string, reqClock *ActivityClock) (out string, turnSent bool, err error) {
@@ -185,7 +137,7 @@ func (w *codexWorker) runTurn(ctx context.Context, opts ExecOptions, req *Parsed
 	for {
 		row, e := w.rpc.read(ctx, reqClock)
 		if e != nil {
-			if w.rpc.interrupted(e) && thread.thread != "" && thread.active() != "" {
+			if interrupted(e) && thread.thread != "" && thread.active() != "" {
 				w.rpc.interrupt(map[string]any{
 					"method": "turn/interrupt",
 					"id":     w.rpc.seq + 1,
@@ -217,7 +169,7 @@ type codexWorkerPool struct {
 	closing     int
 	active      int
 	reaping     int
-	idle        map[codexPoolKey][]*codexWorker
+	idle        []*codexWorker
 	scopeKey    map[codexPoolScope]codexPoolKey
 	sweeperStop chan struct{}
 }
@@ -235,7 +187,6 @@ func newCodexWorkerPool(cfg codexPoolConfig) *codexWorkerPool {
 	}
 	p := &codexWorkerPool{
 		cfg:      cfg,
-		idle:     map[codexPoolKey][]*codexWorker{},
 		scopeKey: map[codexPoolScope]codexPoolKey{},
 	}
 	p.cond = sync.NewCond(&p.mu)
@@ -258,23 +209,16 @@ func CloseAllPools() {
 	defaultCodexPool.closeAll()
 }
 
-func (p *codexWorkerPool) finishReap() {
+func (p *codexWorkerPool) finish(counter *int) {
 	p.mu.Lock()
-	p.reaping--
+	*counter -= 1
 	if p.reaping == 0 {
 		p.cond.Broadcast()
 	}
 	p.mu.Unlock()
 }
 
-func (p *codexWorkerPool) finishActive() {
-	p.mu.Lock()
-	p.active--
-	if p.active == 0 && p.reaping == 0 {
-		p.cond.Broadcast()
-	}
-	p.mu.Unlock()
-}
+func (p *codexWorkerPool) finishActive() { p.finish(&p.active) }
 
 func (p *codexWorkerPool) beginSpawn() (uint64, bool) {
 	p.mu.Lock()
@@ -291,50 +235,31 @@ func (p *codexWorkerPool) destroyActive(w *codexWorker, err *error) bool {
 	return w.destroyWithErr(err)
 }
 
-func (p *codexWorkerPool) acquire(scope codexPoolScope, key codexPoolKey) (*codexWorker, uint64, bool) {
-	var picked *codexWorker
-	var stale []*codexWorker
-
+func (p *codexWorkerPool) acquire(scope codexPoolScope, key codexPoolKey) (*codexWorker, bool) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closing > 0 {
-		p.mu.Unlock()
-		return nil, 0, false
+		return nil, false
 	}
-	gen := p.generation
-	if prev, ok := p.scopeKey[scope]; ok && prev != key {
-		p.collectIdleLocked(&stale, func(w *codexWorker) bool { return w.key != key && w.scope == scope })
-	}
+	previous, known := p.scopeKey[scope]
 	p.scopeKey[scope] = key
-
 	now := p.cfg.elapsed()
-	bucket := p.idle[key]
-	for len(bucket) > 0 {
-		last := bucket[len(bucket)-1]
-		bucket = bucket[:len(bucket)-1]
-		detachIdleLocked(last)
-		if p.expired(last, now) {
-			stale = append(stale, last)
-			continue
+	last := -1
+	var picked *codexWorker
+	for i, w := range slices.Backward(p.idle) {
+		if w.key == key && !p.expired(w, now) {
+			last, picked = i, w
+			p.active++
+			break
 		}
-		picked = last
-		break
 	}
-	if len(bucket) == 0 {
-		delete(p.idle, key)
-	} else {
-		p.idle[key] = bucket
-	}
-	if len(p.idle) == 0 {
-		p.stopSweeperLocked()
-	}
-	if picked != nil {
-		p.active++
-	}
-	p.reaping += len(stale)
-	p.mu.Unlock()
-
-	p.destroyReapedAsync(stale)
-	return picked, gen, true
+	index := -1
+	p.pruneLocked(func(w *codexWorker) bool {
+		index++
+		return w.key == key && index >= last ||
+			known && previous != key && w.scope == scope && w.key != key
+	}, picked)
+	return picked, true
 }
 
 func (p *codexWorkerPool) release(w *codexWorker) {
@@ -347,13 +272,13 @@ func (p *codexWorkerPool) release(w *codexWorker) {
 		w.uses < p.cfg.maxUsesPerWorker &&
 		p.cfg.idleTimeout > 0 &&
 		p.cfg.maxIdlePerKey > 0 &&
-		len(p.idle[w.key]) < p.cfg.maxIdlePerKey &&
+		p.countIdleKey(w.key) < p.cfg.maxIdlePerKey &&
 		w.alive()
 	if canPool {
 		w.lastUsedAt = p.cfg.elapsed()
 		stop := make(chan struct{})
 		w.idleCancel = stop
-		p.idle[w.key] = append(p.idle[w.key], w)
+		p.idle = append(p.idle, w)
 		p.ensureSweeperLocked()
 		if p.active == 0 && p.reaping == 0 {
 			p.cond.Broadcast()
@@ -368,44 +293,51 @@ func (p *codexWorkerPool) release(w *codexWorker) {
 		}(w, w.rpc.process.done, stop)
 		return
 	}
-	p.reaping++
+	p.reapLocked(w)
 	p.mu.Unlock()
-
-	go func() {
-		defer p.finishReap()
-		w.destroy()
-	}()
 }
 
 func (p *codexWorkerPool) evictExited(target *codexWorker) {
 	p.mu.Lock()
-	bucket := p.idle[target.key]
-	found := false
-	for i, w := range bucket {
-		if w == target {
-			bucket = append(bucket[:i], bucket[i+1:]...)
-			found = true
-			break
+	defer p.mu.Unlock()
+	p.pruneLocked(func(w *codexWorker) bool { return w == target }, nil)
+}
+
+func (p *codexWorkerPool) countIdleKey(key codexPoolKey) int {
+	count := 0
+	for _, w := range p.idle {
+		if w.key == key {
+			count++
 		}
 	}
-	if !found {
-		p.mu.Unlock()
-		return
-	}
-	detachIdleLocked(target)
-	if len(bucket) == 0 {
-		delete(p.idle, target.key)
-	} else {
-		p.idle[target.key] = bucket
-	}
-	if len(p.idle) == 0 {
-		p.stopSweeperLocked()
-	}
-	p.reaping++
-	p.mu.Unlock()
+	return count
+}
 
-	defer p.finishReap()
-	target.destroy()
+func (p *codexWorkerPool) pruneLocked(remove func(*codexWorker) bool, checkout *codexWorker) {
+	p.idle = slices.DeleteFunc(p.idle, func(w *codexWorker) bool {
+		if !remove(w) {
+			return false
+		}
+		close(w.idleCancel)
+		w.idleCancel = nil
+		if w != checkout {
+			p.reapLocked(w)
+		}
+		return true
+	})
+	if len(p.idle) == 0 && p.sweeperStop != nil {
+		close(p.sweeperStop)
+		p.sweeperStop = nil
+	}
+}
+
+func (p *codexWorkerPool) reapLocked(w *codexWorker) {
+	p.reaping++
+	go func() {
+		defer p.finish(&p.reaping)
+		var discard error
+		w.destroyWithErr(&discard)
+	}()
 }
 
 func (p *codexWorkerPool) ensureSweeperLocked() {
@@ -431,117 +363,41 @@ func (p *codexWorkerPool) ensureSweeperLocked() {
 	}()
 }
 
-func (p *codexWorkerPool) stopSweeperLocked() {
-	if p.sweeperStop != nil {
-		close(p.sweeperStop)
-		p.sweeperStop = nil
-	}
-}
-
 func (p *codexWorkerPool) sweep(stop chan struct{}) bool {
-	var expired []*codexWorker
-
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.sweeperStop != stop {
-		p.mu.Unlock()
 		return false
 	}
 	now := p.cfg.elapsed()
-	p.collectIdleLocked(&expired, func(w *codexWorker) bool { return p.expired(w, now) })
-	keepRunning := len(p.idle) > 0
-	if !keepRunning {
-		p.stopSweeperLocked()
-	}
-	p.reaping += len(expired)
-	p.mu.Unlock()
-
-	p.destroyReapedAsync(expired)
-	return keepRunning
+	p.pruneLocked(func(w *codexWorker) bool { return p.expired(w, now) }, nil)
+	return len(p.idle) > 0
 }
 
 func (p *codexWorkerPool) expired(w *codexWorker, now time.Duration) bool {
 	return !w.alive() || p.cfg.idleTimeout <= 0 || now-w.lastUsedAt >= p.cfg.idleTimeout
 }
 
-func (p *codexWorkerPool) collectIdleLocked(dst *[]*codexWorker, match func(*codexWorker) bool) {
-	for key, bucket := range p.idle {
-		keep := slices.DeleteFunc(bucket, func(w *codexWorker) bool {
-			if !match(w) {
-				return false
-			}
-			detachIdleLocked(w)
-			*dst = append(*dst, w)
-			return true
-		})
-		if len(keep) == 0 {
-			delete(p.idle, key)
-		} else {
-			p.idle[key] = keep
-		}
-	}
-}
+func (p *codexWorkerPool) closeIdle() { p.close(false) }
+func (p *codexWorkerPool) closeAll()  { p.close(true) }
 
-func (p *codexWorkerPool) drainIdleLocked(bumpGeneration bool) []*codexWorker {
-	if bumpGeneration {
+func (p *codexWorkerPool) close(all bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if all {
+		p.closing++
+		defer func() { p.closing-- }()
 		p.generation++
 		clear(p.scopeKey)
 	}
-	var all []*codexWorker
-	p.collectIdleLocked(&all, func(*codexWorker) bool { return true })
-	p.stopSweeperLocked()
-	p.reaping += len(all)
-	return all
-}
-
-func (p *codexWorkerPool) destroyReapedAsync(workers []*codexWorker) {
-	for _, w := range workers {
-		go func(worker *codexWorker) {
-			defer p.finishReap()
-			worker.destroy()
-		}(w)
-	}
-}
-
-func (p *codexWorkerPool) closeIdle() {
-	p.mu.Lock()
-	workers := p.drainIdleLocked(false)
-	p.mu.Unlock()
-	p.destroyReapedAsync(workers)
-	p.mu.Lock()
-	for p.reaping > 0 {
+	p.pruneLocked(func(*codexWorker) bool { return true }, nil)
+	for p.reaping > 0 || all && p.active > 0 {
 		p.cond.Wait()
 	}
-	p.mu.Unlock()
-}
-
-func (p *codexWorkerPool) closeAll() {
-	p.mu.Lock()
-	p.closing++
-	workers := p.drainIdleLocked(true)
-	p.mu.Unlock()
-	p.destroyReapedAsync(workers)
-	p.mu.Lock()
-	for p.active > 0 || p.reaping > 0 {
-		p.cond.Wait()
-	}
-	p.closing--
-	p.cond.Broadcast()
-	p.mu.Unlock()
 }
 
 func (p *codexWorkerPool) idleCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	total := 0
-	for _, bucket := range p.idle {
-		total += len(bucket)
-	}
-	return total
-}
-
-func detachIdleLocked(w *codexWorker) {
-	if w.idleCancel != nil {
-		close(w.idleCancel)
-		w.idleCancel = nil
-	}
+	return len(p.idle)
 }

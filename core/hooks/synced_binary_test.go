@@ -10,12 +10,8 @@ import (
 func TestSyncedHookBinaryCanonicalProfileAndLegacyFallback(t *testing.T) {
 	store, profiles := t.TempDir(), t.TempDir()
 	realDir, aliasDir := filepath.Join(profiles, "real"), filepath.Join(profiles, "alias")
-	if err := os.Mkdir(realDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(realDir, aliasDir); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.Mkdir(realDir, 0o700))
+	requireOK(t, os.Symlink(realDir, aliasDir))
 	// Discovery can identify a profile before its directory exists.
 	aliasProfile := filepath.Join(aliasDir, "missing-parent", "profile")
 	realProfile := filepath.Join(realDir, "missing-parent", "profile")
@@ -23,9 +19,7 @@ func TestSyncedHookBinaryCanonicalProfileAndLegacyFallback(t *testing.T) {
 	const legacy = "/opt/legacy"
 	const binary = "/opt/custom"
 	cache := filepath.Join(store, "cache")
-	if err := os.Mkdir(cache, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.Mkdir(cache, 0o700))
 	writeConfig(t, filepath.Join(cache, "hook-binary.path"), legacy+"\n")
 	check := func(host, profile, want string) {
 		t.Helper()
@@ -41,9 +35,7 @@ func TestSyncedHookBinaryCanonicalProfileAndLegacyFallback(t *testing.T) {
 		"codex": {aliasProfile: binary, otherProfile: "/opt/../invalid"},
 		"traex": {realProfile: false},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	writeConfig(t, filepath.Join(cache, "hook-binaries.json"), string(raw))
 	check("codex", realProfile, binary)
 	check(" Trae_CLI ", realProfile, "")

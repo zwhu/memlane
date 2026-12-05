@@ -3,6 +3,7 @@ package aiinstaller
 import (
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 )
 
@@ -24,31 +25,25 @@ func TestParseScutilProxyAndMatching(t *testing.T) {
   SOCKSProxy : 127.0.0.1
 }`
 	cfg := ParseScutilProxy(sample)
-	if cfg.HTTPProxy != "http://127.0.0.1:7890" {
-		t.Fatalf("unexpected HTTPProxy: %q", cfg.HTTPProxy)
+	want := SystemProxyConfig{
+		HTTPProxy: "http://127.0.0.1:7890", HTTPSProxy: "http://127.0.0.1:7890",
+		SOCKSProxy: "socks5://127.0.0.1:7891", Exceptions: []string{"*.local", "127.0.0.1", "localhost"},
 	}
-	if cfg.HTTPSProxy != "http://127.0.0.1:7890" {
-		t.Fatalf("unexpected HTTPSProxy: %q", cfg.HTTPSProxy)
+	if !reflect.DeepEqual(cfg, want) {
+		t.Fatalf("proxy config = %+v, want %+v", cfg, want)
 	}
-	if cfg.SOCKSProxy != "socks5://127.0.0.1:7891" {
-		t.Fatalf("unexpected SOCKSProxy: %q", cfg.SOCKSProxy)
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "https://pypi.tuna.tsinghua.edu.cn/simple/", nil)
-	u, err := cfg.ProxyURLFor(req)
-	if err != nil || u == nil || u.String() != "http://127.0.0.1:7890" {
-		t.Fatalf("unexpected proxy URL for external host: %v %v", u, err)
-	}
-
-	localReq := httptest.NewRequest(http.MethodGet, "https://127.0.0.1:8080/health", nil)
-	u, err = cfg.ProxyURLFor(localReq)
-	if err != nil || u != nil {
-		t.Fatalf("expected exception host to bypass proxy, got %v %v", u, err)
-	}
-
-	localDomainReq := httptest.NewRequest(http.MethodGet, "https://myhost.local/test", nil)
-	u, err = cfg.ProxyURLFor(localDomainReq)
-	if err != nil || u != nil {
-		t.Fatalf("expected *.local host to bypass proxy, got %v %v", u, err)
+	for _, tc := range []struct{ target, proxy string }{
+		{"https://example.test/simple/", want.HTTPSProxy},
+		{"https://127.0.0.1:8080/health", ""},
+		{"https://myhost.local/test", ""},
+	} {
+		u, err := cfg.ProxyURLFor(httptest.NewRequest(http.MethodGet, tc.target, nil))
+		var proxy string
+		if u != nil {
+			proxy = u.String()
+		}
+		if err != nil || proxy != tc.proxy {
+			t.Errorf("ProxyURLFor(%s) = %q, %v; want %q", tc.target, proxy, err, tc.proxy)
+		}
 	}
 }

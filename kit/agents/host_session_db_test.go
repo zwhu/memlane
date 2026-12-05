@@ -19,18 +19,14 @@ func TestReadHostSessionDBReopensWhenClosedWALBecomesActive(t *testing.T) {
 	open := func() *sql.DB {
 		t.Helper()
 		db, err := sql.Open("sqlite", path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustSucceed(t, err)
 		return db
 	}
 	writer := open()
 	exec(writer, "PRAGMA journal_mode=WAL")
 	exec(writer, "CREATE TABLE data(value TEXT)")
 	exec(writer, "INSERT INTO data VALUES ('before')")
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, writer.Close())
 	// Any path that copies a closed database to a temporary directory must fail.
 	t.Setenv("TMPDIR", filepath.Join(dir, "absent"))
 	check := func(fn func(*sql.DB) (string, error), want string) {

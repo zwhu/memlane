@@ -1,12 +1,11 @@
 package hooks
 
 import (
-	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math"
 	"os"
@@ -15,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -38,11 +36,7 @@ type antigravityTranscriptRecord struct {
 
 func normalizeAntigravitySessionID(id string) string {
 	id = strings.TrimSpace(id)
-	if id == "" {
-		return ""
-	}
-	lower := strings.ToLower(id)
-	if hasAnyPrefix(lower, []string{"antigravity-", "antigravity_", "agy-", "agy_"}) {
+	if id == "" || hasAnyPrefix(strings.ToLower(id), []string{"antigravity-", "antigravity_", "agy-", "agy_"}) {
 		return id
 	}
 	return "antigravity-" + id
@@ -53,19 +47,14 @@ func antigravitySessionID(in object) string {
 }
 
 func stripXMLTagBlock(s, tag string) string {
-	openTag := "<" + tag + ">"
-	closeTag := "</" + tag + ">"
+	open, close := "<"+tag+">", "</"+tag+">"
 	for {
-		start := strings.Index(s, openTag)
-		if start < 0 {
+		before, after, found := strings.Cut(s, open)
+		if !found {
 			return s
 		}
-		after := s[start+len(openTag):]
-		end := strings.Index(after, closeTag)
-		if end < 0 {
-			return s[:start]
-		}
-		s = s[:start] + after[end+len(closeTag):]
+		_, remainder, _ := strings.Cut(after, close)
+		s = before + remainder
 	}
 }
 
@@ -84,49 +73,36 @@ func cleanAntigravityUserText(raw string) string {
 func firstStringElem(raw any) string {
 	switch list := raw.(type) {
 	case []any:
-		if len(list) > 0 {
-			if val, ok := list[0].(string); ok {
-				return strings.TrimSpace(val)
-			}
+		if len(list) != 0 {
+			value, _ := list[0].(string)
+			return strings.TrimSpace(value)
 		}
 	case []string:
-		if len(list) > 0 {
+		if len(list) != 0 {
 			return strings.TrimSpace(list[0])
 		}
 	}
 	return ""
 }
 
-func intField(in object, keys ...string) (int, bool) {
-	for _, key := range keys {
-		raw, ok := in[key]
-		if !ok || raw == nil {
-			continue
-		}
-		switch v := raw.(type) {
-		case float64:
-			if math.Trunc(v) == v {
-				return int(v), true
-			}
-		case int:
-			return v, true
-		case int64:
-			return int(v), true
-		case json.Number:
-			if n, err := v.Int64(); err == nil {
-				return int(n), true
-			}
-		}
+func intField(in object, key string) (int, bool) {
+	switch value := in[key].(type) {
+	case float64:
+		return int(value), math.Trunc(value) == value
+	case int:
+		return value, true
+	case int64:
+		return int(value), true
+	case json.Number:
+		n, err := value.Int64()
+		return int(n), err == nil
 	}
 	return 0, false
 }
 
 func readAntigravityTranscriptTail(path string) ([]antigravityTranscriptRecord, error) {
 	raw, err := readTranscriptTailBytes(path)
-	if err != nil {
-		return nil, err
-	}
-	return decodeAntigravityRecords(raw, 0), nil
+	return slices.Collect(transcriptRecords[antigravityTranscriptRecord](raw)), err
 }
 
 func isAntigravityUserRecord(rec antigravityTranscriptRecord) bool {
@@ -137,13 +113,13 @@ func isAntigravityAssistantRecord(rec antigravityTranscriptRecord) bool {
 	return rec.Source == "MODEL" && rec.Type == "PLANNER_RESPONSE" && rec.Status == "DONE" && strings.TrimSpace(rec.Content) != ""
 }
 
-func latestAntigravityUser(records []antigravityTranscriptRecord) (int, antigravityTranscriptRecord, bool) {
-	for i := len(records) - 1; i >= 0; i-- {
-		if isAntigravityUserRecord(records[i]) {
-			return i, records[i], true
+func latestAntigravityUser(records []antigravityTranscriptRecord) int {
+	for i, record := range slices.Backward(records) {
+		if isAntigravityUserRecord(record) {
+			return i
 		}
 	}
-	return -1, antigravityTranscriptRecord{}, false
+	return -1
 }
 
 func openTranscriptFile(path string) (*os.File, os.FileInfo, error) {
@@ -153,67 +129,18 @@ func openTranscriptFile(path string) (*os.File, os.FileInfo, error) {
 	if !filepath.IsAbs(path) {
 		return nil, nil, ErrInput
 	}
-	initial, err := os.Lstat(path)
+	f, info, err := openVerifiedRegular(path, func(info os.FileInfo) bool { return info.Mode().IsRegular() })
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil
 	}
-	if err != nil || !initial.Mode().IsRegular() {
-		return nil, nil, ErrInput
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, nil, ErrInput
-	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || !os.SameFile(initial, info) {
-		f.Close()
 		return nil, nil, ErrInput
 	}
 	return f, info, nil
 }
 
 func readRegularFileHead(path string, maxBytes int64) ([]byte, error) {
-	f, info, err := openTranscriptFile(path)
-	if f == nil {
-		return nil, err
-	}
-	defer f.Close()
-	if info.Size() == 0 {
-		return nil, nil
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil {
-		return nil, ErrInput
-	}
-	return raw, nil
-}
-
-func readAntigravityTranscriptHead(path string) ([]antigravityTranscriptRecord, error) {
-	raw, err := readRegularFileHead(path, maxTranscriptHeadBytes)
-	if err != nil || len(raw) == 0 {
-		return nil, err
-	}
-	return decodeAntigravityRecords(raw, maxHeadSystemScan), nil
-}
-
-func decodeAntigravityRecords(raw []byte, limit int) []antigravityTranscriptRecord {
-	var records []antigravityTranscriptRecord
-	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var rec antigravityTranscriptRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			// Skip incomplete or malformed JSONL lines in the bounded head.
-			continue
-		}
-		records = append(records, rec)
-		if limit > 0 && len(records) >= limit {
-			break
-		}
-	}
-	return records
+	return readTranscriptBytes(path, maxBytes, false)
 }
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -224,23 +151,10 @@ func isValidRoleName(s string) bool { return roleNamePattern.MatchString(s) }
 
 func extractAntigravityMessageSender(content string) string {
 	header, _, _ := strings.Cut(content, "content=")
-	const whitespace = " \t\r\n"
-	for pos := 0; pos < len(header); {
-		idx := strings.Index(header[pos:], "sender=")
-		if idx < 0 {
-			break
-		}
-		start := pos + idx
-		pos = start + len("sender=")
-		if start > 0 && !strings.ContainsRune(whitespace, rune(header[start-1])) {
-			continue
-		}
-		token := header[pos:]
-		if end := strings.IndexAny(token, whitespace); end >= 0 {
-			token = token[:end]
-		}
-		if isUUID(token) {
-			return token
+	fields := strings.FieldsFuncSeq(header, func(r rune) bool { return strings.ContainsRune(" \t\r\n", r) })
+	for field := range fields {
+		if sender, ok := strings.CutPrefix(field, "sender="); ok && isUUID(sender) {
+			return sender
 		}
 	}
 	return ""
@@ -254,30 +168,11 @@ func antigravityMessageOpening(content string) string {
 	return opening
 }
 
+var swarmRolePattern = regexp.MustCompile("for @([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})[ \\t]*\\)?:")
+
 func extractAntigravitySwarmRoleFromContent(content string) string {
-	opening := antigravityMessageOpening(content)
-	const marker = "for @"
-	for pos := 0; pos < len(opening); {
-		idx := strings.Index(opening[pos:], marker)
-		if idx < 0 {
-			return ""
-		}
-		start := pos + idx + len(marker)
-		end := start
-		for end < len(opening) {
-			c := opening[end]
-			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
-				end++
-				continue
-			}
-			break
-		}
-		name := opening[start:end]
-		tail := strings.TrimLeft(opening[end:], " \t")
-		if isValidRoleName(name) && (strings.HasPrefix(tail, ":") || strings.HasPrefix(tail, "):")) {
-			return name
-		}
-		pos = start
+	if match := swarmRolePattern.FindStringSubmatch(antigravityMessageOpening(content)); match != nil {
+		return match[1]
 	}
 	return ""
 }
@@ -326,19 +221,11 @@ func lookupAntigravitySwarmMemberRole(transcriptPath, parentUUID, currentSession
 	if !ok || !isUUID(parentUUID) {
 		return "", nil
 	}
-	if currentSessionID == "" {
-		currentSessionID = normalizeAntigravitySessionID(pathConvID)
-	}
-	if currentSessionID == "" {
-		return "", nil
-	}
+	currentSessionID = cmp.Or(currentSessionID, normalizeAntigravitySessionID(pathConvID))
 	membersPath := filepath.Join(brainRoot, parentUUID, ".system_generated", "swarm", "members.json")
 	raw, err := readRegularFileHead(membersPath, maxSwarmMembersBytes)
 	if err != nil {
 		return "", err
-	}
-	if len(raw) == 0 {
-		return "", nil
 	}
 	var doc struct {
 		Members map[string]struct {
@@ -351,10 +238,7 @@ func lookupAntigravitySwarmMemberRole(transcriptPath, parentUUID, currentSession
 	}
 	for _, key := range slices.Sorted(maps.Keys(doc.Members)) {
 		member := doc.Members[key]
-		if member.ConversationID == "" {
-			continue
-		}
-		if strings.EqualFold(normalizeAntigravitySessionID(member.ConversationID), currentSessionID) {
+		if member.ConversationID != "" && strings.EqualFold(normalizeAntigravitySessionID(member.ConversationID), currentSessionID) {
 			return strings.TrimSpace(key), nil
 		}
 	}
@@ -364,10 +248,9 @@ func lookupAntigravitySwarmMemberRole(transcriptPath, parentUUID, currentSession
 func resolveAntigravityParent(in object) (string, string, error) {
 	transcriptPath := stringField(in, "transcriptPath", "transcript_path")
 	currentSessionID := antigravitySessionID(in)
-	if currentSessionID == "" && transcriptPath != "" {
-		if _, pathConvID, ok := antigravityBrainRootAndConvID(transcriptPath); ok {
-			currentSessionID = normalizeAntigravitySessionID(pathConvID)
-		}
+	if currentSessionID == "" {
+		_, convID, _ := antigravityBrainRootAndConvID(transcriptPath)
+		currentSessionID = normalizeAntigravitySessionID(convID)
 	}
 	explicitRole := stringField(in, "subagent_role", "subagentRole")
 	if explicitParent := stringField(in, "parentConversationId", "parent_session_id"); explicitParent != "" {
@@ -376,24 +259,25 @@ func resolveAntigravityParent(in object) (string, string, error) {
 			return "", "", nil
 		}
 		role := explicitRole
-		if role == "" {
-			if antigravityBTWParent(transcriptPath, currentSessionID) == parentSessionID {
-				role = "btw"
-			} else {
-				role = "subagent"
-			}
+		if role == "" && antigravityBTWParent(transcriptPath, currentSessionID) == parentSessionID {
+			role = "btw"
 		}
-		return parentSessionID, role, nil
+		return parentSessionID, cmp.Or(role, "subagent"), nil
 	}
 	if transcriptPath == "" {
 		return "", "", nil
 	}
-	records, err := readAntigravityTranscriptHead(transcriptPath)
+	raw, err := readRegularFileHead(transcriptPath, maxTranscriptHeadBytes)
 	if err != nil {
 		return "", "", err
 	}
 	var parentUUID, matchedContent string
-	for _, rec := range records {
+	scanned := 0
+	for rec := range transcriptRecords[antigravityTranscriptRecord](raw) {
+		if scanned == maxHeadSystemScan {
+			break
+		}
+		scanned++
 		if rec.Source == "USER_EXPLICIT" || rec.Type == "USER_INPUT" || rec.Source == "MODEL" {
 			break
 		}
@@ -431,10 +315,7 @@ func resolveAntigravityParent(in object) (string, string, error) {
 	if role == "" {
 		role = extractAntigravitySubagentRoleLine(matchedContent)
 	}
-	if role == "" {
-		role = "subagent"
-	}
-	return parentSessionID, role, nil
+	return parentSessionID, cmp.Or(role, "subagent"), nil
 }
 
 func antigravityUserMatchesQuery(user antigravityTranscriptRecord, query string) bool {
@@ -453,43 +334,28 @@ func shouldSkipAntigravityRecall(in object, query string) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if idx, user, ok := latestAntigravityUser(records); ok && antigravityUserMatchesQuery(user, query) {
-			for _, rec := range records[idx+1:] {
-				if rec.Source == "MODEL" {
-					return true, nil
-				}
-			}
-			return false, nil
+		if idx := latestAntigravityUser(records); idx >= 0 && antigravityUserMatchesQuery(records[idx], query) {
+			return slices.ContainsFunc(records[idx+1:], func(rec antigravityTranscriptRecord) bool {
+				return rec.Source == "MODEL"
+			}), nil
 		}
 	}
-	inv, _ := intField(in, "invocationNum")
-	return inv > 0, nil
-}
-
-func normalizeAntigravityCapture(in object, event string) (object, bool, error) {
-	if event == PostToolUse || event == PostToolUseFailure {
-		return normalizeAntigravityToolCapture(in), true, nil
-	}
-	if event == Stop || event == SessionEnd {
-		return normalizeAntigravityStopCapture(in)
-	}
-	return in, true, nil
+	inv, ok := intField(in, "invocationNum")
+	return ok && inv > 0, nil
 }
 
 func normalizeAntigravityToolCapture(in object) object {
 	out := maps.Clone(in)
 	if call, ok := in["toolCall"].(object); ok {
-		if name, ok := call["name"].(string); ok && strings.TrimSpace(name) != "" && stringField(out, "tool_name", "origin_function") == "" {
-			out["tool_name"] = name
+		if stringField(out, "tool_name", "origin_function") == "" {
+			putString(out, "tool_name", rawStringField(call, "name"))
 		}
-		if callID := stringField(call, "id"); callID != "" && stringField(out, "tool_use_id", "call_id") == "" {
-			out["tool_use_id"] = callID
+		if stringField(out, "tool_use_id", "call_id") == "" {
+			copyStringField(out, "tool_use_id", call, "id")
 		}
-		if args, exists := call["args"]; exists {
-			if _, hasInput := out["tool_input"]; !hasInput {
-				if _, hasParams := out["method_params"]; !hasParams {
-					out["tool_input"] = args
-				}
+		if _, key := presentField(out, "tool_input", "method_params"); key == "" {
+			if args, exists := call["args"]; exists {
+				out["tool_input"] = args
 			}
 		}
 	}
@@ -529,21 +395,17 @@ func normalizeAntigravityStopCapture(in object) (object, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	userIdx, user, ok := latestAntigravityUser(records)
-	if !ok {
+	userIdx := latestAntigravityUser(records)
+	if userIdx < 0 {
 		return nil, false, nil
 	}
+	user := records[userIdx]
 	var assistant antigravityTranscriptRecord
-	foundAssistant := false
-	for i := len(records) - 1; i > userIdx; i-- {
-		if isAntigravityAssistantRecord(records[i]) {
-			assistant = records[i]
-			foundAssistant = true
+	for _, rec := range slices.Backward(records[userIdx+1:]) {
+		if isAntigravityAssistantRecord(rec) {
+			assistant = rec
 			break
 		}
-	}
-	if !foundAssistant {
-		return nil, false, nil
 	}
 	question := cleanAntigravityUserText(user.Content)
 	if lastInput := cleanAntigravityUserText(stringField(in, "lastUserInput", "question", "prompt")); lastInput != "" && (question == "" || len(user.TruncatedFields) > 0) {
@@ -558,12 +420,10 @@ func normalizeAntigravityStopCapture(in object) (object, bool, error) {
 	out["answer"] = answer
 	out["message_id"] = antigravityTurnMessageID(convID, user.StepIndex, assistant.StepIndex, question, answer)
 	if validRFC3339(user.CreatedAt) {
-		out["prompt_time"] = user.CreatedAt
+		out["prompt_time"], out["time"] = user.CreatedAt, user.CreatedAt
 	}
 	if validRFC3339(assistant.CreatedAt) {
 		out["time"] = assistant.CreatedAt
-	} else if validRFC3339(user.CreatedAt) {
-		out["time"] = user.CreatedAt
 	}
 	return out, true, nil
 }
@@ -574,13 +434,13 @@ func validRFC3339(value string) bool {
 }
 
 func antigravityTurnMessageID(convID string, userStep, assistantStep *int, question, answer string) string {
-	if userStep != nil && assistantStep != nil {
-		if convID != "" {
-			return fmt.Sprintf("turn:%s:%d:%d", convID, *userStep, *assistantStep)
-		}
-		return fmt.Sprintf("turn:%d:%d", *userStep, *assistantStep)
+	if userStep == nil || assistantStep == nil {
+		return hashedTurnID(convID, question, answer)
 	}
-	return hashedTurnID(convID, question, answer)
+	if convID != "" {
+		convID += ":"
+	}
+	return fmt.Sprintf("turn:%s%d:%d", convID, *userStep, *assistantStep)
 }
 
 func hashedTurnID(fields ...string) string {
@@ -593,13 +453,6 @@ func formatAntigravityRecall(contextText string) ([]byte, error) {
 	if contextText == "" {
 		return []byte(neutral), nil
 	}
-	return json.Marshal(object{
-		"injectSteps": []any{
-			object{
-				"systemMessage": object{
-					"systemMessage": contextText,
-				},
-			},
-		},
-	})
+	message := object{"systemMessage": contextText}
+	return json.Marshal(object{"injectSteps": []object{{"systemMessage": message}}})
 }

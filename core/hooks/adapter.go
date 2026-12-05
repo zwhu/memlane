@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -51,49 +53,56 @@ func inputLimit(cfg Config) int64 {
 }
 
 func stringField(in object, keys ...string) string {
+	return strings.TrimSpace(rawStringField(in, keys...))
+}
+
+func rawStringField(in object, keys ...string) string {
 	for _, key := range keys {
-		if val, ok := in[key].(string); ok && strings.TrimSpace(val) != "" {
-			return strings.TrimSpace(val)
+		if val, _ := in[key].(string); strings.TrimSpace(val) != "" {
+			return val
 		}
 	}
 	return ""
 }
 
+// Unlike string aliases, a structured field can explicitly contain null.
+func presentField(in object, keys ...string) (any, string) {
+	for _, key := range keys {
+		if value, present := in[key]; present {
+			return value, key
+		}
+	}
+	return nil, ""
+}
+
 func workspacePath(host string, in object) string {
-	workspace := stringField(in, "cwd", "workspace")
-	if host != HostTraeIDE {
-		if host == HostAntigravity {
-			if candidate := stringField(in, "cwd"); filepath.IsAbs(candidate) {
-				return filepath.Clean(candidate)
-			}
-			if candidate := firstStringElem(in["workspacePaths"]); filepath.IsAbs(candidate) {
-				return filepath.Clean(candidate)
-			}
-		}
-		for _, name := range []string{"cwd", "workspace", "project_path"} {
-			if candidate := stringField(in, name); filepath.IsAbs(candidate) {
-				return filepath.Clean(candidate)
-			}
-		}
-		return ""
-	}
-	if !filepath.IsAbs(workspace) {
-		return ""
-	}
-	workspace = filepath.Clean(workspace)
 	if host == HostTraeIDE {
+		workspace := stringField(in, "cwd", "workspace")
+		if !filepath.IsAbs(workspace) {
+			return ""
+		}
 		if raw, present := in["workspace_roots"]; present {
-			roots, ok := raw.([]any)
-			if !ok || len(roots) != 1 {
+			roots, _ := raw.([]any)
+			if len(roots) != 1 {
 				return ""
 			}
-			root, ok := roots[0].(string)
-			if !ok || !filepath.IsAbs(root) || resolvedPath(root) != resolvedPath(workspace) {
+			root, _ := roots[0].(string)
+			if !filepath.IsAbs(root) || resolvedPath(root) != resolvedPath(workspace) {
 				return ""
 			}
 		}
+		return filepath.Clean(workspace)
 	}
-	return workspace
+	candidates := []string{stringField(in, "cwd"), stringField(in, "workspace"), stringField(in, "project_path")}
+	if host == HostAntigravity {
+		candidates = slices.Insert(candidates, 1, firstStringElem(in["workspacePaths"]))
+	}
+	for _, candidate := range candidates {
+		if filepath.IsAbs(candidate) {
+			return filepath.Clean(candidate)
+		}
+	}
+	return ""
 }
 
 func resolvedPath(path string) string {
@@ -204,45 +213,9 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 		}
 		var ingestErr error
 		if ok && payload != nil {
-			allowEmptyQuestion := host != HostAntigravity && event == Stop && sessionID != ""
-			kind, id, content, observation := captureWithOptions(host, payload, event, allowEmptyQuestion)
-			if content != nil {
-				ingestScope := scope
-				if projectID != "" {
-					ingestScope["project_id"] = projectID
-				}
-				ingestScope["kind"], ingestScope["message_id"], ingestScope["content"] = kind, id, content
-				ingestScope["host"] = host
-				if observation != nil {
-					ingestScope["trace_observation"] = observation
-				}
-				if host == HostCodex {
-					if event == Stop {
-						ingestScope["capture_provenance"] = codexCaptureProvenance(in)
-					}
-					if parent := codexBTWParent(in, sessionID); parent != "" {
-						ingestScope["parent_session_id"], ingestScope["subagent_role"] = parent, "btw"
-					}
-				}
-				copyStringField(ingestScope, "turn_id", payload, "turn_id", "turnId")
-				if host == HostAntigravity {
-					parentSessionID, subagentRole, err := resolveAntigravityParent(in)
-					if err != nil {
-						return nil, err
-					}
-					if parentSessionID != "" {
-						ingestScope["parent_session_id"] = parentSessionID
-						if subagentRole != "" {
-							ingestScope["subagent_role"] = subagentRole
-						}
-					}
-				}
-				if err := forward(ctx, cfg, "/ingest", ingestScope, nil); err != nil {
-					if event != SessionEnd {
-						return nil, err
-					}
-					ingestErr = err
-				}
+			ingestErr, err = ingest(ctx, cfg, host, event, projectID, sessionID, scope, payload, in)
+			if err != nil || ingestErr != nil && event != SessionEnd {
+				return nil, cmp.Or(err, ingestErr)
 			}
 		}
 		if event == SessionEnd && sessionID != "" && (workspace != "" || projectID != "") {
@@ -254,7 +227,7 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 			}
 			if err := forward(ctx, cfg, "/session-end", endPayload, nil); err != nil {
 				if ingestErr != nil {
-					err = errors.Join(ingestErr, err)
+					return nil, errors.Join(ingestErr, err)
 				}
 				return nil, err
 			}
@@ -270,21 +243,60 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 	return nil, ErrEvent
 }
 
+// Keep payload normalization errors distinct from delivery errors. SessionEnd
+// still notifies the gateway when an ingest delivery fails.
+func ingest(ctx context.Context, cfg Config, host, event, projectID, sessionID string, scope, payload, in object) (deliveryErr, inputErr error) {
+	allowEmptyQuestion := host != HostAntigravity && event == Stop && sessionID != ""
+	kind, id, content, observation := captureWithOptions(host, payload, event, allowEmptyQuestion)
+	if content == nil {
+		return nil, nil
+	}
+	putString(scope, "project_id", projectID)
+	scope["kind"], scope["message_id"], scope["content"], scope["host"] = kind, id, content, host
+	if observation != nil {
+		scope["trace_observation"] = observation
+	}
+	copyStringField(scope, "turn_id", payload, "turn_id", "turnId")
+	var parent, role string
+	switch host {
+	case HostCodex:
+		if event == Stop {
+			scope["capture_provenance"] = codexCaptureProvenance(in)
+		}
+		parent, role = codexBTWParent(in, sessionID), "btw"
+	case HostAntigravity:
+		parent, role, inputErr = resolveAntigravityParent(in)
+		if inputErr != nil {
+			return nil, inputErr
+		}
+	}
+	if parent != "" {
+		scope["parent_session_id"] = parent
+		putString(scope, "subagent_role", role)
+	}
+	return forward(ctx, cfg, "/ingest", scope, nil), nil
+}
+
 func copyStringField(out object, dest string, in object, keys ...string) {
-	if value := stringField(in, keys...); value != "" {
-		out[dest] = value
+	putString(out, dest, stringField(in, keys...))
+}
+
+func putString(out object, field, value string) {
+	if value != "" {
+		out[field] = value
 	}
 }
 
 func normalizeCapture(host, event, sessionID string, in object) (object, bool, error) {
 	switch {
-	case host == HostAntigravity:
-		return normalizeAntigravityCapture(in, event)
+	case host == HostAntigravity && (event == PostToolUse || event == PostToolUseFailure):
+		return normalizeAntigravityToolCapture(in), true, nil
+	case host == HostAntigravity && (event == Stop || event == SessionEnd):
+		return normalizeAntigravityStopCapture(in)
 	case event == Stop:
 		return normalizeStopCapture(in, sessionID)
-	default:
-		return in, true, nil
 	}
+	return in, true, nil
 }
 
 func capture(in object, event string) (kind, id string, content object) {
@@ -298,37 +310,27 @@ func captureWithOptions(host string, in object, event string, allowEmptyQuestion
 	timestamp := now.UTC().Format(time.RFC3339)
 	id = stringField(fields, "turn_id", "turnId", "event_id", "message_id")
 	if event == PostToolUse || event == PostToolUseFailure || event == "capture" && stringField(fields, "type") == "trace" {
-		name := stringField(fields, "tool_name", "origin_function")
+		name := rawStringField(fields, "tool_name", "origin_function")
 		if name == "" || IsSelfCaptureTool(name) {
 			return "", "", nil, nil
-		}
-		for _, key := range []string{"tool_name", "origin_function"} {
-			if value, ok := fields[key].(string); ok && strings.TrimSpace(value) != "" {
-				name = value
-				break
-			}
 		}
 		callID := stringField(fields, "tool_use_id", "call_id")
 		if callID != "" {
 			id = "tool:" + callID
 		}
-		params, ok := fields["tool_input"]
-		if !ok {
-			params = fields["method_params"]
-		}
-		if params == nil {
+		params, _ := presentField(fields, "tool_input", "method_params")
+		switch params.(type) {
+		case nil:
 			params = object{}
-		} else if _, ok := params.(object); !ok {
+		case object:
+		default:
 			params = object{"input": params}
 		}
-		responseKey := "tool_response"
-		if _, ok := fields[responseKey]; !ok {
-			responseKey = "method_return_value"
+		responseKeys := []string{"tool_response", "method_return_value"}
+		if host == HostAntigravity {
+			responseKeys = append(responseKeys, "result")
 		}
-		if _, ok := fields[responseKey]; !ok && host == HostAntigravity {
-			responseKey = "result"
-		}
-		response := fields[responseKey]
+		response, responseKey := presentField(fields, responseKeys...)
 		responses := []any{response}
 		for _, key := range []string{"method_return_value", "result"} {
 			if key != responseKey && fields[key] != nil {
@@ -345,9 +347,7 @@ func captureWithOptions(host string, in object, event string, allowEmptyQuestion
 		o.CallID = callID
 		hostTime := stringField(fields, "time", "timestamp", "event_at")
 		o.GeneratedTime = hostTime == ""
-		if hostTime != "" {
-			timestamp = hostTime
-		}
+		timestamp = cmp.Or(hostTime, timestamp)
 		// Record the old status and error projection so old receipts can be proved.
 		errorMessage := stringField(fields, "error_message", "errorMessage")
 		failure := event == PostToolUseFailure || fields["is_error"] == true || stringField(fields, "status") == "error" || errorMessage != ""
@@ -356,14 +356,7 @@ func captureWithOptions(host string, in object, event string, allowEmptyQuestion
 			if response == nil {
 				response = detail
 			}
-			if errorMessage == "" {
-				switch value := detail.(type) {
-				case string:
-					errorMessage = value
-				case object:
-					errorMessage = stringField(value, "message", "detail")
-				}
-			}
+			errorMessage = cmp.Or(errorMessage, traceErrorText(detail))
 		}
 		o.LegacyFailed, o.LegacyErrorMessage = failure, errorMessage
 		if host == HostAntigravity && len(responses) > 1 && IsShellTraceTool(name) {
@@ -377,9 +370,7 @@ func captureWithOptions(host string, in object, event string, allowEmptyQuestion
 		}
 		status := TraceStatus(host, name, params, o, "success")
 		content = object{"origin_function": name, "method_params": params, "method_return_value": response, "status": status, "time": timestamp}
-		if o.ErrorMessage != "" {
-			content["error_message"] = o.ErrorMessage
-		}
+		putString(content, "error_message", o.ErrorMessage)
 		return "capture_trace", id, content, &o
 	}
 	question, answer := stringField(fields, "question", "prompt"), stringField(fields, "answer", "last_assistant_message")
@@ -398,13 +389,8 @@ func captureWithOptions(host string, in object, event string, allowEmptyQuestion
 	}
 	promptTime := stringField(fields, "prompt_time")
 	eventTime := stringField(fields, "time")
-	content = object{"question": question, "answer": answer, "time": timestamp}
-	if promptTime != "" {
-		content["prompt_time"] = promptTime
-	}
-	if eventTime != "" {
-		content["time"] = eventTime
-	}
+	content = object{"question": question, "answer": answer, "time": cmp.Or(eventTime, timestamp)}
+	putString(content, "prompt_time", promptTime)
 	if question != "" && stringField(ctxMap, "date") == "" && promptTime == "" && eventTime == "" {
 		if ctxMap == nil {
 			ctxMap = object{}
@@ -434,8 +420,9 @@ func recall(ctx context.Context, host, hookEventName string, scope object, cfg C
 		for _, hit := range out.Hits {
 			title, snippet := strings.TrimSpace(hit.Title), strings.TrimSpace(hit.Snippet)
 			if title != "" && snippet != "" {
-				lines = append(lines, "- "+title+": "+snippet)
-			} else if title+snippet != "" {
+				title += ": "
+			}
+			if title+snippet != "" {
 				lines = append(lines, "- "+title+snippet)
 			}
 		}
@@ -515,8 +502,7 @@ func forward(ctx context.Context, cfg Config, path string, payload object, resul
 		return HTTPError(resp.StatusCode)
 	}
 	if result != nil {
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
-		if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, result) != nil {
+		if raw, err := readBounded(resp.Body, 1<<20, ErrResponse); err != nil || json.Unmarshal(raw, result) != nil {
 			return ErrResponse
 		}
 	}

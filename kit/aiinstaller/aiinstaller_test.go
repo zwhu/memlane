@@ -22,17 +22,11 @@ func TestDiagnosticsUseCallerBrand(t *testing.T) {
 		t.Fatalf("diagnostics = %s, %v", prompt, err)
 	}
 	data, err := DiagnosticArchive(brand, input)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	readme, err := z.Open("README.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	defer readme.Close()
 	doc, err := io.ReadAll(readme)
 	if err != nil || !bytes.Contains(doc, []byte(brand.Name)) {
@@ -47,176 +41,117 @@ func TestDiagnosticsUseCallerBrand(t *testing.T) {
 	}
 }
 
-func TestClaimComponentRoot(t *testing.T) {
-	const marker = ".component-owner.json"
-	identity := []byte(`{"id":"tool","version":"1.0"}`)
+const componentMarker = ".component-owner.json"
 
-	t.Run("creates private directory and marker and allows idempotent reentry", func(t *testing.T) {
-		base := installerRoot(t)
-		dest := filepath.Join(base, "nested", "component")
-		if err := ClaimComponentRoot(dest, marker, identity); err != nil {
-			t.Fatalf("initial ClaimComponentRoot failed: %v", err)
-		}
-		dirInfo, err := os.Lstat(dest)
-		if err != nil || !dirInfo.IsDir() || dirInfo.Mode().Perm() != 0700 {
-			t.Fatalf("directory info = %v, %v; want dir with 0700", dirInfo, err)
-		}
-		markerPath := filepath.Join(dest, marker)
-		markerInfo, err := os.Lstat(markerPath)
-		if err != nil || !markerInfo.Mode().IsRegular() || markerInfo.Mode().Perm() != 0600 {
-			t.Fatalf("marker info = %v, %v; want regular file with 0600", markerInfo, err)
-		}
-		got, err := os.ReadFile(markerPath)
-		if err != nil || !bytes.Equal(got, identity) {
-			t.Fatalf("marker content = %q, %v; want %q", got, err, identity)
-		}
-		payload := filepath.Join(dest, "payload.txt")
-		if err := os.WriteFile(payload, []byte("keep"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := ClaimComponentRoot(dest, marker, identity); err != nil {
-			t.Fatalf("idempotent reentry failed: %v", err)
-		}
-		if kept, err := os.ReadFile(payload); err != nil || string(kept) != "keep" {
-			t.Fatalf("reentry altered payload: %q, %v", kept, err)
-		}
-	})
+var componentIdentity = []byte(`{"id":"tool","version":"1.0"}`)
 
-	t.Run("rejects existing directory without marker or with mismatched identity", func(t *testing.T) {
-		base := installerRoot(t)
-		noMarker := filepath.Join(base, "unowned")
-		if err := os.Mkdir(noMarker, 0700); err != nil {
-			t.Fatal(err)
-		}
-		userFile := filepath.Join(noMarker, "user.txt")
-		if err := os.WriteFile(userFile, []byte("retain"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := ClaimComponentRoot(noMarker, marker, identity); err == nil {
-			t.Fatal("accepted existing directory without marker")
-		}
-		if entries, err := os.ReadDir(noMarker); err != nil || len(entries) != 1 || entries[0].Name() != "user.txt" {
-			t.Fatalf("unowned directory modified: %v, %v", entries, err)
-		}
-
-		mismatch := filepath.Join(base, "mismatch")
-		if err := os.Mkdir(mismatch, 0700); err != nil {
-			t.Fatal(err)
-		}
-		other := []byte(`{"id":"tool","version":"0.9"}`)
-		if err := os.WriteFile(filepath.Join(mismatch, marker), other, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := ClaimComponentRoot(mismatch, marker, identity); err == nil {
-			t.Fatal("accepted existing directory with mismatched identity")
-		}
-		if got, err := os.ReadFile(filepath.Join(mismatch, marker)); err != nil || !bytes.Equal(got, other) {
-			t.Fatalf("mismatched marker overwritten: %q, %v", got, err)
-		}
-	})
-
-	t.Run("rejects non-directory, non-private directory, non-private marker, and symlink marker", func(t *testing.T) {
-		base := installerRoot(t)
-
-		regularFile := filepath.Join(base, "not-a-dir")
-		if err := os.WriteFile(regularFile, []byte("file"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := ClaimComponentRoot(regularFile, marker, identity); err == nil {
-			t.Fatal("accepted regular file as component destination")
-		}
-
-		publicDir := filepath.Join(base, "public-dir")
-		if err := os.Mkdir(publicDir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(publicDir, marker), identity, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(publicDir, 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := ClaimComponentRoot(publicDir, marker, identity); err == nil {
-			t.Fatal("accepted non-private existing directory")
-		}
-
-		publicMarkerDir := filepath.Join(base, "public-marker")
-		if err := os.Mkdir(publicMarkerDir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		publicMarker := filepath.Join(publicMarkerDir, marker)
-		if err := os.WriteFile(publicMarker, identity, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(publicMarker, 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := ClaimComponentRoot(publicMarkerDir, marker, identity); err == nil {
-			t.Fatal("accepted non-private marker file")
-		}
-
-		symlinkMarkerDir := filepath.Join(base, "symlink-marker")
-		if err := os.Mkdir(symlinkMarkerDir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		externalMarker := filepath.Join(base, "real-marker.json")
-		if err := os.WriteFile(externalMarker, identity, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(externalMarker, filepath.Join(symlinkMarkerDir, marker)); err != nil {
-			t.Fatal(err)
-		}
-		if err := ClaimComponentRoot(symlinkMarkerDir, marker, identity); err == nil {
-			t.Fatal("accepted symlink marker file")
-		}
-	})
-
-	t.Run("rejects relative paths and ancestor or target symlinks", func(t *testing.T) {
-		base := installerRoot(t)
-		if err := ClaimComponentRoot("relative/component", marker, identity); err == nil {
-			t.Fatal("accepted relative destination")
-		}
-
-		realParent := filepath.Join(base, "real-parent")
-		if err := os.Mkdir(realParent, 0700); err != nil {
-			t.Fatal(err)
-		}
-		linkedParent := filepath.Join(base, "linked-parent")
-		if err := os.Symlink(realParent, linkedParent); err != nil {
-			t.Fatal(err)
-		}
-		if err := ClaimComponentRoot(filepath.Join(linkedParent, "child"), marker, identity); err == nil {
-			t.Fatal("accepted destination traversing symlink ancestor")
-		}
-
-		realTarget := filepath.Join(base, "real-target")
-		if err := os.Mkdir(realTarget, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(realTarget, marker), identity, 0600); err != nil {
-			t.Fatal(err)
-		}
-		linkedTarget := filepath.Join(base, "linked-target")
-		if err := os.Symlink(realTarget, linkedTarget); err != nil {
-			t.Fatal(err)
-		}
-		if err := ClaimComponentRoot(linkedTarget, marker, identity); err == nil {
-			t.Fatal("accepted symlink destination")
-		}
-		if err := ClaimComponentRoot(linkedTarget+string(filepath.Separator), marker, identity); err == nil {
-			t.Fatal("accepted symlink destination with trailing slash")
-		}
-	})
-}
-func installerRoot(t *testing.T) string {
+func must(t *testing.T, err error) {
 	t.Helper()
-	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	root = filepath.Join(root, "private")
-	if err := os.Mkdir(root, 0700); err != nil {
-		t.Fatal(err)
+}
+
+func TestClaimComponentRoot(t *testing.T) {
+	dest := filepath.Join(installerRoot(t), "nested", "component")
+	marker := filepath.Join(dest, componentMarker)
+	payload := filepath.Join(dest, "payload.txt")
+	for _, reentry := range []bool{false, true} {
+		must(t, ClaimComponentRoot(dest, componentMarker, componentIdentity))
+		for path, mode := range map[string]os.FileMode{dest: os.ModeDir | 0700, marker: 0600} {
+			info, err := os.Lstat(path)
+			if err != nil || info.Mode() != mode {
+				t.Fatalf("%s info=%v err=%v, want mode %v", path, info, err, mode)
+			}
+		}
+		assertFile(t, marker, componentIdentity)
+		if reentry {
+			assertFile(t, payload, []byte("keep"))
+		} else {
+			must(t, os.WriteFile(payload, []byte("keep"), 0600))
+		}
 	}
+}
+
+func TestClaimComponentRootRefusals(t *testing.T) {
+	for _, scenario := range []string{
+		"no marker", "wrong marker", "regular file", "public directory", "public marker",
+		"marker symlink", "relative", "ancestor symlink", "target symlink",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			base := installerRoot(t)
+			dest := filepath.Join(base, "component")
+			marker := filepath.Join(dest, componentMarker)
+			var retained string
+			var content []byte
+			var paths []string
+
+			switch scenario {
+			case "relative":
+				paths = []string{"relative/component"}
+			case "regular file":
+				must(t, os.WriteFile(dest, []byte("file"), 0600))
+			case "ancestor symlink", "target symlink":
+				real := filepath.Join(base, "real")
+				must(t, os.Mkdir(real, 0700))
+				must(t, os.Symlink(real, dest))
+				if scenario == "ancestor symlink" {
+					paths = []string{filepath.Join(dest, "child")}
+				} else {
+					must(t, os.WriteFile(filepath.Join(real, componentMarker), componentIdentity, 0600))
+					paths = []string{dest, dest + string(filepath.Separator)}
+				}
+			default:
+				must(t, os.Mkdir(dest, 0700))
+				switch scenario {
+				case "no marker":
+					retained, content = filepath.Join(dest, "user.txt"), []byte("retain")
+					must(t, os.WriteFile(retained, content, 0600))
+				case "wrong marker":
+					retained, content = marker, []byte(`{"id":"tool","version":"0.9"}`)
+					must(t, os.WriteFile(marker, content, 0600))
+				case "public directory":
+					must(t, os.WriteFile(marker, componentIdentity, 0600))
+					must(t, os.Chmod(dest, 0755))
+				case "public marker":
+					must(t, os.WriteFile(marker, componentIdentity, 0600))
+					must(t, os.Chmod(marker, 0644))
+				case "marker symlink":
+					real := filepath.Join(base, "real-marker.json")
+					must(t, os.WriteFile(real, componentIdentity, 0600))
+					must(t, os.Symlink(real, marker))
+				}
+			}
+			if paths == nil {
+				paths = []string{dest}
+			}
+			for _, path := range paths {
+				if err := ClaimComponentRoot(path, componentMarker, componentIdentity); err == nil {
+					t.Fatalf("accepted %q", path)
+				}
+			}
+			if retained != "" {
+				assertFile(t, retained, content)
+			}
+			if scenario == "no marker" {
+				if entries, err := os.ReadDir(dest); err != nil || len(entries) != 1 || entries[0].Name() != "user.txt" {
+					t.Fatalf("unowned directory modified: %v, %v", entries, err)
+				}
+			}
+		})
+	}
+}
+
+func assertFile(t *testing.T, path string, want []byte) {
+	t.Helper()
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
+	}
+}
+
+func installerRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
 	return root
 }

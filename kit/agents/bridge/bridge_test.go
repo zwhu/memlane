@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,22 +21,41 @@ import (
 	"github.com/zwhu/memlane/kit/agents"
 )
 
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func check(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
+	}
+}
+
+func helperCLI(t *testing.T, out, test string, args ...string) {
+	t.Helper()
+	binary, err := os.Executable()
+	must(t, err)
+	quoted := []string{shellQuote(binary), "-test.run=" + shellQuote("^"+test+"$"), "--"}
+	for _, arg := range args {
+		quoted = append(quoted, shellQuote(arg))
+	}
+	testFile(t, out, "#!/bin/sh\nexport GORACE=atexit_sleep_ms=0\nexec "+strings.Join(quoted, " ")+" \"$@\"\n", 0o700)
+}
+
 func requireBridgeError(t *testing.T, err error, code string) {
 	t.Helper()
 	var result *BridgeError
-	if !errors.As(err, &result) || result.Code != code || err.Error() != code {
-		t.Fatalf("error %v, want %s", err, code)
-	}
+	check(t, !(!errors.As(err, &result) || result.Code != code || err.Error() != code), "error %v, want %s", err, code)
 }
 
 func testFile(t *testing.T, path, body string, mode os.FileMode) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(body), mode); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	must(t, os.WriteFile(path, []byte(body), mode))
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
@@ -43,49 +63,60 @@ func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'
 func cliOptions(t *testing.T, kind, scenario string) (ExecOptions, string) {
 	t.Helper()
 	root := t.TempDir()
-	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	exe := filepath.Join(root, "agent")
-	actualHome := filepath.Join(root, "auth")
+	opts := testOptions(t, root, kind, "{}")
+	opts.IdleTimeout, opts.RequestID, opts.PermissionProfile = 8*time.Second, "test-id", "test_profile"
 	ready := filepath.Join(root, "ready")
-	defaults := &agents.ModelDefaults{Model: "model-1", Provider: "openai", ReasoningEffort: "high", ServiceTier: "fast"}
+	helperCLI(t, opts.Executable, "TestBridgeCLIHelper", kind, scenario, ready, "")
+	return opts, ready
+}
+
+func testOptions(t *testing.T, root, kind, auth string) ExecOptions {
+	t.Helper()
+	opts := ExecOptions{BridgeKind: kind, Executable: filepath.Join(root, "agent"), AuthHome: filepath.Join(root, "auth"),
+		Model: "model-1", SchemaEventPrefix: "test_schema", SchemaName: "test_output",
+		Defaults: &agents.ModelDefaults{Model: "model-1", Provider: "openai", ReasoningEffort: "high", ServiceTier: "fast"}}
+	path := filepath.Join(opts.AuthHome, "auth.json")
 	switch kind {
 	case "traex":
-		defaults.Provider = "trae"
-		testFile(t, filepath.Join(actualHome, "cli", "auth.json"), "{}", 0o600)
+		opts.Defaults.Provider = "trae"
+		path = filepath.Join(opts.AuthHome, "cli", "auth.json")
 	case "pi":
-		defaults.Provider = "ollama"
-		defaults.ThinkingLevel = "high"
-		testFile(t, filepath.Join(actualHome, "auth.json"), "{}", 0o600)
+		opts.Defaults.Provider, opts.Defaults.ThinkingLevel = "ollama", "high"
 	case "antigravity":
-		defaults.Provider = "google"
-		actualHome = filepath.Join(root, ".gemini", "config")
-		if err := os.MkdirAll(actualHome, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		testFile(t, filepath.Join(filepath.Dir(actualHome), "antigravity-cli", "settings.json"), `{"model":"model-1"}`, 0o600)
-	default:
-		testFile(t, filepath.Join(actualHome, "auth.json"), "{}", 0o600)
+		opts.Defaults.Provider = "google"
+		opts.AuthHome = filepath.Join(root, ".gemini", "config")
+		must(t, os.MkdirAll(opts.AuthHome, 0o700))
+		path, auth = filepath.Join(root, ".gemini", "antigravity-cli", "settings.json"), `{"model":"model-1"}`
 	}
-	script := "#!/bin/sh\nexport GORACE=atexit_sleep_ms=0\nexec " + shellQuote(binary) + " -test.run='^TestBridgeCLIHelper$' -- " +
-		shellQuote(kind) + " " + shellQuote(scenario) + " " + shellQuote(ready) + " \"$@\"\n"
-	testFile(t, exe, script, 0o700)
-	return ExecOptions{BridgeKind: kind, Executable: exe, AuthHome: actualHome, Defaults: defaults, Model: "model-1",
-		IdleTimeout: 8 * time.Second, RequestID: "test-id", PermissionProfile: "test_profile", SchemaEventPrefix: "test_schema", SchemaName: "test_output"}, ready
+	testFile(t, path, auth, 0o600)
+	return opts
 }
 
 func makeRequest(t *testing.T, structured bool) *ParsedRequest {
 	t.Helper()
-	body := `{"model":"model-1","messages":[{"role":"user","content":"sample"}]`
+	return testRequest(t, "model-1", "", "sample", structured, false)
+}
+
+func testRequest(t *testing.T, model, system, prompt string, structured, tagged bool) *ParsedRequest {
+	t.Helper()
+	messages := []Message{{"user", prompt}}
+	if system != "" {
+		messages = []Message{{"system", system}, {"user", prompt}}
+	}
+	body := map[string]any{"model": model, "messages": messages}
 	if structured {
-		body += `,"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}`
+		props := map[string]any{"ok": map[string]any{"type": "boolean"}}
+		required := []string{"ok"}
+		if tagged {
+			props["tag"] = map[string]any{"type": "string"}
+			required = append(required, "tag")
+		}
+		body["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{
+			"schema": map[string]any{"type": "object", "properties": props, "required": required},
+		}}
 	}
-	req, err := ParseChatRequest([]byte(body+"}"), "model-1", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	req, err := ParseChatRequest([]byte(encodeJSON(body)), model, 0)
+	must(t, err)
 	return req
 }
 
@@ -127,54 +158,36 @@ func TestCodexAndTraeProtocol(t *testing.T) {
 	} {
 		t.Run(test.kind+"/"+test.scenario, func(t *testing.T) {
 			opts, _ := cliOptions(t, test.kind, test.scenario)
-			ctx := context.Background()
+			ctx := t.Context()
 			var elapsed fakeElapsed
-			timeoutScenario := test.scenario == "retry-silence" || test.scenario == "compaction-timeout"
-			if timeoutScenario {
+			timeout := test.scenario == "retry-silence" || test.scenario == "compaction-timeout"
+			if timeout {
 				ctx = WithExecutionClock(ctx, elapsed.clock(opts.IdleTimeout, DefaultTurnTimeout))
 			}
 			var traces []TraceEvent
 			opts.OnTrace = func(event TraceEvent) {
 				traces = append(traces, event)
-				if timeoutScenario {
+				if timeout {
 					elapsed.set(opts.IdleTimeout)
 				}
 			}
 			value, err := executeCodexWithPool(ctx, opts, makeRequest(t, test.structured), defaultCodexPool)
-			if test.code != "" {
-				requireBridgeError(t, err, test.code)
-			} else {
-				expected := "hello"
-				if test.structured {
-					expected = `{"ok":true}`
+			requireCompletion(t, value, err, test.code, test.structured)
+			expected := TraceEvent{RequestID: opts.RequestID, BridgeKind: test.kind}
+			var want []TraceEvent
+			switch {
+			case strings.HasPrefix(test.scenario, "compaction"):
+				expected.Event = "codex_context_compaction"
+				for _, method := range compactionTraceMethods[test.scenario] {
+					expected.Method = method
+					want = append(want, expected)
 				}
-				if err != nil || value != expected {
-					t.Fatalf("%q %v", value, err)
-				}
-			}
-			if strings.HasPrefix(test.scenario, "compaction") {
-				var methods []string
-				switch test.scenario {
-				case "compaction", "compaction-invalid-answer":
-					methods = []string{"item/started", "thread/compacted", "item/completed"}
-				case "compaction-failed", "compaction-interrupted", "compaction-timeout":
-					methods = []string{"item/started"}
-				}
-				if len(traces) != len(methods) {
-					t.Fatalf("trace: %+v", traces)
-				}
-				for i, method := range methods {
-					expected := TraceEvent{RequestID: "test-id", BridgeKind: test.kind, Event: "codex_context_compaction", Method: method}
-					if traces[i] != expected {
-						t.Fatalf("trace: %+v", traces)
-					}
-				}
-			} else if test.retry || strings.HasPrefix(test.scenario, "nonretry") {
-				if len(traces) != 1 || traces[0] != (TraceEvent{RequestID: "test-id", BridgeKind: test.kind, Event: "codex_turn_error", Code: "codex_stream_disconnected", WillRetry: test.retry}) {
-					t.Fatalf("trace: %+v", traces)
-				}
-			} else if test.code == "codex_unexpected_tool_execution" || test.code == "codex_event_unrecognized" {
-				expected := TraceEvent{RequestID: "test-id", BridgeKind: test.kind, Event: "codex_item_rejected", Code: test.code, Method: "item/completed", ItemType: "commandExecution"}
+			case test.retry || strings.HasPrefix(test.scenario, "nonretry"):
+				expected.Event, expected.Code, expected.WillRetry = "codex_turn_error", "codex_stream_disconnected", test.retry
+				want = append(want, expected)
+			case test.code == "codex_unexpected_tool_execution" || test.code == "codex_event_unrecognized":
+				expected.Event, expected.Code = "codex_item_rejected", test.code
+				expected.Method, expected.ItemType = "item/completed", "commandExecution"
 				switch test.scenario {
 				case "unrecognized-item":
 					expected.ItemType = "unknown"
@@ -183,14 +196,30 @@ func TestCodexAndTraeProtocol(t *testing.T) {
 				case "tool-request":
 					expected.Method, expected.ItemType = "item/tool/call", "none"
 				}
-				if len(traces) != 1 || traces[0] != expected {
-					t.Fatalf("trace: %+v", traces)
-				}
-			} else if len(traces) != 0 {
-				t.Fatalf("trace: %+v", traces)
+				want = append(want, expected)
 			}
+			check(t, slices.Equal(traces, want), "trace: %+v, want %+v", traces, want)
 		})
 	}
+}
+
+var compactionTraceMethods = map[string][]string{
+	"compaction":                {"item/started", "thread/compacted", "item/completed"},
+	"compaction-invalid-answer": {"item/started", "thread/compacted", "item/completed"},
+	"compaction-failed":         {"item/started"}, "compaction-interrupted": {"item/started"}, "compaction-timeout": {"item/started"},
+}
+
+func requireCompletion(t *testing.T, out string, err error, code string, structured bool) {
+	t.Helper()
+	if code != "" {
+		requireBridgeError(t, err, code)
+		return
+	}
+	want := "hello"
+	if structured {
+		want = `{"ok":true}`
+	}
+	check(t, err == nil && out == want, "completion = %q %v, want %q", out, err, want)
 }
 
 func TestPiAndAntigravityProtocol(t *testing.T) {
@@ -217,18 +246,8 @@ func TestPiAndAntigravityProtocol(t *testing.T) {
 			if test.scenario == "credential" {
 				testFile(t, filepath.Join(opts.AuthHome, "models.json"), `{"providers":{"p":{"apiKey":"!danger"}}}`, 0o600)
 			}
-			result, err := Execute(context.Background(), opts, makeRequest(t, test.structured))
-			if test.code != "" {
-				requireBridgeError(t, err, test.code)
-				return
-			}
-			expected := "hello"
-			if test.structured {
-				expected = `{"ok":true}`
-			}
-			if result != expected || err != nil {
-				t.Fatalf("%q %v", result, err)
-			}
+			result, err := Execute(t.Context(), opts, makeRequest(t, test.structured))
+			requireCompletion(t, result, err, test.code, test.structured)
 		})
 	}
 }
@@ -239,21 +258,10 @@ func TestCancellationReapsProcessGroup(t *testing.T) {
 			opts, ready := cliOptions(t, kind, "cancel")
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			done := make(chan error, 1)
-			req := makeRequest(t, false)
-			go func() { _, err := Execute(ctx, opts, req); done <- err }()
+			done := bridgeTurn(ctx, opts, makeRequest(t, false))
 			pid := waitForChild(t, ready, done)
 			cancel()
-			select {
-			case err := <-done:
-				expected := kind
-				if kind == "traex" {
-					expected = "codex"
-				}
-				requireBridgeContract(t, err, expected+"_cancelled", 499, DispatchPhaseIssued, context.Canceled)
-			case <-time.After(9 * time.Second):
-				t.Fatal("bridge did not return after cancellation")
-			}
+			requireBridgeContract(t, awaitError(t, done, 9*time.Second), errorKind(kind)+"_cancelled", 499, DispatchPhaseIssued, context.Canceled)
 			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 				t.Fatalf("grandchild %d still exists: %v", pid, err)
 			}
@@ -263,39 +271,31 @@ func TestCancellationReapsProcessGroup(t *testing.T) {
 
 func waitForChild(t *testing.T, ready string, done <-chan error) int {
 	t.Helper()
-	timeout := time.NewTimer(5 * time.Second)
-	defer timeout.Stop()
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for {
+	var pid int
+	waitCondition(t, 5*time.Second, "bridge ready marker "+ready, func() bool {
 		select {
 		case err := <-done:
 			t.Fatalf("bridge stopped before ready: %v", err)
-		case <-timeout.C:
-			t.Fatal("grandchild did not start")
-		case <-tick.C:
-			data, err := os.ReadFile(ready)
-			if err == nil {
-				pid, err := strconv.Atoi(string(data))
-				if err == nil && pid > 1 {
-					return pid
-				}
-			}
+		default:
 		}
-	}
+		data, _ := os.ReadFile(ready)
+		pid, _ = strconv.Atoi(string(data))
+		return pid > 1
+	})
+	return pid
 }
 
 type cliHarness struct {
-	kind, scenario, ready string
-	args                  []string
-	input                 *bufio.Scanner
+	kind, scenario, ready, log string
+	args                       []string
+	input                      *bufio.Scanner
 }
 
 func TestBridgeCLIHelper(t *testing.T) {
-	if len(os.Args) < 7 || os.Args[2] != "--" {
+	if len(os.Args) < 8 || os.Args[2] != "--" {
 		return
 	}
-	h := cliHarness{os.Args[3], os.Args[4], os.Args[5], os.Args[6:], bufio.NewScanner(os.Stdin)}
+	h := cliHarness{os.Args[3], os.Args[4], os.Args[5], os.Args[6], os.Args[7:], bufio.NewScanner(os.Stdin)}
 	h.input.Buffer(make([]byte, 4096), 8<<20)
 	switch h.kind {
 	case "traex":
@@ -330,8 +330,14 @@ func cliRequire(ok bool) {
 }
 
 func (h cliHarness) read() map[string]any {
+	row := h.tryRead()
+	cliRequire(row != nil)
+	return row
+}
+
+func (h cliHarness) tryRead() map[string]any {
 	if !h.input.Scan() {
-		os.Exit(93)
+		return nil
 	}
 	var row map[string]any
 	cliRequire(decode(h.input.Bytes(), &row) == nil)
@@ -364,101 +370,201 @@ func outputValue(rawSchema any) map[string]any {
 	return map[string]any{"text": "hello"}
 }
 
-func (h cliHarness) spawnGrandchild() {
+func (h cliHarness) withGrandchild(beforeSignal func()) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	child := exec.Command("/bin/sleep", "300")
 	cliRequire(child.Start() == nil)
 	cliRequire(os.WriteFile(h.ready, []byte(strconv.Itoa(child.Process.Pid)), 0o600) == nil)
-	// Group signals reach the child directly. The session leader waits for it.
+	if beforeSignal != nil {
+		beforeSignal()
+	}
 	<-sig
 	_ = child.Process.Kill()
 	_ = child.Wait()
 	os.Exit(0)
 }
 
+func (h cliHarness) waitForInterrupt(record func()) {
+	if h.tryRead()["method"] == "turn/interrupt" {
+		record()
+	}
+}
+
+func (h cliHarness) features() bool {
+	if h.args[0] != "features" {
+		return false
+	}
+	if h.scenario == "features-gated" {
+		h.deadlineGate("features")
+	}
+	fmt.Println("shell_tool stable true")
+	fmt.Println("plugins stable false")
+	return true
+}
+
+func (h cliHarness) codexPaths() (string, string, string) {
+	if h.kind == "traex" {
+		home := os.Getenv("TRAE_HOME")
+		return home, filepath.Join(home, "traecli.toml"), "trae"
+	}
+	home := os.Getenv("CODEX_HOME")
+	return home, filepath.Join(home, "config.toml"), "openai"
+}
+
+func cliThreadReply(request map[string]any, thread, model, provider, permissions string) {
+	cliReply(request, map[string]any{"thread": map[string]any{"id": thread}, "model": model, "modelProvider": provider,
+		"runtimeWorkspaceRoots": []any{}, "activePermissionProfile": map[string]any{"id": permissions}})
+}
+
+type cliTurn struct{ thread, id string }
+
+func (v cliTurn) event(method string, params map[string]any) {
+	params["threadId"], params["turnId"] = v.thread, v.id
+	cliNotify(method, params)
+}
+
+func (v cliTurn) item(kind, answer string) {
+	v.event("item/completed", map[string]any{"item": map[string]any{"type": kind, "phase": "final_answer", "text": answer}})
+}
+
+func (v cliTurn) terminal(status string, failure any) {
+	cliNotify("turn/completed", map[string]any{"threadId": v.thread, "turn": map[string]any{"id": v.id, "status": status, "error": failure}})
+}
+
+func (v cliTurn) remote(retry bool, message string) {
+	v.event("error", map[string]any{"willRetry": retry, "error": streamDisconnected(message)})
+}
+
+func streamDisconnected(message string) map[string]any {
+	return map[string]any{"codexErrorInfo": map[string]any{"responseStreamDisconnected": map[string]any{}}, "message": message}
+}
+
 func (h cliHarness) codex() {
-	if h.args[0] == "features" {
-		if h.scenario == "features-gated" {
-			h.deadlineGate("features")
-		}
-		fmt.Println("shell_tool stable true")
-		fmt.Println("plugins stable false")
+	if h.features() {
 		return
 	}
 	cliRequire(strings.Join(h.args, " ") == "app-server --strict-config --stdio")
-	config := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
-	provider := "openai"
-	if h.kind == "traex" {
-		config = filepath.Join(os.Getenv("TRAE_HOME"), "traecli.toml")
-		provider = "trae"
+	private, path, provider := h.codexPaths()
+	raw, err := os.ReadFile(path)
+	cliRequire(err == nil)
+	cfg := string(raw)
+	if h.log == "" {
+		cliRequire(strings.Contains(cfg, `service_tier = "fast"`) && strings.Contains(cfg, `model_reasoning_effort = "high"`))
 	}
-	raw, err := os.ReadFile(config)
-	cliRequire(err == nil && strings.Contains(string(raw), `service_tier = "fast"`) && strings.Contains(string(raw), `model_reasoning_effort = "high"`))
-	if (h.scenario == "unknown-feature" || h.scenario == "hard-feature-fallback") && strings.Contains(string(raw), "plugins = false") {
+	if (h.scenario == "unknown-feature" || h.scenario == "hard-feature-fallback") && strings.Contains(cfg, "plugins = false") {
 		if h.scenario == "hard-feature-fallback" {
 			h.deadlineGate("first-spawn")
 		}
 		fmt.Fprintln(os.Stderr, `unknown field "features.plugins"`)
 		os.Exit(2)
 	}
-	init := h.read()
-	cliRequire(init["method"] == "initialize")
-	if h.scenario == "hard-feature-fallback" {
+	init := h.expect("method", "initialize")
+	h.record(poolHelperEvent{Event: "initialize", Workspace: filepath.Dir(private)})
+	switch {
+	case h.scenario == "hard-feature-fallback":
 		h.deadlineGate("second-spawn")
+	case h.scenario == "hard-stale-recovery" && !pathGone(h.ready+".stale"):
+		h.deadlineGate("fresh-init")
 	}
 	cliReply(init, map[string]any{})
-	cliRequire(h.read()["method"] == "initialized")
-	thread := h.read()
-	cliRequire(thread["method"] == "thread/start")
-	cliReply(thread, map[string]any{"thread": map[string]any{"id": "thread"}, "model": "model-1", "modelProvider": provider,
-		"runtimeWorkspaceRoots": []any{}, "activePermissionProfile": map[string]any{"id": "test_profile"}})
-	request := h.read()
-	cliRequire(request["method"] == "turn/start")
+	h.expect("method", "initialized")
+	h.record(poolHelperEvent{Event: "initialized"})
+	model, permissions := "model-1", "test_profile"
+	if h.log != "" {
+		model, permissions = cliConfigValue(cfg, "model"), cliConfigValue(cfg, "default_permissions")
+	}
+	for i := 1; ; i++ {
+		threadReq := h.tryRead()
+		if threadReq == nil {
+			return
+		}
+		cliRequire(threadReq["method"] == "thread/start")
+		turn := cliTurn{"thread", "turn"}
+		params := object(threadReq["params"])
+		if h.log != "" {
+			if i == 2 && (h.scenario == "die-on-second-thread-start" || h.scenario == "hard-stale-recovery") {
+				if h.scenario == "hard-stale-recovery" {
+					h.deadlineGate("stale")
+				}
+				h.record(poolHelperEvent{Event: "die_before_turn"})
+				return
+			}
+			turn = cliTurn{fmt.Sprintf("thread-%d-%d", os.Getpid(), i), fmt.Sprintf("turn-%d-%d", os.Getpid(), i)}
+			h.record(poolHelperEvent{Event: "thread/start", Ephemeral: params["ephemeral"] == true})
+			cliNotify("thread/started", map[string]any{"thread": map[string]any{"id": turn.thread}})
+		}
+		cliThreadReply(threadReq, turn.thread, model, provider, permissions)
+		request := h.expect("method", "turn/start")
+		if h.log == "" {
+			h.protocolTurn(turn, request)
+			return
+		}
+		h.record(poolHelperEvent{Event: "turn/start"})
+		turn.reply(request)
+		turn.announce()
+		h.poolTurn(turn, i, params, object(request["params"]))
+	}
+}
+
+func cliConfigValue(config, key string) string {
+	for _, line := range strings.Split(config, "\n") {
+		if value, ok := strings.CutPrefix(line, key+" = "); ok {
+			var decoded string
+			if json.Unmarshal([]byte(value), &decoded) == nil {
+				return decoded
+			}
+		}
+	}
+	return ""
+}
+
+func (h cliHarness) expect(field, value string) map[string]any {
+	row := h.read()
+	cliRequire(row[field] == value)
+	return row
+}
+
+func (v cliTurn) reply(request map[string]any) {
+	cliReply(request, map[string]any{"turn": map[string]any{"id": v.id}})
+}
+
+func (v cliTurn) announce() {
+	cliNotify("turn/started", map[string]any{"threadId": v.thread, "turn": map[string]any{"id": v.id}})
+}
+
+func (h cliHarness) protocolTurn(turn cliTurn, request map[string]any) {
 	params := object(request["params"])
-	reply := func() { cliReply(request, map[string]any{"turn": map[string]any{"id": "turn"}}) }
-	announce := func() {
-		cliNotify("turn/started", map[string]any{"threadId": "thread", "turn": map[string]any{"id": "turn"}})
-	}
-	item := func(kind, output string) {
-		cliNotify("item/completed", map[string]any{"threadId": "thread", "turnId": "turn", "item": map[string]any{"type": kind, "phase": "final_answer", "text": output}})
-	}
-	turnError := func(id string, retry bool) {
-		cliNotify("error", map[string]any{"threadId": "thread", "turnId": id, "willRetry": retry,
-			"error": map[string]any{"codexErrorInfo": map[string]any{"responseStreamDisconnected": map[string]any{}}, "message": "Bearer raw-provider-secret"}})
-	}
+	turnError := func(id string, retry bool) { (cliTurn{turn.thread, id}).remote(retry, "Bearer raw-provider-secret") }
 	if h.scenario == "nonretry-before-start" {
 		turnError("turn", false)
 		return
 	}
 	before := h.scenario == "retry-before-reply"
 	if !before {
-		reply()
+		turn.reply(request)
 	}
-	announce()
-	terminal := func(status string, failure any) {
-		cliNotify("turn/completed", map[string]any{"threadId": "thread", "turn": map[string]any{"id": "turn", "status": status, "error": failure}})
-	}
+	turn.announce()
 	if strings.HasPrefix(h.scenario, "compaction") {
-		thread, turn := "thread", "turn"
+		thread, turnID := "thread", "turn"
 		if h.scenario == "compaction-wrong-turn" {
-			turn = "other"
+			turnID = "other"
 		}
 		if h.scenario == "compaction-wrong-thread" {
 			thread = "other"
 		}
-		cliNotify("item/started", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{"id": "compact", "type": "contextCompaction"}})
+		cliNotify("item/started", map[string]any{"threadId": thread, "turnId": turnID, "item": map[string]any{"id": "compact", "type": "contextCompaction"}})
 		switch h.scenario {
 		case "compaction-wrong-turn", "compaction-wrong-thread":
 			return
 		case "compaction-failed":
-			terminal("failed", map[string]any{"codexErrorInfo": map[string]any{"responseStreamDisconnected": map[string]any{}}, "message": "Bearer raw-provider-secret"})
+			turn.terminal("failed", streamDisconnected("Bearer raw-provider-secret"))
 			return
 		case "compaction-interrupted":
-			terminal("interrupted", nil)
+			turn.terminal("interrupted", nil)
 			return
 		case "compaction-timeout":
-			cliRequire(h.read()["method"] == "turn/interrupt")
+			h.expect("method", "turn/interrupt")
 			return
 		}
 		cliNotify("thread/compacted", map[string]any{"threadId": "thread", "turnId": "turn"})
@@ -482,14 +588,14 @@ func (h cliHarness) codex() {
 				case "ignored-chatter":
 					cliNotify("thread/status/changed", map[string]any{"threadId": "thread", "status": "active"})
 				case "duplicate-chatter":
-					announce()
+					turn.announce()
 				case "foreign-telemetry":
 					cliNotify("thread/tokenUsage/updated", map[string]any{"threadId": "other", "turnId": "other"})
 				}
 			}
 			cliNotify("thread/tokenUsage/updated", map[string]any{"threadId": "thread", "turnId": "turn"})
 		}
-		cliRequire(h.read()["method"] == "turn/interrupt")
+		h.expect("method", "turn/interrupt")
 		return
 	case "fragmented-frame":
 		frame := encodeJSON(map[string]any{"method": "item/completed", "params": map[string]any{
@@ -500,15 +606,15 @@ func (h cliHarness) codex() {
 			cliRequire(err == nil)
 		}
 		fmt.Fprintln(os.Stdout)
-		terminal("completed", nil)
+		turn.terminal("completed", nil)
 		return
 	case "cancel":
-		h.spawnGrandchild()
+		h.withGrandchild(nil)
 	case "tool":
-		item("commandExecution", "Bearer raw-provider-secret")
+		turn.item("commandExecution", "Bearer raw-provider-secret")
 		return
 	case "unrecognized-item":
-		item("privateProtocolMarker", "Bearer raw-provider-secret")
+		turn.item("privateProtocolMarker", "Bearer raw-provider-secret")
 		return
 	case "unrecognized-notification":
 		cliNotify("item/reasoning/privateProtocolMarker", map[string]any{"threadId": "thread", "turnId": "turn"})
@@ -517,26 +623,26 @@ func (h cliHarness) codex() {
 		cliEmit(map[string]any{"id": 99, "method": "item/tool/call", "params": map[string]any{"threadId": "thread", "turnId": "turn", "arguments": "Bearer raw-provider-secret"}})
 		return
 	case "compaction-invalid-answer":
-		item("agentMessage", `{"ok":"wrong"}`)
-		terminal("completed", nil)
+		turn.item("agentMessage", `{"ok":"wrong"}`)
+		turn.terminal("completed", nil)
 		return
 	case "retry-before-reply", "retry-after-reply", "wrong-turn", "nonretry", "retry-silence":
-		item("agentMessage", `{"text":"partial"}`)
+		turn.item("agentMessage", `{"text":"partial"}`)
 		id := "turn"
 		if h.scenario == "wrong-turn" {
 			id = "other"
 		}
 		turnError(id, h.scenario != "nonretry")
 		if h.scenario == "retry-silence" {
-			cliRequire(h.read()["method"] == "turn/interrupt")
+			h.expect("method", "turn/interrupt")
 			return
 		}
 	}
 	if before {
-		reply()
+		turn.reply(request)
 	}
-	item("agentMessage", encodeJSON(outputValue(params["outputSchema"])))
-	terminal("completed", nil)
+	turn.item("agentMessage", encodeJSON(outputValue(params["outputSchema"])))
+	turn.terminal("completed", nil)
 }
 
 var extensionValue = regexp.MustCompile(`(?m)^const (digest|prefix) = "([^"]+)";$`)
@@ -551,8 +657,7 @@ func (h cliHarness) pi() {
 	}
 	cliRequire(exports["prefix"] == "test_schema" && exports["digest"] != "")
 	step := func(command string, data map[string]any) {
-		row := h.read()
-		cliRequire(row["type"] == command)
+		row := h.expect("type", command)
 		if command != "get_state" {
 			cliRequire(row["enabled"] == false)
 		}
@@ -571,8 +676,7 @@ func (h cliHarness) pi() {
 	if h.scenario == "compaction-still-enabled" {
 		return
 	}
-	prompt := h.read()
-	cliRequire(prompt["type"] == "prompt")
+	prompt := h.expect("type", "prompt")
 	cliEmit(map[string]any{"type": "response", "command": "prompt", "id": prompt["id"], "success": true})
 	switch h.scenario {
 	case "hard-progress":
@@ -580,7 +684,7 @@ func (h cliHarness) pi() {
 		cliEmit(map[string]any{"type": "message_update"})
 		h.deadlineGate("end")
 	case "cancel":
-		h.spawnGrandchild()
+		h.withGrandchild(nil)
 	case "tool":
 		cliEmit(map[string]any{"type": "tool_execution_start"})
 		return
@@ -612,76 +716,69 @@ func (h cliHarness) agy() {
 	cwd, err := os.Getwd()
 	cliRequire(err == nil)
 	init := map[string]any{"tools": []any{}, "model": "model-1", "agent": h.hasArg("--agent"), "cwd": cwd, "json_schema": schema}
-	switch h.scenario {
-	case "tools-init":
-		init["tools"] = []string{"shell"}
-	case "model-init":
-		init["model"] = "wrong"
-	case "schema-init":
-		init["json_schema"] = map[string]any{}
-	case "auth", "location":
-		reason := "authentication failed: Bearer secret"
-		if h.scenario == "location" {
-			reason = "not currently available in your location: Bearer secret"
-		}
-		cliEmit(map[string]any{"event": "result", "result": map[string]any{"status": "ERROR", "error": reason}})
+	if reason := map[string]string{"auth": "authentication failed", "location": "not currently available in your location"}[h.scenario]; reason != "" {
+		cliEmit(map[string]any{"event": "result", "result": map[string]any{"status": "ERROR", "error": reason + ": Bearer secret"}})
 		return
+	}
+	if bad, exists := map[string]struct {
+		field string
+		value any
+	}{
+		"tools-init": {"tools", []string{"shell"}}, "model-init": {"model", "wrong"}, "schema-init": {"json_schema", map[string]any{}},
+	}[h.scenario]; exists {
+		init[bad.field] = bad.value
 	}
 	cliEmit(map[string]any{"event": "init", "conversation_id": "conversation", "init": init})
 	if strings.HasSuffix(h.scenario, "-init") {
 		return
 	}
-	cliRequire(h.read()["event"] == "user")
+	h.expect("event", "user")
+	emit := func(kind string, fields map[string]any) {
+		if fields["conversation_id"] == nil {
+			fields["conversation_id"] = "conversation"
+		}
+		cliEmit(map[string]any{"event": kind, kind: fields})
+	}
+	if fields := map[string]map[string]any{
+		"tool":                        {"step_type": "SUBAGENT"},
+		"tool-step-metadata":          {"tool_info": map[string]any{"private": "Bearer raw-provider-secret"}},
+		"progress-wrong-conversation": {"conversation_id": "other"},
+	}[h.scenario]; fields != nil {
+		emit("step_update", fields)
+		return
+	}
 	switch h.scenario {
 	case "hard-progress":
 		h.deadlineGate("progress")
-		cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "conversation"}})
+		emit("step_update", map[string]any{})
 		h.deadlineGate("end")
 	case "remote-interrupted":
-		cliEmit(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "conversation", "status": "INTERRUPTED"}})
+		emit("result", map[string]any{"status": "INTERRUPTED"})
 		return
 	case "cancel":
-		h.spawnGrandchild()
-	case "tool":
-		cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "conversation", "step_type": "SUBAGENT"}})
-		return
-	case "tool-step-metadata":
-		cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "conversation", "tool_info": map[string]any{"private": "Bearer raw-provider-secret"}}})
-		return
-	case "progress-wrong-conversation":
-		cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "other"}})
-		return
+		h.withGrandchild(nil)
 	case "unrecognized-event":
 		cliEmit(map[string]any{"event": "privateProtocolMarker"})
 		return
 	}
-	cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "conversation"}})
-	cliEmit(map[string]any{"event": "result", "result": map[string]any{"status": "SUCCESS", "conversation_id": "conversation", "structured_output": outputValue(schema)}})
+	emit("step_update", map[string]any{})
+	emit("result", map[string]any{"status": "SUCCESS", "structured_output": outputValue(schema)})
 }
 
 func TestStrictifyAndValidate(t *testing.T) {
-	schema := map[string]any{
-		"type": "object", "required": []string{"choice"}, "properties": map[string]any{
-			"z": map[string]any{"type": "string", "default": "x"},
-			"choice": map[string]any{
-				"discriminator": map[string]any{"propertyName": "tag"},
-				"oneOf":         []any{map[string]any{"$ref": "#/$defs/positive"}, map[string]any{"const": "other"}},
-			},
-			"a": map[string]any{"type": "array", "prefixItems": []any{map[string]any{"const": "first"}},
-				"items": map[string]any{"type": "integer"}, "minItems": int64(2), "maxItems": int64(3)},
+	var schema map[string]any
+	must(t, decode([]byte(`{
+		"type":"object", "required":["choice"],
+		"properties": {
+			"z":{"type":"string","default":"x"},
+			"choice":{"discriminator":{"propertyName":"tag"},"oneOf":[{"$ref":"#/$defs/positive"},{"const":"other"}]},
+			"a":{"type":"array","prefixItems":[{"const":"first"}],"items":{"type":"integer"},"minItems":2,"maxItems":3}
 		},
-		"$defs": map[string]any{"positive": map[string]any{"allOf": []any{map[string]any{"type": "integer", "minimum": 1},
-			map[string]any{"exclusiveMaximum": 5}, "notSchemaPlaceholder"}}},
-	}
-	def := object(object(schema["$defs"])["positive"])
-	def["allOf"].([]any)[2] = map[string]any{"not": map[string]any{"enum": []int{3, 4}}}
+		"$defs":{"positive":{"allOf":[{"type":"integer","minimum":1},{"exclusiveMaximum":5},{"not":{"enum":[3,4]}}]}}
+	}`), &schema))
 	strict, err := StrictifySchema(schema)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strict["additionalProperties"] != false || encodeJSON(strict["required"]) != `["choice","a","z"]` {
-		t.Fatalf("%+v", strict)
-	}
+	must(t, err)
+	check(t, !(strict["additionalProperties"] != false || encodeJSON(strict["required"]) != `["choice","a","z"]`), "%+v", strict)
 	properties := object(strict["properties"])
 	if object(properties["z"])["default"] != nil || object(properties["choice"])["oneOf"] != nil ||
 		object(object(schema["properties"])["z"])["default"] != "x" {
@@ -712,37 +809,27 @@ func TestStrictifyAndValidate(t *testing.T) {
 			t.Errorf("accepted invalid schema: %v", bad)
 		}
 	}
-	if err := ValidateJSON(map[string]any{"type": "string", "minLength": 2, "maxLength": 2, "pattern": "^é"}, "éx"); err != nil {
-		t.Fatal(err)
-	}
+	must(t, ValidateJSON(map[string]any{"type": "string", "minLength": 2, "maxLength": 2, "pattern": "^é"}, "éx"))
 }
 
 func TestRequestSamplingAndText(t *testing.T) {
 	raw := `{"model":"m","messages":[{"role":"system","content":"system"},{"role":"developer","content":"dev"},{"role":"user","content":[{"type":"text","text":"content"}]},{"role":"assistant","content":"reply"}]`
 	for _, suffix := range []string{`}`, `,"temperature":0,"top_p":0,"max_output_tokens":0}`} {
 		req, err := ParseChatRequest([]byte(raw+suffix), "m", 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		must(t, err)
 		if req.System != "system\n\ndev" || req.Prompt != `[{"role":"user","content":"content"},{"role":"assistant","content":"reply"}]` {
 			t.Fatalf("%+v", req)
 		}
 		sample := req.Sampling
 		if suffix == "}" {
-			if sample.Temperature != nil || sample.TopP != nil || sample.MaxOutputTokens != nil {
-				t.Fatal("sampling supplied by default")
-			}
+			check(t, !(sample.Temperature != nil || sample.TopP != nil || sample.MaxOutputTokens != nil), "sampling supplied by default")
 		} else {
-			if sample.Temperature == nil || sample.TopP == nil || sample.MaxOutputTokens == nil || *sample.Temperature != 0 || *sample.TopP != 0 || *sample.MaxOutputTokens != 0 {
-				t.Fatalf("explicit zero omitted: %+v", sample)
-			}
+			check(t, !(sample.Temperature == nil || sample.TopP == nil || sample.MaxOutputTokens == nil || *sample.Temperature != 0 || *sample.TopP != 0 || *sample.MaxOutputTokens != 0), "explicit zero omitted: %+v", sample)
 			_, err := Execute(context.Background(), ExecOptions{BridgeKind: "codex"}, req)
 			requireBridgeError(t, err, "bridge_sampling_unsupported")
 		}
 		out, err := ValidateOutput(`{"text":"hi"}`, req.OriginalSchema, req.TransportSchema, 0)
-		if err != nil || out != "hi" {
-			t.Fatalf("%q %v", out, err)
-		}
+		check(t, !(err != nil || out != "hi"), "%q %v", out, err)
 	}
 	for _, suffix := range []string{`,"stream":true}`, `,"tools":[{}]}`, `,"functions":[{}]}`, `,"max_tokens":3,"max_output_tokens":0}`} {
 		if _, err := ParseChatRequest([]byte(raw+suffix), "m", 0); err == nil {
@@ -750,9 +837,7 @@ func TestRequestSamplingAndText(t *testing.T) {
 		}
 	}
 	var exact any
-	if err := decode([]byte("9007199254740993"), &exact); err != nil {
-		t.Fatal(err)
-	}
+	must(t, decode([]byte("9007199254740993"), &exact))
 	if ValidateJSON(map[string]any{"enum": []any{json.Number("9007199254740992")}}, exact) == nil {
 		t.Fatal("lost numeric precision")
 	}
@@ -770,24 +855,14 @@ func TestActivityAcrossStdoutAndStderr(t *testing.T) {
  /bin/sleep 3`)
 	start := time.Now()
 	process, err := StartIsolatedProcess(ctx, cmd, clock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := process.Reap(ctx, time.Second, time.Second); err != nil {
-			t.Error(err)
-		}
-	}()
+	must(t, err)
+	defer reapTestProcess(t, process)
 	line, err := ReadLineWithIdle(ctx, process.Stdout, clock, 64)
-	if err != nil || string(line) != "partxxx\n" || time.Since(start) < 300*time.Millisecond {
-		t.Fatalf("line: %q %v", line, err)
-	}
+	check(t, !(err != nil || string(line) != "partxxx\n" || time.Since(start) < 300*time.Millisecond), "line: %q %v", line, err)
 	if _, err = ReadLineWithIdle(ctx, process.Stdout, clock, 64); !errors.Is(err, ErrIdleTimeout) {
 		t.Fatalf("silence returned %v", err)
 	}
-	if !clock.Expired() {
-		t.Fatal("deadline not expired")
-	}
+	check(t, clock.Expired(), "deadline not expired")
 	if scrubbed := ScrubSecrets(`Authorization: Bearer hidden, "api_key": "sk-mytoken", plain Bearer pretend`); strings.Contains(scrubbed, "hidden") || strings.Contains(scrubbed, "mytoken") || strings.Contains(scrubbed, "pretend") {
 		t.Fatal(scrubbed)
 	}
@@ -799,60 +874,36 @@ func TestChildPathPreservesSymlinkLauncherDirAndShebangInterpreter(t *testing.T)
 	pkgBin := filepath.Join(root, "nvm", "lib", "node_modules", "pkg", "bin")
 	authHome := filepath.Join(root, "codex-home")
 	for _, dir := range []string{nvmBin, pkgBin, authHome} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		must(t, os.MkdirAll(dir, 0o700))
 	}
-	if err := os.WriteFile(filepath.Join(authHome, "auth.json"), []byte(`{"tokens":{}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.WriteFile(filepath.Join(authHome, "auth.json"), []byte(`{"tokens":{}}`), 0o600))
 	fakeNode := filepath.Join(nvmBin, "fake_node_interp")
-	if err := os.WriteFile(fakeNode, []byte("#!/bin/sh\necho fake-node-ok\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.WriteFile(fakeNode, []byte("#!/bin/sh\necho fake-node-ok\n"), 0o700))
 	scriptTarget := filepath.Join(pkgBin, "cli.js")
-	if err := os.WriteFile(scriptTarget, []byte("#!/usr/bin/env fake_node_interp\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.WriteFile(scriptTarget, []byte("#!/usr/bin/env fake_node_interp\n"), 0o700))
 	symlinkLauncher := filepath.Join(nvmBin, "codex")
-	if err := os.Symlink(filepath.Join("..", "lib", "node_modules", "pkg", "bin", "cli.js"), symlinkLauncher); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.Symlink(filepath.Join("..", "lib", "node_modules", "pkg", "bin", "cli.js"), symlinkLauncher))
 
 	rt, err := agents.CheckBridgeRuntime(agents.HostCodex, symlinkLauncher, authHome, agents.ModelDefaultsOptions{})
-	if err != nil {
-		t.Fatalf("CheckBridgeRuntime: %v", err)
-	}
+	check(t, err == nil, "CheckBridgeRuntime: %v", err)
 	resolvedNvmBin, _ := filepath.EvalSymlinks(nvmBin)
-	if rt.LauncherDir != resolvedNvmBin {
-		t.Fatalf("LauncherDir = %q, want %q", rt.LauncherDir, resolvedNvmBin)
-	}
+	check(t, rt.LauncherDir == resolvedNvmBin, "LauncherDir = %q, want %q", rt.LauncherDir, resolvedNvmBin)
 	childPath := buildChildPath(ExecOptions{Executable: rt.Executable, LauncherDir: rt.LauncherDir})
-	if !strings.Contains(childPath, resolvedNvmBin) {
-		t.Fatalf("buildChildPath %q missing symlink launcher dir %q", childPath, resolvedNvmBin)
-	}
+	check(t, strings.Contains(childPath, resolvedNvmBin), "buildChildPath %q missing symlink launcher dir %q", childPath, resolvedNvmBin)
 	cmd := exec.Command(rt.Executable)
 	cmd.Env = []string{"PATH=" + childPath}
 	out, err := cmd.CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "fake-node-ok" {
-		t.Fatalf("executing symlinked env-shebang CLI failed: out=%q err=%v", out, err)
-	}
+	check(t, !(err != nil || strings.TrimSpace(string(out)) != "fake-node-ok"), "executing symlinked env-shebang CLI failed: out=%q err=%v", out, err)
 
 	// Case 2: interpreter sits in a separate directory (e.g. Homebrew bin) discovered strictly from host PATH.
 	brewBin := filepath.Join(root, "brew", "bin")
 	unrelatedBin := filepath.Join(root, "unrelated", "bin")
 	for _, dir := range []string{brewBin, unrelatedBin} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		must(t, os.MkdirAll(dir, 0o700))
 	}
-	if err := os.WriteFile(filepath.Join(brewBin, "custom_env_interp"), []byte("#!/bin/sh\necho brew-ok\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.WriteFile(filepath.Join(brewBin, "custom_env_interp"), []byte("#!/bin/sh\necho brew-ok\n"), 0o700))
 	standaloneScript := filepath.Join(pkgBin, "standalone.js")
-	if err := os.WriteFile(standaloneScript, []byte("#!/usr/bin/env custom_env_interp\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.WriteFile(standaloneScript, []byte("#!/usr/bin/env custom_env_interp\n"), 0o700))
 	resolvedBrewBin, _ := filepath.EvalSymlinks(brewBin)
 	resolvedUnrelated, _ := filepath.EvalSymlinks(unrelatedBin)
 	pathWithFallback := buildChildPath(ExecOptions{
@@ -864,10 +915,6 @@ func TestChildPathPreservesSymlinkLauncherDirAndShebangInterpreter(t *testing.T)
 			return ""
 		},
 	})
-	if !strings.Contains(pathWithFallback, resolvedBrewBin) {
-		t.Fatalf("buildChildPath %q missing shebang interpreter dir %q", pathWithFallback, resolvedBrewBin)
-	}
-	if strings.Contains(pathWithFallback, resolvedUnrelated) {
-		t.Fatalf("buildChildPath %q leaked unrelated host PATH dir %q", pathWithFallback, resolvedUnrelated)
-	}
+	check(t, strings.Contains(pathWithFallback, resolvedBrewBin), "buildChildPath %q missing shebang interpreter dir %q", pathWithFallback, resolvedBrewBin)
+	check(t, !(strings.Contains(pathWithFallback, resolvedUnrelated)), "buildChildPath %q leaked unrelated host PATH dir %q", pathWithFallback, resolvedUnrelated)
 }

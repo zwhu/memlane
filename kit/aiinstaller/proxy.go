@@ -37,9 +37,10 @@ func ParseScutilProxy(output string) SystemProxyConfig {
 			continue
 		}
 		value = strings.TrimSpace(value)
-		if !inExceptions {
+		switch {
+		case !inExceptions:
 			kv[strings.TrimSpace(key)] = value
-		} else if value != "" {
+		case value != "":
 			exceptions = append(exceptions, value)
 		}
 	}
@@ -91,10 +92,7 @@ func (c SystemProxyConfig) MatchException(host string) bool {
 }
 
 func (c SystemProxyConfig) ProxyURLFor(req *http.Request) (*url.URL, error) {
-	if req == nil || req.URL == nil {
-		return nil, nil
-	}
-	if c.MatchException(req.URL.Hostname()) {
+	if req == nil || req.URL == nil || c.MatchException(req.URL.Hostname()) {
 		return nil, nil
 	}
 	raw := c.SOCKSProxy

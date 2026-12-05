@@ -127,12 +127,11 @@ func (e *Envelope) SetOperation(id string) {
 
 // AddAction records an allowed follow-up action once.
 func (e *Envelope) AddAction(requires string, args ...string) {
-	for _, action := range e.NextActions {
-		if action.Requires == requires && slices.Equal(action.Args, args) {
-			return
-		}
+	if !slices.ContainsFunc(e.NextActions, func(action NextAction) bool {
+		return action.Requires == requires && slices.Equal(action.Args, args)
+	}) {
+		e.NextActions = append(e.NextActions, NextAction{Args: slices.Clone(args), Requires: requires})
 	}
-	e.NextActions = append(e.NextActions, NextAction{Args: slices.Clone(args), Requires: requires})
 }
 
 // Finalize derives the wire status and success flag from the exit code.

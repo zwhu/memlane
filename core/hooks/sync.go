@@ -35,8 +35,8 @@ func SyncManagedIntegrations(storeRoot, gatewayURL, binary string, discovery age
 	if errors.Is(err, ErrHookBindingMissing) {
 		err = nil
 	}
-	_, boundRoot := CanonicalHookProfileKey(file.StoreRoot)
-	_, store := CanonicalHookProfileKey(storeRoot)
+	boundRoot := canonicalProfile(file.StoreRoot)
+	store := canonicalProfile(storeRoot)
 	connected := false
 	if err == nil && boundRoot != "" && boundRoot == store {
 		stable, _, _ := ResolveStableHookBinary(binary, home, env)
@@ -66,13 +66,11 @@ func SyncManagedIntegrations(storeRoot, gatewayURL, binary string, discovery age
 			}
 		}
 	}
-	profiles := map[string]bool{}
-	_, defaultPi := CanonicalHookProfileKey(agents.DefaultProfileDir(agents.HostPi, discovery))
-	profiles[defaultPi] = true
+	defaultPi := canonicalProfile(agents.DefaultProfileDir(agents.HostPi, discovery))
+	profiles := map[string]bool{defaultPi: true}
 	for _, a := range registered {
 		if a.Kind == HostPi && !a.Inactive {
-			_, profile := CanonicalHookProfileKey(a.ProfileDir)
-			profiles[profile] = true
+			profiles[canonicalProfile(a.ProfileDir)] = true
 		}
 	}
 	delete(profiles, "")
@@ -100,13 +98,13 @@ func SyncManagedIntegrations(storeRoot, gatewayURL, binary string, discovery age
 }
 
 func retiredBinding(registered []BoundAgent, host, profile string, entry HookHostBinding) bool {
-	_, profile = CanonicalHookProfileKey(profile)
+	profile = canonicalProfile(profile)
 	retired := false
 	for _, a := range registered {
 		if CanonicalHost(a.Kind) != host {
 			continue
 		}
-		_, agentProfile := CanonicalHookProfileKey(a.ProfileDir)
+		agentProfile := canonicalProfile(a.ProfileDir)
 		if agentProfile != "" && agentProfile == profile || entry.AgentID != "" && entry.AgentID == a.ID ||
 			entry.KeyFile != "" && agents.SameHookKeyFile(entry.KeyFile, a.KeyFile) {
 			if !a.Inactive {
@@ -128,8 +126,8 @@ func syncBoundHost(bindingPath, storeRoot, gatewayURL string, entry HookHostBind
 	if err != nil {
 		return err
 	}
-	_, store := CanonicalHookProfileKey(storeRoot)
-	_, boundRoot := CanonicalHookProfileKey(plan.Baseline.StoreRoot)
+	store := canonicalProfile(storeRoot)
+	boundRoot := canonicalProfile(plan.Baseline.StoreRoot)
 	if boundRoot == "" || boundRoot != store || plan.Baseline.Hosts[opts.Host][opts.ProfileDir] != entry {
 		return ErrHookBindingChanged
 	}

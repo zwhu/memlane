@@ -181,15 +181,14 @@ func StartManagedProcess(spec ServiceSpec, onUnexpectedExit func(ServiceStatus))
 	cmd := exec.Command(spec.Command, spec.Args...)
 	cmd.Dir, cmd.Env = spec.Dir, slices.Clone(spec.Env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
+	cmd.Stdout, cmd.Stderr = logFile, logFile
 
 	startedAt := time.Now().UTC()
-	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
+	err = cmd.Start()
+	_ = logFile.Close()
+	if err != nil {
 		return nil, err
 	}
-	_ = logFile.Close()
 
 	specCopy := spec
 	specCopy.Args = slices.Clone(spec.Args)
@@ -217,8 +216,7 @@ func StartManagedProcess(spec ServiceSpec, onUnexpectedExit func(ServiceStatus))
 		var exitCodePtr *int
 		var signalName string
 		if ps := cmd.ProcessState; ps != nil {
-			code := ps.ExitCode()
-			exitCodePtr = &code
+			exitCodePtr = new(ps.ExitCode())
 			if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 				signalName = ws.Signal().String()
 			}
@@ -229,21 +227,16 @@ func StartManagedProcess(spec ServiceSpec, onUnexpectedExit func(ServiceStatus))
 		stoppedByUs := proc.stopping
 		cleanAllowed := proc.spec.AllowCleanExit && exitCodePtr != nil && *exitCodePtr == 0 && signalName == ""
 		proc.exited = true
-		if stoppedByUs || cleanAllowed {
-			proc.status.State = StateStopped
-		} else {
+		proc.status.State = StateStopped
+		if !stoppedByUs && !cleanAllowed {
 			proc.status.State = StateExited
 			if waitErr != nil {
 				proc.status.LastError = waitErr.Error()
 			}
 		}
-		proc.status.ExitedAt = &exitedAt
-		proc.status.ExitCode = exitCodePtr
-		proc.status.Signal = signalName
-		proc.status.TailLines = tail
-		if !ProcessGroupExists(proc.pid) {
-			proc.groupCleared = true
-		}
+		proc.status.ExitedAt, proc.status.ExitCode = &exitedAt, exitCodePtr
+		proc.status.Signal, proc.status.TailLines = signalName, tail
+		proc.groupCleared = proc.groupCleared || !ProcessGroupExists(proc.pid)
 		snapshot := cloneServiceStatus(proc.status)
 		proc.mu.Unlock()
 
@@ -261,14 +254,10 @@ func ProcessGroupExists(pid int) bool {
 	if pid <= 1 {
 		return false
 	}
-	err := syscall.Kill(-pid, 0)
-	if err == nil {
+	switch err := syscall.Kill(-pid, 0); {
+	case err == nil:
 		return true
-	}
-	if errors.Is(err, syscall.ESRCH) {
-		return false
-	}
-	if errors.Is(err, syscall.EPERM) {
+	case errors.Is(err, syscall.EPERM):
 		out, psErr := exec.Command("/bin/ps", "-axo", "pgid=").Output()
 		if psErr != nil {
 			return true
@@ -276,6 +265,14 @@ func ProcessGroupExists(pid int) bool {
 		return slices.Contains(strings.Fields(string(out)), strconv.Itoa(pid))
 	}
 	return false
+}
+
+func signalProcess(send func(int, syscall.Signal) error, pid int, sig syscall.Signal) error {
+	err := send(pid, sig)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
 }
 
 func isChannelClosed(ch <-chan struct{}) bool {
@@ -287,15 +284,25 @@ func isChannelClosed(ch <-chan struct{}) bool {
 	}
 }
 
+func backgroundIfNil(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func positiveOr[T ~int | ~int64](value, fallback T) T {
+	if value <= 0 {
+		return fallback
+	}
+	return value
+}
+
 // partitionStopBudget bounds grace + killWait to fit inside ctx's deadline while
 // reserving a slice for SIGKILL escalation so SIGTERM never starves SIGKILL.
 func partitionStopBudget(ctx context.Context, grace, killWait time.Duration) (time.Duration, time.Duration) {
-	if grace <= 0 {
-		grace = 15 * time.Second
-	}
-	if killWait <= 0 {
-		killWait = 5 * time.Second
-	}
+	grace = positiveOr(grace, 15*time.Second)
+	killWait = positiveOr(killWait, 5*time.Second)
 	deadline, hasDeadline := ctx.Deadline()
 	if !hasDeadline {
 		return grace, killWait
@@ -321,48 +328,50 @@ func (p *ManagedProcess) StopGroup(ctx context.Context, grace, killWait time.Dur
 	if p == nil {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = backgroundIfNil(ctx)
 
 	p.mu.Lock()
 	p.stopping = true
 	if p.exited {
 		p.status.State = StateStopped
 	}
-	groupCleared := p.groupCleared
+	cleared := p.groupCleared
 	p.mu.Unlock()
 
-	if isChannelClosed(p.done) && (groupCleared || p.groupGone(ctx)) {
-		p.mu.Lock()
-		p.groupCleared = true
-		p.mu.Unlock()
-		return nil
+	gone := func() bool { return cleared || (isChannelClosed(p.done) && !ProcessGroupExists(p.pid)) }
+	if !cleared && isChannelClosed(p.done) {
+		cleared = p.groupGone(ctx)
 	}
-	gone := func() bool { return groupCleared || (isChannelClosed(p.done) && !ProcessGroupExists(p.pid)) }
-	if err := stopInPhases(ctx, grace, killWait, func(sig syscall.Signal) (bool, error) {
-		if isChannelClosed(p.done) && p.groupGone(ctx) {
-			groupCleared = true
-			return true, nil
+	if !cleared {
+		err := stopInPhases(ctx, grace, killWait, func(sig syscall.Signal) (bool, error) {
+			cleared = isChannelClosed(p.done) && p.groupGone(ctx)
+			if cleared {
+				return true, nil
+			}
+			err := signalProcess(syscall.Kill, -p.pid, sig)
+			if errors.Is(err, syscall.EPERM) && !ProcessGroupExists(p.pid) {
+				err = nil
+			}
+			return false, err
+		}, func() (bool, error) { return gone(), nil })
+		if err != nil {
+			return err
 		}
-		err := syscall.Kill(-p.pid, sig)
-		if errors.Is(err, syscall.ESRCH) || (errors.Is(err, syscall.EPERM) && !ProcessGroupExists(p.pid)) {
-			err = nil
-		}
-		return false, err
-	}, func() (bool, error) { return gone(), nil }); err != nil {
-		return err
 	}
-	if gone() {
-		p.mu.Lock()
-		p.groupCleared = true
-		p.mu.Unlock()
-		return nil
+	if !gone() {
+		return unconfirmedExit(ctx, "process group", p.pid)
 	}
-	if ctx.Err() != nil {
-		return fmt.Errorf("owned process group exit unconfirmed: %d: %w", p.pid, ctx.Err())
+	p.mu.Lock()
+	p.groupCleared = true
+	p.mu.Unlock()
+	return nil
+}
+
+func unconfirmedExit(ctx context.Context, target string, pid int) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("owned %s exit unconfirmed: %d: %w", target, pid, err)
 	}
-	return fmt.Errorf("owned process group exit unconfirmed: %d", p.pid)
+	return fmt.Errorf("owned %s exit unconfirmed: %d", target, pid)
 }
 
 func (p *ManagedProcess) groupGone(ctx context.Context) bool {
@@ -389,25 +398,32 @@ func tableHasGroup(table map[int]ProcessInfo, pid int) bool {
 	return false
 }
 
+func pollUntil(ctx context.Context, duration, interval time.Duration, check func() (bool, error)) error {
+	ctx, cancel := context.WithTimeout(ctx, duration)
+	defer cancel()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if done, err := check(); done || err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 // stopInPhases reserves time for SIGKILL and still escalates after cancellation.
 func stopInPhases(ctx context.Context, grace, killWait time.Duration,
 	signal func(syscall.Signal) (bool, error), gone func() (bool, error),
 ) error {
-	wait := func(waitCtx context.Context, duration time.Duration) bool {
-		waitCtx, cancel := context.WithTimeout(waitCtx, duration)
-		defer cancel()
-		ticker := time.NewTicker(25 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if done, err := gone(); err == nil && done {
-				return true
-			}
-			select {
-			case <-waitCtx.Done():
-				return false
-			case <-ticker.C:
-			}
-		}
+	wait := func(ctx context.Context, duration time.Duration) bool {
+		return pollUntil(ctx, duration, 25*time.Millisecond, func() (bool, error) {
+			done, err := gone()
+			return done && err == nil, nil
+		}) == nil
 	}
 	grace, killWait = partitionStopBudget(ctx, grace, killWait)
 	if grace > 0 && ctx.Err() == nil {
@@ -438,43 +454,23 @@ func TrackDescendantsFromTable(roots []int, known map[int]string, table map[int]
 			changed = true
 		}
 	}
-	rootSet := make(map[int]struct{}, len(roots))
+	rootsSet := make(map[int]bool, len(roots))
 	for _, pid := range roots {
 		if pid > 1 {
-			rootSet[pid] = struct{}{}
+			rootsSet[pid] = true
 		}
 	}
-	if len(rootSet) == 0 {
-		return changed
-	}
-	tracked := maps.Clone(rootSet)
-	for {
-		added := false
+	seen := maps.Clone(rootsSet)
+	for added := len(seen) > 0; added; {
+		added = false
 		for pid, info := range table {
-			if pid <= 1 {
+			if pid <= 1 || seen[pid] || (!seen[info.PPID] && !rootsSet[info.PGID]) {
 				continue
 			}
-			if _, seen := tracked[pid]; seen {
-				continue
+			seen[pid], added = true, true
+			if info.Started != "" && known[pid] != info.Started {
+				known[pid], changed = info.Started, true
 			}
-			_, isChild := tracked[info.PPID]
-			_, sameGroup := rootSet[info.PGID]
-			if isChild || sameGroup {
-				tracked[pid] = struct{}{}
-				added = true
-			}
-		}
-		if !added {
-			break
-		}
-	}
-	for pid := range tracked {
-		if _, isRoot := rootSet[pid]; isRoot {
-			continue
-		}
-		if started := table[pid].Started; started != "" && known[pid] != started {
-			known[pid] = started
-			changed = true
 		}
 	}
 	return changed
@@ -496,15 +492,9 @@ func StopTrackedDescendantsWith(
 	if len(known) == 0 {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if grace <= 0 {
-		grace = 5 * time.Second
-	}
-	if killWait <= 0 {
-		killWait = 5 * time.Second
-	}
+	ctx = backgroundIfNil(ctx)
+	grace = positiveOr(grace, 5*time.Second)
+	killWait = positiveOr(killWait, 5*time.Second)
 	remaining := maps.Clone(known)
 	maps.DeleteFunc(remaining, func(pid int, started string) bool { return pid <= 1 || started == "" })
 	probe := func() (bool, error) {
@@ -523,7 +513,7 @@ func StopTrackedDescendantsWith(
 			return done, err
 		}
 		for pid := range remaining {
-			if err := signalFn(pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.EPERM) {
+			if err := signalProcess(signalFn, pid, sig); err != nil && !errors.Is(err, syscall.EPERM) {
 				return false, err
 			}
 		}
@@ -536,10 +526,7 @@ func StopTrackedDescendantsWith(
 		return err
 	}
 	for pid := range remaining {
-		if ctx.Err() != nil {
-			return fmt.Errorf("owned descendant process exit unconfirmed: %d: %w", pid, ctx.Err())
-		}
-		return fmt.Errorf("owned descendant process exit unconfirmed: %d", pid)
+		return unconfirmedExit(ctx, "descendant process", pid)
 	}
 	return nil
 }
@@ -587,13 +574,23 @@ func (p *ManagedProcess) Exited() bool {
 func (p *ManagedProcess) SetHealthState(state ServiceState) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !p.exited && !p.stopping {
+		p.status.State = state
+		if state == StateReady {
+			p.status.LastError = ""
+		}
+	}
+}
+
+func (p *ManagedProcess) updateHealth(state ServiceState, diagnostic string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.exited || p.stopping {
-		return
+		return false
 	}
-	p.status.State = state
-	if state == StateReady {
-		p.status.LastError = ""
-	}
+	changed := p.status.State != state
+	p.status.State, p.status.LastError = state, diagnostic
+	return changed
 }
 
 // SetLastError records the most recent diagnostic message if still running.
@@ -615,16 +612,17 @@ func (p *ManagedProcess) Status() ServiceStatus {
 
 func cloneServiceStatus(in ServiceStatus) ServiceStatus {
 	out := in
-	if in.ExitedAt != nil {
-		t := *in.ExitedAt
-		out.ExitedAt = &t
-	}
-	if in.ExitCode != nil {
-		c := *in.ExitCode
-		out.ExitCode = &c
-	}
+	out.ExitedAt = clonePointer(in.ExitedAt)
+	out.ExitCode = clonePointer(in.ExitCode)
 	out.TailLines = slices.Clone(in.TailLines)
 	return out
+}
+
+func clonePointer[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	return new(*p)
 }
 
 var loopbackProbeTransport = func() *http.Transport {
@@ -635,9 +633,7 @@ var loopbackProbeTransport = func() *http.Transport {
 
 // NewLoopbackClient bounds requests, disables proxies and refuses redirects.
 func NewLoopbackClient(timeout time.Duration) *http.Client {
-	if timeout <= 0 {
-		timeout = time.Second
-	}
+	timeout = positiveOr(timeout, time.Second)
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: loopbackProbeTransport,
@@ -688,9 +684,7 @@ func WaitReady(ctx context.Context, proc *ManagedProcess, check func(context.Con
 	if check == nil {
 		return errors.New("readiness check is required")
 	}
-	if pollInterval <= 0 {
-		pollInterval = 50 * time.Millisecond
-	}
+	pollInterval = positiveOr(pollInterval, 50*time.Millisecond)
 	waitCtx := ctx
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -753,9 +747,7 @@ func WaitHTTPReady(ctx context.Context, proc *ManagedProcess, rawURL string, hea
 	if err != nil {
 		return err
 	}
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
+	timeout = positiveOr(timeout, 60*time.Second)
 	client := NewLoopbackClient(time.Second)
 	err = WaitReady(ctx, proc, func(ctx context.Context) (bool, error) {
 		return probeHTTP(ctx, client, targetURL, headers) == nil, nil

@@ -14,13 +14,9 @@ func TestAgyBTWParentFromConversationStore(t *testing.T) {
 	transcript := writeBrainTranscript(t, filepath.Join(root, "brain"), child,
 		`{"step_index":571,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"汇报进度"}`)
 	request := object{"conversationId": child, "transcriptPath": transcript}
-	if err := os.Mkdir(filepath.Join(root, "conversations"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.Mkdir(filepath.Join(root, "conversations"), 0700))
 	db, err := sql.Open("sqlite", filepath.Join(root, "conversations", child+".db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	defer db.Close()
 	if _, err := db.Exec(`CREATE TABLE trajectory_meta(cascade_id TEXT, trajectory_type INTEGER);
 		 CREATE TABLE parent_references(idx INTEGER PRIMARY KEY, data BLOB)`); err != nil {
@@ -36,9 +32,7 @@ func TestAgyBTWParentFromConversationStore(t *testing.T) {
 	check := func(wantID, wantRole string) {
 		t.Helper()
 		id, role, err := resolveAntigravityParent(request)
-		if err != nil || id != wantID || role != wantRole {
-			t.Fatalf("parent=%q role=%q err=%v", id, role, err)
-		}
+		reject(t, err != nil || id != wantID || role != wantRole, "parent=%q role=%q err=%v", id, role, err)
 	}
 	check("antigravity-"+parent, "btw")
 	request["parentConversationId"] = parent

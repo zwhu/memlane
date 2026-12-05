@@ -51,9 +51,7 @@ func TestTraceOutcomeShellEvidence(t *testing.T) {
 			response := object{"exitCode": tc.code}
 			in := object{"tool_name": "Bash", "tool_input": object{"command": tc.command}, "tool_response": response}
 			_, _, content, _ := captureWithOptions(HostCodex, in, PostToolUse, false)
-			if content["status"] != tc.want || !reflect.DeepEqual(content["method_return_value"], response) {
-				t.Fatalf("capture status %v, want %s", content["status"], tc.want)
-			}
+			reject(t, content["status"] != tc.want || !reflect.DeepEqual(content["method_return_value"], response), "capture status %v, want %s", content["status"], tc.want)
 			if _, exists := content["error_message"]; exists {
 				t.Fatal("exit code alone created an error message")
 			}
@@ -67,9 +65,7 @@ func TestTraceOutcomeHostControlAndStdout(t *testing.T) {
 			_, _, content, _ := captureWithOptions(HostCodex, object{
 				"tool_name": "Bash", "tool_input": object{"command": command}, "tool_response": stdout,
 			}, PostToolUse, false)
-			if content["status"] != "unknown" || content["method_return_value"] != stdout || content["error_message"] != nil {
-				t.Fatalf("%s: %+v", command, content)
-			}
+			reject(t, content["status"] != "unknown" || content["method_return_value"] != stdout || content["error_message"] != nil, "%s: %+v", command, content)
 		}
 	}
 	for _, tc := range []struct {
@@ -97,9 +93,7 @@ func TestTraceOutcomeHostControlAndStdout(t *testing.T) {
 			t.Errorf("%s %s %+v: %s, want %s", tc.host, tc.tool, o, got, tc.want)
 		}
 	}
-	if CanonicalHost(" trae-cli ") != HostTraeX {
-		t.Fatal("trae-cli alias lost")
-	}
+	reject(t, CanonicalHost(" trae-cli ") != HostTraeX, "trae-cli alias lost")
 	for _, unsupported := range []string{"Claude", "Cursor", "OpenCode"} {
 		if CanonicalHost(unsupported) != "" {
 			t.Errorf("unexpected managed host %s", unsupported)
@@ -131,16 +125,14 @@ func TestTraceSelfCaptureNamespaces(t *testing.T) {
 	called := false
 	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyToken: "fake", HTTPClient: localHandler(func(http.ResponseWriter, *http.Request) { called = true })}
 	_, err := Handle(context.Background(), "trae-cli", PostToolUse, []byte(`{"tool_name":" MCP__memlane__remember "}`), cfg)
-	if err != nil || called {
-		t.Fatalf("self Capture reached HTTP: called=%t err=%v", called, err)
-	}
+	reject(t, err != nil || called, "self Capture reached HTTP: called=%t err=%v", called, err)
 }
 
 func TestTraceOutcomePreservesEventTimeAndToolSpelling(t *testing.T) {
 	in := object{"tool_name": "  BASH  ", "tool_use_id": "tool-1", "time": "2026-12-01T09:00:00+08:00", "tool_response": strings.Repeat("x", 6000)}
 	_, id, fields, o := captureWithOptions(HostCodex, in, PostToolUse, false)
-	if id != "tool:tool-1" || fields["origin_function"] != in["tool_name"] || fields["time"] != in["time"] ||
-		o.CallID != "tool-1" || o.GeneratedTime || fields["method_return_value"] != in["tool_response"] {
-		t.Fatalf("event projection changed host values: %+v", o)
-	}
+	reject(t,
+		id != "tool:tool-1" || fields["origin_function"] != in["tool_name"] || fields["time"] != in["time"] ||
+			o.CallID != "tool-1" || o.GeneratedTime || fields["method_return_value"] != in["tool_response"],
+		"event projection changed host values: %+v", o)
 }

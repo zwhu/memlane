@@ -95,22 +95,21 @@ func ParseProcArgs2(raw []byte) ([]string, error) {
 	if argc <= 0 || argc > 4096 {
 		return nil, fmt.Errorf("invalid KERN_PROCARGS2 argc %d", argc)
 	}
-	raw = raw[4:]
-	end := bytes.IndexByte(raw, 0)
-	if end <= 0 {
+	executable, raw, ok := bytes.Cut(raw[4:], []byte{0})
+	if !ok || len(executable) == 0 {
 		return nil, errors.New("missing KERN_PROCARGS2 executable path")
 	}
 	// Skip the executable terminator and kernel padding. Subsequent empty
 	// arguments are significant, so only trim before argv[0].
-	raw = bytes.TrimLeft(raw[end+1:], "\x00")
+	raw = bytes.TrimLeft(raw, "\x00")
 	argv := make([]string, 0, argc)
 	for range argc {
-		end = bytes.IndexByte(raw, 0)
-		if end < 0 || !utf8.Valid(raw[:end]) {
+		arg, rest, ok := bytes.Cut(raw, []byte{0})
+		if !ok || !utf8.Valid(arg) {
 			return nil, errors.New("missing or invalid KERN_PROCARGS2 argument")
 		}
-		argv = append(argv, string(raw[:end]))
-		raw = raw[end+1:]
+		argv = append(argv, string(arg))
+		raw = rest
 	}
 	return argv, nil
 }

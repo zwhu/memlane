@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"cmp"
 	"errors"
 	"io"
 	"net/http"
@@ -30,14 +31,28 @@ const (
 	SessionEnd         = "SessionEnd"
 )
 
+var hostLabels = map[string]string{
+	HostTraeIDE:     "TRAE CN",
+	HostTraeX:       "TRAE CLI",
+	HostCodex:       "Codex",
+	HostAntigravity: "Gemini App",
+	HostPi:          "pi",
+}
+
 func CanonicalHost(host string) string {
-	switch host = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(host)), "_", "-"); host {
-	case "trae-cli":
+	host = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(host)), "_", "-")
+	if host == "trae-cli" {
 		return HostTraeX
-	case HostTraeIDE, HostTraeX, HostCodex, HostAntigravity, HostPi:
+	}
+	if hostLabels[host] != "" {
 		return host
 	}
 	return ""
+}
+
+func filterHost(raw string) (string, string) {
+	host := CanonicalHost(raw)
+	return host, cmp.Or(hostLabels[host], "Agent")
 }
 
 type Config struct {
@@ -71,27 +86,46 @@ func ValidateGatewayURL(raw string) error {
 }
 
 func ReadPrivateKey(path string) (string, error) {
-	valid := func(info os.FileInfo) bool {
+	f, _, err := openVerifiedRegular(path, func(info os.FileInfo) bool {
 		return info.Mode() == 0o600 && info.Size() >= 1 && info.Size() <= hookKeyFileLimit
-	}
-	initial, err := os.Lstat(path)
-	if err != nil || !valid(initial) {
-		return "", ErrInvalidKey
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	})
 	if err != nil {
 		return "", ErrInvalidKey
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !valid(info) || !os.SameFile(initial, info) {
-		return "", ErrInvalidKey
-	}
-	data, err := io.ReadAll(io.LimitReader(f, hookKeyFileLimit+1))
-	if err != nil || len(data) > hookKeyFileLimit {
-		return "", ErrInvalidKey
+	data, err := readBounded(f, hookKeyFileLimit, ErrInvalidKey)
+	if err != nil {
+		return "", err
 	}
 	return parsePrivateToken(data)
+}
+
+func readBounded(reader io.Reader, limit int64, failure error) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil || int64(len(raw)) > limit {
+		return nil, failure
+	}
+	return raw, nil
+}
+
+func openVerifiedRegular(path string, valid func(os.FileInfo) bool) (*os.File, os.FileInfo, error) {
+	initial, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !valid(initial) {
+		return nil, nil, ErrInput
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, ErrInput
+	}
+	info, err := f.Stat()
+	if err != nil || !valid(info) || !os.SameFile(initial, info) {
+		f.Close()
+		return nil, nil, ErrInput
+	}
+	return f, info, nil
 }
 
 func ReadPrivateKeyFile(path string) (string, error) {

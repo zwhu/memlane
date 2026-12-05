@@ -12,15 +12,14 @@ import (
 
 func TestQuitKeepAliveAndExplicitOverride(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		keepAlive bool
-		explicit  bool
-		stop      bool
+		name                      string
+		keepAlive, explicit, stop bool
+		wantStops, wantPrevent    int32
 	}{
-		{name: "keep alive", keepAlive: true},
-		{name: "stop on quit", stop: true},
-		{name: "explicit stop", keepAlive: true, explicit: true, stop: true},
-		{name: "explicit keep alive", explicit: true},
+		{"keep alive", true, false, false, 0, 0},
+		{"stop on quit", false, false, true, 1, 1},
+		{"explicit stop", true, true, true, 1, 0},
+		{"explicit keep alive", false, true, false, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stops, prevented atomic.Int32
@@ -49,14 +48,8 @@ func TestQuitKeepAliveAndExplicitOverride(t *testing.T) {
 			if tc.explicit {
 				coordinator.HandleBeforeQuit(prevent)
 			}
-			wantStops, wantPrevent := int32(0), int32(0)
-			if tc.stop {
-				wantStops = 1
-				if !tc.explicit {
-					wantPrevent = 1
-				}
-			}
-			if stops.Load() != wantStops || prevented.Load() != wantPrevent ||
+
+			if stops.Load() != tc.wantStops || prevented.Load() != tc.wantPrevent ||
 				!coordinator.IsQuitting() || coordinator.LastShutdownError() != nil {
 				t.Fatalf("stops=%d prevented=%d quitting=%v error=%v",
 					stops.Load(), prevented.Load(), coordinator.IsQuitting(), coordinator.LastShutdownError())
@@ -113,7 +106,6 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 		return value
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for callback")
-		var zero T
-		return zero
+		return *new(T)
 	}
 }

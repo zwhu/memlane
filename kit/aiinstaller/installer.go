@@ -1,6 +1,7 @@
 package aiinstaller
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -71,19 +72,13 @@ func (i Installer) WithLock(fn func() error) error {
 	if err := PreparePrivateDir(i.Root); err != nil {
 		return err
 	}
-	fd, err := syscall.Open(filepath.Join(i.Root, "installation.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0600)
+	f, _, err := openPrivateFile(filepath.Join(i.Root, "installation.lock"), os.O_CREATE|os.O_RDWR,
+		"installation lock must be a private regular file")
 	if err != nil {
 		return err
 	}
-	f := os.NewFile(uintptr(fd), "installation.lock")
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return errors.New("installation lock must be a private regular file")
-	}
+	fd := int(f.Fd())
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return ErrPreparationBusy
@@ -120,7 +115,7 @@ func PreparePrivateDir(root string) error {
 	if err != nil {
 		return err
 	}
-	if info.Mode().Perm()&0077 != 0 {
+	if !isPrivate(info) {
 		return errors.New("installation state directory must be private")
 	}
 	return nil
@@ -135,11 +130,11 @@ func ClaimComponentRoot(root, marker string, identity []byte) error {
 		return err
 	}
 	if info, err := os.Lstat(root); err == nil {
-		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		if !info.IsDir() || !isPrivate(info) {
 			return errors.New("component destination must be a private directory")
 		}
 		b, err := PrivateRead(filepath.Join(root, marker))
-		if err != nil || string(b) != string(identity) {
+		if err != nil || !bytes.Equal(b, identity) {
 			return errors.New("unowned component destination retained unchanged")
 		}
 		return nil
@@ -153,6 +148,26 @@ func ClaimComponentRoot(root, marker string, identity []byte) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(root, marker), identity, 0600)
+}
+
+func openPrivateFile(path string, flags int, invalid string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && (!info.Mode().IsRegular() || !isPrivate(info)) {
+		err = errors.New(invalid)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func isPrivate(info os.FileInfo) bool {
+	return info.Mode().Perm()&0077 == 0
 }
 
 func checkPathParents(path string, allowMissing bool, symlinkError string) error {

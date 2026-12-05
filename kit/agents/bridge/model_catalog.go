@@ -32,26 +32,21 @@ func ListModelOptions(ctx context.Context, kind, executable, home string) (optio
 	}
 	opts := ExecOptions{BridgeKind: kind, Executable: runtime.Executable, LauncherDir: runtime.LauncherDir, AuthHome: runtime.Home,
 		TempPrefix: "agent-catalog", ProcessingEnvKey: "AGENT_BRIDGE_PROCESSING_SESSION", Environ: os.Getenv, IdleTimeout: 10 * time.Second}
-	w, err := createWorkspace(opts, "agent")
+	w, err := createWorkspace(opts, "agent", "catalog_workspace_unavailable")
 	if err != nil {
-		return nil, fault("catalog_workspace_unavailable", 503)
+		return nil, err
 	}
-	remove := true
-	defer func() {
-		if remove {
-			_ = os.RemoveAll(w.root)
-		}
-	}()
+	defer w.close(&err)
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	var args, env []string
+	var args []string
 	if kind == agents.HostPi {
 		if err = stagePiIdentity(opts, w); err != nil {
 			return nil, err
 		}
-		args, env = piRPCArgs(), piEnvironment(w, opts)
+		args = piRPCArgs()
 	} else {
-		auth, _, e := readCodexAuth(opts)
+		auth, e := agents.SafeReadFile(codexAuthPath(opts), 1<<20)
 		if e != nil {
 			return nil, fault("catalog_auth_unavailable", 409)
 		}
@@ -59,13 +54,11 @@ func ListModelOptions(ctx context.Context, kind, executable, home string) (optio
 			return nil, fault("catalog_auth_unavailable", 409)
 		}
 		args = []string{"app-server", "--stdio"}
-		env = codexEnvironment(w, opts)
 	}
-	t, err := startTransport(ctx, NewActivityClock(opts.IdleTimeout), true, opts, w, kind, args, env, 8<<20, 32<<20)
+	t, err := w.start(ctx, NewActivityClock(opts.IdleTimeout), true, opts, kind, args, 8<<20, 32<<20)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { remove = t.cleanup(&err) }()
 	if kind == agents.HostPi {
 		return listPiModels(ctx, &piRPC{transport: t})
 	}
@@ -81,10 +74,7 @@ func catalogText(v any) string {
 }
 
 func listAppServerModels(ctx context.Context, r *rpc) ([]ModelOption, error) {
-	if _, err := r.call(ctx, r.process.Clock, "initialize", map[string]any{"clientInfo": map[string]string{"name": "agent_model_catalog", "version": "1"}}); err != nil {
-		return nil, err
-	}
-	if err := r.notify(ctx, r.process.Clock, "initialized", map[string]any{}); err != nil {
+	if _, err := r.initialize(ctx, r.process.Clock, "agent_model_catalog", false); err != nil {
 		return nil, err
 	}
 	params := map[string]any{"limit": 100}

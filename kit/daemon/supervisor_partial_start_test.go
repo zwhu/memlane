@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,22 +20,12 @@ func TestSupervisorSecondServiceBindFailurePreservesStartupMode(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = listener.Close() })
 			store := t.TempDir()
-			sup := New(Config{StoreRoot: store, ConfigPath: filepath.Join(store, "runtime.json"), PhaseOnReady: "ready"})
-			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err := sup.Stop(ctx); err != nil {
-					t.Errorf("stop supervisor: %v", err)
-				}
-			})
+			sup := testSupervisor(t, store, Config{})
 			firstPID := 0
 			lastReady := make(chan struct{}, 1)
-			worker := func(role string) ServiceSpec {
-				return ServiceSpec{Role: role, Command: "/bin/sleep", Args: []string{"30"},
-					LogPath: filepath.Join(store, "logs", role+".log"), ReadyTimeout: 2 * time.Second,
-					StopGrace: time.Second, KillWait: time.Second}
-			}
-			first, blocked, last := worker("first"), worker("blocked"), worker("last")
+			first := sleepingService(store, "first")
+			blocked := sleepingService(store, "blocked")
+			last := sleepingService(store, "last")
 			first.ReadyCheck = func(context.Context) (bool, error) {
 				for _, service := range sup.Snapshot().Services {
 					if service.Role == first.Role {
@@ -69,13 +58,9 @@ func TestSupervisorSecondServiceBindFailurePreservesStartupMode(t *testing.T) {
 				return
 			}
 
-			if err := sup.StartOwner(ctx); err != nil {
-				t.Fatal(err)
-			}
+			must(t, sup.StartOwner(ctx))
 			events := make(chan ServiceStatus, 16)
-			if err := sup.StartServicesAsync(ctx, specs, func(status ServiceStatus) { events <- status }); err != nil {
-				t.Fatal(err)
-			}
+			must(t, sup.StartServicesAsync(ctx, specs, func(status ServiceStatus) { events <- status }))
 			ready := map[string]int{}
 			var failure ServiceStatus
 			for ready[last.Role] == 0 {
@@ -107,24 +92,20 @@ func TestSupervisorStopReapsGroupWhileSyncReadinessIsBlocked(t *testing.T) {
 	store := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	sup := New(Config{StoreRoot: store, ConfigPath: filepath.Join(store, "runtime.json"), ExternalOwner: true})
+	sup := testSupervisor(t, store, Config{ExternalOwner: true})
 	entered, release := make(chan struct{}), make(chan struct{})
-	defer sup.Stop(ctx)
 	releaseReady := sync.OnceFunc(func() { close(release) })
 	defer releaseReady()
 
+	spec := sleepingService(store, "worker")
+	spec.ReadyCheck = func(context.Context) (bool, error) {
+		close(entered)
+		<-release
+		return true, nil
+	}
 	startDone := make(chan error, 1)
-	go func() {
-		startDone <- sup.Start(ctx, []ServiceSpec{{
-			Role: "worker", Command: "/bin/sleep", Args: []string{"30"},
-			LogPath: filepath.Join(store, "logs", "worker.log"),
-			ReadyCheck: func(context.Context) (bool, error) {
-				close(entered)
-				<-release
-				return true, nil
-			},
-		}})
-	}()
+	go func() { startDone <- sup.Start(ctx, []ServiceSpec{spec}) }()
+
 	select {
 	case <-entered:
 	case err := <-startDone:

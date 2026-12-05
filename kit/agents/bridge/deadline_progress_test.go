@@ -46,13 +46,9 @@ func TestExecutionClockLatchesEarliestDeadline(t *testing.T) {
 			var elapsed fakeElapsed
 			clock := elapsed.clock(tc.idle, tc.hard)
 			elapsed.set(3 * time.Second)
-			if clock.TryTouch() {
-				t.Fatal("late progress renewed the clock")
-			}
+			check(t, !(clock.TryTouch()), "late progress renewed the clock")
 			clock.Reset(time.Hour)
-			if clock.Err() != tc.want || clock.Remaining() != 0 || !clock.Expired() {
-				t.Fatalf("expired clock: %v, remaining %v", clock.Err(), clock.Remaining())
-			}
+			check(t, !(clock.Err() != tc.want || clock.Remaining() != 0 || !clock.Expired()), "expired clock: %v, remaining %v", clock.Err(), clock.Remaining())
 		})
 	}
 }
@@ -74,9 +70,7 @@ func TestExecutionClockRejectsExpiredReadyResult(t *testing.T) {
 			return "late answer", nil
 		})
 		cancel()
-		if got != "" || err != want {
-			t.Fatalf("result=%q error=%v, want %v", got, err, want)
-		}
+		check(t, !(got != "" || err != want), "result=%q error=%v, want %v", got, err, want)
 		if !callerCanceled {
 			_, err = withIdle(t.Context(), clock, func() (string, error) {
 				panic("expired clock launched operation")
@@ -109,9 +103,7 @@ func TestExecutionClockBoundedWaitAfterElapsedJump(t *testing.T) {
 	}()
 	<-started
 	elapsed.set(30 * time.Second)
-	if clock.Remaining() != 30*time.Second {
-		t.Fatalf("remaining = %s", clock.Remaining())
-	}
+	check(t, clock.Remaining() == 30*time.Second, "remaining = %s", clock.Remaining())
 	elapsed.set(2 * time.Hour)
 	select {
 	case err := <-done:
@@ -135,20 +127,14 @@ func TestActivityClockElapsedIndependence(t *testing.T) {
 	for _, jump := range []time.Duration{24 * time.Hour, -48 * time.Hour} {
 		civil = civil.Add(jump)
 		elapsed.set(elapsed.now() + time.Second)
-		if !clock.TryTouch() || clock.Remaining() != 5*time.Second {
-			t.Fatalf("civil correction to %s affected live elapsed clock", civil)
-		}
+		check(t, !(!clock.TryTouch() || clock.Remaining() != 5*time.Second), "civil correction to %s affected live elapsed clock", civil)
 	}
 	elapsed.set(7 * time.Second)
-	if clock.Err() != ErrTurnTimeout {
-		t.Fatalf("hard deadline after civil corrections: %v", clock.Err())
-	}
+	check(t, clock.Err() == ErrTurnTimeout, "hard deadline after civil corrections: %v", clock.Err())
 	last := elapsedNow()
 	for range 100 {
 		next := elapsedNow()
-		if next < last || next < 0 {
-			t.Fatalf("elapsed moved back: %v -> %v", last, next)
-		}
+		check(t, !(next < last || next < 0), "elapsed moved back: %v -> %v", last, next)
 		last = next
 	}
 }
@@ -160,9 +146,7 @@ func TestStderrIsDrainedWithoutIdleCredit(t *testing.T) {
 	start := ready + ".start"
 	cmd := exec.Command("/bin/sh", "-c", `while [ ! -f "$2" ]; do /bin/sleep 0.01; done; /bin/dd if=/dev/zero bs=4096 count=32 >&2; : > "$1"; exec /bin/sleep 30`, "bridge-test", ready, start)
 	process, err := StartIsolatedProcess(t.Context(), cmd, clock)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	defer reapTestProcess(t, process)
 	// Advance while stderr is being drained, then require the child to finish
 	// writing more than the capacity of the pipe before testing the deadline.
@@ -214,9 +198,7 @@ func TestBlockedPromptWriteHonorsBudgetAndCaller(t *testing.T) {
 			}
 			clock := elapsed.clock(idle, hard)
 			process, err := StartIsolatedProcess(ctx, exec.Command("/bin/sleep", "30"), clock)
-			if err != nil {
-				t.Fatal(err)
-			}
+			must(t, err)
 			defer reapTestProcess(t, process)
 			w := &observedPipeWriter{File: process.Stdin, started: make(chan struct{})}
 			done := make(chan error, 1)
@@ -229,16 +211,12 @@ func TestBlockedPromptWriteHonorsBudgetAndCaller(t *testing.T) {
 			}
 			select {
 			case err := <-done:
-				if err != cause {
-					t.Fatalf("got %v, want %v", err, cause)
-				}
+				check(t, err == cause, "got %v, want %v", err, cause)
 			case <-time.After(2 * time.Second):
 				t.Fatal("blocked prompt write failed to stop")
 			}
 			reapTestProcess(t, process)
-			if !pidGone(process.PID) {
-				t.Fatalf("process %d survived", process.PID)
-			}
+			check(t, pidGone(process.PID), "process %d survived", process.PID)
 		})
 	}
 }
@@ -254,9 +232,17 @@ func (h cliHarness) deadlineGate(label string) {
 	}
 }
 
-func awaitDeadlineGate(t *testing.T, path string, done <-chan error) int {
-	t.Helper()
-	return waitForChild(t, path, done)
+func asyncError(run func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- run() }()
+	return done
+}
+
+func bridgeTurn(ctx context.Context, opts ExecOptions, req *ParsedRequest) <-chan error {
+	return asyncError(func() error {
+		_, err := Execute(ctx, opts, req)
+		return err
+	})
 }
 
 func TestHardDeadlineBoundsLiveProgressAcrossProviders(t *testing.T) {
@@ -268,32 +254,19 @@ func TestHardDeadlineBoundsLiveProgressAcrossProviders(t *testing.T) {
 			clock := elapsed.clock(5*time.Second, 6*time.Second)
 			ctx, cancel := context.WithCancel(WithExecutionClock(t.Context(), clock))
 			defer cancel()
-			req := makeRequest(t, false)
-			done := make(chan error, 1)
-			go func() { _, err := Execute(ctx, opts, req); done <- err }()
-			pid := awaitDeadlineGate(t, ready+".progress", done)
+			done := bridgeTurn(ctx, opts, makeRequest(t, false))
+			pid := waitForChild(t, ready+".progress", done)
 			elapsed.set(3 * time.Second)
 			testFile(t, ready+".progress.go", "", 0o600)
-			awaitDeadlineGate(t, ready+".end", done)
+			waitForChild(t, ready+".end", done)
 			waitCondition(t, time.Second, "validated progress renewed idle", func() bool {
 				clock.mu.Lock()
 				defer clock.mu.Unlock()
 				return clock.idleAt == 8*time.Second
 			})
 			elapsed.set(6 * time.Second)
-			provider := kind
-			if provider == "traex" {
-				provider = "codex"
-			}
-			select {
-			case err := <-done:
-				requireBridgeContract(t, err, provider+"_timeout", 504, DispatchPhaseIssued, ErrTurnTimeout)
-			case <-time.After(3 * time.Second):
-				t.Fatal("hard deadline did not stop provider")
-			}
-			if !pidGone(pid) {
-				t.Fatalf("timed-out process %d survived", pid)
-			}
+			requireBridgeContract(t, awaitError(t, done, 3*time.Second), errorKind(kind)+"_timeout", 504, DispatchPhaseIssued, ErrTurnTimeout)
+			check(t, pidGone(pid), "timed-out process %d survived", pid)
 		})
 	}
 }
@@ -320,13 +293,9 @@ func TestCodexChatterAndLargeFrame(t *testing.T) {
 			out, err := Execute(ctx, opts, makeRequest(t, false))
 			switch scenario {
 			case "five-retries":
-				if out != "hello" || err != nil || retryCount != 5 {
-					t.Fatalf("out=%q error=%v retries=%d", out, err, retryCount)
-				}
+				check(t, !(out != "hello" || err != nil || retryCount != 5), "out=%q error=%v retries=%d", out, err, retryCount)
 			case "fragmented-frame":
-				if out != strings.Repeat("x", 64<<10) || err != nil {
-					t.Fatalf("output bytes=%d error=%v", len(out), err)
-				}
+				check(t, !(out != strings.Repeat("x", 64<<10) || err != nil), "output bytes=%d error=%v", len(out), err)
 			default:
 				requireBridgeContract(t, err, "codex_timeout", 504, DispatchPhaseIssued, ErrIdleTimeout)
 			}
@@ -339,12 +308,8 @@ func TestBridgeCausePhaseAndCleanupPrecedence(t *testing.T) {
 	var err error = NewBridgeError("codex_timeout", 504, DispatchPhaseIssued, fmt.Errorf("%s: %w", secret, ErrTurnTimeout))
 	requireBridgeContract(t, err, "codex_timeout", 504, DispatchPhaseIssued, ErrTurnTimeout)
 	encoded, marshalErr := json.Marshal(err)
-	if marshalErr != nil || strings.Contains(string(encoded), "cause") || strings.Contains(string(encoded), "private") || strings.Contains(string(encoded), ErrTurnTimeout.Error()) {
-		t.Fatalf("encoded error = %s, %v", encoded, marshalErr)
-	}
-	if IsRecognizedCause(secret) || !IsRecognizedCause(err) || NewBridgeError("safe", 502, DispatchPhaseUnknown, secret).Unwrap() != nil {
-		t.Fatal("cause allowlist mismatch")
-	}
+	check(t, !(marshalErr != nil || strings.Contains(string(encoded), "cause") || strings.Contains(string(encoded), "private") || strings.Contains(string(encoded), ErrTurnTimeout.Error())), "encoded error = %s, %v", encoded, marshalErr)
+	check(t, !(IsRecognizedCause(secret) || !IsRecognizedCause(err) || NewBridgeError("safe", 502, DispatchPhaseUnknown, secret).Unwrap() != nil), "cause allowlist mismatch")
 	for _, issued := range []bool{false, true} {
 		process := &IsolatedProcess{}
 		process.reapOnce.Do(func() { process.reapErr = context.DeadlineExceeded })
@@ -352,9 +317,7 @@ func TestBridgeCausePhaseAndCleanupPrecedence(t *testing.T) {
 		_, _ = pool.beginSpawn()
 		worker := &codexWorker{rpc: rpc{transport: &transport{process: process, kind: "codex", issued: issued}}}
 		var err error = executionFailure("codex", DispatchPhaseIssued, context.Canceled)
-		if pool.destroyActive(worker, &err) || pool.idleCount() != 0 {
-			t.Fatal("unconfirmed process became reusable")
-		}
+		check(t, !(pool.destroyActive(worker, &err) || pool.idleCount() != 0), "unconfirmed process became reusable")
 		phase := DispatchPhaseUnknown
 		if issued {
 			phase = DispatchPhaseIssued
@@ -391,9 +354,7 @@ func TestDirectTurnTimeoutValidation(t *testing.T) {
 	}
 	opts.TurnTimeout = 0
 	prepared, err := prepareOptions(opts, req)
-	if err != nil || prepared.TurnTimeout != DefaultTurnTimeout {
-		t.Fatalf("default = %v, %v", prepared.TurnTimeout, err)
-	}
+	check(t, !(err != nil || prepared.TurnTimeout != DefaultTurnTimeout), "default = %v, %v", prepared.TurnTimeout, err)
 }
 
 func TestCodexPoolElapsedExpiryAndFreshClock(t *testing.T) {
@@ -403,105 +364,84 @@ func TestCodexPoolElapsedExpiryAndFreshClock(t *testing.T) {
 			cfg := defaultCodexPoolConfig()
 			cfg.elapsed = elapsed.now
 			cfg.sweepInterval = time.Hour
-			pool := newCodexWorkerPool(cfg)
-			defer pool.closeAll()
-			opts, logPath, _, _ := poolCLIOptions(t, "codex", "normal")
+			f := newPoolFixture(t, "codex", "normal", newCodexWorkerPool(cfg))
+			pool := f.pool
 			run := func(clock *ActivityClock) {
-				t.Helper()
-				_, err := executeCodexWithPool(WithExecutionClock(t.Context(), clock), opts, makeTaggedRequest(t, "model-1", "s", "turn", false), pool)
-				if err != nil {
-					t.Fatal(err)
-				}
+				_, err := f.execute(WithExecutionClock(t.Context(), clock), "s", "turn", false)
+				must(t, err)
 			}
 			firstClock := elapsed.clock(time.Minute, 5*time.Second)
 			run(firstClock)
-			old := readPoolEvents(t, logPath)[0]
+			old := f.initialized(f.pids("initialize", 1)[0])
 			elapsed.set(5 * time.Second)
 			run(elapsed.clock(time.Minute, 5*time.Second))
-			if firstClock.Err() != ErrTurnTimeout || len(distinctPIDs(readPoolEvents(t, logPath), "initialize")) != 1 {
-				t.Fatal("a pooled turn reused the expired request clock or spawned unnecessarily")
-			}
+			check(t, firstClock.Err() == ErrTurnTimeout, "old request clock remained live")
+			f.pids("initialize", 1)
 			elapsed.set(5*time.Second + cfg.idleTimeout)
 			if path == "sweep" {
 				pool.mu.Lock()
 				stop := pool.sweeperStop
 				pool.mu.Unlock()
-				if pool.sweep(stop) || pool.idleCount() != 0 {
-					t.Fatal("elapsed sweep retained an expired worker")
-				}
+				check(t, !(pool.sweep(stop) || pool.idleCount() != 0), "elapsed sweep retained an expired worker")
 			}
 			run(elapsed.clock(time.Minute, 5*time.Second))
-			waitCondition(t, 2*time.Second, "elapsed eviction reaped old worker and removed workspace", func() bool {
-				return pidGone(old.PID) && pathGone(old.Workspace)
-			})
-			pids := distinctPIDs(readPoolEvents(t, logPath), "initialize")
-			if len(pids) != 2 || pids[0] == pids[1] || pool.idleCount() != 1 {
-				t.Fatalf("worker PIDs %v, idle=%d", pids, pool.idleCount())
-			}
+			waitCondition(t, 2*time.Second, "elapsed eviction", old.gone)
+			f.pids("initialize", 2)
+			f.idle(1)
 		})
 	}
 }
 
-func TestCodexProbeClockUsesParentBudgetAndLocalFallback(t *testing.T) {
+func TestCodexStartupHonorsRequestBudget(t *testing.T) {
 	t.Cleanup(CloseAllPools)
-	for _, hard := range []time.Duration{4 * time.Second, 12 * time.Second} {
-		t.Run(hard.String(), func(t *testing.T) {
-			opts, ready := cliOptions(t, "codex", "features-gated")
-			var elapsed fakeElapsed
-			clock := elapsed.clock(time.Minute, hard)
-			ctx, cancel := context.WithTimeout(WithExecutionClock(t.Context(), clock), 20*time.Second)
-			defer cancel()
-			req := makeRequest(t, false)
-			done := make(chan error, 1)
-			go func() { _, err := Execute(ctx, opts, req); done <- err }()
-			pid := awaitDeadlineGate(t, ready+".features", done)
-			elapsed.set(min(hard, 5*time.Second))
-			err := <-done
-			if hard < 5*time.Second {
-				requireBridgeContract(t, err, "codex_timeout", 504, DispatchPhasePreDispatch, ErrTurnTimeout)
-			} else if err != nil {
-				t.Fatalf("local probe timeout blocked feature fallback: %#v, caller=%v, request clock=%v", err, ctx.Err(), clock.Err())
-			}
-			if !pidGone(pid) {
-				t.Fatalf("feature probe %d survived", pid)
-			}
-		})
-	}
-}
-
-func TestCodexRetriesShareHardDeadline(t *testing.T) {
-	for _, mode := range []string{"feature-fallback", "stale-recovery"} {
-		t.Run(mode, func(t *testing.T) {
-			var elapsed fakeElapsed
+	for _, tc := range []struct {
+		scenario, gate, next string
+		hard                 time.Duration
+		fallback             bool
+	}{
+		{"features-gated", "features", "", 4 * time.Second, false},
+		{"features-gated", "features", "", 12 * time.Second, true},
+		{"hard-feature-fallback", "first-spawn", "second-spawn", 6 * time.Second, false},
+		{"hard-stale-recovery", "stale", "fresh-init", 6 * time.Second, false},
+	} {
+		t.Run(tc.scenario+"/"+tc.hard.String(), func(t *testing.T) {
 			pool := newCodexWorkerPool(defaultCodexPoolConfig())
-			defer pool.closeAll()
+			t.Cleanup(pool.closeAll)
+			req := makeRequest(t, false)
 			var opts ExecOptions
-			var ready, first, second string
-			if mode == "feature-fallback" {
-				opts, ready = cliOptions(t, "codex", "hard-feature-fallback")
-				first, second = "first-spawn", "second-spawn"
+			var ready string
+			if tc.scenario == "hard-stale-recovery" {
+				opts, _, ready, _ = poolCLIOptions(t, "codex", tc.scenario)
+				_, err := executeCodexWithPool(t.Context(), opts, req, pool)
+				must(t, err)
 			} else {
-				opts, _, ready, _ = poolCLIOptions(t, "codex", "hard-stale-recovery")
-				first, second = "stale", "fresh-init"
-				if _, err := executeCodexWithPool(t.Context(), opts, makeRequest(t, false), pool); err != nil {
-					t.Fatal(err)
+				opts, ready = cliOptions(t, "codex", tc.scenario)
+			}
+			var elapsed fakeElapsed
+			ctx, cancel := context.WithTimeout(WithExecutionClock(t.Context(), elapsed.clock(time.Minute, tc.hard)), 20*time.Second)
+			defer cancel()
+			done := asyncError(func() error {
+				_, err := executeCodexWithPool(ctx, opts, req, pool)
+				return err
+			})
+			first := waitForChild(t, ready+"."+tc.gate, done)
+			if tc.next != "" {
+				elapsed.set(3 * time.Second)
+				testFile(t, ready+"."+tc.gate+".go", "", 0o600)
+				second := waitForChild(t, ready+"."+tc.next, done)
+				elapsed.set(tc.hard)
+				requireBridgeContract(t, awaitError(t, done, 20*time.Second), "codex_timeout", 504, DispatchPhasePreDispatch, ErrTurnTimeout)
+				check(t, second != first && pidGone(second) && pool.idleCount() == 0, "retry cleanup: first=%d second=%d idle=%d", first, second, pool.idleCount())
+			} else {
+				elapsed.set(min(tc.hard, 5*time.Second))
+				err := awaitError(t, done, 20*time.Second)
+				if tc.fallback {
+					must(t, err)
+				} else {
+					requireBridgeContract(t, err, "codex_timeout", 504, DispatchPhasePreDispatch, ErrTurnTimeout)
 				}
 			}
-			clock := elapsed.clock(20*time.Second, 6*time.Second)
-			ctx, cancel := context.WithTimeout(WithExecutionClock(t.Context(), clock), 5*time.Second)
-			defer cancel()
-			req := makeRequest(t, false)
-			done := make(chan error, 1)
-			go func() { _, err := executeCodexWithPool(ctx, opts, req, pool); done <- err }()
-			oldPID := awaitDeadlineGate(t, ready+"."+first, done)
-			elapsed.set(3 * time.Second)
-			testFile(t, ready+"."+first+".go", "", 0o600)
-			newPID := awaitDeadlineGate(t, ready+"."+second, done)
-			elapsed.set(6 * time.Second)
-			requireBridgeContract(t, <-done, "codex_timeout", 504, DispatchPhasePreDispatch, ErrTurnTimeout)
-			if oldPID == newPID || !pidGone(oldPID) || !pidGone(newPID) || pool.idleCount() != 0 {
-				t.Fatalf("cleanup old=%d new=%d idle=%d", oldPID, newPID, pool.idleCount())
-			}
+			check(t, pidGone(first), "first process %d survived", first)
 		})
 	}
 }
@@ -509,9 +449,7 @@ func TestCodexRetriesShareHardDeadline(t *testing.T) {
 func TestCodexWaitForInflightFeatureProbeHonorsDeadline(t *testing.T) {
 	opts, _ := cliOptions(t, "codex", "normal")
 	key, err := featureIdentity(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	pending := make(chan struct{})
 	featureCache.Lock()
 	featureCache.probes[key] = pending
@@ -534,11 +472,10 @@ func TestCodexWaitForInflightFeatureProbeHonorsDeadline(t *testing.T) {
 	}, time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() {
+	done := asyncError(func() error {
 		_, err := getFeatures(ctx, opts, key, clock)
-		done <- err
-	}()
+		return err
+	})
 	select {
 	case <-entered:
 	case <-ctx.Done():
@@ -550,67 +487,55 @@ func TestCodexWaitForInflightFeatureProbeHonorsDeadline(t *testing.T) {
 
 func TestCodexCreditsOnlyValidatedNewProgress(t *testing.T) {
 	turn := codexTurn{thread: "thread", id: "turn"}
-	consume := func(method string, params map[string]any) (bool, bool, error) {
+	consume := func(method string, params map[string]any, want bool, code string) {
+		t.Helper()
 		if params == nil {
 			params = map[string]any{}
 		}
-		params["threadId"], params["turnId"] = "thread", "turn"
-		return turn.consume(map[string]any{"method": method, "params": params}, 1, ExecOptions{})
-	}
-	notify := func(method string, params map[string]any, want bool) {
-		t.Helper()
-		finished, progressed, err := consume(method, params)
-		if finished || progressed != want || err != nil {
-			t.Fatalf("%s: finished=%v progress=%v error=%v, want progress=%v", method, finished, progressed, err, want)
+		params["threadId"], params["turnId"] = turn.thread, turn.id
+		finished, credit, err := turn.consume(map[string]any{"method": method, "params": params}, 1, ExecOptions{})
+		check(t, !finished && credit == want, "%s finished=%v credit=%v, want credit=%v", method, finished, credit, want)
+		if code == "" {
+			must(t, err)
+		} else {
+			requireBridgeContract(t, err, code, 502, DispatchPhasePreDispatch, nil)
 		}
 	}
-	notify("item/agentMessage/delta", map[string]any{"delta": ""}, false)
-	notify("item/reasoning/textDelta", map[string]any{"text": "thinking"}, true)
-	notify("item/reasoning/summaryPartAdded", map[string]any{"itemId": "r1", "summaryIndex": json.Number("0")}, true)
-	notify("item/reasoning/summaryPartAdded", map[string]any{"itemId": "r1", "summaryIndex": json.Number("0")}, false)
-	notify("item/reasoning/summaryPartAdded", map[string]any{"itemId": "r1", "summaryIndex": json.Number("1")}, true)
-	notify("thread/compacted", nil, true)
-	notify("thread/compacted", nil, false)
-	compact := map[string]any{"item": map[string]any{"type": "contextCompaction"}}
-	notify("item/started", compact, true)
-	notify("item/started", compact, false)
-	notify("item/completed", compact, true)
-	notify("item/completed", compact, false)
-	user := map[string]any{"item": map[string]any{"type": "userMessage", "id": "user1"}}
-	notify("item/completed", user, true)
-	notify("item/completed", user, false)
-	reasoning := map[string]any{"item": map[string]any{"type": "reasoning", "id": "r1"}}
-	commentary := map[string]any{"item": map[string]any{"type": "agentMessage", "id": "c1", "phase": "commentary"}}
-	for _, item := range []map[string]any{reasoning, commentary} {
-		for _, method := range []string{"item/started", "item/completed"} {
-			notify(method, item, true)
-			notify(method, item, false)
+	consume("item/agentMessage/delta", map[string]any{"delta": ""}, false, "")
+	consume("item/reasoning/textDelta", map[string]any{"text": "thinking"}, true, "")
+	for _, step := range []struct {
+		index  json.Number
+		credit bool
+	}{{"0", true}, {"0", false}, {"1", true}} {
+		consume("item/reasoning/summaryPartAdded", map[string]any{"itemId": "r1", "summaryIndex": step.index}, step.credit, "")
+	}
+	for _, step := range []struct{ method, kind, id, phase string }{
+		{"thread/compacted", "", "", ""},
+		{"item/started", "contextCompaction", "", ""}, {"item/completed", "contextCompaction", "", ""},
+		{"item/completed", "userMessage", "user1", ""},
+		{"item/started", "reasoning", "r1", ""}, {"item/completed", "reasoning", "r1", ""},
+		{"item/started", "agentMessage", "c1", "commentary"}, {"item/completed", "agentMessage", "c1", "commentary"},
+	} {
+		params := map[string]any{"item": map[string]any{"type": step.kind, "id": step.id, "phase": step.phase}}
+		consume(step.method, params, true, "")
+		consume(step.method, params, false, "")
+	}
+	for i, id := range []string{"answer", "answer", ""} {
+		item := map[string]any{"type": "agentMessage", "id": id, "text": "answer"}
+		params := map[string]any{"item": item}
+		consume("item/completed", params, true, "")
+		consume("item/completed", params, false, "codex_multiple_final_answers")
+		if i == 0 {
+			item["text"] = "replacement"
+			consume("item/completed", params, false, "codex_multiple_final_answers")
 		}
-	}
-	rejectFinal := func(params map[string]any) {
-		t.Helper()
-		finished, progressed, err := consume("item/completed", params)
-		if finished || progressed {
-			t.Fatalf("duplicate final: finished=%v progress=%v", finished, progressed)
+		if i == 1 {
+			delete(item, "id")
+			consume("item/completed", params, false, "codex_multiple_final_answers")
 		}
-		requireBridgeContract(t, err, "codex_multiple_final_answers", 502, DispatchPhasePreDispatch, nil)
+		consume("error", map[string]any{"willRetry": true}, false, "")
+		check(t, !turn.hasFinal && turn.final == "", "retry retained stale final")
 	}
-	item := map[string]any{"type": "agentMessage", "id": "answer", "text": "answer"}
-	final := map[string]any{"item": item}
-	notify("item/completed", final, true)
-	rejectFinal(final)
-	item["text"] = "replacement"
-	rejectFinal(final)
-	notify("error", map[string]any{"willRetry": true}, false)
-	if turn.hasFinal || turn.final != "" {
-		t.Fatal("retry retained stale final")
-	}
-	notify("item/completed", final, true)
-	delete(item, "id")
-	rejectFinal(final)
-	notify("error", map[string]any{"willRetry": true}, false)
-	notify("item/completed", final, true)
-	rejectFinal(final)
 }
 
 func TestTraeCreditsOnlyValidatedNewProgress(t *testing.T) {
@@ -618,16 +543,12 @@ func TestTraeCreditsOnlyValidatedNewProgress(t *testing.T) {
 	consume := func(event map[string]any, want bool) {
 		t.Helper()
 		progress, err := turn.consume(event, ExecOptions{})
-		if progress != want || err != nil {
-			t.Fatalf("%v: progress=%v error=%v, want progress=%v", event, progress, err, want)
-		}
+		check(t, !(progress != want || err != nil), "%v: progress=%v error=%v, want progress=%v", event, progress, err, want)
 	}
 	reject := func(event map[string]any, code string) {
 		t.Helper()
 		progress, err := turn.consume(event, ExecOptions{})
-		if progress {
-			t.Fatalf("%v: rejected event earned progress", event)
-		}
+		check(t, !progress, "%v: rejected event earned progress", event)
 		requireBridgeContract(t, err, code, 502, DispatchPhasePreDispatch, nil)
 	}
 	thread := map[string]any{"type": "thread.started", "thread_id": "thread"}

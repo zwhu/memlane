@@ -1,120 +1,39 @@
 package bridge
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/zwhu/memlane/kit/agents"
 )
 
 type poolHelperEvent struct {
-	Event       string `json:"event"`
-	PID         int    `json:"pid"`
-	Workspace   string `json:"workspace,omitempty"`
-	ThreadID    string `json:"thread_id,omitempty"`
-	TurnIndex   int    `json:"turn_index,omitempty"`
-	Ephemeral   bool   `json:"ephemeral,omitempty"`
-	BaseInstr   string `json:"base_instructions,omitempty"`
-	DevInstr    string `json:"developer_instructions,omitempty"`
-	Prompt      string `json:"prompt,omitempty"`
-	Model       string `json:"model,omitempty"`
-	Provider    string `json:"provider,omitempty"`
-	ClientName  string `json:"client_name,omitempty"`
-	HTTPSProxy  string `json:"https_proxy,omitempty"`
-	ServiceTier string `json:"service_tier,omitempty"`
+	Event     string
+	PID       int
+	Workspace string
+	Ephemeral bool
 }
 
 func poolCLIOptions(t *testing.T, kind, mode string) (opts ExecOptions, logPath, readyPath, workRoot string) {
 	t.Helper()
 	root := t.TempDir()
-	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	exe := filepath.Join(root, "pool-agent")
-	authHome := filepath.Join(root, "auth")
-	logPath = filepath.Join(root, "events.jsonl")
-	readyPath = filepath.Join(root, "ready")
-	workRoot = filepath.Join(root, "workspaces")
-	if err := os.MkdirAll(workRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	defaults := &agents.ModelDefaults{
-		Model:           "model-1",
-		Provider:        "openai",
-		ReasoningEffort: "high",
-		ServiceTier:     "fast",
-	}
-	if kind == "traex" {
-		defaults.Provider = "trae"
-		testFile(t, filepath.Join(authHome, "cli", "auth.json"), `{"token":"v1"}`, 0o600)
-	} else {
-		testFile(t, filepath.Join(authHome, "auth.json"), `{"token":"v1"}`, 0o600)
-	}
-	script := "#!/bin/sh\nexport GORACE=atexit_sleep_ms=0\nexec " + shellQuote(binary) +
-		" -test.run='^TestCodexPoolCLIHelper$' -- " +
-		shellQuote(kind) + " " + shellQuote(mode) + " " + shellQuote(logPath) + " " + shellQuote(readyPath) + " \"$@\"\n"
-	testFile(t, exe, script, 0o700)
-	opts = ExecOptions{
-		BridgeKind:        kind,
-		Executable:        exe,
-		AuthHome:          authHome,
-		Defaults:          defaults,
-		Model:             "model-1",
-		IdleTimeout:       DefaultIdleTimeout,
-		RequestID:         "req-1",
-		WorkspaceRoot:     workRoot,
-		ClientName:        "pool_client",
-		PermissionProfile: "pool_profile",
-		SchemaEventPrefix: "test_schema",
-		SchemaName:        "test_output",
-		Environ:           func(string) string { return "" },
-	}
+	opts = testOptions(t, root, kind, `{"token":"v1"}`)
+	logPath, readyPath, workRoot = filepath.Join(root, "events.jsonl"), filepath.Join(root, "ready"), filepath.Join(root, "workspaces")
+	must(t, os.MkdirAll(workRoot, 0o700))
+	opts.WorkspaceRoot, opts.RequestID, opts.ClientName, opts.PermissionProfile = workRoot, "req-1", "pool_client", "pool_profile"
+	opts.Environ = func(string) string { return "" }
+	helperCLI(t, opts.Executable, "TestBridgeCLIHelper", kind, mode, readyPath, logPath)
 	return opts, logPath, readyPath, workRoot
-}
-
-func makeTaggedRequest(t *testing.T, model, system, prompt string, structured bool) *ParsedRequest {
-	t.Helper()
-	msgs := []map[string]any{}
-	if system != "" {
-		msgs = append(msgs, map[string]any{"role": "system", "content": system})
-	}
-	msgs = append(msgs, map[string]any{"role": "user", "content": prompt})
-	payload := map[string]any{"model": model, "messages": msgs}
-	if structured {
-		payload["response_format"] = map[string]any{
-			"type": "json_schema",
-			"json_schema": map[string]any{
-				"schema": map[string]any{
-					"type":       "object",
-					"properties": map[string]any{"ok": map[string]any{"type": "boolean"}, "tag": map[string]any{"type": "string"}},
-					"required":   []string{"ok", "tag"},
-				},
-			},
-		}
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, err := ParseChatRequest(raw, model, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return req
 }
 
 func readPoolEvents(t *testing.T, logPath string) []poolHelperEvent {
@@ -123,9 +42,7 @@ func readPoolEvents(t *testing.T, logPath string) []poolHelperEvent {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	var events []poolHelperEvent
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		if line == "" {
@@ -183,1035 +100,441 @@ func pathGone(path string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
-func TestCodexPoolCLIHelper(t *testing.T) {
-	if len(os.Args) < 8 || os.Args[2] != "--" {
+func (h cliHarness) record(ev poolHelperEvent) {
+	if h.log == "" {
 		return
 	}
-	kind, mode, logPath, readyPath := os.Args[3], os.Args[4], os.Args[5], os.Args[6]
-	args := os.Args[7:]
-	if len(args) > 0 && args[0] == "features" {
-		fmt.Println("shell_tool stable true")
-		fmt.Println("plugins stable false")
+	ev.PID = os.Getpid()
+	file, err := os.OpenFile(h.log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	cliRequire(err == nil)
+	defer file.Close()
+	// Append each event in one write so concurrent workers can share the log.
+	_, err = file.WriteString(encodeJSON(ev) + "\n")
+	cliRequire(err == nil)
+}
+
+func (h cliHarness) poolTurn(turn cliTurn, turnIndex int, tParams, params map[string]any) {
+	inputList := array(params["input"])
+	promptText := ""
+	if len(inputList) > 0 {
+		promptText = text(object(inputList[0])["text"])
+	}
+	var msgs []Message
+	userContent := promptText
+	if json.Unmarshal([]byte(promptText), &msgs) == nil && len(msgs) > 0 {
+		userContent = msgs[0].Content
+	}
+	switch {
+	case userContent == "FAULT_RETRY_RECOVER":
+		turn.item("agentMessage", `{"text":"partial"}`)
+		turn.remote(true, "disconnect")
+	case userContent == "FAULT_NONRETRY":
+		turn.remote(false, "disconnect")
 		os.Exit(0)
-	}
-	if strings.Join(args, " ") != "app-server --strict-config --stdio" {
-		os.Exit(91)
-	}
-	appendEvent := func(ev poolHelperEvent) {
-		ev.PID = os.Getpid()
-		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
-			os.Exit(94)
-		}
-		raw, err := json.Marshal(ev)
-		if err != nil {
-			os.Exit(94)
-		}
-		_, _ = f.Write(append(raw, '\n'))
-		_ = f.Close()
-	}
-
-	privateDir := os.Getenv("CODEX_HOME")
-	configPath := filepath.Join(privateDir, "config.toml")
-	provider := "openai"
-	if kind == "traex" {
-		privateDir = os.Getenv("TRAE_HOME")
-		configPath = filepath.Join(privateDir, "traecli.toml")
-		provider = "trae"
-	}
-	workspaceRoot := filepath.Dir(privateDir)
-	rawCfg, err := os.ReadFile(configPath)
-	if err != nil {
-		os.Exit(95)
-	}
-	cfgText := string(rawCfg)
-	if mode == "unknown-feature" && strings.Contains(cfgText, "plugins = false") {
-		fmt.Fprintln(os.Stderr, `unknown field "features.plugins"`)
-		os.Exit(2)
-	}
-	extractTOMLString := func(key string) string {
-		prefix := key + " = "
-		for _, line := range strings.Split(cfgText, "\n") {
-			if strings.HasPrefix(line, prefix) {
-				var v string
-				if json.Unmarshal([]byte(strings.TrimPrefix(line, prefix)), &v) == nil {
-					return v
-				}
+	case userContent == "FAULT_TOOL":
+		turn.event("item/completed", map[string]any{"item": map[string]any{"type": "commandExecution"}})
+		os.Exit(0)
+	case userContent == "FAULT_BAD_SCHEMA":
+		turn.item("agentMessage", `{"wrong":123}`)
+		turn.terminal("completed", nil)
+		return
+	case userContent == "FAULT_PIPE_MID_TURN":
+		os.Exit(0)
+	case userContent == "FAULT_TIMEOUT":
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+		h.waitForInterrupt(func() { h.record(poolHelperEvent{Event: "turn/interrupt"}) })
+		os.Exit(0)
+	case userContent == "FAULT_CANCEL":
+		h.withGrandchild(func() {
+			h.waitForInterrupt(func() { h.record(poolHelperEvent{Event: "turn/interrupt"}) })
+		})
+	case strings.HasPrefix(userContent, "WAIT_FILE:"):
+		target := strings.TrimPrefix(userContent, "WAIT_FILE:")
+		_ = os.WriteFile(h.ready, []byte(strconv.Itoa(os.Getpid())), 0o600)
+		for i := 0; i < 400; i++ {
+			if _, err := os.Stat(target); err == nil {
+				break
 			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		return ""
-	}
-	cfgModel := extractTOMLString("model")
-	cfgPerm := extractTOMLString("default_permissions")
-	cfgTier := extractTOMLString("service_tier")
-
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 4096), 8<<20)
-	readMsg := func() (map[string]any, bool) {
-		if !scanner.Scan() {
-			return nil, false
-		}
-		var row map[string]any
-		if decode(scanner.Bytes(), &row) != nil {
-			os.Exit(96)
-		}
-		return row, true
+	case strings.HasPrefix(userContent, "SLOW:"):
+		time.Sleep(120 * time.Millisecond)
 	}
 
-	initReq, ok := readMsg()
-	if !ok || initReq["method"] != "initialize" {
-		os.Exit(97)
+	schema := object(params["outputSchema"])
+	props := object(schema["properties"])
+	var answer string
+	if _, ok := props["ok"]; ok {
+		answer = encodeJSON(map[string]any{"ok": true, "tag": userContent + ":" + text(tParams["baseInstructions"])})
+	} else {
+		answer = encodeJSON(map[string]any{"text": fmt.Sprintf("%s|%s|pid=%d|turn=%d", userContent, text(tParams["baseInstructions"]), os.Getpid(), turnIndex)})
 	}
-	clientName := text(object(object(initReq["params"])["clientInfo"])["name"])
-	appendEvent(poolHelperEvent{
-		Event:       "initialize",
-		Workspace:   workspaceRoot,
-		Model:       cfgModel,
-		Provider:    provider,
-		ClientName:  clientName,
-		HTTPSProxy:  os.Getenv("HTTPS_PROXY"),
-		ServiceTier: cfgTier,
+	turn.item("agentMessage", answer)
+	turn.terminal("completed", nil)
+	// Emit realistic trailing notification after turn/completed.
+	cliNotify("thread/status/changed", map[string]any{"threadId": turn.thread, "status": "idle"})
+}
+
+type poolFixture struct {
+	t                *testing.T
+	opts             ExecOptions
+	pool             *codexWorkerPool
+	log, ready, root string
+}
+
+func newPoolFixture(t *testing.T, kind, scenario string, pool *codexWorkerPool) poolFixture {
+	t.Helper()
+	pool.closeAll()
+	opts, log, ready, root := poolCLIOptions(t, kind, scenario)
+	t.Cleanup(pool.closeAll)
+	return poolFixture{t, opts, pool, log, ready, root}
+}
+
+func (f poolFixture) execute(ctx context.Context, system, prompt string, structured bool) (string, error) {
+	return executeCodexWithPool(ctx, f.opts, testRequest(f.t, f.opts.Model, system, prompt, structured, true), f.pool)
+}
+
+func (f poolFixture) turn(system, prompt string) string {
+	f.t.Helper()
+	out, err := f.execute(f.t.Context(), system, prompt, false)
+	check(f.t, err == nil && strings.HasPrefix(out, prompt+"|"+system+"|"), "%s: %q %v", prompt, out, err)
+	return out
+}
+
+func (f poolFixture) background(ctx context.Context, prompt string) <-chan error {
+	return asyncError(func() error {
+		_, err := f.execute(ctx, "s", prompt, false)
+		return err
 	})
-	if mode == "hard-stale-recovery" && !pathGone(readyPath+".stale") {
-		(cliHarness{ready: readyPath}).deadlineGate("fresh-init")
-	}
-	cliReply(initReq, map[string]any{})
+}
 
-	inited, ok := readMsg()
-	if !ok || inited["method"] != "initialized" {
-		os.Exit(98)
-	}
-	appendEvent(poolHelperEvent{Event: "initialized", Workspace: workspaceRoot})
-
-	turnIndex := 0
-	for {
-		threadReq, ok := readMsg()
-		if !ok {
-			os.Exit(0)
-		}
-		if threadReq["method"] != "thread/start" {
-			os.Exit(99)
-		}
-		turnIndex++
-		if (mode == "die-on-second-thread-start" || mode == "hard-stale-recovery") && turnIndex == 2 {
-			if mode == "hard-stale-recovery" {
-				(cliHarness{ready: readyPath}).deadlineGate("stale")
-			}
-			appendEvent(poolHelperEvent{Event: "die_before_turn", TurnIndex: turnIndex, Workspace: workspaceRoot})
-			os.Exit(0)
-		}
-		tParams := object(threadReq["params"])
-		threadID := fmt.Sprintf("thread-%d-%d", os.Getpid(), turnIndex)
-		ephemeral, _ := tParams["ephemeral"].(bool)
-		appendEvent(poolHelperEvent{
-			Event:     "thread/start",
-			Workspace: workspaceRoot,
-			ThreadID:  threadID,
-			TurnIndex: turnIndex,
-			Ephemeral: ephemeral,
-			BaseInstr: text(tParams["baseInstructions"]),
-			DevInstr:  text(tParams["developerInstructions"]),
-		})
-		// Emit realistic out-of-band notifications between turns like real codex app-server.
-		cliNotify("thread/started", map[string]any{"thread": map[string]any{"id": threadID}})
-		cliReply(threadReq, map[string]any{
-			"thread":                  map[string]any{"id": threadID},
-			"model":                   cfgModel,
-			"modelProvider":           provider,
-			"runtimeWorkspaceRoots":   []any{},
-			"activePermissionProfile": map[string]any{"id": cfgPerm},
-		})
-
-		turnReq, ok := readMsg()
-		if !ok || turnReq["method"] != "turn/start" {
-			os.Exit(100)
-		}
-		params := object(turnReq["params"])
-		inputList := array(params["input"])
-		promptText := ""
-		if len(inputList) > 0 {
-			promptText = text(object(inputList[0])["text"])
-		}
-		var msgs []Message
-		userContent := promptText
-		if json.Unmarshal([]byte(promptText), &msgs) == nil && len(msgs) > 0 {
-			userContent = msgs[0].Content
-		}
-		turnID := fmt.Sprintf("turn-%d-%d", os.Getpid(), turnIndex)
-		appendEvent(poolHelperEvent{
-			Event:     "turn/start",
-			Workspace: workspaceRoot,
-			ThreadID:  threadID,
-			TurnIndex: turnIndex,
-			Prompt:    userContent,
-		})
-
-		cliReply(turnReq, map[string]any{"turn": map[string]any{"id": turnID}})
-		cliNotify("turn/started", map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID}})
-
-		switch {
-		case userContent == "FAULT_RETRY_RECOVER":
-			cliNotify("item/completed", map[string]any{
-				"threadId": threadID, "turnId": turnID,
-				"item": map[string]any{"type": "agentMessage", "phase": "final_answer", "text": `{"text":"partial"}`},
-			})
-			cliNotify("error", map[string]any{
-				"threadId": threadID, "turnId": turnID, "willRetry": true,
-				"error": map[string]any{"codexErrorInfo": map[string]any{"responseStreamDisconnected": map[string]any{}}, "message": "disconnect"},
-			})
-		case userContent == "FAULT_NONRETRY":
-			cliNotify("error", map[string]any{
-				"threadId": threadID, "turnId": turnID, "willRetry": false,
-				"error": map[string]any{"codexErrorInfo": map[string]any{"responseStreamDisconnected": map[string]any{}}, "message": "disconnect"},
-			})
-			os.Exit(0)
-		case userContent == "FAULT_TOOL":
-			cliNotify("item/completed", map[string]any{
-				"threadId": threadID, "turnId": turnID,
-				"item": map[string]any{"type": "commandExecution"},
-			})
-			os.Exit(0)
-		case userContent == "FAULT_BAD_SCHEMA":
-			cliNotify("item/completed", map[string]any{
-				"threadId": threadID, "turnId": turnID,
-				"item": map[string]any{"type": "agentMessage", "phase": "final_answer", "text": `{"wrong":123}`},
-			})
-			cliNotify("turn/completed", map[string]any{
-				"threadId": threadID, "turn": map[string]any{"id": turnID, "status": "completed", "error": nil},
-			})
-			continue
-		case userContent == "FAULT_PIPE_MID_TURN":
-			os.Exit(0)
-		case userContent == "FAULT_TIMEOUT":
-			sig := make(chan os.Signal, 1)
-			signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-			intr, ok := readMsg()
-			if ok && intr["method"] == "turn/interrupt" {
-				appendEvent(poolHelperEvent{Event: "turn/interrupt", ThreadID: threadID, TurnIndex: turnIndex})
-			}
-			os.Exit(0)
-		case userContent == "FAULT_CANCEL":
-			sig := make(chan os.Signal, 1)
-			signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-			child := exec.Command("/bin/sleep", "300")
-			if err := child.Start(); err != nil {
-				os.Exit(101)
-			}
-			_ = os.WriteFile(readyPath, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
-			intr, ok := readMsg()
-			if ok && intr["method"] == "turn/interrupt" {
-				appendEvent(poolHelperEvent{Event: "turn/interrupt", ThreadID: threadID, TurnIndex: turnIndex})
-			}
-			<-sig
-			_ = child.Process.Kill()
-			_ = child.Wait()
-			os.Exit(0)
-		case strings.HasPrefix(userContent, "WAIT_FILE:"):
-			target := strings.TrimPrefix(userContent, "WAIT_FILE:")
-			_ = os.WriteFile(readyPath, []byte(strconv.Itoa(os.Getpid())), 0o600)
-			for i := 0; i < 400; i++ {
-				if _, err := os.Stat(target); err == nil {
-					break
+func (f poolFixture) burst(n int, prefix string, turns int, checkOutput bool) {
+	f.t.Helper()
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			for j := range turns {
+				prompt := fmt.Sprintf("%s%d-%d", prefix, i, j)
+				system := fmt.Sprintf("system-%d", i)
+				out, err := f.execute(f.t.Context(), system, prompt, false)
+				if checkOutput && (err != nil || !strings.HasPrefix(out, prompt+"|"+system+"|")) {
+					f.t.Errorf("%s: %q %v", prompt, out, err)
 				}
-				time.Sleep(10 * time.Millisecond)
 			}
-		case strings.HasPrefix(userContent, "SLOW:"):
-			time.Sleep(120 * time.Millisecond)
-		}
+		})
+	}
+	wg.Wait()
+}
 
-		schema := object(params["outputSchema"])
-		props := object(schema["properties"])
-		var answer string
-		if _, ok := props["ok"]; ok {
-			answer = encodeJSON(map[string]any{"ok": true, "tag": userContent + ":" + text(tParams["baseInstructions"])})
-		} else {
-			answer = encodeJSON(map[string]any{"text": fmt.Sprintf("%s|%s|pid=%d|turn=%d", userContent, text(tParams["baseInstructions"]), os.Getpid(), turnIndex)})
-		}
-		cliNotify("item/completed", map[string]any{
-			"threadId": threadID, "turnId": turnID,
-			"item": map[string]any{"type": "agentMessage", "phase": "final_answer", "text": answer},
-		})
-		cliNotify("turn/completed", map[string]any{
-			"threadId": threadID, "turn": map[string]any{"id": turnID, "status": "completed", "error": nil},
-		})
-		// Emit realistic trailing notification after turn/completed.
-		cliNotify("thread/status/changed", map[string]any{"threadId": threadID, "status": "idle"})
+func (f poolFixture) events() []poolHelperEvent { return readPoolEvents(f.t, f.log) }
+
+func (f poolFixture) counts(want map[string]int) {
+	f.t.Helper()
+	events := f.events()
+	for event, count := range want {
+		check(f.t, countEvents(events, event) == count, "%s count, want %d: %+v", event, count, events)
 	}
 }
 
-func TestCodexPoolReuseSingleInitializeAndMultiTurn(t *testing.T) {
-	t.Cleanup(CloseAllPools)
-	for _, kind := range []string{"codex", "traex"} {
-		t.Run(kind, func(t *testing.T) {
-			CloseAllPools()
-			opts, logPath, _, workRoot := poolCLIOptions(t, kind, "normal")
+func (f poolFixture) pids(event string, want int) []int {
+	f.t.Helper()
+	pids := distinctPIDs(f.events(), event)
+	check(f.t, len(pids) == want, "%s PIDs = %v, want %d", event, pids, want)
+	return pids
+}
 
+func (f poolFixture) initialized(pid int) poolHelperEvent {
+	f.t.Helper()
+	for _, ev := range f.events() {
+		if ev.Event == "initialize" && ev.PID == pid {
+			return ev
+		}
+	}
+	f.t.Fatalf("missing initialize event for PID %d", pid)
+	return poolHelperEvent{}
+}
+
+func (ev poolHelperEvent) gone() bool { return pidGone(ev.PID) && pathGone(ev.Workspace) }
+
+func (f poolFixture) idle(want int) {
+	f.t.Helper()
+	check(f.t, f.pool.idleCount() == want, "idle workers = %d, want %d", f.pool.idleCount(), want)
+}
+
+func TestCodexPoolReuse(t *testing.T) {
+	for _, tc := range []struct{ kind, mode string }{
+		{"codex", "normal"}, {"traex", "normal"}, {"codex", "unknown-feature"},
+	} {
+		t.Run(tc.kind+"/"+tc.mode, func(t *testing.T) {
+			f := newPoolFixture(t, tc.kind, tc.mode, defaultCodexPool)
 			var traces []TraceEvent
+			f.opts.OnTrace = func(ev TraceEvent) { traces = append(traces, ev) }
 			for i := 1; i <= 5; i++ {
-				callOpts := opts
-				callOpts.RequestID = fmt.Sprintf("req-%d", i)
-				callOpts.OnTrace = func(ev TraceEvent) { traces = append(traces, ev) }
-
-				prompt := fmt.Sprintf("prompt-%d", i)
-				structured := i%2 == 0
+				system, prompt := fmt.Sprintf("sys-%d", i), fmt.Sprintf("prompt-%d", i)
+				f.opts.RequestID = fmt.Sprintf("req-%d", i)
 				if i == 3 {
 					prompt = "FAULT_RETRY_RECOVER"
-					structured = false
 				}
-				req := makeTaggedRequest(t, "model-1", fmt.Sprintf("sys-%d", i), prompt, structured)
-				out, err := executeCodexWithPool(context.Background(), callOpts, req, defaultCodexPool)
-				if err != nil {
-					t.Fatalf("turn %d failed: %v", i, err)
-				}
-				if structured {
-					want := encodeJSON(map[string]any{"ok": true, "tag": fmt.Sprintf("%s:sys-%d", prompt, i)})
-					if out != want {
-						t.Fatalf("turn %d out=%q, want %q", i, out, want)
-					}
-				} else if !strings.HasPrefix(out, fmt.Sprintf("%s|sys-%d|", prompt, i)) || !strings.HasSuffix(out, fmt.Sprintf("|turn=%d", i)) {
-					t.Fatalf("turn %d unexpected out=%q", i, out)
+				if i%2 == 0 {
+					out, err := f.execute(t.Context(), system, prompt, true)
+					want := encodeJSON(map[string]any{"ok": true, "tag": prompt + ":" + system})
+					check(t, err == nil && out == want, "turn %d = %q %v, want %q", i, out, err, want)
+				} else {
+					out := f.turn(system, prompt)
+					check(t, strings.HasSuffix(out, fmt.Sprintf("|turn=%d", i)), "turn %d = %q", i, out)
 				}
 			}
-
-			if len(traces) != 1 || traces[0] != (TraceEvent{RequestID: "req-3", BridgeKind: kind, Event: "codex_turn_error", Code: "codex_stream_disconnected", WillRetry: true}) {
-				t.Fatalf("unexpected traces: %+v", traces)
+			want := TraceEvent{RequestID: "req-3", BridgeKind: tc.kind, Event: "codex_turn_error", Code: "codex_stream_disconnected", WillRetry: true}
+			check(t, len(traces) == 1 && traces[0] == want, "traces: %+v", traces)
+			f.counts(map[string]int{"initialize": 1, "initialized": 1, "thread/start": 5, "turn/start": 5})
+			ev := f.initialized(f.pids("turn/start", 1)[0])
+			check(t, ev.Workspace != "" && strings.HasPrefix(ev.Workspace, f.root), "workspace = %q, root = %q", ev.Workspace, f.root)
+			for _, event := range f.events() {
+				check(t, event.Event != "thread/start" || event.Ephemeral, "non-ephemeral thread: %+v", event)
 			}
-
-			events := readPoolEvents(t, logPath)
-			if got := countEvents(events, "initialize"); got != 1 {
-				t.Fatalf("initialize count = %d, want 1", got)
-			}
-			if got := countEvents(events, "initialized"); got != 1 {
-				t.Fatalf("initialized count = %d, want 1", got)
-			}
-			if got := countEvents(events, "thread/start"); got != 5 {
-				t.Fatalf("thread/start count = %d, want 5", got)
-			}
-			if got := countEvents(events, "turn/start"); got != 5 {
-				t.Fatalf("turn/start count = %d, want 5", got)
-			}
-			pids := distinctPIDs(events, "turn/start")
-			if len(pids) != 1 {
-				t.Fatalf("turn/start PIDs = %v, want single reused PID", pids)
-			}
-			var wsDir string
-			for _, ev := range events {
-				if ev.Event == "initialize" {
-					wsDir = ev.Workspace
-				}
-				if ev.Event == "thread/start" && !ev.Ephemeral {
-					t.Fatalf("thread/start not ephemeral: %+v", ev)
-				}
-			}
-			if wsDir == "" || !strings.HasPrefix(wsDir, workRoot) {
-				t.Fatalf("unexpected workspace %q (root %q)", wsDir, workRoot)
-			}
-
 			CloseAllPools()
-			if !pidGone(pids[0]) {
-				t.Fatalf("worker PID %d still alive after CloseAllPools", pids[0])
-			}
-			if !pathGone(wsDir) {
-				t.Fatalf("workspace %q still exists after CloseAllPools", wsDir)
-			}
+			check(t, ev.gone(), "worker survived close: %+v", ev)
 		})
 	}
 }
 
-func TestCodexPoolConcurrentIsolationNoCrossTalk(t *testing.T) {
-	t.Cleanup(CloseAllPools)
+func TestCodexPoolConcurrentIsolation(t *testing.T) {
+	f := newPoolFixture(t, "codex", "normal", defaultCodexPool)
+	f.burst(4, "SLOW:wave1-", 1, true)
+	pids := f.pids("initialize", 4)
+	f.idle(4)
+	f.burst(4, "SLOW:wave2-", 1, true)
+	f.counts(map[string]int{"initialize": 4, "turn/start": 8})
 	CloseAllPools()
-	opts, logPath, _, _ := poolCLIOptions(t, "codex", "normal")
-
-	const n = 4
-	runWave := func(prefix string) {
-		var wg sync.WaitGroup
-		errs := make(chan error, n)
-		for i := 0; i < n; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				callOpts := opts
-				callOpts.RequestID = fmt.Sprintf("%s-%d", prefix, idx)
-				prompt := fmt.Sprintf("SLOW:%s-item-%d", prefix, idx)
-				sys := fmt.Sprintf("sys-%s-%d", prefix, idx)
-				out, err := Execute(context.Background(), callOpts, makeTaggedRequest(t, "model-1", sys, prompt, false))
-				if err != nil {
-					errs <- fmt.Errorf("%s-%d: %w", prefix, idx, err)
-					return
-				}
-				wantPrefix := fmt.Sprintf("%s|%s|", prompt, sys)
-				if !strings.HasPrefix(out, wantPrefix) {
-					errs <- fmt.Errorf("%s-%d: cross-talk out=%q want prefix %q", prefix, idx, out, wantPrefix)
-				}
-			}(i)
-		}
-		wg.Wait()
-		close(errs)
-		for err := range errs {
-			t.Fatal(err)
-		}
-	}
-
-	runWave("wave1")
-	eventsWave1 := readPoolEvents(t, logPath)
-	wave1PIDs := distinctPIDs(eventsWave1, "initialize")
-	if len(wave1PIDs) != n {
-		t.Fatalf("wave1 spawned %d workers, want %d", len(wave1PIDs), n)
-	}
-	if defaultCodexPool.idleCount() != n {
-		t.Fatalf("idleCount after wave1 = %d, want %d", defaultCodexPool.idleCount(), n)
-	}
-
-	runWave("wave2")
-	eventsWave2 := readPoolEvents(t, logPath)
-	if got := countEvents(eventsWave2, "initialize"); got != n {
-		t.Fatalf("initialize count after wave2 = %d, want %d (full reuse)", got, n)
-	}
-	if got := countEvents(eventsWave2, "turn/start"); got != 2*n {
-		t.Fatalf("turn/start count = %d, want %d", got, 2*n)
-	}
-
-	CloseAllPools()
-	for _, pid := range wave1PIDs {
-		if !pidGone(pid) {
-			t.Fatalf("worker PID %d still alive after CloseAllPools", pid)
-		}
+	for _, pid := range pids {
+		check(t, pidGone(pid), "worker %d survived close", pid)
 	}
 }
 
 func TestCodexPoolFaultZeroPollution(t *testing.T) {
-	t.Cleanup(CloseAllPools)
-	cases := []struct {
-		name      string
-		prompt    string
-		wantCode  string
-		wantIntr  bool
-		shortIdle bool
-		doCancel  bool
-	}{
-		{"remote_error", "FAULT_NONRETRY", "codex_stream_disconnected", false, false, false},
-		{"unexpected_tool", "FAULT_TOOL", "codex_unexpected_tool_execution", false, false, false},
-		{"schema_failed", "FAULT_BAD_SCHEMA", "codex_schema_failed", false, false, false},
-		{"pipe_broken_mid_turn", "FAULT_PIPE_MID_TURN", "codex_transport_closed", false, false, false},
-		{"idle_timeout", "FAULT_TIMEOUT", "codex_timeout", true, true, false},
-		{"context_cancelled", "FAULT_CANCEL", "codex_cancelled", true, false, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			CloseAllPools()
-			opts, logPath, readyPath, _ := poolCLIOptions(t, "codex", "normal")
-
-			// Turn 1: warm the worker and verify it enters the pool.
-			out1, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s1", "warm", false))
-			if err != nil || !strings.HasPrefix(out1, "warm|s1|") {
-				t.Fatalf("warm turn failed: %q %v", out1, err)
+	for _, tc := range []struct{ prompt, code string }{
+		{"FAULT_NONRETRY", "codex_stream_disconnected"}, {"FAULT_TOOL", "codex_unexpected_tool_execution"},
+		{"FAULT_BAD_SCHEMA", "codex_schema_failed"}, {"FAULT_PIPE_MID_TURN", "codex_transport_closed"},
+		{"FAULT_TIMEOUT", "codex_timeout"}, {"FAULT_CANCEL", "codex_cancelled"},
+	} {
+		t.Run(tc.prompt, func(t *testing.T) {
+			f := newPoolFixture(t, "codex", "normal", defaultCodexPool)
+			f.turn("s1", "warm")
+			old := f.initialized(f.pids("initialize", 1)[0])
+			faulted := f
+			if tc.prompt == "FAULT_TIMEOUT" {
+				faulted.opts.IdleTimeout = 250 * time.Millisecond
 			}
-			events1 := readPoolEvents(t, logPath)
-			pid1 := distinctPIDs(events1, "initialize")[0]
-			ws1 := events1[0].Workspace
-
-			// Turn 2: trigger the fault on the pooled worker.
-			faultOpts := opts
-			if tc.shortIdle {
-				faultOpts.IdleTimeout = 250 * time.Millisecond
-			}
-			ctx := context.Background()
-			var cancel context.CancelFunc
-			var grandchildPID int
-			if tc.doCancel {
-				ctx, cancel = context.WithCancel(ctx)
+			var err error
+			if tc.prompt == "FAULT_CANCEL" {
+				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				done := make(chan error, 1)
-				req := makeTaggedRequest(t, "model-1", "s2", tc.prompt, false)
-				go func() {
-					_, e := Execute(ctx, faultOpts, req)
-					done <- e
-				}()
-				grandchildPID = waitForChild(t, readyPath, done)
+				done := faulted.background(ctx, tc.prompt)
+				child := waitForChild(t, f.ready, done)
 				cancel()
-				select {
-				case err = <-done:
-				case <-time.After(8 * time.Second):
-					t.Fatal("cancelled turn did not return")
-				}
+				err = awaitError(t, done, 8*time.Second)
+				check(t, pidGone(child), "grandchild %d survived cancellation", child)
 			} else {
-				_, err = Execute(ctx, faultOpts, makeTaggedRequest(t, "model-1", "s2", tc.prompt, false))
+				_, err = faulted.execute(t.Context(), "s2", tc.prompt, false)
 			}
-			requireBridgeError(t, err, tc.wantCode)
-
-			// Broken worker MUST be immediately dead, its workspace deleted, and NOT returned to pool.
-			if !pidGone(pid1) {
-				t.Fatalf("faulted worker PID %d still alive", pid1)
+			requireBridgeError(t, err, tc.code)
+			check(t, old.gone(), "faulted worker survived: %+v", old)
+			f.idle(0)
+			if tc.prompt == "FAULT_TIMEOUT" || tc.prompt == "FAULT_CANCEL" {
+				f.counts(map[string]int{"turn/interrupt": 1})
 			}
-			if grandchildPID > 0 && !pidGone(grandchildPID) {
-				t.Fatalf("grandchild PID %d still alive after cancel", grandchildPID)
-			}
-			if !pathGone(ws1) {
-				t.Fatalf("faulted worker workspace %q still exists", ws1)
-			}
-			if defaultCodexPool.idleCount() != 0 {
-				t.Fatalf("idleCount = %d after fault, want 0", defaultCodexPool.idleCount())
-			}
-			events2 := readPoolEvents(t, logPath)
-			if tc.wantIntr && countEvents(events2, "turn/interrupt") != 1 {
-				t.Fatalf("expected turn/interrupt event, got events=%+v", events2)
-			}
-
-			// Turn 3: must spawn a brand-new clean worker and succeed.
-			out3, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s3", "after-fault", false))
-			if err != nil || !strings.HasPrefix(out3, "after-fault|s3|") {
-				t.Fatalf("turn 3 failed: %q %v", out3, err)
-			}
-			events3 := readPoolEvents(t, logPath)
-			pids := distinctPIDs(events3, "initialize")
-			if len(pids) != 2 || pids[0] == pids[1] {
-				t.Fatalf("expected 2 distinct worker PIDs across fault, got %v", pids)
-			}
-			CloseAllPools()
+			f.turn("s3", "after-fault")
+			f.pids("initialize", 2)
 		})
 	}
 }
 
-func TestCodexPoolStaleIdleCrashTransparentRecovery(t *testing.T) {
-	t.Cleanup(CloseAllPools)
-
-	t.Run("killed_while_idle", func(t *testing.T) {
-		CloseAllPools()
-		opts, logPath, _, _ := poolCLIOptions(t, "codex", "normal")
-		if _, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s1", "turn1", false)); err != nil {
-			t.Fatal(err)
-		}
-		events1 := readPoolEvents(t, logPath)
-		pid1 := events1[0].PID
-		ws1 := events1[0].Workspace
-
-		// Kill the idle worker externally; exit-watcher should evict and clean up its workspace automatically.
-		_ = syscall.Kill(-pid1, syscall.SIGKILL)
-		waitCondition(t, 3*time.Second, "dead idle worker cleanup", func() bool {
-			return defaultCodexPool.idleCount() == 0 && pidGone(pid1) && pathGone(ws1)
+func TestCodexPoolEvictionAndRecovery(t *testing.T) {
+	for _, cause := range []string{"idle-crash", "die-on-second-thread-start", "idle-timeout", "max-uses"} {
+		t.Run(cause, func(t *testing.T) {
+			cfg := defaultCodexPoolConfig()
+			if cause == "idle-timeout" {
+				cfg.idleTimeout, cfg.sweepInterval = 120*time.Millisecond, 30*time.Millisecond
+			}
+			if cause == "max-uses" {
+				cfg.maxUsesPerWorker = 3
+			}
+			f := newPoolFixture(t, "codex", cause, newCodexWorkerPool(cfg))
+			f.turn("s", "first")
+			old := f.initialized(f.pids("initialize", 1)[0])
+			f.idle(1)
+			switch cause {
+			case "idle-crash":
+				must(t, syscall.Kill(-old.PID, syscall.SIGKILL))
+			case "max-uses":
+				f.turn("s", "second")
+				f.turn("s", "third")
+			}
+			if cause != "die-on-second-thread-start" {
+				waitCondition(t, 3*time.Second, cause, func() bool { return old.gone() && f.pool.idleCount() == 0 })
+			}
+			f.turn("s", "fresh")
+			check(t, old.gone(), "evicted worker survived: %+v", old)
+			pids := f.pids("initialize", 2)
+			switch cause {
+			case "die-on-second-thread-start":
+				f.counts(map[string]int{"die_before_turn": 1})
+			case "max-uses":
+				var turns []int
+				for _, event := range f.events() {
+					if event.Event == "turn/start" {
+						turns = append(turns, event.PID)
+					}
+				}
+				check(t, slices.Equal(turns, []int{old.PID, old.PID, old.PID, pids[1]}), "turn PIDs: %v", turns)
+			}
 		})
-
-		out2, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s2", "turn2", false))
-		if err != nil || !strings.HasPrefix(out2, "turn2|s2|") {
-			t.Fatalf("turn2 failed: %q %v", out2, err)
-		}
-		pids := distinctPIDs(readPoolEvents(t, logPath), "initialize")
-		if len(pids) != 2 || pids[0] == pids[1] {
-			t.Fatalf("expected fresh worker after idle crash, got %v", pids)
-		}
-		CloseAllPools()
-	})
-
-	t.Run("dies_on_second_thread_start", func(t *testing.T) {
-		CloseAllPools()
-		opts, logPath, _, _ := poolCLIOptions(t, "codex", "die-on-second-thread-start")
-		if _, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s1", "turn1", false)); err != nil {
-			t.Fatal(err)
-		}
-		events1 := readPoolEvents(t, logPath)
-		pid1 := events1[0].PID
-		ws1 := events1[0].Workspace
-
-		// On turn 2, the reused worker exits right on thread/start before turn/start;
-		// pool must destroy it and transparently retry once with a fresh worker.
-		out2, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s2", "turn2", false))
-		if err != nil || !strings.HasPrefix(out2, "turn2|s2|") {
-			t.Fatalf("turn2 failed: %q %v", out2, err)
-		}
-		if !pidGone(pid1) || !pathGone(ws1) {
-			t.Fatalf("stale worker pid1=%d ws1=%q not cleaned up", pid1, ws1)
-		}
-		events2 := readPoolEvents(t, logPath)
-		if got := countEvents(events2, "die_before_turn"); got != 1 {
-			t.Fatalf("die_before_turn count = %d, want 1", got)
-		}
-		pids := distinctPIDs(events2, "initialize")
-		if len(pids) != 2 || pids[0] == pids[1] {
-			t.Fatalf("expected 2 worker PIDs, got %v", pids)
-		}
-		CloseAllPools()
-	})
+	}
 }
 
 func TestCodexPoolFingerprintInvalidationAndEviction(t *testing.T) {
-	t.Cleanup(CloseAllPools)
-	mutations := []struct {
-		name   string
-		kind   string
-		mutate func(t *testing.T, opts *ExecOptions)
-	}{
-		{
-			name: "codex_auth_changed",
-			kind: "codex",
-			mutate: func(t *testing.T, opts *ExecOptions) {
+	for _, name := range []string{"codex-auth", "traex-auth", "model", "reasoning-effort", "service-tier", "permission-profile", "client-name", "executable", "proxy-env"} {
+		t.Run(name, func(t *testing.T) {
+			kind := "codex"
+			if name == "traex-auth" {
+				kind = "traex"
+			}
+			f := newPoolFixture(t, kind, "normal", defaultCodexPool)
+			f.turn("s1", "before")
+			old := f.initialized(f.pids("initialize", 1)[0])
+			opts := &f.opts
+			switch name {
+			case "codex-auth":
 				testFile(t, filepath.Join(opts.AuthHome, "auth.json"), `{"token":"v2-rotated"}`, 0o600)
-			},
-		},
-		{
-			name: "traex_auth_changed",
-			kind: "traex",
-			mutate: func(t *testing.T, opts *ExecOptions) {
+			case "traex-auth":
 				testFile(t, filepath.Join(opts.AuthHome, "cli", "auth.json"), `{"token":"v2-rotated"}`, 0o600)
-			},
-		},
-		{
-			name: "model_changed",
-			kind: "codex",
-			mutate: func(t *testing.T, opts *ExecOptions) {
-				d := *opts.Defaults
-				d.Model = "model-2"
-				opts.Defaults = &d
-				opts.Model = "model-2"
-			},
-		},
-		{
-			name: "reasoning_effort_changed",
-			kind: "codex",
-			mutate: func(t *testing.T, opts *ExecOptions) {
-				d := *opts.Defaults
-				d.ReasoningEffort = "medium"
-				opts.Defaults = &d
-			},
-		},
-		{
-			name: "service_tier_changed",
-			kind: "codex",
-			mutate: func(t *testing.T, opts *ExecOptions) {
-				d := *opts.Defaults
-				d.ServiceTier = "flex"
-				opts.Defaults = &d
-			},
-		},
-		{
-			name: "permission_profile_changed",
-			kind: "codex",
-			mutate: func(t *testing.T, opts *ExecOptions) {
+			case "model":
+				opts.Model, opts.Defaults.Model = "model-2", "model-2"
+			case "reasoning-effort":
+				opts.Defaults.ReasoningEffort = "medium"
+			case "service-tier":
+				opts.Defaults.ServiceTier = "flex"
+			case "permission-profile":
 				opts.PermissionProfile = "other_profile"
-			},
-		},
-		{
-			name: "client_name_changed",
-			kind: "codex",
-			mutate: func(t *testing.T, opts *ExecOptions) {
+			case "client-name":
 				opts.ClientName = "other_client"
-			},
-		},
-		{
-			name: "executable_changed",
-			kind: "codex",
-			mutate: func(t *testing.T, opts *ExecOptions) {
+			case "executable":
 				raw, err := os.ReadFile(opts.Executable)
-				if err != nil {
-					t.Fatal(err)
-				}
-				// Append harmless shell comment to alter size and mtime.
-				if err := os.WriteFile(opts.Executable, append(raw, []byte("# bumped\n")...), 0o700); err != nil {
-					t.Fatal(err)
-				}
-			},
-		},
-		{
-			name: "proxy_env_changed",
-			kind: "codex",
-			mutate: func(t *testing.T, opts *ExecOptions) {
-				opts.Environ = func(key string) string {
-					if key == "HTTPS_PROXY" {
-						return "http://127.0.0.1:8888"
-					}
-					return ""
-				}
-			},
-		},
-	}
-
-	for _, tc := range mutations {
-		t.Run(tc.name, func(t *testing.T) {
-			CloseAllPools()
-			opts, logPath, _, _ := poolCLIOptions(t, tc.kind, "normal")
-
-			if _, err := executeCodexWithPool(context.Background(), opts, makeTaggedRequest(t, opts.Model, "s1", "before", false), defaultCodexPool); err != nil {
-				t.Fatalf("before mutation failed: %v", err)
+				must(t, err)
+				testFile(t, opts.Executable, string(raw)+"# bumped\n", 0o700)
+			case "proxy-env":
+				opts.Environ = func(key string) string { return map[string]string{"HTTPS_PROXY": "http://127.0.0.1:8888"}[key] }
 			}
-			events1 := readPoolEvents(t, logPath)
-			pid1 := events1[0].PID
-			ws1 := events1[0].Workspace
-
-			tc.mutate(t, &opts)
-
-			if _, err := executeCodexWithPool(context.Background(), opts, makeTaggedRequest(t, opts.Model, "s2", "after", false), defaultCodexPool); err != nil {
-				t.Fatalf("after mutation failed: %v", err)
-			}
-			events2 := readPoolEvents(t, logPath)
-			pids := distinctPIDs(events2, "initialize")
-			if len(pids) != 2 || pids[0] == pids[1] {
-				t.Fatalf("expected old worker invalidated and new worker spawned, pids=%v", pids)
-			}
-			// Stale worker from superseded config must be evicted and cleaned up immediately.
-			waitCondition(t, 3*time.Second, "stale worker eviction", func() bool {
-				return pidGone(pid1) && pathGone(ws1) && defaultCodexPool.idleCount() == 1
-			})
-			CloseAllPools()
+			f.turn("s2", "after")
+			f.pids("initialize", 2)
+			waitCondition(t, 3*time.Second, "fingerprint eviction", func() bool { return old.gone() && f.pool.idleCount() == 1 })
 		})
 	}
 }
 
-func TestCodexPoolMaxUsesAndMaxIdleLimits(t *testing.T) {
-	t.Run("max_uses_per_worker", func(t *testing.T) {
-		pool := newCodexWorkerPool(codexPoolConfig{
-			maxUsesPerWorker: 3,
-			idleTimeout:      30 * time.Second,
-			maxIdlePerKey:    4,
-			sweepInterval:    5 * time.Second,
-		})
-		defer pool.closeAll()
-
-		opts, logPath, _, _ := poolCLIOptions(t, "codex", "normal")
-		for i := 1; i <= 4; i++ {
-			out, err := executeCodexWithPool(context.Background(), opts, makeTaggedRequest(t, "model-1", "s", fmt.Sprintf("u%d", i), false), pool)
-			if err != nil || !strings.HasPrefix(out, fmt.Sprintf("u%d|s|", i)) {
-				t.Fatalf("turn %d failed: %q %v", i, out, err)
+func TestCodexPoolIdleCapacity(t *testing.T) {
+	cfg := defaultCodexPoolConfig()
+	cfg.maxIdlePerKey = 2
+	f := newPoolFixture(t, "codex", "normal", newCodexWorkerPool(cfg))
+	f.burst(4, "SLOW:burst-", 1, true)
+	f.idle(2)
+	pids := f.pids("initialize", 4)
+	waitCondition(t, 3*time.Second, "excess idle workers reaped", func() bool {
+		dead := 0
+		for _, pid := range pids {
+			if pidGone(pid) {
+				dead++
 			}
 		}
-		events := readPoolEvents(t, logPath)
-		pids := distinctPIDs(events, "initialize")
-		if len(pids) != 2 || pids[0] == pids[1] {
-			t.Fatalf("expected worker rotation after 3 uses, got init PIDs %v", pids)
-		}
-		var turnPIDs []int
-		for _, ev := range events {
-			if ev.Event == "turn/start" {
-				turnPIDs = append(turnPIDs, ev.PID)
-			}
-		}
-		if len(turnPIDs) != 4 || turnPIDs[0] != pids[0] || turnPIDs[1] != pids[0] || turnPIDs[2] != pids[0] || turnPIDs[3] != pids[1] {
-			t.Fatalf("unexpected turn PIDs %v (init PIDs %v)", turnPIDs, pids)
-		}
-		ws1 := events[0].Workspace
-		waitCondition(t, 3*time.Second, "retired worker cleanup", func() bool {
-			return pidGone(pids[0]) && pathGone(ws1)
-		})
-	})
-
-	t.Run("max_idle_per_key", func(t *testing.T) {
-		pool := newCodexWorkerPool(codexPoolConfig{
-			maxUsesPerWorker: 10,
-			idleTimeout:      30 * time.Second,
-			maxIdlePerKey:    2,
-			sweepInterval:    5 * time.Second,
-		})
-		defer pool.closeAll()
-
-		opts, logPath, _, _ := poolCLIOptions(t, "codex", "normal")
-		const burst = 4
-		var wg sync.WaitGroup
-		errs := make(chan error, burst)
-		for i := 0; i < burst; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				_, err := executeCodexWithPool(context.Background(), opts, makeTaggedRequest(t, "model-1", "s", fmt.Sprintf("SLOW:b%d", idx), false), pool)
-				if err != nil {
-					errs <- err
-				}
-			}(i)
-		}
-		wg.Wait()
-		close(errs)
-		for err := range errs {
-			t.Fatal(err)
-		}
-		if got := pool.idleCount(); got != 2 {
-			t.Fatalf("idleCount = %d, want capped at 2", got)
-		}
-		events := readPoolEvents(t, logPath)
-		pids := distinctPIDs(events, "initialize")
-		if len(pids) != burst {
-			t.Fatalf("burst spawned %d workers, want %d", len(pids), burst)
-		}
-		waitCondition(t, 3*time.Second, "excess idle workers reaped", func() bool {
-			dead := 0
-			for _, pid := range pids {
-				if pidGone(pid) {
-					dead++
-				}
-			}
-			return dead == burst-2
-		})
+		return dead == 2
 	})
 }
 
-func TestCodexPoolIdleTimeoutReaper(t *testing.T) {
-	pool := newCodexWorkerPool(codexPoolConfig{
-		maxUsesPerWorker: 10,
-		idleTimeout:      120 * time.Millisecond,
-		maxIdlePerKey:    4,
-		sweepInterval:    30 * time.Millisecond,
-	})
-	defer pool.closeAll()
-
-	opts, logPath, _, _ := poolCLIOptions(t, "codex", "normal")
-	if _, err := executeCodexWithPool(context.Background(), opts, makeTaggedRequest(t, "model-1", "s", "first", false), pool); err != nil {
-		t.Fatal(err)
-	}
-	events1 := readPoolEvents(t, logPath)
-	pid1 := events1[0].PID
-	ws1 := events1[0].Workspace
-	if pool.idleCount() != 1 {
-		t.Fatalf("idleCount = %d, want 1", pool.idleCount())
-	}
-
-	waitCondition(t, 3*time.Second, "idle timeout eviction", func() bool {
-		return pool.idleCount() == 0 && pidGone(pid1) && pathGone(ws1)
-	})
-
-	if _, err := executeCodexWithPool(context.Background(), opts, makeTaggedRequest(t, "model-1", "s", "second", false), pool); err != nil {
-		t.Fatal(err)
-	}
-	pids := distinctPIDs(readPoolEvents(t, logPath), "initialize")
-	if len(pids) != 2 || pids[0] == pids[1] {
-		t.Fatalf("expected fresh worker after idle timeout, got %v", pids)
+func awaitError(t *testing.T, done <-chan error, limit time.Duration) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(limit):
+		t.Fatal("turn did not return")
+		return nil
 	}
 }
 
-func TestCodexPoolCloseIdleVsCloseAll(t *testing.T) {
-	t.Cleanup(CloseAllPools)
-
-	t.Run("close_all_invalidates_inflight_and_reaps_idle", func(t *testing.T) {
-		CloseAllPools()
-		opts, logPath, readyPath, _ := poolCLIOptions(t, "codex", "normal")
-		gateFile := filepath.Join(t.TempDir(), "release-turn")
-
-		// Warm 2 workers concurrently so 2 are idle.
-		var wg sync.WaitGroup
-		for i := 0; i < 2; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				_, _ = Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s", fmt.Sprintf("SLOW:w%d", idx), false))
-			}(i)
-		}
-		wg.Wait()
-		if defaultCodexPool.idleCount() != 2 {
-			t.Fatalf("expected 2 idle workers, got %d", defaultCodexPool.idleCount())
-		}
-
-		// Borrow 1 worker into an in-flight turn blocked on gateFile; 1 worker stays idle.
-		done := make(chan error, 1)
-		go func() {
-			_, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s", "WAIT_FILE:"+gateFile, false))
-			done <- err
-		}()
-		inflightPID := waitForChild(t, readyPath, done)
-
-		// Find the other (idle) PID + workspace.
-		events := readPoolEvents(t, logPath)
-		var idlePID int
-		var idleWS, inflightWS string
-		for _, ev := range events {
-			if ev.Event == "initialize" {
-				if ev.PID == inflightPID {
-					inflightWS = ev.Workspace
+func TestCodexPoolClose(t *testing.T) {
+	for _, mode := range []string{"idle", "all", "all-with-cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPoolFixture(t, "codex", "normal", defaultCodexPool)
+			f.burst(2, "SLOW:warm-", 1, true)
+			f.idle(2)
+			gate := filepath.Join(f.root, "release-turn")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			turn := f.background(ctx, "WAIT_FILE:"+gate)
+			active := f.initialized(waitForChild(t, f.ready, turn))
+			pids := f.pids("initialize", 2)
+			idlePID := pids[0]
+			if active.PID == idlePID {
+				idlePID = pids[1]
+			}
+			idle := f.initialized(idlePID)
+			closed := make(chan error, 1)
+			go func() {
+				if mode == "idle" {
+					CloseIdlePools()
 				} else {
-					idlePID = ev.PID
-					idleWS = ev.Workspace
+					CloseAllPools()
+				}
+				closed <- nil
+			}()
+			waitCondition(t, 3*time.Second, "idle worker cleanup", idle.gone)
+			if mode == "idle" {
+				must(t, awaitError(t, closed, 3*time.Second))
+			} else {
+				select {
+				case <-closed:
+					t.Fatal("CloseAllPools returned while turn was active")
+				default:
 				}
 			}
-		}
-
-		closeDone := make(chan struct{})
-		go func() {
-			CloseAllPools()
-			close(closeDone)
-		}()
-		waitCondition(t, 3*time.Second, "CloseAllPools idle worker reap", func() bool {
-			return pidGone(idlePID) && pathGone(idleWS)
+			if mode == "all-with-cancel" {
+				cancel()
+				requireBridgeError(t, awaitError(t, turn, 9*time.Second), "codex_cancelled")
+			} else {
+				testFile(t, gate, "go", 0o600)
+				must(t, awaitError(t, turn, 9*time.Second))
+			}
+			if mode == "idle" {
+				f.idle(1)
+				out := f.turn("s", "reuse-after-close-idle")
+				check(t, strings.Contains(out, fmt.Sprintf("pid=%d", active.PID)), "worker was not reused: %s", out)
+			} else {
+				must(t, awaitError(t, closed, 3*time.Second))
+				f.idle(0)
+				check(t, active.gone(), "active worker survived CloseAllPools: %+v", active)
+			}
 		})
-		// CloseAllPools MUST still be waiting for the active in-flight worker to finish tearing down.
-		select {
-		case <-closeDone:
-			t.Fatal("CloseAllPools returned before in-flight worker finished teardown")
-		default:
-		}
-
-		// Unblock in-flight turn; it must complete cleanly and self-destruct before CloseAllPools returns.
-		testFile(t, gateFile, "go", 0o600)
-		if err := <-done; err != nil {
-			t.Fatalf("in-flight turn failed: %v", err)
-		}
-		select {
-		case <-closeDone:
-		case <-time.After(3 * time.Second):
-			t.Fatal("CloseAllPools did not return after in-flight worker finished")
-		}
-		if defaultCodexPool.idleCount() != 0 || !pidGone(inflightPID) || !pathGone(inflightWS) {
-			t.Fatalf("CloseAllPools returned before in-flight worker cleaned up: idle=%d pidGone=%v pathGone=%v",
-				defaultCodexPool.idleCount(), pidGone(inflightPID), pathGone(inflightWS))
-		}
-	})
-
-	t.Run("close_idle_preserves_inflight_repooling", func(t *testing.T) {
-		CloseAllPools()
-		opts, logPath, readyPath, _ := poolCLIOptions(t, "codex", "normal")
-		gateFile := filepath.Join(t.TempDir(), "release-turn")
-
-		var wg sync.WaitGroup
-		for i := 0; i < 2; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				_, _ = Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s", fmt.Sprintf("SLOW:w%d", idx), false))
-			}(i)
-		}
-		wg.Wait()
-
-		done := make(chan error, 1)
-		go func() {
-			_, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s", "WAIT_FILE:"+gateFile, false))
-			done <- err
-		}()
-		inflightPID := waitForChild(t, readyPath, done)
-
-		var idlePID int
-		for _, ev := range readPoolEvents(t, logPath) {
-			if ev.Event == "initialize" && ev.PID != inflightPID {
-				idlePID = ev.PID
-			}
-		}
-
-		CloseIdlePools()
-		if !pidGone(idlePID) {
-			t.Fatalf("CloseIdlePools did not reap idle worker %d", idlePID)
-		}
-
-		testFile(t, gateFile, "go", 0o600)
-		if err := <-done; err != nil {
-			t.Fatalf("in-flight turn failed: %v", err)
-		}
-		if defaultCodexPool.idleCount() != 1 {
-			t.Fatalf("expected in-flight worker to return to pool after CloseIdlePools, idleCount=%d", defaultCodexPool.idleCount())
-		}
-
-		// Subsequent turn should reuse inflightPID!
-		out, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s", "reuse-after-close-idle", false))
-		if err != nil || !strings.Contains(out, fmt.Sprintf("pid=%d", inflightPID)) {
-			t.Fatalf("expected reuse of pid=%d, got out=%q err=%v", inflightPID, out, err)
-		}
-		CloseAllPools()
-	})
-}
-
-func TestCodexPoolUnknownFeatureFallbackAndReuse(t *testing.T) {
-	t.Cleanup(CloseAllPools)
-	CloseAllPools()
-	opts, logPath, _, _ := poolCLIOptions(t, "codex", "unknown-feature")
-
-	out1, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s1", "first", false))
-	if err != nil || !strings.HasPrefix(out1, "first|s1|") {
-		t.Fatalf("first turn failed: %q %v", out1, err)
-	}
-	out2, err := Execute(context.Background(), opts, makeTaggedRequest(t, "model-1", "s2", "second", false))
-	if err != nil || !strings.HasPrefix(out2, "second|s2|") {
-		t.Fatalf("second turn failed: %q %v", out2, err)
-	}
-	events := readPoolEvents(t, logPath)
-	if got := countEvents(events, "initialize"); got != 1 {
-		t.Fatalf("initialize count = %d, want 1 (unknown-feature attempt exited before initialize, turn 2 reused worker)", got)
-	}
-	if got := countEvents(events, "turn/start"); got != 2 {
-		t.Fatalf("turn/start count = %d, want 2", got)
-	}
-	pids := distinctPIDs(events, "turn/start")
-	if len(pids) != 1 {
-		t.Fatalf("expected single reused worker PID after feature exclusion, got %v", pids)
 	}
 }
 
-func TestCodexPoolCloseAllWaitsForActiveErrorDestroyAndConcurrentReapStress(t *testing.T) {
-	t.Cleanup(CloseAllPools)
-	CloseAllPools()
-
-	// 1. Active worker failing via codex.go error-destroy path (context cancel during turn):
-	// CloseAllPools MUST wait until the errored worker's subprocess & workspace are 100% gone.
-	opts, logPath, readyPath, _ := poolCLIOptions(t, "codex", "normal")
-	gateFile := filepath.Join(t.TempDir(), "never-released")
-	turnCtx, cancelTurn := context.WithCancel(context.Background())
-	defer cancelTurn()
-	done := make(chan error, 1)
-	go func() {
-		_, err := Execute(turnCtx, opts, makeTaggedRequest(t, "model-1", "s", "WAIT_FILE:"+gateFile, false))
-		done <- err
-	}()
-	activePID := waitForChild(t, readyPath, done)
-	var activeWS string
-	for _, ev := range readPoolEvents(t, logPath) {
-		if ev.Event == "initialize" && ev.PID == activePID {
-			activeWS = ev.Workspace
-		}
-	}
-
-	closeDone := make(chan struct{})
-	go func() {
-		CloseAllPools()
-		close(closeDone)
-	}()
-	time.Sleep(40 * time.Millisecond)
-	select {
-	case <-closeDone:
-		t.Fatal("CloseAllPools returned while active worker was still running")
-	default:
-	}
-
-	// Cancel in-flight turn -> enters codex.go destroyActive error path -> CloseAllPools waits for full reap.
-	cancelTurn()
-	if err := <-done; err == nil {
-		t.Fatal("expected cancelled turn error")
-	}
-	select {
-	case <-closeDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("CloseAllPools hung waiting for cancelled active worker")
-	}
-	if !pidGone(activePID) || !pathGone(activeWS) {
-		t.Fatalf("errored active worker leaked after CloseAllPools returned: pidGone=%v pathGone=%v",
-			pidGone(activePID), pathGone(activeWS))
-	}
-
-	// 2. Concurrent release / max-uses eviction / CloseIdlePools / CloseAllPools stress under -race
-	// (no WaitGroup Add/Wait panic, zero leaks).
-	stressPool := newCodexWorkerPool(codexPoolConfig{
-		maxUsesPerWorker: 1, // force every release into async reaping path
-		idleTimeout:      time.Minute,
-		maxIdlePerKey:    4,
-		sweepInterval:    50 * time.Millisecond,
-	})
-	optsStress, _, _, _ := poolCLIOptions(t, "codex", "normal")
+func TestCodexPoolConcurrentReaping(t *testing.T) {
+	cfg := defaultCodexPoolConfig()
+	cfg.maxUsesPerWorker, cfg.sweepInterval = 1, 50*time.Millisecond
+	f := newPoolFixture(t, "codex", "normal", newCodexWorkerPool(cfg))
 	var wg sync.WaitGroup
-	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			for j := 0; j < 2; j++ {
-				_, _ = executeCodexWithPool(context.Background(), optsStress, makeTaggedRequest(t, "model-1", "s", fmt.Sprintf("stress-%d-%d", idx, j), false), stressPool)
-			}
-		}(i)
-	}
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() { f.burst(6, "stress-", 2, false) })
+	wg.Go(func() {
 		for range 5 {
-			stressPool.closeIdle()
+			f.pool.closeIdle()
 			time.Sleep(10 * time.Millisecond)
 		}
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		time.Sleep(25 * time.Millisecond)
-		stressPool.closeAll()
-	}()
+		f.pool.closeAll()
+	})
 	wg.Wait()
-	stressPool.closeAll()
-	if stressPool.idleCount() != 0 {
-		t.Fatalf("stressPool leaked idle workers: %d", stressPool.idleCount())
-	}
+	f.pool.closeAll()
+	f.idle(0)
 }

@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
@@ -41,11 +40,16 @@ type AgentError struct {
 func (e *AgentError) Error() string { return e.Code }
 func agentError(code string) error  { return &AgentError{Code: code, Status: 409} }
 
-func getenv(env func(string) string) func(string) string {
+func firstEnv(env func(string) string, names []string) string {
 	if env == nil {
-		return os.Getenv
+		env = os.Getenv
 	}
-	return env
+	for _, name := range names {
+		if value := env(name); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func CurrentSessionModel(kind, home string, environ func(string) string) (*SessionModel, error) {
@@ -56,13 +60,7 @@ func CurrentSessionModel(kind, home string, environ func(string) string) (*Sessi
 	} else if kind != HostCodex {
 		return nil, nil
 	}
-	var identity string
-	for _, name := range names {
-		identity = getenv(environ)(name)
-		if identity != "" {
-			break
-		}
-	}
+	identity := firstEnv(environ, names)
 	if identity == "" || utf8.RuneCountInString(identity) > 128 {
 		return nil, nil
 	}
@@ -135,106 +133,40 @@ func hasSessionSidecars(path string) (bool, error) {
 	return present, nil
 }
 
-func copyClosedSessionDB(path, target string) error {
-	source, err := openRegular(path)
-	if err != nil {
-		return err
-	}
-	defer source.Close()
-	before, err := source.Stat()
-	if err != nil {
-		return err
-	}
-	changed := errors.New("session database changed during copy")
-	present, err := hasSessionSidecars(path)
-	if err != nil {
-		return err
-	}
-	if present {
-		return changed
-	}
-	dest, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.CopyN(dest, source, before.Size())
-	if err := errors.Join(copyErr, dest.Close()); err != nil {
-		return err
-	}
-	present, err = hasSessionSidecars(path)
-	if err != nil {
-		return err
-	}
-	current, err := openRegular(path)
-	if err != nil {
-		return err
-	}
-	defer current.Close()
-	after, err := current.Stat()
-	if err != nil {
-		return err
-	}
-	if present || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return changed
-	}
-	return nil
-}
-
 func lookupSession(path, identity string) (*SessionModel, error) {
-	path, snapshot, err := sqliteSessionPath(path)
-	if err != nil {
-		return nil, err
-	}
-	if snapshot {
-		// SQLite can create WAL sidecars during a read-only open. Confine
-		// those files to a private copy when the source has no sidecars.
-		dir, err := os.MkdirTemp("", "agent-session-")
+	return ReadHostSessionDB(path, func(db *sql.DB) (*SessionModel, error) {
+		columns, err := sessionColumns(db)
+		if err != nil || !slices.Contains(columns, "id") {
+			return nil, err
+		}
+		var fields []string
+		for _, field := range []string{"model", "model_provider", "reasoning_effort", "service_tier"} {
+			if slices.Contains(columns, field) {
+				fields = append(fields, field)
+			}
+		}
+		selected := strings.Join(append([]string{"id"}, fields...), ",")
+		cells := make([]sql.NullString, len(fields)+1)
+		args := make([]any, len(cells))
+		for i := range cells {
+			args[i] = &cells[i]
+		}
+		err = db.QueryRow("SELECT "+selected+" FROM threads WHERE id = ? COLLATE BINARY LIMIT 1", identity).Scan(args...)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}
-		defer os.RemoveAll(dir)
-		target := filepath.Join(dir, "state.sqlite")
-		if err := copyClosedSessionDB(path, target); err != nil {
-			return nil, err
+		values := map[string]string{}
+		for i, name := range fields {
+			if cells[i+1].Valid {
+				values[name] = cells[i+1].String
+			}
 		}
-		path = target
-	}
-	db, err := openSessionDB(path, false)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	columns, err := sessionColumns(db)
-	if err != nil || !slices.Contains(columns, "id") {
-		return nil, err
-	}
-	var fields []string
-	for _, field := range []string{"model", "model_provider", "reasoning_effort", "service_tier"} {
-		if slices.Contains(columns, field) {
-			fields = append(fields, field)
-		}
-	}
-	selected := strings.Join(append([]string{"id"}, fields...), ",")
-	cells := make([]sql.NullString, len(fields)+1)
-	args := make([]any, len(cells))
-	for i := range cells {
-		args[i] = &cells[i]
-	}
-	err = db.QueryRow("SELECT "+selected+" FROM threads WHERE id = ? COLLATE BINARY LIMIT 1", identity).Scan(args...)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	values := map[string]string{}
-	for i, name := range fields {
-		if cells[i+1].Valid {
-			values[name] = cells[i+1].String
-		}
-	}
-	return &SessionModel{Model: values["model"], Provider: values["model_provider"], SessionID: identity,
-		ReasoningEffort: values["reasoning_effort"], ServiceTier: values["service_tier"], fields: values}, nil
+		return &SessionModel{Model: values["model"], Provider: values["model_provider"], SessionID: identity,
+			ReasoningEffort: values["reasoning_effort"], ServiceTier: values["service_tier"], fields: values}, nil
+	})
 }
 
 func sessionColumns(db *sql.DB) ([]string, error) {
@@ -268,11 +200,7 @@ func ReadModelDefaults(kind, home string, opts ModelDefaultsOptions) (ModelDefau
 			name = "traecli.toml"
 			out.Provider = "trae"
 		}
-		raw, e := SafeReadFile(filepath.Join(home, name), configLimit)
-		if e != nil {
-			return ModelDefaults{}, invalid
-		}
-		doc, err = ParseTOML(raw)
+		doc, err = readConfig(filepath.Join(home, name), configLimit, ParseTOML)
 		if err != nil {
 			return ModelDefaults{}, invalid
 		}
@@ -314,8 +242,8 @@ func ReadModelDefaults(kind, home string, opts ModelDefaultsOptions) (ModelDefau
 		if kind == HostAntigravity {
 			path = agySettings(home)
 		}
-		raw, e := SafeReadFile(path, configLimit)
-		if e != nil || json.Unmarshal(raw, &doc) != nil || doc == nil {
+		doc, err = readConfig(path, configLimit, jsonConfig[map[string]any])
+		if err != nil || doc == nil {
 			return ModelDefaults{}, invalid
 		}
 		if kind == HostPi {
@@ -415,11 +343,11 @@ func executableStat(path string) (executableIdentity, error) {
 	if err != nil {
 		return executableIdentity{}, err
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
+	id, ok := unixFileIdentity(info)
 	if !ok {
 		return executableIdentity{}, errors.New("executable metadata unavailable")
 	}
-	return executableIdentity{uint64(stat.Dev), uint64(stat.Ino), info.Size(), info.ModTime().UnixNano()}, nil
+	return executableIdentity{id[0], id[1], info.Size(), info.ModTime().UnixNano()}, nil
 }
 
 func BridgeRuntimeFingerprint(kind, executable, home string, extensionBytes []byte, opts ModelDefaultsOptions) (string, error) {

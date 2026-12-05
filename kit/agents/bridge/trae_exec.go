@@ -2,12 +2,11 @@ package bridge
 
 import (
 	"context"
-	"errors"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 // This release's native execute path respects the exec and wait deny list.
@@ -42,21 +41,19 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 		}
 	}
 
-	w, err := createWorkspace(opts, "codex")
-	if err != nil {
-		return "", fault("codex_process_unavailable", 503)
-	}
-	remove := true
-	defer func() {
-		if remove {
-			_ = os.RemoveAll(w.root)
-		}
-	}()
-	remove, err = checkTraeExecVersion(ctx, opts, key, w, reqClock)
+	w, err := createWorkspace(opts, "codex", "codex_process_unavailable")
 	if err != nil {
 		return "", err
 	}
-	auth, _, err := readCodexAuth(opts)
+	defer func() {
+		if !w.close(&err) {
+			out = ""
+		}
+	}()
+	if err := checkTraeExecVersion(ctx, opts, key, &w, reqClock); err != nil {
+		return "", err
+	}
+	auth, err := agents.SafeReadFile(codexAuthPath(opts), 1<<20)
 	if err != nil {
 		return "", fault("codex_authentication_required", 409)
 	}
@@ -64,7 +61,7 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 	if err := os.Mkdir(cli, 0o700); err != nil {
 		return "", fault("codex_process_unavailable", 503)
 	}
-	if err := writePrivate(filepath.Join(cli, "auth.json"), auth, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cli, "auth.json"), auth, 0o600); err != nil {
 		return "", fault("codex_authentication_required", 409)
 	}
 
@@ -72,35 +69,27 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 	instructions := filepath.Join(w.root, "instructions.txt")
 	config := "minimal_mode = true\nharness_mode = \"codex\"\napproval_policy = \"never\"\nmodel_instructions_file = " + encodeJSON(instructions) + "\n"
 	system := "Complete only this isolated model request. Return only the JSON object constrained by the output schema, without Markdown. For a text envelope put the answer in its text field. Required output schema: " + encodeJSON(req.TransportSchema) + "\n\n" + req.System
-	for path, body := range map[string][]byte{
+	if err := writeWorkspaceFiles(map[string][]byte{
 		filepath.Join(w.private, "traecli.toml"): append([]byte(config), codexConfig(opts, "trae", w.task, features)...),
 		schema:                                   []byte(encodeJSON(req.TransportSchema)),
 		instructions:                             []byte(system),
-	} {
-		if err := writePrivate(path, body, 0o600); err != nil {
-			return "", fault("codex_process_unavailable", 503)
-		}
+	}); err != nil {
+		return "", fault("codex_process_unavailable", 503)
 	}
-	t, err := startTransport(ctx, reqClock, false, opts, w, "codex", []string{
+	t, err := w.start(ctx, reqClock, false, opts, "codex", []string{
 		"exec", "--strict-config", "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--json",
 		"--disallowed-tool", "exec", "--disallowed-tool", "wait",
 		"--output-schema", schema, "-",
-	}, codexEnvironment(w, opts), 8<<20, 64<<20)
+	}, 8<<20, 64<<20)
 	if err != nil {
 		return "", err
 	}
-	defer func() {
-		if !t.cleanup(&err) {
-			remove = false
-			out = ""
-		}
-	}()
 	if err := t.write(ctx, reqClock, []byte(req.Prompt+"\n"), true); err != nil {
 		return "", err
 	}
 	// The native exec entry reads its sole user prompt to EOF.
 	if err := t.process.Stdin.Close(); err != nil {
-		return "", t.ioError(err)
+		return "", t.failure(err)
 	}
 	var turn traeExecTurn
 	for {
@@ -119,8 +108,8 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 			reqClock.Touch()
 		}
 	}
-	if err := waitForDone(ctx, reqClock, t.process.done); err != nil {
-		return "", t.ioError(err)
+	if err := t.process.wait(ctx, reqClock); err != nil {
+		return "", t.failure(err)
 	}
 	if !turn.finished {
 		return "", t.fault("codex_model_failed")
@@ -131,16 +120,10 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 	return t.validateOutput(ctx, reqClock, turn.final, req)
 }
 
-func checkTraeExecVersion(ctx context.Context, opts ExecOptions, key featureKey, w workspace, clock *ActivityClock) (clean bool, err error) {
-	defer func() {
-		if !errors.Is(err, ErrCleanupUnknown) {
-			if budgetErr := preflightFailure(ctx, clock, "codex"); budgetErr != nil {
-				err = budgetErr
-			}
-		}
-	}()
+func checkTraeExecVersion(ctx context.Context, opts ExecOptions, key featureKey, w *workspace, clock *ActivityClock) (err error) {
+	defer preserveProbeBudget(ctx, clock, &err)
 	if err := preflightFailure(ctx, clock, "codex"); err != nil {
-		return true, err
+		return err
 	}
 	featureCache.Lock()
 	version := ""
@@ -148,45 +131,25 @@ func checkTraeExecVersion(ctx context.Context, opts ExecOptions, key featureKey,
 		version = elem.Value.(*featureEntry).traeExecVersion
 	}
 	featureCache.Unlock()
-	if version != "" {
-		return true, requireTraeExecVersion(version)
-	}
-
-	probe := clock.probeClock()
-	cmd := exec.Command(opts.Executable, "--version")
-	cmd.Dir, cmd.Env = w.task, codexEnvironment(w, opts)
-	p, e := startIsolatedProcess(ctx, cmd, probe, false)
-	if e != nil {
-		return true, fault("traex_tools_not_isolated", 409)
-	}
-	defer func() {
-		t := transport{kind: "codex", process: p}
-		clean = t.cleanup(&err)
-	}()
-	for i := 0; i < 8; i++ {
-		line, e := readLineWithClock(ctx, p.Stdout, probe, 256, false)
-		if e == io.EOF {
-			break
+	if version == "" {
+		failed := w.probe(ctx, opts, clock, []string{"--version"}, 256, 7*256, func(line string, index int) bool {
+			if index == 0 {
+				version = strings.TrimSpace(line)
+			}
+			return index < 7
+		}, &err)
+		if err != nil {
+			return err
 		}
-		if e != nil || i == 7 {
-			return false, fault("traex_tools_not_isolated", 409)
+		if failed {
+			return fault("traex_tools_not_isolated", 409)
 		}
-		if i == 0 {
-			version = strings.TrimSpace(string(line))
+		featureCache.Lock()
+		if elem := featureCache.entries[key]; elem != nil {
+			elem.Value.(*featureEntry).traeExecVersion = version
 		}
+		featureCache.Unlock()
 	}
-	if waitForDone(ctx, probe, p.done) != nil || p.waitErr != nil {
-		return false, fault("traex_tools_not_isolated", 409)
-	}
-	featureCache.Lock()
-	if elem := featureCache.entries[key]; elem != nil {
-		elem.Value.(*featureEntry).traeExecVersion = version
-	}
-	featureCache.Unlock()
-	return false, requireTraeExecVersion(version)
-}
-
-func requireTraeExecVersion(version string) error {
 	if version != verifiedTraeExecVersion {
 		return fault("traex_tools_not_isolated", 409)
 	}
@@ -203,13 +166,8 @@ type traeExecTurn struct {
 // unscoped turn entries; an isolated process can only run the single stdin turn.
 func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, error) {
 	kind := text(row["type"])
-	if kind != "thread.started" && t.thread == "" {
-		return false, fault("codex_event_identity_invalid")
-	}
-	if value, present := row["thread_id"]; present && kind != "thread.started" && value != t.thread {
-		return false, fault("codex_event_identity_invalid")
-	}
-	if t.finished {
+	if thread, present := row["thread_id"]; t.finished ||
+		kind != "thread.started" && (t.thread == "" || present && thread != t.thread) {
 		return false, fault("codex_event_identity_invalid")
 	}
 	switch kind {
@@ -231,7 +189,7 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 		if opts.OnTrace != nil {
 			inputTokens := traceTokenCount(object(row["usage"])["input_tokens"])
 			if inputTokens != "unknown" {
-				opts.OnTrace(TraceEvent{RequestID: opts.RequestID, BridgeKind: opts.BridgeKind, Event: "codex_token_usage",
+				opts.trace(TraceEvent{Event: "codex_token_usage",
 					LastInputTokens: inputTokens, ModelContextWindow: "unknown", AutoCompactTokenLimit: "unknown"})
 			}
 		}
@@ -240,11 +198,10 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 	case "item.started", "item.updated", "item.completed":
 		item := object(row["item"])
 		itemKind := text(item["type"])
-		tool := traeExecTool(itemKind)
-		if tool || itemKind == "model_reroute" {
-			if itemKind == "model_reroute" {
-				return false, fault("codex_model_or_permissions_changed")
-			}
+		if itemKind == "model_reroute" {
+			return false, fault("codex_model_or_permissions_changed")
+		}
+		if traeExecTool(itemKind) {
 			return false, traceRejectedItem(opts, kind, itemKind, fault("codex_unexpected_tool_execution"))
 		}
 		if failure := t.consumeItem(kind, item); failure != nil {
@@ -309,9 +266,8 @@ func traeExecTool(kind string) bool {
 }
 
 func traceRejectedItem(opts ExecOptions, method, kind string, failure *BridgeError) *BridgeError {
-	if opts.OnTrace != nil && (failure.Code == "codex_unexpected_tool_execution" || failure.Code == "codex_event_unrecognized") {
-		opts.OnTrace(TraceEvent{RequestID: opts.RequestID, BridgeKind: opts.BridgeKind, Event: "codex_item_rejected",
-			Code: failure.Code, Method: method, ItemType: kind})
+	if failure.Code == "codex_unexpected_tool_execution" || failure.Code == "codex_event_unrecognized" {
+		opts.trace(TraceEvent{Event: "codex_item_rejected", Code: failure.Code, Method: method, ItemType: kind})
 	}
 	return failure
 }

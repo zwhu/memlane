@@ -25,7 +25,12 @@ type hookEdit struct {
 	retained func(event string)
 }
 
-var hookEvents = []string{SessionStart, UserPromptSubmit, PreInvocation, PostToolUse, PostToolUseFailure, Stop, PreCompact, SessionEnd}
+var (
+	hookEvents        = []string{SessionStart, UserPromptSubmit, PreInvocation, PostToolUse, PostToolUseFailure, Stop, PreCompact, SessionEnd}
+	groupedEvents     = []string{SessionStart, UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop, PreCompact, SessionEnd}
+	ideEvents         = []string{SessionStart, UserPromptSubmit, PostToolUse, Stop}
+	antigravityEvents = []string{SessionStart, PreInvocation, PostToolUse, Stop}
+)
 
 func (e hookEdit) grouped(doc object, remove bool) error {
 	if e.host == HostTraeIDE && !remove {
@@ -53,9 +58,9 @@ func (e hookEdit) grouped(doc object, remove bool) error {
 			return err
 		}
 	}
-	installEvents := []string{SessionStart, UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop, PreCompact, SessionEnd}
+	installEvents := groupedEvents
 	if e.host == HostTraeIDE {
-		installEvents = []string{SessionStart, UserPromptSubmit, PostToolUse, Stop}
+		installEvents = ideEvents
 	}
 	if remove {
 		installEvents = nil
@@ -82,20 +87,16 @@ func (e hookEdit) antigravity(doc object, remove bool) error {
 			flat[event] = rows
 		}
 	}
-	flatEvents := slices.Collect(maps.Keys(flat))
-	if changed, err := e.events(flat, "", nil); err != nil {
+	if _, err := e.events(flat, "", nil); err != nil {
 		return err
-	} else if changed {
-		for _, event := range flatEvents {
-			if rows, exists := flat[event]; exists {
-				doc[event] = rows
-			} else {
-				delete(doc, event)
-			}
+	}
+	for _, event := range hookEvents {
+		if _, ok := doc[event].([]any); ok {
+			delete(doc, event)
 		}
 	}
+	maps.Copy(doc, flat)
 
-	installEvents := []string{SessionStart, PreInvocation, PostToolUse, Stop}
 	for _, name := range slices.Sorted(maps.Keys(doc)) {
 		group, ok := doc[name].(object)
 		if name == "hooks" || !ok {
@@ -103,7 +104,7 @@ func (e hookEdit) antigravity(doc object, remove bool) error {
 		}
 		var events []string
 		if name == "memlane" && !remove {
-			events = installEvents
+			events = antigravityEvents
 		}
 		changed, err := e.events(group, name, events)
 		if err != nil {
@@ -116,15 +117,14 @@ func (e hookEdit) antigravity(doc object, remove bool) error {
 	if remove {
 		return nil
 	}
-	if group, exists := doc["memlane"]; exists {
-		if _, ok := group.(object); !ok {
+	if existing, exists := doc["memlane"]; exists {
+		if _, ok := existing.(object); !ok {
 			return errors.New("hook named memlane already exists")
 		}
 		return nil
 	}
-	group := object{}
-	doc["memlane"] = group
-	_, err := e.events(group, "memlane", installEvents)
+	doc["memlane"] = object{}
+	_, err := e.events(doc["memlane"].(object), "memlane", antigravityEvents)
 	return err
 }
 
@@ -132,66 +132,58 @@ func (e hookEdit) antigravity(doc object, remove bool) error {
 // surviving row. Installation replaces the first matching command in place.
 func (e hookEdit) events(groups object, name string, installEvents []string) (bool, error) {
 	changed := false
-	pending := make(map[string]object, len(installEvents))
-	for _, event := range installEvents {
-		pending[event] = e.command(event)
-	}
 	for _, event := range hookEvents {
 		raw, exists := groups[event]
-		if !exists {
-			continue
-		}
 		rows, ok := raw.([]any)
-		if !ok {
+		if exists && !ok {
 			return false, fmt.Errorf("invalid %s hook list", event)
 		}
-		editCommand := func(item any) bool {
+		var command object
+		if slices.Contains(installEvents, event) {
+			command = e.command(event)
+		}
+		removeCommand := func(item any) bool {
 			row, _ := item.(object)
 			if !e.managed(row, event, name) {
 				if e.suspect(row) {
 					e.retained(event)
 				}
-				return true
-			}
-			replacement := pending[event]
-			if replacement == nil {
-				changed = true
 				return false
 			}
-			for _, key := range []string{"command", "statusMessage", "_memlane_managed"} {
-				if value, ok := replacement[key]; ok && row[key] != value {
+			if command == nil {
+				return true
+			}
+			for key, value := range command {
+				if key != "type" && row[key] != value {
 					row[key] = value
 					changed = true
 				}
 			}
-			delete(pending, event)
-			return true
+			command = nil
+			return false
 		}
-		kept := make([]any, 0, len(rows))
-		for _, row := range rows {
+		kept := slices.DeleteFunc(slices.Clone(rows), func(row any) bool {
 			group, _ := row.(object)
-			if nested, ok := group["hooks"].([]any); ok {
-				children := make([]any, 0, len(nested))
-				for _, child := range nested {
-					if editCommand(child) {
-						children = append(children, child)
-					}
-				}
-				if len(children) < len(nested) {
-					if len(children) == 0 {
-						continue
-					}
-					group["hooks"] = children
-					if len(installEvents) == 0 && group["_memlane_managed"] == marker {
-						delete(group, "_memlane_managed")
-					}
-				}
-			} else if !editCommand(row) {
-				continue
+			children, nested := group["hooks"].([]any)
+			if !nested {
+				return removeCommand(row)
 			}
-			kept = append(kept, row)
-		}
-		if len(kept) != len(rows) {
+			remaining := slices.DeleteFunc(slices.Clone(children), removeCommand)
+			if len(remaining) == len(children) {
+				return false
+			}
+			changed = true
+			group["hooks"] = remaining
+			if len(installEvents) == 0 && group["_memlane_managed"] == marker {
+				delete(group, "_memlane_managed")
+			}
+			return len(remaining) == 0
+		})
+		if command != nil {
+			groups[event] = append(kept, e.newRow(event, command))
+			changed = true
+		} else if len(kept) != len(rows) {
+			changed = true
 			if len(kept) == 0 {
 				delete(groups, event)
 			} else {
@@ -199,37 +191,17 @@ func (e hookEdit) events(groups object, name string, installEvents []string) (bo
 			}
 		}
 	}
-	for _, event := range installEvents {
-		if command := pending[event]; command != nil {
-			rows, _ := groups[event].([]any)
-			groups[event] = append(rows, e.newRow(event, command))
-			changed = true
-		}
-	}
 	return changed, nil
 }
 
-func hookStatusMessage(host, event string) string {
-	if host != HostCodex && host != HostTraeX {
-		return ""
-	}
-	switch event {
-	case SessionStart:
-		return "Memlane · 会话恢复"
-	case UserPromptSubmit:
-		return "Memlane · 记忆召回"
-	case PostToolUse:
-		return "Memlane · 记录工具调用"
-	case PostToolUseFailure:
-		return "Memlane · 记录工具失败"
-	case Stop:
-		return "Memlane · 保存本轮对话"
-	case PreCompact:
-		return "Memlane · 压缩前锚定记忆"
-	case SessionEnd:
-		return "Memlane · 会话结束整理"
-	}
-	return ""
+var hookStatusMessages = map[string]string{
+	SessionStart:       "Memlane · 会话恢复",
+	UserPromptSubmit:   "Memlane · 记忆召回",
+	PostToolUse:        "Memlane · 记录工具调用",
+	PostToolUseFailure: "Memlane · 记录工具失败",
+	Stop:               "Memlane · 保存本轮对话",
+	PreCompact:         "Memlane · 压缩前锚定记忆",
+	SessionEnd:         "Memlane · 会话结束整理",
 }
 
 func (e hookEdit) command(event string) object {
@@ -238,8 +210,8 @@ func (e hookEdit) command(event string) object {
 		command += " --profile " + shellWord(profileArg)
 	}
 	row := object{"type": "command", "command": command}
-	if msg := hookStatusMessage(e.host, event); msg != "" {
-		row["statusMessage"] = msg
+	if e.host == HostCodex || e.host == HostTraeX {
+		putString(row, "statusMessage", hookStatusMessages[event])
 	}
 	if e.host != HostAntigravity {
 		row["_memlane_managed"] = marker
@@ -286,13 +258,14 @@ func (e hookEdit) suspect(row object) bool {
 		return false
 	}
 	program := tokens[0].text
-	if strings.EqualFold(filepath.Base(program), "memlane") {
+	name := filepath.Base(program)
+	if strings.EqualFold(name, "memlane") {
 		return len(tokens) > 1 && tokens[1].text == "hook"
 	}
-	if strings.EqualFold(filepath.Base(program), "memlane-hook") {
+	if strings.EqualFold(name, "memlane-hook") {
 		return true
 	}
-	if pythonExecutable.MatchString(filepath.Base(program)) && len(tokens) > 1 {
+	if pythonExecutable.MatchString(name) && len(tokens) > 1 {
 		script := tokens[1].text
 		if script == "-B" && len(tokens) > 2 {
 			script = tokens[2].text
@@ -301,10 +274,5 @@ func (e hookEdit) suspect(row object) bool {
 			return true
 		}
 	}
-	for _, name := range legacyNames {
-		if strings.Contains(program, "/"+name+"/") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(legacyNames, func(name string) bool { return strings.Contains(program, "/"+name+"/") })
 }

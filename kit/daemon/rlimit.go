@@ -10,8 +10,6 @@ import (
 // daemon and its managed child processes (such as the Cognee/LanceDB runner).
 const DefaultTargetNoFileLimit uint64 = 65536
 
-var nofileTierTargets = []uint64{16384, 10240, 4096}
-
 type rlimitPair struct {
 	Cur uint64
 	Max uint64
@@ -24,9 +22,6 @@ func planNoFileTargets(cur, hard, target, maxPerProc uint64, isInf func(uint64) 
 	if isInf != nil && isInf(cur) {
 		return nil
 	}
-	if target == 0 {
-		target = DefaultTargetNoFileLimit
-	}
 	ceiling := uint64(math.MaxUint64)
 	if hard > 0 && (isInf == nil || !isInf(hard)) {
 		ceiling = hard
@@ -34,8 +29,8 @@ func planNoFileTargets(cur, hard, target, maxPerProc uint64, isInf func(uint64) 
 	if maxPerProc > 0 {
 		ceiling = min(ceiling, maxPerProc)
 	}
-	out := make([]uint64, 0, len(nofileTierTargets)+1)
-	for _, candidate := range append([]uint64{target}, nofileTierTargets...) {
+	out := make([]uint64, 0, 4)
+	for _, candidate := range []uint64{cmp.Or(target, DefaultTargetNoFileLimit), 16384, 10240, 4096} {
 		candidate = min(candidate, ceiling)
 		if candidate > cur && !slices.Contains(out, candidate) {
 			out = append(out, candidate)
@@ -58,28 +53,22 @@ func raiseNoFileLimitWith(
 		return 0, err
 	}
 	candidates := planNoFileTargets(current.Cur, current.Max, target, maxPerProc, isInf)
-	if len(candidates) == 0 {
-		if forceCommit {
-			// Calling Setrlimit(RLIMIT_NOFILE, ...) explicitly clears Go's
-			// saved origRlimitNofile so child processes inherit the raised limit
-			// instead of being reset to macOS's 256 default by forkExec.
-			if err := setFn(current); err != nil {
-				return current.Cur, err
-			}
-		}
-		return current.Cur, nil
+	if len(candidates) == 0 && forceCommit {
+		// An explicit Setrlimit clears Go's saved origRlimitNofile so forkExec
+		// does not reset the child's soft limit back to the launch-time value.
+		return current.Cur, setFn(current)
 	}
 
 	var lastErr error
 	for _, candidate := range candidates {
-		if err := setFn(rlimitPair{Cur: candidate, Max: current.Max}); err == nil {
-			if after, readErr := getFn(); readErr == nil {
-				return after.Cur, nil
-			}
-			return candidate, nil
-		} else {
-			lastErr = err
+		lastErr = setFn(rlimitPair{Cur: candidate, Max: current.Max})
+		if lastErr != nil {
+			continue
 		}
+		if after, err := getFn(); err == nil {
+			return after.Cur, nil
+		}
+		return candidate, nil
 	}
 	return current.Cur, lastErr
 }

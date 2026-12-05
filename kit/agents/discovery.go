@@ -113,14 +113,20 @@ var hostSpecs = []HostSpec{
 }
 
 func HostSpecification(kind HostKind) (HostSpec, bool) {
-	for _, spec := range hostSpecs {
-		if spec.Kind != kind {
-			continue
-		}
+	spec, ok := hostSpecification(kind)
+	if ok {
 		spec.Commands = slices.Clone(spec.Commands)
 		spec.Apps = slices.Clone(spec.Apps)
 		spec.ProfileEnvironment = slices.Clone(spec.ProfileEnvironment)
-		return spec, true
+	}
+	return spec, ok
+}
+
+func hostSpecification(kind string) (HostSpec, bool) {
+	for _, spec := range hostSpecs {
+		if spec.Kind == kind {
+			return spec, true
+		}
 	}
 	return HostSpec{}, false
 }
@@ -251,13 +257,11 @@ func profileDir(spec HostSpec, opts DiscoveryOptions) string {
 	if p := opts.RuntimeOverrides[spec.Kind].ProfileDir; p != "" {
 		return p
 	}
-	for _, key := range spec.ProfileEnvironment {
-		if value := opts.Environ(key); value != "" {
-			if strings.HasPrefix(value, "~/") && opts.Home != "" {
-				return filepath.Join(opts.Home, value[2:])
-			}
-			return value
+	if value := firstEnv(opts.Environ, spec.ProfileEnvironment); value != "" {
+		if strings.HasPrefix(value, "~/") && opts.Home != "" {
+			return filepath.Join(opts.Home, value[2:])
 		}
+		return value
 	}
 	if spec.Kind == "opencode" {
 		if dir := opts.Environ("XDG_CONFIG_HOME"); dir != "" {
@@ -336,33 +340,28 @@ func checkedOverride(path string) string {
 }
 
 func DetectExecutable(kind, override string, opts DiscoveryOptions) string {
+	spec, ok := hostSpecification(kind)
+	if !ok {
+		return ""
+	}
 	if override == "" {
 		override = opts.RuntimeOverrides[kind].Executable
 	}
 	if override != "" {
-		if !slices.Contains(AllowedKinds(), kind) {
-			return ""
-		}
 		return checkedOverride(override)
 	}
 	opts = normalizeDiscovery(opts)
-	for _, spec := range hostSpecs {
-		if spec.Kind == kind {
-			return detectHostInstallation(spec, opts.AppDirs, opts.LookPath, opts.Home).Executable
-		}
-	}
-	return ""
+	return detectHostInstallation(spec, opts.AppDirs, opts.LookPath, opts.Home).Executable
 }
 
 func DefaultProfileDir(kind string, opts DiscoveryOptions) string {
+	spec, ok := hostSpecification(kind)
+	if !ok {
+		return ""
+	}
 	opts = normalizeDiscovery(opts)
 	opts.RuntimeOverrides = nil
-	for _, spec := range hostSpecs {
-		if spec.Kind == kind {
-			return profileDir(spec, opts)
-		}
-	}
-	return ""
+	return profileDir(spec, opts)
 }
 
 func ResolveHostRuntime(kind string, opts DiscoveryOptions) HostRuntime {

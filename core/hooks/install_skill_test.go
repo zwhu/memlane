@@ -14,29 +14,23 @@ import (
 func TestInstallAndUninstallHostSkillProtectsUserEdits(t *testing.T) {
 	opts := SkillInstallOptions{HomeDir: t.TempDir(), DryRun: true}
 	res, err := InstallHostSkill(opts)
-	if err != nil || res.Action != "created" || res.Path != filepath.Join(opts.HomeDir, ".agents", "skills", "memlane-recall", "SKILL.md") {
-		t.Fatalf("preview = %+v, %v", res, err)
-	}
-	if _, err := os.Stat(res.Path); !os.IsNotExist(err) {
-		t.Fatalf("dry run wrote skill: %v", err)
-	}
+	reject(t, err != nil || res.Action != "created" || res.Path != filepath.Join(opts.HomeDir, ".agents", "skills", "memlane-recall", "SKILL.md"), "preview = %+v, %v", res, err)
+	expectMissingFile(t, os.Stat, res.Path)
 	opts.DryRun = false
 	checkAction := func(operation func(SkillInstallOptions) (SkillInstallResult, error), want string) SkillInstallResult {
 		t.Helper()
 		got, err := operation(opts)
-		if err != nil || got.Action != want {
-			t.Fatalf("skill action = %+v, %v, want %s", got, err, want)
-		}
+		reject(t, err != nil || got.Action != want, "skill action = %+v, %v, want %s", got, err, want)
 		return got
 	}
 	checkAction(InstallHostSkill, "created")
 	checkAction(InstallHostSkill, "unchanged")
 	v0, err := os.ReadFile("testdata/memlane-recall-v0.md")
-	syncMust(t, err)
+	requireOK(t, err)
 	v1, err := os.ReadFile("testdata/memlane-recall-v1.md")
-	syncMust(t, err)
+	requireOK(t, err)
 	v2, err := os.ReadFile("testdata/memlane-recall-v2.md")
-	syncMust(t, err)
+	requireOK(t, err)
 	const v2SHA256 = "d76393e11474f65294909eac9f01bcedd8e4fea08920d47611ec480780ae6902"
 	if got := fmt.Sprintf("%x", sha256.Sum256(v2)); got != v2SHA256 {
 		t.Fatalf("frozen v2 skill digest = %s, want %s", got, v2SHA256)
@@ -48,16 +42,12 @@ func TestInstallAndUninstallHostSkillProtectsUserEdits(t *testing.T) {
 	assertContent := func(want []byte) {
 		t.Helper()
 		got, err := os.ReadFile(res.Path)
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("skill content changed: %v", err)
-		}
+		reject(t, err != nil || !bytes.Equal(got, want), "skill content changed: %v", err)
 	}
 	for version, original := range [][]byte{v0, v1, v2} {
-		syncMust(t, os.WriteFile(res.Path, original, 0o644))
+		requireOK(t, os.WriteFile(res.Path, original, 0o644))
 		updated := checkAction(InstallHostSkill, "updated")
-		if updated.PreviousVersion != version || updated.Version != MemlaneRecallSkillVersion {
-			t.Fatalf("unexpected upgrade: %+v", updated)
-		}
+		reject(t, updated.PreviousVersion != version || updated.Version != MemlaneRecallSkillVersion, "unexpected upgrade: %+v", updated)
 		assertContent(current)
 		checkAction(InstallHostSkill, "unchanged")
 	}
@@ -69,22 +59,18 @@ func TestInstallAndUninstallHostSkillProtectsUserEdits(t *testing.T) {
 		"marker in body":          []byte("---\nname: memlane-recall\n---\nmanaged-by: memlane\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			syncMust(t, os.WriteFile(res.Path, content, 0o644))
+			requireOK(t, os.WriteFile(res.Path, content, 0o644))
 			for _, operation := range []func(SkillInstallOptions) (SkillInstallResult, error){InstallHostSkill, UninstallHostSkill} {
 				got, err := operation(opts)
-				if err != nil || got.Action != "skipped_user_modified" {
-					t.Fatalf("edited skill = %+v, %v", got, err)
-				}
+				reject(t, err != nil || got.Action != "skipped_user_modified", "edited skill = %+v, %v", got, err)
 				assertContent(content)
 			}
 		})
 	}
 	for _, original := range [][]byte{v0, v1, v2, current} {
-		syncMust(t, os.WriteFile(res.Path, original, 0o644))
+		requireOK(t, os.WriteFile(res.Path, original, 0o644))
 		checkAction(UninstallHostSkill, "removed")
-		if _, err := os.Stat(res.Path); !os.IsNotExist(err) {
-			t.Fatalf("official skill remains: %v", err)
-		}
+		expectMissingFile(t, os.Stat, res.Path)
 	}
 }
 
@@ -108,13 +94,11 @@ func TestParseSkillFrontmatter(t *testing.T) {
 
 func TestInstallHostSkillRejectsLinkedAncestor(t *testing.T) {
 	home, external := t.TempDir(), t.TempDir()
-	syncMust(t, os.Symlink(external, filepath.Join(home, ".agents")))
+	requireOK(t, os.Symlink(external, filepath.Join(home, ".agents")))
 	if _, err := InstallHostSkill(SkillInstallOptions{HomeDir: home}); err == nil {
 		t.Fatal("installed Skill through a symlink")
 	}
 	files, err := os.ReadDir(external)
-	syncMust(t, err)
-	if len(files) != 0 {
-		t.Fatal("installation wrote outside the home")
-	}
+	requireOK(t, err)
+	reject(t, len(files) != 0, "installation wrote outside the home")
 }

@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
+	"maps"
 	"net/url"
 	"regexp"
 	"slices"
@@ -17,14 +17,16 @@ var errSchema = errors.New("JSON schema validation failed")
 var namedSubschemas = []string{"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"}
 var singleSubschemas = []string{"items", "contains", "not", "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems", "additionalProperties"}
 var listSubschemas = []string{"anyOf", "allOf", "oneOf", "prefixItems"}
+var schemaRefs = []string{"$ref", "$dynamicRef", "$recursiveRef"}
+var lengthBounds = []string{"minLength", "maxLength", "minItems", "maxItems"}
+var numericBounds = []string{"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}
 
 func StrictifySchema(source map[string]any) (map[string]any, error) {
 	if source == nil {
 		return nil, fault("codex_schema_invalid", 400)
 	}
-	raw, err := json.Marshal(source)
-	var root map[string]any
-	if err != nil || decode(raw, &root) != nil {
+	root := normalizedSchema(source)
+	if root == nil {
 		return nil, fault("codex_schema_invalid", 400)
 	}
 	if err := strictNode(root, 0); err != nil {
@@ -36,13 +38,10 @@ func StrictifySchema(source map[string]any) (map[string]any, error) {
 func strictNode(node map[string]any, depth int) error {
 	invalid := fault("codex_schema_invalid", 400)
 	unsupported := fault("codex_schema_unsupported", 400)
-	if depth > 64 {
+	if depth > 64 || !validKeywords(node) {
 		return invalid
 	}
-	if !validKeywords(node) {
-		return invalid
-	}
-	for _, key := range []string{"$ref", "$dynamicRef", "$recursiveRef"} {
+	for _, key := range schemaRefs {
 		if value, ok := node[key]; ok && !strings.HasPrefix(text(value), "#") {
 			return unsupported
 		}
@@ -74,65 +73,55 @@ func strictNode(node map[string]any, depth int) error {
 		}
 		node["additionalProperties"] = false
 		required := append([]any{}, array(node["required"])...)
-		seen := map[string]bool{}
+		missing := maps.Clone(properties)
 		for _, key := range required {
-			name, ok := key.(string)
-			if _, exists := properties[name]; !ok || !exists || seen[name] {
+			name := text(key)
+			if _, exists := missing[name]; !exists {
 				return invalid
 			}
-			seen[name] = true
+			delete(missing, name)
 		}
-		rest := []string{}
-		for name := range properties {
-			if !seen[name] {
-				rest = append(rest, name)
-			}
-		}
-		slices.Sort(rest)
-		for _, name := range rest {
+		for _, name := range slices.Sorted(maps.Keys(missing)) {
 			required = append(required, name)
 		}
 		node["required"] = required
 	}
-	visit := func(value any) error {
-		switch v := value.(type) {
-		case map[string]any:
-			return strictNode(v, depth+1)
-		case bool:
+	for _, group := range []struct {
+		keys     []string
+		children func(any) []any
+	}{
+		{namedSubschemas, func(raw any) []any {
+			if children := object(raw); children != nil {
+				return append([]any{}, slices.Collect(maps.Values(children))...)
+			}
 			return nil
-		default:
-			return invalid
-		}
-	}
-	for _, key := range namedSubschemas {
-		if value, ok := node[key]; ok {
-			children := object(value)
+		}},
+		{singleSubschemas, func(raw any) []any { return []any{raw} }},
+		{listSubschemas, func(raw any) []any {
+			if children := array(raw); len(children) > 0 {
+				return children
+			}
+			return nil
+		}},
+	} {
+		for _, key := range group.keys {
+			raw, present := node[key]
+			if !present {
+				continue
+			}
+			children := group.children(raw)
 			if children == nil {
 				return invalid
 			}
 			for _, child := range children {
-				if err := visit(child); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	for _, key := range singleSubschemas {
-		if child, ok := node[key]; ok {
-			if err := visit(child); err != nil {
-				return err
-			}
-		}
-	}
-	for _, key := range listSubschemas {
-		if value, ok := node[key]; ok {
-			children, ok := value.([]any)
-			if !ok || len(children) == 0 {
-				return invalid
-			}
-			for _, child := range children {
-				if err := visit(child); err != nil {
-					return err
+				switch child := child.(type) {
+				case bool:
+				case map[string]any:
+					if err := strictNode(child, depth+1); err != nil {
+						return err
+					}
+				default:
+					return invalid
 				}
 			}
 		}
@@ -142,53 +131,27 @@ func strictNode(node map[string]any, depth int) error {
 
 func validKeywords(node map[string]any) bool {
 	if raw, ok := node["type"]; ok {
-		switch v := raw.(type) {
-		case string:
-			if !validType(v) {
+		if kind, scalar := raw.(string); scalar {
+			if !validType(kind) {
 				return false
 			}
-		case []any:
-			if len(v) == 0 {
-				return false
-			}
-			seen := map[string]bool{}
-			for _, item := range v {
-				name := text(item)
-				if !validType(name) || seen[name] {
-					return false
-				}
-				seen[name] = true
-			}
-		default:
+		} else if kinds := array(raw); len(kinds) == 0 || !uniqueStrings(kinds, validType) {
 			return false
 		}
 	}
-	if raw, ok := node["required"]; ok {
-		if _, ok := raw.([]any); !ok {
-			return false
-		}
-		seen := map[string]bool{}
-		for _, item := range array(raw) {
-			key, ok := item.(string)
-			if !ok || seen[key] {
-				return false
-			}
-			seen[key] = true
-		}
+	if raw, ok := node["required"]; ok && !uniqueStrings(array(raw), nil) {
+		return false
 	}
 	if raw, ok := node["enum"]; ok && len(array(raw)) == 0 {
 		return false
 	}
 	if raw, ok := node["pattern"]; ok {
-		pattern, ok := raw.(string)
-		if !ok {
-			return false
-		}
-		if _, err := regexp.Compile(pattern); err != nil {
+		pattern, isString := raw.(string)
+		if _, err := regexp.Compile(pattern); !isString || err != nil {
 			return false
 		}
 	}
-	for _, key := range []string{"minLength", "maxLength", "minItems", "maxItems"} {
+	for _, key := range lengthBounds {
 		if raw, ok := node[key]; ok {
 			n := number(raw)
 			if n == nil || !n.IsInt() || n.Sign() < 0 {
@@ -196,10 +159,25 @@ func validKeywords(node map[string]any) bool {
 			}
 		}
 	}
-	for _, key := range []string{"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"} {
+	for _, key := range numericBounds {
 		if raw, ok := node[key]; ok && number(raw) == nil {
 			return false
 		}
+	}
+	return true
+}
+
+func uniqueStrings(values []any, valid func(string) bool) bool {
+	if values == nil {
+		return false
+	}
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		s, ok := value.(string)
+		if !ok || seen[s] || valid != nil && !valid(s) {
+			return false
+		}
+		seen[s] = true
 	}
 	return true
 }
@@ -270,7 +248,7 @@ func (v *validator) matches(schema, value any, depth int) bool {
 	if node == nil {
 		return false
 	}
-	for _, name := range []string{"$ref", "$dynamicRef", "$recursiveRef"} {
+	for _, name := range schemaRefs {
 		if ref, ok := node[name]; ok && !v.matches(v.reference(text(ref)), value, depth+1) {
 			return false
 		}
@@ -339,7 +317,7 @@ func (v *validator) matches(schema, value any, depth int) bool {
 		}
 	}
 	if n := number(value); n != nil {
-		for _, key := range []string{"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"} {
+		for _, key := range numericBounds {
 			if raw, ok := node[key]; ok {
 				bound := number(raw)
 				if bound == nil {
@@ -356,7 +334,7 @@ func (v *validator) matches(schema, value any, depth int) bool {
 }
 
 func bounds(node map[string]any, minKey, maxKey string, length int) bool {
-	n := new(big.Rat).SetInt64(int64(length))
+	n := number(length)
 	for _, key := range []string{minKey, maxKey} {
 		if raw, ok := node[key]; ok {
 			b := number(raw)
@@ -430,18 +408,18 @@ func (v *validator) list(node map[string]any, value []any, depth int) bool {
 	return true
 }
 
-func ValidateJSON(schema map[string]any, value any) error {
+func normalizedSchema(schema map[string]any) map[string]any {
 	raw, err := json.Marshal(schema)
 	var root map[string]any
-	if err != nil || decode(raw, &root) != nil || root == nil {
-		return errSchema
+	if err != nil || decode(raw, &root) != nil {
+		return nil
 	}
-	return validateDecoded(root, value)
+	return root
 }
 
-func validateDecoded(schema map[string]any, value any) error {
-	v := validator{root: schema, budget: 100000}
-	if !v.matches(schema, value, 0) || v.exhausted {
+func ValidateJSON(schema map[string]any, value any) error {
+	v := validator{root: normalizedSchema(schema), budget: 100000}
+	if !v.matches(v.root, value, 0) || v.exhausted {
 		return errSchema
 	}
 	return nil
@@ -458,13 +436,15 @@ func ValidateOutput(rawJSON string, originalSchema, transportSchema map[string]a
 	if decode([]byte(rawJSON), &value) != nil {
 		return "", errSchema
 	}
-	if ValidateJSON(transportSchema, value) != nil {
-		return "", validatedOutputError(value, transportSchema)
+	for i, schema := range []map[string]any{transportSchema, originalSchema} {
+		if i == 1 && schema == nil {
+			break
+		}
+		if ValidateJSON(schema, value) != nil {
+			return "", validatedOutputError(value, schema)
+		}
 	}
 	if originalSchema != nil {
-		if ValidateJSON(originalSchema, value) != nil {
-			return "", validatedOutputError(value, originalSchema)
-		}
 		return rawJSON, nil
 	}
 	result, ok := object(value)["text"].(string)
@@ -495,32 +475,23 @@ func invalidOutputLocation(v *validator, schema map[string]any, value any, path 
 	if depth > 8 || len(path) > 120 || v.exhausted {
 		return path
 	}
-	if properties := object(schema["properties"]); len(properties) > 0 {
-		if fields, ok := value.(map[string]any); ok {
-			keys := make([]string, 0, len(properties))
-			for key := range properties {
-				if schemaPropertyName.MatchString(key) {
-					keys = append(keys, key)
-				}
+	if fields := object(value); fields != nil {
+		properties, required := object(schema["properties"]), array(schema["required"])
+		for _, key := range slices.Sorted(maps.Keys(properties)) {
+			if !schemaPropertyName.MatchString(key) {
+				continue
 			}
-			slices.Sort(keys)
-			required := array(schema["required"])
-			for _, key := range keys {
-				nested := key
-				if path != "" {
-					nested = path + "." + key
-				}
-				child, present := fields[key]
-				if !present {
-					if slices.Contains(required, any(key)) {
-						return nested
-					}
-					continue
-				}
-				shape := object(properties[key])
-				if !v.matches(shape, child, depth+1) {
-					return invalidOutputLocation(v, shape, child, nested, depth+1)
-				}
+			nested := key
+			if path != "" {
+				nested = path + "." + key
+			}
+			child, present := fields[key]
+			shape := object(properties[key])
+			switch {
+			case !present && slices.Contains(required, any(key)):
+				return nested
+			case present && !v.matches(shape, child, depth+1):
+				return invalidOutputLocation(v, shape, child, nested, depth+1)
 			}
 		}
 	}

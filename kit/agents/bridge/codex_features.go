@@ -3,10 +3,7 @@ package bridge
 import (
 	"container/list"
 	"context"
-	"errors"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -125,70 +122,38 @@ func excludeFeature(key featureKey, name string) {
 	}
 }
 
-func codexEnvironment(w workspace, opts ExecOptions) []string {
-	if opts.BridgeKind == "traex" {
-		return w.environment(opts, "TRAE_HOME="+w.private, "TRAECLI_HOME="+filepath.Join(w.private, "cli"))
-	}
-	return w.environment(opts, "CODEX_HOME="+w.private)
-}
-
 var featureName = regexp.MustCompile(`^[a-z0-9_]+$`)
 
 func probeFeatures(ctx context.Context, opts ExecOptions, clock *ActivityClock) (supported map[string]bool, err error) {
 	defer func() {
-		if !errors.Is(err, ErrCleanupUnknown) {
-			if budgetErr := preflightFailure(ctx, clock, "codex"); budgetErr != nil {
-				supported, err = nil, budgetErr
-			}
+		preserveProbeBudget(ctx, clock, &err)
+		if err != nil {
+			supported = nil
 		}
 	}()
-	w, e := createWorkspace(opts, "probe")
+	w, e := createWorkspace(opts, "probe", "codex_process_unavailable")
 	if e != nil {
-		return nil, fault("codex_process_unavailable", 503)
+		return nil, e
 	}
-	remove := true
-	defer func() {
-		if remove {
-			_ = os.RemoveAll(w.root)
-		}
-	}()
+	defer w.close(&err)
 	if opts.BridgeKind == "traex" {
 		if e := os.Mkdir(filepath.Join(w.private, "cli"), 0o700); e != nil {
 			return nil, fault("codex_process_unavailable", 503)
 		}
 	}
-	probe := clock.probeClock()
-	cmd := exec.Command(opts.Executable, "features", "list")
-	cmd.Dir, cmd.Env = w.task, codexEnvironment(w, opts)
-	p, e := startIsolatedProcess(ctx, cmd, probe, false)
-	if e != nil {
-		return nil, nil
-	}
-	defer func() {
-		t := transport{kind: "codex", process: p}
-		remove = t.cleanup(&err)
-	}()
 	result := map[string]bool{}
-	received := 0
-	for {
-		line, e := readLineWithClock(ctx, p.Stdout, probe, 16<<10, false)
-		if e == io.EOF {
-			break
-		}
-		received += len(line)
-		if e != nil || received > 256<<10 {
-			return nil, nil
-		}
-		fields := strings.Fields(string(line))
-		if len(fields) >= 3 && featureName.MatchString(fields[0]) && !strings.EqualFold(strings.Join(fields[1:len(fields)-1], " "), "removed") {
-			last := fields[len(fields)-1]
-			if last == "true" || last == "false" {
+	failed := w.probe(ctx, opts, clock, []string{"features", "list"}, 16<<10, 256<<10, func(line string, _ int) bool {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && featureName.MatchString(fields[0]) &&
+			!strings.EqualFold(strings.Join(fields[1:len(fields)-1], " "), "removed") {
+			if last := fields[len(fields)-1]; last == "true" || last == "false" {
 				result[fields[0]] = true
 			}
 		}
-	}
-	if waitForDone(ctx, probe, p.done) != nil || p.waitErr != nil || len(result) == 0 {
-		return nil, nil
+		return true
+	}, &err)
+	if failed || len(result) == 0 {
+		return nil, err
 	}
 	return result, nil
 }

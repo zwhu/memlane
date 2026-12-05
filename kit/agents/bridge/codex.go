@@ -2,11 +2,15 @@ package bridge
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 type rpc struct {
@@ -14,8 +18,15 @@ type rpc struct {
 	seq int
 }
 
-func (r *rpc) notify(ctx context.Context, clock *ActivityClock, method string, params map[string]any) error {
-	return r.send(ctx, clock, map[string]any{"method": method, "params": params}, false)
+func (r *rpc) initialize(ctx context.Context, clock *ActivityClock, name string, experimental bool) (bool, error) {
+	params := map[string]any{"clientInfo": map[string]any{"name": name, "version": "1"}}
+	if experimental {
+		params["capabilities"] = map[string]any{"experimentalApi": true}
+	}
+	if _, err := r.call(ctx, clock, "initialize", params); err != nil {
+		return false, err
+	}
+	return true, r.send(ctx, clock, map[string]any{"method": "initialized", "params": map[string]any{}}, false)
 }
 
 func (r *rpc) request(ctx context.Context, clock *ActivityClock, method string, params map[string]any) (int, error) {
@@ -89,10 +100,10 @@ func remoteError(raw any) *BridgeError {
 		var detail map[string]any
 		if decode([]byte(text(row["message"])), &detail) == nil {
 			body := object(detail["error"])
-			if body["code"] == "model_not_found" {
-				return fault("codex_model_unavailable", 502)
-			}
-			if body["code"] == "invalid_json_schema" {
+			switch body["code"] {
+			case "model_not_found":
+				return fault("codex_model_unavailable")
+			case "invalid_json_schema":
 				return fault("codex_schema_unsupported", 400)
 			}
 			if detail["status"] == json.Number("400") && body["type"] == "invalid_request_error" {
@@ -135,12 +146,6 @@ func ExecuteCodexOrTraeX(ctx context.Context, opts ExecOptions, req *ParsedReque
 }
 
 func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequest, pool *codexWorkerPool) (out string, err error) {
-	if opts.BridgeKind == "" {
-		opts.BridgeKind = "codex"
-	}
-	if opts.BridgeKind != "codex" && opts.BridgeKind != "traex" {
-		return "", fault("unsupported_generation_bridge", 400)
-	}
 	opts, reqClock, err := prepareExecution(ctx, opts, req, "codex")
 	if err != nil {
 		return "", err
@@ -160,11 +165,11 @@ func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequ
 	if e != nil {
 		return "", e
 	}
-	authBytes, authSHA256, e := readCodexAuth(opts)
+	authBytes, e := agents.SafeReadFile(codexAuthPath(opts), 1<<20)
 	if e != nil {
 		return "", fault("codex_authentication_required", 409)
 	}
-	envSHA256 := codexEnvDigest(opts)
+	authSHA256, envSHA256 := sha256.Sum256(authBytes), codexEnvDigest(opts)
 	scope := codexPoolScope{
 		bridgeKind:    opts.BridgeKind,
 		authHome:      opts.AuthHome,
@@ -177,60 +182,46 @@ func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequ
 		}
 		features := selectedFeatures(key, supported, excluded)
 		poolKey := buildCodexPoolKey(opts, key, authSHA256, provider, features, envSHA256)
-		worker, gen, ok := pool.acquire(scope, poolKey)
+		worker, ok := pool.acquire(scope, poolKey)
 		if !ok {
 			return "", codexPoolClosing(ctx, reqClock)
 		}
-		if worker != nil {
-			var turnSent bool
-			out, turnSent, err = worker.runTurn(ctx, opts, req, provider, reqClock)
+		reused := worker != nil
+		for {
+			if worker == nil {
+				if err := preflightFailure(ctx, reqClock, "codex"); err != nil {
+					return "", err
+				}
+				gen, ok := pool.beginSpawn()
+				if !ok {
+					return "", codexPoolClosing(ctx, reqClock)
+				}
+				var unsupported string
+				worker, unsupported, err = spawnCodexWorker(ctx, reqClock, opts, poolKey, scope, gen, provider, config, features, authBytes)
+				if worker == nil {
+					pool.finishActive()
+					if unsupported == "" {
+						return "", err
+					}
+					excluded[unsupported] = true
+					excludeFeature(key, unsupported)
+					break
+				}
+			}
+			var sent bool
+			out, sent, err = worker.runTurn(ctx, opts, req, provider, reqClock)
 			if err == nil {
 				worker.uses++
 				pool.release(worker)
 				return out, nil
 			}
-			if !turnSent && ctx.Err() == nil && isCodexTransportClosed(err) {
-				var cleanupErr error
-				if !pool.destroyActive(worker, &cleanupErr) {
-					return "", cleanupErr
-				}
-				// Reused idle process died before turn/start; transparently retry once with a fresh worker.
-			} else {
-				if !pool.destroyActive(worker, &err) {
-					out = ""
-				}
+			// A stale checkout can be retried only before the prompt was issued.
+			retry := reused && !sent && ctx.Err() == nil && isCodexTransportClosed(err)
+			if !pool.destroyActive(worker, &err) || !retry {
 				return "", err
 			}
+			worker, reused = nil, false
 		}
-		if err := preflightFailure(ctx, reqClock, "codex"); err != nil {
-			return "", err
-		}
-		gen, ok = pool.beginSpawn()
-		if !ok {
-			return "", codexPoolClosing(ctx, reqClock)
-		}
-		var unsupported string
-		worker, unsupported, err = spawnCodexWorker(ctx, reqClock, opts, poolKey, scope, gen, provider, config, features, authBytes)
-		if unsupported != "" {
-			pool.finishActive()
-			excluded[unsupported] = true
-			excludeFeature(key, unsupported)
-			continue
-		}
-		if err != nil {
-			pool.finishActive()
-			return "", err
-		}
-		out, _, err = worker.runTurn(ctx, opts, req, provider, reqClock)
-		if err != nil {
-			if !pool.destroyActive(worker, &err) {
-				out = ""
-			}
-			return "", err
-		}
-		worker.uses++
-		pool.release(worker)
-		return out, nil
 	}
 	return "", err
 }
@@ -253,57 +244,39 @@ func stageCodexAuth(opts ExecOptions, w workspace, authBytes []byte) error {
 		if err := os.Mkdir(target, 0o700); err != nil {
 			return err
 		}
-		return os.Symlink(filepath.Join(opts.AuthHome, "cli", "auth.json"), filepath.Join(target, "auth.json"))
+		return os.Symlink(codexAuthPath(opts), filepath.Join(target, "auth.json"))
 	}
-	return writePrivate(filepath.Join(w.private, "auth.json"), authBytes, 0o600)
+	return os.WriteFile(filepath.Join(w.private, "auth.json"), authBytes, 0o600)
 }
 
 func spawnCodexWorker(ctx context.Context, clock *ActivityClock, opts ExecOptions, poolKey codexPoolKey, scope codexPoolScope, poolGen uint64, provider, config string, features []string, authBytes []byte) (worker *codexWorker, unsupported string, err error) {
-	w, e := createWorkspace(opts, "codex")
+	w, e := createWorkspace(opts, "codex", "codex_process_unavailable")
 	if e != nil {
-		return nil, "", fault("codex_process_unavailable", 503)
+		return nil, "", e
 	}
-	remove := true
+
+	initialized := false
 	defer func() {
-		if remove {
-			_ = os.RemoveAll(w.root)
+		if worker == nil && w.close(&err) && w.transport != nil && !initialized &&
+			w.transport.process.waitErr != nil && isCodexTransportClosed(err) {
+			unsupported = unknownStartupFeature(w.transport.process.diagnostics(), features)
 		}
 	}()
 	if e := stageCodexAuth(opts, w, authBytes); e != nil {
 		return nil, "", fault("codex_authentication_required", 409)
 	}
-	if e := writePrivate(filepath.Join(w.private, config), codexConfig(opts, provider, w.task, features), 0o600); e != nil {
+	if e := os.WriteFile(filepath.Join(w.private, config), codexConfig(opts, provider, w.task, features), 0o600); e != nil {
 		return nil, "", fault("codex_process_unavailable", 503)
 	}
-	t, e := startTransport(ctx, clock, false, opts, w, "codex", []string{"app-server", "--strict-config", "--stdio"}, codexEnvironment(w, opts), 8<<20, 64<<20)
+	t, e := w.start(ctx, clock, false, opts, "codex", []string{"app-server", "--strict-config", "--stdio"}, 8<<20, 64<<20)
 	if e != nil {
 		return nil, "", e
 	}
 	r := rpc{transport: t}
-	initialized := false
-	defer func() {
-		if worker != nil {
-			return
-		}
-		clean := r.cleanup(&err)
-		remove = clean
-		var failure *BridgeError
-		if clean && !initialized && r.process.waitErr != nil && errors.As(err, &failure) && failure.Code == "codex_transport_closed" {
-			unsupported = unknownStartupFeature(r.process.diagnostics(), features)
-		}
-	}()
-	_, err = r.call(ctx, clock, "initialize", map[string]any{
-		"clientInfo":   map[string]any{"name": opts.ClientName, "version": "1"},
-		"capabilities": map[string]any{"experimentalApi": true},
-	})
+	initialized, err = r.initialize(ctx, clock, opts.ClientName, true)
 	if err != nil {
 		return nil, "", err
 	}
-	initialized = true
-	if err = r.notify(ctx, clock, "initialized", map[string]any{}); err != nil {
-		return nil, "", err
-	}
-	remove = false
 	worker = &codexWorker{
 		key:     poolKey,
 		scope:   scope,
@@ -338,30 +311,24 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 		return active != "" && params["threadId"] == t.thread && params["turnId"] == active
 	}
 	if value, ok := row["id"]; ok {
-		switch method {
-		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-			"item/tool/requestUserInput", "item/permissions/requestApproval", "item/tool/call":
-			if !matchesTurn() {
-				return false, false, identity
-			}
-			return false, false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
-		case "mcpServer/elicitation/request":
-			turn := params["turnId"]
-			if params["threadId"] != t.thread || turn != nil && !matchesTurn() {
-				return false, false, identity
-			}
-			return false, false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
-		case "applyPatchApproval", "execCommandApproval":
-			if params["conversationId"] != t.thread {
-				return false, false, identity
-			}
-			return false, false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
+		valid, rejected := true, "codex_unexpected_tool_execution"
+		switch {
+		case slices.Contains(codexTurnRequests, method):
+			valid = matchesTurn()
+		case method == "mcpServer/elicitation/request":
+			valid = params["threadId"] == t.thread && (params["turnId"] == nil || matchesTurn())
+		case method == "applyPatchApproval" || method == "execCommandApproval":
+			valid = params["conversationId"] == t.thread
+		case strings.HasPrefix(method, "item/"):
+			valid, rejected = matchesTurn(), "codex_event_unrecognized"
+		default:
+			rejected = ""
 		}
-		if strings.HasPrefix(method, "item/") {
-			if !matchesTurn() {
-				return false, false, identity
-			}
-			return false, false, traceRejectedCodexItem(method, nil, fault("codex_event_unrecognized"), opts)
+		if !valid {
+			return false, false, identity
+		}
+		if rejected != "" {
+			return false, false, traceRejectedCodexItem(method, nil, fault(rejected), opts)
 		}
 		if truth(row["method"]) || !sameRPCID(value, id) || truth(row["error"]) || t.id != "" {
 			return false, false, fault("codex_tool_or_rpc_rejected")
@@ -389,9 +356,7 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 				return false, false, identity
 			}
 		}
-		if opts.OnTrace != nil {
-			opts.OnTrace(TraceEvent{RequestID: opts.RequestID, BridgeKind: opts.BridgeKind, Event: "codex_turn_error", Code: remote.Code, WillRetry: retry})
-		}
+		opts.trace(TraceEvent{Event: "codex_turn_error", Code: remote.Code, WillRetry: retry})
 		if retry {
 			t.final, t.hasFinal = "", false
 			return false, false, nil
@@ -410,7 +375,7 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 		if !matchesTurn() {
 			return false, false, identity
 		}
-		traceCompaction(opts, method)
+		opts.trace(TraceEvent{Event: "codex_context_compaction", Method: method})
 		first := !t.compacted
 		t.compacted = true
 		return false, first, nil
@@ -418,7 +383,7 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 		// A pooled worker may still emit telemetry for a previous thread.
 		if opts.OnTrace != nil && matchesTurn() {
 			usage := object(params["tokenUsage"])
-			opts.OnTrace(TraceEvent{RequestID: opts.RequestID, BridgeKind: opts.BridgeKind, Event: "codex_token_usage",
+			opts.trace(TraceEvent{Event: "codex_token_usage",
 				LastInputTokens:    traceTokenCount(object(usage["last"])["inputTokens"]),
 				ModelContextWindow: traceTokenCount(usage["modelContextWindow"]), AutoCompactTokenLimit: traceTokenCount(usage["autoCompactTokenLimit"])})
 		}
@@ -435,7 +400,7 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 		key := progressKey{method: method, kind: text(item["type"]), id: text(item["id"])}
 		progressed := t.itemProgress(key, item, params)
 		if key.kind == "contextCompaction" && (key.id == "" || progressed) && (method == "item/started" || method == "item/completed") {
-			traceCompaction(opts, method)
+			opts.trace(TraceEvent{Event: "codex_context_compaction", Method: method})
 		}
 		return false, progressed, nil
 	case method == "turn/completed":
@@ -519,9 +484,10 @@ func (t *codexTurn) itemProgress(key progressKey, item, params map[string]any) b
 	return false
 }
 
-func traceCompaction(opts ExecOptions, method string) {
+func (opts ExecOptions) trace(event TraceEvent) {
 	if opts.OnTrace != nil {
-		opts.OnTrace(TraceEvent{RequestID: opts.RequestID, BridgeKind: opts.BridgeKind, Event: "codex_context_compaction", Method: method})
+		event.RequestID, event.BridgeKind = opts.RequestID, opts.BridgeKind
+		opts.OnTrace(event)
 	}
 }
 
@@ -540,14 +506,19 @@ func traceRejectedCodexItem(method string, item map[string]any, failure *BridgeE
 
 // Only generated protocol names can reach traces. Unrecognized wire values may
 // contain arbitrary text, even when they occupy the method or type fields.
+var codexTurnRequests = []string{"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/tool/requestUserInput", "item/permissions/requestApproval", "item/tool/call"}
+var codexToolEvents = []string{"item/autoApprovalReview/started", "item/autoApprovalReview/completed",
+	"item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction",
+	"item/fileChange/outputDelta", "item/fileChange/patchUpdated", "item/mcpToolCall/progress"}
+var codexTools = []string{"commandExecution", "terminalInteraction", "fileChange", "mcpToolCall", "dynamicToolCall",
+	"collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration", "sleep", "functionCallOutput"}
+
 func codexTraceItemMethod(method string) string {
+	if slices.Contains(codexTurnRequests, method) || slices.Contains(codexToolEvents, method) {
+		return method
+	}
 	switch method {
 	case "item/started", "item/completed", "item/plan/delta",
-		"item/autoApprovalReview/started", "item/autoApprovalReview/completed",
-		"item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction",
-		"item/fileChange/outputDelta", "item/fileChange/patchUpdated", "item/mcpToolCall/progress",
-		"item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-		"item/tool/requestUserInput", "item/permissions/requestApproval", "item/tool/call",
 		"mcpServer/elicitation/request", "applyPatchApproval", "execCommandApproval", "command/exec/outputDelta":
 		return method
 	default:
@@ -556,14 +527,15 @@ func codexTraceItemMethod(method string) string {
 }
 
 func codexTraceItemType(kind string) string {
+	if slices.Contains(codexTools, kind) {
+		return kind
+	}
 	switch kind {
 	case "":
 		return "none"
 	case "agentMessage", "reasoning", "userMessage",
-		"plan", "contextCompaction", "functionCallOutput", "taskNotification", "hookPrompt", "sessionPeerMessage",
-		"commandExecution", "terminalInteraction", "fileChange", "mcpToolCall", "dynamicToolCall",
-		"collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration",
-		"enteredReviewMode", "exitedReviewMode", "worktreeSessionEntered", "worktreeSessionExited", "sleep":
+		"plan", "contextCompaction", "taskNotification", "hookPrompt", "sessionPeerMessage",
+		"enteredReviewMode", "exitedReviewMode", "worktreeSessionEntered", "worktreeSessionExited":
 		return kind
 	default:
 		return "unknown"
@@ -587,21 +559,18 @@ func (t *codexTurn) item(method string, item map[string]any) *BridgeError {
 				t.hasFinal = true
 			}
 		case "reasoning", "userMessage", "contextCompaction":
-		case "commandExecution", "terminalInteraction", "fileChange", "mcpToolCall", "dynamicToolCall",
-			"collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration", "sleep", "functionCallOutput":
-			return fault("codex_unexpected_tool_execution")
 		default:
+			if slices.Contains(codexTools, text(item["type"])) {
+				return fault("codex_unexpected_tool_execution")
+			}
 			return fault("codex_event_unrecognized")
 		}
 	case "item/agentMessage/delta", "item/reasoning/summaryTextDelta",
 		"item/reasoning/summaryPartAdded", "item/reasoning/textDelta":
-	case "item/autoApprovalReview/started", "item/autoApprovalReview/completed",
-		"item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction",
-		"item/fileChange/outputDelta", "item/fileChange/patchUpdated", "item/mcpToolCall/progress",
-		"item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-		"item/tool/requestUserInput", "item/permissions/requestApproval", "item/tool/call":
-		return fault("codex_unexpected_tool_execution")
 	default:
+		if slices.Contains(codexTurnRequests, method) || slices.Contains(codexToolEvents, method) {
+			return fault("codex_unexpected_tool_execution")
+		}
 		return fault("codex_event_unrecognized")
 	}
 	return nil
