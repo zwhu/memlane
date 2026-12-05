@@ -166,10 +166,9 @@ type artifacts struct {
 }
 
 type hookRepairSummary struct {
-	NeedsHookRepair           bool `json:"needs_hook_repair"`
-	Repairable                bool `json:"repairable"`
-	Repaired                  bool `json:"repaired"`
-	PreservedThirdPartyGroups int  `json:"preserved_third_party_groups"`
+	NeedsHookRepair bool `json:"needs_hook_repair"`
+	Repairable      bool `json:"repairable"`
+	Repaired        bool `json:"repaired"`
 }
 
 func newEnvelope(command, mode string) Envelope {

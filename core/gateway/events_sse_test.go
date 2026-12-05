@@ -57,7 +57,7 @@ func newEventsSSEServer(t *testing.T) (*Server, *httptest.Server) {
 	}
 	s.events.heartbeat = 50 * time.Millisecond
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
+	mux.HandleFunc("GET /api/events", s.handleEventsSSE)
 	ts := httptest.NewServer(mux)
 	t.Cleanup(func() {
 		s.events.Close()
@@ -77,7 +77,7 @@ func TestEventsSSEAuthRejected(t *testing.T) {
 		{"agent_token", "agent-only-token"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/v1/events", nil)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/events", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +101,7 @@ func TestEventsSSERealtimeAndLastEventIDReplay(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestEventsSSERealtimeAndLastEventIDReplay(t *testing.T) {
 	ev3 := s.events.Publish("generation_updated", "", "")
 	ctx2, cancel2 := context.WithCancel(t.Context())
 	defer cancel2()
-	req2, err := http.NewRequestWithContext(ctx2, http.MethodGet, ts.URL+"/v1/events", nil)
+	req2, err := http.NewRequestWithContext(ctx2, http.MethodGet, ts.URL+"/api/events", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestEventsSSEResyncOnEpochChangeAndOverflow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events", nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -211,7 +211,7 @@ func TestEventsSSESlowConsumerDoesNotBlockAndShutdownClosesCleanly(t *testing.T)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +285,7 @@ func TestEventsSSEUnifiedServerEndToEnd(t *testing.T) {
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/v1/events", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/api/events", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestEventsSSEUnifiedServerEndToEnd(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("v30 GET /v1/events status = %d, want 200", resp.StatusCode)
+		t.Fatalf("v30 GET /api/events status = %d, want 200", resp.StatusCode)
 	}
 	reader := bufio.NewReader(resp.Body)
 	connected := readSSEFrame(t, reader)

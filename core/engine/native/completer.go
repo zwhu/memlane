@@ -118,21 +118,6 @@ func (h HTTPCompleter) completionClient(bridge bool) http.Client {
 
 var bridgeRequestIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-func isAllowedBridgeHTTPCode(code string) bool {
-	if engine.IsBridgeExtractionFailure(code) || isDefiniteSessionOutputCode(code) {
-		return true
-	}
-	switch code {
-	case "bridge_busy", "bridge_inactive", "codex_model_unavailable", "codex_process_unavailable",
-		"antigravity_process_unavailable", "pi_process_unavailable", "generation_not_configured", "generation_handoff_in_progress",
-		"bridge_execution_failed", "codex_model_failed", "pi_model_failed", "antigravity_model_failed", "traex_model_failed", "traex_timeout",
-		"codex_cancelled", "pi_cancelled", "antigravity_cancelled", "codex_cli_unavailable", "pi_cli_unavailable",
-		"antigravity_cli_unavailable", "traex_cli_unavailable":
-		return true
-	}
-	return false
-}
-
 type completionChoice struct {
 	FinishReason string `json:"finish_reason"`
 	Message      struct {
@@ -144,6 +129,9 @@ type completionChoice struct {
 type schemaError struct{ code string }
 
 func (e *schemaError) Error() string { return e.code }
+func (e *schemaError) FaultClass() engine.FaultClass {
+	return engine.ClassifyCompletionFault(e.code, 0, nil)
+}
 
 func loopbackHost(host string) bool {
 	switch strings.ToLower(host) {
@@ -199,7 +187,11 @@ func probeWireModel(provider, model string) string {
 }
 
 func (h HTTPCompleter) Complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
-	response, choice, err := h.complete(ctx, req)
+	return h.provider(req.GenerationConfig).Complete(ctx, req)
+}
+
+func (p httpCompletionProvider) Complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
+	response, choice, err := p.complete(ctx, req)
 	if err != nil {
 		return response, err
 	}
@@ -227,7 +219,7 @@ func (req CompletionRequest) OpenAIPayload(model string, schema json.RawMessage)
 	return payload
 }
 
-func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (CompletionResponse, completionChoice, error) {
+func (p httpCompletionProvider) complete(ctx context.Context, req CompletionRequest) (CompletionResponse, completionChoice, error) {
 	var out CompletionResponse
 	var choice completionChoice
 	cfg := req.GenerationConfig
@@ -236,14 +228,17 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	if err != nil || model == "" {
 		return out, choice, ErrCompleterUnavailable
 	}
-	bridge := field(cfg, "mode") == "agent_bridge"
-	if bridge && (!loopbackHost(u.Hostname()) || key == "") {
+	viaBridge := p.bridge
+	if viaBridge && (!loopbackHost(u.Hostname()) || key == "") {
 		return out, choice, ErrCompleterUnavailable
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawPath = ""
-	if !bridge && anthropicEndpoint(field(cfg, "provider"), u.Path) {
-		return h.completeAnthropic(ctx, req, u, model, key)
+	if caps := p.Capabilities(); caps.RequiresMaxTokens && (req.MaxTokens == nil || *req.MaxTokens < 0) {
+		return out, choice, &engine.EngineError{Code: "invalid_generation_config"}
+	}
+	if p.anthropic {
+		return p.http.completeAnthropic(ctx, req, u, model, key)
 	}
 	if (field(cfg, "provider") == "ollama" || field(cfg, "mode") == "ollama") && u.Path == "" {
 		u.Path = "/v1"
@@ -254,25 +249,25 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 
 	schema := req.JSONSchema
 	sessionSchema := usesSessionSchema(req)
-	if !bridge && sessionSchema && len(schema) > 0 {
+	if p.Capabilities().StrictSessionSchema && sessionSchema && len(schema) > 0 {
 		schema = strictSessionSchema(schema)
 	}
 	payload := req.OpenAIPayload(completeWireModel(field(cfg, "provider"), field(cfg, "mode"), model), schema)
-	res, start, err := h.sendCompletion(ctx, u, payload, key, bridge, false)
+	res, start, err := p.http.sendCompletion(ctx, u, payload, key, viaBridge, false)
 	if err != nil {
 		return out, choice, err
 	}
 	body := res.Body
 	defer body.Close()
 	if res.StatusCode != http.StatusOK {
-		return out, choice, h.openAIError(ctx, res, bridge, len(req.JSONSchema) > 0, sessionSchema)
+		return out, choice, p.http.openAIError(ctx, res, viaBridge, len(req.JSONSchema) > 0, sessionSchema)
 	}
 	var reply struct {
 		ID      string
 		Model   string
 		Choices []completionChoice
 	}
-	data, err := readBodyWithIdleTimeout(ctx, body, 4<<20, h.IdleReadTimeout)
+	data, err := readBodyWithIdleTimeout(ctx, body, 4<<20, p.http.IdleReadTimeout)
 	if err != nil {
 		return out, choice, err
 	}
@@ -283,22 +278,22 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	return CompletionResponse{Content: choice.Message.Content, Model: reply.Model, RequestID: reply.ID, LatencyMS: time.Since(start).Milliseconds()}, choice, nil
 }
 
-func (h HTTPCompleter) openAIError(ctx context.Context, res *http.Response, bridge, structured, session bool) error {
+func (h HTTPCompleter) openAIError(ctx context.Context, res *http.Response, viaBridge, structured, session bool) error {
 	status := res.StatusCode
 	var rejected struct{ Code, Param string }
-	if bridge || structured {
+	if viaBridge || structured {
 		if err := readCompletionError(ctx, res, h.IdleReadTimeout, &rejected); err != nil {
 			return err
 		}
 	}
 	code := rejected.Code
-	if bridge {
+	if viaBridge && engine.IsBridgeHTTPDiagnosticCode(code) {
 		switch {
 		case structured && isDefiniteSessionOutputCode(code):
 			return bridgeOutputError(code, res.Header.Get("X-Memlane-Output-Schema-Location"))
-		case code == "codex_schema_unsupported", code == "codex_response_format_unsupported", code == "pi_provider_schema_unsupported":
+		case engine.ClassifyCompletionFault(code, status, nil) == engine.FaultSchemaUnsupported:
 			return &schemaError{"completion_schema_unsupported"}
-		case isAllowedBridgeHTTPCode(code):
+		default:
 			failure := &engine.EngineError{StatusCode: status, Code: code}
 			if id := res.Header.Get("X-Memlane-Bridge-Request-Id"); engine.IsBridgeExtractionFailure(code) && bridgeRequestIDPattern.MatchString(id) {
 				failure.Message = "bridge_request_id=" + id
@@ -344,12 +339,15 @@ func configuredCompletion(s modelSnapshot, messages []CompletionMessage, name st
 	return req, nil
 }
 
-func (e *Engine) complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
-	mode := field(req.GenerationConfig, "mode")
+func (e *Engine) completionProvider(cfg map[string]any) CompletionProvider {
+	mode := field(cfg, "mode")
 	if e.completer != nil && (mode == "agent_bridge" || mode == "") {
-		return e.completer.Complete(ctx, req)
+		if provider, ok := e.completer.(CompletionProvider); ok {
+			return provider
+		}
+		return bridgeCompletionProvider{e.completer}
 	}
-	return e.httpCompleter.Complete(ctx, req)
+	return e.httpCompleter.provider(cfg)
 }
 
 func isInProcessEndpoint(endpoint string) bool {
@@ -401,8 +399,8 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 		out.ErrorCode = "invalid_generation_config"
 		return out, nil
 	}
-	if endpointURL, err := completionURL(endpoint); err == nil && req.GenerationMode != "agent_bridge" &&
-		anthropicEndpoint(provider, endpointURL.Path) && (call.MaxTokens == nil || *call.MaxTokens < 0) {
+	completion := h.provider(cfg)
+	if completion.Capabilities().RequiresMaxTokens && (call.MaxTokens == nil || *call.MaxTokens < 0) {
 		out.ErrorCode = "invalid_generation_config"
 		return out, nil
 	}
@@ -414,7 +412,7 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 		call.Messages = []CompletionMessage{{Role: "user", Content: prompt}}
 		call.SchemaName, call.JSONSchema = name, schema
 		out.AdapterCalls++
-		return h.complete(ctx, call)
+		return completion.complete(ctx, call)
 	}
 	failed := func(code string, err error) (engine.ProbeResult, error) {
 		out.ErrorCode = code

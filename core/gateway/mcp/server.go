@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,7 +71,7 @@ type RememberService interface {
 
 type Config struct {
 	Store                   *domain.Store
-	Unified                 *domain.Store
+	Unified                 *domain.Store // Fallback for callers that omit Store.
 	Engine                  engine.MemoryEngine
 	RememberService         RememberService
 	Archive                 ArchiveReader
@@ -90,10 +91,7 @@ type Server struct {
 }
 
 func NewServer(cfg Config) (*Server, error) {
-	store := cfg.Unified
-	if store == nil {
-		store = cfg.Store
-	}
+	store := cmp.Or(cfg.Store, cfg.Unified)
 	if store == nil || cfg.Engine == nil {
 		return nil, domain.ErrInvalidArgument
 	}

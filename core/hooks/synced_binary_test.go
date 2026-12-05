@@ -41,9 +41,6 @@ func TestSyncedHookBinaryCanonicalProfileAndLegacyFallback(t *testing.T) {
 	check(" Trae_CLI ", realProfile, "")
 	check("codex", otherProfile, "")
 	check("codex", filepath.Join(profiles, "unregistered"), legacy)
-	if got := ResolveHookBinary(store, "codex", otherProfile, " /opt/default "); got != "/opt/default" {
-		t.Fatalf("fallback for corrupt target = %q", got)
-	}
 
 	macAlias := filepath.Join(aliasDir, "profile")
 	const next = "/opt/next"

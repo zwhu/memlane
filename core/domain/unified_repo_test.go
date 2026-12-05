@@ -258,3 +258,45 @@ func TestUnifiedUnknownAttemptRecoversEmptyGroup(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedProjectOverrideOnlyAllowsDenial(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	must(t, execSQL(ctx, s.Writer(), `UPDATE projects SET is_protected=1 WHERE id='p'`))
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO agents(id,name,created_at,updated_at) VALUES('protected-agent','Agent','','')`))
+
+	read, maintain, none := AccessRead, AccessMaintain, AccessNone
+	on, off := true, false
+	base := ACLOverride{TargetKind: "project", TargetID: "p", AgentID: "protected-agent"}
+	for _, tc := range []struct {
+		name          string
+		access        *AccessLevel
+		capture, auto *bool
+	}{
+		{"read", &read, nil, nil},
+		{"maintain", &maintain, nil, nil},
+		{"capture", &none, &on, &off},
+		{"auto process", &none, &off, &on},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := base
+			in.Access, in.Capture, in.AutoProcess = tc.access, tc.capture, tc.auto
+			if err := s.SetACLOverride(t.Context(), in, 1); !errors.Is(err, ErrProjectProtected) {
+				t.Fatalf("grant error = %v, want ErrProjectProtected", err)
+			}
+		})
+	}
+	denial := base
+	denial.Access, denial.Capture, denial.AutoProcess = &none, &off, &off
+	must(t, s.SetACLOverride(ctx, denial, 1))
+	got, err := s.GetACLOverride(ctx, base.TargetKind, base.TargetID, base.AgentID)
+	must(t, err)
+	if got.Access == nil || *got.Access != AccessNone || got.Capture == nil || *got.Capture ||
+		got.AutoProcess == nil || *got.AutoProcess {
+		t.Fatalf("denial override = %+v", got)
+	}
+	must(t, s.SetACLOverride(ctx, base, 2))
+	if _, err := s.GetACLOverride(ctx, base.TargetKind, base.TargetID, base.AgentID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted override error = %v, want ErrNotFound", err)
+	}
+}

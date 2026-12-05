@@ -255,23 +255,6 @@ func TestRepairRespectsRuntimePreparationLocks(t *testing.T) {
 	}
 }
 
-func hasHostHookRepair(e Envelope, kind string) bool {
-	return slices.ContainsFunc(e.Connections.Hosts, func(h hostSummary) bool { return h.Kind == kind && h.NeedsHookRepair })
-}
-
-func (f *fixture) assertHookRepairNeeded(kind string) {
-	f.t.Helper()
-	e := f.command(ExitActionRequired, "doctor")
-	failIf(f.t, !hasBlocker(e, "hook_repair_required") || !hasHostHookRepair(e, kind) ||
-		kind == agents.HostAntigravity && hasBlocker(e, "connection_config_unreadable"), "missing legacy repair guidance for %s: %+v", kind, e)
-}
-
-func (f *fixture) assertHookRepairComplete(kind string) {
-	f.t.Helper()
-	e := f.command(ExitOK, "doctor")
-	failIf(f.t, hasBlocker(e, "hook_repair_required") || hasHostHookRepair(e, kind), "%s still needs hook repair: %+v", kind, e)
-}
-
 func TestOptionCHostConfiguration(t *testing.T) {
 	for _, kind := range []string{agents.HostCodex, agents.HostTraeX, agents.HostPi, agents.HostTraeIDE, agents.HostAntigravity} {
 		t.Run(kind, func(t *testing.T) {
@@ -283,48 +266,29 @@ func TestOptionCHostConfiguration(t *testing.T) {
 			var config string
 			switch kind {
 			case agents.HostCodex, agents.HostTraeX:
-				file, canary := "config.toml", "raw-test-canary"
-				original := "[mcp_servers.user]\nurl = \"http://localhost:9910\"\n"
-				if kind == agents.HostCodex {
-					original = "[mcp_servers.memlane-cognee]\ncommand = \"legacy helper\"\n" + original
-				} else {
-					file, canary = "traecli.toml", "raw-traex-canary"
-					writeFile(t, filepath.Join(profile, "hooks.json"), []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo keep-legacy-traex"}]},{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/old/memlane' hook traex Stop --gateway-url 'http://127.0.0.1:18790' --key-file '/tmp/old.key'","_memlane_managed":"memlane-hook"}]}]}}`))
+				file := "config.toml"
+				if kind == agents.HostTraeX {
+					file = "traecli.toml"
 					writeFile(t, filepath.Join(profile, "cli", "hooks.json"), []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/opt/flux/flux-hook session-start"}]}]}}`))
 				}
 				config = filepath.Join(profile, file)
-				conflicting := original + "[mcp_servers.third-party-cognee]\ncommand = \"external-cognee --token " + canary + "\"\n"
-				writeFile(t, config, []byte(conflicting))
-				f.command(ExitPreflightBlocked, append(slices.Clone(args), "--dry-run")...)
-				out := f.rawCommand(ExitPreflightBlocked, []string{"doctor", "--json"})
-				assertText(t, out.raw, []string{"third_party_cognee_conflict"}, []string{canary})
-				failIf(t, string(readTestFile(t, config)) != conflicting, "%s third-party integration was changed", kind)
-				writeFile(t, config, []byte(original))
-				f.assertHookRepairNeeded(kind)
+				writeFile(t, config, []byte("# user endpoint\n[mcp_servers.user]\nurl = \"http://localhost:9910\"\n"))
 			case agents.HostTraeIDE:
 				args = []string{"repair", "trae-hooks"}
 				config = filepath.Join(profile, "hooks.json")
-				writeFile(t, config, []byte(`{"version":1,"hooks":{"SessionStart":[{"hooks":[
-					{"type":"command","command":"python3 -B '/synthetic/.trae/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py' SessionStart"},
-					{"type":"command","command":"/opt/memlane-cognee/custom-review SessionStart"}
-				]},{"hooks":[{"command":"keep-user-command"}]}]}}`))
+				writeFile(t, config, []byte(`{"version":1,"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo keep-user-command"}]}]}}`))
 			case agents.HostPi:
 				config = filepath.Join(profile, "extensions", "memlane-cognee", "host-binding.json")
 			case agents.HostAntigravity:
 				config = filepath.Join(profile, "config.json")
-				writeFile(t, filepath.Join(profile, "mcp_config.json"), nil)
-				writeFile(t, filepath.Join(profile, "plugins", "memlane-cognee", "plugin.json"), []byte(`{"name":"memlane-cognee"}`))
-				writeFile(t, config, []byte(`{"plugins":{"memlane-cognee":{"enabled":true},"swarm":{"enabled":true}}}`))
-				thirdPartyDir := filepath.Join(profile, "plugins", "third-party-cognee")
-				writeFile(t, filepath.Join(thirdPartyDir, "plugin.json"), []byte(`{"name":"third-party-cognee"}`))
-				f.command(ExitPreflightBlocked, append(slices.Clone(args), "--dry-run")...)
-				requireNoError(t, os.RemoveAll(thirdPartyDir))
-				f.assertHookRepairNeeded(kind)
+				writeFile(t, config, []byte(`{"plugins":{"swarm":{"enabled":true}}}`))
 			}
 			preview := f.command(ExitActionRequired, append(slices.Clone(args), "--dry-run")...)
 			failIf(t, len(preview.Artifacts.ReviewedSHA) != 64 || f.writes != 0, "dry-run did not return a digest or issued a write")
-			// Both user commands survive, including the custom script inside the old namespace.
-			failIf(t, kind == agents.HostTraeIDE && (preview.Artifacts.HookRepair == nil || preview.Artifacts.HookRepair.PreservedThirdPartyGroups != 2), "repair did not account for the user hook")
+			if kind == agents.HostTraeIDE {
+				repair := preview.Artifacts.HookRepair
+				failIf(t, repair == nil || !repair.Repairable || !repair.NeedsHookRepair, "repair preview missing: %+v", repair)
+			}
 			keyDir := filepath.Join(f.store, "agent-keys")
 			f.command(ExitPreflightBlocked, append(slices.Clone(args), "--apply", "--reviewed-sha", strings.Repeat("0", 64))...)
 			if _, err := os.Stat(keyDir); !errors.Is(err, os.ErrNotExist) {
@@ -343,26 +307,19 @@ func TestOptionCHostConfiguration(t *testing.T) {
 				forbidden := []string{`"--key-file"`}
 				if kind == agents.HostCodex {
 					assertText(t, string(readTestFile(t, filepath.Join(profile, "hooks.json"))), []string{" hook codex "}, nil)
-					forbidden = append(forbidden, "bearer_token_file", "memlane-cognee")
+					forbidden = append(forbidden, "bearer_token_file")
 				} else {
 					assertText(t, string(readTestFile(t, filepath.Join(profile, "cli", "hooks.json"))), []string{" hook traex ", "/opt/flux/flux-hook session-start"}, nil)
-					assertText(t, string(readTestFile(t, filepath.Join(profile, "hooks.json"))), []string{"echo keep-legacy-traex"}, []string{"memlane-hook", " hook traex "})
 				}
 				assertText(t, string(raw), required, forbidden)
-				if kind == agents.HostTraeX {
-					f.assertHookRepairComplete(kind)
-				}
 			case agents.HostTraeIDE:
-				assertText(t, string(raw), []string{" hook trae-ide ", "keep-user-command", "memlane-cognee/custom-review"}, []string{"scripts/trae_ide_hook.py"})
+				assertText(t, string(raw), []string{" hook trae-ide ", "keep-user-command"}, nil)
 			case agents.HostPi:
 				assertText(t, string(raw), []string{"managed_by", "token_file"}, nil)
 			case agents.HostAntigravity:
 				assertText(t, string(readTestFile(t, filepath.Join(profile, "hooks.json"))), []string{"hook antigravity PreInvocation", `"matcher"`}, []string{`"UserPromptSubmit"`})
 				assertText(t, string(readTestFile(t, filepath.Join(profile, "mcp_config.json"))), []string{`"command"`, `"--host"`}, []string{`"--key-file"`, `"serverUrl"`})
 				assertText(t, string(raw), []string{`"swarm"`}, nil)
-				cfgDoc, err := agents.ParseJSONC(raw)
-				failIf(t, err != nil || cfgDoc["plugins"].(map[string]any)["memlane-cognee"].(map[string]any)["enabled"] != false, "Antigravity legacy plugin not disabled: %s %v", raw, err)
-				f.assertHookRepairComplete(kind)
 			}
 			f.command(ExitActionRequired, append(slices.Clone(args), "--dry-run")...)
 			verify := []string{"verify", "--stage", "connection", "--agent", kind}
@@ -530,11 +487,6 @@ func assertHookTrust(t *testing.T, out Envelope, kind string, untrusted, modifie
 	}), "missing trust counts for %s: %+v", kind, out.Connections.Hosts)
 }
 
-func writeLegacyManagedHook(t *testing.T, path, kind string) {
-	t.Helper()
-	writeFile(t, path, []byte(fmt.Sprintf(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook %s Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`, kind)))
-}
-
 func TestDoctorRecognizesSyncedCustomCodexBinary(t *testing.T) {
 	f := newFixture(t)
 	f.writeConfig()
@@ -555,7 +507,6 @@ func TestDoctorRecognizesSyncedCustomCodexBinary(t *testing.T) {
 	cli := filepath.Join(f.base, "bin", "codex")
 	writeExecutable(t, cli, "#!/bin/sh\nexit 0\n")
 	f.detectHosts(agents.DetectedHost{Kind: agents.HostCodex, Detected: true, Executable: cli, ProfileDir: profile})
-	f.r.ScanConflictsFn = agents.ScanHostConflicts
 	f.handler = localGenerationResponse
 	path := filepath.Join(profile, "hooks.json")
 	toml := filepath.Join(profile, "config.toml")
@@ -577,11 +528,11 @@ func TestDoctorRecognizesSyncedCustomCodexBinary(t *testing.T) {
 	}
 	seedTrust(false)
 	doc := f.command(ExitHumanRequired, "doctor")
-	if !hasBlocker(doc, "host_hooks_untrusted") || hasBlocker(doc, "third_party_cognee_conflict") ||
+	if !hasBlocker(doc, "host_hooks_untrusted") ||
 		!slices.ContainsFunc(doc.Connections.Hosts, func(host hostSummary) bool {
 			return host.Kind == agents.HostCodex && host.NeedsHookTrust && !host.NeedsHookRepair && host.UntrustedHookCount == 1
 		}) {
-		t.Fatalf("expected one untrusted custom hook without conflicts or repair: %+v, %+v", doc.Blockers, doc.Connections.Hosts)
+		t.Fatalf("expected one untrusted custom hook without repair: %+v, %+v", doc.Blockers, doc.Connections.Hosts)
 	}
 	seedTrust(true)
 	doc = f.command(ExitOK, "doctor")

@@ -127,11 +127,11 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	if err := dispatchExtraction(req, "engine_started"); err != nil {
 		return out, err
 	}
-	run := structuredRun{engine: e, model: model, calls: &out.ModelCalls, beforeCall: func(ctx context.Context) error { return authorizeExtractWork(ctx, req) }}
+	run := structuredRun{provider: e.completionProvider(model.config), model: model, calls: &out.ModelCalls, beforeCall: func(ctx context.Context) error { return authorizeExtractWork(ctx, req) }}
 	if req.Mode == engine.ExtractModeDocuments {
 		err = e.extractDocuments(ctx, req, run, &out)
 	} else {
-		err = e.extractSessions(ctx, req, run, &out)
+		err = e.extractSessions(ctx, req, run, sqliteMemoryPublisher{}, &out)
 	}
 	out.OK = err == nil
 	return
@@ -148,7 +148,7 @@ func (e *Engine) ConfirmSessionEntryCoverage(ctx context.Context, req engine.Ext
 }
 
 type structuredRun struct {
-	engine     *Engine
+	provider   CompletionProvider
 	model      modelSnapshot
 	calls      *int
 	beforeCall func(context.Context) error
@@ -168,10 +168,10 @@ func (r structuredRun) call(ctx context.Context, prompt, input, name string, sch
 		}
 	}
 	(*r.calls)++
-	res, err := r.engine.complete(ctx, req)
+	res, err := r.provider.Complete(ctx, req)
 	if err != nil {
 		var located interface{ OutputSchemaLocation() string }
-		if errors.As(err, &located) && isDefiniteSessionOutputCode(completionErrorCode(err)) {
+		if errors.As(err, &located) && engine.CompletionFault(err) == engine.FaultSchemaInvalid {
 			return bridgeOutputError(completionErrorCode(err), located.OutputSchemaLocation())
 		}
 		return err
@@ -281,11 +281,7 @@ type graphOutput struct {
 }
 
 func isCombinedSchemaRejection(err error) bool {
-	switch completionErrorCode(err) {
-	case "completion_schema_unsupported", "codex_schema_unsupported", "codex_response_format_unsupported", "pi_provider_schema_unsupported":
-		return true
-	}
-	return false
+	return engine.CompletionFault(err) == engine.FaultSchemaUnsupported
 }
 
 func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds string, window BudgetWindow, sourceTexts map[string]sourceEntryTexts, diagnostics *[]engine.ExtractionDiagnostic) (distillOutput, bool, error) {
@@ -431,7 +427,7 @@ func groupReceipt(ctx context.Context, db sqliteutil.RowQueryer, ds, key string)
 	return docs, err
 }
 
-func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest, run structuredRun, out *engine.ExtractResult) error {
+func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest, run structuredRun, publisher MemoryPublisher, out *engine.ExtractResult) error {
 	ds := req.Scope.DatasetID
 	all, err := e.readSessionEntries(ctx, req)
 	if err != nil {
@@ -527,7 +523,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 				}
 				accepted := map[string]bool{}
 				for i, lesson := range result.Lessons {
-					id, err := v30PublishLesson(ctx, tx, ds, session, date, lesson, result.graphOutput, i)
+					id, err := publisher.PublishLessonTx(ctx, tx, ds, session, date, lesson, result.graphOutput, i)
 					if err != nil {
 						return err
 					}
@@ -581,7 +577,14 @@ func recordGroupResult(out *engine.ExtractResult, entries, docs []string, reused
 	out.CoveredEntryIDs = append(out.CoveredEntryIDs, entries...)
 }
 
-func v30PublishLesson(ctx context.Context, tx *sql.Tx, ds, session, date string, lesson lessonOutput, graph graphOutput, index int) (string, error) {
+// MemoryPublisher writes a validated lesson and its graph inside the group transaction.
+type MemoryPublisher interface {
+	PublishLessonTx(ctx context.Context, tx *sql.Tx, dataset, session, date string, lesson lessonOutput, graph graphOutput, index int) (string, error)
+}
+
+type sqliteMemoryPublisher struct{}
+
+func (sqliteMemoryPublisher) PublishLessonTx(ctx context.Context, tx *sql.Tx, ds, session, date string, lesson lessonOutput, graph graphOutput, index int) (string, error) {
 	hash, stamp, id := contentHash(lesson.Statement), nowText(), uuid.NewString()
 	sources := jsonList(lesson.Sources)
 	existing, err := sqliteutil.Value[string](ctx, tx, `SELECT id FROM memories WHERE dataset_id=? AND kind='memory' AND content_hash=?
@@ -724,25 +727,4 @@ func storeGraph(ctx context.Context, tx *sql.Tx, ds, doc, hash, date string, g g
 		}
 	}
 	return nil
-}
-
-func (e *Engine) PublishSessionMemoryTx(ctx context.Context, tx *sql.Tx, dataset, session, agent string, input engine.SessionMemory) (string, error) {
-	end, err := e.begin()
-	if err != nil {
-		return "", err
-	}
-	defer end()
-	lesson := lessonOutput{
-		AgentID: agent,
-		Title:   strings.TrimSpace(input.Title), Statement: strings.TrimSpace(input.Statement), WhyLearned: strings.TrimSpace(input.WhyLearned),
-		Type: input.LessonType, StateKey: input.StateKey,
-		Sources: input.SourceMessageIDs, SearchTerms: normalizedSearchTerms(input.SearchTerms),
-	}
-	if lesson.Title == "" || lesson.Statement == "" || lesson.WhyLearned == "" || len(lesson.Sources) == 0 {
-		return "", engine.ErrInvalidArgument
-	}
-	if code, _ := lesson.normalizeType(); code != "" {
-		return "", engine.ErrInvalidArgument
-	}
-	return v30PublishLesson(ctx, tx, dataset, session, time.Now().In(e.location).Format(time.DateOnly), lesson, graphOutput{}, 0)
 }

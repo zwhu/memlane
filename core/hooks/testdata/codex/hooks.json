@@ -18,10 +18,6 @@
           {
             "type": "command",
             "command": "/synthetic/flux/bin/flux-hook stop"
-          },
-          {
-            "type": "command",
-            "command": "/synthetic/legacy/memlane-cognee/scripts/hook.py Stop"
           }
         ]
       }

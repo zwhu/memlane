@@ -159,17 +159,11 @@ func TestArchivedRawRecordsChildPreviewsMatchParentIdentity(t *testing.T) {
 	}
 	t.Run("children", func(t *testing.T) {
 		for _, identity := range identities {
-			path := "/v1/projects/p/raw-records/sessions/parent/children?agent_id=" + identity.agent + "&user_id=" + identity.user
-			result := decodeResponse[struct {
-				pageResult[rawItem]
-				Total int `json:"total_count"`
-			}](t, manage(t, s, "GET", path, "", http.StatusOK))
-			if result.Total != 1 {
-				t.Fatalf("total for %s/%s = %d", identity.agent, identity.user, result.Total)
-			}
+			path := "/api/projects/p/raw-records/sessions/parent/children?agent_id=" + identity.agent + "&user_id=" + identity.user
+			result := manageJSON[pageResult[rawItem]](t, s, "GET", path, "", http.StatusOK)
 			checkChild(t, result.Items, identity.agent, identity.user, identity.title)
 		}
-		path := "/v1/projects/p/raw-records/sessions/parent/children?user_id=two"
+		path := "/api/projects/p/raw-records/sessions/parent/children?user_id=two"
 		result := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET", path, "", http.StatusOK))
 		checkChild(t, result.Items, "agent", "two", "Second child")
 	})

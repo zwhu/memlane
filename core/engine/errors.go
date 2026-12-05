@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
 var (
@@ -50,16 +52,34 @@ func (e *EngineError) Error() string {
 
 func (e *EngineError) Unwrap() error { return e.Err }
 
-// IsBridgeExtractionFailure reports which terminal bridge codes may leave the
-// runner's extraction route with a request reference.
-func IsBridgeExtractionFailure(code string) bool {
-	switch code {
-	case "antigravity_authentication_required", "antigravity_schema_failed", "antigravity_structured_output_missing", "antigravity_timeout", "antigravity_tool_rejected", "antigravity_tools_not_isolated",
-		"codex_authentication_required", "codex_context_exceeded", "codex_event_unrecognized", "codex_model_or_permissions_changed", "codex_process_cleanup_unknown", "codex_schema_failed", "codex_timeout", "codex_tool_or_rpc_rejected", "codex_unexpected_tool_execution",
-		"pi_auto_compaction_unexpected", "pi_event_unrecognized", "pi_schema_failed", "pi_timeout", "pi_tool_or_retry_rejected", "pi_tool_rejected", "traex_tools_not_isolated":
-		return true
+// FaultClass is the provider-neutral completion classification.
+type FaultClass = bridge.FaultClass
+
+const (
+	FaultSchemaUnsupported = bridge.FaultSchemaUnsupported
+	FaultSchemaInvalid     = bridge.FaultSchemaInvalid
+)
+
+func ClassifyCompletionFault(code string, status int, cause error) FaultClass {
+	return bridge.ClassifyFault(code, status, cause)
+}
+
+func IsBridgeHTTPDiagnosticCode(code string) bool { return bridge.IsHTTPDiagnosticCode(code) }
+
+// IsBridgeExtractionFailure reports whether the runner can attach its request reference.
+func IsBridgeExtractionFailure(code string) bool { return bridge.IsExtractionFailure(code) }
+
+// CompletionFault normalizes typed completion errors and preserves their diagnostic code.
+func CompletionFault(err error) FaultClass {
+	var fault interface{ FaultClass() FaultClass }
+	if errors.As(err, &fault) {
+		return fault.FaultClass()
 	}
-	return false
+	var remote *EngineError
+	if errors.As(err, &remote) {
+		return bridge.ClassifyFault(remote.Code, remote.StatusCode, err)
+	}
+	return bridge.ClassifyFault("", 0, err)
 }
 
 // ExtractionCompletionClass identifies known provider failures that may be
@@ -73,13 +93,21 @@ func ExtractionCompletionClass(code string, status int) (string, bool) {
 		case 401:
 			return "unauthorized", false
 		}
-	case "codex_model_unavailable", "model_not_found", "unauthorized", "auth_failed",
-		"codex_authentication_required", "antigravity_authentication_required":
-		return code, false
-	case "codex_timeout", "pi_timeout", "antigravity_timeout", "traex_timeout", "timeout", "deadline_exceeded",
-		"rate_limit", "rate_limit_exceeded", "http_429", "http_502", "http_503", "connection_reset", "codex_rate_limited", "rate_or_quota_limit", "429", "502", "503", "temporary_disconnect", "remote_interrupted",
-		"codex_remote_interrupted", "pi_remote_interrupted", "antigravity_remote_interrupted", "traex_remote_interrupted":
+	}
+	if bridge.IsProviderRateLimit(code) || bridge.IsWatchdogTimeout(code, nil) || bridge.IsTransientUnavailable(code) {
 		return code, true
+	}
+	switch code {
+	case "timeout", "deadline_exceeded":
+		return code, true
+	case "model_not_found", "unauthorized", "auth_failed":
+		return code, false
+	}
+	if bridge.IsHTTPDiagnosticCode(code) {
+		switch bridge.ClassifyFault(code, status, nil) {
+		case bridge.FaultAuthRequired, bridge.FaultUnavailable:
+			return code, false
+		}
 	}
 	return "", false
 }

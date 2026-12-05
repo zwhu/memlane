@@ -13,16 +13,8 @@ import (
 	"time"
 )
 
-type HookCommandKind int
-
-const (
-	HookCommandOther HookCommandKind = iota
-	HookCommandManagedCurrent
-	HookCommandManagedLegacy
-)
-
 type HookCommandContext struct {
-	HostKind, Event, GroupName, BinaryPath string
+	HostKind, Event, BinaryPath string
 }
 
 // The installer uses literal shell words, including adjacent quoted parts
@@ -33,9 +25,6 @@ const hookWord = `(?:[-a-zA-Z0-9_./:@%+=,]+|'[^']*'|"[^"$` + "`" + `\\]*")+`
 var literalHookCommand = regexp.MustCompile(`^` + hookWord + `(?:[ \t]+` + hookWord + `)*$`)
 var literalHookPart = regexp.MustCompile(`[-a-zA-Z0-9_./:@%+=,]+|'[^']*'|"[^"$` + "`" + `\\]*"|[ \t]+`)
 var literalHookInvocation = regexp.MustCompile(`^(` + hookWord + `(?:[ \t]+` + hookWord + `){2,3})(?:[ \t;&|<>()\r\n]|$)`)
-var legacyIDEScript = regexp.MustCompile(`/managed-marketplaces/trae_ide-[a-f0-9]{24}/[a-f0-9]{20}/plugins/cognee/scripts/trae_ide_hook\.py$`)
-var pythonExecutable = regexp.MustCompile(`^python(?:3(?:\.[0-9]+)?)?$`)
-var legacyHookNames = []string{"memlane-cognee", "memlane_cognee", "memlane-memory"}
 
 func literalHookWords(command string) []string {
 	if strings.ContainsAny(command, "\r\n\x00") {
@@ -179,66 +168,6 @@ func nativeHookInvocation(words []string, ctx HookCommandContext) bool {
 		(strings.EqualFold(filepath.Base(words[0]), "memlane") || sameConfiguredHookBinary(words[0], ctx.BinaryPath))
 }
 
-func standaloneHookInvocation(words []string, ctx HookCommandContext) bool {
-	return len(words) >= 3 && filepath.IsAbs(words[0]) && strings.EqualFold(filepath.Base(words[0]), "memlane-hook") &&
-		hookHostMatches(words[1], ctx.HostKind) && validHookEvent(DisplayHookEventName(words[2]), ctx.Event)
-}
-
-// ClassifyHookCommand matches known Memlane command forms without executing them.
-func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandContext) HookCommandKind {
-	words := literalHookWords(command)
-	if len(words) == 0 {
-		return HookCommandOther
-	}
-	program := words[0]
-	base := filepath.Base(program)
-	absolute := filepath.IsAbs(program)
-	if nativeHookInvocation(words, ctx) {
-		if hookDynamicArgs(words[4:]) {
-			return HookCommandManagedCurrent
-		}
-		if hookConnectionArgs(words[4:]) {
-			return HookCommandManagedLegacy
-		}
-	}
-	if standaloneHookInvocation(words, ctx) && (len(words) == 3 || hookConnectionArgs(words[3:])) ||
-		len(words) == 2 && absolute && strings.EqualFold(base, "memlane-hook") && validHookEvent(DisplayHookEventName(words[1]), ctx.Event) {
-		return HookCommandManagedLegacy
-	}
-	if len(words) == 1 && program == "./scripts/run-agy-hook" &&
-		hookHostMatches(HostAntigravity, ctx.HostKind) && slices.Contains(legacyHookNames, ctx.GroupName) &&
-		(ctx.Event == "" || validHookEvent(DisplayHookEventName(ctx.Event), "")) {
-		return HookCommandManagedLegacy
-	}
-	if hookHostMatches(HostTraeIDE, ctx.HostKind) && pythonExecutable.MatchString(base) {
-		args := words[1:]
-		if len(args) == 3 && args[0] == "-B" {
-			args = args[1:]
-		}
-		if len(args) == 2 && filepath.IsAbs(args[0]) && legacyIDEScript.MatchString(args[0]) &&
-			validHookEvent(DisplayHookEventName(args[1]), ctx.Event) {
-			return HookCommandManagedLegacy
-		}
-	}
-	if len(words) == 2 && absolute && validHookEvent(DisplayHookEventName(words[1]), ctx.Event) {
-		dir := filepath.Dir(program)
-		if filepath.Base(dir) == "scripts" {
-			dir = filepath.Dir(dir)
-		}
-		if slices.Contains(legacyHookNames, filepath.Base(dir)) {
-			host := legacyHookScriptHosts[base]
-			if host != "" && hookHostMatches(host, ctx.HostKind) {
-				return HookCommandManagedLegacy
-			}
-		}
-	}
-	return HookCommandOther
-}
-
-var legacyHookScriptHosts = map[string]string{
-	"hook.py": HostCodex, "legacy-hook": HostCodex, "traex_hook.py": HostTraeX,
-}
-
 func sameConfiguredHookBinary(program, binaryPath string) bool {
 	if !filepath.IsAbs(program) || !filepath.IsAbs(binaryPath) {
 		return false
@@ -275,25 +204,17 @@ func canonicalMissingHookBinary(path string) (string, bool) {
 	}
 }
 
-func ClassifyHookEntry(entry map[string]any, ctx HookCommandContext) HookCommandKind {
-	if entry["type"] != "command" {
-		return HookCommandOther
-	}
-	command, _ := entry["command"].(string)
-	return ClassifyHookCommand(command, entry["_memlane_managed"] == "memlane-hook", ctx)
-}
-
-// ManagedHookCommandBinding extracts a static binding from a legacy V1 Memlane hook command.
-func ManagedHookCommandBinding(entry map[string]any, ctx HookCommandContext) (gatewayURL, keyFile string, ok bool) {
-	if entry["type"] != "command" {
-		return "", "", false
-	}
+// IsCurrentHookEntry identifies a literal dynamic command the installer can edit.
+func IsCurrentHookEntry(entry map[string]any, ctx HookCommandContext) bool {
 	command, _ := entry["command"].(string)
 	words := literalHookWords(command)
-	if !nativeHookInvocation(words, ctx) || !hookConnectionArgs(words[4:]) {
-		return "", "", false
-	}
-	return words[5], words[7], true
+	return entry["type"] == "command" && nativeHookInvocation(words, ctx) && hookDynamicArgs(words[4:])
+}
+
+// isTrustHookCommand identifies commands eligible for host trust reporting.
+func isTrustHookCommand(command string, ctx HookCommandContext) bool {
+	words := literalHookWords(command)
+	return nativeHookInvocation(words, ctx) && (hookDynamicArgs(words[4:]) || hookConnectionArgs(words[4:]))
 }
 
 // HookBindingInspection describes a managed hook and any verifiable literal binding.
@@ -325,19 +246,15 @@ func InspectManagedHookBinding(entry map[string]any, ctx HookCommandContext) Hoo
 			return HookBindingInspection{}
 		}
 		words = literalHookWords(prefix[1])
-		return HookBindingInspection{Managed: nativeHookInvocation(words, ctx) || standaloneHookInvocation(words, ctx)}
+		return HookBindingInspection{Managed: nativeHookInvocation(words, ctx)}
 	}
-	switch {
-	case nativeHookInvocation(words, ctx):
-		return inspectHookBindingFlags(words[0], words[4:], true)
-	case standaloneHookInvocation(words, ctx):
-		return inspectHookBindingFlags(words[0], words[3:], false)
-	default:
+	if !nativeHookInvocation(words, ctx) {
 		return HookBindingInspection{}
 	}
+	return inspectHookBindingFlags(words[0], words[4:])
 }
 
-func inspectHookBindingFlags(binaryPath string, words []string, allowDynamic bool) HookBindingInspection {
+func inspectHookBindingFlags(binaryPath string, words []string) HookBindingInspection {
 	result := HookBindingInspection{Managed: true, BinaryPath: binaryPath}
 	var gateway, key, profileDir string
 	for len(words) > 0 {
@@ -383,18 +300,8 @@ func inspectHookBindingFlags(binaryPath string, words []string, allowDynamic boo
 	result.ProfileDir = profileDir
 	if gateway != "" && key != "" {
 		result.Static, result.GatewayURL, result.KeyFile = true, gateway, key
-	} else if allowDynamic && gateway == "" && key == "" {
+	} else if gateway == "" && key == "" {
 		result.Dynamic = true
 	}
 	return result
-}
-
-// Hook handlers may be top-level rows or nested under a matcher group.
-// The caller chooses how many levels to descend and how to handle each group.
-func visitHookRows(rows []any, visit func(index int, row any, children []any, nested bool)) {
-	for i, row := range rows {
-		object := object(row)
-		children, nested := object["hooks"].([]any)
-		visit(i, row, children, nested)
-	}
 }

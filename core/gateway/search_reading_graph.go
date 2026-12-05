@@ -42,7 +42,6 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		in.Limit = 30
 	}
 	in.Limit = min(in.Limit, 50)
-	metadata := r.URL.Path == "/v1/search/metadata"
 	ctx := r.Context()
 	var items []catalogItem
 	var sessions []rawItem
@@ -71,11 +70,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 				return false
 			}
 		})
-		query := in
-		if metadata {
-			query.Limit++
-		}
-		items, sessions, err = s.catalogSearch(ctx, tx, query, refs, matchedNames)
+		items, sessions, err = s.catalogSearch(ctx, tx, in, refs, matchedNames)
 		return err
 	})
 	if writeDomainError(w, err) {
@@ -124,9 +119,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	for _, session := range sessions {
 		combined = append(combined, session)
 	}
-	hasMore := len(combined) > in.Limit
+	combined, hasMore := pageWindow(combined, in.Limit)
 	writeJSON(w, 200, map[string]any{"ok": true, "query": in.Query, "filter": in.Filter,
-		"items": combined[:min(len(combined), in.Limit)], "semantic_hits": hits, "generation": catalogGeneration, "has_more": hasMore})
+		"items": combined, "semantic_hits": hits, "generation": catalogGeneration, "has_more": hasMore})
 }
 
 func (s *Server) filterSemanticHits(ctx context.Context, filter string, hits []engine.SearchHit) ([]engine.SearchHit, error) {
@@ -187,8 +182,7 @@ func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, 
 	}
 	match := `(instr(lower(` + documentName + `),lower(?2))>0 OR instr(lower(` + documentLabel + `),lower(?2))>0
     OR instr(lower(d.category),lower(?2))>0 OR instr(lower(` + commonCategory + `),lower(?2))>0 OR d.id=?2 OR d.session_id=?2)`
-	query := "SELECT " + docFields + "," + projectField + ` FROM json_each(?1) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
-		visibleDocument + " AND " + match
+	query := "SELECT " + docFields + "," + projectField + catalogDatasetSource + " AND " + match
 	switch in.Filter {
 	case "knowledge":
 		query += " AND d.kind IN ('memory','direct')"

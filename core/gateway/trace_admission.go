@@ -29,7 +29,7 @@ func writeTraceSkip(w http.ResponseWriter, status traceGateStatus) {
 // Admission also receives compatible host names from externally provisioned
 // agents. Keep these aliases local to admission and outcome handling.
 func traceAdmissionHost(host string) string {
-	switch traceCommandKey(host) {
+	switch hooks.TraceCommandKey(host) {
 	case "claude", "claude-code", "claude_code":
 		return "claude"
 	case "trae":
@@ -70,11 +70,11 @@ func lowSignalAutoTrace(host string, fields map[string]any, command traceCommand
 	default:
 		return false
 	}
-	if traceAdmissionFailure(host, fields) {
+	if traceAdmissionFailure(fields) {
 		return false
 	}
-	name := traceCommandKey(traceTool(fields))
-	if !traceIdentityMatches(fields, name, traceCommandKey, "origin_function", "tool_name") ||
+	name := hooks.TraceCommandKey(traceTool(fields))
+	if !traceIdentityMatches(fields, name, hooks.TraceCommandKey, "origin_function", "tool_name") ||
 		!traceIdentityMatches(fields, host, traceAdmissionHost, "host", "agent_kind") {
 		return false
 	}
@@ -111,8 +111,8 @@ func traceIdentityMatches(fields map[string]any, expected string, normalize func
 	return true
 }
 
-func traceAdmissionFailure(host string, fields map[string]any) bool {
-	if hooks.ObserveTrace(host, "", "", fields, nil).Failed {
+func traceAdmissionFailure(fields map[string]any) bool {
+	if hooks.TraceControlFailed(fields) {
 		return true
 	}
 	for _, key := range []string{"event", "event_name", "hook_event_name"} {
@@ -122,7 +122,7 @@ func traceAdmissionFailure(host string, fields map[string]any) bool {
 	}
 	for _, key := range []string{"method_return_value", "result"} {
 		result, _ := fields[key].(map[string]any)
-		if hooks.ObserveTrace(host, "", "", result, nil).Failed {
+		if hooks.TraceControlFailed(result) {
 			return true
 		}
 	}
@@ -133,7 +133,7 @@ func traceAdmissionFailure(host string, fields map[string]any) bool {
 // with result metadata are left to the outcome and identity checks.
 func traceAdmissionParams(fields map[string]any, command, group string) bool {
 	for key, value := range fields {
-		switch traceCommandKey(key) {
+		switch hooks.TraceCommandKey(key) {
 		case "method_params", "tool_input", "params", "arguments", "args", "input":
 			switch params := value.(type) {
 			case map[string]any:
@@ -163,7 +163,7 @@ func traceAdmissionParams(fields map[string]any, command, group string) bool {
 }
 
 func passiveTraceParam(key string, value any, command, group string) bool {
-	key = traceCommandKey(key)
+	key = hooks.TraceCommandKey(key)
 	text, isText := value.(string)
 	if command != "" {
 		switch key {
@@ -216,63 +216,13 @@ func traceNumberParam(value any) bool {
 	return false
 }
 
-// literalTraceArgv accepts one POSIX command made up entirely of literal words.
+// literalTraceArgv rules out executable aliases and wrappers before classifying a trace.
 func literalTraceArgv(command string) ([]string, bool) {
-	if strings.ContainsAny(command, "\r\n\x00") {
+	argv, ok := hooks.LiteralTraceArgv(command)
+	if !ok || len(argv) == 0 {
 		return nil, false
 	}
-	var argv []string
-	var word strings.Builder
-	var quote byte
-	started := false
-	for i := 0; i < len(command); i++ {
-		c := command[i]
-		switch {
-		case c == quote:
-			quote = 0
-			continue
-		case c == '\\' && quote != '\'':
-			if i+1 == len(command) {
-				return nil, false
-			}
-			if quote != '"' || strings.ContainsRune("$`\"\\", rune(command[i+1])) {
-				i++
-				c = command[i]
-			}
-		case quote == '"':
-			if c == '$' || c == '`' {
-				return nil, false
-			}
-		case quote == 0:
-			switch c {
-			case '\'', '"':
-				quote, started = c, true
-				continue
-			case ' ', '\t':
-				if started {
-					argv = append(argv, word.String())
-					word.Reset()
-					started = false
-				}
-				continue
-			case '$', '`', '|', '&', ';', '<', '>', '(', ')', '{', '}', '#', '~', '*', '?', '[', ']':
-				return nil, false
-			}
-		}
-		word.WriteByte(c)
-		started = true
-	}
-	if quote != 0 {
-		return nil, false
-	}
-	if started {
-		argv = append(argv, word.String())
-	}
-	if len(argv) == 0 {
-		return nil, false
-	}
-	name := traceExecutable(argv[0])
-	switch name {
+	switch traceExecutable(argv[0]) {
 	case "", "sh", "bash", "zsh", "env", "pwsh", "powershell", "powershell.exe", "functions.exec":
 		return nil, false
 	}
@@ -518,4 +468,76 @@ func readOnlyTraceGit(args []string) bool {
 	}
 	rule, ok := traceGitCommands[name]
 	return ok && rule.accepts(args)
+}
+
+func hookTraceObservation(req captureRequest, host string) *hooks.TraceObservation {
+	o := req.TraceObservation
+	if o == nil || o.Evidence != "hook_event" || traceAdmissionHost(host) == "" {
+		return nil
+	}
+	return o
+}
+
+func normalizeTraceAdmission(req captureRequest, fields map[string]any, host string) (traceCommandInfo, bool) {
+	command := hooks.ResolveTraceCommand(fields)
+	name := traceTool(fields)
+	fallback, _ := fields["status"].(string)
+	// Output and stdout aliases contain body data. Only structured result
+	// envelopes can supply exit evidence.
+	host = traceAdmissionHost(host)
+	event := hooks.ObserveTrace(host, "", name, fields, fields["method_return_value"], fields["result"])
+	event.Evidence = ""
+	if o := hookTraceObservation(req, host); o != nil {
+		event.Evidence = o.Evidence
+		event.MergeControl(*o)
+		fallback = "success"
+		if o.CallID != "" && req.MessageID == "tool:"+o.CallID {
+			fields["call_id"] = o.CallID
+		}
+	}
+	if command.Ambiguous || event.Ambiguous {
+		command = traceCommandInfo{Ambiguous: true}
+		event.Ambiguous = true
+	}
+	if status := hooks.TraceStatus(host, name, command.Text, event, fallback); status != "" {
+		fields["status"] = status
+	}
+	if event.ErrorMessage != "" && stringField(fields, "error_message") == "" {
+		fields["error_message"] = event.ErrorMessage
+	}
+	if event.ExitCode != nil && !event.ConflictingExit {
+		fields["exit_code"] = *event.ExitCode
+	}
+	return command, event.ConflictingExit || event.UnparseableExit
+}
+
+func tracePrivacySupplements(normalized map[string]any, observation *hooks.TraceObservation, command traceCommandInfo) []any {
+	budget, _ := traceOutputBudget(normalized, command)
+	errorMessage, _ := traceErrorText(normalized, budget == 8192)
+	contents := []any{normalized["call_id"], errorMessage}
+	if observation != nil {
+		contents = append(contents, observation.CallID, observation.ErrorMessage)
+	}
+	for _, field := range traceReturnKeys {
+		contents = appendTracePrivacyContainers(contents, normalized[field])
+	}
+	return appendTracePrivacyContainers(contents, errorMessage)
+}
+
+func appendTracePrivacyContainers(out []any, value any) []any {
+	switch v := value.(type) {
+	case string:
+		if decoded := decodeTraceContainer(v); decoded != nil {
+			out = append(out, decoded)
+		}
+	case []any:
+		for _, child := range v {
+			out = appendTracePrivacyContainers(out, child)
+		}
+	case map[string]any:
+		for _, child := range v {
+			out = appendTracePrivacyContainers(out, child)
+		}
+	}
+	return out
 }

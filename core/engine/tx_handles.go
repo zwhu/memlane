@@ -31,11 +31,3 @@ type SessionMemory struct {
 	SourceMessageIDs []string `json:"source_message_ids"`
 	SearchTerms      []string `json:"search_terms"`
 }
-
-// SessionMemoryPublisher publishes a lesson and its indexes using the caller's
-// unified write transaction.
-type SessionMemoryPublisher interface {
-	PublishSessionMemoryTx(ctx context.Context, tx *sql.Tx, dataset, session, agent string, memory SessionMemory) (string, error)
-}
-
-const IngestKindMemory IngestKind = "memory"

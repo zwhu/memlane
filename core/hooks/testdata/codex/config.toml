@@ -1,0 +1,8 @@
+# User Codex settings
+model = "gpt-5"
+
+[mcp_servers.user_tools]
+url = "http://127.0.0.1:9910/mcp"
+
+[plugins.flux]
+enabled = true

@@ -40,7 +40,6 @@ type connectionPreview struct {
 	NeedsRepair     bool     `json:"needs_hook_repair,omitempty"`
 	Blockers        []string `json:"blockers,omitempty"`
 	DisabledPlugins []string `json:"disabled_plugins,omitempty"`
-	Summary         string   `json:"summary,omitempty"`
 	DiffSummary     string   `json:"diff_summary,omitempty"`
 }
 
@@ -121,18 +120,8 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	p.opts = hooks.InstallOptions{Host: kind, ProfileDir: host.ProfileDir, HomeDir: discovery.Home,
 		BinaryPath: binary, GatewayURL: s.cfg.GatewayURL, KeyFile: keyFile,
 		MCPConfigPath: hooks.DefaultHostMCPConfigPath(kind, discovery.Home)}
-	policy := hooks.DefaultConflictPolicy(hooks.ReadSyncedHookBinary(storeRoot, kind, host.ProfileDir))
-	p.opts.ConflictPolicy = &policy
 	p.edit, err = hooks.InstallHostConfig(p.opts)
-	switch {
-	case errors.Is(err, hooks.ErrConflictBlocked):
-		var details []string
-		for _, conflict := range p.edit.Conflicts.ThirdPartyConflicts {
-			details = append(details, fmt.Sprintf("%s（%s）", conflict.EntryName, conflict.ConfigPath))
-		}
-		p.view.Summary = strings.Join(details, "、")
-		return p.blocked("third_party_conflict"), nil
-	case err != nil:
+	if err != nil {
 		return p.blocked("connection_config_unreadable"), nil
 	}
 	bindingPath := ""
@@ -154,10 +143,6 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	if len(p.edit.Previews) > 0 {
 		p.view.Target = p.edit.Previews[0].Path
 	}
-	p.view.DisabledPlugins = hooks.DisabledLegacyPlugins(p.edit)
-	if len(p.view.DisabledPlugins) > 0 {
-		p.view.Summary = "停用旧插件 " + strings.Join(p.view.DisabledPlugins, "、")
-	}
 	baseline, replaced := p.binding.ReviewedBinding(false, kind, host.ProfileDir)
 	if baseline.StoreRoot != "" {
 		if len(replaced) == 0 {
@@ -165,7 +150,7 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 		}
 		p.view.DiffSummary = fmt.Sprintf("从 %s 切换记忆库并备份绑定，原库宿主将断开（%s）",
 			p.binding.Baseline.StoreRoot, strings.Join(replaced, "、"))
-		p.view.DisabledPlugins = append(p.view.DisabledPlugins, replaced...)
+		p.view.DisabledPlugins = replaced
 	}
 	p.row.Status = hookConnectionStatus(registered, status.installed || status.bindingMismatch)
 	p.row.NeedsHookRepair = status.needsRepair || status.bindingMismatch
@@ -443,16 +428,12 @@ func (p connectionPlan) repairView() map[string]any {
 	for _, blocker := range p.view.Blockers {
 		blockers = append(blockers, map[string]string{"code": blocker, "phase": "pre_mutation"})
 	}
-	preserved := 0
-	if p.edit.Conflicts != nil {
-		preserved = p.edit.Conflicts.UnrelatedCount
-	}
 	return map[string]any{
 		"revision": p.view.Revision, "repaired": false, "repairable": p.view.OK, "blockers": blockers,
 		"needs_hook_repair": p.view.NeedsRepair || len(p.edit.Previews) > 0 || p.binding.Changed,
 		"reviewed_sha":      p.view.ProposedSHA, "baseline_sha256": p.view.BaselineSHA, "proposed_sha256": p.view.ProposedSHA,
-		"backup_plan": p.view.BackupPlan, "preserved_third_party_groups": preserved,
-		"summary": p.view.Summary, "diff_summary": p.view.DiffSummary,
+		"backup_plan":  p.view.BackupPlan,
+		"diff_summary": p.view.DiffSummary,
 	}
 }
 

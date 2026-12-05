@@ -19,7 +19,7 @@ const (
 	defaultSSEHeartbeat    = 25 * time.Second
 )
 
-// GatewayEvent is a lightweight, redacted change notification broadcast over GET /v1/events.
+// GatewayEvent is a lightweight, redacted change notification broadcast over GET /api/events.
 // It carries only identifiers and monotonic sequence metadata—never raw content or secrets.
 type GatewayEvent struct {
 	Seq         uint64 `json:"seq"`

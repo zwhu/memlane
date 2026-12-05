@@ -10,7 +10,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
@@ -92,6 +91,10 @@ func scanRawItem(row rowScanner) (rawItem, error) {
 	return pageRow.item, err
 }
 
+func (item rawItem) archiveScope() domain.CaptureArchiveScope {
+	return domain.CaptureArchiveScope{DatasetID: item.DatasetID, SessionID: item.SessionID, AgentID: item.AgentID, UserID: item.UserID}
+}
+
 func (item rawItem) sessionRef() engine.SessionRef {
 	return engine.SessionRef{DatasetID: item.DatasetID, UserID: item.UserID, SessionID: item.SessionID}
 }
@@ -118,22 +121,20 @@ func rawItemsWithPreviews(items []rawItem) iter.Seq[*rawItem] {
 	}
 }
 
-func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attempted bool, ready bool) {
+func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) {
 	reader := s.sessionHistoryReader()
 	refs := make([]engine.SessionRef, 0, len(items))
 	for item := range rawItemsWithPreviews(items) {
-		if item.Archived {
-			ready = true
-		} else if item.Kind == "session" && item.UserID != "" && item.SessionID != "" {
+		if !item.Archived && item.Kind == "session" && item.UserID != "" && item.SessionID != "" {
 			refs = append(refs, item.sessionRef())
 		}
 	}
 	if len(refs) == 0 || reader == nil {
-		return ready, ready
+		return
 	}
 	hydrated, err := reader.HydrateSessionsFromCache(ctx, refs)
 	if err != nil {
-		return true, ready
+		return
 	}
 	for item := range rawItemsWithPreviews(items) {
 		if item.Kind != "session" || item.Archived {
@@ -146,7 +147,6 @@ func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attem
 			}
 		}
 	}
-	return true, true
 }
 
 func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +165,6 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var out pageResult[rawItem]
 	var dataset string
-	var total int
 	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		args := []any{}
 		var cursorDatasets []string
@@ -174,11 +173,8 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 			if err := tx.QueryRowContext(ctx, "SELECT dataset_id FROM projects WHERE id=? AND kind='project' AND status='active'", project).Scan(&dataset); err != nil {
 				return err
 			}
-			if dataset == "" {
-				return domain.ErrNotFound
-			}
-			scope += " AND id=? AND dataset_id=?"
-			args = append(args, project, dataset)
+			scope += " AND id=?"
+			args = append(args, project)
 			cursorDatasets = []string{project, dataset}
 		} else {
 			var err error
@@ -230,11 +226,6 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if parent != "" {
-			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM ("+source+")", args...).Scan(&total); err != nil {
-				return err
-			}
-		}
 		out, err = page(ctx, tx, s.cursors, opts, source, args, scanRaw)
 		if err != nil {
 			return err
@@ -249,58 +240,9 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	hydratedAttempted, hydratedReady := s.hydrateRawSessions(ctx, out.Items)
+	s.hydrateRawSessions(ctx, out.Items)
 	applyCodexThreadNames(ctx, s.store.Reader(), out.Items)
-	if !strings.HasPrefix(r.URL.Path, "/v1/") {
-		writeJSON(w, 200, out)
-		return
-	}
-	if parent != "" {
-		writeJSON(w, 200, struct {
-			pageResult[rawItem]
-			ProjectID string `json:"project_id"`
-			DatasetID string `json:"dataset_id"`
-			Parent    string `json:"parent_session_id"`
-			Total     int    `json:"total_count"`
-		}{out, project, dataset, parent, total})
-		return
-	}
-	type desktopEntry struct {
-		rawItem
-		ItemKind string         `json:"item_kind"`
-		SortTS   int64          `json:"sort_ts_ns"`
-		Session  *rawItem       `json:"session,omitempty"`
-		Document map[string]any `json:"document,omitempty"`
-	}
-	entries := make([]desktopEntry, 0, len(out.Items))
-	for i := range out.Items {
-		item := out.Items[i]
-		entry := desktopEntry{rawItem: item, ItemKind: item.Kind}
-		timestamp := item.LastActivityAt
-		if item.Kind == "session" {
-			sessionCopy := item
-			entry.Session = &sessionCopy
-		} else {
-			timestamp = item.UpdatedAt
-			if timestamp == "" {
-				timestamp = item.CreatedAt
-			}
-			entry.Document = map[string]any{"id": item.DocID, "datasetId": item.DatasetID, "label": item.DocLabel,
-				"name": item.DocName, "createdAt": item.CreatedAt, "updatedAt": item.UpdatedAt}
-		}
-		if at, err := time.Parse(time.RFC3339Nano, timestamp); err == nil {
-			entry.SortTS = at.UnixNano()
-		}
-		entries = append(entries, entry)
-	}
-	ready := hydratedReady
-	if !hydratedAttempted && dataset != "" {
-		if writeDomainError(w, s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM projects WHERE dataset_id=? AND (catalog_version<>'1' OR json_type(config_json,'$.catalog_sync')='object'))", dataset).Scan(&ready)) {
-			return
-		}
-	}
-	writeJSON(w, 200, map[string]any{"project_id": project, "dataset_id": dataset, "kind": kind, "cache_ready": ready,
-		"items": entries, "next_cursor": out.NextCursor, "has_more": out.HasMore})
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent string) (rawItem, error) {

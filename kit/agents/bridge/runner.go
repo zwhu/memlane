@@ -19,7 +19,8 @@ import (
 type driverSpec struct {
 	kind, privateDir, workspaceError string
 	lineLimit, totalLimit            int
-	byteActivity                     bool
+	byteActivity, combinedFrameError bool
+	rpcProtocol                      rpcProtocol
 	interruptTurn                    func(*transport)
 	args                             []string
 }
@@ -35,11 +36,11 @@ var (
 			"--disallowed-tool", "exec", "--disallowed-tool", "wait"},
 	}
 	piDriver = driverSpec{
-		kind: "pi", privateDir: "pi", lineLimit: 1 << 20, totalLimit: 8 << 20, byteActivity: true,
+		kind: "pi", privateDir: "pi", lineLimit: 1 << 20, totalLimit: 8 << 20, byteActivity: true, combinedFrameError: true, rpcProtocol: piRPCProtocol,
 		args: piRPCArgs, interruptTurn: interruptPi,
 	}
 	antigravityDriver = driverSpec{
-		kind: "antigravity", privateDir: "agy", lineLimit: MaxBodyBytes, totalLimit: 8 * MaxBodyBytes, byteActivity: true,
+		kind: "antigravity", privateDir: "agy", lineLimit: MaxBodyBytes, totalLimit: 8 * MaxBodyBytes, byteActivity: true, combinedFrameError: true,
 		args: []string{"--input-format", "stream-json", "--output-format", "stream-json"}, interruptTurn: interruptAntigravity,
 	}
 	catalogDriver = driverSpec{
@@ -109,13 +110,8 @@ func (w workspace) environment(opts ExecOptions) []string {
 			env = append(env, key+"="+value)
 		}
 	}
-	switch opts.BridgeKind {
-	case "codex":
-		env = append(env, "CODEX_HOME="+w.private)
-	case "traex":
-		env = append(env, "TRAE_HOME="+w.private, "TRAECLI_HOME="+filepath.Join(w.private, "cli"))
-	case "pi":
-		env = append(env, "PI_CODING_AGENT_DIR="+w.private, "PI_OFFLINE=1", "PI_TELEMETRY=0")
+	if driver := drivers[opts.BridgeKind]; driver != nil {
+		env = append(env, driver.workspaceEnv(w.private)...)
 	}
 	return append(env, opts.ProcessingEnvKey+"=1")
 }
@@ -206,7 +202,8 @@ type transport struct {
 	process                              *IsolatedProcess
 	kind                                 string
 	lineLimit, totalLimit, bytesReceived int
-	issued                               bool
+	issued, combinedFrameError           bool
+	rpcProtocol                          rpcProtocol
 }
 
 func (t *transport) frame(ctx context.Context, clock *ActivityClock) ([]byte, error) {
@@ -221,9 +218,9 @@ func (t *transport) frame(ctx context.Context, clock *ActivityClock) ([]byte, er
 func (t *transport) read(ctx context.Context, clock *ActivityClock) (map[string]any, error) {
 	line, err := t.frame(ctx, clock)
 	switch {
-	case err == errTotalLimit || t.kind == "codex" && errors.Is(err, errLineLimit):
+	case err == errTotalLimit || !t.combinedFrameError && errors.Is(err, errLineLimit):
 		return nil, t.fault(t.kind + "_output_limit")
-	case t.kind != "codex" && (errors.Is(err, io.EOF) || errors.Is(err, errLineLimit)):
+	case t.combinedFrameError && (errors.Is(err, io.EOF) || errors.Is(err, errLineLimit)):
 		return nil, t.fault(t.kind + "_transport_closed_or_limit")
 	case err != nil:
 		return nil, t.failure(err)
@@ -378,7 +375,7 @@ func (w *workspace) launch(ctx context.Context, opts ExecOptions, clock *Activit
 	if err != nil {
 		return nil, err
 	}
-	return &transport{process: p, kind: d.kind, lineLimit: d.lineLimit, totalLimit: d.totalLimit}, nil
+	return &transport{process: p, kind: d.kind, lineLimit: d.lineLimit, totalLimit: d.totalLimit, combinedFrameError: d.combinedFrameError, rpcProtocol: d.rpcProtocol}, nil
 }
 
 func encodeJSON(v any) string {
@@ -434,16 +431,43 @@ func (r *rpc) initialize(ctx context.Context, clock *ActivityClock, name string,
 	return true, r.send(ctx, clock, map[string]any{"method": "initialized", "params": map[string]any{}}, false)
 }
 
-func (r *rpc) request(ctx context.Context, clock *ActivityClock, method string, params map[string]any) (int, error) {
-	r.seq++
-	if r.kind == "pi" {
+type rpcProtocol struct {
+	envelope func(int, string, map[string]any) (map[string]any, bool)
+	reply    func(*rpc, context.Context, *ActivityClock, map[string]any, int, string) (map[string]any, bool, error)
+}
+
+var codexRPCProtocol = rpcProtocol{
+	envelope: func(id int, method string, params map[string]any) (map[string]any, bool) {
+		return map[string]any{"id": id, "method": method, "params": params}, method == "turn/start"
+	},
+	reply: codexReply,
+}
+
+var piRPCProtocol = rpcProtocol{
+	envelope: func(id int, method string, params map[string]any) (map[string]any, bool) {
 		if params == nil {
 			params = map[string]any{}
 		}
-		params["id"], params["type"] = piID(r.seq), method
-		return r.seq, r.send(ctx, clock, params, method == "prompt")
+		params["id"], params["type"] = piID(id), method
+		return params, method == "prompt"
+	},
+	reply: func(_ *rpc, _ context.Context, _ *ActivityClock, row map[string]any, id int, method string) (map[string]any, bool, error) {
+		result, err := piReply(row, piID(id), method)
+		return result, true, err
+	},
+}
+
+func (r *rpc) protocol() rpcProtocol {
+	if r.rpcProtocol.envelope == nil {
+		return codexRPCProtocol
 	}
-	return r.seq, r.send(ctx, clock, map[string]any{"id": r.seq, "method": method, "params": params}, method == "turn/start")
+	return r.rpcProtocol
+}
+
+func (r *rpc) request(ctx context.Context, clock *ActivityClock, method string, params map[string]any) (int, error) {
+	r.seq++
+	envelope, issuesTurn := r.protocol().envelope(r.seq, method, params)
+	return r.seq, r.send(ctx, clock, envelope, issuesTurn)
 }
 
 func sameRPCID(actual any, expected int) bool {
@@ -462,26 +486,30 @@ func (r *rpc) call(ctx context.Context, clock *ActivityClock, method string, par
 		if err != nil {
 			return nil, err
 		}
-		if r.kind == "pi" {
-			return piReply(row, piID(id), method)
-		}
-		if value, ok := row["id"]; ok {
-			if !sameRPCID(value, id) || truth(row["method"]) || truth(row["error"]) {
-				return nil, fault("codex_rpc_rejected")
-			}
-			clock.Touch()
-			if err := r.check(ctx, clock); err != nil {
-				return nil, err
-			}
-			return object(row["result"]), nil
-		}
-		if row["method"] == "error" {
-			return nil, remoteError(object(row["params"])["error"])
-		}
-		if strings.HasPrefix(text(row["method"]), "item/") {
-			return nil, fault("codex_tool_or_rpc_rejected")
+		if result, done, err := r.protocol().reply(r, ctx, clock, row, id, method); done || err != nil {
+			return result, err
 		}
 	}
+}
+
+func codexReply(r *rpc, ctx context.Context, clock *ActivityClock, row map[string]any, id int, _ string) (map[string]any, bool, error) {
+	if value, ok := row["id"]; ok {
+		if !sameRPCID(value, id) || truth(row["method"]) || truth(row["error"]) {
+			return nil, true, fault("codex_rpc_rejected")
+		}
+		clock.Touch()
+		if err := r.check(ctx, clock); err != nil {
+			return nil, true, err
+		}
+		return object(row["result"]), true, nil
+	}
+	if row["method"] == "error" {
+		return nil, true, remoteError(object(row["params"])["error"])
+	}
+	if strings.HasPrefix(text(row["method"]), "item/") {
+		return nil, true, fault("codex_tool_or_rpc_rejected")
+	}
+	return nil, false, nil
 }
 
 func piReply(row map[string]any, id, command string) (map[string]any, error) {

@@ -77,14 +77,16 @@ func TestHookBindingLifecycleAndStoreSwitch(t *testing.T) {
 	reject(t, file.GatewayURL != "http://127.0.0.1:18791" || codexEntry.GatewayURL != "http://127.0.0.1:18791", "expected port refresh on same-store merge, got file=%q entry=%q", file.GatewayURL, codexEntry.GatewayURL)
 
 	// 3. Switching store clears old store's hosts completely.
-	previewChanged, _, err := PreviewHookBindingUpsert(bindingPath, storeB, "http://127.0.0.1:18792", []HookBindingUpdate{{
+	preview, err := PlanHookBindingUpsert(bindingPath, storeB, "http://127.0.0.1:18792", []HookBindingUpdate{{
 		Host:       HostCodex,
 		ProfileDir: codexProfile,
 		AgentID:    "codex-b",
 		KeyFile:    keyBCodex,
 		BinaryPath: "/Applications/Memlane.app/Contents/MacOS/Memlane",
 	}}, false)
-	reject(t, err != nil || !previewChanged, "PreviewHookBindingUpsert switch store: changed=%v err=%v", previewChanged, err)
+	requireOK(t, err)
+	requireOK(t, preview.Validate())
+	reject(t, !preview.Changed, "store switch produced no binding change")
 	changed, err = UpsertHookBinding(bindingPath, storeB, "http://127.0.0.1:18792", HookBindingUpdate{
 		Host:       HostCodex,
 		ProfileDir: codexProfile,
@@ -257,19 +259,6 @@ func TestUserStateDirAndResolveStableHookBinary(t *testing.T) {
 		t.Fatalf("ResolveStableHookBinary(ephemeral) = (%q, %v, %v), want %q", gotPath, isDev, err, DevStagedExecutablePath(customState))
 	}
 
-	// ResolveHookBinary must not let legacy cache/dev-bin hijack an installed app fallback.
-	store := filepath.Join(root, "store")
-	legacyDevBin := filepath.Join(store, "cache", "dev-bin", "Memlane.app", "Contents", "MacOS", "Memlane")
-	if err := RecordSyncedHookBinaries(store, []SyncedHookBinary{{
-		Host:       HostCodex,
-		ConfigDir:  filepath.Join(root, ".codex"),
-		BinaryPath: legacyDevBin,
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	if resolved := ResolveHookBinary(store, HostCodex, filepath.Join(root, ".codex"), installed); resolved != installed {
-		t.Fatalf("ResolveHookBinary was hijacked by legacy cache/dev-bin: got %q, want %q", resolved, installed)
-	}
 }
 
 func TestBindingRejectsOutsideKeyBeforePublishing(t *testing.T) {
@@ -279,7 +268,8 @@ func TestBindingRejectsOutsideKeyBeforePublishing(t *testing.T) {
 	path := filepath.Join(root, "state", "hook-binding.json")
 	update := HookBindingUpdate{Host: HostCodex, ProfileDir: filepath.Join(root, ".codex"), KeyFile: outsideKey}
 	const gateway = "http://127.0.0.1:18790"
-	if _, _, err := PreviewHookBindingUpsert(path, store, gateway, []HookBindingUpdate{update}, false); err == nil {
+	plan, err := PlanHookBindingUpsert(path, store, gateway, []HookBindingUpdate{update}, false)
+	if err == nil && plan.Validate() == nil {
 		t.Fatal("preview accepted a key from another store")
 	}
 	if _, err := UpsertHookBinding(path, store, gateway, update); err == nil {

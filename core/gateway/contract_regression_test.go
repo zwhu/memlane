@@ -699,63 +699,55 @@ func TestContractCompletionHealthEndpoint(t *testing.T) {
 		t.Fatalf("gateway.NewServer: %v", err)
 	}
 
+	const route = "/api/completion/health"
+
 	// 1. Auth & browser Origin enforcement: anonymous -> 401, agent credential -> 403, browser Origin -> 403.
-	for _, route := range []string{"/api/completion/health", "/v1/completion/health"} {
-		if code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", nil); code != http.StatusUnauthorized || body["error"] != "unauthorized" {
-			t.Fatalf("anonymous GET %s = %d %+v, want 401 unauthorized", route, code, body)
-		}
-		if code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", agentHeaders(agentToken)); code != http.StatusForbidden || body["error"] != "management_required" {
-			t.Fatalf("agent GET %s = %d %+v, want 403 management_required", route, code, body)
-		}
-		originHeaders := mgmtHeaders()
-		originHeaders["Origin"] = "https://example.invalid"
-		if code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", originHeaders); code != http.StatusForbidden || body["error"] != "browser_origin_rejected" {
-			t.Fatalf("origin GET %s = %d %+v, want 403 browser_origin_rejected", route, code, body)
-		}
+	if code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", nil); code != http.StatusUnauthorized || body["error"] != "unauthorized" {
+		t.Fatalf("anonymous GET %s = %d %+v, want 401 unauthorized", route, code, body)
+	}
+	if code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", agentHeaders(agentToken)); code != http.StatusForbidden || body["error"] != "management_required" {
+		t.Fatalf("agent GET %s = %d %+v, want 403 management_required", route, code, body)
+	}
+	originHeaders := mgmtHeaders()
+	originHeaders["Origin"] = "https://example.invalid"
+	if code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", originHeaders); code != http.StatusForbidden || body["error"] != "browser_origin_rejected" {
+		t.Fatalf("origin GET %s = %d %+v, want 403 browser_origin_rejected", route, code, body)
 	}
 
 	// 2. Active agent_bridge -> 200 ready.
-	for _, route := range []string{"/api/completion/health", "/v1/completion/health"} {
-		code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
-		if code != http.StatusOK || body["status"] != "ready" || body["provider"] != "codex" || body["model"] != "gpt-test" {
-			t.Fatalf("ready GET %s = %d %+v, want 200 ready", route, code, body)
-		}
+	code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
+	if code != http.StatusOK || body["status"] != "ready" || body["provider"] != "codex" || body["model"] != "gpt-test" {
+		t.Fatalf("ready GET %s = %d %+v, want 200 ready", route, code, body)
 	}
 
 	// 3. Direct provider (bridge_inactive) -> 503 bridge_inactive.
 	providerProfile := *readyProfile
 	providerProfile.Mode = "provider"
 	active.Store(&providerProfile)
-	for _, route := range []string{"/api/completion/health", "/v1/completion/health"} {
-		code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
-		errObj, _ := body["error"].(map[string]any)
-		if code != http.StatusServiceUnavailable || errObj["code"] != "bridge_inactive" {
-			t.Fatalf("inactive GET %s = %d %+v, want 503 bridge_inactive", route, code, body)
-		}
+	code, body = doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
+	errObj, _ := body["error"].(map[string]any)
+	if code != http.StatusServiceUnavailable || errObj["code"] != "bridge_inactive" {
+		t.Fatalf("inactive GET %s = %d %+v, want 503 bridge_inactive", route, code, body)
 	}
 
 	// 4. Model mismatch -> 409 bridge_profile_mismatch.
 	mismatchProfile := *readyProfile
 	mismatchProfile.Model = "different-model"
 	active.Store(&mismatchProfile)
-	for _, route := range []string{"/api/completion/health", "/v1/completion/health"} {
-		code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
-		errObj, _ := body["error"].(map[string]any)
-		if code != http.StatusConflict || errObj["code"] != "bridge_profile_mismatch" {
-			t.Fatalf("mismatch GET %s = %d %+v, want 409 bridge_profile_mismatch", route, code, body)
-		}
+	code, body = doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
+	errObj, _ = body["error"].(map[string]any)
+	if code != http.StatusConflict || errObj["code"] != "bridge_profile_mismatch" {
+		t.Fatalf("mismatch GET %s = %d %+v, want 409 bridge_profile_mismatch", route, code, body)
 	}
 
 	// 5. Fingerprint drift -> 409 generation_bridge_changed_revalidate.
 	driftedProfile := *readyProfile
 	driftedProfile.ExpectedFingerprint = strings.Repeat("0", 64)
 	active.Store(&driftedProfile)
-	for _, route := range []string{"/api/completion/health", "/v1/completion/health"} {
-		code, body := doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
-		errObj, _ := body["error"].(map[string]any)
-		if code != http.StatusConflict || errObj["code"] != "generation_bridge_changed_revalidate" {
-			t.Fatalf("drifted GET %s = %d %+v, want 409 generation_bridge_changed_revalidate", route, code, body)
-		}
+	code, body = doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
+	errObj, _ = body["error"].(map[string]any)
+	if code != http.StatusConflict || errObj["code"] != "generation_bridge_changed_revalidate" {
+		t.Fatalf("drifted GET %s = %d %+v, want 409 generation_bridge_changed_revalidate", route, code, body)
 	}
 }
 
@@ -872,106 +864,103 @@ func TestContractGenerationReturnsDetectedBridgesAndDefaults(t *testing.T) {
 		_ = srv.Shutdown(shutCtx)
 	})
 
-	for _, route := range []string{"/api/generation", "/v1/generation"} {
-		code, resp := doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
-		if code != http.StatusOK {
-			t.Fatalf("GET %s = %d: %+v", route, code, resp)
-		}
-		raw, _ := json.Marshal(resp)
-		if strings.Contains(string(raw), "never-leak") {
-			t.Fatalf("GET %s leaked auth secret: %s", route, string(raw))
-		}
+	const route = "/api/generation"
+	code, resp := doHTTPJSON(t, srv, http.MethodGet, route, "", mgmtHeaders())
+	if code != http.StatusOK {
+		t.Fatalf("GET %s = %d: %+v", route, code, resp)
+	}
+	raw, _ := json.Marshal(resp)
+	if strings.Contains(string(raw), "never-leak") {
+		t.Fatalf("GET %s leaked auth secret: %s", route, string(raw))
+	}
 
-		detectedRaw, ok := resp["detected_processing_clis"].([]any)
-		if !ok || len(detectedRaw) != 4 {
-			t.Fatalf("GET %s detected_processing_clis = %#v, want 4 entries", route, resp["detected_processing_clis"])
+	detectedRaw, ok := resp["detected_processing_clis"].([]any)
+	if !ok || len(detectedRaw) != 4 {
+		t.Fatalf("GET %s detected_processing_clis = %#v, want 4 entries", route, resp["detected_processing_clis"])
+	}
+	var detected []string
+	for _, v := range detectedRaw {
+		detected = append(detected, v.(string))
+	}
+	for _, kind := range []string{"codex", "pi", "traex", "antigravity"} {
+		if !slices.Contains(detected, kind) {
+			t.Fatalf("GET %s missing %s in detected_processing_clis: %v", route, kind, detected)
 		}
-		var detected []string
-		for _, v := range detectedRaw {
-			detected = append(detected, v.(string))
-		}
-		for _, kind := range []string{"codex", "pi", "traex", "antigravity"} {
-			if !slices.Contains(detected, kind) {
-				t.Fatalf("GET %s missing %s in detected_processing_clis: %v", route, kind, detected)
-			}
-		}
+	}
 
-		defaultsMap, ok := resp["agent_defaults"].(map[string]any)
-		if !ok || len(defaultsMap) != 4 {
-			t.Fatalf("GET %s agent_defaults = %#v, want 4 entries", route, resp["agent_defaults"])
-		}
-		bridgesMap, ok := resp["agent_bridges"].(map[string]any)
-		if !ok || len(bridgesMap) != 4 {
-			t.Fatalf("GET %s agent_bridges = %#v, want 4 entries", route, resp["agent_bridges"])
-		}
+	defaultsMap, ok := resp["agent_defaults"].(map[string]any)
+	if !ok || len(defaultsMap) != 4 {
+		t.Fatalf("GET %s agent_defaults = %#v, want 4 entries", route, resp["agent_defaults"])
+	}
+	bridgesMap, ok := resp["agent_bridges"].(map[string]any)
+	if !ok || len(bridgesMap) != 4 {
+		t.Fatalf("GET %s agent_bridges = %#v, want 4 entries", route, resp["agent_bridges"])
+	}
 
-		codexDef := defaultsMap["codex"].(map[string]any)
-		if codexDef["model"] != "gpt-5.4" || codexDef["provider"] != "openai" || codexDef["source"] != "agent_config" ||
-			codexDef["reasoning_effort"] != "high" || codexDef["service_tier"] != "fast" {
-			t.Fatalf("unexpected codex agent_defaults: %+v", codexDef)
-		}
-		piDef := defaultsMap["pi"].(map[string]any)
-		if piDef["model"] != "deepseek-reasoner" || piDef["provider"] != "deepseek" || piDef["thinking_level"] != "medium" {
-			t.Fatalf("unexpected pi agent_defaults: %+v", piDef)
-		}
-		traexDef := defaultsMap["traex"].(map[string]any)
-		if traexDef["model"] != "doubao-seed-code" || traexDef["provider"] != "trae" {
-			t.Fatalf("unexpected traex agent_defaults: %+v", traexDef)
-		}
-		agyDef := defaultsMap["antigravity"].(map[string]any)
-		if agyDef["model"] != "gemini-2.5-pro" || agyDef["provider"] != "google" || agyDef["configuration_source"] != "agy_cli_settings" {
-			t.Fatalf("unexpected antigravity agent_defaults: %+v", agyDef)
-		}
+	codexDef := defaultsMap["codex"].(map[string]any)
+	if codexDef["model"] != "gpt-5.4" || codexDef["provider"] != "openai" || codexDef["source"] != "agent_config" ||
+		codexDef["reasoning_effort"] != "high" || codexDef["service_tier"] != "fast" {
+		t.Fatalf("unexpected codex agent_defaults: %+v", codexDef)
+	}
+	piDef := defaultsMap["pi"].(map[string]any)
+	if piDef["model"] != "deepseek-reasoner" || piDef["provider"] != "deepseek" || piDef["thinking_level"] != "medium" {
+		t.Fatalf("unexpected pi agent_defaults: %+v", piDef)
+	}
+	traexDef := defaultsMap["traex"].(map[string]any)
+	if traexDef["model"] != "doubao-seed-code" || traexDef["provider"] != "trae" {
+		t.Fatalf("unexpected traex agent_defaults: %+v", traexDef)
+	}
+	agyDef := defaultsMap["antigravity"].(map[string]any)
+	if agyDef["model"] != "gemini-2.5-pro" || agyDef["provider"] != "google" || agyDef["configuration_source"] != "agy_cli_settings" {
+		t.Fatalf("unexpected antigravity agent_defaults: %+v", agyDef)
+	}
 
-		codexBridge := bridgesMap["codex"].(map[string]any)
-		if codexBridge["mode"] != "agent_bridge" || codexBridge["bridge_kind"] != "codex" || codexBridge["model"] != "gpt-5.4" {
-			t.Fatalf("unexpected codex agent_bridges: %+v", codexBridge)
-		}
-		piBridge := bridgesMap["pi"].(map[string]any)
-		if piBridge["mode"] != "agent_bridge" || piBridge["bridge_kind"] != "pi" || piBridge["bridge_provider"] != "deepseek" || piBridge["model"] != "deepseek-reasoner" {
-			t.Fatalf("unexpected pi agent_bridges: %+v", piBridge)
-		}
+	codexBridge := bridgesMap["codex"].(map[string]any)
+	if codexBridge["mode"] != "agent_bridge" || codexBridge["bridge_kind"] != "codex" || codexBridge["model"] != "gpt-5.4" {
+		t.Fatalf("unexpected codex agent_bridges: %+v", codexBridge)
+	}
+	piBridge := bridgesMap["pi"].(map[string]any)
+	if piBridge["mode"] != "agent_bridge" || piBridge["bridge_kind"] != "pi" || piBridge["bridge_provider"] != "deepseek" || piBridge["model"] != "deepseek-reasoner" {
+		t.Fatalf("unexpected pi agent_bridges: %+v", piBridge)
+	}
 
-		// Verify returned bridge profiles round-trip cleanly through PUT /api/generation/profiles/{id},
-		// and POST /v1/generation/validations persists & returns agent_defaults on GET /api/generation.
-		if route == "/api/generation" {
-			for _, kind := range []string{"codex", "pi", "traex", "antigravity"} {
-				profileBytes, err := json.Marshal(bridgesMap[kind])
-				if err != nil {
-					t.Fatal(err)
-				}
-				saveCode, saveResp := doHTTPJSON(t, srv, http.MethodPut, "/api/generation/profiles/agent-"+kind, string(profileBytes), mgmtHeaders())
-				if saveCode != http.StatusOK {
-					t.Fatalf("PUT bridge profile %s = %d: %+v (payload=%s)", kind, saveCode, saveResp, string(profileBytes))
-				}
-			}
-			valCode, valResp := doHTTPJSON(t, srv, http.MethodPost, "/v1/generation/validations",
-				`{"profile":{"id":"agent-codex","revision":1},"operation_id":"op-codex-val"}`, mgmtHeaders())
-			if valCode != http.StatusAccepted || valResp["status"] != "running" || valResp["operation_id"] != "op-codex-val" {
-				t.Fatalf("POST /v1/generation/validations = %d %+v", valCode, valResp)
-			}
-			var getValCode int
-			var getValResp map[string]any
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				getValCode, getValResp = doHTTPJSON(t, srv, http.MethodGet, "/v1/generation/validations/op-codex-val", "", mgmtHeaders())
-				if getValCode != http.StatusOK {
-					t.Fatalf("GET /v1/generation/validations/op-codex-val = %d %+v", getValCode, getValResp)
-				}
-				if getValResp["status"] != "running" && getValResp["status"] != "queued" {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			if getValResp["status"] != "passed" {
-				t.Fatalf("GET validation did not pass: %+v", getValResp)
-			}
-			getValDefaults, _ := getValResp["agent_defaults"].(map[string]any)
-			if getValDefaults["model"] != "gpt-5.4" || getValDefaults["provider"] != "openai" ||
-				getValDefaults["reasoning_effort"] != "high" || getValDefaults["service_tier"] != "fast" {
-				t.Fatalf("GET validation missing persisted agent_defaults: %+v", getValResp)
-			}
+	// Verify returned bridge profiles round-trip cleanly through PUT /api/generation/profiles/{id},
+	// and POST /api/generation/validations persists & returns agent_defaults on GET /api/generation.
+	for _, kind := range []string{"codex", "pi", "traex", "antigravity"} {
+		profileBytes, err := json.Marshal(bridgesMap[kind])
+		if err != nil {
+			t.Fatal(err)
 		}
+		saveCode, saveResp := doHTTPJSON(t, srv, http.MethodPut, "/api/generation/profiles/agent-"+kind, string(profileBytes), mgmtHeaders())
+		if saveCode != http.StatusOK {
+			t.Fatalf("PUT bridge profile %s = %d: %+v (payload=%s)", kind, saveCode, saveResp, string(profileBytes))
+		}
+	}
+	valCode, valResp := doHTTPJSON(t, srv, http.MethodPost, "/api/generation/validations",
+		`{"profile":{"id":"agent-codex","revision":1},"operation_id":"op-codex-val"}`, mgmtHeaders())
+	if valCode != http.StatusAccepted || valResp["status"] != "running" || valResp["operation_id"] != "op-codex-val" {
+		t.Fatalf("POST /api/generation/validations = %d %+v", valCode, valResp)
+	}
+	var getValCode int
+	var getValResp map[string]any
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		getValCode, getValResp = doHTTPJSON(t, srv, http.MethodGet, "/api/generation/validations/op-codex-val", "", mgmtHeaders())
+		if getValCode != http.StatusOK {
+			t.Fatalf("GET /api/generation/validations/op-codex-val = %d %+v", getValCode, getValResp)
+		}
+		if getValResp["status"] != "running" && getValResp["status"] != "queued" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if getValResp["status"] != "passed" {
+		t.Fatalf("GET validation did not pass: %+v", getValResp)
+	}
+	getValDefaults, _ := getValResp["agent_defaults"].(map[string]any)
+	if getValDefaults["model"] != "gpt-5.4" || getValDefaults["provider"] != "openai" ||
+		getValDefaults["reasoning_effort"] != "high" || getValDefaults["service_tier"] != "fast" {
+		t.Fatalf("GET validation missing persisted agent_defaults: %+v", getValResp)
 	}
 
 	// Verify GET /api/generation exposes validations["op-codex-val"].agent_defaults matching top-level agent_defaults["codex"].

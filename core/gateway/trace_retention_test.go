@@ -249,3 +249,30 @@ func TestTraceRetentionStructuredStringsKeepExactNumberAndOmissionMarker(t *test
 		}
 	}
 }
+
+func TestTraceRetentionEscapedSizeMatchesWire(t *testing.T) {
+	operatorOutput := "中🙂<>&\"\\\u2028\u2029\x00\n\t\xff"
+	value := map[string]any{
+		operatorOutput: []any{operatorOutput, false, nil, json.Number("9007199254740993")},
+	}
+	raw, err := json.Marshal(value)
+	must(t, err)
+	wrapped, err := json.Marshal(string(raw))
+	must(t, err)
+	if got := traceJSONSize(value); got != len(raw) {
+		t.Fatalf("JSON size = %d, encoded = %d", got, len(raw))
+	}
+	if got := traceValueBytes(value, 1) + 2; got != len(wrapped) {
+		t.Fatalf("embedded JSON size = %d, encoded = %d", got, len(wrapped))
+	}
+}
+
+func BenchmarkTraceRetentionLargeResult(b *testing.B) {
+	result := strings.Repeat("line of output < 42\n", 1<<16)
+	fields := map[string]any{"origin_function": "Bash", "status": "error", "result": result}
+	b.SetBytes(int64(len(result)))
+	b.ReportAllocs()
+	for b.Loop() {
+		retainTrace(fields)
+	}
+}

@@ -182,7 +182,3 @@ type ActivityReader interface {
 	ProjectCodeActivity(ctx context.Context, datasetID string) (CodeActivitySnapshot, error)
 	ListPipelineRuns(ctx context.Context, query PipelineRunsQuery) ([]PipelineRun, error)
 }
-
-type SessionCacheCleaner interface {
-	DeleteSessionCache(ctx context.Context, scope Scope, sessionID string) error
-}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -48,7 +49,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 			if kind == agents.HostTraeIDE && runtime.GOOS == "darwin" {
 				must(t, os.MkdirAll(filepath.Join(home, "Library", "Application Support", "Trae CN", "User"), 0o700))
 			}
-			path := "/v1/connections/" + kind
+			path := "/api/connections/" + kind
 			post := func(action, op string, revision int, sha string, status int) *httptest.ResponseRecorder {
 				body := fmt.Sprintf(`{"expected_revision":%d,"operation_id":%q,"proposed_sha256":%q,"reviewed_sha":%q}`, revision, op, sha, sha)
 				return manage(t, s, http.MethodPost, path+"/"+action, body, status)
@@ -75,7 +76,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 				t.Fatalf("prepared listing: %+v", got)
 			}
 			requireCode(t, post("activate", "wrong-sha", 7, "stale", 409), "reviewed_preview_required")
-			rejected := manageJSON[connectionOperation](t, s, http.MethodGet, "/v1/connections/operations/wrong-sha", "", 200)
+			rejected := manageJSON[connectionOperation](t, s, http.MethodGet, "/api/connections/operations/wrong-sha", "", 200)
 			if !rejected.Recorded || rejected.Status != "complete" || rejected.Outcome != "rejected" || rejected.Phase != "pre_mutation" {
 				t.Fatalf("rejected receipt: %+v", rejected)
 			}
@@ -105,7 +106,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 			if !receipt.Recorded || receipt.Status != "complete" || receipt.Outcome != "applied" || receipt.Result == nil {
 				t.Fatalf("activation receipt: %+v", receipt)
 			}
-			unrecorded := manageJSON[connectionOperation](t, s, http.MethodGet, "/v1/connections/operations/preview", "", 200)
+			unrecorded := manageJSON[connectionOperation](t, s, http.MethodGet, "/api/connections/operations/preview", "", 200)
 			if unrecorded.Recorded || unrecorded.Status != "unrecorded" || !unrecorded.Reconcilable {
 				t.Fatalf("unknown operation: %+v", unrecorded)
 			}
@@ -169,7 +170,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 
 func requireConnectionStatus(t *testing.T, s *Server, id, status string) connectionView {
 	t.Helper()
-	dir := manageJSON[struct{ Connections []connectionView }](t, s, http.MethodGet, "/v1/connections", "", 200)
+	dir := manageJSON[struct{ Connections []connectionView }](t, s, http.MethodGet, "/api/connections", "", 200)
 	for _, row := range dir.Connections {
 		if row.ID == id && row.Status == status {
 			return row
@@ -188,23 +189,22 @@ func readConnectionFile(t *testing.T, path string) string {
 
 func repairTraeConnection(t *testing.T, s *Server, path, hookFile string) {
 	t.Helper()
-	legacy := decodeTestJSON[map[string]any](t, []byte(readConnectionFile(t, hookFile)))
-	groups := legacy["hooks"].(map[string]any)
-	groups["Stop"] = append(groups["Stop"].([]any), map[string]any{"hooks": []map[string]string{{"type": "command", "command": "echo third-party"}}})
-	data, err := json.Marshal(groups)
+	doc := decodeTestJSON[map[string]any](t, []byte(readConnectionFile(t, hookFile)))
+	groups := doc["hooks"].(map[string]any)
+	groups["Stop"] = []any{map[string]any{"hooks": []map[string]string{{"type": "command", "command": "echo third-party"}}}}
+	data, err := json.Marshal(doc)
 	must(t, err)
 	must(t, os.WriteFile(hookFile, data, 0o600))
 	requireConnectionStatus(t, s, agents.HostTraeIDE, "configured_pending_new_session")
 	path += "/repair-trae-hooks"
 	preview := decodeResponse[struct {
-		Repairable                bool   `json:"repairable"`
-		NeedsRepair               bool   `json:"needs_hook_repair"`
-		ReviewedSHA               string `json:"reviewed_sha"`
-		BaselineSHA               string `json:"baseline_sha256"`
-		PreservedThirdPartyGroups int    `json:"preserved_third_party_groups"`
+		Repairable  bool   `json:"repairable"`
+		NeedsRepair bool   `json:"needs_hook_repair"`
+		ReviewedSHA string `json:"reviewed_sha"`
+		BaselineSHA string `json:"baseline_sha256"`
 	}](t, manage(t, s, http.MethodPost, path, `{"dry_run":true}`, 200))
 	if !preview.Repairable || !preview.NeedsRepair || preview.ReviewedSHA == "" || preview.BaselineSHA == "" ||
-		preview.PreservedThirdPartyGroups == 0 || readConnectionFile(t, hookFile) != string(data) {
+		readConnectionFile(t, hookFile) != string(data) {
 		t.Fatalf("TRAE repair preview: %+v", preview)
 	}
 	body := func(rev int, operation, sha string) string {
@@ -222,11 +222,11 @@ func repairTraeConnection(t *testing.T, s *Server, path, hookFile string) {
 		t.Fatalf("TRAE repair result: %+v", repaired)
 	}
 	got := readConnectionFile(t, hookFile)
-	migrated := decodeTestJSON[map[string]json.RawMessage](t, []byte(got))
-	if migrated["hooks"] == nil || migrated["Stop"] != nil {
-		t.Fatalf("TRAE events still flat: %s", got)
+	repairedDoc := decodeTestJSON[map[string]json.RawMessage](t, []byte(got))
+	if repairedDoc["hooks"] == nil || repairedDoc["Stop"] != nil {
+		t.Fatalf("TRAE hooks lost their current layout: %s", got)
 	}
-	if !strings.Contains(got, `"version": 1`) || !strings.Contains(got, "echo third-party") ||
+	if string(repairedDoc["version"]) != "1" || !strings.Contains(got, "echo third-party") || !strings.Contains(got, "hook trae-ide Stop") ||
 		readConnectionFile(t, filepath.Join(repaired.BackupPath, "0-hooks.json")) != string(data) {
 		t.Fatalf("TRAE repair lost config or backup: %s", got)
 	}
@@ -245,7 +245,8 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 	for _, dir := range []string{codex, trae} {
 		must(t, os.Mkdir(dir, 0o700))
 	}
-	must(t, os.WriteFile(filepath.Join(codex, "config.toml"), []byte("[plugins.memlane-cognee]\nenabled = true\n"), 0o600))
+	const otherPlugin = "[plugins.memlane-cognee]\nenabled = true\n"
+	must(t, os.WriteFile(filepath.Join(codex, "config.toml"), []byte(otherPlugin), 0o600))
 	must(t, store.UpsertRegistryDefaults(t.Context(), domain.RegistryDefaults{Access: domain.AccessNone, Revision: 3}))
 	cfg := Config{Store: store, Engine: newFakeEngine(), ManagementToken: testManagement, GatewayURL: "http://127.0.0.1:18790",
 		HookBinaryPath: "/usr/bin/true", DiscoveryOptions: agents.DiscoveryOptions{
@@ -272,20 +273,57 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 		return recorder.Result(), nil
 	})}
 	ctx := t.Context()
-	codexPreview, err := client.PreviewConnection(ctx, agents.HostCodex)
-	must(t, err)
-	if len(codexPreview.DisabledPlugins) != 1 || codexPreview.DisabledPlugins[0] != "memlane-cognee" {
-		t.Fatalf("Codex migration missing from preview: %+v", codexPreview)
+	connectionPath := func(id, action string) string {
+		return "/api/connections/" + url.PathEscape(id) + "/" + action
 	}
-	traePreview, err := client.PreviewConnection(ctx, agents.HostTraeIDE)
+	previewConnection := func(id string) (controlplane.ConnectionPreview, error) {
+		var result controlplane.ConnectionPreview
+		err := client.Request(ctx, http.MethodGet, connectionPath(id, "preview"), nil, &result)
+		return result, err
+	}
+	connectionAction := func(action, id string, rev int64, op string, sha ...string) (controlplane.ConnectionActionResult, error) {
+		input := map[string]any{"expected_revision": rev, "operation_id": op}
+		if len(sha) != 0 {
+			input["proposed_sha256"] = sha[0]
+		}
+		var result controlplane.ConnectionActionResult
+		err := client.Request(ctx, http.MethodPost, connectionPath(id, action), input, &result)
+		return result, err
+	}
+	operationPath := func(op string) string {
+		return "/api/connections/operations/" + url.PathEscape(op)
+	}
+	connectionOperation := func(op string) (controlplane.ConnectionOperationReceipt, error) {
+		var result controlplane.ConnectionOperationReceipt
+		err := client.Request(ctx, http.MethodGet, operationPath(op), nil, &result)
+		return result, err
+	}
+	reconcile := func(op, id, action string, revision ...int64) (controlplane.ConnectionOperationReceipt, error) {
+		input := map[string]any{"instance_id": id, "action": action}
+		if len(revision) == 0 {
+			input["dry_run"] = true
+		} else {
+			input["expected_revision"] = revision[0]
+		}
+		var result controlplane.ConnectionOperationReceipt
+		err := client.Request(ctx, http.MethodPost, operationPath(op)+"/reconcile", input, &result)
+		return result, err
+	}
+
+	codexPreview, err := previewConnection(agents.HostCodex)
 	must(t, err)
-	if _, err := client.ActivateConnection(ctx, agents.HostCodex, 3, "no-prepare", codexPreview.ProposedSHA256); err == nil {
+	if len(codexPreview.DisabledPlugins) != 0 || readConnectionFile(t, filepath.Join(codex, "config.toml")) != otherPlugin {
+		t.Fatalf("Codex preview reported unrelated plugin changes: %+v", codexPreview)
+	}
+	traePreview, err := previewConnection(agents.HostTraeIDE)
+	must(t, err)
+	if _, err := connectionAction("activate", agents.HostCodex, 3, "no-prepare", codexPreview.ProposedSHA256); err == nil {
 		t.Fatal("activated before prepare")
 	}
 	rev := int64(3)
 	for _, preview := range []controlplane.ConnectionPreview{codexPreview, traePreview} {
 		prepareID := "prepare-" + preview.Kind
-		prepared, err := client.PrepareConnection(ctx, preview.InstanceID, rev, prepareID)
+		prepared, err := connectionAction("prepare", preview.InstanceID, rev, prepareID)
 		must(t, err)
 		if prepared.Connection.Preview == nil || prepared.Connection.Preview.ProposedSHA != preview.ProposedSHA256 {
 			t.Fatalf("%s prepared digest changed: %+v", preview.Kind, prepared)
@@ -294,19 +332,19 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 			must(t, s.Shutdown(ctx))
 			s, err = NewServer(cfg)
 			must(t, err)
-			_, err = client.PrepareConnection(ctx, preview.InstanceID, rev, prepareID)
+			_, err = connectionAction("prepare", preview.InstanceID, rev, prepareID)
 			must(t, err)
 		} else {
 			a, err := store.GetAgent(ctx, agents.HostCodex)
 			must(t, err)
 			token := readConnectionFile(t, a.KeyFile)
 			must(t, os.Remove(a.KeyFile))
-			_, err = client.ActivateConnection(ctx, preview.InstanceID, rev, "missing-other-key", preview.ProposedSHA256)
+			_, err = connectionAction("activate", preview.InstanceID, rev, "missing-other-key", preview.ProposedSHA256)
 			var rejected *controlplane.ControlError
 			if !errors.As(err, &rejected) || rejected.Status != 409 || rejected.Phase != "pre_mutation" {
 				t.Fatalf("unrelated missing key did not produce a pre-mutation conflict: %v", err)
 			}
-			receipt, err := client.ConnectionOperation(ctx, "missing-other-key")
+			receipt, err := connectionOperation("missing-other-key")
 			must(t, err)
 			if receipt.Status != "complete" || receipt.Outcome != "rejected" || receipt.Phase != "pre_mutation" {
 				t.Fatalf("missing key receipt: %+v", receipt)
@@ -316,7 +354,7 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 			}
 			must(t, os.WriteFile(a.KeyFile, []byte(token), 0o600))
 		}
-		applied, err := client.ActivateConnection(ctx, preview.InstanceID, rev, "activate-"+preview.Kind, preview.ProposedSHA256)
+		applied, err := connectionAction("activate", preview.InstanceID, rev, "activate-"+preview.Kind, preview.ProposedSHA256)
 		if err != nil {
 			t.Fatalf("%s activate: %#v", preview.Kind, err)
 		}
@@ -350,28 +388,28 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 	s, err = NewServer(cfg)
 	must(t, err)
 	opID := "activate-" + agents.HostTraeIDE
-	receipt, err := client.ConnectionOperation(ctx, opID)
+	receipt, err := connectionOperation(opID)
 	must(t, err)
 	if !receipt.Recorded || receipt.Status != "complete" || receipt.Outcome != "applied" ||
 		receipt.Revision != rev || receipt.Result == nil || receipt.Result.Connection.ID != agents.HostTraeIDE {
 		t.Fatalf("restart receipt: %+v", receipt)
 	}
-	review, err := client.ReviewConnection(ctx, agents.HostTraeIDE, rev, "review-after-restart")
+	review, err := connectionAction("review", agents.HostTraeIDE, rev, "review-after-restart")
 	must(t, err)
 	if review.Connection.Status != "configured_pending_new_session" {
 		t.Fatalf("review returned stale state: %+v", review)
 	}
-	checked, err := client.ReconcilePendingOperationFor(ctx, opID, rev, agents.HostTraeIDE, "activate")
+	checked, err := reconcile(opID, agents.HostTraeIDE, "activate", rev)
 	must(t, err)
 	if !checked.AlreadyComplete {
 		t.Fatalf("reconcile lost the completed operation: %+v", checked)
 	}
-	preview, err := client.PreviewReconcilePendingOperationFor(ctx, "dropped-before-server", agents.HostCodex, "activate")
+	preview, err := reconcile("dropped-before-server", agents.HostCodex, "activate")
 	must(t, err)
 	if preview.Recorded || !preview.Reconcilable || preview.Revision != rev {
 		t.Fatalf("reconcile preview mutated the receipt: %+v", preview)
 	}
-	unlocked, err := client.ReconcilePendingOperationFor(ctx, "dropped-before-server", rev, agents.HostCodex, "activate")
+	unlocked, err := reconcile("dropped-before-server", agents.HostCodex, "activate", rev)
 	must(t, err)
 	if !unlocked.Recorded || !unlocked.Reconciled || unlocked.Outcome != "rejected" {
 		t.Fatalf("reconcile failed to unlock an unrecorded operation: %+v", unlocked)
@@ -393,24 +431,25 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 	cfg.Store = other
 	s, err = NewServer(cfg)
 	must(t, err)
-	preview, err = client.PreviewReconcilePendingOperationFor(ctx, "activate-codex", agents.HostCodex, "activate")
+	preview, err = reconcile("activate-codex", agents.HostCodex, "activate")
 	must(t, err)
 	if preview.Recorded {
 		t.Fatal("other library returned the first library's receipt")
 	}
-	repairPreview, err := client.PreviewRepairTraeHooks(ctx, agents.HostTraeIDE)
+	var repairPreview controlplane.TraeHooksRepairResult
+	err = client.Request(ctx, http.MethodPost, connectionPath(agents.HostTraeIDE, "repair-trae-hooks"), map[string]bool{"dry_run": true}, &repairPreview)
 	must(t, err)
 	if !repairPreview.Repairable || !strings.Contains(repairPreview.DiffSummary, hooks.HostCodex) {
 		t.Fatalf("TRAE repair lost the store-switch summary: %+v", repairPreview)
 	}
-	switchPreview, err := client.PreviewConnection(ctx, agents.HostCodex)
+	switchPreview, err := previewConnection(agents.HostCodex)
 	must(t, err)
 	if len(switchPreview.DisabledPlugins) != 2 || !strings.Contains(switchPreview.DiffSummary, hooks.HostTraeIDE) {
 		t.Fatalf("store-switch impact missing: %+v", switchPreview)
 	}
-	_, err = client.PrepareConnection(ctx, agents.HostCodex, 10, "prepare-switch")
+	_, err = connectionAction("prepare", agents.HostCodex, 10, "prepare-switch")
 	must(t, err)
-	_, err = client.ActivateConnection(ctx, agents.HostCodex, 10, "bad-legacy-key", switchPreview.ProposedSHA256)
+	_, err = connectionAction("activate", agents.HostCodex, 10, "bad-legacy-key", switchPreview.ProposedSHA256)
 	var rejected *controlplane.ControlError
 	if !errors.As(err, &rejected) || rejected.Status != 409 || rejected.Phase != "pre_mutation" {
 		t.Fatalf("bad legacy key was not rejected before mutation: %#v", err)
@@ -419,7 +458,7 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 		t.Fatal("rejected operation changed the binding")
 	}
 	must(t, os.Chmod(legacy, 0o600))
-	switched, err := client.ActivateConnection(ctx, agents.HostCodex, 10, "activate-switch", switchPreview.ProposedSHA256)
+	switched, err := connectionAction("activate", agents.HostCodex, 10, "activate-switch", switchPreview.ProposedSHA256)
 	must(t, err)
 	if switched.Revision != 11 || switched.BackupPath == "" ||
 		readConnectionFile(t, filepath.Join(switched.BackupPath, "0-hook-binding.json")) != before {

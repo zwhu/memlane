@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,28 +27,65 @@ var traceMarker = regexp.MustCompile(`⟦(?:media omitted; chars=[0-9]+|omitted 
 
 var traceDataURIHeader = regexp.MustCompile(`(?i)data:[^,:\s"'<>]*;base64,`)
 
-// %3D is excluded from the body so either spelling of padding ends the match.
-var traceDataURIPayload = regexp.MustCompile(`(?i)^(?:[a-z0-9+/_-]|%(?:[0-24-9a-f][0-9a-f]|3[0-9a-cef]))*(?:=|%3d){0,2}`)
-
 func redactTraceDataURIs(s string) string {
-	headers := traceDataURIHeader.FindAllStringIndex(s, -1)
-	if len(headers) == 0 {
-		return s
-	}
 	var out strings.Builder
 	end := 0
-	for i, header := range headers {
-		out.WriteString(s[end:header[0]])
+	first := traceURIHeader(s, 0)
+	if first == nil {
+		return s
+	}
+	for header := first; header != nil; {
+		next := traceURIHeader(s, header[1])
 		limit := len(s)
-		if i+1 < len(headers) {
-			limit = headers[i+1][0]
+		if next != nil {
+			limit = next[0]
 		}
-		payload := traceDataURIPayload.FindString(s[header[1]:limit])
-		out.WriteString(traceMediaMarker(len(payload)))
-		end = header[1] + len(payload)
+		payload := traceBase64End(s[header[1]:limit])
+		out.WriteString(s[end:header[0]])
+		out.WriteString(traceMediaMarker(payload))
+		end = header[1] + payload
+		header = next
 	}
 	out.WriteString(s[end:])
 	return out.String()
+}
+
+func traceURIHeader(s string, from int) []int {
+	for i := from; i+5 <= len(s); i++ {
+		if (s[i] == 'd' || s[i] == 'D') && strings.EqualFold(s[i:i+5], "data:") {
+			if span := traceDataURIHeader.FindStringIndex(s[i:]); span != nil {
+				span[0] += i
+				span[1] += i
+				return span
+			}
+			break
+		}
+	}
+	return nil
+}
+
+// Both literal and percent-encoded padding terminate the payload.
+func traceBase64End(s string) int {
+	padding := 0
+	for i := 0; i < len(s); {
+		c, width := s[i], 1
+		if c == '%' && i+2 < len(s) {
+			if decoded, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				c, width = byte(decoded), 3
+			}
+		}
+		switch {
+		case c == '=' && padding < 2:
+			padding++
+		case padding > 0:
+			return i
+		case width == 3, c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '+', c == '/', c == '_', c == '-':
+		default:
+			return i
+		}
+		i += width
+	}
+	return len(s)
 }
 
 func traceMediaMarker(n int) string {
@@ -64,27 +102,6 @@ func traceTool(fields map[string]any) string {
 }
 
 type traceCommandInfo = hooks.TraceCommand
-
-func traceCommandKey(key string) string {
-	for i := range len(key) {
-		if key[i] >= 128 {
-			return ""
-		}
-	}
-	return strings.ToLower(strings.TrimSpace(key))
-}
-
-var directFileReadTools = map[string]struct{}{
-	"read_file":        {},
-	"read":             {},
-	"view_file":        {},
-	"get_file_content": {},
-	"file_read":        {},
-	"open_file":        {},
-	"notebook_read":    {},
-	"notebookread":     {},
-	"view_code_item":   {},
-}
 
 func stringField(m map[string]any, key string) string {
 	if v, ok := m[key].(string); ok {
@@ -103,11 +120,8 @@ func traceOutputBudget(fields map[string]any, command traceCommandInfo) (budget,
 		return 2048, 2
 	}
 	name := strings.ToLower(strings.TrimSpace(traceTool(fields)))
-	if _, direct := directFileReadTools[name]; direct {
-		return 1024, 3
-	}
 	switch name {
-	case "search", "grep", "rg", "find", "ls", "list_directory", "view_image":
+	case "read_file", "read", "view_file", "get_file_content", "file_read", "open_file", "notebook_read", "notebookread", "view_code_item", "search", "grep", "rg", "find", "ls", "list_directory", "view_image":
 		return 1024, 3
 	}
 	if hooks.IsShellTraceTool(name) {
@@ -117,11 +131,6 @@ func traceOutputBudget(fields map[string]any, command traceCommandInfo) (budget,
 		}
 	}
 	return 2048, 2
-}
-
-func traceJSONSize(value any) int {
-	encoded, _ := json.Marshal(value)
-	return len(encoded)
 }
 
 // traceDiagnosticText is presentation data. It runs only after the status
@@ -151,58 +160,6 @@ func traceErrorText(fields map[string]any, failed bool) (string, bool) {
 		}
 	}
 	return message, present
-}
-
-func retainTrace(fields map[string]any) map[string]any {
-	command := hooks.ResolveTraceCommand(fields)
-	out := maps.Clone(fields)
-	delete(out, "trace_retention")
-	returns := make(map[string]any)
-	for _, key := range traceReturnKeys {
-		if value, exists := fields[key]; exists {
-			returns[key] = value
-		}
-	}
-	budget, headQuarter := traceOutputBudget(fields, command)
-	retention := traceBudget{size: traceJSONSize, headQuarter: headQuarter}
-	final := retention.fitReturns(returns, budget)
-	var changed []string
-	for _, key := range traceReturnKeys {
-		old, present := returns[key]
-		if !present {
-			continue
-		}
-		projected, kept := final[key]
-		if kept {
-			out[key] = projected
-		}
-		oldJSON, _ := json.Marshal(old)
-		newJSON, _ := json.Marshal(projected)
-		if !kept || !bytes.Equal(oldJSON, newJSON) {
-			changed = append(changed, key)
-		}
-	}
-	const errorKey = "error_message"
-	message, hasMessage := traceErrorText(fields, budget == 8192)
-	if hasMessage {
-		diagnostic := traceBudget{size: traceJSONSize}
-		limit := 1024 - traceJSONSize(map[string]any{errorKey: ""}) + 2
-		out[errorKey] = diagnostic.fit(diagnostic.clean(message, 0, true), limit, true)
-		if out[errorKey] != message {
-			changed = append(changed, errorKey)
-		}
-	}
-	if len(changed) > 0 {
-		out["trace_retention"] = map[string]any{
-			"version": 1, "original_bytes": traceJSONSize(returns), "stored_bytes": traceJSONSize(final), "fields": changed,
-		}
-	}
-	return out
-}
-
-type traceBudget struct {
-	size        func(any) int
-	headQuarter int // zero denotes the diagnostic split, one third head
 }
 
 func decodeTraceContainer(s string) any {
@@ -242,332 +199,392 @@ func tracePriority(key string) int {
 	return len(traceDiagnosticKeys) + len(traceContentKeys)
 }
 
-// clean first removes media and applies structural limits. The result
-// is bounded in depth and breadth before the shared byte budget is allocated.
-func (b traceBudget) clean(value any, depth int, unpack bool) any {
-	switch v := value.(type) {
-	case string:
-		if unpack && depth < traceDepthLimit {
-			if decoded := decodeTraceContainer(v); decoded != nil {
-				projected := b.clean(decoded, depth, false)
-				before, _ := json.Marshal(decoded)
-				after, _ := json.Marshal(projected)
-				if !bytes.Equal(before, after) {
-					return string(after)
-				}
-				return v
-			}
-		}
-		return redactTraceDataURIs(v)
-	case []any:
-		if depth >= traceDepthLimit && len(v) > 0 {
-			return []any{traceOmitted}
-		}
-		out := make([]any, 0, min(len(v), traceMemberLimit+1))
-		for _, child := range v[:min(len(v), traceMemberLimit)] {
-			out = append(out, b.clean(child, depth+1, unpack))
-		}
-		if len(out) < len(v) {
-			out = append(out, traceOmitted)
-		}
-		return out
-	case map[string]any:
-		if depth >= traceDepthLimit && len(v) > 0 {
-			return map[string]any{traceOmissionKey(v): traceOmitted}
-		}
-		mediaType, _ := v["type"].(string)
-		source, _ := v["source"].(map[string]any)
-		sourceType, _ := source["type"].(string)
-		media := strings.EqualFold(mediaType, "image") || strings.EqualFold(mediaType, "input_image") ||
-			strings.EqualFold(mediaType, "base64") || strings.EqualFold(sourceType, "base64")
-		out := make(map[string]any, min(len(v), traceMemberLimit+10))
-		ordinary := 0
-		for _, key := range traceSortedKeys(v) {
-			if tracePriority(key) >= len(traceDiagnosticKeys) {
-				if ordinary >= traceMemberLimit {
-					out[traceOmissionKey(v)] = traceOmitted
-					break
-				}
-				ordinary++
-			}
-			if media && (key == "data" || key == "image_url") {
-				out[key] = b.cleanMedia(v[key], depth+1, unpack)
-			} else {
-				out[key] = b.clean(v[key], depth+1, unpack)
-			}
-		}
-		return out
-	}
-	return value
-}
-
-func (b traceBudget) cleanMedia(value any, depth int, unpack bool) any {
-	if s, ok := value.(string); ok {
-		if traceDataURIHeader.MatchString(s) {
-			return b.clean(s, depth, false)
-		}
-		if s != "" {
-			return traceMediaMarker(utf8.RuneCountInString(s))
-		}
-	}
-	if fields, ok := value.(map[string]any); ok && depth < traceDepthLimit {
-		copy := maps.Clone(fields)
-		if url, ok := fields["url"].(string); ok {
-			copy["url"] = b.cleanMedia(url, depth+1, false)
-		}
-		return b.clean(copy, depth, unpack)
-	}
-	return b.clean(value, depth, unpack)
-}
-
-func traceSortedKeys(fields map[string]any) []string {
-	return slices.SortedFunc(maps.Keys(fields), func(a, b string) int {
-		if priority := tracePriority(a) - tracePriority(b); priority != 0 {
-			return priority
-		}
-		return strings.Compare(a, b)
-	})
-}
-
-// Reserve enough space for every alias before giving a large response any
-// remaining space. Smaller aliases return their unused budget to the pool.
-func (b traceBudget) fitReturns(fields map[string]any, limit int) map[string]any {
-	clean := b.clean(fields, -1, true).(map[string]any)
-	if b.size(clean) <= limit {
-		return clean
-	}
-	final := make(map[string]any, len(clean))
-	keys := make([]string, 0, len(clean))
-	for _, key := range traceReturnKeys {
-		if _, present := clean[key]; present {
-			final[key] = nil
+func traceObjectKeys(fields map[string]any) []string {
+	keys := make([]string, 0, min(len(fields), traceMemberLimit+len(traceDiagnosticKeys)))
+	for _, key := range traceDiagnosticKeys {
+		if _, ok := fields[key]; ok {
 			keys = append(keys, key)
 		}
 	}
-	available := limit - b.size(final) + len(keys)*b.size(nil)
-	slices.SortStableFunc(keys, func(a, other string) int { return b.size(clean[a]) - b.size(clean[other]) })
-	for i, key := range keys {
-		share := available / (len(keys) - i)
-		child := b.fit(clean[key], share, true)
-		if child == nil && clean[key] != nil {
-			// Even the smallest return share reserves room for these markers.
-			child = traceOmitted
-			if number, ok := clean[key].(json.Number); ok {
-				child = omittedTraceRunes(len(number))
-			}
+	ordinary := keys[len(keys):]
+	compare := func(a, b string) int {
+		if order := tracePriority(a) - tracePriority(b); order != 0 {
+			return order
 		}
-		final[key] = child
-		available -= b.size(child)
+		return strings.Compare(a, b)
 	}
-	return final
+	for key := range fields {
+		if slices.Contains(traceDiagnosticKeys[:], key) {
+			continue
+		}
+		index, _ := slices.BinarySearchFunc(ordinary, key, compare)
+		switch {
+		case len(ordinary) < traceMemberLimit:
+			ordinary = slices.Insert(ordinary, index, key)
+		case index < len(ordinary):
+			copy(ordinary[index+1:], ordinary[index:])
+			ordinary[index] = key
+		}
+	}
+	return append(keys, ordinary...)
 }
 
-// fit measures each candidate in its actual JSON encoding, including the
-// additional escaping when a structured result was supplied as a JSON string.
-func (b traceBudget) fit(value any, limit int, unpack bool) any {
-	if b.size(value) <= limit {
-		return value
+func retainTrace(fields map[string]any) map[string]any {
+	return retainTraceWithCommand(fields, hooks.ResolveTraceCommand(fields))
+}
+
+func retainTraceWithCommand(fields map[string]any, command traceCommandInfo) map[string]any {
+	out := maps.Clone(fields)
+	delete(out, "trace_retention")
+	budget, split := traceOutputBudget(fields, command)
+	sizes := make(map[string]int, len(traceReturnKeys))
+	var keys []string
+	available := budget - 2
+	original := 2
+	for _, key := range traceReturnKeys {
+		if value, ok := fields[key]; ok {
+			overhead := len(key) + 3
+			if len(keys) > 0 {
+				overhead++
+			}
+			sizes[key] = traceJSONSize(value)
+			available -= overhead
+			original += overhead + sizes[key]
+			keys = append(keys, key)
+		}
 	}
+	slices.SortStableFunc(keys, func(a, b string) int { return sizes[a] - sizes[b] })
+	for i, key := range keys {
+		value, ok := fitTraceValue(fields[key], available/(len(keys)-i), split, 0, 0, true)
+		if !ok {
+			value = traceOmitted
+			if number, ok := fields[key].(json.Number); ok {
+				value = omittedTraceRunes(len(number))
+			}
+		}
+		out[key] = value
+		available -= traceJSONSize(value)
+	}
+	var changed []string
+	for _, key := range traceReturnKeys {
+		if old, ok := fields[key]; ok && (traceJSONSize(out[key]) != sizes[key] || !sameTraceValue(old, out[key])) {
+			changed = append(changed, key)
+		}
+	}
+	if message, ok := traceErrorText(fields, budget == 8192); ok {
+		value, kept := fitTraceValue(message, 1024-len(`{"error_message":}`), 0, 0, 0, true)
+		if !kept {
+			value = traceOmitted
+		}
+		out["error_message"] = value
+		if out["error_message"] != message {
+			changed = append(changed, "error_message")
+		}
+	}
+	if len(changed) > 0 {
+		out["trace_retention"] = map[string]any{"version": 1, "original_bytes": original,
+			"stored_bytes": budget - available, "fields": changed}
+	}
+	return out
+}
+
+func sameTraceValue(a, b any) bool {
+	if text, ok := a.(string); ok {
+		other, _ := b.(string)
+		return text == other
+	}
+	before, _ := json.Marshal(a)
+	after, _ := json.Marshal(b)
+	return bytes.Equal(before, after)
+}
+
+func traceJSONSize(value any) int { return traceValueBytes(value, 0) }
+
+func traceValueBytes(value any, escaped int) int {
+	return traceSizeAtMost(value, escaped, math.MaxInt)
+}
+
+// Stop as soon as a container exceeds its current allocation. A positive
+// escaped count accounts for the value being stored as a JSON string.
+func traceSizeAtMost(value any, escaped, limit int) int {
 	switch v := value.(type) {
 	case string:
-		if unpack {
-			if decoded := decodeTraceContainer(v); decoded != nil {
-				nested := b
-				nested.size = func(candidate any) int {
-					encoded, _ := json.Marshal(candidate)
-					return b.size(string(encoded))
-				}
-				if fitted := nested.fit(decoded, limit, false); fitted != nil {
-					encoded, _ := json.Marshal(fitted)
-					return string(encoded)
-				}
-				return nil
-			}
+		if len(v) > limit {
+			return limit + 1
 		}
-		return b.fitText(v, limit)
+		return traceTextBytes(v, escaped) + 2 + 2*escaped
+	case json.Number:
+		return len(v)
 	case map[string]any:
-		out := make(map[string]any)
-		marker := traceOmissionKey(v)
-		out[marker] = traceOmitted
-		if b.size(out) > limit {
-			return nil
+		if v == nil {
+			return 4
 		}
-		for _, key := range traceSortedKeys(v) {
-			if traceIsOmission(key, v[key]) {
-				continue
+		size := 2 + max(0, len(v)-1)
+		for key, child := range v {
+			size += traceValueBytes(key, escaped) + 1
+			if size > limit {
+				return size
 			}
-			out[key] = nil
-			child, ok := b.fitChild(out, v[key], limit, unpack)
-			if !ok {
-				delete(out, key)
-				continue
+			size += traceSizeAtMost(child, escaped, limit-size)
+			if size > limit {
+				return size
 			}
-			out[key] = child
 		}
-		return out
+		return size
 	case []any:
-		out := []any{traceOmitted}
-		if b.size(out) > limit {
-			return nil
+		if v == nil {
+			return 4
 		}
-		for index, item := range v {
-			if index == len(v)-1 && item == traceOmitted {
-				break
+		size := 2 + max(0, len(v)-1)
+		for _, child := range v {
+			if size > limit {
+				return size
 			}
-			i := len(out) - 1
-			candidate := append(out[:i], nil, traceOmitted)
-			child, ok := b.fitChild(candidate, item, limit, unpack)
-			if !ok {
-				out[i] = traceOmitted
-				break
-			}
-			candidate[i] = child
-			out = candidate
+			size += traceSizeAtMost(child, escaped, limit-size)
 		}
-		return out
+		return size
+	case nil:
+		return 4
+	case bool:
+		if v {
+			return 4
+		}
+		return 5
+	default:
+		raw, _ := json.Marshal(value)
+		return len(raw) + escaped*(bytes.Count(raw, []byte{'"'})+bytes.Count(raw, []byte{92}))
 	}
-	return nil
 }
 
-// container includes a null slot for child and reserves its omission marker.
-func (b traceBudget) fitChild(container, child any, limit int, unpack bool) (any, bool) {
-	nullSize := b.size(nil)
-	available := limit - b.size(container) + nullSize
-	fitted := b.fit(child, available, unpack)
-	return fitted, fitted != nil || child == nil && nullSize <= available
+func traceTextBytes(s string, escaped int) int {
+	size := len(s)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			r, width := utf8.DecodeRuneInString(s[i:])
+			switch {
+			case width == 1:
+				size += 2
+			case r == '\u2028' || r == '\u2029':
+				size += 3 + escaped
+			}
+			i += width - 1
+		} else if c < ' ' || c == '"' || c == 92 || c == '<' || c == '>' || c == '&' {
+			size += traceRuneBytes(rune(c), escaped) - 1
+		}
+	}
+	return size
+}
+
+func traceRuneBytes(r rune, escaped int) int {
+	switch r {
+	case '"', '\\':
+		return 2 + 2*escaped
+	case '\b', '\f', '\n', '\r', '\t':
+		return 2 + escaped
+	case '<', '>', '&', '\u2028', '\u2029':
+		return 6 + escaped
+	}
+	if r < ' ' {
+		return 6 + escaped
+	}
+	return utf8.RuneLen(r)
 }
 
 func omittedTraceRunes(count int) string {
 	return "⟦omitted " + strconv.Itoa(count) + " runes⟧"
 }
 
-func traceIsOmission(key string, value any) bool {
-	suffix, reserved := strings.CutPrefix(key, "_memlane_omitted")
-	return reserved && strings.Trim(suffix, "_") == "" && value == traceOmitted
-}
-
-func (b traceBudget) fitText(s string, limit int) any {
-	free := limit - b.size(omittedTraceRunes(utf8.RuneCountInString(s)))
-	if free < 0 {
-		return nil
+func fitTraceText(s string, limit, split, escaped int) (any, bool) {
+	if traceSizeAtMost(s, escaped, limit) <= limit {
+		return s, true
 	}
-	headBudget := free * b.headQuarter / 4
-	if b.headQuarter == 0 {
+	count := utf8.RuneCountInString(s)
+	free := limit - traceValueBytes(omittedTraceRunes(count), escaped)
+	if free < 0 {
+		return nil, false
+	}
+	headBudget := free * split / 4
+	if split == 0 {
 		headBudget = free / 3
 	}
 	tailBudget := free - headBudget
-	base := b.size("")
 	head, tail := 0, len(s)
 	for head < tail {
-		_, width := utf8.DecodeRuneInString(s[head:tail])
-		cost := b.size(s[head:head+width]) - base
+		r, width := utf8.DecodeRuneInString(s[head:tail])
+		cost := traceRuneBytes(r, escaped)
+		if r == utf8.RuneError && width == 1 {
+			cost = 6 + escaped
+		}
 		if cost > headBudget {
 			break
 		}
 		headBudget -= cost
 		head += width
 	}
-	for tail > head {
-		_, width := utf8.DecodeLastRuneInString(s[head:tail])
-		cost := b.size(s[tail-width:tail]) - base
+	for head < tail {
+		r, width := utf8.DecodeLastRuneInString(s[head:tail])
+		cost := traceRuneBytes(r, escaped)
+		if r == utf8.RuneError && width == 1 {
+			cost = 6 + escaped
+		}
 		if cost > tailBudget {
 			break
 		}
 		tailBudget -= cost
 		tail -= width
 	}
-	// Keep system markers atomic so evidence readers can discard them.
-	for _, span := range traceMarker.FindAllStringIndex(s, -1) {
-		if span[0] < head && head < span[1] {
-			head = span[0]
-		}
-		if span[0] < tail && tail < span[1] {
-			tail = span[1]
-		}
-	}
-	return s[:head] + omittedTraceRunes(utf8.RuneCountInString(s[head:tail])) + s[tail:]
+	head = traceMarkerBoundary(s, head, false)
+	tail = traceMarkerBoundary(s, tail, true)
+	return s[:head] + omittedTraceRunes(utf8.RuneCountInString(s[head:tail])) + s[tail:], true
 }
 
-func hookTraceObservation(req captureRequest, host string) *hooks.TraceObservation {
-	o := req.TraceObservation
-	if o == nil || o.Evidence != "hook_event" || traceAdmissionHost(host) == "" {
-		return nil
-	}
-	return o
-}
-
-func normalizeTraceAdmission(req captureRequest, fields map[string]any, host string) (traceCommandInfo, bool) {
-	command := hooks.ResolveTraceCommand(fields)
-	name := traceTool(fields)
-	fallback, _ := fields["status"].(string)
-	// Output and stdout aliases contain body data. Only structured result
-	// envelopes can supply exit evidence.
-	host = traceAdmissionHost(host)
-	event := hooks.ObserveTrace(host, "", name, fields, fields["method_return_value"], fields["result"])
-	event.Evidence = ""
-	if o := hookTraceObservation(req, host); o != nil {
-		event.Evidence = o.Evidence
-		event.Ambiguous = o.Ambiguous
-		event.UnparseableExit = event.UnparseableExit || o.UnparseableExit
-		event.Failed = event.Failed || o.Failed
-		event.Succeeded = event.Succeeded || o.Succeeded
-		event.ConflictingExit = event.ConflictingExit || o.ConflictingExit
-		if event.ExitCode == nil {
-			event.ExitCode = o.ExitCode
-		} else if o.ExitCode != nil && *o.ExitCode != *event.ExitCode {
-			event.ConflictingExit = true
-		}
-		if event.ErrorMessage == "" {
-			event.ErrorMessage = o.ErrorMessage
-		}
-		fallback = "success"
-		if o.CallID != "" && req.MessageID == "tool:"+o.CallID {
-			fields["call_id"] = o.CallID
+func traceMarkerBoundary(s string, offset int, tail bool) int {
+	start := strings.LastIndex(s[max(0, offset-64):offset], "⟦")
+	if start >= 0 {
+		start += max(0, offset-64)
+		if span := traceMarker.FindStringIndex(s[start:min(len(s), start+64)]); span != nil && span[0] == 0 && offset < start+span[1] {
+			if tail {
+				return start + span[1]
+			}
+			return start
 		}
 	}
-	if command.Ambiguous || event.Ambiguous {
-		command = traceCommandInfo{Ambiguous: true}
-		event.Ambiguous = true
-	}
-	if status := hooks.TraceStatus(host, name, command.Text, event, fallback); status != "" {
-		fields["status"] = status
-	}
-	if event.ErrorMessage != "" && stringField(fields, "error_message") == "" {
-		fields["error_message"] = event.ErrorMessage
-	}
-	if event.ExitCode != nil && !event.ConflictingExit {
-		fields["exit_code"] = *event.ExitCode
-	}
-	return command, event.ConflictingExit || event.UnparseableExit
+	return offset
 }
 
-func tracePrivacySupplements(normalized map[string]any, observation *hooks.TraceObservation, command traceCommandInfo) []any {
-	budget, _ := traceOutputBudget(normalized, command)
-	errorMessage, _ := traceErrorText(normalized, budget == 8192)
-	contents := []any{normalized["call_id"], errorMessage}
-	if observation != nil {
-		contents = append(contents, observation.CallID, observation.ErrorMessage)
+// Fit containers from highest to lowest priority. Reserve the omission marker
+// up front when pruning, so truncation never changes a container into text.
+func fitTraceValue(value any, limit, split, depth, escaped int, unpack bool) (any, bool) {
+	if limit < 1 {
+		return nil, false
 	}
-	for _, field := range traceReturnKeys {
-		contents = appendTracePrivacyContainers(contents, normalized[field])
-	}
-	return appendTracePrivacyContainers(contents, errorMessage)
-}
-
-func appendTracePrivacyContainers(out []any, value any) []any {
 	switch v := value.(type) {
 	case string:
-		if decoded := decodeTraceContainer(v); decoded != nil {
-			out = append(out, decoded)
+		if unpack && depth < traceDepthLimit {
+			if decoded := decodeTraceContainer(v); decoded != nil {
+				projected, ok := fitTraceValue(decoded, limit-2, split, depth, 1, false)
+				if !ok {
+					return nil, false
+				}
+				if traceValueBytes(v, 0) <= limit && sameTraceValue(decoded, projected) {
+					return v, true
+				}
+				raw, _ := json.Marshal(projected)
+				return string(raw), true
+			}
 		}
+		return fitTraceText(redactTraceDataURIs(v), limit, split, escaped)
 	case []any:
-		for _, child := range v {
-			out = appendTracePrivacyContainers(out, child)
-		}
+		return fitTraceArray(v, limit, split, depth, escaped, unpack)
 	case map[string]any:
-		for _, child := range v {
-			out = appendTracePrivacyContainers(out, child)
+		return fitTraceObject(v, limit, split, depth, escaped, unpack)
+	default:
+		return value, traceValueBytes(value, escaped) <= limit
+	}
+}
+
+func fitTraceArray(v []any, limit, split, depth, escaped int, unpack bool) (any, bool) {
+	count := min(len(v), traceMemberLimit)
+	if depth >= traceDepthLimit {
+		count = 0
+	}
+	prune := count < len(v) || traceSizeAtMost(v, escaped, limit) > limit
+	available := limit - 2
+	out := make([]any, 0, count+1)
+	if prune {
+		available -= traceValueBytes(traceOmitted, escaped)
+		if available < 0 {
+			return nil, false
 		}
 	}
-	return out
+	for _, child := range v[:count] {
+		comma := 0
+		if len(out) > 0 || prune {
+			comma = 1
+		}
+		item, ok := fitTraceValue(child, available-comma, split, depth+1, escaped, unpack)
+		if !ok {
+			if !prune {
+				return []any{traceOmitted}, traceValueBytes([]any{traceOmitted}, escaped) <= limit
+			}
+			break
+		}
+		available -= traceValueBytes(item, escaped) + comma
+		out = append(out, item)
+	}
+	if prune {
+		out = append(out, traceOmitted)
+	}
+	return out, true
+}
+
+func fitTraceObject(v map[string]any, limit, split, depth, escaped int, unpack bool) (any, bool) {
+	var keys []string
+	if depth < traceDepthLimit {
+		keys = traceObjectKeys(v)
+	}
+	prune := len(keys) < len(v) || traceSizeAtMost(v, escaped, limit) > limit
+	available := limit - 2
+	out := make(map[string]any, len(keys)+1)
+	marker := traceOmissionKey(v)
+	markerBytes := traceValueBytes(marker, escaped) + 1 + traceValueBytes(traceOmitted, escaped)
+	if prune {
+		available -= markerBytes
+		if available < 0 {
+			return nil, false
+		}
+		out[marker] = traceOmitted
+	}
+	for _, key := range keys {
+		cost := traceValueBytes(key, escaped) + 1
+		if len(out) > 0 {
+			cost++
+		}
+		item, ok := fitTraceValue(traceMediaField(v, key), available-cost, split, depth+1, escaped, unpack)
+		if ok {
+			out[key] = item
+			available -= traceValueBytes(item, escaped) + cost
+		} else if !prune {
+			if available < markerBytes+1 {
+				return map[string]any{marker: traceOmitted}, markerBytes+2 <= limit
+			}
+			available -= markerBytes + 1
+			out[marker] = traceOmitted
+			prune = true
+		}
+	}
+	return out, true
+}
+
+func traceMediaField(fields map[string]any, key string) any {
+	value := fields[key]
+	if key != "data" && key != "image_url" {
+		return value
+	}
+	kind, _ := fields["type"].(string)
+	source, _ := fields["source"].(map[string]any)
+	sourceKind, _ := source["type"].(string)
+	switch {
+	case strings.EqualFold(kind, "image"), strings.EqualFold(kind, "input_image"), strings.EqualFold(kind, "base64"), strings.EqualFold(sourceKind, "base64"):
+		switch v := value.(type) {
+		case string:
+			return redactTraceMedia(v)
+		case map[string]any:
+			if url, ok := v["url"].(string); ok {
+				copy := maps.Clone(v)
+				copy["url"] = redactTraceMedia(url)
+				return copy
+			}
+		}
+	}
+	return value
+}
+
+func redactTraceMedia(s string) string {
+	clean := redactTraceDataURIs(s)
+	if clean == s && s != "" {
+		return traceMediaMarker(utf8.RuneCountInString(s))
+	}
+	return clean
 }

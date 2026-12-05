@@ -8,14 +8,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/mcp"
 )
-
-const rawSessionCleanupRetryInterval = time.Minute
 
 func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (engine.SessionHistoryResult, string, error) {
 	out := engine.SessionHistoryResult{Label: sess.Label, QAs: []engine.SessionQA{}, Traces: []engine.SessionTrace{}}
@@ -32,7 +29,7 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 			return out, "", domain.ErrInvalidArgument
 		}
 	}
-	scope := domain.CaptureArchiveScope{DatasetID: sess.DatasetID, SessionID: sess.SessionID, AgentID: sess.AgentID, UserID: sess.UserID}
+	scope := sess.archiveScope()
 	err = snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		if cursor == "" {
 			var err error
@@ -120,10 +117,7 @@ func (s *Server) rawSessionMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, content, err := s.store.ArchivedSessionMessage(ctx, ds, sid, agent, subject, kind, archiveID)
-	if writeDomainError(w, err) {
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"archive_id": archiveID, "message_id": id, "kind": kind, "content": json.RawMessage(content)})
+	writeStoreResult(w, http.StatusOK, map[string]any{"archive_id": archiveID, "message_id": id, "kind": kind, "content": json.RawMessage(content)}, err)
 }
 
 func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
@@ -158,10 +152,7 @@ func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 	} else {
 		state, err = s.store.CaptureArchiveCleanupState(ctx, scope)
 	}
-	if writeDomainError(w, err) {
-		return
-	}
-	writeJSON(w, status, map[string]any{"archive_deleted": true, "cache_cleanup": state})
+	writeStoreResult(w, status, map[string]any{"archive_deleted": true, "cache_cleanup": state}, err)
 }
 
 func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
@@ -224,30 +215,6 @@ func (s *Server) queueArchivedQA(w http.ResponseWriter, ctx context.Context, pro
 	return queued, true
 }
 
-func (s *Server) retryDueRawSessionCleanup(ctx context.Context, now time.Time) (bool, error) {
-	cleaner, ok := s.cfg.Engine.(engine.SessionCacheCleaner)
-	if !ok {
-		return false, nil
-	}
-	scope, ready, err := s.store.ClaimDueCaptureArchiveCleanup(ctx,
-		domain.FormatUTCMicro(now.Add(-rawSessionCleanupRetryInterval)), domain.FormatUTCMicro(now), nil)
-	if err != nil || !ready {
-		return false, err
-	}
-	outcome := "complete"
-	if err = cleaner.DeleteSessionCache(ctx, engine.Scope{DatasetID: scope.DatasetID}, scope.SessionID); err != nil {
-		if !errors.Is(err, engine.ErrConflict) {
-			return false, err
-		}
-		outcome = "needs_review"
-	}
-	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	return true, s.store.SetCaptureArchiveCleanupOutcome(finish, scope, outcome)
-}
-
-// ReadArchive exposes the gateway's read-only slow-query archive readback service
-// directly to in-process callers (such as MCP) without loopback HTTP.
 func (s *Server) ReadArchive(ctx context.Context, agent domain.Agent, req mcp.ReadArchiveRequest) (mcp.ReadArchiveResponse, error) {
 	return mcp.NewDefaultArchiveService(s.store, s.cfg.Engine).ReadArchive(ctx, agent, req)
 }

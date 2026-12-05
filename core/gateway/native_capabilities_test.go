@@ -32,20 +32,8 @@ func (*previewCapableFakeEngine) PreviewToolGraph(context.Context, engine.ToolGr
 	return engine.ToolGraphPreviewResult{OK: true}, nil
 }
 
-func TestNativeCapabilityPipelineRunsWithUnsupportedCodeActivity(t *testing.T) {
-	s, store, _ := testServer(t, func(c *Config) { c.Engine = nativeCapabilityActivityStub{c.Engine} })
-	unconfigured := decodeRecMap(t, manage(t, s, "GET", "/api/projects/p/code-activity", "", http.StatusNotImplemented))
-	if unconfigured["error"] != "unsupported_capability" {
-		t.Fatalf("code activity without a code dataset = %v", unconfigured)
-	}
-	project, err := store.GetProject(t.Context(), "p")
-	must(t, err)
-	project.CodeDatasetID = "code-ds"
-	must(t, store.UpsertProject(t.Context(), project))
-	got := decodeRecMap(t, manage(t, s, "GET", "/api/projects/p/code-activity", "", http.StatusNotImplemented))
-	if got["error"] != "unsupported_capability" {
-		t.Fatalf("code activity = %v", got)
-	}
+func TestNativeCapabilityPipelineRuns(t *testing.T) {
+	s, _, _ := testServer(t, func(c *Config) { c.Engine = nativeCapabilityActivityStub{c.Engine} })
 	runs := decodeResponse[[]engine.PipelineRun](t, manage(t, s, "GET", "/api/activity/pipeline-runs?dataset_id=ds", "", http.StatusOK))
 	if len(runs) != 1 || runs[0].ID != "extract-1" || runs[0].DatasetID != "ds" {
 		t.Fatalf("pipeline runs = %+v", runs)
@@ -90,9 +78,9 @@ func TestNativeCapabilitySessionDatasetRefs(t *testing.T) {
 	})
 	ctx := t.Context()
 	items := []rawItem{{DatasetID: "ds", UserID: "u", SessionID: "child", Kind: "session"}}
-	attempted, ready := s.hydrateRawSessions(ctx, items)
-	if !attempted || !ready || items[0].Label != "scoped child" {
-		t.Fatalf("hydration = %+v, attempted=%v ready=%v", items, attempted, ready)
+	s.hydrateRawSessions(ctx, items)
+	if items[0].Label != "scoped child" {
+		t.Fatalf("hydration = %+v", items)
 	}
 	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
 		DatasetID: "ds", UserID: "u", SessionID: "child", ParentSessionID: "parent",
@@ -145,25 +133,23 @@ func TestNativeCapabilityReadiness(t *testing.T) {
 			if tc.startupFailure {
 				s.RecordStartupPrepareFailure(ctx, errors.New("startup catalog failed"))
 			}
-			for _, prefix := range []string{"/api", "/v1"} {
-				health := decodeRecMap(t, manage(t, s, "GET", prefix+"/health", "", http.StatusOK))
-				healthError, _ := health["engine_error"].(string)
-				wantSetup := tc.status == "ready" && tc.mode == engine.HealthModeSetupReady
-				setup, hasSetup := health["setup_required"]
-				if health["status"] != tc.status || health["engine_ok"] != tc.ok || healthError != tc.healthError ||
-					hasSetup != wantSetup || wantSetup && setup != true {
-					t.Fatalf("%s health = %v", prefix, health)
-				}
-				rec := manage(t, s, "GET", prefix+"/capabilities", "", http.StatusOK)
-				if tc.ok && !bytes.Contains(rec.Body.Bytes(), []byte(`"code_search":false`)) {
-					t.Fatalf("%s capabilities omitted explicit false: %s", prefix, rec.Body)
-				}
-				capabilities := decodeRecMap(t, rec)
-				if capabilities["features"].(map[string]any)["file_sync"] != false {
-					t.Fatalf("%s capabilities = %v", prefix, capabilities)
-				}
+			health := decodeRecMap(t, manage(t, s, "GET", "/api/health", "", http.StatusOK))
+			healthError, _ := health["engine_error"].(string)
+			wantSetup := tc.status == "ready" && tc.mode == engine.HealthModeSetupReady
+			setup, hasSetup := health["setup_required"]
+			if health["status"] != tc.status || health["engine_ok"] != tc.ok || healthError != tc.healthError ||
+				hasSetup != wantSetup || wantSetup && setup != true {
+				t.Fatalf("/api health = %v", health)
 			}
-			mon := decodeRecMap(t, manage(t, s, "GET", "/v1/runtime/monitor", "", http.StatusOK))
+			rec := manage(t, s, "GET", "/api/capabilities", "", http.StatusOK)
+			if tc.ok && !bytes.Contains(rec.Body.Bytes(), []byte(`"code_search":false`)) {
+				t.Fatalf("/api capabilities omitted explicit false: %s", rec.Body)
+			}
+			capabilities := decodeRecMap(t, rec)
+			if capabilities["features"].(map[string]any)["file_sync"] != false {
+				t.Fatalf("/api capabilities = %v", capabilities)
+			}
+			mon := decodeRecMap(t, manage(t, s, "GET", "/api/runtime/monitor", "", http.StatusOK))
 			inbox := mon["inbox"].(map[string]any)
 			pause, _ := inbox["pause_reason"].(string)
 			engineState := mon["engine"].(map[string]any)

@@ -49,17 +49,10 @@ func (s *Server) memoryTools() []tool {
 	remember := schema(map[string]any{
 		"project_id": text, "project_path": text, "content": text, "session_id": text, "message_id": text,
 		"idempotency_key": text, "context_date": text, "metadata": map[string]string{"type": "object"},
-		"scope": text, "title": text, "statement": text, "why_learned": text, "lesson_type": text, "state_key": text,
-		"source_message_ids": map[string]any{"type": "array", "items": text, "minItems": 1, "maxItems": 100,
-			"description": "Source entry_id values from read_archive in this session."},
-		"search_terms": map[string]any{"type": "array", "items": text},
-		"kind":         map[string]any{"type": "string", "enum": []string{"document", "capture_qa", "capture_trace", "memory"}, "default": "document"},
+		"kind":         map[string]any{"type": "string", "enum": []string{"document", "capture_qa", "capture_trace"}, "default": "document"},
 		"auto_capture": map[string]any{"type": "boolean", "default": false},
-	})
+	}, "content")
 	remember["anyOf"] = []map[string][]string{{"required": {"project_id"}}, {"required": {"project_path"}}}
-	remember["if"] = map[string]any{"required": []string{"kind"}, "properties": map[string]any{"kind": map[string]any{"const": "memory"}}}
-	remember["then"] = map[string]any{"required": []string{"session_id", "title", "statement", "why_learned", "lesson_type", "source_message_ids"}}
-	remember["else"] = map[string]any{"required": []string{"content"}}
 	return []tool{
 		bindTool(toolDefinition{"remember", "Save content to an authorized project.", remember}, s.remember),
 		bindTool(toolDefinition{"recall", `Search authorized project and common distilled memories (fast query). Use when you need prior decisions, conventions, bug pitfalls, or component relationships beyond auto-recalled items. Always supply 1–4 queries (synonyms, bilingual terms, exact symbols/paths) when wording may vary. Use mode="graph" for component dependencies or impact analysis. Results include document_id, session_id, and source_entry_ids; call read_archive when you need exact original wording/context.`, schema(map[string]any{
@@ -109,20 +102,14 @@ func selectProject(ctx context.Context, store *domain.Store, sel projectSelector
 }
 
 func (s *Server) rememberProject(ctx context.Context, agent domain.Agent, args rememberArgs) (domain.Project, error) {
-	memory := args.Kind == engine.IngestKindMemory
-	if !memory {
-		unlock := s.lockRegistry()
-		defer unlock()
-	}
+	unlock := s.lockRegistry()
+	defer unlock()
 	project, err := selectProject(ctx, s.store, args.projectSelector)
 	if err != nil {
 		return project, err
 	}
 	if recall.IsProtectedProject(project) {
 		return project, domain.ErrForbidden
-	}
-	if memory {
-		return project, nil
 	}
 	acl, _, err := s.store.GatewayAccess(ctx, project.ID, project.DatasetID, agent.ID)
 	if err != nil {
@@ -139,8 +126,6 @@ func (s *Server) rememberProject(ctx context.Context, agent domain.Agent, args r
 
 type rememberArgs struct {
 	projectSelector
-	engine.SessionMemory
-	Scope          string            `json:"scope"`
 	Content        string            `json:"content"`
 	Kind           engine.IngestKind `json:"kind"`
 	AutoCapture    bool              `json:"auto_capture"`
@@ -167,9 +152,6 @@ func (args rememberArgs) contents() (keyContent, content, rawContent any) {
 	isObject := args.Kind != engine.IngestKindDocument && object(raw) && json.Valid(raw)
 	if isObject {
 		rawContent = raw
-	}
-	if args.Kind == engine.IngestKindMemory {
-		return args.SessionMemory, args.SessionMemory, rawContent
 	}
 	if isObject {
 		var parsed any
@@ -216,15 +198,6 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, args remember
 		args.Kind = engine.IngestKindDocument
 	}
 	switch args.Kind {
-	case engine.IngestKindMemory:
-		if args.Scope == "common" || args.ProjectID == "common" || args.AutoCapture {
-			return nil, domain.ErrForbidden
-		}
-		if args.Scope != "" && args.Scope != "project" || strings.TrimSpace(args.SessionID) == "" ||
-			strings.TrimSpace(args.Title) == "" || strings.TrimSpace(args.Statement) == "" ||
-			strings.TrimSpace(args.WhyLearned) == "" || len(args.SourceMessageIDs) == 0 {
-			return nil, domain.ErrInvalidArgument
-		}
 	case engine.IngestKindDocument, engine.IngestKindCaptureQA, engine.IngestKindCaptureTrace:
 		if strings.TrimSpace(args.Content) == "" {
 			return nil, domain.ErrInvalidArgument

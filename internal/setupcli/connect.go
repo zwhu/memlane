@@ -16,10 +16,6 @@ import (
 	"github.com/zwhu/memlane/kit/agents"
 )
 
-func (s *session) hookConflictPolicyFor(host agents.DetectedHost) agents.ConflictPolicy {
-	return hooks.DefaultConflictPolicy(s.syncedOrCurrentHookBinary(host))
-}
-
 func (s *session) localHosts() []agents.DetectedHost {
 	return s.DetectAgentsFn(agents.DiscoveryOptions{Home: s.HomeDir, Environ: s.Environ})
 }
@@ -37,22 +33,15 @@ func findHost(hosts []agents.DetectedHost, match func(agents.DetectedHost) bool)
 	return agents.DetectedHost{}, false
 }
 
-func (s *session) showHookConflict() {
-	s.Block(ExitPreflightBlocked, "third_party_cognee_conflict")
-	s.addHumanSteps("在宿主配置中检查并停用冲突的第三方 Cognee 接入，然后重新运行预览。")
-}
-
 func (s *session) hostHookOptions(host agents.DetectedHost) (hooks.InstallOptions, bool) {
 	root := s.storeRoot()
 	if CheckPath(root) != nil || hooks.ValidateGatewayURL(s.config.Control.URL) != nil {
 		return hooks.InstallOptions{}, false
 	}
-	policy := s.hookConflictPolicyFor(host)
 	return hooks.InstallOptions{
 		Host: host.Kind, ProfileDir: host.ProfileDir, HomeDir: s.HomeDir, BinaryPath: s.hookBinaryPath(host),
 		GatewayURL: s.config.Control.URL, KeyFile: hooks.AgentKeyPath(root, host.Kind, host.ProfileDir),
-		MCPConfigPath:  hooks.DefaultHostMCPConfigPath(host.Kind, s.HomeDir),
-		ConflictPolicy: &policy,
+		MCPConfigPath: hooks.DefaultHostMCPConfigPath(host.Kind, s.HomeDir),
 	}, true
 }
 
@@ -63,15 +52,7 @@ func (s *session) previewHostHooks(host agents.DetectedHost) (hooks.InstallOptio
 		return opts, hooks.InstallResult{}, false
 	}
 	res, err := s.InstallHostConfigFn(opts)
-	return opts, res, s.hookResultOK(res, err)
-}
-
-func (s *session) hookResultOK(result hooks.InstallResult, err error) bool {
-	if result.Blocked || errors.Is(err, hooks.ErrConflictBlocked) {
-		s.showHookConflict()
-		return false
-	}
-	return !s.reject(err != nil, ExitNeedsReview, "connection_config_unreadable")
+	return opts, res, !s.reject(err != nil, ExitNeedsReview, "connection_config_unreadable")
 }
 
 func hookPreviewSHA(previews []agents.EditPreview, binding ...hooks.HookBindingPlan) string {
@@ -125,9 +106,6 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	changed := len(res.Previews) != 0 || plan.Changed
 	repairSummary := hookRepairSummary{NeedsHookRepair: changed, Repairable: true}
 	if repair {
-		if res.Conflicts != nil {
-			repairSummary.PreservedThirdPartyGroups = res.Conflicts.UnrelatedCount
-		}
 		s.Artifacts.HookRepair = &repairSummary
 	}
 	if !s.applying() {

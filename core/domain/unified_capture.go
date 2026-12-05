@@ -118,8 +118,30 @@ func (s *Store) EnqueueInboxItem(ctx context.Context, item CaptureInboxItem) (Ca
 		return CaptureInboxItem{}, ErrInvalidArgument
 	}
 	return writeValue(ctx, s, func(tx *sql.Tx) (CaptureInboxItem, error) {
-		_, item, err := enqueueUnifiedInboxItem(ctx, tx, EnqueueCaptureInput{Inbox: item})
-		return item, err
+		var receipt CaptureReceipt
+		if item.CaptureKey != "" {
+			var err error
+			receipt, err = getUnifiedCaptureReceipt(ctx, tx, item.CaptureKey)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return CaptureInboxItem{}, err
+			}
+		}
+		if receipt.CaptureKey == "" {
+			_, item, err := enqueueUnifiedInboxItem(ctx, tx, EnqueueCaptureInput{Inbox: item})
+			return item, err
+		}
+		if receipt.DatasetID != item.DatasetID || receipt.SessionID != item.SessionID ||
+			receipt.MessageID != item.MessageID || receipt.EntryType != item.Kind {
+			return CaptureInboxItem{}, ErrConflict
+		}
+		if item.ID == "" {
+			item.ID = rand.Text()
+		}
+		return queryRow(ctx, tx, scanUnifiedInboxItem, `UPDATE messages SET task_id=?,project_id=?,agent_id=?,payload_json=?,
+			delivery_purpose=CASE kind WHEN 'capture_trace' THEN 'tool_evidence' WHEN 'document' THEN 'document' ELSE 'qa' END,
+			extract_phase='awaiting_capture',updated_at=? WHERE capture_key=? AND task_id IS NULL
+			AND capture_phase='pending' AND archive_state='' AND `+unifiedInboxActiveProject+
+			` RETURNING `+unifiedInboxCols, item.ID, item.ProjectID, item.AgentID, item.PayloadJSON, NowUTCMicro(), item.CaptureKey)
 	})
 }
 
@@ -132,8 +154,11 @@ func enqueueUnifiedInboxItem(ctx context.Context, tx *sql.Tx, in EnqueueCaptureI
 	m := UnifiedMessage{TaskID: item.ID, CaptureKey: item.CaptureKey, DatasetID: item.DatasetID, ProjectID: item.ProjectID,
 		SessionID: item.SessionID, AgentID: item.AgentID, UserID: r.UserID, Kind: item.Kind, PayloadJSON: item.PayloadJSON,
 		EventAt: now, CapturePhase: "pending", ExtractPhase: "awaiting_capture", DeliveryPurpose: "qa"}
-	if item.Kind == "capture_trace" {
+	switch item.Kind {
+	case "capture_trace":
 		m.DeliveryPurpose = "tool_evidence"
+	case "document":
+		m.DeliveryPurpose = "document"
 	}
 	meta := map[string]any{"message_id": item.MessageID, "payload_sha256": r.PayloadSHA256, "baseline_count": r.BaselineCount, "capture_created_at": now}
 	if a := in.Archive; a != nil {

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/synthetic/user-tools/check-prompt.sh"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/synthetic/user-tools/on-stop.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

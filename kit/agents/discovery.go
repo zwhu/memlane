@@ -67,11 +67,10 @@ type HostSpec struct {
 // remains a value type and does not expose the registry's internal slices.
 type hostDefinition struct {
 	HostSpec
-	hookFile, extraTrustState   string
-	conflictFiles, conflictDirs string
-	model                       modelSpec
-	editorStorage               []string
-	profileHistory              string
+	hookFile, extraTrustState string
+	model                     modelSpec
+	editorStorage             []string
+	profileHistory            string
 }
 
 type modelSpec struct {
@@ -86,7 +85,6 @@ var hostSpecs = []hostDefinition{
 			Apps: []string{"Trae CN.app", "TRAE CN.app"}, BundleExecutable: "Contents/MacOS/Electron",
 			ProfileRelativePath: ".trae-cn", SupportsCapture: true, DocsURL: "https://www.trae.cn/",
 		},
-		conflictFiles: "settings.json mcp.json mcp_config.json hooks.json User/settings.json User/mcp.json", conflictDirs: "extensions plugins",
 		editorStorage: []string{"Trae CN", "TRAE CN"},
 	},
 	{
@@ -97,7 +95,7 @@ var hostSpecs = []hostDefinition{
 			InstallCommand: "npm i -g @openai/codex",
 			DocsURL:        "https://developers.openai.com/codex/cli",
 		},
-		hookFile: "hooks.json", conflictDirs: "plugins", profileHistory: "sessions",
+		hookFile: "hooks.json", profileHistory: "sessions",
 		model: modelSpec{config: "config.toml", provider: "openai", modelKey: "model", authFile: "auth.json",
 			sessionEnv: []string{"CODEX_THREAD_ID", "CODEX_SESSION_ID"}},
 	},
@@ -108,8 +106,8 @@ var hostSpecs = []hostDefinition{
 			InstallCommand: "npm i -g @mariozechner/pi-coding-agent",
 			DocsURL:        "https://github.com/badlogic/pi-mono",
 		},
-		conflictFiles: "settings.json hooks.json mcp.json", conflictDirs: "extensions packages", profileHistory: "sessions",
-		model: modelSpec{config: "settings.json", modelKey: "defaultModel", authFile: "auth.json"},
+		profileHistory: "sessions",
+		model:          modelSpec{config: "settings.json", modelKey: "defaultModel", authFile: "auth.json"},
 	},
 	{
 		HostSpec: HostSpec{Kind: HostTraeX, DisplayName: "TRAE CLI",
@@ -119,7 +117,6 @@ var hostSpecs = []hostDefinition{
 			DocsURL:        "https://www.trae.cn/",
 		},
 		hookFile: "cli/hooks.json", extraTrustState: "cli/traecli.toml",
-		conflictFiles: "hooks.json mcp_config.json cli/mcp_config.json", conflictDirs: "plugins cli/plugins extensions",
 		model: modelSpec{config: "traecli.toml", provider: "trae", modelKey: "model", authFile: "cli/auth.json",
 			sessionDir: "cli", sessionEnv: []string{"TRAE_THREAD_ID", "TRAE_SESSION_ID", "CODEX_THREAD_ID"}},
 	},
@@ -129,27 +126,24 @@ var hostSpecs = []hostDefinition{
 			ProfileRelativePath: ".gemini/config", SupportsCapture: true, SupportsProcessingCLI: true, BundlesProcessingCLI: true,
 			DocsURL: "https://gemini.google.com/",
 		},
-		conflictFiles: "config.json hooks.json mcp_config.json settings.json", conflictDirs: "plugins extensions",
 		model: modelSpec{config: "antigravity-cli/settings.json", provider: "google", modelKey: "model"},
 	},
 	{
 		HostSpec: HostSpec{Kind: HostClaudeCode, DisplayName: "Claude Code", Commands: []string{"claude"}, Apps: []string{"Claude.app"},
 			ProfileRelativePath: ".claude", ProfileEnvironment: []string{"CLAUDE_CONFIG_DIR"}, SupportsCapture: true,
 		},
-		conflictFiles: "settings.json settings.local.json .mcp.json mcp.json hooks.json plugins/installed_plugins.json",
-		conflictDirs:  "plugins", profileHistory: "projects",
+		profileHistory: "projects",
 	},
 	{
 		HostSpec: HostSpec{Kind: HostCursor, DisplayName: "Cursor", Commands: []string{"cursor"}, Apps: []string{"Cursor.app"},
 			BundleExecutable: "Contents/Resources/app/bin/cursor", ProfileRelativePath: ".cursor", SupportsCapture: true,
 		},
-		conflictFiles: "settings.json mcp.json mcp_config.json hooks.json", conflictDirs: "extensions plugins", editorStorage: []string{"Cursor"},
+		editorStorage: []string{"Cursor"},
 	},
 	{
 		HostSpec: HostSpec{Kind: HostOpenCode, DisplayName: "OpenCode", Commands: []string{"opencode"}, Apps: []string{"OpenCode.app"},
 			ProfileRelativePath: ".config/opencode", ProfileEnvironment: []string{"OPENCODE_CONFIG_DIR"}, SupportsCapture: true,
 		},
-		conflictFiles: "opencode.json opencode.jsonc", conflictDirs: "plugin plugins",
 	},
 }
 

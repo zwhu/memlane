@@ -70,7 +70,8 @@ func (s *Store) UpdateToolGraphSettings(ctx context.Context, project string, ena
 			capture_phase=CASE WHEN capture_phase='pending' THEN 'saved' ELSE capture_phase END,updated_at=?
 			WHERE kind='capture_trace' AND delivery_purpose='tool_evidence' AND archive_state='available'
 			AND capture_phase IN ('pending','saved') AND extract_result_unknown=0
-			AND extract_phase IN ('awaiting_capture','queued','debouncing','retry_backoff','not_required','reviewed_empty')
+			AND (extract_phase IN ('awaiting_capture','queued','debouncing','retry_backoff','not_required','reviewed_empty')
+				OR extract_phase='succeeded' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')<>'tool_graph')
 			AND EXISTS(SELECT 1 FROM projects p WHERE p.dataset_id=messages.dataset_id AND p.id=messages.project_id AND (?='' OR p.id=?)
 				AND NOT coalesce(json_extract(p.tool_graph_json,'$.enabled'),
 					(SELECT json_extract(payload_json,'$.tool_graph.enabled') FROM ops_records WHERE `+unifiedDefaults+`),0))`, stamp, project, project)

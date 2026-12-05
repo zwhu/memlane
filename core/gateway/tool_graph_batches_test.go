@@ -80,9 +80,9 @@ func TestBatchedToolGraphStopsBeforeReleasingNormalExtraction(t *testing.T) {
 		return res, nil
 	}
 
-	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"op","review_token":"preview"}`, http.StatusOK)
+	manage(t, s, http.MethodPost, "/api/projects/p/tool-graph", `{"operation_id":"op","review_token":"preview"}`, http.StatusOK)
 	waitForToolGraphTestSignal(t, running)
-	reply := decodeResponse[toolGraphJobView](t, manage(t, s, http.MethodDelete, "/v1/projects/p/tool-graph/op", "", http.StatusOK))
+	reply := decodeResponse[toolGraphJobView](t, manage(t, s, http.MethodDelete, "/api/projects/p/tool-graph/op", "", http.StatusOK))
 	if reply.Status != "stopping" {
 		t.Fatalf("cancel published %s before engine cleanup", reply.Status)
 	}
@@ -168,7 +168,7 @@ func TestToolGraphGatewayShutdownStopsDispatchAndLeavesInFlightIntent(t *testing
 	stopCtx, cancelStop := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancelStop()
 	must(t, s.Shutdown(stopCtx))
-	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"next","review_token":"preview"}`, http.StatusServiceUnavailable)
+	manage(t, s, http.MethodPost, "/api/projects/p/tool-graph", `{"operation_id":"next","review_token":"preview"}`, http.StatusServiceUnavailable)
 	releaseOnce.Do(func() { close(release) })
 	waitForToolGraphTestSignal(t, done)
 	final := awaitToolGraphStatus(t, store, "op", "stopping")
@@ -235,6 +235,8 @@ func TestHistoricalToolGraphRestartReconcilesExactEntryWithoutExtracting(t *test
 	ctx := t.Context()
 	eng := &journalToolGraphTestEngine{}
 	s, store, _ := testServer(t, func(c *Config) { c.Engine = eng })
+	enableToolEvidence(t, store)
+	grantTestProject(t, s, domain.AccessMaintain)
 	_, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{ProjectID: "p", DatasetID: "ds", SessionID: "s",
 		AgentID: "agent", MessageID: "historical-X", Kind: "capture_trace",
 		PayloadJSON: `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph","engine_user_id":"historical-user"}`})
@@ -246,6 +248,7 @@ func TestHistoricalToolGraphRestartReconcilesExactEntryWithoutExtracting(t *test
 	must(t, err)
 	must(t, store.BeginSessionExtractionRequest(ctx, job))
 	must(t, store.MarkSessionExtractionDispatched(ctx, job))
+	must(t, store.UpdateToolGraphSettings(ctx, "", new(false), domain.NowUTCMicro()))
 	_, _, err = store.RecoverStaleProcessing(ctx)
 	must(t, err)
 	covered := false

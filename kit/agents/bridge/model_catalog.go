@@ -34,8 +34,9 @@ func ListModelOptions(ctx context.Context, kind, executable, home string) (optio
 		TempPrefix: "agent-catalog", ProcessingEnvKey: "AGENT_BRIDGE_PROCESSING_SESSION", Environ: os.Getenv, IdleTimeout: 10 * time.Second}
 	driver := catalogDriver
 	driver.kind = kind
+	driver.combinedFrameError = kind != agents.HostCodex
 	if kind == agents.HostPi {
-		driver.args = piRPCArgs
+		driver.args, driver.rpcProtocol = piRPCArgs, piRPCProtocol
 	}
 	w, err := driver.workspace(opts)
 	if err != nil {

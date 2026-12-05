@@ -55,6 +55,8 @@ const docFields = `d.dataset_id,d.id,` + documentKind + `,d.title,` + documentNa
 
 const projectField = `CASE WHEN json_extract(ref.value,'$.kind')='common' THEN '' ELSE json_extract(ref.value,'$.project') END`
 
+const catalogDatasetSource = ` FROM json_each(?1) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` + visibleDocument
+
 func scanCatalog(row rowScanner, tail ...any) (catalogItem, error) {
 	var item catalogItem
 	values := []any{&item.DatasetID, &item.DocID, &item.Kind, &item.Title, &item.DocName, &item.DocLabel,
@@ -82,13 +84,12 @@ func scanCatalogPage(row rowScanner) (pageRow[catalogItem], error) {
 }
 
 type knowledgeOptions struct {
-	project, kind, sort, category, agent, event string
+	project, kind, sort, category string
 }
 
 func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind string) {
 	q := r.URL.Query()
-	in := knowledgeOptions{project: projectParam(r, q), kind: kind, sort: q.Get("sort"), category: q.Get("category"),
-		agent: q.Get("recall_agent_id"), event: q.Get("recall_event_id")}
+	in := knowledgeOptions{project: projectParam(r, q), kind: kind, sort: q.Get("sort"), category: q.Get("category")}
 	if in.sort == "" {
 		in.sort = "date"
 	}
@@ -103,7 +104,7 @@ func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind stri
 			return
 		}
 	}
-	if in.sort != "date" && in.sort != "recall" || (in.agent == "") != (in.event == "") {
+	if in.sort != "date" && in.sort != "recall" {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
@@ -126,10 +127,7 @@ func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind stri
 		result, err = s.queryKnowledge(ctx, tx, r, in, refs)
 		return err
 	})
-	if writeDomainError(w, err) {
-		return
-	}
-	writeJSON(w, 200, result)
+	writeStoreResult(w, http.StatusOK, result, err)
 }
 
 func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request, in knowledgeOptions, refs []datasetRef) (map[string]any, error) {
@@ -137,8 +135,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	if err != nil {
 		return nil, err
 	}
-	from := ` FROM json_each(?) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
-		visibleDocument + " AND " + knowledgeDocument
+	from := catalogDatasetSource + " AND " + knowledgeDocument
 	args := []any{string(raw)}
 	category := "d.category"
 	first, second := documentDay, "d.sort_ts_desc_key"
@@ -150,10 +147,6 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	}
 	if in.sort == "recall" {
 		first, second = "-("+documentRecallCount+")", documentDay
-	}
-	if in.agent != "" {
-		from += ` AND EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=? AND h.event_id=? AND memlane_catalog_identity(h.dataset_id)=memlane_catalog_identity(d.dataset_id) AND memlane_catalog_identity(h.document_id)=memlane_catalog_identity(d.id))`
-		args = append(args, in.agent, in.event)
 	}
 	type count struct {
 		category string
@@ -183,7 +176,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 		args = append(args, in.category)
 	}
 	binding := cursorBinding{Endpoint: r.URL.Path, Dataset: digest(raw), Sort: in.sort,
-		Filter: tupleDigest(in.kind, in.category, "", in.agent, in.event)}
+		Filter: tupleDigest(in.kind, in.category, "", "", "")}
 	opts, err := newPageOptions(r.URL.Query(), binding)
 	if err != nil {
 		return nil, err
@@ -364,11 +357,12 @@ func (s *Server) recalledKnowledge(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
+	rows, more := pageWindow(rows, limit)
 	out := struct {
 		pageResult[catalogItem]
 		TotalFiltered int `json:"total_filtered"`
-	}{pageResult[catalogItem]{Items: make([]catalogItem, 0, min(limit, len(rows))), HasMore: len(rows) > limit}, total}
-	for _, row := range rows[:min(limit, len(rows))] {
+	}{pageResult[catalogItem]{Items: make([]catalogItem, 0, len(rows)), HasMore: more}, total}
+	for _, row := range rows {
 		out.Items = append(out.Items, row.item)
 	}
 	if out.HasMore {

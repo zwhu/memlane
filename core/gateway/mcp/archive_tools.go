@@ -1,13 +1,13 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -177,23 +177,27 @@ func archiveCount(value *int, fallback, low, high int) int {
 }
 
 func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.Agent, req ReadArchiveRequest) (ReadArchiveResponse, error) {
-	archiveIDStr := strings.TrimSpace(req.ArchiveID)
-	entryID := strings.TrimSpace(req.EntryID)
-	docID := strings.TrimSpace(req.DocumentID)
-	sessionID := strings.TrimSpace(req.SessionID)
-	beforeStr := strings.TrimSpace(req.BeforeArchiveID)
-	afterStr := strings.TrimSpace(req.AfterArchiveID)
-	includeTraces := strings.ToLower(strings.TrimSpace(req.IncludeTraces))
-	if includeTraces == "" {
-		includeTraces = "none"
-	}
-	switch includeTraces {
+	archiveID, entryID := strings.TrimSpace(req.ArchiveID), strings.TrimSpace(req.EntryID)
+	documentID, sessionID := strings.TrimSpace(req.DocumentID), strings.TrimSpace(req.SessionID)
+	before, after := strings.TrimSpace(req.BeforeArchiveID), strings.TrimSpace(req.AfterArchiveID)
+	traces := cmp.Or(strings.ToLower(strings.TrimSpace(req.IncludeTraces)), "none")
+	switch traces {
 	case "none", "errors", "summary", "full":
 	default:
 		return ReadArchiveResponse{}, domain.ErrInvalidArgument
 	}
-	if beforeStr != "" && afterStr != "" || utf8.RuneCountInString(req.Contains) > 200 ||
-		archiveIDStr == "" && entryID == "" && docID == "" && sessionID == "" {
+	anchorType := ""
+	switch {
+	case archiveID != "":
+		anchorType = "archive_id"
+	case entryID != "":
+		anchorType = "entry_id"
+	case documentID != "":
+		anchorType = "document_id"
+	case sessionID == "":
+		return ReadArchiveResponse{}, domain.ErrInvalidArgument
+	}
+	if before != "" && after != "" || utf8.RuneCountInString(req.Contains) > 200 {
 		return ReadArchiveResponse{}, domain.ErrInvalidArgument
 	}
 
@@ -201,85 +205,75 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}
-	byDataset := make(map[string]domain.Project, len(projects))
-	for _, p := range projects {
-		byDataset[domain.CatalogIdentityKey(p.DatasetID)] = p
+	var provenanceIDs []string
+	var provenanceSession string
+	if anchorType == "document_id" {
+		// Resolve engine provenance before acquiring the archive connection.
+		var project domain.Project
+		project, provenanceIDs, provenanceSession, err = svc.resolveDocumentSourceEntries(ctx, agent, documentID, projects)
+		if err != nil || len(provenanceIDs) == 0 {
+			return ReadArchiveResponse{}, domain.ErrNotFound
+		}
+		projects = []domain.Project{project}
 	}
 
 	agentKinds := svc.loadAgentKinds(ctx)
-	var sourceProject domain.Project
-	var sourceEntryIDs []string
-	var sourceSessionID string
-	if archiveIDStr == "" && entryID == "" && docID != "" {
-		// Resolve engine provenance before acquiring the archive connection.
-		sourceProject, sourceEntryIDs, sourceSessionID, err = svc.resolveDocumentSourceEntries(ctx, agent, docID, projects)
-		if err != nil || len(sourceEntryIDs) == 0 {
-			return ReadArchiveResponse{}, domain.ErrNotFound
-		}
-	}
-
 	transaction, err := svc.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}
 	defer transaction.Rollback()
 	tx := archiveReadTx{
-		Tx: transaction, source: domain.GatewayArchiveSource(), traces: includeTraces,
+		Tx: transaction, source: domain.GatewayArchiveSource(), traces: traces,
 		contains: strings.ToLower(req.Contains), agentKinds: agentKinds,
 	}
 
-	switch {
-	case archiveIDStr != "" || entryID != "":
-		anchor, project, anchorType, err := tx.lookupAnchor(ctx, archiveIDStr, entryID, byDataset)
+	if anchorType == "" {
+		cursor, err := parseArchiveCursor(cmp.Or(before, after))
 		if err != nil {
 			return ReadArchiveResponse{}, err
 		}
-		return tx.expandAroundAnchor(ctx, project, anchor, anchorType, archiveCount(req.ContextTurns, 2, 0, 5))
-
-	case docID != "":
-		project := sourceProject
-		anchorIDs := make(map[int64]bool)
-		var allRows []archiveRow
-		singleMap := map[string]domain.Project{domain.CatalogIdentityKey(project.DatasetID): project}
-		for _, eid := range sourceEntryIDs[:min(len(sourceEntryIDs), maxDocumentSourceEntries)] {
-			row, _, lookupErr := lookupArchiveByEntryID(ctx, tx, eid, sourceSessionID, singleMap)
-			if errors.Is(lookupErr, domain.ErrNotFound) {
-				continue
-			}
-			if lookupErr != nil {
-				return ReadArchiveResponse{}, lookupErr
-			}
-			if !anchorIDs[row.rowID] {
-				anchorIDs[row.rowID] = true
-				allRows = append(allRows, row)
-			}
-		}
-		if len(allRows) == 0 {
-			return ReadArchiveResponse{}, domain.ErrNotFound
-		}
-		if turns := archiveCount(req.ContextTurns, 1, 0, 3); len(allRows) == 1 && turns > 0 {
-			return tx.expandAroundAnchor(ctx, project, allRows[0], "document_id", turns)
-		}
-		sort.Slice(allRows, func(i, j int) bool {
-			if allRows[i].eventAt != allRows[j].eventAt {
-				return allRows[i].eventAt < allRows[j].eventAt
-			}
-			return allRows[i].rowID < allRows[j].rowID
-		})
-		return tx.response(ctx, project, "document_id", allRows, 0, len(allRows), false, false, false)
-
-	default:
-		reverse := beforeStr != ""
-		cursor := afterStr
-		if reverse {
-			cursor = beforeStr
-		}
-		cursorID, err := parseArchiveCursor(cursor)
-		if err != nil {
-			return ReadArchiveResponse{}, err
-		}
-		return tx.readSessionPage(ctx, projects, sessionID, cursorID, reverse, archiveCount(req.Limit, 6, 1, maxArchiveMessagesPerCall))
+		return tx.readSessionPage(ctx, projects, sessionID, cursor, before != "", archiveCount(req.Limit, 6, 1, maxArchiveMessagesPerCall))
 	}
+	byDataset := make(map[string]domain.Project, len(projects))
+	for _, project := range projects {
+		byDataset[domain.CatalogIdentityKey(project.DatasetID)] = project
+	}
+	if anchorType != "document_id" {
+		row, project, err := tx.lookupAnchor(ctx, archiveID, entryID, byDataset)
+		if err != nil {
+			return ReadArchiveResponse{}, err
+		}
+		return tx.expandAroundAnchor(ctx, project, row, anchorType, archiveCount(req.ContextTurns, 2, 0, 5))
+	}
+
+	var rows []archiveRow
+	for _, id := range provenanceIDs[:min(len(provenanceIDs), maxDocumentSourceEntries)] {
+		row, _, err := tx.lookupEntryID(ctx, id, provenanceSession, byDataset)
+		if errors.Is(err, domain.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return ReadArchiveResponse{}, err
+		}
+		if !slices.ContainsFunc(rows, func(existing archiveRow) bool { return existing.rowID == row.rowID }) {
+			rows = append(rows, row)
+		}
+	}
+	if len(rows) == 0 {
+		return ReadArchiveResponse{}, domain.ErrNotFound
+	}
+	project := projects[0]
+	if turns := archiveCount(req.ContextTurns, 1, 0, 3); len(rows) == 1 && turns > 0 {
+		return tx.expandAroundAnchor(ctx, project, rows[0], anchorType, turns)
+	}
+	slices.SortFunc(rows, func(a, b archiveRow) int {
+		if order := strings.Compare(a.eventAt, b.eventAt); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.rowID, b.rowID)
+	})
+	return tx.response(ctx, project, anchorType, rows, 0, len(rows), false, false, false)
 }
 
 func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Context, agent domain.Agent, docID string, projects []domain.Project) (domain.Project, []string, string, error) {
@@ -316,43 +310,37 @@ func scanArchiveRow(row interface{ Scan(...any) error }) (archiveRow, error) {
 	return r, err
 }
 
-func (tx archiveReadTx) lookupAnchor(ctx context.Context, archiveID, entryID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, string, error) {
+func (tx archiveReadTx) lookupAnchor(ctx context.Context, archiveID, entryID string, projects map[string]domain.Project) (archiveRow, domain.Project, error) {
 	if archiveID != "" {
-		rowID, err := parseArchiveCursor(archiveID)
+		id, err := parseArchiveCursor(archiveID)
 		if err != nil {
-			return archiveRow{}, domain.Project{}, "", err
+			return archiveRow{}, domain.Project{}, err
 		}
-		row, project, err := lookupArchiveEntry(ctx, tx, byDataset, "message_row_id=?", rowID)
-		return row, project, "archive_id", err
+		return tx.lookup(ctx, projects, " AND message_row_id=?", id)
 	}
-	cleanEntryID := strings.TrimPrefix(entryID, "rawqa:")
-	if strings.TrimSpace(cleanEntryID) == "" {
-		return archiveRow{}, domain.Project{}, "", domain.ErrInvalidArgument
+	cleanID := strings.TrimPrefix(entryID, "rawqa:")
+	if strings.TrimSpace(cleanID) == "" {
+		return archiveRow{}, domain.Project{}, domain.ErrInvalidArgument
 	}
-	row, project, err := lookupArchiveByEntryID(ctx, tx, entryID, "", byDataset)
-	if cleanEntryID != entryID && errors.Is(err, domain.ErrNotFound) {
-		row, project, err = lookupArchiveByEntryID(ctx, tx, cleanEntryID, "", byDataset)
+	row, project, err := tx.lookupEntryID(ctx, entryID, "", projects)
+	if cleanID != entryID && errors.Is(err, domain.ErrNotFound) {
+		return tx.lookupEntryID(ctx, cleanID, "", projects)
 	}
-	return row, project, "entry_id", err
+	return row, project, err
 }
 
-func lookupArchiveByEntryID(ctx context.Context, tx archiveReadTx, entryID, sessionID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
-	row, project, err := lookupArchiveEntry(ctx, tx, byDataset, "entry_id=? AND entry_id<>''", entryID)
+func (tx archiveReadTx) lookupEntryID(ctx context.Context, entryID, sessionID string, projects map[string]domain.Project) (archiveRow, domain.Project, error) {
+	row, project, err := tx.lookup(ctx, projects, " AND entry_id=? AND entry_id<>'' ORDER BY message_row_id", entryID)
 	if !errors.Is(err, domain.ErrNotFound) {
 		return row, project, err
 	}
-	predicate := "kind='capture_qa' AND COALESCE(entry_id,'')<>'' AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.content.qa_id') END=?"
-	args := []any{entryID}
-	if sessionID != "" {
-		predicate += " AND session_id=?"
-		args = append(args, sessionID)
-	}
-	return lookupArchiveEntry(ctx, tx, byDataset, predicate, args...)
+	return tx.lookup(ctx, projects, ` AND kind='capture_qa' AND COALESCE(entry_id,'')<>'' AND
+		(?='' OR session_id=?) AND CASE WHEN json_valid(payload_json)
+		THEN json_extract(payload_json, '$.content.qa_id') END=? ORDER BY message_row_id`, sessionID, sessionID, entryID)
 }
 
-func lookupArchiveEntry(ctx context.Context, tx archiveReadTx, byDataset map[string]domain.Project, predicate string, args ...any) (archiveRow, domain.Project, error) {
-	rows, err := tx.QueryContext(ctx, archiveSelect+tx.source+` AND `+predicate+`
-			ORDER BY message_row_id ASC`, args...)
+func (tx archiveReadTx) lookup(ctx context.Context, projects map[string]domain.Project, filter string, args ...any) (archiveRow, domain.Project, error) {
+	rows, err := tx.QueryContext(ctx, archiveSelect+tx.source+filter, args...)
 	if err != nil {
 		return archiveRow{}, domain.Project{}, err
 	}
@@ -362,7 +350,7 @@ func lookupArchiveEntry(ctx context.Context, tx archiveReadTx, byDataset map[str
 		if err != nil {
 			return archiveRow{}, domain.Project{}, err
 		}
-		if p, ok := byDataset[domain.CatalogIdentityKey(r.datasetID)]; ok {
+		if p, ok := projects[domain.CatalogIdentityKey(r.datasetID)]; ok {
 			return r, p, nil
 		}
 	}
@@ -552,29 +540,9 @@ func (tx archiveReadTx) response(ctx context.Context, project domain.Project, an
 		}
 	}
 	if !archiveResponseFits(ctx, response(lo, hi, false)) {
-		original := slices.Clone(messages[lo:hi])
-		// Binary search a rune cap using the actual JSON size, including escape
-		// sequences, field truncation flags, and boundary cursors.
-		capText := func(limit int) {
-			for i, msg := range original {
-				messages[lo+i] = clipArchiveMessage(msg, limit)
-			}
-		}
-		capText(0)
-		if !archiveResponseFits(ctx, response(lo, hi, true)) {
+		if !fitArchiveMessages(ctx, response(lo, hi, true)) {
 			return ReadArchiveResponse{}, domain.ErrInvalidArgument
 		}
-		low, high := 0, maxAnswerRunes
-		for low < high {
-			mid := (low + high + 1) / 2
-			capText(mid)
-			if archiveResponseFits(ctx, response(lo, hi, true)) {
-				low = mid
-			} else {
-				high = mid - 1
-			}
-		}
-		capText(low)
 		return response(lo, hi, true), nil
 	}
 
@@ -600,22 +568,88 @@ func archiveResponseFits(ctx context.Context, resp ReadArchiveResponse) bool {
 	return archiveToolResultFits(id, toolResult(resp, ""))
 }
 
-func clipArchiveMessage(msg ArchiveMessage, limit int) ArchiveMessage {
-	fields := []struct {
-		value     *string
-		truncated *bool
-	}{
-		{&msg.Question, &msg.QuestionTruncated}, {&msg.Answer, &msg.AnswerTruncated},
-		{&msg.Params, &msg.ParamsTruncated}, {&msg.Result, &msg.ResultTruncated},
-		{&msg.ErrorMessage, &msg.ErrorTruncated}, {&msg.ToolName, &msg.ToolNameTruncated},
-		{&msg.Status, &msg.StatusTruncated},
+type archiveTextField struct {
+	text       *string
+	truncated  *bool
+	name, flag string
+}
+
+func (msg *ArchiveMessage) textFields() [7]archiveTextField {
+	return [7]archiveTextField{
+		{&msg.Question, &msg.QuestionTruncated, "question", "question_truncated"},
+		{&msg.Answer, &msg.AnswerTruncated, "answer", "answer_truncated"},
+		{&msg.Params, &msg.ParamsTruncated, "params", "params_truncated"},
+		{&msg.Result, &msg.ResultTruncated, "result", "result_truncated"},
+		{&msg.ErrorMessage, &msg.ErrorTruncated, "error_message", "error_truncated"},
+		{&msg.ToolName, &msg.ToolNameTruncated, "tool_name", "tool_name_truncated"},
+		{&msg.Status, &msg.StatusTruncated, "status", "status_truncated"},
 	}
-	for _, field := range fields {
-		value, clipped := clipRunes(*field.value, limit)
-		*field.value = value
-		*field.truncated = *field.truncated || clipped
+}
+
+// Size the envelope once with the text fields empty. Then measure the
+// change at each rune boundary across both copies of the archive payload.
+func fitArchiveMessages(ctx context.Context, resp ReadArchiveResponse) bool {
+	empty := resp
+	empty.Messages = slices.Clone(resp.Messages)
+	var changes [maxAnswerRunes + 1]int
+	for i := range resp.Messages {
+		original := resp.Messages[i].textFields()
+		for j, field := range empty.Messages[i].textFields() {
+			text := *field.text
+			if text == "" {
+				continue
+			}
+			*field.text, *field.truncated = "", true
+			count := 0
+			for _, r := range text {
+				count++
+				if count > maxAnswerRunes {
+					break
+				}
+				changes[count] += archiveRuneBytes(r)
+			}
+			// Comma, key, colon and empty string in both copies.
+			changes[1] += 2*(len(field.name)+6) + 4
+			if count <= maxAnswerRunes && !*original[j].truncated {
+				changes[count] -= 2*(len(field.flag)+8) + 2
+			}
+		}
 	}
-	return msg
+	id, _ := ctx.Value(archiveRPCIDKey{}).(json.RawMessage)
+	raw, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: id, Result: toolResult(empty, "")})
+	size := len(raw) + 5
+	if err != nil || size > maxArchivePayloadBytes {
+		return false
+	}
+	cap := 0
+	for i, delta := range changes {
+		size += delta
+		if size <= maxArchivePayloadBytes {
+			cap = i
+		}
+	}
+	for i := range resp.Messages {
+		for _, field := range resp.Messages[i].textFields() {
+			text, clipped := truncateRunes(*field.text, cap)
+			*field.text, *field.truncated = text, *field.truncated || clipped
+		}
+	}
+	return true
+}
+
+func archiveRuneBytes(r rune) int {
+	switch r {
+	case '"', 92:
+		return 6
+	case 8, 9, 10, 12, 13:
+		return 5
+	case '<', '>', '&', 0x2028, 0x2029:
+		return 13
+	}
+	if r < ' ' {
+		return 13
+	}
+	return 2 * utf8.RuneLen(r)
 }
 
 func unpackArchivePayloadContent(payloadJSON string) map[string]any {
@@ -712,21 +746,10 @@ func (tx archiveReadTx) matches(r *archiveRow) bool {
 	return strings.Contains(strings.ToLower(r.payloadJSON), tx.contains)
 }
 
-func truncateRunes(s string, maxRunes int) (string, bool) {
-	if maxRunes <= 0 {
-		return s, false
-	}
-	prefix, clipped := clipRunes(s, maxRunes)
-	if clipped && !utf8.ValidString(prefix) {
-		prefix = string([]rune(prefix))
-	}
-	return prefix, clipped
-}
-
-func clipRunes(s string, limit int) (string, bool) {
-	for i := range s {
+func truncateRunes(s string, limit int) (string, bool) {
+	for index := range s {
 		if limit == 0 {
-			return s[:i], true
+			return s[:index], true
 		}
 		limit--
 	}

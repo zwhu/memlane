@@ -68,43 +68,42 @@ func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
 	explicitUnknown, _ := json.Marshal(map[string]any{"project_id": "missing-id", "workspace": root, "query": "x", "channel": "automatic"})
 	request(t, s, "POST", "/recall", string(explicitUnknown), headers, 403)
 
-	// 5. Management GET /api/discovered-workspaces and /v1/discovered-workspaces return alpha-service & beta-notes.
-	for _, route := range []string{"/api/discovered-workspaces", "/v1/discovered-workspaces"} {
-		rows := manageJSON[[]discoveredWorkspaceView](t, s, "GET", route, "", 200)
-		if len(rows) != 2 {
-			t.Fatalf("%s returned %d rows, want 2: %+v", route, len(rows), rows)
-		}
-		byPath := map[string]discoveredWorkspaceView{}
-		for _, row := range rows {
-			byPath[row.Path] = row
-		}
-		alpha, ok := byPath[filepath.Clean(gitRepo)]
-		if !ok {
-			t.Fatalf("%s missing git root %q in %+v", route, gitRepo, rows)
-		}
-		if alpha.Name != "alpha-service" || alpha.AgentKind != "codex" || alpha.AgentID != "e2e-codex-agent" || alpha.LastSource != "hook_recall" {
-			t.Fatalf("unexpected alpha row: %+v", alpha)
-		}
-		beta, ok := byPath[filepath.Clean(plainProj)]
-		if !ok || beta.Name != "beta-notes" || beta.AgentKind != "codex" || beta.LastSource != "hook_ingest" {
-			t.Fatalf("unexpected beta row: %+v", beta)
-		}
+	// 5. Management GET /api/discovered-workspaces returns alpha-service & beta-notes.
+	const route = "/api/discovered-workspaces"
+	rows := manageJSON[[]discoveredWorkspaceView](t, s, "GET", route, "", 200)
+	if len(rows) != 2 {
+		t.Fatalf("%s returned %d rows, want 2: %+v", route, len(rows), rows)
+	}
+	byPath := map[string]discoveredWorkspaceView{}
+	for _, row := range rows {
+		byPath[row.Path] = row
+	}
+	alpha, ok := byPath[filepath.Clean(gitRepo)]
+	if !ok {
+		t.Fatalf("%s missing git root %q in %+v", route, gitRepo, rows)
+	}
+	if alpha.Name != "alpha-service" || alpha.AgentKind != "codex" || alpha.AgentID != "e2e-codex-agent" || alpha.LastSource != "hook_recall" {
+		t.Fatalf("unexpected alpha row: %+v", alpha)
+	}
+	beta, ok := byPath[filepath.Clean(plainProj)]
+	if !ok || beta.Name != "beta-notes" || beta.AgentKind != "codex" || beta.LastSource != "hook_ingest" {
+		t.Fatalf("unexpected beta row: %+v", beta)
 	}
 
 	// 6. Creating a project with alpha-service workspace marks it linked and removes it from pending list.
 	createBody, _ := json.Marshal(map[string]any{"name": "Alpha", "workspace": gitRepo})
-	manage(t, s, "POST", "/v1/projects", string(createBody), 201)
+	manage(t, s, "POST", "/api/projects", string(createBody), 201)
 
-	afterCreate := manageJSON[[]discoveredWorkspaceView](t, s, "GET", "/v1/discovered-workspaces", "", 200)
+	afterCreate := manageJSON[[]discoveredWorkspaceView](t, s, "GET", "/api/discovered-workspaces", "", 200)
 	if len(afterCreate) != 1 || afterCreate[0].Path != filepath.Clean(plainProj) {
 		t.Fatalf("after create expected only beta-notes, got %+v", afterCreate)
 	}
 
 	// 7. Adding beta-notes as an alias to existing project "p" marks it linked too.
 	aliasBody, _ := json.Marshal(map[string]any{"workspace": plainProj})
-	manage(t, s, "POST", "/v1/projects/p/aliases", string(aliasBody), 200)
+	manage(t, s, "POST", "/api/projects/p/aliases", string(aliasBody), 200)
 
-	afterAlias := manageJSON[[]discoveredWorkspaceView](t, s, "GET", "/v1/discovered-workspaces", "", 200)
+	afterAlias := manageJSON[[]discoveredWorkspaceView](t, s, "GET", "/api/discovered-workspaces", "", 200)
 	if len(afterAlias) != 0 {
 		t.Fatalf("after alias expected empty discovered workspaces, got %+v", afterAlias)
 	}

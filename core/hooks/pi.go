@@ -69,14 +69,7 @@ func (asset piExtensionFile) official() bool {
 }
 
 func managedPiBinding(doc object) bool {
-	owner, hasOwner := doc["managed_by"]
-	if hasOwner {
-		return owner == "memlane"
-	}
-	// Compatibility with the pre-native binding. A binding marked as belonging
-	// to anyone else must never be taken over.
-	python, _ := doc["python"].(string)
-	return doc["host_kind"] == "pi" && filepath.IsAbs(python)
+	return doc["managed_by"] == "memlane"
 }
 
 // InspectPiExtension reports the current local integration and whether an
@@ -216,13 +209,6 @@ func applyPiPreview(result InstallResult, remove bool) error {
 		return nil
 	}
 	return ApplyHostInstallPreview(result.Previews)
-}
-
-func piBindingMatches(raw []byte, gatewayURL, keyFile string) bool {
-	binding, _ := agents.ParseJSONC(raw)
-	url, _ := binding["gateway_url"].(string)
-	key, _ := binding["token_file"].(string)
-	return managedPiBinding(binding) && agents.SameHookKeyFile(key, keyFile) && agents.SameLoopbackGatewayURL(url, gatewayURL)
 }
 
 func previewPiBinding(path string, opts InstallOptions, remove bool) (agents.EditPreview, bool, error) {

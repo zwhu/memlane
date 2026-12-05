@@ -177,7 +177,7 @@ func (s *Server) saveProfile(w http.ResponseWriter, r *http.Request) {
 	var key string
 	if in.APIKey != nil {
 		key = strings.TrimSpace(*in.APIKey)
-		if (p.Mode != "provider" && p.Mode != "in_session") || p.Provider == "ollama" || key == "" || len(key) > 65536 || strings.ContainsAny(key, "\r\n\x00") {
+		if p.Mode != "provider" || p.Provider == "ollama" || key == "" || len(key) > 65536 || strings.ContainsAny(key, "\r\n\x00") {
 			writeDomainError(w, domain.ErrInvalidArgument)
 			return
 		}

@@ -36,8 +36,7 @@ func TestConnectSwitchStoreBinding(t *testing.T) {
 		s := session{
 			Runner: Runner{
 				Executable: binary, HomeDir: home, Environ: env,
-				DetectAgentsFn:  func(agents.DiscoveryOptions) []agents.DetectedHost { return []agents.DetectedHost{host} },
-				ScanConflictsFn: agents.ScanHostConflicts,
+				DetectAgentsFn: func(agents.DiscoveryOptions) []agents.DetectedHost { return []agents.DetectedHost{host} },
 				InstallHostConfigFn: func(opts hooks.InstallOptions) (hooks.InstallResult, error) {
 					if port != 18791 && opts.Apply {
 						hostWrites++
@@ -99,8 +98,8 @@ func TestConnectFormalExecutableTakesPriorityOverStagedDev(t *testing.T) {
 			if got := s.hookBinaryPath(host); got != formal {
 				t.Fatalf("formal hook binary = %q, want %q", got, formal)
 			}
-			if got := s.hookConflictPolicyFor(host).HookBinaryPath; got != historical {
-				t.Fatalf("expected the historical binary for migration, got %q", got)
+			if got := s.syncedOrCurrentHookBinary(host); got != historical {
+				t.Fatalf("expected the historical binary for trust probing, got %q", got)
 			}
 		})
 	}

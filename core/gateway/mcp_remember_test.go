@@ -209,8 +209,10 @@ func TestMCPRememberQueuesOnceAndBecomesRecallable(t *testing.T) {
 			if message != "" || status["status"] != "saved" || status["saved"] != true || doc == "" {
 				t.Fatalf("saved status = %+v, %q", status, message)
 			}
-			if replay := remember(); replay["deduplicated"] != true || replay["task_id"] != task || countRows(t, store, "messages") != 1 {
-				t.Fatalf("replay after delivery changed the queue: %+v", replay)
+			replay, message := callMCPTool(t, handler, token, "remember", args)
+			if message != "" || replay["status"] != "saved" || replay["saved"] != true ||
+				replay["deduplicated"] != true || replay["task_id"] != task || countRows(t, store, "messages") != 1 {
+				t.Fatalf("replay after delivery changed the queue: %+v (%q)", replay, message)
 			}
 			eng.hits = []engine.SearchHit{{DatasetID: "ds", DocumentID: doc, Snippet: "remember this decision"}}
 			recall, message := callMCPTool(t, handler, token, "recall", map[string]any{"project_id": "p", "query": "decision"})
@@ -406,7 +408,7 @@ func TestRememberArchiveRejectsInvalidAndRepairsSummaryOnAbort(t *testing.T) {
 		}
 	}
 	var count int
-	must(t, store.DB().QueryRowContext(ctx, `SELECT count(*) FROM conversation WHERE record_kind IN ('message','archive_session')`).Scan(&count))
+	must(t, store.DB().QueryRowContext(ctx, `SELECT (SELECT count(*) FROM messages) + (SELECT count(*) FROM sessions)`).Scan(&count))
 	if count != 0 || calls != 1 {
 		t.Fatalf("abort left %d messages or summaries, ingest called %d times", count, calls)
 	}
@@ -456,4 +458,31 @@ func TestMCPRememberTerminalExtractionFailureReturnsSafeResultWithTaskID(t *test
 	requireSecretFree(t, reply.Message)
 	detail := waitMCPTask(t, store, reply.TaskID, "failed")
 	requireSecretFree(t, detail.Item.LastError)
+}
+
+func TestMCPRememberRejectsRetiredMemoryKind(t *testing.T) {
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	_, store, handler, token := setupMCPGateway(t, true, eng)
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember","arguments":{
+  "project_id":"p","kind":"memory","session_id":"session","title":"Retired push",
+  "statement":"A host-supplied lesson","why_learned":"Checking admission","source_message_ids":["source"]}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("X-Api-Key", token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := recordTestRequest(handler, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /mcp HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Error *struct{ Code int }
+	}
+	must(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	if response.Error == nil || response.Error.Code != -32602 {
+		t.Fatalf("unexpected remember response: %s", rec.Body.String())
+	}
+	var count int
+	must(t, store.Reader().QueryRowContext(t.Context(), `SELECT count(*) FROM messages`).Scan(&count))
+	if count != 0 || len(eng.ingest) != 0 {
+		t.Fatalf("retired push wrote %d messages and made %d ingest calls", count, len(eng.ingest))
+	}
 }

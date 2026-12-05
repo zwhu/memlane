@@ -127,7 +127,7 @@ func upsertUnifiedProject(ctx context.Context, tx *sql.Tx, p Project, revision .
 			tool_graph_json,config_json,created_at,updated_at)
 			VALUES(?,?,'project',?,?,?,?,?,?,?,?,?,?,?,json_object('code_enabled',?,'code_configured',?,'source',?,
 			'desired_revision',?,'operation_id',?,'import_acl',?,'applied',json(?),'extra',json(?)),?,?)
-			ON CONFLICT(dataset_id) DO UPDATE SET name=excluded.name,dataset_name=excluded.dataset_name,
+			ON CONFLICT(dataset_id) DO UPDATE SET id=excluded.id,name=excluded.name,dataset_name=excluded.dataset_name,
 			code_dataset_id=excluded.code_dataset_id,aliases_json=excluded.aliases_json,is_protected=excluded.is_protected,
 			auto_capture=excluded.auto_capture,auto_capture_version=max(projects.auto_capture_version,excluded.auto_capture_version)
 				+(projects.auto_capture<>excluded.auto_capture AND excluded.auto_capture_version<=projects.auto_capture_version),
@@ -135,7 +135,7 @@ func upsertUnifiedProject(ctx context.Context, tx *sql.Tx, p Project, revision .
 			auto_capture_actor=excluded.auto_capture_actor,tool_graph_json=excluded.tool_graph_json,
 			config_json=json_patch(projects.config_json,excluded.config_json),
 			status=CASE WHEN projects.status='unbound' THEN 'active' ELSE projects.status END,deleted_at='',updated_at=excluded.updated_at
-			WHERE projects.id=excluded.id AND projects.kind='project' AND projects.status IN ('active','unbound')`,
+			WHERE projects.kind='project' AND (projects.status='unbound' OR projects.id=excluded.id AND projects.status='active')`,
 		p.DatasetID, p.ID, p.Name, p.DatasetName, p.CodeDatasetID, stringListJSON(paths), isProtectedProject(p),
 		p.AutoCapture, p.AutoCaptureVersion, p.AutoCaptureUpdatedAt, p.AutoCaptureReason, p.AutoCaptureActor, defaultText(p.ToolGraphJSON, "{}"),
 		p.CodeEnabled, p.CodeConfigured, p.Source, p.DesiredRevision, p.OperationID, p.ImportACL,
@@ -161,13 +161,14 @@ func (s *UnifiedStore) SetACLOverride(ctx context.Context, o ACLOverride, revisi
 		return ErrInvalidArgument
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		ok, err := queryScalar[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM projects WHERE kind=? AND id=? AND status='active' AND is_protected=0)
+		protected, err := queryRequiredScalar[bool](ctx, tx, `SELECT is_protected FROM projects WHERE kind=? AND id=? AND status='active'
 			AND EXISTS(SELECT 1 FROM agents WHERE id=? AND archived=0 AND retired_at='')`, o.TargetKind, o.TargetID, o.AgentID)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return ErrNotFound
+		if protected && (o.Access != nil && *o.Access != AccessNone ||
+			o.Capture != nil && *o.Capture || o.AutoProcess != nil && *o.AutoProcess) {
+			return ErrProjectProtected
 		}
 		now := NowUTCMicro()
 		if err := advanceUnifiedRevision(ctx, tx, now, revision...); err != nil {
@@ -232,7 +233,7 @@ func unbindUnifiedProject(ctx context.Context, tx *sql.Tx, id, dataset, now stri
 	}
 	if err := execSQL(ctx, tx, `UPDATE messages SET capture_phase='cancelled_project_removed',
 			extract_phase='cancelled_project_removed',updated_at=? WHERE dataset_id=? AND project_id=?
-			AND capture_phase IN ('pending','failed') AND extract_result_unknown=0
+			AND capture_phase='pending' AND extract_result_unknown=0
 			AND extract_phase NOT IN ('claimed','dispatched','engine_waiting','engine_started')`, now, dataset, id); err != nil {
 		return err
 	}

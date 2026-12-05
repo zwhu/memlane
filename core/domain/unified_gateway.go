@@ -23,28 +23,29 @@ type UnifiedGatewayWork struct {
 	UnifiedMessageVersion
 	DocumentID, ContentHash, EngineUserID string
 	ExtractMode                           string
-	Automatic                             bool
+	Automatic, ExplicitRemember           bool
 }
 
-const unifiedGatewayFallback = `EXISTS(SELECT 1 FROM model_profiles WHERE is_active=1 AND removed=0 AND mode='in_session' AND provider<>'')`
-const unifiedGatewayHostOnly = `EXISTS(SELECT 1 FROM model_profiles WHERE is_active=1 AND removed=0 AND mode='in_session' AND provider='')`
-const unifiedGatewayExtractable = `((extract_phase IN ('queued','retry_backoff') AND NOT ` + unifiedGatewayHostOnly + `)
-	OR (extract_phase IN ('in_session_waiting','in_session_failed') AND extract_ready_at<>'' AND ` + unifiedGatewayFallback + `))`
+const unifiedGatewayExtractable = `extract_phase IN ('queued','retry_backoff')`
 
 // NextGatewayWork returns either one delivery or the queued entries of one session
 // owned by the same capture actor. The worker serializes this selection.
 func (s *UnifiedStore) NextGatewayWork(ctx context.Context) ([]UnifiedGatewayWork, error) {
-	return s.nextGatewayWork(ctx, 0)
+	return s.nextGatewayWork(ctx, 0, "")
 }
 
 func (s *UnifiedStore) GatewayExtractionForDelivery(ctx context.Context, rowID int64) ([]UnifiedGatewayWork, error) {
-	return s.nextGatewayWork(ctx, rowID)
+	return s.nextGatewayWork(ctx, rowID, "")
 }
 
-func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64) ([]UnifiedGatewayWork, error) {
+func (s *UnifiedStore) GatewayDeliveryForTask(ctx context.Context, task string) ([]UnifiedGatewayWork, error) {
+	return s.nextGatewayWork(ctx, 0, task)
+}
+
+func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64, task string) ([]UnifiedGatewayWork, error) {
 	return queryOptionalList(ctx, s.Reader(), `WITH eligible AS NOT MATERIALIZED (
 		SELECT m.*, (`+unifiedGatewayExtractable+`) AS ready_to_extract,
-			coalesce(json_extract(m.meta_json,'$.engine_user_id'),'') AS engine_user,
+			coalesce(json_extract(m.meta_json,'$.engine_user_id'),json_extract(m.payload_json,'$.engine_user_id'),'') AS engine_user,
 			coalesce(json_extract(m.meta_json,'$.extract_mode'),json_extract(m.payload_json,'$.extract_mode'),'') AS extract_mode,
 			coalesce(json_extract(m.meta_json,'$.automatic'),1) AS automatic,
 			coalesce(json_extract(m.meta_json,'$.explicit_remember'),0) AS explicit_remember
@@ -53,25 +54,32 @@ func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64) 
 		AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.dataset_id=m.dataset_id AND u.session_id=m.session_id AND u.agent_id=m.agent_id AND u.user_id=m.user_id AND u.archive_state<>'deleted'
 			AND (u.extract_result_unknown=1 OR coalesce(json_extract(u.meta_json,'$.session_end_result_unknown'),0)=1))
 	), first AS (
-		SELECT * FROM eligible WHERE archive_state='available' AND task_id IS NOT NULL
-		AND ((?2=0 AND capture_phase='pending' AND entry_id='') OR (capture_phase='saved' AND ready_to_extract AND (?2=0 OR row_id=?2)))
+		SELECT * FROM eligible WHERE archive_state<>'deleted' AND task_id IS NOT NULL
+		AND (?3='' OR (task_id=?3 AND capture_phase='pending'))
+		AND ((?2=0 AND capture_phase='pending' AND entry_id='') OR (capture_phase='saved' AND ready_to_extract AND (?2=0 OR row_id=?2)
+			AND (kind<>'capture_trace' OR extract_mode='tool_graph')))
 		ORDER BY (capture_phase='pending') DESC,row_id LIMIT 1)
 		SELECT m.row_id,m.updated_at,m.task_id,m.dataset_id,m.project_id,m.session_id,m.agent_id,m.user_id,
 		m.kind,m.native_idem_key,m.capture_phase,m.delivery_purpose,m.payload_json,m.entry_id,
 		coalesce(json_extract(m.meta_json,'$.document_id'),''),coalesce(json_extract(m.meta_json,'$.content_hash'),''),
-		m.automatic,m.engine_user,m.extract_mode
+		m.automatic,m.explicit_remember,m.engine_user,m.extract_mode
 		FROM eligible m JOIN first f ON m.row_id=f.row_id OR
 		(f.capture_phase='saved' AND f.kind IN ('capture_qa','capture_trace') AND m.dataset_id=f.dataset_id
 				AND m.session_id=f.session_id AND m.agent_id=f.agent_id AND m.user_id=f.user_id
 		AND (m.engine_user,m.explicit_remember,m.extract_mode,m.automatic)=(f.engine_user,f.explicit_remember,f.extract_mode,f.automatic)
-		AND (m.delivery_purpose='in_session_pending')=(f.delivery_purpose='in_session_pending')
-		AND m.kind IN ('capture_qa','capture_trace') AND m.archive_state='available' AND m.task_id IS NOT NULL
-		AND m.capture_phase='saved' AND m.ready_to_extract)
+		AND m.archive_state='available' AND m.task_id IS NOT NULL AND m.capture_phase='saved'
+		AND ((m.kind='capture_qa' OR m.kind='capture_trace' AND m.extract_mode='tool_graph') AND m.ready_to_extract OR
+			f.kind='capture_qa' AND m.kind='capture_trace' AND m.delivery_purpose='tool_evidence'
+			AND (m.ready_to_extract OR (m.extract_phase IN ('not_required','reviewed_empty') AND m.extract_attempt_id=''))
+			AND m.event_at<=(SELECT max(q.event_at) FROM eligible q
+				WHERE q.dataset_id=f.dataset_id AND q.session_id=f.session_id AND q.agent_id=f.agent_id AND q.user_id=f.user_id
+				AND q.kind='capture_qa' AND q.capture_phase='saved' AND q.ready_to_extract AND q.archive_state='available'
+				AND (q.engine_user,q.explicit_remember,q.extract_mode,q.automatic)=(f.engine_user,f.explicit_remember,f.extract_mode,f.automatic))))
 		ORDER BY m.event_at,m.row_id`, func(row scanner) (w UnifiedGatewayWork, err error) {
 		err = row.Scan(&w.RowID, &w.UpdatedAt, &w.TaskID, &w.DatasetID, &w.ProjectID, &w.SessionID, &w.AgentID, &w.UserID,
-			&w.Kind, &w.NativeIdempotencyKey, &w.CapturePhase, &w.DeliveryPurpose, &w.PayloadJSON, &w.EntryID, &w.DocumentID, &w.ContentHash, &w.Automatic, &w.EngineUserID, &w.ExtractMode)
+			&w.Kind, &w.NativeIdempotencyKey, &w.CapturePhase, &w.DeliveryPurpose, &w.PayloadJSON, &w.EntryID, &w.DocumentID, &w.ContentHash, &w.Automatic, &w.ExplicitRemember, &w.EngineUserID, &w.ExtractMode)
 		return
-	}, NowUTCMicro(), deliveredRow)
+	}, NowUTCMicro(), deliveredRow, task)
 }
 
 func (s *UnifiedStore) FinishGatewayDelivery(ctx context.Context, w UnifiedGatewayWork, entry, doc, hash string) error {
@@ -89,10 +97,12 @@ func (s *UnifiedStore) FinishGatewayDelivery(ctx context.Context, w UnifiedGatew
 		}
 		stamp := NowUTCMicro()
 		return execOne(ctx, tx, `UPDATE messages SET capture_phase='saved',entry_id=?,
-      extract_phase=CASE WHEN delivery_purpose='in_session_pending' THEN 'in_session_waiting'
- WHEN kind='capture_trace' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')<>'tool_graph' THEN 'reviewed_empty' ELSE 'queued' END,
+      extract_phase=CASE WHEN kind='capture_trace' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')<>'tool_graph'
+        THEN 'reviewed_empty'
+        WHEN kind='document' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')='tool_graph'
+        THEN 'not_required' ELSE 'queued' END,
       meta_json=json_patch(meta_json,json_object('document_id',?,'content_hash',?,'capture_phase_at',?)),updated_at=?
-      WHERE row_id=? AND capture_phase='pending' AND extract_phase='awaiting_capture' AND archive_state='available'
+      WHERE row_id=? AND capture_phase='pending' AND extract_phase='awaiting_capture' AND archive_state<>'deleted'
       AND `+unifiedInboxActiveProject, entry, doc, hash, stamp, stamp, w.RowID)
 	})
 }
@@ -111,10 +121,10 @@ func (s *UnifiedStore) ClaimGatewayExtraction(ctx context.Context, work []Unifie
 		lease.RegistryRevision, lease.AutoCaptureVersion = revision, acl.AutoCaptureVersion
 		stamp := NowUTCMicro()
 		for i := range work {
-			if err := execOne(ctx, tx, `UPDATE messages SET extract_phase='claimed',extract_attempt_id=?,extract_batch_id=?,updated_at=?,
-				meta_json=CASE WHEN delivery_purpose='in_session_pending' THEN json_set(meta_json,'$.in_session_fallback_attempt_id',?) ELSE meta_json END
-				WHERE row_id=? AND updated_at=? AND archive_state='available' AND `+unifiedGatewayExtractable+` AND `+unifiedWorkKnown,
-				attempt, attempt, stamp, attempt, work[i].RowID, work[i].UpdatedAt); err != nil {
+			if err := execOne(ctx, tx, `UPDATE messages SET extract_phase='claimed',extract_attempt_id=?,extract_batch_id=?,updated_at=?
+				WHERE row_id=? AND updated_at=? AND archive_state<>'deleted' AND (`+unifiedGatewayExtractable+`
+					OR kind='capture_trace' AND delivery_purpose='tool_evidence' AND extract_phase IN ('not_required','reviewed_empty') AND extract_attempt_id='') AND `+unifiedWorkKnown,
+				attempt, attempt, stamp, work[i].RowID, work[i].UpdatedAt); err != nil {
 				return err
 			}
 			work[i].UpdatedAt = stamp
@@ -148,6 +158,26 @@ func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []Unifi
 		now := time.Now().UTC()
 		stamp := FormatUTCMicro(now)
 		for _, w := range work {
+			// A rejected QA attempt must not strand its supporting traces in
+			// the failed queue. Preserve unknown leases for reconciliation.
+			if w.Kind == "capture_trace" && w.ExtractMode != "tool_graph" && attempt != "" &&
+				phase != "unknown" && phase != "succeeded" && phase != "reviewed_empty" {
+				enabled, err := unifiedProjectToolGraphEnabled(ctx, tx, w.ProjectID)
+				if err != nil {
+					return err
+				}
+				purpose, tracePhase := "tool_evidence", "reviewed_empty"
+				if !enabled {
+					purpose, tracePhase = "archive_only", "not_required"
+				}
+				if err := execSQL(ctx, tx, `UPDATE messages SET delivery_purpose=?,extract_phase=?,
+					extract_attempt_id='',extract_batch_id='',updated_at=? WHERE row_id=? AND extract_attempt_id=?
+					AND extract_phase IN ('claimed','dispatched','engine_waiting','engine_started')`,
+					purpose, tracePhase, stamp, w.RowID, attempt); err != nil {
+					return err
+				}
+				continue
+			}
 			tries := 0
 			next, ready := phase, ""
 			if phase == "retry_backoff" {
@@ -165,21 +195,12 @@ func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []Unifi
 					tries++
 				}
 			}
-			if w.DeliveryPurpose == "in_session_pending" {
-				switch next {
-				case "queued":
-					ready = stamp
-					next = "in_session_failed"
-				case "failed_permanent", "retry_backoff":
-					next = "in_session_failed"
-				}
-			}
 			if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase=CASE WHEN ?='unknown' THEN extract_phase ELSE ? END,
 				extract_result_unknown=(?='unknown'), extract_ready_at=?, updated_at=?,
 				meta_json=json_patch(meta_json,json_object('extract_error_code',?,'extract_error',nullif(?,''),'extract_error_at',CASE WHEN ?<>'' THEN ? ELSE NULL END,
 					'extract_attempts', CASE WHEN ? THEN ? ELSE json_extract(meta_json,'$.extract_attempts') END))
 				WHERE row_id=? AND ((extract_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND extract_attempt_id=?)
-					OR (?='' AND extract_phase IN ('queued','retry_backoff','in_session_waiting','in_session_failed') AND updated_at=?))`,
+					OR (?='' AND extract_phase IN ('queued','retry_backoff') AND updated_at=?))`,
 				next, next, next, ready, stamp, code, detail, code, stamp, phase == "retry_backoff", tries, w.RowID, attempt, attempt, w.UpdatedAt); err != nil {
 				return err
 			}
@@ -188,7 +209,7 @@ func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []Unifi
 	})
 }
 
-func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m UnifiedMessage, automatic bool) (string, string, error) {
+func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m UnifiedMessage, automatic bool, binding ...string) (string, string, error) {
 	task := m.TaskID
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		acl, _, err := unifiedGatewayAccess(ctx, tx, m.ProjectID, m.DatasetID, m.AgentID)
@@ -211,25 +232,20 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m U
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		switch {
-		case m.AuxiliaryKind != "", automatic && !acl.CanAutoProcess && (m.DeliveryPurpose == "qa" || m.DeliveryPurpose == "tool_evidence"):
+		if m.AuxiliaryKind != "" || automatic && !acl.CanAutoProcess && (m.DeliveryPurpose == "qa" || m.DeliveryPurpose == "tool_evidence") {
 			m.DeliveryPurpose, m.ExtractPhase = "archive_only", "not_required"
-		case m.DeliveryPurpose == "qa" && acl.CanAutoProcess:
-			inSession, err := queryScalar[bool](ctx, tx, "SELECT EXISTS(SELECT 1 FROM model_profiles WHERE is_active=1 AND removed=0 AND mode='in_session')")
-			if err != nil {
-				return err
-			}
-			if inSession {
-				m.DeliveryPurpose = "in_session_pending"
-				m.ReadyAt = FormatUTCMicro(time.Now().Add(time.Hour))
-			}
 		}
 		m.CapturePhase = "pending"
 		if m.DeliveryPurpose == "archive_only" {
 			m.CapturePhase = "saved"
 		}
-		_, err = insertUnifiedMessage(ctx, tx, m)
-		return err
+		if _, err := insertUnifiedMessage(ctx, tx, m); err != nil {
+			return err
+		}
+		if len(binding) > 0 && binding[0] != "" {
+			return upsertUnifiedBinding(ctx, tx, binding[0], m.ProjectID, float64(time.Now().Unix()))
+		}
+		return nil
 	})
 	return task, m.DeliveryPurpose, err
 }
@@ -237,6 +253,69 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m U
 func (s *Store) CaptureArchiveID(ctx context.Context, task, agent string) (string, error) {
 	return queryRequiredScalar[string](ctx, s.Reader(), `SELECT cast(row_id AS TEXT) FROM messages
 		WHERE task_id=? AND agent_id=? AND archive_state='available'`, task, agent)
+}
+
+// RetryGatewayExtractionBatch requeues the latest known failed attempt in a batch.
+func (s *UnifiedStore) RetryGatewayExtractionBatch(ctx context.Context, batch string) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		attempt, err := queryRequiredScalar[string](ctx, tx, `SELECT extract_attempt_id FROM messages
+      WHERE extract_batch_id=? AND extract_phase='failed_permanent' AND archive_state<>'deleted'
+      AND `+unifiedWorkKnown+` AND `+unifiedInboxActiveProject+` ORDER BY updated_at DESC,row_id DESC LIMIT 1`, batch)
+		if err != nil {
+			return err
+		}
+		now := NowUTCMicro()
+		return execRequired(ctx, tx, `UPDATE messages SET extract_phase='queued',extract_ready_at='',updated_at=?,
+      meta_json=json_set(json_remove(meta_json,'$.extract_error_code','$.extract_error','$.extract_error_at'),
+        '$.queued_at',?,'$.trigger_reason','retry')
+      WHERE extract_batch_id=? AND extract_attempt_id=? AND archive_state<>'deleted'
+      AND extract_phase='failed_permanent' AND `+unifiedWorkKnown+` AND `+unifiedInboxActiveProject, now, now, batch, attempt)
+	})
+}
+
+const keepGatewayDeliveryLocalSQL = `UPDATE messages SET delivery_purpose='archive_only',capture_phase='saved',
+	extract_phase='not_required',updated_at=? WHERE row_id=? AND capture_phase='pending' AND archive_state='available'`
+
+// KeepGatewayDeliveryLocal applies the current delivery policy and preserves the archive.
+func (s *UnifiedStore) KeepGatewayDeliveryLocal(ctx context.Context, w UnifiedGatewayWork, revoked bool) (bool, error) {
+	if w.DeliveryPurpose != "qa" && w.DeliveryPurpose != "tool_evidence" {
+		return false, nil
+	}
+	return writeValue(ctx, s, func(tx *sql.Tx) (bool, error) {
+		if revoked {
+			err := execOne(ctx, tx, keepGatewayDeliveryLocalSQL, NowUTCMicro(), w.RowID)
+			return err == nil, err
+		}
+		if w.ExplicitRemember || w.EngineUserID != "" {
+			return false, nil
+		}
+		collision, err := queryScalar[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM messages
+			WHERE dataset_id=? AND session_id=? AND capture_phase='saved' AND entry_id<>''
+			AND kind IN ('capture_qa','capture_trace') AND archive_state<>'deleted'
+			AND (agent_id<>? OR user_id<>?)
+			AND coalesce(json_extract(meta_json,'$.engine_user_id'),json_extract(payload_json,'$.engine_user_id'),'')=?)`,
+			w.DatasetID, w.SessionID, w.AgentID, w.UserID, w.EngineUserID)
+		if err != nil || !collision {
+			return false, err
+		}
+		err = execOne(ctx, tx, keepGatewayDeliveryLocalSQL, NowUTCMicro(), w.RowID)
+		return err == nil, err
+	})
+}
+
+// AbortGatewayDelivery removes a newly admitted archive after a definitive client rejection.
+func (s *UnifiedStore) AbortGatewayDelivery(ctx context.Context, w UnifiedGatewayWork) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		if err := execOne(ctx, tx, `DELETE FROM messages WHERE row_id=? AND capture_phase='pending' AND entry_id=''`, w.RowID); err != nil {
+			return err
+		}
+		if err := RecomputeSessionSummaryTx(ctx, tx, w.DatasetID, w.SessionID); err != nil {
+			return err
+		}
+		return execSQL(ctx, tx, `DELETE FROM sessions WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+			AND status='deleted' AND NOT EXISTS (SELECT 1 FROM messages WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?)`,
+			w.DatasetID, w.SessionID, w.AgentID, w.UserID, w.DatasetID, w.SessionID, w.AgentID, w.UserID)
+	})
 }
 
 func (s *UnifiedStore) FailGatewayDelivery(ctx context.Context, w UnifiedGatewayWork, code string) error {
@@ -279,7 +358,10 @@ func (s *UnifiedStore) ResolveGatewayProject(ctx context.Context, id, workspace,
 
 func (s *UnifiedStore) RecoverGatewayWork(ctx context.Context) error {
 	if err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase=CASE WHEN delivery_purpose='in_session_pending' THEN 'in_session_failed' ELSE 'queued' END,updated_at=?
+		if err := normalizeRetiredPushMessages(ctx, tx); err != nil {
+			return err
+		}
+		if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase='queued',updated_at=?
 			WHERE extract_phase='claimed' AND `+unifiedWorkKnown, NowUTCMicro()); err != nil {
 			return err
 		}
@@ -451,17 +533,10 @@ func (s *UnifiedStore) EndGatewaySession(ctx context.Context, p Project, agent, 
 			stamp, p.DatasetID, session, agent, principal); err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `UPDATE messages SET extract_ready_at=?,updated_at=?,
-	extract_phase=CASE WHEN extract_phase='in_session_waiting' THEN 'in_session_failed' ELSE extract_phase END
-	WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='available'
-	AND delivery_purpose='in_session_pending' AND extract_phase IN ('awaiting_capture','in_session_waiting','in_session_failed')
-	AND extract_result_unknown=0`, stamp, stamp, p.DatasetID, session, agent, principal); err != nil {
-			return err
-		}
 		if err := execSQL(ctx, tx, `UPDATE messages SET extract_ready_at='',updated_at=?
-   WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='available'
+   WHERE dataset_id=? AND session_id=? AND agent_id=? AND archive_state='available'
    AND kind='capture_qa' AND delivery_purpose='qa' AND extract_phase IN ('awaiting_capture','queued')
-   AND extract_ready_at<>'' AND `+unifiedWorkKnown, stamp, p.DatasetID, session, agent, principal); err != nil {
+   AND extract_ready_at<>'' AND `+unifiedWorkKnown, stamp, p.DatasetID, session, agent); err != nil {
 			return err
 		}
 		// Record session end once without scheduling a second extraction.
@@ -502,13 +577,15 @@ func ReadCaptureFilterCount(ctx context.Context, db sqlReader, project string) (
 
 type UnifiedGatewayTask struct {
 	TaskID, ProjectID, DatasetID, CapturePhase, ExtractPhase, EntryID, DocumentID, Key, UpdatedAt, ErrorCode string
+	Unknown                                                                                                  bool
 }
 
 func (s *UnifiedStore) GatewayTask(ctx context.Context, agent, task string) (out UnifiedGatewayTask, err error) {
 	err = s.Reader().QueryRowContext(ctx, `SELECT task_id,project_id,dataset_id,capture_phase,extract_phase,entry_id,
 		coalesce(json_extract(meta_json,'$.document_id'),''),native_idem_key,updated_at,
-		coalesce(json_extract(meta_json,'$.extract_error_code'),'') FROM messages WHERE task_id=? AND agent_id=?`, task, agent).
-		Scan(&out.TaskID, &out.ProjectID, &out.DatasetID, &out.CapturePhase, &out.ExtractPhase, &out.EntryID, &out.DocumentID, &out.Key, &out.UpdatedAt, &out.ErrorCode)
+		coalesce(json_extract(meta_json,'$.extract_error_code'),''),extract_result_unknown
+		FROM messages WHERE task_id=? AND agent_id=? AND archive_state<>'deleted'`, task, agent).
+		Scan(&out.TaskID, &out.ProjectID, &out.DatasetID, &out.CapturePhase, &out.ExtractPhase, &out.EntryID, &out.DocumentID, &out.Key, &out.UpdatedAt, &out.ErrorCode, &out.Unknown)
 	if err != nil {
 		return out, rowError(err)
 	}

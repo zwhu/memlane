@@ -6,15 +6,9 @@ import (
 	"time"
 )
 
-type SessionOwner struct {
-	DatasetID string
-	UserID    string
-	AgentID   string
-}
-
-type SessionBindingReference struct {
-	SessionKey string
-	ProjectID  string
+type SessionScopeEvidence struct {
+	Kind, DatasetID, AgentID, UserID, BindingKey string
+	ActiveDataset                                bool
 }
 
 func (s *UnifiedStore) KnownCaptureSource(ctx context.Context, dataset, session string) (bool, error) {
@@ -23,27 +17,25 @@ func (s *UnifiedStore) KnownCaptureSource(ctx context.Context, dataset, session 
 	return queryScalar[bool](ctx, s.Reader(), query, dataset, session)
 }
 
-func (s *UnifiedStore) SessionOwners(ctx context.Context, session string) ([]SessionOwner, error) {
-	return queryOptionalList(ctx, s.Reader(), `SELECT dataset_id,user_id,agent_id FROM sessions
-		WHERE session_id=? ORDER BY sort_ts_desc_key,dataset_id,user_id,agent_id`, func(row scanner) (SessionOwner, error) {
-		var owner SessionOwner
-		err := row.Scan(&owner.DatasetID, &owner.UserID, &owner.AgentID)
-		return owner, err
-	}, session)
-}
-
-func (s *UnifiedStore) RemovedSessionOwnerDatasets(ctx context.Context, session string) ([]string, error) {
-	return queryStrings(ctx, s.Reader(), `SELECT DISTINCT scope_id FROM ops_records
-		WHERE kind IN ('removed_owner','removed_binding') AND subject_id=?`, session)
-}
-
-func (s *UnifiedStore) SessionBindingReferences(ctx context.Context, session, suffix string) ([]SessionBindingReference, error) {
-	return queryOptionalList(ctx, s.Reader(), `SELECT ref_id,coalesce(json_extract(payload_json,'$.project_id'),'')
-		FROM ops_records WHERE kind='session_binding' AND (ref_id=?1 OR substr(ref_id,-length(?2))=?2)`, func(row scanner) (SessionBindingReference, error) {
-		var binding SessionBindingReference
-		err := row.Scan(&binding.SessionKey, &binding.ProjectID)
-		return binding, err
-	}, session, suffix)
+// ReadSessionScopeEvidence uses one database snapshot for live and historical
+// ownership, including bindings that still point at a removed project.
+func (s *UnifiedStore) ReadSessionScopeEvidence(ctx context.Context, session, bindingSuffix string) ([]SessionScopeEvidence, error) {
+	return queryOptionalList(ctx, s.Reader(), `WITH active_datasets(ds) AS (
+		SELECT memlane_catalog_identity(dataset_id) FROM projects WHERE status='active' AND kind IN ('project','code')
+		UNION SELECT memlane_catalog_identity(code_dataset_id) FROM projects WHERE status='active' AND kind='project' AND code_dataset_id<>''
+	), evidence(kind,ds,agent,user,binding,sort_key) AS (
+		SELECT 'catalog',dataset_id,agent_id,user_id,'',sort_ts_desc_key FROM sessions WHERE session_id=?1 AND status<>'deleted'
+		UNION ALL SELECT DISTINCT 'capture',dataset_id,'','','',0 FROM messages WHERE session_id=?1
+		UNION ALL SELECT DISTINCT 'removed',scope_id,'','','',0 FROM ops_records WHERE subject_id=?1 AND kind IN ('removed_owner','removed_binding')
+		UNION ALL SELECT 'binding',coalesce(p.dataset_id,''),'','',b.ref_id,0 FROM ops_records b LEFT JOIN projects p
+			ON p.id=json_extract(b.payload_json,'$.project_id') AND p.kind='project' AND p.status<>'unbound'
+			WHERE b.kind='session_binding' AND (b.ref_id=?1 OR substr(b.ref_id,-length(?2))=?2)
+	)
+	SELECT kind,memlane_catalog_identity(ds),agent,user,binding,EXISTS(SELECT 1 FROM active_datasets a WHERE a.ds=memlane_catalog_identity(e.ds))
+	FROM evidence e ORDER BY kind,sort_key,ds,user,agent`, func(row scanner) (out SessionScopeEvidence, err error) {
+		err = row.Scan(&out.Kind, &out.DatasetID, &out.AgentID, &out.UserID, &out.BindingKey, &out.ActiveDataset)
+		return
+	}, session, bindingSuffix)
 }
 
 type UntaggedSession struct {
@@ -110,15 +102,6 @@ func (s *UnifiedStore) IsManagedProjectDataset(ctx context.Context, dataset stri
 			OR (kind='code' AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))))`, dataset, dataset, dataset)
 }
 
-func (s *UnifiedStore) RegisteredProjectDatasets(ctx context.Context) ([]string, error) {
-	return queryStrings(ctx, s.Reader(), `SELECT dataset_id FROM projects WHERE status='active' AND kind IN ('project','code')
-		UNION SELECT code_dataset_id FROM projects WHERE status='active' AND kind='project' AND code_dataset_id<>''`)
-}
-
-func (s *UnifiedStore) CaptureSessionDatasets(ctx context.Context, session string) ([]string, error) {
-	return queryStrings(ctx, s.Reader(), `SELECT DISTINCT dataset_id FROM messages WHERE session_id=?`, session)
-}
-
 func (s *UnifiedStore) HasManagedArchivedSession(ctx context.Context, dataset, session string) (bool, error) {
 	return queryScalar[bool](ctx, s.Reader(), `SELECT EXISTS(SELECT 1 FROM messages m JOIN projects p ON p.dataset_id=m.dataset_id
 		WHERE m.session_id=?2 AND m.archive_state<>'' AND m.dataset_id=?1 AND p.status='active' AND p.kind='project')`, dataset, session)
@@ -150,7 +133,7 @@ const unifiedWorkRunning = `('claimed','dispatched','engine_waiting','engine_sta
 
 const unifiedWorkQueued = `('queued','debouncing','retry_backoff')`
 
-const unifiedWorkFailed = `('failed_permanent','paused_config_error','evidence_rejected','in_session_failed')`
+const unifiedWorkFailed = `('failed_permanent','paused_config_error','evidence_rejected')`
 
 func (s *UnifiedStore) SessionHasInFlightInbox(ctx context.Context, dataset, session string) (bool, error) {
 	return queryScalar[bool](ctx, s.Reader(), `SELECT EXISTS(SELECT 1 FROM messages WHERE dataset_id=? AND session_id=?
