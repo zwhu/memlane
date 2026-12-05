@@ -67,14 +67,10 @@ func isLoginLaunchAppleEventDescriptor(ev objc.ID) bool {
 		return false
 	}
 	descType := objc.Send[uint32](prop, objc.RegisterName("descriptorType"))
-	var enumCode, typeCode uint32
-	switch descType {
-	case enumeratedDescriptor, keywordDescriptor:
-		enumCode = objc.Send[uint32](prop, objc.RegisterName("enumCodeValue"))
-		typeCode = objc.Send[uint32](prop, objc.RegisterName("typeCodeValue"))
-	case typeDescriptor:
-		typeCode = objc.Send[uint32](prop, objc.RegisterName("typeCodeValue"))
-		enumCode = objc.Send[uint32](prop, objc.RegisterName("enumCodeValue"))
+	if descType != enumeratedDescriptor && descType != keywordDescriptor && descType != typeDescriptor {
+		return false
 	}
-	return isLoginLaunchPropDescriptor(descType, enumCode, typeCode)
+	return isLoginLaunchPropDescriptor(descType,
+		objc.Send[uint32](prop, objc.RegisterName("enumCodeValue")),
+		objc.Send[uint32](prop, objc.RegisterName("typeCodeValue")))
 }

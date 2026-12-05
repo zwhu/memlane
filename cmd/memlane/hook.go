@@ -63,8 +63,7 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		if err != nil {
 			return reportError(stderr, err)
 		}
-		resolvedProfile := resolveHostProfileDir(host, profileDir)
-		file, entry, token, found, err := hooks.ResolveHookBinding(bindingPath, host, resolvedProfile)
+		file, entry, token, found, err := hooks.ResolveHookBinding(bindingPath, host, resolveHostProfileDir(host, profileDir))
 		if err != nil && !errors.Is(err, hooks.ErrHookBindingMissing) {
 			return reportError(stderr, err)
 		}
@@ -100,8 +99,7 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 					return reportError(stderr, err)
 				}
 			}
-			cfg.GatewayURL = runtime.GatewayURL
-			cfg.KeyFile = keyFile
+			cfg.GatewayURL, cfg.KeyFile = runtime.GatewayURL, keyFile
 		}
 	}
 	return reportError(stderr, hooks.Run(ctx, host, event, stdin, stdout, cfg))

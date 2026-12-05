@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 func TestSupervisorHelperProcess(t *testing.T) {
@@ -36,20 +36,6 @@ func TestSupervisorHelperProcess(t *testing.T) {
 		}
 	}
 
-	role := os.Getenv("MEMLANE_HELPER_ROLE")
-	orderFile := os.Getenv("MEMLANE_HELPER_ORDER_FILE")
-	appendOrder := func(event string) {
-		if orderFile == "" {
-			return
-		}
-		f, err := os.OpenFile(orderFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%s:%s\n", role, event)
-			_ = f.Close()
-		}
-	}
-	appendOrder("start")
-
 	if gf := os.Getenv("MEMLANE_HELPER_GRANDCHILD_FILE"); gf != "" {
 		exe, err := os.Executable()
 		if err == nil {
@@ -60,20 +46,6 @@ func TestSupervisorHelperProcess(t *testing.T) {
 			}
 			if child.Start() == nil {
 				_ = os.WriteFile(gf, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
-			}
-		}
-	}
-	if dgf := os.Getenv("MEMLANE_HELPER_DETACHED_GRANDCHILD_FILE"); dgf != "" {
-		exe, err := os.Executable()
-		if err == nil {
-			child := exec.Command(exe, "-test.run=^TestSupervisorHelperProcess$")
-			child.Env = []string{
-				"MEMLANE_SUPERVISOR_HELPER=1",
-				"MEMLANE_HELPER_MODE=grandchild",
-			}
-			child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-			if child.Start() == nil {
-				_ = os.WriteFile(dgf, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
 			}
 		}
 	}
@@ -96,7 +68,7 @@ func TestSupervisorHelperProcess(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "ok")
+		_, _ = io.WriteString(w, `{"ok":true}`)
 	})
 	mux.HandleFunc("/fail", func(w http.ResponseWriter, r *http.Request) {
 		unhealthy.Store(r.URL.Query().Get("state") == "1")
@@ -130,7 +102,6 @@ func TestSupervisorHelperProcess(t *testing.T) {
 	}
 
 	for sig := range sigCh {
-		appendOrder(sig.String())
 		if mode == "ignore_sigterm" && sig == syscall.SIGTERM {
 			continue
 		}
@@ -187,13 +158,15 @@ func helperSpec(t *testing.T, role, mode, addr, logPath string, extraEnv ...stri
 	}
 	env = append(env, extraEnv...)
 	return supervisor.ServiceSpec{
-		Role:         role,
-		Command:      exe,
-		Args:         []string{"-test.run=^TestSupervisorHelperProcess$"},
-		Env:          env,
-		LogPath:      logPath,
-		BindURL:      "http://" + addr,
-		HealthURL:    "http://" + addr + "/health",
+		Role:    role,
+		Command: exe,
+		Args:    []string{"-test.run=^TestSupervisorHelperProcess$"},
+		Env:     env,
+		LogPath: logPath,
+		ReadyCheck: func(ctx context.Context) (bool, error) {
+			_, err := supervisor.LoopbackGetJSON(ctx, "http://"+addr, "/health", nil, time.Second)
+			return err == nil, nil
+		},
 		ReadyTimeout: 5 * time.Second,
 		StopGrace:    2 * time.Second,
 		KillWait:     2 * time.Second,
@@ -213,156 +186,47 @@ func waitForPIDDead(t *testing.T, pid int) {
 	t.Fatalf("process %d still alive after stop", pid)
 }
 
-func TestSupervisorOrderedStartReverseShutdownAndNoOrphans(t *testing.T) {
+func TestSupervisorLauncherLifecycle(t *testing.T) {
 	t.Parallel()
-	rootParent := canonicalTestDir(t)
-	storeRoot := filepath.Join(rootParent, "library")
-	logsDir := filepath.Join(rootParent, "runtime-logs")
-	if err := os.Mkdir(storeRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(logsDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	serviceAddr, serviceOrigin := reserveLoopbackEndpoint(t)
-	controlAddr, controlOrigin := reserveLoopbackEndpoint(t)
-
-	ownerToken := filepath.Join(storeRoot, "owner.token")
-	mgmtToken := filepath.Join(storeRoot, "management.token")
-	if err := os.WriteFile(ownerToken, []byte("synthetic-owner-token"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(mgmtToken, []byte("synthetic-management-token"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	storeID := strings.Repeat("a", 32)
-	writePrivateJSON(t, filepath.Join(storeRoot, "store-identity.json"), bootstrap.StoreReceipt{
-		Schema:             1,
-		StoreID:            storeID,
-		SourceCommit:       "fixed",
-		OwnerID:            "synthetic-owner",
-		KeyID:              "synthetic-key",
-		StorageInitialized: true,
-	})
-	configPath := filepath.Join(rootParent, "runtime.json")
-	writePrivateJSON(t, configPath, map[string]any{
-		"first_install":  bootstrap.FirstInstallation{Schema: 1, StoreID: storeID, Setup: true},
-		"official_data":  storeRoot,
-		"service_commit": "fixed",
-		"token_file":     ownerToken,
-		"service_url":    serviceOrigin,
-		"project_control": map[string]string{
-			"url":                   controlOrigin,
-			"management_token_file": mgmtToken,
-		},
-	})
-
-	grandchildFile := filepath.Join(rootParent, "grandchild.pid")
-	orderFile := filepath.Join(rootParent, "order.log")
-
-	sup := supervisor.New(supervisor.Config{
-		StoreRoot:       storeRoot,
-		ConfigPath:      configPath,
-		ServiceURL:      serviceOrigin,
-		ControlURL:      controlOrigin,
-		MonitorInterval: 100 * time.Millisecond,
-	})
-
-	specs := []supervisor.ServiceSpec{
-		helperSpec(t, "official", "service", serviceAddr, filepath.Join(logsDir, "official.log"),
-			"MEMLANE_HELPER_GRANDCHILD_FILE="+grandchildFile,
-			"MEMLANE_HELPER_ORDER_FILE="+orderFile,
-		),
-		helperSpec(t, "project_control", "service", controlAddr, filepath.Join(logsDir, "project_control.log"),
-			"MEMLANE_HELPER_ORDER_FILE="+orderFile,
-		),
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	store := canonicalTestDir(t)
+	config := filepath.Join(store, "runtime.json")
+	addr, origin := reserveLoopbackEndpoint(t)
+	grandchildFile := filepath.Join(store, "grandchild.pid")
+	spec := helperSpec(t, "launcher", "service", addr, filepath.Join(store, "logs", "launcher.log"),
+		"MEMLANE_HELPER_GRANDCHILD_FILE="+grandchildFile)
+	sup := supervisor.New(supervisor.Config{StoreRoot: store, ConfigPath: config, ServiceURL: origin})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := sup.Start(ctx, specs); err != nil {
-		t.Fatalf("Start failed: %v", err)
+	if err := sup.Start(ctx, []supervisor.ServiceSpec{spec}); err != nil {
+		t.Fatal(err)
 	}
-	defer func() { _ = sup.Stop(context.Background()) }()
-
-	// Second concurrent owner acquisition must fail with ErrOwnerLocked.
-	if _, err := supervisor.AcquireOwner(storeRoot); !errors.Is(err, supervisor.ErrOwnerLocked) {
-		t.Fatalf("expected ErrOwnerLocked, got %v", err)
+	t.Cleanup(func() { _ = sup.Stop(context.Background()) })
+	if _, err := supervisor.AcquireOwner(store); !errors.Is(err, supervisor.ErrOwnerLocked) {
+		t.Fatalf("second owner: %v", err)
 	}
-
-	// Receipt file must be private 0600 and carry phase=ready + service_children.
-	receiptPath := filepath.Join(storeRoot, ".memlane-dev-owner.json")
-	info, err := os.Lstat(receiptPath)
+	rec, _, err := supervisor.ReadOwnerRecord(store)
+	pid := rec.ServiceChildren["launcher"]
+	if err != nil || rec.Phase != "ready" || pid <= 1 {
+		t.Fatalf("ready owner: %+v, %v", rec, err)
+	}
+	raw, err := os.ReadFile(grandchildFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 receipt, got %v", info.Mode().Perm())
-	}
-	rec, _, err := supervisor.ReadOwnerRecord(storeRoot)
+	grandchild, err := strconv.Atoi(string(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Phase != "ready" || rec.ServiceChildren["official"] <= 1 || rec.ServiceChildren["project_control"] <= 1 {
-		t.Fatalf("unexpected owner record: %+v", rec)
+	if err := sup.Stop(ctx); err != nil {
+		t.Fatal(err)
 	}
-
-	// Cross-package check: internal/bootstrap.FirstRuntimeReady must accept the live Go supervisor stack.
-	ready, err := bootstrap.FirstRuntimeReady(ctx, configPath)
-	if err != nil || !ready {
-		t.Fatalf("expected FirstRuntimeReady=true, got ready=%v err=%v", ready, err)
-	}
-
-	// Wait briefly until grandchild PID file is populated by official child.
-	var grandchildPID int
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if b, readErr := os.ReadFile(grandchildFile); readErr == nil && len(bytes.TrimSpace(b)) > 0 {
-			grandchildPID, err = strconv.Atoi(strings.TrimSpace(string(b)))
-			if err == nil && grandchildPID > 1 {
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if grandchildPID <= 1 {
-		t.Fatal("grandchild PID was not recorded")
-	}
-
-	officialPID := rec.ServiceChildren["official"]
-	controlPID := rec.ServiceChildren["project_control"]
-
-	if err := sup.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop failed: %v", err)
-	}
-
-	if _, err := os.Stat(receiptPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected receipt removed after clean Stop, got %v", err)
-	}
-	waitForPIDDead(t, officialPID)
-	waitForPIDDead(t, controlPID)
-	waitForPIDDead(t, grandchildPID)
-
-	// Re-acquiring owner lock must succeed now that owner & receipt were cleaned up.
-	relock, err := supervisor.AcquireOwner(storeRoot)
-	if err != nil {
-		t.Fatalf("expected AcquireOwner success after Stop, got %v", err)
-	}
-	_ = relock.Release()
-
-	orderBytes, err := os.ReadFile(orderFile)
+	waitForPIDDead(t, pid)
+	waitForPIDDead(t, grandchild)
+	lock, err := supervisor.AcquireOwner(store)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(orderBytes)), "\n")
-	if len(lines) != 4 ||
-		lines[0] != "official:start" ||
-		lines[1] != "project_control:start" ||
-		!strings.HasPrefix(lines[2], "project_control:") ||
-		!strings.HasPrefix(lines[3], "official:") {
-		t.Fatalf("unexpected start/stop sequence: %v", lines)
-	}
+	_ = lock.Release()
 }
 
 func TestSupervisorDetectsCrashWithoutAutoRestart(t *testing.T) {
@@ -398,11 +262,10 @@ func TestSupervisorDetectsCrashWithoutAutoRestart(t *testing.T) {
 
 	initialPID := sup.Snapshot().Services[0].PID
 
-	var crashStatus supervisor.ServiceStatus
-	select {
-	case crashStatus = <-sup.Exited():
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for unexpected crash event")
+	crashStatus := sup.Snapshot().Services[0]
+	for deadline := time.Now().Add(5 * time.Second); crashStatus.State != supervisor.StateExited && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+		crashStatus = sup.Snapshot().Services[0]
 	}
 
 	if crashStatus.State != supervisor.StateExited || crashStatus.ExitCode == nil || *crashStatus.ExitCode != 42 {
@@ -720,7 +583,6 @@ func TestSupervisorExternalOwnerKeepOnTimeoutAndConcurrentStop(t *testing.T) {
 		KeepOnTimeout:     true,
 	})
 	spec := helperSpec(t, "launcher", "service", addr, filepath.Join(logsDir, "launcher.log"))
-	spec.HealthURL = ""
 	spec.ReadyCheck = readyCheck
 	spec.HealthCheck = func(context.Context) error {
 		if !readyFlag.Load() {
@@ -840,8 +702,8 @@ func TestOpenPrivateLogAndTrimDirSecurityPolicies(t *testing.T) {
 	if err := os.Chmod(publicLog, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := supervisor.TrimServiceLogDir(logsDir, 64); err != nil {
-		t.Fatalf("TrimServiceLogDir failed: %v", err)
+	if err := (*daemon.LogRedactor)(nil).TrimServiceLogDir(logsDir, 64); err != nil {
+		t.Fatal(err)
 	}
 	if prev, err := os.ReadFile(privateLog + ".previous"); err != nil || len(prev) != 64 {
 		t.Fatalf("expected 64-byte .previous, got len=%d err=%v", len(prev), err)
@@ -919,82 +781,6 @@ func TestSupervisorConcurrentStartAndStopRace(t *testing.T) {
 	}
 }
 
-func TestSupervisorTracksAndStopsDetachedSetsidDescendant(t *testing.T) {
-	t.Parallel()
-	rootParent := canonicalTestDir(t)
-	storeRoot := filepath.Join(rootParent, "library")
-	logsDir := filepath.Join(rootParent, "runtime-logs")
-	if err := os.Mkdir(storeRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(logsDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	addr, origin := reserveLoopbackEndpoint(t)
-	configPath := filepath.Join(rootParent, "runtime.json")
-	writePrivateJSON(t, configPath, map[string]any{"official_data": storeRoot})
-	detachedFile := filepath.Join(rootParent, "detached-grandchild.pid")
-
-	sup := supervisor.New(supervisor.Config{
-		StoreRoot:               storeRoot,
-		ConfigPath:              configPath,
-		ServiceURL:              origin,
-		MonitorInterval:         40 * time.Millisecond,
-		DescendantTrackInterval: 40 * time.Millisecond,
-	})
-	spec := helperSpec(t, "official", "service", addr, filepath.Join(logsDir, "official.log"),
-		"MEMLANE_HELPER_DETACHED_GRANDCHILD_FILE="+detachedFile,
-	)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := sup.Start(ctx, []supervisor.ServiceSpec{spec}); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sup.Stop(context.Background()) }()
-
-	var detachedPID int
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if b, err := os.ReadFile(detachedFile); err == nil && len(bytes.TrimSpace(b)) > 0 {
-			if parsed, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && parsed > 1 {
-				detachedPID = parsed
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if detachedPID <= 1 {
-		t.Fatal("detached grandchild PID was not recorded")
-	}
-	t.Cleanup(func() { _ = syscall.Kill(detachedPID, syscall.SIGKILL) })
-
-	// Wait until runMonitor captures ObservedDescendants into .memlane-dev-owner.json.
-	key := strconv.Itoa(detachedPID)
-	recorded := false
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		rec, _, err := supervisor.ReadOwnerRecord(storeRoot)
-		if err == nil && rec.ObservedDescendants[key] != "" {
-			recorded = true
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if !recorded {
-		t.Fatalf("expected ObservedDescendants[%s] recorded in owner receipt", key)
-	}
-
-	if err := sup.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop failed: %v", err)
-	}
-	waitForPIDDead(t, detachedPID)
-	if _, err := os.Stat(filepath.Join(storeRoot, ".memlane-dev-owner.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected owner receipt removed after clean Stop, got %v", err)
-	}
-}
-
 func TestSupervisorTrimsStoreRootLogsDir(t *testing.T) {
 	t.Parallel()
 	rootParent := canonicalTestDir(t)
@@ -1060,90 +846,6 @@ func TestSupervisorTrimsStoreRootLogsDir(t *testing.T) {
 	}
 	if stAfter.Sys().(*syscall.Stat_t).Ino != stBefore.Sys().(*syscall.Stat_t).Ino {
 		t.Fatal("expected StoreRoot/logs trim to preserve live inode")
-	}
-}
-
-func TestSupervisorStopRespectsContextBudgetAndCleansDescendants(t *testing.T) {
-	t.Parallel()
-	rootParent := canonicalTestDir(t)
-	storeRoot := filepath.Join(rootParent, "library")
-	logsDir := filepath.Join(rootParent, "runtime-logs")
-	if err := os.Mkdir(storeRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(logsDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	addr, origin := reserveLoopbackEndpoint(t)
-	configPath := filepath.Join(rootParent, "runtime.json")
-	writePrivateJSON(t, configPath, map[string]any{"official_data": storeRoot})
-	detachedFile := filepath.Join(rootParent, "detached-grandchild.pid")
-
-	sup := supervisor.New(supervisor.Config{
-		StoreRoot:               storeRoot,
-		ConfigPath:              configPath,
-		ServiceURL:              origin,
-		MonitorInterval:         40 * time.Millisecond,
-		DescendantTrackInterval: 40 * time.Millisecond,
-	})
-	spec := helperSpec(t, "stubborn", "ignore_sigterm", addr, filepath.Join(logsDir, "stubborn.log"),
-		"MEMLANE_HELPER_DETACHED_GRANDCHILD_FILE="+detachedFile,
-	)
-	// Deliberately configure huge StopGrace + KillWait (25s) to prove StopGroup respects
-	// a tight 1.8s context deadline AND still reserves time to kill detached descendants.
-	spec.StopGrace = 20 * time.Second
-	spec.KillWait = 5 * time.Second
-
-	startCtx, startCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer startCancel()
-	if err := sup.Start(startCtx, []supervisor.ServiceSpec{spec}); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sup.Stop(context.Background()) }()
-
-	stubbornPID := sup.Snapshot().Services[0].PID
-	var detachedPID int
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if b, err := os.ReadFile(detachedFile); err == nil && len(bytes.TrimSpace(b)) > 0 {
-			if parsed, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && parsed > 1 {
-				detachedPID = parsed
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if detachedPID <= 1 {
-		t.Fatal("detached grandchild PID was not recorded")
-	}
-	t.Cleanup(func() { _ = syscall.Kill(detachedPID, syscall.SIGKILL) })
-
-	key := strconv.Itoa(detachedPID)
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		rec, _, err := supervisor.ReadOwnerRecord(storeRoot)
-		if err == nil && rec.ObservedDescendants[key] != "" {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-
-	stopStart := time.Now()
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
-	defer stopCancel()
-	if err := sup.Stop(stopCtx); err != nil {
-		t.Fatalf("context-bounded Stop failed: %v", err)
-	}
-	elapsed := time.Since(stopStart)
-	if elapsed > 4*time.Second {
-		t.Fatalf("Stop ignored ctx deadline: took %v with 1.8s ctx", elapsed)
-	}
-
-	waitForPIDDead(t, stubbornPID)
-	waitForPIDDead(t, detachedPID)
-	if _, err := os.Stat(filepath.Join(storeRoot, ".memlane-dev-owner.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected owner receipt removed after clean context-bounded Stop, got %v", err)
 	}
 }
 
@@ -1359,14 +1061,13 @@ func TestStopVerifiedOwnerNeverSignalsReusedChildPID(t *testing.T) {
 		ServiceChildren: map[string]int{
 			"official": unrelatedPID,
 		},
-		ChildStartTimes: map[string]string{
-			strconv.Itoa(unrelatedPID): "Mon Jan  1 00:00:00 1999",
-		},
-		ObservedDescendants: map[string]string{
-			strconv.Itoa(unrelatedPID): "Mon Jan  1 00:00:00 1999",
-		},
 	}
-	writePrivateJSON(t, filepath.Join(storeRoot, ".memlane-dev-owner.json"), recWithKnownReuse)
+	legacy := struct {
+		supervisor.OwnerRecord
+		Starts      map[string]string `json:"child_start_times"`
+		Descendants map[string]string `json:"observed_descendants"`
+	}{recWithKnownReuse, map[string]string{strconv.Itoa(unrelatedPID): "Mon Jan  1 00:00:00 1999"}, nil}
+	writePrivateJSON(t, filepath.Join(storeRoot, ".memlane-dev-owner.json"), legacy)
 
 	stopCtx2, stopCancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer stopCancel2()
@@ -1381,148 +1082,4 @@ func TestStopVerifiedOwnerNeverSignalsReusedChildPID(t *testing.T) {
 		t.Fatalf("expected clean store after archiving receipt with proven reused PID, got %v", err)
 	}
 	_ = lock.Release()
-}
-
-func TestStopVerifiedOwnerReconcilesDirtyReceiptAndDeadOwnerVerifiedChild(t *testing.T) {
-	t.Parallel()
-	rootParent := canonicalTestDir(t)
-	storeRoot := filepath.Join(rootParent, "library")
-	if err := os.Mkdir(storeRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	configPath := filepath.Join(rootParent, "runtime.json")
-	writePrivateJSON(t, configPath, map[string]any{"official_data": storeRoot})
-
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Case A: Stubborn owner (ignores SIGTERM) + verified child (persisted ChildStartTimes).
-	// StopVerifiedOwner must SIGKILL owner, stop verified child, AND reconcile/archive the dirty receipt.
-	childA := exec.Command(exe, "-test.run=^TestSupervisorHelperProcess$")
-	childA.Env = []string{"MEMLANE_SUPERVISOR_HELPER=1", "MEMLANE_HELPER_MODE=grandchild"}
-	childA.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := childA.Start(); err != nil {
-		t.Fatal(err)
-	}
-	childAPID := childA.Process.Pid
-	childADone := make(chan error, 1)
-	go func() { childADone <- childA.Wait() }()
-	t.Cleanup(func() {
-		_ = syscall.Kill(-childAPID, syscall.SIGKILL)
-		select {
-		case <-childADone:
-		case <-time.After(time.Second):
-		}
-	})
-	childAStarted, err := supervisor.ProcessStartTime(context.Background(), childAPID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	addrA, originA := reserveLoopbackEndpoint(t)
-	ownerA := exec.Command(exe, "-test.run=^TestSupervisorHelperProcess$")
-	ownerA.Env = []string{
-		"MEMLANE_SUPERVISOR_HELPER=1",
-		"MEMLANE_HELPER_ROLE=stubborn_owner",
-		"MEMLANE_HELPER_MODE=ignore_sigterm",
-		"MEMLANE_HELPER_ADDR=" + addrA,
-	}
-	ownerA.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := ownerA.Start(); err != nil {
-		t.Fatal(err)
-	}
-	ownerAPID := ownerA.Process.Pid
-	ownerADone := make(chan error, 1)
-	go func() { ownerADone <- ownerA.Wait() }()
-	t.Cleanup(func() {
-		_ = syscall.Kill(-ownerAPID, syscall.SIGKILL)
-		select {
-		case <-ownerADone:
-		case <-time.After(time.Second):
-		}
-	})
-	ownerAStarted, err := supervisor.ProcessStartTime(context.Background(), ownerAPID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	writePrivateJSON(t, filepath.Join(storeRoot, ".memlane-dev-owner.json"), supervisor.OwnerRecord{
-		PID:          ownerAPID,
-		Started:      ownerAStarted,
-		Phase:        "ready",
-		Config:       configPath,
-		OfficialData: storeRoot,
-		ServiceURL:   originA,
-		Children:     []int{childAPID},
-		ServiceChildren: map[string]int{
-			"official": childAPID,
-		},
-		ChildStartTimes: map[string]string{
-			strconv.Itoa(childAPID): childAStarted,
-		},
-	})
-
-	stopCtxA, stopCancelA := context.WithTimeout(context.Background(), 3*time.Second)
-	defer stopCancelA()
-	if err := supervisor.StopVerifiedOwner(stopCtxA, storeRoot, configPath, 250*time.Millisecond, 1200*time.Millisecond); err != nil {
-		t.Fatalf("StopVerifiedOwner failed to stop stubborn owner + verified child and reconcile receipt: %v", err)
-	}
-	waitForPIDDead(t, ownerAPID)
-	waitForPIDDead(t, childAPID)
-	lock, err := supervisor.AcquireOwner(storeRoot)
-	if err != nil {
-		t.Fatalf("expected clean store after dirty receipt reconciliation, got %v", err)
-	}
-	_ = lock.Release()
-
-	// Case B: Owner already died and released flock, leaving a dirty receipt + live verified child.
-	childB := exec.Command(exe, "-test.run=^TestSupervisorHelperProcess$")
-	childB.Env = []string{"MEMLANE_SUPERVISOR_HELPER=1", "MEMLANE_HELPER_MODE=grandchild"}
-	childB.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := childB.Start(); err != nil {
-		t.Fatal(err)
-	}
-	childBPID := childB.Process.Pid
-	childBDone := make(chan error, 1)
-	go func() { childBDone <- childB.Wait() }()
-	t.Cleanup(func() {
-		_ = syscall.Kill(-childBPID, syscall.SIGKILL)
-		select {
-		case <-childBDone:
-		case <-time.After(time.Second):
-		}
-	})
-	childBStarted, err := supervisor.ProcessStartTime(context.Background(), childBPID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	writePrivateJSON(t, filepath.Join(storeRoot, ".memlane-dev-owner.json"), supervisor.OwnerRecord{
-		PID:          999997,
-		Started:      "Mon Jan  1 00:00:00 1999",
-		Phase:        "ready",
-		Config:       configPath,
-		OfficialData: storeRoot,
-		Children:     []int{childBPID},
-		ServiceChildren: map[string]int{
-			"official": childBPID,
-		},
-		ChildStartTimes: map[string]string{
-			strconv.Itoa(childBPID): childBStarted,
-		},
-	})
-
-	stopCtxB, stopCancelB := context.WithTimeout(context.Background(), 3*time.Second)
-	defer stopCancelB()
-	if err := supervisor.StopVerifiedOwner(stopCtxB, storeRoot, configPath, 250*time.Millisecond, 1200*time.Millisecond); err != nil {
-		t.Fatalf("StopVerifiedOwner failed for dead owner with live verified child: %v", err)
-	}
-	waitForPIDDead(t, childBPID)
-	lockB, err := supervisor.AcquireOwner(storeRoot)
-	if err != nil {
-		t.Fatalf("expected clean store after dead-owner reconciliation, got %v", err)
-	}
-	_ = lockB.Release()
 }

@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
-	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,7 +20,6 @@ import (
 	"time"
 )
 
-// ServiceState describes the lifecycle state of a managed process or supervisor.
 type ServiceState string
 
 const (
@@ -34,23 +33,78 @@ const (
 
 // ServiceSpec defines one managed background process supervised in its own process group.
 type ServiceSpec struct {
-	LogRedactor    *LogRedactor
-	Role           string
-	Command        string
-	Args           []string
-	Dir            string
-	Env            []string
-	LogPath        string
-	LogLimitBytes  int64
-	BindURL        string
-	HealthURL      string
-	HealthHeaders  map[string]string
+	LogRedactor           *LogRedactor
+	Role                  string
+	Command, Dir, LogPath string
+	Args, Env             []string
+	LogLimitBytes         int64
+
 	ReadyCheck     func(context.Context) (bool, error)
 	HealthCheck    func(context.Context) error
 	AllowCleanExit bool
 	ReadyTimeout   time.Duration
 	StopGrace      time.Duration
 	KillWait       time.Duration
+}
+
+// ServiceStatus captures an immutable snapshot of a managed process.
+type ServiceStatus struct {
+	Role      string       `json:"role"`
+	PID       int          `json:"pid"`
+	State     ServiceState `json:"state"`
+	StartedAt time.Time    `json:"started_at"`
+	ExitedAt  *time.Time   `json:"exited_at,omitempty"`
+	ExitCode  *int         `json:"exit_code,omitempty"`
+	Signal    string       `json:"signal,omitempty"`
+	TailLines []string     `json:"tail_lines,omitempty"`
+	LastError string       `json:"last_error,omitempty"`
+}
+
+type SpawnOptions struct {
+	Command, Dir, LogPath string
+	Args, Env             []string
+}
+
+// SpawnDetached starts a new session with private log output. The caller owns Cmd.Wait.
+func SpawnDetached(opts SpawnOptions) (*exec.Cmd, error) {
+	log, err := OpenPrivateLog(opts.LogPath)
+	if err != nil {
+		return nil, err
+	}
+	defer log.Close()
+	// A system limit may prevent raising the soft limit; the launch can still proceed.
+	_, _ = EnsureFileDescriptorLimit(DefaultTargetNoFileLimit)
+	cmd := exec.Command(opts.Command, opts.Args...)
+	cmd.Dir, cmd.Env = opts.Dir, slices.Clone(opts.Env)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd, nil
+}
+
+func isChannelClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func backgroundIfNil(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func positiveOr[T ~int | ~int64](value, fallback T) T {
+	if value <= 0 {
+		return fallback
+	}
+	return value
 }
 
 // HTTPStatusError reports a non-200 HTTP response from a loopback probe.
@@ -79,562 +133,25 @@ func (e *ExitedBeforeReadyError) Error() string {
 	return msg
 }
 
-// ServiceStatus captures an immutable snapshot of a managed process.
-type ServiceStatus struct {
-	Role      string       `json:"role"`
-	PID       int          `json:"pid"`
-	State     ServiceState `json:"state"`
-	StartedAt time.Time    `json:"started_at"`
-	ExitedAt  *time.Time   `json:"exited_at,omitempty"`
-	ExitCode  *int         `json:"exit_code,omitempty"`
-	Signal    string       `json:"signal,omitempty"`
-	TailLines []string     `json:"tail_lines,omitempty"`
-	LastError string       `json:"last_error,omitempty"`
-}
-
-func parseLoopbackURL(raw string, requireRootPath bool) (origin string, port string, target string, err error) {
+func ValidateLoopbackURL(raw string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return "", "", "", err
+		return "", err
 	}
-	portNum, portErr := strconv.Atoi(parsed.Port())
-	if portErr != nil || portNum < 1 || portNum > 65535 ||
-		parsed.Scheme != "http" || parsed.Hostname() != "127.0.0.1" ||
-		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", "", "", errors.New("service URL must be an explicit loopback HTTP endpoint")
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil || port < 1 || port > 65535 || parsed.Scheme != "http" || parsed.Hostname() != "127.0.0.1" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" ||
+		(parsed.Path != "" && parsed.Path != "/") {
+		return "", errors.New("service URL must be an explicit loopback HTTP origin")
 	}
-	if requireRootPath && parsed.Path != "" && parsed.Path != "/" {
-		return "", "", "", errors.New("service origin must not carry a path")
-	}
-	origin = "http://127.0.0.1:" + parsed.Port()
-	return origin, parsed.Port(), origin + cmp.Or(parsed.Path, "/"), nil
+	return "http://127.0.0.1:" + parsed.Port(), nil
 }
 
-// ValidateLoopbackURL verifies raw is an http://127.0.0.1:<port> origin with no query, userinfo, or sub-path.
-func ValidateLoopbackURL(raw string) (string, error) {
-	origin, _, _, err := parseLoopbackURL(raw, true)
-	return origin, err
-}
+var loopbackProbeTransport = &http.Transport{DisableCompression: true}
 
-// CheckPortFree verifies nobody is currently listening on the validated loopback port.
-func CheckPortFree(rawURL string) error {
-	_, port, _, err := parseLoopbackURL(rawURL, true)
-	if err != nil {
-		return err
-	}
-	lc := net.ListenConfig{
-		Control: func(_, _ string, c syscall.RawConn) error {
-			var sockErr error
-			if err := c.Control(func(fd uintptr) {
-				sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
-			}); err != nil {
-				return err
-			}
-			return sockErr
-		},
-	}
-	ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:"+port)
-	if err != nil {
-		return err
-	}
-	return ln.Close()
-}
-
-// ManagedProcess owns one child started in a detached session/process group.
-type ManagedProcess struct {
-	spec          ServiceSpec
-	pid           int
-	startIdentity string
-	done          chan struct{}
-
-	mu           sync.Mutex
-	stopping     bool
-	exited       bool
-	groupCleared bool
-	status       ServiceStatus
-}
-
-// StartManagedProcess launches spec inside its own macOS session/process group
-// with private 0600 log output and a reaper goroutine that never auto-restarts.
-func StartManagedProcess(spec ServiceSpec, onUnexpectedExit func(ServiceStatus)) (*ManagedProcess, error) {
-	if strings.TrimSpace(spec.Role) == "" {
-		return nil, errors.New("service role is required")
-	}
-	if strings.TrimSpace(spec.Command) == "" {
-		return nil, errors.New("service command is required")
-	}
-	if spec.LogPath == "" {
-		return nil, errors.New("service log path is required")
-	}
-	if err := spec.LogRedactor.TrimServiceLog(spec.LogPath, spec.LogLimitBytes); err != nil {
-		return nil, err
-	}
-	_, _ = EnsureFileDescriptorLimit(DefaultTargetNoFileLimit)
-	logFile, err := OpenPrivateLog(spec.LogPath)
-	if err != nil {
-		return nil, err
-	}
-
-	cmd := exec.Command(spec.Command, spec.Args...)
-	cmd.Dir, cmd.Env = spec.Dir, slices.Clone(spec.Env)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Stdout, cmd.Stderr = logFile, logFile
-
-	startedAt := time.Now().UTC()
-	err = cmd.Start()
-	_ = logFile.Close()
-	if err != nil {
-		return nil, err
-	}
-
-	specCopy := spec
-	specCopy.Args = slices.Clone(spec.Args)
-	specCopy.Env = slices.Clone(spec.Env)
-	startCtx, startCancel := context.WithTimeout(context.Background(), time.Second)
-	startIdentity, _ := ProcessStartTime(startCtx, cmd.Process.Pid)
-	startCancel()
-	proc := &ManagedProcess{
-		spec:          specCopy,
-		pid:           cmd.Process.Pid,
-		startIdentity: startIdentity,
-		done:          make(chan struct{}),
-		status: ServiceStatus{
-			Role:      spec.Role,
-			PID:       cmd.Process.Pid,
-			State:     StateStarting,
-			StartedAt: startedAt,
-		},
-	}
-
-	go func() {
-		waitErr := cmd.Wait()
-		exitedAt := time.Now().UTC()
-
-		var exitCodePtr *int
-		var signalName string
-		if ps := cmd.ProcessState; ps != nil {
-			exitCodePtr = new(ps.ExitCode())
-			if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-				signalName = ws.Signal().String()
-			}
-		}
-		tail, _ := proc.spec.LogRedactor.ReadLogTail(proc.spec.LogPath, 50, 64*1024)
-
-		proc.mu.Lock()
-		stoppedByUs := proc.stopping
-		cleanAllowed := proc.spec.AllowCleanExit && exitCodePtr != nil && *exitCodePtr == 0 && signalName == ""
-		proc.exited = true
-		proc.status.State = StateStopped
-		if !stoppedByUs && !cleanAllowed {
-			proc.status.State = StateExited
-			if waitErr != nil {
-				proc.status.LastError = waitErr.Error()
-			}
-		}
-		proc.status.ExitedAt, proc.status.ExitCode = &exitedAt, exitCodePtr
-		proc.status.Signal, proc.status.TailLines = signalName, tail
-		proc.groupCleared = proc.groupCleared || !ProcessGroupExists(proc.pid)
-		snapshot := cloneServiceStatus(proc.status)
-		proc.mu.Unlock()
-
-		close(proc.done)
-		if !stoppedByUs && !cleanAllowed && onUnexpectedExit != nil {
-			onUnexpectedExit(snapshot)
-		}
-	}()
-
-	return proc, nil
-}
-
-// ProcessGroupExists reports whether any process remains in process group pid.
-func ProcessGroupExists(pid int) bool {
-	if pid <= 1 {
-		return false
-	}
-	switch err := syscall.Kill(-pid, 0); {
-	case err == nil:
-		return true
-	case errors.Is(err, syscall.EPERM):
-		out, psErr := exec.Command("/bin/ps", "-axo", "pgid=").Output()
-		if psErr != nil {
-			return true
-		}
-		return slices.Contains(strings.Fields(string(out)), strconv.Itoa(pid))
-	}
-	return false
-}
-
-func signalProcess(send func(int, syscall.Signal) error, pid int, sig syscall.Signal) error {
-	err := send(pid, sig)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
-}
-
-func isChannelClosed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
-}
-
-func backgroundIfNil(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
-}
-
-func positiveOr[T ~int | ~int64](value, fallback T) T {
-	if value <= 0 {
-		return fallback
-	}
-	return value
-}
-
-// partitionStopBudget bounds grace + killWait to fit inside ctx's deadline while
-// reserving a slice for SIGKILL escalation so SIGTERM never starves SIGKILL.
-func partitionStopBudget(ctx context.Context, grace, killWait time.Duration) (time.Duration, time.Duration) {
-	grace = positiveOr(grace, 15*time.Second)
-	killWait = positiveOr(killWait, 5*time.Second)
-	deadline, hasDeadline := ctx.Deadline()
-	if !hasDeadline {
-		return grace, killWait
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return 0, 0
-	}
-	if grace+killWait <= remaining {
-		return grace, killWait
-	}
-	effKill := remaining / 3
-	if remaining >= 900*time.Millisecond && effKill < 500*time.Millisecond {
-		effKill = 500 * time.Millisecond
-	}
-	effKill = min(effKill, killWait, remaining/2)
-	return remaining - effKill, effKill
-}
-
-// StopGroup terminates the entire child process group using SIGTERM then SIGKILL,
-// respecting ctx's deadline while reserving time for SIGKILL escalation.
-func (p *ManagedProcess) StopGroup(ctx context.Context, grace, killWait time.Duration) error {
-	if p == nil {
-		return nil
-	}
-	ctx = backgroundIfNil(ctx)
-
-	p.mu.Lock()
-	p.stopping = true
-	if p.exited {
-		p.status.State = StateStopped
-	}
-	cleared := p.groupCleared
-	p.mu.Unlock()
-
-	gone := func() bool { return cleared || (isChannelClosed(p.done) && !ProcessGroupExists(p.pid)) }
-	if !cleared && isChannelClosed(p.done) {
-		cleared = p.groupGone(ctx)
-	}
-	if !cleared {
-		err := stopInPhases(ctx, grace, killWait, func(sig syscall.Signal) (bool, error) {
-			cleared = isChannelClosed(p.done) && p.groupGone(ctx)
-			if cleared {
-				return true, nil
-			}
-			err := signalProcess(syscall.Kill, -p.pid, sig)
-			if errors.Is(err, syscall.EPERM) && !ProcessGroupExists(p.pid) {
-				err = nil
-			}
-			return false, err
-		}, func() (bool, error) { return gone(), nil })
-		if err != nil {
-			return err
-		}
-	}
-	if !gone() {
-		return unconfirmedExit(ctx, "process group", p.pid)
-	}
-	p.mu.Lock()
-	p.groupCleared = true
-	p.mu.Unlock()
-	return nil
-}
-
-func unconfirmedExit(ctx context.Context, target string, pid int) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("owned %s exit unconfirmed: %d: %w", target, pid, err)
-	}
-	return fmt.Errorf("owned %s exit unconfirmed: %d", target, pid)
-}
-
-func (p *ManagedProcess) groupGone(ctx context.Context) bool {
-	if !ProcessGroupExists(p.pid) {
-		return true
-	}
-	table, err := inspectProcessTable(ctx, ProcessTable)
-	if err != nil {
-		return false
-	}
-	// A different lstart means the original session has already disappeared.
-	info, exists := table[p.pid]
-	return (exists && p.startIdentity != "" && info.Started != p.startIdentity) || !tableHasGroup(table, p.pid)
-}
-
-func tableHasGroup(table map[int]ProcessInfo, pid int) bool {
-	for _, info := range table {
-		if info.PGID == pid {
-			return true
-		}
-	}
-	return false
-}
-
-func pollUntil(ctx context.Context, duration, interval time.Duration, check func() (bool, error)) error {
-	ctx, cancel := context.WithTimeout(ctx, duration)
-	defer cancel()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		if done, err := check(); done || err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-// stopInPhases reserves time for SIGKILL and still escalates after cancellation.
-func stopInPhases(ctx context.Context, grace, killWait time.Duration,
-	signal func(syscall.Signal) (bool, error), gone func() (bool, error),
-) error {
-	wait := func(ctx context.Context, duration time.Duration) bool {
-		return pollUntil(ctx, duration, 25*time.Millisecond, func() (bool, error) {
-			done, err := gone()
-			return done && err == nil, nil
-		}) == nil
-	}
-	grace, killWait = partitionStopBudget(ctx, grace, killWait)
-	if grace > 0 && ctx.Err() == nil {
-		done, err := signal(syscall.SIGTERM)
-		if err != nil || done || wait(ctx, grace) {
-			return err
-		}
-	}
-	killCtx := ctx
-	if killWait <= 0 || ctx.Err() != nil {
-		killCtx, killWait = context.Background(), 250*time.Millisecond
-	}
-	done, err := signal(syscall.SIGKILL)
-	if err == nil && !done {
-		wait(killCtx, killWait)
-	}
-	return err
-}
-
-func TrackDescendantsFromTable(roots []int, known map[int]string, table map[int]ProcessInfo) bool {
-	if known == nil {
-		return false
-	}
-	changed := false
-	for pid, started := range known {
-		if pid <= 1 || started == "" || table[pid].Started != started {
-			delete(known, pid)
-			changed = true
-		}
-	}
-	rootsSet := make(map[int]bool, len(roots))
-	for _, pid := range roots {
-		if pid > 1 {
-			rootsSet[pid] = true
-		}
-	}
-	seen := maps.Clone(rootsSet)
-	for added := len(seen) > 0; added; {
-		added = false
-		for pid, info := range table {
-			if pid <= 1 || seen[pid] || (!seen[info.PPID] && !rootsSet[info.PGID]) {
-				continue
-			}
-			seen[pid], added = true, true
-			if info.Started != "" && known[pid] != info.Started {
-				known[pid], changed = info.Started, true
-			}
-		}
-	}
-	return changed
-}
-
-// StopTrackedDescendants sends SIGTERM then SIGKILL to previously observed
-// descendants whose kernel start identity still matches known.
-func StopTrackedDescendants(ctx context.Context, known map[int]string, grace, killWait time.Duration) error {
-	return StopTrackedDescendantsWith(ctx, known, grace, killWait, ProcessTable, syscall.Kill)
-}
-
-func StopTrackedDescendantsWith(
-	ctx context.Context,
-	known map[int]string,
-	grace, killWait time.Duration,
-	tableFn func(context.Context) (map[int]ProcessInfo, error),
-	signalFn func(int, syscall.Signal) error,
-) error {
-	if len(known) == 0 {
-		return nil
-	}
-	ctx = backgroundIfNil(ctx)
-	grace = positiveOr(grace, 5*time.Second)
-	killWait = positiveOr(killWait, 5*time.Second)
-	remaining := maps.Clone(known)
-	maps.DeleteFunc(remaining, func(pid int, started string) bool { return pid <= 1 || started == "" })
-	probe := func() (bool, error) {
-		if len(remaining) == 0 {
-			return true, nil
-		}
-		table, err := probeProcessTable(ctx, tableFn)
-		if err != nil {
-			return false, err
-		}
-		maps.DeleteFunc(remaining, func(pid int, started string) bool { return table[pid].Started != started })
-		return len(remaining) == 0, nil
-	}
-	signal := func(sig syscall.Signal) (bool, error) {
-		if done, err := probe(); done || err != nil {
-			return done, err
-		}
-		for pid := range remaining {
-			if err := signalProcess(signalFn, pid, sig); err != nil && !errors.Is(err, syscall.EPERM) {
-				return false, err
-			}
-		}
-		return false, nil
-	}
-	if err := stopInPhases(ctx, grace, killWait, signal, probe); err != nil {
-		return err
-	}
-	if _, err := probe(); err != nil {
-		return err
-	}
-	for pid := range remaining {
-		return unconfirmedExit(ctx, "descendant process", pid)
-	}
-	return nil
-}
-
-func probeProcessTable(ctx context.Context, inspect func(context.Context) (map[int]ProcessInfo, error)) (map[int]ProcessInfo, error) {
-	if ctx == nil || ctx.Err() != nil {
-		ctx = context.Background()
-	}
-	return inspectProcessTable(ctx, inspect)
-}
-
-func inspectProcessTable(ctx context.Context, inspect func(context.Context) (map[int]ProcessInfo, error)) (map[int]ProcessInfo, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	return inspect(ctx)
-}
-
-// PID returns the OS process identifier of the direct child.
-func (p *ManagedProcess) PID() int {
-	return p.pid
-}
-
-// StartIdentity returns the kernel lstart recorded when this child was spawned.
-func (p *ManagedProcess) StartIdentity() string {
-	if p == nil {
-		return ""
-	}
-	return p.startIdentity
-}
-
-// Spec returns a defensive copy of the process specification.
-func (p *ManagedProcess) Spec() ServiceSpec {
-	return p.spec
-}
-
-// Done closes once cmd.Wait completes and status fields are populated.
-func (p *ManagedProcess) Done() <-chan struct{} {
-	return p.done
-}
-
-// Exited reports whether cmd.Wait has already completed.
-func (p *ManagedProcess) Exited() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.exited
-}
-
-// SetHealthState updates health-derived state only while the process is still running.
-func (p *ManagedProcess) SetHealthState(state ServiceState) {
-	p.setHealth(state, "", state == StateReady)
-}
-
-func (p *ManagedProcess) setHealth(state ServiceState, diagnostic string, replaceDiagnostic bool) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.exited || p.stopping {
-		return false
-	}
-	changed := p.status.State != state
-	p.status.State = state
-	if replaceDiagnostic {
-		p.status.LastError = diagnostic
-	}
-	return changed
-}
-
-// SetLastError records the most recent diagnostic message if still running.
-func (p *ManagedProcess) SetLastError(msg string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.exited || p.stopping {
-		return
-	}
-	p.status.LastError = msg
-}
-
-// Status returns a deep-copied snapshot of the process status.
-func (p *ManagedProcess) Status() ServiceStatus {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return cloneServiceStatus(p.status)
-}
-
-func cloneServiceStatus(in ServiceStatus) ServiceStatus {
-	in.ExitedAt = clonePointer(in.ExitedAt)
-	in.ExitCode = clonePointer(in.ExitCode)
-	in.TailLines = slices.Clone(in.TailLines)
-	return in
-}
-
-func clonePointer[T any](p *T) *T {
-	if p == nil {
-		return nil
-	}
-	return new(*p)
-}
-
-var loopbackProbeTransport = func() *http.Transport {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	return transport
-}()
-
-// NewLoopbackClient bounds requests, disables proxies and refuses redirects.
-func NewLoopbackClient(timeout time.Duration) *http.Client {
-	timeout = positiveOr(timeout, time.Second)
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: loopbackProbeTransport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+func newLoopbackClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: positiveOr(timeout, time.Second), Transport: loopbackProbeTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 // LoopbackGetJSON sends a GET request to a validated 127.0.0.1 HTTP origin + endpoint
@@ -644,17 +161,24 @@ func LoopbackGetJSON(ctx context.Context, origin, endpoint string, headers map[s
 	if err != nil {
 		return nil, err
 	}
-	target := strings.TrimRight(validOrigin, "/") + endpoint
-	if _, _, _, err := parseLoopbackURL(target, false); err != nil {
+	path, err := url.Parse(endpoint)
+	if err != nil || !strings.HasPrefix(endpoint, "/") || strings.HasPrefix(endpoint, "//") ||
+		path.IsAbs() || path.Host != "" || path.RawQuery != "" || path.ForceQuery || path.Fragment != "" {
+		return nil, errors.New("loopback request requires an absolute path")
+	}
+	req, err := http.NewRequestWithContext(backgroundIfNil(ctx), http.MethodGet, validOrigin+endpoint, nil)
+	if err != nil {
 		return nil, err
 	}
-	resp, err := loopbackGet(ctx, NewLoopbackClient(timeout), target, headers)
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := newLoopbackClient(timeout).Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, &HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 	const maxBodyBytes = 2 << 20
@@ -679,7 +203,7 @@ func WaitReady(ctx context.Context, proc *ManagedProcess, check func(context.Con
 		return errors.New("readiness check is required")
 	}
 	pollInterval = positiveOr(pollInterval, 50*time.Millisecond)
-	waitCtx := ctx
+	waitCtx := backgroundIfNil(ctx)
 	var cancel context.CancelFunc
 	if timeout > 0 {
 		waitCtx, cancel = context.WithTimeout(ctx, timeout)
@@ -715,7 +239,7 @@ func WaitReady(ctx context.Context, proc *ManagedProcess, check func(context.Con
 			return cmp.Or(checkExited(), waitCtx.Err(), err)
 		}
 		if ready {
-			return nil
+			return cmp.Or(checkExited(), waitCtx.Err())
 		}
 		select {
 		case <-procDone:
@@ -726,48 +250,475 @@ func WaitReady(ctx context.Context, proc *ManagedProcess, check func(context.Con
 	}
 }
 
-// WaitHTTPReady polls a validated loopback HTTP endpoint until HTTP 200 or proc exits.
-func WaitHTTPReady(ctx context.Context, proc *ManagedProcess, rawURL string, headers map[string]string, timeout time.Duration) error {
-	_, _, targetURL, err := parseLoopbackURL(rawURL, false)
-	if err != nil {
-		return err
+func ProcessGroupExists(pid int) bool {
+	if pid <= 1 {
+		return false
 	}
-	timeout = positiveOr(timeout, 60*time.Second)
-	client := NewLoopbackClient(time.Second)
-	err = WaitReady(ctx, proc, func(ctx context.Context) (bool, error) {
-		return probeHTTP(ctx, client, targetURL, headers) == nil, nil
-	}, timeout, 0, false)
-	var exited *ExitedBeforeReadyError
-	switch {
-	case errors.As(err, &exited):
-		return fmt.Errorf("owned service %s exited before readiness", exited.Status.Role)
-	case err != nil:
-		return fmt.Errorf("service readiness timed out: %s (%w)", targetURL, err)
-	default:
-		return nil
+	err := syscall.Kill(-pid, 0)
+	if errors.Is(err, syscall.EPERM) {
+		out, err := exec.Command("/bin/ps", "-axo", "pgid=").Output()
+		return err != nil || slices.Contains(strings.Fields(string(out)), strconv.Itoa(pid))
 	}
+	return err == nil
 }
 
-func loopbackGet(ctx context.Context, client *http.Client, target string, headers map[string]string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+type ManagedProcess struct {
+	spec                   ServiceSpec
+	pid                    int
+	startIdentity          string
+	done                   chan struct{}
+	stopMu, mu             sync.Mutex
+	stopping, groupCleared bool
+	status                 ServiceStatus
+}
+
+func startManagedProcess(spec ServiceSpec) (*ManagedProcess, error) {
+	if strings.TrimSpace(spec.Role) == "" || strings.TrimSpace(spec.Command) == "" {
+		return nil, errors.New("service role and command are required")
+	}
+	if err := spec.LogRedactor.TrimServiceLog(spec.LogPath, spec.LogLimitBytes); err != nil {
+		return nil, err
+	}
+	startedAt := time.Now().UTC()
+	cmd, err := SpawnDetached(SpawnOptions{Command: spec.Command, Args: spec.Args, Dir: spec.Dir, Env: spec.Env, LogPath: spec.LogPath})
 	if err != nil {
 		return nil, err
 	}
-	for key, value := range headers {
-		req.Header.Set(key, value)
-	}
-	return client.Do(req)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	pid := cmd.Process.Pid
+	start, _ := ProcessStartTime(ctx, pid)
+	p := &ManagedProcess{spec: spec, pid: pid, startIdentity: start, done: make(chan struct{}),
+		status: ServiceStatus{Role: spec.Role, PID: pid, State: StateStarting, StartedAt: startedAt}}
+	go p.reap(cmd)
+	return p, nil
 }
 
-func probeHTTP(ctx context.Context, client *http.Client, target string, headers map[string]string) error {
-	resp, err := loopbackGet(ctx, client, target, headers)
+func (p *ManagedProcess) reap(cmd *exec.Cmd) {
+	err := cmd.Wait()
+	at := time.Now().UTC()
+	tail, _ := p.spec.LogRedactor.ReadLogTail(p.spec.LogPath, 50, 64*1024)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.status.ExitedAt, p.status.TailLines = &at, tail
+	if state := cmd.ProcessState; state != nil {
+		p.status.ExitCode = new(state.ExitCode())
+		if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			p.status.Signal = ws.Signal().String()
+		}
+	}
+	p.status.State = StateStopped
+	clean := p.status.ExitCode != nil && *p.status.ExitCode == 0
+	if !p.stopping && !(p.spec.AllowCleanExit && clean) {
+		p.status.State = StateExited
+		if err != nil {
+			p.status.LastError = err.Error()
+		}
+	}
+	p.groupCleared = !ProcessGroupExists(p.pid)
+	close(p.done)
+}
+
+func (p *ManagedProcess) PID() int              { return p.pid }
+func (p *ManagedProcess) Done() <-chan struct{} { return p.done }
+
+func (p *ManagedProcess) Status() ServiceStatus {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	status := p.status
+	status.TailLines = slices.Clone(status.TailLines)
+	if status.ExitedAt != nil {
+		status.ExitedAt = new(*status.ExitedAt)
+	}
+	if status.ExitCode != nil {
+		status.ExitCode = new(*status.ExitCode)
+	}
+	return status
+}
+
+func (p *ManagedProcess) setHealth(state ServiceState, message string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.stopping && !isChannelClosed(p.done) {
+		p.status.State, p.status.LastError = state, message
+	}
+}
+
+func (p *ManagedProcess) groupGone(ctx context.Context) bool {
+	if !ProcessGroupExists(p.pid) {
+		return true
+	}
+	if p.startIdentity != "" {
+		match, err := boundedStartMatch(ctx, p.pid, p.startIdentity)
+		return err == nil && !match
+	}
+	return false
+}
+
+func (p *ManagedProcess) StopGroup(ctx context.Context, grace, kill time.Duration) error {
+	p.stopMu.Lock()
+	defer p.stopMu.Unlock()
+	p.mu.Lock()
+	p.stopping = true
+	cleared := p.groupCleared
+	p.mu.Unlock()
+	ctx = backgroundIfNil(ctx)
+	done := func() (bool, error) {
+		return cleared || isChannelClosed(p.done) && !ProcessGroupExists(p.pid), nil
+	}
+	send := func(sig syscall.Signal) error {
+		if cleared || isChannelClosed(p.done) && p.groupGone(context.WithoutCancel(ctx)) {
+			cleared = true
+			return nil
+		}
+		if err := syscall.Kill(-p.pid, sig); !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+	if err := terminate(ctx, grace, kill, send, done); err != nil {
+		return fmt.Errorf("owned process group %d exit unconfirmed: %w", p.pid, err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.groupCleared, p.status.State = true, StateStopped
+	return nil
+}
+
+type OwnerSessionConfig struct {
+	StoreRoot, ConfigPath, PhaseOnReady string
+	Endpoints                           []string
+	OwnerMetadata                       json.RawMessage
+	LockConfig                          LockConfig
+	LogDir                              string
+	LogLimitBytes                       int64
+	LogRedactor                         *LogRedactor
+	MonitorInterval                     time.Duration
+}
+
+type SupervisorSnapshot struct {
+	State    ServiceState    `json:"state"`
+	OwnerPID int             `json:"owner_pid"`
+	Phase    string          `json:"phase"`
+	Services []ServiceStatus `json:"services"`
+}
+
+type OwnerSession struct {
+	mu     sync.Mutex
+	lock   *OwnerLock
+	record OwnerRecord
+	phase  string
+	state  ServiceState
+	cancel context.CancelFunc
+	done   <-chan struct{}
+}
+
+func AcquireOwnerSession(ctx context.Context, cfg OwnerSessionConfig) (*OwnerSession, error) {
+	session, err := acquireSession(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	session.cancel, session.done = monitor(cfg.MonitorInterval, func(context.Context) { trimLogs(cfg, "") })
+	return session, nil
+}
+
+func validateSessionConfig(cfg OwnerSessionConfig) (string, error) {
+	for _, endpoint := range cfg.Endpoints {
+		if endpoint != "" {
+			if _, err := ValidateLoopbackURL(endpoint); err != nil {
+				return "", err
+			}
+		}
+	}
+	return canonicalPath(cfg.ConfigPath, true)
+}
+
+func acquireSession(ctx context.Context, cfg OwnerSessionConfig) (*OwnerSession, error) {
+	path, err := validateSessionConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	started, err := ProcessStartTime(ctx, os.Getpid())
+	if err != nil {
+		return nil, err
+	}
+	lock, err := cfg.LockConfig.AcquireOwner(cfg.StoreRoot)
+	if err != nil {
+		return nil, err
+	}
+	rec := OwnerRecord{PID: os.Getpid(), Started: started, Phase: "starting", ConfigPath: path, StoreRoot: lock.StoreRoot(),
+		Endpoints: slices.Clone(cfg.Endpoints), Metadata: slices.Clone(cfg.OwnerMetadata)}
+	if err := lock.WriteRecord(rec); err != nil {
+		return nil, errors.Join(err, lock.Release())
+	}
+	return &OwnerSession{lock: lock, record: rec, phase: cmp.Or(cfg.PhaseOnReady, "ready"), state: StateStarting}, nil
+}
+
+func (s *OwnerSession) MarkReady() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec := s.record
+	rec.Phase = s.phase
+	if err := s.lock.WriteRecord(rec); err != nil {
+		return err
+	}
+	s.record, s.state = rec, StateReady
+	return nil
+}
+
+func (s *OwnerSession) Snapshot() SupervisorSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SupervisorSnapshot{State: s.state, Phase: s.record.Phase, OwnerPID: s.record.PID, Services: []ServiceStatus{}}
+}
+
+func (s *OwnerSession) Stop() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+		<-s.done
+	}
+	s.record, s.state = OwnerRecord{}, StateStopped
+	return errors.Join(s.lock.RemoveRecord(), s.lock.Release())
+}
+
+func monitor(interval time.Duration, tick func(context.Context)) (context.CancelFunc, <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(positiveOr(interval, time.Second))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				tick(ctx)
+			}
+		}
+	}()
+	return cancel, done
+}
+
+func trimLogs(cfg OwnerSessionConfig, except string) {
+	for _, dir := range slices.Compact([]string{filepath.Clean(cfg.LogDir), filepath.Join(cfg.StoreRoot, "logs")}) {
+		if filepath.IsAbs(dir) {
+			_ = cfg.LogRedactor.TrimServiceLogDir(dir, cfg.LogLimitBytes, except)
+		}
+	}
+}
+
+type Config struct {
+	OwnerSessionConfig
+	ReadyPollInterval, HealthTimeout time.Duration
+	ExternalOwner, KeepOnTimeout     bool
+}
+
+type Supervisor struct {
+	cfg                        Config
+	mu, stopMu                 sync.Mutex
+	owner                      *OwnerSession
+	proc                       *ManagedProcess
+	state                      ServiceState
+	cancelStart, cancelMonitor context.CancelFunc
+	monitorDone                <-chan struct{}
+	stopping                   bool
+}
+
+func New(cfg Config) *Supervisor {
+	cfg.Endpoints, cfg.OwnerMetadata = slices.Clone(cfg.Endpoints), slices.Clone(cfg.OwnerMetadata)
+	cfg.PhaseOnReady = cmp.Or(cfg.PhaseOnReady, "ready")
+	return &Supervisor{cfg: cfg, state: StatePending}
+}
+
+func (s *Supervisor) MarkStopping() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopping = true
+	if s.cancelStart != nil {
+		s.cancelStart()
+	}
+	if s.cancelMonitor != nil {
+		s.cancelMonitor()
+	}
+}
+
+var errSupervisorStopping = errors.New("supervisor stopped during start")
+
+func (s *Supervisor) Start(ctx context.Context, specs []ServiceSpec) error {
+	if len(specs) > 1 {
+		return errors.New("supervisor supports one launcher")
+	}
+	ctx, cancel := context.WithCancel(backgroundIfNil(ctx))
+	defer cancel()
+	s.mu.Lock()
+	if s.stopping || s.state != StatePending {
+		s.mu.Unlock()
+		return errors.New("supervisor already started or stopping")
+	}
+	s.state, s.cancelStart = StateStarting, cancel
+	err := s.launch(ctx, specs)
+	proc := s.proc
+	s.mu.Unlock()
+	if err == nil && proc != nil && proc.spec.ReadyCheck != nil {
+		spec := proc.spec
+		err = WaitReady(ctx, proc, spec.ReadyCheck, spec.ReadyTimeout, s.cfg.ReadyPollInterval, spec.AllowCleanExit)
+	}
+	s.mu.Lock()
+	keep := s.cfg.KeepOnTimeout && proc != nil && !isChannelClosed(proc.done) &&
+		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))
+	if s.stopping {
+		err = errors.Join(errSupervisorStopping, err)
+	} else {
+		if err == nil {
+			err = s.markReady()
+		}
+		if err == nil || keep {
+			s.watch(proc)
+			s.mu.Unlock()
+			return err
+		}
+	}
+	s.mu.Unlock()
+	return errors.Join(err, s.Stop(context.Background()))
+}
+
+func (s *Supervisor) launch(ctx context.Context, specs []ServiceSpec) (err error) {
+	cfg := s.cfg.OwnerSessionConfig
+	if s.cfg.ExternalOwner {
+		_, err = validateSessionConfig(cfg)
+	} else {
+		s.owner, err = acquireSession(ctx, cfg)
+	}
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("health check returned HTTP %d", resp.StatusCode)
+	if err := ctx.Err(); err != nil || len(specs) == 0 {
+		return err
+	}
+	spec := specs[0]
+	spec.LogRedactor = cmp.Or(spec.LogRedactor, s.cfg.LogRedactor)
+	spec.LogLimitBytes = positiveOr(spec.LogLimitBytes, s.cfg.LogLimitBytes)
+	s.proc, err = startManagedProcess(spec)
+	if err == nil && s.owner != nil {
+		s.owner.record.Children = []int{s.proc.pid}
+		err = s.owner.lock.WriteRecord(s.owner.record)
+	}
+	return err
+}
+
+func (s *Supervisor) markReady() error {
+	if s.owner != nil {
+		if err := s.owner.MarkReady(); err != nil {
+			return err
+		}
+	}
+	s.state = StateReady
+	if s.proc != nil {
+		s.proc.setHealth(StateReady, "")
 	}
 	return nil
+}
+
+func (s *Supervisor) WaitReady(ctx context.Context, check func(context.Context) (bool, error)) error {
+	s.mu.Lock()
+	p := s.proc
+	s.mu.Unlock()
+	if err := WaitReady(ctx, p, check, 0, s.cfg.ReadyPollInterval, p != nil && p.spec.AllowCleanExit); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.stopping && s.state == StateStarting {
+		return s.markReady()
+	}
+	return nil
+}
+
+func (s *Supervisor) watch(p *ManagedProcess) {
+	var failures int
+	var logPath string
+	if p != nil {
+		logPath = filepath.Clean(p.spec.LogPath)
+	}
+	s.cancelMonitor, s.monitorDone = monitor(s.cfg.MonitorInterval, func(ctx context.Context) {
+		trimLogs(s.cfg.OwnerSessionConfig, logPath)
+		if p == nil {
+			return
+		}
+		spec := p.spec
+		_ = spec.LogRedactor.TrimServiceLog(spec.LogPath, spec.LogLimitBytes)
+		if spec.HealthCheck == nil || isChannelClosed(p.done) && !spec.AllowCleanExit {
+			return
+		}
+		probe, cancel := context.WithTimeout(ctx, positiveOr(s.cfg.HealthTimeout, time.Second))
+		err := spec.HealthCheck(probe)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			failures++
+			if failures >= 3 {
+				p.setHealth(StateDegraded, spec.LogRedactor.RedactLine(err.Error()))
+			}
+			return
+		}
+		failures = 0
+		p.setHealth(StateReady, "")
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !s.stopping && s.state == StateStarting {
+			_ = s.markReady()
+		}
+	})
+}
+
+func (s *Supervisor) Stop(ctx context.Context) error {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	s.MarkStopping()
+	if s.monitorDone != nil {
+		<-s.monitorDone
+	}
+	s.mu.Lock()
+	p, owner := s.proc, s.owner
+	s.mu.Unlock()
+	if p != nil {
+		if err := p.StopGroup(ctx, p.spec.StopGrace, p.spec.KillWait); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state, s.proc, s.owner = StateStopped, nil, nil
+	if owner != nil {
+		return owner.Stop()
+	}
+	return nil
+}
+
+func (s *Supervisor) Snapshot() SupervisorSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := SupervisorSnapshot{State: s.state, Services: []ServiceStatus{}}
+	if s.state == StateStarting {
+		out.Phase = "starting"
+	} else if s.state == StateReady {
+		out.Phase = s.cfg.PhaseOnReady
+	}
+	if s.owner != nil {
+		out.OwnerPID = s.owner.record.PID
+	}
+	if s.proc != nil {
+		st := s.proc.Status()
+		out.Services = append(out.Services, st)
+		out.OwnerPID = cmp.Or(out.OwnerPID, st.PID)
+		if st.State == StateExited || st.State == StateDegraded {
+			out.State = st.State
+		}
+	}
+	return out
 }

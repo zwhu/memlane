@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -59,12 +61,16 @@ func TestDaemonOwnerConfigDualFilenameAndUnifiedCodec(t *testing.T) {
 	if fcfg.PhaseOnReady != "first_install_setup" {
 		t.Fatalf("unexpected first-install phase: %q", fcfg.PhaseOnReady)
 	}
-	sup := daemon.New(fcfg)
-	require(t, sup.StartOwner(context.Background()))
-	defer func() { _ = sup.Stop(context.Background()) }()
+	owner, err := daemon.AcquireOwnerSession(context.Background(), fcfg)
+	require(t, err)
+	t.Cleanup(func() { require(t, owner.Stop()) })
+	require(t, owner.MarkReady())
 
 	read, _, err := owners.ReadOwnerRecord(firstStore)
 	require(t, err)
+	if read.Phase != fcfg.PhaseOnReady {
+		t.Fatalf("unexpected first-install receipt phase: %q", read.Phase)
+	}
 	if read.ServiceURL != "" || read.CompletionURL != firstCfg.GatewayURL || read.ProjectControlURL != firstCfg.GatewayURL {
 		t.Fatalf("unexpected first-install owner endpoints: service=%q completion=%q project control=%q", read.ServiceURL, read.CompletionURL, read.ProjectControlURL)
 	}
@@ -83,15 +89,15 @@ func TestDaemonOwnerConfigDualFilenameAndUnifiedCodec(t *testing.T) {
 
 func TestCleanupStaleDaemonRunDirsPreservesActiveDirs(t *testing.T) {
 	storeRoot := t.TempDir()
-	stale1, err := canonicalStoreRuntimeDir(storeRoot, "memlane-engine-")
+	stale1, err := canonicalStoreRuntimeDir(storeRoot)
 	require(t, err)
-	stale2, err := canonicalStoreRuntimeDir(storeRoot, "memlane-completion-")
+	stale2, err := canonicalStoreRuntimeDir(storeRoot)
 	require(t, err)
-	activeCompletion, err := canonicalStoreRuntimeDir(storeRoot, "memlane-completion-")
+	activeCompletion, err := canonicalStoreRuntimeDir(storeRoot)
 	require(t, err)
-	activeCode, err := canonicalStoreRuntimeDir(storeRoot, "memlane-engine-code-")
+	activeCode, err := canonicalStoreRuntimeDir(storeRoot)
 	require(t, err)
-	activeEngine, err := canonicalStoreRuntimeDir(storeRoot, "memlane-engine-")
+	activeEngine, err := canonicalStoreRuntimeDir(storeRoot)
 	require(t, err)
 
 	cleanupStaleDaemonRunDirs(storeRoot, activeCompletion, activeCode, activeEngine)
@@ -117,7 +123,7 @@ func TestDaemonRunSymlinkTraversalBlockedAndPrefixScoped(t *testing.T) {
 	storeWithSymlinkBase := t.TempDir()
 	require(t, os.MkdirAll(filepath.Join(storeWithSymlinkBase, "cache"), 0o700))
 	require(t, os.Symlink(outside, filepath.Join(storeWithSymlinkBase, "cache", "daemon-run")))
-	if _, err := canonicalStoreRuntimeDir(storeWithSymlinkBase, "memlane-engine-"); err == nil {
+	if _, err := canonicalStoreRuntimeDir(storeWithSymlinkBase); err == nil {
 		t.Fatal("expected canonicalStoreRuntimeDir to reject symlinked daemon-run base")
 	}
 	cleanupStaleDaemonRunDirs(storeWithSymlinkBase)
@@ -129,11 +135,11 @@ func TestDaemonRunSymlinkTraversalBlockedAndPrefixScoped(t *testing.T) {
 	store := t.TempDir()
 	base := filepath.Join(store, "cache", "daemon-run")
 	require(t, os.MkdirAll(base, 0o700))
-	symlinkEntry := filepath.Join(base, "memlane-engine-symlink")
+	symlinkEntry := filepath.Join(base, "memlane-completion-symlink")
 	require(t, os.Symlink(outside, symlinkEntry))
 	unmanagedDir := filepath.Join(base, "user-custom-dir")
 	require(t, os.MkdirAll(unmanagedDir, 0o700))
-	staleManaged := filepath.Join(base, "memlane-engine-stale123")
+	staleManaged := filepath.Join(base, "memlane-completion-stale123")
 	require(t, os.MkdirAll(staleManaged, 0o700))
 
 	cleanupStaleDaemonRunDirs(store)
@@ -172,7 +178,7 @@ func TestGatewayReadyForOwnerRejectsForeignOwnerPID(t *testing.T) {
 				resp["owner_pid"] = 7777
 			}
 			_ = json.NewEncoder(w).Encode(resp)
-		case "/v1/runtime/monitor":
+		case "/api/runtime/monitor":
 			if monitorPID == 0 {
 				http.NotFound(w, r)
 				return
@@ -195,7 +201,7 @@ func TestGatewayReadyForOwnerRejectsForeignOwnerPID(t *testing.T) {
 		t.Fatal("expected gatewayReadyForOwner to accept matching owner_pid")
 	}
 
-	// Legacy /api/health omitting owner_pid must fall back to /v1/runtime/monitor and reject if missing/mismatched.
+	// Legacy /api/health omitting owner_pid must fall back to /api/runtime/monitor and reject if missing/mismatched.
 	includeHealthPID = false
 	monitorPID = 0
 	if gatewayReadyForOwner(context.Background(), cfg, 7777) {
@@ -353,7 +359,7 @@ func TestCanonicalStoreRuntimeDirResolvesSymlinkedStoreAndIgnoresTMPDIR(t *testi
 	require(t, os.MkdirAll(ephemeralTmp, 0o700))
 	t.Setenv("TMPDIR", ephemeralTmp)
 
-	dir, err := canonicalStoreRuntimeDir(linkStore, "memlane-engine-code-")
+	dir, err := canonicalStoreRuntimeDir(linkStore)
 	require(t, err)
 	defer func() {
 		if rmErr := os.RemoveAll(dir); rmErr != nil {
@@ -380,14 +386,13 @@ func TestResolveDetachedExecutableStagesEphemeralBinary(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	t.Setenv("MEMLANE_STATE_DIR", stateDir)
-	storeRoot := filepath.Join(root, "store")
 	ephemeralDir := filepath.Join(root, "memlane-task-xyz", "go-build123", "b001", "exe")
 	require(t, os.MkdirAll(ephemeralDir, 0o700))
 	ephemeralBin := filepath.Join(ephemeralDir, "memlane")
 	payload := []byte("#!/bin/sh\necho ok\n")
 	require(t, os.WriteFile(ephemeralBin, payload, 0o700))
 
-	staged, err := resolveDetachedExecutable(storeRoot, ephemeralBin)
+	staged, err := resolveDetachedExecutable(ephemeralBin)
 	require(t, err)
 	if staged == ephemeralBin {
 		t.Fatalf("expected ephemeral binary %q to be staged persistently", ephemeralBin)
@@ -403,13 +408,18 @@ func TestResolveDetachedExecutableStagesEphemeralBinary(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(devRoot, "Memlane.app", "Contents", "Info.plist")); err != nil {
 			t.Fatalf("expected Info.plist in staged dev bundle: %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(devRoot, "Memlane.app", "Contents", "Resources", "AppIcon.icns")); err != nil {
-			t.Fatalf("expected AppIcon.icns in staged dev bundle: %v", err)
+		icon, err := os.ReadFile(filepath.Join(devRoot, "Memlane.app", "Contents", "Resources", "AppIcon.icns"))
+		require(t, err)
+		if len(icon) < 16 || string(icon[:4]) != "icns" || string(icon[8:12]) != "ic10" ||
+			int(binary.BigEndian.Uint32(icon[4:8])) != len(icon) ||
+			int(binary.BigEndian.Uint32(icon[12:16])) != len(icon)-8 ||
+			!bytes.Equal(icon[16:], memlane.AppIconPNG) {
+			t.Fatal("staged AppIcon.icns must contain the embedded PNG in a complete ic10 chunk")
 		}
 	}
 
 	// Re-resolving identical payload reuses staged binary cleanly.
-	stagedAgain, err := resolveDetachedExecutable(storeRoot, ephemeralBin)
+	stagedAgain, err := resolveDetachedExecutable(ephemeralBin)
 	require(t, err)
 	if stagedAgain != staged {
 		t.Fatalf("expected stable staged path %q, got %q", staged, stagedAgain)
@@ -417,7 +427,7 @@ func TestResolveDetachedExecutableStagesEphemeralBinary(t *testing.T) {
 
 	// Non-ephemeral binary outside temp/go-build is returned as-is.
 	stableBin := filepath.Join("/usr/local/bin", "memlane")
-	gotStable, err := resolveDetachedExecutable(storeRoot, stableBin)
+	gotStable, err := resolveDetachedExecutable(stableBin)
 	require(t, err)
 	if gotStable != stableBin {
 		t.Fatalf("expected stable binary %q unchanged, got %q", stableBin, gotStable)

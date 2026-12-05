@@ -235,7 +235,7 @@ func TestDevStagedExecutableIsolationDoesNotTouchStoreCacheOrBinding(t *testing.
 	require(t, os.WriteFile(ephemeralSrc, []byte("#!/bin/sh\necho ok\n"), 0o700))
 
 	t.Setenv("MEMLANE_STATE_DIR", stateDir)
-	staged, err := resolveDetachedExecutable(store, ephemeralSrc)
+	staged, err := resolveDetachedExecutable(ephemeralSrc)
 	if err != nil {
 		t.Fatalf("resolveDetachedExecutable failed: %v", err)
 	}
