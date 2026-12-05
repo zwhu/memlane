@@ -95,25 +95,6 @@ export function hitTestEntity(
   return best;
 }
 
-// CLO-606's agent marker (businessAgentPresence.ts) — a comfortable minimum
-// screen-space target, converted to world units the same way
-// ENTITY_HIT_RADIUS_PX is. It is a FLOOR, not the target itself: the marker
-// pulses and grows an emphasis ring, and past k≈4.6 its drawn radius alone
-// overtakes this, so the caller passes what it actually drew.
-const AGENT_MARKER_MIN_HIT_RADIUS_PX = 14;
-
-export function hitTestAgentMarker(
-  markerWorld: { x: number; y: number },
-  offsetX: number,
-  offsetY: number,
-  transform: Transform,
-  drawnRadiusWorld: number,
-): boolean {
-  const [mx, my] = worldPoint(offsetX, offsetY, transform);
-  const threshold = Math.max(AGENT_MARKER_MIN_HIT_RADIUS_PX / transform.k, drawnRadiusWorld);
-  return Math.hypot(markerWorld.x - mx, markerWorld.y - my) < threshold;
-}
-
 // Shared by hover and click (customer_tutorial.html:6567 mousemove, :6269
 // click) — the click handler in the export does no picking of its own, so a
 // real implementation reuses this rather than adding new distance math.

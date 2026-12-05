@@ -1,8 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
-import { MantineProvider } from '@mantine/core';
-import '@mantine/core/styles.css';
+import './app.css';
 import BusinessGraphCanvas from '@/modules/business/canvas/BusinessGraphCanvas';
 import type { BusinessCanvasHandle } from '@/modules/business/canvas/BusinessCanvas';
 import type { Spotlight } from '@/modules/business/canvas/businessDraw';
@@ -77,8 +76,8 @@ function Graph({frame}: {frame: Frame}) {
 function App() {
   const [frame, setFrame] = useState<Frame | null>(null);
   renderFrame = setFrame;
-  return <MantineProvider forceColorScheme="dark">{frame ? <Graph key={[frame.project,frame.instance,frame.dataset].join(':')} frame={frame}/>
-    : <div className="host-status">等待当前项目的官方图谱</div>}</MantineProvider>;
+  return frame ? <Graph key={[frame.project,frame.instance,frame.dataset].join(':')} frame={frame}/>
+    : <div className="host-status">等待当前项目的官方图谱</div>;
 }
 flushSync(() => createRoot(document.getElementById('root')!).render(<App/>));
 window.memlaneOfficialGraph = {

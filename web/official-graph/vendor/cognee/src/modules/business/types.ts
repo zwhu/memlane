@@ -12,8 +12,6 @@
 export interface BusinessGraphNode {
   id: string;
   name?: string;
-  // Retained when a structured row's content-derived wire name is shortened.
-  originalName?: string;
   type?: string;
   // 'entity' | 'document' | 'chunk' | 'summary' | 'context' | 'type' | 'other'
   stage?: string;
@@ -61,25 +59,5 @@ export interface VisualizationPayload {
   nodes: BusinessGraphNode[];
   links: BusinessGraphLink[];
   color_maps: Record<string, Record<string, string>>;
-  search_events?: SessionEvent[];
   [key: string]: unknown;
-}
-
-// GET /v1/visualize/brains-summary value shape — one per dataset the caller
-// can read, built from relational metadata rather than a graph read, so it
-// carries no nodes or links at all (COG-6258). node_count covers the whole
-// graph as of the dataset's latest cognify run, not only entity nodes, and
-// is 0 for a dataset that has never been cognified.
-export interface BrainSummary {
-  name: string;
-  source_names: string[];
-  node_count: number;
-  node_set_colors: Record<string, string>;
-}
-
-export type BrainsSummaryPayload = Record<string, BrainSummary>;
-
-export interface LiveEventsPayload {
-  events: SessionEvent[];
-  cursor: string | null;
 }

@@ -1,12 +1,10 @@
-import { CODE_NODE_TYPES } from "./codeGraph";
-
 // What the canvas, the minimap and the rails paint a node, a type or a source
 // with. Every layer asks this instead of reading BrainState.setColor itself:
 // the rule "fill = the source's color" used to be written separately in five
 // canvas files, so adding a second encoding (category) meant an if/else in
 // each of them. Inputs are set NAMES (setsOf already resolves a node's sets),
 // which keeps this module free of any node shape and of computeBrainState.
-export type ColorMode = "type" | "source";
+export type ColorMode = "source";
 
 export interface ColorEncoding {
   // A code entity is painted by its code type; everything else by its source
@@ -46,20 +44,6 @@ export const CODE_TYPE_COLORS: Record<string, string> = {
   CodeRepository: "#bd4d00",
 };
 
-// The colors the biggest entity types of a dataset take, in rank order. They
-// are the validated ring of eight on the canvas color (#0E1526): consecutive
-// ranks are ring neighbours, which are the pairs that differ for color-vision
-// deficiency (worst neighbour dE 16.8) and for full-color readers (19.4).
-// None is near the reserved amber, cyan or green.
-export const TYPE_PALETTE = [
-  "#0a72da", "#e55551", "#7a7af5", "#c43766", "#8654cc", "#768b09", "#cb5ab7", "#bd4d00",
-];
-// Types past the palette, and entities with no resolved type, stay in one
-// muted tone: eight colors is as many as a reader can tell apart.
-export const TYPE_TAIL_COLOR = "#5B6880";
-// The bucket entities with no resolved type fall into (see buildTypeLayer).
-export const UNTYPED_BUCKET = "other";
-
 // Color maps are keyed by names an LLM chose (entity types) or a user typed
 // (sources), and a plain object answers "constructor" or "toString" with an
 // inherited function. Only own keys count.
@@ -73,26 +57,6 @@ export const SOURCE_FALLBACK_COLOR = "#7E8CA6";
 // agent); an entity that spans sources or carries agent session memory is
 // ringed in neutral white instead.
 const BRIDGE_RING_COLOR = "#E9EEF6";
-
-export interface TypeCount {
-  name: string;
-  count: number;
-}
-
-// Biggest types first take the palette in order. Colors follow rank inside one
-// dataset, so the same type can differ between datasets. Every code type is
-// left out, including the ones with no palette entry of their own: they would
-// take the top slots on a code dataset and land on colors the code palette
-// already uses. The untyped bucket never takes a color either.
-export function assignTypeColors(types: TypeCount[]): Record<string, string> {
-  return Object.fromEntries(
-    types
-      .filter((t) => t.name !== UNTYPED_BUCKET && !CODE_NODE_TYPES.has(t.name))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-      .slice(0, TYPE_PALETTE.length)
-      .map((t, i) => [t.name, TYPE_PALETTE[i]]),
-  );
-}
 
 export function createSourceEncoding(
   setColor: Record<string, string>,
@@ -124,38 +88,6 @@ export function createSourceEncoding(
     },
     sourceColor(name) {
       return colorOr(name, SOURCE_FALLBACK_COLOR);
-    },
-  };
-}
-
-// The type-mode counterpart: an entity is painted by its entity type (the
-// biggest types get a color each, the tail a shared muted tone) and sources
-// are neutral. Code keeps its own palette, and a ring still marks an entity
-// that spans sources or carries session memory.
-export function createTypeEncoding(
-  typeColors: Record<string, string>,
-  isSessionSet: (name: string) => boolean,
-): ColorEncoding {
-  const typeColor = (type: string | undefined): string =>
-    own(CODE_TYPE_COLORS, type) || own(typeColors, type) || TYPE_TAIL_COLOR;
-  const sourcesOf = (sets: string[]): string[] => sets.filter((s) => !isSessionSet(s));
-
-  return {
-    entityFill(_sets, type) {
-      return typeColor(type);
-    },
-    entityRing(sets) {
-      const sources = sourcesOf(sets);
-      return sources.length > 1 || sets.length > sources.length ? BRIDGE_RING_COLOR : null;
-    },
-    documentFill() {
-      return SOURCE_FALLBACK_COLOR;
-    },
-    typeFill(_memberSets, _focusSets, typeName) {
-      return typeColor(typeName);
-    },
-    sourceColor() {
-      return SOURCE_FALLBACK_COLOR;
     },
   };
 }

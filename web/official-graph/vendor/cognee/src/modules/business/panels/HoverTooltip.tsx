@@ -3,7 +3,6 @@
 import type { SceneHit } from "../canvas/businessHitTest";
 import { setsOf } from "../computeBrainState";
 import { codeDisplayName } from "../codeGraph";
-import { structuredTypeName } from "@/modules/business/structuredGraph";
 
 interface HoverTooltipProps {
   hit: SceneHit;
@@ -69,7 +68,7 @@ export default function HoverTooltip({ hit, docCount, connectionCount, x, y, con
       )}
       <br />
       <span className="text-[#7E8CA6]">
-        {structuredTypeName(entity) || entity.type || ""}
+        {entity.type || ""}
         {sets.length ? ` · from ${sets.join(", ")}` : ""}
         {docCount ? ` · seen in ${docCount} places` : ""}
         {connectionCount ? ` · ${connectionCount} connection${connectionCount === 1 ? "" : "s"}` : ""}

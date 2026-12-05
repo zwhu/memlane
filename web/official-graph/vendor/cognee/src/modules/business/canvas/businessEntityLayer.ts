@@ -1,4 +1,3 @@
-import { traceStructuredShape } from "@/modules/business/structuredGraphStyle";
 import type { BusinessEntity } from "../sceneTypes";
 import { setsOf } from "../computeBrainState";
 import { codeDisplayName, isCodeNode } from "../codeGraph";
@@ -139,7 +138,6 @@ const CODE_SQUARE_SIDE = 1.75;
 const CODE_SQUARE_CORNER = 0.3;
 
 function traceEntityShape(ctx: CanvasRenderingContext2D, n: BusinessEntity, x: number, y: number, r: number): void {
-  if (traceStructuredShape(ctx, n, x, y, r)) return;
   if (!isCodeNode(n)) {
     ctx.arc(x, y, r, 0, Math.PI * 2);
     return;
@@ -253,26 +251,7 @@ export function drawEntities(
       ctx.lineWidth = 1.6 / state.transform.k;
       ctx.stroke();
     }
-    // A dashed cyan ring marks an entity that has EVER answered a live
-    // search, pulled from the whole session's accumulated event log
-    // (useBusinessLiveUpdates' answeredIds) — a lasting "this has been
-    // useful" fact, unlike the amber spotlight ring above which only shows
-    // for the current 9s window. Gated to L1+ so the model layer's
-    // crossfade (L0) doesn't pick up yet another ring on top of type nodes.
-    if (state.level >= 1 && state.answeredIds.has(n.id)) {
-      ctx.beginPath();
-      ctx.arc(n.x, n.y, r + 1.4 / state.transform.k, 0, Math.PI * 2);
-      ctx.setLineDash([2.4 / state.transform.k, 2 / state.transform.k]);
-      ctx.strokeStyle = "rgba(67,217,232,0.85)";
-      ctx.lineWidth = 1.4 / state.transform.k;
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-    // A tight dashed ring flags a record with no semantic links at all —
-    // new in this port, a data-quality signal source has no equivalent
-    // for. Gated to L1+ like the answered-ring, at a distinct radius so
-    // the two dashed rings never coincide on the same never-answered,
-    // never-connected record.
+    // A tight dashed ring flags a record with no semantic links at all.
     if (state.level >= 1 && !connectedIds.has(n.id)) {
       ctx.beginPath();
       ctx.arc(n.x, n.y, r + 0.7 / state.transform.k, 0, Math.PI * 2);

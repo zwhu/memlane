@@ -5,9 +5,7 @@ import { topImportanceCut } from "./canvas/businessEntityLayer";
 import { computeConnectedIds } from "./canvas/businessGraphFocus";
 import { isCodeNode, normalizeCodeNodes } from "./codeGraph";
 import { endId } from "./linkEndpoint";
-import { normalizeStructuredNodes, structuredTypeName } from "./structuredGraph";
-import { groupStructuredSources } from "./structuredSources";
-import { assignTypeColors, createSourceEncoding, createTypeEncoding } from "./colorEncoding";
+import { createSourceEncoding } from "./colorEncoding";
 import { resolveLayoutGroups } from "./layoutGroups";
 import { buildLayoutAnchors } from "./layoutAnchors";
 
@@ -186,8 +184,6 @@ function buildTypeLayer(
   function typeOf(id: string): string {
     if (typeName[id]) return typeName[id];
     const node = byId[id];
-    const structuredType = node && structuredTypeName(node);
-    if (structuredType) return structuredType;
     if (node && isCodeNode(node) && node.entity_type) return node.entity_type;
     return "other";
   }
@@ -215,45 +211,6 @@ function buildTypeLayer(
   return { typeNodes: Object.values(buckets), typeLinks: Object.values(links2), entityType };
 }
 
-const HUB_MIN_DEGREE = 2;
-
-// The graph-dashboard "single point of failure" callout: whichever entity
-// carries the most connections, and how many distinct sources those
-// connections span. Below HUB_MIN_DEGREE the number is noise (any entity
-// with one link "wins" by default on a sparse graph), so this returns null
-// rather than surface a meaningless hub.
-function computeHubInsight(
-  semanticLinks: SemanticLink[],
-  byId: Record<string, BusinessGraphNode>,
-): BrainState["hub"] {
-  const degree: Record<string, number> = {};
-  const touchedSets: Record<string, Set<string>> = {};
-  semanticLinks.forEach((l) => {
-    const sSets = setsOf(byId[l._sid] || ({} as BusinessGraphNode));
-    const tSets = setsOf(byId[l._tid] || ({} as BusinessGraphNode));
-    [l._sid, l._tid].forEach((id) => {
-      degree[id] = (degree[id] || 0) + 1;
-      const bucket = (touchedSets[id] = touchedSets[id] || new Set());
-      sSets.forEach((s) => bucket.add(s));
-      tSets.forEach((s) => bucket.add(s));
-    });
-  });
-  let bestId: string | null = null;
-  let bestDegree = 0;
-  Object.entries(degree).forEach(([id, d]) => {
-    if (d > bestDegree) { bestDegree = d; bestId = id; }
-  });
-  if (!bestId || bestDegree < HUB_MIN_DEGREE) return null;
-  const node = byId[bestId];
-  if (!node?.name) return null;
-  return {
-    entityId: bestId,
-    name: String(node.name),
-    degree: bestDegree,
-    sourceCount: touchedSets[bestId]?.size || 0,
-  };
-}
-
 // Everything the canvas needs about ONE brain, computed from that brain's own
 // node/link arrays — switching brains (or toggling a layer) is just calling
 // this again with a different merged input.
@@ -262,9 +219,7 @@ export function computeBrainState(
   linksArr: BusinessGraphLink[],
   colorsMap?: Record<string, string>,
 ): BrainState {
-  // Code and structured data have no LLM entity stage. Normalize before
-  // deriving the scene so the canvas, filters and empty state agree.
-  const nodes = normalizeStructuredNodes(normalizeCodeNodes(groupStructuredSources(nodesArr, linksArr)));
+  const nodes = normalizeCodeNodes(nodesArr);
   const byId: Record<string, BusinessGraphNode> = {};
   nodes.forEach((n) => { byId[n.id] = n; });
   const links = withEndpointIds(linksArr);
@@ -280,19 +235,10 @@ export function computeBrainState(
   const sourceNames = deriveSourceNames(nodes, entities);
   const setColor = buildSourceColors(sourceNames, sessionSetNodes, colorsMap);
 
-  // graphLinks is what the canvas draws and navigates: semantic edges plus
-  // any edge touching a structured node, because their wiring is mostly
-  // structural (is_row_of, is_part_of) and would otherwise drop out, leaving
-  // a structured node's neighbours unreachable. semanticLinks, which feeds
-  // insights, drops every structured endpoint: a table is linked to each of
-  // its rows, and that is schema, not a business relationship.
   const graphLinks = links.filter((l) =>
     byId[l._sid]?.stage === "entity" && byId[l._tid]?.stage === "entity" &&
-    (l.edge_class === "semantic" ||
-      structuredTypeName(byId[l._sid]) || structuredTypeName(byId[l._tid]))) as SemanticLink[];
-  const semanticLinks = graphLinks.filter((l) =>
-    l.edge_class === "semantic" &&
-    !structuredTypeName(byId[l._sid]) && !structuredTypeName(byId[l._tid]));
+    l.edge_class === "semantic") as SemanticLink[];
+  const semanticLinks = graphLinks;
   semanticLinks.forEach((l) => {
     const a = setsOf(byId[l._sid]), b = setsOf(byId[l._tid]);
     l._bridge = a.length > 0 && b.length > 0 && !a.some((s) => b.includes(s));
@@ -345,10 +291,6 @@ export function computeBrainState(
     sessionSetNames: Object.keys(setColor).filter(isSessionSetName),
     encodings: {
       source: createSourceEncoding(setColor, isSessionSetName),
-      type: createTypeEncoding(
-        assignTypeColors(typeNodes.map((t) => ({ name: t.name, count: t.members.length }))),
-        isSessionSetName,
-      ),
     },
     setEntityCount: countBySet(entities),
     setDocCount: countBySet(docs),
@@ -366,6 +308,5 @@ export function computeBrainState(
     plumbingEntityId,
     importanceCut: topImportanceCut(entities),
     connectedIds: computeConnectedIds(graphLinks),
-    hub: computeHubInsight(semanticLinks, byId),
   };
 }
