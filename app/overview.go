@@ -110,47 +110,6 @@ func overviewProjects(c Config) []Project {
 	return result
 }
 
-func (c Client) overviewActivity(ctx context.Context, want int) ([]overviewEvent, bool, error) {
-	projects := overviewProjects(c.Config)
-	if len(projects) == 0 {
-		return nil, false, nil
-	}
-	control, ok := c.controlClient()
-	if !ok {
-		return nil, false, fmt.Errorf("本地网关尚未配置")
-	}
-	pageSize, rows, known := min(500, max(100, want*5)), []activityRow{}, map[string]bool{}
-	for offset := 0; offset <= 100000; {
-		page, err := control.pipelineRuns(ctx, "", pageSize, offset)
-		if err != nil {
-			return nil, false, err
-		}
-		rows = append(rows, page...)
-		for _, r := range page {
-			if r.Run != "" {
-				known[r.Run] = true
-			}
-		}
-		events := aggregateActivity(rows, projects)
-		unresolved := false
-		for _, r := range rows {
-			if r.Parent != "" && !known[r.Parent] {
-				unresolved = true
-				break
-			}
-		}
-		if len(page) < pageSize || (len(events) > want && !unresolved) {
-			more := len(events) > want || len(page) == pageSize
-			if len(events) > want {
-				events = events[:want]
-			}
-			return events, more, nil
-		}
-		offset += len(page)
-	}
-	return nil, false, fmt.Errorf("活动分页未读完")
-}
-
 func (a *App) OnWindowFocus() {
 	if a.windowInactive || a.windowHidden {
 		a.SetWindowActive(true)

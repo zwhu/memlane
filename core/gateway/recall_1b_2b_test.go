@@ -14,7 +14,7 @@ func TestFormatRecentArchiveBudgetAndOversizedLatestTurn(t *testing.T) {
 	oversized := []archivedSessionQA{
 		{
 			EntryID: "e-big",
-			QA: engine.SessionQA{
+			QA: sessionQA{
 				Question: strings.Repeat("问", 1200),
 				Answer:   strings.Repeat("答", 3000),
 			},
@@ -33,9 +33,9 @@ func TestFormatRecentArchiveBudgetAndOversizedLatestTurn(t *testing.T) {
 
 	// Multi-turn exceeding budget keeps newest turns and renders chronologically (old -> new).
 	multi := []archivedSessionQA{
-		{EntryID: "e-3", QA: engine.SessionQA{Question: "TURN_NEWEST", Answer: strings.Repeat("c", 700)}},
-		{EntryID: "e-2", QA: engine.SessionQA{Question: "TURN_MIDDLE", Answer: strings.Repeat("b", 700)}},
-		{EntryID: "e-1", QA: engine.SessionQA{Question: "TURN_OLDEST", Answer: strings.Repeat("a", 700)}},
+		{EntryID: "e-3", QA: sessionQA{Question: "TURN_NEWEST", Answer: strings.Repeat("c", 700)}},
+		{EntryID: "e-2", QA: sessionQA{Question: "TURN_MIDDLE", Answer: strings.Repeat("b", 700)}},
+		{EntryID: "e-1", QA: sessionQA{Question: "TURN_OLDEST", Answer: strings.Repeat("a", 700)}},
 	}
 	outMulti := formatRecentArchiveWithBudget(multi, 1600)
 	if !strings.Contains(outMulti, "TURN_NEWEST") || !strings.Contains(outMulti, "TURN_MIDDLE") {

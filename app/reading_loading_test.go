@@ -365,8 +365,8 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 				writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
 			case r.URL.Path == "/api/overview/bootstrap":
 				writeJSON(w, bootstrapResp)
-			case strings.Contains(r.URL.Path, "/pipeline-runs"):
-				_ = writeJSON(w, bootstrapResp.PipelineRuns)
+			case r.URL.Path == "/api/overview/recall-events":
+				_ = writeJSON(w, map[string]any{"items": []any{}, "more": false})
 			default:
 				_ = writeJSON(w, []any{})
 			}

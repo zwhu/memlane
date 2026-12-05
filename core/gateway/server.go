@@ -23,10 +23,8 @@ import (
 )
 
 type Config struct {
-	RawSessionsFromMessages bool // Reserved for callers of the former message-directory rollout.
-	Store                   *domain.Store
-	Unified                 *domain.Store // Fallback for callers that omit Store.
-	Engine                  engine.MemoryEngine
+	Store             *domain.Store
+	Engine            engine.MemoryEngine
 	Models                  engine.ModelController
 	CompletionHandler       http.Handler
 	MCPHandler              http.Handler
@@ -204,8 +202,8 @@ type loopback struct {
 }
 
 func NewServer(cfg Config) (*Server, error) {
-	store := cmp.Or(cfg.Store, cfg.Unified)
-	cfg.Store, cfg.Unified = nil, nil
+	store := cfg.Store
+	cfg.Store = nil
 	if store == nil || cfg.Engine == nil || len(cfg.ManagementToken) < 24 {
 		return nil, errors.New("store, engine and management token of at least 24 bytes required")
 	}
@@ -303,7 +301,6 @@ func (s *Server) routes() http.Handler {
 		{"POST /api/projects/{id}/retry-failures", s.projectRetryHandler(s.inbox.retryKnownFailures, true)},
 		{"POST /api/projects/{id}/reconcile-extractions", s.projectRetryHandler(s.inbox.reconcileUnknownExtractions, true)},
 		{"POST /api/projects/{id}/dismiss-extraction-reminder", s.dismissProjectExtractionReminder},
-		{"GET /api/activity/pipeline-runs", s.listPipelineRuns},
 		{"GET /api/projects/{id}/knowledge", s.knowledge},
 		{"GET /api/datasets/{ds}/documents/{doc}", s.document},
 		{"GET /api/datasets/{ds}/documents/{doc}/body", s.document},

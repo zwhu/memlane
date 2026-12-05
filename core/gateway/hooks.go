@@ -9,7 +9,6 @@ import (
 	"log"
 	"maps"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -462,11 +461,11 @@ func (s *Server) authorizedRecentArchive(ctx context.Context, agent domain.Agent
 	return history, found
 }
 
-func formatArchivedTurn(qa engine.SessionQA) string {
+func formatArchivedTurn(qa sessionQA) string {
 	return "User: " + truncateRunes(qa.Question, 500) + "\nAgent: " + truncateRunes(qa.Answer, 800)
 }
 
-func formatOversizedLatestTurn(qa engine.SessionQA, maxChars int) string {
+func formatOversizedLatestTurn(qa sessionQA, maxChars int) string {
 	const userPrefix, agentPrefix = "User: ", "\nAgent: "
 	const suffix = "… [truncated]"
 	const overhead = len(userPrefix) + len(agentPrefix)
@@ -510,7 +509,7 @@ func formatRecentArchiveWithBudget(history []archivedSessionQA, maxChars int) st
 	return strings.TrimSpace(strings.Join(selected, "\n"))
 }
 
-func (s *Server) resolveCompactQuery(ctx context.Context, agent domain.Agent, sessionID string, scopes []engine.Scope, commonDatasetID string, ownership sessionOwnership, sessionUserID string, archivedHistory []archivedSessionQA, archivePresent bool) string {
+func (s *Server) resolveCompactQuery(_ context.Context, agent domain.Agent, sessionID string, scopes []engine.Scope, commonDatasetID string, ownership sessionOwnership, _ string, archivedHistory []archivedSessionQA, archivePresent bool) string {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" || ownership == sessionOwnershipConflict && len(archivedHistory) == 0 {
 		return ""
@@ -525,38 +524,8 @@ func (s *Server) resolveCompactQuery(ctx context.Context, agent domain.Agent, se
 				return truncateRunes(item.QA.Question, 1000)
 			}
 		}
-		return ""
 	}
-	if ownership != sessionOwnershipAuthorized || sessionUserID == "" {
-		return ""
-	}
-	reader := s.sessionHistoryReader()
-	if reader == nil {
-		return ""
-	}
-	datasetID := ""
-	if datasets := projectScopeDatasets(scopes, commonDatasetID); len(datasets) == 1 {
-		datasetID = datasets[0]
-	}
-	history, err := reader.ReadSessionHistory(ctx, engine.SessionHistoryRequest{
-		DatasetID: datasetID,
-		UserID:    sessionUserID,
-		SessionID: sid,
-		QAOffset:  0,
-		Limit:     20,
-	})
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			log.Printf("gateway recall session history: %s", sanitizeError(err))
-		}
-		return ""
-	}
-	for _, qa := range slices.Backward(history.QAs) {
-		if q := strings.TrimSpace(qa.Question); q != "" {
-			return truncateRunes(q, 1000)
-		}
-	}
-	return truncateRunes(strings.TrimSpace(history.Label), 1000)
+	return ""
 }
 
 func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Agent) {

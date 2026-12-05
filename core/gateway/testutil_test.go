@@ -31,7 +31,6 @@ type fakeEngine struct {
 	remaining                                  time.Duration
 	probe                                      []engine.ProbeRequest
 	apply                                      []engine.ApplyModelRequest
-	local                                      []engine.LocalBodyRef
 	graph                                      []engine.GraphRequest
 	hits                                       []engine.SearchHit
 	probeReply                                 engine.ProbeResult
@@ -159,13 +158,6 @@ func (f *fakeEngine) ProbeModel(_ context.Context, in engine.ProbeRequest) (engi
 	out.Details = map[string]any{"api_key": in.Environment["LLM_API_KEY"]}
 	out.ErrorCode = in.Environment["LLM_API_KEY"]
 	return out, nil
-}
-
-func (f *fakeEngine) ReadLocalBody(_ context.Context, in engine.LocalBodyRef) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.local = append(f.local, in)
-	return "projector body", nil
 }
 
 func seedDefaultActiveGeneration(t *testing.T, store *domain.Store) {

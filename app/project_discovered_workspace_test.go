@@ -582,7 +582,7 @@ func TestDiscoveredWorkspaceMixedSectionsAndHostHistoryAdd(t *testing.T) {
 	}
 
 	srv, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: rawAgentParityEngine{}, ManagementToken: mgmtToken,
+		Store: store, Engine: wireEngine{}, ManagementToken: mgmtToken,
 	})
 	check(err)
 	a := New(Config{ProjectControl: &ProjectControlConfig{

@@ -69,14 +69,10 @@ type zeroDirectStubEngine struct {
 	codeActive   bool
 	codeIndexCnt int
 	commonDocs   map[string]string
-	runs         []engine.PipelineRun
-	histories    map[engine.SessionRef]engine.SessionHistoryResult
 }
 
 var (
-	_ engine.MemoryEngine         = (*zeroDirectStubEngine)(nil)
-	_ engine.ActivityReader       = (*zeroDirectStubEngine)(nil)
-	_ engine.SessionHistoryReader = (*zeroDirectStubEngine)(nil)
+	_ engine.MemoryEngine = (*zeroDirectStubEngine)(nil)
 )
 
 func (e *zeroDirectStubEngine) Health(context.Context) (engine.HealthStatus, error) {
@@ -150,55 +146,6 @@ func (e *zeroDirectStubEngine) Graph(_ context.Context, req engine.GraphRequest)
 	}, nil
 }
 
-func (e *zeroDirectStubEngine) ProjectCodeActivity(_ context.Context, codeDatasetID string) (engine.CodeActivitySnapshot, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	status := "DATASET_PROCESSING_COMPLETED"
-	if e.codeActive {
-		status = "running"
-	}
-	return engine.CodeActivitySnapshot{
-		CodeDatasetID: codeDatasetID,
-		Active:        e.codeActive,
-		Status:        status,
-		RunID:         "code-run-prev",
-	}, nil
-}
-
-func (e *zeroDirectStubEngine) ListPipelineRuns(_ context.Context, q engine.PipelineRunsQuery) ([]engine.PipelineRun, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	out := make([]engine.PipelineRun, 0, len(e.runs))
-	for _, r := range e.runs {
-		if q.DatasetID != "" && r.DatasetID != q.DatasetID {
-			continue
-		}
-		out = append(out, r)
-	}
-	return out, nil
-}
-
-func (e *zeroDirectStubEngine) HydrateSessionsFromCache(_ context.Context, refs []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
-	out := map[engine.SessionRef]engine.SessionCacheInfo{}
-	for _, ref := range refs {
-		if h, ok := e.histories[ref]; ok {
-			out[ref] = engine.SessionCacheInfo{Label: h.Label, MsgCount: len(h.QAs), ToolCalls: len(h.Traces)}
-		}
-	}
-	return out, nil
-}
-
-func (e *zeroDirectStubEngine) ReadSessionHistory(_ context.Context, req engine.SessionHistoryRequest) (engine.SessionHistoryResult, error) {
-	h := e.histories[engine.SessionRef{UserID: req.UserID, SessionID: req.SessionID}]
-	return engine.SessionHistoryResult{
-		Label:     h.Label,
-		MsgCount:  len(h.QAs),
-		ToolCalls: len(h.Traces),
-		QAs:       h.QAs,
-		Traces:    h.Traces,
-	}, nil
-}
-
 func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -236,26 +183,21 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: projectDS, UserID: "u1", AgentID: "codex-1", SessionID: "sess-1",
-		Status: "active", IsTopLevel: true, LastActivityAt: domain.FormatUTCNS(now),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	stub := &zeroDirectStubEngine{
-		runs: []engine.PipelineRun{{
-			ID: "run-row-1", PipelineRunID: "run-1", DatasetID: projectDS,
-			Kind: "pipeline", OperationName: "improve", Outcome: "succeeded",
-			CreatedAt: now.Format(time.RFC3339),
-		}},
-		histories: map[engine.SessionRef]engine.SessionHistoryResult{
-			{UserID: "u1", SessionID: "sess-1"}: {
-				Label: "Gateway session title",
-				QAs:   []engine.SessionQA{{ID: "qa-1", Question: "Q?", Answer: "A."}},
-			},
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "zd-qa-1", UserID: "u1", DatasetID: projectDS, SessionID: "sess-1",
+			MessageID: "qa-1", PayloadSHA256: "zd-qa-1", EntryType: "capture_qa", Status: "pending",
 		},
-	}
+		Inbox: domain.CaptureInboxItem{
+			ID: "zd-qa-1", ProjectID: projectID, DatasetID: projectDS, AgentID: "codex-1",
+			SessionID: "sess-1", MessageID: "qa-1", CaptureKey: "zd-qa-1",
+			Kind: "capture_qa", PayloadJSON: `{"question":"Q?","answer":"A."}`,
+		},
+		Archive: &domain.CaptureArchiveInput{EventAt: domain.FormatUTCNS(now), Title: "Gateway session title", DeliveryPurpose: "qa"},
+	})
+	requireNoErr(t, err)
+
+	stub := &zeroDirectStubEngine{}
 
 	server, err := gateway.NewServer(gateway.Config{
 		Store:           store,
@@ -298,9 +240,11 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	drainReading(t, updates, func() bool { return appInst.access.Loaded })
 	client.Config = cfg
 
-	// 2. Overview activity via gateway GET /api/activity/pipeline-runs.
-	events, _, err := client.overviewActivity(ctx, 10)
-	requiref(t, !(err != nil || len(events) != 1 || events[0].Project != "ZeroDirect"), "overviewActivity via gateway failed: events=%+v err=%v", events, err)
+	// 2. Overview bootstrap & recall activity via gateway (no direct /api/v1/* calls).
+	control, ok := client.controlClient()
+	require(t, ok, "control client unavailable")
+	_, _, err = control.recallEvents(ctx, 10)
+	requireNoErr(t, err)
 
 	// 5. Common memory create, update & delete via gateway /api/common.
 	draft := CommonDraft{Title: "Gateway Pref", Body: "Always use gateway.", Category: "preference"}
@@ -316,7 +260,7 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	}
 
 	// 6. Session history via gateway GET /api/raw-records/session-history.
-	sessItem := Item{ID: "sess-1", Dataset: projectDS, Kind: "会话", Session: &Session{ID: "sess-1", Dataset: projectDS, User: "u1"}}
+	sessItem := Item{ID: "sess-1", Dataset: projectDS, Kind: "会话", Session: &Session{ID: "sess-1", Dataset: projectDS, User: "u1", Agent: "codex-1"}}
 	loadedSess, sessPage, err := client.readSessionHistory(ctx, sessItem)
 	requiref(t, !(err != nil || sessPage == nil || loadedSess.Title != "Gateway session title" || len(sessPage.QAs) != 1), "readSessionHistory via gateway failed: item=%+v page=%+v err=%v", loadedSess, sessPage, err)
 
@@ -345,7 +289,6 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	requiref(t, foundSemantic, "search via gateway missing expected semantic snippet hit: rows=%+v", searchRows)
 
 	// 9. Graph loading via gateway GET /api/graph.
-	control, _ := client.controlClient()
 	apiClient, err := newAppAPIClient(control)
 	requireNoErr(t, err)
 	graphResp, err := apiClient.Graph(ctx, projectID, projectDS, "")

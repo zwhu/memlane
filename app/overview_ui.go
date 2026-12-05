@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -134,39 +133,15 @@ func (a *App) overviewActivityFetcher() func(context.Context) (appoverview.Activ
 	client := a.Client
 	return func(ctx context.Context) (appoverview.ActivityPage, error) {
 		const want = 50
-		var recalls []RecallEvent
-		var recallMore bool
-		var recallErr error
-		var wg sync.WaitGroup
-		if hasControl {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				recalls, recallMore, recallErr = control.recallEvents(ctx, want)
-			}()
+		if !hasControl {
+			return appoverview.ActivityPage{}, errors.New("本地网关尚未配置")
 		}
-		events, more, err := client.overviewActivity(ctx, want)
-		wg.Wait()
-		if readingAuthDenied(recallErr) {
-			return appoverview.ActivityPage{}, recallErr
-		}
+		recalls, recallMore, err := control.recallEvents(ctx, want)
 		if err != nil {
 			return appoverview.ActivityPage{}, err
 		}
-		var recallError string
-		if hasControl && recallErr == nil {
-			var mergedMore bool
-			events, mergedMore = mergeRecallActivity(events, recalls, overviewProjects(client.Config), want)
-			more = more || recallMore || mergedMore
-		} else if hasControl {
-			recallError = "召回明细暂不可用"
-			for i := range events {
-				if events[i].Record.Operation == "recall" && events[i].State == "已完成" {
-					events[i].Title = "召回请求完成 · 明细未读取"
-				}
-			}
-		}
-		return appoverview.ActivityPage{Events: events, More: more, RecallError: recallError}, nil
+		events, mergedMore := mergeRecallActivity(nil, recalls, overviewProjects(client.Config), want)
+		return appoverview.ActivityPage{Events: events, More: recallMore || mergedMore}, nil
 	}
 }
 

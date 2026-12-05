@@ -96,7 +96,7 @@ func TestAnchorForgottenRestoreEndToEnd(t *testing.T) {
 			const management = "test-management-token-only"
 			const agent = "test-agent-token-only"
 			newServer := func() *gateway.Server {
-				srv, err := gateway.NewServer(gateway.Config{Unified: store, Engine: eng, ManagementToken: management, AgentTokens: map[string]string{"agent": agent}})
+				srv, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, ManagementToken: management, AgentTokens: map[string]string{"agent": agent}})
 				check(err)
 				return srv
 			}

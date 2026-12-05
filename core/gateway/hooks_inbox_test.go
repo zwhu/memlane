@@ -569,8 +569,6 @@ type hybridRecallTestEngine struct {
 	*fakeEngine
 	mu           sync.Mutex
 	graphContext *engine.GraphSearchContext
-	history      engine.SessionHistoryResult
-	historyErr   error
 	extractHook  func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error)
 }
 
@@ -600,16 +598,6 @@ func (h *hybridRecallTestEngine) Extract(ctx context.Context, in engine.ExtractR
 		result.CoveredEntryIDs = in.ExpectedEntryIDs
 	}
 	return result, err
-}
-
-func (h *hybridRecallTestEngine) HydrateSessionsFromCache(_ context.Context, _ []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
-	return map[engine.SessionRef]engine.SessionCacheInfo{}, nil
-}
-
-func (h *hybridRecallTestEngine) ReadSessionHistory(_ context.Context, _ engine.SessionHistoryRequest) (engine.SessionHistoryResult, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.history, h.historyErr
 }
 
 func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
@@ -926,20 +914,8 @@ func TestRecallCompactEmptyQueryResolution(t *testing.T) {
 }
 
 func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
-	var eng *hybridRecallTestEngine
-	var historyCalls int
 	s, store, fake := testServer(t, func(cfg *Config) {
-		eng = &hybridRecallTestEngine{
-			fakeEngine: cfg.Engine.(*fakeEngine),
-			history: engine.SessionHistoryResult{
-				Label: "secret history",
-				QAs:   []engine.SessionQA{{ID: "q1", Question: "secret project B prompt", Answer: "secret answer"}},
-			},
-		}
-		cfg.Engine = &countingSessionHistoryEngine{
-			hybridRecallTestEngine: eng,
-			onRead:                 func() { historyCalls++ },
-		}
+		cfg.Engine = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 	})
 	enableToolEvidence(t, store)
 	ctx := context.Background()
@@ -957,17 +933,28 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 	manage(t, s, "PUT", "/api/projects/proj-c/acl/agent", `{"access":"maintain"}`, 200)
 	manage(t, s, "PUT", "/api/common/acl/agent", `{"access":"read"}`, 200)
 
-	// Seed catalog_sessions for unauthorized project B and authorized project p.
+	// Seed catalog_sessions for unauthorized project B and archived session for authorized project p.
 	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
 		DatasetID: "ds-b", SessionID: "sess-b", UserID: "u-owner", SortTSDescKey: -20, IsTopLevel: true,
 	}))
-	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "ds", SessionID: "sess-p-cat", UserID: "u-owner", AgentID: "agent", SortTSDescKey: -10, IsTopLevel: true,
-	}))
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "k-sess-p-cat", UserID: agent.PrincipalID, DatasetID: "ds",
+			SessionID: "sess-p-cat", MessageID: "m-p-cat", PayloadSHA256: "h-p-cat",
+			EntryType: "capture_qa", Status: "pending",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ID: "ib-p-cat", ProjectID: "p", DatasetID: "ds", AgentID: "agent",
+			SessionID: "sess-p-cat", MessageID: "m-p-cat", CaptureKey: "k-sess-p-cat",
+			Kind: "capture_qa", PayloadJSON: `{"question":"archived project p prompt","answer":"archived answer"}`,
+		},
+		Archive: &domain.CaptureArchiveInput{EventAt: domain.NowUTCMicro(), DeliveryPurpose: "qa"},
+	})
+	must(t, err)
 	// Seed session_binding for authorized project p (no catalog_sessions row yet).
 	must(t, store.UpsertSessionBinding(ctx, sessionBindingKey("agent", "sess-p-bound"), "p", 100))
 
-	// 1. Forged session_id belonging to unauthorized project B must NOT enable IncludeSessionContext, store prompt, or call SessionHistoryReader.
+	// 1. Forged session_id belonging to unauthorized project B must NOT enable IncludeSessionContext or store prompt.
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-b","query":"probe","include_session_context":true}`, 200)
 	if len(fake.search) != 2 {
 		t.Fatalf("expected 2 per-scope searches (project+common), got %d", len(fake.search))
@@ -979,14 +966,14 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 	}
 	afterForged := len(fake.search)
 	forgedCompact := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-b","purpose":"compact_restore","include_session_context":true}`, 200)
-	if len(fake.search) != afterForged || forgedCompact["context"] != "" || len(forgedCompact["hits"].([]any)) != 0 || historyCalls != 0 {
-		t.Fatalf("forged project-B compact_restore leaked history or ran search: searches=%d out=%+v historyCalls=%d", len(fake.search), forgedCompact, historyCalls)
+	if len(fake.search) != afterForged || forgedCompact["context"] != "" || len(forgedCompact["hits"].([]any)) != 0 {
+		t.Fatalf("forged project-B compact_restore leaked history or ran search: searches=%d out=%+v", len(fake.search), forgedCompact)
 	}
 
-	// 2. Unbound/unknown session_id (even with PrincipalID set) must NOT enable IncludeSessionContext or SessionHistoryReader.
+	// 2. Unbound/unknown session_id (even with PrincipalID set) must NOT enable IncludeSessionContext.
 	unknownCompact := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-unknown","purpose":"precompact","include_session_context":true}`, 200)
-	if len(fake.search) != afterForged || unknownCompact["context"] != "" || historyCalls != 0 {
-		t.Fatalf("unbound session called SessionHistoryReader or search: searches=%d out=%+v historyCalls=%d", len(fake.search), unknownCompact, historyCalls)
+	if len(fake.search) != afterForged || unknownCompact["context"] != "" {
+		t.Fatalf("unbound session ran compact search: searches=%d out=%+v", len(fake.search), unknownCompact)
 	}
 	beforeUnknown := len(fake.search)
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-unknown","query":"probe","include_session_context":true}`, 200)
@@ -1009,19 +996,18 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 		t.Fatalf("session_bindings authorized session was blocked: %+v", fake.search[beforeBound:])
 	}
 
-	// 4. Authorized session via catalog_sessions allows IncludeSessionContext=true AND SessionHistoryReader.
+	// 4. Authorized archived session resolves query and recent context from archived messages without double-injecting engine session context.
 	beforeCat := len(fake.search)
-	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-p-cat","purpose":"compact_restore","include_session_context":true}`, 200)
+	catCompact := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-p-cat","purpose":"compact_restore","include_session_context":true}`, 200)
 	var sawCatPrimary bool
 	for _, sr := range fake.search[beforeCat:] {
 		if len(sr.Scopes) == 1 && sr.Scopes[0].DatasetID == "ds" &&
-			sr.Filters.IncludeSessionContext && sr.Filters.SessionID == "sess-p-cat" &&
-			sr.Query == "secret project B prompt" {
+			!sr.Filters.IncludeSessionContext && sr.Query == "archived project p prompt" {
 			sawCatPrimary = true
 		}
 	}
-	if historyCalls != 1 || len(fake.search) != beforeCat+2 || !sawCatPrimary {
-		t.Fatalf("catalog_sessions authorized compact_restore failed: historyCalls=%d search=%+v", historyCalls, fake.search[beforeCat:])
+	if len(fake.search) != beforeCat+2 || !sawCatPrimary || !strings.Contains(catCompact["context"].(string), "archived project p prompt") {
+		t.Fatalf("archived authorized compact_restore failed: search=%+v compact=%+v", fake.search[beforeCat:], catCompact)
 	}
 
 	// 5. Prompt recorded under project p must NOT leak into compact_restore or /ingest scoped to project proj-c.
@@ -1057,7 +1043,6 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 		"content":{"origin_function":"Bash"}
 	}`, 202)
 	beforeAttack := len(fake.search)
-	beforeHistory := historyCalls
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-active-b","query":"steal","include_session_context":true}`, 200)
 	if len(fake.search) != beforeAttack+2 {
 		t.Fatalf("expected 2 per-scope searches, got %d", len(fake.search)-beforeAttack)
@@ -1069,8 +1054,8 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 	}
 	afterAttack := len(fake.search)
 	attackCompact := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-active-b","purpose":"compact_restore","include_session_context":true}`, 200)
-	if len(fake.search) != afterAttack || attackCompact["context"] != "" || historyCalls != beforeHistory {
-		t.Fatalf("two-step compact_restore bypass leaked history/prompt: searches=%d out=%+v history=%d", len(fake.search), attackCompact, historyCalls)
+	if len(fake.search) != afterAttack || attackCompact["context"] != "" {
+		t.Fatalf("two-step compact_restore bypass leaked history/prompt: searches=%d out=%+v", len(fake.search), attackCompact)
 	}
 
 	// 7. Cross-agent session_bindings conflict: victim's binding to unauthorized proj-b blocks attacker even with no receipts/catalog rows.
@@ -1104,18 +1089,6 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 	if len(fake.search) != beforeReceiptOnly+2 || !sawReceiptPrimary {
 		t.Fatalf("authorized capture_receipts session was blocked: %+v", fake.search[beforeReceiptOnly:])
 	}
-}
-
-type countingSessionHistoryEngine struct {
-	*hybridRecallTestEngine
-	onRead func()
-}
-
-func (c *countingSessionHistoryEngine) ReadSessionHistory(ctx context.Context, req engine.SessionHistoryRequest) (engine.SessionHistoryResult, error) {
-	if c.onRead != nil {
-		c.onRead()
-	}
-	return c.hybridRecallTestEngine.ReadSessionHistory(ctx, req)
 }
 
 func TestSessionEndUnifiedContract(t *testing.T) {

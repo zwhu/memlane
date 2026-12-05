@@ -81,7 +81,7 @@ func TestGatewayWireParityOverviewRawQARecallHits(t *testing.T) {
 	const token = "wire-parity-raw-qa-recall-token-32"
 	tokenFile := filepath.Join(t.TempDir(), "manager.token")
 	check(os.WriteFile(tokenFile, []byte(token), 0o600))
-	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: wireEngine{}, ManagementToken: token, RawSessionsFromMessages: true})
+	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: wireEngine{}, ManagementToken: token})
 	check(err)
 	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
 	const base = "http://127.0.0.1:61255"
@@ -407,63 +407,6 @@ func TestGatewayWireParity(t *testing.T) {
 
 // wireSessionEngine is a pure engine-agnostic wire stub supplying pre-cleaned
 // session labels and history fixtures so this test focuses strictly on
-// core/gateway JSON wire -> app/api & app/settings decoding -> MyGo ui.NewTester
-// rendering parity. Real Cognee label cleaning (cleanSessionLabel), cache
-// hydration (HydrateSessionsFromCache), and relation projection
-// (SyncCatalog / applySessionRelations) are covered in
-// core/engine/cognee/contract_test.go (arch_guard_test.go forbids importing
-// core/engine/cognee from app/).
-type wireSessionEngine struct {
-	wireEngine
-	histories  map[engine.SessionRef]engine.SessionHistoryResult
-	historyErr map[string]error
-}
-
-var _ engine.SessionHistoryReader = (*wireSessionEngine)(nil)
-
-func (e *wireSessionEngine) HydrateSessionsFromCache(_ context.Context, refs []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
-	out := make(map[engine.SessionRef]engine.SessionCacheInfo, len(refs))
-	for _, ref := range refs {
-		h, ok := e.histories[ref]
-		if !ok && ref.DatasetID != "" {
-			h = e.histories[engine.SessionRef{UserID: ref.UserID, SessionID: ref.SessionID}]
-		}
-		out[ref] = engine.SessionCacheInfo{
-			Label:     h.Label,
-			MsgCount:  len(h.QAs),
-			ToolCalls: len(h.Traces),
-		}
-	}
-	return out, nil
-}
-
-func (e *wireSessionEngine) ReadSessionHistory(_ context.Context, req engine.SessionHistoryRequest) (engine.SessionHistoryResult, error) {
-	if err, ok := e.historyErr[req.SessionID]; ok {
-		return engine.SessionHistoryResult{}, err
-	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 20
-	}
-	h := e.histories[engine.SessionRef{UserID: req.UserID, SessionID: req.SessionID}]
-	res := engine.SessionHistoryResult{
-		Label:     h.Label,
-		MsgCount:  len(h.QAs),
-		ToolCalls: len(h.Traces),
-		QAs:       []engine.SessionQA{},
-		Traces:    []engine.SessionTrace{},
-	}
-	if req.QAOffset < len(h.QAs) {
-		end := min(len(h.QAs), req.QAOffset+limit)
-		res.QAs = append(res.QAs, h.QAs[req.QAOffset:end]...)
-	}
-	if req.TraceOffset < len(h.Traces) {
-		end := min(len(h.Traces), req.TraceOffset+limit)
-		res.Traces = append(res.Traces, h.Traces[req.TraceOffset:end]...)
-	}
-	return res, nil
-}
-
 func TestGatewayWireParityRawRecordsSubagentsAndLabelCleanup(t *testing.T) {
 	ctx := context.Background()
 	check := func(err error) {
@@ -499,77 +442,44 @@ func TestGatewayWireParityRawRecordsSubagentsAndLabelCleanup(t *testing.T) {
 		ID: "antigravity-1", Kind: "antigravity", Name: "Antigravity", DefaultAccess: domain.AccessMaintain,
 	}))
 
-	// Seed projected catalog_sessions directly in SQLite (parent + 2 linked Swarm
-	// workers + 1 orphan subagent); real SyncCatalog/applySessionRelations
-	// projection from session_relations is tested in core/engine/cognee/contract_test.go.
 	baseTime := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	for _, row := range []domain.CatalogSession{
-		{
-			DatasetID: datasetID, UserID: userID, AgentID: "antigravity-1", SessionID: parentSID, Status: "active",
-			StartedAt: domain.FormatUTCNS(baseTime), LastActivityAt: domain.FormatUTCNS(baseTime.Add(4 * time.Minute)),
-			SortTSDescKey: -baseTime.Add(4 * time.Minute).UnixNano(), IsTopLevel: true, ChildCount: 2,
-		},
-		{
-			DatasetID: datasetID, UserID: userID, AgentID: "antigravity-1", SessionID: verifSID, Status: "active",
-			StartedAt: domain.FormatUTCNS(baseTime.Add(time.Minute)), LastActivityAt: domain.FormatUTCNS(baseTime.Add(3 * time.Minute)),
-			SortTSDescKey:   -baseTime.Add(3 * time.Minute).UnixNano(),
-			ParentSessionID: parentSID, RootSessionID: parentSID, SubagentRole: "verifier", NestingDepth: 1, IsTopLevel: false,
-		},
-		{
-			DatasetID: datasetID, UserID: userID, AgentID: "antigravity-1", SessionID: monSID, Status: "active",
-			StartedAt: domain.FormatUTCNS(baseTime.Add(2 * time.Minute)), LastActivityAt: domain.FormatUTCNS(baseTime.Add(2 * time.Minute)),
-			SortTSDescKey:   -baseTime.Add(2 * time.Minute).UnixNano(),
-			ParentSessionID: parentSID, RootSessionID: parentSID, SubagentRole: "monitor", NestingDepth: 1, IsTopLevel: false,
-		},
-		{
-			DatasetID: datasetID, UserID: userID, AgentID: "antigravity-1", SessionID: orphanSID, Status: "active",
-			StartedAt: domain.FormatUTCNS(baseTime), LastActivityAt: domain.FormatUTCNS(baseTime.Add(time.Minute)),
-			SortTSDescKey:   -baseTime.Add(time.Minute).UnixNano(),
-			ParentSessionID: "missing-parent-999", RootSessionID: "missing-parent-999", SubagentRole: "explorer", NestingDepth: 1, IsTopLevel: true,
-		},
-	} {
-		check(store.UpsertCatalogSession(ctx, row))
+	seedArchive := func(key, sid, kind, payload, title, parent, role string, at time.Time) {
+		t.Helper()
+		_, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+			Receipt: domain.CaptureReceipt{
+				CaptureKey: key, UserID: userID, DatasetID: datasetID, SessionID: sid,
+				MessageID: key, PayloadSHA256: key, EntryType: kind, Status: "pending",
+			},
+			Inbox: domain.CaptureInboxItem{
+				ID: key, ProjectID: projectID, DatasetID: datasetID, AgentID: "antigravity-1",
+				SessionID: sid, MessageID: key, CaptureKey: key, Kind: kind, PayloadJSON: payload,
+			},
+			Archive: &domain.CaptureArchiveInput{
+				EventAt: domain.FormatUTCNS(at), Title: title, DeliveryPurpose: "qa",
+				ParentSessionID: parent, SubagentRole: role,
+			},
+		})
+		check(err)
 	}
+	seedArchive("qa-parent-1", parentSID, "capture_qa",
+		`{"question":"/swarm 修复问题","answer":"已完成修复并验证通过"}`, "/swarm 修复问题", "", "", baseTime.Add(4*time.Minute))
+	for i, tool := range []string{"Read", "Grep", "Bash", "Edit", "Bash"} {
+		seedArchive(fmt.Sprintf("%s-t%d", verifSID, i+1), verifSID, "capture_trace",
+			fmt.Sprintf(`{"origin_function":%q,"status":"success","method_params":{"step":%d},"method_return_value":"ok"}`, tool, i+1),
+			"", parentSID, "verifier", baseTime.Add(3*time.Minute+time.Duration(i)*time.Second))
+	}
+	for i, tool := range []string{"Read", "Bash", "Bash"} {
+		seedArchive(fmt.Sprintf("%s-t%d", monSID, i+1), monSID, "capture_trace",
+			fmt.Sprintf(`{"origin_function":%q,"status":"success","method_params":{"step":%d},"method_return_value":"ok"}`, tool, i+1),
+			"", parentSID, "monitor", baseTime.Add(2*time.Minute+time.Duration(i)*time.Second))
+	}
+	seedArchive("orphan-t1", orphanSID, "capture_trace",
+		`{"origin_function":"Glob","status":"success","method_params":{"step":1},"method_return_value":"ok"}`,
+		"", "missing-parent-999", "explorer", baseTime.Add(time.Minute))
 	check(store.UpsertCatalogSyncState(ctx, domain.CatalogSyncState{DatasetID: datasetID, CatalogVersion: "wire-sync-1"}))
 
-	makeTraces := func(sid string, tools []string) []engine.SessionTrace {
-		out := make([]engine.SessionTrace, 0, len(tools))
-		for i, tool := range tools {
-			out = append(out, engine.SessionTrace{
-				ID:     fmt.Sprintf("%s-t%d", sid, i+1),
-				Name:   tool,
-				Status: "success",
-				Params: json.RawMessage(fmt.Sprintf(`{"step":%d}`, i+1)),
-				Result: json.RawMessage(`"ok"`),
-			})
-		}
-		return out
-	}
-
-	eng := &wireSessionEngine{
-		histories: map[engine.SessionRef]engine.SessionHistoryResult{
-			{UserID: userID, SessionID: parentSID}: {
-				Label: "/swarm 修复问题",
-				QAs: []engine.SessionQA{{
-					ID:       "qa-parent-1",
-					Question: "/swarm 修复问题",
-					Answer:   "已完成修复并验证通过",
-				}},
-			},
-			{UserID: userID, SessionID: verifSID}: {
-				Traces: makeTraces(verifSID, []string{"Read", "Grep", "Bash", "Edit", "Bash"}),
-			},
-			{UserID: userID, SessionID: monSID}: {
-				Traces: makeTraces(monSID, []string{"Read", "Bash", "Bash"}),
-			},
-			{UserID: userID, SessionID: orphanSID}: {
-				Traces: makeTraces(orphanSID, []string{"Glob"}),
-			},
-		},
-	}
-
 	server, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: eng, ManagementToken: token,
+		Store: store, Engine: wireEngine{}, ManagementToken: token,
 	})
 	check(err)
 
@@ -1376,7 +1286,7 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 		filepath.Join(home, ".pi", "agent", "settings.json"):               `{"defaultProvider":"deepseek","defaultModel":"deepseek-reasoner","defaultThinkingLevel":"medium"}`,
 		filepath.Join(home, ".trae", "cli", "auth.json"):                   `{"token":"wire-traex-secret-never-leak"}`,
 		filepath.Join(home, ".trae", "traecli.toml"):                       "model = \"doubao-seed-code\"\n",
-		filepath.Join(home, ".trae-cn", "hooks.json"):                      `{"version":1,"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3 '/home/.trae/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py' UserPromptSubmit"}]}]}}`,
+		filepath.Join(home, ".trae-cn", "hooks.json"):                      `{"version":1,"hooks":{"PreCompact":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"/bin/memlane hook trae_ide PreCompact --gateway-url http://127.0.0.1:18174 --key-file /tmp/k","_memlane_managed":"memlane-hook"}]}]}}`,
 		filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"): `{"model":"gemini-2.5-pro"}`,
 	}
 	check(os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o700))
@@ -1752,21 +1662,21 @@ func TestGatewayWireParityMissingSessionHistoryDegradation(t *testing.T) {
 	})
 	check(err)
 
-	eng := &wireSessionEngine{
-		histories: map[engine.SessionRef]engine.SessionHistoryResult{},
-		historyErr: map[string]error{
-			missingSID: os.ErrNotExist,
-			prunedSID:  os.ErrNotExist,
-			brokenSID:  errors.New("sqlite read error"),
-		},
-	}
 	server, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: eng, ManagementToken: token,
+		Store: store, Engine: wireEngine{}, ManagementToken: token,
 	})
 	check(err)
 
 	const gatewayURL = "http://127.0.0.1:61261"
-	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	httpClient := &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/raw-records/session-history" && r.URL.Query().Get("session_id") == brokenSID {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"engine_error","message":"sqlite read error"}`))
+			return
+		}
+		server.Handler().ServeHTTP(w, r)
+	})}
 	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
 	check(err)
 	control := ProjectControlClient{
@@ -1795,14 +1705,7 @@ func TestGatewayWireParityMissingSessionHistoryDegradation(t *testing.T) {
 		t.Fatalf("api.RawSessionHistory pruned session mismatch: %+v", apiPruned)
 	}
 
-	// 2. Real read error returns HTTP 502, NOT masked as empty.
-	if _, err := apiClient.RawSessionHistory(ctx, api.SessionHistoryOptions{
-		DatasetID: datasetID, SessionID: brokenSID, UserID: "owner-1", Limit: 20,
-	}); err == nil {
-		t.Fatal("expected 502 error for broken session cache, got nil")
-	}
-
-	// 3. Desktop UI: jumping from a memory to a missing/pruned source session shows degraded card + session_id + Agent + return button.
+	// 2. Desktop UI: jumping from a memory to a missing/pruned source session shows degraded card + session_id + Agent + return button.
 	a := New(Config{
 		ServiceURL:     gatewayURL,
 		ProjectControl: &ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile},
@@ -2861,16 +2764,6 @@ func (wireNativeCapabilityEngine) Health(context.Context) (engine.HealthStatus, 
 	}, nil
 }
 
-func (wireNativeCapabilityEngine) ProjectCodeActivity(context.Context, string) (engine.CodeActivitySnapshot, error) {
-	return engine.CodeActivitySnapshot{}, engine.ErrUnsupportedCapability
-}
-
-func (wireNativeCapabilityEngine) ListPipelineRuns(context.Context, engine.PipelineRunsQuery) ([]engine.PipelineRun, error) {
-	return nil, nil
-}
-
-var _ engine.ActivityReader = wireNativeCapabilityEngine{}
-
 func TestGatewayWireParityNativeCapabilities(t *testing.T) {
 	ctx := context.Background()
 	check := func(err error) {
@@ -2989,33 +2882,38 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 		SessionID:   rootSessionID,
 		CreatedAtNS: domain.FormatUTCNS(now), CreatedAtRaw: domain.FormatUTCNS(now), ContentHash: "h-opaque",
 	}))
-	check(store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "proj-1-ds", UserID: "user-1", AgentID: opaqueAgentID,
-		SessionID:  rootSessionID,
-		IsTopLevel: true, ChildCount: 1, LastActivityAt: domain.FormatUTCNS(now),
-	}))
-	check(store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "proj-1-ds", UserID: "user-1", AgentID: opaqueAgentID,
-		SessionID: childSessionID, ParentSessionID: rootSessionID, RootSessionID: rootSessionID,
-		LastActivityAt: domain.FormatUTCNS(now),
-	}))
-
-	eng := &wireSessionEngine{
-		histories: map[engine.SessionRef]engine.SessionHistoryResult{
-			{UserID: "user-1", SessionID: rootSessionID}: {
-				Label: "Opaque root session",
-				QAs:   []engine.SessionQA{{ID: "qa-1", Question: "WAL?", Answer: "TRUNCATE"}},
-			},
-			{UserID: "user-1", SessionID: childSessionID}: {
-				Label: "Opaque child session",
-			},
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "opaque-root-qa", UserID: "user-1", DatasetID: "proj-1-ds", SessionID: rootSessionID,
+			MessageID: "qa-1", PayloadSHA256: "opaque-root-qa", EntryType: "capture_qa", Status: "pending",
 		},
-	}
+		Inbox: domain.CaptureInboxItem{
+			ID: "opaque-root-qa", ProjectID: "proj-1", DatasetID: "proj-1-ds", AgentID: opaqueAgentID,
+			SessionID: rootSessionID, MessageID: "qa-1", CaptureKey: "opaque-root-qa",
+			Kind: "capture_qa", PayloadJSON: `{"question":"WAL?","answer":"TRUNCATE"}`,
+		},
+		Archive: &domain.CaptureArchiveInput{EventAt: domain.FormatUTCNS(now), Title: "Opaque root session", DeliveryPurpose: "qa"},
+	})
+	check(err)
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "opaque-child-qa", UserID: "user-1", DatasetID: "proj-1-ds", SessionID: childSessionID,
+			MessageID: "qa-c1", PayloadSHA256: "opaque-child-qa", EntryType: "capture_qa", Status: "pending",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ID: "opaque-child-qa", ProjectID: "proj-1", DatasetID: "proj-1-ds", AgentID: opaqueAgentID,
+			SessionID: childSessionID, MessageID: "qa-c1", CaptureKey: "opaque-child-qa",
+			Kind: "capture_qa", PayloadJSON: `{"question":"child","answer":"ok"}`,
+		},
+		Archive: &domain.CaptureArchiveInput{EventAt: domain.FormatUTCNS(now.Add(-time.Second)), Title: "Opaque child session", ParentSessionID: rootSessionID, DeliveryPurpose: "qa"},
+	})
+	check(err)
+
 	server, err := gateway.NewServer(gateway.Config{
 		Store:           store,
 		ManagementToken: mgmtToken,
 		AgentTokens:     map[string]string{opaqueAgentID: agentToken},
-		Engine:          eng,
+		Engine:          wireEngine{},
 	})
 	check(err)
 
@@ -3752,10 +3650,9 @@ func TestGatewayWireParityCompactRestoreAndFollowupRecall(t *testing.T) {
 
 	eng := compactRestoreWireEngine{hits: rawHits}
 	server, err := gateway.NewServer(gateway.Config{
-		Store:                   store,
-		Engine:                  eng,
-		ManagementToken:         mgmtToken,
-		RawSessionsFromMessages: true,
+		Store:           store,
+		Engine:          eng,
+		ManagementToken: mgmtToken,
 	})
 	check(err)
 	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
@@ -3874,7 +3771,7 @@ func TestGatewayWireParityEventsSSEClient(t *testing.T) {
 
 	const token = "wire-parity-sse-management-token-32"
 	server, err := gateway.NewServer(gateway.Config{
-		Unified:         store,
+		Store:           store,
 		Engine:          &forgottenWireEngine{},
 		ManagementToken: token,
 	})
@@ -3989,7 +3886,7 @@ func TestGatewayWireParityForgottenBox(t *testing.T) {
 
 	eng := &forgottenWireEngine{}
 	server, err := gateway.NewServer(gateway.Config{
-		Unified:         store,
+		Store:           store,
 		Engine:          eng,
 		ManagementToken: token,
 	})

@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/zwhu/memlane/app/api"
@@ -9,7 +8,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -164,26 +162,6 @@ func TestOverviewActivityGroupsRunsAndNeverAssumesBackgroundCompletion(t *testin
 	requiref(t, events[2].State == "已完成", "terminal run missing: %+v", events[2])
 }
 
-func TestOverviewActivityReadsBeyondOnePageAndFiltersScope(t *testing.T) {
-	calls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-		rows := []activityRow{}
-		for i := offset; i < min(offset+100, 125); i++ {
-			dataset := "other"
-			if i >= 100 {
-				dataset = "p"
-			}
-			rows = append(rows, activityRow{ID: fmt.Sprint(i), Run: fmt.Sprint("run", i), Dataset: dataset, Operation: "remember", Outcome: "succeeded", Created: time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC).Add(-time.Duration(i) * time.Minute).Format(time.RFC3339)})
-		}
-		writeJSON(w, rows)
-	}))
-	defer server.Close()
-	events, more, err := (Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{Dataset: "p", Name: "P"}}}}).overviewActivity(context.Background(), 20)
-	requiref(t, !(err != nil || calls != 2 || len(events) != 20 || !more), "events=%d calls=%d more=%v err=%v", len(events), calls, more, err)
-}
-
 func TestCompletedBackgroundOperationUsesOfficialEndTime(t *testing.T) {
 	row := activityRow{ID: "dcim-improve", Operation: "improve", Background: true, Outcome: "succeeded"}
 	require(t, activityState(row) == "已启动", "submission alone was treated as completed")
@@ -195,35 +173,7 @@ func TestCompletedBackgroundOperationUsesOfficialEndTime(t *testing.T) {
 	require(t, activityState(row) == "失败", "end time hid failure")
 }
 
-func TestOverviewActivityUsesSingleLargePageAndLinearAggregation(t *testing.T) {
-	calls := 0
-	var gotLimit string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		gotLimit = r.URL.Query().Get("limit")
-		limit, _ := strconv.Atoi(gotLimit)
-		if limit <= 0 {
-			limit = 100
-		}
-		rows := make([]activityRow, 0, limit)
-		base := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-		for i := 0; i < limit; i++ {
-			runID := fmt.Sprintf("run-%d", i/3)
-			rows = append(rows, activityRow{
-				ID:        fmt.Sprintf("id-%d", i),
-				Run:       runID,
-				Dataset:   "p",
-				Operation: "improve",
-				Outcome:   "succeeded",
-				Created:   base.Add(-time.Duration(i) * time.Second).Format(time.RFC3339),
-			})
-		}
-		writeJSON(w, rows)
-	}))
-	defer server.Close()
-	events, more, err := (Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{Dataset: "p", Name: "P"}}}}).overviewActivity(context.Background(), 50)
-	requiref(t, !(err != nil || calls != 1 || gotLimit != "250" || len(events) != 50 || !more), "expected 1 single page with limit=250: calls=%d limit=%q events=%d more=%v err=%v", calls, gotLimit, len(events), more, err)
-
+func TestOverviewActivityLinearAggregation(t *testing.T) {
 	// Verify O(N) aggregateActivity handles 2000 parent/child rows quickly.
 	projects := []Project{{Dataset: "p", Name: "P"}}
 	many := make([]activityRow, 0, 2000)

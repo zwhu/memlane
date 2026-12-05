@@ -7,14 +7,11 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/engine"
-	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
 type dayBucket struct {
@@ -332,74 +329,6 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, out)
-}
-
-func (s *Server) listPipelineRuns(w http.ResponseWriter, r *http.Request) {
-	reader, _ := s.cfg.Engine.(engine.ActivityReader)
-	if reader == nil {
-		writeError(w, http.StatusServiceUnavailable, "activity_reader_unavailable", "engine activity reader unavailable")
-		return
-	}
-	ctx := r.Context()
-	q := r.URL.Query()
-	datasetID := strings.TrimSpace(q.Get("dataset_id"))
-	limit := parseLimit(q.Get("limit"), 100, 500)
-	offset, err := parseNonNegativeInt(strings.TrimSpace(q.Get("offset")))
-	if err != nil || offset > 100000 {
-		writeError(w, http.StatusBadRequest, "invalid_offset", "offset must be between 0 and 100000")
-		return
-	}
-
-	var allowed []string
-	if datasetID != "" {
-		if err := s.managedDataset(ctx, datasetID); err != nil {
-			writeDomainError(w, err)
-			return
-		}
-	} else {
-		allowed, err = s.allManagedDatasetIDs(ctx)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-	}
-
-	runs, err := reader.ListPipelineRuns(ctx, engine.PipelineRunsQuery{
-		DatasetID:         datasetID,
-		AllowedDatasetIDs: allowed,
-		Limit:             limit,
-		Offset:            offset,
-	})
-	if err != nil {
-		writeEngineError(w, err)
-		return
-	}
-	if runs == nil {
-		runs = []engine.PipelineRun{}
-	}
-	writeJSON(w, http.StatusOK, runs)
-}
-
-func (s *Server) allManagedDatasetIDs(ctx context.Context) ([]string, error) {
-	projects, err := s.store.ListProjects(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(projects)+1)
-	for _, p := range projects {
-		if p.DatasetID != "" && !recall.IsProtectedProject(p) {
-			ids = append(ids, p.DatasetID)
-		}
-	}
-	common, err := s.store.GetCommonConfig(ctx)
-	if err != nil && !errors.Is(err, domain.ErrNotFound) {
-		return nil, err
-	}
-	if common.DatasetID != "" {
-		ids = append(ids, common.DatasetID)
-	}
-	slices.Sort(ids)
-	return slices.Compact(ids), nil
 }
 
 type firstMemoryProgress struct {

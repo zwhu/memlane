@@ -769,9 +769,6 @@ func (e *monitorTestEngine) Health(context.Context) (engine.HealthStatus, error)
 
 type codeActivityTestEngine struct {
 	*fakeEngine
-	activity      map[string]engine.CodeActivitySnapshot
-	activityErr   map[string]error
-	pipelineRuns  []engine.PipelineRun
 	searchByScope func(engine.Scope) (engine.SearchResult, error)
 }
 
@@ -782,87 +779,10 @@ func (e *codeActivityTestEngine) Search(ctx context.Context, req engine.SearchRe
 	return e.fakeEngine.Search(ctx, req)
 }
 
-func (e *codeActivityTestEngine) ProjectCodeActivity(_ context.Context, datasetID string) (engine.CodeActivitySnapshot, error) {
-	if err, ok := e.activityErr[datasetID]; ok {
-		return engine.CodeActivitySnapshot{}, err
-	}
-	if snap, ok := e.activity[datasetID]; ok {
-		return snap, nil
-	}
-	return engine.CodeActivitySnapshot{}, engine.ErrNotFound
-}
-
-func (e *codeActivityTestEngine) ListPipelineRuns(_ context.Context, q engine.PipelineRunsQuery) ([]engine.PipelineRun, error) {
-	out := make([]engine.PipelineRun, 0)
-	for _, r := range e.pipelineRuns {
-		if q.DatasetID != "" && r.DatasetID != q.DatasetID {
-			continue
-		}
-		if q.DatasetID == "" && q.AllowedDatasetIDs != nil {
-			matched := false
-			for _, allowed := range q.AllowedDatasetIDs {
-				if allowed == r.DatasetID {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		out = append(out, r)
-	}
-	if q.Offset >= len(out) {
-		return []engine.PipelineRun{}, nil
-	}
-	out = out[q.Offset:]
-	if q.Limit > 0 && len(out) > q.Limit {
-		out = out[:q.Limit]
-	}
-	return out, nil
-}
-
 func decodeRecMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
 	out := decodeTestJSON[map[string]any](t, rec.Body.Bytes())
 	return out
-}
-
-func TestPipelineRunsRoutesFilterUnmanagedDatasets(t *testing.T) {
-	var eng *codeActivityTestEngine
-	s, store, _ := testServer(t, func(cfg *Config) {
-		eng = &codeActivityTestEngine{
-			fakeEngine:  cfg.Engine.(*fakeEngine),
-			activity:    map[string]engine.CodeActivitySnapshot{},
-			activityErr: map[string]error{},
-			pipelineRuns: []engine.PipelineRun{
-				{ID: "r1", PipelineRunID: "pr1", DatasetID: "ds", OperationName: "remember", Outcome: "succeeded"},
-				{ID: "r2", PipelineRunID: "pr2", DatasetID: "unmanaged-ds", OperationName: "remember", Outcome: "succeeded"},
-				{ID: "r3", PipelineRunID: "pr3", DatasetID: "common", OperationName: "cognify", Outcome: "succeeded"},
-			},
-		}
-		cfg.Engine = eng
-	})
-	ctx := t.Context()
-	repoDir := t.TempDir()
-	p, err := store.GetProject(ctx, "p")
-	must(t, err)
-	p.Aliases = []string{repoDir}
-	must(t, store.UpsertProject(ctx, p))
-
-	// GET activity/pipeline-runs filters out unmanaged datasets and rejects unmanaged dataset_id.
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/activity/pipeline-runs?limit=50&offset=0", nil)
-	req.Header.Set("Authorization", "Bearer "+testManagement)
-	s.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /api/activity/pipeline-runs = %d: %s", rec.Code, rec.Body.String())
-	}
-	runs := decodeTestJSON[[]engine.PipelineRun](t, rec.Body.Bytes())
-	if len(runs) != 2 {
-		t.Fatalf("expected only 2 managed runs (excluding unmanaged-ds), got %+v", runs)
-	}
-	manage(t, s, "GET", "/api/activity/pipeline-runs?dataset_id=unmanaged-ds", "", http.StatusForbidden)
 }
 
 func TestRecallPartialAndSharedMCPAuthenticator(t *testing.T) {

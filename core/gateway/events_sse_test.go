@@ -270,7 +270,7 @@ func TestEventsSSEUnifiedServerEndToEnd(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	srv, err := NewServer(Config{
-		Unified:         store,
+		Store:           store,
 		Engine:          &monitorTestEngine{},
 		ManagementToken: "unified-mgmt-token-at-least-24-bytes",
 	})

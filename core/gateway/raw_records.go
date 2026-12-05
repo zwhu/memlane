@@ -7,12 +7,10 @@ import (
 	"errors"
 	"iter"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/engine"
 )
 
 type rawItem struct {
@@ -95,15 +93,6 @@ func (item rawItem) archiveScope() domain.CaptureArchiveScope {
 	return domain.CaptureArchiveScope{DatasetID: item.DatasetID, SessionID: item.SessionID, AgentID: item.AgentID, UserID: item.UserID}
 }
 
-func (item rawItem) sessionRef() engine.SessionRef {
-	return engine.SessionRef{DatasetID: item.DatasetID, UserID: item.UserID, SessionID: item.SessionID}
-}
-
-func (s *Server) sessionHistoryReader() engine.SessionHistoryReader {
-	reader, _ := engine.AsSessionHistoryReader(s.cfg.Engine)
-	return reader
-}
-
 func rawItemsWithPreviews(items []rawItem) iter.Seq[*rawItem] {
 	return func(yield func(*rawItem) bool) {
 		for i := range items {
@@ -116,34 +105,6 @@ func rawItemsWithPreviews(items []rawItem) iter.Seq[*rawItem] {
 				if !yield(&items[i].ChildrenPreview[j]) {
 					return
 				}
-			}
-		}
-	}
-}
-
-func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) {
-	reader := s.sessionHistoryReader()
-	refs := make([]engine.SessionRef, 0, len(items))
-	for item := range rawItemsWithPreviews(items) {
-		if !item.Archived && item.Kind == "session" && item.UserID != "" && item.SessionID != "" {
-			refs = append(refs, item.sessionRef())
-		}
-	}
-	if len(refs) == 0 || reader == nil {
-		return
-	}
-	hydrated, err := reader.HydrateSessionsFromCache(ctx, refs)
-	if err != nil {
-		return
-	}
-	for item := range rawItemsWithPreviews(items) {
-		if item.Kind != "session" || item.Archived {
-			continue
-		}
-		if info, ok := hydrated[item.sessionRef()]; ok {
-			item.MsgCount, item.ToolCalls = info.MsgCount, info.ToolCalls
-			if label := strings.TrimSpace(info.Label); label != "" {
-				item.Label, item.Title = label, label
 			}
 		}
 	}
@@ -240,7 +201,6 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	s.hydrateRawSessions(ctx, out.Items)
 	applyCodexThreadNames(ctx, s.store.Reader(), out.Items)
 	writeJSON(w, 200, out)
 }
@@ -329,11 +289,10 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess = items[0]
-	history := engine.SessionHistoryResult{
-		QAs:    []engine.SessionQA{},
-		Traces: []engine.SessionTrace{},
+	history := sessionHistoryResult{
+		QAs:    []sessionQA{},
+		Traces: []sessionTrace{},
 	}
-	reader := s.sessionHistoryReader()
 	var historyCursor string
 	if sess.Archived {
 		var readErr error
@@ -346,24 +305,6 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, domain.ErrNotFound)
 		return
 	}
-	// Require a catalog session before querying the engine to keep history scoped.
-	if catalogFound && !sess.Archived && reader != nil {
-		readResult, readErr := reader.ReadSessionHistory(ctx, engine.SessionHistoryRequest{
-			DatasetID:   sess.DatasetID,
-			UserID:      sess.UserID,
-			SessionID:   sess.SessionID,
-			QAOffset:    qaOffset,
-			TraceOffset: traceOffset,
-			Limit:       limit,
-		})
-		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-			writeEngineError(w, readErr)
-			return
-		}
-		if readErr == nil {
-			history = readResult
-		}
-	}
 
 	var parentLabel string
 	var parentInScope bool
@@ -372,20 +313,11 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 			" WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND agent_id=? AND user_id=?",
 			ds, sess.ParentSessionID, sess.AgentID, sess.UserID).Scan(&parentLabel) == nil
 	} else if sess.ParentSessionID != "" {
-		parentUserID := sess.UserID
 		var resolvedParentUser, resolvedParentAgent string
 		if err := s.store.Reader().QueryRowContext(ctx,
 			`SELECT user_id,agent_id FROM sessions WHERE status<>'deleted' AND dataset_id=? AND session_id=? ORDER BY (user_id=?) DESC, user_id LIMIT 1`,
 			ds, sess.ParentSessionID, sess.UserID).Scan(&resolvedParentUser, &resolvedParentAgent); err == nil && resolvedParentUser != "" {
 			parentInScope = resolvedParentUser == sess.UserID && resolvedParentAgent == sess.AgentID
-			parentUserID = resolvedParentUser
-		}
-		if parentUserID != "" && reader != nil {
-			parentRef := engine.SessionRef{DatasetID: ds, UserID: parentUserID, SessionID: sess.ParentSessionID}
-			if parentInfo, err := reader.HydrateSessionsFromCache(ctx, []engine.SessionRef{parentRef}); err == nil {
-				info := parentInfo[parentRef]
-				parentLabel = strings.TrimSpace(info.Label)
-			}
 		}
 	}
 
@@ -402,7 +334,6 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 			if writeDomainError(w, backfillRawSessionAgents(ctx, s.store.Reader(), subagents)) {
 				return
 			}
-			s.hydrateRawSessions(ctx, subagents)
 		}
 	}
 
@@ -483,7 +414,6 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, backfillRawSessionAgents(ctx, s.store.Reader(), items)) {
 		return
 	}
-	s.hydrateRawSessions(ctx, items)
 	applyCodexThreadNames(ctx, s.store.Reader(), items)
 	writeJSON(w, 200, items[0])
 }

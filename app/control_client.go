@@ -98,11 +98,6 @@ func (c ProjectControlClient) rename(ctx context.Context, revision int64, projec
 	return doControlJSON[AccessProject](c, ctx, http.MethodPut, "/api/projects/"+url.PathEscape(project)+"/name", map[string]any{"expected_revision": revision, "name": name}, 0)
 }
 
-func (c ProjectControlClient) pipelineRuns(ctx context.Context, datasetID string, limit, offset int) ([]activityRow, error) {
-	path := queryPath("/api/activity/pipeline-runs", "dataset_id", strings.TrimSpace(datasetID), "limit", intParam(limit, 0), "offset", intParam(offset, 0))
-	return doControlJSON[[]activityRow](c, ctx, http.MethodGet, path, nil, 8*1024*1024)
-}
-
 func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, sort, category, agent, event string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
 	return reading.FetchKnowledgePage(ctx, api.KnowledgePageOptions{
 		ProjectID: project, Sort: sort, Category: category, RecallAgentID: agent, RecallEventID: event,

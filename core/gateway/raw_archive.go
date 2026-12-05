@@ -10,12 +10,41 @@ import (
 	"strings"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/mcp"
 )
 
-func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (engine.SessionHistoryResult, string, error) {
-	out := engine.SessionHistoryResult{Label: sess.Label, QAs: []engine.SessionQA{}, Traces: []engine.SessionTrace{}}
+type sessionQA struct {
+	AuxiliaryKind      string `json:"auxiliary_kind,omitempty"`
+	ManualExtractState string `json:"manual_extract_state,omitempty"`
+	ArchiveID          string `json:"archive_id,omitempty"`
+	ID                 string `json:"qa_id"`
+	Question           string `json:"question"`
+	Answer             string `json:"answer"`
+	QuestionTruncated  bool   `json:"question_truncated"`
+	AnswerTruncated    bool   `json:"answer_truncated"`
+}
+
+type sessionTrace struct {
+	ArchiveID string          `json:"archive_id,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+	ID        string          `json:"trace_id"`
+	Name      string          `json:"origin_function"`
+	Status    string          `json:"status"`
+	Params    json.RawMessage `json:"method_params"`
+	Result    json.RawMessage `json:"method_return_value"`
+	Error     string          `json:"error_message"`
+}
+
+type sessionHistoryResult struct {
+	Label     string
+	MsgCount  int
+	ToolCalls int
+	QAs       []sessionQA
+	Traces    []sessionTrace
+}
+
+func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (sessionHistoryResult, string, error) {
+	out := sessionHistoryResult{Label: sess.Label, QAs: []sessionQA{}, Traces: []sessionTrace{}}
 	binding := cursorBinding{Endpoint: "raw-session-history", Dataset: sess.DatasetID, Filter: tupleDigest(sess.SessionID, sess.AgentID, sess.UserID)}
 	var upper int64
 	var err error
@@ -55,7 +84,7 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 			// A malformed field in one message must not hide the session.
 			_ = json.Unmarshal([]byte(row.Body), &content)
 			question, answer := truncateRunes(content.Question, 16000), truncateRunes(content.Answer, 16000)
-			out.QAs = append(out.QAs, engine.SessionQA{
+			out.QAs = append(out.QAs, sessionQA{
 				ID: row.ID, ArchiveID: row.ArchiveID, ManualExtractState: row.ManualState, AuxiliaryKind: row.AuxiliaryKind,
 				Question: question, Answer: answer, QuestionTruncated: question != content.Question, AnswerTruncated: answer != content.Answer,
 			})
@@ -65,7 +94,7 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 			return err
 		}
 		for _, row := range traceRows {
-			var item engine.SessionTrace
+			var item sessionTrace
 			_ = json.Unmarshal([]byte(row.Body), &item)
 			item.ID, item.ArchiveID = row.ID, row.ArchiveID
 			name, status, errorText := truncateRunes(item.Name, 1024), truncateRunes(item.Status, 256), truncateRunes(item.Error, 12000)
@@ -86,7 +115,7 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 
 type archivedSessionQA struct {
 	EntryID string
-	QA      engine.SessionQA
+	QA      sessionQA
 }
 
 func (s *Server) recentArchivedQA(ctx context.Context, datasetID, sessionID, agentID, userID string) ([]archivedSessionQA, error) {

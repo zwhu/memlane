@@ -5,24 +5,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"reflect"
 	"testing"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 )
-
-type nativeCapabilityActivityStub struct {
-	engine.MemoryEngine
-}
-
-func (nativeCapabilityActivityStub) ProjectCodeActivity(context.Context, string) (engine.CodeActivitySnapshot, error) {
-	return engine.CodeActivitySnapshot{}, engine.ErrUnsupportedCapability
-}
-
-func (nativeCapabilityActivityStub) ListPipelineRuns(_ context.Context, q engine.PipelineRunsQuery) ([]engine.PipelineRun, error) {
-	return []engine.PipelineRun{{ID: "extract-1", DatasetID: q.DatasetID, Outcome: "succeeded"}}, nil
-}
 
 type previewCapableFakeEngine struct {
 	*fakeEngine
@@ -30,14 +17,6 @@ type previewCapableFakeEngine struct {
 
 func (*previewCapableFakeEngine) PreviewToolGraph(context.Context, engine.ToolGraphPreviewRequest) (engine.ToolGraphPreviewResult, error) {
 	return engine.ToolGraphPreviewResult{OK: true}, nil
-}
-
-func TestNativeCapabilityPipelineRuns(t *testing.T) {
-	s, _, _ := testServer(t, func(c *Config) { c.Engine = nativeCapabilityActivityStub{c.Engine} })
-	runs := decodeResponse[[]engine.PipelineRun](t, manage(t, s, "GET", "/api/activity/pipeline-runs?dataset_id=ds", "", http.StatusOK))
-	if len(runs) != 1 || runs[0].ID != "extract-1" || runs[0].DatasetID != "ds" {
-		t.Fatalf("pipeline runs = %+v", runs)
-	}
 }
 
 type unsupportedToolGraphWorkerStub struct {
@@ -48,59 +27,6 @@ type unsupportedToolGraphWorkerStub struct {
 func (e *unsupportedToolGraphWorkerStub) Extract(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
 	e.extractCalls++
 	return engine.ExtractResult{}, errors.New("unexpected extraction")
-}
-
-type nativeCapabilityCacheStub struct {
-	engine.MemoryEngine
-	refs    []engine.SessionRef
-	history engine.SessionHistoryRequest
-}
-
-func (e *nativeCapabilityCacheStub) HydrateSessionsFromCache(_ context.Context, refs []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
-	e.refs = append(e.refs, refs...)
-	out := make(map[engine.SessionRef]engine.SessionCacheInfo)
-	for _, ref := range refs {
-		out[ref] = engine.SessionCacheInfo{Label: "scoped " + ref.SessionID}
-	}
-	return out, nil
-}
-
-func (e *nativeCapabilityCacheStub) ReadSessionHistory(_ context.Context, req engine.SessionHistoryRequest) (engine.SessionHistoryResult, error) {
-	e.history = req
-	return engine.SessionHistoryResult{QAs: []engine.SessionQA{{Question: "question"}}}, nil
-}
-
-func TestNativeCapabilitySessionDatasetRefs(t *testing.T) {
-	var eng *nativeCapabilityCacheStub
-	s, store, _ := testServer(t, func(c *Config) {
-		eng = &nativeCapabilityCacheStub{MemoryEngine: c.Engine}
-		c.Engine = eng
-	})
-	ctx := t.Context()
-	items := []rawItem{{DatasetID: "ds", UserID: "u", SessionID: "child", Kind: "session"}}
-	s.hydrateRawSessions(ctx, items)
-	if items[0].Label != "scoped child" {
-		t.Fatalf("hydration = %+v", items)
-	}
-	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "ds", UserID: "u", SessionID: "child", ParentSessionID: "parent",
-	}))
-	got := decodeRecMap(t, manage(t, s, "GET", "/api/raw-records/session-history?dataset_id=ds&session_id=child&user_id=u", "", http.StatusOK))
-	if got["parent_label"] != "scoped parent" || eng.history.DatasetID != "ds" {
-		t.Fatalf("session history = %+v, request = %+v", got, eng.history)
-	}
-	want := []engine.SessionRef{
-		{DatasetID: "ds", UserID: "u", SessionID: "child"},
-		{DatasetID: "ds", UserID: "u", SessionID: "parent"},
-	}
-	if !reflect.DeepEqual(eng.refs, want) {
-		t.Fatalf("refs = %+v, want %+v", eng.refs, want)
-	}
-	query := s.resolveCompactQuery(ctx, domain.Agent{ID: "agent"}, "compact",
-		[]engine.Scope{{DatasetID: "ds"}, {DatasetID: "common"}}, "common", sessionOwnershipAuthorized, "u", nil, false)
-	if query != "question" || eng.history.DatasetID != "ds" {
-		t.Fatalf("compact query = %q, request = %+v", query, eng.history)
-	}
 }
 
 func TestNativeCapabilityReadiness(t *testing.T) {

@@ -18,7 +18,6 @@ import (
 	appsearch "github.com/zwhu/memlane/app/search"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway"
 )
 
@@ -452,27 +451,6 @@ func TestSessionPreloadKeepsListRowGeometry(t *testing.T) {
 	requiref(t, !(math.Abs(float64(before.X-after.X)) > .5 || math.Abs(float64(before.Y-after.Y)) > .5 || math.Abs(float64(before.H-after.H)) > .5), "title hydration shifts following row: before=%+v after=%+v", before, after)
 }
 
-type rawAgentParityEngine struct {
-	wireEngine
-	cache   map[engine.SessionRef]engine.SessionCacheInfo
-	history map[string]engine.SessionHistoryResult
-}
-
-func (e rawAgentParityEngine) HydrateSessionsFromCache(_ context.Context, refs []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
-	out := make(map[engine.SessionRef]engine.SessionCacheInfo, len(refs))
-	for _, ref := range refs {
-		out[ref] = e.cache[ref]
-	}
-	return out, nil
-}
-
-func (e rawAgentParityEngine) ReadSessionHistory(_ context.Context, req engine.SessionHistoryRequest) (engine.SessionHistoryResult, error) {
-	if h, ok := e.history[req.SessionID]; ok {
-		return h, nil
-	}
-	return engine.SessionHistoryResult{QAs: []engine.SessionQA{}, Traces: []engine.SessionTrace{}}, nil
-}
-
 func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 	ctx := context.Background()
 	check := func(err error) {
@@ -534,29 +512,10 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 		DayDescKey: -20261128, SortTSDescKey: -50, CreatedAtRaw: domain.FormatUTCNS(now), CreatedAtNS: domain.FormatUTCNS(now),
 	}))
 
-	eng := rawAgentParityEngine{
-		cache: map[engine.SessionRef]engine.SessionCacheInfo{
-			{UserID: "u-default", SessionID: codexUUID}: {Label: "Codex 原生 UUID 会话标题", MsgCount: 2, ToolCalls: 1},
-		},
-		history: map[string]engine.SessionHistoryResult{
-			traeUUID: {
-				Label:     "",
-				MsgCount:  1,
-				ToolCalls: 0,
-				QAs:       []engine.SessionQA{{ID: "qa-1", Question: "为什么显示文档图标", Answer: "因为 agent_id 为空"}},
-			},
-			codexUUID: {
-				Label:     "Codex 原生 UUID 会话标题",
-				MsgCount:  2,
-				ToolCalls: 1,
-				QAs:       []engine.SessionQA{{ID: "qa-2", Question: "Codex 原生 UUID 会话标题", Answer: "已修复"}},
-			},
-		},
-	}
 	server, err := gateway.NewServer(gateway.Config{
 		Store:           store,
 		ManagementToken: token,
-		Engine:          eng,
+		Engine:          wireEngine{},
 	})
 	check(err)
 
@@ -754,16 +713,8 @@ func TestAgentKindIconParityWithoutIDPrefix(t *testing.T) {
 		UpdatedAtNS: "2026-12-02T02:30:00Z", DayDescKey: -20261202, SortTSDescKey: -300,
 	}))
 
-	eng := rawAgentParityEngine{
-		history: map[string]engine.SessionHistoryResult{
-			sessionID: {
-				Label: "WAL 检查点改造", MsgCount: 1,
-				QAs: []engine.SessionQA{{ID: "qa-1", Question: "WAL 检查点？", Answer: "改为 TRUNCATE"}},
-			},
-		},
-	}
 	srv, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: eng, ManagementToken: token,
+		Store: store, Engine: wireEngine{}, ManagementToken: token,
 	})
 	check(err)
 	httpClient := &http.Client{Transport: queueTestTransport(srv.Handler().ServeHTTP)}

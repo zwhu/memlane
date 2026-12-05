@@ -430,10 +430,6 @@ func (status *managedHookStatus) scanEventGroups(groups map[string]any, hostKind
 		inspect := func(row map[string]any) {
 			diag := agents.InspectManagedHookBinding(row, ctx)
 			if !diag.Managed {
-				// Wave 2B compat: keep legacy trae_ide_hook.py fixture green until app/gateway_wire_parity_test.go drops it.
-				if cmd, _ := row["command"].(string); hostKind == agents.HostTraeIDE && strings.Contains(cmd, "trae_ide_hook.py") {
-					status.installed, status.needsRepair = true, true
-				}
 				return
 			}
 			status.installed = true

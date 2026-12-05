@@ -104,7 +104,7 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 	if err != nil {
 		return nil, err
 	}
-	cfg.Unified, cfg.Engine, cfg.Models = cfg.Store, adapter, adapter
+	cfg.Engine, cfg.Models = adapter, adapter
 	cfg.InProcessBridge = true
 	cfg.MCPHandler, cfg.CompletionHandler, cfg.ProfilesHandler = mcpServer.Handler(), completions.Handler(), profileService.Handler()
 	server, err := gateway.NewServer(cfg.Config)

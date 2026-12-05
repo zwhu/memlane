@@ -130,25 +130,6 @@ func (m *contractMockEngine) Graph(context.Context, engine.GraphRequest) (engine
 	return engine.GraphPayload{OK: true}, nil
 }
 
-func (m *contractMockEngine) SnapshotCatalog(_ context.Context, targets []engine.CatalogDatasetTarget, opts engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.syncCalls++
-	switch {
-	case opts.SessionsOnly:
-		m.sessionSyncCalls++
-	case len(targets) == 1:
-		m.datasetSyncCalls++
-	default:
-		m.fullSyncCalls++
-	}
-	return &engine.CatalogSnapshot{}, nil
-}
-
-func (m *contractMockEngine) ReadLocalBody(context.Context, engine.LocalBodyRef) (string, error) {
-	return "", engine.ErrNotFound
-}
-
 func openContractStoreAndServer(t *testing.T, eng *contractMockEngine, agentTokens map[string]string) (*domain.Store, *gateway.Server) {
 	t.Helper()
 	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
@@ -1056,7 +1037,7 @@ func TestContractConnectionsReturnsRichCaptureAndProfileState(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(home, ".trae-cn", "hooks.json"), []byte(`{
 		"version": 1,
-		"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 '/home/.trae/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py' UserPromptSubmit"}]}]}
+		"hooks": {"PreCompact": [{"_memlane_managed": "memlane-hook", "hooks": [{"type": "command", "command": "/bin/memlane hook trae_ide PreCompact --gateway-url http://127.0.0.1:18174 --key-file /tmp/k", "_memlane_managed": "memlane-hook"}]}]}
 	}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

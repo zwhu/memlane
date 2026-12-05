@@ -3,9 +3,6 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -13,79 +10,35 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
-type fakeSessionHistoryEngine struct {
-	*fakeEngine
-	cache      map[engine.SessionRef]engine.SessionCacheInfo
-	history    engine.SessionHistoryResult
-	historyErr map[string]error
-	histories  map[string]engine.SessionHistoryResult
-	readCalls  []string
-}
-
-func (f *fakeSessionHistoryEngine) HydrateSessionsFromCache(_ context.Context, refs []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
-	out := make(map[engine.SessionRef]engine.SessionCacheInfo, len(refs))
-	for _, ref := range refs {
-		if info, ok := f.cache[ref]; ok {
-			out[ref] = info
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeSessionHistoryEngine) ReadSessionHistory(_ context.Context, req engine.SessionHistoryRequest) (engine.SessionHistoryResult, error) {
-	f.readCalls = append(f.readCalls, req.SessionID)
-	if err, ok := f.historyErr[req.SessionID]; ok {
-		return engine.SessionHistoryResult{}, err
-	}
-	out := f.history
-	if h, ok := f.histories[req.SessionID]; ok {
-		out = h
-	}
-	qaEnd := min(len(out.QAs), req.QAOffset+req.Limit)
-	traceEnd := min(len(out.Traces), req.TraceOffset+req.Limit)
-	if req.QAOffset < len(out.QAs) {
-		out.QAs = out.QAs[req.QAOffset:qaEnd]
-	} else {
-		out.QAs = []engine.SessionQA{}
-	}
-	if req.TraceOffset < len(out.Traces) {
-		out.Traces = out.Traces[req.TraceOffset:traceEnd]
-	} else {
-		out.Traces = []engine.SessionTrace{}
-	}
-	return out, nil
+func seedArchivedSessionMsg(t *testing.T, store *domain.Store, key, dataset, sid, user, agent, kind, payload, eventAt, title, parent, role string) {
+	t.Helper()
+	_, err := store.ReserveAndEnqueueCapture(t.Context(), domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: key, UserID: user, DatasetID: dataset, SessionID: sid,
+			MessageID: key, PayloadSHA256: key, EntryType: kind, Status: "pending",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ID: key, ProjectID: "p", DatasetID: dataset, AgentID: agent,
+			SessionID: sid, MessageID: key, CaptureKey: key, Kind: kind, PayloadJSON: payload,
+		},
+		Archive: &domain.CaptureArchiveInput{
+			EventAt: eventAt, Title: title, DeliveryPurpose: "qa",
+			ParentSessionID: parent, SubagentRole: role,
+		},
+	})
+	must(t, err)
 }
 
 func TestRawRecordsHydratesCacheAndServesSessionHistory(t *testing.T) {
 	ctx := context.Background()
-	var histEng *fakeSessionHistoryEngine
-	s, store, _ := testServer(t, func(c *Config) {
-		base := c.Engine.(*fakeEngine)
-		histEng = &fakeSessionHistoryEngine{
-			fakeEngine: base,
-			cache: map[engine.SessionRef]engine.SessionCacheInfo{
-				{DatasetID: "ds", UserID: "u1", SessionID: "antigravity-s1"}: {Label: "重构目标与边界", MsgCount: 4, ToolCalls: 26},
-			},
-			history: engine.SessionHistoryResult{
-				Label:     "重构目标与边界",
-				MsgCount:  2,
-				ToolCalls: 1,
-				QAs: []engine.SessionQA{
-					{ID: "q1", Question: "重构目标与边界", Answer: "高内聚低耦合"},
-					{ID: "q2", Question: "如何验证", Answer: "实机验收"},
-				},
-				Traces: []engine.SessionTrace{
-					{ID: "t1", Name: "Bash", Status: "success", Params: json.RawMessage(`{"command":"go test"}`), Result: json.RawMessage(`"ok"`)},
-				},
-			},
-		}
-		c.Engine = histEng
-	})
+	s, store, _ := testServer(t, nil)
 
-	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "ds", SessionID: "antigravity-s1", UserID: "u1",
-		LastActivityAt: "2026-11-26T03:00:00Z", IsTopLevel: true, SortTSDescKey: -100,
-	}))
+	seedArchivedSessionMsg(t, store, "k-qa-1", "ds", "antigravity-s1", "u1", "agent", "capture_qa",
+		`{"question":"重构目标与边界","answer":"高内聚低耦合"}`, "2026-11-26T03:00:00Z", "重构目标与边界", "", "")
+	seedArchivedSessionMsg(t, store, "k-qa-2", "ds", "antigravity-s1", "u1", "agent", "capture_qa",
+		`{"question":"如何验证","answer":"实机验收"}`, "2026-11-26T03:01:00Z", "", "", "")
+	seedArchivedSessionMsg(t, store, "k-tr-1", "ds", "antigravity-s1", "u1", "agent", "capture_trace",
+		`{"origin_function":"Bash","status":"success","method_params":{"command":"go test"},"method_return_value":"ok"}`, "2026-11-26T03:02:00Z", "", "", "")
 	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
 		DatasetID: "ds", SessionID: "antigravity-empty", UserID: "u1",
 		LastActivityAt: "2026-11-26T02:00:00Z", IsTopLevel: true, SortTSDescKey: -50,
@@ -98,15 +51,15 @@ func TestRawRecordsHydratesCacheAndServesSessionHistory(t *testing.T) {
 		t.Fatalf("expected 2 sessions, got %+v", raw)
 	}
 	first := items[0].(map[string]any)
-	if first["label"] != "重构目标与边界" || first["msg_count"] != float64(4) || first["tool_calls"] != float64(26) {
-		t.Fatalf("expected hydrated session metadata, got %+v", first)
+	if first["label"] != "重构目标与边界" || first["msg_count"] != float64(2) || first["tool_calls"] != float64(1) {
+		t.Fatalf("expected archived session metadata, got %+v", first)
 	}
 	second := items[1].(map[string]any)
 	if label, _ := second["label"].(string); label != "" {
-		t.Fatalf("expected empty label when cache has no question (not raw session_id), got %q", label)
+		t.Fatalf("expected empty label when session has no title (not raw session_id), got %q", label)
 	}
 
-	histRec := manage(t, s, "GET", "/api/raw-records/session-history?dataset_id=ds&session_id=antigravity-s1&user_id=u1&qa_offset=0&trace_offset=0&limit=20", "", 200)
+	histRec := manage(t, s, "GET", "/api/raw-records/session-history?dataset_id=ds&session_id=antigravity-s1&user_id=u1&agent_id=agent&qa_offset=0&trace_offset=0&limit=20", "", 200)
 	hist := decodeTestJSON[map[string]any](t, histRec.Body.Bytes())
 	if hist["history_paging"] != true || hist["page_limit"] != float64(20) || hist["msg_count"] != float64(2) || hist["tool_calls"] != float64(1) {
 		t.Fatalf("unexpected history envelope: %+v", hist)
@@ -123,59 +76,29 @@ func TestRawRecordsHydratesCacheAndServesSessionHistory(t *testing.T) {
 
 func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 	ctx := context.Background()
-	s, store, _ := testServer(t, func(c *Config) {
-		base := c.Engine.(*fakeEngine)
-		c.Engine = &fakeSessionHistoryEngine{
-			fakeEngine: base,
-			cache: map[engine.SessionRef]engine.SessionCacheInfo{
-				{DatasetID: "ds", UserID: "u1", SessionID: "parent-many"}: {Label: "主会话规划", MsgCount: 3, ToolCalls: 5},
-				{DatasetID: "ds", UserID: "u1", SessionID: "child-1"}:     {Label: "子任务 1", MsgCount: 1, ToolCalls: 4},
-				{DatasetID: "ds", UserID: "u2", SessionID: "child-2"}:     {Label: "跨用户子任务", MsgCount: 0, ToolCalls: 8},
-				{DatasetID: "ds", UserID: "u1", SessionID: "child-3"}:     {Label: "子任务 3", MsgCount: 1, ToolCalls: 1},
-				{DatasetID: "ds", UserID: "u1", SessionID: "child-4"}:     {Label: "子任务 4", MsgCount: 0, ToolCalls: 2},
-				{DatasetID: "ds", UserID: "u1", SessionID: "child-5"}:     {Label: "子任务 5", MsgCount: 0, ToolCalls: 3},
-				{DatasetID: "ds", UserID: "u1", SessionID: "child-6"}:     {Label: "子任务 6", MsgCount: 0, ToolCalls: 1},
-				{DatasetID: "ds", UserID: "u1", SessionID: "parent-few"}:  {Label: "小主会话", MsgCount: 1, ToolCalls: 0},
-				{DatasetID: "ds", UserID: "u1", SessionID: "few-child-1"}: {Label: "唯一子会话", MsgCount: 1, ToolCalls: 2},
-				{DatasetID: "ds", UserID: "u1", SessionID: "orphan-1"}:    {Label: "孤立子会话", MsgCount: 0, ToolCalls: 6},
-			},
-			history: engine.SessionHistoryResult{Label: "主会话规划", MsgCount: 1, ToolCalls: 1},
-		}
-	})
+	s, store, _ := testServer(t, nil)
 
 	// Parent with 6 children (exceeds preview limit of 5).
-	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "ds", SessionID: "parent-many", UserID: "u1",
-		LastActivityAt: "2026-11-26T05:00:00Z", IsTopLevel: true, ChildCount: 6, SortTSDescKey: -500,
-	}))
-	for i, child := range []struct {
-		id, user, role string
-		sortKey        int64
+	seedArchivedSessionMsg(t, store, "k-pm", "ds", "parent-many", "u1", "agent", "capture_qa",
+		`{"question":"主会话规划","answer":"开始"}`, "2026-11-26T05:00:00Z", "主会话规划", "", "")
+	for _, child := range []struct {
+		id, role, at, title string
 	}{
-		{"child-1", "u1", "research", -490},
-		{"child-2", "u2", "worker", -480},
-		{"child-3", "u1", "reviewer", -470},
-		{"child-4", "u1", "worker", -460},
-		{"child-5", "u1", "worker", -450},
-		{"child-6", "u1", "worker", -440},
+		{"child-1", "research", "2026-11-26T04:59:00Z", "子任务 1"},
+		{"child-2", "worker", "2026-11-26T04:58:00Z", "子任务 2"},
+		{"child-3", "reviewer", "2026-11-26T04:57:00Z", "子任务 3"},
+		{"child-4", "worker", "2026-11-26T04:56:00Z", "子任务 4"},
+		{"child-5", "worker", "2026-11-26T04:55:00Z", "子任务 5"},
+		{"child-6", "worker", "2026-11-26T04:54:00Z", "子任务 6"},
 	} {
-		_ = i
-		must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-			DatasetID: "ds", SessionID: child.id, UserID: child.user,
-			ParentSessionID: "parent-many", RootSessionID: "parent-many", SubagentRole: child.role,
-			NestingDepth: 1, IsTopLevel: false, SortTSDescKey: child.sortKey,
-		}))
+		seedArchivedSessionMsg(t, store, "k-"+child.id, "ds", child.id, "u1", "agent", "capture_qa",
+			`{"question":"`+child.title+`","answer":"ok"}`, child.at, child.title, "parent-many", child.role)
 	}
 	// Parent with 1 child (within preview limit -> children_has_more=false).
-	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "ds", SessionID: "parent-few", UserID: "u1",
-		LastActivityAt: "2026-11-26T04:00:00Z", IsTopLevel: true, ChildCount: 1, SortTSDescKey: -300,
-	}))
-	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "ds", SessionID: "few-child-1", UserID: "u1",
-		ParentSessionID: "parent-few", RootSessionID: "parent-few", SubagentRole: "helper",
-		NestingDepth: 1, IsTopLevel: false, SortTSDescKey: -290,
-	}))
+	seedArchivedSessionMsg(t, store, "k-pf", "ds", "parent-few", "u1", "agent", "capture_qa",
+		`{"question":"小主会话","answer":"ok"}`, "2026-11-26T04:00:00Z", "小主会话", "", "")
+	seedArchivedSessionMsg(t, store, "k-fc1", "ds", "few-child-1", "u1", "agent", "capture_qa",
+		`{"question":"唯一子会话","answer":"ok"}`, "2026-11-26T03:59:00Z", "唯一子会话", "parent-few", "helper")
 	// Orphan subagent stays top-level and is still marked is_subagent=true.
 	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
 		DatasetID: "ds", SessionID: "orphan-1", UserID: "u1",
@@ -196,12 +119,8 @@ func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 		t.Fatalf("parent-many preview mismatch: %+v", parentMany)
 	}
 	firstChild := previewMany[0].(map[string]any)
-	secondChild := previewMany[1].(map[string]any)
-	if firstChild["session_id"] != "child-1" || firstChild["label"] != "子任务 1" || firstChild["tool_calls"] != float64(4) || firstChild["is_subagent"] != true {
+	if firstChild["session_id"] != "child-1" || firstChild["label"] != "子任务 1" || firstChild["is_subagent"] != true {
 		t.Fatalf("first preview child = %+v", firstChild)
-	}
-	if secondChild["session_id"] != "child-2" || secondChild["label"] != "跨用户子任务" || secondChild["tool_calls"] != float64(8) {
-		t.Fatalf("second preview child = %+v", secondChild)
 	}
 
 	parentFew := items[1].(map[string]any)
@@ -215,26 +134,19 @@ func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 		t.Fatalf("orphan = %+v", orphan)
 	}
 
-	// Session history for parent returns all 6 hydrated subagents.
+	// Session history for parent returns all 6 subagents.
 	histParent := decodeResponse[map[string]any](t, manage(t, s, "GET",
-		"/api/raw-records/session-history?dataset_id=ds&session_id=parent-many&user_id=u1", "", 200))
+		"/api/raw-records/session-history?dataset_id=ds&session_id=parent-many&user_id=u1&agent_id=agent", "", 200))
 	subagents, _ := histParent["subagents"].([]any)
 	if len(subagents) != 6 {
 		t.Fatalf("expected 6 subagents in parent history, got %d: %+v", len(subagents), subagents)
 	}
 
-	// Session history for cross-user child resolves parent_label cleanly.
+	// Session history for child resolves parent_label cleanly.
 	histChild := decodeResponse[map[string]any](t, manage(t, s, "GET",
-		"/api/raw-records/session-history?dataset_id=ds&session_id=child-2&user_id=u2", "", 200))
+		"/api/raw-records/session-history?dataset_id=ds&session_id=child-2&user_id=u1&agent_id=agent", "", 200))
 	if histChild["parent_label"] != "主会话规划" || histChild["parent_session_id"] != "parent-many" || histChild["is_subagent"] != true {
 		t.Fatalf("child history = %+v", histChild)
-	}
-
-	// /children with parent's user_id=u1 returns all 6 children (including cross-user child-2) when parent ID is unique in dataset.
-	childrenCross := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET",
-		"/api/projects/p/raw-records/sessions/parent-many/children?user_id=u1&limit=10", "", 200))
-	if len(childrenCross.Items) != 6 {
-		t.Fatalf("expected 6 children across users, got %d: %+v", len(childrenCross.Items), childrenCross.Items)
 	}
 
 	// Top-level rows (is_top_level=1) must not appear in child queries even if parent_session_id matches.
@@ -264,33 +176,16 @@ func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 	}
 }
 
-func TestRawSessionHistoryMissingExpiredVsRealReadError(t *testing.T) {
+func TestRawSessionHistoryMissingExpired(t *testing.T) {
 	ctx := context.Background()
-	var histEng *fakeSessionHistoryEngine
-	s, store, _ := testServer(t, func(c *Config) {
-		base := c.Engine.(*fakeEngine)
-		histEng = &fakeSessionHistoryEngine{
-			fakeEngine: base,
-			histories: map[string]engine.SessionHistoryResult{
-				"codex_expired-rows": {QAs: []engine.SessionQA{}, Traces: []engine.SessionTrace{}},
-			},
-			historyErr: map[string]error{
-				"codex_missing-cache":  os.ErrNotExist,
-				"codex_pruned-catalog": errors.New("must never call unscoped ReadSessionHistory"),
-				"codex_io-failure":     errors.New("sqlite disk I/O error"),
-			},
-		}
-		c.Engine = histEng
-	})
+	s, store, _ := testServer(t, nil)
 
 	for _, row := range []domain.CatalogSession{
 		{DatasetID: "ds", SessionID: "codex_missing-cache", UserID: "u1", AgentID: "codex-1", IsTopLevel: true, SortTSDescKey: -30},
 		{DatasetID: "ds", SessionID: "codex_expired-rows", UserID: "u1", AgentID: "codex-1", IsTopLevel: true, SortTSDescKey: -20},
-		{DatasetID: "ds", SessionID: "codex_io-failure", UserID: "u1", AgentID: "codex-1", IsTopLevel: true, SortTSDescKey: -10},
 	} {
 		must(t, store.UpsertCatalogSession(ctx, row))
 	}
-	// Pruned session is absent from catalog_sessions, but inbox still remembers its agent_id.
 	_, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
 		ID: "pruned-inbox-1", ProjectID: "p", DatasetID: "ds", AgentID: "codex-1",
 		SessionID: "codex_pruned-catalog", MessageID: "m1", Kind: "capture_qa", PayloadJSON: `{"content":"x"}`,
@@ -309,18 +204,6 @@ func TestRawSessionHistoryMissingExpiredVsRealReadError(t *testing.T) {
 				"session_id": tc.session, "agent_id": "codex-1"})
 		})
 	}
-	for _, called := range histEng.readCalls {
-		if called == "codex_pruned-catalog" {
-			t.Fatal("ReadSessionHistory must not be called when catalog_sessions row is missing")
-		}
-	}
-
-	// 4. Real I/O or DB read failure -> 502 error, NOT silently masked as 0 rows.
-	ioFail := manage(t, s, "GET",
-		"/api/raw-records/session-history?dataset_id=ds&session_id=codex_io-failure&user_id=u1", "", 502)
-	if !strings.Contains(ioFail.Body.String(), "engine_error") {
-		t.Fatalf("expected engine_error 502 body, got %s", ioFail.Body.String())
-	}
 }
 
 func TestRawRecordsAndKnowledgeBackfillBareUUIDAgentID(t *testing.T) {
@@ -329,22 +212,6 @@ func TestRawRecordsAndKnowledgeBackfillBareUUIDAgentID(t *testing.T) {
 		base := c.Engine.(*fakeEngine)
 		base.documents["doc-from-trae"] = engine.Item{
 			ID: "doc-from-trae", DatasetID: "ds", Content: "TRAE CLI lesson body", MimeType: "text/markdown",
-		}
-		c.Engine = &fakeSessionHistoryEngine{
-			fakeEngine: base,
-			cache: map[engine.SessionRef]engine.SessionCacheInfo{
-				{DatasetID: "ds", UserID: "u-shared", SessionID: "01a2201c-ff97-7430-8035-dd1c06201848"}: {Label: "TRAE CLI 原生会话", MsgCount: 3, ToolCalls: 5},
-				{DatasetID: "ds", UserID: "u-shared", SessionID: "01a2201c-ff97-7430-8035-dd1c06201849"}: {Label: "TRAE CLI 子会话", MsgCount: 1, ToolCalls: 2},
-				{DatasetID: "ds", UserID: "u-codex", SessionID: "01a2201c-ff97-7430-8035-dd1c06202222"}:  {Label: "Codex 原生会话", MsgCount: 2, ToolCalls: 1},
-			},
-			histories: map[string]engine.SessionHistoryResult{
-				"01a2201c-ff97-7430-8035-dd1c06201848": {
-					Label:     "TRAE CLI 原生会话",
-					MsgCount:  1,
-					ToolCalls: 0,
-					QAs:       []engine.SessionQA{{ID: "qa-1", Question: "修复图标", Answer: "已定位根因"}},
-				},
-			},
 		}
 	})
 
