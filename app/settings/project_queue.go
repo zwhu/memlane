@@ -688,7 +688,11 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 		if !ok {
 			index = -1
 		}
-		name := firstNonEmptyText(p.Name, ternary(ok, a.config.Projects[max(0, index)].Name, ""), p.ID)
+		cfgName := ""
+		if ok {
+			cfgName = a.config.Projects[index].Name
+		}
+		name := firstNonEmptyText(p.Name, cfgName, p.ID)
 		if syncUnconfirmed || errs > 0 {
 			out.Alerts = append(out.Alerts, ProjectQueueAlert{p.ID, name, index, ternary(syncUnconfirmed, 1, 0), errs})
 			out.HasErrorAlert = out.HasErrorAlert || errs > 0

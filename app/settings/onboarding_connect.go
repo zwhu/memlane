@@ -22,12 +22,10 @@ const onboardingTraePermission = "在 TRAE CN「设置 → Hooks → 全局」�
 var onboardingMoreIcon = kitui.IconSVG(`<path stroke-width="2.6" d="M4 10h.01M10 10h.01M16 10h.01"/>`)
 
 type onboardingConnectionState struct {
-	Skipped                 map[string]bool
-	PreviewOpen             map[string]bool
+	Skipped, PreviewOpen    map[string]bool
 	displayedLegacyPreviews map[string]controlplane.ConnectionPreview
 	Writing                 string
-	StopBatch               bool
-	BatchRunning            bool
+	StopBatch, BatchRunning bool
 }
 
 type firstMemoryGuide struct {
@@ -162,13 +160,9 @@ func (a *Controller) initialSelectAgentStep(c *ui.Context) {
 		return
 	}
 	onboardingHeading(tok, c, "从哪些 Agent 采集对话？", "选择后，你可以查看并确认要修改的配置。")
-	summary := "本机已检测到…"
-	if s.HostsLoaded {
-		summary = fmt.Sprintf("本机已检测到 %d 个", len(hosts))
-	}
 	ui.Column(c).FillWidth().Gap(sp2).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Height(28).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-			ui.Text(c, summary).FontSize(fsCaption).TextColor(tok.Text3).FontWeight(600).Grow(1)
+			ui.Text(c, ternary(s.HostsLoaded, fmt.Sprintf("本机已检测到 %d 个", len(hosts)), "本机已检测到…")).FontSize(fsCaption).TextColor(tok.Text3).FontWeight(600).Grow(1)
 			kitui.GhostButton(c, tok, "重新检测", kitui.IconRefresh, a.refreshLocalHosts).Disabled(s.HostsLoading)
 		})
 		if !s.HostsLoaded {
@@ -221,14 +215,10 @@ func (a *Controller) initialSelectAgentStep(c *ui.Context) {
 func (a *Controller) onboardingAgentCard(c *ui.Context, host bootstrap.DetectedHost) {
 	tok := a.tokens()
 	selected := slices.Contains(a.environment.SelectedAgents, host.Kind)
-	bg, rim := tok.Bg, tok.Border
-	if selected {
-		bg, rim = tok.AccentSofter, tok.Accent
-	}
 	card := ui.ButtonBase(c.Key(host.Kind)).Role(ui.RoleCheckBox).Label("选择 "+host.DisplayName).Checked(selected).
-		Width((onboardingWidth-sp2)/2).MinHeight(60).Radius(8).Border(1, rim).Padding(sp3).Gap(sp3).
+		Width((onboardingWidth-sp2)/2).MinHeight(60).Radius(8).Border(1, ternary(selected, tok.Accent, tok.Border)).Padding(sp3).Gap(sp3).
 		AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).OnClick(func() { a.toggleSelectedAgent(host.Kind) })
-	card.Background(kitui.HoverColor(card, "agent-card", bg, tok.Hover))
+	card.Background(kitui.HoverColor(card, "agent-card", ternary(selected, tok.AccentSofter, tok.Bg), tok.Hover))
 	kitui.ButtonPress(card, 0.99)
 	card.Children(func() {
 		ui.Image(c, agentOriginalIcon(host.Kind)).Size(28, 28).Shrink(0).Fit(ui.Contain)
@@ -239,11 +229,7 @@ func (a *Controller) onboardingAgentCard(c *ui.Context, host bootstrap.DetectedH
 					ui.Text(c, host.Version).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3).SingleLine()
 				}
 			})
-			capability := "自动采集与召回"
-			if host.SupportsProcessingCLI && host.Executable != "" {
-				capability = "也可用于提炼记忆"
-			}
-			ui.Text(c, capability).FontSize(fsCaption).TextColor(tok.Text3).SingleLine()
+			ui.Text(c, ternary(host.SupportsProcessingCLI && host.Executable != "", "也可用于提炼记忆", "自动采集与召回")).FontSize(fsCaption).TextColor(tok.Text3).SingleLine()
 		})
 		onboardingSelectionCheck(tok, c.Key(selected), selected, 4)
 	})
@@ -255,32 +241,30 @@ func (a *Controller) onboardingSupportRows(c *ui.Context) {
 		if !host.BetaPrimary {
 			continue
 		}
-		desc := "自动采集与召回"
-		if host.SupportsProcessingCLI {
-			desc += " · 也可用于提炼记忆"
-		}
+		h := host
 		kitui.Row(c, tok, kitui.RowOptions{
-			Key: "supported-" + host.Kind, Title: host.DisplayName, Desc: desc,
-			Leading: func() { ui.Image(c, agentOriginalIcon(host.Kind)).Size(22, 22).Fit(ui.Contain) },
+			Key: "supported-" + h.Kind, Title: h.DisplayName,
+			Desc:    "自动采集与召回" + ternary(h.SupportsProcessingCLI, " · 也可用于提炼记忆", ""),
+			Leading: func() { ui.Image(c, agentOriginalIcon(h.Kind)).Size(22, 22).Fit(ui.Contain) },
 			DescExtra: func() {
-				if !host.Detected && host.InstallCommand != "" {
-					ui.Text(c, host.InstallCommand).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3)
+				if !h.Detected && h.InstallCommand != "" {
+					ui.Text(c, h.InstallCommand).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3)
 				}
 			},
 			Control: func() {
 				switch {
-				case host.Detected:
+				case h.Detected:
 					kitui.Badge(c, tok, "已检测到", "ok")
-				case host.InstallCommand != "":
+				case h.InstallCommand != "":
 					kitui.SmallButton(c, tok, "复制安装命令", kitui.IconCopy, func() {
-						c.WriteClipboard(host.InstallCommand)
-						a.showOnboardingToast("已复制 " + host.DisplayName + " 安装命令")
-					}).Label("复制安装命令 " + host.DisplayName)
-				case host.DocsURL != "":
-					kitui.SmallButton(c, tok, "下载 "+host.DisplayName, nil, func() {
+						c.WriteClipboard(h.InstallCommand)
+						a.showOnboardingToast("已复制 " + h.DisplayName + " 安装命令")
+					}).Label("复制安装命令 " + h.DisplayName)
+				case h.DocsURL != "":
+					kitui.SmallButton(c, tok, "下载 "+h.DisplayName, nil, func() {
 						if a.host.OpenExternalURL == nil {
-							c.OpenURL(host.DocsURL)
-						} else if err := a.host.OpenExternalURL(host.DocsURL); err != nil {
+							c.OpenURL(h.DocsURL)
+						} else if err := a.host.OpenExternalURL(h.DocsURL); err != nil {
 							a.showOnboardingToast(bootstrap.RedactInstallerText(err.Error()))
 						}
 					})
@@ -382,10 +366,7 @@ func (a *Controller) onboardingConnectionBatch(rows []AgentConnection) (int, []c
 			}
 		}
 	}
-	if unseen {
-		return pending, nil
-	}
-	return pending, previews
+	return pending, ternary(unseen, nil, previews)
 }
 
 func (a *Controller) onboardingConnectionBusy() bool {
@@ -406,11 +387,7 @@ func (a *Controller) onboardingConnectAction() (string, bool, func()) {
 	if len(previews) == 0 {
 		return "继续", true, nil
 	}
-	label := "接入其余"
-	if len(rows) == len(previews) {
-		label = "全部接入"
-	}
-	return fmt.Sprintf("%s（%d）", label, len(previews)), busy, func() { a.runOnboardingConnectionBatch() }
+	return fmt.Sprintf("%s（%d）", ternary(len(rows) == len(previews), "全部接入", "接入其余"), len(previews)), busy, func() { a.runOnboardingConnectionBatch() }
 }
 
 func (a *Controller) onboardingConnectHint() string {
@@ -418,10 +395,7 @@ func (a *Controller) onboardingConnectHint() string {
 	if len(previews) > 0 || a.onboardingConnection.BatchRunning {
 		return "写入前会自动备份原配置文件"
 	}
-	if pending != 0 && !a.onboardingConnectionBusy() {
-		return "请在对应行处理待确认项，也可以稍后接入"
-	}
-	return ""
+	return ternary(pending != 0 && !a.onboardingConnectionBusy(), "请在对应行处理待确认项，也可以稍后接入", "")
 }
 
 func (a *Controller) canDeferOnboardingConnections() bool {
@@ -492,9 +466,7 @@ func (a *Controller) runNextOnboardingConnection(client ProjectControlClient, ro
 	}
 	previous := previews[0]
 	flow.Writing = previous.InstanceID
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-		defer cancel()
+	a.goTimeout(120*time.Second, func(ctx context.Context) func() {
 		current, err := refreshReviewedOnboardingPreview(ctx, client, previous)
 		var latestPreview *controlplane.ConnectionPreview
 		if current.InstanceID == previous.InstanceID {
@@ -515,7 +487,7 @@ func (a *Controller) runNextOnboardingConnection(client ProjectControlClient, ro
 		}) {
 			err = fmt.Errorf("%s 的接入结果尚未确认，请重新检测", connectionName(previous.Kind))
 		}
-		a.dispatch(func() {
+		return func() {
 			if readErr == nil {
 				a.acceptConnectionsDirectory(directory)
 			}
@@ -538,8 +510,8 @@ func (a *Controller) runNextOnboardingConnection(client ProjectControlClient, ro
 				completed++
 			}
 			a.runNextOnboardingConnection(client, root, previews[1:], completed)
-		})
-	}()
+		}
+	})
 }
 
 func onboardingRestartHint(kind string) string {
@@ -595,8 +567,8 @@ func (a *Controller) onboardingConnect(c *ui.Context) {
 
 func (a *Controller) onboardingConnectRow(c *ui.Context, row AgentConnection) {
 	tok, s := a.tokens(), &a.integrations
-	name, preview, previewPresent := connectionName(row.Kind), s.ConnectionPreviews[row.ID], false
-	preview, previewPresent = s.ConnectionPreviews[row.ID]
+	name := connectionName(row.Kind)
+	preview, previewPresent := s.ConnectionPreviews[row.ID]
 	status, tone := a.onboardingConnectionStatus(row)
 	path := bootstrap.RedactInstallerText(preview.Target)
 	switch {
@@ -609,13 +581,9 @@ func (a *Controller) onboardingConnectRow(c *ui.Context, row AgentConnection) {
 	case status == "待信任 Hooks" && row.Profile != "":
 		path = "配置目录 " + bootstrap.RedactInstallerText(compactHomePath(row.Profile))
 	case status != "已跳过":
-		path = "配置文件尚未确认"
-		if s.Busy || s.Loading {
-			path = "正在核对配置文件…"
-		}
+		path = ternary(s.Busy || s.Loading, "正在核对配置文件…", "配置文件尚未确认")
 	}
-	version := firstNonEmptyText(row.HostVersion, s.HostVersions[row.Kind])
-	locked := a.onboardingConnectionBusy()
+	version, locked := firstNonEmptyText(row.HostVersion, s.HostVersions[row.Kind]), a.onboardingConnectionBusy()
 	ui.Column(c.Key("onboarding-connect-item-" + row.Kind)).FillWidth().Gap(0).Children(func() {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key: "onboarding-connect-" + row.Kind, Title: name, Desc: path, DescMono: true, Tooltip: path,
@@ -641,13 +609,8 @@ func (a *Controller) onboardingConnectRow(c *ui.Context, row AgentConnection) {
 							kitui.Text(c, tok, note, kitui.RoleMeta).TextColor(tok.Text2).Grow(1).MinWidth(0)
 						}
 						if previewPresent {
-							label := "查看变更预览"
-							if a.onboardingConnection.PreviewOpen[row.ID] || a.onboardingConnection.previewNeedsDisplay(preview) {
-								label = "收起变更预览"
-							}
-							kitui.TextButton(c, tok, label, func() {
-								toggleMap(&a.onboardingConnection.PreviewOpen, row.ID)
-							}).Label(label + "：" + name).Shrink(0)
+							label := ternary(a.onboardingConnection.PreviewOpen[row.ID] || a.onboardingConnection.previewNeedsDisplay(preview), "收起变更预览", "查看变更预览")
+							kitui.TextButton(c, tok, label, func() { toggleMap(&a.onboardingConnection.PreviewOpen, row.ID) }).Label(label + "：" + name).Shrink(0)
 						}
 					})
 				}
@@ -684,7 +647,7 @@ func (a *Controller) onboardingConnectionMenu(m *ui.Menu, row AgentConnection, s
 	p, eligible := a.onboardingConnectionPreview(row)
 	kitui.BuildMenu(m, []kitui.MenuItem{
 		{Label: "只接入这个", Disabled: !eligible || a.onboardingConnection.previewNeedsDisplay(p) || (status != "待接入" && status != "已跳过"), OnSelect: func() { a.confirmOnboardingConnection(row) }},
-		{Label: "跳过这个", Disabled: status != "待接入" && status != "待修复" && status != "待核对" && status != "待信任 Hooks", OnSelect: func() { a.skipOnboardingConnection(row.Kind) }},
+		{Label: "跳过这个", Disabled: !slices.Contains([]string{"待接入", "待修复", "待核对", "待信任 Hooks"}, status), OnSelect: func() { a.skipOnboardingConnection(row.Kind) }},
 		{Label: "更换配置目录…", Disabled: row.ID == "" || a.integrations.pendingConnection(row.ID) != nil || (a.host.ChooseProjectFolder == nil && len(row.Environments) == 0), OnSelect: func() {
 			if a.host.ChooseProjectFolder != nil {
 				if path, err := a.host.ChooseProjectFolder(); err != nil {
@@ -694,10 +657,7 @@ func (a *Controller) onboardingConnectionMenu(m *ui.Menu, row AgentConnection, s
 				}
 				return
 			}
-			if a.integrations.EnvironmentOpen == nil {
-				a.integrations.EnvironmentOpen = map[string]bool{}
-			}
-			a.integrations.EnvironmentOpen[row.ID] = true
+			setMap(&a.integrations.EnvironmentOpen, row.ID, true)
 		}},
 		{Label: "立即重新检测", OnSelect: func() { a.environment.pinnedPreviewRequested = nil; a.RefreshConnections() }},
 	})
@@ -735,10 +695,7 @@ func (a *Controller) onboardingConnectionRowDetails(c *ui.Context, row AgentConn
 	case needsHookRepair(row), preview.NeedsHookRepair:
 		r := row
 		r.Kind = effectiveKind
-		summary := hookRepairNotice(r)
-		if row.RepairSummary == "" && preview.RepairSummary != "" {
-			summary = preview.RepairSummary
-		}
+		summary := firstNonEmptyText(ternary(row.RepairSummary == "", preview.RepairSummary, ""), hookRepairNotice(r))
 		if summary != "" {
 			kitui.Text(c, tok, bootstrap.RedactInstallerText(summary), kitui.RoleMeta).TextColor(tok.Warning).LineHeight(1.5)
 		}
@@ -758,10 +715,7 @@ func (a *Controller) onboardingConnectionRowDetails(c *ui.Context, row AgentConn
 	sha := preview.EffectiveProposedSHA()
 	manual := eligible && (preview.Kind == "opencode" || sha == "")
 	if flow.previewNeedsDisplay(preview) && eligible {
-		if flow.PreviewOpen == nil {
-			flow.PreviewOpen = map[string]bool{}
-		}
-		flow.PreviewOpen[row.ID] = true
+		setMap(&flow.PreviewOpen, row.ID, true)
 	}
 	if flow.PreviewOpen[row.ID] && preview.InstanceID != "" {
 		ui.Column(c).FillWidth().Padding(sp3).Margin(sp2, 0).Gap(sp1).Radius(radius).Background(tok.Fill1).Children(func() {
@@ -778,11 +732,7 @@ func (a *Controller) onboardingConnectionRowDetails(c *ui.Context, row AgentConn
 			if preview.RepairSummary != "" {
 				kitui.Text(c, tok, bootstrap.RedactInstallerText(preview.RepairSummary), kitui.RoleMeta)
 			}
-			backup := "写入前自动备份原配置文件"
-			if preview.BackupPlan != "" {
-				backup = "备份位置 " + bootstrap.RedactInstallerText(preview.BackupPlan)
-			}
-			kitui.Text(c, tok, backup, kitui.RoleMeta)
+			kitui.Text(c, tok, ternary(preview.BackupPlan != "", "备份位置 "+bootstrap.RedactInstallerText(preview.BackupPlan), "写入前自动备份原配置文件"), kitui.RoleMeta)
 			renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
 		})
 		if eligible && len(preview.DisabledPlugins) != 0 {
@@ -804,11 +754,8 @@ func (a *Controller) onboardingConnectionRowDetails(c *ui.Context, row AgentConn
 		kitui.Text(c, tok, bootstrap.RedactInstallerText(message), kitui.RoleMeta).TextColor(tok.Danger)
 	}
 	if pending == nil && connectionActionAllowed(row, "allow_capture") {
-		if s.CaptureHelpCollapsed == nil {
-			s.CaptureHelpCollapsed = map[string]bool{}
-		}
 		wasCollapsed, hadChoice := s.CaptureHelpCollapsed[row.ID]
-		s.CaptureHelpCollapsed[row.ID] = true
+		setMap(&s.CaptureHelpCollapsed, row.ID, true)
 		a.captureConnectionDetails(c, row)
 		if hadChoice {
 			s.CaptureHelpCollapsed[row.ID] = wasCollapsed
@@ -862,15 +809,13 @@ func (a *Controller) pollFirstMemory(c *ui.Context) {
 	}
 	p.loading = true
 	since := g.since
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
+	a.goTimeout(8*time.Second, func(ctx context.Context) func() {
 		var result api.FirstMemoryProgress
 		apiClient, err := newAppAPIClient(control)
 		if err == nil {
 			result, err = apiClient.FirstMemoryProgress(ctx, since)
 		}
-		a.dispatch(func() {
+		return func() {
 			if a.firstMemory.probe != p {
 				return
 			}
@@ -887,8 +832,8 @@ func (a *Controller) pollFirstMemory(c *ui.Context) {
 				}
 				p.next = time.Now().Add(30 * time.Second)
 			}
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) guideProjectAvailable(p api.FirstMemoryProgress) bool {
@@ -898,16 +843,10 @@ func (a *Controller) guideProjectAvailable(p api.FirstMemoryProgress) bool {
 }
 
 var firstMemoryStateHints = map[string]string{
-	"captured":       "已采集这条会话。",
-	"queued":         "已采集这条会话，正在等待提炼。",
-	"processing":     "正在从这条会话中提炼记忆。",
-	"publishing":     "正在将提炼结果写入记忆目录。",
-	"capture_failed": "这条会话采集失败，可在项目管理中查看原因。",
-	"publish_failed": "提炼已完成，记忆目录更新失败。",
-	"failed":         "这条会话提炼失败，可在项目管理中查看原因。",
-	"no_memory":      "这条会话已处理，尚未生成可查看的记忆。",
-	"unknown":        "这条会话的提炼结果待核对。",
-	"ready":          "第一条记忆已生成",
+	"captured": "已采集这条会话。", "queued": "已采集这条会话，正在等待提炼。", "processing": "正在从这条会话中提炼记忆。",
+	"publishing": "正在将提炼结果写入记忆目录。", "capture_failed": "这条会话采集失败，可在项目管理中查看原因。",
+	"publish_failed": "提炼已完成，记忆目录更新失败。", "failed": "这条会话提炼失败，可在项目管理中查看原因。",
+	"no_memory": "这条会话已处理，尚未生成可查看的记忆。", "unknown": "这条会话的提炼结果待核对。", "ready": "第一条记忆已生成",
 }
 
 func (a *Controller) firstMemoryHint(p api.FirstMemoryProgress) (string, string) {
@@ -918,10 +857,7 @@ func (a *Controller) firstMemoryHint(p api.FirstMemoryProgress) (string, string)
 	if s.ConnectionsError != "" {
 		return "暂时无法读取 Agent 接入状态。", "重新检测"
 	}
-	rows := s.Connections.Connections
-	if a.initialSetup {
-		rows = a.onboardingConnectionRows()
-	}
+	rows := ternary(a.initialSetup, a.onboardingConnectionRows(), s.Connections.Connections)
 	verified, attention := false, ""
 	for _, row := range rows {
 		status, _ := a.onboardingConnectionStatus(row)
