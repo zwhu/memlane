@@ -39,37 +39,6 @@ func validSyncedHookBinary(path string) bool {
 	return filepath.IsAbs(path) && path == filepath.Clean(path) && !strings.ContainsAny(path, "\x00\r\n")
 }
 
-func hookProfilePaths(dir string) (cleaned, canonical string) {
-	if !filepath.IsAbs(dir) {
-		return "", ""
-	}
-	cleaned = filepath.Clean(dir)
-	path := cleaned
-	for {
-		resolved, err := filepath.EvalSymlinks(path)
-		if err == nil {
-			return cleaned, filepath.Join(resolved, strings.TrimPrefix(cleaned, path))
-		}
-		parent := filepath.Dir(path)
-		if !errors.Is(err, os.ErrNotExist) || parent == path {
-			return cleaned, cleaned
-		}
-		path = parent
-	}
-}
-
-func syncedProfileValue(profiles map[string]json.RawMessage, dir string) json.RawMessage {
-	if len(profiles) == 0 {
-		return nil
-	}
-	cleaned, canonical := hookProfilePaths(dir)
-	if canonical == "" {
-		return nil
-	}
-	value, _ := lookupHookHostBinding(profiles, cleaned, canonical)
-	return value
-}
-
 // RecordSyncedHookBinaries merges successfully synced targets into the store cache.
 func RecordSyncedHookBinaries(storeRoot string, updates []SyncedHookBinary) error {
 	if len(updates) == 0 {
@@ -102,7 +71,7 @@ func RecordSyncedHookBinaries(storeRoot string, updates []SyncedHookBinary) erro
 	}
 	for _, update := range updates {
 		host := CanonicalHost(update.Host)
-		cleaned, canonical := hookProfilePaths(update.ConfigDir)
+		cleaned, canonical := CanonicalHookProfileKey(update.ConfigDir)
 		if host == "" || canonical == "" || !validSyncedHookBinary(update.BinaryPath) {
 			return fmt.Errorf("invalid synced hook target for %q", update.Host)
 		}
@@ -133,7 +102,12 @@ func ReadSyncedHookBinary(storeRoot, host, configDir string) string {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return ""
 	}
-	if value := syncedProfileValue(entries[CanonicalHost(host)], configDir); value != nil {
+	cleaned, canonical := CanonicalHookProfileKey(configDir)
+	var value json.RawMessage
+	if canonical != "" {
+		value, _ = lookupHookHostBinding(entries[CanonicalHost(host)], cleaned, canonical)
+	}
+	if value != nil {
 		var path string
 		if json.Unmarshal(value, &path) == nil && validSyncedHookBinary(path) {
 			return path

@@ -15,9 +15,7 @@ func TestCaptureFilterExplicitPathSurvivesPatchLikeReturn(t *testing.T) {
 			got := EvaluateCaptureFilter(CaptureFilterInput{Host: HostCodex, Kind: "capture_trace", Content: map[string]any{
 				"origin_function": "Read", tc.pathKey: tc.path, tc.key: tc.body,
 			}})
-			if !got.Blocked || got.Rule != tc.rule || got.Source != "tool_path" {
-				t.Fatalf("explicit path rule was bypassed: %+v", got)
-			}
+			reject(t, !got.Blocked || got.Rule != tc.rule || got.Source != "tool_path", "explicit path rule was bypassed: %+v", got)
 		})
 	}
 }

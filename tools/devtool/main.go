@@ -1,37 +1,68 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
-
-	"github.com/zwhu/memlane/tools/devtool/release"
-	"github.com/zwhu/memlane/tools/devtool/site"
 )
 
-var extraCommands = map[string]func([]string) int{}
-var repoRootOverride string
-
 func repoRoot() (string, error) {
-	if repoRootOverride != "" {
-		return filepath.Abs(repoRootOverride)
-	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return "", err
 	}
-	for dir := cwd; ; dir = filepath.Dir(dir) {
-		mod, modErr := os.Stat(filepath.Join(dir, "go.mod"))
-		scripts, scriptsErr := os.Stat(filepath.Join(dir, "scripts"))
-		if modErr == nil && mod.Mode().IsRegular() && scriptsErr == nil && scripts.IsDir() {
-			return dir, nil
+	root := findAncestor(cwd, func(dir string) bool {
+		info, err := os.Stat(filepath.Join(dir, "scripts"))
+		return err == nil && info.IsDir() && isRegular(filepath.Join(dir, "go.mod"), true)
+	})
+	return cmp.Or(root, cwd), nil
+}
+
+func findAncestor(start string, matches func(string) bool) string {
+	for dir := start; dir != ""; dir = filepath.Dir(dir) {
+		if matches(dir) {
+			return dir
 		}
 		if dir == filepath.Dir(dir) {
-			return cwd, nil
+			break
 		}
 	}
+	return ""
+}
+
+func isRegular(path string, followLinks bool) bool {
+	stat := os.Lstat
+	if followLinks {
+		stat = os.Stat
+	}
+	info, err := stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func findReleaseRoot(followLinks, resolveExecutable bool) string {
+	cwd, _ := os.Getwd()
+	starts := []string{cwd}
+	if exe, err := os.Executable(); err == nil {
+		if resolveExecutable {
+			if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = resolved
+			}
+		}
+		starts = append(starts, filepath.Dir(exe))
+	}
+	for _, start := range starts {
+		if root := findAncestor(start, func(dir string) bool {
+			return isRegular(filepath.Join(dir, "go.mod"), followLinks) &&
+				isRegular(filepath.Join(dir, "mygo.json"), followLinks)
+		}); root != "" {
+			return root
+		}
+	}
+	return ""
 }
 
 var builtinCommands = map[string]func([]string) int{
@@ -42,31 +73,18 @@ var builtinCommands = map[string]func([]string) int{
 	"lint":                 runLint,
 	"diff-guard":           runDiffGuard,
 	"check":                runCheck,
-	"build-release":        release.RunBuildRelease,
-	"prepare-release-site": site.RunPrepareReleaseSite,
+	"build-release":        runBuildRelease,
+	"prepare-release-site": prepareReleaseSite,
 }
-
-func init() { release.PrepareSDKFunc = prepareMyGoSDK }
 
 func dispatch(args []string) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-		names := []string{"help"}
-		for name := range builtinCommands {
-			names = append(names, name)
-		}
-		for name := range extraCommands {
-			if builtinCommands[name] == nil && name != "help" {
-				names = append(names, name)
-			}
-		}
-		sort.Strings(names)
+		names := append(slices.Collect(maps.Keys(builtinCommands)), "help")
+		slices.Sort(names)
 		fmt.Printf("usage: devtool <%s> [args...]\n", strings.Join(names, "|"))
 		return 0
 	}
 	if command := builtinCommands[args[0]]; command != nil {
-		return command(args[1:])
-	}
-	if command := extraCommands[args[0]]; command != nil {
 		return command(args[1:])
 	}
 	fmt.Fprintf(os.Stderr, "unknown devtool command %q\n", args[0])

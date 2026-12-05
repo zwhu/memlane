@@ -2,7 +2,6 @@ package agents
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,271 +17,117 @@ import (
 func writeFakeAppServerScript(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	putFile(t, path, "#!/bin/sh\n"+body+"\n", 0o700)
 	return path
 }
 
-func TestProbeHostHookTrustAppServerCodexAndTraeX(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	binDir := filepath.Join(root, "bin")
+const staticHookFlags = " --gateway-url http://127.0.0.1:18174 --key-file /tmp/k"
 
-	codexProfile := filepath.Join(root, ".codex")
-	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
-		t.Fatal(err)
+func testHookConfig(t *testing.T, path, host string, marked bool, events ...string) string {
+	t.Helper()
+	groups := map[string]any{}
+	for _, event := range events {
+		handler := hookTestHandler("/bin/memlane hook " + host + " " + event + staticHookFlags)
+		group := map[string]any{"_memlane_managed": "memlane-hook", "hooks": []any{handler}}
+		if marked {
+			handler["_memlane_managed"] = "memlane-hook"
+		}
+		groups[event] = []any{group}
 	}
-	codexHooksPath := filepath.Join(codexProfile, "hooks.json")
-	codexHooksContent := `{
-  "hooks": {
-    "SessionStart": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex SessionStart --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}],
-    "UserPromptSubmit": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex UserPromptSubmit --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}],
-    "PostToolUse": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex PostToolUse --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}],
-    "PostToolUseFailure": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex PostToolUseFailure --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}],
-    "Stop": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}],
-    "PreCompact": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex PreCompact --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}],
-    "SessionEnd": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex SessionEnd --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]
-  }
-}`
-	if err := os.WriteFile(codexHooksPath, []byte(codexHooksContent), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	codexTOMLPath := filepath.Join(codexProfile, "config.toml")
-	codexTOMLContent := "model = \"gpt-5.4\"\n"
-	if err := os.WriteFile(codexTOMLPath, []byte(codexTOMLContent), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	body := fixtureJSON(t, map[string]any{"hooks": groups})
+	putFile(t, path, body, 0o600)
+	return body
+}
 
-	codexResponse, err := json.Marshal(map[string]any{
-		"id": 2,
-		"result": map[string]any{
-			"data": []any{
-				map[string]any{
-					"cwd": "/tmp",
-					"hooks": []any{
-						// System/third-party hook must be ignored.
-						map[string]any{
-							"key":         "/Library/CorpLink/resources:pre_tool_use:0:0",
-							"eventName":   "preToolUse",
-							"command":     "'/Library/CorpLink/resources/corplink-bridge' hook --agent 'codex' --event 'PreToolUse'",
-							"sourcePath":  "/Library/CorpLink/resources",
-							"enabled":     true,
-							"trustStatus": "untrusted",
-						},
-						// Third-party hook inside the same hooks.json must also be ignored.
-						map[string]any{
-							"key":         codexHooksPath + ":stop:1:0",
-							"eventName":   "stop",
-							"command":     "/opt/flux/flux-hook stop",
-							"sourcePath":  codexHooksPath,
-							"enabled":     true,
-							"trustStatus": "untrusted",
-						},
-						// 1 trusted + 3 untrusted + 2 modified + 1 disabled (trusted but enabled=false).
-						map[string]any{
-							"key":         codexHooksPath + ":session_start:0:0",
-							"eventName":   "sessionStart",
-							"command":     "'/bin/memlane' hook codex SessionStart --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'",
-							"sourcePath":  codexHooksPath,
-							"enabled":     true,
-							"trustStatus": "trusted",
-						},
-						map[string]any{
-							"key":         codexHooksPath + ":user_prompt_submit:0:0",
-							"eventName":   "userPromptSubmit",
-							"command":     "'/bin/memlane' hook codex UserPromptSubmit --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'",
-							"sourcePath":  codexHooksPath,
-							"enabled":     true,
-							"trustStatus": "untrusted",
-						},
-						map[string]any{
-							"key":         codexHooksPath + ":post_tool_use:0:0",
-							"eventName":   "postToolUse",
-							"command":     "'/bin/memlane' hook codex PostToolUse --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'",
-							"sourcePath":  codexHooksPath,
-							"enabled":     true,
-							"trustStatus": "untrusted",
-						},
-						map[string]any{
-							"key":         codexHooksPath + ":post_tool_use_failure:0:0",
-							"eventName":   "postToolUseFailure",
-							"command":     "'/bin/memlane' hook codex PostToolUseFailure --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'",
-							"sourcePath":  codexHooksPath,
-							"enabled":     true,
-							"trustStatus": "untrusted",
-						},
-						map[string]any{
-							"key":         codexHooksPath + ":stop:0:0",
-							"eventName":   "stop",
-							"command":     "'/bin/memlane' hook codex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'",
-							"sourcePath":  codexHooksPath,
-							"enabled":     true,
-							"trustStatus": "modified",
-						},
-						map[string]any{
-							"key":         codexHooksPath + ":pre_compact:0:0",
-							"eventName":   "preCompact",
-							"command":     "'/bin/memlane' hook codex PreCompact --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'",
-							"sourcePath":  codexHooksPath,
-							"enabled":     false,
-							"trustStatus": "modified",
-						},
-						map[string]any{
-							"key":         codexHooksPath + ":session_end:0:0",
-							"eventName":   "sessionEnd",
-							"command":     "'/bin/memlane' hook codex SessionEnd --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'",
-							"sourcePath":  codexHooksPath,
-							"enabled":     false,
-							"trustStatus": "trusted",
-						},
-					},
-				},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	codexRespFile := filepath.Join(root, "codex_resp.json")
-	if err := os.WriteFile(codexRespFile, codexResponse, 0o600); err != nil {
-		t.Fatal(err)
-	}
+func testRPCItem(path, keyEvent, event, command, status string, enabled bool) map[string]any {
+	return map[string]any{"key": path + ":" + keyEvent, "eventName": event, "command": command,
+		"sourcePath": path, "trustStatus": status, "enabled": enabled}
+}
 
-	codexScript := fmt.Sprintf(`
-if [ "$1" != "app-server" ]; then exit 2; fi
-if [ "$CODEX_HOME" != %q ]; then exit 3; fi
-if [ -n "$TRAE_HOME" ] || [ -n "$TRAECLI_HOME" ]; then exit 4; fi
+func testAppServer(t *testing.T, dir, name, response, setup, notice, afterReply, afterEOF string) string {
+	t.Helper()
+	return writeFakeAppServerScript(t, dir, name, fmt.Sprintf(`
+test "$1" = app-server || exit 2
+%s
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
-      printf '%%s\n' '{"method":"remoteControl/status/changed","params":{}}'
-      printf '%%s\n' '{"id":1,"result":{"codexHome":"%s"}}'
+      %s
+      printf '%%s\n' '{"id":1,"result":{}}'
       ;;
     *'"method":"hooks/list"'*)
-      IFS= read -r resp < %q
-      printf '%%s\n' "$resp"
+      printf '%%s\n' %s
+      %s
       ;;
   esac
 done
-`, codexProfile, codexProfile, codexRespFile)
-	codexBin := writeFakeAppServerScript(t, binDir, "codex", codexScript)
-
-	report := ProbeHostHookTrust(context.Background(), HostCodex, codexBin, codexProfile, []string{codexHooksPath})
-	if !report.Evaluated || report.Source != "app_server" || !report.NeedsTrust() {
-		t.Fatalf("unexpected codex trust report: %+v", report)
-	}
-	if report.TotalManaged != 7 || report.TrustedCount != 1 || report.UntrustedCount != 3 || report.ModifiedCount != 2 || report.DisabledCount != 1 {
-		t.Fatalf("unexpected codex counts: total=%d trusted=%d untrusted=%d modified=%d disabled=%d",
-			report.TotalManaged, report.TrustedCount, report.UntrustedCount, report.ModifiedCount, report.DisabledCount)
-	}
-	wantEvents := []string{"UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "PreCompact", "SessionEnd"}
-	if !slices.Equal(report.UntrustedEvents, wantEvents) {
-		t.Fatalf("UntrustedEvents = %v, want %v", report.UntrustedEvents, wantEvents)
-	}
-	// Strictly read-only check: config files must remain untouched byte-for-byte.
-	if got, err := os.ReadFile(codexHooksPath); err != nil || string(got) != codexHooksContent {
-		t.Fatalf("hooks.json was mutated during probe")
-	}
-	if got, err := os.ReadFile(codexTOMLPath); err != nil || string(got) != codexTOMLContent {
-		t.Fatalf("config.toml was mutated during probe")
-	}
-
-	// Verify TRAE CLI receives TRAE_HOME (and never TRAECLI_HOME) and handles all-trusted cleanly.
-	traeProfile := filepath.Join(root, ".trae")
-	traeHooksPath := filepath.Join(traeProfile, "cli", "hooks.json")
-	if err := os.MkdirAll(filepath.Dir(traeHooksPath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(traeHooksPath, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook traex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	traeResp, _ := json.Marshal(map[string]any{
-		"id": 2,
-		"result": map[string]any{
-			"data": []any{
-				map[string]any{
-					"hooks": []any{
-						map[string]any{
-							"key":         traeHooksPath + ":stop:0:0",
-							"eventName":   "stop",
-							"command":     "'/bin/memlane' hook traex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'",
-							"sourcePath":  traeHooksPath,
-							"enabled":     true,
-							"trustStatus": "trusted",
-						},
-					},
-				},
-			},
-		},
-	})
-	traeRespFile := filepath.Join(root, "trae_resp.json")
-	if err := os.WriteFile(traeRespFile, traeResp, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	traeScript := fmt.Sprintf(`
-if [ "$1" != "app-server" ]; then exit 2; fi
-if [ "$TRAE_HOME" != %q ]; then exit 3; fi
-if [ -n "$TRAECLI_HOME" ] || [ -n "$CODEX_HOME" ]; then exit 4; fi
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*) printf '%%s\n' '{"id":1,"result":{}}' ;;
-    *'"method":"hooks/list"'*) IFS= read -r resp < %q; printf '%%s\n' "$resp" ;;
-  esac
-done
-`, traeProfile, traeRespFile)
-	traeBin := writeFakeAppServerScript(t, binDir, "traecli", traeScript)
-
-	traeReport := ProbeHostHookTrust(context.Background(), HostTraeX, traeBin, traeProfile, nil)
-	if !traeReport.Evaluated || traeReport.Source != "app_server" || traeReport.NeedsTrust() ||
-		traeReport.TotalManaged != 1 || traeReport.TrustedCount != 1 {
-		t.Fatalf("unexpected trusted traex report: %+v", traeReport)
-	}
+%s
+`,
+		setup, notice, shellTestQuote(response), afterReply, afterEOF))
 }
 
-func TestProbeHostHookTrustAppServerTimeoutKillsProcessGroup(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	profile := filepath.Join(root, ".codex")
-	if err := os.MkdirAll(profile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	hooksPath := filepath.Join(profile, "hooks.json")
-	if err := os.WriteFile(hooksPath, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	pidFile := filepath.Join(root, "child.pid")
-	hangBin := writeFakeAppServerScript(t, filepath.Join(root, "bin"), "codex", fmt.Sprintf(`
-sleep 30 &
-echo $! > %q
-wait
-`, pidFile))
+func shellTestQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	report := ProbeHostHookTrust(ctx, HostCodex, hangBin, profile, []string{hooksPath})
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("probe took %v, exceeded context timeout", elapsed)
-	}
-	if report.Source != "none" || report.NeedsTrust() {
-		t.Fatalf("expected conservative none fallback without [hooks.state], got %+v", report)
-	}
-	if rawPID, err := os.ReadFile(pidFile); err == nil {
-		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); convErr == nil && pid > 0 {
-			deadline := time.Now().Add(time.Second)
-			for time.Now().Before(deadline) {
-				if err := syscall.Kill(pid, 0); err != nil {
-					return
-				}
-				time.Sleep(20 * time.Millisecond)
+func groupedHookResponse(t *testing.T, items []map[string]any) string {
+	t.Helper()
+	return fixtureJSON(t, map[string]any{"id": 2, "result": map[string]any{
+		"data": []any{map[string]any{"cwd": "/tmp", "hooks": items}},
+	}})
+}
+
+func TestProbeHostHookTrustAppServerCodexAndTraeX(t *testing.T) {
+	for _, host := range []string{HostCodex, HostTraeX} {
+		t.Run(host, func(t *testing.T) {
+			profile := t.TempDir()
+			hookPaths, tomlPaths := HookTrustConfigFiles(host, profile)
+			path := hookPaths[0]
+			events := []string{"Stop"}
+			statuses := []string{"trusted"}
+			enabled := []bool{true}
+			setup := fmt.Sprintf("test \"$TRAE_HOME\" = %q && test -z \"$TRAECLI_HOME$CODEX_HOME\" || exit 3\n", profile)
+			notice := ""
+			var items []map[string]any
+			if host == HostCodex {
+				events = []string{"SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "PreCompact", "SessionEnd"}
+				statuses = []string{"trusted", "untrusted", "untrusted", "untrusted", "modified", "modified", "trusted"}
+				enabled = []bool{true, true, true, true, true, false, false}
+				setup = fmt.Sprintf("test \"$CODEX_HOME\" = %q && test -z \"$TRAE_HOME$TRAECLI_HOME\" || exit 3\n", profile)
+				notice = "printf '%s\\n' '{\"method\":\"remoteControl/status/changed\",\"params\":{}}'"
+				items = append(items,
+					testRPCItem("/Library/CorpLink/resources", "pre_tool_use:0:0", "preToolUse", "'/Library/CorpLink/resources/corplink-bridge' hook --agent 'codex' --event 'PreToolUse'", "untrusted", true),
+					testRPCItem(path, "stop:1:0", "stop", "/opt/flux/flux-hook stop", "untrusted", true))
 			}
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-			t.Fatalf("child process %d survived app-server probe cleanup", pid)
-		}
+			hooks := testHookConfig(t, path, host, true, events...)
+			const config = "model = \"gpt-5.4\"\n"
+			putFile(t, tomlPaths[0], config, 0o600)
+			for i, event := range events {
+				wireEvent := strings.ToLower(event[:1]) + event[1:]
+				items = append(items, testRPCItem(path, snakeHookEventName(event)+":0:0", wireEvent,
+					"/bin/memlane hook "+host+" "+event+staticHookFlags, statuses[i], enabled[i]))
+			}
+			server := testAppServer(t, profile, "host", groupedHookResponse(t, items), setup, notice, "", "")
+			if host == HostTraeX {
+				hookPaths = nil // Exercise profile-relative discovery.
+			}
+			report := ProbeHostHookTrust(context.Background(), host, server, profile, hookPaths)
+			wantTrust := host == HostCodex
+			if !report.Evaluated || report.Source != "app_server" || report.NeedsTrust() != wantTrust ||
+				report.TotalManaged != len(events) || report.TrustedCount != 1 {
+				t.Fatalf("unexpected report: %+v", report)
+			}
+			if wantTrust && (report.UntrustedCount != 3 || report.ModifiedCount != 2 || report.DisabledCount != 1 ||
+				!slices.Equal(report.UntrustedEvents, events[1:])) {
+				t.Fatalf("unexpected Codex trust breakdown: %+v", report)
+			}
+			for file, want := range map[string]string{path: hooks, tomlPaths[0]: config} {
+				got, err := os.ReadFile(file)
+				if err != nil || string(got) != want {
+					t.Fatalf("probe changed %s: %v", file, err)
+				}
+			}
+		})
 	}
 }
 
@@ -291,92 +136,48 @@ func TestProbeHostHookTrustTOMLFallback(t *testing.T) {
 	root := t.TempDir()
 	profile := filepath.Join(root, ".trae")
 	hooksPath := filepath.Join(profile, "cli", "hooks.json")
-	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	hooksDoc := `{
-  "hooks": {
-    "SessionStart": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook traex SessionStart --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'"}]}],
-    "UserPromptSubmit": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook traex UserPromptSubmit --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'"}]}],
-    "PostToolUse": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook traex PostToolUse --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'"}]}],
-    "Stop": [{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook traex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'"}]}]
-  }
-}`
-	if err := os.WriteFile(hooksPath, []byte(hooksDoc), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testHookConfig(t, hooksPath, HostTraeX, false, "SessionStart", "UserPromptSubmit", "PostToolUse", "Stop")
 	stubBin := writeFakeAppServerScript(t, filepath.Join(root, "bin"), "traecli", "exit 0")
 
-	// 1. Without [hooks.state], fallback is conservative and returns Source="none".
 	tomlPath := filepath.Join(profile, "traecli.toml")
-	if err := os.WriteFile(tomlPath, []byte("model = \"doubao-seed-code\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	noneReport := ProbeHostHookTrust(context.Background(), HostTraeX, stubBin, profile, []string{hooksPath})
-	if noneReport.Evaluated || noneReport.Source != "none" || noneReport.NeedsTrust() {
-		t.Fatalf("expected conservative none report without [hooks.state], got %+v", noneReport)
-	}
-
-	// 2. With [hooks.state]: 1 trusted, 1 disabled (enabled=false), 1 missing trusted_hash, 1 absent from table.
-	canonHooks := canonicalHookPath(hooksPath)
-	tomlWithState := fmt.Sprintf(`
-[hooks.state.%q]
-enabled = true
-trusted_hash = "sha256:aaa111"
-
-[hooks.state.%q]
-enabled = false
-trusted_hash = "sha256:bbb222"
-
-[hooks.state.%q]
-enabled = true
-`, canonHooks+":session_start:0:0", canonHooks+":user_prompt_submit:0:0", canonHooks+":post_tool_use:0:0")
-	if err := os.WriteFile(tomlPath, []byte(tomlWithState), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fallbackReport := ProbeHostHookTrust(context.Background(), HostTraeX, stubBin, profile, []string{hooksPath})
-	if !fallbackReport.Evaluated || fallbackReport.Source != "toml_fallback" || !fallbackReport.NeedsTrust() {
-		t.Fatalf("unexpected toml fallback report: %+v", fallbackReport)
-	}
-	if fallbackReport.TotalManaged != 4 || fallbackReport.TrustedCount != 1 || fallbackReport.UntrustedCount != 2 || fallbackReport.DisabledCount != 1 {
-		t.Fatalf("unexpected fallback counts: total=%d trusted=%d untrusted=%d disabled=%d",
-			fallbackReport.TotalManaged, fallbackReport.TrustedCount, fallbackReport.UntrustedCount, fallbackReport.DisabledCount)
-	}
-
-	// 3. When all 4 entries have trusted_hash and enabled=true, fallback reports all trusted.
-	tomlAllTrusted := fmt.Sprintf(`
-[hooks.state.%q]
-enabled = true
-trusted_hash = "sha256:aaa111"
-
-[hooks.state.%q]
-enabled = true
-trusted_hash = "sha256:bbb222"
-
-[hooks.state.%q]
-enabled = true
-trusted_hash = "sha256:ccc333"
-
-[hooks.state.%q]
-enabled = true
-trusted_hash = "sha256:ddd444"
-`, canonHooks+":session_start:0:0", canonHooks+":user_prompt_submit:0:0", canonHooks+":post_tool_use:0:0", canonHooks+":stop:0:0")
-	if err := os.WriteFile(tomlPath, []byte(tomlAllTrusted), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	trustedReport := ProbeHostHookTrust(context.Background(), HostTraeX, stubBin, profile, []string{hooksPath})
-	if !trustedReport.Evaluated || trustedReport.Source != "toml_fallback" || trustedReport.NeedsTrust() || trustedReport.TrustedCount != 4 {
-		t.Fatalf("expected all-trusted fallback report, got %+v", trustedReport)
+	events := []string{"session_start", "user_prompt_submit", "post_tool_use", "stop"}
+	for _, tc := range []struct {
+		name                                string
+		state                               string
+		total, trusted, untrusted, disabled int
+	}{
+		{"missing table", "", 0, 0, 0, 0},
+		{"mixed", "tdu", 4, 1, 2, 1},
+		{"all trusted", "tttt", 4, 4, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc strings.Builder
+			doc.WriteString("model = \"doubao-seed-code\"\n")
+			for i, status := range tc.state {
+				key := canonicalHookPath(hooksPath) + ":" + events[i] + ":0:0"
+				fmt.Fprintf(&doc, "[hooks.state.%q]\nenabled = %t\n", key, status != 'd')
+				if status != 'u' {
+					fmt.Fprintf(&doc, "trusted_hash = \"sha256:%d\"\n", i)
+				}
+			}
+			putFile(t, tomlPath, doc.String(), 0o600)
+			report := ProbeHostHookTrust(context.Background(), HostTraeX, stubBin, profile, []string{hooksPath})
+			source := "toml_fallback"
+			if tc.total == 0 {
+				source = "none"
+			}
+			if report.Source != source || report.Evaluated != (tc.total != 0) ||
+				report.NeedsTrust() != (tc.untrusted+tc.disabled > 0) || report.TotalManaged != tc.total ||
+				report.TrustedCount != tc.trusted || report.UntrustedCount != tc.untrusted || report.DisabledCount != tc.disabled {
+				t.Fatalf("unexpected fallback report: %+v", report)
+			}
+		})
 	}
 }
 
 func TestProbeHostHookTrustIgnoresThirdPartyOnlyHooks(t *testing.T) {
-	t.Parallel()
 	root := t.TempDir()
 	profile := filepath.Join(root, ".codex")
-	if err := os.MkdirAll(profile, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	hooksPath := filepath.Join(profile, "hooks.json")
 	thirdPartyHooks := `{
   "hooks": {
@@ -384,9 +185,7 @@ func TestProbeHostHookTrustIgnoresThirdPartyOnlyHooks(t *testing.T) {
     "SessionStart": [{"hooks":[{"type":"command","command":"/usr/local/bin/other-tool start"}]}]
   }
 }`
-	if err := os.WriteFile(hooksPath, []byte(thirdPartyHooks), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	putFile(t, hooksPath, thirdPartyHooks, 0o600)
 	canonHooks := canonicalHookPath(hooksPath)
 	tomlPath := filepath.Join(profile, "config.toml")
 	tomlWithUntrustedThirdParty := fmt.Sprintf(`
@@ -396,9 +195,7 @@ enabled = false
 [hooks.state.%q]
 enabled = true
 `, canonHooks+":stop:0:0", canonHooks+":session_start:0:0")
-	if err := os.WriteFile(tomlPath, []byte(tomlWithUntrustedThirdParty), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	putFile(t, tomlPath, tomlWithUntrustedThirdParty, 0o600)
 
 	if HasManagedHostHooks(HostCodex, profile, []string{hooksPath}) {
 		t.Fatalf("HasManagedHostHooks must be false for third-party-only hooks.json")
@@ -406,42 +203,8 @@ enabled = true
 
 	// 1. Working app-server returns only third-party untrusted/disabled hooks -> must return
 	// Evaluated:true, Source:"app_server", TotalManaged:0, NeedsTrust:false without falling into TOML.
-	respRaw, err := json.Marshal(map[string]any{
-		"id": 2,
-		"result": map[string]any{
-			"data": []any{
-				map[string]any{
-					"hooks": []any{
-						map[string]any{
-							"key":         hooksPath + ":stop:0:0",
-							"eventName":   "stop",
-							"command":     "/opt/flux/flux-hook stop",
-							"sourcePath":  hooksPath,
-							"enabled":     false,
-							"trustStatus": "untrusted",
-						},
-					},
-				},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	respFile := filepath.Join(root, "third_party_resp.json")
-	if err := os.WriteFile(respFile, respRaw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	codexBin := writeFakeAppServerScript(t, filepath.Join(root, "bin"), "codex", fmt.Sprintf(`
-if [ "$1" != "app-server" ]; then exit 2; fi
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*) printf '%%s\n' '{"id":1,"result":{}}' ;;
-    *'"method":"hooks/list"'*) IFS= read -r resp < %q; printf '%%s\n' "$resp" ;;
-  esac
-done
-`, respFile))
-
+	item := testRPCItem(hooksPath, "stop:0:0", "stop", "/opt/flux/flux-hook stop", "untrusted", false)
+	codexBin := testAppServer(t, root, "codex", groupedHookResponse(t, []map[string]any{item}), "", "", "", "")
 	appReport := ProbeHostHookTrust(context.Background(), HostCodex, codexBin, profile, []string{hooksPath})
 	if !appReport.Evaluated || appReport.Source != "app_server" || appReport.TotalManaged != 0 || appReport.NeedsTrust() {
 		t.Fatalf("app-server with zero managed hooks fell back or misclassified third-party hook: %+v", appReport)
@@ -455,154 +218,78 @@ done
 	}
 }
 
-func TestProbeHostHookTrustAppServerGracefulExitOnStdinEOF(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	profile := filepath.Join(root, ".codex")
-	if err := os.MkdirAll(profile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	hooksPath := filepath.Join(profile, "hooks.json")
-	if err := os.WriteFile(hooksPath, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	respRaw, err := json.Marshal(map[string]any{
-		"id": 2,
-		"result": map[string]any{
-			"data": []any{
-				map[string]any{
-					"hooks": []any{
-						map[string]any{
-							"key":         hooksPath + ":stop:0:0",
-							"eventName":   "stop",
-							"command":     "/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k",
-							"sourcePath":  hooksPath,
-							"enabled":     true,
-							"trustStatus": "trusted",
-						},
-					},
-				},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	respFile := filepath.Join(root, "graceful_resp.json")
-	if err := os.WriteFile(respFile, respRaw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	arg0Dir := filepath.Join(profile, "tmp", "arg0-test")
-	cleanMarker := filepath.Join(root, "clean_exit.txt")
-	// Simulates codex/traecli creating tmp/arg0*/.lock and cleaning it on stdin EOF.
-	// A zero-wait SIGKILL would abort before sleep+cleanup could run.
-	gracefulBin := writeFakeAppServerScript(t, filepath.Join(root, "bin"), "codex", fmt.Sprintf(`
-if [ "$1" != "app-server" ]; then exit 2; fi
-mkdir -p %q
-touch %q
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*) printf '%%s\n' '{"id":1,"result":{}}' ;;
-    *'"method":"hooks/list"'*) IFS= read -r resp < %q; printf '%%s\n' "$resp" ;;
-  esac
-done
-sleep 0.05
-rm -rf %q
-printf 'clean_exit\n' > %q
-`, arg0Dir, filepath.Join(arg0Dir, ".lock"), respFile, arg0Dir, cleanMarker))
-
-	report := ProbeHostHookTrust(context.Background(), HostCodex, gracefulBin, profile, []string{hooksPath})
-	if !report.Evaluated || report.Source != "app_server" || report.NeedsTrust() || report.TrustedCount != 1 {
-		t.Fatalf("unexpected graceful report: %+v", report)
-	}
-	markerBytes, err := os.ReadFile(cleanMarker)
-	if err != nil || strings.TrimSpace(string(markerBytes)) != "clean_exit" {
-		t.Fatalf("child did not complete graceful stdin-EOF shutdown (received premature SIGKILL?): err=%v content=%q", err, string(markerBytes))
-	}
-	if _, err := os.Stat(arg0Dir); !os.IsNotExist(err) {
-		t.Fatalf("temporary arg0 directory was leaked: stat err=%v", err)
+func TestProbeHostHookTrustAppServerCleanup(t *testing.T) {
+	for _, name := range []string{"RPC timeout", "graceful EOF", "stuck after reply"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			profile := filepath.Join(root, ".codex")
+			hooks := filepath.Join(profile, "hooks.json")
+			testHookConfig(t, hooks, HostCodex, false, "Stop")
+			pidFile := filepath.Join(root, "child.pid")
+			hang := fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile)
+			ctx := context.Background()
+			switch name {
+			case "RPC timeout":
+				server := writeFakeAppServerScript(t, root, "codex", hang)
+				ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				report := ProbeHostHookTrust(ctx, HostCodex, server, profile, []string{hooks})
+				if time.Since(start) > 2*time.Second || report.Source != "none" || report.NeedsTrust() {
+					t.Fatalf("RPC timeout after %v returned %+v", time.Since(start), report)
+				}
+				checkAppServerChildExited(t, pidFile, false)
+			case "graceful EOF":
+				lock := filepath.Join(profile, "tmp", "arg0-test")
+				marker := filepath.Join(root, "clean_exit.txt")
+				setup := fmt.Sprintf("mkdir -p %q; touch %q", lock, filepath.Join(lock, ".lock"))
+				cleanup := fmt.Sprintf("sleep 0.05; rm -rf %q; printf 'clean_exit\\n' > %q", lock, marker)
+				item := testRPCItem(hooks, "stop:0:0", "stop", "/bin/memlane hook codex Stop"+staticHookFlags, "trusted", true)
+				server := testAppServer(t, root, "codex", groupedHookResponse(t, []map[string]any{item}), setup, "", "", cleanup)
+				report := ProbeHostHookTrust(ctx, HostCodex, server, profile, []string{hooks})
+				if !report.Evaluated || report.Source != "app_server" || report.NeedsTrust() || report.TrustedCount != 1 {
+					t.Fatalf("unexpected graceful report: %+v", report)
+				}
+				body, err := os.ReadFile(marker)
+				if err != nil || strings.TrimSpace(string(body)) != "clean_exit" {
+					t.Fatalf("host did not complete cleanup: content=%q, error=%v", body, err)
+				}
+				if _, err := os.Stat(lock); !os.IsNotExist(err) {
+					t.Fatalf("host leaked the temporary directory: %v", err)
+				}
+			case "stuck after reply":
+				item := testRPCItem(hooks, "stop:0:0", "stop", "/bin/memlane hook codex Stop"+staticHookFlags, "untrusted", true)
+				server := testAppServer(t, root, "codex", groupedHookResponse(t, []map[string]any{item}), "", "", hang, "")
+				start := time.Now()
+				report := ProbeHostHookTrust(ctx, HostCodex, server, profile, []string{hooks})
+				if time.Since(start) >= defaultHookTrustProbeTimeout-500*time.Millisecond ||
+					!report.Evaluated || report.Source != "app_server" || !report.NeedsTrust() {
+					t.Fatalf("stuck probe took %v and returned %+v", time.Since(start), report)
+				}
+				checkAppServerChildExited(t, pidFile, true)
+			}
+		})
 	}
 }
 
-func TestProbeHostHookTrustAppServerKillsProcessIgnoringStdinEOF(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	profile := filepath.Join(root, ".codex")
-	if err := os.MkdirAll(profile, 0o700); err != nil {
-		t.Fatal(err)
+func checkAppServerChildExited(t *testing.T, pidFile string, required bool) {
+	t.Helper()
+	raw, err := os.ReadFile(pidFile)
+	pid, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || parseErr != nil || pid <= 0 {
+		if required {
+			t.Fatalf("missing or invalid child PID %q: %v, %v", raw, err, parseErr)
+		}
+		return
 	}
-	hooksPath := filepath.Join(profile, "hooks.json")
-	if err := os.WriteFile(hooksPath, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	respRaw, err := json.Marshal(map[string]any{
-		"id": 2,
-		"result": map[string]any{
-			"data": []any{
-				map[string]any{
-					"hooks": []any{
-						map[string]any{
-							"key":         hooksPath + ":stop:0:0",
-							"eventName":   "stop",
-							"command":     "/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k",
-							"sourcePath":  hooksPath,
-							"enabled":     true,
-							"trustStatus": "untrusted",
-						},
-					},
-				},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	respFile := filepath.Join(root, "hang_after_reply_resp.json")
-	if err := os.WriteFile(respFile, respRaw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	pidFile := filepath.Join(root, "stuck_child.pid")
-	stuckBin := writeFakeAppServerScript(t, filepath.Join(root, "bin"), "codex", fmt.Sprintf(`
-if [ "$1" != "app-server" ]; then exit 2; fi
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*) printf '%%s\n' '{"id":1,"result":{}}' ;;
-    *'"method":"hooks/list"'*)
-      IFS= read -r resp < %q
-      printf '%%s\n' "$resp"
-      sleep 30 &
-      echo $! > %q
-      wait
-      ;;
-  esac
-done
-`, respFile, pidFile))
-
-	start := time.Now()
-	report := ProbeHostHookTrust(context.Background(), HostCodex, stuckBin, profile, []string{hooksPath})
-	if elapsed := time.Since(start); elapsed >= defaultHookTrustProbeTimeout-500*time.Millisecond {
-		t.Fatalf("probe took %v waiting on stuck process after reply (expected graceful kill well before %v)", elapsed, defaultHookTrustProbeTimeout)
-	}
-	if !report.Evaluated || report.Source != "app_server" || !report.NeedsTrust() {
-		t.Fatalf("unexpected report from stuck-after-reply child: %+v", report)
-	}
-	rawPID, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("expected child pid file: %v", err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
-	if err != nil || pid <= 0 {
-		t.Fatalf("invalid child pid %q: %v", string(rawPID), err)
-	}
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); err != nil {
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		if syscall.Kill(pid, 0) != nil {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	_ = syscall.Kill(pid, syscall.SIGKILL)
-	t.Fatalf("stuck child process %d survived graceful-timeout SIGKILL escalation", pid)
+	t.Fatalf("child process %d survived app-server cleanup", pid)
 }
 
 func TestProbeHostHookTrustAppServerTimeoutWatchdogRace(t *testing.T) {
@@ -610,13 +297,8 @@ func TestProbeHostHookTrustAppServerTimeoutWatchdogRace(t *testing.T) {
 	// starve other parallel tests' macOS execve latency under -race.
 	root := t.TempDir()
 	profile := filepath.Join(root, ".codex")
-	if err := os.MkdirAll(profile, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	hooksPath := filepath.Join(profile, "hooks.json")
-	if err := os.WriteFile(hooksPath, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testHookConfig(t, hooksPath, HostCodex, false, "Stop")
 	flakyBin := writeFakeAppServerScript(t, filepath.Join(root, "bin"), "codex", `
 sleep 0.03
 printf '%s\n' '{"id":1,"result":{}}'
@@ -849,9 +531,7 @@ func TestSameHookKeyFile(t *testing.T) {
 	key := filepath.Join(dir, "agent.key")
 	otherKey := filepath.Join(dir, "other.key")
 	for _, file := range []string{key, otherKey} {
-		if err := os.WriteFile(file, []byte("test-key"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		putFile(t, file, "test-key", 0o600)
 	}
 	insecure := filepath.Join(dir, "insecure.key")
 	empty := filepath.Join(dir, "empty.key")
@@ -859,40 +539,24 @@ func TestSameHookKeyFile(t *testing.T) {
 	whitespace := filepath.Join(dir, "whitespace.key")
 	nonASCII := filepath.Join(dir, "non-ascii.key")
 	control := filepath.Join(dir, "control.key")
-	if err := os.WriteFile(insecure, []byte("test-key"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(insecure, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(empty, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(oversized, []byte(strings.Repeat("x", 4097)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.WriteFile(insecure, []byte("test-key"), 0o644))
+	mustSucceed(t, os.Chmod(insecure, 0o644))
+	mustSucceed(t, os.WriteFile(empty, nil, 0o600))
+	putFile(t, oversized, strings.Repeat("x", 4097), 0o600)
 	for path, content := range map[string]string{whitespace: "\n", nonASCII: "clé", control: "test\tkey"} {
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		putFile(t, path, content, 0o600)
 	}
 	missing := filepath.Join(dir, "missing.key")
 	keyLink := filepath.Join(dir, "linked.key")
 	dirLink := filepath.Join(t.TempDir(), "linked-dir")
 	dangling := filepath.Join(dir, "dangling.key")
 	for link, target := range map[string]string{keyLink: key, dirLink: dir, dangling: missing} {
-		if err := os.Symlink(target, link); err != nil {
-			t.Fatal(err)
-		}
+		mustSucceed(t, os.Symlink(target, link))
 	}
 	hardLink := filepath.Join(dir, "hard-link.key")
-	if err := os.Link(key, hardLink); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.Link(key, hardLink))
 	fifo := filepath.Join(dir, "key.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, syscall.Mkfifo(fifo, 0o600))
 	for _, tc := range []struct {
 		name, actual, expected string
 		want                   bool
@@ -933,9 +597,7 @@ func TestHookTrustCountsCommandsInMixedGroup(t *testing.T) {
 			profile := t.TempDir()
 			hookPaths, tomlPaths := HookTrustConfigFiles(host, profile)
 			path := hookPaths[0]
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			mustSucceed(t, os.MkdirAll(filepath.Dir(path), 0o700))
 			users := []string{
 				`echo "memlane hook"`,
 				"/usr/local/bin/my-tool --memlane-hook",
@@ -948,15 +610,6 @@ func TestHookTrustCountsCommandsInMixedGroup(t *testing.T) {
 			}
 			managed := []string{"/bin/memlane hook " + host + " Stop --gateway-url http://localhost:18174 --key-file /tmp/k",
 				legacyScript, "/old/memlane-hook Stop", "/bin/memlane hook " + host + " Stop"}
-			respFile := filepath.Join(profile, "response.json")
-			executable := writeFakeAppServerScript(t, profile, "trust-host", fmt.Sprintf(`
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*) printf '%%s\n' '{"id":1,"result":{}}' ;;
-    *'"method":"hooks/list"'*) IFS= read -r resp < %q; printf '%%s\n' "$resp" ;;
-  esac
-done
-`, respFile))
 			for _, installed := range []bool{true, false} {
 				commands := slices.Clone(users)
 				if installed {
@@ -964,7 +617,7 @@ done
 				}
 				var rows, rpc []map[string]any
 				for i, cmd := range commands {
-					row := map[string]any{"type": "command", "command": cmd}
+					row := hookTestHandler(cmd)
 					if cmd == managed[len(managed)-1] {
 						row["_memlane_managed"] = "memlane-hook"
 					}
@@ -975,18 +628,10 @@ done
 				// The same four-word command under a different RPC event must not borrow its marker.
 				rpc = append(rpc, map[string]any{"event_name": "sessionStart", "command": managed[len(managed)-1],
 					"sourcePath": path, "trustStatus": "untrusted"})
-				writeJSON := func(path string, body any) {
-					t.Helper()
-					raw, err := json.Marshal(body)
-					if err != nil {
-						t.Fatal(err)
-					}
-					putFile(t, path, string(raw)+"\n", 0o600)
-				}
-				writeJSON(path, map[string]any{"hooks": map[string]any{"Stop": []any{
+				putFile(t, path, fixtureJSON(t, map[string]any{"hooks": map[string]any{"Stop": []any{
 					map[string]any{"_memlane_managed": "memlane-hook", "hooks": rows},
-				}}})
-				writeJSON(respFile, map[string]any{"id": 2, "result": map[string]any{"hooks": rpc}})
+				}}}), 0o600)
+				executable := writeHookTrustResponse(t, rpc)
 				putFile(t, tomlPaths[0], fmt.Sprintf("[hooks.state.%q]\nenabled = false\n", path+":stop:0:0"), 0o600)
 				if got := HasManagedHostHooks(host, profile, nil); got != installed {
 					t.Fatalf("HasManagedHostHooks = %v, want %v", got, installed)
@@ -1052,21 +697,8 @@ func TestHookTrustMarkerBelongsToExactHandler(t *testing.T) {
 
 func writeHookTrustResponse(t *testing.T, items []map[string]any) string {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{"id": 2, "result": map[string]any{"hooks": items}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	response := filepath.Join(dir, "response.json")
-	putFile(t, response, string(raw)+"\n", 0o600)
-	return writeFakeAppServerScript(t, dir, "trust-host", fmt.Sprintf(`
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*) printf '%%s\n' '{"id":1,"result":{}}' ;;
-    *'"method":"hooks/list"'*) IFS= read -r resp < %q; printf '%%s\n' "$resp" ;;
-  esac
-done
-`, response))
+	response := fixtureJSON(t, map[string]any{"id": 2, "result": map[string]any{"hooks": items}})
+	return testAppServer(t, t.TempDir(), "trust-host", response, "", "", "", "")
 }
 
 func TestCustomHookBinaryInTrustAndConflicts(t *testing.T) {
@@ -1111,17 +743,13 @@ func TestConfiguredHookBinaryUsesFileIdentity(t *testing.T) {
 	putFile(t, binary, "first", 0o700)
 	putFile(t, other, "second", 0o700)
 	child := filepath.Join(root, "other", "child")
-	if err := os.Mkdir(child, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.Mkdir(child, 0o700))
 	for name, target := range map[string]string{
 		"linked-dir": child,
 		"alias":      binary,
 		"dangling":   filepath.Join(root, "missing", "child"),
 	} {
-		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
-			t.Fatal(err)
-		}
+		mustSucceed(t, os.Symlink(target, filepath.Join(root, name)))
 	}
 	for _, tc := range []struct {
 		program, binary string
@@ -1219,88 +847,44 @@ done
 func TestSafeReadPrivateFile(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	privDir := filepath.Join(root, "private")
-	if err := os.MkdirAll(privDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	good := filepath.Join(privDir, "good.json")
-	if err := os.WriteFile(good, []byte(`{"ok":true}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
+	dir := filepath.Join(root, "private")
+	good := filepath.Join(dir, "good.json")
+	putFile(t, good, `{"ok":true}`, 0o600)
 	got, info, err := SafeReadPrivateFile(good, 1024)
-	if err != nil {
-		t.Fatalf("SafeReadPrivateFile(good) failed: %v", err)
-	}
+	mustSucceed(t, err)
 	if string(got) != `{"ok":true}` || info.Mode().Perm() != 0o600 {
-		t.Fatalf("unexpected read result: %q, mode=%o", string(got), info.Mode().Perm())
+		t.Fatalf("unexpected read result: %q, mode=%o", got, info.Mode().Perm())
 	}
-
-	// Reject symlink file.
-	symFile := filepath.Join(privDir, "sym.json")
-	if err := os.Symlink(good, symFile); err != nil {
-		t.Fatal(err)
+	symFile := workspaceTestLink(t, good, filepath.Join(dir, "symlink"))
+	symDir := workspaceTestLink(t, dir, filepath.Join(root, "linked-dir"))
+	hard := filepath.Join(dir, "hard")
+	putFile(t, hard, "secret", 0o600)
+	mustSucceed(t, os.Link(hard, hard+"-link"))
+	for _, mode := range []os.FileMode{0o640, 0o644} {
+		path := filepath.Join(dir, fmt.Sprint(mode))
+		putFile(t, path, "secret", 0o600)
+		mustSucceed(t, os.Chmod(path, mode))
 	}
-	if _, _, err := SafeReadPrivateFile(symFile, 1024); err == nil {
-		t.Fatal("expected symlink file to be rejected")
-	}
-
-	// Reject symlink parent directory.
-	symDir := filepath.Join(root, "symdir")
-	if err := os.Symlink(privDir, symDir); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := SafeReadPrivateFile(filepath.Join(symDir, "good.json"), 1024); err == nil {
-		t.Fatal("expected symlink parent directory to be rejected")
-	}
-
-	// Reject 0644 and 0640 permissions.
-	for _, perm := range []os.FileMode{0o644, 0o640} {
-		badPerm := filepath.Join(privDir, fmt.Sprintf("perm-%o.json", perm))
-		if err := os.WriteFile(badPerm, []byte("secret"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(badPerm, perm); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := SafeReadPrivateFile(badPerm, 1024); err == nil {
-			t.Fatalf("expected perm %04o to be rejected", perm)
-		}
-	}
-
-	// Reject hardlink (nlink > 1).
-	hardTarget := filepath.Join(privDir, "hard-target.json")
-	hardLink := filepath.Join(privDir, "hard-link.json")
-	if err := os.WriteFile(hardTarget, []byte("secret"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(hardTarget, hardLink); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := SafeReadPrivateFile(hardTarget, 1024); err == nil {
-		t.Fatal("expected hardlinked file (nlink>1) to be rejected")
-	}
-
-	// Reject oversized file.
-	if _, _, err := SafeReadPrivateFile(good, 4); err == nil {
-		t.Fatal("expected oversized file to be rejected")
-	}
-
-	// Reject group/world-writable parent directory with actionable chmod 700 hint.
-	wideDir := filepath.Join(root, "wide")
-	if err := os.MkdirAll(wideDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	wideFile := filepath.Join(wideDir, "binding.json")
-	if err := os.WriteFile(wideFile, []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(wideDir, 0o775); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(wideDir, 0o700) })
-	_, _, err = SafeReadPrivateFile(wideFile, 1024)
-	if err == nil || !strings.Contains(err.Error(), "chmod 700") {
-		t.Fatalf("expected group-writable parent dir error with chmod 700 hint, got: %v", err)
+	wide := filepath.Join(root, "wide", "binding.json")
+	putFile(t, wide, "{}", 0o600)
+	mustSucceed(t, os.Chmod(filepath.Dir(wide), 0o775))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(wide), 0o700) })
+	for _, tc := range []struct {
+		name, path, diagnostic string
+		limit                  int64
+	}{
+		{"leaf symlink", symFile, "", 1024},
+		{"parent symlink", filepath.Join(symDir, filepath.Base(good)), "", 1024},
+		{"hard link", hard, "", 1024},
+		{"0640", filepath.Join(dir, fmt.Sprint(os.FileMode(0o640))), "", 1024},
+		{"0644", filepath.Join(dir, fmt.Sprint(os.FileMode(0o644))), "", 1024},
+		{"too large", good, "", 4},
+		{"writable parent", wide, "chmod 700", 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := SafeReadPrivateFile(tc.path, tc.limit); err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
+				t.Fatalf("read %s (limit %d) returned %v, want rejection with %q", tc.path, tc.limit, err, tc.diagnostic)
+			}
+		})
 	}
 }

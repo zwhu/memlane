@@ -28,42 +28,31 @@ func workspaceTestOptions(t *testing.T, kinds ...string) DiscoveryOptions {
 
 func workspaceTestDir(t *testing.T, path string) string {
 	t.Helper()
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.MkdirAll(path, 0o700))
 	return path
 }
 
 func workspaceTestWrite(t *testing.T, path, content string) {
 	t.Helper()
-	workspaceTestDir(t, filepath.Dir(path))
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	putFile(t, path, content, 0o600)
 }
 
-func workspaceTestJSON(t *testing.T, value any) string {
+func fixtureJSON(t *testing.T, value any) string {
 	t.Helper()
 	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, err)
 	return string(raw)
 }
 
 func workspaceTestMtime(t *testing.T, path string, seconds int64) {
 	t.Helper()
 	stamp := time.Unix(1_700_000_000+seconds, 0)
-	if err := os.Chtimes(path, stamp, stamp); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.Chtimes(path, stamp, stamp))
 }
 
 func workspaceTestLink(t *testing.T, target, path string) string {
 	t.Helper()
-	if err := os.Symlink(target, path); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.Symlink(target, path))
 	return path
 }
 
@@ -83,7 +72,7 @@ func workspaceTestWant(t *testing.T, opts DiscoveryOptions, want ...HostWorkspac
 
 func workspaceTestCodexRecord(t *testing.T, path string, timestamp any) string {
 	t.Helper()
-	return workspaceTestJSON(t, map[string]any{
+	return fixtureJSON(t, map[string]any{
 		"type": "session_meta", "timestamp": timestamp, "payload": map[string]string{"cwd": path},
 	})
 }
@@ -95,7 +84,7 @@ func workspaceTestClaudeConfig(t *testing.T, home string, paths ...string) {
 		projects[path] = map[string]any{}
 	}
 	workspaceTestWrite(t, filepath.Join(home, ".claude.json"),
-		workspaceTestJSON(t, map[string]any{"projects": projects}))
+		fixtureJSON(t, map[string]any{"projects": projects}))
 }
 
 func TestDiscoverHostWorkspacesCodexSessionOrderAndLimit(t *testing.T) {
@@ -122,7 +111,7 @@ func TestDiscoverHostWorkspacesCodexSessionOrderAndLimit(t *testing.T) {
 		path := workspaceTestDir(t, filepath.Join(opts.Home, tc.name))
 		record := workspaceTestCodexRecord(t, path, tc.timestamp)
 		if tc.large {
-			record = workspaceTestJSON(t, map[string]any{
+			record = fixtureJSON(t, map[string]any{
 				"type": "session_meta", "timestamp": tc.timestamp,
 				"payload": map[string]string{"cwd": path, "base_instructions": strings.Repeat("x", 40<<10)},
 			})
@@ -181,7 +170,7 @@ func TestDiscoverHostWorkspacesClaudeConfigAndSessionPrefix(t *testing.T) {
 	active := workspaceTestDir(t, filepath.Join(opts.Home, "active"))
 	workspaceTestClaudeConfig(t, opts.Home, configOnly, active, "relative", "/")
 	record := func(path, timestamp string) string {
-		return workspaceTestJSON(t, map[string]string{"cwd": path, "timestamp": timestamp}) + "\n"
+		return fixtureJSON(t, map[string]string{"cwd": path, "timestamp": timestamp}) + "\n"
 	}
 	projects := filepath.Join(opts.Home, ".claude", "projects")
 	workspaceTestWrite(t, filepath.Join(projects, "has-timestamp", "session.jsonl"),
@@ -199,31 +188,24 @@ func TestDiscoverHostWorkspacesClaudeConfigAndSessionPrefix(t *testing.T) {
 
 func TestDiscoverHostWorkspacesRecentSessionDirectoryLimits(t *testing.T) {
 	for _, tc := range []struct {
-		kind, historyDir string
-		record           func(*testing.T, string, string) string
-		ignored          string
+		kind, historyDir, recordType string
 	}{
-		{
-			kind: HostClaudeCode, historyDir: ".claude/projects",
-			record: func(t *testing.T, path, timestamp string) string {
-				return workspaceTestJSON(t, map[string]string{"cwd": path, "timestamp": timestamp})
-			},
-			ignored: "{}",
-		},
-		{
-			kind: HostPi, historyDir: ".pi/agent/sessions",
-			record: func(t *testing.T, path, timestamp string) string {
-				return workspaceTestJSON(t, map[string]string{"type": "session", "cwd": path, "timestamp": timestamp})
-			},
-			ignored: "{\"type\":\"message\"}",
-		},
+		{HostClaudeCode, ".claude/projects", ""},
+		{HostPi, ".pi/agent/sessions", "session"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			opts := workspaceTestOptions(t, tc.kind)
 			history := filepath.Join(opts.Home, tc.historyDir)
+			record := func(path, timestamp string) string {
+				return fixtureJSON(t, workspaceRecord{Type: tc.recordType, CWD: path, Timestamp: json.RawMessage(fmt.Sprintf("%q", timestamp))})
+			}
+			ignored := "{}"
+			if tc.kind == HostPi {
+				ignored = `{"type":"message"}`
+			}
 			for i := range 38 {
 				dir := filepath.Join(history, fmt.Sprintf("ignored-%02d", i))
-				workspaceTestWrite(t, filepath.Join(dir, "invalid.jsonl"), tc.ignored+"\n")
+				workspaceTestWrite(t, filepath.Join(dir, "invalid.jsonl"), ignored+"\n")
 				workspaceTestMtime(t, dir, 3)
 			}
 			for _, project := range []struct {
@@ -237,7 +219,7 @@ func TestDiscoverHostWorkspacesRecentSessionDirectoryLimits(t *testing.T) {
 				dir := filepath.Join(history, project.name)
 				path := workspaceTestDir(t, filepath.Join(opts.Home, project.name))
 				winner := filepath.Join(dir, "b-winner.jsonl")
-				data := tc.record(t, path, "2025-12-03T03:00:00.99+01:00") + "\n" + strings.Repeat("{}\n", 3000)
+				data := record(path, "2025-12-03T03:00:00.99+01:00") + "\n" + strings.Repeat("{}\n", 3000)
 				workspaceTestWrite(t, winner, data)
 				workspaceTestMtime(t, winner, 2)
 				for _, file := range []struct {
@@ -249,7 +231,7 @@ func TestDiscoverHostWorkspacesRecentSessionDirectoryLimits(t *testing.T) {
 				} {
 					loser := workspaceTestDir(t, filepath.Join(opts.Home, project.name+"-"+file.name))
 					session := filepath.Join(dir, file.name)
-					workspaceTestWrite(t, session, tc.record(t, loser, workspaceNewer))
+					workspaceTestWrite(t, session, record(loser, workspaceNewer))
 					workspaceTestMtime(t, session, file.mtime)
 				}
 				workspaceTestMtime(t, dir, project.mtime)
@@ -267,10 +249,10 @@ func TestDiscoverHostWorkspacesPiRequiresSessionFirstLine(t *testing.T) {
 	active := workspaceTestDir(t, filepath.Join(opts.Home, "active"))
 	ignored := workspaceTestDir(t, filepath.Join(opts.Home, "ignored"))
 	workspaceTestWrite(t, filepath.Join(root, "active", "session.jsonl"),
-		workspaceTestJSON(t, map[string]string{"type": "session", "cwd": active, "timestamp": "invalid"}))
+		fixtureJSON(t, map[string]string{"type": "session", "cwd": active, "timestamp": "invalid"}))
 	workspaceTestWrite(t, filepath.Join(root, "ignored", "session.jsonl"),
-		workspaceTestJSON(t, map[string]string{"type": "message", "cwd": ignored, "timestamp": workspaceNewer})+"\n"+
-			workspaceTestJSON(t, map[string]string{"type": "session", "cwd": ignored, "timestamp": workspaceNewer}))
+		fixtureJSON(t, map[string]string{"type": "message", "cwd": ignored, "timestamp": workspaceNewer})+"\n"+
+			fixtureJSON(t, map[string]string{"type": "session", "cwd": ignored, "timestamp": workspaceNewer}))
 	workspaceTestWant(t, opts, workspaceTestEntry(HostPi, active, ""))
 }
 
@@ -321,7 +303,7 @@ func TestDiscoverHostWorkspacesEditorStorage(t *testing.T) {
 					"workspaces": map[string]string{workspaceTestURI(associated): "default"},
 				},
 			}
-			workspaceTestWrite(t, workspaceTestStoragePath(opts.Home, tc.name), workspaceTestJSON(t, state))
+			workspaceTestWrite(t, workspaceTestStoragePath(opts.Home, tc.name), fixtureJSON(t, state))
 			workspaceTestWant(t, opts,
 				workspaceTestEntry(tc.kind, backup, ""),
 				workspaceTestEntry(tc.kind, last, ""),
@@ -331,50 +313,43 @@ func TestDiscoverHostWorkspacesEditorStorage(t *testing.T) {
 	}
 }
 
-func TestDiscoverHostWorkspacesTraeScansBothStoragePaths(t *testing.T) {
-	opts := workspaceTestOptions(t, HostTraeIDE)
-	first := workspaceTestDir(t, filepath.Join(opts.Home, "first"))
-	second := workspaceTestDir(t, filepath.Join(opts.Home, "second"))
-	storage := func(path string) string {
-		return workspaceTestJSON(t, map[string]any{
-			"profileAssociations": map[string]any{
-				"workspaces": map[string]string{workspaceTestURI(path): "default"},
-			},
-		})
-	}
-	workspaceTestWrite(t, workspaceTestStoragePath(opts.Home, "Trae CN"), storage(first))
-	upper := workspaceTestStoragePath(opts.Home, "TRAE CN")
-	_, err := os.Stat(upper)
-	if err == nil {
-		// On a case-insensitive volume both spellings refer to the same file.
-		workspaceTestWant(t, opts, workspaceTestEntry(HostTraeIDE, first, ""))
-		return
-	}
-	if !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
-	workspaceTestWrite(t, upper, storage(second))
-	workspaceTestWant(t, opts, workspaceTestEntry(HostTraeIDE, first, ""), workspaceTestEntry(HostTraeIDE, second, ""))
+func workspaceTestAssociations(t *testing.T, path string) string {
+	t.Helper()
+	return fixtureJSON(t, map[string]any{"profileAssociations": map[string]any{
+		"workspaces": map[string]string{workspaceTestURI(path): "default"},
+	}})
 }
 
-func TestDiscoverHostWorkspacesTraeRejectedSymlinkDoesNotHideRealStorage(t *testing.T) {
-	opts := workspaceTestOptions(t, HostTraeIDE)
-	path := workspaceTestDir(t, filepath.Join(opts.Home, "workspace"))
-	real := workspaceTestStoragePath(opts.Home, "TRAE CN")
-	alias := workspaceTestStoragePath(opts.Home, "Trae CN")
-	workspaceTestWrite(t, real, workspaceTestJSON(t, map[string]any{
-		"profileAssociations": map[string]any{
-			"workspaces": map[string]string{workspaceTestURI(path): "default"},
-		},
-	}))
-	if _, err := os.Stat(alias); err == nil {
-		t.Skip("the editor directory spellings refer to a single path on this volume")
-	} else if !os.IsNotExist(err) {
-		t.Fatal(err)
+func TestDiscoverHostWorkspacesTraeStorageAliases(t *testing.T) {
+	for _, alias := range []bool{false, true} {
+		t.Run(fmt.Sprintf("symlink=%t", alias), func(t *testing.T) {
+			opts := workspaceTestOptions(t, HostTraeIDE)
+			first := workspaceTestDir(t, filepath.Join(opts.Home, "first"))
+			upper := workspaceTestStoragePath(opts.Home, "TRAE CN")
+			lower := workspaceTestStoragePath(opts.Home, "Trae CN")
+			base, other := lower, upper
+			if alias {
+				base, other = upper, lower
+			}
+			workspaceTestWrite(t, base, workspaceTestAssociations(t, first))
+			want := []HostWorkspace{workspaceTestEntry(HostTraeIDE, first, "")}
+			if _, err := os.Stat(other); os.IsNotExist(err) {
+				if alias {
+					workspaceTestDir(t, filepath.Dir(other))
+					workspaceTestLink(t, base, other)
+				} else {
+					second := workspaceTestDir(t, filepath.Join(opts.Home, "second"))
+					workspaceTestWrite(t, other, workspaceTestAssociations(t, second))
+					want = append(want, workspaceTestEntry(HostTraeIDE, second, ""))
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else if alias {
+				t.Skip("editor directory spellings refer to a single path on this volume")
+			}
+			workspaceTestWant(t, opts, want...)
+		})
 	}
-	workspaceTestDir(t, filepath.Dir(alias))
-	workspaceTestLink(t, real, alias)
-	workspaceTestWant(t, opts, workspaceTestEntry(HostTraeIDE, path, ""))
 }
 
 func TestDiscoverHostWorkspacesOptionsIsolation(t *testing.T) {
@@ -396,14 +371,14 @@ func TestDiscoverHostWorkspacesOptionsIsolation(t *testing.T) {
 	workspaceTestClaudeConfig(t, opts.Home, claude)
 	for _, dir := range []string{filepath.Join(processHome, "pi-env"), filepath.Join(opts.Home, ".pi", "agent")} {
 		workspaceTestWrite(t, filepath.Join(dir, "sessions", "session", "file.jsonl"),
-			workspaceTestJSON(t, map[string]string{"type": "session", "cwd": unwanted}))
+			fixtureJSON(t, map[string]string{"type": "session", "cwd": unwanted}))
 	}
 	workspaceTestWrite(t, filepath.Join(processHome, "claude-env", "projects", "project", "file.jsonl"),
-		workspaceTestJSON(t, map[string]string{"cwd": unwanted}))
+		fixtureJSON(t, map[string]string{"cwd": unwanted}))
 	overridden := filepath.Join(opts.Home, "overridden-codex")
 	workspaceTestWrite(t, filepath.Join(overridden, "config.toml"), fmt.Sprintf("[projects.%q]\n", wanted))
 	workspaceTestWrite(t, filepath.Join(opts.Home, "injected-pi", "sessions", "session", "file.jsonl"),
-		workspaceTestJSON(t, map[string]string{"type": "session", "cwd": pi}))
+		fixtureJSON(t, map[string]string{"type": "session", "cwd": pi}))
 	opts.RuntimeOverrides = map[string]HostOverride{HostCodex: {ProfileDir: overridden}}
 	opts.Environ = func(key string) string {
 		switch key {
@@ -416,21 +391,18 @@ func TestDiscoverHostWorkspacesOptionsIsolation(t *testing.T) {
 		}
 	}
 
+	all := []HostWorkspace{
+		workspaceTestEntry(HostClaudeCode, claude, ""), workspaceTestEntry(HostPi, pi, ""), workspaceTestEntry(HostCodex, wanted, ""),
+	}
 	for _, tc := range []struct {
 		name  string
 		kinds []string
 		want  []HostWorkspace
 	}{
-		{"normalized selection", []string{"unknown", HostPi, HostCodex, HostPi}, []HostWorkspace{
-			workspaceTestEntry(HostPi, pi, ""), workspaceTestEntry(HostCodex, wanted, ""),
-		}},
+		{"normalized selection", []string{"unknown", HostPi, HostCodex, HostPi}, all[1:]},
 		{"unknown only", []string{"unknown"}, nil},
-		{"explicit empty defaults", []string{}, []HostWorkspace{
-			workspaceTestEntry(HostClaudeCode, claude, ""), workspaceTestEntry(HostPi, pi, ""), workspaceTestEntry(HostCodex, wanted, ""),
-		}},
-		{"nil defaults", nil, []HostWorkspace{
-			workspaceTestEntry(HostClaudeCode, claude, ""), workspaceTestEntry(HostPi, pi, ""), workspaceTestEntry(HostCodex, wanted, ""),
-		}},
+		{"explicit empty defaults", []string{}, all},
+		{"nil defaults", nil, all},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts.Kinds = tc.kinds
@@ -457,7 +429,7 @@ func TestDiscoverHostWorkspacesForProfiles(t *testing.T) {
 			{custom, "custom"}, {filepath.Join(opts.Home, tc.profile), "default"},
 		} {
 			path := workspaceTestDir(t, filepath.Join(opts.Home, tc.kind+"-"+profile.suffix))
-			record := workspaceTestJSON(t, map[string]string{"type": "session", "cwd": path, "timestamp": workspaceNewer})
+			record := fixtureJSON(t, map[string]string{"type": "session", "cwd": path, "timestamp": workspaceNewer})
 			if tc.kind == HostCodex {
 				record = workspaceTestCodexRecord(t, path, workspaceNewer)
 			}
@@ -612,9 +584,7 @@ func TestDiscoverHostWorkspacesFiltersRelativeToHome(t *testing.T) {
 func TestDiscoverHostWorkspacesClimbsAndRechecksRepositoryRoot(t *testing.T) {
 	opts := workspaceTestOptions(t, HostClaudeCode)
 	home, err := filepath.EvalSymlinks(opts.Home)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, err)
 	opts.Home = home
 	dirRepo := filepath.Join(opts.Home, "dir-repo")
 	fileRepo := filepath.Join(opts.Home, "file-repo")
@@ -646,9 +616,7 @@ func TestDiscoverHostWorkspacesClimbsAndRechecksRepositoryRoot(t *testing.T) {
 func TestDiscoverHostWorkspacesUsesPhysicalRepositoryForSubdirSymlinks(t *testing.T) {
 	opts := workspaceTestOptions(t, HostClaudeCode)
 	home, err := filepath.EvalSymlinks(opts.Home)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, err)
 	opts.Home = home
 	repoA := filepath.Join(opts.Home, "RepoA")
 	repoB := filepath.Join(opts.Home, "RepoB")
@@ -683,7 +651,7 @@ func TestDiscoverHostWorkspacesDeduplicatesCanonicalPaths(t *testing.T) {
 			workspaceTestWrite(t, filepath.Join(opts.Home, ".codex", "sessions", "2025", "12", "03", "session.jsonl"),
 				workspaceTestCodexRecord(t, alias, tc.aliasTime))
 			workspaceTestWrite(t, filepath.Join(opts.Home, ".pi", "agent", "sessions", "session", "file.jsonl"),
-				workspaceTestJSON(t, map[string]string{"type": "session", "cwd": real, "timestamp": tc.realTime}))
+				fixtureJSON(t, map[string]string{"type": "session", "cwd": real, "timestamp": tc.realTime}))
 			workspaceTestWant(t, opts, workspaceTestEntry(tc.kind, filepath.Join(opts.Home, tc.winner), tc.timestamp))
 		})
 	}
@@ -701,9 +669,7 @@ func TestDiscoverHostWorkspacesDeduplicatesCaseVariantsByIdentity(t *testing.T) 
 	upper := workspaceTestDir(t, filepath.Join(opts.Home, "Work", "Repo"))
 	lower := filepath.Join(opts.Home, "work", "repo")
 	upperInfo, err := os.Stat(upper)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, err)
 	lowerInfo, err := os.Stat(lower)
 	if os.IsNotExist(err) {
 		workspaceTestDir(t, lower)
@@ -754,11 +720,11 @@ func TestDiscoverHostWorkspacesSkipsOversizedWholeFileSources(t *testing.T) {
 			func(_ *testing.T, path string) string { return fmt.Sprintf("[projects.%q]\n", path) }},
 		{HostClaudeCode, 2 << 20, func(home string) string { return filepath.Join(home, ".claude.json") },
 			func(t *testing.T, path string) string {
-				return workspaceTestJSON(t, map[string]any{"projects": map[string]any{path: nil}})
+				return fixtureJSON(t, map[string]any{"projects": map[string]any{path: nil}})
 			}},
 		{HostCursor, 4 << 20, func(home string) string { return workspaceTestStoragePath(home, "Cursor") },
 			func(t *testing.T, path string) string {
-				return workspaceTestJSON(t, map[string]any{
+				return fixtureJSON(t, map[string]any{
 					"profileAssociations": map[string]any{"workspaces": map[string]string{workspaceTestURI(path): "default"}},
 				})
 			}},

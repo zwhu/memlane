@@ -21,9 +21,7 @@ func TestTaskReentryUsesExistingEnvironmentAndRoot(t *testing.T) {
 	r.guard.diskFree = func(string) (uint64, error) { t.Fatal("nested task checked disk"); return 0, nil }
 	env := []string{"MEMLANE_DISK_TASK=1", "TMPDIR=" + scratch, "EXPECT_ROOT=" + r.guard.root, "EXPECT_TEMP=" + scratch}
 	code := r.run([]string{"--", "/bin/sh", "-c", `[ "$(pwd -P)" = "$EXPECT_ROOT" ] && [ "$TMPDIR" = "$EXPECT_TEMP" ] || exit 91; exit 42`}, env)
-	if code != 42 {
-		t.Fatalf("exit %d, want 42", code)
-	}
+	require(t, code == 42, "exit %d, want 42", code)
 }
 
 func TestTaskPrivateTempAndExactExitCode(t *testing.T) {
@@ -37,15 +35,10 @@ func TestTaskPrivateTempAndExactExitCode(t *testing.T) {
    printf '%s' "$TMP" > "$1" || exit 93
    exit "$2"
   `, "task", record, strconv.Itoa(want)}, []string{"TMPDIR=/outer"})
-		if code != want {
-			t.Fatalf("exit %d, want %d", code, want)
-		}
-		data, err := os.ReadFile(record)
-		must(t, err)
+		require(t, code == want, "exit %d, want %d", code, want)
+		data := result(os.ReadFile(record)).must(t)
 		scratch := string(data)
-		if filepath.Dir(scratch) != r.guard.tempDir || !strings.HasPrefix(filepath.Base(scratch), "memlane-task-") {
-			t.Fatal(scratch)
-		}
+		require(t, !(filepath.Dir(scratch) != r.guard.tempDir || !strings.HasPrefix(filepath.Base(scratch), "memlane-task-")), "%+v", scratch)
 		existsTest(t, scratch, false)
 		existsTest(t, filepath.Join(r.guard.root, "build/disk-cleanup/20261120-120000.json"), true)
 	}
@@ -65,8 +58,7 @@ func TestTaskPreflightRejectsBeforeStartingCommand(t *testing.T) {
 func TestTaskRuntimeDiskDropTerminatesProcessGroup(t *testing.T) {
 	t.Parallel()
 	r := testRunner(t)
-	stderr, err := os.Create(filepath.Join(r.guard.root, "stderr"))
-	must(t, err)
+	stderr := result(os.Create(filepath.Join(r.guard.root, "stderr"))).must(t)
 	defer stderr.Close()
 	r.guard.stderr = stderr
 	ready := filepath.Join(r.guard.root, "ready")
@@ -91,10 +83,7 @@ func TestTaskRuntimeDiskDropTerminatesProcessGroup(t *testing.T) {
   worker=$!
   wait "$worker"
  `, "task", ready, terminated}, []string{})
-	diagnostics, err := os.ReadFile(stderr.Name())
-	must(t, err)
-	if code != 1 || !strings.Contains(string(diagnostics), "磁盘余量低于55 GiB") {
-		t.Fatalf("exit %d: %s", code, diagnostics)
-	}
+	diagnostics := result(os.ReadFile(stderr.Name())).must(t)
+	require(t, !(code != 1 || !strings.Contains(string(diagnostics), "磁盘余量低于55 GiB")), "exit %d: %s", code, diagnostics)
 	existsTest(t, terminated, true)
 }

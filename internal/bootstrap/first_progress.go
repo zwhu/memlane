@@ -2,12 +2,18 @@ package bootstrap
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+type clientInitializationReceipt struct {
+	Schema    int    `json:"schema_version"`
+	Completed string `json:"initialization_completed_at"`
+	Date      string `json:"first_used_date"`
+	Zone      string `json:"first_used_timezone"`
+}
 
 func FirstInitializationComplete(configPath string) (bool, error) {
 	config, err := loadFirstRuntimeConfig(configPath)
@@ -17,7 +23,7 @@ func FirstInitializationComplete(configPath string) (bool, error) {
 	if config.First.Setup || config.GenerationMode == "unconfigured" {
 		return false, nil
 	}
-	if (config.GenerationMode != "provider" && config.GenerationMode != "agent_bridge") || config.Model == "" || config.GenerationFile != filepath.Join(config.Root, "generation.json") {
+	if !validGenerationMode(config.GenerationMode) || config.Model == "" || config.GenerationFile != filepath.Join(config.Root, "generation.json") {
 		return false, errors.New("首次提炼配置尚未确认，保留原回执")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -29,7 +35,7 @@ func FirstInitializationComplete(configPath string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if generation.Schema != 2 {
+	if generation.Schema != 2 && !(generation.sqlite && generation.Schema == 1) {
 		return false, errors.New("首次提炼配置格式不同")
 	}
 	if generation.Active == nil {
@@ -45,20 +51,8 @@ func FirstInitializationComplete(configPath string) (bool, error) {
 	if !applied {
 		return false, errors.New("首次实际启用配置与客户端不同")
 	}
-	b, err := privateRead(filepath.Join(config.Root, "client-state.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	var state struct {
-		Schema    int    `json:"schema_version"`
-		Completed string `json:"initialization_completed_at"`
-		Date      string `json:"first_used_date"`
-		Zone      string `json:"first_used_timezone"`
-	}
-	if err := json.Unmarshal(b, &state); err != nil {
+	state, found, err := readOptionalJSON[clientInitializationReceipt](filepath.Join(config.Root, "client-state.json"))
+	if !found {
 		return false, err
 	}
 	if state.Schema != 1 || state.Zone == "" {
@@ -67,10 +61,8 @@ func FirstInitializationComplete(configPath string) (bool, error) {
 	if _, err := time.Parse(time.RFC3339Nano, state.Completed); err != nil {
 		return false, err
 	}
-	if _, err := time.Parse("2006-01-02", state.Date); err != nil {
-		return false, err
-	}
-	return true, nil
+	_, err = time.Parse("2006-01-02", state.Date)
+	return err == nil, err
 }
 
 const (
@@ -106,15 +98,8 @@ func readFirstWizardProgress(configPath string) (firstWizardProgress, bool, erro
 }
 
 func (config firstRuntimeConfig) readWizardProgress() (firstWizardProgress, bool, error) {
-	var progress firstWizardProgress
-	b, err := privateRead(filepath.Join(config.Root, "first-install-wizard.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return progress, false, nil
-	}
-	if err != nil {
-		return progress, false, err
-	}
-	if err := json.Unmarshal(b, &progress); err != nil {
+	progress, found, err := readOptionalJSON[firstWizardProgress](config.wizardPath())
+	if !found {
 		return progress, false, err
 	}
 	if progress.Schema != 1 || progress.StoreID != config.First.StoreID || progress.Step < 1 || progress.Step > 3 ||
@@ -122,6 +107,10 @@ func (config firstRuntimeConfig) readWizardProgress() (firstWizardProgress, bool
 		return progress, false, errors.New("首次配置进度无效或归属不同，保留原文件")
 	}
 	return progress, true, nil
+}
+
+func (config firstRuntimeConfig) wizardPath() string {
+	return filepath.Join(config.Root, "first-install-wizard.json")
 }
 
 func ReadFirstWizardState(configPath string) (FirstWizardState, error) {
@@ -160,7 +149,7 @@ func SaveFirstWizardState(configPath string, step int, stage string) error {
 	if progress.GuideSince == "" {
 		progress.GuideSince = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	return writeFirstRuntimeJSON(filepath.Join(config.Root, "first-install-wizard.json"), progress)
+	return writeFirstRuntimeJSON(config.wizardPath(), progress)
 }
 
 // FirstMemoryGuideSince is zero for existing installations that never entered
@@ -186,7 +175,7 @@ func DismissFirstMemoryGuide(configPath string, since time.Time) error {
 		return errors.New("首装引导已变更，请重新打开")
 	}
 	progress.GuideDismissed = true
-	return writeFirstRuntimeJSON(filepath.Join(config.Root, "first-install-wizard.json"), progress)
+	return writeFirstRuntimeJSON(config.wizardPath(), progress)
 }
 
 const firstSetupDeferredFilename = "first-install-deferred.json"
@@ -215,15 +204,8 @@ func FirstSetupDeferred(configPath string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	b, err := privateRead(filepath.Join(config.Root, firstSetupDeferredFilename))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	var receipt firstSetupDeferredReceipt
-	if err := json.Unmarshal(b, &receipt); err != nil {
+	receipt, found, err := readOptionalJSON[firstSetupDeferredReceipt](filepath.Join(config.Root, firstSetupDeferredFilename))
+	if !found {
 		return false, err
 	}
 	if receipt.Schema != 1 || receipt.StoreID != config.First.StoreID {

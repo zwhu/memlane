@@ -1,15 +1,20 @@
 package bootstrap
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
+	"github.com/zwhu/memlane/core/setup"
 	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 type LocalRuntimeStatus struct {
@@ -39,45 +44,46 @@ func InspectLocalRuntime(ctx context.Context, configPath, executable string, ass
 
 func inspectLiveLocalRuntime(ctx context.Context, configPath string, config firstRuntimeConfig) (LocalRuntimeStatus, error) {
 	inspection, err := supervisor.InspectOwnerReadOnly(config.Root)
-	if err != nil {
+	switch {
+	case err != nil:
 		return LocalRuntimeStatus{}, err
-	}
-	if !inspection.Locked {
+	case !inspection.Locked:
 		return LocalRuntimeStatus{State: "stopped"}, nil
+	case inspection.ReceiptErr != nil:
+		return runtimeStatusError(inspection.ReceiptErr.Error()), nil
 	}
-	if inspection.ReceiptErr != nil {
-		return LocalRuntimeStatus{State: "error", Detail: RedactInstallerText(inspection.ReceiptErr.Error())}, nil
-	}
+	starting := LocalRuntimeStatus{State: "starting", Plan: NativeEnginePlan(config.Root, Available, "")}
 	if !inspection.HasReceipt {
-		return LocalRuntimeStatus{State: "starting", Plan: NativeEnginePlan(config.Root, Available, "")}, nil
+		return starting, nil
 	}
 	ready, err := FirstRuntimeReady(ctx, configPath)
 	if err != nil {
-		return LocalRuntimeStatus{State: "error", Detail: RedactInstallerText(err.Error())}, nil
+		return runtimeStatusError(err.Error()), nil
 	}
 	if ready {
 		return LocalRuntimeStatus{State: "ready", Plan: NativeEnginePlan(config.Root, Ready, "")}, nil
 	}
-	switch inspection.Record.Phase {
-	case "", "starting", "first_install_setup", "ready":
-		health, err := loopbackJSON(ctx, config.Control.URL, "/api/health", config.Control.TokenFile)
+	if awaitingOwner(inspection.Record.Phase) {
+		health, err := config.checkControl(ctx, "/api/health")
 		if err == nil {
 			switch health["status"] {
 			case "starting", "pending", "initializing":
-				return LocalRuntimeStatus{State: "starting", Plan: NativeEnginePlan(config.Root, Available, "")}, nil
+				return starting, nil
 			default:
 				detail, _ := health["engine_error"].(string)
-				if detail == "" {
-					detail = "网关或记忆引擎健康检查未通过"
-				}
-				return LocalRuntimeStatus{State: "error", Detail: RedactInstallerText(detail)}, nil
+				detail = cmp.Or(detail, "网关或记忆引擎健康检查未通过")
+				return runtimeStatusError(detail), nil
 			}
 		}
 		if inspection.Record.Phase == "starting" {
-			return LocalRuntimeStatus{State: "starting", Plan: NativeEnginePlan(config.Root, Available, "")}, nil
+			return starting, nil
 		}
 	}
 	return LocalRuntimeStatus{State: "error", Detail: "已运行的服务未通过健康检查"}, nil
+}
+
+func runtimeStatusError(detail string) LocalRuntimeStatus {
+	return LocalRuntimeStatus{State: "error", Detail: RedactInstallerText(detail)}
 }
 
 // OpenLocalRuntime opens the existing runtime binding for first-run activation.
@@ -105,11 +111,10 @@ func OpenLocalRuntime(configPath, executable string) (FirstRuntime, error) {
 	if _, ok := RuntimeHashFromDir(resources); !ok || !filepath.IsAbs(resources) {
 		return FirstRuntime{}, errors.New("已有运行配置缺少可用的资源版本")
 	}
-	info, err := os.Stat(resources)
-	if err != nil {
+	switch info, err := os.Stat(resources); {
+	case err != nil:
 		return FirstRuntime{}, err
-	}
-	if !info.IsDir() {
+	case !info.IsDir():
 		return FirstRuntime{}, errors.New("已有运行配置的资源路径不是目录")
 	}
 	prepared := FirstRuntime{ConfigPath: configPath, StoreRoot: config.Root, Resources: resources, HostHome: hostHome, Executable: executable}
@@ -229,12 +234,171 @@ func localRuntimeConfig(configPath string) (firstRuntimeConfig, bool, error) {
 		return config, false, errors.New("首次运行配置需要绝对路径")
 	}
 	_, err := os.Lstat(configPath)
-	if errors.Is(err, os.ErrNotExist) {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
 		return config, false, nil
-	}
-	if err != nil {
+	case err != nil:
 		return config, false, err
 	}
 	config, err = loadFirstRuntimeConfig(configPath)
 	return config, true, err
 }
+
+type EnvironmentOptions struct {
+	Root           string
+	ProtectedStore string
+
+	SelectedAgents []string
+}
+
+type environment struct {
+	Options          EnvironmentOptions
+	plan             Plan
+	prospectiveStore string
+}
+
+func (e *environment) installer() aiinstaller.Installer {
+	return componentInstaller(e.Options.Root)
+}
+
+func componentInstaller(root string) aiinstaller.Installer {
+	return aiinstaller.Installer{Root: filepath.Join(root, "installation")}
+}
+
+func validateComponentLocation(componentRoot, protectedStore string) error {
+	if protectedStore == "" {
+		return nil
+	}
+	root, err := prospectivePath(componentRoot)
+	if err != nil {
+		return err
+	}
+	store, err := prospectivePath(protectedStore)
+	if err != nil {
+		return err
+	}
+	if nativePathsOverlap(root, store) {
+		return errors.New("组件目录必须与现有日常库分开，保留原目录不变")
+	}
+	return nil
+}
+
+func prospectivePath(p string) (string, error) {
+	p, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	tail := []string{}
+	for {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err == nil {
+			for n := len(tail) - 1; n >= 0; n-- {
+				resolved = filepath.Join(resolved, tail[n])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(p))
+		p = parent
+	}
+}
+
+func NativeEnginePlan(storeRoot string, status Status, reason string) Plan {
+	return Plan{Items: []Item{{
+		Requirement: Requirement{
+			ID:      "native-engine",
+			Name:    "Memlane 原生记忆引擎",
+			Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎",
+			Version: setup.DefaultVersion,
+		},
+		Observation: Observation{
+			Status:  status,
+			Version: setup.DefaultVersion,
+			Path:    strings.TrimSpace(storeRoot),
+			Reason:  strings.TrimSpace(reason),
+		},
+	}}}
+}
+
+func localRuntimeEnvironment(ctx context.Context, configPath string, assets fs.FS, options EnvironmentOptions, config firstRuntimeConfig, existing bool) (*environment, error) {
+	if runtime.GOOS != "darwin" {
+		return nil, errors.New("此安装入口需要 macOS")
+	}
+	root, err := ComponentRoot(options.Root)
+	if err != nil {
+		return nil, err
+	}
+	options.Root = root
+	storeRoot := config.Root
+	var prospectiveStore string
+	switch {
+	case existing:
+		if options.ProtectedStore != "" && options.ProtectedStore != storeRoot {
+			return nil, errors.New("已有内容库绑定不同")
+		}
+		options.ProtectedStore = storeRoot
+	case options.ProtectedStore != "":
+		return nil, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
+	default:
+		prospectiveStore, err = ProspectiveStoreRoot(configPath)
+		if err != nil {
+			return nil, err
+		}
+		storeRoot = prospectiveStore
+	}
+	if err := validateComponentLocation(root, storeRoot); err != nil {
+		return nil, err
+	}
+	if assets == nil {
+		return nil, errors.New("随包运行资源缺失")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &environment{
+		Options:          options,
+		prospectiveStore: prospectiveStore,
+		plan:             NativeEnginePlan(storeRoot, Available, ""),
+	}, nil
+}
+
+type Status = aiinstaller.Status
+type Requirement = aiinstaller.ComponentSpec
+
+const (
+	Available    = aiinstaller.Available
+	Missing      = aiinstaller.Missing
+	Incompatible = aiinstaller.Incompatible
+	Installing   = aiinstaller.Installing
+	Failed       = aiinstaller.Failed
+	Cancelled    = aiinstaller.Cancelled
+	Ready        = aiinstaller.Ready
+)
+
+type Observation = aiinstaller.Observation
+type Item = aiinstaller.Item
+type Plan = aiinstaller.Plan
+
+var ErrPreparationBusy = aiinstaller.ErrPreparationBusy
+
+type DiagnosticInput = aiinstaller.DiagnosticInput
+
+func RedactInstallerText(s string) string { return aiinstaller.RedactText(s) }
+
+func Diagnostics(input DiagnosticInput) (string, string, error) {
+	return setup.Diagnostics(input)
+}
+func ExportDiagnostic(path string, input DiagnosticInput) error {
+	return setup.ExportDiagnostic(path, input)
+}
+
+var ProxyFunc = aiinstaller.ProxyFunc

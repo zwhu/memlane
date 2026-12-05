@@ -11,14 +11,17 @@ import (
 	"time"
 )
 
+func mustSucceed(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func putFile(t *testing.T, path, body string, mode os.FileMode) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(body), mode); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	mustSucceed(t, os.WriteFile(path, []byte(body), mode))
 }
 
 func TestDiscovery(t *testing.T) {
@@ -73,21 +76,15 @@ func TestDiscovery(t *testing.T) {
 
 func stateDatabase(t *testing.T, path string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, err)
 	if _, err := db.Exec(`CREATE TABLE threads(id TEXT COLLATE NOCASE,model TEXT,model_provider TEXT,reasoning_effort TEXT,service_tier TEXT);
  INSERT INTO threads VALUES ('Exact','session-model',NULL,'high',NULL),('other','ignored',NULL,NULL,NULL),('empty',NULL,NULL,NULL,NULL)`); err != nil {
 		db.Close()
 		t.Fatal(err)
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, db.Close())
 }
 
 func TestModelDefaults(t *testing.T) {
@@ -103,13 +100,9 @@ func TestModelDefaults(t *testing.T) {
 			stateDatabase(t, path)
 			stateDatabase(t, filepath.Join(dbHome, "state_1.sqlite"))
 			before, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustSucceed(t, err)
 			list, err := os.ReadDir(dbHome)
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustSucceed(t, err)
 			opts := func(id string) ModelDefaultsOptions {
 				return ModelDefaultsOptions{Environ: func(k string) string {
 					if k == key {
@@ -194,15 +187,11 @@ func TestBridgeRuntimeFingerprint(t *testing.T) {
 		t.Fatal("models dependency missing")
 	}
 	modified := time.Unix(100, 0)
-	if err := os.Chtimes(exe, modified, modified); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.Chtimes(exe, modified, modified))
 	if models == stamp("ext") {
 		t.Fatal("executable metadata dependency missing")
 	}
-	if err := os.Chmod(auth, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.Chmod(auth, 0o644))
 	_, err := CheckBridgeRuntime(HostPi, exe, home, opts)
 	requireAgentError(t, err, "generation_bridge_authentication_required")
 }
@@ -212,17 +201,13 @@ func TestReadOnlySessionWithoutWALSidecars(t *testing.T) {
 	path := filepath.Join(home, "state_1.sqlite")
 	stateDatabase(t, path)
 	writer, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, err)
 	var mode string
 	if err := writer.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
 		writer.Close()
 		t.Fatalf("configure writable test database: %q %v", mode, err)
 	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, writer.Close())
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if _, err := os.Stat(path + suffix); !os.IsNotExist(err) {
 			t.Fatalf("unexpected sidecar before read: %v", err)
@@ -243,9 +228,7 @@ func TestReadOnlySessionWithoutWALSidecars(t *testing.T) {
 			t.Fatalf("read created %s: %v", suffix, err)
 		}
 	}
-	if err := os.Symlink(path, path+"-wal"); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, os.Symlink(path, path+"-wal"))
 	_, err = CurrentSessionModel(HostCodex, home, environ)
 	requireAgentError(t, err, "agent_session_state_unavailable")
 }

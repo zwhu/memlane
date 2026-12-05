@@ -20,29 +20,18 @@ func TestDeferredFinishSkipsNewReceiptAndPrunesOldOnes(t *testing.T) {
 	mkdirTest(t, receiptNamedDir)
 	link := filepath.Join(logDir, "20261101-000001.json")
 	must(t, os.Symlink(filepath.Join(logDir, metadata[0]), link))
-	var names []string
-	for i := range 105 {
-		name := fmt.Sprintf("20261110-00%02d%02d.json", i/60, i%60)
-		names = append(names, name)
-		putTest(t, filepath.Join(logDir, name), "{}")
+	names := make([]string, 105)
+	for i := range names {
+		names[i] = fmt.Sprintf("20261110-00%02d%02d.json", i/60, i%60)
+		writeTestFile(t, logDir, names[i], "{}")
 	}
-	g.activeArgs = func() ([]string, error) { return []string{"999999 devtool task -- command"}, nil }
-	if g.run(false, true) != 0 {
-		t.Fatal("finish failed")
-	}
-	entries, err := os.ReadDir(logDir)
-	must(t, err)
-	var regular []string
-	for _, entry := range entries {
-		if entry.Type().IsRegular() {
-			regular = append(regular, entry.Name())
-		}
-	}
+	g.activeArgs = linesFixture("999999 devtool task -- command")
+	require(t, g.run(false, true) == 0, "finish failed")
+	entries := result(os.ReadDir(logDir)).must(t)
+	regular := slices.Collect(entryNames(slices.DeleteFunc(entries, func(entry os.DirEntry) bool { return !entry.Type().IsRegular() })))
 	want := append(names[5:], metadata...)
 	slices.Sort(want)
-	if !slices.Equal(regular, want) {
-		t.Fatalf("receipts: %v", regular)
-	}
+	require(t, slices.Equal(regular, want), "receipts: %v", regular)
 	existsTest(t, receiptNamedDir, true)
 	existsTest(t, link, true)
 }
@@ -59,26 +48,17 @@ func TestDevDaemonsDoNotBlockCleanupButCompetingTasksAndCompilersDo(t *testing.T
 		"104 devtool task -- /tmp/memlane dev start",
 		"105 /bin/sh scripts/devtool.sh task -- memlane dev start",
 	}
-	if g.otherTasks(daemons) {
-		t.Fatal("daemon counted as a competing task")
-	}
+	require(t, !g.otherTasks(daemons), "daemon counted as a competing task")
 	for _, line := range []string{
 		"200 /usr/bin/python3 " + task + " -- sh scripts/go.sh test ./...",
 		"201 python3 scripts/task.py -- python3 -m unittest",
 		"202 python3 " + task + " -- python3 " + dev + " prepare --component-root /tmp/c",
 	} {
-		if !g.otherTasks(append(slices.Clone(daemons), line)) {
-			t.Fatalf("task missed: %s", line)
-		}
+		require(t, g.otherTasks(append(slices.Clone(daemons), line)), "task missed: %s", line)
 	}
-	g.activeArgs = func() ([]string, error) {
-		return []string{"300 " + filepath.Join(g.root, ".local/toolchains/go-1.27.4/go/bin/go") + " test ./..."}, nil
-	}
-	result, err := g.trimCaches(0)
-	must(t, err)
-	if !slices.Equal(result, []string{compilerDeferred}) {
-		t.Fatal(result)
-	}
+	g.activeArgs = linesFixture("300 " + filepath.Join(g.root, ".local/toolchains/go-1.27.4/go/bin/go") + " test ./...")
+	result := result(g.trimCaches(0)).must(t)
+	require(t, slices.Equal(result, []string{compilerDeferred}), "%+v", result)
 }
 
 func TestRetainedDependenciesProtectProjectControlAndOpenCode(t *testing.T) {
@@ -95,12 +75,9 @@ func TestRetainedDependenciesProtectProjectControlAndOpenCode(t *testing.T) {
 		"project_control": map[string]any{"plugin_dir": plugin, "registry_file": registry, "management_token_file": token,
 			"agent_control_token_files": map[string]string{"codex": agentA, "opencode": agentB}},
 	})
-	deps, err := g.retainedDependencies()
-	must(t, err)
+	deps := result(g.retainedDependencies()).must(t)
 	for _, path := range []string{plugin, opencode, registry, token, agentA, agentB, store} {
-		if !slices.Contains(deps, path) || !protectedPath(path, deps) {
-			t.Errorf("dependency missed: %s", path)
-		}
+		expect(t, slices.Contains(deps, path) && protectedPath(path, deps), "dependency missed: %s", path)
 	}
 	jsonTest(t, config, map[string]any{"project_control": map[string]string{"plugin_dir": "relative/plugin"}})
 	if _, err := g.retainedDependencies(); err != errRuntimeDependencies {

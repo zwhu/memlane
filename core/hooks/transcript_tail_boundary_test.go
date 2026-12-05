@@ -69,20 +69,16 @@ func TestStopTranscriptPreservesCompleteLinesAtOneMiBBoundary(t *testing.T) {
 						t.Fatalf("Stop returned %s, err=%v", out, err)
 					}
 					if !tc.wantCapture {
-						if len(requests) != 0 {
-							t.Fatalf("Stop used a question outside the tail or inside a damaged line: %+v", requests)
-						}
+						reject(t, len(requests) != 0, "Stop used a question outside the tail or inside a damaged line: %+v", requests)
 						return
 					}
-					if len(requests) != 1 {
-						t.Fatalf("complete lines at the limit should capture one turn: %+v", requests)
-					}
+					reject(t, len(requests) != 1, "complete lines at the limit should capture one turn: %+v", requests)
 					got := requests[0]
 					content, ok := got["content"].(object)
-					if !ok || got["host"] != host.name || got["kind"] != "capture_qa" || got["message_id"] != host.messageID ||
-						content["question"] != question || content["answer"] != answer || content["prompt_time"] != promptTime || content["time"] != answerTime {
-						t.Fatalf("Stop did not capture the complete turn at the tail boundary: %+v", got)
-					}
+					reject(t,
+						!ok || got["host"] != host.name || got["kind"] != "capture_qa" || got["message_id"] != host.messageID ||
+							content["question"] != question || content["answer"] != answer || content["prompt_time"] != promptTime || content["time"] != answerTime,
+						"Stop did not capture the complete turn at the tail boundary: %+v", got)
 				})
 			}
 		})

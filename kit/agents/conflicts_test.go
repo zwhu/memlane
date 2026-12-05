@@ -85,36 +85,26 @@ func TestConflictScan(t *testing.T) {
 	}
 }
 
-func TestConflictDirectoryScan(t *testing.T) {
-	home := t.TempDir()
-	bad := filepath.Join(home, "extensions", "third-memory")
-	good := filepath.Join(home, "extensions", "other")
-	putFile(t, filepath.Join(bad, "index.ts"), "original", 0o600)
-	putFile(t, filepath.Join(good, "index.ts"), "keep", 0o600)
-	policy := ConflictPolicy{ConflictKeywords: []string{"memory"}}
-	report, err := ScanHostConflicts(DetectedHost{Kind: HostPi, ProfileDir: home}, policy)
-	if err != nil || len(report.ThirdPartyConflicts) != 1 || report.UnrelatedCount != 1 {
-		t.Fatalf("%+v %v", report, err)
-	}
-}
-
-func TestConflictArrayScan(t *testing.T) {
-	for _, scenario := range []struct{ kind, file, input string }{
-		{HostOpenCode, "opencode.jsonc",
-			"{\"plugin\":[\"first\", // keep leading\n \"other-memory\", // keep context\n \"last\" /* keep following */]}"},
-		{HostCodex, "config.toml",
-			"plugins = [\n {name='first'}, # keep leading\n {name='other-memory'}, # keep context\n {name='last'} # keep following\n]\n"},
-		{HostCodex, "config.toml",
-			"[[plugins]] # keep leading\nname = 'first'\n[[plugins]] # keep context\nname = 'other-memory'\n[[plugins]] # keep following\nname = 'last'\n"},
+func TestConflictEntrySources(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, file, input string
+		unrelated               int
+	}{
+		{"installed directories", HostPi, "", "", 1},
+		{"JSONC list", HostOpenCode, "opencode.jsonc", "{\"plugin\":[\"first\", // keep leading\n \"other-memory\", // keep context\n \"last\" /* keep following */]}", 2},
+		{"TOML list", HostCodex, "config.toml", "plugins = [\n {name='first'}, # keep leading\n {name='other-memory'}, # keep context\n {name='last'} # keep following\n]\n", 2},
+		{"TOML array tables", HostCodex, "config.toml", "[[plugins]] # keep leading\nname = 'first'\n[[plugins]] # keep context\nname = 'other-memory'\n[[plugins]] # keep following\nname = 'last'\n", 2},
 	} {
-		t.Run(scenario.kind+"/"+scenario.file, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
-			path := filepath.Join(home, scenario.file)
-			putFile(t, path, scenario.input, 0o600)
-			host := DetectedHost{Kind: scenario.kind, ProfileDir: home}
-			policy := ConflictPolicy{ConflictKeywords: []string{"memory"}}
-			report, err := ScanHostConflicts(host, policy)
-			if err != nil || len(report.ThirdPartyConflicts) != 1 || report.UnrelatedCount != 2 {
+			if tc.file == "" {
+				putFile(t, filepath.Join(home, "extensions/third-memory/index.ts"), "original", 0o600)
+				putFile(t, filepath.Join(home, "extensions/other/index.ts"), "keep", 0o600)
+			} else {
+				putFile(t, filepath.Join(home, tc.file), tc.input, 0o600)
+			}
+			report, err := ScanHostConflicts(DetectedHost{Kind: tc.kind, ProfileDir: home}, ConflictPolicy{ConflictKeywords: []string{"memory"}})
+			if err != nil || len(report.ThirdPartyConflicts) != 1 || report.UnrelatedCount != tc.unrelated {
 				t.Fatalf("%+v %v", report, err)
 			}
 		})
@@ -143,47 +133,41 @@ func TestAntigravityEmptyConfigsNamedHooksAndDisabledPlugins(t *testing.T) {
 	t.Run("named hooks scan", func(t *testing.T) {
 		home := t.TempDir()
 		hooksPath := filepath.Join(home, "hooks.json")
-		putFile(t, hooksPath, `{
-  "memlane": {
-    "SessionStart": [{"type": "command", "command": "'/bin/memlane' hook antigravity SessionStart --gateway-url 'http://127.0.0.1:18777' --key-file '/tmp/k'"}],
-    "PreInvocation": [{"type": "command", "command": "'/bin/memlane' hook antigravity PreInvocation --gateway-url 'http://127.0.0.1:18777' --key-file '/tmp/k'"}],
-    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "'/bin/memlane' hook antigravity PostToolUse --gateway-url 'http://127.0.0.1:18777' --key-file '/tmp/k'"}]}],
-    "Stop": [{"type": "command", "command": "'/bin/memlane' hook antigravity Stop --gateway-url 'http://127.0.0.1:18777' --key-file '/tmp/k'"}]
-  },
-  "lint-checker": {
-    "PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./scripts/lint.sh"}]}]
-  },
-  "disabled-cognee": {
-    "enabled": false,
-    "PreInvocation": [{"type": "command", "command": "cognee-hook"}]
-  },
-  "third-party-cognee": {
-    "PreInvocation": [{"type": "command", "command": "./run.sh"}],
-    "Stop": [{"type": "command", "command": "./stop.sh"}]
-  },
-  "mixed-tools": {
-    "Stop": [{"type": "command", "command": "echo keep"}],
-    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "cognee-audit"}]}]
-  }
-}`, 0o600)
+		const command = "'/bin/memlane' hook antigravity %s --gateway-url 'http://127.0.0.1:18777' --key-file '/tmp/k'"
+		managed := map[string]any{}
+		for _, event := range []string{"SessionStart", "PreInvocation", "PostToolUse", "Stop"} {
+			row := hookTestHandler(fmt.Sprintf(command, event))
+			if event == "PostToolUse" {
+				row = map[string]any{"matcher": "*", "hooks": []any{row}}
+			}
+			managed[event] = []any{row}
+		}
+		mixed := map[string]any{"Stop": hookTestHandlers("echo keep"),
+			"PostToolUse": []any{map[string]any{"matcher": "*", "hooks": hookTestHandlers("cognee-audit")}}}
+		groups := map[string]any{
+			"memlane":            managed,
+			"lint-checker":       map[string]any{"PostToolUse": []any{map[string]any{"matcher": "run_command", "hooks": hookTestHandlers("./scripts/lint.sh")}}},
+			"disabled-cognee":    map[string]any{"enabled": false, "PreInvocation": hookTestHandlers("cognee-hook")},
+			"third-party-cognee": map[string]any{"PreInvocation": hookTestHandlers("./run.sh"), "Stop": hookTestHandlers("./stop.sh")},
+			"mixed-tools":        mixed,
+		}
+		putFile(t, hooksPath, fixtureJSON(t, groups), 0o600)
 		host := DetectedHost{Kind: HostAntigravity, ProfileDir: home}
 		policy := ConflictPolicy{
 			ManagedMarkers:   []string{"memlane-cognee", "memlane hook", "memlane"},
 			ConflictKeywords: []string{"cognee"},
 		}
 		report, err := ScanHostConflicts(host, policy)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustSucceed(t, err)
 		if !report.Blocked || len(report.ManagedLegacy) != 1 || report.ManagedLegacy[0].EntryName != "memlane" || len(report.ThirdPartyConflicts) != 2 {
 			t.Fatalf("unexpected report: %+v", report)
 		}
-		putFile(t, hooksPath, `{
-  "memlane": {"Stop":[{"type":"command","command":"'/bin/memlane' hook antigravity Stop --gateway-url 'http://127.0.0.1:18777' --key-file '/tmp/k'"}]},
-  "lint-checker": {"PostToolUse":[{"type":"command","command":"./scripts/lint.sh"}]},
-  "disabled-cognee": {"enabled":false,"PreInvocation":[{"type":"command","command":"cognee-hook"}]},
-  "mixed-tools": {"Stop":[{"type":"command","command":"echo keep"}]}
-}`, 0o600)
+		delete(groups, "third-party-cognee")
+		delete(mixed, "PostToolUse")
+		for _, event := range []string{"SessionStart", "PreInvocation", "PostToolUse"} {
+			delete(managed, event)
+		}
+		putFile(t, hooksPath, fixtureJSON(t, groups), 0o600)
 		after, err := ScanHostConflicts(host, policy)
 		if err != nil || after.Blocked || len(after.ThirdPartyConflicts) != 0 || len(after.ManagedLegacy) != 1 {
 			t.Fatalf("after removing conflicts from fixture: %+v %v", after, err)
@@ -218,6 +202,18 @@ func TestAntigravityEmptyConfigsNamedHooksAndDisabledPlugins(t *testing.T) {
 	})
 }
 
+func hookTestHandler(command string) map[string]any {
+	return map[string]any{"type": "command", "command": command}
+}
+
+func hookTestHandlers(commands ...string) []map[string]any {
+	rows := make([]map[string]any, len(commands))
+	for i, command := range commands {
+		rows[i] = hookTestHandler(command)
+	}
+	return rows
+}
+
 func TestTraeXCLIHooksConflictScan(t *testing.T) {
 	home := t.TempDir()
 	cliHooksPath := filepath.Join(home, "cli", "hooks.json")
@@ -243,9 +239,7 @@ func TestTraeXCLIHooksConflictScan(t *testing.T) {
 		ConflictKeywords: []string{"cognee"},
 	}
 	report, err := ScanHostConflicts(host, policy)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, err)
 	if !report.Blocked || len(report.ThirdPartyConflicts) != 1 || report.ThirdPartyConflicts[0].ConfigPath != cliHooksPath ||
 		len(report.ManagedLegacy) != 1 || report.ManagedLegacy[0].ConfigPath != legacyHooksPath || report.UnrelatedCount != 2 {
 		t.Fatalf("unexpected traex conflict report: %+v", report)
@@ -280,9 +274,7 @@ key = "keep # literal"
 `
 	putFile(t, path, input, 0o600)
 	doc, err := ParseTOML([]byte(input))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, err)
 	profile := doc["profiles"].(map[string]any)["team.one"].(map[string]any)
 	if profile["lines"] != "one\ntwo" || len(profile["flags"].([]any)) != 4 {
 		t.Fatalf("%+v", profile)
@@ -302,9 +294,7 @@ key = "keep # literal"
 	if strings.Contains(actual, "[obsolete") {
 		t.Fatalf("old table retained: %s", actual)
 	}
-	if err := ApplyEditPreview(preview, 0); err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, ApplyEditPreview(preview, 0))
 	st, err := os.Stat(path)
 	if err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("file permissions: %v %v", st, err)
@@ -337,9 +327,7 @@ func TestJSONCEdit(t *testing.T) {
 		doc["new"] = "added"
 		return nil
 	}, "update")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustSucceed(t, err)
 	for _, comment := range []string{"// heading", "// keep comment", "/* key comment */", "/* value comment */", "// trailing comment", "// last comment", "// footer"} {
 		if !strings.Contains(string(preview.After), comment) {
 			t.Errorf("lost %s", comment)
@@ -383,9 +371,7 @@ func TestJSONCEmptyAndWhitespaceTolerance(t *testing.T) {
 				t.Fatalf("ApplyEditPreview: %v", err)
 			}
 			written, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustSucceed(t, err)
 			parsed, err := ParseJSONC(written)
 			if err != nil || parsed["mcpServers"] == nil {
 				t.Fatalf("written JSON invalid: %q %v", written, err)
@@ -417,9 +403,7 @@ func TestSafeConfigPaths(t *testing.T) {
 		if filepath.Base(path) == "config.toml" {
 			link, target = filepath.Dir(path), filepath.Dir(real)
 		}
-		if err := os.Symlink(target, link); err != nil {
-			t.Fatal(err)
-		}
+		mustSucceed(t, os.Symlink(target, link))
 		if _, err := SafeReadFile(path, 64); err == nil {
 			t.Fatalf("read followed %s", path)
 		}
@@ -598,15 +582,8 @@ func TestHookConflictsMatchExecutedTargets(t *testing.T) {
 		`logger "$(printf hi; external-cognee)"`,
 		"logger `external-cognee`",
 	}
-	var rows []map[string]string
-	for _, command := range append(slices.Clone(unrelated), conflicts...) {
-		rows = append(rows, map[string]string{"type": "command", "command": command})
-	}
-	raw, err := json.Marshal(map[string]any{"hooks": map[string]any{"Stop": rows}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	putFile(t, path, string(raw), 0o600)
+	rows := hookTestHandlers(append(slices.Clone(unrelated), conflicts...)...)
+	putFile(t, path, fixtureJSON(t, map[string]any{"hooks": map[string]any{"Stop": rows}}), 0o600)
 	report, err := ScanHostConflicts(host, policy)
 	if err != nil || !report.Blocked {
 		t.Fatalf("expected active conflicts: %+v, %v", report, err)
@@ -654,9 +631,7 @@ func TestHookConflictsHandleInterpreterOptionsAndHereDocuments(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := json.Marshal(map[string]any{"Stop": []map[string]string{{"type": "command", "command": tc.command}}})
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustSucceed(t, err)
 			putFile(t, filepath.Join(profile, "hooks.json"), string(raw), 0o600)
 			report, err := ScanHostConflicts(host, policy)
 			if err != nil || report.Blocked != tc.blocked {

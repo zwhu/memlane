@@ -1,6 +1,7 @@
 package setupcli
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,9 +16,9 @@ import (
 
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
-	"github.com/zwhu/memlane/kit/agents"
-
 	"github.com/zwhu/memlane/internal/controlplane"
+	"github.com/zwhu/memlane/kit/agents"
+	"github.com/zwhu/memlane/kit/aiinstaller/cli"
 )
 
 var connectionStatuses = []string{
@@ -44,7 +45,7 @@ func knownBlocker(code string) string {
 func (s *session) showConnections(dir controlplane.ConnectionsDirectory) {
 	s.Connections.Revision = dir.Revision
 	for _, row := range dir.Connections {
-		if !isAgent(row.Kind) || s.has("agent") && s.get("agent") != row.Kind {
+		if !isAgent(row.Kind) || !s.wantsAgent(row.Kind) {
 			continue
 		}
 		caps := map[string]capability{}
@@ -54,7 +55,7 @@ func (s *session) showConnections(dir controlplane.ConnectionsDirectory) {
 			}
 		}
 		s.Connections.Hosts = append(s.Connections.Hosts, hostSummary{
-			ID: safeInstanceID(row.ID), Kind: row.Kind, Status: known(row.Status, connectionStatuses...),
+			ID: cli.SafeInstanceID(row.ID), Kind: row.Kind, Status: cli.Known(row.Status, connectionStatuses...),
 			Detected: row.Detected, NeedsHookRepair: row.NeedsHookRepair,
 			NeedsHookTrust:             rowNeedsHookTrust(row),
 			UntrustedHookCount:         row.UntrustedHookCount,
@@ -92,7 +93,7 @@ func (s *session) showLocalHosts(hosts []agents.DetectedHost, offline, populateU
 				s.Generation.AvailableBridges = append(s.Generation.AvailableBridges, host.Kind)
 			}
 		}
-		if existing[host.Kind] || s.has("agent") && s.get("agent") != host.Kind {
+		if existing[host.Kind] || !s.wantsAgent(host.Kind) {
 			continue
 		}
 		existing[host.Kind] = true
@@ -105,16 +106,15 @@ func (s *session) showLocalHosts(hosts []agents.DetectedHost, offline, populateU
 }
 
 func (s *session) pendingOperations() ([]controlplane.UIOperation, bool) {
-	ops, err := controlplane.LoadUIOperations(s.opsDir)
-	if err != nil {
-		s.block(ExitNeedsReview, "pending_operation_journal_unreadable")
+	ops, ok := s.loadOperations("pending_operation_journal_unreadable")
+	if !ok {
 		return nil, false
 	}
 	s.Connections.Pending = s.Connections.Pending[:0]
 	for _, op := range ops {
 		summary := operationSummary{ID: op.Operation, Kind: op.Kind, Revision: op.Revision}
 		if op.IsConnection() {
-			summary.InstanceID = safeInstanceID(op.Profile)
+			summary.InstanceID = cli.SafeInstanceID(op.Profile)
 		}
 		s.Connections.Pending = append(s.Connections.Pending, summary)
 	}
@@ -123,9 +123,9 @@ func (s *session) pendingOperations() ([]controlplane.UIOperation, bool) {
 
 func receiptSummary(id string, res controlplane.ConnectionOperationReceipt) *operationSummary {
 	summary := &operationSummary{
-		ID: id, InstanceID: safeInstanceID(res.InstanceID), Revision: res.Revision,
-		Kind:         known(res.Action, "prepare", "activate", "allow_capture", "defer_capture", "repair_trae_hooks", "repair-trae-hooks", "review"),
-		Reconcilable: res.Reconcilable, Phase: known(res.Phase, "pre_mutation", "post_mutation"), Status: known(res.Status, "unknown", "complete", "unrecorded"),
+		ID: id, InstanceID: cli.SafeInstanceID(res.InstanceID), Revision: res.Revision,
+		Kind:         cli.Known(res.Action, "prepare", "activate", "allow_capture", "defer_capture", "repair_trae_hooks", "repair-trae-hooks", "review"),
+		Reconcilable: res.Reconcilable, Phase: cli.Known(res.Phase, "pre_mutation", "post_mutation"), Status: cli.Known(res.Status, "unknown", "complete", "unrecorded"),
 		Recorded: res.Recorded, SafeToUnlock: res.SafeToUnlock, AlreadyComplete: res.AlreadyComplete, Reconciled: res.Reconciled,
 	}
 	if res.Result != nil && res.Result.PreservedThirdPartyGroups > 0 {
@@ -142,20 +142,24 @@ func previewReconcilable(res controlplane.ConnectionOperationReceipt) bool {
 func (s *session) pendingAdvice(client *controlplane.Client, op controlplane.UIOperation, dir controlplane.ConnectionsDirectory) {
 	res, err := client.PreviewReconcilePendingOperationFor(s.ctx, op.Operation, op.Profile, op.ConnectionAction())
 	if err != nil || !previewReconcilable(res) {
-		s.block(ExitNeedsReview, "pending_connection_operation_ambiguous")
+		s.Block(ExitNeedsReview, "pending_connection_operation_ambiguous")
 		s.pendingReviewAdvice(op, dir)
 		return
 	}
-	s.block(ExitActionRequired, "pending_connection_operation")
+	s.Block(ExitActionRequired, "pending_connection_operation")
 	s.action(readOnly, "repair", "pending-ops", "--operation-id", op.Operation, "--dry-run")
+	s.pendingApplyAdvice(op.Operation)
+}
+
+func (s *session) pendingApplyAdvice(id string) {
 	if s.Environment.StoreMode != "external_readonly" {
-		s.action(confirmation, "repair", "pending-ops", "--operation-id", op.Operation, "--apply")
+		s.action(confirmation, "repair", "pending-ops", "--operation-id", id, "--apply")
 	}
 }
 
 func (s *session) pendingReviewAdvice(op controlplane.UIOperation, dir controlplane.ConnectionsDirectory) {
 	for _, row := range dir.Connections {
-		if row.ID == op.Profile && isAgent(row.Kind) && safeInstanceID(row.ID) != "" && recoverableHostStatus(row.Status) {
+		if row.ID == op.Profile && isAgent(row.Kind) && cli.SafeInstanceID(row.ID) != "" && recoverableHostStatus(row.Status) {
 			s.action(readOnly, "connect", "--agent", row.Kind, "--instance-id", row.ID, "--phase", "review", "--dry-run")
 			s.reviewApplyAdvice(row)
 			return
@@ -169,44 +173,34 @@ func unavailableConnection(row controlplane.AgentConnection) bool {
 }
 
 func (s *session) unavailableConnectionTarget(kind string) {
-	s.block(ExitActionRequired, "connection_target_unavailable")
+	s.Block(ExitActionRequired, "connection_target_unavailable")
 
-	steps := []string{}
-	var recommendation bootstrap.RecommendedProcessingCLI
-	for _, rec := range bootstrap.RecommendedProcessingCLIs() {
-		if rec.Kind == kind {
-			recommendation = rec
-			break
-		}
-	}
-	if recommendation.Kind != "" {
-		if !slices.ContainsFunc(s.Generation.RecommendedProcessingCLIs, func(rec bootstrap.RecommendedProcessingCLI) bool {
-			return rec.Kind == kind
-		}) {
-			s.Generation.RecommendedProcessingCLIs = append(s.Generation.RecommendedProcessingCLIs, recommendation)
-		}
+	var steps []string
+	recommendations := bootstrap.RecommendedProcessingCLIs()
+	if i := slices.IndexFunc(recommendations, func(rec bootstrap.RecommendedProcessingCLI) bool { return rec.Kind == kind }); i >= 0 && kind != "" {
+		recommendation := recommendations[i]
+		s.recommendProcessingCLI(recommendation)
 		install := "运行 " + recommendation.InstallCommand
 		if recommendation.InstallCommand == "" {
 			install = "按 " + recommendation.DocsURL + " 的说明安装"
 		}
 		steps = append(steps, "本机未检测到 "+recommendation.DisplayName+"。请"+install+"，安装完成后重新接入 Memlane 记忆采集。")
 		if hint := recommendation.LoginHint; hint != "" {
-			if !strings.HasSuffix(hint, "。") {
-				hint += "。"
-			}
-			steps = append(steps, hint)
+			steps = append(steps, strings.TrimSuffix(hint, "。")+"。")
 		}
 	} else {
 		name := hostDisplayName(kind)
 		steps = append(steps, "本机未检测到 "+name+"。请先安装，再重新接入 Memlane 记忆采集。")
 	}
-	if isAgent(kind) && !s.has("config") && !s.has("component-root") {
+	if isAgent(kind) && !s.hasExplicitPaths() {
 		steps = append(steps, "安装完成后运行 connect --agent "+kind+" --dry-run --json 检查接入预览。")
 	}
-	for _, step := range steps {
-		if !slices.Contains(s.HumanSteps, step) {
-			s.HumanSteps = append(s.HumanSteps, step)
-		}
+	s.addHumanSteps(steps...)
+}
+
+func (s *session) recommendProcessingCLI(rec bootstrap.RecommendedProcessingCLI) {
+	if !slices.ContainsFunc(s.Generation.RecommendedProcessingCLIs, func(existing bootstrap.RecommendedProcessingCLI) bool { return existing.Kind == rec.Kind }) {
+		s.Generation.RecommendedProcessingCLIs = append(s.Generation.RecommendedProcessingCLIs, rec)
 	}
 }
 
@@ -214,7 +208,7 @@ func (s *session) target(dir controlplane.ConnectionsDirectory, kind string) (co
 	var matches []controlplane.AgentConnection
 	unavailable := false
 	for _, row := range dir.Connections {
-		if row.Kind == kind && safeInstanceID(row.ID) != "" && (!s.has("instance-id") || s.get("instance-id") == row.ID) {
+		if row.Kind == kind && cli.SafeInstanceID(row.ID) != "" && (!s.has("instance-id") || s.get("instance-id") == row.ID) {
 			if unavailableConnection(row) {
 				unavailable = true
 			} else {
@@ -229,10 +223,10 @@ func (s *session) target(dir controlplane.ConnectionsDirectory, kind string) (co
 		if unavailable || !s.has("instance-id") {
 			s.unavailableConnectionTarget(kind)
 		} else {
-			s.block(ExitInvalidArguments, "unknown_connection_target")
+			s.Block(ExitInvalidArguments, "unknown_connection_target")
 		}
 	default:
-		s.block(ExitInvalidArguments, "connection_instance_required")
+		s.Block(ExitInvalidArguments, "connection_instance_required")
 	}
 	return controlplane.AgentConnection{}, false
 }
@@ -247,13 +241,8 @@ func (s *session) connect() {
 		s.unavailableConnectionTarget(kind)
 		return
 	}
-	client := s.requireClient()
-	if client == nil {
-		return
-	}
-	dir, err := client.Connections(s.ctx, false)
-	if err != nil {
-		s.controlFailure(err)
+	client, dir, ok := s.requireConnectionDirectory()
+	if !ok {
 		return
 	}
 	s.showConnections(dir)
@@ -277,7 +266,8 @@ func (s *session) connect() {
 			return
 		}
 	}
-	if phase == "" && !s.has("reviewed-sha") && s.connectionVerified(row) {
+	healthy := phase == "" && s.connectionVerified(row)
+	if healthy && !s.has("reviewed-sha") {
 		return
 	}
 	preview, ok := s.previewConnection(client, row.ID)
@@ -287,14 +277,14 @@ func (s *session) connect() {
 	expected := preview.EffectiveProposedSHA()
 	reviewed := s.get("reviewed-sha")
 	if reviewed != "" && expected != "" && reviewed != expected {
-		s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
+		s.Block(ExitPreflightBlocked, "reviewed_sha_mismatch")
 		return
 	}
-	if phase == "" && s.connectionVerified(row) {
+	if healthy {
 		return
 	}
-	if !s.has("apply") {
-		s.block(ExitActionRequired, "connection_confirmation_required")
+	if !s.applying() {
+		s.Block(ExitActionRequired, "connection_confirmation_required")
 		if expected == "" && phase == "" && unprepared(row.Status) {
 			phase = "prepare"
 		}
@@ -315,13 +305,9 @@ func (s *session) connect() {
 		if !ok {
 			return
 		}
-		if preview.BaselineSHA256 != reviewedBaseline {
-			s.block(ExitPreflightBlocked, "host_configuration_changed")
-			s.connectAdvice(row, "activate", s.Artifacts.ReviewedSHA)
-			return
-		}
-		if expected := preview.EffectiveProposedSHA(); expected == "" || expected != reviewed {
-			s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
+		expected := preview.EffectiveProposedSHA()
+		if s.reject(preview.BaselineSHA256 != reviewedBaseline, ExitPreflightBlocked, "host_configuration_changed") ||
+			s.reject(expected == "" || expected != reviewed, ExitPreflightBlocked, "reviewed_sha_mismatch") {
 			s.connectAdvice(row, "activate", s.Artifacts.ReviewedSHA)
 			return
 		}
@@ -335,10 +321,9 @@ func (s *session) connect() {
 		phase = "activate"
 	}
 	result, ok := s.connectionMutation(client, row.ID, phase, preview.Revision, reviewed)
-	if !ok {
-		return
+	if ok {
+		s.showConnectionResult(row, result, phase == "activate")
 	}
-	s.showConnectionResult(row, result, phase == "activate")
 }
 
 func (s *session) reviewConnection(client *controlplane.Client, dir controlplane.ConnectionsDirectory, row controlplane.AgentConnection) {
@@ -349,9 +334,9 @@ func (s *session) reviewConnection(client *controlplane.Client, dir controlplane
 	ops = slices.DeleteFunc(ops, func(op controlplane.UIOperation) bool {
 		return !op.IsConnection() || op.Profile != row.ID
 	})
-	if !s.has("apply") {
+	if !s.applying() {
 		if recoverableHostStatus(row.Status) || len(ops) != 0 {
-			s.block(ExitActionRequired, "connection_review_required")
+			s.Block(ExitActionRequired, "connection_review_required")
 			s.reviewApplyAdvice(row)
 		}
 		return
@@ -360,11 +345,11 @@ func (s *session) reviewConnection(client *controlplane.Client, dir controlplane
 	s.operation(id)
 	result, err := client.ReviewConnection(s.ctx, row.ID, dir.Revision, id)
 	if err != nil {
-		var controlErr *controlplane.ControlError
-		if preMutation(err) || revisionConflict(err) || errors.As(err, &controlErr) && controlErr.IsAuthDenied() {
-			s.controlFailure(err)
+		detail := controlError(err)
+		if preMutation(err) || revisionConflict(err) || detail != nil && detail.IsAuthDenied() {
+			s.controlOK(err)
 		} else {
-			s.block(ExitNeedsReview, "connection_review_unconfirmed")
+			s.Block(ExitNeedsReview, "connection_review_unconfirmed")
 		}
 		return
 	}
@@ -372,18 +357,35 @@ func (s *session) reviewConnection(client *controlplane.Client, dir controlplane
 	for _, op := range ops {
 		receipt, err := client.ConnectionOperation(s.ctx, op.Operation)
 		if err != nil || !terminalReceiptMatches(receipt, op) {
-			s.block(ExitNeedsReview, "connection_operation_unconfirmed")
+			s.Block(ExitNeedsReview, "connection_operation_unconfirmed")
 			continue
 		}
 		s.showHookRepairFromReceipt(receipt)
-		if err := controlplane.FinishUIOperation(s.opsDir, op.Operation); err != nil {
-			s.block(ExitNeedsReview, "connection_operation_unconfirmed")
-			continue
-		}
-		s.Connections.Pending = slices.DeleteFunc(s.Connections.Pending, func(summary operationSummary) bool {
-			return summary.ID == op.Operation
-		})
+		s.finishPendingConnection(op.Operation, "connection_operation_unconfirmed")
 	}
+}
+
+func (s *session) finishOperation(id, failure string) bool {
+	return !s.reject(controlplane.FinishUIOperation(s.opsDir, id) != nil, ExitNeedsReview, failure)
+}
+
+func (s *session) loadOperations(failure string) ([]controlplane.UIOperation, bool) {
+	ops, err := controlplane.LoadUIOperations(s.opsDir)
+	return ops, !s.reject(err != nil, ExitNeedsReview, failure)
+}
+
+func (s *session) recordOperation(op controlplane.UIOperation, failure string) bool {
+	_, err := controlplane.RecordUIOperation(s.opsDir, op)
+	return !s.reject(err != nil, ExitNeedsReview, failure)
+}
+
+func (s *session) finishPendingConnection(id, failure string) {
+	if !s.finishOperation(id, failure) {
+		return
+	}
+	s.Connections.Pending = slices.DeleteFunc(s.Connections.Pending, func(summary operationSummary) bool {
+		return summary.ID == id
+	})
 }
 
 func terminalReceiptMatches(receipt controlplane.ConnectionOperationReceipt, op controlplane.UIOperation) bool {
@@ -401,12 +403,8 @@ func (s *session) reviewApplyAdvice(row controlplane.AgentConnection) {
 
 func (s *session) showConnectionResult(row controlplane.AgentConnection, result controlplane.ConnectionActionResult, reportOutcome bool) {
 	s.Connections.Hosts = s.Connections.Hosts[:0]
-	if result.Connection.Kind == "" {
-		result.Connection.Kind = row.Kind
-	}
-	if result.Connection.ID == "" {
-		result.Connection.ID = row.ID
-	}
+	result.Connection.Kind = cmp.Or(result.Connection.Kind, row.Kind)
+	result.Connection.ID = cmp.Or(result.Connection.ID, row.ID)
 	s.showConnections(controlplane.ConnectionsDirectory{Revision: result.Revision, Connections: []controlplane.AgentConnection{result.Connection}})
 	if reportOutcome {
 		s.connectionOutcome(result.Connection, true)
@@ -415,11 +413,10 @@ func (s *session) showConnectionResult(row controlplane.AgentConnection, result 
 
 func (s *session) previewConnection(client *controlplane.Client, id string) (controlplane.ConnectionPreview, bool) {
 	preview, err := client.PreviewConnection(s.ctx, id)
-	if err != nil {
-		s.controlFailure(err)
+	if !s.controlOK(err) {
 		return preview, false
 	}
-	s.Artifacts.ReviewedSHA = safeHash(preview.EffectiveProposedSHA(), false)
+	s.Artifacts.ReviewedSHA = cli.SafeHash(preview.EffectiveProposedSHA(), false)
 	if preview.NeedsHookRepair {
 		s.hookAdvice(id)
 		return preview, false
@@ -432,7 +429,7 @@ func (s *session) previewConnection(client *controlplane.Client, id string) (con
 		blocked[knownBlocker(code)] = true
 	}
 	for _, code := range slices.Sorted(maps.Keys(blocked)) {
-		s.block(ExitPreflightBlocked, code)
+		s.Block(ExitPreflightBlocked, code)
 	}
 	return preview, len(blocked) == 0
 }
@@ -475,12 +472,10 @@ func (s *session) recordMutation(client *controlplane.Client, id, kind string, r
 	opID := controlplane.NewCLIOperationID()
 	op := controlplane.UIOperation{Operation: opID, Kind: kind, Profile: id, Revision: rev}
 	s.operation(opID)
-	if s.opsDir == "" || checkPath(s.opsDir) != nil {
-		s.block(ExitNeedsReview, "pending_operation_journal_unavailable")
+	if s.reject(s.opsDir == "" || cli.CheckPath(s.opsDir) != nil, ExitNeedsReview, "pending_operation_journal_unavailable") {
 		return false
 	}
-	if _, err := controlplane.RecordUIOperation(s.opsDir, op); err != nil {
-		s.block(ExitNeedsReview, "connection_operation_record_failed")
+	if !s.recordOperation(op, "connection_operation_record_failed") {
 		return false
 	}
 	err := call(opID)
@@ -489,19 +484,16 @@ func (s *session) recordMutation(client *controlplane.Client, id, kind string, r
 		receipt, queryErr := client.ConnectionOperation(s.ctx, opID)
 		confirmedRejection = queryErr == nil && terminalReceiptMatches(receipt, op) && receipt.Outcome == "rejected"
 	}
-	if err == nil || confirmedRejection {
-		if finishErr := controlplane.FinishUIOperation(s.opsDir, opID); finishErr != nil {
-			s.block(ExitNeedsReview, "connection_operation_cleanup_failed")
-			return false
-		}
+	if (err == nil || confirmedRejection) && !s.finishOperation(opID, "connection_operation_cleanup_failed") {
+		return false
 	}
 	switch {
 	case err == nil:
 		return true
 	case confirmedRejection:
-		s.controlFailure(err)
+		s.controlOK(err)
 	default:
-		s.block(ExitNeedsReview, "connection_operation_unconfirmed")
+		s.Block(ExitNeedsReview, "connection_operation_unconfirmed")
 		s.action(readOnly, "repair", "pending-ops", "--operation-id", opID, "--dry-run")
 	}
 	return false
@@ -524,10 +516,7 @@ func captureMonitoredHost(kind string) bool {
 }
 
 func rowNeedsHookTrust(row controlplane.AgentConnection) bool {
-	if row.NeedsHookRepair {
-		return false
-	}
-	return row.NeedsHookTrust || (row.Capture != nil && row.Capture.State == "needs_hook_trust")
+	return !row.NeedsHookRepair && (row.NeedsHookTrust || row.Capture != nil && row.Capture.State == "needs_hook_trust")
 }
 
 func hostDisplayName(kind string) string {
@@ -559,48 +548,47 @@ func (s *session) connectionVerified(row controlplane.AgentConnection) bool {
 
 func (s *session) connectionOutcome(row controlplane.AgentConnection, applied bool) {
 	switch {
+	case row.NeedsHookRepair && oneOf(row.Kind, agents.HostTraeIDE, ""):
+		s.hookAdvice(row.ID)
 	case row.NeedsHookRepair:
-		if row.Kind == agents.HostTraeIDE || row.Kind == "" {
-			s.hookAdvice(row.ID)
-		} else {
-			s.block(ExitActionRequired, "hook_repair_required")
-			if isAgent(row.Kind) {
-				s.action(readOnly, "connect", "--agent", row.Kind, "--dry-run")
-			}
-		}
+		s.connectionPreviewAdvice(row.Kind, "hook_repair_required")
 	case rowNeedsHookTrust(row):
 		s.hookTrustAdvice(row.Kind, row.UntrustedHookCount, row.ModifiedHookCount, row.DisabledHookCount)
 	case unknownConnection(row.Status):
-		s.block(ExitNeedsReview, "connection_state_unknown")
+		s.Block(ExitNeedsReview, "connection_state_unknown")
 	case unavailableConnection(row):
 		s.unavailableConnectionTarget(row.Kind)
 	case s.connectionVerified(row):
 	case applied || s.activationPending(row):
-		s.block(ExitHumanRequired, "connection_receipt_required")
+		s.Block(ExitHumanRequired, "connection_receipt_required")
 		s.reloadSteps(row.Kind)
 	default:
-		s.block(ExitActionRequired, "connection_not_activated")
-		if isAgent(row.Kind) {
-			s.action(readOnly, "connect", "--agent", row.Kind, "--dry-run")
-		}
+		s.connectionPreviewAdvice(row.Kind, "connection_not_activated")
+	}
+}
+
+func (s *session) connectionPreviewAdvice(kind, reason string) {
+	s.Block(ExitActionRequired, reason)
+	if isAgent(kind) {
+		s.action(readOnly, "connect", "--agent", kind, "--dry-run")
 	}
 }
 
 func (s *session) hookTrustAdvice(kind string, untrusted, modified, disabled int) {
-	s.block(ExitHumanRequired, "host_hooks_untrusted")
+	s.Block(ExitHumanRequired, "host_hooks_untrusted")
 	name := hostDisplayName(kind)
 	var steps []string
 	total := untrusted + modified + disabled
 	if total > 0 {
 		var parts []string
-		if untrusted > 0 {
-			parts = append(parts, fmt.Sprintf("%d 条新增", untrusted))
-		}
-		if modified > 0 {
-			parts = append(parts, fmt.Sprintf("%d 条已变更", modified))
-		}
-		if disabled > 0 {
-			parts = append(parts, fmt.Sprintf("%d 条已禁用", disabled))
+		counts := []struct {
+			count int
+			label string
+		}{{untrusted, "新增"}, {modified, "已变更"}, {disabled, "已禁用"}}
+		for _, item := range counts {
+			if item.count > 0 {
+				parts = append(parts, fmt.Sprintf("%d 条%s", item.count, item.label))
+			}
 		}
 		steps = append(steps, fmt.Sprintf("%s 中有 %d 条 Memlane Hook 待信任（%s），当前不会触发采集。", name, total, strings.Join(parts, "、")))
 	}
@@ -609,20 +597,8 @@ func (s *session) hookTrustAdvice(kind string, untrusted, modified, disabled int
 		"若未自动弹窗（或此前选过跳过），在 "+name+" 中输入 /hooks，选择 Trust all（trust all）批准带 Memlane 的条目。",
 		"在已添加的项目目录发送一条新消息，确认采集恢复正常。",
 	)
-	for _, step := range steps {
-		if !slices.Contains(s.HumanSteps, step) {
-			s.HumanSteps = append(s.HumanSteps, step)
-		}
-	}
-	if isAgent(kind) {
-		s.action(readOnly, "verify", "--stage", "connection", "--agent", kind)
-		if !s.has("config") && !s.has("component-root") {
-			step := "运行 verify --stage connection --agent " + kind + " --json 检查 Hook 信任状态与采集回执。"
-			if !slices.Contains(s.HumanSteps, step) {
-				s.HumanSteps = append(s.HumanSteps, step)
-			}
-		}
-	}
+	s.addHumanSteps(steps...)
+	s.connectionVerifyAdvice(kind, "检查 Hook 信任状态与采集回执。")
 }
 
 func (s *session) reloadSteps(kind string) {
@@ -635,38 +611,29 @@ func (s *session) reloadSteps(kind string) {
 		steps = append(steps, "新开或重启 "+name+"；如弹出「Hooks need review」选择「Trust all and continue」，或在 CLI 中输入 /hooks 并选择 Trust all（trust all）确认信任 Memlane Hook。")
 	}
 	steps = append(steps, "在已确认的项目中新建会话，执行一次工具调用，等待记忆采集回执。")
-	for _, step := range steps {
-		if !slices.Contains(s.HumanSteps, step) {
-			s.HumanSteps = append(s.HumanSteps, step)
-		}
-	}
+	s.addHumanSteps(steps...)
+	s.connectionVerifyAdvice(kind, "检查记忆采集回执。")
+}
+
+func (s *session) connectionVerifyAdvice(kind, description string) {
 	if isAgent(kind) {
 		s.action(readOnly, "verify", "--stage", "connection", "--agent", kind)
-		if !s.has("config") && !s.has("component-root") {
-			step := "运行 verify --stage connection --agent " + kind + " --json 检查记忆采集回执。"
-			if !slices.Contains(s.HumanSteps, step) {
-				s.HumanSteps = append(s.HumanSteps, step)
-			}
+		if !s.hasExplicitPaths() {
+			s.addHumanSteps("运行 verify --stage connection --agent " + kind + " --json " + description)
 		}
 	}
 }
 
 func (s *session) hookAdvice(id string) {
-	s.block(ExitActionRequired, "trae_hooks_repair_required")
-	if id := safeInstanceID(id); id != "" {
+	s.Block(ExitActionRequired, "trae_hooks_repair_required")
+	if id := cli.SafeInstanceID(id); id != "" {
 		s.action(readOnly, "repair", "trae-hooks", "--instance-id", id, "--dry-run")
 	}
 }
 
-func revisionConflict(err error) bool {
-	var controlErr *controlplane.ControlError
-	return errors.As(err, &controlErr) && controlErr.IsCode(409, "revision_conflict")
-}
-
 func (s *session) generation(client *controlplane.Client) bool {
 	dir, err := client.GenerationState(s.ctx)
-	if err != nil {
-		s.controlFailure(err)
+	if !s.controlOK(err) {
 		return false
 	}
 	if dir.Active != nil {
@@ -689,11 +656,7 @@ func (s *session) generation(client *controlplane.Client) bool {
 }
 
 func (s *session) hookConflictPolicyFor(host agents.DetectedHost) agents.ConflictPolicy {
-	previous := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir)
-	if previous == "" {
-		previous = s.hookBinaryPath(host)
-	}
-	return hooks.DefaultConflictPolicy(previous)
+	return hooks.DefaultConflictPolicy(s.syncedOrCurrentHookBinary(host))
 }
 
 func (s *session) localHosts() []agents.DetectedHost {
@@ -701,10 +664,14 @@ func (s *session) localHosts() []agents.DetectedHost {
 }
 
 func (s *session) detectedHost(kind string) (agents.DetectedHost, bool) {
-	for _, host := range s.localHosts() {
-		if host.Kind == kind && host.Detected && filepath.IsAbs(host.ProfileDir) {
-			return host, true
-		}
+	return findHost(s.localHosts(), func(host agents.DetectedHost) bool {
+		return host.Kind == kind && host.Detected && filepath.IsAbs(host.ProfileDir)
+	})
+}
+
+func findHost(hosts []agents.DetectedHost, match func(agents.DetectedHost) bool) (agents.DetectedHost, bool) {
+	if i := slices.IndexFunc(hosts, match); i >= 0 {
+		return hosts[i], true
 	}
 	return agents.DetectedHost{}, false
 }
@@ -718,9 +685,9 @@ func (s *session) useHostHooks(kind string) bool {
 }
 
 func (s *session) showHookConflict(host agents.DetectedHost, report agents.ConflictReport) {
-	s.block(ExitPreflightBlocked, "third_party_cognee_conflict")
+	s.Block(ExitPreflightBlocked, "third_party_cognee_conflict")
 	for _, item := range report.ThirdPartyConflicts {
-		surface := known(item.Surface, "hook", "plugin", "mcp_server", "extension", "package")
+		surface := cli.Known(item.Surface, "hook", "plugin", "mcp_server", "extension", "package")
 		name := "名称已隐藏"
 		if conflictEntryName.MatchString(item.EntryName) &&
 			strings.Contains(strings.ToLower(item.EntryName), "cognee") && SanitizeString(item.EntryName, "") == item.EntryName {
@@ -735,7 +702,7 @@ var conflictEntryName = regexp.MustCompile(`^[A-Za-z0-9_.@-]{1,48}$`)
 
 func (s *session) hostHookOptions(host agents.DetectedHost) (hooks.InstallOptions, bool) {
 	root := s.storeRoot()
-	if !filepath.IsAbs(root) || checkPath(root) != nil || hooks.ValidateGatewayURL(s.config.Control.URL) != nil {
+	if !filepath.IsAbs(root) || cli.CheckPath(root) != nil || hooks.ValidateGatewayURL(s.config.Control.URL) != nil {
 		return hooks.InstallOptions{}, false
 	}
 	policy := s.hookConflictPolicyFor(host)
@@ -750,13 +717,12 @@ func (s *session) hostHookOptions(host agents.DetectedHost) (hooks.InstallOption
 func (s *session) previewHostHooks(host agents.DetectedHost) (hooks.InstallOptions, hooks.InstallResult, bool) {
 	opts, ok := s.hostHookOptions(host)
 	if !ok {
-		s.block(ExitActionRequired, "runtime_config_required")
-		s.action(confirmation, "start")
+		s.startAdvice("runtime_config_required")
 		return opts, hooks.InstallResult{}, false
 	}
 	report, err := s.ScanConflictsFn(host, *opts.ConflictPolicy)
 	if err != nil {
-		s.block(ExitNeedsReview, "connection_config_unreadable")
+		s.Block(ExitNeedsReview, "connection_config_unreadable")
 		return opts, hooks.InstallResult{}, false
 	}
 	if report.Blocked {
@@ -780,11 +746,7 @@ func (s *session) hookResultOK(host agents.DetectedHost, result hooks.InstallRes
 		s.showHookConflict(host, report)
 		return false
 	}
-	if err != nil {
-		s.block(ExitNeedsReview, "connection_config_unreadable")
-		return false
-	}
-	return true
+	return !s.reject(err != nil, ExitNeedsReview, "connection_config_unreadable")
 }
 
 func hookPreviewSHA(previews []agents.EditPreview, binding ...hooks.HookBindingPlan) string {
@@ -794,12 +756,7 @@ func hookPreviewSHA(previews []agents.EditPreview, binding ...hooks.HookBindingP
 		rows = append(rows, digest{p.Path, p.BeforeSHA256, p.AfterSHA256})
 	}
 	slices.SortFunc(rows, func(a, b digest) int {
-		for _, comparison := range []int{strings.Compare(a.Path, b.Path), strings.Compare(a.Before, b.Before), strings.Compare(a.After, b.After)} {
-			if comparison != 0 {
-				return comparison
-			}
-		}
-		return 0
+		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Before, b.Before), strings.Compare(a.After, b.After))
 	})
 	data, _ := json.Marshal(rows)
 	if len(binding) > 0 && binding[0].Changed {
@@ -815,7 +772,7 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	if profile := s.get("profile"); profile != "" {
 		resolved, err := resolveSafePath(profile)
 		if err != nil {
-			s.block(ExitFatal, "unsafe_local_path")
+			s.Block(ExitFatal, "unsafe_local_path")
 			return
 		}
 		host, ok = agents.DetectedHost{Kind: kind, ProfileDir: resolved, Detected: true}, true
@@ -830,30 +787,28 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	}
 	plan, err := s.previewHookBindingChange(host, opts)
 	if err != nil {
-		s.block(ExitNeedsReview, "hook_binding_update_failed")
+		s.Block(ExitNeedsReview, "hook_binding_update_failed")
 		return
 	}
 	sha := hookPreviewSHA(res.ReviewedFiles(), plan)
 	s.Artifacts.ReviewedSHA = sha
-	hostConfigChanged := len(res.Previews) != 0
-	needsEdit := hostConfigChanged || plan.Changed
+	needsEdit := len(res.Previews) != 0 || plan.Changed
 	if repair {
 		s.Artifacts.HookRepair = &hookRepairSummary{
 			NeedsHookRepair: needsEdit, Repairable: true, PreservedThirdPartyGroups: res.Conflicts.UnrelatedCount,
 		}
 	}
-	if s.has("apply") && s.get("reviewed-sha") != sha {
-		s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
+	if s.applying() && !s.matchReviewedSHA(sha) {
 		return
 	}
-	if !s.has("apply") {
+	if !s.applying() {
 		needsReconcile := !needsEdit && s.hookRegistrationNeedsReconcile(host, opts.KeyFile)
 		if needsEdit || needsReconcile {
 			code, args := "connection_confirmation_required", []string{"connect", "--agent", kind}
 			if repair && needsEdit {
 				code, args = "trae_hooks_repair_required", []string{"repair", "trae-hooks"}
 			}
-			s.block(ExitActionRequired, code)
+			s.Block(ExitActionRequired, code)
 			if s.has("profile") {
 				if SanitizeString(s.get("profile"), "") != s.get("profile") {
 					s.HumanSteps = append(s.HumanSteps, "使用原 --profile 参数和本次 reviewed_sha 重新运行 --apply。")
@@ -866,7 +821,7 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 		return
 	}
 	if _, err := hooks.EnsureBoundAgentKey(s.storeRoot(), opts.KeyFile, ""); err != nil {
-		s.block(ExitFatal, "agent_key_unavailable")
+		s.Block(ExitFatal, "agent_key_unavailable")
 		return
 	}
 	hostEditFailed := false
@@ -879,7 +834,7 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	}
 	if plan.Path == "" {
 		if _, err := hooks.ValidateBoundKeyFile(s.storeRoot(), opts.KeyFile); err != nil {
-			s.block(ExitFatal, "agent_key_unavailable")
+			s.Block(ExitFatal, "agent_key_unavailable")
 			return
 		}
 		if editHost() != nil {
@@ -887,9 +842,9 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 		}
 	} else if _, err := plan.Apply(editHost); err != nil {
 		if errors.Is(err, hooks.ErrHookBindingChanged) {
-			s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
+			s.Block(ExitPreflightBlocked, "reviewed_sha_mismatch")
 		} else if !hostEditFailed {
-			s.block(ExitNeedsReview, "hook_binding_update_failed")
+			s.Block(ExitNeedsReview, "hook_binding_update_failed")
 		}
 		return
 	}
@@ -903,7 +858,7 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	}
 	registered := s.registerHookAgent(host, opts.KeyFile)
 	if needsEdit || !registered {
-		s.block(ExitHumanRequired, "connection_receipt_required")
+		s.Block(ExitHumanRequired, "connection_receipt_required")
 		s.reloadSteps(kind)
 	}
 }
@@ -920,24 +875,13 @@ func (s *session) previewHookBindingChange(host agents.DetectedHost, opts hooks.
 }
 
 func (s *session) hookRegistrationNeedsReconcile(host agents.DetectedHost, keyFile string) bool {
-	owner, ok := s.inspectOwner()
-	if !ok {
-		return false
-	}
-	client := s.liveClient(owner)
-	if client == nil {
-		return false
-	}
-	id := strings.TrimSuffix(filepath.Base(keyFile), ".token")
-	var directory controlplane.ConnectionsDirectory
-	if err := client.Request(s.ctx, "GET", "/api/connections", nil, &directory); err != nil {
-		return false
-	}
-	for _, row := range directory.Connections {
-		if matchesHookProfile(host, row) || row.ID == id && row.Kind == host.Kind {
+	id := hookIDFromKeyFile(keyFile)
+	for _, row := range s.hookConnections() {
+		matchesProfile := matchesHookProfile(host, row)
+		if matchesProfile || row.ID == id && row.Kind == host.Kind {
 			return row.NeedsHookRepair || (row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch") ||
 				(strings.TrimSpace(host.ProfileDir) != "" && strings.TrimSpace(row.Profile) != "" &&
-					!matchesHookProfile(host, row))
+					!matchesProfile)
 		}
 	}
 	return false
@@ -950,19 +894,28 @@ func matchesHookProfile(host agents.DetectedHost, row controlplane.AgentConnecti
 }
 
 func (s *session) hookAgentID(host agents.DetectedHost, keyFile string) string {
+	for _, row := range s.hookConnections() {
+		if matchesHookProfile(host, row) {
+			return row.ID
+		}
+	}
+	return hookIDFromKeyFile(keyFile)
+}
+
+func hookIDFromKeyFile(keyFile string) string {
+	return strings.TrimSuffix(filepath.Base(keyFile), ".token")
+}
+
+func (s *session) hookConnections() []controlplane.AgentConnection {
 	if owner, ok := s.inspectOwner(); ok {
 		if client := s.liveClient(owner); client != nil {
 			var directory controlplane.ConnectionsDirectory
 			if err := client.Request(s.ctx, "GET", "/api/connections", nil, &directory); err == nil {
-				for _, row := range directory.Connections {
-					if matchesHookProfile(host, row) {
-						return row.ID
-					}
-				}
+				return directory.Connections
 			}
 		}
 	}
-	return strings.TrimSuffix(filepath.Base(keyFile), ".token")
+	return nil
 }
 
 // Registration grants the Agent a principal with default access set to none.
@@ -1021,7 +974,7 @@ func (s *session) verifyHostHooks() {
 		}
 	}
 	if len(targets) == 0 {
-		s.block(ExitActionRequired, "connection_target_unavailable")
+		s.Block(ExitActionRequired, "connection_target_unavailable")
 	}
 	var verifiedHosts []agents.DetectedHost
 	for _, kind := range targets {
@@ -1041,18 +994,14 @@ func (s *session) verifyHostHooks() {
 		}
 		if needsRepair {
 			s.Connections.Hosts = append(s.Connections.Hosts, summary)
-			s.block(ExitActionRequired, "connection_confirmation_required")
-			s.action(readOnly, "connect", "--agent", kind, "--dry-run")
+			s.connectionPreviewAdvice(kind, "connection_confirmation_required")
 			continue
 		}
-		if kind == agents.HostCodex || kind == agents.HostTraeX {
+		if supportsHookTrust(kind) {
 			hookPaths, _ := agents.HookTrustConfigFiles(kind, host.ProfileDir)
 			report := s.probeHookTrust(s.ctx, host, hookPaths)
 			if report.NeedsTrust() {
-				summary.NeedsHookTrust = true
-				summary.UntrustedHookCount = report.UntrustedCount
-				summary.ModifiedHookCount = report.ModifiedCount
-				summary.DisabledHookCount = report.DisabledCount
+				summary.recordHookTrust(report)
 				s.hookTrustAdvice(kind, report.UntrustedCount, report.ModifiedCount, report.DisabledCount)
 			}
 		}
@@ -1075,7 +1024,7 @@ func (s *session) attachHookReceipts(client *controlplane.Client, hosts []agents
 	directory, err := client.Connections(s.ctx, verify)
 	if err != nil {
 		if verify {
-			s.controlFailure(err)
+			s.controlOK(err)
 		}
 		return
 	}
@@ -1084,26 +1033,20 @@ func (s *session) attachHookReceipts(client *controlplane.Client, hosts []agents
 		if !out.Detected || out.NeedsHookRepair || out.NeedsHookTrust {
 			continue
 		}
-		var host agents.DetectedHost
-		for _, candidate := range hosts {
-			if candidate.Kind == out.Kind {
-				host = candidate
-				break
-			}
-		}
+		host, _ := findHost(hosts, func(h agents.DetectedHost) bool { return h.Kind == out.Kind })
 		for _, row := range directory.Connections {
 			if !matchesHookProfile(host, row) {
 				continue
 			}
-			out.ID = safeInstanceID(row.ID)
-			out.Status = known(row.Status, connectionStatuses...)
+			out.ID = cli.SafeInstanceID(row.ID)
+			out.Status = cli.Known(row.Status, connectionStatuses...)
 			if row.Capture != nil && row.Capture.State == "healthy" && !row.NeedsHookRepair && !rowNeedsHookTrust(row) && !row.AwaitingPostUpgradeReceipt {
 				out.Status = "connected"
 			}
 			break
 		}
 		if verify && out.Status != "connected" {
-			s.block(ExitHumanRequired, "connection_receipt_required")
+			s.Block(ExitHumanRequired, "connection_receipt_required")
 			s.reloadSteps(out.Kind)
 		}
 	}

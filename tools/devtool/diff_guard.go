@@ -1,7 +1,7 @@
 package main
 
 import (
-	"encoding/json"
+	"cmp"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -50,13 +50,17 @@ type guardOptions struct {
 	Lock, Allow, AllowNewPy, AllowContract []string
 }
 
-func hasPathPrefix(rel string, prefixes ...string) bool {
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(rel, prefix) {
-			return true
-		}
+var guardPatternOrder = []string{"--lock", "--allow", "--allow-new-py", "--allow-contract"}
+
+func (opts *guardOptions) guardPatterns() map[string]*[]string {
+	return map[string]*[]string{
+		"--lock": &opts.Lock, "--allow": &opts.Allow,
+		"--allow-new-py": &opts.AllowNewPy, "--allow-contract": &opts.AllowContract,
 	}
-	return false
+}
+
+func hasPathPrefix(rel string, prefixes ...string) bool {
+	return slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(rel, prefix) })
 }
 
 func isTierAProduction(rel string) bool {
@@ -72,8 +76,7 @@ func isProtectedContractPath(rel string) bool {
 }
 
 func gitOutput(root string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = root
+	cmd := commandIn(root, "git", args...)
 	output, err := cmd.Output()
 	if failure, ok := err.(*exec.ExitError); ok {
 		err = fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(failure.Stderr)))
@@ -243,13 +246,22 @@ func (r *guardReport) audit(kind, rel string, line int, message string) {
 	r.Audits = append(r.Audits, guardAudit{kind, rel, line, message})
 }
 
+func (r *guardReport) contractChange(rel string, line int, waived bool, change, message string) {
+	if waived {
+		r.audit("approved_contract_change", rel, line, "已通过 --allow-contract 放行"+change)
+	} else {
+		r.block("DG007", rel, line, message)
+	}
+}
+
 func goTestFunctions(file *ast.File, positions *token.FileSet) map[string]int {
+	if file == nil {
+		return nil
+	}
 	tests := make(map[string]int)
-	if file != nil {
-		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") {
-				tests[fn.Name.Name] = positions.PositionFor(fn.Name.Pos(), false).Line
-			}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") {
+			tests[fn.Name.Name] = positions.PositionFor(fn.Name.Pos(), false).Line
 		}
 	}
 	return tests
@@ -319,40 +331,27 @@ func (r *guardReport) analyzeGo(rel, source, baseline string, added map[int]bool
 				}
 			}
 			if contract && added[line] && buildTag.MatchString(literal) {
-				if contractWaived {
-					r.audit("approved_contract_change", rel, line, "已通过 --allow-contract 放行受保护契约测试中的构建标签 "+strings.TrimSpace(literal))
-				} else {
-					r.block("DG007", rel, line, "禁止在受保护的契约测试中新增 //go:build 或 // +build 条件编译标签屏蔽执行；如确属契约重构请经确认并通过 --allow-contract 放行")
-				}
+				r.contractChange(rel, line, contractWaived, "受保护契约测试中的构建标签 "+strings.TrimSpace(literal),
+					"禁止在受保护的契约测试中新增 //go:build 或 // +build 条件编译标签屏蔽执行；如确属契约重构请经确认并通过 --allow-contract 放行")
 			}
 		}
 	}
-	exemption := func(line int) string {
-		if waivers[line] != "" {
-			return waivers[line]
-		}
-		return waivers[line-1]
-	}
+	exemption := func(line int) string { return cmp.Or(waivers[line], waivers[line-1]) }
 	importsAt := map[int]bool{}
-	{
-		positions := token.NewFileSet()
-		file, _ := parser.ParseFile(positions, rel, source, parser.ImportsOnly|parser.SkipObjectResolution)
-		if file != nil {
-			for _, spec := range file.Imports {
-				line := positions.PositionFor(spec.Path.Pos(), false).Line
-				if !added[line] {
-					continue
-				}
-				imported, err := strconv.Unquote(spec.Path.Value)
-				if err != nil {
-					continue
-				}
-				importsAt[line] = true
-				r.audit("new_import", rel, line, strings.TrimSpace(lines[line-1]))
-				if !test {
-					if message := goImportBoundary(rel, imported); message != "" {
-						r.block("DG006", rel, line, message)
-					}
+	positions := token.NewFileSet()
+	importFile, _ := parser.ParseFile(positions, rel, source, parser.ImportsOnly|parser.SkipObjectResolution)
+	if importFile != nil {
+		for _, spec := range importFile.Imports {
+			line := positions.PositionFor(spec.Path.Pos(), false).Line
+			imported, err := strconv.Unquote(spec.Path.Value)
+			if !added[line] || err != nil {
+				continue
+			}
+			importsAt[line] = true
+			r.audit("new_import", rel, line, strings.TrimSpace(lines[line-1]))
+			if !test {
+				if message := goImportBoundary(rel, imported); message != "" {
+					r.block("DG006", rel, line, message)
 				}
 			}
 		}
@@ -360,60 +359,55 @@ func (r *guardReport) analyzeGo(rel, source, baseline string, added map[int]bool
 	if !tier && !contract {
 		return
 	}
-	positions := token.NewFileSet()
+	positions = token.NewFileSet()
 	file, _ := parser.ParseFile(positions, rel, source, parser.SkipObjectResolution)
 	if file != nil {
 		physicalLine := func(pos token.Pos) int { return positions.PositionFor(pos, false).Line }
-		ast.Inspect(file, func(node ast.Node) bool {
+		for node := range ast.Preorder(file) {
 			switch node := node.(type) {
 			case *ast.IfStmt:
 				line := physicalLine(node.If)
 				if !tier || !added[line] {
-					break
+					continue
 				}
 				cond, ok := ast.Unparen(node.Cond).(*ast.BinaryExpr)
 				if !ok || cond.Op != token.NEQ || !isGoIdent(cond.X, "err") || !isGoIdent(cond.Y, "nil") {
-					break
+					continue
 				}
-				switch len(node.Body.List) {
-				case 0:
-					if exemption(line) == "" {
-						braces := "{}"
-						if physicalLine(node.Body.Rbrace) != physicalLine(node.Body.Lbrace) {
-							braces = "{ }"
-						}
-						r.block("DG002", rel, line, "新增空的 if err != nil "+braces+" 静默吞错；请返回错误、显式处理或写明 memlane:allow-guard(理由)")
+				body := node.Body.List
+				switch {
+				case len(body) == 0 && exemption(line) == "":
+					braces := "{}"
+					if physicalLine(node.Body.Rbrace) != physicalLine(node.Body.Lbrace) {
+						braces = "{ }"
 					}
-				case 1:
-					if stmt := node.Body.List[0]; swallowsGoError(stmt) {
-						from := positions.PositionFor(stmt.Pos(), false).Offset
-						to := positions.PositionFor(stmt.End(), false).Offset
-						r.audit("go_err_swallow_candidate", rel, line, "if err != nil { "+source[from:to]+" }")
-					}
+					r.block("DG002", rel, line, "新增空的 if err != nil "+braces+" 静默吞错；请返回错误、显式处理或写明 memlane:allow-guard(理由)")
+				case len(body) == 1 && swallowsGoError(body[0]):
+					from := positions.PositionFor(body[0].Pos(), false).Offset
+					to := positions.PositionFor(body[0].End(), false).Offset
+					r.audit("go_err_swallow_candidate", rel, line, "if err != nil { "+source[from:to]+" }")
 				}
 			case *ast.CallExpr:
 				if !contract {
-					break
+					continue
 				}
 				selector, ok := ast.Unparen(node.Fun).(*ast.SelectorExpr)
 				if !ok || !isGoIdent(selector.X, "t") {
-					break
+					continue
 				}
 				name := selector.Sel.Name
 				line := physicalLine(selector.Sel.Pos())
 				if !added[line] || (name != "Skip" && name != "Skipf" && name != "SkipNow") {
-					break
+					continue
 				}
-				if contractWaived {
-					r.audit("approved_contract_change", rel, line, "已通过 --allow-contract 放行受保护契约测试中的 "+name)
-				} else if reason := exemption(line); reason != "" {
+				if reason := exemption(line); reason != "" && !contractWaived {
 					r.audit("contract_skip_exempted", rel, line, fmt.Sprintf("受保护契约测试 %s 已豁免 (%s)", name, reason))
 				} else {
-					r.block("DG007", rel, line, "禁止在受保护的契约测试中新增 t."+name+"() 跳过断言；如确需豁免请通过 --allow-contract 或写明 memlane:allow-guard(理由)")
+					r.contractChange(rel, line, contractWaived, "受保护契约测试中的 "+name,
+						"禁止在受保护的契约测试中新增 t."+name+"() 跳过断言；如确需豁免请通过 --allow-contract 或写明 memlane:allow-guard(理由)")
 				}
 			}
-			return true
-		})
+		}
 	}
 	if tier {
 		for _, line := range slices.Sorted(maps.Keys(added)) {
@@ -432,11 +426,8 @@ func (r *guardReport) analyzeGo(rel, source, baseline string, added map[int]bool
 			if _, ok := after[name]; ok {
 				continue
 			}
-			if contractWaived {
-				r.audit("approved_contract_change", rel, before[name], "已通过 --allow-contract 放行移除契约测试函数 "+name)
-			} else {
-				r.block("DG007", rel, before[name], "禁止从受保护的契约测试中删除测试函数 "+name+"；如确属契约重构请经确认并通过 --allow-contract 放行")
-			}
+			r.contractChange(rel, before[name], contractWaived, "移除契约测试函数 "+name,
+				"禁止从受保护的契约测试中删除测试函数 "+name+"；如确属契约重构请经确认并通过 --allow-contract 放行")
 		}
 	}
 }
@@ -479,15 +470,13 @@ func diffGuard(root string, opts guardOptions) (guardReport, error) {
 			switch {
 			case rel == "core/engine/cognee/contract_test.go":
 				report.audit("retired_contract_deleted", rel, 1, "已放行删除退役引擎的契约测试文件")
-			case isProtectedContractPath(rel) && waived:
-				report.audit("approved_contract_change", rel, 1, "已通过 --allow-contract 放行删除/移走受保护契约文件")
 			case isProtectedContractPath(rel):
-				report.block("DG007", rel, 1, "禁止删除或重命名移走受保护的契约测试/黄金夹具文件；如确属契约重构请经确认并通过 --allow-contract 放行")
+				report.contractChange(rel, 1, waived, "删除/移走受保护契约文件",
+					"禁止删除或重命名移走受保护的契约测试/黄金夹具文件；如确属契约重构请经确认并通过 --allow-contract 放行")
 			}
 			continue
 		}
-		test := strings.HasSuffix(rel, "_test.go")
-		contract := test && isProtectedContractPath(rel)
+		contract := strings.HasSuffix(rel, "_test.go") && isProtectedContractPath(rel)
 		if !strings.HasSuffix(rel, ".go") {
 			continue
 		}
@@ -534,24 +523,16 @@ func runDiffGuard(args []string) int {
 	flags.BoolVar(&opts.Staged, "staged", false, "inspect the index")
 	flags.StringVar(&opts.BaseRef, "base", "", "compare against REF")
 	jsonOutput := flags.Bool("json", false, "print a JSON report")
-	for _, option := range []struct {
-		name   string
-		target *[]string
-	}{
-		{"lock", &opts.Lock}, {"allow", &opts.Allow}, {"allow-new-py", &opts.AllowNewPy}, {"allow-contract", &opts.AllowContract},
-	} {
-		flags.Func(option.name, "path pattern", func(value string) error {
+	for name, target := range opts.guardPatterns() {
+		flags.Func(name[2:], "path pattern", func(value string) error {
 			if strings.TrimSpace(value) != "" {
-				*option.target = append(*option.target, value)
+				*target = append(*target, value)
 			}
 			return nil
 		})
 	}
-	if err := flags.Parse(args); err != nil {
-		if err == flag.ErrHelp {
-			return 0
-		}
-		return 2
+	if code, ok := parseFlags(flags, args); !ok {
+		return code
 	}
 	baseSet := false
 	flags.Visit(func(f *flag.Flag) { baseSet = baseSet || f.Name == "base" })
@@ -559,43 +540,38 @@ func runDiffGuard(args []string) int {
 		fmt.Fprintln(os.Stderr, "diff-guard: unexpected arguments or mutually exclusive --staged and --base")
 		return 2
 	}
-	root, err := repoRoot()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	report, err := diffGuard(root, opts)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	if *jsonOutput {
-		encoder := json.NewEncoder(os.Stdout)
-		encoder.SetIndent("", "  ")
-		if err := encoder.Encode(report); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+	return inRepo(func(root string) int {
+		report, err := diffGuard(root, opts)
+		if err != nil {
+			return reportError(os.Stderr, err)
 		}
+		code := 0
+		if !report.OK {
+			code = 1
+		}
+		if *jsonOutput {
+			return writeCommandReport(os.Stdout, os.Stderr, report, true, code)
+		}
+		printGuardReport(report)
+		return code
+	})
+}
+
+func printGuardReport(report guardReport) {
+	out := os.Stdout
+	if report.OK {
+		fmt.Fprintf(out, "diff_guard passed: 已扫描 %d 个新增/改动 A 类生产文件，无阻断项\n", len(report.ScannedTierAFiles))
 	} else {
-		out := os.Stdout
-		if report.OK {
-			fmt.Fprintf(out, "diff_guard passed: 已扫描 %d 个新增/改动 A 类生产文件，无阻断项\n", len(report.ScannedTierAFiles))
-		} else {
-			out = os.Stderr
-			fmt.Fprintf(out, "diff_guard FAILED: %d 项阻断违规（只查本次新增 A 类生产代码 / 边界锁）\n", len(report.Blocks))
-		}
-		for _, item := range report.Blocks {
-			fmt.Fprintf(out, "  %s:%d: %s %s\n", item.Path, item.Line, item.Code, item.Message)
-		}
-		for _, item := range report.Audits[:min(40, len(report.Audits))] {
-			fmt.Fprintf(out, "  [%s] %s:%d -> %s\n", item.Kind, item.Path, item.Line, item.Message)
-		}
-		if len(report.Audits) > 40 {
-			fmt.Fprintf(out, "  ... 另有 %d 项（使用 --json 查看完整清单）\n", len(report.Audits)-40)
-		}
+		out = os.Stderr
+		fmt.Fprintf(out, "diff_guard FAILED: %d 项阻断违规（只查本次新增 A 类生产代码 / 边界锁）\n", len(report.Blocks))
 	}
-	if !report.OK {
-		return 1
+	for _, item := range report.Blocks {
+		fmt.Fprintf(out, "  %s:%d: %s %s\n", item.Path, item.Line, item.Code, item.Message)
 	}
-	return 0
+	for _, item := range report.Audits[:min(40, len(report.Audits))] {
+		fmt.Fprintf(out, "  [%s] %s:%d -> %s\n", item.Kind, item.Path, item.Line, item.Message)
+	}
+	if len(report.Audits) > 40 {
+		fmt.Fprintf(out, "  ... 另有 %d 项（使用 --json 查看完整清单）\n", len(report.Audits)-40)
+	}
 }

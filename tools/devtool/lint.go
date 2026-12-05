@@ -197,11 +197,11 @@ func checkGoSource(source, relPath string) []lintViolation {
 	return slices.Compact(issues)
 }
 
-func checkMarkdownDoc(source string) []lintViolation {
+func lintMarkdown(path, source string) []lintViolation {
 	var issues []lintViolation
 	for i, line := range strings.Split(source, "\n") {
 		if processReference.MatchString(line) {
-			issues = append(issues, lintViolation{"", i + 1, "ML018", "正式文档禁止引用本地忽略的 docs/process/ 路径；请将长期结论自包含写入正文，必要静态图移入 docs/images/"})
+			issues = append(issues, lintViolation{path, i + 1, "ML018", "正式文档禁止引用本地忽略的 docs/process/ 路径；请将长期结论自包含写入正文，必要静态图移入 docs/images/"})
 		}
 	}
 	return issues
@@ -215,13 +215,16 @@ func sortLint(issues []lintViolation) {
 
 func lintRepo(root string) ([]lintViolation, error) {
 	var issues []lintViolation
-	for _, dir := range []string{"kit/ui", "app", "docs"} {
-		base := filepath.Join(root, dir)
-		err := filepath.WalkDir(base, func(file string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				if file == base && os.IsNotExist(err) {
-					return nil
-				}
+	for _, scan := range []struct {
+		dir   string
+		check func(string, string) []lintViolation
+	}{{"kit/ui", lintGo}, {"app", lintGo}, {"docs", lintMarkdown}} {
+		base := filepath.Join(root, scan.dir)
+		if err := filepath.WalkDir(base, func(file string, entry fs.DirEntry, err error) error {
+			switch {
+			case file == base && os.IsNotExist(err):
+				return nil
+			case err != nil:
 				return err
 			}
 			rel, err := filepath.Rel(root, file)
@@ -229,43 +232,31 @@ func lintRepo(root string) ([]lintViolation, error) {
 				return err
 			}
 			rel = filepath.ToSlash(rel)
-			if entry.IsDir() {
-				if entry.Name() == ".local" || entry.Name() == "__pycache__" || rel == "docs/process" || rel == "docs/archive" {
+			switch {
+			case entry.IsDir():
+				if slices.Contains([]string{".local", "__pycache__"}, entry.Name()) || rel == "docs/process" || rel == "docs/archive" {
 					return filepath.SkipDir
 				}
-				return nil
-			}
-			if !entry.Type().IsRegular() {
-				return nil
-			}
-			if dir == "docs" {
-				if rel == "docs/README.md" || !strings.EqualFold(filepath.Ext(rel), ".md") {
-					return nil
+			case entry.Type().IsRegular():
+				if scan.dir == "docs" && rel != "docs/README.md" && strings.EqualFold(filepath.Ext(rel), ".md") ||
+					scan.dir != "docs" && strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go") {
+					source, err := os.ReadFile(file)
+					if err != nil {
+						return err
+					}
+					issues = append(issues, scan.check(rel, string(source))...)
 				}
-			} else if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
-				return nil
-			}
-			source, err := os.ReadFile(file)
-			if err != nil {
-				return err
-			}
-			if dir == "docs" {
-				for _, item := range checkMarkdownDoc(string(source)) {
-					item.Path = rel
-					issues = append(issues, item)
-				}
-			} else {
-				issues = append(issues, checkGoSource(string(source), rel)...)
 			}
 			return nil
-		})
-		if err != nil {
+		}); err != nil {
 			return nil, err
 		}
 	}
 	sortLint(issues)
 	return issues, nil
 }
+
+func lintGo(path, source string) []lintViolation { return checkGoSource(source, path) }
 
 func runLint(args []string) int {
 	if len(args) > 1 {
@@ -279,20 +270,19 @@ func runLint(args []string) int {
 	} else {
 		root, err = repoRoot()
 	}
-	if err == nil {
-		var issues []lintViolation
-		issues, err = lintRepo(root)
-		if err == nil {
-			for _, item := range issues {
-				fmt.Printf("%s:%d: %s %s\n", item.Path, item.Line, item.Code, item.Message)
-			}
-			if len(issues) > 0 {
-				return 1
-			}
-			fmt.Println("lint: OK")
-			return 0
-		}
+	if err != nil {
+		return reportError(os.Stderr, err)
 	}
-	fmt.Fprintln(os.Stderr, err)
-	return 1
+	issues, err := lintRepo(root)
+	if err != nil {
+		return reportError(os.Stderr, err)
+	}
+	for _, item := range issues {
+		fmt.Printf("%s:%d: %s %s\n", item.Path, item.Line, item.Code, item.Message)
+	}
+	if len(issues) > 0 {
+		return 1
+	}
+	fmt.Println("lint: OK")
+	return 0
 }

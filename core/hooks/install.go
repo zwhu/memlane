@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -75,17 +76,12 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	if host == "" || !filepath.IsAbs(opts.ProfileDir) {
 		return result, errors.New("invalid host or profile directory")
 	}
-	kind := host
-	if host == HostTraeIDE {
-		kind = agents.HostTraeIDE
-	}
+	kind := discoveryHost(host)
 	policy := DefaultConflictPolicy(opts.BinaryPath)
 	if opts.ConflictPolicy != nil {
 		policy = *opts.ConflictPolicy
 	}
-	if policy.HookBinaryPath == "" {
-		policy.HookBinaryPath = opts.BinaryPath
-	}
+	policy.HookBinaryPath = cmp.Or(policy.HookBinaryPath, opts.BinaryPath)
 	report, err := agents.ScanHostConflicts(agents.DetectedHost{Kind: kind, ProfileDir: opts.ProfileDir}, policy)
 	result.Conflicts, result.Blocked = &report, report.Blocked
 	if err != nil {
@@ -132,13 +128,11 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	}
 	path := filepath.Join(opts.ProfileDir, "hooks.json")
 	if host == HostTraeX {
-		err = editHooks(filepath.Join(opts.ProfileDir, "cli", "hooks.json"), remove)
-		if err == nil {
-			// Remove old entries from the deprecated root file without creating it.
-			err = editHooks(path, true)
-		}
-	} else {
-		err = editHooks(path, remove)
+		path = filepath.Join(opts.ProfileDir, "cli", "hooks.json")
+	}
+	err = editHooks(path, remove)
+	if err == nil && host == HostTraeX {
+		err = editHooks(filepath.Join(opts.ProfileDir, "hooks.json"), true)
 	}
 	if err != nil {
 		return result, err
@@ -180,18 +174,21 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 		return result, err
 	}
 	result.Previews = previews
-	if !opts.Apply {
-		return result, nil
-	}
-	if err := ApplyHostInstallPreview(previews); err != nil {
-		return result, err
-	}
-	result.Applied = true
-	return result, nil
+	return finishInstall(result, opts.Apply, remove)
 }
 
-func applyHostPreview(preview agents.EditPreview) error {
-	return agents.ApplyEditPreview(preview, 0o600)
+func finishInstall(result InstallResult, apply, remove bool) (InstallResult, error) {
+	if !apply {
+		return result, nil
+	}
+	var err error
+	if result.Host == HostPi {
+		err = applyPiPreview(result, remove)
+	} else {
+		err = ApplyHostInstallPreview(result.Previews)
+	}
+	result.Applied = err == nil
+	return result, err
 }
 
 func configGroup(doc object, key string, create bool) (object, error) {
@@ -263,11 +260,7 @@ func jsonPreview(path string, remove bool, mutate func(object) error) (agents.Ed
 		if err := mutate(doc); err != nil {
 			return agents.EditPreview{}, err
 		}
-		data, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			return agents.EditPreview{}, err
-		}
-		return newPreview(path, append(data, '\n')), nil
+		return formattedJSONPreview(path, nil, doc, "add managed Memlane integration")
 	}
 	if err != nil {
 		return agents.EditPreview{}, err
@@ -275,8 +268,20 @@ func jsonPreview(path string, remove bool, mutate func(object) error) (agents.Ed
 	return agents.PreviewJSONEdit(path, mutate, "edit managed Memlane integration")
 }
 
+func formattedJSONPreview(path string, before []byte, doc object, summary string) (agents.EditPreview, error) {
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return agents.EditPreview{}, err
+	}
+	return filePreview(path, before, append(data, '\n'), summary), nil
+}
+
 func newPreview(path string, data []byte) agents.EditPreview {
 	return filePreview(path, nil, data, "add managed Memlane integration")
+}
+
+func sameFileContent(a, b []byte) bool {
+	return (a == nil) == (b == nil) && bytes.Equal(a, b)
 }
 
 func filePreview(path string, before, after []byte, summary string) agents.EditPreview {
@@ -284,8 +289,15 @@ func filePreview(path string, before, after []byte, summary string) agents.EditP
 		Path: path, Before: before, After: after, Summary: summary,
 		BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(before)),
 		AfterSHA256:  fmt.Sprintf("%x", sha256.Sum256(after)),
-		Changed:      (before == nil) != (after == nil) || !bytes.Equal(before, after),
+		Changed:      !sameFileContent(before, after),
 	}
+}
+
+func discoveryHost(host string) string {
+	if host == HostTraeIDE {
+		return agents.HostTraeIDE
+	}
+	return host
 }
 
 func nonDefaultProfileArg(host, profileDir, homeDir string) string {
@@ -293,17 +305,12 @@ func nonDefaultProfileArg(host, profileDir, homeDir string) string {
 	if home == "" {
 		return ""
 	}
-	kind := host
-	if kind == HostTraeIDE {
-		kind = agents.HostTraeIDE
-	}
-	defaultDir := agents.DefaultProfileDir(kind, agents.DiscoveryOptions{Home: home})
-	_, canonicalProfile := CanonicalHookProfileKey(profileDir)
-	_, canonicalDefault := CanonicalHookProfileKey(defaultDir)
-	if canonicalProfile == "" || canonicalProfile == canonicalDefault {
+	defaultDir := agents.DefaultProfileDir(discoveryHost(host), agents.DiscoveryOptions{Home: home})
+	profile := canonicalProfile(profileDir)
+	if profile == canonicalProfile(defaultDir) {
 		return ""
 	}
-	return canonicalProfile
+	return profile
 }
 
 func mcpStdioArgs(opts InstallOptions) []any {
@@ -331,13 +338,10 @@ func editMCPServersJSON(doc object, opts InstallOptions, remove bool) error {
 		}
 		return errMCPNameConflict
 	}
-	delete(servers, "memlane")
-	if !remove {
-		servers["memlane"] = object{
-			"command":          opts.BinaryPath,
-			"args":             mcpStdioArgs(opts),
-			"_memlane_managed": marker,
-		}
+	if remove {
+		delete(servers, "memlane")
+	} else {
+		servers["memlane"] = object{"command": opts.BinaryPath, "args": mcpStdioArgs(opts), "_memlane_managed": marker}
 	}
 	return nil
 }
@@ -432,11 +436,10 @@ func tomlPreview(path, host string, opts InstallOptions, remove bool) (agents.Ed
 		}
 	}
 	if !remove {
-		if plugins, ok := doc["plugins"].(object); ok {
-			for _, name := range slices.Sorted(maps.Keys(plugins)) {
-				if isLegacyPluginName(name) {
-					deleteEntry("plugins", name)
-				}
+		plugins, _ := doc["plugins"].(object)
+		for _, name := range slices.Sorted(maps.Keys(plugins)) {
+			if isLegacyPluginName(name) {
+				deleteEntry("plugins", name)
 			}
 		}
 		if host == HostCodex {
@@ -519,7 +522,7 @@ func DisabledLegacyPlugins(result InstallResult) []string {
 // baseline checks as InstallHostConfig.
 func ApplyHostInstallPreview(previews []agents.EditPreview) error {
 	for _, preview := range previews {
-		if err := applyHostPreview(preview); err != nil {
+		if err := agents.ApplyEditPreview(preview, 0o600); err != nil {
 			return err
 		}
 	}

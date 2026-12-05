@@ -67,9 +67,7 @@ func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	f := &fixture{
 		t: t, base: base, root: filepath.Join(base, "components"), config: filepath.Join(base, "runtime.json"),
 		store: filepath.Join(base, "library"), revision: 9,
@@ -89,9 +87,7 @@ func newFixture(t *testing.T) *fixture {
 	})
 	writeFile(t, f.doc.Control.ManagementTokenFile, []byte(testToken))
 	hash, err := bootstrap.BundledRuntimeHash(f.assets)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	f.owner = bootstrap.OwnerRuntimeStatus{
 		State: "ready", OwnerLocked: true, HasReceipt: true, OwnerPID: 123, OwnerStarted: "kernel-start",
 		OwnerPhase: "ready", OwnerFingerprint: testFingerprint, RunningRuntimeHash: hash,
@@ -131,11 +127,21 @@ func newFixture(t *testing.T) *fixture {
 			t.Fatal("unexpected service launch")
 			return nil
 		},
-		ControlClientFn: func(config controlplane.Config) *controlplane.Client {
-			return &controlplane.Client{Config: config, HTTP: &http.Client{Transport: transportFunc(f.request)}}
-		},
 	}
+	f.transport(f.request)
 	return f
+}
+
+func (f *fixture) transport(send transportFunc) {
+	f.r.ControlClientFn = func(config controlplane.Config) *controlplane.Client {
+		return &controlplane.Client{Config: config, HTTP: &http.Client{Transport: send}}
+	}
+}
+
+func (f *fixture) recordOperation(op controlplane.UIOperation) {
+	f.t.Helper()
+	_, err := controlplane.RecordUIOperation(f.ops, op)
+	requireNoError(f.t, err)
 }
 
 func (f *fixture) writeConfig() {
@@ -160,41 +166,35 @@ func (f *fixture) rawCommand(want int, args []string) commandOutput {
 	f.t.Helper()
 	var stdout, stderr bytes.Buffer
 	handled, got := f.r.DispatchIO(context.Background(), args, f.assets, "", &stdout, &stderr)
-	if !handled || got != want || stderr.Len() != 0 {
-		f.t.Fatalf("%v: handled=%v exit=%d (want %d) stderr=%q stdout=%s", args, handled, got, want, &stderr, &stdout)
-	}
+	failIf(f.t, !handled || got != want || stderr.Len() != 0, "%v: handled=%v exit=%d (want %d) stderr=%q stdout=%s", args, handled, got, want, &stderr, &stdout)
 	raw := stdout.String()
 	var e envelope
 	if err := json.Unmarshal(stdout.Bytes(), &e); err != nil {
 		f.t.Fatalf("%v: invalid envelope: %v (%s)", args, err, raw)
 	}
-	if e.ExitCode != want || e.Status != statuses[want] || e.OK != (want == 0) || e.SchemaVersion != 1 {
-		f.t.Fatalf("%v: inconsistent envelope: %+v", args, e)
-	}
-	if e.Blockers == nil || e.NextActions == nil || e.HumanSteps == nil || e.Environment.SelectedAgents == nil || e.Components.Items == nil ||
-		e.Connections.Pending == nil || e.Connections.Hosts == nil || e.Generation.AvailableBridges == nil || e.Generation.RecommendedProcessingCLIs == nil {
-		f.t.Fatalf("%v: null slice in envelope", args)
-	}
+	failIf(f.t, e.ExitCode != want || e.Status != statuses[want] || e.OK != (want == 0) || e.SchemaVersion != 1, "%v: inconsistent envelope: %+v", args, e)
+	failIf(f.t, e.Blockers == nil || e.NextActions == nil || e.HumanSteps == nil || e.Environment.SelectedAgents == nil || e.Components.Items == nil ||
+		e.Connections.Pending == nil || e.Connections.Hosts == nil || e.Generation.AvailableBridges == nil || e.Generation.RecommendedProcessingCLIs == nil, "%v: null slice in envelope", args)
 	return commandOutput{e, raw}
 }
 
 func writeJSON(t *testing.T, path string, value any) {
 	t.Helper()
 	data, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	writeFile(t, path, data)
+}
+
+func writeExecutable(t *testing.T, path, script string) {
+	t.Helper()
+	writeFile(t, path, []byte(script))
+	requireNoError(t, os.Chmod(path, 0700))
 }
 
 func writeFile(t *testing.T, path string, data []byte) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+	requireNoError(t, os.WriteFile(path, data, 0600))
 }
 
 func response(code int, output any) (*http.Response, error) {
@@ -239,12 +239,9 @@ func (f *fixture) request(req *http.Request) (*http.Response, error) {
 
 func (f *fixture) pending() {
 	f.t.Helper()
-	_, err := controlplane.RecordUIOperation(f.ops, controlplane.UIOperation{
+	f.recordOperation(controlplane.UIOperation{
 		Kind: "connection_activate", Operation: testOperation, Profile: testInstance, Revision: f.revision,
 	})
-	if err != nil {
-		f.t.Fatal(err)
-	}
 }
 
 func hasBlocker(e envelope, code string) bool {
@@ -259,13 +256,9 @@ func hasBlocker(e envelope, code string) bool {
 func TestSetupCLIHasZeroMyGoDependency(t *testing.T) {
 	cmd := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "list", "-deps", "github.com/zwhu/memlane/internal/setupcli")
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go list: %v: %s", err, out)
-	}
+	failIf(t, err != nil, "go list: %v: %s", err, out)
 	for _, path := range []string{"github.com/egoist/mygo", "github.com/zwhu/memlane/app"} {
-		if bytes.Contains(out, []byte(path)) {
-			t.Fatalf("unexpected dependency %s", path)
-		}
+		failIf(t, bytes.Contains(out, []byte(path)), "unexpected dependency %s", path)
 	}
 }
 
@@ -274,9 +267,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 	for _, args := range [][]string{nil, {"-psn_0_123456"}, {"-AppleLanguages"}, {"-NSRecentDocumentsLimit"}, {"--check-first-store-resources"}, {"launch-ui"}} {
 		var out bytes.Buffer
 		handled, code := f.r.DispatchIO(context.Background(), args, nil, "", &out, &out)
-		if handled || code != 0 || out.Len() != 0 {
-			t.Fatalf("GUI args %q were consumed", args)
-		}
+		failIf(t, handled || code != 0 || out.Len() != 0, "GUI args %q were consumed", args)
 	}
 	for _, args := range [][]string{
 		{"--cli"}, {"--cli", "unknown"}, {"--cli", "-AppleLanguages"}, {"doctor", "--unknown"}, {"doctor", "garbage"},
@@ -298,9 +289,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 			args = append([]string{"--cli"}, args...)
 		}
 		res := f.rawCommand(ExitFatal, args)
-		if !hasBlocker(res.envelope, "secret_input_forbidden") || strings.Contains(res.raw, "foo") || strings.Contains(res.raw, "bar") {
-			t.Fatalf("secret rejection failed for %v", args[:1])
-		}
+		failIf(t, !hasBlocker(res.envelope, "secret_input_forbidden") || strings.Contains(res.raw, "foo") || strings.Contains(res.raw, "bar"), "secret rejection failed for %v", args[:1])
 	}
 	f.r.Environ = func(name string) string {
 		if name == "MEMLANE_API_KEY" {
@@ -317,46 +306,34 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 	}
 	for _, args := range [][]string{{"doctor"}, {"--cli", "doctor", "--json"}} {
 		e := f.command(ExitActionRequired, args...)
-		if e.Environment.StoreMode != "first_install_setup" || len(e.Generation.RecommendedProcessingCLIs) == 0 ||
-			!strings.Contains(e.Generation.MissingProcessingCLIHint, "记忆") || strings.Contains(e.Generation.MissingProcessingCLIHint, "知识") {
-			t.Fatalf("unexpected doctor data: %+v %+v", e.Environment, e.Generation)
-		}
+		failIf(t, e.Environment.StoreMode != "first_install_setup" || len(e.Generation.RecommendedProcessingCLIs) == 0 ||
+			!strings.Contains(e.Generation.MissingProcessingCLIHint, "记忆") || strings.Contains(e.Generation.MissingProcessingCLIHint, "知识"), "unexpected doctor data: %+v %+v", e.Environment, e.Generation)
 	}
 	dev := filepath.Join(f.base, ".local", "daily", "runtime.json")
 	writeJSON(t, dev, map[string]string{"official_data": f.store})
 	e := f.command(ExitOK, "doctor", "--config", dev)
-	if e.Environment.StoreMode != "external_readonly" {
-		t.Fatalf("expected external config, got %+v", e.Environment)
-	}
+	failIf(t, e.Environment.StoreMode != "external_readonly", "expected external config, got %+v", e.Environment)
 	for _, args := range [][]string{
 		{"start", "--json"}, {"connect", "--apply", "--agent", "codex", "--phase", "prepare"},
 		{"repair", "stale-owner", "--apply"}, {"stop", "--apply", "--owner-fingerprint", testFingerprint},
 	} {
 		e := f.command(ExitFatal, append(args, "--config", dev)...)
-		if !hasBlocker(e, "non_first_install_config_read_only") {
-			t.Fatalf("missing external config blocker for %v", args[:1])
-		}
+		failIf(t, !hasBlocker(e, "non_first_install_config_read_only"), "missing external config blocker for %v", args[:1])
 	}
 	for _, args := range [][]string{{"version", "--json"}, {"--version"}, {"help"}, {"--help", "--json"}, {"-h"}} {
 		e := f.command(ExitOK, args...)
-		if e.Capabilities == nil || len(e.Capabilities.ExitCodes) != 8 || e.App.BundledRuntimeHash != f.owner.RunningRuntimeHash || e.App.Version != DefaultVersion {
-			t.Fatalf("incomplete version/help manifest: %+v", e)
-		}
+		failIf(t, e.Capabilities == nil || len(e.Capabilities.ExitCodes) != 8 || e.App.BundledRuntimeHash != f.owner.RunningRuntimeHash || e.App.Version != DefaultVersion, "incomplete version/help manifest: %+v", e)
 	}
 }
 
 func TestConfigPathSafetyAndBundleVersion(t *testing.T) {
 	f := newFixture(t)
 	alias := filepath.Join(f.base, "alias")
-	if err := os.Symlink(f.store, alias); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.Symlink(f.store, alias))
 	f.command(ExitFatal, "doctor", "--component-root", alias+"/../components")
 	f.command(ExitFatal, "doctor", "--config", filepath.Join(alias, "missing.json"))
 	configLink := filepath.Join(f.base, "linked.json")
-	if err := os.Symlink(f.config, configLink); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.Symlink(f.config, configLink))
 	f.command(ExitFatal, "doctor", "--config", configLink)
 	oversize := filepath.Join(f.base, "oversize.json")
 	writeFile(t, oversize, bytes.Repeat([]byte(" "), (2<<20)+1))
@@ -401,9 +378,7 @@ func TestTier0StrictlyReadOnly(t *testing.T) {
 			result[path] = e
 			return nil
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		return result
 	}
 	before := snapshot()
@@ -470,35 +445,25 @@ func TestCLIOutputNeverLeaksSecrets(t *testing.T) {
 		{ExitActionRequired, []string{"stop"}},
 	} {
 		out := f.rawCommand(tc.code, tc.args)
-		if tc.args[0] == "doctor" && len(out.Artifacts.LogTail) != 1 {
-			t.Fatal("doctor did not include the bounded redacted log")
-		}
+		failIf(t, tc.args[0] == "doctor" && len(out.Artifacts.LogTail) != 1, "doctor did not include the bounded redacted log")
 		for _, forbidden := range []string{canary, receiptCanary, sk, testToken, ".local/", proxy, "hooks.json"} {
-			if strings.Contains(out.raw, forbidden) {
-				t.Fatalf("secret material leaked for %s", tc.args[0])
-			}
+			failIf(t, strings.Contains(out.raw, forbidden), "secret material leaked for %s", tc.args[0])
 		}
 	}
 	f.r.InspectLocalRuntimeFn = func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
 		return bootstrap.LocalRuntimeStatus{}, errors.New(payload)
 	}
 	out := f.rawCommand(ExitFatal, []string{"doctor"})
-	if strings.Contains(out.raw, canary) {
-		t.Fatal("probe error leaked")
-	}
+	failIf(t, strings.Contains(out.raw, canary), "probe error leaked")
 }
 
 func TestSafePathCanonicalizesMacOSSystemAliases(t *testing.T) {
 	f := newFixture(t)
 	temp, err := os.MkdirTemp("/tmp", "memlane-safe-path-")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	t.Cleanup(func() { os.RemoveAll(temp) })
 	canonical, err := filepath.EvalSymlinks(temp)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	if got, err := resolveSafePath(filepath.Join(temp, "components")); err != nil || got != filepath.Join(canonical, "components") {
 		t.Fatalf("system temporary directory resolved to %q: %v", got, err)
 	}
@@ -510,18 +475,12 @@ func TestSafePathCanonicalizesMacOSSystemAliases(t *testing.T) {
 	f.r.DefaultConfigFn = func() (string, error) { return filepath.Join(temp, "runtime.json"), nil }
 	f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
 	e := f.command(ExitActionRequired, "doctor", "--component-root", filepath.Join(temp, "components"))
-	if e.Environment.ConfigPath != filepath.Join(canonical, "runtime.json") || e.Environment.ComponentRoot != filepath.Join(canonical, "components") {
-		t.Fatalf("loadPaths retained system aliases: %+v", e.Environment)
-	}
+	failIf(t, e.Environment.ConfigPath != filepath.Join(canonical, "runtime.json") || e.Environment.ComponentRoot != filepath.Join(canonical, "components"), "loadPaths retained system aliases: %+v", e.Environment)
 	link := filepath.Join(temp, "user-link")
-	if err := os.Symlink(f.base, link); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.Symlink(f.base, link))
 	for _, bad := range []string{link + "/components", temp + "/../components"} {
 		e := f.command(ExitFatal, "doctor", "--component-root", bad)
-		if !hasBlocker(e, "unsafe_local_path") {
-			t.Fatalf("missing unsafe path blocker: %+v", e)
-		}
+		failIf(t, !hasBlocker(e, "unsafe_local_path"), "missing unsafe path blocker: %+v", e)
 	}
 	if _, err := resolveSafePath(temp + "/nul\x00"); !errors.Is(err, errUnsafePath) {
 		t.Fatalf("NUL was not rejected: %v", err)
@@ -533,50 +492,100 @@ func TestDoctorAndRepairUpgradeDryRunApply(t *testing.T) {
 	f := newFixture(t)
 
 	retiredDir := filepath.Join(f.root, "installation", "runtime-aaaaaaaaaaaaaaaa")
-	if err := os.MkdirAll(retiredDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.MkdirAll(retiredDir, 0o700))
 
 	// 1. doctor surfaces legacy_upgrade_artifacts_present and points to repair upgrade --dry-run.
 	doc := f.command(ExitActionRequired, "doctor")
-	if !hasBlocker(doc, "legacy_upgrade_artifacts_present") {
-		t.Fatalf("expected legacy_upgrade_artifacts_present blocker, got %+v", doc.Blockers)
-	}
-	if doc.Artifacts.UpgradeCleanup == nil || len(doc.Artifacts.UpgradeCleanup.RetiredRuntimeDirs) != 1 {
-		t.Fatalf("unexpected doctor upgrade summary: %+v", doc.Artifacts.UpgradeCleanup)
-	}
+	failIf(t, !hasBlocker(doc, "legacy_upgrade_artifacts_present"), "expected legacy_upgrade_artifacts_present blocker, got %+v", doc.Blockers)
+	failIf(t, doc.Artifacts.UpgradeCleanup == nil || len(doc.Artifacts.UpgradeCleanup.RetiredRuntimeDirs) != 1, "unexpected doctor upgrade summary: %+v", doc.Artifacts.UpgradeCleanup)
 
 	// 2. repair upgrade --dry-run returns reviewed_sha, install/cleanup/preserved manifest, and apply action.
 	dry := f.command(ExitActionRequired, "repair", "upgrade", "--dry-run")
-	if dry.Artifacts.ReviewedSHA == "" || dry.Artifacts.UpgradeCleanup == nil || !dry.Artifacts.UpgradeCleanup.NeedsCleanup {
-		t.Fatalf("unexpected repair upgrade dry-run: %+v", dry.Artifacts)
-	}
-	if len(dry.Artifacts.UpgradeCleanup.InstallItems) == 0 || len(dry.Artifacts.UpgradeCleanup.PreservedItems) == 0 {
-		t.Fatalf("expected manifest lists in dry-run output: %+v", dry.Artifacts.UpgradeCleanup)
-	}
+	failIf(t, dry.Artifacts.ReviewedSHA == "" || dry.Artifacts.UpgradeCleanup == nil || !dry.Artifacts.UpgradeCleanup.NeedsCleanup, "unexpected repair upgrade dry-run: %+v", dry.Artifacts)
+	failIf(t, len(dry.Artifacts.UpgradeCleanup.InstallItems) == 0 || len(dry.Artifacts.UpgradeCleanup.PreservedItems) == 0, "expected manifest lists in dry-run output: %+v", dry.Artifacts.UpgradeCleanup)
 	rawJSON, _ := json.Marshal(dry)
-	if strings.Contains(string(rawJSON), retiredDir) {
-		t.Fatalf("upgrade cleanup preview leaked full local path: %s", rawJSON)
-	}
+	failIf(t, strings.Contains(string(rawJSON), retiredDir), "upgrade cleanup preview leaked full local path: %s", rawJSON)
 
 	// 3. Stale SHA fails closed with ExitPreflightBlocked.
 	bad := f.command(ExitPreflightBlocked, "repair", "upgrade", "--apply", "--reviewed-sha", "stale-sha")
-	if !hasBlocker(bad, "reviewed_sha_mismatch") {
-		t.Fatalf("expected reviewed_sha_mismatch blocker, got %+v", bad.Blockers)
-	}
+	failIf(t, !hasBlocker(bad, "reviewed_sha_mismatch"), "expected reviewed_sha_mismatch blocker, got %+v", bad.Blockers)
 
 	// 4. Matching SHA applies cleanly and clears artifacts.
 	applied := f.command(ExitOK, "repair", "upgrade", "--apply", "--reviewed-sha", dry.Artifacts.ReviewedSHA)
-	if applied.Artifacts.UpgradeCleanup == nil || !applied.Artifacts.UpgradeCleanup.Applied || len(applied.Artifacts.UpgradeCleanup.RemovedRuntimeDirs) != 1 {
-		t.Fatalf("unexpected apply summary: %+v", applied.Artifacts.UpgradeCleanup)
-	}
+	failIf(t, applied.Artifacts.UpgradeCleanup == nil || !applied.Artifacts.UpgradeCleanup.Applied || len(applied.Artifacts.UpgradeCleanup.RemovedRuntimeDirs) != 1, "unexpected apply summary: %+v", applied.Artifacts.UpgradeCleanup)
 	if _, err := os.Stat(retiredDir); !os.IsNotExist(err) {
 		t.Fatalf("expected retired dir removed, got %v", err)
 	}
 
 	// 5. Subsequent repair upgrade --dry-run reports clean (ExitOK, NeedsCleanup=false).
 	clean := f.command(ExitOK, "repair", "upgrade", "--dry-run")
-	if clean.Artifacts.UpgradeCleanup == nil || clean.Artifacts.UpgradeCleanup.NeedsCleanup {
-		t.Fatalf("expected clean state after apply, got %+v", clean.Artifacts.UpgradeCleanup)
+	failIf(t, clean.Artifacts.UpgradeCleanup == nil || clean.Artifacts.UpgradeCleanup.NeedsCleanup, "expected clean state after apply, got %+v", clean.Artifacts.UpgradeCleanup)
+}
+
+func requireNoError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fixture) leaveFirstSetup() {
+	f.t.Helper()
+	f.doc.First.Setup = false
+	f.writeConfig()
+}
+
+func (f *fixture) markCaptureHealthy() {
+	f.row.Status = "configured_pending_new_session"
+	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
+}
+
+func (f *fixture) useLocalConnections() {
+	f.t.Helper()
+	f.doc.Control.PluginDir = ""
+	f.writeConfig()
+}
+
+func (f *fixture) detectHosts(hosts ...agents.DetectedHost) {
+	f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost { return hosts }
+}
+
+func localGenerationResponse(req *http.Request, _ requestBody) (*http.Response, error) {
+	if req.URL.Path == "/api/generation/snapshot" {
+		return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
+	}
+	return nil, nil
+}
+
+func localConnectionResponses(req *http.Request, body requestBody) (*http.Response, error) {
+	if req.URL.Path == "/api/agents" {
+		return response(200, map[string]any{"registered_agents": []any{}})
+	}
+	return localGenerationResponse(req, body)
+}
+
+func failIf(t *testing.T, failed bool, message string, args ...any) {
+	t.Helper()
+	if failed {
+		t.Fatalf(message, args...)
+	}
+}
+
+func assertText(t *testing.T, text string, present, absent []string) {
+	t.Helper()
+	for _, want := range present {
+		failIf(t, !strings.Contains(text, want), "missing %q in %q", want, text)
+	}
+	for _, forbidden := range absent {
+		failIf(t, strings.Contains(text, forbidden), "unexpected %q in %q", forbidden, text)
+	}
+}
+
+func onlyEnv(key, value string) func(string) string {
+	return func(name string) string {
+		if name == key {
+			return value
+		}
+		return ""
 	}
 }

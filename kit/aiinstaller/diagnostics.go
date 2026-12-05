@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 )
 
 type AppBrand struct {
@@ -173,26 +172,7 @@ func Diagnostics(brand AppBrand, input DiagnosticInput) (report, prompt string, 
 	if err := json.Unmarshal(b, &tree); err != nil {
 		return "", "", err
 	}
-	var scrub func(any) any
-	scrub = func(v any) any {
-		switch v := v.(type) {
-		case string:
-			return RedactText(v)
-		case []any:
-			for n := range v {
-				v[n] = scrub(v[n])
-			}
-			return v
-		case map[string]any:
-			for k := range v {
-				v[k] = scrub(v[k])
-			}
-			return v
-		default:
-			return v
-		}
-	}
-	b, err = json.MarshalIndent(scrub(tree), "", "  ")
+	b, err = json.MarshalIndent(redactJSON(tree), "", "  ")
 	if err != nil {
 		return "", "", err
 	}
@@ -209,6 +189,22 @@ func Diagnostics(brand AppBrand, input DiagnosticInput) (report, prompt string, 
 	return report, prompt, nil
 }
 
+func redactJSON(value any) any {
+	switch v := value.(type) {
+	case string:
+		return RedactText(v)
+	case []any:
+		for i, item := range v {
+			v[i] = redactJSON(item)
+		}
+	case map[string]any:
+		for key, item := range v {
+			v[key] = redactJSON(item)
+		}
+	}
+	return value
+}
+
 func PrivateRead(path string) ([]byte, error) {
 	return PrivateReadBounded(path, 2<<20)
 }
@@ -217,17 +213,14 @@ func PrivateReadBounded(path string, maxBytes int64) ([]byte, error) {
 	if err := checkPathParents(filepath.Dir(path), false, "private state parent must not be a symlink"); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	const invalid = "private state must be a bounded private regular file"
+	f, info, err := openPrivateFile(path, os.O_RDONLY, invalid)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > maxBytes {
-		return nil, errors.New("private state must be a bounded private regular file")
+	if info.Size() > maxBytes {
+		return nil, errors.New(invalid)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
 	if err != nil {

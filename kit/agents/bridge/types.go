@@ -2,11 +2,12 @@ package bridge
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
+	"maps"
 	"math/big"
 	"os"
 	"reflect"
@@ -223,11 +224,7 @@ func ParseChatRequest(raw []byte, expectedModel string, maxBodyBytes int64) (*Pa
 	if len(prompt) == 0 {
 		return nil, fault("codex_messages_invalid", 400)
 	}
-	encoded, err := json.Marshal(prompt)
-	if err != nil {
-		return nil, fault("codex_messages_invalid", 400)
-	}
-	out.System, out.Prompt = strings.Join(system, "\n\n"), string(encoded)
+	out.System, out.Prompt = strings.Join(system, "\n\n"), encodeJSON(prompt)
 	if err := decodeSampling(body, &out.Sampling); err != nil {
 		return nil, err
 	}
@@ -295,15 +292,11 @@ func prepareOptions(opts ExecOptions, req *ParsedRequest) (ExecOptions, error) {
 	if s := req.Sampling; s.Temperature != nil || s.TopP != nil || s.MaxOutputTokens != nil {
 		return opts, fault("bridge_sampling_unsupported", 400)
 	}
-	if opts.IdleTimeout == 0 {
-		opts.IdleTimeout = DefaultIdleTimeout
-	}
+	opts.IdleTimeout = cmp.Or(opts.IdleTimeout, DefaultIdleTimeout)
 	if opts.IdleTimeout < 0 {
 		return opts, fault("bridge_idle_timeout_invalid", 400)
 	}
-	if opts.TurnTimeout == 0 {
-		opts.TurnTimeout = DefaultTurnTimeout
-	}
+	opts.TurnTimeout = cmp.Or(opts.TurnTimeout, DefaultTurnTimeout)
 	if opts.TurnTimeout < 0 || opts.TurnTimeout > MaxTurnTimeout {
 		return opts, fault("bridge_turn_timeout_invalid", 400)
 	}
@@ -316,9 +309,7 @@ func prepareOptions(opts ExecOptions, req *ParsedRequest) (ExecOptions, error) {
 		{&opts.SchemaName, "bridge_structured_output"}, {&opts.ProcessingEnvKey, "AGENT_BRIDGE_PROCESSING_SESSION"},
 		{&opts.TempPrefix, "agent-bridge"},
 	} {
-		if *setting.target == "" {
-			*setting.target = setting.fallback
-		}
+		*setting.target = cmp.Or(*setting.target, setting.fallback)
 		if !optionIdentifier.MatchString(*setting.target) {
 			return opts, fault("bridge_options_invalid", 400)
 		}
@@ -337,16 +328,16 @@ func prepareOptions(opts ExecOptions, req *ParsedRequest) (ExecOptions, error) {
 	if err != nil {
 		return opts, preflightAgentError(err)
 	}
+	var defaults agents.ModelDefaults
 	if opts.Defaults == nil {
-		defaults, err := agents.ReadModelDefaults(opts.BridgeKind, runtime.Home, agents.ModelDefaultsOptions{Environ: opts.Environ})
+		defaults, err = agents.ReadModelDefaults(opts.BridgeKind, runtime.Home, agents.ModelDefaultsOptions{Environ: opts.Environ})
 		if err != nil {
 			return opts, preflightAgentError(err)
 		}
-		opts.Defaults = &defaults
 	} else {
-		defaults := *opts.Defaults
-		opts.Defaults = &defaults
+		defaults = *opts.Defaults
 	}
+	opts.Defaults = &defaults
 	if opts.Defaults.Model == "" || opts.Model != "" && opts.Model != opts.Defaults.Model {
 		return opts, fault("bridge_profile_mismatch", 409)
 	}
@@ -357,9 +348,7 @@ func prepareOptions(opts ExecOptions, req *ParsedRequest) (ExecOptions, error) {
 		}
 		opts.BridgeProvider = opts.Defaults.Provider
 	}
-	if opts.LauncherDir == "" {
-		opts.LauncherDir = runtime.LauncherDir
-	}
+	opts.LauncherDir = cmp.Or(opts.LauncherDir, runtime.LauncherDir)
 	opts.Executable, opts.AuthHome = runtime.Executable, runtime.Home
 	return opts, nil
 }
@@ -401,9 +390,6 @@ func number(value any) *big.Rat {
 		n, _ := new(big.Rat).SetString(raw)
 		return n
 	case float64:
-		if math.IsInf(v, 0) || math.IsNaN(v) {
-			return nil
-		}
 		n, _ := new(big.Rat).SetString(strconv.FormatFloat(v, 'g', -1, 64))
 		return n
 	case int:
@@ -423,16 +409,7 @@ func equalJSON(a, b any) bool {
 	switch x := a.(type) {
 	case map[string]any:
 		y, ok := b.(map[string]any)
-		if !ok || len(x) != len(y) {
-			return false
-		}
-		for key, v := range x {
-			w, ok := y[key]
-			if !ok || !equalJSON(v, w) {
-				return false
-			}
-		}
-		return true
+		return ok && maps.EqualFunc(x, y, equalJSON)
 	case []any:
 		y, ok := b.([]any)
 		return ok && slices.EqualFunc(x, y, equalJSON)

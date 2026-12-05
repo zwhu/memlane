@@ -45,13 +45,11 @@ func defaultUpgradeManifestItems(plan *UpgradeCleanupPlan) {
 		"受管内嵌运行资源 components/installation/runtime-<新hash>（Pi 扩展、提示词与官方图谱资源）",
 		"方案 C 宿主接入（Go Memlane hook 与极薄 pi 扩展，需按 next_actions 预览确认）",
 	}
-	cleanup := []string{}
+	cleanup := "已停用旧版 components/installation/runtime-* 目录（当前无残留）"
 	if len(plan.RetiredRuntimeDirs) > 0 {
-		cleanup = append(cleanup, fmt.Sprintf("已停用且未被活跃守护引用的旧运行代目录（%d 个：%s）", len(plan.RetiredRuntimeDirs), strings.Join(plan.RetiredRuntimeDirs, "、")))
-	} else {
-		cleanup = append(cleanup, "已停用旧版 components/installation/runtime-* 目录（当前无残留）")
+		cleanup = fmt.Sprintf("已停用且未被活跃守护引用的旧运行代目录（%d 个：%s）", len(plan.RetiredRuntimeDirs), strings.Join(plan.RetiredRuntimeDirs, "、"))
 	}
-	plan.CleanupItems = cleanup
+	plan.CleanupItems = []string{cleanup}
 	plan.PreservedItems = []string{
 		"原生记忆库（library-native/ 下的 memlane.sqlite3 与 memory.sqlite3）",
 		"已归档的旧版记忆库及历史备份",
@@ -63,9 +61,7 @@ func defaultUpgradeManifestItems(plan *UpgradeCleanupPlan) {
 // PlanUpgradeCleanup inspects managed component directories read-only and computes
 // a fail-closed allowlisted cleanup plan for retired runtime directories.
 func PlanUpgradeCleanup(opts UpgradeCleanupOptions) (UpgradeCleanupPlan, error) {
-	plan := UpgradeCleanupPlan{
-		RetiredRuntimeDirs: []string{},
-	}
+	plan := UpgradeCleanupPlan{RetiredRuntimeDirs: []string{}}
 	keep := map[string]bool{}
 	for _, h := range opts.KeepRuntimeHashes {
 		if trimmed := strings.TrimSpace(h); trimmed != "" {
@@ -89,9 +85,7 @@ func PlanUpgradeCleanup(opts UpgradeCleanupOptions) (UpgradeCleanupPlan, error) 
 
 // ApplyUpgradeCleanup executes a previously reviewed allowlisted upgrade cleanup plan.
 func ApplyUpgradeCleanup(ctx context.Context, opts UpgradeCleanupOptions, reviewedSHA string) (UpgradeCleanupResult, error) {
-	result := UpgradeCleanupResult{
-		RemovedRuntimeDirs: []string{},
-	}
+	result := UpgradeCleanupResult{RemovedRuntimeDirs: []string{}}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -113,10 +107,6 @@ func ApplyUpgradeCleanup(ctx context.Context, opts UpgradeCleanupOptions, review
 	if reviewedSHA != "" && plan.PlanSHA != reviewedSHA {
 		return result, ErrUpgradeCleanupPlanChanged
 	}
-	if !plan.NeedsCleanup {
-		result.Applied = true
-		return result, nil
-	}
 
 	installRoot := filepath.Join(opts.ComponentRoot, "installation")
 	for _, name := range plan.RetiredRuntimeDirs {
@@ -134,7 +124,7 @@ func ApplyUpgradeCleanup(ctx context.Context, opts UpgradeCleanupOptions, review
 		if err != nil {
 			return result, err
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if !info.IsDir() {
 			return result, errors.New("refusing to remove non-directory or symlink runtime entry")
 		}
 		if _, ok := RuntimeHashFromDir(dirPath); !ok {
@@ -151,14 +141,12 @@ func ApplyUpgradeCleanup(ctx context.Context, opts UpgradeCleanupOptions, review
 
 func scanRetiredRuntimes(componentRoot string, keep map[string]bool) ([]string, error) {
 	installRoot := filepath.Join(componentRoot, "installation")
-	info, err := os.Lstat(installRoot)
-	if errors.Is(err, os.ErrNotExist) {
+	switch info, err := os.Lstat(installRoot); {
+	case errors.Is(err, os.ErrNotExist):
 		return []string{}, nil
-	}
-	if err != nil {
+	case err != nil:
 		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	case !info.IsDir():
 		return nil, errors.New("managed installation directory must not be a symlink")
 	}
 	entries, err := os.ReadDir(installRoot)
@@ -173,7 +161,7 @@ func scanRetiredRuntimes(componentRoot string, keep map[string]bool) ([]string, 
 			continue
 		}
 		st, err := os.Lstat(candidate)
-		if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		if err != nil || !st.IsDir() {
 			continue
 		}
 		names = append(names, entry.Name())
@@ -183,10 +171,7 @@ func scanRetiredRuntimes(componentRoot string, keep map[string]bool) ([]string, 
 
 func isStrictChild(root, target string) bool {
 	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(target))
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	return true
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func computeUpgradePlanSHA(plan UpgradeCleanupPlan) string {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,7 +20,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const configLimit = 1 << 20
+const (
+	configLimit        = 1 << 20
+	directoryOpenFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fileReadFlags      = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOFOLLOW | unix.O_CLOEXEC
+)
 
 // openParent walks every component without following symlinks. On macOS,
 // start at the canonical system aliases for its standard temporary paths.
@@ -42,11 +47,11 @@ func openParentWithCreation(path string, create bool) (*os.File, string, error) 
 		return nil, "", err
 	}
 	for _, part := range parts[:len(parts)-1] {
-		next, e := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		next, e := unix.Openat(fd, part, directoryOpenFlags, 0)
 		if create && errors.Is(e, unix.ENOENT) {
 			e = unix.Mkdirat(fd, part, 0o700)
 			if e == nil || errors.Is(e, unix.EEXIST) {
-				next, e = unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+				next, e = unix.Openat(fd, part, directoryOpenFlags, 0)
 			}
 		}
 		unix.Close(fd)
@@ -68,7 +73,7 @@ func openRegular(path string) (*os.File, error) {
 }
 
 func SafeReadFile(path string, maxBytes int64) ([]byte, error) {
-	if maxBytes < 0 || maxBytes == int64(^uint64(0)>>1) {
+	if maxBytes < 0 || maxBytes == math.MaxInt64 {
 		return nil, errors.New("invalid file limit")
 	}
 	f, err := openRegular(path)
@@ -80,17 +85,41 @@ func SafeReadFile(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if st.Size() > maxBytes {
-		return nil, errors.New("file exceeds limit")
+	return readBounded(f, maxBytes, st.Size(), errors.New("file exceeds limit"))
+}
+
+// A negative size indicates that the caller only needs the bounded read.
+func readBounded(f *os.File, limit, size int64, overflow error) ([]byte, error) {
+	if size > limit {
+		return nil, overflow
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	readLimit := limit
+	if readLimit < math.MaxInt64 {
+		readLimit++
+	}
+	data, err := io.ReadAll(io.LimitReader(f, readLimit))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, errors.New("file exceeds limit")
+	if int64(len(data)) > limit {
+		return nil, overflow
 	}
 	return data, nil
+}
+
+func readConfig[T any](path string, limit int64, parse func([]byte) (T, error)) (T, error) {
+	raw, err := SafeReadFile(path, limit)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return parse(raw)
+}
+
+func jsonConfig[T any](raw []byte) (T, error) {
+	var value T
+	err := json.Unmarshal(raw, &value)
+	return value, err
 }
 
 type EditPreview struct {
@@ -236,7 +265,7 @@ func splitPath(path string) []string {
 }
 
 func targetAt(dir *os.File, name string) (*os.File, error) {
-	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(int(dir.Fd()), name, fileReadFlags, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -269,14 +298,7 @@ func readWriteTarget(dir *os.File, name string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, errors.New("edit preview is stale")
-	}
-	return data, nil
+	return readBounded(f, limit, -1, errors.New("edit preview is stale"))
 }
 
 func createEditTemp(dir *os.File) (*os.File, error) {

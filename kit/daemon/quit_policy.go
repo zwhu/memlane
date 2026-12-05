@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sync"
@@ -35,17 +36,11 @@ type QuitCoordinatorConfig struct {
 }
 
 func NewQuitCoordinator(cfg QuitCoordinatorConfig) *QuitCoordinator {
-	if cfg.ShutdownTimeout <= 0 {
-		cfg.ShutdownTimeout = DefaultShutdownTimeout
-	}
+	cfg.ShutdownTimeout = positiveOr(cfg.ShutdownTimeout, DefaultShutdownTimeout)
+	cfg.ShutdownErrorFormat = cmp.Or(cfg.ShutdownErrorFormat, "Background service shutdown failed: %v")
+	cfg.PanicErrorFormat = cmp.Or(cfg.PanicErrorFormat, "Background service shutdown panicked: %v")
 	if cfg.KeepAlive == nil {
 		cfg.KeepAlive = func() bool { return true }
-	}
-	if cfg.ShutdownErrorFormat == "" {
-		cfg.ShutdownErrorFormat = "Background service shutdown failed: %v"
-	}
-	if cfg.PanicErrorFormat == "" {
-		cfg.PanicErrorFormat = "Background service shutdown panicked: %v"
 	}
 	return &QuitCoordinator{cfg: cfg}
 }
@@ -83,9 +78,7 @@ func (c *QuitCoordinator) RequestQuit(stopServices bool) {
 		c.mu.Lock()
 		c.skipStopOnQuit = true
 		c.mu.Unlock()
-		if c.cfg.RequestQuit != nil {
-			c.cfg.RequestQuit()
-		}
+		c.requestQuit()
 		return
 	}
 	c.startShutdownAndQuit()
@@ -114,9 +107,7 @@ func (c *QuitCoordinator) startShutdownAndQuit() {
 	if c.shutdownDone {
 		c.quitting = true
 		c.mu.Unlock()
-		if c.cfg.RequestQuit != nil {
-			c.cfg.RequestQuit()
-		}
+		c.requestQuit()
 		return
 	}
 	if c.shutdownRunning {
@@ -135,8 +126,7 @@ func (c *QuitCoordinator) startShutdownAndQuit() {
 		quit := err == nil || !c.refuseQuitOnError
 		onError := c.onShutdownError
 		c.shutdownRunning = false
-		c.shutdownDone = quit
-		c.quitting = quit
+		c.shutdownDone, c.quitting = quit, quit
 		c.mu.Unlock()
 
 		if err != nil {
@@ -147,10 +137,16 @@ func (c *QuitCoordinator) startShutdownAndQuit() {
 				onError(err)
 			}
 		}
-		if quit && c.cfg.RequestQuit != nil {
-			c.cfg.RequestQuit()
+		if quit {
+			c.requestQuit()
 		}
 	}()
+}
+
+func (c *QuitCoordinator) requestQuit() {
+	if c.cfg.RequestQuit != nil {
+		c.cfg.RequestQuit()
+	}
 }
 
 func (c *QuitCoordinator) runShutdown(ctx context.Context) (err error) {

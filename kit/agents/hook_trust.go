@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -63,19 +62,21 @@ func HookTrustConfigFiles(hostKind, profileDir string) (hookPaths []string, toml
 	if profileDir == "" {
 		return nil, nil
 	}
-	switch hostKind {
-	case HostCodex:
-		return []string{filepath.Join(profileDir, "hooks.json")},
-			[]string{filepath.Join(profileDir, "config.toml")}
-	case HostTraeX:
-		return []string{filepath.Join(profileDir, "cli", "hooks.json")},
-			[]string{
-				filepath.Join(profileDir, "traecli.toml"),
-				filepath.Join(profileDir, "cli", "traecli.toml"),
-			}
-	default:
-		return nil, nil
+	files := hookTrustFiles[hostKind]
+	for _, name := range files.hooks {
+		hookPaths = append(hookPaths, filepath.Join(profileDir, name))
 	}
+	for _, name := range files.state {
+		tomlPaths = append(tomlPaths, filepath.Join(profileDir, name))
+	}
+	return hookPaths, tomlPaths
+}
+
+var hookTrustFiles = map[string]struct {
+	hooks, state []string
+}{
+	HostCodex: {[]string{"hooks.json"}, []string{"config.toml"}},
+	HostTraeX: {[]string{"cli/hooks.json"}, []string{"traecli.toml", "cli/traecli.toml"}},
 }
 
 // IsManagedHookCommand reports whether a hook command string belongs to a
@@ -187,11 +188,7 @@ func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath str
 		if canon != "" {
 			allowed[canon] = true
 		}
-		raw, err := SafeReadFile(cleaned, configLimit)
-		if err != nil {
-			continue
-		}
-		doc, err := ParseJSONC(raw)
+		doc, err := readConfig(cleaned, configLimit, ParseJSONC)
 		if err != nil || doc == nil {
 			continue
 		}
@@ -223,44 +220,31 @@ func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath str
 				id.sourcePath = canon
 				managedHandlers[id] = entry
 			}
-			for groupIdx, row := range rows {
-				obj, _ := row.(map[string]any)
-				if nested, ok := obj["hooks"].([]any); ok {
-					for handlerIdx, child := range nested {
-						childObj, _ := child.(map[string]any)
-						add(childObj, groupIdx, handlerIdx)
-					}
-				} else {
+			visitHookRows(rows, func(groupIdx int, row any, children []any, nested bool) {
+				if !nested {
+					obj, _ := row.(map[string]any)
 					add(obj, groupIdx, 0)
+					return
 				}
-			}
+				for handlerIdx, child := range children {
+					obj, _ := child.(map[string]any)
+					add(obj, groupIdx, handlerIdx)
+				}
+			})
 		}
 	}
 	return allowed, entries, managedHandlers
 }
 
 func buildHookTrustProbeEnv(hostKind, profileDir string) []string {
-	base := os.Environ()
-	env := make([]string, 0, len(base)+2)
-	for _, kv := range base {
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
 		key, _, _ := strings.Cut(kv, "=")
-		switch key {
-		case "CODEX_HOME", "TRAE_HOME", "TRAECLI_HOME":
-			continue
-		default:
-			env = append(env, kv)
-		}
-	}
-	profileDir = strings.TrimSpace(profileDir)
-	if profileDir != "" {
-		switch hostKind {
-		case HostCodex:
-			env = append(env, "CODEX_HOME="+profileDir)
-		case HostTraeX:
-			// TRAE CLI locates <profile>/cli/hooks.json and <profile>/traecli.toml via TRAE_HOME.
-			// Do not set TRAECLI_HOME to profileDir because TRAECLI_HOME overrides the cli/ subdir.
-			env = append(env, "TRAE_HOME="+profileDir)
-		}
+		return key == "CODEX_HOME" || key == "TRAE_HOME" || key == "TRAECLI_HOME"
+	})
+	// TRAE_HOME retains the host's cli/ subdirectory resolution.
+	key := map[string]string{HostCodex: "CODEX_HOME", HostTraeX: "TRAE_HOME"}[hostKind]
+	if profile := strings.TrimSpace(profileDir); key != "" && profile != "" {
+		env = append(env, key+"="+profile)
 	}
 	return env
 }
@@ -296,19 +280,12 @@ type rpcHooksListResult struct {
 }
 
 func rpcIDMatches(raw json.RawMessage, want int) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return false
+	id := strconv.Itoa(want)
+	if strings.TrimSpace(string(raw)) == id {
+		return true
 	}
-	var asInt int
-	if err := json.Unmarshal(raw, &asInt); err == nil {
-		return asInt == want
-	}
-	var asStr string
-	if err := json.Unmarshal(raw, &asStr); err == nil {
-		return asStr == strconv.Itoa(want)
-	}
-	return false
+	var value string
+	return json.Unmarshal(raw, &value) == nil && value == id
 }
 
 func killProcessGroup(cmd *exec.Cmd) {
@@ -397,53 +374,28 @@ func probeHostHookTrustAppServer(
 		_ = cmd.Wait()
 	}()
 
-	writeRPC := func(payload string) error {
-		_, writeErr := io.WriteString(stdin, payload+"\n")
-		return writeErr
-	}
-
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64<<10), hookTrustScanMaxBytes)
-
-	readResponse := func(wantID int) (json.RawMessage, error) {
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" || line[0] != '{' {
-				continue
-			}
-			var msg rpcResponseEnvelope
-			if err := json.Unmarshal([]byte(line), &msg); err != nil {
-				continue
-			}
-			if !rpcIDMatches(msg.ID, wantID) {
-				continue
-			}
-			if len(msg.Error) > 0 && strings.TrimSpace(string(msg.Error)) != "null" {
-				return nil, errors.New("rpc error response")
-			}
-			return msg.Result, nil
+	var rawResult json.RawMessage
+	for _, request := range []struct {
+		id      int
+		payload string
+	}{
+		{1, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"memlane","version":"1.0"}}}`},
+		{0, `{"jsonrpc":"2.0","method":"initialized","params":{}}`},
+		{2, `{"jsonrpc":"2.0","id":2,"method":"hooks/list","params":{}}`},
+	} {
+		if _, err := io.WriteString(stdin, request.payload+"\n"); err != nil {
+			return HostHookTrustReport{}, false
 		}
-		if err := scanner.Err(); err != nil {
-			return nil, err
+		if request.id == 0 {
+			continue
 		}
-		return nil, io.EOF
-	}
-
-	if err := writeRPC(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"memlane","version":"1.0"}}}`); err != nil {
-		return HostHookTrustReport{}, false
-	}
-	if _, err := readResponse(1); err != nil {
-		return HostHookTrustReport{}, false
-	}
-	if err := writeRPC(`{"jsonrpc":"2.0","method":"initialized","params":{}}`); err != nil {
-		return HostHookTrustReport{}, false
-	}
-	if err := writeRPC(`{"jsonrpc":"2.0","id":2,"method":"hooks/list","params":{}}`); err != nil {
-		return HostHookTrustReport{}, false
-	}
-	rawResult, err := readResponse(2)
-	if err != nil {
-		return HostHookTrustReport{}, false
+		var ok bool
+		rawResult, ok = readHookRPCResponse(scanner, request.id)
+		if !ok {
+			return HostHookTrustReport{}, false
+		}
 	}
 
 	var parsed rpcHooksListResult
@@ -465,6 +417,16 @@ func probeHostHookTrustAppServer(
 		report, _ = evaluateRPCHookTrust(hostKind, binaryPath, items, allowedPaths, managedHandlers)
 	}
 	return report, true
+}
+
+func readHookRPCResponse(scanner *bufio.Scanner, id int) (json.RawMessage, bool) {
+	for scanner.Scan() {
+		var response rpcResponseEnvelope
+		if json.Unmarshal(scanner.Bytes(), &response) == nil && rpcIDMatches(response.ID, id) {
+			return response.Result, len(response.Error) == 0 || strings.TrimSpace(string(response.Error)) == "null"
+		}
+	}
+	return nil, false
 }
 
 func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, allowedPaths map[string]bool,
@@ -594,15 +556,9 @@ func recordHookTrustEntry(report *HostHookTrustReport, entry HostHookTrustEntry)
 	default:
 		report.UntrustedCount++
 	}
-	appendUniqueEvent(&report.UntrustedEvents, entry.EventName)
-}
-
-func appendUniqueEvent(dst *[]string, event string) {
-	event = strings.TrimSpace(event)
-	if event == "" || slices.Contains(*dst, event) {
-		return
+	if event := strings.TrimSpace(entry.EventName); event != "" && !slices.Contains(report.UntrustedEvents, event) {
+		report.UntrustedEvents = append(report.UntrustedEvents, event)
 	}
-	*dst = append(*dst, event)
 }
 
 func probeHostHookTrustTOML(
@@ -617,11 +573,7 @@ func probeHostHookTrustTOML(
 	foundStateTable := false
 
 	for _, path := range tomlPaths {
-		raw, err := SafeReadFile(path, configLimit)
-		if err != nil {
-			continue
-		}
-		doc, err := ParseTOML(raw)
+		doc, err := readConfig(path, configLimit, ParseTOML)
 		if err != nil || doc == nil {
 			continue
 		}
@@ -728,28 +680,15 @@ func snakeHookEventName(event string) string {
 	return b.String()
 }
 
+var displayHookEvents = func() map[string]string {
+	events := map[string]string{"pre_tool_use": "PreToolUse"}
+	for _, event := range supportedHookEvents {
+		events[snakeHookEventName(event)] = event
+	}
+	return events
+}()
+
 // DisplayHookEventName normalizes host event spellings to their display names.
 func DisplayHookEventName(event string) string {
-	switch snakeHookEventName(event) {
-	case "session_start":
-		return "SessionStart"
-	case "user_prompt_submit":
-		return "UserPromptSubmit"
-	case "pre_tool_use":
-		return "PreToolUse"
-	case "post_tool_use":
-		return "PostToolUse"
-	case "post_tool_use_failure":
-		return "PostToolUseFailure"
-	case "pre_compact":
-		return "PreCompact"
-	case "session_end":
-		return "SessionEnd"
-	case "stop":
-		return "Stop"
-	case "pre_invocation":
-		return "PreInvocation"
-	default:
-		return strings.TrimSpace(event)
-	}
+	return cmp.Or(displayHookEvents[snakeHookEventName(event)], strings.TrimSpace(event))
 }

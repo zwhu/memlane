@@ -196,27 +196,28 @@ func prepareMyGoSDK(root, manifestPath string) (string, error) {
 	if _, err := os.Lstat(filepath.Join(target, ".prepared")); errors.Is(err, os.ErrNotExist) {
 		return "", errors.New("Incomplete private MyGo SDK; preserve it and inspect before cleanup")
 	}
+	invalidCopy := errors.New("Private MyGo SDK changed after preparation; do not build an unverified copy")
 	for path, expected := range patched {
 		file := filepath.Join(target, path)
-		info, statErr := os.Lstat(file)
-		if statErr != nil || !info.Mode().IsRegular() || !pathContains(canonicalPath(target), canonicalPath(file)) {
-			return "", errors.New("Private MyGo SDK changed after preparation; do not build an unverified copy")
+		if !isRegular(file, false) || !pathContains(canonicalPath(target), canonicalPath(file)) {
+			return "", invalidCopy
 		}
-		actual, err := os.ReadFile(file)
-		if err != nil || !bytes.Equal(actual, expected) {
-			return "", errors.New("Private MyGo SDK changed after preparation; do not build an unverified copy")
+		if actual, err := os.ReadFile(file); err != nil || !bytes.Equal(actual, expected) {
+			return "", invalidCopy
 		}
 	}
-	modfile := filepath.Join(sdkDir, "project-"+name+".mod")
+	prefix := filepath.Join(sdkDir, "project-"+name)
 	replacement, _ := json.Marshal(canonicalPath(target))
 	body := fmt.Appendf(projectMod, "\nreplace %s => %s\n", manifest.Module, replacement)
-	if err := writeChanged(modfile, body); err != nil {
-		return "", err
+	for _, file := range []struct {
+		ext  string
+		data []byte
+	}{{".mod", body}, {".sum", projectSum}} {
+		if err := writeChanged(prefix+file.ext, file.data); err != nil {
+			return "", err
+		}
 	}
-	if err := writeChanged(strings.TrimSuffix(modfile, ".mod")+".sum", projectSum); err != nil {
-		return "", err
-	}
-	return modfile, nil
+	return prefix + ".mod", nil
 }
 
 func shellWords(input string) ([]string, error) {
@@ -297,25 +298,28 @@ func withPatchedSDK(env []string, root, manifestPath string) ([]string, error) {
 	return setEnv(env, "GOFLAGS", strings.TrimSpace(raw+" "+expected)), nil
 }
 
+func withSDK(run func(string, []string) int) int {
+	return inRepo(func(root string) int {
+		env, err := withPatchedSDK(os.Environ(), root, filepath.Join(root, sdkManifestPath))
+		if err != nil {
+			return reportError(os.Stderr, err)
+		}
+		return run(root, env)
+	})
+}
+
 func runMyGoSDK(args []string) int {
 	if len(args) < 2 || args[0] != "--exec" {
 		fmt.Fprintln(os.Stderr, "usage: devtool mygo-sdk --exec GO [arguments...]")
 		return 2
 	}
-	root, err := repoRoot()
-	if err == nil {
-		var env []string
-		env, err = withPatchedSDK(os.Environ(), root, filepath.Join(root, sdkManifestPath))
+	return withSDK(func(_ string, env []string) int {
+		bin, err := exec.LookPath(args[1])
 		if err == nil {
-			var bin string
-			bin, err = exec.LookPath(args[1])
-			if err == nil {
-				err = syscall.Exec(bin, args[1:], env)
-			}
+			err = syscall.Exec(bin, args[1:], env)
 		}
-	}
-	fmt.Fprintln(os.Stderr, err)
-	return 1
+		return reportError(os.Stderr, err)
+	})
 }
 
 func runGoExec(args []string) int {
@@ -324,14 +328,7 @@ func runGoExec(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: devtool go-exec GO [arguments...]")
 		return 2
 	}
-	root, err := repoRoot()
-	if err == nil {
-		var env []string
-		env, err = withPatchedSDK(os.Environ(), root, filepath.Join(root, sdkManifestPath))
-		if err == nil {
-			return newTaskRunner(root).run(args, env)
-		}
-	}
-	fmt.Fprintln(os.Stderr, err)
-	return 1
+	return withSDK(func(root string, env []string) int {
+		return newTaskRunner(root).run(args, env)
+	})
 }

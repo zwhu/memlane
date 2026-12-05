@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"io"
+	"iter"
 	"maps"
 	"math"
 	"slices"
@@ -46,6 +47,10 @@ var codexInjectedPrefixes = []string{
 }
 
 func readTranscriptTailBytes(path string) ([]byte, error) {
+	return readTranscriptBytes(path, maxTranscriptTailBytes, true)
+}
+
+func readTranscriptBytes(path string, limit int64, tail bool) ([]byte, error) {
 	f, info, err := openTranscriptFile(path)
 	if f == nil {
 		return nil, err
@@ -55,34 +60,22 @@ func readTranscriptTailBytes(path string) ([]byte, error) {
 	if size == 0 {
 		return nil, nil
 	}
-	start := max(int64(0), size-maxTranscriptTailBytes)
-	prevNewline := true
-	if start > 0 {
-		if _, err := f.Seek(start-1, io.SeekStart); err != nil {
+	skipPartialLine := tail && size > limit
+	if skipPartialLine {
+		if _, err := f.Seek(size-limit-1, io.SeekStart); err != nil {
 			return nil, ErrInput
 		}
-		var prev [1]byte
-		if _, err := io.ReadFull(f, prev[:]); err != nil {
-			return nil, ErrInput
-		}
-		prevNewline = prev[0] == '\n'
+		limit++
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxTranscriptTailBytes))
-	if err != nil {
+	raw, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil || skipPartialLine && len(raw) == 0 {
 		return nil, ErrInput
 	}
-	if start > 0 && !prevNewline {
-		idx := bytes.IndexByte(raw, '\n')
-		if idx < 0 {
-			return nil, nil
-		}
-		raw = raw[idx+1:]
+	if skipPartialLine {
+		_, raw, _ = bytes.Cut(raw, []byte{'\n'})
 	}
 	return raw, nil
 }
-
-func isNonRequestText(text string) bool      { return hasAnyPrefix(text, nonRequestPrefixes) }
-func isCodexInjectedPrompt(text string) bool { return hasAnyPrefix(text, codexInjectedPrefixes) }
 
 func hasAnyPrefix(text string, prefixes []string) bool {
 	return slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(text, prefix) })
@@ -122,16 +115,11 @@ func extractBlockText(content any, assistantOnlyText bool) string {
 }
 
 func hasToolResultBlock(content any) bool {
-	blocks, ok := content.([]any)
-	if !ok {
-		return false
-	}
-	for _, block := range blocks {
-		if b, ok := block.(object); ok && stringField(b, "type") == "tool_result" {
-			return true
-		}
-	}
-	return false
+	blocks, _ := content.([]any)
+	return slices.ContainsFunc(blocks, func(block any) bool {
+		fields, _ := block.(object)
+		return stringField(fields, "type") == "tool_result"
+	})
 }
 
 func parseISO8601Time(raw string) (time.Time, bool) {
@@ -193,8 +181,20 @@ func transcriptText(content any, assistant bool) string {
 }
 
 func addTranscriptPrompt(units *[]transcriptQA, text, stamp, turnID, messageID string) {
-	if text != "" && !isNonRequestText(text) {
+	if text != "" && !hasAnyPrefix(text, nonRequestPrefixes) {
 		appendPromptUnit(units, transcriptQA{Question: text, PromptTime: stamp, TurnID: turnID, MessageID: messageID})
+	}
+}
+
+// Bounded transcript reads can end in an incomplete JSONL record.
+func transcriptRecords[T any](raw []byte) iter.Seq[T] {
+	return func(yield func(T) bool) {
+		for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
+			var record T
+			if json.Unmarshal(line, &record) == nil && !yield(record) {
+				return
+			}
+		}
 	}
 }
 
@@ -206,26 +206,14 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 		forkPoint          time.Time
 		hasForkPoint       bool
 	)
-	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
-		var rec object
-		if err := json.Unmarshal(line, &rec); err != nil || rec == nil {
-			// Skip incomplete or malformed JSONL lines in the tail.
-			continue
-		}
+	for rec := range transcriptRecords[object](raw) {
 		recType := stringField(rec, "type")
 		switch recType {
 		case "session_meta":
-			if payload, ok := rec["payload"].(object); ok && !hasForkPoint {
-				if stringField(payload, "forked_from_id") != "" && !strings.EqualFold(stringField(payload, "history_mode"), "paginated") {
-					ts := stringField(payload, "timestamp")
-					if ts == "" {
-						ts = stringField(rec, "timestamp")
-					}
-					if parsed, ok := parseISO8601Time(ts); ok {
-						forkPoint = parsed
-						hasForkPoint = true
-					}
-				}
+			payload, _ := rec["payload"].(object)
+			if !hasForkPoint && stringField(payload, "forked_from_id") != "" &&
+				!strings.EqualFold(stringField(payload, "history_mode"), "paginated") {
+				forkPoint, hasForkPoint = parseISO8601Time(cmp.Or(stringField(payload, "timestamp"), stringField(rec, "timestamp")))
 			}
 		case "event_msg", "response_item":
 			payload, _ := rec["payload"].(object)
@@ -246,7 +234,7 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 				switch stringField(payload, "role") {
 				case "user":
 					text := transcriptText(payload["content"], false)
-					if !isCodexInjectedPrompt(text) {
+					if !hasAnyPrefix(text, codexInjectedPrefixes) {
 						addTranscriptPrompt(&codexResponseUnits, text, stamp, "", "")
 					}
 				case "assistant":
@@ -290,11 +278,9 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 			}
 			stamp := stringField(rec, "timestamp")
 			msg, _ := rec["message"].(object)
-			var content any
+			content := rec["content"]
 			if msg != nil {
 				content = msg["content"]
-			} else {
-				content = rec["content"]
 			}
 			if recType == "assistant" {
 				setTranscriptAnswer(claudeUnits, transcriptText(content, true), stamp, "")
@@ -317,9 +303,7 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 			if !lastEvent.Interrupted && lastEvent.Answer == "" && lastResp.Answer != "" &&
 				normalizeWhitespace(lastEvent.Question) == normalizeWhitespace(lastResp.Question) {
 				lastEvent.Answer = lastResp.Answer
-				if lastEvent.AnswerTime == "" {
-					lastEvent.AnswerTime = lastResp.AnswerTime
-				}
+				lastEvent.AnswerTime = cmp.Or(lastEvent.AnswerTime, lastResp.AnswerTime)
 			}
 		}
 		return codexEventUnits
@@ -342,67 +326,48 @@ func selectTranscriptQA(units []transcriptQA, hintQuestion, stopAnswer, hintTurn
 	if len(units) == 0 {
 		return transcriptQA{}, transcriptFallback
 	}
-	if hintTurnID != "" {
-		for i := len(units) - 1; i >= 0; i-- {
-			u := units[i]
-			if u.TurnID != hintTurnID && u.MessageID != hintTurnID {
-				continue
-			}
-			if u.Interrupted || u.Question == "" {
-				return transcriptQA{}, transcriptSkip
-			}
-			if stopAnswer != "" {
-				if u.Answer == "" {
-					u.AnswerTime = ""
-				}
-				u.Answer = stopAnswer
-				return u, transcriptMatched
-			}
-			if u.Answer != "" {
-				if hintQuestion != "" {
-					u.Question = hintQuestion
-				}
-				return u, transcriptMatched
-			}
+	complete := func(unit transcriptQA) (transcriptQA, transcriptSelectStatus) {
+		if unit.Interrupted || unit.Question == "" || unit.Answer == "" && stopAnswer == "" {
 			return transcriptQA{}, transcriptSkip
 		}
+		if stopAnswer == "" {
+			unit.Question = cmp.Or(hintQuestion, unit.Question)
+		} else {
+			if unit.Answer == "" {
+				unit.AnswerTime = ""
+			}
+			unit.Answer = stopAnswer
+		}
+		return unit, transcriptMatched
+	}
+	if hintTurnID != "" {
+		for _, unit := range slices.Backward(units) {
+			if unit.TurnID == hintTurnID || unit.MessageID == hintTurnID {
+				return complete(unit)
+			}
+		}
+	}
+	mismatch := func(unit transcriptQA) bool {
+		return hintTurnID != "" && unit.TurnID != "" && unit.TurnID != hintTurnID
 	}
 	if stopAnswer != "" {
-		wantAns := normalizeWhitespace(stopAnswer)
-		for i := len(units) - 1; i >= 0; i-- {
-			u := units[i]
-			if hintTurnID != "" && u.TurnID != "" && u.TurnID != hintTurnID {
-				continue
-			}
-			if !u.Interrupted && u.Question != "" && u.Answer != "" && normalizeWhitespace(u.Answer) == wantAns {
-				u.Answer = stopAnswer
-				return u, transcriptMatched
+		want := normalizeWhitespace(stopAnswer)
+		for _, unit := range slices.Backward(units) {
+			if !mismatch(unit) && unit.Answer != "" && normalizeWhitespace(unit.Answer) == want {
+				if candidate, status := complete(unit); status == transcriptMatched {
+					return candidate, status
+				}
 			}
 		}
-		last := units[len(units)-1]
-		if hintTurnID != "" && last.TurnID != "" && last.TurnID != hintTurnID {
-			return transcriptQA{}, transcriptFallback
-		}
-		if last.Interrupted || last.Question == "" {
-			return transcriptQA{}, transcriptSkip
-		}
-		if last.Answer == "" {
-			last.AnswerTime = ""
-		}
-		last.Answer = stopAnswer
-		return last, transcriptMatched
 	}
 	last := units[len(units)-1]
-	if hintTurnID != "" && last.TurnID != "" && last.TurnID != hintTurnID {
+	if mismatch(last) {
+		if stopAnswer != "" {
+			return transcriptQA{}, transcriptFallback
+		}
 		return transcriptQA{}, transcriptSkip
 	}
-	if !last.Interrupted && last.Question != "" && last.Answer != "" {
-		if hintQuestion != "" {
-			last.Question = hintQuestion
-		}
-		return last, transcriptMatched
-	}
-	return transcriptQA{}, transcriptSkip
+	return complete(last)
 }
 
 func normalizeStopCapture(in object, sessionID string) (object, bool, error) {
@@ -446,11 +411,10 @@ func normalizeStopCapture(in object, sessionID string) (object, bool, error) {
 		fillQA(entry)
 		out["entry"] = entry
 	}
-	if stringField(out, "prompt_time") == "" && validRFC3339(qa.PromptTime) {
-		out["prompt_time"] = qa.PromptTime
-	}
-	if stringField(out, "time") == "" && validRFC3339(qa.AnswerTime) {
-		out["time"] = qa.AnswerTime
+	for key, stamp := range map[string]string{"prompt_time": qa.PromptTime, "time": qa.AnswerTime} {
+		if stringField(out, key) == "" && validRFC3339(stamp) {
+			out[key] = stamp
+		}
 	}
 	if stringField(out, "turn_id", "turnId") == "" && qa.TurnID != "" {
 		out["turn_id"] = qa.TurnID

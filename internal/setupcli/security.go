@@ -10,6 +10,7 @@ import (
 	"github.com/zwhu/memlane/core/setup"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
+	"github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/aiinstaller/cli"
 )
 
@@ -34,24 +35,16 @@ type runtimeConfig struct {
 
 var errUnsafePath = cli.ErrUnsafePath
 
-func checkPath(path string) error {
-	return cli.CheckPath(path)
-}
-
 func resolveSafePath(path string) (string, error) {
 	return cli.ResolveSafePath(path)
 }
 
-func readBoundedJSON(path string, dst any) error {
-	return cli.ReadBoundedJSON(path, dst)
-}
-
 func (cfg runtimeConfig) firstInstall() bool {
-	if cfg.First == nil || cfg.First.Schema != 1 || len(cfg.First.StoreID) != 32 || !filepath.IsAbs(cfg.Root) || checkPath(cfg.Root) != nil {
+	if cfg.First == nil || cfg.First.Schema != 1 || len(cfg.First.StoreID) != 32 || !filepath.IsAbs(cfg.Root) || cli.CheckPath(cfg.Root) != nil {
 		return false
 	}
 	var receipt bootstrap.StoreReceipt
-	return readBoundedJSON(filepath.Join(cfg.Root, "store-identity.json"), &receipt) == nil &&
+	return cli.ReadBoundedJSON(filepath.Join(cfg.Root, "store-identity.json"), &receipt) == nil &&
 		receipt.Schema == 1 && receipt.StorageInitialized &&
 		receipt.StoreID == cfg.First.StoreID &&
 		(cfg.OwnerTokenFile == "" || cfg.OwnerTokenFile == filepath.Join(cfg.Root, "owner.token"))
@@ -62,28 +55,25 @@ func (s *session) loadPaths() bool {
 	var err error
 	if s.configPath == "" {
 		s.configPath, err = s.DefaultConfigFn()
-		if err != nil {
-			s.block(ExitFatal, "config_path_unavailable")
+		if s.reject(err != nil, ExitFatal, "config_path_unavailable") {
 			return false
 		}
 	}
 	if s.root == "" {
 		s.root, err = s.DefaultComponentRootFn()
-		if err != nil {
-			s.block(ExitFatal, "component_root_unavailable")
+		if s.reject(err != nil, ExitFatal, "component_root_unavailable") {
 			return false
 		}
 	}
 	for _, path := range []*string{&s.configPath, &s.root} {
 		*path, err = resolveSafePath(*path)
-		if err != nil {
-			s.block(ExitFatal, "unsafe_local_path")
+		if s.reject(err != nil, ExitFatal, "unsafe_local_path") {
 			return false
 		}
 	}
 	s.Environment.ConfigPath = SanitizeString(s.configPath, s.HomeDir)
 	s.Environment.ComponentRoot = SanitizeString(s.root, s.HomeDir)
-	switch err := readBoundedJSON(s.configPath, &s.config); {
+	switch err := cli.ReadBoundedJSON(s.configPath, &s.config); {
 	case err == nil:
 		if s.config.StoreRoot != "" {
 			s.config.Root = s.config.StoreRoot
@@ -97,11 +87,10 @@ func (s *session) loadPaths() bool {
 			s.Environment.StoreMode = "ready"
 		}
 	case !errors.Is(err, os.ErrNotExist):
-		s.block(ExitFatal, "runtime_config_unreadable")
+		s.Block(ExitFatal, "runtime_config_unreadable")
 		return false
 	}
-	if s.Mode == "apply" && s.Environment.StoreMode == "external_readonly" {
-		s.block(ExitFatal, "non_first_install_config_read_only")
+	if s.reject(s.Mode == "apply" && s.Environment.StoreMode == "external_readonly", ExitFatal, "non_first_install_config_read_only") {
 		return false
 	}
 	if s.firstInstall() {
@@ -116,8 +105,7 @@ func (s *session) firstInstall() bool {
 
 func (s *session) loadSelections() bool {
 	sel, err := bootstrap.LoadSelections(s.root, s.configPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		s.block(ExitFatal, "component_selections_unreadable")
+	if s.reject(err != nil && !errors.Is(err, os.ErrNotExist), ExitFatal, "component_selections_unreadable") {
 		return false
 	}
 	filter := s.get("agent")
@@ -141,4 +129,17 @@ func diskFree(path string) (uint64, error) {
 		}
 		path = parent
 	}
+}
+
+var installerRedactors = []func(string) string{supervisor.RedactLogLine, controlplane.RedactSecretText}
+var installerLogLines = []string{"starting", "ready", "stopped", "Owned service groups exited; daily store released."}
+
+// SanitizeString is for display paths and known metadata.
+func SanitizeString(s string, home string, extraSecrets ...string) string {
+	return cli.SanitizeString(s, home, installerRedactors, extraSecrets...)
+}
+
+// SanitizeLogLine emits known launcher and service state messages.
+func SanitizeLogLine(line string, home string, extraSecrets ...string) string {
+	return cli.SanitizeLogLine(line, home, installerLogLines, installerRedactors, extraSecrets...)
 }

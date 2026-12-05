@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,9 +21,7 @@ import (
 func privateKey(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "agent.key")
-	if err := os.WriteFile(path, []byte("test-agent-key\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(path, []byte("test-agent-key\n"), 0o600))
 	return path
 }
 
@@ -82,9 +82,7 @@ func TestHookEvents(t *testing.T) {
 		host := tc.host
 		t.Run(host+"/"+tc.event, func(t *testing.T) {
 			out, err := Handle(context.Background(), host, tc.event, []byte("{"+scope+tc.fields+"}"), cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			if tc.path == "" {
 				if len(requests) != 0 || string(out) != "{}" {
 					t.Fatalf("unexpected operation: %s", out)
@@ -97,9 +95,7 @@ func TestHookEvents(t *testing.T) {
 				if host == HostAntigravity {
 					wantSession = "antigravity-session"
 				}
-				if got.path != tc.path || got.body["workspace"] != dir || got.body["session_id"] != wantSession {
-					t.Fatalf("%+v", got)
-				}
+				reject(t, got.path != tc.path || got.body["workspace"] != dir || got.body["session_id"] != wantSession, "%+v", got)
 				if tc.path == "/recall" {
 					if _, hasInclude := got.body["include_session_context"]; hasInclude ||
 						got.body["query"] != "question" || got.body["channel"] != "automatic" ||
@@ -117,18 +113,14 @@ func TestHookEvents(t *testing.T) {
 					case HostAntigravity:
 						outputKey = "injectSteps"
 					}
-					if !bytes.Contains(out, []byte(outputKey)) {
-						t.Fatalf("%s", out)
-					}
+					reject(t, !bytes.Contains(out, []byte(outputKey)), "%s", out)
 					return
 				}
 				want := "{}"
 				if host == HostPi && (tc.event == "capture" || tc.event == Stop || tc.event == SessionEnd) {
 					want = `{"status":"complete"}`
 				}
-				if string(out) != want || got.body["kind"] != tc.kind || got.body["host"] != CanonicalHost(host) {
-					t.Fatalf("%+v %s", got, out)
-				}
+				reject(t, string(out) != want || got.body["kind"] != tc.kind || got.body["host"] != CanonicalHost(host), "%+v %s", got, out)
 				content := got.body["content"].(object)
 				if _, err := time.Parse(time.RFC3339, content["time"].(string)); err != nil {
 					t.Fatal(err)
@@ -153,10 +145,10 @@ func TestHookEvents(t *testing.T) {
 				case SessionEnd:
 					select {
 					case endReq := <-requests:
-						if endReq.path != "/session-end" || endReq.body["workspace"] != dir ||
-							endReq.body["session_id"] != wantSession || endReq.body["host"] != CanonicalHost(host) {
-							t.Fatalf("unexpected /session-end request: %+v", endReq)
-						}
+						reject(t,
+							endReq.path != "/session-end" || endReq.body["workspace"] != dir ||
+								endReq.body["session_id"] != wantSession || endReq.body["host"] != CanonicalHost(host),
+							"unexpected /session-end request: %+v", endReq)
 					default:
 						t.Fatal("expected /session-end request after SessionEnd /ingest")
 					}
@@ -222,17 +214,13 @@ func TestCaptureQAPreservesDates(t *testing.T) {
 				fields["time"] = tc.eventTime
 			}
 			kind, _, content := capture(fields, Stop)
-			if kind != "capture_qa" {
-				t.Fatalf("kind = %q, want capture_qa", kind)
-			}
+			reject(t, kind != "capture_qa", "kind = %q, want capture_qa", kind)
 			if got := stringField(content, "prompt_time"); got != tc.promptTime {
 				t.Errorf("prompt_time = %q, want %q", got, tc.promptTime)
 			}
 			gotTime := stringField(content, "time")
 			capturedAt, err := time.Parse(time.RFC3339, gotTime)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			if tc.eventTime != "" && gotTime != tc.eventTime {
 				t.Errorf("time = %q, want %q", gotTime, tc.eventTime)
 			}
@@ -254,12 +242,95 @@ func TestCaptureQAPreservesDates(t *testing.T) {
 	}
 }
 
+func scopedPayload(t *testing.T, workspace, session string, fields object) []byte {
+	t.Helper()
+	if fields == nil {
+		fields = object{}
+	}
+	fields["cwd"], fields["session_id"] = workspace, session
+	return mustJSON(t, fields)
+}
+
+func hookGateway(t *testing.T, handler http.HandlerFunc) Config {
+	t.Helper()
+	return Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: privateKey(t), HTTPClient: localHandler(handler)}
+}
+
+type recordedHook struct {
+	path string
+	body object
+}
+
+func recordGateway(t *testing.T, response func(http.ResponseWriter, *http.Request)) (Config, chan recordedHook) {
+	t.Helper()
+	requests := make(chan recordedHook, 20)
+	cfg := hookGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		requests <- recordedHook{r.URL.Path, requireResult(decodeRequest(r)).ok(t)}
+		response(w, r)
+	})
+	return cfg, requests
+}
+
+func decodeRequest(r *http.Request) (object, error) {
+	var body object
+	err := json.NewDecoder(r.Body).Decode(&body)
+	return body, err
+}
+
+func ingestGateway(t *testing.T) (Config, chan object) {
+	t.Helper()
+	requests := make(chan object, 20)
+	cfg := hookGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ingest" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		requests <- requireResult(decodeRequest(r)).ok(t)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	return cfg, requests
+}
+
+func capturedHook(t *testing.T, host, event string, input []byte, cfg Config, requests chan object) object {
+	t.Helper()
+	neutralHook(t, host, event, input, cfg)
+	return receiveHook(t, requests)
+}
+
+func skippedHook[T any](t *testing.T, host, event string, input []byte, cfg Config, requests chan T) {
+	t.Helper()
+	neutralHook(t, host, event, input, cfg)
+	reject(t, len(requests) != 0, "%s %s forwarded %d unexpected requests", host, event, len(requests))
+}
+
+func runNeutralHook(t *testing.T, host, event string, input []byte, cfg Config) {
+	t.Helper()
+	var out bytes.Buffer
+	err := Run(context.Background(), host, event, bytes.NewReader(input), &out, cfg)
+	reject(t, err != nil || out.String() != neutral+"\n", "%s %s did not fail open: %q, %v", host, event, out.String(), err)
+}
+
+func neutralHook(t *testing.T, host, event string, input []byte, cfg Config) {
+	t.Helper()
+	out, err := Handle(context.Background(), host, event, input, cfg)
+	reject(t, err != nil || string(out) != neutral, "neutral %s %s: output=%q, err=%v", host, event, out, err)
+}
+
+func receiveHook[T any](t *testing.T, requests chan T) T {
+	t.Helper()
+	select {
+	case result := <-requests:
+		return result
+	default:
+		t.Fatal("expected a forwarded gateway request")
+		var zero T
+		return zero
+	}
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	return b
 }
 
@@ -267,16 +338,10 @@ func TestHookFailsOpen(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	key := privateKey(t)
 	symlink := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(key, symlink); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.Symlink(key, symlink))
 	loose := filepath.Join(t.TempDir(), "loose")
-	if err := os.WriteFile(loose, []byte("private"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(loose, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(loose, []byte("private"), 0o644))
+	requireOK(t, os.Chmod(loose, 0o644))
 	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("X-Api-Key") {
 		case "forbidden":
@@ -294,9 +359,7 @@ func TestHookFailsOpen(t *testing.T) {
 	})}
 	const gateway = "http://127.0.0.1:1234"
 	slow := filepath.Join(t.TempDir(), "slow")
-	if err := os.WriteFile(slow, []byte("slow"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(slow, []byte("slow"), 0o600))
 	keyWithContent := func(value string) string {
 		path := filepath.Join(t.TempDir(), "agent.key")
 		writeConfig(t, path, value)
@@ -375,66 +438,37 @@ func writeTranscriptJSONL(t *testing.T, lines ...string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "transcript.jsonl")
 	content := strings.Join(lines, "\n") + "\n"
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(path, []byte(content), 0o600))
 	return path
 }
 
 func TestAntigravityPreInvocation(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
 
-	type reqRec struct {
-		path string
-		body object
-	}
-	requests := make(chan reqRec, 10)
 	hitsBody := `{"hits":[{"title":"Memory","snippet":"Check boundaries first"}]}`
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- reqRec{r.URL.Path, body}
+	cfg, requests := recordGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if _, err := io.WriteString(w, hitsBody); err != nil {
 			t.Error(err)
 		}
 	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
 
 	t.Run("empty hits returns neutral object", func(t *testing.T) {
 		hitsBody = `{"hits":[]}`
 		defer func() { hitsBody = `{"hits":[{"title":"Memory","snippet":"Check boundaries first"}]}` }()
-		payload := mustJSON(t, object{
-			"conversationId": "antigravity-already-prefixed",
-			"cwd":            workspace,
-			"lastUserInput":  "Explain layout",
-		})
+		payload := agyPayload(t, workspace, "antigravity-already-prefixed", "", false, object{"lastUserInput": "Explain layout"})
 		out, err := Handle(context.Background(), HostAntigravity, PreInvocation, payload, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := <-requests
-		if got.body["session_id"] != "antigravity-already-prefixed" {
-			t.Fatalf("double-prefixed session_id: %v", got.body["session_id"])
-		}
+		requireOK(t, err)
+		got := receiveHook(t, requests)
+		reject(t, got.body["session_id"] != "antigravity-already-prefixed", "double-prefixed session_id: %v", got.body["session_id"])
 		if string(out) != "{}" {
 			t.Fatalf("expected {}, got %s", out)
 		}
 	})
 
 	t.Run("empty lastUserInput skips recall", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"conversationId": "conv-empty",
-			"cwd":            workspace,
-			"lastUserInput":  "   ",
-		})
-		out, err := Handle(context.Background(), HostAntigravity, PreInvocation, payload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("expected neutral skip, got out=%s err=%v reqs=%d", out, err, len(requests))
-		}
+		payload := agyPayload(t, workspace, "conv-empty", "", false, object{"lastUserInput": "   "})
+		skippedHook(t, HostAntigravity, PreInvocation, payload, cfg, requests)
 	})
 
 	t.Run("transcript deduplicates sub-invocation but recalls on new user turn", func(t *testing.T) {
@@ -442,17 +476,8 @@ func TestAntigravityPreInvocation(t *testing.T) {
 			`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Turn 1"}`,
 			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"id":"c1","name":"run_command"}]}`,
 		)
-		subPayload := mustJSON(t, object{
-			"conversationId": "conv-tr",
-			"cwd":            workspace,
-			"transcriptPath": transcript,
-			"lastUserInput":  "Turn 1",
-			"invocationNum":  1,
-		})
-		out, err := Handle(context.Background(), HostAntigravity, PreInvocation, subPayload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("expected skip when MODEL step exists after user turn, got out=%s err=%v reqs=%d", out, err, len(requests))
-		}
+		subPayload := agyPayload(t, workspace, "conv-tr", transcript, false, object{"lastUserInput": "Turn 1", "invocationNum": 1})
+		skippedHook(t, HostAntigravity, PreInvocation, subPayload, cfg, requests)
 
 		// New turn added to transcript with no MODEL step yet recalls even if invocationNum is 1.
 		transcript2 := writeTranscriptJSONL(t,
@@ -460,21 +485,11 @@ func TestAntigravityPreInvocation(t *testing.T) {
 			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done"}`,
 			`{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Turn 2"}`,
 		)
-		newTurnPayload := mustJSON(t, object{
-			"conversationId": "conv-tr",
-			"cwd":            workspace,
-			"transcriptPath": transcript2,
-			"lastUserInput":  "Turn 2",
-			"invocationNum":  1,
-		})
-		out, err = Handle(context.Background(), HostAntigravity, PreInvocation, newTurnPayload, cfg)
-		if err != nil || !bytes.Contains(out, []byte("injectSteps")) {
-			t.Fatalf("expected recall on fresh user turn, got out=%s err=%v", out, err)
-		}
-		got := <-requests
-		if got.body["query"] != "Turn 2" {
-			t.Fatalf("unexpected query: %+v", got.body)
-		}
+		newTurnPayload := agyPayload(t, workspace, "conv-tr", transcript2, false, object{"lastUserInput": "Turn 2", "invocationNum": 1})
+		out, err := Handle(context.Background(), HostAntigravity, PreInvocation, newTurnPayload, cfg)
+		reject(t, err != nil || !bytes.Contains(out, []byte("injectSteps")), "expected recall on fresh user turn, got out=%s err=%v", out, err)
+		got := receiveHook(t, requests)
+		reject(t, got.body["query"] != "Turn 2", "unexpected query: %+v", got.body)
 	})
 
 	t.Run("PreInvocation rejected for non-antigravity host", func(t *testing.T) {
@@ -488,105 +503,57 @@ func TestAntigravityPreInvocation(t *testing.T) {
 func TestAntigravityPostToolUse(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
-
-	requests := make(chan object, 10)
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ingest" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- body
-		w.WriteHeader(http.StatusAccepted)
-	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
-
-	t.Run("success toolCall", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"conversationId": "conv-tool",
-			"workspacePaths": []string{workspace},
-			"stepIdx":        5,
-			"toolCall": object{
-				"id":   "toolu_01",
-				"name": "run_command",
-				"args": object{"CommandLine": "npm test"},
-			},
-			"error": "",
-		})
-		out, err := Handle(context.Background(), HostAntigravity, PostToolUse, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		content := got["content"].(object)
-		params := content["method_params"].(object)
-		if got["kind"] != "capture_trace" || got["host"] != HostAntigravity ||
-			got["session_id"] != "antigravity-conv-tool" || got["workspace"] != workspace ||
-			got["message_id"] != "tool:toolu_01" || content["origin_function"] != "run_command" ||
-			content["status"] != "success" || params["CommandLine"] != "npm test" {
-			t.Fatalf("unexpected trace payload: %+v", got)
-		}
-	})
-
-	t.Run("error toolCall with stepIdx fallback", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"conversationId": "conv-tool",
-			"cwd":            workspace,
-			"stepIdx":        9,
-			"toolCall": object{
-				"name": "run_command",
-				"args": object{"CommandLine": "go test ./..."},
-			},
-			"error": "exit status 1",
-		})
-		out, err := Handle(context.Background(), HostAntigravity, PostToolUse, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		content := got["content"].(object)
-		if got["message_id"] != "tool:step:9" || content["status"] != "error" || content["method_return_value"] != "exit status 1" {
-			t.Fatalf("unexpected error trace: %+v", got)
-		}
-	})
-
-	t.Run("skips cognee and memlane tools", func(t *testing.T) {
-		for _, toolName := range []string{"cognee_recall", "memlane_remember"} {
-			payload := mustJSON(t, object{
-				"conversationId": "conv-tool",
-				"cwd":            workspace,
-				"stepIdx":        11,
-				"toolCall":       object{"id": "skip-1", "name": toolName, "args": object{}},
-			})
-			out, err := Handle(context.Background(), HostAntigravity, PostToolUse, payload, cfg)
-			if err != nil || string(out) != "{}" || len(requests) != 0 {
-				t.Fatalf("tool %s should be skipped: out=%s err=%v reqs=%d", toolName, out, err, len(requests))
+	cfg, requests := ingestGateway(t)
+	for _, tc := range []struct {
+		name, id, command, detail string
+		step                      int
+		workspacePaths            bool
+		want                      object
+	}{
+		{"success toolCall", "toolu_01", "npm test", "", 5, true, object{
+			"message_id": "tool:toolu_01", "kind": "capture_trace", "host": HostAntigravity,
+			"session_id": "antigravity-conv-tool", "workspace": workspace,
+			"content": object{"origin_function": "run_command", "status": "success", "method_params": object{"CommandLine": "npm test"}},
+		}},
+		{"error toolCall with stepIdx fallback", "", "go test ./...", "exit status 1", 9, false, object{
+			"message_id": "tool:step:9", "content": object{"status": "error", "method_return_value": "exit status 1"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := object{"name": "run_command", "args": object{"CommandLine": tc.command}}
+			if tc.id != "" {
+				call["id"] = tc.id
 			}
+			payload := agyPayload(t, workspace, "conv-tool", "", tc.workspacePaths, object{"stepIdx": tc.step, "toolCall": call, "error": tc.detail})
+			wantHookFields(t, capturedHook(t, HostAntigravity, PostToolUse, payload, cfg, requests), tc.want)
+		})
+	}
+	for _, toolName := range []string{"cognee_recall", "memlane_remember"} {
+		t.Run("self capture/"+toolName, func(t *testing.T) {
+			call := object{"id": "skip-1", "name": toolName, "args": object{}}
+			payload := agyPayload(t, workspace, "conv-tool", "", false, object{"stepIdx": 11, "toolCall": call})
+			skippedHook(t, HostAntigravity, PostToolUse, payload, cfg, requests)
+		})
+	}
+}
+
+func wantHookFields(t *testing.T, got, want object) {
+	t.Helper()
+	for _, key := range slices.Sorted(maps.Keys(want)) {
+		if child, ok := want[key].(object); ok {
+			fields, ok := got[key].(object)
+			reject(t, !ok, "%s: expected an object, got %#v", key, got[key])
+			wantHookFields(t, fields, child)
+		} else if !reflect.DeepEqual(got[key], want[key]) {
+			t.Fatalf("%s: got %#v, want %#v in %#v", key, got[key], want[key], got)
 		}
-	})
+	}
 }
 
 func TestAntigravityStopTranscript(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
-
-	requests := make(chan object, 10)
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ingest" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- body
-		w.WriteHeader(http.StatusAccepted)
-	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
+	cfg, requests := ingestGateway(t)
 
 	t.Run("multi-turn extracts latest completed turn deterministically", func(t *testing.T) {
 		transcript := writeTranscriptJSONL(t,
@@ -598,94 +565,68 @@ func TestAntigravityStopTranscript(t *testing.T) {
 			`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T07:10:08Z","content":"Second answer"}`,
 			`{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"IN_PROGRESS","content":"partial"}`,
 		)
-		payload := mustJSON(t, object{
-			"conversationId":    "conv-multi",
-			"workspacePaths":    []string{workspace},
-			"transcriptPath":    transcript,
-			"lastUserInput":     "Second question",
-			"terminationReason": "NO_TOOL_CALL",
-			"executionNum":      0,
-			"fullyIdle":         true,
-		})
+		payload := agyPayload(t, workspace, "conv-multi", transcript, true, object{"lastUserInput": "Second question", "terminationReason": "NO_TOOL_CALL", "executionNum": 0, "fullyIdle": true})
 		out1, err := Handle(context.Background(), HostAntigravity, Stop, payload, cfg)
 		if err != nil || string(out1) != "{}" {
 			t.Fatalf("out=%s err=%v", out1, err)
 		}
-		got1 := <-requests
+		got1 := receiveHook(t, requests)
 		out2, err := Handle(context.Background(), HostAntigravity, Stop, payload, cfg)
 		if err != nil || string(out2) != "{}" {
 			t.Fatalf("repeat out=%s err=%v", out2, err)
 		}
-		got2 := <-requests
+		got2 := receiveHook(t, requests)
 
 		content := got1["content"].(object)
-		if got1["kind"] != "capture_qa" || got1["host"] != HostAntigravity ||
-			got1["session_id"] != "antigravity-conv-multi" || got1["workspace"] != workspace ||
-			got1["message_id"] != "turn:conv-multi:2:5" ||
-			content["question"] != "Second question" || content["answer"] != "Second answer" ||
-			content["prompt_time"] != "2026-11-26T07:10:00Z" || content["time"] != "2026-11-26T07:10:08Z" {
-			t.Fatalf("unexpected capture_qa: %+v", got1)
-		}
-		if !reflect.DeepEqual(got1, got2) {
-			t.Fatalf("repeated Stop payloads diverged:\n1: %+v\n2: %+v", got1, got2)
-		}
+		reject(t,
+			got1["kind"] != "capture_qa" || got1["host"] != HostAntigravity ||
+				got1["session_id"] != "antigravity-conv-multi" || got1["workspace"] != workspace ||
+				got1["message_id"] != "turn:conv-multi:2:5" ||
+				content["question"] != "Second question" || content["answer"] != "Second answer" ||
+				content["prompt_time"] != "2026-11-26T07:10:00Z" || content["time"] != "2026-11-26T07:10:08Z",
+			"unexpected capture_qa: %+v", got1)
+		reject(t, !reflect.DeepEqual(got1, got2), "repeated Stop payloads diverged:\n1: %+v\n2: %+v", got1, got2)
 	})
 
-	t.Run("no-reply latest turn does not re-emit prior turn", func(t *testing.T) {
-		transcript := writeTranscriptJSONL(t,
-			`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Old Q"}`,
-			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Old A"}`,
-			`{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"New Q"}`,
-			`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"id":"t1","name":"run_command"}]}`,
-		)
-		payload := mustJSON(t, object{
-			"conversationId": "conv-noreply",
-			"cwd":            workspace,
-			"transcriptPath": transcript,
-			"lastUserInput":  "New Q",
+	for _, tc := range []struct {
+		name, session string
+		lines         []string
+		fields        object
+	}{
+		{
+			name: "unanswered latest turn does not re-emit prior turn", session: "conv-noreply",
+			lines: []string{
+				`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Old Q"}`,
+				`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Old A"}`,
+				`{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"New Q"}`,
+				`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"id":"t1","name":"run_command"}]}`,
+			},
+			fields: object{"lastUserInput": "New Q"},
+		},
+		{
+			name: "user canceled turn is skipped", session: "conv-cancel",
+			lines: []string{
+				agyUser(t, 0, "Run tests", nil),
+				agyAssistant(t, 1, "Starting tests...", nil),
+			},
+			fields: object{"terminationReason": "USER_CANCELED"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transcript := writeTranscriptJSONL(t, tc.lines...)
+			payload := agyPayload(t, workspace, tc.session, transcript, false, tc.fields)
+			skippedHook(t, HostAntigravity, Stop, payload, cfg, requests)
 		})
-		out, err := Handle(context.Background(), HostAntigravity, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("expected no capture for unanswered turn, out=%s err=%v reqs=%d", out, err, len(requests))
-		}
-	})
-
-	t.Run("user canceled turn is skipped", func(t *testing.T) {
-		transcript := writeTranscriptJSONL(t,
-			`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Run tests"}`,
-			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Starting tests..."}`,
-		)
-		payload := mustJSON(t, object{
-			"conversationId":    "conv-cancel",
-			"cwd":               workspace,
-			"transcriptPath":    transcript,
-			"terminationReason": "USER_CANCELED",
-		})
-		out, err := Handle(context.Background(), HostAntigravity, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("expected canceled turn skip, out=%s err=%v reqs=%d", out, err, len(requests))
-		}
-	})
+	}
 
 	t.Run("truncated user transcript falls back to lastUserInput", func(t *testing.T) {
 		transcript := writeTranscriptJSONL(t,
 			`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"short...<truncated>","truncated_fields":["content"]}`,
 			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Full reply"}`,
 		)
-		payload := mustJSON(t, object{
-			"conversationId": "conv-trunc",
-			"cwd":            workspace,
-			"transcriptPath": transcript,
-			"lastUserInput":  "Full untruncated user prompt",
-		})
-		out, err := Handle(context.Background(), HostAntigravity, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		if got["content"].(object)["question"] != "Full untruncated user prompt" {
-			t.Fatalf("expected untruncated question, got %+v", got)
-		}
+		payload := agyPayload(t, workspace, "conv-trunc", transcript, false, object{"lastUserInput": "Full untruncated user prompt"})
+		got := capturedHook(t, HostAntigravity, Stop, payload, cfg, requests)
+		reject(t, got["content"].(object)["question"] != "Full untruncated user prompt", "expected untruncated question, got %+v", got)
 	})
 
 	t.Run("oversized transcript reads bounded 1 MiB tail", func(t *testing.T) {
@@ -696,20 +637,10 @@ func TestAntigravityStopTranscript(t *testing.T) {
 			`{"step_index":10,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T08:00:00Z","content":"Tail Q"}`,
 			`{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T08:00:02Z","content":"Tail A"}`,
 		)
-		payload := mustJSON(t, object{
-			"conversationId": "conv-large",
-			"cwd":            workspace,
-			"transcriptPath": transcript,
-		})
-		out, err := Handle(context.Background(), HostAntigravity, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
+		payload := agyPayload(t, workspace, "conv-large", transcript, false, nil)
+		got := capturedHook(t, HostAntigravity, Stop, payload, cfg, requests)
 		content := got["content"].(object)
-		if got["message_id"] != "turn:conv-large:10:11" || content["question"] != "Tail Q" || content["answer"] != "Tail A" {
-			t.Fatalf("unexpected tail extraction: %+v", got)
-		}
+		reject(t, got["message_id"] != "turn:conv-large:10:11" || content["question"] != "Tail Q" || content["answer"] != "Tail A", "unexpected tail extraction: %+v", got)
 	})
 
 	t.Run("symlink transcript is rejected and Run fails open", func(t *testing.T) {
@@ -718,45 +649,23 @@ func TestAntigravityStopTranscript(t *testing.T) {
 			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Secret A"}`,
 		)
 		linkPath := filepath.Join(t.TempDir(), "link.jsonl")
-		if err := os.Symlink(realFile, linkPath); err != nil {
-			t.Fatal(err)
-		}
-		payload := mustJSON(t, object{
-			"conversationId": "conv-sym",
-			"cwd":            workspace,
-			"transcriptPath": linkPath,
-		})
+		requireOK(t, os.Symlink(realFile, linkPath))
+		payload := agyPayload(t, workspace, "conv-sym", linkPath, false, nil)
 		if _, err := Handle(context.Background(), HostAntigravity, Stop, payload, cfg); !errors.Is(err, ErrInput) {
 			t.Fatalf("expected ErrInput for symlink transcript, got %v", err)
 		}
-		var out bytes.Buffer
-		if err := Run(context.Background(), HostAntigravity, Stop, bytes.NewReader(payload), &out, cfg); err != nil || out.String() != "{}\n" {
-			t.Fatalf("Run did not fail open: out=%q err=%v", out.String(), err)
-		}
-		if len(requests) != 0 {
-			t.Fatalf("symlink transcript must never forward to gateway, got %d requests", len(requests))
-		}
+		runNeutralHook(t, HostAntigravity, Stop, payload, cfg)
+		reject(t, len(requests) != 0, "symlink transcript must never forward to gateway, got %d requests", len(requests))
 	})
 
 	t.Run("directory transcript is rejected and missing transcript is neutral", func(t *testing.T) {
-		dirPayload := mustJSON(t, object{
-			"conversationId": "conv-dir",
-			"cwd":            workspace,
-			"transcriptPath": t.TempDir(),
-		})
+		dirPayload := agyPayload(t, workspace, "conv-dir", t.TempDir(), false, nil)
 		if _, err := Handle(context.Background(), HostAntigravity, Stop, dirPayload, cfg); !errors.Is(err, ErrInput) {
 			t.Fatalf("expected ErrInput for directory transcript, got %v", err)
 		}
 
-		missingPayload := mustJSON(t, object{
-			"conversationId": "conv-missing",
-			"cwd":            workspace,
-			"transcriptPath": filepath.Join(t.TempDir(), "does-not-exist.jsonl"),
-		})
-		out, err := Handle(context.Background(), HostAntigravity, Stop, missingPayload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("expected neutral for missing transcript, out=%s err=%v reqs=%d", out, err, len(requests))
-		}
+		missingPayload := agyPayload(t, workspace, "conv-missing", filepath.Join(t.TempDir(), "does-not-exist.jsonl"), false, nil)
+		skippedHook(t, HostAntigravity, Stop, missingPayload, cfg, requests)
 	})
 }
 
@@ -810,15 +719,9 @@ func TestDefaultHookTimeouts(t *testing.T) {
 				return w.Result(), nil
 			})}
 			cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client, Timeout: tc.explicit}
-			if _, err := Handle(context.Background(), HostAntigravity, tc.event, mustJSON(t, tc.payload), cfg); err != nil {
-				t.Fatal(err)
-			}
-			if !hasDeadline {
-				t.Fatal("expected request context deadline")
-			}
-			if remaining < tc.minBudget || remaining > tc.maxBudget {
-				t.Fatalf("deadline remaining=%v, want in [%v, %v]", remaining, tc.minBudget, tc.maxBudget)
-			}
+			requireResult(Handle(context.Background(), HostAntigravity, tc.event, mustJSON(t, tc.payload), cfg)).ok(t)
+			reject(t, !hasDeadline, "expected request context deadline")
+			reject(t, remaining < tc.minBudget || remaining > tc.maxBudget, "deadline remaining=%v, want in [%v, %v]", remaining, tc.minBudget, tc.maxBudget)
 		})
 	}
 }
@@ -826,7 +729,6 @@ func TestDefaultHookTimeouts(t *testing.T) {
 func TestAntigravityXMLWrapperStripping(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
 
 	for _, tc := range []struct {
 		name string
@@ -871,17 +773,7 @@ func TestAntigravityXMLWrapperStripping(t *testing.T) {
 		})
 	}
 
-	type reqRec struct {
-		path string
-		body object
-	}
-	requests := make(chan reqRec, 10)
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- reqRec{r.URL.Path, body}
+	cfg, requests := recordGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/recall" {
 			if _, err := io.WriteString(w, `{"hits":[{"title":"Rule","snippet":"Strip wrappers"}]}`); err != nil {
 				t.Error(err)
@@ -890,7 +782,6 @@ func TestAntigravityXMLWrapperStripping(t *testing.T) {
 			w.WriteHeader(http.StatusAccepted)
 		}
 	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
 
 	wrappedTurn1 := "<USER_REQUEST>\n为什么下午的对话没记录\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-26T15:30:38+08:00.\n</ADDITIONAL_METADATA>"
 	wrappedTurn2 := "<USER_REQUEST>\n再查一下 hook 日志\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-26T15:35:00+08:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nfast=1\n</USER_SETTINGS_CHANGE>"
@@ -898,366 +789,205 @@ func TestAntigravityXMLWrapperStripping(t *testing.T) {
 	t.Run("PreInvocation strips query and matches wrapped transcript consistently", func(t *testing.T) {
 		// Transcript has wrapped USER_INPUT followed by MODEL -> plain lastUserInput must match and skip recall.
 		transcriptAnswered := writeTranscriptJSONL(t,
-			string(mustJSON(t, object{
-				"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-				"content": wrappedTurn1,
-			})),
-			string(mustJSON(t, object{
-				"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-				"tool_calls": []any{object{"id": "t1", "name": "run_command"}},
-			})),
+			agyUser(t, 0, wrappedTurn1, nil),
+			agyAssistant(t, 1, "", object{"tool_calls": []any{object{"id": "t1", "name": "run_command"}}}),
 		)
-		skipPayload := mustJSON(t, object{
-			"conversationId": "conv-xml-recall",
-			"cwd":            workspace,
-			"transcriptPath": transcriptAnswered,
-			"lastUserInput":  "为什么下午的对话没记录",
-			"invocationNum":  1,
-		})
-		out, err := Handle(context.Background(), HostAntigravity, PreInvocation, skipPayload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("expected skip when wrapped transcript matches plain lastUserInput, got out=%s err=%v reqs=%d", out, err, len(requests))
-		}
+		skipPayload := agyPayload(t, workspace, "conv-xml-recall", transcriptAnswered, false, object{"lastUserInput": "为什么下午的对话没记录", "invocationNum": 1})
+		skippedHook(t, HostAntigravity, PreInvocation, skipPayload, cfg, requests)
 
 		// Fresh wrapped turn with no MODEL step yet -> wrapped lastUserInput recalls with stripped query.
 		transcriptFresh := writeTranscriptJSONL(t,
-			string(mustJSON(t, object{
-				"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-				"content": wrappedTurn1,
-			})),
-			string(mustJSON(t, object{
-				"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-				"content": "Done",
-			})),
-			string(mustJSON(t, object{
-				"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-				"content": wrappedTurn2,
-			})),
+			agyUser(t, 0, wrappedTurn1, nil),
+			agyAssistant(t, 1, "Done", nil),
+			agyUser(t, 2, wrappedTurn2, nil),
 		)
-		recallPayload := mustJSON(t, object{
-			"conversationId": "conv-xml-recall",
-			"cwd":            workspace,
-			"transcriptPath": transcriptFresh,
-			"lastUserInput":  wrappedTurn2,
-			"invocationNum":  2,
-		})
-		out, err = Handle(context.Background(), HostAntigravity, PreInvocation, recallPayload, cfg)
-		if err != nil || !bytes.Contains(out, []byte("injectSteps")) {
-			t.Fatalf("expected recall on fresh wrapped turn, got out=%s err=%v", out, err)
-		}
-		got := <-requests
-		if got.path != "/recall" || got.body["query"] != "再查一下 hook 日志" {
-			t.Fatalf("unexpected recall query: %+v", got)
-		}
+		recallPayload := agyPayload(t, workspace, "conv-xml-recall", transcriptFresh, false, object{"lastUserInput": wrappedTurn2, "invocationNum": 2})
+		out, err := Handle(context.Background(), HostAntigravity, PreInvocation, recallPayload, cfg)
+		reject(t, err != nil || !bytes.Contains(out, []byte("injectSteps")), "expected recall on fresh wrapped turn, got out=%s err=%v", out, err)
+		got := receiveHook(t, requests)
+		reject(t, got.path != "/recall" || got.body["query"] != "再查一下 hook 日志", "unexpected recall query: %+v", got)
 	})
+}
+
+func agyPayload(t *testing.T, workspace, session, transcript string, workspacePaths bool, fields object) []byte {
+	t.Helper()
+	if fields == nil {
+		fields = object{}
+	}
+	fields["conversationId"] = session
+	if workspacePaths {
+		fields["workspacePaths"] = []string{workspace}
+	} else {
+		fields["cwd"] = workspace
+	}
+	if transcript != "" {
+		fields["transcriptPath"] = transcript
+	}
+	return mustJSON(t, fields)
+}
+
+func agyUser(t *testing.T, step int, content string, extra object) string {
+	return agyRecord(t, step, "USER_EXPLICIT", "USER_INPUT", content, extra)
+}
+
+func agyAssistant(t *testing.T, step int, content string, extra object) string {
+	return agyRecord(t, step, "MODEL", "PLANNER_RESPONSE", content, extra)
+}
+
+func agySystem(t *testing.T, step int, content string, extra object) string {
+	return agyRecord(t, step, "SYSTEM", "SYSTEM_MESSAGE", content, extra)
+}
+
+func agyRecord(t *testing.T, step int, source, kind, content string, fields object) string {
+	t.Helper()
+	if fields == nil {
+		fields = object{}
+	}
+	fields["step_index"], fields["source"], fields["type"], fields["status"] = step, source, kind, "DONE"
+	if content != "" {
+		fields["content"] = content
+	}
+	return string(mustJSON(t, fields))
 }
 
 func writeBrainTranscript(t *testing.T, brainRoot, convID string, lines ...string) string {
 	t.Helper()
 	dir := filepath.Join(brainRoot, convID, ".system_generated", "logs")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.MkdirAll(dir, 0o700))
 	path := filepath.Join(dir, "transcript.jsonl")
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
 	return path
 }
 
 func TestAntigravityParentLinkage(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
-
-	requests := make(chan object, 20)
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ingest" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- body
-		w.WriteHeader(http.StatusAccepted)
-	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
+	cfg, requests := ingestGateway(t)
 
 	const parentUUID = "557aa2c8-1b54-4330-9577-e535cf0cfd97"
 	const workerUUID = "18b4bf18-cc50-42c7-901d-7d837e901309"
 	const memberOnlyUUID = "64805579-8d2f-4fb8-88a2-08400e59f5dd"
 	const subagentUUID = "8637694b-fd95-4830-ac3a-08f2e66b9050"
 
-	t.Run("swarm worker detected from sender and for @role in PostToolUse and Stop", func(t *testing.T) {
-		brainRoot := t.TempDir()
-		transcript := writeBrainTranscript(t, brainRoot, workerUUID,
-			string(mustJSON(t, object{
-				"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
-				"content": "The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:40:13Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #3\n</SYSTEM_MESSAGE>",
-			})),
-			string(mustJSON(t, object{
-				"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
-				"content": "The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:40:13Z sender=" + parentUUID + " priority=MESSAGE_PRIORITY_HIGH content=You have just started. Your assignment (recorded on the board as #3 for @verifier):\n\nInspect runtime layout.\n</SYSTEM_MESSAGE>",
-			})),
-			string(mustJSON(t, object{
-				"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-				"content": "Starting reconnaissance.",
-			})),
-		)
-
-		toolPayload := mustJSON(t, object{
-			"conversationId": workerUUID,
-			"workspacePaths": []string{workspace},
-			"transcriptPath": transcript,
-			"stepIdx":        3,
-			"toolCall":       object{"id": "toolu_w1", "name": "run_command", "args": object{"CommandLine": "git status"}},
+	type captureCase struct {
+		event  string
+		fields object
+	}
+	tool := func(id, name string, args object) captureCase {
+		return captureCase{PostToolUse, object{"toolCall": object{"id": id, "name": name, "args": args}}}
+	}
+	workerTool := tool("toolu_w1", "run_command", object{"CommandLine": "git status"})
+	workerTool.fields["stepIdx"] = 3
+	explicitTool, selfTool := tool("toolu_e1", "read_file", object{}), tool("toolu_e2", "read_file", object{})
+	explicitTool.fields["parentConversationId"], explicitTool.fields["subagentRole"] = parentUUID, "custom-reviewer"
+	selfTool.fields["parentConversationId"], selfTool.fields["subagent_role"] = "antigravity-"+workerUUID, "verifier"
+	for _, tc := range []struct {
+		name, session, role string
+		lines               []string
+		captures            []captureCase
+		workspacePaths      bool
+	}{
+		{
+			name: "sender and assignment supply swarm parent and role", session: workerUUID, role: "verifier",
+			workspacePaths: true,
+			lines: []string{
+				agySystem(t, 0, "The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:40:13Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #3\n</SYSTEM_MESSAGE>", nil),
+				agySystem(t, 1, "The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:40:13Z sender="+parentUUID+" priority=MESSAGE_PRIORITY_HIGH content=You have just started. Your assignment (recorded on the board as #3 for @verifier):\n\nInspect runtime layout.\n</SYSTEM_MESSAGE>", nil),
+				agyAssistant(t, 2, "Starting reconnaissance.", nil),
+			},
+			captures: []captureCase{workerTool, {Stop, object{"question": "Verify hooks", "answer": "All checks passed"}}},
+		},
+		{
+			name: "parent members file supplies worker role", session: memberOnlyUUID, role: "hook-adapter",
+			lines:    []string{agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:40:13Z sender="+parentUUID+" priority=MESSAGE_PRIORITY_HIGH content=Implement Antigravity hooks.\n</SYSTEM_MESSAGE>", nil)},
+			captures: []captureCase{tool("toolu_m1", "edit_file", object{})},
+		},
+		{
+			name: "ordinary worker gets default subagent role", session: subagentUUID, role: "subagent",
+			lines:    []string{agySystem(t, 0, "The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-25T14:20:13Z sender="+parentUUID+" priority=MESSAGE_PRIORITY_HIGH content=Perform read-only code review.\n</SYSTEM_MESSAGE>", nil)},
+			captures: []captureCase{tool("toolu_s1", "read_file", object{})},
+		},
+		{name: "explicit parent and role", session: workerUUID, role: "custom-reviewer", captures: []captureCase{explicitTool}},
+		{name: "explicit self-parent rejected", session: workerUUID, captures: []captureCase{selfTool}},
+		{
+			name: "transcript self-parent and task sender ignored", session: workerUUID,
+			lines: []string{
+				agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:40:13Z sender="+workerUUID+" priority=MESSAGE_PRIORITY_HIGH content=self message\n</SYSTEM_MESSAGE>", nil),
+				agySystem(t, 1, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:43:12Z sender="+parentUUID+"/task-6 priority=MESSAGE_PRIORITY_HIGH content=[monitor] tick\n</SYSTEM_MESSAGE>", nil),
+			},
+			captures: []captureCase{tool("toolu_self", "read_file", object{})},
+		},
+		{
+			name: "subagent reply after user prompt leaves parent unlinked", session: parentUUID,
+			lines: []string{
+				agyUser(t, 0, "<USER_REQUEST>\nRun parallel checks\n</USER_REQUEST>", nil),
+				agyAssistant(t, 1, "Spawning subagent.", nil),
+				agySystem(t, 2, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:45:00Z sender="+subagentUUID+" priority=MESSAGE_PRIORITY_HIGH content=Subagent finished\n</SYSTEM_MESSAGE>", nil),
+			},
+			captures: []captureCase{tool("toolu_top", "run_command", object{})},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var transcript string
+			if len(tc.lines) != 0 {
+				brainRoot := t.TempDir()
+				transcript = writeBrainTranscript(t, brainRoot, tc.session, tc.lines...)
+				if tc.session == memberOnlyUUID {
+					dir := filepath.Join(brainRoot, parentUUID, ".system_generated", "swarm")
+					requireOK(t, os.MkdirAll(dir, 0o700))
+					writeConfig(t, filepath.Join(dir, "members.json"), `{"title":"Swarm","members":{"coordinator":{"conversation_id":"`+parentUUID+`","role":"coordinator"},"hook-adapter":{"conversation_id":"`+memberOnlyUUID+`","role":"worker"}}}`)
+				}
+			}
+			for _, capture := range tc.captures {
+				input := agyPayload(t, workspace, tc.session, transcript, tc.workspacePaths, capture.fields)
+				got := capturedHook(t, HostAntigravity, capture.event, input, cfg, requests)
+				parent, hasParent := got["parent_session_id"]
+				role, hasRole := got["subagent_role"]
+				if tc.role == "" {
+					reject(t, hasParent || hasRole, "%s: unexpected parent linkage: %+v", capture.event, got)
+				} else {
+					reject(t, parent != "antigravity-"+parentUUID || role != tc.role, "%s: unexpected parent linkage: %+v", capture.event, got)
+				}
+			}
 		})
-		if out, err := Handle(context.Background(), HostAntigravity, PostToolUse, toolPayload, cfg); err != nil || string(out) != "{}" {
-			t.Fatalf("PostToolUse failed: out=%s err=%v", out, err)
-		}
-		gotTool := <-requests
-		if gotTool["parent_session_id"] != "antigravity-"+parentUUID || gotTool["subagent_role"] != "verifier" {
-			t.Fatalf("unexpected tool parent linkage: %+v", gotTool)
-		}
-
-		stopPayload := mustJSON(t, object{
-			"conversationId": workerUUID,
-			"workspacePaths": []string{workspace},
-			"transcriptPath": transcript,
-			"question":       "Verify hooks",
-			"answer":         "All checks passed",
-		})
-		if out, err := Handle(context.Background(), HostAntigravity, Stop, stopPayload, cfg); err != nil || string(out) != "{}" {
-			t.Fatalf("Stop failed: out=%s err=%v", out, err)
-		}
-		gotStop := <-requests
-		if gotStop["parent_session_id"] != "antigravity-"+parentUUID || gotStop["subagent_role"] != "verifier" {
-			t.Fatalf("unexpected stop parent linkage: %+v", gotStop)
-		}
-	})
-
-	t.Run("swarm member role falls back to parent members.json lookup", func(t *testing.T) {
-		brainRoot := t.TempDir()
-		swarmDir := filepath.Join(brainRoot, parentUUID, ".system_generated", "swarm")
-		if err := os.MkdirAll(swarmDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		membersJSON := `{"title":"Swarm","members":{"coordinator":{"conversation_id":"` + parentUUID + `","role":"coordinator"},"hook-adapter":{"conversation_id":"` + memberOnlyUUID + `","role":"worker"}}}`
-		if err := os.WriteFile(filepath.Join(swarmDir, "members.json"), []byte(membersJSON), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		transcript := writeBrainTranscript(t, brainRoot, memberOnlyUUID,
-			string(mustJSON(t, object{
-				"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
-				"content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:40:13Z sender=" + parentUUID + " priority=MESSAGE_PRIORITY_HIGH content=Implement Antigravity hooks.\n</SYSTEM_MESSAGE>",
-			})),
-		)
-		payload := mustJSON(t, object{
-			"conversationId": memberOnlyUUID,
-			"cwd":            workspace,
-			"transcriptPath": transcript,
-			"toolCall":       object{"id": "toolu_m1", "name": "edit_file", "args": object{}},
-		})
-		if out, err := Handle(context.Background(), HostAntigravity, PostToolUse, payload, cfg); err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		if got["parent_session_id"] != "antigravity-"+parentUUID || got["subagent_role"] != "hook-adapter" {
-			t.Fatalf("expected members.json role hook-adapter, got %+v", got)
-		}
-	})
-
-	t.Run("regular invoke_subagent falls back to subagent role", func(t *testing.T) {
-		brainRoot := t.TempDir()
-		transcript := writeBrainTranscript(t, brainRoot, subagentUUID,
-			string(mustJSON(t, object{
-				"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
-				"content": "The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-25T14:20:13Z sender=" + parentUUID + " priority=MESSAGE_PRIORITY_HIGH content=Perform read-only code review.\n</SYSTEM_MESSAGE>",
-			})),
-		)
-		payload := mustJSON(t, object{
-			"conversationId": subagentUUID,
-			"cwd":            workspace,
-			"transcriptPath": transcript,
-			"toolCall":       object{"id": "toolu_s1", "name": "read_file", "args": object{}},
-		})
-		if out, err := Handle(context.Background(), HostAntigravity, PostToolUse, payload, cfg); err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		if got["parent_session_id"] != "antigravity-"+parentUUID || got["subagent_role"] != "subagent" {
-			t.Fatalf("expected subagent linkage, got %+v", got)
-		}
-	})
-
-	t.Run("explicit payload fields take precedence and reject self-parenting", func(t *testing.T) {
-		explicitPayload := mustJSON(t, object{
-			"conversationId":       workerUUID,
-			"parentConversationId": parentUUID,
-			"subagentRole":         "custom-reviewer",
-			"cwd":                  workspace,
-			"toolCall":             object{"id": "toolu_e1", "name": "read_file", "args": object{}},
-		})
-		if out, err := Handle(context.Background(), HostAntigravity, PostToolUse, explicitPayload, cfg); err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		if got["parent_session_id"] != "antigravity-"+parentUUID || got["subagent_role"] != "custom-reviewer" {
-			t.Fatalf("unexpected explicit parent linkage: %+v", got)
-		}
-
-		selfPayload := mustJSON(t, object{
-			"conversationId":       workerUUID,
-			"parentConversationId": "antigravity-" + workerUUID,
-			"subagent_role":        "verifier",
-			"cwd":                  workspace,
-			"toolCall":             object{"id": "toolu_e2", "name": "read_file", "args": object{}},
-		})
-		if out, err := Handle(context.Background(), HostAntigravity, PostToolUse, selfPayload, cfg); err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		gotSelf := <-requests
-		if _, hasParent := gotSelf["parent_session_id"]; hasParent {
-			t.Fatalf("self-parent must be rejected, got %+v", gotSelf)
-		}
-		if _, hasRole := gotSelf["subagent_role"]; hasRole {
-			t.Fatalf("self-parent must not attach subagent_role, got %+v", gotSelf)
-		}
-	})
-
-	t.Run("transcript self-parent and task sender are ignored", func(t *testing.T) {
-		brainRoot := t.TempDir()
-		transcript := writeBrainTranscript(t, brainRoot, workerUUID,
-			string(mustJSON(t, object{
-				"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
-				"content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:40:13Z sender=" + workerUUID + " priority=MESSAGE_PRIORITY_HIGH content=self message\n</SYSTEM_MESSAGE>",
-			})),
-			string(mustJSON(t, object{
-				"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
-				"content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:43:12Z sender=" + parentUUID + "/task-6 priority=MESSAGE_PRIORITY_HIGH content=[monitor] tick\n</SYSTEM_MESSAGE>",
-			})),
-		)
-		payload := mustJSON(t, object{
-			"conversationId": workerUUID,
-			"cwd":            workspace,
-			"transcriptPath": transcript,
-			"toolCall":       object{"id": "toolu_self", "name": "read_file", "args": object{}},
-		})
-		if out, err := Handle(context.Background(), HostAntigravity, PostToolUse, payload, cfg); err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		if _, hasParent := got["parent_session_id"]; hasParent {
-			t.Fatalf("self/task sender must not produce parent_session_id: %+v", got)
-		}
-	})
-
-	t.Run("non-subagent parent session with later subagent reply emits no parent_session_id", func(t *testing.T) {
-		brainRoot := t.TempDir()
-		transcript := writeBrainTranscript(t, brainRoot, parentUUID,
-			string(mustJSON(t, object{
-				"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-				"content": "<USER_REQUEST>\nRun parallel checks\n</USER_REQUEST>",
-			})),
-			string(mustJSON(t, object{
-				"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-				"content": "Spawning subagent.",
-			})),
-			string(mustJSON(t, object{
-				"step_index": 2, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
-				"content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T07:45:00Z sender=" + subagentUUID + " priority=MESSAGE_PRIORITY_HIGH content=Subagent finished\n</SYSTEM_MESSAGE>",
-			})),
-		)
-		payload := mustJSON(t, object{
-			"conversationId": parentUUID,
-			"cwd":            workspace,
-			"transcriptPath": transcript,
-			"toolCall":       object{"id": "toolu_top", "name": "run_command", "args": object{}},
-		})
-		if out, err := Handle(context.Background(), HostAntigravity, PostToolUse, payload, cfg); err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		if _, hasParent := got["parent_session_id"]; hasParent {
-			t.Fatalf("top-level session must not emit parent_session_id: %+v", got)
-		}
-		if _, hasRole := got["subagent_role"]; hasRole {
-			t.Fatalf("top-level session must not emit subagent_role: %+v", got)
-		}
-	})
+	}
 
 	t.Run("symlink transcript and symlink members.json are rejected", func(t *testing.T) {
 		brainRoot := t.TempDir()
 		realTranscript := writeBrainTranscript(t, brainRoot, workerUUID,
-			string(mustJSON(t, object{
-				"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
-				"content": "<SYSTEM_MESSAGE>\n[Message] sender=" + parentUUID + " content=task\n</SYSTEM_MESSAGE>",
-			})),
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] sender="+parentUUID+" content=task\n</SYSTEM_MESSAGE>", nil),
 		)
 		linkTranscript := filepath.Join(t.TempDir(), "transcript-link.jsonl")
-		if err := os.Symlink(realTranscript, linkTranscript); err != nil {
-			t.Fatal(err)
-		}
-		symPayload := mustJSON(t, object{
-			"conversationId": workerUUID,
-			"cwd":            workspace,
-			"transcriptPath": linkTranscript,
-			"toolCall":       object{"id": "toolu_sym1", "name": "run_command", "args": object{}},
-		})
+		requireOK(t, os.Symlink(realTranscript, linkTranscript))
+		symPayload := agyPayload(t, workspace, workerUUID, linkTranscript, false, object{"toolCall": object{"id": "toolu_sym1", "name": "run_command", "args": object{}}})
 		if _, err := Handle(context.Background(), HostAntigravity, PostToolUse, symPayload, cfg); !errors.Is(err, ErrInput) {
 			t.Fatalf("expected ErrInput for symlink transcript in PostToolUse, got %v", err)
 		}
 
 		// Symlink members.json
 		swarmDir := filepath.Join(brainRoot, parentUUID, ".system_generated", "swarm")
-		if err := os.MkdirAll(swarmDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, os.MkdirAll(swarmDir, 0o700))
 		outside := filepath.Join(t.TempDir(), "outside.json")
-		if err := os.WriteFile(outside, []byte(`{"members":{"leaked":{"conversation_id":"`+workerUUID+`"}}}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(outside, filepath.Join(swarmDir, "members.json")); err != nil {
-			t.Fatal(err)
-		}
-		symMembersPayload := mustJSON(t, object{
-			"conversationId": workerUUID,
-			"cwd":            workspace,
-			"transcriptPath": realTranscript,
-			"toolCall":       object{"id": "toolu_sym2", "name": "run_command", "args": object{}},
-		})
+		requireOK(t, os.WriteFile(outside, []byte(`{"members":{"leaked":{"conversation_id":"`+workerUUID+`"}}}`), 0o600))
+		requireOK(t, os.Symlink(outside, filepath.Join(swarmDir, "members.json")))
+		symMembersPayload := agyPayload(t, workspace, workerUUID, realTranscript, false, object{"toolCall": object{"id": "toolu_sym2", "name": "run_command", "args": object{}}})
 		if _, err := Handle(context.Background(), HostAntigravity, PostToolUse, symMembersPayload, cfg); !errors.Is(err, ErrInput) {
 			t.Fatalf("expected ErrInput for symlink members.json, got %v", err)
 		}
-		if len(requests) != 0 {
-			t.Fatalf("symlink inputs must never forward to gateway, got %d requests", len(requests))
-		}
+		reject(t, len(requests) != 0, "symlink inputs must never forward to gateway, got %d requests", len(requests))
 	})
 }
 
 func TestHybridRecallContextAndHitsFallback(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
 
-	type reqRec struct {
-		path string
-		body object
-	}
-	requests := make(chan reqRec, 20)
 	responseBody := `{"context":"## Project Memory\n- Prefer hybrid context","hits":[{"title":"Legacy","snippet":"Should not override"}]}`
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- reqRec{r.URL.Path, body}
+	cfg, requests := recordGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if _, err := io.WriteString(w, responseBody); err != nil {
 			t.Error(err)
 		}
 	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
 
 	for _, tc := range []struct {
 		name  string
@@ -1281,9 +1011,7 @@ func TestHybridRecallContextAndHitsFallback(t *testing.T) {
 				if err := json.Unmarshal(out, &doc); err != nil {
 					t.Fatalf("invalid json %s: %v", out, err)
 				}
-				if doc.HookSpecificOutput.HookEventName != UserPromptSubmit || doc.HookSpecificOutput.AdditionalContext != want {
-					t.Fatalf("got %+v, want %q", doc.HookSpecificOutput, want)
-				}
+				reject(t, doc.HookSpecificOutput.HookEventName != UserPromptSubmit || doc.HookSpecificOutput.AdditionalContext != want, "got %+v, want %q", doc.HookSpecificOutput, want)
 			},
 		},
 		{
@@ -1302,9 +1030,7 @@ func TestHybridRecallContextAndHitsFallback(t *testing.T) {
 				if err := json.Unmarshal(out, &doc); err != nil {
 					t.Fatalf("invalid json %s: %v", out, err)
 				}
-				if len(doc.InjectSteps) != 1 || doc.InjectSteps[0].SystemMessage.SystemMessage != want {
-					t.Fatalf("got %+v, want %q", doc.InjectSteps, want)
-				}
+				reject(t, len(doc.InjectSteps) != 1 || doc.InjectSteps[0].SystemMessage.SystemMessage != want, "got %+v, want %q", doc.InjectSteps, want)
 			},
 		},
 		{
@@ -1320,19 +1046,15 @@ func TestHybridRecallContextAndHitsFallback(t *testing.T) {
 				if err := json.Unmarshal(out, &doc); err != nil {
 					t.Fatalf("invalid json %s: %v", out, err)
 				}
-				if doc.Status != "complete" || doc.Context != want {
-					t.Fatalf("got %+v, want %q", doc, want)
-				}
+				reject(t, doc.Status != "complete" || doc.Context != want, "got %+v, want %q", doc, want)
 			},
 		},
 	} {
 		t.Run(tc.name+"/prefers context", func(t *testing.T) {
 			responseBody = `{"context":"## Project Memory\n- Prefer hybrid context","hits":[{"title":"Legacy","snippet":"Should not override"}]}`
 			out, err := Handle(context.Background(), tc.host, tc.event, mustJSON(t, tc.input), cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := <-requests
+			requireOK(t, err)
+			got := receiveHook(t, requests)
 			if _, hasInclude := got.body["include_session_context"]; hasInclude ||
 				got.path != "/recall" || got.body["mode"] != "hybrid" || got.body["kind"] != "distilled" || got.body["limit"] != float64(5) ||
 				got.body["turn_id"] != "turn-42" || got.body["channel"] != "automatic" {
@@ -1347,10 +1069,8 @@ func TestHybridRecallContextAndHitsFallback(t *testing.T) {
 		t.Run(tc.name+"/falls back to legacy hits when context empty", func(t *testing.T) {
 			responseBody = `{"context":"   ","hits":[{"title":"Rule","snippet":"Use fallback"}]}`
 			out, err := Handle(context.Background(), tc.host, tc.event, mustJSON(t, tc.input), cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			<-requests
+			requireOK(t, err)
+			receiveHook(t, requests)
 			tc.check(t, out, "- Rule: Use fallback")
 		})
 	}
@@ -1358,10 +1078,8 @@ func TestHybridRecallContextAndHitsFallback(t *testing.T) {
 	t.Run("omits include_session_context when session_id is empty", func(t *testing.T) {
 		responseBody = `{"context":"Shared rule"}`
 		payload := mustJSON(t, object{"cwd": workspace, "prompt": "check"})
-		if _, err := Handle(context.Background(), HostCodex, UserPromptSubmit, payload, cfg); err != nil {
-			t.Fatal(err)
-		}
-		got := <-requests
+		requireResult(Handle(context.Background(), HostCodex, UserPromptSubmit, payload, cfg)).ok(t)
+		got := receiveHook(t, requests)
 		if _, exists := got.body["include_session_context"]; exists {
 			t.Fatalf("expected include_session_context omitted without session_id, got %+v", got.body)
 		}
@@ -1371,27 +1089,15 @@ func TestHybridRecallContextAndHitsFallback(t *testing.T) {
 func TestSessionStartCompactRestore(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
 
-	type reqRec struct {
-		path string
-		body object
-	}
-	requests := make(chan reqRec, 10)
 	statusCode := http.StatusOK
 	responseBody := `{"context":"## Restored Memory\n- Keep WAL bounded"}`
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- reqRec{r.URL.Path, body}
+	cfg, requests := recordGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(statusCode)
 		if _, err := io.WriteString(w, responseBody); err != nil {
 			t.Error(err)
 		}
 	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
 
 	for _, tc := range []struct {
 		name string
@@ -1405,10 +1111,7 @@ func TestSessionStartCompactRestore(t *testing.T) {
 		{"missing source", `{"cwd":"` + workspace + `","session_id":"s1"}`},
 	} {
 		t.Run("no-op "+tc.name, func(t *testing.T) {
-			out, err := Handle(context.Background(), HostCodex, SessionStart, []byte(tc.raw), cfg)
-			if err != nil || string(out) != "{}" || len(requests) != 0 {
-				t.Fatalf("expected zero-network no-op, got out=%s err=%v reqs=%d", out, err, len(requests))
-			}
+			skippedHook(t, HostCodex, SessionStart, []byte(tc.raw), cfg, requests)
 			var runOut bytes.Buffer
 			if err := Run(context.Background(), HostCodex, SessionStart, strings.NewReader(tc.raw), &runOut, cfg); err != nil || runOut.String() != "{}\n" || len(requests) != 0 {
 				t.Fatalf("Run no-op failed: out=%q err=%v reqs=%d", runOut.String(), err, len(requests))
@@ -1417,22 +1120,15 @@ func TestSessionStartCompactRestore(t *testing.T) {
 	}
 
 	t.Run("compact restores context through Run and Handle", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"source":     "compact",
-			"cwd":        workspace,
-			"session_id": "s-compact",
-			"project_id": "proj-1",
-		})
+		payload := scopedPayload(t, workspace, "s-compact", object{"source": "compact", "project_id": "proj-1"})
 		var runOut bytes.Buffer
-		if err := Run(context.Background(), HostCodex, SessionStart, bytes.NewReader(payload), &runOut, cfg); err != nil {
-			t.Fatal(err)
-		}
-		got := <-requests
-		if got.path != "/recall" || got.body["purpose"] != "compact_restore" || got.body["mode"] != "hybrid" ||
-			got.body["include_session_context"] != true || got.body["channel"] != "automatic" ||
-			got.body["limit"] != float64(8) || got.body["query"] != "" || got.body["project_id"] != "proj-1" {
-			t.Fatalf("unexpected compact restore request: %+v", got)
-		}
+		requireOK(t, Run(context.Background(), HostCodex, SessionStart, bytes.NewReader(payload), &runOut, cfg))
+		got := receiveHook(t, requests)
+		reject(t,
+			got.path != "/recall" || got.body["purpose"] != "compact_restore" || got.body["mode"] != "hybrid" ||
+				got.body["include_session_context"] != true || got.body["channel"] != "automatic" ||
+				got.body["limit"] != float64(8) || got.body["query"] != "" || got.body["project_id"] != "proj-1",
+			"unexpected compact restore request: %+v", got)
 		var doc struct {
 			HookSpecificOutput struct {
 				HookEventName     string `json:"hookEventName"`
@@ -1442,9 +1138,7 @@ func TestSessionStartCompactRestore(t *testing.T) {
 		if err := json.Unmarshal(runOut.Bytes(), &doc); err != nil {
 			t.Fatalf("invalid Run output %q: %v", runOut.String(), err)
 		}
-		if doc.HookSpecificOutput.HookEventName != SessionStart || doc.HookSpecificOutput.AdditionalContext != "## Restored Memory\n- Keep WAL bounded" {
-			t.Fatalf("unexpected compact restore output: %+v", doc.HookSpecificOutput)
-		}
+		reject(t, doc.HookSpecificOutput.HookEventName != SessionStart || doc.HookSpecificOutput.AdditionalContext != "## Restored Memory\n- Keep WAL bounded", "unexpected compact restore output: %+v", doc.HookSpecificOutput)
 	})
 
 	t.Run("compact empty context returns neutral object", func(t *testing.T) {
@@ -1455,31 +1149,20 @@ func TestSessionStartCompactRestore(t *testing.T) {
 		if err != nil || string(out) != "{}" {
 			t.Fatalf("expected {}, got out=%s err=%v", out, err)
 		}
-		<-requests
+		receiveHook(t, requests)
 	})
 
 	t.Run("compact fails open on gateway error", func(t *testing.T) {
 		statusCode = http.StatusServiceUnavailable
 		defer func() { statusCode = http.StatusOK }()
 		payload := mustJSON(t, object{"source": "compact", "cwd": workspace, "session_id": "s-compact"})
-		var runOut bytes.Buffer
-		if err := Run(context.Background(), HostCodex, SessionStart, bytes.NewReader(payload), &runOut, cfg); err != nil || runOut.String() != "{}\n" {
-			t.Fatalf("expected fail-open {}, got out=%q err=%v", runOut.String(), err)
-		}
-		<-requests
+		runNeutralHook(t, HostCodex, SessionStart, payload, cfg)
+		receiveHook(t, requests)
 	})
 
 	t.Run("trae-ide rejects multi-root workspace on compact", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"source":          "compact",
-			"cwd":             workspace,
-			"workspace_roots": []string{workspace, t.TempDir()},
-			"session_id":      "s-ide",
-		})
-		out, err := Handle(context.Background(), HostTraeIDE, SessionStart, payload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("expected IDE skip, got out=%s err=%v reqs=%d", out, err, len(requests))
-		}
+		payload := scopedPayload(t, workspace, "s-ide", object{"source": "compact", "workspace_roots": []string{workspace, t.TempDir()}})
+		skippedHook(t, HostTraeIDE, SessionStart, payload, cfg, requests)
 	})
 }
 
@@ -1515,44 +1198,26 @@ func TestCodexPreCompactReturnsNeutralWithoutRecall(t *testing.T) {
 func TestPreCompactAnchor(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
 
-	type reqRec struct {
-		path string
-		body object
-	}
-	requests := make(chan reqRec, 10)
 	statusCode := http.StatusOK
 	responseBody := `{"context":"### Session State\n- Active branch: main"}`
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- reqRec{r.URL.Path, body}
+	cfg, requests := recordGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(statusCode)
 		if _, err := io.WriteString(w, responseBody); err != nil {
 			t.Error(err)
 		}
 	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
 
 	t.Run("adds Memlane Memory Anchor header when context is non-empty", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"cwd":        workspace,
-			"session_id": "s-precompact",
-			"prompt":     "keep current refactor state",
-		})
+		payload := scopedPayload(t, workspace, "s-precompact", object{"prompt": "keep current refactor state"})
 		out, err := Handle(context.Background(), HostTraeX, PreCompact, payload, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := <-requests
-		if got.path != "/recall" || got.body["purpose"] != "precompact" || got.body["mode"] != "hybrid" ||
-			got.body["include_session_context"] != true || got.body["channel"] != "automatic" ||
-			got.body["limit"] != float64(5) || got.body["query"] != "keep current refactor state" {
-			t.Fatalf("unexpected PreCompact request: %+v", got)
-		}
+		requireOK(t, err)
+		got := receiveHook(t, requests)
+		reject(t,
+			got.path != "/recall" || got.body["purpose"] != "precompact" || got.body["mode"] != "hybrid" ||
+				got.body["include_session_context"] != true || got.body["channel"] != "automatic" ||
+				got.body["limit"] != float64(5) || got.body["query"] != "keep current refactor state",
+			"unexpected PreCompact request: %+v", got)
 		var doc struct {
 			HookSpecificOutput struct {
 				HookEventName     string `json:"hookEventName"`
@@ -1563,9 +1228,7 @@ func TestPreCompactAnchor(t *testing.T) {
 			t.Fatalf("invalid PreCompact output %s: %v", out, err)
 		}
 		want := "## Memlane Memory Anchor\n### Session State\n- Active branch: main"
-		if doc.HookSpecificOutput.HookEventName != PreCompact || doc.HookSpecificOutput.AdditionalContext != want {
-			t.Fatalf("got %+v, want %q", doc.HookSpecificOutput, want)
-		}
+		reject(t, doc.HookSpecificOutput.HookEventName != PreCompact || doc.HookSpecificOutput.AdditionalContext != want, "got %+v, want %q", doc.HookSpecificOutput, want)
 	})
 
 	t.Run("does not duplicate anchor header if gateway already provides it", func(t *testing.T) {
@@ -1573,21 +1236,15 @@ func TestPreCompactAnchor(t *testing.T) {
 		defer func() { responseBody = `{"context":"### Session State\n- Active branch: main"}` }()
 		payload := mustJSON(t, object{"cwd": workspace, "session_id": "s-precompact"})
 		out, err := Handle(context.Background(), HostTraeX, PreCompact, payload, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		<-requests
+		requireOK(t, err)
+		receiveHook(t, requests)
 		var doc struct {
 			HookSpecificOutput struct {
 				AdditionalContext string `json:"additionalContext"`
 			} `json:"hookSpecificOutput"`
 		}
-		if err := json.Unmarshal(out, &doc); err != nil {
-			t.Fatal(err)
-		}
-		if strings.Count(doc.HookSpecificOutput.AdditionalContext, "## Memlane Memory Anchor") != 1 {
-			t.Fatalf("duplicated anchor header: %q", doc.HookSpecificOutput.AdditionalContext)
-		}
+		requireOK(t, json.Unmarshal(out, &doc))
+		reject(t, strings.Count(doc.HookSpecificOutput.AdditionalContext, "## Memlane Memory Anchor") != 1, "duplicated anchor header: %q", doc.HookSpecificOutput.AdditionalContext)
 	})
 
 	t.Run("empty context returns neutral object and errors fail open", func(t *testing.T) {
@@ -1597,36 +1254,19 @@ func TestPreCompactAnchor(t *testing.T) {
 		if err != nil || string(out) != "{}" {
 			t.Fatalf("expected {}, got out=%s err=%v", out, err)
 		}
-		<-requests
+		receiveHook(t, requests)
 
 		statusCode = http.StatusServiceUnavailable
 		defer func() { statusCode = http.StatusOK }()
-		var runOut bytes.Buffer
-		if err := Run(context.Background(), HostTraeX, PreCompact, bytes.NewReader(payload), &runOut, cfg); err != nil || runOut.String() != "{}\n" {
-			t.Fatalf("expected fail-open {}, got out=%q err=%v", runOut.String(), err)
-		}
-		<-requests
+		runNeutralHook(t, HostTraeX, PreCompact, payload, cfg)
+		receiveHook(t, requests)
 	})
 }
 
 func TestCodexStopQARecovery(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
-
-	requests := make(chan object, 20)
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ingest" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- body
-		w.WriteHeader(http.StatusAccepted)
-	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
+	cfg, requests := ingestGateway(t)
 
 	t.Run("only a matching Codex side chat header supplies the btw relation", func(t *testing.T) {
 		const child = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -1644,43 +1284,82 @@ func TestCodexStopQARecovery(t *testing.T) {
 			body := mustJSON(t, object{"cwd": workspace, "session_id": child, "transcript_path": transcript,
 				"question": "q", "last_assistant_message": "a", "tool_name": "read", "tool_use_id": "t"})
 			for _, event := range []string{PostToolUse, Stop} {
-				if _, err := Handle(context.Background(), HostCodex, event, body, cfg); err != nil {
-					t.Fatal(err)
-				}
-				got := <-requests
+				requireResult(Handle(context.Background(), HostCodex, event, body, cfg)).ok(t)
+				got := receiveHook(t, requests)
 				role := stringField(got, "subagent_role")
-				if stringField(got, "parent_session_id") != tc.wantParent || (role == "btw") != (tc.wantParent != "") {
-					t.Fatalf("%s header %+v: unexpected relation in %+v", event, tc, got)
-				}
+				reject(t, stringField(got, "parent_session_id") != tc.wantParent || (role == "btw") != (tc.wantParent != ""), "%s header %+v: unexpected relation in %+v", event, tc, got)
 			}
 		}
 	})
 
-	t.Run("recovers QA from Codex event_msg rollout JSONL", func(t *testing.T) {
-		transcript := writeTranscriptJSONL(t,
-			`{"timestamp":"2026-11-26T10:00:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"First question"}]}}}`,
-			`{"timestamp":"2026-11-26T10:00:05Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","last_agent_message":"First answer"}}`,
-			`{"timestamp":"2026-11-26T10:05:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-2","item":{"type":"UserMessage","id":"u2","content":[{"type":"text","text":"Fix Stop hook pairing"}]}}}`,
-			`{"timestamp":"2026-11-26T10:05:08Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-2","item":{"type":"AgentMessage","id":"m2","content":[{"type":"Text","text":"Implemented two-tier Stop recovery."}]}}}`,
-		)
-		payload := mustJSON(t, object{
-			"cwd":                    workspace,
-			"session_id":             "codex-s1",
-			"transcript_path":        transcript,
-			"last_assistant_message": "Implemented two-tier Stop recovery.",
+	filler := `{"timestamp":"2026-11-26T09:00:00Z","type":"event_msg","payload":{"type":"agent_message","message":"` + strings.Repeat("x", 600*1024) + `"}}`
+	for _, tc := range []struct {
+		name, host, session, answer string
+		lines                       []string
+		want                        object
+	}{
+		{
+			name: "recovers QA from Codex event_msg rollout JSONL", host: HostCodex, session: "codex-s1", answer: "Implemented two-tier Stop recovery.",
+			lines: []string{
+				`{"timestamp":"2026-11-26T10:00:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"First question"}]}}}`,
+				`{"timestamp":"2026-11-26T10:00:05Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","last_agent_message":"First answer"}}`,
+				`{"timestamp":"2026-11-26T10:05:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-2","item":{"type":"UserMessage","id":"u2","content":[{"type":"text","text":"Fix Stop hook pairing"}]}}}`,
+				`{"timestamp":"2026-11-26T10:05:08Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-2","item":{"type":"AgentMessage","id":"m2","content":[{"type":"Text","text":"Implemented two-tier Stop recovery."}]}}}`,
+			},
+			want: object{
+				"kind": "capture_qa", "turn_id": "turn-2", "message_id": "turn-2",
+				"content": object{"question": "Fix Stop hook pairing", "answer": "Implemented two-tier Stop recovery.",
+					"prompt_time": "2026-11-26T10:05:00Z", "time": "2026-11-26T10:05:08Z"},
+			},
+		},
+		{
+			name: "recovers QA from Codex response_item skipping injected wrappers", host: HostTraeX, session: "traex-s1", answer: "Added PreCompact to Codex and TraeX.",
+			lines: []string{
+				`{"timestamp":"2026-11-26T10:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\ncwd: /tmp\n</environment_context>"}]}}`,
+				`{"timestamp":"2026-11-26T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for repo"}]}}`,
+				`{"timestamp":"2026-11-26T10:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Add PreCompact hook"}]}}`,
+			},
+			want: object{
+				"content": object{"question": "Add PreCompact hook", "answer": "Added PreCompact to Codex and TraeX.",
+					"prompt_time": "2026-11-26T10:01:00Z"},
+			},
+		},
+		{
+			name: "recovers QA from Claude-style JSONL and ignores tool_result and meta lines", host: HostCodex, session: "claude-s1", answer: "",
+			lines: []string{
+				`{"type":"user","uuid":"u-meta","timestamp":"2026-11-26T11:00:00Z","isMeta":true,"message":{"role":"user","content":"ignored meta"}}`,
+				`{"type":"user","uuid":"u-1","timestamp":"2026-11-26T11:00:01Z","message":{"role":"user","content":"Check session end wakeup"}}`,
+				`{"type":"assistant","uuid":"a-tool","timestamp":"2026-11-26T11:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"go test"}}]}}`,
+				`{"type":"user","uuid":"u-res","timestamp":"2026-11-26T11:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"PASS"}]}}`,
+				`{"type":"assistant","uuid":"a-1","timestamp":"2026-11-26T11:00:04Z","message":{"role":"assistant","content":[{"type":"text","text":"SessionEnd now calls /session-end."}]}}`,
+			},
+			want: object{
+				"message_id": "turn:u-1", "content": object{"question": "Check session end wakeup",
+					"answer": "SessionEnd now calls /session-end.", "prompt_time": "2026-11-26T11:00:01Z", "time": "2026-11-26T11:00:04Z"},
+			},
+		},
+		{
+			name: "oversized rollout reads bounded 1 MiB tail", host: HostCodex, session: "codex-big", answer: "Tail assistant answer",
+			lines: []string{
+				filler,
+				filler,
+				`{"timestamp":"2026-11-26T12:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"Tail user question"}}`,
+				`{"timestamp":"2026-11-26T12:00:05Z","type":"event_msg","payload":{"type":"agent_message","message":"Tail assistant answer"}}`,
+			},
+			want: object{
+				"content": object{"question": "Tail user question", "answer": "Tail assistant answer"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := object{"transcript_path": writeTranscriptJSONL(t, tc.lines...)}
+			if tc.answer != "" {
+				fields["last_assistant_message"] = tc.answer
+			}
+			payload := scopedPayload(t, workspace, tc.session, fields)
+			wantHookFields(t, capturedHook(t, tc.host, Stop, payload, cfg, requests), tc.want)
 		})
-		out, err := Handle(context.Background(), HostCodex, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		content := got["content"].(object)
-		if got["kind"] != "capture_qa" || got["turn_id"] != "turn-2" || got["message_id"] != "turn-2" ||
-			content["question"] != "Fix Stop hook pairing" || content["answer"] != "Implemented two-tier Stop recovery." ||
-			content["prompt_time"] != "2026-11-26T10:05:00Z" || content["time"] != "2026-11-26T10:05:08Z" {
-			t.Fatalf("unexpected Codex Stop capture: %+v", got)
-		}
-	})
+	}
 
 	t.Run("pairs late async Stop with matching earlier unit and skips aborted turns", func(t *testing.T) {
 		transcript := writeTranscriptJSONL(t,
@@ -1691,21 +1370,10 @@ func TestCodexStopQARecovery(t *testing.T) {
 			`{"timestamp":"2026-11-26T10:01:05Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Turn 1   answer"}}`,
 			`{"timestamp":"2026-11-26T10:02:00Z","type":"event_msg","payload":{"type":"user_message","message":"Turn 2 still running"}}`,
 		)
-		latePayload := mustJSON(t, object{
-			"cwd":                    workspace,
-			"session_id":             "codex-late",
-			"transcript_path":        transcript,
-			"last_assistant_message": "Turn 1 answer",
-		})
-		out, err := Handle(context.Background(), HostCodex, Stop, latePayload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
+		latePayload := scopedPayload(t, workspace, "codex-late", object{"transcript_path": transcript, "last_assistant_message": "Turn 1 answer"})
+		got := capturedHook(t, HostCodex, Stop, latePayload, cfg, requests)
 		content := got["content"].(object)
-		if content["question"] != "Turn 1 question" || content["answer"] != "Turn 1 answer" {
-			t.Fatalf("expected late Stop to match Turn 1, got %+v", got)
-		}
+		reject(t, content["question"] != "Turn 1 question" || content["answer"] != "Turn 1 answer", "expected late Stop to match Turn 1, got %+v", got)
 
 		abortedTranscript := writeTranscriptJSONL(t,
 			`{"timestamp":"2026-11-26T10:01:00Z","type":"event_msg","payload":{"type":"user_message","message":"Completed Q"}}`,
@@ -1713,43 +1381,20 @@ func TestCodexStopQARecovery(t *testing.T) {
 			`{"timestamp":"2026-11-26T10:02:00Z","type":"event_msg","payload":{"type":"user_message","message":"Aborted Q"}}`,
 			`{"timestamp":"2026-11-26T10:02:02Z","type":"event_msg","payload":{"type":"turn_aborted"}}`,
 		)
-		abortedPayload := mustJSON(t, object{
-			"cwd":             workspace,
-			"session_id":      "codex-aborted",
-			"transcript_path": abortedTranscript,
-		})
-		out, err = Handle(context.Background(), HostCodex, Stop, abortedPayload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("aborted turn without stop answer must not re-emit prior turn, out=%s err=%v reqs=%d", out, err, len(requests))
-		}
+		abortedPayload := scopedPayload(t, workspace, "codex-aborted", object{"transcript_path": abortedTranscript})
+		skippedHook(t, HostCodex, Stop, abortedPayload, cfg, requests)
 
 		// R1-B1: interrupted transcript WITH last_assistant_message must skip /ingest completely (no tier-2 leak).
-		abortedWithMsg := mustJSON(t, object{
-			"cwd":                    workspace,
-			"session_id":             "codex-aborted",
-			"transcript_path":        abortedTranscript,
-			"last_assistant_message": "Partial progress before Esc",
-		})
-		out, err = Handle(context.Background(), HostCodex, Stop, abortedWithMsg, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("aborted turn with last_assistant_message must skip /ingest, out=%s err=%v reqs=%d", out, err, len(requests))
-		}
+		abortedWithMsg := scopedPayload(t, workspace, "codex-aborted", object{"transcript_path": abortedTranscript, "last_assistant_message": "Partial progress before Esc"})
+		skippedHook(t, HostCodex, Stop, abortedWithMsg, cfg, requests)
 
 		claudeInterrupted := writeTranscriptJSONL(t,
 			`{"type":"user","uuid":"u-int","timestamp":"2026-11-26T10:03:00Z","message":{"role":"user","content":"Run migration"}}`,
 			`{"type":"assistant","uuid":"a-int","timestamp":"2026-11-26T10:03:02Z","message":{"role":"assistant","content":[{"type":"text","text":"Starting migration..."}]}}`,
 			`{"type":"user","uuid":"u-esc","timestamp":"2026-11-26T10:03:03Z","message":{"role":"user","content":"[Request interrupted by user for tool use]"}}`,
 		)
-		claudeInterruptedPayload := mustJSON(t, object{
-			"cwd":                    workspace,
-			"session_id":             "claude-aborted",
-			"transcript_path":        claudeInterrupted,
-			"last_assistant_message": "Starting migration...",
-		})
-		out, err = Handle(context.Background(), HostCodex, Stop, claudeInterruptedPayload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("Claude interrupted turn must skip /ingest, out=%s err=%v reqs=%d", out, err, len(requests))
-		}
+		claudeInterruptedPayload := scopedPayload(t, workspace, "claude-aborted", object{"transcript_path": claudeInterrupted, "last_assistant_message": "Starting migration..."})
+		skippedHook(t, HostCodex, Stop, claudeInterruptedPayload, cfg, requests)
 	})
 
 	t.Run("matches late Stop by turn_id and refuses to hijack newer turn", func(t *testing.T) {
@@ -1759,122 +1404,25 @@ func TestCodexStopQARecovery(t *testing.T) {
 			`{"timestamp":"2026-11-26T10:10:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"Question 1"}]}}}`,
 			`{"timestamp":"2026-11-26T10:11:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"UserMessage","id":"u2","content":[{"type":"text","text":"Question 2"}]}}}`,
 		)
-		lateMatchPayload := mustJSON(t, object{
-			"cwd":                    workspace,
-			"session_id":             "codex-turn-match",
-			"turn_id":                "t1",
-			"transcript_path":        bothInTranscript,
-			"last_assistant_message": "Answer 1",
-		})
-		out, err := Handle(context.Background(), HostCodex, Stop, lateMatchPayload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		gotMatched := <-requests
+		lateMatchPayload := scopedPayload(t, workspace, "codex-turn-match", object{"turn_id": "t1", "transcript_path": bothInTranscript, "last_assistant_message": "Answer 1"})
+		gotMatched := capturedHook(t, HostCodex, Stop, lateMatchPayload, cfg, requests)
 		matchedContent := gotMatched["content"].(object)
-		if gotMatched["turn_id"] != "t1" || matchedContent["question"] != "Question 1" || matchedContent["answer"] != "Answer 1" {
-			t.Fatalf("expected late Stop(t1) to pair with Question 1, got %+v", gotMatched)
-		}
+		reject(t, gotMatched["turn_id"] != "t1" || matchedContent["question"] != "Question 1" || matchedContent["answer"] != "Answer 1", "expected late Stop(t1) to pair with Question 1, got %+v", gotMatched)
 
 		// Turn 1 (t1) is absent from transcript tail; only Turn 2 (t2) is present.
 		// Late Stop(turn_id=t1) must NOT hijack Question 2; instead fall back to gateway pairing by turn_id.
 		onlyNewTurn := writeTranscriptJSONL(t,
 			`{"timestamp":"2026-11-26T10:11:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"UserMessage","id":"u2","content":[{"type":"text","text":"Question 2"}]}}}`,
 		)
-		lateFallbackPayload := mustJSON(t, object{
-			"cwd":                    workspace,
-			"session_id":             "codex-turn-fallback",
-			"turn_id":                "t1",
-			"transcript_path":        onlyNewTurn,
-			"last_assistant_message": "Answer 1",
-		})
-		out, err = Handle(context.Background(), HostCodex, Stop, lateFallbackPayload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		gotFallback := <-requests
+		lateFallbackPayload := scopedPayload(t, workspace, "codex-turn-fallback", object{"turn_id": "t1", "transcript_path": onlyNewTurn, "last_assistant_message": "Answer 1"})
+		gotFallback := capturedHook(t, HostCodex, Stop, lateFallbackPayload, cfg, requests)
 		fallbackContent := gotFallback["content"].(object)
-		if gotFallback["turn_id"] != "t1" || gotFallback["message_id"] != "t1" ||
-			fallbackContent["question"] != "" || fallbackContent["answer"] != "Answer 1" {
-			t.Fatalf("expected tier-2 fallback without hijacking Question 2, got %+v", gotFallback)
-		}
+		reject(t,
+			gotFallback["turn_id"] != "t1" || gotFallback["message_id"] != "t1" ||
+				fallbackContent["question"] != "" || fallbackContent["answer"] != "Answer 1",
+			"expected tier-2 fallback without hijacking Question 2, got %+v", gotFallback)
 		if _, hasCtx := fallbackContent["context"]; hasCtx {
 			t.Fatalf("empty-question tier-2 capture must not pre-fill context.date: %+v", fallbackContent)
-		}
-	})
-
-	t.Run("recovers QA from Codex response_item skipping injected wrappers", func(t *testing.T) {
-		transcript := writeTranscriptJSONL(t,
-			`{"timestamp":"2026-11-26T10:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\ncwd: /tmp\n</environment_context>"}]}}`,
-			`{"timestamp":"2026-11-26T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for repo"}]}}`,
-			`{"timestamp":"2026-11-26T10:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Add PreCompact hook"}]}}`,
-		)
-		payload := mustJSON(t, object{
-			"cwd":                    workspace,
-			"session_id":             "traex-s1",
-			"transcript_path":        transcript,
-			"last_assistant_message": "Added PreCompact to Codex and TraeX.",
-		})
-		out, err := Handle(context.Background(), HostTraeX, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		content := got["content"].(object)
-		if content["question"] != "Add PreCompact hook" || content["answer"] != "Added PreCompact to Codex and TraeX." ||
-			content["prompt_time"] != "2026-11-26T10:01:00Z" {
-			t.Fatalf("unexpected response_item capture: %+v", got)
-		}
-	})
-
-	t.Run("recovers QA from Claude-style JSONL and ignores tool_result and meta lines", func(t *testing.T) {
-		transcript := writeTranscriptJSONL(t,
-			`{"type":"user","uuid":"u-meta","timestamp":"2026-11-26T11:00:00Z","isMeta":true,"message":{"role":"user","content":"ignored meta"}}`,
-			`{"type":"user","uuid":"u-1","timestamp":"2026-11-26T11:00:01Z","message":{"role":"user","content":"Check session end wakeup"}}`,
-			`{"type":"assistant","uuid":"a-tool","timestamp":"2026-11-26T11:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"go test"}}]}}`,
-			`{"type":"user","uuid":"u-res","timestamp":"2026-11-26T11:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"PASS"}]}}`,
-			`{"type":"assistant","uuid":"a-1","timestamp":"2026-11-26T11:00:04Z","message":{"role":"assistant","content":[{"type":"text","text":"SessionEnd now calls /session-end."}]}}`,
-		)
-		payload := mustJSON(t, object{
-			"cwd":             workspace,
-			"session_id":      "claude-s1",
-			"transcript_path": transcript,
-		})
-		out, err := Handle(context.Background(), HostCodex, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		content := got["content"].(object)
-		if got["message_id"] != "turn:u-1" || content["question"] != "Check session end wakeup" ||
-			content["answer"] != "SessionEnd now calls /session-end." || content["prompt_time"] != "2026-11-26T11:00:01Z" ||
-			content["time"] != "2026-11-26T11:00:04Z" {
-			t.Fatalf("unexpected Claude-style capture: %+v", got)
-		}
-	})
-
-	t.Run("oversized rollout reads bounded 1 MiB tail", func(t *testing.T) {
-		filler := `{"timestamp":"2026-11-26T09:00:00Z","type":"event_msg","payload":{"type":"agent_message","message":"` + strings.Repeat("x", 600*1024) + `"}}`
-		transcript := writeTranscriptJSONL(t,
-			filler,
-			filler,
-			`{"timestamp":"2026-11-26T12:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"Tail user question"}}`,
-			`{"timestamp":"2026-11-26T12:00:05Z","type":"event_msg","payload":{"type":"agent_message","message":"Tail assistant answer"}}`,
-		)
-		payload := mustJSON(t, object{
-			"cwd":                    workspace,
-			"session_id":             "codex-big",
-			"transcript_path":        transcript,
-			"last_assistant_message": "Tail assistant answer",
-		})
-		out, err := Handle(context.Background(), HostCodex, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		content := got["content"].(object)
-		if content["question"] != "Tail user question" || content["answer"] != "Tail assistant answer" {
-			t.Fatalf("unexpected bounded tail capture: %+v", got)
 		}
 	})
 
@@ -1883,68 +1431,35 @@ func TestCodexStopQARecovery(t *testing.T) {
 			`{"timestamp":"2026-11-26T12:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"Secret prompt"}}`,
 		)
 		linkPath := filepath.Join(t.TempDir(), "rollout-link.jsonl")
-		if err := os.Symlink(realFile, linkPath); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, os.Symlink(realFile, linkPath))
 		for _, badPath := range []string{linkPath, t.TempDir(), "relative/rollout.jsonl"} {
-			payload := mustJSON(t, object{
-				"cwd":                    workspace,
-				"session_id":             "codex-bad",
-				"transcript_path":        badPath,
-				"last_assistant_message": "Answer",
-			})
+			payload := scopedPayload(t, workspace, "codex-bad", object{"transcript_path": badPath, "last_assistant_message": "Answer"})
 			if _, err := Handle(context.Background(), HostCodex, Stop, payload, cfg); !errors.Is(err, ErrInput) {
 				t.Fatalf("path %q: expected ErrInput, got %v", badPath, err)
 			}
-			var runOut bytes.Buffer
-			if err := Run(context.Background(), HostCodex, Stop, bytes.NewReader(payload), &runOut, cfg); err != nil || runOut.String() != "{}\n" {
-				t.Fatalf("path %q: Run did not fail open: out=%q err=%v", badPath, runOut.String(), err)
-			}
+			runNeutralHook(t, HostCodex, Stop, payload, cfg)
 		}
-		if len(requests) != 0 {
-			t.Fatalf("rejected transcript_path must never forward to gateway, got %d requests", len(requests))
-		}
+		reject(t, len(requests) != 0, "rejected transcript_path must never forward to gateway, got %d requests", len(requests))
 	})
 
 	t.Run("forwards empty-question capture_qa for gateway pending-prompt pairing when transcript absent", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"cwd":                    workspace,
-			"session_id":             "codex-pending",
-			"turn_id":                "turn-99",
-			"last_assistant_message": "Final answer without transcript",
-		})
-		out, err := Handle(context.Background(), HostCodex, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
+		payload := scopedPayload(t, workspace, "codex-pending", object{"turn_id": "turn-99", "last_assistant_message": "Final answer without transcript"})
+		got := capturedHook(t, HostCodex, Stop, payload, cfg, requests)
 		content := got["content"].(object)
-		if got["kind"] != "capture_qa" || got["session_id"] != "codex-pending" ||
-			got["turn_id"] != "turn-99" || got["message_id"] != "turn-99" ||
-			content["question"] != "" || content["answer"] != "Final answer without transcript" {
-			t.Fatalf("unexpected Tier-2 Stop capture: %+v", got)
-		}
+		reject(t,
+			got["kind"] != "capture_qa" || got["session_id"] != "codex-pending" ||
+				got["turn_id"] != "turn-99" || got["message_id"] != "turn-99" ||
+				content["question"] != "" || content["answer"] != "Final answer without transcript",
+			"unexpected Tier-2 Stop capture: %+v", got)
 		if _, hasCtx := content["context"]; hasCtx {
 			t.Fatalf("empty-question Tier-2 capture must not pre-fill context.date: %+v", content)
 		}
 
 		// Also works for TRAE IDE with valid single workspace_root and missing transcript file.
-		idePayload := mustJSON(t, object{
-			"cwd":                    workspace,
-			"workspace_roots":        []string{workspace},
-			"session_id":             "ide-pending",
-			"transcript_path":        filepath.Join(t.TempDir(), "missing.jsonl"),
-			"last_assistant_message": "IDE answer",
-		})
-		out, err = Handle(context.Background(), HostTraeIDE, Stop, idePayload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		gotIDE := <-requests
+		idePayload := scopedPayload(t, workspace, "ide-pending", object{"workspace_roots": []string{workspace}, "transcript_path": filepath.Join(t.TempDir(), "missing.jsonl"), "last_assistant_message": "IDE answer"})
+		gotIDE := capturedHook(t, HostTraeIDE, Stop, idePayload, cfg, requests)
 		ideContent := gotIDE["content"].(object)
-		if gotIDE["host"] != HostTraeIDE || ideContent["question"] != "" || ideContent["answer"] != "IDE answer" {
-			t.Fatalf("unexpected TRAE IDE Tier-2 capture: %+v", gotIDE)
-		}
+		reject(t, gotIDE["host"] != HostTraeIDE || ideContent["question"] != "" || ideContent["answer"] != "IDE answer", "unexpected TRAE IDE Tier-2 capture: %+v", gotIDE)
 	})
 
 	t.Run("skips Stop when question and session_id are both empty", func(t *testing.T) {
@@ -1952,78 +1467,41 @@ func TestCodexStopQARecovery(t *testing.T) {
 			"cwd":                    workspace,
 			"last_assistant_message": "Orphan answer without session",
 		})
-		out, err := Handle(context.Background(), HostCodex, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("expected skip without session_id, got out=%s err=%v reqs=%d", out, err, len(requests))
-		}
+		skippedHook(t, HostCodex, Stop, payload, cfg, requests)
 	})
 }
 
 func TestSessionEndNotification(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
-	key := privateKey(t)
 
-	type reqRec struct {
-		path string
-		body object
-	}
-	requests := make(chan reqRec, 10)
 	sessionEndStatus := http.StatusAccepted
-	client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-		var body object
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		requests <- reqRec{r.URL.Path, body}
+	cfg, requests := recordGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/session-end" {
 			w.WriteHeader(sessionEndStatus)
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
 	})
-	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
 
 	t.Run("SessionEnd without QA sends only /session-end", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"cwd":        workspace,
-			"project_id": "proj-end",
-			"session_id": "s-end",
-		})
-		out, err := Handle(context.Background(), HostCodex, SessionEnd, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		if got.path != "/session-end" || got.body["workspace"] != workspace ||
-			got.body["project_id"] != "proj-end" || got.body["session_id"] != "s-end" || got.body["host"] != HostCodex {
-			t.Fatalf("unexpected /session-end request: %+v", got)
-		}
-		if len(requests) != 0 {
-			t.Fatalf("unexpected extra requests: %d", len(requests))
-		}
+		payload := scopedPayload(t, workspace, "s-end", object{"project_id": "proj-end"})
+		neutralHook(t, HostCodex, SessionEnd, payload, cfg)
+		got := receiveHook(t, requests)
+		reject(t,
+			got.path != "/session-end" || got.body["workspace"] != workspace ||
+				got.body["project_id"] != "proj-end" || got.body["session_id"] != "s-end" || got.body["host"] != HostCodex,
+			"unexpected /session-end request: %+v", got)
+		reject(t, len(requests) != 0, "unexpected extra requests: %d", len(requests))
 	})
 
 	t.Run("SessionEnd with QA sends /ingest then /session-end", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"cwd":        workspace,
-			"session_id": "s-end-qa",
-			"question":   "final question",
-			"answer":     "final answer",
-			"event_id":   "ev-end",
-		})
-		out, err := Handle(context.Background(), HostTraeX, SessionEnd, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		first := <-requests
-		second := <-requests
-		if first.path != "/ingest" || first.body["kind"] != "capture_qa" {
-			t.Fatalf("expected /ingest first, got %+v", first)
-		}
-		if second.path != "/session-end" || second.body["session_id"] != "s-end-qa" || second.body["host"] != HostTraeX {
-			t.Fatalf("expected /session-end second, got %+v", second)
-		}
+		payload := scopedPayload(t, workspace, "s-end-qa", object{"question": "final question", "answer": "final answer", "event_id": "ev-end"})
+		neutralHook(t, HostTraeX, SessionEnd, payload, cfg)
+		first := receiveHook(t, requests)
+		second := receiveHook(t, requests)
+		reject(t, first.path != "/ingest" || first.body["kind"] != "capture_qa", "expected /ingest first, got %+v", first)
+		reject(t, second.path != "/session-end" || second.body["session_id"] != "s-end-qa" || second.body["host"] != HostTraeX, "expected /session-end second, got %+v", second)
 	})
 
 	t.Run("SessionEnd skips /session-end without session_id or resolvable scope", func(t *testing.T) {
@@ -2031,10 +1509,7 @@ func TestSessionEndNotification(t *testing.T) {
 			{"cwd": workspace},
 			{"session_id": "s-no-scope"},
 		} {
-			out, err := Handle(context.Background(), HostCodex, SessionEnd, mustJSON(t, payload), cfg)
-			if err != nil || string(out) != "{}" || len(requests) != 0 {
-				t.Fatalf("expected skip for %+v, got out=%s err=%v reqs=%d", payload, out, err, len(requests))
-			}
+			skippedHook(t, HostCodex, SessionEnd, mustJSON(t, payload), cfg, requests)
 		}
 	})
 
@@ -2042,58 +1517,37 @@ func TestSessionEndNotification(t *testing.T) {
 		sessionEndStatus = http.StatusNotFound
 		defer func() { sessionEndStatus = http.StatusAccepted }()
 		payload := mustJSON(t, object{"cwd": workspace, "session_id": "s-404"})
-		var runOut bytes.Buffer
-		if err := Run(context.Background(), HostCodex, SessionEnd, bytes.NewReader(payload), &runOut, cfg); err != nil || runOut.String() != "{}\n" {
-			t.Fatalf("Run did not fail open on /session-end 404: out=%q err=%v", runOut.String(), err)
-		}
-		<-requests
+		runNeutralHook(t, HostCodex, SessionEnd, payload, cfg)
+		receiveHook(t, requests)
 	})
 }
 
 func TestSessionEndIngestFailureStillSendsSessionEnd(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
-	dir := t.TempDir()
-	scope := `"session_id":"sess-decouple","cwd":` + string(mustJSON(t, dir)) + `,"question":"q","answer":"a"`
-
-	t.Run("ingest 500 still forwards session-end", func(t *testing.T) {
-		var paths []string
-		client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-			paths = append(paths, r.URL.Path)
-			if r.URL.Path == "/ingest" {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			w.WriteHeader(http.StatusAccepted)
+	payload := scopedPayload(t, t.TempDir(), "sess-decouple", object{"question": "q", "answer": "a"})
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"ingest 500 still forwards session-end", http.StatusAccepted},
+		{"both fail returns joined error", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			cfg := hookGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				if r.URL.Path == "/ingest" {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(tc.status)
+			})
+			_, err := Handle(context.Background(), HostCodex, SessionEnd, payload, cfg)
+			reject(t, !errors.Is(err, HTTPError(http.StatusInternalServerError)), "missing ingest error: %v", err)
+			reject(t, tc.status >= 400 && !errors.Is(err, HTTPError(tc.status)), "missing joined session-end error: %v", err)
+			reject(t, !slices.Equal(paths, []string{"/ingest", "/session-end"}), "unexpected requests: %v", paths)
 		})
-		cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: privateKey(t), HTTPClient: client}
-		_, err := Handle(context.Background(), HostCodex, SessionEnd, []byte("{"+scope+"}"), cfg)
-		if err == nil {
-			t.Fatal("expected ingest error to be returned")
-		}
-		if len(paths) != 2 || paths[0] != "/ingest" || paths[1] != "/session-end" {
-			t.Fatalf("expected [/ingest /session-end], got %v", paths)
-		}
-	})
-
-	t.Run("both fail returns joined error", func(t *testing.T) {
-		var paths []string
-		client := localHandler(func(w http.ResponseWriter, r *http.Request) {
-			paths = append(paths, r.URL.Path)
-			if r.URL.Path == "/ingest" {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			w.WriteHeader(http.StatusServiceUnavailable)
-		})
-		cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: privateKey(t), HTTPClient: client}
-		_, err := Handle(context.Background(), HostCodex, SessionEnd, []byte("{"+scope+"}"), cfg)
-		if !errors.Is(err, HTTPError(http.StatusInternalServerError)) || !errors.Is(err, HTTPError(http.StatusServiceUnavailable)) {
-			t.Fatalf("expected joined 500+503 error, got %v", err)
-		}
-		if len(paths) != 2 || paths[0] != "/ingest" || paths[1] != "/session-end" {
-			t.Fatalf("expected [/ingest /session-end], got %v", paths)
-		}
-	})
+	}
 }
 
 func TestCaptureFilterPatchTargetsAndSecrets(t *testing.T) {
@@ -2118,18 +1572,14 @@ func TestCaptureFilterPatchTargetsAndSecrets(t *testing.T) {
 			got := EvaluateCaptureFilter(CaptureFilterInput{Host: "traex", Kind: "capture_trace", Content: map[string]any{
 				"origin_function": tc.tool, "method_params": map[string]any{"command": tc.patch},
 			}})
-			if got.Blocked != (tc.rule != "") || got.Rule != tc.rule || got.Category != tc.category {
-				t.Fatalf("unexpected decision: %+v", got)
-			}
-			if tc.category == "sensitive_path" && (got.Source != "apply_patch" ||
-				!strings.Contains(got.Reason, "TRAE CLI 补丁路径命中 `"+tc.rule+"`") ||
-				!strings.Contains(got.Reason, "规则命中本身不足以确认补丁包含密钥")) {
-				t.Fatalf("unexpected reason: %+v", got)
-			}
+			reject(t, got.Blocked != (tc.rule != "") || got.Rule != tc.rule || got.Category != tc.category, "unexpected decision: %+v", got)
+			reject(t,
+				tc.category == "sensitive_path" && (got.Source != "apply_patch" ||
+					!strings.Contains(got.Reason, "TRAE CLI 补丁路径命中 `"+tc.rule+"`") ||
+					!strings.Contains(got.Reason, "规则命中本身不足以确认补丁包含密钥")),
+				"unexpected reason: %+v", got)
 			for _, private := range []string{"certs/server.key", "tls/dev.pem", ".env.local", "/private/.netrc", "body stays local", "-----BEGIN PRIVATE KEY-----", token} {
-				if strings.Contains(got.Reason+got.NextAction, private) {
-					t.Fatal("private content leaked in the filter result")
-				}
+				reject(t, strings.Contains(got.Reason+got.NextAction, private), "private content leaked in the filter result")
 			}
 		})
 	}

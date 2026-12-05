@@ -16,183 +16,146 @@ func sortedKeys[V any](m map[string]V) []string {
 }
 
 type jsonNode struct {
-	start, end, open, close int
-	members                 []jsonMember
+	start, end, close int
+	members           []jsonMember
 }
 type jsonMember struct {
 	key                         string
 	start, keyEnd, colon, comma int
 	node                        jsonNode
 }
-type jsoncParser struct {
-	data, clean []byte
-	i           int
-}
-
-func (p *jsoncParser) skip() error {
-	for p.i < len(p.data) {
-		switch p.data[p.i] {
-		case ' ', '\r', '\n', '\t':
-			p.i++
-		case '/':
-			rest := p.data[p.i:]
-			end := len(rest)
-			switch {
-			case bytes.HasPrefix(rest, []byte("//")):
-				if next := bytes.IndexByte(rest, '\n'); next >= 0 {
-					end = next
-				}
-			case bytes.HasPrefix(rest, []byte("/*")):
-				next := bytes.Index(rest[2:], []byte("*/"))
-				if next < 0 {
-					return errors.New("unterminated JSON comment")
-				}
-				end = next + 4
-			default:
-				return nil
-			}
-			for j := p.i; j < p.i+end; j++ {
-				if p.clean[j] != '\n' {
-					p.clean[j] = ' '
-				}
-			}
-			p.i += end
-		default:
-			return nil
-		}
-	}
-	return nil
-}
-
-func (p *jsoncParser) take(c byte) bool {
-	if p.i < len(p.data) && p.data[p.i] == c {
-		p.i++
-		return true
-	}
-	return false
-}
 
 var errJSONC = errors.New("invalid JSON object")
 
-func (p *jsoncParser) stringEnd() bool {
-	if !p.take('"') {
-		return false
-	}
-	for p.i < len(p.data) {
-		if p.take('"') {
-			return true
-		}
-		p.take('\\')
-		if p.i < len(p.data) {
-			p.i++
-		}
-	}
-	return false
-}
-
-func (p *jsoncParser) value(depth int) (jsonNode, error) {
-	if depth > 128 {
-		return jsonNode{}, errJSONC
-	}
-	if err := p.skip(); err != nil {
-		return jsonNode{}, err
-	}
-	node := jsonNode{start: p.i, open: -1}
-	if p.i == len(p.data) {
-		return node, errJSONC
-	}
-	switch p.data[p.i] {
-	case '{', '[':
-		object := p.data[p.i] == '{'
-		end := byte(']')
-		if object {
-			end = '}'
-			node.open = p.i
-		}
-		p.i++
-		for {
-			if err := p.skip(); err != nil {
-				return node, err
+// Mask comments and trailing commas without shifting the offsets used by edits.
+func maskJSONC(data []byte) ([]byte, map[int]int, error) {
+	clean := slices.Clone(data)
+	trailing := map[int]int{}
+	previous, comma := byte(0), -1
+	var containers []byte
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case ' ', '\r', '\n', '\t':
+			continue
+		case '"':
+			if len(containers) > 128 && (containers[len(containers)-1] != '{' || previous == ':') {
+				return nil, nil, errJSONC
 			}
-			if p.take(end) {
-				if n := len(node.members); n > 0 && node.members[n-1].comma >= 0 {
-					p.clean[node.members[n-1].comma] = ' '
-				}
-				node.close = p.i - 1
-				break
-			}
-			entry := jsonMember{start: p.i, comma: -1}
-			if object {
-				if !p.stringEnd() || json.Unmarshal(p.data[entry.start:p.i], &entry.key) != nil {
-					return node, errJSONC
-				}
-				entry.keyEnd = p.i
-				if err := p.skip(); err != nil {
-					return node, err
-				}
-				entry.colon = p.i
-				if !p.take(':') {
-					return node, errJSONC
+			for i++; i < len(data) && data[i] != '"'; i++ {
+				if data[i] == '\\' {
+					i++
 				}
 			}
-			child, err := p.value(depth + 1)
-			if err != nil {
-				return node, err
-			}
-			entry.node = child
-			if err := p.skip(); err != nil {
-				return node, err
-			}
-			if p.take(',') {
-				entry.comma = p.i - 1
-			}
-			node.members = append(node.members, entry)
-			if entry.comma < 0 {
-				if !p.take(end) {
-					return node, errJSONC
+			previous = '"'
+			continue
+		case '/':
+			rest := data[i:]
+			end := len(rest)
+			switch {
+			case bytes.HasPrefix(rest, []byte("//")):
+				if newline := bytes.IndexByte(rest, '\n'); newline >= 0 {
+					end = newline
 				}
-				node.close = p.i - 1
-				break
+			case bytes.HasPrefix(rest, []byte("/*")):
+				stop := bytes.Index(rest[2:], []byte("*/"))
+				if stop < 0 {
+					return nil, nil, errors.New("unterminated JSON comment")
+				}
+				end = stop + 4
+			default:
+				return nil, nil, errJSONC
+			}
+			for j := i; j < i+end; j++ {
+				if clean[j] != '\n' {
+					clean[j] = ' '
+				}
+			}
+			i += end - 1
+			continue
+		case '{', '[':
+			if len(containers) > 128 {
+				return nil, nil, errJSONC
+			}
+			containers = append(containers, data[i])
+		case '}', ']':
+			if len(containers) == 0 {
+				return nil, nil, errJSONC
+			}
+			containers = containers[:len(containers)-1]
+			if previous == ',' && comma >= 0 {
+				clean[comma] = ' '
+				trailing[i] = comma
+			}
+		case ',':
+			comma = -1
+			if !strings.ContainsRune("{[:,", rune(previous)) {
+				comma = i
+			}
+		default:
+			if len(containers) > 128 {
+				return nil, nil, errJSONC
 			}
 		}
-	case '"':
-		if !p.stringEnd() {
-			return node, errJSONC
-		}
-	default:
-		for p.i < len(p.data) && !strings.ContainsRune(" \r\n\t,]}/", rune(p.data[p.i])) {
-			p.i++
-		}
-		if p.i == node.start {
-			return node, errJSONC
-		}
+		previous = data[i]
 	}
-	node.end = p.i
-	return node, nil
-}
-
-func parseJSONC(data []byte) (map[string]any, jsonNode, error) {
-	if len(bytes.TrimSpace(data)) == 0 {
-		return map[string]any{}, jsonNode{open: -1}, nil
-	}
-	parser := jsoncParser{data: data, clean: slices.Clone(data)}
-	node, err := parser.value(0)
-	if err != nil {
-		return nil, node, err
-	}
-	if err := parser.skip(); err != nil {
-		return nil, node, err
-	}
-	var doc map[string]any
-	if parser.i != len(data) || json.Unmarshal(parser.clean, &doc) != nil || doc == nil {
-		return nil, node, errJSONC
-	}
-	return doc, node, nil
+	return clean, trailing, nil
 }
 
 func ParseJSONC(data []byte) (map[string]any, error) {
-	doc, _, err := parseJSONC(data)
-	return doc, err
+	if len(bytes.TrimSpace(data)) == 0 {
+		return map[string]any{}, nil
+	}
+	clean, _, err := maskJSONC(data)
+	if err != nil {
+		return nil, err
+	}
+	return decodeJSONObject(clean)
+}
+
+func decodeJSONObject(clean []byte) (map[string]any, error) {
+	doc, err := jsonConfig[map[string]any](clean)
+	if err != nil || doc == nil {
+		return nil, errJSONC
+	}
+	return doc, nil
+}
+
+// The decoder has already validated the document. Walk its object members in
+// source order, reading other values as opaque spans.
+func jsonObjectSpans(d *json.Decoder, clean []byte, trailing map[int]int, start int) jsonNode {
+	node := jsonNode{start: start}
+	_, _ = d.Token()
+	for d.More() {
+		offset := int(d.InputOffset())
+		keyStart := offset + bytes.IndexByte(clean[offset:], '"')
+		key, _ := d.Token()
+		keyEnd := int(d.InputOffset())
+		colon := keyEnd + bytes.IndexByte(clean[keyEnd:], ':')
+		valueStart := colon + 1
+		valueStart += len(clean[valueStart:]) - len(bytes.TrimLeft(clean[valueStart:], " \r\n\t"))
+		child := jsonNode{start: valueStart, close: -1}
+		if clean[valueStart] == '{' {
+			child = jsonObjectSpans(d, clean, trailing, valueStart)
+		} else {
+			var raw json.RawMessage
+			_ = d.Decode(&raw)
+			child.end = int(d.InputOffset())
+		}
+
+		// Inspect the source comma even when it was masked as trailing.
+		tail := child.end + len(clean[child.end:]) - len(bytes.TrimLeft(clean[child.end:], " \r\n\t"))
+		comma := -1
+		if clean[tail] == ',' {
+			comma = tail
+		} else if offset, ok := trailing[tail]; ok {
+			comma = offset
+		}
+		node.members = append(node.members, jsonMember{key.(string), keyStart, keyEnd, colon, comma, child})
+	}
+	_, _ = d.Token()
+	node.end = int(d.InputOffset())
+	node.close = node.end - 1
+	return node
 }
 
 func jsonSpans(node jsonNode, before, after map[string]any) ([]spanEdit, error) {
@@ -228,7 +191,7 @@ func jsonSpans(node jsonNode, before, after map[string]any) ([]spanEdit, error) 
 		} else if !reflect.DeepEqual(before[entry.key], value) {
 			a, aOK := before[entry.key].(map[string]any)
 			b, bOK := value.(map[string]any)
-			if aOK && bOK && entry.node.open >= 0 {
+			if aOK && bOK && entry.node.close >= 0 {
 				children, err := jsonSpans(entry.node, a, b)
 				if err != nil {
 					return nil, err
@@ -264,19 +227,28 @@ func PreviewJSONEdit(path string, mutator func(map[string]any) error, summary st
 	if raw == nil {
 		raw = []byte{}
 	}
-	after, node, err := parseJSONC(raw)
-	if err != nil {
-		return EditPreview{}, err
-	}
-	before, err := ParseJSONC(raw)
-	if err != nil {
-		return EditPreview{}, err
+	var node jsonNode
+	node.close = -1
+	before, after := map[string]any{}, map[string]any{}
+	if len(bytes.TrimSpace(raw)) != 0 {
+		clean, trailing, err := maskJSONC(raw)
+		if err != nil {
+			return EditPreview{}, err
+		}
+		before, err = decodeJSONObject(clean)
+		if err != nil {
+			return EditPreview{}, err
+		}
+		after, _ = decodeJSONObject(clean)
+		decoder := json.NewDecoder(bytes.NewReader(clean))
+		decoder.UseNumber()
+		node = jsonObjectSpans(decoder, clean, trailing, bytes.IndexByte(clean, '{'))
 	}
 	if err := mutator(after); err != nil {
 		return EditPreview{}, err
 	}
 	var result []byte
-	if node.open < 0 {
+	if node.close < 0 {
 		result = raw
 		if len(after) != 0 {
 			formatted, err := json.MarshalIndent(after, "", "  ")

@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"maps"
 	"math"
@@ -48,12 +49,10 @@ func (c *TraceCommand) add(value string) {
 }
 
 func traceCommandKey(key string) string {
-	for i := range len(key) {
-		if key[i] >= 128 {
-			return ""
-		}
+	if strings.ContainsFunc(key, func(r rune) bool { return r >= 128 }) {
+		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(key))
+	return traceName(key)
 }
 
 func ResolveTraceCommand(fields map[string]any) TraceCommand {
@@ -69,8 +68,8 @@ func projectedTraceCommandAmbiguous(fields map[string]any, nativeArgs, params an
 func resolveTraceCommand(fields map[string]any, nativeArgs any, projected *TraceCommand) TraceCommand {
 	var explicit, input TraceCommand
 	collect := func(layer map[string]any) {
-		for _, key := range slices.Sorted(maps.Keys(layer)) {
-			value, _ := layer[key].(string)
+		for key, raw := range layer {
+			value, _ := raw.(string)
 			switch traceCommandKey(key) {
 			case "command", "cmd", "commandline", "command_line":
 				explicit.add(value)
@@ -80,11 +79,11 @@ func resolveTraceCommand(fields map[string]any, nativeArgs any, projected *Trace
 		}
 	}
 	collect(fields)
-	for _, key := range slices.Sorted(maps.Keys(fields)) {
+	for key, raw := range fields {
 		alias := traceCommandKey(key)
 		switch alias {
 		case "method_params", "tool_input", "params", "arguments", "args", "input":
-			switch value := fields[key].(type) {
+			switch value := raw.(type) {
 			case map[string]any:
 				collect(value)
 			case string:
@@ -112,13 +111,13 @@ func resolveTraceCommand(fields map[string]any, nativeArgs any, projected *Trace
 }
 
 func traceName(name string) string {
-	b := []byte(strings.TrimSpace(name))
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] += 'a' - 'A'
+	ascii := []byte(strings.TrimSpace(name))
+	for i, ch := range ascii {
+		if 'A' <= ch && ch <= 'Z' {
+			ascii[i] += 'a' - 'A'
 		}
 	}
-	return string(b)
+	return string(ascii)
 }
 
 func IsSelfCaptureTool(name string) bool {
@@ -261,22 +260,29 @@ func traceExitCode(value any) (int32, bool) {
 	return 0, false
 }
 
+func traceSucceeded(status string) bool {
+	switch status {
+	case "success", "ok", "succeeded":
+		return true
+	}
+	return false
+}
+
+func traceErrorText(value any) string {
+	switch detail := value.(type) {
+	case string:
+		return detail
+	case object:
+		return stringField(detail, "message", "detail")
+	}
+	return ""
+}
+
 func traceControl(o *TraceObservation, fields object) {
 	status := traceName(stringField(fields, "status"))
-	message := stringField(fields, "error_message", "errorMessage")
-	failed := fields["is_error"] == true || fields["isError"] == true || status == "error" || status == "failed"
-	switch v := fields["error"].(type) {
-	case bool:
-		failed = failed || v
-	case string:
-		if message == "" {
-			message = v
-		}
-	case object:
-		if message == "" {
-			message = stringField(v, "message", "detail")
-		}
-	}
+	detail := fields["error"]
+	message := cmp.Or(stringField(fields, "error_message", "errorMessage"), traceErrorText(detail))
+	failed := detail == true || fields["is_error"] == true || fields["isError"] == true || status == "error" || status == "failed"
 	if strings.TrimSpace(message) != "" {
 		failed = true
 		if o.ErrorMessage == "" {
@@ -284,7 +290,7 @@ func traceControl(o *TraceObservation, fields object) {
 		}
 	}
 	o.Failed = o.Failed || failed
-	o.Succeeded = o.Succeeded || (status == "success" || status == "ok" || status == "succeeded") || fields["is_error"] == false || fields["isError"] == false
+	o.Succeeded = o.Succeeded || traceSucceeded(status) || fields["is_error"] == false || fields["isError"] == false
 }
 
 func (o *TraceObservation) recordExit(key string, value any) {
@@ -391,6 +397,9 @@ func ObserveTrace(host, event, name string, fields object, responses ...any) Tra
 	o := TraceObservation{Failed: event == PostToolUseFailure, Evidence: "hook_event"}
 	traceControl(&o, fields)
 	shellTool := IsShellTraceTool(name)
+	rest, prefixed := strings.CutPrefix(traceName(name), "mcp__")
+	server, tool, found := strings.Cut(rest, "__")
+	controlMCP := prefixed && found && server != "" && tool != ""
 	if shellTool {
 		traceExit(&o, "event", fields)
 	}
@@ -405,12 +414,9 @@ func ObserveTrace(host, event, name string, fields object, responses ...any) Tra
 			if event == "" || host == HostAntigravity && traceName(name) == "run_command" {
 				traceControl(&o, result)
 			}
-		} else if rest, prefixed := strings.CutPrefix(traceName(name), "mcp__"); prefixed {
-			server, tool, found := strings.Cut(rest, "__")
-			if found && server != "" && tool != "" {
-				o.Failed = o.Failed || result["isError"] == true
-				o.Succeeded = o.Succeeded || result["isError"] == false
-			}
+		} else if controlMCP {
+			o.Failed = o.Failed || result["isError"] == true
+			o.Succeeded = o.Succeeded || result["isError"] == false
 		}
 	}
 	return o
@@ -441,14 +447,10 @@ func TraceStatus(host, name string, params any, o TraceObservation, fallback str
 			return "unknown"
 		}
 	}
-	if o.Succeeded {
-		switch traceName(fallback) {
-		case "success", "ok", "succeeded":
-			return fallback
-		}
+	if o.Succeeded && !traceSucceeded(traceName(fallback)) {
 		return "success"
 	}
-	if host == HostCodex && o.Evidence == "hook_event" {
+	if !o.Succeeded && host == HostCodex && o.Evidence == "hook_event" {
 		switch traceName(name) {
 		case "bash", "shell", "exec_command":
 			return "unknown"

@@ -55,22 +55,13 @@ func OpenPrivateLog(path string) (*os.File, error) {
 	}
 	file, _, err := openRegularFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, true,
 		"service log must be a private regular file")
-	if err != nil {
-		return nil, err
-	}
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return file, nil
+	return chmodPrivate(file, err)
 }
 
 // TrimServiceLog copies up to limit trailing bytes into path+".previous" and
 // truncates path in place so active O_APPEND child descriptors keep the inode.
 func (r *LogRedactor) TrimServiceLog(path string, limit int64) error {
-	if limit <= 0 {
-		limit = DefaultLogLimitBytes
-	}
+	limit = positiveOr(limit, DefaultLogLimitBytes)
 	if !filepath.IsAbs(path) {
 		return errors.New("service log path must be absolute")
 	}
@@ -207,12 +198,8 @@ func (r *LogRedactor) RedactLine(line string) string {
 
 // ReadLogTail reads trailing redacted lines from a private regular log file.
 func (r *LogRedactor) ReadLogTail(path string, maxLines int, maxBytes int64) ([]string, error) {
-	if maxLines <= 0 {
-		maxLines = 50
-	}
-	if maxBytes <= 0 {
-		maxBytes = 64 * 1024
-	}
+	maxLines = positiveOr(maxLines, 50)
+	maxBytes = positiveOr(maxBytes, 64*1024)
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("service log path must be absolute")
 	}
@@ -230,17 +217,12 @@ func (r *LogRedactor) ReadLogTail(path string, maxLines int, maxBytes int64) ([]
 	}
 
 	var nonEmpty []string
-	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) != "" {
+			nonEmpty = append(nonEmpty, r.RedactLine(line))
 		}
-		nonEmpty = append(nonEmpty, r.RedactLine(line))
 	}
-	if len(nonEmpty) > maxLines {
-		nonEmpty = nonEmpty[len(nonEmpty)-maxLines:]
-	}
-	return nonEmpty, nil
+	return nonEmpty[max(0, len(nonEmpty)-maxLines):], nil
 }
 
 // readBoundedLogTail discards a split first line before redaction so a

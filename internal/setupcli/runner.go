@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -47,15 +48,20 @@ type Runner struct {
 	SleepFn       func(context.Context, time.Duration) error
 }
 
-func (r *Runner) defaults() {
-	if r.Environ == nil {
-		r.Environ = os.Getenv
+func defaultProbe[F any](target *F, fallback F) {
+	// Only function fields use this helper. Compare their typed zero value.
+	if reflect.ValueOf(*target).IsNil() {
+		*target = fallback
 	}
+}
+
+func (r *Runner) defaults() {
+	defaultProbe(&r.Environ, os.Getenv)
 	if r.Executable == "" {
-		r.Executable = executable()
+		r.Executable, _ = os.Executable()
 	}
 	homeOverride := r.HomeDir != ""
-	if r.HomeDir == "" {
+	if !homeOverride {
 		r.HomeDir, _ = os.UserHomeDir()
 	}
 	if r.DefaultConfigFn == nil {
@@ -74,54 +80,22 @@ func (r *Runner) defaults() {
 			}
 		}
 	}
-	if r.DiskFreeFn == nil {
-		r.DiskFreeFn = diskFree
-	}
-	if r.DetectAgentsFn == nil {
-		r.DetectAgentsFn = agents.DetectHosts
-	}
-	if r.ScanConflictsFn == nil {
-		r.ScanConflictsFn = agents.ScanHostConflicts
-	}
-	if r.InstallHostConfigFn == nil {
-		r.InstallHostConfigFn = hooks.InstallHostConfig
-	}
-	if r.InspectOwnerStatusFn == nil {
-		r.InspectOwnerStatusFn = bootstrap.InspectOwnerRuntimeStatus
-	}
-	if r.PrepareRuntimeForUpgradeFn == nil {
-		r.PrepareRuntimeForUpgradeFn = bootstrap.PrepareLocalRuntimeForUpgrade
-	}
-	if r.PlanUpgradeCleanupFn == nil {
-		r.PlanUpgradeCleanupFn = bootstrap.PlanUpgradeCleanup
-	}
-	if r.ApplyUpgradeCleanupFn == nil {
-		r.ApplyUpgradeCleanupFn = bootstrap.ApplyUpgradeCleanup
-	}
-	if r.RestartStaleOwnerFn == nil {
-		r.RestartStaleOwnerFn = bootstrap.RestartStaleRuntimeOwnerDetached
-	}
-	if r.RecoverStaleOwnerFn == nil {
-		r.RecoverStaleOwnerFn = bootstrap.RecoverFirstRuntimeOwner
-	}
-	if r.StopOwnerBoundFn == nil {
-		r.StopOwnerBoundFn = supervisor.StopVerifiedOwnerBound
-	}
-	if r.ControlClientFn == nil {
-		r.ControlClientFn = controlplane.NewClient
-	}
-	if r.InspectLocalRuntimeFn == nil {
-		r.InspectLocalRuntimeFn = bootstrap.InspectLocalRuntime
-	}
-	if r.StartLocalRuntimeFn == nil {
-		r.StartLocalRuntimeFn = bootstrap.StartLocalRuntime
-	}
-	if r.ReadLogTailFn == nil {
-		r.ReadLogTailFn = supervisor.ReadLogTail
-	}
-	if r.SleepFn == nil {
-		r.SleepFn = sleep
-	}
+	defaultProbe(&r.DiskFreeFn, diskFree)
+	defaultProbe(&r.DetectAgentsFn, agents.DetectHosts)
+	defaultProbe(&r.ScanConflictsFn, agents.ScanHostConflicts)
+	defaultProbe(&r.InstallHostConfigFn, hooks.InstallHostConfig)
+	defaultProbe(&r.InspectOwnerStatusFn, bootstrap.InspectOwnerRuntimeStatus)
+	defaultProbe(&r.PrepareRuntimeForUpgradeFn, bootstrap.PrepareLocalRuntimeForUpgrade)
+	defaultProbe(&r.PlanUpgradeCleanupFn, bootstrap.PlanUpgradeCleanup)
+	defaultProbe(&r.ApplyUpgradeCleanupFn, bootstrap.ApplyUpgradeCleanup)
+	defaultProbe(&r.RestartStaleOwnerFn, bootstrap.RestartStaleRuntimeOwnerDetached)
+	defaultProbe(&r.RecoverStaleOwnerFn, bootstrap.RecoverFirstRuntimeOwner)
+	defaultProbe(&r.StopOwnerBoundFn, supervisor.StopVerifiedOwnerBound)
+	defaultProbe(&r.ControlClientFn, controlplane.NewClient)
+	defaultProbe(&r.InspectLocalRuntimeFn, bootstrap.InspectLocalRuntime)
+	defaultProbe(&r.StartLocalRuntimeFn, bootstrap.StartLocalRuntime)
+	defaultProbe(&r.ReadLogTailFn, supervisor.ReadLogTail)
+	defaultProbe(&r.SleepFn, sleep)
 }
 
 type session struct {
@@ -168,11 +142,14 @@ func (s *session) probeHookTrust(ctx context.Context, host agents.DetectedHost, 
 	if s.ProbeHookTrustFn != nil {
 		return s.ProbeHookTrustFn(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths)
 	}
-	binary := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir)
-	if binary == "" {
-		binary = s.hookBinaryPath(host)
+	return agents.ProbeHostHookTrustWithBinary(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths, s.syncedOrCurrentHookBinary(host))
+}
+
+func (s *session) syncedOrCurrentHookBinary(host agents.DetectedHost) string {
+	if binary := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir); binary != "" {
+		return binary
 	}
-	return agents.ProbeHostHookTrustWithBinary(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths, binary)
+	return s.hookBinaryPath(host)
 }
 
 func sleep(ctx context.Context, delay time.Duration) error {
@@ -197,13 +174,15 @@ func (s *session) action(requires string, args ...string) {
 			args = append(args, "--"+name, value)
 		}
 	}
-	args = append(slices.Clone(args), "--json")
-	for _, action := range s.NextActions {
-		if action.Requires == requires && slices.Equal(action.Args, args) {
-			return
+	s.AddAction(requires, append(slices.Clone(args), "--json")...)
+}
+
+func (s *session) addHumanSteps(steps ...string) {
+	for _, step := range steps {
+		if !slices.Contains(s.HumanSteps, step) {
+			s.HumanSteps = append(s.HumanSteps, step)
 		}
 	}
-	s.NextActions = append(s.NextActions, nextAction{Args: args, Requires: requires})
 }
 
 const readOnly = "read_only"

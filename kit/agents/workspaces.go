@@ -39,9 +39,9 @@ func DiscoverHostWorkspacesForProfiles(ctx context.Context, opts DiscoveryOption
 		return nil
 	}
 	opts = normalizeDiscovery(opts)
-	kinds := AllowedKinds()
-	if len(opts.Kinds) > 0 {
-		kinds = NormalizeKinds(opts.Kinds)
+	kinds := NormalizeKinds(opts.Kinds)
+	if len(opts.Kinds) == 0 {
+		kinds = AllowedKinds()
 	}
 
 	filter := newWorkspacePathFilter(opts.Home)
@@ -105,9 +105,9 @@ func scanProfileWorkspaceHistory(ctx context.Context, opts DiscoveryOptions, kin
 	if ctx.Err() != nil {
 		return
 	}
-	spec, _ := HostSpecification(kind)
+	spec, _ := hostSpecification(kind)
 	profiles := append([]string{profileDir(spec, opts)}, extraProfiles...)
-	seen := make(map[string]struct{}, len(profiles))
+	seen := make(map[string]bool, len(profiles))
 	var identities FileIdentitySet
 	for _, profile := range profiles {
 		if ctx.Err() != nil {
@@ -117,10 +117,10 @@ func scanProfileWorkspaceHistory(ctx context.Context, opts DiscoveryOptions, kin
 			continue
 		}
 		profile = filepath.Clean(profile)
-		if _, dup := seen[profile]; dup {
+		if seen[profile] {
 			continue
 		}
-		seen[profile] = struct{}{}
+		seen[profile] = true
 		resolved, err := filepath.EvalSymlinks(profile)
 		if err != nil {
 			continue
@@ -223,15 +223,12 @@ func scanCodexWorkspaceHistory(ctx context.Context, profile string, add func(str
 	if ctx.Err() != nil {
 		return
 	}
-	raw, err := SafeReadFile(filepath.Join(profile, "config.toml"), 512<<10)
-	if err != nil {
-		return
-	}
-	config, err := ParseTOML(raw)
-	if err != nil {
-		return
-	}
+	config, _ := readConfig(filepath.Join(profile, "config.toml"), 512<<10, ParseTOML)
 	projects, _ := config["projects"].(map[string]any)
+	addWorkspaceProjects(ctx, projects, add)
+}
+
+func addWorkspaceProjects[V any](ctx context.Context, projects map[string]V, add func(string, string)) {
 	for path := range projects {
 		if ctx.Err() != nil {
 			return
@@ -242,50 +239,55 @@ func scanCodexWorkspaceHistory(ctx context.Context, profile string, add func(str
 
 func scanCodexWorkspaceSessions(ctx context.Context, root string, add func(string, string)) {
 	remaining := 60
-	for _, year := range workspaceDateDirs(ctx, root, 4) {
-		yearDir := filepath.Join(root, year)
-		for _, month := range workspaceDateDirs(ctx, yearDir, 2) {
-			monthDir := filepath.Join(yearDir, month)
-			for _, day := range workspaceDateDirs(ctx, monthDir, 2) {
-				if ctx.Err() != nil {
-					return
-				}
-				if _, err := time.Parse("2006/01/02", year+"/"+month+"/"+day); err != nil {
-					continue
-				}
-				dayDir := filepath.Join(monthDir, day)
-				files, _ := os.ReadDir(dayDir)
-				// Codex rollout filenames start with their timestamp.
-				for i := len(files) - 1; i >= 0; i-- {
-					if ctx.Err() != nil {
-						return
-					}
-					file := files[i]
-					if !file.Type().IsRegular() || filepath.Ext(file.Name()) != ".jsonl" {
-						continue
-					}
-					var record struct {
-						Type      string          `json:"type"`
-						Timestamp json.RawMessage `json:"timestamp"`
-						Payload   struct {
-							CWD string `json:"cwd"`
-						} `json:"payload"`
-					}
-					read, parsed := readWorkspaceFirstRecord(filepath.Join(dayDir, file.Name()), &record)
-					if !read {
-						continue
-					}
-					if parsed && record.Type == "session_meta" && record.Payload.CWD != "" {
-						add(record.Payload.CWD, workspaceTimestamp(record.Timestamp))
-					}
-					remaining--
-					if remaining == 0 {
+	for day := range codexWorkspaceDays(ctx, root) {
+		files, _ := os.ReadDir(day)
+		// Rollout filenames are ordered by their timestamp.
+		for _, file := range slices.Backward(files) {
+			if ctx.Err() != nil {
+				return
+			}
+			if !workspaceSessionFile(file) {
+				continue
+			}
+			var record struct {
+				Type      string          `json:"type"`
+				Timestamp json.RawMessage `json:"timestamp"`
+				Payload   struct {
+					CWD string `json:"cwd"`
+				} `json:"payload"`
+			}
+			read, parsed := readWorkspaceFirstRecord(filepath.Join(day, file.Name()), &record)
+			if !read {
+				continue
+			}
+			if parsed && record.Type == "session_meta" && record.Payload.CWD != "" {
+				add(record.Payload.CWD, workspaceTimestamp(record.Timestamp))
+			}
+			remaining--
+			if remaining == 0 {
+				return
+			}
+		}
+	}
+}
+
+func codexWorkspaceDays(ctx context.Context, root string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, year := range workspaceDateDirs(ctx, root, 4) {
+			for _, month := range workspaceDateDirs(ctx, filepath.Join(root, year), 2) {
+				for _, day := range workspaceDateDirs(ctx, filepath.Join(root, year, month), 2) {
+					date := year + "/" + month + "/" + day
+					if _, err := time.Parse("2006/01/02", date); err == nil && !yield(filepath.Join(root, date)) {
 						return
 					}
 				}
 			}
 		}
 	}
+}
+
+func workspaceSessionFile(entry os.DirEntry) bool {
+	return entry.Type().IsRegular() && filepath.Ext(entry.Name()) == ".jsonl"
 }
 
 func workspaceDateDirs(ctx context.Context, dir string, digits int) []string {
@@ -364,7 +366,7 @@ func recentWorkspaceSessionDirs(ctx context.Context, root string) []os.FileInfo 
 func newestWorkspaceSession(ctx context.Context, path string) os.FileInfo {
 	var newest os.FileInfo
 	for entry := range workspaceHistoryDirEntries(ctx, path) {
-		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".jsonl" {
+		if !workspaceSessionFile(entry) {
 			continue
 		}
 		info, err := entry.Info()
@@ -393,19 +395,18 @@ func scanClaudeWorkspaceConfig(ctx context.Context, home string, add func(string
 	if home == "" || ctx.Err() != nil {
 		return
 	}
-	var config struct {
-		Projects map[string]json.RawMessage `json:"projects"`
+	config, err := readConfig(filepath.Join(home, ".claude.json"), 2<<20, jsonConfig[struct {
+		Projects map[string]json.RawMessage
+	}])
+	if err == nil {
+		addWorkspaceProjects(ctx, config.Projects, add)
 	}
-	raw, err := SafeReadFile(filepath.Join(home, ".claude.json"), 2<<20)
-	if err != nil || json.Unmarshal(raw, &config) != nil {
-		return
-	}
-	for path := range config.Projects {
-		if ctx.Err() != nil {
-			return
-		}
-		add(path, "")
-	}
+}
+
+type workspaceRecord struct {
+	Type      string          `json:"type"`
+	CWD       string          `json:"cwd"`
+	Timestamp json.RawMessage `json:"timestamp"`
 }
 
 func readClaudeWorkspaceSession(path string) (string, string) {
@@ -437,11 +438,7 @@ func readClaudeWorkspaceSession(path string) (string, string) {
 }
 
 func readPiWorkspaceSession(path string) (string, string) {
-	var record struct {
-		Type      string          `json:"type"`
-		CWD       string          `json:"cwd"`
-		Timestamp json.RawMessage `json:"timestamp"`
-	}
+	var record workspaceRecord
 	if _, parsed := readWorkspaceFirstRecord(path, &record); !parsed || record.Type != "session" || record.CWD == "" {
 		return "", ""
 	}
@@ -455,6 +452,25 @@ func readWorkspaceFirstRecord(path string, record any) (read, parsed bool) {
 	}
 	line, _, _ := bytes.Cut(raw, []byte("\n"))
 	return true, json.Unmarshal(line, record) == nil
+}
+
+type editorWorkspaceStorage struct {
+	BackupWorkspaces struct {
+		Folders []struct {
+			FolderURI string `json:"folderUri"`
+		} `json:"folders"`
+	} `json:"backupWorkspaces"`
+	WindowsState struct {
+		LastActiveWindow struct {
+			Folder string `json:"folder"`
+		} `json:"lastActiveWindow"`
+		OpenedWindows []struct {
+			Folder string `json:"folder"`
+		} `json:"openedWindows"`
+	} `json:"windowsState"`
+	ProfileAssociations struct {
+		Workspaces map[string]json.RawMessage `json:"workspaces"`
+	} `json:"profileAssociations"`
 }
 
 func scanEditorWorkspaceHistory(ctx context.Context, home, kind string, add func(string, string)) {
@@ -477,25 +493,8 @@ func scanEditorWorkspaceHistory(ctx context.Context, home, kind string, add func
 			continue
 		}
 		previous = info
-		var state struct {
-			BackupWorkspaces struct {
-				Folders []struct {
-					FolderURI string `json:"folderUri"`
-				} `json:"folders"`
-			} `json:"backupWorkspaces"`
-			WindowsState struct {
-				LastActiveWindow struct {
-					Folder string `json:"folder"`
-				} `json:"lastActiveWindow"`
-				OpenedWindows []struct {
-					Folder string `json:"folder"`
-				} `json:"openedWindows"`
-			} `json:"windowsState"`
-			ProfileAssociations struct {
-				Workspaces map[string]json.RawMessage `json:"workspaces"`
-			} `json:"profileAssociations"`
-		}
-		if json.Unmarshal(raw, &state) != nil {
+		state, err := jsonConfig[editorWorkspaceStorage](raw)
+		if err != nil {
 			continue
 		}
 		for _, folder := range state.BackupWorkspaces.Folders {

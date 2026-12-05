@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 func AgentKeyPath(storeRoot, kind, profile string) string {
@@ -57,7 +59,7 @@ func EnsureBoundAgentKey(storeRoot, keyFile, legacyFile string) (created bool, e
 	if err != nil {
 		return false, err
 	}
-	err = applyHostPreview(newPreview(path, []byte(token)))
+	err = agents.ApplyEditPreview(newPreview(path, []byte(token)), 0o600)
 	if err != nil && !errors.Is(err, os.ErrExist) {
 		return false, err
 	}

@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"cmp"
 	"maps"
 	"path"
 	"regexp"
@@ -30,11 +31,9 @@ var (
 
 func EvaluateCaptureFilter(in CaptureFilterInput) CaptureFilterResult {
 	fields, _ := in.Content.(map[string]any)
-	tool, _ := fields["origin_function"].(string)
+	primary, _ := fields["origin_function"].(string)
 	alternate, _ := fields["tool_name"].(string)
-	if tool == "" {
-		tool = alternate
-	}
+	tool := cmp.Or(primary, alternate)
 	var inputs []map[string]any
 	var topLevelPatchInput []string
 	for _, key := range slices.Sorted(maps.Keys(fields)) {
@@ -59,11 +58,10 @@ func EvaluateCaptureFilter(in CaptureFilterInput) CaptureFilterResult {
 		}
 	}
 	explicitPatch := isPatchTool(tool) || isPatchTool(alternate)
-	patch := in.Kind != "capture_qa" && explicitPatch
+	var patch bool
 	var paths, topLevelPaths []string
 	if in.Kind != "capture_qa" {
-		matched, targets := patchTargets(topLevelPatchInput, explicitPatch)
-		patch, topLevelPaths = patch || matched, targets
+		patch, topLevelPaths = patchTargets(topLevelPatchInput, explicitPatch)
 		for _, params := range inputs {
 			matched, targets := patchTargets(params, explicitPatch)
 			patch = patch || matched
@@ -88,19 +86,13 @@ func EvaluateCaptureFilter(in CaptureFilterInput) CaptureFilterResult {
 		return result
 	}
 	target, object := "工具路径", "文件"
-	if patch {
-		if rule := sensitiveRule(paths); rule != "" {
-			result.Rule, result.Source = rule, "apply_patch"
-			target, object = "补丁路径", "补丁"
-		}
-	}
-	if result.Rule == "" {
-		if rule := sensitiveRule(topLevelPaths); rule != "" {
-			result.Rule, result.Source = rule, "tool_path"
-			target, object = "补丁路径", "补丁"
-		}
-	}
-	if result.Rule == "" {
+	if rule := sensitiveRule(paths); patch && rule != "" {
+		result.Rule, result.Source = rule, "apply_patch"
+		target, object = "补丁路径", "补丁"
+	} else if rule := sensitiveRule(topLevelPaths); rule != "" {
+		result.Rule, result.Source = rule, "tool_path"
+		target, object = "补丁路径", "补丁"
+	} else {
 		result.Rule, result.Source = captureToolPathRule(append(inputs, fields), explicitPatch)
 	}
 	if result.Rule == "" {
@@ -110,24 +102,6 @@ func EvaluateCaptureFilter(in CaptureFilterInput) CaptureFilterResult {
 	result.Reason = label + " " + target + "命中 `" + result.Rule + "` 规则，记录保留在本机（规则命中本身不足以确认" + object + "包含密钥）"
 	result.NextAction = "如需确认内容，请在本机工作区检查对应文件；记录未上传，无需手动重试。"
 	return result
-}
-
-func filterHost(raw string) (string, string) {
-	host := CanonicalHost(raw)
-	switch host {
-	case HostTraeX:
-		return host, "TRAE CLI"
-	case HostTraeIDE:
-		return host, "TRAE CN"
-	case HostCodex:
-		return host, "Codex"
-	case HostAntigravity:
-		return host, "Gemini App"
-	case HostPi:
-		return host, "pi"
-	default:
-		return "", "Agent"
-	}
 }
 
 func isPatchTool(name string) bool {

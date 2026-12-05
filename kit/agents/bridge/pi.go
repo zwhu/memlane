@@ -99,7 +99,7 @@ func (p *piRPC) call(ctx context.Context, command string, fields map[string]any)
 	}
 	switch row["type"] {
 	case "response":
-		if row["id"] != id || row["command"] != command || row["success"] != true {
+		if !piAccepted(row, id, command) {
 			return nil, fault("pi_rpc_rejected")
 		}
 		return object(row["data"]), nil
@@ -110,6 +110,10 @@ func (p *piRPC) call(ctx context.Context, command string, fields map[string]any)
 	default:
 		return nil, fault("pi_unexpected_startup_event")
 	}
+}
+
+func piAccepted(row map[string]any, id, command string) bool {
+	return row["id"] == id && row["command"] == command && row["success"] == true
 }
 
 func (p *piRPC) checkState(ctx context.Context, opts ExecOptions) error {
@@ -138,14 +142,11 @@ func stagePiIdentity(opts ExecOptions, w workspace) error {
 		return err
 	}
 	if models != nil {
-		if err := writePrivate(filepath.Join(w.private, "models.json"), models, 0o400); err != nil {
+		if err := os.WriteFile(filepath.Join(w.private, "models.json"), models, 0o400); err != nil {
 			return err
 		}
 	}
-	if err := os.Symlink(filepath.Join(opts.AuthHome, "auth.json"), filepath.Join(w.private, "auth.json")); err != nil {
-		return err
-	}
-	return nil
+	return os.Symlink(filepath.Join(opts.AuthHome, "auth.json"), filepath.Join(w.private, "auth.json"))
 }
 
 func stagePi(opts ExecOptions, w workspace, req *ParsedRequest) (string, string, error) {
@@ -156,7 +157,7 @@ func stagePi(opts ExecOptions, w workspace, req *ParsedRequest) (string, string,
 	if value := opts.Defaults.ThinkingLevel; value != "" {
 		settings["defaultThinkingLevel"] = value
 	}
-	if err := writePrivate(filepath.Join(w.private, "settings.json"), []byte(encodeJSON(settings)), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(w.private, "settings.json"), []byte(encodeJSON(settings)), 0o600); err != nil {
 		return "", "", err
 	}
 	extension, digest, err := renderPiExtension(opts, req.TransportSchema)
@@ -164,7 +165,7 @@ func stagePi(opts ExecOptions, w workspace, req *ParsedRequest) (string, string,
 		return "", "", err
 	}
 	path := filepath.Join(w.root, "schema-extension.ts")
-	return path, digest, writePrivate(path, extension, 0o400)
+	return path, digest, os.WriteFile(path, extension, 0o400)
 }
 
 func piRPCArgs() []string {
@@ -172,17 +173,7 @@ func piRPCArgs() []string {
 		"--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--no-tools"}
 }
 
-func piEnvironment(w workspace, opts ExecOptions) []string {
-	return w.environment(opts, "PI_CODING_AGENT_DIR="+w.private, "PI_OFFLINE=1", "PI_TELEMETRY=0")
-}
-
 func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out string, err error) {
-	if opts.BridgeKind == "" {
-		opts.BridgeKind = "pi"
-	}
-	if opts.BridgeKind != "pi" {
-		return "", fault("unsupported_generation_bridge", 400)
-	}
 	opts, reqClock, err := prepareExecution(ctx, opts, req, "pi")
 	if err != nil {
 		return "", err
@@ -190,16 +181,24 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 	if opts.BridgeProvider != "deepseek" && opts.BridgeProvider != "ollama" {
 		return "", fault("pi_provider_schema_unsupported", 409)
 	}
-	w, e := createWorkspace(opts, "pi")
+	w, e := createWorkspace(opts, "pi", "pi_process_unavailable")
 	if e != nil {
-		return "", fault("pi_process_unavailable", 503)
+		return "", e
 	}
-	remove := true
+	var t *transport
+	var digest string
 	defer func() {
-		if remove {
-			_ = os.RemoveAll(w.root)
+		if t != nil && interrupted(err) {
+			t.interrupt(map[string]any{"id": "bridge-abort", "type": "abort"})
+		}
+		if !w.close(&err) {
+			out = ""
+		}
+		if t != nil && err == nil && !piSchemaEvidence(t.process.diagnostics(), opts.SchemaEventPrefix, digest) {
+			out, err = "", NewBridgeError("pi_native_schema_unconfirmed", 502, DispatchPhaseTerminal, nil)
 		}
 	}()
+
 	extension, digest, e := stagePi(opts, w, req)
 	if e != nil {
 		if agentErr, ok := e.(*agents.AgentError); ok {
@@ -209,28 +208,15 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 	}
 	args := append(piRPCArgs(), "--provider", opts.BridgeProvider, "--model", opts.Model,
 		"--system-prompt", req.System, "--extension", extension)
-	t, err := startTransport(ctx, reqClock, true, opts, w, "pi", args, piEnvironment(w, opts), 1<<20, 8<<20)
+	t, err = w.start(ctx, reqClock, true, opts, "pi", args, 1<<20, 8<<20)
 	if err != nil {
 		return "", err
 	}
 	p := piRPC{transport: t}
-	defer func() {
-		if p.interrupted(err) {
-			p.interrupt(map[string]any{"id": "bridge-abort", "type": "abort"})
+	for _, command := range []string{"set_auto_retry", "set_auto_compaction"} {
+		if _, err = p.call(ctx, command, map[string]any{"enabled": false}); err != nil {
+			return "", err
 		}
-		remove = p.cleanup(&err)
-		if !remove {
-			out = ""
-		}
-		if err == nil && !piSchemaEvidence(p.process.diagnostics(), opts.SchemaEventPrefix, digest) {
-			out, err = "", NewBridgeError("pi_native_schema_unconfirmed", 502, DispatchPhaseTerminal, nil)
-		}
-	}()
-	if _, err = p.call(ctx, "set_auto_retry", map[string]any{"enabled": false}); err != nil {
-		return "", err
-	}
-	if _, err = p.call(ctx, "set_auto_compaction", map[string]any{"enabled": false}); err != nil {
-		return "", err
 	}
 	if err = p.checkState(ctx, opts); err != nil {
 		return "", err
@@ -264,7 +250,7 @@ func (p *piRPC) finish(ctx context.Context, id string) (string, error) {
 		kind := text(row["type"])
 		switch kind {
 		case "response":
-			if accepted || row["id"] != id || row["command"] != "prompt" || row["success"] != true {
+			if accepted || !piAccepted(row, id, "prompt") {
 				return "", piTerminalFault("pi_prompt_rejected")
 			}
 			accepted = true

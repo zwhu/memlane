@@ -1,7 +1,6 @@
 package bridge
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -42,7 +41,7 @@ func (h cliHarness) traeExec() {
 		cliEmit(map[string]any{"type": "item.updated", "item": map[string]any{"type": "reasoning", "id": "r1", "text": "thinking"}})
 		h.deadlineGate("end")
 	case "cancel", "exec-timeout":
-		h.spawnGrandchild()
+		h.withGrandchild(nil)
 	case "exec-other-thread":
 		cliEmit(map[string]any{"type": "item.completed", "thread_id": "other", "item": map[string]any{"type": "agent_message"}})
 	case "exec-tool":
@@ -67,26 +66,20 @@ func (h cliHarness) traeExec() {
 
 func TestTraeExecCompletion(t *testing.T) {
 	for _, tc := range []struct {
-		name, want, code string
-		structured       bool
+		name, code string
+		structured bool
 	}{
-		{name: "exec-normal-text", want: "hello"},
-		{name: "exec-normal-schema", want: "{\"ok\":true}", structured: true},
-		{name: "exec-bad-schema", code: "codex_schema_failed", structured: true},
-		{name: "exec-no-final", code: "codex_model_failed"},
-		{name: "exec-tool", code: "codex_unexpected_tool_execution"},
-		{name: "exec-error", code: "codex_model_failed"},
-		{name: "exec-context-limit", code: "codex_context_exceeded"},
-		{name: "exec-model-switch", code: "codex_model_or_permissions_changed"},
-		{name: "exec-unknown", code: "codex_event_unrecognized"},
-		{name: "exec-other-thread", code: "codex_event_identity_invalid"},
-		{name: "exec-timeout", code: "codex_timeout"},
-		{name: "exec-unknown-version", code: "traex_tools_not_isolated"},
+		{"normal-text", "", false}, {"normal-schema", "", true}, {"bad-schema", "codex_schema_failed", true},
+		{"no-final", "codex_model_failed", false}, {"tool", "codex_unexpected_tool_execution", false},
+		{"error", "codex_model_failed", false}, {"context-limit", "codex_context_exceeded", false},
+		{"model-switch", "codex_model_or_permissions_changed", false}, {"unknown", "codex_event_unrecognized", false},
+		{"other-thread", "codex_event_identity_invalid", false}, {"timeout", "codex_timeout", false},
+		{"unknown-version", "traex_tools_not_isolated", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opts, _ := cliOptions(t, "traex", tc.name)
+			opts, _ := cliOptions(t, "traex", "exec-"+tc.name)
 			opts.WorkspaceRoot = t.TempDir()
-			if tc.name == "exec-timeout" {
+			if tc.name == "timeout" {
 				opts.IdleTimeout = 300 * time.Millisecond
 			}
 			var usage string
@@ -95,16 +88,11 @@ func TestTraeExecCompletion(t *testing.T) {
 					usage = ev.LastInputTokens
 				}
 			}
-			out, err := Execute(context.Background(), opts, makeRequest(t, tc.structured))
-			if tc.code != "" {
-				requireBridgeError(t, err, tc.code)
-			} else if err != nil || out != tc.want || usage != "12" {
-				t.Fatalf("value %q usage %q error %v", out, usage, err)
-			}
+			out, err := Execute(t.Context(), opts, makeRequest(t, tc.structured))
+			requireCompletion(t, out, err, tc.code, tc.structured)
+			check(t, tc.code != "" || usage == "12", "input token usage: %q", usage)
 			files, err := os.ReadDir(opts.WorkspaceRoot)
-			if err != nil || len(files) != 0 {
-				t.Fatalf("temporary workspace left behind: %v %v", files, err)
-			}
+			check(t, err == nil && len(files) == 0, "temporary workspace left behind: %v %v", files, err)
 		})
 	}
 }

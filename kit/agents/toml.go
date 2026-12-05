@@ -204,52 +204,53 @@ func (p *tomlParser) value(depth int) (any, error) {
 }
 
 func (p *tomlParser) arrayValue(depth int) (any, error) {
-	p.i++
-	result := []any{}
-	for {
-		p.space(true)
-		if p.take(']') {
-			return result, nil
-		}
+	items := []any{}
+	err := p.collection(']', true, func() error {
 		item, err := p.value(depth + 1)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, item)
-		p.space(true)
-		if !p.take(',') {
-			if p.take(']') {
-				return result, nil
-			}
-			return nil, errTOML
-		}
-	}
+		items = append(items, item)
+		return err
+	})
+	return items, err
 }
 
 func (p *tomlParser) inlineValue(depth int) (any, error) {
-	p.i++
-	result := map[string]any{}
-	p.space(false)
-	if p.take('}') {
-		return result, nil
-	}
-	for {
-		p.space(false)
+	table := map[string]any{}
+	err := p.collection('}', false, func() error {
 		keys, err := p.key()
 		if err != nil || !p.take('=') {
-			return nil, errTOML
+			return errTOML
 		}
 		p.space(false)
 		item, err := p.value(depth + 1)
-		if err != nil || !putTOML(result, keys, item) {
-			return nil, errTOML
+		if err != nil || !putTOML(table, keys, item) {
+			return errTOML
 		}
-		p.space(false)
+		return nil
+	})
+	return table, err
+}
+
+// Arrays permit comments, newlines and a trailing comma. Inline tables do not.
+func (p *tomlParser) collection(end byte, multiline bool, entry func() error) error {
+	p.i++
+	p.space(multiline)
+	if p.take(end) {
+		return nil
+	}
+	for {
+		if err := entry(); err != nil {
+			return err
+		}
+		p.space(multiline)
+		if p.take(end) {
+			return nil
+		}
 		if !p.take(',') {
-			if p.take('}') {
-				return result, nil
-			}
-			return nil, errTOML
+			return errTOML
+		}
+		p.space(multiline)
+		if multiline && p.take(end) {
+			return nil
 		}
 	}
 }

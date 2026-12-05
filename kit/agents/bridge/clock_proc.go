@@ -6,13 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -68,12 +68,20 @@ func WithExecutionClock(ctx context.Context, clock *ActivityClock) context.Conte
 	return context.WithValue(ctx, executionClockKey{}, clock)
 }
 
-func executionClockFromContext(ctx context.Context) *ActivityClock {
-	clock, _ := ctx.Value(executionClockKey{}).(*ActivityClock)
-	return clock
+func errorKind(kind string) string {
+	if kind == "traex" {
+		return "codex"
+	}
+	return kind
 }
 
 func prepareExecution(ctx context.Context, opts ExecOptions, req *ParsedRequest, kind string) (ExecOptions, *ActivityClock, error) {
+	if opts.BridgeKind == "" {
+		opts.BridgeKind = kind
+	}
+	if errorKind(opts.BridgeKind) != kind {
+		return opts, nil, fault("unsupported_generation_bridge", 400)
+	}
 	if err := ctx.Err(); err != nil {
 		return opts, nil, executionFailure(kind, DispatchPhasePreDispatch, err)
 	}
@@ -84,92 +92,80 @@ func prepareExecution(ctx context.Context, opts ExecOptions, req *ParsedRequest,
 	if err != nil {
 		return opts, nil, err
 	}
-	clock := executionClockFromContext(ctx)
+	clock, _ := ctx.Value(executionClockKey{}).(*ActivityClock)
 	if clock == nil {
 		clock = NewExecutionClock(opts.IdleTimeout, opts.TurnTimeout)
 	}
 	return opts, clock, preflightFailure(ctx, clock, kind)
 }
 
-func (c *ActivityClock) checkExpiryLocked(now time.Duration) error {
-	if c.expiredErr != nil {
-		return c.expiredErr
+func (c *ActivityClock) nextDeadline() (time.Duration, error) {
+	if c.hasHard && c.hardAt <= c.idleAt {
+		return c.hardAt, ErrTurnTimeout
 	}
-	idleExpired, hardExpired := now >= c.idleAt, c.hasHard && now >= c.hardAt
-	switch {
-	case hardExpired && (!idleExpired || c.hardAt <= c.idleAt):
-		c.expiredErr = ErrTurnTimeout
-	case idleExpired:
-		c.expiredErr = ErrIdleTimeout
-	}
-	return c.expiredErr
+	return c.idleAt, ErrIdleTimeout
 }
 
-func (c *ActivityClock) Touch() { c.TryTouch() }
+func (c *ActivityClock) remainingLocked(now time.Duration) (time.Duration, error) {
+	deadline, cause := c.nextDeadline()
+	if c.expiredErr == nil && now >= deadline {
+		c.expiredErr = cause
+	}
+	if c.expiredErr != nil {
+		return 0, c.expiredErr
+	}
+	return deadline - now, nil
+}
 
-func (c *ActivityClock) TryTouch() bool {
+func (c *ActivityClock) Touch()         { c.TryTouch() }
+func (c *ActivityClock) TryTouch() bool { return c.renew(nil) }
+
+// Reset changes the idle interval while the clock is live.
+func (c *ActivityClock) Reset(timeout time.Duration) { c.renew(&timeout) }
+
+func (c *ActivityClock) renew(timeout *time.Duration) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
-	if c.checkExpiryLocked(now) != nil {
+	if _, err := c.remainingLocked(now); err != nil {
 		return false
+	}
+	if timeout != nil {
+		c.idleTimeout = *timeout
 	}
 	c.idleAt = deadlineAfter(now, c.idleTimeout)
 	return true
 }
 
-// Reset changes the idle interval while the clock is live.
-func (c *ActivityClock) Reset(timeout time.Duration) {
+func (c *ActivityClock) remaining() (time.Duration, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.now()
-	if c.checkExpiryLocked(now) == nil {
-		c.idleTimeout, c.idleAt = timeout, deadlineAfter(now, timeout)
-	}
-}
-
-func (c *ActivityClock) remainingLocked(now time.Duration) time.Duration {
-	remaining := c.idleAt - now
-	if c.hasHard {
-		remaining = min(remaining, c.hardAt-now)
-	}
-	return remaining
+	return c.remainingLocked(c.now())
 }
 
 func (c *ActivityClock) Remaining() time.Duration {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := c.now()
-	if c.checkExpiryLocked(now) != nil {
-		return 0
-	}
-	return c.remainingLocked(now)
+	remaining, _ := c.remaining()
+	return remaining
 }
 
 func (c *ActivityClock) Err() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.checkExpiryLocked(c.now())
+	_, err := c.remaining()
+	return err
 }
 
 func (c *ActivityClock) Expired() bool { return c.Err() != nil }
 
 func (c *ActivityClock) nextWait() (time.Duration, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := c.now()
-	if err := c.checkExpiryLocked(now); err != nil {
-		return 0, err
-	}
-	return min(c.remainingLocked(now), c.maxWaitStep), nil
+	remaining, err := c.remaining()
+	return min(remaining, c.maxWaitStep), err
 }
 
 func (c *ActivityClock) probeClock() *ActivityClock {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
-	remaining := min(5*time.Second, c.remainingLocked(now))
-	return &ActivityClock{now: c.now, idleAt: now + remaining, maxWaitStep: c.maxWaitStep}
+	deadline, _ := c.nextDeadline()
+	return &ActivityClock{now: c.now, idleAt: min(deadline, deadlineAfter(now, 5*time.Second)), maxWaitStep: c.maxWaitStep}
 }
 
 func executionErr(ctx context.Context, clock *ActivityClock) error {
@@ -179,71 +175,58 @@ func executionErr(ctx context.Context, clock *ActivityClock) error {
 	return clock.Err()
 }
 
-type idleResult[T any] struct {
-	value T
-	err   error
-}
-
 func withIdle[T any](ctx context.Context, clock *ActivityClock, operation func() (T, error)) (T, error) {
 	return withCancelableIdle(ctx, clock, operation, nil)
 }
 
 func withCancelableIdle[T any](ctx context.Context, clock *ActivityClock, operation func() (T, error), interrupt func() bool) (T, error) {
 	var zero T
-	if err := ctx.Err(); err != nil {
+	if err := executionErr(ctx, clock); err != nil {
 		return zero, err
 	}
-	next, err := clock.nextWait()
-	if err != nil {
-		return zero, err
-	}
-	done := make(chan idleResult[T], 1)
-	go func() { v, err := operation(); done <- idleResult[T]{v, err} }()
-	timer := time.NewTimer(next)
-	defer timer.Stop()
-	stop := func() {
+	done := make(chan struct{})
+	var value T
+	var operationErr error
+	go func() {
+		value, operationErr = operation()
+		close(done)
+	}()
+	if err := waitForDone(ctx, clock, done); err != nil {
 		if interrupt != nil && interrupt() {
 			<-done
 		}
+		return zero, err
 	}
+	return value, operationErr
+}
+
+func waitForDone(ctx context.Context, clock *ActivityClock, done <-chan struct{}) error {
+	next, err := clock.nextWait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	timer := time.NewTimer(next)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			stop()
-			return zero, ctx.Err()
-		case result := <-done:
-			if err := executionErr(ctx, clock); err != nil {
-				return zero, err
-			}
-			return result.value, result.err
+			return ctx.Err()
+		case <-done:
+			return executionErr(ctx, clock)
 		case <-timer.C:
-			if err := ctx.Err(); err != nil {
-				stop()
-				return zero, err
+			next, err = clock.nextWait()
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			next, err := clock.nextWait()
 			if err != nil {
-				stop()
-				return zero, err
+				return err
 			}
 			timer.Reset(next)
 		}
 	}
-}
-
-func waitForDone(ctx context.Context, clock *ActivityClock, done <-chan struct{}) error {
-	// Cancel the local waiter when the clock expires, even if done stays open.
-	waitCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	_, err := withIdle(ctx, clock, func() (struct{}, error) {
-		select {
-		case <-done:
-			return struct{}{}, nil
-		case <-waitCtx.Done():
-			return struct{}{}, waitCtx.Err()
-		}
-	})
-	return err
 }
 
 type activityReader struct {
@@ -346,39 +329,38 @@ func startIsolatedProcess(ctx context.Context, cmd *exec.Cmd, clock *ActivityClo
 	if err := executionErr(ctx, clock); err != nil {
 		return nil, err
 	}
-	stdin, in, err := os.Pipe()
-	if err != nil {
-		return nil, err
+	var parent [3]*os.File
+	for i, target := range []*io.Writer{nil, &cmd.Stdout, &cmd.Stderr} {
+		read, write, err := os.Pipe()
+		if err != nil {
+			for _, pipe := range parent[:i] {
+				pipe.Close()
+			}
+			return nil, err
+		}
+		if target == nil {
+			cmd.Stdin = read
+			defer read.Close()
+			parent[i] = write
+		} else {
+			*target = write
+			defer write.Close()
+			parent[i] = read
+		}
 	}
-	stdout, out, err := os.Pipe()
-	if err != nil {
-		stdin.Close()
-		in.Close()
-		return nil, err
-	}
-	stderr, diag, err := os.Pipe()
-	if err != nil {
-		stdin.Close()
-		in.Close()
-		stdout.Close()
-		out.Close()
-		return nil, err
-	}
-	defer stdin.Close()
-	defer out.Close()
-	defer diag.Close()
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, out, diag
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	err = executionErr(ctx, clock)
+	err := executionErr(ctx, clock)
 	if err == nil {
 		err = cmd.Start()
 	}
 	if err != nil {
-		in.Close()
-		stdout.Close()
-		stderr.Close()
+		for _, pipe := range parent {
+			pipe.Close()
+		}
 		return nil, err
 	}
+	in, stdout, stderr := parent[0], parent[1], parent[2]
+
 	var reader io.Reader = stdout
 	if stdoutByteActivity {
 		reader = activityReader{stdout, clock}
@@ -388,14 +370,8 @@ func startIsolatedProcess(ctx context.Context, cmd *exec.Cmd, clock *ActivityClo
 	go func() { p.waitErr = cmd.Wait(); close(p.done) }()
 	go func() {
 		defer close(p.drained)
-		var buf [4096]byte
-		for {
-			n, err := stderr.Read(buf[:])
-			p.diagnostic.Write(buf[:min(n, max(0, 16384-p.diagnostic.Len()))])
-			if err != nil {
-				return
-			}
-		}
+		_, _ = io.CopyN(&p.diagnostic, stderr, 16<<10)
+		_, _ = io.Copy(io.Discard, stderr)
 	}()
 	return p, nil
 }
@@ -423,8 +399,7 @@ func (p *IsolatedProcess) stopGroup(ctx context.Context, sig syscall.Signal, wai
 	if p.groupReaped() {
 		return true
 	}
-	// A child can exit between the existence check and the signal. Poll the
-	// group until the grace interval expires, including when signaling fails.
+	// Poll even if the group exits between the existence check and the signal.
 	_ = syscall.Kill(-p.PID, sig)
 	timer := time.NewTimer(max(0, wait))
 	defer timer.Stop()
@@ -443,12 +418,7 @@ func (p *IsolatedProcess) stopGroup(ctx context.Context, sig syscall.Signal, wai
 }
 
 func (p *IsolatedProcess) groupReaped() bool {
-	select {
-	case <-p.done:
-		return !daemon.ProcessGroupExists(p.PID)
-	default:
-		return false
-	}
+	return p.exited() && !daemon.ProcessGroupExists(p.PID)
 }
 
 func (p *IsolatedProcess) exited() bool {
@@ -473,30 +443,63 @@ var secretPattern = regexp.MustCompile(`(?i)(bearer[ \t]+[^\s"'\x60,;]+|sk-[a-z0
 
 func ScrubSecrets(s string) string { return secretPattern.ReplaceAllString(s, "[redacted]") }
 
-type workspace struct{ root, home, private, task string }
+type workspace struct {
+	root, home, private, task string
+	transport                 *transport
+	retain                    bool
+}
 
-func createWorkspace(opts ExecOptions, privateName string) (workspace, error) {
+func (w *workspace) close(err *error) bool {
+	if w.transport != nil && !w.transport.cleanup(err) {
+		w.retain = true
+	}
+	if !w.retain {
+		_ = os.RemoveAll(w.root)
+	}
+	return !w.retain
+}
+
+func createWorkspace(opts ExecOptions, privateName, failure string) (workspace, error) {
 	root, err := os.MkdirTemp(opts.WorkspaceRoot, opts.TempPrefix+"-")
 	if err != nil {
-		return workspace{}, err
+		return workspace{}, fault(failure, 503)
 	}
-	w := workspace{root, filepath.Join(root, "home"), filepath.Join(root, privateName), filepath.Join(root, "task")}
+	w := workspace{root: root, home: filepath.Join(root, "home"), private: filepath.Join(root, privateName), task: filepath.Join(root, "task")}
 	for _, path := range []string{w.home, w.private, w.task} {
 		if err := os.MkdirAll(path, 0o700); err != nil {
-			return workspace{}, errors.Join(err, os.RemoveAll(root))
+			_ = os.RemoveAll(root)
+			return workspace{}, fault(failure, 503)
 		}
 	}
 	return w, nil
 }
 
-func (w workspace) environment(opts ExecOptions, extra ...string) []string {
+func writeWorkspaceFiles(files map[string][]byte) error {
+	for path, body := range files {
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var forwardedEnv = []string{"LANG", "LC_ALL", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"}
+
+func (w workspace) environment(opts ExecOptions) []string {
 	env := []string{"HOME=" + w.home, "TMPDIR=" + w.root, "PATH=" + buildChildPath(opts)}
-	for _, key := range []string{"LANG", "LC_ALL", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"} {
+	for _, key := range forwardedEnv {
 		if value := opts.Environ(key); value != "" {
 			env = append(env, key+"="+value)
 		}
 	}
-	env = append(env, extra...)
+	switch opts.BridgeKind {
+	case "codex":
+		env = append(env, "CODEX_HOME="+w.private)
+	case "traex":
+		env = append(env, "TRAE_HOME="+w.private, "TRAECLI_HOME="+filepath.Join(w.private, "cli"))
+	case "pi":
+		env = append(env, "PI_CODING_AGENT_DIR="+w.private, "PI_OFFLINE=1", "PI_TELEMETRY=0")
+	}
 	return append(env, opts.ProcessingEnvKey+"=1")
 }
 
@@ -505,29 +508,29 @@ func (w workspace) environment(opts ExecOptions, extra ...string) []string {
 // and, for `#!/usr/bin/env <interp>` scripts, the single directory owning that
 // interpreter if it is not already reachable in the minimal PATH.
 func buildChildPath(opts ExecOptions) string {
-	seen := make(map[string]bool, 6)
-	dirs := make([]string, 0, 6)
+	dirs := make([]string, 0, 5)
 	addDir := func(dir string) {
 		dir = strings.TrimSpace(dir)
 		if dir == "" || !filepath.IsAbs(dir) {
 			return
 		}
 		dir = filepath.Clean(dir)
-		if seen[dir] {
-			return
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
 		}
-		seen[dir] = true
-		dirs = append(dirs, dir)
 	}
 	if opts.Executable != "" {
 		addDir(filepath.Dir(opts.Executable))
 	}
 	addDir(opts.LauncherDir)
-	if interp := envShebangInterpreter(opts.Executable); interp != "" {
-		if !executableInDirs(interp, append(append([]string(nil), dirs...), "/usr/bin", "/bin")) && opts.Environ != nil {
-			if dir := findInterpreterDir(interp, opts.Environ("PATH")); dir != "" {
-				addDir(dir)
+	if interp := envShebangInterpreter(opts.Executable); interp != "" && opts.Environ != nil &&
+		findInterpreterDir(interp, append(slices.Clone(dirs), "/usr/bin", "/bin")) == "" {
+		dir := findInterpreterDir(interp, filepath.SplitList(opts.Environ("PATH")))
+		if dir != "" {
+			if resolved, err := filepath.EvalSymlinks(dir); err == nil && filepath.IsAbs(resolved) {
+				dir = resolved
 			}
+			addDir(dir)
 		}
 	}
 	addDir("/usr/bin")
@@ -574,26 +577,11 @@ func isExecutableRegular(path string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
 }
 
-func executableInDirs(name string, dirs []string) bool {
+func findInterpreterDir(name string, dirs []string) string {
 	for _, dir := range dirs {
-		if dir != "" && isExecutableRegular(filepath.Join(dir, name)) {
-			return true
-		}
-	}
-	return false
-}
-
-func findInterpreterDir(name, rawPath string) string {
-	for _, dir := range filepath.SplitList(rawPath) {
 		dir = strings.TrimSpace(dir)
-		if dir == "" || !filepath.IsAbs(dir) {
-			continue
-		}
-		if isExecutableRegular(filepath.Join(dir, name)) {
-			if resolved, err := filepath.EvalSymlinks(dir); err == nil && filepath.IsAbs(resolved) {
-				return filepath.Clean(resolved)
-			}
-			return filepath.Clean(dir)
+		if filepath.IsAbs(dir) && isExecutableRegular(filepath.Join(dir, name)) {
+			return dir
 		}
 	}
 	return ""
@@ -608,17 +596,13 @@ type transport struct {
 
 func (t *transport) read(ctx context.Context, clock *ActivityClock) (map[string]any, error) {
 	line, err := readLineWithClock(ctx, t.process.Stdout, clock, t.lineLimit, t.stdoutByteActivity)
-	if err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, errLineLimit) {
-			if t.kind == "codex" {
-				if errors.Is(err, errLineLimit) {
-					return nil, t.fault("codex_output_limit")
-				}
-				return nil, t.fault("codex_transport_closed")
-			}
-			return nil, t.fault(t.kind + "_transport_closed_or_limit")
-		}
-		return nil, t.ioError(err)
+	switch {
+	case t.kind == "codex" && errors.Is(err, errLineLimit):
+		return nil, t.fault("codex_output_limit")
+	case t.kind != "codex" && (errors.Is(err, io.EOF) || errors.Is(err, errLineLimit)):
+		return nil, t.fault(t.kind + "_transport_closed_or_limit")
+	case err != nil:
+		return nil, executionFailure(t.kind, t.phase(), err)
 	}
 	t.bytesReceived += len(line)
 	if t.bytesReceived > t.totalLimit {
@@ -661,10 +645,7 @@ func (t *transport) write(ctx context.Context, clock *ActivityClock, payload []b
 	if dispatch {
 		t.issued = true
 	}
-	if err := WriteAllWithIdle(ctx, t.process.Stdin, payload, clock); err != nil {
-		return t.ioError(err)
-	}
-	return nil
+	return t.failure(WriteAllWithIdle(ctx, t.process.Stdin, payload, clock))
 }
 
 func (t *transport) phase() DispatchPhase {
@@ -679,13 +660,13 @@ func (t *transport) fault(code string) *BridgeError {
 }
 
 func (t *transport) check(ctx context.Context, clock *ActivityClock) error {
-	if err := executionErr(ctx, clock); err != nil {
-		return t.ioError(err)
-	}
-	return nil
+	return t.failure(executionErr(ctx, clock))
 }
 
-func (t *transport) ioError(err error) error {
+func (t *transport) failure(err error) error {
+	if err == nil {
+		return nil
+	}
 	return executionFailure(t.kind, t.phase(), err)
 }
 
@@ -711,7 +692,7 @@ func preflightFailure(ctx context.Context, clock *ActivityClock, kind string) er
 	return nil
 }
 
-func (t *transport) interrupted(err error) bool {
+func interrupted(err error) bool {
 	return isWatchdogTimeout(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
@@ -740,10 +721,8 @@ func (t *transport) cleanup(err *error) bool {
 	return true
 }
 
-func startTransport(ctx context.Context, clock *ActivityClock, stdoutByteActivity bool, opts ExecOptions, w workspace, kind string, args, env []string, lineLimit, totalLimit int) (*transport, error) {
-	cmd := exec.Command(opts.Executable, args...)
-	cmd.Dir, cmd.Env = w.task, env
-	p, err := startIsolatedProcess(ctx, cmd, clock, stdoutByteActivity)
+func (w *workspace) start(ctx context.Context, clock *ActivityClock, stdoutByteActivity bool, opts ExecOptions, kind string, args []string, lineLimit, totalLimit int) (*transport, error) {
+	p, err := w.startProcess(ctx, clock, stdoutByteActivity, opts, args)
 	if err != nil {
 		if stateErr := preflightFailure(ctx, clock, kind); stateErr != nil {
 			return nil, stateErr
@@ -753,7 +732,14 @@ func startTransport(ctx context.Context, clock *ActivityClock, stdoutByteActivit
 	if !stdoutByteActivity {
 		p.Clock = nil
 	}
-	return &transport{process: p, kind: kind, lineLimit: lineLimit, totalLimit: totalLimit, stdoutByteActivity: stdoutByteActivity}, nil
+	w.transport = &transport{process: p, kind: kind, lineLimit: lineLimit, totalLimit: totalLimit, stdoutByteActivity: stdoutByteActivity}
+	return w.transport, nil
+}
+
+func (w workspace) startProcess(ctx context.Context, clock *ActivityClock, creditBytes bool, opts ExecOptions, args []string) (*IsolatedProcess, error) {
+	cmd := exec.Command(opts.Executable, args...)
+	cmd.Dir, cmd.Env = w.task, w.environment(opts)
+	return startIsolatedProcess(ctx, cmd, clock, creditBytes)
 }
 
 func encodeJSON(v any) string {
@@ -764,9 +750,38 @@ func encodeJSON(v any) string {
 	return string(bytes)
 }
 
-func writePrivate(path string, data []byte, mode os.FileMode) error {
-	if err := os.WriteFile(path, data, mode); err != nil {
-		return fmt.Errorf("private workspace write: %w", err)
+func (p *IsolatedProcess) wait(ctx context.Context, clock *ActivityClock) error {
+	return waitForDone(ctx, clock, p.done)
+}
+
+func preserveProbeBudget(ctx context.Context, clock *ActivityClock, err *error) {
+	if budget := preflightFailure(ctx, clock, "codex"); budget != nil && !errors.Is(*err, ErrCleanupUnknown) {
+		*err = budget
 	}
-	return nil
+}
+
+// Probes never grant progress credit. Only the request clock can turn a
+// best-effort probe failure into a deadline or cancellation error.
+func (w *workspace) probe(ctx context.Context, opts ExecOptions, clock *ActivityClock, args []string, lineLimit, totalLimit int, accept func(string, int) bool, err *error) (failed bool) {
+	probe := clock.probeClock()
+	p, startErr := w.startProcess(ctx, probe, false, opts, args)
+	if startErr != nil {
+		return true
+	}
+	defer func() {
+		t := transport{kind: "codex", process: p}
+		if !t.cleanup(err) {
+			w.retain, failed = true, true
+		}
+	}()
+	for i, received := 0, 0; ; i++ {
+		line, readErr := readLineWithClock(ctx, p.Stdout, probe, lineLimit, false)
+		if readErr == io.EOF {
+			return p.wait(ctx, probe) != nil || p.waitErr != nil
+		}
+		received += len(line)
+		if readErr != nil || received > totalLimit || !accept(string(line), i) {
+			return true
+		}
+	}
 }

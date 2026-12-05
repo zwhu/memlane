@@ -3,7 +3,6 @@ package agents
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -28,7 +27,7 @@ func ValidatePrivateDir(dir string) (os.FileInfo, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("private directory is not a directory: %s", clean)
 	}
-	fd, err := syscall.Open(clean, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Open(clean, directoryOpenFlags, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open private directory %s: %w", clean, err)
 	}
@@ -42,17 +41,25 @@ func ValidatePrivateDir(dir string) (os.FileInfo, error) {
 	if !os.SameFile(info, finfo) || !finfo.IsDir() {
 		return nil, fmt.Errorf("private directory changed during validation: %s", clean)
 	}
-	st, ok := finfo.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil, fmt.Errorf("unable to inspect ownership of directory: %s", clean)
-	}
-	if st.Uid != uint32(os.Geteuid()) {
-		return nil, fmt.Errorf("private directory %s is owned by uid %d, expected %d", clean, st.Uid, os.Geteuid())
-	}
-	if perm := finfo.Mode().Perm(); perm&0o022 != 0 {
-		return nil, fmt.Errorf("insecure directory permissions %04o on %s (run: chmod 700 %q)", perm, clean, clean)
+	if err := verifyPrivateDirectory(finfo, clean, false); err != nil {
+		return nil, err
 	}
 	return finfo, nil
+}
+
+func verifyPrivateDirectory(info os.FileInfo, path string, ownerOnly bool) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("unable to inspect ownership of directory: %s", path)
+	}
+	if st.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("private directory %s is owned by uid %d, expected %d", path, st.Uid, os.Geteuid())
+	}
+	perm := info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+	if perm&0o022 != 0 || ownerOnly && perm != 0o700 {
+		return fmt.Errorf("insecure directory permissions %04o on %s (run: chmod 700 %q)", perm, path, path)
+	}
+	return nil
 }
 
 // SafeReadPrivateFile safely reads a private 0600 regular file owned by the
@@ -128,7 +135,7 @@ func SafeReadPrivateFileInPrivateDir(path string, maxBytes int64) ([]byte, os.Fi
 	if err := checkPrivateDirectory(root, true); err != nil {
 		return nil, nil, err
 	}
-	fd, err := unix.Openat(int(root.Fd()), dirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(int(root.Fd()), dirName, directoryOpenFlags, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open private directory %s: %w", dirPath, err)
 	}
@@ -145,20 +152,12 @@ func checkPrivateDirectory(dir *os.File, ownerOnly bool) error {
 	if err != nil {
 		return err
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st.Uid != uint32(os.Geteuid()) {
-		return fmt.Errorf("unexpected private directory owner: %s", dir.Name())
-	}
-	perm := info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
-	if perm&0o022 != 0 || ownerOnly && perm != 0o700 {
-		return fmt.Errorf("insecure directory permissions %04o on %s (run: chmod 700 %q)", perm, dir.Name(), dir.Name())
-	}
-	return nil
+	return verifyPrivateDirectory(info, dir.Name(), ownerOnly)
 }
 
 func readPrivateFileAt(dir *os.File, name string, maxBytes int64) ([]byte, os.FileInfo, error) {
 	clean := filepath.Join(dir.Name(), name)
-	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(int(dir.Fd()), name, fileReadFlags, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open private file %s: %w", clean, err)
 	}
@@ -184,16 +183,16 @@ func readPrivateFileAt(dir *os.File, name string, maxBytes int64) ([]byte, os.Fi
 	if st.Nlink != 1 {
 		return nil, nil, fmt.Errorf("private file %s must not have hardlinks (nlink=%d)", clean, st.Nlink)
 	}
+	overflow := fmt.Errorf("private file %s exceeds size limit (%d bytes)", clean, maxBytes)
 	if info.Size() > maxBytes {
 		return nil, nil, fmt.Errorf("private file %s exceeds size limit (%d > %d)", clean, info.Size(), maxBytes)
 	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	data, err := readBounded(f, maxBytes, -1, overflow)
+	if err == overflow {
+		return nil, nil, err
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("read private file %s: %w", clean, err)
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, nil, fmt.Errorf("private file %s exceeds size limit (%d bytes)", clean, maxBytes)
 	}
 	return data, info, nil
 }

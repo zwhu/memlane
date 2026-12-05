@@ -138,18 +138,14 @@ func canonicalDir(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	abs, err := filepath.Abs(resolved)
-	if err != nil {
-		return "", err
-	}
-	info, err := os.Stat(abs)
+	info, err := os.Stat(resolved)
 	if err != nil {
 		return "", err
 	}
 	if !info.IsDir() {
 		return "", errors.New("store root must be a directory")
 	}
-	return abs, nil
+	return resolved, nil
 }
 
 func canonicalPathMaybeMissing(path string) (string, error) {
@@ -157,7 +153,7 @@ func canonicalPathMaybeMissing(path string) (string, error) {
 		return "", errors.New("path must be absolute")
 	}
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return filepath.Abs(resolved)
+		return resolved, nil
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
@@ -165,7 +161,7 @@ func canonicalPathMaybeMissing(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Abs(filepath.Join(parentResolved, filepath.Base(path)))
+	return filepath.Join(parentResolved, filepath.Base(path)), nil
 }
 
 // OwnerFingerprint identifies an owner by its PID, start time, store and config.
@@ -273,12 +269,9 @@ func (cfg LockConfig) AcquireUpgradeLock(storeRoot string) (*UpgradeLock, error)
 	if err != nil {
 		return nil, err
 	}
-	file, _, err := openRegularFile(filepath.Join(canonical, cfg.UpgradeLockFilename),
-		os.O_CREATE|os.O_RDWR, true, "upgrade lock must be a private regular file")
+	file, err := lockRegularFile(filepath.Join(canonical, cfg.UpgradeLockFilename), true,
+		"upgrade lock must be a private regular file", ErrUpgradeLocked)
 	if err != nil {
-		return nil, err
-	}
-	if err := acquireFileLock(file, ErrUpgradeLocked); err != nil {
 		return nil, err
 	}
 	return &UpgradeLock{file: file}, nil
@@ -303,24 +296,34 @@ func (cfg LockConfig) acquireStoreLock(storeRoot string) (*OwnerLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	file, _, err := openRegularFile(filepath.Join(canonical, cfg.OwnerLockFilename),
-		os.O_CREATE|os.O_RDWR, false, "service owner lock must be a regular file")
+	return cfg.lockStore(canonical)
+}
+
+func (cfg LockConfig) lockStore(canonical string) (*OwnerLock, error) {
+	file, err := lockRegularFile(filepath.Join(canonical, cfg.OwnerLockFilename), false,
+		"service owner lock must be a regular file", ErrOwnerLocked)
 	if err != nil {
 		return nil, err
 	}
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
+	return &OwnerLock{file: file, storeRoot: canonical,
+		receiptPath: filepath.Join(canonical, cfg.OwnerReceiptFilename), marshal: cfg.Codec.Marshal}, nil
+}
+
+func lockRegularFile(path string, private bool, invalid string, busy error) (*os.File, error) {
+	file, _, err := openRegularFile(path, os.O_CREATE|os.O_RDWR, private, invalid)
+	if err != nil {
 		return nil, err
 	}
-	if err := acquireFileLock(file, ErrOwnerLocked); err != nil {
+	if !private {
+		file, err = chmodPrivate(file, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := acquireFileLock(file, busy); err != nil {
 		return nil, err
 	}
-	return &OwnerLock{
-		file:        file,
-		storeRoot:   canonical,
-		receiptPath: filepath.Join(canonical, cfg.OwnerReceiptFilename),
-		marshal:     cfg.Codec.Marshal,
-	}, nil
+	return file, nil
 }
 
 // AcquireOwner acquires the exclusive owner lock and refuses an unrecovered receipt.
@@ -376,6 +379,17 @@ func (l *OwnerLock) WriteRecord(rec OwnerRecord) error {
 	return os.Rename(tmpPath, l.receiptPath)
 }
 
+func chmodPrivate(file *os.File, err error) (*os.File, error) {
+	if err == nil {
+		err = file.Chmod(0o600)
+		if err != nil {
+			_ = file.Close()
+			file = nil
+		}
+	}
+	return file, err
+}
+
 func writePrivateFile(file *os.File, payload []byte) (err error) {
 	defer func() { err = errors.Join(err, file.Close()) }()
 	if err := file.Chmod(0o600); err != nil {
@@ -424,13 +438,16 @@ func (cfg LockConfig) ReadOwnerRecord(storeRoot string) (OwnerRecord, []byte, er
 	if err != nil {
 		return OwnerRecord{}, nil, err
 	}
-	var rec OwnerRecord
 	canonical, err := canonicalDir(storeRoot)
 	if err != nil {
-		return rec, nil, err
+		return OwnerRecord{}, nil, err
 	}
-	receiptPath := filepath.Join(canonical, cfg.OwnerReceiptFilename)
-	f, info, err := openRegularFile(receiptPath, os.O_RDONLY, true, "private regular owner receipt required")
+	return cfg.readOwnerRecord(canonical)
+}
+
+func (cfg LockConfig) readOwnerRecord(canonical string) (OwnerRecord, []byte, error) {
+	var rec OwnerRecord
+	f, info, err := openRegularFile(filepath.Join(canonical, cfg.OwnerReceiptFilename), os.O_RDONLY, true, "private regular owner receipt required")
 	if err != nil {
 		return rec, nil, err
 	}
@@ -514,25 +531,7 @@ type OwnerInspection struct {
 // InspectOwner performs a non-blocking probe of the canonical .service-owner flock
 // and reads the owner receipt when present without mutating ownership.
 func (cfg LockConfig) InspectOwner(storeRoot string) (OwnerInspection, error) {
-	cfg, err := cfg.normalized()
-	if err != nil {
-		return OwnerInspection{}, err
-	}
-	canonical, err := canonicalDir(storeRoot)
-	if err != nil {
-		return OwnerInspection{}, err
-	}
-	out := OwnerInspection{StoreRoot: canonical}
-	lock, err := cfg.acquireStoreLock(canonical)
-	if errors.Is(err, ErrOwnerLocked) {
-		out.Locked = true
-	} else if err != nil {
-		return OwnerInspection{}, err
-	} else {
-		_ = lock.Release()
-	}
-
-	return cfg.inspectOwnerReceipt(out), nil
+	return cfg.inspectOwner(storeRoot, false)
 }
 
 // ProbeFileLockedReadOnly probes an exclusive flock without creating or changing the file.
@@ -561,6 +560,10 @@ func InspectOwnerReadOnly(storeRoot string) (OwnerInspection, error) {
 }
 
 func (cfg LockConfig) InspectOwnerReadOnly(storeRoot string) (OwnerInspection, error) {
+	return cfg.inspectOwner(storeRoot, true)
+}
+
+func (cfg LockConfig) inspectOwner(storeRoot string, readOnly bool) (OwnerInspection, error) {
 	cfg, err := cfg.normalized()
 	if err != nil {
 		return OwnerInspection{}, err
@@ -569,23 +572,29 @@ func (cfg LockConfig) InspectOwnerReadOnly(storeRoot string) (OwnerInspection, e
 	if err != nil {
 		return OwnerInspection{}, err
 	}
-	locked, _, err := ProbeFileLockedReadOnly(filepath.Join(canonical, cfg.OwnerLockFilename))
+	out := OwnerInspection{StoreRoot: canonical}
+	if readOnly {
+		out.Locked, _, err = ProbeFileLockedReadOnly(filepath.Join(canonical, cfg.OwnerLockFilename))
+	} else {
+		var lock *OwnerLock
+		lock, err = cfg.lockStore(canonical)
+		if errors.Is(err, ErrOwnerLocked) {
+			out.Locked, err = true, nil
+		} else if err == nil {
+			_ = lock.Release()
+		}
+	}
 	if err != nil {
 		return OwnerInspection{}, err
 	}
-	return cfg.inspectOwnerReceipt(OwnerInspection{StoreRoot: canonical, Locked: locked}), nil
-}
-
-func (cfg LockConfig) inspectOwnerReceipt(out OwnerInspection) OwnerInspection {
-	rec, _, err := cfg.ReadOwnerRecord(out.StoreRoot)
-	if errors.Is(err, os.ErrNotExist) {
-		return out
+	record, _, err := cfg.readOwnerRecord(canonical)
+	if !errors.Is(err, os.ErrNotExist) {
+		out.HasReceipt, out.ReceiptErr = true, err
+		if err == nil {
+			out.Record = record
+		}
 	}
-	out.HasReceipt, out.ReceiptErr = true, err
-	if err == nil {
-		out.Record = rec
-	}
-	return out
+	return out, nil
 }
 
 // VerifyOwnerRecord reads the owner receipt and confirms it matches the target

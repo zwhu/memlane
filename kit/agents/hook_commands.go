@@ -2,7 +2,6 @@ package agents
 
 import (
 	"errors"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -98,6 +97,8 @@ func SameHookKeyFile(actual, expected string) bool {
 	return ok && os.SameFile(actualInfo, expectedInfo)
 }
 
+var errHookKeyTooLarge = errors.New("hook key exceeds size limit")
+
 // ValidPrivateKeyFile checks an absolute hook key path and returns the validated file's identity.
 func ValidPrivateKeyFile(path string) (os.FileInfo, bool) {
 	if !filepath.IsAbs(path) {
@@ -110,7 +111,7 @@ func ValidPrivateKeyFile(path string) (os.FileInfo, bool) {
 	if err != nil || !valid(initial) {
 		return nil, false
 	}
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Open(path, fileReadFlags, 0)
 	if err != nil {
 		return nil, false
 	}
@@ -120,9 +121,9 @@ func ValidPrivateKeyFile(path string) (os.FileInfo, bool) {
 	if err != nil || !valid(info) || !os.SameFile(initial, info) {
 		return nil, false
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 4097))
+	data, err := readBounded(f, 4096, info.Size(), errHookKeyTooLarge)
 	key := strings.TrimSpace(string(data))
-	if err != nil || len(data) > 4096 || key == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+	if err != nil || key == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
 		return nil, false
 	}
 	return info, true
@@ -134,22 +135,18 @@ func hookConnectionArgs(words []string) bool {
 }
 
 func hookDynamicArgs(words []string) (profileDir string, ok bool) {
-	switch len(words) {
-	case 0:
+	if len(words) == 0 {
 		return "", true
-	case 1:
-		if val, found := strings.CutPrefix(words[0], "--profile="); found && filepath.IsAbs(val) {
-			return val, true
-		}
-		return "", false
-	case 2:
-		if words[0] == "--profile" && filepath.IsAbs(words[1]) {
-			return words[1], true
-		}
-		return "", false
-	default:
-		return "", false
 	}
+	if len(words) == 2 && words[0] == "--profile" && filepath.IsAbs(words[1]) {
+		return words[1], true
+	}
+	if len(words) == 1 {
+		if value, ok := strings.CutPrefix(words[0], "--profile="); ok && filepath.IsAbs(value) {
+			return value, true
+		}
+	}
+	return "", false
 }
 
 func hookHostMatches(host, want string) bool {
@@ -157,12 +154,7 @@ func hookHostMatches(host, want string) bool {
 	if want != "" && host != strings.ReplaceAll(strings.ToLower(want), "_", "-") {
 		return false
 	}
-	switch host {
-	case HostCodex, HostTraeX, "trae-ide", HostAntigravity:
-		return true
-	default:
-		return false
-	}
+	return host == HostCodex || host == HostTraeX || host == "trae-ide" || host == HostAntigravity
 }
 
 func hookDisplayEventMatches(event, want string) bool {
@@ -174,16 +166,16 @@ func cliHookEventMatches(host, event, want string) bool {
 	return (event != "PreInvocation" || hookHostMatches(host, HostAntigravity)) && validHookEvent(event, want)
 }
 
+var supportedHookEvents = []string{
+	"SessionStart", "UserPromptSubmit", "PreInvocation", "PostToolUse",
+	"PostToolUseFailure", "Stop", "PreCompact", "SessionEnd",
+}
+
 func validHookEvent(event, want string) bool {
 	if want != "" && event != DisplayHookEventName(want) {
 		return false
 	}
-	switch event {
-	case "SessionStart", "UserPromptSubmit", "PreInvocation", "PostToolUse", "PostToolUseFailure", "Stop", "PreCompact", "SessionEnd":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(supportedHookEvents, event)
 }
 
 func nativeHookInvocation(words []string, ctx HookCommandContext) bool {
@@ -242,19 +234,17 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 			dir = filepath.Dir(dir)
 		}
 		if slices.Contains(legacyHookNames, filepath.Base(dir)) {
-			switch base {
-			case "hook.py", "legacy-hook":
-				if hookHostMatches(HostCodex, ctx.HostKind) {
-					return HookCommandManagedLegacy
-				}
-			case "traex_hook.py":
-				if hookHostMatches(HostTraeX, ctx.HostKind) {
-					return HookCommandManagedLegacy
-				}
+			host := legacyHookScriptHosts[base]
+			if host != "" && hookHostMatches(host, ctx.HostKind) {
+				return HookCommandManagedLegacy
 			}
 		}
 	}
 	return HookCommandOther
+}
+
+var legacyHookScriptHosts = map[string]string{
+	"hook.py": HostCodex, "legacy-hook": HostCodex, "traex_hook.py": HostTraeX,
 }
 
 func sameConfiguredHookBinary(program, binaryPath string) bool {
@@ -407,4 +397,14 @@ func inspectHookBindingFlags(binaryPath string, words []string, allowDynamic boo
 		result.Dynamic = true
 	}
 	return result
+}
+
+// Hook handlers may be top-level rows or nested under a matcher group.
+// The caller chooses how many levels to descend and how to handle each group.
+func visitHookRows(rows []any, visit func(index int, row any, children []any, nested bool)) {
+	for i, row := range rows {
+		object, _ := row.(map[string]any)
+		children, nested := object["hooks"].([]any)
+		visit(i, row, children, nested)
+	}
 }

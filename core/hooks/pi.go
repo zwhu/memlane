@@ -59,8 +59,12 @@ var piLegacyDigests = map[string][]string{
 	},
 }
 
+func (asset piExtensionFile) currentVersion() bool {
+	return bytes.Equal(asset.current, asset.embedded)
+}
+
 func (asset piExtensionFile) official() bool {
-	return asset.current != nil && (bytes.Equal(asset.current, asset.embedded) ||
+	return asset.current != nil && (asset.currentVersion() ||
 		slices.Contains(piLegacyDigests[filepath.Base(asset.path)], fmt.Sprintf("%x", sha256.Sum256(asset.current))))
 }
 
@@ -103,14 +107,12 @@ func InspectPiExtensionWithExpected(profile, expectedGatewayURL, expectedKeyFile
 	if err != nil {
 		return bindingPath, false, true, bindingMismatch
 	}
-	if !slices.ContainsFunc(files, func(asset piExtensionFile) bool {
-		return !bytes.Equal(asset.current, asset.embedded)
-	}) {
-		return bindingPath, true, bindingMismatch, bindingMismatch
+	installed, needsRepair = true, bindingMismatch
+	for _, asset := range files {
+		installed = installed && asset.official()
+		needsRepair = needsRepair || !asset.currentVersion()
 	}
-	return bindingPath, !slices.ContainsFunc(files, func(asset piExtensionFile) bool {
-		return !asset.official()
-	}), true, bindingMismatch
+	return bindingPath, installed, needsRepair, bindingMismatch
 }
 
 func piAlternativeEntrypoint(dir string) error {
@@ -182,14 +184,7 @@ func editPiExtension(opts InstallOptions, result InstallResult, remove bool) (In
 		}
 	}
 	result.Previews, result.piBinding = previews, binding
-	if !opts.Apply {
-		return result, nil
-	}
-	if err := applyPiPreview(result, remove); err != nil {
-		return result, err
-	}
-	result.Applied = true
-	return result, nil
+	return finishInstall(result, opts.Apply, remove)
 }
 
 func applyPiPreview(result InstallResult, remove bool) error {
@@ -209,7 +204,7 @@ func applyPiPreview(result InstallResult, remove bool) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if (current == nil) != (binding.Before == nil) || !bytes.Equal(current, binding.Before) {
+	if !sameFileContent(current, binding.Before) {
 		return ErrHookBindingChanged
 	}
 	if remove {
@@ -238,11 +233,8 @@ func previewPiBinding(path string, opts InstallOptions, remove bool) (agents.Edi
 		}
 		doc := object{}
 		setPiBinding(doc, opts)
-		data, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			return agents.EditPreview{}, false, err
-		}
-		return newPreview(path, append(data, '\n')), false, nil
+		preview, err := formattedJSONPreview(path, nil, doc, "add managed Memlane integration")
+		return preview, false, err
 	}
 	if err != nil {
 		return agents.EditPreview{}, false, err
@@ -255,9 +247,8 @@ func previewPiBinding(path string, opts InstallOptions, remove bool) (agents.Edi
 		return piRemovePreview(path, current), false, nil
 	}
 	const summary = "edit managed Memlane Pi binding"
-	var strictDoc object
-	if json.Unmarshal(current, &strictDoc) != nil {
-		doc, err := agents.ParseJSONC(current)
+	doc, strict, err := parsePiBinding(current)
+	if !strict {
 		if err != nil {
 			return agents.EditPreview{}, false, err
 		}
@@ -265,11 +256,8 @@ func previewPiBinding(path string, opts InstallOptions, remove bool) (agents.Edi
 			return agents.EditPreview{}, false, errors.New("Pi binding is not managed by Memlane")
 		}
 		setPiBinding(doc, opts)
-		data, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			return agents.EditPreview{}, false, err
-		}
-		return filePreview(path, current, append(data, '\n'), summary), false, nil
+		preview, err := formattedJSONPreview(path, current, doc, summary)
+		return preview, false, err
 	}
 	binding, err := agents.PreviewJSONEdit(path, func(doc object) error {
 		if !managedPiBinding(doc) {
@@ -307,17 +295,19 @@ func readManagedPiBinding(path string) (object, bool) {
 	if err != nil {
 		return nil, false
 	}
-	var binding object
-	strict := json.Unmarshal(raw, &binding) == nil
-	if !strict {
-		// JSONC can identify a managed binding that Pi's JSON.parse rejects.
-		binding, err = agents.ParseJSONC(raw)
-		if err != nil {
-			return nil, false
-		}
-	}
-	if !managedPiBinding(binding) {
+	binding, strict, err := parsePiBinding(raw)
+	if err != nil || !managedPiBinding(binding) {
 		return nil, false
 	}
 	return binding, strict
+}
+
+func parsePiBinding(raw []byte) (object, bool, error) {
+	var binding object
+	if json.Unmarshal(raw, &binding) == nil {
+		return binding, true, nil
+	}
+	// A managed JSONC binding can be repaired even though Pi rejects it.
+	binding, err := agents.ParseJSONC(raw)
+	return binding, false, err
 }

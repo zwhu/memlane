@@ -27,18 +27,14 @@ func seedPreviousPiBundle(t *testing.T) (InstallOptions, map[string]string) {
 	}
 	opts := InstallOptions{Host: HostPi, ProfileDir: t.TempDir(), GatewayURL: "http://127.0.0.1:18790", KeyFile: "/key"}
 	dir := piExtensionDir(opts.ProfileDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, os.MkdirAll(dir, 0o700))
 	files := map[string]string{
 		"host-binding.json": `{"managed_by":"memlane","gateway_url":"http://127.0.0.1:18790","token_file":"/key"}`,
 		"tools.ts":          previousPiTools,
 	}
 	for _, name := range []string{"LICENSE.pi-cognee", "index.ts"} {
 		data, err := pi.Assets.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		files[name] = string(data)
 	}
 	for name, content := range files {
@@ -61,14 +57,10 @@ func TestPiUpgradesPreviousOfficialBundle(t *testing.T) {
 	dir := piExtensionDir(opts.ProfileDir)
 	toolsPath := filepath.Join(dir, "tools.ts")
 	bindingPath, installed, repair := InspectPiExtension(opts.ProfileDir)
-	if bindingPath != filepath.Join(dir, "host-binding.json") || !installed || !repair {
-		t.Fatalf("previous bundle inspection: path=%q installed=%t needsRepair=%t", bindingPath, installed, repair)
-	}
+	reject(t, bindingPath != filepath.Join(dir, "host-binding.json") || !installed || !repair, "previous bundle inspection: path=%q installed=%t needsRepair=%t", bindingPath, installed, repair)
 
 	preview, err := InstallHostConfig(opts)
-	if err != nil || preview.Applied || len(preview.Previews) != 1 {
-		t.Fatalf("preview applied=%t edits=%d err=%v, want one unapplied edit", preview.Applied, len(preview.Previews), err)
-	}
+	reject(t, err != nil || preview.Applied || len(preview.Previews) != 1, "preview applied=%t edits=%d err=%v, want one unapplied edit", preview.Applied, len(preview.Previews), err)
 	edit := preview.Previews[0]
 	if edit.Path != toolsPath || !edit.Changed || string(edit.Before) != previousPiTools ||
 		edit.BeforeSHA256 != previousPiToolsSHA256 || edit.AfterSHA256 != currentPiToolsSHA256 ||
@@ -80,9 +72,7 @@ func TestPiUpgradesPreviousOfficialBundle(t *testing.T) {
 
 	opts.Apply = true
 	result, err := InstallHostConfig(opts)
-	if err != nil || !result.Applied || len(result.Previews) != 1 {
-		t.Fatalf("install applied=%t edits=%d err=%v, want one applied edit", result.Applied, len(result.Previews), err)
-	}
+	reject(t, err != nil || !result.Applied || len(result.Previews) != 1, "install applied=%t edits=%d err=%v, want one applied edit", result.Applied, len(result.Previews), err)
 	upgraded := readConfig(t, toolsPath)
 	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(upgraded))); got != currentPiToolsSHA256 || !strings.Contains(upgraded, "queries") || !strings.Contains(upgraded, "mode") {
 		t.Fatalf("upgraded tools SHA-256 = %s, want %s and support for queries and mode", got, currentPiToolsSHA256)
@@ -92,9 +82,7 @@ func TestPiUpgradesPreviousOfficialBundle(t *testing.T) {
 	if _, installed, repair := InspectPiExtension(opts.ProfileDir); !installed || repair {
 		t.Fatalf("upgraded bundle inspection: installed=%t needsRepair=%t", installed, repair)
 	}
-	if repeat, err := InstallHostConfig(opts); err != nil || len(repeat.Previews) != 0 {
-		t.Fatalf("repeat install produced %d edits, err=%v", len(repeat.Previews), err)
-	}
+	expectUnchangedInstall(t, opts)
 }
 
 func TestInspectPiExtensionWithExpected(t *testing.T) {
@@ -105,9 +93,7 @@ func TestInspectPiExtensionWithExpected(t *testing.T) {
 	writeConfig(t, key, "test-key")
 	writeConfig(t, otherKey, "test-key")
 	opts := InstallOptions{Host: HostPi, ProfileDir: profile, GatewayURL: installedGatewayURL, KeyFile: key, Apply: true}
-	if _, err := InstallHostConfig(opts); err != nil {
-		t.Fatal(err)
-	}
+	requireResult(InstallHostConfig(opts)).ok(t)
 	wantBinding := filepath.Join(piExtensionDir(profile), "host-binding.json")
 	for _, tc := range []struct {
 		name, gateway, key string
@@ -124,9 +110,7 @@ func TestInspectPiExtensionWithExpected(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.removeKey {
-				if err := os.Remove(key); err != nil {
-					t.Fatal(err)
-				}
+				requireOK(t, os.Remove(key))
 				t.Cleanup(func() { writeConfig(t, key, "test-key") })
 			}
 			binding, installed, repair, mismatch := InspectPiExtensionWithExpected(profile, tc.gateway, tc.key)
@@ -136,9 +120,7 @@ func TestInspectPiExtensionWithExpected(t *testing.T) {
 			}
 			if tc.gateway == "" && tc.key == "" {
 				legacyBinding, legacyInstalled, legacyRepair := InspectPiExtension(profile)
-				if legacyBinding != binding || legacyInstalled != installed || legacyRepair != repair {
-					t.Fatalf("legacy inspection changed for missing key: path=%q installed=%t needsRepair=%t", legacyBinding, legacyInstalled, legacyRepair)
-				}
+				reject(t, legacyBinding != binding || legacyInstalled != installed || legacyRepair != repair, "legacy inspection changed for missing key: path=%q installed=%t needsRepair=%t", legacyBinding, legacyInstalled, legacyRepair)
 			}
 		})
 	}
@@ -186,9 +168,7 @@ func TestPiRepairsCommentedBindingWithMatchingValues(t *testing.T) {
 	key := filepath.Join(profile, "agent.key")
 	writeConfig(t, key, "test-key")
 	opts := InstallOptions{Host: HostPi, ProfileDir: profile, GatewayURL: gateway, KeyFile: key, Apply: true}
-	if _, err := InstallHostConfig(opts); err != nil {
-		t.Fatal(err)
-	}
+	requireResult(InstallHostConfig(opts)).ok(t)
 	bindingPath := filepath.Join(piExtensionDir(profile), "host-binding.json")
 	strict := readConfig(t, bindingPath)
 	commented := "{/* managed binding */" + strict[1:]
@@ -199,22 +179,16 @@ func TestPiRepairsCommentedBindingWithMatchingValues(t *testing.T) {
 
 	opts.Apply = false
 	preview, err := InstallHostConfig(opts)
-	if err != nil || preview.Applied || len(preview.Previews) != 1 {
-		t.Fatalf("preview applied=%t edits=%d err=%v, want one unapplied edit", preview.Applied, len(preview.Previews), err)
-	}
+	reject(t, err != nil || preview.Applied || len(preview.Previews) != 1, "preview applied=%t edits=%d err=%v, want one unapplied edit", preview.Applied, len(preview.Previews), err)
 	edit := preview.Previews[0]
-	if edit.Path != bindingPath || !edit.Changed || string(edit.Before) != commented || string(edit.After) != strict {
-		t.Fatalf("expected strict JSON rewrite for %s, got %+v", bindingPath, edit)
-	}
+	reject(t, edit.Path != bindingPath || !edit.Changed || string(edit.Before) != commented || string(edit.After) != strict, "expected strict JSON rewrite for %s, got %+v", bindingPath, edit)
 	if got := readConfig(t, bindingPath); got != commented {
 		t.Fatal("preview changed the binding on disk")
 	}
 
 	opts.Apply = true
 	result, err := InstallHostConfig(opts)
-	if err != nil || !result.Applied {
-		t.Fatalf("repair applied=%t err=%v", result.Applied, err)
-	}
+	reject(t, err != nil || !result.Applied, "repair applied=%t err=%v", result.Applied, err)
 	if got := readConfig(t, bindingPath); got != strict || !json.Valid([]byte(got)) {
 		t.Fatalf("repaired binding is not the expected strict JSON: %q", got)
 	}
@@ -226,9 +200,7 @@ func TestPiRepairsCommentedBindingWithMatchingValues(t *testing.T) {
 func TestInspectPiExtensionWithExpectedKeepsOfficialLegacyBundleInstalled(t *testing.T) {
 	opts, _ := seedPreviousPiBundle(t)
 	binding, installed, repair, mismatch := InspectPiExtensionWithExpected(opts.ProfileDir, "http://localhost:18791", "")
-	if binding != filepath.Join(piExtensionDir(opts.ProfileDir), "host-binding.json") || !installed || !repair || !mismatch {
-		t.Fatalf("official legacy bundle: path=%q installed=%t needsRepair=%t bindingMismatch=%t", binding, installed, repair, mismatch)
-	}
+	reject(t, binding != filepath.Join(piExtensionDir(opts.ProfileDir), "host-binding.json") || !installed || !repair || !mismatch, "official legacy bundle: path=%q installed=%t needsRepair=%t bindingMismatch=%t", binding, installed, repair, mismatch)
 }
 
 func TestPiPreservesModifiedPreviousOfficialBundle(t *testing.T) {
@@ -244,9 +216,7 @@ func TestPiPreservesModifiedPreviousOfficialBundle(t *testing.T) {
 		t.Fatalf("install error = %v, want unmanaged file error", err)
 	}
 	checkPiFiles(t, dir, files)
-	if _, err := UninstallHostConfig(opts); err != nil {
-		t.Fatal(err)
-	}
+	requireResult(UninstallHostConfig(opts)).ok(t)
 	delete(files, "host-binding.json")
 	checkPiFiles(t, dir, files)
 }
@@ -254,9 +224,7 @@ func TestPiPreservesModifiedPreviousOfficialBundle(t *testing.T) {
 func TestPiUninstallsPreviousOfficialBundle(t *testing.T) {
 	opts, files := seedPreviousPiBundle(t)
 	opts.Apply = true
-	if _, err := UninstallHostConfig(opts); err != nil {
-		t.Fatal(err)
-	}
+	requireResult(UninstallHostConfig(opts)).ok(t)
 	for name := range files {
 		if _, err := os.Lstat(filepath.Join(piExtensionDir(opts.ProfileDir), name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("expected %s to be removed, stat error = %v", name, err)
@@ -319,9 +287,7 @@ export function registerTools(pi: ExtensionAPI, call: MemoryCall) {
 
 func TestPiPartialOfficialUpgrade(t *testing.T) {
 	legacy, err := os.ReadFile("testdata/pi-index-4fc4ae7a.ts.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	const digest = "9fb493c79d11842c67c97a09ea7360d16da4fa638cd15f8a213138d336eaa4f0"
 	if got := fmt.Sprintf("%x", sha256.Sum256(legacy)); got != digest {
 		t.Fatalf("official index digest = %s, want %s", got, digest)
@@ -329,9 +295,7 @@ func TestPiPartialOfficialUpgrade(t *testing.T) {
 	for _, action := range []string{"upgrade", "uninstall", "modified", "missing"} {
 		t.Run(action, func(t *testing.T) {
 			opts := InstallOptions{Host: HostPi, ProfileDir: t.TempDir(), GatewayURL: "http://127.0.0.1:18790", KeyFile: "/key", Apply: true}
-			if _, err := InstallHostConfig(opts); err != nil {
-				t.Fatal(err)
-			}
+			requireResult(InstallHostConfig(opts)).ok(t)
 			dir := piExtensionDir(opts.ProfileDir)
 			index := filepath.Join(dir, "index.ts")
 			content := string(legacy)
@@ -341,9 +305,7 @@ func TestPiPartialOfficialUpgrade(t *testing.T) {
 			writeConfig(t, index, content)
 			license := filepath.Join(dir, "LICENSE.pi-cognee")
 			if action == "missing" {
-				if err := os.Remove(license); err != nil {
-					t.Fatal(err)
-				}
+				requireOK(t, os.Remove(license))
 			}
 			binding, installed, repair := InspectPiExtension(opts.ProfileDir)
 			wantInstalled := action != "modified" && action != "missing"
@@ -354,10 +316,10 @@ func TestPiPartialOfficialUpgrade(t *testing.T) {
 			case "upgrade":
 				opts.Apply = false
 				preview, err := InstallHostConfig(opts)
-				if err != nil || preview.Applied || len(preview.Previews) != 1 ||
-					preview.Previews[0].Path != index || preview.Previews[0].BeforeSHA256 != digest {
-					t.Fatalf("expected only an index upgrade, got %+v, %v", preview, err)
-				}
+				reject(t,
+					err != nil || preview.Applied || len(preview.Previews) != 1 ||
+						preview.Previews[0].Path != index || preview.Previews[0].BeforeSHA256 != digest,
+					"expected only an index upgrade, got %+v, %v", preview, err)
 				checkPiFiles(t, dir, map[string]string{"index.ts": content})
 				opts.Apply = true
 				if result, err := InstallHostConfig(opts); err != nil || !result.Applied || len(result.Previews) != 1 {
@@ -366,13 +328,9 @@ func TestPiPartialOfficialUpgrade(t *testing.T) {
 				if _, installed, repair := InspectPiExtension(opts.ProfileDir); !installed || repair {
 					t.Fatalf("upgraded bundle inspection: installed=%t needsRepair=%t", installed, repair)
 				}
-				if repeat, err := InstallHostConfig(opts); err != nil || len(repeat.Previews) != 0 {
-					t.Fatalf("repeat install edits=%d err=%v", len(repeat.Previews), err)
-				}
+				expectUnchangedInstall(t, opts)
 			case "uninstall":
-				if _, err := UninstallHostConfig(opts); err != nil {
-					t.Fatal(err)
-				}
+				requireResult(UninstallHostConfig(opts)).ok(t)
 				for _, path := range []string{index, license, binding, filepath.Join(dir, "tools.ts")} {
 					if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 						t.Errorf("%s should have been removed, stat err=%v", path, err)
@@ -389,9 +347,7 @@ func TestPiPartialOfficialUpgrade(t *testing.T) {
 					t.Fatalf("install error = %v, want unmanaged file error", err)
 				}
 				checkPiFiles(t, dir, files)
-				if _, err := UninstallHostConfig(opts); err != nil {
-					t.Fatal(err)
-				}
+				requireResult(UninstallHostConfig(opts)).ok(t)
 				delete(files, "host-binding.json")
 				checkPiFiles(t, dir, files)
 			case "missing":
@@ -408,9 +364,7 @@ func TestPiPartialOfficialUpgrade(t *testing.T) {
 
 func TestPiRecognizesBaselineToolsForUpgradeAndUninstall(t *testing.T) {
 	baseline, err := os.ReadFile("testdata/pi_tools_queries.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	if got := fmt.Sprintf("%x", sha256.Sum256(baseline)); got != queriesPiToolsSHA256 {
 		t.Fatalf("baseline tools digest = %s, want %s", got, queriesPiToolsSHA256)
 	}
@@ -422,9 +376,7 @@ func TestPiRecognizesBaselineToolsForUpgradeAndUninstall(t *testing.T) {
 			writeConfig(t, path, string(baseline))
 			opts.Apply = true
 			if action == "uninstall" {
-				if _, err := UninstallHostConfig(opts); err != nil {
-					t.Fatal(err)
-				}
+				requireResult(UninstallHostConfig(opts)).ok(t)
 				for name := range files {
 					if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
 						t.Errorf("baseline file %s was not removed: %v", name, err)
@@ -432,9 +384,7 @@ func TestPiRecognizesBaselineToolsForUpgradeAndUninstall(t *testing.T) {
 				}
 				return
 			}
-			if _, err := InstallHostConfig(opts); err != nil {
-				t.Fatal(err)
-			}
+			requireResult(InstallHostConfig(opts)).ok(t)
 			if got := fmt.Sprintf("%x", sha256.Sum256([]byte(readConfig(t, path)))); got != currentPiToolsSHA256 {
 				t.Fatalf("installed tools digest = %s, want %s", got, currentPiToolsSHA256)
 			}
@@ -444,7 +394,7 @@ func TestPiRecognizesBaselineToolsForUpgradeAndUninstall(t *testing.T) {
 
 func TestRetireFileReadsUpgradesOfficialPiBundle(t *testing.T) {
 	baseline, err := os.ReadFile("testdata/pi_tools_pre_v29.txt")
-	syncMust(t, err)
+	requireOK(t, err)
 	if got := fmt.Sprintf("%x", sha256.Sum256(baseline)); got != preV29PiToolsSHA256 {
 		t.Fatalf("frozen Pi tools digest = %s, want %s", got, preV29PiToolsSHA256)
 	}
@@ -454,33 +404,29 @@ func TestRetireFileReadsUpgradesOfficialPiBundle(t *testing.T) {
 	writeConfig(t, filepath.Join(dir, "tools.ts"), files["tools.ts"])
 
 	preview, err := InstallHostConfig(opts)
-	if err != nil || preview.Applied || len(preview.Previews) != 1 ||
-		preview.Previews[0].BeforeSHA256 != preV29PiToolsSHA256 || preview.Previews[0].AfterSHA256 != currentPiToolsSHA256 {
-		t.Fatalf("expected a single preview of the tools upgrade: %+v, %v", preview, err)
-	}
+	reject(t,
+		err != nil || preview.Applied || len(preview.Previews) != 1 ||
+			preview.Previews[0].BeforeSHA256 != preV29PiToolsSHA256 || preview.Previews[0].AfterSHA256 != currentPiToolsSHA256,
+		"expected a single preview of the tools upgrade: %+v, %v", preview, err)
 	checkPiFiles(t, dir, files)
 	opts.Apply = true
 	result, err := InstallHostConfig(opts)
-	if err != nil || !result.Applied || len(result.Previews) != 1 {
-		t.Fatalf("expected a single applied tools upgrade: %+v, %v", result, err)
-	}
+	reject(t, err != nil || !result.Applied || len(result.Previews) != 1, "expected a single applied tools upgrade: %+v, %v", result, err)
 	files["tools.ts"] = string(preview.Previews[0].After)
 	checkPiFiles(t, dir, files)
-	if repeat, err := InstallHostConfig(opts); err != nil || len(repeat.Previews) != 0 {
-		t.Fatalf("repeat install changed files: %+v, %v", repeat, err)
-	}
+	expectUnchangedInstall(t, opts)
 }
 
 func TestRetireFileReadsKeepsPiToolsSymlinkProtected(t *testing.T) {
 	baseline, err := os.ReadFile("testdata/pi_tools_pre_v29.txt")
-	syncMust(t, err)
+	requireOK(t, err)
 	opts, files := seedPreviousPiBundle(t)
 	dir := piExtensionDir(opts.ProfileDir)
 	path := filepath.Join(dir, "tools.ts")
 	target := filepath.Join(t.TempDir(), "linked-tools.ts")
 	writeConfig(t, target, string(baseline))
-	syncMust(t, os.Remove(path))
-	syncMust(t, os.Symlink(target, path))
+	requireOK(t, os.Remove(path))
+	requireOK(t, os.Symlink(target, path))
 
 	opts.Apply = true
 	if _, err := InstallHostConfig(opts); err == nil {
