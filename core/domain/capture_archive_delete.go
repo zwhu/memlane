@@ -87,42 +87,6 @@ func unifiedArchiveCleanupAmbiguous(ctx context.Context, db sqlReader, a Capture
 			AND (memlane_catalog_identity(dataset_id)<>? OR agent_id<>? OR user_id<>?))`, args...)
 }
 
-func (s *Store) SetCaptureArchiveCleanupOutcome(ctx context.Context, a CaptureArchiveScope, state string) error {
-	if state != "complete" && state != "needs_review" {
-		return ErrInvalidArgument
-	}
-	return s.WriteTx(ctx, func(tx *sql.Tx) error { return setUnifiedCleanupOutcome(ctx, tx, a, state, NowUTCMicro()) })
-}
-
-func setUnifiedCleanupOutcome(ctx context.Context, tx *sql.Tx, a CaptureArchiveScope, state, stamp string) error {
-	return execSQL(ctx, tx, `UPDATE messages SET meta_json=json_set(meta_json,'$.archive_cleanup_state',?),updated_at=?
-		WHERE `+unifiedArchiveScope+` AND archive_state='deleted' AND `+unifiedArchiveCleanupState+`='pending'`,
-		append([]any{state, stamp}, a.args()...)...)
-}
-
-func (s *Store) ClaimDueCaptureArchiveCleanup(ctx context.Context, before, stamp string, excluded []string) (a CaptureArchiveScope, ready bool, err error) {
-	ids := stringListJSON(excluded)
-	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, `SELECT dataset_id,session_id,agent_id,user_id FROM messages WHERE archive_state='deleted'
-			AND `+unifiedArchiveCleanupState+`='pending' AND updated_at<=? AND `+unifiedInboxActiveProject+`
-			AND NOT `+messageInDatasets+`
-			ORDER BY updated_at,row_id LIMIT 1`, before, ids).Scan(&a.DatasetID, &a.SessionID, &a.AgentID, &a.UserID); err != nil {
-			return rowError(err)
-		}
-		ambiguous, err := unifiedArchiveCleanupAmbiguous(ctx, tx, a)
-		if err != nil {
-			return err
-		}
-		ready = !ambiguous
-		state := "pending"
-		if ambiguous {
-			state = "needs_review"
-		}
-		return setUnifiedCleanupOutcome(ctx, tx, a, state, stamp)
-	})
-	return
-}
-
 func (s *Store) QueueArchivedQA(ctx context.Context, project string, a CaptureArchiveScope, ids []string, limits CaptureLimits) (int, error) {
 	queued := 0
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {

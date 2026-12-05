@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -83,8 +82,7 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 			model = strings.TrimPrefix(model, "ollama_chat/")
 		}
 	}
-	// Gateway labels the bridge wire protocol openai. The executor checks
-	// the host provider against the agent's defaults.
+	// Gateway labels the bridge wire protocol openai; the executor checks the host provider against agent defaults.
 	provider := strings.TrimSpace(req.BridgeProvider)
 	if provider == "" && wireProvider != "openai" {
 		provider = wireProvider
@@ -94,73 +92,25 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 		Model: model, AgentModelMode: req.AgentModelMode, ReasoningEffort: req.ReasoningEffort,
 		Digest: req.SelectionDigest, MaxConcurrentRequests: &req.MaxConcurrentRequests,
 	}, b.discovery, false)
-
-	out := engine.ProbeResult{Status: "failed", ErrorCode: "invalid_generation_config"}
-	var call native.CompletionRequest
-	if raw := env["LLM_TEMPERATURE"]; raw != "" {
-		temp, err := strconv.ParseFloat(raw, 64)
-		if err != nil {
-			return out, nil
-		}
-		call.Temperature = &temp
+	temp, maxTokens, err := native.ParseProbeParams(env)
+	if err != nil {
+		return engine.ProbeResult{Status: "failed", ErrorCode: "invalid_generation_config"}, nil
 	}
-	if raw := env["LLM_MAX_COMPLETION_TOKENS"]; raw != "" {
-		tokens, err := strconv.Atoi(raw)
-		if err != nil {
-			return out, nil
-		}
-		call.MaxTokens = &tokens
-	} else if raw := env["LLM_ARGS"]; raw != "" {
-		var args struct {
-			MaxTokens *int `json:"max_tokens"`
-		}
-		if err := json.Unmarshal([]byte(raw), &args); err != nil {
-			return out, nil
-		}
-		call.MaxTokens = args.MaxTokens
-	}
-	run := func(prompt, schema string) (string, error) {
-		call.Messages = []native.CompletionMessage{{Role: "user", Content: prompt}}
-		call.SchemaName = schema
-		if schema != "" {
-			call.JSONSchema = json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"},"summary":{"type":"string"}},"required":["ok","summary"],"additionalProperties":false}`)
-		}
-		input, err := bridgeCompletionRequest(model, call)
-		if err != nil {
-			return "", err
-		}
-		out.AdapterCalls++
-		res, err := b.executor.ExecuteWithProfile(ctx, candidate, input)
-		if err == nil {
-			err = ctx.Err()
-		}
-		return res.Content, err
-	}
-
-	out.ErrorCode = "probe_plain_failed"
-	plain, err := run("Reply with OK.", "")
-	if err != nil || strings.TrimSpace(plain) == "" {
-		return probeStageFailure(ctx, out, err)
-	}
-	out.PlainPassed = true
-
-	out.ErrorCode = "probe_schema_failed"
-	schema, err := run("Return ok=true and a short summary confirming the schema check.", "MemlaneSchemaCheck")
-	if err != nil || bridgeProbeSummary(schema) == "" {
-		return probeStageFailure(ctx, out, err)
-	}
-	out.SchemaPassed = true
-	out.StructuredMode = "native_json_schema"
-
-	language, _ := req.Runtime["output_language"].(string)
-	out.ErrorCode = "probe_quality_failed"
-	quality, err := run(native.ProbeQualityPrompt(language), "MemlaneQualityCheck")
-	if err != nil || !native.ProbeQuality(bridgeProbeSummary(quality), language) {
-		return probeStageFailure(ctx, out, err)
-	}
-	out.QualityPassed = true
-	out.Status, out.ErrorCode = "passed", ""
-	return out, nil
+	call := native.CompletionRequest{Temperature: temp, MaxTokens: maxTokens}
+	return native.RunThreeStageProbe(ctx, req, "", env["LLM_MODEL"], endpoint,
+		func(prompt, schemaName string, schema json.RawMessage) (native.ProbeCallOutput, error) {
+			call.Messages = []native.CompletionMessage{{Role: "user", Content: prompt}}
+			call.SchemaName, call.JSONSchema = schemaName, schema
+			input, err := bridgeCompletionRequest(model, call)
+			if err != nil {
+				return native.ProbeCallOutput{}, err
+			}
+			res, err := b.executor.ExecuteWithProfile(ctx, candidate, input)
+			if err == nil {
+				err = ctx.Err()
+			}
+			return native.ProbeCallOutput{Content: res.Content}, err
+		}, probeStageFailure)
 }
 
 func probeStageFailure(ctx context.Context, out engine.ProbeResult, err error) (engine.ProbeResult, error) {
@@ -176,15 +126,4 @@ func probeStageFailure(ctx context.Context, out engine.ProbeResult, err error) (
 		}
 	}
 	return out, ctx.Err()
-}
-
-func bridgeProbeSummary(raw string) string {
-	var response struct {
-		OK      bool
-		Summary string
-	}
-	if json.Unmarshal([]byte(raw), &response) != nil || !response.OK {
-		return ""
-	}
-	return strings.TrimSpace(response.Summary)
 }

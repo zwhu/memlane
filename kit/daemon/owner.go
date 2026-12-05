@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,53 +27,44 @@ var (
 	ErrUpgradeLocked            = errors.New("store upgrade lock is already held")
 )
 
-type ReceiptCodec struct {
-	Marshal   func(OwnerRecord) ([]byte, error)
-	Unmarshal func([]byte) (OwnerRecord, error)
-}
+const (
+	ownerLockName    = ".service-owner"
+	OwnerReceiptName = "daemon.json"
+)
 
-type LockConfig struct {
-	OwnerLockFilename, OwnerReceiptFilename, RecoveredReceiptPrefix string
-	UpgradeLockFilename, ActivationLockFilename                     string
-	Codec                                                           ReceiptCodec
-}
+var receiptNames = []string{OwnerReceiptName, ".daemon-owner.json", ".memlane-dev-owner.json"}
 
-func DefaultLockConfig() LockConfig {
-	return LockConfig{OwnerLockFilename: ".service-owner", OwnerReceiptFilename: ".daemon-owner.json",
-		RecoveredReceiptPrefix: ".daemon-owner-recovered-", UpgradeLockFilename: ".daemon-upgrade.lock"}
-}
-
-func AcquireOwner(root string) (*OwnerLock, error) { return DefaultLockConfig().AcquireOwner(root) }
-func AcquireUpgradeLock(root string) (*UpgradeLock, error) {
-	return DefaultLockConfig().AcquireUpgradeLock(root)
-}
-func ReadOwnerRecord(root string) (OwnerRecord, []byte, error) {
-	return DefaultLockConfig().ReadOwnerRecord(root)
-}
-func InspectOwnerReadOnly(root string) (OwnerInspection, error) {
-	return DefaultLockConfig().InspectOwnerReadOnly(root)
-}
-
-func (cfg LockConfig) resolveStore(root string) (LockConfig, string, error) {
-	defaults := DefaultLockConfig()
-	cfg.OwnerLockFilename = cmp.Or(cfg.OwnerLockFilename, defaults.OwnerLockFilename)
-	cfg.OwnerReceiptFilename = cmp.Or(cfg.OwnerReceiptFilename, defaults.OwnerReceiptFilename)
-	cfg.RecoveredReceiptPrefix = cmp.Or(cfg.RecoveredReceiptPrefix, strings.TrimSuffix(cfg.OwnerReceiptFilename, ".json")+"-recovered-")
-	cfg.UpgradeLockFilename = cmp.Or(cfg.UpgradeLockFilename, defaults.UpgradeLockFilename)
-	for _, name := range []string{cfg.OwnerLockFilename, cfg.OwnerReceiptFilename, cfg.RecoveredReceiptPrefix, cfg.UpgradeLockFilename, cfg.ActivationLockFilename} {
-		if name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
-			return cfg, "", fmt.Errorf("invalid lock or receipt name %q", name)
-		}
-	}
+func resolveStore(root string) (string, error) {
 	store, err := canonicalPath(root, false)
-	if err == nil {
-		info, statErr := os.Stat(store)
-		err = statErr
-		if err == nil && !info.IsDir() {
-			err = errors.New("store root must be a directory")
-		}
+	if err != nil {
+		return "", err
 	}
-	return cfg, store, err
+	info, err := os.Stat(store)
+	if err == nil && !info.IsDir() {
+		err = errors.New("store root must be a directory")
+	}
+	return store, err
+}
+
+// A legacy receipt still blocks startup. Multiple receipts need manual review.
+func receiptPath(store string) (string, error) {
+	var found string
+	for _, name := range receiptNames {
+		path := filepath.Join(store, name)
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return "", err
+		}
+		if found != "" {
+			return "", errors.Join(ErrRecoveryRefused, errors.New("multiple owner receipts"))
+		}
+		found = path
+	}
+	if found == "" {
+		return "", os.ErrNotExist
+	}
+	return found, nil
 }
 
 type OwnerRecord struct {
@@ -84,7 +74,7 @@ type OwnerRecord struct {
 	ConfigPath string          `json:"config"`
 	StoreRoot  string          `json:"store_root"`
 	Endpoints  []string        `json:"endpoints,omitempty"`
-	Children   []int           `json:"children"`
+	Children   []int           `json:"children,omitempty"`
 	Metadata   json.RawMessage `json:"metadata,omitempty"`
 }
 
@@ -95,12 +85,11 @@ type UpgradeLock struct {
 
 type OwnerLock struct {
 	*UpgradeLock
-	store, receipt string
-	codec          ReceiptCodec
+	store string
 }
 
 func (l *OwnerLock) StoreRoot() string   { return l.store }
-func (l *OwnerLock) ReceiptPath() string { return l.receipt }
+func (l *OwnerLock) ReceiptPath() string { return filepath.Join(l.store, OwnerReceiptName) }
 
 func canonicalPath(path string, missing bool) (string, error) {
 	if !filepath.IsAbs(path) {
@@ -186,28 +175,35 @@ func (l *UpgradeLock) Release() error {
 	return err
 }
 
-func (cfg LockConfig) AcquireUpgradeLock(root string) (*UpgradeLock, error) {
-	cfg, store, err := cfg.resolveStore(root)
+func AcquireUpgradeLock(root string) (*UpgradeLock, error) {
+	store, err := resolveStore(root)
 	if err != nil {
 		return nil, err
 	}
-	return lockFile(filepath.Join(store, cfg.UpgradeLockFilename), true, ErrUpgradeLocked)
+	return lockFile(filepath.Join(store, ".memlane-upgrade.lock"), true, ErrUpgradeLocked)
 }
 
-func (cfg LockConfig) AcquireOwner(root string) (*OwnerLock, error) {
-	cfg, store, err := cfg.resolveStore(root)
+func lockOwner(root string) (*OwnerLock, error) {
+	store, err := resolveStore(root)
 	if err != nil {
 		return nil, err
 	}
-	file, err := lockFile(filepath.Join(store, cfg.OwnerLockFilename), false, ErrOwnerLocked)
+	file, err := lockFile(filepath.Join(store, ownerLockName), false, ErrOwnerLocked)
 	if err != nil {
 		return nil, err
 	}
-	receipt := filepath.Join(store, cfg.OwnerReceiptFilename)
-	if _, err := os.Lstat(receipt); !errors.Is(err, os.ErrNotExist) {
-		return nil, errors.Join(cmp.Or(err, ErrRecoveryRequired), file.Release())
+	return &OwnerLock{file, store}, nil
+}
+
+func AcquireOwner(root string) (*OwnerLock, error) {
+	lock, err := lockOwner(root)
+	if err == nil {
+		if _, err = receiptPath(lock.store); errors.Is(err, os.ErrNotExist) {
+			return lock, nil
+		}
+		err = errors.Join(cmp.Or(err, ErrRecoveryRequired), lock.Release())
 	}
-	return &OwnerLock{file, store, receipt, cfg.Codec}, nil
+	return nil, err
 }
 
 func (l *OwnerLock) WriteRecord(rec OwnerRecord) error {
@@ -216,14 +212,7 @@ func (l *OwnerLock) WriteRecord(rec OwnerRecord) error {
 	if l.file == nil {
 		return errors.New("owner lock already released")
 	}
-	if rec.Children == nil {
-		rec.Children = []int{}
-	}
-	marshal := l.codec.Marshal
-	if marshal == nil {
-		marshal = func(r OwnerRecord) ([]byte, error) { return json.Marshal(r) }
-	}
-	raw, err := marshal(rec)
+	raw, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
@@ -235,7 +224,7 @@ func (l *OwnerLock) WriteRecord(rec OwnerRecord) error {
 	if err := writePrivateFile(tmp, raw); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), l.receipt)
+	return os.Rename(tmp.Name(), l.ReceiptPath())
 }
 
 func writePrivateFile(file *os.File, raw []byte) (err error) {
@@ -255,38 +244,54 @@ func (l *OwnerLock) RemoveRecord() error {
 	if l.file == nil {
 		return nil
 	}
-	err := os.Remove(l.receipt)
+	err := os.Remove(l.ReceiptPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	return err
 }
 
-func (cfg LockConfig) ReadOwnerRecord(root string) (OwnerRecord, []byte, error) {
-	cfg, store, err := cfg.resolveStore(root)
+func ReadOwnerRecord(root string) (OwnerRecord, []byte, error) {
+	store, err := resolveStore(root)
 	if err != nil {
 		return OwnerRecord{}, nil, err
 	}
-	return cfg.readRecord(store)
+	path, err := receiptPath(store)
+	if err != nil {
+		return OwnerRecord{}, nil, err
+	}
+	return readRecordAt(path)
 }
 
-func (cfg LockConfig) readRecord(store string) (rec OwnerRecord, raw []byte, err error) {
-	f, _, err := openRegularFile(filepath.Join(store, cfg.OwnerReceiptFilename), os.O_RDONLY, true)
+func readRecordAt(path string) (rec OwnerRecord, raw []byte, err error) {
+	f, _, err := openRegularFile(path, os.O_RDONLY, true)
 	if err != nil {
 		return rec, nil, err
 	}
 	defer f.Close()
-	const limit = 2 << 20
-	raw, err = io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || len(raw) > limit {
-		return rec, nil, cmp.Or(err, errors.New("owner receipt exceeds size limit"))
+	if raw, err = readBounded(f, "owner receipt"); err != nil {
+		return rec, nil, err
 	}
-	if cfg.Codec.Unmarshal != nil {
-		rec, err = cfg.Codec.Unmarshal(raw)
-	} else {
+	if filepath.Base(path) == OwnerReceiptName {
 		err = json.Unmarshal(raw, &rec)
+		return rec, raw, err
 	}
-	return rec, raw, err
+	legacy := struct {
+		*OwnerRecord
+		OfficialData  string `json:"official_data"`
+		ServiceURL    string `json:"service_url"`
+		CompletionURL string `json:"completion_url"`
+		ControlURL    string `json:"project_control_url"`
+	}{OwnerRecord: &rec}
+	if err = json.Unmarshal(raw, &legacy); err != nil {
+		return rec, raw, err
+	}
+	rec.StoreRoot = cmp.Or(rec.StoreRoot, legacy.OfficialData)
+	rec.Endpoints = append(rec.Endpoints, legacy.ControlURL, legacy.CompletionURL, legacy.ServiceURL)
+	if len(rec.Metadata) == 0 {
+		rec.Metadata = raw
+	}
+	return rec, raw, nil
 }
 
 type OwnerInspection struct {
@@ -314,47 +319,51 @@ func ProbeFileLockedReadOnly(path string) (locked, exists bool, err error) {
 	return false, true, Flock(file, syscall.LOCK_UN)
 }
 
-func (cfg LockConfig) InspectOwnerReadOnly(root string) (OwnerInspection, error) {
-	cfg, store, err := cfg.resolveStore(root)
+func InspectOwnerReadOnly(root string) (OwnerInspection, error) {
+	store, err := resolveStore(root)
 	if err != nil {
 		return OwnerInspection{}, err
 	}
-	locked, _, err := ProbeFileLockedReadOnly(filepath.Join(store, cfg.OwnerLockFilename))
+	locked, _, err := ProbeFileLockedReadOnly(filepath.Join(store, ownerLockName))
 	if err != nil {
 		return OwnerInspection{}, err
 	}
-	rec, _, err := cfg.readRecord(store)
-	if errors.Is(err, os.ErrNotExist) {
-		return OwnerInspection{StoreRoot: store, Locked: locked}, nil
+	in := OwnerInspection{StoreRoot: store, Locked: locked}
+	path, err := receiptPath(store)
+	if err == nil {
+		in.Record, _, err = readRecordAt(path)
 	}
-	return OwnerInspection{StoreRoot: store, Locked: locked, HasReceipt: true, Record: rec, ReceiptErr: err}, nil
+	if !errors.Is(err, os.ErrNotExist) {
+		in.HasReceipt, in.ReceiptErr = true, err
+	}
+	return in, nil
 }
 
-func (cfg LockConfig) VerifyOwnerRecord(ctx context.Context, root, path string) (OwnerRecord, error) {
-	rec, _, err := cfg.ReadOwnerRecord(root)
+func VerifyOwnerRecord(ctx context.Context, root, path string) (OwnerRecord, error) {
+	rec, _, err := ReadOwnerRecord(root)
 	if err != nil {
 		return rec, err
 	}
 	if !ownerTargets(rec, root, path) {
 		return rec, ErrOwnerMismatch
 	}
-	if match, err := ProcessStartMatches(ctx, rec.PID, rec.Started); err != nil || !match {
+	match, err := ProcessStartMatches(ctx, rec.PID, rec.Started)
+	if err != nil && ctx != nil && ctx.Err() != nil {
+		return rec, ctx.Err()
+	}
+	if err != nil || !match {
 		return rec, ErrOwnerProcessChanged
 	}
 	return rec, nil
 }
 
 func ownerTargets(rec OwnerRecord, root, path string) bool {
-	store, storeErr := canonicalPath(root, false)
-	config, configErr := canonicalPath(path, true)
-	recordedStore, recordStoreErr := canonicalPath(rec.StoreRoot, false)
-	recordedPath, recordPathErr := canonicalPath(rec.ConfigPath, true)
-	return storeErr == nil && configErr == nil && store == recordedStore && config == recordedPath && recordStoreErr == nil && recordPathErr == nil
-}
-
-type ProcessInfo struct {
-	PID, PPID, PGID int
-	Started         string
+	matches := func(a, b string, allowMissing bool) bool {
+		actual, err := canonicalPath(a, allowMissing)
+		recorded, recordErr := canonicalPath(b, allowMissing)
+		return err == nil && recordErr == nil && actual == recorded
+	}
+	return matches(root, rec.StoreRoot, false) && matches(path, rec.ConfigPath, true)
 }
 
 func processStart(ctx context.Context, pid int, locale string) (string, error) {
@@ -384,24 +393,4 @@ func ProcessStartMatches(ctx context.Context, pid int, expected string) (bool, e
 		start, err = processStart(ctx, pid, "C")
 	}
 	return start == expected && err == nil, err
-}
-
-func ProcessTable(ctx context.Context) (map[int]ProcessInfo, error) {
-	out, err := exec.CommandContext(backgroundIfNil(ctx), "/bin/ps", "-axo", "pid=,ppid=,pgid=,lstart=").Output()
-	if err != nil {
-		return nil, err
-	}
-	table := make(map[int]ProcessInfo)
-	for line := range strings.SplitSeq(string(out), "\n") {
-		var p ProcessInfo
-		if n, _ := fmt.Sscanf(line, "%d%d%d", &p.PID, &p.PPID, &p.PGID); n != 3 {
-			continue
-		}
-		for _, field := range strings.Fields(line)[:3] {
-			_, line, _ = strings.Cut(line, field)
-		}
-		p.Started = strings.TrimSpace(line)
-		table[p.PID] = p
-	}
-	return table, nil
 }

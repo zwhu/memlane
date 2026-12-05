@@ -190,7 +190,9 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	legacyPath := filepath.Join(t.TempDir(), "memlane.sqlite3")
+	legacyRoot := t.TempDir()
+	check(os.Chmod(legacyRoot, 0o700))
+	legacyPath := filepath.Join(legacyRoot, "memlane.sqlite3")
 	legacy, err := sql.Open("sqlite", legacyPath)
 	check(err)
 	_, err = legacy.ExecContext(ctx, "PRAGMA user_version=29")
@@ -200,7 +202,7 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 	if useUnified {
 		t.Fatal("daemon probe selected unified mode for v29")
 	}
-	if err := refuseLegacyRuntimeStore(ctx, filepath.Dir(legacyPath)); !errors.Is(err, domain.ErrConflict) {
+	if err := domain.ValidateStorePath(ctx, filepath.Dir(legacyPath), ""); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("runtime accepted v29: %v", err)
 	}
 	root := t.TempDir()
@@ -264,7 +266,7 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		}
 	}
 	for _, path := range []string{"/api/overview/bootstrap", "/api/projects", "/api/projects/p", "/api/projects/p/graph",
-		"/v1/capabilities", "/v1/runtime/monitor", "/api/agents"} {
+		"/api/capabilities", "/api/runtime/monitor", "/api/agents"} {
 		request("GET", path, management, nil, 200, nil)
 	}
 	var active struct {
@@ -389,8 +391,8 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		t.Fatal("first group was not visible in project knowledge")
 	}
 	var correctArchiveMetadata int
-	check(store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE user_id='principal'
-	    AND json_extract(meta_json,'$.engine_user_id')='engine-subject' AND
+	check(store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE user_id='engine-subject'
+	    AND coalesce(json_extract(meta_json,'$.engine_user_id'),'')='' AND
 	    ((kind='capture_qa' AND json_type(meta_json,'$.archive_title')='text') OR
 	        (kind<>'capture_qa' AND json_type(meta_json,'$.archive_title') IS NULL))`).Scan(&correctArchiveMetadata))
 	if correctArchiveMetadata != 7 {
@@ -445,7 +447,7 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 	request("POST", "/api/generation/profiles", management, map[string]any{
 		"profile_id": "next", "mode": "agent_bridge", "bridge_kind": "codex", "model": "next-test-model", "operation_id": "save-next",
 	}, 201, nil)
-	request("GET", "/v1/generation/operations/save-next", management, nil, 200, nil)
+	request("GET", "/api/generation/operations/save-next", management, nil, 200, nil)
 	request("PUT", "/api/generation/next", management, map[string]any{"profile_id": "next", "revision": 1, "operation_id": "select-next"}, 200, nil)
 	request("POST", "/api/generation/activate", management, map[string]any{"profile_id": "next", "revision": 1, "operation_id": "activate-next"}, 200, nil)
 	request("GET", "/api/generation/state", management, nil, 200, &active)

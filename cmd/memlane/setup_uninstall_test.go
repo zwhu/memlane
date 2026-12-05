@@ -29,7 +29,7 @@ func TestUninstallReportsRetainedHooks(t *testing.T) {
 	for path, contents := range map[string]string{
 		configPath: `{"store_root":"store"}`,
 		path: `{"hooks":{"Stop":[{"hooks":[
-			{"type":"command","command":"/opt/memlane hook codex Stop --gateway-url http://localhost:18790 --key-file /tmp/key"},
+			{"type":"command","command":"/opt/memlane hook codex Stop"},
 			{"type":"command","command":"/opt/user-lint hook codex Stop --gateway-url http://localhost:18790 --key-file /tmp/key","_memlane_managed":"memlane-hook"}
 		]}]}}`,
 	} {

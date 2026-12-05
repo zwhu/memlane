@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 func ComponentRoot(root string) (string, error) {
@@ -109,7 +111,7 @@ func (s *Selections) validate(configPath string) error {
 	if s.Schema != 1 || s.Binding != selectionBinding(configPath) {
 		return errors.New("dependency selection binding differs; original file retained")
 	}
-	s.SelectedAgents = NormalizeSelectedAgents(s.SelectedAgents)
+	s.SelectedAgents = agents.NormalizeKinds(s.SelectedAgents)
 	return nil
 }
 
@@ -133,7 +135,7 @@ func SaveSelectedAgents(root, configPath string, agents []string) error {
 	return saveSelections(root, configPath, agents, true)
 }
 
-func saveSelections(root, configPath string, agents []string, preserveFields bool) error {
+func saveSelections(root, configPath string, selected []string, preserveFields bool) error {
 	return componentInstaller(root).WithLock(func() error {
 		path := selectionPath(root, configPath)
 		selection, found, err := readOptionalJSON[Selections](path)
@@ -147,8 +149,8 @@ func saveSelections(root, configPath string, agents []string, preserveFields boo
 		} else {
 			selection.Schema, selection.Binding = 1, selectionBinding(configPath)
 		}
-		if preserveFields || agents != nil {
-			selection.SelectedAgents = NormalizeSelectedAgents(agents)
+		if preserveFields || selected != nil {
+			selection.SelectedAgents = agents.NormalizeKinds(selected)
 			selection.SelectedAgentsConfigured = true
 		}
 		if !preserveFields || !found {

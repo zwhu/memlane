@@ -2,8 +2,6 @@ package domain
 
 import (
 	"context"
-	"database/sql"
-	"time"
 )
 
 type SessionScopeEvidence struct {
@@ -76,11 +74,6 @@ func (s *UnifiedStore) MonitorProjectQueues(ctx context.Context) ([]MonitorProje
 	})
 }
 
-type ArchivedExtractionActor struct {
-	ID     string
-	Manual bool
-}
-
 type InboxWorkSnapshot struct {
 	Pending, Processing, Succeeded, Failed                    int
 	FlushPending, FlushProcessing, FlushFailed                int
@@ -134,57 +127,6 @@ const unifiedWorkRunning = `('claimed','dispatched','engine_waiting','engine_sta
 const unifiedWorkQueued = `('queued','debouncing','retry_backoff')`
 
 const unifiedWorkFailed = `('failed_permanent','paused_config_error','evidence_rejected')`
-
-func (s *UnifiedStore) SessionHasInFlightInbox(ctx context.Context, dataset, session string) (bool, error) {
-	return queryScalar[bool](ctx, s.Reader(), `SELECT EXISTS(SELECT 1 FROM messages WHERE dataset_id=? AND session_id=?
-		AND task_id IS NOT NULL AND capture_phase IN ('pending','claimed','failed'))`, dataset, session)
-}
-
-func (s *UnifiedStore) SessionNeedsConsolidation(ctx context.Context, dataset, session, agent string) (bool, error) {
-	return queryScalar[bool](ctx, s.Reader(), `SELECT EXISTS(SELECT 1 FROM messages WHERE dataset_id=? AND session_id=?
-		AND agent_id IN ('',?) AND archive_state<>'deleted' AND capture_phase IN ('pending','claimed','saved')
-		AND (delivery_purpose<>'archive_only' OR coalesce(json_extract(meta_json,'$.manual_requested_at'),'')<>''))`, dataset, session, agent)
-}
-
-func (s *UnifiedStore) FailPendingUnsupportedToolGraph(ctx context.Context) (changed bool, err error) {
-	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		stamp := NowUTCMicro()
-		n, err := execAffected(ctx, tx, `UPDATE messages SET capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'failed' END,
-			extract_phase='failed_permanent',meta_json=json_set(meta_json,'$.extract_error_code','unsupported_capability','$.extract_error_at',?),updated_at=?
-			WHERE row_id=(SELECT row_id FROM messages m WHERE task_id IS NOT NULL AND capture_phase IN ('pending','saved')
-				AND extract_phase IN ('awaiting_capture','queued','retry_backoff') AND json_extract(payload_json,'$.extract_mode')='tool_graph'
-				AND `+unifiedWorkKnown+` AND `+unifiedWorkActive+` ORDER BY event_at,row_id LIMIT 1)`, stamp, stamp)
-		changed = n > 0
-		return err
-	})
-	return
-}
-
-func (s *UnifiedStore) HasClaimableRegularWork(ctx context.Context, now time.Time) (bool, error) {
-	if now.IsZero() {
-		now = time.Now()
-	}
-	return queryScalar[bool](ctx, s.Reader(), `SELECT EXISTS(SELECT 1 FROM messages m WHERE task_id IS NOT NULL AND archive_state='available'
-		AND `+unifiedWorkActive+` AND `+unifiedWorkKnown+` AND (extract_ready_at='' OR extract_ready_at<=?)
-		AND (capture_phase='pending' OR (capture_phase='saved' AND extract_phase IN ('queued','retry_backoff')))
-		AND NOT EXISTS(SELECT 1 FROM messages u WHERE u.dataset_id=m.dataset_id AND u.session_id=m.session_id
-			AND (u.extract_result_unknown=1 OR coalesce(json_extract(u.meta_json,'$.session_end_result_unknown'),0)=1)))`, FormatUTCMicro(now))
-}
-
-func (s *UnifiedStore) ArchivedExtractionActors(ctx context.Context, batch, attempt string) ([]ArchivedExtractionActor, error) {
-	return queryOptionalList(ctx, s.Reader(), `SELECT DISTINCT agent_id,coalesce(json_extract(meta_json,'$.manual_requested_at'),'')<>''
-		FROM messages WHERE extract_batch_id=? AND extract_attempt_id=? AND archive_state='available'
-		AND coalesce(json_extract(meta_json,'$.policy_version'),'')<>''`, func(row scanner) (a ArchivedExtractionActor, err error) {
-		err = row.Scan(&a.ID, &a.Manual)
-		return
-	}, batch, attempt)
-}
-
-func (s *UnifiedStore) ArchiveDeliveryFlags(ctx context.Context, id string) (archived, manual bool, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(meta_json,'$.policy_version'),'')<>'',
-		coalesce(json_extract(meta_json,'$.manual_requested_at'),'')<>'' FROM messages WHERE task_id=?`, id).Scan(&archived, &manual)
-	return
-}
 
 func (s *UnifiedStore) RetryableInboxWork(ctx context.Context, project string) ([]string, []string, error) {
 	where := ` FROM messages m WHERE (?1='' OR project_id=?1) AND ` + unifiedWorkKnown + ` AND ` + unifiedWorkActive + `

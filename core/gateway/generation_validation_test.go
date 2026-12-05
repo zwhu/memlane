@@ -319,7 +319,7 @@ func TestDeleteCancelsSlowValidationWaitsForExitAndPreservesExistingPassed(t *te
 	}
 }
 
-func TestDeleteReapsEphemeralAgentBridgeBeforeReturning(t *testing.T) {
+func TestDeleteCancelsInProcessAgentBridgeValidationBeforeReturning(t *testing.T) {
 	endpointCh := make(chan string, 1)
 	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
 	ctrl.probeFn = func(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
@@ -328,13 +328,10 @@ func TestDeleteReapsEphemeralAgentBridgeBeforeReturning(t *testing.T) {
 		return engine.ProbeResult{}, ctx.Err()
 	}
 
-	bridgeTokenFile := filepath.Join(t.TempDir(), "bridge.token")
-	must(t, os.WriteFile(bridgeTokenFile, []byte("test-bridge-token-for-ephemeral-reap"), 0o600))
 	s, _, _ := testServer(t, func(c *Config) {
 		c.Engine = ctrl
 		c.Models = ctrl
-		c.BridgeEndpoint = "http://127.0.0.1:18174/v1"
-		c.BridgeTokenFile = bridgeTokenFile
+		c.InProcessBridge = true
 	})
 
 	manage(t, s, "PUT", "/api/generation/profiles/agent-codex",
@@ -346,23 +343,15 @@ func TestDeleteReapsEphemeralAgentBridgeBeforeReturning(t *testing.T) {
 	select {
 	case ep = <-endpointCh:
 	case <-time.After(3 * time.Second):
-		t.Fatal("bridge probe did not receive ephemeral endpoint")
+		t.Fatal("bridge probe did not receive in-process endpoint")
 	}
-	if !strings.HasPrefix(ep, "http://127.0.0.1:") || ep == "http://127.0.0.1:18174/v1" {
-		t.Fatalf("expected isolated ephemeral bridge endpoint, got %q", ep)
+	if ep != InProcessBridgeEndpoint {
+		t.Fatalf("expected in-process bridge endpoint %q, got %q", InProcessBridgeEndpoint, ep)
 	}
 
 	delRes := cancelTestValidation(t, s, "op-bridge-reap")
 	if !delRes.Result.LocalProcessExited {
 		t.Fatalf("expected local_process_exited=true, got %+v", delRes)
-	}
-
-	// Ephemeral completion bridge MUST already be shut down before DELETE returned.
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-	resp, err := client.Get(strings.TrimSuffix(ep, "/v1") + "/health")
-	if err == nil {
-		_ = resp.Body.Close()
-		t.Fatalf("ephemeral completion bridge at %s is still accepting connections after DELETE returned", ep)
 	}
 }
 
@@ -546,32 +535,20 @@ func TestDeleteReportsCleanupUnconfirmedWhenEphemeralBridgeCleanupFails(t *testi
 
 	execStarted := make(chan struct{}, 1)
 	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
-	ctrl.probeFn = func(probeCtx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
-		httpReq, err := http.NewRequestWithContext(
-			probeCtx,
-			http.MethodPost,
-			req.Environment["LLM_ENDPOINT"]+"/chat/completions",
-			strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"ping"}]}`),
-		)
-		if err != nil {
-			return engine.ProbeResult{}, err
+	ctrl.probeFn = func(probeCtx context.Context, _ engine.ProbeRequest) (engine.ProbeResult, error) {
+		select {
+		case execStarted <- struct{}{}:
+		default:
 		}
-		httpReq.Header.Set("Authorization", "Bearer "+req.Environment["LLM_API_KEY"])
-		httpReq.Header.Set("Content-Type", "application/json")
-		resp, err := (&http.Client{}).Do(httpReq)
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-		return engine.ProbeResult{}, probeCtx.Err()
+		<-probeCtx.Done()
+		time.Sleep(30 * time.Millisecond)
+		return engine.ProbeResult{}, &bridge.BridgeError{Code: "codex_process_cleanup_unknown", Status: http.StatusServiceUnavailable}
 	}
 
-	bridgeTokenFile := filepath.Join(root, "bridge.token")
-	must(t, os.WriteFile(bridgeTokenFile, []byte("test-bridge-token-for-cleanup-unknown"), 0o600))
 	s, store, _ := testServer(t, func(c *Config) {
 		c.Engine = ctrl
 		c.Models = ctrl
-		c.BridgeEndpoint = "http://127.0.0.1:18174/v1"
-		c.BridgeTokenFile = bridgeTokenFile
+		c.InProcessBridge = true
 		c.DiscoveryOptions = agents.DiscoveryOptions{
 			Home:  home,
 			Kinds: []string{agents.HostCodex},
@@ -586,15 +563,6 @@ func TestDeleteReportsCleanupUnconfirmedWhenEphemeralBridgeCleanupFails(t *testi
 			},
 		}
 	})
-	s.probeBridgeExecutor = func(execCtx context.Context, _ bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
-		select {
-		case execStarted <- struct{}{}:
-		default:
-		}
-		<-execCtx.Done()
-		time.Sleep(30 * time.Millisecond)
-		return "", &bridge.BridgeError{Code: "codex_process_cleanup_unknown", Status: http.StatusServiceUnavailable}
-	}
 
 	manage(t, s, "PUT", "/api/generation/profiles/agent-codex",
 		`{"mode":"agent_bridge","bridge_kind":"codex","model":"gpt-5.4"}`, http.StatusOK)

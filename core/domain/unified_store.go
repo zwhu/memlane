@@ -70,7 +70,7 @@ func OpenUnifiedStore(path string) (*UnifiedStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectV30HistoricalRoot(filepath.Dir(path)); err != nil {
+	if _, err := validateStoreLocation(filepath.Dir(path), "", false); err != nil {
 		return nil, err
 	}
 	if err := privatesqlite.CheckPath(path); err != nil {
@@ -116,40 +116,6 @@ func (s *Store) WriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
 		return err
 	}
 	return s.WriteCoordinator.WriteTx(ctx, fn)
-}
-
-func isV30OfficialStorePath(root string) bool {
-	path := "/" + strings.TrimPrefix(filepath.ToSlash(filepath.Clean(root)), "/")
-	const protected = "/.local/daily/official-store"
-	return strings.HasSuffix(path, protected) || strings.Contains(path, protected+"/")
-}
-
-func rejectV30HistoricalRoot(root string) error {
-	if isV30OfficialStorePath(root) {
-		return fmt.Errorf("historical store location: %w", ErrConflict)
-	}
-	protected := []string{".local/daily/official-store"}
-	if home, err := os.UserHomeDir(); err == nil {
-		protected = append(protected, filepath.Join(home, ".memlane", "library"))
-	}
-	for _, path := range protected {
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			return err
-		}
-		resolved, _ := filepath.EvalSymlinks(abs)
-		for _, protected := range []string{abs, resolved} {
-			if protected != "" && (root == protected || strings.HasPrefix(root, protected+string(filepath.Separator))) {
-				return fmt.Errorf("historical store location: %w", ErrConflict)
-			}
-		}
-	}
-	for _, name := range []string{"cognee_db", "cache.db", "system/databases/cognee_db", "system/databases/cache.db", "cognee.lancedb", "cognee_graph_kuzu"} {
-		if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("historical store marker: %w", ErrConflict)
-		}
-	}
-	return nil
 }
 
 // Version probes must avoid creating or modifying journal sidecars in the store.
@@ -287,7 +253,7 @@ func IsUnifiedDatabase(ctx context.Context, path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := rejectV30HistoricalRoot(filepath.Dir(path)); err != nil {
+	if _, err := validateStoreLocation(filepath.Dir(path), "", false); err != nil {
 		return false, err
 	}
 	if info, err := os.Lstat(path); err != nil {

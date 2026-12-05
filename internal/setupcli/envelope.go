@@ -13,7 +13,6 @@ import (
 
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
-	"github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/agents"
 )
 
@@ -239,7 +238,7 @@ func SanitizeString(s, home string, extraSecrets ...string) string {
 		return "[redacted-private-content]"
 	}
 	s = localPath.ReplaceAllString(s, "[redacted-local-path]")
-	return controlplane.RedactSecretText(supervisor.RedactLogLine(bootstrap.RedactInstallerText(s)))
+	return controlplane.RedactSecretText(bootstrap.RedactLauncherLogLine(bootstrap.RedactInstallerText(s)))
 }
 
 func SanitizeLogLine(line, home string, extraSecrets ...string) string {

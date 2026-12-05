@@ -54,24 +54,6 @@ func (s *Store) MarkInboxFailed(ctx context.Context, id, lastError string) error
 	})
 }
 
-func (s *Store) CaptureDocumentID(ctx context.Context, id string) (string, error) {
-	return queryRequiredScalar[string](ctx, s.Reader(), `SELECT coalesce(json_extract(meta_json,'$.document_id'),'') FROM messages WHERE task_id=?`, id)
-}
-
-func (s *Store) ConfirmCaptureStored(ctx context.Context, item CaptureInboxItem, entry, doc string) error {
-	if err := requireIDs(item.ID, entry); err != nil {
-		return err
-	}
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return execOne(ctx, tx, `UPDATE messages SET capture_phase='saved',entry_id=?,updated_at=?,
-			meta_json=json_set(meta_json,'$.document_id',?)
-			WHERE task_id=? AND project_id=? AND dataset_id=? AND agent_id=? AND capture_phase='claimed'
-			AND coalesce(json_extract(meta_json,'$.capture_attempts'),0)=? AND archive_state<>'deleted'
-			AND (entry_id='' OR entry_id=?) AND `+unifiedInboxActiveProject,
-			entry, NowUTCMicro(), doc, item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.Attempts, entry)
-	})
-}
-
 func (s *Store) GetCaptureTaskDetail(ctx context.Context, id string) (p CaptureTaskDetail, err error) {
 	err = transact(ctx, s.Reader(), &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error {
 		p.Item, err = scanUnifiedInboxItem(tx.QueryRowContext(ctx, `SELECT `+unifiedInboxCols+` FROM messages WHERE task_id=?`, id))

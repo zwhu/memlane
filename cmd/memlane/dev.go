@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane"
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/daemon"
@@ -48,16 +49,12 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return reportError(stderr, err)
 	}
 	cfg.StoreRoot, cfg.GatewayURL = resolved.CanonicalStoreRoot, resolved.GatewayURL
-	ownerConfig, err := daemonOwnerConfig(cfg, nil)
-	if err != nil {
-		return reportError(stderr, err)
-	}
 	var message string
 	switch args[0] {
 	case "start":
-		err, message = startDev(ctx, cfg, ownerConfig.LockConfig, *noUI), "ready"
+		err, message = startDev(ctx, cfg, *noUI), "ready"
 	case "status":
-		inspection, err := ownerConfig.LockConfig.InspectOwnerReadOnly(cfg.StoreRoot)
+		inspection, err := daemon.InspectOwnerReadOnly(cfg.StoreRoot)
 		if err != nil {
 			return reportError(stderr, err)
 		}
@@ -66,10 +63,10 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "open":
 		err, message = openDev(cfg), "opened"
 	case "stop":
-		err, message = stopResolvedOwner(ctx, cfg, ownerConfig.LockConfig), "stopped"
+		err, message = stopResolvedOwner(ctx, cfg), "stopped"
 	case "recover":
 		var recovery daemon.RecoverResult
-		recovery, err = daemon.RecoverStaleOwner(ctx, daemon.RecoverOptions{LockConfig: ownerConfig.LockConfig, StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, CheckURLs: []string{cfg.GatewayURL}})
+		recovery, err = daemon.RecoverStaleOwner(ctx, daemon.RecoverOptions{StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, CheckURLs: []string{cfg.GatewayURL}})
 		if err == nil {
 			return printResult(stdout, stderr, *jsonOut, recovery.Status, recovery)
 		}
@@ -116,17 +113,13 @@ func stopOwner(ctx context.Context, cfg runtimeConfig) error {
 		return err
 	}
 	cfg.StoreRoot = resolved.OwnerLockDir
-	ownerConfig, err := daemonOwnerConfig(cfg, nil)
-	if err != nil {
-		return err
-	}
-	return stopResolvedOwner(ctx, cfg, ownerConfig.LockConfig)
+	return stopResolvedOwner(ctx, cfg)
 }
 
-func stopResolvedOwner(ctx context.Context, cfg runtimeConfig, lock daemon.LockConfig) error {
+func stopResolvedOwner(ctx context.Context, cfg runtimeConfig) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	return lock.StopVerifiedOwner(ctx, cfg.StoreRoot, cfg.Path, 38*time.Second, 3*time.Second)
+	return daemon.Stop(ctx, daemon.StopOwnerOptions{StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, Grace: 38 * time.Second, KillWait: 3 * time.Second})
 }
 
 func printResult(stdout, stderr io.Writer, jsonOut bool, label string, result any) int {
@@ -170,20 +163,20 @@ func gatewayReadyForOwner(ctx context.Context, cfg runtimeConfig, expectedOwnerP
 	return gatewayOK && (expectedOwnerPID <= 0 || ownerPID == expectedOwnerPID)
 }
 
-func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConfig, noUI bool) error {
-	if err := cfg.validateNativeStore(); err != nil {
+func startDev(ctx context.Context, cfg runtimeConfig, noUI bool) error {
+	if err := cfg.validateNativeStore(ctx); err != nil {
 		return err
 	}
 	if err := ensureNativeStoreRoot(cfg.StoreRoot); err != nil {
 		return err
 	}
-	inspection, err := lockConfig.InspectOwnerReadOnly(cfg.StoreRoot)
+	inspection, err := daemon.InspectOwnerReadOnly(cfg.StoreRoot)
 	if err != nil {
 		return err
 	}
 	switch {
 	case inspection.Locked:
-		owner, err := lockConfig.VerifyOwnerRecord(ctx, cfg.StoreRoot, cfg.Path)
+		owner, err := daemon.VerifyOwnerRecord(ctx, cfg.StoreRoot, cfg.Path)
 		if err != nil {
 			return err
 		}
@@ -193,9 +186,6 @@ func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConf
 	case inspection.HasReceipt:
 		return errors.New("store has a stale owner receipt; run memlane dev recover")
 	default:
-		if err := refuseLegacyRuntimeStore(ctx, cfg.StoreRoot); err != nil {
-			return err
-		}
 		cmd, err := spawnDevCommand(cfg, "daemon")
 		if err != nil {
 			return err
@@ -218,7 +208,7 @@ func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConf
 				}
 				return errors.Join(wait.Err(), signalErr)
 			case <-ticker.C:
-				if owner, err := lockConfig.VerifyOwnerRecord(wait, cfg.StoreRoot, cfg.Path); err == nil && owner.PID == cmd.Process.Pid && gatewayReadyForOwner(wait, cfg, owner.PID) {
+				if owner, err := daemon.VerifyOwnerRecord(wait, cfg.StoreRoot, cfg.Path); err == nil && owner.PID == cmd.Process.Pid && gatewayReadyForOwner(wait, cfg, owner.PID) {
 					break ready
 				}
 			}
@@ -328,7 +318,7 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 		if cfg.Engine != "" && cfg.Engine != "native" {
 			return reportError(stderr, fmt.Errorf("unsupported engine %q for hook sync", cfg.Engine))
 		}
-		if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
+		if err := domain.ValidateStorePath(context.Background(), cfg.StoreRoot, cfg.Path); err != nil {
 			return reportError(stderr, err)
 		}
 	}
@@ -358,8 +348,6 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	affected := 0
 	for _, opts := range targets {
 		opts.BinaryPath = binaryPath
-		policy := hooks.DefaultConflictPolicy(hooks.ReadSyncedHookBinary(cfg.StoreRoot, opts.Host, opts.ProfileDir))
-		opts.ConflictPolicy = &policy
 		res, err := hooks.InstallHostConfig(opts)
 		if err != nil {
 			return reportError(stderr, fmt.Errorf("%s: %w", opts.Host, err))

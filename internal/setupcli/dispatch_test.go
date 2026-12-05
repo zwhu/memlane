@@ -64,7 +64,7 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{
 		t: t, base: base, root: filepath.Join(base, "components"), config: filepath.Join(base, "runtime.json"),
 		store: filepath.Join(base, "library"), revision: 9,
-		assets: fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("runtime")}},
+		assets: fstest.MapFS{"engine/agents/pi/index.ts": {Data: []byte("export {}")}, "engine/prompts/runtime.txt": {Data: []byte("runtime")}},
 	}
 	const origin = "http://127.0.0.1:12345"
 	f.doc = runtimeConfig{

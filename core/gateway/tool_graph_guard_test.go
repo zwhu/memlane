@@ -2,8 +2,6 @@ package gateway
 
 import (
 	"context"
-
-	"fmt"
 	"net/http"
 	"slices"
 	"testing"
@@ -107,17 +105,4 @@ func TestToolGraphGuardRetryReconcilesArchivedImmediateTrace(t *testing.T) {
 	if !slices.Equal(checked, []string{"qa-entry"}) || !slices.Equal(ids, []string{"attempt"}) || capture != "saved" || phase != "succeeded" || unknown {
 		t.Fatalf("retry reconciliation: checked=%v ids=%v capture=%s phase=%s unknown=%t", checked, ids, capture, phase, unknown)
 	}
-}
-
-func graphGuardTestBatch(req engine.ToolGraphBatchRequest, end int) engine.ToolGraphBatchResult {
-	res := engine.ToolGraphBatchResult{Token: req.Token, DatasetID: req.Scope.DatasetID}
-	if req.Action == "prepare" {
-		res.Outcome = "prepared"
-		res.DocumentID = fmt.Sprintf("graph-%d", end)
-		res.Batch = &engine.ToolGraphBatch{SessionID: req.Review.SessionID, Start: req.Start, End: end,
-			DocumentID: res.DocumentID, ContentSHA256: "sha", ContentMD5: "md5"}
-	} else {
-		res.Outcome, res.DocumentID, res.WatermarkConfirmed = "completed", req.Batch.DocumentID, true
-	}
-	return res
 }

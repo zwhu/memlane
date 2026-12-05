@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -11,20 +10,16 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
-	"github.com/zwhu/memlane/core/gateway/completion"
-	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
 var receiptCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 const (
 	defaultValidationBudget    = 360 * time.Second
-	ephemeralBridgeStopTimeout = 10 * time.Second
 	cancelValidationWaitBudget = 15 * time.Second
 )
 
@@ -399,10 +394,8 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	p := pv.profile
 	av := pv.av
 	probeCtx := pv.probeCtx
-	var probeSrv *completion.Server
 	defer av.cancel()
 	defer s.finishActiveValidation(av)
-	defer func() { _ = stopProbeBridge(probeSrv) }()
 
 	capacity := 0
 	if p.MaxConcurrentRequests != nil {
@@ -414,9 +407,6 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	}
 	probeEndpoint, probeKey := pv.endpoint, pv.key
 
-	// When validating an agent_bridge candidate in daemon mode, mount an isolated
-	// ephemeral completion bridge for that candidate so probing an inactive CLI
-	// never collides with the currently active profile.
 	probeExited := true
 	var selectionError string
 	if p.AgentModelMode == "custom" {
@@ -431,23 +421,11 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 			selectionError = "agent_bridge_unavailable"
 		}
 	}
-	var bridgeStartErr error
-	var bridgeCleanupUnknown *atomic.Bool
-	if p.Mode == "agent_bridge" && !s.cfg.InProcessBridge && s.cfg.BridgeEndpoint != "" && probeCtx.Err() == nil && selectionError == "" {
-		av.setPhase("bridge_start")
-		var addr string
-		probeSrv, probeKey, addr, bridgeCleanupUnknown, bridgeStartErr = s.startEphemeralProbeBridge(p)
-		if bridgeStartErr == nil {
-			probeEndpoint = "http://" + addr + "/v1"
-		}
-	}
 
 	var res engine.ProbeResult
 	var probeErr error
 	if selectionError != "" {
 		res = engine.ProbeResult{Status: "failed", ErrorCode: selectionError}
-	} else if bridgeStartErr != nil {
-		probeErr = bridgeStartErr
 	} else if probeCtx.Err() != nil {
 		probeErr = probeCtx.Err()
 	} else {
@@ -468,11 +446,8 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 			(probeErr == nil || !strings.Contains(probeErr.Error(), "_process_cleanup_unknown"))
 	}
 
-	// Stop the bridge before persisting the result and releasing pollers.
 	av.setPhase("cleanup")
-	bridgeExited := stopProbeBridge(probeSrv) == nil
-	probeSrv = nil
-	exited := probeExited && bridgeExited && (bridgeCleanupUnknown == nil || !bridgeCleanupUnknown.Load())
+	exited := probeExited
 	av.setLocalProcessExited(exited)
 
 	secrets := []string{pv.key, probeKey}
@@ -633,46 +608,4 @@ func (s *Server) cancelGenerationValidation(w http.ResponseWriter, r *http.Reque
 
 func writeValidationCancel(w http.ResponseWriter, op string, exited bool) {
 	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"operation_id": op, "local_process_exited": exited}})
-}
-
-func (s *Server) startEphemeralProbeBridge(p domain.GenerationProfile) (*completion.Server, string, string, *atomic.Bool, error) {
-	var secret [32]byte
-	if _, err := rand.Read(secret[:]); err != nil {
-		return nil, "", "", nil, err
-	}
-	probeToken := hex.EncodeToString(secret[:])
-	candidate := AgentCompletionProfile(p, s.cfg.DiscoveryOptions, false)
-	baseExecutor := s.probeBridgeExecutor
-	if baseExecutor == nil {
-		baseExecutor = bridge.Execute
-	}
-	var cleanupUnknown atomic.Bool
-	probeSrv, srvErr := completion.NewServer(completion.Config{
-		Token: probeToken,
-		Gate:  completion.StaticProfileGate{Profile: candidate},
-		Executor: func(ctx context.Context, opts bridge.ExecOptions, req *bridge.ParsedRequest) (string, error) {
-			out, err := baseExecutor(ctx, opts, req)
-			if isCleanupUnknownError(err) {
-				cleanupUnknown.Store(true)
-			}
-			return out, err
-		},
-	})
-	if srvErr != nil {
-		return nil, "", "", nil, srvErr
-	}
-	addr, listenErr := probeSrv.StartLoopback("127.0.0.1:0")
-	if listenErr != nil {
-		return nil, "", "", nil, listenErr
-	}
-	return probeSrv, probeToken, addr, &cleanupUnknown, nil
-}
-
-func stopProbeBridge(server *completion.Server) error {
-	if server == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), ephemeralBridgeStopTimeout)
-	defer cancel()
-	return server.Shutdown(ctx)
 }

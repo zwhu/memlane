@@ -12,10 +12,6 @@ type shellWordToken struct {
 	offset              int
 }
 
-func shellTokens(command string) []shellWordToken {
-	return tokenizeShell(command, false)
-}
-
 func tokenizeShell(command string, skipPatchBodies bool) []shellWordToken {
 	var tokens []shellWordToken
 	var word strings.Builder

@@ -11,8 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/setup"
-	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 type LocalRuntimeStatus struct {
@@ -41,7 +42,7 @@ func InspectLocalRuntime(ctx context.Context, configPath, executable string, ass
 }
 
 func inspectLiveLocalRuntime(ctx context.Context, configPath string, config firstRuntimeConfig) (LocalRuntimeStatus, error) {
-	inspection, err := supervisor.InspectOwnerReadOnly(config.Root)
+	inspection, err := daemon.InspectOwnerReadOnly(config.Root)
 	switch {
 	case err != nil:
 		return LocalRuntimeStatus{}, err
@@ -117,30 +118,18 @@ func prepareLocalRuntime(ctx context.Context, configPath, executable string, ass
 	if err != nil {
 		return FirstRuntime{}, err
 	}
-	if upgrade && !existing {
-		return FirstRuntime{}, os.ErrNotExist
-	}
 	return prepareRuntimeBinding(ctx, configPath, executable, assets, options, config, existing, upgrade)
 }
 
 func prepareRuntimeBinding(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions, config firstRuntimeConfig, existing, upgrade bool) (FirstRuntime, error) {
+	if upgrade && !existing {
+		return FirstRuntime{}, os.ErrNotExist
+	}
 	env, err := localRuntimeEnvironment(ctx, configPath, assets, options, config, existing)
 	if err != nil {
 		return FirstRuntime{}, err
 	}
 	result, err := env.prepareFirstRuntime(ctx, configPath, assets, upgrade)
-	var peer concurrentRuntimeBinding
-	if errors.As(err, &peer) {
-		config, err = loadFirstRuntimeConfig(configPath)
-		if err == nil {
-			err = peer.verify(config)
-		}
-		if err != nil {
-			return FirstRuntime{}, err
-		}
-		env.Options.ProtectedStore, env.prospectiveStore = peer.root, ""
-		result, err = env.prepareFirstRuntime(ctx, configPath, assets, upgrade)
-	}
 	if executable != "" {
 		result.Executable = executable
 	}
@@ -151,8 +140,8 @@ func prepareRuntimeBinding(ctx context.Context, configPath, executable string, a
 func StartLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions) error {
 	for {
 		err := startLocalRuntime(ctx, configPath, executable, assets, options)
-		if !errors.Is(err, ErrPreparationBusy) && !errors.Is(err, supervisor.ErrUpgradeLocked) &&
-			!errors.Is(err, supervisor.ErrOwnerLocked) && !errors.Is(err, supervisor.ErrOwnerBusy) {
+		if !errors.Is(err, ErrPreparationBusy) && !errors.Is(err, daemon.ErrUpgradeLocked) &&
+			!errors.Is(err, daemon.ErrOwnerLocked) && !errors.Is(err, daemon.ErrOwnerBusy) {
 			return err
 		}
 		select {
@@ -169,10 +158,10 @@ func startLocalRuntime(ctx context.Context, configPath, executable string, asset
 		return err
 	}
 	if options.ProtectedStore != "" && (!existing || config.Root != options.ProtectedStore) {
-		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
+		return errStoreBindingChanged
 	}
 	if existing {
-		if err := checkNativeStoreLocation(config.Root); err != nil {
+		if err := domain.ValidateStorePath(ctx, config.Root, configPath); err != nil {
 			return err
 		}
 		state, err := inspectLiveLocalRuntime(ctx, configPath, config)
@@ -183,7 +172,7 @@ func startLocalRuntime(ctx context.Context, configPath, executable string, asset
 		case "ready":
 			return nil
 		case "starting":
-			return waitFirstRuntimeDetached(ctx, config.Root, configPath, nil)
+			return waitFirstRuntime(ctx, &FirstRuntimeHandle{storeRoot: config.Root, configPath: configPath}, defaultFirstRuntimeOptions().readyPollInterval)
 		case "error":
 			return errors.New(state.Detail)
 		}
@@ -196,15 +185,14 @@ func startLocalRuntime(ctx context.Context, configPath, executable string, asset
 }
 
 func localRuntimeConfig(configPath string) (firstRuntimeConfig, bool, error) {
-	var config firstRuntimeConfig
 	if !filepath.IsAbs(configPath) {
-		return config, false, errors.New("首次运行配置需要绝对路径")
+		return firstRuntimeConfig{}, false, errors.New("首次运行配置需要绝对路径")
 	}
-	if _, err := os.Lstat(configPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			err = nil
-		}
-		return config, false, err
+	switch _, err := os.Lstat(configPath); {
+	case errors.Is(err, os.ErrNotExist):
+		return firstRuntimeConfig{}, false, nil
+	case err != nil:
+		return firstRuntimeConfig{}, false, err
 	}
 	config, err := loadFirstRuntimeConfig(configPath)
 	return config, true, err
@@ -235,53 +223,24 @@ func validateComponentLocation(componentRoot, protectedStore string) error {
 	if protectedStore == "" {
 		return nil
 	}
-	root, err := prospectivePath(componentRoot)
+	root, err := domain.CanonicalStorePath(componentRoot)
 	if err != nil {
 		return err
 	}
-	store, err := prospectivePath(protectedStore)
+	store, err := domain.CanonicalStorePath(protectedStore)
 	if err != nil {
 		return err
 	}
-	if nativePathsOverlap(root, store) {
+	if domain.StorePathsOverlap(root, store) {
 		return errors.New("组件目录必须与现有日常库分开，保留原目录不变")
 	}
 	return nil
 }
 
-func prospectivePath(p string) (string, error) {
-	p, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	resolved, err := filepath.EvalSymlinks(p)
-	if !errors.Is(err, os.ErrNotExist) {
-		return resolved, err
-	}
-	if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) || filepath.Dir(p) == p {
-		return "", err
-	}
-	parent, err := prospectivePath(filepath.Dir(p))
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(parent, filepath.Base(p)), nil
-}
-
 func NativeEnginePlan(storeRoot string, status Status, reason string) Plan {
 	return Plan{Items: []Item{{
-		Requirement: Requirement{
-			ID:      "native-engine",
-			Name:    "Memlane 原生记忆引擎",
-			Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎",
-			Version: setup.DefaultVersion,
-		},
-		Observation: Observation{
-			Status:  status,
-			Version: setup.DefaultVersion,
-			Path:    strings.TrimSpace(storeRoot),
-			Reason:  strings.TrimSpace(reason),
-		},
+		Requirement: Requirement{ID: "native-engine", Name: "Memlane 原生记忆引擎", Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎", Version: setup.DefaultVersion},
+		Observation: Observation{Status: status, Version: setup.DefaultVersion, Path: strings.TrimSpace(storeRoot), Reason: strings.TrimSpace(reason)},
 	}}}
 }
 

@@ -11,54 +11,19 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
-	"slices"
 	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
-	owners "github.com/zwhu/memlane/internal/supervisor"
 )
 
 var deprecatedEmbeddingWarnOnce sync.Once
 
 const defaultGatewayURL = "http://127.0.0.1:18790"
 
-type runtimeConfig struct {
-	Engine              string            `json:"engine,omitempty"`
-	Embedding           json.RawMessage   `json:"embedding,omitempty"`
-	ExplicitStore       string            `json:"-"`
-	ExplicitGateway     string            `json:"-"`
-	Path                string            `json:"-"`
-	StoreRoot           string            `json:"store_root"`
-	OfficialData        string            `json:"official_data"`
-	GatewayURL          string            `json:"gateway_url"`
-	ControlURL          string            `json:"control_url"`
-	ManagementTokenFile string            `json:"management_token_file"`
-	EngineWorkDir       string            `json:"engine_work_dir"`
-	CompletionTokenFile string            `json:"completion_token_file"`
-	OutputLanguage      string            `json:"output_language"`
-	AgentKeyFiles       map[string]string `json:"agent_key_files"`
-	Control             struct {
-		URL                 string            `json:"url"`
-		ManagementTokenFile string            `json:"management_token_file"`
-		AgentKeyFiles       map[string]string `json:"agent_control_token_files"`
-		RegistryFile        string            `json:"registry_file"`
-	} `json:"project_control"`
-	firstRuntime    firstRuntimeConfig
-	firstRuntimeErr error
-}
-
-type firstRuntimeConfig struct {
-	CompletionURL       string                       `json:"completion_url"`
-	Installation        *bootstrap.FirstInstallation `json:"first_install"`
-	ResourcesDir        string                       `json:"resources_dir"`
-	GenerationMode      string                       `json:"generation_mode"`
-	GenerationReference *owners.GenerationReference  `json:"generation_reference"`
-}
+type runtimeConfig bootstrap.RuntimeConfig
 
 func randomHex(size int) string {
 	secret := make([]byte, size)
@@ -108,7 +73,6 @@ func readRuntimeWithOptions(path string, allowCWD bool) (cfg runtimeConfig, err 
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return cfg, err
 	}
-	cfg.firstRuntimeErr = json.Unmarshal(raw, &cfg.firstRuntime)
 	cfg.Engine = strings.TrimSpace(cfg.Engine)
 	cfg.ExplicitStore = strings.TrimSpace(cfg.StoreRoot)
 	cfg.ExplicitGateway = strings.TrimSpace(firstNonempty(cfg.GatewayURL, cfg.ControlURL, cfg.Control.URL))
@@ -185,12 +149,12 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 	if err := hooks.ValidateGatewayURL(gatewayURL); err != nil {
 		return resolvedRuntime{}, err
 	}
-	root, err := canonicalizeExistingOrParent(storeRoot)
+	root, err := domain.CanonicalStorePath(storeRoot)
 	if err != nil {
 		return resolvedRuntime{}, fmt.Errorf("native store_root: %w", err)
 	}
 	if official := strings.TrimSpace(cfg.OfficialData); official != "" {
-		canonical, err := canonicalizeExistingOrParent(official)
+		canonical, err := domain.CanonicalStorePath(official)
 		if err != nil {
 			return resolvedRuntime{}, fmt.Errorf("native official_data: %w", err)
 		}
@@ -198,7 +162,7 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 			return resolvedRuntime{}, errors.New("native engine does not permit a separate official_data directory")
 		}
 	}
-	if err := validateNativeStoreFiles(root, cfg.Path); err != nil {
+	if err := domain.ValidateStorePath(context.Background(), storeRoot, cfg.Path); err != nil {
 		return resolvedRuntime{}, err
 	}
 	return resolvedRuntime{
@@ -218,256 +182,12 @@ func validateNativeEngine(name string) error {
 	}
 }
 
-// refuseLegacyRuntimeStore checks the source before any runtime database is opened.
-func refuseLegacyRuntimeStore(ctx context.Context, root string) error {
-	current := filepath.Join(root, "memlane.sqlite3")
-	unified, err := domain.IsUnifiedDatabase(ctx, current)
-	if err != nil || unified {
-		return err
-	}
-	for _, path := range []string{current, filepath.Join(root, "memory.sqlite3")} {
-		if _, err := os.Lstat(path); err == nil {
-			return fmt.Errorf("unsupported native store; expected a v30 database: %w", domain.ErrConflict)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
-}
-
-func (cfg runtimeConfig) validateNativeStore() error {
+func (cfg runtimeConfig) validateNativeStore(ctx context.Context) error {
 	original := cfg.localPath(cfg.ExplicitStore)
 	if original != "" && original != cfg.StoreRoot {
-		if err := validateNativeStoreFiles(original, cfg.Path); err != nil {
+		if err := domain.ValidateStorePath(ctx, original, cfg.Path); err != nil {
 			return err
 		}
 	}
-	return validateNativeStoreFiles(cfg.StoreRoot, cfg.Path)
-}
-
-func validateNativeAncestors(root string) error {
-	path, err := canonicalizeExistingOrParent(root)
-	if err != nil {
-		return err
-	}
-	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		info, err := os.Lstat(dir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0 ||
-			(info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0)) {
-			return fmt.Errorf("unsafe native store ancestor %q", dir)
-		}
-		if filepath.Dir(dir) == dir {
-			return nil
-		}
-	}
-}
-
-func validateNativeStoreFiles(root, configPath string) error {
-	if err := validateNativeAncestors(root); err != nil {
-		return err
-	}
-	forbiddenRoots := cogneeStoreRoots(configPath)
-	check := func(path string) error {
-		for _, forbidden := range forbiddenRoots {
-			if pathsOverlap(path, forbidden) {
-				return fmt.Errorf("native store path %q overlaps with Cognee library", path)
-			}
-		}
-		return nil
-	}
-	if err := check(root); err != nil {
-		return err
-	}
-	for _, marker := range []string{"cognee_db", "cache.db", "system/databases/cognee_db",
-		"system/databases/cache.db", "cognee.lancedb", "cognee_graph_kuzu"} {
-		if _, err := os.Lstat(filepath.Join(root, marker)); !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("native store_root %q contains legacy Cognee store artifact %q; use a separate native store_root", root, marker)
-		}
-	}
-	for _, name := range []string{"", "memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm",
-		"memory.sqlite3", "memory.sqlite3-wal", "memory.sqlite3-shm", ".service-owner", appInstanceLockFilename} {
-		path := filepath.Join(root, name)
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("native store path %q must not be a symlink", path)
-		}
-		if name == "" {
-			if err := validateNativeRootInfo(path, info); err != nil {
-				return err
-			}
-		} else if !info.Mode().IsRegular() {
-			return fmt.Errorf("invalid native store entry %q", path)
-		}
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			return err
-		}
-		if err := check(resolved); err != nil {
-			return err
-		}
-		if name == "" {
-			continue
-		}
-		for _, forbidden := range forbiddenRoots {
-			for _, oldName := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm", "cache.db", "cognee_db", ".service-owner", appInstanceLockFilename} {
-				oldInfo, err := os.Stat(filepath.Join(forbidden, oldName))
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				if os.SameFile(info, oldInfo) {
-					return fmt.Errorf("native store path %q is a hard link to a Cognee library file", path)
-				}
-			}
-		}
-		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			return err
-		}
-		opened, statErr := f.Stat()
-		if err := errors.Join(statErr, f.Close()); err != nil {
-			return err
-		}
-		if hasMultipleLinks(opened) {
-			return fmt.Errorf("native store path %q has multiple hard links", path)
-		}
-		if !os.SameFile(info, opened) {
-			return fmt.Errorf("native store entry %q changed during validation", path)
-		}
-	}
-	return nil
-}
-
-func validateNativeRootInfo(path string, info os.FileInfo) error {
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("native store_root %q must be a directory without a symlink", path)
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
-		return fmt.Errorf("native store_root %q must be owned by the effective user", path)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("native store_root %q must have private permissions", path)
-	}
-	return nil
-}
-
-func hasMultipleLinks(info os.FileInfo) bool {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	return ok && st.Nlink > 1
-}
-
-func cogneeStoreRoots(configPath string) []string {
-	var roots, dailyDirs []string
-	if home, err := os.UserHomeDir(); err == nil {
-		roots = append(roots, filepath.Join(home, ".memlane", "library"))
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		dailyDirs = append(dailyDirs, filepath.Join(cwd, ".local", "daily"))
-	}
-	if configPath != "" {
-		configDir := filepath.Dir(configPath)
-		dailyDirs = append(dailyDirs, filepath.Join(configDir, "..", "daily"))
-		if canonicalDir, err := canonicalizeExistingOrParent(configDir); err == nil && canonicalDir != configDir {
-			dailyDirs = append(dailyDirs, filepath.Join(canonicalDir, "..", "daily"))
-		}
-	}
-	for _, dir := range dailyDirs {
-		roots = append(roots, filepath.Join(dir, "official-store"))
-		data, err := os.ReadFile(filepath.Join(dir, "runtime.json"))
-		if err != nil {
-			continue
-		}
-		var cfg struct {
-			Engine       string `json:"engine"`
-			StoreRoot    string `json:"store_root"`
-			OfficialData string `json:"official_data"`
-		}
-		if json.Unmarshal(data, &cfg) != nil {
-			continue
-		}
-		if strings.TrimSpace(cfg.Engine) == "native" {
-			cfg.StoreRoot = ""
-		}
-		for _, configured := range []string{cfg.StoreRoot, cfg.OfficialData} {
-			// Historical readers could use either the literal or trimmed path.
-			for _, path := range slices.Compact([]string{configured, strings.TrimSpace(configured)}) {
-				if path != "" {
-					roots = append(roots, runtimeConfig{Path: filepath.Join(dir, "runtime.json")}.localPath(path))
-				}
-			}
-		}
-	}
-	for _, path := range roots {
-		if canonical, err := canonicalizeExistingOrParent(path); err == nil && canonical != path {
-			roots = append(roots, canonical)
-		}
-	}
-	return roots
-}
-
-func canonicalizeExistingOrParent(path string) (string, error) {
-	parent, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	var tail string
-	for next := filepath.Dir(parent); ; next = filepath.Dir(parent) {
-		if _, err := os.Lstat(parent); !errors.Is(err, os.ErrNotExist) {
-			if err != nil {
-				return "", err
-			}
-			canonical, err := filepath.EvalSymlinks(parent)
-			if err != nil {
-				return "", err
-			}
-			return filepath.Join(canonical, tail), nil
-		}
-		if next == parent {
-			return "", fmt.Errorf("no existing ancestor for %q", path)
-		}
-		tail = filepath.Join(filepath.Base(parent), tail)
-		parent = next
-	}
-}
-
-func pathsOverlap(a, b string) bool {
-	contains := func(parent, child string) bool {
-		rel, err := filepath.Rel(parent, child)
-		return err == nil && filepath.IsLocal(rel)
-	}
-	// Reserve case variants on macOS, including paths with missing components.
-	left, right := a, b
-	if runtime.GOOS == "darwin" {
-		left, right = strings.ToLower(a), strings.ToLower(b)
-	}
-	if contains(left, right) || contains(right, left) {
-		return true
-	}
-	// Compare the original paths by identity as well.
-	sameAncestor := func(parent, child string) bool {
-		parentInfo, err := os.Stat(parent)
-		if err != nil {
-			return false
-		}
-		for current := child; ; current = filepath.Dir(current) {
-			if info, err := os.Stat(current); err == nil && os.SameFile(parentInfo, info) {
-				return true
-			}
-			if filepath.Dir(current) == current {
-				return false
-			}
-		}
-	}
-	return sameAncestor(a, b) || sameAncestor(b, a)
+	return domain.ValidateStorePath(ctx, cfg.StoreRoot, cfg.Path)
 }

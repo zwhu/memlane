@@ -202,17 +202,17 @@ func TestNativeToolGraphRestartLegacyEmptyGraphReceipt(t *testing.T) {
 	runNativeReviewedToolGraphJob(t, server.Handler(), opID, 1)
 	require(t, server.Shutdown(ctx))
 
-	// Restore the persisted shape of a pre-upgrade receipt after the batch committed.
+	// Simulate a restart while a job is still marked running after traces committed.
 	job, err := store.GetToolGraphJob(ctx, "control", opID)
 	require(t, err)
-	require(t, store.DB().QueryRowContext(ctx, `SELECT json_remove(?,
-		'$.batch_receipts[0].skipped_known', '$.batch_receipts[0].result.skipped')`, job.PayloadJSON).Scan(&job.PayloadJSON))
 	job.Status, job.EndedAt = "running", ""
 	require(t, store.UpsertToolGraphJob(ctx, job))
 	restarted, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, ManagementToken: nativeTestManagement})
 	require(t, err)
 	t.Cleanup(func() { require(t, restarted.Shutdown(context.Background())) })
 
+	// Preview reconciles result_unknown jobs whose reviewed trace prefix is already covered.
+	nativeHandlerRequest(t, restarted.Handler(), "GET", "/api/projects/"+toolGraphTestProject+"/tool-graph/preview", "", 200)
 	after, err := store.GetToolGraphJob(ctx, "control", opID)
 	require(t, err)
 	if after.Status != "completed" {

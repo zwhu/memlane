@@ -16,145 +16,37 @@ import (
 
 	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/internal/bootstrap"
-	"github.com/zwhu/memlane/internal/controlplane"
-	owners "github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/daemon"
 )
 
-func TestDaemonOwnerConfigDualFilenameAndUnifiedCodec(t *testing.T) {
-	// 1. Daily/dev store (first_install == nil) keeps .daemon-owner.json.
-	dailyStore := t.TempDir()
-	dailyCfg := runtimeConfig{
-		Path:       filepath.Join(dailyStore, "runtime.json"),
-		StoreRoot:  dailyStore,
-		GatewayURL: "http://127.0.0.1:18791",
-	}
-	dcfg, err := daemonOwnerConfig(dailyCfg, []string{dailyCfg.GatewayURL})
-	require(t, err)
-	if dcfg.LockConfig.OwnerReceiptFilename != "" && dcfg.LockConfig.OwnerReceiptFilename != ".daemon-owner.json" {
-		t.Fatalf("unexpected daily receipt filename: %q", dcfg.LockConfig.OwnerReceiptFilename)
-	}
-
-	// 2. First-install store (first_install != nil) keeps .memlane-dev-owner.json
-	//    and preserves all 5 metadata fields through unified owners.OwnerCodec.
-	firstStore := t.TempDir()
-	resourcesDir := filepath.Join(firstStore, "runtime-0123456789abcdef")
-	require(t, os.MkdirAll(resourcesDir, 0o700))
-	rawFirst := []byte(`{
+func TestDaemonOwnerConfigUsesSingleReceipt(t *testing.T) {
+	store := t.TempDir()
+	cfg := runtimeConfig{Path: filepath.Join(store, "runtime.json"), StoreRoot: store, GatewayURL: "http://127.0.0.1:18792"}
+	require(t, json.Unmarshal([]byte(`{
 		"first_install": {"schema": 1, "store_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "setup": true},
 		"resources_dir": "runtime-0123456789abcdef",
 		"generation_mode": "agent_bridge",
 		"generation_reference": {"id": "codex-default", "revision": 4}
-	}`)
-	firstCfg := runtimeConfig{
-		Path:       filepath.Join(firstStore, "runtime.json"),
-		StoreRoot:  firstStore,
-		Engine:     "native",
-		GatewayURL: "http://127.0.0.1:18792",
-	}
-	require(t, json.Unmarshal(rawFirst, &firstCfg.firstRuntime))
-	fcfg, err := daemonOwnerConfig(firstCfg, nil)
-	require(t, err)
-	if fcfg.LockConfig.OwnerReceiptFilename != ".memlane-dev-owner.json" {
-		t.Fatalf("expected .memlane-dev-owner.json, got %q", fcfg.LockConfig.OwnerReceiptFilename)
-	}
-	if fcfg.PhaseOnReady != "first_install_setup" {
-		t.Fatalf("unexpected first-install phase: %q", fcfg.PhaseOnReady)
-	}
-	owner, err := daemon.AcquireOwnerSession(context.Background(), fcfg)
+	}`), &cfg))
+	owner, err := daemon.AcquireOwnerSession(context.Background(), daemonOwnerConfig(cfg))
 	require(t, err)
 	t.Cleanup(func() { require(t, owner.Stop()) })
 	require(t, owner.MarkReady())
 
-	read, _, err := owners.ReadOwnerRecord(firstStore)
+	record, _, err := daemon.ReadOwnerRecord(store)
 	require(t, err)
-	if read.Phase != fcfg.PhaseOnReady {
-		t.Fatalf("unexpected first-install receipt phase: %q", read.Phase)
+	if _, err := os.Stat(filepath.Join(store, daemon.OwnerReceiptName)); err != nil {
+		t.Fatal(err)
 	}
-	if read.ServiceURL != "" || read.CompletionURL != firstCfg.GatewayURL || read.ProjectControlURL != firstCfg.GatewayURL {
-		t.Fatalf("unexpected first-install owner endpoints: service=%q completion=%q project control=%q", read.ServiceURL, read.CompletionURL, read.ProjectControlURL)
+	if record.Phase != "first_install_setup" || len(record.Endpoints) != 1 || record.Endpoints[0] != cfg.GatewayURL {
+		t.Fatalf("unexpected owner record: %+v", record)
 	}
-	_, err = controlplane.ValidateLoopbackOrigin(read.ProjectControlURL)
-	require(t, err)
-	if read.ResourcesDir != resourcesDir ||
-		read.ResourcesHash != "0123456789abcdef" ||
-		read.RuntimeConfig != firstCfg.Path ||
-		read.GenerationMode != "agent_bridge" ||
-		read.GenerationReference == nil ||
-		read.GenerationReference.ID != "codex-default" ||
-		read.GenerationReference.Revision != 4 {
-		t.Fatalf("first-install owner metadata lost on round-trip: %+v", read)
-	}
-}
-
-func TestCleanupStaleDaemonRunDirsPreservesActiveDirs(t *testing.T) {
-	storeRoot := t.TempDir()
-	stale1, err := canonicalStoreRuntimeDir(storeRoot)
-	require(t, err)
-	stale2, err := canonicalStoreRuntimeDir(storeRoot)
-	require(t, err)
-	activeCompletion, err := canonicalStoreRuntimeDir(storeRoot)
-	require(t, err)
-	activeCode, err := canonicalStoreRuntimeDir(storeRoot)
-	require(t, err)
-	activeEngine, err := canonicalStoreRuntimeDir(storeRoot)
-	require(t, err)
-
-	cleanupStaleDaemonRunDirs(storeRoot, activeCompletion, activeCode, activeEngine)
-
-	for _, stale := range []string{stale1, stale2} {
-		if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected stale dir %s to be removed, err=%v", stale, err)
-		}
-	}
-	for _, keep := range []string{activeCompletion, activeCode, activeEngine} {
-		if _, err := os.Stat(keep); err != nil {
-			t.Fatalf("expected active dir %s to be preserved, err=%v", keep, err)
-		}
-	}
-}
-
-func TestDaemonRunSymlinkTraversalBlockedAndPrefixScoped(t *testing.T) {
-	outside := t.TempDir()
-	sentinel := filepath.Join(outside, "victim.txt")
-	require(t, os.WriteFile(sentinel, []byte("keep"), 0o600))
-
-	// 1. Symlinked cache/daemon-run directory must be rejected by both creation and cleanup.
-	storeWithSymlinkBase := t.TempDir()
-	require(t, os.MkdirAll(filepath.Join(storeWithSymlinkBase, "cache"), 0o700))
-	require(t, os.Symlink(outside, filepath.Join(storeWithSymlinkBase, "cache", "daemon-run")))
-	if _, err := canonicalStoreRuntimeDir(storeWithSymlinkBase); err == nil {
-		t.Fatal("expected canonicalStoreRuntimeDir to reject symlinked daemon-run base")
-	}
-	cleanupStaleDaemonRunDirs(storeWithSymlinkBase)
-	if _, err := os.Stat(sentinel); err != nil {
-		t.Fatalf("symlinked daemon-run cleanup touched outside target: %v", err)
-	}
-
-	// 2. Inside a valid daemon-run dir, symlinked entries and non-managed entries must NOT be deleted.
-	store := t.TempDir()
-	base := filepath.Join(store, "cache", "daemon-run")
-	require(t, os.MkdirAll(base, 0o700))
-	symlinkEntry := filepath.Join(base, "memlane-completion-symlink")
-	require(t, os.Symlink(outside, symlinkEntry))
-	unmanagedDir := filepath.Join(base, "user-custom-dir")
-	require(t, os.MkdirAll(unmanagedDir, 0o700))
-	staleManaged := filepath.Join(base, "memlane-completion-stale123")
-	require(t, os.MkdirAll(staleManaged, 0o700))
-
-	cleanupStaleDaemonRunDirs(store)
-
-	if _, err := os.Lstat(symlinkEntry); err != nil {
-		t.Fatalf("expected symlink entry to be skipped, err=%v", err)
-	}
-	if _, err := os.Stat(sentinel); err != nil {
-		t.Fatalf("outside target must remain untouched: %v", err)
-	}
-	if _, err := os.Stat(unmanagedDir); err != nil {
-		t.Fatalf("unmanaged directory must not be deleted: %v", err)
-	}
-	if _, err := os.Stat(staleManaged); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale managed directory should be removed, err=%v", err)
+	var meta bootstrap.RuntimeOwnerMetadata
+	require(t, json.Unmarshal(record.Metadata, &meta))
+	if meta.ResourcesDir != filepath.Join(store, cfg.ResourcesDir) || meta.ResourcesHash != "0123456789abcdef" ||
+		meta.RuntimeConfig != cfg.Path || meta.GenerationMode != cfg.GenerationMode ||
+		meta.GenerationReference == nil || *meta.GenerationReference != *cfg.GenerationReference {
+		t.Fatalf("owner metadata lost on round-trip: %+v", meta)
 	}
 }
 
@@ -346,39 +238,17 @@ func TestAppInstanceLockIsolationAndQuitGuard(t *testing.T) {
 	}
 }
 
-func TestCanonicalStoreRuntimeDirResolvesSymlinkedStoreAndIgnoresTMPDIR(t *testing.T) {
-	realRoot := t.TempDir()
-	resolvedRoot, err := filepath.EvalSymlinks(realRoot)
+func TestDaemonTokenUsesPrivateStore(t *testing.T) {
+	store := t.TempDir()
+	t.Setenv("TMPDIR", t.TempDir())
+	path, err := writeDaemonToken(store, "test-token")
 	require(t, err)
-	realStore := filepath.Join(resolvedRoot, "real-store")
-	require(t, os.MkdirAll(realStore, 0o700))
-	linkStore := filepath.Join(resolvedRoot, "link-store")
-	require(t, os.Symlink(realStore, linkStore))
-
-	ephemeralTmp := filepath.Join(resolvedRoot, "memlane-task-scratch")
-	require(t, os.MkdirAll(ephemeralTmp, 0o700))
-	t.Setenv("TMPDIR", ephemeralTmp)
-
-	dir, err := canonicalStoreRuntimeDir(linkStore)
+	info, err := os.Stat(path)
 	require(t, err)
-	defer func() {
-		if rmErr := os.RemoveAll(dir); rmErr != nil {
-			t.Errorf("remove runtime dir: %v", rmErr)
-		}
-	}()
-
-	if strings.HasPrefix(dir, ephemeralTmp) {
-		t.Fatalf("daemon runtime dir %q must not live inside ephemeral TMPDIR %q", dir, ephemeralTmp)
-	}
-	expectedPrefix := filepath.Join(realStore, "cache", "daemon-run") + string(filepath.Separator)
-	if !strings.HasPrefix(dir, expectedPrefix) {
-		t.Fatalf("daemon runtime dir %q missing expected prefix %q", dir, expectedPrefix)
-	}
-
-	workDir, err := bootstrap.PrepareRuntimeResources(context.Background(), dir, memlane.RuntimeAssets)
+	raw, err := os.ReadFile(path)
 	require(t, err)
-	if workDir == "" {
-		t.Fatal("expected non-empty runtime work dir")
+	if filepath.Dir(path) != store || info.Mode().Perm() != 0o600 || string(raw) != "test-token" {
+		t.Fatalf("invalid daemon token at %s", path)
 	}
 }
 

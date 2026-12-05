@@ -82,10 +82,9 @@ type IngestResult struct {
 type ExtractMode string
 
 const (
-	ExtractModeDocuments      ExtractMode = "documents"
-	ExtractModeSessions       ExtractMode = "sessions"
-	ExtractModeToolGraph      ExtractMode = "tool_graph"
-	ExtractModeConflictReview ExtractMode = "conflict_review"
+	ExtractModeDocuments ExtractMode = "documents"
+	ExtractModeSessions  ExtractMode = "sessions"
+	ExtractModeToolGraph ExtractMode = "tool_graph"
 )
 
 type ExtractRequest struct {
@@ -120,11 +119,7 @@ type ExtractRequest struct {
 	AuthorizeWork    func(context.Context) error               `json:"-"`
 	AuthorizeResult  func(context.Context) error               `json:"-"`
 	GuardPublication func(context.Context, func() error) error `json:"-"`
-	// AutomaticConflictReview enforces the persisted due-time and retry-exhaustion
-	// gate under the dataset lock when Mode == ExtractModeConflictReview.
-	// Manual conflict review callers leave this false.
-	AutomaticConflictReview bool               `json:"automatic_conflict_review,omitempty"`
-	OnEnginePhase           func(string) error `json:"-"`
+	OnEnginePhase    func(string) error                        `json:"-"`
 }
 
 // ExtractionDiagnostic contains schema positions and enum values only.
@@ -341,55 +336,4 @@ type ToolGraphPreviewer interface {
 func AsToolGraphPreviewer(e MemoryEngine) (ToolGraphPreviewer, bool) {
 	p, ok := e.(ToolGraphPreviewer)
 	return p, ok
-}
-
-// ToolGraphBatch is the durable intent for one bounded section of a reviewed trace.
-// A document ID is explicitly pinned by the engine before staging.
-type ToolGraphBatch struct {
-	SessionID     string `json:"session_id"`
-	Start         int    `json:"start"`
-	Offset        int    `json:"offset"`
-	End           int    `json:"end"`
-	NextOffset    int    `json:"next_offset"`
-	Prefix        string `json:"prefix"`
-	DocumentID    string `json:"document_id"`
-	ContentSHA256 string `json:"content_sha256"`
-	ContentMD5    string `json:"content_md5"`
-}
-
-type ToolGraphBatchRequest struct {
-	Scope               Scope                   `json:"scope"`
-	Action              string                  `json:"action"`
-	OperationID         string                  `json:"operation_id"`
-	Token               string                  `json:"token"`
-	Review              ToolGraphSessionPreview `json:"review"`
-	Offset              int                     `json:"offset"`
-	Start               int                     `json:"start"`
-	Batch               *ToolGraphBatch         `json:"batch,omitempty"`
-	ExpectedModelDigest string                  `json:"expected_model_digest,omitempty"`
-	ExcludedEntryIDs    []string                `json:"excluded_entry_ids,omitempty"`
-	OutputLanguage      string                  `json:"output_language,omitempty"`
-	Text                string                  `json:"-"`
-	NodeSet             []string                `json:"-"`
-
-	// BeforeStart runs under the dataset lock before a batch stages any work.
-	BeforeStart func(context.Context) error `json:"-"`
-}
-
-type ToolGraphBatchResult struct {
-	Token              string          `json:"token"`
-	DatasetID          string          `json:"dataset_id"`
-	Batch              *ToolGraphBatch `json:"batch"`
-	Outcome            string          `json:"outcome"`
-	DocumentID         string          `json:"document_id"`
-	WatermarkConfirmed bool            `json:"watermark_confirmed"`
-	Skipped            bool            `json:"skipped,omitempty"`
-	PipelineRunID      string          `json:"pipeline_run_id"`
-	CleanupReceipt     json.RawMessage `json:"cleanup_receipt"`
-	Text               string          `json:"-"`
-	NodeSet            []string        `json:"-"`
-}
-
-type ToolGraphBatchEngine interface {
-	ToolGraphBatch(context.Context, ToolGraphBatchRequest) (ToolGraphBatchResult, error)
 }

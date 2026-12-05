@@ -88,18 +88,6 @@ func (s *session) configureGeneration() {
 	if kind != "" {
 		id = "agent-" + kind
 	}
-	if s.applying() && s.firstInstall() {
-		pending, err := bootstrap.PendingFirstActivation(s.configPath)
-		if s.reject(err != nil, ExitNeedsReview, "generation_activation_unconfirmed") {
-			return
-		}
-		if pending != nil {
-			if !s.reject(pending.Reference.ID != id, ExitNeedsReview, "generation_first_activation_pending") {
-				s.activateFirst(pending.Reference, pending.Digest, pending.Revision)
-			}
-			return
-		}
-	}
 	client := s.requireClient()
 	if client == nil {
 		return

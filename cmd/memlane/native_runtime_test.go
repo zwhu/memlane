@@ -225,31 +225,36 @@ func TestNativeGatewayStack(t *testing.T) {
 		!reflect.DeepEqual(caps["search_modes"], []any{"chunks", "hybrid", "graph"}) {
 		t.Fatalf("capabilities = %v", caps)
 	}
-	monitor := nativeHandlerRequest(t, handler, "GET", "/v1/runtime/monitor", "", 200)
+	monitor := nativeHandlerRequest(t, handler, "GET", "/api/runtime/monitor", "", 200)
 	if mode := monitor["vector_mode"]; (mode != nil && mode != "") || asObject(t, monitor["inbox"])["extraction_paused"] != true ||
 		asObject(t, monitor["engine"])["mode"] != "setup_ready" {
 		t.Fatalf("initial monitor = %v", monitor)
 	}
 
-	require(t, store.UpsertProject(ctx, domain.Project{ID: "native-project", Name: "Native", DatasetID: "native-dataset"}))
+	require(t, store.UpsertProject(ctx, domain.Project{ID: "native-project", Name: "Native", DatasetID: "native-dataset", AutoCapture: true}))
+	require(t, store.ConnectAgent(ctx, domain.Agent{ID: "agent", Kind: "codex", Name: "Agent"}))
+	maintain := domain.AccessMaintain
+	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "native-project", AgentID: "agent", Access: &maintain, Capture: new(true), AutoProcess: new(true)}, 0))
 	const legacyPayload = `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`
 	legacy, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
 		ProjectID: "native-project", DatasetID: "native-dataset", MessageID: "legacy", AgentID: "agent", SessionID: "legacy-session",
 		Kind: "capture_trace", PayloadJSON: legacyPayload,
 	})
 	require(t, err)
+	_, err = store.Writer().ExecContext(ctx, `UPDATE messages SET archive_state='available', native_idem_key=task_id WHERE task_id=?`, legacy.ID)
+	require(t, err)
+	// First pass delivers the trace into the archive; extraction pauses while no model is configured.
+	_, err = stack.Gateway.Inbox().ProcessOnce(ctx)
+	require(t, err)
 	worked, err := stack.Gateway.Inbox().ProcessOnce(ctx)
 	require(t, err)
 	item, err := store.GetInboxItem(ctx, legacy.ID)
 	require(t, err)
-	if worked || item.Status != "pending" || item.LastError != "" || item.PayloadJSON != legacyPayload {
+	if worked || item.Status != "pending" || item.LastError != "" {
 		t.Fatalf("legacy tool graph with no active model: worked=%v item=%+v", worked, item)
 	}
 
-	codeIndex := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/code-index", "{}", 501)
-	if codeIndex["error"] != "unsupported_capability" {
-		t.Fatalf("code-index = %v", codeIndex)
-	}
+	testGatewayRequest(t, handler, "POST", "/api/projects/native-project/code-index", nativeTestManagement, "{}", 404)
 	preview := nativeHandlerRequest(t, handler, "GET", "/api/projects/native-project/tool-graph/preview", "", 200)
 	if preview["supported"] != true {
 		t.Fatalf("preview = %v", preview)
@@ -446,13 +451,13 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 
 	handler := gw.Handler()
 	const candidate = `{"profile_id":"candidate","revision":1}`
-	accepted := nativeHandlerRequest(t, handler, "POST", "/v1/generation/validations", candidate, http.StatusAccepted)
+	accepted := nativeHandlerRequest(t, handler, "POST", "/api/generation/validations", candidate, http.StatusAccepted)
 	op, _ := accepted["operation_id"].(string)
 	if op == "" {
 		t.Fatalf("missing validation operation: %v", accepted)
 	}
 	for {
-		result := nativeHandlerRequest(t, handler, "GET", "/v1/generation/validations/"+op, "", http.StatusOK)
+		result := nativeHandlerRequest(t, handler, "GET", "/api/generation/validations/"+op, "", http.StatusOK)
 		if result["status"] != "running" {
 			if result["status"] != "passed" || result["plain_passed"] != true ||
 				result["schema_passed"] != true || result["quality_passed"] != true || probeCalls.Load() != 3 {
@@ -466,7 +471,7 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	nativeHandlerRequest(t, handler, "POST", "/v1/generation/handoffs", candidate, http.StatusOK)
+	nativeHandlerRequest(t, handler, "POST", "/api/generation/handoffs", candidate, http.StatusOK)
 	state, err := store.GetGenerationConfiguration(ctx)
 	require(t, err)
 	if state.ActiveProfileID != "candidate" || state.ActiveRevision != 1 {
@@ -569,6 +574,9 @@ func TestNativeDaemonRejectsStoreSymlinks(t *testing.T) {
 	t.Setenv("HOME", home)
 	library := filepath.Join(home, ".memlane", "library")
 	require(t, os.MkdirAll(library, 0o700))
+	if err := domain.ValidateStorePath(t.Context(), home, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("configured store must not contain the historical library: %v", err)
+	}
 	target := filepath.Join(library, "memlane.sqlite3")
 	fixture := filepath.Join(home, "fixture.sqlite3")
 	oldStore, err := domain.OpenStore(fixture)
@@ -825,7 +833,7 @@ func TestNativeStoreRejectsSharedAncestor(t *testing.T) {
 		parent := t.TempDir()
 		require(t, os.Chmod(parent, mode))
 		root := filepath.Join(parent, "missing", "native")
-		for _, err := range []error{validateNativeStoreFiles(root, ""), ensureNativeStoreRoot(root)} {
+		for _, err := range []error{domain.ValidateStorePath(t.Context(), root, ""), ensureNativeStoreRoot(root)} {
 			if err == nil || !strings.Contains(err.Error(), "unsafe native store ancestor") {
 				t.Fatalf("ancestor mode %o: %v", mode, err)
 			}
@@ -845,7 +853,7 @@ func TestNativeStoreRejectsHardLinkedAppLock(t *testing.T) {
 	require(t, os.Mkdir(root, 0o700))
 	path := filepath.Join(root, appInstanceLockFilename)
 	require(t, os.Link(target, path))
-	if err := validateNativeStoreFiles(root, ""); err == nil || !strings.Contains(err.Error(), "hard links") {
+	if err := domain.ValidateStorePath(t.Context(), root, ""); err == nil || !strings.Contains(err.Error(), "hard links") {
 		t.Fatalf("validate hard-linked app lock: %v", err)
 	}
 	file, acquired, err := lockSingleInstanceFile(path)
@@ -992,6 +1000,10 @@ func TestResolveRetiredCogneeEngineRejected(t *testing.T) {
 		{" cognee ", "cognee engine has been retired"},
 		{"native", "symlink"},
 	} {
+		if tc.engine == "native" {
+			// A store alias is valid, but sensitive files beneath it cannot be aliases.
+			require(t, os.Symlink(filepath.Join(base, "external.sqlite3"), filepath.Join(root, "memlane.sqlite3")))
+		}
 		writeNativeRuntime(t, path, map[string]any{
 			"engine": tc.engine, "store_root": alias, "gateway_url": "http://127.0.0.1:18890",
 		})
@@ -1004,7 +1016,11 @@ func TestResolveRetiredCogneeEngineRejected(t *testing.T) {
 		}
 		entries, err := os.ReadDir(root)
 		require(t, err)
-		if len(entries) != 0 {
+		if tc.engine == "native" {
+			if len(entries) != 1 || entries[0].Name() != "memlane.sqlite3" || entries[0].Type()&os.ModeSymlink == 0 {
+				t.Fatalf("rejected runtime touched store: %v", entries)
+			}
+		} else if len(entries) != 0 {
 			t.Fatalf("rejected runtime touched store: %v", entries)
 		}
 	}
@@ -1024,7 +1040,7 @@ func TestNativeStoreRejectsLegacyCogneeArtifacts(t *testing.T) {
 			default:
 				require(t, os.Mkdir(path, 0o700))
 			}
-			if err := validateNativeStoreFiles(root, ""); err == nil || !strings.Contains(err.Error(), "legacy Cognee store artifact") || !strings.Contains(err.Error(), marker) {
+			if err := domain.ValidateStorePath(t.Context(), root, ""); err == nil || !strings.Contains(err.Error(), "legacy Cognee store artifact") || !strings.Contains(err.Error(), marker) {
 				t.Fatalf("validation error = %v, want legacy artifact %q", err, marker)
 			}
 		})

@@ -160,9 +160,8 @@ func (s *Server) hookProject(ctx context.Context, scope hookScope, agentID strin
 type captureExtractMode string
 
 const (
-	captureExtractDefault        captureExtractMode = "default"
-	captureExtractToolGraph      captureExtractMode = "tool_graph"
-	captureExtractConflictReview captureExtractMode = "conflict_review"
+	captureExtractDefault   captureExtractMode = "default"
+	captureExtractToolGraph captureExtractMode = "tool_graph"
 )
 
 type inboxPayload struct {
@@ -880,7 +879,6 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		return
 	}
 	if req.ExtractMode != "" && req.ExtractMode != captureExtractDefault &&
-		!(req.ExtractMode == captureExtractConflictReview && req.Kind == engine.IngestKindDocument && !automatic) &&
 		!(req.ExtractMode == captureExtractToolGraph && req.Kind == engine.IngestKindCaptureTrace && !automatic && supportsToolGraphExtraction(s.cfg.Engine)) {
 		writeEngineError(w, engine.ErrUnsupportedCapability)
 		return

@@ -174,7 +174,7 @@ func uninstallPiProfiles(ctx context.Context, cfg runtimeConfig) ([]string, erro
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
+	if err := domain.ValidateStorePath(context.Background(), cfg.StoreRoot, cfg.Path); err != nil {
 		return nil, err
 	}
 	registered, err := domain.ListStoredAgents(ctx, path)

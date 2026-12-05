@@ -14,7 +14,7 @@ import (
 
 func nativeTestAssets() fstest.MapFS {
 	return fstest.MapFS{
-		"engine/agents/pi/memlane.ts":        {Data: []byte("export {}")},
+		piExtensionPath:                      {Data: []byte("export {}")},
 		"engine/prompts/native.txt":          {Data: []byte("native prompt")},
 		"web/official-graph/dist/index.html": {Data: []byte("<title>Graph</title>")},
 	}

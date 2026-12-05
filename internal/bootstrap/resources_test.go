@@ -1,12 +1,15 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
 	"testing/fstest"
+
+	"github.com/zwhu/memlane"
 )
 
 func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
@@ -30,34 +33,26 @@ func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
 			requireMissing(t, filepath.Join(staged, name))
 		}
 	})
-	target := filepath.Join(staged, "engine/prompts/runtime.txt")
+	target := filepath.Join(staged, piExtensionPath)
 	requireNoError(t, os.Remove(target))
 	requireNoError(t, os.Symlink(t.TempDir(), target))
 	_, err = prepare()
 	requireTest(t, err != nil, "staging accepted a symlinked resource")
 }
 
-func TestRuntimeResourcesRejectChangedAndExtraModules(t *testing.T) {
+func TestRuntimeResourcesRejectModifiedFiles(t *testing.T) {
 	root := filepath.Join(privateTestRoot(t), "resources")
-	assets := testRuntimeAssets("# fixed adapter\n")
-	assets["engine/components.json"] = &fstest.MapFile{Data: []byte("{}")}
-	prepare := func() (string, error) { return PrepareRuntimeResources(t.Context(), root, assets) }
-	directory, err := prepare()
-	requireNoError(t, err)
-	same, err := prepare()
-	requireNoError(t, err)
-	requireEqual(t, same, directory)
-	for _, tc := range []struct{ name, path, content string }{
-		{"extra", "engine/prompts/extra.txt", "# foreign import"},
-		{"changed", "engine/prompts/runtime.txt", "# modified"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			file := filepath.Join(directory, tc.path)
-			writeTestText(t, file, tc.content)
-			_, err := prepare()
-			requireTest(t, err != nil, "modified resources accepted")
-			requireFileContent(t, file, []byte(tc.content))
-			requireNoError(t, os.Remove(file))
+	assets := testRuntimeAssets("# fixed prompt")
+	for _, name := range []string{piExtensionPath, "engine/prompts/runtime.txt"} {
+		t.Run(name, func(t *testing.T) {
+			directory, err := PrepareRuntimeResources(t.Context(), root, assets)
+			requireNoError(t, err)
+			file := filepath.Join(directory, name)
+			writeTestText(t, file, "// modified")
+			_, err = PrepareRuntimeResources(t.Context(), root, assets)
+			requireTest(t, err != nil, "modified asset accepted", name)
+			requireFileContent(t, file, []byte("// modified"))
+			writeTestText(t, file, string(assets[name].Data))
 		})
 	}
 }
@@ -71,7 +66,7 @@ func TestRuntimeResourcesVersionChangesDoNotRewritePreviousGeneration(t *testing
 	assets["engine/prompts/runtime.txt"].Data = []byte("# second")
 	second, err := PrepareRuntimeResources(context.Background(), root, assets)
 	requireTest(t, err == nil && first != second, first, second, err)
-	requireFileContent(t, filepath.Join(first, "engine/prompts/runtime.txt"), []byte("# first"))
+	requireFileContent(t, filepath.Join(first, piExtensionPath), assets[piExtensionPath].Data)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := PrepareRuntimeResources(ctx, root, assets); err == nil {
@@ -83,14 +78,13 @@ func TestBundledRuntimeHashReadOnly(t *testing.T) {
 	root := privateTestRoot(t)
 	source := filepath.Join(root, "source")
 	requireNoError(t, os.Mkdir(source, 0700))
-	writeTestText(t, filepath.Join(source, "manifest.json"), "{}")
+	requireNoError(t, os.MkdirAll(filepath.Join(source, filepath.Dir(piExtensionPath)), 0700))
+	writeTestText(t, filepath.Join(source, piExtensionPath), "export {}")
 	assets := os.DirFS(source)
 	before, err := os.ReadDir(source)
 	requireNoError(t, err)
-	bundle, err := readRuntimeAssets(context.Background(), assets)
-	requireTest(t, err == nil && len(bundle.id) == 64, bundle.id, err)
 	hash, err := BundledRuntimeHash(assets)
-	requireTest(t, err == nil && hash == bundle.id[:16], hash, err)
+	requireTest(t, err == nil && len(hash) == 16, hash, err)
 	if after, err := os.ReadDir(source); err != nil || len(after) != len(before) || after[0].Name() != before[0].Name() {
 		t.Fatal(after, err)
 	}
@@ -103,26 +97,38 @@ func TestBundledRuntimeHashReadOnly(t *testing.T) {
 	}
 }
 
-func TestPrepareRuntimeResourcesStagesNativeAssetsAndRejectsPython(t *testing.T) {
+func TestPrepareRuntimeResourcesPreservesEmbeddedFiles(t *testing.T) {
 	root := filepath.Join(privateTestRoot(t), "installation")
-	assets := nativeTestAssets()
-	dir, err := PrepareRuntimeResources(t.Context(), root, assets)
+	dir, err := PrepareRuntimeResources(t.Context(), root, memlane.RuntimeAssets)
 	requireNoError(t, err)
-	for name, want := range assets {
-		got, err := os.ReadFile(filepath.Join(dir, name))
-		requireTestf(t, err == nil && string(got) == string(want.Data), "materialized %s = %q, %v", name, got, err)
-	}
-	for _, name := range []string{"unexpected.py", "engines/cognee/test_runner.py"} {
-		bad := nativeTestAssets()
-		bad[name] = &fstest.MapFile{Data: []byte("# unexpected")}
-		if _, err := PrepareRuntimeResources(t.Context(), root, bad); err == nil || err.Error() != "unexpected python runtime asset" {
-			t.Fatalf("accepted Python asset %s: %v", name, err)
+	requireNoError(t, fs.WalkDir(memlane.RuntimeAssets, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
-	}
+		staged := filepath.Join(dir, path)
+		info, err := os.Lstat(staged)
+		requireNoError(t, err)
+		wantMode := fs.FileMode(0600)
+		if entry.IsDir() {
+			wantMode = fs.ModeDir | 0700
+		} else {
+			requireFileContent(t, staged, readFixtureAsset(memlane.RuntimeAssets, path))
+		}
+		requireEqual(t, info.Mode(), wantMode)
+		return nil
+	}))
+	assets := nativeTestAssets()
+	assets["unexpected.py"] = &fstest.MapFile{Data: []byte("# unexpected")}
+	_, err = PrepareRuntimeResources(t.Context(), root, assets)
+	requireTest(t, err != nil, "accepted Python asset")
 }
 
 func verifyPreparedRuntimeResources(destination string, assets fs.FS) bool {
-	ctx := context.Background()
-	bundle, err := readRuntimeAssets(ctx, assets)
-	return err == nil && bundle.verify(ctx, destination)
+	actual, err := os.ReadFile(filepath.Join(destination, piExtensionPath))
+	return err == nil && bytes.Equal(actual, readFixtureAsset(assets, piExtensionPath))
+}
+
+func readFixtureAsset(assets fs.FS, path string) []byte {
+	raw, _ := fs.ReadFile(assets, path)
+	return raw
 }

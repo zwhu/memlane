@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,25 +10,26 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 type OwnerRuntimeStatus struct {
-	State                string                  `json:"state"`
-	OwnerLocked          bool                    `json:"owner_locked"`
-	HasReceipt           bool                    `json:"has_receipt"`
-	OwnerPID             int                     `json:"owner_pid,omitempty"`
-	OwnerStarted         string                  `json:"owner_started,omitempty"`
-	OwnerPhase           string                  `json:"owner_phase,omitempty"`
-	OwnerFingerprint     string                  `json:"owner_fingerprint,omitempty"`
-	RunningRuntimeDir    string                  `json:"running_runtime_dir,omitempty"`
-	RunningRuntimeHash   string                  `json:"running_runtime_hash,omitempty"`
-	BundledRuntimeHash   string                  `json:"bundled_runtime_hash,omitempty"`
-	StaleVersionDetected bool                    `json:"stale_version_detected"`
-	GraphAssetsPath      string                  `json:"graph_assets_path,omitempty"`
-	GraphAssetsStale     bool                    `json:"graph_assets_stale"`
-	DeveloperCheckout    bool                    `json:"developer_checkout,omitempty"`
-	Record               *supervisor.OwnerRecord `json:"-"`
+	State                string              `json:"state"`
+	OwnerLocked          bool                `json:"owner_locked"`
+	HasReceipt           bool                `json:"has_receipt"`
+	OwnerPID             int                 `json:"owner_pid,omitempty"`
+	OwnerStarted         string              `json:"owner_started,omitempty"`
+	OwnerPhase           string              `json:"owner_phase,omitempty"`
+	OwnerFingerprint     string              `json:"owner_fingerprint,omitempty"`
+	RunningRuntimeDir    string              `json:"running_runtime_dir,omitempty"`
+	RunningRuntimeHash   string              `json:"running_runtime_hash,omitempty"`
+	BundledRuntimeHash   string              `json:"bundled_runtime_hash,omitempty"`
+	StaleVersionDetected bool                `json:"stale_version_detected"`
+	GraphAssetsPath      string              `json:"graph_assets_path,omitempty"`
+	GraphAssetsStale     bool                `json:"graph_assets_stale"`
+	DeveloperCheckout    bool                `json:"developer_checkout,omitempty"`
+	Record               *daemon.OwnerRecord `json:"-"`
 }
 
 // InspectOwnerRuntimeStatus compares the verified owner with bundled assets without writing files.
@@ -52,12 +54,12 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 	if err != nil {
 		return status, err
 	}
-	installationRoot, err = prospectivePath(installationRoot)
+	installationRoot, err = domain.CanonicalStorePath(installationRoot)
 	if err != nil {
 		return status, err
 	}
 	status.GraphAssetsPath, _ = jsonString(config.GraphAssets)
-	inspection, err := supervisor.InspectOwnerReadOnly(config.Root)
+	inspection, err := daemon.InspectOwnerReadOnly(config.Root)
 	if err != nil {
 		return status, err
 	}
@@ -70,12 +72,12 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 	case !inspection.HasReceipt:
 		status.State = "starting"
 	default:
-		rec, err := supervisor.VerifyOwnerRecord(ctx, config.Root, configPath)
+		rec, err := daemon.VerifyOwnerRecord(ctx, config.Root, configPath)
 		if ctx.Err() != nil {
 			return status, ctx.Err()
 		}
-		fingerprint := supervisor.OwnerFingerprint(rec)
-		if err != nil || fingerprint != supervisor.OwnerFingerprint(inspection.Record) {
+		fingerprint := daemon.OwnerFingerprint(rec)
+		if err != nil || fingerprint != daemon.OwnerFingerprint(inspection.Record) {
 			status.State = "mismatch"
 			return status, nil
 		}
@@ -96,11 +98,12 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 	return status, nil
 }
 
-func detectOwnerRuntime(status *OwnerRuntimeStatus, root string, rec supervisor.OwnerRecord) {
-	if !filepath.IsAbs(rec.ResourcesDir) {
+func detectOwnerRuntime(status *OwnerRuntimeStatus, root string, rec daemon.OwnerRecord) {
+	var meta RuntimeOwnerMetadata
+	if json.Unmarshal(rec.Metadata, &meta) != nil || !filepath.IsAbs(meta.ResourcesDir) {
 		return
 	}
-	resolved, err := filepath.EvalSymlinks(rec.ResourcesDir)
+	resolved, err := filepath.EvalSymlinks(meta.ResourcesDir)
 	if err != nil {
 		return
 	}
@@ -113,22 +116,20 @@ func detectOwnerRuntime(status *OwnerRuntimeStatus, root string, rec supervisor.
 		return
 	}
 	hash, ok := RuntimeHashFromDir(resolved)
-	if ok && (rec.ResourcesHash == "" || rec.ResourcesHash == hash ||
-		(len(rec.ResourcesHash) == 64 && strings.HasPrefix(rec.ResourcesHash, hash))) {
+	if ok && (meta.ResourcesHash == "" || meta.ResourcesHash == hash ||
+		(len(meta.ResourcesHash) == 64 && strings.HasPrefix(meta.ResourcesHash, hash))) {
 		status.RunningRuntimeDir, status.RunningRuntimeHash = resolved, hash
 	}
 }
 
-func RestartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, fingerprint string, assets fs.FS, opts ...firstRuntimeOption) (*FirstRuntimeHandle, error) {
-	return restartStaleRuntimeOwner(ctx, prepared, fingerprint, assets, false, resolveFirstRuntimeOptions(opts))
-}
-
 func RestartStaleRuntimeOwnerDetached(ctx context.Context, prepared FirstRuntime, fingerprint string, assets fs.FS) error {
-	_, err := restartStaleRuntimeOwner(ctx, prepared, fingerprint, assets, true, defaultFirstRuntimeOptions())
+	_, err := restartStaleRuntimeOwner(ctx, prepared, fingerprint, assets, defaultFirstRuntimeOptions())
 	return err
 }
 
-func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, fingerprint string, assets fs.FS, detached bool, options firstRuntimeOptions) (*FirstRuntimeHandle, error) {
+func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, fingerprint string, assets fs.FS, options firstRuntimeOptions) (*FirstRuntimeHandle, error) {
+	ctx, release := TrackStartupContext(ctx)
+	defer release()
 	if strings.TrimSpace(fingerprint) == "" {
 		return nil, errors.New("restart requires an owner fingerprint")
 	}
@@ -147,13 +148,11 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 		return nil, err
 	}
 	bundledHash, managed := RuntimeHashFromDir(prepared.Resources)
-	var bundle runtimeAssets
 	if assets != nil {
-		bundle, err = readRuntimeAssets(ctx, assets)
+		bundledHash, err = bundledRuntimeHash(ctx, assets)
 		if err != nil {
 			return nil, err
 		}
-		bundledHash = bundle.id[:16]
 	} else if !managed {
 		return nil, errors.New("restart requires a prepared managed runtime generation")
 	}
@@ -163,14 +162,14 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 	}
 	switch {
 	case status.OwnerFingerprint != fingerprint:
-		return nil, supervisor.ErrOwnerFingerprintMismatch
+		return nil, daemon.ErrOwnerFingerprintMismatch
 	case !status.StaleVersionDetected || status.DeveloperCheckout || status.OwnerPhase == "starting":
 		return nil, errors.New("restart requires a stale managed runtime owner that has finished starting")
 	}
 	if assets != nil {
-		prepared.Resources, err = bundle.prepare(ctx, installationRoot, false)
+		prepared.Resources, err = PrepareRuntimeResources(ctx, installationRoot, assets)
 	} else {
-		_, err = privateRead(filepath.Join(prepared.Resources, runtimeResourceMarker))
+		_, err = privateRead(filepath.Join(prepared.Resources, piExtensionPath))
 	}
 	if err != nil {
 		return nil, err
@@ -178,29 +177,20 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	stop := supervisor.StopOwnerOptions{
+	stop := daemon.StopOwnerOptions{
 		StoreRoot: prepared.StoreRoot, ConfigPath: prepared.ConfigPath,
 		Grace: options.stopGrace, KillWait: options.killWait, ExpectedFingerprint: fingerprint,
+		PID: status.OwnerPID, Started: status.OwnerStarted,
+		ActivationLockPath: filepath.Join(prepared.StoreRoot, "first-install-activation.lock"),
 	}
-	if err := supervisor.StopVerifiedOwnerBound(ctx, stop, status.OwnerPID, status.OwnerStarted); err != nil {
+	if err := daemon.Stop(ctx, stop); err != nil {
 		return nil, err
 	}
-	if handle := firstRuntimeHandles.get(canonicalStore); handle.Owned() {
-		if err := handle.Shutdown(ctx); err != nil {
-			return nil, err
-		}
-	} else {
-		firstRuntimeHandles.unregister(handle)
-	}
+	firstRuntimeHandles.unregister(firstRuntimeHandles.get(canonicalStore))
 	if err := updateRuntimeResources(prepared.ConfigPath, config, prepared.Resources); err != nil {
 		return nil, err
 	}
-	var handle *FirstRuntimeHandle
-	if detached {
-		err = startFirstRuntimeDetachedLocked(ctx, prepared, config)
-	} else {
-		handle, err = startFirstRuntimeHandleLocked(ctx, prepared, config, options, canonicalStore)
-	}
+	handle, err := launchFirstRuntime(ctx, prepared, config, options, canonicalStore)
 	if err != nil {
 		return handle, err
 	}

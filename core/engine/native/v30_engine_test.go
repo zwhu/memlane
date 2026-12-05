@@ -350,18 +350,15 @@ func TestV30ToolGraphBatchIndex(t *testing.T) {
 	if err != nil || len(preview.Sessions) != 1 {
 		t.Fatalf("preview %+v %v", preview, err)
 	}
-	req := engine.ToolGraphBatchRequest{Scope: scope, Action: "prepare", Review: preview.Sessions[0]}
-	prep, err := e.ToolGraphBatch(ctx, req)
-	if err != nil || prep.Batch == nil {
-		t.Fatalf("prepare %+v %v", prep, err)
-	}
-	req.Action, req.Batch = "run", prep.Batch
-	out, err := e.ToolGraphBatch(ctx, req)
-	if err != nil || !out.WatermarkConfirmed || out.Skipped {
-		t.Fatalf("run %+v %v", out, err)
+	out, err := e.Extract(ctx, engine.ExtractRequest{
+		Scope: scope, Mode: engine.ExtractModeToolGraph, SessionIDs: []string{"s"},
+		ToolGraphScope: []engine.ToolGraphSessionPreview{preview.Sessions[0]},
+	})
+	if err != nil || !out.OK || len(out.TouchedDocIDs) != 1 {
+		t.Fatalf("extract %+v %v", out, err)
 	}
 	must(t, e.VerifySearchIndexIntegrity(ctx))
-	must(t, e.DeleteItem(ctx, scope, out.DocumentID))
+	must(t, e.DeleteItem(ctx, scope, out.TouchedDocIDs[0]))
 	must(t, e.VerifySearchIndexIntegrity(ctx))
 }
 
