@@ -2,7 +2,7 @@
 
 **迁移记录。** 2026-12-01 完成旧路径迁入 `~/.memlane/library`。纯 Go 原生新库默认 `~/.memlane/library-native`，历史 `~/.memlane/library` 与带 Cognee 标记的库只读保护。下文记录当时的路径和操作。
 
-默认用户库为 `~/.memlane/library`。桌面、Agent、网关与 Cognee 共用这个目录。已有安装按运行配置中的绑定启动。四张物理业务表的设计见[业务库结构与迁移记录](database-consolidation-todo.md)。
+默认用户库曾为 `~/.memlane/library`，历史四表 STI 设计（原 `database-consolidation-todo.md`）与 `scripts/store-move` 工具均已随 Unified Schema v30 单库收口退役；现行统一单库见 [单库 v30 DDL](../../core/domain/unified_schema.sql) 与 `core/domain.ValidateStorePath`。
 
 ## 迁移前的数据库位置
 
@@ -42,6 +42,7 @@
 5. 需要撤回时先停止写入，用相同参数将 `move` 换成 `rollback`。回滚移动现用库并保留切换以后的新写入；两端已产生的文档绝对路径都需要继续可读。异常中断后使用相同参数恢复。
 
 ```sh
+# 历史命令留档（scripts/store-move 已随 v30 单库退役）
 sh scripts/go.sh run ./scripts/store-move move \
   "$PWD/.local/daily/official-store" "$HOME/.memlane/library" \
   "$PWD/.local/daily/runtime.json" "$HOME/Library/Application Support/Memlane/runtime.json"

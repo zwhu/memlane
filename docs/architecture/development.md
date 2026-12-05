@@ -71,7 +71,7 @@ sh scripts/go.sh test ./tools/devtool/...
 | --- | --- |
 | `store_root` | 持久绝对路径，持有 `.service-owner` 锁与统一单库 `memlane.sqlite3`（Unified Schema v30），新库默认 `~/.memlane/library-native`。严禁将日常库指向临时目录。 |
 | `engine` | 省略或为空时使用 `native`，显式配置 `cognee` 返回退役错误。 |
-| `gateway_url` / `project_control.url` | Go 接入网关唯一 loopback origin（默认 `http://127.0.0.1:18790`），承接 `/api/*`、`/ingest`、`/recall`、`/mcp` 与 `/v1/chat/completions`。 |
+| `gateway_url` / `project_control.url` | Go 接入网关唯一 loopback origin（默认 `http://127.0.0.1:18790`），承接单一控制面 `/api/*` 及外部契约 `/ingest`、`/recall`、`/session-end`、`/mcp` 与 `/v1/chat/completions`。 |
 | `management_token_file` / `completion_token_file` | 分别用于网关管理面与 Agent 模型代理，使用独立的 `0600` 凭据文件。 |
 | `agent_key_files` | 各接入宿主（`codex`、`antigravity`、`pi`、`traex`、`trae_cn` 等）独立主体令牌文件（`0600`），仅用于 `memlane hook` / `pi` / `/mcp` 鉴权，不共享管理面令牌。 |
 | `graph_assets` | 官方图谱 Web 静态资产目录（[`web/official-graph/dist`](../../web/official-graph/dist/)），供桌面端沙箱 `mygo.WebView` 加载。 |
@@ -80,20 +80,20 @@ sh scripts/go.sh test ./tools/devtool/...
 
 ### 1. Agent 模型代理与直连 Provider / Ollama
 
-- **Agent 模型代理（`agent_bridge`）**：由 Go `core/gateway/completion` + `kit/agents/bridge` 原生承接，支持 `codex`、`antigravity`（Gemini App `agy`，额外检查 `Gemini.app/Contents/Helpers/agy`）、`pi`（需指定已有 `bridge_provider` 为 `deepseek` 或 `ollama`，不复制密钥到 Provider）与 `traex`（TRAE CLI）。执行时仅从目标登录目录提取必要认证状态到单次隔离临时目录，不加载日常插件、skills/hooks、历史或项目工具；依赖漂移须重新验证（详见 [有效模型契约](agent-effective-model-contract-20261118.md)）。
-- **直连 LLM Provider**：原生引擎通过 [HTTPCompleter](../../core/engine/native/completer.go) 使用 OpenAI 兼容协议。显式配置 endpoint、模型及所需凭据，拒绝 HTTP 重定向，凭据不回填界面。
+- **Agent 模型代理（`agent_bridge` / 2A）**：由 Go `core/gateway/completion` + `kit/agents/bridge`（`BridgeDriver` 注册表与 `FaultClass` 故障分类）原生承接，支持 `codex`、`antigravity`（Gemini App `agy`，额外检查 `Gemini.app/Contents/Helpers/agy`）、`pi`（需指定已有 `bridge_provider` 为 `deepseek` 或 `ollama`，不复制密钥到 Provider）与 `traex`（TRAE CLI）。执行时仅从目标登录目录提取必要认证状态到单次隔离临时目录，不加载日常插件、skills/hooks、历史或项目工具；依赖漂移须重新验证（详见 [有效模型契约](agent-effective-model-contract-20261118.md)）。
+- **直连 LLM Provider**：原生引擎通过 [HTTPCompleter](../../core/engine/native/completer.go)（与 [CompletionProvider](../../core/engine/native/completion_provider.go)）使用 OpenAI 兼容协议。显式配置 endpoint、模型及所需凭据，拒绝 HTTP 重定向，凭据不回填界面。
 - **本机 Ollama**：填 loopback 根地址（如 `http://127.0.0.1:11434`）与实际模型 ID，无需 API Key。验证核对原生结构化输出，实际补全走 `/v1/chat/completions`。模型和服务由用户准备。
-- **保存 / 验证 / 激活分离**：保存草稿与点击验证（消耗对应额度）均不改变运行期唯一 `active`；需选择「下次启动使用」或确认热切换回执（[原生模型控制](../../core/engine/native/model.go)）后生效。
+- **保存 / 验证 / 激活分离**：保存草稿与同步可取消验证（`POST /api/generation/validate`，消耗对应额度）均不改变运行期唯一 `active`；激活通过同步原子 `POST /api/generation/activate`（[原生模型控制](../../core/engine/native/model.go)）生效。
 
 ### 2. 宿主连接调试说明（方案 C）
 
-- **5 个主线支持宿主**：Codex、Antigravity（Gemini App）、pi、TraeX（TRAE CLI）、TRAE CN（IDE）；方案 C 接入原则与三级 Cognee 冲突处理边界见 [架构边界契约 §3](boundaries.md#3-宿主接入与-cognee-冲突处理边界)。
+- **5 个主线支持宿主**：Codex、Antigravity（Gemini App）、pi、TraeX（TRAE CLI）、TRAE CN（IDE）；方案 C 接入原则与受管配置边界见 [架构边界契约 §3](boundaries.md#3-宿主接入与受管配置边界)。
 - **Hook 调试**：核心宿主统一调用 `memlane hook <host> <event> --gateway-url ... --key-file ...`（支持 `--verbose` 输出脱敏诊断）；`pi` 扩展位于 `engine/agents/pi/`，可通过 `node scripts/test_pi_extension.mjs` 验证加载与事件转发；长尾 MCP 宿主直连网关 `/mcp` 端点。
-- **受管配置编辑**：所有宿主配置读写经 `kit/agents`（支持 JSON/JSONC/TOML 注释保留与原子写入）与冲突检测器（`kit/agents/conflicts.go`）执行，不静默修改第三方插件。
+- **受管配置编辑与两步接入**：宿主配置变更统一走 `GET /api/connections/{id}/preview` 与 `POST /api/connections/{id}/apply`，经 `kit/agents`（支持 JSON/JSONC/TOML 注释保留与原子写入）仅修改带 Memlane 受管标识的条目，不静默修改第三方插件。
 
 ## 纯 Go 首启与发版验证
 
-安装后的 App 与 CLI 复用同一启动路径。通过首页或 `start --json` 创建或打开原生统一单库 `memlane.sqlite3`（Unified Schema v30），以 `doctor --json` 和 `/api/health` 核对网关与引擎状态。产品运行时零 Python、Cognee、uv、venv。库迁移工具 [scripts/store-move/](../../scripts/store-move/) 处理 `memlane.sqlite3`、校验 WAL/SHM，并更新原生配置的 `store_root`。
+安装后的 App 与 CLI 复用同一启动路径，通过 `core/domain.ValidateStorePath` 只读校验库路径与版本（历史旧库与带 Cognee 标记的目录只读保护，拒绝打开）。通过两步首装向导（`app/settings/onboarding.go`）或 `start --json` 创建或打开原生统一单库 `memlane.sqlite3`（Unified Schema v30），以 `doctor --json` 和 `/api/health` 核对网关与引擎状态。产品运行时零 Python、Cognee、uv、venv。
 
 Stage 2 发版入口为 `sh scripts/devtool.sh build-release`，官网物料入口为 `sh scripts/devtool.sh prepare-release-site`。[发版构建](../../tools/devtool/build_release.go)校验 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、`web/official-graph/dist` SHA-256 清单、Info.plist 与 codesign，运行随包 CLI 的 `verify_packaged_cli_doctor`（`doctor --json`）及 Level 0 `TestReleaseContractSmoke`，并复核 DMG 与 `SHA256SUMS.txt`。发行包已移除 Cognee/Python 及首装归档，原 `--check-first-store-resources` Python 探针已退役。官网物料实现见 [prepare_release_site.go](../../tools/devtool/prepare_release_site.go)。完整发版要求见[首装发版门禁](../engineering/workflow.md#首装发版门禁)。
 

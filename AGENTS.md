@@ -18,10 +18,10 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 
 | 目录 | 语言 | 职责 | 模块护栏 |
 | --- | --- | --- | --- |
-| `app/` | Go | MyGo 原生桌面端（窗口装配、托盘、6 个无环页面子包与 `api/`，不落盘正文副本） | [app/AGENTS.md](app/AGENTS.md) |
-| `core/` | Go | 业务核心：`domain/`、`gateway/`、`engine/`（含 `native`）、`hooks/`、`profiles/`、`setup/` | [core/AGENTS.md](core/AGENTS.md) |
-| `kit/` | Go | 零业务通用底座：`agents/`（含 `bridge/`）、`aiinstaller/`、`daemon/`、`ui/` | [kit/AGENTS.md](kit/AGENTS.md) |
-| `internal/` | Go | 运行编排：`bootstrap/`、`setupcli/`、`controlplane/`、`supervisor/` | — |
+| `app/` | Go | MyGo 原生桌面端（窗口装配、托盘、6 个无环页面子包、两步首装向导 `settings/onboarding.go` 与 `api/`，不落盘正文副本） | [app/AGENTS.md](app/AGENTS.md) |
+| `core/` | Go | 业务核心：`domain/`（统一 `ValidateStorePath`）、`gateway/`（单一 `/api/*` 控制面）、`engine/`（含 `native`）、`hooks/`、`profiles/`、`setup/` | [core/AGENTS.md](core/AGENTS.md) |
+| `kit/` | Go | 零业务通用底座：`agents/`（含 `bridge/`）、`daemon/`（单进程守护）、`ui/` | [kit/AGENTS.md](kit/AGENTS.md) |
+| `internal/` | Go | 运行编排：`bootstrap/`、`setupcli/`、`controlplane/` | — |
 | `cmd/memlane/` | Go | 单一多模式二进制入口：`app` / `daemon` / `hook` / `mcp` / `setup` / `dev` | — |
 | `engine/` | Go / TS / JSON | 嵌入提示词、内置 Skills（`skills/`）与 `pi` 极薄无状态转发扩展（`agents/pi/`） | — |
 | `tools/devtool/` | Go（仅标准库） | 门禁、磁盘守卫、MyGo SDK 补丁、发版与官网物料准备 | — |
@@ -61,4 +61,4 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 - **产品与安装**：[产品定义](docs/product/product.md) · [Roadmap](docs/product/roadmap.md) · [内测安装指南](docs/product/beta-install-guide.md)
 - **架构与协议**：[架构总览](docs/architecture/overview.md) · [架构边界契约](docs/architecture/boundaries.md) · [开发说明](docs/architecture/development.md) · [MCP 工具](docs/architecture/mcp.md) · [提炼流水线](docs/architecture/memory-extraction-pipeline.md) · [采集规则](docs/architecture/agent-capture-policy.md) · [有效模型契约](docs/architecture/agent-effective-model-contract-20261118.md)
 - **界面与动效**：[V4 视觉与交互规范](docs/design/visual-standards-v4-20261120.md) · [MyGo 动效契约](docs/design/motion-implementation.md) · [V4 原型](docs/design/visual-v4-prototype/) · [首装向导原型](docs/design/onboarding-prototype/)
-- **工程与复盘**：[工程规范](docs/engineering/workflow.md) · [架构治理](docs/engineering/architecture-governance-and-py-freeze.md) · [缺陷复盘汇总](docs/engineering/defect-postmortems.md) · [过程产物说明](docs/process/README.md)
+- **工程与复盘**：[工程规范](docs/engineering/workflow.md) · [架构治理](docs/engineering/architecture-governance-and-py-freeze.md) · [缺陷复盘汇总](docs/engineering/defect-postmortems.md)

@@ -14,8 +14,8 @@
 ## 1. 五项核心边界决策
 
 1. **进程与语言边界（纯 Go 单二进制，全仓零 `.py`）**
-   - `cmd/memlane` 统一提供 `app`、`daemon`、`hook`、`mcp`、`setup`、`dev`。桌面端具备生产态 `RequestSingleInstanceLock` 与开发态按库隔离的 `.app-instance.lock`。后台取得 `.service-owner` 锁并清理过期 `cache/daemon-run`，先监听网关，再在进程内初始化原生引擎。统一 `OwnerCodec` 兼容 `.daemon-owner.json` 与 `.memlane-dev-owner.json`。
-   - **双态运行模型**：网关（`gateway_ok`）与记忆引擎（`engine_ok`）解耦；`/api/health` 区分 `ready` / `starting` / `degraded` / `exited`，`/v1/capabilities` 非阻塞返回缓存快照并随引擎就绪递增 `capabilities_epoch`，`/v1/runtime/monitor` 透出 `engine_phase`、`startup_error` 与完整收件箱积压/暂停状态；引擎启动失败或退出不静默自启，网关保持存活继续提供只读浏览与采集入队。
+   - `cmd/memlane` 统一提供 `app`、`daemon`、`hook`、`mcp`、`setup`、`dev`。桌面端具备生产态 `RequestSingleInstanceLock` 与开发态按库隔离的 `.app-instance.lock`。后台单进程 `kit/daemon` 取得 `.service-owner` 锁并清理过期 `cache/daemon-run`，先监听网关，再在进程内初始化原生引擎。统一 `OwnerCodec` 兼容 `.daemon-owner.json` 与 `.memlane-dev-owner.json`。
+   - **双态运行模型**：网关（`gateway_ok`）与记忆引擎（`engine_ok`）解耦；`/api/health` 区分 `ready` / `starting` / `degraded` / `exited`，`/api/capabilities` 非阻塞返回缓存快照并随引擎就绪递增 `capabilities_epoch`，`/api/runtime/monitor` 透出 `engine_phase`、`startup_error` 与完整收件箱积压/暂停状态；引擎启动失败或退出不静默自启，网关保持存活继续提供只读浏览与采集入队。
    - **全仓语言边界**：Phase C Stage 2 删除全部 16 个 Python 文件，仓库含 `0` 个 `.py` 文件。产品运行时零 Python、Cognee、uv、venv。非 Go 功能代码限于 `engine/agents/pi/` TypeScript 扩展、`web/official-graph/` 沙箱图谱与 `web/website/` 静态官网。
    - **工程工具隔离**：`tools/devtool/` 仅依赖 Go 标准库，与产品包双向隔离。以薄 POSIX sh 包装器 `scripts/devtool.sh` 与 `scripts/bootstrap.sh` 提供工程与自举入口。
 2. **宿主接入负边界（方案 C：统一 Go `memlane hook` + 极简扩展 + 标准 MCP）**
@@ -30,7 +30,7 @@
    - Go 领域层与接入网关经由 `core/engine` 的 `MemoryEngine` 接口交互，引擎内部实现保持隔离。
    - 唯一运行实现为内嵌的 `core/engine/native`。配置 `Engine == ""` 时默认 `native`，显式配置 `cognee` 返回退役错误。
 5. **跨 App 通用能力隔离（`kit/*` 零业务依赖，暂不提前拆仓）**
-   - 将 UI 框架、Agent 检测与接入、AI 辅助安装与进程守护沉淀在独立的 `kit/*` 分层中，为未来复用至新 App 保留干净切口。
+   - 将 UI 框架、Agent 检测与接入（含 2A CLI 模型代理）与单进程守护沉淀在独立的 `kit/*` 分层中，为未来复用至新 App 保留干净切口。
    - 现阶段不另建独立仓库、不做过度泛化抽象，只严格执行单向依赖红线。
 
 ---
@@ -42,14 +42,13 @@
 ```text
 ======================== 通用底座层 (kit/* · 零 Memlane 业务依赖) ========================
   kit/ui            MyGo 组件库、主题令牌、动效原语、虚拟列表、弹窗与托盘外壳
-  kit/agents        本机 Agent 发现、安装检测、配置安全读写、冲突检测与 CLI 模型代理 (bridge/)
-  kit/aiinstaller   本机归档完整性校验、私有文件、系统代理及诊断输出 (cli/)
+  kit/agents        本机 Agent 发现、安装检测、受管配置安全读写与 2A CLI 模型代理 (bridge/)
   kit/daemon        .service-owner flock 单实例锁、Setsid 进程组守护、日志截尾与退出策略
 
 =========================== Memlane 领域与应用层 (Go 单二进制) ===========================
   core/engine       引擎无关抽象接口 MemoryEngine（6 原语）+ 共享句柄 SQLiteHandles + 原生实现 core/engine/native
-  core/domain       极简两层模型、项目注册与独立主体 ACL、统一单库 v30 (memlane.sqlite3) 与 WriteCoordinator
-  core/gateway      本地唯一入口：/api/* (/v1/*)、/ingest、/recall、/mcp、/v1/chat/completions
+  core/domain       极简两层模型、项目注册与独立主体 ACL、统一 ValidateStorePath、单库 v30 (memlane.sqlite3) 与 WriteCoordinator
+  core/gateway      本地唯一入口：单一控制面 /api/* + 外部契约 /ingest、/recall、/session-end、/mcp、/v1/chat/completions
   core/profiles     各 AI 来源独立用户画像导出与存储
   core/hooks        方案 C 宿主 Hook 事件解析与无状态转发
   core/setup        安装路径与品牌常量
@@ -77,24 +76,14 @@
 
 ---
 
-## 3. 宿主接入与 Cognee 冲突处理边界
+## 3. 宿主接入与受管配置边界
 
 ### 3.1 宿主接入原则
 - **唯一决策点**：是否允许采集、项目权限校验（`none` / `read` / `maintain`，坚持电脑级连接零默认项目授权红线）、去重与入队，100% 在 Go 接入网关（`core/gateway`）一处裁决；宿主侧保持无状态哑转发。
 - **项目初始授权（方案 A）**：电脑级连接仅建立 Agent 身份与凭据，对已有项目、通用记忆及受保护项目 `ml-user-profiles` 的权限均为 `none`。创建或一键加入新的非保护项目时，项目与初始 ACL 在同一事务写入，活跃 Agent 默认获得 `maintain`（读写），用户可在「创建项目」中逐个关闭授权。通过 `dataset_id` 或 `code_dataset_id` 关联已有数据组时，省略 `agent_access` 会保留既有默认权限及仍存的项目 ACL，默认权限为 `none` 的已接入 Agent 不会获得方案 A 的 `maintain`。移除项目会清理该项目原有的 ACL 覆盖。显式提供 `agent_access` 时按该字段设置初始授权。`ml-user-profiles` 始终拒绝 Agent 访问，创建时只接受 `none` 初始授权。
 - Hook 自动采集与 MCP `remember` 分别校验各自的授权条件，随后由 `core/domain` 在同一事务中核对采集回执、检查新增积压的条数与字节数并登记任务。相同请求重放可取回已有任务；MCP 可在原请求内执行新任务并返回保存结果。
-- **Agent 模型代理归 Go**：`agent_bridge` 作为本地 OpenAI 兼容 HTTP 接口转发至本机 Agent CLI 子进程，已由 `kit/agents/bridge` 与 `core/gateway/completion` 实现，不再依赖 Python 补全端点。
-- **仅改受管项**：安装与配置写入只修改明确带有 Memlane 受管标识的条目，严禁触碰用户无关第三方插件、MCP、密钥与历史会话。
-
-### 3.2 用户已安装 Cognee 时的分级冲突策略
-
-先区分物理边界：**用户本机独立安装的 Cognee 软件包、Docker 容器或云端账号与 Memlane 物理隔离，完全不冲突，不得提示用户删除**。仅针对**宿主 Agent 内的记忆插件 / Hook / MCP 挂载点**执行冲突检测与分级处理（实现见 `kit/agents/conflicts.go`）：
-
-| 冲突类别 | 识别口径 | 处理边界 |
-| --- | --- | --- |
-| **1. 旧版 Memlane 派生 Cognee 插件** | 含 Memlane 受管标识（如 `memlane-cognee`、`memlane_cognee`、`memlane-memory` 等受管标记） | 在连接变更预览中明示「将旧版 Memlane 插件迁移替换为 `memlane hook`」，用户确认后由 Memlane 原子替换并清理旧插件 |
-| **2. 用户自装第三方 / 官方 Cognee 插件或 Hook** | 宿主配置中存在非 Memlane 受管的 `cognee` 插件、Hook 或 MCP | **默认拦截叠加，严禁静默删除或覆盖**：界面明确展示冲突插件名与精确配置文件路径，说明并存会导致重复采集与双份注入；引导用户停用/移除后重新检测（若提供辅助停用，须经二次预览确认且仅移入备份目录而非不可逆删除） |
-| **3. 其他无关第三方插件 / MCP** | 非记忆冲突条目 | 零改动、零提示 |
+- **Agent 模型代理归 Go（2A）**：`agent_bridge` 作为本地 OpenAI 兼容 HTTP 接口（`/v1/chat/completions`）转发至本机 Agent CLI 子进程，由 `kit/agents/bridge`（`BridgeDriver` 注册表 + `FaultClass`）与 `core/gateway/completion` 实现，不再依赖 Python 补全端点。
+- **仅改受管项与两步接入**：宿主配置变更统一走两步控制面接口（`GET /api/connections/{id}/preview` 预览差异 → `POST /api/connections/{id}/apply` 应用写入）；JSON/JSONC/TOML 配置读写保留注释并原子写入，只修改明确带有 Memlane 受管标识（`_memlane_managed`）的条目，严禁静默覆盖或删除用户无关第三方插件、MCP、密钥与历史会话。
 
 ---
 
@@ -104,19 +93,19 @@
 
 1. `Health()`：引擎就绪状态、版本、运行模式、模型摘要、存储路径与能力标记。
 2. `Ingest(scope, kind, idempotency_key, content, source_meta)`：写入原始采集材料（`capture_qa` / `capture_trace` / `document`），返回引擎侧稳定标识与去重结果。
-3. `Extract` 按当前激活的模型配置提炼。 `documents` 接收 `doc_ids`，`sessions` 与 `tool_graph` 接收 `session_ids`，`conflict_review` 以数据集为目标。
+3. `Extract` 按当前激活的模型配置提炼（Pure-Pull：`CompletionProvider` + `MemoryPublisher`）。`documents` 接收 `doc_ids`，`sessions` 与 `tool_graph` 接收 `session_ids`。
 4. `Search(scopes, query, filters, limit)`：FTS5 词法或图谱联合召回，返回标准化命中列表与出处引用。
-5. `ListItems / GetItem / DeleteItem(scope, item_id)`：原始记录与结构化记忆条目的受授权读取与删除。
+5. `GetItem / DeleteItem(scope, item_id)`：原始记录与结构化记忆条目的受授权读取与删除。
 6. `Graph(scope, filter)`：返回引擎无关的标准 `{nodes, edges}` 图谱载荷供 `web/official-graph` 沙箱渲染。
 
 **原生引擎能力**：
 
 - **检索范围**涵盖统一 `search_fts`（FTS5）记忆和授权知识图谱；全仓零静态代码图谱、零向量 RAG、零 `modernc.org/sqlite/vec` 依赖。[检索](../../core/engine/native/v30_search.go)
-- **`tool_graph=true`**：原生实现 `ToolGraphPreviewer`、`ToolGraphBatchEngine` 与 `Extract(tool_graph)`。`messages.meta_json` 中的 `tool_graph` 维护独立于会话提炼的水位，批次意图与回执记在 `ops_records`。补图保留源 `node_set` 标签并与 `tool_graph` 合并，空图标记为 `skipped`。重启时将未提交的 `staged` 释放回 `pending`。图谱清理按文档溯源回收失去有效来源的边和无边实体。[工具图谱](../../core/engine/native/tool_graph.go) · [引擎恢复](../../core/engine/native/model.go) · [图谱边与溯源](../../core/engine/native/v30_graph_edges.go)
+- **`tool_graph=true`**：原生实现 `ToolGraphPreviewer` 与 `Extract(tool_graph)`。`messages.meta_json` 中的 `tool_graph` 维护独立于会话提炼的水位，批次意图与回执记在 `ops_records`。补图保留源 `node_set` 标签并与 `tool_graph` 合并，空图标记为 `skipped`。重启时将未提交的 `staged` 释放回 `pending`。图谱清理按文档溯源回收失去有效来源的边和无边实体。[工具图谱](../../core/engine/native/tool_graph.go) · [引擎恢复](../../core/engine/native/model.go) · [图谱边与溯源](../../core/engine/native/v30_graph_edges.go)
 
 **存储真相与记忆日期边界**：
 
-- **统一单库 v30（`memlane.sqlite3`）**：运行期仅打开单一 SQLite 库（不再存在 `memory.sqlite3` 或旧四表 STI），使用 Unified Schema v30（`PRAGMA user_version = 30`）、`0600` 权限、WAL 与 `journal_size_limit`。`core/domain` 托管 `WriteCoordinator` 并通过 `core/engine.SQLiteHandles` 向 `core/engine/native` 借出共享读写连接池与事务入口。新库默认 `~/.memlane/library-native/memlane.sqlite3`。v30 前在线/离线迁移代码已退役；旧 `~/.memlane/library`、`.local/daily/official-store`、带 `cognee_db`、`cache.db`、`cognee.lancedb`、`cognee_graph_kuzu` 等标记的历史库以及非 v30 旧库只读保护，启动拒绝打开。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [单库打开守卫](../../core/domain/unified_store.go) · [共享事务句柄](../../core/engine/tx_handles.go)
+- **统一单库 v30（`memlane.sqlite3`）**：运行期仅打开单一 SQLite 库（不再存在 `memory.sqlite3` 或旧四表 STI），使用 Unified Schema v30（`PRAGMA user_version = 30`）、`0600` 权限、WAL 与 `journal_size_limit`。`core/domain` 由统一入口 `ValidateStorePath` 只读校验库路径与版本，托管 `WriteCoordinator` 并通过 `core/engine.SQLiteHandles` 向 `core/engine/native` 借出共享读写连接池与事务入口。新库默认 `~/.memlane/library-native/memlane.sqlite3`。v30 前在线/离线迁移代码已退役；旧 `~/.memlane/library`、`.local/daily/official-store`、带 `cognee_db`、`cache.db`、`cognee.lancedb`、`cognee_graph_kuzu` 等标记的历史库以及非 v30 旧库只读保护，启动拒绝打开。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [单库路径校验](../../core/domain/store_path.go) · [单库打开守卫](../../core/domain/unified_store.go) · [共享事务句柄](../../core/engine/tx_handles.go)
 - **物理表结构（11 张窄业务表 + 1 张统一 FTS5，0 视图 / 0 触发器）**：
   - 治理与配置：`projects`（以不可变 `dataset_id` 为主键，活跃逻辑 `id` 偏唯一索引）、`agents`、`acl_overrides`（独立三维可空权限表）、`model_profiles`（单例 `active`/`next` 约束与可空参数契约）。
   - 会话与原文：`sessions`（归档会话汇总与顶层/父子关系）、`messages`（归档问答/工具/文档与采集/提炼状态字段）。
@@ -200,6 +189,5 @@ WHERE capture_key = ? AND capture_key <> '';
 以下通用能力已落入零业务依赖的 `kit/*` 分层，**现阶段保持接口干净与 `arch_guard_test.go` 零业务依赖红线，不提前拆仓**：
 
 - **`kit/ui`**：MyGo 桌面自绘基础组件、双外观令牌、动效原语、虚拟列表、托盘与窗口框架。
-- **`kit/agents`**：各家 Coding Agent 自动检测、版本识别、受管配置预览与原子读写、三级第三方冲突识别、CLI 模型代理封装（`kit/agents/bridge`）。
-- **`kit/aiinstaller`**：负责本地归档校验、私有文件操作、系统代理及脱敏诊断输出（含 `kit/aiinstaller/cli`）。发行包内嵌原生引擎，首次启动直接打开或创建统一单库 `memlane.sqlite3`。
-- **`kit/daemon`**：macOS 单实例独占锁、进程组生命周期管理、日志截尾与防抖健康检查。
+- **`kit/agents`**：各家 Coding Agent 自动检测、版本识别、受管配置预览与原子读写、2A CLI 模型代理封装（`kit/agents/bridge`：`BridgeDriver` 注册表与 `FaultClass`）。
+- **`kit/daemon`**：macOS 单实例独占锁、单进程守护与进程组生命周期管理、日志截尾与退出策略。

@@ -1,30 +1,30 @@
 # 记忆提炼拆分、切块与冲突审查设计
 
-## 原生引擎的会话提炼
+## 原生引擎的 Pure-Pull 会话提炼
 
-当前 Memlane 由 Go 原生引擎处理会话。以 Agent 读取 `docs/release.md` 后确认「发版前要跑集成测试」为例：
+当前 Memlane 由 Go 原生引擎执行 Pure-Pull 提炼：后台 `InboxWorker` 按批次领取待提炼会话，经 `CompletionProvider`（直连 Provider 或 2A `BridgeDriver` 注册表 + 统一 `FaultClass` 故障分类）获取结构化结果，再经 `MemoryPublisher` 在单库事务内原子写入 `memories`、`search_chunks`/`search_fts`、`graph_entities`/`graph_edges`、`ops_records` 组回执与 `messages` 状态，最后由 `InboxWorker` 的声明式 `DecideSettlement` 决定收件状态结算。以 Agent 读取 `docs/release.md` 后确认「发版前要跑集成测试」为例：
 
 | 要回答的问题 | 哪份数据提供依据 | 当前如何读取或索引 |
 | --- | --- | --- |
-| 这次工具调用读了什么？ | 已获准归档的工具记录包含工具名、参数、宿主返回的内容和状态。读取文件和命令报错都属于 `capture_trace`。自动采集先检查有效设置与自动处理权限（L1），再跳过低信号调用（L2）。过滤审计只反映已通过入库判断的候选。 | 网关可按会话分页或按归档 ID 读消息。桌面归档搜索还会对子串逐条匹配。进入原生引擎的问答会切片，原始工具记录则跳过 `chunks_fts`。 |
-| 这个项目发版前要求什么？ | 后台从会话中提炼出可复用的结论，允许本批产出零条。 | 提炼时工具记录以包含路径、命令或报错等可用字段的摘要进入窗口；成功读取的长篇正文通常不会完整进入提示词。生成的记忆文档按标题、结论正文等字段建立 FTS5 索引。若这些字段没有路径，单靠结论命中无法覆盖每次文件读取。 |
-| 哪些组件依赖这项约定？ | 会话提炼可以同时给出实体和关系。每条关系引用本批的一条结论，每条结论必须引用本窗口可认领的来源条目。 | 记忆与有依据的关系在同一事务提交，`edge_sources` 记录支持关系的文档及内容哈希。跨文档查询可据此回到有效来源。 |
+| 这次工具调用读了什么？ | 已获准归档的工具记录包含工具名、参数、宿主返回的内容和状态。读取文件和命令报错都属于 `capture_trace`。自动采集先检查有效设置与自动处理权限（L1），再跳过低信号调用（L2）。过滤审计只反映已通过入库判断的候选。 | 网关可按会话分页或按归档 ID 读消息。桌面归档搜索还会对子串逐条匹配。进入原生引擎的问答会切片，原始工具记录不直接进入 `search_fts`。 |
+| 这个项目发版前要求什么？ | 后台从会话中提炼出可复用的结论，允许本批产出零条。 | 提炼时工具记录以包含路径、命令或报错等可用字段的摘要进入窗口；成功读取的长篇正文通常不会完整进入提示词。生成的记忆文档按标题、结论正文等字段建立统一 `search_fts` FTS5 索引。若这些字段没有路径，单靠结论命中无法覆盖每次文件读取。 |
+| 哪些组件依赖这项约定？ | 会话提炼可以同时给出实体和关系。每条关系引用本批的一条结论，每条结论必须引用本窗口可认领的来源条目。 | 记忆与有依据的关系经 `MemoryPublisher` 在同一事务提交，`graph_edges.sources_json` 记录支持关系的文档及内容哈希。跨文档查询可据此回到有效来源。 |
 
-[归档读取](../../core/gateway/raw_archive.go) · [归档搜索](../../core/gateway/search_reading_graph.go) · [原生写入](../../core/engine/native/engine.go) · [工具摘要](../../core/engine/native/turns.go) · [提炼提示词](../../core/engine/native/prompts/coding_distill_and_graph.txt) · [提炼校验与提交](../../core/engine/native/extract.go)
+[归档读取](../../core/gateway/raw_archive.go) · [归档搜索](../../core/gateway/search_reading_graph.go) · [原生写入](../../core/engine/native/engine.go) · [补全提供方](../../core/engine/native/completion_provider.go) · [桥接驱动](../../kit/agents/bridge/drivers.go) · [故障分类](../../kit/agents/bridge/fault.go) · [工具摘要](../../core/engine/native/turns.go) · [提炼提示词](../../core/engine/native/prompts/coding_distill_and_graph.txt) · [提炼校验与提交](../../core/engine/native/extract.go) · [声明式结算](../../core/gateway/inbox_worker.go)
 
-**何时进入提炼队列。** 宿主报告会话结束或触发手动同步时，有符合条件的新材料即可排队。自动批次默认累计 150 条已保存问答和可参与的工具记录。入库前跳过的调用不计入门槛；低流量会话从本批首条待提炼问答起算 24 小时兜底。自动批次还受同会话上次成功后的 24 小时冷却约束。进入队列与执行完成各自有回执。普通图谱关系随记忆批次提炼，模型通常在同一请求输出结论和关系；对不接受组合格式的模型，引擎支持先提炼结论、再据此抽图。[默认参数](../../cmd/memlane/daemon.go) · [批次调度](../../core/domain/capture_batches.go) · [提炼执行](../../core/engine/native/extract.go)
+**何时进入提炼队列。** 宿主报告会话结束或触发手动同步时，有符合条件的新材料即可排队。自动批次默认累计 150 条已保存问答和可参与的工具记录。入库前跳过的调用不计入门槛；低流量会话从本批首条待提炼问答起算 24 小时兜底。自动批次还受同会话上次成功后的 24 小时冷却约束。进入队列与执行完成各自有回执。普通图谱关系随记忆批次提炼，模型通常在同一请求输出结论和关系；对不接受组合格式的模型，引擎支持先提炼结论、再据此抽图。[默认参数](../../cmd/memlane/daemon.go) · [批次调度](../../core/domain/unified_extraction.go) · [提炼执行](../../core/engine/native/extract.go)
 
 **如何有界领取。** 同一数据集同一时间运行一个会话切片，4 个收件 Worker 中保留 1 个快采集槽。同一项目、数据集、会话内，较早批次只要仍有等待、在途或尚未核对的成员，便继续阻断后继。本批仍有未决成员且部分成员已知失败时，先处理本批失败。全批已进入失败终态后，后续批次可以领取，原失败仍可手动重试。候选按大小分三档，小档至多 4 轮、20 条、24 KiB，中档在单片预算内，其余进大档。首片从就绪入队起等满 15 分钟优先，续片从上一片推进起等满 5 分钟优先，老化候选按等待起点排序。
 
-**如何恢复未完成的小组。** 同一领取批次内，原生引擎逐组校验并保存结果，整批齐备后统一发布。明确的模型输出错误可以自动纠正一次。达到上限后，由手动重试恢复未完成的小组。进程重启后，先凭确切的原尝试和成员核对是否已经发布，再决定是否进入手动重试。[暂存、权限与重试契约](boundaries.md#会话提炼暂存与重试)
+**如何恢复未完成的小组。** 同一领取批次内，原生引擎逐组校验并经 `MemoryPublisher` 在单库事务内原子提交，提交后即可浏览与召回。明确的模型输出错误可以自动纠正一次；达到上限后，由手动重试复用已提交小组回执并仅恢复未完成小组。进程重启后，先凭确切的原尝试和成员核对是否已经提交，再决定是否进入手动重试。[分提交与重试契约](boundaries.md#42-采集消息的存储与调度)
 
-每片默认 16 轮、48 条、48 KiB UTF-8 载荷。把一轮问答及其新绑定和恢复后仍有归属的工具记录一起计入，首个超大轮次可以独占一片。新问答进入新批，旧批续片可继续排空，单片失败后此前已经提交的切片仍可用。 [领取与恢复](../../core/domain/capture_batches.go) · [收件 Worker](../../core/gateway/inbox_worker.go)
+每片默认 16 轮、48 条、48 KiB UTF-8 载荷。把一轮问答及其新绑定和恢复后仍有归属的工具记录一起计入，首个超大轮次可以独占一片。新问答进入新批，旧批续片可继续排空，单片失败后此前已经提交的切片仍可用。 [领取与恢复](../../core/domain/unified_extraction.go) · [收件 Worker](../../core/gateway/inbox_worker.go)
 
-**来源短语如何进入 FTS5。** 模型可为结论提交来源条目 ID、角色与原话。写入时先核对该来源属于本窗口和本条结论，再按角色匹配原始文本。只索引核验通过的短语，召回展示记忆结论，主动 MCP 可回读原文。 [来源核验](../../core/engine/native/source_phrases.go) · [回归](../../core/engine/native/source_phrases_test.go)
+**来源短语如何进入 FTS5。** 模型可为结论提交来源条目 ID、角色与原话。写入时先核对该来源属于本窗口和本条结论，再按角色匹配原始文本。只索引核验通过的短语，召回展示记忆结论，主动 MCP 可回读原文。 [来源核验](../../core/engine/native/source_phrases.go)
 
-**记忆如何换版。** 同一数据集、同一记忆类型且具有相同状态键的状态或经验记录，按生效日期选择当前版本；同日新写入的记录胜出。旧文档保留替代指针，旧的可检索片段被撤下。对图谱中同一实体的新旧事实，后台冲突审查可判定旧关系被哪条新关系替代。若同一事项被分配了不同状态键、关系又没有对齐到同一实体，这两条路径都可能漏掉冲突。[记忆换版](../../core/engine/native/extract.go) · [图谱冲突审查](../../core/engine/native/conflicts.go)
+**记忆如何换版。** 同一数据集、同一记忆类型且具有相同状态键的状态或经验记录，按生效日期选择当前版本；同日新写入的记录胜出。旧文档保留替代指针，旧的可检索片段被撤下。`ExtractModeConflictReview` 已退役；遗忘与恢复通过 `memories` 的替代链与 `core/domain/unified_forgotten.go` 管理。[记忆换版](../../core/engine/native/extract.go) · [遗忘与恢复](../../core/domain/unified_forgotten.go)
 
-**怎样找到关系和证据。** 原生检索使用 FTS5 和已保存的图谱关系。FTS5 按词项匹配，原生查询可用 OR 组合多个词。搜索「刷盘间隔」时，只有「WAL 检查点」的结论可能漏召回。图检索有两个词法入口：直接从 `graph_fts` 命中实体或关系；或在混合检索中从命中文档经 `edge_sources` 找到关系，沿实体展开一跳、取回其他来源。查一个错误码的原话通常只需文本命中；追查某个包依赖哪些组件时，另一份来源记录可能改变答案。[查询编译](../../core/engine/native/fts_query.go) · [图谱检索边界](boundaries.md#4-可替换记忆引擎接口边界memoryengine) · [文档入图回归](../../core/engine/native/graph_recall_regression_test.go)
+**怎样找到关系和证据。** 原生检索使用统一 `search_fts`（FTS5）和已保存的图谱关系。FTS5 按词项匹配，原生查询可用 OR 组合多个词。搜索「刷盘间隔」时，只有「WAL 检查点」的结论可能漏召回。图检索有两个词法入口：直接从统一 `search_fts` 命中实体或关系文本；或在混合检索中从命中文档经 `graph_edges` 找到活跃关系，沿实体展开一跳、取回其他来源。查一个错误码的原话通常只需文本命中；追查某个包依赖哪些组件时，另一份来源记录可能改变答案。[查询编译](../../core/engine/native/fts_query.go) · [检索编排](../../core/engine/native/v30_search.go) · [图谱检索边界](boundaries.md#4-可替换记忆引擎接口边界memoryengine) · [单库引擎回归](../../core/engine/native/v30_engine_test.go)
 
 宿主触发及返回内容见 [Hook 与 MCP](mcp.md#会话检索与上下文注入)。当前索引范围与提炼标准见 [Roadmap](../product/roadmap.md#本期检索精简待办2026-12-03)。
 
@@ -64,7 +64,7 @@ flowchart TD
 ### 2.1 第一层：接入网关按会话合批（会话 → 多份窗口文档）
 
 1. **逐轮零 LLM 入库**：宿主钩子在每轮问答结束后逐轮上报 `capture_qa`（以及工具调用 `capture_trace`）。网关在业务库归档原文及投递决定。关闭工具参与时，新工具归档后即完成。对于获准投递的材料，引擎薄壳 `engines/cognee/engine_api.py` 在 `_no_llm_context()` 下调用 `cognee.remember(QAEntry / TraceEntry)`，写入 Cognee 会话缓存（`cache.db`），**不调用 LLM**。
-2. **按会话选择提炼时机**。收到 `SessionEnd` 或手动同步请求时，有新增待处理材料即可排队。平时参照 Cognee 官方 Codex 插件的规则，累计 **150 条**后可自动排队，同一项目、数据集、会话距上次确认成功的提炼至少 **24 小时**。成功的手动同步和结束提炼也会开始下一次自动冷却。[官方插件](https://github.com/topoteretes/cognee-integrations/blob/main/integrations/codex/README.md#session-sync-and-watchers) · [调度实现](../../core/domain/capture_batches.go)
+2. **按会话选择提炼时机**。收到 `SessionEnd` 或手动同步请求时，有新增待处理材料即可排队。平时参照 Cognee 官方 Codex 插件的规则，累计 **150 条**后可自动排队，同一项目、数据集、会话距上次确认成功的提炼至少 **24 小时**。成功的手动同步和结束提炼也会开始下一次自动冷却。[官方插件](https://github.com/topoteretes/cognee-integrations/blob/main/integrations/codex/README.md#session-sync-and-watchers) · [调度实现](../../core/domain/unified_extraction.go)
    - 一轮已保存问答计一条。工具调用需已获准投递、收到 Cognee 保存回执，且能随已有最终回答一起提炼，才计入门槛。仅在本地归档的工具不计数。
    - Memlane 为收不到结束事件的会话增加兜底。本批首条待提炼问答确认写入后满 **24 小时**即可自动排队，期间新增问答不延后这个期限。自动触发均遵守上述冷却。到期时间和成功回执保存在 SQLite，重启后继续使用。
    - 排队后仍须等待引擎就绪和数据集执行槽。一次回答结束的 `Stop` 负责保存问答。
@@ -99,7 +99,7 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | 会话提炼 | `InboxWorker` | `SessionExtractBatchSize` | 150 条问答与可提炼工具记录 | [daemon.go](../../cmd/memlane/daemon.go) |
 | 会话提炼 | `InboxWorker` | `SessionExtractFallback` | 首条待提炼问答确认后 24 小时 | [daemon.go](../../cmd/memlane/daemon.go) |
-| 会话提炼 | 会话队列 | `SessionImproveCooldown` | 上次成功后 24 小时，仅约束自动触发 | [capture_batches.go](../../core/domain/capture_batches.go) |
+| 会话提炼 | 会话队列 | `SessionImproveCooldown` | 上次成功后 24 小时，仅约束自动触发 | [unified_extraction.go](../../core/domain/unified_extraction.go) |
 | 抽图切块上限 | Cognee `cognify()` | 历史固定值 | 512 tokens | 固定版 Cognee |
 | 轨迹候选提炼 | Cognee Stage 4 | `TRACE_WINDOW_SIZE` / `MAX_INPUT_CHARS` / 输出与错误截取 | 400 条 / 120,000 字符 / 各 600 字符 | Cognee `coding_unit_extraction.py` |
 | 经验蒸馏分批 | Cognee Stage 5 | `CURATOR_BLOCKS_PER_BATCH` / QA 截断 / 候选截断 | `6` 块 / `1,200` 字符 / `280` 字符 | Cognee `session_distillation/models.py` |

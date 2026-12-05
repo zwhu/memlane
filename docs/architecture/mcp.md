@@ -37,7 +37,7 @@
 
 受管 `memlane-recall` Skill v3 指导 Agent 在提炼记忆、知识图谱和原始记录之间按需查证。主动检索也能直接命中已索引的原始问答，再按条目 ID 回读会话。Agent 根据适用范围、生效时间和证据来源判断结果，需要时可在已有权限内写代码进一步核验。[memlane-recall Skill](../../engine/skills/memlane-recall/SKILL.md)
 
-桌面接入按目标宿主的文件和绑定生成摘要。激活须匹配已准备的摘要和当前预览。同库批量接入的宿主可以依次写入。切换库时，预览列出将断开的宿主，写入前备份共享绑定。激活和 TRAE IDE 修复完成后递增登记版本。当前库的 `connection-ops.json` 保留最近 64 条操作回执，守护进程重启后仍可核对。
+桌面与 CLI 宿主接入收敛为两步流程：先经 `GET /api/connections/{id}/preview` 预览目标宿主配置与绑定差异，再经 `POST /api/connections/{id}/apply` 原子写入受管条目并更新共享绑定。切换库时，预览列出将断开的宿主，写入前备份共享绑定。
 
 Hook 模板版本记录在用户级 `hook-binding.json`。守护进程就绪后检查当前库的绑定，包括已登记的自定义 Pi profile。退役 Agent 跳过同步，旧插件迁移等待用户确认。没有宿主文件差异时可单独更新绑定版本。
 
@@ -140,12 +140,6 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
    - **无有效模型摘要、正处模型切换、快路径超时或引擎暂时不可用**：将可安全续跑的任务置回 `pending` 并唤醒 `InboxWorker` 后台异步续跑，向调用方返回 `status: "queued", saved: false, task_id, message: "已接收，等待保存"`，宿主可按 `task_id` 轮询 `remember_status`。
    - **原文已保存，提炼结果待核对**。已提交的请求中断，或者引擎返回的覆盖集合未包含本条时，返回 `status: "unconfirmed"`、`saved: false` 和原任务 ID。调用方可用 `entry_id` 核对原文回执；同键重放仍指向原任务。
 
-在单库运行时，`remember(kind="memory")` 接收宿主已提炼的单条记忆。传入 `project_id` 或 `project_path`、当前 `session_id`、`title`、`statement`、`why_learned`、`lesson_type`，以及 `source_message_ids`。来源使用 `read_archive` 返回的 `entry_id`。可选字段包括 `state_key`、`search_terms` 和 `idempotency_key`。
-
-首次提交校验项目维护权限和逐条来源的会话、主体、状态与隐私。自动采集的来源还要求项目当前允许自动提炼。`scope="common"` 会被拒绝。记忆、搜索索引、来源状态和回执同事务落盘。断线后以相同键和载荷重放可取回回执，备用提炼先完成时返回 `already_processed`。
-
-`in_session` 模型配置可以只启用宿主反思。显式配置 `provider`、`model` 和 `endpoint` 并通过模型验证后，同一配置可在会话结束或等待一小时后启用备用提炼。源处于 `in_session_failed` 时，宿主也可以再次提交。
-
 ### 3.2 `recall`：共享召回引擎、故障隔离与项目优先配额
 
 完整实现位于 [core/gateway/mcp/recall.go](../../core/gateway/mcp/recall.go) 与 [core/gateway/recall/recall.go](../../core/gateway/recall/recall.go)：
@@ -166,7 +160,7 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 1. **统一主体鉴权（[core/gateway/agentauth/auth.go](../../core/gateway/agentauth/auth.go)）**：`/mcp` 与 Hook 路由（`/ingest`、`/recall`、`/session-end`）共享同一 `agentauth.Authenticator`，仅接受单一无歧义的 `Authorization: Bearer` 或 `X-Api-Key`，经 `O_NOFOLLOW` + `0600` 私钥读取与常量时间 SHA-256 比对识别主体；未注册返回 `401`，已归档/退役或歧义凭据返回 `403` 及对应错误码。
 2. **零默认项目授权与保护数据集隔离**：电脑级连接身份不自动获得任何项目或通用记忆权限；MCP 所有读写请求均经 `core/domain` ACL 裁决，且严格拒绝读写受保护项目（如用户画像数据集）。
 3. **引擎无关边界**：`core/gateway/mcp` 仅依赖 `core/domain`、`core/engine`、`core/gateway/agentauth`、`core/gateway/recall` 与 `RememberService` 接口，通过通用引擎接口调用原生引擎。
-4. **三级第三方冲突防护**：宿主安装逻辑（[core/hooks/install.go](../../core/hooks/install.go) 与 [kit/agents/conflicts.go](../../kit/agents/conflicts.go)）仅修改带受管标识的条目；对各宿主配置文件及 TRAE CN IDE 外部 `User/mcp.json`（`scanExtraMCPConflict`）均执行第三方 Cognee MCP 检测，检出冲突默认拦截并提示精确路径，严禁静默覆盖或删除用户原有配置。
+4. **受管配置隔离**：宿主安装逻辑（[core/hooks/install.go](../../core/hooks/install.go) 与 [kit/agents/config_edit.go](../../kit/agents/config_edit.go)）仅修改带 Memlane 受管标识（`_memlane_managed`）的条目，通过两步 `/api/connections/{id}/{preview,apply}` 预览确认后原子写入，严禁静默覆盖或删除用户原有配置。
 
 ---
 
@@ -179,4 +173,4 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 | MCP 协议与工具 | [core/gateway/mcp/server.go](../../core/gateway/mcp/server.go)、[tools.go](../../core/gateway/mcp/tools.go)、[recall.go](../../core/gateway/mcp/recall.go)、[archive_tools.go](../../core/gateway/mcp/archive_tools.go) | JSON-RPC 2.0 协议分发、`remember`/`remember_status`/`recall`/`health`/`read_archive` 工具封装 |
 | 显式保存编排 | [core/gateway/mcp_remember.go](../../core/gateway/mcp_remember.go) | 3 秒快路径（`Ingest` → `Extract` 单库原子落盘）与 `messages` 零丢单异步回退 |
 | 统一鉴权与召回引擎 | [core/gateway/agentauth/auth.go](../../core/gateway/agentauth/auth.go)、[core/gateway/recall/recall.go](../../core/gateway/recall/recall.go) | 跨 Hook 与 MCP 共享的主体鉴权、授权范围解析、并发故障隔离检索与项目优先配额合并 |
-| 宿主配置与扩展 | [core/hooks/install.go](../../core/hooks/install.go)、[engine/agents/pi/tools.ts](../../engine/agents/pi/tools.ts) | 受管 MCP 配置预览与原子写入、外部 `mcp.json` 冲突扫描及 `pi` 宿主工具转发 |
+| 宿主配置与扩展 | [core/hooks/install.go](../../core/hooks/install.go)、[engine/agents/pi/tools.ts](../../engine/agents/pi/tools.ts) | 受管 MCP 配置预览与原子写入及 `pi` 宿主工具转发 |

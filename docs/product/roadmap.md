@@ -33,7 +33,7 @@
 ## P1 · 近期缺陷与体验
 
 - [x] **受管 Hook 入口与库路径解耦。** 正式安装使用稳定可执行文件，开发态使用用户状态目录下的稳定入口。命令只携带宿主、事件和必要的 profile。执行时由用户级 `hook-binding.json` 解析 Loopback 网关与当前库内的 Agent 密钥。 [命令生成](../../core/hooks/install_hooks.go) · [稳定可执行文件](../../core/hooks/synced_binary.go) · [绑定回归](../../core/hooks/binding_test.go)
-- [x] **让 Hook 诊断只统计 Memlane 的命令。** 安装、卸载、设置页、信任诊断和安装前扫描共用逐条命令分类。回归覆盖混合组、旧版修复提示和卸载后只剩用户命令的场景。[命令分类](../../kit/agents/hook_commands.go) · [设置页回归](../../core/gateway/agents_hook_trust_test.go) · [信任回归](../../kit/agents/hook_trust_test.go) · [冲突回归](../../kit/agents/conflicts_test.go) · [安装卸载回归](../../core/hooks/install_test.go)
+- [x] **让 Hook 诊断只统计 Memlane 的命令。** 安装、卸载、设置页、信任诊断和安装前扫描共用逐条命令分类。回归覆盖混合组、旧版修复提示和卸载后只剩用户命令的场景。[命令分类](../../kit/agents/hook_commands.go) · [设置页回归](../../core/gateway/agents_hook_trust_test.go) · [信任回归](../../kit/agents/hook_trust_test.go) · [安装卸载回归](../../core/hooks/install_test.go)
 - [x] **项目记忆页首次进入已修复。** 筛选栏保持固定，首批列表只入场一次，已选正文可先于召回统计显示；热返回后项目已空会撤下旧正文。已在 macOS 浅、深色原生窗口验收。[动效契约](../design/motion-implementation.md) · [入口回归](../../app/project_memory_entry_test.go)
 
 ### 待补验收
