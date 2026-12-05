@@ -3102,7 +3102,7 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 	searchAPI, err := apiClient.Search(ctx, api.SearchRequest{Query: "checkpoint", Filter: "knowledge"})
 	check(err)
 	mappedHits := search.MapSearchResponse(searchAPI, "checkpoint", map[string]bool{"proj-1-ds": true})
-	if len(mappedHits) != 1 || mappedHits[0].AgentKind != "codex" {
+	if len(mappedHits) != 1 || mappedHits[0].SourceAgentKind != "codex" {
 		t.Fatalf("api Search mapped hit mismatch: %+v", mappedHits)
 	}
 

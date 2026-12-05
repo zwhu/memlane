@@ -24,7 +24,7 @@ func TestPolicyRevisionWithdrawsCommonBodyWithoutClaimingDenial(t *testing.T) {
 	a := New(Config{ServiceURL: "http://127.0.0.1:60000"}, nil)
 	a.syncReadingIdentity()
 	a.commonEdit = commonEditorState{Open: true,
-		Existing: &Document{ID: "saved", Dataset: "common"}, Target: Project{Dataset: "common"},
+		Existing: &Document{ID: "saved", Dataset: "common"}, Target: projectRef(Project{Dataset: "common"}),
 		Draft:   CommonDraft{Title: "Saved title", Body: "Previous body"},
 		Receipt: CommonWriteReceipt{DataID: "saved", PipelineRunID: "original-operation"}}
 	a.SetReadingPolicyRevision("unrelated-project-revision")

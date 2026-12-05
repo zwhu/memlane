@@ -649,7 +649,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	existingCommon := Document{ID: "c-edit-1", Dataset: "ds-common", Name: "c.md"}
 	a0.commonEdit = commonEditorState{
 		Open:     true,
-		Target:   Project{ID: "common-1", Dataset: "ds-common"},
+		Target:   projectRef(Project{ID: "common-1", Dataset: "ds-common"}),
 		Existing: &existingCommon,
 		Draft:    CommonDraft{Title: "机密通用草稿", Body: "敏感正文"},
 	}

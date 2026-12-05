@@ -114,16 +114,22 @@ func visitPaneDatasets(s *pane, visit func(string)) {
 }
 
 func paneMatchesDataset(s *pane, dataset string) bool {
-	if dataset == "" {
+	if dataset == "" ||
+		(s.RawRecall != nil && api.SameDataset(s.RawRecall.Dataset, dataset)) ||
+		(s.SourcePage != nil && api.SameDataset(s.SourcePage.Dataset, dataset)) {
 		return true
 	}
-	matched := false
-	visitPaneDatasets(s, func(ds string) {
-		if !matched && api.SameDataset(ds, dataset) {
-			matched = true
+	for _, item := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
+		if item != nil && api.SameDataset(item.Dataset, dataset) {
+			return true
 		}
-	})
-	return matched
+	}
+	for _, item := range s.Items {
+		if api.SameDataset(item.Dataset, dataset) {
+			return true
+		}
+	}
+	return false
 }
 
 func deleteMatchingKeys[V any](m map[string]V, match func(string) bool) {
@@ -167,12 +173,10 @@ func invalidateReadingPane(s *pane, dataset string) {
 	if s.SourcePage != nil && matchesDS(s.SourcePage.Dataset) {
 		s.SourcePage = nil
 	}
-	if matchesDS("") || (s.Selected != nil && matchesDS(s.Selected.Dataset)) {
-		if dataset == "" || (s.Selected != nil && api.SameDataset(s.Selected.Dataset, dataset)) {
-			s.readRequest++
-			if s.Selected != nil {
-				s.Selected, s.Error = nil, "内容已失效或无权读取，请刷新"
-			}
+	if dataset == "" || (s.Selected != nil && api.SameDataset(s.Selected.Dataset, dataset)) {
+		s.readRequest++
+		if s.Selected != nil {
+			s.Selected, s.Error = nil, "内容已失效或无权读取，请刷新"
 		}
 	}
 	s.History = filterOutDataset(s.History, dataset)

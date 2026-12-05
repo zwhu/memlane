@@ -129,10 +129,10 @@ func TestReadingInvalidationClosesAllThreeLeaks(t *testing.T) {
 	// Leak 1: commonEdit.Delete confirmation and new draft (Existing == nil)
 	a.commonEdit = commonEditorState{
 		Open:         true,
-		Target:       Project{Dataset: "ds-1"},
+		Target:       projectRef(Project{Dataset: "ds-1"}),
 		Draft:        CommonDraft{Title: "New Draft", Body: "Draft Body", Category: "preference"},
 		Delete:       &Document{ID: "d1", Dataset: "ds-1"},
-		DeleteTarget: Project{Dataset: "ds-1"},
+		DeleteTarget: projectRef(Project{Dataset: "ds-1"}),
 	}
 
 	// Leak 2: overview single-dataset invalidation clears V2DayBuckets, V2TotalKnowledge, Snapshot.Raw
