@@ -15,16 +15,13 @@ import (
 
 const RefreshInterval = 30 * time.Second
 
-type Controller = ControllerOf[Item]
-type Deps = DepsOf[Item]
-
 type ActivityPage struct {
 	Events      []Event
 	More        bool
 	RecallError string
 }
 
-type DepsOf[T any] struct {
+type Deps struct {
 	Dispatcher    shell.Dispatcher
 	Router        shell.Router
 	Fence         shell.SessionFence
@@ -33,7 +30,7 @@ type DepsOf[T any] struct {
 	ClientFactory func() (*api.Client, error)
 
 	// Adapters capture configuration on the dispatcher before returning a worker.
-	FetchBootstrap                                            func() func(context.Context) (Hydration[T], error)
+	FetchBootstrap                                            func() func(context.Context) (Hydration, error)
 	FetchActivity                                             func() func(context.Context) (ActivityPage, error)
 	FetchSearchHistory                                        func() func(context.Context) ([]Event, error)
 	Projects                                                  func() []shell.ProjectRef
@@ -43,58 +40,55 @@ type DepsOf[T any] struct {
 	ErrorMessage                                              func(error) string
 	ReadingDenied                                             func(error) bool
 	BootstrapTimeout, ActivityTimeout                         func() time.Duration
-	OnBootstrapApplied                                        func(Hydration[T])
+	OnBootstrapApplied                                        func(Hydration)
 	OnBootstrapSettled, OnReadingDenied                       func()
 	Reload                                                    func()
 
-	FromItem                          func(Item) T
-	Describe                          func(T) Item
-	OpenItem                          func(T)
+	OpenItem                          func(Item)
 	OpenRecalled                      func(RecallEvent, string, string)
 	NavigateProject                   func(string)
-	SourceName                        func(T) string
-	ItemDate                          func(T, *time.Location) (string, bool)
-	WithdrawItem                      func(*T)
-	RenderAgentIcon, RenderItemBadges func(*ui.Context, T)
+	SourceName                        func(Item) string
+	ItemDate                          func(Item, *time.Location) (string, bool)
+	TitlePending                      func(Item) bool
+	WithdrawItem                      func(*Item)
+	RenderAgentIcon, RenderItemBadges func(*ui.Context, Item)
 	RenderTopBanners                  func(*ui.Context)
 	PageEnter                         func(*ui.Context, ui.Element, string, uint64, bool)
 	StaggerEnter                      func(*ui.Context, ui.Element, string, int, uint64, bool, bool)
 }
 
-type ControllerOf[T any] struct {
-	DepsOf[T]
-	State     *StateOf[T]
+type Controller struct {
+	Deps
+	State     *State
 	FirstUse  *FirstUseState
 	RefreshAt time.Time
 	pose      kitui.PoseTracker
 }
 
 func New(deps Deps) Controller {
-	deps.FromItem = func(i Item) Item { return i }
-	deps.Describe = func(i Item) Item { return i }
-	return NewOf(deps, new(State), new(FirstUseState))
+	return NewWithState(deps, new(State), new(FirstUseState))
 }
 
-func NewOf[T any](deps DepsOf[T], state *StateOf[T], firstUse *FirstUseState) ControllerOf[T] {
-	return ControllerOf[T]{DepsOf: deps, State: state, FirstUse: firstUse}
+func NewWithState(deps Deps, state *State, firstUse *FirstUseState) Controller {
+	return Controller{Deps: deps, State: state, FirstUse: firstUse}
 }
 
-func (a *ControllerOf[T]) projects() []shell.ProjectRef {
+func (a *Controller) projects() []shell.ProjectRef {
 	if a.Projects != nil {
 		return a.Projects()
 	}
 	return nil
 }
 
-func (a *ControllerOf[T]) canDispatch() bool {
+func (a *Controller) canDispatch() bool {
 	return a.Dispatcher != nil && a.Fence != nil && (a.CanDispatch == nil || a.CanDispatch())
 }
 
-func (a *ControllerOf[T]) valid(fence shell.FenceSnapshot) bool {
+func (a *Controller) valid(fence shell.FenceSnapshot) bool {
 	return fence.Valid(a.Fence) && (a.ValidateReading == nil || a.ValidateReading())
 }
 
-func (a *ControllerOf[T]) clientFactory() func() (*api.Client, error) {
+func (a *Controller) clientFactory() func() (*api.Client, error) {
 	if a.ClientFactory != nil {
 		return a.ClientFactory
 	}
@@ -107,7 +101,7 @@ func (a *ControllerOf[T]) clientFactory() func() (*api.Client, error) {
 	}
 }
 
-func (a *ControllerOf[T]) Scope() string {
+func (a *Controller) Scope() string {
 	datasets := []string{}
 	seen := make(map[string]bool)
 	for _, p := range a.projects() {
@@ -124,7 +118,7 @@ func (a *ControllerOf[T]) Scope() string {
 	return string(scope)
 }
 
-func (a *ControllerOf[T]) WithdrawScope() {
+func (a *Controller) WithdrawScope() {
 	scope := a.State.ScopeKey
 	if scope == "" {
 		scope = a.Scope()
@@ -136,20 +130,20 @@ func (a *ControllerOf[T]) WithdrawScope() {
 	if a.State.Generation == generation {
 		a.Invalidate("")
 	}
-	a.State.Snapshot = SnapshotOf[T]{}
+	a.State.Snapshot = Snapshot{}
 	a.State.ScopeKey = scope
 	if a.OnReadingDenied != nil {
 		a.OnReadingDenied()
 	}
 }
 
-func (a *ControllerOf[T]) denied(err error) bool {
+func (a *Controller) denied(err error) bool {
 	var failure *api.APIError
 	return (errors.As(err, &failure) && (failure.IsUnauthorized() || failure.IsForbidden())) ||
 		(a.ReadingDenied != nil && a.ReadingDenied(err))
 }
 
-func (a *ControllerOf[T]) message(err error) string {
+func (a *Controller) message(err error) string {
 	if a.ErrorMessage != nil {
 		return a.ErrorMessage(err)
 	}
@@ -160,7 +154,7 @@ func (a *ControllerOf[T]) message(err error) string {
 	return err.Error()
 }
 
-func (a *ControllerOf[T]) Load() {
+func (a *Controller) Load() {
 	if !a.canDispatch() {
 		return
 	}
@@ -169,7 +163,7 @@ func (a *ControllerOf[T]) Load() {
 	a.CancelAll()
 	scope := a.Scope()
 	if v.ScopeKey != scope {
-		*v = StateOf[T]{ScopeKey: scope, Generation: v.Generation, ActivityGeneration: v.ActivityGeneration,
+		*v = State{ScopeKey: scope, Generation: v.Generation, ActivityGeneration: v.ActivityGeneration,
 			Day: v.Day, Offset: v.Offset, ActivityLimit: v.ActivityLimit, AllProjects: v.AllProjects, ActivityExpanded: v.ActivityExpanded, Scroll: v.Scroll, SidebarScroll: v.SidebarScroll, LastNavIndY: v.LastNavIndY,
 			KnowledgeScroll: v.KnowledgeScroll, ActivityScroll: v.ActivityScroll, SearchHistory: v.SearchHistory,
 			SnapshotVersion: v.SnapshotVersion + 1,
@@ -200,7 +194,7 @@ func (a *ControllerOf[T]) Load() {
 	}()
 }
 
-func (a *ControllerOf[T]) applyBootstrap(data Hydration[T], err error, activityGeneration uint64) {
+func (a *Controller) applyBootstrap(data Hydration, err error, activityGeneration uint64) {
 	v := a.State
 	v.Loading = false
 	if a.OnBootstrapSettled != nil {
@@ -246,7 +240,7 @@ func (a *ControllerOf[T]) applyBootstrap(data Hydration[T], err error, activityG
 	}
 }
 
-func (a *ControllerOf[T]) SelectDay(day string) {
+func (a *Controller) SelectDay(day string) {
 	v := a.State
 	v.heatmapTapDay, v.heatmapRingPrevDay = day, v.Day
 	if day == "" {
@@ -258,20 +252,19 @@ func (a *ControllerOf[T]) SelectDay(day string) {
 	v.KnowledgeRun++
 }
 
-func (a *ControllerOf[T]) date(item T, loc *time.Location) (string, bool) {
+func (a *Controller) date(item Item, loc *time.Location) (string, bool) {
 	if a.ItemDate != nil {
 		return a.ItemDate(item, loc)
 	}
-	day := a.Describe(item).Date
-	return day, day != ""
+	return item.Date, item.Date != ""
 }
 
-func (a *ControllerOf[T]) KnowledgeRows(now time.Time) []T {
+func (a *Controller) KnowledgeRows(now time.Time) []Item {
 	v := a.State
 	if v.Day == "" {
 		return v.Snapshot.Knowledge
 	}
-	var rows []T
+	var rows []Item
 	for _, item := range v.Snapshot.Knowledge {
 		if day, ok := a.date(item, now.Location()); ok && day == v.Day {
 			rows = append(rows, item)
@@ -280,7 +273,7 @@ func (a *ControllerOf[T]) KnowledgeRows(now time.Time) []T {
 	return rows
 }
 
-func (a *ControllerOf[T]) DisplayedRows(now time.Time) []T {
+func (a *Controller) DisplayedRows(now time.Time) []Item {
 	rows := a.KnowledgeRows(now)
 	if a.State.Day != "" && a.State.ShowAllForDay {
 		return rows
@@ -288,7 +281,7 @@ func (a *ControllerOf[T]) DisplayedRows(now time.Time) []T {
 	return rows[:min(20, len(rows))]
 }
 
-func (a *ControllerOf[T]) CancelActivity() {
+func (a *Controller) CancelActivity() {
 	v := a.State
 	if v.ActivityCancel != nil {
 		v.ActivityCancel()
@@ -298,7 +291,7 @@ func (a *ControllerOf[T]) CancelActivity() {
 	v.ActivityLoading = false
 }
 
-func (a *ControllerOf[T]) LoadActivity() <-chan struct{} {
+func (a *Controller) LoadActivity() <-chan struct{} {
 	done := make(chan struct{})
 	if !a.canDispatch() {
 		close(done)
@@ -370,7 +363,7 @@ func (a *ControllerOf[T]) LoadActivity() <-chan struct{} {
 	return done
 }
 
-func (a *ControllerOf[T]) SetSearchHistory(history bool) {
+func (a *Controller) SetSearchHistory(history bool) {
 	v := a.State
 	if v.SearchHistory == history {
 		return
@@ -384,7 +377,7 @@ func (a *ControllerOf[T]) SetSearchHistory(history bool) {
 	a.LoadActivity()
 }
 
-func (a *ControllerOf[T]) RefreshIfDue(now time.Time) bool {
+func (a *Controller) RefreshIfDue(now time.Time) bool {
 	if !a.canDispatch() || a.windowHidden() || a.State.Loading || a.State.ActivityLoading {
 		return false
 	}
@@ -399,7 +392,7 @@ func (a *ControllerOf[T]) RefreshIfDue(now time.Time) bool {
 	return true
 }
 
-func (a *ControllerOf[T]) reload() {
+func (a *Controller) reload() {
 	if a.Reload != nil {
 		a.Reload()
 	} else {
@@ -407,15 +400,15 @@ func (a *ControllerOf[T]) reload() {
 	}
 }
 
-func (a *ControllerOf[T]) windowHidden() bool {
+func (a *Controller) windowHidden() bool {
 	return a.IsWindowHidden != nil && a.IsWindowHidden()
 }
 
-func (a *ControllerOf[T]) setupOnly() bool {
+func (a *Controller) setupOnly() bool {
 	return a.IsSetupOnly != nil && a.IsSetupOnly()
 }
 
-func (a *ControllerOf[T]) StartEntrance(cold bool) {
+func (a *Controller) StartEntrance(cold bool) {
 	v := a.State
 	v.ColdStartMotion = cold
 	v.PageRun++

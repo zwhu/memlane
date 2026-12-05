@@ -9,7 +9,7 @@ import (
 	"github.com/zwhu/memlane/app/api"
 )
 
-func (c *ControllerOf[T, L]) APIFetcher(scope string) Fetcher[T, L] {
+func (c *Controller) APIFetcher(scope string) Fetcher {
 	searcher := c.Searcher
 	if searcher == nil && c.Client != nil {
 		searcher = c.Client
@@ -28,20 +28,19 @@ func (c *ControllerOf[T, L]) APIFetcher(scope string) Fetcher[T, L] {
 			request.ProjectID = projects[0].ID
 		}
 	}
-	convert, makeClient := c.FromResults, c.ClientFactory
-	return func(ctx context.Context, query string, lanes L, publish func(Publication[T, L])) {
-		p := Publication[T, L]{Sequence: 1, Lanes: lanes, Loaded: true, Done: true}
+	makeClient := c.ClientFactory
+	return func(ctx context.Context, query string, publish func(Publication)) {
+		p := Publication{Sequence: 1, Loaded: true, Done: true}
 		defer func() { publish(p) }()
 		if len(allowed) == 0 {
 			return
 		}
-		var rows []ResultItem
 		client := searcher
 		if client == nil && makeClient != nil {
 			client, p.Err = makeClient()
 		}
 		if p.Err == nil {
-			rows, p.Err = readAPIResults(ctx, client, request, query, allowed)
+			p.Rows, p.Err = readAPIResults(ctx, client, request, query, allowed)
 		}
 		p.Loaded = p.Err == nil
 		if p.Err != nil {
@@ -50,13 +49,10 @@ func (c *ControllerOf[T, L]) APIFetcher(scope string) Fetcher[T, L] {
 				p.Message = "最近内容读取失败：" + p.Err.Error()
 			}
 		}
-		if convert != nil {
-			p.Rows = convert(rows)
-		}
 	}
 }
 
-func readAPIResults(ctx context.Context, client Searcher, request api.SearchRequest, query string, allowed map[string]bool) ([]ResultItem, error) {
+func readAPIResults(ctx context.Context, client Searcher, request api.SearchRequest, query string, allowed map[string]bool) ([]Item, error) {
 	if client == nil {
 		return nil, fmt.Errorf("控制面服务不可用")
 	}
@@ -75,24 +71,23 @@ func readAPIResults(ctx context.Context, client Searcher, request api.SearchRequ
 	return MapSearchResponse(resp, query, allowed), nil
 }
 
-func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets map[string]bool) []ResultItem {
-	var out []ResultItem
+func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets map[string]bool) []Item {
+	var out []Item
 	byDocument := make(map[[2]string]int)
 	for _, row := range resp.Items {
 		i := mapCatalogItem(row.CatalogItem)
-		if !allowedDatasets[i.DatasetID] || i.ID == "" {
+		if !allowedDatasets[i.Dataset] || i.ID == "" {
 			continue
 		}
-		i.UserID = row.UserID
-		if i.IsSession {
-			i.Date = row.LastActivityAt
+		if i.Session != nil {
+			i.Session.User = row.UserID
+			if row.LastActivityAt != "" {
+				i.Date = row.LastActivityAt
+			}
 		}
 		i.SearchMatch = "关键词匹配"
-		if i.Kind == "会话" {
-			i.IsSession = true
-		}
 		if i.SourceDocument != "" {
-			byDocument[[2]string{i.DatasetID, i.SourceDocument}] = len(out)
+			byDocument[[2]string{i.Dataset, i.SourceDocument}] = len(out)
 		}
 		out = append(out, i)
 	}
@@ -106,22 +101,22 @@ func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets ma
 			}
 			continue
 		}
-		i := ResultItem{ID: hit.DocumentID, DatasetID: hit.DatasetID, Kind: "知识片段", SourceDocument: hit.DocumentID,
+		i := Item{ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: "知识片段", SourceDocument: hit.DocumentID,
 			Title: readableCatalogTitle(hit.Title), Preview: hit.Snippet, SearchMatch: "正文/关联命中"}
 		if KeywordMatch(i.Title, i.Preview, query) {
 			i.SearchMatch = "关键词匹配"
 		}
-		byDocument[[2]string{i.DatasetID, i.ID}] = len(out)
+		byDocument[[2]string{i.Dataset, i.ID}] = len(out)
 		out = append(out, i)
 	}
 	return out
 }
 
-func MapRecentResponse(resp api.RecentSearchResponse, allowedDatasets map[string]bool) []ResultItem {
-	var out []ResultItem
+func MapRecentResponse(resp api.RecentSearchResponse, allowedDatasets map[string]bool) []Item {
+	var out []Item
 	for _, row := range resp.RecentItems {
 		i := mapCatalogItem(row)
-		if i.ID != "" && allowedDatasets[i.DatasetID] {
+		if i.ID != "" && allowedDatasets[i.Dataset] {
 			out = append(out, i)
 		}
 	}
@@ -138,7 +133,7 @@ func readableCatalogTitle(s string) string {
 	return s
 }
 
-func mapCatalogItem(row api.CatalogItem) ResultItem {
+func mapCatalogItem(row api.CatalogItem) Item {
 	rawKind := strings.TrimSpace(row.Kind)
 	kind := rawKind
 	switch strings.ToLower(rawKind) {
@@ -167,7 +162,14 @@ func mapCatalogItem(row api.CatalogItem) ResultItem {
 	if title == "" {
 		title = readableCatalogTitle(row.DocName)
 	}
-	return ResultItem{ID: id, ProjectID: row.ProjectID, DatasetID: row.DatasetID, Kind: kind,
-		SourceDocument: row.DocumentID, AgentID: row.AgentID, AgentKind: row.AgentKind, SessionID: row.SessionID,
-		Title: title, Date: row.EffectiveDate, Category: row.Category, IsSession: kind == "会话"}
+	item := Item{
+		ID: id, Dataset: row.DatasetID, Kind: kind,
+		SourceDocument: row.DocumentID, Source: row.SessionID,
+		SourceAgent: row.AgentID, SourceAgentKind: row.AgentKind,
+		Title: title, Date: row.EffectiveDate, CommonCategory: row.CommonCategory,
+	}
+	if kind == "会话" {
+		item.Session = &api.Session{ID: id, Dataset: row.DatasetID, Agent: row.AgentID, AgentKind: row.AgentKind}
+	}
+	return item
 }

@@ -33,14 +33,14 @@ const (
 
 var defaultTokens = kitui.LightTokens()
 
-func (a *ControllerOf[T]) tokens() *kitui.Tokens {
+func (a *Controller) tokens() *kitui.Tokens {
 	if a.Theme != nil {
 		return a.Theme.Tokens()
 	}
 	return defaultTokens
 }
 
-func (a *ControllerOf[T]) pageEnter(c *ui.Context, el ui.Element, key string, run uint64) {
+func (a *Controller) pageEnter(c *ui.Context, el ui.Element, key string, run uint64) {
 	cold := a.State.ColdStartMotion
 	if a.Theme != nil && a.Theme.ReduceMotion() {
 		return
@@ -54,7 +54,7 @@ func (a *ControllerOf[T]) pageEnter(c *ui.Context, el ui.Element, key string, ru
 	}
 }
 
-func (a *ControllerOf[T]) staggerEnter(c *ui.Context, el ui.Element, key string, index int, run uint64, interactive bool) {
+func (a *Controller) staggerEnter(c *ui.Context, el ui.Element, key string, index int, run uint64, interactive bool) {
 	cold := a.State.ColdStartMotion
 	if a.Theme != nil && a.Theme.ReduceMotion() {
 		return

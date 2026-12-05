@@ -4,7 +4,7 @@ import (
 	"time"
 )
 
-func (a *ControllerOf[T]) CachedBuckets(now time.Time) map[string]int {
+func (a *Controller) CachedBuckets(now time.Time) map[string]int {
 	v := a.State
 	if v.V2DayBuckets != nil {
 		return v.V2DayBuckets
@@ -14,7 +14,7 @@ func (a *ControllerOf[T]) CachedBuckets(now time.Time) map[string]int {
 	if v.BucketCache != nil && v.cachedBucketsVersion == v.SnapshotVersion && v.cachedBucketsCount == len(v.Snapshot.Knowledge) && v.cachedBucketsFirstKey == firstKey && v.cachedBucketsLastKey == lastKey && v.cachedBucketsDay == day {
 		return v.BucketCache
 	}
-	v.BucketCache = Buckets(v.Snapshot.Knowledge, func(item T) (string, bool) {
+	v.BucketCache = Buckets(v.Snapshot.Knowledge, func(item Item) (string, bool) {
 		return a.date(item, now.Location())
 	})
 	v.cachedBucketsVersion = v.SnapshotVersion
@@ -25,7 +25,7 @@ func (a *ControllerOf[T]) CachedBuckets(now time.Time) map[string]int {
 	return v.BucketCache
 }
 
-func (a *ControllerOf[T]) CachedHeatmapCells(now, today, start, gridStart time.Time, weeks int, buckets map[string]int) []HeatmapCell {
+func (a *Controller) CachedHeatmapCells(now, today, start, gridStart time.Time, weeks int, buckets map[string]int) []HeatmapCell {
 	v := a.State
 	day := now.Format("2006-01-02")
 	firstKey, lastKey := a.knowledgeBounds(v.Snapshot.Knowledge)
@@ -68,14 +68,14 @@ func (a *ControllerOf[T]) CachedHeatmapCells(now, today, start, gridStart time.T
 	return v.HeatmapCache
 }
 
-func (a *ControllerOf[T]) knowledgeBounds(items []T) (string, string) {
+func (a *Controller) knowledgeBounds(items []Item) (string, string) {
 	if len(items) == 0 {
 		return "", ""
 	}
-	return a.Describe(items[0]).Key(), a.Describe(items[len(items)-1]).Key()
+	return items[0].Key(), items[len(items)-1].Key()
 }
 
-func Buckets[T any](items []T, date func(T) (string, bool)) map[string]int {
+func Buckets(items []Item, date func(Item) (string, bool)) map[string]int {
 	days := make(map[string]int)
 	for _, item := range items {
 		if day, ok := date(item); ok {

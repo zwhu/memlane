@@ -11,7 +11,7 @@ func NewFirstUseKey(clientState, config string, now time.Time) FirstUseKey {
 	return FirstUseKey{clientState, config, now.Format("2006-01-02")}
 }
 
-func (a *ControllerOf[T]) firstUseKey(now time.Time) FirstUseKey {
+func (a *Controller) firstUseKey(now time.Time) FirstUseKey {
 	var clientState, config string
 	if a.FirstUseFiles != nil {
 		clientState, config = a.FirstUseFiles()
@@ -19,7 +19,7 @@ func (a *ControllerOf[T]) firstUseKey(now time.Time) FirstUseKey {
 	return NewFirstUseKey(clientState, config, now)
 }
 
-func (a *ControllerOf[T]) StartFirstUseDaysLoad(now time.Time) {
+func (a *Controller) StartFirstUseDaysLoad(now time.Time) {
 	if a.setupOnly() {
 		return
 	}
@@ -58,7 +58,7 @@ func (a *ControllerOf[T]) StartFirstUseDaysLoad(now time.Time) {
 	}()
 }
 
-func (a *ControllerOf[T]) FirstUseDays(now time.Time) (int, error, bool) {
+func (a *Controller) FirstUseDays(now time.Time) (int, error, bool) {
 	v := a.FirstUse
 	key := a.firstUseKey(now)
 	if v.CachedKey != key {

@@ -10,7 +10,7 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-func (a *ControllerOf[T]) RenderHome(c *ui.Context) {
+func (a *Controller) RenderHome(c *ui.Context) {
 	tok := a.tokens()
 	v := a.State
 	now := time.Now()
@@ -90,10 +90,9 @@ func (a *ControllerOf[T]) RenderHome(c *ui.Context) {
 	})
 	a.RenderFailureDialog(c)
 }
-func (a *ControllerOf[T]) knowledgeRow(c *ui.Context, now time.Time, item T, idx int, prevHovered bool) bool {
+func (a *Controller) knowledgeRow(c *ui.Context, now time.Time, i Item, idx int, prevHovered bool) bool {
 	tok := a.tokens()
 	v := a.State
-	i := a.Describe(item)
 	rowKey := fmt.Sprintf("recent-%d-%s", v.KnowledgeRun, i.Key())
 	row := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Cursor(ui.CursorPointer).
 		Label(i.Title).FillWidth().Justify(ui.Start).AlignItems(ui.Center).
@@ -118,7 +117,7 @@ func (a *ControllerOf[T]) knowledgeRow(c *ui.Context, now time.Time, item T, idx
 	row.Children(func() {
 		ui.Column(c).Size(22, 22).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 			if a.RenderAgentIcon != nil {
-				a.RenderAgentIcon(c, item)
+				a.RenderAgentIcon(c, i)
 			} else {
 				ui.Icon(c, kitui.IconDoc).FontSize(20).TextColor(tok.Text3)
 			}
@@ -126,7 +125,7 @@ func (a *ControllerOf[T]) knowledgeRow(c *ui.Context, now time.Time, item T, idx
 		ui.Column(c).Gap(4).Grow(1).MinWidth(0).Children(func() {
 			// Lock a 2-line title slot height so async title hydration never
 			// stretches the row downward or shifts rows below it.
-			titlePending := i.TitlePending
+			titlePending := a.TitlePending != nil && a.TitlePending(i)
 			ui.Column(c).FillWidth().MinHeight(38).Justify(ui.Center).Children(func() {
 				if titlePending {
 					ui.Column(c).FillWidth().Gap(8).Children(func() {
@@ -137,15 +136,15 @@ func (a *ControllerOf[T]) knowledgeRow(c *ui.Context, now time.Time, item T, idx
 					kitui.InlineMarkdown(c, tok, KnowledgePreview(i.Title), fsBody, 500, 1.45, tok.Text1).MaxLines(2).Tooltip(stripInlineBackticks(KnowledgePreview(i.Title)))
 				}
 			})
-			date, ok := a.date(item, now.Location())
+			date, ok := a.date(i, now.Location())
 			if !ok {
 				date = "来源日期未知"
 			}
 			ui.Row(c).AlignItems(ui.Center).Gap(sp2).Children(func() {
-				source := a.sourceName(item)
+				source := a.sourceName(i)
 				kitui.Text(c, tok, MiddleProjectName(source), homeReadableMeta).Tooltip("所属项目：" + source).MaxLines(1)
 				if a.RenderItemBadges != nil {
-					a.RenderItemBadges(c, item)
+					a.RenderItemBadges(c, i)
 				}
 				kitui.Text(c, tok, date, homeReadableMeta)
 			})
@@ -155,11 +154,11 @@ func (a *ControllerOf[T]) knowledgeRow(c *ui.Context, now time.Time, item T, idx
 			chevColor = tok.Text4
 		}
 		ui.Icon(c, kitui.IconChev).FontSize(13).TextColor(row.AnimateColor("chev-col", chevColor, kitui.Fast)).Shrink(0)
-	}).OnClick(func() { a.openItem(item) })
+	}).OnClick(func() { a.openItem(i) })
 	return hovered
 }
 
-func (a *ControllerOf[T]) RenderKnowledge(c *ui.Context, now time.Time) {
+func (a *Controller) RenderKnowledge(c *ui.Context, now time.Time) {
 	tok := a.tokens()
 	v := a.State
 	rows := a.DisplayedRows(now)
@@ -195,24 +194,23 @@ func (a *ControllerOf[T]) RenderKnowledge(c *ui.Context, now time.Time) {
 	})
 }
 
-func (a *ControllerOf[T]) openItem(item T) {
+func (a *Controller) openItem(item Item) {
 	if a.OpenItem != nil {
 		a.OpenItem(item)
 	} else if a.Router != nil {
-		i := a.Describe(item)
-		if err := a.Router.OpenItem(shell.ItemTarget{ProjectID: i.ProjectID, DatasetID: i.Dataset, ItemID: i.ID,
-			Kind: i.Kind, SourceDocument: i.SourceDocument, Title: i.Title, Date: i.Date, Preview: i.Preview}); err != nil {
+		if err := a.Router.OpenItem(shell.ItemTarget{DatasetID: item.Dataset, ItemID: item.ID,
+			Kind: item.Kind, SourceDocument: item.SourceDocument, Title: item.Title, Date: item.Date, Preview: item.Preview}); err != nil {
 			a.State.Error = a.message(err)
 		}
 	}
 }
 
-func (a *ControllerOf[T]) sourceName(item T) string {
+func (a *Controller) sourceName(item Item) string {
 	if a.SourceName != nil {
 		return a.SourceName(item)
 	}
 	for _, p := range a.projects() {
-		if p.DatasetID == a.Describe(item).Dataset {
+		if p.DatasetID == item.Dataset {
 			return p.Name
 		}
 	}

@@ -8,12 +8,12 @@ import (
 	"github.com/zwhu/memlane/app/api"
 )
 
-type StateOf[T any] struct {
+type State struct {
 	ExpandedEvent, ExpandedReport, CopiedEvent    string
 	ExpandedDetail                                *FailureDetail
 	ExpandedTechOpen                              bool
 	RawLoaded                                     bool
-	Snapshot                                      SnapshotOf[T]
+	Snapshot                                      Snapshot
 	Loaded, Loading                               bool
 	Error                                         string
 	Events                                        []Event
@@ -91,8 +91,8 @@ type FirstUseState struct {
 	Err                error
 	Request            uint64
 }
-type SnapshotOf[T any] struct {
-	Knowledge    []T
+type Snapshot struct {
+	Knowledge    []Item
 	Raw          int
 	MissingDates int
 	RawError     string
@@ -159,22 +159,11 @@ type FailureDetail struct {
 	BoundaryNote    string
 }
 
-type Item struct {
-	ID, ProjectID, Dataset, Kind, Title, Date, Preview, SourceDocument string
-	ReadingState                                                       string
-	TitlePending                                                       bool
-	RecallCount                                                        int
-	Category                                                           string
-}
+type Item = api.Item
 
-func (i Item) Key() string { return i.Dataset + "/" + i.Kind + "/" + i.ID }
-
-type Snapshot = SnapshotOf[Item]
-type State = StateOf[Item]
-
-type Hydration[T any] struct {
+type Hydration struct {
 	FirstUseDays        int
-	Snapshot            SnapshotOf[T]
+	Snapshot            Snapshot
 	Generation          int64
 	TotalKnowledge      int
 	Buckets             map[string]int

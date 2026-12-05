@@ -9,7 +9,7 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-func (a *ControllerOf[T]) RenderActivities(c *ui.Context, now time.Time) {
+func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
 	tok := a.tokens()
 	v := a.State
 	events, loaded, loadError := v.Events, v.ActivityLoaded, v.ActivityError
@@ -178,7 +178,7 @@ func (a *ControllerOf[T]) RenderActivities(c *ui.Context, now time.Time) {
 		})
 	})
 }
-func (a *ControllerOf[T]) activityTabs(c *ui.Context) {
+func (a *Controller) activityTabs(c *ui.Context) {
 	tok := a.tokens()
 	v := a.State
 	selected := 0
@@ -190,9 +190,9 @@ func (a *ControllerOf[T]) activityTabs(c *ui.Context) {
 	})
 }
 
-func (a *ControllerOf[T]) reloadActivity() { a.LoadActivity() }
+func (a *Controller) reloadActivity() { a.LoadActivity() }
 
-func (a *ControllerOf[T]) ActivityProject(event Event) (shell.ProjectRef, bool) {
+func (a *Controller) ActivityProject(event Event) (shell.ProjectRef, bool) {
 	var match shell.ProjectRef
 	found := false
 	for _, p := range a.projects() {
@@ -206,7 +206,7 @@ func (a *ControllerOf[T]) ActivityProject(event Event) (shell.ProjectRef, bool) 
 	return match, found
 }
 
-func (a *ControllerOf[T]) navigateProject(id string) {
+func (a *Controller) navigateProject(id string) {
 	if a.NavigateProject != nil {
 		a.NavigateProject(id)
 	} else if a.Router != nil {

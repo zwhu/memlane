@@ -17,7 +17,7 @@ const (
 )
 
 type (
-	overviewSnapshot   = appoverview.SnapshotOf[Item]
+	overviewSnapshot   = appoverview.Snapshot
 	firstUseState      = appoverview.FirstUseReceipt
 	activityRow        = appoverview.ActivityRow
 	overviewEvent      = appoverview.Event

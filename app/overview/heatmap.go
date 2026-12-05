@@ -8,7 +8,7 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-func (a *ControllerOf[T]) RenderHeatmap(c *ui.Context, now time.Time) {
+func (a *Controller) RenderHeatmap(c *ui.Context, now time.Time) {
 	tok := a.tokens()
 	v := a.State
 	buckets := a.CachedBuckets(now)
@@ -301,7 +301,7 @@ func (a *ControllerOf[T]) RenderHeatmap(c *ui.Context, now time.Time) {
 	})
 }
 
-func (a *ControllerOf[T]) waveElapsed(c *ui.Context, p *ui.Painter, start time.Time, duration time.Duration) (float64, bool) {
+func (a *Controller) waveElapsed(c *ui.Context, p *ui.Painter, start time.Time, duration time.Duration) (float64, bool) {
 	if a.Theme != nil && a.Theme.ReduceMotion() {
 		return 0, false
 	}
