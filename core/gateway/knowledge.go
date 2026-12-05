@@ -38,7 +38,6 @@ type catalogItem struct {
 	AgentKind      string `json:"agent_kind,omitempty"`
 	ContentHash    string `json:"content_hash"`
 	PipelineStatus string `json:"pipeline_status"`
-	location       string
 }
 
 const documentRecallCount = `d.recall_total`
@@ -51,7 +50,7 @@ const commonCategory = `coalesce(json_extract(d.meta_json,'$.common_category'),'
 const documentDay = `-coalesce(CAST(replace(d.effective_date,'-','') AS INTEGER),0)`
 const docFields = `d.dataset_id,d.id,` + documentKind + `,d.title,` + documentName + `,` + documentLabel + `,
   d.effective_date,d.category,` + commonCategory + `,` + documentRecallCount + `,d.created_at,d.updated_at,
-  d.lesson_type,d.state_key,d.session_id,d.content_hash,coalesce(json_extract(d.meta_json,'$.raw_data_location'),''),
+  d.lesson_type,d.state_key,d.session_id,d.content_hash,
   coalesce(json_extract(d.meta_json,'$.pipeline_status'),''),d.agent_id`
 
 const projectField = `CASE WHEN json_extract(ref.value,'$.kind')='common' THEN '' ELSE json_extract(ref.value,'$.project') END`
@@ -60,10 +59,20 @@ func scanCatalog(row rowScanner, tail ...any) (catalogItem, error) {
 	var item catalogItem
 	values := []any{&item.DatasetID, &item.DocID, &item.Kind, &item.Title, &item.DocName, &item.DocLabel,
 		&item.EffectiveDate, &item.Category, &item.CommonCategory, &item.RecallCount, &item.CreatedAt, &item.UpdatedAt,
-		&item.LessonType, &item.StateKey, &item.SessionID, &item.ContentHash, &item.location, &item.PipelineStatus, &item.AgentID, &item.ProjectID}
+		&item.LessonType, &item.StateKey, &item.SessionID, &item.ContentHash, &item.PipelineStatus, &item.AgentID, &item.ProjectID}
 	err := row.Scan(append(values, tail...)...)
 	item.DocumentID = item.DocID
 	return item, err
+}
+
+func readCatalogItems(ctx context.Context, db sqlRead, query string, args []any) ([]catalogItem, error) {
+	items, err := readRows(ctx, db, query, args, func(row rowScanner) (catalogItem, error) {
+		return scanCatalog(row)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return items, backfillCatalogItemAgents(ctx, db, items)
 }
 
 func scanCatalogPage(row rowScanner) (pageRow[catalogItem], error) {
@@ -73,16 +82,13 @@ func scanCatalogPage(row rowScanner) (pageRow[catalogItem], error) {
 }
 
 type knowledgeOptions struct {
-	project, kind, sort, category, day, agent, event string
+	project, kind, sort, category, agent, event string
 }
 
-func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind, day string) {
+func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind string) {
 	q := r.URL.Query()
-	in := knowledgeOptions{project: r.PathValue("id"), kind: kind, sort: q.Get("sort"), category: q.Get("category"),
-		day: day, agent: q.Get("recall_agent_id"), event: q.Get("recall_event_id")}
-	if in.project == "" {
-		in.project = q.Get("project_id")
-	}
+	in := knowledgeOptions{project: projectParam(r, q), kind: kind, sort: q.Get("sort"), category: q.Get("category"),
+		agent: q.Get("recall_agent_id"), event: q.Get("recall_event_id")}
 	if in.sort == "" {
 		in.sort = "date"
 	}
@@ -112,9 +118,6 @@ func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind, day
 			if in.kind == "common" {
 				return ref.Kind != "common"
 			}
-			if in.day != "" {
-				return ref.Kind == "code"
-			}
 			return ref.Kind != "project" || in.project != "" && ref.ProjectID != in.project
 		})
 		if len(refs) == 0 && (in.project != "" || kind == "common") {
@@ -142,15 +145,11 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	if in.kind == "common" {
 		from += " AND d.kind='common'"
 		category, first, second = commonCategory, "d.sort_ts_desc_key", "0"
-	} else if in.day == "" {
+	} else {
 		from += " AND d.kind<>'common'"
 	}
 	if in.sort == "recall" {
 		first, second = "-("+documentRecallCount+")", documentDay
-	}
-	if in.day != "" {
-		from += " AND d.effective_date=?"
-		args = append(args, in.day)
 	}
 	if in.agent != "" {
 		from += ` AND EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=? AND h.event_id=? AND memlane_catalog_identity(h.dataset_id)=memlane_catalog_identity(d.dataset_id) AND memlane_catalog_identity(h.document_id)=memlane_catalog_identity(d.id))`
@@ -184,8 +183,8 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 		args = append(args, in.category)
 	}
 	binding := cursorBinding{Endpoint: r.URL.Path, Dataset: digest(raw), Sort: in.sort,
-		Filter: tupleDigest(in.kind, in.category, in.day, in.agent, in.event)}
-	opts, err := newPageOptions(r, binding)
+		Filter: tupleDigest(in.kind, in.category, "", in.agent, in.event)}
+	opts, err := newPageOptions(r.URL.Query(), binding)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +208,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	// The display order follows the source day. A newly saved memory can belong
 	// to an older day, so expose its identity independently of page position.
 	var latest map[string]string
-	if in.project != "" && in.kind == "knowledge" && in.day == "" && opts.cursor == "" && total > 0 {
+	if in.project != "" && in.kind == "knowledge" && opts.cursor == "" && total > 0 {
 		var id, changedAt, hash string
 		err := db.QueryRowContext(ctx, "SELECT d.id,COALESCE(NULLIF(d.updated_at,''),d.created_at),d.content_hash"+
 			from+" ORDER BY d.sort_ts_desc_key,d.id DESC LIMIT 1", args...).Scan(&id, &changedAt, &hash)
@@ -218,7 +217,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 		}
 		latest = map[string]string{"doc_id": id, "changed_at": changedAt, "content_hash": hash}
 	}
-	return map[string]any{"latest_change": latest, "generation": catalogGeneration, "common_category": in.category, "project_id": in.project, "dataset_id": dataset, "sort": in.sort, "day": in.day,
+	return map[string]any{"latest_change": latest, "generation": catalogGeneration, "common_category": in.category, "project_id": in.project, "dataset_id": dataset, "sort": in.sort, "day": "",
 		"items": result.Items, "next_cursor": result.NextCursor, "prev_cursor": result.PrevCursor,
 		"has_more": result.HasMore, "has_prev": result.HasPrev, "total_filtered": total, "total_count": total,
 		"category_counts": counts, "catalog_version": version}, nil
@@ -302,7 +301,7 @@ func (s *Server) knowledge(w http.ResponseWriter, r *http.Request) {
 		s.recalledKnowledge(w, r)
 		return
 	}
-	s.knowledgePage(w, r, "knowledge", "")
+	s.knowledgePage(w, r, "knowledge")
 }
 
 func (s *Server) recalledKnowledge(w http.ResponseWriter, r *http.Request) {
@@ -396,7 +395,7 @@ func validCommonCategory(category string) bool {
 }
 
 func (s *Server) commonList(w http.ResponseWriter, r *http.Request) {
-	s.knowledgePage(w, r, "common", "")
+	s.knowledgePage(w, r, "common")
 }
 
 func (s *Server) commonConfig(ctx context.Context) (domain.CommonConfig, error) {

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -61,31 +62,6 @@ type Config struct {
 	BridgeTokenFile         string
 }
 
-// registryMutex preserves sync.Locker for registry writers while allowing
-// scan verification to stop waiting when its context expires.
-type registryMutex struct {
-	once sync.Once
-	held chan struct{}
-}
-
-func (m *registryMutex) token() chan struct{} {
-	m.once.Do(func() { m.held = make(chan struct{}, 1) })
-	return m.held
-}
-
-func (m *registryMutex) Lock() { m.token() <- struct{}{} }
-
-func (m *registryMutex) TryLock() bool {
-	select {
-	case m.token() <- struct{}{}:
-		return true
-	default:
-		return false
-	}
-}
-
-func (m *registryMutex) Unlock() { <-m.token() }
-
 type Server struct {
 	anchors             anchorChecker
 	preparedConnections map[string]*codexConnectionPreviewView // guarded by registryMu
@@ -102,7 +78,7 @@ type Server struct {
 	since        time.Time
 	mu           sync.Mutex
 	listener     *loopback
-	registryMu   registryMutex
+	registryMu   sync.Mutex
 	generationMu sync.Mutex
 	commonMu     sync.Mutex
 
@@ -123,9 +99,9 @@ type Server struct {
 	activeDigestProfileID string
 	activeDigestRevision  int
 	activeDigestValue     string
-	reconcileMu           sync.Mutex
-	reconcileNext         time.Time
-	reconcileBackoff      time.Duration
+	// Reconciliation backoff is guarded by generationMu.
+	reconcileNext    time.Time
+	reconcileBackoff time.Duration
 
 	toolGraph      toolGraphCoordinator
 	monitorHistory runtimeMonitorHistory
@@ -248,33 +224,15 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.ConflictReviewInterval < 0 || cfg.ConflictReviewIdleDelay < 0 {
 		return nil, errors.New("gateway limits must be positive")
 	}
-	if cfg.MaxBodyBytes == 0 {
-		cfg.MaxBodyBytes = 4 << 20
-	}
-	if cfg.SearchTimeout == 0 {
-		cfg.SearchTimeout = 15 * time.Second
-	}
-	if cfg.InboxWorkers == 0 {
-		cfg.InboxWorkers = 2
-	}
-	if cfg.InboxPollInterval == 0 {
-		cfg.InboxPollInterval = 2 * time.Second
-	}
-	if cfg.InboxMaxPendingItems == 0 {
-		cfg.InboxMaxPendingItems = 10000
-	}
-	if cfg.InboxMaxPendingBytes == 0 {
-		cfg.InboxMaxPendingBytes = 256 << 20
-	}
-	if cfg.InboxPruneInterval == 0 {
-		cfg.InboxPruneInterval = 64
-	}
-	if cfg.InboxPruneRetention == 0 {
-		cfg.InboxPruneRetention = 24 * time.Hour
-	}
-	if cfg.OutputLanguage == "" {
-		cfg.OutputLanguage = "zh-CN"
-	}
+	cfg.MaxBodyBytes = cmp.Or(cfg.MaxBodyBytes, 4<<20)
+	cfg.SearchTimeout = cmp.Or(cfg.SearchTimeout, 15*time.Second)
+	cfg.InboxWorkers = cmp.Or(cfg.InboxWorkers, 2)
+	cfg.InboxPollInterval = cmp.Or(cfg.InboxPollInterval, 2*time.Second)
+	cfg.InboxMaxPendingItems = cmp.Or(cfg.InboxMaxPendingItems, 10000)
+	cfg.InboxMaxPendingBytes = cmp.Or(cfg.InboxMaxPendingBytes, 256<<20)
+	cfg.InboxPruneInterval = cmp.Or(cfg.InboxPruneInterval, 64)
+	cfg.InboxPruneRetention = cmp.Or(cfg.InboxPruneRetention, 24*time.Hour)
+	cfg.OutputLanguage = cmp.Or(cfg.OutputLanguage, "zh-CN")
 	if cfg.Models == nil {
 		cfg.Models, _ = engine.AsModelController(cfg.Engine)
 	}
@@ -329,130 +287,142 @@ func NewServer(cfg Config) (*Server, error) {
 	return s, nil
 }
 
+type gatewayRoute struct {
+	pattern string
+	handler http.HandlerFunc
+}
+
+func registerRoutes(mux *http.ServeMux, routes []gatewayRoute, prefixes ...string) {
+	for _, route := range routes {
+		method, path, _ := strings.Cut(route.pattern, " ")
+		for _, prefix := range prefixes {
+			mux.HandleFunc(method+" "+prefix+path, route.handler)
+		}
+	}
+}
+
 func (s *Server) routes() http.Handler {
 	const completionPath = "/v1/chat/completions"
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
-	mux.HandleFunc("GET /api/projects/{id}/forgotten", s.listForgotten)
-	mux.HandleFunc("POST /api/projects/{id}/forgotten/{memory_id}/restore", s.restoreForgotten)
-	handle := mux.HandleFunc
-	both := func(method, path string, f http.HandlerFunc) {
-		for _, version := range []string{"/api", "/v1"} {
-			handle(method+" "+version+path, f)
-		}
-	}
-	both("GET", "/health", s.health)
-	both("GET", "/completion/health", s.completionHealth)
-	both("GET", "/capabilities", s.capabilities)
-	both("GET", "/runtime/monitor", s.monitor)
-	both("GET", "/overview/bootstrap", s.overview)
-	both("GET", "/overview/day", unsupportedRoute)
-	both("GET", "/overview/first-memory", s.firstMemory)
-	both("GET", "/projects", s.listProjects)
-	both("GET", "/linkable-datasets", s.listLinkableDatasets)
-	both("GET", "/discovered-workspaces", s.listDiscoveredWorkspaces)
-	both("PUT", "/defaults", s.updateDefaults)
-	both("POST", "/projects", s.createProject)
-	both("GET", "/projects/{id}", s.getProject)
-	both("GET", "/projects/{id}/filtered-captures", s.listFilteredCaptures)
-	both("PATCH", "/projects/{id}", s.updateProject)
-	both("PUT", "/projects/{id}/name", s.updateProject)
-	both("PUT", "/projects/{id}/auto-capture", s.toggleCapture)
-	both("POST", "/projects/{id}/aliases", s.addAlias)
-	both("DELETE", "/projects/{id}", s.deleteProject)
-	both("POST", "/projects/{id}/retry", s.projectRetryHandler(s.inbox.RetryFailed, false))
-	both("POST", "/projects/{id}/retry-failures", s.projectRetryHandler(s.inbox.retryKnownFailures, true))
-	both("POST", "/projects/{id}/reconcile-extractions", s.projectRetryHandler(s.inbox.reconcileUnknownExtractions, true))
-	both("POST", "/projects/{id}/dismiss-extraction-reminder", s.dismissProjectExtractionReminder)
-	both("GET", "/projects/{id}/code-activity", unsupportedRoute)
-	both("POST", "/projects/{id}/code-dataset", unsupportedRoute)
-	both("POST", "/projects/{id}/code-index", unsupportedRoute)
-	both("POST", "/projects/{id}/files/sync", unsupportedRoute)
-	both("GET", "/projects/{id}/files", unsupportedRoute)
-	both("POST", "/projects/{id}/files/{doc_id}/extract", unsupportedRoute)
-	both("GET", "/activity/pipeline-runs", s.listPipelineRuns)
-	handle("PUT /api/projects/{id}/acl", s.projectACL)
-	handle("PUT /api/projects/{id}/acl/{agent_id}", s.projectACL)
-	handle("PUT /v1/projects/{id}/overrides", s.projectACL)
-	handle("DELETE /api/projects/{id}/acl/{agent_id}", s.projectACL)
-	handle("GET /api/knowledge", s.knowledge)
-	handle("GET /v1/knowledge/recall-events", s.recallEvents)
-	handle("GET /v1/knowledge/recalls", s.knowledgeRecalls)
-	handle("GET /v1/knowledge/recall-counts", s.knowledgeRecalls)
-	both("GET", "/projects/{id}/knowledge", s.knowledge)
-	handle("GET /api/knowledge/{ds}/{doc}", s.document)
-	handle("GET /api/knowledge/{ds}/{doc}/body", s.document)
-	handle("DELETE /api/knowledge/{ds}/{doc}", unsupportedRoute)
-	both("GET", "/datasets/{ds}/documents/{doc}", s.document)
-	both("GET", "/datasets/{ds}/documents/{doc}/body", s.document)
-	handle("GET /api/raw-records", s.rawRecords)
-	both("GET", "/projects/{id}/raw-records", s.rawRecords)
-	both("GET", "/projects/{id}/raw-records/sessions/{sid}/children", s.rawRecords)
-	both("GET", "/raw-records/session-history", s.rawSessionHistory)
-	both("GET", "/raw-records/session-message", s.rawSessionMessage)
-	both("DELETE", "/projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup)
-	both("GET", "/projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup)
-	both("POST", "/projects/{id}/raw-records/sessions/{sid}/extract-qa", s.extractArchivedQA)
-	both("GET", "/datasets/{ds}/sessions/{sid}", s.session)
-	handle("GET /api/common", s.commonList)
-	handle("GET /v1/common/knowledge", s.commonList)
-	handle("GET /api/common/{doc}", s.commonDocument)
-	handle("POST /api/common", s.saveCommon)
-	handle("PATCH /api/common/{doc}", s.saveCommon)
-	handle("PUT /api/common/{doc}", s.saveCommon)
-	handle("DELETE /api/common/{doc}", s.deleteCommon)
-	handle("PUT /api/common/acl/{agent_id}", s.commonACL)
-	handle("GET /api/search", s.search)
-	handle("POST /api/search", s.search)
-	handle("GET /v1/search/metadata", s.search)
-	both("GET", "/search/recent", s.searchRecent)
-	both("GET", "/graph", s.graph)
-	both("PUT", "/tool-graph/settings", s.updateToolGraphSettings)
-	both("PUT", "/projects/{id}/tool-graph/settings", s.updateToolGraphSettings)
-	both("GET", "/projects/{id}/tool-graph/preview", s.previewToolGraph)
-	both("POST", "/projects/{id}/tool-graph", s.startToolGraph)
-	both("GET", "/projects/{id}/tool-graph/{operation}", s.toolGraphJob)
-	both("DELETE", "/projects/{id}/tool-graph/{operation}", s.toolGraphJob)
-	both("GET", "/generation", s.generation)
-	both("GET", "/generation/state", s.generation)
-	both("GET", "/projects/{id}/graph", s.graph)
-	handle("GET /v1/raw-records", s.rawRecords)
-	both("GET", "/generation/snapshot", s.generationSnapshot)
-	both("GET", "/generation/agent-models", s.agentModels)
-	both("PUT", "/generation/profiles/{id}", s.saveProfile)
-	handle("POST /api/generation/profiles", s.saveProfile)
-	handle("DELETE /api/generation/profiles/{id}", s.removeProfile)
-	handle("POST /v1/generation/profiles/{id}/delete", s.removeProfile)
-	handle("POST /api/generation/validate", s.validateProfileSync)
-	handle("POST /v1/generation/validations", s.startValidation)
-	handle("GET /v1/generation/validations/{op}", s.generationValidation)
-	handle("DELETE /v1/generation/validations/{op}", s.cancelGenerationValidation)
-	handle("GET /v1/generation/operations/{op}", s.generationOperation)
-	handle("GET /v1/generation/handoffs", s.serveHandoffs)
-	handle("GET /v1/generation/handoffs/{op}", s.serveHandoffs)
-	handle("POST /v1/generation/handoffs", s.activateProfile)
-	handle("POST /api/generation/activate", s.activateProfile)
-	both("PUT", "/generation/next", s.activateProfile)
-	both("GET", "/agents", s.listAgents)
-	both("GET", "/connections", s.listConnections)
-	both("GET", "/connections/{id}/preview", s.previewConnection)
-	both("POST", "/connections/{id}/prepare", s.connectionAction("prepare"))
-	both("POST", "/connections/{id}/activate", s.connectionAction("activate"))
-	both("POST", "/connections/{id}/review", s.reviewConnection)
-	both("POST", "/connections/{id}/repair-trae-hooks", s.connectionAction("repair-trae-hooks"))
-	// Keep operation IDs in their own route namespace, including "preview".
+	registerRoutes(mux, []gatewayRoute{
+		{"GET /health", s.health},
+		{"GET /completion/health", s.completionHealth},
+		{"GET /capabilities", s.capabilities},
+		{"GET /runtime/monitor", s.monitor},
+		{"GET /overview/bootstrap", s.overview},
+		{"GET /overview/day", unsupportedRoute},
+		{"GET /overview/first-memory", s.firstMemory},
+		{"GET /projects", s.listProjects},
+		{"GET /linkable-datasets", s.listLinkableDatasets},
+		{"GET /discovered-workspaces", s.listDiscoveredWorkspaces},
+		{"PUT /defaults", s.updateDefaults},
+		{"POST /projects", s.createProject},
+		{"GET /projects/{id}", s.getProject},
+		{"GET /projects/{id}/filtered-captures", s.listFilteredCaptures},
+		{"PATCH /projects/{id}", s.updateProject},
+		{"PUT /projects/{id}/name", s.updateProject},
+		{"PUT /projects/{id}/auto-capture", s.toggleCapture},
+		{"POST /projects/{id}/aliases", s.addAlias},
+		{"DELETE /projects/{id}", s.deleteProject},
+		{"POST /projects/{id}/retry", s.projectRetryHandler(s.inbox.RetryFailed, false)},
+		{"POST /projects/{id}/retry-failures", s.projectRetryHandler(s.inbox.retryKnownFailures, true)},
+		{"POST /projects/{id}/reconcile-extractions", s.projectRetryHandler(s.inbox.reconcileUnknownExtractions, true)},
+		{"POST /projects/{id}/dismiss-extraction-reminder", s.dismissProjectExtractionReminder},
+		{"GET /projects/{id}/code-activity", unsupportedRoute},
+		{"POST /projects/{id}/code-dataset", unsupportedRoute},
+		{"POST /projects/{id}/code-index", unsupportedRoute},
+		{"POST /projects/{id}/files/sync", unsupportedRoute},
+		{"GET /projects/{id}/files", unsupportedRoute},
+		{"POST /projects/{id}/files/{doc_id}/extract", unsupportedRoute},
+		{"GET /activity/pipeline-runs", s.listPipelineRuns},
+		{"GET /projects/{id}/knowledge", s.knowledge},
+		{"GET /datasets/{ds}/documents/{doc}", s.document},
+		{"GET /datasets/{ds}/documents/{doc}/body", s.document},
+		{"GET /projects/{id}/raw-records", s.rawRecords},
+		{"GET /projects/{id}/raw-records/sessions/{sid}/children", s.rawRecords},
+		{"GET /raw-records/session-history", s.rawSessionHistory},
+		{"GET /raw-records/session-message", s.rawSessionMessage},
+		{"DELETE /projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup},
+		{"GET /projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup},
+		{"POST /projects/{id}/raw-records/sessions/{sid}/extract-qa", s.extractArchivedQA},
+		{"GET /datasets/{ds}/sessions/{sid}", s.session},
+		{"GET /search/recent", s.searchRecent},
+		{"GET /graph", s.graph},
+		{"PUT /tool-graph/settings", s.updateToolGraphSettings},
+		{"PUT /projects/{id}/tool-graph/settings", s.updateToolGraphSettings},
+		{"GET /projects/{id}/tool-graph/preview", s.previewToolGraph},
+		{"POST /projects/{id}/tool-graph", s.startToolGraph},
+		{"GET /projects/{id}/tool-graph/{operation}", s.toolGraphJob},
+		{"DELETE /projects/{id}/tool-graph/{operation}", s.toolGraphJob},
+		{"GET /generation", s.generation},
+		{"GET /generation/state", s.generation},
+		{"GET /projects/{id}/graph", s.graph},
+		{"GET /generation/snapshot", s.generationSnapshot},
+		{"GET /generation/agent-models", s.agentModels},
+		{"PUT /generation/profiles/{id}", s.saveProfile},
+		{"PUT /generation/next", s.activateProfile},
+		{"GET /agents", s.listAgents},
+		{"GET /connections", s.listConnections},
+		{"GET /connections/{id}/preview", s.previewConnection},
+		{"POST /connections/{id}/prepare", s.connectionAction("prepare")},
+		{"POST /connections/{id}/activate", s.connectionAction("activate")},
+		{"POST /connections/{id}/review", s.reviewConnection},
+		{"POST /connections/{id}/repair-trae-hooks", s.connectionAction("repair-trae-hooks")},
+		{"POST /agents", s.connectAgent},
+		{"POST /agents/{id}/retire", s.retireAgent},
+		{"GET /raw-records", s.rawRecords},
+	}, "/api", "/v1")
+	registerRoutes(mux, []gatewayRoute{
+		{"GET /v1/events", s.handleEventsSSE},
+		{"GET /api/projects/{id}/forgotten", s.listForgotten},
+		{"POST /api/projects/{id}/forgotten/{memory_id}/restore", s.restoreForgotten},
+		{"PUT /api/projects/{id}/acl", s.projectACL},
+		{"PUT /api/projects/{id}/acl/{agent_id}", s.projectACL},
+		{"PUT /v1/projects/{id}/overrides", s.projectACL},
+		{"DELETE /api/projects/{id}/acl/{agent_id}", s.projectACL},
+		{"GET /api/knowledge", s.knowledge},
+		{"GET /v1/knowledge/recall-events", s.recallEvents},
+		{"GET /v1/knowledge/recalls", s.knowledgeRecalls},
+		{"GET /v1/knowledge/recall-counts", s.knowledgeRecalls},
+		{"GET /api/knowledge/{ds}/{doc}", s.document},
+		{"GET /api/knowledge/{ds}/{doc}/body", s.document},
+		{"DELETE /api/knowledge/{ds}/{doc}", unsupportedRoute},
+		{"GET /api/common", s.commonList},
+		{"GET /v1/common/knowledge", s.commonList},
+		{"GET /api/common/{doc}", s.commonDocument},
+		{"POST /api/common", s.saveCommon},
+		{"PATCH /api/common/{doc}", s.saveCommon},
+		{"PUT /api/common/{doc}", s.saveCommon},
+		{"DELETE /api/common/{doc}", s.deleteCommon},
+		{"PUT /api/common/acl/{agent_id}", s.commonACL},
+		{"GET /api/search", s.search},
+		{"POST /api/search", s.search},
+		{"GET /v1/search/metadata", s.search},
+		{"POST /api/generation/profiles", s.saveProfile},
+		{"DELETE /api/generation/profiles/{id}", s.removeProfile},
+		{"POST /v1/generation/profiles/{id}/delete", s.removeProfile},
+		{"POST /api/generation/validate", s.validateProfileSync},
+		{"POST /v1/generation/validations", s.startValidation},
+		{"GET /v1/generation/validations/{op}", s.generationValidation},
+		{"DELETE /v1/generation/validations/{op}", s.cancelGenerationValidation},
+		{"GET /v1/generation/operations/{op}", s.generationOperation},
+		{"GET /v1/generation/handoffs", s.serveHandoffs},
+		{"GET /v1/generation/handoffs/{op}", s.serveHandoffs},
+		{"POST /v1/generation/handoffs", s.activateProfile},
+		{"POST /api/generation/activate", s.activateProfile},
+		{"GET /api/agents/conflicts", unsupportedRoute},
+		{"POST /api/agents/conflicts", unsupportedRoute},
+		{"POST /ingest", s.agentOnly(s.ingest)},
+		{"POST /recall", s.agentOnly(s.recall)},
+		{"POST /session-end", s.agentOnly(s.sessionEnd)},
+	}, "")
+
+	// Keep operation IDs in their own namespace, including "preview".
 	operations := http.NewServeMux()
-	for _, version := range []string{"/api", "/v1"} {
-		operations.HandleFunc("GET "+version+"/connections/operations/{op}", s.getConnectionOperation)
-		operations.HandleFunc("POST "+version+"/connections/operations/{op}/reconcile", s.reconcileConnectionOperation)
-	}
-	both("POST", "/agents", s.connectAgent)
-	both("POST", "/agents/{id}/retire", s.retireAgent)
-	handle("GET /api/agents/conflicts", unsupportedRoute)
-	handle("POST /api/agents/conflicts", unsupportedRoute)
-	handle("POST /ingest", s.agentOnly(s.ingest))
-	handle("POST /recall", s.agentOnly(s.recall))
-	handle("POST /session-end", s.agentOnly(s.sessionEnd))
+	registerRoutes(operations, []gatewayRoute{
+		{"GET /connections/operations/{op}", s.getConnectionOperation},
+		{"POST /connections/operations/{op}/reconcile", s.reconcileConnectionOperation},
+	}, "/api", "/v1")
 	if s.cfg.CompletionHandler != nil {
 		mux.Handle(completionPath, s.cfg.CompletionHandler)
 	}
@@ -659,7 +629,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Unlock()
 	if l == nil {
 		s.events.Close()
-		return errors.Join(s.stopActiveValidations(ctx), s.inbox.Stop(ctx))
+		return errors.Join(waitActiveValidations(ctx, s.beginValidationShutdown()), s.inbox.Stop(ctx))
 	}
 	return s.shutdown(ctx, l)
 }
@@ -677,7 +647,7 @@ func (s *Server) shutdown(ctx context.Context, l *loopback) error {
 	s.events.Close()
 	active := s.beginValidationShutdown()
 	httpErr := l.http.Shutdown(ctx)
-	valErr := s.waitActiveValidations(ctx, active)
+	valErr := waitActiveValidations(ctx, active)
 	inboxErr := s.inbox.Stop(ctx)
 	l.cancel()
 	if l.anchorDone != nil {

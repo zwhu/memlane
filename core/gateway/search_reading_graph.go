@@ -26,7 +26,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	in := searchInput{Query: q.Get("q"), Filter: q.Get("filter"), ProjectID: q.Get("project_id"), DatasetID: q.Get("dataset_id"),
 		Limit: parseLimit(q.Get("limit"), 30, 50), Semantic: parseBool(q.Get("semantic"))}
-	if r.Method == http.MethodPost && !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if r.Method == http.MethodPost && !s.decodeBody(w, r, &in) {
 		return
 	}
 	if in.Filter == "" {
@@ -197,12 +197,9 @@ func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, 
 	case "raw":
 		query += " AND d.kind='file'"
 	}
-	items, err := readRows(ctx, db, query+" ORDER BY d.sort_ts_desc_key,d.dataset_id,d.id LIMIT ?3",
-		[]any{string(raw), in.Query, in.Limit}, func(row rowScanner) (catalogItem, error) { return scanCatalog(row) })
+	items, err := readCatalogItems(ctx, db, query+" ORDER BY d.sort_ts_desc_key,d.dataset_id,d.id LIMIT ?3",
+		[]any{string(raw), in.Query, in.Limit})
 	if err != nil {
-		return nil, nil, err
-	}
-	if err := backfillCatalogItemAgents(ctx, db, items); err != nil {
 		return nil, nil, err
 	}
 	sessions := []rawItem{}
@@ -324,8 +321,9 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	id := firstNonEmptyString(r.PathValue("id"), r.URL.Query().Get("project_id"))
-	ds := r.URL.Query().Get("dataset_id")
+	q := r.URL.Query()
+	id := firstNonEmptyString(r.PathValue("id"), q.Get("project_id"))
+	ds := q.Get("dataset_id")
 	if id != "" {
 		p, err := s.store.GetProject(ctx, id)
 		if writeDomainError(w, err) {
@@ -338,15 +336,10 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	managed, err := s.store.IsManagedProjectDataset(ctx, ds)
-	if writeDomainError(w, err) {
+	if writeDomainError(w, s.managedDataset(ctx, ds)) {
 		return
 	}
-	if !managed {
-		writeDomainError(w, domain.ErrForbidden)
-		return
-	}
-	out, err := s.cfg.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: ds}, Filter: r.URL.Query().Get("filter")})
+	out, err := s.cfg.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: ds}, Filter: q.Get("filter")})
 	if writeEngineError(w, err) {
 		return
 	}

@@ -5,10 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"iter"
 	"net/http"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -58,7 +58,7 @@ const rawSessionColumns = `x.dataset_id,project_id,'session','','',x.session_id,
 	x.sort_ts_desc_key AS k1,0 AS k2,json_array(x.dataset_id,x.user_id,x.agent_id) AS k3,x.session_id AS k4`
 
 func (s *Server) rawSessions() string {
-	return "SELECT " + rawSessionColumns + " FROM " + s.rawDirectory() + " x"
+	return "SELECT " + rawSessionColumns + " FROM " + s.store.RawSessionDirectory() + " x"
 }
 
 const rawDocuments = `SELECT x.dataset_id,project_id,'document',x.id,x.id,x.session_id,'',x.agent_id,
@@ -69,10 +69,10 @@ const rawDocuments = `SELECT x.dataset_id,project_id,'document',x.id,x.id,x.sess
 	FROM memories x`
 
 func scanRaw(row rowScanner) (pageRow[rawItem], error) {
-	return scanRawWithPrefix(row, nil)
+	return scanRawWithPrefix(row)
 }
 
-func scanRawWithPrefix(row rowScanner, prefix []any) (pageRow[rawItem], error) {
+func scanRawWithPrefix(row rowScanner, prefix ...any) (pageRow[rawItem], error) {
 	var i rawItem
 	var k pageKey
 	err := row.Scan(append(prefix, &i.DatasetID, &i.ProjectID, &i.Kind, &i.DocID, &i.DocumentID, &i.SessionID, &i.UserID, &i.AgentID,
@@ -87,39 +87,45 @@ func scanRawWithPrefix(row rowScanner, prefix []any) (pageRow[rawItem], error) {
 	return pageRow[rawItem]{i, k}, err
 }
 
-func (s *Server) sessionHistoryReader() engine.SessionHistoryReader {
-	if reader, ok := engine.AsSessionHistoryReader(s.cfg.Engine); ok {
-		return reader
-	}
-	return nil
+func scanRawItem(row rowScanner) (rawItem, error) {
+	pageRow, err := scanRaw(row)
+	return pageRow.item, err
 }
 
-func hydratedSessionInfo(sessions map[engine.SessionRef]engine.SessionCacheInfo, ref engine.SessionRef) (engine.SessionCacheInfo, bool) {
-	if info, ok := sessions[ref]; ok {
-		return info, true
+func (item rawItem) sessionRef() engine.SessionRef {
+	return engine.SessionRef{DatasetID: item.DatasetID, UserID: item.UserID, SessionID: item.SessionID}
+}
+
+func (s *Server) sessionHistoryReader() engine.SessionHistoryReader {
+	reader, _ := engine.AsSessionHistoryReader(s.cfg.Engine)
+	return reader
+}
+
+func rawItemsWithPreviews(items []rawItem) iter.Seq[*rawItem] {
+	return func(yield func(*rawItem) bool) {
+		for i := range items {
+			if !yield(&items[i]) {
+				return
+			}
+		}
+		for i := range items {
+			for j := range items[i].ChildrenPreview {
+				if !yield(&items[i].ChildrenPreview[j]) {
+					return
+				}
+			}
+		}
 	}
-	ref.DatasetID = "" // Cognee returns cache keys without a dataset ID.
-	info, ok := sessions[ref]
-	return info, ok
 }
 
 func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attempted bool, ready bool) {
 	reader := s.sessionHistoryReader()
 	refs := make([]engine.SessionRef, 0, len(items))
-	collectRefs := func(list []rawItem) {
-		for _, item := range list {
-			if item.Archived {
-				ready = true
-			}
-			if item.Kind == "session" && !item.Archived && item.UserID != "" && item.SessionID != "" {
-				refs = append(refs, engine.SessionRef{DatasetID: item.DatasetID, UserID: item.UserID, SessionID: item.SessionID})
-			}
-		}
-	}
-	collectRefs(items)
-	for i := range items {
-		if len(items[i].ChildrenPreview) > 0 {
-			collectRefs(items[i].ChildrenPreview)
+	for item := range rawItemsWithPreviews(items) {
+		if item.Archived {
+			ready = true
+		} else if item.Kind == "session" && item.UserID != "" && item.SessionID != "" {
+			refs = append(refs, item.sessionRef())
 		}
 	}
 	if len(refs) == 0 || reader == nil {
@@ -129,27 +135,15 @@ func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attem
 	if err != nil {
 		return true, ready
 	}
-	apply := func(list []rawItem) {
-		for i := range list {
-			if list[i].Kind != "session" || list[i].Archived {
-				continue
-			}
-			info, ok := hydratedSessionInfo(hydrated, engine.SessionRef{DatasetID: list[i].DatasetID, UserID: list[i].UserID, SessionID: list[i].SessionID})
-			if !ok {
-				continue
-			}
-			list[i].MsgCount = info.MsgCount
-			list[i].ToolCalls = info.ToolCalls
-			if label := strings.TrimSpace(info.Label); label != "" {
-				list[i].Label = label
-				list[i].Title = label
-			}
+	for item := range rawItemsWithPreviews(items) {
+		if item.Kind != "session" || item.Archived {
+			continue
 		}
-	}
-	apply(items)
-	for i := range items {
-		if len(items[i].ChildrenPreview) > 0 {
-			apply(items[i].ChildrenPreview)
+		if info, ok := hydrated[item.sessionRef()]; ok {
+			item.MsgCount, item.ToolCalls = info.MsgCount, info.ToolCalls
+			if label := strings.TrimSpace(info.Label); label != "" {
+				item.Label, item.Title = label, label
+			}
 		}
 	}
 	return true, true
@@ -157,10 +151,7 @@ func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attem
 
 func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	project, parent, kind := r.PathValue("id"), r.PathValue("sid"), q.Get("kind")
-	if project == "" {
-		project = q.Get("project_id")
-	}
+	project, parent, kind := projectParam(r, q), r.PathValue("sid"), q.Get("kind")
 	if kind == "" {
 		kind = "all"
 	}
@@ -234,7 +225,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		opts, err := newPageOptions(r, cursorBinding{Endpoint: r.URL.Path, Dataset: tupleDigest(cursorDatasets...), Sort: "date",
+		opts, err := newPageOptions(q, cursorBinding{Endpoint: r.URL.Path, Dataset: tupleDigest(cursorDatasets...), Sort: "date",
 			Filter: tupleDigest(kind, parent, q.Get("user_id"), q.Get("agent_id"))})
 		if err != nil {
 			return err
@@ -312,17 +303,6 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		"items": entries, "next_cursor": out.NextCursor, "has_more": out.HasMore})
 }
 
-func parseNonNegativeInt(raw string) (int, error) {
-	if strings.TrimSpace(raw) == "" {
-		return 0, nil
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < 0 {
-		return 0, domain.ErrInvalidArgument
-	}
-	return n, nil
-}
-
 func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent string) (rawItem, error) {
 	base := s.rawSessions() + " CROSS JOIN (SELECT '' AS project_id) WHERE memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(?) AND x.session_id=?"
 	query, args := base, []any{ds, sid}
@@ -334,15 +314,15 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 		query += " AND x.agent_id=?"
 		args = append(args, agent)
 	}
-	rows, err := readRows(ctx, s.store.Reader(), query+" ORDER BY x.user_id,x.agent_id LIMIT 2", args, scanRaw)
+	rows, err := readRows(ctx, s.store.Reader(), query+" ORDER BY x.user_id,x.agent_id LIMIT 2", args, scanRawItem)
 	if err != nil {
 		return rawItem{}, err
 	}
-	if len(rows) > 1 && rows[0].item.Archived {
+	if len(rows) > 1 && rows[0].Archived {
 		return rawItem{}, domain.ErrConflict
 	}
 	if len(rows) > 0 {
-		return rows[0].item, nil
+		return rows[0], nil
 	}
 	// A knowledge document may still carry the official owner instead of
 	// the authenticated host subject. Map only when the directory proves the
@@ -358,12 +338,12 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 			return rawItem{}, err
 		}
 		rows, err = readRows(ctx, s.store.Reader(), base+" AND x.archived=1 AND (?='' OR x.agent_id=?) LIMIT 2",
-			[]any{ds, sid, catalogAgent, catalogAgent}, scanRaw)
+			[]any{ds, sid, catalogAgent, catalogAgent}, scanRawItem)
 		if err != nil {
 			return rawItem{}, err
 		}
 		if len(rows) == 1 {
-			return rows[0].item, nil
+			return rows[0], nil
 		}
 		if len(rows) > 1 {
 			return rawItem{}, domain.ErrConflict
@@ -402,21 +382,15 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	if strings.TrimSpace(sess.AgentID) == "" {
-		single := []rawItem{sess}
-		if agentErr := backfillRawSessionAgents(ctx, s.store.Reader(), single); agentErr != nil {
-			writeDomainError(w, agentErr)
-			return
-		}
-		sess.AgentID = single[0].AgentID
-		sess.AgentKind = single[0].AgentKind
+	items := []rawItem{sess}
+	if writeDomainError(w, backfillRawSessionAgents(ctx, s.store.Reader(), items)) {
+		return
 	}
+	sess = items[0]
 	history := engine.SessionHistoryResult{
 		QAs:    []engine.SessionQA{},
 		Traces: []engine.SessionTrace{},
 	}
-	historyAvailable := false
-	historyMissingReason := "expired_or_missing"
 	reader := s.sessionHistoryReader()
 	var historyCursor string
 	if sess.Archived {
@@ -426,7 +400,6 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 			writeDomainError(w, readErr)
 			return
 		}
-		historyAvailable = history.MsgCount > 0 || history.ToolCalls > 0
 	} else if q.Get("history_cursor") != "" {
 		writeDomainError(w, domain.ErrNotFound)
 		return
@@ -447,17 +420,13 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		}
 		if readErr == nil {
 			history = readResult
-			if history.MsgCount > 0 || history.ToolCalls > 0 || len(history.QAs) > 0 || len(history.Traces) > 0 {
-				historyAvailable = true
-				historyMissingReason = ""
-			}
 		}
 	}
 
 	var parentLabel string
 	var parentInScope bool
 	if sess.Archived && sess.ParentSessionID != "" {
-		parentInScope = s.store.Reader().QueryRowContext(ctx, "SELECT archive_title FROM "+s.rawDirectory()+
+		parentInScope = s.store.Reader().QueryRowContext(ctx, "SELECT archive_title FROM "+s.store.RawSessionDirectory()+
 			" WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND agent_id=? AND user_id=?",
 			ds, sess.ParentSessionID, sess.AgentID, sess.UserID).Scan(&parentLabel) == nil
 	} else if sess.ParentSessionID != "" {
@@ -472,7 +441,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		if parentUserID != "" && reader != nil {
 			parentRef := engine.SessionRef{DatasetID: ds, UserID: parentUserID, SessionID: sess.ParentSessionID}
 			if parentInfo, err := reader.HydrateSessionsFromCache(ctx, []engine.SessionRef{parentRef}); err == nil {
-				info, _ := hydratedSessionInfo(parentInfo, parentRef)
+				info := parentInfo[parentRef]
 				parentLabel = strings.TrimSpace(info.Label)
 			}
 		}
@@ -486,11 +455,8 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 			childQuery += " AND x.agent_id=? AND x.user_id=?"
 			childArgs = append(childArgs, sess.AgentID, sess.UserID)
 		}
-		if rows, err := readRows(ctx, s.store.Reader(), childQuery+" ORDER BY k1,k3,k4 LIMIT 50", childArgs, scanRaw); err == nil {
-			subagents = make([]rawItem, 0, len(rows))
-			for _, child := range rows {
-				subagents = append(subagents, child.item)
-			}
+		if children, err := readRows(ctx, s.store.Reader(), childQuery+" ORDER BY k1,k3,k4 LIMIT 50", childArgs, scanRawItem); err == nil {
+			subagents = children
 			if writeDomainError(w, backfillRawSessionAgents(ctx, s.store.Reader(), subagents)) {
 				return
 			}
@@ -517,13 +483,9 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	if user != "" && user != sess.UserID && sess.Archived {
 		responseUser = user
 	}
-	if agentID := strings.TrimSpace(sess.AgentID); agentID != "" && strings.TrimSpace(sess.AgentKind) == "" {
-		kinds, kindErr := lookupAgentKinds(ctx, s.store.Reader(), []string{agentID})
-		if kindErr != nil {
-			writeDomainError(w, kindErr)
-			return
-		}
-		sess.AgentKind = kinds[agentID]
+	historyAvailable := history.MsgCount > 0 || history.ToolCalls > 0
+	if !sess.Archived {
+		historyAvailable = historyAvailable || len(history.QAs) > 0 || len(history.Traces) > 0
 	}
 	resp := map[string]any{
 		"session_id":        sess.SessionID,
@@ -558,8 +520,8 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		"parent_label":      parentLabel,
 		"subagents":         subagents,
 	}
-	if !historyAvailable && historyMissingReason != "" {
-		resp["history_missing_reason"] = historyMissingReason
+	if !historyAvailable {
+		resp["history_missing_reason"] = "expired_or_missing"
 	}
 	writeJSON(w, 200, resp)
 }
@@ -585,22 +547,14 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) rawSessionSearch(ctx context.Context, db sqlRead, scope string, args []any, limit int) ([]rawItem, error) {
-	rows, err := readRows(ctx, db, s.rawSessions()+scope+" AND x.auxiliary_kind<>'codex_title' ORDER BY k1,k3,k4 LIMIT ?", append(args, limit), scanRaw)
+	items, err := readRows(ctx, db, s.rawSessions()+scope+" AND x.auxiliary_kind<>'codex_title' ORDER BY k1,k3,k4 LIMIT ?", append(args, limit), scanRawItem)
 	if err != nil {
 		return nil, err
 	}
-	items := make([]rawItem, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, row.item)
-	}
-	if err := backfillRawSessionAgents(ctx, db, items); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return items, backfillRawSessionAgents(ctx, db, items)
 }
 
 func lookupUniquePrincipalAgents(ctx context.Context, db sqlRead) (map[string]string, error) {
-	byPrincipal := make(map[string][]string)
 	type rowData struct {
 		id, principalID string
 	}
@@ -613,22 +567,17 @@ func lookupUniquePrincipalAgents(ctx context.Context, db sqlRead) (map[string]st
 	if err != nil {
 		return nil, err
 	}
+	out := make(map[string]string, len(rows))
 	for _, r := range rows {
-		id := strings.TrimSpace(r.id)
-		key := domain.CanonicalUUID(r.principalID)
-		if id == "" || key == "" {
+		id, principal := strings.TrimSpace(r.id), domain.CanonicalUUID(r.principalID)
+		if id == "" || principal == "" {
 			continue
 		}
-		byPrincipal[key] = append(byPrincipal[key], id)
-	}
-	out := make(map[string]string, len(byPrincipal))
-	for key, ids := range byPrincipal {
-		// Only map when the principal belongs to strictly one registered agent
-		// across both active and retired/archived records, preventing historical
-		// sessions of a retired agent from being misattributed to a newer active one.
-		if len(ids) == 1 {
-			out[key] = ids[0]
+		// Retired and archived agents also count when deciding whether the owner is unique.
+		if _, seen := out[principal]; seen {
+			id = ""
 		}
+		out[principal] = id
 	}
 	return out, nil
 }
@@ -686,17 +635,10 @@ type sessionAgentFields struct {
 
 func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) error {
 	var sources []sessionAgentFields
-	collect := func(list []rawItem) {
-		for i := range list {
-			item := &list[i]
-			if item.Kind == "session" {
-				sources = append(sources, sessionAgentFields{item.DatasetID, item.SessionID, item.UserID, &item.AgentID, &item.AgentKind})
-			}
+	for item := range rawItemsWithPreviews(items) {
+		if item.Kind == "session" {
+			sources = append(sources, sessionAgentFields{item.DatasetID, item.SessionID, item.UserID, &item.AgentID, &item.AgentKind})
 		}
-	}
-	collect(items)
-	for i := range items {
-		collect(items[i].ChildrenPreview)
 	}
 	return backfillSourceAgents(ctx, db, sources, false)
 }

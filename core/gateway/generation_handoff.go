@@ -57,23 +57,18 @@ func (s *Server) applyConfigWithEvidence(ctx context.Context, p domain.Generatio
 		cfg["max_concurrent_requests"] = *p.MaxConcurrentRequests
 	}
 	if p.Provider == "ollama" {
-		if len(frozenEvidence) > 0 {
-			cfg["ollama_schema_evidence"] = maps.Clone(frozenEvidence)
-		} else {
-			evidence, err := s.latestOllamaSchemaEvidence(ctx, p.Digest)
+		evidence := maps.Clone(frozenEvidence)
+		if len(evidence) == 0 {
+			evidence, err = s.store.OllamaSchemaEvidence(ctx, p.Digest)
 			if err != nil {
 				return nil, "", err
 			}
-			if len(evidence) > 0 {
-				cfg["ollama_schema_evidence"] = evidence
-			}
+		}
+		if len(evidence) > 0 {
+			cfg["ollama_schema_evidence"] = evidence
 		}
 	}
 	return cfg, key, nil
-}
-
-func (s *Server) latestOllamaSchemaEvidence(ctx context.Context, digest string) (map[string]string, error) {
-	return s.store.OllamaSchemaEvidence(ctx, digest)
 }
 
 type handoffStoredPayload struct {
@@ -173,7 +168,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in profileSelection
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return
 	}
 	if in.Profile != nil && r.Pattern == "PUT /v1/generation/next" {
@@ -211,7 +206,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 409, "operation_id_conflict", "handoff operation already recorded")
 			return
 		}
-		if existing.Status == "result_unknown" || existing.Status == "applying" {
+		if isPendingGenerationHandoff(existing) {
 			s.reconcileHandoffsLocked(ctx, true)
 			if refreshed, refreshErr := s.store.GetGenerationHandoff(ctx, op); refreshErr == nil {
 				existing = refreshed
@@ -244,11 +239,8 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Reload prior state if reconciliation just committed a different active profile.
-		prior, err = s.store.GetGenerationConfiguration(ctx)
+		prior, err = s.generationStateAt(ctx, in.ExpectedRevision)
 		if writeDomainError(w, err) {
-			return
-		}
-		if writeDomainError(w, checkGenerationRevision(prior, in.ExpectedRevision)) {
 			return
 		}
 	}
@@ -275,20 +267,13 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 	case res.OperationID != "" && res.OperationID != op:
 		receipt.Status, receipt.Reason = "result_unknown", "operation_receipt_mismatch"
 	default:
-		err = s.store.SetActiveGeneration(persist, p.ProfileID, p.Revision)
-		if err == nil {
-			err = s.clearStartupModelError(persist)
+		appliedDigest := safeModelDigest(res.ModelDigest, key)
+		if appliedDigest == "" {
+			appliedDigest, _ = computeApplyModelDigest(cfg)
 		}
+		err = s.commitActiveProfile(persist, &receipt, storedPayload, appliedDigest)
 		if err == nil {
-			appliedDigest := safeModelDigest(res.ModelDigest, key)
-			if appliedDigest == "" {
-				appliedDigest, _ = computeApplyModelDigest(cfg)
-			}
-			storedPayload.AppliedModelDigest = appliedDigest
-			receipt.PayloadJSON = encodeHandoffPayload(storedPayload)
-			receipt.Status, receipt.ActiveCommitted = "applied", true
-			s.freezeActiveDigest(p.ProfileID, p.Revision, appliedDigest)
-			s.PublishEvent("generation_updated", "", "")
+			s.publishActiveProfile(receipt, appliedDigest)
 		} else {
 			receipt.Status, receipt.Reason = "result_unknown", "active_commit_failed"
 		}
@@ -450,7 +435,7 @@ func (s *Server) freezeActiveDigest(profileID string, revision int, modelDigest 
 func (s *Server) frozenActiveDigest(profileID string, revision int) string {
 	s.activeDigestMu.Lock()
 	defer s.activeDigestMu.Unlock()
-	if s.activeDigestProfileID == profileID && s.activeDigestRevision == revision && s.activeDigestValue != "" {
+	if s.activeDigestProfileID == profileID && s.activeDigestRevision == revision {
 		return s.activeDigestValue
 	}
 	return ""
@@ -644,33 +629,16 @@ func (s *Server) latestPendingHandoff(ctx context.Context) (domain.GenerationHan
 }
 
 func (s *Server) resetReconcileBackoff() {
-	s.reconcileMu.Lock()
 	s.reconcileNext = time.Time{}
 	s.reconcileBackoff = 0
-	s.reconcileMu.Unlock()
 }
 
 func (s *Server) advanceReconcileBackoff() {
-	s.reconcileMu.Lock()
-	defer s.reconcileMu.Unlock()
-	if s.reconcileBackoff <= 0 {
-		s.reconcileBackoff = time.Second
-	} else {
-		s.reconcileBackoff = min(s.reconcileBackoff*2, 15*time.Second)
-	}
+	s.reconcileBackoff = min(max(s.reconcileBackoff*2, time.Second), 15*time.Second)
 	s.reconcileNext = time.Now().Add(s.reconcileBackoff)
 }
 
-func (s *Server) handoffReconcileDeferred() bool {
-	s.reconcileMu.Lock()
-	defer s.reconcileMu.Unlock()
-	return time.Now().Before(s.reconcileNext)
-}
-
 func (s *Server) maybeReconcileHandoffs(ctx context.Context, force bool) {
-	if s.cfg.Models == nil || !force && s.handoffReconcileDeferred() {
-		return
-	}
 	if !s.generationMu.TryLock() {
 		return
 	}
@@ -679,7 +647,7 @@ func (s *Server) maybeReconcileHandoffs(ctx context.Context, force bool) {
 }
 
 func (s *Server) reconcileHandoffsLocked(ctx context.Context, force bool) {
-	if s.cfg.Models == nil || !force && s.handoffReconcileDeferred() {
+	if s.cfg.Models == nil || !force && time.Now().Before(s.reconcileNext) {
 		return
 	}
 	rows, err := s.store.ListGenerationHandoffs(ctx)
@@ -755,7 +723,7 @@ func (s *Server) reconcileRegisteredHandoff(caller context.Context, row domain.G
 				return false
 			}
 		}
-		return s.commitReconciledApplied(ctx, &row, stored, targetDigest, monitorUnix(time.Now()))
+		return s.commitReconciledApplied(ctx, row, stored, targetDigest)
 	}
 	// An old digest can also mean the engine is still draining. Reuse the exact operation.
 	res, err := s.applyRegisteredHandoff(ctx, engine.ApplyModelRequest{
@@ -776,7 +744,7 @@ func (s *Server) reconcileRegisteredHandoff(caller context.Context, row domain.G
 	if err != nil || !status.OK || status.ModelDigest != appliedDigest {
 		return false
 	}
-	return s.commitReconciledApplied(ctx, &row, stored, appliedDigest, monitorUnix(time.Now()))
+	return s.commitReconciledApplied(ctx, row, stored, appliedDigest)
 }
 
 func handoffRejectionReason(err error) string {
@@ -787,24 +755,30 @@ func handoffRejectionReason(err error) string {
 	return "model_apply_failed"
 }
 
-func (s *Server) commitReconciledApplied(ctx context.Context, row *domain.GenerationHandoff, stored handoffStoredPayload, appliedDigest string, now float64) bool {
+func (s *Server) commitActiveProfile(ctx context.Context, row *domain.GenerationHandoff, stored handoffStoredPayload, modelDigest string) error {
 	if err := s.store.SetActiveGeneration(ctx, row.ProfileID, row.ProfileRevision); err != nil {
-		return false
+		return err
 	}
 	if err := s.clearStartupModelError(ctx); err != nil {
-		return false
+		return err
 	}
-	stored.AppliedModelDigest = appliedDigest
+	stored.AppliedModelDigest = modelDigest
 	row.PayloadJSON = encodeHandoffPayload(stored)
-	row.Status = "applied"
-	row.Reason = ""
-	row.ActiveCommitted = true
-	row.EndedAt = now
-	if err := s.store.UpsertGenerationHandoff(ctx, *row); err != nil {
+	row.Status, row.Reason, row.ActiveCommitted = "applied", "", true
+	return nil
+}
+
+func (s *Server) publishActiveProfile(row domain.GenerationHandoff, digest string) {
+	s.freezeActiveDigest(row.ProfileID, row.ProfileRevision, digest)
+	s.PublishEvent("generation_updated", "", "")
+}
+
+func (s *Server) commitReconciledApplied(ctx context.Context, row domain.GenerationHandoff, stored handoffStoredPayload, appliedDigest string) bool {
+	row.EndedAt = monitorUnix(time.Now())
+	if s.commitActiveProfile(ctx, &row, stored, appliedDigest) != nil || s.store.UpsertGenerationHandoff(ctx, row) != nil {
 		return false
 	}
-	s.freezeActiveDigest(row.ProfileID, row.ProfileRevision, appliedDigest)
-	s.PublishEvent("generation_updated", "", "")
+	s.publishActiveProfile(row, appliedDigest)
 	return true
 }
 

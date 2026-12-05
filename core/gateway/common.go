@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -34,7 +35,7 @@ type commonInput struct {
 
 func (s *Server) saveCommon(w http.ResponseWriter, r *http.Request) {
 	var in commonInput
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return
 	}
 	s.commonMu.Lock()
@@ -200,10 +201,7 @@ func (s *Server) ingestCommonDoc(ctx context.Context, scope engine.Scope, key, c
 	if err != nil {
 		return "", err
 	}
-	doc := result.DocumentID
-	if doc == "" {
-		doc = result.EntryID
-	}
+	doc := cmp.Or(result.DocumentID, result.EntryID)
 	if !result.OK || doc == "" {
 		return "", errors.New("common ingest was not accepted")
 	}
@@ -231,7 +229,7 @@ func isExplicitDeleteRejection(err error) bool {
 
 func (s *Server) commonACL(w http.ResponseWriter, r *http.Request) {
 	var in aclBody
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return
 	}
 	if in.Access == nil || *in.Access != domain.AccessRead && *in.Access != domain.AccessNone || in.Capture != nil || in.AutoProcess != nil {
@@ -242,13 +240,11 @@ func (s *Server) commonACL(w http.ResponseWriter, r *http.Request) {
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	in.AgentID = r.PathValue("agent_id")
-	if err := s.activeAgent(ctx, in.AgentID); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.activeAgent(ctx, in.AgentID)) {
 		return
 	}
 	common, err := s.commonConfig(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if err := s.store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "common", TargetID: common.ID, AgentID: in.AgentID, Access: in.Access}); err != nil {

@@ -25,7 +25,6 @@ type fakeSessionHistoryEngine struct {
 func (f *fakeSessionHistoryEngine) HydrateSessionsFromCache(_ context.Context, refs []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
 	out := make(map[engine.SessionRef]engine.SessionCacheInfo, len(refs))
 	for _, ref := range refs {
-		ref.DatasetID = "" // Match Cognee cache keys.
 		if info, ok := f.cache[ref]; ok {
 			out[ref] = info
 		}
@@ -65,7 +64,7 @@ func TestRawRecordsHydratesCacheAndServesSessionHistory(t *testing.T) {
 		histEng = &fakeSessionHistoryEngine{
 			fakeEngine: base,
 			cache: map[engine.SessionRef]engine.SessionCacheInfo{
-				{UserID: "u1", SessionID: "antigravity-s1"}: {Label: "重构目标与边界", MsgCount: 4, ToolCalls: 26},
+				{DatasetID: "ds", UserID: "u1", SessionID: "antigravity-s1"}: {Label: "重构目标与边界", MsgCount: 4, ToolCalls: 26},
 			},
 			history: engine.SessionHistoryResult{
 				Label:     "重构目标与边界",
@@ -132,16 +131,16 @@ func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 		c.Engine = &fakeSessionHistoryEngine{
 			fakeEngine: base,
 			cache: map[engine.SessionRef]engine.SessionCacheInfo{
-				{UserID: "u1", SessionID: "parent-many"}: {Label: "主会话规划", MsgCount: 3, ToolCalls: 5},
-				{UserID: "u1", SessionID: "child-1"}:     {Label: "子任务 1", MsgCount: 1, ToolCalls: 4},
-				{UserID: "u2", SessionID: "child-2"}:     {Label: "跨用户子任务", MsgCount: 0, ToolCalls: 8},
-				{UserID: "u1", SessionID: "child-3"}:     {Label: "子任务 3", MsgCount: 1, ToolCalls: 1},
-				{UserID: "u1", SessionID: "child-4"}:     {Label: "子任务 4", MsgCount: 0, ToolCalls: 2},
-				{UserID: "u1", SessionID: "child-5"}:     {Label: "子任务 5", MsgCount: 0, ToolCalls: 3},
-				{UserID: "u1", SessionID: "child-6"}:     {Label: "子任务 6", MsgCount: 0, ToolCalls: 1},
-				{UserID: "u1", SessionID: "parent-few"}:  {Label: "小主会话", MsgCount: 1, ToolCalls: 0},
-				{UserID: "u1", SessionID: "few-child-1"}: {Label: "唯一子会话", MsgCount: 1, ToolCalls: 2},
-				{UserID: "u1", SessionID: "orphan-1"}:    {Label: "孤立子会话", MsgCount: 0, ToolCalls: 6},
+				{DatasetID: "ds", UserID: "u1", SessionID: "parent-many"}: {Label: "主会话规划", MsgCount: 3, ToolCalls: 5},
+				{DatasetID: "ds", UserID: "u1", SessionID: "child-1"}:     {Label: "子任务 1", MsgCount: 1, ToolCalls: 4},
+				{DatasetID: "ds", UserID: "u2", SessionID: "child-2"}:     {Label: "跨用户子任务", MsgCount: 0, ToolCalls: 8},
+				{DatasetID: "ds", UserID: "u1", SessionID: "child-3"}:     {Label: "子任务 3", MsgCount: 1, ToolCalls: 1},
+				{DatasetID: "ds", UserID: "u1", SessionID: "child-4"}:     {Label: "子任务 4", MsgCount: 0, ToolCalls: 2},
+				{DatasetID: "ds", UserID: "u1", SessionID: "child-5"}:     {Label: "子任务 5", MsgCount: 0, ToolCalls: 3},
+				{DatasetID: "ds", UserID: "u1", SessionID: "child-6"}:     {Label: "子任务 6", MsgCount: 0, ToolCalls: 1},
+				{DatasetID: "ds", UserID: "u1", SessionID: "parent-few"}:  {Label: "小主会话", MsgCount: 1, ToolCalls: 0},
+				{DatasetID: "ds", UserID: "u1", SessionID: "few-child-1"}: {Label: "唯一子会话", MsgCount: 1, ToolCalls: 2},
+				{DatasetID: "ds", UserID: "u1", SessionID: "orphan-1"}:    {Label: "孤立子会话", MsgCount: 0, ToolCalls: 6},
 			},
 			history: engine.SessionHistoryResult{Label: "主会话规划", MsgCount: 1, ToolCalls: 1},
 		}
@@ -337,9 +336,9 @@ func TestRawRecordsAndKnowledgeBackfillBareUUIDAgentID(t *testing.T) {
 		c.Engine = &fakeSessionHistoryEngine{
 			fakeEngine: base,
 			cache: map[engine.SessionRef]engine.SessionCacheInfo{
-				{UserID: "u-shared", SessionID: "01a2201c-ff97-7430-8035-dd1c06201848"}: {Label: "TRAE CLI 原生会话", MsgCount: 3, ToolCalls: 5},
-				{UserID: "u-shared", SessionID: "01a2201c-ff97-7430-8035-dd1c06201849"}: {Label: "TRAE CLI 子会话", MsgCount: 1, ToolCalls: 2},
-				{UserID: "u-codex", SessionID: "01a2201c-ff97-7430-8035-dd1c06202222"}:  {Label: "Codex 原生会话", MsgCount: 2, ToolCalls: 1},
+				{DatasetID: "ds", UserID: "u-shared", SessionID: "01a2201c-ff97-7430-8035-dd1c06201848"}: {Label: "TRAE CLI 原生会话", MsgCount: 3, ToolCalls: 5},
+				{DatasetID: "ds", UserID: "u-shared", SessionID: "01a2201c-ff97-7430-8035-dd1c06201849"}: {Label: "TRAE CLI 子会话", MsgCount: 1, ToolCalls: 2},
+				{DatasetID: "ds", UserID: "u-codex", SessionID: "01a2201c-ff97-7430-8035-dd1c06202222"}:  {Label: "Codex 原生会话", MsgCount: 2, ToolCalls: 1},
 			},
 			histories: map[string]engine.SessionHistoryResult{
 				"01a2201c-ff97-7430-8035-dd1c06201848": {

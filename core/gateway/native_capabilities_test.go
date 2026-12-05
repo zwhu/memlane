@@ -64,7 +64,6 @@ func (e *unsupportedToolGraphWorkerStub) Extract(context.Context, engine.Extract
 
 type nativeCapabilityCacheStub struct {
 	engine.MemoryEngine
-	legacy  bool
 	refs    []engine.SessionRef
 	history engine.SessionHistoryRequest
 }
@@ -73,13 +72,7 @@ func (e *nativeCapabilityCacheStub) HydrateSessionsFromCache(_ context.Context, 
 	e.refs = append(e.refs, refs...)
 	out := make(map[engine.SessionRef]engine.SessionCacheInfo)
 	for _, ref := range refs {
-		// Return both keys in the dataset-aware case to assert lookup precedence.
-		legacy := ref
-		legacy.DatasetID = ""
-		out[legacy] = engine.SessionCacheInfo{Label: "legacy " + ref.SessionID}
-		if !e.legacy {
-			out[ref] = engine.SessionCacheInfo{Label: "scoped " + ref.SessionID}
-		}
+		out[ref] = engine.SessionCacheInfo{Label: "scoped " + ref.SessionID}
 	}
 	return out, nil
 }
@@ -90,39 +83,35 @@ func (e *nativeCapabilityCacheStub) ReadSessionHistory(_ context.Context, req en
 }
 
 func TestNativeCapabilitySessionDatasetRefs(t *testing.T) {
-	for _, labelPrefix := range []string{"scoped ", "legacy "} {
-		t.Run(labelPrefix, func(t *testing.T) {
-			var eng *nativeCapabilityCacheStub
-			s, store, _ := testServer(t, func(c *Config) {
-				eng = &nativeCapabilityCacheStub{MemoryEngine: c.Engine, legacy: labelPrefix == "legacy "}
-				c.Engine = eng
-			})
-			ctx := t.Context()
-			items := []rawItem{{DatasetID: "ds", UserID: "u", SessionID: "child", Kind: "session"}}
-			attempted, ready := s.hydrateRawSessions(ctx, items)
-			if !attempted || !ready || items[0].Label != labelPrefix+"child" {
-				t.Fatalf("hydration = %+v, attempted=%v ready=%v", items, attempted, ready)
-			}
-			must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-				DatasetID: "ds", UserID: "u", SessionID: "child", ParentSessionID: "parent",
-			}))
-			got := decodeRecMap(t, manage(t, s, "GET", "/api/raw-records/session-history?dataset_id=ds&session_id=child&user_id=u", "", http.StatusOK))
-			if got["parent_label"] != labelPrefix+"parent" || eng.history.DatasetID != "ds" {
-				t.Fatalf("session history = %+v, request = %+v", got, eng.history)
-			}
-			want := []engine.SessionRef{
-				{DatasetID: "ds", UserID: "u", SessionID: "child"},
-				{DatasetID: "ds", UserID: "u", SessionID: "parent"},
-			}
-			if !reflect.DeepEqual(eng.refs, want) {
-				t.Fatalf("refs = %+v, want %+v", eng.refs, want)
-			}
-			query := s.resolveCompactQuery(ctx, domain.Agent{ID: "agent"}, "compact",
-				[]engine.Scope{{DatasetID: "ds"}, {DatasetID: "common"}}, "common", sessionOwnershipAuthorized, "u", nil, false)
-			if query != "question" || eng.history.DatasetID != "ds" {
-				t.Fatalf("compact query = %q, request = %+v", query, eng.history)
-			}
-		})
+	var eng *nativeCapabilityCacheStub
+	s, store, _ := testServer(t, func(c *Config) {
+		eng = &nativeCapabilityCacheStub{MemoryEngine: c.Engine}
+		c.Engine = eng
+	})
+	ctx := t.Context()
+	items := []rawItem{{DatasetID: "ds", UserID: "u", SessionID: "child", Kind: "session"}}
+	attempted, ready := s.hydrateRawSessions(ctx, items)
+	if !attempted || !ready || items[0].Label != "scoped child" {
+		t.Fatalf("hydration = %+v, attempted=%v ready=%v", items, attempted, ready)
+	}
+	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
+		DatasetID: "ds", UserID: "u", SessionID: "child", ParentSessionID: "parent",
+	}))
+	got := decodeRecMap(t, manage(t, s, "GET", "/api/raw-records/session-history?dataset_id=ds&session_id=child&user_id=u", "", http.StatusOK))
+	if got["parent_label"] != "scoped parent" || eng.history.DatasetID != "ds" {
+		t.Fatalf("session history = %+v, request = %+v", got, eng.history)
+	}
+	want := []engine.SessionRef{
+		{DatasetID: "ds", UserID: "u", SessionID: "child"},
+		{DatasetID: "ds", UserID: "u", SessionID: "parent"},
+	}
+	if !reflect.DeepEqual(eng.refs, want) {
+		t.Fatalf("refs = %+v, want %+v", eng.refs, want)
+	}
+	query := s.resolveCompactQuery(ctx, domain.Agent{ID: "agent"}, "compact",
+		[]engine.Scope{{DatasetID: "ds"}, {DatasetID: "common"}}, "common", sessionOwnershipAuthorized, "u", nil, false)
+	if query != "question" || eng.history.DatasetID != "ds" {
+		t.Fatalf("compact query = %q, request = %+v", query, eng.history)
 	}
 }
 

@@ -48,7 +48,7 @@ func TestHealthEndpointDecouplesGatewayAndEngine(t *testing.T) {
 	}
 	var statusMu sync.Mutex
 	currentServices := []daemonkit.ServiceStatus{
-		{Role: "cognee-engine", PID: 4242, State: daemonkit.StateStarting},
+		{Role: "native-engine", PID: 4242, State: daemonkit.StateStarting},
 	}
 	srv := newTestGateway(t, Config{
 		Store:           store,
@@ -71,7 +71,7 @@ func TestHealthEndpointDecouplesGatewayAndEngine(t *testing.T) {
 	now := time.Now().UTC()
 	statusMu.Lock()
 	currentServices = []daemonkit.ServiceStatus{
-		{Role: "cognee-engine", PID: 4242, State: daemonkit.StateExited, ExitedAt: &now, LastError: "python exited status 1"},
+		{Role: "native-engine", PID: 4242, State: daemonkit.StateExited, ExitedAt: &now, LastError: "native engine exited status 1"},
 	}
 	statusMu.Unlock()
 	body = manageJSON[map[string]any](t, srv, http.MethodGet, "/api/health", "", http.StatusOK)
@@ -82,7 +82,7 @@ func TestHealthEndpointDecouplesGatewayAndEngine(t *testing.T) {
 	// 3. Engine ready -> ok=true, gateway_ok=true, engine_ok=true, status=ready.
 	statusMu.Lock()
 	currentServices = []daemonkit.ServiceStatus{
-		{Role: "cognee-engine", PID: 4242, State: daemonkit.StateReady},
+		{Role: "native-engine", PID: 4242, State: daemonkit.StateReady},
 	}
 	statusMu.Unlock()
 	body = manageJSON[map[string]any](t, srv, http.MethodGet, "/api/health", "", http.StatusOK)
@@ -149,7 +149,7 @@ func TestRuntimeMonitorExposesGatewayEnginePhaseStartupErrorAndInboxPause(t *tes
 	}
 	var statusMu sync.Mutex
 	currentServices := []daemonkit.ServiceStatus{
-		{Role: "cognee-engine", PID: 9001, State: daemonkit.StateStarting},
+		{Role: "native-engine", PID: 9001, State: daemonkit.StateStarting},
 	}
 	srv := newTestGateway(t, Config{
 		Store:           store,
@@ -182,20 +182,20 @@ func TestRuntimeMonitorExposesGatewayEnginePhaseStartupErrorAndInboxPause(t *tes
 	now := time.Now().UTC()
 	statusMu.Lock()
 	currentServices = []daemonkit.ServiceStatus{
-		{Role: "cognee-engine", PID: 9001, State: daemonkit.StateExited, ExitedAt: &now, LastError: "cognee_boot_failed"},
+		{Role: "native-engine", PID: 9001, State: daemonkit.StateExited, ExitedAt: &now, LastError: "native_boot_failed"},
 	}
 	statusMu.Unlock()
-	srv.RecordStartupEngineFailure(context.Background(), errors.New("cognee_boot_failed"))
+	srv.RecordStartupEngineFailure(context.Background(), errors.New("native_boot_failed"))
 
 	mon = manageJSON[map[string]any](t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK)
 	if mon["gateway_ok"] != true || mon["engine_ok"] != false || mon["engine_phase"] != "exited" || mon["state"] != "exited" {
 		t.Fatalf("unexpected exited monitor payload: %+v", mon)
 	}
-	if mon["startup_error"] != "cognee_boot_failed" {
-		t.Fatalf("expected startup_error=cognee_boot_failed, got %+v", mon["startup_error"])
+	if mon["startup_error"] != "native_boot_failed" {
+		t.Fatalf("expected startup_error=native_boot_failed, got %+v", mon["startup_error"])
 	}
 	inbox, _ = mon["inbox"].(map[string]any)
-	if inbox["extraction_paused"] != true || inbox["pause_reason"] != "cognee_boot_failed" {
+	if inbox["extraction_paused"] != true || inbox["pause_reason"] != "native_boot_failed" {
 		t.Fatalf("expected extraction_paused with startup_error reason, got %+v", inbox)
 	}
 }
@@ -271,7 +271,7 @@ func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
 				"phase":     "ready",
 				"state":     daemonkit.StateReady,
 				"services": []daemonkit.ServiceStatus{
-					{Role: "cognee-engine", PID: 4242, State: daemonkit.StateReady},
+					{Role: "native-engine", PID: 4242, State: daemonkit.StateReady},
 				},
 			}
 		},
@@ -349,7 +349,7 @@ func TestRuntimeMonitorEventTimes(t *testing.T) {
 		t.Fatal(healthy)
 	}
 	exit := time.Now().UTC()
-	service = daemonkit.ServiceStatus{Role: "cognee-engine", ExitedAt: &exit, TailLines: []string{"error with Bearer test-private-token"}}
+	service = daemonkit.ServiceStatus{Role: "native-engine", ExitedAt: &exit, TailLines: []string{"error with Bearer test-private-token"}}
 	got := probe()
 	if got["state"] != "exited" || got["last_error_at"] != exit.Format(time.RFC3339Nano) || got["last_ok_at_iso"] != healthy["last_ok_at_iso"] ||
 		!strings.Contains(fmt.Sprint(got["log_tail"]), "[REDACTED]") || strings.Contains(fmt.Sprint(got), "test-private-token") {

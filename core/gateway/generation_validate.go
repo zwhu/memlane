@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -16,6 +17,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/completion"
+	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
 var receiptCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
@@ -78,7 +80,7 @@ func (av *activeValidation) view() validationView {
 	av.mu.Lock()
 	phase := av.phase
 	av.mu.Unlock()
-	v := validationView{
+	return validationView{
 		OperationID:     av.operationID,
 		Phase:           phase,
 		StartedAt:       av.startedAt,
@@ -87,7 +89,6 @@ func (av *activeValidation) view() validationView {
 		Digest:          av.digest,
 		Status:          "running",
 	}
-	return v
 }
 
 func (s *Server) beginValidationShutdown() []*activeValidation {
@@ -104,7 +105,7 @@ func (s *Server) beginValidationShutdown() []*activeValidation {
 	return active
 }
 
-func (s *Server) waitActiveValidations(ctx context.Context, active []*activeValidation) error {
+func waitActiveValidations(ctx context.Context, active []*activeValidation) error {
 	for _, av := range active {
 		select {
 		case <-av.done:
@@ -113,11 +114,6 @@ func (s *Server) waitActiveValidations(ctx context.Context, active []*activeVali
 		}
 	}
 	return nil
-}
-
-func (s *Server) stopActiveValidations(ctx context.Context) error {
-	active := s.beginValidationShutdown()
-	return s.waitActiveValidations(ctx, active)
 }
 
 type validationView struct {
@@ -142,13 +138,9 @@ type validationPayload struct {
 	OllamaSchemaEvidence map[string]string       `json:"ollama_schema_evidence,omitempty"`
 }
 
-func validationViewFromRecord(r domain.GenerationValidation, secrets []string) (string, validationView, bool) {
-	op := safeModelDigest(r.OperationID, secrets...)
-	if op == "" {
-		return "", validationView{}, false
-	}
+func validationViewFromRecord(r domain.GenerationValidation, secrets []string) validationView {
 	v := validationView{
-		OperationID:        op,
+		OperationID:        safeModelDigest(r.OperationID, secrets...),
 		Digest:             safeModelDigest(r.Digest, secrets...),
 		RegisteredRevision: r.RegisteredRevision,
 		Status:             cleanReceipt(r.Status, secrets...),
@@ -159,17 +151,15 @@ func validationViewFromRecord(r domain.GenerationValidation, secrets []string) (
 		ErrorCode:          cleanReceipt(r.ErrorCode, secrets...),
 		Reference:          generationRef{safeModelDigest(r.ProfileID, secrets...), r.ProfileRevision},
 	}
-	if r.PayloadJSON != "" {
-		var payload struct {
-			AgentDefaults *agentModelDefaultsView `json:"agent_defaults"`
-		}
-		if json.Unmarshal([]byte(r.PayloadJSON), &payload) == nil && payload.AgentDefaults != nil {
-			if clean, ok := sanitizeAgentDefaults(*payload.AgentDefaults, secrets); ok {
-				v.AgentDefaults = &clean
-			}
+	var payload struct {
+		AgentDefaults *agentModelDefaultsView `json:"agent_defaults"`
+	}
+	if json.Unmarshal([]byte(r.PayloadJSON), &payload) == nil && payload.AgentDefaults != nil {
+		if clean, ok := sanitizeAgentDefaults(*payload.AgentDefaults, secrets); ok {
+			v.AgentDefaults = &clean
 		}
 	}
-	return op, v, true
+	return v
 }
 
 func (s *Server) distinctGenerationSecrets(ctx context.Context) ([]string, error) {
@@ -196,11 +186,10 @@ func (s *Server) generationValidations(ctx context.Context, secrets []string) (m
 	}
 	out := make(map[string]validationView, len(rows))
 	for _, r := range rows {
-		op, v, ok := validationViewFromRecord(r, secrets)
-		if !ok {
-			continue
+		v := validationViewFromRecord(r, secrets)
+		if v.OperationID != "" {
+			out[v.OperationID] = v
 		}
-		out[op] = v
 	}
 	return out, nil
 }
@@ -244,8 +233,8 @@ func (s *Server) generationValidation(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	safeOp, view, ok := validationViewFromRecord(record, secrets)
-	if !ok || safeOp != op {
+	view := validationViewFromRecord(record, secrets)
+	if view.OperationID != op {
 		writeValidationNotFound(w)
 		return
 	}
@@ -290,7 +279,7 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 		return nil, false
 	}
 	var in profileSelection
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return nil, false
 	}
 	ctx := r.Context()
@@ -402,8 +391,8 @@ func (s *Server) finishActiveValidation(av *activeValidation) {
 	if s.activeValidations[av.operationID] == av {
 		delete(s.activeValidations, av.operationID)
 	}
-	s.validationMu.Unlock()
 	close(av.done)
+	s.validationMu.Unlock()
 }
 
 func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, *agentModelDefaultsView, error) {
@@ -411,16 +400,9 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	av := pv.av
 	probeCtx := pv.probeCtx
 	var probeSrv *completion.Server
-	cleanedUp := false
-	defer func() {
-		if !cleanedUp {
-			if probeSrv != nil {
-				_ = stopProbeBridge(probeSrv)
-			}
-			s.finishActiveValidation(av)
-		}
-		av.cancel()
-	}()
+	defer av.cancel()
+	defer s.finishActiveValidation(av)
+	defer func() { _ = stopProbeBridge(probeSrv) }()
 
 	capacity := 0
 	if p.MaxConcurrentRequests != nil {
@@ -482,56 +464,44 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 			Runtime:               maps.Clone(s.cfg.ProbeRuntime),
 			MaxConcurrentRequests: capacity,
 		})
-		if probeErr != nil && isSubprocessGroupCleanupFailure(probeErr) {
-			probeExited = false
-		}
+		probeExited = !isCleanupUnknownError(probeErr) &&
+			(probeErr == nil || !strings.Contains(probeErr.Error(), "_process_cleanup_unknown"))
 	}
 
-	// Reap the ephemeral completion bridge only after ProbeModel (including its
-	// subprocess group cleanup) has returned, and before persisting terminal state
-	// and closing av.done.
+	// Stop the bridge before persisting the result and releasing pollers.
 	av.setPhase("cleanup")
 	bridgeExited := stopProbeBridge(probeSrv) == nil
 	probeSrv = nil
 	exited := probeExited && bridgeExited && (bridgeCleanupUnknown == nil || !bridgeCleanupUnknown.Load())
 	av.setLocalProcessExited(exited)
 
-	secrets := make([]string, 0, 2)
-	if pv.key != "" {
-		secrets = append(secrets, pv.key)
-	}
-	if probeKey != "" && probeKey != pv.key {
-		secrets = append(secrets, probeKey)
-	}
+	secrets := []string{pv.key, probeKey}
 	res.Status = cleanReceipt(res.Status, secrets...)
 	res.ErrorCode = cleanReceipt(res.ErrorCode, secrets...)
 	res.StructuredMode = cleanReceipt(res.StructuredMode, secrets...)
 
-	cancelReason := av.getCancelReason()
-	preservePassed := false
-	switch {
-	case cancelReason == "shutdown":
+	status, code, preservePassed := "", "", true
+	switch reason := av.getCancelReason(); {
+	case reason == "shutdown":
 		if probeErr != nil || res.Status != "passed" {
-			res = engine.ProbeResult{Status: "result_unknown", ErrorCode: "validation_owner_interrupted"}
-			preservePassed = true
-		}
-	case cancelReason == "user" || errors.Is(probeErr, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled):
-		if !exited {
-			res = engine.ProbeResult{Status: "result_unknown", ErrorCode: "validation_cleanup_unconfirmed"}
-			preservePassed = true
-		} else if probeErr != nil || res.Status != "passed" {
-			res = engine.ProbeResult{Status: "failed", ErrorCode: "validation_interrupted"}
-			preservePassed = true
+			status, code = "result_unknown", "validation_owner_interrupted"
 		}
 	case !exited:
-		res = engine.ProbeResult{Status: "result_unknown", ErrorCode: "validation_cleanup_unconfirmed"}
-		preservePassed = true
+		status, code = "result_unknown", "validation_cleanup_unconfirmed"
+	case reason == "user" || errors.Is(probeErr, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled):
+		if probeErr != nil || res.Status != "passed" {
+			status, code = "failed", "validation_interrupted"
+		}
 	case probeErr != nil || (res.Status != "passed" && res.Status != "failed" && res.Status != "result_unknown"):
-		code := "probe_result_unconfirmed"
+		status, code, preservePassed = "result_unknown", "probe_result_unconfirmed", false
 		if errors.Is(probeErr, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
 			code = "validation_timeout"
 		}
-		res = engine.ProbeResult{Status: "result_unknown", ErrorCode: code}
+	}
+	if code != "" {
+		res = engine.ProbeResult{Status: status, ErrorCode: code}
+	} else {
+		preservePassed = false
 	}
 
 	var payload validationPayload
@@ -586,8 +556,6 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	_, persistErr := s.store.RecordGenerationValidationAutoRevision(persistCtx, record, preservePassed)
 	persistCancel()
 
-	s.finishActiveValidation(av)
-	cleanedUp = true
 	return res, payload.AgentDefaults, persistErr
 }
 
@@ -665,4 +633,46 @@ func (s *Server) cancelGenerationValidation(w http.ResponseWriter, r *http.Reque
 
 func writeValidationCancel(w http.ResponseWriter, op string, exited bool) {
 	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"operation_id": op, "local_process_exited": exited}})
+}
+
+func (s *Server) startEphemeralProbeBridge(p domain.GenerationProfile) (*completion.Server, string, string, *atomic.Bool, error) {
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return nil, "", "", nil, err
+	}
+	probeToken := hex.EncodeToString(secret[:])
+	candidate := AgentCompletionProfile(p, s.cfg.DiscoveryOptions, false)
+	baseExecutor := s.probeBridgeExecutor
+	if baseExecutor == nil {
+		baseExecutor = bridge.Execute
+	}
+	var cleanupUnknown atomic.Bool
+	probeSrv, srvErr := completion.NewServer(completion.Config{
+		Token: probeToken,
+		Gate:  completion.StaticProfileGate{Profile: candidate},
+		Executor: func(ctx context.Context, opts bridge.ExecOptions, req *bridge.ParsedRequest) (string, error) {
+			out, err := baseExecutor(ctx, opts, req)
+			if isCleanupUnknownError(err) {
+				cleanupUnknown.Store(true)
+			}
+			return out, err
+		},
+	})
+	if srvErr != nil {
+		return nil, "", "", nil, srvErr
+	}
+	addr, listenErr := probeSrv.StartLoopback("127.0.0.1:0")
+	if listenErr != nil {
+		return nil, "", "", nil, listenErr
+	}
+	return probeSrv, probeToken, addr, &cleanupUnknown, nil
+}
+
+func stopProbeBridge(server *completion.Server) error {
+	if server == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ephemeralBridgeStopTimeout)
+	defer cancel()
+	return server.Shutdown(ctx)
 }

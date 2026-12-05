@@ -177,7 +177,7 @@ func (s *Server) NotifyEngineStatus(ok bool, errMsg string) {
 	h.mu.Unlock()
 
 	if ok {
-		s.triggerEngineHealthRefresh(engineHealthProbeTimeout)
+		s.triggerEngineHealthRefresh(engineHealthProbeTimeout, false)
 	}
 }
 
@@ -226,11 +226,7 @@ func (s *Server) ClearStartupPrepareFailure() {
 	s.monitorHistory.mu.Unlock()
 }
 
-func (s *Server) triggerEngineHealthRefresh(timeout time.Duration) <-chan struct{} {
-	return s.triggerEngineHealthRefreshWithHint(timeout, false)
-}
-
-func (s *Server) triggerEngineHealthRefreshWithHint(timeout time.Duration, busyHint bool) <-chan struct{} {
+func (s *Server) triggerEngineHealthRefresh(timeout time.Duration, busyHint bool) <-chan struct{} {
 	h := &s.monitorHistory
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -261,7 +257,7 @@ func (s *Server) triggerEngineHealthRefreshWithHint(timeout time.Duration, busyH
 }
 
 func (s *Server) probeAndCacheEngineHealth(ctx context.Context, timeout time.Duration, busyHint bool) (engineHealth, bool) {
-	done := s.triggerEngineHealthRefreshWithHint(timeout, busyHint)
+	done := s.triggerEngineHealthRefresh(timeout, busyHint)
 	select {
 	case <-done:
 		return s.monitorHistory.snapshotWithBusy()
@@ -277,7 +273,7 @@ func (s *Server) inspectDaemonEngine(ctx context.Context) (map[string]any, strin
 	daemon := s.cfg.DaemonStatus(ctx)
 	services, _ := daemon["services"].([]daemonkit.ServiceStatus)
 	for _, service := range services {
-		if service.Role != "native-engine" && service.Role != "cognee-engine" {
+		if service.Role != "native-engine" {
 			continue
 		}
 		state := service.State
@@ -341,7 +337,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 		health.OK = false
 	default:
 		if !fresh {
-			done := s.triggerEngineHealthRefresh(engineHealthProbeTimeout)
+			done := s.triggerEngineHealthRefresh(engineHealthProbeTimeout, false)
 			if !hasSnap {
 				timer := time.NewTimer(healthFirstWaitLimit)
 				select {
@@ -433,13 +429,12 @@ func (s *Server) extractionPauseState(ctx context.Context, enginePhase, startupE
 	return false, ""
 }
 
-func firstNonEmptyString(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
+func redactMonitorLines(lines []string) []string {
+	var safe []string
+	for _, line := range lines {
+		safe = append(safe, daemonkit.RedactLogLine(line))
 	}
-	return ""
+	return safe
 }
 
 func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
@@ -523,10 +518,7 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 			if service.LastError != "" {
 				service.LastError = sanitizeError(errors.New(service.LastError))
 			}
-			service.TailLines = nil
-			for _, line := range services[i].TailLines {
-				service.TailLines = append(service.TailLines, daemonkit.RedactLogLine(line))
-			}
+			service.TailLines = redactMonitorLines(service.TailLines)
 			safe[i] = service
 		}
 		daemon["services"] = safe
@@ -534,9 +526,7 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 	if engineService != nil {
 		processes["official"] = map[string]any{"pid": engineService.PID, "alive": daemonPhase != "exited"}
 		if r.URL.Query().Get("include_logs") == "1" {
-			for _, line := range engineService.TailLines {
-				logTail = append(logTail, daemonkit.RedactLogLine(line))
-			}
+			logTail = redactMonitorLines(engineService.TailLines)
 		}
 	}
 
@@ -617,9 +607,6 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	if !s.management(w, r) {
-		return
-	}
 	inbox, err := s.inbox.Summary(r.Context(), "")
 	if writeDomainError(w, err) {
 		return

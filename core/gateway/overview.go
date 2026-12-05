@@ -62,17 +62,9 @@ func recentKnowledge(ctx context.Context, db sqlRead, refs []datasetRef, limit i
 		return nil, err
 	}
 	query := "SELECT " + docFields + "," + projectField +
-		` FROM json_each(?) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id')
-  WHERE json_extract(ref.value,'$.kind')<>'code' AND ` + visibleDocument + " AND " + knowledgeDocument +
+		` FROM json_each(?) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` + visibleDocument + " AND " + knowledgeDocument +
 		" ORDER BY " + documentDay + ",d.sort_ts_desc_key,d.dataset_id,d.id LIMIT ?"
-	items, err := readRows(ctx, db, query, []any{string(raw), limit}, func(row rowScanner) (catalogItem, error) { return scanCatalog(row) })
-	if err != nil {
-		return nil, err
-	}
-	if err := backfillCatalogItemAgents(ctx, db, items); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return readCatalogItems(ctx, db, query, []any{string(raw), limit})
 }
 
 type overviewRecallHit struct {
@@ -105,7 +97,7 @@ type overviewRecallStat struct {
 	LastQueryAt  string `json:"last_query_at"`
 }
 
-func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit int) error {
+func (out *overviewSnapshot) loadRecallEvents(ctx context.Context, db sqlRead, limit int) error {
 	var err error
 	out.RecallEvents, err = readRows(ctx, db, `SELECT e.subject_id,e.ref_id,
 		coalesce(json_extract(e.payload_json,'$.channel'),''),e.created_at,coalesce(a.name,''),coalesce(a.kind,''),
@@ -128,10 +120,14 @@ func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit i
 	}
 	out.RecallEventsMore = len(out.RecallEvents) > limit
 	out.RecallEvents = out.RecallEvents[:min(limit, len(out.RecallEvents))]
-	if err := enrichRecallHits(ctx, db, out.RecallEvents); err != nil {
+	return enrichRecallHits(ctx, db, out.RecallEvents)
+}
+
+func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit int) error {
+	if err := out.loadRecallEvents(ctx, db, limit); err != nil {
 		return err
 	}
-	err = db.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),'') FROM ops_records WHERE kind='recall_event'`).Scan(&out.RecallStartedAt)
+	err := db.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),'') FROM ops_records WHERE kind='recall_event'`).Scan(&out.RecallStartedAt)
 	if err != nil {
 		return err
 	}
@@ -240,7 +236,7 @@ func (s *Server) recallEvents(w http.ResponseWriter, r *http.Request) {
 	var out overviewSnapshot
 	ctx := r.Context()
 	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
-		return out.loadRecall(ctx, tx, parseLimit(r.URL.Query().Get("limit"), 20, 100))
+		return out.loadRecallEvents(ctx, tx, parseLimit(r.URL.Query().Get("limit"), 20, 100))
 	})
 	if writeDomainError(w, err) {
 		return
@@ -297,41 +293,32 @@ func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
 	}{result, since})
 }
 
-func (s *Server) projectViews(ctx context.Context) ([]projectView, error) {
-	projects, err := s.store.ListProjects(ctx)
-	if err != nil {
-		return nil, err
-	}
-	views := make([]projectView, 0, len(projects))
-	for _, project := range projects {
-		view, err := s.projectView(ctx, project)
-		if err != nil {
-			return nil, err
-		}
-		views = append(views, view)
-	}
-	return views, nil
-}
-
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	views, err := s.projectViews(ctx)
+	projects, err := s.store.ListProjects(ctx)
 	if writeDomainError(w, err) {
 		return
 	}
-	out := overviewSnapshot{Generation: catalogGeneration, LocalTZName: localZone(time.Now()), Projects: make([]projectSummary, 0, len(views)),
+	out := overviewSnapshot{Generation: catalogGeneration, LocalTZName: localZone(time.Now()), Projects: make([]projectSummary, 0, len(projects)),
 		DayBuckets: []dayBucket{}, RecentItems: []catalogItem{}, RecallEvents: []overviewRecall{}, RecallStats: []overviewRecallStat{},
 		Searches: s.searches.recent(20)}
-	for _, view := range views {
-		out.Projects = append(out.Projects, view.projectSummary)
-		out.TotalKnowledge += view.KnowledgeCount
-		out.TotalRaw += view.RawDocCount + view.SessionCount
+	projectByDataset := make(map[string]string, len(projects)+1)
+	for _, project := range projects {
+		summary, _, err := s.summarizeProject(ctx, project)
+		if writeDomainError(w, err) {
+			return
+		}
+		out.Projects = append(out.Projects, summary)
+		out.TotalKnowledge += summary.KnowledgeCount
+		out.TotalRaw += summary.RawDocCount + summary.SessionCount
+		projectByDataset[summary.DatasetID] = summary.ProjectID
 	}
 	if common, err := s.store.GetCommonConfig(ctx); err == nil {
 		out.Common = &projectSummary{ProjectID: common.ID, Name: common.Name, DatasetID: common.DatasetID}
 		if writeDomainError(w, catalogCounts(ctx, s.store.Reader(), common.DatasetID, out.Common)) {
 			return
 		}
+		projectByDataset[out.Common.DatasetID] = out.Common.ProjectID
 		out.TotalKnowledge += out.Common.KnowledgeCount
 		out.TotalRaw += out.Common.RawDocCount
 	} else if !errors.Is(err, domain.ErrNotFound) {
@@ -365,15 +352,8 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	projects := make(map[string]string, len(views))
-	for _, view := range views {
-		projects[view.DatasetID] = view.ProjectID
-	}
-	if out.Common != nil {
-		projects[out.Common.DatasetID] = out.Common.ProjectID
-	}
 	for _, row := range recent {
-		if project := projects[row.DatasetID]; project != "" {
+		if project := projectByDataset[row.DatasetID]; project != "" {
 			out.RecentItems = append(out.RecentItems, catalogItemFromMemory(project, row))
 		}
 	}
@@ -531,19 +511,12 @@ func (p *firstMemoryProgress) read(ctx context.Context, tx *sql.Tx, since time.T
 	WHEN MAX(extract_phase IN ('queued','debouncing','retry_backoff')) THEN 'queued'
 	WHEN MAX(extract_phase IN ('failed_permanent','paused_config_error')) THEN 'failed'
 	WHEN MAX(capture_phase='failed') THEN 'capture_failed'
-	WHEN MAX(extract_phase IN ('succeeded','reviewed_empty','in_session_committed')) THEN 'finished'
+	WHEN MAX(extract_phase IN ('succeeded','reviewed_empty','in_session_committed')) THEN 'no_memory'
 	ELSE 'captured' END
 	FROM messages m WHERE `+onboardingQA+` AND m.session_id=? AND m.user_id=? AND m.agent_id=?
 	AND m.project_id=? AND memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(?) AND memlane_v30_sort(`+captureAdmissionAt+`)<=memlane_v30_sort(?)`,
 		p.SessionID, p.UserID, p.AgentID, p.ProjectID, p.DatasetID, created).Scan(&p.State)
-	if err != nil {
-		return err
-	}
-
-	if p.State == "finished" {
-		p.State = "no_memory"
-	}
-	return nil
+	return err
 }
 
 func (p *firstMemoryProgress) readFirstLesson(ctx context.Context, tx *sql.Tx, since time.Time) error {

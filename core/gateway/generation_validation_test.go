@@ -506,14 +506,13 @@ func TestGetGenerationValidationSinglePKAndSecretRedactionInvariants(t *testing.
 	requireCode(t, manage(t, s, "GET", "/v1/generation/validations/bad.op$id", "", http.StatusNotFound), "generation_validation_not_found")
 }
 
-func TestDeleteReportsCleanupUnconfirmedWhenSubprocessGroupFailsToExit(t *testing.T) {
+func TestDeleteReportsCleanupUnconfirmedWhenModelControllerReportsCleanupUnknown(t *testing.T) {
 	started := make(chan struct{}, 1)
 	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
 	ctrl.probeFn = func(ctx context.Context, _ engine.ProbeRequest) (engine.ProbeResult, error) {
 		started <- struct{}{}
 		<-ctx.Done()
-		return engine.ProbeResult{}, fmt.Errorf("run engines.cognee.probe: %w",
-			errors.Join(ctx.Err(), errors.New("Cognee subprocess group 4242 did not exit")))
+		return engine.ProbeResult{}, errors.Join(ctx.Err(), bridge.ErrCleanupUnknown)
 	}
 
 	s, _, _ := testServer(t, ctrl.configure)
@@ -524,7 +523,7 @@ func TestDeleteReportsCleanupUnconfirmedWhenSubprocessGroupFailsToExit(t *testin
 
 	delRes := cancelTestValidation(t, s, "op-stuck")
 	if delRes.Result.LocalProcessExited {
-		t.Fatalf("expected local_process_exited=false when subprocess group did not exit: %+v", delRes)
+		t.Fatalf("expected local_process_exited=false when cleanup is unknown: %+v", delRes)
 	}
 	got := manageJSON[map[string]any](t, s, "GET", "/v1/generation/validations/op-stuck", "", http.StatusOK)
 	if got["status"] != "result_unknown" || got["error_code"] != "validation_cleanup_unconfirmed" {

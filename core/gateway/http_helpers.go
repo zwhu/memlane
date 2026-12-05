@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -93,6 +95,10 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any)
 	return decodeJSONObject(w, r, maxBytes, dst, json.Unmarshal)
 }
 
+func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	return decodeJSON(w, r, s.cfg.MaxBodyBytes, dst)
+}
+
 func decodeJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, unmarshal func([]byte, any) error) bool {
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
@@ -120,6 +126,17 @@ func parseLimit(raw string, def, maxVal int) int {
 	}
 	return min(n, maxVal)
 }
+func parseNonNegativeInt(raw string) (int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, domain.ErrInvalidArgument
+	}
+	return n, nil
+}
+
 func parseBool(raw string) bool {
 	b, err := strconv.ParseBool(raw)
 	return err == nil && b
@@ -279,8 +296,20 @@ type pageOptions struct {
 	limit          int
 }
 
-func newPageOptions(r *http.Request, binding cursorBinding) (pageOptions, error) {
-	q := r.URL.Query()
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func projectParam(r *http.Request, q url.Values) string {
+	return cmp.Or(r.PathValue("id"), q.Get("project_id"))
+}
+
+func newPageOptions(q url.Values, binding cursorBinding) (pageOptions, error) {
 	direction := q.Get("direction")
 	if direction != "" && direction != "next" && direction != "prev" {
 		return pageOptions{}, domain.ErrInvalidArgument
@@ -323,6 +352,10 @@ func page[T any](ctx context.Context, db sqlRead, codec cursorCodec, options pag
 	source string, args []any, scan func(rowScanner) (pageRow[T], error)) (pageResult[T], error) {
 	out := pageResult[T]{Items: []T{}}
 	var boundary pageKey
+	comparison := ">"
+	if options.previous {
+		comparison = "<"
+	}
 	op := ""
 	switch {
 	case options.cursor != "":
@@ -336,20 +369,14 @@ func page[T any](ctx context.Context, db sqlRead, codec cursorCodec, options pag
 			return out, domain.ErrInvalidArgument
 		}
 		boundary = pageKey{first, second, values[2], values[3]}
-		op = ">"
-		if options.previous {
-			op = "<"
-		}
+		op = comparison
 	case options.anchor != "":
 		err := boundary.scan(db.QueryRowContext(ctx, "SELECT "+keyColumns+" FROM ("+source+") WHERE k4=? ORDER BY "+keyColumns+" LIMIT 1",
 			append(slices.Clone(args), options.anchor)...))
 		if err != nil {
 			return out, err
 		}
-		op = ">="
-		if options.previous {
-			op = "<="
-		}
+		op = comparison + "="
 	}
 	query := "SELECT * FROM (" + source + ")"
 	pageArgs := slices.Clone(args)

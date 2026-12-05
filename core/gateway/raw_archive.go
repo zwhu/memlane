@@ -17,10 +17,6 @@ import (
 
 const rawSessionCleanupRetryInterval = time.Minute
 
-func (s *Server) rawDirectory() string {
-	return s.store.RawSessionDirectory()
-}
-
 func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (engine.SessionHistoryResult, string, error) {
 	out := engine.SessionHistoryResult{Label: sess.Label, QAs: []engine.SessionQA{}, Traces: []engine.SessionTrace{}}
 	binding := cursorBinding{Endpoint: "raw-session-history", Dataset: sess.DatasetID, Filter: tupleDigest(sess.SessionID, sess.AgentID, sess.UserID)}
@@ -55,21 +51,17 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 			return err
 		}
 		for _, row := range qaRows {
-			item := engine.SessionQA{ManualExtractState: row.ManualState, AuxiliaryKind: row.AuxiliaryKind, ArchiveID: row.ArchiveID}
-			id, body := row.ID, row.Body
 			var content struct {
 				Question string `json:"question"`
 				Answer   string `json:"answer"`
 			}
-			// A legacy body may contain fields of a different type. Other
-			// rows in the session remain readable.
-			_ = json.Unmarshal([]byte(body), &content)
-			item.ID = id
-			item.Question = truncateRunes(content.Question, 16000)
-			item.Answer = truncateRunes(content.Answer, 16000)
-			item.QuestionTruncated = item.Question != content.Question
-			item.AnswerTruncated = item.Answer != content.Answer
-			out.QAs = append(out.QAs, item)
+			// A malformed field in one message must not hide the session.
+			_ = json.Unmarshal([]byte(row.Body), &content)
+			question, answer := truncateRunes(content.Question, 16000), truncateRunes(content.Answer, 16000)
+			out.QAs = append(out.QAs, engine.SessionQA{
+				ID: row.ID, ArchiveID: row.ArchiveID, ManualExtractState: row.ManualState, AuxiliaryKind: row.AuxiliaryKind,
+				Question: question, Answer: answer, QuestionTruncated: question != content.Question, AnswerTruncated: answer != content.Answer,
+			})
 		}
 		traceRows, err := domain.ReadArchivedSessionPage(ctx, tx, scope, "capture_trace", upper, limit, traceOffset)
 		if err != nil {
@@ -77,9 +69,8 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 		}
 		for _, row := range traceRows {
 			var item engine.SessionTrace
-			id, archiveID, body := row.ID, row.ArchiveID, row.Body
-			_ = json.Unmarshal([]byte(body), &item)
-			item.ID, item.ArchiveID = id, archiveID
+			_ = json.Unmarshal([]byte(row.Body), &item)
+			item.ID, item.ArchiveID = row.ID, row.ArchiveID
 			name, status, errorText := truncateRunes(item.Name, 1024), truncateRunes(item.Status, 256), truncateRunes(item.Error, 12000)
 			item.Truncated = name != item.Name || status != item.Status || errorText != item.Error
 			item.Name, item.Status, item.Error = name, status, errorText
@@ -108,10 +99,8 @@ func (s *Server) recentArchivedQA(ctx context.Context, datasetID, sessionID, age
 	}
 	var items []archivedSessionQA
 	for _, row := range rows {
-		var item archivedSessionQA
-		entryID, body := row.ID, row.Body
-		item.EntryID = strings.TrimSpace(entryID)
-		_ = json.Unmarshal([]byte(body), &item.QA)
+		item := archivedSessionQA{EntryID: strings.TrimSpace(row.ID)}
+		_ = json.Unmarshal([]byte(row.Body), &item.QA)
 		item.QA.Question = strings.TrimSpace(item.QA.Question)
 		items = append(items, item)
 	}
@@ -182,7 +171,7 @@ func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
 		UserID    string `json:"user_id"`
 		ArchiveID string `json:"archive_id"`
 	}
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &input) {
+	if !s.decodeBody(w, r, &input) {
 		return
 	}
 	if input.AgentID == "" || input.UserID == "" || input.ArchiveID == "" {
@@ -278,7 +267,7 @@ func (s *Server) addChildrenPreviews(ctx context.Context, tx *sql.Tx, items []ra
 	// The ordinal retains the exact parent even when subjects reuse the same session ID.
 	query := `WITH parents(ordinal,project_id,dataset,session,agent,user,archived) AS (VALUES ` + strings.Join(parents, ",") + `),
 		children AS (SELECT p.ordinal,` + rawSessionColumns + `
-			FROM ` + s.rawDirectory() + ` x JOIN parents p ON memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(p.dataset)
+			FROM ` + s.store.RawSessionDirectory() + ` x JOIN parents p ON memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(p.dataset)
 			AND x.parent_session_id=p.session AND (p.archived=0 OR (x.agent_id=p.agent AND x.user_id=p.user))
 			WHERE x.is_top_level=0 AND x.auxiliary_kind<>'codex_title')
 		SELECT * FROM (SELECT ROW_NUMBER() OVER(PARTITION BY ordinal ORDER BY k1,k3,k4) AS rank, children.* FROM children)
@@ -290,7 +279,7 @@ func (s *Server) addChildrenPreviews(ctx context.Context, tx *sql.Tx, items []ra
 	defer rows.Close()
 	for rows.Next() {
 		var rank, ordinal int
-		child, err := scanRawWithPrefix(rows, []any{&rank, &ordinal})
+		child, err := scanRawWithPrefix(rows, &rank, &ordinal)
 		if err != nil {
 			return err
 		}
