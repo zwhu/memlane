@@ -27,9 +27,9 @@ var statuses = map[int]string{
 	ExitNeedsReview: "needs_review", ExitFatal: "fatal", ExitInvalidArguments: "invalid_arguments",
 }
 
-var exitPriority = map[int]int{
-	ExitOK: 0, ExitHumanRequired: 1, ExitActionRequired: 2, ExitPreflightBlocked: 3,
-	ExitInProgressOrBusy: 4, ExitNeedsReview: 5, ExitFatal: 6, ExitInvalidArguments: 7,
+var exitOrder = []int{
+	ExitOK, ExitHumanRequired, ExitActionRequired, ExitPreflightBlocked,
+	ExitInProgressOrBusy, ExitNeedsReview, ExitFatal, ExitInvalidArguments,
 }
 
 // StatusMap returns the exit code descriptions for a capabilities manifest.
@@ -44,7 +44,7 @@ func StatusName(code int) string {
 
 // ExitPriority returns the precedence used when multiple blockers are recorded.
 func ExitPriority(code int) int {
-	return exitPriority[code]
+	return max(0, slices.Index(exitOrder, code))
 }
 
 // Envelope defines the common installer CLI response fields.

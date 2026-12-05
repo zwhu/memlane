@@ -2,6 +2,7 @@ package agents
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -352,11 +354,8 @@ func probeHostHookTrustAppServer(
 		return HostHookTrustReport{}, false
 	}
 
-	stderrDone := make(chan struct{})
-	go func() {
-		defer close(stderrDone)
-		_, _ = io.Copy(io.Discard, stderr)
-	}()
+	var drains sync.WaitGroup
+	drains.Go(func() { _, _ = io.Copy(io.Discard, stderr) })
 
 	stopWatch := make(chan struct{})
 	watchDone := make(chan struct{})
@@ -374,38 +373,27 @@ func probeHostHookTrustAppServer(
 		<-watchDone
 		_ = stdin.Close()
 
-		stdoutDone := make(chan struct{})
-		go func() {
-			defer close(stdoutDone)
-			_, _ = io.Copy(io.Discard, stdout)
-		}()
+		drains.Go(func() { _, _ = io.Copy(io.Discard, stdout) })
 		pipesDone := make(chan struct{})
 		go func() {
-			defer close(pipesDone)
-			<-stdoutDone
-			<-stderrDone
+			drains.Wait()
+			close(pipesDone)
 		}()
 
-		if probeCtx.Err() != nil {
-			killProcessGroup(cmd)
-			<-pipesDone
-			_ = cmd.Wait()
-			return
+		// Let the client remove its temporary files after stdin EOF.
+		grace := time.NewTimer(hookTrustGracefulExitTimeout)
+		defer grace.Stop()
+		if probeCtx.Err() == nil {
+			select {
+			case <-pipesDone:
+				_ = cmd.Wait()
+				return
+			case <-probeCtx.Done():
+			case <-grace.C:
+			}
 		}
-
-		// Give the child a short graceful window to exit cleanly on stdin EOF
-		// (so codex/traecli remove their tmp/arg0* directories and exit 0).
-		graceTimer := time.NewTimer(hookTrustGracefulExitTimeout)
-		defer graceTimer.Stop()
-		select {
-		case <-pipesDone:
-		case <-probeCtx.Done():
-			killProcessGroup(cmd)
-			<-pipesDone
-		case <-graceTimer.C:
-			killProcessGroup(cmd)
-			<-pipesDone
-		}
+		killProcessGroup(cmd)
+		<-pipesDone
 		_ = cmd.Wait()
 	}()
 
@@ -490,15 +478,8 @@ func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, allo
 	snapshotMismatch := false
 	for _, item := range items {
 		cmdStr := strings.TrimSpace(item.Command)
-		sourcePath := strings.TrimSpace(item.SourcePath)
-		if sourcePath == "" {
-			sourcePath = strings.TrimSpace(item.SourcePathSnk)
-		}
-		eventName := strings.TrimSpace(item.EventName)
-		if eventName == "" {
-			eventName = strings.TrimSpace(item.EventNameSnake)
-		}
-		eventName = DisplayHookEventName(eventName)
+		sourcePath := cmp.Or(strings.TrimSpace(item.SourcePath), strings.TrimSpace(item.SourcePathSnk))
+		eventName := DisplayHookEventName(cmp.Or(strings.TrimSpace(item.EventName), strings.TrimSpace(item.EventNameSnake)))
 
 		keyID, hasKeyID := parseHookStateKey(item.Key)
 		if sourcePath == "" && hasKeyID {
@@ -525,10 +506,7 @@ func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, allo
 		}
 		seenKeys[dedupKey] = true
 
-		trustStatus := strings.ToLower(strings.TrimSpace(item.TrustStatus))
-		if trustStatus == "" {
-			trustStatus = strings.ToLower(strings.TrimSpace(item.TrustStatusSnk))
-		}
+		trustStatus := strings.ToLower(cmp.Or(strings.TrimSpace(item.TrustStatus), strings.TrimSpace(item.TrustStatusSnk)))
 		enabled := true
 		if item.Enabled != nil {
 			enabled = *item.Enabled
@@ -603,31 +581,20 @@ func matchesManagedRPCHook(hostKind, event, command, sourcePath, binaryPath stri
 func recordHookTrustEntry(report *HostHookTrustReport, entry HostHookTrustEntry) {
 	report.TotalManaged++
 	report.Entries = append(report.Entries, entry)
-	switch entry.TrustStatus {
-	case HookTrustUntrusted:
+	switch {
+	case entry.TrustStatus == HookTrustUntrusted:
 		report.UntrustedCount++
-		appendUniqueEvent(&report.UntrustedEvents, entry.EventName)
-	case HookTrustModified:
+	case entry.TrustStatus == HookTrustModified:
 		report.ModifiedCount++
-		appendUniqueEvent(&report.UntrustedEvents, entry.EventName)
-	case HookTrustTrusted, HookTrustManaged:
-		if !entry.Enabled {
-			report.DisabledCount++
-			appendUniqueEvent(&report.UntrustedEvents, entry.EventName)
-		} else {
-			report.TrustedCount++
-		}
+	case !entry.Enabled:
+		report.DisabledCount++
+	case entry.TrustStatus == "", entry.TrustStatus == HookTrustTrusted, entry.TrustStatus == HookTrustManaged:
+		report.TrustedCount++
+		return
 	default:
-		if !entry.Enabled {
-			report.DisabledCount++
-			appendUniqueEvent(&report.UntrustedEvents, entry.EventName)
-		} else if entry.TrustStatus != "" {
-			report.UntrustedCount++
-			appendUniqueEvent(&report.UntrustedEvents, entry.EventName)
-		} else {
-			report.TrustedCount++
-		}
+		report.UntrustedCount++
 	}
+	appendUniqueEvent(&report.UntrustedEvents, entry.EventName)
 }
 
 func appendUniqueEvent(dst *[]string, event string) {
@@ -693,21 +660,9 @@ func probeHostHookTrustTOML(
 		rawKey := id.stateKey()
 		id.sourcePath = canonicalHookPath(id.sourcePath)
 		canonKey := id.stateKey()
-		stateObj, ok := stateByKey[canonKey]
-		if !ok {
-			stateObj, ok = stateByKey[rawKey]
-		}
-		displayEvent := entry.event
-		if !ok {
-			recordHookTrustEntry(&report, HostHookTrustEntry{
-				Key:         canonKey,
-				EventName:   displayEvent,
-				Command:     entry.command,
-				SourcePath:  entry.sourcePath,
-				TrustStatus: HookTrustUntrusted,
-				Enabled:     true,
-			})
-			continue
+		stateObj := stateByKey[canonKey]
+		if stateObj == nil {
+			stateObj = stateByKey[rawKey]
 		}
 		trustedHash, _ := stateObj["trusted_hash"].(string)
 		enabledVal, hasEnabled := stateObj["enabled"].(bool)
@@ -718,7 +673,7 @@ func probeHostHookTrustTOML(
 		}
 		recordHookTrustEntry(&report, HostHookTrustEntry{
 			Key:         canonKey,
-			EventName:   displayEvent,
+			EventName:   entry.event,
 			Command:     entry.command,
 			SourcePath:  entry.sourcePath,
 			TrustStatus: trustStatus,

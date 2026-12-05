@@ -70,49 +70,14 @@ func recoverStaleOwner(ctx context.Context, opts RecoverOptions, checkReceipt fu
 		}
 	}
 
-	recConfig, cfgErr := canonicalPathMaybeMissing(rec.ConfigPath)
-	recData, dataErr := canonicalDir(rec.StoreRoot)
-	if cfgErr != nil || dataErr != nil || recConfig != canonicalConfig || recData != lock.StoreRoot() {
+	if !ownerTargets(rec, lock.StoreRoot(), canonicalConfig) {
 		return RecoverResult{}, fmt.Errorf("%w: receipt targets different store or config", ErrOwnerMismatch)
 	}
 
-	pids := map[int]struct{}{rec.PID: {}}
-	expectedStarts := make(map[int]string)
-	if started := strings.TrimSpace(rec.Started); started != "" {
-		expectedStarts[rec.PID] = started
+	expectedStarts, err := recoveryIdentities(rec)
+	if err != nil {
+		return RecoverResult{}, err
 	}
-	for _, pid := range rec.Children {
-		pids[pid] = struct{}{}
-	}
-	for _, pid := range rec.ServiceChildren {
-		pids[pid] = struct{}{}
-	}
-	for rawPID, rawStart := range rec.ChildStartTimes {
-		pid, parseErr := strconv.Atoi(rawPID)
-		if parseErr != nil {
-			return RecoverResult{}, fmt.Errorf("%w: invalid child start pid %q", ErrRecoveryRefused, rawPID)
-		}
-		pids[pid] = struct{}{}
-		if started := strings.TrimSpace(rawStart); started != "" {
-			expectedStarts[pid] = started
-		}
-	}
-	for rawPID, rawStart := range rec.ObservedDescendants {
-		pid, parseErr := strconv.Atoi(rawPID)
-		if parseErr != nil {
-			return RecoverResult{}, fmt.Errorf("%w: invalid descendant pid %q", ErrRecoveryRefused, rawPID)
-		}
-		pids[pid] = struct{}{}
-		if started := strings.TrimSpace(rawStart); started != "" && expectedStarts[pid] == "" {
-			expectedStarts[pid] = started
-		}
-	}
-	for pid := range pids {
-		if pid <= 1 {
-			return RecoverResult{}, fmt.Errorf("%w: owner process identity unavailable (%d)", ErrRecoveryRefused, pid)
-		}
-	}
-
 	inspectTable := opts.ProcessTable
 	if inspectTable == nil {
 		inspectTable = ProcessTable
@@ -142,7 +107,7 @@ func recoverStaleOwner(ctx context.Context, opts RecoverOptions, checkReceipt fu
 		}
 		return true
 	}
-	for pid := range pids {
+	for pid := range expectedStarts {
 		if info, exists := table[pid]; exists {
 			if isReusedPID(pid, info) {
 				// POSIX/macOS kernels never recycle pid while any process still has
@@ -152,10 +117,8 @@ func recoverStaleOwner(ctx context.Context, opts RecoverOptions, checkReceipt fu
 			}
 			return RecoverResult{}, fmt.Errorf("%w: recorded process %d remains", ErrRecoveryRefused, pid)
 		}
-		for _, info := range table {
-			if info.PGID == pid {
-				return RecoverResult{}, fmt.Errorf("%w: recorded process group %d remains", ErrRecoveryRefused, pid)
-			}
+		if tableHasGroup(table, pid) {
+			return RecoverResult{}, fmt.Errorf("%w: recorded process group %d remains", ErrRecoveryRefused, pid)
 		}
 	}
 
@@ -175,12 +138,7 @@ func recoverStaleOwner(ctx context.Context, opts RecoverOptions, checkReceipt fu
 	var extraLocks []*os.File
 	defer func() {
 		for _, lf := range extraLocks {
-			for {
-				if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_UN); err == nil || !errors.Is(err, syscall.EINTR) {
-					break
-				}
-			}
-			_ = lf.Close()
+			_ = unlockFile(lf)
 		}
 	}()
 	for _, rawLock := range opts.LockFiles {
@@ -191,39 +149,16 @@ func recoverStaleOwner(ctx context.Context, opts RecoverOptions, checkReceipt fu
 		if !filepath.IsAbs(lockFile) {
 			return RecoverResult{}, fmt.Errorf("%w: lock file must be absolute: %s", ErrRecoveryRefused, lockFile)
 		}
-		if info, statErr := os.Lstat(lockFile); statErr == nil {
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-				return RecoverResult{}, fmt.Errorf("%w: lock file must be private regular file: %s", ErrRecoveryRefused, lockFile)
-			}
-		} else if !os.IsNotExist(statErr) {
-			return RecoverResult{}, fmt.Errorf("%w: %v", ErrRecoveryRefused, statErr)
+		f, _, err := openRegularFile(lockFile, os.O_CREATE|os.O_RDWR, true, "lock file must be private regular file")
+		if err != nil {
+			return RecoverResult{}, fmt.Errorf("%w: %s: %v", ErrRecoveryRefused, lockFile, err)
 		}
-		f, openErr := os.OpenFile(lockFile, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
-		if openErr != nil {
-			return RecoverResult{}, fmt.Errorf("%w: cannot open lock file %s: %v", ErrRecoveryRefused, lockFile, openErr)
-		}
-		fInfo, statErr := f.Stat()
-		if statErr != nil || !fInfo.Mode().IsRegular() || fInfo.Mode().Perm()&0o077 != 0 {
+		if err := f.Chmod(0o600); err != nil {
 			_ = f.Close()
-			return RecoverResult{}, fmt.Errorf("%w: lock file must be private regular file: %s", ErrRecoveryRefused, lockFile)
+			return RecoverResult{}, fmt.Errorf("%w: %v", ErrRecoveryRefused, err)
 		}
-		if chmodErr := f.Chmod(0o600); chmodErr != nil {
-			_ = f.Close()
-			return RecoverResult{}, fmt.Errorf("%w: %v", ErrRecoveryRefused, chmodErr)
-		}
-		for {
-			flockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-			if flockErr == nil {
-				break
-			}
-			if errors.Is(flockErr, syscall.EINTR) {
-				continue
-			}
-			_ = f.Close()
-			if errors.Is(flockErr, syscall.EWOULDBLOCK) || errors.Is(flockErr, syscall.EAGAIN) {
-				return RecoverResult{}, fmt.Errorf("%w: lock file %s is active", ErrRecoveryRefused, lockFile)
-			}
-			return RecoverResult{}, fmt.Errorf("%w: lock file %s check failed: %v", ErrRecoveryRefused, lockFile, flockErr)
+		if err := acquireFileLock(f, ErrOwnerLocked); err != nil {
+			return RecoverResult{}, fmt.Errorf("%w: lock file %s check failed: %v", ErrRecoveryRefused, lockFile, err)
 		}
 		extraLocks = append(extraLocks, f)
 	}
@@ -242,6 +177,62 @@ func recoverStaleOwner(ctx context.Context, opts RecoverOptions, checkReceipt fu
 		return RecoverResult{}, err
 	}
 	return RecoverResult{Status: "released", Archive: archivePath}, nil
+}
+
+func ownerChildPIDs(rec OwnerRecord) map[int]struct{} {
+	pids := make(map[int]struct{}, len(rec.Children)+len(rec.ServiceChildren))
+	for _, pid := range rec.Children {
+		pids[pid] = struct{}{}
+	}
+	for _, pid := range rec.ServiceChildren {
+		pids[pid] = struct{}{}
+	}
+	return pids
+}
+
+func recoveryIdentities(rec OwnerRecord) (map[int]string, error) {
+	starts := make(map[int]string)
+	for pid := range ownerChildPIDs(rec) {
+		starts[pid] = ""
+	}
+	starts[rec.PID] = strings.TrimSpace(rec.Started)
+	add := func(entries map[string]string, source string, overwrite bool) error {
+		for rawPID, rawStart := range entries {
+			pid, err := strconv.Atoi(rawPID)
+			if err != nil {
+				return fmt.Errorf("%w: invalid %s pid %q", ErrRecoveryRefused, source, rawPID)
+			}
+			if _, exists := starts[pid]; !exists {
+				starts[pid] = ""
+			}
+			if started := strings.TrimSpace(rawStart); started != "" && (overwrite || starts[pid] == "") {
+				starts[pid] = started
+			}
+		}
+		return nil
+	}
+	if err := add(rec.ChildStartTimes, "child start", true); err != nil {
+		return nil, err
+	}
+	if err := add(rec.ObservedDescendants, "descendant", false); err != nil {
+		return nil, err
+	}
+	for pid := range starts {
+		if pid <= 1 {
+			return nil, fmt.Errorf("%w: owner process identity unavailable (%d)", ErrRecoveryRefused, pid)
+		}
+	}
+	return starts, nil
+}
+
+func matchStartForStop(ctx context.Context, pid int, expected string) bool {
+	if ctx == nil || ctx.Err() != nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	matched, err := ProcessStartMatches(ctx, pid, expected)
+	return err == nil && matched
 }
 
 // collectVerifiedOwnerChildren builds the killable descendant set strictly from
@@ -272,14 +263,7 @@ func collectVerifiedOwnerChildren(
 		if info.Started == expected {
 			return info.Started, true
 		}
-		base := ctx
-		if base == nil || base.Err() != nil {
-			base = context.Background()
-		}
-		pCtx, cancel := context.WithTimeout(base, time.Second)
-		defer cancel()
-		matched, err := ProcessStartMatches(pCtx, pid, expected)
-		if err == nil && matched {
+		if matchStartForStop(ctx, pid, expected) {
 			return info.Started, true
 		}
 		return "", false
@@ -302,40 +286,24 @@ func collectVerifiedOwnerChildren(
 	if ownerAlive && rec.PID > 1 && rec.PID != selfPID {
 		verifiedRoots = append(verifiedRoots, rec.PID)
 	}
-	childCandidates := make(map[int]struct{}, len(rec.Children)+len(rec.ServiceChildren))
-	for _, cpid := range rec.Children {
-		if cpid > 1 && cpid != selfPID {
-			childCandidates[cpid] = struct{}{}
-		}
-	}
-	for _, cpid := range rec.ServiceChildren {
-		if cpid > 1 && cpid != selfPID {
-			childCandidates[cpid] = struct{}{}
-		}
-	}
-	for cpid := range childCandidates {
-		key := strconv.Itoa(cpid)
-		if recorded, hasStart := rec.ChildStartTimes[key]; hasStart && strings.TrimSpace(recorded) != "" {
-			if canonicalStarted, ok := matchesRecordedStart(cpid, recorded); ok {
-				verifiedRoots = append(verifiedRoots, cpid)
-				if _, exists := tracked[cpid]; !exists {
-					tracked[cpid] = canonicalStarted
-				}
-			}
+	for pid := range ownerChildPIDs(rec) {
+		if pid <= 1 || pid == selfPID {
 			continue
 		}
-		// Legacy receipt without child_start_times: only accept when the verified owner
-		// is still alive and the kernel process table confirms PPID == rec.PID.
-		if ownerAlive {
-			if info, ok := table[cpid]; ok && info.PPID == rec.PID && info.Started != "" {
-				verifiedRoots = append(verifiedRoots, cpid)
-				if _, exists := tracked[cpid]; !exists {
-					tracked[cpid] = info.Started
-				}
+		var started string
+		if recorded := strings.TrimSpace(rec.ChildStartTimes[strconv.Itoa(pid)]); recorded != "" {
+			started, _ = matchesRecordedStart(pid, recorded)
+		} else if info := table[pid]; ownerAlive && info.PPID == rec.PID {
+			// Legacy receipt: require live kernel parentage.
+			started = info.Started
+		}
+		if started != "" {
+			verifiedRoots = append(verifiedRoots, pid)
+			if _, exists := tracked[pid]; !exists {
+				tracked[pid] = started
 			}
 		}
 	}
-
 	if len(verifiedRoots) > 0 {
 		TrackDescendantsFromTable(verifiedRoots, tracked, table)
 	}
@@ -348,10 +316,6 @@ func collectVerifiedOwnerChildren(
 // configuration path, and kernel start identity.
 // When the owner exits or had already died leaving a dirty receipt, verified children are
 // stopped and the receipt is reconciled under the exclusive .service-owner flock before returning nil.
-func StopVerifiedOwner(ctx context.Context, storeRoot, configPath string, grace, killWait time.Duration) error {
-	return DefaultLockConfig().StopVerifiedOwner(ctx, storeRoot, configPath, grace, killWait)
-}
-
 func (cfg LockConfig) StopVerifiedOwner(ctx context.Context, storeRoot, configPath string, grace, killWait time.Duration) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -360,10 +324,6 @@ func (cfg LockConfig) StopVerifiedOwner(ctx context.Context, storeRoot, configPa
 	if err != nil {
 		return err
 	}
-	if !insp.Locked && !insp.HasReceipt {
-		return nil
-	}
-
 	// If another launcher just acquired the owner lock and hasn't
 	// written the owner receipt yet, wait briefly for the receipt to appear.
 	if insp.Locked && !insp.HasReceipt {
@@ -383,9 +343,9 @@ func (cfg LockConfig) StopVerifiedOwner(ctx context.Context, storeRoot, configPa
 				}
 			}
 		}
-		if !insp.Locked && !insp.HasReceipt {
-			return nil
-		}
+	}
+	if !insp.Locked && !insp.HasReceipt {
+		return nil
 	}
 
 	reconcileReceipt := func() error {
@@ -394,40 +354,24 @@ func (cfg LockConfig) StopVerifiedOwner(ctx context.Context, storeRoot, configPa
 
 	rec, err := cfg.VerifyOwnerRecord(ctx, storeRoot, configPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if nextInsp, nextErr := cfg.InspectOwner(storeRoot); nextErr == nil && !nextInsp.Locked {
-				return nil
+		missing := errors.Is(err, os.ErrNotExist)
+		if missing || errors.Is(err, ErrOwnerProcessChanged) {
+			next, inspectErr := cfg.InspectOwner(storeRoot)
+			if !missing && inspectErr != nil {
+				return inspectErr
 			}
-		}
-		if errors.Is(err, ErrOwnerProcessChanged) {
-			nextInsp, nextErr := cfg.InspectOwner(storeRoot)
-			if nextErr != nil {
-				return nextErr
-			}
-			if !nextInsp.Locked {
+			if inspectErr == nil && !next.Locked {
+				if missing {
+					return nil
+				}
 				// Owner already died and released flock, but receipt remained (dirty/unconfirmed stop).
 				// Stop any kernel-start-verified children/descendants and reconcile the receipt under lock.
-				var errs []error
-				probeBase := ctx
-				if probeBase.Err() != nil {
-					probeBase = context.Background()
+				var stopErr error
+				if table, err := probeProcessTable(ctx, ProcessTable); err == nil {
+					grace, kill := partitionStopBudget(ctx, grace, killWait)
+					stopErr = StopTrackedDescendants(ctx, collectVerifiedOwnerChildren(ctx, rec, false, table), grace, kill)
 				}
-				pCtx, pCancel := context.WithTimeout(probeBase, 2*time.Second)
-				table, tableErr := ProcessTable(pCtx)
-				pCancel()
-				if tableErr == nil {
-					tracked := collectVerifiedOwnerChildren(ctx, rec, false, table)
-					if len(tracked) > 0 {
-						effGrace, effKill := partitionStopBudget(ctx, grace, killWait)
-						if stopErr := StopTrackedDescendants(ctx, tracked, effGrace, effKill); stopErr != nil {
-							errs = append(errs, stopErr)
-						}
-					}
-				}
-				if recErr := reconcileReceipt(); recErr != nil {
-					errs = append(errs, recErr)
-				}
-				return errors.Join(errs...)
+				return errors.Join(stopErr, reconcileReceipt())
 			}
 		}
 		return err
@@ -569,33 +513,18 @@ func stopLiveOwner(ctx context.Context, rec OwnerRecord, expectedStarted, storeR
 ) error {
 	// Snapshot strictly verified child/descendant kernel identities before signaling the owner.
 	var tracked map[int]string
-	probeBase := ctx
-	if probeBase.Err() != nil {
-		probeBase = context.Background()
-	}
-	probeCtx, probeCancel := context.WithTimeout(probeBase, 2*time.Second)
-	table, tableErr := ProcessTable(probeCtx)
-	probeCancel()
+	table, tableErr := probeProcessTable(ctx, ProcessTable)
 	if tableErr == nil {
 		// Trust live parentage only if the bound owner's identity also appears
 		// in this snapshot. Persisted descendant identities can stand alone.
 		owner := table[rec.PID]
-		ownerVerified := checkReceipt == nil || owner.Started == strings.TrimSpace(rec.Started) || owner.Started == expectedStarted
+		ownerVerified := owner.Started != "" && (owner.Started == strings.TrimSpace(rec.Started) || owner.Started == expectedStarted)
 		tracked = collectVerifiedOwnerChildren(ctx, rec, ownerVerified, table)
 	}
 
 	effGrace, effKill := partitionStopBudget(ctx, grace, killWait)
 
-	ownerStillMatches := func() bool {
-		base := ctx
-		if base.Err() != nil {
-			base = context.Background()
-		}
-		pCtx, cancel := context.WithTimeout(base, time.Second)
-		defer cancel()
-		matched, mErr := ProcessStartMatches(pCtx, rec.PID, expectedStarted)
-		return mErr == nil && matched
-	}
+	ownerStillMatches := func() bool { return matchStartForStop(ctx, rec.PID, expectedStarted) }
 
 	// Phase 1: send SIGTERM directly to the verified owner PID so it runs
 	// its own reverse-order shutdown and removes the owner receipt cleanly.
@@ -667,13 +596,8 @@ escalate:
 			return errors.Join(append(errs, inspErr)...)
 		}
 		if !ownerStillMatches() && inspErr == nil && !inspNow.Locked {
-			if !inspNow.HasReceipt {
-				return errors.Join(errs...)
-			}
-			// Reconcile the retained receipt under exclusive flock so we never leave a
-			// dirty receipt blocking the next start nor claim success while children/ports live.
-			if recErr := reconcileReceipt(); recErr != nil {
-				errs = append(errs, recErr)
+			if inspNow.HasReceipt {
+				errs = append(errs, reconcileReceipt())
 			}
 			return errors.Join(errs...)
 		}
@@ -685,9 +609,7 @@ escalate:
 		if inspNow.Locked {
 			errs = append(errs, ErrOwnerLocked)
 		} else if inspNow.HasReceipt {
-			if recErr := reconcileReceipt(); recErr != nil {
-				errs = append(errs, recErr)
-			}
+			errs = append(errs, reconcileReceipt())
 		}
 	} else if checkReceipt != nil {
 		errs = append(errs, inspErr)

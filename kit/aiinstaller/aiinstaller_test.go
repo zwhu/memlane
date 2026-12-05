@@ -1,12 +1,8 @@
 package aiinstaller
 
 import (
-	"archive/tar"
 	"archive/zip"
 	"bytes"
-	"compress/gzip"
-	"crypto/sha256"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -48,45 +44,6 @@ func TestDiagnosticsUseCallerBrand(t *testing.T) {
 				t.Fatalf("unexpected text in output: %q", secret)
 			}
 		}
-	}
-}
-
-func TestExtractAndVerifyTarGzSource(t *testing.T) {
-	var data bytes.Buffer
-	gz := gzip.NewWriter(&data)
-	tarball := tar.NewWriter(gz)
-	for _, name := range []string{"project/pyproject.toml", "project/lib/__init__.py"} {
-		if err := tarball.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: 1}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tarball.Write([]byte("x")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tarball.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := gz.Close(); err != nil {
-		t.Fatal(err)
-	}
-	root := t.TempDir()
-	archive, source := filepath.Join(root, "archive.tar.gz"), filepath.Join(root, "output")
-	if err := os.WriteFile(archive, data.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	packages := []string{"lib"}
-	digest := fmt.Sprintf("%x", sha256.Sum256(data.Bytes()))
-	if err := ExtractTarGzPackages(t.Context(), archive, source, packages); err != nil {
-		t.Fatal(err)
-	}
-	if err := VerifyTarGzSource(archive, source, digest, packages); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(source, "lib", "__init__.py"), []byte("changed"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := VerifyTarGzSource(archive, source, digest, packages); err == nil {
-		t.Fatal("changed source passed verification")
 	}
 }
 

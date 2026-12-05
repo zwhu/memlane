@@ -3,6 +3,7 @@ package aiinstaller
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,24 +28,14 @@ type AppBrand struct {
 }
 
 func (b AppBrand) Normalize() AppBrand {
-	if b.Name == "" {
-		b.Name = "App"
-	}
-	if b.ExecutablePath == "" {
-		b.ExecutablePath = "app"
-	}
-	if b.UserAgent == "" {
-		b.UserAgent = "AIInstaller/1.0"
-	}
+	b.Name = cmp.Or(b.Name, "App")
+	b.ExecutablePath = cmp.Or(b.ExecutablePath, "app")
+	b.UserAgent = cmp.Or(b.UserAgent, "AIInstaller/1.0")
 	if len(b.DoctorArgs) == 0 {
 		b.DoctorArgs = []string{"doctor", "--json"}
 	}
-	if b.PrivacyGuardNote == "" {
-		b.PrivacyGuardNote = "不要读取或复制凭证、登录文件或私人用户数据。"
-	}
-	if b.DiagnosticRetryNote == "" {
-		b.DiagnosticRetryNote = "保留已完成进度和原操作ID。"
-	}
+	b.PrivacyGuardNote = cmp.Or(b.PrivacyGuardNote, "不要读取或复制凭证、登录文件或私人用户数据。")
+	b.DiagnosticRetryNote = cmp.Or(b.DiagnosticRetryNote, "保留已完成进度和原操作ID。")
 	return b
 }
 
@@ -72,9 +63,6 @@ var diagnosticHomes = regexp.MustCompile(`/(?:Users|home)/[^/\s"'<>]+`)
 func redactProxyMatch(re *regexp.Regexp, s string) string {
 	return re.ReplaceAllStringFunc(s, func(match string) string {
 		parts := re.FindStringSubmatch(match)
-		if len(parts) < 5 {
-			return "[代理已脱敏]"
-		}
 		prefix, openQuote, scheme, closeQuote := parts[1], parts[2], parts[3], parts[4]
 		if scheme != "" {
 			return prefix + openQuote + strings.ToLower(scheme) + "://[代理已脱敏]" + closeQuote
@@ -92,11 +80,8 @@ func RedactText(s string) string {
 	s = diagnosticProxyConnect.ReplaceAllString(s, "${1}[代理已脱敏]")
 	s = redactProxyMatch(diagnosticProxyPhrase, s)
 	s = diagnosticSocksURLs.ReplaceAllStringFunc(s, func(raw string) string {
-		parts := diagnosticSocksURLs.FindStringSubmatch(raw)
-		if len(parts) >= 2 && parts[1] != "" {
-			return strings.ToLower(parts[1]) + "://[代理已脱敏]"
-		}
-		return "[代理已脱敏]"
+		scheme, _, _ := strings.Cut(raw, "://")
+		return strings.ToLower(scheme) + "://[代理已脱敏]"
 	})
 	s = diagnosticURLs.ReplaceAllStringFunc(s, func(raw string) string {
 		u, err := url.Parse(raw)
@@ -107,7 +92,6 @@ func RedactText(s string) string {
 		isProxyHost := strings.Contains(strings.ToLower(u.Hostname()), "proxy")
 		u.User, u.RawQuery, u.Fragment = nil, "", ""
 		if hasCreds || isProxyHost {
-			u.Host = ""
 			scheme := strings.ToLower(u.Scheme)
 			if isProxyHost {
 				return scheme + "://[代理已脱敏]"
@@ -162,7 +146,7 @@ func DiagnosticArchive(brand AppBrand, input DiagnosticInput) ([]byte, error) {
 
 func ExportDiagnostic(brand AppBrand, path string, input DiagnosticInput) error {
 	if !filepath.IsAbs(path) {
-		return fmt.Errorf("absolute diagnostic export path required")
+		return errors.New("absolute diagnostic export path required")
 	}
 	b, err := DiagnosticArchive(brand, input)
 	if err != nil {
@@ -180,7 +164,7 @@ func Diagnostics(brand AppBrand, input DiagnosticInput) (report, prompt string, 
 	if len(input.InstallerLog) > limit {
 		input.InstallerLog = "[仅末尾32KiB]\n" + input.InstallerLog[len(input.InstallerLog)-limit:]
 	}
-	b, err := json.MarshalIndent(input, "", "  ")
+	b, err := json.Marshal(input)
 	if err != nil {
 		return "", "", err
 	}
@@ -230,17 +214,8 @@ func PrivateRead(path string) ([]byte, error) {
 }
 
 func PrivateReadBounded(path string, maxBytes int64) ([]byte, error) {
-	for p := filepath.Dir(path); ; p = filepath.Dir(p) {
-		info, err := os.Lstat(p)
-		if err != nil {
-			return nil, err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("private state parent must not be a symlink")
-		}
-		if p == filepath.Dir(p) {
-			break
-		}
+	if err := checkPathParents(filepath.Dir(path), false, "private state parent must not be a symlink"); err != nil {
+		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -260,7 +235,7 @@ func PrivateReadBounded(path string, maxBytes int64) ([]byte, error) {
 	}
 	if int64(len(data)) == maxBytes {
 		var extra [1]byte
-		if _, err := io.ReadFull(f, extra[:]); err == nil {
+		if n, err := io.ReadFull(f, extra[:]); n != 0 {
 			return nil, errors.New("private state exceeds size limit")
 		} else if !errors.Is(err, io.EOF) {
 			return nil, err

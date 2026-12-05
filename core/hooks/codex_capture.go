@@ -3,6 +3,7 @@ package hooks
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"strings"
 )
 
@@ -46,6 +47,15 @@ func codexCaptureProvenance(in object) CaptureProvenance {
 		}
 	}
 	return out
+}
+
+func captureFields(in object) object {
+	if entry := readEntry(in); entry != nil {
+		fields := maps.Clone(in)
+		maps.Copy(fields, entry)
+		return fields
+	}
+	return in
 }
 
 func readEntry(in object) object {

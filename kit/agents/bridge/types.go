@@ -111,15 +111,6 @@ type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 }
-type ChatRequest struct {
-	Model          string         `json:"model"`
-	Messages       []Message      `json:"messages"`
-	ResponseFormat map[string]any `json:"response_format,omitempty"`
-	Stream         bool           `json:"stream,omitempty"`
-	Tools          []any          `json:"tools,omitempty"`
-	Functions      []any          `json:"functions,omitempty"`
-	Sampling       SamplingParams `json:"-"`
-}
 type ParsedRequest struct {
 	System, Prompt                  string
 	OriginalSchema, TransportSchema map[string]any

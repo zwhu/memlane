@@ -11,22 +11,15 @@ import (
 // so quit events can stop owned background services without blocking the caller
 // or duplicating a shutdown in progress.
 type QuitCoordinator struct {
-	mu                  sync.Mutex
-	quitting            bool
-	skipStopOnQuit      bool
-	shutdownRunning     bool
-	shutdownDone        bool
-	lastShutdownErr     error
-	shutdownFailed      bool
-	onShutdownError     func(error)
-	refuseQuitOnError   bool
-	keepAlive           func() bool
-	shutdown            func(context.Context) error
-	requestQuit         func()
-	shutdownTimeout     time.Duration
-	logf                func(string, ...any)
-	shutdownErrorFormat string
-	panicErrorFormat    string
+	mu                sync.Mutex
+	quitting          bool
+	skipStopOnQuit    bool
+	shutdownRunning   bool
+	shutdownDone      bool
+	lastShutdownErr   error
+	onShutdownError   func(error)
+	refuseQuitOnError bool
+	cfg               QuitCoordinatorConfig
 }
 
 const DefaultShutdownTimeout = 15 * time.Second
@@ -54,15 +47,7 @@ func NewQuitCoordinator(cfg QuitCoordinatorConfig) *QuitCoordinator {
 	if cfg.PanicErrorFormat == "" {
 		cfg.PanicErrorFormat = "Background service shutdown panicked: %v"
 	}
-	return &QuitCoordinator{
-		keepAlive:           cfg.KeepAlive,
-		shutdown:            cfg.Shutdown,
-		requestQuit:         cfg.RequestQuit,
-		shutdownTimeout:     cfg.ShutdownTimeout,
-		logf:                cfg.Logf,
-		shutdownErrorFormat: cfg.ShutdownErrorFormat,
-		panicErrorFormat:    cfg.PanicErrorFormat,
-	}
+	return &QuitCoordinator{cfg: cfg}
 }
 
 func (c *QuitCoordinator) IsQuitting() bool {
@@ -78,9 +63,7 @@ func (c *QuitCoordinator) LastShutdownError() error {
 }
 
 func (c *QuitCoordinator) ShutdownFailed() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.shutdownFailed
+	return c.LastShutdownError() != nil
 }
 
 func (c *QuitCoordinator) SetOnShutdownError(fn func(error)) {
@@ -100,8 +83,8 @@ func (c *QuitCoordinator) RequestQuit(stopServices bool) {
 		c.mu.Lock()
 		c.skipStopOnQuit = true
 		c.mu.Unlock()
-		if c.requestQuit != nil {
-			c.requestQuit()
+		if c.cfg.RequestQuit != nil {
+			c.cfg.RequestQuit()
 		}
 		return
 	}
@@ -110,24 +93,20 @@ func (c *QuitCoordinator) RequestQuit(stopServices bool) {
 
 func (c *QuitCoordinator) HandleBeforeQuit(prevent func()) {
 	c.mu.Lock()
-	if c.shutdownDone || c.skipStopOnQuit || (c.keepAlive != nil && c.keepAlive()) {
+	if c.shutdownDone || c.skipStopOnQuit || (c.cfg.KeepAlive != nil && c.cfg.KeepAlive()) {
 		c.quitting = true
 		c.mu.Unlock()
 		return
 	}
-	if c.shutdownRunning {
-		c.mu.Unlock()
-		if prevent != nil {
-			prevent()
-		}
-		return
-	}
+	running := c.shutdownRunning
 	c.mu.Unlock()
 
 	if prevent != nil {
 		prevent()
 	}
-	c.startShutdownAndQuit()
+	if !running {
+		c.startShutdownAndQuit()
+	}
 }
 
 func (c *QuitCoordinator) startShutdownAndQuit() {
@@ -135,8 +114,8 @@ func (c *QuitCoordinator) startShutdownAndQuit() {
 	if c.shutdownDone {
 		c.quitting = true
 		c.mu.Unlock()
-		if c.requestQuit != nil {
-			c.requestQuit()
+		if c.cfg.RequestQuit != nil {
+			c.cfg.RequestQuit()
 		}
 		return
 	}
@@ -148,12 +127,11 @@ func (c *QuitCoordinator) startShutdownAndQuit() {
 	c.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), c.shutdownTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.ShutdownTimeout)
 		defer cancel()
 		err := c.runShutdown(ctx)
 		c.mu.Lock()
 		c.lastShutdownErr = err
-		c.shutdownFailed = err != nil
 		quit := err == nil || !c.refuseQuitOnError
 		onError := c.onShutdownError
 		c.shutdownRunning = false
@@ -162,15 +140,15 @@ func (c *QuitCoordinator) startShutdownAndQuit() {
 		c.mu.Unlock()
 
 		if err != nil {
-			if c.logf != nil {
-				c.logf(c.shutdownErrorFormat, err)
+			if c.cfg.Logf != nil {
+				c.cfg.Logf(c.cfg.ShutdownErrorFormat, err)
 			}
 			if onError != nil {
 				onError(err)
 			}
 		}
-		if quit && c.requestQuit != nil {
-			c.requestQuit()
+		if quit && c.cfg.RequestQuit != nil {
+			c.cfg.RequestQuit()
 		}
 	}()
 }
@@ -178,11 +156,11 @@ func (c *QuitCoordinator) startShutdownAndQuit() {
 func (c *QuitCoordinator) runShutdown(ctx context.Context) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf(c.panicErrorFormat, recovered)
+			err = fmt.Errorf(c.cfg.PanicErrorFormat, recovered)
 		}
 	}()
-	if c.shutdown == nil {
+	if c.cfg.Shutdown == nil {
 		return nil
 	}
-	return c.shutdown(ctx)
+	return c.cfg.Shutdown(ctx)
 }

@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 )
 
 // DefaultLogLimitBytes bounds an active service log file before tail rotation.
@@ -51,32 +50,13 @@ func OpenPrivateLog(path string) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	dirInfo, err := os.Lstat(dir)
+	if err := checkPrivateLogDir(dir); err != nil {
+		return nil, err
+	}
+	file, _, err := openRegularFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, true,
+		"service log must be a private regular file")
 	if err != nil {
 		return nil, err
-	}
-	if !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 || dirInfo.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("service log directory must be private and non-symlink")
-	}
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-			return nil, errors.New("service log must be a private regular file")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		_ = file.Close()
-		return nil, errors.New("service log must be a regular file")
 	}
 	if err := file.Chmod(0o600); err != nil {
 		_ = file.Close()
@@ -101,84 +81,46 @@ func (r *LogRedactor) TrimServiceLog(path string, limit int64) error {
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() {
 		return errors.New("service log cannot be a symlink or non-regular file")
 	}
 	if info.Size() <= limit {
 		return nil
 	}
 
-	source, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	source, srcInfo, err := openRegularFile(path, os.O_RDONLY, false, "service log must be a regular file")
 	if err != nil {
 		return err
 	}
-	srcInfo, err := source.Stat()
-	if err != nil {
-		_ = source.Close()
-		return err
-	}
-	if !srcInfo.Mode().IsRegular() {
-		_ = source.Close()
-		return errors.New("service log cannot be a non-regular file")
-	}
+	defer source.Close()
 	if srcInfo.Size() <= limit {
-		_ = source.Close()
 		return nil
 	}
 	tail, err := readBoundedLogTail(source, srcInfo.Size(), limit)
-	_ = source.Close()
 	if err != nil {
 		return err
 	}
 
-	prevPath := path + ".previous"
-	if prevInfo, err := os.Lstat(prevPath); err == nil {
-		if prevInfo.Mode()&os.ModeSymlink != 0 || !prevInfo.Mode().IsRegular() {
-			return errors.New("previous log path must be a regular file")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	prevFile, err := os.OpenFile(prevPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	prev, _, err := openRegularFile(path+".previous", os.O_WRONLY|os.O_CREATE, false,
+		"previous log path must be a regular file")
 	if err != nil {
 		return err
 	}
-	prevInfo, err := prevFile.Stat()
-	if err != nil {
-		_ = prevFile.Close()
+	if err := prev.Truncate(0); err != nil {
+		_ = prev.Close()
 		return err
 	}
-	if !prevInfo.Mode().IsRegular() {
-		_ = prevFile.Close()
-		return errors.New("previous log path must be a regular file")
-	}
-	if err := prevFile.Chmod(0o600); err != nil {
-		_ = prevFile.Close()
-		return err
-	}
-	if _, err := prevFile.Write(r.RedactBytes(tail)); err != nil {
-		_ = prevFile.Close()
-		return err
-	}
-	if err := prevFile.Sync(); err != nil {
-		_ = prevFile.Close()
-		return err
-	}
-	if err := prevFile.Close(); err != nil {
+	if err := writePrivateFile(prev, r.RedactBytes(tail)); err != nil {
 		return err
 	}
 
-	target, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
+	target, targetInfo, err := openRegularFile(path, os.O_WRONLY, false, "service log must be a regular file")
 	if err != nil {
 		return err
 	}
 	defer target.Close()
-	targetInfo, err := target.Stat()
-	if err != nil {
-		return err
-	}
-	if !targetInfo.Mode().IsRegular() {
-		return errors.New("service log must be a regular file")
+	if !os.SameFile(srcInfo, targetInfo) {
+		return errors.New("service log changed during rotation")
 	}
 	if err := target.Truncate(0); err != nil {
 		return fmt.Errorf("truncate service log: %w", err)
@@ -196,15 +138,11 @@ func (r *LogRedactor) trimServiceLogDir(dir string, limit int64, redactors map[s
 	if !filepath.IsAbs(dir) {
 		return errors.New("service log directory must be absolute")
 	}
-	info, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	if err := checkPrivateLogDir(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o077 != 0 {
-		return errors.New("service log directory must be private and non-symlink")
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -228,37 +166,43 @@ func (r *LogRedactor) trimServiceLogDir(dir string, limit int64, redactors map[s
 	return errors.Join(errs...)
 }
 
-// RedactBytes strips bearer tokens, API keys, proxy credentials, and credential assignments
-// from raw log bytes before persisting rotated tails.
-func (r *LogRedactor) RedactBytes(raw []byte) []byte {
-	result := raw
+func checkPrivateLogDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		return errors.New("service log directory must be private and non-symlink")
+	}
+	return nil
+}
+
+// applyRedaction keeps byte and string redaction on the same rule sequence.
+func applyRedaction[T ~string | ~[]byte](r *LogRedactor, value T, replace func(*regexp.Regexp, T, string) T) T {
 	for _, rule := range redactionRules {
-		result = rule.Pattern.ReplaceAll(result, []byte(rule.Replacement))
+		value = replace(rule.Pattern, value, rule.Replacement)
 	}
 	if r != nil {
 		for _, rule := range r.ExtraRedactPatterns {
 			if rule.Pattern != nil {
-				result = rule.Pattern.ReplaceAll(result, []byte(rule.Replacement))
+				value = replace(rule.Pattern, value, rule.Replacement)
 			}
 		}
 	}
-	return result
+	return value
+}
+
+// RedactBytes strips bearer tokens, API keys, proxy credentials, and credential assignments
+// from raw log bytes before persisting rotated tails.
+func (r *LogRedactor) RedactBytes(raw []byte) []byte {
+	return applyRedaction(r, raw, func(pattern *regexp.Regexp, value []byte, replacement string) []byte {
+		return pattern.ReplaceAll(value, []byte(replacement))
+	})
 }
 
 // RedactLine strips bearer tokens, API keys, and credential assignments.
 func (r *LogRedactor) RedactLine(line string) string {
-	result := line
-	for _, rule := range redactionRules {
-		result = rule.Pattern.ReplaceAllString(result, rule.Replacement)
-	}
-	if r != nil {
-		for _, rule := range r.ExtraRedactPatterns {
-			if rule.Pattern != nil {
-				result = rule.Pattern.ReplaceAllString(result, rule.Replacement)
-			}
-		}
-	}
-	return result
+	return applyRedaction(r, line, (*regexp.Regexp).ReplaceAllString)
 }
 
 // ReadLogTail reads trailing redacted lines from a private regular log file.
@@ -272,30 +216,14 @@ func (r *LogRedactor) ReadLogTail(path string, maxLines int, maxBytes int64) ([]
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("service log path must be absolute")
 	}
-	lstat, err := os.Lstat(path)
+	f, info, err := openRegularFile(path, os.O_RDONLY, true, "service log must be a private regular file")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if lstat.Mode()&os.ModeSymlink != 0 || !lstat.Mode().IsRegular() || lstat.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("service log must be a private regular file")
-	}
-
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, err
-	}
 	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("service log must be a private regular file")
-	}
 	raw, err := readBoundedLogTail(f, info.Size(), maxBytes)
 	if err != nil {
 		return nil, err
@@ -337,20 +265,8 @@ func readBoundedLogTail(file *os.File, size, limit int64) ([]byte, error) {
 	return nil, nil
 }
 
-func RedactLogBytes(raw []byte) []byte {
-	return (*LogRedactor)(nil).RedactBytes(raw)
-}
-
 func RedactLogLine(line string) string {
 	return (*LogRedactor)(nil).RedactLine(line)
-}
-
-func TrimServiceLog(path string, limit int64) error {
-	return (*LogRedactor)(nil).TrimServiceLog(path, limit)
-}
-
-func TrimServiceLogDir(dir string, limit int64) error {
-	return (*LogRedactor)(nil).TrimServiceLogDir(dir, limit)
 }
 
 func ReadLogTail(path string, maxLines int, maxBytes int64) ([]string, error) {

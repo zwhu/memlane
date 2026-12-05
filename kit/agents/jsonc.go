@@ -5,18 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
 )
 
 func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for key := range m {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
+	return slices.Sorted(maps.Keys(m))
 }
 
 type jsonNode struct {
@@ -281,9 +277,8 @@ func PreviewJSONEdit(path string, mutator func(map[string]any) error, summary st
 	}
 	var result []byte
 	if node.open < 0 {
-		if len(after) == 0 {
-			result = raw
-		} else {
+		result = raw
+		if len(after) != 0 {
 			formatted, err := json.MarshalIndent(after, "", "  ")
 			if err != nil {
 				return EditPreview{}, err

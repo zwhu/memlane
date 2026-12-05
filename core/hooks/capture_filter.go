@@ -101,22 +101,9 @@ func EvaluateCaptureFilter(in CaptureFilterInput) CaptureFilterResult {
 		}
 	}
 	if result.Rule == "" {
-		for _, params := range append(inputs, fields) {
-			if result.Rule = explicitToolPathRule(params); result.Rule != "" {
-				result.Source = "tool_path"
-				break
-			}
-		}
+		result.Rule, result.Source = captureToolPathRule(append(inputs, fields), explicitPatch)
 	}
 	if result.Rule == "" {
-		for _, params := range append(inputs, fields) {
-			if result.Rule, result.Source = shellToolPathRule(params, explicitPatch); result.Rule != "" {
-				break
-			}
-		}
-	}
-	if result.Rule == "" {
-		result.Source = ""
 		return result
 	}
 	result.Blocked, result.Category = true, "sensitive_path"
@@ -258,17 +245,11 @@ func visitStrings(value any, visit func(string)) {
 }
 
 func findSecret(content any) string {
-	var values []string
-	visitStrings(content, func(value string) {
-		if rule := secretRule(value); rule != "" {
-			values = append(values, rule)
-		}
-	})
+	found := map[string]bool{}
+	visitStrings(content, func(value string) { found[secretRule(value)] = true })
 	for _, rule := range []string{"private_key", "api_token", "bearer_token"} {
-		for _, found := range values {
-			if rule == found {
-				return rule
-			}
+		if found[rule] {
+			return rule
 		}
 	}
 	return ""
@@ -313,6 +294,20 @@ func normalizedFilterKey(key string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(traceCommandKey(key), "_", ""), "-", "")
 }
 
+func captureToolPathRule(inputs []object, explicitPatch bool) (string, string) {
+	for _, params := range inputs {
+		if rule := explicitToolPathRule(params); rule != "" {
+			return rule, "tool_path"
+		}
+	}
+	for _, params := range inputs {
+		if rule := shellToolPathRule(params, explicitPatch); rule != "" {
+			return rule, "shell_command"
+		}
+	}
+	return "", ""
+}
+
 func explicitToolPathRule(params map[string]any) string {
 	for _, key := range slices.Sorted(maps.Keys(params)) {
 		switch normalizedFilterKey(key) {
@@ -330,7 +325,7 @@ func explicitToolPathRule(params map[string]any) string {
 	return ""
 }
 
-func shellToolPathRule(params map[string]any, explicitPatch bool) (string, string) {
+func shellToolPathRule(params object, explicitPatch bool) string {
 	for _, key := range slices.Sorted(maps.Keys(params)) {
 		switch traceCommandKey(key) {
 		case "cmd", "command", "commandline", "command_line", "input":
@@ -340,9 +335,9 @@ func shellToolPathRule(params map[string]any, explicitPatch bool) (string, strin
 				continue
 			}
 			if rule := sensitiveRule(shellPaths(command)); rule != "" {
-				return rule, "shell_command"
+				return rule
 			}
 		}
 	}
-	return "", ""
+	return ""
 }

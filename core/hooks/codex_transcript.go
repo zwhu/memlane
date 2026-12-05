@@ -2,17 +2,13 @@ package hooks
 
 import (
 	"bytes"
-	"crypto/sha256"
+	"cmp"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"math"
-	"os"
-	"path/filepath"
+	"slices"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -50,28 +46,11 @@ var codexInjectedPrefixes = []string{
 }
 
 func readTranscriptTailBytes(path string) ([]byte, error) {
-	if path == "" {
-		return nil, nil
-	}
-	if !filepath.IsAbs(path) {
-		return nil, ErrInput
-	}
-	initial, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil || !initial.Mode().IsRegular() {
-		return nil, ErrInput
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, ErrInput
+	f, info, err := openTranscriptFile(path)
+	if f == nil {
+		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || !os.SameFile(initial, info) {
-		return nil, ErrInput
-	}
 	size := info.Size()
 	if size == 0 {
 		return nil, nil
@@ -102,22 +81,11 @@ func readTranscriptTailBytes(path string) ([]byte, error) {
 	return raw, nil
 }
 
-func isNonRequestText(text string) bool {
-	for _, prefix := range nonRequestPrefixes {
-		if strings.HasPrefix(text, prefix) {
-			return true
-		}
-	}
-	return false
-}
+func isNonRequestText(text string) bool      { return hasAnyPrefix(text, nonRequestPrefixes) }
+func isCodexInjectedPrompt(text string) bool { return hasAnyPrefix(text, codexInjectedPrefixes) }
 
-func isCodexInjectedPrompt(text string) bool {
-	for _, prefix := range codexInjectedPrefixes {
-		if strings.HasPrefix(text, prefix) {
-			return true
-		}
-	}
-	return false
+func hasAnyPrefix(text string, prefixes []string) bool {
+	return slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(text, prefix) })
 }
 
 func extractBlockText(content any, assistantOnlyText bool) string {
@@ -133,17 +101,17 @@ func extractBlockText(content any, assistantOnlyText bool) string {
 					parts = append(parts, b)
 				}
 			case object:
-				bType := stringField(b, "type")
-				if assistantOnlyText {
-					if bType == "text" || bType == "output_text" || bType == "Text" {
-						if txt, ok := b["text"].(string); ok && txt != "" {
-							parts = append(parts, txt)
-						}
+				switch stringField(b, "type") {
+				case "input_text":
+					if assistantOnlyText {
+						continue
 					}
-				} else if bType == "text" || bType == "input_text" || bType == "output_text" || bType == "Text" {
-					if txt, ok := b["text"].(string); ok && txt != "" {
-						parts = append(parts, txt)
-					}
+				case "text", "output_text", "Text":
+				default:
+					continue
+				}
+				if txt, ok := b["text"].(string); ok && txt != "" {
+					parts = append(parts, txt)
 				}
 			}
 		}
@@ -166,20 +134,14 @@ func hasToolResultBlock(content any) bool {
 	return false
 }
 
-func boolField(in object, key string) bool {
-	v, ok := in[key].(bool)
-	return ok && v
+func parseISO8601Time(raw string) (time.Time, bool) {
+	ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
+	return ts, err == nil
 }
 
-func parseISO8601Time(raw string) (time.Time, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return time.Time{}, false
-	}
-	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-		return ts, true
-	}
-	return time.Time{}, false
+func transcriptTimeBefore(stamp string, cutoff time.Time) bool {
+	at, ok := parseISO8601Time(stamp)
+	return ok && at.Before(cutoff)
 }
 
 func codexRecordTime(rec, payload object) string {
@@ -197,23 +159,17 @@ func appendPromptUnit(units *[]transcriptQA, unit transcriptQA) {
 	if n := len(*units); n > 0 {
 		last := &(*units)[n-1]
 		if !last.Interrupted && last.Answer == "" && normalizeWhitespace(last.Question) == normalizeWhitespace(unit.Question) {
-			if last.PromptTime == "" {
-				last.PromptTime = unit.PromptTime
-			}
-			if last.TurnID == "" {
-				last.TurnID = unit.TurnID
-			}
-			if last.MessageID == "" {
-				last.MessageID = unit.MessageID
-			}
+			last.PromptTime = cmp.Or(last.PromptTime, unit.PromptTime)
+			last.TurnID = cmp.Or(last.TurnID, unit.TurnID)
+			last.MessageID = cmp.Or(last.MessageID, unit.MessageID)
 			return
 		}
 	}
 	*units = append(*units, unit)
 }
 
-func setUnitAnswer(units []transcriptQA, answer, stamp, turnID, msgID string) {
-	if len(units) == 0 {
+func setTranscriptAnswer(units []transcriptQA, answer, stamp, turnID string) {
+	if len(units) == 0 || answer == "" {
 		return
 	}
 	last := &units[len(units)-1]
@@ -221,15 +177,8 @@ func setUnitAnswer(units []transcriptQA, answer, stamp, turnID, msgID string) {
 		return
 	}
 	last.Answer = answer
-	if stamp != "" {
-		last.AnswerTime = stamp
-	}
-	if last.TurnID == "" && turnID != "" {
-		last.TurnID = turnID
-	}
-	if last.MessageID == "" && msgID != "" {
-		last.MessageID = msgID
-	}
+	last.AnswerTime = cmp.Or(stamp, last.AnswerTime)
+	last.TurnID = cmp.Or(last.TurnID, turnID)
 }
 
 func markUnitInterrupted(units []transcriptQA) {
@@ -237,6 +186,16 @@ func markUnitInterrupted(units []transcriptQA) {
 		return
 	}
 	units[len(units)-1].Interrupted = true
+}
+
+func transcriptText(content any, assistant bool) string {
+	return strings.TrimSpace(extractBlockText(content, assistant))
+}
+
+func addTranscriptPrompt(units *[]transcriptQA, text, stamp, turnID, messageID string) {
+	if text != "" && !isNonRequestText(text) {
+		appendPromptUnit(units, transcriptQA{Question: text, PromptTime: stamp, TurnID: turnID, MessageID: messageID})
+	}
 }
 
 func parseTranscriptUnits(raw []byte) []transcriptQA {
@@ -247,11 +206,7 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 		forkPoint          time.Time
 		hasForkPoint       bool
 	)
-	for _, line := range bytes.Split(raw, []byte{'\n'}) {
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
+	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
 		var rec object
 		if err := json.Unmarshal(line, &rec); err != nil || rec == nil {
 			// Skip incomplete or malformed JSONL lines in the tail.
@@ -272,99 +227,65 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 					}
 				}
 			}
-		case "event_msg":
-			payload, _ := rec["payload"].(object)
-			if payload == nil {
-				continue
-			}
-			stamp := codexRecordTime(rec, payload)
-			if hasForkPoint {
-				if at, ok := parseISO8601Time(stamp); ok && at.Before(forkPoint) {
-					continue
-				}
-			}
-			turnID := stringField(payload, "turn_id")
-			switch stringField(payload, "type") {
-			case "task_complete":
-				if ans := strings.TrimSpace(stringField(payload, "last_agent_message")); ans != "" {
-					ts := stringField(rec, "timestamp")
-					if ts == "" {
-						ts = stamp
-					}
-					setUnitAnswer(codexEventUnits, ans, ts, turnID, "")
-					setUnitAnswer(codexResponseUnits, ans, ts, turnID, "")
-				}
-			case "turn_aborted":
-				markUnitInterrupted(codexEventUnits)
-				markUnitInterrupted(codexResponseUnits)
-			case "user_message":
-				text := stringField(payload, "message", "text")
-				if text == "" {
-					text = strings.TrimSpace(extractBlockText(payload["content"], false))
-				}
-				if text != "" && !isNonRequestText(text) {
-					appendPromptUnit(&codexEventUnits, transcriptQA{Question: text, PromptTime: stamp, TurnID: turnID})
-				}
-			case "agent_message":
-				text := stringField(payload, "message", "text")
-				if text == "" {
-					text = strings.TrimSpace(extractBlockText(payload["content"], true))
-				}
-				if text != "" {
-					setUnitAnswer(codexEventUnits, text, stamp, turnID, "")
-				}
-			case "item_completed":
-				item, _ := payload["item"].(object)
-				if item == nil {
-					continue
-				}
-				switch stringField(item, "type") {
-				case "UserMessage":
-					text := strings.TrimSpace(extractBlockText(item["content"], false))
-					if text != "" && !isNonRequestText(text) {
-						appendPromptUnit(&codexEventUnits, transcriptQA{
-							Question:   text,
-							PromptTime: stamp,
-							TurnID:     turnID,
-							MessageID:  stringField(item, "id"),
-						})
-					}
-				case "AgentMessage":
-					text := strings.TrimSpace(extractBlockText(item["content"], true))
-					if text != "" {
-						setUnitAnswer(codexEventUnits, text, stamp, turnID, "")
-					}
-				}
-			}
-		case "response_item":
+		case "event_msg", "response_item":
 			payload, _ := rec["payload"].(object)
 			if payload == nil {
 				continue
 			}
 			stamp := stringField(rec, "timestamp")
-			if hasForkPoint {
-				if at, ok := parseISO8601Time(stamp); ok && at.Before(forkPoint) {
-					continue
-				}
+			if recType == "event_msg" {
+				stamp = codexRecordTime(rec, payload)
 			}
-			itemType := stringField(payload, "type")
-			if itemType != "" && itemType != "message" {
+			if hasForkPoint && transcriptTimeBefore(stamp, forkPoint) {
 				continue
 			}
-			switch stringField(payload, "role") {
-			case "user":
-				text := strings.TrimSpace(extractBlockText(payload["content"], false))
-				if text != "" && !isNonRequestText(text) && !isCodexInjectedPrompt(text) {
-					appendPromptUnit(&codexResponseUnits, transcriptQA{Question: text, PromptTime: stamp})
+			if recType == "response_item" {
+				if kind := stringField(payload, "type"); kind != "" && kind != "message" {
+					continue
 				}
-			case "assistant":
-				text := strings.TrimSpace(extractBlockText(payload["content"], true))
-				if text != "" {
-					setUnitAnswer(codexResponseUnits, text, stamp, "", "")
+				switch stringField(payload, "role") {
+				case "user":
+					text := transcriptText(payload["content"], false)
+					if !isCodexInjectedPrompt(text) {
+						addTranscriptPrompt(&codexResponseUnits, text, stamp, "", "")
+					}
+				case "assistant":
+					setTranscriptAnswer(codexResponseUnits, transcriptText(payload["content"], true), stamp, "")
+				}
+				continue
+			}
+			turnID := stringField(payload, "turn_id")
+			switch stringField(payload, "type") {
+			case "task_complete":
+				answer := stringField(payload, "last_agent_message")
+				ts := cmp.Or(stringField(rec, "timestamp"), stamp)
+				setTranscriptAnswer(codexEventUnits, answer, ts, turnID)
+				setTranscriptAnswer(codexResponseUnits, answer, ts, turnID)
+			case "turn_aborted":
+				markUnitInterrupted(codexEventUnits)
+				markUnitInterrupted(codexResponseUnits)
+			case "user_message", "agent_message":
+				user := stringField(payload, "type") == "user_message"
+				text := stringField(payload, "message", "text")
+				if text == "" {
+					text = transcriptText(payload["content"], !user)
+				}
+				if user {
+					addTranscriptPrompt(&codexEventUnits, text, stamp, turnID, "")
+				} else {
+					setTranscriptAnswer(codexEventUnits, text, stamp, turnID)
+				}
+			case "item_completed":
+				item, _ := payload["item"].(object)
+				switch stringField(item, "type") {
+				case "UserMessage":
+					addTranscriptPrompt(&codexEventUnits, transcriptText(item["content"], false), stamp, turnID, stringField(item, "id"))
+				case "AgentMessage":
+					setTranscriptAnswer(codexEventUnits, transcriptText(item["content"], true), stamp, turnID)
 				}
 			}
 		case "user", "assistant":
-			if rec["forkedFrom"] != nil || boolField(rec, "isSidechain") {
+			if rec["forkedFrom"] != nil || rec["isSidechain"] == true {
 				continue
 			}
 			stamp := stringField(rec, "timestamp")
@@ -376,26 +297,17 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 				content = rec["content"]
 			}
 			if recType == "assistant" {
-				text := strings.TrimSpace(extractBlockText(content, true))
-				if text != "" {
-					setUnitAnswer(claudeUnits, text, stamp, "", "")
-				}
+				setTranscriptAnswer(claudeUnits, transcriptText(content, true), stamp, "")
 				continue
 			}
-			rawText := strings.TrimSpace(extractBlockText(content, false))
+			rawText := transcriptText(content, false)
 			if strings.HasPrefix(rawText, interruptedMarker) {
 				markUnitInterrupted(claudeUnits)
 			}
-			if hasToolResultBlock(content) || boolField(rec, "isMeta") || boolField(rec, "isCompactSummary") {
+			if hasToolResultBlock(content) || rec["isMeta"] == true || rec["isCompactSummary"] == true {
 				continue
 			}
-			if rawText != "" && !isNonRequestText(rawText) {
-				appendPromptUnit(&claudeUnits, transcriptQA{
-					Question:   rawText,
-					PromptTime: stamp,
-					MessageID:  stringField(rec, "uuid"),
-				})
-			}
+			addTranscriptPrompt(&claudeUnits, rawText, stamp, "", stringField(rec, "uuid"))
 		}
 	}
 	if len(codexEventUnits) > 0 {
@@ -493,21 +405,8 @@ func selectTranscriptQA(units []transcriptQA, hintQuestion, stopAnswer, hintTurn
 	return transcriptQA{}, transcriptSkip
 }
 
-func codexTurnMessageID(sessionID, promptTime, question, answer string) string {
-	raw, err := json.Marshal([]string{sessionID, promptTime, question, answer})
-	if err != nil {
-		raw = []byte(sessionID + "\x00" + promptTime + "\x00" + question + "\x00" + answer)
-	}
-	sum := sha256.Sum256(raw)
-	return fmt.Sprintf("turn:%x", sum[:12])
-}
-
 func normalizeStopCapture(in object, sessionID string) (object, bool, error) {
-	fields := in
-	if entry, ok := in["entry"].(object); ok {
-		fields = maps.Clone(in)
-		maps.Copy(fields, entry)
-	}
+	fields := captureFields(in)
 	question := stringField(fields, "question", "prompt")
 	answer := stringField(fields, "answer", "last_assistant_message")
 	if question != "" && answer != "" {
@@ -533,21 +432,19 @@ func normalizeStopCapture(in object, sessionID string) (object, bool, error) {
 		return in, true, nil
 	}
 	out := maps.Clone(in)
-	if question == "" && qa.Question != "" {
-		out["question"] = qa.Question
-	}
-	if answer == "" && qa.Answer != "" {
-		out["answer"] = qa.Answer
-	}
-	if entry, ok := out["entry"].(object); ok {
-		entryClone := maps.Clone(entry)
+	fillQA := func(fields object) {
 		if question == "" && qa.Question != "" {
-			entryClone["question"] = qa.Question
+			fields["question"] = qa.Question
 		}
 		if answer == "" && qa.Answer != "" {
-			entryClone["answer"] = qa.Answer
+			fields["answer"] = qa.Answer
 		}
-		out["entry"] = entryClone
+	}
+	fillQA(out)
+	if entry := readEntry(in); entry != nil {
+		entry = maps.Clone(entry)
+		fillQA(entry)
+		out["entry"] = entry
 	}
 	if stringField(out, "prompt_time") == "" && validRFC3339(qa.PromptTime) {
 		out["prompt_time"] = qa.PromptTime
@@ -562,7 +459,7 @@ func normalizeStopCapture(in object, sessionID string) (object, bool, error) {
 		if qa.MessageID != "" {
 			out["message_id"] = "turn:" + qa.MessageID
 		} else {
-			out["message_id"] = codexTurnMessageID(
+			out["message_id"] = hashedTurnID(
 				sessionID,
 				qa.PromptTime,
 				stringField(out, "question", "prompt"),

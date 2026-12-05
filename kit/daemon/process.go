@@ -116,10 +116,7 @@ func parseLoopbackURL(raw string, requireRootPath bool) (origin string, port str
 // ValidateLoopbackURL verifies raw is an http://127.0.0.1:<port> origin with no query, userinfo, or sub-path.
 func ValidateLoopbackURL(raw string) (string, error) {
 	origin, _, _, err := parseLoopbackURL(raw, true)
-	if err != nil {
-		return "", err
-	}
-	return origin, nil
+	return origin, err
 }
 
 // CheckPortFree verifies nobody is currently listening on the validated loopback port.
@@ -149,7 +146,6 @@ func CheckPortFree(rawURL string) error {
 // ManagedProcess owns one child started in a detached session/process group.
 type ManagedProcess struct {
 	spec          ServiceSpec
-	cmd           *exec.Cmd
 	pid           int
 	startIdentity string
 	done          chan struct{}
@@ -183,12 +179,7 @@ func StartManagedProcess(spec ServiceSpec, onUnexpectedExit func(ServiceStatus))
 	}
 
 	cmd := exec.Command(spec.Command, spec.Args...)
-	if spec.Dir != "" {
-		cmd.Dir = spec.Dir
-	}
-	if spec.Env != nil {
-		cmd.Env = slices.Clone(spec.Env)
-	}
+	cmd.Dir, cmd.Env = spec.Dir, slices.Clone(spec.Env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -208,7 +199,6 @@ func StartManagedProcess(spec ServiceSpec, onUnexpectedExit func(ServiceStatus))
 	startCancel()
 	proc := &ManagedProcess{
 		spec:          specCopy,
-		cmd:           cmd,
 		pid:           cmd.Process.Pid,
 		startIdentity: startIdentity,
 		done:          make(chan struct{}),
@@ -283,13 +273,7 @@ func ProcessGroupExists(pid int) bool {
 		if psErr != nil {
 			return true
 		}
-		target := strconv.Itoa(pid)
-		for _, row := range strings.Split(string(out), "\n") {
-			if strings.TrimSpace(row) == target {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(strings.Fields(string(out)), strconv.Itoa(pid))
 	}
 	return false
 }
@@ -312,9 +296,6 @@ func partitionStopBudget(ctx context.Context, grace, killWait time.Duration) (ti
 	if killWait <= 0 {
 		killWait = 5 * time.Second
 	}
-	if ctx == nil {
-		return grace, killWait
-	}
 	deadline, hasDeadline := ctx.Deadline()
 	if !hasDeadline {
 		return grace, killWait
@@ -330,17 +311,8 @@ func partitionStopBudget(ctx context.Context, grace, killWait time.Duration) (ti
 	if remaining >= 900*time.Millisecond && effKill < 500*time.Millisecond {
 		effKill = 500 * time.Millisecond
 	}
-	if effKill > killWait {
-		effKill = killWait
-	}
-	if effKill > remaining/2 {
-		effKill = remaining / 2
-	}
-	effGrace := remaining - effKill
-	if effGrace < 0 {
-		effGrace = 0
-	}
-	return effGrace, effKill
+	effKill = min(effKill, killWait, remaining/2)
+	return remaining - effKill, effKill
 }
 
 // StopGroup terminates the entire child process group using SIGTERM then SIGKILL,
@@ -361,113 +333,30 @@ func (p *ManagedProcess) StopGroup(ctx context.Context, grace, killWait time.Dur
 	groupCleared := p.groupCleared
 	p.mu.Unlock()
 
-	if isChannelClosed(p.done) {
-		if groupCleared {
-			return nil
-		}
-		if !ProcessGroupExists(p.pid) {
-			p.mu.Lock()
-			p.groupCleared = true
-			p.mu.Unlock()
-			return nil
-		}
-		// Guard against signalling an unrelated process group if p.pid was
-		// recycled after our child exited.
-		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		table, err := ProcessTable(probeCtx)
-		cancel()
-		if err == nil {
-			if info, exists := table[p.pid]; exists && p.startIdentity != "" && info.Started != p.startIdentity {
-				p.mu.Lock()
-				p.groupCleared = true
-				p.mu.Unlock()
-				return nil
-			}
-			hasGroupMember := false
-			for _, info := range table {
-				if info.PGID == p.pid {
-					hasGroupMember = true
-					break
-				}
-			}
-			if !hasGroupMember {
-				p.mu.Lock()
-				p.groupCleared = true
-				p.mu.Unlock()
-				return nil
-			}
-		}
+	if isChannelClosed(p.done) && (groupCleared || p.groupGone(ctx)) {
+		p.mu.Lock()
+		p.groupCleared = true
+		p.mu.Unlock()
+		return nil
 	}
-
-	effGrace, effKill := partitionStopBudget(ctx, grace, killWait)
-
-	sendAndWait := func(sig syscall.Signal, wait time.Duration, honorCtx bool) error {
-		if isChannelClosed(p.done) && !ProcessGroupExists(p.pid) {
-			return nil
+	gone := func() bool { return groupCleared || (isChannelClosed(p.done) && !ProcessGroupExists(p.pid)) }
+	if err := stopInPhases(ctx, grace, killWait, func(sig syscall.Signal) (bool, error) {
+		if isChannelClosed(p.done) && p.groupGone(ctx) {
+			groupCleared = true
+			return true, nil
 		}
-		if err := syscall.Kill(-p.pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
-			if errors.Is(err, syscall.EPERM) {
-				if ProcessGroupExists(p.pid) {
-					return err
-				}
-			} else {
-				return err
-			}
+		err := syscall.Kill(-p.pid, sig)
+		if errors.Is(err, syscall.ESRCH) || (errors.Is(err, syscall.EPERM) && !ProcessGroupExists(p.pid)) {
+			err = nil
 		}
-		deadline := time.Now().Add(wait)
-		for {
-			if isChannelClosed(p.done) && !ProcessGroupExists(p.pid) {
-				return nil
-			}
-			if !time.Now().Before(deadline) {
-				return nil
-			}
-			if honorCtx {
-				select {
-				case <-p.done:
-					if !ProcessGroupExists(p.pid) {
-						return nil
-					}
-					time.Sleep(25 * time.Millisecond)
-				case <-ctx.Done():
-					return nil
-				case <-time.After(25 * time.Millisecond):
-				}
-			} else {
-				select {
-				case <-p.done:
-					if !ProcessGroupExists(p.pid) {
-						return nil
-					}
-					time.Sleep(25 * time.Millisecond)
-				case <-time.After(25 * time.Millisecond):
-				}
-			}
-		}
-	}
-
-	if effGrace > 0 && ctx.Err() == nil {
-		if err := sendAndWait(syscall.SIGTERM, effGrace, true); err != nil {
-			return err
-		}
-		if isChannelClosed(p.done) && !ProcessGroupExists(p.pid) {
-			return nil
-		}
-	}
-
-	// Escalate to SIGKILL. If ctx already expired, still deliver SIGKILL and allow
-	// a brief bounded reap window so stubborn groups do not survive as orphans.
-	killWindow := effKill
-	honorKillCtx := true
-	if killWindow <= 0 || ctx.Err() != nil {
-		killWindow = 250 * time.Millisecond
-		honorKillCtx = false
-	}
-	if err := sendAndWait(syscall.SIGKILL, killWindow, honorKillCtx); err != nil {
+		return false, err
+	}, func() (bool, error) { return gone(), nil }); err != nil {
 		return err
 	}
-
-	if isChannelClosed(p.done) && !ProcessGroupExists(p.pid) {
+	if gone() {
+		p.mu.Lock()
+		p.groupCleared = true
+		p.mu.Unlock()
 		return nil
 	}
 	if ctx.Err() != nil {
@@ -476,19 +365,75 @@ func (p *ManagedProcess) StopGroup(ctx context.Context, grace, killWait time.Dur
 	return fmt.Errorf("owned process group exit unconfirmed: %d", p.pid)
 }
 
+func (p *ManagedProcess) groupGone(ctx context.Context) bool {
+	if !ProcessGroupExists(p.pid) {
+		return true
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	table, err := ProcessTable(probeCtx)
+	if err != nil {
+		return false
+	}
+	// A different lstart means the original session has already disappeared.
+	info, exists := table[p.pid]
+	return (exists && p.startIdentity != "" && info.Started != p.startIdentity) || !tableHasGroup(table, p.pid)
+}
+
+func tableHasGroup(table map[int]ProcessInfo, pid int) bool {
+	for _, info := range table {
+		if info.PGID == pid {
+			return true
+		}
+	}
+	return false
+}
+
+// stopInPhases reserves time for SIGKILL and still escalates after cancellation.
+func stopInPhases(ctx context.Context, grace, killWait time.Duration,
+	signal func(syscall.Signal) (bool, error), gone func() (bool, error),
+) error {
+	wait := func(waitCtx context.Context, duration time.Duration) bool {
+		waitCtx, cancel := context.WithTimeout(waitCtx, duration)
+		defer cancel()
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if done, err := gone(); err == nil && done {
+				return true
+			}
+			select {
+			case <-waitCtx.Done():
+				return false
+			case <-ticker.C:
+			}
+		}
+	}
+	grace, killWait = partitionStopBudget(ctx, grace, killWait)
+	if grace > 0 && ctx.Err() == nil {
+		done, err := signal(syscall.SIGTERM)
+		if err != nil || done || wait(ctx, grace) {
+			return err
+		}
+	}
+	killCtx := ctx
+	if killWait <= 0 || ctx.Err() != nil {
+		killCtx, killWait = context.Background(), 250*time.Millisecond
+	}
+	done, err := signal(syscall.SIGKILL)
+	if err == nil && !done {
+		wait(killCtx, killWait)
+	}
+	return err
+}
+
 func TrackDescendantsFromTable(roots []int, known map[int]string, table map[int]ProcessInfo) bool {
 	if known == nil {
 		return false
 	}
 	changed := false
 	for pid, started := range known {
-		if pid <= 1 || started == "" {
-			delete(known, pid)
-			changed = true
-			continue
-		}
-		info, ok := table[pid]
-		if !ok || info.Started != started {
+		if pid <= 1 || started == "" || table[pid].Started != started {
 			delete(known, pid)
 			changed = true
 		}
@@ -512,12 +457,9 @@ func TrackDescendantsFromTable(roots []int, known map[int]string, table map[int]
 			if _, seen := tracked[pid]; seen {
 				continue
 			}
-			if _, isChild := tracked[info.PPID]; isChild {
-				tracked[pid] = struct{}{}
-				added = true
-				continue
-			}
-			if _, sameGroup := rootSet[info.PGID]; sameGroup {
+			_, isChild := tracked[info.PPID]
+			_, sameGroup := rootSet[info.PGID]
+			if isChild || sameGroup {
 				tracked[pid] = struct{}{}
 				added = true
 			}
@@ -530,12 +472,8 @@ func TrackDescendantsFromTable(roots []int, known map[int]string, table map[int]
 		if _, isRoot := rootSet[pid]; isRoot {
 			continue
 		}
-		info, ok := table[pid]
-		if !ok || info.Started == "" {
-			continue
-		}
-		if known[pid] != info.Started {
-			known[pid] = info.Started
+		if started := table[pid].Started; started != "" && known[pid] != started {
+			known[pid] = started
 			changed = true
 		}
 	}
@@ -567,101 +505,52 @@ func StopTrackedDescendantsWith(
 	if killWait <= 0 {
 		killWait = 5 * time.Second
 	}
-	remaining := make(map[int]string, len(known))
-	for pid, started := range known {
-		if pid > 1 && started != "" {
-			remaining[pid] = started
-		}
-	}
-	if len(remaining) == 0 {
-		return nil
-	}
-	probeTable := func() (map[int]ProcessInfo, error) {
-		base := ctx
-		if base.Err() != nil {
-			base = context.Background()
-		}
-		probeCtx, cancel := context.WithTimeout(base, 2*time.Second)
-		defer cancel()
-		return tableFn(probeCtx)
-	}
-	effGrace, effKill := partitionStopBudget(ctx, grace, killWait)
-	runPhase := func(sig syscall.Signal, wait time.Duration, honorCtx bool) error {
-		table, err := probeTable()
-		if err != nil {
-			return err
-		}
-		live := make(map[int]string)
-		for pid, started := range remaining {
-			if info, ok := table[pid]; ok && info.Started == started {
-				live[pid] = started
-			}
-		}
-		remaining = live
+	remaining := maps.Clone(known)
+	maps.DeleteFunc(remaining, func(pid int, started string) bool { return pid <= 1 || started == "" })
+	probe := func() (bool, error) {
 		if len(remaining) == 0 {
-			return nil
+			return true, nil
+		}
+		table, err := probeProcessTable(ctx, tableFn)
+		if err != nil {
+			return false, err
+		}
+		maps.DeleteFunc(remaining, func(pid int, started string) bool { return table[pid].Started != started })
+		return len(remaining) == 0, nil
+	}
+	signal := func(sig syscall.Signal) (bool, error) {
+		if done, err := probe(); done || err != nil {
+			return done, err
 		}
 		for pid := range remaining {
 			if err := signalFn(pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.EPERM) {
-				return err
+				return false, err
 			}
 		}
-		deadline := time.Now().Add(wait)
-		for time.Now().Before(deadline) {
-			if honorCtx && ctx.Err() != nil {
-				return nil
-			}
-			time.Sleep(25 * time.Millisecond)
-			table, err = probeTable()
-			if err != nil {
-				continue
-			}
-			stillAlive := make(map[int]string)
-			for pid, started := range remaining {
-				if info, ok := table[pid]; ok && info.Started == started {
-					stillAlive[pid] = started
-				}
-			}
-			remaining = stillAlive
-			if len(remaining) == 0 {
-				return nil
-			}
-		}
-		return nil
+		return false, nil
 	}
-	if effGrace > 0 && ctx.Err() == nil {
-		if err := runPhase(syscall.SIGTERM, effGrace, true); err != nil {
-			return err
-		}
-		if len(remaining) == 0 {
-			return nil
-		}
-	}
-	killWindow := effKill
-	honorKillCtx := true
-	if killWindow <= 0 || ctx.Err() != nil {
-		killWindow = 250 * time.Millisecond
-		honorKillCtx = false
-	}
-	if err := runPhase(syscall.SIGKILL, killWindow, honorKillCtx); err != nil {
+	if err := stopInPhases(ctx, grace, killWait, signal, probe); err != nil {
 		return err
 	}
-	if len(remaining) == 0 {
-		return nil
-	}
-	table, err := probeTable()
-	if err != nil {
+	if _, err := probe(); err != nil {
 		return err
 	}
-	for pid, started := range remaining {
-		if info, ok := table[pid]; ok && info.Started == started {
-			if ctx.Err() != nil {
-				return fmt.Errorf("owned descendant process exit unconfirmed: %d: %w", pid, ctx.Err())
-			}
-			return fmt.Errorf("owned descendant process exit unconfirmed: %d", pid)
+	for pid := range remaining {
+		if ctx.Err() != nil {
+			return fmt.Errorf("owned descendant process exit unconfirmed: %d: %w", pid, ctx.Err())
 		}
+		return fmt.Errorf("owned descendant process exit unconfirmed: %d", pid)
 	}
 	return nil
+}
+
+func probeProcessTable(ctx context.Context, inspect func(context.Context) (map[int]ProcessInfo, error)) (map[int]ProcessInfo, error) {
+	if ctx == nil || ctx.Err() != nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return inspect(ctx)
 }
 
 // PID returns the OS process identifier of the direct child.
@@ -744,7 +633,8 @@ var loopbackProbeTransport = func() *http.Transport {
 	return transport
 }()
 
-func newLoopbackProbeClient(timeout time.Duration) *http.Client {
+// NewLoopbackClient bounds requests, disables proxies and refuses redirects.
+func NewLoopbackClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = time.Second
 	}
@@ -755,11 +645,6 @@ func newLoopbackProbeClient(timeout time.Duration) *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
-}
-
-// NewLoopbackClient returns an HTTP client configured for bounded, no-redirect loopback requests.
-func NewLoopbackClient(timeout time.Duration) *http.Client {
-	return newLoopbackProbeClient(timeout)
 }
 
 // LoopbackGetJSON sends a GET request to a validated 127.0.0.1 HTTP origin + endpoint
@@ -773,15 +658,7 @@ func LoopbackGetJSON(ctx context.Context, origin, endpoint string, headers map[s
 	if _, _, _, err := parseLoopbackURL(target, false); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	client := newLoopbackProbeClient(timeout)
-	resp, err := client.Do(req)
+	resp, err := loopbackGet(ctx, NewLoopbackClient(timeout), target, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -826,28 +703,23 @@ func WaitReady(ctx context.Context, proc *ManagedProcess, check func(context.Con
 		procDone = proc.Done()
 	}
 
-	checkExited := func() (bool, error) {
-		if procDone == nil {
-			return false, nil
+	checkExited := func() error {
+		if !isChannelClosed(procDone) {
+			return nil
 		}
-		select {
-		case <-procDone:
-			st := proc.Status()
-			if allowCleanExit && st.ExitCode != nil && *st.ExitCode == 0 && st.Signal == "" {
-				procDone = nil
-				return false, nil
-			}
-			return true, &ExitedBeforeReadyError{Status: st}
-		default:
-			return false, nil
+		st := proc.Status()
+		if allowCleanExit && st.ExitCode != nil && *st.ExitCode == 0 && st.Signal == "" {
+			procDone = nil
+			return nil
 		}
+		return &ExitedBeforeReadyError{Status: st}
 	}
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	for {
-		if exited, err := checkExited(); exited {
+		if err := checkExited(); err != nil {
 			return err
 		}
 		if waitCtx.Err() != nil {
@@ -855,7 +727,7 @@ func WaitReady(ctx context.Context, proc *ManagedProcess, check func(context.Con
 		}
 		ready, err := check(waitCtx)
 		if err != nil {
-			if exited, exitErr := checkExited(); exited {
+			if exitErr := checkExited(); exitErr != nil {
 				return exitErr
 			}
 			if waitCtx.Err() != nil {
@@ -868,12 +740,6 @@ func WaitReady(ctx context.Context, proc *ManagedProcess, check func(context.Con
 		}
 		select {
 		case <-procDone:
-			st := proc.Status()
-			if allowCleanExit && st.ExitCode != nil && *st.ExitCode == 0 && st.Signal == "" {
-				procDone = nil
-				continue
-			}
-			return &ExitedBeforeReadyError{Status: st}
 		case <-waitCtx.Done():
 			return waitCtx.Err()
 		case <-ticker.C:
@@ -890,55 +756,41 @@ func WaitHTTPReady(ctx context.Context, proc *ManagedProcess, rawURL string, hea
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	client := newLoopbackProbeClient(time.Second)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-	probeOnce := func() bool {
-		req, reqErr := http.NewRequestWithContext(probeCtx, http.MethodGet, targetURL, nil)
-		if reqErr != nil {
-			return false
-		}
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-		resp, doErr := client.Do(req)
-		if doErr != nil {
-			return false
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
+	client := NewLoopbackClient(time.Second)
+	err = WaitReady(ctx, proc, func(ctx context.Context) (bool, error) {
+		return probeHTTP(ctx, client, targetURL, headers) == nil, nil
+	}, timeout, 0, false)
+	var exited *ExitedBeforeReadyError
+	switch {
+	case errors.As(err, &exited):
+		return fmt.Errorf("owned service %s exited before readiness", exited.Status.Role)
+	case err != nil:
+		return fmt.Errorf("service readiness timed out: %s (%w)", targetURL, err)
+	default:
+		return nil
 	}
+}
 
-	for {
-		if proc != nil {
-			select {
-			case <-proc.Done():
-				return fmt.Errorf("owned service %s exited before readiness", proc.spec.Role)
-			default:
-			}
-		}
-		if probeOnce() {
-			return nil
-		}
-		if proc != nil {
-			select {
-			case <-proc.Done():
-				return fmt.Errorf("owned service %s exited before readiness", proc.spec.Role)
-			case <-probeCtx.Done():
-				return fmt.Errorf("service readiness timed out: %s (%w)", targetURL, probeCtx.Err())
-			case <-ticker.C:
-			}
-		} else {
-			select {
-			case <-probeCtx.Done():
-				return fmt.Errorf("service readiness timed out: %s (%w)", targetURL, probeCtx.Err())
-			case <-ticker.C:
-			}
-		}
+func loopbackGet(ctx context.Context, client *http.Client, target string, headers map[string]string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
 	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	return client.Do(req)
+}
+
+func probeHTTP(ctx context.Context, client *http.Client, target string, headers map[string]string) error {
+	resp, err := loopbackGet(ctx, client, target, headers)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health check returned HTTP %d", resp.StatusCode)
+	}
+	return nil
 }

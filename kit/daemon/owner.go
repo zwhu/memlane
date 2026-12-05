@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -14,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"unicode"
 )
 
 var (
@@ -75,18 +75,10 @@ func unmarshalOwnerRecord(raw []byte) (OwnerRecord, error) {
 
 func (cfg LockConfig) normalized() (LockConfig, error) {
 	defaults := DefaultLockConfig()
-	if cfg.OwnerLockFilename == "" {
-		cfg.OwnerLockFilename = defaults.OwnerLockFilename
-	}
-	if cfg.OwnerReceiptFilename == "" {
-		cfg.OwnerReceiptFilename = defaults.OwnerReceiptFilename
-	}
-	if cfg.RecoveredReceiptPrefix == "" {
-		cfg.RecoveredReceiptPrefix = strings.TrimSuffix(cfg.OwnerReceiptFilename, ".json") + "-recovered-"
-	}
-	if cfg.UpgradeLockFilename == "" {
-		cfg.UpgradeLockFilename = defaults.UpgradeLockFilename
-	}
+	cfg.OwnerLockFilename = cmp.Or(cfg.OwnerLockFilename, defaults.OwnerLockFilename)
+	cfg.OwnerReceiptFilename = cmp.Or(cfg.OwnerReceiptFilename, defaults.OwnerReceiptFilename)
+	cfg.RecoveredReceiptPrefix = cmp.Or(cfg.RecoveredReceiptPrefix, strings.TrimSuffix(cfg.OwnerReceiptFilename, ".json")+"-recovered-")
+	cfg.UpgradeLockFilename = cmp.Or(cfg.UpgradeLockFilename, defaults.UpgradeLockFilename)
 	for _, name := range []string{
 		cfg.OwnerLockFilename, cfg.OwnerReceiptFilename, cfg.RecoveredReceiptPrefix,
 		cfg.UpgradeLockFilename, cfg.ActivationLockFilename,
@@ -126,7 +118,6 @@ type OwnerLock struct {
 	storeRoot   string
 	receiptPath string
 	marshal     func(OwnerRecord) ([]byte, error)
-	closed      bool
 }
 
 // StoreRoot returns the canonicalized store root path guarded by this lock.
@@ -205,6 +196,59 @@ func Flock(file *os.File, operation int) error {
 	}
 }
 
+func acquireFileLock(file *os.File, busy error) error {
+	err := Flock(file, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		_ = file.Close()
+		if flockBusy(err) {
+			return busy
+		}
+	}
+	return err
+}
+
+func unlockFile(file *os.File) error {
+	return errors.Join(Flock(file, syscall.LOCK_UN), file.Close())
+}
+
+func releaseFileLock(file **os.File) error {
+	if *file == nil {
+		return nil
+	}
+	err := unlockFile(*file)
+	*file = nil
+	return err
+}
+
+func regularFile(info os.FileInfo, private bool) bool {
+	return info.Mode().IsRegular() && (!private || info.Mode().Perm()&0o077 == 0)
+}
+
+// Check both the directory entry and opened descriptor. O_NONBLOCK prevents
+// blocking if a regular file is replaced with a FIFO between the two checks.
+func openRegularFile(path string, flags int, private bool, invalid string) (*os.File, os.FileInfo, error) {
+	if info, err := os.Lstat(path); err == nil {
+		if !regularFile(info, private) {
+			return nil, nil, errors.New(invalid)
+		}
+	} else if flags&os.O_CREATE == 0 || !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, err
+	}
+	file, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err == nil && !regularFile(info, private) {
+		err = errors.New(invalid)
+	}
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	return file, info, nil
+}
+
 func flockBusy(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
 }
@@ -229,30 +273,12 @@ func (cfg LockConfig) AcquireUpgradeLock(storeRoot string) (*UpgradeLock, error)
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(canonical, cfg.UpgradeLockFilename)
-	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() {
-			return nil, errors.New("upgrade lock must be a regular file")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	file, _, err := openRegularFile(filepath.Join(canonical, cfg.UpgradeLockFilename),
+		os.O_CREATE|os.O_RDWR, true, "upgrade lock must be a private regular file")
 	if err != nil {
 		return nil, err
 	}
-	info, err := file.Stat()
-	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0) {
-		err = errors.New("upgrade lock must be a private regular file")
-	}
-	if err == nil {
-		err = Flock(file, syscall.LOCK_EX|syscall.LOCK_NB)
-		if flockBusy(err) {
-			err = ErrUpgradeLocked
-		}
-	}
-	if err != nil {
-		_ = file.Close()
+	if err := acquireFileLock(file, ErrUpgradeLocked); err != nil {
 		return nil, err
 	}
 	return &UpgradeLock{file: file}, nil
@@ -265,12 +291,7 @@ func (l *UpgradeLock) Release() error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.file == nil {
-		return nil
-	}
-	err := errors.Join(Flock(l.file, syscall.LOCK_UN), l.file.Close())
-	l.file = nil
-	return err
+	return releaseFileLock(&l.file)
 }
 
 func (cfg LockConfig) acquireStoreLock(storeRoot string) (*OwnerLock, error) {
@@ -282,44 +303,16 @@ func (cfg LockConfig) acquireStoreLock(storeRoot string) (*OwnerLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	lockPath := filepath.Join(canonical, cfg.OwnerLockFilename)
-	if info, err := os.Lstat(lockPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return nil, errors.New("service owner lock must be a regular file")
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-
-	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	file, _, err := openRegularFile(filepath.Join(canonical, cfg.OwnerLockFilename),
+		os.O_CREATE|os.O_RDWR, false, "service owner lock must be a regular file")
 	if err != nil {
 		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		_ = file.Close()
-		return nil, errors.New("service owner lock must be a regular file")
 	}
 	if err := file.Chmod(0o600); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
-	for {
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		_ = file.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, ErrOwnerLocked
-		}
+	if err := acquireFileLock(file, ErrOwnerLocked); err != nil {
 		return nil, err
 	}
 	return &OwnerLock{
@@ -357,7 +350,7 @@ func (l *OwnerLock) WriteRecord(rec OwnerRecord) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed || l.file == nil {
+	if l.file == nil {
 		return errors.New("owner lock already released")
 	}
 	if rec.Children == nil {
@@ -376,32 +369,22 @@ func (l *OwnerLock) WriteRecord(rec OwnerRecord) error {
 	if err != nil {
 		return err
 	}
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
+	defer os.Remove(tmpPath)
+	if err := writePrivateFile(tmpFile, payload); err != nil {
 		return err
 	}
-	if _, err := tmpFile.Write(payload); err != nil {
-		_ = tmpFile.Close()
+	return os.Rename(tmpPath, l.receiptPath)
+}
+
+func writePrivateFile(file *os.File, payload []byte) (err error) {
+	defer func() { err = errors.Join(err, file.Close()) }()
+	if err := file.Chmod(0o600); err != nil {
 		return err
 	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
+	if _, err := file.Write(payload); err != nil {
 		return err
 	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, l.receiptPath); err != nil {
-		return err
-	}
-	cleanupTmp = false
-	return nil
+	return file.Sync()
 }
 
 // RemoveRecord deletes the owner receipt, ignoring absence.
@@ -410,13 +393,11 @@ func (l *OwnerLock) RemoveRecord() error {
 		return nil
 	}
 	l.mu.Lock()
-	receiptPath := l.receiptPath
-	closed := l.closed
-	l.mu.Unlock()
-	if closed || receiptPath == "" {
+	defer l.mu.Unlock()
+	if l.file == nil || l.receiptPath == "" {
 		return nil
 	}
-	err := os.Remove(receiptPath)
+	err := os.Remove(l.receiptPath)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -430,30 +411,7 @@ func (l *OwnerLock) Release() error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed {
-		return nil
-	}
-	l.closed = true
-	if l.file == nil {
-		return nil
-	}
-	var errs []error
-	for {
-		err := syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		errs = append(errs, err)
-		break
-	}
-	if err := l.file.Close(); err != nil {
-		errs = append(errs, err)
-	}
-	l.file = nil
-	return errors.Join(errs...)
+	return releaseFileLock(&l.file)
 }
 
 // ReadOwnerRecord reads and validates a private regular owner receipt.
@@ -472,25 +430,12 @@ func (cfg LockConfig) ReadOwnerRecord(storeRoot string) (OwnerRecord, []byte, er
 		return rec, nil, err
 	}
 	receiptPath := filepath.Join(canonical, cfg.OwnerReceiptFilename)
-	lstat, err := os.Lstat(receiptPath)
-	if err != nil {
-		return rec, nil, err
-	}
-	if lstat.Mode()&os.ModeSymlink != 0 || !lstat.Mode().IsRegular() || lstat.Mode().Perm()&0o077 != 0 {
-		return rec, nil, errors.New("private regular owner receipt required")
-	}
-
-	f, err := os.OpenFile(receiptPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, info, err := openRegularFile(receiptPath, os.O_RDONLY, true, "private regular owner receipt required")
 	if err != nil {
 		return rec, nil, err
 	}
 	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return rec, nil, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > maxOwnerReceiptBytes {
+	if info.Size() > maxOwnerReceiptBytes {
 		return rec, nil, errors.New("private regular owner receipt exceeds safety policy")
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxOwnerReceiptBytes+1))
@@ -553,11 +498,8 @@ func ProcessStartMatches(ctx context.Context, pid int, expected string) (bool, e
 	if actual == expected {
 		return true, nil
 	}
-	actualC, errC := processStartTimeWithEnv(ctx, pid, []string{"LC_ALL=C"})
-	if errC == nil && actualC == expected {
-		return true, nil
-	}
-	return false, nil
+	actualC, err := processStartTimeWithEnv(ctx, pid, []string{"LC_ALL=C"})
+	return err == nil && actualC == expected, nil
 }
 
 // OwnerInspection summarizes the current .service-owner flock and receipt state.
@@ -571,10 +513,6 @@ type OwnerInspection struct {
 
 // InspectOwner performs a non-blocking probe of the canonical .service-owner flock
 // and reads the owner receipt when present without mutating ownership.
-func InspectOwner(storeRoot string) (OwnerInspection, error) {
-	return DefaultLockConfig().InspectOwner(storeRoot)
-}
-
 func (cfg LockConfig) InspectOwner(storeRoot string) (OwnerInspection, error) {
 	cfg, err := cfg.normalized()
 	if err != nil {
@@ -599,17 +537,7 @@ func (cfg LockConfig) InspectOwner(storeRoot string) (OwnerInspection, error) {
 
 // ProbeFileLockedReadOnly probes an exclusive flock without creating or changing the file.
 func ProbeFileLockedReadOnly(path string) (locked bool, exists bool, err error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, false, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
-	if !info.Mode().IsRegular() {
-		return false, true, errors.New("lock must be a regular file")
-	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	file, _, err := openRegularFile(path, os.O_RDONLY, false, "lock must be a regular file")
 	if errors.Is(err, os.ErrNotExist) {
 		return false, false, nil
 	}
@@ -617,13 +545,6 @@ func ProbeFileLockedReadOnly(path string) (locked bool, exists bool, err error) 
 		return false, true, err
 	}
 	defer file.Close()
-	info, err = file.Stat()
-	if err != nil {
-		return false, true, err
-	}
-	if !info.Mode().IsRegular() {
-		return false, true, errors.New("lock must be a regular file")
-	}
 	err = Flock(file, syscall.LOCK_SH|syscall.LOCK_NB)
 	if flockBusy(err) {
 		return true, true, nil
@@ -656,30 +577,19 @@ func (cfg LockConfig) InspectOwnerReadOnly(storeRoot string) (OwnerInspection, e
 }
 
 func (cfg LockConfig) inspectOwnerReceipt(out OwnerInspection) OwnerInspection {
-	receiptPath := filepath.Join(out.StoreRoot, cfg.OwnerReceiptFilename)
-	if _, statErr := os.Lstat(receiptPath); errors.Is(statErr, os.ErrNotExist) {
-		return out
-	} else if statErr != nil {
-		out.HasReceipt = true
-		out.ReceiptErr = statErr
+	rec, _, err := cfg.ReadOwnerRecord(out.StoreRoot)
+	if errors.Is(err, os.ErrNotExist) {
 		return out
 	}
-	out.HasReceipt = true
-	rec, _, readErr := cfg.ReadOwnerRecord(out.StoreRoot)
-	if readErr != nil {
-		out.ReceiptErr = readErr
-		return out
+	out.HasReceipt, out.ReceiptErr = true, err
+	if err == nil {
+		out.Record = rec
 	}
-	out.Record = rec
 	return out
 }
 
 // VerifyOwnerRecord reads the owner receipt and confirms it matches the target
 // store/config and a currently live process with the same kernel start identity.
-func VerifyOwnerRecord(ctx context.Context, storeRoot, configPath string) (OwnerRecord, error) {
-	return DefaultLockConfig().VerifyOwnerRecord(ctx, storeRoot, configPath)
-}
-
 func (cfg LockConfig) VerifyOwnerRecord(ctx context.Context, storeRoot, configPath string) (OwnerRecord, error) {
 	rec, _, err := cfg.ReadOwnerRecord(storeRoot)
 	if err != nil {
@@ -693,9 +603,7 @@ func (cfg LockConfig) VerifyOwnerRecord(ctx context.Context, storeRoot, configPa
 	if err != nil {
 		return rec, fmt.Errorf("%w: %v", ErrOwnerMismatch, err)
 	}
-	recConfig, cfgErr := canonicalPathMaybeMissing(rec.ConfigPath)
-	recData, dataErr := canonicalDir(rec.StoreRoot)
-	if rec.PID < 1 || cfgErr != nil || dataErr != nil || recConfig != canonicalConfig || recData != canonicalStore {
+	if rec.PID < 1 || !ownerTargets(rec, canonicalStore, canonicalConfig) {
 		return rec, ErrOwnerMismatch
 	}
 	matched, err := ProcessStartMatches(ctx, rec.PID, rec.Started)
@@ -705,30 +613,10 @@ func (cfg LockConfig) VerifyOwnerRecord(ctx context.Context, storeRoot, configPa
 	return rec, nil
 }
 
-func splitFieldsN(s string, maxFields int) []string {
-	var fields []string
-	i := 0
-	n := len(s)
-	for len(fields) < maxFields-1 {
-		for i < n && unicode.IsSpace(rune(s[i])) {
-			i++
-		}
-		if i >= n {
-			return fields
-		}
-		start := i
-		for i < n && !unicode.IsSpace(rune(s[i])) {
-			i++
-		}
-		fields = append(fields, s[start:i])
-	}
-	for i < n && unicode.IsSpace(rune(s[i])) {
-		i++
-	}
-	if i < n {
-		fields = append(fields, strings.TrimSpace(s[i:]))
-	}
-	return fields
+func ownerTargets(rec OwnerRecord, store, config string) bool {
+	recConfig, cfgErr := canonicalPathMaybeMissing(rec.ConfigPath)
+	recStore, storeErr := canonicalDir(rec.StoreRoot)
+	return cfgErr == nil && storeErr == nil && recConfig == config && recStore == store
 }
 
 // ProcessTable captures the current system process table via /bin/ps.
@@ -739,11 +627,8 @@ func ProcessTable(ctx context.Context) (map[int]ProcessInfo, error) {
 	}
 	table := make(map[int]ProcessInfo)
 	for _, line := range strings.Split(string(out), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		fields := splitFieldsN(line, 4)
-		if len(fields) != 4 {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
 			continue
 		}
 		pid, err1 := strconv.Atoi(fields[0])
@@ -752,12 +637,11 @@ func ProcessTable(ctx context.Context) (map[int]ProcessInfo, error) {
 		if err1 != nil || err2 != nil || err3 != nil || pid <= 0 {
 			continue
 		}
-		table[pid] = ProcessInfo{
-			PID:     pid,
-			PPID:    ppid,
-			PGID:    pgid,
-			Started: fields[3],
+		// Preserve the original lstart spacing for comparison with ps -p.
+		for _, field := range fields[:3] {
+			_, line, _ = strings.Cut(line, field)
 		}
+		table[pid] = ProcessInfo{PID: pid, PPID: ppid, PGID: pgid, Started: strings.TrimSpace(line)}
 	}
 	return table, nil
 }

@@ -63,30 +63,29 @@ func literalHookWords(command string) []string {
 }
 
 // ValidLoopbackHTTPURL reports whether a hook can use this local gateway URL.
-func ValidLoopbackHTTPURL(raw string) bool {
+func ValidLoopbackHTTPURL(raw string) bool { return loopbackHTTPPort(raw) != "" }
+
+func loopbackHTTPPort(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
 		strings.Contains(raw, "#") || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
-		return false
+		return ""
 	}
 	host, port := u.Hostname(), u.Port()
 	if (host != "localhost" && host != "127.0.0.1") || u.Host != host+":"+port {
-		return false
+		return ""
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
-	return err == nil && n != 0 && strconv.FormatUint(n, 10) == port
+	if err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
+		return ""
+	}
+	return port
 }
 
 // SameLoopbackGatewayURL reports whether both URLs address the same local gateway port.
 func SameLoopbackGatewayURL(actual, expected string) bool {
-	if !ValidLoopbackHTTPURL(actual) || !ValidLoopbackHTTPURL(expected) {
-		return false
-	}
-	actualURL, _ := url.Parse(actual)
-	expectedURL, _ := url.Parse(expected)
-	actualPort, _ := strconv.ParseUint(actualURL.Port(), 10, 16)
-	expectedPort, _ := strconv.ParseUint(expectedURL.Port(), 10, 16)
-	return actualPort == expectedPort
+	port := loopbackHTTPPort(actual)
+	return port != "" && port == loopbackHTTPPort(expected)
 }
 
 // SameHookKeyFile reports whether both paths identify the same valid private hook key.

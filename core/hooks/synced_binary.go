@@ -66,22 +66,8 @@ func syncedProfileValue(profiles map[string]json.RawMessage, dir string) json.Ra
 	if canonical == "" {
 		return nil
 	}
-	for _, key := range []string{canonical, cleaned} {
-		if value, ok := profiles[key]; ok {
-			return value
-		}
-	}
-	// Accept an existing key written with the cleaned spelling of an alias.
-	matched := ""
-	for key := range profiles {
-		if _, resolved := hookProfilePaths(key); resolved == canonical && (matched == "" || key < matched) {
-			matched = key
-		}
-	}
-	if matched != "" {
-		return profiles[matched]
-	}
-	return nil
+	value, _ := lookupHookHostBinding(profiles, cleaned, canonical)
+	return value
 }
 
 // RecordSyncedHookBinaries merges successfully synced targets into the store cache.
@@ -123,10 +109,7 @@ func RecordSyncedHookBinaries(storeRoot string, updates []SyncedHookBinary) erro
 		if entries[host] == nil {
 			entries[host] = make(map[string]json.RawMessage)
 		}
-		encoded, err := json.Marshal(update.BinaryPath)
-		if err != nil {
-			return err
-		}
+		encoded, _ := json.Marshal(update.BinaryPath)
 		delete(entries[host], cleaned)
 		entries[host][canonical] = encoded
 	}

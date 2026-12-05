@@ -15,7 +15,6 @@ type tomlEntry struct {
 	path             []string
 	line, value, end int
 	table            bool
-	valueTree        jsonNode
 }
 
 type tomlParser struct {
@@ -162,24 +161,16 @@ func isBareKey(c byte) bool {
 }
 
 func (p *tomlParser) value(depth int) (any, error) {
-	return p.valueWithLayout(depth, nil)
-}
-
-func (p *tomlParser) valueWithLayout(depth int, layout *jsonNode) (any, error) {
 	if depth > 64 {
 		return nil, errTOML
-	}
-	if layout != nil {
-		layout.start, layout.open = p.i, -1
-		defer func() { layout.end = p.i }()
 	}
 	switch p.at() {
 	case '"', '\'':
 		return p.quoted(true)
 	case '[':
-		return p.arrayValue(depth, layout)
+		return p.arrayValue(depth)
 	case '{':
-		return p.inlineValue(depth, layout)
+		return p.inlineValue(depth)
 	}
 
 	start := p.i
@@ -212,7 +203,7 @@ func (p *tomlParser) valueWithLayout(depth int, layout *jsonNode) (any, error) {
 	return nil, errTOML
 }
 
-func (p *tomlParser) arrayValue(depth int, layout *jsonNode) (any, error) {
+func (p *tomlParser) arrayValue(depth int) (any, error) {
 	p.i++
 	result := []any{}
 	for {
@@ -220,20 +211,13 @@ func (p *tomlParser) arrayValue(depth int, layout *jsonNode) (any, error) {
 		if p.take(']') {
 			return result, nil
 		}
-		entry := jsonMember{start: p.i, comma: -1}
-		item, err := p.valueWithLayout(depth+1, &entry.node)
+		item, err := p.value(depth + 1)
 		if err != nil {
 			return nil, err
 		}
 		result = append(result, item)
 		p.space(true)
-		if p.take(',') {
-			entry.comma = p.i - 1
-		}
-		if layout != nil {
-			layout.members = append(layout.members, entry)
-		}
-		if entry.comma < 0 {
+		if !p.take(',') {
 			if p.take(']') {
 				return result, nil
 			}
@@ -242,10 +226,7 @@ func (p *tomlParser) arrayValue(depth int, layout *jsonNode) (any, error) {
 	}
 }
 
-func (p *tomlParser) inlineValue(depth int, layout *jsonNode) (any, error) {
-	if layout != nil {
-		layout.open = p.i
-	}
+func (p *tomlParser) inlineValue(depth int) (any, error) {
 	p.i++
 	result := map[string]any{}
 	p.space(false)
@@ -254,30 +235,17 @@ func (p *tomlParser) inlineValue(depth int, layout *jsonNode) (any, error) {
 	}
 	for {
 		p.space(false)
-		entry := jsonMember{start: p.i, comma: -1}
 		keys, err := p.key()
-		entry.keyEnd, entry.colon = p.i, p.i
 		if err != nil || !p.take('=') {
 			return nil, errTOML
 		}
-		if len(keys) == 1 {
-			entry.key = keys[0]
-		} else {
-			entry.key = strings.Join(keys, "\x00")
-		}
 		p.space(false)
-		item, err := p.valueWithLayout(depth+1, &entry.node)
+		item, err := p.value(depth + 1)
 		if err != nil || !putTOML(result, keys, item) {
 			return nil, errTOML
 		}
 		p.space(false)
-		if p.take(',') {
-			entry.comma = p.i - 1
-		}
-		if layout != nil {
-			layout.members = append(layout.members, entry)
-		}
-		if entry.comma < 0 {
+		if !p.take(',') {
 			if p.take('}') {
 				return result, nil
 			}
@@ -382,12 +350,11 @@ func parseTOML(data []byte) (map[string]any, []tomlEntry, error) {
 			}
 			p.space(false)
 			valueStart := p.i
-			var tree jsonNode
-			value, err := p.valueWithLayout(0, &tree)
+			value, err := p.value(0)
 			if err != nil || !putTOML(current, keys, value) {
 				return nil, nil, errTOML
 			}
-			entries = append(entries, tomlEntry{path: append(slices.Clone(path), keys...), line: line, value: valueStart, end: p.i, valueTree: tree})
+			entries = append(entries, tomlEntry{path: append(slices.Clone(path), keys...), line: line, value: valueStart, end: p.i})
 		}
 		p.space(false)
 		if p.i < len(p.s) && p.at() != '\n' && p.at() != '#' {

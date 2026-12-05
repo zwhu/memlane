@@ -6,6 +6,7 @@ import (
 	"net"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -99,5 +100,56 @@ func TestSupervisorSecondServiceBindFailurePreservesStartupMode(t *testing.T) {
 				t.Fatalf("partial async startup lost its ownership or ready services: inspection=%+v ready=%v error=%v", inspection, ready, err)
 			}
 		})
+	}
+}
+
+func TestSupervisorStopReapsGroupWhileSyncReadinessIsBlocked(t *testing.T) {
+	store := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sup := New(Config{StoreRoot: store, ConfigPath: filepath.Join(store, "runtime.json"), ExternalOwner: true})
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer sup.Stop(ctx)
+	releaseReady := sync.OnceFunc(func() { close(release) })
+	defer releaseReady()
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- sup.Start(ctx, []ServiceSpec{{
+			Role: "worker", Command: "/bin/sleep", Args: []string{"30"},
+			LogPath: filepath.Join(store, "logs", "worker.log"),
+			ReadyCheck: func(context.Context) (bool, error) {
+				close(entered)
+				<-release
+				return true, nil
+			},
+		}})
+	}()
+	select {
+	case <-entered:
+	case err := <-startDone:
+		t.Fatalf("start ended before the readiness check: %v", err)
+	case <-ctx.Done():
+		t.Fatal("start did not reach readiness")
+	}
+	pid := sup.Snapshot().Services[0].PID
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- sup.Stop(ctx) }()
+	select {
+	case err := <-stopDone:
+		if err != nil || ProcessGroupExists(pid) || sup.Snapshot().State != StateStopped {
+			t.Fatalf("shutdown left process group %d or supervisor running: %v", pid, err)
+		}
+	case <-ctx.Done():
+		t.Fatal("stop waited for the blocked readiness check")
+	}
+	releaseReady()
+	select {
+	case err := <-startDone:
+		if !errors.Is(err, errSupervisorStopping) {
+			t.Fatalf("start after stop = %v, want a stopped-supervisor error", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("start did not finish after readiness was released")
 	}
 }

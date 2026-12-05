@@ -50,6 +50,7 @@ var piLegacyDigests = map[string][]string{
 		"ff546c88733c6fed21c9eb507b23f689d9500f61af13eb20d99d7ff31ca63422",
 		"e638fd8279e2cbdafa6374a6e15e3a17503c692c6009490d3271cfd51b1a5afb",
 		"1faacc0b6f05613576b9a0899e1dfec27e656af348e017a364deca3659b52f5a",
+		"85dac899571277f0b0c714a27c6d3ee482c8a51c3f9dc2db56ff29c7abdf5956",
 	},
 	"index.ts": {
 		"9fb493c79d11842c67c97a09ea7360d16da4fa638cd15f8a213138d336eaa4f0",
@@ -173,17 +174,11 @@ func editPiExtension(opts InstallOptions, result InstallResult, remove bool) (In
 			}
 			continue
 		}
-		switch {
-		case bytes.Equal(asset.current, asset.embedded):
-		case asset.current != nil:
-			previews = append(previews, agents.EditPreview{
-				Path: asset.path, Before: asset.current, After: asset.embedded,
-				Changed: true, Summary: "upgrade managed Memlane Pi file",
-				BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(asset.current)),
-				AfterSHA256:  fmt.Sprintf("%x", sha256.Sum256(asset.embedded)),
-			})
-		default:
-			previews = append(previews, newPreview(asset.path, asset.embedded))
+		if preview := filePreview(asset.path, asset.current, asset.embedded, "upgrade managed Memlane Pi file"); preview.Changed {
+			if asset.current == nil {
+				preview.Summary = "add managed Memlane integration"
+			}
+			previews = append(previews, preview)
 		}
 	}
 	result.Previews, result.piBinding = previews, binding
@@ -217,15 +212,15 @@ func applyPiPreview(result InstallResult, remove bool) error {
 	if (current == nil) != (binding.Before == nil) || !bytes.Equal(current, binding.Before) {
 		return ErrHookBindingChanged
 	}
-	if !remove {
-		return ApplyHostInstallPreview(result.Previews)
-	}
-	for _, preview := range result.Previews {
-		if err := agents.RemoveReviewedFile(preview.Path, preview.Before); err != nil {
-			return err
+	if remove {
+		for _, preview := range result.Previews {
+			if err := agents.RemoveReviewedFile(preview.Path, preview.Before); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	return nil
+	return ApplyHostInstallPreview(result.Previews)
 }
 
 func piBindingMatches(raw []byte, gatewayURL, keyFile string) bool {
@@ -274,13 +269,7 @@ func previewPiBinding(path string, opts InstallOptions, remove bool) (agents.Edi
 		if err != nil {
 			return agents.EditPreview{}, false, err
 		}
-		data = append(data, '\n')
-		return agents.EditPreview{
-			Path: path, Before: current, After: data,
-			BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(current)),
-			AfterSHA256:  fmt.Sprintf("%x", sha256.Sum256(data)),
-			Changed:      !bytes.Equal(current, data), Summary: summary,
-		}, false, nil
+		return filePreview(path, current, append(data, '\n'), summary), false, nil
 	}
 	binding, err := agents.PreviewJSONEdit(path, func(doc object) error {
 		if !managedPiBinding(doc) {
@@ -298,10 +287,7 @@ func setPiBinding(doc object, opts InstallOptions) {
 }
 
 func piRemovePreview(path string, before []byte) agents.EditPreview {
-	return agents.EditPreview{
-		Path: path, Before: before, Changed: true, Summary: "remove managed Memlane Pi file",
-		BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(before)), AfterSHA256: fmt.Sprintf("%x", sha256.Sum256(nil)),
-	}
+	return filePreview(path, before, nil, "remove managed Memlane Pi file")
 }
 
 // PiBindingUsesOtherStore reports whether the managed extension names a key outside this store.

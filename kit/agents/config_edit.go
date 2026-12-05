@@ -458,31 +458,3 @@ func PreviewTOMLEdit(path string, edits []TOMLChange, summary string) (EditPrevi
 	}
 	return previewEdit(path, before, []byte(after), summary), nil
 }
-
-func makePrivateDirectory(path string) (*os.File, error) {
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	path = canonicalSystemPath(path)
-	flags := unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
-	fd, err := unix.Open("/", flags, 0)
-	if err != nil {
-		return nil, err
-	}
-	for _, part := range splitPath(path) {
-		next, e := unix.Openat(fd, part, flags, 0)
-		if errors.Is(e, os.ErrNotExist) {
-			e = unix.Mkdirat(fd, part, 0o700)
-			if e == nil || errors.Is(e, os.ErrExist) {
-				next, e = unix.Openat(fd, part, flags, 0)
-			}
-		}
-		unix.Close(fd)
-		if e != nil {
-			return nil, e
-		}
-		fd = next
-	}
-	return os.NewFile(uintptr(fd), path), nil
-}

@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -107,33 +106,12 @@ func (p Plan) Complete() bool {
 	return true
 }
 
-type CommandFailure struct {
-	ExitCode int
-	Output   string
-}
-
-func (e *CommandFailure) Error() string {
-	if e.ExitCode < 0 {
-		return "安装命令未能启动：" + e.Output
-	}
-	return fmt.Sprintf("安装命令退出 %d：%s", e.ExitCode, e.Output)
-}
-
 func PreparePrivateDir(root string) error {
 	if !filepath.IsAbs(root) {
 		return errors.New("absolute installation state path required")
 	}
-	for p := filepath.Clean(root); ; p = filepath.Dir(p) {
-		info, err := os.Lstat(p)
-		if err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("installation state path traverses symlink")
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if p == filepath.Dir(p) {
-			break
-		}
+	if err := checkPathParents(filepath.Clean(root), true, "installation state path traverses symlink"); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return err
@@ -153,17 +131,8 @@ func ClaimComponentRoot(root, marker string, identity []byte) error {
 		return errors.New("absolute managed component destination required")
 	}
 	root = filepath.Clean(root)
-	for p := root; ; p = filepath.Dir(p) {
-		info, err := os.Lstat(p)
-		if err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("component destination traverses symlink")
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if p == filepath.Dir(p) {
-			break
-		}
+	if err := checkPathParents(root, true, "component destination traverses symlink"); err != nil {
+		return err
 	}
 	if info, err := os.Lstat(root); err == nil {
 		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
@@ -184,4 +153,21 @@ func ClaimComponentRoot(root, marker string, identity []byte) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(root, marker), identity, 0600)
+}
+
+func checkPathParents(path string, allowMissing bool, symlinkError string) error {
+	for {
+		info, err := os.Lstat(path)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.New(symlinkError)
+		}
+		if err != nil && !(allowMissing && errors.Is(err, os.ErrNotExist)) {
+			return err
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return nil
+		}
+		path = parent
+	}
 }

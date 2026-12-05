@@ -72,7 +72,7 @@ func ValidateGatewayURL(raw string) error {
 
 func ReadPrivateKey(path string) (string, error) {
 	valid := func(info os.FileInfo) bool {
-		return info.Mode() == 0o600 && info.Size() >= 1 && info.Size() <= 4096
+		return info.Mode() == 0o600 && info.Size() >= 1 && info.Size() <= hookKeyFileLimit
 	}
 	initial, err := os.Lstat(path)
 	if err != nil || !valid(initial) {
@@ -87,12 +87,11 @@ func ReadPrivateKey(path string) (string, error) {
 	if err != nil || !valid(info) || !os.SameFile(initial, info) {
 		return "", ErrInvalidKey
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 4097))
-	key := strings.TrimSpace(string(data))
-	if err != nil || len(data) > 4096 || key == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+	data, err := io.ReadAll(io.LimitReader(f, hookKeyFileLimit+1))
+	if err != nil || len(data) > hookKeyFileLimit {
 		return "", ErrInvalidKey
 	}
-	return key, nil
+	return parsePrivateToken(data)
 }
 
 func ReadPrivateKeyFile(path string) (string, error) {
@@ -100,6 +99,10 @@ func ReadPrivateKeyFile(path string) (string, error) {
 	if err != nil {
 		return "", ErrInvalidKey
 	}
+	return parsePrivateToken(data)
+}
+
+func parsePrivateToken(data []byte) (string, error) {
 	key := strings.TrimSpace(string(data))
 	if key == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
 		return "", ErrInvalidKey

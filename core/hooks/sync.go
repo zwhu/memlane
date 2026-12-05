@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"cmp"
 	"errors"
 	"os"
 	"path/filepath"
@@ -54,16 +55,11 @@ func SyncManagedIntegrations(storeRoot, gatewayURL, binary string, discovery age
 				if entry.HooksVersion >= ManagedHooksVersion {
 					continue
 				}
-				target := entry.BinaryPath
-				if stable != "" {
-					target = stable
+				opts := InstallOptions{
+					Host: host, ProfileDir: profile, HomeDir: home, BinaryPath: cmp.Or(stable, entry.BinaryPath),
+					GatewayURL: cmp.Or(entry.GatewayURL, file.GatewayURL), KeyFile: entry.KeyFile,
+					MCPConfigPath: DefaultHostMCPConfigPath(host, home),
 				}
-				hostGateway := entry.GatewayURL
-				if hostGateway == "" {
-					hostGateway = file.GatewayURL
-				}
-				opts := InstallOptions{Host: host, ProfileDir: profile, HomeDir: home, BinaryPath: target,
-					GatewayURL: hostGateway, KeyFile: entry.KeyFile, MCPConfigPath: DefaultHostMCPConfigPath(host, home)}
 				policy := DefaultConflictPolicy(entry.BinaryPath)
 				opts.ConflictPolicy = &policy
 				err = errors.Join(err, syncBoundHost(bindingPath, storeRoot, file.GatewayURL, entry, opts))

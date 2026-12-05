@@ -1,6 +1,7 @@
 package aiinstaller
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/url"
@@ -21,50 +22,42 @@ func ParseScutilProxy(output string) SystemProxyConfig {
 	kv := map[string]string{}
 	var exceptions []string
 	inExceptions := false
-	for _, raw := range strings.Split(output, "\n") {
+	for raw := range strings.SplitSeq(output, "\n") {
 		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
 		if strings.HasPrefix(line, "ExceptionsList") && strings.Contains(line, "{") {
 			inExceptions = true
 			continue
 		}
-		if inExceptions {
-			if line == "}" {
-				inExceptions = false
-				continue
-			}
-			if idx := strings.Index(line, ":"); idx >= 0 {
-				val := strings.TrimSpace(line[idx+1:])
-				if val != "" {
-					exceptions = append(exceptions, val)
-				}
-			}
+		if inExceptions && line == "}" {
+			inExceptions = false
 			continue
 		}
-		if idx := strings.Index(line, ":"); idx >= 0 {
-			k := strings.TrimSpace(line[:idx])
-			v := strings.TrimSpace(line[idx+1:])
-			kv[k] = v
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if !inExceptions {
+			kv[strings.TrimSpace(key)] = value
+		} else if value != "" {
+			exceptions = append(exceptions, value)
 		}
 	}
 
-	buildURL := func(scheme, enableKey, hostKey, portKey string) string {
-		if kv[enableKey] != "1" || kv[hostKey] == "" {
+	buildURL := func(scheme, key string) string {
+		host, port := kv[key+"Proxy"], kv[key+"Port"]
+		if kv[key+"Enable"] != "1" || host == "" {
 			return ""
 		}
-		host := kv[hostKey]
-		port := kv[portKey]
 		if port != "" && port != "0" {
-			host = host + ":" + port
+			host += ":" + port
 		}
 		return scheme + "://" + host
 	}
 	return SystemProxyConfig{
-		HTTPProxy:  buildURL("http", "HTTPEnable", "HTTPProxy", "HTTPPort"),
-		HTTPSProxy: buildURL("http", "HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
-		SOCKSProxy: buildURL("socks5", "SOCKSEnable", "SOCKSProxy", "SOCKSPort"),
+		HTTPProxy:  buildURL("http", "HTTP"),
+		HTTPSProxy: buildURL("http", "HTTPS"),
+		SOCKSProxy: buildURL("socks5", "SOCKS"),
 		Exceptions: exceptions,
 	}
 }
@@ -89,16 +82,8 @@ func (c SystemProxyConfig) MatchException(host string) bool {
 	}
 	for _, pattern := range c.Exceptions {
 		p := strings.ToLower(strings.TrimSpace(pattern))
-		if p == "" {
-			continue
-		}
-		if p == h {
-			return true
-		}
-		if strings.HasPrefix(p, "*.") && strings.HasSuffix(h, p[1:]) {
-			return true
-		}
-		if strings.HasPrefix(p, ".") && strings.HasSuffix(h, p) {
+		suffix := strings.TrimPrefix(p, "*")
+		if p == h || (strings.HasPrefix(suffix, ".") && strings.HasSuffix(h, suffix)) {
 			return true
 		}
 	}
@@ -112,23 +97,12 @@ func (c SystemProxyConfig) ProxyURLFor(req *http.Request) (*url.URL, error) {
 	if c.MatchException(req.URL.Hostname()) {
 		return nil, nil
 	}
-	var raw string
+	raw := c.SOCKSProxy
 	switch req.URL.Scheme {
 	case "https":
-		raw = c.HTTPSProxy
-		if raw == "" {
-			raw = c.HTTPProxy
-		}
-		if raw == "" {
-			raw = c.SOCKSProxy
-		}
+		raw = cmp.Or(c.HTTPSProxy, c.HTTPProxy, raw)
 	case "http":
-		raw = c.HTTPProxy
-		if raw == "" {
-			raw = c.SOCKSProxy
-		}
-	default:
-		raw = c.SOCKSProxy
+		raw = cmp.Or(c.HTTPProxy, raw)
 	}
 	if raw == "" {
 		return nil, nil

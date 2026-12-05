@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"math"
@@ -286,21 +287,25 @@ func traceControl(o *TraceObservation, fields object) {
 	o.Succeeded = o.Succeeded || (status == "success" || status == "ok" || status == "succeeded") || fields["is_error"] == false || fields["isError"] == false
 }
 
+func (o *TraceObservation) recordExit(key string, value any) {
+	if o.ExitEvidence == nil {
+		o.ExitEvidence = make(map[string]any)
+	}
+	o.ExitEvidence[key] = value
+}
+
 func traceExit(o *TraceObservation, location string, fields object) {
 	for _, key := range []string{"exit_code", "exitCode"} {
 		value := fields[key]
 		if value == nil {
 			continue
 		}
-		if o.ExitEvidence == nil {
-			o.ExitEvidence = make(map[string]any)
-		}
-		o.ExitEvidence[location+"."+key] = value
+		o.recordExit(location+"."+key, value)
 		mergeTraceExit(o, value)
 	}
 }
 
-func mergeTraceExit(o *TraceObservation, value any) {
+func mergeTraceExit(o *TraceObservation, value any) (int32, bool) {
 	code, ok := traceExitCode(value)
 	switch {
 	case !ok:
@@ -310,6 +315,7 @@ func mergeTraceExit(o *TraceObservation, value any) {
 	default:
 		o.ExitCode = &code
 	}
+	return code, ok
 }
 
 // UnmarshalJSON applies the same exit parsing to wire observations and results.
@@ -320,9 +326,12 @@ func (o *TraceObservation) UnmarshalJSON(data []byte) error {
 		ExitCode      json.RawMessage `json:"exit_code"`
 		ExitCodeAlias json.RawMessage `json:"exitCode"`
 	}{observation: (*observation)(o)}
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
-	decoder.UseNumber()
-	if err := decoder.Decode(&wire); err != nil {
+	decode := func(raw []byte, target any) error {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		return decoder.Decode(target)
+	}
+	if err := decode(data, &wire); err != nil {
 		return err
 	}
 	for i, raw := range []json.RawMessage{wire.ExitCode, wire.ExitCodeAlias} {
@@ -330,35 +339,23 @@ func (o *TraceObservation) UnmarshalJSON(data []byte) error {
 			continue
 		}
 		var value any
-		decoder = json.NewDecoder(strings.NewReader(string(raw)))
-		decoder.UseNumber()
-		if err := decoder.Decode(&value); err != nil {
+		if err := decode(raw, &value); err != nil {
 			return err
 		}
-		mergeTraceExit(o, value)
-		if _, ok := traceExitCode(value); !ok {
-			if o.ExitEvidence == nil {
-				o.ExitEvidence = make(map[string]any)
-			}
-			key := "observation.exit_code"
-			if i == 1 {
-				key = "observation.exitCode"
-			}
-			o.ExitEvidence[key] = value
+		if _, ok := mergeTraceExit(o, value); !ok {
+			o.recordExit([]string{"observation.exit_code", "observation.exitCode"}[i], value)
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(o.ExitEvidence)) {
 		if value := o.ExitEvidence[key]; value != nil {
-			mergeTraceExit(o, value)
-			if number, ok := value.(json.Number); ok {
-				if code, valid := traceExitCode(number); valid {
-					if _, err := number.Int64(); err != nil {
-						o.noncanonicalExits = append(o.noncanonicalExits, key)
-					}
-					// Preserve the original wire identity for valid numeric
-					// evidence, which previously decoded as float64.
-					o.ExitEvidence[key] = float64(code)
+			code, valid := mergeTraceExit(o, value)
+			if number, ok := value.(json.Number); ok && valid {
+				if _, err := number.Int64(); err != nil {
+					o.noncanonicalExits = append(o.noncanonicalExits, key)
 				}
+				// Preserve the original wire identity for valid numeric
+				// evidence, which previously decoded as float64.
+				o.ExitEvidence[key] = float64(code)
 			}
 		}
 	}
@@ -393,12 +390,13 @@ func (o TraceObservation) BeforeIntegralExitAliases(aliases []string) (TraceObse
 func ObserveTrace(host, event, name string, fields object, responses ...any) TraceObservation {
 	o := TraceObservation{Failed: event == PostToolUseFailure, Evidence: "hook_event"}
 	traceControl(&o, fields)
-	if IsShellTraceTool(name) {
+	shellTool := IsShellTraceTool(name)
+	if shellTool {
 		traceExit(&o, "event", fields)
 	}
 	for i, response := range responses {
 		result, _ := response.(object)
-		if IsShellTraceTool(name) {
+		if shellTool {
 			location := "result"
 			if i > 0 {
 				location += strconv.Itoa(i + 1)

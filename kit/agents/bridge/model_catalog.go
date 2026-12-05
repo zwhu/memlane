@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"strings"
@@ -48,8 +49,7 @@ func ListModelOptions(ctx context.Context, kind, executable, home string) (optio
 		if err = stagePiIdentity(opts, w); err != nil {
 			return nil, err
 		}
-		args = []string{"--mode", "rpc", "--no-session", "--offline", "--no-extensions", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--no-tools"}
-		env = w.environment(opts, "PI_CODING_AGENT_DIR="+w.private, "PI_OFFLINE=1", "PI_TELEMETRY=0")
+		args, env = piRPCArgs(), piEnvironment(w, opts)
 	} else {
 		auth, _, e := readCodexAuth(opts)
 		if e != nil {
@@ -108,9 +108,7 @@ func listAppServerModels(ctx context.Context, r *rpc) ([]ModelOption, error) {
 			if option.Model == "" {
 				continue
 			}
-			if option.DisplayName == "" {
-				option.DisplayName = option.Model
-			}
+			option.DisplayName = cmp.Or(option.DisplayName, option.Model)
 			efforts, _ := m["supportedReasoningEfforts"].([]any)
 			for _, item := range efforts {
 				if effort := catalogText(object(item)["reasoningEffort"]); optionIdentifier.MatchString(effort) {
@@ -148,9 +146,7 @@ func listPiModels(ctx context.Context, p *piRPC) ([]ModelOption, error) {
 			continue
 		}
 		option := ModelOption{Provider: provider, Model: model, DisplayName: catalogText(m["name"]), ReasoningEfforts: []string{}}
-		if option.DisplayName == "" {
-			option.DisplayName = model
-		}
+		option.DisplayName = cmp.Or(option.DisplayName, option.Model)
 		if _, err = p.call(ctx, "set_model", map[string]any{"provider": provider, "modelId": model}); err != nil {
 			return nil, err
 		}

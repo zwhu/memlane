@@ -15,7 +15,7 @@ import (
 
 const (
 	previousPiToolsSHA256 = "ff546c88733c6fed21c9eb507b23f689d9500f61af13eb20d99d7ff31ca63422"
-	currentPiToolsSHA256  = "85dac899571277f0b0c714a27c6d3ee482c8a51c3f9dc2db56ff29c7abdf5956"
+	currentPiToolsSHA256  = "90769b6b515dd0488e4d49dd6bf099fbfa758a9a9a9a396c8c1daa2a91846676"
 	preV29PiToolsSHA256   = "1faacc0b6f05613576b9a0899e1dfec27e656af348e017a364deca3659b52f5a"
 	queriesPiToolsSHA256  = "ee03f196380fab5fe9e52a0cc398df9885506393f70d84f009b1290ba4fcb4d6"
 )

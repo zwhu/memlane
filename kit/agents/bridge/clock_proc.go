@@ -635,6 +635,17 @@ func (t *transport) read(ctx context.Context, clock *ActivityClock) (map[string]
 	return row, nil
 }
 
+func (t *transport) validateOutput(ctx context.Context, clock *ActivityClock, raw string, req *ParsedRequest) (string, error) {
+	out, err := ValidateOutput(raw, req.OriginalSchema, req.TransportSchema, MaxBodyBytes)
+	if budgetErr := t.check(ctx, clock); budgetErr != nil {
+		return "", budgetErr
+	}
+	if err != nil {
+		return "", outputSchemaFault(t.kind+"_schema_failed", err)
+	}
+	return out, nil
+}
+
 func (t *transport) send(ctx context.Context, clock *ActivityClock, row map[string]any, dispatch bool) error {
 	encoded, err := json.Marshal(row)
 	if err != nil {

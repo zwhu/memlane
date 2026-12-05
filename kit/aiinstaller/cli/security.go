@@ -46,12 +46,7 @@ func (g SecretGuard) ContainsSecretInput(args []string, environ func(string) str
 	if environ == nil {
 		environ = os.Getenv
 	}
-	for _, name := range DefaultSecretEnvNames(g.EnvPrefix) {
-		if environ(name) != "" {
-			return true
-		}
-	}
-	for _, name := range g.EnvNames {
+	for _, name := range slices.Concat(DefaultSecretEnvNames(g.EnvPrefix), g.EnvNames) {
 		if name != "" && environ(name) != "" {
 			return true
 		}
@@ -113,38 +108,36 @@ func SanitizeLogLine(line, home string, allowedExact []string, extraRedactors []
 var (
 	instanceID          = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 	operationIdentifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
-	longHash            = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
-	shortHash           = regexp.MustCompile(`^[a-fA-F0-9]{16}$`)
+	hexHash             = regexp.MustCompile(`^[a-fA-F0-9]+$`)
 	versionPattern      = regexp.MustCompile(`^[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[A-Za-z0-9.-]{1,60})?(?:\+[A-Za-z0-9.-]{1,60})?$`)
 )
 
 // SafeHash returns a hexadecimal digest of the expected length or an empty string.
 func SafeHash(value string, short bool) string {
-	if short && shortHash.MatchString(value) || !short && longHash.MatchString(value) {
-		return value
+	length := 64
+	if short {
+		length = 16
 	}
-	return ""
+	return matchingValue(value, len(value) == length && hexHash.MatchString(value))
 }
 
 // SafeOperationID returns a recognized operation identifier or an empty string.
 func SafeOperationID(value string) string {
-	if operationIdentifier.MatchString(value) {
-		return value
-	}
-	return ""
+	return matchingValue(value, operationIdentifier.MatchString(value))
 }
 
 // SafeInstanceID returns a recognized instance identifier or an empty string.
 func SafeInstanceID(value string) string {
-	if instanceID.MatchString(value) {
-		return value
-	}
-	return ""
+	return matchingValue(value, instanceID.MatchString(value))
 }
 
 // Known returns the value if it is allowlisted.
 func Known(value string, values ...string) string {
-	if slices.Contains(values, value) {
+	return matchingValue(value, slices.Contains(values, value))
+}
+
+func matchingValue(value string, matches bool) string {
+	if matches {
 		return value
 	}
 	return ""

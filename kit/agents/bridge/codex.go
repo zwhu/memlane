@@ -319,7 +319,7 @@ type codexTurn struct {
 	hasFinal                     bool
 	compacted                    bool
 	anonymousCompactionStarted   bool
-	seenItems                    map[codexProgressKey]struct{}
+	seenItems                    progressSet
 }
 
 func (t codexTurn) active() string {
@@ -432,7 +432,7 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 		if failure := t.item(method, item); failure != nil {
 			return false, false, traceRejectedCodexItem(method, item, failure, opts)
 		}
-		key := codexProgressKey{method: method, kind: text(item["type"]), id: text(item["id"])}
+		key := progressKey{method: method, kind: text(item["type"]), id: text(item["id"])}
 		progressed := t.itemProgress(key, item, params)
 		if key.kind == "contextCompaction" && (key.id == "" || progressed) && (method == "item/started" || method == "item/completed") {
 			traceCompaction(opts, method)
@@ -461,7 +461,7 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 	return false, false, nil
 }
 
-type codexProgressKey struct {
+type progressKey struct {
 	method, kind, id, detail string
 }
 
@@ -469,49 +469,51 @@ func codexFinalItem(method string, item map[string]any) bool {
 	return method == "item/completed" && item["type"] == "agentMessage" && item["phase"] != "commentary"
 }
 
-func (t *codexTurn) creditOnce(key codexProgressKey) bool {
-	if _, seen := t.seenItems[key]; seen {
+type progressSet map[progressKey]struct{}
+
+func (seen *progressSet) credit(key progressKey) bool {
+	if _, exists := (*seen)[key]; exists {
 		return false
 	}
-	if t.seenItems == nil {
-		t.seenItems = make(map[codexProgressKey]struct{})
+	if *seen == nil {
+		*seen = make(progressSet)
 	}
-	t.seenItems[key] = struct{}{}
+	(*seen)[key] = struct{}{}
 	return true
 }
 
-func (t *codexTurn) itemProgress(key codexProgressKey, item, params map[string]any) bool {
+func (t *codexTurn) itemProgress(key progressKey, item, params map[string]any) bool {
 	switch key.method {
 	case "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
 		return text(params["delta"]) != "" || text(params["text"]) != ""
 	case "item/reasoning/summaryPartAdded":
 		key.id = text(params["itemId"])
 		key.detail = traceTokenCount(params["summaryIndex"])
-		return t.creditOnce(key)
+		return t.seenItems.credit(key)
 	}
 	if codexFinalItem(key.method, item) {
 		return true
 	}
 	if key.id != "" {
-		return t.creditOnce(key)
+		return t.seenItems.credit(key)
 	}
 	switch key.kind {
 	case "contextCompaction":
 		if key.method == "item/started" {
-			first := t.creditOnce(key)
+			first := t.seenItems.credit(key)
 			if first {
 				t.anonymousCompactionStarted = true
 			}
 			return first
 		}
 		if t.anonymousCompactionStarted {
-			return t.creditOnce(key)
+			return t.seenItems.credit(key)
 		}
 	case "userMessage":
-		return t.creditOnce(key)
+		return t.seenItems.credit(key)
 	case "reasoning":
 		if key.method == "item/completed" && (text(item["text"]) != "" || truth(item["summary"]) || truth(item["content"])) {
-			return t.creditOnce(key)
+			return t.seenItems.credit(key)
 		}
 	}
 	return false
@@ -533,14 +535,7 @@ func traceTokenCount(value any) string {
 }
 
 func traceRejectedCodexItem(method string, item map[string]any, failure *BridgeError, opts ExecOptions) *BridgeError {
-	if opts.OnTrace != nil && (failure.Code == "codex_unexpected_tool_execution" || failure.Code == "codex_event_unrecognized") {
-		opts.OnTrace(TraceEvent{
-			RequestID: opts.RequestID, BridgeKind: opts.BridgeKind,
-			Event: "codex_item_rejected", Code: failure.Code,
-			Method: codexTraceItemMethod(method), ItemType: codexTraceItemType(text(item["type"])),
-		})
-	}
-	return failure
+	return traceRejectedItem(opts, codexTraceItemMethod(method), codexTraceItemType(text(item["type"])), failure)
 }
 
 // Only generated protocol names can reach traces. Unrecognized wire values may
@@ -580,7 +575,7 @@ func (t *codexTurn) item(method string, item map[string]any) *BridgeError {
 	case "item/started", "item/completed":
 		switch item["type"] {
 		case "agentMessage":
-			if method == "item/completed" && item["phase"] != "commentary" {
+			if codexFinalItem(method, item) {
 				if t.hasFinal {
 					return fault("codex_multiple_final_answers")
 				}

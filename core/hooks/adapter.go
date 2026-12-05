@@ -32,7 +32,6 @@ func Run(ctx context.Context, host, event string, stdin io.Reader, stdout io.Wri
 		if err != nil {
 			if cfg.Verbose && cfg.ErrOut != nil {
 				if _, noteErr := fmt.Fprintln(cfg.ErrOut, "memlane hook:", err); noteErr != nil {
-					// The diagnostic stream is optional. The hook response still goes to stdout.
 					_, writeErr := io.WriteString(stdout, neutral+"\n")
 					return writeErr
 				}
@@ -130,7 +129,8 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 	if !json.Valid(rawInput) || decoder.Decode(&in) != nil || in == nil {
 		return nil, ErrInput
 	}
-	if event == SessionStart && stringField(in, "source") != "compact" {
+	// Codex restores context from SessionStart after compaction.
+	if event == SessionStart && stringField(in, "source") != "compact" || event == PreCompact && host == HostCodex {
 		return []byte(neutral), nil
 	}
 	sessionID := stringField(in, "session_id")
@@ -145,70 +145,48 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 		return []byte(neutral), nil
 	}
 	switch {
-	case event == SessionStart:
-		query := []rune(stringField(in, "prompt", "query"))
-		scope["project_id"], scope["query"] = projectID, string(query[:min(len(query), 16000)])
-		scope["channel"], scope["limit"] = "automatic", 8
-		scope["mode"], scope["purpose"] = "hybrid", "compact_restore"
-		if sessionID != "" {
-			scope["include_session_context"] = true
-		}
-		if turnID := stringField(in, "turn_id", "turnId"); turnID != "" {
-			scope["turn_id"] = turnID
-		}
-		if promptTime := stringField(in, "prompt_time"); validRFC3339(promptTime) {
-			scope["prompt_time"] = promptTime
-		}
-		return recall(ctx, host, SessionStart, scope, cfg)
-	case event == PreCompact:
-		// Codex accepts context from SessionStart after compaction.
-		if host == HostCodex {
-			return []byte(neutral), nil
-		}
-		query := []rune(stringField(in, "prompt", "query"))
-		scope["project_id"], scope["query"] = projectID, string(query[:min(len(query), 16000)])
-		scope["channel"], scope["limit"] = "automatic", 5
-		scope["mode"], scope["purpose"] = "hybrid", "precompact"
-		if sessionID != "" {
-			scope["include_session_context"] = true
-		}
-		if turnID := stringField(in, "turn_id", "turnId"); turnID != "" {
-			scope["turn_id"] = turnID
-		}
-		if promptTime := stringField(in, "prompt_time"); validRFC3339(promptTime) {
-			scope["prompt_time"] = promptTime
-		}
-		return recall(ctx, host, PreCompact, scope, cfg)
-	case event == UserPromptSubmit || host == HostAntigravity && event == PreInvocation || host == HostPi && event == "recall":
+	case event == SessionStart || event == PreCompact || event == UserPromptSubmit ||
+		host == HostAntigravity && event == PreInvocation || host == HostPi && event == "recall":
 		prompt := stringField(in, "prompt", "query")
-		if host == HostAntigravity {
-			prompt = cleanAntigravityUserText(stringField(in, "lastUserInput", "prompt", "query"))
-		}
-		query := []rune(prompt)
-		if len(query) == 0 {
-			return []byte(neutral), nil
-		}
-		if host == HostAntigravity && event == PreInvocation {
-			skip, err := shouldSkipAntigravityRecall(in, prompt)
-			if err != nil {
-				return nil, err
+		limit, recallEvent := 5, event
+		switch event {
+		case SessionStart, PreCompact:
+			purpose := "precompact"
+			if event == SessionStart {
+				limit, purpose = 8, "compact_restore"
 			}
-			if skip {
+			scope["purpose"] = purpose
+			if sessionID != "" {
+				scope["include_session_context"] = true
+			}
+		default:
+			if host == HostAntigravity {
+				prompt = cleanAntigravityUserText(stringField(in, "lastUserInput", "prompt", "query"))
+			}
+			if prompt == "" {
 				return []byte(neutral), nil
 			}
+			if host == HostAntigravity && event == PreInvocation {
+				skip, err := shouldSkipAntigravityRecall(in, prompt)
+				if err != nil {
+					return nil, err
+				}
+				if skip {
+					return []byte(neutral), nil
+				}
+			}
+			scope["kind"], recallEvent = "distilled", UserPromptSubmit
 		}
+		query := []rune(prompt)
 		scope["project_id"], scope["query"] = projectID, string(query[:min(len(query), 16000)])
-		scope["channel"], scope["limit"] = "automatic", 5
-		scope["mode"], scope["kind"] = "hybrid", "distilled"
-		if turnID := stringField(in, "turn_id", "turnId"); turnID != "" {
-			scope["turn_id"] = turnID
+		scope["channel"], scope["limit"], scope["mode"] = "automatic", limit, "hybrid"
+		copyStringField(scope, "turn_id", in, "turn_id", "turnId")
+		if promptTime := stringField(in, "prompt_time"); validRFC3339(promptTime) {
+			scope["prompt_time"] = promptTime
+		} else if recallEvent == UserPromptSubmit {
+			scope["prompt_time"] = time.Now().UTC().Format(time.RFC3339)
 		}
-		promptTime := stringField(in, "prompt_time")
-		if !validRFC3339(promptTime) {
-			promptTime = time.Now().UTC().Format(time.RFC3339)
-		}
-		scope["prompt_time"] = promptTime
-		if host == HostCodex {
+		if host == HostCodex && recallEvent == UserPromptSubmit {
 			facts := codexCaptureProvenance(in)
 			if facts.Transcript == "null" && len(query) > 16000 && len(query) <= MaxCodexCapturePromptRunes {
 				scope["capture_prompt"] = prompt
@@ -218,44 +196,18 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 			}
 			scope["capture_provenance"] = facts
 		}
-		return recall(ctx, host, UserPromptSubmit, scope, cfg)
+		return recall(ctx, host, recallEvent, scope, cfg)
 	case event == PostToolUse || event == PostToolUseFailure || event == Stop || event == SessionEnd || host == HostPi && event == "capture":
-		payload := in
-		allowEmptyQuestion := false
-		if host == HostAntigravity {
-			normalized, ok, err := normalizeAntigravityCapture(in, event)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				payload = nil
-			} else {
-				payload = normalized
-				if event == PostToolUse || event == PostToolUseFailure {
-					if call, ok := in["toolCall"].(object); ok && stringField(in, "tool_name", "origin_function") == "" {
-						if name, ok := call["name"].(string); ok {
-							payload["tool_name"] = name
-						}
-					}
-				}
-			}
-		} else if event == Stop {
-			normalized, ok, err := normalizeStopCapture(in, sessionID)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				payload = nil
-			} else {
-				payload = normalized
-				allowEmptyQuestion = sessionID != ""
-			}
+		payload, ok, err := normalizeCapture(host, event, sessionID, in)
+		if err != nil {
+			return nil, err
 		}
 		var ingestErr error
-		if payload != nil {
+		if ok && payload != nil {
+			allowEmptyQuestion := host != HostAntigravity && event == Stop && sessionID != ""
 			kind, id, content, observation := captureWithOptions(host, payload, event, allowEmptyQuestion)
 			if content != nil {
-				ingestScope := object{"workspace": workspace, "session_id": sessionID}
+				ingestScope := scope
 				if projectID != "" {
 					ingestScope["project_id"] = projectID
 				}
@@ -272,9 +224,7 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 						ingestScope["parent_session_id"], ingestScope["subagent_role"] = parent, "btw"
 					}
 				}
-				if turnID := stringField(payload, "turn_id", "turnId"); turnID != "" {
-					ingestScope["turn_id"] = turnID
-				}
+				copyStringField(ingestScope, "turn_id", payload, "turn_id", "turnId")
 				if host == HostAntigravity {
 					parentSessionID, subagentRole, err := resolveAntigravityParent(in)
 					if err != nil {
@@ -304,7 +254,7 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 			}
 			if err := forward(ctx, cfg, "/session-end", endPayload, nil); err != nil {
 				if ingestErr != nil {
-					return nil, errors.Join(ingestErr, err)
+					err = errors.Join(ingestErr, err)
 				}
 				return nil, err
 			}
@@ -320,17 +270,30 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 	return nil, ErrEvent
 }
 
+func copyStringField(out object, dest string, in object, keys ...string) {
+	if value := stringField(in, keys...); value != "" {
+		out[dest] = value
+	}
+}
+
+func normalizeCapture(host, event, sessionID string, in object) (object, bool, error) {
+	switch {
+	case host == HostAntigravity:
+		return normalizeAntigravityCapture(in, event)
+	case event == Stop:
+		return normalizeStopCapture(in, sessionID)
+	default:
+		return in, true, nil
+	}
+}
+
 func capture(in object, event string) (kind, id string, content object) {
 	kind, id, content, _ = captureWithOptions("", in, event, false)
 	return
 }
 
 func captureWithOptions(host string, in object, event string, allowEmptyQuestion bool) (kind, id string, content object, observation *TraceObservation) {
-	fields := in
-	if entry, ok := in["entry"].(object); ok {
-		fields = maps.Clone(in)
-		maps.Copy(fields, entry)
-	}
+	fields := captureFields(in)
 	now := time.Now()
 	timestamp := now.UTC().Format(time.RFC3339)
 	id = stringField(fields, "turn_id", "turnId", "event_id", "message_id")

@@ -128,14 +128,7 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 	if t.process.waitErr != nil || !turn.hasFinal {
 		return "", NewBridgeError("codex_model_failed", 502, DispatchPhaseTerminal, nil)
 	}
-	out, err = ValidateOutput(turn.final, req.OriginalSchema, req.TransportSchema, MaxBodyBytes)
-	if budgetErr := t.check(ctx, reqClock); budgetErr != nil {
-		return "", budgetErr
-	}
-	if err != nil {
-		return "", outputSchemaFault("codex_schema_failed", err)
-	}
-	return out, nil
+	return t.validateOutput(ctx, reqClock, turn.final, req)
 }
 
 func checkTraeExecVersion(ctx context.Context, opts ExecOptions, key featureKey, w workspace, clock *ActivityClock) (clean bool, err error) {
@@ -203,11 +196,7 @@ func requireTraeExecVersion(version string) error {
 type traeExecTurn struct {
 	thread, final               string
 	started, finished, hasFinal bool
-	seenItems                   map[traeProgressKey]struct{}
-}
-
-type traeProgressKey struct {
-	event, kind, id, text string
+	seenItems                   progressSet
 }
 
 // Unlike the shared app-server protocol, exec emits one thread ID followed by
@@ -256,10 +245,10 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 			if itemKind == "model_reroute" {
 				return false, fault("codex_model_or_permissions_changed")
 			}
-			return false, traceRejectedTraeExecItem(opts, kind, itemKind, fault("codex_unexpected_tool_execution"))
+			return false, traceRejectedItem(opts, kind, itemKind, fault("codex_unexpected_tool_execution"))
 		}
 		if failure := t.consumeItem(kind, item); failure != nil {
-			return false, traceRejectedTraeExecItem(opts, kind, "unknown", failure)
+			return false, traceRejectedItem(opts, kind, "unknown", failure)
 		}
 		if itemKind == "agent_message" && kind == "item.completed" {
 			return true, nil
@@ -267,20 +256,14 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 		if itemKind != "reasoning" && itemKind != "agent_message" {
 			return false, nil
 		}
-		key := traeProgressKey{event: kind, kind: itemKind, id: text(item["id"])}
+		key := progressKey{method: kind, kind: itemKind, id: text(item["id"])}
 		if kind == "item.updated" {
-			key.text = text(item["text"])
+			key.detail = text(item["text"])
 		}
 		if key.id == "" && kind != "item.completed" && text(item["text"]) == "" {
 			return false, nil
 		}
-		if _, duplicate := t.seenItems[key]; duplicate {
-			return false, nil
-		}
-		if t.seenItems == nil {
-			t.seenItems = make(map[traeProgressKey]struct{})
-		}
-		t.seenItems[key] = struct{}{}
+		return t.seenItems.credit(key), nil
 	default:
 		return false, fault("codex_event_unrecognized")
 	}
@@ -325,7 +308,7 @@ func traeExecTool(kind string) bool {
 	return false
 }
 
-func traceRejectedTraeExecItem(opts ExecOptions, method, kind string, failure *BridgeError) *BridgeError {
+func traceRejectedItem(opts ExecOptions, method, kind string, failure *BridgeError) *BridgeError {
 	if opts.OnTrace != nil && (failure.Code == "codex_unexpected_tool_execution" || failure.Code == "codex_event_unrecognized") {
 		opts.OnTrace(TraceEvent{RequestID: opts.RequestID, BridgeKind: opts.BridgeKind, Event: "codex_item_rejected",
 			Code: failure.Code, Method: method, ItemType: kind})

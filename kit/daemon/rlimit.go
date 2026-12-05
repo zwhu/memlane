@@ -1,6 +1,10 @@
 package daemon
 
-import "slices"
+import (
+	"cmp"
+	"math"
+	"slices"
+)
 
 // DefaultTargetNoFileLimit is the preferred soft RLIMIT_NOFILE target for the
 // daemon and its managed child processes (such as the Cognee/LanceDB runner).
@@ -23,43 +27,21 @@ func planNoFileTargets(cur, hard, target, maxPerProc uint64, isInf func(uint64) 
 	if target == 0 {
 		target = DefaultTargetNoFileLimit
 	}
-	var ceiling uint64
-	hasCeiling := false
+	ceiling := uint64(math.MaxUint64)
 	if hard > 0 && (isInf == nil || !isInf(hard)) {
 		ceiling = hard
-		hasCeiling = true
 	}
-	if maxPerProc > 0 && (!hasCeiling || maxPerProc < ceiling) {
-		ceiling = maxPerProc
-		hasCeiling = true
+	if maxPerProc > 0 {
+		ceiling = min(ceiling, maxPerProc)
 	}
-
-	raw := make([]uint64, 0, len(nofileTierTargets)+1)
-	raw = append(raw, target)
-	raw = append(raw, nofileTierTargets...)
-
-	out := make([]uint64, 0, len(raw))
-	for _, candidate := range raw {
-		if hasCeiling && candidate > ceiling {
-			candidate = ceiling
-		}
-		if candidate <= cur {
-			continue
-		}
-		if !slices.Contains(out, candidate) {
+	out := make([]uint64, 0, len(nofileTierTargets)+1)
+	for _, candidate := range append([]uint64{target}, nofileTierTargets...) {
+		candidate = min(candidate, ceiling)
+		if candidate > cur && !slices.Contains(out, candidate) {
 			out = append(out, candidate)
 		}
 	}
-	slices.SortFunc(out, func(a, b uint64) int {
-		switch {
-		case a > b:
-			return -1
-		case a < b:
-			return 1
-		default:
-			return 0
-		}
-	})
+	slices.SortFunc(out, func(a, b uint64) int { return cmp.Compare(b, a) })
 	return out
 }
 

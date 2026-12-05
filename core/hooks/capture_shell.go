@@ -80,14 +80,14 @@ func tokenizeShell(command string, skipPatchBodies bool) []shellWordToken {
 func shellPaths(command string) []string {
 	var paths []string
 	tokens := tokenizeShell(command, true)
-	for len(tokens) > 0 {
-		end := 0
-		for end < len(tokens) && !tokens[end].separator {
-			end++
+	start := 0
+	for end, token := range tokens {
+		if token.separator {
+			paths = append(paths, commandPaths(tokens[start:end])...)
+			start = end + 1
 		}
-		paths = append(paths, commandPaths(tokens[:end])...)
-		tokens = tokens[min(end+1, len(tokens)):]
 	}
+	paths = append(paths, commandPaths(tokens[start:])...)
 	return paths
 }
 
@@ -153,12 +153,7 @@ func rawPatchInput(command string) bool {
 	if first == "*** Begin Patch" || strings.HasPrefix(first, "--- ") || strings.HasPrefix(first, "+++ ") {
 		return true
 	}
-	for _, prefix := range patchHeaders {
-		if strings.HasPrefix(first, prefix) {
-			return true
-		}
-	}
-	return false
+	return hasAnyPrefix(first, patchHeaders)
 }
 
 // Skip quoted apply_patch heredoc data while retaining surrounding shell

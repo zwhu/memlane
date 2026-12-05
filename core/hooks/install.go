@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -142,6 +143,9 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	if err != nil {
 		return result, err
 	}
+	editMCP := func(path string) error {
+		return add(jsonPreview(path, remove, func(doc object) error { return editMCPServersJSON(doc, opts, remove) }))
+	}
 	switch host {
 	case HostCodex, HostTraeX:
 		name := "config.toml"
@@ -150,9 +154,7 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 		}
 		err = add(tomlPreview(filepath.Join(opts.ProfileDir, name), host, opts, remove))
 	case HostAntigravity:
-		err = add(jsonPreview(filepath.Join(opts.ProfileDir, "mcp_config.json"), remove, func(doc object) error {
-			return editMCPServersJSON(doc, opts, remove)
-		}))
+		err = editMCP(filepath.Join(opts.ProfileDir, "mcp_config.json"))
 		if err == nil && !remove {
 			err = add(antigravityLegacyPluginPreview(opts.ProfileDir))
 		}
@@ -171,9 +173,7 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 					return result, ErrConflictBlocked
 				}
 			}
-			err = add(jsonPreview(mcpPath, remove, func(doc object) error {
-				return editMCPServersJSON(doc, opts, remove)
-			}))
+			err = editMCP(mcpPath)
 		}
 	}
 	if err != nil {
@@ -276,7 +276,16 @@ func jsonPreview(path string, remove bool, mutate func(object) error) (agents.Ed
 }
 
 func newPreview(path string, data []byte) agents.EditPreview {
-	return agents.EditPreview{Path: path, After: data, BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(nil)), AfterSHA256: fmt.Sprintf("%x", sha256.Sum256(data)), Changed: true, Summary: "add managed Memlane integration"}
+	return filePreview(path, nil, data, "add managed Memlane integration")
+}
+
+func filePreview(path string, before, after []byte, summary string) agents.EditPreview {
+	return agents.EditPreview{
+		Path: path, Before: before, After: after, Summary: summary,
+		BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(before)),
+		AfterSHA256:  fmt.Sprintf("%x", sha256.Sum256(after)),
+		Changed:      (before == nil) != (after == nil) || !bytes.Equal(before, after),
+	}
 }
 
 func nonDefaultProfileArg(host, profileDir, homeDir string) string {
@@ -306,6 +315,8 @@ func mcpStdioArgs(opts InstallOptions) []any {
 	return args
 }
 
+var errMCPNameConflict = errors.New("MCP server named memlane already exists")
+
 func editMCPServersJSON(doc object, opts InstallOptions, remove bool) error {
 	servers, err := configGroup(doc, "mcpServers", !remove)
 	if err != nil || servers == nil {
@@ -314,15 +325,13 @@ func editMCPServersJSON(doc object, opts InstallOptions, remove bool) error {
 	for _, key := range legacyNames {
 		delete(servers, key)
 	}
-	if old, ok := servers["memlane"]; ok {
-		if !managedServer(old) {
-			if remove {
-				return nil
-			}
-			return errors.New("MCP server named memlane already exists")
+	if old, exists := servers["memlane"]; exists && !managedServer(old) {
+		if remove {
+			return nil
 		}
-		delete(servers, "memlane")
+		return errMCPNameConflict
 	}
+	delete(servers, "memlane")
 	if !remove {
 		servers["memlane"] = object{
 			"command":          opts.BinaryPath,
@@ -348,52 +357,23 @@ func scanExtraMCPConflict(path, hostKind string, policy agents.ConflictPolicy) (
 	if err != nil {
 		return nil, err
 	}
-	servers, ok := doc["mcpServers"].(object)
-	if !ok {
-		return nil, nil
-	}
-	names := make([]string, 0, len(servers))
-	for name := range servers {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, name := range names {
+	servers, _ := doc["mcpServers"].(object)
+	for _, name := range slices.Sorted(maps.Keys(servers)) {
 		entry := servers[name]
-		if managedServer(entry) {
+		fields, _ := entry.(object)
+		if managedServer(entry) || fields["disabled"] == true || fields["enabled"] == false {
 			continue
-		}
-		if entryObj, ok := entry.(object); ok {
-			if disabled, ok := entryObj["disabled"].(bool); ok && disabled {
-				continue
-			}
-			if enabled, ok := entryObj["enabled"].(bool); ok && !enabled {
-				continue
-			}
 		}
 		blob, _ := json.Marshal(entry)
 		text := strings.ToLower(name + " " + string(blob))
-		isManaged := false
-		for _, m := range policy.ManagedMarkers {
-			if m != "" && strings.Contains(text, strings.ToLower(m)) {
-				isManaged = true
-				break
-			}
+		matches := func(marker string) bool {
+			return marker != "" && strings.Contains(text, strings.ToLower(marker))
 		}
-		if isManaged {
-			continue
-		}
-		for _, kw := range policy.ConflictKeywords {
-			if kw != "" && strings.Contains(text, strings.ToLower(kw)) {
-				return &agents.ConflictFinding{
-					Tier:       agents.TierThirdPartyConflict,
-					Action:     agents.ActionBlock,
-					HostKind:   hostKind,
-					Surface:    "mcp_server",
-					EntryName:  name,
-					ConfigPath: path,
-					Blocked:    true,
-				}, nil
-			}
+		if !slices.ContainsFunc(policy.ManagedMarkers, matches) && slices.ContainsFunc(policy.ConflictKeywords, matches) {
+			return &agents.ConflictFinding{
+				Tier: agents.TierThirdPartyConflict, Action: agents.ActionBlock,
+				HostKind: hostKind, Surface: "mcp_server", EntryName: name, ConfigPath: path, Blocked: true,
+			}, nil
 		}
 	}
 	return nil, nil
@@ -415,13 +395,10 @@ func tomlPreview(path, host string, opts InstallOptions, remove bool) (agents.Ed
 		if host == HostCodex {
 			prefix = "[features]\nhooks = true\n\n"
 		}
-		quoted := make([]string, len(args))
-		for i, item := range args {
-			rawItem, err := json.Marshal(item)
-			if err != nil {
-				return agents.EditPreview{}, err
-			}
-			quoted[i] = string(rawItem)
+		quoted := make([]string, 0, len(args))
+		for _, item := range args {
+			raw, _ := json.Marshal(item)
+			quoted = append(quoted, string(raw))
 		}
 		data := []byte(fmt.Sprintf("%s[mcp_servers.memlane]\ncommand = %q\nargs = [%s]\n_memlane_managed = %q\n", prefix, opts.BinaryPath, strings.Join(quoted, ", "), marker))
 		if _, err := agents.ParseTOML(data); err != nil {
@@ -438,30 +415,27 @@ func tomlPreview(path, host string, opts InstallOptions, remove bool) (agents.Ed
 		return agents.EditPreview{}, err
 	}
 	var edits []agents.TOMLChange
+	deleteEntry := func(group, name string) {
+		edits = append(edits, agents.DeleteTable([]string{group, name}), agents.DeleteKey([]string{group}, name))
+	}
 	for _, name := range legacyNames {
 		if _, exists := servers[name]; exists {
-			edits = append(edits, agents.DeleteTable([]string{"mcp_servers", name}), agents.DeleteKey([]string{"mcp_servers"}, name))
+			deleteEntry("mcp_servers", name)
 		}
 	}
 	if old, exists := servers["memlane"]; exists {
-		if managedServer(old) {
-			if remove {
-				edits = append(edits, agents.DeleteTable(table), agents.DeleteKey([]string{"mcp_servers"}, "memlane"))
-			}
-		} else if !remove {
-			return agents.EditPreview{}, errors.New("MCP server named memlane already exists")
+		switch {
+		case managedServer(old) && remove:
+			deleteEntry("mcp_servers", "memlane")
+		case !managedServer(old) && !remove:
+			return agents.EditPreview{}, errMCPNameConflict
 		}
 	}
 	if !remove {
 		if plugins, ok := doc["plugins"].(object); ok {
-			names := make([]string, 0, len(plugins))
-			for name := range plugins {
-				names = append(names, name)
-			}
-			slices.Sort(names)
-			for _, name := range names {
+			for _, name := range slices.Sorted(maps.Keys(plugins)) {
 				if isLegacyPluginName(name) {
-					edits = append(edits, agents.DeleteTable([]string{"plugins", name}), agents.DeleteKey([]string{"plugins"}, name))
+					deleteEntry("plugins", name)
 				}
 			}
 		}

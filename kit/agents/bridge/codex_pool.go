@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -204,14 +205,8 @@ func (w *codexWorker) runTurn(ctx context.Context, opts ExecOptions, req *Parsed
 			break
 		}
 	}
-	out, e = ValidateOutput(thread.final, req.OriginalSchema, req.TransportSchema, MaxBodyBytes)
-	if err := w.rpc.check(ctx, reqClock); err != nil {
-		return "", true, err
-	}
-	if e != nil {
-		return "", true, outputSchemaFault("codex_schema_failed", e)
-	}
-	return out, true, nil
+	out, err = w.rpc.validateOutput(ctx, reqClock, thread.final, req)
+	return out, true, err
 }
 
 type codexWorkerPool struct {
@@ -307,25 +302,7 @@ func (p *codexWorkerPool) acquire(scope codexPoolScope, key codexPoolKey) (*code
 	}
 	gen := p.generation
 	if prev, ok := p.scopeKey[scope]; ok && prev != key {
-		for k, bucket := range p.idle {
-			if k == key {
-				continue
-			}
-			var keep []*codexWorker
-			for _, w := range bucket {
-				if w.scope == scope {
-					detachIdleLocked(w)
-					stale = append(stale, w)
-				} else {
-					keep = append(keep, w)
-				}
-			}
-			if len(keep) == 0 {
-				delete(p.idle, k)
-			} else {
-				p.idle[k] = keep
-			}
-		}
+		p.collectIdleLocked(&stale, func(w *codexWorker) bool { return w.key != key && w.scope == scope })
 	}
 	p.scopeKey[scope] = key
 
@@ -335,7 +312,7 @@ func (p *codexWorkerPool) acquire(scope codexPoolScope, key codexPoolKey) (*code
 		last := bucket[len(bucket)-1]
 		bucket = bucket[:len(bucket)-1]
 		detachIdleLocked(last)
-		if !last.alive() || p.cfg.idleTimeout <= 0 || now-last.lastUsedAt >= p.cfg.idleTimeout {
+		if p.expired(last, now) {
 			stale = append(stale, last)
 			continue
 		}
@@ -356,12 +333,7 @@ func (p *codexWorkerPool) acquire(scope codexPoolScope, key codexPoolKey) (*code
 	p.reaping += len(stale)
 	p.mu.Unlock()
 
-	for _, w := range stale {
-		go func(worker *codexWorker) {
-			defer p.finishReap()
-			worker.destroy()
-		}(w)
-	}
+	p.destroyReapedAsync(stale)
 	return picked, gen, true
 }
 
@@ -475,22 +447,7 @@ func (p *codexWorkerPool) sweep(stop chan struct{}) bool {
 		return false
 	}
 	now := p.cfg.elapsed()
-	for key, bucket := range p.idle {
-		var keep []*codexWorker
-		for _, w := range bucket {
-			if !w.alive() || p.cfg.idleTimeout <= 0 || now-w.lastUsedAt >= p.cfg.idleTimeout {
-				detachIdleLocked(w)
-				expired = append(expired, w)
-			} else {
-				keep = append(keep, w)
-			}
-		}
-		if len(keep) == 0 {
-			delete(p.idle, key)
-		} else {
-			p.idle[key] = keep
-		}
-	}
+	p.collectIdleLocked(&expired, func(w *codexWorker) bool { return p.expired(w, now) })
 	keepRunning := len(p.idle) > 0
 	if !keepRunning {
 		p.stopSweeperLocked()
@@ -498,13 +455,30 @@ func (p *codexWorkerPool) sweep(stop chan struct{}) bool {
 	p.reaping += len(expired)
 	p.mu.Unlock()
 
-	for _, w := range expired {
-		go func(worker *codexWorker) {
-			defer p.finishReap()
-			worker.destroy()
-		}(w)
-	}
+	p.destroyReapedAsync(expired)
 	return keepRunning
+}
+
+func (p *codexWorkerPool) expired(w *codexWorker, now time.Duration) bool {
+	return !w.alive() || p.cfg.idleTimeout <= 0 || now-w.lastUsedAt >= p.cfg.idleTimeout
+}
+
+func (p *codexWorkerPool) collectIdleLocked(dst *[]*codexWorker, match func(*codexWorker) bool) {
+	for key, bucket := range p.idle {
+		keep := slices.DeleteFunc(bucket, func(w *codexWorker) bool {
+			if !match(w) {
+				return false
+			}
+			detachIdleLocked(w)
+			*dst = append(*dst, w)
+			return true
+		})
+		if len(keep) == 0 {
+			delete(p.idle, key)
+		} else {
+			p.idle[key] = keep
+		}
+	}
 }
 
 func (p *codexWorkerPool) drainIdleLocked(bumpGeneration bool) []*codexWorker {
@@ -513,13 +487,7 @@ func (p *codexWorkerPool) drainIdleLocked(bumpGeneration bool) []*codexWorker {
 		clear(p.scopeKey)
 	}
 	var all []*codexWorker
-	for key, bucket := range p.idle {
-		for _, w := range bucket {
-			detachIdleLocked(w)
-			all = append(all, w)
-		}
-		delete(p.idle, key)
-	}
+	p.collectIdleLocked(&all, func(*codexWorker) bool { return true })
 	p.stopSweeperLocked()
 	p.reaping += len(all)
 	return all

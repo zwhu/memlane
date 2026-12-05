@@ -158,17 +158,11 @@ func (e hookEdit) events(groups object, name string, installEvents []string) (bo
 				changed = true
 				return false
 			}
-			if row["command"] != replacement["command"] {
-				row["command"] = replacement["command"]
-				changed = true
-			}
-			if msg, ok := replacement["statusMessage"]; ok && row["statusMessage"] != msg {
-				row["statusMessage"] = msg
-				changed = true
-			}
-			if m, ok := replacement["_memlane_managed"]; ok && row["_memlane_managed"] != m {
-				row["_memlane_managed"] = m
-				changed = true
+			for _, key := range []string{"command", "statusMessage", "_memlane_managed"} {
+				if value, ok := replacement[key]; ok && row[key] != value {
+					row[key] = value
+					changed = true
+				}
 			}
 			delete(pending, event)
 			return true
@@ -234,9 +228,8 @@ func hookStatusMessage(host, event string) string {
 		return "Memlane · 压缩前锚定记忆"
 	case SessionEnd:
 		return "Memlane · 会话结束整理"
-	default:
-		return ""
 	}
+	return ""
 }
 
 func (e hookEdit) command(event string) object {

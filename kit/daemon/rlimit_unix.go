@@ -19,9 +19,6 @@ func isRLimInfinity(v uint64) bool {
 // syscall.Setrlimit so Go clears origRlimitNofile and spawned children inherit the
 // raised limit instead of macOS's default 256.
 func EnsureFileDescriptorLimit(target uint64) (uint64, error) {
-	if target == 0 {
-		target = DefaultTargetNoFileLimit
-	}
 	getFn := func() (rlimitPair, error) {
 		var lim syscall.Rlimit
 		if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {

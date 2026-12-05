@@ -73,8 +73,7 @@ func InstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 		result.Action = "updated"
 	}
 	if !opts.DryRun {
-		preview := agents.EditPreview{Path: target, Before: existing, After: desired, Changed: true,
-			BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(existing)), AfterSHA256: result.SHA256}
+		preview := filePreview(target, existing, desired, "")
 		if err := agents.ApplyEditPreview(preview, 0o644); err != nil {
 			return SkillInstallResult{}, err
 		}
@@ -111,33 +110,36 @@ func UninstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 	if err != nil {
 		return SkillInstallResult{}, err
 	}
+	result := SkillInstallResult{Path: target, Action: "not_installed"}
 	info, err := os.Lstat(target)
-	if errors.Is(err, os.ErrNotExist) {
-		return SkillInstallResult{Path: target, Action: "not_installed"}, nil
-	}
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return result, nil
+		}
 		return SkillInstallResult{}, err
 	}
+	result.Action = "skipped_user_modified"
 	if !info.Mode().IsRegular() {
-		return SkillInstallResult{Path: target, Action: "skipped_user_modified"}, nil
+		return result, nil
 	}
 	existing, err := agents.SafeReadFile(target, 1<<20)
-	if errors.Is(err, os.ErrNotExist) {
-		return SkillInstallResult{Path: target, Action: "not_installed"}, nil
-	}
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			result.Action = "not_installed"
+			return result, nil
+		}
 		return SkillInstallResult{}, err
 	}
 	if managed, _ := parseSkillFrontmatter(existing); !managed || !isOfficialSkillContent(existing) {
-		return SkillInstallResult{Path: target, Action: "skipped_user_modified"}, nil
+		return result, nil
 	}
-	if opts.DryRun {
-		return SkillInstallResult{Path: target, Action: "removed"}, nil
+	if !opts.DryRun {
+		if err := agents.RemoveReviewedFile(target, existing); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return SkillInstallResult{}, err
+		}
 	}
-	if err := agents.RemoveReviewedFile(target, existing); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return SkillInstallResult{}, err
-	}
-	return SkillInstallResult{Path: target, Action: "removed"}, nil
+	result.Action = "removed"
+	return result, nil
 }
 
 var officialSkillDigests = map[string]bool{

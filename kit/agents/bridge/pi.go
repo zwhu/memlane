@@ -167,6 +167,15 @@ func stagePi(opts ExecOptions, w workspace, req *ParsedRequest) (string, string,
 	return path, digest, writePrivate(path, extension, 0o400)
 }
 
+func piRPCArgs() []string {
+	return []string{"--mode", "rpc", "--no-session", "--offline", "--no-extensions", "--no-context-files",
+		"--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--no-tools"}
+}
+
+func piEnvironment(w workspace, opts ExecOptions) []string {
+	return w.environment(opts, "PI_CODING_AGENT_DIR="+w.private, "PI_OFFLINE=1", "PI_TELEMETRY=0")
+}
+
 func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out string, err error) {
 	if opts.BridgeKind == "" {
 		opts.BridgeKind = "pi"
@@ -198,10 +207,9 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 		}
 		return "", fault("pi_process_unavailable", 503)
 	}
-	args := []string{"--mode", "rpc", "--no-session", "--offline", "--no-extensions", "--no-context-files", "--no-skills",
-		"--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--no-tools", "--provider", opts.BridgeProvider, "--model", opts.Model,
-		"--system-prompt", req.System, "--extension", extension}
-	t, err := startTransport(ctx, reqClock, true, opts, w, "pi", args, w.environment(opts, "PI_CODING_AGENT_DIR="+w.private, "PI_TELEMETRY=0", "PI_OFFLINE=1"), 1<<20, 8<<20)
+	args := append(piRPCArgs(), "--provider", opts.BridgeProvider, "--model", opts.Model,
+		"--system-prompt", req.System, "--extension", extension)
+	t, err := startTransport(ctx, reqClock, true, opts, w, "pi", args, piEnvironment(w, opts), 1<<20, 8<<20)
 	if err != nil {
 		return "", err
 	}
@@ -242,14 +250,7 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 		}
 		return "", err
 	}
-	out, err = ValidateOutput(final, req.OriginalSchema, req.TransportSchema, MaxBodyBytes)
-	if budgetErr := p.check(ctx, reqClock); budgetErr != nil {
-		return "", budgetErr
-	}
-	if err != nil {
-		return "", outputSchemaFault("pi_schema_failed", err)
-	}
-	return out, nil
+	return p.validateOutput(ctx, reqClock, final, req)
 }
 
 func (p *piRPC) finish(ctx context.Context, id string) (string, error) {
