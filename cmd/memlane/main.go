@@ -70,13 +70,11 @@ func gatewayFlags(flags *flag.FlagSet, gatewayURL, keyFile *string) {
 }
 
 func parseFlags(flags *flag.FlagSet, args []string, helpOK bool) (bool, int) {
-	if err := flags.Parse(args); err != nil {
-		if helpOK && errors.Is(err, flag.ErrHelp) {
-			return false, 0
-		}
-		return false, 2
+	err := flags.Parse(args)
+	if helpOK && errors.Is(err, flag.ErrHelp) {
+		return false, 0
 	}
-	return flags.NArg() == 0, 2
+	return err == nil && flags.NArg() == 0, 2
 }
 
 var firstNonempty = cmp.Or[string]

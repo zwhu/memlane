@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -77,8 +78,7 @@ func readRuntimeNoCWD(path string) (runtimeConfig, error) {
 	return readRuntimeWithOptions(path, false)
 }
 
-func readRuntimeWithOptions(path string, allowCWD bool) (runtimeConfig, error) {
-	cfg := runtimeConfig{}
+func readRuntimeWithOptions(path string, allowCWD bool) (cfg runtimeConfig, err error) {
 	path = runtimeConfigPath(path)
 	if !allowCWD && path != "" && !filepath.IsAbs(path) {
 		return cfg, fmt.Errorf("runtime config path must be absolute: %q", path)
@@ -92,13 +92,11 @@ func readRuntimeWithOptions(path string, allowCWD bool) (runtimeConfig, error) {
 		}
 	}
 	if path == "" {
-		var err error
 		path, err = bootstrap.DefaultRuntimeConfig()
 		if err != nil {
 			return cfg, err
 		}
 	}
-	var err error
 	cfg.Path, err = filepath.Abs(path)
 	if err != nil {
 		return cfg, err
@@ -165,6 +163,8 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 	storeRoot := cfg.ExplicitStore
 	gatewayURL := strings.TrimRight(cfg.ExplicitGateway, "/")
 	if cfg.Engine == "" {
+		storeRoot = cfg.localPath(storeRoot)
+		gatewayURL = firstNonempty(gatewayURL, defaultGatewayURL)
 		if storeRoot == "" {
 			if strings.TrimSpace(cfg.OfficialData) != "" {
 				return resolvedRuntime{}, errors.New("native engine cannot open a legacy Cognee store specified only by official_data; use a separate native store_root")
@@ -174,10 +174,7 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 				return resolvedRuntime{}, err
 			}
 			storeRoot = filepath.Join(home, ".memlane", "library-native")
-		} else {
-			storeRoot = cfg.localPath(storeRoot)
 		}
-		gatewayURL = firstNonempty(gatewayURL, defaultGatewayURL)
 	}
 	if !filepath.IsAbs(storeRoot) {
 		return resolvedRuntime{}, errors.New("native engine requires an explicit absolute store_root")
@@ -185,7 +182,7 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 	if gatewayURL == "" {
 		return resolvedRuntime{}, errors.New("native engine requires an explicit gateway_url")
 	}
-	if _, err := loopbackAddress(gatewayURL); err != nil {
+	if err := hooks.ValidateGatewayURL(gatewayURL); err != nil {
 		return resolvedRuntime{}, err
 	}
 	root, err := canonicalizeExistingOrParent(storeRoot)
@@ -272,13 +269,7 @@ func validateNativeStoreFiles(root, configPath string) error {
 	if err := validateNativeAncestors(root); err != nil {
 		return err
 	}
-	var forbiddenRoots []string
-	for _, forbidden := range cogneeStoreRoots(configPath) {
-		forbiddenRoots = append(forbiddenRoots, forbidden)
-		if canonical, err := canonicalizeExistingOrParent(forbidden); err == nil && canonical != forbidden {
-			forbiddenRoots = append(forbiddenRoots, canonical)
-		}
-	}
+	forbiddenRoots := cogneeStoreRoots(configPath)
 	check := func(path string) error {
 		for _, forbidden := range forbiddenRoots {
 			if pathsOverlap(path, forbidden) {
@@ -290,7 +281,8 @@ func validateNativeStoreFiles(root, configPath string) error {
 	if err := check(root); err != nil {
 		return err
 	}
-	for _, marker := range []string{"cognee_db", "cache.db", filepath.Join("system", "databases", "cognee_db"), filepath.Join("system", "databases", "cache.db"), "cognee.lancedb", "cognee_graph_kuzu"} {
+	for _, marker := range []string{"cognee_db", "cache.db", "system/databases/cognee_db",
+		"system/databases/cache.db", "cognee.lancedb", "cognee_graph_kuzu"} {
 		if _, err := os.Lstat(filepath.Join(root, marker)); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("native store_root %q contains legacy Cognee store artifact %q; use a separate native store_root", root, marker)
 		}
@@ -315,11 +307,11 @@ func validateNativeStoreFiles(root, configPath string) error {
 		} else if !info.Mode().IsRegular() {
 			return fmt.Errorf("invalid native store entry %q", path)
 		}
-		target, err := filepath.EvalSymlinks(path)
+		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
 			return err
 		}
-		if err := check(target); err != nil {
+		if err := check(resolved); err != nil {
 			return err
 		}
 		if name == "" {
@@ -404,21 +396,21 @@ func cogneeStoreRoots(configPath string) []string {
 		if json.Unmarshal(data, &cfg) != nil {
 			continue
 		}
-		configuredRoots := []string{cfg.StoreRoot, cfg.OfficialData}
 		if strings.TrimSpace(cfg.Engine) == "native" {
-			configuredRoots = []string{cfg.OfficialData}
+			cfg.StoreRoot = ""
 		}
-		for _, configured := range configuredRoots {
-			trimmed := strings.TrimSpace(configured)
-			for i, path := range []string{configured, trimmed} {
-				if path == "" || (i == 1 && path == configured) {
-					continue
+		for _, configured := range []string{cfg.StoreRoot, cfg.OfficialData} {
+			// Historical readers could use either the literal or trimmed path.
+			for _, path := range slices.Compact([]string{configured, strings.TrimSpace(configured)}) {
+				if path != "" {
+					roots = append(roots, runtimeConfig{Path: filepath.Join(dir, "runtime.json")}.localPath(path))
 				}
-				if !filepath.IsAbs(path) {
-					path = filepath.Join(dir, path)
-				}
-				roots = append(roots, path)
 			}
+		}
+	}
+	for _, path := range roots {
+		if canonical, err := canonicalizeExistingOrParent(path); err == nil && canonical != path {
+			roots = append(roots, canonical)
 		}
 	}
 	return roots
@@ -430,17 +422,17 @@ func canonicalizeExistingOrParent(path string) (string, error) {
 		return "", err
 	}
 	var tail string
-	for {
-		if _, err := os.Lstat(parent); err == nil {
+	for next := filepath.Dir(parent); ; next = filepath.Dir(parent) {
+		if _, err := os.Lstat(parent); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return "", err
+			}
 			canonical, err := filepath.EvalSymlinks(parent)
 			if err != nil {
 				return "", err
 			}
-			return filepath.Abs(filepath.Join(canonical, tail))
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", err
+			return filepath.Join(canonical, tail), nil
 		}
-		next := filepath.Dir(parent)
 		if next == parent {
 			return "", fmt.Errorf("no existing ancestor for %q", path)
 		}
@@ -450,17 +442,20 @@ func canonicalizeExistingOrParent(path string) (string, error) {
 }
 
 func pathsOverlap(a, b string) bool {
-	within := func(parent, child string) bool {
-		compareParent, compareChild := parent, child
-		// Conservatively reserve case variants on macOS, including missing tails.
-		if runtime.GOOS == "darwin" {
-			compareParent, compareChild = strings.ToLower(parent), strings.ToLower(child)
-		}
-		rel, err := filepath.Rel(compareParent, compareChild)
-		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return true
-		}
-		// EvalSymlinks can preserve differing spellings on case-insensitive volumes.
+	contains := func(parent, child string) bool {
+		rel, err := filepath.Rel(parent, child)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	// Reserve case variants on macOS, including paths with missing components.
+	left, right := a, b
+	if runtime.GOOS == "darwin" {
+		left, right = strings.ToLower(a), strings.ToLower(b)
+	}
+	if contains(left, right) || contains(right, left) {
+		return true
+	}
+	// Compare the original paths by identity as well.
+	sameAncestor := func(parent, child string) bool {
 		parentInfo, err := os.Stat(parent)
 		if err != nil {
 			return false
@@ -474,5 +469,5 @@ func pathsOverlap(a, b string) bool {
 			}
 		}
 	}
-	return within(a, b) || within(b, a)
+	return sameAncestor(a, b) || sameAncestor(b, a)
 }

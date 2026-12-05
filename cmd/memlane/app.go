@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -30,12 +32,12 @@ type appInstanceLock struct {
 }
 
 func lockSingleInstanceFile(lockPath string) (_ *os.File, acquired bool, err error) {
-	if linfo, statErr := os.Lstat(lockPath); statErr == nil {
-		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-			return nil, false, errors.New("app instance lock must be a regular file")
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return nil, false, statErr
+	info, err := os.Lstat(lockPath)
+	switch {
+	case err == nil && !info.Mode().IsRegular():
+		return nil, false, errors.New("app instance lock must be a regular file")
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return nil, false, err
 	}
 	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
@@ -46,23 +48,24 @@ func lockSingleInstanceFile(lockPath string) (_ *os.File, acquired bool, err err
 			_ = file.Close()
 		}
 	}()
-	info, err := file.Stat()
-	if err == nil && (!info.Mode().IsRegular() || hasMultipleLinks(info)) {
-		err = errors.New("app instance lock must be a regular file with a single link")
-	}
+	info, err = file.Stat()
 	if err != nil {
 		return nil, false, err
+	}
+	if !info.Mode().IsRegular() || hasMultipleLinks(info) {
+		return nil, false, errors.New("app instance lock must be a regular file with a single link")
 	}
 	if err := file.Chmod(0o600); err != nil {
 		return nil, false, err
 	}
-	if err := daemon.Flock(file, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, false, nil
-		}
+	switch err := daemon.Flock(file, syscall.LOCK_EX|syscall.LOCK_NB); {
+	case err == nil:
+		return file, true, nil
+	case errors.Is(err, syscall.EWOULDBLOCK), errors.Is(err, syscall.EAGAIN):
+		return nil, false, nil
+	default:
 		return nil, false, err
 	}
-	return file, true, nil
 }
 
 func canonicalPathForLockKey(path string) string {
@@ -75,15 +78,8 @@ func canonicalPathForLockKey(path string) string {
 	return filepath.Clean(path)
 }
 
-// acquireAppInstanceLock acquires non-blocking locks for a store:
-//  1. <configDir>/.app-instance-<sha256(storeRoot)[:16]>.lock (always acquired,
-//     even before first-install creates library/), and
-//  2. <storeRoot>/.app-instance.lock (acquired whenever storeRoot already exists).
-//  3. ~/.memlane/.app-instance.lock for the default library, including before
-//     initialization, so entrypoints with different config directories contend.
-//
-// Different stores remain completely isolated while .app and --config targeting
-// the same store share the same anchor before and after first-install setup.
+// The config-scoped lock and default store parent lock cover first install.
+// Once the store exists, the store lock also covers entrypoints with different configs.
 func acquireAppInstanceLock(configuration, storeRoot string) (_ *appInstanceLock, acquired bool, err error) {
 	storeRoot = strings.TrimSpace(storeRoot)
 	if storeRoot == "" {
@@ -92,7 +88,7 @@ func acquireAppInstanceLock(configuration, storeRoot string) (_ *appInstanceLock
 	key := canonicalPathForLockKey(storeRoot)
 	lock := &appInstanceLock{}
 	defer func() {
-		if err != nil || !acquired {
+		if !acquired {
 			_ = lock.Release()
 		}
 	}()
@@ -166,13 +162,12 @@ func resolveAppStoreRoot(configuration, runtimeStoreRoot, officialData string, f
 	if strings.TrimSpace(runtimeStoreRoot) != "" {
 		return runtimeStoreRoot, nil
 	}
-	if configuration == "" {
-		return officialData, nil
+	if configuration != "" {
+		if rt, err := readRuntime(configuration); err == nil && strings.TrimSpace(rt.StoreRoot) != "" {
+			return rt.StoreRoot, nil
+		}
 	}
-	if rt, err := readRuntime(configuration); err == nil && strings.TrimSpace(rt.StoreRoot) != "" {
-		return rt.StoreRoot, nil
-	}
-	if strings.TrimSpace(officialData) != "" {
+	if configuration == "" || strings.TrimSpace(officialData) != "" {
 		return officialData, nil
 	}
 	if firstDefault {
@@ -244,13 +239,7 @@ func runApp(args []string, stderr io.Writer) int {
 	if resolutionErr != nil {
 		return reportError(stderr, resolutionErr)
 	}
-	if pathError != nil {
-		err = pathError
-	}
-	// P1 #8: all UI entrypoints targeting the same store share the canonical
-	// <storeRoot>/.app-instance.lock so .app and --config launches cannot both
-	// open or kill each other's daemon. firstDefault also keeps native macOS
-	// single-instance wake-up via RequestSingleInstanceLock + OnSecondInstance.
+	// The default launch also uses MyGo's native second-instance activation.
 	if firstDefault && !mygo.App.RequestSingleInstanceLock() {
 		return 0
 	}
@@ -265,19 +254,15 @@ func runApp(args []string, stderr io.Writer) int {
 	if !acquired {
 		return 0
 	}
-	ownsInstance := instanceLock != nil
 	defer instanceLock.Release()
 	cfg.FirstInstallDefault = firstDefault
-	// Each UI process verifies and loads the current official graph asset bundle.
-	desktop := app.New(cfg, err)
-	// Visual V4 follows the system appearance unless overridden by the saved
-	// in-app preference or dev-only MEMLANE_APPEARANCE / appearance file.
+	desktop := app.New(cfg, cmp.Or(pathError, err))
 	mygo.Theme.SetSource(appearanceSource(configuration, desktop.AppearancePreference()))
 	desktop.ApplyAppearanceSource = func(mode string) {
 		mygo.Theme.SetSource(themeSourceForMode(mode))
 	}
 	mygo.App.OnReady(func() {
-		openDesktop(desktop, configuration, firstDefault, ownsInstance, *config != "" || resolved.Engine == "native")
+		openDesktop(desktop, configuration, firstDefault, instanceLock != nil, *config != "" || resolved.Engine == "native")
 	})
 	return reportError(stderr, mygo.App.Run())
 }
@@ -295,11 +280,14 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 		Content:       ui.View(desktop.View),
 	})
 
+	stopPolling := func() {
+		desktop.StopTrayBackgroundPolling()
+		desktop.StopForegroundPolling()
+	}
 	quitCoord := newQuitCoordinator(
 		desktop.KeepAliveOnQuit,
 		func(ctx context.Context) error {
-			desktop.StopTrayBackgroundPolling()
-			desktop.StopForegroundPolling()
+			stopPolling()
 			return shutdownAppRuntimeOnQuit(
 				ctx,
 				ownsInstance,
@@ -323,6 +311,14 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		quitCoord.HandleBeforeQuit(e.PreventDefault)
 	})
+	hideOnClose := func(window *mygo.Window) {
+		window.OnClose(func(event *mygo.CloseEvent) {
+			if !quitCoord.IsQuitting() {
+				event.PreventDefault()
+				window.Hide()
+			}
+		})
+	}
 
 	initialIcon, initialTemplate, initialTip := desktop.TrayIconState()
 	tray, trayErr := mygo.NewTray(mygo.TrayOptions{
@@ -335,8 +331,7 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 		log.Printf("菜单栏状态图标不可用：%v", trayErr)
 	}
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
-		desktop.StopTrayBackgroundPolling()
-		desktop.StopForegroundPolling()
+		stopPolling()
 		if tray != nil {
 			tray.Destroy()
 		}
@@ -349,14 +344,11 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 		desktop.SetTrayDark(tray.Dark())
 	}
 	ensureFlyout := func() *mygo.Window {
-		if tray == nil {
-			return nil
-		}
 		if flyout != nil && !flyout.IsDestroyed() {
 			return flyout
 		}
 		flyoutHeight = desktop.TrayFlyoutHeight()
-		f := mygo.NewFlyout(mygo.FlyoutOptions{
+		flyout = mygo.NewFlyout(mygo.FlyoutOptions{
 			Tray:         tray,
 			Placement:    mygo.PlacementBottom,
 			Gap:          4,
@@ -368,16 +360,8 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 			Hidden:       true,
 			Content:      ui.View(desktop.TrayFlyoutView),
 		})
-		// Closing by blur/outside click/Escape would destroy a focusable flyout
-		// and break subsequent tray clicks unless prevented and hidden instead.
-		f.OnClose(func(event *mygo.CloseEvent) {
-			if !quitCoord.IsQuitting() {
-				event.PreventDefault()
-				f.Hide()
-			}
-		})
-		flyout = f
-		return f
+		hideOnClose(flyout)
+		return flyout
 	}
 
 	syncTrayIcon := func() {
@@ -419,10 +403,6 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 			desktop.SetTrayDark(tray.Dark())
 			syncTrayIcon()
 			f := ensureFlyout()
-			if f == nil {
-				showMainWindow(nil)
-				return
-			}
 			if f.IsVisible() {
 				f.Hide()
 				return
@@ -484,14 +464,7 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 		}
 		return paths[0], nil
 	}
-	// Keep the reading tree alive when the user closes the main window.
-	// An explicit app quit must still close it so dev reloads can finish.
-	win.OnClose(func(event *mygo.CloseEvent) {
-		if !quitCoord.IsQuitting() {
-			event.PreventDefault()
-			win.Hide()
-		}
-	})
+	hideOnClose(win)
 	win.OnFocus(func() {
 		win.Update(func() {
 			desktop.SetWindowActive(true)
@@ -534,8 +507,20 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 	}
 }
 
-// appearanceSource is read at startup; dev overrides take precedence over the
-// persisted in-app preference so both appearances can be checked quickly.
+const defaultShutdownTimeout = daemon.DefaultShutdownTimeout
+
+func newQuitCoordinator(
+	keepAlive func() bool, shutdown func(context.Context) error, requestQuit func(),
+	timeout time.Duration, logf func(string, ...any),
+) *daemon.QuitCoordinator {
+	return daemon.NewQuitCoordinator(daemon.QuitCoordinatorConfig{
+		KeepAlive: keepAlive, Shutdown: shutdown, RequestQuit: requestQuit,
+		ShutdownTimeout: timeout, Logf: logf,
+		ShutdownErrorFormat: "停止本地后台服务失败，本地服务可能仍在运行，所有权锁可能仍被持有：%v",
+		PanicErrorFormat:    "本地后台服务停服发生 panic: %v",
+	})
+}
+
 func appearanceSource(configuration, saved string) mygo.ThemeSource {
 	value := os.Getenv("MEMLANE_APPEARANCE")
 	if value == "" && configuration != "" {
@@ -543,10 +528,7 @@ func appearanceSource(configuration, saved string) mygo.ThemeSource {
 			value = string(data)
 		}
 	}
-	if strings.TrimSpace(value) == "" {
-		value = saved
-	}
-	return themeSourceForMode(value)
+	return themeSourceForMode(firstNonempty(strings.TrimSpace(value), saved))
 }
 
 func themeSourceForMode(value string) mygo.ThemeSource {

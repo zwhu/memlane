@@ -82,8 +82,15 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return reportError(stderr, err)
 	}
-	binding, _, _, err := hooks.ReadHookBinding(bindingPath, "", "")
-	if err != nil && !errors.Is(err, hooks.ErrHookBindingMissing) {
+	readBinding := func() (hooks.HookBindingFile, error) {
+		binding, _, _, err := hooks.ReadHookBinding(bindingPath, "", "")
+		if errors.Is(err, hooks.ErrHookBindingMissing) {
+			err = nil
+		}
+		return binding, err
+	}
+	binding, err := readBinding()
+	if err != nil {
 		return reportError(stderr, err)
 	}
 	selected := hooks.CanonicalHost(*host)
@@ -127,21 +134,19 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 				return reportError(stderr, err)
 			}
 		}
-		item := uninstalledHost{
-			Host: out.Host, Applied: out.Applied, Files: previewPaths(out.Previews),
-			RetainedHooks: out.RetainedHooks,
-		}
 		if !*jsonOut {
-			for _, hook := range item.RetainedHooks {
-				fmt.Fprintf(stderr, "Retained Hook with uncertain Memlane ownership in %s (%s %s). Review it in the host configuration.\n", hook.Path, item.Host, hook.Event)
+			for _, hook := range out.RetainedHooks {
+				fmt.Fprintf(stderr, "Retained Hook with uncertain Memlane ownership in %s (%s %s). Review it in the host configuration.\n", hook.Path, out.Host, hook.Event)
 			}
 		}
-		count += len(item.Files)
-		results = append(results, item)
+		count += len(out.Previews)
+		results = append(results, uninstalledHost{
+			Host: out.Host, Applied: out.Applied, Files: previewPaths(out.Previews), RetainedHooks: out.RetainedHooks,
+		})
 	}
 	if *apply {
-		binding, _, _, err = hooks.ReadHookBinding(bindingPath, "", "")
-		if err != nil && !errors.Is(err, hooks.ErrHookBindingMissing) {
+		binding, err = readBinding()
+		if err != nil {
 			return reportError(stderr, err)
 		}
 		if !hasRemainingSkillBinding(home, binding, piProfiles) {
@@ -167,7 +172,7 @@ func uninstallPiProfiles(ctx context.Context, cfg runtimeConfig) ([]string, erro
 	var profiles []string
 	path := filepath.Join(cfg.StoreRoot, "memlane.sqlite3")
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return profiles, nil
+		return nil, nil
 	}
 	if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
 		return nil, err
@@ -185,9 +190,12 @@ func uninstallHookTargets(home, selected, storeRoot string, binding hooks.HookBi
 	var targets []hooks.InstallOptions
 	seen := make(map[[2]string]bool)
 	add := func(host, profile, binary string) {
+		if host == "" || (selected != "" && host != selected) {
+			return
+		}
 		_, canonical := hooks.CanonicalHookProfileKey(profile)
 		key := [2]string{host, canonical}
-		if host == "" || canonical == "" || seen[key] ||
+		if canonical == "" || seen[key] ||
 			host == hooks.HostPi && hooks.PiBindingUsesOtherStore(profile, storeRoot) {
 			return
 		}
@@ -198,17 +206,12 @@ func uninstallHookTargets(home, selected, storeRoot string, binding hooks.HookBi
 		})
 	}
 	for _, host := range slices.Sorted(maps.Keys(binding.Hosts)) {
-		if selected != "" && host != selected {
-			continue
-		}
 		for _, profile := range slices.Sorted(maps.Keys(binding.Hosts[host])) {
 			add(host, profile, binding.Hosts[host][profile].BinaryPath)
 		}
 	}
-	if selected == "" || selected == hooks.HostPi {
-		for _, profile := range piProfiles {
-			add(hooks.HostPi, profile, "")
-		}
+	for _, profile := range piProfiles {
+		add(hooks.HostPi, profile, "")
 	}
 	discovery := agents.DiscoveryOptions{Home: home}
 	if selected != "" {
@@ -230,7 +233,7 @@ func hasRemainingSkillBinding(home string, binding hooks.HookBindingFile, piProf
 		}
 	}
 	profile := agents.DefaultProfileDir(agents.HostPi, agents.DiscoveryOptions{Home: home})
-	for _, dir := range append(slices.Clone(piProfiles), profile) {
+	for _, dir := range slices.Concat(piProfiles, []string{profile}) {
 		if _, installed, repair := hooks.InspectPiExtension(dir); installed || repair {
 			return true
 		}

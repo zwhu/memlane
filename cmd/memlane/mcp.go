@@ -38,9 +38,9 @@ type mcpBridgeConfig struct {
 	Client      *http.Client
 }
 
-func (cfg mcpBridgeConfig) credentials() (endpoint, token string, err error) {
+func (cfg mcpBridgeConfig) credentials() (string, string, error) {
 	if !cfg.Dynamic {
-		token, err = hooks.ReadPrivateKeyFile(cfg.KeyFile)
+		token, err := hooks.ReadPrivateKeyFile(cfg.KeyFile)
 		return cfg.GatewayURL, token, err
 	}
 	_, entry, token, found, err := hooks.ResolveHookBinding(cfg.BindingPath, cfg.Host, cfg.ProfileDir)
@@ -50,7 +50,7 @@ func (cfg mcpBridgeConfig) credentials() (endpoint, token string, err error) {
 	if !found {
 		return "", "", errors.New("host binding entry not found")
 	}
-	endpoint, err = mcpEndpoint(entry.GatewayURL)
+	endpoint, err := mcpEndpoint(entry.GatewayURL)
 	return endpoint, token, err
 }
 
@@ -66,12 +66,12 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	configPath := flags.String("config", "", "runtime configuration fallback")
 	host := flags.String("host", "", "host name when resolving binding or runtime config")
 	profile := flags.String("profile", "", "explicit host profile directory")
-	timeout := flags.Duration("timeout", mcpDefaultTimeout, "gateway request timeout")
+	flags.DurationVar(&cfg.Timeout, "timeout", mcpDefaultTimeout, "gateway request timeout")
 	if ok, code := parseFlags(flags, args, true); !ok {
 		return code
 	}
 	cfg.Processing = os.Getenv("MEMLANE_PROCESSING_SESSION") == "1"
-	cfg.Host, cfg.Timeout = hooks.CanonicalHost(*host), *timeout
+	cfg.Host = hooks.CanonicalHost(*host)
 	cfg.GatewayURL, cfg.KeyFile = strings.TrimSpace(cfg.GatewayURL), strings.TrimSpace(cfg.KeyFile)
 	explicitConfig := strings.TrimSpace(*configPath)
 	if !cfg.Processing && (cfg.GatewayURL == "" || cfg.KeyFile == "") {
@@ -93,7 +93,7 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		if err := hooks.ValidateGatewayURL(cfg.GatewayURL); err != nil {
 			return reportError(stderr, fmt.Errorf("invalid gateway URL: %w", err))
 		}
-		if cfg.KeyFile == "" || !filepath.IsAbs(cfg.KeyFile) {
+		if !filepath.IsAbs(cfg.KeyFile) {
 			return reportError(stderr, errors.New("absolute --key-file path is required"))
 		}
 	}
@@ -106,18 +106,11 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 	}
 	client := cfg.Client
 	if client == nil {
-		tr := &http.Transport{
-			Proxy:               nil,
-			MaxIdleConnsPerHost: mcpMaxConcurrency,
-			IdleConnTimeout:     30 * time.Second,
-		}
-		defer tr.CloseIdleConnections()
-		client = &http.Client{
-			Transport: tr,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		transport := &http.Transport{MaxIdleConnsPerHost: mcpMaxConcurrency, IdleConnTimeout: 30 * time.Second}
+		defer transport.CloseIdleConnections()
+		client = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
 	}
 	if !cfg.Processing && !cfg.Dynamic {
 		var err error
@@ -134,6 +127,7 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 		wg       sync.WaitGroup
 		sem      = make(chan struct{}, mcpMaxConcurrency)
 	)
+	defer wg.Wait()
 	writeLine := func(line []byte) {
 		if len(line) == 0 {
 			return
@@ -154,34 +148,27 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 		}
 	}
 
-	for {
-		if ctx.Err() != nil {
-			break
-		}
-		line, tooLong, eof, err := readBoundedLine(reader, mcpMaxFrameBytes)
+	for eof := false; !eof && ctx.Err() == nil; {
+		line, tooLong, atEOF, err := readBoundedLine(reader, mcpMaxFrameBytes)
 		if err != nil {
-			wg.Wait()
 			return err
 		}
-		trimmed := bytes.TrimSpace(line)
+		eof = atEOF
 		if tooLong {
 			writeLine(mcpErrorJSON(nil, -32600, "Request too large"))
+			continue
 		}
-		if tooLong || len(trimmed) == 0 {
-			if eof {
-				break
-			}
+		raw := bytes.TrimSpace(line)
+		if len(raw) == 0 {
 			continue
 		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			wg.Wait()
 			return nil
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			raw := trimmed
 			if cfg.Processing {
 				writeLine(handleProcessingMCP(raw))
 				return
@@ -201,36 +188,32 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 			}
 			writeLine(forwardMCPFrame(ctx, client, endpoint, token, cfg.Timeout, raw))
 		})
-		if eof {
-			break
-		}
 	}
 	wg.Wait()
 	return writeErr
 }
 
-func readBoundedLine(r *bufio.Reader, limit int) (line []byte, tooLong bool, eof bool, err error) {
-	var buf bytes.Buffer
+func readBoundedLine(r *bufio.Reader, limit int) (line []byte, tooLong, eof bool, err error) {
 	for {
-		chunk, sliceErr := r.ReadSlice('\n')
+		chunk, err := r.ReadSlice('\n')
 		if !tooLong {
-			if buf.Len()+len(chunk) > limit {
-				tooLong = true
-				buf.Reset()
+			tooLong = len(line)+len(chunk) > limit
+			if tooLong {
+				line = nil
 			} else {
-				buf.Write(chunk)
+				line = append(line, chunk...)
 			}
 		}
-		if sliceErr == nil {
-			return buf.Bytes(), tooLong, false, nil
-		}
-		if errors.Is(sliceErr, bufio.ErrBufferFull) {
+		switch {
+		case errors.Is(err, bufio.ErrBufferFull):
 			continue
+		case err == nil:
+			return line, tooLong, false, nil
+		case errors.Is(err, io.EOF):
+			return line, tooLong, true, nil
+		default:
+			return nil, false, false, err
 		}
-		if errors.Is(sliceErr, io.EOF) {
-			return buf.Bytes(), tooLong, true, nil
-		}
-		return nil, false, false, sliceErr
 	}
 }
 
@@ -253,7 +236,6 @@ func forwardMCPFrame(ctx context.Context, client *http.Client, endpoint, token s
 		return mcpErrorForFrame(raw, -32603, "Memlane gateway unavailable")
 	}
 	defer resp.Body.Close()
-
 	switch resp.StatusCode {
 	case http.StatusAccepted, http.StatusNoContent:
 		return nil
@@ -261,23 +243,19 @@ func forwardMCPFrame(ctx context.Context, client *http.Client, endpoint, token s
 		return mcpErrorForFrame(raw, -32001, "Memlane MCP authentication failed")
 	case http.StatusRequestEntityTooLarge:
 		return mcpErrorForFrame(raw, -32600, "Request too large")
-	case http.StatusOK:
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, mcpMaxResponseBytes+1))
-		if readErr != nil || len(body) > mcpMaxResponseBytes {
-			return mcpErrorForFrame(raw, -32603, "Memlane gateway response invalid")
-		}
-		trimmed := bytes.TrimSpace(body)
-		if len(trimmed) == 0 {
-			return nil
-		}
-		var compacted bytes.Buffer
-		if err := json.Compact(&compacted, trimmed); err != nil {
-			return mcpErrorForFrame(raw, -32603, "Memlane gateway response invalid")
-		}
-		return compacted.Bytes()
-	default:
+	}
+	if resp.StatusCode != http.StatusOK {
 		return mcpErrorForFrame(raw, -32603, "Memlane gateway unavailable")
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, mcpMaxResponseBytes+1))
+	var compacted bytes.Buffer
+	if err != nil || len(body) > mcpMaxResponseBytes {
+		return mcpErrorForFrame(raw, -32603, "Memlane gateway response invalid")
+	}
+	if body = bytes.TrimSpace(body); len(body) != 0 && json.Compact(&compacted, body) != nil {
+		return mcpErrorForFrame(raw, -32603, "Memlane gateway response invalid")
+	}
+	return compacted.Bytes()
 }
 
 func handleProcessingMCP(raw []byte) []byte {
@@ -322,10 +300,8 @@ func handleProcessingRequest(req mcpRequest) []byte {
 		var params struct {
 			ProtocolVersion string `json:"protocolVersion"`
 		}
-		if len(req.Params) > 0 && json.Unmarshal(req.Params, &params) == nil {
-			if params.ProtocolVersion == "2024-11-05" || params.ProtocolVersion == "2025-03-26" {
-				version = params.ProtocolVersion
-			}
+		if json.Unmarshal(req.Params, &params) == nil && params.ProtocolVersion == "2024-11-05" {
+			version = params.ProtocolVersion
 		}
 		return mcpResultJSON(req.ID, map[string]any{
 			"protocolVersion": version,
@@ -366,7 +342,7 @@ func mcpFrameReply(raw []byte, reply func(mcpRequest) []byte) []byte {
 	}
 	replies := make([]json.RawMessage, 0, len(batch))
 	for _, item := range batch {
-		if response := mcpReply(bytes.TrimSpace(item), reply); len(response) > 0 {
+		if response := mcpReply(bytes.TrimSpace(item), reply); response != nil {
 			replies = append(replies, response)
 		}
 	}

@@ -9,13 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/png"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -24,7 +23,6 @@ import (
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/daemon"
-	"golang.org/x/image/draw"
 )
 
 func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -57,8 +55,7 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var message string
 	switch args[0] {
 	case "start":
-		err = startDev(ctx, cfg, ownerConfig.LockConfig, *noUI)
-		message = "ready"
+		err, message = startDev(ctx, cfg, ownerConfig.LockConfig, *noUI), "ready"
 	case "status":
 		inspection, err := ownerConfig.LockConfig.InspectOwnerReadOnly(cfg.StoreRoot)
 		if err != nil {
@@ -163,7 +160,7 @@ func gatewayHealth(ctx context.Context, cfg runtimeConfig) (gatewayOK, engineOK 
 	status, _ = state["status"].(string)
 	pid, _ := state["owner_pid"].(float64)
 	if gatewayOK && pid <= 0 {
-		pid, _ = get("/v1/runtime/monitor")["owner_pid"].(float64)
+		pid, _ = get("/api/runtime/monitor")["owner_pid"].(float64)
 	}
 	return gatewayOK, engineOK, status, int(max(pid, 0))
 }
@@ -184,7 +181,8 @@ func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConf
 	if err != nil {
 		return err
 	}
-	if inspection.Locked {
+	switch {
+	case inspection.Locked:
 		owner, err := lockConfig.VerifyOwnerRecord(ctx, cfg.StoreRoot, cfg.Path)
 		if err != nil {
 			return err
@@ -192,14 +190,13 @@ func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConf
 		if !gatewayReadyForOwner(ctx, cfg, owner.PID) {
 			return errors.New("store owner is running but gateway is unhealthy")
 		}
-	} else {
-		if inspection.HasReceipt {
-			return errors.New("store has a stale owner receipt; run memlane dev recover")
-		}
+	case inspection.HasReceipt:
+		return errors.New("store has a stale owner receipt; run memlane dev recover")
+	default:
 		if err := refuseLegacyRuntimeStore(ctx, cfg.StoreRoot); err != nil {
 			return err
 		}
-		cmd, err := launchDetached(cfg, "daemon")
+		cmd, err := spawnDevCommand(cfg, "daemon")
 		if err != nil {
 			return err
 		}
@@ -234,73 +231,48 @@ func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConf
 }
 
 func openDev(cfg runtimeConfig) error {
-	cmd, err := launchDetached(cfg, "app")
+	cmd, err := spawnDevCommand(cfg, "app")
 	if err != nil {
 		return err
 	}
 	return cmd.Process.Release()
 }
 
-func launchDetached(cfg runtimeConfig, command string) (*exec.Cmd, error) {
+func spawnDevCommand(cfg runtimeConfig, command string) (*exec.Cmd, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	executable, err = resolveDetachedExecutable(cfg.StoreRoot, executable)
+	executable, err = resolveDetachedExecutable(executable)
 	if err != nil {
 		return nil, err
 	}
-	logPath := filepath.Join(cfg.StoreRoot, "logs", command+".log")
-	log, err := daemon.OpenPrivateLog(logPath)
-	if err != nil {
-		return nil, err
-	}
-	cmd := exec.Command(executable, command, "--config", cfg.Path)
-	cmd.Env = detachedEnv(os.Environ())
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Stdout, cmd.Stderr = log, log
-	startErr := cmd.Start()
-	closeErr := log.Close()
-	if startErr != nil {
-		return nil, errors.Join(startErr, closeErr)
-	}
-	if closeErr != nil {
-		return nil, errors.Join(closeErr, cmd.Process.Kill(), cmd.Wait())
-	}
-	return cmd, nil
+	return daemon.SpawnDetached(daemon.SpawnOptions{
+		Command: executable, Args: []string{command, "--config", cfg.Path},
+		Env: detachedEnv(os.Environ()), LogPath: filepath.Join(cfg.StoreRoot, "logs", command+".log"),
+	})
 }
 
 const devAppInfoPlist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleDevelopmentRegion</key>
-	<string>zh_CN</string>
-	<key>CFBundleDisplayName</key>
-	<string>Memlane</string>
-	<key>CFBundleExecutable</key>
-	<string>Memlane</string>
-	<key>CFBundleIconFile</key>
-	<string>AppIcon.icns</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.memlane.desktop.dev</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>Memlane</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
-	<key>CFBundleVersion</key>
-	<string>1</string>
-	<key>NSHighResolutionCapable</key>
-	<true/>
+	<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+	<key>CFBundleDisplayName</key><string>Memlane</string>
+	<key>CFBundleExecutable</key><string>Memlane</string>
+	<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+	<key>CFBundleIdentifier</key><string>com.memlane.desktop.dev</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>Memlane</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>0.1.0</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 `
 
-func resolveDetachedExecutable(_ string, executable string) (string, error) {
+func resolveDetachedExecutable(executable string) (string, error) {
 	if !isEphemeralExecutable(executable) {
 		return executable, nil
 	}
@@ -309,8 +281,7 @@ func resolveDetachedExecutable(_ string, executable string) (string, error) {
 
 func isEphemeralExecutable(executable string) bool {
 	cleaned := filepath.Clean(executable)
-	parts := strings.Split(cleaned, string(filepath.Separator))
-	for _, part := range parts {
+	for part := range strings.SplitSeq(cleaned, string(filepath.Separator)) {
 		if strings.HasPrefix(part, "go-build") || strings.HasPrefix(part, "memlane-task-") {
 			return true
 		}
@@ -381,11 +352,10 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 		return reportError(stderr, err)
 	}
 	bindingUpdates := make([]hooks.HookBindingUpdate, 0, len(targets))
-	type hookEdit struct {
-		preview hooks.InstallResult
-		binary  hooks.SyncedHookBinary
-	}
-	edits := make([]hookEdit, 0, len(targets))
+	edits := make([]hooks.InstallResult, 0, len(targets))
+	binaries := make([]hooks.SyncedHookBinary, 0, len(targets))
+	results := make([]syncedHost, 0, len(targets))
+	affected := 0
 	for _, opts := range targets {
 		opts.BinaryPath = binaryPath
 		policy := hooks.DefaultConflictPolicy(hooks.ReadSyncedHookBinary(cfg.StoreRoot, opts.Host, opts.ProfileDir))
@@ -394,42 +364,34 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return reportError(stderr, fmt.Errorf("%s: %w", opts.Host, err))
 		}
-		edits = append(edits, hookEdit{preview: res, binary: hooks.SyncedHookBinary{
-			Host: opts.Host, ConfigDir: opts.ProfileDir, BinaryPath: binaryPath,
-		}})
+		edits = append(edits, res)
+		binaries = append(binaries, hooks.SyncedHookBinary{Host: opts.Host, ConfigDir: opts.ProfileDir, BinaryPath: binaryPath})
+		files := previewPaths(res.Previews)
+		changed := len(files) > 0
+		affected += len(files)
+		results = append(results, syncedHost{Host: res.Host, Changed: changed, Applied: *apply && changed, Files: files})
 		bindingUpdates = append(bindingUpdates, hooks.NewHookBindingUpdate(opts, "", hooks.ManagedHooksVersion))
 	}
 	plan, err := hooks.PlanHookBindingUpsert(bindingPath, cfg.StoreRoot, cfg.GatewayURL, bindingUpdates, false)
 	if err != nil {
 		return reportError(stderr, err)
 	}
-	results := make([]syncedHost, 0, len(targets))
-	var synced []hooks.SyncedHookBinary
-	affected := 0
-	editHosts := func() error {
-		for _, edit := range edits {
-			files := previewPaths(edit.preview.Previews)
-			changed := len(files) != 0
-			applied := *apply && changed
-			if applied {
-				if err := hooks.ApplyHostInstallResult(edit.preview); err != nil {
-					return errors.Join(fmt.Errorf("%s: %w", edit.binary.Host, err),
-						hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced))
-				}
-			}
-			if *apply {
-				synced = append(synced, edit.binary)
-			}
-			affected += len(files)
-			results = append(results, syncedHost{Host: edit.preview.Host, Changed: changed, Applied: applied, Files: files})
-		}
-		return hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced)
-	}
 	bindingUpdated := plan.Changed
 	if *apply {
-		bindingUpdated, err = plan.Apply(editHosts)
-	} else if err = plan.Validate(); err == nil {
-		err = editHosts()
+		bindingUpdated, err = plan.Apply(func() error {
+			for i, edit := range edits {
+				if len(edit.Previews) == 0 {
+					continue
+				}
+				if err := hooks.ApplyHostInstallResult(edit); err != nil {
+					return errors.Join(fmt.Errorf("%s: %w", binaries[i].Host, err),
+						hooks.RecordSyncedHookBinaries(cfg.StoreRoot, binaries[:i]))
+				}
+			}
+			return hooks.RecordSyncedHookBinaries(cfg.StoreRoot, binaries)
+		})
+	} else {
+		err = plan.Validate()
 	}
 	if err != nil {
 		return reportError(stderr, err)
@@ -511,11 +473,11 @@ func resolveSyncHookTargets(cfg runtimeConfig, selectedHost string) ([]hooks.Ins
 		}
 		kind := discoveryHost(host)
 		profile := agents.DefaultProfileDir(kind, discovery)
-		for _, item := range detected {
-			if hooks.CanonicalHost(item.Kind) == host && item.ProfileDir != "" {
-				profile = item.ProfileDir
-				break
-			}
+		index := slices.IndexFunc(detected, func(item agents.DetectedHost) bool {
+			return hooks.CanonicalHost(item.Kind) == host && item.ProfileDir != ""
+		})
+		if index >= 0 {
+			profile = detected[index].ProfileDir
 		}
 		target := options(host, kind, profile)
 		if target.KeyFile == "" {
@@ -525,10 +487,12 @@ func resolveSyncHookTargets(cfg runtimeConfig, selectedHost string) ([]hooks.Ins
 	}
 	var targets []hooks.InstallOptions
 	for _, item := range detected {
-		if host := hooks.CanonicalHost(item.Kind); host != "" && item.ProfileFound {
-			if target := options(host, item.Kind, item.ProfileDir); target.KeyFile != "" {
-				targets = append(targets, target)
-			}
+		host := hooks.CanonicalHost(item.Kind)
+		if host == "" || !item.ProfileFound {
+			continue
+		}
+		if target := options(host, item.Kind, item.ProfileDir); target.KeyFile != "" {
+			targets = append(targets, target)
 		}
 	}
 	return targets, nil
@@ -540,10 +504,8 @@ func existingHostKeyFile(cfg runtimeConfig, canonicalHost, agentKind, profileDir
 		profileKey = hooks.AgentKeyPath(cfg.StoreRoot, agentKind, profileDir)
 	}
 	for _, candidate := range []string{profileKey, cfg.agentKeyFile(canonicalHost)} {
-		if candidate != "" {
-			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-				return candidate
-			}
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
 		}
 	}
 	return ""
@@ -551,11 +513,12 @@ func existingHostKeyFile(cfg runtimeConfig, canonicalHost, agentKind, profileDir
 
 func stageDevExecutable(stateDir, sourcePath string) (string, error) {
 	target := hooks.DevStagedExecutablePath(stateDir)
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+	binDir := filepath.Dir(target)
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		return "", err
 	}
 	if runtime.GOOS == "darwin" {
-		contentsDir := filepath.Dir(filepath.Dir(target))
+		contentsDir := filepath.Dir(binDir)
 		for _, bundle := range []struct{ name, contents string }{
 			{"PkgInfo", "APPL????"}, {"Info.plist", devAppInfoPlist},
 		} {
@@ -581,17 +544,16 @@ func stageDevExecutable(stateDir, sourcePath string) (string, error) {
 		return "", err
 	}
 	defer src.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".memlane-stage-*")
+	tmp, err := os.CreateTemp(binDir, ".memlane-stage-*")
 	if err != nil {
 		return "", err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	defer os.Remove(tmp.Name())
 	_, copyErr := io.Copy(tmp, src)
 	if err := errors.Join(copyErr, tmp.Chmod(0o700), tmp.Close()); err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := os.Rename(tmp.Name(), target); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -607,30 +569,19 @@ func ensureDevBundleFile(path string, content []byte) error {
 }
 
 func ensureDevAppIcon(contentsDir string) error {
-	if runtime.GOOS != "darwin" || len(memlane.AppIconPNG) == 0 {
+	if len(memlane.AppIconPNG) == 0 {
 		return nil
 	}
 	resourcesDir := filepath.Join(contentsDir, "Resources")
 	if err := os.MkdirAll(resourcesDir, 0o700); err != nil {
 		return err
 	}
-	icnsPath := filepath.Join(resourcesDir, "AppIcon.icns")
-	stampPath := filepath.Join(resourcesDir, ".AppIcon.sha256")
-	sum := sha256.Sum256(memlane.AppIconPNG)
-	wantStamp := hex.EncodeToString(sum[:])
-	if _, err := os.Stat(icnsPath); err == nil {
-		if got, readErr := os.ReadFile(stampPath); readErr == nil && strings.TrimSpace(string(got)) == wantStamp {
-			return nil
-		}
+	path := filepath.Join(resourcesDir, "AppIcon.icns")
+	icon := encodeDevAppIcon(memlane.AppIconPNG)
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, icon) {
+		return nil
 	}
-	icon, err := encodeDevAppIcon(memlane.AppIconPNG)
-	if err != nil {
-		return err
-	}
-	if err := agents.AtomicWriteFile(icnsPath, icon, 0o600); err != nil {
-		return err
-	}
-	if err := os.WriteFile(stampPath, []byte(wantStamp+"\n"), 0o600); err != nil {
+	if err := agents.AtomicWriteFile(path, icon, 0o600); err != nil {
 		return err
 	}
 	now := time.Now()
@@ -638,36 +589,12 @@ func ensureDevAppIcon(contentsDir string) error {
 	return nil
 }
 
-func encodeDevAppIcon(data []byte) ([]byte, error) {
-	source, err := png.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	var out bytes.Buffer
-	out.WriteString("icns")
-	out.Write(make([]byte, 4)) // Container length, filled after writing the images.
-	for _, entry := range []struct {
-		size  int
-		types string
-	}{
-		{16, "icp4"}, {32, "icp5ic11"}, {64, "icp6ic12"}, {128, "ic07"},
-		{256, "ic08ic13"}, {512, "ic09ic14"}, {1024, "ic10"},
-	} {
-		resized := image.NewNRGBA(image.Rect(0, 0, entry.size, entry.size))
-		draw.CatmullRom.Scale(resized, resized.Bounds(), source, source.Bounds(), draw.Src, nil)
-		var encoded bytes.Buffer
-		if err := png.Encode(&encoded, resized); err != nil {
-			return nil, err
-		}
-		for i := 0; i < len(entry.types); i += 4 {
-			out.WriteString(entry.types[i : i+4])
-			out.Write(binary.BigEndian.AppendUint32(nil, uint32(8+encoded.Len())))
-			out.Write(encoded.Bytes())
-		}
-	}
-	icon := out.Bytes()
-	binary.BigEndian.PutUint32(icon[4:8], uint32(len(icon)))
-	return icon, nil
+// The embedded 1024×1024 PNG fits the ICNS ic10 image type directly.
+func encodeDevAppIcon(png []byte) []byte {
+	icon := binary.BigEndian.AppendUint32([]byte("icns"), uint32(16+len(png)))
+	icon = append(icon, "ic10"...)
+	icon = binary.BigEndian.AppendUint32(icon, uint32(8+len(png)))
+	return append(icon, png...)
 }
 
 func fileSHA256(path string) (string, error) {
@@ -683,24 +610,25 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// detachedEnv removes ephemeral scripts/task.py scratch paths so long-lived
-// daemon and desktop children never inherit a TMPDIR that will be deleted on exit.
+// Detached processes outlive the task runner's scratch directory.
 func detachedEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
 		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			switch key {
-			case "MEMLANE_DISK_TASK", "MEMLANE_TASK_OWNER_PID":
-				continue
-			case "TMPDIR", "TMP", "TEMP":
-				clean := filepath.Clean(value)
-				if strings.HasPrefix(filepath.Base(clean), "memlane-task-") {
-					if parent := filepath.Dir(clean); key == "TMPDIR" && parent != "." {
-						out = append(out, "TMPDIR="+parent+string(filepath.Separator))
-					}
-					continue
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		switch key {
+		case "MEMLANE_DISK_TASK", "MEMLANE_TASK_OWNER_PID":
+			continue
+		case "TMPDIR", "TMP", "TEMP":
+			clean := filepath.Clean(value)
+			if strings.HasPrefix(filepath.Base(clean), "memlane-task-") {
+				if parent := filepath.Dir(clean); key == "TMPDIR" && parent != "." {
+					out = append(out, "TMPDIR="+parent+string(filepath.Separator))
 				}
+				continue
 			}
 		}
 		out = append(out, entry)
