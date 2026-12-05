@@ -22,9 +22,6 @@ var lengthBounds = []string{"minLength", "maxLength", "minItems", "maxItems"}
 var numericBounds = []string{"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}
 
 func StrictifySchema(source map[string]any) (map[string]any, error) {
-	if source == nil {
-		return nil, fault("codex_schema_invalid", 400)
-	}
 	root := normalizedSchema(source)
 	if root == nil {
 		return nil, fault("codex_schema_invalid", 400)
@@ -86,47 +83,51 @@ func strictNode(node map[string]any, depth int) error {
 		}
 		node["required"] = required
 	}
-	for _, group := range []struct {
-		keys     []string
-		children func(any) []any
-	}{
-		{namedSubschemas, func(raw any) []any {
-			if children := object(raw); children != nil {
-				return append([]any{}, slices.Collect(maps.Values(children))...)
-			}
-			return nil
-		}},
-		{singleSubschemas, func(raw any) []any { return []any{raw} }},
-		{listSubschemas, func(raw any) []any {
-			if children := array(raw); len(children) > 0 {
-				return children
-			}
-			return nil
-		}},
-	} {
-		for _, key := range group.keys {
-			raw, present := node[key]
-			if !present {
-				continue
-			}
-			children := group.children(raw)
+	for _, key := range namedSubschemas {
+		if raw, present := node[key]; present {
+			children := object(raw)
 			if children == nil {
 				return invalid
 			}
 			for _, child := range children {
-				switch child := child.(type) {
-				case bool:
-				case map[string]any:
-					if err := strictNode(child, depth+1); err != nil {
-						return err
-					}
-				default:
-					return invalid
+				if err := strictChild(child, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, key := range singleSubschemas {
+		if child, present := node[key]; present {
+			if err := strictChild(child, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	for _, key := range listSubschemas {
+		if raw, present := node[key]; present {
+			children := array(raw)
+			if len(children) == 0 {
+				return invalid
+			}
+			for _, child := range children {
+				if err := strictChild(child, depth+1); err != nil {
+					return err
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func strictChild(raw any, depth int) error {
+	switch child := raw.(type) {
+	case bool:
+		return nil
+	case map[string]any:
+		return strictNode(child, depth)
+	default:
+		return fault("codex_schema_invalid", 400)
+	}
 }
 
 func validKeywords(node map[string]any) bool {
@@ -436,15 +437,13 @@ func ValidateOutput(rawJSON string, originalSchema, transportSchema map[string]a
 	if decode([]byte(rawJSON), &value) != nil {
 		return "", errSchema
 	}
-	for i, schema := range []map[string]any{transportSchema, originalSchema} {
-		if i == 1 && schema == nil {
-			break
-		}
-		if ValidateJSON(schema, value) != nil {
-			return "", validatedOutputError(value, schema)
-		}
+	if ValidateJSON(transportSchema, value) != nil {
+		return "", validatedOutputError(value, transportSchema)
 	}
 	if originalSchema != nil {
+		if ValidateJSON(originalSchema, value) != nil {
+			return "", validatedOutputError(value, originalSchema)
+		}
 		return rawJSON, nil
 	}
 	result, ok := object(value)["text"].(string)
@@ -506,7 +505,7 @@ func invalidOutputLocation(v *validator, schema map[string]any, value any, path 
 }
 
 func outputSchemaFault(code string, err error) *BridgeError {
-	out := NewBridgeError(code, 502, DispatchPhaseTerminal, nil)
+	out := terminalFault(code)
 	var located outputSchemaError
 	if errors.As(err, &located) {
 		out.SchemaLocation = located.location

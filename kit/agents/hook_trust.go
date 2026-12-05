@@ -62,21 +62,19 @@ func HookTrustConfigFiles(hostKind, profileDir string) (hookPaths []string, toml
 	if profileDir == "" {
 		return nil, nil
 	}
-	files := hookTrustFiles[hostKind]
-	for _, name := range files.hooks {
-		hookPaths = append(hookPaths, filepath.Join(profileDir, name))
-	}
-	for _, name := range files.state {
-		tomlPaths = append(tomlPaths, filepath.Join(profileDir, name))
-	}
-	return hookPaths, tomlPaths
+	return hostDefinitions[hostKind].hookTrustPaths(profileDir)
 }
 
-var hookTrustFiles = map[string]struct {
-	hooks, state []string
-}{
-	HostCodex: {[]string{"hooks.json"}, []string{"config.toml"}},
-	HostTraeX: {[]string{"cli/hooks.json"}, []string{"traecli.toml", "cli/traecli.toml"}},
+func (def *hostDefinition) hookTrustPaths(profileDir string) (hookPaths, tomlPaths []string) {
+	if def == nil || def.hookFile == "" {
+		return nil, nil
+	}
+	hookPaths = []string{filepath.Join(profileDir, def.hookFile)}
+	tomlPaths = []string{filepath.Join(profileDir, def.model.config)}
+	if def.extraTrustState != "" {
+		tomlPaths = append(tomlPaths, filepath.Join(profileDir, def.extraTrustState))
+	}
+	return hookPaths, tomlPaths
 }
 
 // IsManagedHookCommand reports whether a hook command string belongs to a
@@ -93,14 +91,13 @@ func HasManagedHostHooks(hostKind, profileDir string, hookPaths []string) bool {
 
 // HasManagedHostHooksWithBinary also recognizes the configured hook executable.
 func HasManagedHostHooksWithBinary(hostKind, profileDir string, hookPaths []string, binaryPath string) bool {
-	if hostKind != HostCodex && hostKind != HostTraeX {
+	if def := hostDefinitions[hostKind]; def == nil || def.hookFile == "" {
 		return false
 	}
 	if len(hookPaths) == 0 {
 		hookPaths, _ = HookTrustConfigFiles(hostKind, profileDir)
 	}
-	_, managedEntries, _ := collectManagedHookIndex(hostKind, hookPaths, binaryPath)
-	return len(managedEntries) > 0
+	return len(collectManagedHookIndex(hostKind, hookPaths, binaryPath).entries) != 0
 }
 
 // ProbeHostHookTrust performs a strictly read-only probe of host hook trust
@@ -115,7 +112,7 @@ func ProbeHostHookTrust(ctx context.Context, hostKind, executable, profileDir st
 // ProbeHostHookTrustWithBinary also recognizes the configured hook executable.
 func ProbeHostHookTrustWithBinary(ctx context.Context, hostKind, executable, profileDir string, hookPaths []string, binaryPath string) HostHookTrustReport {
 	empty := HostHookTrustReport{HostKind: hostKind, Source: "none"}
-	if hostKind != HostCodex && hostKind != HostTraeX {
+	if def := hostDefinitions[hostKind]; def == nil || def.hookFile == "" {
 		return empty
 	}
 	if ctx == nil {
@@ -126,18 +123,13 @@ func ProbeHostHookTrustWithBinary(ctx context.Context, hostKind, executable, pro
 		hookPaths = defaultHooks
 	}
 
-	allowedPaths, managedEntries, managedHandlers := collectManagedHookIndex(hostKind, hookPaths, binaryPath)
-
+	index := collectManagedHookIndex(hostKind, hookPaths, binaryPath)
 	if strings.TrimSpace(executable) != "" && isHostExecutable(executable) {
-		if report, ok := probeHostHookTrustAppServer(ctx, hostKind, executable, profileDir, binaryPath, hookPaths, allowedPaths, managedHandlers); ok {
+		if report, ok := probeHostHookTrustAppServer(ctx, hostKind, executable, profileDir, binaryPath, hookPaths, index); ok {
 			return report
 		}
 	}
-
-	if report, ok := probeHostHookTrustTOML(hostKind, tomlPaths, managedEntries); ok {
-		return report
-	}
-	return empty
+	return probeHostHookTrustTOML(empty, tomlPaths, index.entries)
 }
 
 type managedHookIdentity struct {
@@ -172,10 +164,14 @@ func canonicalHookPath(p string) string {
 	return cleaned
 }
 
-func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath string) (map[string]bool, []managedHookFileEntry, map[managedHookIdentity]managedHookFileEntry) {
-	allowed := make(map[string]bool, len(hookPaths)*2)
-	managedHandlers := make(map[managedHookIdentity]managedHookFileEntry)
-	var entries []managedHookFileEntry
+type managedHookIndex struct {
+	paths    map[string]bool
+	entries  []managedHookFileEntry
+	handlers map[managedHookIdentity]managedHookFileEntry
+}
+
+func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath string) managedHookIndex {
+	index := managedHookIndex{paths: make(map[string]bool, len(hookPaths)*2), handlers: make(map[managedHookIdentity]managedHookFileEntry)}
 
 	for _, rawPath := range hookPaths {
 		trimmed := strings.TrimSpace(rawPath)
@@ -184,16 +180,13 @@ func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath str
 		}
 		cleaned := filepath.Clean(trimmed)
 		canon := canonicalHookPath(cleaned)
-		allowed[cleaned] = true
-		if canon != "" {
-			allowed[canon] = true
-		}
+		index.paths[cleaned], index.paths[canon] = true, true
 		doc, err := readConfig(cleaned, configLimit, ParseJSONC)
 		if err != nil || doc == nil {
 			continue
 		}
 		groups := doc
-		if wrapped, ok := doc["hooks"].(map[string]any); ok {
+		if wrapped := object(doc["hooks"]); wrapped != nil {
 			groups = wrapped
 		}
 		for _, event := range sortedKeys(groups) {
@@ -206,34 +199,29 @@ func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath str
 				continue
 			}
 			ctx := HookCommandContext{HostKind: hostKind, Event: eventName, BinaryPath: binaryPath}
-			add := func(obj map[string]any, groupIdx, handlerIdx int) {
-				if ClassifyHookEntry(obj, ctx) == HookCommandOther {
-					return
-				}
-				entry := managedHookFileEntry{
-					managedHookIdentity: managedHookIdentity{cleaned, eventName, groupIdx, handlerIdx},
-					command:             strings.TrimSpace(obj["command"].(string)),
-					hasExplicitMarker:   obj["_memlane_managed"] == "memlane-hook",
-				}
-				entries = append(entries, entry)
-				id := entry.managedHookIdentity
-				id.sourcePath = canon
-				managedHandlers[id] = entry
-			}
 			visitHookRows(rows, func(groupIdx int, row any, children []any, nested bool) {
+				add := func(obj map[string]any, handlerIdx int) {
+					if ClassifyHookEntry(obj, ctx) == HookCommandOther {
+						return
+					}
+					entry := managedHookFileEntry{
+						managedHookIdentity: managedHookIdentity{cleaned, eventName, groupIdx, handlerIdx},
+						command:             strings.TrimSpace(obj["command"].(string)),
+						hasExplicitMarker:   obj["_memlane_managed"] == "memlane-hook",
+					}
+					index.entries = append(index.entries, entry)
+					index.handlers[managedHookIdentity{canon, eventName, groupIdx, handlerIdx}] = entry
+				}
 				if !nested {
-					obj, _ := row.(map[string]any)
-					add(obj, groupIdx, 0)
-					return
+					add(object(row), 0)
 				}
 				for handlerIdx, child := range children {
-					obj, _ := child.(map[string]any)
-					add(obj, groupIdx, handlerIdx)
+					add(object(child), handlerIdx)
 				}
 			})
 		}
 	}
-	return allowed, entries, managedHandlers
+	return index
 }
 
 func buildHookTrustProbeEnv(hostKind, profileDir string) []string {
@@ -242,9 +230,10 @@ func buildHookTrustProbeEnv(hostKind, profileDir string) []string {
 		return key == "CODEX_HOME" || key == "TRAE_HOME" || key == "TRAECLI_HOME"
 	})
 	// TRAE_HOME retains the host's cli/ subdirectory resolution.
-	key := map[string]string{HostCodex: "CODEX_HOME", HostTraeX: "TRAE_HOME"}[hostKind]
-	if profile := strings.TrimSpace(profileDir); key != "" && profile != "" {
-		env = append(env, key+"="+profile)
+	if def := hostDefinitions[hostKind]; def != nil && def.hookFile != "" {
+		if profile := strings.TrimSpace(profileDir); profile != "" {
+			env = append(env, def.ProfileEnvironment[0]+"="+profile)
+		}
 	}
 	return env
 }
@@ -289,9 +278,6 @@ func rpcIDMatches(raw json.RawMessage, want int) bool {
 }
 
 func killProcessGroup(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
-		return
-	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	_ = cmd.Process.Kill()
 }
@@ -300,8 +286,7 @@ func probeHostHookTrustAppServer(
 	ctx context.Context,
 	hostKind, executable, profileDir, binaryPath string,
 	hookPaths []string,
-	allowedPaths map[string]bool,
-	managedHandlers map[managedHookIdentity]managedHookFileEntry,
+	index managedHookIndex,
 ) (HostHookTrustReport, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, defaultHookTrustProbeTimeout)
 	defer cancel()
@@ -315,39 +300,34 @@ func probeHostHookTrustAppServer(
 	if err != nil {
 		return HostHookTrustReport{}, false
 	}
+	defer stdin.Close()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		_ = stdin.Close()
 		return HostHookTrustReport{}, false
 	}
+	defer stdout.Close()
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
 		return HostHookTrustReport{}, false
 	}
+	defer stderr.Close()
 	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
 		return HostHookTrustReport{}, false
 	}
 
 	var drains sync.WaitGroup
 	drains.Go(func() { _, _ = io.Copy(io.Discard, stderr) })
 
-	stopWatch := make(chan struct{})
 	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-probeCtx.Done():
-			killProcessGroup(cmd)
-		case <-stopWatch:
-		}
-	}()
+	stopWatch := context.AfterFunc(probeCtx, func() {
+		killProcessGroup(cmd)
+		close(watchDone)
+	})
 	defer func() {
-		// Join the RPC-phase watchdog strictly before cmd.Wait() can reap the PID.
-		close(stopWatch)
-		<-watchDone
+		// Join the watchdog before cmd.Wait can release the PID.
+		if !stopWatch() {
+			<-watchDone
+		}
 		_ = stdin.Close()
 
 		drains.Go(func() { _, _ = io.Copy(io.Discard, stdout) })
@@ -360,10 +340,10 @@ func probeHostHookTrustAppServer(
 		// Let the client remove its temporary files after stdin EOF.
 		grace := time.NewTimer(hookTrustGracefulExitTimeout)
 		defer grace.Stop()
+		defer cmd.Wait()
 		if probeCtx.Err() == nil {
 			select {
 			case <-pipesDone:
-				_ = cmd.Wait()
 				return
 			case <-probeCtx.Done():
 			case <-grace.C:
@@ -371,52 +351,52 @@ func probeHostHookTrustAppServer(
 		}
 		killProcessGroup(cmd)
 		<-pipesDone
-		_ = cmd.Wait()
 	}()
 
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64<<10), hookTrustScanMaxBytes)
-	var rawResult json.RawMessage
-	for _, request := range []struct {
-		id      int
-		payload string
-	}{
-		{1, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"memlane","version":"1.0"}}}`},
-		{0, `{"jsonrpc":"2.0","method":"initialized","params":{}}`},
-		{2, `{"jsonrpc":"2.0","id":2,"method":"hooks/list","params":{}}`},
-	} {
-		if _, err := io.WriteString(stdin, request.payload+"\n"); err != nil {
-			return HostHookTrustReport{}, false
-		}
-		if request.id == 0 {
-			continue
-		}
-		var ok bool
-		rawResult, ok = readHookRPCResponse(scanner, request.id)
-		if !ok {
-			return HostHookTrustReport{}, false
-		}
+	rawResult, ok := requestHookList(stdin, stdout)
+	if !ok {
+		return HostHookTrustReport{}, false
 	}
 
 	var parsed rpcHooksListResult
 	if err := json.Unmarshal(rawResult, &parsed); err != nil {
 		return HostHookTrustReport{}, false
 	}
-	items := make([]rpcHookItem, 0, len(parsed.Hooks))
+	var items []rpcHookItem
 	for _, group := range parsed.Data {
 		items = append(items, group.Hooks...)
 	}
-	if len(items) == 0 && len(parsed.Hooks) > 0 {
-		items = append(items, parsed.Hooks...)
+	if len(items) == 0 {
+		items = parsed.Hooks
 	}
 
-	report, mismatch := evaluateRPCHookTrust(hostKind, binaryPath, items, allowedPaths, managedHandlers)
+	report, mismatch := evaluateRPCHookTrust(hostKind, binaryPath, items, index)
 	if mismatch {
 		// A host sync may have replaced the local snapshot while the RPC ran.
-		allowedPaths, _, managedHandlers = collectManagedHookIndex(hostKind, hookPaths, binaryPath)
-		report, _ = evaluateRPCHookTrust(hostKind, binaryPath, items, allowedPaths, managedHandlers)
+		index = collectManagedHookIndex(hostKind, hookPaths, binaryPath)
+		report, _ = evaluateRPCHookTrust(hostKind, binaryPath, items, index)
 	}
 	return report, true
+}
+
+func requestHookList(input io.Writer, output io.Reader) (json.RawMessage, bool) {
+	scanner := bufio.NewScanner(output)
+	scanner.Buffer(make([]byte, 64<<10), hookTrustScanMaxBytes)
+	send := func(payload string) bool {
+		_, err := io.WriteString(input, payload+"\n")
+		return err == nil
+	}
+	if !send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"memlane","version":"1.0"}}}`) {
+		return nil, false
+	}
+	if _, ok := readHookRPCResponse(scanner, 1); !ok {
+		return nil, false
+	}
+	if !send(`{"jsonrpc":"2.0","method":"initialized","params":{}}`) ||
+		!send(`{"jsonrpc":"2.0","id":2,"method":"hooks/list","params":{}}`) {
+		return nil, false
+	}
+	return readHookRPCResponse(scanner, 2)
 }
 
 func readHookRPCResponse(scanner *bufio.Scanner, id int) (json.RawMessage, bool) {
@@ -429,13 +409,8 @@ func readHookRPCResponse(scanner *bufio.Scanner, id int) (json.RawMessage, bool)
 	return nil, false
 }
 
-func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, allowedPaths map[string]bool,
-	managedHandlers map[managedHookIdentity]managedHookFileEntry,
-) (HostHookTrustReport, bool) {
-	report := HostHookTrustReport{
-		HostKind: hostKind,
-		Source:   "app_server",
-	}
+func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, index managedHookIndex) (HostHookTrustReport, bool) {
+	report := HostHookTrustReport{HostKind: hostKind, Source: "app_server", Evaluated: true}
 	seenKeys := map[string]bool{}
 	snapshotMismatch := false
 	for _, item := range items {
@@ -444,17 +419,13 @@ func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, allo
 		eventName := DisplayHookEventName(cmp.Or(strings.TrimSpace(item.EventName), strings.TrimSpace(item.EventNameSnake)))
 
 		keyID, hasKeyID := parseHookStateKey(item.Key)
-		if sourcePath == "" && hasKeyID {
-			sourcePath = keyID.sourcePath
-		}
-		if eventName == "" && hasKeyID {
-			eventName = keyID.event
-		}
+		sourcePath = cmp.Or(sourcePath, keyID.sourcePath)
+		eventName = cmp.Or(eventName, keyID.event)
 		id, hasID, valid := item.handlerIdentity(sourcePath, eventName, keyID, hasKeyID)
 		if !valid {
 			continue
 		}
-		matches, mismatch := matchesManagedRPCHook(hostKind, eventName, item.Command, sourcePath, binaryPath, id, hasID, allowedPaths, managedHandlers)
+		matches, mismatch := matchesManagedRPCHook(hostKind, eventName, item.Command, sourcePath, binaryPath, id, hasID, index)
 		snapshotMismatch = snapshotMismatch || mismatch
 		if !matches {
 			continue
@@ -469,21 +440,12 @@ func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, allo
 		seenKeys[dedupKey] = true
 
 		trustStatus := strings.ToLower(cmp.Or(strings.TrimSpace(item.TrustStatus), strings.TrimSpace(item.TrustStatusSnk)))
-		enabled := true
-		if item.Enabled != nil {
-			enabled = *item.Enabled
-		}
 		recordHookTrustEntry(&report, HostHookTrustEntry{
-			Key:         item.Key,
-			EventName:   eventName,
-			Command:     cmdStr,
-			SourcePath:  sourcePath,
-			TrustStatus: trustStatus,
-			Enabled:     enabled,
+			Key: item.Key, EventName: eventName, Command: cmdStr, SourcePath: sourcePath,
+			TrustStatus: trustStatus, Enabled: item.Enabled == nil || *item.Enabled,
 		})
 	}
-	report.Evaluated = true
-	return report, snapshotMismatch || len(managedHandlers) > 0 && report.TotalManaged != len(managedHandlers)
+	return report, snapshotMismatch || len(index.handlers) > 0 && report.TotalManaged != len(index.handlers)
 }
 
 // handlerIdentity reconciles RPC identity fields with the host's composite key.
@@ -522,18 +484,16 @@ func (item rpcHookItem) handlerIdentity(sourcePath, event string, keyID managedH
 	return id, complete, complete
 }
 
-func matchesManagedRPCHook(hostKind, event, command, sourcePath, binaryPath string, id managedHookIdentity, hasID bool,
-	allowedPaths map[string]bool, managedHandlers map[managedHookIdentity]managedHookFileEntry,
-) (matches, snapshotMismatch bool) {
+func matchesManagedRPCHook(hostKind, event, command, sourcePath, binaryPath string, id managedHookIdentity, hasID bool, index managedHookIndex) (matches, snapshotMismatch bool) {
 	if !validHookEvent(event, "") {
 		return false, false
 	}
-	allowed := allowedPaths[filepath.Clean(sourcePath)] || allowedPaths[id.sourcePath]
-	if sourcePath != "" && len(allowedPaths) > 0 && !allowed {
+	allowed := index.paths[filepath.Clean(sourcePath)] || index.paths[id.sourcePath]
+	if sourcePath != "" && len(index.paths) > 0 && !allowed {
 		return false, false
 	}
 	ctx := HookCommandContext{HostKind: hostKind, Event: event, BinaryPath: binaryPath}
-	entry, exists := managedHandlers[id]
+	entry, exists := index.handlers[id]
 	if hasID && (!exists || entry.command != strings.TrimSpace(command)) {
 		return false, allowed && (exists || ClassifyHookCommand(command, true, ctx) != HookCommandOther)
 	}
@@ -561,34 +521,23 @@ func recordHookTrustEntry(report *HostHookTrustReport, entry HostHookTrustEntry)
 	}
 }
 
-func probeHostHookTrustTOML(
-	hostKind string,
-	tomlPaths []string,
-	managedEntries []managedHookFileEntry,
-) (HostHookTrustReport, bool) {
+func probeHostHookTrustTOML(report HostHookTrustReport, tomlPaths []string, managedEntries []managedHookFileEntry) HostHookTrustReport {
 	if len(managedEntries) == 0 {
-		return HostHookTrustReport{}, false
+		return report
 	}
 	stateByKey := map[string]map[string]any{}
 	foundStateTable := false
 
 	for _, path := range tomlPaths {
 		doc, err := readConfig(path, configLimit, ParseTOML)
-		if err != nil || doc == nil {
-			continue
-		}
-		hooksTbl, ok := doc["hooks"].(map[string]any)
-		if !ok {
-			continue
-		}
-		stateTbl, ok := hooksTbl["state"].(map[string]any)
-		if !ok {
+		state := object(object(doc["hooks"])["state"])
+		if err != nil || state == nil {
 			continue
 		}
 		foundStateTable = true
-		for rawKey, val := range stateTbl {
-			entryMap, ok := val.(map[string]any)
-			if !ok {
+		for rawKey, val := range state {
+			entryMap := object(val)
+			if entryMap == nil {
 				continue
 			}
 			stateByKey[rawKey] = entryMap
@@ -598,14 +547,9 @@ func probeHostHookTrustTOML(
 		}
 	}
 	if !foundStateTable {
-		return HostHookTrustReport{}, false
+		return report
 	}
-
-	report := HostHookTrustReport{
-		HostKind:  hostKind,
-		Source:    "toml_fallback",
-		Evaluated: true,
-	}
+	report.Source, report.Evaluated = "toml_fallback", true
 
 	for _, entry := range managedEntries {
 		id := entry.managedHookIdentity
@@ -618,21 +562,16 @@ func probeHostHookTrustTOML(
 		}
 		trustedHash, _ := stateObj["trusted_hash"].(string)
 		enabledVal, hasEnabled := stateObj["enabled"].(bool)
-		enabled := !hasEnabled || enabledVal
 		trustStatus := HookTrustTrusted
 		if strings.TrimSpace(trustedHash) == "" {
 			trustStatus = HookTrustUntrusted
 		}
 		recordHookTrustEntry(&report, HostHookTrustEntry{
-			Key:         canonKey,
-			EventName:   entry.event,
-			Command:     entry.command,
-			SourcePath:  entry.sourcePath,
-			TrustStatus: trustStatus,
-			Enabled:     enabled,
+			Key: canonKey, EventName: entry.event, Command: entry.command, SourcePath: entry.sourcePath,
+			TrustStatus: trustStatus, Enabled: !hasEnabled || enabledVal,
 		})
 	}
-	return report, true
+	return report
 }
 
 func parseHookStateKey(key string) (managedHookIdentity, bool) {
@@ -655,27 +594,24 @@ func parseHookStateKey(key string) (managedHookIdentity, bool) {
 
 func snakeHookEventName(event string) string {
 	trimmed := strings.TrimSpace(event)
-	if trimmed == "" {
-		return ""
-	}
 	if strings.Contains(trimmed, "_") {
 		return strings.ToLower(trimmed)
 	}
 	var b strings.Builder
 	runes := []rune(trimmed)
 	for i, r := range runes {
-		if unicode.IsUpper(r) {
-			if i > 0 {
-				prev := runes[i-1]
-				nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
-				if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
-					b.WriteByte('_')
-				}
-			}
-			b.WriteRune(unicode.ToLower(r))
-		} else {
+		if !unicode.IsUpper(r) {
 			b.WriteRune(r)
+			continue
 		}
+		if i > 0 {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || unicode.IsUpper(prev) && nextLower {
+				b.WriteByte('_')
+			}
+		}
+		b.WriteRune(unicode.ToLower(r))
 	}
 	return b.String()
 }

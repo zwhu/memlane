@@ -113,8 +113,7 @@ type OwnerRecord struct {
 
 // OwnerLock holds an exclusive non-blocking advisory lock on <canonical_store>/.service-owner.
 type OwnerLock struct {
-	mu          sync.Mutex
-	file        *os.File
+	lock        fileLock
 	storeRoot   string
 	receiptPath string
 	marshal     func(OwnerRecord) ([]byte, error)
@@ -164,6 +163,15 @@ func canonicalPathMaybeMissing(path string) (string, error) {
 	return filepath.Join(parentResolved, filepath.Base(path)), nil
 }
 
+func (cfg LockConfig) resolveStore(storeRoot string) (LockConfig, string, error) {
+	cfg, err := cfg.normalized()
+	if err != nil {
+		return cfg, "", err
+	}
+	store, err := canonicalDir(storeRoot)
+	return cfg, store, err
+}
+
 // OwnerFingerprint identifies an owner by its PID, start time, store and config.
 func OwnerFingerprint(rec OwnerRecord) string {
 	started := strings.TrimSpace(rec.Started)
@@ -207,12 +215,19 @@ func unlockFile(file *os.File) error {
 	return errors.Join(Flock(file, syscall.LOCK_UN), file.Close())
 }
 
-func releaseFileLock(file **os.File) error {
-	if *file == nil {
+type fileLock struct {
+	mu   sync.Mutex
+	file *os.File
+}
+
+func (l *fileLock) release() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil {
 		return nil
 	}
-	err := unlockFile(*file)
-	*file = nil
+	err := unlockFile(l.file)
+	l.file = nil
 	return err
 }
 
@@ -250,10 +265,7 @@ func flockBusy(err error) bool {
 }
 
 // UpgradeLock serializes upgrades for the canonical store.
-type UpgradeLock struct {
-	mu   sync.Mutex
-	file *os.File
-}
+type UpgradeLock struct{ lock fileLock }
 
 // AcquireUpgradeLock acquires the per-store upgrade lock without waiting.
 func AcquireUpgradeLock(storeRoot string) (*UpgradeLock, error) {
@@ -261,11 +273,7 @@ func AcquireUpgradeLock(storeRoot string) (*UpgradeLock, error) {
 }
 
 func (cfg LockConfig) AcquireUpgradeLock(storeRoot string) (*UpgradeLock, error) {
-	cfg, err := cfg.normalized()
-	if err != nil {
-		return nil, err
-	}
-	canonical, err := canonicalDir(storeRoot)
+	cfg, canonical, err := cfg.resolveStore(storeRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +282,7 @@ func (cfg LockConfig) AcquireUpgradeLock(storeRoot string) (*UpgradeLock, error)
 	if err != nil {
 		return nil, err
 	}
-	return &UpgradeLock{file: file}, nil
+	return &UpgradeLock{lock: fileLock{file: file}}, nil
 }
 
 // Release unlocks and closes the upgrade lock. It is safe to call more than once.
@@ -282,17 +290,11 @@ func (l *UpgradeLock) Release() error {
 	if l == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return releaseFileLock(&l.file)
+	return l.lock.release()
 }
 
 func (cfg LockConfig) acquireStoreLock(storeRoot string) (*OwnerLock, error) {
-	cfg, err := cfg.normalized()
-	if err != nil {
-		return nil, err
-	}
-	canonical, err := canonicalDir(storeRoot)
+	cfg, canonical, err := cfg.resolveStore(storeRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +307,7 @@ func (cfg LockConfig) lockStore(canonical string) (*OwnerLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &OwnerLock{file: file, storeRoot: canonical,
+	return &OwnerLock{lock: fileLock{file: file}, storeRoot: canonical,
 		receiptPath: filepath.Join(canonical, cfg.OwnerReceiptFilename), marshal: cfg.Codec.Marshal}, nil
 }
 
@@ -336,12 +338,9 @@ func (cfg LockConfig) AcquireOwner(storeRoot string) (*OwnerLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, statErr := os.Lstat(lock.receiptPath); statErr == nil {
+	if _, err := os.Lstat(lock.receiptPath); !os.IsNotExist(err) {
 		_ = lock.Release()
-		return nil, ErrRecoveryRequired
-	} else if !os.IsNotExist(statErr) {
-		_ = lock.Release()
-		return nil, statErr
+		return nil, cmp.Or(err, ErrRecoveryRequired)
 	}
 	return lock, nil
 }
@@ -351,9 +350,9 @@ func (l *OwnerLock) WriteRecord(rec OwnerRecord) error {
 	if l == nil {
 		return errors.New("nil owner lock")
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.file == nil {
+	l.lock.mu.Lock()
+	defer l.lock.mu.Unlock()
+	if l.lock.file == nil {
 		return errors.New("owner lock already released")
 	}
 	if rec.Children == nil {
@@ -406,9 +405,9 @@ func (l *OwnerLock) RemoveRecord() error {
 	if l == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.file == nil || l.receiptPath == "" {
+	l.lock.mu.Lock()
+	defer l.lock.mu.Unlock()
+	if l.lock.file == nil || l.receiptPath == "" {
 		return nil
 	}
 	err := os.Remove(l.receiptPath)
@@ -423,9 +422,7 @@ func (l *OwnerLock) Release() error {
 	if l == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return releaseFileLock(&l.file)
+	return l.lock.release()
 }
 
 // ReadOwnerRecord reads and validates a private regular owner receipt.
@@ -434,11 +431,7 @@ func ReadOwnerRecord(storeRoot string) (OwnerRecord, []byte, error) {
 }
 
 func (cfg LockConfig) ReadOwnerRecord(storeRoot string) (OwnerRecord, []byte, error) {
-	cfg, err := cfg.normalized()
-	if err != nil {
-		return OwnerRecord{}, nil, err
-	}
-	canonical, err := canonicalDir(storeRoot)
+	cfg, canonical, err := cfg.resolveStore(storeRoot)
 	if err != nil {
 		return OwnerRecord{}, nil, err
 	}
@@ -464,9 +457,9 @@ func (cfg LockConfig) readOwnerRecord(canonical string) (OwnerRecord, []byte, er
 	}
 	rec, err = cfg.Codec.Unmarshal(raw)
 	if err != nil {
-		return rec, nil, err
+		raw = nil
 	}
-	return rec, raw, nil
+	return rec, raw, err
 }
 
 // ProcessInfo represents one kernel process table entry reported by /bin/ps.
@@ -564,11 +557,7 @@ func (cfg LockConfig) InspectOwnerReadOnly(storeRoot string) (OwnerInspection, e
 }
 
 func (cfg LockConfig) inspectOwner(storeRoot string, readOnly bool) (OwnerInspection, error) {
-	cfg, err := cfg.normalized()
-	if err != nil {
-		return OwnerInspection{}, err
-	}
-	canonical, err := canonicalDir(storeRoot)
+	cfg, canonical, err := cfg.resolveStore(storeRoot)
 	if err != nil {
 		return OwnerInspection{}, err
 	}
@@ -635,7 +624,7 @@ func ProcessTable(ctx context.Context) (map[int]ProcessInfo, error) {
 		return nil, err
 	}
 	table := make(map[int]ProcessInfo)
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 4 {
 			continue

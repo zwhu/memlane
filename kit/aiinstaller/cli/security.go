@@ -56,11 +56,10 @@ func DefaultSecretEnvNames(prefix string) []string {
 		return nil
 	}
 	suffixes := []string{"API_KEY", "LLM_API_KEY", "TOKEN", "OWNER_TOKEN", "MANAGEMENT_TOKEN", "SECRET", "PASSWORD"}
-	names := make([]string, 0, len(suffixes))
-	for _, suffix := range suffixes {
-		names = append(names, prefix+"_"+suffix)
+	for i, suffix := range suffixes {
+		suffixes[i] = prefix + "_" + suffix
 	}
-	return names
+	return suffixes
 }
 
 var (

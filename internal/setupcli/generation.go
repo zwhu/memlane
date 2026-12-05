@@ -30,7 +30,8 @@ type generationChoice struct {
 func (s *session) configureGeneration() {
 	ctx, cancel := context.WithTimeout(s.ctx, 8*time.Minute)
 	defer cancel()
-	configurator := generationConfigurator{session: s, ctx: ctx}
+	s.ctx = ctx
+	configurator := generationConfigurator{session: s}
 	if s.applying() && s.config.First != nil {
 		pending, err := bootstrap.PendingFirstActivation(s.configPath)
 		if err != nil {
@@ -52,7 +53,7 @@ func (s *session) configureGeneration() {
 		}
 	}
 	if !s.applying() {
-		s.HumanSteps = append(s.HumanSteps, "新增直连 API 配置或录入凭据请在 Memlane 的「记忆提炼」设置中操作。")
+		s.addHumanSteps("新增直连 API 配置或录入凭据请在 Memlane 的「记忆提炼」设置中操作。")
 		return
 	}
 	configurator.originalActive = configurator.directory.Active
@@ -110,7 +111,6 @@ func (s *session) clearDeferredReceipt() {
 type generationConfigurator struct {
 	*session
 	client         *controlplane.Client
-	ctx            context.Context
 	directory      controlplane.GenerationDirectory
 	originalActive *controlplane.GenerationRef
 }
@@ -136,7 +136,8 @@ func (g *generationConfigurator) read() bool {
 	}
 	for id, rows := range directory.Profiles {
 		if safeGenerationID(id) != "" {
-			if row, ok := latestGenerationProfile(rows); ok {
+			row, ok := latestGenerationProfile(rows)
+			if ok {
 				g.Generation.SavedProfiles = append(g.Generation.SavedProfiles, g.choice(id, row.Revision, row.Profile))
 			}
 		}
@@ -308,50 +309,52 @@ func (g *generationConfigurator) finish(op string) bool {
 }
 
 func (g *generationConfigurator) validate(ref controlplane.GenerationRef, digest string) bool {
-	pending, ok := g.pendingOperation("validations", ref)
+	op, ok := g.pendingOperation("validations", ref)
 	if !ok {
 		return false
 	}
-	if pending != "" {
-		g.operation(pending)
-		var validation controlplane.GenerationValidation
-		err := g.client.Request(g.ctx, http.MethodGet, "/v1/generation/validations/"+pending, nil, &validation)
-		switch {
-		case err == nil:
-			return g.confirmValidationOperation(ref, digest, pending)
-		case controlCode(err, http.StatusNotFound, "generation_validation_not_found"):
-			// Reuse the persisted ID so a delayed original request cannot register a second validation.
-		default:
-			g.Block(ExitNeedsReview, "generation_validation_unconfirmed")
+	allowResend := op != ""
+	if op == "" {
+		op, ok = g.submitValidation(ref, "")
+		if !ok {
 			return false
 		}
 	}
-	var receipt struct {
-		Result struct {
-			Operation string `json:"operation_id"`
-		} `json:"result"`
-	}
-	op, ok := g.mutate("validations", pending, http.MethodPost, "/v1/generation/validations", ref, ref, &receipt)
-	if !ok || g.reject(receipt.Result.Operation != op, ExitNeedsReview, "generation_validation_unconfirmed") {
-		return false
-	}
-	return g.confirmValidationOperation(ref, digest, op)
-}
-
-func (g *generationConfigurator) confirmValidationOperation(ref controlplane.GenerationRef, digest, op string) bool {
+	g.operation(op)
 	var validation controlplane.GenerationValidation
-	for {
-		if err := g.client.Request(g.ctx, http.MethodGet, "/v1/generation/validations/"+op, nil, &validation); g.reject(err != nil, ExitNeedsReview, "generation_validation_unconfirmed") {
+	for ; ; allowResend = false {
+		err := g.client.Request(g.ctx, http.MethodGet, "/v1/generation/validations/"+op, nil, &validation)
+		if allowResend && controlCode(err, http.StatusNotFound, "generation_validation_not_found") {
+			// Reuse the persisted ID so a delayed original request cannot register a second validation.
+			if _, ok := g.submitValidation(ref, op); !ok {
+				return false
+			}
+			continue
+		}
+		if g.reject(err != nil, ExitNeedsReview, "generation_validation_unconfirmed") {
 			return false
 		}
 		if !oneOf(validation.Status, "running", "queued") {
-			break
+			return g.confirmValidationOperation(ref, digest, op, validation)
 		}
 		if g.SleepFn(g.ctx, time.Second) != nil {
 			g.Busy("generation_validation_in_progress")
 			return false
 		}
 	}
+}
+
+func (g *generationConfigurator) submitValidation(ref controlplane.GenerationRef, op string) (string, bool) {
+	var receipt struct {
+		Result struct {
+			Operation string `json:"operation_id"`
+		} `json:"result"`
+	}
+	op, ok := g.mutate("validations", op, http.MethodPost, "/v1/generation/validations", ref, ref, &receipt)
+	return op, ok && !g.reject(receipt.Result.Operation != op, ExitNeedsReview, "generation_validation_unconfirmed")
+}
+
+func (g *generationConfigurator) confirmValidationOperation(ref controlplane.GenerationRef, digest, op string, validation controlplane.GenerationValidation) bool {
 	if !g.read() {
 		return false
 	}

@@ -247,25 +247,25 @@ func previewPiBinding(path string, opts InstallOptions, remove bool) (agents.Edi
 		return piRemovePreview(path, current), false, nil
 	}
 	const summary = "edit managed Memlane Pi binding"
-	doc, strict, err := parsePiBinding(current)
-	if !strict {
-		if err != nil {
-			return agents.EditPreview{}, false, err
-		}
-		if !managedPiBinding(doc) {
-			return agents.EditPreview{}, false, errors.New("Pi binding is not managed by Memlane")
-		}
-		setPiBinding(doc, opts)
-		preview, err := formattedJSONPreview(path, current, doc, summary)
-		return preview, false, err
-	}
-	binding, err := agents.PreviewJSONEdit(path, func(doc object) error {
+	mutate := func(doc object) error {
 		if !managedPiBinding(doc) {
 			return errors.New("Pi binding is not managed by Memlane")
 		}
 		setPiBinding(doc, opts)
 		return nil
-	}, summary)
+	}
+	doc, strict, err := parsePiBinding(current)
+	if err != nil {
+		return agents.EditPreview{}, false, err
+	}
+	if strict {
+		binding, err := agents.PreviewJSONEdit(path, mutate, summary)
+		return binding, false, err
+	}
+	if err := mutate(doc); err != nil {
+		return agents.EditPreview{}, false, err
+	}
+	binding, err := formattedJSONPreview(path, current, doc, summary)
 	return binding, false, err
 }
 

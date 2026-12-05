@@ -2,11 +2,9 @@ package setupcli
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/zwhu/memlane/internal/bootstrap"
-	"github.com/zwhu/memlane/internal/controlplane"
 )
 
 func (s *session) startAdvice(reason string) {
@@ -92,15 +90,19 @@ func (s *session) startLocal() {
 }
 
 func ownerCurrent(owner bootstrap.OwnerRuntimeStatus, bundled string) bool {
-	return owner.State == "ready" && owner.OwnerLocked && owner.OwnerPhase != "starting" &&
+	return owner.State == "ready" && owner.OwnerLocked && !ownerStarting(owner) &&
 		!owner.StaleVersionDetected && !owner.GraphAssetsStale && bundled != "" && owner.RunningRuntimeHash == bundled
+}
+
+func ownerStarting(owner bootstrap.OwnerRuntimeStatus) bool {
+	return owner.State == "starting" || owner.OwnerPhase == "starting"
 }
 
 func (s *session) ownerAdvice(owner bootstrap.OwnerRuntimeStatus) {
 	switch {
 	case owner.State == "mismatch":
 		s.Block(ExitNeedsReview, "owner_mismatch")
-	case owner.State == "starting" || owner.OwnerPhase == "starting":
+	case ownerStarting(owner):
 		s.runtimeBusy("daemon_starting")
 	case owner.StaleVersionDetected:
 		s.Artifacts.OwnerFingerprint = s.Daemon.OwnerFingerprint
@@ -143,36 +145,5 @@ func (s *session) verify() {
 	if ok && !ownerCurrent(owner, s.App.BundledRuntimeHash) {
 		s.Block(ExitActionRequired, "runtime_not_current")
 		s.ownerAdvice(owner)
-	}
-}
-
-func (s *session) verifyConnections() {
-	client := s.requireClient()
-	if client == nil || !s.loadSelections() {
-		return
-	}
-	dir, ok := s.readConnectionDirectory(client, true)
-	if !ok {
-		return
-	}
-	targets := controlplane.ConnectionsDirectory{Revision: dir.Revision}
-	missing := slices.Clone(s.Environment.SelectedAgents)
-	if s.has("agent") {
-		missing = []string{s.get("agent")}
-	}
-	for _, row := range dir.Connections {
-		if !isAgent(row.Kind) || !s.wantsAgent(row.Kind) {
-			continue
-		}
-		if s.has("agent") || row.Detected || row.AgentRegistered || !unprepared(row.Status) && row.Status != "not_detected" && row.Status != "component_unavailable" ||
-			slices.Contains(s.Environment.SelectedAgents, row.Kind) {
-			targets.Connections = append(targets.Connections, row)
-			missing = slices.DeleteFunc(missing, func(kind string) bool { return kind == row.Kind })
-			s.connectionOutcome(row, false)
-		}
-	}
-	s.showConnections(targets)
-	if len(targets.Connections) == 0 || len(missing) > 0 {
-		s.Block(ExitActionRequired, "connection_target_unavailable")
 	}
 }

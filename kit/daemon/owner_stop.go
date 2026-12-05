@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -38,11 +39,7 @@ func RecoverStaleOwner(ctx context.Context, opts RecoverOptions) (RecoverResult,
 }
 
 func recoverStaleOwner(ctx context.Context, opts RecoverOptions, checkReceipt func(OwnerRecord) error) (RecoverResult, error) {
-	cfg, err := opts.LockConfig.normalized()
-	if err != nil {
-		return RecoverResult{}, err
-	}
-	store, err := canonicalDir(opts.StoreRoot)
+	cfg, store, err := opts.LockConfig.resolveStore(opts.StoreRoot)
 	if err != nil {
 		return RecoverResult{}, err
 	}
@@ -95,14 +92,11 @@ func recoverStaleOwner(ctx context.Context, opts RecoverOptions, checkReceipt fu
 		if expected == "" || curStarted == "" || curStarted == expected {
 			return false
 		}
-		// When inspecting the live process table (not an injected mock table),
-		// double-check with ProcessStartMatches to tolerate LC_ALL/locale formatting differences.
 		if opts.ProcessTable != nil {
 			return true
 		}
-		pCtx, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		matched, err := ProcessStartMatches(pCtx, pid, expected)
+		// Check the locale-independent lstart before treating a live PID as reused.
+		matched, err := processStartMatchesWithin(ctx, pid, expected)
 		return err == nil && !matched
 	}
 	for pid := range expectedStarts {
@@ -183,26 +177,22 @@ func recoveryIdentities(rec OwnerRecord) (map[int]string, error) {
 		starts[pid] = ""
 	}
 	starts[rec.PID] = strings.TrimSpace(rec.Started)
-	add := func(entries map[string]string, source string, overwrite bool) error {
-		for rawPID, rawStart := range entries {
+	for _, source := range []struct {
+		name    string
+		entries map[string]string
+	}{{"child start", rec.ChildStartTimes}, {"descendant", rec.ObservedDescendants}} {
+		for rawPID, start := range source.entries {
 			pid, err := strconv.Atoi(rawPID)
 			if err != nil {
-				return fmt.Errorf("%w: invalid %s pid %q", ErrRecoveryRefused, source, rawPID)
+				return nil, fmt.Errorf("%w: invalid %s pid %q", ErrRecoveryRefused, source.name, rawPID)
 			}
-			if _, exists := starts[pid]; !exists {
-				starts[pid] = ""
-			}
-			if started := strings.TrimSpace(rawStart); started != "" && (overwrite || starts[pid] == "") {
-				starts[pid] = started
+			start = strings.TrimSpace(start)
+			if source.name == "descendant" {
+				starts[pid] = cmp.Or(starts[pid], start)
+			} else {
+				starts[pid] = cmp.Or(start, starts[pid])
 			}
 		}
-		return nil
-	}
-	if err := add(rec.ChildStartTimes, "child start", true); err != nil {
-		return nil, err
-	}
-	if err := add(rec.ObservedDescendants, "descendant", false); err != nil {
-		return nil, err
 	}
 	for pid := range starts {
 		if pid <= 1 {
@@ -216,10 +206,14 @@ func matchStartForStop(ctx context.Context, pid int, expected string) bool {
 	if ctx == nil || ctx.Err() != nil {
 		ctx = context.Background()
 	}
+	matched, err := processStartMatchesWithin(ctx, pid, expected)
+	return err == nil && matched
+}
+
+func processStartMatchesWithin(ctx context.Context, pid int, expected string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	matched, err := ProcessStartMatches(ctx, pid, expected)
-	return err == nil && matched
+	return ProcessStartMatches(ctx, pid, expected)
 }
 
 // collectVerifiedOwnerChildren builds the killable descendant set strictly from

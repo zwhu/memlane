@@ -45,11 +45,7 @@ var (
 )
 
 func ValidDispatchPhase(phase string) bool {
-	switch DispatchPhase(phase) {
-	case DispatchPhasePreDispatch, DispatchPhaseIssued, DispatchPhaseTerminal:
-		return true
-	}
-	return false
+	return phase == string(DispatchPhasePreDispatch) || phase == string(DispatchPhaseIssued) || phase == string(DispatchPhaseTerminal)
 }
 
 func recognizedCause(err error) error {
@@ -95,6 +91,10 @@ func (e *BridgeError) CompletionPhase() string      { return string(e.Phase) }
 func (e *BridgeError) HTTPStatus() int              { return e.Status }
 func (e *BridgeError) Error() string                { return e.Code }
 func (e *BridgeError) OutputSchemaLocation() string { return e.SchemaLocation }
+
+func terminalFault(code string) *BridgeError {
+	return NewBridgeError(code, 502, DispatchPhaseTerminal, nil)
+}
 
 func fault(code string, status ...int) *BridgeError {
 	n := 502

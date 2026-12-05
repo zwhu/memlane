@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/xml"
 	"fmt"
@@ -169,10 +168,9 @@ func (r checkRunner) piExtensionStep() checkStep {
 	pi, piErr := r.lookPath("pi")
 	if nodeErr == nil && piErr == nil {
 		if resolved, err := filepath.EvalSymlinks(pi); err == nil {
-			dir := findAncestor(filepath.Dir(resolved), func(dir string) bool {
+			if dir := findAncestor(func(dir string) bool {
 				return isRegular(filepath.Join(dir, "dist/core/extensions/loader.js"), true)
-			})
-			if dir != "" {
+			}, filepath.Dir(resolved)); dir != "" {
 				return verification("pi_extension", node, "scripts/test_pi_extension.mjs", dir)
 			}
 		}
@@ -196,17 +194,16 @@ func (r checkRunner) appExecutable(value string) (string, error) {
 		return "", resolveErr
 	}
 	info, err := os.Stat(value)
-	if err != nil && !os.IsNotExist(err) {
+	switch {
+	case err != nil && !os.IsNotExist(err):
 		return "", err
-	}
-	if filepath.Ext(value) != ".app" || info == nil || !info.IsDir() {
+	case filepath.Ext(value) != ".app" || info == nil || !info.IsDir():
 		return value, nil
 	}
 	data, err := readPlist(value, false)
 	if err != nil {
 		return "", err
 	}
-	decoder := xml.NewDecoder(bytes.NewReader(data))
 	var plist struct {
 		Dict struct {
 			Entries []struct {
@@ -215,7 +212,7 @@ func (r checkRunner) appExecutable(value string) (string, error) {
 			} `xml:",any"`
 		} `xml:"dict"`
 	}
-	if err := decoder.Decode(&plist); err != nil {
+	if err := xml.Unmarshal(data, &plist); err != nil {
 		return "", err
 	}
 	entries := plist.Dict.Entries
@@ -246,9 +243,10 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 	dirs := map[string]bool{}
 	piChanged := false
 	for _, rel := range plan.ChangedFiles {
-		if changes[rel] == "D" {
+		switch {
+		case changes[rel] == "D":
 			plan.DeletedFiles = append(plan.DeletedFiles, rel)
-		} else if strings.HasPrefix(rel, "docs/process/") && rel != "docs/process/README.md" {
+		case strings.HasPrefix(rel, "docs/process/") && rel != "docs/process/README.md":
 			plan.ForbiddenPaths = append(plan.ForbiddenPaths, rel)
 		}
 		if slices.Contains(goAllFiles, rel) || strings.HasPrefix(rel, "engine/") {
@@ -290,13 +288,12 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 		} else {
 			for _, dir := range slices.Sorted(maps.Keys(dirs)) {
 				entries, err := os.ReadDir(filepath.Join(r.root, dir))
-				if os.IsNotExist(err) {
+				switch {
+				case os.IsNotExist(err):
 					continue
-				}
-				if err != nil {
+				case err != nil:
 					return plan, err
-				}
-				if slices.ContainsFunc(entries, func(e os.DirEntry) bool { return !e.IsDir() && strings.HasSuffix(e.Name(), ".go") }) {
+				case slices.ContainsFunc(entries, func(e os.DirEntry) bool { return !e.IsDir() && strings.HasSuffix(e.Name(), ".go") }):
 					pkg := dir
 					if dir != "." {
 						pkg = "./" + dir
@@ -364,8 +361,9 @@ func (r checkRunner) executeStages(stages []checkStage, jobs int) int {
 		}
 		group.Wait()
 		for _, step := range stage.Checks {
-			if code == 0 && step.ReturnCode != nil {
+			if step.ReturnCode != nil && *step.ReturnCode != 0 {
 				code = *step.ReturnCode
+				break
 			}
 		}
 	}
@@ -375,8 +373,7 @@ func (r checkRunner) executeStages(stages []checkStage, jobs int) int {
 func (r checkRunner) run(args []string) int {
 	opts, err := parseCheckArgs(args)
 	if err != nil {
-		fmt.Fprintln(r.stderr, err)
-		return 2
+		return printError(r.stderr, 2, err)
 	}
 	if !opts.DryRun && r.getenv("MEMLANE_DISK_TASK") != "1" {
 		return r.runWrapped(args)
@@ -394,20 +391,19 @@ func (r checkRunner) run(args []string) int {
 		return writeCommandReport(r.stdout, r.stderr, receipt, true, code)
 	}
 	if err != nil {
-		fmt.Fprintln(r.stderr, err)
-	} else {
-		for _, stage := range receipt.Stages {
-			for _, step := range stage.Checks {
-				detail := step.Status
-				if step.Reason != "" {
-					detail += " " + step.Reason
-				} else if opts.DryRun {
-					detail = strings.Join(step.Command, " ")
-				}
-				fmt.Fprintf(r.stdout, "Stage %d %s %s\n", stage.Stage, step.Name, detail)
-				if step.Status == "failed" && step.Output != "" {
-					fmt.Fprintln(r.stdout, strings.TrimRight(step.Output, "\n"))
-				}
+		return reportError(r.stderr, err)
+	}
+	for _, stage := range receipt.Stages {
+		for _, step := range stage.Checks {
+			detail := step.Status
+			if step.Reason != "" {
+				detail += " " + step.Reason
+			} else if opts.DryRun {
+				detail = strings.Join(step.Command, " ")
+			}
+			fmt.Fprintf(r.stdout, "Stage %d %s %s\n", stage.Stage, step.Name, detail)
+			if step.Status == "failed" && step.Output != "" {
+				fmt.Fprintln(r.stdout, strings.TrimRight(step.Output, "\n"))
 			}
 		}
 	}

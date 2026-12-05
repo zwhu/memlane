@@ -136,36 +136,32 @@ func DevStagedExecutablePath(stateDir string) string {
 // IsLegacyDevCacheBinary reports whether path points into the deprecated
 // <store_root>/cache/dev-bin/ directory.
 func IsLegacyDevCacheBinary(path string) bool {
-	if strings.TrimSpace(path) == "" {
-		return false
-	}
 	slashed := filepath.ToSlash(filepath.Clean(path))
 	return strings.Contains(slashed, "/cache/dev-bin/")
 }
 
 func isEphemeralHookExecutable(path string) bool {
 	clean := filepath.Clean(strings.TrimSpace(path))
-	if clean == "" || !filepath.IsAbs(clean) {
-		return true
-	}
-	if IsLegacyDevCacheBinary(clean) {
+	if !filepath.IsAbs(clean) || IsLegacyDevCacheBinary(clean) {
 		return true
 	}
 	slashed := filepath.ToSlash(clean)
 	if strings.Contains(slashed, "/go-build") {
 		return true
 	}
-	if tmp := filepath.Clean(os.TempDir()); tmp != "" && tmp != string(filepath.Separator) {
-		if clean == tmp || strings.HasPrefix(clean, tmp+string(filepath.Separator)) {
-			return true
-		}
-		if resolvedTmp, err := filepath.EvalSymlinks(tmp); err == nil && resolvedTmp != "" {
-			if clean == resolvedTmp || strings.HasPrefix(clean, resolvedTmp+string(filepath.Separator)) {
-				return true
-			}
-		}
+	tmp := filepath.Clean(os.TempDir())
+	if tmp == string(filepath.Separator) {
+		return false
 	}
-	return false
+	if pathAtOrBelow(clean, tmp) {
+		return true
+	}
+	resolved, err := filepath.EvalSymlinks(tmp)
+	return err == nil && resolved != "" && pathAtOrBelow(clean, resolved)
+}
+
+func pathAtOrBelow(path, dir string) bool {
+	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
 // ResolveStableHookBinary resolves the stable executable path to embed in host

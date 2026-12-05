@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -12,65 +13,6 @@ import (
 
 	"github.com/zwhu/memlane/kit/agents"
 )
-
-type rpc struct {
-	*transport
-	seq int
-}
-
-func (r *rpc) initialize(ctx context.Context, clock *ActivityClock, name string, experimental bool) (bool, error) {
-	params := map[string]any{"clientInfo": map[string]any{"name": name, "version": "1"}}
-	if experimental {
-		params["capabilities"] = map[string]any{"experimentalApi": true}
-	}
-	if _, err := r.call(ctx, clock, "initialize", params); err != nil {
-		return false, err
-	}
-	return true, r.send(ctx, clock, map[string]any{"method": "initialized", "params": map[string]any{}}, false)
-}
-
-func (r *rpc) request(ctx context.Context, clock *ActivityClock, method string, params map[string]any) (int, error) {
-	r.seq++
-	return r.seq, r.send(ctx, clock, map[string]any{"id": r.seq, "method": method, "params": params}, method == "turn/start")
-}
-
-func sameRPCID(actual any, expected int) bool {
-	n, ok := actual.(json.Number)
-	if !ok {
-		return false
-	}
-	i, err := n.Int64()
-	return err == nil && i == int64(expected)
-}
-
-func (r *rpc) call(ctx context.Context, clock *ActivityClock, method string, params map[string]any) (map[string]any, error) {
-	id, err := r.request(ctx, clock, method, params)
-	if err != nil {
-		return nil, err
-	}
-	for {
-		row, err := r.read(ctx, clock)
-		if err != nil {
-			return nil, err
-		}
-		if value, ok := row["id"]; ok {
-			if !sameRPCID(value, id) || truth(row["method"]) || truth(row["error"]) {
-				return nil, fault("codex_rpc_rejected")
-			}
-			clock.Touch()
-			if err := r.check(ctx, clock); err != nil {
-				return nil, err
-			}
-			return object(row["result"]), nil
-		}
-		if row["method"] == "error" {
-			return nil, remoteError(object(row["params"])["error"])
-		}
-		if strings.HasPrefix(text(row["method"]), "item/") {
-			return nil, fault("codex_tool_or_rpc_rejected")
-		}
-	}
-}
 
 var codexRemoteCodes = map[string]BridgeError{
 	"unauthorized":                  {Code: "codex_authentication_failed", Status: 502},
@@ -157,13 +99,9 @@ func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequ
 	if opts.Defaults.Provider != "" && opts.Defaults.Provider != provider {
 		return "", fault("bridge_profile_mismatch", 409)
 	}
-	key, e := featureIdentity(opts)
-	if e != nil {
-		return "", fault("codex_process_unavailable", 503)
-	}
-	supported, e := getFeatures(ctx, opts, key, reqClock)
-	if e != nil {
-		return "", e
+	key, supported, err := discoverFeatures(ctx, opts, reqClock)
+	if err != nil {
+		return "", err
 	}
 	authBytes, e := agents.SafeReadFile(codexAuthPath(opts), 1<<20)
 	if e != nil {
@@ -239,18 +177,18 @@ func isCodexTransportClosed(err error) bool {
 }
 
 func stageCodexAuth(opts ExecOptions, w workspace, authBytes []byte) error {
-	if opts.BridgeKind == "traex" {
-		target := filepath.Join(w.private, "cli")
-		if err := os.Mkdir(target, 0o700); err != nil {
-			return err
-		}
-		return os.Symlink(codexAuthPath(opts), filepath.Join(target, "auth.json"))
+	if opts.BridgeKind != "traex" {
+		return os.WriteFile(filepath.Join(w.private, "auth.json"), authBytes, 0o600)
 	}
-	return os.WriteFile(filepath.Join(w.private, "auth.json"), authBytes, 0o600)
+	target := filepath.Join(w.private, "cli")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		return err
+	}
+	return os.Symlink(codexAuthPath(opts), filepath.Join(target, "auth.json"))
 }
 
 func spawnCodexWorker(ctx context.Context, clock *ActivityClock, opts ExecOptions, poolKey codexPoolKey, scope codexPoolScope, poolGen uint64, provider, config string, features []string, authBytes []byte) (worker *codexWorker, unsupported string, err error) {
-	w, e := createWorkspace(opts, "codex", "codex_process_unavailable")
+	w, e := codexDriver.workspace(opts)
 	if e != nil {
 		return nil, "", e
 	}
@@ -268,7 +206,7 @@ func spawnCodexWorker(ctx context.Context, clock *ActivityClock, opts ExecOption
 	if e := os.WriteFile(filepath.Join(w.private, config), codexConfig(opts, provider, w.task, features), 0o600); e != nil {
 		return nil, "", fault("codex_process_unavailable", 503)
 	}
-	t, e := w.start(ctx, clock, false, opts, "codex", []string{"app-server", "--strict-config", "--stdio"}, 8<<20, 64<<20)
+	t, e := w.start(ctx, opts, clock)
 	if e != nil {
 		return nil, "", e
 	}
@@ -296,10 +234,7 @@ type codexTurn struct {
 }
 
 func (t codexTurn) active() string {
-	if t.id != "" {
-		return t.id
-	}
-	return t.announced
+	return cmp.Or(t.id, t.announced)
 }
 
 func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool, bool, error) {
@@ -547,17 +482,18 @@ func (t *codexTurn) item(method string, item map[string]any) *BridgeError {
 	case "item/started", "item/completed":
 		switch item["type"] {
 		case "agentMessage":
-			if codexFinalItem(method, item) {
-				if t.hasFinal {
-					return fault("codex_multiple_final_answers")
-				}
-				var ok bool
-				t.final, ok = item["text"].(string)
-				if !ok {
-					return fault("codex_schema_failed")
-				}
-				t.hasFinal = true
+			if !codexFinalItem(method, item) {
+				return nil
 			}
+			if t.hasFinal {
+				return fault("codex_multiple_final_answers")
+			}
+			var ok bool
+			t.final, ok = item["text"].(string)
+			if !ok {
+				return fault("codex_schema_failed")
+			}
+			t.hasFinal = true
 		case "reasoning", "userMessage", "contextCompaction":
 		default:
 			if slices.Contains(codexTools, text(item["type"])) {

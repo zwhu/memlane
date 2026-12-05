@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -89,12 +88,7 @@ func copySDK(source, target string) error {
 			return err
 		}
 		defer in.Close()
-		out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(out, in)
-		return errors.Join(copyErr, out.Close())
+		return copyExclusive(dest, info.Mode().Perm(), in, true)
 	})
 }
 
@@ -103,12 +97,9 @@ func prepareMyGoSDK(root, manifestPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	manifestBytes, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return "", err
-	}
 	var manifest sdkManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+	manifestBytes, err := readJSON(manifestPath, &manifest)
+	if err != nil {
 		return "", err
 	}
 	if !filepath.IsLocal(manifest.Module) || manifest.Module == "." ||
@@ -310,8 +301,7 @@ func withSDK(run func(string, []string) int) int {
 
 func runMyGoSDK(args []string) int {
 	if len(args) < 2 || args[0] != "--exec" {
-		fmt.Fprintln(os.Stderr, "usage: devtool mygo-sdk --exec GO [arguments...]")
-		return 2
+		return printError(os.Stderr, 2, errors.New("usage: devtool mygo-sdk --exec GO [arguments...]"))
 	}
 	return withSDK(func(_ string, env []string) int {
 		bin, err := exec.LookPath(args[1])
@@ -325,8 +315,7 @@ func runMyGoSDK(args []string) int {
 func runGoExec(args []string) int {
 	args = stripSeparator(args)
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: devtool go-exec GO [arguments...]")
-		return 2
+		return printError(os.Stderr, 2, errors.New("usage: devtool go-exec GO [arguments...]"))
 	}
 	return withSDK(func(root string, env []string) int {
 		return newTaskRunner(root).run(args, env)

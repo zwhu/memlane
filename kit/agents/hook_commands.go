@@ -129,24 +129,28 @@ func ValidPrivateKeyFile(path string) (os.FileInfo, bool) {
 	return info, true
 }
 
+const (
+	hookGatewayFlag = "gateway-url"
+	hookKeyFlag     = "key-file"
+	hookProfileFlag = "profile"
+)
+
 func hookConnectionArgs(words []string) bool {
-	return len(words) == 4 && words[0] == "--gateway-url" && ValidLoopbackHTTPURL(words[1]) &&
-		words[2] == "--key-file" && filepath.IsAbs(words[3])
+	return len(words) == 4 && words[0] == "--"+hookGatewayFlag && ValidLoopbackHTTPURL(words[1]) &&
+		words[2] == "--"+hookKeyFlag && filepath.IsAbs(words[3])
 }
 
-func hookDynamicArgs(words []string) (profileDir string, ok bool) {
-	if len(words) == 0 {
-		return "", true
+func hookDynamicArgs(words []string) bool {
+	switch len(words) {
+	case 0:
+		return true
+	case 1:
+		value, ok := strings.CutPrefix(words[0], "--"+hookProfileFlag+"=")
+		return ok && filepath.IsAbs(value)
+	case 2:
+		return words[0] == "--"+hookProfileFlag && filepath.IsAbs(words[1])
 	}
-	if len(words) == 2 && words[0] == "--profile" && filepath.IsAbs(words[1]) {
-		return words[1], true
-	}
-	if len(words) == 1 {
-		if value, ok := strings.CutPrefix(words[0], "--profile="); ok && filepath.IsAbs(value) {
-			return value, true
-		}
-	}
-	return "", false
+	return false
 }
 
 func hookHostMatches(host, want string) bool {
@@ -155,15 +159,6 @@ func hookHostMatches(host, want string) bool {
 		return false
 	}
 	return host == HostCodex || host == HostTraeX || host == "trae-ide" || host == HostAntigravity
-}
-
-func hookDisplayEventMatches(event, want string) bool {
-	event = DisplayHookEventName(event)
-	return validHookEvent(event, want)
-}
-
-func cliHookEventMatches(host, event, want string) bool {
-	return (event != "PreInvocation" || hookHostMatches(host, HostAntigravity)) && validHookEvent(event, want)
 }
 
 var supportedHookEvents = []string{
@@ -180,13 +175,13 @@ func validHookEvent(event, want string) bool {
 
 func nativeHookInvocation(words []string, ctx HookCommandContext) bool {
 	return len(words) >= 4 && filepath.IsAbs(words[0]) && words[1] == "hook" &&
-		hookHostMatches(words[2], ctx.HostKind) && cliHookEventMatches(words[2], words[3], ctx.Event) &&
+		hookHostMatches(words[2], ctx.HostKind) && (words[3] != "PreInvocation" || hookHostMatches(words[2], HostAntigravity)) && validHookEvent(words[3], ctx.Event) &&
 		(strings.EqualFold(filepath.Base(words[0]), "memlane") || sameConfiguredHookBinary(words[0], ctx.BinaryPath))
 }
 
 func standaloneHookInvocation(words []string, ctx HookCommandContext) bool {
 	return len(words) >= 3 && filepath.IsAbs(words[0]) && strings.EqualFold(filepath.Base(words[0]), "memlane-hook") &&
-		hookHostMatches(words[1], ctx.HostKind) && hookDisplayEventMatches(words[2], ctx.Event)
+		hookHostMatches(words[1], ctx.HostKind) && validHookEvent(DisplayHookEventName(words[2]), ctx.Event)
 }
 
 // ClassifyHookCommand matches known Memlane command forms without executing them.
@@ -199,23 +194,20 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 	base := filepath.Base(program)
 	absolute := filepath.IsAbs(program)
 	if nativeHookInvocation(words, ctx) {
-		if _, ok := hookDynamicArgs(words[4:]); ok {
+		if hookDynamicArgs(words[4:]) {
 			return HookCommandManagedCurrent
 		}
 		if hookConnectionArgs(words[4:]) {
 			return HookCommandManagedLegacy
 		}
 	}
-	if absolute && strings.EqualFold(base, "memlane-hook") {
-		if len(words) == 2 && hookDisplayEventMatches(words[1], ctx.Event) ||
-			standaloneHookInvocation(words, ctx) &&
-				(len(words) == 3 || hookConnectionArgs(words[3:])) {
-			return HookCommandManagedLegacy
-		}
+	if standaloneHookInvocation(words, ctx) && (len(words) == 3 || hookConnectionArgs(words[3:])) ||
+		len(words) == 2 && absolute && strings.EqualFold(base, "memlane-hook") && validHookEvent(DisplayHookEventName(words[1]), ctx.Event) {
+		return HookCommandManagedLegacy
 	}
 	if len(words) == 1 && program == "./scripts/run-agy-hook" &&
 		hookHostMatches(HostAntigravity, ctx.HostKind) && slices.Contains(legacyHookNames, ctx.GroupName) &&
-		(ctx.Event == "" || hookDisplayEventMatches(ctx.Event, "")) {
+		(ctx.Event == "" || validHookEvent(DisplayHookEventName(ctx.Event), "")) {
 		return HookCommandManagedLegacy
 	}
 	if hookHostMatches(HostTraeIDE, ctx.HostKind) && pythonExecutable.MatchString(base) {
@@ -224,11 +216,11 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 			args = args[1:]
 		}
 		if len(args) == 2 && filepath.IsAbs(args[0]) && legacyIDEScript.MatchString(args[0]) &&
-			hookDisplayEventMatches(args[1], ctx.Event) {
+			validHookEvent(DisplayHookEventName(args[1]), ctx.Event) {
 			return HookCommandManagedLegacy
 		}
 	}
-	if len(words) == 2 && absolute && hookDisplayEventMatches(words[1], ctx.Event) {
+	if len(words) == 2 && absolute && validHookEvent(DisplayHookEventName(words[1]), ctx.Event) {
 		dir := filepath.Dir(program)
 		if filepath.Base(dir) == "scripts" {
 			dir = filepath.Dir(dir)
@@ -362,10 +354,8 @@ func inspectHookBindingFlags(binaryPath string, words []string, allowDynamic boo
 		name, value, assigned := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
 		words = words[1:]
 		if name == "verbose" {
-			if assigned {
-				if _, err := strconv.ParseBool(value); err != nil {
-					return result
-				}
+			if _, err := strconv.ParseBool(value); assigned && err != nil {
+				return result
 			}
 			continue
 		}
@@ -376,11 +366,11 @@ func inspectHookBindingFlags(binaryPath string, words []string, allowDynamic boo
 			value, words = words[0], words[1:]
 		}
 		switch {
-		case name == "gateway-url" && gateway == "" && ValidLoopbackHTTPURL(value):
+		case name == hookGatewayFlag && gateway == "" && ValidLoopbackHTTPURL(value):
 			gateway = value
-		case name == "key-file" && key == "" && filepath.IsAbs(value):
+		case name == hookKeyFlag && key == "" && filepath.IsAbs(value):
 			key = value
-		case name == "profile" && profileDir == "" && filepath.IsAbs(value):
+		case name == hookProfileFlag && profileDir == "" && filepath.IsAbs(value):
 			profileDir = value
 		case name == "timeout":
 			if _, err := time.ParseDuration(value); err != nil {
@@ -403,7 +393,7 @@ func inspectHookBindingFlags(binaryPath string, words []string, allowDynamic boo
 // The caller chooses how many levels to descend and how to handle each group.
 func visitHookRows(rows []any, visit func(index int, row any, children []any, nested bool)) {
 	for i, row := range rows {
-		object, _ := row.(map[string]any)
+		object := object(row)
 		children, nested := object["hooks"].([]any)
 		visit(i, row, children, nested)
 	}

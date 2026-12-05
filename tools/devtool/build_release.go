@@ -752,10 +752,11 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if outDir == "" {
 		outDir = filepath.Join(repoRoot, "build", "release-v"+manifest["version"])
 	} else if !filepath.IsAbs(outDir) {
-		outDir, err = resolvePath(filepath.Join(repoRoot, outDir), false)
+		prefix, suffix, err := resolvePrefix(filepath.Join(repoRoot, outDir), false)
 		if err != nil {
 			return 1, nil, err
 		}
+		outDir = filepath.Join(prefix, suffix)
 	}
 	_, arch, hasArch := strings.Cut(opts.platform, "/")
 	if !hasArch {
@@ -860,13 +861,11 @@ func findRepoRoot() (string, error) {
 
 func runBuildRelease(args []string) int {
 	opts, err := parseBuildOptions(args, os.Stderr)
-	switch err {
-	case flag.ErrHelp:
-		return 0
-	case nil:
-	default:
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+	if err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return printError(os.Stderr, 2, err)
 	}
 	root, err := findRepoRoot()
 	if err != nil {

@@ -10,30 +10,26 @@ import (
 	"time"
 )
 
-func stageAntigravity(opts ExecOptions, w workspace, req *ParsedRequest) (string, error) {
+func stageAntigravity(opts ExecOptions, w workspace, req *ParsedRequest, schema string) error {
 	agentsDir := filepath.Join(w.task, ".agents", "agents")
-	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
-		return "", err
+	config := filepath.Join(w.home, ".gemini", "config")
+	for _, dir := range []string{agentsDir, config} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
 	}
 	agent := "---\nname: " + opts.AgentName + "\ndescription: Isolated model request\nmainAgent: true\nsubagent: false\nmodel: inherit\n" +
 		"tools: []\nmcpServers: []\nskills: []\nplugins: []\n---\n" + req.System + "\nReturn only the object required by the native JSON Schema.\n"
-	if err := os.WriteFile(filepath.Join(agentsDir, opts.AgentName+".md"), []byte(agent), 0o600); err != nil {
-		return "", err
-	}
-	config := filepath.Join(w.home, ".gemini", "config")
-	if err := os.MkdirAll(config, 0o700); err != nil {
-		return "", err
-	}
-	schema := filepath.Join(w.root, "response-schema.json")
 	raw, err := json.Marshal(req.TransportSchema)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return schema, writeWorkspaceFiles(map[string][]byte{
-		filepath.Join(config, "config.json"):     []byte(`{"plugins":{}}`),
-		filepath.Join(config, "hooks.json"):      []byte(`{}`),
-		filepath.Join(config, "mcp_config.json"): []byte(`{"mcpServers":{}}`),
-		schema:                                   raw,
+	return writeWorkspaceFiles(map[string][]byte{
+		filepath.Join(agentsDir, opts.AgentName+".md"): []byte(agent),
+		filepath.Join(config, "config.json"):           []byte(`{"plugins":{}}`),
+		filepath.Join(config, "hooks.json"):            []byte(`{}`),
+		filepath.Join(config, "mcp_config.json"):       []byte(`{"mcpServers":{}}`),
+		schema:                                         raw,
 	})
 }
 
@@ -50,34 +46,17 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 	if !outsideGitWorkspace(opts.WorkspaceRoot) {
 		return "", fault("antigravity_process_unavailable", 503)
 	}
-	w, e := createWorkspace(opts, "agy", "antigravity_process_unavailable")
-	if e != nil {
-		return "", e
+	w, err := antigravityDriver.workspace(opts)
+	if err != nil {
+		return "", err
 	}
-	var t *transport
-	defer func() {
-		if t != nil && interrupted(err) {
-			if e := syscall.Kill(-t.process.PID, syscall.SIGINT); e == nil {
-				timer := time.NewTimer(2 * time.Second)
-				select {
-				case <-timer.C:
-				case <-t.process.done:
-				}
-				timer.Stop()
-			}
-		}
-		if !w.close(&err) {
-			out = ""
-		}
-	}()
-
-	schema, e := stageAntigravity(opts, w, req)
-	if e != nil {
+	defer w.finish(&out, &err)
+	schema := filepath.Join(w.root, "response-schema.json")
+	if err := stageAntigravity(opts, w, req, schema); err != nil {
 		return "", fault("antigravity_process_unavailable", 503)
 	}
-	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--model", opts.Model, "--agent", opts.AgentName,
-		"--json-schema", schema, "--disable-slash-commands"}
-	t, err = w.start(ctx, reqClock, true, opts, "antigravity", args, MaxBodyBytes, 8*MaxBodyBytes)
+	t, err := w.start(ctx, opts, reqClock, "--model", opts.Model, "--agent", opts.AgentName,
+		"--json-schema", schema, "--disable-slash-commands")
 	if err != nil {
 		return "", err
 	}
@@ -100,7 +79,7 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 		event := text(row["event"])
 		switch event {
 		case "init":
-			return "", NewBridgeError("antigravity_duplicate_initialization", 502, DispatchPhaseTerminal, nil)
+			return "", terminalFault("antigravity_duplicate_initialization")
 		case "step_update", "result":
 		default:
 			return "", t.fault("antigravity_transport_invalid")
@@ -109,11 +88,12 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 		if eventData == nil {
 			return "", t.fault("antigravity_transport_invalid")
 		}
-		if text(eventData["conversation_id"]) == "" {
-			return "", NewBridgeError("antigravity_conversation_unconfirmed", 502, DispatchPhaseTerminal, nil)
-		}
-		if eventData["conversation_id"] != id {
-			return "", NewBridgeError("antigravity_conversation_changed", 502, DispatchPhaseTerminal, nil)
+		switch text(eventData["conversation_id"]) {
+		case "":
+			return "", terminalFault("antigravity_conversation_unconfirmed")
+		case id:
+		default:
+			return "", terminalFault("antigravity_conversation_changed")
 		}
 		if event == "step_update" {
 			step := strings.ToUpper(text(eventData["step_type"]))
@@ -128,7 +108,7 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 		case eventData["status"] != "SUCCESS" || truth(eventData["error"]):
 			err = withPhase(agyFailure(eventData), DispatchPhaseTerminal)
 		case !ok:
-			err = withPhase(fault("antigravity_structured_output_missing"), DispatchPhaseTerminal)
+			err = terminalFault("antigravity_structured_output_missing")
 		default:
 			raw, ok := output.(string)
 			if !ok {
@@ -145,9 +125,8 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 		if e := t.process.Stdin.Close(); e != nil {
 			return "", t.fault("antigravity_process_failed")
 		}
-		e = t.process.wait(ctx, reqClock)
-		if e != nil {
-			return "", t.failure(e)
+		if err := waitForDone(ctx, reqClock, t.process.done); err != nil {
+			return "", t.failure(err)
 		}
 		if t.process.waitErr != nil {
 			return "", t.fault("antigravity_process_failed")
@@ -156,6 +135,18 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 			return "", err
 		}
 		return out, nil
+	}
+}
+
+func interruptAntigravity(t *transport) {
+	if syscall.Kill(-t.process.PID, syscall.SIGINT) != nil {
+		return
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-t.process.done:
 	}
 }
 

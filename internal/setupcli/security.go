@@ -1,6 +1,7 @@
 package setupcli
 
 import (
+	"cmp"
 	"errors"
 	"os"
 	"path/filepath"
@@ -24,9 +25,6 @@ type runtimeConfig struct {
 	Root           string                       `json:"official_data"`
 	StoreRoot      string                       `json:"store_root"`
 	GatewayURL     string                       `json:"gateway_url"`
-	ResourcesDir   string                       `json:"resources_dir"`
-	EngineWorkDir  string                       `json:"engine_work_dir"`
-	GraphAssets    string                       `json:"graph_assets"`
 	CompletionURL  string                       `json:"completion_url"`
 	OwnerTokenFile string                       `json:"token_file"`
 	GenerationFile string                       `json:"generation_file"`
@@ -40,7 +38,8 @@ func resolveSafePath(path string) (string, error) {
 }
 
 func (cfg runtimeConfig) firstInstall() bool {
-	if cfg.First == nil || cfg.First.Schema != 1 || len(cfg.First.StoreID) != 32 || !filepath.IsAbs(cfg.Root) || cli.CheckPath(cfg.Root) != nil {
+	if cfg.First == nil || cfg.First.Schema != 1 || len(cfg.First.StoreID) != 32 ||
+		cli.CheckPath(cfg.Root) != nil || bootstrap.CheckNativeStoreLocation(cfg.Root) != nil {
 		return false
 	}
 	var receipt bootstrap.StoreReceipt
@@ -73,11 +72,12 @@ func (s *session) loadPaths() bool {
 	}
 	s.Environment.ConfigPath = SanitizeString(s.configPath, s.HomeDir)
 	s.Environment.ComponentRoot = SanitizeString(s.root, s.HomeDir)
+	s.Environment.StoreMode = "uninitialized"
+	s.config = runtimeConfig{}
+	s.opsDir = ""
 	switch err := cli.ReadBoundedJSON(s.configPath, &s.config); {
 	case err == nil:
-		if s.config.StoreRoot != "" {
-			s.config.Root = s.config.StoreRoot
-		}
+		s.config.Root = cmp.Or(s.config.StoreRoot, s.config.Root)
 		switch {
 		case !s.config.firstInstall():
 			s.Environment.StoreMode = "external_readonly"

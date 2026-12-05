@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"errors"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -109,20 +110,25 @@ func gitComparison(root string, staged bool, ref string) ([]string, error) {
 }
 
 func collectGitChanges(root string, staged bool, baseRef string) (map[string]string, error) {
+	changes, _, err := gitChanges(root, staged, baseRef)
+	return changes, err
+}
+
+func gitChanges(root string, staged bool, baseRef string) (map[string]string, []string, error) {
 	comparison, err := gitComparison(root, staged, baseRef)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	args := append([]string{"diff", "--name-status", "--no-renames", "-z"}, comparison...)
 	raw, err := gitOutput(root, append(args, "--")...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	changes := make(map[string]string)
 	if raw != "" {
 		fields := strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00")
 		if len(fields)%2 != 0 {
-			return nil, fmt.Errorf("invalid git name-status output")
+			return nil, nil, fmt.Errorf("invalid git name-status output")
 		}
 		for i := 0; i < len(fields); i += 2 {
 			changes[fields[i+1]] = fields[i]
@@ -131,7 +137,7 @@ func collectGitChanges(root string, staged bool, baseRef string) (map[string]str
 	if !staged {
 		raw, err = gitOutput(root, "ls-files", "--others", "--exclude-standard", "-z")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for rel := range strings.SplitSeq(raw, "\x00") {
 			if rel != "" {
@@ -139,7 +145,7 @@ func collectGitChanges(root string, staged bool, baseRef string) (map[string]str
 			}
 		}
 	}
-	return changes, nil
+	return changes, comparison, nil
 }
 
 var addedHunk = regexp.MustCompile(`(?m)^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@`)
@@ -147,8 +153,8 @@ var addedHunk = regexp.MustCompile(`(?m)^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@`
 func addedGoLines(root, rel, source string, newFile bool, comparison []string) (map[int]bool, error) {
 	lines := make(map[int]bool)
 	if newFile {
-		for i := 1; i <= strings.Count(source, "\n")+1; i++ {
-			lines[i] = true
+		for i := range strings.Count(source, "\n") + 1 {
+			lines[i+1] = true
 		}
 		return lines, nil
 	}
@@ -175,7 +181,7 @@ func matchesGuardPattern(rel, pattern string, acrossDirectories bool) bool {
 	for strings.HasPrefix(pattern, "./") {
 		pattern = strings.TrimPrefix(pattern, "./")
 	}
-	if rel == pattern || (strings.HasSuffix(pattern, "/") && strings.HasPrefix(rel, pattern)) {
+	if rel == pattern || strings.HasSuffix(pattern, "/") && strings.HasPrefix(rel, pattern) {
 		return true
 	}
 	if acrossDirectories {
@@ -198,7 +204,8 @@ func devtoolImportAllowed(imported string) bool {
 	if imported == devtool || strings.HasPrefix(imported, devtool+"/") {
 		return true
 	}
-	if imported == "" || imported == "C" || strings.Contains(strings.SplitN(imported, "/", 2)[0], ".") {
+	first, _, _ := strings.Cut(imported, "/")
+	if imported == "" || imported == "C" || strings.Contains(first, ".") {
 		return false
 	}
 	pkg, err := build.Default.Import(imported, "", build.FindOnly)
@@ -272,10 +279,10 @@ func swallowsGoError(stmt ast.Stmt) bool {
 	case *ast.BranchStmt:
 		return stmt.Tok == token.CONTINUE || stmt.Tok == token.BREAK
 	case *ast.ReturnStmt:
-		if len(stmt.Results) == 0 {
+		switch len(stmt.Results) {
+		case 0:
 			return true
-		}
-		if len(stmt.Results) == 1 {
+		case 1:
 			switch result := stmt.Results[0].(type) {
 			case *ast.Ident:
 				return result.Name == "nil" || result.Name == "false"
@@ -349,10 +356,11 @@ func (r *guardReport) analyzeGo(rel, source, baseline string, added map[int]bool
 			}
 			importsAt[line] = true
 			r.audit("new_import", rel, line, strings.TrimSpace(lines[line-1]))
-			if !test {
-				if message := goImportBoundary(rel, imported); message != "" {
-					r.block("DG006", rel, line, message)
-				}
+			if test {
+				continue
+			}
+			if message := goImportBoundary(rel, imported); message != "" {
+				r.block("DG006", rel, line, message)
 			}
 		}
 	}
@@ -442,13 +450,13 @@ func diffGuard(root string, opts guardOptions) (guardReport, error) {
 	if opts.Staged {
 		report.Mode = "staged"
 	}
-	changes, err := collectGitChanges(root, opts.Staged, opts.BaseRef)
+	changes, comparison, err := gitChanges(root, opts.Staged, opts.BaseRef)
 	if err != nil {
 		return report, err
 	}
-	comparison, err := gitComparison(root, opts.Staged, opts.BaseRef)
-	if err != nil {
-		return report, err
+	baselineRef := comparison[0]
+	if opts.Staged {
+		baselineRef = "HEAD"
 	}
 	report.ChangedFiles = append(report.ChangedFiles, slices.Sorted(maps.Keys(changes))...)
 	for _, rel := range report.ChangedFiles {
@@ -476,7 +484,6 @@ func diffGuard(root string, opts guardOptions) (guardReport, error) {
 			}
 			continue
 		}
-		contract := strings.HasSuffix(rel, "_test.go") && isProtectedContractPath(rel)
 		if !strings.HasSuffix(rel, ".go") {
 			continue
 		}
@@ -495,17 +502,12 @@ func diffGuard(root string, opts guardOptions) (guardReport, error) {
 		if err != nil {
 			return report, err
 		}
-		if len(added) > 0 && isTierAProduction(rel) {
+		var baseline string
+		switch {
+		case len(added) > 0 && isTierAProduction(rel):
 			report.ScannedTierAFiles = append(report.ScannedTierAFiles, rel)
-		}
-		baseline := ""
-		if contract && status != "A" {
-			ref := "HEAD"
-			if !opts.Staged {
-				ref = comparison[0]
-			}
-			baseline, err = gitOutput(root, "show", ref+":"+rel)
-			if err != nil {
+		case status != "A" && strings.HasSuffix(rel, "_test.go") && isProtectedContractPath(rel):
+			if baseline, err = gitOutput(root, "show", baselineRef+":"+rel); err != nil {
 				return report, err
 			}
 		}
@@ -537,8 +539,7 @@ func runDiffGuard(args []string) int {
 	baseSet := false
 	flags.Visit(func(f *flag.Flag) { baseSet = baseSet || f.Name == "base" })
 	if flags.NArg() != 0 || (opts.Staged && baseSet) {
-		fmt.Fprintln(os.Stderr, "diff-guard: unexpected arguments or mutually exclusive --staged and --base")
-		return 2
+		return printError(os.Stderr, 2, errors.New("diff-guard: unexpected arguments or mutually exclusive --staged and --base"))
 	}
 	return inRepo(func(root string) int {
 		report, err := diffGuard(root, opts)

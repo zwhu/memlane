@@ -19,26 +19,34 @@ import (
 	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
+type runtimeAssets struct {
+	id    string
+	files map[string][]byte
+	names []string
+}
+
 // PrepareRuntimeResources stages bundled code and manifests.
 func PrepareRuntimeResources(ctx context.Context, root string, assets fs.FS) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
 	return prepareRuntimeResources(ctx, root, assets, false)
 }
 
 func prepareRuntimeResources(ctx context.Context, root string, assets fs.FS, locked bool) (string, error) {
-	id, data, names, err := readRuntimeAssets(ctx, assets)
+	bundle, err := readRuntimeAssets(ctx, assets)
 	if err != nil {
 		return "", err
 	}
-	destination := filepath.Join(root, "runtime-"+id[:16])
-	materialize := func() error { return materializeRuntimeResources(ctx, destination, id, data, names) }
-	if locked {
-		err = materialize()
-	} else if info, statErr := os.Lstat(root); !filepath.IsAbs(root) || statErr != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 ||
-		!verifyPreparedRuntimeResourcesData(destination, id, data, names) {
-		err = (aiinstaller.Installer{Root: root}).WithLock(materialize)
+	return bundle.prepare(ctx, root, locked)
+}
+
+func (bundle runtimeAssets) prepare(ctx context.Context, root string, locked bool) (string, error) {
+	destination := filepath.Join(root, "runtime-"+bundle.id[:16])
+	stage := func() error { return bundle.materialize(ctx, destination) }
+	var err error
+	switch info, statErr := os.Lstat(root); {
+	case locked:
+		err = stage()
+	case !filepath.IsAbs(root), statErr != nil, !info.IsDir(), info.Mode().Perm()&0077 != 0, !bundle.verify(ctx, destination):
+		err = (aiinstaller.Installer{Root: root}).WithLock(stage)
 	}
 	if err != nil {
 		return "", err
@@ -46,10 +54,9 @@ func prepareRuntimeResources(ctx context.Context, root string, assets fs.FS, loc
 	return destination, nil
 }
 
-// bundledRuntimeSHA256 returns the digest used to name bundled runtime generations.
 func bundledRuntimeSHA256(assets fs.FS) (string, error) {
-	id, _, _, err := readRuntimeAssets(context.Background(), assets)
-	return id, err
+	bundle, err := readRuntimeAssets(context.Background(), assets)
+	return bundle.id, err
 }
 
 // BundledRuntimeHash returns the short generation hash without materializing assets.
@@ -61,9 +68,12 @@ func BundledRuntimeHash(assets fs.FS) (string, error) {
 	return id[:16], nil
 }
 
-func readRuntimeAssets(ctx context.Context, assets fs.FS) (string, map[string][]byte, []string, error) {
+func readRuntimeAssets(ctx context.Context, assets fs.FS) (runtimeAssets, error) {
+	if err := ctx.Err(); err != nil {
+		return runtimeAssets{}, err
+	}
 	if assets == nil {
-		return "", nil, nil, errors.New("runtime assets missing")
+		return runtimeAssets{}, errors.New("runtime assets missing")
 	}
 	data := map[string][]byte{}
 	err := fs.WalkDir(assets, ".", func(name string, entry fs.DirEntry, err error) error {
@@ -88,9 +98,9 @@ func readRuntimeAssets(ctx context.Context, assets fs.FS) (string, map[string][]
 	})
 	switch {
 	case err != nil:
-		return "", nil, nil, err
+		return runtimeAssets{}, err
 	case len(data) == 0:
-		return "", nil, nil, errors.New("runtime assets missing")
+		return runtimeAssets{}, errors.New("runtime assets missing")
 	}
 	names := slices.Sorted(maps.Keys(data))
 	hash := sha256.New()
@@ -99,29 +109,28 @@ func readRuntimeAssets(ctx context.Context, assets fs.FS) (string, map[string][]
 		digest := sha256.Sum256(data[name])
 		hash.Write(digest[:])
 	}
-	return hex.EncodeToString(hash.Sum(nil)), data, names, nil
+	return runtimeAssets{id: hex.EncodeToString(hash.Sum(nil)), files: data, names: names}, nil
 }
 
 const runtimeResourceMarker = ".memlane-runtime.json"
 
 var runtimeWritableDirs = [...]string{".cache", "build", "build/disk-cleanup"}
 
-func materializeRuntimeResources(ctx context.Context, destination, id string, data map[string][]byte, names []string) error {
-	identity, _ := json.Marshal(map[string]string{"sha256": id})
-	if err := aiinstaller.ClaimComponentRoot(destination, runtimeResourceMarker, identity); err != nil {
+func (bundle runtimeAssets) materialize(ctx context.Context, destination string) error {
+	if err := aiinstaller.ClaimComponentRoot(destination, runtimeResourceMarker, bundle.marker()); err != nil {
 		return err
 	}
-	if err := checkRuntimeResourceTree(destination, data); err != nil {
+	if err := checkRuntimeResourceTree(destination, bundle.files); err != nil {
 		return err
 	}
-	if err := checkResourceFiles(ctx, destination, data, names, true); err != nil {
+	if err := bundle.checkFiles(ctx, destination, true); err != nil {
 		return err
 	}
 	return checkResourceWorkspace(destination, true)
 }
 
-func checkResourceFiles(ctx context.Context, destination string, data map[string][]byte, names []string, stage bool) error {
-	for _, name := range names {
+func (bundle runtimeAssets) checkFiles(ctx context.Context, destination string, stage bool) error {
+	for _, name := range bundle.names {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -133,8 +142,8 @@ func checkResourceFiles(ctx context.Context, destination string, data map[string
 		}
 		b, err := aiinstaller.PrivateReadBounded(target, 8<<20)
 		if stage && errors.Is(err, os.ErrNotExist) {
-			err = aiinstaller.AtomicPrivateFile(target, data[name])
-		} else if err == nil && !bytes.Equal(b, data[name]) {
+			err = aiinstaller.AtomicPrivateFile(target, bundle.files[name])
+		} else if err == nil && !bytes.Equal(b, bundle.files[name]) {
 			err = errors.New("runtime resource modified: " + path.Base(name))
 		}
 		if err != nil {
@@ -159,21 +168,24 @@ func checkResourceWorkspace(destination string, stage bool) error {
 	return nil
 }
 
-// verifyPreparedRuntimeResources checks immutable contents without the installation lock.
 func verifyPreparedRuntimeResources(destination string, assets fs.FS) bool {
-	id, data, names, err := readRuntimeAssets(context.Background(), assets)
-	return err == nil && verifyPreparedRuntimeResourcesData(destination, id, data, names)
+	ctx := context.Background()
+	bundle, err := readRuntimeAssets(ctx, assets)
+	return err == nil && bundle.verify(ctx, destination)
 }
 
-func verifyPreparedRuntimeResourcesData(destination, id string, data map[string][]byte, names []string) bool {
-	if filepath.Base(destination) != "runtime-"+id[:16] ||
-		checkRuntimeResourceTree(destination, data) != nil || checkResourceWorkspace(destination, false) != nil {
+func (bundle runtimeAssets) marker() []byte {
+	identity, _ := json.Marshal(map[string]string{"sha256": bundle.id})
+	return identity
+}
+
+func (bundle runtimeAssets) verify(ctx context.Context, destination string) bool {
+	if filepath.Base(destination) != "runtime-"+bundle.id[:16] ||
+		checkRuntimeResourceTree(destination, bundle.files) != nil || checkResourceWorkspace(destination, false) != nil {
 		return false
 	}
-	identity, _ := json.Marshal(map[string]string{"sha256": id})
-	b, err := aiinstaller.PrivateRead(filepath.Join(destination, runtimeResourceMarker))
-	return err == nil && bytes.Equal(b, identity) &&
-		checkResourceFiles(context.Background(), destination, data, names, false) == nil
+	marker, err := aiinstaller.PrivateRead(filepath.Join(destination, runtimeResourceMarker))
+	return err == nil && bytes.Equal(marker, bundle.marker()) && bundle.checkFiles(ctx, destination, false) == nil
 }
 
 func checkRuntimeResourceTree(destination string, data map[string][]byte) error {

@@ -34,15 +34,18 @@ type SkillInstallResult struct {
 }
 
 func MemlaneRecallSkillPath(homeDir string) (string, error) {
-	homeDir = strings.TrimSpace(homeDir)
-	if homeDir == "" {
-		var err error
-		homeDir, err = os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
+	homeDir, err := homeOrDefault(strings.TrimSpace(homeDir))
+	if err != nil {
+		return "", err
 	}
 	return filepath.Join(homeDir, ".agents", "skills", MemlaneRecallSkillName, "SKILL.md"), nil
+}
+
+func homeOrDefault(home string) (string, error) {
+	if home != "" {
+		return home, nil
+	}
+	return os.UserHomeDir()
 }
 
 // InstallHostSkill installs or updates the managed memlane-recall SKILL.md
@@ -73,8 +76,7 @@ func InstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 		result.Action = "updated"
 	}
 	if !opts.DryRun {
-		preview := filePreview(target, existing, desired, "")
-		if err := agents.ApplyEditPreview(preview, 0o644); err != nil {
+		if err := agents.ApplyEditPreview(filePreview(target, existing, desired, ""), 0o644); err != nil {
 			return SkillInstallResult{}, err
 		}
 	}

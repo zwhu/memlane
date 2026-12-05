@@ -151,8 +151,7 @@ func isValidRoleName(s string) bool { return roleNamePattern.MatchString(s) }
 
 func extractAntigravityMessageSender(content string) string {
 	header, _, _ := strings.Cut(content, "content=")
-	fields := strings.FieldsFuncSeq(header, func(r rune) bool { return strings.ContainsRune(" \t\r\n", r) })
-	for field := range fields {
+	for field := range strings.FieldsFuncSeq(header, func(r rune) bool { return strings.ContainsRune(" \t\r\n", r) }) {
 		if sender, ok := strings.CutPrefix(field, "sender="); ok && isUUID(sender) {
 			return sender
 		}
@@ -179,7 +178,7 @@ func extractAntigravitySwarmRoleFromContent(content string) string {
 
 func extractAntigravitySubagentRoleLine(content string) string {
 	opening := antigravityMessageOpening(content)
-	for _, line := range strings.Split(opening, "\n") {
+	for line := range strings.SplitSeq(opening, "\n") {
 		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
 		for _, prefix := range []string{"subagent_role:", "subagent_role=", "subagent role:"} {
@@ -353,10 +352,9 @@ func normalizeAntigravityToolCapture(in object) object {
 		if stringField(out, "tool_use_id", "call_id") == "" {
 			copyStringField(out, "tool_use_id", call, "id")
 		}
-		if _, key := presentField(out, "tool_input", "method_params"); key == "" {
-			if args, exists := call["args"]; exists {
-				out["tool_input"] = args
-			}
+		args, exists := call["args"]
+		if _, key := presentField(out, "tool_input", "method_params"); key == "" && exists {
+			out["tool_input"] = args
 		}
 	}
 	if stringField(out, "tool_use_id", "call_id") == "" {
@@ -447,12 +445,4 @@ func hashedTurnID(fields ...string) string {
 	raw, _ := json.Marshal(fields)
 	sum := sha256.Sum256(raw)
 	return fmt.Sprintf("turn:%x", sum[:12])
-}
-
-func formatAntigravityRecall(contextText string) ([]byte, error) {
-	if contextText == "" {
-		return []byte(neutral), nil
-	}
-	message := object{"systemMessage": contextText}
-	return json.Marshal(object{"injectSteps": []object{{"systemMessage": message}}})
 }

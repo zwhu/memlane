@@ -285,9 +285,7 @@ func traceControl(o *TraceObservation, fields object) {
 	failed := detail == true || fields["is_error"] == true || fields["isError"] == true || status == "error" || status == "failed"
 	if strings.TrimSpace(message) != "" {
 		failed = true
-		if o.ErrorMessage == "" {
-			o.ErrorMessage = message
-		}
+		o.ErrorMessage = cmp.Or(o.ErrorMessage, message)
 	}
 	o.Failed = o.Failed || failed
 	o.Succeeded = o.Succeeded || traceSucceeded(status) || fields["is_error"] == false || fields["isError"] == false
@@ -302,12 +300,10 @@ func (o *TraceObservation) recordExit(key string, value any) {
 
 func traceExit(o *TraceObservation, location string, fields object) {
 	for _, key := range []string{"exit_code", "exitCode"} {
-		value := fields[key]
-		if value == nil {
-			continue
+		if value := fields[key]; value != nil {
+			o.recordExit(location+"."+key, value)
+			mergeTraceExit(o, value)
 		}
-		o.recordExit(location+"."+key, value)
-		mergeTraceExit(o, value)
 	}
 }
 

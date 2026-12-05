@@ -49,21 +49,10 @@ type ConflictReport struct {
 	disabledPlugins                    map[string]bool
 }
 
-type conflictSurfaces struct {
-	configs string
-	dirs    string
-}
-
-// Directory names are also surface names after dropping any parent and plural suffix.
-var hostConflictSurfaces = map[string]conflictSurfaces{
-	HostCodex:       {"config.toml hooks.json", "plugins"},
-	HostTraeX:       {"traecli.toml cli/traecli.toml hooks.json cli/hooks.json mcp_config.json cli/mcp_config.json", "plugins cli/plugins extensions"},
-	HostTraeIDE:     {"settings.json mcp.json mcp_config.json hooks.json User/settings.json User/mcp.json", "extensions plugins"},
-	HostAntigravity: {"config.json hooks.json mcp_config.json settings.json", "plugins extensions"},
-	HostPi:          {"settings.json hooks.json mcp.json", "extensions packages"},
-	HostOpenCode:    {"opencode.json opencode.jsonc", "plugin plugins"},
-	HostClaudeCode:  {"settings.json settings.local.json .mcp.json mcp.json hooks.json plugins/installed_plugins.json", "plugins"},
-	HostCursor:      {"settings.json mcp.json mcp_config.json hooks.json", "extensions plugins"},
+type conflictScanner struct {
+	ConflictReport
+	policy        ConflictPolicy
+	classifyHooks bool
 }
 
 var surfaceNames = map[string]string{
@@ -83,62 +72,60 @@ func matchesMarkers(value string, markers []string) bool {
 }
 
 func isDisabledEntry(hostKind, configPath, surface string, fromMap bool, value any) bool {
-	if enabled, ok := value.(bool); ok && !enabled {
+	if value == false {
 		return true
 	}
 	obj, ok := value.(map[string]any)
 	if !ok {
 		return false
 	}
-	enabled, hasEnabled := obj["enabled"].(bool)
-	if hasEnabled && !enabled {
+	if obj["enabled"] == false || obj["disabled"] == true {
 		return true
 	}
-	if disabled, ok := obj["disabled"].(bool); ok && disabled {
-		return true
-	}
-	if (hostKind == HostCodex || hostKind == HostTraeX) && filepath.Ext(configPath) == ".toml" && surface == "plugin" && fromMap {
-		return !hasEnabled
-	}
-	return false
+	_, enabled := obj["enabled"].(bool)
+	return !enabled && fromMap && surface == "plugin" && filepath.Ext(configPath) == ".toml" &&
+		(hostKind == HostCodex || hostKind == HostTraeX)
 }
 
-func (r *ConflictReport) addConfigured(path, surface, name string, fromMap bool, value any, policy ConflictPolicy) {
-	r.add(ConflictFinding{HostKind: r.HostKind, Surface: surface, EntryName: name, ConfigPath: path,
-		Detail: "configured " + surface}, fromMap, false, value, policy)
+func (r *conflictScanner) configured(path, surface, name string) ConflictFinding {
+	return ConflictFinding{HostKind: r.HostKind, Surface: surface, EntryName: name, ConfigPath: path, Detail: "configured " + surface}
 }
 
-func (r *ConflictReport) add(f ConflictFinding, fromMap, entryDisabled bool, value any, policy ConflictPolicy) {
+func (r *conflictScanner) addConfigured(path, surface, name string, fromMap bool, value any) {
+	r.add(r.configured(path, surface, name), fromMap, false, value)
+}
+
+func (r *conflictScanner) add(f ConflictFinding, fromMap, entryDisabled bool, value any) {
 	encoded, err := json.Marshal(value)
 	candidate := f.EntryName
 	if err == nil {
 		candidate += "\n" + string(encoded)
 	}
 	switch {
-	case matchesMarkers(candidate, policy.ManagedMarkers):
+	case matchesMarkers(candidate, r.policy.ManagedMarkers):
 		r.addManaged(f)
 	case !entryDisabled && (f.directoryEntry || !isDisabledEntry(f.HostKind, f.ConfigPath, f.Surface, fromMap, value)) &&
-		findingMatchesConflict(f.Surface, value, candidate, policy):
+		r.findingMatchesConflict(f.Surface, value, candidate):
 		r.addConflict(f)
 	default:
 		r.UnrelatedCount++
 	}
 }
 
-func findingMatchesConflict(surface string, value any, candidate string, policy ConflictPolicy) bool {
+func (r *conflictScanner) findingMatchesConflict(surface string, value any, candidate string) bool {
 	if surface == "hook" {
 		if command, ok := configuredHookCommand(value); ok {
-			return commandMatchesConflictKeywords(command, policy)
+			return commandMatchesConflictKeywords(command, r.policy)
 		}
 	}
-	return matchesMarkers(candidate, policy.ConflictKeywords)
+	return matchesMarkers(candidate, r.policy.ConflictKeywords)
 }
 
 func configuredHookCommand(value any) (string, bool) {
 	if command, ok := value.(string); ok {
 		return command, true
 	}
-	entry, _ := value.(map[string]any)
+	entry := object(value)
 	command, ok := entry["command"].(string)
 	return command, ok
 }
@@ -157,54 +144,45 @@ func arrayEntryName(index int, value any) string {
 	return strconv.Itoa(index)
 }
 
-func (r *ConflictReport) scanEntries(path, surface string, value any, policy ConflictPolicy) {
-	add := func(name string, fromMap bool, entry any) {
-		r.addConfigured(path, surface, name, fromMap, entry, policy)
-	}
+func (r *conflictScanner) scanEntries(path, surface string, value any) {
 	switch entries := value.(type) {
 	case map[string]any:
 		for _, name := range sortedKeys(entries) {
-			add(name, true, entries[name])
+			r.addConfigured(path, surface, name, true, entries[name])
 		}
 	case []any:
 		for i, entry := range entries {
-			add(arrayEntryName(i, entry), false, entry)
+			r.addConfigured(path, surface, arrayEntryName(i, entry), false, entry)
 		}
 	case []map[string]any:
 		for i, entry := range entries {
-			add(arrayEntryName(i, entry), false, entry)
+			r.addConfigured(path, surface, arrayEntryName(i, entry), false, entry)
 		}
 	}
 }
 
-func (r *ConflictReport) scanConfig(path string, policy ConflictPolicy) error {
-	parse := ParseJSONC
-	if filepath.Ext(path) == ".toml" {
-		parse = ParseTOML
-	}
-	doc, err := readConfig(path, configLimit, parse)
+func (r *conflictScanner) scanConfig(path string) error {
+	doc, err := readConfig(path, configLimit, configParser(path, ParseJSONC))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	r.scanSurfaces(path, doc, true, policy)
+	r.scanSurfaces(path, doc, true)
 	if r.HostKind == HostAntigravity && filepath.Base(path) == "config.json" {
-		if plugins, ok := doc["plugins"].(map[string]any); ok {
-			for name, val := range plugins {
-				if isDisabledEntry(r.HostKind, path, "plugin", true, val) {
-					if r.disabledPlugins == nil {
-						r.disabledPlugins = map[string]bool{}
-					}
-					r.disabledPlugins[name] = true
+		for name, val := range object(doc["plugins"]) {
+			if isDisabledEntry(r.HostKind, path, "plugin", true, val) {
+				if r.disabledPlugins == nil {
+					r.disabledPlugins = make(map[string]bool)
 				}
+				r.disabledPlugins[name] = true
 			}
 		}
 	}
 	if filepath.Base(path) == "hooks.json" {
 		if doc["hooks"] == nil {
-			r.scanHooks(path, true, doc, policy)
+			r.scanHooks(path, true, doc)
 		} else if r.HostKind == HostAntigravity {
 			extra := map[string]any{}
 			for key, val := range doc {
@@ -221,35 +199,30 @@ func (r *ConflictReport) scanConfig(path string, policy ConflictPolicy) error {
 				}
 			}
 			if len(extra) > 0 {
-				r.scanHooks(path, true, extra, policy)
+				r.scanHooks(path, true, extra)
 			}
 		}
 	}
-	if profiles, ok := doc["profiles"].(map[string]any); ok {
-		for _, name := range sortedKeys(profiles) {
-			profile, _ := profiles[name].(map[string]any)
-			r.scanSurfaces(path, profile, usesMemlaneHookMarkers(policy.ManagedMarkers) || policy.HookBinaryPath != "", policy)
-		}
+	profiles := object(doc["profiles"])
+	for _, name := range sortedKeys(profiles) {
+		r.scanSurfaces(path, object(profiles[name]), r.classifyHooks)
 	}
 	return nil
 }
 
-func (r *ConflictReport) scanSurfaces(path string, doc map[string]any, scanHooks bool, policy ConflictPolicy) {
+func (r *conflictScanner) scanSurfaces(path string, doc map[string]any, scanHooks bool) {
 	for _, key := range sortedKeys(doc) {
 		if key == "hooks" && scanHooks {
-			r.scanHooks(path, false, doc[key], policy)
+			r.scanHooks(path, false, doc[key])
 		} else if surface := surfaceNames[key]; surface != "" {
-			r.scanEntries(path, surface, doc[key], policy)
+			r.scanEntries(path, surface, doc[key])
 		}
 	}
 }
 
 func isNamedHookSpec(v map[string]any) bool {
 	for k, child := range v {
-		if k == "enabled" || k == "disabled" {
-			continue
-		}
-		if _, ok := child.([]any); ok {
+		if _, ok := child.([]any); ok && k != "enabled" && k != "disabled" {
 			return true
 		}
 	}
@@ -258,30 +231,31 @@ func isNamedHookSpec(v map[string]any) bool {
 
 func usesMemlaneHookMarkers(markers []string) bool {
 	for _, marker := range markers {
-		switch strings.ToLower(marker) {
+		marker = strings.ToLower(marker)
+		switch marker {
 		case "memlane", "memlane-hook", "memlane hook", "managed-marketplaces/trae_ide-":
 			return true
 		}
-		if slices.Contains(legacyHookNames, strings.ToLower(marker)) {
+		if slices.Contains(legacyHookNames, marker) {
 			return true
 		}
 	}
 	return false
 }
 
-func (r *ConflictReport) scanHooks(path string, root bool, value any, policy ConflictPolicy) {
-	if !usesMemlaneHookMarkers(policy.ManagedMarkers) && policy.HookBinaryPath == "" {
-		r.scanMarkerHooks(path, root, value, policy)
+func (r *conflictScanner) scanHooks(path string, root bool, value any) {
+	if !r.classifyHooks {
+		r.scanMarkerHooks(path, root, value)
 		return
 	}
-	ctx := HookCommandContext{HostKind: r.HostKind, BinaryPath: policy.HookBinaryPath}
+	ctx := HookCommandContext{HostKind: r.HostKind, BinaryPath: r.policy.HookBinaryPath}
 	groups, ok := value.(map[string]any)
 	if !ok {
-		r.scanHookRows(path, value, ctx, false, policy, nil)
+		r.scanHookRows(path, value, ctx, false, nil)
 		return
 	}
 	disabled := isDisabledEntry(r.HostKind, path, "hook", true, groups)
-	r.scanHookEvents(path, groups, ctx, disabled, policy, nil)
+	r.scanHookEvents(path, groups, ctx, disabled, nil)
 	if r.HostKind != HostAntigravity || !root {
 		return
 	}
@@ -293,16 +267,15 @@ func (r *ConflictReport) scanHooks(path string, root bool, value any, policy Con
 		ctx.GroupName = name
 		groupDisabled := disabled || isDisabledEntry(r.HostKind, path, "hook", true, spec)
 		managed, conflicts, unrelated := len(r.ManagedLegacy), len(r.ThirdPartyConflicts), r.UnrelatedCount
-		isManagedName := matchesMarkers(name, policy.ManagedMarkers)
-		conflictName := !isManagedName && matchesMarkers(name, policy.ConflictKeywords)
+		isManagedName := matchesMarkers(name, r.policy.ManagedMarkers)
+		conflictName := !isManagedName && matchesMarkers(name, r.policy.ConflictKeywords)
 		var activeUnrelated []ConflictFinding
 		var collect *[]ConflictFinding
 		if conflictName {
 			collect = &activeUnrelated
 		}
-		r.scanHookEvents(path, spec, ctx, groupDisabled, policy, collect)
-		finding := ConflictFinding{HostKind: r.HostKind, Surface: "hook", EntryName: name,
-			ConfigPath: path, Detail: "configured hook"}
+		r.scanHookEvents(path, spec, ctx, groupDisabled, collect)
+		finding := r.configured(path, "hook", name)
 		switch {
 		case isManagedName && len(r.ThirdPartyConflicts) == conflicts && len(r.ManagedLegacy) > managed && r.UnrelatedCount == unrelated:
 			r.ManagedLegacy = r.ManagedLegacy[:managed]
@@ -323,43 +296,42 @@ func (r *ConflictReport) scanHooks(path string, root bool, value any, policy Con
 	}
 }
 
-func (r *ConflictReport) addManaged(f ConflictFinding) {
+func (r *conflictScanner) addManaged(f ConflictFinding) {
 	f.Tier, f.Action = TierManagedLegacy, ActionMigrate
 	r.ManagedLegacy = append(r.ManagedLegacy, f)
 }
 
-func (r *ConflictReport) addConflict(f ConflictFinding) {
+func (r *conflictScanner) addConflict(f ConflictFinding) {
 	f.Tier, f.Action, f.Blocked = TierThirdPartyConflict, ActionBlock, true
 	r.ThirdPartyConflicts = append(r.ThirdPartyConflicts, f)
 	r.Blocked = true
 }
 
-func (r *ConflictReport) scanHookEvents(path string, groups map[string]any, ctx HookCommandContext, disabled bool, policy ConflictPolicy, activeUnrelated *[]ConflictFinding) {
+func (r *conflictScanner) scanHookEvents(path string, groups map[string]any, ctx HookCommandContext, disabled bool, activeUnrelated *[]ConflictFinding) {
 	for _, event := range sortedKeys(groups) {
 		if _, ok := groups[event].([]any); !ok || strings.TrimSpace(event) == "" || surfaceNames[event] != "" {
 			continue
 		}
 		ctx.Event = event
-		r.scanHookRows(path, groups[event], ctx, disabled, policy, activeUnrelated)
+		r.scanHookRows(path, groups[event], ctx, disabled, activeUnrelated)
 	}
 }
 
-func (r *ConflictReport) scanHookRows(path string, value any, ctx HookCommandContext, disabled bool, policy ConflictPolicy, activeUnrelated *[]ConflictFinding) {
+func (r *conflictScanner) scanHookRows(path string, value any, ctx HookCommandContext, disabled bool, activeUnrelated *[]ConflictFinding) {
 	rows, _ := value.([]any)
 	visitHookRows(rows, func(i int, row any, children []any, nested bool) {
 		rowDisabled := disabled || isDisabledEntry(r.HostKind, path, "hook", false, row)
 		if nested {
-			r.scanHookRows(path, children, ctx, rowDisabled, policy, activeUnrelated)
+			r.scanHookRows(path, children, ctx, rowDisabled, activeUnrelated)
 			return
 		}
-		f := ConflictFinding{HostKind: r.HostKind, Surface: "hook", EntryName: arrayEntryName(i, row),
-			ConfigPath: path, Detail: "configured hook"}
+		f := r.configured(path, "hook", arrayEntryName(i, row))
 		command, _ := configuredHookCommand(row)
-		obj, _ := row.(map[string]any)
+		obj := object(row)
 		switch {
 		case ClassifyHookEntry(obj, ctx) != HookCommandOther:
 			r.addManaged(f)
-		case !rowDisabled && commandMatchesConflictKeywords(command, policy):
+		case !rowDisabled && commandMatchesConflictKeywords(command, r.policy):
 			r.addConflict(f)
 		default:
 			r.UnrelatedCount++
@@ -370,7 +342,7 @@ func (r *ConflictReport) scanHookRows(path string, value any, ctx HookCommandCon
 	})
 }
 
-func (r *ConflictReport) scanMarkerHooks(path string, root bool, value any, policy ConflictPolicy) {
+func (r *conflictScanner) scanMarkerHooks(path string, root bool, value any) {
 	if groups, ok := value.(map[string]any); ok {
 		for _, name := range sortedKeys(groups) {
 			if !root && (name == "enabled" || name == "disabled") {
@@ -381,68 +353,74 @@ func (r *ConflictReport) scanMarkerHooks(path string, root bool, value any, poli
 			rows, ok := groups[name].([]any)
 			if !ok {
 				entry := groups[name]
-				if spec, ok := entry.(map[string]any); ok && root && isNamedHookSpec(spec) && !matchesMarkers(name, policy.ManagedMarkers) {
+				if spec, ok := entry.(map[string]any); ok && root && isNamedHookSpec(spec) && !matchesMarkers(name, r.policy.ManagedMarkers) {
 					if isDisabledEntry(r.HostKind, path, "hook", true, spec) {
 						r.UnrelatedCount++
 						continue
 					}
-					if !matchesMarkers(name, policy.ConflictKeywords) {
-						r.scanMarkerHooks(path, false, spec, policy)
+					if !matchesMarkers(name, r.policy.ConflictKeywords) {
+						r.scanMarkerHooks(path, false, spec)
 						continue
 					}
 				}
-				r.addConfigured(path, "hook", name, true, entry, policy)
+				r.addConfigured(path, "hook", name, true, entry)
 				continue
 			}
 			visitHookRows(rows, func(i int, row any, children []any, nested bool) {
 				if nested && !isDisabledEntry(r.HostKind, path, "hook", false, row) {
-					r.scanEntries(path, "hook", children, policy)
+					r.scanEntries(path, "hook", children)
 				} else {
-					r.addConfigured(path, "hook", arrayEntryName(i, row), false, row, policy)
+					r.addConfigured(path, "hook", arrayEntryName(i, row), false, row)
 				}
 			})
 		}
 		return
 	}
-	r.scanEntries(path, "hook", value, policy)
+	r.scanEntries(path, "hook", value)
 }
 
 func ScanHostConflicts(host DetectedHost, policy ConflictPolicy) (ConflictReport, error) {
-	report := ConflictReport{HostKind: host.Kind}
-	surfaces, known := hostConflictSurfaces[host.Kind]
-	if !known {
-		return report, errors.New("unknown host kind")
+	scanner := conflictScanner{
+		ConflictReport: ConflictReport{HostKind: host.Kind},
+		policy:         policy, classifyHooks: policy.HookBinaryPath != "" || usesMemlaneHookMarkers(policy.ManagedMarkers),
+	}
+	def := hostDefinitions[host.Kind]
+	if def == nil {
+		return scanner.ConflictReport, errors.New("unknown host kind")
 	}
 	var paths []string
 	if host.ProfileDir != "" {
-		for _, name := range strings.Fields(surfaces.configs) {
+		for _, name := range strings.Fields(def.conflictFiles) {
 			paths = append(paths, filepath.Join(host.ProfileDir, name))
 		}
+		hooks, state := def.hookTrustPaths(host.ProfileDir)
+		paths = append(paths, hooks...)
+		paths = append(paths, state...)
 	}
 	if host.Kind == HostCodex {
 		for _, dir := range policy.WorkspaceDirs {
-			paths = append(paths, filepath.Join(dir, ".codex", "config.toml"))
+			paths = append(paths, filepath.Join(dir, def.ProfileRelativePath, def.model.config))
 		}
 	}
 	slices.Sort(paths)
 	for _, path := range slices.Compact(paths) {
-		if err := report.scanConfig(path, policy); err != nil {
-			return report, fmt.Errorf("scan %s: %w", path, err)
+		if err := scanner.scanConfig(path); err != nil {
+			return scanner.ConflictReport, fmt.Errorf("scan %s: %w", path, err)
 		}
 	}
 	if host.ProfileDir == "" {
-		return report, nil
+		return scanner.ConflictReport, nil
 	}
-	for _, dir := range strings.Fields(surfaces.dirs) {
-		if err := report.scanDirectory(filepath.Join(host.ProfileDir, dir), surfaceNames[filepath.Base(dir)], policy); err != nil {
-			return report, err
+	for _, dir := range strings.Fields(def.conflictDirs) {
+		if err := scanner.scanDirectory(filepath.Join(host.ProfileDir, dir), surfaceNames[filepath.Base(dir)]); err != nil {
+			return scanner.ConflictReport, err
 		}
 	}
-	return report, nil
+	return scanner.ConflictReport, nil
 }
 
-func (r *ConflictReport) scanDirectory(path, surface string, policy ConflictPolicy) error {
-	dir, _, err := openParent(filepath.Join(path, "entry"))
+func (r *conflictScanner) scanDirectory(path, surface string) error {
+	dir, _, err := openParent(filepath.Join(path, "entry"), false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -463,7 +441,7 @@ func (r *ConflictReport) scanDirectory(path, surface string, policy ConflictPoli
 			}
 			disabled := r.HostKind == HostAntigravity && surface == "plugin" && r.disabledPlugins[entry.Name()]
 			r.add(ConflictFinding{HostKind: r.HostKind, Surface: surface, EntryName: entry.Name(),
-				ConfigPath: filepath.Join(path, entry.Name()), Detail: "installed " + surface, directoryEntry: true}, false, disabled, nil, policy)
+				ConfigPath: filepath.Join(path, entry.Name()), Detail: "installed " + surface, directoryEntry: true}, false, disabled, nil)
 		}
 	}
 	return nil

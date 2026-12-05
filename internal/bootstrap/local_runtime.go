@@ -3,7 +3,6 @@ package bootstrap
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -88,26 +87,14 @@ func runtimeStatusError(detail string) LocalRuntimeStatus {
 
 // OpenLocalRuntime opens the existing runtime binding for first-run activation.
 func OpenLocalRuntime(configPath, executable string) (FirstRuntime, error) {
-	config, err := loadFirstRuntimeConfig(configPath)
-	if err != nil {
-		return FirstRuntime{}, err
+	if !filepath.IsAbs(configPath) {
+		return FirstRuntime{}, errors.New("首次运行配置需要绝对路径")
 	}
-	hostHome, err := os.UserHomeDir()
+	config, err := loadWritableRuntimeConfig(configPath)
 	if err != nil {
 		return FirstRuntime{}, err
 	}
 	resources := config.ResourcesDir
-	// Older configs may only identify the current generation through graph_assets.
-	var graphPath string
-	if (resources == "" || resources == config.EngineWorkDir) && json.Unmarshal(config.GraphAssets, &graphPath) == nil {
-		installation := filepath.Dir(resources)
-		if resources == "" {
-			installation = filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(graphPath))))
-		}
-		if hash, ok := managedGraphAssetsHash(installation, graphPath); ok {
-			resources = filepath.Join(installation, "runtime-"+hash)
-		}
-	}
 	if _, ok := RuntimeHashFromDir(resources); !ok || !filepath.IsAbs(resources) {
 		return FirstRuntime{}, errors.New("已有运行配置缺少可用的资源版本")
 	}
@@ -117,9 +104,15 @@ func OpenLocalRuntime(configPath, executable string) (FirstRuntime, error) {
 	case !info.IsDir():
 		return FirstRuntime{}, errors.New("已有运行配置的资源路径不是目录")
 	}
-	prepared := FirstRuntime{ConfigPath: configPath, StoreRoot: config.Root, Resources: resources, HostHome: hostHome, Executable: executable}
-	_, err = validateFirstRuntimeLaunch(prepared)
-	return prepared, err
+	return runtimeBinding(configPath, config.Root, resources, executable)
+}
+
+func runtimeBinding(configPath, root, resources, executable string) (FirstRuntime, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return FirstRuntime{}, err
+	}
+	return FirstRuntime{ConfigPath: configPath, StoreRoot: root, Resources: resources, HostHome: home, Executable: executable}, nil
 }
 
 // PrepareLocalRuntime prepares the native store binding and bundled resources.
@@ -208,6 +201,9 @@ func startLocalRuntime(ctx context.Context, configPath, executable string, asset
 		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
 	}
 	if existing {
+		if err := checkNativeStoreLocation(config.Root); err != nil {
+			return err
+		}
 		state, err := inspectLiveLocalRuntime(ctx, configPath, config)
 		if err != nil {
 			return err

@@ -42,16 +42,14 @@ func (p *tomlParser) space(lines bool) {
 		switch p.at() {
 		case ' ', '\t', '\r':
 			p.i++
-		case '\n':
+		case '\n', '#':
 			if !lines {
 				return
 			}
-			p.i++
-		case '#':
-			if !lines {
-				return
-			}
-			for p.i < len(p.s) && p.at() != '\n' {
+			if p.at() == '#' {
+				comment, _, _ := strings.Cut(p.s[p.i:], "\n")
+				p.i += len(comment)
+			} else {
 				p.i++
 			}
 		default:
@@ -134,11 +132,11 @@ func (p *tomlParser) key() ([]string, error) {
 		start := p.i
 		var key string
 		if p.at() == '"' || p.at() == '\'' {
-			value, err := p.quoted(false)
+			var err error
+			key, err = p.quoted(false)
 			if err != nil {
 				return nil, err
 			}
-			key = value
 		} else {
 			for isBareKey(p.at()) {
 				p.i++
@@ -178,11 +176,8 @@ func (p *tomlParser) value(depth int) (any, error) {
 		p.i++
 	}
 	raw := p.s[start:p.i]
-	switch raw {
-	case "true":
-		return true, nil
-	case "false":
-		return false, nil
+	if raw == "true" || raw == "false" {
+		return raw == "true", nil
 	}
 	n := strings.ReplaceAll(raw, "_", "")
 	base := 10
@@ -213,19 +208,28 @@ func (p *tomlParser) arrayValue(depth int) (any, error) {
 	return items, err
 }
 
+func (p *tomlParser) assignment(table map[string]any, keys []string, depth int) (start int, err error) {
+	if !p.take('=') {
+		return 0, errTOML
+	}
+	p.space(false)
+	start = p.i
+	item, err := p.value(depth)
+	if err != nil || !putTOML(table, keys, item) {
+		return 0, errTOML
+	}
+	return start, nil
+}
+
 func (p *tomlParser) inlineValue(depth int) (any, error) {
 	table := map[string]any{}
 	err := p.collection('}', false, func() error {
 		keys, err := p.key()
-		if err != nil || !p.take('=') {
-			return errTOML
+		if err != nil {
+			return err
 		}
-		p.space(false)
-		item, err := p.value(depth + 1)
-		if err != nil || !putTOML(table, keys, item) {
-			return errTOML
-		}
-		return nil
+		_, err = p.assignment(table, keys, depth+1)
+		return err
 	})
 	return table, err
 }
@@ -234,10 +238,7 @@ func (p *tomlParser) inlineValue(depth int) (any, error) {
 func (p *tomlParser) collection(end byte, multiline bool, entry func() error) error {
 	p.i++
 	p.space(multiline)
-	if p.take(end) {
-		return nil
-	}
-	for {
+	for !p.take(end) {
 		if err := entry(); err != nil {
 			return err
 		}
@@ -249,10 +250,11 @@ func (p *tomlParser) collection(end byte, multiline bool, entry func() error) er
 			return errTOML
 		}
 		p.space(multiline)
-		if multiline && p.take(end) {
-			return nil
+		if !multiline && p.at() == end {
+			return errTOML
 		}
 	}
+	return nil
 }
 
 func tomlTable(root map[string]any, path []string) map[string]any {
@@ -302,11 +304,15 @@ func parseTOML(data []byte) (map[string]any, []tomlEntry, error) {
 		if p.i == len(p.s) {
 			return doc, entries, nil
 		}
-		line := strings.LastIndexByte(p.s[:p.i], '\n') + 1
-		if p.take('[') {
-			array := p.take('[')
-			keys, err := p.key()
-			if err != nil || !p.take(']') || array && !p.take(']') {
+		entry := tomlEntry{line: strings.LastIndexByte(p.s[:p.i], '\n') + 1}
+		entry.table = p.take('[')
+		array := entry.table && p.take('[')
+		keys, err := p.key()
+		if err != nil {
+			return nil, nil, errTOML
+		}
+		if entry.table {
+			if !p.take(']') || array && !p.take(']') {
 				return nil, nil, errTOML
 			}
 			for len(arrayStack) > 0 {
@@ -343,20 +349,16 @@ func parseTOML(data []byte) (map[string]any, []tomlEntry, error) {
 				at = len(parent.keys)
 			}
 			path = append(path, keys[at:]...)
-			entries = append(entries, tomlEntry{path: path, line: line, end: p.i, table: true})
+			entry.path = path
 		} else {
-			keys, err := p.key()
-			if err != nil || !p.take('=') {
+			entry.value, err = p.assignment(current, keys, 0)
+			if err != nil {
 				return nil, nil, errTOML
 			}
-			p.space(false)
-			valueStart := p.i
-			value, err := p.value(0)
-			if err != nil || !putTOML(current, keys, value) {
-				return nil, nil, errTOML
-			}
-			entries = append(entries, tomlEntry{path: append(slices.Clone(path), keys...), line: line, value: valueStart, end: p.i})
+			entry.path = append(slices.Clone(path), keys...)
 		}
+		entry.end = p.i
+		entries = append(entries, entry)
 		p.space(false)
 		if p.i < len(p.s) && p.at() != '\n' && p.at() != '#' {
 			return nil, nil, errTOML

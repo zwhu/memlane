@@ -58,12 +58,9 @@ func (e hookEdit) grouped(doc object, remove bool) error {
 			return err
 		}
 	}
-	installEvents := groupedEvents
-	if e.host == HostTraeIDE {
-		installEvents = ideEvents
-	}
-	if remove {
-		installEvents = nil
+	var installEvents []string
+	if !remove {
+		installEvents = hostSpecs[e.host].events
 	}
 	_, err := e.events(groups, "", installEvents)
 	return err
@@ -104,7 +101,7 @@ func (e hookEdit) antigravity(doc object, remove bool) error {
 		}
 		var events []string
 		if name == "memlane" && !remove {
-			events = antigravityEvents
+			events = hostSpecs[e.host].events
 		}
 		changed, err := e.events(group, name, events)
 		if err != nil {
@@ -124,7 +121,7 @@ func (e hookEdit) antigravity(doc object, remove bool) error {
 		return nil
 	}
 	doc["memlane"] = object{}
-	_, err := e.events(doc["memlane"].(object), "memlane", antigravityEvents)
+	_, err := e.events(doc["memlane"].(object), "memlane", hostSpecs[e.host].events)
 	return err
 }
 
@@ -210,7 +207,7 @@ func (e hookEdit) command(event string) object {
 		command += " --profile " + shellWord(profileArg)
 	}
 	row := object{"type": "command", "command": command}
-	if e.host == HostCodex || e.host == HostTraeX {
+	if hostSpecs[e.host].statusMessages {
 		putString(row, "statusMessage", hookStatusMessages[event])
 	}
 	if e.host != HostAntigravity {

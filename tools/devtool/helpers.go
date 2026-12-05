@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -27,26 +29,28 @@ func commandExit(err error, signalBase int) (int, error) {
 	if !errors.As(err, &exit) {
 		return 1, err
 	}
-	if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-		if signalBase == 0 {
-			return -int(status.Signal()), nil
-		}
-		return signalBase + int(status.Signal()), nil
+	status, ok := exit.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() {
+		return exit.ExitCode(), nil
 	}
-	return exit.ExitCode(), nil
+	if signalBase == 0 {
+		return -int(status.Signal()), nil
+	}
+	return signalBase + int(status.Signal()), nil
 }
 
 func reportError(output io.Writer, err error) int {
 	if err != nil {
-		fmt.Fprintln(output, err)
-		return 1
+		return printError(output, 1, err)
 	}
 	return 0
 }
 
-func encodeReceipt(output io.Writer, report any, escapeHTML bool) error {
-	return encodeJSON(output, report, "  ", escapeHTML)
+func printError(output io.Writer, code int, err error) int {
+	fmt.Fprintln(output, err)
+	return code
 }
+
 func encodeJSON(output io.Writer, report any, indent string, escapeHTML bool) error {
 	encoder := json.NewEncoder(output)
 	encoder.SetIndent("", indent)
@@ -55,11 +59,11 @@ func encodeJSON(output io.Writer, report any, indent string, escapeHTML bool) er
 }
 
 func writeReceipt(path string, report any) error {
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
+	var data bytes.Buffer
+	if err := encodeJSON(&data, report, "  ", true); err != nil {
 		return err
 	}
-	return writeChanged(path, append(data, '\n'))
+	return writeChanged(path, data.Bytes())
 }
 
 func optionalDirectory(dir string) (bool, error) {
@@ -77,11 +81,7 @@ func readOptionalDir(dir string) ([]os.DirEntry, error) {
 	return os.ReadDir(dir)
 }
 
-func resolvePath(path string, bestEffort bool) (string, error) {
-	prefix, suffix, err := resolvePrefix(path, bestEffort)
-	return filepath.Join(prefix, suffix), err
-}
-
+// resolvePrefix resolves symlinks in the deepest existing prefix of a path.
 func resolvePrefix(path string, bestEffort bool) (string, string, error) {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
@@ -152,12 +152,12 @@ func inRepo(run func(string) int) int {
 	return run(root)
 }
 
-func readJSON(path string, value any) error {
+func readJSON(path string, value any) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return json.Unmarshal(data, value)
+	return data, json.Unmarshal(data, value)
 }
 
 func verifiedOutput(cmd *exec.Cmd, failure string) (string, error) {
@@ -169,10 +169,23 @@ func verifiedOutput(cmd *exec.Cmd, failure string) (string, error) {
 }
 
 func writeCommandReport(output, stderr io.Writer, data any, escapeHTML bool, code int) int {
-	if err := encodeReceipt(output, data, escapeHTML); err != nil {
+	if err := encodeJSON(output, data, "  ", escapeHTML); err != nil {
 		return reportError(stderr, err)
 	}
 	return code
+}
+
+func copyExclusive(path string, mode os.FileMode, source io.Reader, joinErrors bool) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(file, source)
+	closeErr := file.Close()
+	if joinErrors {
+		return errors.Join(copyErr, closeErr)
+	}
+	return cmp.Or(copyErr, closeErr)
 }
 
 func missingPath(path string) bool {

@@ -2,6 +2,7 @@ package agents
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -26,13 +27,9 @@ const (
 	fileReadFlags      = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOFOLLOW | unix.O_CLOEXEC
 )
 
-// openParent walks every component without following symlinks. On macOS,
-// start at the canonical system aliases for its standard temporary paths.
-func openParent(path string) (*os.File, string, error) {
-	return openParentWithCreation(path, false)
-}
-
-func openParentWithCreation(path string, create bool) (*os.File, string, error) {
+// openParent walks every component without following symlinks, starting at
+// the canonical system path for standard macOS temporary directory aliases.
+func openParent(path string, create bool) (*os.File, string, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, "", err
@@ -63,10 +60,10 @@ func openParentWithCreation(path string, create bool) (*os.File, string, error) 
 	return os.NewFile(uintptr(fd), filepath.Dir(path)), parts[len(parts)-1], nil
 }
 
-func openRegular(path string) (*os.File, error) {
-	dir, name, err := openParent(path)
+func openRegular(path string) (*os.File, os.FileInfo, error) {
+	dir, name, err := openParent(path, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer dir.Close()
 	return targetAt(dir, name)
@@ -76,16 +73,12 @@ func SafeReadFile(path string, maxBytes int64) ([]byte, error) {
 	if maxBytes < 0 || maxBytes == math.MaxInt64 {
 		return nil, errors.New("invalid file limit")
 	}
-	f, err := openRegular(path)
+	f, info, err := openRegular(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	return readBounded(f, maxBytes, st.Size(), errors.New("file exceeds limit"))
+	return readBounded(f, maxBytes, info.Size(), errors.New("file exceeds limit"))
 }
 
 // A negative size indicates that the caller only needs the bounded read.
@@ -116,10 +109,22 @@ func readConfig[T any](path string, limit int64, parse func([]byte) (T, error)) 
 	return parse(raw)
 }
 
+func configParser(path string, jsonParser func([]byte) (map[string]any, error)) func([]byte) (map[string]any, error) {
+	if filepath.Ext(path) == ".toml" {
+		return ParseTOML
+	}
+	return jsonParser
+}
+
 func jsonConfig[T any](raw []byte) (T, error) {
 	var value T
 	err := json.Unmarshal(raw, &value)
 	return value, err
+}
+
+func object(value any) map[string]any {
+	result, _ := value.(map[string]any)
+	return result
 }
 
 type EditPreview struct {
@@ -139,27 +144,24 @@ func previewEdit(path string, before, after []byte, summary string) EditPreview 
 	return EditPreview{path, a, b, before, after, a != b, summary}
 }
 
-var editMu sync.Mutex
+var (
+	editMu          sync.Mutex
+	errStalePreview = errors.New("edit preview is stale")
+)
 
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	editMu.Lock()
 	defer editMu.Unlock()
-	return atomicWriteFile(path, data, perm, "", 0)
-}
-
-func atomicWriteFile(path string, data []byte, perm os.FileMode, expected string, limit int64) error {
-	dir, name, err := openParent(path)
+	dir, name, err := openParent(path, false)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	return atomicWriteFileAt(dir, name, data, perm, expected, limit, false)
+	return atomicWriteFileAt(dir, name, data, perm, "", 0, false)
 }
 
 func atomicWriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode, expected string, limit int64, create bool) error {
-	if perm == 0 {
-		perm = 0o600
-	}
+	perm = cmp.Or(perm, 0o600)
 	if err := checkWriteTarget(dir, name); err != nil {
 		return err
 	}
@@ -190,7 +192,7 @@ func atomicWriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode,
 			return err
 		}
 		if digest(current) != expected {
-			return errors.New("edit preview is stale")
+			return errStalePreview
 		}
 	} else if err := checkWriteTarget(dir, name); err != nil {
 		return err
@@ -209,24 +211,22 @@ func ApplyEditPreview(preview EditPreview, perm os.FileMode) error {
 	if digest(preview.Before) != preview.BeforeSHA256 || digest(preview.After) != preview.AfterSHA256 {
 		return fmt.Errorf("invalid edit preview")
 	}
-	if preview.Before == nil && preview.Changed {
-		dir, name, err := openParentWithCreation(preview.Path, true)
+	limit := int64(max(configLimit, len(preview.Before)))
+	create := preview.Before == nil && preview.Changed
+	if create || preview.BeforeSHA256 != preview.AfterSHA256 {
+		dir, name, err := openParent(preview.Path, create)
 		if err != nil {
 			return err
 		}
 		defer dir.Close()
-		return atomicWriteFileAt(dir, name, preview.After, perm, "", 0, true)
-	}
-	limit := int64(max(configLimit, len(preview.Before)))
-	if preview.BeforeSHA256 != preview.AfterSHA256 {
-		return atomicWriteFile(preview.Path, preview.After, perm, preview.BeforeSHA256, limit)
+		return atomicWriteFileAt(dir, name, preview.After, perm, preview.BeforeSHA256, limit, create)
 	}
 	current, err := SafeReadFile(preview.Path, limit)
 	if err != nil {
 		return err
 	}
 	if digest(current) != preview.BeforeSHA256 {
-		return errors.New("edit preview is stale")
+		return errStalePreview
 	}
 	return nil
 }
@@ -234,7 +234,7 @@ func ApplyEditPreview(preview EditPreview, perm os.FileMode) error {
 func RemoveReviewedFile(path string, before []byte) error {
 	editMu.Lock()
 	defer editMu.Unlock()
-	dir, name, err := openParent(path)
+	dir, name, err := openParent(path, false)
 	if err != nil {
 		return err
 	}
@@ -244,7 +244,7 @@ func RemoveReviewedFile(path string, before []byte) error {
 		return err
 	}
 	if !bytes.Equal(current, before) {
-		return errors.New("edit preview is stale")
+		return errStalePreview
 	}
 	return unix.Unlinkat(int(dir.Fd()), name, 0)
 }
@@ -264,25 +264,27 @@ func splitPath(path string) []string {
 	return strings.FieldsFunc(path, func(r rune) bool { return r == filepath.Separator })
 }
 
-func targetAt(dir *os.File, name string) (*os.File, error) {
+var errRegularFile = errors.New("regular file required")
+
+func targetAt(dir *os.File, name string) (*os.File, os.FileInfo, error) {
 	fd, err := unix.Openat(int(dir.Fd()), name, fileReadFlags, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	f := os.NewFile(uintptr(fd), name)
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		f.Close()
-		if err != nil {
-			return nil, err
+		if err == nil {
+			err = errRegularFile
 		}
-		return nil, errors.New("regular file required")
+		return nil, nil, err
 	}
-	return f, nil
+	return f, info, nil
 }
 
 func checkWriteTarget(dir *os.File, name string) error {
-	f, err := targetAt(dir, name)
+	f, _, err := targetAt(dir, name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -293,12 +295,12 @@ func checkWriteTarget(dir *os.File, name string) error {
 }
 
 func readWriteTarget(dir *os.File, name string, limit int64) ([]byte, error) {
-	f, err := targetAt(dir, name)
+	f, _, err := targetAt(dir, name)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return readBounded(f, limit, -1, errors.New("edit preview is stale"))
+	return readBounded(f, limit, -1, errStalePreview)
 }
 
 func createEditTemp(dir *os.File) (*os.File, error) {
@@ -334,11 +336,15 @@ func DeleteKey(table []string, key string) TOMLChange {
 }
 func DeleteTable(table []string) TOMLChange { return TOMLChange{TablePath: table, Delete: true} }
 
+func quoteTOML(key string) string {
+	raw, _ := json.Marshal(key)
+	return string(raw)
+}
+
 func tomlKey(path []string) string {
 	quoted := make([]string, len(path))
 	for i, key := range path {
-		raw, _ := json.Marshal(key)
-		quoted[i] = string(raw)
+		quoted[i] = quoteTOML(key)
 	}
 	return strings.Join(quoted, ".")
 }
@@ -352,7 +358,7 @@ func tomlValue(value any) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			parts = append(parts, tomlKey([]string{key})+" = "+encoded)
+			parts = append(parts, quoteTOML(key)+" = "+encoded)
 		}
 		return "{" + strings.Join(parts, ", ") + "}", nil
 	case []any:
@@ -457,7 +463,7 @@ func applyTOMLChange(data string, change TOMLChange) (string, error) {
 	if insert > 0 && data[insert-1] != '\n' {
 		header = "\n" + header
 	}
-	return applySpans(data, []spanEdit{{insert, insert, header + tomlKey([]string{change.Key}) + " = " + encoded + "\n"}}), nil
+	return applySpans(data, []spanEdit{{insert, insert, header + quoteTOML(change.Key) + " = " + encoded + "\n"}}), nil
 }
 
 func PreviewTOMLEdit(path string, edits []TOMLChange, summary string) (EditPreview, error) {

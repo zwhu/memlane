@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -273,6 +274,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 		{"--cli"}, {"--cli", "unknown"}, {"--cli", "-AppleLanguages"}, {"doctor", "--unknown"}, {"doctor", "garbage"},
 		{"--cli", "install", "--plan"}, {"--cli", "__install-worker"}, {"start", "--plan"}, {"start", "--python", "/usr/bin/python3"}, {"start", "--config", "relative"},
 		{"repair", "bogus"}, {"repair"}, {"repair", "stale-owner", "stale-daemon"}, {"repair", "pending-ops", "--apply"},
+		{"repair", "upgrade", "--dry-run"},
 		{"connect", "--agent", "bogus"}, {"connect"}, {"connect", "--agent", "pi", "--phase", "bogus"},
 		{"connect", "--agent", "pi", "--phase", "select-env", "--profile", "/synthetic/profile", "--apply"},
 		{"connect", "--agent", "pi", "--phase", "allow-capture", "--reviewed-sha", testSHA, "--apply"},
@@ -323,6 +325,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 	for _, args := range [][]string{{"version", "--json"}, {"--version"}, {"help"}, {"--help", "--json"}, {"-h"}} {
 		e := f.command(ExitOK, args...)
 		failIf(t, e.Capabilities == nil || len(e.Capabilities.ExitCodes) != 8 || e.App.BundledRuntimeHash != f.owner.RunningRuntimeHash || e.App.Version != DefaultVersion, "incomplete version/help manifest: %+v", e)
+		failIf(t, slices.Contains(e.Capabilities.RepairTargets, "upgrade"), "manifest advertises the retired upgrade repair")
 	}
 }
 
@@ -409,8 +412,6 @@ func TestTier0StrictlyReadOnly(t *testing.T) {
 func TestCLIOutputNeverLeaksSecrets(t *testing.T) {
 	f := newFixture(t)
 	canary := "canarysecret9f8e7d6c5b4a3210"
-	receiptCanary := "upgrade-receipt-error-canary"
-	f.owner.UpgradeReceiptError = receiptCanary
 	sk := "sk-secret-0123456789abcdef"
 	proxy := "http://user:" + canary + "@127.0.0.1:8888"
 	privatePath := "/tmp/.local/daily/owner.token"
@@ -446,7 +447,7 @@ func TestCLIOutputNeverLeaksSecrets(t *testing.T) {
 	} {
 		out := f.rawCommand(tc.code, tc.args)
 		failIf(t, tc.args[0] == "doctor" && len(out.Artifacts.LogTail) != 1, "doctor did not include the bounded redacted log")
-		for _, forbidden := range []string{canary, receiptCanary, sk, testToken, ".local/", proxy, "hooks.json"} {
+		for _, forbidden := range []string{canary, sk, testToken, ".local/", proxy, "hooks.json"} {
 			failIf(t, strings.Contains(out.raw, forbidden), "secret material leaked for %s", tc.args[0])
 		}
 	}
@@ -485,41 +486,6 @@ func TestSafePathCanonicalizesMacOSSystemAliases(t *testing.T) {
 	if _, err := resolveSafePath(temp + "/nul\x00"); !errors.Is(err, errUnsafePath) {
 		t.Fatalf("NUL was not rejected: %v", err)
 	}
-}
-
-func TestDoctorAndRepairUpgradeDryRunApply(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-
-	retiredDir := filepath.Join(f.root, "installation", "runtime-aaaaaaaaaaaaaaaa")
-	requireNoError(t, os.MkdirAll(retiredDir, 0o700))
-
-	// 1. doctor surfaces legacy_upgrade_artifacts_present and points to repair upgrade --dry-run.
-	doc := f.command(ExitActionRequired, "doctor")
-	failIf(t, !hasBlocker(doc, "legacy_upgrade_artifacts_present"), "expected legacy_upgrade_artifacts_present blocker, got %+v", doc.Blockers)
-	failIf(t, doc.Artifacts.UpgradeCleanup == nil || len(doc.Artifacts.UpgradeCleanup.RetiredRuntimeDirs) != 1, "unexpected doctor upgrade summary: %+v", doc.Artifacts.UpgradeCleanup)
-
-	// 2. repair upgrade --dry-run returns reviewed_sha, install/cleanup/preserved manifest, and apply action.
-	dry := f.command(ExitActionRequired, "repair", "upgrade", "--dry-run")
-	failIf(t, dry.Artifacts.ReviewedSHA == "" || dry.Artifacts.UpgradeCleanup == nil || !dry.Artifacts.UpgradeCleanup.NeedsCleanup, "unexpected repair upgrade dry-run: %+v", dry.Artifacts)
-	failIf(t, len(dry.Artifacts.UpgradeCleanup.InstallItems) == 0 || len(dry.Artifacts.UpgradeCleanup.PreservedItems) == 0, "expected manifest lists in dry-run output: %+v", dry.Artifacts.UpgradeCleanup)
-	rawJSON, _ := json.Marshal(dry)
-	failIf(t, strings.Contains(string(rawJSON), retiredDir), "upgrade cleanup preview leaked full local path: %s", rawJSON)
-
-	// 3. Stale SHA fails closed with ExitPreflightBlocked.
-	bad := f.command(ExitPreflightBlocked, "repair", "upgrade", "--apply", "--reviewed-sha", "stale-sha")
-	failIf(t, !hasBlocker(bad, "reviewed_sha_mismatch"), "expected reviewed_sha_mismatch blocker, got %+v", bad.Blockers)
-
-	// 4. Matching SHA applies cleanly and clears artifacts.
-	applied := f.command(ExitOK, "repair", "upgrade", "--apply", "--reviewed-sha", dry.Artifacts.ReviewedSHA)
-	failIf(t, applied.Artifacts.UpgradeCleanup == nil || !applied.Artifacts.UpgradeCleanup.Applied || len(applied.Artifacts.UpgradeCleanup.RemovedRuntimeDirs) != 1, "unexpected apply summary: %+v", applied.Artifacts.UpgradeCleanup)
-	if _, err := os.Stat(retiredDir); !os.IsNotExist(err) {
-		t.Fatalf("expected retired dir removed, got %v", err)
-	}
-
-	// 5. Subsequent repair upgrade --dry-run reports clean (ExitOK, NeedsCleanup=false).
-	clean := f.command(ExitOK, "repair", "upgrade", "--dry-run")
-	failIf(t, clean.Artifacts.UpgradeCleanup == nil || clean.Artifacts.UpgradeCleanup.NeedsCleanup, "expected clean state after apply, got %+v", clean.Artifacts.UpgradeCleanup)
 }
 
 func requireNoError(t *testing.T, err error) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,14 +54,14 @@ func firstEnv(env func(string) string, names []string) string {
 }
 
 func CurrentSessionModel(kind, home string, environ func(string) string) (*SessionModel, error) {
-	names := []string{"CODEX_THREAD_ID", "CODEX_SESSION_ID"}
-	if kind == HostTraeX {
-		names = []string{"TRAE_THREAD_ID", "TRAE_SESSION_ID", "CODEX_THREAD_ID"}
-		home = filepath.Join(home, "cli")
-	} else if kind != HostCodex {
+	def := hostDefinitions[kind]
+	if def == nil || len(def.model.sessionEnv) == 0 {
 		return nil, nil
 	}
-	identity := firstEnv(environ, names)
+	if def.model.sessionDir != "" {
+		home = filepath.Join(home, def.model.sessionDir)
+	}
+	identity := firstEnv(environ, def.model.sessionEnv)
 	if identity == "" || utf8.RuneCountInString(identity) > 128 {
 		return nil, nil
 	}
@@ -71,27 +72,28 @@ func CurrentSessionModel(kind, home string, environ func(string) string) (*Sessi
 	if err != nil {
 		return nil, agentError("agent_session_state_unavailable")
 	}
-	for i := len(list) - 1; i >= 0; i-- {
-		name := list[i].Name()
-		if !strings.HasPrefix(name, "state_") || !strings.HasSuffix(name, ".sqlite") {
+	for _, entry := range slices.Backward(list) {
+		name := entry.Name()
+		if _, ok := stateDBVersion(name); !ok {
 			continue
 		}
 		session, err := lookupSession(filepath.Join(home, name), identity)
 		if err != nil {
 			return nil, agentError("agent_session_state_unavailable")
 		}
-		if session != nil {
-			if session.Model == "" {
-				return nil, agentError("agent_session_model_unavailable")
-			}
-			return session, nil
+		if session == nil {
+			continue
 		}
+		if session.Model == "" {
+			return nil, agentError("agent_session_model_unavailable")
+		}
+		return session, nil
 	}
 	return nil, nil
 }
 
 func sqliteSessionPath(path string) (string, bool, error) {
-	f, err := openRegular(path)
+	f, _, err := openRegular(path)
 	if err != nil {
 		return "", false, err
 	}
@@ -118,7 +120,7 @@ func sqliteSessionPath(path string) (string, bool, error) {
 func hasSessionSidecars(path string) (bool, error) {
 	present := false
 	for _, suffix := range []string{"-wal", "-shm"} {
-		sidecar, err := openRegular(path + suffix)
+		sidecar, _, err := openRegular(path + suffix)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -161,11 +163,14 @@ func lookupSession(path, identity string) (*SessionModel, error) {
 		values := map[string]string{}
 		for i, name := range fields {
 			if cells[i+1].Valid {
+				if name == "reasoning_effort" {
+					name = "model_reasoning_effort"
+				}
 				values[name] = cells[i+1].String
 			}
 		}
 		return &SessionModel{Model: values["model"], Provider: values["model_provider"], SessionID: identity,
-			ReasoningEffort: values["reasoning_effort"], ServiceTier: values["service_tier"], fields: values}, nil
+			ReasoningEffort: values["model_reasoning_effort"], ServiceTier: values["service_tier"], fields: values}, nil
 	})
 }
 
@@ -189,42 +194,38 @@ func sessionColumns(db *sql.DB) ([]string, error) {
 
 func ReadModelDefaults(kind, home string, opts ModelDefaultsOptions) (ModelDefaults, error) {
 	invalid := agentError("agent_default_model_unavailable")
-	out := ModelDefaults{Source: "agent_config"}
-	var doc map[string]any
-	var err error
-	switch kind {
-	case HostCodex, HostTraeX:
-		name := "config.toml"
-		out.Provider = "openai"
-		if kind == HostTraeX {
-			name = "traecli.toml"
-			out.Provider = "trae"
-		}
-		doc, err = readConfig(filepath.Join(home, name), configLimit, ParseTOML)
-		if err != nil {
-			return ModelDefaults{}, invalid
-		}
+	def := hostDefinitions[kind]
+	if def == nil || def.model.config == "" {
+		return ModelDefaults{}, agentError("unsupported_generation_bridge")
+	}
+	spec := def.model
+	out := ModelDefaults{Source: "agent_config", Provider: spec.provider}
+	toml := len(spec.sessionEnv) > 0
+	path := filepath.Join(home, spec.config)
+	if kind == HostAntigravity {
+		path = agySettings(home)
+	}
+	doc, err := readConfig(path, configLimit, configParser(path, jsonConfig[map[string]any]))
+	if err != nil || doc == nil {
+		return ModelDefaults{}, invalid
+	}
+	if toml {
 		if value := doc["profile"]; value != nil && value != "" {
 			profile, ok := value.(string)
-			profiles, _ := doc["profiles"].(map[string]any)
-			selected, found := profiles[profile].(map[string]any)
-			if !ok || !found {
+			profiles := object(doc["profiles"])
+			selected := object(profiles[profile])
+			if !ok || selected == nil {
 				return ModelDefaults{}, invalid
 			}
-			for k, v := range selected {
-				doc[k] = v
-			}
+			maps.Copy(doc, selected)
 		}
 		session, err := CurrentSessionModel(kind, home, opts.Environ)
 		if err != nil {
 			return ModelDefaults{}, err
 		}
 		if session != nil {
-			for k, v := range session.fields {
-				if k == "reasoning_effort" {
-					k = "model_reasoning_effort"
-				}
-				doc[k] = v
+			for key, value := range session.fields {
+				doc[key] = value
 			}
 			out.Source, out.SessionID = "agent_session", session.SessionID
 		}
@@ -237,31 +238,18 @@ func ReadModelDefaults(kind, home string, opts ModelDefaultsOptions) (ModelDefau
 		if out.ServiceTier, err = optionalScalar(doc, "service_tier"); err != nil {
 			return ModelDefaults{}, err
 		}
-	case HostPi, HostAntigravity:
-		path := filepath.Join(home, "settings.json")
-		if kind == HostAntigravity {
-			path = agySettings(home)
+	} else if kind == HostPi {
+		out.Provider, _ = doc["defaultProvider"].(string)
+		if out.Provider != "deepseek" && out.Provider != "ollama" {
+			return ModelDefaults{}, agentError("pi_provider_schema_unsupported")
 		}
-		doc, err = readConfig(path, configLimit, jsonConfig[map[string]any])
-		if err != nil || doc == nil {
-			return ModelDefaults{}, invalid
+		if out.ThinkingLevel, err = optionalScalar(doc, "defaultThinkingLevel"); err != nil {
+			return ModelDefaults{}, err
 		}
-		if kind == HostPi {
-			out.Provider, _ = doc["defaultProvider"].(string)
-			if out.Provider != "deepseek" && out.Provider != "ollama" {
-				return ModelDefaults{}, agentError("pi_provider_schema_unsupported")
-			}
-			if out.ThinkingLevel, err = optionalScalar(doc, "defaultThinkingLevel"); err != nil {
-				return ModelDefaults{}, err
-			}
-			doc["model"] = doc["defaultModel"]
-		} else {
-			out.Provider, out.ConfigurationSource = "google", "agy_cli_settings"
-		}
-	default:
-		return ModelDefaults{}, agentError("unsupported_generation_bridge")
+	} else {
+		out.ConfigurationSource = "agy_cli_settings"
 	}
-	if out.Model, _ = doc["model"].(string); !validScalar(out.Model, 200) {
+	if out.Model, _ = doc[spec.modelKey].(string); !validScalar(out.Model, 200) {
 		return ModelDefaults{}, invalid
 	}
 	return out, nil
@@ -284,7 +272,7 @@ func validScalar(value string, limit int) bool {
 }
 
 func agySettings(home string) string {
-	return filepath.Join(filepath.Dir(home), "antigravity-cli", "settings.json")
+	return filepath.Join(filepath.Dir(home), hostDefinitions[HostAntigravity].model.config)
 }
 
 type BridgeRuntimeInfo struct{ Kind, Executable, LauncherDir, Home, AuthHome, AuthFile string }
@@ -306,27 +294,25 @@ func CheckBridgeRuntime(kind, executable, home string, opts ModelDefaultsOptions
 	if err != nil {
 		return BridgeRuntimeInfo{}, invalid
 	}
-	if st, err := os.Stat(home); err != nil || !st.IsDir() {
+	if !isDirectory(home) {
 		return BridgeRuntimeInfo{}, invalid
 	}
 	result := BridgeRuntimeInfo{Kind: kind, Executable: executable, LauncherDir: launcherDir, Home: home, AuthHome: home}
-	switch kind {
-	case HostCodex, HostPi:
-		result.AuthFile = filepath.Join(home, "auth.json")
-	case HostTraeX:
-		result.AuthFile = filepath.Join(home, "cli", "auth.json")
-	case HostAntigravity:
-		_, err := ReadModelDefaults(kind, home, opts)
-		return result, err
-	default:
+	def := hostDefinitions[kind]
+	if def == nil || def.model.config == "" {
 		return BridgeRuntimeInfo{}, agentError("unsupported_generation_bridge")
 	}
-	f, err := openRegular(result.AuthFile)
+	if def.model.authFile == "" {
+		_, err := ReadModelDefaults(kind, home, opts)
+		return result, err
+	}
+	result.AuthFile = filepath.Join(home, def.model.authFile)
+	f, info, err := openRegular(result.AuthFile)
 	if err != nil {
 		return BridgeRuntimeInfo{}, invalid
 	}
 	defer f.Close()
-	if st, err := f.Stat(); err != nil || st.Mode().Perm()&0o077 != 0 {
+	if info.Mode().Perm()&0o077 != 0 {
 		return BridgeRuntimeInfo{}, invalid
 	}
 	return result, nil

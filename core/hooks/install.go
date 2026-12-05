@@ -76,7 +76,8 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	if host == "" || !filepath.IsAbs(opts.ProfileDir) {
 		return result, errors.New("invalid host or profile directory")
 	}
-	kind := discoveryHost(host)
+	spec := hostSpecs[host]
+	kind := cmp.Or(spec.discoveryKind, host)
 	policy := DefaultConflictPolicy(opts.BinaryPath)
 	if opts.ConflictPolicy != nil {
 		policy = *opts.ConflictPolicy
@@ -126,11 +127,7 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 			return edit.grouped(doc, removeFromFile)
 		}))
 	}
-	path := filepath.Join(opts.ProfileDir, "hooks.json")
-	if host == HostTraeX {
-		path = filepath.Join(opts.ProfileDir, "cli", "hooks.json")
-	}
-	err = editHooks(path, remove)
+	err = editHooks(filepath.Join(opts.ProfileDir, spec.hooksFile), remove)
 	if err == nil && host == HostTraeX {
 		err = editHooks(filepath.Join(opts.ProfileDir, "hooks.json"), true)
 	}
@@ -142,13 +139,9 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	}
 	switch host {
 	case HostCodex, HostTraeX:
-		name := "config.toml"
-		if host == HostTraeX {
-			name = "traecli.toml"
-		}
-		err = add(tomlPreview(filepath.Join(opts.ProfileDir, name), host, opts, remove))
+		err = add(tomlPreview(filepath.Join(opts.ProfileDir, spec.mcpFile), host, opts, remove))
 	case HostAntigravity:
-		err = editMCP(filepath.Join(opts.ProfileDir, "mcp_config.json"))
+		err = editMCP(filepath.Join(opts.ProfileDir, spec.mcpFile))
 		if err == nil && !remove {
 			err = add(antigravityLegacyPluginPreview(opts.ProfileDir))
 		}
@@ -218,14 +211,7 @@ func antigravityLegacyPluginPreview(profileDir string) (agents.EditPreview, erro
 		}
 	}
 	configPath := filepath.Join(profileDir, "config.json")
-	if _, err := agents.SafeReadFile(configPath, 1<<20); errors.Is(err, os.ErrNotExist) {
-		if len(installedDirs) == 0 {
-			return agents.EditPreview{}, nil
-		}
-	} else if err != nil {
-		return agents.EditPreview{}, err
-	}
-	return jsonPreview(configPath, false, func(doc object) error {
+	return jsonPreview(configPath, len(installedDirs) == 0, func(doc object) error {
 		plugins, err := configGroup(doc, "plugins", len(installedDirs) > 0)
 		if err != nil || plugins == nil {
 			return err
@@ -250,22 +236,19 @@ func managedServer(entry any) bool {
 	return server["_memlane_managed"] == marker || server["managed_by"] == "memlane"
 }
 
-func jsonPreview(path string, remove bool, mutate func(object) error) (agents.EditPreview, error) {
-	_, err := agents.SafeReadFile(path, 1<<20)
-	if errors.Is(err, os.ErrNotExist) {
-		if remove {
-			return agents.EditPreview{}, nil
-		}
-		doc := object{}
-		if err := mutate(doc); err != nil {
-			return agents.EditPreview{}, err
-		}
-		return formattedJSONPreview(path, nil, doc, "add managed Memlane integration")
+func jsonPreview(path string, skipMissing bool, mutate func(object) error) (agents.EditPreview, error) {
+	preview, err := agents.PreviewJSONEdit(path, mutate, "edit managed Memlane integration")
+	if !errors.Is(err, os.ErrNotExist) {
+		return preview, err
 	}
-	if err != nil {
+	if skipMissing {
+		return agents.EditPreview{}, nil
+	}
+	doc := object{}
+	if err := mutate(doc); err != nil {
 		return agents.EditPreview{}, err
 	}
-	return agents.PreviewJSONEdit(path, mutate, "edit managed Memlane integration")
+	return formattedJSONPreview(path, nil, doc, "add managed Memlane integration")
 }
 
 func formattedJSONPreview(path string, before []byte, doc object, summary string) (agents.EditPreview, error) {
@@ -293,19 +276,12 @@ func filePreview(path string, before, after []byte, summary string) agents.EditP
 	}
 }
 
-func discoveryHost(host string) string {
-	if host == HostTraeIDE {
-		return agents.HostTraeIDE
-	}
-	return host
-}
-
 func nonDefaultProfileArg(host, profileDir, homeDir string) string {
 	home := strings.TrimSpace(homeDir)
 	if home == "" {
 		return ""
 	}
-	defaultDir := agents.DefaultProfileDir(discoveryHost(host), agents.DiscoveryOptions{Home: home})
+	defaultDir := agents.DefaultProfileDir(cmp.Or(hostSpecs[host].discoveryKind, host), agents.DiscoveryOptions{Home: home})
 	profile := canonicalProfile(profileDir)
 	if profile == canonicalProfile(defaultDir) {
 		return ""

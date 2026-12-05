@@ -31,12 +31,19 @@ const (
 	SessionEnd         = "SessionEnd"
 )
 
-var hostLabels = map[string]string{
-	HostTraeIDE:     "TRAE CN",
-	HostTraeX:       "TRAE CLI",
-	HostCodex:       "Codex",
-	HostAntigravity: "Gemini App",
-	HostPi:          "pi",
+type hostSpec struct {
+	label, hooksFile, mcpFile string
+	events                    []string
+	statusMessages            bool
+	discoveryKind             string
+}
+
+var hostSpecs = map[string]hostSpec{
+	HostTraeIDE:     {label: "TRAE CN", discoveryKind: agents.HostTraeIDE, hooksFile: "hooks.json", events: ideEvents},
+	HostTraeX:       {label: "TRAE CLI", hooksFile: "cli/hooks.json", mcpFile: "traecli.toml", events: groupedEvents, statusMessages: true},
+	HostCodex:       {label: "Codex", hooksFile: "hooks.json", mcpFile: "config.toml", events: groupedEvents, statusMessages: true},
+	HostAntigravity: {label: "Gemini App", hooksFile: "hooks.json", mcpFile: "mcp_config.json", events: antigravityEvents},
+	HostPi:          {label: "pi"},
 }
 
 func CanonicalHost(host string) string {
@@ -44,7 +51,7 @@ func CanonicalHost(host string) string {
 	if host == "trae-cli" {
 		return HostTraeX
 	}
-	if hostLabels[host] != "" {
+	if hostSpecs[host].label != "" {
 		return host
 	}
 	return ""
@@ -52,7 +59,7 @@ func CanonicalHost(host string) string {
 
 func filterHost(raw string) (string, string) {
 	host := CanonicalHost(raw)
-	return host, cmp.Or(hostLabels[host], "Agent")
+	return host, cmp.Or(hostSpecs[host].label, "Agent")
 }
 
 type Config struct {

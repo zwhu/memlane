@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -25,8 +24,8 @@ func newTaskRunner(root string) taskRunner {
 }
 
 func envValue(env []string, key string) string {
-	for i := len(env) - 1; i >= 0; i-- {
-		if value, ok := strings.CutPrefix(env[i], key+"="); ok {
+	for _, entry := range slices.Backward(env) {
+		if value, ok := strings.CutPrefix(entry, key+"="); ok {
 			return value
 		}
 	}
@@ -49,8 +48,7 @@ func (r taskRunner) exitCode(err error) int {
 func (r taskRunner) run(args, env []string) int {
 	args = stripSeparator(args)
 	if len(args) == 0 {
-		fmt.Fprintln(r.guard.stderr, "usage: devtool task -- command [args...]")
-		return 2
+		return printError(r.guard.stderr, 2, errors.New("usage: devtool task -- command [args...]"))
 	}
 	cmd := commandIn(r.guard.root, args[0], args[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = r.stdin, r.guard.stdout, r.guard.stderr
@@ -129,8 +127,7 @@ func (r taskRunner) run(args, env []string) int {
 				return r.exitCode(err)
 			}
 			if free < minRuntimeBytes {
-				fmt.Fprintln(r.guard.stderr, "磁盘余量低于55 GiB，停止任务以保护50 GiB安全空间。")
-				return 1
+				return reportError(r.guard.stderr, errors.New("磁盘余量低于55 GiB，停止任务以保护50 GiB安全空间。"))
 			}
 			timer.Reset(r.pollInterval)
 		}

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/zwhu/memlane/core/hooks"
@@ -37,8 +36,6 @@ type Runner struct {
 	InspectOwnerStatusFn  func(context.Context, string, string, fs.FS) (bootstrap.OwnerRuntimeStatus, error)
 
 	PrepareRuntimeForUpgradeFn func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.FirstRuntime, error)
-	PlanUpgradeCleanupFn       func(bootstrap.UpgradeCleanupOptions) (bootstrap.UpgradeCleanupPlan, error)
-	ApplyUpgradeCleanupFn      func(context.Context, bootstrap.UpgradeCleanupOptions, string) (bootstrap.UpgradeCleanupResult, error)
 	RestartStaleOwnerFn        func(context.Context, bootstrap.FirstRuntime, string, fs.FS) error
 	RecoverStaleOwnerFn        func(context.Context, string) (supervisor.RecoverResult, error)
 	StopOwnerBoundFn           func(context.Context, supervisor.StopOwnerOptions, int, string) error
@@ -64,30 +61,23 @@ func (r *Runner) defaults() {
 	if !homeOverride {
 		r.HomeDir, _ = os.UserHomeDir()
 	}
-	if r.DefaultConfigFn == nil {
-		r.DefaultConfigFn = bootstrap.DefaultRuntimeConfig
-		if homeOverride {
-			r.DefaultConfigFn = func() (string, error) {
-				return filepath.Join(r.HomeDir, "Library/Application Support/Memlane/runtime.json"), nil
-			}
+	config := bootstrap.DefaultRuntimeConfig
+	components := func() (string, error) { return bootstrap.ComponentRoot("") }
+	if homeOverride {
+		base := filepath.Join(r.HomeDir, "Library/Application Support/Memlane")
+		config = func() (string, error) { return filepath.Join(base, "runtime.json"), nil }
+		components = func() (string, error) {
+			return filepath.Join(base, "components"), nil
 		}
 	}
-	if r.DefaultComponentRootFn == nil {
-		r.DefaultComponentRootFn = func() (string, error) { return bootstrap.ComponentRoot("") }
-		if homeOverride {
-			r.DefaultComponentRootFn = func() (string, error) {
-				return filepath.Join(r.HomeDir, "Library/Application Support/Memlane/components"), nil
-			}
-		}
-	}
+	defaultProbe(&r.DefaultConfigFn, config)
+	defaultProbe(&r.DefaultComponentRootFn, components)
 	defaultProbe(&r.DiskFreeFn, diskFree)
 	defaultProbe(&r.DetectAgentsFn, agents.DetectHosts)
 	defaultProbe(&r.ScanConflictsFn, agents.ScanHostConflicts)
 	defaultProbe(&r.InstallHostConfigFn, hooks.InstallHostConfig)
 	defaultProbe(&r.InspectOwnerStatusFn, bootstrap.InspectOwnerRuntimeStatus)
 	defaultProbe(&r.PrepareRuntimeForUpgradeFn, bootstrap.PrepareLocalRuntimeForUpgrade)
-	defaultProbe(&r.PlanUpgradeCleanupFn, bootstrap.PlanUpgradeCleanup)
-	defaultProbe(&r.ApplyUpgradeCleanupFn, bootstrap.ApplyUpgradeCleanup)
 	defaultProbe(&r.RestartStaleOwnerFn, bootstrap.RestartStaleRuntimeOwnerDetached)
 	defaultProbe(&r.RecoverStaleOwnerFn, bootstrap.RecoverFirstRuntimeOwner)
 	defaultProbe(&r.StopOwnerBoundFn, supervisor.StopVerifiedOwnerBound)
@@ -116,40 +106,6 @@ func (s *session) storeRoot() string {
 		return root
 	}
 	return filepath.Join(filepath.Dir(s.configPath), root)
-}
-
-func (s *session) hookBinaryPath(host agents.DetectedHost) string {
-	path, isDev, err := hooks.ResolveStableHookBinary(s.Executable, s.HomeDir, s.Environ)
-	if err == nil && !isDev && strings.Contains(filepath.ToSlash(filepath.Clean(s.Executable)), ".app/Contents/MacOS/") {
-		return path
-	}
-	if synced := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir); synced != "" {
-		var env []string
-		if s.Environ != nil {
-			env = []string{"MEMLANE_STATE_DIR=" + s.Environ("MEMLANE_STATE_DIR")}
-		}
-		if !hooks.IsDevHookBinary(synced, s.HomeDir, env) {
-			return synced
-		}
-	}
-	if err == nil {
-		return path
-	}
-	return s.Executable
-}
-
-func (s *session) probeHookTrust(ctx context.Context, host agents.DetectedHost, hookPaths []string) agents.HostHookTrustReport {
-	if s.ProbeHookTrustFn != nil {
-		return s.ProbeHookTrustFn(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths)
-	}
-	return agents.ProbeHostHookTrustWithBinary(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths, s.syncedOrCurrentHookBinary(host))
-}
-
-func (s *session) syncedOrCurrentHookBinary(host agents.DetectedHost) string {
-	if binary := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir); binary != "" {
-		return binary
-	}
-	return s.hookBinaryPath(host)
 }
 
 func sleep(ctx context.Context, delay time.Duration) error {

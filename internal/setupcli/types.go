@@ -81,17 +81,16 @@ type connectionSummary struct {
 }
 
 type hostSummary struct {
-	ID                         string                `json:"instance_id,omitempty"`
-	Kind                       string                `json:"kind"`
-	Status                     string                `json:"status,omitempty"`
-	Detected                   bool                  `json:"detected"`
-	NeedsHookRepair            bool                  `json:"needs_hook_repair"`
-	NeedsHookTrust             bool                  `json:"needs_hook_trust,omitempty"`
-	UntrustedHookCount         int                   `json:"untrusted_hook_count,omitempty"`
-	ModifiedHookCount          int                   `json:"modified_hook_count,omitempty"`
-	DisabledHookCount          int                   `json:"disabled_hook_count,omitempty"`
-	AwaitingPostUpgradeReceipt bool                  `json:"awaiting_post_upgrade_receipt"`
-	Capabilities               map[string]capability `json:"capabilities"`
+	ID                 string                `json:"instance_id,omitempty"`
+	Kind               string                `json:"kind"`
+	Status             string                `json:"status,omitempty"`
+	Detected           bool                  `json:"detected"`
+	NeedsHookRepair    bool                  `json:"needs_hook_repair"`
+	NeedsHookTrust     bool                  `json:"needs_hook_trust,omitempty"`
+	UntrustedHookCount int                   `json:"untrusted_hook_count,omitempty"`
+	ModifiedHookCount  int                   `json:"modified_hook_count,omitempty"`
+	DisabledHookCount  int                   `json:"disabled_hook_count,omitempty"`
+	Capabilities       map[string]capability `json:"capabilities"`
 }
 
 type capability struct {
@@ -134,24 +133,13 @@ type generationReference struct {
 type nextAction = cli.NextAction
 
 type artifacts struct {
-	PlanDigest          string                 `json:"plan_digest"`
-	ReviewedSHA         string                 `json:"reviewed_sha"`
-	OwnerFingerprint    string                 `json:"owner_fingerprint"`
-	OperationID         string                 `json:"operation_id"`
-	LogTail             []string               `json:"log_tail,omitempty"`
-	ConnectionOperation *operationSummary      `json:"connection_operation,omitempty"`
-	HookRepair          *hookRepairSummary     `json:"hook_repair,omitempty"`
-	UpgradeCleanup      *upgradeCleanupSummary `json:"upgrade_cleanup,omitempty"`
-}
-
-type upgradeCleanupSummary struct {
-	NeedsCleanup       bool     `json:"needs_cleanup"`
-	Applied            bool     `json:"applied"`
-	RetiredRuntimeDirs []string `json:"retired_runtime_dirs"`
-	RemovedRuntimeDirs []string `json:"removed_runtime_dirs,omitempty"`
-	InstallItems       []string `json:"install_items,omitempty"`
-	CleanupItems       []string `json:"cleanup_items,omitempty"`
-	PreservedItems     []string `json:"preserved_items,omitempty"`
+	PlanDigest          string             `json:"plan_digest"`
+	ReviewedSHA         string             `json:"reviewed_sha"`
+	OwnerFingerprint    string             `json:"owner_fingerprint"`
+	OperationID         string             `json:"operation_id"`
+	LogTail             []string           `json:"log_tail,omitempty"`
+	ConnectionOperation *operationSummary  `json:"connection_operation,omitempty"`
+	HookRepair          *hookRepairSummary `json:"hook_repair,omitempty"`
 }
 
 type hookRepairSummary struct {

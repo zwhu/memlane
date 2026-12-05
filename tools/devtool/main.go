@@ -15,20 +15,22 @@ func repoRoot() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	root := findAncestor(cwd, func(dir string) bool {
+	root := findAncestor(func(dir string) bool {
 		info, err := os.Stat(filepath.Join(dir, "scripts"))
 		return err == nil && info.IsDir() && isRegular(filepath.Join(dir, "go.mod"), true)
-	})
+	}, cwd)
 	return cmp.Or(root, cwd), nil
 }
 
-func findAncestor(start string, matches func(string) bool) string {
-	for dir := start; dir != ""; dir = filepath.Dir(dir) {
-		if matches(dir) {
-			return dir
-		}
-		if dir == filepath.Dir(dir) {
-			break
+func findAncestor(matches func(string) bool, starts ...string) string {
+	for _, start := range starts {
+		for dir := start; dir != ""; dir = filepath.Dir(dir) {
+			if matches(dir) {
+				return dir
+			}
+			if dir == filepath.Dir(dir) {
+				break
+			}
 		}
 	}
 	return ""
@@ -54,15 +56,10 @@ func findReleaseRoot(followLinks, resolveExecutable bool) string {
 		}
 		starts = append(starts, filepath.Dir(exe))
 	}
-	for _, start := range starts {
-		if root := findAncestor(start, func(dir string) bool {
-			return isRegular(filepath.Join(dir, "go.mod"), followLinks) &&
-				isRegular(filepath.Join(dir, "mygo.json"), followLinks)
-		}); root != "" {
-			return root
-		}
-	}
-	return ""
+	return findAncestor(func(dir string) bool {
+		return isRegular(filepath.Join(dir, "go.mod"), followLinks) &&
+			isRegular(filepath.Join(dir, "mygo.json"), followLinks)
+	}, starts...)
 }
 
 var builtinCommands = map[string]func([]string) int{
@@ -87,8 +84,7 @@ func dispatch(args []string) int {
 	if command := builtinCommands[args[0]]; command != nil {
 		return command(args[1:])
 	}
-	fmt.Fprintf(os.Stderr, "unknown devtool command %q\n", args[0])
-	return 2
+	return printError(os.Stderr, 2, fmt.Errorf("unknown devtool command %q", args[0]))
 }
 
 func main() { os.Exit(dispatch(os.Args[1:])) }

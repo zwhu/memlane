@@ -33,7 +33,7 @@ var specs = map[string]commandSpec{
 	"start":      {run: (*session).startLocal},
 	"generation": {[]string{"apply"}, []string{"bridge", "saved-profile"}, (*session).configureGeneration},
 	"connect":    {[]string{"dry-run", "apply"}, []string{"agent", "phase", "instance-id", "profile", "reviewed-sha"}, (*session).connect},
-	"repair":     {[]string{"dry-run", "apply"}, []string{"owner-fingerprint", "operation-id", "instance-id", "profile", "reviewed-sha"}, (*session).repair},
+	"repair":     {switches: []string{"dry-run", "apply"}, values: []string{"owner-fingerprint", "operation-id", "instance-id", "profile", "reviewed-sha"}},
 	"verify":     {[]string{"expect-runtime-current"}, []string{"stage", "agent"}, (*session).verify},
 	"stop":       {[]string{"dry-run", "apply"}, []string{"owner-fingerprint"}, (*session).stop},
 	"version":    {},
@@ -51,7 +51,6 @@ var repairs = []repairSpec{
 	{"pending-ops", "operation-id", (*session).repairPending},
 	{"trae-hooks", "reviewed-sha", (*session).repairHooks},
 	{"stale-owner", "", (*session).repairStaleOwner},
-	{"upgrade", "reviewed-sha", (*session).repairUpgrade},
 }
 
 var commandAliases = map[string]string{"--help": "help", "-h": "help", "--version": "version"}
@@ -73,7 +72,10 @@ func commandManifest() *cli.CommandManifest {
 	return m
 }
 
-var componentIDs = setup.ComponentIDs()
+var (
+	componentIDs = setup.ComponentIDs()
+	agentKinds   = bootstrap.AllowedAgentKinds()
+)
 
 func flagsFor(command string) commandSpec {
 	spec := specs[command]
@@ -139,7 +141,7 @@ func parse(command string, args []string) (options, bool) {
 	return o, o.valid(command)
 }
 
-func (o *options) valid(command string) bool {
+func (o options) valid(command string) bool {
 	for _, name := range []string{"config", "component-root", "profile"} {
 		if o.has(name) && (!filepath.IsAbs(o.get(name)) || strings.ContainsRune(o.get(name), 0)) {
 			return false
@@ -173,7 +175,7 @@ func (o *options) valid(command string) bool {
 }
 
 func oneOf(s string, options ...string) bool { return slices.Contains(options, s) }
-func isAgent(s string) bool                  { return slices.Contains(bootstrap.AllowedAgentKinds(), s) }
+func isAgent(s string) bool                  { return slices.Contains(agentKinds, s) }
 
 func commandMode(command string, o options) string {
 	if o.applying() || command == "start" {
@@ -221,7 +223,15 @@ func (r Runner) DispatchIO(ctx context.Context, args []string, runtimeAssets fs.
 	default:
 		e.App = r.app(version, runtimeAssets)
 		s := session{Runner: r, ctx: ctx, runtimeAssets: runtimeAssets, options: o, envelope: &e}
-		s.run()
+		run := specs[command].run
+		if o.repair != nil {
+			run = o.repair.run
+		}
+		if run == nil {
+			e.Capabilities = commandManifest()
+		} else if s.loadPaths() {
+			run(&s)
+		}
 	}
 	e.Finalize()
 	if err := cli.EncodeJSON(stdout, e); err != nil {
@@ -247,16 +257,5 @@ func (r Runner) app(version string, assets fs.FS) appSummary {
 		Executable:         SanitizeString(r.Executable, r.HomeDir),
 		BundledRuntimeHash: hash,
 		Platform:           runtime.GOOS + "/" + runtime.GOARCH,
-	}
-}
-
-func (s *session) run() {
-	run := specs[s.Command].run
-	if run == nil {
-		s.Capabilities = commandManifest()
-		return
-	}
-	if s.loadPaths() {
-		run(s)
 	}
 }

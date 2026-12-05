@@ -26,11 +26,7 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 	}
 	defer defaultCodexPool.finishActive()
 
-	key, err := featureIdentity(opts)
-	if err != nil {
-		return "", fault("codex_process_unavailable", 503)
-	}
-	supported, err := getFeatures(ctx, opts, key, reqClock)
+	key, supported, err := discoverFeatures(ctx, opts, reqClock)
 	if err != nil {
 		return "", err
 	}
@@ -41,15 +37,11 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 		}
 	}
 
-	w, err := createWorkspace(opts, "codex", "codex_process_unavailable")
+	w, err := traeExecDriver.workspace(opts)
 	if err != nil {
 		return "", err
 	}
-	defer func() {
-		if !w.close(&err) {
-			out = ""
-		}
-	}()
+	defer w.finish(&out, &err)
 	if err := checkTraeExecVersion(ctx, opts, key, &w, reqClock); err != nil {
 		return "", err
 	}
@@ -76,11 +68,7 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 	}); err != nil {
 		return "", fault("codex_process_unavailable", 503)
 	}
-	t, err := w.start(ctx, reqClock, false, opts, "codex", []string{
-		"exec", "--strict-config", "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--json",
-		"--disallowed-tool", "exec", "--disallowed-tool", "wait",
-		"--output-schema", schema, "-",
-	}, 8<<20, 64<<20)
+	t, err := w.start(ctx, opts, reqClock, "--output-schema", schema, "-")
 	if err != nil {
 		return "", err
 	}
@@ -92,30 +80,21 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 		return "", t.failure(err)
 	}
 	var turn traeExecTurn
-	for {
-		row, err := t.read(ctx, reqClock)
-		if err != nil {
-			if isCodexTransportClosed(err) {
-				break
-			}
-			return "", err
-		}
-		progressed, err := turn.consume(row, opts)
-		if err != nil {
-			return "", withPhase(err, DispatchPhaseTerminal)
-		}
-		if progressed {
-			reqClock.Touch()
-		}
+	err = t.readTurn(ctx, reqClock, func(row map[string]any) (bool, bool, error) {
+		progress, err := turn.consume(row, opts)
+		return false, progress, err // Native exec must close stdout after the completed turn.
+	})
+	if !isCodexTransportClosed(err) {
+		return "", err
 	}
-	if err := t.process.wait(ctx, reqClock); err != nil {
+	if err := waitForDone(ctx, reqClock, t.process.done); err != nil {
 		return "", t.failure(err)
 	}
 	if !turn.finished {
 		return "", t.fault("codex_model_failed")
 	}
 	if t.process.waitErr != nil || !turn.hasFinal {
-		return "", NewBridgeError("codex_model_failed", 502, DispatchPhaseTerminal, nil)
+		return "", terminalFault("codex_model_failed")
 	}
 	return t.validateOutput(ctx, reqClock, turn.final, req)
 }
@@ -189,8 +168,8 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 		if opts.OnTrace != nil {
 			inputTokens := traceTokenCount(object(row["usage"])["input_tokens"])
 			if inputTokens != "unknown" {
-				opts.trace(TraceEvent{Event: "codex_token_usage",
-					LastInputTokens: inputTokens, ModelContextWindow: "unknown", AutoCompactTokenLimit: "unknown"})
+				opts.trace(TraceEvent{Event: "codex_token_usage", LastInputTokens: inputTokens,
+					ModelContextWindow: "unknown", AutoCompactTokenLimit: "unknown"})
 			}
 		}
 	case "turn.failed", "error":
@@ -198,10 +177,11 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 	case "item.started", "item.updated", "item.completed":
 		item := object(row["item"])
 		itemKind := text(item["type"])
-		if itemKind == "model_reroute" {
+		switch itemKind {
+		case "model_reroute":
 			return false, fault("codex_model_or_permissions_changed")
-		}
-		if traeExecTool(itemKind) {
+		case "command_execution", "file_change", "mcp_tool_call", "web_search", "tool_call", "dynamic_tool_call",
+			"collab_tool_call", "collab_agent_tool_call", "todo_list", "image_view", "image_generation", "request_user_input":
 			return false, traceRejectedItem(opts, kind, itemKind, fault("codex_unexpected_tool_execution"))
 		}
 		if failure := t.consumeItem(kind, item); failure != nil {
@@ -254,15 +234,6 @@ func (t *traeExecTurn) consumeItem(event string, item map[string]any) *BridgeErr
 		return fault("codex_event_unrecognized")
 	}
 	return nil
-}
-
-func traeExecTool(kind string) bool {
-	switch kind {
-	case "command_execution", "file_change", "mcp_tool_call", "web_search", "tool_call", "dynamic_tool_call",
-		"collab_tool_call", "collab_agent_tool_call", "todo_list", "image_view", "image_generation", "request_user_input":
-		return true
-	}
-	return false
 }
 
 func traceRejectedItem(opts ExecOptions, method, kind string, failure *BridgeError) *BridgeError {

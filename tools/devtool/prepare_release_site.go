@@ -76,8 +76,7 @@ func prepareReleaseSite(args []string) int {
 
 func runPrepareReleaseSite(root string, args []string, stderr io.Writer) int {
 	report := func(code int, err error) int {
-		fmt.Fprintf(stderr, "prepare-release-site: %v\n", err)
-		return code
+		return printError(stderr, code, fmt.Errorf("prepare-release-site: %v", err))
 	}
 	opts, err := parseReleaseOptions(args)
 	if err != nil {
@@ -95,11 +94,11 @@ func runPrepareReleaseSite(root string, args []string, stderr io.Writer) int {
 	if err != nil {
 		return report(1, err)
 	}
-	html := strings.ReplaceAll(strings.ReplaceAll(string(data), "\r\n", "\n"), "\r", "\n")
+	html := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(data))
 	replacements := [][2]string{{noindex, ""}}
 	if opts.tag != "" {
 		var version struct{ Version *string }
-		if err := readJSON(filepath.Join(root, "mygo.json"), &version); err != nil {
+		if _, err := readJSON(filepath.Join(root, "mygo.json"), &version); err != nil {
 			return report(1, err)
 		}
 		owner, repo, _ := strings.Cut(opts.repository, "/")
@@ -213,17 +212,8 @@ func copyReleaseFile(from, to string, entry os.DirEntry, content io.Reader) erro
 	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
+	if err := copyExclusive(to, 0600, content, false); err != nil {
 		return err
-	}
-	_, copyErr := io.Copy(file, content)
-	closeErr := file.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	return os.Chmod(to, info.Mode())
 }

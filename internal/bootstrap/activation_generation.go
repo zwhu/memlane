@@ -60,6 +60,10 @@ func generationReference(id string, revision int) *FirstGenerationReference {
 	return &FirstGenerationReference{ID: id, Revision: int64(revision)}
 }
 
+func (state activationGeneration) supportedSchema() bool {
+	return state.Schema == 2 || state.sqlite && state.Schema == 1
+}
+
 func validGenerationMode(mode string) bool {
 	return mode == "provider" || mode == "agent_bridge"
 }
@@ -71,7 +75,7 @@ func checkActivationGeneration(ctx context.Context, config firstRuntimeConfig, r
 	}
 	mismatch := errors.New("首次启用的提炼选择或验证已变化")
 	applied := request.Status == "starting" && state.Active != nil && *state.Active == request.Reference
-	if (state.Schema != 2 && !(state.sqlite && state.Schema == 1)) || (!applied && (state.Active != nil || state.Next == nil || *state.Next != request.Reference || state.Revision != request.Revision)) {
+	if !state.supportedSchema() || (!applied && (state.Active != nil || state.Next == nil || *state.Next != request.Reference || state.Revision != request.Revision)) {
 		return state, mismatch
 	}
 	found := false

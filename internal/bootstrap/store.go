@@ -49,6 +49,9 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 	if err := validateComponentLocation(e.Options.Root, root); err != nil {
 		return result, err
 	}
+	if err := checkNativeStoreLocation(root); err != nil {
+		return result, err
+	}
 	installer := e.installer()
 	err := installer.WithLock(func() error {
 		if err := ctx.Err(); err != nil {
@@ -117,21 +120,35 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 	return result, err
 }
 
+// CheckNativeStoreLocation rejects historical libraries without writing to disk.
+func CheckNativeStoreLocation(root string) error {
+	return checkNativeStoreLocation(root)
+}
+
 func checkNativeStoreLocation(root string) error {
 	resolved, err := prospectivePath(root)
 	if err != nil {
 		return err
 	}
+	const official = "/.local/daily/official-store"
+	protected := []string{".local/daily/official-store"}
 	if home, err := os.UserHomeDir(); err == nil {
-		legacy := filepath.Join(home, ".memlane", "library")
-		aliases := []string{legacy}
-		if canonical, err := prospectivePath(legacy); err == nil && canonical != legacy {
-			aliases = append(aliases, canonical)
+		protected = append(protected, filepath.Join(home, ".memlane", "library"))
+	}
+	for _, path := range []string{root, resolved} {
+		if strings.Contains(strings.ToLower(filepath.ToSlash(filepath.Clean(path)))+"/", official+"/") {
+			return errors.New("原生日常库必须与旧版内容库分开")
 		}
-		for _, path := range aliases {
-			if nativePathsOverlap(root, path) || nativePathsOverlap(resolved, path) {
-				return errors.New("原生日常库必须与旧版内容库分开")
-			}
+	}
+	for _, path := range protected {
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+		canonical, err := prospectivePath(absolute)
+		if nativePathsOverlap(root, absolute) || root != resolved && nativePathsOverlap(resolved, absolute) ||
+			err == nil && canonical != absolute && (nativePathsOverlap(root, canonical) || nativePathsOverlap(resolved, canonical)) {
+			return errors.New("原生日常库必须与旧版内容库分开")
 		}
 	}
 	for _, marker := range []string{"cognee_db", "cache.db", filepath.Join("system", "databases", "cognee_db"), filepath.Join("system", "databases", "cache.db"), "cognee.lancedb", "cognee_graph_kuzu"} {

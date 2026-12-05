@@ -20,12 +20,9 @@ func SyncManagedIntegrations(storeRoot, gatewayURL, binary string, discovery age
 	if env == nil {
 		env = os.Getenv
 	}
-	if home == "" {
-		var err error
-		home, err = os.UserHomeDir()
-		if err != nil {
-			return err
-		}
+	home, err := homeOrDefault(home)
+	if err != nil {
+		return err
 	}
 	bindingPath, err := ResolveBindingFilePath(home, env)
 	if err != nil {
