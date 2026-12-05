@@ -67,23 +67,33 @@ func NewBridgeErrorWithSchema(code string, status int, phase DispatchPhase, caus
 	if !ValidDispatchPhase(string(phase)) {
 		phase = DispatchPhaseUnknown
 	}
-	return &BridgeError{Code: code, Status: status, Phase: phase, cause: recognizedCause(cause), SchemaLocation: schemaLocation}
+	return &BridgeError{Code: code, Class: ClassifyFault(code, status, cause), Status: status, Phase: phase, cause: recognizedCause(cause), SchemaLocation: schemaLocation}
 }
 
 func withPhase(err error, phase DispatchPhase) error {
 	var be *BridgeError
 	if errors.As(err, &be) {
-		return NewBridgeErrorWithSchema(be.Code, be.Status, phase, be.cause, be.SchemaLocation)
+		updated := *be
+		updated.Phase = phase
+		return &updated
 	}
 	return err
 }
 
 type BridgeError struct {
+	Class          FaultClass
 	Code           string
 	Status         int
 	SchemaLocation string
 	Phase          DispatchPhase
 	cause          error
+}
+
+func (e *BridgeError) FaultClass() FaultClass {
+	if e.Class != "" {
+		return e.Class
+	}
+	return ClassifyFault(e.Code, e.Status, e.cause)
 }
 
 func (e *BridgeError) Unwrap() error                { return e.cause }
@@ -359,19 +369,6 @@ func preflightAgentError(err error) error {
 		return fault(agentErr.Code, agentErr.Status)
 	}
 	return fault("bridge_execution_failed", 502)
-}
-
-func Execute(ctx context.Context, opts ExecOptions, req *ParsedRequest) (string, error) {
-	switch opts.BridgeKind {
-	case "codex", "traex":
-		return ExecuteCodexOrTraeX(ctx, opts, req)
-	case "pi":
-		return ExecutePi(ctx, opts, req)
-	case "antigravity":
-		return ExecuteAntigravity(ctx, opts, req)
-	default:
-		return "", fault("unsupported_generation_bridge", 400)
-	}
 }
 
 func number(value any) *big.Rat {

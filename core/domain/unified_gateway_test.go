@@ -176,3 +176,35 @@ func TestUnifiedGatewayQueryDialects(t *testing.T) {
 		t.Fatal("archive point read disagrees with timeline")
 	}
 }
+
+func TestRecoverGatewayWorkUpgradesRetiredPushRows(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+	must(t, s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `INSERT INTO messages(task_id,entry_id,dataset_id,project_id,session_id,kind,capture_phase,
+			delivery_purpose,extract_phase,extract_ready_at,extract_attempt_id,payload_json,meta_json,event_at,updated_at)
+			VALUES ('waiting','q1','d','p','s1','capture_qa','saved','in_session_pending','in_session_waiting','2099','','{}','{}','',''),
+			       ('finished','q2','d','p','s2','capture_qa','saved','in_session_pending','in_session_committed','','','{}','{"in_session_receipt_id":"receipt"}','',''),
+			       ('issued','q3','d','p','s3','capture_qa','saved','in_session_pending','dispatched','','attempt','{}','{}','','')`)
+	}))
+	for range 2 {
+		must(t, s.RecoverGatewayWork(ctx))
+	}
+	for _, want := range []struct {
+		task, phase, receipt string
+		unknown              bool
+	}{
+		{"waiting", "queued", "", false},
+		{"finished", "succeeded", "receipt", false},
+		{"issued", "dispatched", "", true},
+	} {
+		var purpose, phase, ready, receipt string
+		var unknown bool
+		must(t, s.Reader().QueryRowContext(ctx, `SELECT delivery_purpose,extract_phase,extract_ready_at,
+			coalesce(json_extract(meta_json,'$.in_session_receipt_id'),''),extract_result_unknown FROM messages WHERE task_id=?`, want.task).
+			Scan(&purpose, &phase, &ready, &receipt, &unknown))
+		if purpose != "qa" || phase != want.phase || ready != "" || receipt != want.receipt || unknown != want.unknown {
+			t.Fatalf("%s: purpose=%s phase=%s ready=%s receipt=%s unknown=%t", want.task, purpose, phase, ready, receipt, unknown)
+		}
+	}
+}

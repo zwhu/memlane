@@ -73,7 +73,7 @@ WITH matches AS MATERIALIZED (
  UNION ALL
  SELECT q.entry_id,'qa',c.title,c.content,'active',q.session_id,json_patch(CASE WHEN json_type(q.payload_json,'$.source_meta')='object' THEN json_extract(q.payload_json,'$.source_meta') ELSE '{}' END,  `+strings.ReplaceAll(messageContentSQL, "payload_json", "q.payload_json")+`),1.0 + c.relevance,true
  FROM matches c JOIN messages q ON q.row_id=c.message_row_id
- WHERE q.kind='capture_qa' AND q.archive_state='available' AND q.delivery_purpose IN ('qa','in_session_pending') AND q.extract_result_unknown=0 AND coalesce(json_extract(q.meta_json,'$.session_end_result_unknown'),0)=0 AND q.entry_id<>'' AND (?='' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''),q.user_id)=?) AND ?<>'graph'
+ WHERE q.kind='capture_qa' AND q.archive_state='available' AND q.delivery_purpose='qa' AND q.extract_result_unknown=0 AND coalesce(json_extract(q.meta_json,'$.session_end_result_unknown'),0)=0 AND q.entry_id<>'' AND (?='' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''),q.user_id)=?) AND ?<>'graph'
  UNION ALL
  SELECT m.id,m.kind,m.title,e.fact_text,m.lifecycle_state,m.session_id,m.meta_json,0.5,false
  FROM graph_edges e JOIN json_each(e.sources_json) source JOIN memories m ON `+liveGraphSourceSQL+`

@@ -56,14 +56,14 @@ func TestExtractionCompletionBridgeContract(t *testing.T) {
 			requireExtractionCompletion(t, &engine.EngineError{StatusCode: 504, Code: code}, "failed")
 		})
 	}
-	for _, code := range []string{"bridge_busy", "bridge_inactive", "generation_not_configured", "generation_handoff_in_progress",
+	for _, code := range []string{"bridge_busy", "generation_handoff_in_progress",
 		"codex_process_unavailable", "pi_process_unavailable", "antigravity_process_unavailable"} {
 		t.Run(code, func(t *testing.T) {
 			requireExtractionCompletion(t, fault(code, 503, pre, nil), "queued")
 			requireExtractionCompletion(t, &engine.EngineError{StatusCode: 503, Code: code}, "queued")
 		})
 	}
-	for _, code := range []string{"official_extract_failed", "bridge_turn_timeout_invalid", "codex_authentication_required",
+	for _, code := range []string{"generation_not_configured", "bridge_inactive", "official_extract_failed", "bridge_turn_timeout_invalid", "codex_authentication_required",
 		"traex_tools_not_isolated", "codex_schema_failed", "codex_model_unavailable"} {
 		t.Run(code+" terminal failure", func(t *testing.T) {
 			requireExtractionCompletion(t, fault(code, 503, pre, nil), "failed")
@@ -77,7 +77,8 @@ func requireExtractionCompletion(t *testing.T, err error, want string) {
 	if got := extractionTransportUnconfirmed(err); got != (want == "unknown") {
 		t.Errorf("unconfirmed(%v) = %t, want state %q", err, got, want)
 	}
-	phase, code := unifiedExtractionOutcome(t.Context(), engine.ExtractResult{}, err)
+	decision := DecideSettlement(t.Context(), engine.ExtractResult{}, err)
+	phase, code := decision.NextPhase, decision.ReasonCode
 	state := "failed"
 	switch phase {
 	case "queued", "retry_backoff":
@@ -206,42 +207,26 @@ func extractionContractPhase(t *testing.T, store *domain.Store, task string) (ca
 	return
 }
 
+// Keep the legacy contract test entry point while checking that automatic and manual
+// conflict review no longer dispatch extraction work in that mode.
 func TestInboxConflictReviewAutomaticAndManualModes(t *testing.T) {
-	now := time.Now()
-	var requests []engine.ExtractRequest
+	var modes []engine.ExtractMode
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.ConflictReviewIdleDelay = time.Minute
 		cfg.ConflictReviewInterval = time.Hour
 		cfg.Engine = &extractionContractEngine{fakeEngine: cfg.Engine.(*fakeEngine), extract: func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-			requests = append(requests, req)
-			// The automatic review sweep has no eligible work after exhaustion.
-			return engine.ExtractResult{OK: true, ModelCalls: 0}, nil
+			modes = append(modes, req.Mode)
+			return engine.ExtractResult{OK: true}, nil
 		}}
 	})
 	ctx := t.Context()
-	worker := s.Inbox()
-	worker.now = func() time.Time { return now }
 	must(t, setExtractionContractAccess(ctx, store, domain.AccessMaintain))
-	worker.markConflictReviewDirty("ds")
-	now = now.Add(2 * time.Minute)
+	enqueueExtractionContractWork(t, store, "agent", "legacy-mode", "document", "conflict_review", true)
 	processExpectedInboxWork(t, s)
-	if len(requests) != 1 || requests[0].Mode != engine.ExtractModeConflictReview || !requests[0].AutomaticConflictReview {
-		t.Fatalf("automatic conflict review requests: %+v", requests)
-	}
-	now = now.Add(2 * time.Hour)
-	worked, err := worker.ProcessOnce(ctx)
+	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
-	if worked || len(requests) != 1 {
-		t.Fatalf("exhausted dirty dataset retriggered automatic review: worked=%t requests=%d", worked, len(requests))
-	}
-	task := enqueueExtractionContractWork(t, store, "agent", "manual", "document", "conflict_review", true)
-	processExpectedInboxWork(t, s)
-	if len(requests) != 2 || requests[1].Mode != engine.ExtractModeConflictReview || requests[1].AutomaticConflictReview {
-		t.Fatalf("manual conflict review requests: %+v", requests)
-	}
-	_, phase, unknown := extractionContractPhase(t, store, task)
-	if phase != "reviewed_empty" || unknown {
-		t.Fatalf("manual review phase=%s unknown=%t", phase, unknown)
+	if worked || len(modes) != 1 || modes[0] != engine.ExtractModeDocuments {
+		t.Fatalf("worked=%t, modes=%v", worked, modes)
 	}
 }
 

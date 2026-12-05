@@ -27,11 +27,16 @@ func (s *Server) applyConfig(ctx context.Context, p domain.GenerationProfile) (m
 }
 
 func (s *Server) applyConfigWithEvidence(ctx context.Context, p domain.GenerationProfile, frozenEvidence map[string]string) (map[string]any, string, error) {
+	switch p.Mode {
+	case "agent_bridge", "provider", "local":
+	default:
+		return nil, "", domain.ErrInvalidArgument
+	}
 	_, endpoint, key, err := s.modelConnection(p)
 	if err != nil {
 		return nil, "", err
 	}
-	if (p.Mode == "provider" || p.Mode == "in_session" && p.Provider != "") && p.Provider != "ollama" && key == "" {
+	if p.Mode == "provider" && p.Provider != "ollama" && key == "" {
 		return nil, "", domain.ErrForbidden
 	}
 	cfg := map[string]any{"mode": p.Mode, "model": p.Model}
@@ -290,7 +295,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) requireGenerationValidation(w http.ResponseWriter, ctx context.Context, p domain.GenerationProfile, message string) bool {
-	if p.Mode == "agent_bridge" && p.AgentModelMode != "custom" || p.Mode == "in_session" && p.Provider == "" {
+	if p.Mode == "agent_bridge" && p.AgentModelMode != "custom" {
 		return true
 	}
 	valid, err := s.store.IsGenerationDigestValidated(ctx, p.Digest)

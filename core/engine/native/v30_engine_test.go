@@ -317,7 +317,7 @@ func TestV30ExactReplacementAndIndex(t *testing.T) {
 		var id string
 		err := store.WriteTx(ctx, func(tx *sql.Tx) error {
 			var err error
-			id, err = v30PublishLesson(ctx, tx, "d", "s", date, lesson, graphOutput{}, 0)
+			id, err = (sqliteMemoryPublisher{}).PublishLessonTx(ctx, tx, "d", "s", date, lesson, graphOutput{}, 0)
 			return err
 		})
 		must(t, err)

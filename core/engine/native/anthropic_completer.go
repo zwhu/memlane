@@ -16,10 +16,6 @@ func anthropicEndpoint(provider, path string) bool {
 }
 
 func (h HTTPCompleter) completeAnthropic(ctx context.Context, req CompletionRequest, u *url.URL, model, key string) (out CompletionResponse, choice completionChoice, err error) {
-	// Messages requires an explicit output budget. Preserve an explicit zero.
-	if req.MaxTokens == nil || *req.MaxTokens < 0 {
-		return out, choice, &engine.EngineError{Code: "invalid_generation_config"}
-	}
 	if !strings.HasSuffix(u.Path, "/messages") {
 		if !strings.HasSuffix(u.Path, "/v1") {
 			u.Path += "/v1"

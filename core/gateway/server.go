@@ -216,8 +216,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.MaxBodyBytes < 0 || cfg.SearchTimeout < 0 || cfg.InboxWorkers < 0 || cfg.InboxPollInterval < 0 ||
 		cfg.InboxMaxPendingItems < 0 || cfg.InboxMaxPendingBytes < 0 || cfg.InboxPruneInterval < 0 || cfg.InboxPruneRetention < 0 ||
-		cfg.SessionExtractFallback < 0 || cfg.SessionExtractBatchSize < 0 || cfg.DatasetExtractCooldown < 0 ||
-		cfg.ConflictReviewInterval < 0 || cfg.ConflictReviewIdleDelay < 0 {
+		cfg.SessionExtractFallback < 0 || cfg.SessionExtractBatchSize < 0 || cfg.DatasetExtractCooldown < 0 {
 		return nil, errors.New("gateway limits must be positive")
 	}
 	cfg.MaxBodyBytes = cmp.Or(cfg.MaxBodyBytes, 4<<20)

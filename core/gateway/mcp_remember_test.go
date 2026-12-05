@@ -457,3 +457,30 @@ func TestMCPRememberTerminalExtractionFailureReturnsSafeResultWithTaskID(t *test
 	detail := waitMCPTask(t, store, reply.TaskID, "failed")
 	requireSecretFree(t, detail.Item.LastError)
 }
+
+func TestMCPRememberRejectsRetiredMemoryKind(t *testing.T) {
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	_, store, handler, token := setupMCPGateway(t, true, eng)
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember","arguments":{
+  "project_id":"p","kind":"memory","session_id":"session","title":"Retired push",
+  "statement":"A host-supplied lesson","why_learned":"Checking admission","source_message_ids":["source"]}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("X-Api-Key", token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := recordTestRequest(handler, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /mcp HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Error *struct{ Code int }
+	}
+	must(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	if response.Error == nil || response.Error.Code != -32602 {
+		t.Fatalf("unexpected remember response: %s", rec.Body.String())
+	}
+	var count int
+	must(t, store.Reader().QueryRowContext(t.Context(), `SELECT count(*) FROM messages`).Scan(&count))
+	if count != 0 || len(eng.ingest) != 0 {
+		t.Fatalf("retired push wrote %d messages and made %d ingest calls", count, len(eng.ingest))
+	}
+}

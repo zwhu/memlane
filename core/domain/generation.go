@@ -31,7 +31,7 @@ type GenerationHandoff struct {
 var generationIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 func ValidateGenerationProfile(p GenerationProfile) error {
-	if (p.Mode != "in_session" || p.Provider != "") && strings.TrimSpace(p.Model) == "" || utf8.RuneCountInString(p.Model) > 200 || strings.ContainsFunc(p.Model, func(r rune) bool { return r < 32 }) {
+	if strings.TrimSpace(p.Model) == "" || utf8.RuneCountInString(p.Model) > 200 || strings.ContainsFunc(p.Model, func(r rune) bool { return r < 32 }) {
 		return fmt.Errorf("invalid generation model: %w", ErrInvalidArgument)
 	}
 	if p.Temperature != nil && (math.IsNaN(*p.Temperature) || *p.Temperature < 0 || *p.Temperature > 2) {
@@ -60,16 +60,6 @@ func ValidateGenerationProfile(p GenerationProfile) error {
 			return fmt.Errorf("unsupported local provider: %w", ErrInvalidArgument)
 		}
 		return validateProviderProfile(p)
-	case "in_session":
-		if p.Provider != "" {
-			return validateProviderProfile(p)
-		}
-		if p.Endpoint != "" || p.BridgeKind != "" || p.BridgeProvider != "" ||
-			p.CredentialRef != "" || p.CredentialVersion != "" || p.Temperature != nil ||
-			p.MaxOutputTokens != nil || p.MaxConcurrentRequests != nil {
-			return fmt.Errorf("invalid host reflection fields: %w", ErrInvalidArgument)
-		}
-		return nil
 	default:
 		return fmt.Errorf("unsupported generation mode: %w", ErrInvalidArgument)
 	}

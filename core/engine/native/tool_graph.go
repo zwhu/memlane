@@ -579,7 +579,7 @@ func (e *Engine) runToolGraphBatch(ctx context.Context, req engine.ToolGraphBatc
 	ds, doc := req.Scope.DatasetID, req.Batch.DocumentID
 	runID, stamp := uuid.NewString(), nowText()
 	calls := 0
-	run := structuredRun{engine: e, model: model, calls: &calls}
+	run := structuredRun{provider: e.completionProvider(model.config), model: model, calls: &calls}
 	graph, err := e.extractDocumentGraph(ctx, run, ds, input.text, nil)
 	if err != nil {
 		return err

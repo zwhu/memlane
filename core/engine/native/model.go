@@ -99,6 +99,11 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 	if err := decodeNumberedJSON(string(input), &config); err != nil {
 		return out, err
 	}
+	switch field(config, "mode") {
+	case "", "provider", "local", "ollama", "agent_bridge":
+	default:
+		return out, engine.ErrInvalidArgument
+	}
 	raw, err := modelJSON(config)
 	if err != nil {
 		return out, err

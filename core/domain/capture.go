@@ -106,10 +106,6 @@ func validateRememberContent(kind string, body json.RawMessage) (CaptureArchiveI
 	return archive, true
 }
 
-type SessionFlushQuantum struct {
-	MaxQAs, MaxEntries, MaxBytes int
-}
-
 type UnknownExtraction struct {
 	RowID                                                       int64
 	BatchID, AttemptID, ProjectID, DatasetID, SessionID, UserID string

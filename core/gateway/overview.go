@@ -511,7 +511,7 @@ func (p *firstMemoryProgress) read(ctx context.Context, tx *sql.Tx, since time.T
 	WHEN MAX(extract_phase IN ('queued','debouncing','retry_backoff')) THEN 'queued'
 	WHEN MAX(extract_phase IN ('failed_permanent','paused_config_error')) THEN 'failed'
 	WHEN MAX(capture_phase='failed') THEN 'capture_failed'
-	WHEN MAX(extract_phase IN ('succeeded','reviewed_empty','in_session_committed')) THEN 'no_memory'
+	WHEN MAX(extract_phase IN ('succeeded','reviewed_empty')) THEN 'no_memory'
 	ELSE 'captured' END
 	FROM messages m WHERE `+onboardingQA+` AND m.session_id=? AND m.user_id=? AND m.agent_id=?
 	AND m.project_id=? AND memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(?) AND memlane_v30_sort(`+captureAdmissionAt+`)<=memlane_v30_sort(?)`,

@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
-	"time"
 )
 
 const unifiedExtractionClaimed = `extract_phase IN ` + unifiedWorkRunning
@@ -54,13 +53,9 @@ func (s *Store) EnqueueSessionFlushJob(ctx context.Context, project, dataset, se
 }
 
 func (s *Store) ClaimNextSessionFlushInDatasets(ctx context.Context, datasets []string) (SessionFlushJob, error) {
-	return s.ClaimNextSessionFlushInDatasetsWithQuantum(ctx, datasets, time.Now(), SessionFlushQuantum{})
-}
-
-func (s *Store) ClaimNextSessionFlushInDatasetsWithQuantum(ctx context.Context, datasets []string, now time.Time, q SessionFlushQuantum) (SessionFlushJob, error) {
 	var p SessionFlushJob
 	ids := stringListJSON(datasets)
-	stamp := FormatUTCMicro(now)
+	stamp := NowUTCMicro()
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, `SELECT extract_batch_id,project_id,dataset_id,session_id,extract_attempt_id,
 			coalesce(json_extract(meta_json,'$.trigger_reason'),''),coalesce(json_extract(meta_json,'$.queued_at'),''),
@@ -74,16 +69,14 @@ func (s *Store) ClaimNextSessionFlushInDatasetsWithQuantum(ctx context.Context, 
 		p.AttemptID, p.Status, p.UpdatedAt = rand.Text(), "processing", stamp
 		p.Attempts++
 		if err := execRequired(ctx, tx, `WITH ordered AS (
-			SELECT row_id,row_number() OVER candidates AS n,sum(kind='capture_qa') OVER candidates AS qa_count,
-				sum(length(cast(payload_json AS BLOB))) OVER candidates AS bytes
-			FROM messages WHERE extract_batch_id=? AND project_id=? AND dataset_id=? AND session_id=? AND extract_ready_at<=?
-			AND `+unifiedFlushPending+` WINDOW candidates AS (ORDER BY event_at,row_id ROWS UNBOUNDED PRECEDING)
+			SELECT row_id FROM messages WHERE extract_batch_id=? AND project_id=? AND dataset_id=? AND session_id=? AND extract_ready_at<=?
+			AND `+unifiedFlushPending+`
 			)
 			UPDATE messages SET extract_attempt_id=?,extract_phase='claimed',updated_at=?,
 			meta_json=json_set(json_remove(meta_json,'$.extract_request_started_at'),'$.extract_phase_at',?,
 				'$.extract_attempts',coalesce(json_extract(meta_json,'$.extract_attempts'),0)+1)
-			WHERE row_id IN (SELECT row_id FROM ordered WHERE n=1 OR (qa_count<=? AND bytes<=?) ORDER BY n LIMIT ?)`,
-			p.ID, p.ProjectID, p.DatasetID, p.SessionID, stamp, p.AttemptID, stamp, stamp, positiveOr(q.MaxQAs, 1<<30), positiveOr(q.MaxBytes, 1<<30), positiveOr(q.MaxEntries, -1)); err != nil {
+			WHERE row_id IN (SELECT row_id FROM ordered)`,
+			p.ID, p.ProjectID, p.DatasetID, p.SessionID, stamp, p.AttemptID, stamp, stamp); err != nil {
 			return err
 		}
 		return loadUnifiedExtractionMembers(ctx, tx, &p)
@@ -221,23 +214,6 @@ func (s *Store) MessageExtractionOutcome(ctx context.Context, item CaptureInboxI
 		WHERE task_id=? AND coalesce(json_extract(meta_json,'$.capture_attempts'),0)=?`, item.ID, item.Attempts)
 }
 
-func (s *Store) RetrySessionFlushJob(ctx context.Context, id string) (p SessionFlushJob, err error) {
-	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, `SELECT extract_batch_id,project_id,dataset_id,session_id,extract_attempt_id
-			FROM messages WHERE extract_batch_id=? AND extract_phase='failed_permanent' AND extract_result_unknown=0
-			AND archive_state<>'deleted' AND `+unifiedInboxActiveProject+` ORDER BY updated_at DESC LIMIT 1`, id).
-			Scan(&p.ID, &p.ProjectID, &p.DatasetID, &p.SessionID, &p.PreviousAttemptID); err != nil {
-			return rowError(err)
-		}
-		p.QueuedAt, p.Status, p.TriggerReason = NowUTCMicro(), "pending", "retry"
-		return execRequired(ctx, tx, `UPDATE messages SET extract_phase='queued',extract_ready_at='',updated_at=?,
-			meta_json=json_set(meta_json,'$.queued_at',?,'$.trigger_reason','retry','$.extract_error','','$.extract_error_at','')
-			WHERE extract_batch_id=? AND extract_attempt_id=? AND extract_result_unknown=0 AND archive_state<>'deleted'
-			AND extract_phase='failed_permanent' AND `+unifiedInboxActiveProject, p.QueuedAt, p.QueuedAt, p.ID, p.PreviousAttemptID)
-	})
-	return
-}
-
 func (s *Store) ListUnknownSessionExtractions(ctx context.Context, project string) ([]UnknownExtraction, error) {
 	return queryList(ctx, s.Reader(), func(row scanner) (p UnknownExtraction, err error) {
 		err = row.Scan(&p.RowID, &p.BatchID, &p.AttemptID, &p.ProjectID, &p.DatasetID, &p.SessionID, &p.UserID,
@@ -302,14 +278,14 @@ type UnifiedUnknownResolution struct {
 func (s *UnifiedStore) ReconcileUnknownAttempt(ctx context.Context, dataset string, rowID int64) (UnifiedUnknownResolution, error) {
 	var out UnifiedUnknownResolution
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		var extractUnknown, endUnknown, deleted, fallback bool
+		var extractUnknown, endUnknown, deleted bool
 		var entry, session, extractAttempt, endAttempt string
 		var extractPhase, endPhase string
 		err := tx.QueryRowContext(ctx, `SELECT entry_id,session_id,extract_attempt_id,coalesce(json_extract(meta_json,'$.session_end_attempt_id'),''),
 			extract_result_unknown,coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0),extract_phase,session_end_phase,
-			archive_state='deleted',delivery_purpose='in_session_pending'
+			archive_state='deleted'
 			FROM messages WHERE dataset_id=? AND row_id=?`, dataset, rowID).Scan(&entry, &session, &extractAttempt, &endAttempt,
-			&extractUnknown, &endUnknown, &extractPhase, &endPhase, &deleted, &fallback)
+			&extractUnknown, &endUnknown, &extractPhase, &endPhase, &deleted)
 		if err != nil {
 			return rowError(err)
 		}
@@ -338,15 +314,12 @@ func (s *UnifiedStore) ReconcileUnknownAttempt(ctx context.Context, dataset stri
 		now := NowUTCMicro()
 		if out.Extraction != "" && out.Extraction != "unknown" {
 			requeue := out.Extraction == "queued"
-			if fallback && (requeue || out.Extraction == "evidence_rejected") {
-				out.Extraction = "in_session_failed"
-			}
 			if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase=?,extract_result_unknown=0,updated_at=?,
-				extract_ready_at=CASE WHEN ? THEN CASE WHEN ? THEN ? ELSE '' END ELSE extract_ready_at END,
+				extract_ready_at=CASE WHEN ? THEN '' ELSE extract_ready_at END,
 				extract_attempt_id=CASE WHEN ? THEN '' ELSE extract_attempt_id END,
 				extract_batch_id=CASE WHEN ? AND session_end_phase='' THEN '' ELSE extract_batch_id END,
 				meta_json=json_set(meta_json,'$.extract_checked_at',?) WHERE row_id=?`, out.Extraction, now,
-				out.Extraction == "in_session_failed", requeue, now, requeue, requeue, now, rowID); err != nil {
+				requeue, requeue, requeue, now, rowID); err != nil {
 				return err
 			}
 		}
@@ -366,7 +339,7 @@ func (s *UnifiedStore) ReconcileUnknownAttempt(ctx context.Context, dataset stri
 
 func resolveUnifiedAttempt(ctx context.Context, tx *sql.Tx, dataset, session, entry, attempt, phase string, end bool) (string, error) {
 	switch phase {
-	case "succeeded", "reviewed_empty", "in_session_committed", "cancelled_project_removed":
+	case "succeeded", "reviewed_empty", "cancelled_project_removed":
 		return phase, nil
 	}
 	if attempt == "" || entry == "" {

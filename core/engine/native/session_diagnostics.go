@@ -83,11 +83,10 @@ func bridgeOutputError(code, path string) error {
 }
 
 func isDefiniteSessionOutputCode(code string) bool {
-	return definiteSessionOutputCodes[code]
+	return definiteSessionOutputCodes[code] || engine.IsBridgeHTTPDiagnosticCode(code) && engine.ClassifyCompletionFault(code, 0, nil) == engine.FaultSchemaInvalid
 }
 
 var definiteSessionOutputCodes = wordSet(`
-codex_schema_failed pi_schema_failed antigravity_schema_failed antigravity_structured_output_missing
 completion_schema_invalid completion_response_invalid lesson_source_invalid evidence_rejected
 lesson_invalid lesson_state_key_required lesson_type_invalid graph_entity_invalid
 graph_edge_invalid graph_endpoint_invalid`)

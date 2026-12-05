@@ -161,13 +161,14 @@ func (s *UnifiedStore) SetACLOverride(ctx context.Context, o ACLOverride, revisi
 		return ErrInvalidArgument
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		ok, err := queryScalar[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM projects WHERE kind=? AND id=? AND status='active' AND is_protected=0)
+		protected, err := queryRequiredScalar[bool](ctx, tx, `SELECT is_protected FROM projects WHERE kind=? AND id=? AND status='active'
 			AND EXISTS(SELECT 1 FROM agents WHERE id=? AND archived=0 AND retired_at='')`, o.TargetKind, o.TargetID, o.AgentID)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return ErrNotFound
+		if protected && (o.Access != nil && *o.Access != AccessNone ||
+			o.Capture != nil && *o.Capture || o.AutoProcess != nil && *o.AutoProcess) {
+			return ErrProjectProtected
 		}
 		now := NowUTCMicro()
 		if err := advanceUnifiedRevision(ctx, tx, now, revision...); err != nil {

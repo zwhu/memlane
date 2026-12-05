@@ -150,7 +150,7 @@ const unifiedWorkRunning = `('claimed','dispatched','engine_waiting','engine_sta
 
 const unifiedWorkQueued = `('queued','debouncing','retry_backoff')`
 
-const unifiedWorkFailed = `('failed_permanent','paused_config_error','evidence_rejected','in_session_failed')`
+const unifiedWorkFailed = `('failed_permanent','paused_config_error','evidence_rejected')`
 
 func (s *UnifiedStore) SessionHasInFlightInbox(ctx context.Context, dataset, session string) (bool, error) {
 	return queryScalar[bool](ctx, s.Reader(), `SELECT EXISTS(SELECT 1 FROM messages WHERE dataset_id=? AND session_id=?

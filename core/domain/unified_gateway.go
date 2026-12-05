@@ -26,10 +26,7 @@ type UnifiedGatewayWork struct {
 	Automatic                             bool
 }
 
-const unifiedGatewayFallback = `EXISTS(SELECT 1 FROM model_profiles WHERE is_active=1 AND removed=0 AND mode='in_session' AND provider<>'')`
-const unifiedGatewayHostOnly = `EXISTS(SELECT 1 FROM model_profiles WHERE is_active=1 AND removed=0 AND mode='in_session' AND provider='')`
-const unifiedGatewayExtractable = `((extract_phase IN ('queued','retry_backoff') AND NOT ` + unifiedGatewayHostOnly + `)
-	OR (extract_phase IN ('in_session_waiting','in_session_failed') AND extract_ready_at<>'' AND ` + unifiedGatewayFallback + `))`
+const unifiedGatewayExtractable = `extract_phase IN ('queued','retry_backoff')`
 
 // NextGatewayWork returns either one delivery or the queued entries of one session
 // owned by the same capture actor. The worker serializes this selection.
@@ -64,7 +61,6 @@ func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64) 
 		(f.capture_phase='saved' AND f.kind IN ('capture_qa','capture_trace') AND m.dataset_id=f.dataset_id
 				AND m.session_id=f.session_id AND m.agent_id=f.agent_id AND m.user_id=f.user_id
 		AND (m.engine_user,m.explicit_remember,m.extract_mode,m.automatic)=(f.engine_user,f.explicit_remember,f.extract_mode,f.automatic)
-		AND (m.delivery_purpose='in_session_pending')=(f.delivery_purpose='in_session_pending')
 		AND m.kind IN ('capture_qa','capture_trace') AND m.archive_state='available' AND m.task_id IS NOT NULL
 		AND m.capture_phase='saved' AND m.ready_to_extract)
 		ORDER BY m.event_at,m.row_id`, func(row scanner) (w UnifiedGatewayWork, err error) {
@@ -89,8 +85,7 @@ func (s *UnifiedStore) FinishGatewayDelivery(ctx context.Context, w UnifiedGatew
 		}
 		stamp := NowUTCMicro()
 		return execOne(ctx, tx, `UPDATE messages SET capture_phase='saved',entry_id=?,
-      extract_phase=CASE WHEN delivery_purpose='in_session_pending' THEN 'in_session_waiting'
- WHEN kind='capture_trace' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')<>'tool_graph' THEN 'reviewed_empty' ELSE 'queued' END,
+      extract_phase=CASE WHEN kind='capture_trace' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')<>'tool_graph' THEN 'reviewed_empty' ELSE 'queued' END,
       meta_json=json_patch(meta_json,json_object('document_id',?,'content_hash',?,'capture_phase_at',?)),updated_at=?
       WHERE row_id=? AND capture_phase='pending' AND extract_phase='awaiting_capture' AND archive_state='available'
       AND `+unifiedInboxActiveProject, entry, doc, hash, stamp, stamp, w.RowID)
@@ -111,10 +106,9 @@ func (s *UnifiedStore) ClaimGatewayExtraction(ctx context.Context, work []Unifie
 		lease.RegistryRevision, lease.AutoCaptureVersion = revision, acl.AutoCaptureVersion
 		stamp := NowUTCMicro()
 		for i := range work {
-			if err := execOne(ctx, tx, `UPDATE messages SET extract_phase='claimed',extract_attempt_id=?,extract_batch_id=?,updated_at=?,
-				meta_json=CASE WHEN delivery_purpose='in_session_pending' THEN json_set(meta_json,'$.in_session_fallback_attempt_id',?) ELSE meta_json END
+			if err := execOne(ctx, tx, `UPDATE messages SET extract_phase='claimed',extract_attempt_id=?,extract_batch_id=?,updated_at=?
 				WHERE row_id=? AND updated_at=? AND archive_state='available' AND `+unifiedGatewayExtractable+` AND `+unifiedWorkKnown,
-				attempt, attempt, stamp, attempt, work[i].RowID, work[i].UpdatedAt); err != nil {
+				attempt, attempt, stamp, work[i].RowID, work[i].UpdatedAt); err != nil {
 				return err
 			}
 			work[i].UpdatedAt = stamp
@@ -165,21 +159,12 @@ func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []Unifi
 					tries++
 				}
 			}
-			if w.DeliveryPurpose == "in_session_pending" {
-				switch next {
-				case "queued":
-					ready = stamp
-					next = "in_session_failed"
-				case "failed_permanent", "retry_backoff":
-					next = "in_session_failed"
-				}
-			}
 			if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase=CASE WHEN ?='unknown' THEN extract_phase ELSE ? END,
 				extract_result_unknown=(?='unknown'), extract_ready_at=?, updated_at=?,
 				meta_json=json_patch(meta_json,json_object('extract_error_code',?,'extract_error',nullif(?,''),'extract_error_at',CASE WHEN ?<>'' THEN ? ELSE NULL END,
 					'extract_attempts', CASE WHEN ? THEN ? ELSE json_extract(meta_json,'$.extract_attempts') END))
 				WHERE row_id=? AND ((extract_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND extract_attempt_id=?)
-					OR (?='' AND extract_phase IN ('queued','retry_backoff','in_session_waiting','in_session_failed') AND updated_at=?))`,
+					OR (?='' AND extract_phase IN ('queued','retry_backoff') AND updated_at=?))`,
 				next, next, next, ready, stamp, code, detail, code, stamp, phase == "retry_backoff", tries, w.RowID, attempt, attempt, w.UpdatedAt); err != nil {
 				return err
 			}
@@ -211,18 +196,8 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m U
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		switch {
-		case m.AuxiliaryKind != "", automatic && !acl.CanAutoProcess && (m.DeliveryPurpose == "qa" || m.DeliveryPurpose == "tool_evidence"):
+		if m.AuxiliaryKind != "" || automatic && !acl.CanAutoProcess && (m.DeliveryPurpose == "qa" || m.DeliveryPurpose == "tool_evidence") {
 			m.DeliveryPurpose, m.ExtractPhase = "archive_only", "not_required"
-		case m.DeliveryPurpose == "qa" && acl.CanAutoProcess:
-			inSession, err := queryScalar[bool](ctx, tx, "SELECT EXISTS(SELECT 1 FROM model_profiles WHERE is_active=1 AND removed=0 AND mode='in_session')")
-			if err != nil {
-				return err
-			}
-			if inSession {
-				m.DeliveryPurpose = "in_session_pending"
-				m.ReadyAt = FormatUTCMicro(time.Now().Add(time.Hour))
-			}
 		}
 		m.CapturePhase = "pending"
 		if m.DeliveryPurpose == "archive_only" {
@@ -237,6 +212,24 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m U
 func (s *Store) CaptureArchiveID(ctx context.Context, task, agent string) (string, error) {
 	return queryRequiredScalar[string](ctx, s.Reader(), `SELECT cast(row_id AS TEXT) FROM messages
 		WHERE task_id=? AND agent_id=? AND archive_state='available'`, task, agent)
+}
+
+// RetryGatewayExtractionBatch requeues the latest known failed attempt in a batch.
+func (s *UnifiedStore) RetryGatewayExtractionBatch(ctx context.Context, batch string) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		attempt, err := queryRequiredScalar[string](ctx, tx, `SELECT extract_attempt_id FROM messages
+      WHERE extract_batch_id=? AND extract_phase='failed_permanent' AND archive_state<>'deleted'
+      AND `+unifiedWorkKnown+` AND `+unifiedInboxActiveProject+` ORDER BY updated_at DESC,row_id DESC LIMIT 1`, batch)
+		if err != nil {
+			return err
+		}
+		now := NowUTCMicro()
+		return execRequired(ctx, tx, `UPDATE messages SET extract_phase='queued',extract_ready_at='',updated_at=?,
+      meta_json=json_set(json_remove(meta_json,'$.extract_error_code','$.extract_error','$.extract_error_at'),
+        '$.queued_at',?,'$.trigger_reason','retry')
+      WHERE extract_batch_id=? AND extract_attempt_id=? AND archive_state<>'deleted'
+      AND extract_phase='failed_permanent' AND `+unifiedWorkKnown+` AND `+unifiedInboxActiveProject, now, now, batch, attempt)
+	})
 }
 
 func (s *UnifiedStore) FailGatewayDelivery(ctx context.Context, w UnifiedGatewayWork, code string) error {
@@ -279,7 +272,10 @@ func (s *UnifiedStore) ResolveGatewayProject(ctx context.Context, id, workspace,
 
 func (s *UnifiedStore) RecoverGatewayWork(ctx context.Context) error {
 	if err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase=CASE WHEN delivery_purpose='in_session_pending' THEN 'in_session_failed' ELSE 'queued' END,updated_at=?
+		if err := normalizeRetiredPushMessages(ctx, tx); err != nil {
+			return err
+		}
+		if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase='queued',updated_at=?
 			WHERE extract_phase='claimed' AND `+unifiedWorkKnown, NowUTCMicro()); err != nil {
 			return err
 		}
@@ -449,13 +445,6 @@ func (s *UnifiedStore) EndGatewaySession(ctx context.Context, p Project, agent, 
 		if err := execSQL(ctx, tx, `UPDATE sessions SET status='ended',updated_at=?
 	WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND status='active'`,
 			stamp, p.DatasetID, session, agent, principal); err != nil {
-			return err
-		}
-		if err := execSQL(ctx, tx, `UPDATE messages SET extract_ready_at=?,updated_at=?,
-	extract_phase=CASE WHEN extract_phase='in_session_waiting' THEN 'in_session_failed' ELSE extract_phase END
-	WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='available'
-	AND delivery_purpose='in_session_pending' AND extract_phase IN ('awaiting_capture','in_session_waiting','in_session_failed')
-	AND extract_result_unknown=0`, stamp, stamp, p.DatasetID, session, agent, principal); err != nil {
 			return err
 		}
 		if err := execSQL(ctx, tx, `UPDATE messages SET extract_ready_at='',updated_at=?

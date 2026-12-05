@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -37,8 +36,6 @@ var ErrWorkersStillActive = errors.New("inbox workers still active after shutdow
 type InboxWorker struct {
 	store              *domain.Store
 	workMu             sync.Mutex
-	now                func() time.Time
-	conflictReviews    map[string]time.Time
 	deliveryMu         sync.Mutex
 	active             atomic.Bool
 	stopBarrierTimeout time.Duration
@@ -211,23 +208,6 @@ func (w *InboxWorker) Stop(ctx context.Context) error {
 	}
 }
 
-func sessionExtractionRetryClass(err error) (code string, transient bool) {
-	if err == nil || errors.Is(err, errExtractionNotStarted) || errors.Is(err, context.Canceled) {
-		return "", false
-	}
-	structuredCode, status := extractionErrorDetails(err)
-	if code, transient := engine.ExtractionCompletionClass(structuredCode, status); code != "" || structuredCode != "" {
-		return code, transient
-	}
-	switch {
-	case errors.Is(err, bridge.ErrRemoteInterrupted):
-		return "temporary_disconnect", true
-	case errors.Is(err, context.DeadlineExceeded) && isPreDispatchError(err):
-		return "deadline_exceeded", true
-	}
-	return "", false
-}
-
 type completionPhaseError interface {
 	CompletionPhase() string
 }
@@ -352,7 +332,7 @@ func (w *InboxWorker) RetryFailed(ctx context.Context, projectID string) ([]stri
 
 func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) ([]string, error) {
 	var retried []string
-	ids, flushIDs, err := w.store.RetryableInboxWork(ctx, projectID)
+	ids, batchIDs, err := w.store.RetryableInboxWork(ctx, projectID)
 	if err != nil {
 		return retried, err
 	}
@@ -362,10 +342,7 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 		retry func(context.Context, string) error
 	}{
 		{ids, func(ctx context.Context, id string) error { _, err := w.store.RetryInboxItem(ctx, id); return err }},
-		{flushIDs, func(ctx context.Context, id string) error {
-			_, err := w.store.RetrySessionFlushJob(ctx, id)
-			return err
-		}},
+		{batchIDs, w.store.RetryGatewayExtractionBatch},
 	} {
 		for _, id := range batch.ids {
 			err := batch.retry(ctx, id)
@@ -460,7 +437,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		return delivered, err
 	}
 	if len(work) == 0 {
-		return w.reviewConflicts(ctx)
+		return false, nil
 	}
 	item := work[0]
 	if item.CapturePhase == "pending" {
@@ -552,10 +529,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	if err := guardToolGraphCleanup(ctx, w.store, item.DatasetID); err != nil {
 		return delivered, w.store.SettleGatewayExtraction(ctx, work, attempt, "retry_backoff", "tool_graph_cleanup_pending", "")
 	}
-	switch captureExtractMode(item.ExtractMode) {
-	case captureExtractConflictReview:
-		req.Mode = engine.ExtractModeConflictReview
-	case captureExtractToolGraph:
+	if item.ExtractMode == string(captureExtractToolGraph) {
 		req.Mode = engine.ExtractModeToolGraph
 	}
 	req.AuthorizeResult = req.AuthorizeWork
@@ -567,7 +541,8 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	phase, code := unifiedExtractionOutcome(ctx, result, err)
+	decision := DecideSettlement(ctx, result, err)
+	phase, code := decision.NextPhase, decision.ReasonCode
 	if req.Mode == engine.ExtractModeToolGraph && err == nil {
 		if slices.ContainsFunc(req.ExpectedEntryIDs, func(id string) bool { return !slices.Contains(result.CoveredEntryIDs, id) }) {
 			phase, code = "unknown", "result_unconfirmed"
@@ -575,11 +550,8 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 			phase = "succeeded"
 		}
 	}
-	if err == nil {
-		w.markConflictReviewDirty(item.DatasetID)
-	}
 	var detail string
-	if _, _, _, validation := describeNativeValidationFailure(code); phase == "failed_permanent" && validation {
+	if decision.IncludeDiagnostic {
 		detail = formatExtractionDiagnostic(result, code, err)
 	}
 	persistErr := store.SettleGatewayExtraction(finish, work, attempt, phase, code, detail)
@@ -589,56 +561,144 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	return true, persistErr
 }
 
-func unifiedExtractionOutcome(ctx context.Context, result engine.ExtractResult, err error) (phase, code string) {
-	if err == nil && result.PendingGroups == 0 {
-		return "reviewed_empty", ""
+// SettlementDecision specifies the persisted state and safe diagnostic for a Pull attempt.
+type SettlementDecision struct {
+	NextPhase         string
+	ReasonCode        string
+	IncludeDiagnostic bool
+}
+
+const (
+	settlementPermanent = "failed_permanent"
+	settlementBackoff   = "retry_backoff"
+)
+
+type settlementInput struct {
+	err             error
+	callerCancelled bool
+	result          engine.ExtractResult
+	code            string
+	status          int
+	fault           bridge.FaultClass
+}
+
+// Rules are evaluated in order. In particular, an ambiguous result must be
+// reconciled before retry, even when its accompanying status looks transient.
+type settlementRule struct {
+	matches       func(settlementInput) bool
+	phase, reason string
+}
+
+var settlementTransportRules = []settlementRule{
+	{func(in settlementInput) bool { return in.err == nil && in.result.PendingGroups == 0 }, "reviewed_empty", ""},
+	{func(in settlementInput) bool { return in.err == nil }, "queued", ""},
+	{func(in settlementInput) bool { return isCleanupUnknownError(in.err) }, "unknown", "result_unconfirmed"},
+	{func(in settlementInput) bool { return bridge.IsWatchdogTimeout(in.code, in.err) }, settlementPermanent, "timeout"},
+	{func(in settlementInput) bool { return isPreDispatchCancellation(in.err) }, "queued", ""},
+	{func(in settlementInput) bool { return in.callerCancelled || extractionTransportUnconfirmed(in.err) }, "unknown", "result_unconfirmed"},
+}
+
+var settlementErrorRules = []settlementRule{
+	{func(in settlementInput) bool { return errors.Is(in.err, engine.ErrUnsupportedCapability) }, settlementPermanent, "unsupported_capability"},
+	{func(in settlementInput) bool {
+		return errors.Is(in.err, domain.ErrForbidden) || errors.Is(in.err, engine.ErrForbidden) || errors.Is(in.err, engine.ErrUnauthorized)
+	}, settlementPermanent, "authorization_failed"},
+	{func(in settlementInput) bool {
+		return in.result.PendingGroups > 0 && in.code == ""
+	}, "unknown", "result_unconfirmed"},
+	{func(in settlementInput) bool { return errors.Is(in.err, errExtractionNotStarted) }, settlementBackoff, "extraction_not_started"},
+	{func(in settlementInput) bool { return errors.Is(in.err, engine.ErrModelDigestMismatch) }, settlementBackoff, "model_digest_mismatch"},
+	{func(in settlementInput) bool {
+		return errors.Is(in.err, bridge.ErrPoolClosing) && isPreDispatchError(in.err)
+	}, settlementBackoff, "bridge_pool_closing"},
+	{func(in settlementInput) bool {
+		return in.code == "" && errors.Is(in.err, bridge.ErrRemoteInterrupted)
+	}, settlementBackoff, "temporary_disconnect"},
+	{func(in settlementInput) bool {
+		return in.code == "" && in.status == 0 && errors.Is(in.err, engine.ErrUnavailable)
+	}, settlementBackoff, "engine_unavailable"},
+	{func(in settlementInput) bool {
+		return (in.code == "engine_internal_error" || errors.Is(in.err, engine.ErrInternal)) &&
+			(strings.Contains(strings.ToLower(in.err.Error()), "fd_limit_exceeded") ||
+				strings.Contains(strings.ToLower(in.err.Error()), "too many open files"))
+	}, settlementPermanent, "fd_limit_exceeded"},
+	{func(in settlementInput) bool {
+		return in.code == "engine_internal_error" || errors.Is(in.err, engine.ErrInternal)
+	}, settlementPermanent, "engine_internal_error"},
+}
+
+var settlementCodePhases = map[string]string{
+	"generation_not_configured":      settlementPermanent,
+	"bridge_inactive":                settlementPermanent,
+	"evidence_rejected":              settlementPermanent,
+	"model_not_found":                settlementPermanent,
+	"generation_handoff_in_progress": settlementBackoff,
+	"generation_handoff_busy":        settlementBackoff,
+	"model_digest_mismatch":          settlementBackoff,
+	"tool_graph_cleanup_pending":     settlementBackoff,
+	"timeout":                        settlementBackoff,
+	"deadline_exceeded":              settlementBackoff,
+}
+
+// DecideSettlement maps a completion outcome to the next durable inbox state.
+func DecideSettlement(ctx context.Context, result engine.ExtractResult, err error) SettlementDecision {
+	code, status := extractionErrorDetails(err)
+	in := settlementInput{err: err, callerCancelled: ctx.Err() != nil, result: result, code: code, status: status, fault: engine.CompletionFault(err)}
+	if decision, matched := matchSettlement(in, settlementTransportRules); matched {
+		return decision
 	}
-	if err == nil {
-		return "queued", ""
+	if validation := extractionValidationCode(result, err, code); validation != "" {
+		return SettlementDecision{NextPhase: settlementPermanent, ReasonCode: validation, IncludeDiagnostic: true}
 	}
-	code = extractionErrorCode(err)
-	switch {
-	case code == "codex_timeout" || code == "pi_timeout" || code == "antigravity_timeout" || code == "traex_timeout":
-		return "failed_permanent", code
-	case isPreDispatchCancellation(err):
-		return "queued", ""
-	case ctx.Err() != nil || extractionTransportUnconfirmed(err):
-		return "unknown", "result_unconfirmed"
+	if decision, matched := matchSettlement(in, settlementErrorRules); matched {
+		return decision
 	}
-	if validationCode := extractionValidationCode(result, err, code); validationCode != "" {
-		return "failed_permanent", validationCode
+	if phase, ok := settlementCodePhases[code]; ok {
+		return SettlementDecision{NextPhase: phase, ReasonCode: code}
 	}
-	switch {
-	case result.PendingGroups > 0 && code == "" && !errors.Is(err, domain.ErrForbidden):
-		return "unknown", "result_unconfirmed"
-	case isRetryableEnginePause(err):
-		return "retry_backoff", code
-	case errors.Is(err, engine.ErrUnsupportedCapability):
-		return "failed_permanent", "unsupported_capability"
-	case errors.Is(err, domain.ErrForbidden):
-		return "failed_permanent", "authorization_failed"
-	case code == "engine_internal_error" || errors.Is(err, engine.ErrInternal):
-		detail := strings.ToLower(err.Error())
-		if strings.Contains(detail, "fd_limit_exceeded") || strings.Contains(detail, "too many open files") {
-			return "failed_permanent", "fd_limit_exceeded"
+	return settleCompletionFault(in)
+}
+
+func matchSettlement(in settlementInput, rules []settlementRule) (SettlementDecision, bool) {
+	for _, rule := range rules {
+		if !rule.matches(in) {
+			continue
 		}
-		return "failed_permanent", "engine_internal_error"
-	case code == "evidence_rejected":
-		return "failed_permanent", code
+		reason := rule.reason
+		if reason == "timeout" && bridge.IsHTTPDiagnosticCode(in.code) {
+			reason = in.code
+		}
+		return SettlementDecision{NextPhase: rule.phase, ReasonCode: reason}, true
 	}
-	if retryCode, transient := sessionExtractionRetryClass(err); transient {
-		return "retry_backoff", retryCode
+	return SettlementDecision{}, false
+}
+
+func settleCompletionFault(in settlementInput) SettlementDecision {
+	code := in.code
+	switch in.fault {
+	case bridge.FaultRateLimited:
+		if !bridge.IsProviderRateLimit(code) && code != "bridge_busy" {
+			code = "429"
+		}
+		return SettlementDecision{NextPhase: settlementBackoff, ReasonCode: code}
+	case bridge.FaultUnavailable:
+		if bridge.IsTransientUnavailable(code) || code == "" && (in.status == 502 || in.status == 503 || in.status == 529) {
+			if code == "" {
+				code = fmt.Sprint(in.status)
+			}
+			return SettlementDecision{NextPhase: settlementBackoff, ReasonCode: code}
+		}
+	case bridge.FaultAuthRequired:
+		if code != "auth_failed" && !bridge.IsHTTPDiagnosticCode(code) {
+			code = "unauthorized"
+		}
+		return SettlementDecision{NextPhase: settlementPermanent, ReasonCode: code}
 	}
-	switch code {
-	case "generation_not_configured", "bridge_inactive", "model_not_found", "codex_model_unavailable", "unauthorized", "auth_failed",
-		"codex_authentication_required", "antigravity_authentication_required", "pi_authentication_required", "traex_authentication_required":
-	default:
+	if !bridge.IsHTTPDiagnosticCode(code) {
 		code = "processing_failed"
-		if errors.Is(err, engine.ErrForbidden) || errors.Is(err, engine.ErrUnauthorized) {
-			code = "authorization_failed"
-		}
 	}
-	return "failed_permanent", code
+	return SettlementDecision{NextPhase: settlementPermanent, ReasonCode: code,
+		IncludeDiagnostic: in.fault == bridge.FaultSchemaInvalid && code != "processing_failed"}
 }
 
 func extractionValidationCode(result engine.ExtractResult, err error, structuredCode string) string {
@@ -768,125 +828,4 @@ func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWor
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	return true, store.FinishGatewayDelivery(finish, item, result.EntryID, result.DocumentID, result.ContentHash)
-}
-
-func (w *InboxWorker) clock() time.Time {
-	if w.now != nil {
-		return w.now()
-	}
-	return time.Now()
-}
-
-func (w *InboxWorker) markConflictReviewDirty(dataset string) {
-	if w.cfg.ConflictReviewInterval <= 0 || dataset == "" {
-		return
-	}
-	if w.conflictReviews == nil {
-		w.conflictReviews = map[string]time.Time{}
-	}
-	delay := w.cfg.ConflictReviewIdleDelay
-	if delay <= 0 {
-		delay = min(DefaultConflictReviewIdleDelay, w.cfg.ConflictReviewInterval)
-	}
-	w.conflictReviews[dataset] = w.clock().Add(delay)
-}
-
-func (w *InboxWorker) reviewConflicts(ctx context.Context) (bool, error) {
-	if w.server.startupModelError() != "" {
-		return false, nil
-	}
-	now := w.clock()
-	for dataset, due := range w.conflictReviews {
-		if now.Before(due) {
-			continue
-		}
-		managed, err := w.store.IsManagedProjectDataset(ctx, dataset)
-		if err != nil {
-			return false, err
-		}
-		if !managed {
-			delete(w.conflictReviews, dataset)
-			continue
-		}
-		result, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{
-			Scope: engine.Scope{DatasetID: dataset}, Mode: engine.ExtractModeConflictReview,
-			AutomaticConflictReview: true, OutputLanguage: w.cfg.OutputLanguage,
-		})
-		if err == nil && result.OK || errors.Is(err, engine.ErrUnsupportedCapability) || errors.Is(err, engine.ErrInvalidArgument) {
-			delete(w.conflictReviews, dataset)
-		} else {
-			w.conflictReviews[dataset] = now.Add(w.cfg.ConflictReviewInterval)
-		}
-		return err == nil && result.OK, nil
-	}
-	return false, nil
-}
-
-func isRetryableEnginePause(err error) bool {
-	if err == nil || isCleanupUnknownError(err) || errors.Is(err, engine.ErrUnsupportedCapability) {
-		return false
-	}
-	if errors.Is(err, errExtractionNotStarted) {
-		return true
-	}
-	// A dispatched extraction with no confirmed result goes through read-only reconciliation.
-	if errors.Is(err, errExtractionResultUnconfirmed) || (errors.Is(err, context.DeadlineExceeded) && !isPreDispatchError(err)) {
-		return false
-	}
-	if errors.Is(err, bridge.ErrPoolClosing) {
-		return isPreDispatchError(err)
-	}
-	if errors.Is(err, bridge.ErrRemoteInterrupted) || errors.Is(err, bridge.ErrIdleTimeout) || errors.Is(err, bridge.ErrTurnTimeout) {
-		return false
-	}
-	switch extractionErrorCode(err) {
-	case "bridge_busy", "bridge_inactive", "generation_not_configured", "generation_handoff_in_progress",
-		"codex_process_unavailable", "pi_process_unavailable", "antigravity_process_unavailable", "tool_graph_cleanup_pending":
-		return true
-	case "codex_model_unavailable", "official_extract_failed", "bridge_turn_timeout_invalid", "codex_authentication_required",
-		"traex_tools_not_isolated", "codex_timeout", "pi_timeout", "antigravity_timeout", "traex_timeout", "codex_schema_failed":
-		return false
-	}
-	if isPreDispatchCancellation(err) || isRetryableModelConflict(err) {
-		return true
-	}
-	var engErr *engine.EngineError
-	if errors.As(err, &engErr) && engErr != nil {
-		if engErr.StatusCode == http.StatusTooManyRequests && engErr.Code == "rate_or_quota_limit" {
-			return true
-		}
-		if engErr.Code == "engine_unavailable" {
-			return true
-		}
-		// HTTP 500 (e.g. CogneeSystemError during extraction) and other non-503 HTTP errors
-		// must transition the item to failed rather than spinning forever in pending.
-		if engErr.StatusCode > 0 {
-			return false
-		}
-	}
-	if errors.Is(err, engine.ErrUnavailable) {
-		return true
-	}
-	return strings.Contains(err.Error(), "generation_not_configured")
-}
-func isRetryableModelConflict(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, engine.ErrModelDigestMismatch) {
-		return true
-	}
-	var engErr *engine.EngineError
-	if errors.As(err, &engErr) && engErr != nil {
-		switch engErr.Code {
-		case "model_digest_mismatch", "generation_handoff_in_progress", "generation_handoff_busy":
-			return true
-		case "idempotency_key_conflict", "operation_id_conflict", "generation_stop_unconfirmed":
-			return false
-		}
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "generation_handoff_in_progress") ||
-		strings.Contains(msg, "generation_handoff_busy") ||
-		strings.Contains(msg, "model_digest_mismatch")
 }
