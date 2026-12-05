@@ -89,18 +89,11 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 			a.checkSessionAutoLoad(s, *i, scroll)
 		}
 
-		headerBorder := ui.Transparent
-		if paged || scroll.Y > 2 {
-			headerBorder = tok.Border
-		}
-		ui.Column(c.Key("project-detail-header")).FillWidth().Shrink(0).Padding(sp6, sp10, sp2, sp10).
-			BorderWidth(0, 0, 1, 0).BorderColor(headerBorder).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(readerMaxW).Gap(sp3).Children(func() {
-				a.projectDetailHeader(c, s, i, paged)
-				if i.BodyTruncated {
-					homeText(c, "正文超过 8 MiB，已截断显示", homeMeta)
-				}
-			})
+		detailHeaderContainer(c, "project-detail-header", paged || scroll.Y > 2, func() {
+			a.projectDetailHeader(c, s, i, paged)
+			if i.BodyTruncated {
+				homeText(c, "正文超过 8 MiB，已截断显示", homeMeta)
+			}
 		})
 
 		fadeKey := fmt.Sprintf("project-detail-body-%d", a.motionRuns.docBodyFade)
@@ -123,14 +116,12 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 					rows := buildDocumentDetailRows(a, *i, presentation)
 					a.renderDetailRowList(c, s, *i, scrollKey, scroll, rows)
 				} else {
-					ui.Scroll(c.Key("project-detail-scroll-"+scrollKey)).Grow(1).MinHeight(0).FillWidth().TrackScroll(scroll).Padding(sp3, sp10, sp8, sp10).Children(func() {
-						ui.Column(c).FillWidth().MaxWidth(readerMaxW).Gap(sp4).Children(func() {
-							markdown.View(c.Key("body-"+key), presentation.VisibleBody, a.v4MarkdownOptions(fsReading))
-							if presentation.Unrecognized {
-								ui.Text(c, "原文格式未识别，保留原文").FontSize(fsCaption).TextColor(tok.Text3)
-							}
-							a.projectDetailTail(c, s, i)
-						})
+					detailScrollBody(c, "project-detail-scroll-"+scrollKey, scroll, sp3, func() {
+						markdown.View(c.Key("body-"+key), presentation.VisibleBody, a.v4MarkdownOptions(fsReading))
+						if presentation.Unrecognized {
+							ui.Text(c, "原文格式未识别，保留原文").FontSize(fsCaption).TextColor(tok.Text3)
+						}
+						a.projectDetailTail(c, s, i)
 					})
 				}
 			}
@@ -323,8 +314,7 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 		a.sourceContext(c, s)
 	}
 	a.subagentContext(c, s, *i)
-	ui.Row(c).Label("项目内容工具栏").FillWidth().MinHeight(28).Padding(0, 0, sp4, 0).Gap(sp2).AlignItems(ui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
+	detailToolbarRow(c, "项目内容工具栏", func() {
 		agentLogo(c, recentAgentIcon(*i), 18)
 		status := sessionSourceAgentDisplay(*i)
 		if p, ok := a.current(); ok && p.Name != "" {
@@ -407,27 +397,25 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 
 func (a *App) renderMissingSessionHistory(c *ui.Context, s *pane, i Item, scrollKey string, scroll *ui.ScrollState) {
 	agentLabel := sessionSourceAgentDisplay(i)
-	ui.Scroll(c.Key("project-detail-scroll-"+scrollKey)).Grow(1).MinHeight(0).FillWidth().TrackScroll(scroll).Padding(sp4, sp10, sp8, sp10).Children(func() {
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Gap(sp4).Children(func() {
-			ui.Column(c).FillWidth().Padding(sp4).Gap(sp3).Radius(radius).Background(tok.Fill1).Border(1, tok.Border).Children(func() {
-				ui.Text(c, "未找到对应原始会话原文（可能已过期或未留存）").Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).LineHeight(1.5)
-				ui.Column(c).FillWidth().Gap(sp2).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-						homeText(c, "历史会话 ID", homeMeta).Shrink(0)
-						row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
-						row.Children(func() {
-							ui.Text(c, i.ID).Font(fontMono).FontSize(fsFootnote).TextColor(tok.Text1).SingleLine().MinWidth(0).Tooltip(i.ID)
-							hoverCopyAction(c, row, "复制历史会话 ID", func() { c.WriteClipboard(i.ID); a.copyFeedback("历史会话 ID") })
-						})
-					})
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-						homeText(c, "来源 Agent", homeMeta).Shrink(0)
-						ui.Text(c, agentLabel).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text1).SingleLine()
+	detailScrollBody(c, "project-detail-scroll-"+scrollKey, scroll, sp4, func() {
+		ui.Column(c).FillWidth().Padding(sp4).Gap(sp3).Radius(radius).Background(tok.Fill1).Border(1, tok.Border).Children(func() {
+			ui.Text(c, "未找到对应原始会话原文（可能已过期或未留存）").Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).LineHeight(1.5)
+			ui.Column(c).FillWidth().Gap(sp2).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+					homeText(c, "历史会话 ID", homeMeta).Shrink(0)
+					row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
+					row.Children(func() {
+						ui.Text(c, i.ID).Font(fontMono).FontSize(fsFootnote).TextColor(tok.Text1).SingleLine().MinWidth(0).Tooltip(i.ID)
+						hoverCopyAction(c, row, "复制历史会话 ID", func() { c.WriteClipboard(i.ID); a.copyFeedback("历史会话 ID") })
 					})
 				})
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+					homeText(c, "来源 Agent", homeMeta).Shrink(0)
+					ui.Text(c, agentLabel).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text1).SingleLine()
+				})
 			})
-			a.projectDetailTail(c, s, &i)
 		})
+		a.projectDetailTail(c, s, &i)
 	})
 }
 

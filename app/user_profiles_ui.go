@@ -243,8 +243,7 @@ func (a *App) userProfileReaderHeader(c *ui.Context, p userProfile, s *userProfi
 	} else if p.Status == "failed" {
 		methodLabel = "导入未完成"
 	}
-	ui.Row(c).Label("用户画像内容工具栏").FillWidth().MinHeight(28).Padding(0, 0, sp4, 0).Gap(sp2).AlignItems(ui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
+	detailToolbarRow(c, "用户画像内容工具栏", func() {
 		agentLogo(c, agentBrandIconFor(p.Kind, p.Name), 22)
 		ui.Text(c, p.Name+" 对你的了解").Font(fontUI).FontSize(fsHeading).FontWeight(600).TextColor(tok.Text1).SingleLine()
 		homeText(c, "·", homeMeta)

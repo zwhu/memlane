@@ -409,8 +409,6 @@ func (a *App) knowledgeListPreview(c *ui.Context, s *pane, i Item) {
 	})
 }
 
-func (a *App) knowledgeDialog(c *ui.Context) {}
-
 func (a *App) closeKnowledgeDetail(s *pane) {
 	s.Knowledge.Detail, a.projectUI.InfoOpen, s.History = false, false, nil
 	if s.HomeAnchor != nil {

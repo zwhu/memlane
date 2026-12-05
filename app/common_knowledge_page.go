@@ -350,59 +350,56 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 			a.commonDeletionBanner(c, i)
 		}
 		scroll := projectDetailScroll(s, i.Key())
-		ui.Scroll(c.Key("common-detail-"+i.Key())).Grow(1).MinHeight(0).TrackScroll(scroll).Padding(sp6, sp10, sp8, sp10).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(readerMaxW).Gap(sp4).Children(func() {
-				ui.Row(c).Label("通用记忆内容工具栏").FillWidth().MinHeight(28).Padding(0, 0, sp4, 0).Gap(sp2).AlignItems(ui.Center).
-					BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-					agentLogo(c, recentAgentIcon(i), 18)
-					v4CategoryChip(c, commonCategoryLabel(i.CommonCategory))
-					row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
-					row.Children(func() {
-						ui.Text(c, displayDate(i.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
-						hoverCopyAction(c, row, "复制内容", func() { c.WriteClipboard(itemPresentation(i).VisibleBody); a.copyFeedback("内容") }).Disabled(!i.BodyLoaded)
-					})
-					v4RecallChip(c, i)
-					knowledgeBasisTag(c, i)
-					ui.Spacer(c)
-					anchor := readingAction(c, "内容信息", readingInfo, func() { a.projectUI.InfoOpen = !a.projectUI.InfoOpen; a.projectUI.InfoKey = i.Key() })
-					if a.projectUI.InfoKey != i.Key() {
-						a.projectUI.InfoOpen = false
-					}
-					a.contentInformation(c, anchor, i)
-					a.commonReadActions(c, i)
+		detailScrollBody(c, "common-detail-"+i.Key(), scroll, sp6, func() {
+			detailToolbarRow(c, "通用记忆内容工具栏", func() {
+				agentLogo(c, recentAgentIcon(i), 18)
+				v4CategoryChip(c, commonCategoryLabel(i.CommonCategory))
+				row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
+				row.Children(func() {
+					ui.Text(c, displayDate(i.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
+					hoverCopyAction(c, row, "复制内容", func() { c.WriteClipboard(itemPresentation(i).VisibleBody); a.copyFeedback("内容") }).Disabled(!i.BodyLoaded)
 				})
-				parts, canonical := commonReadingParts(i)
-				title := projectDisplayTitle(i)
-				if canonical {
-					title = parts.Title
+				v4RecallChip(c, i)
+				knowledgeBasisTag(c, i)
+				ui.Spacer(c)
+				anchor := readingAction(c, "内容信息", readingInfo, func() { a.projectUI.InfoOpen = !a.projectUI.InfoOpen; a.projectUI.InfoKey = i.Key() })
+				if a.projectUI.InfoKey != i.Key() {
+					a.projectUI.InfoOpen = false
 				}
-				homeText(c, title, homeHeading).FontSize(fsTitle).LineHeight(1.35)
-				if s.Error != "" {
-					homeText(c, "内容未刷新 · "+s.Error, homeMeta)
-				}
-				if !i.BodyLoaded && s.Reading {
-					v4SkeletonGroup(c, 3, 2, false, false)
-				} else if canonical {
-					a.commonMarkdown(c, "common-body-"+i.Key(), parts.Body)
-					if parts.Applicability != "" {
-						ui.Column(c).FillWidth().Margin(sp2, 0, 0, 0).Padding(sp4, 0, 0, 0).Gap(sp2).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
-							ui.Text(c, "适用条件").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
-							a.commonMarkdown(c, "common-conditions-"+i.Key(), parts.Applicability)
-						})
-					}
-					if parts.Source != "" {
-						ui.Column(c).FillWidth().Margin(sp2, 0, 0, 0).Padding(sp4, 0, 0, 0).Gap(sp2).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
-							ui.Text(c, "原始来源").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
-							ui.Text(c, parts.Source).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text2).LineHeight(1.6)
-						})
-					}
-				} else {
-					a.commonMarkdown(c, "common-original-"+i.Key(), itemPresentation(i).VisibleBody)
-				}
-				if i.BodyTruncated {
-					ui.Text(c, "正文超过 8 MiB，已截断显示").FontSize(fsCaption).TextColor(tok.Text3)
-				}
+				a.contentInformation(c, anchor, i)
+				a.commonReadActions(c, i)
 			})
+			parts, canonical := commonReadingParts(i)
+			title := projectDisplayTitle(i)
+			if canonical {
+				title = parts.Title
+			}
+			homeText(c, title, homeHeading).FontSize(fsTitle).LineHeight(1.35)
+			if s.Error != "" {
+				homeText(c, "内容未刷新 · "+s.Error, homeMeta)
+			}
+			if !i.BodyLoaded && s.Reading {
+				v4SkeletonGroup(c, 3, 2, false, false)
+			} else if canonical {
+				a.commonMarkdown(c, "common-body-"+i.Key(), parts.Body)
+				if parts.Applicability != "" {
+					ui.Column(c).FillWidth().Margin(sp2, 0, 0, 0).Padding(sp4, 0, 0, 0).Gap(sp2).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
+						ui.Text(c, "适用条件").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
+						a.commonMarkdown(c, "common-conditions-"+i.Key(), parts.Applicability)
+					})
+				}
+				if parts.Source != "" {
+					ui.Column(c).FillWidth().Margin(sp2, 0, 0, 0).Padding(sp4, 0, 0, 0).Gap(sp2).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
+						ui.Text(c, "原始来源").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
+						ui.Text(c, parts.Source).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text2).LineHeight(1.6)
+					})
+				}
+			} else {
+				a.commonMarkdown(c, "common-original-"+i.Key(), itemPresentation(i).VisibleBody)
+			}
+			if i.BodyTruncated {
+				ui.Text(c, "正文超过 8 MiB，已截断显示").FontSize(fsCaption).TextColor(tok.Text3)
+			}
 		})
 		a.renderDetailCopyFooter(c, "通用记忆阅读栏", "跨项目参考 · 项目明确约定优先", i.BodyLoaded, false, func() {
 			c.WriteClipboard(itemPresentation(i).VisibleBody)

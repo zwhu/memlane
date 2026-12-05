@@ -9,7 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/app/reading"
+	"github.com/zwhu/memlane/app/settings"
 )
 
 type SessionHistoryPage struct {
@@ -42,7 +45,7 @@ func sessionCopyBody(s *pane, item Item) string {
 		}
 		return body.String()
 	}
-	if s.SessionTools && s.SourcePage != nil && s.SourcePage.ID == item.ID && s.SourcePage.Dataset == item.Dataset && item.Detail != nil {
+	if s.SessionTools && sessionHistoryFor(s, item) != nil && item.Detail != nil {
 		body, _ := json.MarshalIndent(item.Detail.Traces, "", "  ")
 		return string(body)
 	}
@@ -69,26 +72,25 @@ func validateSessionHistoryPage(page SessionHistoryPage, dataset, sessionID, use
 }
 
 func mergeSessionHistoryMeta(item *Item, page SessionHistoryPage, refreshChildren bool) {
-	prevSess := item.Session
 	if page.Session.ID != "" {
 		sess := page.Session
-		if !sess.IsSubagent && prevSess != nil && prevSess.IsSubagent {
-			sess.IsSubagent = true
-		}
-		if sess.ParentSessionID == "" && prevSess != nil {
-			sess.ParentSessionID = prevSess.ParentSessionID
-		}
-		if sess.SubagentRole == "" && prevSess != nil {
-			sess.SubagentRole = prevSess.SubagentRole
-		}
-		if sess.NestingDepth == 0 && prevSess != nil {
-			sess.NestingDepth = prevSess.NestingDepth
-		}
-		if sess.Agent == "" && prevSess != nil {
-			sess.Agent = prevSess.Agent
-		}
-		if sess.AgentKind == "" && prevSess != nil {
-			sess.AgentKind = prevSess.AgentKind
+		if prev := item.Session; prev != nil {
+			sess.IsSubagent = sess.IsSubagent || prev.IsSubagent
+			if sess.ParentSessionID == "" {
+				sess.ParentSessionID = prev.ParentSessionID
+			}
+			if sess.SubagentRole == "" {
+				sess.SubagentRole = prev.SubagentRole
+			}
+			if sess.NestingDepth == 0 {
+				sess.NestingDepth = prev.NestingDepth
+			}
+			if sess.Agent == "" {
+				sess.Agent = prev.Agent
+			}
+			if sess.AgentKind == "" {
+				sess.AgentKind = prev.AgentKind
+			}
 		}
 		item.Session = &sess
 	}
@@ -121,13 +123,12 @@ func sessionItemFromHistoryPage(item Item, page SessionHistoryPage) (Item, *Sess
 		item.Date = page.Updated
 	}
 	mergeSessionHistoryMeta(&item, page, true)
-	item.Detail, item.Body = &page.SessionDetail, sessionPageBody(page.SessionDetail)
+	item.Detail, item.Body, item.ReadingState = &page.SessionDetail, sessionPageBody(page.SessionDetail), "ready"
 	if page.HistoryAvailable != nil && !*page.HistoryAvailable {
 		item.SessionSummary = sessionHistoryUnavailable(page.HistoryMissingReason)
 	} else {
 		item.SessionSummary = sessionCoverage(page.SessionDetail)
 	}
-	item.ReadingState = "ready"
 	if page.Label != "" {
 		item.Title = sessionLabelTitle(page.Label, page.HostNamed)
 	} else if len(page.QAs) > 0 {
@@ -184,20 +185,14 @@ func (a *App) extractRawSessionQA(s *pane, item Item, archiveID string) {
 		item.Session == nil || !item.Session.ArchiveBacked || s.SourcePage == nil || s.Reading {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	if s.readCancel != nil {
-		s.readCancel()
-	}
-	s.readCancel = cancel
-	s.readRequest++
-	request, epoch, authEpoch := s.readRequest, a.epoch, a.authEpoch
+	ctx, cancel, _, _, _ := a.beginPaneRead(s, 20*time.Second)
+	fence := a.captureReadFence(s, "")
 	s.Reading, s.Error = true, ""
 	go func() {
 		defer cancel()
 		err := control.extractRawSessionQA(ctx, p.ID, item, archiveID)
 		a.Update(func() {
-			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.readRequest || s.Selected == nil ||
-				s.Selected.Key() != item.Key() || s.SourcePage == nil || !a.syncReadingIdentity() {
+			if !fence.valid(a, s) || s.Selected == nil || s.Selected.Key() != item.Key() || s.SourcePage == nil {
 				return
 			}
 			s.Reading = false
@@ -221,27 +216,18 @@ func (a *App) extractRawSessionQA(s *pane, item Item, archiveID string) {
 }
 
 func (a *App) readFullSessionMessage(s *pane, item Item, id, kind string) {
-	if s.Reading || s.SourcePage == nil || item.Session == nil || !item.Session.ArchiveBacked {
-		return
-	}
 	control, ok := a.accessClient()
-	if !ok {
+	if !ok || s.Reading || s.SourcePage == nil || item.Session == nil || !item.Session.ArchiveBacked {
 		return
 	}
-	if s.readCancel != nil {
-		s.readCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	s.readCancel = cancel
-	s.readRequest++
-	request, epoch, authEpoch := s.readRequest, a.epoch, a.authEpoch
+	ctx, cancel, _, _, _ := a.beginPaneRead(s, 30*time.Second)
+	fence := a.captureReadFence(s, "")
 	s.Reading, s.Error = true, ""
 	go func() {
 		defer cancel()
 		body, err := control.fullSessionMessage(ctx, item, id, kind)
 		a.Update(func() {
-			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.readRequest || s.Selected == nil ||
-				s.Selected.Key() != item.Key() || s.SourcePage == nil || !a.syncReadingIdentity() {
+			if !fence.valid(a, s) || s.Selected == nil || s.Selected.Key() != item.Key() || s.SourcePage == nil {
 				return
 			}
 			s.Reading = false
@@ -257,8 +243,7 @@ func (a *App) readFullSessionMessage(s *pane, item Item, id, kind string) {
 					page.QAs = slices.Clone(page.QAs)
 					for n := range page.QAs {
 						if page.QAs[n].ArchiveID == id {
-							full.ID, full.ArchiveID = page.QAs[n].ID, id
-							full.ManualExtractState = page.QAs[n].ManualExtractState
+							full.ID, full.ArchiveID, full.ManualExtractState = page.QAs[n].ID, id, page.QAs[n].ManualExtractState
 							page.QAs[n] = full
 						}
 					}
@@ -298,7 +283,8 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 		return
 	}
 	item := *s.Selected
-	ctx, cancel, request, epoch, authEpoch := a.beginPaneRead(s, 45*time.Second)
+	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
+	fence := a.captureReadFence(s, "")
 	s.Reading, s.Error = true, ""
 	control, hasControl := a.accessClient()
 	var historyCursor string
@@ -308,14 +294,12 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 	go func() {
 		defer cancel()
 		var page SessionHistoryPage
-		var err error
+		err := fmt.Errorf("本地网关尚未配置")
 		if hasControl {
 			page, err = control.rawSessionHistory(ctx, item, qa, trace, historyCursor)
-		} else {
-			err = fmt.Errorf("本地网关尚未配置")
 		}
 		a.Update(func() {
-			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.readRequest || s.Selected == nil || s.Selected.Key() != item.Key() || !a.syncReadingIdentity() {
+			if !fence.valid(a, s) || s.Selected == nil || s.Selected.Key() != item.Key() {
 				return
 			}
 			s.Reading = false
@@ -346,45 +330,34 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 					withdrawRawRecallSession(s)
 					return
 				}
-				page.QAs, page.Traces = nil, nil
-				page.QAOffset, page.TraceOffset = 0, 0
-				page.QAMore, page.TraceMore = false, false
+				page.QAs, page.Traces, page.QAOffset, page.TraceOffset, page.QAMore, page.TraceMore = nil, nil, 0, 0, false, false
 				mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
-				item.Detail, item.Body = &page.SessionDetail, ""
-				item.SessionSummary = sessionHistoryUnavailable(page.HistoryMissingReason)
-				s.SessionTools = false
-				s.Selected, s.SourcePage = &item, &page
+				item.Detail, item.Body, item.SessionSummary = &page.SessionDetail, "", sessionHistoryUnavailable(page.HistoryMissingReason)
+				s.SessionTools, s.Selected, s.SourcePage = false, &item, &page
 				return
 			}
 			if appendRows && s.SourcePage != nil {
-				previous := s.SourcePage
+				prev := s.SourcePage
 				if qa > 0 {
-					if qa != len(previous.QAs) {
+					if qa != len(prev.QAs) {
 						return
 					}
-					page.QAs = append(append([]QA(nil), previous.QAs...), page.QAs...)
+					page.QAs = append(slices.Clone(prev.QAs), page.QAs...)
 				} else {
-					page.QAs = previous.QAs
+					page.QAs, page.QAMore = prev.QAs, prev.QAMore
 				}
 				if trace > 0 {
-					if trace != len(previous.Traces) {
+					if trace != len(prev.Traces) {
 						return
 					}
-					page.Traces = append(append([]Trace(nil), previous.Traces...), page.Traces...)
+					page.Traces = append(slices.Clone(prev.Traces), page.Traces...)
 				} else {
-					page.Traces = previous.Traces
-				}
-				if qa == 0 {
-					page.QAMore = previous.QAMore
-				}
-				if trace == 0 {
-					page.TraceMore = previous.TraceMore
+					page.Traces, page.TraceMore = prev.Traces, prev.TraceMore
 				}
 				page.QAOffset, page.TraceOffset = 0, 0
 			}
 			mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
-			item.Detail, item.Body = &page.SessionDetail, sessionPageBody(page.SessionDetail)
-			item.SessionSummary = sessionCoverage(page.SessionDetail)
+			item.Detail, item.Body, item.SessionSummary = &page.SessionDetail, sessionPageBody(page.SessionDetail), sessionCoverage(page.SessionDetail)
 			s.Selected, s.SourcePage = &item, &page
 			a.advanceRawRecallSessionIfNeeded(s)
 		})
@@ -395,19 +368,14 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 func (a *App) openSourceRecord(origin *pane, knowledge, session Item, page *SessionHistoryPage) {
 	location := a.readingLocation()
 	a.cancelTitles(origin)
-	if origin.cancel != nil {
-		origin.cancel()
-	}
+	cancelPaneLoad(origin)
 	origin.Loading = false
 	a.epoch++
 	a.kind = "原始记录"
 	s := a.state()
-	if s.readCancel != nil {
-		s.readCancel()
-	}
+	cancelPaneRead(s)
 	s.readRequest++
-	s.SourceReturn = location
-	s.History = []Item{knowledge}
+	s.SourceReturn, s.History = location, []Item{knowledge}
 	s.SubagentParent, s.SubagentParentPage = nil, nil
 	s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents = &session, page, subagentDefaultTools(session, page), false
 	s.Reading, s.Error = false, ""
@@ -416,4 +384,232 @@ func (a *App) openSourceRecord(origin *pane, knowledge, session Item, page *Sess
 	}
 	s.RevealItem = session.Key()
 	a.load(s)
+}
+
+func (a *App) loadMoreSubagents(s *pane, parent Item) {
+	p, ok := a.current()
+	control, hasControl := a.accessClient()
+	if s == nil || parent.Session == nil || parent.SubagentsLoading || a.Update == nil || !ok || !hasControl || p.ID == "" {
+		return
+	}
+	setLoading := func(target *Item) {
+		if target != nil && target.Key() == parent.Key() {
+			target.SubagentsLoading = true
+		}
+	}
+	setLoading(s.Selected)
+	for idx := range s.Items {
+		setLoading(&s.Items[idx])
+	}
+	fence := a.captureReadFence(s, "")
+	cursor, parentTitle, userID, agentID := parent.SubagentsNextCursor, sessionReadableParentTitle(parent), parent.Session.User, ""
+	if parent.Session.ArchiveBacked {
+		agentID = parent.Session.Agent
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		resp, err := control.rawChildren(ctx, p.ID, p.Dataset, parent.ID, userID, agentID, cursor)
+		reloaded := cursor != "" && isControlInvalidCursor(err)
+		if reloaded {
+			resp, err = control.rawChildren(ctx, p.ID, p.Dataset, parent.ID, userID, agentID, "")
+		}
+		a.Update(func() {
+			if !fence.valid(a, s) {
+				return
+			}
+			applyTarget := func(target *Item) {
+				if target == nil || target.Key() != parent.Key() {
+					return
+				}
+				target.SubagentsLoading = false
+				if err != nil {
+					if readingUnavailable(err) {
+						target.Subagents, target.SubagentsHasMore, target.SubagentsNextCursor, target.SubagentTotalCount = nil, false, "", 0
+					} else if isControlInvalidCursor(err) {
+						target.SubagentsNextCursor = ""
+					}
+					return
+				}
+				if reloaded {
+					target.Subagents = nil
+				}
+				children := make([]Item, 0, len(resp.Items))
+				for _, entry := range resp.Items {
+					if entry.ID != "" {
+						child := rawSessionEntryToItem(parent.Dataset, entry, true)
+						child.ParentTitle = parentTitle
+						children = append(children, child)
+					}
+				}
+				target.Subagents = reading.AppendDistinct(target.Subagents, children, Item.Key)
+				target.SubagentTotalCount = max(target.SubagentTotalCount, resp.TotalCount, len(target.Subagents))
+				target.Subagents, _ = reading.EnforceSlidingWindowDir(target.Subagents, true)
+				target.SubagentsHasMore, target.SubagentsNextCursor = resp.HasMore, resp.NextCursor
+			}
+			if err != nil {
+				s.Error = settings.ControlUserError(err)
+			}
+			applyTarget(s.Selected)
+			for idx := range s.Items {
+				applyTarget(&s.Items[idx])
+			}
+			if err != nil && readingUnavailable(err) {
+				a.handleReadingFailure(parent, err)
+			}
+		})
+	}()
+}
+
+func (a *App) loadMoreSession(s *pane) {
+	p := s.SourcePage
+	if p == nil || s.Reading {
+		return
+	}
+	if s.SessionTools {
+		if p.TraceMore {
+			a.readSessionBatch(s, 0, len(p.Traces), true)
+		}
+	} else if p.QAMore {
+		a.readSessionBatch(s, len(p.QAs), 0, true)
+	}
+}
+
+func (a *App) renderSessionLoadMoreAction(c *ui.Context, s *pane, name string, scroll *ui.ScrollState, inline bool) {
+	if s.Reading {
+		el := homeText(c, "正在加载更多"+name+"…", homeMeta)
+		if inline {
+			el.Shrink(0)
+		}
+		return
+	}
+	link := projectLink(c, "继续加载"+name, func() {
+		if scroll != nil {
+			s.SessionLoadMaxY = scroll.MaxY
+		}
+		a.loadMoreSession(s)
+	})
+	if inline {
+		link.AlignSelf(ui.Center).Shrink(0)
+	}
+}
+
+func (a *App) sessionLoadMore(c *ui.Context, s *pane, item Item) {
+	p := s.SourcePage
+	if p == nil {
+		return
+	}
+	name, more, key := "问答", p.QAMore, item.Key()
+	if s.SessionTools {
+		name, more, key = "工具记录", p.TraceMore, key+"/tools"
+	}
+	if !more {
+		homeText(c, "已加载全部"+name, homeMeta)
+		return
+	}
+	scroll := s.DetailScroll[key]
+	a.checkSessionAutoLoad(s, item, scroll)
+	a.renderSessionLoadMoreAction(c, s, name, scroll, false)
+}
+
+func accentContextBackButton(c *ui.Context, key, bgKey, label string, onClick func()) {
+	back := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(label).
+		Cursor(ui.CursorPointer).Height(24).Padding(0, sp2).Gap(4).Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Shrink(0)
+	back.Background(homeHoverColor(back, bgKey, ui.Transparent, tok.AccentSoft))
+	v4ButtonPress(back, 0.96)
+	back.Children(func() {
+		ui.Icon(c, readingBack).FontSize(12).TextColor(tok.Accent).Shrink(0)
+		ui.Text(c, label).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Accent).SingleLine()
+	}).OnClick(onClick)
+	ui.Box(c).Size(1, 12).Background(tok.Border).Shrink(0)
+}
+
+func (a *App) sourceContext(c *ui.Context, s *pane) {
+	origin := s.History[len(s.History)-1]
+	summary := stripInlineBackticks(knowledgePreview(overviewReadingTitle(origin)))
+	if summary == "" {
+		summary = projectDisplayTitle(origin)
+	}
+	ui.Column(c).FillWidth().Padding(sp3, sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+			accentContextBackButton(c, "source-return-btn", "src-back-bg", "返回来源记忆", func() { a.returnFromSource(s) })
+			homeText(c, "来源记忆", homeMeta).Shrink(0)
+			ui.Spacer(c)
+			if a.page == "知识" && a.kind == "知识" && s.Selected != nil && s.Selected.Session != nil {
+				selectedCopy, pageCopy := *s.Selected, s.SourcePage
+				homeLink(c, "在原始记录中打开", func() { a.openSourceRecord(s, origin, selectedCopy, pageCopy) }).FontSize(fsCaption).Shrink(0)
+			}
+		})
+		if summary != "" {
+			ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text1).MaxLines(2).LineHeight(1.5)
+		}
+		homeText(c, "会话级出处 · 未提供具体问答或工具记录的位置。", homeMeta)
+	})
+}
+
+func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
+	page := sessionHistoryFor(s, item)
+	if page == nil {
+		return false
+	}
+	subagentTotal, hasSubs := max(item.SubagentTotalCount, len(item.Subagents)), len(item.Subagents) > 0
+	if !hasSubs {
+		s.SessionSubagents = false
+	}
+	selected := 0
+	if hasSubs && s.SessionSubagents {
+		selected = 2
+	} else if s.SessionTools {
+		selected = 1
+	}
+	labels := []string{"问答", "工具记录"}
+	if hasSubs {
+		labels = append(labels, fmt.Sprintf("子会话 (%d)", subagentTotal))
+	}
+	statusText := fmt.Sprintf("问答 · 已加载 %d / %d", len(page.QAs), page.Count)
+	if hasSubs && s.SessionSubagents {
+		statusText = fmt.Sprintf("共 %d 个关联子会话", subagentTotal)
+	} else if s.SessionTools {
+		statusText = fmt.Sprintf("工具记录 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
+	}
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp3).Margin(sp1, 0, sp1, 0).Children(func() {
+		v4Segmented(c, "session-content-type", "会话内容类型", &selected, labels, func() {
+			s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = selected == 1, hasSubs && selected == 2, 0
+		})
+		homeText(c, statusText, homeMeta).FontFeatures("tnum")
+		ui.Spacer(c)
+		if !s.SessionSubagents {
+			name, more, scrollKey := "问答", page.QAMore, item.Key()
+			if s.SessionTools {
+				name, more, scrollKey = "工具记录", page.TraceMore, scrollKey+"/tools"
+			}
+			if more {
+				a.renderSessionLoadMoreAction(c, s, name, projectDetailScroll(s, scrollKey), true)
+			}
+		}
+		refreshAction(c, "重新读取会话", func() { s.SessionLoadMaxY = 0; a.loadSessionPage(s, 0, 0) }).Disabled(s.Reading)
+	})
+	return true
+}
+
+func sessionHistoryFor(s *pane, item Item) *SessionHistoryPage {
+	if p := s.SourcePage; p != nil && p.ID == item.ID && p.Dataset == item.Dataset {
+		return p
+	}
+	return nil
+}
+
+func (a *App) checkSessionAutoLoad(s *pane, item Item, scroll *ui.ScrollState) {
+	p := sessionHistoryFor(s, item)
+	if p == nil || s.SessionSubagents || s.Reading || s.Error != "" || scroll == nil {
+		return
+	}
+	more := p.QAMore
+	if s.SessionTools {
+		more = p.TraceMore
+	}
+	if more && scroll.MaxY > 0 && scroll.MaxY > s.SessionLoadMaxY && scroll.Y >= scroll.MaxY-120 {
+		s.SessionLoadMaxY = scroll.MaxY
+		a.loadMoreSession(s)
+	}
 }

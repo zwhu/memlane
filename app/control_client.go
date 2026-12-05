@@ -125,9 +125,6 @@ func mergeKnowledgeMeta(existing map[string]any, lowerKind, commonCat, category,
 func (c ProjectControlClient) request(ctx context.Context, method, path string, input, output any) error {
 	return c.requestWithHeaders(ctx, method, path, nil, input, output, 2*1024*1024)
 }
-func (c ProjectControlClient) requestWithLimit(ctx context.Context, method, path string, input, output any, maxBytes int64) error {
-	return c.requestWithHeaders(ctx, method, path, nil, input, output, maxBytes)
-}
 func (c ProjectControlClient) requestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
 	return settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, headers, input, output, maxBytes)
 }
@@ -528,7 +525,7 @@ func (row v2SearchSessionItem) toItem() Item {
 	return Item{
 		ID: row.SessionID, Dataset: row.DatasetID, Kind: "会话", Title: title,
 		SessionSummary: sessionCoverage(SessionDetail{Count: row.MsgCount, ToolCount: row.ToolCalls}),
-		Date: row.LastActivityAt, Session: &sess, ReadingState: "ready",
+		Date:           row.LastActivityAt, Session: &sess, ReadingState: "ready",
 	}
 }
 

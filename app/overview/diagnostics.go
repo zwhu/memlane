@@ -15,31 +15,38 @@ import (
 type FailureExplanation struct{ Label, Summary, Hint string }
 type DiagnosticSource struct{ ServiceURL, ServiceCommit, OfficialData string }
 
-var failureExplanations = map[string]FailureExplanation{
-	"engine_unavailable":        {"提炼服务暂时无法连接", "采集记录暂未完成处理，提炼服务无法连接。", "请在服务监控中检查运行状态，服务恢复后重试。"},
-	"engine_internal_error":     {"记忆提炼内部出错", "提炼服务仍在运行，但执行本次任务时内部发生错误。", "可展开下方「技术信息」或服务日志排查原因，必要时重启服务后重试。"},
-	"engine_timeout":            {"提炼服务响应超时", "服务未在等待时间内完成请求。", "请确认本地服务和模型端点可以连接，然后重试。"},
-	"context_deadline_exceeded": {"提炼服务响应超时", "服务未在等待时间内完成请求。", "请确认本地服务和模型端点可以连接，然后重试。"},
-	"capture_paused":            {"自动采集已暂停", "当前项目没有接收自动采集的新会话。", "如需恢复，请在项目设置中打开自动采集。"},
-	"capture_filtered":          {"因采集规则未采集", "记录命中采集规则，原文保留在本机。", "请在项目采集状态中查看规则和原因，无需重试。"},
-	"ConnectTimeout":            {"连接超时", "在尝试连接模型接口或外部服务时未能建立连接，等待超时后中断。", "常见于网络断开、电脑休眠、代理中断或目标服务暂不可达。"},
-	"ReadTimeout":               {"等待响应超时", "已连接到服务，但等待返回结果超时。", "常见于模型响应较慢、处理内容较多或服务繁忙。"},
-	"TimeoutError":              {"操作超时", "本次操作未能在超时限制内完成。", "常见于网络波动、电脑休眠或模型响应较慢。"},
-	"APITimeoutError":           {"操作超时", "本次操作未能在超时限制内完成。", "常见于网络波动、电脑休眠或模型响应较慢。"},
-	"TimeoutException":          {"操作超时", "本次操作未能在超时限制内完成。", "常见于网络波动、电脑休眠或模型响应较慢。"},
-	"ConnectError":              {"网络连接失败", "无法与模型接口或本地服务建立或维持连接。", "请检查网络连接、代理设置以及本地服务运行状态。"},
-	"APIConnectionError":        {"网络连接失败", "无法与模型接口或本地服务建立或维持连接。", "请检查网络连接、代理设置以及本地服务运行状态。"},
-	"ConnectionError":           {"网络连接失败", "无法与模型接口或本地服务建立或维持连接。", "请检查网络连接、代理设置以及本地服务运行状态。"},
-	"ConnectionRefusedError":    {"网络连接失败", "无法与模型接口或本地服务建立或维持连接。", "请检查网络连接、代理设置以及本地服务运行状态。"},
-	"ConnectionResetError":      {"网络连接失败", "无法与模型接口或本地服务建立或维持连接。", "请检查网络连接、代理设置以及本地服务运行状态。"},
-	"BadGatewayError":           {"Agent 模型代理异常", "上游模型代理返回网关错误（HTTP 502），未能完成本次生成。", "常见于代理/网络瞬时波动或 Codex 上游连接中断，可稍后重试。"},
-	"BrokenPipeError":           {"连接管道已断开", "与本地服务或子进程的通信管道中途断开。", "常见于进程被中断、重启或输出流提前关闭。"},
-	"PermissionDeniedError":     {"访问被拒绝", "服务拒绝了本次请求的凭据或访问权限。", "请检查模型 API Key、访问权限或本地服务凭据。"},
-	"UnauthorizedError":         {"访问被拒绝", "服务拒绝了本次请求的凭据或访问权限。", "请检查模型 API Key、访问权限或本地服务凭据。"},
-	"AuthenticationError":       {"访问被拒绝", "服务拒绝了本次请求的凭据或访问权限。", "请检查模型 API Key、访问权限或本地服务凭据。"},
-	"RateLimitError":            {"请求频率受限", "触发了模型接口的请求频率或额度限制。", "请稍后重试，或在「设置 › 记忆提炼」核对当前模型额度。"},
-	"":                          {"官方未提供详细原因", "官方记录仅标注任务失败，未返回具体错误类型。", "可展开下方「技术信息」核对时间与运行 ID，或复制诊断信息排查。"},
-}
+var (
+	expEngineTimeout = FailureExplanation{"提炼服务响应超时", "服务未在等待时间内完成请求。", "请确认本地服务和模型端点可以连接，然后重试。"}
+	expOpTimeout     = FailureExplanation{"操作超时", "本次操作未能在超时限制内完成。", "常见于网络波动、电脑休眠或模型响应较慢。"}
+	expConnectFail   = FailureExplanation{"网络连接失败", "无法与模型接口或本地服务建立或维持连接。", "请检查网络连接、代理设置以及本地服务运行状态。"}
+	expAuthDenied    = FailureExplanation{"访问被拒绝", "服务拒绝了本次请求的凭据或访问权限。", "请检查模型 API Key、访问权限或本地服务凭据。"}
+
+	failureExplanations = map[string]FailureExplanation{
+		"engine_unavailable":        {"提炼服务暂时无法连接", "采集记录暂未完成处理，提炼服务无法连接。", "请在服务监控中检查运行状态，服务恢复后重试。"},
+		"engine_internal_error":     {"记忆提炼内部出错", "提炼服务仍在运行，但执行本次任务时内部发生错误。", "可展开下方「技术信息」或服务日志排查原因，必要时重启服务后重试。"},
+		"engine_timeout":            expEngineTimeout,
+		"context_deadline_exceeded": expEngineTimeout,
+		"capture_paused":            {"自动采集已暂停", "当前项目没有接收自动采集的新会话。", "如需恢复，请在项目设置中打开自动采集。"},
+		"capture_filtered":          {"因采集规则未采集", "记录命中采集规则，原文保留在本机。", "请在项目采集状态中查看规则和原因，无需重试。"},
+		"ConnectTimeout":            {"连接超时", "在尝试连接模型接口或外部服务时未能建立连接，等待超时后中断。", "常见于网络断开、电脑休眠、代理中断或目标服务暂不可达。"},
+		"ReadTimeout":               {"等待响应超时", "已连接到服务，但等待返回结果超时。", "常见于模型响应较慢、处理内容较多或服务繁忙。"},
+		"TimeoutError":              expOpTimeout,
+		"APITimeoutError":           expOpTimeout,
+		"TimeoutException":          expOpTimeout,
+		"ConnectError":              expConnectFail,
+		"APIConnectionError":        expConnectFail,
+		"ConnectionError":           expConnectFail,
+		"ConnectionRefusedError":    expConnectFail,
+		"ConnectionResetError":      expConnectFail,
+		"BadGatewayError":           {"Agent 模型代理异常", "上游模型代理返回网关错误（HTTP 502），未能完成本次生成。", "常见于代理/网络瞬时波动或 Codex 上游连接中断，可稍后重试。"},
+		"BrokenPipeError":           {"连接管道已断开", "与本地服务或子进程的通信管道中途断开。", "常见于进程被中断、重启或输出流提前关闭。"},
+		"PermissionDeniedError":     expAuthDenied,
+		"UnauthorizedError":         expAuthDenied,
+		"AuthenticationError":       expAuthDenied,
+		"RateLimitError":            {"请求频率受限", "触发了模型接口的请求频率或额度限制。", "请稍后重试，或在「设置 › 记忆提炼」核对当前模型额度。"},
+		"":                          {"官方未提供详细原因", "官方记录仅标注任务失败，未返回具体错误类型。", "可展开下方「技术信息」核对时间与运行 ID，或复制诊断信息排查。"},
+	}
+)
 
 func DescribeFailureClass(class string) FailureExplanation {
 	class = safeErrorClass(class)

@@ -29,6 +29,13 @@ type knowledgeFeedQuery struct {
 	Category, Agent, Event string
 }
 
+func (q knowledgeFeedQuery) sortParam() string {
+	if q.SortByRecalls {
+		return "recall"
+	}
+	return "date"
+}
+
 type knowledgeCardMeasurement struct {
 	Body, State   string
 	Width, Height float32
@@ -71,6 +78,10 @@ type knowledgeFeedState struct {
 	PendingChange        api.KnowledgeChange
 	CheckedVersion       string
 	Appending            bool
+}
+
+func (k knowledgeFeedState) currentQuery() knowledgeFeedQuery {
+	return knowledgeFeedQuery{SortByRecalls: k.SortByRecalls, Category: k.CategoryFilter, Agent: k.RecallAgentID, Event: k.RecallEventID}
 }
 
 type knowledgeFeedIntent int
@@ -128,8 +139,7 @@ func enforceListSlidingWindowDir(s *pane, trimFront bool) {
 
 func (a *App) startKnowledgeListEntrance(s *pane) {
 	a.motionRuns.projectList++
-	s.Knowledge.ListEnter = a.motionRuns.projectList
-	s.Knowledge.ListEnterAt = time.Now()
+	s.Knowledge.ListEnter, s.Knowledge.ListEnterAt = a.motionRuns.projectList, time.Now()
 }
 
 func (a *App) loadKnowledgeFeed(s *pane) { a.requestKnowledgeFeed(s, knowledgeReload) }
@@ -145,28 +155,19 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 	if intent != knowledgeCheckForChanges {
 		a.cancelTitles(s)
 	}
-	if s.cancel != nil {
-		s.cancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	s.cancel = cancel
-	s.request++
-	request, epoch, authEpoch := s.request, a.epoch, a.authEpoch
+	ctx, cancel, _, _, _ := a.beginPaneLoad(s, 45*time.Second)
+	fence := a.captureLoadFence(s)
 	s.Knowledge.Initialized, s.Loading, s.Error = true, true, ""
 	s.Knowledge.Appending, s.Knowledge.Prepending, s.Knowledge.AutoPrependArmed = false, false, false
 	s.Knowledge.RecallRequest++
 	s.Knowledge.RecallPending, s.Knowledge.RecallChecked = 0, nil
 	control, hasControl := a.accessClient()
-	query := knowledgeFeedQuery{
-		SortByRecalls: s.Knowledge.SortByRecalls, Category: s.Knowledge.CategoryFilter,
-		Agent: s.Knowledge.RecallAgentID, Event: s.Knowledge.RecallEventID,
-	}
-	recallStartedAt := a.overviewState.V2RecallStartedAt
+	query, recallStartedAt := s.Knowledge.currentQuery(), a.overviewState.V2RecallStartedAt
 	go func() {
 		defer cancel()
 		failClosed := func(err error) {
 			update(func() {
-				if epoch != a.epoch || authEpoch != a.authEpoch || request != s.request || !a.syncReadingIdentity() {
+				if !fence.valid(a, s) {
 					return
 				}
 				s.Loading, s.Error = false, settings.ControlUserError(err)
@@ -184,21 +185,16 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 			failClosed(fmt.Errorf("项目正在登记，内容归属尚未确认"))
 			return
 		}
-		sortParam := "date"
-		if query.SortByRecalls {
-			sortParam = "recall"
-		}
-		opts := v2KnowledgePageOpts{}
+		var opts v2KnowledgePageOpts
 		if intent == knowledgeOpenChange {
 			opts.AnchorDocID = target.DocID
 		}
-		v2Resp, v2Err := control.listKnowledgePage(ctx, p.ID, sortParam, query.Category, query.Agent, query.Event, knowledgeBatch, opts)
+		v2Resp, v2Err := control.listKnowledgePage(ctx, p.ID, query.sortParam(), query.Category, query.Agent, query.Event, knowledgeBatch, opts)
 		if v2Err != nil {
 			failClosed(v2Err)
 			return
 		}
-		mapped := mapKnowledgePage(v2Resp.Items, recallStartedAt)
-		baseTotal := v2Resp.TotalFiltered
+		mapped, baseTotal := mapKnowledgePage(v2Resp.Items, recallStartedAt), v2Resp.TotalFiltered
 		if query.Category != "" && len(v2Resp.CategoryCounts) > 0 {
 			baseTotal = 0
 			for _, cnt := range v2Resp.CategoryCounts {
@@ -206,7 +202,7 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 			}
 		}
 		update(func() {
-			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.request || !a.syncReadingIdentity() {
+			if !fence.valid(a, s) {
 				return
 			}
 			s.Loading, s.Error, s.Knowledge.CheckedVersion = false, "", v2Resp.CatalogVersion
@@ -257,10 +253,7 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 }
 
 func (a *App) clearEmptyProjectReading(s *pane) {
-	if s.readCancel != nil {
-		s.readCancel()
-		s.readCancel = nil
-	}
+	cancelPaneRead(s)
 	s.readRequest++
 	s.Selected, s.HomeAnchor, s.History, s.SourcePage, s.SourceReturn = nil, nil, nil, nil, nil
 	s.Reading, s.ReadingSource, s.Knowledge.Detail, a.projectUI.InfoOpen = false, false, false, false
@@ -335,18 +328,13 @@ func (a *App) loadAdjacentKnowledgePage(s *pane, backward, centerJunction bool) 
 			opts.AnchorDocID = s.Items[len(s.Items)-1].ID
 		}
 	}
-	request, epoch, authEpoch := s.request, a.epoch, a.authEpoch
-	sortParam := "date"
-	if s.Knowledge.SortByRecalls {
-		sortParam = "recall"
-	}
-	cat, ra, re, recallStartedAt := s.Knowledge.CategoryFilter, s.Knowledge.RecallAgentID, s.Knowledge.RecallEventID, a.overviewState.V2RecallStartedAt
+	fence, query, recallStartedAt := a.captureLoadFence(s), s.Knowledge.currentQuery(), a.overviewState.V2RecallStartedAt
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		resp, err := control.listKnowledgePage(ctx, p.ID, sortParam, cat, ra, re, knowledgeBatch, opts)
+		resp, err := control.listKnowledgePage(ctx, p.ID, query.sortParam(), query.Category, query.Agent, query.Event, knowledgeBatch, opts)
 		a.Update(func() {
-			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.request || !a.syncReadingIdentity() {
+			if !fence.valid(a, s) {
 				return
 			}
 			if backward {
@@ -400,19 +388,18 @@ func (a *App) hydrateKnowledgeCards(s *pane) {
 	if s.titleCtx == nil || s.titleCtx.Err() != nil {
 		s.titleCtx, s.titleCancel = context.WithCancel(context.Background())
 	}
-	ctx, epoch, authEpoch, request, generation := s.titleCtx, a.epoch, a.authEpoch, s.titleRequest, a.readingGeneration(s)
-	client, v2Mode := a.Client, s.Knowledge.V2Mode
+	ctx, generation, client, v2Mode := s.titleCtx, a.readingGeneration(s), a.Client, s.Knowledge.V2Mode
 	scheduleIndex := func(n int) bool {
 		row := s.Items[n]
 		if row.BodyLoaded || row.Preview != "" || row.ReadingState == "ready" || row.ReadingState == "pending" || row.ReadingState == "failed" || row.ReadingState == "unavailable" {
 			return false
 		}
-		i, revision := row, a.readingRevisions[row.Key()]
+		i, fence := row, a.captureTitleFence(s, row.Key())
 		s.Items[n].ReadingState = "pending"
 		go func() {
 			result, err := a.titles.read(ctx, client, i, generation, false, true)
 			a.Update(func() {
-				if ctx.Err() != nil || epoch != a.epoch || authEpoch != a.authEpoch || request != s.titleRequest || revision != a.readingRevisions[i.Key()] || !a.syncReadingIdentity() {
+				if ctx.Err() != nil || !fence.valid(a, s) {
 					return
 				}
 				if err != nil {
@@ -521,11 +508,8 @@ func knowledgeCardRecall(i Item) (string, string) {
 }
 
 func (a *App) loadKnowledgeCardRecalls(s *pane) {
-	if s.Knowledge.V2Mode {
-		return
-	}
 	client, ok := a.accessClient()
-	if !ok || a.Update == nil || s.Loading || !s.Loaded || s.Knowledge.RecallPending != 0 {
+	if s.Knowledge.V2Mode || !ok || a.Update == nil || s.Loading || !s.Loaded || s.Knowledge.RecallPending != 0 {
 		return
 	}
 	if s.Knowledge.RecallChecked == nil || time.Now().After(s.Knowledge.RecallNext) {
@@ -534,8 +518,7 @@ func (a *App) loadKnowledgeCardRecalls(s *pane) {
 	var rows []Item
 	for _, i := range s.Items {
 		if i.ReadingState != "unavailable" && !s.Knowledge.RecallChecked[i.Key()] {
-			rows = append(rows, i)
-			s.Knowledge.RecallChecked[i.Key()] = true
+			rows, s.Knowledge.RecallChecked[i.Key()] = append(rows, i), true
 		}
 	}
 	if len(rows) == 0 {
@@ -601,11 +584,8 @@ func (a *App) syncProjectCatalogVersion(projectID, datasetID, catalogVersion str
 }
 
 func (a *App) handleKnowledgeCatalogVersionChanged(projectID, datasetID, newVersion string) {
-	if a.page != "知识" || a.kind != "知识" {
-		return
-	}
 	cur, ok := a.current()
-	if !ok || cur.ID != projectID || cur.Dataset != datasetID {
+	if a.page != "知识" || a.kind != "知识" || !ok || cur.ID != projectID || cur.Dataset != datasetID {
 		return
 	}
 	s := a.state()
@@ -641,11 +621,8 @@ func (a *App) applyCatalogChangeNow(s *pane, page v2ProjectKnowledgeResponse) bo
 }
 
 func (a *App) verifySelectedKnowledgeVersion(s *pane) {
-	if s.Selected == nil || s.Selected.Document == nil || !s.Selected.BodyLoaded || a.Update == nil {
-		return
-	}
 	control, ok := a.accessClient()
-	if !ok {
+	if !ok || s.Selected == nil || s.Selected.Document == nil || !s.Selected.BodyLoaded || a.Update == nil {
 		return
 	}
 	s.Knowledge.CatalogCheck++

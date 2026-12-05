@@ -33,7 +33,6 @@ func (a *App) View(c *ui.Context) {
 	root.Children(func() {
 		a.viewContent(c)
 		a.settingsController.ViewDeferredToast(c, a.page == "设置")
-		a.knowledgeDialog(c)
 		a.searchDialog(c)
 		a.projectCreateDialog(c)
 		a.allProjectsDialog(c)

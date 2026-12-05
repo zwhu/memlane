@@ -189,14 +189,7 @@ func (a *App) overviewNavigation(c *ui.Context) {
 				homeText(c, overallLabel, homeMeta).SingleLine()
 			}).OnClick(func() {
 				a.servicePopover.hoverIntent().MarkClicked()
-				a.servicePopover.PopoverOpen = false
-				a.servicePopover.popoverBtnHover = false
-				a.servicePopover.popoverPanelHover = false
-				a.settingsOrigin = nil
-				a.access.OpenProject = ""
-				a.access.SettingsSection = "服务"
-				a.monitor.Expanded = false
-				a.navigate("设置", 0)
+				a.openSidebarServiceSettings()
 			})
 			a.syncServicePopoverHover(btnHovered, a.servicePopover.popoverPanelHover, btnFocused)
 			a.sidebarServicePopover(c, svcBtn, overallDot, overallLabel)
@@ -205,11 +198,15 @@ func (a *App) overviewNavigation(c *ui.Context) {
 	})
 }
 
+func (a *App) openSidebarServiceSettings() {
+	a.closeServicePopover()
+	a.settingsOrigin, a.access.OpenProject, a.access.SettingsSection, a.monitor.Expanded = nil, "", "服务", false
+	a.navigate("设置", 0)
+}
+
 func (a *App) closeServicePopover() {
 	a.servicePopover.hoverIntent().SetOpen(false)
-	a.servicePopover.PopoverOpen = false
-	a.servicePopover.popoverBtnHover = false
-	a.servicePopover.popoverPanelHover = false
+	a.servicePopover.PopoverOpen, a.servicePopover.popoverBtnHover, a.servicePopover.popoverPanelHover = false, false, false
 }
 
 // syncServicePopoverHover delegates 300ms hover-open / 200ms leave-close +
@@ -297,14 +294,7 @@ func (a *App) sidebarServicePopover(c *ui.Context, anchor ui.Element, overallDot
 				detailBtn.Background(homeHoverColor(detailBtn, "sp-go-bg", ui.Transparent, tok.AccentSofter)).Children(func() {
 					ui.Text(c, "在设置中查看详情").Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Accent).SingleLine()
 					ui.Icon(c, v4IconChev).FontSize(14).TextColor(tok.Accent).Shrink(0)
-				}).OnClick(func() {
-					a.closeServicePopover()
-					a.settingsOrigin = nil
-					a.access.OpenProject = ""
-					a.access.SettingsSection = "服务"
-					a.monitor.Expanded = false
-					a.navigate("设置", 0)
-				})
+				}).OnClick(a.openSidebarServiceSettings)
 			})
 		})
 	})
