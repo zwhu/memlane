@@ -16,9 +16,7 @@ import (
 func TestFirstGenerationSetupReadsOnlyConfigurationAndReusesProviderEditor(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager")
-	if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
 	requests := make(chan string, 10)
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Method + " " + r.URL.Path
@@ -26,7 +24,7 @@ func TestFirstGenerationSetupReadsOnlyConfigurationAndReusesProviderEditor(t *te
 			http.Error(w, "unexpected first-setup request", 500)
 			return
 		}
-		json.NewEncoder(w).Encode(GenerationDirectory{Profiles: map[string][]GenerationRow{}, Validations: map[string]GenerationValidation{}})
+		writeJSON(w, GenerationDirectory{Profiles: map[string][]GenerationRow{}, Validations: map[string]GenerationValidation{}})
 	})
 
 	a := newTestHost(Config{GenerationSetupOnly: true, ServiceURL: server.URL,
@@ -41,12 +39,8 @@ func TestFirstGenerationSetupReadsOnlyConfigurationAndReusesProviderEditor(t *te
 		t.Fatalf("first setup sent %q", got)
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("配置记忆提炼") || !tt.HasText("添加配置") || !a.integrations.Loaded {
-		t.Fatal("first setup did not show the existing provider editor")
-	}
-	if len(requests) != 0 || a.integrations.Generation.Active != nil || a.integrations.Generation.Next != nil {
-		t.Fatal("first setup read content or fabricated an active configuration")
-	}
+	require(t, !(!tt.HasText("配置记忆提炼") || !tt.HasText("添加配置") || !a.integrations.Loaded), "first setup did not show the existing provider editor")
+	require(t, !(len(requests) != 0 || a.integrations.Generation.Active != nil || a.integrations.Generation.Next != nil), "first setup read content or fabricated an active configuration")
 }
 
 func TestGenerationEditingSeparatesActiveRevisionAndInvalidatesDraftValidation(t *testing.T) {
@@ -54,21 +48,13 @@ func TestGenerationEditingSeparatesActiveRevisionAndInvalidatesDraftValidation(t
 		"api": {{Revision: 2, Digest: "verified", Profile: GenerationProfile{Mode: "provider", Provider: "custom", Model: "test-model", Endpoint: "https://example.test/v1", CredentialConfigured: true, CredentialVersion: "version"}}}},
 		Validations: map[string]GenerationValidation{"v": {Status: "passed", Digest: "verified", Plain: true, Schema: true, Quality: true}}}}
 	s.editProfile("api", s.Generation.Profiles["api"][0])
-	if !s.cleanSaved() || !s.Generation.validated(s.Saved) {
-		t.Fatal("saved validated candidate missing")
-	}
+	require(t, !(!s.cleanSaved() || !s.Generation.validated(s.Saved)), "saved validated candidate missing")
 	s.Model = "edited-model"
-	if s.cleanSaved() {
-		t.Fatal("edited draft used old validation")
-	}
-	if s.Generation.Active.ID != "old" {
-		t.Fatal("editing switched active processing")
-	}
+	require(t, !(s.cleanSaved()), "edited draft used old validation")
+	require(t, s.Generation.Active.ID == "old", "editing switched active processing")
 	s.Model = "test-model"
 	s.APIKey = "replacement"
-	if s.cleanSaved() {
-		t.Fatal("new key reused old validation")
-	}
+	require(t, !(s.cleanSaved()), "new key reused old validation")
 }
 
 func TestGenerationNewestUnknownResultWithdrawsOldSuccessAndShowsSafeReason(t *testing.T) {
@@ -81,54 +67,38 @@ func TestGenerationNewestUnknownResultWithdrawsOldSuccessAndShowsSafeReason(t *t
 		"z-old": {Status: "passed", Digest: "same", Plain: true, Schema: true, Quality: true, RegisteredRevision: 2},
 		"a-new": {Status: "result_unknown", Digest: "same", ErrorCode: "validation_timeout", RegisteredRevision: 3, StructuredMode: "json_object", ModeEvidence: "official_adapter_request"},
 	}}
-	if g.validated(ref) {
-		t.Fatal("old success concealed a newer unknown result")
-	}
+	require(t, !(g.validated(ref)), "old success concealed a newer unknown result")
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Editor: true, GenerationProviderDialog: true, ProfileID: "api", DraftMode: "provider", ProviderLabel: "OpenAI 兼容", Model: "synthetic", Endpoint: "https://example.test/v1", Saved: ref, Generation: g, ValidationOperation: "a-new", Validation: g.Validations["a-new"]}
 	a.integrations.ValidationOperation = ""
 	a.integrations.Validation = GenerationValidation{}
 	a.integrations.editProfile("api", row)
-	if a.integrations.ValidationOperation != "a-new" || a.integrations.Validation.ErrorCode != "validation_timeout" {
-		t.Fatal("opening saved profile lost its original validation receipt")
-	}
+	require(t, !(a.integrations.ValidationOperation != "a-new" || a.integrations.Validation.ErrorCode != "validation_timeout"), "opening saved profile lost its original validation receipt")
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("验证超时，请重试。") {
-		t.Fatalf("timeout reason missing from rendered settings: %v", tt.Texts())
-	}
-	if !tt.HasText("本次结构化请求：JSON 对象") {
-		t.Fatal("observed request mode missing from rendered settings")
-	}
+	requiref(t, tt.HasText("验证超时，请重试。"), "timeout reason missing from rendered settings: %v", tt.Texts())
+	require(t, tt.HasText("本次结构化请求：JSON 对象"), "observed request mode missing from rendered settings")
 	a.integrations.Validation.ErrorCode = "synthetic-secret-never-show"
 	tt = ui.NewTester(a.View, 1200, 820)
 	for _, text := range tt.Texts() {
-		if strings.Contains(text, "synthetic-secret-never-show") {
-			t.Fatal("unknown error body leaked to settings")
-		}
+		require(t, !(strings.Contains(text, "synthetic-secret-never-show")), "unknown error body leaked to settings")
 	}
 	for key, v := range g.Validations {
 		v.RegisteredRevision = 0
 		g.Validations[key] = v
 	}
-	if g.validated(ref) {
-		t.Fatal("unordered legacy conflict was treated as validated")
-	}
+	require(t, !(g.validated(ref)), "unordered legacy conflict was treated as validated")
 }
 
 func TestGenerationUnknownSaveClearsInputAndDoesNotRepeatMutation(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager.token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
 	var mutations atomic.Int32
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "PUT" {
 			mutations.Add(1)
 			var body map[string]any
 			json.NewDecoder(r.Body).Decode(&body)
-			if body["api_key"] != "synthetic-secret" {
-				t.Error("key missing from authenticated request")
-			}
+			check(t, body["api_key"] == "synthetic-secret", "key missing from authenticated request")
 			w.WriteHeader(503)
 			w.Write([]byte(`{"error":"unconfirmed"}`))
 			return
@@ -142,25 +112,17 @@ func TestGenerationUnknownSaveClearsInputAndDoesNotRepeatMutation(t *testing.T) 
 	a.dispatch = func(fn func()) { updates <- fn }
 	a.integrations = IntegrationState{Loaded: true, Editor: true, GenerationProviderDialog: true, ProfileID: "api", DraftMode: "provider", ProviderLabel: "OpenAI", Model: "test", Endpoint: "https://example.test/v1", APIKey: "synthetic-secret"}
 	a.saveGeneration()
-	if a.integrations.KeyEpoch == 0 {
-		t.Fatal("submitted password widget retained its old identity")
-	}
-	if a.integrations.APIKey != "" {
-		t.Fatal("submitted key retained in editor")
-	}
+	require(t, a.integrations.KeyEpoch != 0, "submitted password widget retained its old identity")
+	require(t, a.integrations.APIKey == "", "submitted key retained in editor")
 	select {
 	case fn := <-updates:
 		fn()
 	case <-time.After(5 * time.Second):
 		t.Fatal("save did not return")
 	}
-	if a.integrations.SaveOperation == "" {
-		t.Fatal("unknown save lost original operation")
-	}
+	require(t, a.integrations.SaveOperation != "", "unknown save lost original operation")
 	a.saveGeneration()
-	if mutations.Load() != 1 {
-		t.Fatal("unknown write repeated")
-	}
+	require(t, mutations.Load() == 1, "unknown write repeated")
 	a.reviewGenerationSave()
 	select {
 	case fn := <-updates:
@@ -168,9 +130,7 @@ func TestGenerationUnknownSaveClearsInputAndDoesNotRepeatMutation(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("review did not return")
 	}
-	if mutations.Load() != 1 || a.integrations.SaveOperation == "" {
-		t.Fatal("absent receipt was treated as safe to resubmit")
-	}
+	require(t, !(mutations.Load() != 1 || a.integrations.SaveOperation == ""), "absent receipt was treated as safe to resubmit")
 }
 
 func TestIntegrationSettingsUseSeparatePagesAndMaskProviderKey(t *testing.T) {
@@ -180,19 +140,11 @@ func TestIntegrationSettingsUseSeparatePagesAndMaskProviderKey(t *testing.T) {
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Editor: true, GenerationProviderDialog: true, ProfileID: "api", DraftMode: "provider", ProviderLabel: "OpenAI", Model: "synthetic", Endpoint: "https://example.test/v1", APIKey: "synthetic-secret-never-show",
 		Generation: GenerationDirectory{Active: &GenerationRef{ID: "existing-codex", Revision: 1}, Profiles: map[string][]GenerationRow{"existing-codex": {{Revision: 1, Profile: GenerationProfile{Mode: "agent_bridge", Model: "old-model"}}}}}}
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, label := range []string{"提炼方式", "供应商协议", "API 地址", "API Key", "保存配置"} {
-		if !tt.HasText(label) {
-			t.Fatal("missing", label)
-		}
-	}
+	assertHasText(t, tt, "提炼方式", "供应商协议", "API 地址", "API Key", "保存配置")
 	for _, text := range tt.Texts() {
-		if strings.Contains(text, "synthetic-secret-never-show") {
-			t.Fatal("key appeared in rendered text")
-		}
+		require(t, !(strings.Contains(text, "synthetic-secret-never-show")), "key appeared in rendered text")
 	}
-	if tt.HasText("准备所选 Agent") {
-		t.Fatal("Agent and Provider actions mixed")
-	}
+	require(t, !(tt.HasText("准备所选 Agent")), "Agent and Provider actions mixed")
 	fixtureImage(t, tt, "multi-agent-provider-1200x820-editor")
 }
 
@@ -211,17 +163,9 @@ func TestIntegrationAgentListShowsDirectActionsAndHostLimits(t *testing.T) {
 		{ID: "cursor", Kind: "cursor"},
 	}}}
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, label := range []string{"Codex", "pi", "TRAE CLI", "TRAE CN", "Gemini App", "其他 Agent（1）", "确认连接 pi", "连接 Gemini App", "等待确认", "等待采集验证"} {
-		if !tt.HasText(label) {
-			t.Fatal("missing Agent control", label)
-		}
-	}
-	if tt.HasText("Claude Code") || tt.HasText("Cursor") {
-		t.Fatal("unreleased non-beta hosts should be hidden")
-	}
-	if tt.HasText("批量连接") {
-		t.Fatal("bulk connection toggle should be removed")
-	}
+	assertHasText(t, tt, "Codex", "pi", "TRAE CLI", "TRAE CN", "Gemini App", "其他 Agent（1）", "确认连接 pi", "连接 Gemini App", "等待确认", "等待采集验证")
+	require(t, !(tt.HasText("Claude Code") || tt.HasText("Cursor")), "unreleased non-beta hosts should be hidden")
+	require(t, !(tt.HasText("批量连接")), "bulk connection toggle should be removed")
 	fixtureImage(t, tt, "multi-agent-1200x820-connections")
 }
 
@@ -233,17 +177,7 @@ func TestHostExecutableChangedShowsClearReviewNoticeAndStatus(t *testing.T) {
 		{ID: "antigravity-1", Kind: "antigravity", Detected: true, Status: "requires_review", ErrorCode: "host_executable_changed", HostVersion: "1.5.13"},
 	}}}
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, want := range []string{
-		"Gemini App",
-		"1.5.13",
-		"应用已更新，待核对",
-		"检测到 Gemini App 应用已更新，点击右侧「核对连接」确认后即可恢复正常。",
-		"核对连接",
-	} {
-		if !tt.HasText(want) {
-			t.Fatalf("missing expected text %q", want)
-		}
-	}
+	assertHasText(t, tt, "Gemini App", "1.5.13", "应用已更新，待核对", "检测到 Gemini App 应用已更新，点击右侧「核对连接」确认后即可恢复正常。", "核对连接")
 }
 
 func TestAgentConnectionRowRegisteredAndHealthyShowBalancedBadges(t *testing.T) {
@@ -260,24 +194,16 @@ func TestAgentConnectionRowRegisteredAndHealthyShowBalancedBadges(t *testing.T) 
 		}},
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, want := range []string{"Codex", "0.114.0", "已登记", "已在 Memlane 登记", "Gemini App", "1.150.1.1579", "自动采集正常", "最近采集"} {
-		if !tt.HasText(want) {
-			t.Fatalf("missing expected connection row text %q in %v", want, tt.Texts())
-		}
-	}
+	assertHasText(t, tt, "Codex", "0.114.0", "已登记", "已在 Memlane 登记", "Gemini App", "1.150.1.1579", "自动采集正常", "最近采集")
 	titleBox, tOK := tt.Find("Codex")
 	badgeBox, bOK := tt.Find("已登记")
-	if !tOK || !bOK || badgeBox.X <= titleBox.X+200 {
-		t.Fatalf("expected registered status badge in right control column: title=%+v badge=%+v", titleBox, badgeBox)
-	}
+	requiref(t, !(!tOK || !bOK || badgeBox.X <= titleBox.X+200), "expected registered status badge in right control column: title=%+v badge=%+v", titleBox, badgeBox)
 }
 
 func TestAgentRefreshUsesForceAndKeepsLayoutStableWhileSpinning(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager.token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var gotQuery string
@@ -314,31 +240,18 @@ func TestAgentRefreshUsesForceAndKeepsLayoutStableWhileSpinning(t *testing.T) {
 		ui.Column(c).Fill().Padding(24).Children(func() { a.agentConnectionSettings(c) })
 	}, 1000, 650)
 	beforeCodex, ok := tt.Find("Codex")
-	if !ok {
-		t.Fatal("missing Codex row before refresh")
-	}
+	require(t, ok, "missing Codex row before refresh")
 
 	clickProjectUI(t, tt, "重新检测")
 	<-started
-	if tt.HasText("正在检测…") {
-		t.Fatal("loading text banner should not appear above connections list")
-	}
+	require(t, !(tt.HasText("正在检测…")), "loading text banner should not appear above connections list")
 	loadingCodex, ok := tt.Find("Codex")
-	if !ok || loadingCodex.Y != beforeCodex.Y {
-		t.Fatalf("refresh shifted Codex row Y from %v to %v", beforeCodex.Y, loadingCodex.Y)
-	}
+	requiref(t, !(!ok || loadingCodex.Y != beforeCodex.Y), "refresh shifted Codex row Y from %v to %v", beforeCodex.Y, loadingCodex.Y)
 	close(release)
-	drainReading(t, updates, func() bool { return !a.integrations.Loading })
-	tt.Frame()
-	if gotQuery != "force=1" {
-		t.Fatalf("expected force=1 query, got %q", gotQuery)
-	}
-	if gotGeneration.Load() != 0 {
-		t.Fatal("connection recheck unexpectedly blocked on /v1/generation")
-	}
-	if !tt.HasText("自动采集正常") {
-		t.Fatal("forced refresh did not update capture status")
-	}
+	drainAndFrame(t, tt, updates, func() bool { return !a.integrations.Loading })
+	requiref(t, gotQuery == "force=1", "expected force=1 query, got %q", gotQuery)
+	require(t, gotGeneration.Load() == 0, "connection recheck unexpectedly blocked on /v1/generation")
+	require(t, tt.HasText("自动采集正常"), "forced refresh did not update capture status")
 }
 
 func TestIntegrationRecoveryActionsRemainVisibleWithoutAnOpenEditor(t *testing.T) {
@@ -349,14 +262,8 @@ func TestIntegrationRecoveryActionsRemainVisibleWithoutAnOpenEditor(t *testing.T
 		{Operation: "ui-unconfirmed", Kind: "save", Profile: "saved-before-exit"},
 	}}
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, label := range []string{"待核对操作", "保存配置 · saved-before-exit", "核对原操作"} {
-		if !tt.HasText(label) {
-			t.Fatal("reopened recovery control missing", label)
-		}
-	}
-	if a.integrations.SaveOperation != "" || a.integrations.APIKey != "" {
-		t.Fatal("reading recovery submitted or populated credentials")
-	}
+	assertHasText(t, tt, "待核对操作", "保存配置 · saved-before-exit", "核对原操作")
+	require(t, !(a.integrations.SaveOperation != "" || a.integrations.APIKey != ""), "reading recovery submitted or populated credentials")
 }
 
 func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T) {
@@ -364,9 +271,7 @@ func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T)
 		t.Run(action, func(t *testing.T) {
 			root := t.TempDir()
 			token := filepath.Join(root, "manager.token")
-			if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
 			var mutations atomic.Int32
 			var receiptReady atomic.Bool
 			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
@@ -383,9 +288,7 @@ func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T)
 					pending, err := newTestHost(Config{ProjectControl: &ProjectControlConfig{ManagementTokenFile: token}}, nil).loadGenerationOperations()
 					var payload map[string]any
 					json.NewDecoder(r.Body).Decode(&payload)
-					if err != nil || len(pending) != 1 || pending[0].Kind != "connection_"+action || pending[0].Operation != payload["operation_id"] {
-						t.Error("installation preceded durable original operation", pending, err)
-					}
+					check(t, !(err != nil || len(pending) != 1 || pending[0].Kind != "connection_"+action || pending[0].Operation != payload["operation_id"]), "installation preceded durable original operation", pending, err)
 					w.WriteHeader(503)
 					w.Write([]byte(`{"error":"unconfirmed"}`))
 					return
@@ -405,13 +308,10 @@ func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T)
 				if action == "activate" {
 					status = "prepared"
 				}
-				json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 1, Connections: []AgentConnection{{ID: "pi-test", Kind: "pi", Detected: true, Status: status, Preview: &CodexConnectionPreview{ProposedSHA: "reviewed"}}}})
+				writeJSON(w, ConnectionsDirectory{Revision: 1, Connections: []AgentConnection{{ID: "pi-test", Kind: "pi", Detected: true, Status: status, Preview: &CodexConnectionPreview{ProposedSHA: "reviewed"}}}})
 			})
 			config := Config{ProjectControl: &ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: token}}
-			a := newTestHost(config, nil)
-			a.client.HTTP = &http.Client{Transport: transport}
-			updates := make(chan func(), 16)
-			a.dispatch = func(fn func()) { updates <- fn }
+			a, updates := newAsyncTestHost(config, nil, transport)
 			a.connectAgents(action, []string{"pi-test"})
 			deadline := time.After(5 * time.Second)
 			for a.integrations.Busy {
@@ -425,15 +325,11 @@ func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T)
 			reopened := newTestHost(config, nil)
 			reopened.client.HTTP = a.client.HTTP
 			pending, err := reopened.loadGenerationOperations()
-			if err != nil || len(pending) != 1 {
-				t.Fatalf("unknown connection operation lost on reopen: %v %v", pending, err)
-			}
+			requiref(t, !(err != nil || len(pending) != 1), "unknown connection operation lost on reopen: %v %v", pending, err)
 			reopened.integrations.PendingOperations = pending
 			reopened.dispatch = a.dispatch
 			reopened.connectAgents(action, []string{"pi-test"})
-			if reopened.integrations.Busy || mutations.Load() != 1 {
-				t.Fatal("unknown connection mutation resubmitted")
-			}
+			require(t, !(reopened.integrations.Busy || mutations.Load() != 1), "unknown connection mutation resubmitted")
 			for _, ready := range []bool{false, true} {
 				receiptReady.Store(ready)
 				reopened.reviewConnectionOperation(pending[0])
@@ -447,12 +343,8 @@ func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T)
 					}
 				}
 				remaining, err := reopened.loadGenerationOperations()
-				if err != nil || (len(remaining) == 0) != ready {
-					t.Fatalf("incorrect review outcome: %v %v", remaining, err)
-				}
-				if mutations.Load() != 1 {
-					t.Fatal("receipt review repeated installation")
-				}
+				requiref(t, !(err != nil || (len(remaining) == 0) != ready), "incorrect review outcome: %v %v", remaining, err)
+				require(t, mutations.Load() == 1, "receipt review repeated installation")
 			}
 		})
 	}
@@ -461,9 +353,7 @@ func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T)
 func TestConnectionBatchCancellationPreservesFirstSuccessAndSkipsRemaining(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager.token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
 	started, release := make(chan struct{}), make(chan struct{})
 	var released atomic.Bool
 	defer func() {
@@ -475,9 +365,7 @@ func TestConnectionBatchCancellationPreservesFirstSuccessAndSkipsRemaining(t *te
 	var prepared atomic.Bool
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" {
-			if mutations.Add(1) != 1 {
-				t.Error("second batch item started after cancellation")
-			}
+			check(t, mutations.Add(1) == 1, "second batch item started after cancellation")
 			close(started)
 			<-release
 			prepared.Store(true)
@@ -528,9 +416,7 @@ func TestConnectionBatchCancellationPreservesFirstSuccessAndSkipsRemaining(t *te
 			t.Fatal("cancelled batch did not finish")
 		}
 	}
-	if mutations.Load() != 1 || len(a.integrations.Connections.Connections) != 2 || a.integrations.Connections.Connections[0].Status != "prepared" {
-		t.Fatal("cancellation lost successful item or started remaining item")
-	}
+	require(t, !(mutations.Load() != 1 || len(a.integrations.Connections.Connections) != 2 || a.integrations.Connections.Connections[0].Status != "prepared"), "cancellation lost successful item or started remaining item")
 	if pending, err := a.loadGenerationOperations(); err != nil || len(pending) != 0 {
 		t.Fatalf("successful original receipt not cleared: %v %v", pending, err)
 	}
@@ -539,9 +425,7 @@ func TestConnectionBatchCancellationPreservesFirstSuccessAndSkipsRemaining(t *te
 func TestConnectionBatchRechecksEligibilityFromServerBeforeMutation(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager.token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
 	var mutations atomic.Int32
 	rows := []AgentConnection{
 		{ID: "missing", Kind: "cursor", Status: "not_connected"},
@@ -556,7 +440,7 @@ func TestConnectionBatchRechecksEligibilityFromServerBeforeMutation(t *testing.T
 			mutations.Add(1)
 			t.Error("stale ineligible batch selection mutated host")
 		}
-		json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 1, Connections: rows})
+		writeJSON(w, ConnectionsDirectory{Revision: 1, Connections: rows})
 	})
 
 	a := newTestHost(Config{ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
@@ -577,20 +461,14 @@ func TestConnectionBatchRechecksEligibilityFromServerBeforeMutation(t *testing.T
 			t.Fatal("batch did not finish")
 		}
 	}
-	if mutations.Load() != 0 {
-		t.Fatal("ineligible item submitted")
-	}
-	if !connectionActionAllowed(rows[5], "activate") {
-		t.Fatal("prepared item cannot be explicitly activated")
-	}
+	require(t, mutations.Load() == 0, "ineligible item submitted")
+	require(t, connectionActionAllowed(rows[5], "activate"), "prepared item cannot be explicitly activated")
 }
 
 func TestConnectionMissingComponentCannotPrepare(t *testing.T) {
 	for _, detected := range []bool{true, false} {
 		row := AgentConnection{ID: "pi-fixture", Kind: "pi", Status: "component_unavailable", Detected: detected}
-		if connectionActionAllowed(row, "prepare") || connectionActionAllowed(row, "activate") {
-			t.Fatal("missing component must not allow preparation or activation")
-		}
+		require(t, !(connectionActionAllowed(row, "prepare") || connectionActionAllowed(row, "activate")), "missing component must not allow preparation or activation")
 		expected := "暂时无法连接"
 		if !detected {
 			expected = "未安装"
@@ -626,22 +504,14 @@ func TestPostUpgradeReceiptNoticeDoesNotClaimUnconfirmedDirectoryLightAndDark(t 
 				}}},
 			}
 			tt := ui.NewTester(a.View, 1200, 820)
-			if !tt.HasText("应用更新后等待新一次会话回执，原有插件配置正常。") {
-				t.Fatalf("[%s] missing calm post-upgrade message; texts=%v", appearance, tt.Texts())
-			}
-			if !tt.HasText("配置目录已确认，等待应用更新后的新一次会话回执。") {
-				t.Fatalf("[%s] missing expanded directory post-upgrade message; texts=%v", appearance, tt.Texts())
-			}
-			if tt.HasText("已检测到会话，但还不能确认使用的是哪个配置目录。") {
-				t.Fatalf("[%s] misleading directory unconfirmed copy appeared during post-upgrade wait; texts=%v", appearance, tt.Texts())
-			}
+			requiref(t, tt.HasText("应用更新后等待新一次会话回执，原有插件配置正常。"), "[%s] missing calm post-upgrade message; texts=%v", appearance, tt.Texts())
+			requiref(t, tt.HasText("配置目录已确认，等待应用更新后的新一次会话回执。"), "[%s] missing expanded directory post-upgrade message; texts=%v", appearance, tt.Texts())
+			requiref(t, !(tt.HasText("已检测到会话，但还不能确认使用的是哪个配置目录。")), "[%s] misleading directory unconfirmed copy appeared during post-upgrade wait; texts=%v", appearance, tt.Texts())
 
 			// Without AwaitingPostUpgradeReceipt, genuine unconfirmed directory still renders original guidance.
 			a.integrations.Connections.Connections[0].AwaitingPostUpgradeReceipt = false
 			tt.Frame()
-			if !tt.HasText("已检测到会话，但还不能确认使用的是哪个配置目录。") {
-				t.Fatalf("[%s] expected genuine directory-unconfirmed copy when not awaiting upgrade receipt; texts=%v", appearance, tt.Texts())
-			}
+			requiref(t, tt.HasText("已检测到会话，但还不能确认使用的是哪个配置目录。"), "[%s] expected genuine directory-unconfirmed copy when not awaiting upgrade receipt; texts=%v", appearance, tt.Texts())
 		})
 	}
 }
@@ -649,9 +519,7 @@ func TestPostUpgradeReceiptNoticeDoesNotClaimUnconfirmedDirectoryLightAndDark(t 
 func TestGenerationAgentApplyClearedOnErrorAndNavigation(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager.token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
 	var nextRequests atomic.Int32
 	var handoffRequests atomic.Int32
 	var putCount atomic.Int32
@@ -712,26 +580,18 @@ func TestGenerationAgentApplyClearedOnErrorAndNavigation(t *testing.T) {
 		GenerationAgentApply: true,
 	}
 	a.saveGeneration()
-	if a.integrations.GenerationAgentApply {
-		t.Fatal("GenerationAgentApply leaked after synchronous save validation error")
-	}
+	require(t, !(a.integrations.GenerationAgentApply), "GenerationAgentApply leaked after synchronous save validation error")
 
 	// 2. Navigation helpers must clear GenerationAgentApply.
 	a.integrations.GenerationAgentApply = true
 	a.selectGenerationProfile("other", GenerationRow{Profile: GenerationProfile{Mode: "provider", Provider: "openai"}})
-	if a.integrations.GenerationAgentApply {
-		t.Fatal("selectGenerationProfile did not clear GenerationAgentApply")
-	}
+	require(t, !(a.integrations.GenerationAgentApply), "selectGenerationProfile did not clear GenerationAgentApply")
 	a.integrations.GenerationAgentApply = true
 	a.chooseGenerationSource("agent_bridge")
-	if a.integrations.GenerationAgentApply {
-		t.Fatal("chooseGenerationSource did not clear GenerationAgentApply")
-	}
+	require(t, !(a.integrations.GenerationAgentApply), "chooseGenerationSource did not clear GenerationAgentApply")
 	a.integrations.GenerationAgentApply = true
 	a.discardGenerationDraft()
-	if a.integrations.GenerationAgentApply {
-		t.Fatal("discardGenerationDraft did not clear GenerationAgentApply")
-	}
+	require(t, !(a.integrations.GenerationAgentApply), "discardGenerationDraft did not clear GenerationAgentApply")
 
 	// 3. Failed 4xx agent save followed by successful Provider save must never trigger apply/next/handoff.
 	a.integrations = IntegrationState{
@@ -746,9 +606,7 @@ func TestGenerationAgentApplyClearedOnErrorAndNavigation(t *testing.T) {
 	}
 	a.saveGeneration()
 	generationUpdate(t, updates)
-	if a.integrations.GenerationAgentApply {
-		t.Fatal("GenerationAgentApply leaked after 4xx save failure")
-	}
+	require(t, !(a.integrations.GenerationAgentApply), "GenerationAgentApply leaked after 4xx save failure")
 
 	a.integrations.ProfileID = "prov-1"
 	a.integrations.DraftMode = "provider"
@@ -768,9 +626,7 @@ func TestGenerationSaveConflictRetainsRevisionGuidanceAndClearsKey(t *testing.T)
 	root := t.TempDir()
 	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut || r.URL.Path != "/v1/generation/profiles/api" {
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-		}
+		checkf(t, !(r.Method != http.MethodPut || r.URL.Path != "/v1/generation/profiles/api"), "unexpected request %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusConflict)
 		w.Write([]byte(`{"code":"revision_conflict","phase":"pre_mutation"}`))
 	})}
@@ -800,47 +656,33 @@ func TestOllamaEditorHidesCloudCredentialAndKeepsSavedConfiguration(t *testing.T
 	s.APIKey = "previous-provider-draft"
 	s.CredentialVersion = "previous-provider-version"
 	p := s.draftProfile()
-	if p.Provider != "ollama" || p.CredentialVersion != "" || !s.cleanSaved() {
-		t.Fatal("local draft inherited cloud credential state")
-	}
+	require(t, !(p.Provider != "ollama" || p.CredentialVersion != "" || !s.cleanSaved()), "local draft inherited cloud credential state")
 	tt := ui.NewTester(a.View, 1200, 820)
 	for _, label := range tt.Texts() {
-		if label == "API Key" || label == "Provider API Key" {
-			t.Fatal("local provider showed a cloud credential field")
-		}
+		require(t, !(label == "API Key" || label == "Provider API Key"), "local provider showed a cloud credential field")
 	}
-	if !tt.HasText("Ollama") || !tt.HasText("填写Ollama 地址，例如 http://127.0.0.1:11434，无需 API Key；模型需已在服务中可用。") {
-		t.Fatalf("local provider editor did not explain its address/auth contract: %q", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("Ollama") || !tt.HasText("填写Ollama 地址，例如 http://127.0.0.1:11434，无需 API Key；模型需已在服务中可用。")), "local provider editor did not explain its address/auth contract: %q", tt.Texts())
 }
 
 func TestOllamaSaveUsesExistingManagementAPIWithoutACloudKeyOrActiveSwitch(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager")
-	if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
 	requests := make(chan string, 8)
 	profile := GenerationProfile{Mode: "provider", Provider: "ollama", Model: "qwen3:4b", Endpoint: "http://127.0.0.1:11434"}
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Method + " " + r.URL.Path
-		if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("x", 40) {
-			t.Error("missing management authentication")
-		}
+		check(t, r.Header.Get("Authorization") == "Bearer "+strings.Repeat("x", 40), "missing management authentication")
 		if r.Method == "PUT" && r.URL.Path == "/v1/generation/profiles/local" {
 			var body map[string]json.RawMessage
-			if json.NewDecoder(r.Body).Decode(&body) != nil || body["api_key"] != nil {
-				t.Error("local save sent an invalid body or a cloud key")
-			}
+			check(t, !(json.NewDecoder(r.Body).Decode(&body) != nil || body["api_key"] != nil), "local save sent an invalid body or a cloud key")
 			var submitted GenerationProfile
-			if json.Unmarshal(body["profile"], &submitted) != nil || submitted != profile {
-				t.Error("local provider identity/address changed")
-			}
-			json.NewEncoder(w).Encode(map[string]any{"result": GenerationRef{ID: "local", Revision: 1}})
+			check(t, !(json.Unmarshal(body["profile"], &submitted) != nil || submitted != profile), "local provider identity/address changed")
+			writeJSON(w, map[string]any{"result": GenerationRef{ID: "local", Revision: 1}})
 			return
 		}
 		if r.Method == "GET" && r.URL.Path == "/v1/generation" {
-			json.NewEncoder(w).Encode(GenerationDirectory{Profiles: map[string][]GenerationRow{"local": {{Revision: 1, Profile: profile}}}})
+			writeJSON(w, GenerationDirectory{Profiles: map[string][]GenerationRow{"local": {{Revision: 1, Profile: profile}}}})
 			return
 		}
 		t.Error("save issued an unexpected request")
@@ -855,17 +697,9 @@ func TestOllamaSaveUsesExistingManagementAPIWithoutACloudKeyOrActiveSwitch(t *te
 	a.integrations.editProfile("local", GenerationRow{Profile: profile})
 	a.integrations.APIKey = "previous-provider-draft"
 	a.saveGeneration()
-	if !a.integrations.Busy {
-		t.Fatalf("local save rejected before request: %s", a.integrations.Error)
-	}
+	requiref(t, a.integrations.Busy, "local save rejected before request: %s", a.integrations.Error)
 	generationUpdate(t, updates)
-	if a.integrations.Error != "" || a.integrations.Busy || !a.integrations.cleanSaved() {
-		t.Fatalf("save not reconciled: %s", a.integrations.Error)
-	}
-	if a.integrations.Generation.Active != nil || a.integrations.Generation.Next != nil {
-		t.Fatal("save selected or activated the local model")
-	}
-	if len(requests) != 2 {
-		t.Fatal("save did not use exactly PUT then configuration read")
-	}
+	requiref(t, !(a.integrations.Error != "" || a.integrations.Busy || !a.integrations.cleanSaved()), "save not reconciled: %s", a.integrations.Error)
+	require(t, !(a.integrations.Generation.Active != nil || a.integrations.Generation.Next != nil), "save selected or activated the local model")
+	require(t, len(requests) == 2, "save did not use exactly PUT then configuration read")
 }

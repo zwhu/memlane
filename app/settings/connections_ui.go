@@ -71,9 +71,11 @@ func (a *Controller) agentConnectionSettingsContent(c *ui.Context) {
 		}
 		if connectionsError != "" && len(s.Connections.Connections) == 0 {
 			kitui.Row(c, tok, kitui.RowOptions{
-				Title:   "连接状态暂时不可用",
-				Desc:    connectionsError,
-				Control: func() { kitui.SmallButton(c, tok, "重试", kitui.IconRefresh, a.RefreshIntegrations).Disabled(s.Busy || s.Loading) },
+				Title: "连接状态暂时不可用",
+				Desc:  connectionsError,
+				Control: func() {
+					kitui.SmallButton(c, tok, "重试", kitui.IconRefresh, a.RefreshIntegrations).Disabled(s.Busy || s.Loading)
+				},
 			})
 		} else if !s.Loaded {
 			kitui.SkeletonGroup(c, tok, 3, 2, true, true)
@@ -454,14 +456,7 @@ func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection
 		if len(preview.DisabledPlugins) > 0 {
 			kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧 Cognee 连接。", len(preview.DisabledPlugins)), kitui.RoleMeta)
 		}
-		for _, blocker := range preview.BlockerDetails {
-			kitui.Text(c, tok, formatControlConflictMessage(blocker.Code, blocker.Phase), kitui.RoleMeta).TextColor(tok.Warning)
-		}
-		if len(preview.BlockerDetails) == 0 {
-			for _, code := range preview.Blockers {
-				kitui.Text(c, tok, formatControlConflictMessage(code, ""), kitui.RoleMeta).TextColor(tok.Warning)
-			}
-		}
+		renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
 		label, prepared := "确认连接", preview.Status == "prepared"
 		if prepared && preview.OK && sha == "" {
 			kitui.Text(c, tok, "接入预览缺少确认信息，请重新预览。", kitui.RoleMeta).TextColor(tok.Warning)
@@ -542,10 +537,7 @@ func (a *Controller) captureConnectionAction(c *ui.Context, row AgentConnection)
 			label = "查看步骤"
 		}
 		kitui.SmallButton(c, tok, label, nil, func() {
-			if s.CaptureHelpCollapsed == nil {
-				s.CaptureHelpCollapsed = make(map[string]bool)
-			}
-			s.CaptureHelpCollapsed[row.ID] = !s.CaptureHelpCollapsed[row.ID]
+			toggleMap(&s.CaptureHelpCollapsed, row.ID)
 		}).Label(label + "：" + connectionName(row.Kind))
 	}
 	if row.Capture != nil && row.Capture.State == "deferred" && s.pendingConnection(row.ID) == nil {
@@ -556,10 +548,7 @@ func (a *Controller) captureConnectionAction(c *ui.Context, row AgentConnection)
 func (a *Controller) capturePermissionButton(c *ui.Context, row AgentConnection, label string) {
 	tok, s := a.tokens(), &a.integrations
 	kitui.TextButton(c, tok, label, func() {
-		if s.CaptureReview == nil {
-			s.CaptureReview = make(map[string]string)
-		}
-		s.CaptureReview[row.ID] = row.Capture.ReviewSHA
+		setMap(&s.CaptureReview, row.ID, row.Capture.ReviewSHA)
 	}).Label(label + "：" + connectionName(row.Kind)).Disabled(s.Busy || s.Loading || row.Capture.ReviewSHA == "")
 }
 
@@ -669,10 +658,7 @@ func (a *Controller) hookTrustStepsCard(c *ui.Context, row AgentConnection, inse
 			ui.Row(c).Gap(sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
 				kitui.SmallButton(c, tok, "复制 /hooks", kitui.IconCopy, func() {
 					c.WriteClipboard("/hooks")
-					if s.HookCommandCopiedAt == nil {
-						s.HookCommandCopiedAt = make(map[string]time.Time)
-					}
-					s.HookCommandCopiedAt[copyKey] = c.Now()
+					setMap(&s.HookCommandCopiedAt, copyKey, c.Now())
 				}).Label("复制 /hooks：" + hostName)
 				if copiedRecently {
 					ui.Row(c).Gap(sp1).AlignItems(ui.Center).Children(func() {

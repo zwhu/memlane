@@ -319,8 +319,7 @@ func (a *Controller) onboardingConnectionRows() []AgentConnection {
 
 func (a *Controller) onboardingConnectionStatus(row AgentConnection) (string, string) {
 	s := &a.integrations
-	needsAttention := s.pendingConnection(row.ID) != nil || connectionNeedsReview(row) ||
-		needsHookRepair(row) || needsHookTrust(row) || s.ConnectionPreviews[row.ID].NeedsHookRepair
+	needsAttention := s.needsConnectionAttention(row)
 	switch {
 	case row.ID != "" && a.onboardingConnection.Writing == row.ID:
 		return "写入中", "accent"
@@ -355,9 +354,7 @@ func (a *Controller) acceptConnectionsDirectory(directory ConnectionsDirectory) 
 	s := &a.integrations
 	s.Connections = directory
 	for _, row := range directory.Connections {
-		needsAttention := s.pendingConnection(row.ID) != nil || connectionNeedsReview(row) ||
-			needsHookRepair(row) || needsHookTrust(row) || s.ConnectionPreviews[row.ID].NeedsHookRepair
-		if !needsAttention && (captureVerifiedHealthy(row) || row.Status == "configured_pending_new_session" || row.Status == "environment_receipt_unconfirmed") {
+		if !s.needsConnectionAttention(row) && (captureVerifiedHealthy(row) || row.Status == "configured_pending_new_session" || row.Status == "environment_receipt_unconfirmed") {
 			delete(a.onboardingConnection.Skipped, row.Kind)
 		}
 	}
@@ -433,13 +430,9 @@ func (a *Controller) canDeferOnboardingConnections() bool {
 }
 
 func (a *Controller) skipOnboardingConnection(kind string) {
-	if a.onboardingConnectionBusy() {
-		return
+	if !a.onboardingConnectionBusy() {
+		setMap(&a.onboardingConnection.Skipped, kind, true)
 	}
-	if a.onboardingConnection.Skipped == nil {
-		a.onboardingConnection.Skipped = map[string]bool{}
-	}
-	a.onboardingConnection.Skipped[kind] = true
 }
 
 func (a *Controller) deferOnboardingConnections() {
@@ -502,10 +495,7 @@ func (a *Controller) runNextOnboardingConnection(client ProjectControlClient, ro
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		current, err := client.controlPlaneClient().PreviewConnection(ctx, previous.InstanceID)
-		if err == nil && !sameReviewedOnboardingPreview(previous, current) {
-			err = fmt.Errorf("%s 的配置变更预览已更新，请重新核对", connectionName(previous.Kind))
-		}
+		current, err := refreshReviewedOnboardingPreview(ctx, client, previous)
 		var latestPreview *controlplane.ConnectionPreview
 		if current.InstanceID == previous.InstanceID {
 			latestPreview = &current
@@ -518,10 +508,8 @@ func (a *Controller) runNextOnboardingConnection(client ProjectControlClient, ro
 			}
 		}
 		pending, journalErr := loadGenerationOperationsFromDir(root)
-		readCtx, endRead := context.WithTimeout(context.Background(), 20*time.Second)
-		defer endRead()
 		var directory ConnectionsDirectory
-		readErr := client.request(readCtx, http.MethodGet, "/v1/connections", nil, &directory)
+		readErr := client.requestWithTimeout(20*time.Second, http.MethodGet, "/v1/connections", nil, &directory)
 		if err == nil && readErr == nil && !slices.ContainsFunc(directory.Connections, func(r AgentConnection) bool {
 			return r.ID == previous.InstanceID && (r.Status == "configured_pending_new_session" || r.Status == "environment_receipt_unconfirmed")
 		}) {
@@ -542,10 +530,7 @@ func (a *Controller) runNextOnboardingConnection(client ProjectControlClient, ro
 			for _, opErr := range []error{journalErr, err, readErr} {
 				if opErr != nil {
 					flow.StopBatch, s.Error = true, bootstrap.RedactInstallerText(ControlUserError(opErr))
-					if flow.PreviewOpen == nil {
-						flow.PreviewOpen = map[string]bool{}
-					}
-					flow.PreviewOpen[previous.InstanceID] = true
+					setMap(&flow.PreviewOpen, previous.InstanceID, true)
 					break
 				}
 			}
@@ -661,10 +646,7 @@ func (a *Controller) onboardingConnectRow(c *ui.Context, row AgentConnection) {
 								label = "收起变更预览"
 							}
 							kitui.TextButton(c, tok, label, func() {
-								if a.onboardingConnection.PreviewOpen == nil {
-									a.onboardingConnection.PreviewOpen = map[string]bool{}
-								}
-								a.onboardingConnection.PreviewOpen[row.ID] = !a.onboardingConnection.PreviewOpen[row.ID]
+								toggleMap(&a.onboardingConnection.PreviewOpen, row.ID)
 							}).Label(label + "：" + name).Shrink(0)
 						}
 					})
@@ -801,20 +783,10 @@ func (a *Controller) onboardingConnectionRowDetails(c *ui.Context, row AgentConn
 				backup = "备份位置 " + bootstrap.RedactInstallerText(preview.BackupPlan)
 			}
 			kitui.Text(c, tok, backup, kitui.RoleMeta)
-			for _, b := range preview.BlockerDetails {
-				kitui.Text(c, tok, formatControlConflictMessage(b.Code, b.Phase), kitui.RoleMeta).TextColor(tok.Warning)
-			}
-			if len(preview.BlockerDetails) == 0 {
-				for _, code := range preview.Blockers {
-					kitui.Text(c, tok, formatControlConflictMessage(code, ""), kitui.RoleMeta).TextColor(tok.Warning)
-				}
-			}
+			renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
 		})
 		if eligible && len(preview.DisabledPlugins) != 0 {
-			if flow.displayedLegacyPreviews == nil {
-				flow.displayedLegacyPreviews = map[string]controlplane.ConnectionPreview{}
-			}
-			flow.displayedLegacyPreviews[row.ID] = preview
+			setMap(&flow.displayedLegacyPreviews, row.ID, preview)
 		}
 	}
 	if ((flow.PreviewOpen[row.ID] && eligible) || manual) && (status == "待接入" || status == "已跳过") {

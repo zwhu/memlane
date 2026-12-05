@@ -21,9 +21,7 @@ func TestSettingsProjectQueueFencesRepliesWithManagementCredential(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			officialToken := filepath.Join(root, "service.token")
-			if err := os.WriteFile(officialToken, []byte("service-key"), 0600); err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, os.WriteFile(officialToken, []byte("service-key"), 0600))
 			gateway := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Host == "127.0.0.1:1" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("a", 40) || r.Header.Get("X-Api-Key") != "" {
 					t.Errorf("project queue did not use gateway management authorization: %s %s", r.Method, r.URL.Path)
@@ -32,7 +30,7 @@ func TestSettingsProjectQueueFencesRepliesWithManagementCredential(t *testing.T)
 				}
 				switch r.Method + " " + r.URL.Path {
 				case "GET /v1/capabilities":
-					_ = json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: ReadingContract})
+					_ = writeJSON(w, ControlCapabilities{ReadingContract: ReadingContract})
 				case "GET /v1/projects/p/message-summary":
 					_ = json.NewEncoder(w).Encode(ProjectMessageSummary{
 						ProjectID: "p", DatasetID: "ds", PendingDocumentsCount: 3,
@@ -62,15 +60,11 @@ func TestSettingsProjectQueueFencesRepliesWithManagementCredential(t *testing.T)
 			if tc.rotateManagement {
 				rotated = control.ManagementTokenFile
 			}
-			if err := os.WriteFile(rotated, []byte(strings.Repeat("b", 40)), 0600); err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, os.WriteFile(rotated, []byte(strings.Repeat("b", 40)), 0600))
 			apply()
 
 			if tc.rotateManagement {
-				if q.Loaded || q.PendingDocumentsCount != 0 {
-					t.Fatalf("a gateway reply authenticated by the previous token became visible: loaded=%v pending=%d", q.Loaded, q.PendingDocumentsCount)
-				}
+				requiref(t, !(q.Loaded || q.PendingDocumentsCount != 0), "a gateway reply authenticated by the previous token became visible: loaded=%v pending=%d", q.Loaded, q.PendingDocumentsCount)
 			} else if !q.Loaded || q.PendingDocumentsCount != 3 || q.DocumentError != "" {
 				t.Fatalf("rotating the unused service token invalidated the gateway reply: loaded=%v pending=%d error=%q", q.Loaded, q.PendingDocumentsCount, q.DocumentError)
 			}

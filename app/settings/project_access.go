@@ -121,7 +121,9 @@ func (p AccessProject) PermissionsReady(agents ...AccessAgent) bool {
 	return true
 }
 
-func (p AccessProject) PolicySyncUnconfirmed() bool { return p.Status == "unconfirmed" || p.Status == "transition" }
+func (p AccessProject) PolicySyncUnconfirmed() bool {
+	return p.Status == "unconfirmed" || p.Status == "transition"
+}
 
 func (p AccessProject) AgentPolicyUnconfirmed(agentID string) bool {
 	if p.PolicySyncUnconfirmed() {
@@ -559,7 +561,7 @@ func (a *Controller) agentPolicyEditor(c *ui.Context, p AccessProject, agent Acc
 	}
 	agentName := AgentDisplayName(agent.Name)
 	ui.Row(c.Key("agent-policy-" + key)).AlignItems(ui.Center).Gap(sp2).Children(func() {
-		ui.Column(c.Key("project-access-"+key+"-wrap")).AlignItems(ui.End).Gap(4).Shrink(0).Children(func() {
+		ui.Column(c.Key("project-access-" + key + "-wrap")).AlignItems(ui.End).Gap(4).Shrink(0).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(sp2).Shrink(0).Children(func() {
 				if saving {
 					ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
@@ -778,8 +780,12 @@ func (a *Controller) projectRemoveModal(c *ui.Context) {
 		Width: kitui.DialogSmall, Danger: true, CancelText: "取消", ConfirmText: "确认移除", ConfirmLabel: "确认移除项目：" + displayName,
 		Hint: "移除后不会删除已有记忆（确认按钮不绑定回车键）", CancelDisabled: s.RemoveBusy,
 		ConfirmDisabled: s.RemoveBusy || s.RemoveSummaryLoading || !s.RemoveSummaryLoaded || s.RemoveSummaryError != "",
-		OnCancel:        func() { if !s.RemoveBusy { a.clearProjectRemoveDialog() } },
-		OnConfirm:       a.confirmRemoveProject,
+		OnCancel: func() {
+			if !s.RemoveBusy {
+				a.clearProjectRemoveDialog()
+			}
+		},
+		OnConfirm: a.confirmRemoveProject,
 		Body: func() {
 			kitui.Text(c, tok, "移除项目仅解除 Memlane 托管，引擎中已有记忆与已留存原始会话会保留；后续可在「新建项目」中选择已有数据组重新接回。", kitui.RoleBody).FontSize(fsBody).TextColor(tok.Text1).LineHeight(1.6)
 			switch {

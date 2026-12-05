@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"encoding/json"
 	"fmt"
 	"image/png"
 	"io/fs"
@@ -267,5 +268,114 @@ func newTestHTTP(handler http.HandlerFunc) testHTTP {
 	return testHTTP{
 		URL:    fmt.Sprintf("http://127.0.0.1:%d", 20000+testHTTPPort.Add(1)),
 		client: &http.Client{Transport: queueTestTransport(handler)},
+	}
+}
+
+func controlTestConfig(t *testing.T) Config {
+	t.Helper()
+	return Config{
+		GenerationFile: filepath.Join(t.TempDir(), "generation.json"),
+		ProjectControl: &ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: p1TestTokenFile(t)},
+	}
+}
+
+func newControlTestHost(t *testing.T, handler http.HandlerFunc) (*testHost, chan func()) {
+	t.Helper()
+	a := newTestHost(controlTestConfig(t), nil)
+	if handler != nil {
+		a.client.HTTP = &http.Client{Transport: queueTestTransport(handler)}
+	}
+	updates := make(chan func(), 16)
+	a.dispatch = func(fn func()) { updates <- fn }
+	return a, updates
+}
+
+func writeJSON(w http.ResponseWriter, v any) error { return json.NewEncoder(w).Encode(v) }
+
+func decodeJSON(t *testing.T, r *http.Request, dst any) {
+	t.Helper()
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		t.Fatalf("decode json: %v", err)
+	}
+}
+
+func assertHasText(t *testing.T, tt *ui.Tester, texts ...string) {
+	t.Helper()
+	for _, text := range texts {
+		if !tt.HasText(text) {
+			t.Fatalf("missing expected text %q", text)
+		}
+	}
+}
+
+func assertNoText(t *testing.T, tt *ui.Tester, texts ...string) {
+	t.Helper()
+	for _, text := range texts {
+		if tt.HasText(text) {
+			t.Fatalf("unexpected text %q", text)
+		}
+	}
+}
+
+func drainAndFrame(t *testing.T, tt *ui.Tester, updates chan func(), ready func() bool) {
+	t.Helper()
+	drainReading(t, updates, ready)
+	tt.Frame()
+}
+
+func clickAndDrain(t *testing.T, tt *ui.Tester, updates chan func(), label string, ready func() bool) {
+	t.Helper()
+	clickProjectUI(t, tt, label)
+	drainAndFrame(t, tt, updates, ready)
+}
+
+func newAsyncTestHost(cfg Config, cfgErr error, transport http.RoundTripper) (*testHost, chan func()) {
+	a := newTestHost(cfg, cfgErr)
+	if transport != nil {
+		a.client.HTTP = &http.Client{Transport: transport}
+	}
+	updates := make(chan func(), 16)
+	a.dispatch = func(fn func()) { updates <- fn }
+	return a, updates
+}
+
+func require(t *testing.T, cond bool, args ...any) {
+	t.Helper()
+	if !cond {
+		if len(args) == 0 {
+			t.Fatal("assertion failed")
+		}
+		t.Fatal(args...)
+	}
+}
+
+func requiref(t *testing.T, cond bool, format string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatalf(format, args...)
+	}
+}
+
+func requireNoErr(t *testing.T, err error, args ...any) {
+	t.Helper()
+	if err != nil {
+		if len(args) == 0 {
+			t.Fatal(err)
+		}
+		t.Fatal(append(args, err)...)
+	}
+}
+
+func check(t *testing.T, cond bool, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Error(args...)
+	}
+}
+
+func checkf(t *testing.T, cond bool, format string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Errorf(format, args...)
 	}
 }

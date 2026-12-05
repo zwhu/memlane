@@ -169,7 +169,9 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 	supported := a.toolGraphSupported()
 	var headerAction func()
 	if supported {
-		headerAction = func() { kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) }) }
+		headerAction = func() {
+			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
+		}
 	}
 	kitui.Group(c, tok, "工具记录与图谱", "", headerAction, func() {
 		kitui.Row(c, tok, kitui.RowOptions{

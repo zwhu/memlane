@@ -23,9 +23,7 @@ func TestTraeHooksRepairPreviewAndConfirmedWrite(t *testing.T) {
 func testTraeHooksRepairPreviewAndConfirmedWrite(t *testing.T, revision *int64, expectedRevision int64) {
 	t.Helper()
 	id := "trae"
-	cfg := Config{GenerationFile: filepath.Join(t.TempDir(), "generation.json"), ProjectControl: &ProjectControlConfig{
-		URL: coldStartTestURL, ManagementTokenFile: p1TestTokenFile(t),
-	}}
+	cfg := controlTestConfig(t)
 	var previews, writes atomic.Int32
 	row := AgentConnection{ID: id, Kind: "trae_ide", Detected: true, Status: "configured_pending_new_session",
 		NeedsHookRepair: true, ErrorCode: "trae_ide_unsupported_hook_events", Capture: &AgentCaptureState{State: "waiting_session"}}
@@ -40,17 +38,13 @@ func testTraeHooksRepairPreviewAndConfirmedWrite(t *testing.T, revision *int64, 
 			}
 			json.NewDecoder(r.Body).Decode(&body)
 			ops, err := loadGenerationOperationsFromDir(cfg.GenerationFile + ".ui-operations")
-			if r.Method != http.MethodPost || err != nil {
-				t.Errorf("invalid repair request: %s %v", r.Method, err)
-			}
+			checkf(t, !(r.Method != http.MethodPost || err != nil), "invalid repair request: %s %v", r.Method, err)
 			if body.DryRun {
 				var previewRevision *int64
 				if previews.Add(1) == 2 {
 					previewRevision = revision
 				}
-				if body.Operation != "" || body.SHA != "" || len(ops) != 0 {
-					t.Error("repair preview recorded a mutation")
-				}
+				check(t, !(body.Operation != "" || body.SHA != "" || len(ops) != 0), "repair preview recorded a mutation")
 				json.NewEncoder(w).Encode(struct {
 					controlplane.TraeHooksRepairResult
 					Revision *int64 `json:"revision,omitempty"`
@@ -70,13 +64,13 @@ func testTraeHooksRepairPreviewAndConfirmedWrite(t *testing.T, revision *int64, 
 				ops[0].Operation != body.Operation || ops[0].Revision != expectedRevision || ops[0].Kind != "connection_repair_trae_hooks" {
 				t.Errorf("repair sent before durable reviewed operation: %+v, %v", body, ops)
 			}
-			json.NewEncoder(w).Encode(controlplane.TraeHooksRepairResult{Repaired: true, OperationID: body.Operation})
+			writeJSON(w, controlplane.TraeHooksRepairResult{Repaired: true, OperationID: body.Operation})
 		case "/v1/connections":
 			repaired := row
 			repaired.NeedsHookRepair, repaired.ErrorCode = false, ""
-			json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 8, Connections: []AgentConnection{repaired}})
+			writeJSON(w, ConnectionsDirectory{Revision: 8, Connections: []AgentConnection{repaired}})
 		case "/v1/projects":
-			json.NewEncoder(w).Encode(AccessDirectory{})
+			writeJSON(w, AccessDirectory{})
 		default:
 			t.Errorf("unexpected repair request %s %s", r.Method, r.URL.Path)
 		}
@@ -89,10 +83,7 @@ func testTraeHooksRepairPreviewAndConfirmedWrite(t *testing.T, revision *int64, 
 	tt := ui.NewTester(func(c *ui.Context) {
 		a.agentConnectionRow(c, a.integrations.Connections.Connections[0])
 	}, 1000, 550)
-	if !tt.HasText("Hooks 需修复") || !tt.HasText("2. 在 TRAE 设置 → Hooks → 全局 中开启开关并确认安全提示。") ||
-		!tt.HasText(formatControlConflictMessage(row.ErrorCode, "")) {
-		t.Fatal("capture row hid repair or verification instructions")
-	}
+	require(t, !(!tt.HasText("Hooks 需修复") || !tt.HasText("2. 在 TRAE 设置 → Hooks → 全局 中开启开关并确认安全提示。") || !tt.HasText(formatControlConflictMessage(row.ErrorCode, ""))), "capture row hid repair or verification instructions")
 	clickProjectUI(t, tt, "复制排障指令交给 Agent")
 	if prompt := tt.Clipboard(); prompt != agentTakeoverConnectionTroubleshootPrompt("trae_ide") || !strings.Contains(prompt, "--agent trae_ide --json") ||
 		strings.Contains(prompt, "xattr") || strings.Contains(prompt, "知识") {
@@ -100,48 +91,24 @@ func testTraeHooksRepairPreviewAndConfirmedWrite(t *testing.T, revision *int64, 
 	}
 	openPreview := func() {
 		t.Helper()
-		clickProjectUI(t, tt, "一键修复 TRAE Hooks")
-		drainReading(t, updates, func() bool { return !a.integrations.Busy })
-		tt.Frame()
-		if writes.Load() != 0 {
-			t.Fatal("repair preview applied changes without confirmation")
-		}
+		clickAndDrain(t, tt, updates, "一键修复 TRAE Hooks", func() bool { return !a.integrations.Busy })
+		require(t, writes.Load() == 0, "repair preview applied changes without confirmation")
 	}
 	openPreview()
 	if got := a.integrations.TraeRepairPreview[id].Revision; got != 9 {
 		t.Fatalf("missing preview revision did not fall back to the directory: %d", got)
 	}
-	for _, text := range []string{
-		"将 TRAE CN 连接迁移到四个受支持事件",
-		"移除事件 PostToolUseFailure、SessionEnd",
-		"保留事件 SessionStart、UserPromptSubmit、PostToolUse、Stop",
-		"保留 2 组第三方 Hooks",
-		"备份原配置为 hooks.json.memlane-repair-backup",
-		"确认修复", "取消",
-	} {
-		if !tt.HasText(text) {
-			t.Fatalf("repair preview missing %q", text)
-		}
-	}
+	assertHasText(t, tt, "将 TRAE CN 连接迁移到四个受支持事件", "移除事件 PostToolUseFailure、SessionEnd", "保留事件 SessionStart、UserPromptSubmit、PostToolUse、Stop", "保留 2 组第三方 Hooks", "备份原配置为 hooks.json.memlane-repair-backup", "确认修复", "取消")
 	clickProjectUI(t, tt, "取消")
-	if tt.HasText("确认修复") || writes.Load() != 0 {
-		t.Fatal("cancel did not dismiss preview without writing")
-	}
+	require(t, !(tt.HasText("确认修复") || writes.Load() != 0), "cancel did not dismiss preview without writing")
 	openPreview()
-	if a.integrations.TraeRepairHasRevision[id] != (revision != nil) ||
-		a.integrations.TraeRepairPreview[id].Revision != expectedRevision {
-		t.Fatal("repair preview lost the revision or its presence")
-	}
-	clickProjectUI(t, tt, "确认修复")
-	drainReading(t, updates, func() bool { return !a.integrations.Busy && !a.access.Loading })
-	tt.Frame()
+	require(t, !(a.integrations.TraeRepairHasRevision[id] != (revision != nil) || a.integrations.TraeRepairPreview[id].Revision != expectedRevision), "repair preview lost the revision or its presence")
+	clickAndDrain(t, tt, updates, "确认修复", func() bool { return !a.integrations.Busy && !a.access.Loading })
 	ops, err := a.loadGenerationOperations()
 	if _, present := a.integrations.TraeRepairHasRevision[id]; present {
 		t.Fatal("repair revision presence survived apply")
 	}
-	if err != nil || len(ops) != 0 || previews.Load() != 2 || writes.Load() != 1 || tt.HasText("一键修复 TRAE Hooks") {
-		t.Fatalf("unexpected confirmed repair result: ops=%v err=%v previews=%d writes=%d", ops, err, previews.Load(), writes.Load())
-	}
+	requiref(t, !(err != nil || len(ops) != 0 || previews.Load() != 2 || writes.Load() != 1 || tt.HasText("一键修复 TRAE Hooks")), "unexpected confirmed repair result: ops=%v err=%v previews=%d writes=%d", ops, err, previews.Load(), writes.Load())
 }
 
 func TestConnectionPreviewBindsPrepareAndActivateToReviewedDigest(t *testing.T) {
@@ -153,90 +120,63 @@ func TestConnectionPreviewBindsPrepareAndActivateToReviewedDigest(t *testing.T) 
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			matches := scenario.proposed == "reviewed" && scenario.baseline == "original"
-			cfg := Config{GenerationFile: filepath.Join(t.TempDir(), "generation.json"), ProjectControl: &ProjectControlConfig{
-				URL: coldStartTestURL, ManagementTokenFile: p1TestTokenFile(t),
-			}}
+			cfg := controlTestConfig(t)
 			var prepared, activated atomic.Bool
 			var previewReads atomic.Int32
 			row := AgentConnection{ID: scenario.kind, Kind: scenario.kind, Detected: true, Status: scenario.status}
 			preview := controlplane.ConnectionPreview{OK: true, InstanceID: row.ID, Kind: row.Kind, Status: row.Status, ProposedSHA256: "reviewed", BaselineSHA256: "original", Revision: 7}
-			if !connectionActionAllowed(row, "prepare") || !previewEligibleForConfirm(preview) {
-				t.Fatalf("cannot resume preparation and confirmation for %s", row.Status)
-			}
-			if row.Status == "staging_not_complete" && connectionStatus(row) != "上次准备未完成" {
-				t.Fatal("incomplete staging did not have a specific status label")
-			}
+			requiref(t, !(!connectionActionAllowed(row, "prepare") || !previewEligibleForConfirm(preview)), "cannot resume preparation and confirmation for %s", row.Status)
+			require(t, !(row.Status == "staging_not_complete" && connectionStatus(row) != "上次准备未完成"), "incomplete staging did not have a specific status label")
 			path := "/v1/connections/" + row.ID
 			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case path + "/preview":
-					if r.Method != http.MethodGet {
-						t.Error("connection preview was not read-only")
-					}
+					check(t, r.Method == http.MethodGet, "connection preview was not read-only")
 					response := preview
 					if previewReads.Add(1) == 2 && !matches {
 						response.Status, response.Revision = "prepared", 8
 						response.ProposedSHA256, response.BaselineSHA256 = scenario.proposed, scenario.baseline
 					}
-					json.NewEncoder(w).Encode(response)
+					writeJSON(w, response)
 				case path + "/prepare", path + "/activate":
 					var body map[string]any
 					json.NewDecoder(r.Body).Decode(&body)
 					ops, err := loadGenerationOperationsFromDir(cfg.GenerationFile + ".ui-operations")
-					if r.Method != http.MethodPost || err != nil || len(ops) != 1 || ops[0].Operation != body["operation_id"] {
-						t.Error("action preceded durable operation", ops, err)
-					}
+					check(t, !(r.Method != http.MethodPost || err != nil || len(ops) != 1 || ops[0].Operation != body["operation_id"]), "action preceded durable operation", ops, err)
 					result := row
 					revision := int64(8)
 					if strings.HasSuffix(r.URL.Path, "/prepare") {
-						if body["expected_revision"] != float64(7) {
-							t.Error("prepare ignored the preview revision")
-						}
+						check(t, body["expected_revision"] == float64(7), "prepare ignored the preview revision")
 						prepared.Store(true)
 						result.Status = "prepared"
 						result.Preview = &CodexConnectionPreview{ProposedSHA: scenario.proposed, BaselineSHA256: scenario.baseline}
 					} else {
-						if body["expected_revision"] != float64(8) || body["proposed_sha256"] != "reviewed" || !prepared.Load() {
-							t.Error("activate did not use the verified proposal")
-						}
+						check(t, !(body["expected_revision"] != float64(8) || body["proposed_sha256"] != "reviewed" || !prepared.Load()), "activate did not use the verified proposal")
 						activated.Store(true)
 						revision++
 						result.Status = "configured_pending_new_session"
 					}
-					json.NewEncoder(w).Encode(map[string]any{"revision": revision, "connection": result})
+					writeJSON(w, map[string]any{"revision": revision, "connection": result})
 				case "/v1/connections":
-					json.NewEncoder(w).Encode(ConnectionsDirectory{})
+					writeJSON(w, ConnectionsDirectory{})
 				case "/v1/projects":
-					json.NewEncoder(w).Encode(AccessDirectory{})
+					writeJSON(w, AccessDirectory{})
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 				}
 			})
-			a := newTestHost(cfg, nil)
-			a.client.HTTP = &http.Client{Transport: transport}
-			updates := make(chan func(), 8)
-			a.dispatch = func(fn func()) { updates <- fn }
+			a, updates := newAsyncTestHost(cfg, nil, transport)
 			a.integrations.NextReceiptCheck = time.Now().Add(time.Hour)
 			a.confirmPrepareAndActivateConnection(row.ID, "reviewed")
-			if a.integrations.Busy {
-				t.Fatal("connection started without a reviewed preview")
-			}
+			require(t, !(a.integrations.Busy), "connection started without a reviewed preview")
 			a.integrations.PinnedAgentKinds = []string{row.Kind}
 			tt := ui.NewTester(func(c *ui.Context) { a.agentConnectionRow(c, row) }, 1200, 820)
-			clickProjectUI(t, tt, "连接 "+connectionName(row.Kind))
-			drainReading(t, updates, func() bool { return !a.integrations.Busy })
-			tt.Frame()
-			if prepared.Load() || activated.Load() || !tt.HasText("一键确认接入") {
-				t.Fatal("read-only preview changed host configuration or omitted confirmation")
-			}
+			clickAndDrain(t, tt, updates, "连接 "+connectionName(row.Kind), func() bool { return !a.integrations.Busy })
+			require(t, !(prepared.Load() || activated.Load() || !tt.HasText("一键确认接入")), "read-only preview changed host configuration or omitted confirmation")
 			clickProjectUI(t, tt, "一键确认接入")
 			drainReading(t, updates, func() bool { return !a.integrations.Busy && !a.access.Loading })
-			if !prepared.Load() || activated.Load() != matches {
-				t.Fatalf("unexpected action sequence prepare=%v activate=%v", prepared.Load(), activated.Load())
-			}
-			if matches && (a.integrations.Error != "" || len(a.integrations.PendingOperations) != 0) {
-				t.Fatalf("successful activation left an error or pending operation: %q, %v", a.integrations.Error, a.integrations.PendingOperations)
-			}
+			requiref(t, !(!prepared.Load() || activated.Load() != matches), "unexpected action sequence prepare=%v activate=%v", prepared.Load(), activated.Load())
+			requiref(t, !(matches && (a.integrations.Error != "" || len(a.integrations.PendingOperations) != 0)), "successful activation left an error or pending operation: %q, %v", a.integrations.Error, a.integrations.PendingOperations)
 			if !matches {
 				refreshed := a.integrations.ConnectionPreviews[row.ID]
 				if previewReads.Load() != 2 || refreshed.Revision != 8 || refreshed.BaselineSHA256 != scenario.baseline ||
@@ -265,14 +205,10 @@ func TestTraeSetupCaptureChecklistCollapsesWhenHealthy(t *testing.T) {
 			}, 1000, 400)
 			tt.SetDark(theme.dark)
 			const hooks = "2. 在 TRAE 设置 → Hooks → 全局 中开启开关并确认安全提示。"
-			if !tt.HasText(hooks) || !tt.HasText("等待启用提炼后验证保存") || tt.HasText("采集状态读取失败") {
-				t.Fatal("setup capture did not show calm status and verification steps")
-			}
+			require(t, !(!tt.HasText(hooks) || !tt.HasText("等待启用提炼后验证保存") || tt.HasText("采集状态读取失败")), "setup capture did not show calm status and verification steps")
 			row.Capture.State = "healthy"
 			tt.Frame()
-			if !tt.HasText("自动采集正常") || tt.HasText(hooks) || tt.HasText("收起步骤：TRAE CN") {
-				t.Fatal("verified capture did not collapse the checklist")
-			}
+			require(t, !(!tt.HasText("自动采集正常") || tt.HasText(hooks) || tt.HasText("收起步骤：TRAE CN")), "verified capture did not collapse the checklist")
 		})
 	}
 }
@@ -286,13 +222,9 @@ func TestAgentTakeoverPromptsUseMemoryAndAskBeforeChanges(t *testing.T) {
 		{agentTakeoverConnectionTroubleshootPrompt("pi"), []string{"不手工编辑宿主配置文件或读取凭据", "先预览、经我确认再 --apply", "--agent pi --json"}},
 		{agentTakeoverInstallCLIPrompt("TRAE CN"), []string{"记忆", "请勿读取或输出密钥", "等我确认后再执行"}},
 	} {
-		if strings.Contains(test.prompt, "知识") || strings.Contains(test.prompt, "xattr") {
-			t.Fatalf("unexpected takeover prompt %q", test.prompt)
-		}
+		requiref(t, !(strings.Contains(test.prompt, "知识") || strings.Contains(test.prompt, "xattr")), "unexpected takeover prompt %q", test.prompt)
 		for _, required := range test.required {
-			if !strings.Contains(test.prompt, required) {
-				t.Errorf("takeover prompt must contain %q", required)
-			}
+			checkf(t, strings.Contains(test.prompt, required), "takeover prompt must contain %q", required)
 		}
 	}
 }
@@ -304,17 +236,12 @@ func TestTraeHooksRepairWaitsForUnknownConnectionReview(t *testing.T) {
 	for _, status := range []string{"activation_unknown", "preparation_unknown", "staging_unknown", "agent_creation_unconfirmed"} {
 		row.Status = status
 		tt.Frame()
-		if !tt.HasText("核对连接") || tt.HasText("一键修复 TRAE Hooks") {
-			t.Fatalf("%s did not prioritize review: %v", status, tt.Texts())
-		}
+		requiref(t, !(!tt.HasText("核对连接") || tt.HasText("一键修复 TRAE Hooks")), "%s did not prioritize review: %v", status, tt.Texts())
 	}
 	for _, status := range []string{"requires_review", "configured_pending_new_session"} {
 		row.Status = status
 		tt.Frame()
-		if !tt.HasText("一键修复 TRAE Hooks") || slices.Contains(tt.Texts(), "核对连接") ||
-			tt.HasText("核对连接状态") != (status == "requires_review") {
-			t.Fatalf("%s did not offer repair: %v", status, tt.Texts())
-		}
+		requiref(t, !(!tt.HasText("一键修复 TRAE Hooks") || slices.Contains(tt.Texts(), "核对连接") || tt.HasText("核对连接状态") != (status == "requires_review")), "%s did not offer repair: %v", status, tt.Texts())
 	}
 }
 
@@ -366,30 +293,20 @@ func TestOpenCodePreparationRequiresFreshSecondConfirmation(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		json.NewEncoder(w).Encode(result)
+		writeJSON(w, result)
 	})}
 	updates := make(chan func(), 16)
 	a.dispatch = func(fn func()) { updates <- fn }
 	s := &a.integrations
 	s.Connections.Connections = []AgentConnection{initial}
 	tt := ui.NewTester(func(c *ui.Context) { a.agentConnectionRow(c, s.Connections.Connections[0]) }, 1200, 820)
-	clickProjectUI(t, tt, "连接 OpenCode")
-	drainReading(t, updates, func() bool { return !s.Busy })
-	tt.Frame()
-	if prepares.Load() != 0 || activates.Load() != 0 || !tt.HasText("准备连接") {
-		t.Fatal("baseline-only preview did not require explicit preparation")
-	}
-	clickProjectUI(t, tt, "准备连接")
-	drainReading(t, updates, func() bool { return !s.Busy })
-	tt.Frame()
-	if previews.Load() != 2 || prepares.Load() != 1 || activates.Load() != 0 || !tt.HasText("确认连接") {
-		t.Fatal("preparation did not fetch a fresh preview for second confirmation")
-	}
+	clickAndDrain(t, tt, updates, "连接 OpenCode", func() bool { return !s.Busy })
+	require(t, !(prepares.Load() != 0 || activates.Load() != 0 || !tt.HasText("准备连接")), "baseline-only preview did not require explicit preparation")
+	clickAndDrain(t, tt, updates, "准备连接", func() bool { return !s.Busy })
+	require(t, !(previews.Load() != 2 || prepares.Load() != 1 || activates.Load() != 0 || !tt.HasText("确认连接")), "preparation did not fetch a fresh preview for second confirmation")
 	clickProjectUI(t, tt, "确认连接")
 	drainReading(t, updates, func() bool { return !s.Busy })
-	if activates.Load() != 1 || prepares.Load() != 1 || s.Connections.Connections[0].Status != connected.Status {
-		t.Fatal("second confirmation did not activate the prepared proposal exactly once")
-	}
+	require(t, !(activates.Load() != 1 || prepares.Load() != 1 || s.Connections.Connections[0].Status != connected.Status), "second confirmation did not activate the prepared proposal exactly once")
 }
 
 func TestConnectionConfirmRejectsNonEligiblePreviewStatuses(t *testing.T) {
@@ -406,9 +323,7 @@ func TestConnectionConfirmRejectsNonEligiblePreviewStatuses(t *testing.T) {
 		preview := controlplane.ConnectionPreview{OK: true, InstanceID: "pi", Kind: "pi", Status: status, ProposedSHA256: "reviewed"}
 		a.integrations.ConnectionPreviews = map[string]controlplane.ConnectionPreview{"pi": preview}
 		a.confirmPrepareAndActivateConnection("pi", "reviewed")
-		if a.integrations.Busy || requests.Load() != 0 || a.integrations.ConnectionPreviews["pi"].Status != status {
-			t.Fatalf("confirmation accepted preview in %q", status)
-		}
+		requiref(t, !(a.integrations.Busy || requests.Load() != 0 || a.integrations.ConnectionPreviews["pi"].Status != status), "confirmation accepted preview in %q", status)
 	}
 }
 
@@ -506,40 +421,26 @@ func TestTraexNeedsHookRepairOmitsTraeIDERepairAndRestartChecklist(t *testing.T)
 			a.dispatch = func(fn func()) { fn() }
 			a.integrations.Loaded = true
 			a.integrations.Connections = ConnectionsDirectory{Revision: 5, Connections: []AgentConnection{sc.row}}
-			if connectionUnavailable(sc.row) {
-				t.Fatal("traex needing hook repair must not be hidden as unavailable")
-			}
+			require(t, !(connectionUnavailable(sc.row)), "traex needing hook repair must not be hidden as unavailable")
 			if tone := agentConnectionBadgeTone(sc.row, nil, false, needsHookRepair(sc.row), connectionNeedsReview(sc.row)); tone != "warn" {
 				t.Fatalf("badge tone = %q, want warn", tone)
 			}
-			if shouldExpandChecklist(sc.row) {
-				t.Fatal("traex needing hook repair must not expand the restart checklist")
-			}
+			require(t, !(shouldExpandChecklist(sc.row)), "traex needing hook repair must not expand the restart checklist")
 			tt := ui.NewTester(func(c *ui.Context) { a.agentConnectionRow(c, sc.row) }, 1000, 500)
-			if !tt.HasText("Hooks 需修复") {
-				t.Fatalf("missing Hooks 需修复 badge: %v", tt.Texts())
-			}
+			requiref(t, tt.HasText("Hooks 需修复"), "missing Hooks 需修复 badge: %v", tt.Texts())
 			for _, forbidden := range []string{"一键修复 TRAE Hooks", "查看 TRAE Hooks 修复预览", "⌘Q", "新建会话", "收起步骤：TRAE CLI", "查看步骤：TRAE CLI", "核对连接状态"} {
-				if tt.HasText(forbidden) {
-					t.Fatalf("unexpected text %q for traex hook repair: %v", forbidden, tt.Texts())
-				}
+				requiref(t, !(tt.HasText(forbidden)), "unexpected text %q for traex hook repair: %v", forbidden, tt.Texts())
 			}
-			if sc.wantReview != tt.HasText("核对连接") {
-				t.Fatalf("核对连接 visibility = %v, want %v: %v", tt.HasText("核对连接"), sc.wantReview, tt.Texts())
-			}
+			requiref(t, sc.wantReview == tt.HasText("核对连接"), "核对连接 visibility = %v, want %v: %v", tt.HasText("核对连接"), sc.wantReview, tt.Texts())
 			joined := strings.Join(tt.Texts(), "\n")
-			if !strings.Contains(joined, "connect --agent traex") || !strings.Contains(joined, "~/.trae/cli/hooks.json") {
-				t.Fatalf("missing traex migration guidance: %v", tt.Texts())
-			}
+			requiref(t, !(!strings.Contains(joined, "connect --agent traex") || !strings.Contains(joined, "~/.trae/cli/hooks.json")), "missing traex migration guidance: %v", tt.Texts())
 			clickProjectUI(t, tt, "复制排障指令交给 Agent")
 			if prompt := tt.Clipboard(); prompt != agentTakeoverConnectionTroubleshootPrompt("traex") ||
 				!strings.Contains(prompt, "doctor --include-logs --json") || !strings.Contains(prompt, "--agent traex --json") {
 				t.Fatalf("unexpected troubleshoot prompt: %q", prompt)
 			}
 			a.previewTraeHooksRepair(sc.row.ID)
-			if requests.Load() != 0 {
-				t.Fatalf("previewTraeHooksRepair sent %d requests for traex", requests.Load())
-			}
+			requiref(t, requests.Load() == 0, "previewTraeHooksRepair sent %d requests for traex", requests.Load())
 		})
 	}
 }
@@ -550,13 +451,9 @@ func TestCaptureVerifiedHealthyRequiresNoHookRepair(t *testing.T) {
 		{Kind: "claude_code", Status: "configured_pending_new_session", NewSessions: 2},
 	} {
 		t.Run(row.Kind, func(t *testing.T) {
-			if !captureVerifiedHealthy(row) {
-				t.Fatalf("expected healthy capture before repair: %+v", row)
-			}
+			requiref(t, captureVerifiedHealthy(row), "expected healthy capture before repair: %+v", row)
 			row.NeedsHookRepair = true
-			if captureVerifiedHealthy(row) {
-				t.Fatalf("historical capture evidence must not override repair: %+v", row)
-			}
+			requiref(t, !(captureVerifiedHealthy(row)), "historical capture evidence must not override repair: %+v", row)
 		})
 	}
 }
@@ -607,22 +504,16 @@ func TestAgentConnectionHookBindingMismatchNotice(t *testing.T) {
 		tt.SetDark(appearance.dark)
 		tt.Frame()
 		fixtureImage(t, tt, "hook-binding-mismatch-"+appearance.name)
-		if !tt.HasText("Hooks 需修复") || !tt.HasText(notice) || tt.HasText("自动采集正常") || tt.HasText("connect --agent traex") {
-			t.Fatalf("%s appearance must show binding repair guidance: %v", appearance.name, tt.Texts())
-		}
+		requiref(t, !(!tt.HasText("Hooks 需修复") || !tt.HasText(notice) || tt.HasText("自动采集正常") || tt.HasText("connect --agent traex")), "%s appearance must show binding repair guidance: %v", appearance.name, tt.Texts())
 	}
 	row.RepairSummary = "请使用管理员提供的修复指引。"
 	if got := hookRepairNotice(row); got != row.RepairSummary {
 		t.Fatalf("hookRepairNotice = %q, want repair summary %q", got, row.RepairSummary)
 	}
 	tt.Frame()
-	if !tt.HasText(row.RepairSummary) || tt.HasText(notice) {
-		t.Fatalf("repair summary must override binding guidance: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText(row.RepairSummary) || tt.HasText(notice)), "repair summary must override binding guidance: %v", tt.Texts())
 	row.ID, row.Kind, row.RepairSummary = "trae-1", "trae_ide", ""
-	if needsTraeIDEHooksRepair(row) {
-		t.Fatal("TRAE CN binding mismatch should use troubleshooting guidance")
-	}
+	require(t, !(needsTraeIDEHooksRepair(row)), "TRAE CN binding mismatch should use troubleshooting guidance")
 	for _, appearance := range []struct {
 		name string
 		dark bool
@@ -630,9 +521,7 @@ func TestAgentConnectionHookBindingMismatchNotice(t *testing.T) {
 		tt.SetDark(appearance.dark)
 		tt.Frame()
 		fixtureImage(t, tt, "trae-hook-binding-mismatch-"+appearance.name)
-		if tt.HasText("一键修复 TRAE Hooks") || !tt.HasText(notice) || !tt.HasText("复制排障指令交给 Agent") {
-			t.Fatalf("%s appearance must show TRAE CN binding guidance: %v", appearance.name, tt.Texts())
-		}
+		requiref(t, !(tt.HasText("一键修复 TRAE Hooks") || !tt.HasText(notice) || !tt.HasText("复制排障指令交给 Agent")), "%s appearance must show TRAE CN binding guidance: %v", appearance.name, tt.Texts())
 	}
 }
 
@@ -652,18 +541,12 @@ func TestOnboardingTraexNeedsHookRepairUsesGuidanceInsteadOfTraeIDERepairPreview
 		t.Fatalf("onboarding status = (%q, %q), want (待修复, warn)", label, tone)
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("待修复") {
-		t.Fatalf("missing 待修复 badge: %v", tt.Texts())
-	}
+	requiref(t, tt.HasText("待修复"), "missing 待修复 badge: %v", tt.Texts())
 	for _, forbidden := range []string{"查看 TRAE Hooks 修复预览", "一键修复 TRAE Hooks", "重新启动 TRAE CLI，在项目里新建会话并发一条消息。"} {
-		if tt.HasText(forbidden) {
-			t.Fatalf("unexpected onboarding text %q for traex hook repair: %v", forbidden, tt.Texts())
-		}
+		requiref(t, !(tt.HasText(forbidden)), "unexpected onboarding text %q for traex hook repair: %v", forbidden, tt.Texts())
 	}
 	joined := strings.Join(tt.Texts(), "\n")
-	if !strings.Contains(joined, "connect --agent traex") || !strings.Contains(joined, "~/.trae/cli/hooks.json") {
-		t.Fatalf("missing onboarding traex migration guidance: %v", tt.Texts())
-	}
+	requiref(t, !(!strings.Contains(joined, "connect --agent traex") || !strings.Contains(joined, "~/.trae/cli/hooks.json")), "missing onboarding traex migration guidance: %v", tt.Texts())
 	clickProjectUI(t, tt, "复制排障指令交给 Agent")
 	if prompt := tt.Clipboard(); prompt != agentTakeoverConnectionTroubleshootPrompt("traex") {
 		t.Fatalf("unexpected onboarding troubleshoot prompt: %q", prompt)
@@ -674,9 +557,7 @@ func TestOnboardingTraexNeedsHookRepairUsesGuidanceInsteadOfTraeIDERepairPreview
 	traeIDERow := AgentConnection{ID: "trae-1", Kind: "trae_ide", Detected: true, Status: "configured_pending_new_session", NeedsHookRepair: true}
 	s.Connections = ConnectionsDirectory{Revision: 4, Connections: []AgentConnection{traeIDERow}}
 	tt.Frame()
-	if !tt.HasText("查看 TRAE Hooks 修复预览") {
-		t.Fatalf("trae_ide lost its onboarding repair preview button: %v", tt.Texts())
-	}
+	requiref(t, tt.HasText("查看 TRAE Hooks 修复预览"), "trae_ide lost its onboarding repair preview button: %v", tt.Texts())
 }
 
 func TestCaptureUsesSavedEvidenceInsteadOfNewSessionCount(t *testing.T) {
@@ -690,19 +571,13 @@ func TestCaptureUsesSavedEvidenceInsteadOfNewSessionCount(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Children(func() { a.agentConnectionSettings(c) })
 	}, 1000, 650)
-	if tt.HasText("已连接") || tt.HasText("自动采集正常") || !tt.HasText("等待消息采集") {
-		t.Fatal("a session binding was presented as a completed save")
-	}
+	require(t, !(tt.HasText("已连接") || tt.HasText("自动采集正常") || !tt.HasText("等待消息采集")), "a session binding was presented as a completed save")
 	a.integrations.Connections.Connections[0].Capture = &AgentCaptureState{State: "healthy", LastSavedAt: 1794931200}
 	tt.Frame()
-	if !tt.HasText("自动采集正常") {
-		t.Fatal("verified save is not visible")
-	}
+	require(t, tt.HasText("自动采集正常"), "verified save is not visible")
 	a.captureReadFailed()
 	tt.Frame()
-	if tt.HasText("自动采集正常") || !tt.HasText("采集状态读取失败") || a.integrations.Connections.Connections[0].Capture.LastSavedAt != 1794931200 {
-		t.Fatal("read failure kept a green status or erased previous save evidence")
-	}
+	require(t, !(tt.HasText("自动采集正常") || !tt.HasText("采集状态读取失败") || a.integrations.Connections.Connections[0].Capture.LastSavedAt != 1794931200), "read failure kept a green status or erased previous save evidence")
 }
 
 func TestCodexCaptureConsentIsReviewedAndUnknownWriteIsOnlyReconciled(t *testing.T) {
@@ -710,9 +585,7 @@ func TestCodexCaptureConsentIsReviewedAndUnknownWriteIsOnlyReconciled(t *testing
 		t.Run(action, func(t *testing.T) {
 			root := t.TempDir()
 			token := filepath.Join(root, "token")
-			if err := os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600))
 			var posts, stage atomic.Int32
 			var operation string
 			row := func() AgentConnection {
@@ -733,16 +606,14 @@ func TestCodexCaptureConsentIsReviewedAndUnknownWriteIsOnlyReconciled(t *testing
 						Operation string `json:"operation_id"`
 					}
 					json.NewDecoder(r.Body).Decode(&payload)
-					if payload.SHA != "reviewed" {
-						t.Error("consent lost the reviewed hook identity")
-					}
+					check(t, payload.SHA == "reviewed", "consent lost the reviewed hook identity")
 					operation = payload.Operation
 					stage.Store(1)
 					if action == "unknown_allow" {
 						w.WriteHeader(503)
 						return
 					}
-					json.NewEncoder(w).Encode(map[string]any{"revision": 2, "connection": row()})
+					writeJSON(w, map[string]any{"revision": 2, "connection": row()})
 					return
 				}
 				if strings.HasPrefix(r.URL.Path, "/v1/connections/operations/") {
@@ -755,9 +626,9 @@ func TestCodexCaptureConsentIsReviewedAndUnknownWriteIsOnlyReconciled(t *testing
 					if action == "changed_review" {
 						value.Capture.ReviewSHA = "changed"
 					}
-					json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 2, Connections: []AgentConnection{value}})
+					writeJSON(w, ConnectionsDirectory{Revision: 2, Connections: []AgentConnection{value}})
 				} else {
-					json.NewEncoder(w).Encode(AccessDirectory{})
+					writeJSON(w, AccessDirectory{})
 				}
 			})
 			a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"),
@@ -771,9 +642,7 @@ func TestCodexCaptureConsentIsReviewedAndUnknownWriteIsOnlyReconciled(t *testing
 				ui.Column(c).Fill().Padding(24).Children(func() { a.agentConnectionSettings(c) })
 			}, 1000, 650)
 			clickProjectUI(t, tt, "允许自动采集：Codex")
-			if posts.Load() != 0 || !tt.HasText("确认允许自动采集：Codex") || !tt.HasText("暂不开启自动采集：Codex") {
-				t.Fatal("permission was changed before the explicit confirmation")
-			}
+			require(t, !(posts.Load() != 0 || !tt.HasText("确认允许自动采集：Codex") || !tt.HasText("暂不开启自动采集：Codex")), "permission was changed before the explicit confirmation")
 			if action == "allow_capture" {
 				fixtureImage(t, tt, "capture-consent")
 			}
@@ -781,28 +650,18 @@ func TestCodexCaptureConsentIsReviewedAndUnknownWriteIsOnlyReconciled(t *testing
 			if action == "defer_capture" {
 				label = "暂不开启自动采集：Codex"
 			}
-			clickProjectUI(t, tt, label)
-			drainReading(t, updates, func() bool { return !a.integrations.Busy })
-			tt.Frame()
+			clickAndDrain(t, tt, updates, label, func() bool { return !a.integrations.Busy })
 			if action == "changed_review" {
-				if posts.Load() != 0 {
-					t.Fatal("changed source was silently trusted")
-				}
+				require(t, posts.Load() == 0, "changed source was silently trusted")
 				return
 			}
-			if posts.Load() != 1 {
-				t.Fatal("expected exactly one permission decision")
-			}
+			require(t, posts.Load() == 1, "expected exactly one permission decision")
 			if action == "unknown_allow" {
 				pending := a.integrations.pendingConnection("codex")
-				if pending == nil || pending.Operation != operation {
-					t.Fatal("unknown trust result lost its operation")
-				}
+				require(t, !(pending == nil || pending.Operation != operation), "unknown trust result lost its operation")
 				a.reviewConnectionOperation(*pending)
 				drainReading(t, updates, func() bool { return !a.integrations.Busy && !a.integrations.Loading })
-				if posts.Load() != 1 || a.integrations.pendingConnection("codex") != nil {
-					t.Fatal("recovery repeated the permission write")
-				}
+				require(t, !(posts.Load() != 1 || a.integrations.pendingConnection("codex") != nil), "recovery repeated the permission write")
 			} else if action == "defer_capture" && connectionStatus(a.integrations.Connections.Connections[0]) != "自动采集未开启" {
 				t.Fatal("decline was not displayed as an explicit user choice")
 			}
@@ -831,14 +690,10 @@ func TestAntigravityHookErrorDisplayAndHealthyHide(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Children(func() { a.agentConnectionSettings(c) })
 	}, 1000, 650)
-	if !tt.HasText("最近一次 Hook 未记录：会话文件路径未通过校验（native_transcript_identity_required）") {
-		t.Fatal("expected hook error diagnostic message to render when waiting_session")
-	}
+	require(t, tt.HasText("最近一次 Hook 未记录：会话文件路径未通过校验（native_transcript_identity_required）"), "expected hook error diagnostic message to render when waiting_session")
 	a.integrations.Connections.Connections[0].Capture = &AgentCaptureState{State: "healthy", LastSavedAt: 1795096100}
 	tt.Frame()
-	if tt.HasText("最近一次 Hook 未记录：") {
-		t.Fatal("expected hook error diagnostic message to hide once capture is healthy")
-	}
+	require(t, !(tt.HasText("最近一次 Hook 未记录：")), "expected hook error diagnostic message to hide once capture is healthy")
 }
 
 func TestNeedsHookTrustSettingsAndOnboardingGuidance(t *testing.T) {
@@ -887,15 +742,13 @@ func TestNeedsHookTrustSettingsAndOnboardingGuidance(t *testing.T) {
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/connections" {
 			refreshCount.Add(1)
-			if r.URL.Query().Get("force") != "1" {
-				t.Errorf("RefreshConnections did not pass force=1: %s", r.URL.RequestURI())
-			}
+			checkf(t, r.URL.Query().Get("force") == "1", "RefreshConnections did not pass force=1: %s", r.URL.RequestURI())
 			trustedCodex := codexRow
 			trustedCodex.NeedsHookTrust = false
 			trustedCodex.UntrustedHookCount, trustedCodex.ModifiedHookCount = 0, 0
 			trustedCodex.EnvironmentVerified = true
 			trustedCodex.Capture = &AgentCaptureState{State: "healthy", Permission: "observed", LastSavedAt: 1794931200}
-			json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 9, Connections: []AgentConnection{trustedCodex, traexRow}})
+			writeJSON(w, ConnectionsDirectory{Revision: 9, Connections: []AgentConnection{trustedCodex, traexRow}})
 			return
 		}
 		http.NotFound(w, r)
@@ -907,18 +760,12 @@ func TestNeedsHookTrustSettingsAndOnboardingGuidance(t *testing.T) {
 		Connections:       ConnectionsDirectory{Revision: 8, Connections: []AgentConnection{codexRow, traexRow}},
 	}
 
-	if captureVerifiedHealthy(codexRow) {
-		t.Fatal("needs_hook_trust row must never report captureVerifiedHealthy")
-	}
-	if !shouldExpandChecklist(codexRow) || !shouldExpandChecklist(traexRow) {
-		t.Fatal("needs_hook_trust rows must expand checklist by default")
-	}
+	require(t, !(captureVerifiedHealthy(codexRow)), "needs_hook_trust row must never report captureVerifiedHealthy")
+	require(t, !(!shouldExpandChecklist(codexRow) || !shouldExpandChecklist(traexRow)), "needs_hook_trust rows must expand checklist by default")
 	if tone := agentConnectionBadgeTone(codexRow, nil, false, false, false); tone != "warn" {
 		t.Fatalf("badge tone = %q, want warn", tone)
 	}
-	if connectionUnavailable(codexRow) || connectionUnavailable(traexRow) {
-		t.Fatal("needs_hook_trust rows must stay visible")
-	}
+	require(t, !(connectionUnavailable(codexRow) || connectionUnavailable(traexRow)), "needs_hook_trust rows must stay visible")
 
 	tt := ui.NewTester(func(c *ui.Context) {
 		applyAppearance(c.Theme().Dark)
@@ -935,45 +782,21 @@ func TestNeedsHookTrustSettingsAndOnboardingGuidance(t *testing.T) {
 	fixtureImage(t, tt, "hook-trust-settings-dark")
 	tt.SetDark(false)
 	tt.Advance(500 * time.Millisecond)
-	for _, want := range []string{
-		"待信任 Hooks",
-		"Codex 中有 6 条 Memlane Hook 待信任（3 条新增、3 条已变更），当前不会触发采集",
-		"TRAE CLI 中有 7 条 Memlane Hook 待信任（7 条新增），当前不会触发采集",
-		"Hooks need review",
-		"Trust all and continue",
-		"/hooks",
-		"trust all",
-		"复制 /hooks",
-		"重新检测",
-	} {
-		if !tt.HasText(want) {
-			t.Fatalf("settings agent connections missing %q; texts=%v", want, tt.Texts())
-		}
-	}
-	if tt.HasText("自动采集正常") {
-		t.Fatalf("needs_hook_trust must never show green 自动采集正常: %v", tt.Texts())
-	}
+	assertHasText(t, tt, "待信任 Hooks", "Codex 中有 6 条 Memlane Hook 待信任（3 条新增、3 条已变更），当前不会触发采集", "TRAE CLI 中有 7 条 Memlane Hook 待信任（7 条新增），当前不会触发采集", "Hooks need review", "Trust all and continue", "/hooks", "trust all", "复制 /hooks", "重新检测")
+	requiref(t, !(tt.HasText("自动采集正常")), "needs_hook_trust must never show green 自动采集正常: %v", tt.Texts())
 
 	// Copy /hooks button writes "/hooks" to clipboard and shows brief "已复制" feedback.
 	clickProjectUI(t, tt, "复制 /hooks：Codex")
 	if got := tt.Clipboard(); got != "/hooks" {
 		t.Fatalf("clipboard = %q, want /hooks", got)
 	}
-	if !tt.HasText("已复制") {
-		t.Fatalf("missing brief 已复制 feedback after clicking 复制 /hooks: %v", tt.Texts())
-	}
+	requiref(t, tt.HasText("已复制"), "missing brief 已复制 feedback after clicking 复制 /hooks: %v", tt.Texts())
 	tt.Advance(hookCommandCopyFeedbackDuration + 100*time.Millisecond)
-	if tt.HasText("已复制") {
-		t.Fatalf("已复制 feedback should expire after brief delay: %v", tt.Texts())
-	}
+	requiref(t, !(tt.HasText("已复制")), "已复制 feedback should expire after brief delay: %v", tt.Texts())
 
 	// Clicking 重新检测 refreshes with force=1 and flips Codex to healthy when trusted.
-	clickProjectUI(t, tt, "重新检测自动采集：Codex")
-	drainReading(t, updates, func() bool { return !a.integrations.Loading })
-	tt.Frame()
-	if refreshCount.Load() != 1 || !tt.HasText("自动采集正常") {
-		t.Fatalf("expected force refresh to recover Codex to 自动采集正常: calls=%d texts=%v", refreshCount.Load(), tt.Texts())
-	}
+	clickAndDrain(t, tt, updates, "重新检测自动采集：Codex", func() bool { return !a.integrations.Loading })
+	requiref(t, !(refreshCount.Load() != 1 || !tt.HasText("自动采集正常")), "expected force refresh to recover Codex to 自动采集正常: calls=%d texts=%v", refreshCount.Load(), tt.Texts())
 
 	// Onboarding step 3 renders the same amber status and 3-step /hooks card.
 	a.initialSetup = true
@@ -999,9 +822,7 @@ func TestNeedsHookTrustSettingsAndOnboardingGuidance(t *testing.T) {
 		"复制 /hooks",
 		"重新检测",
 	} {
-		if !onboardingTT.HasText(want) {
-			t.Fatalf("onboarding connect view missing %q; texts=%v", want, onboardingTT.Texts())
-		}
+		requiref(t, onboardingTT.HasText(want), "onboarding connect view missing %q; texts=%v", want, onboardingTT.Texts())
 	}
 	clickProjectUI(t, onboardingTT, "复制 /hooks：TRAE CLI")
 	if got := onboardingTT.Clipboard(); got != "/hooks" || !onboardingTT.HasText("已复制") {

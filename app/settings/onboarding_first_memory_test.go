@@ -1,7 +1,6 @@
 package settings
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -34,7 +33,7 @@ func TestFirstMemoryGuideContinuesAcrossOverviewAndOpensExactTargets(t *testing.
 		if p.State == "ready" {
 			p.DocID = "memory-1"
 		}
-		_ = json.NewEncoder(w).Encode(p)
+		_ = writeJSON(w, p)
 	}))
 	defer server.Close()
 	a := setupLayoutFixture()
@@ -56,9 +55,7 @@ func TestFirstMemoryGuideContinuesAcrossOverviewAndOpensExactTargets(t *testing.
 	}, 1200, 820)
 	nextStartupUpdate(t, updates)()
 	tt.Frame()
-	if !tt.HasText("已采集这条会话，正在等待提炼。") {
-		t.Fatal(tt.Texts())
-	}
+	require(t, tt.HasText("已采集这条会话，正在等待提炼。"), tt.Texts())
 	a.initialSetup = false
 	for _, state := range []struct{ phase, text string }{{"processing", "正在从这条会话中提炼记忆。"}, {"ready", "第一条记忆已生成"}} {
 		stage.Store(state.phase)
@@ -66,9 +63,7 @@ func TestFirstMemoryGuideContinuesAcrossOverviewAndOpensExactTargets(t *testing.
 		tt.Frame()
 		nextStartupUpdate(t, updates)()
 		tt.Frame()
-		if !tt.HasText(state.text) {
-			t.Fatal(tt.Texts())
-		}
+		require(t, tt.HasText(state.text), tt.Texts())
 	}
 	clickProjectUI(t, tt, "查看来源会话")
 	if target := router.target; !target.ArchiveSession || target.ProjectID != "p" || target.DatasetID != "ds" || target.ItemID != "sess" || target.UserID != "u" || target.AgentID != "pi-1" {
@@ -81,9 +76,7 @@ func TestFirstMemoryGuideContinuesAcrossOverviewAndOpensExactTargets(t *testing.
 	a.authVersion++
 	a.windowHidden = true
 	tt.Frame()
-	if tt.HasText("查看来源会话") || tt.HasText("第一条记忆已生成") {
-		t.Fatal("old reading identity still visible")
-	}
+	require(t, !(tt.HasText("查看来源会话") || tt.HasText("第一条记忆已生成")), "old reading identity still visible")
 }
 
 func TestFirstMemoryGuideShowsReceiptFailuresAndConnectionReadErrors(t *testing.T) {
@@ -93,9 +86,7 @@ func TestFirstMemoryGuideShowsReceiptFailuresAndConnectionReadErrors(t *testing.
 	check := func(state, hint, action string) {
 		t.Helper()
 		gotHint, gotAction := a.firstMemoryHint(api.FirstMemoryProgress{State: state})
-		if gotHint != hint || gotAction != action {
-			t.Fatalf("%s showed %q / %q, want %q / %q", state, gotHint, gotAction, hint, action)
-		}
+		requiref(t, !(gotHint != hint || gotAction != action), "%s showed %q / %q, want %q / %q", state, gotHint, gotAction, hint, action)
 	}
 	check("waiting_session", "正在核对 Agent 接入状态…", "")
 	a.integrations.ConnectionsError = "timeout"

@@ -633,18 +633,11 @@ func (a *Controller) stopOnboardingValidation() {
 }
 
 func (r *onboardingGenerationRun) refresh() error {
-	dir, err := readOnboardingGenerationDirectory(r.client)
+	dir, err := r.client.getGenerationDirectory(10 * time.Second)
 	if err == nil {
 		r.directory = dir
 	}
 	return err
-}
-
-func readOnboardingGenerationDirectory(client ProjectControlClient) (GenerationDirectory, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	var dir GenerationDirectory
-	return dir, client.request(ctx, http.MethodGet, "/v1/generation", nil, &dir)
 }
 
 func (r *onboardingGenerationRun) execute(validationCtx context.Context, id string, profile GenerationProfile, key string,
@@ -671,12 +664,8 @@ func (r *onboardingGenerationRun) mutate(op generationUIOperation, method, path 
 		return errors.New("无法记录配置操作，未发送请求")
 	}
 	payload["operation_id"], payload["expected_revision"] = op.Operation, r.directory.Revision
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	if err := r.client.request(ctx, method, path, payload, out); err != nil {
-		var rejected *ControlResponseError
-		if errors.As(err, &rejected) && rejected.Status >= 400 && rejected.Status < 500 &&
-			rejected.Phase != "post_mutation" && rejected.Code != "operation_id_conflict" {
+	if err := r.client.requestWithTimeout(20*time.Second, method, path, payload, out); err != nil {
+		if _, ok := isPreMutationClientRejection(err); ok {
 			if clearErr := controlplane.FinishUIOperation(r.operations, op.Operation); clearErr != nil {
 				return clearErr
 			}
@@ -723,9 +712,7 @@ func (r *onboardingGenerationRun) validate(parent context.Context, progress func
 	}
 	if err := r.mutate(op, http.MethodPost, "/v1/generation/validations", map[string]any{"profile": r.ref}, &receipt); err != nil {
 		if parent.Err() != nil {
-			var rejected *ControlResponseError
-			if errors.As(err, &rejected) && rejected.Status >= 400 && rejected.Status < 500 &&
-				rejected.Phase != "post_mutation" && rejected.Code != "operation_id_conflict" {
+			if _, ok := isPreMutationClientRejection(err); ok {
 				return context.Canceled
 			}
 			return r.cancelValidation(op.Operation)
@@ -855,7 +842,7 @@ func (r *onboardingGenerationRun) activate(prepared bootstrap.FirstRuntime,
 	if loaded.ProjectControl == nil {
 		return errors.New("无法读取启用后的记忆提炼配置")
 	}
-	active, err := readOnboardingGenerationDirectory(ProjectControlClient{Config: *loaded.ProjectControl, HTTP: r.client.HTTP})
+	active, err := (ProjectControlClient{Config: *loaded.ProjectControl, HTTP: r.client.HTTP}).getGenerationDirectory(10 * time.Second)
 	if err != nil {
 		return err
 	}

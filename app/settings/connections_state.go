@@ -141,9 +141,13 @@ func (s *IntegrationState) clearTraeRepairPreview(id string) {
 	delete(s.TraeRepairHasRevision, id)
 }
 
-func integrationOperation() string              { return controlplane.NewUIOperationID() }
-func connectionOperationPath(op string) string  { return "/v1/connections/operations/" + url.PathEscape(op) }
-func connectionActionPath(id, a string) string  { return "/v1/connections/" + url.PathEscape(id) + "/" + a }
+func integrationOperation() string { return controlplane.NewUIOperationID() }
+func connectionOperationPath(op string) string {
+	return "/v1/connections/operations/" + url.PathEscape(op)
+}
+func connectionActionPath(id, a string) string {
+	return "/v1/connections/" + url.PathEscape(id) + "/" + a
+}
 
 var connectionDisplayNames = map[string]string{
 	"antigravity": "Gemini App",
@@ -1044,11 +1048,8 @@ func (a *Controller) preloadConnectionPreviews(ids []string) {
 		}
 		a.dispatch(func() {
 			s.Busy = false
-			if s.ConnectionPreviews == nil {
-				s.ConnectionPreviews = make(map[string]controlplane.ConnectionPreview)
-			}
 			for id, preview := range previews {
-				s.ConnectionPreviews[id] = preview
+				setMap(&s.ConnectionPreviews, id, preview)
 			}
 			s.Error = ControlUserError(firstErr)
 		})
@@ -1164,18 +1165,13 @@ func applyReviewedConnection(ctx context.Context, client ProjectControlClient, r
 
 func (a *Controller) updateConnectionMutation(client ProjectControlClient, root, message, nextPreviewID string, refreshedPreview *controlplane.ConnectionPreview, mutationErr error) {
 	pending, journalErr := loadGenerationOperationsFromDir(root)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
 	var directory ConnectionsDirectory
-	readErr := client.request(ctx, http.MethodGet, "/v1/connections", nil, &directory)
+	readErr := client.requestWithTimeout(20*time.Second, http.MethodGet, "/v1/connections", nil, &directory)
 	a.dispatch(func() {
 		s := &a.integrations
 		s.Busy, a.onboardingConnection.Writing, s.Message = false, "", message
 		if refreshedPreview != nil {
-			if s.ConnectionPreviews == nil {
-				s.ConnectionPreviews = make(map[string]controlplane.ConnectionPreview)
-			}
-			s.ConnectionPreviews[refreshedPreview.InstanceID] = *refreshedPreview
+			setMap(&s.ConnectionPreviews, refreshedPreview.InstanceID, *refreshedPreview)
 		}
 		s.ConnectionsError = ControlUserError(readErr)
 		if readErr == nil {
@@ -1183,10 +1179,7 @@ func (a *Controller) updateConnectionMutation(client ProjectControlClient, root,
 		}
 		if journalErr == nil {
 			s.PendingOperations = pending
-			s.Error = ControlUserError(mutationErr)
-			if s.Error == "" {
-				s.Error = ControlUserError(readErr)
-			}
+			s.Error = firstNonEmptyText(ControlUserError(mutationErr), ControlUserError(readErr))
 		} else {
 			s.Error = "无法读取待核对操作，请重新检测连接"
 		}
@@ -1216,14 +1209,12 @@ func (a *Controller) previewTraeHooksRepair(id string) {
 	s.Busy, s.Error, s.Message = true, "", ""
 	revision := s.Connections.Revision
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
 		var raw json.RawMessage
 		var preview controlplane.TraeHooksRepairResult
 		var fields struct {
 			Revision *int64 `json:"revision"`
 		}
-		err := client.request(ctx, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), map[string]bool{"dry_run": true}, &raw)
+		err := client.requestWithTimeout(20*time.Second, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), map[string]bool{"dry_run": true}, &raw)
 		if err == nil && (json.Unmarshal(raw, &preview) != nil || json.Unmarshal(raw, &fields) != nil) {
 			err = fmt.Errorf("TRAE Hooks 修复预览未确认，请重新检查")
 		}
@@ -1233,18 +1224,12 @@ func (a *Controller) previewTraeHooksRepair(id string) {
 				s.Error = ControlUserError(err)
 				return
 			}
-			if s.TraeRepairPreview == nil {
-				s.TraeRepairPreview = make(map[string]controlplane.TraeHooksRepairResult)
-			}
-			if s.TraeRepairHasRevision == nil {
-				s.TraeRepairHasRevision = make(map[string]bool)
-			}
 			hasRevision := fields.Revision != nil
 			if !hasRevision {
 				preview.Revision = revision
 			}
-			s.TraeRepairPreview[id] = preview
-			s.TraeRepairHasRevision[id] = hasRevision
+			setMap(&s.TraeRepairPreview, id, preview)
+			setMap(&s.TraeRepairHasRevision, id, hasRevision)
 		})
 	}()
 }
@@ -1411,14 +1396,8 @@ func (a *Controller) reviewConnectionOperation(o generationUIOperation) {
 				a.finishPendingConnection(o.Operation, message)
 				return
 			}
-			if s.PendingReconcile == nil {
-				s.PendingReconcile = make(map[string]controlplane.ConnectionOperationReceipt)
-			}
-			if s.PendingReconcileHasRevision == nil {
-				s.PendingReconcileHasRevision = make(map[string]bool)
-			}
-			s.PendingReconcile[o.Operation] = preview
-			s.PendingReconcileHasRevision[o.Operation] = hasRevision
+			setMap(&s.PendingReconcile, o.Operation, preview)
+			setMap(&s.PendingReconcileHasRevision, o.Operation, hasRevision)
 			if canSafelyUnlockPreview(preview) {
 				s.Message = "已核对该待确认操作：服务端确认未写入宿主文件，可点击「安全解锁」解除锁定。"
 			} else {
@@ -1511,11 +1490,8 @@ func (a *Controller) reviewHostStateForPendingOperation(o generationUIOperation)
 			}
 			s.ConnectionsError = ControlUserError(refreshErr)
 			if receiptRead {
-				if s.PendingReconcile == nil {
-					s.PendingReconcile = make(map[string]controlplane.ConnectionOperationReceipt)
-				}
 				receipt.Reconcilable = false
-				s.PendingReconcile[o.Operation] = receipt
+				setMap(&s.PendingReconcile, o.Operation, receipt)
 				delete(s.PendingReconcileHasRevision, o.Operation)
 			}
 			if reviewErr != nil {

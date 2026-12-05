@@ -27,28 +27,18 @@ func TestEnvironmentNativeComponentZeroPythonPrompts(t *testing.T) {
 			ui.Scroll(c).Fill().Children(func() { a.environmentSetup(c, false) })
 		})
 	}, 1200, 820)
-	if !tt.HasText("Memlane 原生记忆引擎") || !tt.HasText("使用位置") || !tt.HasText("/synthetic/library-native") {
-		t.Fatalf("native engine component or path missing from settings: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("Memlane 原生记忆引擎") || !tt.HasText("使用位置") || !tt.HasText("/synthetic/library-native")), "native engine component or path missing from settings: %v", tt.Texts())
 	for _, forbidden := range []string{"指定已有路径", "指定已有 Python", "Python 路径", "uv 路径", "Cognee 源码目录", `uv pip install "cognee==1.6.7"`} {
-		if tt.HasText(forbidden) {
-			t.Fatalf("retired Python/Cognee UI element %q still rendered: %v", forbidden, tt.Texts())
-		}
+		requiref(t, !(tt.HasText(forbidden)), "retired Python/Cognee UI element %q still rendered: %v", forbidden, tt.Texts())
 	}
 }
 
 func TestDailyEnvironmentDetectPopulatesNativePlanAndLocation(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
+	requireNoErr(t, os.Chmod(dir, 0o700))
 	tokenFile := filepath.Join(dir, "management.token")
-	if err := os.WriteFile(tokenFile, []byte("daily-env-detect-management-token-0123456789"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte("daily-env-detect-management-token-0123456789"), 0o600))
 	storeRoot := filepath.Join(dir, "library-native")
 	cfg := Config{
 		ConfigFile:   filepath.Join(dir, "runtime.json"),
@@ -73,9 +63,7 @@ func TestDailyEnvironmentDetectPopulatesNativePlanAndLocation(t *testing.T) {
 	a.refreshEnvironment()
 	drainReading(t, updates, func() bool { return a.environment.Loaded && !a.environment.Loading })
 
-	if a.environment.RuntimeState != "ready" || len(a.environment.Plan.Items) != 1 {
-		t.Fatalf("daily environment inspect returned empty plan: state=%q items=%+v", a.environment.RuntimeState, a.environment.Plan.Items)
-	}
+	requiref(t, !(a.environment.RuntimeState != "ready" || len(a.environment.Plan.Items) != 1), "daily environment inspect returned empty plan: state=%q items=%+v", a.environment.RuntimeState, a.environment.Plan.Items)
 	if got := a.environment.Plan.Items[0].Observation.Path; got != storeRoot {
 		t.Fatalf("native-engine path = %q, want %q", got, storeRoot)
 	}
@@ -85,11 +73,7 @@ func TestDailyEnvironmentDetectPopulatesNativePlanAndLocation(t *testing.T) {
 			ui.Scroll(c).Fill().Children(func() { a.environmentSetup(c, false) })
 		})
 	}, 1200, 820)
-	for _, want := range []string{"运行环境", "服务已就绪", "Memlane 原生记忆引擎", "可用", "使用位置", storeRoot} {
-		if !tt.HasText(want) {
-			t.Fatalf("daily runtime environment missing %q; texts=%v", want, tt.Texts())
-		}
-	}
+	assertHasText(t, tt, "运行环境", "服务已就绪", "Memlane 原生记忆引擎", "可用", "使用位置", storeRoot)
 }
 
 func TestEnvironmentDiagnosticExportWithoutServiceUsesNativeSaveChoice(t *testing.T) {
@@ -103,9 +87,7 @@ func TestEnvironmentDiagnosticExportWithoutServiceUsesNativeSaveChoice(t *testin
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
 	}
-	if a.environment.Message != "诊断包已导出" {
-		t.Fatal("diagnostic export depended on installed service")
-	}
+	require(t, a.environment.Message == "诊断包已导出", "diagnostic export depended on installed service")
 }
 
 func environmentFixture() (*testHost, bootstrap.Item) {
@@ -149,43 +131,25 @@ func TestOnboardingEnvironmentStartsAndRetriesAfterOwnerCheck(t *testing.T) {
 
 	a.InspectOwnerRuntimeStatusAsync()
 	drainReading(t, updates, func() bool { return !s.ownerInspecting })
-	if s.Busy || startups.Load() != 0 {
-		t.Fatal("inspection alone started the service")
-	}
-	clickProjectUI(t, tt, "启动服务")
-	drainReading(t, updates, func() bool { return !s.Busy })
-	tt.Frame()
-	if !s.OnboardingRuntimeFailed || !s.OnboardingLogOpen || a.onboardingPage() != onboardingEnv ||
-		strings.Contains(s.onboardingLogText(), "secret-value") || !tt.HasText("重新检测") || tt.HasText("重新启动服务") {
-		t.Fatal("startup failure did not remain recoverable with a safe log")
-	}
+	require(t, !(s.Busy || startups.Load() != 0), "inspection alone started the service")
+	clickAndDrain(t, tt, updates, "启动服务", func() bool { return !s.Busy })
+	require(t, !(!s.OnboardingRuntimeFailed || !s.OnboardingLogOpen || a.onboardingPage() != onboardingEnv || strings.Contains(s.onboardingLogText(), "secret-value") || !tt.HasText("重新检测") || tt.HasText("重新启动服务")), "startup failure did not remain recoverable with a safe log")
 
 	// Ownership may be unknown when the runtime configuration has only just
 	// been written by the first startup attempt. One retry must do both jobs.
 	s.OwnerStatusChecked, s.OwnerStatus = false, nil
-	clickProjectUI(t, tt, "重新检测")
-	drainReading(t, updates, func() bool { return !s.Loading })
-	tt.Frame()
+	clickAndDrain(t, tt, updates, "重新检测", func() bool { return !s.Loading })
 	clickProjectUI(t, tt, "启动服务")
-	if !s.ownerInspecting || !s.onboardingStartRequested || s.Busy {
-		t.Fatal("retry did not await owner inspection")
-	}
+	require(t, !(!s.ownerInspecting || !s.onboardingStartRequested || s.Busy), "retry did not await owner inspection")
 	drainReading(t, updates, func() bool { return !s.ownerInspecting && !s.onboardingStartRequested && !s.Busy })
-	if inspections.Load() != 2 || startups.Load() != 2 || !s.RuntimeStarted || a.onboardingPage() != onboardingEnv ||
-		a.onboarding.toast != "本地记忆服务已就绪" || !strings.Contains(s.onboardingLogText(), "健康检查") {
-		t.Fatalf("valid recovery did not start and advance exactly once: inspections=%d starts=%d page=%d error=%q", inspections.Load(), startups.Load(), a.onboardingPage(), s.Error)
-	}
+	requiref(t, !(inspections.Load() != 2 || startups.Load() != 2 || !s.RuntimeStarted || a.onboardingPage() != onboardingEnv || a.onboarding.toast != "本地记忆服务已就绪" || !strings.Contains(s.onboardingLogText(), "健康检查")), "valid recovery did not start and advance exactly once: inspections=%d starts=%d page=%d error=%q", inspections.Load(), startups.Load(), a.onboardingPage(), s.Error)
 }
 
 func TestExplicitMissingRuntimeDoesNotBecomeAnotherFirstInstallation(t *testing.T) {
 	app := newTestHost(Config{ConfigFile: "/synthetic/daily/runtime.json"}, os.ErrNotExist)
-	if app.initialSetup {
-		t.Fatal("missing existing configuration silently became a new library")
-	}
+	require(t, !(app.initialSetup), "missing existing configuration silently became a new library")
 	fresh := newTestHost(Config{ConfigFile: "/synthetic/default/runtime.json", FirstInstallDefault: true}, os.ErrNotExist)
-	if !fresh.initialSetup {
-		t.Fatal("default first installation unavailable")
-	}
+	require(t, fresh.initialSetup, "default first installation unavailable")
 }
 
 func TestSettingsEnvironmentShowsRedactedErrorsWithDetailsCollapsed(t *testing.T) {
@@ -195,36 +159,25 @@ func TestSettingsEnvironmentShowsRedactedErrorsWithDetailsCollapsed(t *testing.T
 	for _, expanded := range []bool{false, true} {
 		a.environment.Details = expanded
 		tt.Frame()
-		if !tt.HasText("准备未完成") || !tt.HasText("下载失败") ||
-			tt.HasText("private-secret") || tt.HasText("private-password") {
-			t.Fatalf("unsafe or hidden error summary: %v", tt.Texts())
-		}
+		requiref(t, !(!tt.HasText("准备未完成") || !tt.HasText("下载失败") || tt.HasText("private-secret") || tt.HasText("private-password")), "unsafe or hidden error summary: %v", tt.Texts())
 	}
 }
 
 func TestOnboardingNeedsInstallCopiesNativeAgentPrompt(t *testing.T) {
 	a, _ := environmentFixture()
 	tt := environmentTester(a)
-	if !tt.HasText("准备本地记忆服务") || tt.HasText("请帮我在这台 Mac 上配好 Memlane") {
-		t.Fatalf("the initial view should show the collapsed Agent helper option: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("准备本地记忆服务") || tt.HasText("请帮我在这台 Mac 上配好 Memlane")), "the initial view should show the collapsed Agent helper option: %v", tt.Texts())
 	for _, forbidden := range []string{`uv pip install "cognee==1.6.7"`, "1. 复制命令，在终端安装", "指定已有 Python"} {
-		if tt.HasText(forbidden) {
-			t.Fatalf("retired Python/uv UI text %q still rendered: %v", forbidden, tt.Texts())
-		}
+		requiref(t, !(tt.HasText(forbidden)), "retired Python/uv UI text %q still rendered: %v", forbidden, tt.Texts())
 	}
 	clickProjectUI(t, tt, "让你的 Agent 帮忙检查与配置")
 	clickProjectUI(t, tt, "复制提示词")
 	prompt := tt.Clipboard()
 	for _, want := range []string{"请帮我在这台 Mac 上配好 Memlane", "doctor --json", "原生记忆引擎", "保留已有配置和第三方 Hook", "已配置，待验证", "全程保留已有记忆库"} {
-		if !strings.Contains(prompt, want) {
-			t.Fatalf("the copied prompt is missing %q", want)
-		}
+		requiref(t, strings.Contains(prompt, want), "the copied prompt is missing %q", want)
 	}
 	for _, forbidden := range []string{"cognee==1.6.7", "uv pip", "INSTALL.md"} {
-		if strings.Contains(prompt, forbidden) {
-			t.Fatalf("the copied prompt must not contain %q", forbidden)
-		}
+		requiref(t, !(strings.Contains(prompt, forbidden)), "the copied prompt must not contain %q", forbidden)
 	}
 }
 
@@ -268,24 +221,19 @@ func TestOnboardingReturningFromTerminalRefreshesInFlightDetection(t *testing.T)
 	})
 	item.Observation.Status = bootstrap.Available
 	waitForInspection() <- bootstrap.LocalRuntimeStatus{State: "stopped", Plan: bootstrap.Plan{Items: []bootstrap.Item{item}}}
-	drainReading(t, updates, func() bool { return !s.Loading })
-	tt.Frame()
+	drainAndFrame(t, tt, updates, func() bool { return !s.Loading })
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
 		t.Fatal("returning with prepared dependencies did not start the service")
 	}
-	if !tt.HasText("正在启动 Memlane 服务") || slices.Contains(tt.Texts(), "连接 Agent") {
-		t.Fatalf("connection must wait for the service health checks: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("正在启动 Memlane 服务") || slices.Contains(tt.Texts(), "连接 Agent")), "connection must wait for the service health checks: %v", tt.Texts())
 	close(finishStart)
 	drainReading(t, updates, func() bool { return !s.Busy })
 	a.refreshEnvironment()
 	waitForInspection() <- bootstrap.LocalRuntimeStatus{State: "stopped", Plan: bootstrap.Plan{Items: []bootstrap.Item{item}}}
 	drainReading(t, updates, func() bool { return !s.Loading })
-	if s.Busy {
-		t.Fatal("repeated refresh of an already stopped service restarted the launch")
-	}
+	require(t, !(s.Busy), "repeated refresh of an already stopped service restarted the launch")
 }
 
 func TestOnboardingLockedUnhealthyRuntimeCopiesBoundRecovery(t *testing.T) {
@@ -307,18 +255,11 @@ func TestOnboardingLockedUnhealthyRuntimeCopiesBoundRecovery(t *testing.T) {
 	}
 	tt := environmentTester(a)
 	a.refreshEnvironment()
-	drainReading(t, updates, func() bool { return !a.environment.Loading })
-	tt.Frame()
-	if !tt.HasText("记忆引擎已退出") || tt.HasText("重新启动服务") || tt.HasText("secret-value") {
-		t.Fatalf("incorrect locked service actions: %v", tt.Texts())
-	}
+	drainAndFrame(t, tt, updates, func() bool { return !a.environment.Loading })
+	requiref(t, !(!tt.HasText("记忆引擎已退出") || tt.HasText("重新启动服务") || tt.HasText("secret-value")), "incorrect locked service actions: %v", tt.Texts())
 	clickProjectUI(t, tt, "复制恢复步骤")
 	for _, want := range []string{"stop --dry-run --json", "stop --apply --owner-fingerprint " + fingerprint, "start --json", "等我确认", "stop 的退出码为 0"} {
-		if !strings.Contains(tt.Clipboard(), want) {
-			t.Fatalf("missing %q in recovery instructions", want)
-		}
+		requiref(t, strings.Contains(tt.Clipboard(), want), "missing %q in recovery instructions", want)
 	}
-	if strings.Contains(tt.Clipboard(), "secret-value") {
-		t.Fatal("recovery instructions exposed the raw failure")
-	}
+	require(t, !(strings.Contains(tt.Clipboard(), "secret-value")), "recovery instructions exposed the raw failure")
 }

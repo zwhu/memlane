@@ -22,9 +22,7 @@ func TestRecordedConnectionReceiptRequiresFullScope(t *testing.T) {
 		Recorded: true, Status: "complete", Reconciled: true,
 		OperationID: o.Operation, InstanceID: o.Profile, Action: " repair_trae_hooks ",
 	}
-	if !connectionReceiptMatches(o, valid) {
-		t.Fatal("legacy repair action should match after normalization")
-	}
+	require(t, connectionReceiptMatches(o, valid), "legacy repair action should match after normalization")
 	for _, test := range []struct {
 		field string
 		set   func(*controlplane.ConnectionOperationReceipt, string)
@@ -38,23 +36,17 @@ func TestRecordedConnectionReceiptRequiresFullScope(t *testing.T) {
 				t.Parallel()
 				receipt := valid
 				test.set(&receipt, value)
-				if connectionReceiptMatches(o, receipt) {
-					t.Fatalf("accepted invalid recorded receipt: %+v", receipt)
-				}
+				requiref(t, !(connectionReceiptMatches(o, receipt)), "accepted invalid recorded receipt: %+v", receipt)
 				receipt.Recorded = false
-				if connectionReceiptMatches(o, receipt) != (value == "") {
-					t.Fatalf("incorrectly matched unrecorded receipt: %+v", receipt)
-				}
+				requiref(t, connectionReceiptMatches(o, receipt) == (value == ""), "incorrectly matched unrecorded receipt: %+v", receipt)
 				receipt.Recorded = true
 				root := t.TempDir()
 				a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
-				if err := a.recordGenerationOperation(o); err != nil {
-					t.Fatal(err)
-				}
+				requireNoErr(t, a.recordGenerationOperation(o))
 				a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 					switch r.Method + " " + r.URL.Path {
 					case "GET " + connectionOperationPath(o.Operation), "POST " + connectionOperationPath(o.Operation) + "/reconcile":
-						json.NewEncoder(w).Encode(receipt)
+						writeJSON(w, receipt)
 					default:
 						t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 					}
@@ -65,18 +57,14 @@ func TestRecordedConnectionReceiptRequiresFullScope(t *testing.T) {
 					t.Helper()
 					drainReading(t, updates, func() bool { return !a.integrations.Busy })
 					ops, err := a.loadGenerationOperations()
-					if err != nil || len(ops) != 1 || ops[0].Operation != o.Operation {
-						t.Fatalf(".ui-operations lost the original operation: %v, %v", ops, err)
-					}
+					requiref(t, !(err != nil || len(ops) != 1 || ops[0].Operation != o.Operation), ".ui-operations lost the original operation: %v, %v", ops, err)
 				}
 				a.reviewConnectionOperation(o)
 				assertPending()
 				a.integrations.PendingReconcile[o.Operation] = controlplane.ConnectionOperationReceipt{Status: "unrecorded", Reconcilable: true}
 				a.reconcilePendingConnectionOperation(o)
 				assertPending()
-				if !strings.Contains(a.integrations.Error, "解锁回执尚未确认") {
-					t.Fatal("scope mismatch did not reject the unlock response")
-				}
+				require(t, strings.Contains(a.integrations.Error, "解锁回执尚未确认"), "scope mismatch did not reject the unlock response")
 			})
 		}
 	}
@@ -110,9 +98,9 @@ func TestPendingConnectionReconcileRequiresExplicitSafeUnlock(t *testing.T) {
 				}
 				switch r.URL.Path {
 				case "/v1/connections":
-					json.NewEncoder(w).Encode(directory)
+					writeJSON(w, directory)
 				case "/v1/projects":
-					json.NewEncoder(w).Encode(AccessDirectory{})
+					writeJSON(w, AccessDirectory{})
 				case "/v1/connections/pi/prepare":
 					mutations.Add(1)
 					var input struct {
@@ -123,7 +111,7 @@ func TestPendingConnectionReconcileRequiresExplicitSafeUnlock(t *testing.T) {
 					w.WriteHeader(http.StatusConflict)
 					w.Write([]byte(`{"error":"revision_conflict"}`))
 				case "/v1/generation":
-					json.NewEncoder(w).Encode(GenerationDirectory{})
+					writeJSON(w, GenerationDirectory{})
 				case connectionOperationPath(operation):
 					receipt := controlplane.ConnectionOperationReceipt{Recorded: true, Status: "unknown", InstanceID: op.Profile, OperationID: operation, Action: "prepare"}
 					if unrecorded409 || scenario == "unrecorded" {
@@ -133,24 +121,20 @@ func TestPendingConnectionReconcileRequiresExplicitSafeUnlock(t *testing.T) {
 					if scenario == "terminal_rejection" {
 						receipt.Status, receipt.Outcome, receipt.ErrorCode, receipt.Phase = "complete", "rejected", "revision_conflict", "pre_mutation"
 					}
-					json.NewEncoder(w).Encode(receipt)
+					writeJSON(w, receipt)
 				case connectionOperationPath(operation) + "/reconcile":
 					var body map[string]any
 					json.NewDecoder(r.Body).Decode(&body)
-					if r.Method != http.MethodPost {
-						t.Error("reconcile endpoint requires POST")
-					}
+					check(t, r.Method == http.MethodPost, "reconcile endpoint requires POST")
 					if body["dry_run"] == true {
 						previews.Add(1)
-						if len(body) != 3 || body["instance_id"] != op.Profile || body["action"] != "prepare" {
-							t.Error("preview contains mutation fields")
-						}
+						check(t, !(len(body) != 3 || body["instance_id"] != op.Profile || body["action"] != "prepare"), "preview contains mutation fields")
 						phase := "pre_mutation"
 						if scenario == "post_mutation" {
 							phase = "post_mutation"
 						}
 						if unrecorded409 || scenario == "unrecorded" {
-							json.NewEncoder(w).Encode(controlplane.ConnectionOperationReceipt{Status: "unrecorded", Phase: phase, Reconcilable: safe})
+							writeJSON(w, controlplane.ConnectionOperationReceipt{Status: "unrecorded", Phase: phase, Reconcilable: safe})
 							return
 						}
 						json.NewEncoder(w).Encode(struct {
@@ -166,12 +150,10 @@ func TestPendingConnectionReconcileRequiresExplicitSafeUnlock(t *testing.T) {
 						return
 					}
 					applies.Add(1)
-					if body["expected_revision"] != float64(expectedRevision) || len(body) != 3 || body["instance_id"] != op.Profile || body["action"] != "prepare" {
-						t.Errorf("unexpected reconcile payload %v", body)
-					}
+					checkf(t, !(body["expected_revision"] != float64(expectedRevision) || len(body) != 3 || body["instance_id"] != op.Profile || body["action"] != "prepare"), "unexpected reconcile payload %v", body)
 					if scenario == "ambiguous_on_apply" {
 						w.WriteHeader(http.StatusConflict)
-						json.NewEncoder(w).Encode(map[string]string{"error": ambiguousConnectionOperation, "phase": "post_mutation"})
+						writeJSON(w, map[string]string{"error": ambiguousConnectionOperation, "phase": "post_mutation"})
 						return
 					}
 					receipt := controlplane.ConnectionOperationReceipt{OperationID: operation, InstanceID: op.Profile, Action: "prepare", Recorded: true, Reconciled: true}
@@ -181,7 +163,7 @@ func TestPendingConnectionReconcileRequiresExplicitSafeUnlock(t *testing.T) {
 					case "unrecorded_nonterminal":
 						receipt.Status, receipt.Reconciled = "unknown", false
 					}
-					json.NewEncoder(w).Encode(receipt)
+					writeJSON(w, receipt)
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 				}
@@ -195,28 +177,20 @@ func TestPendingConnectionReconcileRequiresExplicitSafeUnlock(t *testing.T) {
 			if unrecorded409 {
 				a.connectAgents("prepare", []string{op.Profile})
 				drainReading(t, updates, func() bool { return !a.integrations.Busy && !a.access.Loading })
-				if mutations.Load() != 1 || len(a.integrations.PendingOperations) != 1 {
-					t.Fatal("beta.2 conflict did not leave a pending prepare")
-				}
+				require(t, !(mutations.Load() != 1 || len(a.integrations.PendingOperations) != 1), "beta.2 conflict did not leave a pending prepare")
 			} else if err := a.recordGenerationOperation(op); err != nil {
 				t.Fatal(err)
 			}
 			tt := ui.NewTester(func(c *ui.Context) { a.agentConnectionRow(c, row) }, 1000, 500)
-			clickProjectUI(t, tt, "核对连接：pi")
-			drainReading(t, updates, func() bool { return !a.integrations.Busy && !a.integrations.Loading })
-			tt.Frame()
+			clickAndDrain(t, tt, updates, "核对连接：pi", func() bool { return !a.integrations.Busy && !a.integrations.Loading })
 			journalLength := func(want int) {
 				t.Helper()
 				ops, err := a.loadGenerationOperations()
-				if err != nil || len(ops) != want {
-					t.Fatalf("journal length want %d, got %v, %v", want, ops, err)
-				}
+				requiref(t, !(err != nil || len(ops) != want), "journal length want %d, got %v, %v", want, ops, err)
 			}
 			if scenario == "terminal_rejection" {
 				journalLength(0)
-				if previews.Load() != 0 || applies.Load() != 0 || !strings.Contains(a.integrations.Message, "revision_conflict") {
-					t.Fatal("terminal rejection was not treated as conclusive")
-				}
+				require(t, !(previews.Load() != 0 || applies.Load() != 0 || !strings.Contains(a.integrations.Message, "revision_conflict")), "terminal rejection was not treated as conclusive")
 				return
 			}
 			journalLength(1)
@@ -224,34 +198,22 @@ func TestPendingConnectionReconcileRequiresExplicitSafeUnlock(t *testing.T) {
 				a.integrations.PendingReconcileHasRevision[pending.Operation] != (previewRevision != nil) {
 				t.Fatal("revision presence did not match the preview payload")
 			}
-			if previews.Load() != 1 || applies.Load() != 0 || tt.HasText("安全解锁") != safe {
-				t.Fatal("preview did not gate unlock with explicit confirmation")
-			}
+			require(t, !(previews.Load() != 1 || applies.Load() != 0 || tt.HasText("安全解锁") != safe), "preview did not gate unlock with explicit confirmation")
 			if !safe {
-				if !tt.HasText("该待核对操作存在写入风险，需人工核对") {
-					t.Fatal("ambiguity warning absent")
-				}
+				require(t, tt.HasText("该待核对操作存在写入风险，需人工核对"), "ambiguity warning absent")
 				clickProjectUI(t, tt, "复制排障指令交给 Agent")
-				if tt.Clipboard() != agentTakeoverConnectionTroubleshootPrompt("pi") {
-					t.Fatal("reconcile escape action copied wrong prompt")
-				}
+				require(t, tt.Clipboard() == agentTakeoverConnectionTroubleshootPrompt("pi"), "reconcile escape action copied wrong prompt")
 				return
 			}
 			clickProjectUI(t, tt, "安全解锁")
 			drainReading(t, updates, func() bool { return !a.integrations.Busy && !a.integrations.Loading })
-			if applies.Load() != 1 || unrecorded409 && mutations.Load() != 1 {
-				t.Fatal("explicit unlock did not submit a single reconcile")
-			}
+			require(t, !(applies.Load() != 1 || unrecorded409 && mutations.Load() != 1), "explicit unlock did not submit a single reconcile")
 			if scenario == "ambiguous_on_apply" {
 				journalLength(1)
-				if !strings.Contains(a.integrations.Error, ambiguousConnectionOperation) {
-					t.Fatal("ambiguous apply did not surface the conflict")
-				}
+				require(t, strings.Contains(a.integrations.Error, ambiguousConnectionOperation), "ambiguous apply did not surface the conflict")
 			} else if scenario == "unrecorded_apply" || scenario == "unrecorded_nonterminal" {
 				journalLength(1)
-				if !strings.Contains(a.integrations.Error, "请重新核对") {
-					t.Fatal("unconfirmed apply did not request another check")
-				}
+				require(t, strings.Contains(a.integrations.Error, "请重新核对"), "unconfirmed apply did not request another check")
 			} else {
 				journalLength(0)
 				if _, present := a.integrations.PendingReconcile[op.Operation]; present {
@@ -287,7 +249,7 @@ func TestConnectionActionKeeps409PendingWithoutVerifiedRejection(t *testing.T) {
 			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/connections":
-					json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 1, Connections: []AgentConnection{row}})
+					writeJSON(w, ConnectionsDirectory{Revision: 1, Connections: []AgentConnection{row}})
 				case "/v1/connections/pi/prepare":
 					var payload struct {
 						Operation string `json:"operation_id"`
@@ -295,38 +257,28 @@ func TestConnectionActionKeeps409PendingWithoutVerifiedRejection(t *testing.T) {
 					json.NewDecoder(r.Body).Decode(&payload)
 					operation = payload.Operation
 					ops, err := loadGenerationOperationsFromDir(cfg.GenerationFile + ".ui-operations")
-					if err != nil || len(ops) != 1 || ops[0].Operation != operation {
-						t.Error("prepare preceded durable journal write")
-					}
+					check(t, !(err != nil || len(ops) != 1 || ops[0].Operation != operation), "prepare preceded durable journal write")
 					w.WriteHeader(http.StatusConflict)
-					json.NewEncoder(w).Encode(map[string]string{"error": "revision_conflict", "phase": scenario.phase})
+					writeJSON(w, map[string]string{"error": "revision_conflict", "phase": scenario.phase})
 				case "/v1/projects":
-					json.NewEncoder(w).Encode(AccessDirectory{})
+					writeJSON(w, AccessDirectory{})
 				default:
 					reads.Add(1)
-					if r.Method != http.MethodGet || r.URL.Path != connectionOperationPath(operation) {
-						t.Error("unexpected receipt route", r.Method, r.URL.Path)
-					}
+					check(t, !(r.Method != http.MethodGet || r.URL.Path != connectionOperationPath(operation)), "unexpected receipt route", r.Method, r.URL.Path)
 					var receipt controlplane.ConnectionOperationReceipt
 					if err := json.Unmarshal([]byte(scenario.receipt), &receipt); err != nil {
 						t.Error(err)
 					}
 					receipt.OperationID, receipt.InstanceID, receipt.Action = operation, row.ID, "prepare"
-					json.NewEncoder(w).Encode(receipt)
+					writeJSON(w, receipt)
 				}
 			})
 			cfg.ProjectControl = &ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: p1TestTokenFile(t)}
-			a := newTestHost(cfg, nil)
-			a.client.HTTP = &http.Client{Transport: transport}
-			updates := make(chan func(), 8)
-			a.dispatch = func(fn func()) { updates <- fn }
+			a, updates := newAsyncTestHost(cfg, nil, transport)
 			a.connectAgentsReviewed("prepare", []string{row.ID}, "")
 			drainReading(t, updates, func() bool { return !a.integrations.Busy && !a.access.Loading })
 			ops, err := a.loadGenerationOperations()
-			if err != nil || len(ops) != scenario.wantOps || int(reads.Load()) != scenario.wantReads ||
-				!strings.Contains(a.integrations.ItemMessages[row.ID], "revision_conflict") {
-				t.Fatalf("incorrect 409 recovery: reads=%d, ops=%v, err=%v, messages=%v", reads.Load(), ops, err, a.integrations.ItemMessages)
-			}
+			requiref(t, !(err != nil || len(ops) != scenario.wantOps || int(reads.Load()) != scenario.wantReads || !strings.Contains(a.integrations.ItemMessages[row.ID], "revision_conflict")), "incorrect 409 recovery: reads=%d, ops=%v, err=%v, messages=%v", reads.Load(), ops, err, a.integrations.ItemMessages)
 		})
 	}
 }
@@ -350,16 +302,14 @@ func TestPendingTraeRepairReviewsHostBeforeClearingOriginalOperation(t *testing.
 				row.Status = "requires_review"
 			}
 			a.integrations.Connections = ConnectionsDirectory{Revision: 4, Connections: []AgentConnection{row}}
-			if err := a.recordGenerationOperation(op); err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, a.recordGenerationOperation(op))
 			var reads, reviews atomic.Int32
 			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /v1/connections":
-					json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 9, Connections: []AgentConnection{row}})
+					writeJSON(w, ConnectionsDirectory{Revision: 9, Connections: []AgentConnection{row}})
 				case "GET /v1/generation":
-					json.NewEncoder(w).Encode(GenerationDirectory{})
+					writeJSON(w, GenerationDirectory{})
 				case "GET " + connectionOperationPath(op.Operation):
 					read := reads.Add(1)
 					switch {
@@ -380,17 +330,13 @@ func TestPendingTraeRepairReviewsHostBeforeClearingOriginalOperation(t *testing.
 				case "POST " + connectionOperationPath(op.Operation) + "/reconcile":
 					var payload map[string]any
 					json.NewDecoder(r.Body).Decode(&payload)
-					if payload["dry_run"] != true || payload["action"] != "repair-trae-hooks" {
-						t.Errorf("unexpected repair reconcile payload %v", payload)
-					}
+					checkf(t, !(payload["dry_run"] != true || payload["action"] != "repair-trae-hooks"), "unexpected repair reconcile payload %v", payload)
 					w.WriteHeader(http.StatusServiceUnavailable)
 				case "POST /v1/connections/trae/review":
 					reviews.Add(1)
 					var payload map[string]any
 					json.NewDecoder(r.Body).Decode(&payload)
-					if payload["expected_revision"] != float64(9) || payload["operation_id"] == "" || payload["operation_id"] == op.Operation {
-						t.Errorf("host review must use a fresh operation and directory revision: %v", payload)
-					}
+					checkf(t, !(payload["expected_revision"] != float64(9) || payload["operation_id"] == "" || payload["operation_id"] == op.Operation), "host review must use a fresh operation and directory revision: %v", payload)
 					w.Write([]byte(`{}`))
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -400,22 +346,14 @@ func TestPendingTraeRepairReviewsHostBeforeClearingOriginalOperation(t *testing.
 			updates := make(chan func(), 8)
 			a.dispatch = func(fn func()) { updates <- fn }
 			tt := ui.NewTester(func(c *ui.Context) { a.agentConnectionRow(c, row) }, 1200, 820)
-			clickProjectUI(t, tt, "核对连接："+connectionName(row.Kind))
-			drainReading(t, updates, func() bool { return !a.integrations.Busy })
-			tt.Frame()
-			if tt.HasText("安全解锁") || !tt.HasText("核对连接状态") || !tt.HasText("复制排障指令交给 Agent") {
-				t.Fatalf("missing host recovery actions: %v", tt.Texts())
-			}
+			clickAndDrain(t, tt, updates, "核对连接："+connectionName(row.Kind), func() bool { return !a.integrations.Busy })
+			requiref(t, !(tt.HasText("安全解锁") || !tt.HasText("核对连接状态") || !tt.HasText("复制排障指令交给 Agent")), "missing host recovery actions: %v", tt.Texts())
 			clickProjectUI(t, tt, "核对连接状态")
 			drainReading(t, updates, func() bool { return !a.integrations.Busy && !a.integrations.Loading })
 			ops, err := a.loadGenerationOperations()
-			if err != nil || reviews.Load() != 1 || reads.Load() != 2 {
-				t.Fatalf("review=%d reads=%d journal=%v err=%v", reviews.Load(), reads.Load(), ops, err)
-			}
+			requiref(t, !(err != nil || reviews.Load() != 1 || reads.Load() != 2), "review=%d reads=%d journal=%v err=%v", reviews.Load(), reads.Load(), ops, err)
 			if scenario.terminal {
-				if len(ops) != 0 || !strings.Contains(a.integrations.Message, "确认原操作回执") {
-					t.Fatal("confirmed original receipt was not cleared")
-				}
+				require(t, !(len(ops) != 0 || !strings.Contains(a.integrations.Message, "确认原操作回执")), "confirmed original receipt was not cleared")
 			} else if len(ops) != 1 || ops[0] != op || a.integrations.Connections.Revision != 9 ||
 				!strings.Contains(a.integrations.Message, "原操作回执仍待确认") {
 				t.Fatal("unconfirmed receipt was lost or its review status was not refreshed")
@@ -439,12 +377,12 @@ func TestTraeHookRepairRowOffersHostReviewWithOrWithoutBlockedPreview(t *testing
 		a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 			switch r.Method + " " + r.URL.Path {
 			case "GET /v1/connections":
-				json.NewEncoder(w).Encode(directory)
+				writeJSON(w, directory)
 			case "POST /v1/connections/trae/review":
 				reviews.Add(1)
-				json.NewEncoder(w).Encode(map[string]any{"revision": 5, "connection": row})
+				writeJSON(w, map[string]any{"revision": 5, "connection": row})
 			case "GET /v1/projects":
-				json.NewEncoder(w).Encode(AccessDirectory{})
+				writeJSON(w, AccessDirectory{})
 			default:
 				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 				http.NotFound(w, r)
@@ -453,22 +391,16 @@ func TestTraeHookRepairRowOffersHostReviewWithOrWithoutBlockedPreview(t *testing
 		updates := make(chan func(), 8)
 		a.dispatch = func(fn func()) { updates <- fn }
 		tt := ui.NewTester(func(c *ui.Context) { a.agentConnectionRow(c, row) }, 1200, 820)
-		if !tt.HasText("核对连接状态") || !blockedPreview && !tt.HasText("一键修复 TRAE Hooks") {
-			t.Fatalf("missing repair or review action: %v", tt.Texts())
-		}
+		requiref(t, !(!tt.HasText("核对连接状态") || !blockedPreview && !tt.HasText("一键修复 TRAE Hooks")), "missing repair or review action: %v", tt.Texts())
 		clickProjectUI(t, tt, "核对连接状态")
 		drainReading(t, updates, func() bool { return !a.integrations.Busy && !a.access.Loading })
-		if reviews.Load() != 1 {
-			t.Fatal("host review was not requested")
-		}
+		require(t, reviews.Load() == 1, "host review was not requested")
 	}
 }
 
 func TestControlCapabilitiesNotReadyShortTTLInvalidateAndEpochRefresh(t *testing.T) {
 	tokenFile := filepath.Join(t.TempDir(), "management.token")
-	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("k", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(strings.Repeat("k", 40)), 0600))
 	baseNow := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	var currentNow time.Time
 	currentNow = baseNow
@@ -510,43 +442,31 @@ func TestControlCapabilitiesNotReadyShortTTLInvalidateAndEpochRefresh(t *testing
 
 	// 1. Engine not ready: cached for short 5s TTL, NOT 5 minutes.
 	ok, err := client.ProbeFeature(context.Background(), "local_body")
-	if err != nil || ok {
-		t.Fatalf("initial ProbeFeature(local_body) = (%v, %v), want (false, nil)", ok, err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("expected 1 capabilities fetch, got %d", calls.Load())
-	}
+	requiref(t, !(err != nil || ok), "initial ProbeFeature(local_body) = (%v, %v), want (false, nil)", ok, err)
+	requiref(t, calls.Load() == 1, "expected 1 capabilities fetch, got %d", calls.Load())
 
 	// Within 4 seconds, cache is still valid.
 	currentNow = baseNow.Add(4 * time.Second)
 	ok, err = client.ProbeFeature(context.Background(), "local_body")
-	if err != nil || ok || calls.Load() != 1 {
-		t.Fatalf("expected cached not-ready result at +4s: ok=%v err=%v calls=%d", ok, err, calls.Load())
-	}
+	requiref(t, !(err != nil || ok || calls.Load() != 1), "expected cached not-ready result at +4s: ok=%v err=%v calls=%d", ok, err, calls.Load())
 
 	// At +6 seconds (> 5s short TTL), cache expires and refetches with new epoch & engine_ready=true.
 	engineReady.Store(true)
 	epoch.Store(2)
 	currentNow = baseNow.Add(6 * time.Second)
 	ok, err = client.ProbeFeature(context.Background(), "local_body")
-	if err != nil || !ok || calls.Load() != 2 {
-		t.Fatalf("expected refreshed ready result at +6s: ok=%v err=%v calls=%d", ok, err, calls.Load())
-	}
+	requiref(t, !(err != nil || !ok || calls.Load() != 2), "expected refreshed ready result at +6s: ok=%v err=%v calls=%d", ok, err, calls.Load())
 
 	// 2. Engine ready: cached for full 5 minutes (at +2m, no refetch).
 	currentNow = baseNow.Add(2 * time.Minute)
 	ok, err = client.ProbeFeature(context.Background(), "local_body")
-	if err != nil || !ok || calls.Load() != 2 {
-		t.Fatalf("expected ready cache hit at +2m: ok=%v err=%v calls=%d", ok, err, calls.Load())
-	}
+	requiref(t, !(err != nil || !ok || calls.Load() != 2), "expected ready cache hit at +2m: ok=%v err=%v calls=%d", ok, err, calls.Load())
 
 	// 3. Explicit InvalidateControlCapabilitiesCache evicts immediately even within 5m TTL.
 	epoch.Store(3)
 	InvalidateControlCapabilitiesCache(controlURL + "/")
 	ok, err = client.ProbeFeature(context.Background(), "local_body")
-	if err != nil || !ok || calls.Load() != 3 {
-		t.Fatalf("expected immediate refetch after invalidation: ok=%v err=%v calls=%d", ok, err, calls.Load())
-	}
+	requiref(t, !(err != nil || !ok || calls.Load() != 3), "expected immediate refetch after invalidation: ok=%v err=%v calls=%d", ok, err, calls.Load())
 
 	// Verify stored entry recorded updated CapabilitiesEpoch.
 	controlCapabilitiesCache.mu.Lock()
@@ -557,16 +477,12 @@ func TestControlCapabilitiesNotReadyShortTTLInvalidateAndEpochRefresh(t *testing
 		}
 	}
 	controlCapabilitiesCache.mu.Unlock()
-	if gotEpoch != 3 {
-		t.Fatalf("cached CapabilitiesEpoch = %d, want 3", gotEpoch)
-	}
+	requiref(t, gotEpoch == 3, "cached CapabilitiesEpoch = %d, want 3", gotEpoch)
 }
 
 func TestControlCapabilitiesConcurrentInvalidationAndEpochMonotonicity(t *testing.T) {
 	tokenFile := filepath.Join(t.TempDir(), "management.token")
-	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("r", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(strings.Repeat("r", 40)), 0600))
 	controlURL := "http://127.0.0.1:61298"
 	InvalidateControlCapabilitiesCache("")
 	t.Cleanup(func() { InvalidateControlCapabilitiesCache("") })
@@ -620,26 +536,18 @@ func TestControlCapabilitiesConcurrentInvalidationAndEpochMonotonicity(t *testin
 
 	// Request B completes with epoch=2, engine_ready=true and populates cache.
 	okB, errB := client.ProbeFeature(context.Background(), "local_body")
-	if errB != nil || !okB {
-		t.Fatalf("request B ProbeFeature = (%v, %v), want (true, nil)", okB, errB)
-	}
+	requiref(t, !(errB != nil || !okB), "request B ProbeFeature = (%v, %v), want (true, nil)", okB, errB)
 
 	// Now release stale request A (epoch=1, engine_ready=false); it must NOT overwrite cache
 	// AND must return the fresher cached result (true, nil) rather than stale false.
 	close(releaseReqA)
 	<-reqADone
-	if errA != nil || !okA {
-		t.Fatalf("lagged request A returned stale result: (%v, %v), want (true, nil)", okA, errA)
-	}
+	requiref(t, !(errA != nil || !okA), "lagged request A returned stale result: (%v, %v), want (true, nil)", okA, errA)
 
 	// Subsequent probe must hit cached epoch=2, engine_ready=true without refetching.
 	okAfter, errAfter := client.ProbeFeature(context.Background(), "local_body")
-	if errAfter != nil || !okAfter {
-		t.Fatalf("post-race ProbeFeature = (%v, %v), want (true, nil)", okAfter, errAfter)
-	}
-	if reqCount.Load() != 2 {
-		t.Fatalf("expected cache hit after race (2 total fetches), got %d", reqCount.Load())
-	}
+	requiref(t, !(errAfter != nil || !okAfter), "post-race ProbeFeature = (%v, %v), want (true, nil)", okAfter, errAfter)
+	requiref(t, reqCount.Load() == 2, "expected cache hit after race (2 total fetches), got %d", reqCount.Load())
 
 	controlCapabilitiesCache.mu.Lock()
 	var cachedEntry cachedCapabilitiesEntry
@@ -651,16 +559,12 @@ func TestControlCapabilitiesConcurrentInvalidationAndEpochMonotonicity(t *testin
 		}
 	}
 	controlCapabilitiesCache.mu.Unlock()
-	if !found || cachedEntry.caps.CapabilitiesEpoch != 2 || !cachedEntry.caps.EngineReady {
-		t.Fatalf("stale request A poisoned cache: found=%v entry=%+v", found, cachedEntry)
-	}
+	requiref(t, !(!found || cachedEntry.caps.CapabilitiesEpoch != 2 || !cachedEntry.caps.EngineReady), "stale request A poisoned cache: found=%v entry=%+v", found, cachedEntry)
 }
 
 func TestControlCapabilitiesNormalizedURLKeyAndGatewayRestartEpochReset(t *testing.T) {
 	tokenFile := filepath.Join(t.TempDir(), "management.token")
-	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("n", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(tokenFile, []byte(strings.Repeat("n", 40)), 0600))
 	baseNow := time.Date(2026, 11, 27, 13, 0, 0, 0, time.UTC)
 	currentNow := baseNow
 	origNow := capabilitiesNow
@@ -705,9 +609,7 @@ func TestControlCapabilitiesNormalizedURLKeyAndGatewayRestartEpochReset(t *testi
 	if ok, err := cWithSlash.ProbeFeature(context.Background(), "local_body"); err != nil || !ok {
 		t.Fatalf("cWithSlash ProbeFeature = (%v, %v), want (true, nil)", ok, err)
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("expected shared normalized cache key (1 HTTP call), got %d", calls.Load())
-	}
+	requiref(t, calls.Load() == 1, "expected shared normalized cache key (1 HTTP call), got %d", calls.Load())
 
 	// After TTL expiry (simulating gateway restart resetting epoch 8 -> 1), lower epoch must refresh cache.
 	epoch.Store(1)
@@ -716,7 +618,5 @@ func TestControlCapabilitiesNormalizedURLKeyAndGatewayRestartEpochReset(t *testi
 	if ok, err := cNoSlash.ProbeFeature(context.Background(), "local_body"); err != nil || ok {
 		t.Fatalf("post-restart ProbeFeature = (%v, %v), want (false, nil)", ok, err)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("expected refetch after TTL expiry, got %d", calls.Load())
-	}
+	requiref(t, calls.Load() == 2, "expected refetch after TTL expiry, got %d", calls.Load())
 }

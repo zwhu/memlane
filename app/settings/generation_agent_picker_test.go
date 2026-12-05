@@ -63,14 +63,10 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 				Profile GenerationProfile `json:"profile"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&payload)
-			if payload.Profile.AgentModelMode != "custom" || payload.Profile.Model != "V4 Pro" || payload.Profile.ReasoningEffort != "" {
-				t.Errorf("wrong saved profile: %#v", payload.Profile)
-			}
-			if payload.Profile.MaxConcurrentRequests == nil || *payload.Profile.MaxConcurrentRequests != 3 {
-				t.Errorf("new revision lost its existing concurrency: %#v", payload.Profile)
-			}
+			checkf(t, !(payload.Profile.AgentModelMode != "custom" || payload.Profile.Model != "V4 Pro" || payload.Profile.ReasoningEffort != ""), "wrong saved profile: %#v", payload.Profile)
+			checkf(t, !(payload.Profile.MaxConcurrentRequests == nil || *payload.Profile.MaxConcurrentRequests != 3), "new revision lost its existing concurrency: %#v", payload.Profile)
 			service.Profiles[ref.ID] = append(service.Profiles[ref.ID], GenerationRow{Revision: ref.Revision, Digest: "candidate-digest", Profile: payload.Profile})
-			_ = json.NewEncoder(w).Encode(map[string]any{"result": ref})
+			_ = writeJSON(w, map[string]any{"result": ref})
 		case "POST /v1/generation/validations":
 			calls <- "validate"
 			var payload struct {
@@ -78,22 +74,20 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 				Profile   GenerationRef `json:"profile"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&payload)
-			if payload.Profile != ref {
-				t.Errorf("validated wrong profile: %#v", payload.Profile)
-			}
+			checkf(t, payload.Profile == ref, "validated wrong profile: %#v", payload.Profile)
 			receipt := GenerationValidation{Status: "passed", Reference: &ref, Digest: "candidate-digest", Plain: true, Schema: true, Quality: true}
 			validationOperation = payload.Operation
 			service.Validations = map[string]GenerationValidation{payload.Operation: receipt}
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(GenerationValidation{Status: "queued", Reference: &ref})
+			_ = writeJSON(w, GenerationValidation{Status: "queued", Reference: &ref})
 		case "GET /v1/generation/validations/" + validationOperation:
 			calls <- "receipt"
-			_ = json.NewEncoder(w).Encode(service.Validations[validationOperation])
+			_ = writeJSON(w, service.Validations[validationOperation])
 		case "GET /v1/generation":
-			_ = json.NewEncoder(w).Encode(service)
+			_ = writeJSON(w, service)
 		case "GET /v1/generation/handoffs":
 			calls <- "review"
-			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{Running: 1})
+			_ = writeJSON(w, GenerationHandoffDirectory{Running: 1})
 		case "POST /v1/generation/handoffs":
 			calls <- "apply"
 			var payload struct {
@@ -101,14 +95,12 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 				Profile   GenerationRef `json:"profile"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&payload)
-			if payload.Profile != ref {
-				t.Errorf("handoff used wrong profile: %#v", payload.Profile)
-			}
+			checkf(t, payload.Profile == ref, "handoff used wrong profile: %#v", payload.Profile)
 			service.Active = &ref
 			handoff = GenerationHandoffReceipt{Operation: payload.Operation, Reference: ref, Status: "applied"}
-			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{Handoff: &handoff})
+			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
 		case "GET /v1/generation/handoffs/" + handoff.Operation:
-			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{Handoff: &handoff})
+			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -119,19 +111,12 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 	}, 1200, 820)
 	clickProjectUI(t, tt, "配置模型：agent-traex")
 	clickProjectUI(t, tt, "为提炼单独选择")
-	if !s.AgentModelPicker.Loading {
-		t.Fatal("test must select custom before the catalog arrives")
-	}
-	drainReading(t, updates, func() bool { return !s.AgentModelPicker.Loading })
-	tt.Frame()
-	if !tt.HasText("低（low）") || !tt.HasText("思考强度") {
-		t.Fatalf("current CLI effort was lost while loading: %v", tt.Texts())
-	}
+	require(t, s.AgentModelPicker.Loading, "test must select custom before the catalog arrives")
+	drainAndFrame(t, tt, updates, func() bool { return !s.AgentModelPicker.Loading })
+	requiref(t, !(!tt.HasText("低（low）") || !tt.HasText("思考强度")), "current CLI effort was lost while loading: %v", tt.Texts())
 	clickProjectUI(t, tt, "低（low）")
 	clickProjectUI(t, tt, "高（high）")
-	if s.AgentModelPicker.Draft.ReasoningEffort != "high" {
-		t.Fatal("explicit effort was not selected")
-	}
+	require(t, s.AgentModelPicker.Draft.ReasoningEffort == "high", "explicit effort was not selected")
 	clickProjectUI(t, tt, "DeepSeek-V4.1-Flash")
 	clickProjectUI(t, tt, "No effort")
 	tt.Frame()
@@ -139,40 +124,20 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 		t.Fatalf("model without effort retained previous setting: %v", tt.Texts())
 	}
 	clickProjectUI(t, tt, "取消")
-	if s.AgentModelPicker.ID != "" || *s.Generation.Active != *g.Active || len(calls) != 0 {
-		t.Fatal("cancelling a draft changed persisted state")
-	}
-	clickProjectUI(t, tt, "配置模型：agent-traex")
-	drainReading(t, updates, func() bool { return !s.AgentModelPicker.Loading })
-	tt.Frame()
+	require(t, !(s.AgentModelPicker.ID != "" || *s.Generation.Active != *g.Active || len(calls) != 0), "cancelling a draft changed persisted state")
+	clickAndDrain(t, tt, updates, "配置模型：agent-traex", func() bool { return !s.AgentModelPicker.Loading })
 	clickProjectUI(t, tt, "为提炼单独选择")
 	clickProjectUI(t, tt, "DeepSeek-V4.1-Flash")
 	clickProjectUI(t, tt, "DeepSeek V4 Pro")
 	tt.Frame()
-	if !tt.HasText("模型默认（high）") || s.AgentModelPicker.Draft.ReasoningEffort != "" {
-		t.Fatalf("new model did not reset current CLI effort: %v", tt.Texts())
-	}
-	clickProjectUI(t, tt, "验证并启用")
-	drainReading(t, updates, func() bool { return !s.Busy && s.HandoffReady })
-	tt.Frame()
-	if len(calls) != 4 || <-calls != "save" || <-calls != "validate" || <-calls != "receipt" || <-calls != "review" {
-		t.Fatal("candidate was not saved and validated before handoff review")
-	}
-	if !tt.HasText("确认启用") || !tt.HasText("TRAE CLI · V4 Pro / 模型默认") || *s.Generation.Active != *g.Active {
-		t.Fatalf("current changed before handoff confirmation: active=%v texts=%v", s.Generation.Active, tt.Texts())
-	}
-	clickProjectUI(t, tt, "确认启用")
-	drainReading(t, updates, func() bool { return !s.Busy && s.HandoffOperation == "" })
-	tt.Frame()
-	if len(calls) != 1 || <-calls != "apply" || s.AgentModelPicker.ID != "" || *s.Generation.Active != ref {
-		t.Fatalf("handoff did not activate validated candidate: state=%v", s.Generation.Active)
-	}
-	clickProjectUI(t, tt, "配置模型：agent-traex")
-	drainReading(t, updates, func() bool { return !s.AgentModelPicker.Loading })
-	tt.Frame()
-	if s.AgentModelPicker.Draft.AgentModelMode != "custom" || s.AgentModelPicker.Draft.ReasoningEffort != "" || !tt.HasText("使用中 · V4 Pro · 模型默认") {
-		t.Fatalf("reopen did not show active custom model: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("模型默认（high）") || s.AgentModelPicker.Draft.ReasoningEffort != ""), "new model did not reset current CLI effort: %v", tt.Texts())
+	clickAndDrain(t, tt, updates, "验证并启用", func() bool { return !s.Busy && s.HandoffReady })
+	require(t, !(len(calls) != 4 || <-calls != "save" || <-calls != "validate" || <-calls != "receipt" || <-calls != "review"), "candidate was not saved and validated before handoff review")
+	requiref(t, !(!tt.HasText("确认启用") || !tt.HasText("TRAE CLI · V4 Pro / 模型默认") || *s.Generation.Active != *g.Active), "current changed before handoff confirmation: active=%v texts=%v", s.Generation.Active, tt.Texts())
+	clickAndDrain(t, tt, updates, "确认启用", func() bool { return !s.Busy && s.HandoffOperation == "" })
+	requiref(t, !(len(calls) != 1 || <-calls != "apply" || s.AgentModelPicker.ID != "" || *s.Generation.Active != ref), "handoff did not activate validated candidate: state=%v", s.Generation.Active)
+	clickAndDrain(t, tt, updates, "配置模型：agent-traex", func() bool { return !s.AgentModelPicker.Loading })
+	requiref(t, !(s.AgentModelPicker.Draft.AgentModelMode != "custom" || s.AgentModelPicker.Draft.ReasoningEffort != "" || !tt.HasText("使用中 · V4 Pro · 模型默认")), "reopen did not show active custom model: %v", tt.Texts())
 }
 
 func TestMissingAgentModelRequiresManualSelection(t *testing.T) {
@@ -199,14 +164,10 @@ func TestMissingAgentModelRequiresManualSelection(t *testing.T) {
 		tt.Frame()
 		fixtureImage(t, tt, "missing-model-picker-"+appearance)
 	}
-	if p.Draft.Model != "retired" || !tt.HasText("可选列表中没有「retired」") || !tt.HasText("选择模型") || p.canApply(agentModelPickerFixture()) {
-		t.Fatalf("missing model was not left for the user to choose: %+v, %v", p.Draft, tt.Texts())
-	}
+	requiref(t, !(p.Draft.Model != "retired" || !tt.HasText("可选列表中没有「retired」") || !tt.HasText("选择模型") || p.canApply(agentModelPickerFixture())), "missing model was not left for the user to choose: %+v, %v", p.Draft, tt.Texts())
 	clickProjectUI(t, tt, "选择模型")
 	clickProjectUI(t, tt, "available")
-	if p.Draft.Model != "available" || tt.HasText("可选列表中没有") || !p.canApply(agentModelPickerFixture()) {
-		t.Fatalf("manual selection did not clear the notice: %+v, %v", p.Draft, tt.Texts())
-	}
+	requiref(t, !(p.Draft.Model != "available" || tt.HasText("可选列表中没有") || !p.canApply(agentModelPickerFixture())), "manual selection did not clear the notice: %+v, %v", p.Draft, tt.Texts())
 }
 
 func TestAgentModelPickerCatalogOnlyBridgeCanUseCustomModel(t *testing.T) {
@@ -225,19 +186,13 @@ func TestAgentModelPickerCatalogOnlyBridgeCanUseCustomModel(t *testing.T) {
 	if _, visible := tt.Find("切换"); visible || !tt.HasText("请先配置") {
 		t.Fatalf("catalog-only CLI did not require configuration: %v", tt.Texts())
 	}
-	if picker.ID != "agent-pi" || picker.Draft.AgentModelMode != "custom" || a.integrations.hasAvailableProcessingBridge() {
-		t.Fatalf("catalog-only bridge was not offered separately from follow: %#v", picker)
-	}
+	requiref(t, !(picker.ID != "agent-pi" || picker.Draft.AgentModelMode != "custom" || a.integrations.hasAvailableProcessingBridge()), "catalog-only bridge was not offered separately from follow: %#v", picker)
 	picker.Models = []agentModelOption{{Provider: "ollama", Model: "deepseek"}}
 	picker.Error = ""
 	picker.selectModel(0)
-	if !picker.canApply(g) {
-		t.Fatal("custom model was disabled by the unavailable CLI default")
-	}
+	require(t, picker.canApply(g), "custom model was disabled by the unavailable CLI default")
 	picker.Draft.AgentModelMode = ""
-	if picker.canApply(g) {
-		t.Fatal("catalog-only bridge could incorrectly use follow mode")
-	}
+	require(t, !(picker.canApply(g)), "catalog-only bridge could incorrectly use follow mode")
 }
 
 func TestAgentModelPickerPiPrefillsOnlyMatchingProviderAndLevel(t *testing.T) {
@@ -254,9 +209,7 @@ func TestAgentModelPickerPiPrefillsOnlyMatchingProviderAndLevel(t *testing.T) {
 		if provider == actual.Provider {
 			want = "low"
 		}
-		if p.Draft.ReasoningEffort != want {
-			t.Errorf("provider %q: effort %q, want %q", provider, p.Draft.ReasoningEffort, want)
-		}
+		checkf(t, p.Draft.ReasoningEffort == want, "provider %q: effort %q, want %q", provider, p.Draft.ReasoningEffort, want)
 	}
 }
 
@@ -265,9 +218,7 @@ func TestCaptureAgentModelPickerScreenshots(t *testing.T) {
 	if outDir == "" {
 		t.Skip("set MEMLANE_CAPTURE_UI_DIR to capture native screenshots")
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.MkdirAll(outDir, 0o755))
 	t.Cleanup(func() { applyAppearance(false) })
 	for _, name := range []string{"light", "dark"} {
 		dark := name == "dark"
@@ -294,23 +245,17 @@ func TestCaptureAgentModelPickerScreenshots(t *testing.T) {
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 		tt.Advance(time.Second)
 		tt.Frame()
-		if !tt.HasText("模型默认（max）") || !tt.HasText("使用中 · DeepSeek-V4.1-Flash · low") {
-			t.Fatalf("screenshot is missing the inline editor or current CLI effort: %v", tt.Texts())
-		}
+		requiref(t, !(!tt.HasText("模型默认（max）") || !tt.HasText("使用中 · DeepSeek-V4.1-Flash · low")), "screenshot is missing the inline editor or current CLI effort: %v", tt.Texts())
 		saveScreenshot := func(kind string) {
 			t.Helper()
 			path := filepath.Join(outDir, kind+"-"+name+".png")
 			f, err := os.Create(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, err)
 			err = png.Encode(f, tt.Image())
 			if closeErr := f.Close(); err == nil {
 				err = closeErr
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, err)
 		}
 		saveScreenshot("agent-model-picker")
 		a.closeAgentModelPicker()
@@ -345,9 +290,7 @@ func TestCaptureAgentModelPickerScreenshots(t *testing.T) {
 				a.integrations.Generation.Active = &target
 			}
 			tt.Frame()
-			if !tt.HasText(scene.label) {
-				t.Fatal(tt.Texts())
-			}
+			require(t, tt.HasText(scene.label), tt.Texts())
 			saveScreenshot("switch-" + scene.status)
 		}
 		a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: providerChoiceFixture()}
@@ -386,9 +329,7 @@ func TestAgentSwitchInlineStatusAndRetry(t *testing.T) {
 			receipt := GenerationHandoffReceipt{Operation: "ui-original", Reference: ref, Status: "unknown"}
 			s.Handoff.Handoff = &receipt
 			op := generationUIOperation{Operation: receipt.Operation, Kind: "handoffs", Profile: ref.ID, Revision: ref.Revision}
-			if err := a.recordGenerationOperation(op); err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, a.recordGenerationOperation(op))
 			s.HandoffOperation = op.Operation
 			updates := make(chan func(), 16)
 			a.dispatch = func(f func()) { updates <- f }
@@ -407,44 +348,30 @@ func TestAgentSwitchInlineStatusAndRetry(t *testing.T) {
 				case r.Method == "GET" && r.URL.Path == "/v1/generation":
 					out := g
 					out.Active = &ref
-					json.NewEncoder(w).Encode(out)
+					writeJSON(w, out)
 					return
 				case r.Method == "GET" && r.URL.Path == "/v1/generation/handoffs/"+sent:
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 				}
-				json.NewEncoder(w).Encode(GenerationHandoffDirectory{Handoff: &GenerationHandoffReceipt{Operation: sent, Reference: ref, Status: "applied"}})
+				writeJSON(w, GenerationHandoffDirectory{Handoff: &GenerationHandoffReceipt{Operation: sent, Reference: ref, Status: "applied"}})
 			})}
 			tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.globalSettingsPage(c) }) }, 1200, 820)
-			if !tt.HasText("正在切换到 gpt-5.6-luna · low，可离开此页") || tt.HasText("核对原操作") || tt.HasText("查询切换结果") || tt.HasText("重试") {
-				t.Fatal(tt.Texts())
-			}
+			require(t, !(!tt.HasText("正在切换到 gpt-5.6-luna · low，可离开此页") || tt.HasText("核对原操作") || tt.HasText("查询切换结果") || tt.HasText("重试")), tt.Texts())
 			pause := DualStateSummary{ExtractionPaused: true, Reason: handoffPauseReason}
-			if !a.ShowsHandoffPauseInline(pause) {
-				t.Fatal("duplicate model pause notice")
-			}
+			require(t, a.ShowsHandoffPauseInline(pause), "duplicate model pause notice")
 			pause.EngineFault = true
-			if a.ShowsHandoffPauseInline(pause) {
-				t.Fatal("unrelated engine fault hidden")
-			}
+			require(t, !(a.ShowsHandoffPauseInline(pause)), "unrelated engine fault hidden")
 			s.Handoff.Handoff.Status = status
 			if status == "not_applied" {
 				s.Handoff.Handoff.Reason = "generation_stop_unconfirmed"
-				if !a.finishGenerationOperation(op.Operation) {
-					t.Fatal("finish original")
-				}
+				require(t, a.finishGenerationOperation(op.Operation), "finish original")
 				s.HandoffOperation = ""
 			}
 			tt.Frame()
-			if status == "not_applied" && !tt.HasText("旧任务尚未确认结束，本次未切换，仍使用 TRAE CLI") {
-				t.Fatal(tt.Texts())
-			}
-			clickProjectUI(t, tt, "重试")
-			drainReading(t, updates, func() bool { return !s.Busy })
-			tt.Frame()
-			if sent == "" || (sent == op.Operation) != (status == "not_registered") || !tt.HasText("使用中 · gpt-5.6-luna · low") || tt.HasText("重试") || len(s.PendingOperations) != 0 {
-				t.Fatal("unexpected retry result", sent, tt.Texts())
-			}
+			require(t, !(status == "not_applied" && !tt.HasText("旧任务尚未确认结束，本次未切换，仍使用 TRAE CLI")), tt.Texts())
+			clickAndDrain(t, tt, updates, "重试", func() bool { return !s.Busy })
+			require(t, !(sent == "" || (sent == op.Operation) != (status == "not_registered") || !tt.HasText("使用中 · gpt-5.6-luna · low") || tt.HasText("重试") || len(s.PendingOperations) != 0), "unexpected retry result", sent, tt.Texts())
 		})
 	}
 }

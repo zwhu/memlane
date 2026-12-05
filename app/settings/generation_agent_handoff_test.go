@@ -66,7 +66,7 @@ func TestSettingsAgentHandoffRecoversOriginalConfirmation(t *testing.T) {
 					Profile   GenerationRef `json:"profile"`
 					Expected  int64         `json:"expected_revision"`
 				}
-				writeJSON := func(value any) { _ = json.NewEncoder(w).Encode(value) }
+				writeJSON := func(value any) { _ = writeJSON(w, value) }
 				switch r.Method + " " + r.URL.Path {
 				case "GET /v1/generation/agent-models":
 					writeJSON(map[string]any{"models": []agentModelOption{{Model: "gpt-6.2"}}})
@@ -134,9 +134,7 @@ func TestSettingsAgentHandoffRecoversOriginalConfirmation(t *testing.T) {
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 			var wantWrites []string
 			if tc.configure {
-				clickProjectUI(t, tt, "配置模型：agent-traex")
-				drainReading(t, updates, func() bool { return !s.AgentModelPicker.Loading })
-				tt.Frame()
+				clickAndDrain(t, tt, updates, "配置模型：agent-traex", func() bool { return !s.AgentModelPicker.Loading })
 				clickProjectUI(t, tt, "验证并启用")
 				wantWrites = []string{"save", "validate"}
 			} else {
@@ -144,36 +142,22 @@ func TestSettingsAgentHandoffRecoversOriginalConfirmation(t *testing.T) {
 				clickProjectUI(t, tt, "切换")
 			}
 			if tc.validationForAnotherProfile {
-				drainReading(t, updates, func() bool { return !s.Busy })
-				tt.Frame()
-				if !slices.Equal(writes, wantWrites) || tt.HasText("确认启用") || !tt.HasText("使用中 · gpt-5.4") || !tt.HasText("已收到验证结果，尚未能核对候选配置。") {
-					t.Fatalf("an unrelated validation receipt authorized the candidate or hid the mismatch: writes=%v, texts=%v", writes, tt.Texts())
-				}
+				drainAndFrame(t, tt, updates, func() bool { return !s.Busy })
+				requiref(t, !(!slices.Equal(writes, wantWrites) || tt.HasText("确认启用") || !tt.HasText("使用中 · gpt-5.4") || !tt.HasText("已收到验证结果，尚未能核对候选配置。")), "an unrelated validation receipt authorized the candidate or hid the mismatch: writes=%v, texts=%v", writes, tt.Texts())
 				return
 			}
-			drainReading(t, updates, func() bool { return !s.Busy && s.HandoffReady })
-			tt.Frame()
-			if !slices.Equal(writes, wantWrites) || !tt.HasText("使用中 · gpt-5.4") || !tt.HasText("正在提炼 2 个会话，切换后将接续提炼。") {
-				t.Fatalf("preview changed the active model or skipped preparation: writes=%v, texts=%v", writes, tt.Texts())
-			}
-			clickProjectUI(t, tt, "确认启用")
-			drainReading(t, updates, func() bool { return !s.Busy })
-			tt.Frame()
+			drainAndFrame(t, tt, updates, func() bool { return !s.Busy && s.HandoffReady })
+			requiref(t, !(!slices.Equal(writes, wantWrites) || !tt.HasText("使用中 · gpt-5.4") || !tt.HasText("正在提炼 2 个会话，切换后将接续提炼。")), "preview changed the active model or skipped preparation: writes=%v, texts=%v", writes, tt.Texts())
+			clickAndDrain(t, tt, updates, "确认启用", func() bool { return !s.Busy })
 
 			wantChecks := 1
 			if !tc.configure {
-				if !tt.HasText("正在切换到 gpt-6.2，可离开此页") || !tt.HasText("上次使用 · gpt-5.4") ||
-					tt.HasText("切换未生效，仍使用原模型") || tt.HasText("核对原操作") || tt.HasText("查询切换结果") || tt.HasText("切换目标") {
-					t.Fatalf("unknown confirmation must show both model statuses and check automatically: %v", tt.Texts())
-				}
+				requiref(t, !(!tt.HasText("正在切换到 gpt-6.2，可离开此页") || !tt.HasText("上次使用 · gpt-5.4") || tt.HasText("切换未生效，仍使用原模型") || tt.HasText("核对原操作") || tt.HasText("查询切换结果") || tt.HasText("切换目标")), "unknown confirmation must show both model statuses and check automatically: %v", tt.Texts())
 				pending, err := controlplane.LoadUIOperations(opsDir)
-				if err != nil || len(pending) != 1 || pending[0].Operation != original {
-					t.Fatalf("unknown confirmation lost the original recovery record: pending=%+v, journal error=%v", pending, err)
-				}
+				requiref(t, !(err != nil || len(pending) != 1 || pending[0].Operation != original), "unknown confirmation lost the original recovery record: pending=%+v, journal error=%v", pending, err)
 				applied = true
 				a.RefreshVisibleStatus(time.Now().Add(time.Minute))
-				drainReading(t, updates, func() bool { return !s.Busy })
-				tt.Frame()
+				drainAndFrame(t, tt, updates, func() bool { return !s.Busy })
 				wantChecks++
 			}
 			pending, err := controlplane.LoadUIOperations(opsDir)

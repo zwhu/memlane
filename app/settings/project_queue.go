@@ -164,7 +164,9 @@ func (a *Controller) ProjectQueue(p AccessProject) *ProjectQueueState {
 	return q
 }
 
-func (a *Controller) projectQueueStateFor(p AccessProject) *ProjectQueueState { return a.ProjectQueue(p) }
+func (a *Controller) projectQueueStateFor(p AccessProject) *ProjectQueueState {
+	return a.ProjectQueue(p)
+}
 
 const (
 	projectQueueIdleInterval   = 30 * time.Second
@@ -202,12 +204,12 @@ type projectQueueApplyMeta struct {
 }
 
 type projectQueueReconciled struct {
-	AuthDenied, UpdateBacklog                          bool
-	AuthDeniedError, BacklogError, ActivityError       string
-	DocumentError, KnowledgeCatalogVersion             string
-	Backlog                                            *BacklogJob
-	Activity                                           []overviewEvent
-	PendingDocumentsCount                              int
+	AuthDenied, UpdateBacklog                    bool
+	AuthDeniedError, BacklogError, ActivityError string
+	DocumentError, KnowledgeCatalogVersion       string
+	Backlog                                      *BacklogJob
+	Activity                                     []overviewEvent
+	PendingDocumentsCount                        int
 }
 
 func (a *Controller) LoadProjectQueue(q *ProjectQueueState, p AccessProject) {
@@ -596,8 +598,8 @@ func (a *Controller) reconcileProjectPolicy(q *ProjectQueueState, p AccessProjec
 // --- Sidebar & tray queue summary ---
 
 type ProjectQueueAlert struct {
-	ProjectID, ProjectName                 string
-	ProjectIndex, ActionCount, ErrorCount  int
+	ProjectID, ProjectName                string
+	ProjectIndex, ActionCount, ErrorCount int
 }
 
 type ProjectQueueProgress struct {
@@ -662,16 +664,27 @@ func (a *Controller) traySummaryFingerprint() uint64 {
 		}
 	}
 	for _, p := range a.config.Projects {
-		mixStr(p.ID); mixStr(p.Dataset); mixStr(p.Name)
+		mixStr(p.ID)
+		mixStr(p.Dataset)
+		mixStr(p.Name)
 	}
 	for _, p := range a.access.Directory.Projects {
-		mixStr(p.ID); mixStr(p.Dataset); mixStr(p.Name); mixBool(p.PolicySyncUnconfirmed())
+		mixStr(p.ID)
+		mixStr(p.Dataset)
+		mixStr(p.Name)
+		mixBool(p.PolicySyncUnconfirmed())
 		q := a.ExistingProjectQueue(p)
 		mixBool(q != nil)
 		if q != nil {
-			mixBool(q.Loaded); mixBool(q.inboxLoaded); mixBool(q.LastError != ""); mixBool(q.DocumentError != "")
-			mixU64(uint64(q.InboxFailed)); mixU64(uint64(q.InboxPending)); mixU64(uint64(q.InboxProcessing))
-			mixU64(uint64(q.CatalogPublishPending)); mixU64(uint64(q.CatalogPublishFailed))
+			mixBool(q.Loaded)
+			mixBool(q.inboxLoaded)
+			mixBool(q.LastError != "")
+			mixBool(q.DocumentError != "")
+			mixU64(uint64(q.InboxFailed))
+			mixU64(uint64(q.InboxPending))
+			mixU64(uint64(q.InboxProcessing))
+			mixU64(uint64(q.CatalogPublishPending))
+			mixU64(uint64(q.CatalogPublishFailed))
 			mixU64(uint64(max(q.PendingDocumentsCount, len(q.Documents))))
 		}
 	}
@@ -845,7 +858,9 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 		if p.PolicySyncUnconfirmed() {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "proj-policy-sync-" + p.ID, Title: "项目权限同步待确认", Leading: func() { kitui.StatusDot(c, tok, "warn") },
-				Control: func() { kitui.SmallButton(c, tok, "重新同步", nil, func() { a.reconcileProjectPolicy(q, p) }).Disabled(a.access.Busy) },
+				Control: func() {
+					kitui.SmallButton(c, tok, "重新同步", nil, func() { a.reconcileProjectPolicy(q, p) }).Disabled(a.access.Busy)
+				},
 			})
 		}
 		if failed {
@@ -952,7 +967,9 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "proj-catalog-publish-failed-" + p.ID, Title: "记忆已保存，列表更新失败", Desc: desc, Error: q.InboxRetryError,
 				Leading: func() { kitui.StatusDot(c, tok, "warn") },
-				Control: func() { kitui.SmallPrimaryButton(c, tok, "重试更新列表", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled) },
+				Control: func() {
+					kitui.SmallPrimaryButton(c, tok, "重试更新列表", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled)
+				},
 			})
 		}
 		if count := max(q.PendingDocumentsCount, len(q.Documents)); q.Loaded && q.DocumentError == "" && count > 0 {

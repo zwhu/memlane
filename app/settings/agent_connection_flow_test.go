@@ -22,9 +22,7 @@ import (
 
 func TestPreparedAgentConnectionUsesFreshPreviewBeforeConfirmation(t *testing.T) {
 	token := filepath.Join(t.TempDir(), "manager.token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600))
 	var stage, previews, activations atomic.Int32
 	stage.Store(1)
 	row := func() AgentConnection {
@@ -44,27 +42,25 @@ func TestPreparedAgentConnectionUsesFreshPreviewBeforeConfirmation(t *testing.T)
 			case "/v1/connections/pi/activate":
 				var body map[string]any
 				json.NewDecoder(r.Body).Decode(&body)
-				if body["proposed_sha256"] != "reviewed" || body["expected_revision"] != float64(7) {
-					t.Error("confirmation lost preview identity")
-				}
+				check(t, !(body["proposed_sha256"] != "reviewed" || body["expected_revision"] != float64(7)), "confirmation lost preview identity")
 				activations.Add(1)
 				stage.Store(2)
 			default:
 				t.Error("unexpected mutation", r.URL.Path)
 			}
-			json.NewEncoder(w).Encode(map[string]any{"revision": stage.Load() + 1, "connection": row()})
+			writeJSON(w, map[string]any{"revision": stage.Load() + 1, "connection": row()})
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/connections/pi/preview" {
 			previews.Add(1)
-			json.NewEncoder(w).Encode(map[string]any{"revision": 7, "ok": true, "instance_id": "pi", "kind": "pi", "status": "prepared", "proposed_sha256": "reviewed"})
+			writeJSON(w, map[string]any{"revision": 7, "ok": true, "instance_id": "pi", "kind": "pi", "status": "prepared", "proposed_sha256": "reviewed"})
 			return
 		}
 		if r.URL.Path == "/v1/connections" {
-			json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: int64(stage.Load() + 1), Connections: []AgentConnection{row()}})
+			writeJSON(w, ConnectionsDirectory{Revision: int64(stage.Load() + 1), Connections: []AgentConnection{row()}})
 			return
 		}
-		json.NewEncoder(w).Encode(AccessDirectory{})
+		writeJSON(w, AccessDirectory{})
 	})
 	a := newTestHost(Config{GenerationFile: filepath.Join(filepath.Dir(token), "generation.json"), ProjectControl: &ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: token}}, nil)
 	a.client.HTTP = &http.Client{Transport: transport}
@@ -74,37 +70,19 @@ func TestPreparedAgentConnectionUsesFreshPreviewBeforeConfirmation(t *testing.T)
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Gap(12).Children(func() { a.agentConnectionSettings(c) })
 	}, 900, 650)
-	if tt.HasText("连接所选（1）") || tt.HasText("准备所选 Agent") || tt.HasText("启用已准备项") {
-		t.Fatal("technical or premature actions visible")
-	}
-	clickProjectUI(t, tt, "确认连接 pi")
-	drainReading(t, updates, func() bool { return !a.integrations.Busy })
-	tt.Frame()
-	if previews.Load() != 1 || activations.Load() != 0 || !tt.HasText("确认连接") {
-		t.Fatal("opening the fresh preview activated the connection or omitted confirmation")
-	}
+	require(t, !(tt.HasText("连接所选（1）") || tt.HasText("准备所选 Agent") || tt.HasText("启用已准备项")), "technical or premature actions visible")
+	clickAndDrain(t, tt, updates, "确认连接 pi", func() bool { return !a.integrations.Busy })
+	require(t, !(previews.Load() != 1 || activations.Load() != 0 || !tt.HasText("确认连接")), "opening the fresh preview activated the connection or omitted confirmation")
 	fixtureImage(t, tt, "agent-connection-confirmation")
-	clickProjectUI(t, tt, "确认连接")
-	drainReading(t, updates, func() bool { return !a.integrations.Busy })
-	tt.Frame()
-	if activations.Load() != 1 || a.integrations.Selected["pi"] {
-		t.Fatal("activation or selection cleanup incorrect")
-	}
+	clickAndDrain(t, tt, updates, "确认连接", func() bool { return !a.integrations.Busy })
+	require(t, !(activations.Load() != 1 || a.integrations.Selected["pi"]), "activation or selection cleanup incorrect")
 	const restart = "1. 如果你原本已打开 pi，请先 ⌘Q 完全退出后重新打开。"
-	if !tt.HasText("等待采集验证") || !tt.HasText("收起步骤：pi") || !tt.HasText(restart) {
-		t.Fatal("capture verification steps should be open by default")
-	}
+	require(t, !(!tt.HasText("等待采集验证") || !tt.HasText("收起步骤：pi") || !tt.HasText(restart)), "capture verification steps should be open by default")
 	clickProjectUI(t, tt, "收起步骤：pi")
-	if tt.HasText(restart) || !tt.HasText("查看步骤：pi") {
-		t.Fatal("explicit collapse was ignored")
-	}
+	require(t, !(tt.HasText(restart) || !tt.HasText("查看步骤：pi")), "explicit collapse was ignored")
 	clickProjectUI(t, tt, "查看步骤：pi")
-	if !tt.HasText(restart) {
-		t.Fatal("capture verification steps did not reopen")
-	}
-	if tt.HasText("选择 pi") {
-		t.Fatal("configured Agent remains selectable")
-	}
+	require(t, tt.HasText(restart), "capture verification steps did not reopen")
+	require(t, !(tt.HasText("选择 pi")), "configured Agent remains selectable")
 	fixtureImage(t, tt, "agent-connection-waiting-session")
 }
 
@@ -119,14 +97,8 @@ func TestBetaHiddenHostsStayVisibleWhenAlreadyConfiguredOrPending(t *testing.T) 
 		{ID: "claude-idle", Kind: "claude_code", Detected: true, Status: "not_connected"},
 	}}}
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, visible := range []string{"Claude Code", "Cursor", "OpenCode", "确认连接 Cursor", "核对连接"} {
-		if !tt.HasText(visible) {
-			t.Fatalf("expected existing/pending connection %q to remain visible", visible)
-		}
-	}
-	if tt.HasText("连接 Claude Code") {
-		t.Fatal("unconnected non-beta Claude Code row should be hidden")
-	}
+	assertHasText(t, tt, "Claude Code", "Cursor", "OpenCode", "确认连接 Cursor", "核对连接")
+	require(t, !(tt.HasText("连接 Claude Code")), "unconnected non-beta Claude Code row should be hidden")
 }
 
 func TestFocusedOnboardingConnectionBatch(t *testing.T) {
@@ -223,9 +195,7 @@ func testFocusedOnboardingConnectionBatch(t *testing.T, dark, drift, all bool, l
 				row.Status = "prepared"
 				row.Preview = &CodexConnectionPreview{BaselineSHA256: previews[id].BaselineSHA256, ProposedSHA: previews[id].ProposedSHA256}
 			} else {
-				if row.Status != "prepared" || payload["proposed_sha256"] != row.Preview.ProposedSHA {
-					t.Errorf("activation did not match prepared preview: %+v", payload)
-				}
+				checkf(t, !(row.Status != "prepared" || payload["proposed_sha256"] != row.Preview.ProposedSHA), "activation did not match prepared preview: %+v", payload)
 				row.Status = "configured_pending_new_session"
 			}
 			directory.Revision++
@@ -239,26 +209,20 @@ func testFocusedOnboardingConnectionBatch(t *testing.T, dark, drift, all bool, l
 			http.NotFound(w, r)
 			return
 		}
-		json.NewEncoder(w).Encode(body)
+		writeJSON(w, body)
 	})}
 	updates := make(chan func(), 32)
 	a.dispatch = func(fn func()) { updates <- fn }
 	if legacyConfirmation != "" {
 		a.confirmOnboardingConnection(s.Connections.Connections[0])
-		if s.Busy {
-			t.Fatal("single connection accepted before its legacy-plugin changes were shown")
-		}
+		require(t, !(s.Busy), "single connection accepted before its legacy-plugin changes were shown")
 		a.runOnboardingConnectionBatch()
-		if s.Busy {
-			t.Fatal("batch connection accepted before its legacy-plugin changes were shown")
-		}
+		require(t, !(s.Busy), "batch connection accepted before its legacy-plugin changes were shown")
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.SetDark(dark)
 	if legacyConfirmation != "" {
-		if !tt.HasText("将停用旧插件：legacy-cognee-a") || !tt.HasText("将停用旧插件：legacy-cognee-b") {
-			t.Fatalf("missing same-page legacy plugin changes: %v", tt.Texts())
-		}
+		requiref(t, !(!tt.HasText("将停用旧插件：legacy-cognee-a") || !tt.HasText("将停用旧插件：legacy-cognee-b")), "missing same-page legacy plugin changes: %v", tt.Texts())
 		expected := []string{"codex/prepare", "codex/activate"}
 		if legacyConfirmation == "batch" {
 			clickProjectUI(t, tt, "全部接入（2）")
@@ -268,57 +232,36 @@ func testFocusedOnboardingConnectionBatch(t *testing.T, dark, drift, all bool, l
 			clickProjectUI(t, tt, "只接入这个")
 		}
 		drainReading(t, updates, func() bool { return !s.Busy && !a.access.Loading })
-		if !slices.Equal(mutations, expected) {
-			t.Fatalf("preview confirmation did not apply the expected connections: %v", mutations)
-		}
+		requiref(t, slices.Equal(mutations, expected), "preview confirmation did not apply the expected connections: %v", mutations)
 		return
 	}
 	tt.Advance(700 * time.Millisecond)
-	if !tt.HasText("将写入 /profiles/pi/hooks.json") || tt.HasText("TRAE CLI") || tt.HasText("此 Agent 需要在准备配置后再次确认接入。") == all {
-		t.Fatalf("selected rows, paths, or second confirmation missing: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("将写入 /profiles/pi/hooks.json") || tt.HasText("TRAE CLI") || tt.HasText("此 Agent 需要在准备配置后再次确认接入。") == all), "selected rows, paths, or second confirmation missing: %v", tt.Texts())
 	clickProjectUI(t, tt, "查看变更预览：pi")
-	if !tt.HasText("加入 Memlane 的记忆采集与召回入口") {
-		t.Fatal("preview did not open in the same screen")
-	}
+	require(t, tt.HasText("加入 Memlane 的记忆采集与召回入口"), "preview did not open in the same screen")
 	clickProjectUI(t, tt, "收起变更预览：pi")
 	action := "全部接入（2）"
 	if !all {
 		clickProjectUI(t, tt, "Codex 更多操作")
-		if !tt.HasText("跳过这个") || !tt.HasText("立即重新检测") {
-			t.Fatalf("row menu unavailable: %v", tt.Texts())
-		}
+		requiref(t, !(!tt.HasText("跳过这个") || !tt.HasText("立即重新检测")), "row menu unavailable: %v", tt.Texts())
 		tt.Key(0, ui.KeyEscape)
-		if tt.HasText("跳过这个") || a.onboardingConnection.Skipped["codex"] {
-			t.Fatal("Escape did not close the row menu without acting")
-		}
+		require(t, !(tt.HasText("跳过这个") || a.onboardingConnection.Skipped["codex"]), "Escape did not close the row menu without acting")
 		clickProjectUI(t, tt, "Codex 更多操作")
 		clickProjectUI(t, tt, "跳过这个")
-		if !a.onboardingConnection.Skipped["codex"] || !tt.HasText("已跳过") {
-			t.Fatal("row-local skip was not applied")
-		}
+		require(t, !(!a.onboardingConnection.Skipped["codex"] || !tt.HasText("已跳过")), "row-local skip was not applied")
 		action = "接入其余（2）"
 	}
 	clickProjectUI(t, tt, action)
-	if !a.onboardingConnection.BatchRunning || !tt.HasText("写入中") {
-		t.Fatal("batch did not expose the current host's writing stage")
-	}
-	drainReading(t, updates, func() bool { return !s.Busy && !a.access.Loading })
-	tt.Frame()
+	require(t, !(!a.onboardingConnection.BatchRunning || !tt.HasText("写入中")), "batch did not expose the current host's writing stage")
+	drainAndFrame(t, tt, updates, func() bool { return !s.Busy && !a.access.Loading })
 	expected := []string{"pi/prepare", "pi/activate"}
 	if !drift {
 		expected = append(expected, "trae_ide/prepare", "trae_ide/activate")
 	}
-	if !slices.Equal(mutations, expected) {
-		t.Fatalf("unexpected writes, batch must be serial and leave second confirmations alone: %v", mutations)
-	}
-	if !tt.HasText("待新会话") || !tt.HasText("重新启动 pi，在项目里新建会话并发一条消息。") || len(s.PendingOperations) != 0 {
-		t.Fatalf("new session state, host-specific instructions, or journal cleanup missing: %v", tt.Texts())
-	}
+	requiref(t, slices.Equal(mutations, expected), "unexpected writes, batch must be serial and leave second confirmations alone: %v", mutations)
+	requiref(t, !(!tt.HasText("待新会话") || !tt.HasText("重新启动 pi，在项目里新建会话并发一条消息。") || len(s.PendingOperations) != 0), "new session state, host-specific instructions, or journal cleanup missing: %v", tt.Texts())
 	if drift {
-		if !strings.Contains(s.Error, "配置变更预览已更新") || !strings.Contains(strings.Join(tt.Texts(), "\n"), "/changed/trae/hooks.json") {
-			t.Fatalf("changed file was not surfaced for another review: %v", tt.Texts())
-		}
+		requiref(t, !(!strings.Contains(s.Error, "配置变更预览已更新") || !strings.Contains(strings.Join(tt.Texts(), "\n"), "/changed/trae/hooks.json")), "changed file was not surfaced for another review: %v", tt.Texts())
 	} else if !tt.HasText("在 TRAE CN「设置 → Hooks → 全局」打开开关并确认安全提示。") {
 		t.Fatalf("TRAE CN instructions are missing from its row: %v", tt.Texts())
 	}
@@ -331,15 +274,11 @@ func testFocusedOnboardingConnectionBatch(t *testing.T, dark, drift, all bool, l
 	}
 	if all {
 		clickProjectUI(t, tt, "返回首页")
-		if a.onboardingPage() != onboardingEnv {
-			t.Fatal("confirming all selected Agents did not allow moving to processing")
-		}
+		require(t, a.onboardingPage() == onboardingEnv, "confirming all selected Agents did not allow moving to processing")
 		return
 	}
 	clickProjectUI(t, tt, "稍后接入")
-	if a.onboardingPage() != onboardingEnv || !a.onboardingConnection.Skipped["opencode"] {
-		t.Fatal("deferring the remaining Agent did not return home")
-	}
+	require(t, !(a.onboardingPage() != onboardingEnv || !a.onboardingConnection.Skipped["opencode"]), "deferring the remaining Agent did not return home")
 }
 
 func TestFocusedOnboardingAllConnectionAction(t *testing.T) {
@@ -354,9 +293,7 @@ func TestFocusedOnboardingAllConnectionAction(t *testing.T) {
 		BaselineSHA256: "original", ProposedSHA256: "reviewed",
 	}}
 	label, disabled, run := a.onboardingConnectAction()
-	if label != "全部接入（1）" || disabled || run == nil {
-		t.Fatalf("all selected Agents are ready to confirm, got %q disabled=%v", label, disabled)
-	}
+	requiref(t, !(label != "全部接入（1）" || disabled || run == nil), "all selected Agents are ready to confirm, got %q disabled=%v", label, disabled)
 	preview := s.ConnectionPreviews["pi"]
 	preview.NeedsHookRepair = true
 	s.ConnectionPreviews["pi"] = preview
@@ -365,9 +302,7 @@ func TestFocusedOnboardingAllConnectionAction(t *testing.T) {
 	}
 	a.environment.SelectedAgents = nil
 	label, disabled, run = a.onboardingConnectAction()
-	if label != "返回首页" || disabled || run == nil {
-		t.Fatalf("empty selection must permit proceeding, got %q disabled=%v", label, disabled)
-	}
+	requiref(t, !(label != "返回首页" || disabled || run == nil), "empty selection must permit proceeding, got %q disabled=%v", label, disabled)
 }
 
 func TestOnboardingCaptureNeedsActionWithNewSessions(t *testing.T) {
@@ -380,14 +315,10 @@ func TestOnboardingCaptureNeedsActionWithNewSessions(t *testing.T) {
 		{ID: "codex", Kind: "codex", Status: "configured_pending_new_session", NewSessions: 2, Capture: &AgentCaptureState{State: "waiting_message"}},
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
-	if tt.HasText("已生效") || !tt.HasText("待新会话") || !tt.HasText("在 TRAE CN「设置 → Hooks → 全局」打开开关并确认安全提示。") {
-		t.Fatalf("capture status hid the TRAE CN action: %v", tt.Texts())
-	}
+	requiref(t, !(tt.HasText("已生效") || !tt.HasText("待新会话") || !tt.HasText("在 TRAE CN「设置 → Hooks → 全局」打开开关并确认安全提示。")), "capture status hid the TRAE CN action: %v", tt.Texts())
 	a.showOnboardingDone("Ollama")
 	tt.Frame()
-	if !tt.HasText("0 个已生效 · 2 个待新会话") || !tt.HasText("在 TRAE CN「设置 → Hooks → 全局」打开开关并确认安全提示。") {
-		t.Fatalf("completion page hid remaining steps: %v", tt.Texts())
-	}
+	requiref(t, !(!tt.HasText("0 个已生效 · 2 个待新会话") || !tt.HasText("在 TRAE CN「设置 → Hooks → 全局」打开开关并确认安全提示。")), "completion page hid remaining steps: %v", tt.Texts())
 }
 
 func TestOnboardingRecheckClearsSkipAfterExternalConnection(t *testing.T) {
@@ -406,21 +337,17 @@ func TestOnboardingRecheckClearsSkipAfterExternalConnection(t *testing.T) {
 	row.Status = "configured_pending_new_session"
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/connections" {
-			json.NewEncoder(w).Encode(ConnectionsDirectory{Connections: []AgentConnection{row}})
+			writeJSON(w, ConnectionsDirectory{Connections: []AgentConnection{row}})
 			return
 		}
 		http.NotFound(w, r)
 	})}
 	a.RefreshConnections()
 	drainReading(t, updates, func() bool { return !s.Loading })
-	if a.onboardingConnection.Skipped[row.Kind] {
-		t.Fatal("recheck retained the stale local skip")
-	}
+	require(t, !(a.onboardingConnection.Skipped[row.Kind]), "recheck retained the stale local skip")
 	a.showOnboardingDone("Ollama")
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("0 个已生效 · 1 个待新会话") {
-		t.Fatalf("completion page did not count newly connected agent: %v", tt.Texts())
-	}
+	requiref(t, tt.HasText("0 个已生效 · 1 个待新会话"), "completion page did not count newly connected agent: %v", tt.Texts())
 }
 
 func TestOnboardingSkipWorksOnNeedsRepairRowAndUnblocksContinue(t *testing.T) {
@@ -441,14 +368,10 @@ func TestOnboardingSkipWorksOnNeedsRepairRowAndUnblocksContinue(t *testing.T) {
 		t.Fatalf("status after skip = %q, want 已跳过", label)
 	}
 	primary, disabled, _ := a.onboardingConnectAction()
-	if primary != "返回首页" || disabled {
-		t.Fatalf("skipping needs-repair row did not unblock continue: label=%q disabled=%v", primary, disabled)
-	}
+	requiref(t, !(primary != "返回首页" || disabled), "skipping needs-repair row did not unblock continue: label=%q disabled=%v", primary, disabled)
 	row.NeedsHookRepair = false
 	a.acceptConnectionsDirectory(ConnectionsDirectory{Connections: []AgentConnection{row}})
-	if a.onboardingConnection.Skipped[row.Kind] {
-		t.Fatal("repaired row retained stale skip flag")
-	}
+	require(t, !(a.onboardingConnection.Skipped[row.Kind]), "repaired row retained stale skip flag")
 	if label, _ := a.onboardingConnectionStatus(row); label != "待新会话" {
 		t.Fatalf("status after repair = %q, want 待新会话", label)
 	}
@@ -466,33 +389,17 @@ func TestLocalAgentDetectionSettingsShowsRefreshAndUnavailableBinding(t *testing
 		{ID: "cursor-discovery", Kind: "cursor", Detected: true, Status: "not_connected"},
 	}}}
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, label := range []string{"重新检测", "pi", "未连接", "连接 pi", "其他 Agent（1）"} {
-		if !tt.HasText(label) {
-			t.Fatalf("missing detection control %q", label)
-		}
-	}
+	assertHasText(t, tt, "重新检测", "pi", "未连接", "连接 pi", "其他 Agent（1）")
 	for _, hidden := range []string{"OpenCode", "Claude Code", "Cursor", "TRAE CLI", "暂时无法连接"} {
-		if tt.HasText(hidden) {
-			t.Fatalf("unreleased/collapsed host %q should not be visible", hidden)
-		}
+		requiref(t, !(tt.HasText(hidden)), "unreleased/collapsed host %q should not be visible", hidden)
 	}
-	if tt.HasText("批量连接") {
-		t.Fatal("obsolete bulk connection toggle should be removed")
-	}
+	require(t, !(tt.HasText("批量连接")), "obsolete bulk connection toggle should be removed")
 	clickProjectUI(t, tt, "其他 Agent（1）")
-	if !tt.HasText("TRAE CLI") || !tt.HasText("暂时无法连接") {
-		t.Fatal("expanded unavailable beta host missing")
-	}
-	if tt.HasText("OpenCode") || tt.HasText("Claude Code") || tt.HasText("Cursor") {
-		t.Fatal("unreleased hosts should remain hidden after expanding unavailable beta hosts")
-	}
+	require(t, !(!tt.HasText("TRAE CLI") || !tt.HasText("暂时无法连接")), "expanded unavailable beta host missing")
+	require(t, !(tt.HasText("OpenCode") || tt.HasText("Claude Code") || tt.HasText("Cursor")), "unreleased hosts should remain hidden after expanding unavailable beta hosts")
 	row := a.integrations.Connections.Connections[2]
-	if connectionActionAllowed(row, "prepare") || connectionActionAllowed(row, "activate") {
-		t.Fatal("unfinished adapter allowed binding")
-	}
-	if !connectionActionAllowed(a.integrations.Connections.Connections[0], "prepare") {
-		t.Fatal("installed supported Agent cannot prepare")
-	}
+	require(t, !(connectionActionAllowed(row, "prepare") || connectionActionAllowed(row, "activate")), "unfinished adapter allowed binding")
+	require(t, connectionActionAllowed(a.integrations.Connections.Connections[0], "prepare"), "installed supported Agent cannot prepare")
 }
 
 func TestAgentEnvironmentChoiceBlocksWrongTargetAndExplainsReceipt(t *testing.T) {
@@ -507,57 +414,39 @@ func TestAgentEnvironmentChoiceBlocksWrongTargetAndExplainsReceipt(t *testing.T)
 		}}
 	a.integrations = IntegrationState{Loaded: true, Connections: ConnectionsDirectory{Connections: []AgentConnection{row}}}
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("需要更换配置目录") || connectionActionAllowed(row, "prepare") {
-		t.Fatal("verification environment was offered as a valid daily connection")
-	}
+	require(t, !(!tt.HasText("需要更换配置目录") || connectionActionAllowed(row, "prepare")), "verification environment was offered as a valid daily connection")
 	clickProjectUI(t, tt, "查看配置目录：TRAE CLI")
-	if !tt.HasText("默认目录：/synthetic/daily traex") || !tt.HasText("使用目录：/synthetic/daily traex") {
-		t.Fatal("real daily environment choice is not visible")
-	}
-	if tt.HasText("使用目录：/synthetic/native-setup/traex") {
-		t.Fatal("verification environment can be selected")
-	}
+	require(t, !(!tt.HasText("默认目录：/synthetic/daily traex") || !tt.HasText("使用目录：/synthetic/daily traex")), "real daily environment choice is not visible")
+	require(t, !(tt.HasText("使用目录：/synthetic/native-setup/traex")), "verification environment can be selected")
 	row.Status, row.NewSessions, row.ReceiptOverdue = "configured_pending_new_session", 0, true
-	if connectionStatus(row) != "等待采集验证" {
-		t.Fatal("expired wait was presented as a connected host")
-	}
+	require(t, connectionStatus(row) == "等待采集验证", "expired wait was presented as a connected host")
 	row.Status, row.NewSessions = "environment_receipt_unconfirmed", 1
-	if connectionStatus(row) == "已连接" {
-		t.Fatal("unverified environment receipt was treated as verified")
-	}
+	require(t, connectionStatus(row) != "已连接", "unverified environment receipt was treated as verified")
 }
 
 func TestSelectingAgentEnvironmentOnlySelectsTarget(t *testing.T) {
 	requests := 0
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		requests++
-		if r.Method != "POST" || r.URL.Path != "/v1/connections/environment" {
-			t.Error("environment selection unexpectedly installed or activated a host")
-		}
+		check(t, !(r.Method != "POST" || r.URL.Path != "/v1/connections/environment"), "environment selection unexpectedly installed or activated a host")
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body)
-		if body["profile"] != "/synthetic/daily traex" || body["kind"] != "traex" || body["expected_revision"] != float64(4) {
-			t.Error("wrong environment selection payload")
-		}
-		json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 5, Connections: []AgentConnection{{ID: "daily", Kind: "traex", Status: "not_connected"}}})
+		check(t, !(body["profile"] != "/synthetic/daily traex" || body["kind"] != "traex" || body["expected_revision"] != float64(4)), "wrong environment selection payload")
+		writeJSON(w, ConnectionsDirectory{Revision: 5, Connections: []AgentConnection{{ID: "daily", Kind: "traex", Status: "not_connected"}}})
 	})
 
 	a := settingsFixture()
 	a.config.ProjectControl.URL = server.URL
 	a.client.HTTP = server.client
 	key := filepath.Join(t.TempDir(), "manager.token")
-	if err := os.WriteFile(key, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(key, []byte(strings.Repeat("x", 40)), 0600))
 	a.config.ProjectControl.ManagementTokenFile = key
 	a.integrations = IntegrationState{Connections: ConnectionsDirectory{Revision: 4}, Selected: map[string]bool{"old": true}}
 	updates := make(chan func(), 10)
 	a.dispatch = func(fn func()) { updates <- fn }
 	a.selectAgentEnvironment(AgentConnection{Kind: "traex"}, "/synthetic/daily traex")
 	drainReading(t, updates, func() bool { return !a.integrations.Busy })
-	if requests != 1 || a.integrations.Error != "" || a.integrations.Connections.Revision != 5 || len(a.integrations.Selected) != 0 {
-		t.Fatal("environment choice did not settle independently from installation")
-	}
+	require(t, !(requests != 1 || a.integrations.Error != "" || a.integrations.Connections.Revision != 5 || len(a.integrations.Selected) != 0), "environment choice did not settle independently from installation")
 }
 
 func TestWaitingAgentReceiptSettlesFromIdleViewTimer(t *testing.T) {
@@ -566,9 +455,7 @@ func TestWaitingAgentReceiptSettlesFromIdleViewTimer(t *testing.T) {
 			var requests atomic.Int32
 			server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
-				if r.Method != "GET" || r.URL.Path != "/v1/connections" {
-					t.Errorf("idle receipt check attempted %s %s", r.Method, r.URL.Path)
-				}
+				checkf(t, !(r.Method != "GET" || r.URL.Path != "/v1/connections"), "idle receipt check attempted %s %s", r.Method, r.URL.Path)
 				json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 9, Connections: []AgentConnection{{
 					ID: "daily", Kind: "traex", Detected: true, Status: "configured_pending_new_session",
 					NewSessions: 1, EnvironmentVerified: true,
@@ -581,9 +468,7 @@ func TestWaitingAgentReceiptSettlesFromIdleViewTimer(t *testing.T) {
 			a.config.ProjectControl.URL = server.URL
 			a.client.HTTP = server.client
 			key := filepath.Join(t.TempDir(), "manager.token")
-			if err := os.WriteFile(key, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, os.WriteFile(key, []byte(strings.Repeat("x", 40)), 0600))
 			a.config.ProjectControl.ManagementTokenFile = key
 			a.integrations = IntegrationState{Loaded: true, NextReceiptCheck: time.Now().Add(time.Hour),
 				Selected: map[string]bool{"other": true}, Connections: ConnectionsDirectory{Connections: []AgentConnection{{
@@ -592,24 +477,17 @@ func TestWaitingAgentReceiptSettlesFromIdleViewTimer(t *testing.T) {
 			updates := make(chan func(), 10)
 			a.dispatch = func(fn func()) { updates <- fn }
 			tt := ui.NewTester(a.View, 1200, 820)
-			if requests.Load() != 0 {
-				t.Fatal("receipt polling ignored its deadline")
-			}
+			require(t, requests.Load() == 0, "receipt polling ignored its deadline")
 			// Expire the HTTP-check deadline, then advance only scheduled UI
 			// frames. No input, manual redraw or direct refresh call may wake it.
 			a.integrations.NextReceiptCheck = time.Time{}
 			tt.Advance(2 * time.Second)
-			drainReading(t, updates, func() bool { return a.integrations.Connections.Revision == 9 })
-			tt.Frame() // the HTTP completion's native win.Update redraw
-			if requests.Load() != 1 || !a.integrations.Selected["other"] || !tt.HasText("等待采集验证") {
-				t.Fatal("idle page did not settle the receipt while preserving selection")
-			}
+			drainAndFrame(t, tt, updates, func() bool { return a.integrations.Connections.Revision == 9 }) // the HTTP completion's native win.Update redraw
+			require(t, !(requests.Load() != 1 || !a.integrations.Selected["other"] || !tt.HasText("等待采集验证")), "idle page did not settle the receipt while preserving selection")
 			a.integrations.NextReceiptCheck = time.Time{}
 			tt.Advance(time.Minute)
 			drainReading(t, updates, func() bool { return !a.integrations.ReceiptCheckLoading })
-			if requests.Load() != 2 {
-				t.Fatal("bound connection stopped checking actual saved-message evidence")
-			}
+			require(t, requests.Load() == 2, "bound connection stopped checking actual saved-message evidence")
 		})
 	}
 }
@@ -631,9 +509,7 @@ func TestAgentReceiptRecoveryClearsOnlyItsOwnError(t *testing.T) {
 	a.config.ProjectControl.URL = server.URL
 	a.client.HTTP = server.client
 	key := filepath.Join(t.TempDir(), "manager.token")
-	if err := os.WriteFile(key, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(key, []byte(strings.Repeat("x", 40)), 0600))
 	a.config.ProjectControl.ManagementTokenFile = key
 	waiting := ConnectionsDirectory{Connections: []AgentConnection{{ID: "daily", Status: "environment_receipt_unconfirmed"}}}
 	a.integrations = IntegrationState{Loaded: true, Connections: waiting}
@@ -642,22 +518,16 @@ func TestAgentReceiptRecoveryClearsOnlyItsOwnError(t *testing.T) {
 	now := time.Now()
 	a.refreshAgentReceiptsIfDue(now)
 	drainReading(t, updates, func() bool { return !a.integrations.ReceiptCheckLoading })
-	if a.integrations.Error != "接入状态暂时无法核对，保留上次结果。" || a.integrations.Connections.Revision == 9 {
-		t.Fatal("failed polling did not retain the last result with its error")
-	}
+	require(t, !(a.integrations.Error != "接入状态暂时无法核对，保留上次结果。" || a.integrations.Connections.Revision == 9), "failed polling did not retain the last result with its error")
 	fail.Store(false)
 	a.refreshAgentReceiptsIfDue(now.Add(10 * time.Second))
 	drainReading(t, updates, func() bool { return !a.integrations.ReceiptCheckLoading })
-	if a.integrations.Error != "" || connectionStatus(a.integrations.Connections.Connections[0]) != "等待采集验证" {
-		t.Fatal("successful receipt recovery retained a stale polling error")
-	}
+	require(t, !(a.integrations.Error != "" || connectionStatus(a.integrations.Connections.Connections[0]) != "等待采集验证"), "successful receipt recovery retained a stale polling error")
 	a.integrations.Connections = waiting
 	a.integrations.Error = "另一个操作结果未确认"
 	a.refreshAgentReceiptsIfDue(now.Add(20 * time.Second))
 	drainReading(t, updates, func() bool { return !a.integrations.ReceiptCheckLoading })
-	if a.integrations.Error != "另一个操作结果未确认" {
-		t.Fatal("polling recovery erased another operation's error")
-	}
+	require(t, a.integrations.Error == "另一个操作结果未确认", "polling recovery erased another operation's error")
 }
 
 func TestAgentReceiptPollingPausesWhileHiddenOrInactive(t *testing.T) {
@@ -669,10 +539,8 @@ func TestAgentReceiptPollingPausesWhileHiddenOrInactive(t *testing.T) {
 	var requests atomic.Int32
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/connections" {
-			t.Errorf("unexpected receipt request %s %s", r.Method, r.URL)
-		}
-		json.NewEncoder(w).Encode(ConnectionsDirectory{})
+		checkf(t, !(r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/connections"), "unexpected receipt request %s %s", r.Method, r.URL)
+		writeJSON(w, ConnectionsDirectory{})
 	})}
 	updates := make(chan func(), 8)
 	a.dispatch = func(fn func()) { updates <- fn }
@@ -681,17 +549,13 @@ func TestAgentReceiptPollingPausesWhileHiddenOrInactive(t *testing.T) {
 	for _, visibility := range []struct{ hidden, inactive bool }{{true, false}, {false, true}} {
 		a.windowHidden, a.windowInactive = visibility.hidden, visibility.inactive
 		a.refreshAgentReceiptsIfDue(now)
-		if a.integrations.ReceiptCheckLoading || !a.integrations.NextReceiptCheck.IsZero() || requests.Load() != 0 {
-			t.Fatalf("background window scheduled receipt polling: %+v", visibility)
-		}
+		requiref(t, !(a.integrations.ReceiptCheckLoading || !a.integrations.NextReceiptCheck.IsZero() || requests.Load() != 0), "background window scheduled receipt polling: %+v", visibility)
 	}
 
 	a.windowHidden, a.windowInactive = false, false
 	a.refreshAgentReceiptsIfDue(now)
 	drainReading(t, updates, func() bool { return !a.integrations.ReceiptCheckLoading })
-	if requests.Load() != 1 {
-		t.Fatal("active window did not resume receipt polling")
-	}
+	require(t, requests.Load() == 1, "active window did not resume receipt polling")
 }
 
 var (
@@ -733,29 +597,21 @@ func writeWarmDesktopScript(t *testing.T, target, body string) []byte {
 		}
 	}
 	raw := []byte("#!/bin/sh\n" + body + "\n")
-	if err := os.WriteFile(target, raw, 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.WriteFile(target, raw, 0700))
 	return raw
 }
 
 func TestAgentVersionsUseConfiguredHostAndDoNotRunUndetectedHost(t *testing.T) {
 	t.Parallel()
-	if reflect.ValueOf(defaultLoadAgentVersionsFn).Pointer() != reflect.ValueOf(loadAgentVersions).Pointer() {
-		t.Fatal("production default loadAgentVersionsFn must be loadAgentVersions")
-	}
+	require(t, reflect.ValueOf(defaultLoadAgentVersionsFn).Pointer() == reflect.ValueOf(loadAgentVersions).Pointer(), "production default loadAgentVersionsFn must be loadAgentVersions")
 	path := filepath.Join(t.TempDir(), "selected host")
 	writeWarmDesktopScript(t, path, `[ "$1" = --version ] || exit 7`+"\n"+`printf 'pi 0.84.1\n'`)
 	var config Config
 	b, _ := json.Marshal(map[string]any{"agent_hosts": map[string]any{"pi": map[string]string{"executable": path}}})
-	if err := json.Unmarshal(b, &config); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, json.Unmarshal(b, &config))
 	rows := []AgentConnection{{Kind: "pi", Detected: true}, {Kind: "pi", Detected: false}}
 	loadAgentVersions(context.Background(), config, rows)
-	if rows[0].HostVersion != "0.84.1" || rows[1].HostVersion != "" {
-		t.Fatalf("wrong host versions: %+v", rows)
-	}
+	requiref(t, !(rows[0].HostVersion != "0.84.1" || rows[1].HostVersion != ""), "wrong host versions: %+v", rows)
 }
 
 func TestAgentVersionSurvivesCaptureStatusRefresh(t *testing.T) {
@@ -764,9 +620,7 @@ func TestAgentVersionSurvivesCaptureStatusRefresh(t *testing.T) {
 	a.integrations.HostVersions = map[string]string{"pi": "0.84.1"}
 	row := AgentConnection{ID: "pi", Kind: "pi", Detected: true, Status: "configured_pending_new_session"}
 	tt := ui.NewTester(func(c *ui.Context) { a.agentConnectionRow(c, row) }, 1000, 120)
-	if !tt.HasText("0.84.1") {
-		t.Fatal("capture refresh erased detected host version")
-	}
+	require(t, tt.HasText("0.84.1"), "capture refresh erased detected host version")
 }
 
 func TestAntigravityVersionDetectionUsesAgyBinary(t *testing.T) {
@@ -776,9 +630,7 @@ func TestAntigravityVersionDetectionUsesAgyBinary(t *testing.T) {
 	t.Setenv("PATH", dir)
 	rows := []AgentConnection{{Kind: "antigravity", Detected: true}}
 	loadAgentVersions(context.Background(), Config{}, rows)
-	if rows[0].HostVersion != "1.5.13" {
-		t.Fatalf("expected agy version 1.5.13, got %q", rows[0].HostVersion)
-	}
+	requiref(t, rows[0].HostVersion == "1.5.13", "expected agy version 1.5.13, got %q", rows[0].HostVersion)
 }
 
 func TestTraexVersionResolvesExecutableAliases(t *testing.T) {
@@ -786,9 +638,7 @@ func TestTraexVersionResolvesExecutableAliases(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			home := t.TempDir()
 			bunBin := filepath.Join(home, ".bun", "bin")
-			if err := os.MkdirAll(bunBin, 0700); err != nil {
-				t.Fatal(err)
-			}
+			requireNoErr(t, os.MkdirAll(bunBin, 0700))
 			pathBin := t.TempDir()
 			t.Setenv("HOME", home)
 			t.Setenv("PATH", pathBin)
@@ -800,9 +650,7 @@ func TestTraexVersionResolvesExecutableAliases(t *testing.T) {
 			writeWarmDesktopScript(t, binary, `[ "$1" = --version ] || exit 7`+"\n"+`printf 'traecli 0.216.0\n'`)
 			rows := []AgentConnection{{Kind: "traex", Detected: true}}
 			loadAgentVersions(context.Background(), Config{}, rows)
-			if rows[0].HostVersion != "0.216.0" {
-				t.Fatalf("expected %s version 0.216.0, got %q", name, rows[0].HostVersion)
-			}
+			requiref(t, rows[0].HostVersion == "0.216.0", "expected %s version 0.216.0, got %q", name, rows[0].HostVersion)
 		})
 	}
 }
@@ -810,9 +658,7 @@ func TestTraexVersionResolvesExecutableAliases(t *testing.T) {
 func TestTraexVersionPrefersPATHAcrossAliases(t *testing.T) {
 	home := t.TempDir()
 	localBin := filepath.Join(home, ".local", "bin")
-	if err := os.MkdirAll(localBin, 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.MkdirAll(localBin, 0700))
 	pathBin := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", pathBin)
@@ -834,26 +680,18 @@ func TestTraeVersionReadsBundleWithoutLaunchingExecutable(t *testing.T) {
 	root := t.TempDir()
 	contents := filepath.Join(root, "Trae CN.app", "Contents")
 	binary := filepath.Join(contents, "MacOS", "Trae CN")
-	if err := os.MkdirAll(filepath.Dir(binary), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(binary, []byte("#!/bin/sh\ntouch \"$0.was-launched\"\nprintf '9.9.9'\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, os.MkdirAll(filepath.Dir(binary), 0700))
+	requireNoErr(t, os.WriteFile(binary, []byte("#!/bin/sh\ntouch \"$0.was-launched\"\nprintf '9.9.9'\n"), 0700))
 	if err := os.WriteFile(filepath.Join(contents, "Info.plist"), []byte(`<?xml version="1.0"?>
 <plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>2.1.23</string></dict></plist>`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	var config Config
 	b, _ := json.Marshal(map[string]any{"agent_hosts": map[string]any{"trae_ide": map[string]string{"executable": binary}}})
-	if err := json.Unmarshal(b, &config); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, json.Unmarshal(b, &config))
 	rows := []AgentConnection{{Kind: "trae_ide", Detected: true}}
 	loadAgentVersions(context.Background(), config, rows)
-	if rows[0].HostVersion != "2.1.23" {
-		t.Fatalf("unexpected bundle version %q", rows[0].HostVersion)
-	}
+	requiref(t, rows[0].HostVersion == "2.1.23", "unexpected bundle version %q", rows[0].HostVersion)
 	if _, err := os.Stat(binary + ".was-launched"); !os.IsNotExist(err) {
 		t.Fatalf("TRAE executable was launched: %v", err)
 	}
@@ -866,9 +704,7 @@ func TestLoadAgentVersionsPreservesServerHostVersion(t *testing.T) {
 	t.Setenv("PATH", dir)
 	rows := []AgentConnection{{Kind: "antigravity", Detected: true, HostVersion: "1.150.1.1579"}}
 	loadAgentVersions(context.Background(), Config{}, rows)
-	if rows[0].HostVersion != "1.150.1.1579" {
-		t.Fatalf("expected server HostVersion 1.150.1.1579 to be preserved, got %q", rows[0].HostVersion)
-	}
+	requiref(t, rows[0].HostVersion == "1.150.1.1579", "expected server HostVersion 1.150.1.1579 to be preserved, got %q", rows[0].HostVersion)
 }
 
 func TestOpenCodeKnownRejectedOperationClearsPendingWithoutMutation(t *testing.T) {
@@ -889,9 +725,9 @@ func TestOpenCodeKnownRejectedOperationClearsPendingWithoutMutation(t *testing.T
 				"result": map[string]any{"connection": AgentConnection{ID: "opencode-test", Kind: "opencode", Status: "prepared"}},
 			})
 		case "/v1/connections":
-			json.NewEncoder(w).Encode(ConnectionsDirectory{})
+			writeJSON(w, ConnectionsDirectory{})
 		case "/v1/generation":
-			json.NewEncoder(w).Encode(GenerationDirectory{})
+			writeJSON(w, GenerationDirectory{})
 		default:
 			http.Error(w, "unexpected request", 500)
 		}
@@ -901,22 +737,14 @@ func TestOpenCodeKnownRejectedOperationClearsPendingWithoutMutation(t *testing.T
 	updates := make(chan func(), 10)
 	a.dispatch = func(fn func()) { updates <- fn }
 	op := generationUIOperation{Operation: "ui-opencode-rejected", Kind: "connection_activate", Profile: "opencode-test"}
-	if err := a.recordGenerationOperation(op); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, a.recordGenerationOperation(op))
 	a.reviewConnectionOperation(op)
 	generationUpdate(t, updates)
-	if !strings.Contains(a.integrations.Message, "确认拒绝") {
-		t.Fatal(a.integrations.Message)
-	}
+	require(t, strings.Contains(a.integrations.Message, "确认拒绝"), a.integrations.Message)
 	pending, err := a.loadGenerationOperations()
-	if err != nil || len(pending) != 0 {
-		t.Fatal("known rejection remained unknown", pending, err)
-	}
+	require(t, !(err != nil || len(pending) != 0), "known rejection remained unknown", pending, err)
 	generationUpdate(t, updates)
-	if mutations.Load() != 0 {
-		t.Fatal("review resubmitted installation")
-	}
+	require(t, mutations.Load() == 0, "review resubmitted installation")
 	if !connectionActionAllowed(AgentConnection{Kind: "opencode", Detected: true, Status: "prepared"}, "prepare") {
 		t.Fatal("configuration conflict cannot be prepared again")
 	}
@@ -939,13 +767,9 @@ func TestConnectionExpandedDirectoryStaysInsideFirstUseWorkspace(t *testing.T) {
 					{ID: "traex", Kind: "traex", Detected: true, Status: "configured_pending_new_session", HostVersion: "0.215.0", Profile: "/Users/example/" + strings.Repeat("a-long-profile-directory/", 8)},
 				}}}
 			tt := ui.NewTester(a.View, width, 820)
-			if tt.HasText("确认连接（0）") || tt.HasText("已选 0 个") || tt.HasText("pi") {
-				t.Fatal("completed selection left an empty bulk action bar")
-			}
+			require(t, !(tt.HasText("确认连接（0）") || tt.HasText("已选 0 个") || tt.HasText("pi")), "completed selection left an empty bulk action bar")
 			detail, ok := tt.Find("Agent目录详情：TRAE CLI")
-			if !ok || detail.W <= 0 || detail.X+detail.W > float32(width+onboardingWidth)/2+2 {
-				t.Fatal("directory detail escaped list inset", detail)
-			}
+			require(t, !(!ok || detail.W <= 0 || detail.X+detail.W > float32(width+onboardingWidth)/2+2), "directory detail escaped list inset", detail)
 			fixtureImage(t, tt, fmt.Sprintf("first-use-expanded-agents-%d", width))
 		})
 	}
@@ -970,21 +794,11 @@ func TestConnectionCardsUseColumnsAndKeepBatchSelection(t *testing.T) {
 			pi, pOK := tt.Find("pi")
 			traex, tOK := tt.Find("TRAE CLI")
 			agy, aOK := tt.Find("Gemini App")
-			if !cOK || !pOK || !tOK || !aOK || codex.X != pi.X || pi.X != traex.X || !(codex.Y < pi.Y && pi.Y < traex.Y && traex.Y < agy.Y) {
-				t.Fatal("Agent connections are not aligned compact rows", codex, pi, traex, agy)
-			}
-			if !tt.HasText("TRAE CN") || tt.HasText("TRAE IDE") {
-				t.Fatal("settings must use the current display name for the TRAE desktop host")
-			}
-			if tt.HasText("Claude Code") {
-				t.Fatal("unreleased Claude Code row should be hidden in beta UI")
-			}
-			if tt.HasText("批量连接") || tt.HasText("选择 pi") || tt.HasText("连接所选") {
-				t.Fatal("bulk connection controls should not appear")
-			}
-			if !tt.HasText("连接 pi") || !tt.HasText("连接 Gemini App") {
-				t.Fatal("direct per-row connect actions missing")
-			}
+			require(t, !(!cOK || !pOK || !tOK || !aOK || codex.X != pi.X || pi.X != traex.X || !(codex.Y < pi.Y && pi.Y < traex.Y && traex.Y < agy.Y)), "Agent connections are not aligned compact rows", codex, pi, traex, agy)
+			require(t, !(!tt.HasText("TRAE CN") || tt.HasText("TRAE IDE")), "settings must use the current display name for the TRAE desktop host")
+			require(t, !(tt.HasText("Claude Code")), "unreleased Claude Code row should be hidden in beta UI")
+			require(t, !(tt.HasText("批量连接") || tt.HasText("选择 pi") || tt.HasText("连接所选")), "bulk connection controls should not appear")
+			require(t, !(!tt.HasText("连接 pi") || !tt.HasText("连接 Gemini App")), "direct per-row connect actions missing")
 		})
 	}
 }

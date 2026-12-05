@@ -294,7 +294,9 @@ func (a *Controller) serviceMonitorAlerts(c *ui.Context) {
 	s := m.Snapshot.Summary
 	if len(s.HookErrors) > 0 {
 		for _, he := range s.HookErrors {
-			ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() { kitui.Text(c, tok, formatMonitorHookErrorLine(he), kitui.RoleMeta).TextColor(tok.Warning).LineHeight(1.5) })
+			ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {
+				kitui.Text(c, tok, formatMonitorHookErrorLine(he), kitui.RoleMeta).TextColor(tok.Warning).LineHeight(1.5)
+			})
 		}
 	} else if s.HookErrorsCount > 0 {
 		ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {

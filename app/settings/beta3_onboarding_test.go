@@ -97,9 +97,7 @@ func TestCaptureFocusedOnboardingScreenshots(t *testing.T) {
 
 func TestBeta3AgentSelectionPersistsEmptyAndMultipleChoices(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	t.Setenv("MEMLANE_BOOTSTRAP_ROOT", filepath.Join(root, "components"))
 	cfg := Config{ConfigFile: filepath.Join(root, "runtime.json"), FirstInstallDefault: true}
 	hosts := []bootstrap.DetectedHost{
@@ -109,27 +107,20 @@ func TestBeta3AgentSelectionPersistsEmptyAndMultipleChoices(t *testing.T) {
 	openWizard := func() (*testHost, chan func(), *ui.Tester) {
 		a := newTestHost(cfg, os.ErrNotExist)
 		a.detectLocalHosts = func(opts bootstrap.HostDetectOptions) []bootstrap.DetectedHost {
-			if !opts.BetaPrimaryOnly {
-				t.Error("host discovery did not request beta primary hosts")
-			}
+			check(t, opts.BetaPrimaryOnly, "host discovery did not request beta primary hosts")
 			return hosts
 		}
 		updates := make(chan func(), 8)
 		a.dispatch = func(fn func()) { updates <- fn }
 		a.refreshLocalHosts()
 		tt := ui.NewTester(a.View, 1200, 820)
-		drainReading(t, updates, func() bool { return a.environment.HostsLoaded })
-		tt.Frame()
+		drainAndFrame(t, tt, updates, func() bool { return a.environment.HostsLoaded })
 		return a, updates, tt
 	}
 	// A beta.2 selection file may have component options but no explicit Agent selection.
-	if err := bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: os.Getenv("MEMLANE_BOOTSTRAP_ROOT")}, cfg.ConfigFile); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: os.Getenv("MEMLANE_BOOTSTRAP_ROOT")}, cfg.ConfigFile))
 	a, updates, tt := openWizard()
-	if a.onboardingPage() != onboardingEnv || len(a.environment.SelectedAgents) != 0 || a.environment.SelectedAgentsExplicit {
-		t.Fatalf("host discovery implicitly selected Agents: %v", a.environment.SelectedAgents)
-	}
+	requiref(t, !(a.onboardingPage() != onboardingEnv || len(a.environment.SelectedAgents) != 0 || a.environment.SelectedAgentsExplicit), "host discovery implicitly selected Agents: %v", a.environment.SelectedAgents)
 	a.environment.RuntimeStarted = true
 	tt.Frame()
 	clickProjectUI(t, tt, "连接 Agent")
@@ -145,26 +136,18 @@ func TestBeta3AgentSelectionPersistsEmptyAndMultipleChoices(t *testing.T) {
 	clickProjectUI(t, tt, "选择 pi")
 	drainReading(t, updates, func() bool { return !a.environment.selectedAgentsSaving })
 	a, _, _ = openWizard()
-	if len(a.environment.SelectedAgents) != 0 || !a.environment.SelectedAgentsExplicit {
-		t.Fatalf("saved empty selection was lost: %v", a.environment.SelectedAgents)
-	}
+	requiref(t, !(len(a.environment.SelectedAgents) != 0 || !a.environment.SelectedAgentsExplicit), "saved empty selection was lost: %v", a.environment.SelectedAgents)
 }
 
 func TestBeta3LegacyWizardOnlyRestartsStaleOwnerOnClick(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	storeID := strings.Repeat("a", 32)
 	write := func(name string, value any) {
 		t.Helper()
 		b, err := json.Marshal(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(root, name), b, 0600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoErr(t, err)
+		requireNoErr(t, os.WriteFile(filepath.Join(root, name), b, 0600))
 	}
 	write("store-identity.json", bootstrap.StoreReceipt{Schema: 1, StoreID: storeID, SourceCommit: "fixed", OwnerID: "test-owner", KeyID: "test-key", StorageInitialized: true})
 	write("runtime.json", map[string]any{
@@ -175,9 +158,7 @@ func TestBeta3LegacyWizardOnlyRestartsStaleOwnerOnClick(t *testing.T) {
 	config, err := LoadConfig(filepath.Join(root, "runtime.json"))
 	a := newTestHost(config, err)
 	s := &a.environment
-	if !a.initialSetup || s.InitialStep != 3 {
-		t.Fatalf("beta.2 step was not migrated: %d, %s", s.InitialStep, s.Error)
-	}
+	requiref(t, !(!a.initialSetup || s.InitialStep != 3), "beta.2 step was not migrated: %d, %s", s.InitialStep, s.Error)
 	// Simulate a resumed installation with existing verified components but an old owner.
 	_, item := environmentFixture()
 	item.Observation.Status = bootstrap.Available
@@ -192,48 +173,31 @@ func TestBeta3LegacyWizardOnlyRestartsStaleOwnerOnClick(t *testing.T) {
 		return bootstrap.OwnerRuntimeStatus{StaleVersionDetected: restarts.Load() == 0, OwnerFingerprint: "verified-owner"}, nil
 	}
 	a.restartStaleRuntimeOwnerHook = func(_ context.Context, p bootstrap.FirstRuntime, fingerprint string) error {
-		if p.ConfigPath != config.ConfigFile || fingerprint != "verified-owner" {
-			t.Error("restart lost configuration binding or owner fingerprint")
-		}
+		check(t, !(p.ConfigPath != config.ConfigFile || fingerprint != "verified-owner"), "restart lost configuration binding or owner fingerprint")
 		restarts.Add(1)
 		return nil
 	}
 	a.InspectOwnerRuntimeStatusAsync()
 	drainReading(t, updates, func() bool { return s.OwnerStatusChecked })
 	tt := ui.NewTester(a.View, 1200, 820)
-	if s.InitialStep != 2 || s.Busy || s.RuntimeStarted || restarts.Load() != 0 ||
-		!tt.HasText("检测到旧版后台仍在运行") || !tt.HasText("立即切换至新版服务") {
-		t.Fatal("ready legacy installation did not offer explicit recovery on the home screen")
-	}
+	require(t, !(s.InitialStep != 2 || s.Busy || s.RuntimeStarted || restarts.Load() != 0 || !tt.HasText("检测到旧版后台仍在运行") || !tt.HasText("立即切换至新版服务")), "ready legacy installation did not offer explicit recovery on the home screen")
 	wizard, err := bootstrap.ReadFirstWizardState(config.ConfigFile)
-	if err != nil || wizard.Stage != bootstrap.WizardStagePrepareEnv {
-		t.Fatalf("fast-lane progress was not persisted: %+v %v", wizard, err)
-	}
+	requiref(t, !(err != nil || wizard.Stage != bootstrap.WizardStagePrepareEnv), "fast-lane progress was not persisted: %+v %v", wizard, err)
 	clickProjectUI(t, tt, "复制救援指令交给 Agent")
-	if tt.Clipboard() != agentTakeoverBeta2RescuePrompt() || !tt.HasText("已复制救援指令") || restarts.Load() != 0 {
-		t.Fatal("rescue copy started a restart or copied a different prompt")
-	}
+	require(t, !(tt.Clipboard() != agentTakeoverBeta2RescuePrompt() || !tt.HasText("已复制救援指令") || restarts.Load() != 0), "rescue copy started a restart or copied a different prompt")
 	tt.Advance(700 * time.Millisecond)
 	fixtureImage(t, tt, "beta3-setup-stale-owner")
 	daily := setupLayoutFixture()
 	daily.initialSetup, daily.page, daily.access.SettingsSection = false, "设置", "服务"
 	daily.environment.OwnerStatus = s.OwnerStatus
 	dailyView := ui.NewTester(daily.View, 1200, 820)
-	if !dailyView.HasText("检测到旧版后台仍在运行") {
-		t.Fatal("service settings omitted the stale runtime banner")
-	}
+	require(t, dailyView.HasText("检测到旧版后台仍在运行"), "service settings omitted the stale runtime banner")
 	daily.environment.OwnerStatus = &bootstrap.OwnerRuntimeStatus{StaleVersionDetected: true, DeveloperCheckout: true}
 	dailyView.Frame()
-	if dailyView.HasText("检测到旧版后台仍在运行") {
-		t.Fatal("service settings offered to replace a developer checkout")
-	}
+	require(t, !(dailyView.HasText("检测到旧版后台仍在运行")), "service settings offered to replace a developer checkout")
 
-	clickProjectUI(t, tt, "立即切换至新版服务")
-	drainReading(t, updates, func() bool { return !s.RestartingStaleDaemon })
-	tt.Frame()
-	if !s.RuntimeStarted || restarts.Load() != 1 || tt.HasText("检测到旧版后台仍在运行") {
-		t.Fatalf("restart not confirmed: %q", s.StaleDaemonError)
-	}
+	clickAndDrain(t, tt, updates, "立即切换至新版服务", func() bool { return !s.RestartingStaleDaemon })
+	requiref(t, !(!s.RuntimeStarted || restarts.Load() != 1 || tt.HasText("检测到旧版后台仍在运行")), "restart not confirmed: %q", s.StaleDaemonError)
 }
 
 func TestBeta3StepThreePinsAndPreviewsSelectedAgentsInBothThemes(t *testing.T) {
@@ -272,7 +236,7 @@ func TestBeta3StepThreePinsAndPreviewsSelectedAgentsInBothThemes(t *testing.T) {
 						{ID: "pi", Kind: "pi", Detected: true, HostVersion: "1.0.0", Status: "not_connected"},
 					}})
 				case "/v1/generation":
-					json.NewEncoder(w).Encode(GenerationDirectory{})
+					writeJSON(w, GenerationDirectory{})
 				case "/v1/connections/pi/preview":
 					previews.Add(1)
 					json.NewEncoder(w).Encode(controlplane.ConnectionPreview{
@@ -287,10 +251,7 @@ func TestBeta3StepThreePinsAndPreviewsSelectedAgentsInBothThemes(t *testing.T) {
 			tt := ui.NewTester(a.View, 1200, 820)
 			tt.SetDark(theme.dark)
 			tt.Advance(700 * time.Millisecond)
-			if !tt.HasText("/test/pi/settings.json") || tt.HasText("Codex") ||
-				!tt.HasText("全部接入（1）") || previews.Load() != 1 || mutations.Load() != 0 {
-				t.Fatalf("invalid step 3 (%s): previews=%d, mutations=%d, texts=%v", theme.name, previews.Load(), mutations.Load(), tt.Texts())
-			}
+			requiref(t, !(!tt.HasText("/test/pi/settings.json") || tt.HasText("Codex") || !tt.HasText("全部接入（1）") || previews.Load() != 1 || mutations.Load() != 0), "invalid step 3 (%s): previews=%d, mutations=%d, texts=%v", theme.name, previews.Load(), mutations.Load(), tt.Texts())
 			fixtureImage(t, tt, "beta3-setup-connect-"+theme.name)
 		})
 	}
@@ -300,9 +261,7 @@ func TestBeta3InitializedOverviewOnlySwitchesStaleDaemonOnClick(t *testing.T) {
 	config, writeConfig := beta3SetupRuntimeConfig(t)
 	writeConfig(false)
 	config, err := LoadConfig(config.ConfigFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	a := newTestHost(config, nil)
 	s := &a.environment
 	s.RuntimePreparation.ConfigPath = config.ConfigFile
@@ -315,24 +274,15 @@ func TestBeta3InitializedOverviewOnlySwitchesStaleDaemonOnClick(t *testing.T) {
 		return bootstrap.OwnerRuntimeStatus{}, nil
 	}
 	a.restartStaleRuntimeOwnerHook = func(_ context.Context, _ bootstrap.FirstRuntime, fingerprint string) error {
-		if fingerprint != "old-owner" {
-			t.Errorf("unexpected daemon fingerprint %q", fingerprint)
-		}
+		checkf(t, fingerprint == "old-owner", "unexpected daemon fingerprint %q", fingerprint)
 		restarts.Add(1)
 		return nil
 	}
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })}
 	tt := ui.NewTester(a.View, 1200, 820)
-	if a.initialSetup || a.page != "总览" || !tt.HasText("检测到旧版后台仍在运行") ||
-		!tt.HasText("立即切换至新版服务") || s.RestartingStaleDaemon || restarts.Load() != 0 {
-		t.Fatalf("returning user was not offered an explicit switch: %v", tt.Texts())
-	}
-	clickProjectUI(t, tt, "立即切换至新版服务")
-	drainReading(t, updates, func() bool { return !s.RestartingStaleDaemon })
-	tt.Frame()
-	if restarts.Load() != 1 || !s.RuntimeStarted || tt.HasText("检测到旧版后台仍在运行") {
-		t.Fatalf("explicit switch did not clear the banner: %s", s.StaleDaemonError)
-	}
+	requiref(t, !(a.initialSetup || a.page != "总览" || !tt.HasText("检测到旧版后台仍在运行") || !tt.HasText("立即切换至新版服务") || s.RestartingStaleDaemon || restarts.Load() != 0), "returning user was not offered an explicit switch: %v", tt.Texts())
+	clickAndDrain(t, tt, updates, "立即切换至新版服务", func() bool { return !s.RestartingStaleDaemon })
+	requiref(t, !(restarts.Load() != 1 || !s.RuntimeStarted || tt.HasText("检测到旧版后台仍在运行")), "explicit switch did not clear the banner: %s", s.StaleDaemonError)
 }
 
 func TestBeta3IdleStepThreeWakesToRefreshAgentReceipts(t *testing.T) {
@@ -345,11 +295,9 @@ func TestBeta3IdleStepThreeWakesToRefreshAgentReceipts(t *testing.T) {
 	s.Connections.Connections = []AgentConnection{{ID: "pi", Kind: "pi", Status: "configured_pending_new_session"}}
 	var reads atomic.Int32
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v1/connections" {
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-		}
+		checkf(t, !(r.Method != http.MethodGet || r.URL.Path != "/v1/connections"), "unexpected request %s %s", r.Method, r.URL.Path)
 		reads.Add(1)
-		json.NewEncoder(w).Encode(ConnectionsDirectory{})
+		writeJSON(w, ConnectionsDirectory{})
 	})}
 	updates := make(chan func(), 8)
 	a.dispatch = func(fn func()) { updates <- fn }
@@ -359,18 +307,12 @@ func TestBeta3IdleStepThreeWakesToRefreshAgentReceipts(t *testing.T) {
 		a.initialSetupShell(c)
 	}, 1200, 820)
 	tt.Advance(3 * time.Second)
-	if reads.Load() != 0 || s.ReceiptCheckLoading {
-		t.Fatal("a receipt was checked before its deadline")
-	}
+	require(t, !(reads.Load() != 0 || s.ReceiptCheckLoading), "a receipt was checked before its deadline")
 	s.NextReceiptCheck = time.Now().Add(-time.Second)
 	tt.Advance(2 * time.Second)
-	if !s.ReceiptCheckLoading {
-		t.Fatal("idle Step 3 did not wake to check receipts")
-	}
+	require(t, s.ReceiptCheckLoading, "idle Step 3 did not wake to check receipts")
 	drainReading(t, updates, func() bool { return !s.ReceiptCheckLoading })
-	if reads.Load() != 1 {
-		t.Fatalf("idle Step 3 checked receipts %d times", reads.Load())
-	}
+	requiref(t, reads.Load() == 1, "idle Step 3 checked receipts %d times", reads.Load())
 	s.Connections.Connections = []AgentConnection{{
 		ID: "pi", Kind: "pi", Status: "configured_pending_new_session", NewSessions: 1,
 		Capture: &AgentCaptureState{State: "healthy"},
@@ -379,9 +321,7 @@ func TestBeta3IdleStepThreeWakesToRefreshAgentReceipts(t *testing.T) {
 	tt.Frame() // redraw when the receipt update is applied
 	framesAfterReceipt := frames
 	tt.Advance(5 * time.Second)
-	if frames != framesAfterReceipt || reads.Load() != 1 || s.ReceiptCheckLoading {
-		t.Fatal("Step 3 scheduled another wake after the pending receipt settled")
-	}
+	require(t, !(frames != framesAfterReceipt || reads.Load() != 1 || s.ReceiptCheckLoading), "Step 3 scheduled another wake after the pending receipt settled")
 }
 
 func TestBeta3StaleOwnerUpgradeRequiresExistingRuntimeConfig(t *testing.T) {
@@ -389,9 +329,7 @@ func TestBeta3StaleOwnerUpgradeRequiresExistingRuntimeConfig(t *testing.T) {
 		t.Skip("the onboarding environment requires macOS")
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	t.Setenv("MEMLANE_BOOTSTRAP_ROOT", filepath.Join(root, "components"))
 	configPath := filepath.Join(root, "runtime.json")
 	a := newTestHost(Config{ConfigFile: configPath, OfficialData: filepath.Join(root, "store")}, nil)
@@ -407,9 +345,7 @@ func TestBeta3StaleOwnerUpgradeRequiresExistingRuntimeConfig(t *testing.T) {
 	a.dispatch = func(fn func()) { updates <- fn }
 	a.restartStaleRuntimeOwner()
 	drainReading(t, updates, func() bool { return !s.RestartingStaleDaemon })
-	if !strings.Contains(s.StaleDaemonError, "找不到既有运行配置") {
-		t.Fatalf("upgrade preparation did not report the missing runtime configuration: %q", s.StaleDaemonError)
-	}
+	requiref(t, strings.Contains(s.StaleDaemonError, "找不到既有运行配置"), "upgrade preparation did not report the missing runtime configuration: %q", s.StaleDaemonError)
 	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
 		t.Fatalf("upgrade preparation created runtime configuration: %v", err)
 	}
@@ -420,22 +356,16 @@ func TestBeta3DailyStartupFailureRequiresExplicitRetry(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			config, writeConfig := beta3SetupRuntimeConfig(t)
 			if mode == "deferred" {
-				if err := bootstrap.SaveFirstSetupDeferred(config.ConfigFile); err != nil {
-					t.Fatal(err)
-				}
+				requireNoErr(t, bootstrap.SaveFirstSetupDeferred(config.ConfigFile))
 			} else {
 				writeConfig(false)
 				var err error
 				config, err = LoadConfig(config.ConfigFile)
-				if err != nil {
-					t.Fatal(err)
-				}
+				requireNoErr(t, err)
 			}
 			a := newTestHost(config, nil)
 			s := &a.environment
-			if a.initialSetup || a.setupDeferredMode != (mode == "deferred") {
-				t.Fatal("fixture did not open the expected runtime")
-			}
+			require(t, !(a.initialSetup || a.setupDeferredMode != (mode == "deferred")), "fixture did not open the expected runtime")
 			updates := make(chan func(), 64)
 			a.dispatch = func(fn func()) { updates <- fn }
 			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })}
@@ -465,30 +395,21 @@ func TestBeta3DailyStartupFailureRequiresExplicitRetry(t *testing.T) {
 			waitForStartup(1)
 
 			tt := ui.NewTester(a.View, 1200, 820)
-			if !tt.HasText("记忆服务启动失败") || !tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动") {
-				t.Fatal("overview did not show the startup failure")
-			}
+			require(t, !(!tt.HasText("记忆服务启动失败") || !tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动")), "overview did not show the startup failure")
 			a.inspectLocalRuntime = func(context.Context, string, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
 				return bootstrap.LocalRuntimeStatus{}, errors.New("synthetic-config-error")
 			}
 			s.Error = "environment error from previous detection"
 			a.page, a.access.SettingsSection = "设置", "服务"
 			tt.Frame()
-			if !s.Loading || s.Error != "" || s.RuntimeStartError != "synthetic startup failure" ||
-				!tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动") {
-				t.Fatal("opening service settings hid the runtime recovery action")
-			}
+			require(t, !(!s.Loading || s.Error != "" || s.RuntimeStartError != "synthetic startup failure" || !tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动")), "opening service settings hid the runtime recovery action")
 			drainReading(t, updates, func() bool { return !s.Loading })
 			tt.SetDark(true)
 			tt.Frame()
-			if !tt.HasText("重新检测") || tt.HasText("重试启动") || !tt.HasText("synthetic-config-error") {
-				t.Fatal("service settings offered an ineffective retry for a configuration error")
-			}
+			require(t, !(!tt.HasText("重新检测") || tt.HasText("重试启动") || !tt.HasText("synthetic-config-error")), "service settings offered an ineffective retry for a configuration error")
 			a.page = "总览"
 			tt.Frame()
-			if !tt.HasText("重新检测") || tt.HasText("重试启动") {
-				t.Fatal("overview offered an ineffective retry for a configuration error")
-			}
+			require(t, !(!tt.HasText("重新检测") || tt.HasText("重试启动")), "overview offered an ineffective retry for a configuration error")
 			a.inspectLocalRuntime = func(context.Context, string, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
 				return bootstrap.LocalRuntimeStatus{State: "stopped"}, nil
 			}
@@ -507,12 +428,8 @@ func beta3DailyRuntimeApp(t *testing.T) (*testHost, chan func()) {
 	config, writeConfig := beta3SetupRuntimeConfig(t)
 	writeConfig(false)
 	config, err := LoadConfig(config.ConfigFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := newTestHost(config, nil)
-	updates := make(chan func(), 64)
-	a.dispatch = func(fn func()) { updates <- fn }
+	requireNoErr(t, err)
+	a, updates := newAsyncTestHost(config, nil, nil)
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })}
 	return a, updates
 }
@@ -533,40 +450,25 @@ func TestBeta3FirstDailyOwnerInspectionFailureOffersRecheck(t *testing.T) {
 	}
 	a.Start()
 	drainReading(t, updates, func() bool { return !s.ownerInspecting })
-	if s.OwnerStatusChecked || s.AutoRuntimeAttempted || startups.Load() != 0 || s.RuntimeStartError == "" {
-		t.Fatal("first inspection did not leave an explicit recovery state")
-	}
+	require(t, !(s.OwnerStatusChecked || s.AutoRuntimeAttempted || startups.Load() != 0 || s.RuntimeStartError == ""), "first inspection did not leave an explicit recovery state")
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText("无法核对后台服务状态") || !tt.HasText("重新检查") {
-		t.Fatal("overview did not offer owner recheck")
-	}
+	require(t, !(!tt.HasText("无法核对后台服务状态") || !tt.HasText("重新检查")), "overview did not offer owner recheck")
 	s.Loaded = true
 	a.page, a.access.SettingsSection = "设置", "服务"
 	tt.Frame()
-	if !tt.HasText("无法核对后台服务状态") || !tt.HasText("重新检查") {
-		t.Fatal("service settings did not offer owner recheck")
-	}
+	require(t, !(!tt.HasText("无法核对后台服务状态") || !tt.HasText("重新检查")), "service settings did not offer owner recheck")
+	clickAndDrain(t, tt, updates, "重新检查", func() bool { return !s.ownerInspecting && !s.Busy })
+	require(t, !(s.OwnerStatusChecked || s.AutoRuntimeAttempted || inspections.Load() != 2 || startups.Load() != 0 || !tt.HasText("重新检查") || tt.HasText("重试启动")), "repeated inspection failure did not preserve the recheck action")
 	clickProjectUI(t, tt, "重新检查")
 	drainReading(t, updates, func() bool { return !s.ownerInspecting && !s.Busy })
-	tt.Frame()
-	if s.OwnerStatusChecked || s.AutoRuntimeAttempted || inspections.Load() != 2 || startups.Load() != 0 ||
-		!tt.HasText("重新检查") || tt.HasText("重试启动") {
-		t.Fatal("repeated inspection failure did not preserve the recheck action")
-	}
-	clickProjectUI(t, tt, "重新检查")
-	drainReading(t, updates, func() bool { return !s.ownerInspecting && !s.Busy })
-	if !s.OwnerStatusChecked || !s.RuntimeStarted || s.RuntimeStartError != "" || inspections.Load() != 3 || startups.Load() != 1 {
-		t.Fatal("explicit recheck did not start the runtime exactly once")
-	}
+	require(t, !(!s.OwnerStatusChecked || !s.RuntimeStarted || s.RuntimeStartError != "" || inspections.Load() != 3 || startups.Load() != 1), "explicit recheck did not start the runtime exactly once")
 }
 
 func TestBeta3WizardFailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *testing.T) {
 	config, _ := beta3SetupRuntimeConfig(t)
 	a := newTestHost(config, nil)
 	s := &a.environment
-	if !a.initialSetup {
-		t.Fatal("fixture did not open the wizard")
-	}
+	require(t, a.initialSetup, "fixture did not open the wizard")
 	_, item := environmentFixture()
 	item.Observation.Status = bootstrap.Available
 	s.InitialStep, s.Loaded, s.HostsLoaded, s.FastLaneChecked = 2, true, true, true
@@ -596,9 +498,7 @@ func TestBeta3WizardFailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *t
 	}
 
 	tt := ui.NewTester(a.View, 1200, 820)
-	clickProjectUI(t, tt, "立即切换至新版服务")
-	drainReading(t, updates, func() bool { return !s.RestartingStaleDaemon && !s.ownerInspecting })
-	tt.Frame()
+	clickAndDrain(t, tt, updates, "立即切换至新版服务", func() bool { return !s.RestartingStaleDaemon && !s.ownerInspecting })
 	if s.InitialStep != 2 || s.staleRuntimeOwner() || !s.OwnerStatusChecked || !s.FastLaneChecked ||
 		s.Busy || s.RuntimeStarted || startups.Load() != 0 || s.Error != restartError ||
 		!tt.HasText(restartError) || !tt.HasText("重新检测") || tt.HasText("重新启动服务") {
@@ -609,19 +509,13 @@ func TestBeta3WizardFailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *t
 	drainReading(t, updates, func() bool {
 		return !s.ownerInspecting && !s.HostsLoading && !s.Loading
 	})
-	if s.Busy || s.RuntimeStarted || startups.Load() != 0 {
-		t.Fatal("window focus implicitly started the wizard runtime")
-	}
+	require(t, !(s.Busy || s.RuntimeStarted || startups.Load() != 0), "window focus implicitly started the wizard runtime")
 	tt.SetDark(true)
 	tt.Frame()
 	clickProjectUI(t, tt, "启动服务")
-	if !s.Busy || s.Error != "" {
-		t.Fatal("wizard retry did not start or clear the recovery error")
-	}
+	require(t, !(!s.Busy || s.Error != ""), "wizard retry did not start or clear the recovery error")
 	drainReading(t, updates, func() bool { return !s.Busy && !a.integrations.Loading })
-	if s.InitialStep != 2 || !s.RuntimeStarted || s.AutoRuntimeAttempted || startups.Load() != 1 {
-		t.Fatal("explicit retry did not start the wizard runtime exactly once on the home screen")
-	}
+	require(t, !(s.InitialStep != 2 || !s.RuntimeStarted || s.AutoRuntimeAttempted || startups.Load() != 1), "explicit retry did not start the wizard runtime exactly once on the home screen")
 }
 
 func TestBeta3FailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *testing.T) {
@@ -643,24 +537,15 @@ func TestBeta3FailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *testing
 	}
 	a.restartStaleRuntimeOwner()
 	drainReading(t, updates, func() bool { return !s.RestartingStaleDaemon && !s.ownerInspecting })
-	if s.staleRuntimeOwner() || s.RuntimeStarted || s.Busy || startups.Load() != 0 ||
-		s.RuntimeStartError != "synthetic failure after stopping old owner" {
-		t.Fatal("restart failure did not remain stopped with its recovery error")
-	}
+	require(t, !(s.staleRuntimeOwner() || s.RuntimeStarted || s.Busy || startups.Load() != 0 || s.RuntimeStartError != "synthetic failure after stopping old owner"), "restart failure did not remain stopped with its recovery error")
 	a.RefreshOnFocus(a.page == "设置")
 	drainReading(t, updates, func() bool { return !s.ownerInspecting })
-	if s.Busy || startups.Load() != 0 {
-		t.Fatal("window focus implicitly started the runtime")
-	}
+	require(t, !(s.Busy || startups.Load() != 0), "window focus implicitly started the runtime")
 	tt := ui.NewTester(a.View, 1200, 820)
-	if !tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动") {
-		t.Fatal("stopped runtime did not show explicit recovery")
-	}
+	require(t, !(!tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动")), "stopped runtime did not show explicit recovery")
 	clickProjectUI(t, tt, "重试启动")
 	drainReading(t, updates, func() bool { return !s.ownerInspecting && !s.Busy })
-	if !s.RuntimeStarted || s.RuntimeStartError != "" || startups.Load() != 1 {
-		t.Fatal("explicit retry did not start the runtime exactly once")
-	}
+	require(t, !(!s.RuntimeStarted || s.RuntimeStartError != "" || startups.Load() != 1), "explicit retry did not start the runtime exactly once")
 }
 
 func TestBeta3FailedStaleOwnerRestartReinspectsFingerprint(t *testing.T) {
@@ -672,9 +557,7 @@ func TestBeta3FailedStaleOwnerRestartReinspectsFingerprint(t *testing.T) {
 	var restarts atomic.Int32
 	a.restartStaleRuntimeOwnerHook = func(_ context.Context, _ bootstrap.FirstRuntime, fingerprint string) error {
 		attempt := restarts.Add(1)
-		if (attempt == 1 && fingerprint != "old-owner") || (attempt == 2 && fingerprint != "new-owner") {
-			t.Errorf("restart used fingerprint %q", fingerprint)
-		}
+		checkf(t, !((attempt == 1 && fingerprint != "old-owner") || (attempt == 2 && fingerprint != "new-owner")), "restart used fingerprint %q", fingerprint)
 		return errors.New("synthetic owner change during restart")
 	}
 	var inspections atomic.Int32
@@ -687,54 +570,34 @@ func TestBeta3FailedStaleOwnerRestartReinspectsFingerprint(t *testing.T) {
 
 	a.restartStaleRuntimeOwner()
 	nextStartupUpdate(t, updates)()
-	if s.RestartingStaleDaemon || s.OwnerStatusChecked || !s.ownerInspecting || s.StaleDaemonError == "" {
-		t.Fatal("failed restart did not surface the error and invalidate the old owner check")
-	}
+	require(t, !(s.RestartingStaleDaemon || s.OwnerStatusChecked || !s.ownerInspecting || s.StaleDaemonError == ""), "failed restart did not surface the error and invalidate the old owner check")
 	drainReading(t, updates, func() bool { return !s.ownerInspecting })
 	tt := ui.NewTester(a.View, 1200, 820)
-	if s.OwnerStatusChecked || s.RuntimeStartError == "" || !tt.HasText("重新检查") || !tt.HasText("立即切换至新版服务") {
-		t.Fatal("failed follow-up inspection did not offer recheck")
-	}
+	require(t, !(s.OwnerStatusChecked || s.RuntimeStartError == "" || !tt.HasText("重新检查") || !tt.HasText("立即切换至新版服务")), "failed follow-up inspection did not offer recheck")
 	clickProjectUI(t, tt, "立即切换至新版服务")
-	if s.RestartingStaleDaemon {
-		t.Fatal("switch button accepted an unverified fingerprint")
-	}
+	require(t, !(s.RestartingStaleDaemon), "switch button accepted an unverified fingerprint")
 	a.restartStaleRuntimeOwner()
-	if s.RestartingStaleDaemon || restarts.Load() != 1 {
-		t.Fatal("unverified fingerprint allowed an owner switch")
-	}
+	require(t, !(s.RestartingStaleDaemon || restarts.Load() != 1), "unverified fingerprint allowed an owner switch")
 	clickProjectUI(t, tt, "重新检查")
 	drainReading(t, updates, func() bool { return !s.ownerInspecting })
-	if !s.OwnerStatusChecked || s.OwnerStatus.OwnerFingerprint != "new-owner" {
-		t.Fatalf("owner fingerprint was not refreshed: %+v", s.OwnerStatus)
-	}
+	requiref(t, !(!s.OwnerStatusChecked || s.OwnerStatus.OwnerFingerprint != "new-owner"), "owner fingerprint was not refreshed: %+v", s.OwnerStatus)
 	clickProjectUI(t, tt, "立即切换至新版服务")
 	drainReading(t, updates, func() bool { return !s.RestartingStaleDaemon && !s.ownerInspecting })
-	if restarts.Load() != 2 {
-		t.Fatal("verified fingerprint did not re-enable switching")
-	}
+	require(t, restarts.Load() == 2, "verified fingerprint did not re-enable switching")
 }
 
 func TestBeta3StaleOwnerRestartPublishesRuntimeAndGraphAssets(t *testing.T) {
 	config, writeConfig := beta3SetupRuntimeConfig(t)
 	writeConfig(false)
 	raw, err := os.ReadFile(config.ConfigFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
 	var updated map[string]any
-	if err := json.Unmarshal(raw, &updated); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, json.Unmarshal(raw, &updated))
 	assets := filepath.Join(t.TempDir(), "new-assets")
 	updated["graph_assets"] = assets
 	raw, err = json.Marshal(updated)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(config.ConfigFile, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoErr(t, err)
+	requireNoErr(t, os.WriteFile(config.ConfigFile, raw, 0600))
 	config.GraphAssets = filepath.Join(t.TempDir(), "old-assets")
 	a := newTestHost(config, nil)
 	s := &a.environment
@@ -750,9 +613,7 @@ func TestBeta3StaleOwnerRestartPublishesRuntimeAndGraphAssets(t *testing.T) {
 	var loaded, reloaded string
 	a.host.RuntimeConfigLoaded = func(config Config) { loaded = config.GraphAssets }
 	a.host.ReloadGraphAssets = func(dir string) {
-		if loaded != assets || a.CurrentConfig().GraphAssets != assets {
-			t.Fatal("graph reload ran before the new runtime config was published")
-		}
+		require(t, !(loaded != assets || a.CurrentConfig().GraphAssets != assets), "graph reload ran before the new runtime config was published")
 		reloaded = dir
 	}
 	a.inspectOwnerRuntimeStatusHook = func(context.Context, string, string) (bootstrap.OwnerRuntimeStatus, error) {
@@ -764,9 +625,7 @@ func TestBeta3StaleOwnerRestartPublishesRuntimeAndGraphAssets(t *testing.T) {
 
 	a.restartStaleRuntimeOwner()
 	nextStartupUpdate(t, updates)()
-	if !s.RuntimeStarted || reloaded != assets {
-		t.Fatalf("restart did not publish the graph asset directory: %q", reloaded)
-	}
+	requiref(t, !(!s.RuntimeStarted || reloaded != assets), "restart did not publish the graph asset directory: %q", reloaded)
 }
 
 func setupLayoutFixture() *testHost {
@@ -792,34 +651,22 @@ func TestFocusedOnboardingHomeGatesIndependentConfigurationActions(t *testing.T)
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	a.navigateOnboarding(onboardingConnect)
-	if a.onboardingPage() != onboardingEnv || tt.HasText("配置记忆提炼") {
-		t.Fatal("configuration allowed before runtime is ready")
-	}
+	require(t, !(a.onboardingPage() != onboardingEnv || tt.HasText("配置记忆提炼")), "configuration allowed before runtime is ready")
 	clickProjectUI(t, tt, "遇到问题")
 	clickProjectUI(t, tt, "查看环境详情")
-	if !s.Details || !tt.HasText("已检测组件路径") {
-		t.Fatal("help menu did not open environment details")
-	}
+	require(t, !(!s.Details || !tt.HasText("已检测组件路径")), "help menu did not open environment details")
 	tt.Key(0, ui.KeyEnter)
-	if s.Busy || a.onboardingPage() != onboardingEnv {
-		t.Fatal("modal Enter escaped into wizard")
-	}
+	require(t, !(s.Busy || a.onboardingPage() != onboardingEnv), "modal Enter escaped into wizard")
 	tt.Key(0, ui.KeyEscape)
-	if s.Details {
-		t.Fatal("Escape did not close environment details")
-	}
+	require(t, !(s.Details), "Escape did not close environment details")
 	s.RuntimeStarted = true
 	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
 	tt.Frame()
 	clickProjectUI(t, tt, "配置记忆提炼")
-	if a.onboardingPage() != onboardingProcess || !tt.HasText("用哪个模型提炼记忆？") {
-		t.Fatalf("model configuration not available directly from home: %v", tt.Texts())
-	}
+	requiref(t, !(a.onboardingPage() != onboardingProcess || !tt.HasText("用哪个模型提炼记忆？")), "model configuration not available directly from home: %v", tt.Texts())
 	clickProjectUI(t, tt, "返回首页")
 	clickProjectUI(t, tt, "连接 Agent")
-	if a.onboardingPage() != onboardingAgents {
-		t.Fatal("agent selection not available directly from home")
-	}
+	require(t, a.onboardingPage() == onboardingAgents, "agent selection not available directly from home")
 }
 
 func TestFocusedOnboardingDoneMotionAndSummary(t *testing.T) {
@@ -843,23 +690,13 @@ func TestFocusedOnboardingDoneMotionAndSummary(t *testing.T) {
 			tt.SetPreferences(ui.Preferences{ReduceMotion: options.reduce})
 			show = true
 			tt.Frame()
-			if options.reduce && tt.FramePending() {
-				t.Fatal("done animation requested another frame under ReduceMotion")
-			}
+			require(t, !(options.reduce && tt.FramePending()), "done animation requested another frame under ReduceMotion")
 			tt.Advance(time.Second)
-			for _, title := range []string{"记忆提炼已启用", "本地记忆服务", "Agent 接入", "pi · tested-model", "1 个待新会话", onboardingRestartHint("pi")} {
-				if !tt.HasText(title) {
-					t.Fatalf("done missing %q: %v", title, tt.Texts())
-				}
-			}
-			if tt.HasText("遇到问题") || tt.HasText("上一步") || tt.FramePending() {
-				t.Fatal("done retained navigation or animation after settling")
-			}
+			assertHasText(t, tt, "记忆提炼已启用", "本地记忆服务", "Agent 接入", "pi · tested-model", "1 个待新会话", onboardingRestartHint("pi"))
+			require(t, !(tt.HasText("遇到问题") || tt.HasText("上一步") || tt.FramePending()), "done retained navigation or animation after settling")
 			fixtureImage(t, tt, "focused-done-"+options.name)
 			tt.Key(0, ui.KeyEnter)
-			if a.initialSetup || a.page != "总览" {
-				t.Fatal("done Enter did not open overview")
-			}
+			require(t, !(a.initialSetup || a.page != "总览"), "done Enter did not open overview")
 		})
 	}
 }
@@ -887,9 +724,7 @@ func TestSettingsEnvironmentShowsLadybugInRuntimeSummary(t *testing.T) {
 			}, 1200, 820)
 			tt.SetDark(appearance.dark)
 			tt.Frame()
-			if !tt.HasText(summary) {
-				t.Fatalf("runtime summary missing %q", summary)
-			}
+			requiref(t, tt.HasText(summary), "runtime summary missing %q", summary)
 			fixtureImage(t, tt, "environment-runtime-"+appearance.name)
 		})
 	}

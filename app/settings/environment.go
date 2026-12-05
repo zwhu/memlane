@@ -131,8 +131,10 @@ func loadEnvironmentOptions(config Config, _ EnvironmentSetupState) (bootstrap.E
 	return opts, nil
 }
 
-func (a *Controller) applyEnvironmentOptions(_ bootstrap.EnvironmentOptions) { a.environment.SelectionLoaded = true }
-func (a *Controller) refreshEnvironment()                                    { a.detectEnvironment(false) }
+func (a *Controller) applyEnvironmentOptions(_ bootstrap.EnvironmentOptions) {
+	a.environment.SelectionLoaded = true
+}
+func (a *Controller) refreshEnvironment() { a.detectEnvironment(false) }
 
 func (a *Controller) refreshEnvironmentAfterFocus() {
 	if a.environment.Loading || a.environment.Busy {

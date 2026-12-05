@@ -92,7 +92,7 @@ var (
 	providerToLabel = map[string]string{"openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Gemini", "custom": "OpenAI 兼容", "ollama": "Ollama"}
 	labelToProvider = map[string]string{"OpenAI": "openai", "Anthropic": "anthropic", "Gemini": "gemini", "OpenAI 兼容": "custom", "Ollama": "ollama"}
 
-	generationValidationPollInterval     = 2 * time.Second
+	generationValidationPollInterval       = 2 * time.Second
 	errGenerationValidationExitUnconfirmed = errors.New("尚未确认验证进程已退出")
 )
 
@@ -134,7 +134,9 @@ func (a *Controller) isDetectedProcessingCLI(kind string) bool {
 		return false
 	}
 	return slices.ContainsFunc(s.Connections.Connections, func(r AgentConnection) bool { return r.Detected && r.Kind == kind }) ||
-		slices.ContainsFunc(a.environment.Hosts, func(h bootstrap.DetectedHost) bool { return h.Detected && h.SupportsProcessingCLI && h.Executable != "" && h.Kind == kind })
+		slices.ContainsFunc(a.environment.Hosts, func(h bootstrap.DetectedHost) bool {
+			return h.Detected && h.SupportsProcessingCLI && h.Executable != "" && h.Kind == kind
+		})
 }
 
 func (a *Controller) hasDetectedProcessingCLI() bool {
@@ -540,7 +542,9 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 		if key != "" {
 			payload["api_key"] = key
 		}
-		var response struct{ Result GenerationRef `json:"result"` }
+		var response struct {
+			Result GenerationRef `json:"result"`
+		}
 		err := client.request(ctx, "PUT", "/v1/generation/profiles/"+url.PathEscape(id), payload, &response)
 		submitted := err == nil
 		key = ""
@@ -603,16 +607,13 @@ func (a *Controller) reviewGenerationSave() {
 	s.Busy = true
 	op := s.SaveOperation
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
 		var receipt struct {
 			Recorded bool          `json:"recorded"`
 			Result   GenerationRef `json:"result"`
 		}
-		var dir GenerationDirectory
-		err := client.request(ctx, "GET", "/v1/generation/operations/"+url.PathEscape(op), nil, &receipt)
+		dir, err := client.getGenerationOperation(op, &receipt, false)
 		if err == nil && receipt.Recorded {
-			err = client.request(ctx, "GET", "/v1/generation", nil, &dir)
+			dir, err = client.getGenerationDirectory(20 * time.Second)
 		}
 		a.dispatch(func() {
 			s.Busy = false
@@ -721,16 +722,15 @@ func (a *Controller) reviewGenerationNext() {
 	s.Busy = true
 	op := s.NextOperation
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
 		var receipt struct {
 			Recorded bool `json:"recorded"`
-			Result   struct{ Next *GenerationRef `json:"next"` } `json:"result"`
+			Result   struct {
+				Next *GenerationRef `json:"next"`
+			} `json:"result"`
 		}
-		var dir GenerationDirectory
-		err := client.request(ctx, "GET", "/v1/generation/operations/"+url.PathEscape(op), nil, &receipt)
+		dir, err := client.getGenerationOperation(op, &receipt, false)
 		if err == nil && receipt.Recorded {
-			err = client.request(ctx, "GET", "/v1/generation", nil, &dir)
+			dir, err = client.getGenerationDirectory(20 * time.Second)
 		}
 		a.dispatch(func() {
 			s.Busy = false
@@ -956,7 +956,9 @@ func (a *Controller) deleteGeneration() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		var reply struct{ Result generationDeletionReceipt `json:"result"` }
+		var reply struct {
+			Result generationDeletionReceipt `json:"result"`
+		}
 		err := client.request(ctx, "POST", "/v1/generation/profiles/"+url.PathEscape(ref.ID)+"/delete",
 			map[string]any{"expected_revision": revision, "operation_id": op.Operation, "profile_revision": ref.Revision}, &reply)
 		var dir GenerationDirectory
