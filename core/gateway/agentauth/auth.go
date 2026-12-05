@@ -96,14 +96,7 @@ func (a *Authenticator) readSecret(path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if len(raw) > maxSecretBytes {
-			return "", domain.ErrForbidden
-		}
-		value := strings.TrimSpace(string(raw))
-		if value == "" {
-			return "", domain.ErrForbidden
-		}
-		return value, nil
+		return secretValue(raw)
 	}
 	return a.cache.Read(path)
 }
@@ -230,9 +223,9 @@ func (c *SecretFileCache) Read(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	value := strings.TrimSpace(string(data))
-	if len(data) > maxSecretBytes || value == "" {
-		return "", domain.ErrForbidden
+	value, err := secretValue(data)
+	if err != nil {
+		return "", err
 	}
 	after, err := f.Stat()
 	if err != nil {
@@ -245,6 +238,14 @@ func (c *SecretFileCache) Read(path string) (string, error) {
 		c.entries[path] = secretFileEntry{info: info, stamp: stamp, value: value}
 	} else {
 		return "", domain.ErrConflict
+	}
+	return value, nil
+}
+
+func secretValue(data []byte) (string, error) {
+	value := strings.TrimSpace(string(data))
+	if len(data) > maxSecretBytes || value == "" {
+		return "", domain.ErrForbidden
 	}
 	return value, nil
 }

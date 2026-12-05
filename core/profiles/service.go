@@ -1,14 +1,20 @@
 package profiles
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 )
@@ -16,6 +22,7 @@ import (
 const (
 	ProtectedDatasetName = "ml-user-profiles"
 	MaxDocumentBytes     = 256 * 1024
+	defaultIdleThreshold = 5 * time.Second
 )
 
 var (
@@ -27,8 +34,18 @@ var (
 	errInterrupted       = errors.New("profile_interrupted")
 )
 
-var sources = []string{"codex", "claude_code", "traex", "antigravity", "pi", "cursor", "trae_ide", "opencode",
-	"manual:chatgpt", "manual:claude", "manual:gemini", "manual:grok", "manual:deepseek"}
+// DefaultPrompt is the built-in profile export prompt.
+var DefaultPrompt = func() string {
+	raw, err := fs.ReadFile(memlane.RuntimeAssets, "engine/prompts/user-profile-export.md")
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}()
+
+var automaticSources = []string{"codex", "claude_code", "traex", "antigravity", "pi"}
+var sources = append(slices.Clone(automaticSources), "cursor", "trae_ide", "opencode",
+	"manual:chatgpt", "manual:claude", "manual:gemini", "manual:grok", "manual:deepseek")
 
 func sourceID(source, method string) string {
 	source = strings.ToLower(strings.TrimSpace(source))
@@ -44,21 +61,14 @@ func sourceID(source, method string) string {
 	return source
 }
 
-func knownSource(source string) bool {
-	for _, id := range sources {
-		if id == source {
-			return true
-		}
-	}
-	return false
-}
+func knownSource(source string) bool { return slices.Contains(sources, source) }
+func canGenerate(source string) bool { return slices.Contains(automaticSources, source) }
 
-func canGenerate(source string) bool {
-	switch source {
-	case "codex", "claude_code", "traex", "antigravity", "pi":
-		return true
+func sourceKind(source string) string {
+	if strings.HasPrefix(source, "manual:") {
+		return "manual"
 	}
-	return false
+	return source
 }
 
 type ProfileStore interface {
@@ -90,7 +100,6 @@ type Service struct {
 
 type operation struct {
 	row             domain.UserProfile
-	progress        Progress
 	cancel          context.CancelFunc
 	cancelRequested bool
 	done            chan struct{}
@@ -100,17 +109,11 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.Store == nil || cfg.Engine == nil {
 		return nil, domain.ErrInvalidArgument
 	}
-	if cfg.Prompt == "" {
-		cfg.Prompt = strings.TrimSpace(DefaultPrompt)
-	}
-	if cfg.DatasetID == "" {
-		cfg.DatasetID = ProtectedDatasetName
-	}
+	cfg.Prompt = cmp.Or(cfg.Prompt, strings.TrimSpace(DefaultPrompt))
+	cfg.DatasetID = cmp.Or(cfg.DatasetID, ProtectedDatasetName)
+	cfg.Runner = cmp.Or(cfg.Runner, Runner(CLIRunner{}))
 	if cfg.IdleThreshold <= 0 {
-		cfg.IdleThreshold = 5 * time.Second
-	}
-	if cfg.Runner == nil {
-		cfg.Runner = CLIRunner{}
+		cfg.IdleThreshold = defaultIdleThreshold
 	}
 	s := &Service{cfg: cfg, active: make(map[string]*operation), slot: make(chan struct{}, 1)}
 	ctx := context.Background()
@@ -130,53 +133,49 @@ func NewService(cfg Config) (*Service, error) {
 	return s, nil
 }
 
+var cancellableStates = []string{"queued", "waiting", "activity", "exited"}
+
 func inFlight(status string) bool {
-	switch status {
-	case "queued", "waiting", "activity", "exited", "saving":
-		return true
-	}
-	return false
+	return status == "saving" || slices.Contains(cancellableStates, status)
 }
 
 func timestamp() float64 { return float64(time.Now().UnixNano()) / float64(time.Second) }
 
 func (s *Service) persist(ctx context.Context, row domain.UserProfile, failure error) error {
 	row.UpdatedAt = timestamp()
-	a := domain.UserProfileAttempt{
-		OperationID: row.OperationID, InstanceID: row.InstanceID, Kind: row.Kind, Method: row.Method,
-		Status: row.Status, DatasetID: row.DatasetID, Document: row.Document, Previous: row.Previous,
-		ContentHash: row.ContentHash, StartedAt: row.StartedAt, UpdatedAt: row.UpdatedAt,
-		ProgressJSON: row.ProgressJSON, ExtraJSON: row.ExtraJSON,
-	}
 	var extra map[string]any
 	if json.Unmarshal([]byte(row.ExtraJSON), &extra) != nil || extra == nil {
 		extra = make(map[string]any)
 	}
-	delete(extra, "error_code")
-	delete(extra, "failure_reason")
-	delete(extra, "failure_detail")
-	delete(extra, "exit_code")
+	for _, key := range []string{"error_code", "failure_reason", "failure_detail", "exit_code"} {
+		delete(extra, key)
+	}
+	a := domain.UserProfileAttempt{
+		OperationID: row.OperationID, InstanceID: row.InstanceID, Kind: row.Kind, Method: row.Method,
+		Status: row.Status, DatasetID: row.DatasetID, Document: row.Document, Previous: row.Previous,
+		ContentHash: row.ContentHash, StartedAt: row.StartedAt, UpdatedAt: row.UpdatedAt,
+		ProgressJSON: row.ProgressJSON,
+	}
 	var progress Progress
 	if json.Unmarshal([]byte(row.ProgressJSON), &progress) == nil {
 		a.ExitCode = progress.ExitCode
 	}
 	if failure != nil {
-		a.ErrorCode = errorCode(failure)
+		a.ErrorCode, _ = profileError(failure)
 		extra["error_code"] = a.ErrorCode
-		var agentErr *AgentFailure
-		if errors.As(failure, &agentErr) {
-			if agentErr.ExitCode != nil {
-				a.ExitCode = agentErr.ExitCode
-			}
-			a.FailureReason = agentErr.Reason
-			extra["exit_code"], extra["failure_reason"] = a.ExitCode, a.FailureReason
-			if detail := SanitizeFailureDetail(agentErr.Detail); detail != "" {
-				extra["failure_detail"] = detail
-			}
+	}
+	if agent, ok := errors.AsType[*AgentFailure](failure); ok {
+		if agent.ExitCode != nil {
+			a.ExitCode = agent.ExitCode
+		}
+		a.FailureReason = agent.Reason
+		extra["exit_code"], extra["failure_reason"] = a.ExitCode, a.FailureReason
+		if detail := SanitizeFailureDetail(agent.Detail); detail != "" {
+			extra["failure_detail"] = detail
 		}
 	}
-	raw, _ := json.Marshal(extra)
-	row.ExtraJSON, a.ExtraJSON = string(raw), string(raw)
+	a.ExtraJSON = marshalJSON(extra)
+	row.ExtraJSON = a.ExtraJSON
 	if strings.TrimSpace(row.OperationID) != "" {
 		if err := s.cfg.Store.UpsertUserProfileAttempt(ctx, a); err != nil {
 			return err
@@ -192,7 +191,9 @@ func (s *Service) begin(ctx context.Context, source, opID, method string) (*oper
 		return nil, false, domain.ErrNotFound
 	}
 	if opID == "" {
-		opID = "profile:" + randomID()
+		var random [16]byte
+		rand.Read(random[:])
+		opID = fmt.Sprintf("profile:%x", random)
 	}
 	if !operationPattern.MatchString(opID) {
 		return nil, false, domain.ErrInvalidArgument
@@ -229,16 +230,12 @@ func (s *Service) begin(ctx context.Context, source, opID, method string) (*oper
 		}
 		return nil, true, replayError(method, old.Status, "")
 	}
-	kind := source
-	if strings.HasPrefix(source, "manual:") {
-		kind = "manual"
-	}
 	previous := old.Document
 	if previous.DataID == "" {
 		previous = old.Previous
 	}
 	op := &operation{done: make(chan struct{}), row: domain.UserProfile{
-		InstanceID: source, Kind: kind, OperationID: opID, Method: method, Status: "queued",
+		InstanceID: source, Kind: sourceKind(source), OperationID: opID, Method: method, Status: "queued",
 		StartedAt: timestamp(), Document: old.Document, Previous: previous, ContentHash: old.ContentHash,
 	}}
 	if err := s.persist(ctx, op.row, nil); err != nil {
@@ -266,9 +263,7 @@ func (s *Service) Import(ctx context.Context, source, opID string) (string, bool
 		return opID, replay, err
 	}
 	id := op.row.OperationID
-	go func() {
-		s.run(context.WithoutCancel(ctx), op, "")
-	}()
+	go s.run(context.WithoutCancel(ctx), op, "")
 	return id, false, nil
 }
 
@@ -284,7 +279,7 @@ func (s *Service) Manual(ctx context.Context, source, opID, body string) error {
 	return s.run(ctx, op, body)
 }
 
-func (s *Service) requestCancel(op *operation) {
+func (op *operation) requestCancel() {
 	op.cancelRequested = true
 	if op.cancel != nil {
 		op.cancel()
@@ -295,10 +290,10 @@ func (s *Service) Cancel(_ context.Context, source, opID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	op := s.active[sourceID(source, "agent")]
-	if op == nil || !inFlight(op.row.Status) || op.row.Status == "saving" || (opID != "" && opID != op.row.OperationID) {
+	if op == nil || !slices.Contains(cancellableStates, op.row.Status) || (opID != "" && opID != op.row.OperationID) {
 		return ErrCancelUnavailable
 	}
-	s.requestCancel(op)
+	op.requestCancel()
 	return nil
 }
 
@@ -307,8 +302,8 @@ func (s *Service) Close(ctx context.Context) error {
 	s.closed = true
 	var pending []chan struct{}
 	for _, op := range s.active {
-		if inFlight(op.row.Status) && op.row.Status != "saving" {
-			s.requestCancel(op)
+		if slices.Contains(cancellableStates, op.row.Status) {
+			op.requestCancel()
 		}
 		pending = append(pending, op.done)
 	}

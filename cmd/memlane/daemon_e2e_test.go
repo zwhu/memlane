@@ -21,6 +21,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/engine/native"
+	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/agents/bridge"
@@ -49,7 +50,7 @@ func TestLiveGoNativeGatewayE2E(t *testing.T) {
 		finished <- serveDaemon(daemonCtx, runtimeConfig{
 			Engine: "native", Path: filepath.Join(storage, "runtime.json"),
 			ExplicitStore: storage, ExplicitGateway: base, ManagementTokenFile: managementFile,
-		}, false, io.Discard)
+		}, io.Discard)
 	}()
 	stopped := false
 	defer func() {
@@ -171,16 +172,15 @@ func TestUnifiedStartupReadsSharedStore(t *testing.T) {
 	const dataset = "11111111-1111-4111-8111-111111111111"
 	require(t, db.UpsertProject(ctx, domain.Project{ID: "project", Name: "Project", DatasetID: dataset}))
 	const management = "shared-store-startup-test-management-token"
-	stack, err := MountGatewayStack(StackConfig{Store: db, ManagementToken: management, AgentTokens: map[string]string{"agent": "test-agent-secret"},
-		Native: &native.Config{StorePath: dir}})
+	stack, err := MountGatewayStack(StackConfig{Native: &native.Config{StorePath: dir}, Config: gateway.Config{Store: db, ManagementToken: management, AgentTokens: map[string]string{"agent": "test-agent-secret"}}})
 	require(t, err)
-	defer func() { require(t, stack.EngineCloser.Close()) }()
+	defer func() { require(t, stack.Engine.Close()) }()
 	defer func() { require(t, stack.Profiles.Close(ctx)) }()
 	defer func() { require(t, stack.Gateway.Shutdown(ctx)) }()
 
 	// A managed dataset can be registered before native ingestion provisions it.
 	require(t, stack.Gateway.ApplyActiveGeneration(ctx))
-	adapter := stack.EngineCloser.(*native.Engine)
+	adapter := stack.Engine
 	scope := engine.Scope{DatasetID: dataset}
 	_, err = adapter.Ingest(ctx, engine.IngestRequest{
 		Scope: scope, Kind: engine.IngestKindDocument, Content: "Imported knowledge",
@@ -276,6 +276,21 @@ func liveRequest(t *testing.T, ctx context.Context, client *http.Client, base, m
 	var out map[string]any
 	require(t, json.Unmarshal(raw, &out))
 	return out
+}
+
+func testGatewayRequest(t *testing.T, handler http.Handler, method, path, token, body string, want int) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != want {
+		t.Fatalf("%s %s = %d %s, want %d", method, path, rec.Code, rec.Body, want)
+	}
+	return rec
 }
 
 func asObject(t *testing.T, value any) map[string]any {
@@ -494,14 +509,13 @@ done
 		ExplicitStore:       storeRoot,
 		ExplicitGateway:     "http://" + gwAddr,
 		ManagementTokenFile: mgmtTokenFile,
-		raw:                 []byte(`{}`),
 	}
 	pr, pw := io.Pipe()
 	daemonCtx, stopDaemon := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() {
 		defer pw.Close()
-		done <- serveDaemon(daemonCtx, cfg, false, pw)
+		done <- serveDaemon(daemonCtx, cfg, pw)
 	}()
 
 	ready := make(chan struct{})

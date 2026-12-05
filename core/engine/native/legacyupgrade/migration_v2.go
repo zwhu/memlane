@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 func readStoreSchema(ctx context.Context, tx *sql.Tx) (version int, empty bool, err error) {
@@ -58,7 +59,7 @@ func upgradeSchema(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	return finishTx(tx, func(tx *sql.Tx) error {
+	return sqliteutil.FinishTx(tx, func(tx *sql.Tx) error {
 		version, empty, err := readStoreSchema(ctx, tx)
 		if err != nil || version == schemaVersion {
 			return err
@@ -66,29 +67,23 @@ func upgradeSchema(ctx context.Context, db *sql.DB) error {
 		switch {
 		case version == 7:
 			return migrateV7ToV8(ctx, tx)
-		case version == 6:
-			// The only change is the private session work journal applied below.
-		case version == 5:
-			err = migrateV5ToV6(ctx, tx)
-		case version == 4:
-			if err = migrateV4ToV5(ctx, tx); err == nil {
-				err = migrateV5ToV6(ctx, tx)
-			}
-		case version == 3 || version == 2:
-			if err = migrateV3ToV4(ctx, tx); err == nil {
-				if err = migrateV4ToV5(ctx, tx); err == nil {
-					err = migrateV5ToV6(ctx, tx)
-				}
-			}
 		case empty:
 			return fmt.Errorf("%w: empty native schema", engine.ErrConflict)
-		default:
-			if err = migrateLegacySchema(ctx, tx); err == nil {
-				err = finishGraphLexicalMigration(ctx, tx)
+		case version < 2:
+			if err := migrateLegacySchema(ctx, tx); err != nil {
+				return err
 			}
-		}
-		if err != nil {
-			return err
+			if err := finishGraphLexicalMigration(ctx, tx); err != nil {
+				return err
+			}
+		default:
+			for _, step := range []func(context.Context, *sql.Tx) error{
+				migrateV3ToV4, migrateV4ToV5, migrateV5ToV6,
+			}[max(0, version-3):] {
+				if err := step(ctx, tx); err != nil {
+					return err
+				}
+			}
 		}
 		if _, err := tx.ExecContext(ctx, sessionWorkSQL); err != nil {
 			return fmt.Errorf("install native session work journal: %w", err)
@@ -227,13 +222,7 @@ SELECT c.id,c.dataset_id,c.document_id,c.raw_entry_id,c.kind,c.chunk_index,c.tit
 FROM _mig_chunks c
 WHERE c.kind <> 'code' AND c.dataset_id IN (SELECT id FROM datasets);
 
--- Explicit inserts restore max(id). Also keep a higher historical sequence when
--- the last allocated row was deleted, including when no chunks survive.
-UPDATE main.sqlite_sequence SET seq=(SELECT seq FROM _mig_chunk_sequence)
-WHERE name='chunks' AND seq<(SELECT seq FROM _mig_chunk_sequence);
-INSERT INTO main.sqlite_sequence(name,seq)
-SELECT 'chunks',seq FROM _mig_chunk_sequence
-WHERE NOT EXISTS(SELECT 1 FROM main.sqlite_sequence WHERE name='chunks');
+` + restoreChunkSequenceSQL + `
 
 INSERT INTO model_handoffs(operation_id,config_digest,model_digest,output_language,status,error_message,started_at,finished_at)
 SELECT operation_id,config_digest,model_digest,output_language,status,error_message,started_at,finished_at
@@ -264,4 +253,14 @@ INSERT INTO file_scan_runs(scan_id,dataset_id,root_id,generation,phase,scanned_c
 SELECT scan_id,dataset_id,root_id,generation,phase,scanned_count,added_count,updated_count,
     deleted_count,skipped_count,error_dirs_json,started_at,finished_at
 FROM _mig_file_scan_runs;
+`
+
+const restoreChunkSequenceSQL = `
+-- Explicit inserts restore max(id). Also keep a higher historical sequence when
+-- the last allocated row was deleted, including when no chunks survive.
+UPDATE main.sqlite_sequence SET seq=(SELECT seq FROM _mig_chunk_sequence)
+WHERE name='chunks' AND seq<(SELECT seq FROM _mig_chunk_sequence);
+INSERT INTO main.sqlite_sequence(name,seq)
+SELECT 'chunks',seq FROM _mig_chunk_sequence
+WHERE NOT EXISTS(SELECT 1 FROM main.sqlite_sequence WHERE name='chunks');
 `

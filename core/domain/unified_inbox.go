@@ -15,11 +15,8 @@ func (s *Store) ClaimNextInboxItem(ctx context.Context) (CaptureInboxItem, error
 }
 
 func (s *Store) ClaimNextInboxItemExcludingDatasets(ctx context.Context, excluded []string) (CaptureInboxItem, error) {
-	return s.claimUnifiedInbox(ctx, excluded, false, false, false)
-}
-
-func (s *Store) claimUnifiedInbox(ctx context.Context, datasets []string, include, fast, allowDeferredQA bool) (p CaptureInboxItem, err error) {
-	ids, err := json.Marshal(datasets)
+	var p CaptureInboxItem
+	ids, err := json.Marshal(excluded)
 	if err != nil {
 		return p, err
 	}
@@ -29,13 +26,11 @@ func (s *Store) claimUnifiedInbox(ctx context.Context, datasets []string, includ
 			meta_json=json_set(meta_json,'$.capture_attempts',coalesce(json_extract(meta_json,'$.capture_attempts'),0)+1)
 			WHERE row_id=(SELECT row_id FROM messages WHERE task_id IS NOT NULL AND capture_phase='pending'
 			AND archive_state<>'deleted' AND extract_result_unknown=0 AND `+unifiedInboxActiveProject+`
-			AND ?=EXISTS(SELECT 1 FROM json_each(?) WHERE memlane_catalog_identity(value)=memlane_catalog_identity(messages.dataset_id))
-			AND (NOT ? OR kind='capture_trace' OR (? AND kind='capture_qa' AND
-				coalesce(json_extract(payload_json,'$.extract_mode'),'') IN ('deferred','session')))
-			ORDER BY event_at,row_id LIMIT 1) RETURNING `+unifiedInboxCols, now, include, string(ids), fast, allowDeferredQA))
+			AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE memlane_catalog_identity(value)=memlane_catalog_identity(messages.dataset_id))
+			ORDER BY event_at,row_id LIMIT 1) RETURNING `+unifiedInboxCols, now, string(ids)))
 		return err
 	})
-	return
+	return p, err
 }
 
 func (s *Store) RetryInboxItem(ctx context.Context, id string) (out CaptureInboxItem, err error) {
@@ -84,21 +79,16 @@ func (s *Store) CaptureDocumentID(ctx context.Context, id string) (doc string, e
 }
 
 func (s *Store) ConfirmCaptureStored(ctx context.Context, item CaptureInboxItem, entry, doc string) error {
-	return s.confirmUnifiedCapture(ctx, item, entry, doc, false)
-}
-
-func (s *Store) confirmUnifiedCapture(ctx context.Context, item CaptureInboxItem, entry, doc string, handoff bool) error {
 	if err := requireIDs(item.ID, entry); err != nil {
 		return err
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET capture_phase='saved',entry_id=?,updated_at=?,
-			extract_phase=CASE WHEN ? AND extract_phase='awaiting_capture' THEN 'queued' ELSE extract_phase END,
 			meta_json=json_set(meta_json,'$.document_id',?)
 			WHERE task_id=? AND project_id=? AND dataset_id=? AND agent_id=? AND capture_phase='claimed'
 			AND coalesce(json_extract(meta_json,'$.capture_attempts'),0)=? AND archive_state<>'deleted'
 			AND (entry_id='' OR entry_id=?) AND `+unifiedInboxActiveProject,
-			entry, NowUTCMicro(), handoff, doc, item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.Attempts, entry))
+			entry, NowUTCMicro(), doc, item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.Attempts, entry))
 	})
 }
 

@@ -7,11 +7,14 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
 type dayBucket struct {
@@ -239,8 +242,7 @@ func (s *Server) recallEvents(w http.ResponseWriter, r *http.Request) {
 	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		return out.loadRecall(ctx, tx, parseLimit(r.URL.Query().Get("limit"), 20, 100))
 	})
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"items": out.RecallEvents, "more": out.RecallEventsMore})
@@ -250,8 +252,7 @@ func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
 	dataset, doc := q.Get("dataset_id"), q.Get("document_id")
-	if err := s.managedDataset(ctx, dataset); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.managedDataset(ctx, dataset)) {
 		return
 	}
 	type count struct {
@@ -279,8 +280,7 @@ func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
 		})
 		return err
 	})
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if r.Pattern == "GET /v1/knowledge/recall-counts" {
@@ -316,8 +316,7 @@ func (s *Server) projectViews(ctx context.Context) ([]projectView, error) {
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	views, err := s.projectViews(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	out := overviewSnapshot{Generation: catalogGeneration, LocalTZName: localZone(time.Now()), Projects: make([]projectSummary, 0, len(views)),
@@ -330,8 +329,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	if common, err := s.store.GetCommonConfig(ctx); err == nil {
 		out.Common = &projectSummary{ProjectID: common.ID, Name: common.Name, DatasetID: common.DatasetID}
-		if err := catalogCounts(ctx, s.store.Reader(), common.DatasetID, out.Common); err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, catalogCounts(ctx, s.store.Reader(), common.DatasetID, out.Common)) {
 			return
 		}
 		out.TotalKnowledge += out.Common.KnowledgeCount
@@ -343,8 +341,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	days := parseLimit(r.URL.Query().Get("days"), 365, 3650)
 	heatmap, err := s.store.MemoryHeatmap(ctx, now.AddDate(0, 0, 1-days).Format(time.DateOnly), now.AddDate(0, 0, 1).Format(time.DateOnly))
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	for day, count := range heatmap {
@@ -365,8 +362,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(out.DayBuckets, func(i, j int) bool { return out.DayBuckets[i].Day < out.DayBuckets[j].Day })
 	recent, err := s.store.ListMemoryPage(ctx, "recent", "", nil, parseLimit(r.URL.Query().Get("recent_limit"), 20, 50))
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	projects := make(map[string]string, len(views))
@@ -381,20 +377,193 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 			out.RecentItems = append(out.RecentItems, catalogItemFromMemory(project, row))
 		}
 	}
-	err = snapshotDB(ctx, s.store.Reader(), func(tx *sql.Tx) error {
+	err = snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		if err := backfillCatalogItemAgents(ctx, tx, out.RecentItems); err != nil {
 			return err
 		}
 		return out.loadRecall(ctx, tx, parseLimit(r.URL.Query().Get("recall_limit"), 20, 50))
 	})
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	out.Inbox, err = s.inbox.Summary(ctx, "")
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	writeJSON(w, 200, out)
+}
+
+func (s *Server) listPipelineRuns(w http.ResponseWriter, r *http.Request) {
+	reader, _ := s.cfg.Engine.(engine.ActivityReader)
+	if reader == nil {
+		writeError(w, http.StatusServiceUnavailable, "activity_reader_unavailable", "engine activity reader unavailable")
+		return
+	}
+	ctx := r.Context()
+	q := r.URL.Query()
+	datasetID := strings.TrimSpace(q.Get("dataset_id"))
+	limit := parseLimit(q.Get("limit"), 100, 500)
+	offset, err := parseNonNegativeInt(strings.TrimSpace(q.Get("offset")))
+	if err != nil || offset > 100000 {
+		writeError(w, http.StatusBadRequest, "invalid_offset", "offset must be between 0 and 100000")
+		return
+	}
+
+	var allowed []string
+	if datasetID != "" {
+		if err := s.managedDataset(ctx, datasetID); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	} else {
+		allowed, err = s.allManagedDatasetIDs(ctx)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	}
+
+	runs, err := reader.ListPipelineRuns(ctx, engine.PipelineRunsQuery{
+		DatasetID:         datasetID,
+		AllowedDatasetIDs: allowed,
+		Limit:             limit,
+		Offset:            offset,
+	})
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	if runs == nil {
+		runs = []engine.PipelineRun{}
+	}
+	writeJSON(w, http.StatusOK, runs)
+}
+
+func (s *Server) allManagedDatasetIDs(ctx context.Context) ([]string, error) {
+	projects, err := s.store.ListProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(projects)+1)
+	for _, p := range projects {
+		if p.DatasetID != "" && !recall.IsProtectedProject(p) {
+			ids = append(ids, p.DatasetID)
+		}
+	}
+	common, err := s.store.GetCommonConfig(ctx)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return nil, err
+	}
+	if common.DatasetID != "" {
+		ids = append(ids, common.DatasetID)
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids), nil
+}
+
+type firstMemoryProgress struct {
+	State     string `json:"state"`
+	ProjectID string `json:"project_id,omitempty"`
+	DatasetID string `json:"dataset_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	UserID    string `json:"user_id,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	DocID     string `json:"doc_id,omitempty"`
+}
+
+func (s *Server) firstMemory(w http.ResponseWriter, r *http.Request) {
+	since, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("since"))
+	if err != nil || since.IsZero() {
+		writeDomainError(w, domain.ErrInvalidArgument)
+		return
+	}
+	var progress firstMemoryProgress
+	err = snapshot(r.Context(), s.store, func(tx *sql.Tx) error {
+		return progress.read(r.Context(), tx, since)
+	})
+	if writeDomainError(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, progress)
+}
+
+const onboardingQA = `m.kind='capture_qa' AND m.archive_state='available'
+AND m.auxiliary_kind='' AND coalesce(json_extract(m.meta_json,'$.archive_subagent_role'),'')=''
+AND coalesce(json_extract(m.meta_json,'$.archive_parent_id'),'')=''
+AND m.agent_id<>'' AND m.user_id<>'' AND m.session_id<>''`
+
+const captureAdmissionAt = `coalesce(nullif(json_extract(m.meta_json,'$.capture_created_at'),''),m.event_at)`
+
+func (p *firstMemoryProgress) read(ctx context.Context, tx *sql.Tx, since time.Time) error {
+	// The claim index narrows each status to the onboarding time window. Use
+	// admission time, not the host-supplied event timestamp or the last retry.
+	var created string
+	err := tx.QueryRowContext(ctx, `SELECT project.id,project.dataset_id,m.session_id,m.user_id,m.agent_id,`+captureAdmissionAt+`
+		FROM messages m JOIN projects project ON project.id=m.project_id AND project.dataset_id=m.dataset_id
+		WHERE `+onboardingQA+` AND project.kind='project' AND project.status='active' AND project.is_protected=0
+		AND m.capture_phase<>'cancelled_project_removed' AND memlane_v30_sort(`+captureAdmissionAt+`)<=?
+		ORDER BY memlane_v30_sort(`+captureAdmissionAt+`) DESC,m.row_id LIMIT 1`, -since.UnixNano()).
+		Scan(&p.ProjectID, &p.DatasetID, &p.SessionID, &p.UserID, &p.AgentID, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		p.State = "waiting_session"
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// An earlier session can finish without producing knowledge. Look for the
+	// earliest published, readable lesson across all new captures before
+	// falling back to the first session's own extraction receipts.
+	err = p.readFirstLesson(ctx, tx, since)
+	if err == nil {
+		p.State = "ready"
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	// A session's work can span several batches. Retain the exact archive
+	// identity when checking activity, including after a second host connects.
+	err = tx.QueryRowContext(ctx, `SELECT CASE
+	WHEN MAX(extract_result_unknown OR capture_phase='historical_unknown') THEN 'unknown'
+	WHEN MAX(extract_phase IN ('claimed','dispatched','engine_waiting','engine_started')) THEN 'processing'
+	WHEN MAX(extract_phase IN ('queued','debouncing','retry_backoff')) THEN 'queued'
+	WHEN MAX(extract_phase IN ('failed_permanent','paused_config_error')) THEN 'failed'
+	WHEN MAX(capture_phase='failed') THEN 'capture_failed'
+	WHEN MAX(extract_phase IN ('succeeded','reviewed_empty','in_session_committed')) THEN 'finished'
+	ELSE 'captured' END
+	FROM messages m WHERE `+onboardingQA+` AND m.session_id=? AND m.user_id=? AND m.agent_id=?
+	AND m.project_id=? AND memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(?) AND memlane_v30_sort(`+captureAdmissionAt+`)<=memlane_v30_sort(?)`,
+		p.SessionID, p.UserID, p.AgentID, p.ProjectID, p.DatasetID, created).Scan(&p.State)
+	if err != nil {
+		return err
+	}
+
+	if p.State == "finished" {
+		p.State = "no_memory"
+	}
+	return nil
+}
+
+func (p *firstMemoryProgress) readFirstLesson(ctx context.Context, tx *sql.Tx, since time.Time) error {
+	return tx.QueryRowContext(ctx, `SELECT project.id,d.dataset_id,d.session_id,qa.user_id,qa.agent_id,d.id
+	FROM projects project JOIN memories d ON d.dataset_id=project.dataset_id
+	JOIN messages qa ON qa.row_id=(
+		SELECT m.row_id FROM messages m WHERE `+onboardingQA+`
+		AND m.project_id=project.id AND m.dataset_id=d.dataset_id AND m.session_id=d.session_id
+		AND m.capture_phase='saved' AND m.entry_id<>''
+		AND memlane_v30_sort(`+captureAdmissionAt+`)<=?1
+		AND memlane_v30_sort(`+captureAdmissionAt+`)>=memlane_v30_sort(d.created_at)
+		AND (json_array_length(d.source_message_ids_json)=0 OR EXISTS (
+			SELECT 1 FROM json_each(d.source_message_ids_json) WHERE value=m.entry_id))
+		ORDER BY m.row_id LIMIT 1)
+	WHERE project.kind='project' AND project.status='active' AND project.is_protected=0
+	AND d.kind IN ('memory','direct') AND d.lifecycle_state IN ('active','stale')
+	AND memlane_v30_sort(d.created_at)<=?1 AND d.session_id<>''
+	AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.dataset_id=d.dataset_id AND other.session_id=d.session_id
+		AND other.kind IN ('capture_qa','capture_trace') AND other.agent_id<>'' AND other.user_id<>''
+		AND (other.agent_id<>qa.agent_id OR other.user_id<>qa.user_id))
+	ORDER BY memlane_v30_sort(d.created_at) DESC,d.id LIMIT 1`, -since.UnixNano()).
+		Scan(&p.ProjectID, &p.DatasetID, &p.SessionID, &p.UserID, &p.AgentID, &p.DocID)
 }

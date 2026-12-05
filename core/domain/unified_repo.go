@@ -273,40 +273,25 @@ func unbindUnifiedProject(ctx context.Context, tx *sql.Tx, id, dataset, now stri
 }
 
 func removeUnifiedBindings(ctx context.Context, tx *sql.Tx, id, dataset, now string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT ref_id,coalesce(json_extract(payload_json,'$.session_id'),'') FROM ops_records
-		WHERE kind='session_binding' AND json_extract(payload_json,'$.project_id')=?`, id)
+	bindings, err := readGatewayRows(ctx, tx, `SELECT ref_id,coalesce(json_extract(payload_json,'$.session_id'),'') FROM ops_records
+  WHERE kind='session_binding' AND json_extract(payload_json,'$.project_id')=?`, readGatewayPair, id)
 	if err != nil {
 		return err
 	}
-	type binding struct{ key, session string }
-	var bindings []binding
-	for rows.Next() {
-		var b binding
-		if err := rows.Scan(&b.key, &b.session); err != nil {
-			rows.Close()
-			return err
-		}
-		bindings = append(bindings, b)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
 	for _, b := range bindings {
-		if b.session == "" {
-			b.session = SessionIDForBindingKey(b.key)
+		bindingKey, session := b[0], b[1]
+		if session == "" {
+			session = SessionIDForBindingKey(bindingKey)
 		}
-		for _, key := range []string{b.key, b.session} {
+		for _, key := range []string{bindingKey, session} {
 			if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
 				VALUES('unbound:binding:'||json_array(?,?,?),'removed_binding',?,?,?,'archived',json_object('project_id',?,'removed_at',?),?,?)
 				ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>''
-				DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at`, dataset, b.session, key, dataset, b.session, key, id, now, now, now); err != nil {
+				DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at`, dataset, session, key, dataset, session, key, id, now, now, now); err != nil {
 				return err
 			}
 		}
-		if err := execSQL(ctx, tx, `DELETE FROM ops_records WHERE kind='session_binding' AND scope_id='' AND subject_id='' AND ref_id=?`, b.key); err != nil {
+		if err := execSQL(ctx, tx, `DELETE FROM ops_records WHERE kind='session_binding' AND scope_id='' AND subject_id='' AND ref_id=?`, bindingKey); err != nil {
 			return err
 		}
 	}
@@ -487,22 +472,13 @@ func (s *UnifiedStore) ListMemoryPage(ctx context.Context, view, dataset string,
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.Reader().QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []UnifiedMemoryPageRow
-	for rows.Next() {
+	return readGatewayRows(ctx, s.Reader(), query, func(row scanner) (UnifiedMemoryPageRow, error) {
 		var r UnifiedMemoryPageRow
-		if err := rows.Scan(&r.DatasetID, &r.ID, &r.Kind, &r.Title, &r.LifecycleState, &r.EffectiveDate, &r.SortKey, &r.RecallTotal,
+		err := row.Scan(&r.DatasetID, &r.ID, &r.Kind, &r.Title, &r.LifecycleState, &r.EffectiveDate, &r.SortKey, &r.RecallTotal,
 			&r.DocName, &r.DocLabel, &r.Category, &r.CommonCategory, &r.ContentHash, &r.SessionID, &r.AgentID, &r.AgentKind, &r.CreatedAt,
-			&r.UpdatedAt, &r.LessonType, &r.StateKey); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+			&r.UpdatedAt, &r.LessonType, &r.StateKey)
+		return r, err
+	}, args...)
 }
 
 func unifiedMemoryPageSQL(view, dataset string, after *UnifiedPageCursor, limit int) (string, []any, error) {
@@ -574,20 +550,11 @@ func (s *UnifiedStore) ListSessionPage(ctx context.Context, dataset, parent stri
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.Reader().QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []UnifiedSessionPageRow
-	for rows.Next() {
+	return readGatewayRows(ctx, s.Reader(), query, func(row scanner) (UnifiedSessionPageRow, error) {
 		r := UnifiedSessionPageRow{UnifiedPageCursor: UnifiedPageCursor{DatasetID: dataset}}
-		if err := rows.Scan(&r.ID, &r.UserID, &r.AgentID, &r.SortKey, &r.Title, &r.ParentID, &r.RootID, &r.Depth, &r.ChildCount); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+		err := row.Scan(&r.ID, &r.UserID, &r.AgentID, &r.SortKey, &r.Title, &r.ParentID, &r.RootID, &r.Depth, &r.ChildCount)
+		return r, err
+	}, args...)
 }
 
 func unifiedSessionPageSQL(dataset, parent string, after *UnifiedPageCursor, limit int) (string, []any, error) {

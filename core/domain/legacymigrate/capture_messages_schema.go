@@ -6,18 +6,12 @@ import (
 	"fmt"
 )
 
-const captureMessagesDDL = `
-CREATE TABLE IF NOT EXISTS capture_messages (
- message_row_id INTEGER PRIMARY KEY,
- id TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', dataset_id TEXT NOT NULL,
- agent_id TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL, message_id TEXT NOT NULL,
- capture_key TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', payload_sha256 TEXT NOT NULL DEFAULT '',
- kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', entry_id TEXT DEFAULT '', baseline_count INTEGER,
+const captureReceiptFields = `
  receipt_status TEXT NOT NULL DEFAULT '' CHECK(receipt_status IN ('','pending','saved')),
  receipt_updated_at TEXT NOT NULL DEFAULT '', document_id TEXT NOT NULL DEFAULT '',
- status TEXT NOT NULL DEFAULT '' CHECK(status IN ('','pending','processing','succeeded','failed','unconfirmed','cancelled_project_removed')),
- last_error TEXT NOT NULL DEFAULT '', last_error_at TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
- created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+`
+
+const captureExtractionFields = `
  capture_phase TEXT NOT NULL DEFAULT 'historical_unknown' CHECK(capture_phase IN
  ('historical_unknown','pending','claimed','saved','failed','cancelled_project_removed')),
  capture_phase_at TEXT NOT NULL DEFAULT '',
@@ -35,6 +29,20 @@ CREATE TABLE IF NOT EXISTS capture_messages (
  session_end_phase TEXT NOT NULL DEFAULT 'historical_unknown',
  extract_target TEXT NOT NULL DEFAULT '' CHECK(extract_target IN ('','message','session','session_end')),
  legacy_task_aliases TEXT NOT NULL DEFAULT '[]',
+`
+
+const captureMessagesDDL = `
+CREATE TABLE IF NOT EXISTS capture_messages (
+ message_row_id INTEGER PRIMARY KEY,
+ id TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', dataset_id TEXT NOT NULL,
+ agent_id TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL, message_id TEXT NOT NULL,
+ capture_key TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', payload_sha256 TEXT NOT NULL DEFAULT '',
+ kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', entry_id TEXT DEFAULT '', baseline_count INTEGER,
+` + captureReceiptFields + `
+ status TEXT NOT NULL DEFAULT '' CHECK(status IN ('','pending','processing','succeeded','failed','unconfirmed','cancelled_project_removed')),
+ last_error TEXT NOT NULL DEFAULT '', last_error_at TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+` + captureExtractionFields + `
  CHECK (capture_key<>'' OR id<>''),
  CHECK (receipt_status<>'saved' OR capture_phase='saved')
 );

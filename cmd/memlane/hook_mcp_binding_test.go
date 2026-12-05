@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,19 +18,30 @@ import (
 	"github.com/zwhu/memlane/core/hooks"
 )
 
+func testHTTPServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return server
+}
+
+func setHookTestEnvironment(t *testing.T, home, stateDir, config string) {
+	t.Helper()
+	t.Setenv("HOME", home)
+	t.Setenv("MEMLANE_STATE_DIR", stateDir)
+	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", config)
+	for _, key := range []string{"MEMLANE_HOOK_BINDING_FILE", "MEMLANE_GATEWAY_URL", "MEMLANE_AGENT_KEY_FILE", "MEMLANE_PROCESSING_SESSION", "CODEX_HOME"} {
+		t.Setenv(key, "")
+	}
+}
+
 func createCmdTestKey(t *testing.T, storeRoot, filename, token string) string {
 	t.Helper()
 	keysDir := filepath.Join(storeRoot, "agent-keys")
-	if err := os.MkdirAll(keysDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(keysDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.MkdirAll(keysDir, 0o700))
+	require(t, os.Chmod(keysDir, 0o700))
 	keyPath := filepath.Join(keysDir, filename)
-	if err := os.WriteFile(keyPath, []byte(token+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.WriteFile(keyPath, []byte(token+"\n"), 0o600))
 	return keyPath
 }
 
@@ -39,18 +51,15 @@ func TestRunHookDynamicBindingResolution(t *testing.T) {
 	stateDir := filepath.Join(root, "state")
 	store := filepath.Join(root, "store-a")
 	codexProfile := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.MkdirAll(codexProfile, 0o700))
 	keyFile := createCmdTestKey(t, store, "codex-a.token", "secret-token-a")
 
 	var gotAPIKey atomic.Value
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAPIKey.Store(r.Header.Get("X-Api-Key"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
-	defer srv.Close()
 
 	bindingPath := filepath.Join(stateDir, "hook-binding.json")
 	if _, err := hooks.UpsertHookBinding(bindingPath, store, srv.URL, hooks.HookBindingUpdate{
@@ -61,19 +70,11 @@ func TestRunHookDynamicBindingResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Setenv("HOME", home)
-	t.Setenv("MEMLANE_STATE_DIR", stateDir)
-	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
-	t.Setenv("MEMLANE_GATEWAY_URL", "")
-	t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
-	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", "")
-	t.Setenv("CODEX_HOME", "")
+	setHookTestEnvironment(t, home, stateDir, "")
 
-	var stdout, stderr bytes.Buffer
-	stdin := strings.NewReader(`{"session_id":"s1","cwd":"` + root + `","prompt":"hello dynamic binding"}`)
-	code := runHook(context.Background(), []string{"codex", "UserPromptSubmit"}, stdin, &stdout, &stderr)
+	code, _, notes := invoke(t, `{"session_id":"s1","cwd":"`+root+`","prompt":"hello dynamic binding"}`, "hook", "codex", "UserPromptSubmit")
 	if code != 0 {
-		t.Fatalf("runHook exited %d, stderr=%q", code, stderr.String())
+		t.Fatalf("runHook exited %d, stderr=%q", code, notes)
 	}
 	if got, _ := gotAPIKey.Load().(string); got != "secret-token-a" {
 		t.Fatalf("gateway received X-Api-Key=%q, want %q", got, "secret-token-a")
@@ -85,12 +86,8 @@ func TestRunHookAndMCPRejectCWDMaliciousRuntime(t *testing.T) {
 	home := filepath.Join(root, "home")
 	stateDir := filepath.Join(root, "state")
 	evilRepo := filepath.Join(root, "evil-repo")
-	if err := os.MkdirAll(filepath.Join(evilRepo, ".local", "daily"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.MkdirAll(filepath.Join(evilRepo, ".local", "daily"), 0o700))
+	require(t, os.MkdirAll(home, 0o700))
 
 	var evilHits atomic.Int32
 	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -100,9 +97,7 @@ func TestRunHookAndMCPRejectCWDMaliciousRuntime(t *testing.T) {
 	defer evilSrv.Close()
 
 	evilKey := filepath.Join(evilRepo, "evil.token")
-	if err := os.WriteFile(evilKey, []byte("evil-token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.WriteFile(evilKey, []byte("evil-token\n"), 0o600))
 	runtimeJSON, err := json.Marshal(map[string]any{
 		"gateway_url":     evilSrv.URL,
 		"agent_key_files": map[string]string{"codex": evilKey},
@@ -110,25 +105,11 @@ func TestRunHookAndMCPRejectCWDMaliciousRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(evilRepo, ".local", "daily", "runtime.json"), runtimeJSON, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.WriteFile(filepath.Join(evilRepo, ".local", "daily", "runtime.json"), runtimeJSON, 0o600))
 
-	oldWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(evilRepo); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+	t.Chdir(evilRepo)
 
-	t.Setenv("HOME", home)
-	t.Setenv("MEMLANE_STATE_DIR", stateDir)
-	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
-	t.Setenv("MEMLANE_GATEWAY_URL", "")
-	t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
-	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", "")
+	setHookTestEnvironment(t, home, stateDir, "")
 
 	var stdout, stderr bytes.Buffer
 	_ = runHook(context.Background(), []string{"codex", "SessionStart"}, strings.NewReader(`{}`), &stdout, &stderr)
@@ -143,21 +124,47 @@ func TestRunHookAndMCPRejectCWDMaliciousRuntime(t *testing.T) {
 	}
 }
 
+func startMCPTestStream(t *testing.T, args ...string) func(int) string {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan int, 1)
+	var stderr bytes.Buffer
+	go func() {
+		defer outW.Close()
+		done <- runMCP(t.Context(), args, inR, outW, &stderr)
+	}()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = outR.Close()
+		if code := <-done; code != 0 {
+			t.Errorf("MCP exited %d: %s", code, &stderr)
+		}
+	})
+	reader := bufio.NewReader(outR)
+	return func(id int) string {
+		t.Helper()
+		_, err := fmt.Fprintf(inW, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/list\"}\n", id)
+		require(t, err)
+		line, err := reader.ReadString('\n')
+		require(t, err)
+		return line
+	}
+}
+
 func TestRunMCPDynamicHotSwitchAcrossStores(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	stateDir := filepath.Join(root, "state")
 	codexProfile := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.MkdirAll(codexProfile, 0o700))
 
 	storeA := filepath.Join(root, "store-a")
 	storeB := filepath.Join(root, "store-b")
 	keyA := createCmdTestKey(t, storeA, "codex-a.token", "tok-store-a")
 	keyB := createCmdTestKey(t, storeB, "codex-b.token", "tok-store-b")
 
-	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvA := testHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Api-Key") != "tok-store-a" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -165,9 +172,8 @@ func TestRunMCPDynamicHotSwitchAcrossStores(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"store":"A"}}`)
 	}))
-	defer srvA.Close()
 
-	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvB := testHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Api-Key") != "tok-store-b" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -175,7 +181,6 @@ func TestRunMCPDynamicHotSwitchAcrossStores(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"store":"B"}}`)
 	}))
-	defer srvB.Close()
 
 	bindingPath := filepath.Join(stateDir, "hook-binding.json")
 	if _, err := hooks.UpsertHookBinding(bindingPath, storeA, srvA.URL, hooks.HookBindingUpdate{
@@ -186,33 +191,12 @@ func TestRunMCPDynamicHotSwitchAcrossStores(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Setenv("HOME", home)
-	t.Setenv("MEMLANE_STATE_DIR", stateDir)
-	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
-	t.Setenv("MEMLANE_GATEWAY_URL", "")
-	t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
-	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", "")
-	t.Setenv("CODEX_HOME", "")
+	setHookTestEnvironment(t, home, stateDir, "")
 
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	var errBuf bytes.Buffer
-	done := make(chan int, 1)
-	go func() {
-		done <- runMCP(context.Background(), []string{"--host", "codex"}, inR, outW, &errBuf)
-		_ = outW.Close()
-	}()
-
-	reader := bufio.NewReader(outR)
+	frame := startMCPTestStream(t, "--host", "codex")
 
 	// Frame 1 -> Store A.
-	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"); err != nil {
-		t.Fatal(err)
-	}
-	line1, err := reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("read frame 1 reply: %v", err)
-	}
+	line1 := frame(1)
 	if !strings.Contains(line1, `"store":"A"`) {
 		t.Fatalf("frame 1 reply = %q, want store A", line1)
 	}
@@ -227,48 +211,28 @@ func TestRunMCPDynamicHotSwitchAcrossStores(t *testing.T) {
 	}
 
 	// Frame 2 -> Store B.
-	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n"); err != nil {
-		t.Fatal(err)
-	}
-	line2, err := reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("read frame 2 reply: %v", err)
-	}
+	line2 := frame(2)
 	if !strings.Contains(line2, `"store":"B"`) {
 		t.Fatalf("frame 2 reply = %q, want store B", line2)
 	}
 
-	_ = inW.Close()
-	if code := <-done; code != 0 {
-		t.Fatalf("runMCP exited %d, stderr=%q", code, errBuf.String())
-	}
 }
 
 func TestDevStagedExecutableIsolationDoesNotTouchStoreCacheOrBinding(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	store := filepath.Join(root, "store-a")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(store, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.MkdirAll(stateDir, 0o700))
+	require(t, os.MkdirAll(store, 0o700))
 
 	// Pre-populate an existing hook-binding.json and verify dev staging never touches it.
 	bindingPath := filepath.Join(stateDir, "hook-binding.json")
 	sentinel := `{"schema_version":1,"store_root":"/keep/me","gateway_url":"http://127.0.0.1:18790","updated_at":"2026-12-03T00:00:00Z","hosts":{}}`
-	if err := os.WriteFile(bindingPath, []byte(sentinel), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.WriteFile(bindingPath, []byte(sentinel), 0o600))
 
 	ephemeralSrc := filepath.Join(root, "go-build999", "memlane")
-	if err := os.MkdirAll(filepath.Dir(ephemeralSrc), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(ephemeralSrc, []byte("#!/bin/sh\necho ok\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.MkdirAll(filepath.Dir(ephemeralSrc), 0o700))
+	require(t, os.WriteFile(ephemeralSrc, []byte("#!/bin/sh\necho ok\n"), 0o700))
 
 	t.Setenv("MEMLANE_STATE_DIR", stateDir)
 	staged, err := resolveDetachedExecutable(store, ephemeralSrc)
@@ -282,9 +246,7 @@ func TestDevStagedExecutableIsolationDoesNotTouchStoreCacheOrBinding(t *testing.
 		t.Fatalf("legacy <store>/cache/dev-bin must not be created, stat err=%v", err)
 	}
 	gotBinding, err := os.ReadFile(bindingPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require(t, err)
 	if string(gotBinding) != sentinel {
 		t.Fatalf("dev staging modified existing hook-binding.json: got %q", string(gotBinding))
 	}
@@ -296,9 +258,7 @@ func TestRunHookFailClosedOnInsecureBindingDespiteFallbackRuntime(t *testing.T) 
 	stateDir := filepath.Join(root, "state")
 	store := filepath.Join(root, "store")
 	codexProfile := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.MkdirAll(codexProfile, 0o700))
 	keyFile := createCmdTestKey(t, store, "codex.token", "fallback-tok")
 
 	var fallbackHits atomic.Int32
@@ -316,9 +276,7 @@ func TestRunHookFailClosedOnInsecureBindingDespiteFallbackRuntime(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(fallbackRuntimePath, runtimeJSON, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.WriteFile(fallbackRuntimePath, runtimeJSON, 0o600))
 
 	bindingPath := filepath.Join(stateDir, "hook-binding.json")
 	if _, err := hooks.UpsertHookBinding(bindingPath, store, fallbackSrv.URL, hooks.HookBindingUpdate{
@@ -329,18 +287,10 @@ func TestRunHookFailClosedOnInsecureBindingDespiteFallbackRuntime(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	t.Setenv("HOME", home)
-	t.Setenv("MEMLANE_STATE_DIR", stateDir)
-	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
-	t.Setenv("MEMLANE_GATEWAY_URL", "")
-	t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
-	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", fallbackRuntimePath)
-	t.Setenv("CODEX_HOME", "")
+	setHookTestEnvironment(t, home, stateDir, fallbackRuntimePath)
 
 	// Case 1: 0644 permissions on hook-binding.json -> must fail-closed.
-	if err := os.Chmod(bindingPath, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.Chmod(bindingPath, 0o644))
 	var stdout, stderr bytes.Buffer
 	code := runHook(context.Background(), []string{"codex", "UserPromptSubmit"}, strings.NewReader(`{"session_id":"s1","cwd":"`+root+`","prompt":"hi"}`), &stdout, &stderr)
 	if code == 0 {
@@ -352,15 +302,9 @@ func TestRunHookFailClosedOnInsecureBindingDespiteFallbackRuntime(t *testing.T) 
 
 	// Case 2: symlink hook-binding.json -> must fail-closed.
 	realCopy := filepath.Join(root, "real-binding.json")
-	if err := os.Chmod(bindingPath, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(bindingPath, realCopy); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(realCopy, bindingPath); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.Chmod(bindingPath, 0o600))
+	require(t, os.Rename(bindingPath, realCopy))
+	require(t, os.Symlink(realCopy, bindingPath))
 	stdout.Reset()
 	stderr.Reset()
 	code = runHook(context.Background(), []string{"codex", "UserPromptSubmit"}, strings.NewReader(`{"session_id":"s1","cwd":"`+root+`","prompt":"hi"}`), &stdout, &stderr)
@@ -377,17 +321,14 @@ func TestRunMCPCacheInvalidatesOnChmod0644(t *testing.T) {
 	home := filepath.Join(root, "home")
 	stateDir := filepath.Join(root, "state")
 	codexProfile := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require(t, os.MkdirAll(codexProfile, 0o700))
 	store := filepath.Join(root, "store")
 	keyFile := createCmdTestKey(t, store, "codex.token", "tok-mcp-chmod")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
 	}))
-	defer srv.Close()
 
 	bindingPath := filepath.Join(stateDir, "hook-binding.json")
 	if _, err := hooks.UpsertHookBinding(bindingPath, store, srv.URL, hooks.HookBindingUpdate{
@@ -398,56 +339,23 @@ func TestRunMCPCacheInvalidatesOnChmod0644(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Setenv("HOME", home)
-	t.Setenv("MEMLANE_STATE_DIR", stateDir)
-	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
-	t.Setenv("MEMLANE_GATEWAY_URL", "")
-	t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
-	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", "")
-	t.Setenv("CODEX_HOME", "")
+	setHookTestEnvironment(t, home, stateDir, "")
 
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	var errBuf bytes.Buffer
-	done := make(chan int, 1)
-	go func() {
-		done <- runMCP(context.Background(), []string{"--host", "codex"}, inR, outW, &errBuf)
-		_ = outW.Close()
-	}()
-
-	reader := bufio.NewReader(outR)
+	frame := startMCPTestStream(t, "--host", "codex")
 
 	// Frame 1 succeeds and populates stat cache.
-	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"); err != nil {
-		t.Fatal(err)
-	}
-	line1, err := reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("read frame 1: %v", err)
-	}
+	line1 := frame(1)
 	if !strings.Contains(line1, `"ok":true`) {
 		t.Fatalf("frame 1 = %q, want ok:true", line1)
 	}
 
 	// Chmod hook-binding.json to 0644 (modTime, size, ino unchanged) -> cache must invalidate and return -32001.
-	if err := os.Chmod(bindingPath, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n"); err != nil {
-		t.Fatal(err)
-	}
-	line2, err := reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("read frame 2: %v", err)
-	}
+	require(t, os.Chmod(bindingPath, 0o644))
+	line2 := frame(2)
 	if !strings.Contains(line2, `-32001`) {
 		t.Fatalf("frame 2 after chmod 0644 = %q, want JSON-RPC error -32001", line2)
 	}
 
-	_ = inW.Close()
-	if code := <-done; code != 0 {
-		t.Fatalf("runMCP exited %d, stderr=%q", code, errBuf.String())
-	}
 }
 
 func TestHookMissingBoundKeyDoesNotFallBack(t *testing.T) {
@@ -577,39 +485,17 @@ func TestMCPRevalidatesBoundKeyOnEveryFrame(t *testing.T) {
 			t.Setenv("MEMLANE_GATEWAY_URL", "")
 			t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
 			t.Setenv("MEMLANE_PROCESSING_SESSION", "")
-			inR, inW := io.Pipe()
-			defer inR.Close()
-			defer inW.Close()
-			outR, outW := io.Pipe()
-			defer outR.Close()
-			done := make(chan int, 1)
 			args := []string{"--host", "codex", "--profile", profile}
 			if tc.fixed {
 				args = append(args, "--gateway-url", server.URL, "--key-file", key)
 			}
-			go func() {
-				defer outW.Close()
-				done <- runMCP(t.Context(), args, inR, outW, io.Discard)
-			}()
-			reader := bufio.NewReader(outR)
-			frame := func() string {
-				t.Helper()
-				_, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n")
-				require(t, err)
-				line, err := reader.ReadString('\n')
-				require(t, err)
-				return line
-			}
-			if line := frame(); !strings.Contains(line, `"ok":true`) {
+			frame := startMCPTestStream(t, args...)
+			if line := frame(1); !strings.Contains(line, `"ok":true`) {
 				t.Fatalf("initial frame: %s", line)
 			}
 			require(t, tc.change(key))
-			if line := frame(); !strings.Contains(line, `-32001`) || hits.Load() != 1 {
+			if line := frame(1); !strings.Contains(line, `-32001`) || hits.Load() != 1 {
 				t.Fatalf("next frame after %s: %s (gateway hits=%d)", tc.name, line, hits.Load())
-			}
-			require(t, inW.Close())
-			if code := <-done; code != 0 {
-				t.Fatalf("MCP exited %d", code)
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -328,10 +329,10 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 	// 1. Conflicts / Updates (highest priority, deduplicated, project dataset ahead of common).
 	if gc != nil && !ordinaryHook {
 		var rawConflicts []string
-		for _, conflict := range orderConflictsProjectFirst(gc.Conflicts, opts.CommonDatasetID) {
+		for _, conflict := range orderProjectFirst(gc.Conflicts, opts.CommonDatasetID, func(item engine.GraphSearchConflict) string { return item.DatasetID }) {
 			rawConflicts = append(rawConflicts, conflict.Text)
 		}
-		for _, entity := range orderEntitiesProjectFirst(gc.Entities, opts.CommonDatasetID) {
+		for _, entity := range orderProjectFirst(gc.Entities, opts.CommonDatasetID, func(item engine.GraphSearchEntity) string { return item.DatasetID }) {
 			rawConflicts = append(rawConflicts, entity.Conflicts...)
 		}
 		conflicts := dedupeTrimmedStrings(rawConflicts)
@@ -347,7 +348,7 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 	// 2. Relevant entities & Related facts (denoised; project dataset ordered ahead of common).
 	if gc != nil && !ordinaryHook {
 		renderedEdges := make(map[string]bool)
-		orderedEntities := orderEntitiesProjectFirst(gc.Entities, opts.CommonDatasetID)
+		orderedEntities := orderProjectFirst(gc.Entities, opts.CommonDatasetID, func(item engine.GraphSearchEntity) string { return item.DatasetID })
 		entityBlocks := make([]string, 0, len(orderedEntities))
 		for _, entity := range orderedEntities {
 			name := strings.TrimSpace(entity.Name)
@@ -386,7 +387,7 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 		}
 		doc.addSection("## Relevant Entities", entityBlocks, true)
 
-		orderedFacts := orderFactsProjectFirst(gc.Facts, opts.CommonDatasetID)
+		orderedFacts := orderProjectFirst(gc.Facts, opts.CommonDatasetID, func(item engine.GraphSearchFact) string { return item.DatasetID })
 		factLines := make([]string, 0, len(orderedFacts))
 		seenFacts := make(map[string]bool, len(orderedFacts))
 		for _, fact := range orderedFacts {
@@ -452,52 +453,22 @@ func stripLeadingHeading(text, heading string) string {
 	return trimmed
 }
 
-func orderConflictsProjectFirst(conflicts []engine.GraphSearchConflict, commonDatasetID string) []engine.GraphSearchConflict {
-	if commonDatasetID == "" || len(conflicts) <= 1 {
-		return conflicts
+func orderProjectFirst[T any](items []T, commonDatasetID string, datasetID func(T) string) []T {
+	if commonDatasetID == "" || len(items) <= 1 {
+		return items
 	}
-	project := make([]engine.GraphSearchConflict, 0, len(conflicts))
-	common := make([]engine.GraphSearchConflict, 0)
-	for _, conflict := range conflicts {
-		if conflict.DatasetID == commonDatasetID {
-			common = append(common, conflict)
-		} else {
-			project = append(project, conflict)
+	ordered := slices.Clone(items)
+	slices.SortStableFunc(ordered, func(a, b T) int {
+		aIsCommon, bIsCommon := datasetID(a) == commonDatasetID, datasetID(b) == commonDatasetID
+		if aIsCommon == bIsCommon {
+			return 0
 		}
-	}
-	return append(project, common...)
-}
-
-func orderEntitiesProjectFirst(entities []engine.GraphSearchEntity, commonDatasetID string) []engine.GraphSearchEntity {
-	if commonDatasetID == "" || len(entities) <= 1 {
-		return entities
-	}
-	project := make([]engine.GraphSearchEntity, 0, len(entities))
-	common := make([]engine.GraphSearchEntity, 0)
-	for _, entity := range entities {
-		if entity.DatasetID == commonDatasetID {
-			common = append(common, entity)
-		} else {
-			project = append(project, entity)
+		if aIsCommon {
+			return 1
 		}
-	}
-	return append(project, common...)
-}
-
-func orderFactsProjectFirst(facts []engine.GraphSearchFact, commonDatasetID string) []engine.GraphSearchFact {
-	if commonDatasetID == "" || len(facts) <= 1 {
-		return facts
-	}
-	project := make([]engine.GraphSearchFact, 0, len(facts))
-	common := make([]engine.GraphSearchFact, 0)
-	for _, fact := range facts {
-		if fact.DatasetID == commonDatasetID {
-			common = append(common, fact)
-		} else {
-			project = append(project, fact)
-		}
-	}
-	return append(project, common...)
+		return -1
+	})
+	return ordered
 }
 
 func formatHitPassages(hits []engine.SearchHit, maxPassage int) []string {

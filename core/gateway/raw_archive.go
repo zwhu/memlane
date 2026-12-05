@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,14 +12,13 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/mcp"
 )
 
 const rawSessionCleanupRetryInterval = time.Minute
 
 func (s *Server) rawDirectory() string {
-
 	return s.store.RawSessionDirectory()
-
 }
 
 func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (engine.SessionHistoryResult, string, error) {
@@ -39,11 +37,7 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 		}
 	}
 	scope := domain.CaptureArchiveScope{DatasetID: sess.DatasetID, SessionID: sess.SessionID, AgentID: sess.AgentID, UserID: sess.UserID}
-	var db *sql.DB
-
-	db = s.store.Reader()
-
-	err = snapshotDB(ctx, db, func(tx *sql.Tx) error {
+	err = snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		if cursor == "" {
 			var err error
 			upper, err = domain.ArchivedSessionUpper(ctx, tx, scope)
@@ -133,17 +127,11 @@ func (s *Server) rawSessionMessage(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
-	if err := s.managedDataset(ctx, ds); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.managedDataset(ctx, ds)) {
 		return
 	}
-	var id, content string
-	var err error
-
-	id, content, err = s.store.ArchivedSessionMessage(ctx, ds, sid, agent, subject, kind, archiveID)
-
-	if err != nil {
-		writeDomainError(w, err)
+	id, content, err := s.store.ArchivedSessionMessage(ctx, ds, sid, agent, subject, kind, archiveID)
+	if writeDomainError(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"archive_id": archiveID, "message_id": id, "kind": kind, "content": json.RawMessage(content)})
@@ -160,46 +148,29 @@ func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 	}
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	project, err := s.store.GetProject(ctx, r.PathValue("id"))
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if expectedDataset != domain.CatalogIdentityKey(project.DatasetID) {
-		writeDomainError(w, domain.ErrConflict)
-		return
-	}
-	if project.DatasetID == "" || domain.IsProtectedProject(project.Name, project.DatasetName) {
-		writeDomainError(w, domain.ErrForbidden)
+	project, err := s.archiveProject(ctx, r.PathValue("id"), expectedDataset)
+	if writeDomainError(w, err) {
 		return
 	}
 	scope.DatasetID = project.DatasetID
-	if r.Method != http.MethodDelete {
-		state, err := s.store.CaptureArchiveCleanupState(ctx, scope)
-		if err != nil {
-			writeDomainError(w, err)
-			return
+	status := http.StatusOK
+	var state string
+	if r.Method == http.MethodDelete {
+		// Serialize with claim handoff so a stale worker cannot send a new write after cleanup.
+		s.inbox.deliveryMu.Lock()
+		defer s.inbox.deliveryMu.Unlock()
+		state, err = s.store.EraseCaptureArchive(ctx, scope)
+		if err == nil && state == "pending" {
+			s.inbox.Notify()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"archive_deleted": true, "cache_cleanup": state})
+		if state != "complete" {
+			status = http.StatusAccepted
+		}
+	} else {
+		state, err = s.store.CaptureArchiveCleanupState(ctx, scope)
+	}
+	if writeDomainError(w, err) {
 		return
-	}
-
-	// Serialize with claim handoff so a stale worker cannot send a new write
-	// after the cleanup has completed.
-	s.inbox.deliveryMu.Lock()
-	defer s.inbox.deliveryMu.Unlock()
-	state, err := s.store.EraseCaptureArchive(ctx, scope)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if state == "pending" {
-		s.inbox.Notify()
-	}
-
-	status := http.StatusAccepted
-	if state == "complete" {
-		status = http.StatusOK
 	}
 	writeJSON(w, status, map[string]any{"archive_deleted": true, "cache_cleanup": state})
 }
@@ -220,13 +191,8 @@ func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
 	}
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	project, err := s.store.GetProject(ctx, r.PathValue("id"))
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if project.DatasetID == "" || domain.IsProtectedProject(project.Name, project.DatasetName) {
-		writeDomainError(w, domain.ErrForbidden)
+	project, err := s.archiveProject(ctx, r.PathValue("id"), "")
+	if writeDomainError(w, err) {
 		return
 	}
 	acl, err := s.store.EvaluateProjectACL(ctx, project.ID, input.AgentID)
@@ -235,17 +201,38 @@ func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := domain.CaptureArchiveScope{DatasetID: project.DatasetID, SessionID: r.PathValue("sid"), AgentID: input.AgentID, UserID: input.UserID}
-	queued, err := s.store.QueueArchivedQA(ctx, project.ID, scope, []string{input.ArchiveID}, s.captureLimits())
+	queued, ok := s.queueArchivedQA(w, ctx, project.ID, scope, []string{input.ArchiveID})
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"archive_qa_queued": queued})
+}
+
+func (s *Server) archiveProject(ctx context.Context, id, expectedDataset string) (domain.Project, error) {
+	project, err := s.store.GetProject(ctx, id)
+	if err != nil {
+		return project, err
+	}
+	if expectedDataset != "" && expectedDataset != domain.CatalogIdentityKey(project.DatasetID) {
+		return project, domain.ErrConflict
+	}
+	if project.DatasetID == "" || domain.IsProtectedProject(project.Name, project.DatasetName) {
+		return project, domain.ErrForbidden
+	}
+	return project, nil
+}
+
+func (s *Server) queueArchivedQA(w http.ResponseWriter, ctx context.Context, projectID string, scope domain.CaptureArchiveScope, archiveIDs []string) (int, bool) {
+	queued, err := s.store.QueueArchivedQA(ctx, projectID, scope, archiveIDs, s.captureLimits())
 	if errors.Is(err, domain.ErrInboxCapacityExceeded) {
 		writeError(w, http.StatusInsufficientStorage, "inbox_capacity_exceeded", "capture inbox capacity limit reached")
-		return
+		return 0, false
 	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
+	if writeDomainError(w, err) {
+		return 0, false
 	}
 	s.inbox.Notify()
-	writeJSON(w, http.StatusAccepted, map[string]any{"archive_qa_queued": queued})
+	return queued, true
 }
 
 func (s *Server) retryDueRawSessionCleanup(ctx context.Context, now time.Time) (bool, error) {
@@ -268,4 +255,48 @@ func (s *Server) retryDueRawSessionCleanup(ctx context.Context, now time.Time) (
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	return true, s.store.SetCaptureArchiveCleanupOutcome(finish, scope, outcome)
+}
+
+// ReadArchive exposes the gateway's read-only slow-query archive readback service
+// directly to in-process callers (such as MCP) without loopback HTTP.
+func (s *Server) ReadArchive(ctx context.Context, agent domain.Agent, req mcp.ReadArchiveRequest) (mcp.ReadArchiveResponse, error) {
+	return mcp.NewDefaultArchiveService(s.store, s.cfg.Engine).ReadArchive(ctx, agent, req)
+}
+
+func (s *Server) addChildrenPreviews(ctx context.Context, tx *sql.Tx, items []rawItem) error {
+	var parents []string
+	var args []any
+	for i, item := range items {
+		if item.Kind == "session" && item.ChildCount > 0 {
+			parents = append(parents, "(?,?,?,?,?,?,?)")
+			args = append(args, i, item.ProjectID, item.DatasetID, item.SessionID, item.AgentID, item.UserID, item.Archived)
+		}
+	}
+	if len(parents) == 0 {
+		return nil
+	}
+	// The ordinal retains the exact parent even when subjects reuse the same session ID.
+	query := `WITH parents(ordinal,project_id,dataset,session,agent,user,archived) AS (VALUES ` + strings.Join(parents, ",") + `),
+		children AS (SELECT p.ordinal,` + rawSessionColumns + `
+			FROM ` + s.rawDirectory() + ` x JOIN parents p ON memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(p.dataset)
+			AND x.parent_session_id=p.session AND (p.archived=0 OR (x.agent_id=p.agent AND x.user_id=p.user))
+			WHERE x.is_top_level=0 AND x.auxiliary_kind<>'codex_title')
+		SELECT * FROM (SELECT ROW_NUMBER() OVER(PARTITION BY ordinal ORDER BY k1,k3,k4) AS rank, children.* FROM children)
+		WHERE rank<=5 ORDER BY ordinal,rank`
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rank, ordinal int
+		child, err := scanRawWithPrefix(rows, []any{&rank, &ordinal})
+		if err != nil {
+			return err
+		}
+		parent := &items[ordinal]
+		parent.ChildrenPreview = append(parent.ChildrenPreview, child.item)
+		parent.ChildrenHasMore = parent.ChildCount > len(parent.ChildrenPreview)
+	}
+	return rows.Err()
 }

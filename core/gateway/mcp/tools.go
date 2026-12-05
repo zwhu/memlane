@@ -9,7 +9,6 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/recall"
@@ -68,7 +67,7 @@ func (s *Server) memoryTools() []tool {
 		{toolDefinition{"remember_status", "Check the status of a previously submitted remember task.", schema(map[string]any{
 			"task_id": text,
 		}, "task_id")}, s.rememberStatus},
-		{s.readArchiveToolDef(), s.readArchive},
+		{readArchiveToolDef(), s.readArchive},
 	}
 }
 
@@ -79,25 +78,6 @@ type projectSelector struct {
 
 func (sel projectSelector) empty() bool {
 	return sel.ProjectID == "" && sel.ProjectPath == ""
-}
-
-func protected(project domain.Project) bool {
-	return domain.IsProtectedProject(project.Name, project.DatasetName) ||
-		domain.IsProtectedProject(project.ID, project.DatasetID)
-}
-
-func agentUserID(agent domain.Agent) string {
-	principalID := strings.TrimSpace(agent.PrincipalID)
-	if id, err := uuid.Parse(principalID); err == nil {
-		return id.String()
-	}
-	return ""
-}
-
-func (s *Server) selectedProject(ctx context.Context, sel projectSelector) (domain.Project, error) {
-
-	return selectProject(ctx, s.store, sel)
-
 }
 
 func selectProject(ctx context.Context, store interface {
@@ -124,17 +104,14 @@ func selectProject(ctx context.Context, store interface {
 func (s *Server) writableProject(ctx context.Context, sel projectSelector, agent domain.Agent, autoCapture bool) (domain.Project, error) {
 	unlock := s.lockRegistry()
 	defer unlock()
-	project, err := s.selectedProject(ctx, sel)
+	project, err := selectProject(ctx, s.store, sel)
 	if err != nil {
 		return project, err
 	}
-	if protected(project) {
+	if recall.IsProtectedProject(project) {
 		return project, domain.ErrForbidden
 	}
-	var acl domain.EffectiveACL
-
-	acl, _, err = s.store.GatewayAccess(ctx, project.ID, project.DatasetID, agent.ID)
-
+	acl, _, err := s.store.GatewayAccess(ctx, project.ID, project.DatasetID, agent.ID)
 	if err != nil {
 		return project, err
 	}
@@ -241,9 +218,8 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 	var project domain.Project
 	var err error
 	if args.Kind == engine.IngestKindMemory {
-
-		project, err = s.selectedProject(ctx, args.projectSelector)
-		if err == nil && protected(project) {
+		project, err = selectProject(ctx, s.store, args.projectSelector)
+		if err == nil && recall.IsProtectedProject(project) {
 			err = domain.ErrForbidden
 		}
 	} else {
@@ -253,7 +229,7 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 		s.observeUnassociatedWorkspace(ctx, agent, args.projectSelector, err, "mcp_remember")
 		return nil, err
 	}
-	userID := agentUserID(agent)
+	userID := recall.AgentUserID(agent)
 	receiptUser := userID
 	if receiptUser == "" {
 		receiptUser = agent.ID

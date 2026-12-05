@@ -17,10 +17,10 @@ import (
 )
 
 const (
-	healthCacheTTL             = 2 * time.Second
-	capabilitiesFirstWaitLimit = 50 * time.Millisecond
-	engineHealthProbeTimeout   = 4 * time.Second
-	busyEngineTimeoutGrace     = 30 * time.Second
+	healthCacheTTL           = 2 * time.Second
+	healthFirstWaitLimit     = 50 * time.Millisecond
+	engineHealthProbeTimeout = 4 * time.Second
+	busyEngineTimeoutGrace   = 30 * time.Second
 )
 
 type engineHealth struct {
@@ -44,19 +44,9 @@ func (s *Server) probeEngineHealth(ctx context.Context, timeout time.Duration) e
 	return engineHealth{state, sanitizeError(err)}
 }
 
-func (s *Server) engineHealth(ctx context.Context) engineHealth {
-	return s.probeEngineHealth(ctx, engineHealthProbeTimeout)
-}
-
 func isEngineHealthTimeoutError(errText string) bool {
-	lower := strings.ToLower(strings.TrimSpace(errText))
-	if lower == "" {
-		return false
-	}
-	return strings.Contains(lower, "engine_timeout") ||
-		strings.Contains(lower, "deadline exceeded") ||
-		strings.Contains(lower, "timed out") ||
-		strings.Contains(lower, "timeout")
+	lower := strings.ToLower(errText)
+	return strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out") || strings.Contains(lower, "deadline exceeded")
 }
 
 func (s *Server) uptime() int64 { return int64(time.Since(s.since) / time.Second) }
@@ -85,21 +75,14 @@ type runtimeMonitorHistory struct {
 	hasSnapshot       bool
 	cachedHealth      engineHealth
 	cachedAt          time.Time
-	hasHealthyHealth  bool
-	lastHealthyHealth engineHealth
 	busyTimeoutSince  time.Time
 	busyTimeoutActive bool
 	busyTimeoutGrace  time.Duration
 	capabilitiesEpoch int64
-	refreshInFlight   bool
 	refreshBusyHint   bool
-	refreshGen        uint64
+	refreshDone       chan struct{}
 	refreshCancel     context.CancelFunc
-	refreshWaiters    []chan struct{}
 
-	hasEnginePush     bool
-	pushedEngineOK    bool
-	pushedEngineErr   string
 	startupEngineErr  string
 	startupPrepareErr string
 }
@@ -123,54 +106,32 @@ func (h *runtimeMonitorHistory) record(checked, failure time.Time) (lastOK, last
 	return h.lastOK, h.lastError
 }
 
-// storeSnapshotLocked stores next while caller holds h.mu.
-// Note: recovering engine health clears startupEngineErr but preserves startupPrepareErr.
-func (h *runtimeMonitorHistory) storeSnapshotLocked(next engineHealth) int64 {
+func (h *runtimeMonitorHistory) storeSnapshotLocked(next engineHealth, now time.Time) {
 	changed := !h.hasSnapshot || h.cachedHealth.OK != next.OK || !reflect.DeepEqual(h.cachedHealth.Capabilities, next.Capabilities)
 	if changed && (next.OK || h.hasSnapshot) {
 		h.capabilitiesEpoch++
 	}
-	now := time.Now()
-	h.hasSnapshot = true
-	h.cachedHealth = next
-	h.cachedAt = now
-	h.busyTimeoutSince = time.Time{}
-	h.busyTimeoutActive = false
+	h.hasSnapshot, h.cachedHealth, h.cachedAt = true, next, now
+	h.busyTimeoutSince, h.busyTimeoutActive = time.Time{}, false
 	if next.OK {
-		h.hasHealthyHealth = true
-		h.lastHealthyHealth = next
-		if now.After(h.lastOK) {
-			h.lastOK = now
-		}
+		h.lastOK = now
 		h.startupEngineErr = ""
-		h.hasEnginePush = true
-		h.pushedEngineOK = true
-		h.pushedEngineErr = ""
 	}
-	return h.capabilitiesEpoch
 }
 
-// applyProbeOutcomeLocked absorbs transient health-probe timeouts when the supervised
-// engine process is alive (daemonReady) and actively running in-flight extraction work,
-// preventing single-threaded Cognee event-loop spikes (e.g. build_document_index) from
-// triggering false degraded alarms while still surfacing real freezes once the grace expires.
+// A busy, supervised engine can briefly time out while processing work.
 func (h *runtimeMonitorHistory) applyProbeOutcomeLocked(next engineHealth, daemonReady, busyWork bool, now time.Time) {
-	if !next.OK && daemonReady && busyWork && h.hasSnapshot && h.cachedHealth.OK && h.hasHealthyHealth && isEngineHealthTimeoutError(next.Error) {
+	if !next.OK && daemonReady && busyWork && h.cachedHealth.OK && isEngineHealthTimeoutError(next.Error) {
 		if h.busyTimeoutSince.IsZero() {
 			h.busyTimeoutSince = now
 		}
 		if now.Sub(h.busyTimeoutSince) < h.effectiveBusyTimeoutGraceLocked() {
-			preserved := h.lastHealthyHealth
-			preserved.OK = true
-			preserved.Error = ""
-			h.hasSnapshot = true
-			h.cachedHealth = preserved
-			h.cachedAt = now
-			h.busyTimeoutActive = true
+			h.cachedHealth.Error = ""
+			h.cachedAt, h.busyTimeoutActive = now, true
 			return
 		}
 	}
-	h.storeSnapshotLocked(next)
+	h.storeSnapshotLocked(next, now)
 }
 
 func (h *runtimeMonitorHistory) snapshot() (health engineHealth, epoch int64, fresh bool, hasSnap bool) {
@@ -197,62 +158,33 @@ func (h *runtimeMonitorHistory) startupErrors() (engineErr, prepareErr string) {
 	return h.startupEngineErr, h.startupPrepareErr
 }
 
-// NotifyEngineStatus updates the cached engine readiness state when the daemon
-// observes cognee-engine starting, becoming ready, degrading, or exiting.
+// NotifyEngineStatus updates readiness and supersedes any probe already in flight.
 func (s *Server) NotifyEngineStatus(ok bool, errMsg string) {
-	sanitized := ""
-	if strings.TrimSpace(errMsg) != "" {
-		sanitized = sanitizeError(errors.New(errMsg))
+	h := &s.monitorHistory
+	h.mu.Lock()
+	next := h.cachedHealth
+	next.OK, next.Error = ok, ""
+	if !ok && strings.TrimSpace(errMsg) != "" {
+		next.Error = sanitizeError(errors.New(errMsg))
 	}
-	now := time.Now()
-	s.monitorHistory.mu.Lock()
-	s.monitorHistory.hasEnginePush = true
-	s.monitorHistory.pushedEngineOK = ok
-	s.monitorHistory.pushedEngineErr = sanitized
-	s.monitorHistory.refreshGen++
-	staleCancel := s.monitorHistory.refreshCancel
-	s.monitorHistory.refreshCancel = nil
-	s.monitorHistory.refreshInFlight = false
-	s.monitorHistory.refreshBusyHint = false
-	staleWaiters := s.monitorHistory.refreshWaiters
-	s.monitorHistory.refreshWaiters = nil
-	s.monitorHistory.busyTimeoutSince = time.Time{}
-	s.monitorHistory.busyTimeoutActive = false
+	h.storeSnapshotLocked(next, time.Now())
 	if ok {
-		s.monitorHistory.startupEngineErr = ""
-		s.monitorHistory.cachedAt = time.Time{}
-		if !s.monitorHistory.hasSnapshot || !s.monitorHistory.cachedHealth.OK {
-			s.monitorHistory.capabilitiesEpoch++
-		}
-		s.monitorHistory.cachedHealth.OK = true
-		s.monitorHistory.cachedHealth.Error = ""
-		s.monitorHistory.hasSnapshot = true
-		s.monitorHistory.hasHealthyHealth = true
-		s.monitorHistory.lastHealthyHealth = s.monitorHistory.cachedHealth
-		if now.After(s.monitorHistory.lastOK) {
-			s.monitorHistory.lastOK = now
-		}
-	} else {
-		if s.monitorHistory.hasSnapshot && s.monitorHistory.cachedHealth.OK {
-			s.monitorHistory.capabilitiesEpoch++
-		}
-		s.monitorHistory.cachedHealth.OK = false
-		s.monitorHistory.cachedHealth.Error = sanitized
-		s.monitorHistory.cachedAt = now
-		s.monitorHistory.hasSnapshot = true
+		h.cachedAt = time.Time{}
 	}
-	s.monitorHistory.mu.Unlock()
-
-	if staleCancel != nil {
-		staleCancel()
+	if h.refreshDone != nil {
+		h.finishRefreshLocked()
 	}
-	for _, ch := range staleWaiters {
-		close(ch)
-	}
+	h.mu.Unlock()
 
 	if ok {
 		s.triggerEngineHealthRefresh(engineHealthProbeTimeout)
 	}
+}
+
+func (h *runtimeMonitorHistory) finishRefreshLocked() {
+	h.refreshCancel()
+	close(h.refreshDone)
+	h.refreshDone, h.refreshCancel, h.refreshBusyHint = nil, nil, false
 }
 
 // RecordStartupEngineFailure records an engine startup/reachability failure so
@@ -299,48 +231,30 @@ func (s *Server) triggerEngineHealthRefresh(timeout time.Duration) <-chan struct
 }
 
 func (s *Server) triggerEngineHealthRefreshWithHint(timeout time.Duration, busyHint bool) <-chan struct{} {
+	h := &s.monitorHistory
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.refreshBusyHint = h.refreshBusyHint || busyHint
+	if h.refreshDone != nil {
+		return h.refreshDone
+	}
 	done := make(chan struct{})
-	s.monitorHistory.mu.Lock()
-	s.monitorHistory.refreshWaiters = append(s.monitorHistory.refreshWaiters, done)
-	if busyHint {
-		s.monitorHistory.refreshBusyHint = true
-	}
-	if s.monitorHistory.refreshInFlight {
-		s.monitorHistory.mu.Unlock()
-		return done
-	}
-	s.monitorHistory.refreshInFlight = true
-	gen := s.monitorHistory.refreshGen
-	probeCtx, cancel := context.WithCancel(context.Background())
-	s.monitorHistory.refreshCancel = cancel
-	s.monitorHistory.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	h.refreshDone, h.refreshCancel = done, cancel
 
 	go func() {
-		defer cancel()
-		next := s.probeEngineHealth(probeCtx, timeout)
-		daemonReady := false
-		busyWork := false
+		next := s.probeEngineHealth(ctx, timeout)
+		var daemonReady, busyWork bool
 		if !next.OK && isEngineHealthTimeoutError(next.Error) {
-			_, daemonPhase, _, _ := s.inspectDaemonEngine(probeCtx)
-			daemonReady = daemonPhase == "ready"
+			_, phase, _, _ := s.inspectDaemonEngine(ctx)
+			daemonReady = phase == "ready"
 			busyWork = s.inbox != nil && s.inbox.ActiveWorkCount() > 0
 		}
-		s.monitorHistory.mu.Lock()
-		if s.monitorHistory.refreshGen != gen {
-			s.monitorHistory.mu.Unlock()
-			return
-		}
-		busyWork = busyWork || s.monitorHistory.refreshBusyHint
-		s.monitorHistory.applyProbeOutcomeLocked(next, daemonReady, busyWork, time.Now())
-		waiters := s.monitorHistory.refreshWaiters
-		s.monitorHistory.refreshWaiters = nil
-		s.monitorHistory.refreshInFlight = false
-		s.monitorHistory.refreshBusyHint = false
-		s.monitorHistory.refreshCancel = nil
-		s.monitorHistory.mu.Unlock()
-
-		for _, ch := range waiters {
-			close(ch)
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.refreshDone == done {
+			h.applyProbeOutcomeLocked(next, daemonReady, busyWork || h.refreshBusyHint, time.Now())
+			h.finishRefreshLocked()
 		}
 	}()
 	return done
@@ -356,62 +270,50 @@ func (s *Server) probeAndCacheEngineHealth(ctx context.Context, timeout time.Dur
 	}
 }
 
-func (s *Server) inspectDaemonEngine(ctx context.Context) (daemonMap map[string]any, phase string, serviceErr string, engineSvc *daemonkit.ServiceStatus) {
+func (s *Server) inspectDaemonEngine(ctx context.Context) (map[string]any, string, string, *daemonkit.ServiceStatus) {
 	if s.cfg.DaemonStatus == nil {
 		return nil, "", "", nil
 	}
-	daemonMap = s.cfg.DaemonStatus(ctx)
-	if daemonMap == nil {
-		return nil, "", "", nil
-	}
-	if services, ok := daemonMap["services"].([]daemonkit.ServiceStatus); ok {
-		for i := range services {
-			svc := services[i]
-			if svc.Role != "cognee-engine" {
-				continue
+	daemon := s.cfg.DaemonStatus(ctx)
+	services, _ := daemon["services"].([]daemonkit.ServiceStatus)
+	for _, service := range services {
+		if service.Role != "native-engine" && service.Role != "cognee-engine" {
+			continue
+		}
+		state := service.State
+		switch {
+		case service.ExitedAt != nil:
+			state = daemonkit.StateExited
+		case state == daemonkit.StatePending:
+			state = daemonkit.StateStarting
+		}
+		switch state {
+		case daemonkit.StateExited, daemonkit.StateStarting, daemonkit.StateDegraded, daemonkit.StateReady:
+			message := ""
+			if service.LastError != "" {
+				message = sanitizeError(errors.New(service.LastError))
 			}
-			svcCopy := svc
-			engineSvc = &svcCopy
-			if svc.LastError != "" {
-				serviceErr = sanitizeError(errors.New(svc.LastError))
-			}
-			switch {
-			case svc.ExitedAt != nil || svc.State == daemonkit.StateExited:
-				return daemonMap, "exited", serviceErr, engineSvc
-			case svc.State == daemonkit.StateStarting || svc.State == daemonkit.StatePending:
-				return daemonMap, "starting", serviceErr, engineSvc
-			case svc.State == daemonkit.StateDegraded:
-				return daemonMap, "degraded", serviceErr, engineSvc
-			case svc.State == daemonkit.StateReady:
-				return daemonMap, "ready", serviceErr, engineSvc
-			}
+			return daemon, string(state), message, &service
 		}
 	}
-	if state, ok := daemonMap["state"].(daemonkit.ServiceState); ok && state == daemonkit.StateStarting {
-		return daemonMap, "starting", "", nil
+	if state := daemon["state"]; state == daemonkit.StateStarting || state == string(daemonkit.StateStarting) {
+		return daemon, "starting", "", nil
 	}
-	if state, ok := daemonMap["state"].(string); ok && state == string(daemonkit.StateStarting) {
-		return daemonMap, "starting", "", nil
-	}
-	return daemonMap, "", "", nil
+	return daemon, "", "", nil
 }
 
-func resolveOwnerPID(daemonMap map[string]any) int {
-	if daemonMap != nil {
-		switch v := daemonMap["owner_pid"].(type) {
-		case int:
-			if v > 0 {
-				return v
-			}
-		case int64:
-			if v > 0 {
-				return int(v)
-			}
-		case float64:
-			if v > 0 {
-				return int(v)
-			}
-		}
+func resolveOwnerPID(daemon map[string]any) int {
+	var pid int
+	switch value := daemon["owner_pid"].(type) {
+	case int:
+		pid = value
+	case int64:
+		pid = int(value)
+	case float64:
+		pid = int(value)
+	}
+	if pid > 0 {
+		return pid
 	}
 	return os.Getpid()
 }
@@ -441,7 +343,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 		if !fresh {
 			done := s.triggerEngineHealthRefresh(engineHealthProbeTimeout)
 			if !hasSnap {
-				timer := time.NewTimer(capabilitiesFirstWaitLimit)
+				timer := time.NewTimer(healthFirstWaitLimit)
 				select {
 				case <-done:
 					health, epoch, _, _ = s.monitorHistory.snapshot()
@@ -543,17 +445,14 @@ func firstNonEmptyString(values ...string) string {
 func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	inbox, err := s.inbox.Summary(ctx, "")
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	var memory runtime.MemStats
 	runtime.ReadMemStats(&memory)
 	daemon := map[string]any{"pid": os.Getpid(), "uptime_seconds": s.uptime(), "goroutines": runtime.NumGoroutine(), "mem_alloc_bytes": memory.Alloc}
-	daemonExtra, daemonPhase, svcErr, _ := s.inspectDaemonEngine(ctx)
-	if daemonExtra != nil {
-		maps.Copy(daemon, daemonExtra)
-	}
+	daemonExtra, daemonPhase, svcErr, engineService := s.inspectDaemonEngine(ctx)
+	maps.Copy(daemon, daemonExtra)
 	started := time.Now()
 	var health engineHealth
 	var busyGrace bool
@@ -581,13 +480,15 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		lastErrorText = ""
 	case "exited":
 		state, enginePhase, failure = "exited", "exited", checked
-		statusSummary = "Cognee 进程已退出，服务未自动重启"
+		statusSummary = "记忆引擎已退出，服务未自动重启"
 		nextAction = "请在服务日志中核对退出原因，再手动重启服务。"
 		lastErrorText = firstNonEmptyString(svcErr, startupEngineErr, lastErrorText)
+		if engineService != nil && engineService.ExitedAt != nil {
+			failure = *engineService.ExitedAt
+		}
 	default:
 		hasPendingHandoffs, err := s.hasPendingGenerationHandoffs(ctx)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		switch {
@@ -617,40 +518,26 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 	processes := map[string]any{"control": map[string]any{"pid": os.Getpid(), "alive": true}}
 	var logTail []string
 	if services, ok := daemon["services"].([]daemonkit.ServiceStatus); ok {
-		safeServices := make([]daemonkit.ServiceStatus, 0, len(services))
-		for _, service := range services {
+		safe := make([]daemonkit.ServiceStatus, len(services))
+		for i, service := range services {
 			if service.LastError != "" {
 				service.LastError = sanitizeError(errors.New(service.LastError))
 			}
-			var safeTail []string
-			for _, line := range service.TailLines {
-				safeTail = append(safeTail, daemonkit.RedactLogLine(line))
+			service.TailLines = nil
+			for _, line := range services[i].TailLines {
+				service.TailLines = append(service.TailLines, daemonkit.RedactLogLine(line))
 			}
-			service.TailLines = safeTail
-			safeServices = append(safeServices, service)
-			if service.Role != "cognee-engine" {
-				continue
-			}
-			alive := service.ExitedAt == nil && service.State != daemonkit.StateExited
-			processes["official"] = map[string]any{"pid": service.PID, "alive": alive}
-			if r.URL.Query().Get("include_logs") == "1" {
-				logTail = append(logTail, service.TailLines...)
-			}
-			if !alive {
-				state, enginePhase = "exited", "exited"
-				if service.ExitedAt != nil {
-					failure = *service.ExitedAt
-				} else {
-					failure = checked
-				}
-				statusSummary = "Cognee 进程已退出，服务未自动重启"
-				nextAction = "请在服务日志中核对退出原因，再手动重启服务。"
-				if service.LastError != "" {
-					lastErrorText = service.LastError
-				}
+			safe[i] = service
+		}
+		daemon["services"] = safe
+	}
+	if engineService != nil {
+		processes["official"] = map[string]any{"pid": engineService.PID, "alive": daemonPhase != "exited"}
+		if r.URL.Query().Get("include_logs") == "1" {
+			for _, line := range engineService.TailLines {
+				logTail = append(logTail, daemonkit.RedactLogLine(line))
 			}
 		}
-		daemon["services"] = safeServices
 	}
 
 	lastOK, lastError := s.monitorHistory.record(checked, failure)
@@ -659,19 +546,16 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		owner = os.Getpid()
 	}
 	projects, err := s.store.CountRegisteredProjects(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	today := checked.Format(time.DateOnly)
 	todayKnowledge, err := s.store.CountDatedKnowledge(ctx, today)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	projectQueues, err := s.store.MonitorProjectQueues(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 
@@ -737,18 +621,31 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inbox, err := s.inbox.Summary(r.Context(), "")
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
-	health := s.engineHealth(r.Context())
-	ok := health.OK
-	status := "ready"
-	if !ok {
-		status = "degraded"
+	daemon, phase, serviceErr, _ := s.inspectDaemonEngine(r.Context())
+	var health engineHealth
+	switch phase {
+	case "starting", "exited":
+		health.Error = serviceErr
+	default:
+		ctx, cancel := context.WithTimeout(r.Context(), healthFirstWaitLimit)
+		health, _ = s.probeAndCacheEngineHealth(ctx, engineHealthProbeTimeout, false)
+		cancel()
+		if ctx.Err() == context.DeadlineExceeded {
+			health, _, _, _ = s.monitorHistory.snapshot()
+		}
+		phase = "degraded"
+		if health.OK {
+			phase = "ready"
+		}
 	}
-	daemonMap, _, _, _ := s.inspectDaemonEngine(r.Context())
-	writeJSON(w, 200, map[string]any{"ok": ok, "gateway_ok": true, "gateway_ready": true, "engine_ok": ok, "engine_ready": ok,
-		"owner_pid": resolveOwnerPID(daemonMap), "status": status, "uptime_seconds": s.uptime(), "inbox": inbox,
-		"setup_required": ok && health.Mode == engine.HealthModeSetupReady})
+	resp := map[string]any{"ok": health.OK, "gateway_ok": true, "gateway_ready": true, "engine_ok": health.OK, "engine_ready": health.OK,
+		"owner_pid": resolveOwnerPID(daemon), "status": phase, "uptime_seconds": s.uptime(), "inbox": inbox,
+		"setup_required": health.OK && health.Mode == engine.HealthModeSetupReady}
+	if health.Error != "" {
+		resp["engine_error"] = health.Error
+	}
+	writeJSON(w, 200, resp)
 }

@@ -2,13 +2,11 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
@@ -35,34 +33,17 @@ import (
 )
 
 type StackConfig struct {
-	Store                           *domain.Store
-	Native                          *native.Config
-	ManagementToken                 string
-	CompletionToken                 string
-	BridgeEndpoint, BridgeTokenFile string
-	ProbeRuntime                    map[string]any
-	AgentTokens                     map[string]string
-	DaemonStatus                    func(context.Context) map[string]any
-	DiscoveryOptions                agents.DiscoveryOptions
-	GatewayURL                      string
-	DiscoverHostWorkspaces          bool
-	HookBinaryPath                  string
-	HookBinaryPathFn                func(hostKind, profileDir string) string
-	OutputLanguage                  string
-	CompletionMaxConcurrency        int
-	CompletionTurnTimeout           time.Duration
-	InboxWorkers                    int
-	SessionExtractFallback          time.Duration
-	SessionExtractBatchSize         int
-	DatasetExtractCooldown          time.Duration
-	ConflictReviewInterval          time.Duration
-	ConflictReviewIdleDelay         time.Duration
+	gateway.Config
+	Native                   *native.Config
+	CompletionToken          string
+	CompletionMaxConcurrency int
+	CompletionTurnTimeout    time.Duration
 }
 
 type GatewayStack struct {
-	Gateway      *gateway.Server
-	Profiles     *profiles.Service
-	EngineCloser io.Closer
+	Gateway  *gateway.Server
+	Profiles *profiles.Service
+	Engine   *native.Engine
 }
 
 type activeProfileGate struct {
@@ -117,11 +98,7 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 		return nil, err
 	}
 	if cfg.CompletionToken == "" {
-		var secret [32]byte
-		if _, err := rand.Read(secret[:]); err != nil {
-			return nil, err
-		}
-		cfg.CompletionToken = hex.EncodeToString(secret[:])
+		cfg.CompletionToken = randomHex(32)
 	}
 	completions, err := completion.NewServer(completion.Config{Token: cfg.CompletionToken, SharedExecutor: sharedExec})
 	if err != nil {
@@ -131,43 +108,32 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 	if err != nil {
 		return nil, err
 	}
-	server, err := gateway.NewServer(gateway.Config{Unified: cfg.Store, Engine: adapter, Models: adapter,
-		ManagementToken: cfg.ManagementToken, AgentTokens: cfg.AgentTokens, DaemonStatus: cfg.DaemonStatus,
-		OutputLanguage: cfg.OutputLanguage, InboxWorkers: cfg.InboxWorkers, InProcessBridge: true,
-		BridgeEndpoint: cfg.BridgeEndpoint, BridgeTokenFile: cfg.BridgeTokenFile, DiscoveryOptions: cfg.DiscoveryOptions,
-		GatewayURL: cfg.GatewayURL, ProbeRuntime: cfg.ProbeRuntime, MCPHandler: mcpServer.Handler(),
-		DiscoverHostWorkspaces: cfg.DiscoverHostWorkspaces, HookBinaryPath: cfg.HookBinaryPath, HookBinaryPathFn: cfg.HookBinaryPathFn,
-		SessionExtractFallback: cfg.SessionExtractFallback, SessionExtractBatchSize: cfg.SessionExtractBatchSize,
-		DatasetExtractCooldown: cfg.DatasetExtractCooldown, ConflictReviewInterval: cfg.ConflictReviewInterval,
-		ConflictReviewIdleDelay: cfg.ConflictReviewIdleDelay,
-		CompletionHandler:       completions.Handler(), ProfilesHandler: profileService.Handler()})
+	cfg.Unified, cfg.Engine, cfg.Models = cfg.Store, adapter, adapter
+	cfg.InProcessBridge = true
+	cfg.MCPHandler, cfg.CompletionHandler, cfg.ProfilesHandler = mcpServer.Handler(), completions.Handler(), profileService.Handler()
+	server, err := gateway.NewServer(cfg.Config)
 	if err != nil {
 		return nil, errors.Join(err, profileService.Close(context.Background()))
 	}
 	mcpServer.SetRememberService(server.MCPRememberService())
 	mcpServer.SetRegistryLocker(server.RegistryLocker())
-	return &GatewayStack{Gateway: server, Profiles: profileService, EngineCloser: adapter}, nil
+	return &GatewayStack{Gateway: server, Profiles: profileService, Engine: adapter}, nil
 }
 
 func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("daemon", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags := commandFlags("daemon", stderr)
 	path := flags.String("config", "", "runtime configuration")
 	listen := flags.String("listen", "", "IPv4 loopback listen address")
 	flags.String("engine-url", "", "existing engine URL")
 	store := flags.String("store-root", "", "store root")
 	managementKey := flags.String("management-token-file", "", "gateway management token file")
 	flags.Bool("no-engine-spawn", false, "attach to an existing engine")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return 0
-	} else if err != nil || flags.NArg() != 0 {
-		return 2
+	if ok, code := parseFlags(flags, args, true); !ok {
+		return code
 	}
 	attach := false
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "engine-url" || f.Name == "no-engine-spawn" {
-			attach = true
-		}
+		attach = attach || f.Name == "engine-url" || f.Name == "no-engine-spawn"
 	})
 	if attach {
 		return reportError(stderr, errors.New("native engine does not support --engine-url or --no-engine-spawn attach mode"))
@@ -196,24 +162,18 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	resolved.GatewayURL = "http://" + gatewayAddr
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serveResolvedDaemon(ctx, cfg, resolved, attach, stdout); err != nil {
-		return reportError(stderr, err)
-	}
-	return 0
+	return reportError(stderr, serveResolvedDaemon(ctx, cfg, resolved, stdout))
 }
 
-func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.Writer) error {
+func serveDaemon(ctx context.Context, cfg runtimeConfig, stdout io.Writer) error {
 	resolved, err := resolveRuntime(cfg)
 	if err != nil {
 		return err
 	}
-	return serveResolvedDaemon(ctx, cfg, resolved, attach, stdout)
+	return serveResolvedDaemon(ctx, cfg, resolved, stdout)
 }
 
-func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolvedRuntime, attach bool, stdout io.Writer) (err error) {
-	if attach {
-		return errors.New("native engine does not support --engine-url or --no-engine-spawn attach mode")
-	}
+func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolvedRuntime, stdout io.Writer) (err error) {
 	cfg.StoreRoot, cfg.GatewayURL = resolved.CanonicalStoreRoot, resolved.GatewayURL
 	if cur, rlimitErr := daemon.EnsureFileDescriptorLimit(daemon.DefaultTargetNoFileLimit); rlimitErr != nil {
 		log.Printf("daemon rlimit nofile raise skipped: current=%d err=%v", cur, rlimitErr)
@@ -229,12 +189,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 			return fmt.Errorf("completion token: %w", err)
 		}
 	}
-	if original := cfg.localPath(cfg.ExplicitStore); original != "" && original != cfg.StoreRoot {
-		if err := validateNativeStoreFiles(original, cfg.Path); err != nil {
-			return err
-		}
-	}
-	if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
+	if err := cfg.validateNativeStore(); err != nil {
 		return err
 	}
 	daemonConfig, err := daemonOwnerConfig(cfg, []string{cfg.GatewayURL})
@@ -250,16 +205,20 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	}
 	var store *domain.Store
 	var stack *GatewayStack
-	shutdown := func() {
+	var tokenDir string
+	defer func() {
+		defer func() {
+			if tokenDir != "" {
+				err = errors.Join(err, os.RemoveAll(tokenDir))
+			}
+		}()
 		stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		var gatewayStopErr error
 		if stack != nil {
 			gatewayStopErr = stack.Gateway.Shutdown(stop)
 			err = errors.Join(err, gatewayStopErr)
-			if stack.Profiles != nil {
-				err = errors.Join(err, stack.Profiles.Close(stop))
-			}
+			err = errors.Join(err, stack.Profiles.Close(stop))
 		}
 		err = errors.Join(err, supervisor.Stop(stop))
 		bridge.CloseAllPools()
@@ -267,17 +226,11 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 			log.Printf("daemon shutdown: background workers still active after drain timeout; skipping engine/store close")
 			return
 		}
-		if stack != nil && stack.EngineCloser != nil {
-			err = errors.Join(err, stack.EngineCloser.Close())
+		if stack != nil {
+			err = errors.Join(err, stack.Engine.Close())
 		}
 		if store != nil {
 			err = errors.Join(err, store.Close())
-		}
-	}
-	// Cover failures before the gateway and its dependencies have been assembled.
-	defer func() {
-		if store == nil {
-			shutdown()
 		}
 	}()
 
@@ -286,25 +239,20 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	cleanupStaleDaemonRunDirs(cfg.StoreRoot)
 
 	if cfg.CompletionTokenFile == "" {
-		dir, tempErr := canonicalStoreRuntimeDir(cfg.StoreRoot, "memlane-completion-")
-		if tempErr != nil {
-			return tempErr
-		}
-		defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
-		var secret [32]byte
-		if _, err := rand.Read(secret[:]); err != nil {
+		tokenDir, err = canonicalStoreRuntimeDir(cfg.StoreRoot, "memlane-completion-")
+		if err != nil {
 			return err
 		}
-		completionToken = hex.EncodeToString(secret[:])
-		cfg.CompletionTokenFile = filepath.Join(dir, "completion.token")
+		completionToken = randomHex(32)
+		cfg.CompletionTokenFile = filepath.Join(tokenDir, "completion.token")
 		if err := os.WriteFile(cfg.CompletionTokenFile, []byte(completionToken), 0o600); err != nil {
 			return err
 		}
 	}
-	stackCfg := StackConfig{ManagementToken: management, CompletionToken: completionToken,
+	stackCfg := StackConfig{CompletionToken: completionToken, Config: gateway.Config{ManagementToken: management,
 		GatewayURL: cfg.GatewayURL, DiscoverHostWorkspaces: true,
 		BridgeTokenFile: cfg.CompletionTokenFile, OutputLanguage: cfg.OutputLanguage,
-		BridgeEndpoint: strings.TrimRight(cfg.GatewayURL, "/") + "/v1"}
+		BridgeEndpoint: strings.TrimRight(cfg.GatewayURL, "/") + "/v1"}}
 	if exe, err := os.Executable(); err == nil && filepath.IsAbs(exe) && !isEphemeralExecutable(exe) {
 		stackCfg.HookBinaryPath = filepath.Clean(exe)
 	}
@@ -359,7 +307,6 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	if err != nil {
 		return err
 	}
-	defer shutdown()
 	stackCfg.Store = store
 	stack, err = mountGatewayStack(ctx, stackCfg)
 	if err != nil {
@@ -424,20 +371,11 @@ func ensureNativeStoreRoot(root string) error {
 // Daily/dev stores (first_install == nil) use .daemon-owner.json; first-install stores
 // (first_install != nil) use .memlane-dev-owner.json via the unified owners.OwnerCodec.
 func daemonOwnerConfig(cfg runtimeConfig, endpoints []string) (daemon.Config, error) {
+	if cfg.firstRuntimeErr != nil {
+		return daemon.Config{}, cfg.firstRuntimeErr
+	}
 	config := daemon.Config{StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, Endpoints: endpoints, LogDir: filepath.Join(cfg.StoreRoot, "logs")}
-	if len(cfg.raw) == 0 {
-		return config, nil
-	}
-	var first struct {
-		CompletionURL       string                       `json:"completion_url"`
-		Installation        *bootstrap.FirstInstallation `json:"first_install"`
-		ResourcesDir        string                       `json:"resources_dir"`
-		GenerationMode      string                       `json:"generation_mode"`
-		GenerationReference *owners.GenerationReference  `json:"generation_reference"`
-	}
-	if err := json.Unmarshal(cfg.raw, &first); err != nil {
-		return config, err
-	}
+	first := cfg.firstRuntime
 	if first.Installation == nil {
 		return config, nil
 	}
@@ -488,62 +426,54 @@ func isManagedDaemonRunEntry(name string) bool {
 // os.OpenRoot handles so directory creation and cleanup are immune to symlink
 // swaps and path re-resolution TOCTOU.
 func openSafeDaemonRunRoot(storeRoot string, create bool) (*os.Root, string, error) {
-	resolvedStore, err := filepath.EvalSymlinks(storeRoot)
+	canonicalStore, err := filepath.EvalSymlinks(storeRoot)
 	if err != nil {
 		return nil, "", err
 	}
-	canonicalStore, err := filepath.Abs(resolvedStore)
+	canonicalStore, err = filepath.Abs(canonicalStore)
 	if err != nil {
 		return nil, "", err
 	}
-	storeInfo, err := os.Stat(canonicalStore)
+	root, err := os.OpenRoot(canonicalStore)
 	if err != nil {
 		return nil, "", err
 	}
-	if !storeInfo.IsDir() {
-		return nil, "", errors.New("store root must be a directory")
+	for _, name := range []string{"cache", "daemon-run"} {
+		child, err := openDaemonRunChild(root, name, create)
+		_ = root.Close()
+		if err != nil {
+			return nil, "", err
+		}
+		root = child
 	}
-	storeRootFS, err := os.OpenRoot(canonicalStore)
-	if err != nil {
-		return nil, "", err
-	}
-	defer storeRootFS.Close()
+	return root, filepath.Join(canonicalStore, "cache", "daemon-run"), nil
+}
 
+func openDaemonRunChild(parent *os.Root, name string, create bool) (*os.Root, error) {
 	if create {
-		if mkErr := storeRootFS.Mkdir("cache", 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, "", mkErr
+		if err := parent.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
 		}
 	}
-	cacheInfo, err := storeRootFS.Lstat("cache")
+	info, err := parent.Lstat(name)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	if cacheInfo.Mode()&os.ModeSymlink != 0 || !cacheInfo.IsDir() {
-		return nil, "", errors.New("managed runtime cache directory must be a non-symlink directory")
+	if !info.IsDir() {
+		return nil, fmt.Errorf("managed runtime %s directory must be a non-symlink directory", name)
 	}
-	cacheRoot, err := storeRootFS.OpenRoot("cache")
+	child, err := parent.OpenRoot(name)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	defer cacheRoot.Close()
-
-	if create {
-		if mkErr := cacheRoot.Mkdir("daemon-run", 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, "", mkErr
-		}
+	opened, err := child.Stat(".")
+	if err == nil && !os.SameFile(info, opened) {
+		err = fmt.Errorf("managed runtime %s directory changed during validation", name)
 	}
-	runInfo, err := cacheRoot.Lstat("daemon-run")
 	if err != nil {
-		return nil, "", err
+		return nil, errors.Join(err, child.Close())
 	}
-	if runInfo.Mode()&os.ModeSymlink != 0 || !runInfo.IsDir() {
-		return nil, "", errors.New("managed runtime daemon-run directory must be a non-symlink directory")
-	}
-	runRoot, err := cacheRoot.OpenRoot("daemon-run")
-	if err != nil {
-		return nil, "", err
-	}
-	return runRoot, filepath.Clean(filepath.Join(canonicalStore, "cache", "daemon-run")), nil
+	return child, nil
 }
 
 // canonicalStoreRuntimeDir creates a symlink-free private directory under
@@ -557,11 +487,7 @@ func canonicalStoreRuntimeDir(storeRoot, pattern string) (string, error) {
 	defer runRoot.Close()
 
 	for range 8 {
-		var suffix [8]byte
-		if _, err := rand.Read(suffix[:]); err != nil {
-			return "", err
-		}
-		name := pattern + hex.EncodeToString(suffix[:])
+		name := pattern + randomHex(8)
 		if err := runRoot.Mkdir(name, 0o700); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				continue
@@ -593,13 +519,7 @@ func cleanupStaleDaemonRunDirs(storeRoot string, keepDirs ...string) {
 		}
 		keep[filepath.Clean(dir)] = struct{}{}
 	}
-	dirFile, err := runRoot.Open(".")
-	if err != nil {
-		log.Printf("daemon-run cleanup open dir failed: %v", err)
-		return
-	}
-	entries, err := dirFile.ReadDir(-1)
-	_ = dirFile.Close()
+	entries, err := fs.ReadDir(runRoot.FS(), ".")
 	if err != nil {
 		log.Printf("daemon-run cleanup read dir failed: %v", err)
 		return

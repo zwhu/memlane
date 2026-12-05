@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"os"
 	"os/exec"
@@ -21,6 +24,7 @@ import (
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/daemon"
+	"golang.org/x/image/draw"
 )
 
 func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -30,15 +34,12 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if args[0] == "sync-hooks" {
 		return runDevSyncHooks(args[1:], stdout, stderr)
 	}
-	flags := flag.NewFlagSet("dev "+args[0], flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags := commandFlags("dev "+args[0], stderr)
 	path := flags.String("config", "", "runtime configuration")
 	noUI := flags.Bool("no-ui", false, "start gateway without the desktop app")
 	jsonOut := flags.Bool("json", false, "print JSON")
-	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
-		return 0
-	} else if err != nil || flags.NArg() != 0 {
-		return 2
+	if ok, code := parseFlags(flags, args[1:], true); !ok {
+		return code
 	}
 	cfg, err := readRuntime(*path)
 	if err != nil {
@@ -53,12 +54,11 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return reportError(stderr, err)
 	}
+	var message string
 	switch args[0] {
 	case "start":
 		err = startDev(ctx, cfg, ownerConfig.LockConfig, *noUI)
-		if err == nil {
-			return printResult(stdout, stderr, *jsonOut, "ready", map[string]string{"status": "ready"})
-		}
+		message = "ready"
 	case "status":
 		var inspection daemon.OwnerInspection
 		inspection, err = ownerConfig.LockConfig.InspectOwnerReadOnly(cfg.StoreRoot)
@@ -96,15 +96,9 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			})
 		}
 	case "open":
-		err = openDev(cfg)
-		if err == nil {
-			return printResult(stdout, stderr, *jsonOut, "opened", map[string]string{"status": "opened"})
-		}
+		err, message = openDev(cfg), "opened"
 	case "stop":
-		err = stopOwner(ctx, cfg)
-		if err == nil {
-			return printResult(stdout, stderr, *jsonOut, "stopped", map[string]string{"status": "stopped"})
-		}
+		err, message = stopResolvedOwner(ctx, cfg, ownerConfig.LockConfig), "stopped"
 	case "recover":
 		var recovery daemon.RecoverResult
 		recovery, err = daemon.RecoverStaleOwner(ctx, daemon.RecoverOptions{LockConfig: ownerConfig.LockConfig, StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, CheckURLs: []string{cfg.GatewayURL}})
@@ -114,7 +108,10 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	default:
 		err = fmt.Errorf("unknown dev command %q", args[0])
 	}
-	return reportError(stderr, err)
+	if err != nil {
+		return reportError(stderr, err)
+	}
+	return printResult(stdout, stderr, *jsonOut, message, map[string]string{"status": message})
 }
 
 func stopOwner(ctx context.Context, cfg runtimeConfig) error {
@@ -123,13 +120,17 @@ func stopOwner(ctx context.Context, cfg runtimeConfig) error {
 		return err
 	}
 	cfg.StoreRoot = resolved.OwnerLockDir
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	ownerConfig, err := daemonOwnerConfig(cfg, nil)
 	if err != nil {
 		return err
 	}
-	return ownerConfig.LockConfig.StopVerifiedOwner(ctx, cfg.StoreRoot, cfg.Path, 38*time.Second, 3*time.Second)
+	return stopResolvedOwner(ctx, cfg, ownerConfig.LockConfig)
+}
+
+func stopResolvedOwner(ctx context.Context, cfg runtimeConfig, lock daemon.LockConfig) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return lock.StopVerifiedOwner(ctx, cfg.StoreRoot, cfg.Path, 38*time.Second, 3*time.Second)
 }
 
 func printResult(stdout, stderr io.Writer, jsonOut bool, label string, result any) int {
@@ -149,10 +150,11 @@ func gatewayHealth(ctx context.Context, cfg runtimeConfig) (gatewayOK, engineOK 
 	if err != nil {
 		return false, false, "", 0
 	}
-	state, err := daemon.LoopbackGetJSON(ctx, "http://"+addr, "/api/health", map[string]string{"Authorization": "Bearer " + token}, time.Second)
-	if err != nil {
-		return false, false, "", 0
+	get := func(path string) map[string]any {
+		result, _ := daemon.LoopbackGetJSON(ctx, "http://"+addr, path, map[string]string{"Authorization": "Bearer " + token}, time.Second)
+		return result
 	}
+	state := get("/api/health")
 	gatewayOK = state["gateway_ok"] == true || state["ok"] == true
 	if rawEngineOK, exists := state["engine_ok"]; exists {
 		engineOK = rawEngineOK == true
@@ -160,37 +162,20 @@ func gatewayHealth(ctx context.Context, cfg runtimeConfig) (gatewayOK, engineOK 
 		engineOK = state["ok"] == true
 	}
 	status, _ = state["status"].(string)
-	if rawPID, ok := state["owner_pid"].(float64); ok && rawPID > 0 {
-		ownerPID = int(rawPID)
+	pid, _ := state["owner_pid"].(float64)
+	if gatewayOK && pid <= 0 {
+		pid, _ = get("/v1/runtime/monitor")["owner_pid"].(float64)
 	}
-	if gatewayOK && ownerPID == 0 {
-		if mon, monErr := daemon.LoopbackGetJSON(ctx, "http://"+addr, "/v1/runtime/monitor", map[string]string{"Authorization": "Bearer " + token}, time.Second); monErr == nil {
-			if rawPID, ok := mon["owner_pid"].(float64); ok && rawPID > 0 {
-				ownerPID = int(rawPID)
-			}
-		}
-	}
-	return gatewayOK, engineOK, status, ownerPID
+	return gatewayOK, engineOK, status, int(max(pid, 0))
 }
 
 func gatewayReadyForOwner(ctx context.Context, cfg runtimeConfig, expectedOwnerPID int) bool {
 	gatewayOK, _, _, ownerPID := gatewayHealth(ctx, cfg)
-	if !gatewayOK {
-		return false
-	}
-	if expectedOwnerPID > 0 && ownerPID != expectedOwnerPID {
-		return false
-	}
-	return true
+	return gatewayOK && (expectedOwnerPID <= 0 || ownerPID == expectedOwnerPID)
 }
 
 func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConfig, noUI bool) error {
-	if original := cfg.localPath(cfg.ExplicitStore); original != "" && original != cfg.StoreRoot {
-		if err := validateNativeStoreFiles(original, cfg.Path); err != nil {
-			return err
-		}
-	}
-	if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
+	if err := cfg.validateNativeStore(); err != nil {
 		return err
 	}
 	if err := ensureNativeStoreRoot(cfg.StoreRoot); err != nil {
@@ -350,10 +335,6 @@ func isEphemeralExecutable(executable string) bool {
 	return false
 }
 
-func devStagedExecutablePath(stateDir string) string {
-	return hooks.DevStagedExecutablePath(stateDir)
-}
-
 type syncedHost struct {
 	Host    string   `json:"host"`
 	Changed bool     `json:"changed"`
@@ -362,17 +343,17 @@ type syncedHost struct {
 }
 
 func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("dev sync-hooks", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags := commandFlags("dev sync-hooks", stderr)
 	path := flags.String("config", "", "runtime configuration")
 	host := flags.String("host", "", "specific connected host to sync")
 	binary := flags.String("binary", "", "absolute Memlane executable path for hook commands")
 	dryRun := flags.Bool("dry-run", false, "preview managed hook changes without writing")
 	apply := flags.Bool("apply", false, "apply managed hook changes")
 	jsonOut := flags.Bool("json", false, "print JSON")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return 0
-	} else if err != nil || flags.NArg() != 0 || (*apply && *dryRun) {
+	if ok, code := parseFlags(flags, args, true); !ok {
+		return code
+	}
+	if *apply && *dryRun {
 		return 2
 	}
 	cfg, err := readRuntime(*path)
@@ -512,7 +493,7 @@ func resolveSyncHooksBinary(explicit string, apply bool) (string, error) {
 		return "", err
 	}
 	if !apply {
-		return devStagedExecutablePath(stateDir), nil
+		return hooks.DevStagedExecutablePath(stateDir), nil
 	}
 	return stageDevExecutable(stateDir, exe)
 }
@@ -521,53 +502,37 @@ func resolveSyncHookTargets(cfg runtimeConfig, selectedHost string) ([]hooks.Ins
 	home, _ := os.UserHomeDir()
 	discovery := agents.DiscoveryOptions{}
 	detected := agents.DetectHosts(discovery)
+	options := func(host, kind, profile string) hooks.InstallOptions {
+		return hooks.InstallOptions{Host: host, ProfileDir: profile, HomeDir: home,
+			GatewayURL: cfg.GatewayURL, KeyFile: existingHostKeyFile(cfg, host, kind, profile),
+			MCPConfigPath: hooks.DefaultHostMCPConfigPath(host, home)}
+	}
 	if selectedHost != "" {
-		canonical := hooks.CanonicalHost(selectedHost)
-		if canonical == "" {
+		host := hooks.CanonicalHost(selectedHost)
+		if host == "" {
 			return nil, fmt.Errorf("unknown hook host %q", selectedHost)
 		}
-		agentKind := canonical
-		if canonical == hooks.HostTraeIDE {
-			agentKind = agents.HostTraeIDE
-		}
-		profileDir := agents.DefaultProfileDir(agentKind, discovery)
+		kind := discoveryHost(host)
+		profile := agents.DefaultProfileDir(kind, discovery)
 		for _, item := range detected {
-			if hooks.CanonicalHost(item.Kind) == canonical && item.ProfileDir != "" {
-				profileDir = item.ProfileDir
+			if hooks.CanonicalHost(item.Kind) == host && item.ProfileDir != "" {
+				profile = item.ProfileDir
 				break
 			}
 		}
-		keyFile := existingHostKeyFile(cfg, canonical, agentKind, profileDir)
-		if keyFile == "" {
-			return nil, fmt.Errorf("host %s is not connected in store (missing agent key file)", canonical)
+		target := options(host, kind, profile)
+		if target.KeyFile == "" {
+			return nil, fmt.Errorf("host %s is not connected in store (missing agent key file)", host)
 		}
-		return []hooks.InstallOptions{{
-			Host:          canonical,
-			ProfileDir:    profileDir,
-			HomeDir:       home,
-			GatewayURL:    cfg.GatewayURL,
-			KeyFile:       keyFile,
-			MCPConfigPath: hooks.DefaultHostMCPConfigPath(canonical, home),
-		}}, nil
+		return []hooks.InstallOptions{target}, nil
 	}
-	targets := make([]hooks.InstallOptions, 0, len(detected))
+	var targets []hooks.InstallOptions
 	for _, item := range detected {
-		canonical := hooks.CanonicalHost(item.Kind)
-		if canonical == "" || !item.ProfileFound {
-			continue
+		if host := hooks.CanonicalHost(item.Kind); host != "" && item.ProfileFound {
+			if target := options(host, item.Kind, item.ProfileDir); target.KeyFile != "" {
+				targets = append(targets, target)
+			}
 		}
-		keyFile := existingHostKeyFile(cfg, canonical, item.Kind, item.ProfileDir)
-		if keyFile == "" {
-			continue
-		}
-		targets = append(targets, hooks.InstallOptions{
-			Host:          canonical,
-			ProfileDir:    item.ProfileDir,
-			HomeDir:       home,
-			GatewayURL:    cfg.GatewayURL,
-			KeyFile:       keyFile,
-			MCPConfigPath: hooks.DefaultHostMCPConfigPath(canonical, home),
-		})
 	}
 	return targets, nil
 }
@@ -588,26 +553,22 @@ func existingHostKeyFile(cfg runtimeConfig, canonicalHost, agentKind, profileDir
 }
 
 func stageDevExecutable(stateDir, sourcePath string) (string, error) {
-	baseDir := filepath.Join(stateDir, "dev")
-	target := filepath.Join(baseDir, "memlane")
+	target := hooks.DevStagedExecutablePath(stateDir)
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return "", err
+	}
 	if runtime.GOOS == "darwin" {
-		contentsDir := filepath.Join(baseDir, "Memlane.app", "Contents")
-		macOSDir := filepath.Join(contentsDir, "MacOS")
-		if err := os.MkdirAll(macOSDir, 0o700); err != nil {
-			return "", err
-		}
-		if err := ensureDevBundleFile(filepath.Join(contentsDir, "PkgInfo"), []byte("APPL????")); err != nil {
-			return "", err
-		}
-		if err := ensureDevBundleFile(filepath.Join(contentsDir, "Info.plist"), []byte(devAppInfoPlist)); err != nil {
-			return "", err
+		contentsDir := filepath.Dir(filepath.Dir(target))
+		for _, bundle := range []struct{ name, contents string }{
+			{"PkgInfo", "APPL????"}, {"Info.plist", devAppInfoPlist},
+		} {
+			if err := ensureDevBundleFile(filepath.Join(contentsDir, bundle.name), []byte(bundle.contents)); err != nil {
+				return "", err
+			}
 		}
 		if err := ensureDevAppIcon(contentsDir); err != nil {
 			return "", err
 		}
-		target = filepath.Join(macOSDir, "Memlane")
-	} else if err := os.MkdirAll(baseDir, 0o700); err != nil {
-		return "", err
 	}
 
 	srcHash, err := fileSHA256(sourcePath)
@@ -628,25 +589,14 @@ func stageDevExecutable(stateDir, sourcePath string) (string, error) {
 		return "", err
 	}
 	tmpPath := tmp.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := io.Copy(tmp, src); err != nil {
-		return "", errors.Join(err, tmp.Close())
-	}
-	if err := tmp.Chmod(0o700); err != nil {
-		return "", errors.Join(err, tmp.Close())
-	}
-	if err := tmp.Close(); err != nil {
+	defer os.Remove(tmpPath)
+	_, copyErr := io.Copy(tmp, src)
+	if err := errors.Join(copyErr, tmp.Chmod(0o700), tmp.Close()); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
 		return "", err
 	}
-	cleanupTmp = false
 	return target, nil
 }
 
@@ -676,44 +626,11 @@ func ensureDevAppIcon(contentsDir string) error {
 			return nil
 		}
 	}
-	tmpDir, err := os.MkdirTemp(resourcesDir, ".iconset-*")
+	icon, err := encodeDevAppIcon(memlane.AppIconPNG)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	srcPNG := filepath.Join(tmpDir, "source.png")
-	if err := os.WriteFile(srcPNG, memlane.AppIconPNG, 0o600); err != nil {
-		return err
-	}
-	iconsetDir := filepath.Join(tmpDir, "AppIcon.iconset")
-	if err := os.MkdirAll(iconsetDir, 0o700); err != nil {
-		return err
-	}
-	specs := []struct {
-		name string
-		size string
-	}{
-		{"icon_16x16.png", "16"},
-		{"icon_16x16@2x.png", "32"},
-		{"icon_32x32.png", "32"},
-		{"icon_32x32@2x.png", "64"},
-		{"icon_128x128.png", "128"},
-		{"icon_128x128@2x.png", "256"},
-		{"icon_256x256.png", "256"},
-		{"icon_256x256@2x.png", "512"},
-		{"icon_512x512.png", "512"},
-		{"icon_512x512@2x.png", "1024"},
-	}
-	for _, spec := range specs {
-		if out, err := exec.Command("sips", "-z", spec.size, spec.size, srcPNG, "--out", filepath.Join(iconsetDir, spec.name)).CombinedOutput(); err != nil {
-			return fmt.Errorf("sips %s: %w (%s)", spec.name, err, strings.TrimSpace(string(out)))
-		}
-	}
-	builtICNS := filepath.Join(tmpDir, "AppIcon.icns")
-	if out, err := exec.Command("iconutil", "-c", "icns", iconsetDir, "-o", builtICNS).CombinedOutput(); err != nil {
-		return fmt.Errorf("iconutil: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	if err := os.Rename(builtICNS, icnsPath); err != nil {
+	if err := agents.AtomicWriteFile(icnsPath, icon, 0o600); err != nil {
 		return err
 	}
 	if err := os.WriteFile(stampPath, []byte(wantStamp+"\n"), 0o600); err != nil {
@@ -722,6 +639,38 @@ func ensureDevAppIcon(contentsDir string) error {
 	now := time.Now()
 	_ = os.Chtimes(filepath.Dir(contentsDir), now, now)
 	return nil
+}
+
+func encodeDevAppIcon(data []byte) ([]byte, error) {
+	source, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	out.WriteString("icns")
+	out.Write(make([]byte, 4)) // Container length, filled after writing the images.
+	for _, entry := range []struct {
+		size  int
+		types string
+	}{
+		{16, "icp4"}, {32, "icp5ic11"}, {64, "icp6ic12"}, {128, "ic07"},
+		{256, "ic08ic13"}, {512, "ic09ic14"}, {1024, "ic10"},
+	} {
+		resized := image.NewNRGBA(image.Rect(0, 0, entry.size, entry.size))
+		draw.CatmullRom.Scale(resized, resized.Bounds(), source, source.Bounds(), draw.Src, nil)
+		var encoded bytes.Buffer
+		if err := png.Encode(&encoded, resized); err != nil {
+			return nil, err
+		}
+		for i := 0; i < len(entry.types); i += 4 {
+			out.WriteString(entry.types[i : i+4])
+			out.Write(binary.BigEndian.AppendUint32(nil, uint32(8+encoded.Len())))
+			out.Write(encoded.Bytes())
+		}
+	}
+	icon := out.Bytes()
+	binary.BigEndian.PutUint32(icon[4:8], uint32(len(icon)))
+	return icon, nil
 }
 
 func fileSHA256(path string) (string, error) {

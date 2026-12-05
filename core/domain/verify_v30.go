@@ -77,7 +77,7 @@ func VerifyUnifiedMigration(ctx context.Context, path string, report UnifiedMigr
 	if err := requireV30Regular(path); err != nil {
 		return err
 	}
-	db, err := openUnifiedReader(path, false)
+	db, err := openUnifiedReader(path)
 	if err != nil {
 		return err
 	}

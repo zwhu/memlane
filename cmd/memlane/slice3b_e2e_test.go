@@ -130,14 +130,7 @@ func TestAnchorForgottenRestoreEndToEnd(t *testing.T) {
 			}
 			request := func(method, path, token string, want int) *httptest.ResponseRecorder {
 				t.Helper()
-				r := httptest.NewRequestWithContext(ctx, method, path, nil)
-				r.Header.Set("Authorization", "Bearer "+token)
-				w := httptest.NewRecorder()
-				srv.Handler().ServeHTTP(w, r)
-				if w.Code != want {
-					t.Fatalf("%s returned %d, want %d", method, w.Code, want)
-				}
-				return w
+				return testGatewayRequest(t, srv.Handler(), method, path, token, "", want)
 			}
 			const list = "/api/projects/p/forgotten"
 			restore := list + "/" + old.DocumentID + "/restore"

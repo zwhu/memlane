@@ -82,7 +82,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := s.exec.Health(r.Context())
 	if err != nil {
-		writeFailure(w, err)
+		writeFailure(w, err, "")
 		return
 	}
 	writeJSON(w, 200, body)
@@ -108,24 +108,11 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil, gatewayError("invalid_request", 400)
 	})
-	status, code := 200, "ok"
 	if err != nil {
-		status, code = failureStatusAndCode(err)
-	}
-	if err != nil {
-		writeFailureHeaders(w, err)
-	}
-	receipt := writeReceipt(w, res.RequestID, code)
-	if err != nil {
-		if receipt == "" {
-			writeError(w, code, status)
-			return
-		}
-		writeJSON(w, status, map[string]any{"error": map[string]string{
-			"code": code, "message": receipt, "type": "completion_error",
-		}})
+		writeFailure(w, err, res.RequestID)
 		return
 	}
+	writeReceipt(w, res.RequestID, "ok")
 	writeJSON(w, 200, map[string]any{"id": "chatcmpl-" + res.RequestID, "object": "chat.completion", "created": time.Now().Unix(), "model": res.Model,
 		"choices": []any{map[string]any{"index": 0, "message": bridge.Message{Role: "assistant", Content: res.Content}, "finish_reason": "stop"}}})
 }
@@ -151,7 +138,11 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 func writeError(w http.ResponseWriter, code string, status int) {
-	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": code, "type": "completion_error"}})
+	writeCompletionError(w, status, code, code)
+}
+
+func writeCompletionError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message, "type": "completion_error"}})
 }
 
 func writeFailureHeaders(w http.ResponseWriter, err error) {
@@ -167,10 +158,14 @@ func writeFailureHeaders(w http.ResponseWriter, err error) {
 	}
 }
 
-func writeFailure(w http.ResponseWriter, err error) {
+func writeFailure(w http.ResponseWriter, err error, requestID string) {
 	writeFailureHeaders(w, err)
 	status, code := failureStatusAndCode(err)
-	writeError(w, code, status)
+	message := writeReceipt(w, requestID, code)
+	if message == "" {
+		message = code
+	}
+	writeCompletionError(w, status, code, message)
 }
 
 func (s *Server) start(addr string) (string, *loopbackServer, error) {

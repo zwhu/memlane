@@ -42,7 +42,7 @@ func (s *UnifiedStore) GatewayExtractionForDelivery(ctx context.Context, rowID i
 }
 
 func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64) ([]UnifiedGatewayWork, error) {
-	rows, err := s.Reader().QueryContext(ctx, `WITH eligible AS NOT MATERIALIZED (
+	return readGatewayRows(ctx, s.Reader(), `WITH eligible AS NOT MATERIALIZED (
 		SELECT m.*, (`+unifiedGatewayExtractable+`) AS ready_to_extract FROM messages m WHERE `+unifiedWorkKnown+`
 		AND (m.capture_phase='pending' OR m.extract_ready_at='' OR m.extract_ready_at<=?)
 		AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.dataset_id=m.dataset_id AND u.session_id=m.session_id AND u.agent_id=m.agent_id AND u.user_id=m.user_id AND u.archive_state<>'deleted'
@@ -66,21 +66,11 @@ func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64) 
 		AND coalesce(json_extract(m.meta_json,'$.automatic'),1)=coalesce(json_extract(f.meta_json,'$.automatic'),1)
 		AND m.kind IN ('capture_qa','capture_trace') AND m.archive_state='available' AND m.task_id IS NOT NULL
 		AND m.capture_phase='saved' AND m.ready_to_extract)
-		ORDER BY m.event_at,m.row_id`, NowUTCMicro(), deliveredRow)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []UnifiedGatewayWork
-	for rows.Next() {
-		var w UnifiedGatewayWork
-		if err := rows.Scan(&w.RowID, &w.UpdatedAt, &w.TaskID, &w.DatasetID, &w.ProjectID, &w.SessionID, &w.AgentID, &w.UserID,
-			&w.Kind, &w.NativeIdempotencyKey, &w.CapturePhase, &w.DeliveryPurpose, &w.PayloadJSON, &w.EntryID, &w.DocumentID, &w.ContentHash, &w.Automatic, &w.EngineUserID, &w.ExtractMode); err != nil {
-			return nil, err
-		}
-		out = append(out, w)
-	}
-	return out, rows.Err()
+		ORDER BY m.event_at,m.row_id`, func(row scanner) (w UnifiedGatewayWork, err error) {
+		err = row.Scan(&w.RowID, &w.UpdatedAt, &w.TaskID, &w.DatasetID, &w.ProjectID, &w.SessionID, &w.AgentID, &w.UserID,
+			&w.Kind, &w.NativeIdempotencyKey, &w.CapturePhase, &w.DeliveryPurpose, &w.PayloadJSON, &w.EntryID, &w.DocumentID, &w.ContentHash, &w.Automatic, &w.EngineUserID, &w.ExtractMode)
+		return
+	}, NowUTCMicro(), deliveredRow)
 }
 
 func (s *UnifiedStore) FinishGatewayDelivery(ctx context.Context, w UnifiedGatewayWork, entry, doc, hash string) error {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 func (e *Engine) v30Extract(ctx context.Context, req engine.ExtractRequest) (out engine.ExtractResult, err error) {
@@ -23,12 +24,7 @@ func (e *Engine) v30Extract(ctx context.Context, req engine.ExtractRequest) (out
 		return out, err
 	}
 	defer done()
-	if req.OutputLanguage != "" {
-		model.OutputLanguage = req.OutputLanguage
-	}
-	if model.OutputLanguage == "" {
-		model.OutputLanguage = "简体中文"
-	}
+	model = extractionLanguage(model, req.OutputLanguage)
 	out.PipelineRunID = req.AttemptID
 	if out.PipelineRunID == "" {
 		out.PipelineRunID = uuid.NewString()
@@ -87,7 +83,7 @@ ORDER BY event_at,row_id`,
 	if err != nil {
 		return nil, err
 	}
-	return collectRows(rows, scanRawEntry)
+	return sqliteutil.CollectRows(rows, scanRawEntry)
 }
 
 func v30GroupReceipt(ctx context.Context, db interface {
@@ -227,13 +223,8 @@ func (e *Engine) v30ExtractSessions(ctx context.Context, req engine.ExtractReque
   AND NOT EXISTS(SELECT value FROM json_each(excluded.payload_json,'$.entry_ids')
    EXCEPT SELECT value FROM json_each(ops_records.payload_json,'$.entry_ids')))`,
 					uuid.NewString(), ds, out.PipelineRunID, key, payload, stamp, stamp)
-				if err != nil {
+				if err := requireAffectedRows(receipt, err, 1, engine.ErrConflict); err != nil {
 					return err
-				}
-				if n, err := receipt.RowsAffected(); err != nil {
-					return err
-				} else if n != 1 {
-					return engine.ErrConflict
 				}
 				for _, entry := range window.ClaimedEntryIDs {
 					phase := "reviewed_empty"
@@ -242,13 +233,8 @@ func (e *Engine) v30ExtractSessions(ctx context.Context, req engine.ExtractReque
 					}
 					res, err := tx.ExecContext(ctx, `UPDATE messages SET extract_phase=?,extract_result_unknown=0,updated_at=?
  WHERE dataset_id=? AND session_id=? AND entry_id=? AND archive_state='available' AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?) AND coalesce(json_extract(meta_json,'$.content_hash'),json_extract(meta_json,'$.payload_sha256'),'')=?`, phase, stamp, ds, session, entry, req.Scope.UserID, req.Scope.UserID, hashes[entry])
-					if err != nil {
+					if err := requireAffectedRows(res, err, 1, engine.ErrConflict); err != nil {
 						return err
-					}
-					if n, err := res.RowsAffected(); err != nil {
-						return err
-					} else if n != 1 {
-						return engine.ErrConflict
 					}
 				}
 				return nil
@@ -302,7 +288,7 @@ func v30PublishLesson(ctx context.Context, tx *sql.Tx, ds, session, date string,
 	if err != nil {
 		return "", err
 	}
-	ids, err := collectRows(rows, func(r *sql.Rows) (id string, err error) { err = r.Scan(&id); return })
+	ids, err := sqliteutil.CollectRows(rows, func(r *sql.Rows) (id string, err error) { err = r.Scan(&id); return })
 	if err != nil {
 		return "", err
 	}

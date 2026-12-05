@@ -18,7 +18,7 @@ func ReadGenerationSnapshot(ctx context.Context, path string) (GenerationState, 
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return state, nil, nil, fmt.Errorf("generation store must be a private regular file: %w", ErrConflict)
 	}
-	db, err := openUnifiedReader(path, false)
+	db, err := openUnifiedReader(path)
 	if err != nil {
 		return state, nil, nil, err
 	}

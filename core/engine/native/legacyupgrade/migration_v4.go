@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 // migrateV3ToV4 retires all static code graph derived data (code datasets,
@@ -61,52 +63,9 @@ func migrateV3ToV4(ctx context.Context, tx *sql.Tx) error {
 }
 
 func retireCodeChunksTx(ctx context.Context, tx *sql.Tx) error {
-	type chunkRow struct {
-		id          int64
-		exactTokens string
-		ftsTokens   string
-		title       string
-		headingPath string
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, exact_tokens, fts_tokens, title, heading_path
-FROM chunks
-WHERE kind = 'code'
-   OR (dataset_id, document_id) IN (SELECT dataset_id, id FROM documents WHERE kind = 'code')`)
-	if err != nil {
-		return err
-	}
-	chunks, err := collectRows(rows, func(r *sql.Rows) (chunkRow, error) {
-		var c chunkRow
-		err := r.Scan(&c.id, &c.exactTokens, &c.ftsTokens, &c.title, &c.headingPath)
-		return c, err
-	})
-	if err != nil {
-		return err
-	}
-	if len(chunks) == 0 {
-		return nil
-	}
-	vecTables, err := dimensionVecTables(ctx, tx, "chunks_vec_")
-	if err != nil {
-		return err
-	}
-	for _, c := range chunks {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO chunks_fts(chunks_fts, rowid, exact_tokens, fts_tokens, title, heading_path) VALUES('delete', ?, ?, ?, ?, ?)`,
-			c.id, c.exactTokens, c.ftsTokens, c.title, c.headingPath,
-		); err != nil {
-			return err
-		}
-		for _, table := range vecTables {
-			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE chunk_id = ?", c.id); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM chunks WHERE id = ?", c.id); err != nil {
-			return err
-		}
-	}
-	return nil
+	return retireVectorRows(ctx, tx, "chunks", "chunks_fts", "chunks_vec_", "chunk_id",
+		",title,heading_path", `kind='code' OR
+        (dataset_id,document_id) IN (SELECT dataset_id,id FROM documents WHERE kind='code')`)
 }
 
 func retireCodeGraphVectorsTx(ctx context.Context, tx *sql.Tx) error {
@@ -114,46 +73,41 @@ func retireCodeGraphVectorsTx(ctx context.Context, tx *sql.Tx) error {
 	if err != nil || !exists {
 		return err
 	}
-	type gvRow struct {
-		id          int64
-		exactTokens string
-		ftsTokens   string
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, exact_tokens, fts_tokens
-FROM graph_vectors
-WHERE (target_kind = 'entity' AND (dataset_id, target_id) IN (SELECT dataset_id,id FROM retiring_code_entities))
-   OR (target_kind = 'edge' AND (dataset_id, target_id) IN (SELECT dataset_id, id FROM retiring_code_edges))`)
+	return retireVectorRows(ctx, tx, "graph_vectors", "graph_fts", "graph_vec_", "graph_vec_id", "",
+		`(target_kind='entity' AND (dataset_id,target_id) IN (SELECT dataset_id,id FROM retiring_code_entities))
+        OR (target_kind='edge' AND (dataset_id,target_id) IN (SELECT dataset_id,id FROM retiring_code_edges))`)
+}
+
+// FTS external-content rows must be removed with the original indexed text.
+// The identifiers and predicate come from the two fixed v4 migration queries.
+func retireVectorRows(ctx context.Context, tx *sql.Tx, table, fts, vecPrefix, vecID, extraColumns, predicate string) error {
+	rows, err := tx.QueryContext(ctx, "SELECT id FROM "+table+" WHERE "+predicate)
 	if err != nil {
 		return err
 	}
-	gvs, err := collectRows(rows, func(r *sql.Rows) (gvRow, error) {
-		var g gvRow
-		err := r.Scan(&g.id, &g.exactTokens, &g.ftsTokens)
-		return g, err
+	ids, err := sqliteutil.CollectRows(rows, func(row *sql.Rows) (id int64, err error) {
+		err = row.Scan(&id)
+		return
 	})
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	vectors, err := dimensionVecTables(ctx, tx, vecPrefix)
 	if err != nil {
 		return err
 	}
-	if len(gvs) == 0 {
-		return nil
-	}
-	vecTables, err := dimensionVecTables(ctx, tx, "graph_vec_")
-	if err != nil {
-		return err
-	}
-	for _, g := range gvs {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO graph_fts(graph_fts, rowid, exact_tokens, fts_tokens) VALUES('delete', ?, ?, ?)`,
-			g.id, g.exactTokens, g.ftsTokens,
-		); err != nil {
+	columns := "exact_tokens,fts_tokens" + extraColumns
+	ftsDelete := "INSERT INTO " + fts + "(" + fts + ",rowid," + columns + ") SELECT 'delete',id," + columns + " FROM " + table + " WHERE id=?"
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, ftsDelete, id); err != nil {
 			return err
 		}
-		for _, table := range vecTables {
-			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE graph_vec_id = ?", g.id); err != nil {
+		for _, vector := range vectors {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+vector+" WHERE "+vecID+"=?", id); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM graph_vectors WHERE id = ?", g.id); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE id=?", id); err != nil {
 			return err
 		}
 	}
@@ -196,7 +150,7 @@ func retireCodeGraphAndDocsTx(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	type reference struct{ table, column string }
-	refs, err := collectRows(rows, func(row *sql.Rows) (reference, error) {
+	refs, err := sqliteutil.CollectRows(rows, func(row *sql.Rows) (reference, error) {
 		var ref reference
 		err := row.Scan(&ref.table, &ref.column)
 		return ref, err

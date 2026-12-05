@@ -525,12 +525,12 @@ func TestTurnHeaderPreservesLongAuditAnswerAndHeadTailClips(t *testing.T) {
 		return opening + strings.Repeat("证", size-utf8.RuneCountInString(opening+conclusion)) + conclusion
 	}
 	answer := answerOfSize(5000)
-	header := turnHeader(Turn{Request: "Review", FinalAnswer: answer})
+	header := turnContext(Turn{Request: "Review", FinalAnswer: answer}).header
 	if !strings.Contains(header, "\nAssistant: "+answer+"\n") {
 		t.Fatal("5,000-rune answer was modified")
 	}
 
-	header = turnHeader(Turn{Request: answerOfSize(10000), FinalAnswer: answerOfSize(10000)})
+	header = turnContext(Turn{Request: answerOfSize(10000), FinalAnswer: answerOfSize(10000)}).header
 	question, answer, ok := strings.Cut(strings.TrimPrefix(header, "User: "), "\nAssistant: ")
 	if !ok {
 		t.Fatal("missing assistant header")

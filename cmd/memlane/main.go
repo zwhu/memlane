@@ -1,7 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -51,17 +54,24 @@ func reportError(stderr io.Writer, err error) int {
 	if err == nil {
 		return 0
 	}
-	if _, writeErr := fmt.Fprintln(stderr, err); writeErr != nil {
-		return 1
-	}
+	_, _ = fmt.Fprintln(stderr, err)
 	return 1
 }
 
-func firstNonempty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
+func commandFlags(name string, stderr io.Writer) *flag.FlagSet {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	return flags
 }
+
+func parseFlags(flags *flag.FlagSet, args []string, helpOK bool) (bool, int) {
+	if err := flags.Parse(args); err != nil {
+		if helpOK && errors.Is(err, flag.ErrHelp) {
+			return false, 0
+		}
+		return false, 2
+	}
+	return flags.NArg() == 0, 2
+}
+
+var firstNonempty = cmp.Or[string]

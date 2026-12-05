@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,15 +14,18 @@ import (
 	"github.com/zwhu/memlane/kit/agents"
 )
 
+func discoveryHost(host string) string {
+	if host == hooks.HostTraeIDE {
+		return agents.HostTraeIDE
+	}
+	return host
+}
+
 func resolveHostProfileDir(host, explicitProfile string) string {
 	if trimmed := strings.TrimSpace(explicitProfile); trimmed != "" {
 		return trimmed
 	}
-	ch := hooks.CanonicalHost(host)
-	kind := ch
-	if kind == hooks.HostTraeIDE {
-		kind = agents.HostTraeIDE
-	}
+	kind := discoveryHost(hooks.CanonicalHost(host))
 	home, _ := os.UserHomeDir()
 	return agents.DefaultProfileDir(kind, agents.DiscoveryOptions{
 		Home:    home,
@@ -42,8 +44,7 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		}
 		return 2
 	}
-	flags := flag.NewFlagSet("hook", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags := commandFlags("hook", stderr)
 	var profileDir string
 	flags.StringVar(&profileDir, "profile", "", "explicit host profile directory")
 	flags.StringVar(&cfg.GatewayURL, "gateway-url", os.Getenv("MEMLANE_GATEWAY_URL"), "loopback gateway URL")
@@ -53,8 +54,8 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 	flags.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "gateway request timeout")
 	flags.BoolVar(&cfg.Verbose, "verbose", false, "write redacted hook diagnostics")
-	if err := flags.Parse(args[2:]); err != nil || flags.NArg() != 0 {
-		return 2
+	if ok, code := parseFlags(flags, args[2:], false); !ok {
+		return code
 	}
 	var binding hooks.HookBindingFile
 	host := args[0]

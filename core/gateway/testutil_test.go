@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -228,6 +229,18 @@ func enableToolEvidence(t *testing.T, store *domain.Store) {
 	must(t, store.UpsertRegistryDefaults(ctx, defaults))
 }
 
+func newTestGateway(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	s, err := NewServer(cfg)
+	must(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		must(t, s.Shutdown(ctx))
+	})
+	return s
+}
+
 func testServer(t *testing.T, configure func(*Config)) (*Server, *domain.Store, *fakeEngine) {
 	t.Helper()
 	ctx := context.Background()
@@ -241,14 +254,7 @@ func testServer(t *testing.T, configure func(*Config)) (*Server, *domain.Store, 
 	if configure != nil {
 		configure(&cfg)
 	}
-	s, err := NewServer(cfg)
-	must(t, err)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		must(t, s.Shutdown(ctx))
-	})
-	return s, store, fake
+	return newTestGateway(t, cfg), store, fake
 }
 
 func must(t *testing.T, err error) {
@@ -256,6 +262,12 @@ func must(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func recordTestRequest(handler http.Handler, req *http.Request) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	return w
 }
 
 func request(t *testing.T, s *Server, method, path, body string, headers map[string]string, want int) *httptest.ResponseRecorder {
@@ -267,8 +279,7 @@ func request(t *testing.T, s *Server, method, path, body string, headers map[str
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, req)
+	w := recordTestRequest(s.Handler(), req)
 	if w.Code != want {
 		t.Fatalf("%s %s: got %d want %d (%s)", method, path, w.Code, want, w.Body)
 	}
@@ -280,11 +291,35 @@ func manage(t *testing.T, s *Server, method, path, body string, want int) *httpt
 	return request(t, s, method, path, body, map[string]string{"Authorization": "Bearer " + testManagement}, want)
 }
 
+func grantTestProject(t *testing.T, s *Server, access domain.AccessLevel) {
+	t.Helper()
+	manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", fmt.Sprintf(`{"access":%q}`, access), http.StatusOK)
+}
+
+func manageJSON[T any](t *testing.T, s *Server, method, path, body string, want int) T {
+	t.Helper()
+	return decodeResponse[T](t, manage(t, s, method, path, body, want))
+}
+
 func decodeResponse[T any](t *testing.T, w *httptest.ResponseRecorder) T {
 	t.Helper()
+	return decodeTestJSON[T](t, w.Body.Bytes())
+}
+
+func decodeTestJSON[T any](t *testing.T, data []byte) T {
+	t.Helper()
 	var out T
-	must(t, json.Unmarshal(w.Body.Bytes(), &out))
+	must(t, json.Unmarshal(data, &out))
 	return out
+}
+
+func requireJSONFields(t *testing.T, got, want map[string]any) {
+	t.Helper()
+	for key, value := range want {
+		if !reflect.DeepEqual(got[key], value) {
+			t.Fatalf("response field %q = %#v, want %#v (response: %+v)", key, got[key], value, got)
+		}
+	}
 }
 
 func requireCode(t *testing.T, w *httptest.ResponseRecorder, code string) {
@@ -312,9 +347,20 @@ func countRows(t *testing.T, store *domain.Store, table string) int {
 	return n
 }
 
-func countRetiredFileReadRows(t *testing.T, store *domain.Store) int {
+func countTestQuery(t *testing.T, store *domain.Store, query string, args ...any) int {
 	t.Helper()
 	var count int
-	must(t, store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM conversation WHERE record_kind='file_read'`).Scan(&count))
+	must(t, store.Reader().QueryRowContext(t.Context(), query, args...).Scan(&count))
 	return count
+}
+
+func countTestOperations(t *testing.T, store *domain.Store, kind string) int {
+	t.Helper()
+	return countTestQuery(t, store, "SELECT COUNT(*) FROM ops_records WHERE kind=?", kind)
+}
+
+func countTestRecallHits(t *testing.T, store *domain.Store) int {
+	t.Helper()
+	return countTestQuery(t, store, `SELECT COALESCE(SUM(json_array_length(payload_json,'$.hits')),0)
+		FROM ops_records WHERE kind='recall_event'`)
 }

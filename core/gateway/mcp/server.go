@@ -391,27 +391,28 @@ func (s *Server) dispatch(ctx context.Context, agent domain.Agent, req rpcReques
 			return nil, invalid
 		}
 		for _, t := range s.tools {
-			if t.Name == call.Name {
-				if call.Name == "read_archive" {
-					ctx = context.WithValue(ctx, archiveRPCIDKey{}, req.ID)
-				}
-				result, err := t.call(ctx, agent, call.Arguments)
-				if errors.Is(err, domain.ErrInvalidArgument) || errors.Is(err, engine.ErrInvalidArgument) ||
-					errors.Is(err, engine.ErrNotUTF8Text) || errors.Is(err, engine.ErrContentTooLarge) {
-					return nil, invalid
-				}
-				if err != nil {
-					if msg := toolErrorMessage(err); msg != "" {
-						return toolResult(nil, msg), nil
-					}
-					return nil, &rpcError{-32603, "Internal error"}
-				}
-				reply := toolResult(result, "")
-				if call.Name == "read_archive" && !archiveToolResultFits(req.ID, reply) {
-					return nil, &rpcError{-32603, "Archive response exceeds size limit"}
-				}
-				return reply, nil
+			if t.Name != call.Name {
+				continue
 			}
+			if call.Name == "read_archive" {
+				ctx = context.WithValue(ctx, archiveRPCIDKey{}, req.ID)
+			}
+			result, err := t.call(ctx, agent, call.Arguments)
+			if errors.Is(err, domain.ErrInvalidArgument) || errors.Is(err, engine.ErrInvalidArgument) ||
+				errors.Is(err, engine.ErrNotUTF8Text) || errors.Is(err, engine.ErrContentTooLarge) {
+				return nil, invalid
+			}
+			if err != nil {
+				if msg := toolErrorMessage(err); msg != "" {
+					return toolResult(nil, msg), nil
+				}
+				return nil, &rpcError{-32603, "Internal error"}
+			}
+			reply := toolResult(result, "")
+			if call.Name == "read_archive" && !archiveToolResultFits(req.ID, reply) {
+				return nil, &rpcError{-32603, "Archive response exceeds size limit"}
+			}
+			return reply, nil
 		}
 		return nil, invalid
 	default:
@@ -457,4 +458,19 @@ func (s *Server) SetUnassociatedWorkspaceObserver(fn func(ctx context.Context, a
 	s.observerMu.Lock()
 	s.onUnassociatedWorkspace = fn
 	s.observerMu.Unlock()
+}
+
+func (s *Server) authenticate(r *http.Request) (domain.Agent, int, string) {
+	res, err := s.authenticator().Authenticate(r.Context(), agentauth.RequestToken(r))
+	if err != nil {
+		return domain.Agent{}, http.StatusServiceUnavailable, ""
+	}
+	switch res.Status {
+	case agentauth.StatusOK:
+		return res.Agent, http.StatusOK, ""
+	case agentauth.StatusRetired, agentauth.StatusAmbiguous:
+		return domain.Agent{}, http.StatusForbidden, res.Code
+	default:
+		return domain.Agent{}, http.StatusUnauthorized, ""
+	}
 }

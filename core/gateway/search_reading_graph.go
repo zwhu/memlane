@@ -57,9 +57,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		refs = slices.DeleteFunc(refs, func(ref datasetRef) bool {
-			return in.ProjectID != "" && ref.ProjectID != in.ProjectID || in.DatasetID != "" && domain.CatalogIdentityKey(ref.ID) != domain.CatalogIdentityKey(in.DatasetID)
-		})
+		refs = filterDatasetRefs(refs, in.ProjectID, in.DatasetID)
 		if len(refs) == 0 && (in.ProjectID != "" || in.DatasetID != "") {
 			return domain.ErrForbidden
 		}
@@ -80,8 +78,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		items, sessions, err = s.catalogSearch(ctx, tx, query, refs, matchedNames)
 		return err
 	})
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	applyCodexThreadNames(ctx, s.store.Reader(), sessions)
@@ -105,14 +102,12 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		if err == nil && !res.OK {
 			err = engine.ErrUnavailable
 		}
-		if err != nil {
-			writeEngineError(w, err)
+		if writeEngineError(w, err) {
 			return
 		}
 		hits = authorizedHits(res.Hits, scopes, max(len(res.Hits), engineLimit))
 		hits, err = s.filterSemanticHits(searchCtx, in.Filter, hits)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		if len(hits) > in.Limit {
@@ -264,43 +259,33 @@ func resolveArchiveDatasetSpellings(ctx context.Context, db sqlRead, refs []data
 		FROM raw_ds WHERE raw_ds.dataset_id IS NOT NULL
 	)
 	SELECT dataset_id FROM raw_ds WHERE dataset_id IS NOT NULL`
-	rows, err := db.QueryContext(ctx, q)
+	ids, err := readRows(ctx, db, q, nil, scanString)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
 	type datasetSpelling struct {
 		ID  string `json:"id"`
 		Raw string `json:"raw"`
 	}
-	seen := make(map[datasetSpelling]bool)
 	out := make([]datasetSpelling, 0, len(allowed))
-	for rows.Next() {
-		var rawID string
-		if err := rows.Scan(&rawID); err != nil {
-			return "", err
+	for _, rawID := range ids {
+		canonical := domain.CatalogIdentityKey(rawID)
+		if allowed[canonical] {
+			out = append(out, datasetSpelling{ID: canonical, Raw: rawID})
 		}
-		canon := domain.CatalogIdentityKey(rawID)
-		if !allowed[canon] {
-			continue
-		}
-		item := datasetSpelling{ID: canon, Raw: rawID}
-		if !seen[item] {
-			seen[item] = true
-			out = append(out, item)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	if len(out) == 0 {
-		return "[]", nil
 	}
 	encoded, err := json.Marshal(out)
 	if err != nil {
 		return "", err
 	}
 	return string(encoded), nil
+}
+
+func filterDatasetRefs(refs []datasetRef, project, dataset string) []datasetRef {
+	datasetKey := domain.CatalogIdentityKey(dataset)
+	return slices.DeleteFunc(refs, func(ref datasetRef) bool {
+		return project != "" && ref.ProjectID != project || dataset != "" && domain.CatalogIdentityKey(ref.ID) != datasetKey
+	})
 }
 
 func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
@@ -315,9 +300,7 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 		}
 		q := r.URL.Query()
 		project, dataset := q.Get("project_id"), q.Get("dataset_id")
-		refs = slices.DeleteFunc(refs, func(ref datasetRef) bool {
-			return project != "" && ref.ProjectID != project || dataset != "" && domain.CatalogIdentityKey(ref.ID) != domain.CatalogIdentityKey(dataset)
-		})
+		refs = filterDatasetRefs(refs, project, dataset)
 		items, err = recentKnowledge(ctx, tx, refs, limit)
 		if err != nil {
 			return err
@@ -332,8 +315,7 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
   ) p ON memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(x.dataset_id) WHERE x.is_top_level=1`, []any{string(raw)}, limit)
 		return err
 	})
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	applyCodexThreadNames(ctx, s.store.Reader(), sessions)
@@ -346,8 +328,7 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 	ds := r.URL.Query().Get("dataset_id")
 	if id != "" {
 		p, err := s.store.GetProject(ctx, id)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		if ds == "" {
@@ -358,8 +339,7 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	managed, err := s.store.IsManagedProjectDataset(ctx, ds)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if !managed {
@@ -367,8 +347,7 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := s.cfg.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: ds}, Filter: r.URL.Query().Get("filter")})
-	if err != nil {
-		writeEngineError(w, err)
+	if writeEngineError(w, err) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": out.OK, "dataset_id": ds, "nodes": append([]engine.GraphNode{}, out.Nodes...),

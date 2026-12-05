@@ -1,13 +1,11 @@
 package native
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/zwhu/memlane/core/engine"
@@ -52,40 +50,16 @@ func (h HTTPCompleter) completeAnthropic(ctx context.Context, req CompletionRequ
 	}
 	wireSchema := req.JSONSchema
 	if len(wireSchema) > 0 {
-		if req.SchemaName == "CodingDistillAndGraph" || req.SchemaName == "CodingDistillOnly" || bytes.Equal(wireSchema, sessionGraphSchema) {
+		if usesSessionSchema(req) {
 			wireSchema = strictSessionSchema(wireSchema)
 		}
 		payload["output_config"] = map[string]any{"format": map[string]any{"type": "json_schema", "schema": wireSchema}}
 	}
-	raw, err := json.Marshal(payload)
+	res, start, err := h.sendCompletion(ctx, u, payload, key, false, true)
 	if err != nil {
 		return out, choice, err
 	}
-	callCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	call, err := http.NewRequestWithContext(callCtx, http.MethodPost, u.String(), bytes.NewReader(raw))
-	if err != nil {
-		return out, choice, ErrCompleterUnavailable
-	}
-	call.Header.Set("Content-Type", "application/json")
-	call.Header.Set("anthropic-version", "2023-06-01")
-	if key != "" {
-		call.Header.Set("x-api-key", key)
-	}
-	client := h.completionClient(false)
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	start := time.Now()
-	res, err := client.Do(call)
-	if err != nil {
-		if ctx.Err() != nil {
-			return out, choice, ctx.Err()
-		}
-		return out, choice, ErrCompleterUnavailable
-	}
-	body := completionBody{Reader: res.Body, close: sync.OnceValue(func() error {
-		cancel()
-		return res.Body.Close()
-	})}
+	body := res.Body
 	defer body.Close()
 	if res.StatusCode != http.StatusOK {
 		code, _ := engine.ExtractionCompletionClass("", res.StatusCode)

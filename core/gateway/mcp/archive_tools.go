@@ -94,7 +94,7 @@ func NewDefaultArchiveService(store *domain.Store, eng engine.MemoryEngine) *Def
 	return &DefaultArchiveService{store: store, engine: eng}
 }
 
-func (s *Server) readArchiveToolDef() toolDefinition {
+func readArchiveToolDef() toolDefinition {
 	text := map[string]string{"type": "string"}
 	return toolDefinition{
 		Name:        "read_archive",
@@ -118,7 +118,7 @@ func (s *Server) readArchiveToolDef() toolDefinition {
 
 func (s *Server) readArchive(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
 	var req ReadArchiveRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
+	if json.Unmarshal(raw, &req) != nil {
 		return nil, domain.ErrInvalidArgument
 	}
 	reader := s.cfg.Archive
@@ -149,7 +149,7 @@ func (svc *DefaultArchiveService) authorizedProjects(ctx context.Context, agent 
 	allowed := make([]domain.Project, 0, len(projects))
 	for _, p := range projects {
 		acl, _, err := store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
-		if err == nil && !protected(p) && (acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain) {
+		if err == nil && !recall.IsProtectedProject(p) && (acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain) {
 			allowed = append(allowed, p)
 		} else if err != nil && !errors.Is(err, domain.ErrForbidden) {
 			return nil, err
@@ -163,7 +163,6 @@ func (svc *DefaultArchiveService) authorizedProjects(ctx context.Context, agent 
 
 type archiveRow struct {
 	rowID       int64
-	projectID   string
 	datasetID   string
 	entryID     string
 	sessionID   string
@@ -230,6 +229,11 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 	defer transaction.Rollback()
 	tx := archiveReadTx{Tx: transaction, source: domain.GatewayArchiveSource()}
 
+	turns := 2
+	if req.ContextTurns != nil {
+		turns = min(max(*req.ContextTurns, 0), 5)
+	}
+
 	switch {
 	case archiveIDStr != "":
 		rowID, err := strconv.ParseInt(archiveIDStr, 10, 64)
@@ -239,10 +243,6 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		anchor, project, err := lookupArchiveByRowID(ctx, tx, rowID, byDataset)
 		if err != nil {
 			return ReadArchiveResponse{}, err
-		}
-		turns := 2
-		if req.ContextTurns != nil {
-			turns = clampInt(*req.ContextTurns, 0, 5)
 		}
 		return expandAroundAnchor(ctx, tx, project, anchor, "archive_id", turns, includeTraces, req.Contains, agentKinds)
 
@@ -258,10 +258,6 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		if err != nil {
 			return ReadArchiveResponse{}, err
 		}
-		turns := 2
-		if req.ContextTurns != nil {
-			turns = clampInt(*req.ContextTurns, 0, 5)
-		}
 		return expandAroundAnchor(ctx, tx, project, anchor, "entry_id", turns, includeTraces, req.Contains, agentKinds)
 
 	case docID != "":
@@ -271,7 +267,7 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		}
 		turns := 1
 		if req.ContextTurns != nil {
-			turns = clampInt(*req.ContextTurns, 0, 3)
+			turns = min(max(*req.ContextTurns, 0), 3)
 		}
 		var firstAnchor archiveRow
 		foundFirst := false
@@ -315,22 +311,15 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		// Session paging mode.
 		limit := 6
 		if req.Limit != nil {
-			limit = clampInt(*req.Limit, 1, maxArchiveMessagesPerCall)
+			limit = min(max(*req.Limit, 1), maxArchiveMessagesPerCall)
 		}
-		var beforeID, afterID int64
-		if beforeStr != "" {
-			v, err := strconv.ParseInt(beforeStr, 10, 64)
-			if err != nil || v <= 0 {
-				return ReadArchiveResponse{}, domain.ErrInvalidArgument
-			}
-			beforeID = v
+		beforeID, err := parseArchiveCursor(beforeStr)
+		if err != nil {
+			return ReadArchiveResponse{}, err
 		}
-		if afterStr != "" {
-			v, err := strconv.ParseInt(afterStr, 10, 64)
-			if err != nil || v <= 0 {
-				return ReadArchiveResponse{}, domain.ErrInvalidArgument
-			}
-			afterID = v
+		afterID, err := parseArchiveCursor(afterStr)
+		if err != nil {
+			return ReadArchiveResponse{}, err
 		}
 		return readSessionPage(ctx, tx, projects, sessionID, beforeID, afterID, limit, includeTraces, req.Contains, agentKinds)
 	}
@@ -342,7 +331,7 @@ func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Conte
 	}
 	userID := recall.AgentUserID(agent)
 	for _, p := range projects {
-		if protected(p) || strings.TrimSpace(p.DatasetID) == "" {
+		if recall.IsProtectedProject(p) || strings.TrimSpace(p.DatasetID) == "" {
 			continue
 		}
 		item, err := svc.engine.GetItem(ctx, engine.Scope{DatasetID: p.DatasetID, UserID: userID}, docID)
@@ -361,21 +350,16 @@ type archiveReadTx struct {
 	source string
 }
 
-func lookupArchiveByRowID(ctx context.Context, tx archiveReadTx, rowID int64, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
+const archiveSelect = `SELECT message_row_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json`
+
+func scanArchiveRow(row interface{ Scan(...any) error }) (archiveRow, error) {
 	var r archiveRow
-	err := tx.QueryRowContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json`+tx.source+` AND message_row_id=?`, rowID).
-		Scan(&r.rowID, &r.projectID, &r.datasetID, &r.entryID, &r.sessionID, &r.agentID, &r.userID, &r.kind, &r.eventAt, &r.payloadJSON)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return archiveRow{}, domain.Project{}, domain.ErrNotFound
-		}
-		return archiveRow{}, domain.Project{}, err
-	}
-	p, ok := byDataset[domain.CatalogIdentityKey(r.datasetID)]
-	if !ok {
-		return archiveRow{}, domain.Project{}, domain.ErrNotFound
-	}
-	return r, p, nil
+	err := row.Scan(&r.rowID, &r.datasetID, &r.entryID, &r.sessionID, &r.agentID, &r.userID, &r.kind, &r.eventAt, &r.payloadJSON)
+	return r, err
+}
+
+func lookupArchiveByRowID(ctx context.Context, tx archiveReadTx, rowID int64, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
+	return lookupArchiveEntry(ctx, tx, byDataset, "message_row_id=?", rowID)
 }
 
 func lookupArchiveByEntryID(ctx context.Context, tx archiveReadTx, entryID, sessionID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
@@ -393,15 +377,15 @@ func lookupArchiveByEntryID(ctx context.Context, tx archiveReadTx, entryID, sess
 }
 
 func lookupArchiveEntry(ctx context.Context, tx archiveReadTx, byDataset map[string]domain.Project, predicate string, args ...any) (archiveRow, domain.Project, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json`+tx.source+` AND `+predicate+`
+	rows, err := tx.QueryContext(ctx, archiveSelect+tx.source+` AND `+predicate+`
 			ORDER BY message_row_id ASC`, args...)
 	if err != nil {
 		return archiveRow{}, domain.Project{}, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var r archiveRow
-		if err := rows.Scan(&r.rowID, &r.projectID, &r.datasetID, &r.entryID, &r.sessionID, &r.agentID, &r.userID, &r.kind, &r.eventAt, &r.payloadJSON); err != nil {
+		r, err := scanArchiveRow(rows)
+		if err != nil {
 			return archiveRow{}, domain.Project{}, err
 		}
 		if p, ok := byDataset[domain.CatalogIdentityKey(r.datasetID)]; ok {
@@ -523,7 +507,6 @@ func (f archiveFilter) page(ctx context.Context, tx archiveReadTx, cursor archiv
 	if traces == "none" {
 		f.where += " AND kind<>'capture_trace'"
 	}
-	const columns = `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json`
 	result := make([]archiveRow, 0, limit)
 	for len(result) < limit {
 		where, args := f.where, slices.Clone(f.args)
@@ -535,7 +518,7 @@ func (f archiveFilter) page(ctx context.Context, tx archiveReadTx, cursor archiv
 		if traces == "errors" || contains != "" {
 			batchSize = max(32, batchSize)
 		}
-		scanned, err := scanArchivePage(ctx, tx, columns+where+order+" LIMIT ?", append(args, batchSize),
+		scanned, err := scanArchivePage(ctx, tx, archiveSelect+where+order+" LIMIT ?", append(args, batchSize),
 			traces, contains, limit, &cursor, &result)
 		if err != nil || scanned < batchSize {
 			return result, err
@@ -552,8 +535,8 @@ func scanArchivePage(ctx context.Context, tx archiveReadTx, query string, args [
 	defer rows.Close()
 	scanned := 0
 	for rows.Next() {
-		var r archiveRow
-		if err := rows.Scan(&r.rowID, &r.projectID, &r.datasetID, &r.entryID, &r.sessionID, &r.agentID, &r.userID, &r.kind, &r.eventAt, &r.payloadJSON); err != nil {
+		r, err := scanArchiveRow(rows)
+		if err != nil {
 			return 0, err
 		}
 		cursor.eventAt, cursor.rowID = r.eventAt, r.rowID
@@ -755,27 +738,28 @@ func decodeArchiveMessage(r archiveRow, isAnchor bool, includeTraces, agentKind 
 			msg.ErrorMessage, msg.ErrorTruncated = truncateRunes(errMsg, maxTraceErrorRunes)
 		}
 		if includeTraces == "full" || isAnchor {
-			for _, k := range []string{"method_params", "tool_input", "params", "arguments"} {
-				if v, ok := payload[k]; ok && v != nil {
-					if b, err := json.Marshal(v); err == nil {
-						msg.Params, msg.ParamsTruncated = truncateRunes(string(b), maxTraceParamsRunes)
-					}
-					break
-				}
-			}
-			for _, k := range []string{"method_return_value", "result", "output", "tool_output"} {
-				if v, ok := payload[k]; ok && v != nil {
-					if s, ok := v.(string); ok {
-						msg.Result, msg.ResultTruncated = truncateRunes(s, maxTraceResultRunes)
-					} else if b, err := json.Marshal(v); err == nil {
-						msg.Result, msg.ResultTruncated = truncateRunes(string(b), maxTraceResultRunes)
-					}
-					break
-				}
-			}
+			msg.Params, msg.ParamsTruncated = archiveTraceField(payload, maxTraceParamsRunes, false, "method_params", "tool_input", "params", "arguments")
+			msg.Result, msg.ResultTruncated = archiveTraceField(payload, maxTraceResultRunes, true, "method_return_value", "result", "output", "tool_output")
 		}
 	}
 	return msg
+}
+
+func archiveTraceField(payload map[string]any, limit int, plainString bool, keys ...string) (string, bool) {
+	for _, key := range keys {
+		value := payload[key]
+		if value == nil {
+			continue
+		}
+		if text, ok := value.(string); ok && plainString {
+			return truncateRunes(text, limit)
+		}
+		if raw, err := json.Marshal(value); err == nil {
+			return truncateRunes(string(raw), limit)
+		}
+		break
+	}
+	return "", false
 }
 
 func matchesTraceFilter(r archiveRow, includeTraces string) bool {
@@ -818,12 +802,13 @@ func truncateRunes(s string, maxRunes int) (string, bool) {
 	return string(runes[:maxRunes]), true
 }
 
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
+func parseArchiveCursor(raw string) (int64, error) {
+	if raw == "" {
+		return 0, nil
 	}
-	if v > hi {
-		return hi
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, domain.ErrInvalidArgument
 	}
-	return v
+	return id, nil
 }

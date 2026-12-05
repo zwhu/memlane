@@ -37,13 +37,19 @@ func cleanSessionLabel(raw string) string {
 	label, _ := truncateRunes(strings.TrimSpace(text), 120)
 	return label
 }
-func parsePayload(payload string) (map[string]any, error) {
+func unwrapPayload(payload string) (string, error) {
+	if !strings.HasPrefix(payload, `"`) {
+		return payload, nil
+	}
 	var nested string
-	if len(payload) > 0 && payload[0] == '"' {
-		if err := json.Unmarshal([]byte(payload), &nested); err != nil {
-			return nil, err
-		}
-		payload = nested
+	err := json.Unmarshal([]byte(payload), &nested)
+	return nested, err
+}
+
+func parsePayload(payload string) (map[string]any, error) {
+	payload, err := unwrapPayload(payload)
+	if err != nil {
+		return nil, err
 	}
 	return objectJSON(payload)
 }

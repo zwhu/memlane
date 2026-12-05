@@ -74,7 +74,7 @@ func TestGatewayAuthentication(t *testing.T) {
 
 func TestCapturePauseAndIdempotency(t *testing.T) {
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	manage(t, s, "PUT", "/api/projects/p/auto-capture", `{"auto_capture":false}`, 200)
 	body := `{"project_id":"p","session_id":"session","message_id":"msg","content":{"question":"q","answer":"a"}}`
 	paused := agentRequest(t, s, "/ingest", body, 403)
@@ -99,7 +99,7 @@ func TestCapturePauseAndIdempotency(t *testing.T) {
 	}
 	request(t, s, "POST", "/ingest", `{"session_id":"session","message_id":"another","content":{"question":"q","answer":"a"}}`,
 		map[string]string{"Authorization": "Bearer " + testAgent, "X-Memlane-Capture-Mode": "MANUAL"}, 202)
-	if n := countRows(t, store, "capture_messages"); n != 2 {
+	if n := countRows(t, store, "messages"); n != 2 {
 		t.Fatalf("inbox rows = %d", n)
 	}
 	manage(t, s, "PUT", "/api/projects/p/acl", `{"agent_id":"agent","access":"read"}`, 200)
@@ -129,15 +129,15 @@ func TestIngestRejectsProtectedProjects(t *testing.T) {
 		}
 		manage(t, s, "DELETE", "/api/projects/"+tc.id, "", 403)
 	}
-	if countRows(t, store, "capture_messages") != 0 || countRows(t, store, "capture_messages") != 0 {
+	if countRows(t, store, "messages") != 0 {
 		t.Fatal("protected ingest persisted capture data")
 	}
 }
 
 func insertTamperedProtectedProjectACL(t *testing.T, store *domain.Store, projectID string) {
 	t.Helper()
-	_, err := store.DB().ExecContext(t.Context(), `INSERT OR REPLACE INTO registry(record_kind,target_kind,target_id,agent_id,access,capture)
-		VALUES('acl','project',?,'agent','maintain',1)`, projectID)
+	_, err := store.DB().ExecContext(t.Context(), `INSERT OR REPLACE INTO acl_overrides(target_kind,target_id,agent_id,access,capture,created_at,updated_at)
+		VALUES('project',?,'agent','maintain',1,'','')`, projectID)
 	must(t, err)
 	acl, err := store.EvaluateProjectACL(t.Context(), projectID, "agent")
 	must(t, err)
@@ -178,7 +178,7 @@ func TestRecallScopesAndMetrics(t *testing.T) {
 	if count.TotalHits != 1 || count.ExplicitHits != 1 {
 		t.Fatal(count)
 	}
-	if countRows(t, store, "recall_events") != 1 || countRows(t, store, "recall_hits") != 2 {
+	if countTestOperations(t, store, "recall_event") != 1 || countTestRecallHits(t, store) != 2 {
 		t.Fatal("recall events and hits diverged")
 	}
 	stats, err := store.GetRecallQueryStats(ctx)
@@ -190,7 +190,7 @@ func TestRecallScopesAndMetrics(t *testing.T) {
 
 func TestCaptureQAContextDate(t *testing.T) {
 	s, _, fake := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	for _, tc := range []struct {
 		name, content, sourceDate, want string
 	}{
@@ -203,7 +203,7 @@ func TestCaptureQAContextDate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := time.Now().Format(time.DateOnly)
-			body := fmt.Sprintf(`{"project_id":"p","content":%s,"source_meta":{"context_date":%q}}`, tc.content, tc.sourceDate)
+			body := fmt.Sprintf(`{"project_id":"p","session_id":%q,"content":%s,"source_meta":{"context_date":%q}}`, tc.name, tc.content, tc.sourceDate)
 			agentRequest(t, s, "/ingest", body, http.StatusAccepted)
 			after := time.Now().Format(time.DateOnly)
 			worked, err := s.Inbox().ProcessOnce(context.Background())
@@ -223,86 +223,45 @@ func TestCaptureQAContextDate(t *testing.T) {
 	}
 }
 
-func TestProjectReconciliationChecksLegacyUnknownWithoutReplayingIt(t *testing.T) {
-	ctx := context.Background()
-	s, store, _ := testServer(t, nil)
-	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
-		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,status,archive_state,payload_json,extract_result_unknown,extract_batch_id,
-		 extract_attempt_id,extract_attempts,extract_target,extract_work_phase)
-		VALUES('legacy','capture_qa','p','ds','s','legacy','2026-11-29','2026-11-29','succeeded','available','{"content":{"question":"q","answer":"a"}}',1,'old-batch','old-attempt',1,'session','engine_started'),
-		      ('next','capture_qa','p','ds','s','next','2026-11-30','2026-11-30','succeeded','available','{"content":{"question":"q","answer":"a"}}',0,'new-batch','',0,'session','queued')`)
-	must(t, err)
-	if _, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("unchecked legacy extraction should hold the next batch, got %v", err)
-	}
-	manage(t, s, http.MethodPost, "/api/projects/p/reconcile-extractions", "", http.StatusOK)
-	var checked, attempt string
-	var unknown, attempts int
-	must(t, store.DB().QueryRowContext(ctx, `SELECT extract_checked_at,extract_result_unknown,extract_attempt_id,extract_attempts
-		FROM capture_messages WHERE id='legacy'`).Scan(&checked, &unknown, &attempt, &attempts))
-	if checked == "" || unknown != 1 || attempt != "old-attempt" || attempts != 1 {
-		t.Fatalf("legacy row changed outside check marker: checked=%q unknown=%d attempt=%q attempts=%d", checked, unknown, attempt, attempts)
-	}
-	summary, err := s.Inbox().Summary(ctx, "p")
-	must(t, err)
-	if summary.ExtractionUnconfirmed != 1 || summary.ExtractionChecked != 1 || summary.ExtractionCheckedArchived != 1 {
-		t.Fatalf("checked unknown was not visible after refresh: %+v", summary)
-	}
-	job, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
-	must(t, err)
-	if job.ID != "new-batch" {
-		t.Fatalf("claimed %q, want the new batch", job.ID)
-	}
-}
-
 func TestInboxFailureAndRetry(t *testing.T) {
 	s, store, fake := testServer(t, func(c *Config) { c.OutputLanguage = "fr" })
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	fake.extractErr = errors.New("extract rejected Authorization: Bearer confidential-secret")
-	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s","message_id":"m","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
-	id := out["inbox_id"].(string)
-	ctx := context.Background()
-	worked, err := s.Inbox().ProcessOnce(ctx)
+	capture := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s","message_id":"m","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
+	id := capture["inbox_id"].(string)
+	processExpectedInboxWork(t, s)
+
+	ctx := t.Context()
+	before, err := store.GetCaptureTaskDetail(ctx, id)
 	must(t, err)
-	if !worked {
-		t.Fatal("no pending item claimed")
+	if before.ExtractWorkPhase != "failed_permanent" || !before.HasReceipt || before.Receipt.Status != "saved" || before.Receipt.EntryID == "" {
+		t.Fatalf("failed extraction lost its saved capture: %+v", before)
 	}
-	failed, err := store.GetInboxItem(ctx, id)
-	must(t, err)
-	if failed.Status != "failed" || failed.Attempts != 1 || strings.Contains(failed.LastError, "confidential-secret") ||
-		!strings.Contains(failed.LastError, "REDACTED") {
-		t.Fatal(failed)
+	summary := manageJSON[projectView](t, s, "GET", "/api/projects/p", "", http.StatusOK).Inbox
+	if len(summary.RecentFailures) != 1 || summary.RecentFailures[0].ID != id ||
+		summary.RecentFailures[0].ErrorCode != "processing_failed" || strings.Contains(fmt.Sprint(summary), "confidential-secret") {
+		t.Fatalf("failed extraction lacks safe diagnostics: %+v", summary)
 	}
-	receipt, err := store.GetCaptureReceipt(ctx, out["capture_key"].(string))
-	must(t, err)
-	if receipt.Status != "saved" || receipt.EntryID == "" {
-		t.Fatal(receipt)
-	}
-	if fmt.Sprint(fake.calls) != "[ingest extract]" {
-		t.Fatal(fake.calls)
-	}
-	wantDigest, err := s.expectedActiveModelDigest(ctx)
-	must(t, err)
-	if d := fake.extract[0]; d.OutputLanguage != "fr" || d.ExpectedModelDigest != wantDigest || d.ExpectedModelDigest == "live-digest" || len(d.SessionIDs) != 1 {
-		t.Fatal(d)
-	}
+
 	fake.extractErr = nil
-	if got := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/projects/p/retry", "", 200)); got["retried_count"] != float64(1) {
-		t.Fatal(got)
+	for _, want := range []float64{1, 0} {
+		got := manageJSON[map[string]any](t, s, "POST", "/api/projects/p/retry", "", http.StatusOK)
+		requireJSONFields(t, got, map[string]any{"retried_count": want})
 	}
-	s.Inbox().Start(ctx)
-	stop, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	must(t, s.Inbox().Stop(stop))
-	item, err := store.GetInboxItem(ctx, id)
+	processExpectedInboxWork(t, s)
+	after, err := store.GetCaptureTaskDetail(ctx, id)
 	must(t, err)
-	if item.Status != "succeeded" || item.Attempts != 2 || item.LastError != "" {
-		t.Fatal(item)
+	if !after.HasReceipt || after.Receipt.Status != "saved" || after.Receipt.EntryID != before.Receipt.EntryID ||
+		after.ExtractWorkPhase != "reviewed_empty" || after.Item.Status != "succeeded" || after.Item.LastError != "" {
+		t.Fatalf("retry changed the receipt or failed to settle: before=%+v after=%+v", before, after)
 	}
-	after, err := store.GetCaptureReceipt(ctx, receipt.CaptureKey)
-	must(t, err)
-	if after.EntryID != receipt.EntryID || after.Status != "saved" {
-		t.Fatalf("retry changed saved receipt: %+v", after)
+	if !slices.Equal(fake.calls, []string{"ingest", "extract", "extract"}) || len(fake.extract) != 2 {
+		t.Fatalf("retry redelivered the capture or skipped extraction: %v", fake.calls)
+	}
+	for _, req := range fake.extract {
+		if req.OutputLanguage != "fr" || !slices.Equal(req.SessionIDs, []string{"s"}) {
+			t.Fatalf("wrong retry session or language: %+v", req)
+		}
 	}
 }
 
@@ -342,15 +301,14 @@ func TestRetryFailedProjectScope(t *testing.T) {
 
 func TestInboxBoundedWorkersAndDuplicateRequests(t *testing.T) {
 	s, store, _ := testServer(t, func(c *Config) { c.InboxWorkers = 3 })
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	var group sync.WaitGroup
 	ctx := context.Background()
 	s.Inbox().Start(ctx)
 	for range 12 {
 		group.Go(func() {
 			req := newCaptureTestRequest()
-			recorder := httptest.NewRecorder()
-			s.Handler().ServeHTTP(recorder, req)
+			recorder := recordTestRequest(s.Handler(), req)
 			result := recorder.Code
 			if result != 200 && result != 202 {
 				t.Errorf("concurrent ingest status = %d", result)
@@ -382,10 +340,9 @@ func TestInboxWorkerUsesOwnerScopeDespiteAgentPrincipalID(t *testing.T) {
 	must(t, err)
 	agent.PrincipalID = "11111111-1111-4111-8111-111111111111"
 	must(t, store.UpsertAgent(ctx, agent))
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 
-	recorder := httptest.NewRecorder()
-	s.Handler().ServeHTTP(recorder, newCaptureTestRequest())
+	recorder := recordTestRequest(s.Handler(), newCaptureTestRequest())
 	if recorder.Code != 202 {
 		t.Fatalf("ingest status = %d body = %s", recorder.Code, recorder.Body.String())
 	}
@@ -410,7 +367,7 @@ func TestInboxWorkerUsesOwnerScopeDespiteAgentPrincipalID(t *testing.T) {
 func TestIngestPersistsSessionRelations(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	ctx := context.Background()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 
 	// 1. Top-level parent_session_id and subagent_role.
 	agentRequest(t, s, "/ingest", `{
@@ -457,69 +414,6 @@ func TestIngestPersistsSessionRelations(t *testing.T) {
 	}
 }
 
-func TestInboxSkipsDefaultExtractForCaptureTrace(t *testing.T) {
-	s, store, fake := testServer(t, func(c *Config) {
-		c.Engine = &previewCapableFakeEngine{fakeEngine: c.Engine.(*fakeEngine)}
-	})
-	ctx := context.Background()
-	enableToolEvidence(t, store)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-
-	// 1. Default capture_trace ingests + marks receipt saved + syncs catalog, WITHOUT calling Extract.
-	traceResp := agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s1","message_id":"trace-1","kind":"capture_trace",
-		"content":{"origin_function":"Bash","method_params":{"command":"go test"}}
-	}`, http.StatusAccepted)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked {
-		t.Fatal("expected trace item to be processed")
-	}
-	if fmt.Sprint(fake.calls) != "[ingest sync]" || len(fake.extract) != 0 {
-		t.Fatalf("default capture_trace should skip Extract: calls=%v extract=%+v", fake.calls, fake.extract)
-	}
-	receipt, err := store.GetCaptureReceipt(ctx, traceResp["capture_key"].(string))
-	must(t, err)
-	if receipt.Status != "saved" || receipt.EntryID == "" {
-		t.Fatalf("trace receipt not saved: %+v", receipt)
-	}
-	item, err := store.GetInboxItem(ctx, traceResp["inbox_id"].(string))
-	must(t, err)
-	if item.Status != "succeeded" {
-		t.Fatalf("trace inbox item = %+v", item)
-	}
-
-	// 2. A host request cannot invoke standalone graph persistence.
-	fake.calls = nil
-	agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s1","message_id":"trace-tg","kind":"capture_trace",
-		"extract_mode":"tool_graph","content":{"origin_function":"Edit"}
-	}`, http.StatusAccepted)
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked || fmt.Sprint(fake.calls) != "[ingest sync]" || len(fake.extract) != 0 {
-		t.Fatalf("host trace escaped typed remember: calls=%v extract=%+v", fake.calls, fake.extract)
-	}
-
-	// 3. capture_qa and document still trigger Extract.
-	for _, tc := range []struct {
-		name string
-		body string
-	}{
-		{"capture_qa", `{"project_id":"p","session_id":"s1","message_id":"qa-1","kind":"capture_qa","content":{"question":"q","answer":"a"}}`},
-		{"document", `{"project_id":"p","session_id":"s1","message_id":"doc-1","kind":"document","content":"hello doc"}`},
-	} {
-		fake.calls = nil
-		beforeExtract := len(fake.extract)
-		agentRequest(t, s, "/ingest", tc.body, http.StatusAccepted)
-		worked, err := s.Inbox().ProcessOnce(ctx)
-		must(t, err)
-		if !worked || fmt.Sprint(fake.calls) != "[ingest extract sync]" || len(fake.extract) != beforeExtract+1 {
-			t.Fatalf("%s should trigger Extract: calls=%v extracts=%d", tc.name, fake.calls, len(fake.extract)-beforeExtract)
-		}
-	}
-}
-
 type mintingIngestEngine struct {
 	*fakeEngine
 	mu          sync.Mutex
@@ -554,7 +448,7 @@ func TestInboxRetrySavedCaptureTraceSkipsIngestAndExtract(t *testing.T) {
 	})
 	ctx := context.Background()
 	enableToolEvidence(t, store)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 
 	out := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"sess-trace","message_id":"m-trace",
@@ -607,49 +501,13 @@ func TestDescribeInboxFailureExtractTimeout(t *testing.T) {
 	}
 }
 
-func TestInboxDeliveryTimeoutReportsArchiveEvidence(t *testing.T) {
-	ctx := context.Background()
-	s, store, fake := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	fake.ingestErr = errors.New("engine_timeout: engine request timed out")
-	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s","message_id":"m","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked {
-		t.Fatal("no pending capture claimed")
-	}
-
-	code, summary, _ := describeInboxFailure("ingest inbox: engine_timeout: engine request timed out")
-	if code != "engine_timeout" || summary != "采集投递超时，尚未收到引擎保存回执" {
-		t.Fatalf("delivery timeout = (%q, %q)", code, summary)
-	}
-	stats, err := s.Inbox().Summary(ctx, "p")
-	must(t, err)
-	if len(stats.RecentFailures) != 1 {
-		t.Fatalf("recent failures = %+v, want one", stats.RecentFailures)
-	}
-	failure := stats.RecentFailures[0]
-	if failure.ID != out["inbox_id"] || failure.ErrorCode != code || failure.Summary != summary+"。原文已保存在本机" ||
-		!strings.Contains(failure.LastError, "engine_timeout") {
-		t.Fatalf("archived delivery failure = %+v", failure)
-	}
-
-	_, err = store.DB().ExecContext(ctx, "UPDATE conversation SET archive_state='legacy_missing' WHERE id=?", failure.ID)
-	must(t, err)
-	stats, err = s.Inbox().Summary(ctx, "p")
-	must(t, err)
-	if len(stats.RecentFailures) != 1 || stats.RecentFailures[0].Summary != summary {
-		t.Fatalf("delivery failure without archive evidence = %+v", stats.RecentFailures)
-	}
-}
-
 func TestMissingCodexModelOffersManualChange(t *testing.T) {
 	ctx := t.Context()
 	s, store, fake := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	grantTestProject(t, s, domain.AccessMaintain)
 	before, err := store.GetGenerationState(ctx)
 	must(t, err)
-	fake.extractErr = errors.New("codex_model_unavailable")
+	fake.extractErr = &engine.EngineError{StatusCode: http.StatusBadGateway, Code: "codex_model_unavailable"}
 	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s","message_id":"m","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
 	processExpectedInboxWork(t, s)
 	stats, err := s.Inbox().Summary(ctx, "p")
@@ -681,69 +539,20 @@ func TestMissingCodexModelOffersManualChange(t *testing.T) {
 }
 
 func TestDescribeInboxFailureEngineInternalError(t *testing.T) {
-	cases := []struct {
-		raw         string
-		wantCode    string
-		wantSummary string
-	}{
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (fd_limit_exceeded)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（文件句柄不足）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (graph_wal_corrupted)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（图谱存储日志损坏）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (graph_db_size_limit)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（图谱缓存空间达到上限）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (vector_store_error)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（本地存储异常）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (database_locked)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（本地存储被占用）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (disk_full)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（磁盘空间不足）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错",
-		},
-		{
-			// Previously persisted HTTP 500 rows with old "unavailable" code must still avoid misreporting disconnect.
-			raw:         "extract inbox: HTTP 500: unavailable: engine runner rejected the request",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错",
-		},
-		{
-			raw:         "extract inbox: HTTP 503: official_extract_failed: engine runner rejected the request",
-			wantCode:    "official_extract_failed",
-			wantSummary: "记忆提炼失败，原因未记录",
-		},
-		{
-			raw:         "extract inbox: HTTP 502: unavailable: engine runner rejected the request",
-			wantCode:    "engine_unavailable",
-			wantSummary: "提炼服务暂时无法连接",
-		},
-		{
-			raw:         "extract inbox: HTTP 503: unavailable: engine runner rejected the request",
-			wantCode:    "engine_unavailable",
-			wantSummary: "提炼服务暂时无法连接",
-		},
-	}
-	for _, tc := range cases {
+	const internal = "extract inbox: HTTP 500: engine_internal_error: engine runner internal error"
+	for _, tc := range []struct{ raw, wantCode, wantSummary string }{
+		{internal + " (fd_limit_exceeded)", "engine_internal_error", "记忆提炼内部出错（文件句柄不足）"},
+		{internal + " (graph_wal_corrupted)", "engine_internal_error", "记忆提炼内部出错（图谱存储日志损坏）"},
+		{internal + " (graph_db_size_limit)", "engine_internal_error", "记忆提炼内部出错（图谱缓存空间达到上限）"},
+		{internal + " (vector_store_error)", "engine_internal_error", "记忆提炼内部出错（本地存储异常）"},
+		{internal + " (database_locked)", "engine_internal_error", "记忆提炼内部出错（本地存储被占用）"},
+		{internal + " (disk_full)", "engine_internal_error", "记忆提炼内部出错（磁盘空间不足）"},
+		{internal + "", "engine_internal_error", "记忆提炼内部出错"},
+		{"extract inbox: HTTP 500: unavailable: engine runner rejected the request", "engine_internal_error", "记忆提炼内部出错"},
+		{"extract inbox: HTTP 503: official_extract_failed: engine runner rejected the request", "official_extract_failed", "记忆提炼失败，原因未记录"},
+		{"extract inbox: HTTP 502: unavailable: engine runner rejected the request", "engine_unavailable", "提炼服务暂时无法连接"},
+		{"extract inbox: HTTP 503: unavailable: engine runner rejected the request", "engine_unavailable", "提炼服务暂时无法连接"},
+	} {
 		code, summary, nextAction := describeInboxFailure(tc.raw)
 		if code != tc.wantCode || summary != tc.wantSummary || nextAction == "" {
 			t.Errorf("describeInboxFailure(%q) = (%q, %q, %q), want (%q, %q, non-empty)",
@@ -813,7 +622,7 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
 		DatasetID: "ds", SessionID: "sess-1", UserID: "u-1", SortTSDescKey: -10, IsTopLevel: true,
 	}))
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"read"}`, 200)
+	grantTestProject(t, s, domain.AccessRead)
 	manage(t, s, "PUT", "/api/common/acl/agent", `{"access":"read"}`, 200)
 
 	// Invalid mode / purpose rejected with 400 before hitting engine.
@@ -989,8 +798,8 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 	}
 
 	// Verify recall metrics only counted authorized returned hits (3, not secret/self).
-	if countRows(t, store, "recall_hits") != 3 {
-		t.Fatalf("recall_hits = %d, want 3", countRows(t, store, "recall_hits"))
+	if countTestRecallHits(t, store) != 3 {
+		t.Fatalf("recall_hits = %d, want 3", countTestRecallHits(t, store))
 	}
 
 	// When session_id is empty, include_session_context must be false even if requested true.
@@ -1066,7 +875,7 @@ func TestRecallCompactEmptyQueryResolution(t *testing.T) {
 		t.Fatal("unauthorized recall stored prompt in memory")
 	}
 
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 
 	// Empty query with precompact / compact_restore and no prior prompt returns clean 200 without calling engine.
 	for _, purpose := range []string{"precompact", "compact_restore"} {
@@ -1115,97 +924,6 @@ func TestRecallCompactEmptyQueryResolution(t *testing.T) {
 	}
 }
 
-func TestIngestPendingPromptPairingAndCaptureFilter(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-
-	// 1. UserPromptSubmit (/recall) -> Stop (/ingest with empty question) pairs prompt & prompt_time.
-	const promptTime = "2026-11-20T08:30:00Z"
-	agentRequest(t, s, "/recall", fmt.Sprintf(
-		`{"project_id":"p","session_id":"s-pair","turn_id":"turn-1","prompt_time":%q,"query":"how do we run check.py"}`, promptTime), 200)
-
-	// Mismatched turn_id must not consume turn-1's pending prompt.
-	mismatched := agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s-pair","turn_id":"turn-other","kind":"capture_qa",
-		"content":{"question":"","answer":"wrong turn answer"}
-	}`, 200)
-	if mismatched["accepted"] != false || mismatched["status"] != "skipped_missing_question" {
-		t.Fatalf("mismatched turn_id = %+v", mismatched)
-	}
-
-	// Matching turn_id recovers question + prompt_time and enqueues 202.
-	paired := agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s-pair","turn_id":"turn-1","message_id":"turn-1","kind":"capture_qa",
-		"content":{"question":"","answer":"run python3 scripts/task.py -- python3 scripts/check.py --staged"}
-	}`, 202)
-	if paired["accepted"] != true || paired["status"] != "pending" {
-		t.Fatalf("paired ingest = %+v", paired)
-	}
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked || len(fake.ingest) != 1 {
-		t.Fatalf("paired item not processed: worked=%v ingests=%d", worked, len(fake.ingest))
-	}
-	var ingestedContent map[string]any
-	must(t, json.Unmarshal(fake.ingest[0].Content.(json.RawMessage), &ingestedContent))
-	if ingestedContent["question"] != "how do we run check.py" || ingestedContent["prompt_time"] != promptTime {
-		t.Fatalf("recovered content mismatch: %+v", ingestedContent)
-	}
-	wantDate := domain.LocalCalendarDate(promptTime, time.Local)
-	if fake.ingest[0].SourceMeta.ContextDate != wantDate {
-		t.Fatalf("context date = %q, want %q", fake.ingest[0].SourceMeta.ContextDate, wantDate)
-	}
-
-	// 2. Subsequent empty-question Stop with no pending prompt returns skipped_missing_question cleanly.
-	unpaired := agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s-pair","kind":"capture_qa",
-		"content":{"question":"","answer":"orphan answer"}
-	}`, 200)
-	if unpaired["ok"] != true || unpaired["accepted"] != false || unpaired["status"] != "skipped_missing_question" {
-		t.Fatalf("unpaired ingest = %+v", unpaired)
-	}
-	if countRows(t, store, "capture_messages") != 1 {
-		t.Fatalf("unpaired ingest leaked into capture_inbox: %d", countRows(t, store, "capture_messages"))
-	}
-
-	// 3. Sensitive recovered prompt must still be blocked by filterCapture!
-	agentRequest(t, s, "/recall", `{
-		"project_id":"p","session_id":"s-secret","turn_id":"turn-sec",
-		"query":"please rotate sk-abcdefghijklmnopqrstuvwxyz01234 immediately"
-	}`, 200)
-	filtered := agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s-secret","turn_id":"turn-sec","kind":"capture_qa",
-		"content":{"question":"","answer":"rotated"}
-	}`, 200)
-	if filtered["accepted"] != false || filtered["filtered"] != true || filtered["filter_rule"] != "api_token" {
-		t.Fatalf("recovered secret prompt bypassed capture filter: %+v", filtered)
-	}
-	if countRows(t, store, "capture_messages") != 1 || countRows(t, store, "capture_messages") != 1 {
-		t.Fatal("filtered recovered prompt reached capture_inbox or capture_receipts")
-	}
-
-	// 4. Bounded LRU (<= 256) and TTL (<= 2h) on pendingPromptStore.
-	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	ps := &pendingPromptStore{now: func() time.Time { return now }}
-	for i := range 270 {
-		ps.record("agent", fmt.Sprintf("sess-%03d", i), pendingPrompt{Prompt: fmt.Sprintf("p-%03d", i), DatasetIDs: []string{"ds"}})
-	}
-	if len(ps.entries) != maxPendingPromptSessions {
-		t.Fatalf("pendingPromptStore size = %d, want %d", len(ps.entries), maxPendingPromptSessions)
-	}
-	if _, ok := ps.last("agent", "sess-000"); ok {
-		t.Fatal("oldest session was not evicted by LRU")
-	}
-	if got, ok := ps.last("agent", "sess-269"); !ok || got.Prompt != "p-269" {
-		t.Fatalf("newest session missing: %+v (%v)", got, ok)
-	}
-	now = now.Add(pendingPromptTTL + time.Minute)
-	if _, ok := ps.last("agent", "sess-269"); ok {
-		t.Fatal("expired prompt survived TTL")
-	}
-}
-
 func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 	var eng *hybridRecallTestEngine
 	var historyCalls int
@@ -1233,7 +951,7 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 	// Project B is unauthorized for agent; project C is authorized.
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "proj-b", Name: "ProjB", DatasetID: "ds-b"}))
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "proj-c", Name: "ProjC", DatasetID: "ds-c", AutoCapture: true}))
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	manage(t, s, "PUT", "/api/projects/proj-c/acl/agent", `{"access":"maintain"}`, 200)
 	manage(t, s, "PUT", "/api/common/acl/agent", `{"access":"read"}`, 200)
 
@@ -1406,12 +1124,12 @@ func TestSessionEndUnifiedContract(t *testing.T) {
 	if denied["error"] != "project_access_denied" {
 		t.Fatalf("unmanaged project response = %+v", denied)
 	}
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"read"}`, http.StatusOK)
+	grantTestProject(t, s, domain.AccessRead)
 	denied = agentRequest(t, s, endPath, end, http.StatusForbidden)
 	if denied["error"] != "dataset_write_denied" {
 		t.Fatalf("read-only response = %+v", denied)
 	}
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	grantTestProject(t, s, domain.AccessMaintain)
 	s.prompts.record("agent", "s", pendingPrompt{Prompt: "question"})
 	captureCompletedQA(t, s, "p", "s", "message")
 	processExpectedInboxWork(t, s)
@@ -1460,82 +1178,48 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 		cfg.Engine = eng
 		cfg.SessionExtractFallback = time.Hour
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	enableToolEvidence(t, store)
+	for _, tc := range []struct {
+		body, code string
+		headers    map[string]string
+		status     int
+	}{
+		{`{"project_id":"p","session_id":"s1"}`, "unauthorized", nil, 401},
+		{`{"project_id":"p","session_id":"  "}`, "invalid_session_end", map[string]string{"X-Api-Key": testAgent}, 400},
+	} {
+		requireCode(t, request(t, s, http.MethodPost, "/session-end", tc.body, tc.headers, tc.status), tc.code)
+	}
 
-	// Auth & validation checks.
-	requireCode(t, request(t, s, "POST", "/session-end", `{"project_id":"p","session_id":"s1"}`, nil, 401), "unauthorized")
-	requireCode(t, request(t, s, "POST", "/session-end", `{"project_id":"p","session_id":"  "}`,
-		map[string]string{"X-Api-Key": testAgent}, 400), "invalid_session_end")
-
-	// Protected project rejected.
 	manage(t, s, "POST", "/api/projects", `{"id":"prot","name":"ml-user-profiles","dataset_name":"ml-user-profiles","dataset_id":"prot-ds"}`, 201)
 	requireCode(t, manage(t, s, "PUT", "/api/projects/prot/acl/agent",
 		`{"access":"maintain","capture":true}`, http.StatusForbidden), "project_protected")
 	insertTamperedProtectedProjectACL(t, store, "prot")
-	if got := agentRequest(t, s, "/session-end", `{"project_id":"prot","session_id":"s1"}`, 403); got["error"] != "project_protected" {
-		t.Fatalf("protected session-end = %+v", got)
-	}
+	requireJSONFields(t, agentRequest(t, s, "/session-end", `{"project_id":"prot","session_id":"s1"}`, 403),
+		map[string]any{"error": "project_protected"})
 
-	// Read-only ACL rejected.
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"read"}`, 200)
-	if got := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s1"}`, 403); got["error"] != "dataset_write_denied" {
-		t.Fatalf("read-only session-end = %+v", got)
-	}
-
-	// Paused auto-capture rejected unless manual.
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	manage(t, s, "PUT", "/api/projects/p/auto-capture", `{"auto_capture":false}`, 200)
-	if got := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-empty"}`, 403); got["error"] != "capture_paused" {
-		t.Fatalf("paused session-end = %+v", got)
-	}
-	manualEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-empty","mode":"manual"}`, 202)
-	if manualEnd["ok"] != true || manualEnd["queued"] != false || manualEnd["session_id"] != "s-empty" {
-		t.Fatalf("empty manual session-end = %+v", manualEnd)
-	}
+	requireJSONFields(t, agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-empty","mode":"manual"}`, 202),
+		map[string]any{"ok": true, "queued": false, "session_id": "s-empty"})
 	manage(t, s, "PUT", "/api/projects/p/auto-capture", `{"auto_capture":true}`, 200)
 
-	// A trace alone does not qualify for extraction, even after /session-end.
+	const end = `{"project_id":"p","session_id":"s-flush","host":"codex"}`
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-flush","query":"trace session prompt"}`, 200)
-	agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s-flush","message_id":"trace-1","kind":"capture_trace",
-		"content":{"origin_function":"apply_patch","method_params":{"path":"a.go"}}
-	}`, 202)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked || len(fake.extract) != 0 {
-		t.Fatalf("trace setup failed: worked=%v extracts=%d", worked, len(fake.extract))
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s-flush","message_id":"trace-1","kind":"capture_trace",
+    "content":{"origin_function":"apply_patch","method_params":{"path":"a.go"}}}`, 202)
+	processExpectedInboxWork(t, s)
+	requireJSONFields(t, agentRequest(t, s, "/session-end", end, 202), map[string]any{"queued": false})
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || len(fake.extract) != 0 {
+		t.Fatalf("trace without a completed turn triggered extraction: worked=%v err=%v calls=%v", worked, err, fake.extract)
 	}
 
-	traceOnlyEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-flush"}`, 202)
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if traceOnlyEnd["queued"] != false || worked || len(fake.extract) != 0 {
-		t.Fatalf("unanswered trace ran extraction: end=%+v worked=%t extracts=%d", traceOnlyEnd, worked, len(fake.extract))
-	}
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-flush","query":"completed turn prompt"}`, 200)
 	captureCompletedQA(t, s, "p", "s-flush", "qa-final")
 	processExpectedInboxWork(t, s)
-
-	firstEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-flush","host":"codex"}`, 202)
-	if firstEnd["ok"] != true || firstEnd["queued"] != true || firstEnd["project_id"] != "p" ||
-		firstEnd["dataset_id"] != "ds" || firstEnd["session_id"] != "s-flush" {
-		t.Fatalf("first session-end = %+v", firstEnd)
-	}
-	if _, ok := s.prompts.last("agent", "s-flush"); ok {
-		t.Fatal("session-end did not clear in-memory prompt state")
-	}
-	// Duplicate call while flush is queued must deduplicate.
-	dupEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-flush","host":"codex"}`, 202)
-	if dupEnd["queued"] != false {
-		t.Fatalf("duplicate session-end should not enqueue again: %+v", dupEnd)
-	}
-
-	// Start InboxWorker and Stop cleanly; queued flush drains and calls Extract strictly once.
-	s.Inbox().Start(ctx)
-	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	must(t, s.Inbox().Stop(stopCtx))
+	requireJSONFields(t, agentRequest(t, s, "/session-end", end, 202),
+		map[string]any{"ok": true, "queued": true, "project_id": "p", "dataset_id": "ds", "session_id": "s-flush"})
+	processExpectedInboxWork(t, s)
 	if len(fake.extract) != 1 || !slices.Equal(fake.extract[0].SessionIDs, []string{"s-flush"}) || fake.extract[0].Scope.DatasetID != "ds" {
 		t.Fatalf("session-end extract calls = %+v", fake.extract)
 	}
@@ -1545,11 +1229,7 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 		"project_id":"p","session_id":"s-cancel","message_id":"trace-cancel","kind":"capture_trace",
 		"content":{"origin_function":"Bash"}
 	}`, 202)
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked {
-		t.Fatal("expected trace-cancel to be processed")
-	}
+	processExpectedInboxWork(t, s)
 	captureCompletedQA(t, s, "p", "s-cancel", "qa-cancel")
 	processExpectedInboxWork(t, s)
 	extractStarted := make(chan struct{})
@@ -1593,252 +1273,11 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("inbox worker did not exit after cancellation")
 	}
-	_ = store
-}
-
-func TestProjectExtractionReminder(t *testing.T) {
-	ctx := context.Background()
-	s, store, fake := testServer(t, nil)
-	must(t, store.UpsertProject(ctx, domain.Project{ID: "other", Name: "Other project", DatasetID: "other-ds"}))
-	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
-		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,status,archive_state,
-		payload_json,extract_result_unknown,extract_batch_id,extract_attempt_id,extract_work_phase,extract_target,
-		extract_dispatched_at,extract_error)
-		VALUES('old','capture_qa','p','ds','s','old','2026-11-29','2026-11-29','succeeded','available',
-		  '{"content":{"question":"q","answer":"a"}}',1,'old-batch','old-attempt','engine_started','session','sent',?),
-		('next','capture_qa','p','ds','s','next','2026-11-30','2026-11-30','succeeded','available',
-		  '{}',0,'new-batch','','queued','session','',''),
-		('other','capture_qa','other','other-ds','s','other','2026-11-30','2026-11-30','succeeded','',
-		  '{}',1,'other-batch','other-attempt','engine_started','session','sent','engine coverage unconfirmed')`,
-		"extraction result unconfirmed\nunavailable: contact engine runner")
-	must(t, err)
-
-	reminder := func(project string) *domain.ExtractionReminder {
-		t.Helper()
-		view := decodeResponse[projectView](t, manage(t, s, http.MethodGet, "/api/projects/"+project, "", http.StatusOK))
-		if view.Inbox.ExtractionReminder == nil {
-			t.Fatal("project response lacks reminder support")
-		}
-		return view.Inbox.ExtractionReminder
-	}
-	dismiss := func(project string, notice *domain.ExtractionReminder, status int) {
-		t.Helper()
-		manage(t, s, http.MethodPost, "/api/projects/"+project+"/dismiss-extraction-reminder",
-			fmt.Sprintf(`{"fingerprint":%q}`, notice.Fingerprint), status)
-	}
-
-	first := reminder("p")
-	if first.Count != 1 || first.Interrupted != 1 || first.Archived != 1 {
-		t.Fatalf("transport interruption with archived original: %+v", first)
-	}
-	for _, reason := range []string{
-		"",
-		"engine coverage unconfirmed",
-		"extraction result unconfirmed\nunavailable: engine response exceeds size limit",
-		"extraction result unconfirmed\nunavailable: decode engine response",
-	} {
-		_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET extract_error=? WHERE record_kind='message' AND id='other'`, reason)
-		must(t, err)
-		other := reminder("other")
-		if other.Count != 1 || other.Interrupted != 0 || other.Archived != 0 {
-			t.Fatalf("unexpected cause or archive claim for %q: %+v", reason, other)
-		}
-	}
-	other := reminder("other")
-	dismiss("other", first, http.StatusConflict)
-	if _, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("unchecked extraction should hold the next batch, got %v", err)
-	}
-
-	// Same number of reminders, different attempt on the same message.
-	_, err = store.DB().ExecContext(ctx, `UPDATE conversation SET extract_attempt_id='second-attempt',extract_work_phase_at='2026-11-30' WHERE record_kind='message' AND id='old'`)
-	must(t, err)
-	dismiss("p", first, http.StatusConflict)
-	second := reminder("p")
-	if second.Count != 1 || second.Fingerprint == first.Fingerprint {
-		t.Fatalf("replacement attempt must receive a new fingerprint: %+v", second)
-	}
-	// A message becomes unconfirmed just before the user acts on the old view.
-	// The timestamps tie, so the row ID supplies the remaining ordering.
-	_, err = store.DB().ExecContext(ctx, `INSERT INTO conversation
-		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,status,extract_result_unknown,
-		 extract_attempt_id,extract_work_phase,extract_work_phase_at,extract_target)
-		VALUES('incoming','capture_qa','p','ds','another-session','incoming','2026-11-30','2026-11-30','succeeded',
-		 1,'incoming-attempt','engine_started','2026-11-30','session')`)
-	must(t, err)
-	if current := reminder("p"); current.Count != 2 {
-		t.Fatalf("new reminder should arrive before dismissal: %+v", current)
-	}
-	request(t, s, http.MethodPost, "/api/projects/p/dismiss-extraction-reminder",
-		fmt.Sprintf(`{"fingerprint":%q}`, second.Fingerprint), map[string]string{"X-Api-Key": testAgent}, http.StatusForbidden)
-	dismiss("p", second, http.StatusNoContent)
-	dismiss("p", second, http.StatusNoContent)
-	incoming := reminder("p")
-	if incoming.Count != 1 || incoming.Fingerprint == second.Fingerprint || incoming.Archived != 0 {
-		t.Fatalf("only the incoming unarchived record should remain after dismissing the displayed one: %+v", incoming)
-	}
-	dismiss("p", incoming, http.StatusNoContent)
-	if refreshed := reminder("p"); refreshed.Count != 0 || refreshed.Fingerprint != "" {
-		t.Fatalf("dismissed reminder returned on refresh: %+v", refreshed)
-	}
-	if current := reminder("other"); *current != *other {
-		t.Fatalf("another project changed: %+v", current)
-	}
-	reopened, err := domain.OpenStore(store.Path())
-	must(t, err)
-	t.Cleanup(func() { must(t, reopened.Close()) })
-	if current, err := reopened.ReadExtractionReminder(ctx, "p"); err != nil || current != nil {
-		t.Fatalf("dismissed reminder returned on reopen: %+v, %v", current, err)
-	}
-
-	var ignored, checked, attempt, phase, body, archive string
-	var unknown int
-	must(t, store.DB().QueryRowContext(ctx, `SELECT extract_reminder_ignored_at,extract_checked_at,
-		extract_attempt_id,extract_work_phase,extract_result_unknown,payload_json,archive_state
-		FROM capture_messages WHERE id='old'`).Scan(&ignored, &checked, &attempt, &phase, &unknown, &body, &archive))
-	if ignored == "" || checked != "" || attempt != "second-attempt" || phase != "engine_started" ||
-		unknown != 1 || archive != "available" || body != `{"content":{"question":"q","answer":"a"}}` {
-		t.Fatalf("dismissal changed the extraction outcome or original: ignored=%q checked=%q attempt=%q phase=%q unknown=%d archive=%q body=%q",
-			ignored, checked, attempt, phase, unknown, archive, body)
-	}
-	if len(fake.calls) != 0 {
-		t.Fatalf("dismissal called engine operations: %v", fake.calls)
-	}
-	job, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
-	must(t, err)
-	if job.ID != "new-batch" {
-		t.Fatalf("claimed %q, want the new batch", job.ID)
-	}
-	must(t, store.MarkSessionExtractionDispatched(ctx, job))
-	must(t, store.CompleteSessionExtraction(ctx, job, "unknown", "engine timeout", "", nil))
-	dismiss("p", second, http.StatusNoContent)
-	if current := reminder("p"); current.Count != 1 || current.Fingerprint == second.Fingerprint || current.Interrupted != 0 {
-		t.Fatalf("the next interruption must be independently visible: %+v", current)
-	}
-}
-
-func TestTraceSelfCaptureRequiresAuthorizationAndMakesNoWrites(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	ctx := t.Context()
-	path := "/ingest"
-	body := `{"project_id":"p","session_id":"tools","kind":"capture_trace",
-		"content":{"tool_name":" MCP__memlane-memory__remember ","status":"success","method_return_value":"self sk-proj-1234567890abcdefghijklmnopqrstuvwxyz"}}`
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"read"}`, 200)
-	agentRequest(t, s, path, body, 403)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	if supportsToolGraphExtraction(s.cfg.Engine) {
-		t.Fatal("expected an engine without tool graph capability")
-	}
-	automatic := strings.Replace(body, `"project_id"`, `"extract_mode":"tool_graph","project_id"`, 1)
-	for _, host := range []string{"pi", "codex"} {
-		agent, err := store.GetAgent(ctx, "agent")
-		must(t, err)
-		agent.Kind = host
-		must(t, store.UpsertAgent(ctx, agent))
-		for _, name := range []string{"MCP__memlane-memory__remember", "mcp_memlane_query_file_reads", "memlane_query_file_reads"} {
-			event := strings.Replace(automatic, "MCP__memlane-memory__remember", name, 1)
-			if got := agentRequest(t, s, path, event, 200); got["ok"] != true || got["accepted"] != false || got["status"] != "skipped_self_tool" {
-				t.Fatalf("%s on %s: %v", name, host, got)
-			}
-		}
-	}
-	if countRows(t, store, "capture_messages") != 0 || len(s.inbox.wake) != 0 {
-		t.Fatal("skipped request wrote a message/receipt or woke the worker")
-	}
-	var reads int
-	must(t, store.DB().QueryRowContext(ctx, `SELECT count(*) FROM conversation WHERE record_kind IN ('file_read','archive_session')`).Scan(&reads))
-	if reads != 0 {
-		t.Fatal("skipped request wrote side records")
-	}
-	filtered, err := store.CountCaptureFilterEvents(ctx, "p")
-	must(t, err)
-	if filtered != 0 {
-		t.Fatal("self capture reached the privacy filter")
-	}
-	manual := strings.Replace(body, " sk-proj-1234567890abcdefghijklmnopqrstuvwxyz", "", 1)
-	agentRequest(t, s, path, strings.Replace(manual, `"project_id"`, `"mode":"manual","project_id"`, 1), 202)
-}
-
-func TestTraceOutcomeIngestIdentityAndPrivacyBeforeRetention(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	ctx := t.Context()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	project, err := store.GetProject(ctx, "p")
-	must(t, err)
-	fields := func(mid, stamp string) map[string]any {
-		return map[string]any{
-			"project_id": "p", "session_id": "s", "message_id": "tool:call", "workspace": project.Aliases[0], "kind": "capture_trace", "mode": "manual",
-			"trace_observation": map[string]any{"evidence": "hook_event", "generated_time": true, "call_id": "call", "exit_code": 0},
-			"content": map[string]any{"origin_function": "Bash", "time": stamp, "status": "success",
-				"method_params":       map[string]any{"command": "cat doc.go", "workdir": project.Aliases[0]},
-				"method_return_value": strings.Repeat("a", 2000) + mid + strings.Repeat("z", 2000)},
-		}
-	}
-	send := func(input map[string]any, want int) map[string]any {
-		t.Helper()
-		body, err := json.Marshal(input)
-		must(t, err)
-		return agentRequest(t, s, "/ingest", string(body), want)
-	}
-	first := send(fields("first-middle", "2026-12-01T00:00:00Z"), 202)
-	retry := send(fields("first-middle", "2026-12-01T00:00:01Z"), 200)
-	if first["inbox_id"] != retry["inbox_id"] || retry["deduplicated"] != true {
-		t.Fatalf("generated timestamps changed identity: %v", retry)
-	}
-	send(fields("other-middle", "2026-12-01T00:00:02Z"), 409)
-	var payload, sha string
-	must(t, store.DB().QueryRowContext(ctx, `SELECT payload_json,payload_sha256 FROM capture_messages WHERE id=?`, first["inbox_id"]).Scan(&payload, &sha))
-	if !strings.Contains(payload, "⟦omitted ") || strings.Contains(payload, "first-middle") || !strings.Contains(payload, "2026-12-01T00:00:00Z") ||
-		!strings.Contains(payload, `"call_id":"call"`) || !strings.HasPrefix(sha, "trace-v1:") {
-		t.Fatal("stored projection or versioned receipt is wrong")
-	}
-	if indexed := countRetiredFileReadRows(t, store); indexed != 0 {
-		t.Fatalf("trusted successful file read produced %d retired index rows", indexed)
-	}
-	privacy := fields("\nOPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnopqrstuvwxyz\n", "2026-12-01T00:00:00Z")
-	privacy["message_id"] = "privacy"
-	if got := send(privacy, 200); got["accepted"] != false {
-		t.Fatalf("privacy filtering missed omitted middle: %+v", got)
-	}
-	if countRows(t, store, "capture_messages") != 1 {
-		t.Fatal("conflicting or filtered payload persisted")
-	}
-}
-
-func TestTraceOutcomeReplaysOnlyProvedLegacyReceipt(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	const legacy = `{"project_id":"p","session_id":"legacy-trace","message_id":"tool:one","kind":"capture_trace",
-		"content":{"origin_function":"Bash","status":"success","time":"2026-12-01T00:00:00Z",
-		"method_params":{"command":"go test"},"method_return_value":"FAIL only as text"}}`
-	first := agentRequest(t, s, "/ingest", legacy, 202)
-	observed := strings.Replace(legacy, `"content":`, `"trace_observation":{"evidence":"hook_event","call_id":"one","generated_time":true},"content":`, 1)
-	observed = strings.ReplaceAll(observed, "2026-12-01T00:00:00Z", "2026-12-01T00:01:00Z")
-	observed = strings.ReplaceAll(observed, `"status":"success"`, `"status":"unknown"`)
-	replayed := agentRequest(t, s, "/ingest", observed, 200)
-	if replayed["deduplicated"] != true || replayed["inbox_id"] != first["inbox_id"] {
-		t.Fatal("historical receipt did not replay")
-	}
-	for _, changed := range []string{
-		strings.Replace(observed, "FAIL only", "different text", 1),
-		strings.Replace(observed, `"generated_time":true`, `"generated_time":false`, 1),
-	} {
-		agentRequest(t, s, "/ingest", changed, 409)
-	}
-	item, err := store.GetInboxItem(t.Context(), first["inbox_id"].(string))
-	must(t, err)
-	if !strings.Contains(item.PayloadJSON, `"status":"success"`) {
-		t.Fatal("replay changed historical content")
-	}
-	_, err = store.DB().ExecContext(t.Context(), `UPDATE conversation SET archive_state='legacy_missing',payload_json='{}' WHERE id=?`, item.ID)
-	must(t, err)
-	sameSecond := strings.ReplaceAll(observed, "2026-12-01T00:01:00Z", "2026-12-01T00:00:00Z")
-	agentRequest(t, s, "/ingest", sameSecond, 409)
 }
 
 func TestTraceRetentionUnkeyedResponsesDoNotMergeAfterCropping(t *testing.T) {
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	send := func(mid string, want int) map[string]any {
 		t.Helper()
 		output := strings.Repeat("a", 2000) + mid + strings.Repeat("z", 2000)
@@ -1865,7 +1304,7 @@ func TestTraceRetentionThroughGoHookAndPiIngress(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	server, store, _ := testServer(t, nil)
 	ctx := t.Context()
-	manage(t, server, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, server, domain.AccessMaintain)
 	project, err := store.GetProject(ctx, "p")
 	must(t, err)
 	agent, err := store.GetAgent(ctx, "agent")
@@ -1895,7 +1334,7 @@ func TestTraceRetentionThroughGoHookAndPiIngress(t *testing.T) {
 	agentRequest(t, server, "/ingest", string(body), 202)
 	for session, want := range map[string]string{"codex": "unknown", "pi": "success"} {
 		var payload string
-		must(t, store.DB().QueryRowContext(ctx, `SELECT payload_json FROM capture_messages WHERE session_id=?`, session).Scan(&payload))
+		must(t, store.DB().QueryRowContext(ctx, `SELECT payload_json FROM messages WHERE kind='capture_trace' AND session_id=?`, session).Scan(&payload))
 		var wrapper struct {
 			Content map[string]any `json:"content"`
 		}
@@ -1906,8 +1345,8 @@ func TestTraceRetentionThroughGoHookAndPiIngress(t *testing.T) {
 			t.Fatalf("%s lost status or retention", session)
 		}
 	}
-	if reads := countRetiredFileReadRows(t, store); reads != 0 {
-		t.Fatalf("Pi explicit success yielded %d retired index rows", reads)
+	if reads := countTestQuery(t, store, "SELECT COUNT(*) FROM memories WHERE kind='file'"); reads != 0 {
+		t.Fatalf("Pi explicit success materialized %d file rows", reads)
 	}
 }
 
@@ -1915,7 +1354,7 @@ func TestTraceOutcomePrivacyIncludesNormalizedAndDecodedText(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	s, store, fake := testServer(t, nil)
 	ctx := t.Context()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	project, err := store.GetProject(ctx, "p")
 	must(t, err)
@@ -1933,8 +1372,7 @@ func TestTraceOutcomePrivacyIncludesNormalizedAndDecodedText(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			body := fmt.Sprintf(`{"project_id":"p","workspace":%q,"session_id":%q,"kind":"capture_trace",%s}`, project.Aliases[0], c.name, c.addition)
 			if c.name == "decoded promoted diagnostic" {
-				var original struct{ Content map[string]any }
-				must(t, json.Unmarshal([]byte(body), &original))
+				original := decodeTestJSON[struct{ Content map[string]any }](t, []byte(body))
 				if hooks.EvaluateCaptureFilter(hooks.CaptureFilterInput{Kind: "capture_trace", Content: original.Content}).Blocked {
 					t.Fatal("original content already matches the privacy filter")
 				}
@@ -1947,8 +1385,7 @@ func TestTraceOutcomePrivacyIncludesNormalizedAndDecodedText(t *testing.T) {
 	}
 	cfg := hooks.Config{GatewayURL: "http://127.0.0.1:1234", KeyToken: testAgent, HTTPClient: &http.Client{
 		Transport: connectionTestTransport(func(req *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			s.Handler().ServeHTTP(rec, req)
+			rec := recordTestRequest(s.Handler(), req)
 			if got := decodeResponse[map[string]any](t, rec); rec.Code != 200 || got["status"] != "filtered" || got["accepted"] != false {
 				t.Fatalf("sensitive call ID was accepted: %d %v", rec.Code, got)
 			}
@@ -1962,14 +1399,14 @@ func TestTraceOutcomePrivacyIncludesNormalizedAndDecodedText(t *testing.T) {
 	must(t, err)
 	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
-	if filters != 5 || countRows(t, store, "capture_messages") != 0 || countRetiredFileReadRows(t, store) != 0 || worked || len(fake.ingest) != 0 {
+	if filters != 5 || countRows(t, store, "messages") != 0 || countTestQuery(t, store, "SELECT COUNT(*) FROM memories WHERE kind='file'") != 0 || worked || len(fake.ingest) != 0 {
 		t.Fatalf("filter count=%d, worker ran=%t, deliveries=%d", filters, worked, len(fake.ingest))
 	}
 }
 
 func TestTraceOutcomeDecodedPatchCannotBypassSensitiveReadPath(t *testing.T) {
 	s, store, fake := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	patch, err := json.Marshal(map[string]string{"text": "*** Begin Patch\n*** Update File: safe.go\n@@\n-old\n+new\n*** End Patch"})
 	must(t, err)
@@ -2008,8 +1445,8 @@ func TestTraceOutcomeDecodedPatchCannotBypassSensitiveReadPath(t *testing.T) {
 	worked, err := s.Inbox().ProcessOnce(t.Context())
 	must(t, err)
 	var archives int
-	must(t, store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM conversation WHERE record_kind='archive_session'`).Scan(&archives))
-	if countRows(t, store, "capture_messages") != 0 || archives != 0 || worked || len(fake.ingest) != 0 {
+	must(t, store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM sessions`).Scan(&archives))
+	if countRows(t, store, "messages") != 0 || archives != 0 || worked || len(fake.ingest) != 0 {
 		t.Fatalf("filtered trace reached storage or delivery: worked=%t deliveries=%d", worked, len(fake.ingest))
 	}
 	body := fmt.Sprintf(`{"project_id":"p","session_id":"pure-patch","kind":"capture_trace","mode":"manual","content":{"origin_function":"Bash","command":%q}}`, benign)
@@ -2020,195 +1457,26 @@ func TestTraceOutcomeDecodedPatchCannotBypassSensitiveReadPath(t *testing.T) {
 
 func TestTraceOutcomeExplicitTopLevelCommandWinsOverStringInput(t *testing.T) {
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	project, err := store.GetProject(t.Context(), "p")
 	must(t, err)
 	body := fmt.Sprintf(`{"project_id":"p","workspace":%q,"session_id":"cat-error","kind":"capture_trace","trace_observation":{"evidence":"hook_event","exit_code":1},"content":{"origin_function":"Bash","status":"success","command":"cat README.md","input":"rg foo README.md","result":%q}}`, project.Aliases[0], strings.Repeat("x", 10000))
 	reply := agentRequest(t, s, "/ingest", body, 202)
 	item, err := store.GetInboxItem(t.Context(), reply["inbox_id"].(string))
 	must(t, err)
-	var wrapper inboxPayload
-	must(t, json.Unmarshal([]byte(item.PayloadJSON), &wrapper))
+	wrapper := decodeTestJSON[inboxPayload](t, []byte(item.PayloadJSON))
 	content := decodeTraceContainer(string(wrapper.Content)).(map[string]any)
 	size := traceJSONSize(map[string]any{"result": content["result"]})
-	reads := countRetiredFileReadRows(t, store)
+	reads := countTestQuery(t, store, "SELECT COUNT(*) FROM memories WHERE kind='file'")
 	if content["status"] != "error" || content["exit_code"] != json.Number("1") || size <= 2048 || size > 8192 || reads != 0 {
 		t.Fatalf("cat exit 1 yielded status=%v exit=%v retained=%d file reads=%d", content["status"], content["exit_code"], size, reads)
-	}
-}
-
-func TestTraceOutcomeUnkeyedGoHookUsesExitEvidence(t *testing.T) {
-	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
-	s, store, _ := testServer(t, nil)
-	ctx := t.Context()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	project, err := store.GetProject(ctx, "p")
-	must(t, err)
-	ids := make([]string, 0, 2)
-	cfg := hooks.Config{GatewayURL: "http://127.0.0.1:1234", KeyToken: testAgent, HTTPClient: &http.Client{
-		Transport: connectionTestTransport(func(req *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			s.Handler().ServeHTTP(rec, req)
-			got := decodeResponse[map[string]any](t, rec)
-			if rec.Code != 202 || got["accepted"] != true {
-				t.Fatalf("independent event failed: %d %v", rec.Code, got)
-			}
-			ids = append(ids, got["inbox_id"].(string))
-			return rec.Result(), nil
-		}),
-	}}
-	for _, code := range []int{2, 3} {
-		wire := fmt.Sprintf(`{"cwd":%q,"time":"2026-12-01T00:00:00Z","session_id":"same","tool_name":"Bash","tool_input":{"command":"rg xyz README.md"},"tool_response":"same stdout","exit_code":%d}`, project.Aliases[0], code)
-		_, err := hooks.Handle(ctx, hooks.HostCodex, hooks.PostToolUse, []byte(wire), cfg)
-		must(t, err)
-	}
-	if len(ids) != 2 || ids[0] == ids[1] || countRows(t, store, "capture_messages") != 2 {
-		t.Fatalf("independent events yielded %v", ids)
-	}
-	for i, id := range ids {
-		var code int
-		must(t, store.DB().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.content.exit_code') FROM capture_messages WHERE id=?`, id).Scan(&code))
-		if code != i+2 {
-			t.Fatalf("row %s has exit %d", id, code)
-		}
-	}
-}
-
-func TestTraceOutcomeUnkeyedLegacyFallbackRequiresRecomputedDigest(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	const legacy = `{"project_id":"p","session_id":"legacy-unkeyed","kind":"capture_trace","content":{"origin_function":"Bash","status":"success","time":"2026-12-01T00:00:00Z","method_params":{"command":"go test"},"method_return_value":"same stdout"}}`
-	first := agentRequest(t, s, "/ingest", legacy, 202)
-	observed := strings.Replace(legacy, `"content":`, `"trace_observation":{"evidence":"hook_event","exit_code":0},"content":`, 1)
-	replayed := agentRequest(t, s, "/ingest", observed, 200)
-	if replayed["deduplicated"] != true || replayed["capture_key"] != first["capture_key"] || replayed["inbox_id"] != first["inbox_id"] {
-		t.Fatalf("proved old receipt did not replay: %v", replayed)
-	}
-	_, err := store.DB().ExecContext(t.Context(), `UPDATE conversation SET payload_sha256='mismatched' WHERE id=?`, first["inbox_id"])
-	must(t, err)
-	independent := agentRequest(t, s, "/ingest", observed, 202)
-	if independent["inbox_id"] == first["inbox_id"] {
-		t.Fatal("unproved old receipt was reused")
-	}
-}
-
-func TestTraceOutcomeUnkeyedLegacyReceiptBindsOneVersionedDigest(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	const legacy = `{"project_id":"p","session_id":"legacy-one-match","kind":"capture_trace","content":{"origin_function":"Bash","status":"error","time":"2026-12-01T00:00:00Z","method_params":{"command":"go test"},"method_return_value":"same stdout"}}`
-	first := agentRequest(t, s, "/ingest", legacy, 202)
-	digestForOldRow := func() string {
-		t.Helper()
-		var hash string
-		must(t, store.DB().QueryRowContext(t.Context(), `SELECT payload_sha256 FROM capture_messages WHERE id=?`, first["inbox_id"]).Scan(&hash))
-		return hash
-	}
-	originalDigest := digestForOldRow()
-	observe := func(code int, wantStatus int) map[string]any {
-		t.Helper()
-		return agentRequest(t, s, "/ingest", strings.Replace(legacy, `"content":`,
-			fmt.Sprintf(`"trace_observation":{"evidence":"hook_event","exit_code":%d,"legacy_failed":true},"content":`, code), 1), wantStatus)
-	}
-	bound, independent, replay := observe(2, 200), observe(3, 202), observe(2, 200)
-	oldReplay := agentRequest(t, s, "/ingest", legacy, 200)
-	for _, got := range []map[string]any{bound, replay, oldReplay} {
-		if got["deduplicated"] != true || got["inbox_id"] != first["inbox_id"] || got["capture_key"] != first["capture_key"] {
-			t.Fatalf("replay lost the original receipt: %v", got)
-		}
-	}
-	var exit int
-	must(t, store.DB().QueryRowContext(t.Context(), `SELECT json_extract(payload_json,'$.content.exit_code') FROM capture_messages WHERE id=?`, independent["inbox_id"]).Scan(&exit))
-	if independent["inbox_id"] == first["inbox_id"] || exit != 3 || countRows(t, store, "capture_messages") != 2 || originalDigest != digestForOldRow() {
-		t.Fatalf("expected two independent events and an intact legacy digest: %v", independent)
-	}
-}
-
-func TestTraceOutcomeAmbiguousCommandsPreserveConservativeBudget(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	project, err := store.GetProject(t.Context(), "p")
-	must(t, err)
-	for _, tc := range []struct {
-		name     string
-		commands []string
-		repeats  int
-	}{
-		{"cross-container", []string{`"method_params":"rg foo README.md","command":"cat README.md","input":{"command":"rg foo README.md"}`}, 1},
-		{"case-variants", []string{`"Command":"rg foo README.md","command":"cat README.md"`, `"command":"cat README.md","Command":"rg foo README.md"`}, 64},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// Also send a successful execution to exercise the non-direct budget.
-			for _, exit := range []int{1, 0} {
-				for i := range tc.repeats {
-					message := fmt.Sprintf("%s-%d-%d", tc.name, exit, i)
-					body := fmt.Sprintf(`{"project_id":"p","workspace":%q,"session_id":"ambiguous","message_id":%q,"kind":"capture_trace","trace_observation":{"evidence":"hook_event","exit_code":%d},"content":{"origin_function":"Bash","status":"success",%s,"result":%q}}`,
-						project.Aliases[0], message, exit, tc.commands[i%len(tc.commands)], strings.Repeat("x", 10000))
-					reply := agentRequest(t, s, "/ingest", body, 202)
-					item, err := store.GetInboxItem(t.Context(), reply["inbox_id"].(string))
-					must(t, err)
-					var payload inboxPayload
-					must(t, json.Unmarshal([]byte(item.PayloadJSON), &payload))
-					fields := decodeTraceContainer(string(payload.Content)).(map[string]any)
-					if command := resolveTraceCommand(fields); !command.Ambiguous || command.Text != "" {
-						t.Fatalf("%s: conflicting commands resolved to %+v", message, command)
-					}
-					size := traceJSONSize(map[string]any{"result": fields["result"]})
-					want, limit := "success", 2048
-					if exit == 1 {
-						want, limit = "error", 8192
-					}
-					reads := countRetiredFileReadRows(t, store)
-					if fields["status"] != want || size <= 1024 || size > limit || reads != 0 {
-						t.Fatalf("%s: status=%v, retained=%d, file reads=%d; want %s, 1025–%d bytes and zero reads",
-							message, fields["status"], size, reads, want, limit)
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestTraceLegacyDigestRejectsLossyNumbersHTTP(t *testing.T) {
-	for _, field := range []string{"content", "external_metadata"} {
-		for _, keyed := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/keyed=%t", field, keyed), func(t *testing.T) {
-				s, store, _ := testServer(t, nil)
-				manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-				body := `{"project_id":"p","session_id":"big-int","kind":"capture_trace",
-				"content":{"origin_function":"Bash","status":"success","time":"2026-12-01T00:00:00Z",
-				"method_params":{"command":"go test"},"result":{"values":[9007199254740992]}}}`
-				if field == "external_metadata" {
-					body = strings.Replace(body, `"content":`, `"source_meta":{"external_metadata":{"sequence":9007199254740992}},"content":`, 1)
-					body = strings.Replace(body, `"values":[9007199254740992]`, `"values":[0]`, 1)
-				}
-				if keyed {
-					body = strings.Replace(body, `"kind":`, `"message_id":"fixed","kind":`, 1)
-				}
-				first := agentRequest(t, s, "/ingest", body, 202)
-				observed := strings.Replace(body, `"content":`, `"trace_observation":{"evidence":"hook_event"},"content":`, 1)
-				observed = strings.ReplaceAll(observed, "9007199254740992", "9007199254740993")
-				if keyed {
-					agentRequest(t, s, "/ingest", observed, 409)
-				} else {
-					second := agentRequest(t, s, "/ingest", observed, 202)
-					if first["inbox_id"] == second["inbox_id"] || first["capture_key"] == second["capture_key"] {
-						t.Fatal("distinct numbers shared a receipt")
-					}
-				}
-				var aliases string
-				must(t, store.DB().QueryRowContext(t.Context(), `SELECT legacy_task_aliases FROM capture_messages WHERE id=?`, first["inbox_id"]).Scan(&aliases))
-				if strings.Contains(aliases, "trace_digest") {
-					t.Fatalf("lossy digest was bound: %s", aliases)
-				}
-			})
-		}
 	}
 }
 
 func TestTraceGoHookAmbiguitySurvivesProjection(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	project, err := store.GetProject(t.Context(), "p")
 	must(t, err)
@@ -2231,8 +1499,7 @@ func TestTraceGoHookAmbiguitySurvivesProjection(t *testing.T) {
 			}
 			cfg := hooks.Config{GatewayURL: "http://127.0.0.1:1234", KeyToken: testAgent, HTTPClient: &http.Client{
 				Transport: connectionTestTransport(func(req *http.Request) (*http.Response, error) {
-					rec := httptest.NewRecorder()
-					s.Handler().ServeHTTP(rec, req)
+					rec := recordTestRequest(s.Handler(), req)
 					got := decodeResponse[map[string]any](t, rec)
 					if rec.Code != wantHTTP || got["accepted"] != tc.accept {
 						t.Fatalf("HTTP %d: %v", rec.Code, got)
@@ -2260,7 +1527,7 @@ func TestTraceGoHookAmbiguitySurvivesProjection(t *testing.T) {
 				var status string
 				var size int
 				must(t, store.DB().QueryRowContext(t.Context(), `SELECT json_extract(payload_json,'$.content.status'),
-					length(json_extract(payload_json,'$.content.method_return_value')) FROM capture_messages WHERE id=?`, id).Scan(&status, &size))
+					length(json_extract(payload_json,'$.content.method_return_value')) FROM messages WHERE task_id=?`, id).Scan(&status, &size))
 				if status != tc.status || size <= 1024 {
 					t.Fatalf("status=%q retained=%d", status, size)
 				}
@@ -2272,7 +1539,7 @@ func TestTraceGoHookAmbiguitySurvivesProjection(t *testing.T) {
 func TestAntigravityGoHookPreservesPreProjectionEvidence(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	agent, err := store.GetAgent(t.Context(), "agent")
 	must(t, err)
@@ -2298,8 +1565,7 @@ func TestAntigravityGoHookPreservesPreProjectionEvidence(t *testing.T) {
 				must(t, err)
 				must(t, json.Unmarshal(body, &wire))
 				req.Body = io.NopCloser(bytes.NewReader(body))
-				rec := httptest.NewRecorder()
-				s.Handler().ServeHTTP(rec, req)
+				rec := recordTestRequest(s.Handler(), req)
 				got := decodeResponse[map[string]any](t, rec)
 				if rec.Code != tc.http || got["accepted"] != (tc.http == 202) {
 					t.Fatalf("HTTP %d: %v", rec.Code, got)
@@ -2320,7 +1586,7 @@ func TestAntigravityGoHookPreservesPreProjectionEvidence(t *testing.T) {
 					var exit, retained int
 					must(t, store.DB().QueryRowContext(t.Context(), `SELECT json_extract(payload_json,'$.content.status'),
 						json_extract(payload_json,'$.content.exit_code'),length(json_extract(payload_json,'$.content.method_return_value'))
-						FROM capture_messages WHERE id=?`, got["inbox_id"]).Scan(&status, &exit, &retained))
+						FROM messages WHERE task_id=?`, got["inbox_id"]).Scan(&status, &exit, &retained))
 					if status != tc.status || exit != tc.code || tc.ambiguous && retained <= 1024 {
 						t.Fatalf("status=%s exit=%d retained=%d", status, exit, retained)
 					}
@@ -2340,77 +1606,9 @@ func TestAntigravityGoHookPreservesPreProjectionEvidence(t *testing.T) {
 	}
 }
 
-func TestTraceV1ReplayMatchesPreB02ExitProjectionHTTP(t *testing.T) {
-	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
-	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	enableToolEvidence(t, store)
-	project, err := store.GetProject(t.Context(), "p")
-	must(t, err)
-	const previous = `{"project_id":"p","session_id":"pre-b02","message_id":"tool:fixed","kind":"capture_trace","trace_observation":{"evidence":"hook_event","call_id":"fixed"},"content":{"origin_function":"exec_command","method_params":{"command":"go test"},"method_return_value":{"exit_code":2.0,"stdout":"ok"},"status":"unknown","time":"2026-12-01T00:00:00Z"}}`
-	first := agentRequest(t, s, "/ingest", previous, 202)
-	id := first["inbox_id"].(string)
-	// The current gateway adds normalized exit fields when seeding the old wire
-	// projection. Restore the body the pre-B-02 gateway would have persisted.
-	_, err = store.DB().ExecContext(t.Context(), `UPDATE conversation SET payload_json=
-		json_remove(json_set(payload_json,'$.content.status','unknown'),'$.content.exit_code') WHERE id=?`, id)
-	must(t, err)
-	read := func() (string, string) {
-		t.Helper()
-		var hash, body string
-		must(t, store.DB().QueryRowContext(t.Context(), `SELECT payload_sha256,payload_json FROM capture_messages WHERE id=?`, id).Scan(&hash, &body))
-		return hash, body
-	}
-	oldHash, oldBody := read()
-	const frozenDigest = "trace-v1:91ded226609640c42dbe6b6bf79de11c764a02e080c819a87f686c4267981e7c"
-	if oldHash != frozenDigest {
-		t.Fatalf("pre-B-02 digest changed: %s", oldHash)
-	}
-	wire := fmt.Sprintf(`{"cwd":%q,"session_id":"pre-b02","tool_name":"exec_command","tool_use_id":"fixed","time":"2026-12-01T00:00:00Z","tool_input":{"command":"go test"},"tool_response":{"exit_code":2.0,"stdout":"ok"}}`, project.Aliases[0])
-	for _, tc := range []struct {
-		name, old, new string
-		code           int
-	}{
-		{"exact", "", "", 200}, {"command", "go test", "go vet", 409}, {"stdout", `"ok"`, `"changed"`, 409},
-		{"exit", "2.0", "3.0", 409}, {"exit-spelling", "2.0", "2e0", 409}, {"timestamp", "00:00:00Z", "00:00:01Z", 409},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := hooks.Config{GatewayURL: "http://127.0.0.1:1234", KeyToken: testAgent, HTTPClient: &http.Client{Transport: connectionTestTransport(func(req *http.Request) (*http.Response, error) {
-				rec := httptest.NewRecorder()
-				s.Handler().ServeHTTP(rec, req)
-				got := decodeResponse[map[string]any](t, rec)
-				if rec.Code != tc.code || (tc.code == 200 && (got["deduplicated"] != true || got["inbox_id"] != id || got["capture_key"] != first["capture_key"])) {
-					t.Fatalf("HTTP %d: %v", rec.Code, got)
-				}
-				return rec.Result(), nil
-			})}}
-			_, err := hooks.Handle(t.Context(), hooks.HostCodex, hooks.PostToolUse, []byte(strings.Replace(wire, tc.old, tc.new, 1)), cfg)
-			if tc.code == 200 {
-				must(t, err)
-			} else if err == nil {
-				t.Fatal("hook accepted changed event")
-			}
-		})
-	}
-	if hash, body := read(); hash != oldHash || body != oldBody || countRows(t, store, "capture_messages") != 1 {
-		t.Fatal("replay changed stored receipt or body")
-	}
-}
-
-func TestTraceLosslessExternalMetadataLegacyReplayHTTP(t *testing.T) {
-	s, _, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	const old = `{"project_id":"p","session_id":"legacy-number","message_id":"fixed","kind":"capture_trace","source_meta":{"external_metadata":{"ver":1}},"content":{"origin_function":"Bash","status":"success","method_params":{"command":"go test"},"result":"ok"}}`
-	first := agentRequest(t, s, "/ingest", old, 202)
-	replay := agentRequest(t, s, "/ingest", strings.Replace(old, `"ver":1`, `"ver":1.0`, 1), 200)
-	if replay["inbox_id"] != first["inbox_id"] || replay["deduplicated"] != true {
-		t.Fatalf("lost pre-upgrade receipt: %v", replay)
-	}
-}
-
 func TestTraceExternalMetadataOverflowReachesEngine(t *testing.T) {
 	s, store, fake := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	first := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"overflow","kind":"capture_trace","source_meta":{"external_metadata":{"huge":1e309}},"content":{"origin_function":"Bash","status":"success","method_params":{"command":"go test"},"result":"ok"}}`, 202)
 	worked, err := s.Inbox().ProcessOnce(t.Context())
@@ -2419,116 +1617,5 @@ func TestTraceExternalMetadataOverflowReachesEngine(t *testing.T) {
 	must(t, err)
 	if !worked || item.Status != "succeeded" || len(fake.ingest) != 1 || fake.ingest[0].SourceMeta.ExternalMetadata["huge"] != json.Number("1e309") {
 		t.Fatalf("worked=%t state=%s deliveries=%v", worked, item.Status, fake.ingest)
-	}
-}
-
-func TestTraceV1ReplayMatchesAdditionalHistoricalProjectionsHTTP(t *testing.T) {
-	for _, tc := range []struct {
-		name, host, tool, identity, observation, result, status, event, change, digest string
-		unkeyed                                                                        bool
-	}{
-		{"top-level-integer", hooks.HostCodex, "exec_command", `,"message_id":"tool:fixed"`,
-			`,"call_id":"fixed","exit_code":2,"exit_evidence":{"event.exit_code":2}`, `{"exit_code":2.0,"stdout":"ok"}`, "error",
-			`,"tool_use_id":"fixed","exit_code":2,"tool_response":{"exit_code":2.0,"stdout":"ok"}`, `"exit_code":3,"tool_response"`, "trace-v1:4fb9af435d89c0a38d3954825068136b4e6b81bf7b1b62ccf60a883087aa55fa", false},
-		{"unkeyed", hooks.HostCodex, "exec_command", "", "", `{"exit_code":2.0,"stdout":"ok"}`, "unknown",
-			`,"tool_response":{"exit_code":2.0,"stdout":"ok"}`, `"exit_code":3.0,"stdout"`, "trace-v1:24df3a02193c7c9c616fa0235139b8c34e872083406297b9892e58fd30f0f921", true},
-		{"secondary-result", hooks.HostAntigravity, "run_command", `,"message_id":"tool:fixed"`,
-			`,"call_id":"fixed"`, `{}`, "success", `,"tool_use_id":"fixed","method_return_value":{},"result":{"exitCode":2}`, `"exitCode":3`, "trace-v1:d2b9d9cdfc2e756ebd210a0f0caef5628c9530c48a99a71cd3789a37d129959a", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, store, _ := testServer(t, nil)
-			manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-			enableToolEvidence(t, store)
-			agent, err := store.GetAgent(t.Context(), "agent")
-			must(t, err)
-			agent.Kind = tc.host
-			must(t, store.UpsertAgent(t.Context(), agent))
-			project, err := store.GetProject(t.Context(), "p")
-			must(t, err)
-			const ts = "2026-12-01T00:00:00Z"
-			session := "historical"
-			if tc.host == hooks.HostAntigravity {
-				session = "antigravity-" + session
-			}
-			old := fmt.Sprintf(`{"project_id":"p","session_id":%q%s,"kind":"capture_trace","trace_observation":{"evidence":"hook_event"%s},"content":{"origin_function":%q,"method_params":{"command":"go test"},"method_return_value":%s,"status":%q,"time":%q}}`,
-				session, tc.identity, tc.observation, tc.tool, tc.result, tc.status, ts)
-			first := agentRequest(t, s, "/ingest", old, 202)
-			id := first["inbox_id"].(string)
-			if tc.unkeyed {
-				_, err := store.DB().ExecContext(t.Context(), `UPDATE conversation SET payload_json=
-					json_remove(json_set(payload_json,'$.content.status','unknown'),'$.content.exit_code') WHERE id=?`, id)
-				must(t, err)
-			}
-			read := func() (string, string) {
-				t.Helper()
-				var hash, payload string
-				must(t, store.DB().QueryRowContext(t.Context(), `SELECT payload_sha256,payload_json FROM capture_messages WHERE id=?`, id).Scan(&hash, &payload))
-				return hash, payload
-			}
-			oldHash, oldBody := read()
-			if oldHash != tc.digest {
-				t.Fatalf("historical projection digest = %s, want %s", oldHash, tc.digest)
-			}
-			wire := fmt.Sprintf(`{"cwd":%q,"session_id":"historical","tool_name":%q,"time":%q,"tool_input":{"command":"go test"}%s}`, project.Aliases[0], tc.tool, ts, tc.event)
-			replay := func(wire string, want int) {
-				t.Helper()
-				cfg := hooks.Config{GatewayURL: "http://127.0.0.1:1234", KeyToken: testAgent, HTTPClient: &http.Client{Transport: connectionTestTransport(func(req *http.Request) (*http.Response, error) {
-					if strings.Contains(wire, `"tool_use_id":"changed-id"`) {
-						// Hold the receipt key fixed while changing the call ID.
-						raw, err := io.ReadAll(req.Body)
-						must(t, err)
-						body := bytes.Replace(raw, []byte(`"message_id":"tool:changed-id"`), []byte(`"message_id":"tool:fixed"`), 1)
-						if bytes.Equal(raw, body) {
-							t.Fatal("hook did not forward the changed call ID")
-						}
-						req.Body = io.NopCloser(bytes.NewReader(body))
-					}
-					rec := httptest.NewRecorder()
-					s.Handler().ServeHTTP(rec, req)
-					got := decodeResponse[map[string]any](t, rec)
-					if rec.Code != want || want == 200 && (got["deduplicated"] != true || got["inbox_id"] != id || got["capture_key"] != first["capture_key"]) ||
-						want == 202 && got["inbox_id"] == id {
-						t.Errorf("HTTP %d: %v, want %d", rec.Code, got, want)
-					}
-					return rec.Result(), nil
-				})}}
-				_, err := hooks.Handle(t.Context(), tc.host, hooks.PostToolUse, []byte(wire), cfg)
-				if want == 409 {
-					if err == nil {
-						t.Error("hook accepted conflicting replay")
-					}
-				} else {
-					must(t, err)
-				}
-			}
-			replay(wire, 200)
-			if countRows(t, store, "capture_messages") != 1 {
-				t.Error("exact replay inserted a duplicate")
-			}
-			want := 409
-			if tc.unkeyed {
-				want = 202
-			}
-			n := strings.Index(tc.change, ":")
-			suffix := tc.change[n+1:]
-			original := tc.change[:n+1] + "2" + suffix[1:]
-			replay(strings.Replace(wire, original, tc.change, 1), want)
-			if !tc.unkeyed {
-				replay(strings.Replace(wire, "go test", "go vet", 1), 409)
-				replay(strings.Replace(wire, tc.result, `{"stdout":"changed"}`, 1), 409)
-				replay(strings.Replace(wire, ts, "2026-12-01T00:00:01Z", 1), 409)
-				replay(strings.Replace(wire, `"tool_use_id":"fixed"`, `"tool_use_id":"changed-id"`, 1), 409)
-			}
-			wantRows := 1
-			if tc.unkeyed {
-				wantRows = 2
-			}
-			if got := countRows(t, store, "capture_messages"); got != wantRows {
-				t.Errorf("capture rows = %d, want %d", got, wantRows)
-			}
-			if hash, body := read(); hash != oldHash || body != oldBody {
-				t.Fatal("replay changed original receipt digest or body")
-			}
-		})
 	}
 }

@@ -3,7 +3,6 @@ package completion
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
@@ -17,7 +16,7 @@ import (
 func TestExecutorSharesHTTPAdmissionAndDynamicSlots(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	base := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	base := exitProfile(t, 0)
 	base.MaxConcurrency = 1
 	grown := *base
 	grown.MaxConcurrency = 2
@@ -43,29 +42,24 @@ func TestExecutorSharesHTTPAdmissionAndDynamicSlots(t *testing.T) {
 			}
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := NewServer(Config{Token: testToken, SharedExecutor: e, MaxConcurrency: -1, MaxBodyBytes: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
+	s := newTestServer(t, Config{Token: testToken, SharedExecutor: e, MaxConcurrency: -1, MaxBodyBytes: 1})
 
 	direct := make(chan error, 1)
 	go func() {
 		_, err := e.Execute(ctx, ExecuteRequest{RawBody: []byte(testRequest)})
 		direct <- err
 	}()
-	first := awaitExecutor(t, ctx, entered)
-	awaitExecutor(t, ctx, resolved)
-	awaitExecutor(t, ctx, resolved)
+	first := awaitCompletion(t, ctx, entered)
+	awaitCompletion(t, ctx, resolved)
+	awaitCompletion(t, ctx, resolved)
 
 	httpResult := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		httpResult <- request(s, ctx, http.MethodPost, "/v1/chat/completions", testToken, testRequest)
+		httpResult <- completeRequest(s, ctx)
 	}()
-	awaitExecutor(t, ctx, resolved)
-	failCode(t, request(s, ctx, http.MethodPost, "/v1/chat/completions", testToken, testRequest), 429, "bridge_busy")
+	awaitCompletion(t, ctx, resolved)
+	failCode(t, completeRequest(s, ctx), 429, "bridge_busy")
 	_, err = e.Execute(ctx, ExecuteRequest{RawBody: []byte(testRequest)})
 	if status, code := failureStatusAndCode(err); status != 429 || code != "bridge_busy" {
 		t.Fatalf("direct overflow = %v", err)
@@ -78,50 +72,34 @@ func TestExecutorSharesHTTPAdmissionAndDynamicSlots(t *testing.T) {
 	if h, err := e.Health(ctx); err != nil || h["max_concurrency"] != 2 {
 		t.Fatalf("grow: %v, %v", h, err)
 	}
-	second := awaitExecutor(t, ctx, entered)
+	second := awaitCompletion(t, ctx, entered)
 	active.Store(base)
 	if h, err := e.Health(ctx); err != nil || h["max_concurrency"] != 1 {
 		t.Fatalf("shrink: %v, %v", h, err)
 	}
 	close(first)
-	if err := awaitExecutor(t, ctx, direct); err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, awaitCompletion(t, ctx, direct))
 	go func() {
 		_, err := e.Execute(ctx, ExecuteRequest{RawBody: []byte(testRequest)})
 		direct <- err
 	}()
 	// Drain the two health resolutions, HTTP slot-entry resolution, and new direct resolution.
 	for range 4 {
-		awaitExecutor(t, ctx, resolved)
+		awaitCompletion(t, ctx, resolved)
 	}
 	if got := len(entered); got != 0 {
 		t.Fatalf("execution bypassed the shrunk limit: %d extra executions", got)
 	}
 	close(second)
-	if response := takeResponse(t, ctx, httpResult); response.Code != 200 {
+	if response := awaitCompletion(t, ctx, httpResult); response.Code != 200 {
 		t.Fatalf("HTTP completion: %d %s", response.Code, response.Body)
 	}
-	close(awaitExecutor(t, ctx, entered))
-	if err := awaitExecutor(t, ctx, direct); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func awaitExecutor[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
-	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for completion")
-		var zero T
-		return zero
-	}
+	close(awaitCompletion(t, ctx, entered))
+	requireTestOK(t, awaitCompletion(t, ctx, direct))
 }
 
 func TestExecutorCandidateIsolation(t *testing.T) {
-	candidate := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	candidate := exitProfile(t, 0)
 	candidate.Model = "candidate"
 	candidate.Defaults.Model = candidate.Model
 	candidate.MaxConcurrency = 8
@@ -141,9 +119,7 @@ func TestExecutorCandidateIsolation(t *testing.T) {
 		BridgeOptionsCustomizer: func(opts *bridge.ExecOptions) { opts.SchemaName = "candidate_schema" },
 		OnTrace:                 func(event bridge.TraceEvent) { trace = event },
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	e.applyEffectiveLimit(2, 7)
 	res, err := e.ExecuteWithProfile(context.Background(), candidate, ExecuteRequest{RawBody: raw})
 	if err != nil || res.Model != candidate.Model || res.Content != "ok" || res.RequestID == "" {
@@ -168,7 +144,7 @@ func TestExecutorCandidateIsolation(t *testing.T) {
 }
 
 func TestExecutorFailureReceipt(t *testing.T) {
-	profile := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	profile := exitProfile(t, 0)
 	var id string
 	var execErr error = errors.New("private error")
 	e, err := NewExecutor(ExecutorConfig{Gate: StaticProfileGate{profile},
@@ -177,18 +153,13 @@ func TestExecutorFailureReceipt(t *testing.T) {
 			return "ok", execErr
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	ctx := context.Background()
 	res, err := e.Execute(ctx, ExecuteRequest{RawBody: []byte(testRequest)})
 	if !errors.Is(err, execErr) || res.RequestID == "" || res.RequestID != id || res.Model != profile.Model || res.TotalDur < res.ExecDur {
 		t.Fatalf("failure result: %+v, %v", res, err)
 	}
-	s, err := NewServer(Config{Token: testToken, SharedExecutor: e})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := newTestServer(t, Config{Token: testToken, SharedExecutor: e})
 	assertReceipt := func(w *httptest.ResponseRecorder, code string) string {
 		t.Helper()
 		receipt := w.Header().Get("X-Memlane-Bridge-Receipt")
@@ -200,14 +171,14 @@ func TestExecutorFailureReceipt(t *testing.T) {
 		}
 		return receipt
 	}
-	w := request(s, ctx, http.MethodPost, "/v1/chat/completions", testToken, testRequest)
+	w := completeRequest(s, ctx)
 	failCode(t, w, 502, "bridge_execution_failed")
 	receipt := assertReceipt(w, "bridge_execution_failed")
 	if !strings.Contains(w.Body.String(), receipt) || strings.Contains(w.Body.String(), execErr.Error()) {
 		t.Fatalf("unexpected failure body: %s", w.Body)
 	}
 	execErr = nil
-	w = request(s, ctx, http.MethodPost, "/v1/chat/completions", testToken, testRequest)
+	w = completeRequest(s, ctx)
 	assertReceipt(w, "ok")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "chatcmpl-"+id) {
 		t.Fatalf("unexpected success response: %d %s", w.Code, w.Body)
@@ -215,7 +186,7 @@ func TestExecutorFailureReceipt(t *testing.T) {
 }
 
 func TestExecutorFreezesAgentDefaultsAtSlotEntry(t *testing.T) {
-	base := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	base := exitProfile(t, 0)
 	base.FollowAgentDefaults = true
 	base.RouteModel = "route"
 	queued := *base
@@ -238,9 +209,7 @@ func TestExecutorFreezesAgentDefaultsAtSlotEntry(t *testing.T) {
 			return "ok", nil
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	raw := []byte(strings.Replace(testRequest, `"test"`, `"route"`, 1))
 	res, err := e.Execute(context.Background(), ExecuteRequest{RawBody: raw})
 	if err != nil || res.Model != "queued" || resolves != 2 {
@@ -249,11 +218,9 @@ func TestExecutorFreezesAgentDefaultsAtSlotEntry(t *testing.T) {
 }
 
 func TestExecutorParsedRequestStillChecksRawBody(t *testing.T) {
-	profile := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	profile := exitProfile(t, 0)
 	parsed, err := bridge.ParseChatRequest([]byte(testRequest), profile.Model, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	e, err := NewExecutor(ExecutorConfig{
 		Gate:         StaticProfileGate{profile},
 		MaxBodyBytes: 128 << 10,
@@ -261,9 +228,7 @@ func TestExecutorParsedRequestStillChecksRawBody(t *testing.T) {
 			return req.Prompt, nil
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	ctx := context.Background()
 	res, err := e.Execute(ctx, ExecuteRequest{Parsed: parsed})
 	if err != nil || res.Content != parsed.Prompt {

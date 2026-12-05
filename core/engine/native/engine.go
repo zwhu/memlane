@@ -76,12 +76,9 @@ func objectJSON(text string) (map[string]any, error) {
 }
 
 func parseTracePayload(payload string) (map[string]any, error) {
-	if strings.HasPrefix(payload, `"`) {
-		var nested string
-		if err := json.Unmarshal([]byte(payload), &nested); err != nil {
-			return nil, err
-		}
-		payload = nested
+	payload, err := unwrapPayload(payload)
+	if err != nil {
+		return nil, err
 	}
 	dec := json.NewDecoder(strings.NewReader(payload))
 	dec.UseNumber()
@@ -102,18 +99,6 @@ func parseTracePayload(payload string) (map[string]any, error) {
 func field(meta map[string]any, key string) string {
 	value, _ := meta[key].(string)
 	return value
-}
-func collectRows[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) ([]T, error) {
-	defer rows.Close()
-	out := []T{}
-	for rows.Next() {
-		entry, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, entry)
-	}
-	return out, rows.Err()
 }
 func pageLimit(limit, defaultLimit int) int {
 	if limit <= 0 {
@@ -325,4 +310,45 @@ func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) 
 	defer end()
 
 	return e.v30Delete(ctx, scope, id)
+}
+
+func isoText(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 19 && raw[10] == ' ' {
+		return raw[:10] + "T" + raw[11:]
+	}
+	return raw
+}
+func parseTimestamp(raw string) time.Time {
+	raw = isoText(raw)
+	if len(raw) < 19 || raw[10] != 'T' || strings.Contains(raw, ",") {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05"} {
+		stamp, err := time.Parse(layout, raw)
+		if err == nil && stamp.Year() > 0 {
+			return stamp
+		}
+	}
+	return time.Time{}
+}
+
+func listField(meta map[string]any, key string) []string {
+	switch values := meta[key].(type) {
+	case []any:
+		out := make([]string, 0, len(values))
+		for _, value := range values {
+			if s, ok := value.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		return values
+	case string:
+		if values != "" {
+			return []string{values}
+		}
+	}
+	return []string{}
 }

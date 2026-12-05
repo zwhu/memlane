@@ -54,7 +54,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 				return manage(t, s, http.MethodPost, path+"/"+action, body, status)
 			}
 			requireConnectionStatus(t, s, kind, "not_connected")
-			preview := decodeResponse[connectionPreview](t, manage(t, s, http.MethodGet, path+"/preview", "", 200))
+			preview := manageJSON[connectionPreview](t, s, http.MethodGet, path+"/preview", "", 200)
 			if !preview.OK || preview.ID != kind || preview.Kind != kind || preview.Status != "not_connected" ||
 				preview.Target == "" || preview.Revision != 7 ||
 				preview.ProposedSHA == "" || preview.BaselineSHA == "" || preview.ProposedSHA == preview.BaselineSHA ||
@@ -67,8 +67,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 			requireCode(t, post("prepare", "wrong-revision", 6, "", 409), "revision_conflict")
 			requireCode(t, post("prepare", strings.Repeat("界", 43), 7, "", 400), "invalid_argument")
 			prepared := decodeResponse[map[string]json.RawMessage](t, post("prepare", "prepare", 7, "", 200))
-			var row connectionView
-			must(t, json.Unmarshal(prepared["connection"], &row))
+			row := decodeTestJSON[connectionView](t, prepared["connection"])
 			if row.Status != "prepared" || row.Preview == nil || row.Preview.ProposedSHA != preview.ProposedSHA {
 				t.Fatalf("prepared response: %+v", row)
 			}
@@ -76,7 +75,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 				t.Fatalf("prepared listing: %+v", got)
 			}
 			requireCode(t, post("activate", "wrong-sha", 7, "stale", 409), "reviewed_preview_required")
-			rejected := decodeResponse[connectionOperation](t, manage(t, s, http.MethodGet, "/v1/connections/operations/wrong-sha", "", 200))
+			rejected := manageJSON[connectionOperation](t, s, http.MethodGet, "/v1/connections/operations/wrong-sha", "", 200)
 			if !rejected.Recorded || rejected.Status != "complete" || rejected.Outcome != "rejected" || rejected.Phase != "pre_mutation" {
 				t.Fatalf("rejected receipt: %+v", rejected)
 			}
@@ -93,7 +92,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 				if readConnectionFile(t, config) != changed {
 					t.Fatal("stale activation overwrote the host configuration")
 				}
-				preview = decodeResponse[connectionPreview](t, manage(t, s, http.MethodGet, "/api/connections/codex/preview", "", 200))
+				preview = manageJSON[connectionPreview](t, s, http.MethodGet, "/api/connections/codex/preview", "", 200)
 			}
 			if kind == agents.HostCodex {
 				post("prepare", "prepare-updated", 7, "", 200)
@@ -102,11 +101,11 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 			post("activate", "activate", 7, preview.ProposedSHA, 200)
 			requireCode(t, post("activate", "activate", 7, "different", 409), "operation_id_conflict")
 			requireConnectionStatus(t, s, kind, "configured_pending_new_session")
-			receipt := decodeResponse[connectionOperation](t, manage(t, s, http.MethodGet, "/api/connections/operations/activate", "", 200))
+			receipt := manageJSON[connectionOperation](t, s, http.MethodGet, "/api/connections/operations/activate", "", 200)
 			if !receipt.Recorded || receipt.Status != "complete" || receipt.Outcome != "applied" || receipt.Result == nil {
 				t.Fatalf("activation receipt: %+v", receipt)
 			}
-			unrecorded := decodeResponse[connectionOperation](t, manage(t, s, http.MethodGet, "/v1/connections/operations/preview", "", 200))
+			unrecorded := manageJSON[connectionOperation](t, s, http.MethodGet, "/v1/connections/operations/preview", "", 200)
 			if unrecorded.Recorded || unrecorded.Status != "unrecorded" || !unrecorded.Reconcilable {
 				t.Fatalf("unknown operation: %+v", unrecorded)
 			}
@@ -147,7 +146,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 					t.Fatalf("Codex MCP config missing: %s", raw)
 				}
 				must(t, os.Rename(profile, profile+"-removed"))
-				withoutHost := Server{cfg: s.cfg}
+				withoutHost := Server{cfg: s.cfg, store: s.store}
 				withoutHost.cfg.DiscoveryOptions.Kinds = []string{agents.HostPi}
 				plan, err := withoutHost.planConnection(t.Context(), kind, 8)
 				must(t, err)
@@ -170,7 +169,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 
 func requireConnectionStatus(t *testing.T, s *Server, id, status string) connectionView {
 	t.Helper()
-	dir := decodeResponse[struct{ Connections []connectionView }](t, manage(t, s, http.MethodGet, "/v1/connections", "", 200))
+	dir := manageJSON[struct{ Connections []connectionView }](t, s, http.MethodGet, "/v1/connections", "", 200)
 	for _, row := range dir.Connections {
 		if row.ID == id && row.Status == status {
 			return row
@@ -189,8 +188,7 @@ func readConnectionFile(t *testing.T, path string) string {
 
 func repairTraeConnection(t *testing.T, s *Server, path, hookFile string) {
 	t.Helper()
-	var legacy map[string]any
-	must(t, json.Unmarshal([]byte(readConnectionFile(t, hookFile)), &legacy))
+	legacy := decodeTestJSON[map[string]any](t, []byte(readConnectionFile(t, hookFile)))
 	groups := legacy["hooks"].(map[string]any)
 	groups["Stop"] = append(groups["Stop"].([]any), map[string]any{"hooks": []map[string]string{{"type": "command", "command": "echo third-party"}}})
 	data, err := json.Marshal(groups)
@@ -224,8 +222,7 @@ func repairTraeConnection(t *testing.T, s *Server, path, hookFile string) {
 		t.Fatalf("TRAE repair result: %+v", repaired)
 	}
 	got := readConnectionFile(t, hookFile)
-	var migrated map[string]json.RawMessage
-	must(t, json.Unmarshal([]byte(got), &migrated))
+	migrated := decodeTestJSON[map[string]json.RawMessage](t, []byte(got))
 	if migrated["hooks"] == nil || migrated["Stop"] != nil {
 		t.Fatalf("TRAE events still flat: %s", got)
 	}
@@ -271,8 +268,7 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 	must(t, os.WriteFile(managementFile, []byte(testManagement), 0o600))
 	client := controlplane.NewClient(controlplane.Config{URL: cfg.GatewayURL, ManagementTokenFile: managementFile})
 	client.HTTP = &http.Client{Transport: connectionTestTransport(func(r *http.Request) (*http.Response, error) {
-		recorder := httptest.NewRecorder()
-		s.Handler().ServeHTTP(recorder, r)
+		recorder := recordTestRequest(s.Handler(), r)
 		return recorder.Result(), nil
 	})}
 	ctx := t.Context()
@@ -337,7 +333,7 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 	body, err := json.Marshal(map[string]any{"id": cliID, "kind": agents.HostCodex, "reconcile": true,
 		"host_profile": filepath.Dir(codex) + "/./" + filepath.Base(codex), "key_file": codexAgent.KeyFile})
 	must(t, err)
-	reconciled := decodeResponse[agentView](t, manage(t, s, http.MethodPost, "/api/agents", string(body), 200))
+	reconciled := manageJSON[agentView](t, s, http.MethodPost, "/api/agents", string(body), 200)
 	registered, err := store.ListAgents(ctx, false)
 	must(t, err)
 	if reconciled.ID != codexAgent.ID || reconciled.PrincipalID != codexAgent.PrincipalID ||
@@ -454,7 +450,7 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 }
 
 func TestConnectionOperationByteLimit(t *testing.T) {
-	s := Server{cfg: Config{Store: openTestStore(t)}}
+	s := Server{store: openTestStore(t)}
 	for i := range 3 {
 		op := storedConnectionOperation{connectionOperation: connectionOperation{
 			OperationID: fmt.Sprint(i), Recorded: true, Status: "complete", Result: strings.Repeat("x", 100<<10),

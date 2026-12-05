@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +18,7 @@ import (
 	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/engine/native"
+	"github.com/zwhu/memlane/core/gateway"
 )
 
 // TestScale50kRealSQLiteConcurrency exercises the storage workload through
@@ -32,13 +32,9 @@ func TestScale50kRealSQLiteConcurrency(t *testing.T) {
 	)
 	setup := t.Context()
 	store, err := domain.OpenUnifiedStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require(t, err)
 	defer store.Close()
-	if err := store.UpsertProject(setup, domain.Project{ID: "project", DatasetID: "dataset", Name: "Scale"}, 0); err != nil {
-		t.Fatal(err)
-	}
+	require(t, store.UpsertProject(setup, domain.Project{ID: "project", DatasetID: "dataset", Name: "Scale"}, 0))
 	const numbers = `WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n < ?) `
 	err = store.WriteTx(setup, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(setup, `INSERT INTO agents(id,name,created_at,updated_at) VALUES('agent','Scale','','')`); err != nil {
@@ -58,21 +54,15 @@ func TestScale50kRealSQLiteConcurrency(t *testing.T) {
 	ctx, cancel := context.WithTimeout(setup, 2*time.Minute)
 	defer cancel()
 	reader, err := store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require(t, err)
 	defer reader.Rollback()
 	var sessionCount, memoryCount int
-	if err := reader.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM sessions),(SELECT count(*) FROM memories)`).Scan(&sessionCount, &memoryCount); err != nil {
-		t.Fatal(err)
-	}
+	require(t, reader.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM sessions),(SELECT count(*) FROM memories)`).Scan(&sessionCount, &memoryCount))
 	if sessionCount != size || memoryCount != size {
 		t.Fatalf("seeded %d sessions and %d memories", sessionCount, memoryCount)
 	}
 	revision, err := store.RegistryRevision(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require(t, err)
 
 	var wg sync.WaitGroup
 	start := make(chan struct{})
@@ -171,23 +161,15 @@ func TestScale50kRealSQLiteConcurrency(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CheckHotQueryPlans(ctx, "dataset", "session-00001"); err != nil {
-		t.Fatal(err)
-	}
+	require(t, store.CheckHotQueryPlans(ctx, "dataset", "session-00001"))
 	var oldMessages, newMessages int
-	if err := reader.QueryRowContext(ctx, `SELECT count(*) FROM messages`).Scan(&oldMessages); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages`).Scan(&newMessages); err != nil {
-		t.Fatal(err)
-	}
+	require(t, reader.QueryRowContext(ctx, `SELECT count(*) FROM messages`).Scan(&oldMessages))
+	require(t, store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages`).Scan(&newMessages))
 	if oldMessages != 0 || newMessages != rounds {
 		t.Fatalf("snapshot sees %d messages, current reader sees %d", oldMessages, newMessages)
 	}
 	recall, err := store.RecallCount(ctx, "dataset", "memory-00001")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require(t, err)
 	if recall.TotalHits != rounds {
 		t.Fatalf("recall total = %d, want %d", recall.TotalHits, rounds)
 	}
@@ -195,9 +177,7 @@ func TestScale50kRealSQLiteConcurrency(t *testing.T) {
 		t.Fatalf("automatic hits = %d, explicit hits = %d", recall.AutoHits, recall.ExplicitHits)
 	}
 	finalRevision, err := store.RegistryRevision(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require(t, err)
 	if finalRevision != revision+rounds {
 		t.Fatalf("registry revision = %d, want %d", finalRevision, revision+rounds)
 	}
@@ -263,30 +243,21 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		}
 		return nil
 	})}
-	stack, err := MountGatewayStack(StackConfig{Store: store, Native: &native.Config{StorePath: root, Completer: completer},
-		ManagementToken: management, AgentTokens: map[string]string{"agent": agent}})
+	stack, err := MountGatewayStack(StackConfig{Native: &native.Config{StorePath: root, Completer: completer}, Config: gateway.Config{Store: store,
+		ManagementToken: management, AgentTokens: map[string]string{"agent": agent}}})
 	check(err)
 	srv := stack.Gateway
 	t.Cleanup(func() { check(stack.Profiles.Close(context.Background())) })
 	check(srv.ApplyActiveGeneration(ctx))
-	eng := stack.EngineCloser.(*native.Engine)
+	eng := stack.Engine
 	t.Cleanup(func() { check(eng.Close()) })
 	request := func(method, path, token string, body any, want int, out any) {
 		t.Helper()
 		raw, err := json.Marshal(body)
 		check(err)
-		req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(string(raw)))
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-		recorder := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, req)
-		res := recorder.Result()
-		defer res.Body.Close()
-		if res.StatusCode != want {
-			t.Fatalf("%s %s status=%d, want %d", method, path, res.StatusCode, want)
-		}
+		response := testGatewayRequest(t, srv.Handler(), method, path, token, string(raw), want)
 		if out != nil {
-			check(json.NewDecoder(res.Body).Decode(out))
+			check(json.Unmarshal(response.Body.Bytes(), out))
 		}
 	}
 	for _, path := range []string{"/api/overview/bootstrap", "/api/projects", "/api/projects/p", "/api/projects/p/graph",

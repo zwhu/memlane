@@ -435,17 +435,6 @@ func TestMCPStdioBridgeEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected down gateway response: %s", out)
 	}
 
-	// 4. Processing session disables tools locally without calling gateway.
-	t.Setenv("MEMLANE_PROCESSING_SESSION", "1")
-	procIn := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"recall\",\"arguments\":{\"query\":\"x\"}}}\n"
-	code, out, notes = invoke(t, procIn, "mcp", "--gateway-url", "http://127.0.0.1:1", "--key-file", "/nonexistent")
-	if code != 0 || notes != "" {
-		t.Fatalf("processing session mcp failed: code=%d stderr=%q out=%q", code, notes, out)
-	}
-	if !strings.Contains(out, `"tools":[]`) || !strings.Contains(out, `"isError":true`) {
-		t.Fatalf("expected empty tools and disabled call in processing session: %s", out)
-	}
-
 	// 5. Oversized frame returns -32600 without aborting subsequent valid requests.
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	oversized := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"` + strings.Repeat("a", mcpMaxFrameBytes+64) + `"}}` + "\n" +
@@ -465,6 +454,21 @@ func TestMCPStdioBridgeEndToEnd(t *testing.T) {
 		t.Fatalf("localhost IPv4 pinning failed: code=%d stderr=%q out=%q", code, notes, out)
 	}
 
+}
+
+func TestMCPStdioLocalResponses(t *testing.T) {
+	t.Setenv("MEMLANE_PROCESSING_SESSION", "1")
+	procIn := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"recall\",\"arguments\":{\"query\":\"x\"}}}\n"
+	code, out, notes := invoke(t, procIn, "mcp", "--gateway-url", "http://127.0.0.1:1", "--key-file", "/nonexistent")
+	if code != 0 || notes != "" {
+		t.Fatalf("processing session mcp failed: code=%d stderr=%q out=%q", code, notes, out)
+	}
+	if !strings.Contains(out, `"tools":[]`) || !strings.Contains(out, `"isError":true`) {
+		t.Fatalf("expected empty tools and disabled call in processing session: %s", out)
+	}
+
+	keyFile := filepath.Join(t.TempDir(), "agent.token")
+	require(t, os.WriteFile(keyFile, []byte("test-key\n"), 0o600))
 	// 7. Invalid JSON-RPC IDs ({} / [] / bool) and invalid objects return -32600 with id:null
 	// in both processing mode and gateway-failure mode.
 	badFrames := strings.Join([]string{

@@ -16,7 +16,6 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/completion"
-	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
 var receiptCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
@@ -28,12 +27,10 @@ const (
 )
 
 type activeValidation struct {
-	operationID     string
-	profileID       string
-	revision        int
-	digest          string
-	startedAt       float64
-	deadlineSeconds int
+	operationID string
+	reference   generationRef
+	digest      string
+	startedAt   float64
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -85,12 +82,11 @@ func (av *activeValidation) view() validationView {
 		OperationID:     av.operationID,
 		Phase:           phase,
 		StartedAt:       av.startedAt,
-		DeadlineSeconds: av.deadlineSeconds,
+		DeadlineSeconds: int(defaultValidationBudget / time.Second),
+		Reference:       av.reference,
 		Digest:          av.digest,
 		Status:          "running",
 	}
-	v.Reference.ID = av.profileID
-	v.Reference.Revision = av.revision
 	return v
 }
 
@@ -138,10 +134,12 @@ type validationView struct {
 	StructuredMode     string                  `json:"structured_mode"`
 	ErrorCode          string                  `json:"error_code"`
 	AgentDefaults      *agentModelDefaultsView `json:"agent_defaults,omitempty"`
-	Reference          struct {
-		ID       string `json:"id"`
-		Revision int    `json:"revision"`
-	} `json:"reference"`
+	Reference          generationRef           `json:"reference"`
+}
+
+type validationPayload struct {
+	AgentDefaults        *agentModelDefaultsView `json:"agent_defaults,omitempty"`
+	OllamaSchemaEvidence map[string]string       `json:"ollama_schema_evidence,omitempty"`
 }
 
 func validationViewFromRecord(r domain.GenerationValidation, secrets []string) (string, validationView, bool) {
@@ -159,9 +157,8 @@ func validationViewFromRecord(r domain.GenerationValidation, secrets []string) (
 		QualityPassed:      r.QualityPassed,
 		StructuredMode:     cleanReceipt(r.StructuredMode, secrets...),
 		ErrorCode:          cleanReceipt(r.ErrorCode, secrets...),
+		Reference:          generationRef{safeModelDigest(r.ProfileID, secrets...), r.ProfileRevision},
 	}
-	v.Reference.ID = safeModelDigest(r.ProfileID, secrets...)
-	v.Reference.Revision = r.ProfileRevision
 	if r.PayloadJSON != "" {
 		var payload struct {
 			AgentDefaults *agentModelDefaultsView `json:"agent_defaults"`
@@ -176,11 +173,7 @@ func validationViewFromRecord(r domain.GenerationValidation, secrets []string) (
 }
 
 func (s *Server) distinctGenerationSecrets(ctx context.Context) ([]string, error) {
-	var rows []domain.GenerationProfile
-	var err error
-
-	rows, err = s.store.ListGenerationProfiles(ctx)
-
+	rows, err := s.store.ListGenerationProfiles(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +183,7 @@ func (s *Server) distinctGenerationSecrets(ctx context.Context) ([]string, error
 			secrets = append(secrets, key)
 		}
 	}
-	if key, err := s.secrets.read(s.cfg.BridgeTokenFile); err == nil && key != "" {
+	if key, err := s.secrets.Read(s.cfg.BridgeTokenFile); err == nil && key != "" {
 		secrets = append(secrets, key)
 	}
 	return secrets, nil
@@ -212,37 +205,48 @@ func (s *Server) generationValidations(ctx context.Context, secrets []string) (m
 	return out, nil
 }
 
+func writeValidationNotFound(w http.ResponseWriter) {
+	writeError(w, http.StatusNotFound, "generation_validation_not_found", "validation not found")
+}
+
+func (s *Server) validationByOperation(op string) *activeValidation {
+	s.validationMu.Lock()
+	defer s.validationMu.Unlock()
+	return s.activeValidations[op]
+}
+
+func (s *Server) readValidationRecord(w http.ResponseWriter, ctx context.Context, op string) (domain.GenerationValidation, []string, bool) {
+	record, err := s.store.GetGenerationValidation(ctx, op)
+	if errors.Is(err, domain.ErrNotFound) {
+		writeValidationNotFound(w)
+		return record, nil, false
+	}
+	if writeDomainError(w, err) {
+		return record, nil, false
+	}
+	secrets, err := s.distinctGenerationSecrets(ctx)
+	return record, secrets, !writeDomainError(w, err)
+}
+
 func (s *Server) generationValidation(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	op := r.PathValue("op")
 	if !modelDigest.MatchString(op) {
-		writeError(w, 404, "generation_validation_not_found", "validation not found")
+		writeValidationNotFound(w)
 		return
 	}
-	s.validationMu.Lock()
-	av := s.activeValidations[op]
-	s.validationMu.Unlock()
+	av := s.validationByOperation(op)
 	if av != nil {
 		writeJSON(w, 200, av.view())
 		return
 	}
-	record, err := s.store.GetGenerationValidation(ctx, op)
-	if errors.Is(err, domain.ErrNotFound) {
-		writeError(w, 404, "generation_validation_not_found", "validation not found")
-		return
-	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	secrets, err := s.distinctGenerationSecrets(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	record, secrets, ok := s.readValidationRecord(w, ctx, op)
+	if !ok {
 		return
 	}
 	safeOp, view, ok := validationViewFromRecord(record, secrets)
 	if !ok || safeOp != op {
-		writeError(w, 404, "generation_validation_not_found", "validation not found")
+		writeValidationNotFound(w)
 		return
 	}
 	writeJSON(w, 200, view)
@@ -294,11 +298,7 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 	// Hold generationMu only for reading state, profile snapshot, and credentials.
 	// Release it before checking/registering validation execution or probing models.
 	s.generationMu.Lock()
-	state, err := s.store.GetGenerationConfiguration(ctx)
-	if err == nil {
-		err = checkGenerationRevision(state, in.ExpectedRevision)
-	}
-	if err != nil {
+	if _, err := s.generationStateAt(ctx, in.ExpectedRevision); err != nil {
 		s.generationMu.Unlock()
 		writeDomainError(w, err)
 		return nil, false
@@ -355,7 +355,7 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 		return nil, false
 	}
 	for _, existing := range s.activeValidations {
-		if existing.profileID == p.ProfileID {
+		if existing.reference.ID == p.ProfileID {
 			s.validationMu.Unlock()
 			writeError(w, 409, "validation_in_progress", "validation already in progress for this profile")
 			return nil, false
@@ -370,22 +370,19 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 		writeDomainError(w, err)
 		return nil, false
 	}
-	budget := defaultValidationBudget
 	parentCtx := context.Background()
 	if !async {
 		parentCtx = ctx
 	}
-	probeCtx, cancel := context.WithTimeout(parentCtx, budget)
+	probeCtx, cancel := context.WithTimeout(parentCtx, defaultValidationBudget)
 	av := &activeValidation{
-		operationID:     op,
-		profileID:       p.ProfileID,
-		revision:        p.Revision,
-		digest:          p.Digest,
-		startedAt:       float64(time.Now().UnixMilli()) / 1000,
-		deadlineSeconds: int(budget / time.Second),
-		cancel:          cancel,
-		done:            make(chan struct{}),
-		phase:           "prepare",
+		operationID: op,
+		reference:   generationRef{p.ProfileID, p.Revision},
+		digest:      p.Digest,
+		startedAt:   monitorUnix(time.Now()),
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		phase:       "prepare",
 	}
 	s.activeValidations[op] = av
 	s.validationMu.Unlock()
@@ -418,9 +415,7 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	defer func() {
 		if !cleanedUp {
 			if probeSrv != nil {
-				shutCtx, shutCancel := context.WithTimeout(context.Background(), ephemeralBridgeStopTimeout)
-				_ = probeSrv.Shutdown(shutCtx)
-				shutCancel()
+				_ = stopProbeBridge(probeSrv)
 			}
 			s.finishActiveValidation(av)
 		}
@@ -447,8 +442,7 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 		switch {
 		case err != nil:
 			selectionError = "agent_catalog_unavailable"
-			var be *bridge.BridgeError
-			probeExited = !(errors.As(err, &be) && strings.HasSuffix(be.Code, "_process_cleanup_unknown"))
+			probeExited = !isCleanupUnknownError(err)
 		case !hasModelOption(options, p):
 			selectionError = "agent_model_option_unavailable"
 		case s.cfg.BridgeEndpoint == "" && !s.cfg.InProcessBridge:
@@ -497,19 +491,9 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	// subprocess group cleanup) has returned, and before persisting terminal state
 	// and closing av.done.
 	av.setPhase("cleanup")
-	bridgeExited := true
-	if probeSrv != nil {
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), ephemeralBridgeStopTimeout)
-		if shutErr := probeSrv.Shutdown(shutCtx); shutErr != nil {
-			bridgeExited = false
-		}
-		shutCancel()
-		probeSrv = nil
-	}
-	if bridgeCleanupUnknown != nil && bridgeCleanupUnknown.Load() {
-		bridgeExited = false
-	}
-	exited := probeExited && bridgeExited
+	bridgeExited := stopProbeBridge(probeSrv) == nil
+	probeSrv = nil
+	exited := probeExited && bridgeExited && (bridgeCleanupUnknown == nil || !bridgeCleanupUnknown.Load())
 	av.setLocalProcessExited(exited)
 
 	secrets := make([]string, 0, 2)
@@ -550,21 +534,17 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 		res = engine.ProbeResult{Status: "result_unknown", ErrorCode: code}
 	}
 
-	payloadObj := map[string]any{}
-	var validatedDefaults *agentModelDefaultsView
+	var payload validationPayload
 	if p.Mode == "agent_bridge" && res.Status == "passed" {
 		var defaults agentModelDefaultsView
 		var ok bool
 		if p.AgentModelMode == "custom" {
-			d := customAgentDefaults(p)
-			defaults, ok = sanitizeAgentDefaults(agentModelDefaultsView{Model: d.Model, Provider: d.Provider, Source: d.Source, ReasoningEffort: d.ReasoningEffort, ThinkingLevel: d.ThinkingLevel}, secrets)
+			defaults, ok = publicAgentDefaults(*customAgentDefaults(p), secrets)
 		} else {
 			defaults, ok = detectBridgeDefaultsForKind(s.cfg.DiscoveryOptions, p.BridgeKind, secrets)
 		}
 		if ok {
-			snapshot := defaults
-			validatedDefaults = &snapshot
-			payloadObj["agent_defaults"] = snapshot
+			payload.AgentDefaults = &defaults
 		}
 	}
 	if p.Provider == "ollama" && res.Status == "passed" {
@@ -582,15 +562,10 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 			}
 		}
 		if matches {
-			payloadObj["ollama_schema_evidence"] = want
+			payload.OllamaSchemaEvidence = want
 		}
 	}
-	payload := "{}"
-	if len(payloadObj) > 0 {
-		if raw, err := json.Marshal(payloadObj); err == nil {
-			payload = string(raw)
-		}
-	}
+	raw, _ := json.Marshal(payload)
 
 	// Persist terminal state with WithoutCancel BEFORE removing from activeValidations
 	// and closing av.done so GET never sees a transient 404 window.
@@ -606,14 +581,14 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 		QualityPassed:   res.QualityPassed,
 		StructuredMode:  res.StructuredMode,
 		ErrorCode:       res.ErrorCode,
-		PayloadJSON:     payload,
+		PayloadJSON:     string(raw),
 	}
 	_, persistErr := s.store.RecordGenerationValidationAutoRevision(persistCtx, record, preservePassed)
 	persistCancel()
 
 	s.finishActiveValidation(av)
 	cleanedUp = true
-	return res, validatedDefaults, persistErr
+	return res, payload.AgentDefaults, persistErr
 }
 
 func (s *Server) validateProfileSync(w http.ResponseWriter, r *http.Request) {
@@ -658,12 +633,10 @@ func (s *Server) cancelGenerationValidation(w http.ResponseWriter, r *http.Reque
 	ctx := r.Context()
 	op := r.PathValue("op")
 	if !modelDigest.MatchString(op) {
-		writeError(w, http.StatusNotFound, "generation_validation_not_found", "validation not found")
+		writeValidationNotFound(w)
 		return
 	}
-	s.validationMu.Lock()
-	av := s.activeValidations[op]
-	s.validationMu.Unlock()
+	av := s.validationByOperation(op)
 	if av != nil {
 		av.requestCancel("user")
 		waitTimer := time.NewTimer(cancelValidationWaitBudget)
@@ -673,40 +646,23 @@ func (s *Server) cancelGenerationValidation(w http.ResponseWriter, r *http.Reque
 		case <-av.done:
 			exited = av.isLocalProcessExited()
 		case <-waitTimer.C:
-			exited = false
 		case <-ctx.Done():
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"result": map[string]any{
-				"operation_id":         op,
-				"local_process_exited": exited,
-			},
-		})
+		writeValidationCancel(w, op, exited)
 		return
 	}
-	record, err := s.store.GetGenerationValidation(ctx, op)
-	if errors.Is(err, domain.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "generation_validation_not_found", "validation not found")
-		return
-	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	secrets, err := s.distinctGenerationSecrets(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	record, secrets, ok := s.readValidationRecord(w, ctx, op)
+	if !ok {
 		return
 	}
 	if safeModelDigest(record.OperationID, secrets...) != op {
-		writeError(w, http.StatusNotFound, "generation_validation_not_found", "validation not found")
+		writeValidationNotFound(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"result": map[string]any{
-			"operation_id":         op,
-			"local_process_exited": record.ErrorCode != "validation_cleanup_unconfirmed",
-		},
-	})
+	writeValidationCancel(w, op, record.ErrorCode != "validation_cleanup_unconfirmed")
+}
+
+func writeValidationCancel(w http.ResponseWriter, op string, exited bool) {
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"operation_id": op, "local_process_exited": exited}})
 }

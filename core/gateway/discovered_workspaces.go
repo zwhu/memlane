@@ -293,13 +293,11 @@ func (s *Server) scanHostWorkspaceHistory(ctx context.Context, extraProfiles map
 func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rows, err := s.store.ListPendingDiscoveredWorkspaces(ctx, 50)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	projects, err := s.store.ListProjects(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	managedAliases := managedWorkspaceAliases{paths: make(map[string]struct{}, len(projects))}
@@ -309,8 +307,7 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 		}
 	}
 	registeredAgents, err := s.store.ListAgents(ctx, true)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	agentKinds := make(map[string]string, len(registeredAgents))
@@ -357,10 +354,7 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 		if kind == "" && row.AgentID != "" {
 			kind = agentKinds[row.AgentID]
 		}
-		name := strings.TrimSpace(row.Name)
-		if name == "" {
-			name = filepath.Base(cleanPath)
-		}
+		name := discoveredWorkspaceName(row.Name, cleanPath)
 		out = append(out, discoveredWorkspaceView{
 			Path:       cleanPath,
 			Name:       name,
@@ -381,10 +375,7 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 			if !include(cleanPath) {
 				continue
 			}
-			name := strings.TrimSpace(hw.Name)
-			if name == "" {
-				name = filepath.Base(cleanPath)
-			}
+			name := discoveredWorkspaceName(hw.Name, cleanPath)
 			out = append(out, discoveredWorkspaceView{
 				Path:       cleanPath,
 				Name:       name,
@@ -397,4 +388,11 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func discoveredWorkspaceName(name, path string) string {
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		return trimmed
+	}
+	return filepath.Base(path)
 }

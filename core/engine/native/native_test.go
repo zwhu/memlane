@@ -16,6 +16,8 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+func testError[T any](_ T, err error) error { return err }
+
 func expectError(t *testing.T, err, want error) {
 	t.Helper()
 	if !errors.Is(err, want) {

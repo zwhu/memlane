@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -42,11 +41,7 @@ func setTestACL(t *testing.T, store *domain.Store, projectID, agentID string, ac
 
 func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-archive.sqlite3"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 
 	ds := "11111111-2222-3333-4444-555555555555"
 	if err := store.UpsertProject(ctx, domain.Project{
@@ -78,41 +73,16 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 			content["qa_id"] = qaID
 			payload, _ = json.Marshal(map[string]any{"content": content})
 		}
-		res, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-			Receipt: domain.CaptureReceipt{
-				CaptureKey:    key,
-				UserID:        agent.PrincipalID,
-				DatasetID:     ds,
-				SessionID:     sessionID,
-				MessageID:     msg,
-				PayloadSHA256: "sha-" + key,
-				EntryType:     "capture_qa",
-				Status:        "pending",
-			},
-			Inbox: domain.CaptureInboxItem{
-				ProjectID:   "proj-1",
-				DatasetID:   ds,
-				AgentID:     agent.ID,
-				SessionID:   sessionID,
-				MessageID:   msg,
-				CaptureKey:  key,
-				Kind:        "capture_qa",
-				PayloadJSON: string(payload),
-			},
-			Archive: &domain.CaptureArchiveInput{
-				EventAt:         eventAt,
-				DeliveryPurpose: purpose,
-			},
-		})
-		if err != nil {
-			t.Fatalf("enqueue %s: %v", key, err)
-		}
+		archiveID := enqueueTestArchive(t, store, agent, domain.CaptureInboxItem{
+			ProjectID: "proj-1", DatasetID: ds, AgentID: agent.ID, SessionID: sessionID,
+			MessageID: msg, CaptureKey: key, Kind: "capture_qa", PayloadJSON: string(payload),
+		}, "sha-"+key, eventAt, purpose)
 		if entryID != "" {
 			if err := store.MarkCaptureReceiptSaved(ctx, key, entryID); err != nil {
 				t.Fatalf("MarkCaptureReceiptSaved %s: %v", key, err)
 			}
 		}
-		return res.ArchiveID
+		return archiveID
 	}
 	enqueueQA := func(key, msg, entryID, eventAt, q, a, purpose string) string {
 		t.Helper()
@@ -133,51 +103,38 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 	}
 	svc := NewDefaultArchiveService(store, eng)
 
-	// 1. By archive_id (archive_only message works!).
-	resp, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{
-		ProjectID: "proj-1",
-		ArchiveID: aid3,
-	})
-	if err != nil {
-		t.Fatalf("ReadArchive archive_id: %v", err)
-	}
-	if resp.AnchorType != "archive_id" || len(resp.Messages) != 3 {
-		t.Fatalf("archive_id resp = %+v, want 3 messages", resp)
-	}
-	if resp.Messages[2].ArchiveID != aid3 || !resp.Messages[2].IsAnchor {
-		t.Fatalf("expected aid3 as anchor: %+v", resp.Messages[2])
-	}
-
-	// 2. By entry_id (rawqa: prefix supported).
-	resp, err = svc.ReadArchive(ctx, agent, ReadArchiveRequest{
-		ProjectID: "proj-1",
-		EntryID:   "rawqa:entry-1",
-	})
-	if err != nil || resp.AnchorType != "entry_id" || len(resp.Messages) != 3 {
-		t.Fatalf("ReadArchive entry_id = %+v, err = %v", resp, err)
-	}
-
-	// 3. By document_id.
-	resp, err = svc.ReadArchive(ctx, agent, ReadArchiveRequest{
-		ProjectID:  "proj-1",
-		DocumentID: "doc-1",
-	})
-	if err != nil || resp.AnchorType != "document_id" || len(resp.Messages) == 0 {
-		t.Fatalf("ReadArchive document_id = %+v, err = %v", resp, err)
-	}
-	foundAnchor := false
-	for _, m := range resp.Messages {
-		if m.ArchiveID == aid2 && m.IsAnchor {
-			foundAnchor = true
-		}
-	}
-	if !foundAnchor {
-		t.Fatalf("expected aid2 as anchor for doc-1: %+v", resp.Messages)
+	for _, tc := range []struct {
+		name    string
+		request ReadArchiveRequest
+		count   int
+		anchor  string
+	}{
+		{"archive_id", ReadArchiveRequest{ArchiveID: aid3}, 3, aid3},
+		{"entry_id", ReadArchiveRequest{EntryID: "rawqa:entry-1"}, 3, ""},
+		{"document_id", ReadArchiveRequest{DocumentID: "doc-1"}, -1, aid2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.request.ProjectID = "proj-1"
+			resp, err := svc.ReadArchive(ctx, agent, tc.request)
+			if err != nil || resp.AnchorType != tc.name || len(resp.Messages) == 0 || tc.count >= 0 && len(resp.Messages) != tc.count {
+				t.Fatalf("ReadArchive: %+v, %v", resp, err)
+			}
+			switch tc.name {
+			case "archive_id":
+				if msg := resp.Messages[2]; msg.ArchiveID != tc.anchor || !msg.IsAnchor {
+					t.Fatalf("last message should be the archive-only anchor: %+v", msg)
+				}
+			case "document_id":
+				if !slices.ContainsFunc(resp.Messages, func(msg ArchiveMessage) bool { return msg.IsAnchor && msg.ArchiveID == tc.anchor }) {
+					t.Fatalf("document did not resolve anchor %s: %+v", tc.anchor, resp.Messages)
+				}
+			}
+		})
 	}
 
 	// 4. By session_id with limit and cursor.
 	limit1 := 1
-	resp, err = svc.ReadArchive(ctx, agent, ReadArchiveRequest{
+	resp, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{
 		ProjectID: "proj-1",
 		SessionID: "sess-1",
 		Limit:     &limit1,
@@ -217,21 +174,25 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
         WHERE row_id=?`, aid2); err != nil {
 			t.Fatal(err)
 		}
-		req := ReadArchiveRequest{ProjectID: "proj-1", SessionID: "sess-1", Limit: &limit1}
-		for _, want := range []string{aid2, aid1, aid3} {
-			page, err := svc.ReadArchive(ctx, agent, req)
-			if err != nil || len(page.Messages) != 1 || page.Messages[0].ArchiveID != want {
-				t.Fatalf("forward page = %+v, err = %v, want %s", page, err, want)
+		for _, tc := range []struct {
+			name, before string
+			ids          []string
+		}{
+			{"forward", "", []string{aid2, aid1, aid3}},
+			{"reverse", aid3, []string{aid1, aid2}},
+		} {
+			req := ReadArchiveRequest{ProjectID: "proj-1", SessionID: "sess-1", Limit: &limit1, BeforeArchiveID: tc.before}
+			for _, want := range tc.ids {
+				page, err := svc.ReadArchive(ctx, agent, req)
+				if err != nil || len(page.Messages) != 1 || page.Messages[0].ArchiveID != want {
+					t.Fatalf("%s page = %+v, err = %v, want %s", tc.name, page, err, want)
+				}
+				if tc.before == "" {
+					req.AfterArchiveID = page.NextAfterArchiveID
+				} else {
+					req.BeforeArchiveID = page.PrevBeforeArchiveID
+				}
 			}
-			req.AfterArchiveID = page.NextAfterArchiveID
-		}
-		req.AfterArchiveID, req.BeforeArchiveID = "", aid3
-		for _, want := range []string{aid1, aid2} {
-			page, err := svc.ReadArchive(ctx, agent, req)
-			if err != nil || len(page.Messages) != 1 || page.Messages[0].ArchiveID != want {
-				t.Fatalf("reverse page = %+v, err = %v, want %s", page, err, want)
-			}
-			req.BeforeArchiveID = page.PrevBeforeArchiveID
 		}
 	})
 
@@ -239,9 +200,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 		huge := enqueueQA("huge", "m-huge", "entry-huge", "2026-12-03T12:00:00Z",
 			strings.Repeat("😀", 4000), strings.Repeat("😀", 6000), "qa")
 		server, err := NewServer(Config{Store: store, Engine: eng})
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 		request := `{"jsonrpc":"2.0","id":"archive-budget-\u003ctest\u003e","method":"tools/call","params":{"name":"read_archive","arguments":{"project_id":"proj-1","archive_id":"` +
 			huge + `","context_turns":5}}}`
 		rec := httptest.NewRecorder()
@@ -255,9 +214,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 			} `json:"result"`
 		}
 		var wire archiveWire
-		if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, json.Unmarshal(rec.Body.Bytes(), &wire))
 		got := wire.Result.Structured
 		if rec.Code != http.StatusOK || rec.Body.Len() > 32768 || !got.BudgetTruncated ||
 			len(got.Messages) != 1 || len(wire.Result.Content) != 1 {
@@ -265,9 +222,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 				rec.Code, rec.Body.Len(), len(got.Messages), len(wire.Result.Content), got.BudgetTruncated)
 		}
 		var duplicate ReadArchiveResponse
-		if err := json.Unmarshal([]byte(wire.Result.Content[0].Text), &duplicate); err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, json.Unmarshal([]byte(wire.Result.Content[0].Text), &duplicate))
 		msg := got.Messages[0]
 		if !msg.IsAnchor || msg.ArchiveID != huge || msg.EntryID != "entry-huge" || !msg.AnswerTruncated ||
 			!strings.HasPrefix(msg.Answer, "😀") || !slices.Equal(duplicate.Messages, got.Messages) {
@@ -279,9 +234,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 			rec := httptest.NewRecorder()
 			server.serveRPC(rec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(batch)), agent)
 			var replies []archiveWire
-			if err := json.Unmarshal(rec.Body.Bytes(), &replies); err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, json.Unmarshal(rec.Body.Bytes(), &replies))
 			if rec.Code != http.StatusOK || rec.Body.Len() > 32768 || len(replies) != 1 {
 				t.Fatalf("MCP batch response: HTTP=%d bytes=%d replies=%d padding=%d", rec.Code, rec.Body.Len(), len(replies), padding)
 			}
@@ -295,9 +248,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 		one := 1
 		for _, id := range []string{huge, small} {
 			got, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "proj-1", ArchiveID: id, ContextTurns: &one})
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireOK(t, err)
 			encoded, err := json.Marshal(got)
 			if err != nil || len(encoded) > maxArchivePayloadBytes || !got.BudgetTruncated || !got.Truncated {
 				t.Fatalf("anchor %s: JSON bytes=%d truncated=%v err=%v", id, len(encoded), got.Truncated, err)
@@ -357,11 +308,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 
 func TestMCPReadArchiveACLProtectedCrossProjectAndAntiProbing(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-acl.sqlite3"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 
 	dsAuth := "11111111-1111-1111-1111-111111111111"
 	dsDenied := "22222222-2222-2222-2222-222222222222"
@@ -415,37 +362,23 @@ func TestMCPReadArchiveACLProtectedCrossProjectAndAntiProbing(t *testing.T) {
 		}
 	}
 	// 4. Erased archive returns ErrNotFound.
-	res, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-		Receipt: domain.CaptureReceipt{
-			CaptureKey: "k-del", UserID: agent.PrincipalID, DatasetID: dsAuth, SessionID: "sess-del",
-			MessageID: "m-del", PayloadSHA256: "sha-del", EntryType: "capture_qa", Status: "pending",
-		},
-		Inbox: domain.CaptureInboxItem{
-			ProjectID: "proj-auth", DatasetID: dsAuth, AgentID: agent.ID, SessionID: "sess-del",
-			MessageID: "m-del", CaptureKey: "k-del", Kind: "capture_qa", PayloadJSON: `{"question":"q","answer":"a"}`,
-		},
-		Archive: &domain.CaptureArchiveInput{EventAt: "2026-12-03T10:00:00Z", DeliveryPurpose: "archive_only"},
-	})
-	if err != nil {
-		t.Fatalf("enqueue: %v", err)
-	}
+	archiveID := enqueueTestArchive(t, store, agent, domain.CaptureInboxItem{
+		ProjectID: "proj-auth", DatasetID: dsAuth, AgentID: agent.ID, SessionID: "sess-del",
+		MessageID: "m-del", CaptureKey: "k-del", Kind: "capture_qa", PayloadJSON: `{"question":"q","answer":"a"}`,
+	}, "sha-del", "2026-12-03T10:00:00Z", "archive_only")
 	if _, err := store.EraseCaptureArchive(ctx, domain.CaptureArchiveScope{
 		DatasetID: dsAuth, SessionID: "sess-del", AgentID: agent.ID, UserID: agent.PrincipalID,
 	}); err != nil {
 		t.Fatalf("EraseCaptureArchive: %v", err)
 	}
-	if _, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "proj-auth", ArchiveID: res.ArchiveID}); !errors.Is(err, domain.ErrNotFound) {
+	if _, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "proj-auth", ArchiveID: archiveID}); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("erased archive got %v, want ErrNotFound", err)
 	}
 }
 
 func TestRetireFileReadsPreservesArchiveReadbackAndACL(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-filereads.sqlite3"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 
 	ds := "44444444-4444-4444-4444-444444444444"
 	if err := store.UpsertProject(ctx, domain.Project{
@@ -460,23 +393,10 @@ func TestRetireFileReadsPreservesArchiveReadbackAndACL(t *testing.T) {
 	setTestACL(t, store, "proj-1", agentRead.ID, domain.AccessRead)
 	setTestACL(t, store, "proj-1", agentNone.ID, domain.AccessNone)
 
-	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-		Receipt: domain.CaptureReceipt{
-			CaptureKey: "k-fr", UserID: agentRead.PrincipalID, DatasetID: ds, SessionID: "sess-1",
-			MessageID: "m-fr", PayloadSHA256: "sha-fr", EntryType: "capture_trace", Status: "pending",
-		},
-		Inbox: domain.CaptureInboxItem{
-			ProjectID: "proj-1", DatasetID: ds, AgentID: agentRead.ID, SessionID: "sess-1",
-			MessageID: "m-fr", CaptureKey: "k-fr", Kind: "capture_trace", PayloadJSON: `{"tool_name":"read_file","status":"success","method_params":{"path":"core/gateway/hooks.go"},"method_return_value":"original read output"}`,
-		},
-		Archive: &domain.CaptureArchiveInput{
-			EventAt:         "2026-12-03T10:00:00Z",
-			DeliveryPurpose: "archive_only",
-		},
-	})
-	if err != nil {
-		t.Fatalf("enqueue: %v", err)
-	}
+	enqueueTestArchive(t, store, agentRead, domain.CaptureInboxItem{
+		ProjectID: "proj-1", DatasetID: ds, AgentID: agentRead.ID, SessionID: "sess-1",
+		MessageID: "m-fr", CaptureKey: "k-fr", Kind: "capture_trace", PayloadJSON: `{"tool_name":"read_file","status":"success","method_params":{"path":"core/gateway/hooks.go"},"method_return_value":"original read output"}`,
+	}, "sha-fr", "2026-12-03T10:00:00Z", "archive_only")
 
 	svc := NewDefaultArchiveService(store, &archiveStubEngine{})
 	req := ReadArchiveRequest{ProjectID: "proj-1", SessionID: "sess-1", IncludeTraces: "full"}
@@ -496,11 +416,7 @@ func TestRetireFileReadsPreservesArchiveReadbackAndACL(t *testing.T) {
 
 func TestMCPReadArchiveEnvelopeDecodingAndMethodReturnValue(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-envelope.sqlite3"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 
 	ds := "55555555-5555-5555-5555-555555555555"
 	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-env", Name: "Env", DatasetID: ds, Aliases: []string{"/tmp/env"}}))
@@ -511,19 +427,10 @@ func TestMCPReadArchiveEnvelopeDecodingAndMethodReturnValue(t *testing.T) {
 	enqueue := func(key, msg, kind, ts string, payload map[string]any) string {
 		t.Helper()
 		b, _ := json.Marshal(payload)
-		res, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-			Receipt: domain.CaptureReceipt{
-				CaptureKey: key, UserID: agent.PrincipalID, DatasetID: ds, SessionID: "sess-env",
-				MessageID: msg, PayloadSHA256: "sha-" + key, EntryType: kind, Status: "pending",
-			},
-			Inbox: domain.CaptureInboxItem{
-				ProjectID: "proj-env", DatasetID: ds, AgentID: agent.ID, SessionID: "sess-env",
-				MessageID: msg, CaptureKey: key, Kind: kind, PayloadJSON: string(b),
-			},
-			Archive: &domain.CaptureArchiveInput{EventAt: ts, DeliveryPurpose: "archive_only"},
-		})
-		requireOK(t, err)
-		return res.ArchiveID
+		return enqueueTestArchive(t, store, agent, domain.CaptureInboxItem{
+			ProjectID: "proj-env", DatasetID: ds, AgentID: agent.ID, SessionID: "sess-env",
+			MessageID: msg, CaptureKey: key, Kind: kind, PayloadJSON: string(b),
+		}, "sha-"+key, ts, "archive_only")
 	}
 
 	// Standard POST /ingest envelope: {"content": {...}}.
@@ -582,9 +489,7 @@ func TestMCPReadArchiveEnvelopeDecodingAndMethodReturnValue(t *testing.T) {
 
 func TestMCPReadArchiveContextTurnsSkipsFilteredTraces(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-turns.sqlite3"))
-	requireOK(t, err)
-	defer store.Close()
+	store := openTestStore(t)
 
 	ds := "66666666-6666-6666-6666-666666666666"
 	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-t", Name: "Turns", DatasetID: ds, Aliases: []string{"/tmp/t"}}))
@@ -601,19 +506,10 @@ func TestMCPReadArchiveContextTurnsSkipsFilteredTraces(t *testing.T) {
 			payload = map[string]any{"content": map[string]any{"origin_function": "read_file", "status": "success", "method_return_value": text}}
 		}
 		b, _ := json.Marshal(payload)
-		res, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-			Receipt: domain.CaptureReceipt{
-				CaptureKey: key, UserID: agent.PrincipalID, DatasetID: ds, SessionID: "sess-t",
-				MessageID: "m-" + key, PayloadSHA256: "sha-" + key, EntryType: kind, Status: "pending",
-			},
-			Inbox: domain.CaptureInboxItem{
-				ProjectID: "proj-t", DatasetID: ds, AgentID: agent.ID, SessionID: "sess-t",
-				MessageID: "m-" + key, CaptureKey: key, Kind: kind, PayloadJSON: string(b),
-			},
-			Archive: &domain.CaptureArchiveInput{EventAt: ts, DeliveryPurpose: "archive_only"},
-		})
-		requireOK(t, err)
-		return res.ArchiveID
+		return enqueueTestArchive(t, store, agent, domain.CaptureInboxItem{
+			ProjectID: "proj-t", DatasetID: ds, AgentID: agent.ID, SessionID: "sess-t",
+			MessageID: "m-" + key, CaptureKey: key, Kind: kind, PayloadJSON: string(b),
+		}, "sha-"+key, ts, "archive_only")
 	}
 
 	qa1 := enqueue("qa1", "capture_qa", "2026-12-03T10:00:00Z", "QA1")
@@ -643,19 +539,13 @@ func TestMCPReadArchiveContextTurnsSkipsFilteredTraces(t *testing.T) {
 
 func TestRememberArchiveReadUsesStoredRecordsThroughDeletion(t *testing.T) {
 	ctx := t.Context()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "archive.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 	agent := domain.Agent{ID: "a", Name: "Agent", Kind: "codex", PrincipalID: "u"}
 	for _, err := range []error{
 		store.UpsertProject(ctx, domain.Project{ID: "p", DatasetID: "ds", Name: "P"}),
 		store.UpsertAgent(ctx, agent),
 	} {
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireOK(t, err)
 	}
 	setTestACL(t, store, "p", "a", domain.AccessRead)
 	req := domain.EnqueueCaptureInput{
@@ -664,9 +554,7 @@ func TestRememberArchiveReadUsesStoredRecordsThroughDeletion(t *testing.T) {
 			PayloadJSON: `{"content":{"origin_function":"Bash","status":"error","method_params":{"command":"go test"},"method_return_value":"alpha head ⟦omitted 12000 runes⟧ omega tail","error_message":"real failure"}}`},
 	}
 	submitted, err := store.SubmitRememberCapture(ctx, req, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireOK(t, err)
 	svc := NewDefaultArchiveService(store, &archiveStubEngine{})
 	for _, mode := range []string{"full", "errors"} {
 		report, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "p", ArchiveID: submitted.ArchiveID, IncludeTraces: mode, Contains: "omega"})

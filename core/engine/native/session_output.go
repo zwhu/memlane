@@ -73,13 +73,7 @@ func decodeSessionOutput(raw string, target any) error {
 		if field := fields["lessons"]; len(field) == 0 || bytes.Equal(field, []byte("null")) || json.Unmarshal(field, &lessons) != nil {
 			return &schemaError{"completion_schema_invalid"}
 		}
-		for _, raw := range lessons {
-			var lesson lessonOutput
-			if json.Unmarshal(raw, &lesson) != nil {
-				lesson = lessonOutput{}
-			}
-			result.Lessons = append(result.Lessons, lesson)
-		}
+		result.Lessons = appendDecodedItems(result.Lessons, lessons, lessonOutput{})
 		graph = &result.graphOutput
 	} else {
 		graph = target.(*graphOutput)
@@ -87,21 +81,22 @@ func decodeSessionOutput(raw string, target any) error {
 	var entities, edges []json.RawMessage
 	_ = json.Unmarshal(fields["entities"], &entities)
 	_ = json.Unmarshal(fields["edges"], &edges)
-	for _, raw := range entities {
-		var item entityOutput
-		if json.Unmarshal(raw, &item) != nil {
-			item = entityOutput{}
-		}
-		graph.Entities = append(graph.Entities, item)
-	}
-	for _, raw := range edges {
-		item := edgeOutput{LessonIndex: -1}
-		if json.Unmarshal(raw, &item) != nil {
-			item = edgeOutput{LessonIndex: -1}
-		}
-		graph.Edges = append(graph.Edges, item)
-	}
+	graph.Entities = appendDecodedItems(graph.Entities, entities, entityOutput{})
+	graph.Edges = appendDecodedItems(graph.Edges, edges, edgeOutput{LessonIndex: -1})
 	return nil
+}
+
+// Keep invalid array slots so evidence diagnostics and lesson indexes still
+// refer to the original model response positions.
+func appendDecodedItems[T any](items []T, fields []json.RawMessage, fallback T) []T {
+	for _, raw := range fields {
+		item := fallback
+		if json.Unmarshal(raw, &item) != nil {
+			item = fallback
+		}
+		items = append(items, item)
+	}
+	return items
 }
 
 func normalizedSearchTerms(terms []string) []string {

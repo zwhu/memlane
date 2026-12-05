@@ -11,14 +11,16 @@ import (
 	"time"
 )
 
+type rememberArchiveFields struct{ EventAt, Title string }
+
 const rememberCaptureOrigin = "mcp_remember"
 
-func rememberArchiveContent(kind, payload string, legacy bool) (CaptureArchiveInput, bool) {
+func rememberArchiveContent(kind, payload string, legacy bool) (rememberArchiveFields, bool) {
 	var envelope struct {
 		Content json.RawMessage `json:"content"`
 	}
 	if json.Unmarshal([]byte(payload), &envelope) != nil {
-		return CaptureArchiveInput{}, false
+		return rememberArchiveFields{}, false
 	}
 	body := envelope.Content
 	if legacy {
@@ -30,10 +32,10 @@ func rememberArchiveContent(kind, payload string, legacy bool) (CaptureArchiveIn
 	return validateRememberContent(kind, body)
 }
 
-func validateRememberContent(kind string, body json.RawMessage) (CaptureArchiveInput, bool) {
+func validateRememberContent(kind string, body json.RawMessage) (rememberArchiveFields, bool) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(body, &fields) != nil || fields == nil {
-		return CaptureArchiveInput{}, false
+		return rememberArchiveFields{}, false
 	}
 	// Validate the fields used by archive readers. Return values and tool
 	// parameters are arbitrary JSON, as are caller-defined extensions.
@@ -49,12 +51,12 @@ func validateRememberContent(kind string, body json.RawMessage) (CaptureArchiveI
 		if raw, exists := fields[key]; exists {
 			var value *string
 			if json.Unmarshal(raw, &value) != nil || value == nil {
-				return CaptureArchiveInput{}, false
+				return rememberArchiveFields{}, false
 			}
 			values[key] = *value
 		}
 	}
-	archive := CaptureArchiveInput{}
+	archive := rememberArchiveFields{}
 	if event, err := time.Parse(time.RFC3339Nano, values["time"]); err == nil {
 		archive.EventAt = FormatUTCMicro(event)
 	}

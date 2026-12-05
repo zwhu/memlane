@@ -124,12 +124,23 @@ func (s *Server) updateToolGraphBatch(ctx context.Context, operationID string, r
 		payload.CurrentBatch = &req
 		return s.persistToolGraphPayload(ctx, job, payload)
 	}
-	if payload.CurrentBatch == nil || payload.CurrentBatch.Token != req.Token {
+	if err := payload.recordBatchReceipt(&req, *receipt); err != nil {
+		return err
+	}
+	return s.persistToolGraphPayload(ctx, job, payload)
+}
+
+func (payload *toolGraphJobPayload) recordBatchReceipt(req *engine.ToolGraphBatchRequest, receipt engine.ToolGraphBatchResult) error {
+	current := payload.CurrentBatch
+	if req == nil && current == nil {
+		return nil
+	}
+	if req == nil || current == nil || current.Token != req.Token {
 		return errors.New("tool_graph_batch_intent_changed")
 	}
-	payload.BatchReceipts = append(payload.BatchReceipts, toolGraphBatchReceipt{Intent: req, Result: *receipt, SkippedKnown: true})
+	payload.BatchReceipts = append(payload.BatchReceipts, toolGraphBatchReceipt{Intent: *req, Result: receipt, SkippedKnown: true})
 	payload.CurrentBatch = nil
-	return s.persistToolGraphPayload(ctx, job, payload)
+	return nil
 }
 
 func toolGraphScopeSettled(payload toolGraphJobPayload) bool {
@@ -172,7 +183,6 @@ func (s *Server) finishToolGraphBatch(ctx context.Context, operationID string, r
 	}
 	if payload.CurrentBatch == nil {
 		job.Status, job.EndedAt = payload.StopOutcome, toolGraphNowUTC()
-		return s.persistToolGraphPayload(ctx, job, payload)
 	}
 	return s.persistToolGraphPayload(ctx, job, payload)
 }
@@ -215,14 +225,8 @@ func (s *Server) cleanupToolGraphBatch(ctx context.Context, operationID string, 
 	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
 		return err
 	}
-	if req != nil {
-		if payload.CurrentBatch == nil || payload.CurrentBatch.Token != req.Token {
-			return errors.New("tool_graph_batch_intent_changed")
-		}
-		payload.BatchReceipts = append(payload.BatchReceipts, toolGraphBatchReceipt{Intent: *req, Result: receipt, SkippedKnown: true})
-		payload.CurrentBatch = nil
-	} else if payload.CurrentBatch != nil {
-		return errors.New("tool_graph_batch_intent_changed")
+	if err := payload.recordBatchReceipt(req, receipt); err != nil {
+		return err
 	}
 	job.Status, job.EndedAt = payload.StopOutcome, toolGraphNowUTC()
 	if job.Status == "" {

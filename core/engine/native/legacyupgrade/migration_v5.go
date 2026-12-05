@@ -13,32 +13,17 @@ func migrateV4ToV5(ctx context.Context, tx *sql.Tx) error {
 	if err != nil {
 		return fmt.Errorf("inspect chunks columns: %w", err)
 	}
-	if !cols["phrase_exact_tokens"] {
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE chunks ADD COLUMN phrase_exact_tokens TEXT NOT NULL DEFAULT ''`); err != nil {
-			return fmt.Errorf("add chunks.phrase_exact_tokens: %w", err)
+	for _, col := range []string{"phrase_exact_tokens", "phrase_fts_tokens"} {
+		if !cols[col] {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE chunks ADD COLUMN "+col+" TEXT NOT NULL DEFAULT ''"); err != nil {
+				return fmt.Errorf("add chunks.%s: %w", col, err)
+			}
 		}
 	}
-	if !cols["phrase_fts_tokens"] {
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE chunks ADD COLUMN phrase_fts_tokens TEXT NOT NULL DEFAULT ''`); err != nil {
-			return fmt.Errorf("add chunks.phrase_fts_tokens: %w", err)
-		}
-	}
-	const rebuildSQL = `
-DROP TABLE IF EXISTS chunks_fts;
-CREATE VIRTUAL TABLE chunks_fts USING fts5(
-    exact_tokens,
-    fts_tokens,
-    title,
-    heading_path,
-    phrase_exact_tokens,
-    phrase_fts_tokens,
-    content='chunks',
-    content_rowid='id',
-    tokenize='unicode61'
-);
-INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');
-`
-	if _, err := tx.ExecContext(ctx, rebuildSQL); err != nil {
+	_, err = tx.ExecContext(ctx, `DROP TABLE IF EXISTS chunks_fts;`+
+		schemaStatement("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts")+
+		`INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');`)
+	if err != nil {
 		return fmt.Errorf("rebuild 6-column chunks_fts: %w", err)
 	}
 	return nil

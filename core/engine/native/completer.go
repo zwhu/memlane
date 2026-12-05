@@ -241,7 +241,7 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	if req.MaxTokens != nil {
 		payload["max_tokens"] = *req.MaxTokens
 	}
-	sessionSchema := req.SchemaName == "CodingDistillAndGraph" || req.SchemaName == "CodingDistillOnly" || bytes.Equal(req.JSONSchema, sessionGraphSchema)
+	sessionSchema := usesSessionSchema(req)
 	if len(req.JSONSchema) > 0 {
 		schema := req.JSONSchema
 		if !bridge && sessionSchema {
@@ -249,37 +249,11 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 		}
 		payload["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": req.SchemaName, "strict": true, "schema": schema}}
 	}
-	raw, err := json.Marshal(payload)
+	res, start, err := h.sendCompletion(ctx, u, payload, key, bridge, false)
 	if err != nil {
 		return out, choice, err
 	}
-	callCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	call, err := http.NewRequestWithContext(callCtx, http.MethodPost, u.String(), bytes.NewReader(raw))
-	if err != nil {
-		return out, choice, ErrCompleterUnavailable
-	}
-	call.Header.Set("Content-Type", "application/json")
-	if key != "" {
-		call.Header.Set("Authorization", "Bearer "+key)
-	}
-	client := h.completionClient(bridge)
-	// A redirect must not change the destination proved by the Ollama nonce or
-	// forward credentials to a different provider.
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	start := time.Now()
-	res, err := client.Do(call)
-	if err != nil {
-		if ctx.Err() != nil {
-			return out, choice, ctx.Err()
-		}
-		return out, choice, ErrCompleterUnavailable
-	}
-	body := completionBody{Reader: res.Body, close: sync.OnceValue(func() error {
-		// Cancel the HTTP request before Close, which can wait for an in-flight read.
-		cancel()
-		return res.Body.Close()
-	})}
+	body := res.Body
 	defer body.Close()
 	if res.StatusCode != http.StatusOK {
 		var providerCode string
@@ -519,4 +493,49 @@ func validProbeQuality(raw, language string) bool {
 		return !hasHan(summary) && strings.Contains(summary, "port") && strings.Contains(summary, "catalog")
 	}
 	return true
+}
+
+func usesSessionSchema(req CompletionRequest) bool {
+	return req.SchemaName == "CodingDistillAndGraph" || req.SchemaName == "CodingDistillOnly" || bytes.Equal(req.JSONSchema, sessionGraphSchema)
+}
+
+func (h HTTPCompleter) sendCompletion(ctx context.Context, u *url.URL, payload map[string]any, key string, bridge, anthropic bool) (*http.Response, time.Time, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	call, err := http.NewRequestWithContext(callCtx, http.MethodPost, u.String(), bytes.NewReader(raw))
+	if err != nil {
+		cancel()
+		return nil, time.Time{}, ErrCompleterUnavailable
+	}
+	call.Header.Set("Content-Type", "application/json")
+	if anthropic {
+		call.Header.Set("anthropic-version", "2023-06-01")
+		if key != "" {
+			call.Header.Set("x-api-key", key)
+		}
+	} else if key != "" {
+		call.Header.Set("Authorization", "Bearer "+key)
+	}
+	client := h.completionClient(bridge)
+	// Keep the verified destination and its credentials bound to this request.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	start := time.Now()
+	res, err := client.Do(call)
+	if err != nil {
+		cancel()
+		if ctx.Err() != nil {
+			return nil, start, ctx.Err()
+		}
+		return nil, start, ErrCompleterUnavailable
+	}
+	body := res.Body
+	res.Body = completionBody{Reader: body, close: sync.OnceValue(func() error {
+		// Cancel before Close, which can wait for an in-flight read.
+		cancel()
+		return body.Close()
+	})}
+	return res, start, nil
 }

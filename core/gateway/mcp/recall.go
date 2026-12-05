@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"encoding/json"
-
 	"log"
 	"strings"
 
@@ -15,13 +14,13 @@ import (
 
 type authorizedScope = recall.AuthorizedScope
 
-func (s *Server) scopes(ctx context.Context, agent domain.Agent, selected projectSelector, kind string, health bool) ([]authorizedScope, error) {
+func (s *Server) scopes(ctx context.Context, agent domain.Agent, selected projectSelector, allowEmpty bool) ([]recall.AuthorizedScope, error) {
 	unlock := s.lockRegistry()
 	defer unlock()
 	var projects []domain.Project
 	explicit := !selected.empty()
 	if explicit {
-		project, err := s.selectedProject(ctx, selected)
+		project, err := selectProject(ctx, s.store, selected)
 		if err != nil {
 			return nil, err
 		}
@@ -29,7 +28,7 @@ func (s *Server) scopes(ctx context.Context, agent domain.Agent, selected projec
 	}
 
 	out, err := recall.ResolveScopes(ctx, recall.ResolveInput{
-		Store: s.store, Agent: agent, UserID: recall.AgentUserID(agent), Projects: projects, Explicit: explicit, AllowEmpty: health,
+		Store: s.store, Agent: agent, UserID: recall.AgentUserID(agent), Projects: projects, Explicit: explicit, AllowEmpty: allowEmpty,
 	})
 	return out.Scopes, err
 }
@@ -74,7 +73,7 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMes
 		args.Limit = 10
 	}
 	args.Limit = min(args.Limit, 50)
-	scopes, err := s.scopes(ctx, agent, args.projectSelector, args.Kind, false)
+	scopes, err := s.scopes(ctx, agent, args.projectSelector, false)
 	if err != nil {
 		s.observeUnassociatedWorkspace(ctx, agent, args.projectSelector, err, "mcp_recall")
 		return nil, err
@@ -135,7 +134,7 @@ func (s *Server) health(ctx context.Context, agent domain.Agent, _ json.RawMessa
 	if err != nil {
 		return nil, err
 	}
-	scopes, err := s.scopes(ctx, agent, projectSelector{}, "", true)
+	scopes, err := s.scopes(ctx, agent, projectSelector{}, true)
 	if err != nil {
 		return nil, err
 	}

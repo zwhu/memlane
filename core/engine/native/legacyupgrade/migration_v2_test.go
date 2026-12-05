@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 func TestPreV2MigrationPreservesRowsAndIndexes(t *testing.T) {
@@ -27,7 +29,7 @@ func assertPreV2MigrationPreservesRows(t *testing.T, version int) {
 	must(t, err)
 	_, err = legacy.ExecContext(t.Context(), "DROP INDEX idx_edges_src")
 	must(t, err)
-	must(t, finishTx(mustBeginMigrationTestTx(t, legacy), func(tx *sql.Tx) error {
+	must(t, sqliteutil.FinishTx(mustBeginMigrationTestTx(t, legacy), func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(t.Context(), `CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec_4 USING vec0(
  dataset_id text partition key, chunk_id integer primary key, kind text, embedding float[4])`); err != nil {
 			return err
@@ -39,32 +41,8 @@ func assertPreV2MigrationPreservesRows(t *testing.T, version int) {
 	execSQL(t, legacy, fmt.Sprintf("PRAGMA user_version = %d", version))
 	assertMigrationValue(t, legacy, nativeBusinessTableCountSQL, 18)
 
-	// Capture every original non-vector table row.
-	snapshots := map[string]string{}
-	for _, table := range []string{
-		"documents", "raw_entries", "extract_attempts", "file_scan_runs", "model_handoffs",
-		"project_content_roots", "extract_attempt_entries", "entities", "entity_aliases", "edges", "edge_sources",
-	} {
-		q := "SELECT group_concat(name,',') FROM pragma_table_info('" + table + "')"
-		var columns string
-		must(t, legacy.QueryRowContext(t.Context(), q).Scan(&columns))
-		query := "SELECT json_array(" + columns + ") FROM " + table
-		if table == "model_handoffs" {
-			query += " WHERE operation_id<>'current'"
-		}
-		query += " ORDER BY 1"
-		snapshots[query] = migrationStrings(t, legacy, query)
-	}
-	must(t, legacy.Close())
-
-	must(t, Upgrade(t.Context(), path))
-	reader := openMigrationTestDB(t, path)
-	assertV8Schema(t, reader)
-	for query, want := range snapshots {
-		if got := migrationStrings(t, reader, query); got != want {
-			t.Errorf("%s\ngot  %s\nwant %s", query, got, want)
-		}
-	}
+	snapshots := snapshotMigrationRows(t, legacy, " WHERE operation_id<>'current'")
+	reader := upgradeAndCompareRows(t, legacy, path, snapshots)
 	assertMigrationValue(t, reader, `SELECT json_array(conflict_last_reviewed_seq,conflict_dirty,conflict_failed_entity_ids_json,
     conflict_last_error,conflict_next_retry_at,conflict_updated_at) FROM datasets WHERE id='ds'`,
 		`[12,1,"[\"service\"]","conflict warning","conflict-retry","conflict-stamp"]`)
@@ -86,7 +64,7 @@ func assertPreV2MigrationPreservesRows(t *testing.T, version int) {
 	assertMigrationValue(t, reader, "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH 'retention'", 7)
 	execSQL(t, reader, "INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')")
 	execSQL(t, reader, "INSERT INTO chunks_fts(chunks_fts,rank) VALUES('integrity-check',1)")
-	assertMigrationValue(t, reader, "SELECT count(*) FROM sqlite_schema WHERE name GLOB '*_vec_*' OR name IN ('embedding_spaces','graph_vectors')", 0)
+	assertNoVectorObjects(t, reader)
 
 	assertMigrationValue(t, reader, "SELECT json_array(status,started_at,finished_at) FROM model_handoffs WHERE operation_id='current'",
 		`["applied","handoff-start","runtime-stamp"]`)
@@ -141,7 +119,7 @@ func migrationStrings(t *testing.T, db *sql.DB, query string) string {
 	t.Helper()
 	rows, err := db.QueryContext(t.Context(), query)
 	must(t, err)
-	values, err := collectRows(rows, func(row *sql.Rows) (string, error) {
+	values, err := sqliteutil.CollectRows(rows, func(row *sql.Rows) (string, error) {
 		var value string
 		err := row.Scan(&value)
 		return value, err
@@ -203,7 +181,7 @@ INSERT INTO edges(id,dataset_id,src_id,dst_id,rel,fact_text,superseded_by,create
 INSERT INTO edge_sources VALUES ('ds','new','memory','memory-hash'),('ds','old','memory','memory-hash');
 `)
 	must(t, err)
-	must(t, finishTx(mustBeginMigrationTestTx(t, legacy), func(tx *sql.Tx) error {
+	must(t, sqliteutil.FinishTx(mustBeginMigrationTestTx(t, legacy), func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec_4 USING vec0(
  dataset_id text partition key, chunk_id integer primary key, kind text, embedding float[4])`); err != nil {
 			return err
@@ -214,33 +192,15 @@ INSERT INTO edge_sources VALUES ('ds','new','memory','memory-hash'),('ds','old',
 	}))
 	assertMigrationValue(t, legacy, "PRAGMA user_version", 2)
 	assertMigrationValue(t, legacy, nativeBusinessTableCountSQL, 14)
-	snapshots := make(map[string]string)
-	for _, table := range []string{
-		"documents", "raw_entries", "extract_attempts", "file_scan_runs", "model_handoffs",
-		"project_content_roots", "extract_attempt_entries", "entities", "entity_aliases", "edges", "edge_sources",
-	} {
-		var columns string
-		must(t, legacy.QueryRowContext(ctx, "SELECT group_concat(name,',') FROM pragma_table_info(?)", table).Scan(&columns))
-		query := "SELECT json_array(" + columns + ") FROM " + table + " ORDER BY 1"
-		snapshots[query] = migrationStrings(t, legacy, query)
-	}
+	snapshots := snapshotMigrationRows(t, legacy, "")
 	const ftsSnapshot = "SELECT json_array(rowid,fts_tokens) FROM chunks_fts WHERE chunks_fts MATCH 'pnpm' ORDER BY rowid"
 	snapshots[ftsSnapshot] = migrationStrings(t, legacy, ftsSnapshot)
 	if snapshots[ftsSnapshot] == "" {
 		t.Fatalf("empty v2 index snapshot for %s", ftsSnapshot)
 	}
-	must(t, legacy.Close())
-
-	must(t, Upgrade(ctx, path))
-	reader := openMigrationTestDB(t, path)
-	assertV8Schema(t, reader)
-	for query, want := range snapshots {
-		if got := migrationStrings(t, reader, query); got != want {
-			t.Errorf("%s\ngot  %s\nwant %s", query, got, want)
-		}
-	}
+	reader := upgradeAndCompareRows(t, legacy, path, snapshots)
 	assertMigrationValue(t, reader, "SELECT seq FROM sqlite_sequence WHERE name='chunks'", 42)
-	assertMigrationValue(t, reader, "SELECT count(*) FROM sqlite_schema WHERE name GLOB '*_vec_*' OR name IN ('embedding_spaces','graph_vectors')", 0)
+	assertNoVectorObjects(t, reader)
 	wantText := map[string]string{"project": "Memlane (project)", "tool": "pnpm (tool) | package manager, zeta | Package tool", "new": "Memlane 使用 pnpm 管理依赖"}
 	assertMigrationValue(t, reader, "SELECT count(*) FROM graph_lexical", len(wantText))
 	for id, want := range wantText {
@@ -290,4 +250,42 @@ func mustBeginMigrationTestTx(t *testing.T, db *sql.DB) *sql.Tx {
 	tx, err := db.BeginTx(t.Context(), nil)
 	must(t, err)
 	return tx
+}
+
+func snapshotMigrationRows(t *testing.T, db *sql.DB, handoffFilter string) map[string]string {
+	t.Helper()
+	snapshots := map[string]string{}
+	for _, table := range []string{
+		"documents", "raw_entries", "extract_attempts", "file_scan_runs", "model_handoffs",
+		"project_content_roots", "extract_attempt_entries", "entities", "entity_aliases", "edges", "edge_sources",
+	} {
+		var columns string
+		must(t, db.QueryRowContext(t.Context(), "SELECT group_concat(name,',') FROM pragma_table_info(?)", table).Scan(&columns))
+		query := "SELECT json_array(" + columns + ") FROM " + table
+		if table == "model_handoffs" {
+			query += handoffFilter
+		}
+		query += " ORDER BY 1"
+		snapshots[query] = migrationStrings(t, db, query)
+	}
+	return snapshots
+}
+
+func upgradeAndCompareRows(t *testing.T, legacy *sql.DB, path string, snapshots map[string]string) *sql.DB {
+	t.Helper()
+	must(t, legacy.Close())
+	must(t, Upgrade(t.Context(), path))
+	db := openMigrationTestDB(t, path)
+	assertV8Schema(t, db)
+	for query, want := range snapshots {
+		if got := migrationStrings(t, db, query); got != want {
+			t.Errorf("%s\ngot  %s\nwant %s", query, got, want)
+		}
+	}
+	return db
+}
+
+func assertNoVectorObjects(t *testing.T, db *sql.DB) {
+	t.Helper()
+	assertMigrationValue(t, db, "SELECT count(*) FROM sqlite_schema WHERE name GLOB '*_vec_*' OR name IN ('embedding_spaces','graph_vectors')", 0)
 }

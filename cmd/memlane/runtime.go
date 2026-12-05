@@ -3,10 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/zwhu/memlane/core/domain"
 	"log"
 	"os"
 	"path/filepath"
@@ -15,8 +16,10 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
+	owners "github.com/zwhu/memlane/internal/supervisor"
 )
 
 var deprecatedEmbeddingWarnOnce sync.Once
@@ -42,7 +45,26 @@ type runtimeConfig struct {
 		AgentKeyFiles       map[string]string `json:"agent_control_token_files"`
 		RegistryFile        string            `json:"registry_file"`
 	} `json:"project_control"`
-	raw []byte
+	firstRuntime    firstRuntimeConfig
+	firstRuntimeErr error
+}
+
+type firstRuntimeConfig struct {
+	CompletionURL       string                       `json:"completion_url"`
+	Installation        *bootstrap.FirstInstallation `json:"first_install"`
+	ResourcesDir        string                       `json:"resources_dir"`
+	GenerationMode      string                       `json:"generation_mode"`
+	GenerationReference *owners.GenerationReference  `json:"generation_reference"`
+}
+
+func randomHex(size int) string {
+	secret := make([]byte, size)
+	rand.Read(secret)
+	return hex.EncodeToString(secret)
+}
+
+func runtimeConfigPath(path string) string {
+	return firstNonempty(path, os.Getenv("MEMLANE_DEV_RUNTIME_CONFIG"))
 }
 
 func readRuntime(path string) (runtimeConfig, error) {
@@ -55,7 +77,7 @@ func readRuntimeNoCWD(path string) (runtimeConfig, error) {
 
 func readRuntimeWithOptions(path string, allowCWD bool) (runtimeConfig, error) {
 	cfg := runtimeConfig{}
-	path = firstNonempty(path, os.Getenv("MEMLANE_DEV_RUNTIME_CONFIG"))
+	path = runtimeConfigPath(path)
 	if !allowCWD && path != "" && !filepath.IsAbs(path) {
 		return cfg, fmt.Errorf("runtime config path must be absolute: %q", path)
 	}
@@ -79,13 +101,14 @@ func readRuntimeWithOptions(path string, allowCWD bool) (runtimeConfig, error) {
 	if err != nil {
 		return cfg, err
 	}
-	cfg.raw, err = os.ReadFile(cfg.Path)
+	raw, err := os.ReadFile(cfg.Path)
 	if err != nil {
 		return cfg, err
 	}
-	if err := json.Unmarshal(cfg.raw, &cfg); err != nil {
+	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return cfg, err
 	}
+	cfg.firstRuntimeErr = json.Unmarshal(raw, &cfg.firstRuntime)
 	cfg.Engine = strings.TrimSpace(cfg.Engine)
 	cfg.ExplicitStore = strings.TrimSpace(cfg.StoreRoot)
 	cfg.ExplicitGateway = strings.TrimSpace(firstNonempty(cfg.GatewayURL, cfg.ControlURL, cfg.Control.URL))
@@ -134,64 +157,68 @@ type resolvedRuntime struct {
 }
 
 func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
-	var result resolvedRuntime
-	switch cfg.Engine {
-	case "", "native":
-		storeRoot := cfg.ExplicitStore
-		gatewayURL := strings.TrimRight(cfg.ExplicitGateway, "/")
-		if cfg.Engine == "" {
-			if storeRoot == "" {
-				if strings.TrimSpace(cfg.OfficialData) != "" {
-					return resolvedRuntime{}, errors.New("native engine cannot open a legacy Cognee store specified only by official_data; use a separate native store_root")
-				}
-				home, err := os.UserHomeDir()
-				if err != nil {
-					return resolvedRuntime{}, err
-				}
-				storeRoot = filepath.Join(home, ".memlane", "library-native")
-			} else {
-				storeRoot = cfg.localPath(storeRoot)
+	if err := validateNativeEngine(cfg.Engine); err != nil {
+		return resolvedRuntime{}, err
+	}
+	storeRoot := cfg.ExplicitStore
+	gatewayURL := strings.TrimRight(cfg.ExplicitGateway, "/")
+	if cfg.Engine == "" {
+		if storeRoot == "" {
+			if strings.TrimSpace(cfg.OfficialData) != "" {
+				return resolvedRuntime{}, errors.New("native engine cannot open a legacy Cognee store specified only by official_data; use a separate native store_root")
 			}
-			if gatewayURL == "" {
-				gatewayURL = "http://127.0.0.1:18790"
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return resolvedRuntime{}, err
 			}
-		}
-		if !filepath.IsAbs(storeRoot) {
-			return resolvedRuntime{}, errors.New("native engine requires an explicit absolute store_root")
+			storeRoot = filepath.Join(home, ".memlane", "library-native")
+		} else {
+			storeRoot = cfg.localPath(storeRoot)
 		}
 		if gatewayURL == "" {
-			return resolvedRuntime{}, errors.New("native engine requires an explicit gateway_url")
+			gatewayURL = "http://127.0.0.1:18790"
 		}
-		if _, err := loopbackAddress(gatewayURL); err != nil {
-			return resolvedRuntime{}, err
-		}
-		root, err := canonicalizeExistingOrParent(storeRoot)
-		if err != nil {
-			return resolvedRuntime{}, fmt.Errorf("native store_root: %w", err)
-		}
-		result.GatewayURL = gatewayURL
-		if official := strings.TrimSpace(cfg.OfficialData); official != "" {
-			canonical, err := canonicalizeExistingOrParent(official)
-			if err != nil {
-				return resolvedRuntime{}, fmt.Errorf("native official_data: %w", err)
-			}
-			if canonical != root {
-				return resolvedRuntime{}, errors.New("native engine does not permit a separate official_data directory")
-			}
-		}
-		if err := validateNativeStoreFiles(root, cfg.Path); err != nil {
-			return resolvedRuntime{}, err
-		}
-		result.Engine = "native"
-		result.CanonicalStoreRoot = root
-	case "cognee":
-		return resolvedRuntime{}, errors.New("cognee engine has been retired; Memlane now uses the built-in Go native engine")
-	default:
-		return resolvedRuntime{}, fmt.Errorf("unsupported engine %q", cfg.Engine)
 	}
-	result.GovernanceDBPath = filepath.Join(result.CanonicalStoreRoot, "memlane.sqlite3")
-	result.OwnerLockDir = result.CanonicalStoreRoot
-	return result, nil
+	if !filepath.IsAbs(storeRoot) {
+		return resolvedRuntime{}, errors.New("native engine requires an explicit absolute store_root")
+	}
+	if gatewayURL == "" {
+		return resolvedRuntime{}, errors.New("native engine requires an explicit gateway_url")
+	}
+	if _, err := loopbackAddress(gatewayURL); err != nil {
+		return resolvedRuntime{}, err
+	}
+	root, err := canonicalizeExistingOrParent(storeRoot)
+	if err != nil {
+		return resolvedRuntime{}, fmt.Errorf("native store_root: %w", err)
+	}
+	if official := strings.TrimSpace(cfg.OfficialData); official != "" {
+		canonical, err := canonicalizeExistingOrParent(official)
+		if err != nil {
+			return resolvedRuntime{}, fmt.Errorf("native official_data: %w", err)
+		}
+		if canonical != root {
+			return resolvedRuntime{}, errors.New("native engine does not permit a separate official_data directory")
+		}
+	}
+	if err := validateNativeStoreFiles(root, cfg.Path); err != nil {
+		return resolvedRuntime{}, err
+	}
+	return resolvedRuntime{
+		Engine: "native", CanonicalStoreRoot: root, GatewayURL: gatewayURL,
+		GovernanceDBPath: filepath.Join(root, "memlane.sqlite3"), OwnerLockDir: root,
+	}, nil
+}
+
+func validateNativeEngine(name string) error {
+	switch name {
+	case "", "native":
+		return nil
+	case "cognee":
+		return errors.New("cognee engine has been retired; Memlane now uses the built-in Go native engine")
+	default:
+		return fmt.Errorf("unsupported engine %q", name)
+	}
 }
 
 // refuseLegacyRuntimeStore checks the source before any runtime database is opened.
@@ -209,6 +236,16 @@ func refuseLegacyRuntimeStore(ctx context.Context, root string) error {
 		}
 	}
 	return nil
+}
+
+func (cfg runtimeConfig) validateNativeStore() error {
+	original := cfg.localPath(cfg.ExplicitStore)
+	if original != "" && original != cfg.StoreRoot {
+		if err := validateNativeStoreFiles(original, cfg.Path); err != nil {
+			return err
+		}
+	}
+	return validateNativeStoreFiles(cfg.StoreRoot, cfg.Path)
 }
 
 func validateNativeAncestors(root string) error {

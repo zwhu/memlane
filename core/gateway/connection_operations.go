@@ -81,15 +81,16 @@ func (s *Server) saveConnectionOperation(op storedConnectionOperation) error {
 
 func (s *Server) connectionReceipt(id string) (storedConnectionOperation, bool, error) {
 	ops, err := s.connectionOperations()
-	for _, op := range ops {
-		if op.OperationID == id {
-			return op, true, nil
-		}
+	if err != nil {
+		return storedConnectionOperation{}, false, err
+	}
+	if i := slices.IndexFunc(ops, func(op storedConnectionOperation) bool { return op.OperationID == id }); i >= 0 {
+		return ops[i], true, nil
 	}
 	return storedConnectionOperation{connectionOperation: connectionOperation{
 		OperationID: id, Status: "unrecorded", Reconcilable: len(ops) < connectionOperationLimit &&
 			(len(ops) == 0 || !ops[len(ops)-1].HistoryTruncated),
-	}}, false, err
+	}}, false, nil
 }
 
 func connectionConflict(code, phase string) map[string]string {
@@ -109,8 +110,7 @@ func (s *Server) getConnectionOperation(w http.ResponseWriter, r *http.Request) 
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	op, _, err := s.connectionReceipt(opID)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, op.connectionOperation)
@@ -133,8 +133,7 @@ func (s *Server) reconcileConnectionOperation(w http.ResponseWriter, r *http.Req
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	op, found, err := s.connectionReceipt(r.PathValue("op"))
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if found && (in.InstanceID != "" && in.InstanceID != op.InstanceID || in.Action != "" && in.Action != op.Action) {
@@ -142,8 +141,7 @@ func (s *Server) reconcileConnectionOperation(w http.ResponseWriter, r *http.Req
 		return
 	}
 	defaults, err := s.store.GetRegistryDefaults(r.Context())
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	op.Revision = defaults.Revision
@@ -153,27 +151,25 @@ func (s *Server) reconcileConnectionOperation(w http.ResponseWriter, r *http.Req
 		AlreadyComplete bool `json:"already_complete,omitempty"`
 		Reconciled      bool `json:"reconciled,omitempty"`
 	}{connectionOperation: op.connectionOperation, AlreadyComplete: complete}
-	if !in.DryRun {
-		switch {
-		case in.Revision == nil || *in.Revision != defaults.Revision:
-			writeConnectionConflict(w, "revision_conflict", "pre_mutation")
-			return
-		case complete:
-		case !op.Reconcilable:
-			writeConnectionConflict(w, "connection_operation_ambiguous_requires_review", op.Phase)
-			return
-		default:
-			if !found {
-				op.InstanceID, op.Action = in.InstanceID, in.Action
-			}
-			op.Recorded, op.Reconcilable = true, false
-			op.Status, op.Outcome, op.Phase, op.ErrorCode = "complete", "rejected", "pre_mutation", "operation_reconciled"
-			if err := s.saveConnectionOperation(op); err != nil {
-				writeDomainError(w, err)
-				return
-			}
-			reply.connectionOperation, reply.Reconciled = op.connectionOperation, true
+	switch {
+	case in.DryRun:
+	case in.Revision == nil || *in.Revision != defaults.Revision:
+		writeConnectionConflict(w, "revision_conflict", "pre_mutation")
+		return
+	case complete:
+	case !op.Reconcilable:
+		writeConnectionConflict(w, "connection_operation_ambiguous_requires_review", op.Phase)
+		return
+	default:
+		if !found {
+			op.InstanceID, op.Action = in.InstanceID, in.Action
 		}
+		op.Recorded, op.Reconcilable = true, false
+		op.Status, op.Outcome, op.Phase, op.ErrorCode = "complete", "rejected", "pre_mutation", "operation_reconciled"
+		if writeDomainError(w, s.saveConnectionOperation(op)) {
+			return
+		}
+		reply.connectionOperation, reply.Reconciled = op.connectionOperation, true
 	}
 	writeJSON(w, http.StatusOK, reply)
 }

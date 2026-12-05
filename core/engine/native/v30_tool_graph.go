@@ -78,7 +78,7 @@ VALUES(?,'tool_graph_job',?,?,?,'committed',json_object('indexed',?,'model_calls
 		res, err := tx.ExecContext(ctx, `UPDATE messages SET meta_json=json_set(meta_json,'$.tool_graph',json_object('state',?,'doc_id',?,'op_id',?,'updated_at',?)),updated_at=?
 WHERE dataset_id=? AND session_id=? AND kind='capture_trace' AND archive_state='available' AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?) AND entry_id IN (SELECT value FROM json_each(?))`,
 			state, doc, req.OperationID, stamp, stamp, ds, req.Batch.SessionID, req.Scope.UserID, req.Scope.UserID, jsonList(input.ids))
-		return requireToolGraphRows(res, err, len(input.ids))
+		return requireAffectedRows(res, err, len(input.ids), toolGraphScopeChanged())
 	})
 	if err != nil {
 		return input, err

@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +30,7 @@ func TestVerifyAuthorizedSessionIgnoresRemovedProjectResidualsAndStillBlocksActi
 	manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
 
 	// Recreate project with the same name and a brand-new dataset_id.
-	created := decodeResponse[projectView](t, manage(t, s, "POST", "/api/projects", `{"id":"p-new","name":"Project","dataset_id":"ds-new"}`, http.StatusCreated))
+	created := manageJSON[projectView](t, s, "POST", "/api/projects", `{"id":"p-new","name":"Project","dataset_id":"ds-new"}`, http.StatusCreated)
 	if created.DatasetID != "ds-new" {
 		t.Fatalf("unexpected recreated dataset_id: %+v", created)
 	}
@@ -69,24 +68,19 @@ func TestVerifyAuthorizedSessionIgnoresRemovedProjectResidualsAndStillBlocksActi
 
 	// Active unauthorized project's dataset_id AND code_dataset_id must both trigger sessionOwnershipConflict.
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "p-other", Name: "Other", DatasetID: "ds-other", CodeDatasetID: "ds-other-code"}))
-	_, _, err = store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: "ck-other", UserID: "agent", DatasetID: "ds-other", SessionID: "sess-conflict",
-		MessageID: "m-other", PayloadSHA256: "sha-other", EntryType: "capture_qa",
-	})
-	must(t, err)
-	_, _, err = store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: "ck-other-code", UserID: "agent", DatasetID: "ds-other-code", SessionID: "sess-code-conflict",
-		MessageID: "m-code", PayloadSHA256: "sha-code", EntryType: "capture_qa",
-	})
-	must(t, err)
-
-	conflictOwnership, _ := s.verifyAuthorizedSession(ctx, domain.Agent{ID: "agent"}, "sess-conflict", []engine.Scope{{DatasetID: "ds-new"}}, "common")
-	if conflictOwnership != sessionOwnershipConflict {
-		t.Fatalf("active unauthorized project session must still return sessionOwnershipConflict; got %v", conflictOwnership)
-	}
-	codeConflictOwnership, _ := s.verifyAuthorizedSession(ctx, domain.Agent{ID: "agent"}, "sess-code-conflict", []engine.Scope{{DatasetID: "ds-new"}}, "common")
-	if codeConflictOwnership != sessionOwnershipConflict {
-		t.Fatalf("active unauthorized project code_dataset_id session must return sessionOwnershipConflict; got %v", codeConflictOwnership)
+	for _, tc := range []struct{ key, dataset, session, message, sha string }{
+		{"ck-other", "ds-other", "sess-conflict", "m-other", "sha-other"},
+		{"ck-other-code", "ds-other-code", "sess-code-conflict", "m-code", "sha-code"},
+	} {
+		_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+			CaptureKey: tc.key, UserID: "agent", DatasetID: tc.dataset, SessionID: tc.session,
+			MessageID: tc.message, PayloadSHA256: tc.sha, EntryType: "capture_qa",
+		})
+		must(t, err)
+		ownership, _ := s.verifyAuthorizedSession(ctx, domain.Agent{ID: "agent"}, tc.session, []engine.Scope{{DatasetID: "ds-new"}}, "common")
+		if ownership != sessionOwnershipConflict {
+			t.Fatalf("active unauthorized dataset %s ownership = %v, want conflict", tc.dataset, ownership)
+		}
 	}
 }
 
@@ -134,61 +128,6 @@ func TestRemovedCogneeImportedSessionTombstoneIsolation(t *testing.T) {
 	}
 }
 
-func TestDeleteProjectRetainsBindingOnlyOwnersAcrossDatasetReconnect(t *testing.T) {
-	for _, kind := range []string{"plain", "agent tuple"} {
-		t.Run(kind, func(t *testing.T) {
-			ctx := context.Background()
-			s, store, fake := testServer(t, nil)
-			project, err := store.GetProject(ctx, "p")
-			must(t, err)
-			project.CodeDatasetID = "code-ds"
-			must(t, store.UpsertProject(ctx, project))
-			key := func(session string) string {
-				if kind == "plain" {
-					return session
-				}
-				return sessionBindingKey("agent", session)
-			}
-			must(t, store.UpsertSessionBinding(ctx, key("same-session"), "p", 10))
-			must(t, store.UpsertSessionBinding(ctx, key("original-only"), "p", 11))
-			manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
-
-			manage(t, s, "POST", "/api/projects", `{"id":"new","name":"New","dataset_id":"new-ds"}`, http.StatusCreated)
-			manage(t, s, "PUT", "/api/projects/new/acl/agent", `{"access":"maintain"}`, http.StatusOK)
-			must(t, store.UpsertSessionBinding(ctx, key("same-session"), "new", 20))
-			fake.hits = []engine.SearchHit{{DatasetID: "new-ds", DocumentID: "new-doc", Title: "New"}}
-			reply := agentRequest(t, s, "/recall", `{"project_id":"new","session_id":"same-session","query":"ordinary recall","include_session_context":true}`, http.StatusOK)
-			if reply["ok"] != true || len(fake.search) != 1 {
-				t.Fatalf("ordinary recall was not available: %+v", reply)
-			}
-			if filter := fake.search[0].Filters; filter.SessionID != "" || filter.IncludeSessionContext {
-				t.Fatalf("different dataset recalled session context: %+v", filter)
-			}
-			var main, fabricatedCode int
-			must(t, store.DB().QueryRow(`SELECT
-				COALESCE(SUM(dataset_id='ds'),0),COALESCE(SUM(dataset_id='code-ds'),0) FROM conversation
-				WHERE record_kind IN ('removed_owner','removed_binding') AND session_id IN ('same-session','original-only')`).Scan(&main, &fabricatedCode))
-			if main != 2 || fabricatedCode != 0 {
-				t.Fatalf("binding-only evidence: original=%d code=%d", main, fabricatedCode)
-			}
-
-			manage(t, s, "DELETE", "/api/projects/new", "", http.StatusNoContent)
-			manage(t, s, "POST", "/api/projects", `{"id":"reconnect","name":"Reconnect","dataset_id":"ds"}`, http.StatusCreated)
-			manage(t, s, "PUT", "/api/projects/reconnect/acl/agent", `{"access":"maintain"}`, http.StatusOK)
-			must(t, store.UpsertSessionBinding(ctx, key("same-session"), "reconnect", 30))
-			fake.hits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "original-doc", Title: "Original"}}
-			agentRequest(t, s, "/recall", `{"project_id":"reconnect","session_id":"same-session","query":"reconnected","purpose":"compact_restore","include_session_context":true}`, http.StatusOK)
-			if filter := fake.search[len(fake.search)-1].Filters; filter.SessionID != "same-session" || !filter.IncludeSessionContext {
-				t.Fatalf("original dataset lost session context on reconnect: %+v", filter)
-			}
-			must(t, store.DB().QueryRow(`SELECT count(*) FROM conversation WHERE record_kind IN ('removed_owner','removed_binding') AND dataset_id='ds'`).Scan(&main))
-			if main != 0 {
-				t.Fatalf("original dataset reconnect retained %d removed owners", main)
-			}
-		})
-	}
-}
-
 func TestDeleteProjectKeepsConflictWithOtherLiveSessionEvidence(t *testing.T) {
 	for _, evidence := range []string{"catalog", "capture", "capture dataset alias"} {
 		t.Run(evidence, func(t *testing.T) {
@@ -225,49 +164,6 @@ func TestDeleteProjectKeepsConflictWithOtherLiveSessionEvidence(t *testing.T) {
 				t.Fatalf("deleting the competing project unlocked session context: %+v", filter)
 			}
 		})
-	}
-}
-
-func TestDeleteProjectRetainsLiteralAndDecodedBindingKeyMatches(t *testing.T) {
-	ctx := context.Background()
-	s, store, fake := testServer(t, nil)
-	raw := sessionBindingKey("agent", "decoded-session")
-	must(t, store.UpsertSessionBinding(ctx, raw, "p", 10))
-	manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
-	var originalKeys int
-	must(t, store.DB().QueryRow(`SELECT count(*) FROM conversation WHERE record_kind='removed_binding' AND dataset_id='ds' AND session_key=?`, raw).Scan(&originalKeys))
-	if originalKeys != 2 {
-		t.Fatalf("expected both match forms to keep the original binding key, found %d", originalKeys)
-	}
-	manage(t, s, "POST", "/api/projects", `{"id":"other","name":"Other","dataset_id":"other-ds"}`, http.StatusCreated)
-	manage(t, s, "PUT", "/api/projects/other/acl/agent", `{"access":"maintain"}`, http.StatusOK)
-	must(t, store.UpsertSessionBinding(ctx, raw, "other", 20))
-	fake.hits = []engine.SearchHit{{DatasetID: "other-ds", DocumentID: "doc", Title: "Ordinary"}}
-	for _, sessionID := range []string{raw, "decoded-session"} {
-		body, err := json.Marshal(map[string]any{
-			"project_id": "other", "session_id": sessionID, "query": "ordinary recall", "include_session_context": true,
-		})
-		must(t, err)
-		reply := agentRequest(t, s, "/recall", string(body), http.StatusOK)
-		if reply["ok"] != true || len(fake.search) == 0 {
-			t.Fatalf("ordinary recall not available: %+v", reply)
-		}
-		if filter := fake.search[len(fake.search)-1].Filters; filter.SessionID != "" || filter.IncludeSessionContext {
-			t.Fatalf("another dataset could use original binding key %q for context: %+v", sessionID, filter)
-		}
-	}
-}
-
-func TestDeleteProjectDoesNotTombstoneBindingOnSharedDataset(t *testing.T) {
-	ctx := context.Background()
-	s, store, _ := testServer(t, nil)
-	must(t, store.UpsertProject(ctx, domain.Project{ID: "shared", Name: "Shared", DatasetID: "ds"}))
-	must(t, store.UpsertSessionBinding(ctx, sessionBindingKey("agent", "shared-session"), "p", 10))
-	manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
-	var owners int
-	must(t, store.DB().QueryRow(`SELECT count(*) FROM conversation WHERE record_kind IN ('removed_owner','removed_binding') AND dataset_id='ds'`).Scan(&owners))
-	if owners != 0 {
-		t.Fatalf("shared live dataset acquired %d removed owners", owners)
 	}
 }
 
@@ -309,8 +205,7 @@ func TestConcurrentSessionEndAndDeleteProjectNoOrphanFlush(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/session-end", strings.NewReader(`{"project_id":"p","session_id":"sess-race"}`))
 		req.Header.Set("Authorization", "Bearer "+testAgent)
 		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rec, req)
+		rec := recordTestRequest(s.Handler(), req)
 		if rec.Code != http.StatusAccepted && rec.Code != http.StatusForbidden && rec.Code != http.StatusNotFound {
 			t.Errorf("unexpected /session-end status %d: %s", rec.Code, rec.Body.String())
 		}

@@ -1,16 +1,16 @@
 package profiles
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/engine"
 )
 
 type documentView struct {
@@ -59,12 +59,12 @@ func validJSON(raw string) json.RawMessage {
 	return json.RawMessage("{}")
 }
 
-func (s *Service) view(row domain.UserProfile) profileView {
+func view(row domain.UserProfile, body string) profileView {
 	p := profileView{Source: row.InstanceID, InstanceID: row.InstanceID, Name: sourceNames[row.InstanceID],
 		Kind: row.Kind, Status: row.Status, CanGenerate: canGenerate(row.InstanceID),
 		OperationID: row.OperationID, Method: row.Method, Document: document(row.Document),
 		Previous: document(row.Previous), ContentHash: row.ContentHash, StartedAt: row.StartedAt, UpdatedAt: row.UpdatedAt,
-		Progress: validJSON(row.ProgressJSON), Extra: validJSON(row.ExtraJSON)}
+		Progress: validJSON(row.ProgressJSON), Extra: validJSON(row.ExtraJSON), Body: body}
 	var extra struct {
 		ErrorCode string `json:"error_code"`
 	}
@@ -87,12 +87,9 @@ func (s *Service) list(ctx context.Context) ([]profileView, error) {
 	for _, source := range sources {
 		row, ok := bySource[source]
 		if !ok {
-			row = domain.UserProfile{InstanceID: source, Kind: source, Status: "manual"}
-			if strings.HasPrefix(source, "manual:") {
-				row.Kind = "manual"
-			}
+			row = domain.UserProfile{InstanceID: source, Kind: sourceKind(source), Status: "manual"}
 		}
-		list = append(list, s.view(row))
+		list = append(list, view(row, ""))
 	}
 	return list, nil
 }
@@ -109,11 +106,11 @@ func readInput(w http.ResponseWriter, r *http.Request, optional bool) (profileIn
 	if err != nil {
 		return in, domain.ErrInvalidArgument
 	}
-	input := strings.TrimSpace(string(body))
-	if optional && input == "" {
+	input := bytes.TrimSpace(body)
+	if optional && len(input) == 0 {
 		return in, nil
 	}
-	if !utf8.Valid(body) || input == "" || input[0] != '{' || json.Unmarshal(body, &in) != nil {
+	if !utf8.Valid(body) || len(input) == 0 || input[0] != '{' || json.Unmarshal(body, &in) != nil {
 		return in, domain.ErrInvalidArgument
 	}
 	return in, nil
@@ -126,13 +123,14 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if path == "/api/profiles" || strings.HasPrefix(path, "/api/profiles/") {
 		path = strings.TrimPrefix(path, "/api/profiles")
 	}
+	ctx := r.Context()
 	path = strings.TrimPrefix(path, "/")
 	if path == "" {
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, "GET")
 			return
 		}
-		list, err := s.list(r.Context())
+		list, err := s.list(ctx)
 		writeResult(w, http.StatusOK, map[string]any{"profiles": list, "prompt": s.cfg.Prompt}, err)
 		return
 	}
@@ -143,40 +141,33 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch action {
 	case "":
-		s.serveProfile(w, r, source)
+		switch r.Method {
+		case http.MethodGet:
+			row, body, err := s.Get(ctx, source)
+			writeResult(w, http.StatusOK, view(row, body), err)
+		case http.MethodDelete:
+			writeResult(w, http.StatusOK, map[string]bool{"deleted": true}, s.Delete(ctx, source))
+		default:
+			methodNotAllowed(w, "GET, DELETE")
+		}
 	case "import", "manual", "cancel":
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
 			return
 		}
-		s.serveAction(w, r, source, action)
+		status, payload, err := s.action(w, r, source, action)
+		writeResult(w, status, payload, err)
 	default:
 		writeResult(w, 0, nil, domain.ErrNotFound)
 	}
 }
 
-func (s *Service) serveProfile(w http.ResponseWriter, r *http.Request, source string) {
-	ctx := r.Context()
-	switch r.Method {
-	case http.MethodGet:
-		row, body, err := s.Get(ctx, source)
-		view := s.view(row)
-		view.Body = body
-		writeResult(w, http.StatusOK, view, err)
-	case http.MethodDelete:
-		writeResult(w, http.StatusOK, map[string]bool{"deleted": true}, s.Delete(ctx, source))
-	default:
-		methodNotAllowed(w, "GET, DELETE")
-	}
-}
-
-func (s *Service) serveAction(w http.ResponseWriter, r *http.Request, source, action string) {
-	ctx := r.Context()
+func (s *Service) action(w http.ResponseWriter, r *http.Request, source, action string) (int, any, error) {
 	in, err := readInput(w, r, action != "manual")
 	if err != nil {
-		writeResult(w, 0, nil, err)
-		return
+		return 0, nil, err
 	}
+	ctx := r.Context()
 	switch action {
 	case "import":
 		id, replay, err := s.Import(ctx, source, in.OperationID)
@@ -184,26 +175,19 @@ func (s *Service) serveAction(w http.ResponseWriter, r *http.Request, source, ac
 		if replay {
 			status = http.StatusOK
 		}
-		writeResult(w, status, map[string]any{"operation_id": id, "replayed": replay}, err)
+		return status, map[string]any{"operation_id": id, "replayed": replay}, err
 	case "cancel":
-		writeResult(w, http.StatusOK, map[string]bool{"cancel_requested": true}, s.Cancel(ctx, source, in.OperationID))
-	case "manual":
-		body := in.Body
+		return http.StatusOK, map[string]bool{"cancel_requested": true}, s.Cancel(ctx, source, in.OperationID)
+	default: // manual
+		body := cmp.Or(in.Body, in.Content)
 		if body == nil {
-			body = in.Content
-		}
-		if body == nil {
-			writeResult(w, 0, nil, ErrInvalidDocument)
-			return
+			return 0, nil, ErrInvalidDocument
 		}
 		if err := s.Manual(ctx, source, in.OperationID, *body); err != nil {
-			writeResult(w, 0, nil, err)
-			return
+			return 0, nil, err
 		}
-		row, bodyText, err := s.Get(context.WithoutCancel(ctx), sourceID(source, "manual"))
-		view := s.view(row)
-		view.Body = bodyText
-		writeResult(w, http.StatusOK, view, err)
+		row, text, err := s.Get(context.WithoutCancel(ctx), sourceID(source, "manual"))
+		return http.StatusOK, view(row, text), err
 	}
 }
 
@@ -214,21 +198,15 @@ func methodNotAllowed(w http.ResponseWriter, allow string) {
 
 func writeResult(w http.ResponseWriter, status int, data any, err error) {
 	if err != nil {
-		switch {
-		case errors.Is(err, ErrSaveUnconfirmed):
-			status = http.StatusServiceUnavailable
-		case errors.Is(err, domain.ErrNotFound), errors.Is(err, engine.ErrNotFound):
-			status = http.StatusNotFound
-		case errors.Is(err, domain.ErrConflict), errors.Is(err, ErrImportUnavailable), errors.Is(err, ErrCancelUnavailable), errors.Is(err, context.Canceled):
-			status = http.StatusConflict
-		case errors.Is(err, domain.ErrInvalidArgument), errors.Is(err, ErrInvalidDocument):
-			status = http.StatusBadRequest
-		default:
-			status = http.StatusServiceUnavailable
-		}
-		data = map[string]string{"error_code": errorCode(err)}
+		code, errorStatus := profileError(err)
+		status, data = errorStatus, map[string]string{"error_code": code}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
+}
+
+func marshalJSON(value any) string {
+	raw, _ := json.Marshal(value)
+	return string(raw)
 }

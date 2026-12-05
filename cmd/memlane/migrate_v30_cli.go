@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"io"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -13,8 +12,7 @@ import (
 )
 
 func runMigrateV30(ctx context.Context, args []string, stdout io.Writer) int {
-	flags := flag.NewFlagSet("setup migrate-v30", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := commandFlags("setup migrate-v30", io.Discard)
 	root := flags.String("store-root", "", "")
 	dryRun := flags.Bool("dry-run", false, "")
 	apply := flags.Bool("apply", false, "")

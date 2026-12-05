@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 const v30MessageUser = `coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)`
@@ -31,7 +32,7 @@ func (s unifiedStore) WithReadTx(ctx context.Context, fn func(*sql.Tx) error) er
 	if err != nil {
 		return err
 	}
-	return finishTx(tx, fn)
+	return sqliteutil.FinishTx(tx, fn)
 }
 func (s unifiedStore) VerifyExtensions(ctx context.Context) error {
 	return s.Reader().QueryRowContext(ctx, "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'memlane_health'").Scan(new(int))
@@ -241,12 +242,4 @@ func (e *Engine) v30Delete(ctx context.Context, scope engine.Scope, id string) e
 		_, err := tx.ExecContext(ctx, "UPDATE memories SET lifecycle_state='deleted',updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", stamp, v30SortTSDescKey(stamp), scope.DatasetID, id)
 		return err
 	})
-}
-
-func finishTx(tx *sql.Tx, fn func(*sql.Tx) error) error {
-	defer tx.Rollback()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
 }

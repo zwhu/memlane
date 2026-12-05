@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 //go:embed prompts/*.txt
@@ -116,7 +117,7 @@ func (e *Engine) ConfirmSessionEntryCoverage(ctx context.Context, req engine.Ext
 	if err != nil {
 		return nil, err
 	}
-	return collectRows(rows, func(r *sql.Rows) (id string, err error) { err = r.Scan(&id); return })
+	return sqliteutil.CollectRows(rows, func(r *sql.Rows) (id string, err error) { err = r.Scan(&id); return })
 }
 
 type structuredRun struct {
@@ -364,4 +365,24 @@ func scanRawEntry(rows *sql.Rows) (RawEntryRow, error) {
 		}
 	}
 	return row, err
+}
+
+func authorizeExtractWork(ctx context.Context, req engine.ExtractRequest) error {
+	if req.AuthorizeWork != nil {
+		return req.AuthorizeWork(ctx)
+	}
+	if req.AuthorizeSessionWork != nil {
+		return req.AuthorizeSessionWork(ctx)
+	}
+	return nil
+}
+
+func authorizeExtractResult(ctx context.Context, req engine.ExtractRequest) error {
+	if req.AuthorizeResult != nil {
+		return req.AuthorizeResult(ctx)
+	}
+	if req.AuthorizeSessionResult != nil {
+		return req.AuthorizeSessionResult(ctx)
+	}
+	return authorizeExtractWork(ctx, req)
 }
