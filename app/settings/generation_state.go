@@ -19,44 +19,13 @@ import (
 	"github.com/zwhu/memlane/internal/controlplane"
 )
 
-type GenerationRef = controlplane.GenerationRef
-type GenerationProfile = controlplane.GenerationProfile
-type GenerationRow = controlplane.GenerationRow
-
-type GenerationValidation struct {
-	Phase              string              `json:"phase,omitempty"`
-	FailedPhase        string              `json:"failed_phase,omitempty"`
-	DiagnosticCode     string              `json:"diagnostic_code,omitempty"`
-	DiagnosticStage    string              `json:"diagnostic_stage,omitempty"`
-	NetworkError       string              `json:"network_error,omitempty"`
-	BridgeErrorCode    string              `json:"bridge_error_code,omitempty"`
-	HTTPStatus         int                 `json:"http_status,omitempty"`
-	ProcessExitCode    *int                `json:"process_exit_code,omitempty"`
-	ElapsedMs          float64             `json:"elapsed_ms,omitempty"`
-	DeadlineSeconds    int                 `json:"deadline_seconds,omitempty"`
-	StartedAt          float64             `json:"started_at,omitempty"`
-	AgentDefaults      *AgentModelDefaults `json:"agent_defaults,omitempty"`
-	Reference          *GenerationRef      `json:"reference,omitempty"`
-	Status             string              `json:"status"`
-	Digest             string              `json:"digest"`
-	ErrorCode          string              `json:"error_code"`
-	Plain              bool                `json:"plain_passed"`
-	Schema             bool                `json:"schema_passed"`
-	Quality            bool                `json:"quality_passed"`
-	RegisteredRevision int64               `json:"registered_revision"`
-	StructuredMode     string              `json:"structured_mode"`
-	ModeEvidence       string              `json:"structured_mode_evidence"`
-}
-
-type AgentModelDefaults struct {
-	Model               string `json:"model"`
-	Provider            string `json:"provider"`
-	Source              string `json:"source,omitempty"`
-	ConfigurationSource string `json:"configuration_source,omitempty"`
-	ReasoningEffort     string `json:"reasoning_effort,omitempty"`
-	ThinkingLevel       string `json:"thinking_level,omitempty"`
-	ServiceTier         string `json:"service_tier,omitempty"`
-}
+type (
+	GenerationRef        = controlplane.GenerationRef
+	GenerationProfile    = controlplane.GenerationProfile
+	GenerationRow        = controlplane.GenerationRow
+	GenerationValidation = controlplane.GenerationValidation
+	AgentModelDefaults   = controlplane.AgentModelDefaults
+)
 
 type GenerationDirectory struct {
 	OutputLanguage         string                          `json:"output_language"`

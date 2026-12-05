@@ -19,14 +19,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 )
 
 const (
-	agentReceiptCheckError         = "接入状态暂时无法核对，保留上次结果。"
-	ambiguousConnectionOperation   = "connection_operation_ambiguous_requires_review"
+	agentReceiptCheckError          = "接入状态暂时无法核对，保留上次结果。"
+	ambiguousConnectionOperation    = "connection_operation_ambiguous_requires_review"
 	hookCommandCopyFeedbackDuration = 3 * time.Second
 )
 
@@ -35,57 +34,14 @@ var (
 	agentVersionPattern = regexp.MustCompile(`\b[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\b`)
 )
 
-type ConnectionCapability struct {
-	Available bool   `json:"available"`
-	Verified  bool   `json:"verified"`
-	Condition string `json:"condition"`
-}
-
-type AgentHookError = api.AgentHookError
-type AgentCaptureState = api.AgentCaptureStatus
-
-type AgentConnection struct {
-	NeedsHookRepair            bool                            `json:"needs_hook_repair"`
-	NeedsHookTrust             bool                            `json:"needs_hook_trust,omitempty"`
-	UntrustedHookCount         int                             `json:"untrusted_hook_count,omitempty"`
-	ModifiedHookCount          int                             `json:"modified_hook_count,omitempty"`
-	DisabledHookCount          int                             `json:"disabled_hook_count,omitempty"`
-	UntrustedHookEvents        []string                        `json:"untrusted_hook_events,omitempty"`
-	RepairReason               string                          `json:"repair_reason"`
-	RepairSummary              string                          `json:"repair_summary"`
-	HostVersion                string                          `json:"host_version,omitempty"`
-	Capture                    *AgentCaptureState              `json:"capture,omitempty"`
-	LastHookError              *AgentHookError                 `json:"last_hook_error,omitempty"`
-	ID                         string                          `json:"instance_id"`
-	Kind                       string                          `json:"kind"`
-	Status                     string                          `json:"status"`
-	Detected                   bool                            `json:"detected"`
-	AgentRegistered            bool                            `json:"agent_registered"`
-	NewSessions                int                             `json:"new_sessions"`
-	ErrorCode                  string                          `json:"error_code"`
-	Preview                    *CodexConnectionPreview         `json:"preview"`
-	Capabilities               map[string]ConnectionCapability `json:"capabilities"`
-	Profile                    string                          `json:"profile"`
-	EnvironmentIssue           string                          `json:"environment_issue"`
-	Environments               []AgentEnvironment              `json:"environments"`
-	ReceiptOverdue             bool                            `json:"receipt_overdue"`
-	LastReceiptAt              float64                         `json:"last_receipt_at"`
-	PluginVersion              string                          `json:"plugin_version"`
-	EnvironmentVerified        bool                            `json:"environment_verified"`
-	AwaitingPostUpgradeReceipt bool                            `json:"awaiting_post_upgrade_receipt,omitempty"`
-}
-
-type AgentEnvironment struct {
-	Profile      string `json:"profile"`
-	Source       string `json:"source"`
-	Exists       bool   `json:"exists"`
-	Verification bool   `json:"verification"`
-}
-
-type ConnectionsDirectory struct {
-	Revision    int64             `json:"revision"`
-	Connections []AgentConnection `json:"connections"`
-}
+type (
+	ConnectionCapability = controlplane.ConnectionCapability
+	AgentHookError       = controlplane.AgentHookError
+	AgentCaptureState    = controlplane.AgentCaptureState
+	AgentEnvironment     = controlplane.AgentEnvironment
+	AgentConnection      = controlplane.AgentConnection
+	ConnectionsDirectory = controlplane.ConnectionsDirectory
+)
 
 type IntegrationState struct {
 	HostVersions                                                                                                map[string]string

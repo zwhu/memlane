@@ -25,39 +25,12 @@ const (
 	eventTimeLayout          = "2006/01/02 15:04"
 )
 
-type MonitoredProcess struct {
-	PID          int      `json:"pid"`
-	Alive        *bool    `json:"alive"`
-	RSSBytes     *int64   `json:"rss_bytes"`
-	CPUPercent   *float64 `json:"cpu_percent"`
-	ChildCount   int      `json:"child_count,omitempty"`
-	SelfRSSBytes *int64   `json:"self_rss_bytes,omitempty"`
-}
-
-type DiskMonitorState struct {
-	FreeBytes        int64 `json:"free_bytes"`
-	MinimumFreeBytes int64 `json:"minimum_free_bytes"`
-	StopFreeBytes    int64 `json:"stop_free_bytes"`
-	Low              bool  `json:"low"`
-}
-
-type MonitorHookError struct {
-	InstanceID string  `json:"instance_id"`
-	Kind       string  `json:"kind"`
-	At         float64 `json:"at"`
-	Script     string  `json:"script"`
-	ErrorType  string  `json:"error_type"`
-	Reason     string  `json:"reason"`
-}
-
-type MonitorRecallQueryStats struct {
-	StartedAt    string   `json:"started_at,omitempty"`
-	TotalQueries int      `json:"total_queries"`
-	HitQueries   int      `json:"hit_queries"`
-	EmptyQueries int      `json:"empty_queries"`
-	TotalHits    int      `json:"total_hits"`
-	HitRate      *float64 `json:"hit_rate,omitempty"`
-}
+type (
+	MonitoredProcess        = controlplane.MonitoredProcess
+	DiskMonitorState        = controlplane.DiskMonitorState
+	MonitorHookError        = controlplane.MonitorHookError
+	MonitorRecallQueryStats = controlplane.MonitorRecallQueryStats
+)
 
 type MonitorProjectQueueSummary struct {
 	ProjectID      string `json:"project_id"`

@@ -195,12 +195,7 @@ type CodexConnection struct {
 	Preview *CodexConnectionPreview `json:"preview"`
 }
 
-type CodexConnectionPreview struct {
-	BaselineSHA256  string   `json:"baseline_sha256,omitempty"`
-	ProposedSHA     string   `json:"proposed_sha256"`
-	DisabledPlugins []string `json:"disabled_plugins"`
-	EnabledPlugin   string   `json:"enabled_plugin"`
-}
+type CodexConnectionPreview = controlplane.CodexConnectionPreview
 
 type ProjectControlClient struct {
 	Config ProjectControlConfig
