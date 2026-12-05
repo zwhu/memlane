@@ -167,7 +167,7 @@ func (s *Server) projectTraceSessionIDs(ctx context.Context, projectID, datasetI
 			AND archive_state<>'deleted'
 		) t WHERE NOT EXISTS (
 			SELECT 1 FROM messages other WHERE other.session_id=t.session_id AND other.dataset_id<>?
-			AND (other.receipt_status='saved' OR other.status='processing')
+			AND other.capture_phase IN ('saved','claimed')
 		) AND NOT EXISTS (SELECT 1 FROM messages deleted WHERE deleted.dataset_id=? AND deleted.session_id=t.session_id
 			AND deleted.archive_state='deleted')
 		AND NOT EXISTS (
