@@ -18,229 +18,178 @@ import (
 )
 
 const (
+	diskMinimum                 = 2 << 30
 	doctorCommandTimeout        = 3 * time.Minute
 	doctorHookTrustProbeTimeout = 4 * time.Second
 )
+const unconfiguredProcessingHintFormat = "本机已检测到可用于后台记忆提炼的 %s，但尚未完成登录或未配置默认模型。请先在终端运行对应 CLI 完成登录与默认模型配置，或先进入 Memlane 稍后在设置中改用直连模型 API。"
+const processingHint = "本机尚未检测到可用于后台记忆提炼的 CLI（如 codex、traex、pi、agy），也未配置直连模型 API。对话自动采集仍可先接入，但把对话自动整理成记忆需要安装提炼 CLI 或在桌面端设置中配置直连模型 API。"
 
 func (s *session) doctor() {
-	baseCtx := s.ctx
-	ctx, cancel := context.WithTimeout(baseCtx, doctorCommandTimeout)
+	ctx, cancel := context.WithTimeout(s.ctx, doctorCommandTimeout)
 	defer cancel()
 	s.ctx = ctx
 	s.checkDisk()
 	if !s.loadSelections() {
 		return
 	}
-	id := s.get("operation-id")
 	owner, ok := s.inspectOwner()
 	if ok && s.Environment.StoreMode != "external_readonly" {
-		// Keep the repair identity visible if this owner belongs to an older or
-		// mismatched runtime. A healthy gateway alone cannot clear that condition.
-		if oneOf(owner.State, "stale_runtime", "stale_owner", "mismatch") {
-			s.Daemon.State = owner.State
-		} else {
+		if !oneOf(owner.State, "stale_runtime", "stale_owner", "mismatch") {
 			s.inspectLocal()
 		}
 		if owner.State != "stopped" {
 			s.ownerAdvice(owner)
 		}
 	}
-	ops, opsOK := s.pendingOperations()
-	client := s.liveClient(owner)
 	if s.firstInstall() {
 		var err error
 		s.Generation.InitializationComplete, err = bootstrap.FirstInitializationComplete(s.configPath)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			s.Block(ExitNeedsReview, "initialization_receipt_unavailable")
-		}
+		s.reject(err != nil && !errors.Is(err, os.ErrNotExist), ExitNeedsReview, "initialization_receipt_unavailable")
 		s.Generation.Deferred, err = bootstrap.FirstSetupDeferred(s.configPath)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			s.Block(ExitNeedsReview, "deferred_setup_receipt_unavailable")
-		}
+		s.reject(err != nil && !errors.Is(err, os.ErrNotExist), ExitNeedsReview, "deferred_setup_receipt_unavailable")
 	}
-	var genOK bool
-	controlCoveredHosts := map[string]bool{}
-	if client != nil && s.config.Control.PluginDir != "" {
-		dir, ok := s.readConnectionDirectory(client, false)
-		if ok {
-			s.showConnections(dir)
-			for _, row := range dir.Connections {
-				if !isAgent(row.Kind) {
-					continue
-				}
-				controlCoveredHosts[row.Kind] = true
-				if s.wantsAgent(row.Kind) && s.needsConnectionAdvice(row) {
-					s.connectionOutcome(row, false)
-				}
-			}
-		}
-		genOK = s.generation(client)
-		if opsOK {
-			for _, op := range ops {
-				if op.IsConnection() && (!s.has("agent") || slices.ContainsFunc(s.Connections.Hosts, func(host hostSummary) bool { return host.ID == op.Profile })) {
-					s.pendingAdvice(client, op, dir)
-				}
-			}
-		}
-		if controlplane.ValidOperationID(id) {
-			res, err := client.ConnectionOperation(s.ctx, id)
-			if s.controlOK(err) {
-				s.operation(id)
-				s.Artifacts.ConnectionOperation = receiptSummary(id, res)
-				s.showHookRepairFromReceipt(res)
-			}
-		}
-	} else if client != nil {
-		genOK = s.gatewayGeneration(client)
+	client := s.liveClient(owner)
+	genOK := client == nil
+	if client != nil {
+		_, genOK = s.readGeneration(client)
 	} else if owner.OwnerLocked && oneOf(owner.State, "ready", "stale_runtime") {
 		s.Block(ExitNeedsReview, "control_origin_unavailable")
+	}
+	hosts := s.localHosts()
+	s.describeHosts(hosts, client == nil, genOK)
+	s.inspectHostHooks(hosts)
+	if client != nil {
+		s.attachHookReceipts(client, hosts, false)
 	}
 	if s.has("include-logs") {
 		s.showLogs(owner, client)
 	}
-	hosts := s.localHosts()
-	s.showLocalHosts(hosts, client == nil, client != nil && genOK)
-	s.inspectHostConflicts(hosts)
-	s.inspectHostHookTrust(baseCtx, hosts, controlCoveredHosts)
-	if client != nil && s.config.Control.PluginDir == "" {
-		s.attachHookReceipts(client, hosts, false)
-	}
-	if (client != nil && !genOK) || len(s.Generation.AvailableBridges) > 0 || s.Generation.Active != nil {
-		return
-	}
-	detected := s.Generation.DetectedUnconfiguredCLIs
-	if len(detected) == 0 {
-		s.Generation.RecommendedProcessingCLIs = bootstrap.RecommendedProcessingCLIs()
-		s.Generation.MissingProcessingCLIHint = processingHint
-		return
-	}
-	s.Generation.MissingProcessingCLIHint = fmt.Sprintf(unconfiguredProcessingHintFormat, strings.Join(detected, "、"))
-	for _, rec := range bootstrap.RecommendedProcessingCLIs() {
-		if slices.Contains(detected, rec.Kind) {
-			rec.InstallCommand = ""
-			s.recommendProcessingCLI(rec)
-		}
+	if genOK && len(s.Generation.AvailableBridges) == 0 && s.Generation.Active == nil {
+		s.recommendProcessing()
 	}
 }
 
-func (s *session) needsConnectionAdvice(row controlplane.AgentConnection) bool {
-	if row.NeedsHookRepair || rowNeedsHookTrust(row) || unknownConnection(row.Status) || activationPending(row) {
-		return true
-	}
-	inScope := s.has("agent") || slices.Contains(s.Environment.SelectedAgents, row.Kind) ||
-		s.Environment.StoreMode == "first_install_setup" && row.Detected && captureMonitoredHost(row.Kind)
-	return inScope && (unprepared(row.Status) || oneOf(row.Status, "prepared", "ready_to_activate"))
+func isProcessingCLI(kind string) bool {
+	return oneOf(kind, "codex", "pi", "traex", "antigravity")
 }
 
-func (s *session) gatewayGeneration(client *controlplane.Client) bool {
-	var data struct {
-		State struct {
-			ActiveRevision int64 `json:"active_revision"`
-		} `json:"state"`
-		Profiles []struct {
-			Mode       string `json:"mode"`
-			BridgeKind string `json:"bridge_kind"`
-			Removed    bool   `json:"removed"`
-		} `json:"profiles"`
-	}
-	err := client.Request(s.ctx, "GET", "/api/generation/snapshot", nil, &data)
-	if detail := controlError(err); detail != nil && detail.Status == 404 {
-		return s.generation(client)
-	}
-	if !s.controlOK(err) {
-		return false
-	}
-	if data.State.ActiveRevision > 0 {
-		s.Generation.Active = &generationReference{Revision: data.State.ActiveRevision}
-	}
-	for _, profile := range data.Profiles {
-		if profile.Mode == "agent_bridge" && !profile.Removed && isProcessingCLI(profile.BridgeKind) &&
-			!slices.Contains(s.Generation.AvailableBridges, profile.BridgeKind) {
-			s.Generation.AvailableBridges = append(s.Generation.AvailableBridges, profile.BridgeKind)
-		}
-	}
-	slices.Sort(s.Generation.AvailableBridges)
-	return true
-}
-
-func (s *session) inspectHostConflicts(hosts []agents.DetectedHost) {
+func (s *session) describeHosts(hosts []agents.DetectedHost, offline, genOK bool) {
+	seen := map[string]bool{}
+	g := &s.Generation
 	for _, host := range hosts {
-		if !host.Detected || hooks.CanonicalHost(host.Kind) == "" || !filepath.IsAbs(host.ProfileDir) ||
-			!s.wantsAgent(host.Kind) {
+		kind := host.Kind
+		if seen[kind] || !isAgent(kind) {
+			continue
+		}
+		seen[kind] = true
+		if host.Detected && host.SupportsProcessingCLI && host.Executable != "" && isProcessingCLI(kind) {
+			if offline {
+				g.AvailableBridges = append(g.AvailableBridges, kind)
+			} else if genOK && !slices.Contains(g.AvailableBridges, kind) {
+				g.DetectedUnconfiguredCLIs = append(g.DetectedUnconfiguredCLIs, kind)
+			}
+		}
+		if s.wantsAgent(kind) {
+			s.Connections.Hosts = append(s.Connections.Hosts, hostSummary{Kind: kind, Detected: host.Detected})
+		}
+	}
+	slices.Sort(g.AvailableBridges)
+	slices.Sort(g.DetectedUnconfiguredCLIs)
+}
+
+func (s *session) recommendProcessing() {
+	g := &s.Generation
+	g.MissingProcessingCLIHint = processingHint
+	detected := g.DetectedUnconfiguredCLIs
+	if len(detected) > 0 {
+		g.MissingProcessingCLIHint = fmt.Sprintf(unconfiguredProcessingHintFormat, strings.Join(detected, "、"))
+	}
+	for _, rec := range bootstrap.RecommendedProcessingCLIs() {
+		if len(detected) == 0 || slices.Contains(detected, rec.Kind) {
+			if len(detected) > 0 {
+				rec.InstallCommand = ""
+			}
+			g.RecommendedProcessingCLIs = append(g.RecommendedProcessingCLIs, rec)
+		}
+	}
+}
+
+func (s *session) inspectHostHooks(hosts []agents.DetectedHost) {
+	summaries := s.Connections.Hosts
+	trust := make([]agents.HostHookTrustReport, len(summaries))
+	var probes sync.WaitGroup
+	for i, summary := range summaries {
+		host, found := findHost(hosts, func(h agents.DetectedHost) bool {
+			return h.Kind == summary.Kind && h.Detected && filepath.IsAbs(h.ProfileDir)
+		})
+		if !found || hooks.CanonicalHost(host.Kind) == "" {
 			continue
 		}
 		report, err := s.ScanConflictsFn(host, s.hookConflictPolicyFor(host))
-		if err != nil {
-			s.Block(ExitNeedsReview, "connection_config_unreadable")
+		if s.reject(err != nil, ExitNeedsReview, "connection_config_unreadable") {
 			continue
 		}
 		if report.Blocked {
-			s.showHookConflict(host, &report)
+			s.showHookConflict()
 			continue
 		}
-		if len(report.ManagedLegacy) == 0 {
-			continue
-		}
-		// Current managed entries also carry the Memlane marker.
-		opts, ok := s.hostHookOptions(host)
-		if ok {
-			result, err := s.InstallHostConfigFn(opts)
-			if result.Blocked || errors.Is(err, hooks.ErrConflictBlocked) {
-				s.showHookConflict(host, result.Conflicts)
+		if len(report.ManagedLegacy) > 0 {
+			opts, ok := s.hostHookOptions(host)
+			repair := !ok
+			if ok {
+				result, err := s.InstallHostConfigFn(opts)
+				if !s.hookResultOK(result, err) {
+					continue
+				}
+				repair = len(result.Previews) != 0
+			}
+			if repair {
+				summaries[i].NeedsHookRepair = true
+				s.Block(ExitActionRequired, "hook_repair_required")
+				if host.Kind == agents.HostTraeIDE {
+					s.action(readOnly, "repair", "trae-hooks", "--dry-run")
+				} else {
+					s.action(readOnly, "connect", "--agent", host.Kind, "--dry-run")
+				}
 				continue
 			}
-			if err == nil && len(result.Previews) == 0 {
-				continue
-			}
 		}
-		for i := range s.Connections.Hosts {
-			if s.Connections.Hosts[i].Kind == host.Kind {
-				s.Connections.Hosts[i].NeedsHookRepair = true
-			}
+		files, _ := agents.HookTrustConfigFiles(host.Kind, host.ProfileDir)
+		if supportsHookTrust(host.Kind) && agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, files, s.hookBinaryPath(host)) {
+			probes.Go(func() {
+				ctx, cancel := context.WithTimeout(s.ctx, doctorHookTrustProbeTimeout)
+				defer cancel()
+				trust[i] = s.probeHookTrust(ctx, host, files)
+			})
 		}
-		s.Block(ExitActionRequired, "hook_repair_required")
-		if host.Kind != agents.HostTraeIDE {
-			s.action(readOnly, "connect", "--agent", host.Kind, "--dry-run")
-			continue
+	}
+	probes.Wait()
+	for i, report := range trust {
+		if report.NeedsTrust() {
+			summaries[i].recordHookTrust(report)
+			s.hookTrustAdvice(summaries[i].Kind)
 		}
-		s.action(readOnly, "repair", "trae-hooks", "--dry-run")
 	}
 }
 
-func (s *session) inspectHostHookTrust(baseCtx context.Context, hosts []agents.DetectedHost, controlCovered map[string]bool) {
-	reports := make([]agents.HostHookTrustReport, len(hosts))
-	var wg sync.WaitGroup
-	for i, host := range hosts {
-		if !host.Detected || !supportsHookTrust(host.Kind) || !filepath.IsAbs(host.ProfileDir) ||
-			!s.wantsAgent(host.Kind) || controlCovered[host.Kind] {
-			continue
-		}
-		if slices.ContainsFunc(s.Connections.Hosts, func(h hostSummary) bool {
-			return h.Kind == host.Kind && (h.NeedsHookRepair || h.NeedsHookTrust)
-		}) {
-			continue
-		}
-		hookPaths, _ := agents.HookTrustConfigFiles(host.Kind, host.ProfileDir)
-		if !agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, hookPaths, s.hookBinaryPath(host)) {
-			continue
-		}
-		wg.Go(func() {
-			probeCtx, cancel := context.WithTimeout(baseCtx, doctorHookTrustProbeTimeout)
-			defer cancel()
-			reports[i] = s.probeHookTrust(probeCtx, host, hookPaths)
-		})
+func (s *session) showLogs(owner bootstrap.OwnerRuntimeStatus, client *controlplane.Client) {
+	var lines []string
+	var err error
+	switch {
+	case client != nil:
+		var res controlplane.ServiceMonitorSnapshot
+		res, err = client.RuntimeMonitor(s.ctx, true)
+		lines = res.LogTail
+	case owner.State == "stopped" && s.firstInstall():
+		lines, err = s.ReadLogTailFn(filepath.Join(filepath.Dir(s.configPath), "runtime-logs", "launcher.log"), 50, 64<<10)
 	}
-	wg.Wait()
-
-	for i, report := range reports {
-		if !report.NeedsTrust() {
-			continue
+	if err != nil {
+		return
+	}
+	for _, line := range lines[max(0, len(lines)-50):] {
+		if safe := SanitizeLogLine(line, s.HomeDir); safe != "" {
+			s.Artifacts.LogTail = append(s.Artifacts.LogTail, safe)
 		}
-		for j := range s.Connections.Hosts {
-			if s.Connections.Hosts[j].Kind == hosts[i].Kind {
-				s.Connections.Hosts[j].recordHookTrust(report)
-			}
-		}
-		s.hookTrustAdvice(hosts[i].Kind, report.UntrustedCount, report.ModifiedCount, report.DisabledCount)
 	}
 }

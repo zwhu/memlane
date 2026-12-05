@@ -25,10 +25,10 @@ import (
 )
 
 const (
-	testAgent     = "trae_ide"
-	testInstance  = "trae_ide-0123456789abcdef01234567"
-	testOperation = "ui-cli-retained"
-	testToken     = "fixture-management-token-1234567890"
+	testAgent    = "trae_ide"
+	testInstance = "trae_ide-0123456789abcdef01234567"
+
+	testToken = "fixture-management-token-1234567890"
 )
 
 var testSHA = strings.Repeat("a", 64)
@@ -36,29 +36,21 @@ var testSHA = strings.Repeat("a", 64)
 var testFingerprint = strings.Repeat("f", 64)
 
 type fixture struct {
-	t                              *testing.T
-	r                              Runner
-	base, root, config, store, ops string
-	assets                         fs.FS
-	owner                          bootstrap.OwnerRuntimeStatus
-	doc                            runtimeConfig
-	plan                           bootstrap.Plan
-	row                            controlplane.AgentConnection
-	writes                         int
-	revision                       int64
-	handler                        func(*http.Request, requestBody) (*http.Response, error)
+	t                         *testing.T
+	r                         Runner
+	base, root, config, store string
+	assets                    fs.FS
+	owner                     bootstrap.OwnerRuntimeStatus
+	doc                       runtimeConfig
+	plan                      bootstrap.Plan
+	row                       controlplane.AgentConnection
+	writes                    int
+	revision                  int64
+	handler                   func(*http.Request, requestBody) (*http.Response, error)
 }
 
 type requestBody struct {
-	DryRun      bool   `json:"dry_run"`
-	OperationID string `json:"operation_id"`
-	Revision    int64  `json:"expected_revision"`
-	ProposedSHA string `json:"proposed_sha256"`
-	ReviewedSHA string `json:"reviewed_sha"`
-	Profile     string `json:"profile"`
-	Kind        string `json:"kind"`
-	InstanceID  string `json:"instance_id"`
-	Action      string `json:"action"`
+	ID string `json:"id"`
 }
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -78,10 +70,9 @@ func newFixture(t *testing.T) *fixture {
 	f.doc = runtimeConfig{
 		First:     &bootstrap.FirstInstallation{Schema: 1, StoreID: strings.Repeat("a", 32), Setup: true},
 		StoreRoot: f.store, GatewayURL: origin,
-		OwnerTokenFile: filepath.Join(f.store, "owner.token"), GenerationFile: filepath.Join(f.store, "generation.json"),
-		Control: controlplane.Config{URL: origin, PluginDir: filepath.Join(base, "legacy"), ManagementTokenFile: filepath.Join(f.store, "management.token")},
+		OwnerTokenFile: filepath.Join(f.store, "owner.token"),
+		Control:        controlplane.Config{URL: origin, ManagementTokenFile: filepath.Join(f.store, "management.token")},
 	}
-	f.ops = controlplane.OperationsDir(f.doc.GenerationFile, f.doc.Control.ManagementTokenFile)
 	f.writeConfig()
 	writeJSON(t, filepath.Join(f.store, "store-identity.json"), bootstrap.StoreReceipt{
 		Schema: 1, StoreID: f.doc.First.StoreID, OwnerID: "owner", KeyID: "key", SourceCommit: "native", StorageInitialized: true,
@@ -139,27 +130,22 @@ func (f *fixture) transport(send transportFunc) {
 	}
 }
 
-func (f *fixture) recordOperation(op controlplane.UIOperation) {
-	f.t.Helper()
-	_, err := controlplane.RecordUIOperation(f.ops, op)
-	requireNoError(f.t, err)
-}
-
 func (f *fixture) writeConfig() {
 	f.t.Helper()
 	writeJSON(f.t, f.config, struct {
 		runtimeConfig
 		GenerationMode string `json:"generation_mode"`
-	}{f.doc, "unconfigured"})
+		GenerationFile string `json:"generation_file"`
+	}{f.doc, "unconfigured", filepath.Join(f.store, "generation.json")})
 }
 
-func (f *fixture) command(want int, args ...string) envelope {
+func (f *fixture) command(want int, args ...string) Envelope {
 	f.t.Helper()
-	return f.rawCommand(want, args).envelope
+	return f.rawCommand(want, args).Envelope
 }
 
 type commandOutput struct {
-	envelope
+	Envelope
 	raw string
 }
 
@@ -169,13 +155,13 @@ func (f *fixture) rawCommand(want int, args []string) commandOutput {
 	handled, got := f.r.DispatchIO(context.Background(), args, f.assets, "", &stdout, &stderr)
 	failIf(f.t, !handled || got != want || stderr.Len() != 0, "%v: handled=%v exit=%d (want %d) stderr=%q stdout=%s", args, handled, got, want, &stderr, &stdout)
 	raw := stdout.String()
-	var e envelope
+	var e Envelope
 	if err := json.Unmarshal(stdout.Bytes(), &e); err != nil {
 		f.t.Fatalf("%v: invalid envelope: %v (%s)", args, err, raw)
 	}
 	failIf(f.t, e.ExitCode != want || e.Status != statuses[want] || e.OK != (want == 0) || e.SchemaVersion != 1, "%v: inconsistent envelope: %+v", args, e)
 	failIf(f.t, e.Blockers == nil || e.NextActions == nil || e.HumanSteps == nil || e.Environment.SelectedAgents == nil || e.Components.Items == nil ||
-		e.Connections.Pending == nil || e.Connections.Hosts == nil || e.Generation.AvailableBridges == nil || e.Generation.RecommendedProcessingCLIs == nil, "%v: null slice in envelope", args)
+		e.Connections.Hosts == nil || e.Generation.AvailableBridges == nil || e.Generation.RecommendedProcessingCLIs == nil, "%v: null slice in envelope", args)
 	return commandOutput{e, raw}
 }
 
@@ -213,7 +199,7 @@ func (f *fixture) request(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 	}
-	if req.Method != http.MethodGet && !body.DryRun {
+	if req.Method != http.MethodGet {
 		f.writes++
 	}
 	if f.handler != nil {
@@ -222,30 +208,16 @@ func (f *fixture) request(req *http.Request) (*http.Response, error) {
 		}
 	}
 	switch {
-	case req.URL.Path == "/v1/connections":
+	case req.URL.Path == "/api/connections":
 		return response(200, controlplane.ConnectionsDirectory{Revision: f.revision, Connections: []controlplane.AgentConnection{f.row}})
-	case strings.HasSuffix(req.URL.Path, "/preview"):
-		return response(200, controlplane.ConnectionPreview{Revision: f.revision, ProposedSHA256: testSHA})
-	case strings.HasSuffix(req.URL.Path, "/reconcile") && body.DryRun:
-		return response(200, controlplane.ConnectionOperationReceipt{Recorded: true, Status: "unknown", Reconcilable: true, Phase: "pre_mutation"})
-	case strings.HasSuffix(req.URL.Path, "/repair-trae-hooks") && body.DryRun:
-		return response(200, controlplane.TraeHooksRepairResult{Revision: f.revision, ReviewedSHA: testSHA, NeedsHookRepair: true, Repairable: true})
-	case strings.HasPrefix(req.URL.Path, "/v1/connections/operations/") && req.Method == http.MethodGet:
-		return response(200, controlplane.ConnectionOperationReceipt{Recorded: true, InstanceID: f.row.ID, Action: "activate"})
-	case req.URL.Path == "/v1/generation/snapshot":
-		return response(200, controlplane.GenerationDirectory{})
+	case req.URL.Path == "/api/generation/snapshot":
+		return response(200, generationSnapshot{})
+
 	}
 	return response(500, map[string]string{"code": "unexpected_mock_request"})
 }
 
-func (f *fixture) pending() {
-	f.t.Helper()
-	f.recordOperation(controlplane.UIOperation{
-		Kind: "connection_activate", Operation: testOperation, Profile: testInstance, Revision: f.revision,
-	})
-}
-
-func hasBlocker(e envelope, code string) bool {
+func hasBlocker(e Envelope, code string) bool {
 	for _, item := range e.Blockers {
 		if item.Code == code {
 			return true
@@ -291,7 +263,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 			args = append([]string{"--cli"}, args...)
 		}
 		res := f.rawCommand(ExitFatal, args)
-		failIf(t, !hasBlocker(res.envelope, "secret_input_forbidden") || strings.Contains(res.raw, "foo") || strings.Contains(res.raw, "bar"), "secret rejection failed for %v", args[:1])
+		failIf(t, !hasBlocker(res.Envelope, "secret_input_forbidden") || strings.Contains(res.raw, "foo") || strings.Contains(res.raw, "bar"), "secret rejection failed for %v", args[:1])
 	}
 	f.r.Environ = func(name string) string {
 		if name == "MEMLANE_API_KEY" {
@@ -307,7 +279,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 		return ""
 	}
 	for _, args := range [][]string{{"doctor"}, {"--cli", "doctor", "--json"}} {
-		e := f.command(ExitActionRequired, args...)
+		e := f.command(ExitOK, args...)
 		failIf(t, e.Environment.StoreMode != "first_install_setup" || len(e.Generation.RecommendedProcessingCLIs) == 0 ||
 			!strings.Contains(e.Generation.MissingProcessingCLIHint, "记忆") || strings.Contains(e.Generation.MissingProcessingCLIHint, "知识"), "unexpected doctor data: %+v %+v", e.Environment, e.Generation)
 	}
@@ -316,7 +288,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 	e := f.command(ExitOK, "doctor", "--config", dev)
 	failIf(t, e.Environment.StoreMode != "external_readonly", "expected external config, got %+v", e.Environment)
 	for _, args := range [][]string{
-		{"start", "--json"}, {"connect", "--apply", "--agent", "codex", "--phase", "prepare"},
+		{"start", "--json"}, {"connect", "--apply", "--agent", "codex", "--reviewed-sha", testSHA},
 		{"repair", "stale-owner", "--apply"}, {"stop", "--apply", "--owner-fingerprint", testFingerprint},
 	} {
 		e := f.command(ExitFatal, append(args, "--config", dev)...)
@@ -351,7 +323,6 @@ func TestConfigPathSafetyAndBundleVersion(t *testing.T) {
 
 func TestTier0StrictlyReadOnly(t *testing.T) {
 	f := newFixture(t)
-	f.pending()
 	writeFile(t, filepath.Join(f.store, "catalog.sqlite3"), []byte("SQLite format 3\x00"))
 	writeJSON(t, filepath.Join(f.store, "registry.json"), map[string]int64{"revision": f.revision})
 	writeFile(t, filepath.Join(f.base, "runtime-logs", "launcher.log"), []byte("starting\nready\n"))
@@ -390,10 +361,9 @@ func TestTier0StrictlyReadOnly(t *testing.T) {
 		code int
 		args []string
 	}{
-		{ExitActionRequired, []string{"doctor", "--json"}},
+		{ExitOK, []string{"doctor", "--json"}},
 		{ExitActionRequired, []string{"connect", "--agent", testAgent, "--dry-run", "--json"}},
 		{ExitOK, []string{"repair", "stale-daemon", "--dry-run", "--json"}},
-		{ExitActionRequired, []string{"repair", "pending-ops", "--dry-run", "--json"}},
 		{ExitActionRequired, []string{"repair", "--json", "trae-hooks", "--dry-run"}},
 		{ExitInProgressOrBusy, []string{"repair", "stale-owner", "--dry-run", "--json"}},
 		{ExitOK, []string{"verify", "--stage", "setup", "--expect-runtime-current", "--json"}},
@@ -438,10 +408,10 @@ func TestCLIOutputNeverLeaksSecrets(t *testing.T) {
 		code int
 		args []string
 	}{
-		{ExitPreflightBlocked, []string{"doctor", "--include-logs", "--operation-id", testOperation}},
-		{ExitPreflightBlocked, []string{"connect", "--agent", testAgent}},
-		{ExitPreflightBlocked, []string{"repair", "trae-hooks"}},
-		{ExitPreflightBlocked, []string{"verify", "--stage", "connection"}},
+		{ExitPreflightBlocked, []string{"doctor", "--include-logs"}},
+		{ExitActionRequired, []string{"connect", "--agent", testAgent}},
+		{ExitActionRequired, []string{"repair", "trae-hooks"}},
+		{ExitActionRequired, []string{"verify", "--stage", "connection"}},
 		{ExitOK, []string{"verify", "--stage", "components"}},
 		{ExitActionRequired, []string{"stop"}},
 	} {
@@ -465,11 +435,11 @@ func TestSafePathCanonicalizesMacOSSystemAliases(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(temp) })
 	canonical, err := filepath.EvalSymlinks(temp)
 	requireNoError(t, err)
-	if got, err := resolveSafePath(filepath.Join(temp, "components")); err != nil || got != filepath.Join(canonical, "components") {
+	if got, err := ResolveSafePath(filepath.Join(temp, "components")); err != nil || got != filepath.Join(canonical, "components") {
 		t.Fatalf("system temporary directory resolved to %q: %v", got, err)
 	}
 	if runtime.GOOS == "darwin" {
-		if got, err := resolveSafePath("/var/folders"); err != nil || got != "/private/var/folders" {
+		if got, err := ResolveSafePath("/var/folders"); err != nil || got != "/private/var/folders" {
 			t.Fatalf("system var resolved to %q: %v", got, err)
 		}
 	}
@@ -483,7 +453,7 @@ func TestSafePathCanonicalizesMacOSSystemAliases(t *testing.T) {
 		e := f.command(ExitFatal, "doctor", "--component-root", bad)
 		failIf(t, !hasBlocker(e, "unsafe_local_path"), "missing unsafe path blocker: %+v", e)
 	}
-	if _, err := resolveSafePath(temp + "/nul\x00"); !errors.Is(err, errUnsafePath) {
+	if _, err := ResolveSafePath(temp + "/nul\x00"); !errors.Is(err, errUnsafePath) {
 		t.Fatalf("NUL was not rejected: %v", err)
 	}
 }
@@ -506,12 +476,6 @@ func (f *fixture) markCaptureHealthy() {
 	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
 }
 
-func (f *fixture) useLocalConnections() {
-	f.t.Helper()
-	f.doc.Control.PluginDir = ""
-	f.writeConfig()
-}
-
 func (f *fixture) detectHosts(hosts ...agents.DetectedHost) {
 	f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost { return hosts }
 }
@@ -524,8 +488,8 @@ func localGenerationResponse(req *http.Request, _ requestBody) (*http.Response, 
 }
 
 func localConnectionResponses(req *http.Request, body requestBody) (*http.Response, error) {
-	if req.URL.Path == "/api/agents" {
-		return response(200, map[string]any{"registered_agents": []any{}})
+	if req.URL.Path == "/api/agents" && req.Method == http.MethodPost {
+		return response(201, map[string]string{"id": body.ID})
 	}
 	return localGenerationResponse(req, body)
 }
@@ -553,5 +517,25 @@ func onlyEnv(key, value string) func(string) string {
 			return value
 		}
 		return ""
+	}
+}
+
+func TestSanitizeString(t *testing.T) {
+	home := "/Users/example"
+	for _, test := range []struct{ input, want string }{
+		{home + "/config", "~/config"},
+		{"reading " + home + "/config", "reading ~/config"},
+		{"read " + home + "/.local/session.json", "read ~[redacted-local-path]"},
+		{"file owner.token", "[redacted-private-content]"},
+		{"file management.token", "[redacted-private-content]"},
+		{"x-api-key: value", "[redacted-private-content]"},
+		{"secret fixture-value", "secret [redacted]"},
+	} {
+		if got := SanitizeString(test.input, home, "fixture-value"); got != test.want {
+			t.Errorf("SanitizeString(%q) = %q, want %q", test.input, got, test.want)
+		}
+	}
+	if got := SanitizeLogLine("unknown fixture-value", home, "fixture-value"); got != "[redacted-log-line]" {
+		t.Fatalf("unexpected log output %q", got)
 	}
 }
