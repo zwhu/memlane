@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/zwhu/memlane/app/shell"
@@ -27,6 +28,7 @@ type Host struct {
 	page             *mygo.Page
 	pageReady        chan struct{}
 	epoch            uint64
+	renderedEpoch    uint64
 	frame            map[string]any
 	ready            bool
 	nodes            map[string]json.RawMessage
@@ -205,8 +207,16 @@ func ValidateFSAssets(assetsFS fs.FS) (map[string][]byte, error) {
 	})
 }
 
+const officialGraphURL = "memlanegraph://graph/index.html"
+
 func (g *Host) Attach(win *mygo.Window, selected func(json.RawMessage)) error {
-	v, e := win.NewWebView(mygo.WebViewOptions{URL: "about:blank", BackgroundColor: "#0E1526"})
+	v, e := win.NewWebView(mygo.WebViewOptions{
+		URL:             "",
+		BackgroundColor: "#0E1526",
+		Page: mygo.PageOptions{
+			BackgroundThrottling: mygo.ThrottlingOff,
+		},
+	})
 	if e != nil {
 		return e
 	}
@@ -218,11 +228,87 @@ func (g *Host) Attach(win *mygo.Window, selected func(json.RawMessage)) error {
 	close(g.pageReady)
 
 	v.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
-		if e.URL != "memlanegraph://graph/index.html" {
+		if e.URL != officialGraphURL {
 			e.PreventDefault()
 		}
 	})
-	return v.Page().LoadURL("memlanegraph://graph/index.html")
+	v.Page().OnDidFinishLoad(func() {
+		g.scheduleReadyRecovery()
+	})
+	v.Page().OnDidFailLoad(func(loadErr *mygo.LoadError) {
+		if loadErr == nil || loadErr.Code == -999 || loadErr.URL != officialGraphURL {
+			return
+		}
+		g.reportAsyncError(fmt.Errorf("官方图页面加载失败: %s", loadErr.Description))
+	})
+	v.Page().OnRenderProcessGone(func(_ string) {
+		g.handleRenderProcessGone()
+	})
+	return v.Page().LoadURL(officialGraphURL)
+}
+
+func (g *Host) scheduleReadyRecovery() {
+	if g.update == nil {
+		return
+	}
+	g.update(func() {
+		if g.closed || g.ready || g.eval == nil {
+			return
+		}
+		if !g.testTransport && (g.page == nil || g.page.URL() != officialGraphURL) {
+			return
+		}
+		eval, update := g.eval, g.update
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			val, err := eval(ctx, "Boolean(window.memlaneOfficialGraph)")
+			if err != nil {
+				return
+			}
+			if ok, _ := val.(bool); !ok {
+				return
+			}
+			update(func() {
+				if g.closed || g.ready {
+					return
+				}
+				g.ready = true
+				_ = g.Flush(context.Background())
+			})
+		}()
+	})
+}
+
+func (g *Host) reportAsyncError(err error) {
+	if err == nil || g.update == nil {
+		return
+	}
+	g.update(func() {
+		if g.closed || g.onRenderError == nil {
+			return
+		}
+		g.onRenderError(err)
+	})
+}
+
+func (g *Host) handleRenderProcessGone() {
+	if g.update == nil {
+		return
+	}
+	g.update(func() {
+		if g.closed {
+			return
+		}
+		g.ready = false
+		g.renderedEpoch = 0
+		if g.renderCancel != nil {
+			g.renderCancel()
+		}
+		if g.page != nil {
+			_ = g.page.LoadURL(officialGraphURL)
+		}
+	})
 }
 
 func (g *Host) Close() {
@@ -264,6 +350,7 @@ func (g *Host) Clear() {
 		return
 	}
 	g.epoch++
+	g.renderedEpoch = 0
 	g.frame, g.nodes = nil, nil
 	_ = g.Flush(context.Background())
 }
@@ -289,6 +376,9 @@ func (g *Host) ApplyParsed(p shell.ProjectRef, dataset string, data Payload, tic
 	}
 	if g.frame != nil && g.project == p.ID && g.dataset == dataset {
 		if previous, ok := g.frame["payload"].(json.RawMessage); ok && bytes.Equal(previous, raw) {
+			if g.ready && !g.rendering && g.renderedEpoch != g.epoch {
+				return g.Flush(context.Background())
+			}
 			return nil // Same official data: preserve the canvas, camera and selection.
 		}
 	}

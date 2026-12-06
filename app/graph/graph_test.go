@@ -330,6 +330,71 @@ func TestGraphViewRendersBothAppearances(t *testing.T) {
 	}
 }
 
+func TestHostReadyRecoveryRejectedApplyAndRetryFlush(t *testing.T) {
+	ctx := context.Background()
+	updates := make(chan func(), 16)
+	scripts := make(chan string, 16)
+	var evalResult any = true
+	var evalErr error
+	host := NewTestHost(func(fn func()) { updates <- fn }, func(_ context.Context, js string) (any, error) {
+		scripts <- js
+		return evalResult, evalErr
+	})
+	host.ready = false // Simulate missed OfficialGraph.Ready bridge call.
+	t.Cleanup(host.Close)
+
+	var renderErrors []error
+	host.SetOnRenderError(func(err error) { renderErrors = append(renderErrors, err) })
+
+	project := shell.ProjectRef{ID: "p"}
+	raw := json.RawMessage(`{"nodes":[{"id":"a","stage":"entity"}],"links":[],"color_maps":{"node_set":{}}}`)
+	req(t, host.ApplyRaw(ctx, project, "ds", raw, nil) == nil, "ApplyRaw failed before ready")
+	req(t, len(scripts) == 0, "flushed before ready")
+
+	// scheduleReadyRecovery probes Boolean(window.memlaneOfficialGraph) and flushes the queued frame.
+	host.scheduleReadyRecovery()
+	awaitGraph(t, updates)()
+	probe := awaitGraph(t, scripts)
+	reqf(t, probe == "Boolean(window.memlaneOfficialGraph)", "unexpected ready probe: %s", probe)
+	awaitGraph(t, updates)()
+	applied := awaitGraph(t, scripts)
+	reqf(t, strings.Contains(applied, "window.memlaneOfficialGraph.apply("), "recovery did not flush frame: %s", applied)
+	awaitGraph(t, updates)()
+	req(t, host.ready && host.renderedEpoch == host.Epoch() && len(renderErrors) == 0, "recovery did not record rendered epoch")
+
+	// Rejected apply (JS returns false) surfaces an error and allows identical-payload retry to re-flush.
+	evalResult = false
+	changed := json.RawMessage(`{"nodes":[{"id":"a","stage":"entity"},{"id":"b","stage":"entity"}],"links":[],"color_maps":{"node_set":{}}}`)
+	req(t, host.ApplyRaw(ctx, project, "ds", changed, nil) == nil, "ApplyRaw changed failed")
+	awaitGraph(t, scripts)
+	awaitGraph(t, updates)()
+	reqf(t, len(renderErrors) == 1 && host.renderedEpoch != host.Epoch(), "rejected apply was not reported: errs=%v rendered=%d epoch=%d", renderErrors, host.renderedEpoch, host.Epoch())
+
+	// Retrying with the same payload now re-flushes because renderedEpoch != epoch, without bumping epoch.
+	evalResult = true
+	prevEpoch := host.Epoch()
+	req(t, host.ApplyRaw(ctx, project, "ds", changed, nil) == nil, "retry ApplyRaw failed")
+	reqf(t, host.Epoch() == prevEpoch, "retry unexpectedly bumped epoch")
+	retryScript := awaitGraph(t, scripts)
+	reqf(t, strings.Contains(retryScript, "window.memlaneOfficialGraph.apply("), "retry did not re-flush: %s", retryScript)
+	awaitGraph(t, updates)()
+	reqf(t, host.renderedEpoch == prevEpoch, "retry did not mark renderedEpoch")
+
+	// Process termination resets ready/renderedEpoch so reload re-handshakes cleanly.
+	host.handleRenderProcessGone()
+	awaitGraph(t, updates)()
+	req(t, !host.ready && host.renderedEpoch == 0, "render process gone did not reset ready state")
+
+	// Async load errors report while open and are dropped after Close.
+	host.reportAsyncError(fmt.Errorf("load failed"))
+	awaitGraph(t, updates)()
+	reqf(t, len(renderErrors) == 2, "async error not reported: %v", renderErrors)
+	host.Close()
+	host.reportAsyncError(fmt.Errorf("after close"))
+	awaitGraph(t, updates)()
+	reqf(t, len(renderErrors) == 2, "closed host reported error: %v", renderErrors)
+}
+
 func req(t *testing.T, cond bool, args ...any) {
 	t.Helper()
 	if !cond {

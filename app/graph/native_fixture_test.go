@@ -130,3 +130,80 @@ func TestNativeFrozenGraphFixturePayloadParity(t *testing.T) {
 		reqf(t, wire.ColorMaps["node_set"]["architecture"] == "#4F86C6", "%s missing color_maps.node_set.architecture: %+v", name, wire.ColorMaps)
 	}
 }
+
+func TestNativeEngineMinimalPayloadNormalization(t *testing.T) {
+	// Matches core/engine/native/v30_search.go wire output: Properties and ColorMaps are nil.
+	resp := api.GraphResponse{
+		OK:        true,
+		DatasetID: "ds-native-real",
+		Nodes: []api.GraphNode{
+			{ID: "n1", Label: "memlane", Type: "project"},
+			{ID: "n2", Label: "MyGo", Type: "technology"},
+			{ID: "n3", Label: "本地网关", Type: "component"},
+			{ID: "doc1", Label: "设计文档", Type: "Document"},
+			{ID: "ns1", Label: "custom-set", Type: "NodeSet"},
+		},
+		Edges: []api.GraphEdge{
+			{ID: "e1", Source: "n1", Target: "n2", Relationship: "uses_native_ui", Label: "使用 MyGo"},
+			{ID: "e2", Source: "n1", Target: "n3", Relationship: "accesses_via", Label: "经由本地网关"},
+			{ID: "e3", Source: "n1", Target: "doc1", Relationship: "sourced_from", Label: "来自文档"},
+		},
+	}
+
+	payload, err := NormalizeGraphResponse(resp)
+	reqf(t, err == nil, "NormalizeGraphResponse minimal native failed: %v", err)
+
+	raw, err := payload.MarshalJSON()
+	reqf(t, err == nil, "MarshalJSON failed: %v", err)
+
+	var wire struct {
+		Nodes     []map[string]any          `json:"nodes"`
+		Links     []map[string]any          `json:"links"`
+		ColorMaps map[string]map[string]any `json:"color_maps"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatalf("unmarshal normalized wire: %v", err)
+	}
+
+	byID := map[string]map[string]any{}
+	for _, n := range wire.Nodes {
+		byID[n["id"].(string)] = n
+	}
+
+	// Native entities get stage="entity", entity_type, belongs_to_set, and degree importance.
+	for _, tc := range []struct {
+		id         string
+		wantType   string
+		wantDegree float64
+	}{
+		{"n1", "project", 3},
+		{"n2", "technology", 1},
+		{"n3", "component", 1},
+	} {
+		n := byID[tc.id]
+		reqf(t, n["stage"] == "entity", "node %s stage=%v want entity", tc.id, n["stage"])
+		reqf(t, n["entity_type"] == tc.wantType, "node %s entity_type=%v want %s", tc.id, n["entity_type"], tc.wantType)
+		sets, ok := n["belongs_to_set"].([]any)
+		reqf(t, ok && len(sets) == 1 && sets[0] == tc.wantType, "node %s belongs_to_set=%v want [%s]", tc.id, n["belongs_to_set"], tc.wantType)
+		reqf(t, n["importance"] == tc.wantDegree, "node %s importance=%v want %v", tc.id, n["importance"], tc.wantDegree)
+	}
+
+	// Document & NodeSet retain non-entity stage classification.
+	reqf(t, byID["doc1"]["stage"] == "document", "doc1 stage=%v want document", byID["doc1"]["stage"])
+	if _, hasStage := byID["ns1"]["stage"]; hasStage {
+		t.Fatalf("NodeSet unexpectedly got stage=%v", byID["ns1"]["stage"])
+	}
+
+	// Entity-entity edges get edge_class="semantic"; entity-document edges get "provenance".
+	edgeClassByID := map[string]any{}
+	for _, l := range wire.Links {
+		edgeClassByID[l["id"].(string)] = l["edge_class"]
+	}
+	reqf(t, edgeClassByID["e1"] == "semantic", "e1 edge_class=%v want semantic", edgeClassByID["e1"])
+	reqf(t, edgeClassByID["e2"] == "semantic", "e2 edge_class=%v want semantic", edgeClassByID["e2"])
+	reqf(t, edgeClassByID["e3"] == "provenance", "e3 edge_class=%v want provenance", edgeClassByID["e3"])
+
+	// Selection bar parses normalized native node cleanly including summary fallback.
+	info := parseSelectedNode(`{"id":"n1","name":"memlane","stage":"entity","entity_type":"project","summary":"原生记忆客户端"}`)
+	reqf(t, info.Title == "memlane" && info.TypeTag == "project" && info.Desc == "原生记忆客户端", "unexpected selected node info: %+v", info)
+}

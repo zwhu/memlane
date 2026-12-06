@@ -88,13 +88,22 @@ func (g *Host) startRender() {
 		if err == nil {
 			err = ctx.Err()
 		}
+		var result any
 		if err == nil {
-			_, err = eval(ctx, code)
+			result, err = eval(ctx, code)
+		}
+		if err == nil && job.frame != nil {
+			if applied, ok := result.(bool); ok && !applied {
+				err = fmt.Errorf("官方图渲染器拒绝了当前数据帧")
+			}
 		}
 		update(func() {
 			g.rendering, g.renderCancel = false, nil
 			if g.closed {
 				return
+			}
+			if err == nil && job.epoch == g.epoch {
+				g.renderedEpoch = job.epoch
 			}
 			if job.epoch == g.epoch && err != nil && !errors.Is(err, context.Canceled) && g.onRenderError != nil {
 				g.onRenderError(err)
