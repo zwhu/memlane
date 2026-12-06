@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -167,4 +169,77 @@ func TestArchivedRawRecordsChildPreviewsMatchParentIdentity(t *testing.T) {
 		result := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET", path, "", http.StatusOK))
 		checkChild(t, result.Items, "agent", "two", "Second child")
 	})
+}
+
+// Hosts without a SessionEnd hook (Antigravity) leave automatic QA queued behind
+// the session fallback. The archive must offer manual extraction and release the
+// QA in place so the worker can claim it immediately.
+func TestArchivedDeferredQAManualExtractReleasesFallback(t *testing.T) {
+	s, store, fake := testServer(t, func(cfg *Config) { cfg.SessionExtractFallback = 24 * time.Hour })
+	ctx := t.Context()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"deferred","message_id":"one","user_id":"u",
+		"kind":"capture_qa","content":{"question":"deferred question","answer":"answer"}}`, http.StatusAccepted)
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"deferred","message_id":"two","user_id":"u",
+		"kind":"capture_qa","content":{"question":"other question","answer":"answer"}}`, http.StatusAccepted)
+	for range 2 {
+		processExpectedInboxWork(t, s)
+	}
+	if len(fake.extract) != 0 {
+		t.Fatalf("fallback QA extracted before the window: %+v", fake.extract)
+	}
+	type history struct {
+		QAs []sessionQA `json:"qas"`
+	}
+	const historyPath = "/api/raw-records/session-history?dataset_id=ds&session_id=deferred&agent_id=agent&user_id=u"
+	states := func() map[string]sessionQA {
+		t.Helper()
+		out := map[string]sessionQA{}
+		for _, qa := range manageJSON[history](t, s, "GET", historyPath, "", http.StatusOK).QAs {
+			out[qa.Question] = qa
+		}
+		return out
+	}
+	before := states()
+	target := before["deferred question"]
+	if target.ManualExtractState != "available" || before["other question"].ManualExtractState != "available" || target.ArchiveID == "" {
+		t.Fatalf("deferred QA must offer manual extraction: %+v", before)
+	}
+	if work, err := store.NextGatewayWork(ctx); err != nil || len(work) != 0 {
+		t.Fatalf("deferred QA claimable before manual request: %+v %v", work, err)
+	}
+	body := fmt.Sprintf(`{"agent_id":"agent","user_id":"u","archive_id":%q}`, target.ArchiveID)
+	got := manageJSON[map[string]any](t, s, "POST", "/api/projects/p/raw-records/sessions/deferred/extract-qa", body, http.StatusAccepted)
+	if got["archive_qa_queued"] != float64(1) {
+		t.Fatalf("manual extract response = %+v", got)
+	}
+	work, err := store.NextGatewayWork(ctx)
+	must(t, err)
+	if len(work) != 1 || strconv.FormatInt(work[0].RowID, 10) != target.ArchiveID || work[0].CapturePhase != "saved" || work[0].Automatic {
+		t.Fatalf("manual request did not make only the selected QA claimable now as manual: %+v", work)
+	}
+	after := states()
+	if after["deferred question"].ManualExtractState != "queued" || after["other question"].ManualExtractState != "available" {
+		t.Fatalf("states after manual request = %+v", after)
+	}
+	again := manageJSON[map[string]any](t, s, "POST", "/api/projects/p/raw-records/sessions/deferred/extract-qa", body, http.StatusAccepted)
+	if again["archive_qa_queued"] != float64(0) {
+		t.Fatalf("repeated manual request = %+v", again)
+	}
+	processExpectedInboxWork(t, s)
+	if len(fake.extract) != 1 || len(fake.extract[0].ExpectedEntryIDs) != 1 || !slices.Equal(fake.extract[0].SessionIDs, []string{"deferred"}) {
+		t.Fatalf("manual extraction = %+v", fake.extract)
+	}
+	// Completed extraction clears manual_extract_state rather than staying "queued" or "available".
+	if after := states(); after["deferred question"].ManualExtractState != "" || after["other question"].ManualExtractState != "available" {
+		t.Fatalf("states after completed extraction = %+v", after)
+	}
+	// A failed extraction must also stay honest (neither "available" nor "queued").
+	fake.extractErr = errors.New("extract failed")
+	otherBody := fmt.Sprintf(`{"agent_id":"agent","user_id":"u","archive_id":%q}`, before["other question"].ArchiveID)
+	manage(t, s, "POST", "/api/projects/p/raw-records/sessions/deferred/extract-qa", otherBody, http.StatusAccepted)
+	processExpectedInboxWork(t, s)
+	if after := states(); after["other question"].ManualExtractState != "" {
+		t.Fatalf("state after failed extraction = %+v", after["other question"])
+	}
 }

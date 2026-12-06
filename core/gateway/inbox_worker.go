@@ -428,6 +428,10 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		delivered, err = w.deliver(ctx, work[0], false)
 	}
 	w.deliveryMu.Unlock()
+	if delivered && len(work) > 0 {
+		// Delivery settled the capture (saved, kept local or failed).
+		w.server.PublishEvent("queue_updated", work[0].ProjectID, work[0].DatasetID)
+	}
 	if err != nil {
 		return delivered, err
 	}
@@ -473,12 +477,17 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	lease, err := store.ClaimGatewayExtraction(ctx, work, attempt)
 	switch {
 	case errors.Is(err, domain.ErrForbidden):
-		return true, store.SettleGatewayExtraction(ctx, work, "", "failed_permanent", "forbidden", "")
+		err = store.SettleGatewayExtraction(ctx, work, "", "failed_permanent", "forbidden", "")
+		if err == nil {
+			w.server.PublishEvent("queue_updated", item.ProjectID, item.DatasetID)
+		}
+		return true, err
 	case errors.Is(err, domain.ErrConflict):
 		return true, nil
 	case err != nil:
 		return false, err
 	}
+	w.server.PublishEvent("queue_updated", item.ProjectID, item.DatasetID)
 	req := engine.ExtractRequest{
 		Scope: inboxEngineScope(item), AttemptID: attempt, OutputLanguage: w.cfg.OutputLanguage,
 	}
@@ -550,6 +559,14 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		detail = formatExtractionDiagnostic(result, code, err)
 	}
 	persistErr := store.SettleGatewayExtraction(finish, work, attempt, phase, code, detail)
+	if persistErr == nil {
+		w.server.PublishEvent("queue_updated", item.ProjectID, item.DatasetID)
+	}
+	// Groups commit atomically during Extract, so memories may be published
+	// even when the attempt as a whole does not succeed.
+	if len(result.TouchedDocIDs) > 0 || phase == "succeeded" {
+		w.server.PublishEvent("memory_updated", item.ProjectID, item.DatasetID)
+	}
 	if errors.Is(err, domain.ErrForbidden) {
 		return true, errors.Join(err, persistErr)
 	}
@@ -872,5 +889,10 @@ func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWor
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return true, store.FinishGatewayDelivery(finish, item, result.EntryID, result.DocumentID, result.ContentHash)
+	err = store.FinishGatewayDelivery(finish, item, result.EntryID, result.DocumentID, result.ContentHash)
+	if err == nil && item.Kind == string(engine.IngestKindDocument) {
+		// Document ingest writes the memory directly.
+		w.server.PublishEvent("memory_updated", item.ProjectID, item.DatasetID)
+	}
+	return true, err
 }

@@ -33,6 +33,8 @@ type overviewSnapshot struct {
 	RecallStats      []domain.RecallQueryStat `json:"recall_query_stats"`
 	RecallEventsMore bool                     `json:"recall_events_more"`
 	RecallStartedAt  string                   `json:"recall_started_at"`
+	PipelineRuns     []activityRun            `json:"pipeline_runs"`
+	PipelineRunsMore bool                     `json:"pipeline_runs_more"`
 	Searches         []searchEntry            `json:"recent_searches"`
 	Inbox            InboxSummary             `json:"inbox"`
 }
@@ -194,12 +196,16 @@ func (s *Server) recallEvents(w http.ResponseWriter, r *http.Request) {
 	var out overviewSnapshot
 	ctx := r.Context()
 	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
-		return out.loadRecallEvents(ctx, tx, parseLimit(r.URL.Query().Get("limit"), 20, 100))
+		if err := out.loadRecallEvents(ctx, tx, parseLimit(r.URL.Query().Get("limit"), 20, 100)); err != nil {
+			return err
+		}
+		return out.loadActivityRuns(ctx, tx, parseLimit(r.URL.Query().Get("activity_limit"), 50, 100))
 	})
 	if writeDomainError(w, err) {
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": out.RecallEvents, "more": out.RecallEventsMore})
+	writeJSON(w, 200, map[string]any{"items": out.RecallEvents, "more": out.RecallEventsMore,
+		"pipeline_runs": out.PipelineRuns, "pipeline_runs_more": out.PipelineRunsMore})
 }
 
 func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
@@ -317,6 +323,9 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	err = snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		if err := backfillCatalogItemAgents(ctx, tx, out.RecentItems); err != nil {
+			return err
+		}
+		if err := out.loadActivityRuns(ctx, tx, parseLimit(r.URL.Query().Get("activity_limit"), 50, 100)); err != nil {
 			return err
 		}
 		return out.loadRecall(ctx, tx, parseLimit(r.URL.Query().Get("recall_limit"), 20, 50))
