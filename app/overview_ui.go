@@ -8,7 +8,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
 	appoverview "github.com/zwhu/memlane/app/overview"
-	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 )
 
@@ -29,19 +28,14 @@ func (a *App) overviewPageController() *appoverview.Controller {
 }
 
 func (a *App) initOverview() {
-	adapter := appShellAdapter{app: a}
 	a.overview = appoverview.NewWithState(appoverview.Deps{
-		Dispatcher: adapter, Router: adapter, Fence: adapter, Theme: adapter,
+		Shell:              a.shellContext(),
 		FetchActivity:      a.overviewActivityFetcher,
 		FetchSearchHistory: func() func(context.Context) ([]overviewEvent, error) { return a.Client.overviewSearchHistory },
 		Projects:           a.overviewProjectRefs,
-		CanDispatch:        func() bool { return a.Update != nil },
-		IsSetupOnly:        a.isSetupOnlyRuntime,
-		IsWindowHidden:     func() bool { return a.windowHidden },
 		ValidateReading:    a.syncReadingIdentity,
 		FirstUseFiles:      func() (string, string) { return a.Config.ClientStateFile, a.Config.ConfigFile },
 		Diagnostics:        func() appoverview.DiagnosticSource { return overviewDiagnosticSource(a.Config) },
-		ErrorMessage:       settings.ControlUserError, ReadingDenied: readingUnavailable,
 		BootstrapTimeout:   func() time.Duration { return overviewLoadTimeout },
 		ActivityTimeout:    func() time.Duration { return overviewActivityTimeout },
 		OnBootstrapSettled: a.onOverviewBootstrapSettled,

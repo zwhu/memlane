@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net/http"
 	"strings"
 	"time"
 
@@ -199,7 +200,7 @@ func (a *Controller) fetchProjectQueueSnapshot(ctx context.Context, in projectQu
 	if !in.setupOnly && in.control != nil && !snap.authDenied && (snap.gateway || in.refreshInbox) {
 		var err error
 		snap.inbox, err = fetchProjectInbox(ctx, in)
-		if err == nil && isControlNotFound(snap.documentErr) {
+		if err == nil && api.IsErrorCode(snap.documentErr, http.StatusNotFound, "") {
 			snap.documentErr, snap.activityErr = nil, nil
 		}
 		if err != nil {
@@ -216,10 +217,12 @@ func (a *Controller) fetchProjectQueueSnapshot(ctx context.Context, in projectQu
 }
 
 func fetchProjectInbox(ctx context.Context, in projectQueueFetchInput) (*api.ProjectView, error) {
-	if _, err := readingIdentity(in.client); err != nil {
+	if _, _, err := readingIdentityPair(in.client); err != nil {
 		return nil, err
 	}
-	client, err := newAppAPIClient(ProjectControlClient{Config: *in.control, HTTP: in.client.HTTP})
+	client, err := api.NewClient(api.Config{
+		BaseURL: in.control.URL, ManagementTokenFile: in.control.ManagementTokenFile, HTTPClient: in.client.HTTP,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +379,9 @@ func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject
 	q.InboxRetryBusy, *message = true, ""
 	authEpoch := a.authEpoch()
 	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		client, err := newAppAPIClient(control)
+		client, err := api.NewClient(api.Config{
+			BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile, HTTPClient: control.HTTP,
+		})
 		var resp api.RetryProjectResponse
 		if err == nil {
 			switch action {
@@ -439,7 +444,14 @@ func (a *Controller) changeProjectAutoCapture(q *ProjectQueueState, p AccessProj
 	q.AutoCaptureBusy, q.AutoCaptureError = true, ""
 	identity := a.cachedBaseReadingIdentity()
 	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		result, err := client.SetProjectAutoCapture(ctx, p.ID, enabled)
+		var result AccessProject
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlSetProjectAutoCapture(ctx, p.ID, enabled, &result)
+			if err == nil && (result.ID != p.ID || result.AutoCapture == nil || *result.AutoCapture != enabled || result.AutoCaptureVersion < 1) {
+				err = fmt.Errorf("自动采集设置回执不完整")
+			}
+		}
 		return func() {
 			q.AutoCaptureBusy = false
 			if cur, ok := a.accessClient(); !ok || cur.Config != client.Config || a.cachedBaseReadingIdentity() != identity {
@@ -461,8 +473,9 @@ func (a *Controller) changeProjectAutoCapture(q *ProjectQueueState, p AccessProj
 }
 
 func (a *Controller) reconcileProjectPolicy(q *ProjectQueueState, p AccessProject) {
-	a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
-		return client.reconcile(ctx, revision, p.ID)
+	a.mutateAccess(func(ctx context.Context, client *api.Client, revision int64) (AccessDirectory, error) {
+		var dir AccessDirectory
+		return dir, client.ControlReconcileProject(ctx, revision, p.ID, &dir)
 	}, func() { q.Next = time.Time{} })
 }
 

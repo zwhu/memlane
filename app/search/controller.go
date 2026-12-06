@@ -57,10 +57,7 @@ type Publication struct {
 type Fetcher func(context.Context, string, func(Publication))
 
 type Deps struct {
-	Dispatcher      shell.Dispatcher
-	Router          shell.Router
-	Fence           shell.SessionFence
-	Theme           shell.ThemeProvider
+	Shell           shell.Context
 	Client          *api.Client
 	ClientFactory   func() (Searcher, error)
 	Searcher        Searcher
@@ -71,8 +68,6 @@ type Deps struct {
 	OnOpenItem      func(item Item) error
 	OnRestoreOrigin func()
 	OnTrigger       func()
-	ReadingDenied   func(error) bool
-	CanDispatch     func() bool
 	Fetch           func(scope string) Fetcher
 	RenderIcon      func(*ui.Context, Item)
 	RenderMetadata  func(*ui.Context, Item)
@@ -99,8 +94,8 @@ func (c *Controller) catalog(scope string) []shell.ProjectRef {
 func (c *Controller) Signature() string {
 	s := c.State
 	var b strings.Builder
-	if c.Fence != nil {
-		b.WriteString(c.Fence.ReadingIdentity())
+	if c.Shell.Fence != nil {
+		b.WriteString(c.Shell.Fence.ReadingIdentity())
 	}
 	for _, value := range []string{strings.TrimSpace(s.Query), s.Scope} {
 		fmt.Fprintf(&b, "/%d:%s", len(value), value)
@@ -218,7 +213,7 @@ func (c *Controller) submit(retry bool) {
 	if query != "" && !retry && c.OnRememberQuery != nil {
 		c.OnRememberQuery(query, s.Scope)
 	}
-	if c.Dispatcher == nil || c.CanDispatch != nil && !c.CanDispatch() {
+	if !c.Shell.CanDispatch() {
 		return
 	}
 	c.cancelRequest()
@@ -227,8 +222,8 @@ func (c *Controller) submit(retry bool) {
 	s.lastPublishSeq = 0
 	s.Submitted, s.Loading, s.Loaded, s.Error = signature, true, false, ""
 	s.Selection, s.KeyboardSelection = 0, false
-	request, snapshot := s.request, shell.CaptureFence(c.Fence)
-	dispatch := c.Dispatcher
+	request, snapshot := s.request, shell.CaptureFence(c.Shell.Fence)
+	dispatch := c.Shell.Dispatcher
 	var fetch Fetcher
 	if c.Fetch != nil {
 		fetch = c.Fetch(s.Scope)
@@ -243,7 +238,7 @@ func (c *Controller) submit(retry bool) {
 				if request != s.request || p.Sequence < s.lastPublishSeq {
 					return
 				}
-				if signature != c.Signature() || (c.Fence != nil && !snapshot.Valid(c.Fence)) {
+				if signature != c.Signature() || (c.Shell.Fence != nil && !snapshot.Valid(c.Shell.Fence)) {
 					s.Loading = false
 					return
 				}
@@ -257,13 +252,10 @@ func (c *Controller) publish(query string, p Publication) {
 	s := c.State
 	s.lastPublishSeq = p.Sequence
 	var apiErr *api.APIError
-	denied := errors.As(p.Err, &apiErr) && (apiErr.IsUnauthorized() || apiErr.IsForbidden())
-	if p.Err != nil && c.ReadingDenied != nil {
-		denied = denied || c.ReadingDenied(p.Err)
-	}
-	if denied && c.Fence != nil {
+	denied := (errors.As(p.Err, &apiErr) && (apiErr.IsUnauthorized() || apiErr.IsForbidden())) || api.ReadingUnavailable(p.Err)
+	if denied && c.Shell.Fence != nil {
 		c.Invalidate("")
-		c.Fence.InvalidateReading()
+		c.Shell.Fence.InvalidateReading()
 		return
 	}
 	if p.Done {
@@ -344,8 +336,8 @@ func (c *Controller) OpenResult(row Item) {
 	var err error
 	if c.OnOpenItem != nil {
 		err = c.OnOpenItem(row)
-	} else if c.Router != nil {
-		err = c.Router.OpenItem(shell.ItemTarget{DatasetID: row.Dataset, ItemID: row.ID,
+	} else if c.Shell.Router != nil {
+		err = c.Shell.Router.OpenItem(shell.ItemTarget{DatasetID: row.Dataset, ItemID: row.ID,
 			Kind: row.Kind, SourceDocument: row.SourceDocument, Title: row.Title, Date: row.Date, Preview: row.Preview})
 	}
 	if err != nil {
@@ -365,10 +357,8 @@ func (c *Controller) ReturnToSearch() {
 }
 
 func (c *Controller) tokens(ctx *ui.Context) *kitui.Tokens {
-	if c.Theme != nil {
-		if tokens := c.Theme.Tokens(); tokens != nil {
-			return tokens
-		}
+	if tokens := c.Shell.Tokens(); tokens != nil {
+		return tokens
 	}
 	return kitui.TokensFor(ctx.Theme().Dark)
 }

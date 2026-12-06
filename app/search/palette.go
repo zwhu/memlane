@@ -270,7 +270,7 @@ func (a *Controller) RenderDialog(c *ui.Context) {
 						fade = 0
 						ind.Width(rowBox.W).Height(rowBox.H)
 					}
-					if a.Theme != nil && a.Theme.ReduceMotion() || c.Preferences().ReduceMotion {
+					if a.Shell.ReduceMotion() || c.Preferences().ReduceMotion {
 						ind.Transform(ui.Translation(0, targetY)).Opacity(1 - fade)
 					} else {
 						ind.AnimatePose(ui.Pose{Y: targetY, Scale: 1, Fade: fade}, kitui.Snappy)

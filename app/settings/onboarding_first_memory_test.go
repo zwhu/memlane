@@ -43,8 +43,8 @@ func TestFirstMemoryGuideContinuesAcrossOverviewAndOpensExactTargets(t *testing.
 	a.config.ProjectControl = readingControlConfig(t, server.URL)
 	a.config.Projects = []Project{{ID: "p", Dataset: "ds"}}
 	a.firstMemory = firstMemoryGuide{since: since, store: "store", path: a.config.ConfigFile}
-	router := &guideRouter{Router: a.host.Router}
-	a.host.Router = router
+	router := &guideRouter{Router: a.host.Shell.Router}
+	a.host.Shell.Router = router
 	updates := make(chan func(), 8)
 	a.dispatch = func(fn func()) { updates <- fn }
 	tt := ui.NewTester(func(c *ui.Context) {

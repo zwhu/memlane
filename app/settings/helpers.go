@@ -17,11 +17,6 @@ func ternary[T any](cond bool, a, b T) T {
 	return b
 }
 
-func controlDo[T any](ctx context.Context, c ProjectControlClient, method, path string, input any) (T, error) {
-	var out T
-	return out, c.request(ctx, method, path, input, &out)
-}
-
 func (a *Controller) goTimeout(timeout time.Duration, work func(context.Context) func()) {
 	update := a.dispatch
 	go func() {

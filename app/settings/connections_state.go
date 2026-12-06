@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -101,9 +100,6 @@ func (s *IntegrationState) syncHostVersions(rows []AgentConnection) {
 }
 
 func integrationOperation() string { return "ui-" + rand.Text() }
-func connectionActionPath(id, a string) string {
-	return "/api/connections/" + url.PathEscape(id) + "/" + a
-}
 
 var connectionDisplayNames = map[string]string{
 	"antigravity": "Gemini App", "codex": "Codex", "pi": "pi", "traex": "TRAE CLI",
@@ -369,19 +365,28 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 		var connections ConnectionsDirectory
 		var generation GenerationDirectory
 		var connErr, genErr error
+		apiCl, clientErr := client.apiClient()
 		var wg sync.WaitGroup
 		if !config.GenerationSetupOnly {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				connErr = client.request(ctx, "GET", "/api/connections?force=1", nil, &connections)
+				if clientErr != nil {
+					connErr = clientErr
+					return
+				}
+				connErr = apiCl.ControlConnections(ctx, true, &connections)
 			}()
 		}
 		if includeGeneration {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				genErr = client.request(ctx, "GET", "/api/generation", nil, &generation)
+				if clientErr != nil {
+					genErr = clientErr
+					return
+				}
+				genErr = apiCl.ControlGeneration(ctx, &generation)
 			}()
 		}
 		wg.Wait()
@@ -454,7 +459,11 @@ func (a *Controller) refreshAgentReceiptsIfDue(now time.Time) {
 	s.NextReceiptCheck, s.ReceiptCheckLoading = now.Add(10*time.Second), true
 	request := s.Request
 	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		result, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
+		var result ConnectionsDirectory
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlConnections(ctx, false, &result)
+		}
 		return func() {
 			s.ReceiptCheckLoading = false
 			if request != s.Request || s.Busy || a.config.ProjectControl == nil || *a.config.ProjectControl != client.Config {
@@ -483,9 +492,13 @@ func (a *Controller) selectAgentEnvironment(row AgentConnection, profile string)
 	s.Request++
 	request, revision := s.Request, s.Connections.Revision
 	a.goTimeout(25*time.Second, func(ctx context.Context) func() {
-		result, err := controlDo[ConnectionsDirectory](ctx, client, "POST", "/api/connections/environment", map[string]any{
-			"expected_revision": revision, "kind": row.Kind, "profile": profile,
-		})
+		var result ConnectionsDirectory
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlUpdateConnectionEnvironment(ctx, map[string]any{
+				"expected_revision": revision, "kind": row.Kind, "profile": profile,
+			}, &result)
+		}
 		return func() {
 			if s.Request != request {
 				return
@@ -633,7 +646,11 @@ func (a *Controller) previewConnection(id string) {
 	}
 	s.Busy, s.Error = true, ""
 	a.goTimeout(30*time.Second, func(ctx context.Context) func() {
-		preview, err := controlDo[controlplane.ConnectionPreview](ctx, client, http.MethodGet, connectionActionPath(id, "preview"), nil)
+		var preview controlplane.ConnectionPreview
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlConnectionAction(ctx, http.MethodGet, id, "preview", nil, &preview)
+		}
 		return func() {
 			s.Busy = false
 			if err != nil {
@@ -665,8 +682,15 @@ func (a *Controller) applyConnection(id, action string) {
 			payload["expected_revision"] = revision
 		}
 		var out controlplane.ConnectionActionResult
-		err := client.request(ctx, http.MethodPost, connectionActionPath(id, "apply"), payload, &out)
-		directory, readErr := controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/api/connections", nil)
+		var directory ConnectionsDirectory
+		apiCl, err := client.apiClient()
+		var readErr error
+		if err == nil {
+			err = apiCl.ControlConnectionAction(ctx, http.MethodPost, id, "apply", payload, &out)
+			readErr = apiCl.ControlConnections(ctx, false, &directory)
+		} else {
+			readErr = err
+		}
 		return func() {
 			s.Busy = false
 			if readErr == nil {

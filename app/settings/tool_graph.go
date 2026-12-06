@@ -3,10 +3,10 @@ package settings
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -72,9 +72,9 @@ func (a *Controller) toolGraphSupported() bool {
 }
 
 func (a *Controller) saveToolGraphSetting(project string, enabled *bool) {
-	a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
-		path := ternary(project != "", "/api/projects/"+url.PathEscape(project)+"/tool-graph/settings", "/api/tool-graph/settings")
-		return controlDo[AccessDirectory](ctx, client, "PUT", path, map[string]any{"expected_revision": revision, "enabled": enabled})
+	a.mutateAccess(func(ctx context.Context, client *api.Client, revision int64) (AccessDirectory, error) {
+		var dir AccessDirectory
+		return dir, client.ControlSetToolGraphSetting(ctx, revision, project, enabled, &dir)
 	})
 }
 
@@ -153,7 +153,11 @@ func (a *Controller) PreviewToolGraph(project string) {
 	req := a.toolGraph.Request + 1
 	a.toolGraph = toolGraphUIState{Open: true, Busy: true, Project: project, Request: req}
 	a.goTimeout(45*time.Second, func(ctx context.Context) func() {
-		preview, err := controlDo[ToolGraphPreview](ctx, client, "GET", "/api/projects/"+url.PathEscape(project)+"/tool-graph/preview", nil)
+		var preview ToolGraphPreview
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlToolGraphPreview(ctx, project, &preview)
+		}
 		return func() {
 			if a.toolGraph.Request != req || a.toolGraph.Project != project {
 				return
@@ -178,7 +182,7 @@ func (a *Controller) toolGraphAction(action string) {
 	if !ok || s.Busy || !a.canDispatch() {
 		return
 	}
-	project, req, method, path := s.Project, s.Request, "GET", "/api/projects/"+url.PathEscape(s.Project)+"/tool-graph"
+	project, req, method, jobOp := s.Project, s.Request, "GET", ""
 	var body any
 	if action == "start" {
 		if s.Unsupported || s.Preview == nil || !s.Preview.IsSupported() || s.Preview.Sessions == 0 || s.completedReview() ||
@@ -191,7 +195,7 @@ func (a *Controller) toolGraphAction(action string) {
 		if s.Job == nil {
 			return
 		}
-		path = path + "/" + url.PathEscape(s.Job.Operation)
+		jobOp = s.Job.Operation
 		if action == "cancel" {
 			method = "DELETE"
 		}
@@ -202,7 +206,11 @@ func (a *Controller) toolGraphAction(action string) {
 	}
 	s.Busy, s.Error = true, ""
 	a.goTimeout(45*time.Second, func(ctx context.Context) func() {
-		job, err := controlDo[ToolGraphJob](ctx, client, method, path, body)
+		var job ToolGraphJob
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlToolGraphJob(ctx, method, project, jobOp, body, &job)
+		}
 		return func() {
 			if a.toolGraph.Request != req || a.toolGraph.Project != project {
 				return

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -241,7 +240,11 @@ func (a *Controller) RefreshProjectDirectory() {
 	a.access.Request++
 	req := a.access.Request
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		dir, err := client.directory(ctx)
+		var dir AccessDirectory
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlProjects(ctx, &dir)
+		}
 		return func() {
 			if req != a.access.Request {
 				return
@@ -346,7 +349,7 @@ func accessPolicyChanged(before, after AccessDirectory) bool {
 	return before.Common != nil && encode(before.Common) != encode(after.Common)
 }
 
-func (a *Controller) mutateAccess(operation func(context.Context, ProjectControlClient, int64) (AccessDirectory, error), onSuccess ...func()) {
+func (a *Controller) mutateAccess(operation func(context.Context, *api.Client, int64) (AccessDirectory, error), onSuccess ...func()) {
 	client, ok := a.accessClient()
 	if !ok || !a.access.Loaded || a.access.Busy {
 		return
@@ -355,7 +358,11 @@ func (a *Controller) mutateAccess(operation func(context.Context, ProjectControl
 	a.access.Request++
 	req, rev := a.access.Request, a.access.Directory.Revision
 	a.goTimeout(125*time.Second, func(ctx context.Context) func() {
-		dir, err := operation(ctx, client, rev)
+		var dir AccessDirectory
+		apiCl, err := client.apiClient()
+		if err == nil {
+			dir, err = operation(ctx, apiCl, rev)
+		}
 		return func() {
 			if req != a.access.Request {
 				return
@@ -389,7 +396,11 @@ func (a *Controller) saveAccessOverride(projectID, agentID, value string) {
 	a.access.Request++
 	req := a.access.Request
 	a.goTimeout(125*time.Second, func(ctx context.Context) func() {
-		dir, err := client.overrides(ctx, rev, projectID, agentID, map[string]any{"access": value})
+		var dir AccessDirectory
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlUpdateOverrides(ctx, rev, projectID, agentID, map[string]any{"access": value}, &dir)
+		}
 		return func() {
 			if req != a.access.Request {
 				return
@@ -503,9 +514,9 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 		kitui.Text(c, tok, "尚未准备通用记忆数据组，准备后可按 Agent 开启只读权限。", kitui.RoleMeta).LineHeight(1.5)
 	}
 	kitui.TextButton(c, tok, "准备／核对通用记忆", nil).Disabled(!a.access.Loaded || a.access.Busy).OnClick(func() {
-		a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
-			path := ternary(dir.Common != nil, "/api/common/reconcile", "/api/common")
-			return controlDo[AccessDirectory](ctx, client, "POST", path, map[string]any{"expected_revision": revision})
+		a.mutateAccess(func(ctx context.Context, client *api.Client, revision int64) (AccessDirectory, error) {
+			var dirOut AccessDirectory
+			return dirOut, client.ControlPrepareCommon(ctx, dir.Common != nil, revision, &dirOut)
 		})
 	})
 	if !a.access.Loaded || dir.Common == nil {
@@ -626,7 +637,11 @@ func (a *Controller) loadProjectRemoveSummary(target AccessProject) {
 	reqID := s.RemoveSummaryRequest
 	s.RemoveSummaryLoading, s.RemoveSummaryLoaded, s.RemoveSummaryError = true, false, ""
 	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		view, err := controlDo[api.ProjectView](ctx, client, "GET", "/api/projects/"+url.PathEscape(target.ID), nil)
+		var view api.ProjectView
+		apiCl, err := client.apiClient()
+		if err == nil {
+			view, err = apiCl.ControlProjectView(ctx, target.ID)
+		}
 		return func() {
 			if reqID != s.RemoveSummaryRequest || s.RemoveTarget == nil || s.RemoveTarget.ID != target.ID {
 				return
@@ -713,11 +728,14 @@ func (a *Controller) confirmRemoveProject() {
 	s.RemoveBusy, s.RemoveError = true, ""
 	authEpoch := a.authEpoch()
 	a.goTimeout(30*time.Second, func(ctx context.Context) func() {
-		err := client.deleteProject(ctx, target.ID, target.Dataset)
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlDeleteProject(ctx, target.ID, target.Dataset)
+		}
 		var dir AccessDirectory
 		var dirErr error
 		if err == nil {
-			dir, dirErr = client.directory(ctx)
+			dirErr = apiCl.ControlProjects(ctx, &dir)
 		}
 		return func() {
 			s.RemoveBusy = false

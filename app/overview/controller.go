@@ -22,39 +22,32 @@ type ActivityPage struct {
 }
 
 type Deps struct {
-	Dispatcher    shell.Dispatcher
-	Router        shell.Router
-	Fence         shell.SessionFence
-	Theme         shell.ThemeProvider
+	Shell         shell.Context
 	Client        *api.Client
 	ClientFactory func() (*api.Client, error)
 
 	// Adapters capture configuration on the dispatcher before returning a worker.
-	FetchBootstrap                                            func() func(context.Context) (Hydration, error)
-	FetchActivity                                             func() func(context.Context) (ActivityPage, error)
-	FetchSearchHistory                                        func() func(context.Context) ([]Event, error)
-	Projects                                                  func() []shell.ProjectRef
-	CanDispatch, IsSetupOnly, IsWindowHidden, ValidateReading func() bool
-	FirstUseFiles                                             func() (clientState, config string)
-	Diagnostics                                               func() DiagnosticSource
-	ErrorMessage                                              func(error) string
-	ReadingDenied                                             func(error) bool
-	BootstrapTimeout, ActivityTimeout                         func() time.Duration
-	OnBootstrapApplied                                        func(Hydration)
-	OnBootstrapSettled, OnReadingDenied                       func()
-	Reload                                                    func()
+	FetchBootstrap                    func() func(context.Context) (Hydration, error)
+	FetchActivity                     func() func(context.Context) (ActivityPage, error)
+	FetchSearchHistory                func() func(context.Context) ([]Event, error)
+	Projects                          func() []shell.ProjectRef
+	ValidateReading                   func() bool
+	FirstUseFiles                     func() (clientState, config string)
+	Diagnostics                       func() DiagnosticSource
+	BootstrapTimeout, ActivityTimeout func() time.Duration
+	OnBootstrapApplied                func(Hydration)
+	OnBootstrapSettled                func()
+	OnReadingDenied                   func()
+	Reload                            func()
 
 	OpenItem                          func(Item)
 	OpenRecalled                      func(RecallEvent, string, string)
-	NavigateProject                   func(string)
 	SourceName                        func(Item) string
 	ItemDate                          func(Item, *time.Location) (string, bool)
 	TitlePending                      func(Item) bool
 	WithdrawItem                      func(*Item)
 	RenderAgentIcon, RenderItemBadges func(*ui.Context, Item)
 	RenderTopBanners                  func(*ui.Context)
-	PageEnter                         func(*ui.Context, ui.Element, string, uint64, bool)
-	StaggerEnter                      func(*ui.Context, ui.Element, string, int, uint64, bool, bool)
 }
 
 type Controller struct {
@@ -81,11 +74,11 @@ func (a *Controller) projects() []shell.ProjectRef {
 }
 
 func (a *Controller) canDispatch() bool {
-	return a.Dispatcher != nil && a.Fence != nil && (a.CanDispatch == nil || a.CanDispatch())
+	return a.Shell.CanDispatch() && a.Shell.Fence != nil
 }
 
 func (a *Controller) valid(fence shell.FenceSnapshot) bool {
-	return fence.Valid(a.Fence) && (a.ValidateReading == nil || a.ValidateReading())
+	return fence.Valid(a.Shell.Fence) && (a.ValidateReading == nil || a.ValidateReading())
 }
 
 func (a *Controller) clientFactory() func() (*api.Client, error) {
@@ -114,7 +107,7 @@ func (a *Controller) Scope() string {
 	scope, _ := json.Marshal(struct {
 		Identity string
 		Datasets []string
-	}{shell.CaptureFence(a.Fence).ReadingIdentity, datasets})
+	}{shell.CaptureFence(a.Shell.Fence).ReadingIdentity, datasets})
 	return string(scope)
 }
 
@@ -124,8 +117,8 @@ func (a *Controller) WithdrawScope() {
 		scope = a.Scope()
 	}
 	generation := a.State.Generation
-	if a.Fence != nil {
-		a.Fence.InvalidateReading()
+	if a.Shell.Fence != nil {
+		a.Shell.Fence.InvalidateReading()
 	}
 	if a.State.Generation == generation {
 		a.Invalidate("")
@@ -139,19 +132,15 @@ func (a *Controller) WithdrawScope() {
 
 func (a *Controller) denied(err error) bool {
 	var failure *api.APIError
-	return (errors.As(err, &failure) && (failure.IsUnauthorized() || failure.IsForbidden())) ||
-		(a.ReadingDenied != nil && a.ReadingDenied(err))
+	return (errors.As(err, &failure) && (failure.IsUnauthorized() || failure.IsForbidden())) || api.ReadingUnavailable(err)
 }
 
 func (a *Controller) message(err error) string {
-	if a.ErrorMessage != nil {
-		return a.ErrorMessage(err)
-	}
 	var failure *api.APIError
 	if errors.As(err, &failure) && (failure.IsUnauthorized() || failure.IsForbidden()) {
 		return "没有读取权限"
 	}
-	return err.Error()
+	return api.ControlUserError(err)
 }
 
 func (a *Controller) Load() {
@@ -177,7 +166,7 @@ func (a *Controller) Load() {
 	v.BootstrapCancel = cancel
 	v.Loading, v.ActivityLoading = true, true
 	generation, activityGeneration := v.Generation, v.ActivityGeneration
-	fence, dispatcher := shell.CaptureFence(a.Fence), a.Dispatcher
+	fence, dispatcher := shell.CaptureFence(a.Shell.Fence), a.Shell.Dispatcher
 	fetch := a.fetchBootstrap(a.projects())
 	go func() {
 		defer cancel()
@@ -306,7 +295,7 @@ func (a *Controller) LoadActivity() <-chan struct{} {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	v.ActivityCancel, v.ActivityLoading = cancel, true
 	req, history := v.ActivityGeneration, v.SearchHistory
-	fence, dispatcher := shell.CaptureFence(a.Fence), a.Dispatcher
+	fence, dispatcher := shell.CaptureFence(a.Shell.Fence), a.Shell.Dispatcher
 	var fetch func(context.Context) (ActivityPage, error)
 	switch {
 	case history:
@@ -401,11 +390,11 @@ func (a *Controller) reload() {
 }
 
 func (a *Controller) windowHidden() bool {
-	return a.IsWindowHidden != nil && a.IsWindowHidden()
+	return a.Shell.WindowHidden()
 }
 
 func (a *Controller) setupOnly() bool {
-	return a.IsSetupOnly != nil && a.IsSetupOnly()
+	return a.Shell.SetupOnly()
 }
 
 func (a *Controller) StartEntrance(cold bool) {

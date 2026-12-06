@@ -213,19 +213,47 @@ func (c *overviewController) clampOverviewFloor(s *pane, floor, historyLen int) 
 type appShellAdapter struct{ app *App }
 
 var (
-	_ shell.Dispatcher    = appShellAdapter{}
-	_ shell.Router        = appShellAdapter{}
-	_ shell.SessionFence  = appShellAdapter{}
-	_ shell.ThemeProvider = appShellAdapter{}
+	_ shell.Dispatcher         = appShellAdapter{}
+	_ shell.Router             = appShellAdapter{}
+	_ shell.SessionFence       = appShellAdapter{}
+	_ shell.ThemeProvider      = appShellAdapter{}
+	_ shell.WindowState        = appShellAdapter{}
+	_ shell.DesktopPreferences = appShellAdapter{}
 )
 
-func (s appShellAdapter) Dispatch(fn func())      { shell.DispatchFunc(s.app.Update).Dispatch(fn) }
-func (s appShellAdapter) Epoch() uint64           { return s.app.epoch }
-func (s appShellAdapter) AuthEpoch() uint64       { return s.app.authEpoch }
-func (s appShellAdapter) ReadingIdentity() string { return s.app.readingIdentity }
-func (s appShellAdapter) InvalidateReading()      { s.app.InvalidateReading("") }
-func (s appShellAdapter) Tokens() *kitui.Tokens   { return &tok.Tokens }
-func (s appShellAdapter) ReduceMotion() bool      { return s.app.reduceMotion }
+func (a *App) shellContext() shell.Context {
+	adapter := appShellAdapter{a}
+	return shell.Context{
+		Router:     adapter,
+		Dispatcher: adapter,
+		Fence:      adapter,
+		Theme:      adapter,
+		Window:     adapter,
+		CurrentProject: func() (shell.ProjectRef, bool) {
+			p, ok := a.current()
+			return projectRef(p), ok
+		},
+	}
+}
+
+func (s appShellAdapter) Dispatch(fn func())        { shell.DispatchFunc(s.app.Update).Dispatch(fn) }
+func (s appShellAdapter) CanDispatch() bool         { return s.app.Update != nil }
+func (s appShellAdapter) Hidden() bool              { return s.app.windowHidden }
+func (s appShellAdapter) Inactive() bool            { return s.app.windowInactive }
+func (s appShellAdapter) SetupOnly() bool           { return s.app.isSetupOnlyRuntime() }
+func (s appShellAdapter) Appearance() string        { return s.app.AppearancePreference() }
+func (s appShellAdapter) SetAppearance(mode string) { s.app.setAppearancePreference(mode) }
+func (s appShellAdapter) KeepAliveOnQuit() bool     { return s.app.KeepAliveOnQuit() }
+func (s appShellAdapter) SetKeepAliveOnQuit(k bool) { s.app.SetKeepAliveOnQuit(k) }
+func (s appShellAdapter) OpenAtLogin() bool         { return s.app.OpenAtLogin() }
+func (s appShellAdapter) ToggleOpenAtLogin(v bool)  { s.app.ToggleOpenAtLogin(v) }
+func (s appShellAdapter) OpenAtLoginError() string  { return s.app.desktopPrefs.LoginError }
+func (s appShellAdapter) Epoch() uint64             { return s.app.epoch }
+func (s appShellAdapter) AuthEpoch() uint64         { return s.app.authEpoch }
+func (s appShellAdapter) ReadingIdentity() string   { return s.app.readingIdentity }
+func (s appShellAdapter) InvalidateReading()        { s.app.InvalidateReading("") }
+func (s appShellAdapter) Tokens() *kitui.Tokens     { return &tok.Tokens }
+func (s appShellAdapter) ReduceMotion() bool        { return s.app.reduceMotion }
 func (s appShellAdapter) NavigateOverview()       { s.app.navigate("总览", 0) }
 func (s appShellAdapter) NavigateProject(id string) {
 	for index, project := range s.app.Config.Projects {
@@ -281,4 +309,8 @@ func newAppAPIClient(control ProjectControlClient) (*api.Client, error) {
 		BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile,
 		HTTPClient: control.HTTP,
 	})
+}
+
+func newControlAPIClient(control ProjectControlClient) (*api.Client, error) {
+	return api.NewControlClient(control.Config.URL, control.Config.ManagementTokenFile, control.HTTP)
 }

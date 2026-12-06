@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"strconv"
 	"strings"
 
 	"github.com/zwhu/memlane/app/api"
@@ -94,11 +93,15 @@ func withdrawRawRecallSession(s *pane) {
 }
 
 func (c ProjectControlClient) recallEvents(ctx context.Context, limit int) ([]RecallEvent, bool, error) {
+	apiCl, err := newControlAPIClient(c)
+	if err != nil {
+		return nil, false, err
+	}
 	var page struct {
 		Items []RecallEvent `json:"items"`
 		More  bool          `json:"more"`
 	}
-	err := c.request(ctx, "GET", "/api/knowledge/recall-events?limit="+strconv.Itoa(min(100, limit)), nil, &page)
+	err = apiCl.ControlRecallEvents(ctx, limit, &page)
 	return page.Items, page.More, err
 }
 

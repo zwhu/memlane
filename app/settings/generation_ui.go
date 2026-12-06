@@ -3,7 +3,6 @@ package settings
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -298,7 +297,10 @@ func (a *Controller) loadAgentModels() {
 		var resp struct {
 			Models []agentModelOption `json:"models"`
 		}
-		err := client.request(ctx, "GET", "/api/generation/agent-models?"+url.Values{"kind": {kind}}.Encode(), nil, &resp)
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlGenerationAgentModels(ctx, kind, &resp)
+		}
 		return func() {
 			if p.Request != req {
 				return

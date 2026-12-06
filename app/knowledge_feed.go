@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
@@ -374,8 +373,12 @@ func knowledgeDateLabel(i Item) string {
 }
 
 func (c ProjectControlClient) knowledgeRecall(ctx context.Context, i Item) (*KnowledgeRecallStats, error) {
+	apiCl, err := newControlAPIClient(c)
+	if err != nil {
+		return nil, err
+	}
 	var result KnowledgeRecallStats
-	if err := c.request(ctx, "GET", "/api/knowledge/recalls?dataset_id="+url.QueryEscape(i.Dataset)+"&document_id="+url.QueryEscape(i.ID), nil, &result); err != nil {
+	if err := apiCl.ControlKnowledgeRecalls(ctx, i.Dataset, i.ID, &result); err != nil {
 		return nil, err
 	}
 	if result.Count < 0 || (result.Count > 0 && result.StartedAt == "") {

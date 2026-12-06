@@ -80,7 +80,7 @@ func overviewDeps(client *api.Client) (Deps, *testFence, chan func()) {
 	queued := make(chan func(), 8)
 	fence := &testFence{}
 	deps := Deps{
-		Client: client, Fence: fence, Dispatcher: shell.DispatchFunc(func(fn func()) { queued <- fn }),
+		Client: client, Shell: shell.Context{Fence: fence, Dispatcher: shell.DispatchFunc(func(fn func()) { queued <- fn })},
 		Projects: func() []shell.ProjectRef {
 			return []shell.ProjectRef{{ID: "project", DatasetID: "ds", Name: "Project"}}
 		},
@@ -342,7 +342,7 @@ func TestHeatmapCanvasFrameBudget(t *testing.T) {
 		dark bool
 	}{{"light", false}, {"dark", true}} {
 		t.Run(appearance.name, func(t *testing.T) {
-			c := New(Deps{Theme: testTheme{kitui.TokensFor(appearance.dark)}})
+			c := New(Deps{Shell: shell.Context{Theme: testTheme{kitui.TokensFor(appearance.dark)}}})
 			v := c.State
 			v.Loaded, v.RawLoaded, v.V2TotalKnowledge = true, true, 730
 			v.V2DayBuckets = make(map[string]int)

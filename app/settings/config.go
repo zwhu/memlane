@@ -11,7 +11,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/internal/bootstrap"
@@ -88,15 +87,16 @@ type Client struct {
 	PolicyRevision string
 }
 
-func (c Client) controlClient() (ProjectControlClient, bool) {
-	if c.Config.ProjectControl == nil || strings.TrimSpace(c.Config.ProjectControl.URL) == "" {
-		return ProjectControlClient{}, false
-	}
-	return ProjectControlClient{Config: *c.Config.ProjectControl, HTTP: c.HTTP}, true
+func (c ProjectControlClient) apiClient() (*api.Client, error) {
+	return api.NewControlClient(c.Config.URL, c.Config.ManagementTokenFile, c.HTTP)
 }
 
-func newAppAPIClient(control ProjectControlClient) (*api.Client, error) {
-	return api.NewClient(api.Config{BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile, HTTPClient: control.HTTP})
+func (c ProjectControlClient) RequestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
+	cl, err := c.apiClient()
+	if err != nil {
+		return err
+	}
+	return cl.RequestWithHeaders(ctx, method, path, headers, input, output, maxBytes)
 }
 
 func ReadCredential(path string, minLen int, requirePrivate bool) (string, error) {
@@ -112,30 +112,6 @@ func ReadCredential(path string, minLen int, requirePrivate bool) (string, error
 	default:
 		return "", errors.New(ternary(requirePrivate, "private credential unavailable", "credential unavailable"))
 	}
-}
-
-func (c ProjectControlClient) request(ctx context.Context, method, path string, input, output any) error {
-	return c.RequestWithHeaders(ctx, method, path, nil, input, output, 2*1024*1024)
-}
-
-func (c ProjectControlClient) RequestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
-	origin, err := controlplane.ValidateLoopbackOrigin(c.Config.URL)
-	if err != nil {
-		return fmt.Errorf("项目管理服务尚未配置")
-	}
-	key, err := controlplane.ReadPrivateToken(c.Config.ManagementTokenFile, 32, true)
-	if err != nil {
-		return &ControlResponseError{Status: http.StatusUnauthorized, Code: "control_credential_unavailable", Message: "项目管理连接凭据不可用"}
-	}
-	client, err := api.NewClient(api.Config{
-		BaseURL:         origin,
-		ManagementToken: key,
-		HTTPClient:      controlplane.NewLoopbackHTTPClient(c.HTTP, 125*time.Second),
-	})
-	if err != nil {
-		return fmt.Errorf("项目管理服务尚未配置")
-	}
-	return client.RequestWithHeaders(ctx, method, path, headers, input, output, maxBytes)
 }
 
 var (
@@ -159,8 +135,6 @@ func IsControlErrorCode(err error, status int, code string) bool {
 	var shared *controlplane.ControlError
 	return api.IsErrorCode(err, status, code) || (errors.As(err, &shared) && shared.Status == status && (code == "" || shared.Code == code))
 }
-
-func isControlNotFound(err error) bool { return api.IsErrorCode(err, http.StatusNotFound, "") }
 
 func ReadingUnavailable(err error) bool { return api.ReadingUnavailable(err) }
 func ReadingAuthDenied(err error) bool  { return api.ReadingAuthDenied(err) }
@@ -247,6 +221,11 @@ func readingIdentityPair(c Client) (full, base string, err error) {
 	return ReadingIdentityPair(c.Config, c.PolicyRevision)
 }
 
+func readingIdentity(c Client) (string, error) {
+	full, _, err := readingIdentityPair(c)
+	return full, err
+}
+
 func ReadingIdentityPair(cfg Config, policyRevision string) (full, base string, err error) {
 	serviceURL, tokenFile, usingControl := EffectiveReadingEndpoint(cfg)
 	if usingControl && tokenFile == "" {
@@ -260,41 +239,4 @@ func ReadingIdentityPair(cfg Config, policyRevision string) (full, base string, 
 	}
 	prefix := fmt.Sprintf("%s/%x/", strings.TrimRight(serviceURL, "/"), sha256.Sum256([]byte(token)))
 	return prefix + policyRevision, prefix, nil
-}
-
-func readingIdentity(c Client) (string, error) {
-	full, _, err := readingIdentityPair(c)
-	return full, err
-}
-
-func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, error) {
-	return controlDo[AccessDirectory](ctx, c, "GET", "/api/projects", nil)
-}
-
-func (c ProjectControlClient) defaults(ctx context.Context, revision int64, policy ProjectPolicy) (AccessDirectory, error) {
-	return controlDo[AccessDirectory](ctx, c, "PUT", "/api/defaults", map[string]any{"expected_revision": revision, "fields": policy})
-}
-
-func (c ProjectControlClient) overrides(ctx context.Context, revision int64, project, agent string, fields map[string]any) (AccessDirectory, error) {
-	return controlDo[AccessDirectory](ctx, c, "PUT", "/api/projects/"+url.PathEscape(project)+"/overrides", map[string]any{"expected_revision": revision, "agent_id": agent, "fields": fields})
-}
-
-func (c ProjectControlClient) SetProjectAutoCapture(ctx context.Context, projectID string, enabled bool) (AccessProject, error) {
-	result, err := controlDo[AccessProject](ctx, c, "PUT", "/api/projects/"+url.PathEscape(projectID)+"/auto-capture", map[string]bool{"enabled": enabled})
-	if err == nil && (result.ID != projectID || result.AutoCapture == nil || *result.AutoCapture != enabled || result.AutoCaptureVersion < 1) {
-		err = fmt.Errorf("自动采集设置回执不完整")
-	}
-	return result, err
-}
-
-func (c ProjectControlClient) reconcile(ctx context.Context, revision int64, project string) (AccessDirectory, error) {
-	return controlDo[AccessDirectory](ctx, c, "POST", "/api/projects/"+url.PathEscape(project)+"/reconcile", map[string]any{"expected_revision": revision})
-}
-
-func (c ProjectControlClient) deleteProject(ctx context.Context, projectID, datasetID string) error {
-	path := "/api/projects/" + url.PathEscape(projectID)
-	if ds := url.QueryEscape(datasetID); ds != "" {
-		path += "?dataset_id=" + ds
-	}
-	return c.request(ctx, "DELETE", path, nil, nil)
 }

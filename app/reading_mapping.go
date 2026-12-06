@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/zwhu/memlane/app/api"
@@ -23,9 +21,8 @@ type (
 )
 
 const (
-	readingContract       = api.ReadingContract
-	maxActiveListItems    = reading.MaxActiveListItems
-	controlPageLimitBytes = 512 * 1024
+	readingContract    = api.ReadingContract
+	maxActiveListItems = reading.MaxActiveListItems
 )
 
 var categoryLabelToLessonType = map[string]string{
@@ -36,40 +33,9 @@ var categoryLabelToLessonType = map[string]string{
 func isControlInvalidCursor(err error) bool {
 	return reading.InvalidCursor(err) || settings.IsControlErrorCode(err, http.StatusBadRequest, "invalid_cursor")
 }
+
 func isControlNotFound(err error) bool {
 	return settings.IsControlErrorCode(err, http.StatusNotFound, "") || reading.Status(err, http.StatusNotFound)
-}
-
-func queryPath(base string, pairs ...string) string {
-	q := url.Values{}
-	for i := 0; i+1 < len(pairs); i += 2 {
-		if pairs[i+1] != "" {
-			q.Set(pairs[i], pairs[i+1])
-		}
-	}
-	if enc := q.Encode(); enc != "" {
-		return base + "?" + enc
-	}
-	return base
-}
-
-func intParam(n, capMax int) string {
-	if n <= 0 {
-		return ""
-	}
-	if capMax > 0 && n > capMax {
-		n = capMax
-	}
-	return strconv.Itoa(n)
-}
-
-func (c ProjectControlClient) request(ctx context.Context, method, path string, input, output any) error {
-	return settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, nil, input, output, 2*1024*1024)
-}
-
-func doControlJSON[T any](c ProjectControlClient, ctx context.Context, method, path string, input any, maxBytes int64) (T, error) {
-	var out T
-	return out, settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, nil, input, &out, maxBytes)
 }
 
 func withAPIClient[T any](c ProjectControlClient, fn func(*api.Client) (T, error)) (T, error) {
@@ -81,22 +47,27 @@ func withAPIClient[T any](c ProjectControlClient, fn func(*api.Client) (T, error
 	return fn(client)
 }
 
+func withControlAPIClient[T any](c ProjectControlClient, fn func(*api.Client) (T, error)) (T, error) {
+	client, err := newControlAPIClient(c)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return fn(client)
+}
+
 func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, error) {
-	return doControlJSON[AccessDirectory](c, ctx, http.MethodGet, "/api/projects", nil, 0)
+	return withControlAPIClient(c, func(cl *api.Client) (AccessDirectory, error) {
+		var out AccessDirectory
+		return out, cl.ControlProjects(ctx, &out)
+	})
 }
 
 func (c ProjectControlClient) create(ctx context.Context, revision int64, name, workspace, dataset string, agentAccess map[string]string) (AccessProject, error) {
-	input := map[string]any{"expected_revision": revision, "name": name}
-	if workspace != "" {
-		input["workspace"] = workspace
-	}
-	if dataset != "" {
-		input["dataset_id"] = dataset
-	}
-	if agentAccess != nil {
-		input["agent_access"] = agentAccess
-	}
-	return doControlJSON[AccessProject](c, ctx, http.MethodPost, "/api/projects", input, 0)
+	return withControlAPIClient(c, func(cl *api.Client) (AccessProject, error) {
+		var out AccessProject
+		return out, cl.ControlCreateProject(ctx, revision, name, workspace, dataset, agentAccess, &out)
+	})
 }
 
 func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
@@ -104,7 +75,10 @@ func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]Disco
 }
 
 func (c ProjectControlClient) rename(ctx context.Context, revision int64, project, name string) (AccessProject, error) {
-	return doControlJSON[AccessProject](c, ctx, http.MethodPut, "/api/projects/"+url.PathEscape(project)+"/name", map[string]any{"expected_revision": revision, "name": name}, 0)
+	return withControlAPIClient(c, func(cl *api.Client) (AccessProject, error) {
+		var out AccessProject
+		return out, cl.ControlRenameProject(ctx, revision, project, name, &out)
+	})
 }
 
 func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, sort, category, agent, event string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
@@ -163,11 +137,10 @@ func (c ProjectControlClient) rawSessionHistory(ctx context.Context, item Item, 
 	if len(snapshots) != 0 {
 		snap = snapshots[0]
 	}
-	path := queryPath("/api/raw-records/session-history",
-		"dataset_id", item.Dataset, "session_id", item.ID,
-		"qa_offset", strconv.Itoa(qa), "trace_offset", strconv.Itoa(trace), "limit", "20",
-		"user_id", item.Session.User, "agent_id", agent, "history_cursor", snap)
-	page, err := doControlJSON[SessionHistoryPage](c, ctx, http.MethodGet, path, nil, 8*1024*1024)
+	page, err := withControlAPIClient(c, func(cl *api.Client) (SessionHistoryPage, error) {
+		var out SessionHistoryPage
+		return out, cl.ControlSessionHistory(ctx, item.Dataset, item.ID, item.Session.User, agent, snap, qa, trace, 20, &out)
+	})
 	if err != nil {
 		return page, err
 	}
@@ -377,10 +350,10 @@ type overviewBootstrapResponse struct {
 }
 
 func (c ProjectControlClient) overviewBootstrap(ctx context.Context, days, recentLimit, activityLimit, recallLimit int) (overviewBootstrapResponse, error) {
-	path := queryPath("/api/overview/bootstrap",
-		"days", intParam(days, 0), "recent_limit", intParam(recentLimit, 50),
-		"activity_limit", intParam(activityLimit, 50), "recall_limit", intParam(recallLimit, 50))
-	return doControlJSON[overviewBootstrapResponse](c, ctx, http.MethodGet, path, nil, controlPageLimitBytes)
+	return withControlAPIClient(c, func(cl *api.Client) (overviewBootstrapResponse, error) {
+		var out overviewBootstrapResponse
+		return out, cl.ControlOverviewBootstrap(ctx, days, recentLimit, activityLimit, recallLimit, &out)
+	})
 }
 
 func buildOverviewFromBootstrap(projects []Project, resp overviewBootstrapResponse, wantActivity int) (overviewSnapshot, map[string]int, []overviewEvent, bool) {

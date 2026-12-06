@@ -190,12 +190,10 @@ func searchRowText(i Item) (string, string) {
 
 func (a *App) initSearch() {
 	a.searchType = "全部类型"
-	adapter := appShellAdapter{a}
 	a.searchPage = appsearch.Controller{
 		State: &a.searchUI,
 		Deps: appsearch.Deps{
-			Dispatcher: adapter, Router: adapter, Fence: adapter, Theme: adapter,
-			CanDispatch: func() bool { return a.Update != nil },
+			Shell: a.shellContext(),
 			Catalog: func(scope string) []shell.ProjectRef {
 				projects := a.searchCatalog(scope)
 				rows := make([]shell.ProjectRef, 0, len(projects))
@@ -212,7 +210,6 @@ func (a *App) initSearch() {
 			OnOpenItem:      a.openSearchResult,
 			OnRestoreOrigin: func() { a.restoreReadingLocation(a.searchOrigin) },
 			OnTrigger:       a.OpenSearch,
-			ReadingDenied:   readingUnavailable,
 			Fetch:           a.searchFetch,
 			RenderIcon:      func(c *ui.Context, i Item) { agentLogo(c, recentAgentIcon(i), 20) },
 			RenderMetadata:  renderSearchMetadata,

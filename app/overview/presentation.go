@@ -34,20 +34,17 @@ const (
 var defaultTokens = kitui.LightTokens()
 
 func (a *Controller) tokens() *kitui.Tokens {
-	if a.Theme != nil {
-		return a.Theme.Tokens()
+	if tok := a.Shell.Tokens(); tok != nil {
+		return tok
 	}
 	return defaultTokens
 }
 
 func (a *Controller) pageEnter(c *ui.Context, el ui.Element, key string, run uint64) {
-	cold := a.State.ColdStartMotion
-	if a.Theme != nil && a.Theme.ReduceMotion() {
+	if a.Shell.ReduceMotion() {
 		return
 	}
-	if a.PageEnter != nil {
-		a.PageEnter(c, el, key, run, cold)
-	} else if cold {
+	if a.State.ColdStartMotion {
 		a.pose.ColdStartPageEnter(c, el, key, run)
 	} else {
 		a.pose.PageEnter(c, el, key, run)
@@ -55,13 +52,10 @@ func (a *Controller) pageEnter(c *ui.Context, el ui.Element, key string, run uin
 }
 
 func (a *Controller) staggerEnter(c *ui.Context, el ui.Element, key string, index int, run uint64, interactive bool) {
-	cold := a.State.ColdStartMotion
-	if a.Theme != nil && a.Theme.ReduceMotion() {
+	if a.Shell.ReduceMotion() {
 		return
 	}
-	if a.StaggerEnter != nil {
-		a.StaggerEnter(c, el, key, index, run, interactive, cold)
-	} else if cold {
+	if a.State.ColdStartMotion {
 		a.pose.ColdStartStaggerEnter(c, el, key, index, run, interactive)
 	} else {
 		a.pose.StaggerEnter(c, el, key, index, run, interactive)

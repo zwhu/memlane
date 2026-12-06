@@ -207,9 +207,7 @@ func (a *Controller) ActivityProject(event Event) (shell.ProjectRef, bool) {
 }
 
 func (a *Controller) navigateProject(id string) {
-	if a.NavigateProject != nil {
-		a.NavigateProject(id)
-	} else if a.Router != nil {
-		a.Router.NavigateProject(id)
+	if a.Shell.Router != nil {
+		a.Shell.Router.NavigateProject(id)
 	}
 }

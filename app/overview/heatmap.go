@@ -302,7 +302,7 @@ func (a *Controller) RenderHeatmap(c *ui.Context, now time.Time) {
 }
 
 func (a *Controller) waveElapsed(c *ui.Context, p *ui.Painter, start time.Time, duration time.Duration) (float64, bool) {
-	if a.Theme != nil && a.Theme.ReduceMotion() {
+	if a.Shell.ReduceMotion() {
 		return 0, false
 	}
 	return kitui.HeatmapWaveElapsed(c, p, start, duration)

@@ -182,7 +182,9 @@ func (a *Controller) pollFirstMemory(c *ui.Context) {
 	since := g.since
 	a.goTimeout(8*time.Second, func(ctx context.Context) func() {
 		var result api.FirstMemoryProgress
-		apiClient, err := newAppAPIClient(control)
+		apiClient, err := api.NewClient(api.Config{
+			BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile, HTTPClient: control.HTTP,
+		})
 		if err == nil {
 			result, err = apiClient.FirstMemoryProgress(ctx, since)
 		}
@@ -252,7 +254,7 @@ func (a *Controller) firstMemoryHint(p api.FirstMemoryProgress) (string, string)
 }
 
 func (a *Controller) openFirstMemory(p api.FirstMemoryProgress, source bool) {
-	if a.host.Router == nil || !a.guideProjectAvailable(p) {
+	if a.host.Shell.Router == nil || !a.guideProjectAvailable(p) {
 		a.firstMemory.message = "暂时无法打开，请重新核对项目。"
 		a.RefreshProjectDirectory()
 		return
@@ -261,7 +263,7 @@ func (a *Controller) openFirstMemory(p api.FirstMemoryProgress, source bool) {
 	if source {
 		target = shell.ItemTarget{ProjectID: p.ProjectID, DatasetID: p.DatasetID, Kind: "会话", ItemID: p.SessionID, ArchiveSession: true, AgentID: p.AgentID, UserID: p.UserID, FromOverview: true}
 	}
-	if err := a.host.Router.OpenItem(target); err != nil {
+	if err := a.host.Shell.Router.OpenItem(target); err != nil {
 		a.firstMemory.message = "这条记录暂时无法打开，请重新核对。"
 		return
 	}
@@ -292,8 +294,8 @@ func (a *Controller) ViewFirstMemoryGuide(c *ui.Context) {
 			kitui.SmallButton(c, tok, action, kitui.IconRefresh, a.RefreshConnections).Disabled(a.integrations.Loading || a.integrations.Busy)
 		} else if action != "" {
 			kitui.SmallButton(c, tok, action, nil, func() {
-				if a.host.Router != nil {
-					a.host.Router.NavigateSettings("Agent 连接")
+				if a.host.Shell.Router != nil {
+					a.host.Shell.Router.NavigateSettings("Agent 连接")
 				}
 			})
 		}

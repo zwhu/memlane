@@ -311,11 +311,17 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 		var latencyMs, controlLatencyMs float64
 		var hasControlLatency bool
 		var snap *ServiceMonitorSnapshot
+		var apiCl *api.Client
+		var clientErr error
 		if hasControl {
-			path := ternary(allowLogs && includeLogs, "/api/runtime/monitor?include_logs=1", "/api/runtime/monitor")
+			apiCl, clientErr = controlClient.apiClient()
 			ctrlStarted := time.Now()
 			var fetched ServiceMonitorSnapshot
-			controlErr = controlClient.request(ctx, "GET", path, nil, &fetched)
+			if clientErr != nil {
+				controlErr = clientErr
+			} else {
+				controlErr = apiCl.ControlRuntimeMonitor(ctx, allowLogs && includeLogs, &fetched)
+			}
 			if controlErr == nil {
 				controlLatencyMs = float64(time.Since(ctrlStarted).Microseconds()) / 1000.0
 				hasControlLatency, snap, latencyMs = true, &fetched, controlLatencyMs
@@ -343,7 +349,10 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 			completion = SetupOnlyCompletion
 		case hasControl:
 			started := time.Now()
-			err := controlClient.request(ctx, "GET", "/api/completion/health", nil, &completionPayload)
+			err := clientErr
+			if err == nil {
+				err = apiCl.ControlCompletionHealth(ctx, &completionPayload)
+			}
 			switch {
 			case err == nil:
 				completionLatencyMs, hasCompletionLatency = float64(time.Since(started).Microseconds())/1000.0, true

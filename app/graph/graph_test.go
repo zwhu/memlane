@@ -226,8 +226,11 @@ func TestControllerLoadsAPIAndDropsStaleEpoch(t *testing.T) {
 	updates := make(chan func(), 4)
 	fence := &graphFence{}
 	p := shell.ProjectRef{ID: "p", DatasetID: "entity"}
-	g := New(Deps{Client: client, Fence: fence, Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn }),
-		CurrentProject: func() (shell.ProjectRef, bool) { return p, true }})
+	g := New(Deps{Client: client, Shell: shell.Context{
+		Fence:          fence,
+		Dispatcher:     shell.DispatchFunc(func(fn func()) { updates <- fn }),
+		CurrentProject: func() (shell.ProjectRef, bool) { return p, true },
+	}})
 	g.Host = &Host{}
 	g.Load()
 	if got := awaitGraph(t, requests); got != "entity" {
@@ -251,8 +254,11 @@ func TestControllerLoadsAPIAndDropsStaleEpoch(t *testing.T) {
 
 func TestGraphViewRendersBothAppearances(t *testing.T) {
 	for _, dark := range []bool{false, true} {
-		g := New(Deps{Theme: graphTheme{dark}, CurrentProject: func() (shell.ProjectRef, bool) {
-			return shell.ProjectRef{ID: "p", DatasetID: "ds"}, true
+		g := New(Deps{Shell: shell.Context{
+			Theme: graphTheme{dark},
+			CurrentProject: func() (shell.ProjectRef, bool) {
+				return shell.ProjectRef{ID: "p", DatasetID: "ds"}, true
+			},
 		}})
 		g.Mode = ModeEntity
 		tt := ui.NewTester(g.RenderView, 1200, 820)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -69,8 +70,8 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 func (a *Controller) desktopRuntimeSettings(c *ui.Context) {
 	tok := a.tokens()
 	keepAlive, openAtLogin, loginError := a.KeepAliveOnQuit(), a.OpenAtLogin(), a.loginError
-	if a.host.OpenAtLoginError != nil {
-		loginError = a.host.OpenAtLoginError()
+	if a.host.Prefs != nil {
+		loginError = a.host.Prefs.OpenAtLoginError()
 	}
 	kitui.Group(c, tok, "桌面端运行方式", "与顶部菜单栏状态面板实时同步", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
@@ -162,8 +163,9 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 			if !ready {
 				permActions = func() {
 					kitui.SmallButton(c, tok, "核对权限", kitui.IconRefresh, func() {
-						a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
-							return client.reconcile(ctx, revision, p.ID)
+						a.mutateAccess(func(ctx context.Context, client *api.Client, revision int64) (AccessDirectory, error) {
+							var dir AccessDirectory
+							return dir, client.ControlReconcileProject(ctx, revision, p.ID, &dir)
 						})
 					}).Disabled(a.access.Busy)
 				}

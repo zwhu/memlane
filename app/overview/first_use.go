@@ -40,7 +40,7 @@ func (a *Controller) StartFirstUseDaysLoad(now time.Time) {
 	}
 	v.Request++
 	req := v.Request
-	fence, dispatcher := shell.CaptureFence(a.Fence), a.Dispatcher
+	fence, dispatcher := shell.CaptureFence(a.Shell.Fence), a.Shell.Dispatcher
 	v.LoadingKey = key
 	go func() {
 		days, err := FirstUseDays(key.clientState, key.config, now)
@@ -48,7 +48,7 @@ func (a *Controller) StartFirstUseDaysLoad(now time.Time) {
 			if v.Request != req || v.LoadingKey != key {
 				return
 			}
-			valid := fence.Valid(a.Fence)
+			valid := fence.Valid(a.Shell.Fence)
 			// Release the completed request slot even when its result is stale.
 			v.LoadingKey = FirstUseKey{}
 			if valid && a.firstUseKey(now) == key {

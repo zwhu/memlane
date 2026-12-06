@@ -197,8 +197,8 @@ func (a *Controller) RenderKnowledge(c *ui.Context, now time.Time) {
 func (a *Controller) openItem(item Item) {
 	if a.OpenItem != nil {
 		a.OpenItem(item)
-	} else if a.Router != nil {
-		if err := a.Router.OpenItem(shell.ItemTarget{DatasetID: item.Dataset, ItemID: item.ID,
+	} else if a.Shell.Router != nil {
+		if err := a.Shell.Router.OpenItem(shell.ItemTarget{DatasetID: item.Dataset, ItemID: item.ID,
 			Kind: item.Kind, SourceDocument: item.SourceDocument, Title: item.Title, Date: item.Date, Preview: item.Preview}); err != nil {
 			a.State.Error = a.message(err)
 		}

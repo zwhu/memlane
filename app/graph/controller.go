@@ -16,35 +16,31 @@ import (
 const ModeEntity = "实体关系"
 
 type Deps struct {
-	Dispatcher                                                                       shell.Dispatcher
-	Router                                                                           shell.Router
-	Fence                                                                            shell.SessionFence
-	Theme                                                                            shell.ThemeProvider
-	Client                                                                           *api.Client
-	ClientFactory                                                                    func() (*api.Client, error)
-	CurrentProject                                                                   func() (shell.ProjectRef, bool)
-	IsSetupOnly, IsWindowHidden, HasControl, ToolGraphSupported, CodeSearchSupported func() bool
-	AssetsDir                                                                        string
-	EmbeddedAssets                                                                   fs.FS
+	Shell              shell.Context
+	Client             *api.Client
+	ClientFactory      func() (*api.Client, error)
+	HasControl         func() bool
+	ToolGraphSupported func() bool
+	AssetsDir          string
+	EmbeddedAssets     fs.FS
 
-	OnOpenSettings                                    func()
-	OnPreviewToolGraph                                func(projectID string)
-	OnToggleCode                                      func(enabled bool)
-	OnIndexCode, OnRestoreCodeState, OnOpenNodeSource func()
-	OnLoadPending                                     func(shell.ProjectRef)
-	RenderPendingHint                                 PendingHintRenderer
-	OnWindowClosed                                    func()
-	OnRenderError                                     func(error)
+	OnPreviewToolGraph func(projectID string)
+	OnOpenNodeSource   func()
+	OnLoadPending      func(shell.ProjectRef)
+	RenderPendingHint  PendingHintRenderer
+	OnWindowClosed     func()
+	OnRenderError      func(error)
 }
 
 type Controller struct {
 	Deps
-	Mode                                             string
-	Host                                             *Host
-	Window                                           *mygo.Window
-	WindowClosed                                     bool
-	Selection, Error, SourceError, CodeStatus        string
-	Loading, CodeBusy, CodeUnknown, CodeRemoteActive bool
+	Mode                       string
+	Host                       *Host
+	Window                     *mygo.Window
+	WindowClosed               bool
+	Selection, Error           string
+	SourceError                string
+	Loading                    bool
 
 	Assets                         map[string][]byte
 	AssetsCheck                    *assetCheck
@@ -105,12 +101,12 @@ func verifyAssets(dir string, embedded fs.FS) (map[string][]byte, error) {
 
 func (g *Controller) VerifyAssetsAsync() {
 	if g.WindowClosed || g.Host != nil || g.AttachErr != nil || g.AssetsChecked ||
-		g.AssetsCheck != nil || g.Dispatcher == nil || (g.Window == nil && g.AttachHost == nil) {
+		g.AssetsCheck != nil || !g.Shell.CanDispatch() || (g.Window == nil && g.AttachHost == nil) {
 		return
 	}
 	check := &assetCheck{done: make(chan struct{})}
 	g.AssetsCheck = check
-	dir, embedded, dispatcher := g.AssetsDir, g.EmbeddedAssets, g.Dispatcher
+	dir, embedded, dispatcher := g.AssetsDir, g.EmbeddedAssets, g.Shell.Dispatcher
 	go func() {
 		check.assets, check.err = verifyAssets(dir, embedded)
 		close(check.done)
@@ -127,7 +123,7 @@ func (g *Controller) VerifyAssetsAsync() {
 }
 
 func (g *Controller) EnsureAttached() {
-	if flag(g.IsSetupOnly) || g.WindowClosed || g.Host != nil || g.AttachErr != nil || (g.Window == nil && g.AttachHost == nil) {
+	if g.Shell.SetupOnly() || g.WindowClosed || g.Host != nil || g.AttachErr != nil || (g.Window == nil && g.AttachHost == nil) {
 		return
 	}
 	g.AttachRequested = true
@@ -139,7 +135,7 @@ func (g *Controller) EnsureAttached() {
 }
 
 func (g *Controller) Prewarm() {
-	if !flag(g.IsWindowHidden) {
+	if !g.Shell.WindowHidden() && !g.Shell.WindowInactive() {
 		g.EnsureAttached()
 	}
 }
@@ -239,13 +235,13 @@ func (g *Controller) ReloadAssets(dir string, graphVisible bool) {
 }
 
 func (g *Controller) Load() {
-	if flag(g.IsSetupOnly) {
+	if g.Shell.SetupOnly() {
 		g.CancelLoad()
 		g.Error = ""
 		return
 	}
 	g.EnsureAttached()
-	if g.AssetsErr != nil || g.AttachErr != nil || g.WindowClosed || g.Dispatcher == nil {
+	if g.AssetsErr != nil || g.AttachErr != nil || g.WindowClosed || !g.Shell.CanDispatch() {
 		return
 	}
 	project, ok := g.project()
@@ -265,8 +261,8 @@ func (g *Controller) Load() {
 	g.Error, g.SourceError, g.Loading = "", "", true
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	g.cancelLoad = cancel
-	result := LoadResult{fence: shell.CaptureFence(g.Fence), request: g.LoadRequest, project: project, dataset: dataset}
-	client, makeClient, dispatch := g.Client, g.ClientFactory, g.Dispatcher
+	result := LoadResult{fence: shell.CaptureFence(g.Shell.Fence), request: g.LoadRequest, project: project, dataset: dataset}
+	client, makeClient, dispatch := g.Client, g.ClientFactory, g.Shell.Dispatcher
 	var ticket *uint64
 	if g.Host != nil {
 		epoch := g.Host.Epoch()
@@ -294,8 +290,8 @@ func (g *Controller) Load() {
 			if err != nil {
 				g.Error = err.Error()
 				var apiErr *api.APIError
-				if g.Fence != nil && errors.As(err, &apiErr) && (apiErr.IsUnauthorized() || apiErr.IsForbidden()) {
-					g.Fence.InvalidateReading()
+				if g.Shell.Fence != nil && errors.As(err, &apiErr) && (apiErr.IsUnauthorized() || apiErr.IsForbidden()) {
+					g.Shell.Fence.InvalidateReading()
 				}
 				return
 			}
@@ -326,7 +322,7 @@ func loadPayload(ctx context.Context, client *api.Client, p shell.ProjectRef, da
 }
 
 func (g *Controller) currentLoad(result LoadResult) bool {
-	return result.request == g.LoadRequest && (g.Fence == nil || result.fence.Valid(g.Fence))
+	return result.request == g.LoadRequest && (g.Shell.Fence == nil || result.fence.Valid(g.Shell.Fence))
 }
 
 func (g *Controller) applyLoad(result LoadResult, ticket *uint64) {
@@ -372,10 +368,7 @@ func (g *Controller) InvalidateReading(dataset string) {
 }
 
 func (g *Controller) project() (shell.ProjectRef, bool) {
-	if g.CurrentProject == nil {
-		return shell.ProjectRef{}, false
-	}
-	return g.CurrentProject()
+	return g.Shell.ActiveProject()
 }
 
 func flag(fn func() bool) bool { return fn != nil && fn() }

@@ -305,7 +305,7 @@ func TestProjectControlConflictMessagesPreserveSafeCodesAndPhases(t *testing.T) 
 			tokenFile := filepath.Join(t.TempDir(), "token")
 			requireNoErr(t, os.WriteFile(tokenFile, []byte(token), 0600))
 			client := ProjectControlClient{HTTP: &http.Client{Transport: transport}, Config: ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: tokenFile}}
-			err := client.request(context.Background(), http.MethodPost, "/api/projects", nil, nil)
+			err := client.RequestWithHeaders(context.Background(), http.MethodPost, "/api/projects", nil, nil, nil, 0)
 			response, ok := err.(*ControlResponseError)
 			want := tc.hint
 			if tc.code != "" {
@@ -587,7 +587,7 @@ func TestToolGraphCompletedScopeClosesOldConfirmation(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
 	require(t, !(!tt.HasText("本次已处理：1 个会话 · 3 条工具记录") || tt.HasText("可建图：1 个会话 · 3 条工具记录") || tt.HasText("开始建图会调用当前模型，消耗较多 LLM Token、成本较高。") || tt.HasText("开始建图") || !tt.HasText("重新预览")), "completed scope is still displayed as actionable", tt.Texts())
 	if os.Getenv("MEMLANE_OVERVIEW_UI_EVIDENCE") != "" {
-		a.host.Theme = nil
+		a.host.Shell.Theme = nil
 		tt.SetScale(2)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 		for _, theme := range []struct {

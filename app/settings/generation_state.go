@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -397,12 +396,15 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 		var response struct {
 			Result GenerationRef `json:"result"`
 		}
-		err := client.request(ctx, "PUT", "/api/generation/profiles/"+url.PathEscape(id), payload, &response)
+		apiCl, err := client.apiClient()
+		if err == nil {
+			err = apiCl.ControlSaveGenerationProfile(ctx, id, payload, &response)
+		}
 		key = ""
 		delete(payload, "api_key")
 		var directory GenerationDirectory
 		if err == nil {
-			directory, err = controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
+			err = apiCl.ControlGeneration(ctx, &directory)
 		}
 		return func() {
 			s.Busy = false
@@ -457,15 +459,22 @@ func (a *Controller) validateGeneration() {
 	go func() {
 		defer cancel()
 		var receipt GenerationValidation
-		err := validateClient.request(ctx, http.MethodPost, "/api/generation/validate", map[string]any{
-			"expected_revision": revision, "operation_id": op, "profile": ref,
-		}, &receipt)
+		valCl, err := validateClient.apiClient()
+		if err == nil {
+			err = valCl.ControlValidateGeneration(ctx, map[string]any{
+				"expected_revision": revision, "operation_id": op, "profile": ref,
+			}, &receipt)
+		}
 		ctxErr := ctx.Err()
 		var dir GenerationDirectory
 		var readErr error
 		if ctxErr == nil {
 			readCtx, readCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			dir, readErr = controlDo[GenerationDirectory](readCtx, client, http.MethodGet, "/api/generation", nil)
+			var readCl *api.Client
+			readCl, readErr = client.apiClient()
+			if readErr == nil {
+				readErr = readCl.ControlGeneration(readCtx, &dir)
+			}
 			readCancel()
 		}
 		a.dispatch(func() {
@@ -561,9 +570,17 @@ func (a *Controller) deleteGeneration() {
 		var reply struct {
 			Result generationDeletionReceipt `json:"result"`
 		}
-		err := client.request(ctx, "POST", "/api/generation/profiles/"+url.PathEscape(ref.ID)+"/delete",
-			map[string]any{"expected_revision": revision, "operation_id": op, "profile_revision": ref.Revision}, &reply)
-		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
+		var dir GenerationDirectory
+		apiCl, err := client.apiClient()
+		var readErr error
+		if err == nil {
+			err = apiCl.ControlDeleteGenerationProfile(ctx, ref.ID, map[string]any{
+				"expected_revision": revision, "operation_id": op, "profile_revision": ref.Revision,
+			}, &reply)
+			readErr = apiCl.ControlGeneration(ctx, &dir)
+		} else {
+			readErr = err
+		}
 		return func() {
 			s.Busy = false
 			if readErr == nil {
@@ -613,10 +630,17 @@ func (a *Controller) activateGenerationProfile(ref GenerationRef) {
 	s.Busy, s.Error, s.AgentChoiceID, s.ProviderChoiceID = true, "", "", ""
 	revision := s.Generation.Revision
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		err := client.request(ctx, "POST", "/api/generation/activate", map[string]any{
-			"profile": ref, "expected_revision": revision, "operation_id": integrationOperation(),
-		}, nil)
-		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
+		var dir GenerationDirectory
+		apiCl, err := client.apiClient()
+		var readErr error
+		if err == nil {
+			err = apiCl.ControlActivateGeneration(ctx, map[string]any{
+				"profile": ref, "expected_revision": revision, "operation_id": integrationOperation(),
+			}, nil)
+			readErr = apiCl.ControlGeneration(ctx, &dir)
+		} else {
+			readErr = err
+		}
 		return func() {
 			s.Busy = false
 			if readErr == nil {

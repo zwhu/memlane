@@ -4,33 +4,23 @@ import (
 	"errors"
 	"time"
 
-	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/app/settings"
 )
 
 func (a *App) settingsHost() settings.Host {
-	shell := appShellAdapter{a}
 	return settings.Host{
-		Dispatcher: shell, Router: shell, Session: shell, Theme: shell,
-		DispatchReady: func() bool { return a.Update != nil },
-		RuntimeAssets: memlane.RuntimeAssets, BrandMark: sidebarBrandMark,
-		WindowHidden:    func() bool { return a.windowHidden },
-		WindowInactive:  func() bool { return a.windowInactive },
+		Shell:           a.shellContext(),
+		Prefs:           appShellAdapter{a},
 		OverviewPending: a.coldStartOverviewPending,
 		ConfigChanged:   func(config Config) { a.Config, a.Client.Config = config, config },
-		RuntimeConfigLoaded: func(Config) {
-			a.configError = ""
-			a.overviewFirstUse = overviewFirstUseState{}
-			a.loadProjectVisibility()
-		},
-		RuntimeReady: a.startRuntime,
+		RuntimeReady:    a.startRuntime,
 		ProjectsChanged: func(previous, _ Config) {
 			if s := &a.projectCreate; s.Open && s.TargetProject == "" && !s.Saving {
 				a.syncProjectCreateAgentAccess()
 			}
 			a.reconcileProjectReading(previous.Projects, previous.Common)
 		},
-		CurrentProject: a.current, EditProject: a.openProjectCreation,
+		EditProject: a.openProjectCreation,
 		OpenProjectManagement: func(id string) {
 			for index, project := range a.Config.Projects {
 				if project.ID == id {
@@ -43,7 +33,6 @@ func (a *App) settingsHost() settings.Host {
 		ReadingPolicyChanged:    a.SetReadingPolicyRevision,
 		InvalidateDataset:       a.InvalidateReading,
 		KnowledgeCatalogChanged: a.handleKnowledgeCatalogVersionChanged,
-		ReloadGraphAssets:       a.reloadGraphAssetsAfterOwnerSwitch,
 		RefreshGraph:            a.loadGraph,
 		ChooseProjectFolder: func() (string, error) {
 			if a.ChooseProjectFolder != nil {
@@ -51,28 +40,12 @@ func (a *App) settingsHost() settings.Host {
 			}
 			return "", nil
 		},
-		ChooseDiagnosticPath: func() (string, error) {
-			if a.ChooseDiagnosticPath != nil {
-				return a.ChooseDiagnosticPath()
-			}
-			return "", nil
-		},
-		OpenExistingAgent: func(path string) error {
-			if a.OpenExistingAgent != nil {
-				return a.OpenExistingAgent(path)
-			}
-			return errors.New("无法打开 Agent")
-		},
 		OpenExternalURL: func(url string) error {
 			if a.OpenExternalURL != nil {
 				return a.OpenExternalURL(url)
 			}
 			return errors.New("无法打开链接")
 		},
-		Appearance: a.AppearancePreference, SetAppearance: a.setAppearancePreference,
-		KeepAliveOnQuit: a.KeepAliveOnQuit, SetKeepAliveOnQuit: a.SetKeepAliveOnQuit,
-		RefreshOpenAtLogin: a.RefreshOpenAtLoginAsync,
-		OpenAtLogin:        a.OpenAtLogin, ToggleOpenAtLogin: a.ToggleOpenAtLogin, OpenAtLoginError: func() string { return a.desktopPrefs.LoginError },
 		RenderVersionUpdate: a.versionUpdateSettings,
 	}
 }
@@ -179,8 +152,4 @@ func (a *App) openProjectQueueStatus(index int) {
 	}
 	a.syncSettingsTransport()
 	a.settingsController.OpenProjectQueue(a.Config.Projects[index].ID)
-}
-
-func (a *App) openSettingsFromDeferredBanner() {
-	appShellAdapter{a}.NavigateSettings("记忆提炼")
 }

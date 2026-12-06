@@ -5,7 +5,6 @@ import (
 	"fmt"
 	kitui "github.com/zwhu/memlane/kit/ui"
 	"io/fs"
-	"net/url"
 	"sync"
 	"time"
 
@@ -31,22 +30,18 @@ var embeddedGraph = sync.OnceValues(func() (fs.FS, error) {
 })
 
 func (a *App) initGraph(dir string) {
-	adapter := appShellAdapter{a}
 	assets, _ := embeddedGraph()
 	a.graphController.Controller = appgraph.New(appgraph.Deps{
-		Router: adapter, Fence: adapter, Theme: adapter, AssetsDir: dir, EmbeddedAssets: assets,
-		CurrentProject:      func() (shell.ProjectRef, bool) { p, ok := a.current(); return projectRef(p), ok },
-		IsSetupOnly:         a.isSetupOnlyRuntime,
-		IsWindowHidden:      func() bool { return a.windowHidden || a.windowInactive },
-		HasControl:          func() bool { return a.Config.ProjectControl != nil },
-		ToolGraphSupported:  a.toolGraphSupported,
-		CodeSearchSupported: func() bool { return false },
-		OnOpenSettings:      a.openSettingsFromDeferredBanner,
-		OnPreviewToolGraph:  a.previewToolGraph,
-		OnOpenNodeSource:    a.graphSource,
-		OnLoadPending:       func(p shell.ProjectRef) { a.loadGraphPending(desktopProject(p)) },
-		RenderPendingHint:   func(c *ui.Context, p shell.ProjectRef) { a.graphPendingHint(c, desktopProject(p)) },
-		OnWindowClosed:      a.startupDeferred.stopAllTimers,
+		Shell:              a.shellContext(),
+		AssetsDir:          dir,
+		EmbeddedAssets:     assets,
+		HasControl:         func() bool { return a.Config.ProjectControl != nil },
+		ToolGraphSupported: a.toolGraphSupported,
+		OnPreviewToolGraph: a.previewToolGraph,
+		OnOpenNodeSource:   a.graphSource,
+		OnLoadPending:      func(p shell.ProjectRef) { a.loadGraphPending(desktopProject(p)) },
+		RenderPendingHint:  func(c *ui.Context, p shell.ProjectRef) { a.graphPendingHint(c, desktopProject(p)) },
+		OnWindowClosed:     a.startupDeferred.stopAllTimers,
 		OnRenderError: func(err error) {
 			if a.page == "图谱" {
 				a.graphController.Error = err.Error()
@@ -57,11 +52,10 @@ func (a *App) initGraph(dir string) {
 
 func (a *App) configureGraphTransport() {
 	g := &a.graphController.Controller
-	g.ClientFactory, g.Dispatcher = nil, nil
+	g.ClientFactory = nil
 	if a.Update == nil {
 		return
 	}
-	g.Dispatcher = shell.DispatchFunc(a.Update)
 	client := a.Client
 	if control, ok := a.accessClient(); ok {
 		g.ClientFactory = func() (*api.Client, error) {
@@ -158,7 +152,10 @@ func (a *App) loadGraphPending(p Project) {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		var preview settings.ToolGraphPreview
-		err := client.request(ctx, "GET", "/api/projects/"+url.PathEscape(p.ID)+"/tool-graph/preview", nil, &preview)
+		apiCl, err := newControlAPIClient(client)
+		if err == nil {
+			err = apiCl.ControlToolGraphPreview(ctx, p.ID, &preview)
+		}
 		a.Update(func() {
 			s := &a.graphPending
 			if request != s.Request || epoch != a.epoch || identity != a.readingIdentity || revision != a.access.Directory.Revision {

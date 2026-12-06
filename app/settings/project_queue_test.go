@@ -368,8 +368,8 @@ func TestProjectAutoCaptureSwitchWorksWithoutBacklogJob(t *testing.T) {
 		}
 		requiref(t, !(!tt.HasText(label) || q.projectAutoCapture(a.access.Directory.Projects[0]) != enabled), "switch did not show confirmed project setting %v", enabled)
 		reopened := New(a.CurrentConfig(), nil, Host{
-			HTTP:       a.client.HTTP,
-			Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn }),
+			HTTP:  a.client.HTTP,
+			Shell: shell.Context{Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn })},
 		})
 		reopened.RefreshProjectDirectory()
 		drainReading(t, updates, func() bool { return !reopened.access.Loading })
@@ -406,7 +406,7 @@ func TestProjectRemoveModalSemanticsPendingCountsAndSuccessFlow(t *testing.T) {
 		invalidated = append(invalidated, ds)
 		a.ClearProjectQueues(ds)
 	}
-	a.host.Router = testRouterFunc{onOverview: func() { navigatedOverview = true }}
+	a.host.Shell.Router = testRouterFunc{onOverview: func() { navigatedOverview = true }}
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
