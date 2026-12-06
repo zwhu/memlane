@@ -41,12 +41,9 @@ func (in commonInput) prepareOnly() bool {
 }
 
 const (
-	defaultCommonID   = "memlane-common"
-	defaultCommonName = "通用记忆"
-	// defaultCommonDataset is the native engine's reserved common dataset
-	// (core/engine/native.ReservedCommonDatasetID): documents ingested there
-	// are stored as kind='common' memories, which the 通用记忆 APIs require.
-	defaultCommonDataset = "common"
+	defaultCommonID      = domain.DefaultCommonID
+	defaultCommonName    = domain.DefaultCommonName
+	defaultCommonDataset = domain.DefaultCommonDatasetID
 )
 
 // ensureDefaultCommon binds a default common-knowledge dataset in the unified
@@ -58,8 +55,7 @@ func (s *Server) ensureDefaultCommon(ctx context.Context) (domain.CommonConfig, 
 	if common, err := s.commonConfig(ctx); !errors.Is(err, domain.ErrNotFound) {
 		return common, err
 	}
-	common, created, err := s.store.EnsureCommonConfig(ctx, domain.CommonConfig{
-		ID: defaultCommonID, Name: defaultCommonName, DatasetID: defaultCommonDataset, DatasetName: defaultCommonName})
+	common, created, err := s.store.EnsureCommonConfig(ctx, domain.DefaultCommonConfig())
 	if err == nil && created {
 		s.PublishEvent("project_updated", common.ID, common.DatasetID)
 	}

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zwhu/memlane/core/engine"
 )
@@ -74,5 +75,36 @@ func TestSearchHitWireAlwaysHasProvenanceArrays(t *testing.T) {
 	must(t, json.Unmarshal(wire, &back))
 	if len(back) != 1 || back[0].DocumentID != "x" || back[0].SourceEntryIDs == nil {
 		t.Fatalf("round trip = %+v", back)
+	}
+}
+
+func TestDocumentIngestDefaultsEffectiveDateAndPreservesEmptySession(t *testing.T) {
+	e, db := openV30Test(t, nil)
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "d"}
+	today := time.Now().Format(time.DateOnly)
+
+	res, err := e.Ingest(ctx, engine.IngestRequest{
+		Scope:   scope,
+		Kind:    engine.IngestKindDocument,
+		Content: "direct doc without context_date or session",
+	})
+	must(t, err)
+	var sessionID, effectiveDate string
+	must(t, db.QueryRowContext(ctx, `SELECT session_id, effective_date FROM memories WHERE id=?`, res.DocumentID).Scan(&sessionID, &effectiveDate))
+	if sessionID != "" || effectiveDate != today {
+		t.Fatalf("direct doc row session_id=%q effective_date=%q, want empty session and %q", sessionID, effectiveDate, today)
+	}
+
+	explicit, err := e.Ingest(ctx, engine.IngestRequest{
+		Scope:      scope,
+		Kind:       engine.IngestKindDocument,
+		Content:    "direct doc with explicit date",
+		SourceMeta: engine.SourceMeta{SessionID: "sess-1", ContextDate: "2026-04-05"},
+	})
+	must(t, err)
+	must(t, db.QueryRowContext(ctx, `SELECT session_id, effective_date FROM memories WHERE id=?`, explicit.DocumentID).Scan(&sessionID, &effectiveDate))
+	if sessionID != "sess-1" || effectiveDate != "2026-04-05" {
+		t.Fatalf("explicit doc row session_id=%q effective_date=%q", sessionID, effectiveDate)
 	}
 }

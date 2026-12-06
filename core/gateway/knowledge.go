@@ -388,9 +388,16 @@ func catalogItemFromMemory(project string, row domain.UnifiedMemoryPageRow) cata
 	if row.Kind == "common" {
 		kind = "common"
 	}
+	var sources []string
+	if row.SourceMessageIDsJSON != "" && json.Unmarshal([]byte(row.SourceMessageIDsJSON), &sources) != nil {
+		sources = nil
+	}
+	if len(sources) == 0 {
+		sources = nil
+	}
 	return catalogItem{ProjectID: project, DatasetID: row.DatasetID, DocID: row.ID, DocumentID: row.ID,
 		Title: row.Title, DocName: firstNonEmptyString(row.DocName, row.Title), DocLabel: firstNonEmptyString(row.DocLabel, row.Title),
-		Kind: kind, MemoryKind: row.Kind, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal, Category: row.Category, CommonCategory: row.CommonCategory,
+		Kind: kind, MemoryKind: row.Kind, SourceEntryIDs: sources, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal, Category: row.Category, CommonCategory: row.CommonCategory,
 		ContentHash: row.ContentHash, SessionID: row.SessionID, AgentID: row.AgentID, AgentKind: row.AgentKind, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		LessonType: row.LessonType, StateKey: row.StateKey}
 }

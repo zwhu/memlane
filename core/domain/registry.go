@@ -70,12 +70,31 @@ type RegistryDefaults struct {
 	ReservedDatasetsJSON, ToolGraphJSON, HostTargetsJSON, ExtraJSON string
 }
 
+const (
+	DefaultCommonID        = "memlane-common"
+	DefaultCommonName      = "通用记忆"
+	DefaultCommonDatasetID = "common"
+)
+
 type CommonConfig struct {
 	ID, Name, Kind, DatasetID, DatasetName string
 	CodeEnabled                            bool
 	Status                                 string
 	DesiredRevision                        int
 	OperationID, AppliedJSON, ExtraJSON    string
+}
+
+// DefaultCommonConfig returns the canonical native single-store common
+// knowledge dataset binding. Its DatasetID matches the native engine's reserved
+// common dataset so documents ingested there are stored as kind='common'.
+func DefaultCommonConfig() CommonConfig {
+	return CommonConfig{
+		ID:          DefaultCommonID,
+		Name:        DefaultCommonName,
+		Kind:        "common",
+		DatasetID:   DefaultCommonDatasetID,
+		DatasetName: DefaultCommonName,
+	}
 }
 
 type SessionBinding struct {

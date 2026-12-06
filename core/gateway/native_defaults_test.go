@@ -182,3 +182,54 @@ func TestCatalogExposesMemoryKindAndSourceEntryIDs(t *testing.T) {
 		t.Fatalf("knowledge page memory_kind = %+v", kinds)
 	}
 }
+
+func TestMCPRememberDocumentNoForgedSessionAndDefaultDate(t *testing.T) {
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	srv, _, handler, token := setupMCPGateway(t, false, eng)
+	today := time.Now().Format(time.DateOnly)
+
+	res, msg := callMCPTool(t, handler, token, "remember", map[string]any{
+		"project_id":      "p",
+		"content":         "# 独立文档\n未传 session_id 与 context_date",
+		"idempotency_key": "idem-doc-no-session",
+	})
+	if msg != "" || res["task_id"] == "" {
+		t.Fatalf("remember(no session) = %+v msg=%q", res, msg)
+	}
+	res2, msg2 := callMCPTool(t, handler, token, "remember", map[string]any{
+		"project_id":      "p",
+		"content":         "显式会话文档",
+		"session_id":      "explicit-mcp-session",
+		"context_date":    "2026-03-04",
+		"idempotency_key": "idem-doc-with-session",
+	})
+	if msg2 != "" || res2["task_id"] == "" {
+		t.Fatalf("remember(with session) = %+v msg=%q", res2, msg2)
+	}
+	for range 2 {
+		processExpectedInboxWork(t, srv)
+	}
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	metas := map[string]engine.SourceMeta{}
+	for _, in := range eng.ingest {
+		if in.Kind != engine.IngestKindDocument {
+			continue
+		}
+		var body string
+		switch v := in.Content.(type) {
+		case string:
+			body = v
+		case json.RawMessage:
+			must(t, json.Unmarshal(v, &body))
+		}
+		metas[body] = in.SourceMeta
+	}
+	if m := metas["# 独立文档\n未传 session_id 与 context_date"]; m.SessionID != "" || m.ContextDate != today {
+		t.Fatalf("MCP sessionless doc source_meta = %+v, want empty session and %s", m, today)
+	}
+	if m := metas["显式会话文档"]; m.SessionID != "explicit-mcp-session" || m.ContextDate != "2026-03-04" {
+		t.Fatalf("MCP explicit session doc source_meta = %+v", m)
+	}
+}

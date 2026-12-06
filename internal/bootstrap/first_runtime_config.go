@@ -243,7 +243,12 @@ func writeFirstRuntimeConfig(configPath string, store StoreResult) error {
 		"completion_url": gateway, "completion_token_file": completionToken, "management_token_file": managementToken, "gateway_url": gateway,
 		"generation_file": filepath.Join(root, "generation.json"), "generation_mode": "unconfigured", "model": "",
 		"client_state_file": filepath.Join(root, "app-state.json"),
-		"projects":          []any{}, "common_datasets": []any{},
+		"projects": []any{},
+		"common_datasets": []any{map[string]any{
+			"id":         domain.DefaultCommonID,
+			"name":       domain.DefaultCommonName,
+			"dataset_id": domain.DefaultCommonDatasetID,
+		}},
 		"project_control": map[string]any{
 			"url": gateway, "registry_file": filepath.Join(root, "projects.json"), "management_token_file": managementToken,
 			"agent_control_token_files": map[string]string{},
