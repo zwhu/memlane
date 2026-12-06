@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -612,15 +613,39 @@ func (a *Controller) activateGenerationProfile(ref GenerationRef) {
 	}
 	s.Busy, s.Error, s.AgentChoiceID, s.ProviderChoiceID = true, "", "", ""
 	revision := s.Generation.Revision
+	configPath := a.config.ConfigFile
+	syncFirstInstall := a.config.FirstInstall != nil && configPath != "" && (a.config.FirstInstall.Setup || a.config.GenerationSetupOnly)
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
 		err := client.request(ctx, "POST", "/api/generation/activate", map[string]any{
 			"profile": ref, "expected_revision": revision, "operation_id": integrationOperation(),
 		}, nil)
 		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
+		var reloaded *Config
+		if err == nil && syncFirstInstall {
+			if row, ok := dir.row(&ref); ok && len(row.Digest) == 64 {
+				if exe, exeErr := os.Executable(); exeErr == nil {
+					if prepared, openErr := bootstrap.OpenLocalRuntime(configPath, exe); openErr == nil {
+						if actErr := bootstrap.ActivateFirstRuntime(ctx, prepared, bootstrap.FirstGenerationReference{ID: ref.ID, Revision: int64(ref.Revision)}, row.Digest, int64(dir.Revision)); actErr == nil {
+							_ = bootstrap.ClearFirstSetupDeferred(configPath)
+							if cfg, loadErr := LoadConfig(configPath); loadErr == nil {
+								reloaded = &cfg
+							}
+						}
+					}
+				}
+			}
+		}
 		return func() {
 			s.Busy = false
 			if readErr == nil {
 				s.Generation = dir
+			}
+			if reloaded != nil {
+				a.setConfig(*reloaded)
+				a.setupDeferredMode = false
+				if a.host.RuntimeConfigLoaded != nil {
+					a.host.RuntimeConfigLoaded(*reloaded)
+				}
 			}
 			if err != nil {
 				s.Error = ControlUserError(err)

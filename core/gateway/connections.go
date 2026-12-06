@@ -25,6 +25,8 @@ type connectionPreview struct {
 	Kind            string   `json:"kind"`
 	Status          string   `json:"status"`
 	Target          string   `json:"target,omitempty"`
+	Files           []string `json:"files,omitempty"`
+	SkillPath       string   `json:"skill_path,omitempty"`
 	BackupPlan      string   `json:"backup_plan"`
 	RequiresReload  bool     `json:"requires_reload"`
 	RequiresTrust   bool     `json:"requires_host_trust"`
@@ -138,6 +140,16 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	}
 	if len(p.edit.Previews) > 0 {
 		p.view.Target = p.edit.Previews[0].Path
+		seen := make(map[string]bool, len(p.edit.Previews))
+		for _, prev := range p.edit.Previews {
+			if prev.Path != "" && !seen[prev.Path] {
+				seen[prev.Path] = true
+				p.view.Files = append(p.view.Files, prev.Path)
+			}
+		}
+	}
+	if skillPath, err := hooks.MemlaneRecallSkillPath(discovery.Home); err == nil && skillPath != "" {
+		p.view.SkillPath = skillPath
 	}
 	if replaced := p.binding.StoreSwitchHosts(); len(replaced) > 0 || (p.binding.Baseline.StoreRoot != "" && p.binding.Baseline.StoreRoot != p.binding.Target.StoreRoot) {
 		if len(replaced) == 0 {

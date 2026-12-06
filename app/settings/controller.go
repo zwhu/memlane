@@ -224,6 +224,12 @@ func (a *Controller) setConfig(config Config) {
 
 func (a *Controller) Start() {
 	if a.initialSetup {
+		if a.onboardingNeedsRuntime() {
+			if !a.environment.Busy && !a.environment.AutoStartAttempted {
+				a.ensureLocalRuntimeStarted()
+			}
+			return
+		}
 		if a.config.ProjectControl != nil {
 			a.RefreshIntegrations()
 		}

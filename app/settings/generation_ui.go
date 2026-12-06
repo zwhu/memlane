@@ -439,11 +439,13 @@ func (a *Controller) generationConfigurationFor(c *ui.Context, edit, enable bool
 	s := &a.integrations
 	if !s.generationReady() {
 		tok := a.tokens()
-		kitui.Text(c, tok, "记忆提炼配置尚未载入", kitui.RoleMeta)
-		if s.GenerationError != "" {
-			kitui.Text(c, tok, s.GenerationError, kitui.RoleMeta).TextColor(tok.Danger)
-		}
-		kitui.TextButton(c, tok, "读取记忆提炼配置", a.RefreshIntegrations)
+		ui.Column(c.Key("generation-unloaded")).FillWidth().Gap(kitui.Sp3).AlignItems(ui.Start).Children(func() {
+			kitui.Text(c, tok, "记忆提炼配置尚未载入", kitui.RoleMeta)
+			if s.GenerationError != "" {
+				kitui.Text(c, tok, s.GenerationError, kitui.RoleMeta).TextColor(tok.Danger)
+			}
+			kitui.TextButton(c, tok, "读取记忆提炼配置", a.RefreshIntegrations)
+		})
 		return
 	}
 	ui.Column(c).FillWidth().Gap(0).Children(func() { a.generationWorkspaceContent(c, edit, enable) })
@@ -465,6 +467,8 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 			mode = "provider"
 			if row, ok := s.Generation.row(s.Generation.Active); ok {
 				mode = row.Profile.Mode
+			} else if a.initialSetup && s.hasAvailableProcessingBridge() {
+				mode = "agent_bridge"
 			}
 		}
 		a.chooseGenerationSource(mode)

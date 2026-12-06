@@ -216,6 +216,8 @@ type ConnectionPreview struct {
 	Kind                 string          `json:"kind,omitempty"`
 	Status               string          `json:"status,omitempty"`
 	Target               string          `json:"target,omitempty"`
+	Files                []string        `json:"files,omitempty"`
+	SkillPath            string          `json:"skill_path,omitempty"`
 	DisabledPlugins      []string        `json:"disabled_plugins,omitempty"`
 	EnabledPlugin        string          `json:"enabled_plugin,omitempty"`
 	Summary              string          `json:"summary,omitempty"`

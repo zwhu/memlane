@@ -274,10 +274,17 @@ func (a *Controller) refreshConnectionsControl(c *ui.Context, hostName string) {
 func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection, preview controlplane.ConnectionPreview, repair bool) {
 	tok, s := a.tokens(), &a.integrations
 	insetCard(c, tok, "connection-preview-"+row.ID, kitui.Sp1, func() {
-		heading := ternary(repair, "将修复 "+connectionName(row.Kind)+" 的 Memlane Hooks 配置，原配置会自动备份。", "将为 "+connectionName(row.Kind)+" 添加 Memlane 连接。")
+		heading := ternary(repair, "将修复 "+connectionName(row.Kind)+" 的 Memlane Hooks 配置，原配置会自动备份。", "将为 "+connectionName(row.Kind)+" 写入内置 Hooks 与连接配置，原配置会自动备份。")
 		kitui.Text(c, tok, heading, kitui.RoleBody).FontWeight(500)
-		if preview.Target != "" {
-			kitui.Text(c, tok, "配置文件 "+preview.Target, kitui.RoleMeta)
+		files := preview.Files
+		if len(files) == 0 && preview.Target != "" {
+			files = []string{preview.Target}
+		}
+		for _, file := range files {
+			kitui.Text(c, tok, "配置文件 "+compactHomePath(file), kitui.RoleMeta).Font(kitui.FontMono).FontSize(kitui.FSCaption)
+		}
+		if preview.SkillPath != "" {
+			kitui.Text(c, tok, "召回 Skill "+compactHomePath(preview.SkillPath), kitui.RoleMeta).Font(kitui.FontMono).FontSize(kitui.FSCaption)
 		}
 		if len(preview.DisabledPlugins) > 0 {
 			kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧连接绑定。", len(preview.DisabledPlugins)), kitui.RoleMeta)
