@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/lexical"
 	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
@@ -52,6 +54,17 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		return out, engine.ErrInvalidArgument
 	}
 	query := CompileFTSQuery(req.Query)
+	var coverage *strictCoverage
+	if req.Filters.StrictHookRelevance {
+		strict, ok := newStrictCoverage(query)
+		if !ok {
+			// Only single CJK characters (or nothing) survived compilation:
+			// automatic hook recall abstains instead of matching noise.
+			out.OK = true
+			return out, nil
+		}
+		coverage = &strict
+	}
 	match := cmp.Or(query.ChunkMatch, query.ChunkFallbackMatch)
 	if match == "" {
 		out.OK = true
@@ -61,14 +74,68 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	for _, term := range append(query.Terms, query.ExactTerms...) {
 		match += " OR {title synonym_tokens}:" + ftsLiteral(term)
 	}
-	out, err = e.searchMatch(ctx, req, out, match)
-	if err == nil && len(out.Hits) == 0 && query.ChunkFallbackMatch != "" && query.ChunkMatch != "" {
-		return e.searchMatch(ctx, req, out, query.ChunkFallbackMatch)
+	out, err = e.searchMatch(ctx, req, out, match, coverage)
+	if err == nil && len(out.Hits) == 0 && query.ChunkFallbackMatch != "" && query.ChunkMatch != "" && coverage == nil {
+		return e.searchMatch(ctx, req, out, query.ChunkFallbackMatch, nil)
 	}
 	return out, err
 }
 
-func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out engine.SearchResult, match string) (engine.SearchResult, error) {
+// strictCoverage is the minimum lexical evidence a direct chunk must carry for
+// ordinary automatic hook recall (SearchFilters.StrictHookRelevance).
+type strictCoverage struct {
+	exact []string
+	terms []string
+}
+
+// newStrictCoverage drops single-CJK-character terms (CompileFTSQuery promotes
+// them to Terms when nothing else is left); ok is false when no informative
+// term or exact identifier remains.
+func newStrictCoverage(query CompiledFTSQuery) (strictCoverage, bool) {
+	cov := strictCoverage{exact: query.ExactTerms}
+	for _, term := range query.Terms {
+		if r, n := utf8.DecodeRuneInString(term); n == len(term) && lexical.IsCJK(r) {
+			continue
+		}
+		cov.terms = append(cov.terms, term)
+	}
+	return cov, len(cov.exact)+len(cov.terms) > 0
+}
+
+// keeps reports whether a chunk matches an exact identifier, or enough distinct
+// query terms in its combined lexical bag (body, write-time phrases, title, synonyms).
+func (s strictCoverage) keeps(exactTokens, wordTokens, title, synonyms string) bool {
+	extraExact, titleWords := lexical.Tokenize(title)
+	synExact, synWords := lexical.Tokenize(synonyms)
+	exactBag := " " + exactTokens + " " + strings.Join(extraExact, " ") + " " + strings.Join(synExact, " ") + " "
+	for _, term := range s.exact {
+		if strings.Contains(exactBag, " "+term+" ") {
+			return true
+		}
+	}
+	need := min(2, len(s.terms))
+	if need == 0 || len(s.terms) == 1 && len(s.exact) > 0 {
+		return false
+	}
+	words := map[string]bool{}
+	for _, word := range slices.Concat(strings.Fields(wordTokens), titleWords, synWords) {
+		words[word] = true
+	}
+	matched := 0
+	for _, term := range s.terms {
+		if words[term] {
+			matched++
+		}
+	}
+	return matched >= need
+}
+
+type searchRow struct {
+	hit  engine.SearchHit
+	keep bool
+}
+
+func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out engine.SearchResult, match string, coverage *strictCoverage) (engine.SearchResult, error) {
 	limit := min(pageLimit(req.Limit, pageLimit(req.Filters.Limit, 20)), 1000)
 	if req.Filters.Limit > 0 {
 		limit = min(limit, req.Filters.Limit)
@@ -76,12 +143,21 @@ func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out 
 	seen := map[[2]string]engine.SearchHit{}
 	facts := map[[2]string]bool{}
 	session, kinds, tags := recallSessionFilter(req.Filters), jsonList(recallKinds(req.Filters.Kind)), jsonList(req.Filters.NodeSets)
+	// Coverage columns are only materialized for strict hook recall; every other
+	// caller selects constant empty strings and keeps its original SQL plan and scores.
+	directCoverage, noCoverage := "'' AS cov_exact,'' AS cov_words,'' AS cov_title,'' AS cov_synonyms", "'','','',''"
+	if coverage != nil {
+		directCoverage = "c.exact_tokens||' '||c.phrase_exact_tokens AS cov_exact,c.fts_tokens||' '||c.phrase_fts_tokens AS cov_words,c.title AS cov_title,c.synonym_tokens AS cov_synonyms"
+	}
+	var rows []searchRow
 	err := e.readTx(ctx, func(tx *sql.Tx) error {
 		for _, scope := range req.Scopes {
-			hits, err := sqliteutil.Query(ctx, tx, func(row *sql.Rows) (hit engine.SearchHit, err error) {
-				var kind, sources string
+			hits, err := sqliteutil.Query(ctx, tx, func(row *sql.Rows) (out searchRow, err error) {
+				var kind, sources, covExact, covWords, covTitle, covSynonyms string
+				hit := &out.hit
 				hit.DatasetID = scope.DatasetID
-				if err = row.Scan(&hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &hit.Score, &hit.DirectMatch, &hit.SessionID, &sources); err != nil {
+				if err = row.Scan(&hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &hit.Score, &hit.DirectMatch, &hit.SessionID, &sources,
+					&covExact, &covWords, &covTitle, &covSynonyms); err != nil {
 					return
 				}
 				hit.SourceEntryIDs = searchSourceEntryIDs(sources)
@@ -90,21 +166,22 @@ func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out 
 				}
 				hit.NativeKind, hit.SourceType = kind, engine.SearchSourceType(kind)
 				hit.Metadata = map[string]any{"native_kind": kind}
+				out.keep = coverage == nil || !hit.DirectMatch || coverage.keeps(covExact, covWords, covTitle, covSynonyms)
 				return
 			}, `
 WITH matches AS MATERIALIZED (
  SELECT c.*, -bm25(search_fts) AS relevance FROM search_fts JOIN search_chunks c ON c.chunk_rowid=search_fts.rowid
  WHERE search_fts MATCH ? AND c.dataset_id=? AND c.lifecycle_state IN ('active','stale')
 ), candidates AS (
- SELECT m.id,m.kind,c.title,c.content,m.lifecycle_state,m.session_id,m.meta_json,1.0 + c.relevance AS score, true AS direct_match,`+memorySourcesSQL+` AS sources
+ SELECT m.id,m.kind,c.title,c.content,m.lifecycle_state,m.session_id,m.meta_json,1.0 + c.relevance AS score, true AS direct_match,`+memorySourcesSQL+` AS sources,`+directCoverage+`
  FROM matches c JOIN memories m ON m.id=c.memory_id
  WHERE m.lifecycle_state IN ('active','stale') AND m.kind IN ('memory','direct','common','file') AND ?<>'graph'
  UNION ALL
- SELECT q.entry_id,'qa',c.title,c.content,'active',q.session_id,json_patch(CASE WHEN json_type(q.payload_json,'$.source_meta')='object' THEN json_extract(q.payload_json,'$.source_meta') ELSE '{}' END,  `+strings.ReplaceAll(messageContentSQL, "payload_json", "q.payload_json")+`),`+rawQAScorePrior+` * (1.0 + c.relevance),true,json_array(q.entry_id)
+ SELECT q.entry_id,'qa',c.title,c.content,'active',q.session_id,json_patch(CASE WHEN json_type(q.payload_json,'$.source_meta')='object' THEN json_extract(q.payload_json,'$.source_meta') ELSE '{}' END,  `+strings.ReplaceAll(messageContentSQL, "payload_json", "q.payload_json")+`),`+rawQAScorePrior+` * (1.0 + c.relevance),true,json_array(q.entry_id),`+directCoverage+`
  FROM matches c JOIN messages q ON q.row_id=c.message_row_id
  WHERE q.kind='capture_qa' AND q.archive_state='available' AND q.delivery_purpose='qa' AND q.extract_result_unknown=0 AND coalesce(json_extract(q.meta_json,'$.session_end_result_unknown'),0)=0 AND q.entry_id<>'' AND (?='' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''),q.user_id)=?) AND ?<>'graph'
  UNION ALL
- SELECT m.id,m.kind,m.title,e.fact_text,m.lifecycle_state,m.session_id,m.meta_json,0.5,false,`+memorySourcesSQL+`
+ SELECT m.id,m.kind,m.title,e.fact_text,m.lifecycle_state,m.session_id,m.meta_json,0.5,false,`+memorySourcesSQL+`,`+noCoverage+`
  FROM graph_edges e JOIN json_each(e.sources_json) source JOIN memories m ON `+liveGraphSourceSQL+`
  WHERE e.dataset_id=? AND e.superseded_by IS NULL AND ?<>'chunks' AND EXISTS (
  SELECT 1 FROM matches c WHERE c.edge_id=e.id OR c.entity_id IN (e.src_id,e.dst_id) OR
@@ -116,7 +193,7 @@ WITH matches AS MATERIALIZED (
  AND (anchor.src_id IN (e.src_id,e.dst_id) OR anchor.dst_id IN (e.src_id,e.dst_id))
  ))
 )
-SELECT id,kind,title,content,score*CASE lifecycle_state WHEN 'stale' THEN 0.75 ELSE 1 END,direct_match,session_id,sources
+SELECT id,kind,title,content,score*CASE lifecycle_state WHEN 'stale' THEN 0.75 ELSE 1 END,direct_match,session_id,sources,cov_exact,cov_words,cov_title,cov_synonyms
 FROM candidates WHERE (?='' OR session_id=?)
 AND (coalesce(json_array_length(?),0)=0 OR kind IN (SELECT value FROM json_each(?)))
 AND (coalesce(json_array_length(?),0)=0 OR EXISTS (
@@ -127,24 +204,32 @@ ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.UserID, scope.UserI
 			if err != nil {
 				return err
 			}
-			for _, hit := range hits {
-				if !hit.DirectMatch && out.GraphContext != nil && len(out.GraphContext.Facts) < limit {
-					key := [2]string{hit.DatasetID, hit.Snippet}
-					if !facts[key] {
-						facts[key] = true
-						out.GraphContext.Facts = append(out.GraphContext.Facts, engine.GraphSearchFact{DatasetID: hit.DatasetID, Text: hit.Snippet})
-					}
-				}
-				key := [2]string{hit.DatasetID, hit.DocumentID}
-				if old, ok := seen[key]; !ok || hit.Score > old.Score {
-					seen[key] = hit
-				}
-			}
+			rows = append(rows, hits...)
 		}
 		return nil
 	})
 	if err != nil {
 		return out, err
+	}
+	// Strict hook recall drops under-covered direct chunks before the limit is
+	// applied, and never surfaces graph expansion without a surviving direct match.
+	indirectAllowed := coverage == nil || slices.ContainsFunc(rows, func(row searchRow) bool { return row.keep && row.hit.DirectMatch })
+	for _, row := range rows {
+		hit := row.hit
+		if !row.keep || !hit.DirectMatch && !indirectAllowed {
+			continue
+		}
+		if !hit.DirectMatch && out.GraphContext != nil && len(out.GraphContext.Facts) < limit {
+			key := [2]string{hit.DatasetID, hit.Snippet}
+			if !facts[key] {
+				facts[key] = true
+				out.GraphContext.Facts = append(out.GraphContext.Facts, engine.GraphSearchFact{DatasetID: hit.DatasetID, Text: hit.Snippet})
+			}
+		}
+		key := [2]string{hit.DatasetID, hit.DocumentID}
+		if old, ok := seen[key]; !ok || hit.Score > old.Score {
+			seen[key] = hit
+		}
 	}
 	for _, hit := range seen {
 		out.Hits = append(out.Hits, hit)
