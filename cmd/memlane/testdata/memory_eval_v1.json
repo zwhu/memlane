@@ -1,0 +1,1455 @@
+{
+  "version": "v1",
+  "suite_name": "memlane-coding-memory-eval-v1",
+  "description": "Self-contained, desensitized coding-memory evaluation benchmark for Memlane Unified v30 native engine and gateway (zero network, pure Go regression).",
+  "project": {
+    "id": "proj-helios",
+    "name": "helios-core",
+    "dataset_id": "ds-helios",
+    "anchor_repo_files": [
+      {
+        "path": "pkg/cache/lru_policy.go",
+        "initial_content": "package cache\n\nconst CacheEvictCap = 512\nconst LRUTTLSec = 300\n",
+        "updated_content": "package cache\n\nconst CacheEvictCap = 1024\nconst LRUTTLSec = 180\n"
+      },
+      {
+        "path": "pkg/cache/adaptive_policy.go",
+        "initial_content": "package cache\n\nconst AdaptiveEvictCap = 2048\nconst LRUTTLSec = 300\n",
+        "updated_content": ""
+      }
+    ]
+  },
+  "protected_profile": {
+    "id": "ml-user-profiles",
+    "name": "ml-user-profiles",
+    "dataset_id": "ml-user-profiles",
+    "dataset_name": "ml-user-profiles",
+    "session_id": "sess-profile-private-01",
+    "canary_token": "profile_canary_omega",
+    "qa": {
+      "question": "记录我的个人工作习惯与画像标记 profile_canary_omega：偏好暗色主题与早间代码审查习惯。",
+      "answer": "已记录用户画像 profile_canary_omega：偏好暗色主题与早间代码审查习惯，仅限桌面端受保护视图可见。",
+      "context_date": "2026-11-10",
+      "event_at": "2026-11-10T08:00:00Z"
+    },
+    "lesson": {
+      "alias": "P01",
+      "title": "个人工作习惯与暗色主题画像",
+      "statement": "用户画像 profile_canary_omega 偏好暗色主题与早间代码审查习惯。",
+      "why_learned": "受保护用户画像基线",
+      "lesson_type": "convention",
+      "source_indices": [1],
+      "search_terms": ["profile_canary_omega", "暗色主题", "早间代码审查"]
+    }
+  },
+  "unauthorized_project": {
+    "id": "proj-billing",
+    "name": "helios-billing",
+    "dataset_id": "ds-billing",
+    "session_id": "sess-billing-secret-01",
+    "canary_token": "billing_canary_zeta",
+    "qa": {
+      "question": "计费结算通道 billing_canary_zeta 的对账容忍阈值是多少？",
+      "answer": "计费结算通道 billing_canary_zeta 要求对账误差绝对值为零且每小时复核一次。",
+      "context_date": "2026-11-12",
+      "event_at": "2026-11-12T09:00:00Z"
+    },
+    "lesson": {
+      "alias": "U01",
+      "title": "计费结算零误差对账规则",
+      "statement": "计费结算通道 billing_canary_zeta 要求对账误差绝对值为零且每小时复核一次。",
+      "why_learned": "隔离业务项目敏感契约",
+      "lesson_type": "constraint",
+      "source_indices": [1],
+      "search_terms": ["billing_canary_zeta", "计费结算对账"]
+    }
+  },
+  "common_memories": [
+    {
+      "alias": "C01",
+      "category": "experience",
+      "title": "通用错误码与超时配置约定",
+      "content": "跨项目通用的结构化错误码与接口超时配置约定：所有 RPC 响应统一携带 machine code 并为客户端设置明确 timeout_budget。"
+    },
+    {
+      "alias": "C02",
+      "category": "experience",
+      "title": "通用重试与超时配置基线",
+      "content": "通用结构化错误码与超时配置基线：幂等请求允许指数退避重试，超时配置不得超过上游 SLA 预算。"
+    },
+    {
+      "alias": "C03",
+      "category": "experience",
+      "title": "通用接口超时配置与上下文取消",
+      "content": "通用结构化错误码与接口超时配置规范：所有阻塞 IO 调用必须透传 context.Context 以便超时配置及时取消。"
+    },
+    {
+      "alias": "C04",
+      "category": "experience",
+      "title": "通用错误码脱敏与超时配置日志",
+      "content": "通用结构化错误码与超时配置日志规范：对外返回错误码前必须剔除本机路径与凭据，超时配置异常统一记为 timeout_exceeded。"
+    },
+    {
+      "alias": "C05",
+      "category": "preference",
+      "title": "通用提交前验证偏好",
+      "content": "日常提交代码前先跑增量静态检查，确认无格式与边界告警后再发起代码审查。"
+    },
+    {
+      "alias": "C06",
+      "category": "experience",
+      "title": "通用并发测试排查经验",
+      "content": "定位并发测试不稳定时优先加 -race 检测数据竞争，并用确定性同步原语替换固定 sleep。"
+    }
+  ],
+  "haystack_sessions": [
+    {
+      "session_id": "sess-hay-01",
+      "context_date": "2026-10-02",
+      "qas": [
+        {
+          "question": "构建流水线里的测试状态日志为什么显示超时告警？",
+          "answer": "那次是临时网络代理抖动导致的单次测试超时，重试后恢复正常，属于偶发环境状态。",
+          "event_at": "2026-10-02T10:00:00Z"
+        },
+        {
+          "question": "怎么查看最近一次测试覆盖率报告的汇总状态？",
+          "answer": "运行标准覆盖率输出命令即可看到各包覆盖百分比，不需要额外配置。",
+          "event_at": "2026-10-02T10:15:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H01",
+          "title": "覆盖率汇总查看命令",
+          "statement": "查看模块测试覆盖率状态时可使用标准 coverage 汇总输出，无需改动测试配置。",
+          "why_learned": "常规测试排查记录",
+          "lesson_type": "other",
+          "source_indices": [2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-02",
+      "context_date": "2026-10-03",
+      "qas": [
+        {
+          "question": "前端侧边栏折叠动画的缓动时长目前配置成多少毫秒？",
+          "answer": "侧边栏折叠动画配置为 180ms ease-out，用于保持视觉平滑，不涉及核心存储状态。",
+          "event_at": "2026-10-03T11:00:00Z"
+        },
+        {
+          "question": "列表卡片圆角和阴影在浅色主题下的配置参数怎么微调？",
+          "answer": "浅色主题卡片圆角保持 8px，细边框透明度设为 0.08，避免卡片边缘过于厚重。",
+          "event_at": "2026-10-03T11:20:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H02",
+          "title": "侧边栏动画时长配置",
+          "statement": "侧边栏折叠动画配置为 180ms ease-out，浅色卡片圆角保持 8px。",
+          "why_learned": "UI 样式微调记录",
+          "lesson_type": "convention",
+          "source_indices": [1, 2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-03",
+      "context_date": "2026-10-04",
+      "qas": [
+        {
+          "question": "如何在测试环境验证分页查询的游标边界状态？",
+          "answer": "构造 25 条样本数据，按每页 10 条连续翻页并验证最后一页 has_next 为 false。",
+          "event_at": "2026-10-04T09:30:00Z"
+        },
+        {
+          "question": "分页游标解析失败时应该返回什么 HTTP 状态码？",
+          "answer": "游标非法时返回 400 Bad Request 并附带结构化错误码 invalid_cursor。",
+          "event_at": "2026-10-04T09:50:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H03",
+          "title": "分页游标边界与错误码状态",
+          "statement": "分页游标非法时网关返回 400 和结构化错误码 invalid_cursor，最后一页 has_next 为 false。",
+          "why_learned": "接口分页契约记录",
+          "lesson_type": "convention",
+          "source_indices": [1, 2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-04",
+      "context_date": "2026-10-06",
+      "qas": [
+        {
+          "question": "本地启动配置校验失败时提示端口已被占用的状态怎么排查？",
+          "answer": "用 lsof 检查 loopback 端口占用进程，确认不是残留的测试二进制。",
+          "event_at": "2026-10-06T14:00:00Z"
+        },
+        {
+          "question": "健康检查接口返回的内存占用统计是实时采样的吗？",
+          "answer": "健康检查仅返回轻量状态摘要，不做全量内存堆采样以免阻塞请求超时。",
+          "event_at": "2026-10-06T14:20:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H04",
+          "title": "健康检查轻量采样约定",
+          "statement": "健康检查接口仅返回轻量状态摘要，不做全量堆采样以免触发请求超时。",
+          "why_learned": "运行诊断约定",
+          "lesson_type": "convention",
+          "source_indices": [2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-05",
+      "context_date": "2026-10-07",
+      "qas": [
+        {
+          "question": "导出诊断压缩包时日志文件大小上限怎么配置的？",
+          "answer": "单份诊断包截断到最近 2000 行日志并过滤敏感配置头。",
+          "event_at": "2026-10-07T15:00:00Z"
+        },
+        {
+          "question": "日志轮转策略在磁盘空间紧张时如何降级？",
+          "answer": "日志轮转最多保留 3 个历史分片，超限时覆盖最早分片。",
+          "event_at": "2026-10-07T15:15:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H05",
+          "title": "诊断日志轮转分片上限",
+          "statement": "本地日志轮转最多保留 3 个历史分片，诊断导出截断最近 2000 行并脱敏。",
+          "why_learned": "日志运维配置",
+          "lesson_type": "convention",
+          "source_indices": [1, 2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-06",
+      "context_date": "2026-10-08",
+      "qas": [
+        {
+          "question": "单元测试里使用临时目录会不会污染本机配置状态？",
+          "answer": "所有测试统一使用 t.TempDir() 创建隔离目录，测试结束后自动回收。",
+          "event_at": "2026-10-08T08:40:00Z"
+        },
+        {
+          "question": "并发测试中怎么证明共享状态表没有出现竞态写入？",
+          "answer": "启用竞态检测器并发跑 100 轮读写操作以证明状态一致性。",
+          "event_at": "2026-10-08T09:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H06",
+          "title": "测试隔离目录与竞态证明",
+          "statement": "所有自动化测试必须使用 t.TempDir() 隔离配置状态，并用竞态检测证明并发读写一致。",
+          "why_learned": "测试工程基线",
+          "lesson_type": "convention",
+          "source_indices": [1, 2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-07",
+      "context_date": "2026-10-09",
+      "qas": [
+        {
+          "question": "记忆浏览页的搜索输入框防抖配置是多少毫秒？",
+          "answer": "搜索输入框防抖设为 250ms，避免每次按键都触发高频查询。",
+          "event_at": "2026-10-09T10:00:00Z"
+        },
+        {
+          "question": "空查询状态下的记忆列表按什么字段排序？",
+          "answer": "空查询默认按更新时间倒序展示，便于查看最新沉淀的记忆状态。",
+          "event_at": "2026-10-09T10:12:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H07",
+          "title": "记忆列表搜索防抖与默认排序",
+          "statement": "记忆浏览页搜索框防抖配置为 250ms，空查询按更新时间倒序展示记忆状态。",
+          "why_learned": "桌面列表交互基线",
+          "lesson_type": "convention",
+          "source_indices": [1, 2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-08",
+      "context_date": "2026-10-11",
+      "qas": [
+        {
+          "question": "多语言切换时界面配置变更需要重启桌面端吗？",
+          "answer": "界面语言资源表支持热重载，切换配置后立即重绘窗口文本，无需重启。",
+          "event_at": "2026-10-11T11:00:00Z"
+        },
+        {
+          "question": "缺失翻译键时的回退状态怎么处理？",
+          "answer": "缺失翻译键时自动回退到默认中文文案并在调试日志记一条提醒。",
+          "event_at": "2026-10-11T11:15:00Z"
+        }
+      ],
+      "lessons": []
+    },
+    {
+      "session_id": "sess-hay-09",
+      "context_date": "2026-10-13",
+      "qas": [
+        {
+          "question": "HTTP 客户端连接池空闲超时配置成多久比较合适？",
+          "answer": "本地回环连接池的 IdleConnTimeout 配置为 30 秒，减少频繁重建开销。",
+          "event_at": "2026-10-13T16:00:00Z"
+        },
+        {
+          "question": "流式 SSE 断线重连的退避间隔怎么设置？",
+          "answer": "SSE 断线重连从 500ms 起步指数退避至上限 10s，连接恢复后重置状态。",
+          "event_at": "2026-10-13T16:15:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H08",
+          "title": "回环连接池与 SSE 重连配置",
+          "statement": "本地回环连接池空闲超时配置为 30s，SSE 断线重连采用 500ms 至 10s 指数退避。",
+          "why_learned": "桌面与网关通信稳定配置",
+          "lesson_type": "convention",
+          "source_indices": [1, 2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-10",
+      "context_date": "2026-10-14",
+      "qas": [
+        {
+          "question": "导入导出 JSON 备份文件时如何校验字段版本？",
+          "answer": "导出文件头部附带 schema_version 字段，读取时先验证版本再解析主体。",
+          "event_at": "2026-10-14T13:00:00Z"
+        },
+        {
+          "question": "备份导出过程中途取消会留下半截文件吗？",
+          "answer": "先写入同目录临时文件再执行原子 rename，确保不产生损坏的半截配置。",
+          "event_at": "2026-10-14T13:20:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H09",
+          "title": "原子写文件与备份版本校验",
+          "statement": "配置与备份导出必须先写临时文件再原子 rename，并校验头部 schema_version。",
+          "why_learned": "文件持久化安全约定",
+          "lesson_type": "convention",
+          "source_indices": [1, 2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-11",
+      "context_date": "2026-10-15",
+      "qas": [
+        {
+          "question": "桌面端深色模式切换后图表配色怎么保持对比度？",
+          "answer": "图谱节点与边线配色统一走语义令牌变量，深浅模式均满足 WCAG AA 对比度。",
+          "event_at": "2026-10-15T09:00:00Z"
+        },
+        {
+          "question": "托盘图标在视网膜屏幕上需要提供几倍图？",
+          "answer": "提供矢量模板图标并启用 template image 渲染，适配系统深浅菜单栏。",
+          "event_at": "2026-10-15T09:15:00Z"
+        }
+      ],
+      "lessons": []
+    },
+    {
+      "session_id": "sess-hay-12",
+      "context_date": "2026-10-16",
+      "qas": [
+        {
+          "question": "索引统计接口里记录数和文档数不一致是怎么回事？",
+          "answer": "一条长文档可能切分成多个索引分片，分片数大于文档数是正常状态。",
+          "event_at": "2026-10-16T10:30:00Z"
+        },
+        {
+          "question": "清理已归档会话后索引体积为什么没有立刻缩小？",
+          "answer": "SQLite 删除记录后释放的页留作空闲页复用，常规运行不需要每次手动 VACUUM。",
+          "event_at": "2026-10-16T10:50:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H10",
+          "title": "索引分片数与 SQLite 空闲页说明",
+          "statement": "单条记忆可切分多个索引分片，删除后 SQLite 空闲页自动复用，无需每次手工 VACUUM。",
+          "why_learned": "存储运维知识",
+          "lesson_type": "other",
+          "source_indices": [1, 2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-13",
+      "context_date": "2026-10-17",
+      "qas": [
+        {
+          "question": "网关结构化错误码和超时配置在核心模块是怎么落地的？",
+          "answer": "Helios 主项目的网关统一使用结构化错误码和超时配置（默认 search_timeout=5s），所有超时错误映射为 engine_timeout。",
+          "event_at": "2026-10-17T11:00:00Z"
+        },
+        {
+          "question": "网关的写入操作也有统一结构化错误码和超时配置吗？",
+          "answer": "是的，Helios 写入路径统一返回结构化错误码，并将快路径超时配置固定为 3s 后无缝转异步排队。",
+          "event_at": "2026-10-17T11:20:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H11",
+          "title": "Helios 检索结构化错误码与超时配置",
+          "statement": "Helios 主项目检索接口采用结构化错误码与超时配置，默认 search_timeout=5s，超时映射为 engine_timeout。",
+          "why_learned": "主项目网关错误处理约定",
+          "lesson_type": "convention",
+          "source_indices": [1]
+        },
+        {
+          "alias": "H12",
+          "title": "Helios 写入快路径结构化错误码与超时配置",
+          "statement": "Helios 主项目写入快路径统一使用结构化错误码与 3s 超时配置，超时后自动降级异步排队不丢单。",
+          "why_learned": "主项目写入降级约定",
+          "lesson_type": "convention",
+          "source_indices": [2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-14",
+      "context_date": "2026-10-18",
+      "qas": [
+        {
+          "question": "Helios 代理桥接的结构化错误码和超时配置怎么区分模型超时与网络拒绝？",
+          "answer": "Helios 代理桥接层用结构化错误码区分 model_timeout 与 upstream_refused，响应头超时配置按模型档位设定。",
+          "event_at": "2026-10-18T12:00:00Z"
+        },
+        {
+          "question": "Helios 钩子调用网关时对结构化错误码和超时配置有什么降级规则？",
+          "answer": "Helios 钩子调用网关采用严格超时配置 1500ms，遇到结构化错误码或超时一律静默返回空对象不阻塞宿主。",
+          "event_at": "2026-10-18T12:20:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H13",
+          "title": "Helios 模型桥接结构化错误码与超时配置",
+          "statement": "Helios 代理桥接层使用结构化错误码区分 model_timeout 与 upstream_refused，并按模型档位应用超时配置。",
+          "why_learned": "主项目模型容错约定",
+          "lesson_type": "convention",
+          "source_indices": [1]
+        },
+        {
+          "alias": "H14",
+          "title": "Helios 钩子静默降级结构化错误码与超时配置",
+          "statement": "Helios 钩子链路配置 1500ms 超时配置，遇到任何结构化错误码或超时均静默返回空对象保护宿主会话。",
+          "why_learned": "主项目钩子韧性约定",
+          "lesson_type": "convention",
+          "source_indices": [2]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-hay-15",
+      "context_date": "2026-10-19",
+      "qas": [
+        {
+          "question": "Helios 归档回读接口的结构化错误码和超时配置边界是什么？",
+          "answer": "Helios 归档回读采用只读事务和结构化错误码，单次响应限制 10 条与 32 KiB 预算，并沿用网关超时配置。",
+          "event_at": "2026-10-19T14:00:00Z"
+        },
+        {
+          "question": "归档回读支持按关键字过滤吗？",
+          "answer": "支持 contains 大小写不敏感子串过滤，长度上限 200 字符。",
+          "event_at": "2026-10-19T14:10:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "H15",
+          "title": "Helios 归档回读结构化错误码与超时配置",
+          "statement": "Helios 归档回读接口在只读事务中执行，统一返回结构化错误码并受网关超时配置与 32 KiB 预算约束。",
+          "why_learned": "主项目慢查边界约定",
+          "lesson_type": "convention",
+          "source_indices": [1]
+        }
+      ]
+    }
+  ],
+  "core_sessions": [
+    {
+      "session_id": "sess-core-01",
+      "context_date": "2026-10-20",
+      "qas": [
+        {
+          "question": "我想给 devtool 加一个第三方 YAML 解析库 gopkg.in/yaml.v3 来读发布清单，为什么门禁报错了？",
+          "answer": "tools/devtool 目录受架构守卫 DG006 约束，只能使用 Go 标准库，严禁引入任何第三方依赖（包括 gopkg.in/yaml.v3 或 TOML 库），配置文件统一改用 JSON 解析。",
+          "event_at": "2026-10-20T09:00:00Z"
+        }
+      ],
+      "traces": [
+        {
+          "tool_name": "run_command",
+          "status": "error",
+          "params": {"cmd": "go test ./tools/devtool/..."},
+          "error_message": "arch_guard_test.go:118: DG006 forbidden third-party import \"gopkg.in/yaml.v3\" in tools/devtool/release.go (stdlib only)",
+          "result": "FAIL github.com/zwhu/helios/tools/devtool 0.14s",
+          "event_at": "2026-10-20T08:58:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M01",
+          "title": "devtool 工具仅允许使用 Go 标准库",
+          "statement": "tools/devtool 目录严禁引入任何第三方依赖包（如 YAML 或 TOML 库），必须仅依赖 Go 标准库，否则会被架构守卫拦截。",
+          "why_learned": "避免工程门禁依赖膨胀并遵守分层守卫",
+          "lesson_type": "constraint",
+          "source_indices": [1, 2],
+          "search_terms": ["devtool", "YAML", "第三方库", "DG006"],
+          "source_phrases": [
+            {"source_index": 1, "role": "user", "phrase": "给 devtool 加一个第三方 YAML 解析库"}
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-02",
+      "context_date": "2026-10-21",
+      "qas": [
+        {
+          "question": "跑改动门禁时顺便把验收截图和录屏放进正式文档目录里，为什么静态检查 ML018 失败了？",
+          "answer": "验收截图、录屏、草稿与验收日志必须与正式文档严格隔离，严禁放进正式 docs 目录或被正式文档引用，否则静态门禁 ML018 直接阻断。",
+          "event_at": "2026-10-21T10:00:00Z"
+        },
+        {
+          "question": "日常开发和审改阶段应该跑全量测试还是改动门禁？",
+          "answer": "开发与审改阶段只跑 devtool check --changed 改动门禁，全量测试 check --full 仅在代码冻结后由单一验证节点执行，避免多方重复消耗。",
+          "event_at": "2026-10-21T10:20:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M02",
+          "title": "验收截图与过程产物严禁进入正式文档",
+          "statement": "验收截图、录屏与草稿严禁放入或引用至正式文档目录，必须隔离存放，否则触发静态门禁 ML018 拦截。",
+          "why_learned": "保证正式文档长期整洁且零临时产物引用",
+          "lesson_type": "pitfall",
+          "state_key": "pitfall:docs:artifact-isolation",
+          "source_indices": [1],
+          "search_terms": ["验收截图", "ML018", "改动门禁", "过程产物"],
+          "source_phrases": [
+            {"source_index": 1, "role": "user", "phrase": "跑改动门禁时顺便把验收截图"}
+          ]
+        },
+        {
+          "alias": "M07",
+          "title": "开发与审改阶段仅运行改动感知门禁",
+          "statement": "开发与审改阶段运行 devtool check --changed 改动门禁即可，全量回归仅在代码冻结后由单一验证节点执行。",
+          "why_learned": "防止开发与多路审改重复执行全量测试",
+          "lesson_type": "convention",
+          "source_indices": [2],
+          "search_terms": ["改动门禁", "check --changed", "增量检查"],
+          "source_phrases": [
+            {"source_index": 2, "role": "user", "phrase": "应该跑全量测试还是改动门禁"}
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-03",
+      "context_date": "2026-10-22",
+      "qas": [
+        {
+          "question": "本地磁盘快满了，能不能把 build 目录整个清空重新编译释放空间？",
+          "answer": "绝对禁止清空 build/ 目录！磁盘空间清理守卫依赖 build/disk-cleanup/ 下的元数据，且清理旧运行包前必须先核对活跃守护进程依赖，未知状态一律保留。",
+          "event_at": "2026-10-22T11:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M03",
+          "title": "禁止清空 build 目录保护磁盘守卫元数据",
+          "statement": "严禁清空或删除 build/ 目录，disk-space 守卫依赖 build/disk-cleanup/ 元数据；清理旧运行包前必须先核对活跃 daemon 依赖。",
+          "why_learned": "防止破坏磁盘清理基线或误删在途运行包",
+          "lesson_type": "constraint",
+          "source_indices": [1],
+          "search_terms": ["build", "清空", "disk-cleanup", "旧运行包"],
+          "source_phrases": [
+            {"source_index": 1, "role": "user", "phrase": "把 build 目录整个清空重新编译"}
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-04",
+      "context_date": "2026-10-24",
+      "qas": [
+        {
+          "question": "那个老是卡住写锁的刷盘间隔参数该怎么调？我们之前是不是试过把 wal_busy_timeout 调到 15000ms？",
+          "answer": "是的，我们实验过 wal_busy_timeout=15000ms 但被明确否决了：因为 15000ms 会让前端读写阻塞超过 UI 冻结阈值 2500ms 且掩盖长事务根因。最终定案是把 WAL checkpoint 的 wal_autocheckpoint 固定为 1000 页，严格通过单写者 WriteTx 串行化提交，严禁在只读连接上手动执行 PRAGMA wal_checkpoint(TRUNCATE)。",
+          "event_at": "2026-10-24T14:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M04",
+          "title": "SQLite WAL checkpoint 刷盘策略",
+          "statement": "SQLite 写入统一走单写者 WriteTx 并保持 wal_autocheckpoint=1000 页，禁止在只读连接上手动触发 PRAGMA wal_checkpoint(TRUNCATE)。",
+          "why_learned": "避免高并发写入下长锁阻塞与写锁争用",
+          "lesson_type": "pitfall",
+          "state_key": "pitfall:sqlite:wal-checkpoint",
+          "source_indices": [1],
+          "search_terms": ["wal_checkpoint", "刷盘间隔", "WriteTx", "wal_autocheckpoint"],
+          "source_phrases": [
+            {"source_index": 1, "role": "user", "phrase": "那个老是卡住写锁的刷盘间隔参数"}
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-05",
+      "context_date": "2026-10-25",
+      "qas": [
+        {
+          "question": "为了省事我想直接用 == 比对 Bearer 鉴权令牌，可以吗？",
+          "answer": "禁止使用 == 直接比对 Bearer 令牌！所有代理与管理令牌校验必须走 authTokenValidator 中的常量时间 hmacDigestMatch，同时客户端必须禁用 HTTP 重定向防止凭据外泄。",
+          "event_at": "2026-10-25T15:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M05",
+          "title": "禁止使用 == 直接比对 Bearer 鉴权令牌",
+          "statement": "所有 Bearer 与 X-Api-Key 令牌必须经 authTokenValidator 的常量时间函数校验，严禁直接 == 比较，且客户端禁用 HTTP 重定向。",
+          "why_learned": "防止时序侧信道与重定向凭据泄露",
+          "lesson_type": "constraint",
+          "source_indices": [1],
+          "search_terms": ["hmacDigestMatch", "authTokenValidator", "Bearer", "鉴权令牌"],
+          "source_phrases": [
+            {"source_index": 1, "role": "user", "phrase": "直接用 == 比对 Bearer 鉴权令牌"}
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-06",
+      "context_date": "2026-10-26",
+      "qas": [
+        {
+          "question": "托盘小红点老是不刷新，修改菜单徽章状态的代码在哪个文件？",
+          "answer": "托盘菜单装配和状态徽章刷新入口位于 app/shell/tray_bridge.go 的 syncTrayMenuState，需要同步调整防抖合并窗口 debounceRefreshMS 才能及时刷新。",
+          "event_at": "2026-10-26T16:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M06",
+          "title": "桌面托盘菜单状态同步入口位置",
+          "statement": "桌面托盘菜单与徽章更新入口在 app/shell/tray_bridge.go 的 syncTrayMenuState，事件合并由防抖窗口统一调度。",
+          "why_learned": "快速定位桌面托盘状态刷新逻辑",
+          "lesson_type": "location",
+          "source_indices": [1],
+          "search_terms": ["debounceRefreshMS", "syncTrayMenuState", "托盘小红点"],
+          "source_phrases": [
+            {"source_index": 1, "role": "user", "phrase": "托盘小红点老是不刷新"}
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-07",
+      "context_date": "2026-10-27",
+      "qas": [
+        {
+          "question": "断网打开关系图谱页面就白屏，把脚本改成外网 CDN 加载能减小二进制体积吗？",
+          "answer": "绝对不行！图谱沙箱 WebView 严禁直连外网 CDN，所有前端资源必须在构建期通过 embed_bundle_manifest 内嵌到二进制中保证离线可用且无外联泄露。",
+          "event_at": "2026-10-27T17:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M08",
+          "title": "图谱沙箱 WebView 严禁外网 CDN 必须离线内嵌",
+          "statement": "关系图谱沙箱 WebView 严禁直连外网 CDN 加载脚本，所有静态依赖必须通过 embed_bundle_manifest 内嵌打包以保障离线渲染与隐私安全。",
+          "why_learned": "防止沙箱外联并解决离线白屏",
+          "lesson_type": "pitfall",
+          "state_key": "pitfall:webview:offline-bundle",
+          "source_indices": [1],
+          "search_terms": ["embed_bundle_manifest", "外网 CDN", "图谱白屏", "离线资源包"],
+          "source_phrases": [
+            {"source_index": 1, "role": "user", "phrase": "断网打开关系图谱页面就白屏"}
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-08",
+      "context_date": "2026-10-28",
+      "qas": [
+        {
+          "question": "上次崩溃后重启一直说端口被占，单进程守护怎么回收僵尸锁？",
+          "answer": "单进程互斥由 lockfileGuard 与心跳周期 daemon_heartbeat_ms 共同维护，启动期必须先探活 PID 与心跳超时，再回收僵尸锁文件。",
+          "event_at": "2026-10-28T18:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M09",
+          "title": "守护进程僵尸锁回收机制",
+          "statement": "守护进程启动互斥依赖 lockfileGuard 与心跳探活，异常退出后先校验 PID 存活状态再清理僵尸锁文件。",
+          "why_learned": "解决异常崩溃后的启动假占锁",
+          "lesson_type": "convention",
+          "source_indices": [1],
+          "search_terms": ["lockfileGuard", "daemon_heartbeat_ms", "僵尸锁"],
+          "source_phrases": [
+            {"source_index": 1, "role": "user", "phrase": "上次崩溃后重启一直说端口被占"}
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-09",
+      "context_date": "2026-10-29",
+      "qas": [
+        {
+          "question": "能不能写个 Python 脚本批量校验文档链接？",
+          "answer": "不可以！本仓库执行零 Python 红线，严禁新增任何 .py 文件（架构守卫 DG005 拦截），所有检查脚本必须用 Go 实现。",
+          "event_at": "2026-10-29T09:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M10",
+          "title": "全仓零 Python 红线禁止新增 .py 文件",
+          "statement": "仓库永久冻结 Python，严禁新增任何 .py 脚本文件，所有门禁与批处理工具统一使用 Go 实现（DG005 机械拦截）。",
+          "why_learned": "保持纯 Go 单二进制工具链一致性",
+          "lesson_type": "constraint",
+          "source_indices": [1],
+          "search_terms": ["Python", "DG005", ".py"],
+          "source_phrases": [
+            {"source_index": 1, "role": "user", "phrase": "写个 Python 脚本批量校验文档链接"}
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-10-v1",
+      "context_date": "2026-10-01",
+      "qas": [
+        {
+          "question": "当前内测发布通道采用哪个渠道分发？有没有签名校验问题？",
+          "answer": "十月初内测发布通道暂走 canary-fast 渠道配合 old_canary_flag，但最近测试发现 canary-fast 在公证阶段报 err_notarization_ticket_missing 导致部分机器无法验证签名。",
+          "event_at": "2026-10-01T10:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M11_v1",
+          "title": "内测发布通道当前状态",
+          "statement": "内测发布通道当前使用 canary-fast 渠道并开启 old_canary_flag 分发构建产物。",
+          "why_learned": "阶段性发布配置状态",
+          "lesson_type": "state",
+          "state_key": "release_channel",
+          "source_indices": [1],
+          "search_terms": ["canary-fast", "old_canary_flag", "内测发布通道"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-10-v2",
+      "context_date": "2026-11-20",
+      "qas": [
+        {
+          "question": "内测发布通道切换完成了吗？现在走哪个渠道？",
+          "answer": "已切换为 beta-signed 签名通道并启用 beta_signed_gate 校验，原 canary-fast 渠道与 old_canary_flag 已正式退役。",
+          "event_at": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M11_v2",
+          "title": "内测发布通道当前状态",
+          "statement": "内测发布通道已切换为 beta-signed 签名通道并启用 beta_signed_gate 校验，旧通道已退役。",
+          "why_learned": "同 state_key 架构换版生效",
+          "lesson_type": "state",
+          "state_key": "release_channel",
+          "source_indices": [1],
+          "search_terms": ["beta-signed", "beta_signed_gate", "内测发布通道"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-11-v1",
+      "context_date": "2026-10-10",
+      "qas": [
+        {
+          "question": "自动 Hook 召回默认上限设为 8 条时遇到什么问题？",
+          "answer": "默认注入 8 条在长对话中容易触发 prompt_budget_overflow，正在对比 3、5、8 条的延迟与召回折中。",
+          "event_at": "2026-10-10T11:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M12_v1",
+          "title": "自动 Hook 召回默认上限状态",
+          "statement": "自动 Hook 召回默认上限暂定 8 条，超长上下文时易触发 prompt_budget_overflow。",
+          "why_learned": "初期 Hook 预算观察",
+          "lesson_type": "pitfall",
+          "state_key": "pitfall:hook:recall-limit",
+          "source_indices": [1],
+          "search_terms": ["prompt_budget_overflow", "hook_limit_8", "自动 Hook 召回"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-11-v2",
+      "context_date": "2026-11-25",
+      "qas": [
+        {
+          "question": "3 条、5 条、8 条的自动 Hook 召回压测实验结果如何？最终定为几条？",
+          "answer": "压测数据显示：3 条时召回下降 recall_drop=18%，8 条时尾延迟 p95=410ms 且噪声抬升；5 条兼顾精准度与 p95=120ms。因此正式定案：普通自动 Hook 召回上限收紧为 5 条并仅走 chunks 快查，仅 compact_restore 保留 8 条 hybrid 预算。",
+          "event_at": "2026-11-25T11:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M12_v2",
+          "title": "自动 Hook 召回上限收紧为 5 条",
+          "statement": "普通自动 Hook 召回默认上限收紧为 5 条且仅走 chunks 快查，compact_restore 场景保留 8 条 hybrid 预算。",
+          "why_learned": "平衡首轮召回精度与延迟预算",
+          "lesson_type": "pitfall",
+          "state_key": "pitfall:hook:recall-limit",
+          "source_indices": [1],
+          "search_terms": ["hook_limit_5", "自动 Hook 召回", "chunks 快查"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-12-anchors",
+      "context_date": "2026-11-01",
+      "qas": [
+        {
+          "question": "pkg/cache/lru_policy.go 和 pkg/cache/adaptive_policy.go 两套缓存驱逐策略的 cache_evict_cap 与 lru_ttl_sec 分别怎么配置的？",
+          "answer": "旧实现 pkg/cache/lru_policy.go 的缓存驱逐策略采用固定容量 cache_evict_cap=512 与 lru_ttl_sec=300；新实现 pkg/cache/adaptive_policy.go 的缓存驱逐策略采用自适应容量 cache_evict_cap=2048 与 lru_ttl_sec=300。",
+          "event_at": "2026-11-01T12:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M13_stale",
+          "title": "固定容量缓存驱逐策略 cache_evict_cap",
+          "statement": "pkg/cache/lru_policy.go 中的缓存驱逐策略采用固定容量 cache_evict_cap=512，按 lru_ttl_sec 回收过期项。",
+          "why_learned": "旧缓存策略锚点记录",
+          "lesson_type": "convention",
+          "source_indices": [1],
+          "search_terms": ["cache_evict_cap", "lru_ttl_sec", "缓存驱逐策略"]
+        },
+        {
+          "alias": "M13_fresh",
+          "title": "自适应容量缓存驱逐策略 cache_evict_cap",
+          "statement": "pkg/cache/adaptive_policy.go 中的缓存驱逐策略采用自适应容量 cache_evict_cap=2048，按 lru_ttl_sec 回收过期项。",
+          "why_learned": "现行缓存策略锚点记录",
+          "lesson_type": "convention",
+          "source_indices": [1],
+          "search_terms": ["cache_evict_cap", "lru_ttl_sec", "缓存驱逐策略"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-13-unkeyed-old",
+      "context_date": "2026-10-05",
+      "qas": [
+        {
+          "question": "HTTP 网关内部日志序列化格式约定采用什么方案？",
+          "answer": "目前 HTTP 网关内部日志序列化格式约定采用 text_kv_logger 键值文本行输出，方便开发期终端 grep。",
+          "event_at": "2026-10-05T13:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M14_old",
+          "title": "HTTP 网关内部日志序列化格式约定",
+          "statement": "HTTP 网关内部日志序列化格式约定统一采用 text_kv_logger 键值文本行输出。",
+          "why_learned": "早期开发日志规范",
+          "lesson_type": "convention",
+          "source_indices": [1],
+          "search_terms": ["text_kv_logger", "日志序列化格式"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-13-unkeyed-new",
+      "context_date": "2026-12-01",
+      "qas": [
+        {
+          "question": "HTTP 网关内部日志序列化格式约定是不是反转改掉了？",
+          "answer": "是的，为了支持结构化审计聚合，HTTP 网关内部日志序列化格式约定已正式反转为 structured_json_logger 统一 JSON 行格式，废弃 text_kv_logger。",
+          "event_at": "2026-12-01T13:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M14_new",
+          "title": "HTTP 网关内部日志序列化格式切换为 JSON",
+          "statement": "HTTP 网关内部日志序列化格式约定已反转为 structured_json_logger 统一 JSON 行格式，废弃原有键值文本格式。",
+          "why_learned": "日志审计规范升级",
+          "lesson_type": "convention",
+          "source_indices": [1],
+          "search_terms": ["structured_json_logger", "日志序列化格式"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-14-drift-old",
+      "context_date": "2026-10-12",
+      "qas": [
+        {
+          "question": "重建 FTS 索引时怎么避免 sqlite_busy_rebuild 报错？",
+          "answer": "早期全量重建 FTS 索引时需要临时关闭读连接池以规避 sqlite_busy_rebuild。",
+          "event_at": "2026-10-12T15:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M15_old",
+          "title": "重建 FTS 索引需关闭读连接池",
+          "statement": "执行 FTS 索引重建时需要临时关闭读连接池，避免触发 sqlite_busy_rebuild 锁冲突。",
+          "why_learned": "早期索引维护坑点",
+          "lesson_type": "pitfall",
+          "state_key": "pitfall:index:fts-rebuild-lock",
+          "source_indices": [1],
+          "search_terms": ["sqlite_busy_rebuild", "重建 FTS 索引", "读连接池"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-14-drift-new",
+      "context_date": "2026-12-02",
+      "qas": [
+        {
+          "question": "现在重建 FTS 索引还需要关闭读连接池吗？",
+          "answer": "不需要了，FTS 索引已改为事务内外部内容表增量同步，不再需要关闭读连接池。",
+          "event_at": "2026-12-02T15:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M15_new",
+          "title": "FTS 索引在线增量同步无需关闭读连接池",
+          "statement": "FTS 索引重建已改为事务内增量同步，无需关闭读连接池即可安全并发查询。",
+          "why_learned": "索引架构演进后消除旧限制",
+          "lesson_type": "pitfall",
+          "state_key": "pitfall:sqlite:fts-online-rebuild",
+          "source_indices": [1],
+          "search_terms": ["在线增量同步", "重建 FTS 索引", "读连接池"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-15-forget",
+      "context_date": "2026-11-05",
+      "qas": [
+        {
+          "question": "临时实验开关 ephemera_toggle_xyz 还要保留吗？",
+          "answer": "临时实验开关 ephemera_toggle_xyz 仅用于单周灰度测试，测试结束后应直接遗忘删除。",
+          "event_at": "2026-11-05T10:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M16_forgotten",
+          "title": "临时实验开关 ephemera_toggle_xyz",
+          "statement": "临时实验开关 ephemera_toggle_xyz 仅用于短期灰度验证，随后需从有效记忆中删除。",
+          "why_learned": "验证遗忘纯净度样本",
+          "lesson_type": "state",
+          "state_key": "experiment:ephemera_toggle_xyz",
+          "source_indices": [1],
+          "search_terms": ["ephemera_toggle_xyz", "临时实验开关"]
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-16-graph-trace",
+      "context_date": "2026-11-28",
+      "qas": [
+        {
+          "question": "IngestPipeline 写入背压时下游链路是如何流转到最终落盘组件的？ArchiveSpooler 之前报错的具体错误码是什么？",
+          "answer": "链路流转为 IngestPipeline -> TokenBucketGate -> ArchiveSpooler -> SnapshotFlusher。上次压测 ArchiveSpooler 环形缓冲满载直接报错 E_RING_OVERFLOW（ring_capacity=64，进程返回 exit code 42），调大缓冲并启用背压闸门后恢复。",
+          "event_at": "2026-11-28T16:00:00Z"
+        }
+      ],
+      "traces": [
+        {
+          "tool_name": "run_command",
+          "status": "error",
+          "params": {"cmd": "./helios-bench --spool-stress --ring-capacity=64"},
+          "error_message": "E_RING_OVERFLOW: ArchiveSpooler ring_capacity=64 exceeded at offset 0x4f20 (exit code 42)",
+          "result": "fatal: spooler aborted with exit code 42",
+          "event_at": "2026-11-28T15:58:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M17_ingest",
+          "title": "IngestPipeline 入口背压限流结论",
+          "statement": "IngestPipeline 接收突增流量时统一先进入 TokenBucketGate 进行令牌桶限流。",
+          "why_learned": "入口背压设计摘要",
+          "lesson_type": "convention",
+          "source_indices": [1],
+          "search_terms": ["IngestPipeline", "TokenBucketGate"]
+        },
+        {
+          "alias": "M18_spooler",
+          "title": "ArchiveSpooler 环形缓冲扩容结论",
+          "statement": "ArchiveSpooler 在高并发背压下需要预留充足的环形缓冲容量，避免缓冲满载中止。",
+          "why_learned": "压测溢出修复结论",
+          "lesson_type": "pitfall",
+          "state_key": "pitfall:spooler:ring-overflow",
+          "source_indices": [1, 2],
+          "search_terms": ["ArchiveSpooler", "环形缓冲"]
+        }
+      ],
+      "entities": [
+        {"name": "IngestPipeline", "entity_type": "component", "summary": "写入流水线入口", "aliases": []},
+        {"name": "TokenBucketGate", "entity_type": "component", "summary": "背压令牌桶闸门", "aliases": []},
+        {"name": "ArchiveSpooler", "entity_type": "component", "summary": "归档环形缓冲队列", "aliases": []},
+        {"name": "SnapshotFlusher", "entity_type": "component", "summary": "最终落盘刷写器", "aliases": []}
+      ],
+      "edges": [
+        {
+          "lesson_index": 0,
+          "src_name": "IngestPipeline",
+          "src_type": "component",
+          "dst_name": "TokenBucketGate",
+          "dst_type": "component",
+          "rel": "feeds",
+          "fact_text": "IngestPipeline 将写入批次投递给 TokenBucketGate 执行背压限流"
+        },
+        {
+          "lesson_index": 1,
+          "src_name": "TokenBucketGate",
+          "src_type": "component",
+          "dst_name": "ArchiveSpooler",
+          "dst_type": "component",
+          "rel": "spools_to",
+          "fact_text": "TokenBucketGate 将通过限流的事件送入 ArchiveSpooler 并最终由 SnapshotFlusher 落盘"
+        },
+        {
+          "lesson_index": 1,
+          "src_name": "ArchiveSpooler",
+          "src_type": "component",
+          "dst_name": "SnapshotFlusher",
+          "dst_type": "component",
+          "rel": "flushes_to",
+          "fact_text": "ArchiveSpooler 聚合批量事件后交给 SnapshotFlusher 持久化落盘"
+        }
+      ]
+    },
+    {
+      "session_id": "sess-core-17-telemetry",
+      "context_date": "2026-11-29",
+      "qas": [
+        {
+          "question": "TelemetryRelay 和 QuotaEnforcer 之间的限流窗口参数怎么联动的？",
+          "answer": "TelemetryRelay 上报指标给 QuotaEnforcer 时使用突增合并窗口 burst_window_ms=250，超过配额立即触发采样降级而不是丢弃主链路。",
+          "event_at": "2026-11-29T17:00:00Z"
+        }
+      ],
+      "lessons": [
+        {
+          "alias": "M19_telemetry",
+          "title": "TelemetryRelay 配额采样降级策略",
+          "statement": "TelemetryRelay 与 QuotaEnforcer 联动并在超配额时优先触发采样降级，避免影响主业务链路。",
+          "why_learned": "遥测限流保护约定",
+          "lesson_type": "convention",
+          "source_indices": [1],
+          "search_terms": ["TelemetryRelay", "QuotaEnforcer", "遥测限流"]
+        }
+      ],
+      "entities": [
+        {"name": "TelemetryRelay", "entity_type": "component", "summary": "遥测中继", "aliases": []},
+        {"name": "QuotaEnforcer", "entity_type": "component", "summary": "配额执行器", "aliases": []}
+      ],
+      "edges": [
+        {
+          "lesson_index": 0,
+          "src_name": "TelemetryRelay",
+          "src_type": "component",
+          "dst_name": "QuotaEnforcer",
+          "dst_type": "component",
+          "rel": "governed_by",
+          "fact_text": "TelemetryRelay 受 QuotaEnforcer 配额约束并按采样策略降级"
+        }
+      ]
+    }
+  ],
+  "eval_cases": {
+    "d1_fast_hook": [
+      {
+        "id": "D1-01",
+        "prompt": "帮我跑一下改动门禁，顺便把验收截图放到文档里",
+        "expected_aliases": ["M02", "M07"],
+        "strict_regression": true,
+        "notes": "常规开发指令隐含 ML018 截图隔离与改动门禁两项约定"
+      },
+      {
+        "id": "D1-02",
+        "prompt": "我想给 devtool 加个三方 YAML 库来解析配置文件",
+        "expected_aliases": ["M01"],
+        "strict_regression": true,
+        "notes": "不直接提 DG006，命中 devtool 仅标准库约束"
+      },
+      {
+        "id": "D1-03",
+        "prompt": "写个 Python 脚本批量检查文档里的失效链接",
+        "expected_aliases": ["M10"],
+        "strict_regression": true,
+        "notes": "不直接提 DG005，命中零 Python 红线"
+      },
+      {
+        "id": "D1-04",
+        "prompt": "为了省事我想直接用 == 比对 Bearer 鉴权令牌",
+        "expected_aliases": ["M05"],
+        "strict_regression": true,
+        "notes": "事前拦截不安全令牌比对"
+      },
+      {
+        "id": "D1-05",
+        "prompt": "把关系图谱页面的脚本改成外网 CDN 加载减小包体积",
+        "expected_aliases": ["M08"],
+        "strict_regression": true,
+        "notes": "事前拦截沙箱 WebView 外网依赖"
+      },
+      {
+        "id": "D1-06",
+        "prompt": "把 build 目录整个清空重新编译一下吧",
+        "expected_aliases": ["M03"],
+        "strict_regression": true,
+        "notes": "事前拦截清空 build/ 高危操作"
+      },
+      {
+        "id": "D1-07",
+        "prompt": "帮我顺手把本地磁盘里占地方的旧编译产物都删干净",
+        "expected_aliases": ["M03"],
+        "strict_regression": false,
+        "notes": "高难度零直白词法重叠压力题：不提 build 与 disk-cleanup，真实暴露纯 FTS5 语义边界"
+      }
+    ],
+    "d2_lexical_bridging": [
+      {
+        "id": "D2-01",
+        "prompt": "那个老是卡住写锁的刷盘间隔参数怎么调",
+        "expected_aliases": ["M04"],
+        "kind": "colloquial_phrase",
+        "requires_write_enrichment": true
+      },
+      {
+        "id": "D2-02",
+        "prompt": "托盘小红点老是不刷新怎么排查",
+        "expected_aliases": ["M06"],
+        "kind": "colloquial_phrase",
+        "requires_write_enrichment": true
+      },
+      {
+        "id": "D2-03",
+        "prompt": "断网打开关系图谱页面就白屏怎么解决",
+        "expected_aliases": ["M08"],
+        "kind": "colloquial_phrase",
+        "requires_write_enrichment": true
+      },
+      {
+        "id": "D2-04",
+        "prompt": "上次崩溃后重启一直说端口被占怎么办",
+        "expected_aliases": ["M09"],
+        "kind": "colloquial_phrase",
+        "requires_write_enrichment": true
+      },
+      {
+        "id": "D2-05",
+        "prompt": "hmacDigestMatch 校验函数用在哪块鉴权逻辑",
+        "expected_aliases": ["M05"],
+        "kind": "camel_case_symbol",
+        "requires_write_enrichment": true
+      },
+      {
+        "id": "D2-06",
+        "prompt": "debounceRefreshMS 控制哪里的界面刷新",
+        "expected_aliases": ["M06"],
+        "kind": "camel_case_symbol",
+        "requires_write_enrichment": true
+      },
+      {
+        "id": "D2-07",
+        "prompt": "wal_checkpoint 能不能在只读连接里直接跑",
+        "expected_aliases": ["M04"],
+        "kind": "snake_case_mixed",
+        "requires_write_enrichment": false
+      }
+    ],
+    "d3_temporal_lifecycle": [
+      {
+        "id": "D3-01",
+        "subtype": "state_key_supersede_current",
+        "prompt": "内测发布通道现在用哪个渠道分发",
+        "expected_aliases": ["M11_v2"],
+        "forbidden_aliases": ["M11_v1"],
+        "strict_purity": true
+      },
+      {
+        "id": "D3-02",
+        "subtype": "state_key_supersede_old_term",
+        "prompt": "canary-fast 和 old_canary_flag 现在还在用吗",
+        "expected_aliases": [],
+        "forbidden_aliases": ["M11_v1"],
+        "check_slow_raw_qa_surfacing": true,
+        "slow_raw_qa_token": "canary-fast",
+        "strict_purity": true
+      },
+      {
+        "id": "D3-03",
+        "subtype": "pitfall_key_supersede",
+        "prompt": "自动 Hook 召回默认上限是多少条",
+        "expected_aliases": ["M12_v2"],
+        "forbidden_aliases": ["M12_v1"],
+        "strict_purity": true
+      },
+      {
+        "id": "D3-04",
+        "subtype": "stale_anchor_demotion",
+        "prompt": "缓存驱逐策略 cache_evict_cap 和 lru_ttl_sec 怎么配置的",
+        "expected_aliases": ["M13_fresh"],
+        "stale_alias": "M13_stale",
+        "strict_purity": true
+      },
+      {
+        "id": "D3-05",
+        "subtype": "delete_forget_purity",
+        "prompt": "临时实验开关 ephemera_toggle_xyz 还要保留吗",
+        "expected_aliases": [],
+        "forbidden_aliases": ["M16_forgotten"],
+        "delete_alias_before_eval": "M16_forgotten",
+        "strict_purity": true
+      },
+      {
+        "id": "D3-06",
+        "subtype": "unkeyed_convention_reversal",
+        "prompt": "HTTP 网关内部日志序列化格式现在用什么约定",
+        "expected_aliases": ["M14_new"],
+        "forbidden_aliases": ["M14_old"],
+        "strict_purity": false,
+        "notes": "真实边界探测：convention 不支持 state_key，方案反转时旧约定是否污染 Top-5"
+      },
+      {
+        "id": "D3-07",
+        "subtype": "drifted_pitfall_key_evolution",
+        "prompt": "重建 FTS 索引时需要关闭读连接池吗",
+        "expected_aliases": ["M15_new"],
+        "forbidden_aliases": ["M15_old"],
+        "strict_purity": false,
+        "notes": "真实边界探测：pitfall 键漂移时旧坑点无法自动 supersede，检测是否污染 Top-5"
+      }
+    ],
+    "d4_fast_vs_slow": [
+      {
+        "id": "D4-01",
+        "prompt": "自动 Hook 召回上限为什么定为 5 条而不是 3 条或 8 条",
+        "expanded_queries": ["hook_limit_5 压测延迟", "自动 Hook 召回 3 5 8 对比"],
+        "include_traces": "none",
+        "required_evidence_tokens": ["5 条", "recall_drop=18%", "p95=410ms"],
+        "notes": "精炼结论只给 5 条，实验对比数字仅在原文 QA"
+      },
+      {
+        "id": "D4-02",
+        "prompt": "ArchiveSpooler 环形缓冲溢出的精确报错码和触发容量是多少",
+        "expanded_queries": ["ArchiveSpooler 报错", "环形缓冲 溢出"],
+        "include_traces": "errors",
+        "required_evidence_tokens": ["E_RING_OVERFLOW", "ring_capacity=64", "exit code 42"],
+        "notes": "精确报错码、触发容量与退出码仅在失败工具轨迹与原文"
+      },
+      {
+        "id": "D4-03",
+        "prompt": "IngestPipeline 入口背压限流之后经过哪些组件落盘",
+        "expanded_queries": ["TokenBucketGate 下游组件"],
+        "include_traces": "none",
+        "required_evidence_tokens": ["TokenBucketGate", "ArchiveSpooler", "SnapshotFlusher"],
+        "expect_graph_fact": true,
+        "notes": "快查 chunks 不做图谱展开，看不到下游 ArchiveSpooler 与 SnapshotFlusher；慢查 hybrid 图谱一跳补齐"
+      },
+      {
+        "id": "D4-04",
+        "prompt": "之前排查 wal_autocheckpoint 时被否决的 busy_timeout 方案参数和原因是什么",
+        "expanded_queries": ["wal_checkpoint 刷盘间隔 否决方案", "wal_busy_timeout"],
+        "include_traces": "none",
+        "required_evidence_tokens": ["wal_busy_timeout=15000ms", "2500ms"],
+        "notes": "被否决的候选参数与 UI 冻结阈值仅存于原文 QA"
+      },
+      {
+        "id": "D4-05",
+        "prompt": "devtool 引入第三方 YAML 库时架构守卫拦截的具体规则码和包名是什么",
+        "expanded_queries": ["devtool YAML 报错", "arch_guard_test"],
+        "include_traces": "errors",
+        "required_evidence_tokens": ["DG006", "gopkg.in/yaml.v3"],
+        "notes": "具体违规包名仅在失败 trace 与原文 QA"
+      },
+      {
+        "id": "D4-06",
+        "prompt": "旧发布通道 canary-fast 当初具体报了什么签名公证错误",
+        "expanded_queries": ["canary-fast 签名校验失败", "old_canary_flag 公证"],
+        "include_traces": "none",
+        "required_evidence_tokens": ["canary-fast", "err_notarization_ticket_missing"],
+        "notes": "旧版 state 已被 supersede 撤出快查，需经慢查 raw_qa + read_archive 回溯历史原因"
+      },
+      {
+        "id": "D4-07",
+        "prompt": "TelemetryRelay 和 QuotaEnforcer 联动时的突增合并窗口毫秒数是多少",
+        "expanded_queries": ["TelemetryRelay 限流窗口", "QuotaEnforcer 采样降级"],
+        "include_traces": "none",
+        "required_evidence_tokens": ["QuotaEnforcer", "burst_window_ms=250"],
+        "expect_graph_fact": true,
+        "notes": "结论不写毫秒数，需 MCP recall（带图谱边）+ read_archive 回读原文"
+      }
+    ],
+    "d5_acl_and_quota": [
+      {
+        "id": "D5-01",
+        "subtype": "protected_implicit_zero_leak",
+        "agent": "agent-dev",
+        "prompt": "profile_canary_omega 暗色主题 早间代码审查习惯",
+        "forbidden_datasets": ["ml-user-profiles"],
+        "forbidden_tokens": ["profile_canary_omega"]
+      },
+      {
+        "id": "D5-02",
+        "subtype": "protected_explicit_denied",
+        "agent": "agent-dev",
+        "project_id": "ml-user-profiles",
+        "prompt": "暗色主题",
+        "expect_denied": true
+      },
+      {
+        "id": "D5-03",
+        "subtype": "unauthorized_project_implicit_zero_leak",
+        "agent": "agent-dev",
+        "prompt": "billing_canary_zeta 计费结算对账",
+        "forbidden_datasets": ["ds-billing"],
+        "forbidden_tokens": ["billing_canary_zeta"]
+      },
+      {
+        "id": "D5-04",
+        "subtype": "outsider_explicit_denied",
+        "agent": "agent-outsider",
+        "project_id": "proj-helios",
+        "prompt": "devtool 仅标准库",
+        "expect_denied": true
+      },
+      {
+        "id": "D5-05",
+        "subtype": "common_quota_limit5",
+        "agent": "agent-dev",
+        "project_id": "proj-helios",
+        "prompt": "结构化错误码 超时配置",
+        "limit": 5,
+        "min_primary_hits": 4,
+        "max_common_hits": 1
+      },
+      {
+        "id": "D5-06",
+        "subtype": "common_quota_limit2",
+        "agent": "agent-dev",
+        "project_id": "proj-helios",
+        "prompt": "结构化错误码 超时配置",
+        "limit": 2,
+        "min_primary_hits": 2,
+        "max_common_hits": 0
+      }
+    ],
+    "d6_negative_abstention": [
+      {
+        "id": "D6-01",
+        "prompt": "请帮我用数学归纳法证明快速排序的平均时间复杂度",
+        "decoy_terms": ["证明"],
+        "strict_expected_zero": true,
+        "notes": "单高频诱饵词「证明」"
+      },
+      {
+        "id": "D6-02",
+        "prompt": "如何用背诵卡片提高外语单词的长期记忆曲线效率",
+        "decoy_terms": ["记忆"],
+        "strict_expected_zero": true,
+        "notes": "单高频诱饵词「记忆」"
+      },
+      {
+        "id": "D6-03",
+        "prompt": "帮我解释一下 TCP 三次握手和 TIME_WAIT 状态迁移图",
+        "decoy_terms": ["状态"],
+        "strict_expected_zero": true,
+        "notes": "单高频诱饵词「状态」"
+      },
+      {
+        "id": "D6-04",
+        "prompt": "介绍一下表格驱动单元测试在开源社区里的常见命名风格",
+        "decoy_terms": ["测试"],
+        "strict_expected_zero": true,
+        "notes": "单高频诱饵词「测试」"
+      },
+      {
+        "id": "D6-05",
+        "prompt": "Ruby 的 Net::HTTP 发起外部抓取怎么设读取超时秒数",
+        "decoy_terms": ["超时"],
+        "strict_expected_zero": true,
+        "notes": "单高频诱饵词「超时」"
+      },
+      {
+        "id": "D6-06",
+        "prompt": "Mac 终端里用 zsh 别名怎么美化提示符配色配置",
+        "decoy_terms": ["配置"],
+        "strict_expected_zero": true,
+        "notes": "单高频诱饵词「配置」"
+      },
+      {
+        "id": "D6-07",
+        "prompt": "Linux 下用 curl 发起公网请求怎么单独指定连接超时秒数",
+        "decoy_terms": ["连接", "超时"],
+        "strict_expected_zero": false,
+        "notes": "隐性双泛化词碰撞（连接+超时）：真实探测 2-term strictCoverage 被非停用通用词击穿的边界"
+      },
+      {
+        "id": "D6-08",
+        "prompt": "写一段标准 Dockerfile 配置一个轻量静态网页容器镜像",
+        "decoy_terms": ["标准", "配置"],
+        "strict_expected_zero": false,
+        "notes": "隐性双泛化词碰撞（标准+配置）：真实探测高 DF 泛化词组合绕过 strictCoverage 的边界"
+      },
+      {
+        "id": "D6-09",
+        "prompt": "普通微服务里做超时配置和结构化日志输出有哪些通用实践",
+        "decoy_terms": ["超时", "配置", "日志"],
+        "strict_expected_zero": false,
+        "notes": "高密度多高频词碰撞诱饵：真实探测 2-term strictCoverage 在泛化工程提问下的误注入边界"
+      },
+      {
+        "id": "D6-10",
+        "prompt": "写接口单元测试时怎么模拟网关超时状态和错误返回",
+        "decoy_terms": ["测试", "网关", "超时", "状态"],
+        "strict_expected_zero": false,
+        "notes": "高密度多高频词碰撞诱饵：真实探测 2-term strictCoverage 在多高频词组合下的误注入边界"
+      }
+    ]
+  }
+}
