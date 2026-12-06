@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -12,6 +13,30 @@ import (
 )
 
 const liveGraphSourceSQL = "m.dataset_id=e.dataset_id AND m.id=json_extract(source.value,'$.document_id') AND m.content_hash=json_extract(source.value,'$.content_hash') AND m.lifecycle_state IN ('active','stale')"
+
+// memorySourcesSQL resolves the archive entry IDs a memory was distilled from:
+// the source column first, then the legacy meta_json copy.
+const memorySourcesSQL = `CASE WHEN json_array_length(m.source_message_ids_json)>0 THEN m.source_message_ids_json
+ WHEN json_type(m.meta_json,'$.source_entry_ids')='array' THEN json_extract(m.meta_json,'$.source_entry_ids') ELSE '[]' END`
+
+// rawQAScorePrior down-weights raw Q&A evidence relative to distilled memories
+// (same multiplicative-prior style as the stale 0.75 factor): a distilled memory
+// wins a comparable lexical match, while a clearly stronger raw match can still rank first.
+const rawQAScorePrior = "0.8"
+
+func searchSourceEntryIDs(raw string) []string {
+	var values []any
+	if json.Unmarshal([]byte(raw), &values) != nil {
+		return []string{}
+	}
+	ids := make([]string, 0, len(values))
+	for _, value := range values {
+		if id, ok := value.(string); ok && strings.TrimSpace(id) != "" && !slices.Contains(ids, strings.TrimSpace(id)) {
+			ids = append(ids, strings.TrimSpace(id))
+		}
+	}
+	return ids
+}
 
 func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
 	out := engine.SearchResult{Hits: []engine.SearchHit{}}
@@ -54,12 +79,16 @@ func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out 
 	err := e.readTx(ctx, func(tx *sql.Tx) error {
 		for _, scope := range req.Scopes {
 			hits, err := sqliteutil.Query(ctx, tx, func(row *sql.Rows) (hit engine.SearchHit, err error) {
-				var kind string
+				var kind, sources string
 				hit.DatasetID = scope.DatasetID
-				err = row.Scan(&hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &hit.Score, &hit.DirectMatch)
+				if err = row.Scan(&hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &hit.Score, &hit.DirectMatch, &hit.SessionID, &sources); err != nil {
+					return
+				}
+				hit.SourceEntryIDs = searchSourceEntryIDs(sources)
 				if kind == "qa" {
 					hit.DocumentID = RawQADocPrefix + hit.DocumentID
 				}
+				hit.NativeKind, hit.SourceType = kind, engine.SearchSourceType(kind)
 				hit.Metadata = map[string]any{"native_kind": kind}
 				return
 			}, `
@@ -67,15 +96,15 @@ WITH matches AS MATERIALIZED (
  SELECT c.*, -bm25(search_fts) AS relevance FROM search_fts JOIN search_chunks c ON c.chunk_rowid=search_fts.rowid
  WHERE search_fts MATCH ? AND c.dataset_id=? AND c.lifecycle_state IN ('active','stale')
 ), candidates AS (
- SELECT m.id,m.kind,c.title,c.content,m.lifecycle_state,m.session_id,m.meta_json,1.0 + c.relevance AS score, true AS direct_match
+ SELECT m.id,m.kind,c.title,c.content,m.lifecycle_state,m.session_id,m.meta_json,1.0 + c.relevance AS score, true AS direct_match,`+memorySourcesSQL+` AS sources
  FROM matches c JOIN memories m ON m.id=c.memory_id
  WHERE m.lifecycle_state IN ('active','stale') AND m.kind IN ('memory','direct','common','file') AND ?<>'graph'
  UNION ALL
- SELECT q.entry_id,'qa',c.title,c.content,'active',q.session_id,json_patch(CASE WHEN json_type(q.payload_json,'$.source_meta')='object' THEN json_extract(q.payload_json,'$.source_meta') ELSE '{}' END,  `+strings.ReplaceAll(messageContentSQL, "payload_json", "q.payload_json")+`),1.0 + c.relevance,true
+ SELECT q.entry_id,'qa',c.title,c.content,'active',q.session_id,json_patch(CASE WHEN json_type(q.payload_json,'$.source_meta')='object' THEN json_extract(q.payload_json,'$.source_meta') ELSE '{}' END,  `+strings.ReplaceAll(messageContentSQL, "payload_json", "q.payload_json")+`),`+rawQAScorePrior+` * (1.0 + c.relevance),true,json_array(q.entry_id)
  FROM matches c JOIN messages q ON q.row_id=c.message_row_id
  WHERE q.kind='capture_qa' AND q.archive_state='available' AND q.delivery_purpose='qa' AND q.extract_result_unknown=0 AND coalesce(json_extract(q.meta_json,'$.session_end_result_unknown'),0)=0 AND q.entry_id<>'' AND (?='' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''),q.user_id)=?) AND ?<>'graph'
  UNION ALL
- SELECT m.id,m.kind,m.title,e.fact_text,m.lifecycle_state,m.session_id,m.meta_json,0.5,false
+ SELECT m.id,m.kind,m.title,e.fact_text,m.lifecycle_state,m.session_id,m.meta_json,0.5,false,`+memorySourcesSQL+`
  FROM graph_edges e JOIN json_each(e.sources_json) source JOIN memories m ON `+liveGraphSourceSQL+`
  WHERE e.dataset_id=? AND e.superseded_by IS NULL AND ?<>'chunks' AND EXISTS (
  SELECT 1 FROM matches c WHERE c.edge_id=e.id OR c.entity_id IN (e.src_id,e.dst_id) OR
@@ -87,7 +116,7 @@ WITH matches AS MATERIALIZED (
  AND (anchor.src_id IN (e.src_id,e.dst_id) OR anchor.dst_id IN (e.src_id,e.dst_id))
  ))
 )
-SELECT id,kind,title,content,score*CASE lifecycle_state WHEN 'stale' THEN 0.75 ELSE 1 END,direct_match
+SELECT id,kind,title,content,score*CASE lifecycle_state WHEN 'stale' THEN 0.75 ELSE 1 END,direct_match,session_id,sources
 FROM candidates WHERE (?='' OR session_id=?)
 AND (coalesce(json_array_length(?),0)=0 OR kind IN (SELECT value FROM json_each(?)))
 AND (coalesce(json_array_length(?),0)=0 OR EXISTS (

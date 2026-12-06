@@ -108,7 +108,7 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 | --- | --- | --- | --- | --- |
 | `remember` | 显式保存内容到指定授权项目 | `content` +（`project_id` 或 `project_path`） | 项目 `maintain`（仅当 `auto_capture=true` 时额外校验自动采集开关） | `status`（`saved` / `queued` / `unconfirmed`）、`saved`、`task_id`、`entry_id`、`document_id`、`idempotency_key`、`deduplicated` |
 | `remember_status` | 查询之前提交的 `remember` 任务进度 | `task_id` | 任务所属 Agent 本人 + 项目 `read`/`maintain` | `status`（`pending`/`processing`/`succeeded`/`failed`/`unconfirmed`/`cancelled_project_removed`/`deleted`）、`saved`、`entry_id`、`document_id`、`last_error`（脱敏） |
-| `recall` | 主动按自然语言检索授权记忆与图谱 | `query`（可选 `queries`、`project_id`/`project_path`、`kind`、`mode`、`limit`） | 项目与/或通用记忆 `read`/`maintain` | `hits`、`graph_context`、`mode`、`degraded_to_chunks`、`partial`、`scope_errors` |
+| `recall` | 主动按自然语言检索授权记忆与图谱 | `query`（可选 `queries`、`project_id`/`project_path`、`kind`、`mode`、`limit`） | 项目与/或通用记忆 `read`/`maintain` | `hits`（每条含 `document_id`、`score`、`session_id`、`source_entry_ids`、`native_kind`、`source_type`）、`graph_context`、`mode`、`degraded_to_chunks`、`partial`、`scope_errors` |
 | `health` | 查看记忆引擎状态与当前主体授权范围 | 无（`{}`） | 已注册且未退役的 Agent 身份 | `engine`（不含本机 `StorePath`）、`scopes`（项目与通用记忆列表） |
 | `read_archive` | 主动核验原始问答、工具与前后文 | `archive_id`、`entry_id`、`document_id` 或 `session_id` | 授权项目读取 | 分页归档记录，每次最多 10 条、载荷 32 KiB |
 
@@ -145,7 +145,7 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 完整实现位于 [core/gateway/mcp/recall.go](../../core/gateway/mcp/recall.go) 与 [core/gateway/recall/recall.go](../../core/gateway/recall/recall.go)：
 
 1. **模式与范围解析**：默认 `mode` 为 `hybrid`（支持 `hybrid` / `graph` / `chunks`），`limit` 范围 `1..50`（默认 `10`）。经 `recall.ResolveScopes` 校验项目 ACL 并排除受保护项目；若 Agent 具备通用记忆读权限，自动透明纳入通用记忆数据集。
-2. 可选 `queries` 接受最多 4 条字符串（`maxItems: 4`），每条最多 512 个 Unicode 字符（`maxLength: 512`），长度在去除首尾空白前校验。超限时 MCP 返回 `-32602`，HTTP `/recall` 返回 `400`。解析时去除首尾空白、忽略空串，并按小写形式在主查询和扩展词间去重。省略 `queries` 或归一化后为空时，保持单查询的检索语义、分值和审计哈希。扩展词非空时，主查询以 `1.0`、各扩展词以 `0.6` 做加权 RRF 融合，整次请求只写一条审计事件。
+2. 可选 `queries` 接受最多 4 条字符串（`maxItems: 4`），每条最多 512 个 Unicode 字符（`maxLength: 512`），长度在去除首尾空白前校验。超限时 MCP 返回 `-32602`，HTTP `/recall` 返回 `400`。解析时去除首尾空白、忽略空串，并按小写形式在主查询和扩展词间去重。省略 `queries` 或归一化后为空时，保持单查询的检索语义、分值和审计哈希。扩展词非空时，主查询以 `1.0`、各扩展词以 `0.6` 做加权 RRF 融合（融合分按总权重归一化到 `(0,1]`），整次请求只写一条审计事件。`score` 统一为相关度（越大越相关），引擎与网关均按降序排列；原生打分对原始问答块施加 `0.8` 证据先验（同 `stale` 的 `0.75` 先验），使同等匹配时提炼记忆优先。命中以 `source_type` 区分提炼记忆（`memory`：`native_kind` 为 `memory`/`direct`/`common`）与原始记录（`raw_qa`：`document_id` 为 `rawqa:<entry_id>`；`file`），`session_id` 与 `source_entry_ids`（来源归档条目，原始问答为自身条目）始终输出，未知时为空串与空数组。
 3. **多范围并发与故障隔离**：`recall.Execute` 以最多 4 路并发按单个查询与 `scope` 独立调用 `MemoryEngine.Search`：
    - 新建项目尚未在底层引擎初始化数据集（`ErrDatasetNotProvisioned`）时，视为健康的 0 命中，不视为故障。
    - 若所有主项目范围全部失败（或仅请求通用记忆且失败），**fail-closed 直接报错**，绝不静默降级成只返回通用记忆。

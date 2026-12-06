@@ -175,15 +175,54 @@ type SearchRequest struct {
 	Limit   int           `json:"limit"`
 }
 
+// Search hit source types let callers split distilled memories from raw evidence.
+const (
+	SearchSourceMemory = "memory" // distilled memory / direct memory / common memory
+	SearchSourceRawQA  = "raw_qa" // indexed raw Q&A archive chunk (document_id "rawqa:<entry_id>")
+	SearchSourceFile   = "file"   // ingested raw file document
+)
+
+// SearchSourceType maps a native memory/chunk kind to its stable source type.
+func SearchSourceType(nativeKind string) string {
+	switch nativeKind {
+	case "memory", "direct", "common":
+		return SearchSourceMemory
+	case "qa":
+		return SearchSourceRawQA
+	case "file":
+		return SearchSourceFile
+	}
+	return ""
+}
+
+// SearchHit is one ranked recall result. Score is a relevance value: higher is
+// better, and engines and the gateway order hits by descending Score.
 type SearchHit struct {
-	DatasetID    string         `json:"dataset_id"`
-	DocumentID   string         `json:"document_id"`
-	Title        string         `json:"title"`
-	Snippet      string         `json:"snippet"`
-	Score        float64        `json:"score"`
-	ScoreMissing bool           `json:"-"`
-	DirectMatch  bool           `json:"-"`
-	Metadata     map[string]any `json:"metadata,omitempty"`
+	DatasetID    string  `json:"dataset_id"`
+	DocumentID   string  `json:"document_id"`
+	Title        string  `json:"title"`
+	Snippet      string  `json:"snippet"`
+	Score        float64 `json:"score"`
+	ScoreMissing bool    `json:"-"`
+	DirectMatch  bool    `json:"-"`
+	// SessionID is the originating session when known, otherwise "".
+	SessionID string `json:"session_id"`
+	// SourceEntryIDs lists the archive entry IDs a memory was distilled from;
+	// a raw Q&A hit lists its own entry ID. Always serialized as an array.
+	SourceEntryIDs []string `json:"source_entry_ids"`
+	// NativeKind is memory|direct|common|file|qa; SourceType is its SearchSourceType.
+	NativeKind string         `json:"native_kind,omitempty"`
+	SourceType string         `json:"source_type,omitempty"`
+	Metadata   map[string]any `json:"metadata,omitempty"`
+}
+
+func (h SearchHit) MarshalJSON() ([]byte, error) {
+	type searchHit SearchHit
+	out := searchHit(h)
+	if out.SourceEntryIDs == nil {
+		out.SourceEntryIDs = []string{}
+	}
+	return json.Marshal(out)
 }
 
 func (h *SearchHit) UnmarshalJSON(data []byte) error {

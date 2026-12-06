@@ -92,7 +92,7 @@ func TestProjectPriorityQuotaPreventsCommonCrowding(t *testing.T) {
 			hits = append(hits, engine.SearchHit{
 				DatasetID:  ds,
 				DocumentID: fmt.Sprintf("%s-%d", ds, i),
-				Score:      0.01 * float64(i),
+				Score:      0.01 * float64(11-i),
 			})
 		}
 		return engine.SearchResult{OK: true, Hits: hits}, nil
@@ -147,12 +147,12 @@ func TestMultiProjectScoreSort(t *testing.T) {
 		if req.Scopes[0].DatasetID == "ds-a" {
 			return engine.SearchResult{
 				OK:   true,
-				Hits: []engine.SearchHit{{DatasetID: "ds-a", DocumentID: "a-far", Score: 0.9}},
+				Hits: []engine.SearchHit{{DatasetID: "ds-a", DocumentID: "a-weak", Score: 0.1}},
 			}, nil
 		}
 		return engine.SearchResult{
 			OK:   true,
-			Hits: []engine.SearchHit{{DatasetID: "ds-b", DocumentID: "b-near", Score: 0.1}},
+			Hits: []engine.SearchHit{{DatasetID: "ds-b", DocumentID: "b-strong", Score: 0.9}},
 		}, nil
 	}}
 	out, err := Execute(t.Context(), SearchOptions{
@@ -163,8 +163,8 @@ func TestMultiProjectScoreSort(t *testing.T) {
 		Limit:  2,
 	})
 	requireTestOK(t, err)
-	if len(out.Hits) != 2 || out.Hits[0].DocumentID != "b-near" || out.Hits[1].DocumentID != "a-far" {
-		t.Fatalf("expected ascending distance sort [b-near a-far], got %+v", out.Hits)
+	if len(out.Hits) != 2 || out.Hits[0].DocumentID != "b-strong" || out.Hits[1].DocumentID != "a-weak" {
+		t.Fatalf("expected descending relevance sort [b-strong a-weak], got %+v", out.Hits)
 	}
 }
 
@@ -191,7 +191,7 @@ func TestNullScoreRanksAfterExplicitZeroAndPositiveScores(t *testing.T) {
 		Limit:  5,
 	})
 	requireTestOK(t, err)
-	requireHitIDs(t, out.Hits, []string{"zero-score", "positive-score", "null-score"})
+	requireHitIDs(t, out.Hits, []string{"positive-score", "zero-score", "null-score"})
 }
 
 func TestParseExpandedQueries(t *testing.T) {
@@ -265,6 +265,51 @@ func TestExpandedQueryRuneLimit(t *testing.T) {
 				t.Fatalf("execute called engine %d times, error = %v, want %d calls and %v", calls.Load(), err, wantCalls, tc.wantErr)
 			}
 		})
+	}
+}
+
+// B3 regression (CUA run): engine scores are relevance (higher = better). The
+// gateway used to sort ascending (legacy distance) and assign RRF ranks on that
+// inverted order, so the weakest hit (an unrelated rawqa chunk) got rank 1 in
+// every query and was listed above exact-match distilled memories.
+func TestExecuteRanksByDescendingRelevanceAndKeepsProvenance(t *testing.T) {
+	const ds = "project"
+	exact := engine.SearchHit{DatasetID: ds, DocumentID: "mem-exact", Score: 1.4068, DirectMatch: true, SessionID: "s1",
+		SourceEntryIDs: []string{"e1", "e2"}, NativeKind: "memory", SourceType: engine.SearchSourceMemory, Metadata: map[string]any{"native_kind": "memory"}}
+	near := engine.SearchHit{DatasetID: ds, DocumentID: "mem-near", Score: 1.2806, DirectMatch: true, SessionID: "s2",
+		SourceEntryIDs: []string{"e3"}, NativeKind: "direct", SourceType: engine.SearchSourceMemory}
+	raw := engine.SearchHit{DatasetID: ds, DocumentID: "rawqa:e9", Score: 0.8 * 1.0001, DirectMatch: true, SessionID: "s9",
+		SourceEntryIDs: []string{"e9"}, NativeKind: "qa", SourceType: engine.SearchSourceRawQA}
+	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		return engine.SearchResult{OK: true, Hits: []engine.SearchHit{exact, near, raw}}, nil
+	}}
+	scopes := []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindProject}}
+	for _, queries := range [][]string{nil, {"cua recall", "召回"}} {
+		out, err := Execute(t.Context(), SearchOptions{Engine: eng, Scopes: scopes, Query: "recall ordering", Queries: queries, Mode: engine.SearchModeHybrid, Limit: 10})
+		requireTestOK(t, err)
+		requireHitIDs(t, out.Hits, []string{"mem-exact", "mem-near", "rawqa:e9"})
+		for i := 1; i < len(out.Hits); i++ {
+			if out.Hits[i-1].Score <= out.Hits[i].Score {
+				t.Fatalf("queries %v: scores not descending: %+v", queries, out.Hits)
+			}
+		}
+		if len(queries) > 0 && math.Abs(out.Hits[0].Score-1) > 1e-12 {
+			t.Fatalf("top fused hit should normalize to 1.0, got %v", out.Hits[0].Score)
+		}
+		got := out.Hits[0]
+		if got.SessionID != "s1" || !slices.Equal(got.SourceEntryIDs, []string{"e1", "e2"}) || got.NativeKind != "memory" || got.SourceType != "memory" {
+			t.Fatalf("queries %v: provenance lost: %+v", queries, got)
+		}
+		if last := out.Hits[2]; last.SourceType != engine.SearchSourceRawQA || !slices.Equal(last.SourceEntryIDs, []string{"e9"}) {
+			t.Fatalf("queries %v: raw provenance lost: %+v", queries, last)
+		}
+		wire, err := json.Marshal(out.Hits)
+		requireTestOK(t, err)
+		for _, field := range []string{`"session_id":"s1"`, `"source_entry_ids":["e1","e2"]`, `"native_kind":"qa"`, `"source_type":"raw_qa"`} {
+			if !strings.Contains(string(wire), field) {
+				t.Fatalf("wire %s missing %s", wire, field)
+			}
+		}
 	}
 }
 
@@ -342,9 +387,9 @@ func TestExecuteExpandedQueryRRF(t *testing.T) {
 		switch req.Query {
 		case "manager":
 			hits = []engine.SearchHit{
-				{DatasetID: ds, DocumentID: "both", Title: "worse duplicate", Score: .9},
+				{DatasetID: ds, DocumentID: "both", Title: "worse duplicate", Score: .1},
 				{DatasetID: ds, DocumentID: "main", Score: .2},
-				{DatasetID: ds, DocumentID: "both", Title: "primary title", Snippet: "primary snippet", Metadata: metadata, Score: .1},
+				{DatasetID: ds, DocumentID: "both", Title: "primary title", Snippet: "primary snippet", Metadata: metadata, Score: .9},
 			}
 		case "pnpm":
 			hits = []engine.SearchHit{
@@ -364,10 +409,11 @@ func TestExecuteExpandedQueryRRF(t *testing.T) {
 			return slices.DeleteFunc(slices.Clone(hits), func(hit engine.SearchHit) bool { return hit.DocumentID == "filtered" })
 		},
 	}
-	distance := func(rrf float64) float64 { return 1 / (1 + 60*rrf) }
+	// Fused relevance is normalized by total query weight (1 + 0.6): rank 1 everywhere == 1.0.
+	relevance := func(rrf float64) float64 { return rrf * 61 / 1.6 }
 	out, err := Execute(t.Context(), opts)
 	if err != nil || len(out.Hits) != 2 || out.Hits[0].DocumentID != "expansion" ||
-		math.Abs(out.Hits[0].Score-distance(.6/61)) > 1e-14 || out.Hits[1].ScoreMissing {
+		math.Abs(out.Hits[0].Score-relevance(.6/61)) > 1e-14 || out.Hits[1].ScoreMissing {
 		t.Fatalf("expansion after primary miss: %+v, %v", out, err)
 	}
 	opts.Query = " manager "
@@ -380,8 +426,8 @@ func TestExecuteExpandedQueryRRF(t *testing.T) {
 		rrf float64
 	}{{"both", 1.0/61 + .6/62}, {"main", 1.0 / 62}, {"expansion", .6 / 61}} {
 		hit := out.Hits[i]
-		if hit.DocumentID != want.id || hit.ScoreMissing || math.Abs(hit.Score-distance(want.rrf)) > 1e-14 {
-			t.Fatalf("hit %d = %+v, want %q distance %.16g", i, hit, want.id, distance(want.rrf))
+		if hit.DocumentID != want.id || hit.ScoreMissing || math.Abs(hit.Score-relevance(want.rrf)) > 1e-14 {
+			t.Fatalf("hit %d = %+v, want %q relevance %.16g", i, hit, want.id, relevance(want.rrf))
 		}
 	}
 	hit := out.Hits[0]

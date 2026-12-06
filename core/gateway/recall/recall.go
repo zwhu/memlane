@@ -391,15 +391,16 @@ type scopeResults struct {
 	fused         map[[2]string]fusedHit
 }
 
-func (r *scopeResults) ranked(expanded bool) []engine.SearchHit {
+func (r *scopeResults) ranked(expanded bool, weightSum float64) []engine.SearchHit {
 	if expanded {
-		return rankedFusedHits(r.fused)
+		return rankedFusedHits(r.fused, weightSum)
 	}
 	return sortUniqueHits(r.hits)
 }
 
 func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int) (SearchOutput, error) {
 	expanded := len(outcomes) > 1
+	weightSum := 1 + expandedQueryWeight*float64(len(outcomes)-1)
 	authorized := make(map[string]bool, len(opts.Scopes))
 	for _, scope := range opts.Scopes {
 		authorized[scope.DatasetID] = true
@@ -453,7 +454,7 @@ func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int
 		if expanded {
 			weight := 1.0
 			if queryIndex > 0 {
-				weight = 0.6
+				weight = expandedQueryWeight
 			}
 			accumulateRRF(primary.fused, primary.hits, weight)
 			accumulateRRF(common.fused, common.hits, weight)
@@ -467,7 +468,7 @@ func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int
 		return SearchOutput{}, common.first
 	}
 
-	output.Hits = mergeHitsWithQuota(primary.ranked(expanded), common.ranked(expanded), limit)
+	output.Hits = mergeHitsWithQuota(primary.ranked(expanded, weightSum), common.ranked(expanded, weightSum), limit)
 	output.GraphContext, output.DegradedToChunks = mergeGraphContexts(graphParts, authorized, expanded)
 	output.Partial = len(output.ScopeErrors) > 0
 	return output, nil
@@ -485,13 +486,18 @@ func sortUniqueHits(hits []engine.SearchHit) []engine.SearchHit {
 	return unique
 }
 
-const rrfRankConstant = 60.0
+const (
+	rrfRankConstant     = 60.0
+	expandedQueryWeight = 0.6
+)
 
 type fusedHit struct {
 	hit              engine.SearchHit
 	rrf, bestContrib float64
 }
 
+// accumulateRRF assigns ranks by descending relevance (see compareSearchHits)
+// and adds the weighted reciprocal-rank contribution of one query.
 func accumulateRRF(pool map[[2]string]fusedHit, hits []engine.SearchHit, weight float64) {
 	slices.SortStableFunc(hits, compareSearchHits)
 	seen := make(map[[2]string]bool, len(hits))
@@ -515,11 +521,13 @@ func accumulateRRF(pool map[[2]string]fusedHit, hits []engine.SearchHit, weight 
 	}
 }
 
-func rankedFusedHits(pool map[[2]string]fusedHit) []engine.SearchHit {
+// rankedFusedHits converts fused RRF mass into a relevance score normalized to
+// (0,1]: 1.0 means rank 1 in every query. Higher is better, like engine scores.
+func rankedFusedHits(pool map[[2]string]fusedHit, weightSum float64) []engine.SearchHit {
 	hits := make([]engine.SearchHit, 0, len(pool))
 	for _, fused := range pool {
 		hit := fused.hit
-		hit.Score = 1 / (1 + rrfRankConstant*fused.rrf)
+		hit.Score = fused.rrf * (rrfRankConstant + 1) / weightSum
 		hit.ScoreMissing = false
 		hits = append(hits, hit)
 	}
@@ -535,6 +543,8 @@ func rankedFusedHits(pool map[[2]string]fusedHit) []engine.SearchHit {
 	return hits
 }
 
+// compareSearchHits orders by descending relevance score (engine contract:
+// higher is better), then direct matches first; missing scores sort last.
 func compareSearchHits(a, b engine.SearchHit) int {
 	aMissing := a.ScoreMissing || math.IsNaN(a.Score)
 	bMissing := b.ScoreMissing || math.IsNaN(b.Score)
@@ -547,7 +557,7 @@ func compareSearchHits(a, b engine.SearchHit) int {
 	if bMissing {
 		return -1
 	}
-	if order := cmp.Compare(a.Score, b.Score); order != 0 {
+	if order := cmp.Compare(b.Score, a.Score); order != 0 {
 		return order
 	}
 	if a.DirectMatch != b.DirectMatch {
