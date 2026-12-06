@@ -13,6 +13,7 @@ if (!packageRoot) throw new Error('usage: node test_pi_extension.mjs <installed-
 const root = await realpath(await mkdtemp(join(tmpdir(), 'memlane-pi-extension-')));
 const calls = [];
 let denied = false;
+let emptyRecall = false;
 const server = createServer(async (req, res) => {
   let raw = '';
   for await (const chunk of req) raw += chunk;
@@ -20,7 +21,9 @@ const server = createServer(async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   if (req.url === '/recall') {
     res.statusCode = denied ? 403 : 200;
-    res.end(JSON.stringify({ hits: [{ title: 'Project', snippet: 'synthetic lesson' }] }));
+    res.end(JSON.stringify(emptyRecall
+      ? { ok: true, hits: [], context: '' }
+      : { ok: true, hits: [{ title: 'Project', snippet: 'synthetic lesson' }] }));
   } else if (req.url === '/ingest') {
     if (calls.at(-1).message_id === 'tool:low-signal') {
       res.statusCode = 200;
@@ -73,9 +76,28 @@ try {
   let context = await emit('context', { messages: [stale] });
   assert.equal(context.messages.length, 1);
   assert.equal(context.messages[0].content, '- Project: synthetic lesson');
+  // RB-02: same-turn tool-use step & subsequent turn receive 200 empty from gateway
+  // first-turn gate, and must re-attach the session's first-turn recalled context.
+  emptyRecall = true;
+  context = await emit('context', { messages: context.messages });
+  assert.equal(context.messages.length, 1);
+  assert.equal(context.messages[0].content, '- Project: synthetic lesson');
+  await emit('agent_end');
+  await emit('before_agent_start', { prompt: 'synthetic follow up' });
+  context = await emit('context', { messages: context.messages });
+  assert.equal(context.messages.length, 1);
+  assert.equal(context.messages[0].content, '- Project: synthetic lesson');
+  // ACL revocation (403) must immediately drop and clear the cached session context.
   denied = true;
   context = await emit('context', { messages: context.messages });
   assert.deepEqual(context.messages, []);
+  denied = false;
+  context = await emit('context', { messages: context.messages });
+  assert.deepEqual(context.messages, []);
+  emptyRecall = false;
+  // Reset prompt back to Turn 1 question for the downstream capture_qa assertions.
+  await emit('agent_end');
+  await emit('before_agent_start', { prompt: 'synthetic question' });
   await emit('tool_execution_start', { toolCallId: 'low-signal', toolName: 'read', args: { path: 'README.md' } });
   await emit('tool_execution_end', { toolCallId: 'low-signal', toolName: 'read', result: { content: [{ type: 'text', text: 'file content' }] }, isError: false });
   await emit('tool_execution_start', { toolCallId: 'tool-1', toolName: 'bash', args: { command: 'synthetic' } });
@@ -98,8 +120,10 @@ try {
   assert.equal(qa[0].content.answer, 'synthetic answer');
   assert.ok(qa[0].content.prompt_time);
   const recall = calls.filter(c => c.path === '/recall');
-  assert.equal(recall.length, 2);
+  assert.equal(recall.length, 5);
   assert.equal(recall[0].query, 'synthetic question');
+  assert.equal(recall[0].mode, 'chunks');
+  assert.equal(recall[2].query, 'synthetic follow up');
   assert.ok(calls.every(c => c.session_id === 'synthetic-session' && c.workspace === root));
   for (const [name, args] of Object.entries({ health: {}, remember: { data: 'note' } })) {
     const entry = extension.tools.get('cognee_' + name);

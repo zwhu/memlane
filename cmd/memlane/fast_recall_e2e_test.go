@@ -240,7 +240,8 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 	// --- Session A (Codex): greeting -> cross-wording synonym recall -> follow-up skip + Stop capture -> compact_restore ---
 	const sessA = "sess-fast-A"
 
-	// Turn 1: "你好" -> neutral "{}" (slot preserved, 0 engine searches).
+	// Turn 1: "你好" -> neutral "{}" (slot preserved, 0 engine searches), even
+	// after Stop archives Turn 1's trivial greeting QA into messages (RB-01).
 	outA1 := runHook(hooks.HostCodex, hooks.UserPromptSubmit, map[string]any{
 		"cwd":        workspace,
 		"session_id": sessA,
@@ -253,6 +254,22 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 	reqs, _ := countingEng.snapshot()
 	if len(reqs) != 0 {
 		t.Fatalf("Session A Turn 1 greeting triggered %d engine searches, want 0", len(reqs))
+	}
+	outStopA1 := runHook(hooks.HostCodex, hooks.Stop, map[string]any{
+		"cwd":                    workspace,
+		"session_id":             sessA,
+		"turn_id":                "turn-1",
+		"last_assistant_message": "你好，有什么我可以帮你的？",
+	}, codexCfg)
+	if string(outStopA1) != "{}" {
+		t.Fatalf("Session A Turn 1 Stop = %s, want {}", outStopA1)
+	}
+	var turn1Archived int
+	must(store.Reader().QueryRowContext(ctx,
+		`SELECT count(*) FROM messages WHERE session_id=? AND kind='capture_qa'`, sessA).
+		Scan(&turn1Archived))
+	if turn1Archived != 1 {
+		t.Fatalf("Session A Turn 1 greeting QA archived count = %d, want 1", turn1Archived)
 	}
 
 	// Turn 2: cross-wording synonym query "tool_graph" -> recalls "工具轨迹开关" via mode="chunks" + StrictHookRelevance=true.

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 )
 
@@ -103,7 +104,8 @@ func TestOrdinaryHookFirstEligibleTurnRecallLifecycle(t *testing.T) {
 		}
 	}
 
-	// Turn 1: a bare greeting keeps the first-turn recall slot.
+	// Turn 1: a bare greeting keeps the first-turn recall slot, even after
+	// Stop archives the greeting turn into messages (RB-01 regression).
 	assertEmpty("greeting", agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-life","query":"你好","channel":"automatic","mode":"chunks","limit":5}`, 200))
 	if len(fake.search) != 0 {
 		t.Fatalf("greeting reached the engine: %+v", fake.search)
@@ -111,8 +113,10 @@ func TestOrdinaryHookFirstEligibleTurnRecallLifecycle(t *testing.T) {
 	if last, ok := s.prompts.last("agent", "sess-life"); !ok || last.Prompt != "你好" {
 		t.Fatalf("greeting prompt not recorded: %+v %v", last, ok)
 	}
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"sess-life","turn_id":"t1","kind":"capture_qa","content":{"question":"","answer":"你好，有什么可以帮你？"}}`, 202)
 
-	// Turn 2: the first real prompt runs fast recall (<=5 distilled chunk hits).
+	// Turn 2: the first real prompt still runs fast recall (<=5 distilled chunk hits)
+	// despite the archived trivial greeting from Turn 1.
 	out := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-life","query":"convention","channel":"automatic","mode":"chunks","limit":5}`, 200)
 	if hits := out["hits"].([]any); len(hits) != 5 || out["mode"] != "chunks" {
 		t.Fatalf("first eligible recall = %+v", out)
@@ -156,8 +160,70 @@ func TestOrdinaryHookFirstEligibleTurnRecallLifecycle(t *testing.T) {
 
 	// Session end releases the tracker so a reused session id gets a fresh slot.
 	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"sess-other","host":"codex"}`, 202)
-	if s.firstRecall.has("agent", "sess-other") {
+	if s.firstRecall.hasAll("agent", "sess-other", []string{"ds"}) {
 		t.Fatal("session-end kept the first-recall mark")
+	}
+}
+
+func TestOrdinaryHookFirstRecallDatasetIsolationAndOwnershipConflict(t *testing.T) {
+	ctx := t.Context()
+	s, store, fake := testServer(t, nil)
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "p2", Name: "memlane-2", DatasetID: "ds2", AutoCapture: true, Aliases: []string{t.TempDir()}}))
+	must(t, store.ConnectAgent(ctx, domain.Agent{ID: "agent2", Name: "Other", Kind: "codex"}))
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	manage(t, s, "PUT", "/api/projects/p2/acl/agent", `{"access":"maintain"}`, 200)
+	manage(t, s, "PUT", "/api/projects/p/acl/agent2", `{"access":"maintain"}`, 200)
+	fake.hits = []engine.SearchHit{
+		{DatasetID: "ds", DocumentID: "m-ds", Title: "Proj1", Snippet: "Rule 1", Score: 0.9, Metadata: map[string]any{"kind": "knowledge", "lesson_type": "convention"}},
+		{DatasetID: "ds2", DocumentID: "m-ds2", Title: "Proj2", Snippet: "Rule 2", Score: 0.9, Metadata: map[string]any{"kind": "knowledge", "lesson_type": "convention"}},
+	}
+
+	// Cross-project isolation: same session_id in project p and project p2 each get their own first-turn slot.
+	out1 := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-cross","query":"project one rule","channel":"automatic","mode":"chunks"}`, 200)
+	if len(out1["hits"].([]any)) == 0 || len(fake.search) != 1 {
+		t.Fatalf("project p Turn 1 should recall: out=%+v searches=%d", out1, len(fake.search))
+	}
+	out2 := agentRequest(t, s, "/recall", `{"project_id":"p2","session_id":"sess-cross","query":"project two rule","channel":"automatic","mode":"chunks"}`, 200)
+	if len(out2["hits"].([]any)) == 0 || len(fake.search) != 2 {
+		t.Fatalf("project p2 Turn 1 with shared session_id should not be suppressed by project p: out=%+v searches=%d", out2, len(fake.search))
+	}
+	// Ending session in project p clears only ds, preserving ds2's consumed slot.
+	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"sess-cross","host":"codex"}`, 202)
+	if s.firstRecall.hasAll("agent", "sess-cross", []string{"ds"}) {
+		t.Fatal("session-end on p did not clear ds")
+	}
+	if !s.firstRecall.hasAll("agent", "sess-cross", []string{"ds2"}) {
+		t.Fatal("session-end on p cleared unrelated project p2's first-recall mark")
+	}
+	out2Again := agentRequest(t, s, "/recall", `{"project_id":"p2","session_id":"sess-cross","query":"follow up in p2","channel":"automatic","mode":"chunks"}`, 200)
+	if len(out2Again["hits"].([]any)) != 0 || len(fake.search) != 2 {
+		t.Fatalf("project p2 Turn 2 should still short-circuit after p session-end: out=%+v searches=%d", out2Again, len(fake.search))
+	}
+
+	// Ownership conflict: sess-conflict is owned by active project p2 (ds2); a conflicting
+	// recall against project p (ds) hits sessionOwnershipConflict with no p archive and must
+	// not record a first-recall slot for (agent, sess-conflict, ds).
+	_, err := store.InsertMessage(ctx, domain.UnifiedMessage{
+		EntryID:      "owned-by-p2",
+		DatasetID:    "ds2",
+		ProjectID:    "p2",
+		SessionID:    "sess-conflict",
+		AgentID:      "agent2",
+		Kind:         "capture_qa",
+		ArchiveState: "available",
+		CapturePhase: "saved",
+		ExtractPhase: "queued",
+		PayloadJSON:  `{"question":"p2 question","answer":"p2 answer"}`,
+		EventAt:      "2026-12-06T00:00:00Z",
+	})
+	must(t, err)
+	beforeConflict := len(fake.search)
+	conflictOut := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-conflict","query":"conflicting caller","channel":"automatic","mode":"chunks"}`, 200)
+	if len(conflictOut["hits"].([]any)) == 0 || len(fake.search) != beforeConflict+1 {
+		t.Fatalf("conflict recall unexpected: out=%+v searches=%d", conflictOut, len(fake.search))
+	}
+	if s.firstRecall.hasAll("agent", "sess-conflict", []string{"ds"}) {
+		t.Fatal("sessionOwnershipConflict must not mark firstRecall for conflicting caller")
 	}
 }
 

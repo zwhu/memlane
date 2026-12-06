@@ -40,9 +40,12 @@ const call: MemoryCall = async (path, payload, signal) => {
 
 export default function (pi: ExtensionAPI) {
   let prompt = "", turn = "", promptTime = "";
+  let recalledSession = "", recalledCwd = "", recalledContent = "";
   const inputs = new Map<string, unknown>();
-  const reset = () => { prompt = ""; turn = ""; promptTime = ""; inputs.clear(); };
-  pi.on("session_start", async () => reset());
+  const clearRecalled = () => { recalledSession = ""; recalledCwd = ""; recalledContent = ""; };
+  const resetTurn = () => { prompt = ""; turn = ""; promptTime = ""; inputs.clear(); };
+  const resetSession = () => { resetTurn(); clearRecalled(); };
+  pi.on("session_start", async () => resetSession());
   pi.on("session_shutdown", async (_event, ctx) => {
     try {
       const session = ctx?.sessionManager?.getSessionId?.();
@@ -52,10 +55,10 @@ export default function (pi: ExtensionAPI) {
     } catch {
       // Fail open when notifying gateway of session shutdown.
     } finally {
-      reset();
+      resetSession();
     }
   });
-  pi.on("agent_end", async () => reset());
+  pi.on("agent_end", async () => resetTurn());
   pi.on("before_agent_start", async event => {
     if (processing()) return;
     prompt = event.prompt.trim(); turn = randomUUID(); promptTime = new Date().toISOString();
@@ -70,13 +73,25 @@ export default function (pi: ExtensionAPI) {
       ...(promptTime ? { prompt_time: promptTime } : {}),
       ...(activeTurn ? { turn_id: activeTurn } : {}),
     });
-    const hits = reply.hits;
-    const content = typeof reply.context === "string" && reply.context.trim() ? reply.context.trim() :
-      Array.isArray(hits) ? hits.map(hit => [hit?.title, hit?.snippet]
-        .filter(part => typeof part === "string" && part.trim()).map(part => part.trim()).join(": "))
-        .filter(Boolean).map(line => "- " + line).join("\n") : "";
-    if (content && turn === activeTurn && session === ctx.sessionManager.getSessionId()) {
-      messages.push({ role: "custom", customType, content, display: false, timestamp: Date.now() });
+    const available = Boolean(reply && typeof reply === "object" && reply.status !== "unavailable" && reply.status !== "skipped_processing_session");
+    const hits = reply?.hits;
+    const content = available
+      ? (typeof reply.context === "string" && reply.context.trim() ? reply.context.trim() :
+        Array.isArray(hits) ? hits.map(hit => [hit?.title, hit?.snippet]
+          .filter(part => typeof part === "string" && part.trim()).map(part => part.trim()).join(": "))
+          .filter(Boolean).map(line => "- " + line).join("\n") : "")
+      : "";
+    if (turn === activeTurn && session === ctx.sessionManager.getSessionId()) {
+      if (!available) {
+        if (session && recalledSession === session) clearRecalled();
+      } else if (content) {
+        if (session) {
+          recalledSession = session; recalledCwd = ctx.cwd; recalledContent = content;
+        }
+        messages.push({ role: "custom", customType, content, display: false, timestamp: Date.now() });
+      } else if (session && recalledSession === session && recalledCwd === ctx.cwd && recalledContent) {
+        messages.push({ role: "custom", customType, content: recalledContent, display: false, timestamp: Date.now() });
+      }
     }
     return { messages };
   });

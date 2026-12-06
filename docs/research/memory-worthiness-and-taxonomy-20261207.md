@@ -131,7 +131,7 @@ flowchart LR
 - L2 只跳过“状态成功、argv 字面可解析、且命中只读规则”的调用，失败调用一律保留。[admission.go](../../core/gateway/tracepolicy/admission.go#L52-L91)
 - 支撑轨迹按优先级截断，报错轨迹排第一；没有 claimed QA 的轨迹不进模型，直接结算为 `reviewed_empty`。[turns.go](../../core/engine/native/turns.go#L358-L418) · [L460-L512](../../core/engine/native/turns.go#L460-L512)
 - **提示词标题保留、内容为空**：输入固定以 `"ENTITY GLOSSARY\n\nSIMILAR EXISTING LESSONS\n\n<background_context>"` 开头。提示词要求“已有记忆中的相同结论应省略”，但模型实际看不到任何旧记忆。[extract.go](../../core/engine/native/extract.go#L287-L290)
-- 写入时的去重只有一步：在同数据集、同类型、同 `state_key` 范围内，按 `content_hash` 精确匹配。没有相似度检索。[extract.go](../../core/engine/native/extract.go#L643-L686)
+- 写入时的去重只有一步：在同数据集、同类型、同 `state_key` 范围内，按 `content_hash` 精确匹配。没有相似度检索。[extract.go](../../core/engine/native/extract.go#L709-L752)
 
 ## 3. 第一问（b）：类型体系对照
 

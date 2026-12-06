@@ -16,7 +16,7 @@
 
 | 通道 | 触发方式 | 核心职责 | 入口与链路 |
 | --- | --- | --- | --- |
-| **Hook / 扩展生命周期通道** | 被动、自动（随每轮对话、工具执行与会话结束触发） | 每轮自动召回并注入上下文、自动采集问答与工具轨迹、会话结束结算 | `memlane hook`（或 `pi` 扩展 [index.ts](../../core/hooks/assets/pi/index.ts)）→ 接入网关 `POST /recall`、`/ingest`、`/session-end` |
+| **Hook / 扩展生命周期通道** | 被动、自动（随每轮对话、工具执行与会话结束触发） | 首轮有效提问自动召回并注入上下文、每轮自动采集问答与工具轨迹、会话结束结算 | `memlane hook`（或 `pi` 扩展 [index.ts](../../core/hooks/assets/pi/index.ts)）→ 接入网关 `POST /recall`、`/ingest`、`/session-end` |
 | **MCP 标准工具通道** | 主动、显式（由 Agent 或用户显式发起工具调用） | 显式写入记忆（`remember`）、查询异步保存状态（`remember_status`）、显式检索（`recall`）、探测健康与授权范围（`health`） | `memlane mcp` stdio 桥接（或 `pi` 扩展 [tools.ts](../../core/hooks/assets/pi/tools.ts) / 长尾宿主直连）→ 接入网关 `GET/POST /mcp` |
 
 - **对核心宿主（Codex、Antigravity、TraeX、TRAE CN IDE、`pi`）**：MCP 与 Hook 互补共存——Hook 负责无感的自动采集与上下文注入，MCP 负责按需显式保存、状态查询、定向检索与连接诊断。

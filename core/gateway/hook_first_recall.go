@@ -13,14 +13,28 @@ const (
 	firstRecallTTL         = 12 * time.Hour
 )
 
-// firstRecallStore remembers which hook sessions already consumed their
-// automatic first-eligible-turn fast recall. It is bounded and TTL-pruned;
-// losing an entry only means one more fast recall, never data loss.
+type firstRecallKey struct {
+	agentID   string
+	sessionID string
+	datasetID string
+}
+
+func makeFirstRecallKey(agentID, sessionID, datasetID string) firstRecallKey {
+	return firstRecallKey{
+		agentID:   strings.TrimSpace(agentID),
+		sessionID: strings.TrimSpace(sessionID),
+		datasetID: strings.TrimSpace(datasetID),
+	}
+}
+
+// firstRecallStore remembers which (agent, session, dataset) slots already
+// consumed their automatic first-eligible-turn fast recall. It is bounded and
+// TTL-pruned; losing an entry only means one more fast recall, never data loss.
 type firstRecallStore struct {
 	mu      sync.Mutex
 	now     func() time.Time
-	entries map[sessionPromptKey]time.Time
-	order   []sessionPromptKey
+	entries map[firstRecallKey]time.Time
+	order   []firstRecallKey
 }
 
 func (f *firstRecallStore) clock() time.Time {
@@ -31,7 +45,7 @@ func (f *firstRecallStore) clock() time.Time {
 }
 
 func (f *firstRecallStore) pruneLocked(now time.Time) {
-	f.order = slices.DeleteFunc(f.order, func(key sessionPromptKey) bool {
+	f.order = slices.DeleteFunc(f.order, func(key firstRecallKey) bool {
 		at, ok := f.entries[key]
 		expired := !ok || now.Sub(at) > firstRecallTTL
 		if expired {
@@ -41,21 +55,33 @@ func (f *firstRecallStore) pruneLocked(now time.Time) {
 	})
 }
 
-func (f *firstRecallStore) has(agentID, sessionID string) bool {
-	key := promptKey(agentID, sessionID)
-	if key.agentID == "" || key.sessionID == "" {
+func (f *firstRecallStore) hasAll(agentID, sessionID string, datasets []string) bool {
+	agentID = strings.TrimSpace(agentID)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentID == "" || sessionID == "" || len(datasets) == 0 {
 		return false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pruneLocked(f.clock())
-	_, ok := f.entries[key]
-	return ok
+	checked := 0
+	for _, rawDS := range datasets {
+		ds := strings.TrimSpace(rawDS)
+		if ds == "" {
+			continue
+		}
+		checked++
+		if _, ok := f.entries[firstRecallKey{agentID: agentID, sessionID: sessionID, datasetID: ds}]; !ok {
+			return false
+		}
+	}
+	return checked > 0
 }
 
-func (f *firstRecallStore) mark(agentID, sessionID string) {
-	key := promptKey(agentID, sessionID)
-	if key.agentID == "" || key.sessionID == "" {
+func (f *firstRecallStore) mark(agentID, sessionID string, datasets []string) {
+	agentID = strings.TrimSpace(agentID)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentID == "" || sessionID == "" || len(datasets) == 0 {
 		return
 	}
 	f.mu.Lock()
@@ -63,26 +89,48 @@ func (f *firstRecallStore) mark(agentID, sessionID string) {
 	now := f.clock()
 	f.pruneLocked(now)
 	if f.entries == nil {
-		f.entries = make(map[sessionPromptKey]time.Time)
+		f.entries = make(map[firstRecallKey]time.Time)
 	}
-	if _, ok := f.entries[key]; !ok {
-		f.order = append(f.order, key)
+	for _, rawDS := range datasets {
+		key := makeFirstRecallKey(agentID, sessionID, rawDS)
+		if key.datasetID == "" {
+			continue
+		}
+		if _, ok := f.entries[key]; !ok {
+			f.order = append(f.order, key)
+		}
+		f.entries[key] = now
 	}
-	f.entries[key] = now
-	if len(f.order) > maxFirstRecallSessions {
+	for len(f.order) > maxFirstRecallSessions {
 		delete(f.entries, f.order[0])
+		f.order[0] = firstRecallKey{}
 		f.order = f.order[1:]
 	}
 }
 
-func (f *firstRecallStore) clear(agentID, sessionID string) {
-	key := promptKey(agentID, sessionID)
+func (f *firstRecallStore) clear(agentID, sessionID, datasetID string) {
+	key := makeFirstRecallKey(agentID, sessionID, datasetID)
+	if key.agentID == "" || key.sessionID == "" || key.datasetID == "" {
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.entries, key)
 	if i := slices.Index(f.order, key); i >= 0 {
 		f.order = slices.Delete(f.order, i, i+1)
 	}
+}
+
+// archivedHistoryHasEligiblePrompt reports whether any archived turn already
+// carried a non-trivial prompt, so archived greetings never consume Turn 2's
+// first-eligible-turn fast recall slot.
+func archivedHistoryHasEligiblePrompt(history []archivedSessionQA) bool {
+	for _, item := range history {
+		if !trivialHookPrompt(item.QA.Question) {
+			return true
+		}
+	}
+	return false
 }
 
 // trivialHookPrompt reports short acknowledgements or greetings that carry no

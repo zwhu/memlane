@@ -658,6 +658,8 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if sid := strings.TrimSpace(req.SessionID); sid != "" {
 		archivedHistory, archivePresent = s.authorizedRecentArchive(ctx, agent, sid, scopes, commonDatasetID)
 	}
+	scopeDatasets := projectScopeDatasets(scopes, commonDatasetID)
+	canTrackSession := ownership != sessionOwnershipConflict || len(archivedHistory) > 0
 	if query == "" {
 		query = s.resolveCompactQuery(ctx, agent, req.SessionID, scopes, commonDatasetID, ownership, sessionUserID, archivedHistory, archivePresent)
 		if query == "" {
@@ -668,11 +670,11 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		}
 		// The length was already validated before resolving scopes.
 		expandedQueries, _ = recall.NormalizeExpandedQueries(query, expandedQueries)
-	} else if req.Purpose == "" && strings.TrimSpace(req.SessionID) != "" && (ownership != sessionOwnershipConflict || len(archivedHistory) > 0) {
+	} else if req.Purpose == "" && strings.TrimSpace(req.SessionID) != "" && canTrackSession {
 		s.prompts.record(agent.ID, req.SessionID, pendingPrompt{
 			Prompt: query,
 			TurnID: strings.TrimSpace(req.TurnID), PromptTime: strings.TrimSpace(req.PromptTime), Provenance: req.Provenance,
-			DatasetIDs: projectScopeDatasets(scopes, commonDatasetID),
+			DatasetIDs: scopeDatasets,
 		})
 	}
 	isOrdinaryHook := req.Channel == "automatic" && req.Purpose == ""
@@ -680,7 +682,8 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	// Stop capture still recovers it; later ordinary turns skip the engine.
 	firstRecallSID := strings.TrimSpace(req.SessionID)
 	if isOrdinaryHook && firstRecallSID != "" {
-		alreadyRecalled := s.firstRecall.has(agent.ID, firstRecallSID) || archivePresent && len(archivedHistory) > 0
+		alreadyRecalled := s.firstRecall.hasAll(agent.ID, firstRecallSID, scopeDatasets) ||
+			archivePresent && archivedHistoryHasEligiblePrompt(archivedHistory)
 		if alreadyRecalled || trivialHookPrompt(query) {
 			s.clearHookErrorIfSame(agent.ID, staleReadDenial)
 			resp["hits"], resp["context"] = []engine.SearchHit{}, ""
@@ -769,8 +772,8 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 			contextText = strings.TrimSpace(contextText + "\n\nRecent session history\n" + localContext)
 		}
 	}
-	if isOrdinaryHook && firstRecallSID != "" {
-		s.firstRecall.mark(agent.ID, firstRecallSID)
+	if isOrdinaryHook && firstRecallSID != "" && canTrackSession {
+		s.firstRecall.mark(agent.ID, firstRecallSID, scopeDatasets)
 	}
 	event := domain.RecallEventInput{
 		AgentID: agent.ID,
@@ -1156,7 +1159,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 		return
 	}
 	s.prompts.clear(agent.ID, req.SessionID)
-	s.firstRecall.clear(agent.ID, req.SessionID)
+	s.firstRecall.clear(agent.ID, req.SessionID, p.DatasetID)
 	flushStatus := "skipped"
 	if manual || acl.CanAutoProcess {
 		// v30 releases deferred QA in place. Report whether this session end releases

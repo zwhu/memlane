@@ -212,11 +212,20 @@ ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.UserID, scope.UserI
 		return out, err
 	}
 	// Strict hook recall drops under-covered direct chunks before the limit is
-	// applied, and never surfaces graph expansion without a surviving direct match.
-	indirectAllowed := coverage == nil || slices.ContainsFunc(rows, func(row searchRow) bool { return row.keep && row.hit.DirectMatch })
+	// applied, and never surfaces graph expansion for a dataset without a
+	// surviving direct match in that same dataset.
+	var directDatasets map[string]bool
+	if coverage != nil {
+		directDatasets = make(map[string]bool)
+		for _, row := range rows {
+			if row.keep && row.hit.DirectMatch {
+				directDatasets[row.hit.DatasetID] = true
+			}
+		}
+	}
 	for _, row := range rows {
 		hit := row.hit
-		if !row.keep || !hit.DirectMatch && !indirectAllowed {
+		if !row.keep || !hit.DirectMatch && coverage != nil && !directDatasets[hit.DatasetID] {
 			continue
 		}
 		if !hit.DirectMatch && out.GraphContext != nil && len(out.GraphContext.Facts) < limit {
