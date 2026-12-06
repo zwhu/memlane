@@ -1153,13 +1153,14 @@ type locomoEvalReport struct {
 	GroupBHookLenient        hookAbstentionSummary
 	GroupBHookStrict         hookAbstentionSummary
 	GroupBHookPrunedStrict   hookAbstentionSummary
-	GroupCExpandedHybridTurn irSummary
+	GroupCExpandedChunksTurn irSummary
 	Failures                 failureAttributionCounts
 }
 
 type builtLoCoMoConv struct {
 	sample         locomoSample
 	ds             string
+	sessionIDs     []string
 	scopes         []recall.AuthorizedScope
 	store          *domain.Store
 	eng            *native.Engine
@@ -1335,34 +1336,10 @@ func runLoCoMoBenchmark(t *testing.T, samples []locomoSample) locomoEvalReport {
 			rawAcc.recordGroundedQuery(mapTurns(res.Hits), qa.EvidenceTurns, time.Since(t0))
 		}
 
-		ext, err := eng.Extract(ctx, engine.ExtractRequest{
-			Scope:      engine.Scope{DatasetID: ds},
-			Mode:       engine.ExtractModeSessions,
-			SessionIDs: sessionIDs,
-		})
-		if err != nil {
-			_ = eng.Close()
-			_ = store.Close()
-			recordErr(err)
-			return
-		}
-		if err := eng.VerifySearchIndexIntegrity(ctx); err != nil {
-			_ = eng.Close()
-			_ = store.Close()
-			recordErr(err)
-			return
-		}
-		gp, err := eng.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: ds}})
-		if err != nil {
-			_ = eng.Close()
-			_ = store.Close()
-			recordErr(err)
-			return
-		}
-
 		convs[idx] = builtLoCoMoConv{
 			sample:         sample,
 			ds:             ds,
+			sessionIDs:     sessionIDs,
 			scopes:         scopes,
 			store:          store,
 			eng:            eng,
@@ -1370,8 +1347,6 @@ func runLoCoMoBenchmark(t *testing.T, samples []locomoSample) locomoEvalReport {
 			turnTextByDia:  turnTextByDia,
 			rawTurnAcc:     rawAcc,
 			ingestedTurns:  turnOrder,
-			distilledCount: len(ext.TouchedDocIDs),
-			edgeCount:      len(gp.Edges),
 			hybridHitsByQ:  make([][]engine.SearchHit, len(sample.QA)),
 			hybridAny10ByQ: make([]bool, len(sample.QA)),
 			hybridAll10ByQ: make([]bool, len(sample.QA)),
@@ -1387,12 +1362,66 @@ func runLoCoMoBenchmark(t *testing.T, samples []locomoSample) locomoEvalReport {
 		}
 	}
 	if buildErr != nil {
-		t.Fatalf("build LoCoMo stores: %v", buildErr)
+		t.Fatalf("build LoCoMo raw stores: %v", buildErr)
 	}
 
-	// Phase 2: Uncontended single-threaded latency calibration (up to 25 positive queries),
-	// followed by parallel evaluation of Group A + Group B + Group C across all conversation stores.
-	var seqLatChunks, seqLatHybrid []float64
+	// Phase 1b: Uncontended single-threaded latency calibration for Group C0 (Raw QA Archive BEFORE Extract),
+	// running the exact same 25 positive queries later calibrated in Phase 2a.
+	var seqLatRaw []float64
+	for cIdx := range convs {
+		c := &convs[cIdx]
+		for _, qa := range c.sample.QA {
+			if qa.Category == locomoCatAdversarial || len(qa.EvidenceTurns) == 0 {
+				continue
+			}
+			if len(seqLatRaw) >= 25 {
+				break
+			}
+			t0 := time.Now()
+			_, err := recall.Execute(ctx, recall.SearchOptions{
+				Engine: c.eng, Scopes: c.scopes, Query: qa.Question, Mode: engine.SearchModeChunks, Limit: 10,
+			})
+			seqLatRaw = append(seqLatRaw, float64(time.Since(t0).Microseconds()))
+			if err != nil {
+				t.Fatalf("seq locomo raw chunks: %v", err)
+			}
+		}
+		if len(seqLatRaw) >= 25 {
+			break
+		}
+	}
+
+	// Phase 1c (Parallel across CPU cores): Distill verified session observations + concept graph.
+	parallelFor(len(convs), func(idx int) {
+		c := &convs[idx]
+		ext, err := c.eng.Extract(ctx, engine.ExtractRequest{
+			Scope:      engine.Scope{DatasetID: c.ds},
+			Mode:       engine.ExtractModeSessions,
+			SessionIDs: c.sessionIDs,
+		})
+		if err != nil {
+			recordErr(err)
+			return
+		}
+		if err := c.eng.VerifySearchIndexIntegrity(ctx); err != nil {
+			recordErr(err)
+			return
+		}
+		gp, err := c.eng.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: c.ds}})
+		if err != nil {
+			recordErr(err)
+			return
+		}
+		c.distilledCount = len(ext.TouchedDocIDs)
+		c.edgeCount = len(gp.Edges)
+	})
+	if buildErr != nil {
+		t.Fatalf("distill LoCoMo stores: %v", buildErr)
+	}
+
+	// Phase 2a: Uncontended single-threaded latency calibration (up to 25 positive queries)
+	// for Group A1 (chunks), Group A2 (hybrid), and Group C1 (Expanded Queries RRF).
+	var seqLatChunks, seqLatHybrid, seqLatExpanded []float64
 	for cIdx := range convs {
 		c := &convs[cIdx]
 		for _, qa := range c.sample.QA {
@@ -1417,6 +1446,15 @@ func runLoCoMoBenchmark(t *testing.T, samples []locomoSample) locomoEvalReport {
 			seqLatHybrid = append(seqLatHybrid, float64(time.Since(t1).Microseconds()))
 			if err != nil {
 				t.Fatalf("seq locomo hybrid: %v", err)
+			}
+			expanded := buildDeterministicExpandedQueries(qa.Question)
+			t2 := time.Now()
+			_, err = recall.Execute(ctx, recall.SearchOptions{
+				Engine: c.eng, Scopes: c.scopes, Query: qa.Question, Queries: expanded, Mode: engine.SearchModeChunks, Limit: 10,
+			})
+			seqLatExpanded = append(seqLatExpanded, float64(time.Since(t2).Microseconds()))
+			if err != nil {
+				t.Fatalf("seq locomo expanded: %v", err)
 			}
 		}
 		if len(seqLatChunks) >= 25 {
@@ -1719,10 +1757,12 @@ func runLoCoMoBenchmark(t *testing.T, samples []locomoSample) locomoEvalReport {
 		prunedTrap += m.prunedTrap
 	}
 	if len(seqLatChunks) > 0 {
+		rawChunksTurn.LatenciesUS = seqLatRaw
 		groupAChunksTurn.LatenciesUS = seqLatChunks
 		groupAChunksSess.LatenciesUS = seqLatChunks
 		groupAHybridTurn.LatenciesUS = seqLatHybrid
 		groupAHybridSess.LatenciesUS = seqLatHybrid
+		groupCExpandedTurn.LatenciesUS = seqLatExpanded
 	}
 
 	catSummaries := map[int]irSummary{}
@@ -1748,7 +1788,7 @@ func runLoCoMoBenchmark(t *testing.T, samples []locomoSample) locomoEvalReport {
 		GroupBHookLenient:        finalizeAbstention(posTotal, lenientPosTrig, lenientPosRel5, advTotal, lenientAdvAbstain, lenientAdvTrap),
 		GroupBHookStrict:         finalizeAbstention(posTotal, strictPosTrig, strictPosRel5, advTotal, strictAdvAbstain, strictAdvTrap),
 		GroupBHookPrunedStrict:   finalizeAbstention(posTotal, prunedStrictPosTrig, prunedStrictPosRel5, advTotal, prunedStrictAdvAbstain, prunedTrap),
-		GroupCExpandedHybridTurn: groupCExpandedTurn.summarize(),
+		GroupCExpandedChunksTurn: groupCExpandedTurn.summarize(),
 		Failures:                 failures,
 	}
 }
@@ -1993,8 +2033,10 @@ func runLongMemEvalBenchmark(t *testing.T, items []longMemEvalItem, sessions []l
 		return out
 	}
 
-	// Uncontended single-threaded latency calibration (up to 30 positive questions).
-	var seqLat50c, seqLat50h, seqLat100c, seqLat100h []float64
+	// Uncontended single-threaded latency calibration (up to 30 positive questions)
+	// covering ALL LongMemEval table rows: Oracle-Local, Haystack-50 (chunks/hybrid),
+	// Haystack-100 (chunks/hybrid), and Group C1 (Expanded Queries RRF on Haystack-100).
+	var seqLatOracle, seqLat50c, seqLat50h, seqLat100c, seqLat100h, seqLat100Exp []float64
 	for qIdx, it := range items {
 		if it.IsAbstention {
 			continue
@@ -2003,6 +2045,30 @@ func runLongMemEvalBenchmark(t *testing.T, items []longMemEvalItem, sessions []l
 			break
 		}
 		b50, b100 := questionB50[qIdx], questionB100[qIdx]
+		oracleAllowed := map[string]bool{}
+		for _, sid := range it.HaystackSessionIDs {
+			oracleAllowed[sid] = true
+		}
+		if len(it.GoldTurnKeys) > 0 {
+			tO := time.Now()
+			_, err := recall.Execute(ctx, recall.SearchOptions{
+				Engine: b50.eng, Scopes: b50.scopes, Query: it.Question,
+				Mode: engine.SearchModeChunks, Limit: 1000,
+				HitFilter: func(raw []engine.SearchHit) []engine.SearchHit {
+					var kept []engine.SearchHit
+					for _, h := range raw {
+						if oracleAllowed[h.SessionID] {
+							kept = append(kept, h)
+						}
+					}
+					return kept
+				},
+			})
+			seqLatOracle = append(seqLatOracle, float64(time.Since(tO).Microseconds()))
+			if err != nil {
+				t.Fatalf("seqOracle: %v", err)
+			}
+		}
 		t0 := time.Now()
 		_, err := recall.Execute(ctx, recall.SearchOptions{
 			Engine: b50.eng, Scopes: b50.scopes, Query: it.Question, Mode: engine.SearchModeChunks, Limit: 10,
@@ -2034,6 +2100,15 @@ func runLongMemEvalBenchmark(t *testing.T, items []longMemEvalItem, sessions []l
 		seqLat100h = append(seqLat100h, float64(time.Since(t3).Microseconds()))
 		if err != nil {
 			t.Fatalf("seq100h: %v", err)
+		}
+		expanded := buildDeterministicExpandedQueries(it.Question)
+		t4 := time.Now()
+		_, err = recall.Execute(ctx, recall.SearchOptions{
+			Engine: b100.eng, Scopes: b100.scopes, Query: it.Question, Queries: expanded, Mode: engine.SearchModeChunks, Limit: 10,
+		})
+		seqLat100Exp = append(seqLat100Exp, float64(time.Since(t4).Microseconds()))
+		if err != nil {
+			t.Fatalf("seq100exp: %v", err)
 		}
 	}
 
@@ -2407,12 +2482,17 @@ func runLongMemEvalBenchmark(t *testing.T, items []longMemEvalItem, sessions []l
 	}
 
 	if len(seqLat50c) > 0 {
+		if len(seqLatOracle) > 0 {
+			agg.oracleTurn.LatenciesUS = seqLatOracle
+		}
 		agg.h50ChunksSess.LatenciesUS = seqLat50c
 		agg.h50ChunksTurn.LatenciesUS = seqLat50c
 		agg.h50HybridSess.LatenciesUS = seqLat50h
 		agg.h100ChunksSess.LatenciesUS = seqLat100c
 		agg.h100HybridSess.LatenciesUS = seqLat100h
 		agg.h100HybridTurn.LatenciesUS = seqLat100h
+		agg.h100ExpandedSess.LatenciesUS = seqLat100Exp
+		agg.h100ExpandedTurn.LatenciesUS = seqLat100Exp
 	}
 
 	kuAblation := runKnowledgeUpdateLifecycleAblation(t, items, sessionByID)
@@ -2697,7 +2777,7 @@ func formatLoCoMoMarkdown(r locomoEvalReport) string {
 	writeRow("Group C0 · Raw QA Archive (`chunks`)", "Turn (`D s:t`)", r.RawOnlyChunksTurn)
 	writeRow("Group A1 · Full v30 (`Mode=chunks`, non-strict)", "Turn (`D s:t`)", r.GroupAChunksTurn)
 	writeRow("Group A2 · Full v30 (`Mode=hybrid`, non-strict)", "Turn (`D s:t`)", r.GroupAHybridTurn)
-	writeRow("Group C1 · Expanded Queries RRF (`Mode=chunks`)", "Turn (`D s:t`)", r.GroupCExpandedHybridTurn)
+	writeRow("Group C1 · Expanded Queries RRF (`Mode=chunks`)", "Turn (`D s:t`)", r.GroupCExpandedChunksTurn)
 	writeRow("Group A1 · Full v30 (`Mode=chunks`, non-strict)", "Session (`D s`)", r.GroupAChunksSession)
 	writeRow("Group A2 · Full v30 (`Mode=hybrid`, non-strict)", "Session (`D s`)", r.GroupAHybridSession)
 
@@ -2873,9 +2953,9 @@ func TestIndustryBenchmarkHarnessSelfCheck(t *testing.T) {
 		t.Fatalf("strict hook abstention control failed: lenient=%+v strict=%+v",
 			locomoRep.GroupBHookLenient, locomoRep.GroupBHookStrict)
 	}
-	if locomoRep.GroupCExpandedHybridTurn.FracRecall10 < locomoRep.GroupAHybridTurn.FracRecall10 {
+	if locomoRep.GroupCExpandedChunksTurn.FracRecall10 < locomoRep.GroupAHybridTurn.FracRecall10 {
 		t.Fatalf("expected expanded RRF recall >= baseline hybrid recall: exp=%v base=%v",
-			locomoRep.GroupCExpandedHybridTurn.FracRecall10, locomoRep.GroupAHybridTurn.FracRecall10)
+			locomoRep.GroupCExpandedChunksTurn.FracRecall10, locomoRep.GroupAHybridTurn.FracRecall10)
 	}
 
 	// 4. End-to-end offline LongMemEval self-check including knowledge-update state_key supersession & historical boundary.

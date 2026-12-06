@@ -9,22 +9,22 @@
 ## 0. 核心结论摘要
 
 1. **单跳与事实高度对齐场景检索扎实，但跨会话多跳与改写场景存在显著词法天花板（已核实）。**
-   - **正例**：在 LongMemEval 百会话干扰池（`Haystack-100`，约 550 对 QA）上，`single-session-assistant` 会话级 `Frac-R@1 / Frac-R@10` 达 **`94.6% / 100.0%`**，`single-session-user` 达 **`71.9% / 98.4%`**；在 LoCoMo 上，引入已核验提炼记忆（`memories` + `source_phrases`）相比仅检索原始 `capture_qa`（组 C0），轮次级 `Frac-R@5` 从 **`41.7%` 提升至 `51.1%`（`+9.4pp`）**，单次 `p50` 延迟从 `35.19 ms` 降至 `8.13 ms`。
-   - **反例与边界**：当证据分散在多个会话或提问不含原文实词时，召回断崖下跌——LoCoMo `Multi-hop (Cat 1)` 轮次级 `All-R@10` 仅为 **`8.2%`**（单跳为 `67.7%`），`Open-domain (Cat 3)` `Frac-R@1` 仅为 **`12.0%`**；LongMemEval `multi-session` 会话级 `All-R@10` 仅为 **`52.9%`**（占全部 `All@10` 失败样本的 `57.6%`）。
+   - **正例**：在 LongMemEval 百会话干扰池（`Haystack-100`，约 550 对 QA）上，`single-session-assistant` 会话级 `Frac-R@1 / Frac-R@10` 达 **`94.6% / 100.0%`**，`single-session-user` 达 **`75.0% / 98.4%`**；在 LoCoMo 上，引入已核验会话观察提炼记忆（写入 `memories` 正文与来源轮次映射，未附加 `source_phrases`）相比仅检索原始 `capture_qa`（组 C0），轮次级 `Frac-R@5` 从 **`41.8%` 提升至 `51.2%`（`+9.4pp`）**，单次无竞争 `p50` 延迟仅由纯原始 QA 的 `7.83 ms` 微增至 `8.29 ms`（联合扫描 `memories + messages` 开销约 `+0.46 ms`）。
+   - **反例与边界**：当证据分散在多个会话或提问不含原文实词时，召回断崖下跌——LoCoMo `Multi-hop (Cat 1)` 轮次级 `All-R@10` 仅为 **`8.2%`**（单跳为 `67.7%`），`Open-domain (Cat 3)` `Frac-R@1` 仅为 **`12.0%`**；LongMemEval `multi-session` 会话级 `All-R@10` 仅为 **`52.9%`**（占全部 `All@10` 失败样本的 `57.9%`）。
 2. **普通 Hook 快查门禁（`StrictHookRelevance=true`）在对抗/虚假前提题上几乎完全失守，静默拒答率仅 `0.0%–0.2%`（已核实，P0 短板）。**
    - **依据**：[fts_query.go](../../core/engine/native/fts_query.go#L22-L31) 的英文停用词表漏掉了 `a / an / i / in / on / to / of / did / do / does / my / her / his` 等基础高频功能词，且 [v30_search.go](../../core/engine/native/v30_search.go#L94-L131) 的 `strictCoverage.keeps` 采用固定下限 `need := min(2, len(s.terms))` 并对任意单个驼峰/字母数字 `exact` 词元（`mlid*`，如 `PostgreSQL`、`iPhone`、`5K`）直接放行。
    - **实测后果**：面对 LoCoMo 第 5 类实体张冠李戴对抗题（`N=446`）与 LongMemEval `_abs` 虚假前提拒答题（`N=30`），生产态 `StrictHookRelevance=true` 的静默拒答率分别为 **`0.2%`（误注入率 `99.8%`，其中 `51.3%` 直接把张冠李戴的陷阱轮次塞进 Top-5）** 与 **`0.0%`（误注入率 `100.0%`）**。即便剥离英文功能词，静默率也仅升至 `4.7%` 与 `6.7%`——证明在主题词重合的虚假前提下，固定 `2` 词命中门限无法替代 IDF 加权覆盖度与主体锚点校验。
-3. **`Mode=hybrid` 的 1-hop 图谱分支存在 `19.5×` 延迟劣化，且固定 `0.5` 分导致图谱命中被 Top-10 截断（已核实，P0 短板）。**
+3. **`Mode=hybrid` 的 1-hop 图谱分支存在 `20.0×` 延迟劣化，且固定 `0.5` 分导致图谱命中被 Top-10 截断（已核实，P0 短板）。**
    - **依据**：[v30_search.go](../../core/engine/native/v30_search.go#L172-L202) 中 `matches` 物化视图无索引，`graph_edges` 分支嵌套双层 `EXISTS + json_each(sources_json)` 相关子查询且 SQL 末尾无 `LIMIT`；同时 1-hop 图扩展行硬编码 `score = 0.5`（第 184 行），恒低于任意直接命中的记忆块（`1.0 + bm25 > 1.0`）与原始 QA 块（`0.8 * (1 + bm25) > 0.8`）。
-   - **实测后果**：在全量 LoCoMo（每段长对话仅保留约 4 条非说话人概念边、总计 37 条边）上，`Mode=hybrid` 相比 `Mode=chunks` 将单次查询 `p50` 从 **`8.13 ms` 拉高至 `158.17 ms`（慢 `19.5×`）**，而 `Hits[:10]` 的轮次级与会话级 `Recall@1/5/10` 增益均为 **`+0.0pp`**（`58.5%` vs `58.5%`）。若不抑制高频人物中心节点（单人可达 150+ 条边），延迟会进一步劣化至数百毫秒以上。
+   - **实测后果**：在全量 LoCoMo（每段长对话仅保留约 4 条非说话人概念边、总计 37 条边）上，`Mode=hybrid` 相比 `Mode=chunks` 将单次无竞争查询 `p50` 从 **`8.29 ms` 拉高至 `166.07 ms`（慢 `20.0×`）**，而 `Hits[:10]` 的轮次级与会话级 `Recall@1/5/10` 增益均为 **`+0.0pp`**（`58.5%` vs `58.5%`）。若不抑制高频人物中心节点（单人可达 150+ 条边），延迟会进一步劣化至数百毫秒以上。
 4. **`knowledge-update` 揭示了无键记忆的旧版本污染（`85.5%`）与 `state_key` 覆写抹除历史证据的两难边界（已核实，P1 短板）。**
    - **正例**：在 LongMemEval `knowledge-update` 的 **62 道查当前最新状态题** 上，共享 `state_key`（`lesson_type="state"`，触发 [extract.go](../../core/engine/native/extract.go#L738-L751) `forgetMemoryIndexes` 撤下旧块索引）将 `Latest@1` 从原始 QA 的 **`40.3%`**（无键 `convention` 为 `45.2%`）大幅拉升至 **`88.7%`（`+48.4pp`）**，并将 Top-5 旧事实污染率从 **`85.5%` 降至 `0.0%`**。
    - **反例与边界**：LongMemEval `knowledge-update` 另有 **10 道明确追问历史初始状态的题目**（如 `07741c44`：“Where do I **initially** keep my old sneakers?”）。`state_key` 硬撤索引使纯提炼层（`Kind="distilled"`，即普通 Hook 默认口径）的历史召回率从 **`90.0%` 跌至 `0.0%`**；虽可通过主动慢查（`Kind=""` 联合检索原始 `capture_qa`）恢复至 **`90.0%`**，但原始 QA 未携带“该状态已被后续会话更新”标记，且对当前态查询反而重新引入旧问答干扰。
 5. **跨会话检索缺乏同会话多样性限流（Session Diversity Cap），长会话挤占 Top-10 槽位（已核实，P1 短板）。**
-   - **依据**：[v30_search.go](../../core/engine/native/v30_search.go#L229-L244) 仅按 `(DatasetID, DocumentID)` 去重，无单会话命中上限。实测在 LoCoMo `721` 道未集齐证据的题目中，有 **`228` 道（`31.6%`）** 的 Top-10 被单一非目标会话塞入 `≥3` 个块；LongMemEval `Haystack-100` 从单题局部池扩至百会话池时，轮次级 `All-R@10` 从 `91.5%` 衰减至 `60.0%`（`-31.5pp`）。
+   - **依据**：[v30_search.go](../../core/engine/native/v30_search.go#L229-L244) 仅按 `(DatasetID, DocumentID)` 去重，无单会话命中上限。实测在 LoCoMo `721` 道未集齐证据的题目中，有 **`227` 道（`31.5%`）** 的 Top-10 被单一非目标会话塞入 `≥3` 个块；LongMemEval 从单题局部池扩至 `Haystack-100` 百会话池时，轮次级 `All-R@10` 从 `91.5%` 衰减至 `60.2%`（`-31.3pp`）。
 6. **时序字段未入 FTS 索引 + 零英文词形还原 + 纯名次 RRF 扩词折损首位精度（已核实，P1/P2 短板）。**
-   - `capture_qa` 的 `context_date` 与 `memories.effective_date`（[engine.go](../../core/engine/native/engine.go#L459-L470) 及 [L530-L548](../../core/engine/native/engine.go#L530-L548)）均未写入 `search_fts`，导致按日期检索与相对时间推理失配（LongMemEval `temporal-reasoning` `Frac-R@1 = 32.3%`）；
-   - [recall.go](../../core/gateway/recall/recall.go#L490-L534) 多查询词 `Queries` 采用纯名次 RRF（`k=60`），丢弃了原始 BM25 分差，在 LongMemEval `Haystack-100` 上虽将会话级 `Frac-R@5` 提升 `+2.2pp`（`77.2% → 79.4%`），却把 `Frac-R@1` 从 **`45.3%` 拉低至 `39.6%`（`-5.7pp`）**。
+   - `capture_qa` 的 `context_date` 与 `memories.effective_date`（[engine.go](../../core/engine/native/engine.go#L459-L470) 及 [L530-L548](../../core/engine/native/engine.go#L530-L548)）均未写入 `search_fts`，导致按日期检索与相对时间推理失配（LongMemEval `temporal-reasoning` `Frac-R@1 = 32.7%`）；
+   - [recall.go](../../core/gateway/recall/recall.go#L490-L534) 多查询词 `Queries` 采用纯名次 RRF（`k=60`），丢弃了原始 BM25 分差，在 LongMemEval `Haystack-100` 上虽将会话级 `Frac-R@5` 提升 `+1.9pp`（`77.2% → 79.1%`），却把 `Frac-R@1` 从 **`46.0%` 拉低至 `40.3%`（`-5.7pp`）**。
 
 ---
 
@@ -36,15 +36,15 @@
 
 | 基准集 | 来源与规模（已核实） | 任务分类与真值锚点 | 灌入 Unified v30 原生库方式 |
 | --- | --- | --- | --- |
-| **LoCoMo** (`locomo10.json`) | Snap Research (ACL 2024)；`10` 组数月跨度长对话、`272` 个会话、`5,882` 轮对话、`2,541` 条人工核验会话观察（`observation`）、`1,986` 道 QA | 官方评估脚本编码：`Cat 4` 单跳（`841`）、`Cat 1` 多跳（`282`）、`Cat 2` 时序（`321`）、`Cat 3` 开放域（`96`，其中 `4` 题 `evidence=[]` 无锚点）、`Cat 5` 对抗拒答题（`446`，仅含 `adversarial_answer`） | 每组对话独立创建真实 v30 单库：原始轮次经 `IngestKindCaptureQA` 写入 `messages` 并建 `qa` FTS 块；数据集自带的已核验 `observation` 经真实 `memories` + `search_chunks` + `search_fts`（含 `source_message_ids_json` 映射至精确轮次 `D<session>:<turn>`）写入，避免评测期在线调 LLM 带来的非确定性；另抽取非说话人双概念共现图谱边写入 `graph_entities` / `graph_edges` |
+| **LoCoMo** (`locomo10.json`) | Snap Research (ACL 2024)；`10` 组数月跨度长对话、`272` 个会话、`5,882` 轮对话、`2,541` 条人工核验会话观察（`observation`）、`1,986` 道 QA | 官方评估脚本编码：`Cat 4` 单跳（`841`）、`Cat 1` 多跳（`282`）、`Cat 2` 时序（`321`）、`Cat 3` 开放域（`96`，其中 `4` 题 `evidence=[]` 无锚点）、`Cat 5` 对抗拒答题（`446`，仅含 `adversarial_answer`） | 每组对话独立创建真实 v30 单库：原始轮次经 `IngestKindCaptureQA` 写入 `messages` 并建 `qa` FTS 块；数据集自带的已核验 `observation` 经真实 `memories` + `search_chunks` + `search_fts`（写入观察正文与 `source_message_ids_json` 轮次映射，不带 `source_phrases`）写入，避免评测期在线调 LLM 带来的非确定性；另抽取非说话人双概念共现图谱边写入 `graph_entities` / `graph_edges` |
 | **LongMemEval** (`longmemeval_oracle.json`) | Wu et al. (ICLR 2025)；`500` 道问题（`470` 道正样本 + `30` 道 `_abs` 虚假前提拒答题），去重后共 `940` 个独立会话、`10,866` 条消息（配对为 `5,437` 组 `(user, assistant)` 问答） | 6 类能力：`single-session-user` (`64`)、`single-session-assistant` (`56`)、`single-session-preference` (`30`)、`multi-session` (`121`)、`temporal-reasoning` (`127`)、`knowledge-update` (`72`，含 `62` 道查当前态 + `10` 道查历史初始态）及 `*_abs` (`30`) | 按 `(user, assistant)` 轮次配对调用 `native.Engine.Ingest(IngestKindCaptureQA)` 灌入 v30 库，保留 `SessionID` 与 `ContextDate`；同时构建三档干扰池（`Oracle-Local` 单题约 2 会话、`Haystack-50` 50 会话约 275 组 QA、`Haystack-100` 100 会话约 550 组 QA）测真实抗噪衰减，并针对 `72` 道 `knowledge-update` 单独搭建三组 `memories` 生命周期消融库 |
 
 ### 1.2 防止指标虚高与假绿的五项方法学护栏
 
 1. **官方类别映射核实与脏锚点清洗**：核对 Snap Research 官方 `evaluation.py` / `evaluation_stats.py`（`keys = [4, 1, 2, 3, 5]`）确认 `Cat 1=Multi-hop, Cat 2=Temporal, Cat 3=Open-domain, Cat 4=Single-hop, Cat 5=Adversarial`；针对 `locomo10.json` 中真实存在的非规范证据串（如 `"D8:6; D9:17"`、`"D21:18 D21:22..."`、冒号错位 `"D:11:26"`、残缺 `"D"`、嵌套 JSON 字符串 `"[\"D15:3\"]"` 及数值型 `"answer": 2022`）实现无损清洗并在单测中锁定。
 2. **正负样本分母严格隔离**：LoCoMo `Cat 5`（`446` 题）与 LongMemEval `*_abs`（`30` 题）均为“记忆库中不存在答案或主体张冠李戴”的拒答题，**严禁计入正向检索 `Recall@K` 分母**，单独在组 B 统计 `Abstention Rate`（静默拒答率）、`False-Positive Injection Rate`（误注入率）与 `Trap-Turn Hit Rate`（陷阱轮次命中率）；LoCoMo `Cat 3` 中 `4` 道 `evidence: []` 题亦从正向分母剔除（正向有效题 `N=1,536`）。
-3. **先截断 Top-K 预算、再去重统计证据覆盖**：严格按 `Hits[:K]` 截断返回预算后统计唯一命中证据（防止同一会话返回多个块时把第 12 名的会话挪进 Top-10 虚增召回率），同时汇报分数召回 `Frac-R@K = |Hit_K ∩ Gold| / |Gold|`、全集命中率 `All-R@10 = I(Gold ⊆ Hit_10)` 与首命中倒数排名 `MRR@10`。
-4. **并发评测与单线程延迟标定解耦**：多库构建与批量指标聚合利用多核并行加速，但表格中的 `p50 / p95` 检索耗时统一在 **无锁竞争的单线程顺序查询校准环** 中采集，真实反映单次 `recall.Execute` 延迟。
+3. **先截断 Top-K 预算、再去重统计证据覆盖**：严格按 `Hits[:K]` 截断返回预算后统计唯一命中证据（防止同一会话返回多个块时把第 12 名的会话挪进 Top-10 虚增召回率），同时汇报分数召回 `Frac-R@K = |Hit_K ∩ Gold| / |Gold|`（即命中真值占比）、全集命中率 `All-R@10 = I(Gold ⊆ Hit_10)` 与首命中倒数排名 `MRR@10`。（注：`v30_search.go:202` 在完全同分的 BM25 平局下按随机写入的 `DocumentID` 二级排序，不同批次灌库在边界平局题上有 `≤0.3pp` 微幅波动。）
+4. **并发评测与全行单线程延迟标定严格解耦**：多库构建与批量指标聚合利用多核并行加速，而表格中 **全部变体行**（含 LoCoMo `Extract` 前的组 `C0`、提炼后的 `A1 / A2 / C1`，以及 LongMemEval 的 `Oracle-Local / Haystack-50 / Haystack-100 / C1`）均在各自阶段用同一批正样本在 **零并发竞争的单线程顺序查询校准环** 中采集 `p50 / p95` 耗时，杜绝多核 SQLite 锁竞争污染延迟对照。
 5. **公开文献对照口径声明（文献背景）**：
    - LoCoMo 原论文（Maharana et al., ACL 2024）与社区系统（Mem0、Zep、Hindsight 等）报告的多为基于 Dense Embedding 检索 + LLM 生成器的端到端 QA F1 / LLM-Judge 分数（常见区间约 `35%–75%` 视模型与 Token 预算而定）；
    - LongMemEval 原论文（Wu et al., ICLR 2025）指出从短上下文扩展到百会话 Haystack 时，主流检索器与长上下文模型普遍出现 `20%–35%+` 的显著性能衰减；
@@ -60,48 +60,48 @@
 
 | 实验组 / 检索变体 | 评估粒度 | Frac-R@1 | Frac-R@5 | Frac-R@10 | All-R@10 | MRR@10 | p50 (ms) | p95 (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 组 C0 · 仅原始 QA 归档（`capture_qa`, `chunks`） | 轮次级 (`D s:t`) | 23.6% | 41.7% | 48.5% | 43.9% | 0.352 | 35.19 | 49.05 |
-| **组 A1 · 完整 v30（`Mode=chunks`）** | **轮次级 (`D s:t`)** | **30.6%** | **51.1%** | **58.5%** | **53.1%** | **0.440** | **8.13** | **9.20** |
-| **组 A2 · 完整 v30（`Mode=hybrid`）** | **轮次级 (`D s:t`)** | **30.6%** | **51.1%** | **58.5%** | **53.1%** | **0.440** | **158.17** | **173.09** |
-| 组 C1 · 确定性多词扩展 RRF（`Mode=chunks`） | 轮次级 (`D s:t`) | 32.6% | 53.3% | 58.8% | 53.3% | 0.462 | 36.13 | 71.57 |
-| **组 A1 · 完整 v30（`Mode=chunks`）** | **会话级 (`D s`)** | **54.5%** | **76.3%** | **83.6%** | **77.5%** | **0.698** | **8.13** | **9.20** |
-| **组 A2 · 完整 v30（`Mode=hybrid`）** | **会话级 (`D s`)** | **54.5%** | **76.3%** | **83.6%** | **77.5%** | **0.698** | **158.17** | **173.09** |
+| 组 C0 · 仅原始 QA 归档（`capture_qa`, `chunks`） | 轮次级 (`D s:t`) | 23.6% | 41.8% | 48.5% | 43.9% | 0.352 | **7.83** | **9.22** |
+| **组 A1 · 完整 v30（`Mode=chunks`）** | **轮次级 (`D s:t`)** | **30.5%** | **51.2%** | **58.5%** | **53.1%** | **0.440** | **8.29** | **10.70** |
+| **组 A2 · 完整 v30（`Mode=hybrid`）** | **轮次级 (`D s:t`)** | **30.5%** | **51.2%** | **58.5%** | **53.1%** | **0.440** | **166.07** | **187.91** |
+| 组 C1 · 确定性多词扩展 RRF（`Mode=chunks`） | 轮次级 (`D s:t`) | 32.5% | 53.3% | 58.8% | 53.3% | 0.461 | **11.05** | **14.91** |
+| **组 A1 · 完整 v30（`Mode=chunks`）** | **会话级 (`D s`)** | **54.6%** | **76.2%** | **83.6%** | **77.5%** | **0.699** | **8.29** | **10.70** |
+| **组 A2 · 完整 v30（`Mode=hybrid`）** | **会话级 (`D s`)** | **54.6%** | **76.2%** | **83.6%** | **77.5%** | **0.699** | **166.07** | **187.91** |
 
 按 LoCoMo 四类正向问题拆解（`Mode=hybrid`，轮次级 `D s:t`）：
 
 | LoCoMo 问题类别 | 有效题数 `N` | Frac-R@1 | Frac-R@5 | Frac-R@10 | All-R@10 | MRR@10 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Single-hop`（Cat 4，单跳事实） | 841 | 37.2% | 60.6% | 69.4% | 67.7% | 0.487 |
-| `Temporal`（Cat 2，时序问答） | 321 | 39.0% | 62.3% | 68.4% | 65.1% | 0.517 |
+| `Single-hop`（Cat 4，单跳事实） | 841 | 37.1% | 60.6% | 69.4% | 67.7% | 0.486 |
+| `Temporal`（Cat 2，时序问答） | 321 | 39.0% | 62.6% | 68.4% | 65.1% | 0.517 |
 | `Multi-hop`（Cat 1，跨轮/跨会话多跳） | 282 | **7.4%** | **19.9%** | **26.3%** | **8.2%** | 0.286 |
 | `Open-domain`（Cat 3，常识/偏好推断） | 92 | **12.0%** | **21.4%** | **23.9%** | **15.2%** | 0.219 |
 
 ### 2.2 全量 LongMemEval 多尺度抗噪与检索基线（`MEMLANE_BENCH_FULL=1`，正向题 `N=470`，940 独立会话 / 5,437 组 QA）
 
-> 说明：`longmemeval_oracle.json` 每题自带的 `haystack_sessions` 仅含答案所在的 `1–6` 个会话（均值 `1.90`），若仅在单题局部会话上评测会话召回会造成严重虚高。因此下方按 **单题局部池（Scale 0）→ 50 会话混合池（Scale 1）→ 100 会话混合池（Scale 2）** 三级对照实测真实噪声衰减。
+> 说明：`longmemeval_oracle.json` 每题自带的 `haystack_sessions` 仅含答案所在的 `1–6` 个会话（均值 `1.90`），若仅在单题局部会话上评测会话召回会造成严重虚高。因此下方按 **单题局部池（Scale 0，基于 `Haystack-50` 按单题局部会话过滤）→ 50 会话混合池（Scale 1）→ 100 会话混合池（Scale 2）** 三级对照实测真实噪声衰减。
 
 | 干扰池规模 / 检索变体 | 评估粒度 | Frac-R@1 | Frac-R@5 | Frac-R@10 | All-R@10 | MRR@10 | p50 (ms) | p95 (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Scale 0 · Oracle-Local（约 2 会话/题，局部过滤） | 轮次级 (`has_answer`) | 39.8% | 86.1% | 96.0% | 91.5% | 0.744 | 60.75 | 95.14 |
-| Scale 1 · `Haystack-50`（`Mode=chunks`） | 轮次级 (`has_answer`) | 32.2% | 66.9% | 77.7% | 67.7% | 0.620 | 13.02 | 22.42 |
-| Scale 1 · `Haystack-50`（`Mode=chunks`） | 会话级 (`session_id`) | 49.6% | 83.3% | 89.0% | 80.2% | 0.834 | 13.02 | 22.42 |
-| Scale 1 · `Haystack-50`（`Mode=hybrid`） | 会话级 (`session_id`) | 49.6% | 83.3% | 89.0% | 80.2% | 0.834 | 12.62 | 13.66 |
-| **Scale 2 · `Haystack-100`（`Mode=chunks`）** | **会话级 (`session_id`)** | **45.3%** | **77.2%** | **85.6%** | **76.2%** | **0.778** | **23.22** | **25.60** |
-| **Scale 2 · `Haystack-100`（`Mode=hybrid`）** | **会话级 (`session_id`)** | **45.3%** | **77.2%** | **85.6%** | **76.2%** | **0.778** | **23.47** | **25.76** |
-| **Scale 2 · `Haystack-100`（`Mode=hybrid`）** | **轮次级 (`has_answer`)** | **30.2%** | **62.7%** | **71.1%** | **60.0%** | **0.579** | **23.47** | **25.76** |
-| 组 C1 · 扩展词 RRF（`Haystack-100`, `chunks`） | 会话级 (`session_id`) | **39.6%** | **79.4%** | **85.9%** | 76.2% | 0.748 | 128.35 | 178.95 |
-| 组 C1 · 扩展词 RRF（`Haystack-100`, `chunks`） | 轮次级 (`has_answer`) | **22.9%** | **63.8%** | **72.1%** | 60.9% | 0.531 | 128.35 | 178.95 |
+| Scale 0 · Oracle-Local（约 2 会话/题，H50 局部过滤） | 轮次级 (`has_answer`) | 39.8% | 86.1% | 96.0% | 91.5% | 0.744 | **12.97** | **25.77** |
+| Scale 1 · `Haystack-50`（`Mode=chunks`） | 轮次级 (`has_answer`) | 32.4% | 67.0% | 77.7% | 67.7% | 0.621 | **12.64** | **13.97** |
+| Scale 1 · `Haystack-50`（`Mode=chunks`） | 会话级 (`session_id`) | 49.9% | 83.3% | 89.0% | 80.2% | 0.837 | **12.64** | **13.97** |
+| Scale 1 · `Haystack-50`（`Mode=hybrid`） | 会话级 (`session_id`) | 49.9% | 83.3% | 89.0% | 80.2% | 0.837 | **12.72** | **13.94** |
+| **Scale 2 · `Haystack-100`（`Mode=chunks`）** | **会话级 (`session_id`)** | **46.0%** | **77.2%** | **85.5%** | **76.0%** | **0.783** | **22.98** | **25.41** |
+| **Scale 2 · `Haystack-100`（`Mode=hybrid`）** | **会话级 (`session_id`)** | **46.0%** | **77.2%** | **85.5%** | **76.0%** | **0.783** | **22.87** | **24.75** |
+| **Scale 2 · `Haystack-100`（`Mode=hybrid`）** | **轮次级 (`has_answer`)** | **30.7%** | **62.7%** | **71.2%** | **60.2%** | **0.582** | **22.87** | **24.75** |
+| 组 C1 · 扩展词 RRF（`Haystack-100`, `chunks`） | 会话级 (`session_id`) | **40.3%** | **79.1%** | **85.9%** | 76.2% | 0.753 | **30.34** | **32.48** |
+| 组 C1 · 扩展词 RRF（`Haystack-100`, `chunks`） | 轮次级 (`has_answer`) | **23.6%** | **63.8%** | **72.2%** | 61.1% | 0.536 | **30.34** | **32.48** |
 
 按 LongMemEval 6 类题型拆解（`Haystack-100` 百会话干扰池，会话级）：
 
 | LongMemEval 题型 | 题数 `N` | Frac-R@1 | Frac-R@5 | Frac-R@10 | All-R@10 | MRR@10 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `single-session-assistant` | 56 | 94.6% | 98.2% | 100.0% | 100.0% | 0.963 |
-| `single-session-user` | 64 | 71.9% | 93.8% | 98.4% | 98.4% | 0.823 |
-| `knowledge-update`（会话命中，不含新旧排序惩罚） | 72 | 45.1% | 90.3% | 94.4% | 88.9% | 0.934 |
-| `temporal-reasoning` | 127 | **32.3%** | 70.2% | 80.3% | 69.3% | 0.717 |
+| `single-session-user` | 64 | 75.0% | 93.8% | 98.4% | 98.4% | 0.840 |
+| `knowledge-update`（会话命中，不含新旧排序惩罚） | 72 | 45.8% | 90.3% | 94.4% | 88.9% | 0.941 |
+| `temporal-reasoning` | 127 | **32.7%** | 70.0% | 79.9% | 68.5% | 0.721 |
 | `single-session-preference` | 30 | **33.3%** | 63.3% | 76.7% | 76.7% | 0.465 |
-| `multi-session` | 121 | **25.2%** | **61.7%** | **74.7%** | **52.9%** | 0.716 |
+| `multi-session` | 121 | **25.5%** | **61.7%** | **74.7%** | **52.9%** | 0.720 |
 
 ---
 
@@ -113,9 +113,9 @@
 
 | Hook 门禁策略 | 正向触发率 | 正向有效命中 `Any-R@5` | 对抗题静默拒答率 (`Abstain`) | 对抗题误注入率 (`False-Inject`) | **直接命中张冠李戴陷阱轮次率** | 总体有效注入精度 (`Precision`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 宽松无门禁（`StrictHookRelevance=false`） | 100.0% | 54.7% | 0.0% | 100.0% | 54.5% | 42.4% |
+| 宽松无门禁（`StrictHookRelevance=false`） | 100.0% | 54.6% | 0.0% | 100.0% | 54.5% | 42.3% |
 | **生产态 Hook（`StrictHookRelevance=true`）** | **98.9%** | **54.4%** | **0.2%** (1/446) | **99.8%** | **51.3%** | **42.6%** |
-| 受控实验：补齐英文功能词停用表 + `Strict=true` | 96.5% | 54.0% | **4.7%** (21/446) | **95.3%** | **46.9%** | **43.5%** |
+| 受控实验：补齐英文功能词停用表 + `Strict=true` | 96.5% | 54.0% | **4.7%** (21/446) | **95.3%** | **47.1%** | **43.5%** |
 
 ### 3.2 LongMemEval 正向题（`N=470`）vs `_abs` 虚假前提拒答题（`N=30`）
 
@@ -151,16 +151,16 @@
 
 ### 4.2 失败样本五维定量归因（未能在 Top-10 集齐全部证据的样本：`All-R@10 = false`）
 
-对全量实测中未能集齐证据的样本（LoCoMo `721 / 1,536` 题，LongMemEval `Haystack-100` `144 / 470` 题，其中含旧事实排在新事实之前的有效失配）按确定性特征做互斥主因归类，并单独统计伴随的同会话霸榜现象：
+对全量实测中未能集齐证据的样本（LoCoMo `721 / 1,536` 题，LongMemEval `Haystack-100` `145 / 470` 题，其中含旧事实排在新事实之前的有效失配）按确定性特征做互斥主因归类，并单独统计伴随的同会话霸榜现象：
 
-| 失败主因桶 | LoCoMo 失败数（占比，`Total=721`） | LongMemEval 失败数（占比，`Total=144`） | 典型真实失败题号与原文样本（已核实） |
+| 失败主因桶 | LoCoMo 失败数（占比，`Total=721`） | LongMemEval 失败数（占比，`Total=145`） | 典型真实失败题号与原文样本（已核实） |
 | --- | ---: | ---: | --- |
-| **① 跨会话/跨轮证据分散（`multi-session / multi-hop`）** | `191` (`26.5%`) | **`83` (`57.6%`)** | LoCoMo `conv-26#12`：`"What activities does Melanie partake in?"`（需跨 4 个不同日期轮次拼齐陶艺、露营、跑步、绘画）；LME `gpt4_2487a7cb`：`"Which event did I attend first, the 'Effective Time Management' workshop or the 'Data Analysis using Python' webinar?"` |
+| **① 跨会话/跨轮证据分散（`multi-session / multi-hop`）** | `191` (`26.5%`) | **`84` (`57.9%`)** | LoCoMo `conv-26#12`：`"What activities does Melanie partake in?"`（需跨 4 个不同日期轮次拼齐陶艺、露营、跑步、绘画）；LME `gpt4_2487a7cb`：`"Which event did I attend first, the 'Effective Time Management' workshop or the 'Data Analysis using Python' webinar?"` |
 | **② 分词停用词稀释与宽泛词噪声霸榜** | **`421` (`58.4%`)** | `1` (`0.7%`) | LoCoMo `conv-26#2`：`"What fields would Caroline be likely to pursue in her educaton?"`（拼写异体 `educaton` 未命中，查询中的 `would / in / her / be / to` 全作为有效 `OR` 词扫出大量日常闲聊轮次挤满 Top-10） |
-| **③ `knowledge-update` 旧状态压过新状态** | — | **`35` (`24.3%`)** | LME `6aeb4375`：`"How many Korean restaurants have I tried in my city?"`（旧会话详细罗列餐厅名 BM25 更高，排在简短更新计数的新会话前面） |
-| **④ 时序相对表达 / `ContextDate` 未入 FTS** | `95` (`13.2%`) | `6` (`4.2%`) | LoCoMo `conv-26#1`：`"When did Melanie paint a sunrise?"`（原文仅说 `"last year"`，会话日期在元数据中未入 FTS）；LME `gpt4_48330d06`：`"Which device did I set up most recently?"` |
-| **⑤ 纯语义改写与英文词形异体（`Lexical + Morph`）** | `14` (`1.9%`，改写 `12` + 词形 `2`) | `19` (`13.2%`，改写 `18` + 词形 `1`) | LoCoMo `conv-26#117`：`"What makes Caroline feel nostalgic?"`（原文写具体旧物回忆，零重合同义词）；LME `6d550036`：`"How many projects have I led or am currently leading?"`；词形异体 `conv-26#153` / `e7794435`（如 `paint/painted`、`hobby/hobbies`） |
-| *伴随特征：单一非目标长会话在 Top-10 霸占 `≥3` 槽位* | *`228 / 721` (`31.6%`)* | *`20 / 144` (`13.9%`)* | 长会话多轮围绕同一高频词反复讨论，直接吃掉 Top-10 中原本留给第二跳证据会话的名额 |
+| **③ `knowledge-update` 旧状态压过新状态** | — | **`35` (`24.1%`)** | LME `6aeb4375`：`"How many Korean restaurants have I tried in my city?"`（旧会话详细罗列餐厅名 BM25 更高，排在简短更新计数的新会话前面） |
+| **④ 时序相对表达 / `ContextDate` 未入 FTS** | `95` (`13.2%`) | `6` (`4.1%`) | LoCoMo `conv-26#1`：`"When did Melanie paint a sunrise?"`（原文仅说 `"last year"`，会话日期在元数据中未入 FTS）；LME `gpt4_2f56ae70`：`"Which streaming service did I start using most recently?"` |
+| **⑤ 纯语义改写与英文词形异体（`Lexical + Morph`）** | `14` (`1.9%`，改写 `12` + 词形 `2`) | `19` (`13.1%`，改写 `18` + 词形 `1`) | LoCoMo `conv-26#106`：`"What are the new shoes that Melanie got used for?"`；LME `6d550036`：`"How many projects have I led or am currently leading?"`；词形异体 `conv-48#179` / `gpt4_f2262a51`（`"How many different doctors did I visit?"`） |
+| *伴随特征：单一非目标长会话在 Top-10 霸占 `≥3` 槽位* | *`227 / 721` (`31.5%`)* | *`20 / 145` (`13.8%`)* | 长会话多轮围绕同一高频词反复讨论，直接吃掉 Top-10 中原本留给第二跳证据会话的名额 |
 
 ---
 
@@ -175,7 +175,7 @@
   2. 将 `strictCoverage` 升级为 **比例 + 稀有度双门限**：`len(terms) >= 4` 时要求 `matched >= max(2, ceil(0.5 * len(terms)))`；单个 `mlid*` 词元仅当其为路径/代码符号（含 `_ . / -`）时独立放行，普通驼峰专有名词（如 `PostgreSQL`、`iPhone`）仍须至少匹配 1 个额外实词，并校验 SQLite `bm25` 相对分差。
 
 ### P0-2 · 消除 `Mode=hybrid` 图谱分支的双层相关子查询与无 `LIMIT` 全扫描，修复 `0.5` 分截断
-- **根因定位**：[v30_search.go](../../core/engine/native/v30_search.go#L172-L202) 中 `matches` CTE 无索引却被 `graph_edges` 分支反复执行双层 `EXISTS + json_each(sources_json)`，导致 `19.5×` 延迟放大；同时 `score = 0.5` 使图扩展块永远排在 `score > 0.8` 的直接块之后被 `Hits[:10]` 丢弃。
+- **根因定位**：[v30_search.go](../../core/engine/native/v30_search.go#L172-L202) 中 `matches` CTE 无索引却被 `graph_edges` 分支反复执行双层 `EXISTS + json_each(sources_json)`，导致 `20.0×` 延迟放大；同时 `score = 0.5` 使图扩展块永远排在 `score > 0.8` 的直接块之后被 `Hits[:10]` 丢弃。
 - **纯 Go 改进方案**：
   1. 将单条巨型 `UNION ALL` 拆为同一只读事务内的两步轻量查询：先对直接块查询加 `ORDER BY score DESC LIMIT ?`（如 `max(limit*4, 40)`），再仅从 Top-M 种子记忆的 `id` / `entity_id` 出发做单跳索引查找（并在入库时维护窄关联列或内存归并，避免全表 `json_each`）；
   2. 将 1-hop 图扩展得分改为继承种子块衰减分 `0.85 * seed_score`（或为其预留至多 2 个独立融合槽位），并对高频中心实体（度 `> 32`）做 Hub 降权。
@@ -192,7 +192,7 @@
   3. 当查询命中上述历史追问词且 `superseded` 记忆存在时，允许带 `[superseded by <effective_date>]` 显式警示标签召回旧状态，兼顾当前态零污染与历史可追溯。
 
 ### P2-5 · 在 `fts_tokens` 双写轻量级纯 Go 英文词干（保留 `exact_tokens` 代码符号精确性）
-- **根因定位**：[unified_schema.sql](../../core/domain/unified_schema.sql#L331-L342) 为保护代码标识符正确禁用了 SQLite 全局 `porter` 分词器，导致自然语言词形变化（`painted/paint`、`hobbies/hobby`、`configured/configure`）失配。
+- **根因定位**：[unified_schema.sql](../../core/domain/unified_schema.sql#L331-L342) 为保护代码标识符正确禁用了 SQLite 全局 `porter` 分词器，导致自然语言词形变化（`painted/paint`、`hobbies/hobby`、`visited/visit`）失配。
 - **纯 Go 改进方案**：保持 `unified_schema.sql` 与 `exact_tokens` 不变，仅在 [tokenizer.go](../../core/engine/native/internal/lexical/tokenizer.go#L41-L44) 对纯小写英文字母词（不含数字与符号、长度 `≥4`）额外追加一个零依赖 Porter2 词干 token 到 `words`，既零误伤代码符号，又打通英文词形召回。
 
 ### P2-6 · 将 `recall.Execute` 的纯名次 RRF 升级为保留原始分差的加权混合融合
@@ -216,17 +216,17 @@ curl -fsSL "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resol
 
 | 验证档位 | 执行命令 | 实测耗时 |
 | --- | --- | --- |
-| **1. 100% 离线确定性自检**（CI 默认执行，防假绿） | `sh scripts/go.sh test ./cmd/memlane -run '^TestIndustryBenchmarkHarnessSelfCheck$' -v -count=1` | `~1.4s` |
-| **2. LoCoMo 快速分层核验**（默认单命令 `<10s`，覆盖全部 5 类题与完整 `conv-26` 419 轮会话） | `MEMLANE_BENCH_DATA_DIR="${TMPDIR%/}/memlane-industry-bench" sh scripts/go.sh test ./cmd/memlane -run '^TestIndustryBenchmarkLoCoMo$' -v -count=1` | `~7.4s`（测试体 `4.6s`） |
-| **3. LongMemEval 快速分层核验**（默认单命令 `<10s`，覆盖全部 6 类题 + `_abs` + 百会话池 + `state_key` 消融） | `MEMLANE_BENCH_DATA_DIR="${TMPDIR%/}/memlane-industry-bench" sh scripts/go.sh test ./cmd/memlane -run '^TestIndustryBenchmarkLongMemEval$' -v -count=1` | `~8.9s`（测试体 `5.9s`） |
-| **4. 全量完整基准重跑**（复现本文第 2–4 节全部全量表格） | `MEMLANE_BENCH_FULL=1 MEMLANE_BENCH_DATA_DIR="${TMPDIR%/}/memlane-industry-bench" sh scripts/go.sh test ./cmd/memlane -run '^TestIndustryBenchmark(LoCoMo\|LongMemEval)$' -v -count=1 -timeout 10m` | LoCoMo `136.9s` + LongMemEval `61.9s` |
+| **1. 100% 离线确定性自检**（CI 默认执行，防假绿） | `sh scripts/go.sh test ./cmd/memlane -run '^TestIndustryBenchmarkHarnessSelfCheck$' -v -count=1` | `~1.2s` |
+| **2. LoCoMo 快速分层核验**（默认单命令 `<10s`，覆盖全部 5 类题与完整 `conv-26` 419 轮会话） | `MEMLANE_BENCH_DATA_DIR="${TMPDIR%/}/memlane-industry-bench" sh scripts/go.sh test ./cmd/memlane -run '^TestIndustryBenchmarkLoCoMo$' -v -count=1` | `~7.8s`（测试体 `4.7s`） |
+| **3. LongMemEval 快速分层核验**（默认单命令 `<10s`，覆盖全部 6 类题 + `_abs` + 百会话池 + `state_key` 消融） | `MEMLANE_BENCH_DATA_DIR="${TMPDIR%/}/memlane-industry-bench" sh scripts/go.sh test ./cmd/memlane -run '^TestIndustryBenchmarkLongMemEval$' -v -count=1` | `~8.2s`（测试体 `6.5s`） |
+| **4. 全量完整基准重跑**（复现本文第 2–4 节全部全量表格） | `MEMLANE_BENCH_FULL=1 MEMLANE_BENCH_DATA_DIR="${TMPDIR%/}/memlane-industry-bench" sh scripts/go.sh test ./cmd/memlane -run '^TestIndustryBenchmark(LoCoMo\|LongMemEval)$' -v -count=1 -timeout 10m` | LoCoMo `138.4s` + LongMemEval `63.3s` |
 
 ### 6.3 默认快速分层核验基准值（`MEMLANE_BENCH_FULL` 未设置，供 `<10s` 快速对账）
 
 - **LoCoMo 快速分层切片**（`conv-26` 全量 19 会话 / 419 轮 / 184 提炼记忆 / 5 概念边；正向 `N=12` 每类各 3 题，对抗 `Cat 5 N=10`）：
-  - 轮次级 `Frac-R@1 / R@5 / R@10 / All-R@10 / MRR@10`：组 C0 原始 QA 为 `16.7% / 41.7% / 41.7% / 41.7% / 0.257`；组 A1 (`chunks`) 与组 A2 (`hybrid`) 均为 **`29.2% / 50.0% / 50.0% / 50.0% / 0.396`**（`chunks` `p50 ~7.8 ms` vs `hybrid` `p50 ~157.3 ms`）；组 C1 扩展词 RRF 为 `37.5% / 50.0% / 50.0% / 50.0% / 0.438`；会话级 `A1/A2` 为 `62.5% / 66.7% / 66.7% / 66.7% / 0.667`。
+  - 轮次级 `Frac-R@1 / R@5 / R@10 / All-R@10 / MRR@10`：组 C0 原始 QA 为 `16.7% / 41.7% / 41.7% / 41.7% / 0.257`（单线程 `p50 ~6.6 ms`）；组 A1 (`chunks`) 与组 A2 (`hybrid`) 均为 **`29.2% / 50.0% / 50.0% / 50.0% / 0.396`**（`chunks` `p50 ~7.7 ms` vs `hybrid` `p50 ~156.4 ms`）；组 C1 扩展词 RRF 为 `37.5% / 50.0% / 50.0% / 50.0% / 0.438`（`p50 ~10.2 ms`）；会话级 `A1/A2` 为 `62.5% / 66.7% / 66.7% / 66.7% / 0.667`。
   - 组 B 生产态 `StrictHookRelevance=true`：正向触发 `100.0%`、对抗题静默率 **`0.0%`**（误注入 `100.0%`，陷阱轮次命中 `40.0%`）。
 - **LongMemEval 快速分层切片**（`Total=20`：正向 `N=14` 覆盖全部 6 类且含 2 道当前态 + 2 道历史态 `knowledge-update`，拒答题 `_abs N=6`；填充至 `100` 独立会话 / `595` 组 QA）：
-  - `Oracle-Local` 轮次级 `Frac-R@1 / R@5 / R@10 / All-R@10` 为 `36.3% / 76.2% / 96.4% / 92.9%`；`Haystack-50` 会话级为 `42.9% / 82.1% / 82.1% / 78.6%`；`Haystack-100` 会话级为 `50.0% / 82.1% / 82.1% / 78.6%`（轮次级 `28.6% / 60.7% / 67.9% / 64.3%`）。
+  - `Oracle-Local` 轮次级 `Frac-R@1 / R@5 / R@10 / All-R@10` 为 `36.3% / 76.2% / 96.4% / 92.9%`（单线程 `p50 ~12.5 ms`）；`Haystack-50` 会话级为 `42.9% / 82.1% / 82.1% / 78.6%`（`p50 ~12.6 ms`）；`Haystack-100` 会话级为 `50.0% / 82.1% / 82.1% / 78.6%`（轮次级 `28.6% / 60.7% / 67.9% / 64.3%`，`p50 ~22.9 ms`）；组 C1 扩展词 RRF 会话级为 `54.8% / 82.1% / 83.9% / 78.6%`（`p50 ~29.5 ms`）。
   - 组 B 生产态 `StrictHookRelevance=true`：`_abs` 静默率 **`0.0%`**（误注入 `100.0%`）。
   - 组 C2 `knowledge-update` 消融：原始 QA 与无键 `convention` 的 Top-5 旧事实污染率均为 **`100.0%`**；共享 `state_key` 将污染率降至 **`0.0%`**、`Latest@1 = 100.0%`，同时纯提炼历史追问 `R@5 = 0.0%`、`Hybrid+Raw` 历史追问恢复至 `100.0%`。
