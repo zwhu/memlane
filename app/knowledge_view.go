@@ -272,6 +272,6 @@ func (a *App) refreshKnowledgeList(s *pane) {
 		return
 	}
 	s.Knowledge.PendingChange = api.KnowledgeChange{}
-	a.overview.RefreshAt = time.Time{}
+	a.markOverviewRefreshDue()
 	a.loadKnowledgeFeed(s)
 }

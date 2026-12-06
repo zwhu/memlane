@@ -134,8 +134,8 @@ func (a *App) SetWindowActive(active bool) {
 			if epoch == a.authEpoch {
 				a.applyReadingIdentity(identity, base, err)
 			}
-			a.refreshReactivatedWindow(true, wasHidden)
 			a.refreshAfterSilentEvents()
+			a.refreshReactivatedWindow(true, wasHidden)
 		})
 	}()
 }
@@ -148,10 +148,10 @@ func (a *App) SetWindowHidden(hidden bool) {
 	if !hidden {
 		a.syncReadingIdentity()
 		a.refreshWindowProjectDirectory(wasHidden)
-		a.refreshReactivatedWindow(wasInactive || wasHidden, wasHidden)
 		if a.Update != nil {
 			a.refreshAfterSilentEvents()
 		}
+		a.refreshReactivatedWindow(wasInactive || wasHidden, wasHidden)
 	}
 }
 
@@ -167,7 +167,7 @@ func (a *App) refreshReactivatedWindow(reactivated, wasHidden bool) {
 		return
 	}
 	if reactivated && a.page == "总览" && !a.overviewState.Loading && !a.overviewState.ActivityLoading && !a.searchUI.Open &&
-		(a.overview.RefreshAt.IsZero() || time.Since(a.overview.RefreshAt.Add(-overviewRefreshInterval)) >= 3*time.Second) {
+		(a.overview.RefreshDue || a.overview.RefreshAt.IsZero() || time.Since(a.overview.RefreshAt.Add(-overviewRefreshInterval)) >= 3*time.Second) {
 		a.loadOverview(true)
 	}
 	if a.startupDeferred.armed && a.startupDeferred.done && !a.startupDeferred.visibleDone {
@@ -199,6 +199,10 @@ func (a *App) refreshReactivatedWindow(reactivated, wasHidden bool) {
 func (a *App) coldStartOverviewPending() bool {
 	v := &a.overviewState
 	return !a.overviewFirstScreenReady && a.page == "总览" && !v.Loaded && (v.Loading || (a.startupDeferred.armed && (!a.startupDeferred.done || !a.startupDeferred.visibleDone)))
+}
+
+func (a *App) markOverviewRefreshDue() {
+	a.overviewPageController().MarkRefreshDue()
 }
 
 func (a *App) refreshOverviewIfDue(now time.Time) bool {

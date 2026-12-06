@@ -145,12 +145,15 @@ func (a *App) gatewayEventsSuppressed() bool {
 
 func (a *App) handleGatewayEvent(ev api.GatewayEvent) {
 	if a.gatewayEventsSuppressed() {
+		if a.windowHidden || a.windowInactive {
+			a.silentEventStale.Store(true)
+		}
 		return
 	}
 	now := time.Now()
 	switch ev.Kind {
 	case "memory_updated":
-		a.overview.RefreshAt = time.Time{}
+		a.markOverviewRefreshDue()
 		if a.page == "总览" {
 			a.refreshOverviewIfDue(now)
 		}
@@ -158,12 +161,15 @@ func (a *App) handleGatewayEvent(ev api.GatewayEvent) {
 			a.refreshCurrentKnowledgeOrForgottenPane()
 		}
 	case "forgotten_updated":
-		a.overview.RefreshAt = time.Time{}
+		a.markOverviewRefreshDue()
+		if a.page == "总览" {
+			a.refreshOverviewIfDue(now)
+		}
 		if a.eventMatchesCurrentProject(ev) {
 			a.refreshCurrentKnowledgeOrForgottenPane()
 		}
 	case "session_updated":
-		a.overview.RefreshAt = time.Time{}
+		a.markOverviewRefreshDue()
 		if a.page == "总览" {
 			a.refreshOverviewIfDue(now)
 		}
@@ -175,7 +181,7 @@ func (a *App) handleGatewayEvent(ev api.GatewayEvent) {
 	case "queue_updated":
 		// Extraction progress changes the queue before/while new memories land;
 		// treat it as a hint that visible memory lists and overview may be stale.
-		a.overview.RefreshAt = time.Time{}
+		a.markOverviewRefreshDue()
 		if a.page == "总览" {
 			a.refreshOverviewIfDue(now)
 		}
@@ -201,10 +207,13 @@ func (a *App) handleGatewayEvent(ev api.GatewayEvent) {
 
 func (a *App) handleGatewayResync(_ api.EventResync) {
 	if a.gatewayEventsSuppressed() {
+		if a.windowHidden || a.windowInactive {
+			a.silentEventStale.Store(true)
+		}
 		return
 	}
 	now := time.Now()
-	a.overview.RefreshAt = time.Time{}
+	a.markOverviewRefreshDue()
 	a.RefreshProjectDirectory()
 	a.RefreshVisibleStatus(now)
 	a.refreshCurrentKnowledgeOrForgottenPane()
@@ -214,11 +223,14 @@ func (a *App) handleGatewayResync(_ api.EventResync) {
 // again and gateway events were dropped meanwhile, so memory lists and the
 // overview never stay on the pre-background snapshot.
 func (a *App) refreshAfterSilentEvents() {
+	if a.gatewayEventsSuppressed() {
+		return
+	}
 	if !a.silentEventStale.Swap(false) {
 		return
 	}
-	a.overview.RefreshAt = time.Time{}
-	if a.page == "总览" && !a.overviewState.Loading {
+	a.markOverviewRefreshDue()
+	if a.page == "总览" {
 		a.refreshOverviewIfDue(time.Now())
 	}
 	a.refreshCurrentKnowledgeOrForgottenPane()

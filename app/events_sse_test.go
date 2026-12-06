@@ -1,12 +1,18 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/app/settings"
 )
 
 func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
@@ -196,4 +202,305 @@ func TestAppEventStreamRapidRestartPreservesNewActiveFlag(t *testing.T) {
 		t.Fatal("first event stream goroutine did not exit")
 	}
 	require(t, a.EventStreamConnected(), "exiting old SSE goroutine clobbered new runner's EventStreamConnected flag")
+}
+
+func overviewExtractionSnapshot(now time.Time, count int, title, status, outcome string) overviewBootstrapResponse {
+	today := now.Format("2006-01-02")
+	at := now.UTC().Format(time.RFC3339)
+	resp := overviewBootstrapResponse{
+		Generation:          int64(count + 1),
+		FirstUseDays:        1,
+		TotalKnowledgeCount: count,
+		Projects:            []api.ProjectSummary{{ProjectID: "p", DatasetID: "ds", SessionCount: 3}},
+		PipelineRuns: []activityRow{{
+			ID: "run-extract", Run: "run-extract", Dataset: "ds",
+			Kind: "extraction", Pipeline: "cognify", Operation: "cognify",
+			Status: status, Outcome: outcome, Origin: "antigravity",
+			Created: at, Started: at, Ended: at,
+		}},
+	}
+	if count > 0 {
+		resp.DayBuckets = []api.DayBucket{{Day: today, Count: count}}
+		resp.RecentItems = []api.CatalogItem{{
+			DocID: "mem-" + fmt.Sprint(count), DatasetID: "ds", Kind: "knowledge", MemoryKind: "memory",
+			Title: title, DocLabel: title, EffectiveDate: today,
+		}}
+	}
+	return resp
+}
+
+func TestOverviewLiveSSERefreshesCountsRecentHeatmapAndActivity(t *testing.T) {
+	origInit := eventStreamInitialBackoff
+	eventStreamInitialBackoff = 10 * time.Millisecond
+	t.Cleanup(func() { eventStreamInitialBackoff = origInit })
+
+	tokenFile := p1TestTokenFile(t)
+	tokenBytes, err := readCachedToken(tokenFile, 32, true)
+	requireNoErr(t, err)
+
+	now := time.Now()
+	today := now.Format("2006-01-02")
+	var (
+		stage          atomic.Int32
+		bootstrapCalls atomic.Int32
+		streamCh       = make(chan string, 8)
+		streamReady    = make(chan struct{}, 1)
+		holdSecond    = make(chan struct{})
+		releaseOnce   sync.Once
+		releaseSecond = func() { releaseOnce.Do(func() { close(holdSecond) }) }
+		secondEntered = make(chan struct{}, 1)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/events":
+			if r.Header.Get("Authorization") != "Bearer "+tokenBytes {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			fmt.Fprint(w, "event: connected\ndata: {\"daemon_epoch\":\"ov-ep-1\",\"head_seq\":1}\n\n")
+			flusher.Flush()
+			select {
+			case streamReady <- struct{}{}:
+			default:
+			}
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case frame := <-streamCh:
+					fmt.Fprint(w, frame)
+					flusher.Flush()
+				}
+			}
+		case "/api/overview/bootstrap":
+			call := bootstrapCalls.Add(1)
+			if call == 2 {
+				select {
+				case secondEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-holdSecond:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch stage.Load() {
+			case 0:
+				_ = json.NewEncoder(w).Encode(overviewExtractionSnapshot(now, 0, "", "running", "running"))
+			case 1:
+				_ = json.NewEncoder(w).Encode(overviewExtractionSnapshot(now, 17, "纯 Go 单二进制架构约束", "succeeded", "succeeded"))
+			default:
+				_ = json.NewEncoder(w).Encode(overviewExtractionSnapshot(now, 37, "增量提炼完成并实时刷新", "succeeded", "succeeded"))
+			}
+		case "/api/projects":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"revision":1,"projects":[{"id":"p","name":"Memlane","dataset_id":"ds","status":"verified"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(releaseSecond)
+
+	a := New(Config{
+		Projects:       []Project{{ID: "p", Name: "Memlane", Dataset: "ds"}},
+		ProjectControl: &ProjectControlConfig{URL: srv.URL, ManagementTokenFile: tokenFile},
+	}, nil)
+	a.Client.PolicyRevision = "1"
+	a.access.Loaded = true
+	a.access.Directory.Revision = 1
+	a.syncReadingIdentity()
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(a.StopEventStream)
+
+	// 1. Initial load on 总览 shows 0 memories, empty recent list, unlit heatmap, and running extraction.
+	a.loadOverview()
+	drainReading(t, updates, func() bool { return bootstrapCalls.Load() == 1 && a.overviewState.Loaded && !a.overviewState.Loading })
+	ttBefore := ui.NewTester(a.View, 1200, 820)
+	ttBefore.SetPreferences(ui.Preferences{ReduceMotion: true})
+	ttBefore.Frame()
+	requiref(t, a.overviewState.V2TotalKnowledge == 0 && len(a.overviewState.Snapshot.Knowledge) == 0, "unexpected initial overview state: %+v", a.overviewState)
+	requiref(t, len(a.overviewState.Events) == 1 && a.overviewState.Events[0].State == "处理中", "expected running extraction activity, got %+v", a.overviewState.Events)
+	assertHasText(t, ttBefore, "暂无记忆", "Memlane · 处理中")
+	pageRunBefore, knowledgeRunBefore := a.overviewState.PageRun, a.overviewState.KnowledgeRun
+
+	// 2. Connect real SSE stream and deliver memory_updated while on 总览.
+	a.StartEventStream()
+	select {
+	case <-streamReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("overview SSE stream did not connect")
+	}
+	stage.Store(1)
+	streamCh <- "id: ov-ep-1:2\nevent: memory_updated\ndata: {\"seq\":2,\"daemon_epoch\":\"ov-ep-1\",\"kind\":\"memory_updated\",\"project_id\":\"p\",\"dataset_id\":\"ds\"}\n\n"
+
+	// Drain UI updates until the SSE-triggered refresh enters /api/overview/bootstrap,
+	// proving it fired immediately instead of deferring 30s.
+	for waited := time.After(2 * time.Second); ; {
+		select {
+		case <-secondEntered:
+			goto secondInFlight
+		case fn := <-updates:
+			fn()
+		case <-waited:
+			t.Fatal("memory_updated SSE did not trigger immediate overview refresh")
+		}
+	}
+secondInFlight:
+	// While that bootstrap is in flight, a second extraction batch commits (17 -> 37) and sends another memory_updated.
+	stage.Store(2)
+	streamCh <- "id: ov-ep-1:3\nevent: memory_updated\ndata: {\"seq\":3,\"daemon_epoch\":\"ov-ep-1\",\"kind\":\"memory_updated\",\"project_id\":\"p\",\"dataset_id\":\"ds\"}\n\n"
+	// Drain until the in-flight SSE event marks RefreshDue=true, then release the blocked first SSE refresh.
+	drainReading(t, updates, func() bool { return a.overview.RefreshDue })
+	releaseSecond()
+
+	// The settled overview must coalesce the mid-flight SSE into a follow-up refresh and land on 37 memories.
+	drainReading(t, updates, func() bool {
+		return bootstrapCalls.Load() >= 3 && !a.overviewState.Loading && !a.overviewState.ActivityLoading && a.overviewState.V2TotalKnowledge == 37
+	})
+	ttAfter := ui.NewTester(a.View, 1200, 820)
+	ttAfter.SetPreferences(ui.Preferences{ReduceMotion: true})
+	ttAfter.Frame()
+	requiref(t, a.overviewState.V2TotalKnowledge == 37, "expected 37 memories after SSE refresh, got %d", a.overviewState.V2TotalKnowledge)
+	requiref(t, a.overviewState.V2DayBuckets[today] == 37, "expected today bucket 37, got %d", a.overviewState.V2DayBuckets[today])
+	requiref(t, len(a.overviewState.Snapshot.Knowledge) == 1 && a.overviewState.Snapshot.Knowledge[0].Title == "增量提炼完成并实时刷新", "unexpected recent items: %+v", a.overviewState.Snapshot.Knowledge)
+	requiref(t, len(a.overviewState.Events) == 1 && a.overviewState.Events[0].State == "已完成", "expected completed extraction activity, got %+v", a.overviewState.Events)
+	var todayCellLevel int
+	for _, cell := range a.overviewState.HeatmapCache {
+		if cell.Date == today {
+			todayCellLevel = cell.Level
+			break
+		}
+	}
+	requiref(t, todayCellLevel == 4, "expected lit heatmap cell level 4 for today, got %d", todayCellLevel)
+	assertHasText(t, ttAfter, "37", "增量提炼完成并实时刷新", "Memlane · 已完成")
+	require(t, !ttAfter.HasText("暂无记忆") && !ttAfter.HasText("正在读取记忆"), "background SSE refresh left empty/spinner state")
+	requiref(t, a.overviewState.PageRun == pageRunBefore && a.overviewState.KnowledgeRun == knowledgeRunBefore,
+		"background SSE refresh replayed entrance animation: pageRun %d->%d knowledgeRun %d->%d",
+		pageRunBefore, a.overviewState.PageRun, knowledgeRunBefore, a.overviewState.KnowledgeRun)
+
+	// 3. RefreshVisibleStatus detecting TodayKnowledgeCount mismatch also refreshes immediately instead of deferring 30s.
+	countNow := 42
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{Summary: &settings.MonitorBusinessSummary{TodayDay: today, TodayKnowledgeCount: &countNow}}
+	a.monitor.LastCheckedAt = time.Now().Add(time.Second)
+	a.overview.RefreshAt = time.Now().Add(time.Hour)
+	callsBeforeMonitor := bootstrapCalls.Load()
+	a.RefreshVisibleStatus(time.Now())
+	drainReading(t, updates, func() bool { return bootstrapCalls.Load() == callsBeforeMonitor+1 && !a.overviewState.Loading })
+}
+
+func TestSilentSSEBackgroundedReactivationRefreshesOverview(t *testing.T) {
+	origInit := eventStreamInitialBackoff
+	eventStreamInitialBackoff = 10 * time.Millisecond
+	t.Cleanup(func() { eventStreamInitialBackoff = origInit })
+
+	tokenFile := p1TestTokenFile(t)
+	tokenBytes, err := readCachedToken(tokenFile, 32, true)
+	requireNoErr(t, err)
+
+	now := time.Now()
+	today := now.Format("2006-01-02")
+	var (
+		stage          atomic.Int32
+		bootstrapCalls atomic.Int32
+		streamCh       = make(chan string, 8)
+		streamReady    = make(chan struct{}, 1)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/events":
+			if r.Header.Get("Authorization") != "Bearer "+tokenBytes {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			fmt.Fprint(w, "event: connected\ndata: {\"daemon_epoch\":\"ov-bg-1\",\"head_seq\":1}\n\n")
+			flusher.Flush()
+			select {
+			case streamReady <- struct{}{}:
+			default:
+			}
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case frame := <-streamCh:
+					fmt.Fprint(w, frame)
+					flusher.Flush()
+				}
+			}
+		case "/api/overview/bootstrap":
+			bootstrapCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if stage.Load() == 0 {
+				_ = json.NewEncoder(w).Encode(overviewExtractionSnapshot(now, 0, "", "running", "running"))
+			} else {
+				_ = json.NewEncoder(w).Encode(overviewExtractionSnapshot(now, 17, "后台提炼完成后切回前台刷新", "succeeded", "succeeded"))
+			}
+		case "/api/projects":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"revision":1,"projects":[{"id":"p","name":"Memlane","dataset_id":"ds","status":"verified"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	a := New(Config{
+		Projects:       []Project{{ID: "p", Name: "Memlane", Dataset: "ds"}},
+		ProjectControl: &ProjectControlConfig{URL: srv.URL, ManagementTokenFile: tokenFile},
+	}, nil)
+	a.Client.PolicyRevision = "1"
+	a.access.Loaded = true
+	a.access.Directory.Revision = 1
+	a.syncReadingIdentity()
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(a.StopEventStream)
+
+	// Initial load on 总览 just completed (<3s ago, inside refreshReactivatedWindow's normal 3s window).
+	a.loadOverview()
+	drainReading(t, updates, func() bool { return bootstrapCalls.Load() == 1 && a.overviewState.Loaded && !a.overviewState.Loading })
+	pageRunBefore := a.overviewState.PageRun
+
+	a.StartEventStream()
+	select {
+	case <-streamReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("overview SSE stream did not connect")
+	}
+
+	// Background window receives extraction SSE -> marked silentEventStale without waking UI.
+	a.SetWindowActive(false)
+	stage.Store(1)
+	streamCh <- "id: ov-bg-1:2\nevent: queue_updated\ndata: {\"seq\":2,\"daemon_epoch\":\"ov-bg-1\",\"kind\":\"queue_updated\",\"project_id\":\"p\",\"dataset_id\":\"ds\"}\n\n"
+	streamCh <- "id: ov-bg-1:3\nevent: memory_updated\ndata: {\"seq\":3,\"daemon_epoch\":\"ov-bg-1\",\"kind\":\"memory_updated\",\"project_id\":\"p\",\"dataset_id\":\"ds\"}\n\n"
+	deadline := time.Now().Add(2 * time.Second)
+	for !a.silentEventStale.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	require(t, a.silentEventStale.Load(), "background SSE did not set silentEventStale")
+	requiref(t, bootstrapCalls.Load() == 1, "background SSE unexpectedly refreshed overview while inactive")
+
+	// Reactivate window (bring_to_front): must immediately refresh 总览 cleanly in a single bootstrap call.
+	a.SetWindowActive(true)
+	drainReading(t, updates, func() bool {
+		return bootstrapCalls.Load() == 2 && !a.overviewState.Loading && !a.overviewState.ActivityLoading && a.overviewState.V2TotalKnowledge == 17
+	})
+	require(t, !a.silentEventStale.Load(), "silentEventStale was not cleared after overview reactivation refresh")
+	requiref(t, bootstrapCalls.Load() == 2, "expected single reactivation bootstrap, got %d", bootstrapCalls.Load())
+	requiref(t, a.overviewState.V2DayBuckets[today] == 17, "expected today bucket 17, got %d", a.overviewState.V2DayBuckets[today])
+	requiref(t, len(a.overviewState.Snapshot.Knowledge) == 1 && a.overviewState.Snapshot.Knowledge[0].Title == "后台提炼完成后切回前台刷新", "unexpected recent items: %+v", a.overviewState.Snapshot.Knowledge)
+	requiref(t, len(a.overviewState.Events) == 1 && a.overviewState.Events[0].State == "已完成", "unexpected activity state: %+v", a.overviewState.Events)
+	requiref(t, a.overviewState.PageRun == pageRunBefore, "reactivation overview refresh unexpectedly replayed page entrance")
 }

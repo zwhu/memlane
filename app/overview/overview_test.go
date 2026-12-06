@@ -402,6 +402,26 @@ func TestRecallGroupsSkipsCommonQA(t *testing.T) {
 	reqf(t, slices.Equal(groups, want), "recall groups = %+v, want %+v", groups, want)
 }
 
+func TestMarkRefreshDueReloadsImmediatelyInsteadOfDeferring(t *testing.T) {
+	now := time.Now()
+	var reloads int
+	deps, _, _ := overviewDeps(nil)
+	deps.Reload = func() {
+		reloads++
+	}
+	c := New(deps)
+
+	// Uninitialized controller with zero RefreshAt arms the periodic timer without reloading.
+	req(t, !c.RefreshIfDue(now), "uninitialized RefreshIfDue should arm timer instead of reloading")
+	req(t, !c.RefreshAt.IsZero() && reloads == 0, "expected RefreshAt armed with 0 reloads")
+
+	// MarkRefreshDue explicitly invalidates the snapshot so RefreshIfDue reloads immediately.
+	c.MarkRefreshDue()
+	req(t, c.RefreshDue && c.RefreshAt.IsZero(), "MarkRefreshDue did not mark controller due")
+	req(t, c.RefreshIfDue(now), "RefreshIfDue deferred instead of reloading after MarkRefreshDue")
+	reqf(t, reloads == 1, "expected 1 reload after MarkRefreshDue, got %d", reloads)
+}
+
 func req(t *testing.T, cond bool, args ...any) {
 	t.Helper()
 	if !cond {

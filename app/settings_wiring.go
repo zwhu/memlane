@@ -109,7 +109,7 @@ func (a *App) RefreshVisibleStatus(now time.Time) {
 		snap.Summary.TodayDay != "" && a.overviewState.Loaded &&
 		!a.monitor.LastCheckedAt.Before(a.overviewState.V2LoadedAt) &&
 		a.overviewState.V2DayBuckets[snap.Summary.TodayDay] != *snap.Summary.TodayKnowledgeCount {
-		a.overview.RefreshAt = time.Time{}
+		a.markOverviewRefreshDue()
 	}
 	a.refreshOverviewIfDue(now)
 }

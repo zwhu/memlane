@@ -90,17 +90,23 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	if page == "总览" {
 		if !a.overviewState.Loaded || a.overviewState.ScopeKey != a.overviewScope() {
 			a.loadOverview()
-		} else if a.overview.RefreshAt.IsZero() || !time.Now().Before(a.overview.RefreshAt) {
+		} else if a.overview.RefreshDue || a.overview.RefreshAt.IsZero() || !time.Now().Before(a.overview.RefreshAt) {
 			// Defer stale background refresh until after the 780ms enter animation
 			// settles so returning from a project never hitches mid-transition.
+			a.overview.RefreshDue = false
 			a.overview.RefreshAt = time.Now().Add(overviewRefreshInterval)
 			navEpoch := a.epoch
 			if a.Update != nil {
 				time.AfterFunc(850*time.Millisecond, func() {
 					a.Update(func() {
-						if !a.windowInactive && !a.windowHidden && a.page == "总览" && a.epoch == navEpoch {
-							a.loadOverview()
+						if a.page != "总览" || a.epoch != navEpoch {
+							return
 						}
+						if a.windowInactive || a.windowHidden {
+							a.markOverviewRefreshDue()
+							return
+						}
+						a.loadOverview()
 					})
 				})
 			} else {

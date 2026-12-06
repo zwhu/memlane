@@ -217,7 +217,8 @@ func (a *App) restoreForgottenMemory(s *pane, target Item) {
 				a.projectUI.RestoreError = formatControlError(err)
 				return
 			}
-			a.projectUI.RestoreTarget, a.projectUI.RestoreError, a.overview.RefreshAt = nil, "", time.Time{}
+			a.projectUI.RestoreTarget, a.projectUI.RestoreError = nil, ""
+			a.markOverviewRefreshDue()
 			cur, hasCur := a.current()
 			sameProject := hasCur && a.page == "知识" && cur.ID == projectID && a.project == projectIdx
 			if s != nil {

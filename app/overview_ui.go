@@ -87,6 +87,7 @@ func (a *App) loadOverview(identityChecked ...bool) {
 	page := a.overviewPageController()
 	control, hasControl := a.accessClient()
 	if hasControl && !a.access.Loaded {
+		page.RefreshDue = false
 		page.RefreshAt, page.State.Loading, page.State.ActivityLoading = time.Now().Add(overviewRefreshInterval), true, true
 		return
 	}

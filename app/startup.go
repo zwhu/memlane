@@ -92,6 +92,9 @@ func (a *App) onOverviewBootstrapSettled() {
 			a.releaseVisibleStartupTasks(false)
 		}
 	}
+	if a.overview.RefreshDue && a.overviewState.Error == "" && a.overviewState.ActivityError == "" {
+		a.refreshOverviewIfDue(time.Now())
+	}
 }
 
 func (a *App) runDeferredStartupTasks() {

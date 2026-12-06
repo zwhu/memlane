@@ -49,10 +49,11 @@ type Deps struct {
 
 type Controller struct {
 	Deps
-	State     *State
-	FirstUse  *FirstUseState
-	RefreshAt time.Time
-	pose      kitui.PoseTracker
+	State      *State
+	FirstUse   *FirstUseState
+	RefreshAt  time.Time
+	RefreshDue bool
+	pose       kitui.PoseTracker
 }
 
 func New(deps Deps) Controller { return NewWithState(deps, new(State), new(FirstUseState)) }
@@ -164,6 +165,7 @@ func (a *Controller) Load() {
 		return
 	}
 	v := a.State
+	a.RefreshDue = false
 	a.RefreshAt = time.Now().Add(RefreshInterval)
 	a.CancelAll()
 	if scope := a.Scope(); v.ScopeKey != scope {
@@ -338,9 +340,21 @@ func (a *Controller) SetSearchHistory(history bool) {
 	a.LoadActivity()
 }
 
+// MarkRefreshDue marks the overview snapshot stale so the next eligible
+// RefreshIfDue or page re-entry reloads immediately rather than deferring for
+// RefreshInterval when RefreshAt is zero.
+func (a *Controller) MarkRefreshDue() {
+	a.RefreshDue = true
+	a.RefreshAt = time.Time{}
+}
+
 func (a *Controller) RefreshIfDue(now time.Time) bool {
 	if !a.canDispatch() || a.windowHidden() || a.State.Loading || a.State.ActivityLoading {
 		return false
+	}
+	if a.RefreshDue {
+		a.reload()
+		return true
 	}
 	if a.RefreshAt.IsZero() {
 		a.RefreshAt = now.Add(RefreshInterval)
