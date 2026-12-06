@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"strings"
-	"sync"
 
 	mygoui "github.com/egoist/mygo/ui"
 )
@@ -135,15 +134,6 @@ func PrimaryButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygo
 	})
 }
 
-type horizontalIndicatorState struct {
-	x, w float32
-}
-
-var (
-	horizontalIndicatorMu    sync.Mutex
-	horizontalIndicatorCache = map[string]horizontalIndicatorState{}
-)
-
 func horizontalIndicatorKey(kind, key string, labels []string) string {
 	if key == "" {
 		return ""
@@ -151,54 +141,18 @@ func horizontalIndicatorKey(kind, key string, labels []string) string {
 	return kind + "|" + key + "|" + strings.Join(labels, "\x00")
 }
 
-func syncHorizontalIndicator(c *mygoui.Context, cacheKey string, bar, container, active mygoui.Element) {
-	box, tabBox := container.Bounds(), active.Bounds()
-	x, w := tabBox.X-box.X, tabBox.W
-	reduce := c != nil && c.Preferences().ReduceMotion
-	if w > 0 {
-		if cacheKey != "" {
-			horizontalIndicatorMu.Lock()
-			horizontalIndicatorCache[cacheKey] = horizontalIndicatorState{x: x, w: w}
-			horizontalIndicatorMu.Unlock()
-		}
-		if reduce {
-			bar.Width(w).Transform(mygoui.Translation(x, 0))
-			return
-		}
-		bar.Width(w).AnimatePose(mygoui.Pose{X: x, Scale: 1}, Snappy)
-		return
-	}
-	// First frame after mount/remount: Bounds() is not yet measured; request one follow-up frame.
-	if c != nil {
-		c.Invalidate()
-	}
-	if cacheKey != "" {
-		horizontalIndicatorMu.Lock()
-		prev, ok := horizontalIndicatorCache[cacheKey]
-		horizontalIndicatorMu.Unlock()
-		if ok && prev.w > 0 {
-			// Seed at the previous active tab's position so frame 2 animates smoothly from current → next.
-			if reduce {
-				bar.Width(prev.w).Transform(mygoui.Translation(prev.x, 0))
-				return
-			}
-			bar.Width(prev.w).AnimatePose(mygoui.Pose{X: prev.x, Scale: 1}, Snappy)
-			return
-		}
-	}
-	// Brand-new indicator with no prior position: hide until first measured frame instead of sliding from X=0.
-	bar.Width(0).Opacity(0)
-}
-
 func UnderlineTabs(c *mygoui.Context, tok *Tokens, key, label string, selected *int, labels []string, onChange func()) mygoui.Element {
 	tabH := ListHeaderH - 1
 	parts := mygoui.TabsBase(c.Key(key), selected, len(labels))
 	list := parts.List.Label(label).Height(tabH).Gap(Sp5).AlignItems(mygoui.Stretch).Shrink(0)
-	var activeTab, bar mygoui.Element
+	var activeTab mygoui.Element
+	anyInteractive := list.Hovered()
 	list.Children(func() {
-		bar = mygoui.Box(c.Key(key + "-bar")).Absolute().Bottom(0).Left(0).Height(2).Radius(1).Background(tok.Accent).PassThrough()
 		for idx, text := range labels {
 			tab := parts.Tab(idx).Cursor(mygoui.CursorPointer).Height(tabH).Padding(0, 0).AlignItems(mygoui.Center).FocusRing(false)
+			if tab.Hovered() || tab.Focused() {
+				anyInteractive = true
+			}
 			color, weight := tok.Text2, 400
 			if idx == *selected {
 				color, weight, activeTab = tok.Text1, 550, tab
@@ -210,43 +164,100 @@ func UnderlineTabs(c *mygoui.Context, tok *Tokens, key, label string, selected *
 			})
 		}
 	})
-	syncHorizontalIndicator(c, horizontalIndicatorKey("tabs", key, labels), bar, list, activeTab)
-	if onChange != nil {
-		list.OnChange(onChange)
-	}
+	cacheKey := horizontalIndicatorKey("tabs", key, labels)
+	activeHandle := bindHorizontalIndicatorHandle(c, cacheKey, activeTab)
+	curSelected := *selected
+	accent := tok.Accent
+	fallbackBox, listBox := activeTab.Bounds(), list.Bounds()
+	list.DrawOver(func(p *mygoui.Painter, r mygoui.Rect) {
+		var activeBox mygoui.Rect
+		if activeHandle != nil {
+			activeBox = activeHandle.Bounds(c)
+		}
+		if activeBox.W <= 0 && fallbackBox.W > 0 {
+			activeBox = mygoui.Rect{X: r.X + (fallbackBox.X - listBox.X), Y: r.Y, W: fallbackBox.W, H: r.H}
+		}
+		if activeBox.W <= 0 {
+			return
+		}
+		x, w := stepHorizontalIndicator(c, p, cacheKey, curSelected, activeBox.X-r.X, activeBox.W, anyInteractive)
+		if w <= 0 {
+			return
+		}
+		p.Fill(mygoui.Rect{X: r.X + x, Y: r.Y + r.H - 2, W: w, H: 2}, accent, 1)
+	})
+	list.OnChange(func() {
+		if anyInteractive {
+			markHorizontalIndicatorInteractive(c, cacheKey)
+		}
+		if onChange != nil {
+			onChange()
+		}
+	})
 	return list
 }
 
 func Segmented(c *mygoui.Context, tok *Tokens, key, label string, selected *int, labels []string, onChange func()) mygoui.Element {
-	host := mygoui.Row(c.Key(key + "-host")).Radius(Radius).Background(tok.Fill2).AlignItems(mygoui.Start).Shrink(0)
-	var thumb, track, activeSeg mygoui.Element
-	host.Children(func() {
-		mygoui.Box(c.Key(key+"-bg")).Size(0, 0).Shrink(0).PassThrough().Children(func() {
-			thumb = mygoui.Box(c.Key(key+"-thumb")).Margin(Sp1, 0, 0, 0).Height(24).Radius(RadiusSmall).Background(tok.SegThumb).PassThrough()
-			if !tok.Dark {
-				thumb.Border(1, tok.Border)
+	parts := mygoui.SegmentedBase(c.Key(key), selected, len(labels))
+	track := parts.Track.Label(label).Padding(Sp1).Radius(Radius).Background(tok.Fill2).AlignItems(mygoui.Center).Shrink(0)
+	var activeSeg mygoui.Element
+	anyInteractive := track.Hovered()
+	track.Children(func() {
+		for idx, text := range labels {
+			seg := parts.Segment(idx).Cursor(mygoui.CursorPointer).Height(24).Padding(0, Sp3).Radius(RadiusSmall).Background(mygoui.Transparent).BorderWidth(0)
+			if seg.Hovered() || seg.Focused() {
+				anyInteractive = true
 			}
-		})
-		parts := mygoui.SegmentedBase(c.Key(key), selected, len(labels))
-		track = parts.Track.Label(label).Padding(Sp1).Radius(Radius).Background(mygoui.Transparent).AlignItems(mygoui.Center).Shrink(0)
-		track.Children(func() {
-			for idx, text := range labels {
-				seg := parts.Segment(idx).Cursor(mygoui.CursorPointer).Height(24).Padding(0, Sp3).Radius(RadiusSmall).Background(mygoui.Transparent).BorderWidth(0)
-				color, weight := tok.Text2, 400
-				if idx == *selected {
-					color, weight, activeSeg = tok.Text1, 500, seg
-				}
-				seg.Children(func() {
-					mygoui.Text(c, text).Font(FontUI).FontSize(FSFootnote).FontWeight(weight).TextColor(color).SingleLine()
-				})
+			color, weight := tok.Text2, 400
+			if idx == *selected {
+				color, weight, activeSeg = tok.Text1, 500, seg
 			}
-		})
+			seg.Children(func() {
+				mygoui.Text(c, text).Font(FontUI).FontSize(FSFootnote).FontWeight(weight).TextColor(color).SingleLine()
+			})
+		}
 	})
-	syncHorizontalIndicator(c, horizontalIndicatorKey("seg", key, labels), thumb, track, activeSeg)
-	if onChange != nil {
-		track.OnChange(onChange)
-	}
-	return host
+	cacheKey := horizontalIndicatorKey("seg", key, labels)
+	activeHandle := bindHorizontalIndicatorHandle(c, cacheKey, activeSeg)
+	curSelected := *selected
+	thumbBg, borderCol, dark := tok.SegThumb, tok.Border, tok.Dark
+	fallbackBox, trackBox := activeSeg.Bounds(), track.Bounds()
+	track.Draw(func(p *mygoui.Painter, r mygoui.Rect) {
+		var activeBox mygoui.Rect
+		if activeHandle != nil {
+			activeBox = activeHandle.Bounds(c)
+		}
+		if activeBox.W <= 0 && fallbackBox.W > 0 {
+			activeBox = mygoui.Rect{X: r.X + (fallbackBox.X - trackBox.X), Y: r.Y + Sp1, W: fallbackBox.W, H: fallbackBox.H}
+		}
+		if activeBox.W <= 0 {
+			return
+		}
+		x, w := stepHorizontalIndicator(c, p, cacheKey, curSelected, activeBox.X-r.X, activeBox.W, anyInteractive)
+		if w <= 0 {
+			return
+		}
+		thumbH := activeBox.H
+		thumbY := activeBox.Y
+		if thumbH <= 0 {
+			thumbH = 24
+			thumbY = r.Y + Sp1
+		}
+		rect := mygoui.Rect{X: r.X + x, Y: thumbY, W: w, H: thumbH}
+		p.Fill(rect, thumbBg, RadiusSmall)
+		if !dark {
+			p.Stroke(rect, borderCol, RadiusSmall, 1)
+		}
+	})
+	track.OnChange(func() {
+		if anyInteractive {
+			markHorizontalIndicatorInteractive(c, cacheKey)
+		}
+		if onChange != nil {
+			onChange()
+		}
+	})
+	return track
 }
 
 func StripInlineBackticks(s string) string { return strings.ReplaceAll(s, "`", "") }

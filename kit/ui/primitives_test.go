@@ -185,3 +185,88 @@ func TestSpringIndicatorAndBanners(t *testing.T) {
 	tt.Frame()
 	req(t, !tt.FramePending(), "SyncSpringIndicator kept requesting frames under ReduceMotion")
 }
+
+func TestSyncSpringIndicatorProgrammaticAndInteractiveSync(t *testing.T) {
+	// Reproduces 01-overview.png / 02-common-memory.png: programmatic or unfocused
+	// sidebar selection changes must move the pill to the active row on Frame 1
+	// rather than staying frozen one item behind.
+	tok := LightTokens()
+	pillColor := mygoui.RGB(94, 106, 210)
+	labels := []string{"总览", "通用记忆", "memlane"}
+	selected := 2
+	var lastY float32
+	anim := mygoui.Animation{Spring: mygoui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0}}
+
+	tt := mygoui.NewTester(func(c *mygoui.Context) {
+		mygoui.Column(c).Fill().Background(tok.Bg).Padding(Sp4).Children(func() {
+			var ind, host, active mygoui.Element
+			host = mygoui.Column(c.Key("sb-host")).Width(200).Children(func() {
+				mygoui.Box(c.Key("sb-bg")).Size(0, 0).Shrink(0).PassThrough().Children(func() {
+					ind = mygoui.Box(c.Key("sb-pill")).Width(200).Height(32).Radius(Radius).Background(pillColor).PassThrough()
+				})
+				for i, name := range labels {
+					idx := i
+					row := ListRow(c, tok, ListRowOptions{
+						Key:             "sb-row-" + name,
+						Title:           name,
+						Selected:        idx == selected,
+						IndicatorActive: true,
+						OnClick:         func() { selected = idx },
+					})
+					if idx == selected {
+						active = row
+					}
+				}
+			})
+			SyncSpringIndicator(c, ind, host, active, &lastY, SpringIndicatorOptions{
+				MatchWidth: true,
+				ClipToHost: true,
+				Animation:  &anim,
+			})
+		})
+	}, 300, 260)
+
+	// Settle initial mount on row 2 ("memlane").
+	tt.Frame()
+	rowRect := func(name string) mygoui.Rect {
+		r, ok := tt.Find(name)
+		reqf(t, ok, "missing sidebar row %q", name)
+		return r
+	}
+	pillProbe := func(r mygoui.Rect) mygoui.Rect {
+		// Right side of the 200px row (clear of text glyphs).
+		return mygoui.Rect{X: r.X + 140, Y: r.Y + 4, W: 40, H: max(4, r.H-8)}
+	}
+	r0, r1, r2 := rowRect("总览"), rowRect("通用记忆"), rowRect("memlane")
+	img := tt.Image()
+	reqf(t, countMatchingPixels(img, pillProbe(r2), pillColor, 15) > 50, "initial pill missing on memlane")
+	reqf(t, countMatchingPixels(img, pillProbe(r0), pillColor, 15) == 0, "unexpected initial pill on 总览")
+
+	// Programmatic switch 2 -> 0 (no pointer hover/focus): snaps on Frame 1!
+	selected = 0
+	tt.Frame()
+	req(t, !tt.FramePending(), "programmatic sidebar switch should snap immediately")
+	img = tt.Image()
+	reqf(t, countMatchingPixels(img, pillProbe(r0), pillColor, 15) > 50, "pill did not snap to 总览 on Frame 1")
+	reqf(t, countMatchingPixels(img, pillProbe(r2), pillColor, 15) == 0, "stale pill remained stuck on memlane")
+
+	// Programmatic switch 0 -> 1: snaps on Frame 1!
+	selected = 1
+	tt.Frame()
+	req(t, !tt.FramePending(), "second programmatic sidebar switch left pending frames")
+	img = tt.Image()
+	reqf(t, countMatchingPixels(img, pillProbe(r1), pillColor, 15) > 50, "pill did not snap to 通用记忆 on Frame 1")
+	reqf(t, countMatchingPixels(img, pillProbe(r0), pillColor, 15) == 0, "stale pill remained stuck on 总览")
+
+	// Interactive hover + click to row 2 ("memlane"): slides smoothly and settles at row 2.
+	tt.Move(r2.X+10, r2.Y+10)
+	tt.Frame()
+	req(t, tt.Click("memlane") == nil, "clicking memlane row failed")
+	req(t, selected == 2, "clicking memlane did not update selected")
+	req(t, tt.FramePending(), "interactive sidebar click did not start spring animation")
+	tt.Advance(time.Second)
+	req(t, !tt.FramePending(), "interactive sidebar slide did not settle")
+	img = tt.Image()
+	reqf(t, countMatchingPixels(img, pillProbe(r2), pillColor, 15) > 50, "settled pill missing on memlane")
+	reqf(t, countMatchingPixels(img, pillProbe(r1), pillColor, 15) == 0, "stale pill left on 通用记忆")
+}

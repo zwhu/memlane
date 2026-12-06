@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 
 	mygoui "github.com/egoist/mygo/ui"
@@ -146,6 +147,76 @@ func BuildMenu(m *mygoui.Menu, items []MenuItem) {
 			it.OnSelect()
 		}
 	}
+}
+
+// DropdownMenu renders a V4-styled anchored dropdown menu attached to anchor.
+// When alignEnd is true, the menu aligns its trailing edge with anchor's
+// trailing edge (AnchorBottomEnd -> AnchorTopEnd) so right-aligned triggers
+// near pane splitters stay inside their pane instead of overflowing rightward.
+func DropdownMenu(c *mygoui.Context, tok *Tokens, anchor mygoui.Element, key string, open *bool, alignEnd bool, items []MenuItem) {
+	if open == nil || !*open || len(items) == 0 {
+		return
+	}
+	hasCheck := false
+	for _, it := range items {
+		if it.Checked {
+			hasCheck = true
+			break
+		}
+	}
+	panel := mygoui.PopoverBase(keyedCtx(c, key), anchor, open, func(panel mygoui.Element) {
+		panel.Role(mygoui.RoleMenu).MinWidth(148).Margin(Sp1, 0, 0, 0).Padding(Sp1).
+			Radius(RadiusMenu).Background(tok.BgElevated).Border(1, tok.Border).
+			Shadow(0, 6, 20, 0, tok.ShadowLift).Transition(DialogTransition())
+		if alignEnd {
+			panel.AttachTo(anchor, mygoui.AnchorBottomEnd, mygoui.AnchorTopEnd)
+		} else {
+			panel.AttachTo(anchor, mygoui.AnchorBottomStart, mygoui.AnchorTopStart)
+		}
+		for idx, it := range items {
+			if it.Separator {
+				mygoui.Box(c).FillWidth().Height(1).Margin(Sp1, Sp2).Background(tok.Border).Shrink(0)
+				continue
+			}
+			item := it
+			row := mygoui.ButtonBase(c.Key(fmt.Sprintf("%s-item-%d", key, idx))).
+				Role(mygoui.RoleMenuItem).Label(item.Label).FillWidth().Height(28).
+				Padding(0, Sp2).Gap(Sp2).Radius(RadiusSmall).BorderWidth(0).
+				AlignItems(mygoui.Center).Justify(mygoui.Start).Disabled(item.Disabled)
+			if !item.Disabled {
+				row.Cursor(mygoui.CursorPointer).Background(HoverColor(row, "dm-bg", mygoui.Transparent, tok.Hover))
+			} else {
+				row.Background(mygoui.Transparent)
+			}
+			txtCol, weight := tok.Text1, 400
+			if item.Checked {
+				weight = 500
+			}
+			if item.Disabled {
+				txtCol = tok.Text4
+			}
+			row.Children(func() {
+				if hasCheck {
+					slot := mygoui.Box(c).Size(14, 14).Shrink(0).AlignItems(mygoui.Center).Justify(mygoui.Center)
+					if item.Checked {
+						slot.Children(func() {
+							mygoui.Icon(c, IconCheck).FontSize(12).TextColor(tok.Accent)
+						})
+					}
+				}
+				mygoui.Text(c, item.Label).Font(FontUI).FontSize(FSFootnote).FontWeight(weight).TextColor(txtCol).SingleLine()
+			})
+			if !item.Disabled {
+				row.OnClick(func() {
+					*open = false
+					if item.OnSelect != nil {
+						item.OnSelect()
+					}
+				})
+			}
+		}
+	})
+	_ = panel
 }
 
 type SelectOption struct{ Value, Label string }
