@@ -330,6 +330,10 @@ type CatalogItem struct {
 	AgentKind      string `json:"agent_kind,omitempty"`
 	ContentHash    string `json:"content_hash"`
 	PipelineStatus string `json:"pipeline_status"`
+	// MemoryKind is memories.kind as the gateway reports it: "memory" (distilled
+	// lesson), "direct" (saved via remember) or "common".
+	MemoryKind     string   `json:"memory_kind,omitempty"`
+	SourceEntryIDs []string `json:"source_entry_ids,omitempty"`
 }
 
 type KnowledgePageOptions struct {

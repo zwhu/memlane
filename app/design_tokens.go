@@ -3,6 +3,7 @@ package app
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -121,12 +122,32 @@ func (a *App) v4MarkdownOptions(size float32) *markdown.Options {
 		return opts
 	}
 	opts := kitui.MarkdownOptions(&tok.Tokens, size, a.md.CodeBlock)
+	// Wide tables wrap earlier (14em columns) so common 2–3 column tables fit the
+	// 680px reader instead of being cut at the right edge; wider ones still scroll.
+	opts.Theme.TableMaxColumn = 14
 	a.v4MD[key] = opts
 	return opts
 }
 
+func v4NeutralChip(c *ui.Context, label, tooltip string) ui.Element {
+	return kitui.CategoryChip(c, &tok.Tokens, label, orDefault(tooltip, label))
+}
+
+func isKnowledgeCategoryLabel(label string) bool {
+	for _, cat := range v4KnowledgeCategories {
+		if label == cat {
+			return true
+		}
+	}
+	return label == "未记录" || label == "直接保存" || strings.HasPrefix(label, "未识别分类")
+}
+
 func v4CategoryChip(c *ui.Context, label string) ui.Element {
-	return kitui.CategoryChip(c, &tok.Tokens, label, "记忆点分类："+label)
+	tip := label
+	if isKnowledgeCategoryLabel(label) {
+		tip = "记忆点分类：" + label
+	}
+	return kitui.CategoryChip(c, &tok.Tokens, label, tip)
 }
 func hoverCopyAction(c *ui.Context, row ui.Element, label string, fn func()) ui.Element {
 	return kitui.HoverCopyAction(c, &tok.Tokens, row, readingCopy, label, fn)

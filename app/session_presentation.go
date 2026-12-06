@@ -75,6 +75,40 @@ func sessionDisplaySummary(i Item) string {
 	return i.SessionSummary
 }
 
+// sessionCompactListSummary formats the raw-record row metadata concisely so it
+// fits between the "会话" tag and the timestamp in the 360px list pane without
+// truncating mid-word (e.g. "2 轮问答", "139 条轨迹", "4 轮 · 153 轨迹").
+func sessionCompactListSummary(i Item) string {
+	raw := strings.TrimSpace(i.SessionSummary)
+	if raw == "" {
+		return ""
+	}
+	compact := compactSessionCoverage(raw)
+	if i.Session != nil && i.Session.IsSubagent && sessionHasTopic(i) {
+		if role := subagentRoleLabel(i.Session); role != "" {
+			return role + " · " + compact
+		}
+	}
+	return compact
+}
+
+func compactSessionCoverage(summary string) string {
+	var qas, tools int
+	if n, err := fmt.Sscanf(summary, "已保存 %d 轮问答 · %d 条工具轨迹", &qas, &tools); err == nil && n == 2 {
+		switch {
+		case qas > 0 && tools == 0:
+			return fmt.Sprintf("%d 轮问答", qas)
+		case qas == 0 && tools > 0:
+			return fmt.Sprintf("%d 条轨迹", tools)
+		case qas == 0 && tools == 0:
+			return "暂无问答"
+		default:
+			return fmt.Sprintf("%d 轮 · %d 轨迹", qas, tools)
+		}
+	}
+	return summary
+}
+
 func sessionReadableParentTitle(i Item) string {
 	if sessionHasTopic(i) {
 		return strings.TrimSpace(i.Title)

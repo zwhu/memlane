@@ -189,6 +189,9 @@ func (a *App) projectTabs(c *ui.Context) {
 	}
 	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, []string{"记忆", "原始记录", "遗忘盒子", "图谱", "管理"}, func() {
 		a.projectUI.InfoOpen = false
+		if selected != 0 && a.page == "知识" && a.kind == "知识" {
+			a.clearInlineSource(a.state())
+		}
 		switch selected {
 		case 0:
 			a.switchProjectKind("知识")

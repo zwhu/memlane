@@ -45,7 +45,13 @@ func (a *App) StartEventStream() {
 		}
 	}
 	dispatchIfLive := func(fn func()) {
-		if ctx.Err() != nil || a.foregroundSilent.Load() {
+		if ctx.Err() != nil {
+			return
+		}
+		if a.foregroundSilent.Load() {
+			// Window is in the background: remember that something changed so the
+			// next activation refreshes instead of showing stale caches.
+			a.silentEventStale.Store(true)
 			return
 		}
 		update(func() {
@@ -165,6 +171,15 @@ func (a *App) handleGatewayEvent(ev api.GatewayEvent) {
 			}
 		}
 	case "queue_updated":
+		// Extraction progress changes the queue before/while new memories land;
+		// treat it as a hint that visible memory lists and overview may be stale.
+		a.overview.RefreshAt = time.Time{}
+		if a.page == "总览" {
+			a.refreshOverviewIfDue(now)
+		}
+		if a.eventMatchesCurrentProject(ev) {
+			a.refreshCurrentKnowledgeOrForgottenPane()
+		}
 		for _, ap := range a.access.Directory.Projects {
 			if (ev.ProjectID != "" && ap.ID == ev.ProjectID) ||
 				(ev.DatasetID != "" && api.SameDataset(ap.Dataset, ev.DatasetID)) ||
@@ -190,5 +205,19 @@ func (a *App) handleGatewayResync(_ api.EventResync) {
 	a.overview.RefreshAt = time.Time{}
 	a.RefreshProjectDirectory()
 	a.RefreshVisibleStatus(now)
+	a.refreshCurrentKnowledgeOrForgottenPane()
+}
+
+// refreshAfterSilentEvents runs once when a backgrounded window becomes active
+// again and gateway events were dropped meanwhile, so memory lists and the
+// overview never stay on the pre-background snapshot.
+func (a *App) refreshAfterSilentEvents() {
+	if !a.silentEventStale.Swap(false) {
+		return
+	}
+	a.overview.RefreshAt = time.Time{}
+	if a.page == "总览" && !a.overviewState.Loading {
+		a.refreshOverviewIfDue(time.Now())
+	}
 	a.refreshCurrentKnowledgeOrForgottenPane()
 }

@@ -158,7 +158,7 @@ func (a *App) renderSubagentCard(c *ui.Context, s *pane, parent, child Item) {
 				agentLogo(c, recentAgentIcon(child), 14)
 				kitui.AccentChip(c, &tok.Tokens, subagentBadgeLabel(child.Session), childIdentity)
 				if child.Session != nil && child.Session.NestingDepth > 1 {
-					v4CategoryChip(c, fmt.Sprintf("L%d", child.Session.NestingDepth))
+					v4NeutralChip(c, fmt.Sprintf("L%d", child.Session.NestingDepth), fmt.Sprintf("子会话嵌套层级：L%d", child.Session.NestingDepth))
 				}
 				ui.Spacer(c)
 				ui.Text(c, displayDate(child.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)

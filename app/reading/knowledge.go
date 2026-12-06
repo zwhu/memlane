@@ -119,11 +119,12 @@ func BasisFields(direct bool, meta map[string]any) []BasisField {
 	} else if kind == "state" && strings.HasPrefix(key, "footprint:") && len(key) > len("footprint:") {
 		fields = append(fields, BasisField{"分类规则", "功能现状：记录该功能当前涉及的实现范围。"})
 	}
-	why := value("why_learned")
-	if why == "" {
-		why = "未记录"
+	// Native distilled memories carry no accept-reason ledger; only show the
+	// learning context when the engine actually recorded one.
+	if why := value("why_learned"); why != "" {
+		fields = append(fields, BasisField{"学习情境", why})
 	}
-	return append(fields, BasisField{"学习情境", why}, BasisField{"具体接受理由", "未记录"})
+	return fields
 }
 
 func SourceCalendarDate(value string) (string, bool) {

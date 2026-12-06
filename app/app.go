@@ -126,6 +126,7 @@ type App struct {
 	foregroundSilent        atomic.Bool
 	eventStream             *eventStreamRunner
 	eventStreamActive       atomic.Bool
+	silentEventStale        atomic.Bool
 	settingsController      *settings.Controller
 	settingsCodeBusy        bool
 	trayCache               trayFlyoutCache

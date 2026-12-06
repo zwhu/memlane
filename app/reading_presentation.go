@@ -90,7 +90,11 @@ func presentKnowledge(d Document, raw string) Presentation {
 		if source, _ := d.Metadata["source"].(string); source != "" {
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"原始来源", source})
 		}
-		p.DisplayTitle = firstNonEmptyTrimmed(p.DisplayTitle, firstReadingSentence(raw), knowledgePlaceholder(documentDate(d)))
+		pageTitle := readableDocumentTitle(d)
+		p.DisplayTitle = firstNonEmptyTrimmed(pageTitle, firstReadingSentence(raw), knowledgePlaceholder(documentDate(d)))
+		if pageTitle != "" && documentDirectMemory(d) {
+			p.VisibleBody = stripDuplicateTitleHeading(raw, pageTitle)
+		}
 		return p
 	}
 	for _, key := range []string{"session_id", "lesson_type", "state_key"} {
@@ -98,7 +102,16 @@ func presentKnowledge(d Document, raw string) Presentation {
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{key, s})
 		}
 	}
-	if documentKnowledge(d) {
+	if documentKnowledge(d) && !legacyLessonWrapper(raw) {
+		// Native distilled memories store the plain statement; there is no
+		// Lesson-Type / session-learning wrapper to recognise or to complain about.
+		if pageTitle := readableDocumentTitle(d); pageTitle != "" {
+			p.VisibleBody = stripDuplicateTitleHeading(raw, pageTitle)
+		}
+		if source := uniqueLearningSession(d); source != "" {
+			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"来源会话 ID", source})
+		}
+	} else if documentKnowledge(d) {
 		source := uniqueLearningSession(d)
 		if source != "" {
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"来源会话 ID", source})
@@ -137,6 +150,52 @@ func presentKnowledge(d Document, raw string) Presentation {
 	}
 	p.DisplayTitle = orDefault(p.DisplayTitle, knowledgePlaceholder(documentDate(d)))
 	return p
+}
+
+// legacyLessonWrapper reports whether raw starts like the retired
+// "Lesson-Type / State-Key / # Session learning" wrapper. Only such bodies are
+// subject to wrapper validation; plain native statements never are.
+func legacyLessonWrapper(raw string) bool {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		return strings.HasPrefix(line, "Lesson-Type:") || strings.HasPrefix(line, "State-Key:") ||
+			strings.HasPrefix(line, "# Session learning (session ") || strings.HasPrefix(line, "## Session learning")
+	}
+	return false
+}
+
+// stripDuplicateTitleHeading drops a leading `# H1` line that merely repeats the
+// page title, so the title is not rendered twice. Other bodies are returned as is.
+func stripDuplicateTitleHeading(body, title string) string {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return body
+	}
+	lines := strings.SplitAfter(body, "\n")
+	n := 0
+	for n < len(lines) && strings.TrimSpace(lines[n]) == "" {
+		n++
+	}
+	if n >= len(lines) {
+		return body
+	}
+	first := strings.TrimSpace(lines[n])
+	heading, ok := strings.CutPrefix(first, "# ")
+	if !ok {
+		return body
+	}
+	heading = strings.TrimSpace(strings.TrimRight(heading, "#"))
+	if heading != title && !(strings.HasSuffix(title, "…") && strings.HasPrefix(heading, strings.TrimSuffix(title, "…"))) {
+		return body
+	}
+	n++
+	for n < len(lines) && strings.TrimSpace(lines[n]) == "" {
+		n++
+	}
+	return strings.Join(lines[n:], "")
 }
 
 func readingSourceLabel(i Item) string {

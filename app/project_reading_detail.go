@@ -287,7 +287,7 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 			homeText(c, status, homeBody).SingleLine()
 			if i.Session != nil {
 				if label := codexAuxiliaryLabel(i.Session.AuxiliaryKind); label != "" {
-					v4CategoryChip(c, label)
+					v4NeutralChip(c, label, "记录类型："+label)
 				}
 			}
 			hoverCopyAction(c, row, "复制内容", func() { c.WriteClipboard(sessionCopyBody(s, *i)); a.copyFeedback("内容") }).Disabled(!(i.BodyLoaded || i.Detail != nil || i.Preview != ""))
@@ -365,7 +365,7 @@ func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 			}
 			kitui.OutlineButton(c, &tok.Tokens, label, nil, func() { a.projectUI.InfoOpen = false; a.source(s) }).Disabled(loadingSource)
 		})
-	} else if i.Kind == "知识" {
+	} else if lessonWithoutSource(*i) {
 		homeText(c, "官方未提供可定位的会话出处", homeMeta).Margin(sp3, 0, 0, 0)
 	}
 }
@@ -415,5 +415,5 @@ func (a *App) contentInformation(c *ui.Context, anchor ui.Element, i Item) {
 				})
 			}
 		})
-	}).Modal().Role(ui.RoleDialog).Width(360).Height(min(float32(400), h-160, float32(64+44*len(nonEmpty)))).Padding(0).Transition(projectOverlayMotion())
+	}).Modal().Role(ui.RoleDialog).Width(360).Height(min(float32(460), max(float32(160), h-120), float32(72+56*len(nonEmpty)))).Padding(0).Transition(projectOverlayMotion())
 }
