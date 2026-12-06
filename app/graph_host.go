@@ -15,27 +15,21 @@ import (
 )
 
 type (
-	GraphHost         = appgraph.Host
-	graphLoad         = appgraph.LoadResult
-	graphPendingState struct{}
+	GraphHost = appgraph.Host
+	graphLoad = appgraph.LoadResult
 )
 
 func RegisterGraph(dir string) (*GraphHost, error)     { return appgraph.Register(dir) }
 func RegisterGraphFS(assets fs.FS) (*GraphHost, error) { return appgraph.RegisterFS(assets) }
 
-var embeddedGraph = sync.OnceValues(func() (fs.FS, error) {
-	return fs.Sub(memlane.RuntimeAssets, "web/official-graph/dist")
-})
+var embeddedGraph = sync.OnceValues(func() (fs.FS, error) { return fs.Sub(memlane.RuntimeAssets, "web/official-graph/dist") })
 
 func (a *App) initGraph(dir string) {
 	assets, _ := embeddedGraph()
 	a.graphController.Controller = appgraph.New(appgraph.Deps{
-		Shell:            a.shellContext(),
-		AssetsDir:        dir,
-		EmbeddedAssets:   assets,
+		Shell: a.shellContext(), AssetsDir: dir, EmbeddedAssets: assets,
 		HasControl:       func() bool { return a.Config.ProjectControl != nil },
-		OnOpenNodeSource: a.graphSource,
-		OnWindowClosed:   a.startupDeferred.stopAllTimers,
+		OnOpenNodeSource: a.graphSource, OnWindowClosed: a.startupDeferred.stopAllTimers,
 		OnRenderError: func(err error) {
 			if a.page == "图谱" {
 				a.graphController.Error = err.Error()
@@ -47,17 +41,16 @@ func (a *App) initGraph(dir string) {
 func (a *App) configureGraphTransport() {
 	g := &a.graphController.Controller
 	g.ClientFactory = nil
-	if a.Update == nil {
+	control, ok := a.accessClient()
+	if a.Update == nil || !ok {
 		return
 	}
 	client := a.Client
-	if control, ok := a.accessClient(); ok {
-		g.ClientFactory = func() (*api.Client, error) {
-			if _, err := readingIdentity(Client{Config: client.Config}); err != nil {
-				return nil, err
-			}
-			return newAppAPIClient(control)
+	g.ClientFactory = func() (*api.Client, error) {
+		if _, err := readingIdentity(Client{Config: client.Config}); err != nil {
+			return nil, err
 		}
+		return newAppAPIClient(control)
 	}
 }
 

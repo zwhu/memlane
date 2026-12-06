@@ -37,9 +37,6 @@ func compactWorkspacePath(path string) string {
 	return path
 }
 
-// syncProjectCreateAgentAccess is kept as a no-op for settings_wiring.go; new projects use default policy.
-func (a *App) syncProjectCreateAgentAccess() {}
-
 func (a *App) setProjectCreateFolder(path string) {
 	s := &a.projectCreate
 	s.Folder, s.Message = filepath.Clean(path), ""
@@ -89,22 +86,20 @@ func (a *App) loadProjectSuggestions() {
 		known := map[string]bool{}
 		for _, p := range registered {
 			for _, alias := range p.Aliases {
-				if clean := filepath.Clean(strings.TrimSpace(alias)); clean != "" && filepath.IsAbs(clean) {
+				if clean := filepath.Clean(strings.TrimSpace(alias)); filepath.IsAbs(clean) {
 					known[clean] = true
 				}
 			}
 		}
 		var workspaces []DiscoveredWorkspace
 		for _, w := range wsRows {
-			clean := filepath.Clean(strings.TrimSpace(w.Path))
-			if wsErr != nil || clean == "" || !filepath.IsAbs(clean) || known[clean] {
-				continue
+			if clean := filepath.Clean(strings.TrimSpace(w.Path)); wsErr == nil && filepath.IsAbs(clean) && !known[clean] {
+				w.Path = clean
+				if strings.TrimSpace(w.Name) == "" {
+					w.Name = filepath.Base(clean)
+				}
+				workspaces = append(workspaces, w)
 			}
-			w.Path = clean
-			if strings.TrimSpace(w.Name) == "" {
-				w.Name = filepath.Base(clean)
-			}
-			workspaces = append(workspaces, w)
 		}
 		a.Update(func() {
 			if request != s.SuggestionRequest || a.Config.ProjectControl == nil || *a.Config.ProjectControl != client.Config {
@@ -119,8 +114,7 @@ func (a *App) loadProjectSuggestions() {
 }
 
 func (a *App) quickAddDiscoveredWorkspace(w DiscoveredWorkspace) {
-	s := &a.projectCreate
-	clean := filepath.Clean(strings.TrimSpace(w.Path))
+	s, clean := &a.projectCreate, filepath.Clean(strings.TrimSpace(w.Path))
 	if s.Saving || !a.access.Loaded || a.access.Busy || clean == "" || !filepath.IsAbs(clean) {
 		return
 	}
@@ -137,8 +131,7 @@ func (a *App) selectProjectFolder() {
 	if s.TargetProject != "" || s.Saving || a.ChooseProjectFolder == nil {
 		return
 	}
-	path, err := a.ChooseProjectFolder()
-	if err != nil {
+	if path, err := a.ChooseProjectFolder(); err != nil {
 		s.Message = "暂时无法打开文件夹选择器"
 	} else if path != "" {
 		a.setProjectCreateFolder(path)
@@ -162,11 +155,9 @@ func (a *App) submitProjectCreation() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 125*time.Second)
 		defer cancel()
-		var (
-			project   AccessProject
-			directory AccessDirectory
-			err       error
-		)
+		var project AccessProject
+		var directory AccessDirectory
+		var err error
 		if target != "" {
 			project, err = client.rename(ctx, revision, target, name)
 		} else {
@@ -189,30 +180,25 @@ func (a *App) submitProjectCreation() {
 				a.RefreshProjectDirectory()
 				return
 			}
-			a.finishProjectCreation(directory, project.ID)
+			a.applyAccessDirectory(directory)
+			if project.ID == "" {
+				s.Message = "保存失败，请重试。"
+				return
+			}
+			editing := s.TargetProject != ""
+			*s = projectCreateState{Request: s.Request, SuggestionRequest: s.SuggestionRequest + 1}
+			if editing {
+				return
+			}
+			for index, p := range a.Config.Projects {
+				if p.ID == project.ID {
+					a.navigate("知识", index)
+					return
+				}
+			}
+			s.Message = fmt.Sprintf("项目 %s 已创建", project.ID)
 		})
 	}()
-}
-
-func (a *App) finishProjectCreation(directory AccessDirectory, id string) {
-	s := &a.projectCreate
-	a.applyAccessDirectory(directory)
-	if id == "" {
-		s.Message = "保存失败，请重试。"
-		return
-	}
-	editing := s.TargetProject != ""
-	*s = projectCreateState{Request: s.Request, SuggestionRequest: s.SuggestionRequest + 1}
-	if editing {
-		return
-	}
-	for index, p := range a.Config.Projects {
-		if p.ID == id {
-			a.navigate("知识", index)
-			return
-		}
-	}
-	s.Message = fmt.Sprintf("项目 %s 已创建", id)
 }
 
 func (a *App) acceptProjectFolderDrop(paths []string) {
@@ -260,8 +246,7 @@ func (a *App) discoveredWorkspaceSection(c *ui.Context, title string, workspaces
 	kitui.Group(c, &tok.Tokens, title, "", nil, func() {
 		for _, ws := range workspaces {
 			kitui.Row(c, &tok.Tokens, kitui.RowOptions{
-				Key: "discovered-ws-" + ws.Path, Title: ws.Name, Desc: discoveredWorkspaceSummary(ws),
-				HideChevron: true, Disabled: s.Saving,
+				Key: "discovered-ws-" + ws.Path, Title: ws.Name, Desc: discoveredWorkspaceSummary(ws), HideChevron: true, Disabled: s.Saving,
 				Leading: func() {
 					if kind, _, ok := resolveAgentBrand(ws.AgentKind, ws.AgentID); ok {
 						agentLogo(c, agentBrandIcon(kind), 18).Shrink(0)

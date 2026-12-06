@@ -44,7 +44,11 @@ func TestProjectQueueUsesOfficialPendingDocumentsAndPreservesSummaryErrors(t *te
 	a.client.HTTP = server.client
 	proj, ctrl := AccessProject{ID: "p", Dataset: "ds"}, readingControlConfig(t, server.URL)
 	fetch := func() projectQueueFetchResult {
-		return fetchProjectQueue(context.Background(), proj, a.client, ctrl, false)
+		var pc ProjectControlClient
+		if ctrl != nil {
+			pc = ProjectControlClient{Config: *ctrl, HTTP: a.client.HTTP}
+		}
+		return fetchProjectQueue(context.Background(), proj, a.client, pc, ctrl != nil, false)
 	}
 	res := fetch()
 	requiref(t, !(res.err != nil || res.inbox == nil || res.inbox.InboxPending != 1), "official pending document was lost: %+v", res)
@@ -115,7 +119,7 @@ func TestProjectQueueApplyReadErrorsAndRecovery(t *testing.T) {
 
 func TestProjectQueueApplyAuthorizationFences(t *testing.T) {
 	p := AccessProject{ID: "one", Dataset: "ds-1"}
-	q := &ProjectQueueState{Request: 7, Loading: true, Activity: []overviewEvent{{Key: "existing"}}, Documents: []Item{{ID: "private"}}}
+	q := &ProjectQueueState{Request: 7, Loading: true, Documents: []Item{{ID: "private"}}}
 	other := &ProjectQueueState{Documents: []Item{{ID: "other"}}}
 	a := newTestHost(Config{}, nil)
 	a.authVersion = 3
@@ -125,7 +129,7 @@ func TestProjectQueueApplyAuthorizationFences(t *testing.T) {
 	require(t, !(!q.Loading || a.authVersion != 3 || len(q.Documents) != 1), "stale request crossed the request fence")
 	// A current request's authorization denial must win over any stale epoch.
 	a.applyProjectQueueResult(q, p, 7, 2, 0, "", denied)
-	require(t, !(a.authVersion != 4 || q.Loading || q.Request != 8 || q.Documents != nil || q.Activity != nil || q.DocumentError != "内容路径受限，无法读取" || len(other.Documents) != 1), "authorization denial failed to withdraw only the affected dataset")
+	require(t, !(a.authVersion != 4 || q.Loading || q.Request != 8 || q.Documents != nil || q.DocumentError != "内容路径受限，无法读取" || len(other.Documents) != 1), "authorization denial failed to withdraw only the affected dataset")
 }
 
 func TestProjectInboxShowsFailureAndRetriesThroughGateway(t *testing.T) {
@@ -185,70 +189,6 @@ func TestProjectInboxShowsFailureAndRetriesThroughGateway(t *testing.T) {
 	require(t, !(!q.InboxRetryBusy || q.InboxRetryError != ""), "another retry did not clear the previous retry error")
 	drainAndFrame(t, tt, updates, func() bool { return !q.InboxRetryBusy && !q.Loading })
 	requiref(t, !(len(retryCalls) != 2 || q.InboxPending != 5 || q.InboxFailed != 0 || q.LastError != "" || q.InboxRetryError != "" || tt.HasText(reason) || tt.HasText("一键重试")), "successful retry did not refresh the failure row: pending=%d failed=%d texts=%v", q.InboxPending, q.InboxFailed, tt.Texts())
-}
-
-func TestProjectInboxReconciliationShowsOnlyItsOwnTimeout(t *testing.T) {
-	a, q := projectQueueFixture()
-	p := a.access.Directory.Projects[0]
-	q.ExtractionUnconfirmed = 2
-	q.InboxFailed = 0
-	a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
-	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/capabilities":
-			fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p":
-			fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox":{"extraction_unconfirmed":2,"extraction_checked":1,"extraction_checked_archived":1}}`)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/projects/p/reconcile-extractions" && r.URL.RawQuery == "":
-			w.WriteHeader(http.StatusGatewayTimeout)
-			fmt.Fprint(w, `{"error":"engine_timeout","message":"engine request timed out"}`)
-		default:
-			t.Errorf("unexpected reconciliation request %s %s", r.Method, r.URL)
-		}
-	})}
-	updates := make(chan func(), 10)
-	a.dispatch = func(fn func()) { updates <- fn }
-	tt := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
-	clickAndDrain(t, tt, updates, "核对提炼结果", func() bool { return !q.InboxRetryBusy && !q.Loading })
-	if q.InboxRetryError != "" || tt.HasText("最近采集失败") || tt.HasText("一键重试") ||
-		!tt.HasText("读取引擎回执超时，原结果仍待核对。") || q.ExtractionChecked != 1 ||
-		!tt.HasText("已核对 1 条，原文均已保存，未找到对应的提炼回执。") {
-		t.Fatalf("unexpected reconciliation display %v", tt.Texts())
-	}
-}
-
-func TestProjectInboxSuccessfulReconciliationRefreshesRowsWithoutErrors(t *testing.T) {
-	for name, response := range map[string]string{
-		"no_receipt": `{"project_id":"p","retried_count":0,"item_ids":[]}`,
-		"partial":    `{"project_id":"p","retried_count":1,"item_ids":["checked"],"partial":true}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			a, q := projectQueueFixture()
-			p := a.access.Directory.Projects[0]
-			q.ExtractionUnconfirmed, q.InboxFailed = 2, 0
-			a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
-			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/api/projects/p/reconcile-extractions":
-					fmt.Fprint(w, response)
-				case "/api/projects/p":
-					fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox":{"extraction_unconfirmed":1,"extraction_checked":1,"extraction_checked_archived":1}}`)
-				case "/api/capabilities":
-					fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
-				default:
-					http.NotFound(w, r)
-				}
-			})}
-			updates := make(chan func(), 10)
-			a.dispatch = func(fn func()) { updates <- fn }
-			tt := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
-			clickAndDrain(t, tt, updates, "核对提炼结果", func() bool { return !q.InboxRetryBusy && !q.Loading })
-			requiref(t, !(q.ExtractionUnconfirmed != 1 || q.ExtractionCheckError != "" || !tt.HasText("有 1 条消息缺少提炼回执") || !tt.HasText("已核对，原文已保存，未找到这条记录的提炼回执。")), "partial update did not refresh remaining rows: %v", tt.Texts())
-			q.ExtractionUnconfirmed, q.ExtractionChecked, q.ExtractionCheckedArchived = 2, 2, 2
-			tt.Frame()
-			requiref(t, !(!tt.HasText("有 2 条消息缺少提炼回执") || !tt.HasText("已核对 2 条，原文均已保存，未找到对应的提炼回执。")), "checked records did not show their archived source: %v", tt.Texts())
-		})
-	}
 }
 
 func TestProjectQueueActiveInboxTightensNextIntervalAndVisibleStatusRefreshesOpenProject(t *testing.T) {
@@ -723,9 +663,6 @@ func TestMonitorAndHookMessagesShowUnknownTimes(t *testing.T) {
 	if got := captureSavedTip(AgentConnection{Capture: &AgentCaptureState{State: "healthy"}}); got != "最近采集：时间未知" {
 		t.Fatal(got)
 	}
-	if got, _ := formatServiceLogLine("failed with Bearer [REDACTED]"); got != "时间未知 · failed with Bearer [REDACTED]" {
-		t.Fatal(got)
-	}
 }
 
 func TestEngineInternalErrorFormattingAvoidsUnavailableCopy(t *testing.T) {
@@ -809,7 +746,7 @@ func TestProjectExtractionReminderDismissal(t *testing.T) {
 					t.Fatalf("only the newly arrived reminder should remain: %v", tt.Texts())
 				}
 			default:
-				requiref(t, !(q.ExtractionUnconfirmed != 22 || q.hasExtractionReminder() || tt.HasText("忽略本次提醒") || tt.HasText("核对提炼结果") || tt.HasText("有 22 条消息缺少提炼回执")), "dismissed reminder returned after refresh: %v", tt.Texts())
+				requiref(t, !(q.hasExtractionReminder() || tt.HasText("忽略本次提醒") || tt.HasText("核对提炼结果") || tt.HasText("有 22 条消息缺少提炼回执")), "dismissed reminder returned after refresh: %v", tt.Texts())
 			}
 		})
 	}

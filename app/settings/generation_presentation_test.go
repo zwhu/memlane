@@ -23,7 +23,7 @@ func TestGenerationCardsSeparateBridgeAndGroupProviderModels(t *testing.T) {
 		AgentBridges:  map[string]GenerationProfile{"codex": {Mode: "agent_bridge", BridgeKind: "codex"}},
 		AgentDefaults: map[string]AgentModelDefaults{"codex": {Model: "session-model", ReasoningEffort: "medium", ServiceTier: "fast"}},
 	}
-	tt := ui.NewTester(func(c *ui.Context) { a.generationProfileCards(c) }, 1200, 820)
+	tt := ui.NewTester(func(c *ui.Context) { a.generationProfileRows(c) }, 1200, 820)
 	assertHasText(t, tt, "Codex CLI", "session-model / medium / fast")
 	require(t, !(tt.HasText("obsolete-model") || tt.HasText("当前模型 · session-model / medium / fast")), "bridge rendered as a fixed model")
 	require(t, !(tt.HasText("Ollama")), "inactive provider form rendered alongside bridge")
@@ -68,7 +68,7 @@ func TestProviderRadioKeepsConfigurationAndDeletionIndependent(t *testing.T) {
 	s := &a.integrations
 	s.Loaded, s.GenerationLoaded, s.Generation = true, true, g
 	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.generationConfigurationFor(c, false, true) })
+		ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) })
 	}, 1200, 820)
 	if _, visible := tt.Find("切换"); visible || s.ProviderChoiceID != "" {
 		t.Fatalf("active provider should be the default radio without a switch button: %v", tt.Texts())
@@ -101,55 +101,46 @@ func TestProviderRadioKeepsConfigurationAndDeletionIndependent(t *testing.T) {
 	}
 }
 
-func TestProviderFirstSetupKeepsExplicitCandidateSelection(t *testing.T) {
+func TestProviderFirstSetupUsesUnifiedDialogAndExplicitChoice(t *testing.T) {
 	a := newTestHost(Config{}, nil)
 	a.initialSetup = true
 	g := providerChoiceFixture()
 	g.Active = nil
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g}
 	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.generationConfigurationFor(c, true, true) })
+		ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) })
 	}, 1200, 820)
+	clickProjectUI(t, tt, "选择模型：candidate-api")
+	requiref(t, !(a.integrations.ProviderChoiceID != "candidate-api" || !tt.HasText("启用")), "first setup lost explicit candidate selection: %v", tt.Texts())
 	clickProjectUI(t, tt, "配置模型：candidate-api")
-	requiref(t, !(a.integrations.ProfileID != "candidate-api" || !tt.HasText("启用") || !tt.HasText("供应商协议")), "first setup lost explicit candidate selection and setup controls: %v", tt.Texts())
-	if _, visible := tt.Find("选择模型：candidate-api"); visible || a.integrations.ProviderChoiceID != "" || a.integrations.Generation.Active != nil {
-		t.Fatal("regular provider radio leaked into first setup")
-	}
+	requiref(t, !(a.integrations.ProfileID != "candidate-api" || !a.integrations.GenerationProviderDialog || !tt.HasText("供应商协议")), "first setup did not open unified provider dialog: %v", tt.Texts())
 }
 
-func TestProcessingSourcesKeepDraftsAndDoNotEnableWhileConfiguring(t *testing.T) {
-	for _, toolGraph := range []bool{false, true} {
-		a := newTestHost(Config{}, nil)
-		active := &GenerationRef{ID: "codex", Revision: 1}
-		a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
-		a.integrations.Generation = GenerationDirectory{Active: active,
-			Profiles: map[string][]GenerationRow{
-				"codex":    {{Revision: 1, Profile: GenerationProfile{Mode: "agent_bridge", BridgeKind: "codex", Model: "native"}}},
-				"provider": {{Revision: 1, Digest: "p", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Endpoint: "http://localhost:11434", Model: "target"}}},
-			}, AgentBridges: map[string]GenerationProfile{"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "native"}},
-			Validations: map[string]GenerationValidation{"p": {Digest: "p", Status: "passed", Plain: true, Schema: true, Quality: true}},
-		}
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Column(c).Fill().Children(func() {
-				a.generationConfigurationFor(c, true, true)
-				if toolGraph {
-					a.globalToolGraphSettings(c)
-				}
-			})
-		}, 1200, 820)
-		clickProjectUI(t, tt, "直接调用模型 API")
-		require(t, !(a.integrations.Generation.Active != active || !tt.HasText("供应商协议")), "configuration source switched runtime or hid fields")
-		a.integrations.Model = "private-draft-model"
-		a.integrations.APIKey = "unsaved-key"
-		a.integrations.Temperature = "0"
-		clickProjectUI(t, tt, "用本机 Agent CLI 提炼")
-		require(t, !(a.integrations.DraftMode != "agent_bridge" || a.integrations.APIKey != "" || a.integrations.Generation.Active != active), "Provider draft leaked into Agent")
-		clickProjectUI(t, tt, "直接调用模型 API")
-		require(t, !(a.integrations.Model != "private-draft-model" || a.integrations.APIKey != "unsaved-key" || a.integrations.Temperature != "0" || a.integrations.Generation.Active != active), "source switch discarded draft or changed active")
-		require(t, !(a.integrations.cleanSaved()), "unsaved candidate considered eligible to enable")
-		clickProjectUI(t, tt, "取消修改")
-		require(t, !(a.integrations.Model != "target" || a.integrations.APIKey != "" || a.integrations.Generation.Active != active), "discard did not restore saved candidate")
+func TestProcessingSourcesDoNotEnableWhileConfiguring(t *testing.T) {
+	a := newTestHost(Config{}, nil)
+	active := &GenerationRef{ID: "codex", Revision: 1}
+	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
+	a.integrations.Generation = GenerationDirectory{Active: active,
+		Profiles: map[string][]GenerationRow{
+			"codex":    {{Revision: 1, Profile: GenerationProfile{Mode: "agent_bridge", BridgeKind: "codex", Model: "native"}}},
+			"provider": {{Revision: 1, Digest: "p", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Endpoint: "http://localhost:11434", Model: "target"}}},
+		}, AgentBridges: map[string]GenerationProfile{"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "native"}},
+		Validations: map[string]GenerationValidation{"p": {Digest: "p", Status: "passed", Plain: true, Schema: true, Quality: true}},
 	}
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() {
+			a.generationConfiguration(c)
+			a.globalToolGraphSettings(c)
+		})
+	}, 1200, 820)
+	clickProjectUI(t, tt, "直接调用模型 API")
+	require(t, a.integrations.Generation.Active == active && a.integrations.DraftMode == "provider", "source switch changed active runtime")
+	clickProjectUI(t, tt, "配置模型：provider")
+	require(t, tt.HasText("供应商协议"), "provider dialog did not open")
+	a.integrations.Model, a.integrations.APIKey, a.integrations.Temperature = "private-draft-model", "unsaved-key", "0"
+	require(t, !a.integrations.cleanSaved(), "unsaved candidate considered eligible to enable")
+	clickProjectUI(t, tt, "取消修改")
+	require(t, !(a.integrations.Model != "target" || a.integrations.APIKey != "" || a.integrations.Generation.Active != active), "discard did not restore saved candidate")
 }
 
 func TestProcessingAgentChoiceShowsAvailabilityAndValidationSeparately(t *testing.T) {
@@ -170,7 +161,7 @@ func TestProcessingAgentChoiceShowsAvailabilityAndValidationSeparately(t *testin
 		},
 	}}
 	a.chooseGenerationSource("agent_bridge")
-	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationWorkspaceFor(c, false, true) }) }, 1200, 820)
+	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) }) }, 1200, 820)
 	requiref(t, tt.HasText("未检测到 CLI"), "unavailable Agent CLI missing status: %v", tt.Texts())
 	requiref(t, !(tt.HasText("未验证") || tt.HasText("已验证") || tt.HasText("验证（会消耗额度）")), "regular Settings Agent CLI list should not clutter with validation badges: %v", tt.Texts())
 	clickProjectUI(t, tt, "配置模型：agent-pi")
@@ -259,7 +250,7 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 	a.chooseGenerationSource("agent_bridge")
 
 	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.generationConfigurationFor(c, false, true) })
+		ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) })
 	}, 1200, 820)
 	if _, visible := tt.Find("切换"); visible || s.AgentChoiceID != "" {
 		t.Fatalf("active row should be the initial selection: %v", tt.Texts())
@@ -312,25 +303,16 @@ func TestGenerationAgentBridgeRoundTripKeepsKindProviderAndValidationIdentity(t 
 	}
 }
 
-func TestAgentBridgeEditorUsesReadOnlyNativeDefaultAndRefreshesSnapshot(t *testing.T) {
+func TestAgentBridgeFollowDraftTracksNativeDefaultSnapshot(t *testing.T) {
 	for _, kind := range []string{"codex", "pi", "traex"} {
 		t.Run(kind, func(t *testing.T) {
 			a := newTestHost(Config{}, nil)
 			a.integrations = IntegrationState{Editor: true, Loaded: true, DraftMode: "agent_bridge", BridgeKind: kind, Model: "obsolete-saved-model", ProfileID: "new", Generation: GenerationDirectory{AgentBridges: map[string]GenerationProfile{kind: {Mode: "agent_bridge", BridgeKind: kind, Model: "native-current", BridgeProvider: "deepseek"}}}}
-			tt := ui.NewTester(func(c *ui.Context) { a.generationEditorContent(c) }, 1200, 820)
-			require(t, !(!tt.HasText("native-current") || !tt.HasText("Agent 当前模型")), "native default missing")
-			if _, ok := tt.Find("处理模型 ID"); ok {
-				t.Fatal("Agent model can still be manually overridden")
-			}
-			if _, ok := tt.Find("pi已有供应商"); ok {
-				t.Fatal("pi provider can still be overridden")
-			}
 			require(t, a.integrations.draftProfile().Model == "native-current", "save reused old model")
 			profile := a.integrations.Generation.AgentBridges[kind]
 			profile.Model = "native-next"
 			a.integrations.Generation.AgentBridges[kind] = profile
-			tt.Frame()
-			require(t, !(!tt.HasText("native-next") || a.integrations.draftProfile().Model != "native-next"), "Agent default change was not reflected")
+			require(t, a.integrations.draftProfile().Model == "native-next", "Agent default change was not reflected")
 		})
 	}
 }
@@ -364,7 +346,7 @@ func TestGeminiProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g,
 		Connections: ConnectionsDirectory{Connections: []AgentConnection{{Kind: "codex", Status: "configured_pending_new_session"}, {Kind: "antigravity", Status: "configured_pending_new_session"}}}}
 	a.chooseGenerationSource("agent_bridge")
-	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationWorkspaceFor(c, false, true) }) }, 1200, 820)
+	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) }) }, 1200, 820)
 	clickProjectUI(t, tt, "Gemini CLI")
 	if _, visible := tt.Find("配置模型：agent-antigravity"); visible {
 		clickProjectUI(t, tt, "配置模型：agent-antigravity")
@@ -382,14 +364,6 @@ func TestGeminiProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
 	a.integrations.Generation.AgentBridges = nil
 	tt.Frame()
 	requiref(t, !(!tt.HasText("Gemini CLI") || !tt.HasText("使用中") || tt.HasText("切换")), "historical active Gemini was hidden or could be selected: %v", tt.Texts())
-
-	a.initialSetup = true
-	a.integrations.Generation.AgentBridges = map[string]GenerationProfile{"antigravity": legacy}
-	setup := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.generationWorkspaceFor(c, true, true) })
-	}, 1200, 820)
-	clickProjectUI(t, setup, "配置模型：agent-antigravity")
-	require(t, a.integrations.BridgeKind == "antigravity", "first setup lost its existing Gemini option")
 }
 
 func TestGenerationParameterDraftLabelsSavedValidation(t *testing.T) {

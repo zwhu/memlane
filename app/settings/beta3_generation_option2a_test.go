@@ -23,7 +23,7 @@ func beta3ControlConfig(t *testing.T, root string) *ProjectControlConfig {
 func beta3GenerationTester(a *testHost) *ui.Tester {
 	return ui.NewTester(func(c *ui.Context) {
 		applyAppearance(a.effectiveDark(c.Theme().Dark))
-		ui.Themed(c, homeTheme).Fill().Padding(24).Children(func() { a.generationWorkspaceFor(c, true, true) })
+		ui.Themed(c, homeTheme).Fill().Padding(24).Children(func() { a.generationConfiguration(c) })
 	}, 1200, 820)
 }
 
@@ -34,9 +34,11 @@ func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndActivate(t *testing.
 	row := GenerationRow{Revision: 1, Profile: profile, Digest: strings.Repeat("a", 64)}
 	directory := GenerationDirectory{Revision: 5, AgentBridges: map[string]GenerationProfile{"codex": profile}}
 	var saved, validated, activated atomic.Int32
-	receipt := GenerationValidation{Digest: row.Digest, RegisteredRevision: 7, Status: "passed", Plain: true, Schema: true, Quality: true}
+	receipt := GenerationValidation{Digest: row.Digest, Reference: &ref, RegisteredRevision: 7, Status: "passed", Plain: true, Schema: true, Quality: true}
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/generation/agent-models":
+			writeJSON(w, map[string]any{"models": []agentModelOption{{Model: "codex-model"}}})
 		case r.Method == "PUT" && r.URL.Path == "/api/generation/profiles/"+ref.ID:
 			saved.Add(1)
 			writeJSON(w, map[string]any{"result": ref})
@@ -74,24 +76,14 @@ func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndActivate(t *testing.
 	a.dispatch = func(fn func()) { updates <- fn }
 	a.initialSetup, a.environment.RuntimeStarted = true, true
 	s := &a.integrations
-	s.Loaded, s.Generation = true, directory
-	a.newGenerationProfile("agent_bridge")
+	s.Loaded, s.GenerationLoaded, s.Generation = true, true, directory
+	a.chooseGenerationSource("agent_bridge")
 	tt := beta3GenerationTester(a)
-	clickProjectUI(t, tt, "配置模型："+ref.ID)
+	clickAndDrain(t, tt, updates, "配置模型："+ref.ID, func() bool { return !s.AgentModelPicker.Loading })
 	require(t, !(s.ProfileID != ref.ID || s.BridgeKind != "codex" || !s.availableProcessingBridge("codex")), "CLI was not selectable independently of capture")
-	s.GenerationAgentApply = true
-	clickProjectUI(t, tt, "保存配置")
-	drainReading(t, updates, func() bool { return !s.Busy })
-	require(t, !(saved.Load() != 1 || validated.Load() != 0 || activated.Load() != 0 || !s.cleanSaved() || s.GenerationAgentApply), "save did more than persist the draft")
 	require(t, !a.generationCanUse(&ref), "unvalidated bridge can be used")
-	tt.Frame()
-	clickProjectUI(t, tt, "验证（会消耗额度）")
-	drainReading(t, updates, func() bool { return s.Validation.Status == "passed" && !s.Loading })
-	require(t, !(validated.Load() != 1 || activated.Load() != 0 || !a.generationCanUse(&ref)), "verification did not publish eligibility")
-	tt.Frame()
-	clickProjectUI(t, tt, "启用")
-	drainReading(t, updates, func() bool { return !s.Busy })
-	require(t, !(activated.Load() != 1 || s.Generation.Active == nil || *s.Generation.Active != ref), "activate did not activate validated profile")
+	clickAndDrain(t, tt, updates, "验证并启用", func() bool { return !s.Busy && s.Generation.Active != nil && *s.Generation.Active == ref })
+	require(t, !(saved.Load() != 1 || validated.Load() != 1 || activated.Load() != 1), "expected explicit save, validate, and activate sequence")
 }
 
 func TestBeta3EmptyProcessingCLIGuideActions(t *testing.T) {
@@ -110,6 +102,7 @@ func TestBeta3EmptyProcessingCLIGuideActions(t *testing.T) {
 	})}
 	updates := make(chan func(), 8)
 	a.dispatch = func(fn func()) { updates <- fn }
+	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
 	a.integrations.Connections.Connections = []AgentConnection{{Kind: "trae_ide", Detected: true}}
 	a.chooseGenerationSource("agent_bridge")
 	var docs string
@@ -132,7 +125,7 @@ func TestBeta3EmptyProcessingCLIGuideActions(t *testing.T) {
 	prompt := tt.Clipboard()
 	requiref(t, !(prompt != agentTakeoverInstallCLIPrompt("TRAE CN") || !strings.Contains(prompt, "记忆") || strings.Contains(prompt, "知识") || strings.Contains(prompt, "xattr")), "incorrect takeover prompt: %q", prompt)
 	a.integrations.Connections.Connections = []AgentConnection{{Kind: "codex", Status: "configured_pending_new_session"}}
-	require(t, !(a.integrations.availableProcessingBridge("codex") || a.integrations.hasAvailableProcessingBridge()), "a capture connection was mistaken for a usable processing CLI")
+	require(t, !(a.integrations.availableProcessingBridge("codex") || len(a.integrations.Generation.AgentBridges) > 0), "a capture connection was mistaken for a usable processing CLI")
 	tt.Frame()
 	require(t, tt.HasText("未检测到可用于记忆提炼的本地 CLI 工具"), "an unavailable capture-connected CLI hid the installation guide")
 	clickProjectUI(t, tt, "改用模型 API / Ollama")
@@ -153,7 +146,7 @@ func TestBeta3UnconfiguredProcessingCLIGuide(t *testing.T) {
 			s.Loaded, s.GenerationLoaded = true, true
 			requireNoErr(t, json.Unmarshal([]byte(`{"detected_processing_clis":["codex","pi","traex","opencode"]}`), &s.Generation))
 			a.chooseGenerationSource("agent_bridge")
-			require(t, a.hasDetectedProcessingCLI() && a.isDetectedProcessingCLI("codex") && a.isDetectedProcessingCLI("pi") && a.isDetectedProcessingCLI("traex") && !a.isDetectedProcessingCLI("opencode"), "unexpected detected processing CLIs")
+			require(t, a.isDetectedProcessingCLI("codex") && a.isDetectedProcessingCLI("pi") && a.isDetectedProcessingCLI("traex") && !a.isDetectedProcessingCLI("opencode"), "unexpected detected processing CLIs")
 			guide := beta3GenerationTester(a)
 			requiref(t, guide.HasText(heading) && guide.HasText("Codex") && guide.HasText("pi") && guide.HasText("TRAE CLI") && guide.HasText("已登录，重新检测"), "missing unconfigured CLI guide: %v", guide.Texts())
 			s.Generation.AgentBridges = map[string]GenerationProfile{"pi": {}}
@@ -161,7 +154,7 @@ func TestBeta3UnconfiguredProcessingCLIGuide(t *testing.T) {
 			requiref(t, !(len(unconfigured) != 2 || unconfigured[0].Kind != "codex" || unconfigured[1].Kind != "traex"), "available bridge was not filtered in recommendation order: %+v", unconfigured)
 			s.Generation = GenerationDirectory{}
 			requireNoErr(t, json.Unmarshal([]byte(`{"detected_processing_clis":[]}`), &s.Generation))
-			require(t, !a.hasDetectedProcessingCLI(), "explicit empty detected_processing_clis should report none")
+			require(t, !a.isDetectedProcessingCLI("codex"), "explicit empty detected_processing_clis should report none")
 		})
 	}
 }
@@ -189,7 +182,7 @@ func TestBeta3GenerationRefreshKeepsCLIWhenConnectionsFail(t *testing.T) {
 	a.chooseGenerationSource("agent_bridge")
 	a.RefreshIntegrations()
 	drainReading(t, updates, func() bool { return !s.Loading })
-	requiref(t, !(!s.Loaded || s.Generation.Revision != 12 || s.Connections.Revision != 4 || s.Selected == nil || s.ItemMessages == nil || s.Error == "" || !s.availableProcessingBridge("codex")), "partial refresh did not commit generation: %+v", s)
+	requiref(t, !(!s.Loaded || s.Generation.Revision != 12 || s.Connections.Revision != 4 || s.Error == "" || !s.availableProcessingBridge("codex")), "partial refresh did not commit generation: %+v", s)
 	tt := beta3GenerationTester(a)
 	requiref(t, !(!tt.HasText("Codex CLI") || tt.HasText("未检测到可用于记忆提炼的本地 CLI 工具")), "available CLI missing from generation settings: %v", tt.Texts())
 	connections := ui.NewTester(func(c *ui.Context) { a.agentConnectionSettings(c) }, 1200, 820)
@@ -217,7 +210,7 @@ func TestBeta3GenerationLoadFailureWithConnectionsReady(t *testing.T) {
 	a.RefreshIntegrations()
 	drainReading(t, updates, func() bool { return !s.Loading })
 	requiref(t, !(!s.Loaded || !s.ConnectionsLoaded || s.Connections.Revision != 5 || s.generationReady() || s.GenerationError == "" || s.Error != s.GenerationError), "connection success hid generation load failure: %+v", s)
-	tt := ui.NewTester(func(c *ui.Context) { a.generationConfigurationFor(c, true, true) }, 1200, 820)
+	tt := ui.NewTester(func(c *ui.Context) { a.generationConfiguration(c) }, 1200, 820)
 	requiref(t, !(!tt.HasText("记忆提炼配置尚未载入") || !tt.HasText(s.GenerationError) || !tt.HasText("读取记忆提炼配置")), "unexpected first-load generation UI: %v", tt.Texts())
 }
 
@@ -234,6 +227,6 @@ func TestBeta3ConnectionRefreshDoesNotLoadGeneration(t *testing.T) {
 	a.RefreshConnections()
 	drainReading(t, updates, func() bool { return !s.Loading })
 	requiref(t, !(!s.ConnectionsLoaded || s.Connections.Revision != 5 || s.GenerationLoaded || s.generationReady()), "connection refresh changed generation readiness: %+v", s)
-	tt := ui.NewTester(func(c *ui.Context) { a.generationConfigurationFor(c, true, true) }, 1200, 820)
+	tt := ui.NewTester(func(c *ui.Context) { a.generationConfiguration(c) }, 1200, 820)
 	requiref(t, tt.HasText("记忆提炼配置尚未载入"), "connection refresh rendered the wrong generation state: %v", tt.Texts())
 }

@@ -2,7 +2,6 @@ package settings
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/internal/controlplane"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -19,82 +19,89 @@ const (
 	projectQueueActiveInterval = 5 * time.Second
 )
 
+type inboxSnapshot struct {
+	InboxPending, InboxProcessing, InboxFailed  int
+	FilteredCount                               int
+	CatalogPublishPending, CatalogPublishFailed int
+	ExtractionReminder                          *api.ExtractionReminder
+	LastError, LastErrorAt, InboxRetryError     string
+	ExtractionDismissError                      string
+	CatalogPublishError, CatalogPublishErrorAt  string
+	RecentFailures                              []api.InboxFailure
+	RecentFiltered                              []api.CaptureFilterEvent
+	ShowFailureTech, ShowFilteredDetails        bool
+	inboxLoaded                                 bool
+}
+
 type ProjectQueueState struct {
-	InboxPending, InboxProcessing, InboxFailed int
-	ExtractionUnconfirmed                      int
-	ExtractionChecked                          int
-	ExtractionCheckedArchived                  int
-	ExtractionReminder                         *api.ExtractionReminder
-	LastError, LastErrorAt                     string
-	RecentFailures                             []api.InboxFailure
-	CatalogPublishPending                      int
-	CatalogPublishFailed                       int
-	CatalogPublishError, CatalogPublishErrorAt string
-	FilteredCount                              int
-	RecentFiltered                             []api.CaptureFilterEvent
-	ShowFailureTech, ShowFilteredDetails       bool
-	inboxLoaded, InboxRetryBusy                bool
-	InboxRetryError                            string
-	ExtractionCheckError                       string
-	ExtractionDismissError                     string
-	inboxRevision                              uint64
-	KnowledgeCatalogVersion                    string
-	PendingDocumentsCount                      int
-	StateVersion                               uint64
-	Scroll                                     ui.ScrollState
-	Activity                                   []overviewEvent
-	ActivityError                              string
-	Loading, Loaded                            bool
-	Request                                    uint64
-	Next                                       time.Time
-	Documents                                  []Item
-	DocumentError                              string
-	Offset                                     int
-	AutoCapture                                *bool
-	AutoCaptureVersion                         int64
-	AutoCaptureBusy                            bool
-	AutoCaptureError                           string
-	AutoCaptureUpdatedAt, AutoCaptureReason    string
-	AutoCaptureActor                           string
+	inboxSnapshot
+	PendingDocumentsCount                  int
+	KnowledgeCatalogVersion, DocumentError string
+	AutoCaptureError, AutoCaptureUpdatedAt string
+	AutoCaptureReason, AutoCaptureActor    string
+	Activity                               []api.ActivityEvent
+	Documents                              []Item
+	InboxRetryBusy, Loading, Loaded        bool
+	AutoCapture                            *bool
+	AutoCaptureVersion                     int64
+	AutoCaptureBusy                        bool
+	inboxRevision, StateVersion, Request   uint64
+	Next                                   time.Time
+	Scroll                                 ui.ScrollState
 }
 
 func (q *ProjectQueueState) hasExtractionReminder() bool {
-	if q.ExtractionReminder != nil {
-		return q.ExtractionReminder.Count > 0
-	}
-	return q.ExtractionUnconfirmed > 0
+	return q.ExtractionReminder != nil && q.ExtractionReminder.Count > 0
 }
-
 func (q *ProjectQueueState) projectAutoCapture(p AccessProject) bool {
 	if q.AutoCapture != nil && (p.AutoCapture == nil || q.AutoCaptureVersion >= p.AutoCaptureVersion) {
 		return *q.AutoCapture
 	}
 	return p.AutoCapture == nil || *p.AutoCapture
 }
-
 func (q *ProjectQueueState) applyAutoCaptureMeta(enabled *bool, version int64, updatedAt, actor, reason string) {
 	if enabled != nil && version >= q.AutoCaptureVersion {
 		q.AutoCapture, q.AutoCaptureVersion = enabled, version
 		q.AutoCaptureUpdatedAt, q.AutoCaptureActor, q.AutoCaptureReason = updatedAt, actor, reason
 	}
 }
-
 func (q *ProjectQueueState) autoCaptureStatus(p AccessProject) (string, string, string) {
 	updatedAt, actor, reason := p.AutoCaptureUpdatedAt, p.AutoCaptureActor, p.AutoCaptureReason
-	if q.AutoCapture != nil && (p.AutoCapture == nil || q.AutoCaptureVersion > p.AutoCaptureVersion ||
-		(q.AutoCaptureVersion == p.AutoCaptureVersion && q.AutoCaptureUpdatedAt != "")) {
+	if q.AutoCapture != nil && (p.AutoCapture == nil || q.AutoCaptureVersion > p.AutoCaptureVersion || (q.AutoCaptureVersion == p.AutoCaptureVersion && q.AutoCaptureUpdatedAt != "")) {
 		updatedAt, actor, reason = q.AutoCaptureUpdatedAt, q.AutoCaptureActor, q.AutoCaptureReason
 	}
 	return formatAutoCaptureStatus(q.projectAutoCapture(p), updatedAt, actor, reason)
 }
+func formatAutoCaptureStatus(enabled bool, updatedAt, actor, reason string) (string, string, string) {
+	ts := formatEventTimeLocal(updatedAt)
+	if enabled {
+		return "自动采集已开启 · 正常", ternary(ts != unknownEventTime, "开启于 "+ts+" · ", "") + "新会话将自动采集并异步提炼记忆。", "ok"
+	}
+	why := ternary(actor == "system", "由系统暂停", ternary(reason == "user_disabled" || actor == "user", "由用户关闭", "原因未记录"))
+	return "自动采集已关闭", fmt.Sprintf("自动采集已暂停 · %s · %s；关闭期间的新会话不会自动采集，开启右侧开关可恢复。", ts, why), "neutral"
+}
 
-func (q *ProjectQueueState) clearInboxStatus() {
-	q.InboxPending, q.InboxProcessing, q.InboxFailed, q.LastError, q.InboxRetryError = 0, 0, 0, "", ""
-	q.LastErrorAt, q.RecentFailures, q.ExtractionUnconfirmed = "", nil, 0
-	q.ExtractionChecked, q.ExtractionCheckedArchived, q.ExtractionCheckError, q.ExtractionDismissError = 0, 0, "", ""
-	q.ExtractionReminder = nil
-	q.CatalogPublishPending, q.CatalogPublishFailed, q.CatalogPublishError, q.CatalogPublishErrorAt = 0, 0, "", ""
-	q.FilteredCount, q.RecentFiltered, q.inboxLoaded, q.ShowFailureTech, q.ShowFilteredDetails = 0, nil, false, false, false
+func formatInboxFailureUI(rawErr, lastErrorAt string, recent []api.InboxFailure) (headline, detail, tech string) {
+	headline, detail = readableFailure(rawErr, "采集记录暂未处理完成"), "点击右侧「一键重试」重新处理，或展开技术详情排查。"
+	var diag []string
+	if len(recent) > 0 {
+		f0 := recent[0]
+		headline, lastErrorAt, detail = firstNonEmptyText(f0.Summary, headline), firstNonEmptyText(lastErrorAt, f0.LastErrorAt), firstNonEmptyText(f0.NextAction, detail)
+		for _, f := range recent {
+			attempt := ternary(f.ExtractAttemptID != "", "\n提炼尝试 "+f.ExtractAttemptID+ternary(f.ExtractFailedPhase != "", " · "+f.ExtractFailedPhase, ""), "")
+			t := controlplane.RedactSecretText(f.LastError)
+			if f.ErrorCode != "" && !strings.Contains(t, f.ErrorCode) {
+				t = f.ErrorCode + " · " + t
+			}
+			diag = append(diag, fmt.Sprintf("%s · 尝试 %d 次 · %s%s\n%s", f.ID, f.Attempts, formatEventTimeLocal(f.LastErrorAt), attempt, t))
+		}
+	} else if rawErr != "" {
+		if strings.Contains(rawErr, "official_extract_failed") {
+			headline = "记忆提炼失败，原因未记录"
+		}
+		diag = append(diag, controlplane.RedactSecretText(rawErr))
+	}
+	return headline, formatEventTimeLocal(lastErrorAt) + " · " + detail, strings.Join(diag, "\n\n")
 }
 
 func resetProjectQueue(q *ProjectQueueState) {
@@ -120,7 +127,6 @@ func (a *Controller) ProjectQueue(p AccessProject) *ProjectQueueState {
 	setMap(&a.access.Queues, key, q)
 	return q
 }
-func (a *Controller) projectQueueStateFor(p AccessProject) *ProjectQueueState { return a.ProjectQueue(p) }
 
 func (a *Controller) projectQueue(p AccessProject) *ProjectQueueState {
 	q := a.ProjectQueue(p)
@@ -142,22 +148,18 @@ func (a *Controller) LoadProjectQueue(q *ProjectQueueState, p AccessProject) {
 	}
 	q.Loading = true
 	q.Request++
-	req, authEpoch, inboxRev, baseIdentity := q.Request, a.authEpoch(), q.inboxRevision, a.cachedBaseReadingIdentity()
+	req, authEpoch, inboxRev, baseID := q.Request, a.authEpoch(), q.inboxRevision, a.cachedBaseReadingIdentity()
 	q.Next = time.Now().Add(ternary(q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0, projectQueueActiveInterval, projectQueueIdleInterval))
-	var control *ProjectControlConfig
-	if ctrl, ok := a.accessClient(); ok {
-		cfg := ctrl.Config
-		control = &cfg
-	}
-	client, setupOnly := a.client, a.isSetupOnlyRuntime()
+	ctrl, hasCtrl := a.accessClient()
+	client, setupOnly := a.client, a.config.GenerationSetupOnly
 	a.goTimeout(45*time.Second, func(ctx context.Context) func() {
-		res := fetchProjectQueue(ctx, p, client, control, setupOnly)
-		return func() { a.applyProjectQueueResult(q, p, req, authEpoch, inboxRev, baseIdentity, res) }
+		res := fetchProjectQueue(ctx, p, client, ctrl, hasCtrl, setupOnly)
+		return func() { a.applyProjectQueueResult(q, p, req, authEpoch, inboxRev, baseID, res) }
 	})
 }
 
-func fetchProjectQueue(ctx context.Context, p AccessProject, client Client, control *ProjectControlConfig, setupOnly bool) projectQueueFetchResult {
-	if control == nil {
+func fetchProjectQueue(ctx context.Context, p AccessProject, client Client, ctrl ProjectControlClient, hasCtrl, setupOnly bool) projectQueueFetchResult {
+	if !hasCtrl {
 		return projectQueueFetchResult{err: fmt.Errorf("控制面服务不可用，请确认服务已启动")}
 	}
 	if setupOnly {
@@ -166,260 +168,184 @@ func fetchProjectQueue(ctx context.Context, p AccessProject, client Client, cont
 	if _, _, err := readingIdentityPair(client); err != nil {
 		return projectQueueFetchResult{err: err, authDenied: readingAuthDenied(err)}
 	}
-	apiCl, err := api.NewClient(api.Config{
-		BaseURL: control.URL, ManagementTokenFile: control.ManagementTokenFile, HTTPClient: client.HTTP,
-	})
+	apiCl, err := ctrl.apiClient()
 	if err != nil {
 		return projectQueueFetchResult{err: err}
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	inbox, err := apiCl.GetProject(callCtx, p.ID)
+	view, err := apiCl.GetProject(callCtx, p.ID)
 	if err != nil {
 		var apiErr *api.APIError
-		denied := readingAuthDenied(err) || IsControlErrorCode(err, 503, "reading_contract_mismatch") ||
-			(errors.As(err, &apiErr) && (apiErr.IsUnauthorized() || apiErr.IsForbidden()))
-		return projectQueueFetchResult{err: err, authDenied: denied}
+		return projectQueueFetchResult{err: err, authDenied: readingAuthDenied(err) || IsControlErrorCode(err, 503, "reading_contract_mismatch") || (errors.As(err, &apiErr) && (apiErr.IsUnauthorized() || apiErr.IsForbidden()))}
 	}
-	if inbox.ID != p.ID || inbox.DatasetID != p.Dataset {
+	if view.ID != p.ID || view.DatasetID != p.Dataset {
 		return projectQueueFetchResult{err: errors.New("inbox response does not match the requested project and dataset")}
 	}
-	return projectQueueFetchResult{inbox: &inbox}
+	return projectQueueFetchResult{inbox: &view}
 }
 
-func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProject, request, authEpoch, inboxRevision uint64, baseIdentity string, res projectQueueFetchResult) {
-	if request != q.Request {
+func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProject, req, authEpoch, inboxRev uint64, baseID string, res projectQueueFetchResult) {
+	if req != q.Request {
 		return
 	}
 	q.Loading = false
 	if res.authDenied {
-		q.clearInboxStatus()
-		q.DocumentError, q.Activity = ControlUserError(res.err), nil
+		q.inboxSnapshot, q.DocumentError, q.Activity = inboxSnapshot{}, ControlUserError(res.err), nil
 		a.invalidateReading(p.Dataset)
 		return
 	}
 	if authEpoch != a.authEpoch() {
 		return
 	}
-	if _, current, _ := readingIdentityPair(Client{Config: a.client.Config}); baseIdentity != current {
-		q.clearInboxStatus()
-		q.Documents, q.Loaded = nil, false
+	if _, current, _ := readingIdentityPair(Client{Config: a.client.Config}); baseID != current {
+		q.inboxSnapshot, q.Documents, q.Loaded = inboxSnapshot{}, nil, false
 		return
 	}
-	if res.inbox != nil && res.inbox.AutoCaptureVersion > 0 {
-		ac := res.inbox.AutoCapture
-		q.applyAutoCaptureMeta(&ac, int64(res.inbox.AutoCaptureVersion), res.inbox.AutoCaptureUpdatedAt, res.inbox.AutoCaptureActor, res.inbox.AutoCaptureReason)
-	}
-	if res.inbox != nil && inboxRevision == q.inboxRevision {
-		in := res.inbox
-		q.InboxPending, q.InboxProcessing, q.InboxFailed = in.InboxPending, max(in.InboxProcessing, in.Inbox.Processing), in.InboxFailed
-		q.ExtractionReminder = in.Inbox.ExtractionReminder
-		if q.ExtractionReminder == nil || q.ExtractionReminder.Count == 0 {
-			q.ExtractionDismissError = ""
+	if inbox := res.inbox; inbox != nil {
+		if inbox.AutoCaptureVersion > 0 {
+			ac := inbox.AutoCapture
+			q.applyAutoCaptureMeta(&ac, int64(inbox.AutoCaptureVersion), inbox.AutoCaptureUpdatedAt, inbox.AutoCaptureActor, inbox.AutoCaptureReason)
 		}
-		q.ExtractionUnconfirmed, q.ExtractionChecked, q.ExtractionCheckedArchived = in.Inbox.ExtractionUnconfirmed, in.Inbox.ExtractionChecked, in.Inbox.ExtractionCheckedArchived
-		if q.ExtractionUnconfirmed == 0 {
-			q.ExtractionCheckError = ""
-		}
-		q.LastError, q.LastErrorAt, q.RecentFailures = in.LastError, in.LastErrorAt, in.Inbox.RecentFailures
-		q.CatalogPublishPending, q.CatalogPublishFailed, q.CatalogPublishError, q.CatalogPublishErrorAt = in.Inbox.CatalogPublishPending, in.Inbox.CatalogPublishFailed, in.Inbox.CatalogPublishError, in.Inbox.CatalogPublishErrorAt
-		q.FilteredCount, q.RecentFiltered, q.inboxLoaded = max(in.FilteredCount, in.Inbox.FilteredCount), in.RecentFiltered, true
-		if len(q.RecentFiltered) == 0 {
-			q.RecentFiltered = in.Inbox.RecentFiltered
-		}
-		if len(q.RecentFiltered) <= 1 {
-			q.ShowFilteredDetails = false
-		}
-		if q.InboxFailed == 0 && q.LastError == "" && q.CatalogPublishFailed == 0 {
-			q.InboxRetryError, q.ShowFailureTech = "", false
+		if inboxRev == q.inboxRevision {
+			q.InboxPending, q.InboxProcessing, q.InboxFailed = inbox.InboxPending, max(inbox.InboxProcessing, inbox.Inbox.Processing), inbox.InboxFailed
+			q.ExtractionReminder, q.LastError, q.LastErrorAt, q.RecentFailures = inbox.Inbox.ExtractionReminder, inbox.LastError, inbox.LastErrorAt, inbox.Inbox.RecentFailures
+			q.CatalogPublishPending, q.CatalogPublishFailed, q.CatalogPublishError, q.CatalogPublishErrorAt = inbox.Inbox.CatalogPublishPending, inbox.Inbox.CatalogPublishFailed, inbox.Inbox.CatalogPublishError, inbox.Inbox.CatalogPublishErrorAt
+			q.FilteredCount, q.RecentFiltered, q.inboxLoaded = max(inbox.FilteredCount, inbox.Inbox.FilteredCount), inbox.RecentFiltered, true
+			if len(q.RecentFiltered) == 0 {
+				q.RecentFiltered = inbox.Inbox.RecentFiltered
+			}
+			if !q.hasExtractionReminder() {
+				q.ExtractionDismissError = ""
+			}
+			q.ShowFilteredDetails = q.ShowFilteredDetails && len(q.RecentFiltered) > 1
+			if q.InboxFailed == 0 && q.LastError == "" && q.CatalogPublishFailed == 0 {
+				q.InboxRetryError, q.ShowFailureTech = "", false
+			}
 		}
 	}
-	q.Loaded, q.ActivityError, q.Activity = true, "", nil
-	if res.err != nil {
-		q.DocumentError = "提炼状态暂时无法读取"
-	} else {
-		q.DocumentError = ""
-		if res.inbox != nil && res.inbox.CatalogVersion != "" {
-			q.KnowledgeCatalogVersion = res.inbox.CatalogVersion
-		}
-	}
+	q.Loaded, q.Activity, q.DocumentError = true, nil, ternary(res.err != nil, "提炼状态暂时无法读取", "")
 	if q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0 {
-		if activeNext := time.Now().Add(projectQueueActiveInterval); q.Next.IsZero() || q.Next.After(activeNext) {
-			q.Next = activeNext
+		if next := time.Now().Add(projectQueueActiveInterval); q.Next.IsZero() || q.Next.After(next) {
+			q.Next = next
 		}
 	}
 	q.StateVersion++
 	if res.err == nil && res.inbox != nil && res.inbox.CatalogVersion != "" {
-		a.handleKnowledgeCatalogVersionChanged(p.ID, p.Dataset, q.KnowledgeCatalogVersion)
+		q.KnowledgeCatalogVersion = res.inbox.CatalogVersion
+		if a.host.KnowledgeCatalogChanged != nil {
+			a.host.KnowledgeCatalogChanged(p.ID, p.Dataset, q.KnowledgeCatalogVersion)
+		}
 	}
-	if inboxRevision != q.inboxRevision {
+	if inboxRev != q.inboxRevision {
 		a.LoadProjectQueue(q, p)
 	}
 }
 
-// --- Inbox & auto-capture mutations ---
-
-type projectInboxAction int
-
-const (
-	retryInboxFailures projectInboxAction = iota
-	reconcileInboxExtractions
-	dismissExtractionReminder
-)
-
 func (a *Controller) RetryProjectInbox(q *ProjectQueueState, p AccessProject) {
-	a.runProjectInboxAction(q, p, retryInboxFailures, "")
-}
-func (a *Controller) ReconcileProjectInbox(q *ProjectQueueState, p AccessProject) {
-	a.runProjectInboxAction(q, p, reconcileInboxExtractions, "")
+	a.runProjectInboxAction(q, p, false, "")
 }
 
-func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject, action projectInboxAction, fingerprint string) {
+func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject, dismiss bool, fingerprint string) {
 	control, ok := a.accessClient()
-	if !ok || a.isSetupOnlyRuntime() || q.InboxRetryBusy || a.access.Busy || !a.canDispatch() {
+	if !ok || a.config.GenerationSetupOnly || q.InboxRetryBusy || a.access.Busy || !a.canDispatch() || (dismiss && fingerprint == "") {
 		return
 	}
-	message := &q.InboxRetryError
-	switch action {
-	case reconcileInboxExtractions:
-		message = &q.ExtractionCheckError
-	case dismissExtractionReminder:
-		if fingerprint == "" {
-			return
-		}
-		message = &q.ExtractionDismissError
-	}
+	msg := ternary(dismiss, &q.ExtractionDismissError, &q.InboxRetryError)
 	identity, baseIdentity, err := readingIdentityPair(a.client)
 	if err != nil {
-		*message = "读取身份暂不可用"
+		*msg = "读取身份暂不可用"
 		return
 	}
-	q.InboxRetryBusy, *message = true, ""
-	authEpoch := a.authEpoch()
-	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		client, err := api.NewClient(api.Config{
-			BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile, HTTPClient: control.HTTP,
-		})
-		var resp api.RetryProjectResponse
-		if err == nil {
-			switch action {
-			case reconcileInboxExtractions:
-				resp, err = client.ReconcileProjectExtractions(ctx, p.ID)
-			case dismissExtractionReminder:
-				err = client.DismissProjectExtractionReminder(ctx, p.ID, fingerprint)
-			case retryInboxFailures:
-				resp, err = client.RetryProjectFailures(ctx, p.ID)
-			}
+	q.InboxRetryBusy, *msg = true, ""
+	authEpoch, resp := a.authEpoch(), api.RetryProjectResponse{}
+	a.runControl(15*time.Second, control, func(ctx context.Context, client *api.Client) error {
+		if dismiss {
+			return client.DismissProjectExtractionReminder(ctx, p.ID, fingerprint)
 		}
-		return func() {
-			q.InboxRetryBusy = false
-			cur, ok := a.accessClient()
-			curID, curBase, idErr := readingIdentityPair(a.client)
-			if !ok || cur.Config != control.Config || idErr != nil || curBase != baseIdentity ||
-				curID != identity || a.authEpoch() != authEpoch || a.isSetupOnlyRuntime() {
-				return
+		var err error
+		resp, err = client.RetryProjectFailures(ctx, p.ID)
+		return err
+	}, func(err error) {
+		q.InboxRetryBusy = false
+		cur, ok := a.accessClient()
+		curID, curBase, idErr := readingIdentityPair(a.client)
+		if !ok || cur.Config != control.Config || idErr != nil || curBase != baseIdentity || curID != identity || a.authEpoch() != authEpoch || a.config.GenerationSetupOnly {
+			return
+		}
+		if err != nil {
+			var rejected *api.APIError
+			code := ""
+			if errors.As(err, &rejected) && rejected != nil {
+				code = rejected.Code
 			}
-			if err != nil {
-				*message = projectInboxActionError(action, err)
-			} else if action == dismissExtractionReminder && q.ExtractionReminder != nil && q.ExtractionReminder.Fingerprint == fingerprint {
-				q.ExtractionReminder = &api.ExtractionReminder{}
-			} else if resp.Partial && action == retryInboxFailures {
-				*message = "部分失败项已重新排队，其余项目请刷新后重试。"
-			}
-			q.inboxRevision++
-			q.Next = time.Time{}
-			if !q.Loading && !a.access.Busy {
-				a.LoadProjectQueue(q, p)
-			}
+			*msg = ternary(dismiss,
+				ternary(code == "extraction_reminder_changed", "提醒内容已变化，请查看刷新后的提醒。", "暂时无法忽略这次提醒，请稍后再试。"),
+				firstNonEmptyText(map[string]string{"engine_timeout": "请求引擎超时，请稍后重试。", "engine_unavailable": "采集服务暂不可用，请稍后重试。"}[code], "重试未确认，请刷新后查看队列。"))
+		} else if dismiss && q.ExtractionReminder != nil && q.ExtractionReminder.Fingerprint == fingerprint {
+			q.ExtractionReminder = &api.ExtractionReminder{}
+		} else if !dismiss && resp.Partial {
+			*msg = "部分失败项已重新排队，其余项目请刷新后重试。"
+		}
+		q.inboxRevision++
+		q.Next = time.Time{}
+		if !q.Loading && !a.access.Busy {
+			a.LoadProjectQueue(q, p)
 		}
 	})
-}
-
-func projectInboxActionError(action projectInboxAction, err error) string {
-	var rejected *api.APIError
-	code := ""
-	if errors.As(err, &rejected) && rejected != nil {
-		code = rejected.Code
-	}
-	switch action {
-	case dismissExtractionReminder:
-		return ternary(code == "extraction_reminder_changed", "提醒内容已变化，请查看刷新后的提醒。", "暂时无法忽略这次提醒，请稍后再试。")
-	case reconcileInboxExtractions:
-		return ternary(code == "engine_timeout", "读取引擎回执超时，原结果仍待核对。", "暂时无法核对提炼结果，请稍后再核对。")
-	default:
-		return firstNonEmptyText(map[string]string{
-			"engine_timeout":     "请求引擎超时，请稍后重试。",
-			"engine_unavailable": "采集服务暂不可用，请稍后重试。",
-		}[code], "重试未确认，请刷新后查看队列。")
-	}
 }
 
 func (a *Controller) changeProjectAutoCapture(q *ProjectQueueState, p AccessProject, enabled bool) {
-	client, ok := a.accessClient()
-	if !ok || a.isSetupOnlyRuntime() || !a.canDispatch() || a.access.Busy || q.AutoCaptureBusy {
+	control, ok := a.accessClient()
+	if !ok || a.config.GenerationSetupOnly || !a.canDispatch() || a.access.Busy || q.AutoCaptureBusy {
 		return
 	}
 	q.AutoCaptureBusy, q.AutoCaptureError = true, ""
-	identity := a.cachedBaseReadingIdentity()
-	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		var result AccessProject
-		apiCl, err := client.apiClient()
+	identity, result := a.cachedBaseReadingIdentity(), AccessProject{}
+	a.runControl(15*time.Second, control, func(ctx context.Context, client *api.Client) error {
+		if err := client.ControlSetProjectAutoCapture(ctx, p.ID, enabled, &result); err != nil {
+			return err
+		}
+		if result.ID != p.ID || result.AutoCapture == nil || *result.AutoCapture != enabled || result.AutoCaptureVersion < 1 {
+			return fmt.Errorf("自动采集设置回执不完整")
+		}
+		return nil
+	}, func(err error) {
+		q.AutoCaptureBusy = false
+		if cur, ok := a.accessClient(); !ok || cur.Config != control.Config || a.cachedBaseReadingIdentity() != identity {
+			return
+		}
 		if err == nil {
-			err = apiCl.ControlSetProjectAutoCapture(ctx, p.ID, enabled, &result)
-			if err == nil && (result.ID != p.ID || result.AutoCapture == nil || *result.AutoCapture != enabled || result.AutoCaptureVersion < 1) {
-				err = fmt.Errorf("自动采集设置回执不完整")
+			q.applyAutoCaptureMeta(result.AutoCapture, result.AutoCaptureVersion, result.AutoCaptureUpdatedAt, result.AutoCaptureActor, result.AutoCaptureReason)
+			q.FilteredCount, q.RecentFiltered, q.inboxLoaded = result.FilteredCount, result.RecentFiltered, true
+			if q.InboxFailed > 0 {
+				q.LastErrorAt = result.LastErrorAt
 			}
+		} else {
+			q.AutoCaptureError = "自动采集设置暂未确认，将重新读取当前设置。"
 		}
-		return func() {
-			q.AutoCaptureBusy = false
-			if cur, ok := a.accessClient(); !ok || cur.Config != client.Config || a.cachedBaseReadingIdentity() != identity {
-				return
-			}
-			if err == nil {
-				q.applyAutoCaptureMeta(result.AutoCapture, result.AutoCaptureVersion, result.AutoCaptureUpdatedAt, result.AutoCaptureActor, result.AutoCaptureReason)
-				q.FilteredCount, q.RecentFiltered, q.inboxLoaded = result.FilteredCount, result.RecentFiltered, true
-				if q.InboxFailed > 0 {
-					q.LastErrorAt = result.LastErrorAt
-				}
-			} else {
-				q.AutoCaptureError = "自动采集设置暂未确认，将重新读取当前设置。"
-			}
-			q.Next = time.Time{}
-			a.RefreshProjectDirectory()
-		}
+		q.Next = time.Time{}
+		a.RefreshProjectDirectory()
 	})
 }
-
-func (a *Controller) reconcileProjectPolicy(q *ProjectQueueState, p AccessProject) {
-	a.mutateAccess(func(ctx context.Context, client *api.Client, revision int64) (AccessDirectory, error) {
-		var dir AccessDirectory
-		return dir, client.ControlReconcileProject(ctx, revision, p.ID, &dir)
-	}, func() { q.Next = time.Time{} })
-}
-
-// --- Sidebar & tray queue summary ---
 
 type ProjectQueueAlert struct {
 	ProjectID, ProjectName                string
 	ProjectIndex, ActionCount, ErrorCount int
 }
-
 type ProjectQueueProgress struct {
 	ProjectID, ProjectName string
 	ProjectIndex, Count    int
 }
-
 type ProjectQueueSummary struct {
 	Alerts        []ProjectQueueAlert
 	Progress      []ProjectQueueProgress
 	HasErrorAlert bool
 }
-
 type trayFlyoutCache struct {
-	summarySig          uint64
-	summaryValid        bool
-	summary             ProjectQueueSummary
-	summaryComputations uint64
+	summarySig, summaryComputations uint64
+	summaryValid                    bool
+	summary                         ProjectQueueSummary
 }
 
 func (a *Controller) RefreshSidebarQueueIfDue(now time.Time) {
@@ -455,29 +381,15 @@ func (a *Controller) RefreshSidebarQueueForTray(now time.Time) {
 
 func (a *Controller) traySummaryFingerprint() uint64 {
 	h := fnv.New64a()
-	var buf [8]byte
-	mixU64 := func(v uint64) { binary.LittleEndian.PutUint64(buf[:], v); _, _ = h.Write(buf[:]) }
-	mixStr := func(s string) { mixU64(uint64(len(s))); _, _ = h.Write([]byte(s)) }
-	mixBool := func(b bool) { mixU64(ternary[uint64](b, 1, 0)) }
 	for _, p := range a.config.Projects {
-		mixStr(p.ID)
-		mixStr(p.Dataset)
-		mixStr(p.Name)
+		_, _ = fmt.Fprintf(h, "c:%s\x00%s\x00%s\n", p.ID, p.Dataset, p.Name)
 	}
 	for _, p := range a.access.Directory.Projects {
-		mixStr(p.ID)
-		mixStr(p.Dataset)
-		mixStr(p.Name)
-		mixBool(p.PolicySyncUnconfirmed())
-		q := a.ExistingProjectQueue(p)
-		mixBool(q != nil)
-		if q != nil {
-			for _, b := range []bool{q.Loaded, q.inboxLoaded, q.LastError != "", q.DocumentError != ""} {
-				mixBool(b)
-			}
-			for _, n := range []int{q.InboxFailed, q.InboxPending, q.InboxProcessing, q.CatalogPublishPending, q.CatalogPublishFailed, max(q.PendingDocumentsCount, len(q.Documents))} {
-				mixU64(uint64(n))
-			}
+		_, _ = fmt.Fprintf(h, "p:%s\x00%s\x00%s\x00%t\n", p.ID, p.Dataset, p.Name, p.PolicySyncUnconfirmed())
+		if q := a.ExistingProjectQueue(p); q != nil {
+			_, _ = fmt.Fprintf(h, "q:%t,%t,%t,%t,%d,%d,%d,%d,%d,%d\n",
+				q.Loaded, q.inboxLoaded, q.LastError != "", q.DocumentError != "",
+				q.InboxFailed, q.InboxPending, q.InboxProcessing, q.CatalogPublishPending, q.CatalogPublishFailed, max(q.PendingDocumentsCount, len(q.Documents)))
 		}
 	}
 	return h.Sum64()
@@ -487,15 +399,6 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 	sig := a.traySummaryFingerprint()
 	if a.trayCache.summaryValid && a.trayCache.summarySig == sig {
 		return a.trayCache.summary
-	}
-	indexByID, indexByDataset := map[string]int{}, map[string]int{}
-	for i, p := range a.config.Projects {
-		if _, ok := indexByID[p.ID]; !ok && p.ID != "" {
-			indexByID[p.ID] = i
-		}
-		if _, ok := indexByDataset[p.Dataset]; !ok && p.Dataset != "" {
-			indexByDataset[p.Dataset] = i
-		}
 	}
 	var out ProjectQueueSummary
 	for _, p := range a.access.Directory.Projects {
@@ -511,15 +414,12 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 		if !syncUnconfirmed && errs == 0 && prog == 0 {
 			continue
 		}
-		index, ok := indexByID[p.ID]
-		if byDS, found := indexByDataset[p.Dataset]; found && (!ok || byDS < index) {
-			index, ok = byDS, true
-		}
-		cfgName := ""
-		if ok {
-			cfgName = a.config.Projects[index].Name
-		} else {
-			index = -1
+		index, cfgName := -1, ""
+		for i, cp := range a.config.Projects {
+			if (cp.ID != "" && cp.ID == p.ID) || (cp.Dataset != "" && cp.Dataset == p.Dataset) {
+				index, cfgName = i, cp.Name
+				break
+			}
 		}
 		name := firstNonEmptyText(p.Name, cfgName, p.ID)
 		if syncUnconfirmed || errs > 0 {
@@ -536,32 +436,17 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 }
 
 func (a *Controller) reconcileProjectQueuesFromMonitor(rows []MonitorProjectQueueSummary) {
-	if len(rows) == 0 || len(a.access.Directory.Projects) == 0 {
-		return
-	}
-	byID, byDataset := make(map[string]MonitorProjectQueueSummary, len(rows)), make(map[string]MonitorProjectQueueSummary, len(rows))
-	for _, r := range rows {
-		if r.ProjectID != "" {
-			byID[r.ProjectID] = r
-		}
-		if r.DatasetID != "" {
-			byDataset[r.DatasetID] = r
-		}
-	}
 	for _, p := range a.access.Directory.Projects {
-		row, ok := byID[p.ID]
-		if !ok && p.Dataset != "" {
-			row, ok = byDataset[p.Dataset]
-		}
-		if !ok {
-			continue
-		}
-		q := a.ProjectQueue(p)
-		changed := !q.inboxLoaded || q.InboxPending != row.Pending || q.InboxProcessing != row.Processing ||
-			q.InboxFailed != row.Failed || q.CatalogPublishPending != row.PublishPending || q.CatalogPublishFailed != row.PublishFailed
-		q.InboxPending, q.InboxProcessing, q.InboxFailed, q.CatalogPublishPending, q.CatalogPublishFailed, q.inboxLoaded = row.Pending, row.Processing, row.Failed, row.PublishPending, row.PublishFailed, true
-		if changed {
-			q.StateVersion++
+		for _, row := range rows {
+			if (row.ProjectID != "" && row.ProjectID == p.ID) || (row.DatasetID != "" && row.DatasetID == p.Dataset) {
+				q := a.ProjectQueue(p)
+				if !q.inboxLoaded || q.InboxPending != row.Pending || q.InboxProcessing != row.Processing ||
+					q.InboxFailed != row.Failed || q.CatalogPublishPending != row.PublishPending || q.CatalogPublishFailed != row.PublishFailed {
+					q.InboxPending, q.InboxProcessing, q.InboxFailed, q.CatalogPublishPending, q.CatalogPublishFailed, q.inboxLoaded = row.Pending, row.Processing, row.Failed, row.PublishPending, row.PublishFailed, true
+					q.StateVersion++
+				}
+				break
+			}
 		}
 	}
 }
@@ -573,12 +458,11 @@ func (a *Controller) queueActionDisabled(busy bool) bool {
 func (a *Controller) projectPermissionCard(c *ui.Context, p AccessProject, agent AccessAgent) {
 	tok, key := a.tokens(), p.ID+"/"+agent.ID
 	actual := p.EffectivePolicy(a.access.Directory.Defaults, agent)
-	savedRecently := a.access.AccessErrors[key] == "" && time.Now().Before(a.access.PermissionSaved[key])
 	kitui.Row(c, tok, kitui.RowOptions{
 		Key: "permission-row-" + key, Title: AgentDisplayName(agent.Name), Desc: accessTierDesc(actual.Access),
 		Leading: func() { agentLogo(tok, c, accessAgentIcon(agent), 20) },
 		Control: func() {
-			if savedRecently {
+			if a.access.AccessErrors[key] == "" && time.Now().Before(a.access.PermissionSaved[key]) {
 				kitui.Text(c, tok, "已保存", kitui.RoleMeta).TextColor(tok.OK).SingleLine()
 			}
 			a.agentPolicyEditor(c, p, agent)
@@ -587,14 +471,8 @@ func (a *Controller) projectPermissionCard(c *ui.Context, p AccessProject, agent
 }
 
 func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
-	tok, q, setupOnly := a.tokens(), a.projectQueue(p), a.isSetupOnlyRuntime()
+	tok, q, setupOnly := a.tokens(), a.projectQueue(p), a.config.GenerationSetupOnly
 	enabled := q.projectAutoCapture(p)
-	controls := func() {
-		kitui.Switch(c, tok, "proj-autosave-"+p.ID, &enabled, "自动采集", func() {
-			a.changeProjectAutoCapture(q, p, enabled)
-		}).Label("自动采集").Disabled(a.queueActionDisabled(q.AutoCaptureBusy))
-		kitui.SmallButton(c, tok, "刷新", kitui.IconRefresh, func() { a.LoadProjectQueue(q, p) }).Disabled(q.Loading || a.access.Busy)
-	}
 	failed, publishPending, publishFailed := q.InboxFailed > 0 || q.LastError != "", q.CatalogPublishPending > 0, q.CatalogPublishFailed > 0
 	healthy := !setupOnly && q.Loaded && !failed && !publishPending && !publishFailed &&
 		q.InboxPending == 0 && q.InboxProcessing == 0 && !q.hasExtractionReminder() && max(q.PendingDocumentsCount, len(q.Documents)) == 0 &&
@@ -613,7 +491,10 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			return
 		}
 		title, desc, tone := q.autoCaptureStatus(p)
-		statusDotRow(c, tok, "proj-capture-status-"+p.ID, title, desc, tone, controls)
+		statusDotRow(c, tok, "proj-capture-status-"+p.ID, title, desc, tone, func() {
+			kitui.Switch(c, tok, "proj-autosave-"+p.ID, &enabled, "自动采集", func() { a.changeProjectAutoCapture(q, p, enabled) }).Label("自动采集").Disabled(a.queueActionDisabled(q.AutoCaptureBusy))
+			kitui.SmallButton(c, tok, "刷新", kitui.IconRefresh, func() { a.LoadProjectQueue(q, p) }).Disabled(q.Loading || a.access.Busy)
+		})
 		if filteredCount > 0 || len(filtered) > 0 {
 			statusDotRow(c, tok, "proj-filtered-"+p.ID, "因采集规则未采集", filteredCaptureDescription(filtered), "warn", func() {
 				if len(filtered) > 1 {
@@ -621,11 +502,8 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 				}
 			})
 			if q.ShowFilteredDetails {
-				for _, event := range filtered {
-					kitui.Row(c, tok, kitui.RowOptions{
-						Key: "proj-filter-event-" + event.ID, Title: formatEventTimeLocal(event.OccurredAt), Desc: event.Reason,
-						Control: func() { kitui.Badge(c, tok, event.Rule, "warn") },
-					})
+				for _, ev := range filtered {
+					kitui.Row(c, tok, kitui.RowOptions{Key: "proj-filter-event-" + ev.ID, Title: formatEventTimeLocal(ev.OccurredAt), Desc: ev.Reason, Control: func() { kitui.Badge(c, tok, ev.Rule, "warn") }})
 				}
 			}
 		}
@@ -634,50 +512,54 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 		}
 		if p.PolicySyncUnconfirmed() {
 			statusDotRow(c, tok, "proj-policy-sync-"+p.ID, "项目权限同步待确认", "", "warn", func() {
-				kitui.SmallButton(c, tok, "重新同步", nil, func() { a.reconcileProjectPolicy(q, p) }).Disabled(a.access.Busy)
+				kitui.SmallButton(c, tok, "重新同步", nil, func() {
+					a.mutateAccess(func(ctx context.Context, client *api.Client, rev int64) (AccessDirectory, error) {
+						var dir AccessDirectory
+						return dir, client.ControlReconcileProject(ctx, rev, p.ID, &dir)
+					}, func() { q.Next = time.Time{} })
+				}).Disabled(a.access.Busy)
 			})
 		}
 		if failed {
-			title := ternary(q.InboxFailed > 0, fmt.Sprintf("采集队列有 %d 项失败", q.InboxFailed), "最近采集失败")
 			headline, detail, tech := formatInboxFailureUI(q.LastError, q.LastErrorAt, q.RecentFailures)
-			ui.Column(c.Key("proj-inbox-failure-item-" + p.ID)).FillWidth().Gap(0).Children(func() {
-				kitui.Row(c, tok, kitui.RowOptions{
-					Key: "proj-inbox-failure-" + p.ID, Title: title, Error: q.InboxRetryError,
-					DescExtra: func() { kitui.Text(c, tok, headline+" · "+detail, kitui.RoleBody).FillWidth().MinWidth(0) },
-					Leading:   func() { kitui.StatusDot(c, tok, "fail") },
-					Control: func() {
-						if len(q.RecentFailures) > 0 && q.RecentFailures[0].ErrorCode == "codex_model_unavailable" {
-							kitui.SmallButton(c, tok, "打开提炼设置", nil, a.openSettingsFromDeferredBanner)
-						}
-						if tech != "" {
-							kitui.SmallButton(c, tok, ternary(q.ShowFailureTech, "收起技术详情", "查看技术详情"), nil, func() { q.ShowFailureTech = !q.ShowFailureTech })
-						}
-						kitui.SmallPrimaryButton(c, tok, "一键重试", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled)
-					},
-				})
-				if q.ShowFailureTech && tech != "" {
-					ui.Column(c.Key("proj-inbox-tech-"+p.ID)).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+20).Children(func() {
-						ui.Column(c).FillWidth().Padding(kitui.Sp2, kitui.Sp3).Gap(kitui.Sp1).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).Children(func() {
-							for _, line := range strings.Split(tech, "\n") {
-								if line != "" {
-									kitui.Text(c, tok, line, kitui.RoleBody)
-								}
-							}
-						})
-					})
-				}
+			kitui.Row(c, tok, kitui.RowOptions{
+				Key: "proj-inbox-failure-" + p.ID, Title: ternary(q.InboxFailed > 0, fmt.Sprintf("采集队列有 %d 项失败", q.InboxFailed), "最近采集失败"),
+				Error: q.InboxRetryError, Leading: func() { kitui.StatusDot(c, tok, "fail") },
+				DescExtra: func() { kitui.Text(c, tok, headline+" · "+detail, kitui.RoleBody).FillWidth().MinWidth(0) },
+				Control: func() {
+					if len(q.RecentFailures) > 0 && q.RecentFailures[0].ErrorCode == "codex_model_unavailable" {
+						kitui.SmallButton(c, tok, "打开提炼设置", nil, a.openSettingsFromDeferredBanner)
+					}
+					if tech != "" {
+						kitui.SmallButton(c, tok, ternary(q.ShowFailureTech, "收起技术详情", "查看技术详情"), nil, func() { q.ShowFailureTech = !q.ShowFailureTech })
+					}
+					kitui.SmallPrimaryButton(c, tok, "一键重试", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled)
+				},
 			})
+			if q.ShowFailureTech && tech != "" {
+				ui.Column(c.Key("proj-inbox-tech-"+p.ID)).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+20).Children(func() {
+					kitui.Text(c, tok, tech, kitui.RoleBody).FillWidth().Padding(kitui.Sp2, kitui.Sp3).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius)
+				})
+			}
 		}
 		if q.InboxProcessing > 0 || q.InboxPending > 0 {
-			pendingTitle := fmt.Sprintf("有 %d 条原始记录等待处理", q.InboxPending)
-			if q.InboxProcessing > 0 && q.InboxPending > 0 {
-				pendingTitle = fmt.Sprintf("正在处理 %d 条，另有 %d 条等待处理", q.InboxProcessing, q.InboxPending)
-			} else if q.InboxProcessing > 0 {
-				pendingTitle = fmt.Sprintf("有 %d 条原始记录正在处理", q.InboxProcessing)
-			}
-			statusDotRow(c, tok, "proj-inbox-pending-"+p.ID, pendingTitle, "", "run", nil)
+			pt := ternary(q.InboxProcessing > 0 && q.InboxPending > 0, fmt.Sprintf("正在处理 %d 条，另有 %d 条等待处理", q.InboxProcessing, q.InboxPending),
+				ternary(q.InboxProcessing > 0, fmt.Sprintf("有 %d 条原始记录正在处理", q.InboxProcessing), fmt.Sprintf("有 %d 条原始记录等待处理", q.InboxPending)))
+			statusDotRow(c, tok, "proj-inbox-pending-"+p.ID, pt, "", "run", nil)
 		}
-		a.projectExtractionReminderRow(c, tok, q, p, retryDisabled)
+		if r := q.ExtractionReminder; r != nil && r.Count > 0 {
+			desc := ternary(r.Interrupted == r.Count, "整理记忆时与后台的连接中断了，可能是服务退出或电脑重启所致。",
+				ternary(r.Interrupted > 0, fmt.Sprintf("其中 %d 条在整理记忆时与后台服务的连接中断，其余消息的提炼结果也暂未确认。", r.Interrupted), "后台没有留下可确认的提炼结果。"))
+			desc += ternary(r.Archived == r.Count, "原文已保存。", ternary(r.Archived > 0, fmt.Sprintf("其中 %d 条原文已保存。", r.Archived), ""))
+			kitui.Row(c, tok, kitui.RowOptions{
+				Key: "proj-extract-unconfirmed-" + p.ID, Title: fmt.Sprintf("有 %d 条消息的提炼结果未确认", r.Count),
+				DescExtra: func() { kitui.Text(c, tok, desc, kitui.RoleBody).FillWidth().MinWidth(0) }, Error: q.ExtractionDismissError,
+				Leading: func() { kitui.StatusDot(c, tok, "warn") },
+				Control: func() {
+					kitui.SmallButton(c, tok, "忽略本次提醒", nil, func() { a.runProjectInboxAction(q, p, true, r.Fingerprint) }).Disabled(retryDisabled)
+				},
+			})
+		}
 		if publishPending {
 			statusDotRow(c, tok, "proj-catalog-publish-pending-"+p.ID, "记忆已生成，目录待更新", fmt.Sprintf("有 %d 项目录更新正在等待同步。", q.CatalogPublishPending), "run", nil)
 		}
@@ -709,48 +591,5 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 	if a.access.RevealQueueProject == p.ID {
 		section.ScrollIntoView()
 		a.access.RevealQueueProject = ""
-	}
-}
-
-func (a *Controller) projectExtractionReminderRow(c *ui.Context, tok *kitui.Tokens, q *ProjectQueueState, p AccessProject, retryDisabled bool) {
-	if reminder := q.ExtractionReminder; reminder != nil && reminder.Count > 0 {
-		description := "后台没有留下可确认的提炼结果。"
-		if reminder.Interrupted == reminder.Count {
-			description = "整理记忆时与后台的连接中断了，可能是服务退出或电脑重启所致。"
-		} else if reminder.Interrupted > 0 {
-			description = fmt.Sprintf("其中 %d 条在整理记忆时与后台服务的连接中断，其余消息的提炼结果也暂未确认。", reminder.Interrupted)
-		}
-		if reminder.Archived == reminder.Count {
-			description += "原文已保存。"
-		} else if reminder.Archived > 0 {
-			description += fmt.Sprintf("其中 %d 条原文已保存。", reminder.Archived)
-		}
-		kitui.Row(c, tok, kitui.RowOptions{
-			Key: "proj-extract-unconfirmed-" + p.ID, Title: fmt.Sprintf("有 %d 条消息的提炼结果未确认", reminder.Count),
-			DescExtra: func() { kitui.Text(c, tok, description, kitui.RoleBody).FillWidth().MinWidth(0) },
-			Error:     q.ExtractionDismissError, Leading: func() { kitui.StatusDot(c, tok, "warn") },
-			Control: func() {
-				kitui.SmallButton(c, tok, "忽略本次提醒", nil, func() { a.runProjectInboxAction(q, p, dismissExtractionReminder, reminder.Fingerprint) }).Disabled(retryDisabled)
-			},
-		})
-	} else if reminder == nil && q.ExtractionUnconfirmed > 0 {
-		title := ternary(q.ExtractionChecked == q.ExtractionUnconfirmed, fmt.Sprintf("有 %d 条消息缺少提炼回执", q.ExtractionUnconfirmed), fmt.Sprintf("有 %d 条消息的提炼结果待核对", q.ExtractionUnconfirmed))
-		description := ""
-		if q.ExtractionChecked > 0 {
-			description = fmt.Sprintf("已核对 %d 条，未找到对应的提炼回执。", q.ExtractionChecked)
-			if q.ExtractionUnconfirmed == 1 && q.ExtractionChecked == 1 && q.ExtractionCheckedArchived == 1 {
-				description = "已核对，原文已保存，未找到这条记录的提炼回执。"
-			} else if q.ExtractionCheckedArchived == q.ExtractionChecked {
-				description = fmt.Sprintf("已核对 %d 条，原文均已保存，未找到对应的提炼回执。", q.ExtractionChecked)
-			}
-		}
-		kitui.Row(c, tok, kitui.RowOptions{
-			Key: "proj-extract-unconfirmed-" + p.ID, Title: title, Desc: description, Error: q.ExtractionCheckError,
-			Control: func() {
-				if q.ExtractionChecked < q.ExtractionUnconfirmed || q.ExtractionCheckError != "" {
-					kitui.SmallPrimaryButton(c, tok, "核对提炼结果", func() { a.ReconcileProjectInbox(q, p) }).Disabled(retryDisabled)
-				}
-			},
-		})
 	}
 }

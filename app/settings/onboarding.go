@@ -21,23 +21,14 @@ type onboardingState struct {
 	Step   int
 	Scroll ui.ScrollState
 }
-
 type EnvironmentSetupState struct {
-	Loading, Loaded, Busy bool
-	RuntimeStarted        bool
-	OwnerStatusChecked    bool
-	InitialStep           int
-	Error                 string
-	Status                bootstrap.LocalRuntimeStatus
+	RuntimeStarted bool
 }
-
 type firstMemoryGuide struct {
-	since       time.Time
-	path, store string
-	probe       *firstMemoryProbe
-	message     string
+	since                time.Time
+	path, store, message string
+	probe                *firstMemoryProbe
 }
-
 type firstMemoryProbe struct {
 	identity        string
 	authEpoch       uint64
@@ -46,28 +37,15 @@ type firstMemoryProbe struct {
 	progress        api.FirstMemoryProgress
 }
 
-func (a *Controller) isSetupOnlyRuntime() bool {
-	return a.config.GenerationSetupOnly
-}
-
 func (a *Controller) onboardingStep() int {
-	if a.onboarding.Step == onboardingStepConnect {
-		return onboardingStepConnect
-	}
-	return onboardingStepGeneration
+	return ternary(a.onboarding.Step == onboardingStepConnect, onboardingStepConnect, onboardingStepGeneration)
 }
+func (a *Controller) InspectOwnerRuntimeStatusAsync() {}
 
-func (a *Controller) InspectOwnerRuntimeStatusAsync() {
-	a.environment.OwnerStatusChecked = true
-}
-
-func (a *Controller) onboardingShortcuts(*ui.Context) {}
-
-func (a *Controller) finishOnboarding() {
-	a.initialSetup = false
-	a.setupDeferredMode = false
+func (a *Controller) finishOnboarding(deferred bool) {
+	a.initialSetup, a.setupDeferredMode = false, deferred
 	if a.config.ConfigFile != "" {
-		_ = bootstrap.SaveFirstWizardState(a.config.ConfigFile, onboardingStepConnect, "completed")
+		_ = bootstrap.SaveFirstWizardState(a.config.ConfigFile, onboardingStepConnect, ternary(deferred, "deferred", "completed"))
 	}
 	a.restoreFirstMemoryGuide()
 	a.Start()
@@ -75,71 +53,41 @@ func (a *Controller) finishOnboarding() {
 }
 
 func (a *Controller) initialSetupShell(c *ui.Context) {
-	tok := a.tokens()
-	step := a.onboardingStep()
+	tok, step := a.tokens(), a.onboardingStep()
 	if !a.integrations.Loaded && !a.integrations.Loading && a.config.ProjectControl != nil {
 		a.RefreshIntegrations()
 	}
 	ui.Column(c.Key("onboarding-shell")).Fill().Background(tok.Bg).Children(func() {
-		// Header with 2-step indicator
-		ui.Row(c).FillWidth().Height(48).Padding(0, kitui.Sp8).AlignItems(ui.Center).Gap(kitui.Sp4).
-			BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Shrink(0).Children(func() {
+		ui.Row(c).FillWidth().Height(48).Padding(0, kitui.Sp8).AlignItems(ui.Center).Gap(kitui.Sp4).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Shrink(0).Children(func() {
 			kitui.Text(c, tok, "欢迎使用 Memlane", kitui.RoleHeading)
 			ui.Spacer(c)
-			for _, st := range []struct {
-				num   int
-				label string
-			}{
-				{onboardingStepGeneration, "1. 记忆加工引擎"},
-				{onboardingStepConnect, "2. 接入 AI 工具"},
-			} {
-				active := step == st.num
-				color := tok.Text3
-				weight := 400
-				if active {
-					color, weight = tok.Accent, 600
-				}
-				ui.Text(c, st.label).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(weight).TextColor(color).SingleLine()
+			for i, lbl := range []string{"1. 记忆加工引擎", "2. 接入 AI 工具"} {
+				active := step == i+1
+				ui.Text(c, lbl).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(ternary(active, 600, 400)).TextColor(ternary(active, tok.Accent, tok.Text3)).SingleLine()
 			}
 		})
-		// Main scrollable step body (reusing unified Settings panels!)
-		ui.Scroll(c.Key("onboarding-body")).Grow(1).MinHeight(0).FillWidth().TrackScroll(&a.onboarding.Scroll).
-			Padding(kitui.Sp6, kitui.Sp8, kitui.Sp8, kitui.Sp8).Background(tok.Bg).Children(func() {
+		ui.Scroll(c.Key("onboarding-body")).Grow(1).MinHeight(0).FillWidth().TrackScroll(&a.onboarding.Scroll).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp8, kitui.Sp8).Background(tok.Bg).Children(func() {
 			kitui.GroupWrap(c, func() {
 				if step == onboardingStepGeneration {
-					a.generationConfigurationFor(c, true, true)
+					a.generationConfiguration(c)
 				} else {
 					a.agentConnectionSettings(c)
 				}
 			})
 		})
-		// Footer navigation bar
-		ui.Row(c).FillWidth().Height(56).Padding(0, kitui.Sp8).AlignItems(ui.Center).Gap(kitui.Sp3).
-			BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Shrink(0).Children(func() {
+		ui.Row(c).FillWidth().Height(56).Padding(0, kitui.Sp8).AlignItems(ui.Center).Gap(kitui.Sp3).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Shrink(0).Children(func() {
 			if step == onboardingStepConnect {
-				kitui.OutlineButton(c, tok, "上一步", nil, func() {
-					a.onboarding.Step = onboardingStepGeneration
-				})
-			} else {
-				kitui.GhostButton(c, tok, "稍后配置，先进入 Memlane", nil, func() {
-					a.setupDeferredMode = true
-					a.finishOnboarding()
-				})
+				kitui.OutlineButton(c, tok, "上一步", nil, func() { a.onboarding.Step = onboardingStepGeneration })
+				ui.Spacer(c)
+				kitui.PrimaryButton(c, tok, "完成进入 Memlane", func() { a.finishOnboarding(false) })
+				return
 			}
+			kitui.GhostButton(c, tok, "稍后配置，先进入 Memlane", nil, func() { a.finishOnboarding(true) })
 			ui.Spacer(c)
-			if step == onboardingStepGeneration {
-				kitui.PrimaryButton(c, tok, "下一步：接入 AI 工具", func() {
-					a.onboarding.Step = onboardingStepConnect
-					a.RefreshConnections()
-				})
-			} else {
-				kitui.PrimaryButton(c, tok, "完成进入 Memlane", a.finishOnboarding)
-			}
+			kitui.PrimaryButton(c, tok, "下一步：接入 AI 工具", func() { a.onboarding.Step = onboardingStepConnect; a.RefreshConnections() })
 		})
 	})
 }
-
-// --- First memory guide ---
 
 func (a *Controller) restoreFirstMemoryGuide() {
 	g := firstMemoryGuide{}
@@ -156,22 +104,18 @@ func (a *Controller) activeFirstMemoryGuide() bool {
 }
 
 func (a *Controller) pollFirstMemory(c *ui.Context) {
-	g := &a.firstMemory
-	id, epoch := a.cachedBaseReadingIdentity(), a.authEpoch()
+	g, id, epoch := &a.firstMemory, a.cachedBaseReadingIdentity(), a.authEpoch()
 	p := g.probe
 	if p == nil || p.identity != id || p.authEpoch != epoch {
 		p = &firstMemoryProbe{identity: id, authEpoch: epoch}
 		g.probe, g.message = p, ""
 	}
-	if a.windowIsHidden() || a.windowIsInactive() || !a.canDispatch() {
+	if a.windowIsHidden() || a.windowIsInactive() || !a.canDispatch() || p.loading {
 		return
 	}
 	control, ok := a.accessClient()
 	if !ok {
 		p.failed, p.progress = true, api.FirstMemoryProgress{}
-		return
-	}
-	if p.loading {
 		return
 	}
 	if until := time.Until(p.next); until > 0 {
@@ -180,39 +124,32 @@ func (a *Controller) pollFirstMemory(c *ui.Context) {
 	}
 	p.loading = true
 	since := g.since
-	a.goTimeout(8*time.Second, func(ctx context.Context) func() {
-		var result api.FirstMemoryProgress
-		apiClient, err := api.NewClient(api.Config{
-			BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile, HTTPClient: control.HTTP,
-		})
-		if err == nil {
-			result, err = apiClient.FirstMemoryProgress(ctx, since)
+	var result api.FirstMemoryProgress
+	a.runControl(8*time.Second, control, func(ctx context.Context, apiCl *api.Client) error {
+		var err error
+		result, err = apiCl.FirstMemoryProgress(ctx, since)
+		return err
+	}, func(err error) {
+		if a.firstMemory.probe != p {
+			return
 		}
-		return func() {
-			if a.firstMemory.probe != p {
-				return
+		p.loading = false
+		if a.authEpoch() != epoch || a.cachedBaseReadingIdentity() != id || !a.activeFirstMemoryGuide() || a.config.ProjectControl == nil || *a.config.ProjectControl != control.Config {
+			a.firstMemory.probe = nil
+			return
+		}
+		p.progress, p.failed, p.next = result, err != nil, time.Now().Add(5*time.Second)
+		if err == nil && result.State == "ready" {
+			if !a.guideProjectAvailable(result) {
+				a.RefreshProjectDirectory()
 			}
-			p.loading = false
-			if a.authEpoch() != epoch || a.cachedBaseReadingIdentity() != id || !a.activeFirstMemoryGuide() ||
-				a.config.ProjectControl == nil || *a.config.ProjectControl != control.Config {
-				a.firstMemory.probe = nil
-				return
-			}
-			p.progress, p.failed, p.next = result, err != nil, time.Now().Add(5*time.Second)
-			if err == nil && result.State == "ready" {
-				if !a.guideProjectAvailable(result) {
-					a.RefreshProjectDirectory()
-				}
-				p.next = time.Now().Add(30 * time.Second)
-			}
+			p.next = time.Now().Add(30 * time.Second)
 		}
 	})
 }
 
 func (a *Controller) guideProjectAvailable(p api.FirstMemoryProgress) bool {
-	return slices.ContainsFunc(a.config.Projects, func(proj Project) bool {
-		return proj.ID == p.ProjectID && api.SameDataset(proj.Dataset, p.DatasetID)
-	})
+	return slices.ContainsFunc(a.config.Projects, func(proj Project) bool { return proj.ID == p.ProjectID && api.SameDataset(proj.Dataset, p.DatasetID) })
 }
 
 var firstMemoryStateHints = map[string]string{
@@ -232,12 +169,11 @@ func (a *Controller) firstMemoryHint(p api.FirstMemoryProgress) (string, string)
 	}
 	verified, attention := false, ""
 	for _, row := range s.Connections.Connections {
-		switch row.Status {
-		case "connected", "verified":
+		if row.Status == "connected" || row.Status == "verified" {
 			verified = true
-		case "configured_pending_new_session":
+		} else if row.Status == "configured_pending_new_session" {
 			return "新开一次 " + connectionName(row.Kind) + " 对话后即可开始记录。", ""
-		case "needs_repair", "needs_trust":
+		} else if row.Status == "needs_repair" || row.Status == "needs_trust" {
 			attention = connectionName(row.Kind) + " 的接入配置需要检查。"
 		}
 	}
@@ -247,10 +183,7 @@ func (a *Controller) firstMemoryHint(p api.FirstMemoryProgress) (string, string)
 	if attention != "" {
 		return attention, "检查 Agent 接入"
 	}
-	if !s.ConnectionsLoaded {
-		return "正在核对 Agent 接入状态…", ""
-	}
-	return "接入 Agent 后即可采集项目会话。", "接入第一个 Agent"
+	return ternary(!s.ConnectionsLoaded, "正在核对 Agent 接入状态…", "接入 Agent 后即可采集项目会话。"), ternary(!s.ConnectionsLoaded, "", "接入第一个 Agent")
 }
 
 func (a *Controller) openFirstMemory(p api.FirstMemoryProgress, source bool) {
@@ -277,7 +210,7 @@ func (a *Controller) ViewFirstMemoryGuide(c *ui.Context) {
 	if !a.activeFirstMemoryGuide() {
 		return
 	}
-	g := &a.firstMemory
+	g, tok := &a.firstMemory, a.tokens()
 	a.pollFirstMemory(c)
 	p := g.probe.progress
 	if a.integrations.hasPendingAgentReceipts() {
@@ -287,7 +220,6 @@ func (a *Controller) ViewFirstMemoryGuide(c *ui.Context) {
 	if g.probe.failed {
 		hint, action = "暂时无法读取首条记忆进度。", ""
 	}
-	tok := a.tokens()
 	ui.Row(c.Key("first-memory-guide")).FillWidth().AlignItems(ui.Center).Padding(kitui.Sp2, kitui.Sp3).Gap(kitui.Sp2).Radius(kitui.Radius).Background(tok.AccentSofter).Children(func() {
 		kitui.Text(c, tok, hint, kitui.RoleMeta).TextColor(tok.Text2).Grow(1).MinWidth(0)
 		if action == "重新检测" {

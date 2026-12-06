@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 )
 
 func settingsFixture() *testHost {
@@ -24,7 +25,7 @@ func settingsFixture() *testHost {
 	access := "read"
 	p := AccessProject{ID: "p", Name: "memlane", Aliases: []string{"/synthetic/memlane"}, Dataset: "ds", Status: "verified", DesiredRevision: 4, Overrides: map[string]ProjectOverride{"agent": {Access: &access}}, Applied: map[string]AccessApplied{"agent": {Status: "verified", Revision: 4}}}
 	a.ApplyAccessDirectory(AccessDirectory{CodexConnection: &CodexConnection{Status: "configured_pending_new_session", NewSessions: 2, Home: "/synthetic/codex"}, Revision: 4, Defaults: ProjectPolicy{Access: "maintain", Capture: true, AutoProcess: false}, Agents: []AccessAgent{{ID: "agent", Name: "本机 Codex", Installation: &AgentInstallation{Status: "configured"}}}, Projects: []AccessProject{p, {ID: "same", Name: "另一个项目", Dataset: "other"}}, Bindings: []ProjectBinding{{AgentID: "agent", ProjectID: "p", HostSessionKey: "synthetic-session-0001"}, {AgentID: "agent", ProjectID: "same", HostSessionKey: "do-not-show"}}})
-	identity, _ := readingIdentity(Client{Config: a.client.Config})
+	identity, _, _ := readingIdentityPair(Client{Config: a.client.Config})
 	a.access.Queues = map[string]*ProjectQueueState{}
 	for _, p := range a.access.Directory.Projects {
 		a.access.Queues[identity+"/"+p.ID+"/"+p.Dataset] = &ProjectQueueState{Loaded: true, Next: time.Now().Add(time.Hour)}
@@ -35,7 +36,7 @@ func settingsFixture() *testHost {
 func TestProjectSettingsKeepsMessageStatusStableAtTop(t *testing.T) {
 	a := settingsFixture()
 	p := a.access.Directory.Projects[0]
-	q := a.projectQueueStateFor(p)
+	q := a.ProjectQueue(p)
 	q.Loaded = true
 
 	// Healthy project: 消息与采集状态 stays stably pinned above 项目信息.
@@ -313,18 +314,18 @@ func TestProjectControlConflictMessagesPreserveSafeCodesAndPhases(t *testing.T) 
 			requiref(t, !(!ok || response.Code != tc.code || response.Phase != tc.phase || response.Error() != want || ControlUserError(err) != want), "unexpected control conflict %+v, want %q", err, want)
 		})
 	}
-	if code, phase := parseControlError([]byte(`{"error":"`+token+`","phase":"`+token+`"}`), token); code != "" || phase != "" {
+	if code, phase := api.ParseControlError([]byte(`{"error":"`+token+`","phase":"`+token+`"}`), token); code != "" || phase != "" {
 		t.Fatal("identifier-shaped credential escaped sanitization")
 	}
-	if code, phase := parseControlError([]byte(`{"error":"server_conflict","phase":"post_mutation"}`), token); code != "server_conflict" || phase != "post_mutation" {
+	if code, phase := api.ParseControlError([]byte(`{"error":"server_conflict","phase":"post_mutation"}`), token); code != "server_conflict" || phase != "post_mutation" {
 		t.Fatal("error field was not accepted as a fallback")
 	}
-	if code, phase := parseControlError([]byte(`{"error":{"code":"bridge_inactive","message":"bridge_inactive","type":"completion_error"}}`), token); code != "bridge_inactive" || phase != "" {
+	if code, phase := api.ParseControlError([]byte(`{"error":{"code":"bridge_inactive","message":"bridge_inactive","type":"completion_error"}}`), token); code != "bridge_inactive" || phase != "" {
 		t.Fatalf("nested completion error code = (%q, %q), want (bridge_inactive, \"\")", code, phase)
 	}
 	for _, empty := range [][]byte{nil, []byte(""), []byte(`{"error":null}`)} {
-		if code, phase := parseControlError(empty, token); code != "" || phase != "" {
-			t.Fatalf("parseControlError(%q) = (%q, %q), want empty", string(empty), code, phase)
+		if code, phase := api.ParseControlError(empty, token); code != "" || phase != "" {
+			t.Fatalf("api.ParseControlError(%q) = (%q, %q), want empty", string(empty), code, phase)
 		}
 	}
 }
@@ -454,7 +455,7 @@ func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testin
 	tt := ui.NewTester(a.View, 1200, 820)
 	require(t, tt.HasText("只读"), "missing initial tri-access value")
 	for _, nextVal := range []string{"none", "read", "maintain"} {
-		a.saveProjectCheckbox("p", "agent", "access", nextVal)
+		a.saveAccessOverride("p", "agent", nextVal)
 		drainAndFrame(t, tt, updates, func() bool { return !a.access.Busy })
 		require(t, a.access.AccessErrors["p/agent"] == "", "confirmed change left error")
 	}
@@ -464,11 +465,11 @@ func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testin
 	fixtureLock.Unlock()
 	require(t, !(!valid || !tt.HasText("读写")), "access update changed an independent capture or processing setting")
 	fail.Store(true)
-	a.saveProjectCheckbox("p", "agent", "access", "read")
+	a.saveAccessOverride("p", "agent", "read")
 	drainAndFrame(t, tt, updates, func() bool { return !a.access.Busy })
 	require(t, a.access.AccessErrors["p/agent"] != "", "failed write did not record inline error")
 	fail.Store(false)
-	a.saveProjectCheckbox("p", "agent", "access", "read")
+	a.saveAccessOverride("p", "agent", "read")
 	drainAndFrame(t, tt, updates, func() bool { return !a.access.Busy })
 	require(t, a.access.AccessErrors["p/agent"] == "" && writes.Load() == 5, "direct retry did not succeed and clear inline error")
 }

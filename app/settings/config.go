@@ -33,10 +33,6 @@ type Project struct {
 }
 
 type Config struct {
-	CodexExecutable string `json:"codex_executable"`
-	AgentHosts      map[string]struct {
-		Executable string `json:"executable"`
-	} `json:"agent_hosts"`
 	FirstInstall        *bootstrap.FirstInstallation `json:"first_install,omitempty"`
 	FirstInstallDefault bool                         `json:"-"`
 	ProjectControl      *ProjectControlConfig        `json:"project_control"`
@@ -66,16 +62,11 @@ func LoadConfig(path string) (Config, error) {
 	if err = json.Unmarshal(b, &c); err != nil {
 		return c, err
 	}
-	if strings.TrimSpace(c.OfficialData) == "" && strings.TrimSpace(c.StoreRoot) != "" {
+	if strings.TrimSpace(c.OfficialData) == "" {
 		c.OfficialData = strings.TrimSpace(c.StoreRoot)
 	}
-	hasControl := false
-	if c.ProjectControl != nil {
-		_, err := controlplane.ValidateLoopbackOrigin(c.ProjectControl.URL)
-		hasControl = err == nil
-	}
-	u, uErr := url.Parse(strings.TrimSpace(c.ServiceURL))
-	if !hasControl && !(uErr == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https")) {
+	hasControl := c.ProjectControl != nil && func() bool { _, err := controlplane.ValidateLoopbackOrigin(c.ProjectControl.URL); return err == nil }()
+	if u, uErr := url.Parse(strings.TrimSpace(c.ServiceURL)); !hasControl && !(uErr == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https")) {
 		return c, fmt.Errorf("project_control.url or service_url required")
 	}
 	return c, nil
@@ -90,7 +81,6 @@ type Client struct {
 func (c ProjectControlClient) apiClient() (*api.Client, error) {
 	return api.NewControlClient(c.Config.URL, c.Config.ManagementTokenFile, c.HTTP)
 }
-
 func (c ProjectControlClient) RequestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
 	cl, err := c.apiClient()
 	if err != nil {
@@ -104,23 +94,20 @@ func ReadCredential(path string, minLen int, requirePrivate bool) (string, error
 	if err == nil {
 		return token, nil
 	}
-	switch err.Error() {
-	case "连接凭据超过大小限制":
-		return "", errors.New("credential too large")
-	case "连接凭据长度不足":
-		return "", errors.New("credential too short")
-	default:
-		return "", errors.New(ternary(requirePrivate, "private credential unavailable", "credential unavailable"))
-	}
+	return "", errors.New(firstNonEmptyText(map[string]string{
+		"连接凭据超过大小限制": "credential too large", "连接凭据长度不足": "credential too short",
+	}[err.Error()], ternary(requirePrivate, "private credential unavailable", "credential unavailable")))
 }
 
 var (
 	formatControlConflictMessage = api.FormatControlConflictMessage
-	parseControlError            = api.ParseControlError
+	IsControlAuthDenied          = api.IsAuthDenied
+	ReadingUnavailable           = api.ReadingUnavailable
+	ReadingAuthDenied            = api.ReadingAuthDenied
+	readingAuthDenied            = api.ReadingAuthDenied
 )
 
 func isControlStatus(err error, status int) bool { return api.IsErrorCode(err, status, "") }
-
 func HTTPStatusCode(err error) (int, bool) {
 	var shared *controlplane.ControlError
 	if errors.As(err, &shared) {
@@ -128,28 +115,16 @@ func HTTPStatusCode(err error) (int, bool) {
 	}
 	return api.HTTPStatusCode(err)
 }
-
-func IsControlAuthDenied(err error) bool { return api.IsAuthDenied(err) }
-
 func IsControlErrorCode(err error, status int, code string) bool {
 	var shared *controlplane.ControlError
 	return api.IsErrorCode(err, status, code) || (errors.As(err, &shared) && shared.Status == status && (code == "" || shared.Code == code))
 }
-
-func ReadingUnavailable(err error) bool { return api.ReadingUnavailable(err) }
-func ReadingAuthDenied(err error) bool  { return api.ReadingAuthDenied(err) }
-func readingAuthDenied(err error) bool  { return api.ReadingAuthDenied(err) }
-
 func ControlUserError(err error) string {
 	var shared *controlplane.ControlError
 	if errors.As(err, &shared) && shared.IsConflict() {
 		return api.FormatControlConflictMessage(shared.Code, shared.Phase)
 	}
 	return api.ControlUserError(err)
-}
-
-func IsUnsupportedCapabilityError(err error) bool {
-	return IsControlErrorCode(err, http.StatusNotImplemented, "unsupported_capability")
 }
 
 type controlFeatures []string
@@ -164,7 +139,6 @@ func (f *controlFeatures) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &flags); err != nil {
 		return err
 	}
-	names = make([]string, 0, len(flags))
 	for name, enabled := range flags {
 		if enabled {
 			names = append(names, name)
@@ -185,7 +159,6 @@ type ControlEngineCapabilities struct {
 	FileSync       bool     `json:"file_sync,omitempty"`
 	SearchModes    []string `json:"search_modes,omitempty"`
 }
-
 type ControlCapabilities struct {
 	APIVersions       []string                   `json:"api_versions"`
 	ReadingContract   string                     `json:"reading_contract"`
@@ -198,16 +171,11 @@ type ControlCapabilities struct {
 func (caps ControlCapabilities) ToolGraphSupported() bool {
 	return !caps.EngineReady || caps.Capabilities == nil || caps.Capabilities.ToolGraph == nil || *caps.Capabilities.ToolGraph
 }
-
 func (caps ControlCapabilities) CodeSearchSupported() bool {
 	return !caps.EngineReady || caps.Capabilities == nil || caps.Capabilities.CodeSearch == nil || *caps.Capabilities.CodeSearch
 }
-
 func (caps ControlCapabilities) HasFeature(feature string) bool {
-	if feature == ReadingContract {
-		return caps.ReadingContract == ReadingContract
-	}
-	return slices.Contains(caps.Features, feature)
+	return ternary(feature == ReadingContract, caps.ReadingContract == ReadingContract, slices.Contains(caps.Features, feature))
 }
 
 func EffectiveReadingEndpoint(cfg Config) (endpointURL, tokenFile string, usingControl bool) {
@@ -216,16 +184,9 @@ func EffectiveReadingEndpoint(cfg Config) (endpointURL, tokenFile string, usingC
 	}
 	return strings.TrimSpace(cfg.ServiceURL), strings.TrimSpace(cfg.TokenFile), false
 }
-
-func readingIdentityPair(c Client) (full, base string, err error) {
+func readingIdentityPair(c Client) (string, string, error) {
 	return ReadingIdentityPair(c.Config, c.PolicyRevision)
 }
-
-func readingIdentity(c Client) (string, error) {
-	full, _, err := readingIdentityPair(c)
-	return full, err
-}
-
 func ReadingIdentityPair(cfg Config, policyRevision string) (full, base string, err error) {
 	serviceURL, tokenFile, usingControl := EffectiveReadingEndpoint(cfg)
 	if usingControl && tokenFile == "" {

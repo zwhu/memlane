@@ -19,12 +19,12 @@ import (
 
 type testHost struct {
 	*Controller
-	page, kind, appearance       string
-	project                      int
-	authVersion                  uint64
-	windowHidden, windowInactive bool
-	keepAlive, login             bool
-	SetOpenAtLoginFn             func(bool) error
+	page, kind, appearance, loginError string
+	project                            int
+	authVersion                        uint64
+	windowHidden, windowInactive       bool
+	keepAlive, login                   bool
+	SetOpenAtLoginFn                   func(bool) error
 }
 
 var (
@@ -57,16 +57,17 @@ func newTestHost(config Config, configErr error) *testHost {
 	return h
 }
 
-func (h *testHost) CanDispatch() bool           { return true }
-func (h *testHost) Hidden() bool                { return h.windowHidden }
-func (h *testHost) Inactive() bool              { return h.windowInactive }
-func (h *testHost) SetupOnly() bool             { return false }
-func (h *testHost) Appearance() string          { return h.appearance }
-func (h *testHost) SetAppearance(mode string)   { h.appearance = mode }
-func (h *testHost) KeepAliveOnQuit() bool       { return h.keepAlive }
-func (h *testHost) SetKeepAliveOnQuit(val bool) { h.keepAlive = val }
-func (h *testHost) OpenAtLogin() bool           { return h.login }
-func (h *testHost) OpenAtLoginError() string    { return h.loginError }
+func (h *testHost) CanDispatch() bool                { return true }
+func (h *testHost) Hidden() bool                     { return h.windowHidden }
+func (h *testHost) Inactive() bool                   { return h.windowInactive }
+func (h *testHost) SetupOnly() bool                  { return false }
+func (h *testHost) Appearance() string               { return h.appearance }
+func (h *testHost) SetAppearance(mode string)        { h.appearance = mode }
+func (h *testHost) setAppearancePreference(m string) { h.appearance = m }
+func (h *testHost) KeepAliveOnQuit() bool            { return h.keepAlive }
+func (h *testHost) SetKeepAliveOnQuit(val bool)      { h.keepAlive = val }
+func (h *testHost) OpenAtLogin() bool                { return h.login }
+func (h *testHost) OpenAtLoginError() string         { return h.loginError }
 func (h *testHost) ToggleOpenAtLogin(value bool) {
 	h.loginError = ""
 	if h.SetOpenAtLoginFn != nil {

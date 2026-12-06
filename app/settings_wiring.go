@@ -7,6 +7,8 @@ import (
 	"github.com/zwhu/memlane/app/settings"
 )
 
+type ProjectQueueState = settings.ProjectQueueState
+
 func (a *App) settingsHost() settings.Host {
 	return settings.Host{
 		Shell:           a.shellContext(),
@@ -14,13 +16,8 @@ func (a *App) settingsHost() settings.Host {
 		OverviewPending: a.coldStartOverviewPending,
 		ConfigChanged:   func(config Config) { a.Config, a.Client.Config = config, config },
 		RuntimeReady:    a.startRuntime,
-		ProjectsChanged: func(previous, _ Config) {
-			if s := &a.projectCreate; s.Open && s.TargetProject == "" && !s.Saving {
-				a.syncProjectCreateAgentAccess()
-			}
-			a.reconcileProjectReading(previous.Projects, previous.Common)
-		},
-		EditProject: a.openProjectCreation,
+		ProjectsChanged: func(previous, _ Config) { a.reconcileProjectReading(previous.Projects, previous.Common) },
+		EditProject:     a.openProjectCreation,
 		OpenProjectManagement: func(id string) {
 			for index, project := range a.Config.Projects {
 				if project.ID == id {
@@ -33,7 +30,6 @@ func (a *App) settingsHost() settings.Host {
 		ReadingPolicyChanged:    a.SetReadingPolicyRevision,
 		InvalidateDataset:       a.InvalidateReading,
 		KnowledgeCatalogChanged: a.handleKnowledgeCatalogVersionChanged,
-		RefreshGraph:            a.loadGraph,
 		ChooseProjectFolder: func() (string, error) {
 			if a.ChooseProjectFolder != nil {
 				return a.ChooseProjectFolder()
@@ -50,45 +46,53 @@ func (a *App) settingsHost() settings.Host {
 	}
 }
 
-func (a *App) Start() {
-	a.syncSettingsTransport()
-	a.settingsController.Start()
-}
-
-func (a *App) syncSettingsTransport() {
-	a.settingsController.UseTransport(a.Config, a.Client.HTTP)
-}
-
+func (a *App) syncSettingsTransport() { a.settingsController.UseTransport(a.Config, a.Client.HTTP) }
+func (a *App) Start()                 { a.syncSettingsTransport(); a.settingsController.Start() }
 func (a *App) RefreshProjectDirectory() {
 	a.syncSettingsTransport()
 	a.settingsController.RefreshProjectDirectory()
 }
-
 func (a *App) RefreshIntegrations() {
 	a.syncSettingsTransport()
 	a.settingsController.RefreshIntegrations()
 }
-
 func (a *App) applyAccessDirectory(directory AccessDirectory) {
 	a.syncSettingsTransport()
 	a.settingsController.ApplyAccessDirectory(directory)
 }
-
-func (a *App) health() {
-	a.syncSettingsTransport()
-	a.settingsController.RefreshServiceMonitor()
-}
-
+func (a *App) health() { a.syncSettingsTransport(); a.settingsController.RefreshServiceMonitor() }
 func (a *App) refreshServiceMonitorIfDue(now time.Time) {
 	a.syncSettingsTransport()
 	a.settingsController.RefreshServiceMonitorIfDue(now)
 }
+func (a *App) refreshSidebarQueueIfDue(now time.Time) {
+	a.syncSettingsTransport()
+	a.settingsController.RefreshSidebarQueueIfDue(now)
+}
+func (a *App) refreshSidebarQueueForTray(now time.Time) {
+	a.syncSettingsTransport()
+	a.settingsController.RefreshSidebarQueueForTray(now)
+}
+func (a *App) pollServiceMonitor(allowLogs bool) {
+	a.syncSettingsTransport()
+	a.settingsController.PollServiceMonitor(allowLogs)
+}
+func (a *App) projectQueueStateForAsync(p AccessProject) *ProjectQueueState {
+	return a.settingsController.ProjectQueue(p)
+}
+func (a *App) projectQueueStateFor(p AccessProject) *ProjectQueueState {
+	return a.settingsController.ProjectQueue(p)
+}
+func (a *App) existingProjectQueueState(p AccessProject) *ProjectQueueState {
+	return a.settingsController.ExistingProjectQueue(p)
+}
+func (a *App) isSetupOnlyRuntime() bool {
+	a.syncSettingsTransport()
+	return a.settingsController.SetupOnlyRuntime()
+}
 
 func (a *App) RefreshVisibleStatus(now time.Time) {
-	if a.windowHidden || a.windowInactive || a.settingsController.InitialSetup() || a.Config.GenerationSetupOnly {
-		return
-	}
-	if a.isExternalManagedStoreStopped() {
+	if a.windowHidden || a.windowInactive || a.settingsController.InitialSetup() || a.Config.GenerationSetupOnly || a.isExternalManagedStoreStopped() {
 		return
 	}
 	a.syncSettingsTransport()
@@ -102,48 +106,13 @@ func (a *App) RefreshVisibleStatus(now time.Time) {
 	a.refreshOverviewIfDue(now)
 }
 
-func (a *App) refreshSidebarQueueIfDue(now time.Time) {
-	a.syncSettingsTransport()
-	a.settingsController.RefreshSidebarQueueIfDue(now)
-}
-
-func (a *App) refreshSidebarQueueForTray(now time.Time) {
-	a.syncSettingsTransport()
-	a.settingsController.RefreshSidebarQueueForTray(now)
-}
-
-func (a *App) pollServiceMonitor(allowLogs bool) {
-	a.syncSettingsTransport()
-	a.settingsController.PollServiceMonitor(allowLogs)
-}
-
-func (a *App) projectQueueStateForAsync(p AccessProject) *ProjectQueueState {
-	return a.settingsController.ProjectQueue(p)
-}
-
-func (a *App) projectQueueStateFor(p AccessProject) *ProjectQueueState {
-	return a.settingsController.ProjectQueue(p)
-}
-
-func (a *App) existingProjectQueueState(p AccessProject) *ProjectQueueState {
-	return a.settingsController.ExistingProjectQueue(p)
-}
-
-func (a *App) isSetupOnlyRuntime() bool {
-	a.syncSettingsTransport()
-	return a.settingsController.SetupOnlyRuntime()
-}
-
-type ProjectQueueState = settings.ProjectQueueState
-
 func (a *App) openProjectSettings(index int) {
 	if index < 0 || index >= len(a.Config.Projects) {
 		return
 	}
 	id, origin := a.Config.Projects[index].ID, a.readingLocation()
 	a.navigateKind("知识", index, "管理")
-	a.access.OpenProject, a.settingsOrigin = id, origin
-	a.access.RevealQueueProject = ""
+	a.access.OpenProject, a.settingsOrigin, a.access.RevealQueueProject = id, origin, ""
 }
 
 func (a *App) openProjectQueueStatus(index int) {

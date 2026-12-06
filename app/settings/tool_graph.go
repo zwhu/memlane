@@ -17,39 +17,26 @@ type ToolGraphSettings struct {
 	Source        string `json:"source"`
 }
 
-// ToolGraphJob and ToolGraphPreview are retained for wire-parity contract tests.
-type ToolGraphJob struct {
-	Operation   string `json:"operation_id"`
-	Status      string `json:"status"`
-	ReviewToken string `json:"review_token"`
-	Sessions    int    `json:"session_count"`
-	Steps       int    `json:"tool_steps"`
-}
-
+// ToolGraphPreview is retained for wire-parity contract tests.
 type ToolGraphPreview struct {
-	Supported        *bool         `json:"supported,omitempty"`
-	Sessions         int           `json:"session_count"`
-	Steps            int           `json:"tool_steps"`
-	Token            string        `json:"review_token"`
-	Job              *ToolGraphJob `json:"job"`
-	IndependentScope bool          `json:"independent_scope"`
+	Supported *bool `json:"supported,omitempty"`
 }
 
 func (p *ToolGraphPreview) IsSupported() bool { return p == nil || p.Supported == nil || *p.Supported }
+func IsUnsupportedCapabilityError(err error) bool {
+	return IsControlErrorCode(err, 501, "unsupported_capability")
+}
 
 func (a *Controller) saveToolGraphSetting(project string, enabled *bool) {
-	a.mutateAccess(func(ctx context.Context, client *api.Client, revision int64) (AccessDirectory, error) {
+	a.mutateAccess(func(ctx context.Context, client *api.Client, rev int64) (AccessDirectory, error) {
 		var dir AccessDirectory
-		return dir, client.ControlSetToolGraphSetting(ctx, revision, project, enabled, &dir)
+		return dir, client.ControlSetToolGraphSetting(ctx, rev, project, enabled, &dir)
 	})
 }
 
 func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 	tok, enabled := a.tokens(), a.access.Directory.ToolGraph.GlobalEnabled
-	desc := "正在读取工具消息的提炼设置。"
-	if a.access.Loaded {
-		desc = ternary(enabled, "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。项目可单独设置。", toolGraphDisabledCopy)
-	}
+	desc := ternary(a.access.Loaded, ternary(enabled, "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。项目可单独设置。", toolGraphDisabledCopy), "正在读取工具消息的提炼设置。")
 	if msg := a.access.Message; msg != "" {
 		desc = ternary(msg == "设置已保存；生效状态以官方核对结果为准", "已保存；关闭后会立即停止未提炼工具记录参与提炼，开启仅适用于以后接收的新记录。", msg)
 	}
@@ -70,15 +57,14 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 }
 
 func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProject) {
-	tok := a.tokens()
-	selected := 0
+	tok, selected := a.tokens(), 0
 	if project.ToolGraph.Override != nil {
 		selected = ternary(*project.ToolGraph.Override, 1, 2)
 	}
-	desc := ternary(project.ToolGraph.Effective, "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。", toolGraphDisabledCopy)
 	kitui.Group(c, tok, "工具记录与图谱", "", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
-			Key: "project-tool-graph-row-" + project.ID, Title: "工具消息参与会话提炼", Desc: desc,
+			Key: "project-tool-graph-row-" + project.ID, Title: "工具消息参与会话提炼",
+			Desc: ternary(project.ToolGraph.Effective, "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。", toolGraphDisabledCopy),
 			Control: func() {
 				kitui.Segmented(c, tok, "project-tool-graph-"+project.ID, "工具消息参与会话提炼", &selected, []string{"跟随全局", "开启", "关闭"}, func() {
 					if a.access.Busy {
