@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"fmt"
+	"image"
 	"math"
 	"strings"
 	"testing"
@@ -424,20 +425,274 @@ func TestUnderlineTabsAnimatesFromCurrentToNextAcrossRemount(t *testing.T) {
 	// Switch to tab 1 ("原始记录") inside a brand-new subtree (simulating cross-page remount).
 	selected = 1
 	hostKey = "subtree-b"
-	tt.Frame() // remount frame 0: seeds AnimatePose at previous tab 3's X (not 0)
-	tt.Advance(2 * time.Millisecond)
-	tt.Frame() // remount frame 1: targets tab 1's X, starting spring from tab 3 -> tab 1
-	tt.Advance(30 * time.Millisecond)
 	tt.Frame()
-
-	// After settling, cached position equals tab 1's X.
 	tt.Advance(500 * time.Millisecond)
 	tt.Frame()
 	horizontalIndicatorMu.Lock()
 	settled := horizontalIndicatorCache[cacheKey]
 	horizontalIndicatorMu.Unlock()
-	reqf(t, settled.x >= tab1Rect.X-2 && settled.x <= tab1Rect.X+2,
-		"expected settled x near tab 1 (%.1f), got %.1f", tab1Rect.X, settled.x)
+	reqf(t, settled != nil && settled.x >= tab1Rect.X-2 && settled.x <= tab1Rect.X+2 && settled.w >= tab1Rect.W-2 && settled.w <= tab1Rect.W+2,
+		"expected settled bounds near tab 1 (x=%.1f w=%.1f), got %+v", tab1Rect.X, tab1Rect.W, settled)
+}
+
+func countMatchingPixels(img *image.RGBA, rect mygoui.Rect, want mygoui.Color, tol int) int {
+	b := img.Bounds()
+	x0 := max(b.Min.X, int(math.Floor(float64(rect.X))))
+	y0 := max(b.Min.Y, int(math.Floor(float64(rect.Y))))
+	x1 := min(b.Max.X, int(math.Ceil(float64(rect.X+rect.W))))
+	y1 := min(b.Max.Y, int(math.Ceil(float64(rect.Y+rect.H))))
+	absDiff := func(a, b uint8) int {
+		if a > b {
+			return int(a - b)
+		}
+		return int(b - a)
+	}
+	hits := 0
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			c := img.RGBAAt(x, y)
+			if absDiff(c.R, want.R) <= tol && absDiff(c.G, want.G) <= tol && absDiff(c.B, want.B) <= tol {
+				hits++
+			}
+		}
+	}
+	return hits
+}
+
+func TestPoseTrackerPreventsInvisibleFrameAndClampsStalledLaunch(t *testing.T) {
+	// 1. Frame 1 opacity floor: even with start.Fade = 1.0 (or PageEnter/StaggerEnter/ContentFade),
+	// a paused/occluded frame-1 render must remain >= 85% opaque (never blank white or ~15% ghost).
+	var tracker PoseTracker
+	var run uint64 = 1
+	instant := false
+	tt := mygoui.NewTester(func(c *mygoui.Context) {
+		if instant {
+			c.DisableAnimations()
+		}
+		mygoui.Row(c).Fill().Background(mygoui.RGB(255, 255, 255)).Gap(8).Padding(8).AlignItems(mygoui.Start).Children(func() {
+			b1 := mygoui.Box(c.Key(fmt.Sprintf("p:%d", run))).Label("box-0").Size(40, 40).Background(mygoui.RGB(0, 0, 0))
+			tracker.PageEnter(c, b1, "page", run)
+			b2 := mygoui.Box(c.Key(fmt.Sprintf("s:%d", run))).Label("box-1").Size(40, 40).Background(mygoui.RGB(0, 0, 0))
+			tracker.StaggerEnter(c, b2, "row", 0, run, false)
+			b3 := mygoui.Box(c.Key(fmt.Sprintf("f:%d", run))).Label("box-2").Size(40, 40).Background(mygoui.RGB(0, 0, 0))
+			tracker.ContentFade(c, b3, "detail", run)
+			b4 := mygoui.Box(c.Key(fmt.Sprintf("d:%d", run))).Label("box-3").Size(40, 40).Background(mygoui.RGB(0, 0, 0))
+			tracker.Apply(c, b4, "direct", run, mygoui.Pose{Y: 6, Scale: 1, Fade: 1}, mygoui.Pose{Scale: 1}, 0, Smooth)
+		})
+	}, 240, 80)
+
+	// Inspect pixel darkness inside each black square immediately (even before advancing time):
+	// at >=85% opacity over white, RGB must be <= 45 (never 255 blank white or ~217 washed out).
+	img := tt.Image()
+	for i := 0; i < 4; i++ {
+		r, ok := tt.Find(fmt.Sprintf("box-%d", i))
+		reqf(t, ok, "missing box-%d", i)
+		cx := int(r.X + r.W/2)
+		cy := int(r.Y + r.H/2)
+		px := img.RGBAAt(cx, cy)
+		reqf(t, px.R <= 50 && px.G <= 50 && px.B <= 50,
+			"box %d trapped at washed-out/invisible opacity: rect=%+v img=%+v rgb=(%d,%d,%d)", i, r, img.Bounds(), px.R, px.G, px.B)
+	}
+	tt.Advance(time.Second)
+	req(t, !tt.FramePending(), "entrances failed to settle")
+
+	// 2. Wall-clock clamping when frame 2 is stalled past maxPoseArmWindow:
+	// pre-arm key at a past timestamp, then trigger frame 2 and verify immediate snap with 0 pending frames.
+	run = 2
+	tracker.armed["page:page"] = run
+	tracker.armed["row:row"] = run
+	tracker.armed["fade:detail"] = run
+	tracker.armed["direct"] = run
+	delete(tracker.launched, "page:page")
+	delete(tracker.launched, "row:row")
+	delete(tracker.launched, "fade:detail")
+	delete(tracker.launched, "direct")
+	past := tt.Now().Add(-maxPoseArmWindow - 50*time.Millisecond)
+	tracker.armedAt["page:page"] = past
+	tracker.armedAt["row:row"] = past
+	tracker.armedAt["fade:detail"] = past
+	tracker.armedAt["direct"] = past
+	tt.Frame()
+	req(t, !tt.FramePending(), "stalled pose entrance did not snap cleanly to rest")
+	snappedImg := tt.Image()
+	for i := 0; i < 4; i++ {
+		px := snappedImg.RGBAAt(8+i*48+20, 8+20)
+		reqf(t, px.R == 0 && px.G == 0 && px.B == 0,
+			"stalled box %d did not snap to full opacity: rgb=(%d,%d,%d)", i, px.R, px.G, px.B)
+	}
+
+	// 3. DisableAnimations (c.Instant()) must not arm or leave pending frames.
+	instant = true
+	run = 3
+	tt.Frame()
+	req(t, !tt.FramePending(), "c.Instant() armed entrance frames")
+	req(t, tracker.armed["page:page"] == 2, "c.Instant() mutated armed run")
+
+	// 4. High-volume key churn (>512 keys) must not evict active keys.
+	instant = false
+	for i := 0; i < 600; i++ {
+		k := fmt.Sprintf("stale-%d", i)
+		tracker.armed[k] = 1
+		tracker.launched[k] = 1
+		tracker.seen[k] = 1
+	}
+	tracker.seen["page:page"] = tracker.tick + 1000
+	tracker.tick += 1000
+	run = 2
+	tt.Frame()
+	req(t, tracker.armed["page:page"] == 2 && tracker.launched["page:page"] == 2,
+		"key churn evicted currently active key")
+}
+
+func TestUnderlineTabsProgrammaticAndInteractiveSync(t *testing.T) {
+	tok := LightTokens()
+	labels := []string{"记忆", "原始记录", "遗忘盒子", "图谱", "管理"}
+	const tabKey = "test-prog-tabs"
+	selected := 3 // Start directly on "图谱"
+	hostKey := "sub-a"
+	tt := mygoui.NewTester(func(c *mygoui.Context) {
+		mygoui.Column(c.Key(hostKey)).Fill().Background(tok.Bg).AlignItems(mygoui.Start).Children(func() {
+			UnderlineTabs(c, tok, tabKey, "项目视图", &selected, labels, nil)
+		})
+	}, 600, 120)
+
+	tabRect := func(name string) mygoui.Rect {
+		r, ok := tt.Find(name)
+		reqf(t, ok, "missing tab %q", name)
+		return r
+	}
+	barStrip := func(r mygoui.Rect) mygoui.Rect {
+		return mygoui.Rect{X: r.X, Y: float32(ListHeaderH - 4), W: r.W, H: 4}
+	}
+
+	// Frame 1: mounted directly on "图谱" — underline must already be under "图谱", not "记忆".
+	r0, r1, r3, r4 := tabRect("记忆"), tabRect("原始记录"), tabRect("图谱"), tabRect("管理")
+	img := tt.Image()
+	req(t, !tt.FramePending(), "initial mount should settle immediately without sliding from 0")
+	reqf(t, countMatchingPixels(img, barStrip(r3), tok.Accent, 20) > 10, "missing underline under initial tab 图谱")
+	reqf(t, countMatchingPixels(img, barStrip(r0), tok.Accent, 20) == 0, "unexpected underline under inactive tab 记忆")
+
+	// Programmatic switch back to "记忆" (same subtree): snaps on Frame 1 with 0 pending frames.
+	selected = 0
+	tt.Frame()
+	req(t, !tt.FramePending(), "programmatic tab switch should snap without getting stuck mid-animation")
+	img = tt.Image()
+	reqf(t, countMatchingPixels(img, barStrip(r0), tok.Accent, 20) > 10, "programmatic switch failed to place underline under 记忆")
+	reqf(t, countMatchingPixels(img, barStrip(r3), tok.Accent, 20) == 0, "stale underline remained under 图谱")
+
+	// Programmatic switch to "原始记录" across subtree remount: snaps on Frame 1 to exact width.
+	selected = 1
+	hostKey = "sub-b"
+	tt.Frame()
+	req(t, !tt.FramePending(), "remount programmatic tab switch left pending animation")
+	img = tt.Image()
+	reqf(t, countMatchingPixels(img, barStrip(r1), tok.Accent, 20) > 20, "remount programmatic switch missing underline under 原始记录")
+	reqf(t, countMatchingPixels(img, barStrip(r0), tok.Accent, 20) == 0, "stale underline remained under 记忆 after remount")
+
+	// Interactive click on "管理": animates smoothly and settles at exact "管理" bounds.
+	req(t, tt.Click("管理") == nil, "clicking 管理 tab failed")
+	req(t, selected == 4, "clicking 管理 tab did not update selection")
+	req(t, tt.FramePending(), "interactive tab click did not start spring animation")
+	tt.Advance(80 * time.Millisecond)
+	tt.Advance(700 * time.Millisecond)
+	req(t, !tt.FramePending(), "interactive tab slide did not settle")
+	img = tt.Image()
+	reqf(t, countMatchingPixels(img, barStrip(r4), tok.Accent, 20) > 10, "settled underline missing under 管理")
+	reqf(t, countMatchingPixels(img, barStrip(r1), tok.Accent, 20) == 0, "stale underline left under 原始记录 after settling")
+}
+
+func TestSegmentedExternalChangeAcrossRemountSnapsExactBounds(t *testing.T) {
+	// Reproduces 17b-dark-settings.png: mounted on "跟随系统", unmounted, externally
+	// toggled to "深色" via sidebar button, then remounted in Settings -> 通用.
+	tok := DarkTokens()
+	labels := []string{"跟随系统", "浅色", "深色"}
+	const segKey = "test-settings-appearance"
+	selected := 0
+	mounted := true
+	tt := mygoui.NewTester(func(c *mygoui.Context) {
+		mygoui.Column(c).Fill().Background(tok.Bg).Padding(Sp4).AlignItems(mygoui.Start).Children(func() {
+			if mounted {
+				Segmented(c, tok, segKey, "外观模式", &selected, labels, nil)
+			}
+		})
+	}, 420, 100)
+
+	segRect := func(name string) mygoui.Rect {
+		r, ok := tt.Find(name)
+		reqf(t, ok, "missing segment %q", name)
+		return r
+	}
+	thumbProbe := func(r mygoui.Rect) mygoui.Rect {
+		// Sample top 3px strip of the 24px segment pill (above centered text glyphs).
+		return mygoui.Rect{X: r.X + 2, Y: r.Y - 2, W: max(4, r.W-4), H: 3}
+	}
+
+	rSys := segRect("跟随系统")
+	rDark := segRect("深色")
+	img := tt.Image()
+	reqf(t, countMatchingPixels(img, thumbProbe(rSys), tok.SegThumb, 4) > 10, "initial thumb missing on 跟随系统")
+	reqf(t, countMatchingPixels(img, thumbProbe(rDark), tok.SegThumb, 4) == 0, "unexpected initial thumb on 深色")
+
+	// Unmount Settings, toggle appearance externally to "深色", and remount Settings.
+	mounted = false
+	tt.Frame()
+	selected = 2
+	mounted = true
+	tt.Frame()
+
+	// Must snap on Frame 1 to exact "深色" bounds (never stuck on "跟随系统" or clipping text!).
+	req(t, !tt.FramePending(), "external remount segmented change should snap immediately")
+	rSys = segRect("跟随系统")
+	rLight := segRect("浅色")
+	rDark = segRect("深色")
+	img = tt.Image()
+	reqf(t, countMatchingPixels(img, thumbProbe(rDark), tok.SegThumb, 4) > 10, "remounted thumb missing on 深色")
+	reqf(t, countMatchingPixels(img, thumbProbe(rSys), tok.SegThumb, 4) == 0, "stale thumb stuck on 跟随系统 after external toggle")
+	reqf(t, countMatchingPixels(img, thumbProbe(rLight), tok.SegThumb, 4) == 0, "unexpected thumb on 浅色")
+
+	// Interactive click to "浅色": animates smoothly (both X and W) and settles cleanly.
+	req(t, tt.Click("浅色") == nil, "clicking 浅色 segment failed")
+	req(t, selected == 1, "clicking 浅色 did not update selection")
+	req(t, tt.FramePending(), "interactive segment click did not animate")
+	tt.Advance(700 * time.Millisecond)
+	req(t, !tt.FramePending(), "interactive segment slide did not settle")
+	img = tt.Image()
+	reqf(t, countMatchingPixels(img, thumbProbe(rLight), tok.SegThumb, 4) > 10, "settled thumb missing on 浅色")
+	reqf(t, countMatchingPixels(img, thumbProbe(rDark), tok.SegThumb, 4) == 0, "stale thumb remained on 深色")
+}
+
+func TestDropdownMenuAlignEndStaysInsidePane(t *testing.T) {
+	tok := LightTokens()
+	open := true
+	chosen := ""
+	tt := mygoui.NewTester(func(c *mygoui.Context) {
+		mygoui.Row(c).Fill().Background(tok.Bg).Children(func() {
+			// 360px list pane with a right-aligned trigger near the splitter edge.
+			mygoui.Column(c).Width(ListPaneW).FillHeight().Padding(Sp4).Children(func() {
+				mygoui.Row(c).FillWidth().AlignItems(mygoui.Center).Children(func() {
+					mygoui.Spacer(c)
+					btn := DropdownButton(c, tok, "sort-btn", "记忆排序", "", "按时间", false)
+					DropdownMenu(c, tok, btn, "sort-menu", &open, true, []MenuItem{
+						{Label: "按时间", Checked: true, OnSelect: func() { chosen = "time" }},
+						{Label: "按召回次数", OnSelect: func() { chosen = "recalls" }},
+					})
+				})
+			})
+			mygoui.Box(c).Grow(1).FillHeight()
+		})
+	}, 900, 320)
+
+	btnRect, ok := tt.Find("记忆排序")
+	req(t, ok, "missing dropdown button")
+	itemRect, ok := tt.Find("按召回次数")
+	req(t, ok, "missing right-aligned dropdown menu item")
+	reqf(t, itemRect.X+itemRect.W <= ListPaneW,
+		"alignEnd menu overflowed right past 360px pane splitter: btn=%+v item=%+v", btnRect, itemRect)
+	reqf(t, itemRect.X+itemRect.W <= btnRect.X+btnRect.W+2,
+		"alignEnd menu trailing edge did not align with trigger: btn=%+v item=%+v", btnRect, itemRect)
+
+	req(t, tt.Click("按召回次数") == nil, "clicking menu item failed")
+	reqf(t, chosen == "recalls" && !open, "menu selection failed: chosen=%q open=%v", chosen, open)
 }
 
 func req(t *testing.T, cond bool, args ...any) {

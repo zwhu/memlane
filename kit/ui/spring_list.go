@@ -1,6 +1,11 @@
 package ui
 
-import mygoui "github.com/egoist/mygo/ui"
+import (
+	"math"
+	"sync"
+
+	mygoui "github.com/egoist/mygo/ui"
+)
 
 // SpringIndicatorOptions configures SyncSpringIndicator.
 type SpringIndicatorOptions struct {
@@ -10,8 +15,48 @@ type SpringIndicatorOptions struct {
 	Animation    *mygoui.Animation // defaults to Snappy when nil
 }
 
+type springIndicatorKey struct {
+	ctx *mygoui.Context
+	id  uint64
+}
+
+type springIndicatorState struct {
+	y, fade     float32
+	initialized bool
+	animating   bool
+	lastUsed    uint64
+}
+
+var (
+	springIndicatorMu    sync.Mutex
+	springIndicatorTick  uint64
+	springIndicatorCache = map[springIndicatorKey]*springIndicatorState{}
+)
+
+func getSpringIndicatorStateLocked(c *mygoui.Context, id uint64) *springIndicatorState {
+	springIndicatorTick++
+	k := springIndicatorKey{ctx: c, id: id}
+	st := springIndicatorCache[k]
+	if st == nil {
+		st = &springIndicatorState{}
+		springIndicatorCache[k] = st
+	}
+	st.lastUsed = springIndicatorTick
+	if len(springIndicatorCache) > 256 {
+		for key, entry := range springIndicatorCache {
+			if springIndicatorTick-entry.lastUsed > 128 {
+				delete(springIndicatorCache, key)
+			}
+		}
+	}
+	return st
+}
+
 // SyncSpringIndicator positions and animates a paint-only spring selection pill
 // inside host to track active's bounds without triggering layout relayouts.
+// Programmatic selection changes, first mount, and unfocused/non-interactive
+// updates snap immediately to the exact active item bounds so the indicator
+// never freezes behind on a previous item.
 func SyncSpringIndicator(c *mygoui.Context, ind, host, active mygoui.Element, lastY *float32, opts SpringIndicatorOptions) {
 	hostBox, rowBox := host.Bounds(), active.Bounds()
 	var targetY float32
@@ -19,7 +64,8 @@ func SyncSpringIndicator(c *mygoui.Context, ind, host, active mygoui.Element, la
 		targetY = *lastY
 	}
 	fade := float32(1)
-	if rowBox.H > 0 && hostBox.W > 0 {
+	measured := rowBox.H > 0 && hostBox.W > 0
+	if measured {
 		targetY = rowBox.Y - hostBox.Y
 		if lastY != nil {
 			*lastY = targetY
@@ -31,16 +77,114 @@ func SyncSpringIndicator(c *mygoui.Context, ind, host, active mygoui.Element, la
 			ind.Width(rowBox.W)
 		}
 		ind.Height(rowBox.H)
+	} else if active.Valid() && c != nil {
+		// Active element exists on this frame but its bounds are not yet committed.
+		c.Invalidate()
 	}
-	if opts.ReduceMotion || (c != nil && c.Preferences().ReduceMotion) {
+
+	snap := func() {
 		ind.Transform(mygoui.Translation(0, targetY)).Opacity(1 - fade)
+	}
+	instant := opts.ReduceMotion || (c != nil && (c.Preferences().ReduceMotion || c.Instant()))
+	if instant {
+		if indID := ind.ID(); indID != 0 {
+			springIndicatorMu.Lock()
+			st := getSpringIndicatorStateLocked(c, indID)
+			if measured {
+				st.initialized = true
+				st.y, st.fade = targetY, fade
+			} else if !active.Valid() {
+				st.fade = fade
+			}
+			st.animating = false
+			springIndicatorMu.Unlock()
+		}
+		snap()
 		return
 	}
+
 	anim := Snappy
 	if opts.Animation != nil {
 		anim = *opts.Animation
 	}
-	ind.AnimatePose(mygoui.Pose{Y: targetY, Scale: 1, Fade: fade}, anim)
+	interactive := host.Hovered() || active.Hovered() || active.Focused()
+	indID := ind.ID()
+	if indID == 0 {
+		if interactive {
+			ind.AnimatePose(mygoui.Pose{Y: targetY, Scale: 1, Fade: fade}, anim)
+		} else {
+			snap()
+		}
+		return
+	}
+
+	springIndicatorMu.Lock()
+	st := getSpringIndicatorStateLocked(c, indID)
+	if !measured {
+		if active.Valid() {
+			// Wait for first measured frame without seeding a bogus initial position.
+			st.animating = false
+			springIndicatorMu.Unlock()
+			snap()
+			return
+		}
+		if !st.initialized || !interactive {
+			st.fade = fade
+			st.animating = false
+			springIndicatorMu.Unlock()
+			snap()
+			return
+		}
+		if fade != st.fade {
+			st.fade = fade
+			st.animating = true
+		}
+		springIndicatorMu.Unlock()
+		ind.AnimatePose(mygoui.Pose{Y: targetY, Scale: 1, Fade: fade}, anim)
+		return
+	}
+
+	if !st.initialized {
+		st.initialized = true
+		st.y, st.fade = targetY, fade
+		st.animating = false
+		springIndicatorMu.Unlock()
+		snap()
+		return
+	}
+
+	changed := math.Abs(float64(targetY-st.y)) > 0.5 || fade != st.fade
+	if changed {
+		st.y, st.fade = targetY, fade
+		if !interactive {
+			st.animating = false
+			springIndicatorMu.Unlock()
+			snap()
+			return
+		}
+		st.animating = true
+		springIndicatorMu.Unlock()
+		ind.AnimatePose(mygoui.Pose{Y: targetY, Scale: 1, Fade: fade}, anim)
+		return
+	}
+
+	if st.animating {
+		if !ind.Transitioning() {
+			st.animating = false
+		}
+		springIndicatorMu.Unlock()
+		ind.AnimatePose(mygoui.Pose{Y: targetY, Scale: 1, Fade: fade}, anim)
+		return
+	}
+
+	if interactive {
+		springIndicatorMu.Unlock()
+		ind.AnimatePose(mygoui.Pose{Y: targetY, Scale: 1, Fade: fade}, anim)
+		return
+	}
+
+	springIndicatorMu.Unlock()
+	snap()
 }
 
 // AlertBanner renders an inline tone-tinted notice banner with optional action slot.
