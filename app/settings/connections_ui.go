@@ -46,16 +46,6 @@ func insetCard(c *ui.Context, tok *kitui.Tokens, key string, gap float32, fn fun
 }
 
 func (a *Controller) agentConnectionSettings(c *ui.Context) {
-	ui.Column(c).FillWidth().Gap(0).Children(func() { a.agentConnectionSettingsContent(c) })
-}
-
-func (a *Controller) agentConnectionGrid(c *ui.Context, rows []AgentConnection) {
-	for _, row := range rows {
-		a.agentConnectionRow(c, row)
-	}
-}
-
-func (a *Controller) agentConnectionSettingsContent(c *ui.Context) {
 	tok, s := a.tokens(), &a.integrations
 	a.refreshAgentReceiptsIfDue(time.Now())
 	kitui.Group(c, tok, ternary(a.initialSetup, "Agent 接入", "Agent 连接"), "", func() {
@@ -87,7 +77,9 @@ func (a *Controller) agentConnectionSettingsContent(c *ui.Context) {
 				available = append(available, row)
 			}
 		}
-		a.agentConnectionGrid(c, available)
+		for _, row := range available {
+			a.agentConnectionRow(c, row)
+		}
 		if len(unavailable) > 0 {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "agents-toggle-unavailable", Title: ternary(s.ShowUnavailable, "收起其他 Agent", fmt.Sprintf("其他 Agent（%d）", len(unavailable))),
@@ -98,7 +90,9 @@ func (a *Controller) agentConnectionSettingsContent(c *ui.Context) {
 				OnClick: func() { s.ShowUnavailable = !s.ShowUnavailable },
 			})
 			if s.ShowUnavailable {
-				a.agentConnectionGrid(c, unavailable)
+				for _, row := range unavailable {
+					a.agentConnectionRow(c, row)
+				}
 			}
 		}
 		if s.Message != "" && s.MessageScope != "generation" {
@@ -114,13 +108,10 @@ var (
 	warnConnectionStatuses = []string{"environment_receipt_unconfirmed", "verification_environment", "environment_ambiguous", "environment_missing", "environment_unavailable", "staging_not_complete"}
 	warnCaptureStates      = []string{"needs_permission", "needs_hook_trust", "project_disabled", "project_write_denied", "project_pending"}
 	captureDescByState     = map[string]string{
-		"needs_permission":               "允许后将自动采集已授权项目的会话",
-		"deferred":                       "可随时开启自动采集",
-		"check_failed":                   "暂时无法读取采集状态，请重新检测",
-		"awaiting_generation_activation": "启用记忆提炼后将自动验证保存",
-		"project_disabled":               "请检查最近会话所属项目的采集与权限设置",
-		"project_write_denied":           "请检查最近会话所属项目的采集与权限设置",
-		"project_pending":                "请检查最近会话所属项目的采集与权限设置",
+		"needs_permission": "允许后将自动采集已授权项目的会话", "deferred": "可随时开启自动采集",
+		"check_failed": "暂时无法读取采集状态，请重新检测", "awaiting_generation_activation": "启用记忆提炼后将自动验证保存",
+		"project_disabled": "请检查最近会话所属项目的采集与权限设置", "project_write_denied": "请检查最近会话所属项目的采集与权限设置",
+		"project_pending": "请检查最近会话所属项目的采集与权限设置",
 	}
 )
 
@@ -160,8 +151,7 @@ func agentConnectionDesc(row AgentConnection, repair, review bool) (string, bool
 		if !row.Detected {
 			return "已在 Memlane 登记 · 未检测到本机程序", false
 		}
-		return ternary(slices.Contains([]string{"codex", "pi", "traex", "antigravity"}, row.Kind),
-			"已在 Memlane 登记 · 支持自动采集、召回与提炼", "已在 Memlane 登记 · 支持自动采集与记忆召回"), false
+		return ternary(isProcessingCLIKind(row.Kind), "已在 Memlane 登记 · 支持自动采集、召回与提炼", "已在 Memlane 登记 · 支持自动采集与记忆召回"), false
 	case captureVerifiedHealthy(row):
 		return "已验证自动采集与记忆召回", false
 	case captureConnection(row):
@@ -186,11 +176,8 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 	repair, traeIDERepair := needsHookRepair(row), needsTraeIDEHooksRepair(row)
 	preview, previewOpen := s.ConnectionPreviews[row.ID]
 	review := connectionNeedsReview(row)
-	unknownReview := review && row.Status != "requires_review"
-	allowed := connectionCanConnect(row)
+	unknownReview, allowed := review && row.Status != "requires_review", connectionCanConnect(row)
 	version := firstNonEmptyText(row.HostVersion, s.HostVersions[row.Kind], "—")
-	status := connectionStatus(row)
-	badgeTone := agentConnectionBadgeTone(row, repair, review)
 	desc, descMono := agentConnectionDesc(row, repair, review)
 	savedTip := captureSavedTip(row)
 	ui.Column(c.Key("agent-connection-" + row.ID)).FillWidth().Gap(0).Children(func() {
@@ -205,7 +192,7 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 				})
 			},
 			Control: func() {
-				badge := kitui.Badge(c, tok, status, badgeTone)
+				badge := kitui.Badge(c, tok, connectionStatus(row), agentConnectionBadgeTone(row, repair, review))
 				if savedTip != "" {
 					badge.Tooltip(savedTip)
 				}
@@ -213,8 +200,9 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 					kitui.SmallButton(c, tok, ternary(s.EnvironmentOpen[row.ID], "收起目录", "配置目录"), nil, func() { toggleMap(&s.EnvironmentOpen, row.ID) }).
 						Label("查看配置目录：" + name).Disabled(s.Busy)
 				}
-				if shouldExpandChecklist(row) || captureConnection(row) {
-					a.captureConnectionAction(c, row)
+				if shouldExpandChecklist(row) {
+					label := ternary(s.CaptureHelpCollapsed[row.ID], "查看步骤", "收起步骤")
+					kitui.SmallButton(c, tok, label, nil, func() { toggleMap(&s.CaptureHelpCollapsed, row.ID) }).Label(label + "：" + name)
 				}
 				switch {
 				case unknownReview || (review && !traeIDERepair):
@@ -245,7 +233,9 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 		}
 		if repair || review || row.ErrorCode != "" || s.ItemMessages[row.ID] != "" || row.Status == "check_failed" ||
 			(row.Capture != nil && row.Capture.State == "check_failed") || row.LastHookError != nil && !captureVerifiedHealthy(row) {
-			ui.Row(c).Padding(0, kitui.Sp4, kitui.Sp2, kitui.Sp4+36).Children(func() { copyConnectionTroubleshooting(tok, c, row.Kind) })
+			ui.Row(c).Padding(0, kitui.Sp4, kitui.Sp2, kitui.Sp4+36).Children(func() {
+				kitui.TextButton(c, tok, "复制排障指令交给 Agent", func() { c.WriteClipboard(agentTakeoverConnectionTroubleshootPrompt(row.Kind)) })
+			})
 		}
 		if row.Profile != "" || row.EnvironmentIssue != "" || len(row.Environments) > 0 {
 			a.agentEnvironmentDetails(c, row)
@@ -257,10 +247,6 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 			insetMeta(c, tok, message, ui.Color{}, 1.5)
 		}
 	})
-}
-
-func copyConnectionTroubleshooting(tok *kitui.Tokens, c *ui.Context, kind string) {
-	kitui.TextButton(c, tok, "复制排障指令交给 Agent", func() { c.WriteClipboard(agentTakeoverConnectionTroubleshootPrompt(kind)) })
 }
 
 func (a *Controller) refreshConnectionsControl(c *ui.Context, hostName string) {
@@ -283,13 +269,9 @@ func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection
 			kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧连接绑定。", len(preview.DisabledPlugins)), kitui.RoleMeta)
 		}
 		renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
-		action, label := "connect", "确认连接"
-		if repair {
-			action, label = "repair", "确认修复"
-		}
+		action, label := ternary(repair, "repair", "connect"), ternary(repair, "确认修复", "确认连接")
 		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
-			kitui.SmallPrimaryButton(c, tok, label, func() { a.applyConnection(row.ID, action) }).
-				Disabled(s.Busy || s.Loading || !preview.OK)
+			kitui.SmallPrimaryButton(c, tok, label, func() { a.applyConnection(row.ID, action) }).Disabled(s.Busy || s.Loading || !preview.OK)
 			kitui.TextButton(c, tok, "取消", func() { delete(s.ConnectionPreviews, row.ID) })
 		})
 	})
@@ -321,14 +303,7 @@ func (a *Controller) agentEnvironmentDetails(c *ui.Context, row AgentConnection)
 					continue
 				}
 				profile := option.Profile
-				label := "其他目录"
-				if option.Verification {
-					label = "测试目录 · 不可用于日常连接"
-				} else if option.Source == "default" {
-					label = "默认目录"
-				} else if option.Source == "environment" {
-					label = "启动时指定的目录"
-				}
+				label := ternary(option.Verification, "测试目录 · 不可用于日常连接", firstNonEmptyText(map[string]string{"default": "默认目录", "environment": "启动时指定的目录"}[option.Source], "其他目录"))
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 					kitui.Text(c, tok, label+"："+profile, kitui.RoleMeta).Grow(1).MinWidth(0)
 					if option.Exists && !option.Verification {
@@ -347,14 +322,6 @@ func (a *Controller) agentEnvironmentDetails(c *ui.Context, row AgentConnection)
 	})
 }
 
-func (a *Controller) captureConnectionAction(c *ui.Context, row AgentConnection) {
-	tok, s := a.tokens(), &a.integrations
-	if shouldExpandChecklist(row) {
-		label := ternary(s.CaptureHelpCollapsed[row.ID], "查看步骤", "收起步骤")
-		kitui.SmallButton(c, tok, label, nil, func() { toggleMap(&s.CaptureHelpCollapsed, row.ID) }).Label(label + "：" + connectionName(row.Kind))
-	}
-}
-
 func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection) {
 	tok, s := a.tokens(), &a.integrations
 	if row.Capture != nil && row.Capture.State == "check_failed" {
@@ -368,7 +335,7 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 		return
 	}
 	if needsHookTrust(row) {
-		a.hookTrustStepsCard(c, row, true)
+		a.hookTrustStepsCard(c, row)
 		return
 	}
 	insetCard(c, tok, "capture-steps-"+row.ID, 8, func() {
@@ -404,7 +371,7 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 	})
 }
 
-func (a *Controller) hookTrustStepsCard(c *ui.Context, row AgentConnection, inset bool) {
+func (a *Controller) hookTrustStepsCard(c *ui.Context, row AgentConnection) {
 	tok, s := a.tokens(), &a.integrations
 	hostName, copyKey := firstNonEmptyText(connectionName(row.Kind), "CLI"), firstNonEmptyText(row.ID, row.Kind)
 	copiedRecently := false
@@ -414,29 +381,22 @@ func (a *Controller) hookTrustStepsCard(c *ui.Context, row AgentConnection, inse
 			c.After(hookCommandCopyFeedbackDuration - elapsed)
 		}
 	}
-	renderCard := func() {
-		ui.Column(c.Key("hook-trust-card-"+copyKey)).FillWidth().Padding(kitui.Sp3).Gap(kitui.Sp2).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).Children(func() {
-			kitui.Text(c, tok, "1. 新开或重启 "+hostName+"；如弹出「Hooks need review」，选择「Trust all and continue」。", kitui.RoleMeta).FontWeight(500).TextColor(tok.Text1).LineHeight(1.5)
-			kitui.Text(c, tok, "2. 若未自动弹窗（或此前选过跳过），在 CLI 中输入 /hooks，选择 trust all（或批准带 Memlane 的条目）。", kitui.RoleMeta).LineHeight(1.5)
-			kitui.Text(c, tok, "3. 在已添加的项目目录发送一条新消息，再点击下方「重新检测」确认变绿。", kitui.RoleMeta).LineHeight(1.5)
-			ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
-				kitui.SmallButton(c, tok, "复制 /hooks", kitui.IconCopy, func() {
-					c.WriteClipboard("/hooks")
-					setMap(&s.HookCommandCopiedAt, copyKey, c.Now())
-				}).Label("复制 /hooks：" + hostName)
-				if copiedRecently {
-					ui.Row(c).Gap(kitui.Sp1).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, kitui.IconCheck).FontSize(12).TextColor(tok.OK)
-						kitui.Text(c, tok, "已复制", kitui.RoleMeta).TextColor(tok.OK).SingleLine()
-					})
-				}
-				a.refreshConnectionsControl(c, hostName)
-			})
+	insetCard(c, tok, "hook-trust-steps-"+copyKey, kitui.Sp2, func() {
+		kitui.Text(c, tok, "1. 新开或重启 "+hostName+"；如弹出「Hooks need review」，选择「Trust all and continue」。", kitui.RoleMeta).FontWeight(500).TextColor(tok.Text1).LineHeight(1.5)
+		kitui.Text(c, tok, "2. 若未自动弹窗（或此前选过跳过），在 CLI 中输入 /hooks，选择 trust all（或批准带 Memlane 的条目）。", kitui.RoleMeta).LineHeight(1.5)
+		kitui.Text(c, tok, "3. 在已添加的项目目录发送一条新消息，再点击下方「重新检测」确认变绿。", kitui.RoleMeta).LineHeight(1.5)
+		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
+			kitui.SmallButton(c, tok, "复制 /hooks", kitui.IconCopy, func() {
+				c.WriteClipboard("/hooks")
+				setMap(&s.HookCommandCopiedAt, copyKey, c.Now())
+			}).Label("复制 /hooks：" + hostName)
+			if copiedRecently {
+				ui.Row(c).Gap(kitui.Sp1).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, kitui.IconCheck).FontSize(12).TextColor(tok.OK)
+					kitui.Text(c, tok, "已复制", kitui.RoleMeta).TextColor(tok.OK).SingleLine()
+				})
+			}
+			a.refreshConnectionsControl(c, hostName)
 		})
-	}
-	if inset {
-		ui.Column(c.Key("hook-trust-steps-"+copyKey)).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+36).Children(renderCard)
-		return
-	}
-	ui.Column(c.Key("hook-trust-steps-"+copyKey)).FillWidth().Padding(0, 0, kitui.Sp2, 0).Children(renderCard)
+	})
 }

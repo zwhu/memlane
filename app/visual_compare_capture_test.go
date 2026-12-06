@@ -520,16 +520,8 @@ func TestCaptureGraphStatesScreenshots(t *testing.T) {
 		errApp.graphController.Error = "engine_unavailable: engine unavailable"
 		save("graph-error", ui.NewTester(errApp.View, 1200, 820), dark)
 
-		// 3. Empty state + selected entity node bar + updated pending hint
+		// 3. Empty state + selected entity node bar
 		emptyApp := mkApp()
-		p, _ := emptyApp.current()
-		emptyApp.graphPending = graphPendingState{
-			Project:  p.ID,
-			Dataset:  p.Dataset,
-			Identity: emptyApp.readingIdentity,
-			Revision: emptyApp.access.Directory.Revision,
-			Preview:  &settings.ToolGraphPreview{Sessions: 79, Steps: 9113, Token: "tok"},
-		}
 		emptyApp.graphController.Selection = `{"belongs_to_set":["agent_trace_feedbacks","project-memlane-d96c239137d9f169"],"description":"Test helper accepting a testing pointer, a channel of functions, and a readiness predicate.","entity_type":"function","id":"dbc159c2-fe9e-58d1-ad82-4273300dd541","importance":0.189,"label_priority":true,"name":"drainreading","stage":"entity","type":"Entity"}`
 		save("graph-selected-entity", ui.NewTester(emptyApp.View, 1200, 820), dark)
 
@@ -538,12 +530,7 @@ func TestCaptureGraphStatesScreenshots(t *testing.T) {
 		chunkApp.graphController.Selection = `{"belongs_to_set":["user_sessions_from_cache"],"description":"Gateway graph payload normalization and limit guard.","document_id":"doc-99","id":"chunk-1","name":"图谱加载与体积限制设计","stage":"chunk","type":"DocumentChunk"}`
 		save("graph-selected-chunk", ui.NewTester(chunkApp.View, 1200, 820), dark)
 
-		// 5. Tool-message to graph confirmation dialog (explicit high-token warning)
-		dialogApp := mkApp()
-		dialogApp.settingsController.SetToolGraphDialogForTest(p.ID, 79, 9113)
-		save("graph-tool-dialog", ui.NewTester(dialogApp.View, 1200, 820), dark)
-
-		// 6. Project knowledge list anchored cleanly on target row 0 with HasPrev banner and zero stale refresh banner
+		// 5. Project knowledge list anchored cleanly on target row 0 with HasPrev banner and zero stale refresh banner
 		locApp := projectUIFixture()
 		locApp.SetAppearancePreferenceForTest(dark)
 		locApp.page = "知识"

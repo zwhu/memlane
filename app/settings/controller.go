@@ -66,7 +66,6 @@ type Controller struct {
 	setupDeferredMode  bool
 	integrations       IntegrationState
 	access             ProjectAccessState
-	toolGraph          toolGraphUIState
 	poseEnter          kitui.PoseTracker
 	commonAccessScroll ui.ScrollState
 	monitor            ServiceMonitorState
@@ -131,7 +130,6 @@ func (a *Controller) ProjectAccessState() *ProjectAccessState   { return &a.acce
 func (a *Controller) ServiceMonitorState() *ServiceMonitorState { return &a.monitor }
 func (a *Controller) IntegrationState() *IntegrationState       { return &a.integrations }
 func (a *Controller) SetupDeferred() bool                       { return a.setupDeferredMode }
-func (a *Controller) ToolGraphOpen() bool                       { return a.toolGraph.Open }
 func (a *Controller) TraySummaryComputations() uint64           { return a.trayCache.summaryComputations }
 func (a *Controller) ResetTraySummaryCache()                    { a.trayCache = trayFlyoutCache{} }
 func (a *Controller) SetInitialSetupForHost(initial bool)       { a.initialSetup = initial }
@@ -164,7 +162,6 @@ func (a *Controller) ViewProject(c *ui.Context, projectID string) {
 }
 
 func (a *Controller) ViewDialogs(c *ui.Context) {
-	a.toolGraphDialog(c)
 	a.projectRemoveModal(c)
 }
 

@@ -5,29 +5,19 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane/app/shell"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func (g *Controller) toolbar(c *ui.Context, tok *kitui.Tokens) {
-	p, ok := g.project()
 	ui.Row(c).Shrink(0).Padding(kitui.Sp3, kitui.Sp4, kitui.Sp2, kitui.Sp4).Gap(kitui.Sp3).AlignItems(ui.Center).
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
 		kitui.Text(c, tok, "实体关系", kitui.RoleHeading).SingleLine()
 		ui.Spacer(c.Key("graph-toolbar-spacer"))
-		if ok && flag(g.HasControl) && g.OnPreviewToolGraph != nil && (g.ToolGraphSupported == nil || g.ToolGraphSupported()) {
-			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { g.OnPreviewToolGraph(p.ID) })
-		}
 		kitui.SmallButton(c.Key("graph-refresh"), tok, "刷新图谱", kitui.IconRefresh, func() {
 			g.Load()
 		}).Disabled(g.Loading)
 	})
-	if ok && g.RenderPendingHint != nil {
-		g.RenderPendingHint(c, p)
-	}
 }
-
-type PendingHintRenderer func(*ui.Context, shell.ProjectRef)
 
 func humanizeGraphError(raw string) string {
 	trimmed := strings.TrimSpace(raw)

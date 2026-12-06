@@ -69,8 +69,9 @@ type generationEditorDraft struct {
 }
 
 var (
-	providerToLabel = map[string]string{"openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Gemini", "custom": "OpenAI 兼容", "ollama": "Ollama"}
-	labelToProvider = map[string]string{"OpenAI": "openai", "Anthropic": "anthropic", "Gemini": "gemini", "OpenAI 兼容": "custom", "Ollama": "ollama"}
+	processingCLIKinds = []string{"codex", "pi", "traex", "antigravity"}
+	providerToLabel    = map[string]string{"openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Gemini", "custom": "OpenAI 兼容", "ollama": "Ollama"}
+	labelToProvider    = map[string]string{"OpenAI": "openai", "Anthropic": "anthropic", "Gemini": "gemini", "OpenAI 兼容": "custom", "Ollama": "ollama"}
 )
 
 func (g *GenerationDirectory) UnmarshalJSON(data []byte) error {
@@ -95,9 +96,7 @@ func (g *GenerationDirectory) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func isProcessingCLIKind(kind string) bool {
-	return slices.Contains([]string{"codex", "pi", "traex", "antigravity"}, kind)
-}
+func isProcessingCLIKind(kind string) bool { return slices.Contains(processingCLIKinds, kind) }
 
 func (a *Controller) isDetectedProcessingCLI(kind string) bool {
 	if !isProcessingCLIKind(kind) {
@@ -118,7 +117,7 @@ func agentSwitchModel(g GenerationDirectory, profile GenerationProfile) string {
 }
 
 func (a *Controller) hasDetectedProcessingCLI() bool {
-	return slices.ContainsFunc([]string{"codex", "pi", "traex", "antigravity"}, a.isDetectedProcessingCLI)
+	return slices.ContainsFunc(processingCLIKinds, a.isDetectedProcessingCLI)
 }
 
 func (a *Controller) detectedUnconfiguredProcessingCLIs() []bootstrap.RecommendedProcessingCLI {
@@ -223,36 +222,64 @@ func (s *IntegrationState) generationParameterError() error {
 	return err
 }
 
-func generationProfileGroups(g GenerationDirectory) []generationProfileGroup {
-	groups := map[string]*generationProfileGroup{}
+func generationWorkspaceGroups(g GenerationDirectory, mode string, includeCatalog ...bool) []generationProfileGroup {
+	groups, counts, seen := map[string]*generationProfileGroup{}, map[string]int{}, map[string]bool{}
 	ids := make([]string, 0, len(g.Profiles))
 	for id := range g.Profiles {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	wantAgent := mode == "agent_bridge"
 	for _, id := range ids {
 		rows := g.Profiles[id]
 		if len(rows) == 0 {
 			continue
 		}
 		row := rows[len(rows)-1]
+		isAgent := row.Profile.Mode == "agent_bridge"
+		if isAgent != wantAgent {
+			continue
+		}
 		key, title, item := "agent", "Agent CLI", generationProfileItem{ID: id, Row: row}
-		if row.Profile.Mode == "agent_bridge" {
+		if isAgent {
+			seen[row.Profile.BridgeKind] = true
 			item.Icon, item.Title, item.Detail = row.Profile.BridgeKind, generationBridgeLabel(row.Profile.BridgeKind), generationDefaultModel(g, row.Profile.BridgeKind)
 		} else {
-			key, title, item.Title = "provider:"+row.Profile.Provider+":"+row.Profile.Endpoint, firstNonEmptyText(providerToLabel[row.Profile.Provider], row.Profile.Provider), row.Profile.Model
+			key = "provider:" + row.Profile.Provider + ":" + row.Profile.Endpoint
+			title = firstNonEmptyText(providerToLabel[row.Profile.Provider], row.Profile.Provider)
+			item.Title = row.Profile.Model
 		}
 		if groups[key] == nil {
 			groups[key] = &generationProfileGroup{Key: key, Title: title}
+			if !isAgent {
+				counts[title]++
+			}
 		}
 		groups[key].Items = append(groups[key].Items, item)
 	}
-	counts, keys := map[string]int{}, make([]string, 0, len(groups))
-	for k, grp := range groups {
-		keys = append(keys, k)
-		if k != "agent" {
-			counts[grp.Title]++
+	if wantAgent {
+		if groups["agent"] == nil {
+			groups["agent"] = &generationProfileGroup{Key: "agent", Title: "Agent CLI"}
 		}
+		withCatalog := len(includeCatalog) > 0 && includeCatalog[0]
+		for _, kind := range []string{"codex", "traex", "pi", "antigravity"} {
+			profile, ok := g.AgentBridges[kind]
+			if !ok && withCatalog && g.hasAgentModelCatalog(kind) {
+				profile, ok = GenerationProfile{Mode: "agent_bridge", BridgeKind: kind}, true
+			}
+			if !ok || seen[kind] {
+				continue
+			}
+			groups["agent"].Items = append(groups["agent"].Items, generationProfileItem{
+				ID: "agent-" + kind, Row: GenerationRow{Profile: profile}, Title: generationBridgeLabel(kind), Icon: kind, Detail: generationDefaultModel(g, kind),
+			})
+		}
+		order := map[string]int{"codex": 0, "pi": 1, "traex": 2, "antigravity": 3}
+		sort.SliceStable(groups["agent"].Items, func(i, j int) bool { return order[groups["agent"].Items[i].Icon] < order[groups["agent"].Items[j].Icon] })
+	}
+	keys := make([]string, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	result := make([]generationProfileGroup, 0, len(keys))
@@ -266,40 +293,7 @@ func generationProfileGroups(g GenerationDirectory) []generationProfileGroup {
 	return result
 }
 
-func generationWorkspaceGroups(g GenerationDirectory, mode string, includeCatalog ...bool) []generationProfileGroup {
-	groups, seen := []generationProfileGroup{}, map[string]bool{}
-	for _, grp := range generationProfileGroups(g) {
-		if (grp.Key == "agent") != (mode == "agent_bridge") {
-			continue
-		}
-		for _, item := range grp.Items {
-			seen[item.Row.Profile.BridgeKind] = true
-		}
-		groups = append(groups, grp)
-	}
-	if mode == "agent_bridge" {
-		if len(groups) == 0 {
-			groups = append(groups, generationProfileGroup{Key: "agent", Title: "Agent CLI"})
-		}
-		for _, kind := range []string{"codex", "traex", "pi", "antigravity"} {
-			profile, ok := g.AgentBridges[kind]
-			if !ok && len(includeCatalog) > 0 && includeCatalog[0] && g.hasAgentModelCatalog(kind) {
-				profile, ok = GenerationProfile{Mode: "agent_bridge", BridgeKind: kind}, true
-			}
-			if !ok || seen[kind] {
-				continue
-			}
-			groups[0].Items = append(groups[0].Items, generationProfileItem{
-				ID: "agent-" + kind, Row: GenerationRow{Profile: profile}, Title: generationBridgeLabel(kind), Icon: kind, Detail: generationDefaultModel(g, kind),
-			})
-		}
-		order := map[string]int{"codex": 0, "pi": 1, "traex": 2, "antigravity": 3}
-		sort.SliceStable(groups[0].Items, func(i, j int) bool { return order[groups[0].Items[i].Icon] < order[groups[0].Items[j].Icon] })
-	}
-	return groups
-}
-
-// --- Draft, save, validate, next, delete ---
+// --- Draft, save, validate, activate, delete ---
 
 func (s *IntegrationState) draftProfile() GenerationProfile {
 	p := GenerationProfile{Mode: s.DraftMode, Model: strings.TrimSpace(s.Model), MaxConcurrentRequests: s.MaxConcurrentRequests}
@@ -360,13 +354,34 @@ func (s *IntegrationState) editProfile(id string, row GenerationRow) {
 	s.ValidationStartedAt = time.Time{}
 }
 
+func (a *Controller) runGenerationMutation(timeout time.Duration, reloadOnError bool, work func(context.Context, *api.Client) error, apply func(dir GenerationDirectory, dirErr, opErr error)) {
+	client, ok := a.accessClient()
+	if !ok || !a.canDispatch() {
+		return
+	}
+	a.goTimeout(timeout, func(ctx context.Context) func() {
+		var dir GenerationDirectory
+		apiCl, err := client.apiClient()
+		dirErr := err
+		if err == nil {
+			err = work(ctx, apiCl)
+			if err == nil || reloadOnError {
+				dirErr = apiCl.ControlGeneration(ctx, &dir)
+			}
+		}
+		return func() {
+			a.integrations.Busy = false
+			apply(dir, dirErr, err)
+		}
+	})
+}
+
 func (a *Controller) saveGeneration() { a.saveGenerationCandidate(false) }
 
 func (a *Controller) saveGenerationCandidate(agentApply bool) {
-	client, ok := a.accessClient()
 	s := &a.integrations
 	s.GenerationAgentApply = false
-	if !ok || s.Busy {
+	if _, ok := a.accessClient(); !ok || s.Busy {
 		return
 	}
 	profile := s.draftProfile()
@@ -382,52 +397,45 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 		s.Error = "请填写模型、API 地址和密钥"
 		return
 	}
-	op := integrationOperation()
-	s.Busy, s.Error = true, ""
+	op, id, revision := integrationOperation(), s.ProfileID, s.Generation.Revision
 	key := ternary(profile.Provider == "ollama", "", s.APIKey)
-	s.APIKey = ""
+	s.Busy, s.Error, s.APIKey = true, "", ""
 	s.KeyEpoch++
-	id, revision := s.ProfileID, s.Generation.Revision
-	a.goTimeout(25*time.Second, func(ctx context.Context) func() {
+	var resp struct {
+		Result GenerationRef `json:"result"`
+	}
+	a.runGenerationMutation(25*time.Second, false, func(ctx context.Context, apiCl *api.Client) error {
 		payload := map[string]any{"expected_revision": revision, "operation_id": op, "profile": profile}
 		if key != "" {
 			payload["api_key"] = key
 		}
-		var response struct {
-			Result GenerationRef `json:"result"`
-		}
-		apiCl, err := client.apiClient()
-		if err == nil {
-			err = apiCl.ControlSaveGenerationProfile(ctx, id, payload, &response)
-		}
+		err := apiCl.ControlSaveGenerationProfile(ctx, id, payload, &resp)
 		key = ""
 		delete(payload, "api_key")
-		var directory GenerationDirectory
+		return err
+	}, func(dir GenerationDirectory, dirErr, err error) {
 		if err == nil {
-			err = apiCl.ControlGeneration(ctx, &directory)
+			err = dirErr
 		}
-		return func() {
-			s.Busy = false
-			if err != nil {
-				s.GenerationAgentApply = false
-				if rejected, ok := isClientRejection(err); ok && (rejected.Status == http.StatusConflict || rejected.Code != "") {
-					s.Error = "保存未通过：" + ControlUserError(err) + ternary(profile.Mode == "provider", "；新密钥需要重新填写。", "")
-				} else {
-					s.Error = "保存未通过，请检查配置后再次保存。" + ternary(profile.Mode == "provider", "新密钥需要重新填写。", "")
-				}
-				return
+		if err != nil {
+			s.GenerationAgentApply = false
+			if rejected, ok := isClientRejection(err); ok && (rejected.Status == http.StatusConflict || rejected.Code != "") {
+				s.Error = "保存未通过：" + ControlUserError(err) + ternary(profile.Mode == "provider", "；新密钥需要重新填写。", "")
+			} else {
+				s.Error = "保存未通过，请检查配置后再次保存。" + ternary(profile.Mode == "provider", "新密钥需要重新填写。", "")
 			}
-			s.Generation = directory
-			row, found := directory.row(&response.Result)
-			if !found {
-				s.GenerationAgentApply, s.Error = false, "尚未找到原保存回执"
-				return
-			}
-			s.editProfile(id, row)
-			s.Message, s.MessageScope = "配置已保存，当前使用未改变", "generation"
-			if agentApply && s.AgentModelPicker.ID == id {
-				a.validateAgentModelCandidate()
-			}
+			return
+		}
+		s.Generation = dir
+		row, found := dir.row(&resp.Result)
+		if !found {
+			s.GenerationAgentApply, s.Error = false, "尚未找到原保存回执"
+			return
+		}
+		s.editProfile(id, row)
+		s.Message, s.MessageScope = "配置已保存，当前使用未改变", "generation"
+		if agentApply && s.AgentModelPicker.ID == id {
+			a.validateAgentModelCandidate()
 		}
 	})
 }
@@ -444,12 +452,9 @@ func (a *Controller) validateGeneration() {
 	}
 	ref, revision, op := *s.Saved, s.Generation.Revision, integrationOperation()
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
-	s.ValidationCancel = cancel
-	s.ValidationOperation = op
+	s.ValidationCancel, s.ValidationOperation, s.ValidationStartedAt = cancel, op, time.Now()
 	s.Validation = GenerationValidation{Status: "running", Phase: "probe"}
-	s.ValidationStartedAt = time.Now()
-	s.Error = ""
-	s.Message, s.MessageScope = "正在验证…", "generation"
+	s.Error, s.Message, s.MessageScope = "", "正在验证…", "generation"
 
 	validateClient := client
 	hc := controlplane.NewLoopbackHTTPClient(client.HTTP, 0)
@@ -461,9 +466,7 @@ func (a *Controller) validateGeneration() {
 		var receipt GenerationValidation
 		valCl, err := validateClient.apiClient()
 		if err == nil {
-			err = valCl.ControlValidateGeneration(ctx, map[string]any{
-				"expected_revision": revision, "operation_id": op, "profile": ref,
-			}, &receipt)
+			err = valCl.ControlValidateGeneration(ctx, map[string]any{"expected_revision": revision, "operation_id": op, "profile": ref}, &receipt)
 		}
 		ctxErr := ctx.Err()
 		var dir GenerationDirectory
@@ -471,8 +474,7 @@ func (a *Controller) validateGeneration() {
 		if ctxErr == nil {
 			readCtx, readCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			var readCl *api.Client
-			readCl, readErr = client.apiClient()
-			if readErr == nil {
+			if readCl, readErr = client.apiClient(); readErr == nil {
 				readErr = readCl.ControlGeneration(readCtx, &dir)
 			}
 			readCancel()
@@ -485,34 +487,27 @@ func (a *Controller) validateGeneration() {
 			if readErr == nil && ctxErr == nil {
 				s.Generation = dir
 			}
-			if errors.Is(ctxErr, context.Canceled) {
-				s.GenerationAgentApply = false
+			switch {
+			case errors.Is(ctxErr, context.Canceled):
+				s.GenerationAgentApply, s.Message = false, ""
 				if generationValidationActive(s.Validation) {
 					s.Validation = GenerationValidation{Status: "failed", ErrorCode: "validation_interrupted"}
 				}
-				s.Message = ""
 				a.RefreshIntegrations()
-				return
-			}
-			if errors.Is(ctxErr, context.DeadlineExceeded) {
-				s.GenerationAgentApply = false
+			case errors.Is(ctxErr, context.DeadlineExceeded):
+				s.GenerationAgentApply, s.Message, s.Error = false, "", "等待验证超时，请重试。"
 				s.Validation = GenerationValidation{Status: "result_unknown", ErrorCode: "validation_timeout"}
-				s.Message, s.Error = "", "等待验证超时，请重试。"
 				a.RefreshIntegrations()
-				return
-			}
-			s.Message = ""
-			if err != nil {
-				s.GenerationAgentApply = false
+			case err != nil:
+				s.GenerationAgentApply, s.Message, s.Error = false, "", ControlUserError(err)
 				s.Validation = GenerationValidation{Status: "failed"}
-				s.Error = ControlUserError(err)
-				return
-			}
-			s.Validation, s.Error = receipt, ""
-			if generationValidationCanFinish(receipt) {
-				a.finishAgentModelValidation(op, receipt)
-			} else {
-				s.GenerationAgentApply = false
+			default:
+				s.Validation, s.Message, s.Error = receipt, "", ""
+				if generationValidationCanFinish(receipt) {
+					a.finishAgentModelValidation(op, receipt)
+				} else {
+					s.GenerationAgentApply = false
+				}
 			}
 		})
 	}()
@@ -532,7 +527,7 @@ func (a *Controller) cancelGenerationValidation() {
 	s.Error, s.Message, s.MessageScope = "", "已停止验证", "generation"
 }
 
-// --- Delete ---
+// --- Delete & Synchronous Activation ---
 
 func (s *IntegrationState) generationDeleteBlock(id string) string {
 	switch {
@@ -542,11 +537,9 @@ func (s *IntegrationState) generationDeleteBlock(id string) string {
 		return "请先改选下次启动使用的模型"
 	}
 	for _, v := range s.Generation.Validations {
-		if v.Status != "queued" && v.Status != "running" && v.Status != "result_unknown" {
-			continue
-		}
-		if (v.Reference != nil && v.Reference.ID == id) ||
-			(v.Digest != "" && slices.ContainsFunc(s.Generation.Profiles[id], func(row GenerationRow) bool { return row.Digest == v.Digest })) {
+		if (v.Status == "queued" || v.Status == "running" || v.Status == "result_unknown") &&
+			((v.Reference != nil && v.Reference.ID == id) ||
+				(v.Digest != "" && slices.ContainsFunc(s.Generation.Profiles[id], func(row GenerationRow) bool { return row.Digest == v.Digest }))) {
 			return "请先停止或核对这个模型的验证"
 		}
 	}
@@ -555,8 +548,7 @@ func (s *IntegrationState) generationDeleteBlock(id string) string {
 
 func (a *Controller) deleteGeneration() {
 	s := &a.integrations
-	client, ok := a.accessClient()
-	if !ok || s.Busy || s.DeleteProfile == nil || !a.canDispatch() {
+	if _, ok := a.accessClient(); !ok || s.Busy || s.DeleteProfile == nil || !a.canDispatch() {
 		return
 	}
 	ref := *s.DeleteProfile
@@ -566,47 +558,37 @@ func (a *Controller) deleteGeneration() {
 	}
 	s.Busy, s.DeleteError = true, ""
 	revision, op := s.Generation.Revision, integrationOperation()
-	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		var reply struct {
-			Result generationDeletionReceipt `json:"result"`
+	var reply struct {
+		Result generationDeletionReceipt `json:"result"`
+	}
+	a.runGenerationMutation(20*time.Second, true, func(ctx context.Context, apiCl *api.Client) error {
+		return apiCl.ControlDeleteGenerationProfile(ctx, ref.ID, map[string]any{
+			"expected_revision": revision, "operation_id": op, "profile_revision": ref.Revision,
+		}, &reply)
+	}, func(dir GenerationDirectory, dirErr, err error) {
+		if dirErr == nil {
+			s.Generation = dir
 		}
-		var dir GenerationDirectory
-		apiCl, err := client.apiClient()
-		var readErr error
-		if err == nil {
-			err = apiCl.ControlDeleteGenerationProfile(ctx, ref.ID, map[string]any{
-				"expected_revision": revision, "operation_id": op, "profile_revision": ref.Revision,
-			}, &reply)
-			readErr = apiCl.ControlGeneration(ctx, &dir)
-		} else {
-			readErr = err
+		if rejection, ok := isClientRejection(err); ok && slices.Contains([]int{400, 401, 403, 404, 409}, rejection.Status) {
+			s.DeleteError = "配置已变化或仍在使用，请重新读取后再删除。"
+			return
 		}
-		return func() {
-			s.Busy = false
-			if readErr == nil {
-				s.Generation = dir
-			}
-			if rejection, ok := isClientRejection(err); ok && slices.Contains([]int{400, 401, 403, 404, 409}, rejection.Status) {
-				s.DeleteError = "配置已变化或仍在使用，请重新读取后再删除。"
-				return
-			}
-			if err != nil || reply.Result.ID != ref.ID || !reply.Result.Deleted {
-				s.DeleteError = "删除失败，请稍后重试。"
-				return
-			}
-			a.applyGenerationDeletion(ref.ID)
-			s.Message, s.MessageScope = "模型配置已删除", "generation"
+		if err != nil || reply.Result.ID != ref.ID || !reply.Result.Deleted {
+			s.DeleteError = "删除失败，请稍后重试。"
+			return
 		}
+		a.applyGenerationDeletion(ref.ID)
+		s.Message, s.MessageScope = "模型配置已删除", "generation"
 	})
 }
 
 func (a *Controller) applyGenerationDeletion(profileID string) {
 	s := &a.integrations
 	delete(s.Generation.Profiles, profileID)
+	delete(s.GenerationDrafts, profileID)
 	if s.ProviderChoiceID == profileID {
 		s.ProviderChoiceID = ""
 	}
-	delete(s.GenerationDrafts, profileID)
 	for mode, id := range s.GenerationModeSelection {
 		if id == profileID {
 			delete(s.GenerationModeSelection, mode)
@@ -619,41 +601,28 @@ func (a *Controller) applyGenerationDeletion(profileID string) {
 	s.DeleteProfile, s.DeleteError, s.DeleteOpen = nil, "", false
 }
 
-// --- Synchronous activation ---
-
 func (a *Controller) activateGenerationProfile(ref GenerationRef) {
 	s := &a.integrations
-	client, ok := a.accessClient()
-	if !ok || s.Busy || !a.generationCanUse(&ref) || !a.canDispatch() {
+	if _, ok := a.accessClient(); !ok || s.Busy || !a.generationCanUse(&ref) || !a.canDispatch() {
 		return
 	}
 	s.Busy, s.Error, s.AgentChoiceID, s.ProviderChoiceID = true, "", "", ""
 	revision := s.Generation.Revision
-	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		var dir GenerationDirectory
-		apiCl, err := client.apiClient()
-		var readErr error
-		if err == nil {
-			err = apiCl.ControlActivateGeneration(ctx, map[string]any{
-				"profile": ref, "expected_revision": revision, "operation_id": integrationOperation(),
-			}, nil)
-			readErr = apiCl.ControlGeneration(ctx, &dir)
-		} else {
-			readErr = err
+	a.runGenerationMutation(20*time.Second, true, func(ctx context.Context, apiCl *api.Client) error {
+		return apiCl.ControlActivateGeneration(ctx, map[string]any{
+			"profile": ref, "expected_revision": revision, "operation_id": integrationOperation(),
+		}, nil)
+	}, func(dir GenerationDirectory, dirErr, err error) {
+		if dirErr == nil {
+			s.Generation = dir
 		}
-		return func() {
-			s.Busy = false
-			if readErr == nil {
-				s.Generation = dir
-			}
-			if err != nil {
-				s.Error = ControlUserError(err)
-				return
-			}
-			s.Error, s.Message, s.MessageScope = "", "已切换提炼模型", "generation"
-			if s.AgentModelPicker.ID == ref.ID {
-				a.closeAgentModelPicker()
-			}
+		if err != nil {
+			s.Error = ControlUserError(err)
+			return
+		}
+		s.Error, s.Message, s.MessageScope = "", "已切换提炼模型", "generation"
+		if s.AgentModelPicker.ID == ref.ID {
+			a.closeAgentModelPicker()
 		}
 	})
 }
@@ -669,10 +638,17 @@ func generationValidationCanFinish(v GenerationValidation) bool {
 		(v.Status == "result_unknown" && v.ErrorCode != "" && v.ErrorCode != "validation_cleanup_unconfirmed")
 }
 
-var generationPhaseLabels = map[string]string{
-	"queued": "正在等待执行", "prepare": "正在准备验证环境", "bridge_start": "正在启动 Agent 模型代理",
-	"process_spawn": "正在启动验证进程", "probe": "正在向模型发送真实验证", "cleanup": "正在清理验证进程",
-}
+var (
+	generationPhaseLabels = map[string]string{
+		"queued": "正在等待执行", "prepare": "正在准备验证环境", "bridge_start": "正在启动 Agent 模型代理",
+		"process_spawn": "正在启动验证进程", "probe": "正在向模型发送真实验证", "cleanup": "正在清理验证进程",
+	}
+	validationDiagnosticCodes = map[string]string{
+		"dns_resolution_failed": "DNS 解析失败", "connection_refused": "连接被拒绝", "connection_error": "连接异常",
+		"probe_output_too_large": "验证回执超过大小上限", "probe_output_invalid_json": "验证回执无法解析",
+		"probe_output_invalid_schema": "验证回执格式无效", "ollama_native_schema_unverified": "Ollama 结构化能力回执缺失或不匹配",
+	}
+)
 
 func generationValidationStageLabel(v GenerationValidation) string {
 	if v.Status == "running" {
@@ -705,24 +681,6 @@ func generationValidationSlowNotice(elapsed time.Duration, v GenerationValidatio
 	return fmt.Sprintf("响应较慢（已等待 %d 秒）：模型或网络仍在处理中，无需重复点击。可继续等待或点击「停止验证」。", elapsed/time.Second)
 }
 
-var (
-	validationDiagnosticCodes = map[string]string{
-		"dns_resolution_failed": "DNS 解析失败", "connection_refused": "连接被拒绝", "connection_error": "连接异常",
-		"probe_output_too_large": "验证回执超过大小上限", "probe_output_invalid_json": "验证回执无法解析",
-		"probe_output_invalid_schema": "验证回执格式无效", "ollama_native_schema_unverified": "Ollama 结构化能力回执缺失或不匹配",
-	}
-	validationBridgeErrors = map[string]string{
-		"pi_authentication_required": "Pi 需要登录",
-	}
-)
-
-func validationBridgeErrorLabel(code string) string {
-	if label := validationBridgeErrors[code]; label != "" {
-		return label
-	}
-	return strings.TrimSuffix(generationValidationMessages[code], "。")
-}
-
 func generationValidationDiagnosticLine(v GenerationValidation) string {
 	var parts []string
 	if stage := generationPhaseLabels[firstNonEmptyText(v.DiagnosticStage, v.FailedPhase)]; stage != "" {
@@ -734,7 +692,9 @@ func generationValidationDiagnosticLine(v GenerationValidation) string {
 	if label := validationDiagnosticCodes[v.DiagnosticCode]; label != "" && !slices.Contains(parts, label) {
 		parts = append(parts, label)
 	}
-	if label := validationBridgeErrorLabel(v.BridgeErrorCode); label != "" {
+	if v.BridgeErrorCode == "pi_authentication_required" {
+		parts = append(parts, "Pi 需要登录")
+	} else if label := strings.TrimSuffix(generationValidationMessages[v.BridgeErrorCode], "。"); label != "" {
 		parts = append(parts, label)
 	}
 	if v.ProcessExitCode != nil && *v.ProcessExitCode != 0 {

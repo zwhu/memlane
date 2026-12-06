@@ -24,8 +24,34 @@ const (
 )
 
 var (
-	loadAgentVersionsFn = loadAgentVersions
-	agentVersionPattern = regexp.MustCompile(`\b[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\b`)
+	loadAgentVersionsFn      = loadAgentVersions
+	agentVersionPattern      = regexp.MustCompile(`\b[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\b`)
+	reviewConnectionStatuses = []string{"requires_review", "activation_unknown", "preparation_unknown", "staging_unknown", "agent_creation_unconfirmed"}
+	activeConnectionStatuses = append([]string{"configured_pending_new_session", "prepared"}, reviewConnectionStatuses...)
+	connectionDisplayNames   = map[string]string{
+		"antigravity": "Gemini App", "codex": "Codex", "pi": "pi", "traex": "TRAE CLI",
+		"trae_ide": "TRAE CN", "trae-ide": "TRAE CN", "claude_code": "Claude Code", "cursor": "Cursor", "opencode": "OpenCode",
+	}
+	captureStatusLabels = map[string]string{
+		"needs_hook_trust": "待信任 Hooks", "needs_permission": "需要允许自动采集", "deferred": "自动采集未开启",
+		"waiting_session": "等待新会话验证", "waiting_message": "等待消息采集", "healthy": "自动采集正常",
+		"check_failed": "采集状态读取失败", "project_disabled": "项目未开启自动采集",
+		"project_write_denied": "Agent 无项目写入权限", "project_pending": "项目设置待确认",
+	}
+	connectionStatusLabels = map[string]string{
+		"registered": "已登记", "verification_environment": "需要更换配置目录", "environment_ambiguous": "请选择配置目录",
+		"environment_missing": "配置目录不可用", "environment_unavailable": "配置目录不可用",
+		"environment_receipt_unconfirmed": "配置目录待核对", "staging_not_complete": "上次准备未完成", "prepared": "等待确认",
+	}
+	hookErrorReasonLabels = map[string]string{
+		"dataset_write_denied": "当前 Agent 没有该项目的读写权限", "capture_paused": "当前 Agent 在该项目中的自动采集已暂停",
+		"project_protected": "受保护项目禁止 Agent 采集", "dataset_read_denied": "当前 Agent 没有该项目的读取权限",
+	}
+	hookErrorCodedLabels = map[string]string{
+		"installation_not_activated": "插件尚未完成激活", "native_transcript_identity_required": "会话文件路径未通过校验",
+		"existing_conversation_not_captured": "当前仍是安装前的旧会话（仅记录新会话）",
+		"host_workspace_required":            "未收到当前项目工作目录", "project_policy_unconfirmed": "无法确认项目权限或控制服务未响应",
+	}
 )
 
 type (
@@ -99,48 +125,30 @@ func (s *IntegrationState) syncHostVersions(rows []AgentConnection) {
 	}
 }
 
-func integrationOperation() string { return "ui-" + rand.Text() }
-
-var connectionDisplayNames = map[string]string{
-	"antigravity": "Gemini App", "codex": "Codex", "pi": "pi", "traex": "TRAE CLI",
-	"trae_ide": "TRAE CN", "trae-ide": "TRAE CN", "claude_code": "Claude Code", "cursor": "Cursor", "opencode": "OpenCode",
-}
-
-func connectionName(kind string) string { return firstNonEmptyText(connectionDisplayNames[kind], kind) }
-
-func isBetaSupportedAgentKind(kind string) bool {
-	return slices.Contains([]string{"codex", "antigravity", "pi", "traex", "trae_ide"}, kind)
-}
-
-var reviewConnectionStatuses = []string{"requires_review", "activation_unknown", "preparation_unknown", "staging_unknown", "agent_creation_unconfirmed"}
-var activeConnectionStatuses = append([]string{"configured_pending_new_session", "prepared"}, reviewConnectionStatuses...)
-
+func integrationOperation() string              { return "ui-" + rand.Text() }
+func connectionName(kind string) string         { return firstNonEmptyText(connectionDisplayNames[kind], kind) }
+func isBetaSupportedAgentKind(kind string) bool { return slices.Contains([]string{"codex", "antigravity", "pi", "traex", "trae_ide"}, kind) }
 func connectionNeedsReview(row AgentConnection) bool {
 	return slices.Contains(reviewConnectionStatuses, row.Status)
 }
-
 func isAgentVisibleInBeta(row AgentConnection) bool {
 	return isBetaSupportedAgentKind(row.Kind) || slices.Contains(activeConnectionStatuses, row.Status)
 }
-
+func isTraeIDEHookRepairErrorCode(code string) bool {
+	return code == "trae_ide_hook_changed_requires_review" || code == "trae_ide_unsupported_hook_events"
+}
+func needsHookRepair(row AgentConnection) bool {
+	return row.NeedsHookRepair || isTraeIDEHookRepairErrorCode(row.ErrorCode)
+}
+func needsHookTrust(row AgentConnection) bool {
+	return (row.Capture == nil || row.Capture.Reason != "hook_binding_mismatch") &&
+		(row.NeedsHookTrust || (row.Capture != nil && row.Capture.State == "needs_hook_trust"))
+}
 func connectionUnavailable(row AgentConnection) bool {
 	if needsHookRepair(row) || needsHookTrust(row) || slices.Contains(activeConnectionStatuses, row.Status) {
 		return false
 	}
 	return row.Status == "integration_pending" || row.Status == "component_unavailable" || !row.Detected
-}
-
-var captureStatusLabels = map[string]string{
-	"needs_hook_trust": "待信任 Hooks", "needs_permission": "需要允许自动采集", "deferred": "自动采集未开启",
-	"waiting_session": "等待新会话验证", "waiting_message": "等待消息采集", "healthy": "自动采集正常",
-	"check_failed": "采集状态读取失败", "project_disabled": "项目未开启自动采集",
-	"project_write_denied": "Agent 无项目写入权限", "project_pending": "项目设置待确认",
-}
-
-var connectionStatusLabels = map[string]string{
-	"registered": "已登记", "verification_environment": "需要更换配置目录", "environment_ambiguous": "请选择配置目录",
-	"environment_missing": "配置目录不可用", "environment_unavailable": "配置目录不可用",
-	"environment_receipt_unconfirmed": "配置目录待核对", "staging_not_complete": "上次准备未完成", "prepared": "等待确认",
 }
 
 func connectionStatus(row AgentConnection) string {
@@ -175,19 +183,6 @@ func connectionStatus(row AgentConnection) string {
 		return ternary(row.Status == "requires_review" && row.ErrorCode == "host_executable_changed", "应用已更新，待核对", "连接结果待确认")
 	}
 	return ternary(row.Detected, "未连接", "未安装")
-}
-
-func isTraeIDEHookRepairErrorCode(code string) bool {
-	return code == "trae_ide_hook_changed_requires_review" || code == "trae_ide_unsupported_hook_events"
-}
-
-func needsHookRepair(row AgentConnection) bool {
-	return row.NeedsHookRepair || isTraeIDEHookRepairErrorCode(row.ErrorCode)
-}
-
-func needsHookTrust(row AgentConnection) bool {
-	return (row.Capture == nil || row.Capture.Reason != "hook_binding_mismatch") &&
-		(row.NeedsHookTrust || (row.Capture != nil && row.Capture.State == "needs_hook_trust"))
 }
 
 func hookTrustSummary(row AgentConnection) string {
@@ -284,21 +279,8 @@ func shouldExpandChecklist(row AgentConnection) bool {
 	}, row.Capture.State) {
 		return true
 	}
-	if needsTraeIDEHooksRepair(row) || connectionNeedsReview(row) || row.Status == "environment_receipt_unconfirmed" || row.Status == "check_failed" {
-		return true
-	}
-	return row.Status == "configured_pending_new_session" && (captureConnection(row) || row.NewSessions == 0)
-}
-
-var hookErrorReasonLabels = map[string]string{
-	"dataset_write_denied": "当前 Agent 没有该项目的读写权限", "capture_paused": "当前 Agent 在该项目中的自动采集已暂停",
-	"project_protected": "受保护项目禁止 Agent 采集", "dataset_read_denied": "当前 Agent 没有该项目的读取权限",
-}
-
-var hookErrorCodedLabels = map[string]string{
-	"installation_not_activated": "插件尚未完成激活", "native_transcript_identity_required": "会话文件路径未通过校验",
-	"existing_conversation_not_captured": "当前仍是安装前的旧会话（仅记录新会话）",
-	"host_workspace_required":            "未收到当前项目工作目录", "project_policy_unconfirmed": "无法确认项目权限或控制服务未响应",
+	return needsTraeIDEHooksRepair(row) || connectionNeedsReview(row) || row.Status == "environment_receipt_unconfirmed" || row.Status == "check_failed" ||
+		(row.Status == "configured_pending_new_session" && (captureConnection(row) || row.NewSessions == 0))
 }
 
 func hookErrorSummary(e *AgentHookError) string {
@@ -340,10 +322,7 @@ func (a *Controller) captureReadFailed() {
 }
 
 func connectionCanConnect(row AgentConnection) bool {
-	if !row.Detected {
-		return false
-	}
-	return row.Status == "" || row.Status == "not_connected" || row.Status == "staging_not_complete" || row.Status == "prepared"
+	return row.Detected && (row.Status == "" || row.Status == "not_connected" || row.Status == "staging_not_complete" || row.Status == "prepared")
 }
 
 // --- Refresh & Environment Selection ---
@@ -357,9 +336,8 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 	if !ok || s.Loading || s.Busy || !a.canDispatch() {
 		return
 	}
-	s.Loading = true
+	s.Loading, s.NextReceiptCheck = true, time.Now().Add(10*time.Second)
 	s.Request++
-	s.NextReceiptCheck = time.Now().Add(10 * time.Second)
 	request, config := s.Request, a.config
 	a.goTimeout(25*time.Second, func(ctx context.Context) func() {
 		var connections ConnectionsDirectory
@@ -367,28 +345,22 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 		var connErr, genErr error
 		apiCl, clientErr := client.apiClient()
 		var wg sync.WaitGroup
-		if !config.GenerationSetupOnly {
+		fetch := func(enabled bool, dst *error, call func() error) {
+			if !enabled {
+				return
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				if clientErr != nil {
-					connErr = clientErr
+					*dst = clientErr
 					return
 				}
-				connErr = apiCl.ControlConnections(ctx, true, &connections)
+				*dst = call()
 			}()
 		}
-		if includeGeneration {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if clientErr != nil {
-					genErr = clientErr
-					return
-				}
-				genErr = apiCl.ControlGeneration(ctx, &generation)
-			}()
-		}
+		fetch(!config.GenerationSetupOnly, &connErr, func() error { return apiCl.ControlConnections(ctx, true, &connections) })
+		fetch(includeGeneration, &genErr, func() error { return apiCl.ControlGeneration(ctx, &generation) })
 		wg.Wait()
 		connectionsLoaded := !config.GenerationSetupOnly && connErr == nil
 		if connectionsLoaded {
@@ -399,8 +371,7 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 				return
 			}
 			s.Loading = false
-			if s.Busy || a.config.ProjectControl == nil || *a.config.ProjectControl != client.Config ||
-				a.config.GenerationSetupOnly != config.GenerationSetupOnly {
+			if s.Busy || a.config.ProjectControl == nil || *a.config.ProjectControl != client.Config || a.config.GenerationSetupOnly != config.GenerationSetupOnly {
 				return
 			}
 			s.ConnectionsError = ControlUserError(connErr)
@@ -495,9 +466,7 @@ func (a *Controller) selectAgentEnvironment(row AgentConnection, profile string)
 		var result ConnectionsDirectory
 		apiCl, err := client.apiClient()
 		if err == nil {
-			err = apiCl.ControlUpdateConnectionEnvironment(ctx, map[string]any{
-				"expected_revision": revision, "kind": row.Kind, "profile": profile,
-			}, &result)
+			err = apiCl.ControlUpdateConnectionEnvironment(ctx, map[string]any{"expected_revision": revision, "kind": row.Kind, "profile": profile}, &result)
 		}
 		return func() {
 			if s.Request != request {
@@ -508,8 +477,7 @@ func (a *Controller) selectAgentEnvironment(row AgentConnection, profile string)
 				s.Error = "环境选择结果未确认，请重新检测核对；不会重复提交。"
 				return
 			}
-			s.Connections = result
-			s.Selected, s.EnvironmentOpen = map[string]bool{}, map[string]bool{}
+			s.Connections, s.Selected, s.EnvironmentOpen = result, map[string]bool{}, map[string]bool{}
 			s.Message, s.MessageScope = "已选择连接环境，请连接该环境并在 Agent 中新建会话。", "connections"
 		}
 	})
@@ -560,7 +528,7 @@ func resolveAgentExecutable(kind string, names ...string) string {
 	if kind == "antigravity" {
 		const bundle = "Applications/Gemini.app/Contents/Helpers/agy"
 		for _, p := range []string{filepath.Join(home, bundle), "/" + bundle} {
-			if home != "" && isExec(p) || p[0] == '/' && isExec(p) {
+			if (home != "" || p[0] == '/') && isExec(p) {
 				return p
 			}
 		}
@@ -684,12 +652,10 @@ func (a *Controller) applyConnection(id, action string) {
 		var out controlplane.ConnectionActionResult
 		var directory ConnectionsDirectory
 		apiCl, err := client.apiClient()
-		var readErr error
+		readErr := err
 		if err == nil {
 			err = apiCl.ControlConnectionAction(ctx, http.MethodPost, id, "apply", payload, &out)
 			readErr = apiCl.ControlConnections(ctx, false, &directory)
-		} else {
-			readErr = err
 		}
 		return func() {
 			s.Busy = false
@@ -712,20 +678,6 @@ func (a *Controller) applyConnection(id, action string) {
 
 // --- Agent Takeover Prompts ---
 
-const agentSetupPrompt = `请帮我在这台 Mac 上配好 Memlane，让我能用已有的记忆库，记录我选中的 Agent 的对话，并按我的选择开启记忆提炼。请在这次会话里直接操作，先检查现状，已完成的步骤直接复用。
-
-先找到本机的 Memlane.app，运行它的 doctor --json。默认命令是 "/Applications/Memlane.app/Contents/MacOS/Memlane" doctor --json。
-
-环境与服务。 先看本地服务是否健康。网关和原生记忆引擎都已就绪，就直接检查 Agent 连接。服务正在启动就等待，已停止就运行 Memlane 的 start --json，再检查网关和引擎。Memlane 已内置 Go 原生记忆引擎，无需安装 Python 或 uv；若诊断报告随包运行资源缺失或进程锁异常，请先检查 /Applications/Memlane.app 安装包是否完整并按 doctor 的 next_actions 处理。
-
-连接 Agent 和配置提炼。 用 Memlane 发现本机支持的 Agent、现有连接和可用模型。用 generation --json 查看提炼模型。沿用我已选的配置。需要选择时，把「记录哪些 Agent 的对话」和「是否启用提炼、用哪个模型」放在一起问。说明各模型使用已有账号额度、按 API 计费，还是消耗本机算力。我可以稍后配置提炼。
-
-只接入我选中的 Agent。已有正确的 Hook 或扩展就跳过写入。缺少时，通过 Memlane 的 connect 预览并应用改动，保留已有配置和第三方 Hook。遇到冲突或需要手工修改时，先告诉我具体会改哪一项，等我确认。新选的提炼模型先用无敏感内容的样例验证，通过后启用。验证失败时保留当前模型。
-
-验收。 已有有效采集回执的宿主直接标为“已连接”。新接入的宿主如果支持独立新会话，就发一条无敏感测试消息并核对回执。如果需要我信任 Hook、重启宿主或新开会话，就标为“已配置，待验证”，告诉我去哪个应用里做什么。
-
-最后简短列出环境检查结果、服务是否就绪、每个所选 Agent 的连接状态，以及当前启用的提炼模型。某一步卡住时，继续完成其他独立步骤，再报告具体错误和我需要做的下一步。全程保留已有记忆库。使用 Memlane 提供的诊断和认证能力，不读取或展示密钥、令牌和真实对话正文。`
-
 func agentTakeoverConnectionTroubleshootPrompt(kind string) string {
 	if takeoverAgentName(kind) == "" {
 		kind = "<kind>"
@@ -737,8 +689,7 @@ func agentTakeoverConnectionTroubleshootPrompt(kind string) string {
 }
 
 func agentTakeoverInstallCLIPrompt(hostName string) string {
-	hostName = firstNonEmptyText(hostName, "当前 Agent")
-	return "我正在使用 " + hostName + "。可以帮我检查本机是否已有 Codex CLI 或 TRAE CLI 吗？Memlane 需要一个可用的 CLI，把会话整理成记忆。如果需要安装，请先提供官方安装来源和预计改动，等我确认后再执行。请勿读取或输出密钥。安装后告诉我如何在 Memlane 中重新检测并完成提炼设置。"
+	return "我正在使用 " + firstNonEmptyText(hostName, "当前 Agent") + "。可以帮我检查本机是否已有 Codex CLI 或 TRAE CLI 吗？Memlane 需要一个可用的 CLI，把会话整理成记忆。如果需要安装，请先提供官方安装来源和预计改动，等我确认后再执行。请勿读取或输出密钥。安装后告诉我如何在 Memlane 中重新检测并完成提炼设置。"
 }
 
 func takeoverAgentName(kind string) string {

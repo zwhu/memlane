@@ -42,22 +42,22 @@ func TestProjectQueueUsesOfficialPendingDocumentsAndPreservesSummaryErrors(t *te
 
 	a := newTestHost(Config{ServiceURL: server.URL}, nil)
 	a.client.HTTP = server.client
-	in := projectQueueFetchInput{client: a.client, project: AccessProject{ID: "p", Dataset: "ds"}, control: readingControlConfig(t, server.URL)}
-	fetch := func() projectQueueSnapshot {
-		return a.fetchProjectQueueSnapshot(context.Background(), in)
+	proj, ctrl := AccessProject{ID: "p", Dataset: "ds"}, readingControlConfig(t, server.URL)
+	fetch := func() projectQueueFetchResult {
+		return fetchProjectQueue(context.Background(), proj, a.client, ctrl, false)
 	}
-	snap := fetch()
-	requiref(t, !(snap.documentErr != nil || snap.inbox == nil || snap.inbox.InboxPending != 1), "official pending document was lost: %+v", snap)
+	res := fetch()
+	requiref(t, !(res.err != nil || res.inbox == nil || res.inbox.InboxPending != 1), "official pending document was lost: %+v", res)
 	completed = true
-	snap = fetch()
-	require(t, !(snap.documentErr != nil || snap.inbox == nil || snap.inbox.InboxPending != 0), "completed document kept pending", snap)
+	res = fetch()
+	require(t, !(res.err != nil || res.inbox == nil || res.inbox.InboxPending != 0), "completed document kept pending", res)
 	missing = true
-	if snap = fetch(); snap.documentErr == nil {
+	if res = fetch(); res.err == nil {
 		t.Fatal("missing metadata faked successful empty list")
 	}
-	in.control = nil
-	if snap = fetch(); snap.documentErr == nil || snap.activityErr == nil {
-		t.Fatal("queue did not report the unavailable control plane", snap)
+	ctrl = nil
+	if res = fetch(); res.err == nil {
+		t.Fatal("queue did not report the unavailable control plane", res)
 	}
 }
 
@@ -106,14 +106,10 @@ func TestProjectQueueApplyReadErrorsAndRecovery(t *testing.T) {
 	a := newTestHost(Config{}, nil)
 	p := AccessProject{ID: "one", Dataset: "ds-1"}
 	q := &ProjectQueueState{Loading: true, InboxPending: 2}
-	meta := projectQueueApplyMeta{baseIdentity: a.cachedBaseReadingIdentity()}
-	snap := projectQueueSnapshot{gateway: true, documentErr: fmt.Errorf("failed")}
-	rec := reconcileProjectQueueState(p, snap)
-	a.applyProjectQueueResult(q, p, meta, snap, rec)
+	baseID := a.cachedBaseReadingIdentity()
+	a.applyProjectQueueResult(q, p, 0, 0, 0, baseID, projectQueueFetchResult{err: fmt.Errorf("failed")})
 	require(t, !(q.Loading || !q.Loaded || q.DocumentError == "" || q.InboxPending != 2), "failed read discarded an existing queue snapshot")
-	snap.documentErr = nil
-	snap.inbox = &api.ProjectView{ID: "one", DatasetID: "ds-1", CatalogVersion: "v2"}
-	a.applyProjectQueueResult(q, p, meta, snap, reconcileProjectQueueState(p, snap))
+	a.applyProjectQueueResult(q, p, 0, 0, 0, baseID, projectQueueFetchResult{inbox: &api.ProjectView{ID: "one", DatasetID: "ds-1", CatalogVersion: "v2"}})
 	require(t, !(q.DocumentError != "" || q.InboxPending != 0 || q.KnowledgeCatalogVersion != "v2"), "successful read did not replace queue snapshots and clear errors")
 }
 
@@ -124,12 +120,11 @@ func TestProjectQueueApplyAuthorizationFences(t *testing.T) {
 	a := newTestHost(Config{}, nil)
 	a.authVersion = 3
 	a.access.Queues = map[string]*ProjectQueueState{"one/ds-1": q, "two/ds-2": other}
-	snap := projectQueueSnapshot{authDenied: true, documentErr: &ControlResponseError{Status: 403, Code: "document_path_denied"}}
-	rec := reconcileProjectQueueState(p, snap)
-	a.applyProjectQueueResult(q, p, projectQueueApplyMeta{request: 6}, snap, rec)
+	denied := projectQueueFetchResult{authDenied: true, err: &ControlResponseError{Status: 403, Code: "document_path_denied"}}
+	a.applyProjectQueueResult(q, p, 6, 0, 0, "", denied)
 	require(t, !(!q.Loading || a.authVersion != 3 || len(q.Documents) != 1), "stale request crossed the request fence")
 	// A current request's authorization denial must win over any stale epoch.
-	a.applyProjectQueueResult(q, p, projectQueueApplyMeta{request: 7, authEpoch: 2}, snap, rec)
+	a.applyProjectQueueResult(q, p, 7, 2, 0, "", denied)
 	require(t, !(a.authVersion != 4 || q.Loading || q.Request != 8 || q.Documents != nil || q.Activity != nil || q.DocumentError != "内容路径受限，无法读取" || len(other.Documents) != 1), "authorization denial failed to withdraw only the affected dataset")
 }
 
@@ -281,9 +276,7 @@ func TestProjectQueueActiveInboxTightensNextIntervalAndVisibleStatusRefreshesOpe
 	q.Next = time.Now().Add(30 * time.Second)
 	q.Loading = true
 	q.Request = 1
-	meta := projectQueueApplyMeta{request: 1, baseIdentity: a.cachedBaseReadingIdentity()}
-	snap := projectQueueSnapshot{gateway: true, inbox: &api.ProjectView{ID: p.ID, InboxPending: 2}}
-	a.applyProjectQueueResult(q, p, meta, snap, reconcileProjectQueueState(p, snap))
+	a.applyProjectQueueResult(q, p, 1, 0, 0, a.cachedBaseReadingIdentity(), projectQueueFetchResult{inbox: &api.ProjectView{ID: p.ID, InboxPending: 2}})
 	requiref(t, q.InboxPending == 2, "expected InboxPending=2, got %d", q.InboxPending)
 	if until := time.Until(q.Next); until <= 0 || until > projectQueueActiveInterval+time.Second {
 		t.Fatalf("applyProjectQueueResult did not tighten Next for pending inbox: %v", until)
@@ -359,7 +352,7 @@ func TestProjectAutoCaptureSwitchWorksWithoutBacklogJob(t *testing.T) {
 		drainReading(t, updates, func() bool { return !q.AutoCaptureBusy && !a.access.Loading })
 		require(t, !(len(writes) != 1 || <-writes != enabled), "the project switch must write one setting")
 		stale := !enabled
-		q.applyAutoCapture(&stale, q.AutoCaptureVersion-1)
+		q.applyAutoCaptureMeta(&stale, q.AutoCaptureVersion-1, "", "", "")
 		deferPoll()
 		tt.Frame()
 		label := "自动采集已关闭"
@@ -555,9 +548,7 @@ func TestProjectQueueUIProcessingAndCatalogPublishStates(t *testing.T) {
 	q.Loading = true
 	q.Request = 1
 
-	meta := projectQueueApplyMeta{request: 1, authEpoch: a.authEpoch(), baseIdentity: a.cachedBaseReadingIdentity()}
-	snap := projectQueueSnapshot{
-		gateway: true,
+	a.applyProjectQueueResult(q, p, 1, a.authEpoch(), 0, a.cachedBaseReadingIdentity(), projectQueueFetchResult{
 		inbox: &api.ProjectView{
 			ID: p.ID,
 			ProjectSummary: api.ProjectSummary{
@@ -572,8 +563,7 @@ func TestProjectQueueUIProcessingAndCatalogPublishStates(t *testing.T) {
 				CatalogPublishError:   "sqlite busy",
 			},
 		},
-	}
-	a.applyProjectQueueResult(q, p, meta, snap, reconcileProjectQueueState(p, snap))
+	})
 
 	tt := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
 	tt.Frame()

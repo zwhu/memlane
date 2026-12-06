@@ -133,7 +133,7 @@ func displayDate(date string) string {
 }
 
 func (a *App) OpenSearch() {
-	if !a.projectCreate.Open && !a.settingsController.ToolGraphOpen() {
+	if !a.projectCreate.Open {
 		a.openUnifiedSearch(false)
 	}
 }

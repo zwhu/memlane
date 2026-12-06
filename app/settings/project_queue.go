@@ -6,13 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"net/http"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
 	kitui "github.com/zwhu/memlane/kit/ui"
+)
+
+const (
+	projectQueueIdleInterval   = 30 * time.Second
+	projectQueueActiveInterval = 5 * time.Second
 )
 
 type ProjectQueueState struct {
@@ -68,18 +72,9 @@ func (q *ProjectQueueState) projectAutoCapture(p AccessProject) bool {
 	return p.AutoCapture == nil || *p.AutoCapture
 }
 
-func (q *ProjectQueueState) applyAutoCapture(enabled *bool, version int64) {
-	if enabled != nil && version >= q.AutoCaptureVersion {
-		if version > q.AutoCaptureVersion {
-			q.AutoCaptureUpdatedAt, q.AutoCaptureActor, q.AutoCaptureReason = "", "", ""
-		}
-		q.AutoCapture, q.AutoCaptureVersion = enabled, version
-	}
-}
-
 func (q *ProjectQueueState) applyAutoCaptureMeta(enabled *bool, version int64, updatedAt, actor, reason string) {
 	if enabled != nil && version >= q.AutoCaptureVersion {
-		q.applyAutoCapture(enabled, version)
+		q.AutoCapture, q.AutoCaptureVersion = enabled, version
 		q.AutoCaptureUpdatedAt, q.AutoCaptureActor, q.AutoCaptureReason = updatedAt, actor, reason
 	}
 }
@@ -113,11 +108,9 @@ func resetProjectQueue(q *ProjectQueueState) {
 func (a *Controller) queueKey(p AccessProject) string {
 	return a.cachedBaseReadingIdentity() + "/" + p.ID + "/" + p.Dataset
 }
-
 func (a *Controller) ExistingProjectQueue(p AccessProject) *ProjectQueueState {
 	return a.access.Queues[a.queueKey(p)]
 }
-
 func (a *Controller) ProjectQueue(p AccessProject) *ProjectQueueState {
 	key := a.queueKey(p)
 	if q := a.access.Queues[key]; q != nil {
@@ -127,15 +120,7 @@ func (a *Controller) ProjectQueue(p AccessProject) *ProjectQueueState {
 	setMap(&a.access.Queues, key, q)
 	return q
 }
-
-func (a *Controller) projectQueueStateFor(p AccessProject) *ProjectQueueState {
-	return a.ProjectQueue(p)
-}
-
-const (
-	projectQueueIdleInterval   = 30 * time.Second
-	projectQueueActiveInterval = 5 * time.Second
-)
+func (a *Controller) projectQueueStateFor(p AccessProject) *ProjectQueueState { return a.ProjectQueue(p) }
 
 func (a *Controller) projectQueue(p AccessProject) *ProjectQueueState {
 	q := a.ProjectQueue(p)
@@ -145,29 +130,10 @@ func (a *Controller) projectQueue(p AccessProject) *ProjectQueueState {
 	return q
 }
 
-type projectQueueFetchInput struct {
-	project                 AccessProject
-	client                  Client
-	control                 *ProjectControlConfig
-	setupOnly, refreshInbox bool
-}
-
-type projectQueueSnapshot struct {
-	setupOnly, gateway, authDenied bool
-	inbox                          *api.ProjectView
-	documentErr, activityErr       error
-}
-
-type projectQueueApplyMeta struct {
-	request, authEpoch, inboxRevision uint64
-	baseIdentity                      string
-}
-
-type projectQueueReconciled struct {
-	AuthDenied                             bool
-	AuthDeniedError, ActivityError         string
-	DocumentError, KnowledgeCatalogVersion string
-	Activity                               []overviewEvent
+type projectQueueFetchResult struct {
+	inbox      *api.ProjectView
+	err        error
+	authDenied bool
 }
 
 func (a *Controller) LoadProjectQueue(q *ProjectQueueState, p AccessProject) {
@@ -176,123 +142,76 @@ func (a *Controller) LoadProjectQueue(q *ProjectQueueState, p AccessProject) {
 	}
 	q.Loading = true
 	q.Request++
-	req, authEpoch := q.Request, a.authEpoch()
+	req, authEpoch, inboxRev, baseIdentity := q.Request, a.authEpoch(), q.inboxRevision, a.cachedBaseReadingIdentity()
 	q.Next = time.Now().Add(ternary(q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0, projectQueueActiveInterval, projectQueueIdleInterval))
 	var control *ProjectControlConfig
 	if ctrl, ok := a.accessClient(); ok {
 		cfg := ctrl.Config
 		control = &cfg
 	}
-	in := projectQueueFetchInput{project: p, client: a.client, control: control, setupOnly: a.isSetupOnlyRuntime(), refreshInbox: q.inboxRevision > 0}
-	meta := projectQueueApplyMeta{request: req, authEpoch: authEpoch, inboxRevision: q.inboxRevision, baseIdentity: a.cachedBaseReadingIdentity()}
+	client, setupOnly := a.client, a.isSetupOnlyRuntime()
 	a.goTimeout(45*time.Second, func(ctx context.Context) func() {
-		snap := a.fetchProjectQueueSnapshot(ctx, in)
-		rec := reconcileProjectQueueState(p, snap)
-		return func() { a.applyProjectQueueResult(q, p, meta, snap, rec) }
+		res := fetchProjectQueue(ctx, p, client, control, setupOnly)
+		return func() { a.applyProjectQueueResult(q, p, req, authEpoch, inboxRev, baseIdentity, res) }
 	})
 }
 
-func (a *Controller) fetchProjectQueueSnapshot(ctx context.Context, in projectQueueFetchInput) projectQueueSnapshot {
-	snap := projectQueueSnapshot{setupOnly: in.setupOnly}
-	a.fetchProjectQueueSummary(ctx, in, &snap)
-	snap.authDenied = readingAuthDenied(snap.documentErr) || readingAuthDenied(snap.activityErr) ||
-		IsControlErrorCode(snap.documentErr, 503, "reading_contract_mismatch")
-	if !in.setupOnly && in.control != nil && !snap.authDenied && (snap.gateway || in.refreshInbox) {
-		var err error
-		snap.inbox, err = fetchProjectInbox(ctx, in)
-		if err == nil && api.IsErrorCode(snap.documentErr, http.StatusNotFound, "") {
-			snap.documentErr, snap.activityErr = nil, nil
-		}
-		if err != nil {
-			if snap.gateway {
-				snap.documentErr = err
-			}
-			var apiErr *api.APIError
-			if errors.As(err, &apiErr) && (apiErr.IsUnauthorized() || apiErr.IsForbidden()) {
-				snap.authDenied, snap.documentErr = true, err
-			}
-		}
+func fetchProjectQueue(ctx context.Context, p AccessProject, client Client, control *ProjectControlConfig, setupOnly bool) projectQueueFetchResult {
+	if control == nil {
+		return projectQueueFetchResult{err: fmt.Errorf("控制面服务不可用，请确认服务已启动")}
 	}
-	return snap
-}
-
-func fetchProjectInbox(ctx context.Context, in projectQueueFetchInput) (*api.ProjectView, error) {
-	if _, _, err := readingIdentityPair(in.client); err != nil {
-		return nil, err
+	if setupOnly {
+		return projectQueueFetchResult{}
 	}
-	client, err := api.NewClient(api.Config{
-		BaseURL: in.control.URL, ManagementTokenFile: in.control.ManagementTokenFile, HTTPClient: in.client.HTTP,
+	if _, _, err := readingIdentityPair(client); err != nil {
+		return projectQueueFetchResult{err: err, authDenied: readingAuthDenied(err)}
+	}
+	apiCl, err := api.NewClient(api.Config{
+		BaseURL: control.URL, ManagementTokenFile: control.ManagementTokenFile, HTTPClient: client.HTTP,
 	})
 	if err != nil {
-		return nil, err
+		return projectQueueFetchResult{err: err}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	inbox, err := client.GetProject(ctx, in.project.ID)
+	inbox, err := apiCl.GetProject(callCtx, p.ID)
 	if err != nil {
-		return nil, err
+		var apiErr *api.APIError
+		denied := readingAuthDenied(err) || IsControlErrorCode(err, 503, "reading_contract_mismatch") ||
+			(errors.As(err, &apiErr) && (apiErr.IsUnauthorized() || apiErr.IsForbidden()))
+		return projectQueueFetchResult{err: err, authDenied: denied}
 	}
-	if inbox.ID != in.project.ID || inbox.DatasetID != in.project.Dataset {
-		return nil, errors.New("inbox response does not match the requested project and dataset")
+	if inbox.ID != p.ID || inbox.DatasetID != p.Dataset {
+		return projectQueueFetchResult{err: errors.New("inbox response does not match the requested project and dataset")}
 	}
-	return &inbox, nil
+	return projectQueueFetchResult{inbox: &inbox}
 }
 
-func (a *Controller) fetchProjectQueueSummary(ctx context.Context, in projectQueueFetchInput, snap *projectQueueSnapshot) {
-	if in.control == nil {
-		err := fmt.Errorf("控制面服务不可用，请确认服务已启动")
-		snap.documentErr, snap.activityErr = err, err
-		return
-	}
-	if !in.setupOnly {
-		snap.gateway = true
-	}
-}
-
-func reconcileProjectQueueState(_ AccessProject, snap projectQueueSnapshot) projectQueueReconciled {
-	rec := projectQueueReconciled{AuthDenied: snap.authDenied}
-	if rec.AuthDenied {
-		rec.AuthDeniedError = ControlUserError(snap.documentErr)
-		return rec
-	}
-	if snap.activityErr != nil {
-		rec.ActivityError = "近期提炼记录暂时无法读取"
-	}
-	if snap.documentErr != nil {
-		rec.DocumentError = "提炼状态暂时无法读取"
-		return rec
-	}
-	if snap.gateway && snap.inbox != nil {
-		rec.KnowledgeCatalogVersion = snap.inbox.CatalogVersion
-	}
-	return rec
-}
-
-func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProject, meta projectQueueApplyMeta, snap projectQueueSnapshot, rec projectQueueReconciled) {
-	if meta.request != q.Request {
+func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProject, request, authEpoch, inboxRevision uint64, baseIdentity string, res projectQueueFetchResult) {
+	if request != q.Request {
 		return
 	}
 	q.Loading = false
-	if rec.AuthDenied {
+	if res.authDenied {
 		q.clearInboxStatus()
-		q.DocumentError, q.Activity = rec.AuthDeniedError, nil
+		q.DocumentError, q.Activity = ControlUserError(res.err), nil
 		a.invalidateReading(p.Dataset)
 		return
 	}
-	if meta.authEpoch != a.authEpoch() {
+	if authEpoch != a.authEpoch() {
 		return
 	}
-	if _, current, _ := readingIdentityPair(Client{Config: a.client.Config}); meta.baseIdentity != current {
+	if _, current, _ := readingIdentityPair(Client{Config: a.client.Config}); baseIdentity != current {
 		q.clearInboxStatus()
 		q.Documents, q.Loaded = nil, false
 		return
 	}
-	if snap.inbox != nil && snap.inbox.AutoCaptureVersion > 0 {
-		ac := snap.inbox.AutoCapture
-		q.applyAutoCaptureMeta(&ac, int64(snap.inbox.AutoCaptureVersion), snap.inbox.AutoCaptureUpdatedAt, snap.inbox.AutoCaptureActor, snap.inbox.AutoCaptureReason)
+	if res.inbox != nil && res.inbox.AutoCaptureVersion > 0 {
+		ac := res.inbox.AutoCapture
+		q.applyAutoCaptureMeta(&ac, int64(res.inbox.AutoCaptureVersion), res.inbox.AutoCaptureUpdatedAt, res.inbox.AutoCaptureActor, res.inbox.AutoCaptureReason)
 	}
-	if snap.inbox != nil && meta.inboxRevision == q.inboxRevision {
-		in := snap.inbox
+	if res.inbox != nil && inboxRevision == q.inboxRevision {
+		in := res.inbox
 		q.InboxPending, q.InboxProcessing, q.InboxFailed = in.InboxPending, max(in.InboxProcessing, in.Inbox.Processing), in.InboxFailed
 		q.ExtractionReminder = in.Inbox.ExtractionReminder
 		if q.ExtractionReminder == nil || q.ExtractionReminder.Count == 0 {
@@ -315,13 +234,13 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 			q.InboxRetryError, q.ShowFailureTech = "", false
 		}
 	}
-	q.Loaded, q.ActivityError, q.DocumentError = true, rec.ActivityError, rec.DocumentError
-	if rec.ActivityError == "" {
-		q.Activity = rec.Activity
-	}
-	if rec.DocumentError == "" {
-		if rec.KnowledgeCatalogVersion != "" {
-			q.KnowledgeCatalogVersion = rec.KnowledgeCatalogVersion
+	q.Loaded, q.ActivityError, q.Activity = true, "", nil
+	if res.err != nil {
+		q.DocumentError = "提炼状态暂时无法读取"
+	} else {
+		q.DocumentError = ""
+		if res.inbox != nil && res.inbox.CatalogVersion != "" {
+			q.KnowledgeCatalogVersion = res.inbox.CatalogVersion
 		}
 	}
 	if q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0 {
@@ -330,10 +249,10 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 		}
 	}
 	q.StateVersion++
-	if rec.DocumentError == "" && rec.KnowledgeCatalogVersion != "" {
+	if res.err == nil && res.inbox != nil && res.inbox.CatalogVersion != "" {
 		a.handleKnowledgeCatalogVersionChanged(p.ID, p.Dataset, q.KnowledgeCatalogVersion)
 	}
-	if meta.inboxRevision != q.inboxRevision {
+	if inboxRevision != q.inboxRevision {
 		a.LoadProjectQueue(q, p)
 	}
 }
@@ -351,7 +270,6 @@ const (
 func (a *Controller) RetryProjectInbox(q *ProjectQueueState, p AccessProject) {
 	a.runProjectInboxAction(q, p, retryInboxFailures, "")
 }
-
 func (a *Controller) ReconcileProjectInbox(q *ProjectQueueState, p AccessProject) {
 	a.runProjectInboxAction(q, p, reconcileInboxExtractions, "")
 }
@@ -597,12 +515,11 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 		if byDS, found := indexByDataset[p.Dataset]; found && (!ok || byDS < index) {
 			index, ok = byDS, true
 		}
-		if !ok {
-			index = -1
-		}
 		cfgName := ""
 		if ok {
 			cfgName = a.config.Projects[index].Name
+		} else {
+			index = -1
 		}
 		name := firstNonEmptyText(p.Name, cfgName, p.ID)
 		if syncUnconfirmed || errs > 0 {

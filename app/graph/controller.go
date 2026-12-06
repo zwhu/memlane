@@ -16,20 +16,16 @@ import (
 const ModeEntity = "实体关系"
 
 type Deps struct {
-	Shell              shell.Context
-	Client             *api.Client
-	ClientFactory      func() (*api.Client, error)
-	HasControl         func() bool
-	ToolGraphSupported func() bool
-	AssetsDir          string
-	EmbeddedAssets     fs.FS
+	Shell          shell.Context
+	Client         *api.Client
+	ClientFactory  func() (*api.Client, error)
+	HasControl     func() bool
+	AssetsDir      string
+	EmbeddedAssets fs.FS
 
-	OnPreviewToolGraph func(projectID string)
-	OnOpenNodeSource   func()
-	OnLoadPending      func(shell.ProjectRef)
-	RenderPendingHint  PendingHintRenderer
-	OnWindowClosed     func()
-	OnRenderError      func(error)
+	OnOpenNodeSource func()
+	OnWindowClosed   func()
+	OnRenderError    func(error)
 }
 
 type Controller struct {
@@ -250,9 +246,6 @@ func (g *Controller) Load() {
 		return
 	}
 	dataset := project.DatasetID
-	if g.OnLoadPending != nil {
-		g.OnLoadPending(project)
-	}
 	g.CancelLoad()
 	if dataset == "" {
 		g.Error = "尚未配置项目数据组"

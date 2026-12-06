@@ -32,8 +32,8 @@ func TestGenerationCardsSeparateBridgeAndGroupProviderModels(t *testing.T) {
 	tt.Frame()
 	assertHasText(t, tt, "Ollama", "instruct", "thinking", "配置模型：one", "配置模型：two")
 	require(t, a.integrations.Generation.Active == activeBefore, "viewing another mode changed active configuration")
-	groups := generationProfileGroups(a.integrations.Generation)
-	require(t, !(len(groups) != 2 || len(groups[1].Items) != 2), "provider connection duplicated", groups)
+	groups := generationWorkspaceGroups(a.integrations.Generation, "provider")
+	require(t, !(len(groups) != 1 || len(groups[0].Items) != 2), "provider connection duplicated", groups)
 	// Grouping preserves two independent model editors and delete actions.
 	clickProjectUI(t, tt, "配置模型：two")
 	require(t, !(a.integrations.ProfileID != "two" || a.integrations.Model != "thinking"), "group selected another config")
@@ -44,7 +44,7 @@ func TestGenerationProviderEndpointsRemainDistinct(t *testing.T) {
 		"one": {{Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Endpoint: "http://localhost:11434", Model: "one"}}},
 		"two": {{Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Endpoint: "http://localhost:11435", Model: "two"}}},
 	}}
-	groups := generationProfileGroups(g)
+	groups := generationWorkspaceGroups(g, "provider")
 	require(t, !(len(groups) != 2 || groups[0].Title == groups[1].Title), "different provider connections collapsed", groups)
 }
 

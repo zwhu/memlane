@@ -23,7 +23,7 @@ func beta3ControlConfig(t *testing.T, root string) *ProjectControlConfig {
 func beta3GenerationTester(a *testHost) *ui.Tester {
 	return ui.NewTester(func(c *ui.Context) {
 		applyAppearance(a.effectiveDark(c.Theme().Dark))
-		ui.Themed(c, homeTheme).Fill().Padding(24).Children(func() { a.generationWorkspaceContent(c, true, true) })
+		ui.Themed(c, homeTheme).Fill().Padding(24).Children(func() { a.generationWorkspaceFor(c, true, true) })
 	}, 1200, 820)
 }
 

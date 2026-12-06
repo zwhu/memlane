@@ -170,10 +170,8 @@ type AccessDirectory struct {
 }
 
 func (d AccessDirectory) AgentByID(agentID string) AccessAgent {
-	for _, ag := range d.Agents {
-		if ag.ID == agentID {
-			return ag
-		}
+	if i := slices.IndexFunc(d.Agents, func(ag AccessAgent) bool { return ag.ID == agentID }); i >= 0 {
+		return d.Agents[i]
 	}
 	return AccessAgent{ID: agentID}
 }
@@ -197,31 +195,27 @@ type ProjectControlClient struct {
 }
 
 type ProjectAccessState struct {
-	Directory                    AccessDirectory
-	Loaded, Loading, Busy        bool
-	Request                      uint64
-	Next                         time.Time
-	Message, DirectoryError      string
-	Signature                    string
-	Defaults                     ProjectPolicy
-	DefaultsDirty                bool
-	DefaultsRevision             int64
-	OpenProject, SettingsSection string
-	RevealQueueProject           string
-	PermissionSaved              map[string]time.Time
-	SavingAccess                 map[string]string
-	AccessErrors                 map[string]string
-	Queues                       map[string]*ProjectQueueState
-	SidebarQueueIndex            int
-	RemoveTarget                 *AccessProject
-	RemoveOpen, RemoveBusy       bool
-	RemoveError                  string
-	RemoveSummaryLoading         bool
-	RemoveSummaryLoaded          bool
-	RemoveSummaryError           string
-	RemoveSummaryRequest         uint64
-	RemovePending                int
-	RemoveProcessing             int
+	Directory                                      AccessDirectory
+	Loaded, Loading, Busy                          bool
+	Request                                        uint64
+	Next                                           time.Time
+	Message, DirectoryError, Signature             string
+	Defaults                                       ProjectPolicy
+	DefaultsDirty                                  bool
+	DefaultsRevision                               int64
+	OpenProject, SettingsSection                   string
+	RevealQueueProject                             string
+	PermissionSaved                                map[string]time.Time
+	SavingAccess, AccessErrors                     map[string]string
+	Queues                                         map[string]*ProjectQueueState
+	SidebarQueueIndex                              int
+	RemoveTarget                                   *AccessProject
+	RemoveOpen, RemoveBusy                         bool
+	RemoveError                                    string
+	RemoveSummaryLoading, RemoveSummaryLoaded      bool
+	RemoveSummaryError                             string
+	RemoveSummaryRequest                           uint64
+	RemovePending, RemoveProcessing                int
 }
 
 func (a *Controller) accessClient() (ProjectControlClient, bool) {
@@ -334,16 +328,13 @@ func accessPolicyChanged(before, after AccessDirectory) bool {
 		p.LastErrorAt, p.FilteredCount, p.RecentFiltered = "", 0, nil
 	}
 	for _, old := range before.Projects {
-		for _, cur := range after.Projects {
-			if old.ID != cur.ID {
-				continue
-			}
+		if idx := slices.IndexFunc(after.Projects, func(c AccessProject) bool { return c.ID == old.ID }); idx >= 0 {
+			cur := after.Projects[idx]
 			stripNonPolicy(&old)
 			stripNonPolicy(&cur)
 			if encode(old) != encode(cur) {
 				return true
 			}
-			break
 		}
 	}
 	return before.Common != nil && encode(before.Common) != encode(after.Common)
@@ -480,19 +471,14 @@ func (a *Controller) agentPolicyEditor(c *ui.Context, p AccessProject, agent Acc
 		currentVal = "none"
 	}
 	savingVal, saving := a.access.SavingAccess[key]
-	displayVal := ternary(saving && a.access.Busy, savingVal, currentVal)
-	errText := a.access.AccessErrors[key]
-	agentName := AgentDisplayName(agent.Name)
+	displayVal, errText, agentName := ternary(saving && a.access.Busy, savingVal, currentVal), a.access.AccessErrors[key], AgentDisplayName(agent.Name)
 	ui.Column(c.Key("project-access-" + key + "-wrap")).AlignItems(ui.End).Gap(4).Shrink(0).Children(func() {
 		ui.Row(c.Key("agent-policy-" + key)).AlignItems(ui.Center).Gap(kitui.Sp2).Shrink(0).Children(func() {
 			if saving && a.access.Busy {
-				ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
-					kitui.Spinner(c, tok)
-					kitui.Text(c, tok, "保存中…", kitui.RoleMeta).SingleLine()
-				})
+				kitui.Spinner(c, tok)
+				kitui.Text(c, tok, "保存中…", kitui.RoleMeta).SingleLine()
 			}
-			label := ternary(agentName != "", agentName+" 访问权限", "访问权限")
-			kitui.Select(c, tok, "project-access-"+key, label, displayVal, v4TriAccessOptions, a.access.Busy, errText != "", func(next string) {
+			kitui.Select(c, tok, "project-access-"+key, ternary(agentName != "", agentName+" 访问权限", "访问权限"), displayVal, v4TriAccessOptions, a.access.Busy, errText != "", func(next string) {
 				a.saveProjectCheckbox(p.ID, agent.ID, "access", next)
 			})
 		})
@@ -534,11 +520,9 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 			for _, ag := range dir.Agents {
 				agent, current, key := ag, CommonAgentAccessForAgent(common, dir.Defaults, ag), common.ID+"/"+ag.ID
 				savingVal, isSaving := a.access.SavingAccess[key]
-				saving := isSaving && a.access.Busy
-				errText := a.access.AccessErrors[key]
+				saving, errText := isSaving && a.access.Busy, a.access.AccessErrors[key]
 				savedRecently := !saving && errText == "" && time.Now().Before(a.access.PermissionSaved[key])
-				displayVal := ternary(saving, savingVal, current)
-				selected, disabled := ternary(displayVal == "read", 1, 0), a.access.Busy
+				selected, disabled := ternary(ternary(saving, savingVal, current) == "read", 1, 0), a.access.Busy
 				ui.Column(c.Key("common-access-row-" + key)).FillWidth().Gap(4).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 						agentLogo(tok, c, accessAgentIcon(agent), 18)
@@ -557,10 +541,7 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 							}
 						})
 						seg := kitui.Segmented(c, tok, "common-access-seg-"+key, AgentDisplayName(agent.Name)+" 通用记忆访问权限", &selected, []string{"不可访问", "只读"}, func() {
-							if disabled {
-								return
-							}
-							if next := ternary(selected == 1, "read", "none"); next != current {
+							if next := ternary(selected == 1, "read", "none"); !disabled && next != current {
 								a.SaveCommonAgentAccess(common.ID, agent.ID, next)
 							}
 						})
@@ -673,7 +654,7 @@ func (a *Controller) projectRemoveModal(c *ui.Context) {
 		Width: kitui.DialogSmall, Danger: true, CancelText: "取消", ConfirmText: "确认移除", ConfirmLabel: "确认移除项目：" + displayName,
 		Hint: "移除后不会删除已有记忆（确认按钮不绑定回车键）", CancelDisabled: s.RemoveBusy,
 		ConfirmDisabled: s.RemoveBusy || s.RemoveSummaryLoading || !s.RemoveSummaryLoaded || s.RemoveSummaryError != "",
-		OnCancel: func() {
+		OnCancel:        func() {
 			if !s.RemoveBusy {
 				a.clearProjectRemoveDialog()
 			}
