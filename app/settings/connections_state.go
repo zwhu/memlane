@@ -22,10 +22,6 @@ const (
 var (
 	reviewConnectionStatuses = []string{"requires_review", "activation_unknown", "preparation_unknown", "staging_unknown", "agent_creation_unconfirmed"}
 	activeConnectionStatuses = append([]string{"configured_pending_new_session", "prepared"}, reviewConnectionStatuses...)
-	connectionDisplayNames   = map[string]string{
-		"antigravity": "Gemini App", "codex": "Codex", "pi": "pi", "traex": "TRAE CLI",
-		"trae_ide": "TRAE CN", "trae-ide": "TRAE CN", "claude_code": "Claude Code", "cursor": "Cursor", "opencode": "OpenCode",
-	}
 	captureStatusLabels = map[string]string{
 		"needs_hook_trust": "待信任 Hooks", "needs_permission": "需要允许自动采集", "deferred": "自动采集未开启",
 		"waiting_session": "等待新会话验证", "waiting_message": "等待消息采集", "healthy": "自动采集正常",
@@ -96,7 +92,7 @@ func (s *IntegrationState) generationReady() bool {
 	return s.GenerationLoaded && s.GenerationError == ""
 }
 func integrationOperation() string      { return "ui-" + rand.Text() }
-func connectionName(kind string) string { return firstNonEmptyText(connectionDisplayNames[kind], kind) }
+func connectionName(kind string) string { return AgentLabel(kind) }
 func isBetaSupportedAgentKind(kind string) bool {
 	return slices.Contains([]string{"codex", "antigravity", "pi", "traex", "trae_ide"}, kind)
 }

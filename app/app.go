@@ -126,6 +126,7 @@ type App struct {
 	foregroundSilent        atomic.Bool
 	eventStream             *eventStreamRunner
 	eventStreamActive       atomic.Bool
+	silentEventStale        atomic.Bool
 	settingsController      *settings.Controller
 	settingsCodeBusy        bool
 	trayCache               trayFlyoutCache
@@ -142,6 +143,7 @@ type v4MDKey struct {
 }
 
 func New(c Config, err error) *App {
+	ensureAppLanguage()
 	a := &App{Config: c, Client: Client{Config: c}, page: "总览", kind: "知识"}
 	// Cold-start entrance motion is armed atomically once overviewBootstrap
 	// delivers the real snapshot (~40-90ms), preventing un-animated flash or double play.

@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -45,11 +46,18 @@ type detailRow struct {
 	trace                                        Trace
 	child                                        Item
 	expanded, first, last, truncated             bool
-	showLoadFull, codeSplit, recalled            bool
+	showLoadFull, codeSplit, recalled, sourceAnchor, empty bool
 }
 
 func hasDetailTail(i Item) bool {
-	return len(knowledgeBasisFields(i)) > 1 || i.Source != "" || i.SourceDocument != "" || i.Kind == "知识"
+	return len(knowledgeBasisFields(i)) > 1 || i.Source != "" || i.SourceDocument != "" || lessonWithoutSource(i)
+}
+
+// lessonWithoutSource marks a distilled session lesson whose originating
+// conversation is unknown. Direct saves and common memories never come from a
+// conversation, so they get no provenance block (and no "未提供出处" note).
+func lessonWithoutSource(i Item) bool {
+	return i.Kind == "知识" && i.Document != nil && slices.Contains(nodeSets(*i.Document), "session_learnings")
 }
 
 func buildDocumentDetailRows(a *App, i Item, pres Presentation) []detailRow {
@@ -84,10 +92,7 @@ func appendTraceRows(rows []detailRow, a *App, s *pane, i Item, traces []Trace, 
 		headKey := uniqueKey("th:" + t.ID)
 		rows = append(rows, detailRow{kind: detailRowTraceHeader, key: headKey, toolKey: toolKey, trace: t, expanded: expanded})
 		if expanded {
-			chunks := a.detailChunks.GetOrSplitJSONTrace(i.Dataset, i.ID, "tr:"+headKey, t.Params, t.Result, t.Error)
-			for idx, ch := range chunks {
-				rows = append(rows, detailRow{kind: detailRowTraceBody, key: fmt.Sprintf("%s:b:%d", headKey, idx), text: ch, first: idx == 0, last: idx == len(chunks)-1})
-			}
+			rows = a.appendTraceBodyRows(rows, i, headKey, t)
 		}
 	}
 	return rows
@@ -147,6 +152,10 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 	}
 	recall := s.RawRecall
 	showRecall := sessionMatchesRawRecall(recall, &i)
+	var sourceEntries map[string]bool
+	if sourceSession(s) && len(s.History) > 0 {
+		sourceEntries = sourceEntryIDSet(s.History[len(s.History)-1])
+	}
 	splitQA := func(slot, text string) []string {
 		return kitui.ResolveMarkdownChunks(text, kitui.VirtualizedMarkdownOptions{
 			Cache: a.detailChunks, Dataset: i.Dataset, ID: i.ID, Slot: slot,
@@ -164,6 +173,7 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 				kind: detailRowQAPrompt, key: fmt.Sprintf("%s:%d", qBase, idx), text: ch, roleLabel: role,
 				first: idx == 0, last: idx == len(qChunks)-1, truncated: q.QuestionTruncated,
 				messageID: q.ArchiveID, recalled: showRecall && qaMatchesRawRecall(recall, q),
+				sourceAnchor: qaMatchesEntrySet(sourceEntries, q),
 			})
 		}
 		aChunks := splitQA(aBase, q.Answer)
@@ -195,6 +205,15 @@ func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey stri
 		}
 		if !s.Reading && (s.SourcePage == nil || !s.SourcePage.QAMore || recall.AutoAdvancePages >= maxRawRecallAutoAdvancePages) {
 			recall.RevealMessage = false
+		}
+	}
+	if s.RevealItem == "__source_anchor__" {
+		for idx, row := range rows {
+			if row.sourceAnchor {
+				listState.ScrollTo(idx, ui.Center)
+				s.RevealItem = ""
+				break
+			}
 		}
 	}
 	mdOpts := a.v4MarkdownOptions(fsReading)
@@ -260,7 +279,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 			padBot, bwBot, padOut = 11, 1, sp3
 		}
 		bg, outline := tok.Fill1, tok.Border
-		if r.recalled {
+		if r.recalled || r.sourceAnchor {
 			bg, outline = tok.AccentSofter, tok.AccentSoft
 		}
 		detailWrap(c, 0, padOut, func() {
@@ -275,6 +294,8 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 						ui.Text(c, r.roleLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3)
 						if r.recalled {
 							ui.Text(c, "本次召回").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Accent)
+						} else if r.sourceAnchor {
+							ui.Text(c, "来源问答").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Accent)
 						}
 					})
 				}
@@ -356,14 +377,25 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		padOut, padTop, padBot, bwTop, bwBot := float32(0), sp1, sp1, float32(0), float32(0)
 		if r.first {
 			padTop, bwTop = sp2, 1
+		} else if r.roleLabel != "" {
+			padTop = sp3
 		}
 		if r.last {
 			padBot, bwBot, padOut = sp3, 1, sp2
 		}
 		detailWrap(c, 0, padOut, func() {
-			ui.Column(c).FillWidth().Padding(padTop, sp3, padBot, sp3).
+			ui.Column(c).FillWidth().Padding(padTop, sp3, padBot, sp3).Gap(sp1).
 				BorderWidth(bwTop, 1, bwBot, 1).BorderColor(tok.Border).Background(tok.BgElevated).
-				Children(func() { markdown.View(c.Key(r.key), r.text, mdOpts) })
+				Children(func() {
+					if r.roleLabel != "" {
+						ui.Text(c, r.roleLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine()
+					}
+					if r.empty {
+						homeText(c, r.text, homeMeta)
+						return
+					}
+					markdown.View(c.Key(r.key), r.text, mdOpts)
+				})
 		})
 	case detailRowSubagentIntro:
 		detailWrap(c, 0, sp3, func() {

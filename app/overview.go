@@ -115,6 +115,9 @@ func (a *App) SetWindowActive(active bool) {
 	a.foregroundSilent.Store(false)
 	a.refreshWindowProjectDirectory(wasHidden)
 	if (!wasInactive && !wasHidden) || a.Update == nil {
+		if a.Update != nil {
+			a.refreshAfterSilentEvents()
+		}
 		return
 	}
 	if wasHidden {
@@ -132,6 +135,7 @@ func (a *App) SetWindowActive(active bool) {
 				a.applyReadingIdentity(identity, base, err)
 			}
 			a.refreshReactivatedWindow(true, wasHidden)
+			a.refreshAfterSilentEvents()
 		})
 	}()
 }
@@ -145,6 +149,9 @@ func (a *App) SetWindowHidden(hidden bool) {
 		a.syncReadingIdentity()
 		a.refreshWindowProjectDirectory(wasHidden)
 		a.refreshReactivatedWindow(wasInactive || wasHidden, wasHidden)
+		if a.Update != nil {
+			a.refreshAfterSilentEvents()
+		}
 	}
 }
 

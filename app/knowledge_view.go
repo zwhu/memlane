@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
@@ -43,20 +44,12 @@ func knowledgeBasis(c *ui.Context, i Item) {
 			ui.Icon(c, kitui.IconInfo).FontSize(14).TextColor(tok.Text3).Shrink(0)
 			ui.Text(c, "记忆点").Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Text1)
 		})
-		var missing []string
 		for _, field := range fields[1:] {
-			if field.Value == "未记录" {
-				missing = append(missing, strings.TrimPrefix(field.Name, "具体"))
-				continue
-			}
 			text := field.Value
 			if field.Name == "学习情境" {
 				text = "学习情境：" + text
 			}
 			homeText(c, text, homeBody).MinWidth(0)
-		}
-		if len(missing) > 0 {
-			homeText(c, strings.Join(missing, "、")+"未记录", homeMeta)
 		}
 	})
 }
@@ -82,23 +75,8 @@ func (a *App) reorderKnowledge(s *pane) {
 func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 	ui.Column(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).Shrink(0).Children(func() {
 		ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
-				catValue, counts := orDefault(s.Knowledge.CategoryFilter, "全部"), s.Knowledge.ServerCategoryCounts
-				kitui.DropdownButton(c, &tok.Tokens, "knowledge-category-btn", "记忆分类筛选", "分类", catValue, s.Knowledge.CategoryFilter != "").Shrink(1).MinWidth(0).PopoverMenuButton(func(m *ui.Menu) {
-					items := []kitui.MenuItem{
-						{Label: fmt.Sprintf("全部 (%d)", s.Knowledge.ServerBaseTotal), Checked: s.Knowledge.CategoryFilter == "", OnSelect: func() { s.Knowledge.CategoryFilter = ""; a.reorderKnowledge(s) }},
-						{Separator: true},
-					}
-					for _, cat := range v4KnowledgeCategories {
-						cName := cat
-						items = append(items, kitui.MenuItem{
-							Label: fmt.Sprintf("%s (%d)", cName, counts[cName]), Checked: s.Knowledge.CategoryFilter == cName,
-							OnSelect: func() { s.Knowledge.CategoryFilter = cName; a.reorderKnowledge(s) },
-						})
-					}
-					kitui.BuildMenu(m, items)
-				})
-			})
+			// Sort sits first so its (wider) menu opens inside the list pane instead of
+			// spilling across the splitter; the refresh action keeps the right edge.
 			sortLabel := "按时间"
 			if s.Knowledge.SortByRecalls {
 				sortLabel = "按召回次数"
@@ -113,6 +91,23 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 					{Label: rLbl, Checked: s.Knowledge.SortByRecalls, Disabled: !s.Knowledge.CountsLoaded, OnSelect: func() { s.Knowledge.SortByRecalls = true; a.reorderKnowledge(s) }},
 				})
 			})
+			catValue, counts := orDefault(s.Knowledge.CategoryFilter, "全部"), s.Knowledge.ServerCategoryCounts
+			kitui.DropdownButton(c, &tok.Tokens, "knowledge-category-btn", "记忆分类筛选", "分类", catValue, s.Knowledge.CategoryFilter != "").Shrink(1).MinWidth(0).PopoverMenuButton(func(m *ui.Menu) {
+				items := []kitui.MenuItem{
+					{Label: fmt.Sprintf("全部 (%d)", s.Knowledge.ServerBaseTotal), Checked: s.Knowledge.CategoryFilter == "", OnSelect: func() { s.Knowledge.CategoryFilter = ""; a.reorderKnowledge(s) }},
+					{Separator: true},
+				}
+				for _, cat := range v4KnowledgeCategories {
+					cName := cat
+					items = append(items, kitui.MenuItem{
+						Label: fmt.Sprintf("%s (%d)", cName, counts[cName]), Checked: s.Knowledge.CategoryFilter == cName,
+						OnSelect: func() { s.Knowledge.CategoryFilter = cName; a.reorderKnowledge(s) },
+					})
+				}
+				kitui.BuildMenu(m, items)
+			})
+			ui.Spacer(c)
+			kitui.RefreshAction(c, &tok.Tokens, "刷新记忆列表", func() { a.refreshKnowledgeList(s) }).Disabled(s.Loading)
 		})
 		if len(s.Knowledge.RecallFilter) > 0 {
 			ui.Row(c).FillWidth().Padding(8, sp2, 8, sp3).Radius(radius).Background(tok.AccentSofter).AlignItems(ui.Center).Gap(sp2).Children(func() {
@@ -241,7 +236,7 @@ func (a *App) knowledgeListItem(c *ui.Context, s *pane, i Item, index int) {
 func (a *App) knowledgeListPreview(c *ui.Context, s *pane, i Item) {
 	slot := ui.Column(c.Key("knowledge-card-preview")).FillWidth().MinWidth(0)
 	preview := strings.TrimSpace(i.Preview)
-	if !i.BodyLoaded && (preview == "" || (i.Document != nil && readableDocumentTitle(*i.Document) == "")) {
+	if !i.BodyLoaded && preview == "" && strings.TrimSpace(i.Title) == "" {
 		slot.MinHeight(knowledgePreviewHeight)
 	}
 	slot.Children(func() {
@@ -254,7 +249,7 @@ func (a *App) knowledgeListPreview(c *ui.Context, s *pane, i Item) {
 		case preview != "":
 			kitui.InlineMarkdown(c, &tok.Tokens, preview, fsFootnote, 400, 1.55, tok.Text1).MaxLines(knowledgePreviewLines)
 		case strings.TrimSpace(i.Title) != "":
-			kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 400, 1.55, tok.Text2).MaxLines(knowledgePreviewLines)
+			kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 400, 1.55, tok.Text1).MaxLines(knowledgePreviewLines)
 		default:
 			slot.Gap(sp2)
 			renderPreviewSkeleton(c, fsFootnote, fsCaption)
@@ -268,4 +263,15 @@ func (a *App) closeKnowledgeDetail(s *pane) {
 		s.HomeAnchor = nil
 		a.loadKnowledgeFeed(s)
 	}
+}
+
+// refreshKnowledgeList is the manual refresh action of 项目 → 记忆: it drops any
+// pending-change banner, marks the overview stale and re-reads the catalog.
+func (a *App) refreshKnowledgeList(s *pane) {
+	if s == nil || s.Loading {
+		return
+	}
+	s.Knowledge.PendingChange = api.KnowledgeChange{}
+	a.overview.RefreshAt = time.Time{}
+	a.loadKnowledgeFeed(s)
 }

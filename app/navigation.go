@@ -129,3 +129,22 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		}
 	}
 }
+
+// retainCommonRoute keeps the user on the global 「通用记忆」 page when its
+// dataset list changes underneath it. Unlike a project, the page owns an empty
+// state (no common dataset bound yet), so a missing or just-prepared dataset
+// must never bounce the user back to 「总览」. It reports whether the route was
+// retained.
+func (a *App) retainCommonRoute() bool {
+	if a.page != "通用知识" {
+		return false
+	}
+	if len(a.Config.Common) == 0 {
+		a.project = 0
+		return true
+	}
+	menu := a.commonPage.MenuOpen // 菜单内「准备」动作触发的刷新不应收起菜单
+	a.navigate("通用知识", 0)
+	a.commonPage.MenuOpen = menu
+	return true
+}

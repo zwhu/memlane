@@ -226,6 +226,14 @@ func rawSessionEntriesToItems(dataset string, entries []rawSessionEntry, cacheRe
 	return out
 }
 
+// nativeDirectCatalogRow recognises memories saved via `remember` (memories.kind
+// = 'direct'): the gateway reports every non-common memory as "knowledge", but a
+// distilled lesson always carries a lesson type, a direct save never does.
+func nativeDirectCatalogRow(row api.CatalogItem) bool {
+	return strings.TrimSpace(row.SessionID) == "" && strings.TrimSpace(row.LessonType) == "" &&
+		strings.TrimSpace(row.StateKey) == "" && strings.TrimSpace(row.Category) == "" && row.CommonCategory == ""
+}
+
 func catalogItemToItem(row api.CatalogItem, recallStartedAt string) Item {
 	docID, kind, lowerKind := catalogItemDocID(row), "知识", strings.ToLower(strings.TrimSpace(row.Kind))
 	if lowerKind == "raw_doc" || lowerKind == "document" || lowerKind == "raw" || lowerKind == "raw_document" || row.Kind == "文档" {
@@ -238,7 +246,7 @@ func catalogItemToItem(row api.CatalogItem, recallStartedAt string) Item {
 		switch {
 		case row.CommonCategory != "":
 			meta["memlane_kind"], meta["category"], meta["node_set"] = "common_knowledge", row.CommonCategory, []any{"memlane_common"}
-		case lowerKind == "direct_memory" || lowerKind == "user_context" || lowerKind == "memory" || row.Category == "直接保存":
+		case row.MemoryKind == "direct" || (row.MemoryKind == "" && (lowerKind == "direct_memory" || lowerKind == "user_context" || lowerKind == "direct")) || row.Category == "直接保存" || (row.MemoryKind == "" && nativeDirectCatalogRow(row)):
 			meta["node_set"] = []any{"user_context"}
 		default:
 			ns := []any{"session_learnings"}
@@ -266,7 +274,7 @@ func catalogItemToItem(row api.CatalogItem, recallStartedAt string) Item {
 	if title != "" {
 		state = "ready"
 	}
-	return Item{ID: docID, Dataset: row.DatasetID, Kind: kind, Title: title, Date: firstNonEmptyTrimmed(row.EffectiveDate, documentDate(doc)), Source: row.SessionID, SourceAgent: strings.TrimSpace(row.AgentID), SourceAgentKind: strings.TrimSpace(row.AgentKind), CommonCategory: row.CommonCategory, Document: &doc, RecallStats: stats, ReadingState: state}
+	return Item{ID: docID, Dataset: row.DatasetID, Kind: kind, Title: title, Date: firstNonEmptyTrimmed(row.EffectiveDate, documentDate(doc)), Source: row.SessionID, SourceAgent: strings.TrimSpace(row.AgentID), SourceAgentKind: strings.TrimSpace(row.AgentKind), SourceEntryIDs: append([]string(nil), row.SourceEntryIDs...), CommonCategory: row.CommonCategory, Document: &doc, RecallStats: stats, ReadingState: state}
 }
 
 type overviewBootstrapResponse struct {
@@ -354,5 +362,20 @@ func rawRecordsToItems(dataset string, page api.RawRecordsPage) ([]Item, error) 
 			}
 		}
 	}
+	sortRawRecordItems(out)
 	return out, nil
+}
+
+func sortRawRecordItems(items []Item) {
+	sort.SliceStable(items, func(i, j int) bool {
+		a, okA := officialTime(items[i].Date)
+		b, okB := officialTime(items[j].Date)
+		if okA != okB {
+			return okA
+		}
+		if okA && !a.Equal(b) {
+			return a.After(b)
+		}
+		return false
+	})
 }

@@ -779,7 +779,7 @@ func TestGatewayWireParityProjectAndCommonACLMatrix(t *testing.T) {
 	tt.Frame()
 
 	for _, wantText := range []string{
-		"Antigravity", "TRAE CN", "Codex", "TRAE CLI",
+		"Gemini App", "TRAE CN", "Codex", "TRAE CLI",
 		"读写", "只读", "不可访问",
 		"读取、写入并维护该项目记忆",
 		"仅允许检索与读取已有记忆，不可写入",
@@ -794,7 +794,7 @@ func TestGatewayWireParityProjectAndCommonACLMatrix(t *testing.T) {
 	wantCardLabels := []struct {
 		name, desc, tier string
 	}{
-		{"Antigravity", "读取、写入并维护该项目记忆", "读写"},
+		{"Gemini App", "读取、写入并维护该项目记忆", "读写"},
 		{"TRAE CN", "禁止访问此项目的记忆与原始记录", "不可访问"},
 		{"Codex", "仅允许检索与读取已有记忆，不可写入", "只读"},
 		{"TRAE CLI", "读取、写入并维护该项目记忆", "读写"},
@@ -1708,7 +1708,7 @@ func TestGatewayWireParityMissingSessionHistoryDegradation(t *testing.T) {
 		"历史会话 ID",
 		prunedSID,
 		"来源 Agent",
-		"Agy",
+		"Gemini App",
 		"返回来源记忆",
 	} {
 		if !tt.HasText(want) {

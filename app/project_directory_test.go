@@ -407,3 +407,12 @@ func TestProjectCatalogNonDisruptiveRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestAllProjectRowSeparatorsOnlyBetweenRows(t *testing.T) {
+	// 单行：无任何分隔线（无首顶线、无末底线）。
+	require(t, !allProjectRowHasSeparator(0, 1), "single row must not draw a bottom line")
+	// 多行：仅相邻行之间有线，末行无底线。
+	require(t, allProjectRowHasSeparator(0, 3) && allProjectRowHasSeparator(1, 3), "adjacent rows need a divider")
+	require(t, !allProjectRowHasSeparator(2, 3), "last row must not draw a bottom line")
+	require(t, !allProjectRowHasSeparator(0, 0), "empty list has no separator")
+}

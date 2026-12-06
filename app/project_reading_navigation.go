@@ -11,6 +11,23 @@ func isRawRecordKind(kind string) bool {
 	return kind == "原始记录" || kind == "会话" || kind == "文档"
 }
 
+// clearInlineSource leaves the inline "来源会话 / 返回来源记忆" view without any
+// network round trip: the memory that opened it becomes the selection again and
+// every source-session cursor is dropped, so coming back to 记忆 later never
+// shows a stale provenance session.
+func (a *App) clearInlineSource(s *pane) {
+	if s == nil || len(s.History) == 0 {
+		return
+	}
+	original := s.History[0]
+	cancelPaneRead(s)
+	s.readRequest++
+	s.Selected, s.History, s.SourcePage, s.SourceReturn = &original, nil, nil, nil
+	s.SubagentParent, s.SubagentParentPage, s.SessionSubagents, s.SessionTools = nil, nil, false, false
+	s.Reading, s.ReadingSource = false, false
+	a.clampOverviewFloor(s, 0, 0)
+}
+
 func (a *App) switchProjectKind(kind string) {
 	if a.page != "知识" {
 		a.navigateKind("知识", a.project, kind)
@@ -20,6 +37,7 @@ func (a *App) switchProjectKind(kind string) {
 		return
 	}
 	oldKind, old := a.kind, a.state()
+	a.clearInlineSource(old)
 	cancelPaneLoad(old)
 	cancelPaneRead(old)
 	old.RawRecall, old.Knowledge.ListEnter, old.Loading, old.Reading = nil, 0, false, false

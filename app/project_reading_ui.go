@@ -189,6 +189,9 @@ func (a *App) projectTabs(c *ui.Context) {
 	}
 	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, []string{"记忆", "原始记录", "遗忘盒子", "图谱", "管理"}, func() {
 		a.projectUI.InfoOpen = false
+		if selected != 0 && a.page == "知识" && a.kind == "知识" {
+			a.clearInlineSource(a.state())
+		}
 		switch selected {
 		case 0:
 			a.switchProjectKind("知识")
@@ -267,9 +270,16 @@ func (a *App) projectReading(c *ui.Context) {
 
 func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 	recall := s.RawRecall
+	fromSearch := a.hasSearchOriginFor(s)
 	title := fmt.Sprintf("本次召回 · %d 条原始问答", recall.TotalHits)
+	if fromSearch {
+		title = "搜索命中 · 原始问答"
+	}
 	if recall.UnavailableOnly {
 		title = "本次召回的原始问答已清除或暂不可用"
+		if fromSearch {
+			title = "该原始问答已清除或暂不可用"
+		}
 	}
 	ui.Column(c.Key("raw-recall-banner")).FillWidth().Shrink(0).Padding(sp2, sp3).Radius(radius).Background(tok.AccentSofter).Gap(sp1).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
@@ -284,7 +294,11 @@ func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 				kitui.TextButton(c, &tok.Tokens, fmt.Sprintf("切换会话 (%d/%d)", recall.SessionIndex+1, count), func() { a.openRawRecallSession(s, (recall.SessionIndex+1)%count) })
 			}
 			ui.Spacer(c)
-			kitui.TextButton(c, &tok.Tokens, "返回动态", func() { a.navigate("总览", 0) })
+			if fromSearch {
+				kitui.TextButton(c, &tok.Tokens, "返回搜索", a.returnToSearch)
+			} else {
+				kitui.TextButton(c, &tok.Tokens, "返回动态", func() { a.navigate("总览", 0) })
+			}
 			kitui.TextButton(c, &tok.Tokens, "关闭", func() { s.RawRecall = nil })
 		})
 	})

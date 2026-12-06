@@ -13,10 +13,10 @@ var knownAgentBrands = []agentBrandSpec{
 	{kind: "traex", display: "TRAE CLI", aliases: []string{"traex", "trae_cli", "trae-cli", "traecli"}},
 	{kind: "claude_code", display: "Claude Code", aliases: []string{"claude_code", "claude-code", "claudecode", "claude"}},
 	{kind: "codex", display: "Codex", aliases: []string{"codex"}},
-	{kind: "antigravity", display: "Agy", aliases: []string{"antigravity", "agy"}},
+	{kind: "antigravity", display: "Gemini App", aliases: []string{"antigravity", "agy", "gemini_app", "gemini-app", "geminiapp"}},
 	{kind: "gemini", display: "Gemini", aliases: []string{"gemini"}},
 	{kind: "pi", display: "pi", aliases: []string{"pi"}},
-	{kind: "opencode", display: "opencode", aliases: []string{"opencode"}},
+	{kind: "opencode", display: "OpenCode", aliases: []string{"opencode"}},
 	{kind: "cursor", display: "Cursor", aliases: []string{"cursor"}},
 }
 
@@ -73,7 +73,7 @@ func SessionIdentity(id string) string {
 	lowerID := strings.ToLower(id)
 	switch {
 	case strings.HasPrefix(lowerID, "antigravity-"), strings.HasPrefix(lowerID, "agy-"):
-		host, key = "Agy", id
+		host, key = "Gemini App", id
 	case strings.HasPrefix(lowerID, "gemini-"):
 		host, key = "Gemini", id
 	case strings.HasPrefix(lowerID, "trae_ide-"):
@@ -83,7 +83,7 @@ func SessionIdentity(id string) string {
 	case strings.HasPrefix(lowerID, "pi-"):
 		host, key = "pi", id
 	case strings.HasPrefix(lowerID, "opencode-"):
-		host, key = "opencode", id
+		host, key = "OpenCode", id
 	default:
 		var ok bool
 		host, key, ok = strings.Cut(id, "_")
@@ -98,11 +98,11 @@ func SessionIdentity(id string) string {
 		case "pi":
 			host = "pi"
 		case "opencode":
-			host = "opencode"
+			host = "OpenCode"
 		case "traex":
 			host = "TRAE CLI"
 		case "antigravity", "agy":
-			host = "Agy"
+			host = "Gemini App"
 		case "gemini":
 			host = "Gemini"
 		case "cursor":

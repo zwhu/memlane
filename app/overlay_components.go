@@ -85,7 +85,11 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 			col.Children(func() {
 				if i.Session != nil {
 					idLabel, hasTopic := itemSessionIdentity(i), sessionHasTopic(i)
-					ui.Column(c.Key("session-title-slot")).FillWidth().Height(38).Shrink(0).Justify(ui.Start).Children(func() {
+					titleSlot := ui.Column(c.Key("session-title-slot")).FillWidth().Shrink(0).Justify(ui.Start)
+					if i.ReadingState == "pending" || (!hasTopic && i.ReadingState != "ready") {
+						titleSlot.Height(37.2)
+					}
+					titleSlot.Children(func() {
 						switch {
 						case hasTopic:
 							kitui.InlineMarkdown(c, &tok.Tokens, strings.TrimSpace(i.Title), fsFootnote, 400, 1.55, tok.Text1).MaxLines(2).Tooltip(idLabel)
@@ -95,17 +99,13 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 								ui.Box(c).Width(180).Height(11).Radius(radiusSmall).Background(tok.Fill1)
 							})
 						default:
-							color := tok.Text2
-							if i.Session.IsSubagent && subagentRoleLabel(i.Session) != "" {
-								color = tok.Text1
-							}
-							ui.Text(c, sessionFallbackTitle(i)).Font(fontUI).FontSize(fsFootnote).FontWeight(400).LineHeight(1.55).TextColor(color).MaxLines(2).Tooltip(idLabel)
+							ui.Text(c, sessionFallbackTitle(i)).Font(fontUI).FontSize(fsFootnote).FontWeight(400).LineHeight(1.55).TextColor(tok.Text1).MaxLines(2).Tooltip(idLabel)
 						}
 					})
 					ui.Row(c).FillWidth().MinWidth(0).Height(18).Shrink(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
 						agentLogo(c, recentAgentIcon(i), 16).Tooltip(idLabel)
 						if label := codexAuxiliaryLabel(i.Session.AuxiliaryKind); label != "" {
-							v4CategoryChip(c, label)
+							v4NeutralChip(c, label, "记录类型："+label)
 						} else if i.Session.IsSubagent {
 							label := "子会话"
 							if subagentRoleLabel(i.Session) == "btw" {
@@ -113,12 +113,12 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 							}
 							kitui.AccentChip(c, &tok.Tokens, label, subagentBadgeLabel(i.Session))
 						} else {
-							v4CategoryChip(c, "会话")
+							v4NeutralChip(c, "会话", "记录类型：会话")
 						}
 						if total := max(i.SubagentTotalCount, len(i.Subagents)); total > 0 {
 							kitui.AccentChip(c, &tok.Tokens, fmt.Sprintf("含 %d 子会话", total), fmt.Sprintf("关联了 %d 个子会话", total))
 						}
-						if summary := sessionDisplaySummary(i); summary != "" {
+						if summary := sessionCompactListSummary(i); summary != "" {
 							homeText(c, summary, homeReadableMeta).SingleLine().Grow(1).MinWidth(0)
 						} else if hasTopic {
 							homeText(c, idLabel, homeReadableMeta).SingleLine().Grow(1).MinWidth(0)
@@ -132,7 +132,7 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 					}
 					return
 				}
-				ui.Column(c.Key("raw-doc-title-slot")).FillWidth().Height(38).Shrink(0).Justify(ui.Start).Children(func() {
+				ui.Column(c.Key("raw-doc-title-slot")).FillWidth().Shrink(0).Justify(ui.Start).Children(func() {
 					kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 400, 1.55, tok.Text1).MaxLines(2).Tooltip(i.Title)
 				})
 				kind := memoryKindLabel(i.Kind)
@@ -141,7 +141,11 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 				}
 				ui.Row(c).FillWidth().MinWidth(0).Height(18).Shrink(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
 					agentLogo(c, recentAgentIcon(i), 16).Tooltip("来源 Agent：" + sourceAgentName(i))
-					v4CategoryChip(c, kind)
+					if common {
+						v4NeutralChip(c, kind, "通用记忆分类："+kind)
+					} else {
+						v4NeutralChip(c, kind, "记录类型："+kind)
+					}
 					ui.Spacer(c)
 					ui.Text(c, displayDate(i.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
 				})

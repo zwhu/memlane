@@ -92,17 +92,24 @@ func withdrawRawRecallSession(s *pane) {
 	s.RevealItem = ""
 }
 
-func (c ProjectControlClient) recallEvents(ctx context.Context, limit int) ([]RecallEvent, bool, error) {
+func (c ProjectControlClient) recallActivityPage(ctx context.Context, limit int) ([]RecallEvent, bool, []activityRow, bool, error) {
 	apiCl, err := newControlAPIClient(c)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, false, err
 	}
 	var page struct {
-		Items []RecallEvent `json:"items"`
-		More  bool          `json:"more"`
+		Items            []RecallEvent `json:"items"`
+		More             bool          `json:"more"`
+		PipelineRuns     []activityRow `json:"pipeline_runs"`
+		PipelineRunsMore bool          `json:"pipeline_runs_more"`
 	}
 	err = apiCl.ControlRecallEvents(ctx, limit, &page)
-	return page.Items, page.More, err
+	return page.Items, page.More, page.PipelineRuns, page.PipelineRunsMore, err
+}
+
+func (c ProjectControlClient) recallEvents(ctx context.Context, limit int) ([]RecallEvent, bool, error) {
+	items, more, _, _, err := c.recallActivityPage(ctx, limit)
+	return items, more, err
 }
 
 func mergeRecallActivity(events []overviewEvent, recalls []RecallEvent, projects []Project, want int) ([]overviewEvent, bool) {
@@ -199,7 +206,8 @@ func (a *App) openRecalledQA(event RecallEvent, dataset string) {
 		if hit.ArchiveID != "" {
 			target.ArchiveBacked = true
 			target.ArchiveIDs[hit.ArchiveID] = true
-		} else if hit.MessageID != "" {
+		}
+		if hit.MessageID != "" {
 			target.MessageIDs[hit.MessageID] = true
 		}
 	}

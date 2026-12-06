@@ -276,7 +276,7 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 						Key:       "fitem-" + i.Key(),
 						TitleSlot: func() { kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 500, 1.5, tok.Text1).MaxLines(2) },
 						Badges: func() {
-							v4CategoryChip(c, "已遗忘")
+							v4NeutralChip(c, "已遗忘", "记忆状态：已遗忘")
 							if i.SourceDocument != "" {
 								homeText(c, "已被新结论替代", homeMeta).SingleLine().MinWidth(0)
 							}
@@ -309,7 +309,7 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 	opts.DetailScrollKey, opts.DetailScroll = "forgotten-detail-scroll-"+key, scroll
 	opts.DetailHeader = func() {
 		detailToolbarRow(c, "遗忘盒子内容工具栏", func() {
-			v4CategoryChip(c, "已遗忘")
+			v4NeutralChip(c, "已遗忘", "记忆状态：已遗忘")
 			if p, ok := a.current(); ok && p.Name != "" {
 				homeText(c, p.Name, homeBody).SingleLine()
 			}

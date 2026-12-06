@@ -335,7 +335,11 @@ func (a *App) trayFlyoutAlertsSection(c *ui.Context) {
 	}
 	ui.Column(c.Key("tray-alerts")).FillWidth().Padding(sp2, sp3).Gap(trayAlertGap).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
 		if len(summary.Alerts) == 0 {
-			kitui.StatusRow(c, &tok.Tokens, kitui.StatusRowOptions{Key: "tray-all-ok", State: "ok", Label: "所有项目消息状态正常"}).MinHeight(24)
+			okLabel := "所有项目消息状态正常"
+			if len(summary.Progress) > 0 {
+				okLabel = "所有项目无异常"
+			}
+			kitui.StatusRow(c, &tok.Tokens, kitui.StatusRowOptions{Key: "tray-all-ok", State: "ok", Label: okLabel}).MinHeight(24)
 		} else {
 			ui.Text(c, "项目待处理提醒").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
 			for _, al := range summary.Alerts {
@@ -347,11 +351,23 @@ func (a *App) trayFlyoutAlertsSection(c *ui.Context) {
 			}
 		}
 		if len(summary.Progress) > 0 {
+			var hasActive, hasWaiting bool
+			for _, prog := range summary.Progress {
+				hasActive = hasActive || prog.Active > 0
+				hasWaiting = hasWaiting || prog.Waiting > 0
+			}
+			sectionTitle := "等待提炼"
+			switch {
+			case hasActive && hasWaiting:
+				sectionTitle = "处理中与等待提炼"
+			case hasActive:
+				sectionTitle = "正在处理"
+			}
 			ui.Row(c).FillWidth().Padding(sp1, 0, 0, 0).Children(func() {
-				ui.Text(c, "进行中与待提炼").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
+				ui.Text(c, sectionTitle).Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
 			})
 			for _, prog := range summary.Progress {
-				queueRow("tray-progress-"+prog.ProjectID, "tray-progress-bg", "查看项目进度："+prog.ProjectName, "run", prog.ProjectName, fmt.Sprintf("%d 项进行中", prog.Count), "accent", prog.ProjectIndex)
+				queueRow("tray-progress-"+prog.ProjectID, "tray-progress-bg", "查看项目进度："+prog.ProjectName, prog.DotState(), prog.ProjectName, prog.BadgeText(), prog.BadgeTone(), prog.ProjectIndex)
 			}
 		}
 	})

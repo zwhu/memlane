@@ -124,12 +124,14 @@ func (a *App) overviewActivityFetcher() func(context.Context) (appoverview.Activ
 		if !hasControl {
 			return appoverview.ActivityPage{}, errors.New("本地网关尚未配置")
 		}
-		recalls, recallMore, err := control.recallEvents(ctx, 50)
+		recalls, recallMore, runs, runsMore, err := control.recallActivityPage(ctx, 50)
 		if err != nil {
 			return appoverview.ActivityPage{}, err
 		}
-		events, mergedMore := mergeRecallActivity(nil, recalls, overviewProjects(client.Config), 50)
-		return appoverview.ActivityPage{Events: events, More: recallMore || mergedMore}, nil
+		projects := overviewProjects(client.Config)
+		baseEvents := aggregateActivity(runs, projects)
+		events, mergedMore := mergeRecallActivity(baseEvents[:min(len(baseEvents), 50)], recalls, projects, 50)
+		return appoverview.ActivityPage{Events: events, More: recallMore || runsMore || len(baseEvents) > 50 || mergedMore}, nil
 	}
 }
 

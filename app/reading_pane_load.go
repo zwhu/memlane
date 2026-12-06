@@ -243,6 +243,7 @@ func (a *App) appendRawRecords(s *pane) {
 				return
 			}
 			s.Items = reading.AppendDistinct(s.Items, mapped, Item.Key)
+			sortRawRecordItems(s.Items)
 			enforceListSlidingWindow(s)
 			s.RawNextCursor, s.More = resp.NextCursor, resp.HasMore
 		})

@@ -148,11 +148,11 @@ func TestKnowledgeBasisRecordedDataOnly(t *testing.T) {
 	d := Document{Metadata: map[string]any{"node_set": []any{"session_learnings"}, "lesson_type": "state", "state_key": "test-baseline", "why_learned": "While fixing retry_limit=0."}}
 	i := Item{Kind: "知识", Document: &d}
 	fields := knowledgeBasisFields(i)
-	require(t, !(len(fields) != 4 || fields[0].Value != "项目状态" || fields[2].Value != "While fixing retry_limit=0." || fields[3].Value != "未记录"), fields)
+	require(t, !(len(fields) != 3 || fields[0].Value != "项目状态" || fields[2].Value != "While fixing retry_limit=0."), fields)
 	delete(d.Metadata, "why_learned")
 	d.Metadata["lesson_type"] = "pitfall"
 	fields = knowledgeBasisFields(i)
-	require(t, !(len(fields) != 3 || fields[0].Value != "踩坑经验" || fields[1].Value != "未记录"), "stale state key or missing context fabricated a reason", fields)
+	require(t, !(len(fields) != 1 || fields[0].Value != "踩坑经验"), "missing context should not fabricate placeholder fields", fields)
 	d.Metadata["lesson_type"] = "future-kind"
 	if fields = knowledgeBasisFields(i); fields[0].Value != "未识别分类（future-kind）" {
 		t.Fatal(fields)
@@ -174,7 +174,8 @@ func TestKnowledgeBasisReader(t *testing.T) {
 	i.Body = i.Title
 	s.Items = []Item{*i}
 	tt := ui.NewTester(a.View, 1200, 820)
-	assertHasText(t, tt, "记忆点", "项目状态", "测试基线：", "学习情境、接受理由未记录", "查看来源会话")
+	assertHasText(t, tt, "记忆点", "项目状态", "测试基线：", "查看来源会话")
+	require(t, !(tt.HasText("学习情境、接受理由未记录") || tt.HasText("原文格式未识别，保留原文")), "native memory should not display legacy fallback notices")
 	require(t, !(tt.HasText("测试结果：") || projectDisplayTitle(*i) != "" || i.Body != i.Title), "source statement was rewritten")
 	fixtureImage(t, tt, "knowledge-basis")
 }

@@ -23,6 +23,7 @@ func AggregateActivity(rows []ActivityRow, projects []shell.ProjectRef) []Event 
 }
 
 var recallAgentLabels = map[string]string{
+	"antigravity": "Gemini App", "agy": "Gemini App",
 	"codex": "Codex", "pi": "pi", "traex": "TRAE CLI", "trae_ide": "TRAE CN",
 	"claude_code": "Claude Code", "cursor": "Cursor", "opencode": "OpenCode",
 }
@@ -39,7 +40,8 @@ func MergeRecallActivity(events []Event, recalls []RecallEvent, projects []shell
 		if len(recall.Hits) == 0 || !ok {
 			continue
 		}
-		name := firstNonEmpty(recallAgentLabels[recall.AgentKind], strings.TrimPrefix(strings.TrimPrefix(recall.AgentName, "本机 "), "本地 "))
+		rawName := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(recall.AgentName, "本机 "), "本地 "))
+		name := firstNonEmpty(recallAgentLabels[strings.ToLower(strings.TrimSpace(recall.AgentKind))], firstNonEmpty(recallAgentLabels[strings.ToLower(rawName)], rawName))
 		knowledgeCount, qaCount := RecallHitCounts(recall.Hits)
 		title := name + " 召回记忆"
 		switch {

@@ -133,7 +133,7 @@ func (a *Controller) RenderDialog(c *ui.Context) {
 					stat = "正在补充语义与全文结果…"
 				case s.Loading:
 					stat = "搜索中…"
-				case q != "" && s.Loaded && s.Submitted == signature:
+				case q != "" && s.Loaded && s.Submitted == signature && len(rows) > 0:
 					kw := 0
 					for _, row := range rows {
 						if row.SearchMatch == "关键词匹配" {
@@ -141,7 +141,7 @@ func (a *Controller) RenderDialog(c *ui.Context) {
 						}
 					}
 					stat = fmt.Sprintf("关键词匹配 %d · 语义相关 %d", kw, len(rows)-kw)
-				case q == "" && s.Loaded && s.Submitted == signature:
+				case q == "" && s.Loaded && s.Submitted == signature && len(rows) > 0:
 					stat = fmt.Sprintf("最近 %d 项", len(rows))
 				}
 				if stat != "" {
@@ -169,13 +169,7 @@ func (a *Controller) RenderDialog(c *ui.Context) {
 					if s.Error != "" {
 						return
 					}
-					q, msg := strings.TrimSpace(s.Query), "没有找到结果"
-					if q != "" && s.Submitted != signature {
-						msg = "按回车开始搜索"
-					} else if q == "" {
-						msg = "暂无最近记忆或原始记录"
-					}
-					kitui.EmptyState(c, tok, "cmdk-empty", msg, "")
+					kitui.EmptyState(c, tok, "cmdk-empty", EmptyMessage(s.Query, s.Type, s.Submitted == signature, len(s.Rows)), "")
 					return
 				}
 				hasList = true
@@ -264,6 +258,7 @@ func (a *Controller) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row Item, i
 	if a.ItemText != nil {
 		title, preview = a.ItemText(row, query)
 	}
+	title, preview = CleanMarkdownText(title), CleanMarkdownText(preview)
 	b := ui.ButtonBase(c.Key("search-hit-"+itemKey(row))).Role(ui.RoleButton).Cursor(ui.CursorPointer).Label(title).
 		FillWidth().MinWidth(0).Justify(ui.Start).AlignItems(ui.Start).Padding(9, kitui.Sp3).BorderWidth(0).Radius(kitui.Radius).Gap(kitui.Sp3).Disabled(disabled)
 	if selected {
@@ -292,6 +287,7 @@ func (a *Controller) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row Item, i
 			if query != "" && preview != "" {
 				displayBody = title + " — " + preview
 			}
+			displayBody = TruncateText(displayBody, 260)
 			highlightInlineMarkdown(c, tok, displayBody, query, kitui.FSBody, 400, 1.5, tok.Text1).MaxLines(2)
 			ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 				if a.ProjectName != nil {
@@ -349,12 +345,12 @@ func (a *Controller) targetProject() (shell.ProjectRef, bool) {
 }
 
 func resultText(i Item, query string) (string, string) {
-	title, preview := StripWrapperPrefixes(i.Title), StripWrapperPrefixes(i.Preview)
+	title, preview := CleanMarkdownText(StripWrapperPrefixes(i.Title)), CleanMarkdownText(StripWrapperPrefixes(i.Preview))
 	if i.SearchMatch == "关键词匹配" {
 		preview = HitExcerpt(preview, query)
 	}
 	if LooksLikeBareUUID(title) || title == "" {
-		title, preview = preview, ""
+		title, preview = TruncateText(preview, 140), ""
 	}
 	if title == "" {
 		if isKnowledge(i) {
@@ -363,4 +359,31 @@ func resultText(i Item, query string) (string, string) {
 		return "原始记录", preview
 	}
 	return title, preview
+}
+
+// EmptyMessage is the single empty-state sentence of the search dialog. The
+// recent-items header is never rendered with zero rows; this text stands in.
+// total is the number of loaded rows before the 记忆/原始记录 type filter.
+func EmptyMessage(query, kind string, submitted bool, total int) string {
+	q := strings.TrimSpace(query)
+	if q != "" && !submitted {
+		return "按回车开始搜索"
+	}
+	scope := "记忆或原始记录"
+	switch kind {
+	case "知识", "记忆":
+		scope = "记忆"
+	case "原始记录":
+		scope = "原始记录"
+	}
+	if q == "" {
+		if total > 0 {
+			return "暂无最近" + scope + "，切换到「全部」查看其他内容"
+		}
+		return "暂无最近" + scope
+	}
+	if total > 0 && scope != "记忆或原始记录" {
+		return "没有找到匹配的" + scope + "，切换到「全部」查看其他结果"
+	}
+	return "没有找到结果"
 }
