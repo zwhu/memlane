@@ -9,8 +9,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
-	"github.com/zwhu/memlane/app/settings"
-	"github.com/zwhu/memlane/app/shell"
 )
 
 const (
@@ -40,39 +38,23 @@ type knowledgeCardMeasurement struct {
 }
 
 type knowledgeFeedState struct {
-	Initialized, Detail  bool
-	ListEnter            uint64
-	ListEnterAt          time.Time
-	Columns              map[string]int
-	Measurements         map[string]knowledgeCardMeasurement
-	Copied               string
-	CopyUntil            time.Time
-	SortByRecalls        bool
-	CountsLoaded         bool
-	CountsError          string
-	RecallFilter         map[string]bool
-	RecallAgentID        string
-	RecallEventID        string
-	CategoryFilter       string
-	NextCursor           string
-	PrevCursor           string
-	HasPrev              bool
-	Prepending           bool
-	AutoPrependArmed     bool
-	TotalFiltered        int
-	ServerCategoryCounts map[string]int
-	ServerBaseTotal      int
-	CatalogVersion       string
-	LoadedQuery          knowledgeFeedQuery
-	CatalogCheck         uint64
-	LatestChange         api.KnowledgeChange
-	PendingChange        api.KnowledgeChange
-	CheckedVersion       string
-	Appending            bool
+	Initialized, Detail, SortByRecalls, CountsLoaded  bool
+	HasPrev, Prepending, AutoPrependArmed, Appending  bool
+	ListEnter, CatalogCheck                           uint64
+	ListEnterAt, CopyUntil                            time.Time
+	Columns, ServerCategoryCounts                     map[string]int
+	Measurements                                      map[string]knowledgeCardMeasurement
+	RecallFilter                                      map[string]bool
+	Copied, CountsError, RecallAgentID, RecallEventID string
+	CategoryFilter, NextCursor, PrevCursor            string
+	CatalogVersion, CheckedVersion                    string
+	TotalFiltered, ServerBaseTotal                    int
+	LoadedQuery                                       knowledgeFeedQuery
+	LatestChange, PendingChange                       api.KnowledgeChange
 }
 
 func (k knowledgeFeedState) currentQuery() knowledgeFeedQuery {
-	return knowledgeFeedQuery{SortByRecalls: k.SortByRecalls, Category: k.CategoryFilter, Agent: k.RecallAgentID, Event: k.RecallEventID}
+	return knowledgeFeedQuery{k.SortByRecalls, k.CategoryFilter, k.RecallAgentID, k.RecallEventID}
 }
 
 type knowledgeFeedIntent int
@@ -111,22 +93,28 @@ func enforceListSlidingWindowDir(s *pane, trimFront bool) {
 		selectedKey = s.Selected.Key()
 	}
 	for _, row := range evicted {
-		key := row.Key()
-		if key == selectedKey {
-			continue
+		if key := row.Key(); key != selectedKey {
+			delete(s.Knowledge.Measurements, key)
+			delete(s.Knowledge.Columns, key)
+			delete(s.DetailScroll, key)
+			delete(s.DetailScroll, key+"/tools")
+			delete(s.DetailScroll, key+"/subagents")
+			delete(s.Technical, key)
 		}
-		delete(s.Knowledge.Measurements, key)
-		delete(s.Knowledge.Columns, key)
-		delete(s.DetailScroll, key)
-		delete(s.DetailScroll, key+"/tools")
-		delete(s.DetailScroll, key+"/subagents")
-		delete(s.Technical, key)
 	}
 }
 
 func (a *App) startKnowledgeListEntrance(s *pane) {
 	a.motionRuns.projectList++
 	s.Knowledge.ListEnter, s.Knowledge.ListEnterAt = a.motionRuns.projectList, time.Now()
+}
+
+func (a *App) applyKnowledgePageMeta(s *pane, p Project, resp api.KnowledgePage, baseTotal int) {
+	k := &s.Knowledge
+	k.NextCursor, k.PrevCursor, k.HasPrev, k.Prepending, k.AutoPrependArmed = resp.NextCursor, resp.PrevCursor, resp.HasPrev, false, false
+	k.TotalFiltered, k.ServerCategoryCounts, k.ServerBaseTotal = resp.TotalFiltered, resp.CategoryCounts, baseTotal
+	k.CatalogVersion, k.CheckedVersion, k.LatestChange, k.PendingChange, k.CountsLoaded, k.CountsError = resp.CatalogVersion, resp.CatalogVersion, resp.LatestChange, api.KnowledgeChange{}, true, ""
+	a.syncProjectCatalogVersion(p.ID, p.Dataset, resp.CatalogVersion)
 }
 
 func (a *App) loadKnowledgeFeed(s *pane) { a.requestKnowledgeFeed(s, knowledgeReload) }
@@ -140,45 +128,31 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 	}
 	target := s.Knowledge.PendingChange
 	ctx, cancel, _, _, _ := a.beginPaneLoad(s, 45*time.Second)
-	fence := a.captureLoadFence(s)
+	fence, control, hasControl := a.captureLoadFence(s), ProjectControlClient{}, false
+	control, hasControl = a.accessClient()
 	s.Knowledge.Initialized, s.Loading, s.Error = true, true, ""
 	s.Knowledge.Appending, s.Knowledge.Prepending, s.Knowledge.AutoPrependArmed = false, false, false
-	control, hasControl := a.accessClient()
 	query, recallStartedAt := s.Knowledge.currentQuery(), a.overviewState.V2RecallStartedAt
 	go func() {
 		defer cancel()
-		failClosed := func(err error) {
-			update(func() {
-				if !fence.valid(a, s) {
-					return
-				}
-				s.Loading, s.Error = false, settings.ControlUserError(err)
-				if readingUnavailable(err) {
-					a.InvalidateReading(p.Dataset)
-				}
-			})
+		var resp api.KnowledgePage
+		var err error
+		switch {
+		case !hasControl:
+			err = fmt.Errorf("控制面服务不可用，无法加载知识目录")
+		case p.Dataset == "":
+			err = fmt.Errorf("项目正在登记，内容归属尚未确认")
+		default:
+			var opts api.KnowledgePageOptions
+			if intent == knowledgeOpenChange {
+				opts.AnchorDocID = target.DocID
+			}
+			resp, err = control.listKnowledgePage(ctx, p.ID, query.sortParam(), query.Category, query.Agent, query.Event, knowledgeBatch, opts)
 		}
-		if !hasControl {
-			failClosed(fmt.Errorf("控制面服务不可用，无法加载知识目录"))
-			return
-		}
-		if p.Dataset == "" {
-			failClosed(fmt.Errorf("项目正在登记，内容归属尚未确认"))
-			return
-		}
-		var opts api.KnowledgePageOptions
-		if intent == knowledgeOpenChange {
-			opts.AnchorDocID = target.DocID
-		}
-		v2Resp, v2Err := control.listKnowledgePage(ctx, p.ID, query.sortParam(), query.Category, query.Agent, query.Event, knowledgeBatch, opts)
-		if v2Err != nil {
-			failClosed(v2Err)
-			return
-		}
-		mapped, baseTotal := mapKnowledgePage(v2Resp.Items, recallStartedAt), v2Resp.TotalFiltered
-		if query.Category != "" && len(v2Resp.CategoryCounts) > 0 {
+		mapped, baseTotal := mapKnowledgePage(resp.Items, recallStartedAt), resp.TotalFiltered
+		if err == nil && query.Category != "" && len(resp.CategoryCounts) > 0 {
 			baseTotal = 0
-			for _, cnt := range v2Resp.CategoryCounts {
+			for _, cnt := range resp.CategoryCounts {
 				baseTotal += cnt
 			}
 		}
@@ -186,44 +160,42 @@ func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 			if !fence.valid(a, s) {
 				return
 			}
-			s.Loading, s.Error, s.Knowledge.CheckedVersion = false, "", v2Resp.CatalogVersion
-			if intent == knowledgeCheckForChanges && !a.applyCatalogChangeNow(s, v2Resp) {
+			s.Loading = false
+			if err != nil {
+				a.failPaneLoad(s, p.Dataset, err)
+				return
+			}
+			s.Error, s.Knowledge.CheckedVersion = "", resp.CatalogVersion
+			if intent == knowledgeCheckForChanges && !a.applyCatalogChangeNow(s, resp) {
 				return
 			}
 			if intent == knowledgeOpenChange && (len(mapped) == 0 || mapped[0].ID != target.DocID || mapped[0].Dataset != p.Dataset) {
 				s.Error = "这条记忆已不在当前列表中"
 				return
 			}
-			emptyProject := v2Resp.DatasetID == p.Dataset && len(mapped) == 0 && v2Resp.TotalFiltered == 0 &&
-				!v2Resp.HasMore && !v2Resp.HasPrev && !s.Locating && query.Category == "" && query.Agent == "" && query.Event == "" && len(s.Knowledge.RecallFilter) == 0
+			emptyProject := resp.DatasetID == p.Dataset && len(mapped) == 0 && resp.TotalFiltered == 0 &&
+				!resp.HasMore && !resp.HasPrev && !s.Locating && query.Category == "" && query.Agent == "" && query.Event == "" && len(s.Knowledge.RecallFilter) == 0
 			if emptyProject {
 				a.clearEmptyProjectReading(s)
 			}
 			if !emptyProject && intent == knowledgeKeepRange && s.Loaded && query == s.Knowledge.LoadedQuery &&
-				v2Resp.CatalogVersion != "" && v2Resp.CatalogVersion == s.Knowledge.CatalogVersion {
+				resp.CatalogVersion != "" && resp.CatalogVersion == s.Knowledge.CatalogVersion {
 				a.ensureKnowledgeSelection(s)
 				return
 			}
 			s.Knowledge.LoadedQuery = query
-			s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = v2Resp.NextCursor, v2Resp.PrevCursor, v2Resp.HasPrev
-			s.Knowledge.Prepending, s.Knowledge.TotalFiltered = false, v2Resp.TotalFiltered
-			s.Knowledge.ServerCategoryCounts, s.Knowledge.ServerBaseTotal = v2Resp.CategoryCounts, baseTotal
-			s.Knowledge.CatalogVersion, s.Knowledge.LatestChange = v2Resp.CatalogVersion, v2Resp.LatestChange
-			s.Knowledge.PendingChange = api.KnowledgeChange{}
-			if intent == knowledgeOpenChange && newerKnowledgeChange(v2Resp.LatestChange, target) {
-				s.Knowledge.PendingChange = v2Resp.LatestChange
+			a.applyKnowledgePageMeta(s, p, resp, baseTotal)
+			if intent == knowledgeOpenChange && newerKnowledgeChange(resp.LatestChange, target) {
+				s.Knowledge.PendingChange = resp.LatestChange
 			}
-			s.Knowledge.CountsLoaded, s.Knowledge.CountsError = true, ""
 			a.withdrawChangedReadingBody(s, mapped)
 			if !s.Loaded && len(s.Items) == 0 && len(mapped) > 0 {
 				a.startKnowledgeListEntrance(s)
 			}
-			s.Items, s.More, s.Loaded = mapped, v2Resp.HasMore, true
-			a.syncProjectCatalogVersion(p.ID, p.Dataset, v2Resp.CatalogVersion)
+			s.Items, s.More, s.Loaded = mapped, resp.HasMore, true
 			if intent == knowledgeOpenChange {
-				s.ListScroll.Y, s.RevealItem = 0, ""
+				s.ListScroll.Y, s.RevealItem, a.projectUI.InfoOpen = 0, "", false
 				s.WidgetList.ScrollTo(0, ui.Start)
-				a.projectUI.InfoOpen = false
 				a.selectItem(s, mapped[0])
 			} else {
 				a.ensureKnowledgeSelection(s)
@@ -261,19 +233,17 @@ func mapKnowledgePage(rows []api.CatalogItem, recallStartedAt string) []Item {
 }
 
 func (a *App) appendKnowledgeBatch(s *pane) {
-	if s.Loading || s.Error != "" || !s.More || s.Knowledge.Appending || a.Update == nil || (s.Knowledge.NextCursor == "" && len(s.Items) == 0) {
-		return
+	if !s.Loading && s.Error == "" && s.More && !s.Knowledge.Appending && a.Update != nil && (s.Knowledge.NextCursor != "" || len(s.Items) > 0) {
+		a.loadAdjacentKnowledgePage(s, false, false)
 	}
-	a.loadAdjacentKnowledgePage(s, false, false)
 }
 
 func (a *App) prependKnowledgeBatch(s *pane) { a.prependKnowledgeBatchWithReveal(s, false) }
 
 func (a *App) prependKnowledgeBatchWithReveal(s *pane, centerJunction bool) {
-	if s.Loading || s.Error != "" || !s.Knowledge.HasPrev || s.Knowledge.Prepending || a.Update == nil || len(s.Items) == 0 {
-		return
+	if !s.Loading && s.Error == "" && s.Knowledge.HasPrev && !s.Knowledge.Prepending && a.Update != nil && len(s.Items) > 0 {
+		a.loadAdjacentKnowledgePage(s, true, centerJunction)
 	}
-	a.loadAdjacentKnowledgePage(s, true, centerJunction)
 }
 
 func (a *App) loadAdjacentKnowledgePage(s *pane, backward, centerJunction bool) {
@@ -315,10 +285,7 @@ func (a *App) loadAdjacentKnowledgePage(s *pane, backward, centerJunction bool) 
 					a.loadKnowledgeFeed(s)
 					return
 				}
-				s.Error = settings.ControlUserError(err)
-				if readingUnavailable(err) {
-					a.InvalidateReading(p.Dataset)
-				}
+				a.failPaneLoad(s, p.Dataset, err)
 				return
 			}
 			mapped := mapKnowledgePage(resp.Items, recallStartedAt)
@@ -373,12 +340,10 @@ func knowledgeDateLabel(i Item) string {
 }
 
 func (c ProjectControlClient) knowledgeRecall(ctx context.Context, i Item) (*KnowledgeRecallStats, error) {
-	apiCl, err := newControlAPIClient(c)
+	result, err := withControlDecode(c, func(cl *api.Client, out *KnowledgeRecallStats) error {
+		return cl.ControlKnowledgeRecalls(ctx, i.Dataset, i.ID, out)
+	})
 	if err != nil {
-		return nil, err
-	}
-	var result KnowledgeRecallStats
-	if err := apiCl.ControlKnowledgeRecalls(ctx, i.Dataset, i.ID, &result); err != nil {
 		return nil, err
 	}
 	if result.Count < 0 || (result.Count > 0 && result.StartedAt == "") {
@@ -422,11 +387,9 @@ func (a *App) syncProjectCatalogVersion(projectID, datasetID, catalogVersion str
 
 func (a *App) handleKnowledgeCatalogVersionChanged(projectID, datasetID, newVersion string) {
 	cur, ok := a.current()
-	if a.page != "知识" || a.kind != "知识" || !ok || cur.ID != projectID || cur.Dataset != datasetID {
-		return
-	}
 	s := a.state()
-	if s == nil || !s.Loaded || s.Loading || s.Knowledge.Appending || s.Knowledge.Prepending || newVersion == "" || newVersion == s.Knowledge.CheckedVersion {
+	if a.page != "知识" || a.kind != "知识" || !ok || cur.ID != projectID || cur.Dataset != datasetID ||
+		s == nil || !s.Loaded || s.Loading || s.Knowledge.Appending || s.Knowledge.Prepending || newVersion == "" || newVersion == s.Knowledge.CheckedVersion {
 		return
 	}
 	a.verifySelectedKnowledgeVersion(s)
@@ -463,21 +426,15 @@ func (a *App) verifySelectedKnowledgeVersion(s *pane) {
 		return
 	}
 	s.Knowledge.CatalogCheck++
-	catalogCheck, selected, update := s.Knowledge.CatalogCheck, *s.Selected, a.Update
-	request, rev := s.readRequest, a.readingRevisions[selected.Key()]
-	adapter := appShellAdapter{a}
-	fence := shell.CaptureFence(adapter)
+	catalogCheck, selected, fence := s.Knowledge.CatalogCheck, *s.Selected, a.captureReadFence(s, s.Selected.Key())
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		client, err := newAppAPIClient(control)
-		var detail api.DocumentDetail
-		if err == nil {
-			detail, err = (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).Document(ctx, selected.Dataset, selected.ID)
-		}
-		update(func() {
-			if !fence.Valid(adapter) || s.Knowledge.CatalogCheck != catalogCheck || s.readRequest != request || a.readingRevisions[selected.Key()] != rev ||
-				s.Selected == nil || s.Selected.Key() != selected.Key() {
+		detail, err := withAPIClient(control, func(cl *api.Client) (api.DocumentDetail, error) {
+			return cl.GetKnowledgeDocument(ctx, selected.Dataset, selected.ID)
+		})
+		a.Update(func() {
+			if !fence.valid(a, s) || s.Knowledge.CatalogCheck != catalogCheck || s.Selected == nil || s.Selected.Key() != selected.Key() {
 				return
 			}
 			if err != nil {
@@ -489,9 +446,7 @@ func (a *App) verifySelectedKnowledgeVersion(s *pane) {
 				a.handleReadingFailure(selected, reading.ErrInvalidBody)
 				return
 			}
-			old := selected.Document
-			if reading.BodyVersionChanged(old.ContentHash, row.ContentHash, old.Updated, row.UpdatedAt) ||
-				detail.Content != selected.Body && !selected.BodyTruncated {
+			if old := selected.Document; reading.BodyVersionChanged(old.ContentHash, row.ContentHash, old.Updated, row.UpdatedAt) || (detail.Content != selected.Body && !selected.BodyTruncated) {
 				a.unavailableReadingItem(selected)
 				a.selectReadingItem(s, catalogItemToItem(row, a.overviewState.V2RecallStartedAt), false)
 			}
@@ -537,9 +492,8 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 	}
 	var removedSnap bool
 	v.Snapshot.Knowledge, removedSnap = spliceDeletedItem(v.Snapshot.Knowledge, item)
-	existedLocally = existedLocally || removedSnap
 	overviewReloaded := false
-	if allowOptimisticStats && existedLocally {
+	if allowOptimisticStats && (existedLocally || removedSnap) {
 		if v.V2TotalKnowledge > 0 {
 			v.V2TotalKnowledge--
 		}
@@ -550,9 +504,8 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 				delete(v.V2DayBuckets, day)
 			}
 		}
-		if day != "" && a.monitor.Snapshot != nil && a.monitor.Snapshot.Summary != nil &&
-			a.monitor.Snapshot.Summary.TodayDay == day && a.monitor.Snapshot.Summary.TodayKnowledgeCount != nil &&
-			*a.monitor.Snapshot.Summary.TodayKnowledgeCount > 0 {
+		if day != "" && a.monitor.Snapshot != nil && a.monitor.Snapshot.Summary != nil && a.monitor.Snapshot.Summary.TodayDay == day &&
+			a.monitor.Snapshot.Summary.TodayKnowledgeCount != nil && *a.monitor.Snapshot.Summary.TodayKnowledgeCount > 0 {
 			next := *a.monitor.Snapshot.Summary.TodayKnowledgeCount - 1
 			a.monitor.Snapshot.Summary.TodayKnowledgeCount = &next
 		}

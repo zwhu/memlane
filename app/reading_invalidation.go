@@ -7,16 +7,24 @@ import (
 	"github.com/zwhu/memlane/app/api"
 )
 
-func (a *App) cancelOverviewRequests() { a.overviewPageController().CancelAll() }
-
 type readingInvalidator interface{ invalidateReading(dataset string) }
 type readingInvalidatorFunc func(dataset string)
-
-func (f readingInvalidatorFunc) invalidateReading(dataset string) { f(dataset) }
-
 type namedReadingInvalidator struct {
 	name        string
 	invalidator readingInvalidator
+}
+
+func (a *App) cancelOverviewRequests()                            { a.overviewPageController().CancelAll() }
+func (f readingInvalidatorFunc) invalidateReading(dataset string) { f(dataset) }
+func (c *overviewController) invalidateReading(dataset string)    { c.overview.Invalidate(dataset) }
+func matchesDataset(ds, target string) bool                       { return target == "" || api.SameDataset(ds, target) }
+
+func datasetKeyMatches(key, dataset string) bool {
+	if dataset == "" {
+		return true
+	}
+	prefix, _, ok := strings.Cut(key, "/")
+	return ok && api.SameDataset(prefix, dataset)
 }
 
 func (a *App) registerReadingInvalidator(name string, inv readingInvalidator) {
@@ -34,13 +42,9 @@ func (a *App) ensureReadingInvalidators() []namedReadingInvalidator {
 	if a.readingInvalidators == nil {
 		a.overviewPageController()
 		a.readingInvalidators = []namedReadingInvalidator{
-			{"common-editor", readingInvalidatorFunc(a.withdrawCommonEditor)},
-			{"search", &a.searchController},
-			{"project-ui", readingInvalidatorFunc(a.invalidateProjectUI)},
-			{"user-profiles", readingInvalidatorFunc(a.userProfiles.Invalidate)},
-			{"graph", &a.graphController},
-			{"reading", &a.readingController},
-			{"overview", &a.overviewController},
+			{"common-editor", readingInvalidatorFunc(a.withdrawCommonEditor)}, {"search", &a.searchController},
+			{"project-ui", readingInvalidatorFunc(a.invalidateProjectUI)}, {"user-profiles", readingInvalidatorFunc(a.userProfiles.Invalidate)},
+			{"graph", &a.graphController}, {"reading", &a.readingController}, {"overview", &a.overviewController},
 			{"project-queues", readingInvalidatorFunc(func(ds string) {
 				if a.settingsController != nil {
 					a.settingsController.ClearProjectQueues(ds)
@@ -50,8 +54,6 @@ func (a *App) ensureReadingInvalidators() []namedReadingInvalidator {
 	}
 	return a.readingInvalidators
 }
-
-func matchesDataset(ds, target string) bool { return target == "" || api.SameDataset(ds, target) }
 
 func (a *App) invalidateProjectUI(dataset string) {
 	a.projectUI.InfoOpen = false
@@ -84,47 +86,41 @@ func (a *App) InvalidateReading(dataset string) {
 	}
 }
 
-func (c *overviewController) invalidateReading(dataset string) { c.overview.Invalidate(dataset) }
+func visitPaneDatasets(s *pane, visit func(string)) { visitPaneDatasetsOpt(s, true, visit) }
 
-func datasetKeyMatches(key, dataset string) bool {
-	if dataset == "" {
-		return true
-	}
-	prefix, _, ok := strings.Cut(key, "/")
-	return ok && api.SameDataset(prefix, dataset)
-}
-
-func visitPaneDatasets(s *pane, visit func(string)) {
-	for _, rows := range [][]Item{s.Items, s.RawCatalog, s.History} {
-		for _, row := range rows {
-			visit(row.Dataset)
-		}
-	}
+func visitPaneDatasetsOpt(s *pane, includeCatalog bool, visit func(string)) {
 	for _, it := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
 		if it != nil {
 			visit(it.Dataset)
 		}
 	}
-	for _, pg := range []*SessionHistoryPage{s.SourcePage, s.SubagentParentPage} {
-		if pg != nil {
-			visit(pg.Dataset)
-		}
-	}
 	if s.RawRecall != nil {
 		visit(s.RawRecall.Dataset)
+	}
+	if s.SourcePage != nil {
+		visit(s.SourcePage.Dataset)
+	}
+	for _, row := range s.Items {
+		visit(row.Dataset)
+	}
+	if includeCatalog {
+		if s.SubagentParentPage != nil {
+			visit(s.SubagentParentPage.Dataset)
+		}
+		for _, rows := range [][]Item{s.RawCatalog, s.History} {
+			for _, row := range rows {
+				visit(row.Dataset)
+			}
+		}
 	}
 }
 
 func paneMatchesDataset(s *pane, ds string) bool {
-	if ds == "" || (s.RawRecall != nil && api.SameDataset(s.RawRecall.Dataset, ds)) || (s.SourcePage != nil && api.SameDataset(s.SourcePage.Dataset, ds)) {
-		return true
+	matched := ds == ""
+	if !matched {
+		visitPaneDatasetsOpt(s, false, func(v string) { matched = matched || api.SameDataset(v, ds) })
 	}
-	for _, it := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
-		if it != nil && api.SameDataset(it.Dataset, ds) {
-			return true
-		}
-	}
-	return slices.ContainsFunc(s.Items, func(it Item) bool { return api.SameDataset(it.Dataset, ds) })
+	return matched
 }
 
 func deleteMatchingKeys[V any](m map[string]V, match func(string) bool) {
@@ -135,7 +131,9 @@ func deleteMatchingKeys[V any](m map[string]V, match func(string) bool) {
 	}
 }
 
-func scrubPaneRefs(s *pane, matchItem func(Item) bool, matchPage func(*SessionHistoryPage) bool) bool {
+func scrubPaneState(s *pane, matchKey, matchListKey func(string) bool, matchItem func(Item) bool, matchPage func(*SessionHistoryPage) bool) bool {
+	deleteMatchingKeys(s.DetailLists, matchListKey)
+	deleteMatchingKeys(s.Knowledge.Measurements, matchKey)
 	if s.HomeAnchor != nil && matchItem(*s.HomeAnchor) {
 		s.HomeAnchor = nil
 	}
@@ -150,6 +148,7 @@ func scrubPaneRefs(s *pane, matchItem func(Item) bool, matchPage func(*SessionHi
 	if s.SourcePage != nil && matchPage(s.SourcePage) {
 		s.SourcePage = nil
 	}
+	clearItemsIf(s.Items, matchItem)
 	if s.Selected != nil && matchItem(*s.Selected) {
 		s.Selected = nil
 		return true
@@ -168,23 +167,19 @@ func invalidateReadingPane(s *pane, dataset string) {
 		s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = "", "", false
 		resetCommonPagination(s)
 	}
-	matchKey := func(k string) bool { return datasetKeyMatches(k, dataset) }
-	deleteMatchingKeys(s.DetailLists, matchKey)
-	deleteMatchingKeys(s.Knowledge.Measurements, matchKey)
 	if len(s.RawCatalog) > 0 {
 		if s.RawCatalog = filterOutDataset(s.RawCatalog, dataset); len(s.RawCatalog) == 0 {
 			s.More = false
 		}
 	}
-	matchItem := func(it Item) bool { return matchesDataset(it.Dataset, dataset) }
-	if scrubPaneRefs(s, matchItem, func(p *SessionHistoryPage) bool { return matchesDataset(p.Dataset, dataset) }) {
+	s.History = filterOutDataset(s.History, dataset)
+	matchKey := func(k string) bool { return datasetKeyMatches(k, dataset) }
+	if scrubPaneState(s, matchKey, matchKey, func(it Item) bool { return matchesDataset(it.Dataset, dataset) }, func(p *SessionHistoryPage) bool { return matchesDataset(p.Dataset, dataset) }) {
 		s.readRequest++
 		s.Error = "内容已失效或无权读取，请刷新"
 	} else if dataset == "" {
 		s.readRequest++
 	}
-	s.History = filterOutDataset(s.History, dataset)
-	clearItemsIf(s.Items, matchItem)
 }
 
 func clearUnavailableItem(item *Item) {
@@ -239,12 +234,9 @@ func sameReadingItem(a, b Item) bool {
 }
 
 func readingItemKeyMatches(key string, item Item) bool {
-	if !datasetKeyMatches(key, item.Dataset) {
-		return false
-	}
-	_, suffix, _ := strings.Cut(key, "/")
+	_, suffix, ok := strings.Cut(key, "/")
 	_, id, _ := strings.Cut(item.Key(), "/")
-	return suffix == id || suffix == id+"/tools" || suffix == id+"/subagents"
+	return ok && datasetKeyMatches(key, item.Dataset) && (suffix == id || suffix == id+"/tools" || suffix == id+"/subagents")
 }
 
 func (a *App) unavailableReadingItem(i Item) {
@@ -281,20 +273,17 @@ func (a *App) unavailableReadingItem(i Item) {
 				spellings[ds] = true
 			}
 		})
-		deleteMatchingKeys(s.DetailLists, func(key string) bool {
+		if scrubPaneState(s, matchKey, func(key string) bool {
 			if !matchKey(key) {
 				return false
 			}
 			ds, _, _ := strings.Cut(key, "/")
 			spellings[ds] = true
 			return true
-		})
-		deleteMatchingKeys(s.Knowledge.Measurements, matchKey)
-		if scrubPaneRefs(s, matchItem, matchPage) {
+		}, matchItem, matchPage) {
 			s.Reading, s.SessionSubagents = false, false
 		}
 		s.History, _ = spliceDeletedItem(s.History, i)
-		clearItemsIf(s.Items, matchItem)
 		clearItemsIf(s.RawCatalog, matchItem)
 	}
 	for ds := range spellings {
@@ -306,18 +295,11 @@ func (a *App) unavailableReadingItem(i Item) {
 }
 
 func spliceDeletedItem(items []Item, item Item) ([]Item, bool) {
-	kept, removed := items[:0], false
-	for _, row := range items {
-		if sameReadingItem(row, item) {
-			removed = true
-			continue
-		}
-		kept = append(kept, row)
-	}
-	if !removed {
+	before := len(items)
+	kept := slices.DeleteFunc(items, func(row Item) bool { return sameReadingItem(row, item) })
+	if len(kept) == before {
 		return items, false
 	}
-	clear(items[len(kept):])
 	if len(kept) == 0 {
 		return nil, true
 	}

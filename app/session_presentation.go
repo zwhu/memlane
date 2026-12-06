@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -11,40 +12,29 @@ type agentBrandSpec struct {
 }
 
 var knownAgentBrands = []agentBrandSpec{
-	{kind: "trae_ide", display: "TRAE CN", aliases: []string{"trae_ide", "trae-ide", "trae_cn", "trae-cn", "traecn", "trae ide"}},
-	{kind: "traex", display: "TRAE CLI", aliases: []string{"traex", "trae_cli", "trae-cli", "traecli"}},
-	{kind: "claude_code", display: "Claude Code", aliases: []string{"claude_code", "claude-code", "claudecode", "claude"}},
-	{kind: "codex", display: "Codex", aliases: []string{"codex"}},
-	{kind: "antigravity", display: "Agy", aliases: []string{"antigravity", "agy"}},
-	{kind: "gemini", display: "Gemini", aliases: []string{"gemini"}},
-	{kind: "pi", display: "pi", aliases: []string{"pi"}},
-	{kind: "opencode", display: "opencode", aliases: []string{"opencode"}},
-	{kind: "cursor", display: "Cursor", aliases: []string{"cursor"}},
+	{"trae_ide", "TRAE CN", []string{"trae_ide", "trae-ide", "trae_cn", "trae-cn", "traecn", "trae ide"}},
+	{"traex", "TRAE CLI", []string{"traex", "trae_cli", "trae-cli", "traecli"}},
+	{"claude_code", "Claude Code", []string{"claude_code", "claude-code", "claudecode", "claude"}},
+	{"codex", "Codex", []string{"codex"}},
+	{"antigravity", "Agy", []string{"antigravity", "agy"}},
+	{"gemini", "Gemini", []string{"gemini"}},
+	{"pi", "pi", []string{"pi"}},
+	{"opencode", "opencode", []string{"opencode"}},
+	{"cursor", "Cursor", []string{"cursor"}},
 }
 
-func agentBrandFromKind(raw string) (kind, display string, ok bool) {
+func agentBrandFromKind(raw string) (string, string, bool) {
 	lower := strings.ToLower(strings.TrimSpace(raw))
-	if lower == "" {
-		return "", "", false
-	}
 	for _, spec := range knownAgentBrands {
-		if lower == spec.kind || lower == strings.ToLower(spec.display) {
+		if lower != "" && (lower == spec.kind || lower == strings.ToLower(spec.display) || slices.Contains(spec.aliases, lower)) {
 			return spec.kind, spec.display, true
-		}
-		for _, alias := range spec.aliases {
-			if lower == alias {
-				return spec.kind, spec.display, true
-			}
 		}
 	}
 	return "", "", false
 }
 
-func agentBrandFromID(raw string) (kind, display string, ok bool) {
+func agentBrandFromID(raw string) (string, string, bool) {
 	lower := strings.ToLower(strings.TrimSpace(raw))
-	if lower == "" {
-		return "", "", false
-	}
 	for _, spec := range knownAgentBrands {
 		for _, alias := range spec.aliases {
 			if lower == alias || (strings.HasPrefix(lower, alias) && (lower[len(alias)] == '-' || lower[len(alias)] == '_')) {
@@ -94,26 +84,27 @@ func sessionIdentityWithAgentKind(id, agentID, agentKind string) string {
 	if !ok {
 		_, display, ok = agentBrandFromID(agentID)
 	}
-	if ok {
-		key := id
-		if prefix, rest, hasUnderscore := strings.Cut(id, "_"); hasUnderscore && rest != "" {
-			if _, prefixDisplay, prefixOK := agentBrandFromID(prefix); prefixOK && prefixDisplay == display {
-				key = rest
-			}
-		}
-		return display + " 会话 · " + shortenSessionKey(key)
+	if !ok {
+		return sessionIdentity(id)
 	}
-	return sessionIdentity(id)
+	key := id
+	if prefix, rest, has := strings.Cut(id, "_"); has && rest != "" {
+		if _, prefixDisplay, prefixOK := agentBrandFromID(prefix); prefixOK && prefixDisplay == display {
+			key = rest
+		}
+	}
+	return display + " 会话 · " + shortenSessionKey(key)
 }
 
 func itemSessionIdentity(i Item) string {
 	return sessionIdentityWithAgentKind(i.ID, itemSourceAgentID(i), itemSourceAgentKind(i))
 }
-
 func sessionCoverage(d SessionDetail) string {
 	return fmt.Sprintf("已保存 %d 轮问答 · %d 条工具记录", d.Count, d.ToolCount)
 }
-
+func sessionHistoryMissing(i Item) bool {
+	return i.Detail != nil && i.Detail.HistoryAvailable != nil && !*i.Detail.HistoryAvailable
+}
 func sessionHasTopic(i Item) bool {
 	t := strings.TrimSpace(i.Title)
 	return t != "" && t != i.ID && t != "来源会话"
@@ -147,10 +138,7 @@ func sessionFallbackTitle(i Item) string {
 }
 
 func sessionDisplaySummary(i Item) string {
-	if i.SessionSummary == "" {
-		return ""
-	}
-	if i.Session != nil && i.Session.IsSubagent && sessionHasTopic(i) {
+	if i.SessionSummary != "" && i.Session != nil && i.Session.IsSubagent && sessionHasTopic(i) {
 		if role := subagentRoleLabel(i.Session); role != "" {
 			return role + " · " + i.SessionSummary
 		}
@@ -165,27 +153,13 @@ func sessionReadableParentTitle(i Item) string {
 	return itemSessionIdentity(i)
 }
 
-func sessionHistoryMissing(i Item) bool {
-	return i.Detail != nil && i.Detail.HistoryAvailable != nil && !*i.Detail.HistoryAvailable
-}
-
 func sessionSourceAgentDisplay(i Item) string {
 	if name := sourceAgentName(i); name != "Agent 未记录" {
 		return name
 	}
-	if agent := itemSourceAgentID(i); agent != "" {
-		return agent
-	}
-	return "Agent 未记录"
+	return orDefault(itemSourceAgentID(i), "Agent 未记录")
 }
 
 func codexAuxiliaryLabel(kind string) string {
-	switch kind {
-	case "codex_title":
-		return "Codex 标题"
-	case "codex_summary":
-		return "Codex 摘要"
-	default:
-		return ""
-	}
+	return map[string]string{"codex_title": "Codex 标题", "codex_summary": "Codex 摘要"}[kind]
 }

@@ -11,9 +11,8 @@ type actionButtonStyle struct {
 	height, padX, gap, fontSize, iconSize float32
 	weight                                int
 	bgNormal, bgHover, border             mygoui.Color
-	hasBorder                             bool
+	hasBorder, hoverTextDiff              bool
 	textColor, hoverTextColor, iconColor  mygoui.Color
-	hoverTextDiff                         bool
 }
 
 func actionButton(c *mygoui.Context, label string, icon *mygoui.SVG, fn func(), st actionButtonStyle) mygoui.Element {
@@ -50,7 +49,6 @@ func elevatedOrTransparent(tok *Tokens) mygoui.Color {
 	return mygoui.Transparent
 }
 
-// SmallButton renders a compact 24px V4 outlined button for inline row/header actions.
 func SmallButton(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG, fn func()) mygoui.Element {
 	return actionButton(c, label, icon, fn, actionButtonStyle{
 		bgKey: "sbtn-bg", height: 24, padX: Sp2, gap: Sp1, fontSize: FSCaption, weight: 500, iconSize: 12,
@@ -59,7 +57,6 @@ func SmallButton(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG,
 	})
 }
 
-// SmallPrimaryButton renders a compact 24px V4 accent primary button.
 func SmallPrimaryButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygoui.Element {
 	return actionButton(c, label, nil, fn, actionButtonStyle{
 		bgKey: "spbtn-bg", height: 24, padX: Sp2, gap: Sp1, fontSize: FSCaption, weight: 500,
@@ -67,7 +64,6 @@ func SmallPrimaryButton(c *mygoui.Context, tok *Tokens, label string, fn func())
 	})
 }
 
-// DangerButton renders a solid 28px V4 destructive primary button for confirmation dialogs.
 func DangerButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygoui.Element {
 	return actionButton(c, label, nil, fn, actionButtonStyle{
 		bgKey: "dbtn-bg", height: 28, padX: Sp3, gap: Sp2, fontSize: FSFootnote, weight: 500,
@@ -75,7 +71,6 @@ func DangerButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygou
 	})
 }
 
-// DangerOutlineButton renders a danger-outlined button for inline delete actions.
 func DangerOutlineButton(c *mygoui.Context, tok *Tokens, label string, small bool, fn func()) mygoui.Element {
 	h, padX, fs := float32(28), Sp3, FSFootnote
 	if small {
@@ -88,7 +83,6 @@ func DangerOutlineButton(c *mygoui.Context, tok *Tokens, label string, small boo
 	})
 }
 
-// GhostButton renders a borderless V4 action button with subtle hover tint.
 func GhostButton(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG, fn func()) mygoui.Element {
 	return actionButton(c, label, icon, fn, actionButtonStyle{
 		bgKey: "gbtn-bg", height: 28, padX: Sp2, gap: Sp1, fontSize: FSFootnote, weight: 500, iconSize: 14,
@@ -97,7 +91,6 @@ func GhostButton(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG,
 	})
 }
 
-// StatusDot draws a 6px semantic status dot ("ok", "warn", "fail", "run", or neutral).
 func StatusDot(c *mygoui.Context, tok *Tokens, state string) mygoui.Element {
 	col := tok.Text4
 	switch state {
@@ -113,7 +106,6 @@ func StatusDot(c *mygoui.Context, tok *Tokens, state string) mygoui.Element {
 	return mygoui.Box(c).Size(6, 6).Radius(3).Background(col).Shrink(0)
 }
 
-// Badge renders a compact 20px V4 status pill ("ok", "accent", "warn", "danger", or neutral).
 func Badge(c *mygoui.Context, tok *Tokens, label, tone string) mygoui.Element {
 	bg, fg := tok.Fill2, tok.Text2
 	switch tone {
@@ -126,26 +118,17 @@ func Badge(c *mygoui.Context, tok *Tokens, label, tone string) mygoui.Element {
 	case "danger":
 		bg, fg = tok.Danger.Alpha(0.12), tok.Danger
 	}
-	return mygoui.Row(c).
-		Height(20).Padding(0, Sp2).Radius(RadiusSmall).
-		Background(bg).AlignItems(mygoui.Center).Justify(mygoui.Center).Shrink(0).
-		Children(func() {
-			mygoui.Text(c, label).
-				Font(FontUI).FontSize(FSCaption).FontWeight(500).FontFeatures("tnum").
-				TextColor(fg).SingleLine()
-		})
+	return mygoui.Row(c).Height(20).Padding(0, Sp2).Radius(RadiusSmall).Background(bg).AlignItems(mygoui.Center).Justify(mygoui.Center).Shrink(0).Children(func() {
+		mygoui.Text(c, label).Font(FontUI).FontSize(FSCaption).FontWeight(500).FontFeatures("tnum").TextColor(fg).SingleLine()
+	})
 }
 
-// MenuItem describes an entry for BuildMenu.
 type MenuItem struct {
-	Label     string
-	Checked   bool
-	Disabled  bool
-	Separator bool
-	OnSelect  func()
+	Label                        string
+	Checked, Disabled, Separator bool
+	OnSelect                     func()
 }
 
-// BuildMenu populates a MyGo menu with unified V4 menu item semantics.
 func BuildMenu(m *mygoui.Menu, items []MenuItem) {
 	for _, it := range items {
 		if it.Separator {
@@ -165,13 +148,8 @@ func BuildMenu(m *mygoui.Menu, items []MenuItem) {
 	}
 }
 
-// SelectOption represents a choice in Select.
-type SelectOption struct {
-	Value string
-	Label string
-}
+type SelectOption struct{ Value, Label string }
 
-// Select renders a V4 outlined dropdown trigger backed by a V4 popover menu.
 func Select(c *mygoui.Context, tok *Tokens, key, label, value string, options []SelectOption, disabled, errState bool, onSelect func(value string)) mygoui.Element {
 	display := value
 	for _, opt := range options {
@@ -184,15 +162,11 @@ func Select(c *mygoui.Context, tok *Tokens, key, label, value string, options []
 	if errState {
 		borderCol = tok.Danger
 	}
-	bgNormal := mygoui.Transparent
-	if !tok.Dark {
-		bgNormal = tok.BgElevated
-	}
 	btn := mygoui.ButtonBase(c.Key(key)).Role(mygoui.RoleButton).Label(label).
 		Cursor(mygoui.CursorPointer).Height(28).MinWidth(96).Padding(0, Sp2).Gap(Sp2).
 		Radius(Radius).Border(1, borderCol).AlignItems(mygoui.Center).Justify(mygoui.SpaceBetween).
 		Shrink(0).Disabled(disabled)
-	btn.Background(HoverColor(btn, "v4-sel-bg", bgNormal, tok.Hover))
+	btn.Background(HoverColor(btn, "v4-sel-bg", elevatedOrTransparent(tok), tok.Hover))
 	ButtonPress(btn, 0.97)
 	btn.Children(func() {
 		mygoui.Text(c, display).Font(FontUI).FontSize(FSFootnote).FontWeight(400).TextColor(tok.Text1).SingleLine()
@@ -203,15 +177,11 @@ func Select(c *mygoui.Context, tok *Tokens, key, label, value string, options []
 			items := make([]MenuItem, 0, len(options))
 			for _, opt := range options {
 				v := opt.Value
-				items = append(items, MenuItem{
-					Label:   opt.Label,
-					Checked: v == value,
-					OnSelect: func() {
-						if v != value && onSelect != nil {
-							onSelect(v)
-						}
-					},
-				})
+				items = append(items, MenuItem{Label: opt.Label, Checked: v == value, OnSelect: func() {
+					if v != value && onSelect != nil {
+						onSelect(v)
+					}
+				}})
 			}
 			BuildMenu(m, items)
 		})
@@ -219,17 +189,12 @@ func Select(c *mygoui.Context, tok *Tokens, key, label, value string, options []
 	return btn
 }
 
-// SkeletonRow renders a placeholder within a grouped list.
 func SkeletonRow(c *mygoui.Context, tok *Tokens, lines int, avatar, rightPill bool) mygoui.Element {
-	double := lines > 1
-	minH := float32(44)
-	padV := Sp2
-	if double {
-		minH = 54
-		padV = Sp3
+	minH, padV := float32(44), Sp2
+	if lines > 1 {
+		minH, padV = 54, Sp3
 	}
-	return mygoui.Row(c).FillWidth().MinHeight(minH).Padding(padV, Sp4).Gap(Sp3).
-		AlignItems(mygoui.Center).Children(func() {
+	return mygoui.Row(c).FillWidth().MinHeight(minH).Padding(padV, Sp4).Gap(Sp3).AlignItems(mygoui.Center).Children(func() {
 		if avatar {
 			SkeletonBar(c, tok, 20, 20, RadiusSmall)
 		}
@@ -245,7 +210,6 @@ func SkeletonRow(c *mygoui.Context, tok *Tokens, lines int, avatar, rightPill bo
 	})
 }
 
-// SkeletonGroup renders count V4 skeleton rows.
 func SkeletonGroup(c *mygoui.Context, tok *Tokens, count, lines int, avatar, rightPill bool) mygoui.Element {
 	return mygoui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Children(func() {
 		for i := 0; i < count; i++ {
@@ -254,7 +218,6 @@ func SkeletonGroup(c *mygoui.Context, tok *Tokens, count, lines int, avatar, rig
 	})
 }
 
-// TextButton uses ButtonBase for native focus, keyboard activation and accessibility.
 func TextButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygoui.Element {
 	title := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(label), "›"))
 	b := mygoui.ButtonBase(c).Role(mygoui.RoleButton).Label(label).Height(24).MinHeight(24).
@@ -271,7 +234,6 @@ func TextButton(c *mygoui.Context, tok *Tokens, label string, fn func()) mygoui.
 	return b
 }
 
-// Use the SDK button for focus, disabled state, tooltips and activation.
 func SmallIconAction(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.SVG, fn func()) mygoui.Element {
 	return mygoui.Button(c, "").Label(label).Tooltip(label).Cursor(mygoui.CursorPointer).
 		Width(IconBox).MinWidth(IconBox).Height(IconBox).MinHeight(IconBox).Shrink(0).
@@ -279,8 +241,6 @@ func SmallIconAction(c *mygoui.Context, tok *Tokens, label string, icon *mygoui.
 		Children(func() { mygoui.Icon(c, icon).FontSize(14).TextColor(tok.Accent) }).OnClick(fn)
 }
 
-// Keep the small hit target in the layout so revealing it never moves text.
-// Keyboard focus reveals the action too, without requiring pointer input.
 func HoverCopyAction(c *mygoui.Context, tok *Tokens, row mygoui.Element, icon *mygoui.SVG, label string, fn func()) mygoui.Element {
 	b := SmallIconAction(c, tok, label, icon, fn)
 	if !row.Hovered() && !row.FocusWithin() {
@@ -301,22 +261,10 @@ func RefreshAction(c *mygoui.Context, tok *Tokens, label string, fn func()) mygo
 	return SmallIconAction(c, tok, label, IconRefresh24, fn)
 }
 
-// IntentReveal renders secondary action controls that stay invisible until the
-// enclosing row/container is hovered or focused, keeping layout stable.
 func IntentReveal(c *mygoui.Context, host mygoui.Element, content func()) mygoui.Element {
 	row := mygoui.Row(c).AlignItems(mygoui.Center).Gap(Sp2).Shrink(0).Children(content)
 	if !host.Hovered() && !host.FocusWithin() {
 		row.Opacity(0)
 	}
 	return row
-}
-
-func RefreshActionLoading(c *mygoui.Context, tok *Tokens, label string, loading bool, fn func()) mygoui.Element {
-	if !loading {
-		return RefreshAction(c, tok, label, fn)
-	}
-	return mygoui.Button(c, "").Label(label).Tooltip("正在" + label).Disabled(true).
-		Width(IconBox).MinWidth(IconBox).Height(IconBox).MinHeight(IconBox).Shrink(0).
-		Padding(Sp1).Gap(0).Radius(RadiusSmall).BorderWidth(0).Background(mygoui.Transparent).
-		Children(func() { mygoui.Spinner(c).Size(14, 14).TextColor(tok.Accent) })
 }

@@ -19,6 +19,13 @@ type (
 )
 
 func commonCategory(d Document) string { return reading.CommonCategory(d.Metadata) }
+func commonDraftFor(i Item) CommonDraft {
+	source, _ := i.Document.Metadata["source"].(string)
+	return reading.ParseDocument(i.Title, i.Body, commonCategory(*i.Document), source)
+}
+func (a *App) commonCategoryFilter() string {
+	return map[string]string{"个人偏好": "preference", "通用经验": "experience"}[a.commonEdit.Category]
+}
 
 func (c Client) commonAPIOrErr() (reading.CommonController, error) {
 	control, err := c.controlClientOrErr()
@@ -90,19 +97,37 @@ func (a *App) withdrawCommonEditor(dataset string) {
 	}
 }
 
-func commonDraftFor(i Item) CommonDraft {
-	source, _ := i.Document.Metadata["source"].(string)
-	return reading.ParseDocument(i.Title, i.Body, commonCategory(*i.Document), source)
-}
-
-func (a *App) commonCategoryFilter() string {
-	switch a.commonEdit.Category {
-	case "个人偏好":
-		return "preference"
-	case "通用经验":
-		return "experience"
-	}
-	return ""
+func (a *App) runCommonMutation(dataset string, timeout time.Duration, op, authEpoch uint64, run func(context.Context) (CommonWriteReceipt, error), onOK func(CommonWriteReceipt)) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		receipt, err := run(ctx)
+		a.Update(func() {
+			if op != a.commonEdit.Generation {
+				return
+			}
+			a.commonEdit.Busy = false
+			if authEpoch != a.authEpoch || !a.syncReadingIdentity() {
+				return
+			}
+			if errors.Is(err, reading.ErrCommonChanged) {
+				a.commonEdit.Message = "原记忆已变化或无法读取，请刷新后重新编辑；本次未提交修改。"
+				return
+			}
+			if err != nil {
+				if readingUnavailable(err) {
+					a.withdrawCommonEditor(dataset)
+					a.InvalidateReading(dataset)
+				}
+				a.commonEdit.Message = err.Error()
+				return
+			}
+			onOK(receipt)
+			if current, ok := a.current(); ok && current.Dataset == dataset && a.page == "通用知识" {
+				a.load(a.state())
+			}
+		})
+	}()
 }
 
 func (a *App) deleteCommonKnowledge(document Document) {
@@ -118,42 +143,21 @@ func (a *App) deleteCommonKnowledge(document Document) {
 		return
 	}
 	a.commonEdit.Busy, a.commonEdit.Delete, a.commonEdit.DeleteTarget = true, &document, projectRef(p)
-	deletedItem := Item{ID: document.ID, Dataset: p.Dataset, Kind: "知识", Date: documentDate(document), Document: &document}
-	op, authEpoch, client := a.commonEdit.Generation, a.authEpoch, a.Client
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
+	deletedItem, client := Item{ID: document.ID, Dataset: p.Dataset, Kind: "知识", Date: documentDate(document), Document: &document}, a.Client
+	a.runCommonMutation(p.Dataset, 60*time.Second, a.commonEdit.Generation, a.authEpoch, func(ctx context.Context) (CommonWriteReceipt, error) {
 		controller, err := client.commonAPIOrErr()
 		if err == nil {
 			err = controller.Delete(ctx, document.ID)
 		}
-		a.Update(func() {
-			if op != a.commonEdit.Generation {
-				return
-			}
-			a.commonEdit.Busy = false
-			if authEpoch != a.authEpoch || !a.syncReadingIdentity() {
-				return
-			}
-			if err != nil {
-				if readingUnavailable(err) {
-					a.withdrawCommonEditor(p.Dataset)
-					a.InvalidateReading(p.Dataset)
-				}
-				a.commonEdit.Message = err.Error()
-				return
-			}
-			a.commonEdit.Delete = nil
-			if a.commonEdit.Existing != nil && a.commonEdit.Existing.ID == document.ID {
-				a.withdrawCommonEditor(p.Dataset)
-			}
-			a.commonEdit.Message = "已删除"
-			a.applyKnowledgeDocumentDeleted(deletedItem, true)
-			if current, ok := a.current(); ok && current.Dataset == p.Dataset && a.page == "通用知识" {
-				a.load(a.state())
-			}
-		})
-	}()
+		return CommonWriteReceipt{}, err
+	}, func(CommonWriteReceipt) {
+		a.commonEdit.Delete = nil
+		if a.commonEdit.Existing != nil && a.commonEdit.Existing.ID == document.ID {
+			a.withdrawCommonEditor(p.Dataset)
+		}
+		a.commonEdit.Message = "已删除"
+		a.applyKnowledgeDocumentDeleted(deletedItem, true)
+	})
 }
 
 func (a *App) saveCommonKnowledge() {
@@ -161,44 +165,18 @@ func (a *App) saveCommonKnowledge() {
 	if !a.syncReadingIdentity() || !e.StartSave() {
 		return
 	}
-	op, authEpoch := e.Generation, a.authEpoch
 	client, p, draft, existing, baseline := a.Client, desktopProject(e.Target), e.Draft, e.Existing, e.Baseline
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 125*time.Second)
-		defer cancel()
-		receipt, err := saveCommonDraft(ctx, client, p, draft, existing, baseline)
-		a.Update(func() {
-			if op != a.commonEdit.Generation {
-				return
-			}
-			e.Busy = false
-			if authEpoch != a.authEpoch || !a.syncReadingIdentity() {
-				return
-			}
-			if errors.Is(err, reading.ErrCommonChanged) {
-				e.Message = "原记忆已变化或无法读取，请刷新后重新编辑；本次未提交修改。"
-				return
-			}
-			if err != nil {
-				if readingUnavailable(err) {
-					a.withdrawCommonEditor(p.Dataset)
-					a.InvalidateReading(p.Dataset)
-				}
-				e.Message = err.Error()
-				return
-			}
-			cat := e.Category
-			a.commonGeneration++
-			a.commonEdit = commonEditorState{Generation: a.commonGeneration, Category: cat, Receipt: receipt, Message: "已保存"}
-			a.commonPage = commonKnowledgePageState{}
-			if existing != nil {
-				a.unavailableReadingItem(Item{ID: existing.ID, Dataset: p.Dataset, Kind: "知识", Document: existing})
-			}
-			if current, ok := a.current(); ok && current.Dataset == p.Dataset && a.page == "通用知识" {
-				a.load(a.state())
-			}
-		})
-	}()
+	a.runCommonMutation(p.Dataset, 125*time.Second, e.Generation, a.authEpoch, func(ctx context.Context) (CommonWriteReceipt, error) {
+		return saveCommonDraft(ctx, client, p, draft, existing, baseline)
+	}, func(receipt CommonWriteReceipt) {
+		cat := e.Category
+		a.commonGeneration++
+		a.commonEdit = commonEditorState{Generation: a.commonGeneration, Category: cat, Receipt: receipt, Message: "已保存"}
+		a.commonPage = commonKnowledgePageState{}
+		if existing != nil {
+			a.unavailableReadingItem(Item{ID: existing.ID, Dataset: p.Dataset, Kind: "知识", Document: existing})
+		}
+	})
 }
 
 func saveCommonDraft(ctx context.Context, client Client, p Project, draft CommonDraft, existing *Document, baseline [32]byte) (CommonWriteReceipt, error) {

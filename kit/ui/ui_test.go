@@ -108,7 +108,6 @@ func TestButtonsTabsAndSelect(t *testing.T) {
 	var on bool
 	var tab, segment, clicks, switches, tabChanges, segmentChanges int
 	value := "one"
-	loading := true
 	tt := mygoui.NewTester(func(c *mygoui.Context) {
 		mygoui.Column(c).AlignItems(mygoui.Start).Gap(4).Children(func() {
 			click := func() { clicks++ }
@@ -123,7 +122,7 @@ func TestButtonsTabsAndSelect(t *testing.T) {
 			TextButton(c, tok, "Text action ›", click)
 			UnderlineTabs(c, tok, "tabs", "Tabs", &tab, []string{"First tab", "Second tab"}, func() { tabChanges++ })
 			Segmented(c, tok, "segments", "Segments", &segment, []string{"First segment", "Second segment"}, func() { segmentChanges++ })
-			RefreshActionLoading(c, tok, "Refresh", loading, click)
+			RefreshAction(c, tok, "Refresh", click)
 		})
 	}, 600, 650)
 	tt.SetPreferences(mygoui.Preferences{ReduceMotion: true})
@@ -133,14 +132,9 @@ func TestButtonsTabsAndSelect(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, label := range []string{"Outline action", "Primary action", "Small action", "Danger action", "Ghost action", "Text action ›"} {
+	for _, label := range []string{"Outline action", "Primary action", "Small action", "Danger action", "Ghost action", "Text action ›", "Refresh"} {
 		click(label)
 	}
-	click("Refresh")
-	reqf(t, clicks == 6, "button or loading refresh activation changed: clicks=%d", clicks)
-	loading = false
-	tt.Frame()
-	click("Refresh")
 	click("Enable")
 	click("Second tab")
 	click("Second segment")

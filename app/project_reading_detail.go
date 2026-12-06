@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 	"time"
 
@@ -11,15 +10,12 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func projectDeleteTitle(i Item) string {
-	title := strings.TrimSpace(projectDisplayTitle(i))
-	if title == "" {
-		return "这条记忆"
-	}
-	runes := []rune(title)
-	if len(runes) > 28 {
+	title := orDefault(strings.TrimSpace(projectDisplayTitle(i)), "这条记忆")
+	if runes := []rune(title); len(runes) > 28 {
 		return string(runes[:28]) + "…"
 	}
 	return title
@@ -40,6 +36,7 @@ func projectDisplayTitle(i Item) string {
 	}
 	return itemPresentation(i).DisplayTitle
 }
+
 func (a *App) projectDetail(c *ui.Context, s *pane) {
 	ui.Column(c.Key("project-detail-panel")).Grow(1).MinWidth(0).MinHeight(0).Background(tok.Bg).Children(func() {
 		if s.Selected == nil {
@@ -48,10 +45,12 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 				kitui.EmptyState(c, &tok.Tokens, "reader-locating", "正在定位记忆…", "")
 			case !s.Loaded && s.Loading && s.Error == "":
 				ui.Column(c).Grow(1).MinHeight(0).FillWidth()
-			case a.kind != "知识":
-				kitui.EmptyState(c, &tok.Tokens, "reader-empty", "选择一条原始记录", s.Error)
 			default:
-				kitui.EmptyState(c, &tok.Tokens, "reader-empty", "选择一条记忆", s.Error)
+				title := "选择一条记忆"
+				if a.kind != "知识" {
+					title = "选择一条原始记录"
+				}
+				kitui.EmptyState(c, &tok.Tokens, "reader-empty", title, s.Error)
 			}
 			kitui.PaneFooter(c, &tok.Tokens, "项目阅读栏", func() {
 				if a.kind != "知识" {
@@ -61,8 +60,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 			return
 		}
 		i := s.Selected
-		key := i.Key()
-		paged := i.Detail != nil && sessionHistoryFor(s, *i) != nil
+		key, paged := i.Key(), i.Detail != nil && sessionHistoryFor(s, *i) != nil
 		scrollKey := key
 		if i.Session != nil && s.SessionSubagents && len(i.Subagents) > 0 {
 			scrollKey += "/subagents"
@@ -75,8 +73,8 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 			a.motionRuns.docEnter++
 		}
 		bodyLoading := !i.BodyLoaded && i.Detail == nil && i.Preview == "" && i.Body == "" && s.Reading
-		bodyState := scrollKey + ":ready"
 		previewOnly := a.kind == "知识" && i.Document != nil && !i.BodyLoaded && s.Reading
+		bodyState := scrollKey + ":ready"
 		if bodyLoading || previewOnly {
 			bodyState = scrollKey + ":loading"
 		}
@@ -86,19 +84,16 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 				a.motionRuns.docBodyFade++
 			}
 		}
-		if !bodyLoading && i.Detail != nil && paged {
+		if !bodyLoading && paged {
 			a.checkSessionAutoLoad(s, *i, scroll)
 		}
-
 		detailHeaderContainer(c, "project-detail-header", paged || scroll.Y > 2, func() {
 			a.projectDetailHeader(c, s, i, paged)
 			if i.BodyTruncated {
 				homeText(c, "正文超过 8 MiB，已截断显示", homeMeta)
 			}
 		})
-
-		fadeKey := fmt.Sprintf("project-detail-body-%d", a.motionRuns.docBodyFade)
-		bodyHost := ui.Column(c.Key(fadeKey)).Grow(1).MinHeight(0).FillWidth()
+		bodyHost := ui.Column(c.Key(fmt.Sprintf("project-detail-body-%d", a.motionRuns.docBodyFade))).Grow(1).MinHeight(0).FillWidth()
 		if !bodyLoading && !previewOnly {
 			a.poseEnter.ContentFade(c, bodyHost, "detail-body", a.motionRuns.docBodyFade)
 		}
@@ -109,19 +104,31 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 					ui.Column(c).FillWidth().MaxWidth(readerMaxW).Children(func() { kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false) })
 				})
 			case sessionHistoryMissing(*i) && !(paged && s.SessionSubagents && len(i.Subagents) > 0):
-				a.renderMissingSessionHistory(c, s, *i, scrollKey, scroll)
+				detailScrollBody(c, "project-detail-scroll-"+scrollKey, scroll, sp4, func() {
+					ui.Column(c).FillWidth().Padding(sp4).Gap(sp3).Radius(radius).Background(tok.Fill1).Border(1, tok.Border).Children(func() {
+						ui.Text(c, "未找到对应原始会话原文（可能已过期或未留存）").Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).LineHeight(1.5)
+						ui.Column(c).FillWidth().Gap(sp2).Children(func() {
+							row := ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2)
+							row.Children(func() {
+								kitui.KVRow(c, &tok.Tokens, "历史会话 ID", i.ID, true, func() {
+									hoverCopyAction(c, row, "复制历史会话 ID", func() { c.WriteClipboard(i.ID); a.copyFeedback("历史会话 ID") })
+								})
+							})
+							kitui.KVRow(c, &tok.Tokens, "来源 Agent", sessionSourceAgentDisplay(*i), false, nil)
+						})
+					})
+					a.projectDetailTail(c, s, i)
+				})
 			case i.Detail != nil:
-				rows := buildSessionDetailRows(a, s, *i, paged)
-				a.renderDetailRowList(c, s, *i, scrollKey, scroll, rows)
+				a.renderDetailRowList(c, s, *i, scrollKey, scroll, buildSessionDetailRows(a, s, *i, paged))
 			default:
-				presentation := itemPresentation(*i)
-				if shouldVirtualizeMarkdown(presentation.VisibleBody) {
-					rows := buildDocumentDetailRows(a, *i, presentation)
-					a.renderDetailRowList(c, s, *i, scrollKey, scroll, rows)
+				p := itemPresentation(*i)
+				if shouldVirtualizeMarkdown(p.VisibleBody) {
+					a.renderDetailRowList(c, s, *i, scrollKey, scroll, buildDocumentDetailRows(a, *i, p))
 				} else {
 					detailScrollBody(c, "project-detail-scroll-"+scrollKey, scroll, sp3, func() {
-						markdown.View(c.Key("body-"+key), presentation.VisibleBody, a.v4MarkdownOptions(fsReading))
-						if presentation.Unrecognized {
+						markdown.View(c.Key("body-"+key), p.VisibleBody, a.v4MarkdownOptions(fsReading))
+						if p.Unrecognized {
 							ui.Text(c, "原文格式未识别，保留原文").FontSize(fsCaption).TextColor(tok.Text3)
 						}
 						a.projectDetailTail(c, s, i)
@@ -129,7 +136,6 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 				}
 			}
 		})
-
 		_, canCopy := reading.CopyBody(i.Body, !sessionHistoryMissing(*i) && (i.BodyLoaded || i.Detail != nil || (i.Document == nil && i.Preview != "")), i.ReadingState == "unavailable")
 		leftText := ""
 		if i.Kind != "知识" {
@@ -139,11 +145,10 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 			}
 		}
 		a.renderDetailCopyFooter(c, "项目阅读栏", leftText, canCopy, false, func() {
-			if s.Selected == nil || s.Selected.Key() != i.Key() || s.Selected.ReadingState == "unavailable" {
-				return
+			if s.Selected != nil && s.Selected.Key() == i.Key() && s.Selected.ReadingState != "unavailable" {
+				c.WriteClipboard(sessionCopyBody(s, *s.Selected))
+				a.copyFeedback("正文")
 			}
-			c.WriteClipboard(sessionCopyBody(s, *s.Selected))
-			a.copyFeedback("正文")
 		})
 		a.projectDeleteDialog(c, s, *i)
 	})
@@ -153,32 +158,21 @@ func (a *App) projectDeleteDialog(c *ui.Context, s *pane, i Item) {
 	if a.projectUI.DeleteTarget == nil || a.projectUI.DeleteTarget.Key() != i.Key() {
 		return
 	}
-	open := true
-	target := *a.projectUI.DeleteTarget
+	open, target := true, *a.projectUI.DeleteTarget
 	archived := target.Session != nil && target.Session.ArchiveBacked
-	title, cancel, confirm, label := fmt.Sprintf("删除『%s』？", projectDeleteTitle(target)), "保留记忆", "确认删除", "确认删除记忆"
-	description := "产生这条记忆的原始对话会保留。"
+	title, cancel, confirm, label, desc := fmt.Sprintf("删除『%s』？", projectDeleteTitle(target)), "保留记忆", "确认删除", "确认删除记忆", "产生这条记忆的原始对话会保留。"
 	if archived {
-		title, cancel, confirm, label = "清除会话原文？", "保留原文", "确认清除原文", "确认清除会话原文"
-		description = "清除本地归档的问答、工具记录与对应的引擎缓存。已生成的记忆会保留。"
-		switch a.projectUI.ArchiveCleanup {
-		case "pending":
-			title, cancel, confirm, label = "引擎缓存待清除", "关闭", "查看清除进度", "查看引擎缓存清除进度"
-			description = "本地原文已清除。引擎缓存由后台清除，可在这里查看进度。"
-		case "needs_review":
-			title, cancel = "引擎缓存待核对", "关闭"
-			description = "本地原文已清除。引擎会话的归属待核对，缓存清除尚未完成。"
+		title, cancel, confirm, label, desc = "清除会话原文？", "保留原文", "确认清除原文", "确认清除会话原文", "清除本地归档的问答、工具记录与对应的引擎缓存。已生成的记忆会保留。"
+		if a.projectUI.ArchiveCleanup == "pending" {
+			title, cancel, confirm, label, desc = "引擎缓存待清除", "关闭", "查看清除进度", "查看引擎缓存清除进度", "本地原文已清除。引擎缓存由后台清除，可在这里查看进度。"
+		} else if a.projectUI.ArchiveCleanup == "needs_review" {
+			title, cancel, desc = "引擎缓存待核对", "关闭", "本地原文已清除。引擎会话的归属待核对，缓存清除尚未完成。"
 		}
 	}
+	clearDelete := func() { a.projectUI.DeleteTarget, a.projectUI.DeleteError, a.projectUI.ArchiveCleanup = nil, "", "" }
 	kitui.Dialog(c, &tok.Tokens, &open, kitui.DialogOptions{
-		Key:             "project-memory-delete-" + target.Key(),
-		Title:           title,
-		Width:           kitui.DialogSmall,
-		Danger:          true,
-		CancelText:      cancel,
-		CancelDisabled:  a.projectUI.DeleteBusy,
-		ConfirmText:     confirm,
-		ConfirmLabel:    label,
+		Key: "project-memory-delete-" + target.Key(), Title: title, Width: kitui.DialogSmall, Danger: true,
+		CancelText: cancel, CancelDisabled: a.projectUI.DeleteBusy, ConfirmText: confirm, ConfirmLabel: label,
 		ConfirmDisabled: a.projectUI.DeleteBusy || a.projectUI.ArchiveCleanup == "needs_review",
 		OnCancel: func() {
 			if !a.projectUI.DeleteBusy {
@@ -186,9 +180,7 @@ func (a *App) projectDeleteDialog(c *ui.Context, s *pane, i Item) {
 					s.Selected = nil
 					a.load(s)
 				}
-				a.projectUI.DeleteTarget = nil
-				a.projectUI.DeleteError = ""
-				a.projectUI.ArchiveCleanup = ""
+				clearDelete()
 			}
 		},
 		OnConfirm: func() {
@@ -199,16 +191,14 @@ func (a *App) projectDeleteDialog(c *ui.Context, s *pane, i Item) {
 			}
 		},
 		Body: func() {
-			ui.Text(c, description).Font(fontUI).FontSize(fsBody).TextColor(tok.Text2).LineHeight(1.6)
+			ui.Text(c, desc).Font(fontUI).FontSize(fsBody).TextColor(tok.Text2).LineHeight(1.6)
 			if a.projectUI.DeleteError != "" {
 				ui.Text(c, a.projectUI.DeleteError).Font(fontUI).FontSize(fsCaption).TextColor(tok.Danger).LineHeight(1.5)
 			}
 		},
 	})
 	if !open && !a.projectUI.DeleteBusy {
-		a.projectUI.DeleteTarget = nil
-		a.projectUI.DeleteError = ""
-		a.projectUI.ArchiveCleanup = ""
+		clearDelete()
 	}
 }
 
@@ -224,26 +214,14 @@ func (a *App) deleteProjectKnowledge(s *pane, target Item) {
 	if !a.syncReadingIdentity() || a.projectUI.DeleteTarget == nil || a.projectUI.DeleteTarget.Key() != target.Key() {
 		return
 	}
-	a.projectUI.DeleteBusy = true
-	a.projectUI.DeleteError = ""
-	a.projectUI.DeleteGeneration++
-	gen := a.projectUI.DeleteGeneration
-	authEpoch := a.authEpoch
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		client, err := newAppAPIClient(control)
-		if err == nil {
-			err = client.DeleteKnowledgeDocument(ctx, target.Dataset, target.ID)
-		}
-		a.Update(func() {
-			if gen != a.projectUI.DeleteGeneration {
-				return
-			}
-			a.projectUI.DeleteBusy = false
-			if authEpoch != a.authEpoch || !a.syncReadingIdentity() {
-				return
-			}
+	a.runProjectMutation(&a.projectUI.DeleteBusy, &a.projectUI.DeleteError, &a.projectUI.DeleteGeneration, 60*time.Second,
+		func(ctx context.Context) (string, error) {
+			_, err := withAPIClient(control, func(cl *api.Client) (struct{}, error) {
+				return struct{}{}, cl.DeleteKnowledgeDocument(ctx, target.Dataset, target.ID)
+			})
+			return "", err
+		},
+		func(_ string, err error) {
 			if err != nil {
 				msg := formatControlError(err)
 				if readingUnavailable(err) {
@@ -255,16 +233,12 @@ func (a *App) deleteProjectKnowledge(s *pane, target Item) {
 				a.projectUI.DeleteError = msg
 				return
 			}
-			a.projectUI.DeleteTarget = nil
-			a.projectUI.DeleteError = ""
+			a.projectUI.DeleteTarget, a.projectUI.DeleteError = nil, ""
 			a.applyKnowledgeDocumentDeleted(target, true)
-			if s != nil && a.page == "知识" && a.kind == "知识" {
-				if cur, ok := a.current(); ok && cur.Dataset == target.Dataset {
-					a.load(s)
-				}
+			if cur, ok := a.current(); s != nil && a.page == "知识" && a.kind == "知识" && ok && cur.Dataset == target.Dataset {
+				a.load(s)
 			}
 		})
-	}()
 }
 
 func (a *App) deleteProjectRawSession(s *pane, target Item) {
@@ -274,26 +248,13 @@ func (a *App) deleteProjectRawSession(s *pane, target Item) {
 		target.Session == nil || !target.Session.ArchiveBacked || a.projectUI.DeleteBusy || !a.syncReadingIdentity() {
 		return
 	}
-	requestCleanup := control.deleteRawSession
+	reqCleanup := control.deleteRawSession
 	if a.projectUI.ArchiveCleanup == "pending" {
-		requestCleanup = control.rawSessionCleanupStatus
+		reqCleanup = control.rawSessionCleanupStatus
 	}
-	a.projectUI.DeleteBusy = true
-	a.projectUI.DeleteError = ""
-	a.projectUI.DeleteGeneration++
-	generation, authEpoch := a.projectUI.DeleteGeneration, a.authEpoch
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		state, err := requestCleanup(ctx, project.ID, target)
-		a.Update(func() {
-			if generation != a.projectUI.DeleteGeneration {
-				return
-			}
-			a.projectUI.DeleteBusy = false
-			if authEpoch != a.authEpoch || !a.syncReadingIdentity() {
-				return
-			}
+	a.runProjectMutation(&a.projectUI.DeleteBusy, &a.projectUI.DeleteError, &a.projectUI.DeleteGeneration, 60*time.Second,
+		func(ctx context.Context) (string, error) { return reqCleanup(ctx, project.ID, target) },
+		func(state string, err error) {
 			if err != nil {
 				a.projectUI.DeleteError = formatControlError(err)
 				return
@@ -302,13 +263,10 @@ func (a *App) deleteProjectRawSession(s *pane, target Item) {
 			if state == "complete" {
 				a.load(s)
 			} else {
-				tombstone := Item{ID: target.ID, Dataset: target.Dataset, Kind: target.Kind,
-					Session: target.Session, ReadingState: "unavailable"}
-				s.Selected = &tombstone
-				a.projectUI.DeleteTarget, a.projectUI.ArchiveCleanup = &tombstone, state
+				tombstone := Item{ID: target.ID, Dataset: target.Dataset, Kind: target.Kind, Session: target.Session, ReadingState: "unavailable"}
+				s.Selected, a.projectUI.DeleteTarget, a.projectUI.ArchiveCleanup = &tombstone, &tombstone, state
 			}
 		})
-	}()
 }
 
 func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
@@ -337,35 +295,19 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 		knowledgeRecallLabel(c, *i)
 		knowledgeBasisTag(c, *i)
 		ui.Spacer(c)
-		anchor := readingAction(c, "内容信息", readingInfo, func() {
-			a.projectUI.InfoOpen = !a.projectUI.InfoOpen
-			a.projectUI.InfoKey = key
-			a.projectUI.MenuOpen = false
-		})
-		if a.projectUI.InfoKey != key {
-			a.projectUI.InfoOpen = false
+		a.renderInfoPopoverAnchor(c, key, *i)
+		startDelete := func() {
+			itemCopy := *i
+			a.projectUI.InfoOpen, a.projectUI.DeleteTarget, a.projectUI.DeleteError, a.projectUI.ArchiveCleanup = false, &itemCopy, "", ""
 		}
-		a.contentInformation(c, anchor, *i)
 		if i.Kind == "知识" && i.Document != nil && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
-			kitui.DangerOutlineButton(c, &tok.Tokens, "删除", true, func() {
-				itemCopy := *i
-				a.projectUI.InfoOpen = false
-				a.projectUI.DeleteTarget = &itemCopy
-				a.projectUI.DeleteError = ""
-			}).Label("删除记忆").Disabled(a.projectUI.DeleteBusy)
+			kitui.DangerOutlineButton(c, &tok.Tokens, "删除", true, startDelete).Label("删除记忆").Disabled(a.projectUI.DeleteBusy)
 		}
-		if p, ok := a.current(); ok && api.SameDataset(p.Dataset, i.Dataset) && p.ID != "" &&
-			i.Session != nil && i.Session.ArchiveBacked && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
-			kitui.DangerOutlineButton(c, &tok.Tokens, "清除原文", true, func() {
-				itemCopy := *i
-				a.projectUI.InfoOpen = false
-				a.projectUI.DeleteTarget = &itemCopy
-				a.projectUI.DeleteError, a.projectUI.ArchiveCleanup = "", ""
-			}).Disabled(a.projectUI.DeleteBusy)
+		if p, ok := a.current(); ok && api.SameDataset(p.Dataset, i.Dataset) && p.ID != "" && i.Session != nil && i.Session.ArchiveBacked && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
+			kitui.DangerOutlineButton(c, &tok.Tokens, "清除原文", true, startDelete).Disabled(a.projectUI.DeleteBusy)
 		}
 	})
-	title := projectDisplayTitle(*i)
-	if title != "" {
+	if title := projectDisplayTitle(*i); title != "" {
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			t := homeText(c, title, homeHeading).FontSize(fsTitle).LineHeight(1.35).MinWidth(0)
 			if !a.projectUI.Expanded[key] {
@@ -398,34 +340,12 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 	}
 }
 
-func (a *App) renderMissingSessionHistory(c *ui.Context, s *pane, i Item, scrollKey string, scroll *ui.ScrollState) {
-	detailScrollBody(c, "project-detail-scroll-"+scrollKey, scroll, sp4, func() {
-		ui.Column(c).FillWidth().Padding(sp4).Gap(sp3).Radius(radius).Background(tok.Fill1).Border(1, tok.Border).Children(func() {
-			ui.Text(c, "未找到对应原始会话原文（可能已过期或未留存）").Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).LineHeight(1.5)
-			ui.Column(c).FillWidth().Gap(sp2).Children(func() {
-				row := ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2)
-				row.Children(func() {
-					kitui.KVRow(c, &tok.Tokens, "历史会话 ID", i.ID, true, func() {
-						hoverCopyAction(c, row, "复制历史会话 ID", func() { c.WriteClipboard(i.ID); a.copyFeedback("历史会话 ID") })
-					})
-				})
-				kitui.KVRow(c, &tok.Tokens, "来源 Agent", sessionSourceAgentDisplay(i), false, nil)
-			})
-		})
-		a.projectDetailTail(c, s, &i)
-	})
-}
-
 func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 	knowledgeBasis(c, *i)
 	if i.Source != "" || i.SourceDocument != "" {
 		ui.Row(c).FillWidth().Margin(sp4, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp4, 0, 0, 0).Gap(sp3).AlignItems(ui.Center).Children(func() {
-			if i.Source != "" && i.SourceDocument == "" {
-				if icon := recentAgentIcon(*i); icon != kitui.IconDoc {
-					agentLogo(c, icon, 16).Shrink(0)
-				} else {
-					ui.Icon(c, kitui.IconDoc).FontSize(16).TextColor(tok.Text3).Shrink(0)
-				}
+			if i.Source != "" && i.SourceDocument == "" && recentAgentIcon(*i) != kitui.IconDoc {
+				agentLogo(c, recentAgentIcon(*i), 16).Shrink(0)
 			} else {
 				ui.Icon(c, kitui.IconDoc).FontSize(16).TextColor(tok.Text3).Shrink(0)
 			}
@@ -437,13 +357,11 @@ func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 				}
 				homeText(c, sub, homeMeta).SingleLine()
 			})
-			label := "查看来源会话"
-			if i.SourceDocument != "" {
-				label = "查看来源文档"
-			}
-			loadingSource := s.Reading && s.ReadingSource
+			label, loadingSource := "查看来源会话", s.Reading && s.ReadingSource
 			if loadingSource {
 				label = "正在读取…"
+			} else if i.SourceDocument != "" {
+				label = "查看来源文档"
 			}
 			kitui.OutlineButton(c, &tok.Tokens, label, nil, func() { a.projectUI.InfoOpen = false; a.source(s) }).Disabled(loadingSource)
 		})
@@ -451,23 +369,23 @@ func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 		homeText(c, "官方未提供可定位的会话出处", homeMeta).Margin(sp3, 0, 0, 0)
 	}
 }
+
 func (a *App) copyFeedback(name string) {
-	a.projectUI.Copied = name
-	a.projectUI.CopyUntil = time.Now().Add(3 * time.Second)
+	a.projectUI.Copied, a.projectUI.CopyUntil = name, time.Now().Add(3*time.Second)
 }
+
 func (a *App) contentInformation(c *ui.Context, anchor ui.Element, i Item) {
 	_, h := c.Size()
 	fields := itemPresentation(i).TechnicalFields
 	if len(fields) == 0 {
 		fields = []ReadingField{{"数据组 ID", i.Dataset}, {"对象 ID", i.ID}}
 	}
-	count := 0
+	nonEmpty := fields[:0:0]
 	for _, f := range fields {
 		if f.Value != "" {
-			count++
+			nonEmpty = append(nonEmpty, f)
 		}
 	}
-	height := min(float32(400), h-160, float32(64+44*count))
 	ui.Popover(c, anchor, &a.projectUI.InfoOpen, func() {
 		ui.Row(c).Padding(12, 20).Shrink(0).AlignItems(ui.Center).Children(func() {
 			homeText(c, "内容信息", homeHeading).FontSize(14)
@@ -478,30 +396,24 @@ func (a *App) contentInformation(c *ui.Context, anchor ui.Element, i Item) {
 			readingAction(c, "关闭内容信息", readingClose, func() { a.projectUI.InfoOpen = false })
 		})
 		ui.Scroll(c.Key("content-info-fields-"+i.Key())).Grow(1).MinHeight(0).TrackScroll(&a.projectUI.InfoScroll).Padding(0, 20, 16, 20).Gap(8).Children(func() {
-			for _, field := range fields {
-				f := field
-				if f.Value == "" {
-					continue
+			for _, f := range nonEmpty {
+				value := f.Value
+				if strings.Contains(f.Name, "时间") {
+					if t, ok := officialTime(f.Value); ok {
+						value = t.In(time.Local).Format("2006-01-02 15:04:05 -07:00")
+					}
+				} else if r := []rune(value); len(r) > 32 {
+					value = string(r[:16]) + "…" + string(r[len(r)-12:])
 				}
-				ui.Row(c).MinHeight(38).AlignItems(ui.Center).Gap(12).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-						homeText(c, f.Name, homeMeta).FontSize(10)
-						value := f.Value
-						if strings.Contains(f.Name, "时间") {
-							if t, ok := officialTime(f.Value); ok {
-								value = t.In(time.Local).Format("2006-01-02 15:04:05 -07:00")
-							}
-						} else if r := []rune(value); len(r) > 32 {
-							value = string(r[:16]) + "…" + string(r[len(r)-12:])
-						}
-						row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
-						row.Children(func() {
-							homeText(c, value, homeBody).FontSize(11).MinWidth(0).SingleLine().TextColor(tok.Text1).Tooltip(f.Value)
-							hoverCopyAction(c, row, "复制"+f.Name, func() { c.WriteClipboard(f.Value); a.copyFeedback(f.Name) })
-						})
+				ui.Column(c).FillWidth().MinHeight(38).Gap(4).Justify(ui.Center).Children(func() {
+					homeText(c, f.Name, homeMeta).FontSize(10)
+					row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
+					row.Children(func() {
+						homeText(c, value, homeBody).FontSize(11).MinWidth(0).SingleLine().TextColor(tok.Text1).Tooltip(f.Value)
+						hoverCopyAction(c, row, "复制"+f.Name, func() { c.WriteClipboard(f.Value); a.copyFeedback(f.Name) })
 					})
 				})
 			}
 		})
-	}).Modal().Role(ui.RoleDialog).Width(360).Height(height).Padding(0).Transition(projectOverlayMotion())
+	}).Modal().Role(ui.RoleDialog).Width(360).Height(min(float32(400), h-160, float32(64+44*len(nonEmpty)))).Padding(0).Transition(projectOverlayMotion())
 }

@@ -30,7 +30,7 @@ type paneFence struct {
 }
 
 func (a *App) captureLoadFence(s *pane) paneFence {
-	return paneFence{epoch: a.epoch, authEpoch: a.authEpoch, req: s.request, kind: 0}
+	return paneFence{epoch: a.epoch, authEpoch: a.authEpoch, req: s.request}
 }
 
 func (a *App) captureReadFence(s *pane, key string) paneFence {
@@ -50,19 +50,15 @@ func (f paneFence) valid(a *App, s *pane) bool {
 	return a.syncReadingIdentity()
 }
 
-func cancelPaneLoad(s *pane) {
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
+func cancelPaneCtx(fn *context.CancelFunc) {
+	if *fn != nil {
+		(*fn)()
+		*fn = nil
 	}
 }
 
-func cancelPaneRead(s *pane) {
-	if s.readCancel != nil {
-		s.readCancel()
-		s.readCancel = nil
-	}
-}
+func cancelPaneLoad(s *pane) { cancelPaneCtx(&s.cancel) }
+func cancelPaneRead(s *pane) { cancelPaneCtx(&s.readCancel) }
 
 func (a *App) beginPaneRead(s *pane, timeout time.Duration) (context.Context, context.CancelFunc, uint64, uint64, uint64) {
 	cancelPaneRead(s)
@@ -78,6 +74,49 @@ func (a *App) beginPaneLoad(s *pane, timeout time.Duration) (context.Context, co
 	s.cancel = cancel
 	s.request++
 	return ctx, cancel, s.request, a.epoch, a.authEpoch
+}
+
+func (a *App) failPaneLoad(s *pane, dataset string, err error) {
+	s.Error = settings.ControlUserError(err)
+	if readingUnavailable(err) {
+		a.InvalidateReading(dataset)
+	}
+}
+
+func (a *App) runProjectMutation(busy *bool, errText *string, gen *uint64, timeout time.Duration, run func(context.Context) (string, error), onDone func(string, error)) {
+	*busy, *errText = true, ""
+	*gen++
+	runGen, authEpoch := *gen, a.authEpoch
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		res, err := run(ctx)
+		a.Update(func() {
+			if runGen != *gen {
+				return
+			}
+			*busy = false
+			if authEpoch != a.authEpoch || !a.syncReadingIdentity() {
+				return
+			}
+			onDone(res, err)
+		})
+	}()
+}
+
+func updatePaneItem(s *pane, match func(*Item) bool, fn func(*Item)) {
+	if s.Selected != nil && match(s.Selected) {
+		fn(s.Selected)
+	}
+	for i := range s.Items {
+		if match(&s.Items[i]) {
+			fn(&s.Items[i])
+		}
+	}
+}
+
+func applyCommonPageMeta(s *pane, resp api.KnowledgePage) {
+	s.CommonNextCursor, s.CommonPrevCursor, s.CommonHasPrev, s.CommonTotalFiltered = resp.NextCursor, resp.PrevCursor, resp.HasPrev, resp.TotalFiltered
 }
 
 func clearRecallFilter(s *pane) {
@@ -178,6 +217,31 @@ func detailScrollBody(c *ui.Context, key string, scroll *ui.ScrollState, topPad 
 	})
 }
 
+func renderDetailSection(c *ui.Context, title string, topMargin float32, body func()) {
+	ui.Column(c).FillWidth().Margin(topMargin, 0, 0, 0).Padding(sp4, 0, 0, 0).Gap(sp2).
+		BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
+		if title != "" {
+			ui.Text(c, title).Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
+		}
+		body()
+	})
+}
+
+func renderPreviewSkeleton(c *ui.Context, barH1, barH2 float32) {
+	ui.Box(c).FillWidth().Height(barH1).Radius(radiusSmall).Background(tok.Fill2)
+	ui.Box(c).Width(180).Height(barH2).Radius(radiusSmall).Background(tok.Fill1)
+}
+
+func (a *App) renderInfoPopoverAnchor(c *ui.Context, key string, i Item) {
+	anchor := readingAction(c, "内容信息", readingInfo, func() {
+		a.projectUI.InfoOpen, a.projectUI.InfoKey, a.projectUI.MenuOpen = !a.projectUI.InfoOpen, key, false
+	})
+	if a.projectUI.InfoKey != key {
+		a.projectUI.InfoOpen = false
+	}
+	a.contentInformation(c, anchor, i)
+}
+
 func (a *App) detailCopyFooterContent(c *ui.Context, leftText string, canCopy, hideWhenDisabled bool, onCopy func()) {
 	if leftText != "" {
 		homeText(c, leftText, homeMeta)
@@ -204,9 +268,10 @@ type readingListSpec struct {
 	ListKey, ThemeKey, ListLabel, LoadingLabel string
 	EmptyKey, EmptyTitle, EmptyHint            string
 	Gap                                        float32
+	SkeletonCount                              int
+	CompactSkeletonPad                         bool
 	EnterRun                                   uint64
 	UseColdStart, KeepRevealOn                 bool
-	RenderSkeleton                             func()
 	SelectedIndex                              func() int
 	ShouldReveal                               func() bool
 	RowLabel                                   func(n int) string
@@ -215,13 +280,17 @@ type readingListSpec struct {
 
 func (a *App) renderReadingList(c *ui.Context, s *pane, spec readingListSpec) {
 	if !s.Loaded && s.Loading && len(s.Items) == 0 {
-		if spec.RenderSkeleton != nil {
-			spec.RenderSkeleton()
-		} else {
-			ui.Column(c).Grow(1).MinHeight(0).Padding(sp2, sp4).Label(spec.LoadingLabel).Children(func() {
-				kitui.SkeletonGroup(c, &tok.Tokens, 5, 2, false, false)
-			})
+		cnt := spec.SkeletonCount
+		if cnt <= 0 {
+			cnt = 5
 		}
+		col := ui.Column(c).Grow(1).MinHeight(0).Label(spec.LoadingLabel)
+		if spec.CompactSkeletonPad {
+			col.Padding(sp1, sp2, sp3, sp2)
+		} else {
+			col.Padding(sp2, sp4)
+		}
+		col.Children(func() { kitui.SkeletonGroup(c, &tok.Tokens, cnt, 2, false, false) })
 		return
 	}
 	if s.Loaded && s.Error == "" && len(s.Items) == 0 {

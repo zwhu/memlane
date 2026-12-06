@@ -70,8 +70,7 @@ func validateSessionHistoryPage(page SessionHistoryPage, dataset, sessionID, use
 		}
 		return nil
 	}
-	if page.QAOffset != qa || page.TraceOffset != trace || page.Limit != 20 ||
-		page.Count < qa || page.ToolCount < trace ||
+	if page.QAOffset != qa || page.TraceOffset != trace || page.Limit != 20 || page.Count < qa || page.ToolCount < trace ||
 		len(page.QAs) != min(20, page.Count-qa) || len(page.Traces) != min(20, page.ToolCount-trace) ||
 		page.QAMore != (qa+len(page.QAs) < page.Count) || page.TraceMore != (trace+len(page.Traces) < page.ToolCount) {
 		return fmt.Errorf("来源会话身份或分页结果已变化")
@@ -84,13 +83,11 @@ func mergeSessionHistoryMeta(item *Item, page SessionHistoryPage, refreshChildre
 		sess := page.Session
 		if prev := item.Session; prev != nil {
 			sess.IsSubagent = sess.IsSubagent || prev.IsSubagent
-			sess.ParentSessionID = orDefault(sess.ParentSessionID, prev.ParentSessionID)
-			sess.SubagentRole = orDefault(sess.SubagentRole, prev.SubagentRole)
+			sess.ParentSessionID, sess.SubagentRole = orDefault(sess.ParentSessionID, prev.ParentSessionID), orDefault(sess.SubagentRole, prev.SubagentRole)
+			sess.Agent, sess.AgentKind = orDefault(sess.Agent, prev.Agent), orDefault(sess.AgentKind, prev.AgentKind)
 			if sess.NestingDepth == 0 {
 				sess.NestingDepth = prev.NestingDepth
 			}
-			sess.Agent = orDefault(sess.Agent, prev.Agent)
-			sess.AgentKind = orDefault(sess.AgentKind, prev.AgentKind)
 		}
 		item.Session = &sess
 	}
@@ -139,8 +136,8 @@ func fetchSessionHistoryPage(ctx context.Context, control ProjectControlClient, 
 	if err != nil {
 		return Item{}, nil, err
 	}
-	result, sessionPage := sessionItemFromHistoryPage(item, page)
-	return result, sessionPage, nil
+	out, p := sessionItemFromHistoryPage(item, page)
+	return out, p, nil
 }
 
 func (c Client) sessionHistory(ctx context.Context, item Item, qa, trace int) (SessionHistoryPage, error) {
@@ -164,28 +161,38 @@ func (c Client) readSessionHistory(ctx context.Context, item Item) (Item, *Sessi
 	if err != nil {
 		return item, nil, err
 	}
-	out, pagePtr := sessionItemFromHistoryPage(item, page)
-	return out, pagePtr, nil
+	out, p := sessionItemFromHistoryPage(item, page)
+	return out, p, nil
+}
+
+func (a *App) runSessionRead(s *pane, item Item, timeout time.Duration, needSourcePage bool, run func(context.Context) (any, error), apply func(any, error)) {
+	ctx, cancel, _, _, _ := a.beginPaneRead(s, timeout)
+	fence := a.captureReadFence(s, "")
+	s.Reading, s.Error = true, ""
+	go func() {
+		defer cancel()
+		val, err := run(ctx)
+		a.Update(func() {
+			if !fence.valid(a, s) || s.Selected == nil || s.Selected.Key() != item.Key() || (needSourcePage && s.SourcePage == nil) {
+				return
+			}
+			s.Reading = false
+			apply(val, err)
+		})
+	}()
 }
 
 func (a *App) extractRawSessionQA(s *pane, item Item, archiveID string) {
 	p, project := a.current()
 	control, configured := a.accessClient()
-	if !project || !configured || !api.SameDataset(p.Dataset, item.Dataset) || p.ID == "" ||
-		item.Session == nil || !item.Session.ArchiveBacked || s.SourcePage == nil || s.Reading {
+	if !project || !configured || !api.SameDataset(p.Dataset, item.Dataset) || p.ID == "" || item.Session == nil || !item.Session.ArchiveBacked || s.SourcePage == nil || s.Reading {
 		return
 	}
-	ctx, cancel, _, _, _ := a.beginPaneRead(s, 20*time.Second)
-	fence := a.captureReadFence(s, "")
-	s.Reading, s.Error = true, ""
-	go func() {
-		defer cancel()
-		err := control.extractRawSessionQA(ctx, p.ID, item, archiveID)
-		a.Update(func() {
-			if !fence.valid(a, s) || s.Selected == nil || s.Selected.Key() != item.Key() || s.SourcePage == nil {
-				return
-			}
-			s.Reading = false
+	a.runSessionRead(s, item, 20*time.Second, true,
+		func(ctx context.Context) (any, error) {
+			return nil, control.extractRawSessionQA(ctx, p.ID, item, archiveID)
+		},
+		func(_ any, err error) {
 			if err != nil {
 				s.Error = "问答提交提炼失败：" + err.Error()
 				return
@@ -202,7 +209,6 @@ func (a *App) extractRawSessionQA(s *pane, item Item, archiveID string) {
 			result.Detail = &page.SessionDetail
 			s.SourcePage, s.Selected = &page, &result
 		})
-	}()
 }
 
 func (a *App) readFullSessionMessage(s *pane, item Item, id, kind string) {
@@ -210,22 +216,14 @@ func (a *App) readFullSessionMessage(s *pane, item Item, id, kind string) {
 	if !ok || s.Reading || s.SourcePage == nil || item.Session == nil || !item.Session.ArchiveBacked {
 		return
 	}
-	ctx, cancel, _, _, _ := a.beginPaneRead(s, 30*time.Second)
-	fence := a.captureReadFence(s, "")
-	s.Reading, s.Error = true, ""
-	go func() {
-		defer cancel()
-		body, err := control.fullSessionMessage(ctx, item, id, kind)
-		a.Update(func() {
-			if !fence.valid(a, s) || s.Selected == nil || s.Selected.Key() != item.Key() || s.SourcePage == nil {
-				return
-			}
-			s.Reading = false
+	a.runSessionRead(s, item, 30*time.Second, true,
+		func(ctx context.Context) (any, error) { return control.fullSessionMessage(ctx, item, id, kind) },
+		func(val any, err error) {
 			if err != nil {
 				s.Error = "完整原文读取失败：" + err.Error()
 				return
 			}
-			page := *s.SourcePage
+			body, page := val.(json.RawMessage), *s.SourcePage
 			switch kind {
 			case "capture_qa":
 				var full QA
@@ -241,8 +239,7 @@ func (a *App) readFullSessionMessage(s *pane, item Item, id, kind string) {
 			case "capture_trace":
 				var full Trace
 				if err = json.Unmarshal(body, &full); err == nil {
-					full.Truncated = false
-					page.Traces = slices.Clone(page.Traces)
+					full.Truncated, page.Traces = false, slices.Clone(page.Traces)
 					for n := range page.Traces {
 						if page.Traces[n].ArchiveID == id {
 							full.ID, full.ArchiveID = page.Traces[n].ID, id
@@ -259,99 +256,87 @@ func (a *App) readFullSessionMessage(s *pane, item Item, id, kind string) {
 			result.Detail, result.Body = &page.SessionDetail, sessionPageBody(page.SessionDetail)
 			s.SourcePage, s.Selected = &page, &result
 		})
-	}()
 }
 
 func sourceSession(s *pane) bool {
 	return s != nil && len(s.History) > 0 && s.Selected != nil && s.Selected.Session != nil
 }
-
 func (a *App) loadSessionPage(s *pane, qa, trace int) { a.readSessionBatch(s, qa, trace, false) }
+
+func mergePagedSlice[T any](prev, next []T, offset int, prevMore, nextMore bool) ([]T, bool, bool) {
+	if offset <= 0 {
+		return prev, prevMore, true
+	}
+	if offset != len(prev) {
+		return nil, false, false
+	}
+	return append(slices.Clone(prev), next...), nextMore, true
+}
 
 func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 	if s.Selected == nil || s.Selected.Session == nil || s.Reading {
 		return
 	}
-	item := *s.Selected
-	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
-	fence := a.captureReadFence(s, "")
-	s.Reading, s.Error = true, ""
-	control, hasControl := a.accessClient()
-	historyCursor := ""
+	item, historyCursor := *s.Selected, ""
 	if s.SourcePage != nil && (qa > 0 || trace > 0) {
 		historyCursor = s.SourcePage.HistoryCursor
 	}
-	go func() {
-		defer cancel()
-		var page SessionHistoryPage
-		err := fmt.Errorf("本地网关尚未配置")
-		if hasControl {
-			page, err = control.rawSessionHistory(ctx, item, qa, trace, historyCursor)
+	control, hasControl := a.accessClient()
+	a.runSessionRead(s, item, 45*time.Second, false, func(ctx context.Context) (any, error) {
+		if !hasControl {
+			return SessionHistoryPage{}, fmt.Errorf("本地网关尚未配置")
 		}
-		a.Update(func() {
-			if !fence.valid(a, s) || s.Selected == nil || s.Selected.Key() != item.Key() {
-				return
-			}
-			s.Reading = false
-			recalledSession := sessionMatchesRawRecall(s.RawRecall, &item)
-			if err != nil {
-				if recalledSession {
-					if status, ok := httpStatusCode(err); ok && status == http.StatusNotFound {
-						a.unavailableReadingItem(item)
-						withdrawRawRecallSession(s)
-						return
-					}
-					if appendRows {
-						s.RawRecall.RevealMessage = false
-					} else {
-						withdrawRawRecallBody(s)
-					}
-				}
-				s.Error = "会话读取失败，请重新读取：" + err.Error()
-				if readingUnavailable(err) {
-					s.SourcePage = nil
-				}
-				a.handleReadingFailure(item, err)
-				return
-			}
-			if page.HistoryAvailable != nil && !*page.HistoryAvailable {
-				if recalledSession {
+		return control.rawSessionHistory(ctx, item, qa, trace, historyCursor)
+	}, func(val any, err error) {
+		recalledSession := sessionMatchesRawRecall(s.RawRecall, &item)
+		if err != nil {
+			if recalledSession {
+				if status, ok := httpStatusCode(err); ok && status == http.StatusNotFound {
 					a.unavailableReadingItem(item)
 					withdrawRawRecallSession(s)
 					return
 				}
-				page.QAs, page.Traces, page.QAOffset, page.TraceOffset, page.QAMore, page.TraceMore = nil, nil, 0, 0, false, false
-				mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
-				item.Detail, item.Body, item.SessionSummary = &page.SessionDetail, "", sessionHistoryUnavailable(page.HistoryMissingReason)
-				s.SessionTools, s.Selected, s.SourcePage = false, &item, &page
+				if appendRows {
+					s.RawRecall.RevealMessage = false
+				} else {
+					withdrawRawRecallBody(s)
+				}
+			}
+			s.Error = "会话读取失败，请重新读取：" + err.Error()
+			if readingUnavailable(err) {
+				s.SourcePage = nil
+			}
+			a.handleReadingFailure(item, err)
+			return
+		}
+		page := val.(SessionHistoryPage)
+		if page.HistoryAvailable != nil && !*page.HistoryAvailable {
+			if recalledSession {
+				a.unavailableReadingItem(item)
+				withdrawRawRecallSession(s)
 				return
 			}
-			if appendRows && s.SourcePage != nil {
-				prev := s.SourcePage
-				if qa > 0 {
-					if qa != len(prev.QAs) {
-						return
-					}
-					page.QAs = append(slices.Clone(prev.QAs), page.QAs...)
-				} else {
-					page.QAs, page.QAMore = prev.QAs, prev.QAMore
-				}
-				if trace > 0 {
-					if trace != len(prev.Traces) {
-						return
-					}
-					page.Traces = append(slices.Clone(prev.Traces), page.Traces...)
-				} else {
-					page.Traces, page.TraceMore = prev.Traces, prev.TraceMore
-				}
-				page.QAOffset, page.TraceOffset = 0, 0
-			}
+			page.QAs, page.Traces, page.QAOffset, page.TraceOffset, page.QAMore, page.TraceMore = nil, nil, 0, 0, false, false
 			mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
-			item.Detail, item.Body, item.SessionSummary = &page.SessionDetail, sessionPageBody(page.SessionDetail), sessionCoverage(page.SessionDetail)
-			s.Selected, s.SourcePage = &item, &page
-			a.advanceRawRecallSessionIfNeeded(s)
-		})
-	}()
+			item.Detail, item.Body, item.SessionSummary = &page.SessionDetail, "", sessionHistoryUnavailable(page.HistoryMissingReason)
+			s.SessionTools, s.Selected, s.SourcePage = false, &item, &page
+			return
+		}
+		if appendRows && s.SourcePage != nil {
+			prev := s.SourcePage
+			var okQA, okTr bool
+			page.QAs, page.QAMore, okQA = mergePagedSlice(prev.QAs, page.QAs, qa, prev.QAMore, page.QAMore)
+			page.Traces, page.TraceMore, okTr = mergePagedSlice(prev.Traces, page.Traces, trace, prev.TraceMore, page.TraceMore)
+			if !okQA || !okTr {
+				return
+			}
+			page.QAOffset, page.TraceOffset = 0, 0
+		}
+		mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
+		item.Detail, item.Body, item.SessionSummary = &page.SessionDetail, sessionPageBody(page.SessionDetail), sessionCoverage(page.SessionDetail)
+		s.Selected, s.SourcePage = &item, &page
+		a.advanceRawRecallSessionIfNeeded(s)
+	})
 }
 
 // Keep the knowledge pane intact while showing the source in its actual record tab.
@@ -365,8 +350,7 @@ func (a *App) openSourceRecord(origin *pane, knowledge, session Item, page *Sess
 	cancelPaneRead(s)
 	s.readRequest++
 	s.SourceReturn, s.History, s.SubagentParent, s.SubagentParentPage = location, []Item{knowledge}, nil, nil
-	s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents = &session, page, subagentDefaultTools(session, page), false
-	s.Reading, s.Error = false, ""
+	s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents, s.Reading, s.Error = &session, page, subagentDefaultTools(session, page), false, false, ""
 	if !containsReadingItem(s.Items, session.Key()) {
 		s.Items = append([]Item{session}, s.Items...)
 	}
@@ -380,19 +364,9 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 	if s == nil || parent.Session == nil || parent.SubagentsLoading || a.Update == nil || !ok || !hasControl || p.ID == "" {
 		return
 	}
-	forEachPaneMatch := func(fn func(*Item)) {
-		if s.Selected != nil && s.Selected.Key() == parent.Key() {
-			fn(s.Selected)
-		}
-		for idx := range s.Items {
-			if s.Items[idx].Key() == parent.Key() {
-				fn(&s.Items[idx])
-			}
-		}
-	}
-	forEachPaneMatch(func(t *Item) { t.SubagentsLoading = true })
-	fence := a.captureReadFence(s, "")
-	cursor, parentTitle, userID, agentID := parent.SubagentsNextCursor, sessionReadableParentTitle(parent), parent.Session.User, ""
+	matchParent := func(it *Item) bool { return it.Key() == parent.Key() }
+	updatePaneItem(s, matchParent, func(t *Item) { t.SubagentsLoading = true })
+	fence, cursor, parentTitle, userID, agentID := a.captureReadFence(s, ""), parent.SubagentsNextCursor, sessionReadableParentTitle(parent), parent.Session.User, ""
 	if parent.Session.ArchiveBacked {
 		agentID = parent.Session.Agent
 	}
@@ -411,7 +385,7 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 			if err != nil {
 				s.Error = settings.ControlUserError(err)
 			}
-			forEachPaneMatch(func(target *Item) {
+			updatePaneItem(s, matchParent, func(target *Item) {
 				target.SubagentsLoading = false
 				if err != nil {
 					if readingUnavailable(err) {
@@ -424,15 +398,7 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 				if reloaded {
 					target.Subagents = nil
 				}
-				children := make([]Item, 0, len(resp.Items))
-				for _, raw := range resp.Items {
-					if entry := rawSessionFromAPI(raw); entry.ID != "" {
-						child := rawSessionEntryToItem(parent.Dataset, entry, true)
-						child.ParentTitle = parentTitle
-						children = append(children, child)
-					}
-				}
-				target.Subagents = reading.AppendDistinct(target.Subagents, children, Item.Key)
+				target.Subagents = reading.AppendDistinct(target.Subagents, mapRawSubagents(parent.Dataset, parentTitle, resp.Items), Item.Key)
 				target.SubagentTotalCount = max(target.SubagentTotalCount, len(target.Subagents))
 				target.Subagents, _ = reading.EnforceSlidingWindowDir(target.Subagents, true)
 				target.SubagentsHasMore, target.SubagentsNextCursor = resp.HasMore, resp.NextCursor
@@ -444,17 +410,20 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 	}()
 }
 
-func (a *App) loadMoreSession(s *pane) {
-	p := s.SourcePage
-	if p == nil || s.Reading {
-		return
-	}
+func sessionTabMeta(s *pane, item Item, p *SessionHistoryPage) (name, scrollKey string, more bool) {
 	if s.SessionTools {
-		if p.TraceMore {
+		return "工具记录", item.Key() + "/tools", p.TraceMore
+	}
+	return "问答", item.Key(), p.QAMore
+}
+
+func (a *App) loadMoreSession(s *pane) {
+	if p := s.SourcePage; p != nil && !s.Reading {
+		if s.SessionTools && p.TraceMore {
 			a.readSessionBatch(s, 0, len(p.Traces), true)
+		} else if !s.SessionTools && p.QAMore {
+			a.readSessionBatch(s, len(p.QAs), 0, true)
 		}
-	} else if p.QAMore {
-		a.readSessionBatch(s, len(p.QAs), 0, true)
 	}
 }
 
@@ -482,10 +451,7 @@ func (a *App) sessionLoadMore(c *ui.Context, s *pane, item Item) {
 	if p == nil {
 		return
 	}
-	name, more, key := "问答", p.QAMore, item.Key()
-	if s.SessionTools {
-		name, more, key = "工具记录", p.TraceMore, key+"/tools"
-	}
+	name, key, more := sessionTabMeta(s, item, p)
 	if !more {
 		homeText(c, "已加载全部"+name, homeMeta)
 		return
@@ -510,7 +476,7 @@ func accentContextBackButton(c *ui.Context, key, bgKey, label string, onClick fu
 func (a *App) sourceContext(c *ui.Context, s *pane) {
 	origin := s.History[len(s.History)-1]
 	summary := orDefault(kitui.StripInlineBackticks(knowledgePreview(overviewReadingTitle(origin))), projectDisplayTitle(origin))
-	ui.Column(c).FillWidth().Padding(sp3, sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
+	ui.Column(c).FillWidth().Padding(sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			accentContextBackButton(c, "source-return-btn", "src-back-bg", "返回来源记忆", func() { a.returnFromSource(s) })
 			homeText(c, "来源记忆", homeMeta).Shrink(0)
@@ -532,17 +498,16 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 	if page == nil {
 		return false
 	}
-	subagentTotal, hasSubs := max(item.SubagentTotalCount, len(item.Subagents)), len(item.Subagents) > 0
+	subTotal, hasSubs := max(item.SubagentTotalCount, len(item.Subagents)), len(item.Subagents) > 0
 	if !hasSubs {
 		s.SessionSubagents = false
 	}
-	selected, labels := 0, []string{"问答", "工具记录"}
+	selected, labels, statusText := 0, []string{"问答", "工具记录"}, fmt.Sprintf("问答 · 已加载 %d / %d", len(page.QAs), page.Count)
 	if hasSubs {
-		labels = append(labels, fmt.Sprintf("子会话 (%d)", subagentTotal))
+		labels = append(labels, fmt.Sprintf("子会话 (%d)", subTotal))
 	}
-	statusText := fmt.Sprintf("问答 · 已加载 %d / %d", len(page.QAs), page.Count)
 	if hasSubs && s.SessionSubagents {
-		selected, statusText = 2, fmt.Sprintf("共 %d 个关联子会话", subagentTotal)
+		selected, statusText = 2, fmt.Sprintf("共 %d 个关联子会话", subTotal)
 	} else if s.SessionTools {
 		selected, statusText = 1, fmt.Sprintf("工具记录 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
 	}
@@ -553,12 +518,8 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 		homeText(c, statusText, homeMeta).FontFeatures("tnum")
 		ui.Spacer(c)
 		if !s.SessionSubagents {
-			name, more, scrollKey := "问答", page.QAMore, item.Key()
-			if s.SessionTools {
-				name, more, scrollKey = "工具记录", page.TraceMore, scrollKey+"/tools"
-			}
-			if more {
-				a.renderSessionLoadMoreAction(c, s, name, projectDetailScroll(s, scrollKey), true)
+			if name, key, more := sessionTabMeta(s, item, page); more {
+				a.renderSessionLoadMoreAction(c, s, name, projectDetailScroll(s, key), true)
 			}
 		}
 		kitui.RefreshAction(c, &tok.Tokens, "重新读取会话", func() { s.SessionLoadMaxY = 0; a.loadSessionPage(s, 0, 0) }).Disabled(s.Reading)
@@ -578,11 +539,7 @@ func (a *App) checkSessionAutoLoad(s *pane, item Item, scroll *ui.ScrollState) {
 	if p == nil || s.SessionSubagents || s.Reading || s.Error != "" || scroll == nil {
 		return
 	}
-	more := p.QAMore
-	if s.SessionTools {
-		more = p.TraceMore
-	}
-	if more && scroll.MaxY > 0 && scroll.MaxY > s.SessionLoadMaxY && scroll.Y >= scroll.MaxY-120 {
+	if _, _, more := sessionTabMeta(s, item, p); more && scroll.MaxY > 0 && scroll.MaxY > s.SessionLoadMaxY && scroll.Y >= scroll.MaxY-120 {
 		s.SessionLoadMaxY = scroll.MaxY
 		a.loadMoreSession(s)
 	}

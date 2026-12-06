@@ -8,104 +8,43 @@ import (
 
 // Tokens holds the colors for one appearance.
 type Tokens struct {
-	Dark bool
-
-	AccentHex                                               string
-	Accent, AccentHover, AccentSoft, AccentSofter, OnAccent mygoui.Color
-
+	Dark                                                               bool
+	AccentHex                                                          string
+	Accent, AccentHover, AccentSoft, AccentSofter, OnAccent            mygoui.Color
 	Bg, BgElevated, Sidebar, SidebarTint, Fill1, Fill2, Hover, Pressed mygoui.Color
 	Border, BorderStrong, SegThumb                                     mygoui.Color
-
-	Text1, Text2, Text3, Text4 mygoui.Color
-	TooltipBg, TooltipText     mygoui.Color
-
-	OK, Danger, Warning mygoui.Color
-	ShadowLift          mygoui.Color
-	Backdrop            mygoui.Color
-
-	Heat [5]mygoui.Color
+	Text1, Text2, Text3, Text4, TooltipBg, TooltipText                 mygoui.Color
+	OK, Danger, Warning, ShadowLift, Backdrop                          mygoui.Color
+	Heat                                                               [5]mygoui.Color
 }
 
-// LightTokens returns the V4 light palette as a caller-owned snapshot.
 func LightTokens() *Tokens {
+	ac := mygoui.Hex("#5E6AD2")
 	return &Tokens{
-		AccentHex:    "#5E6AD2",
-		Accent:       mygoui.Hex("#5E6AD2"),
-		AccentHover:  mygoui.Hex("#5260C8"),
-		AccentSoft:   mygoui.Hex("#5E6AD2").Alpha(.12),
-		AccentSofter: mygoui.Hex("#5E6AD2").Alpha(.06),
-		OnAccent:     mygoui.Hex("#FFFFFF"),
-		Bg:           mygoui.Hex("#FFFFFF"),
-		BgElevated:   mygoui.Hex("#FFFFFF"),
-		Sidebar:      mygoui.Hex("#F4F4F6"),
-		SidebarTint:  mygoui.Hex("#F4F4F6").Alpha(.78),
-		Fill1:        mygoui.Hex("#F5F5F7"),
-		Fill2:        mygoui.Hex("#EDEDF0"),
-		Hover:        mygoui.RGBA(0, 0, 0, .04),
-		Pressed:      mygoui.RGBA(0, 0, 0, .07),
-		Border:       mygoui.Hex("#E6E6EA"),
-		BorderStrong: mygoui.Hex("#D5D5DB"),
-		SegThumb:     mygoui.Hex("#FFFFFF"),
-		Text1:        mygoui.Hex("#1B1B1F"),
-		Text2:        mygoui.Hex("#55585F"),
-		Text3:        mygoui.Hex("#7A7D85"),
-		Text4:        mygoui.Hex("#A3A6AD"),
-		TooltipBg:    mygoui.Hex("#1B1B1F"),
-		TooltipText:  mygoui.Hex("#FFFFFF"),
-		OK:           mygoui.Hex("#2E9E5B"),
-		Danger:       mygoui.Hex("#D64545"),
-		Warning:      mygoui.Hex("#D08A2F"),
-		ShadowLift:   mygoui.RGBA(0, 0, 0, .07),
-		Backdrop:     mygoui.RGBA(0, 0, 0, .28),
-		Heat: [5]mygoui.Color{
-			mygoui.Hex("#EDEDF0"),
-			mygoui.Hex("#5E6AD2").Alpha(.22),
-			mygoui.Hex("#5E6AD2").Alpha(.42),
-			mygoui.Hex("#5E6AD2").Alpha(.68),
-			mygoui.Hex("#5E6AD2").Alpha(.95),
-		},
+		AccentHex: "#5E6AD2", Accent: ac, AccentHover: mygoui.Hex("#5260C8"), AccentSoft: ac.Alpha(.12), AccentSofter: ac.Alpha(.06), OnAccent: mygoui.Hex("#FFFFFF"),
+		Bg: mygoui.Hex("#FFFFFF"), BgElevated: mygoui.Hex("#FFFFFF"), Sidebar: mygoui.Hex("#F4F4F6"), SidebarTint: mygoui.Hex("#F4F4F6").Alpha(.78),
+		Fill1: mygoui.Hex("#F5F5F7"), Fill2: mygoui.Hex("#EDEDF0"), Hover: mygoui.RGBA(0, 0, 0, .04), Pressed: mygoui.RGBA(0, 0, 0, .07),
+		Border: mygoui.Hex("#E6E6EA"), BorderStrong: mygoui.Hex("#D5D5DB"), SegThumb: mygoui.Hex("#FFFFFF"),
+		Text1: mygoui.Hex("#1B1B1F"), Text2: mygoui.Hex("#55585F"), Text3: mygoui.Hex("#7A7D85"), Text4: mygoui.Hex("#A3A6AD"),
+		TooltipBg: mygoui.Hex("#1B1B1F"), TooltipText: mygoui.Hex("#FFFFFF"),
+		OK: mygoui.Hex("#2E9E5B"), Danger: mygoui.Hex("#D64545"), Warning: mygoui.Hex("#D08A2F"),
+		ShadowLift: mygoui.RGBA(0, 0, 0, .07), Backdrop: mygoui.RGBA(0, 0, 0, .28),
+		Heat: [5]mygoui.Color{mygoui.Hex("#EDEDF0"), ac.Alpha(.22), ac.Alpha(.42), ac.Alpha(.68), ac.Alpha(.95)},
 	}
 }
 
-// DarkTokens returns the V4 dark palette as a caller-owned snapshot.
 func DarkTokens() *Tokens {
+	ac := mygoui.Hex("#7C86E8")
 	return &Tokens{
-		Dark:         true,
-		AccentHex:    "#7C86E8",
-		Accent:       mygoui.Hex("#7C86E8"),
-		AccentHover:  mygoui.Hex("#8E97EE"),
-		AccentSoft:   mygoui.Hex("#7C86E8").Alpha(.18),
-		AccentSofter: mygoui.Hex("#7C86E8").Alpha(.08),
-		OnAccent:     mygoui.Hex("#FFFFFF"),
-		Bg:           mygoui.Hex("#1C1C1F"),
-		BgElevated:   mygoui.Hex("#242428"),
-		Sidebar:      mygoui.Hex("#242428"),
-		SidebarTint:  mygoui.Hex("#202024").Alpha(.78),
-		Fill1:        mygoui.Hex("#26262A"),
-		Fill2:        mygoui.Hex("#2D2D32"),
-		Hover:        mygoui.RGBA(255, 255, 255, .05),
-		Pressed:      mygoui.RGBA(255, 255, 255, .08),
-		Border:       mygoui.Hex("#2E2E33"),
-		BorderStrong: mygoui.Hex("#3A3A40"),
-		SegThumb:     mygoui.Hex("#3A3A40"),
-		Text1:        mygoui.Hex("#EDEDF0"),
-		Text2:        mygoui.Hex("#A8A9B0"),
-		Text3:        mygoui.Hex("#808189"),
-		Text4:        mygoui.Hex("#5C5D64"),
-		TooltipBg:    mygoui.Hex("#2F2F36"),
-		TooltipText:  mygoui.Hex("#EDEDF0"),
-		OK:           mygoui.Hex("#3FBF73"),
-		Danger:       mygoui.Hex("#EF6363"),
-		Warning:      mygoui.Hex("#E3A048"),
-		ShadowLift:   mygoui.RGBA(0, 0, 0, .32),
-		Backdrop:     mygoui.RGBA(0, 0, 0, .52),
-		Heat: [5]mygoui.Color{
-			mygoui.Hex("#2D2D32"),
-			mygoui.Hex("#7C86E8").Alpha(.25),
-			mygoui.Hex("#7C86E8").Alpha(.45),
-			mygoui.Hex("#7C86E8").Alpha(.70),
-			mygoui.Hex("#7C86E8").Alpha(.98),
-		},
+		Dark: true, AccentHex: "#7C86E8", Accent: ac, AccentHover: mygoui.Hex("#8E97EE"), AccentSoft: ac.Alpha(.18), AccentSofter: ac.Alpha(.08), OnAccent: mygoui.Hex("#FFFFFF"),
+		Bg: mygoui.Hex("#1C1C1F"), BgElevated: mygoui.Hex("#242428"), Sidebar: mygoui.Hex("#242428"), SidebarTint: mygoui.Hex("#202024").Alpha(.78),
+		Fill1: mygoui.Hex("#26262A"), Fill2: mygoui.Hex("#2D2D32"), Hover: mygoui.RGBA(255, 255, 255, .05), Pressed: mygoui.RGBA(255, 255, 255, .08),
+		Border: mygoui.Hex("#2E2E33"), BorderStrong: mygoui.Hex("#3A3A40"), SegThumb: mygoui.Hex("#3A3A40"),
+		Text1: mygoui.Hex("#EDEDF0"), Text2: mygoui.Hex("#A8A9B0"), Text3: mygoui.Hex("#808189"), Text4: mygoui.Hex("#5C5D64"),
+		TooltipBg: mygoui.Hex("#2F2F36"), TooltipText: mygoui.Hex("#EDEDF0"),
+		OK: mygoui.Hex("#3FBF73"), Danger: mygoui.Hex("#EF6363"), Warning: mygoui.Hex("#E3A048"),
+		ShadowLift: mygoui.RGBA(0, 0, 0, .32), Backdrop: mygoui.RGBA(0, 0, 0, .52),
+		Heat: [5]mygoui.Color{mygoui.Hex("#2D2D32"), ac.Alpha(.25), ac.Alpha(.45), ac.Alpha(.70), ac.Alpha(.98)},
 	}
 }
 
@@ -116,7 +55,6 @@ func TokensFor(dark bool) *Tokens {
 	return LightTokens()
 }
 
-// V4 typography families and type scale (6 levels).
 const (
 	FontUI     string  = "system-ui"
 	FontMono   string  = "ui-monospace"
@@ -126,10 +64,7 @@ const (
 	FSReading  float32 = 14
 	FSHeading  float32 = 16
 	FSTitle    float32 = 22
-)
 
-// V4 spacing and geometry (4px base grid).
-const (
 	Sp1           float32 = 4
 	Sp2           float32 = 8
 	Sp3           float32 = 12
@@ -154,10 +89,7 @@ const (
 	ListHeaderH   float32 = 36
 	ListFooterH   float32 = 48
 	ReaderMaxW    float32 = 680
-)
 
-// Insets belong to their container level; do not reuse overview styling for pane toolbars.
-const (
 	PageInset     float32 = 32
 	PageTopInset  float32 = 24
 	PaneInset     float32 = 24
@@ -172,53 +104,29 @@ func HomeTheme(tok *Tokens) *mygoui.Theme {
 	if tok.Dark {
 		t = *mygoui.DarkTheme()
 	}
-	t.Font = FontUI
-	t.FontSize = FSBody
-	t.Radius = Radius
-	t.Antialiased = true
-	t.Text, t.TextMuted, t.Border = tok.Text1, tok.Text3, tok.Border
-	t.Background = tok.Bg
-	t.Surface = tok.Fill1
-	t.SurfaceHover = tok.Hover
-	t.SurfacePressed = tok.Pressed
-	t.Accent, t.AccentText = tok.Accent, tok.OnAccent
-	t.Inverse, t.InverseText = tok.TooltipBg, tok.TooltipText
-	t.ScrollbarWidth = 4
-	t.Scrollbar = tok.BorderStrong
-	t.Focus = tok.Accent
+	t.Font, t.FontSize, t.Radius, t.Antialiased = FontUI, FSBody, Radius, true
+	t.Text, t.TextMuted, t.Border, t.Background = tok.Text1, tok.Text3, tok.Border, tok.Bg
+	t.Surface, t.SurfaceHover, t.SurfacePressed = tok.Fill1, tok.Hover, tok.Pressed
+	t.Accent, t.AccentText, t.Inverse, t.InverseText = tok.Accent, tok.OnAccent, tok.TooltipBg, tok.TooltipText
+	t.ScrollbarWidth, t.Scrollbar, t.Focus = 4, tok.BorderStrong, tok.Accent
 	return &t
 }
 
 func SidebarTheme(tok *Tokens) *mygoui.Theme {
 	t := *HomeTheme(tok)
-	// Keep antialiased smoothing in sidebar to match V4 prototype weights.
-	t.Antialiased = true
-	t.FontSize = FSBody
-	t.Radius = Radius
-	t.Accent = tok.Text2
-	t.AccentText = tok.Accent
-	t.SurfaceHover = tok.Hover
-	t.SurfacePressed = tok.AccentSoft
+	t.Accent, t.AccentText, t.SurfacePressed = tok.Text2, tok.Accent, tok.AccentSoft
 	return &t
 }
 
 func SidebarSelectedTheme(tok *Tokens) *mygoui.Theme {
 	t := *SidebarTheme(tok)
-	// Both focused and unfocused selected sidebar items draw their icon in Accent;
-	// keep t.Text neutral so tooltips launched from the item keep normal contrast.
 	t.Accent = tok.Accent
-	t.AccentText = tok.Accent
-	t.SurfacePressed = tok.AccentSoft
 	return &t
 }
 
 func ListTheme(tok *Tokens) *mygoui.Theme {
 	t := *HomeTheme(tok)
-	t.Radius = Radius
-	t.Accent = tok.AccentSoft
-	t.AccentText = tok.Text1
-	t.SurfaceHover = tok.Hover
-	t.SurfacePressed = tok.AccentSoft
+	t.Accent, t.AccentText, t.SurfacePressed = tok.AccentSoft, tok.Text1, tok.AccentSoft
 	return &t
 }
 
@@ -226,19 +134,13 @@ func MarkdownOptions(tok *Tokens, size float32, codeBlock func(*mygoui.Context, 
 	if size <= 0 {
 		size = FSReading
 	}
-	theme := &markdown.Theme{
-		FontSize:            size,
-		LineHeight:          1.8,
-		Text:                tok.Text1,
-		Muted:               tok.Text3,
-		CodeSize:            0.9,
-		CodeBlockBackground: tok.Fill1,
-		CodeBlockBorder:     tok.Border,
+	return &markdown.Options{
+		Theme:     &markdown.Theme{FontSize: size, LineHeight: 1.8, Text: tok.Text1, Muted: tok.Text3, CodeSize: 0.9, CodeBlockBackground: tok.Fill1, CodeBlockBorder: tok.Border},
+		CodeBlock: codeBlock,
 	}
-	return &markdown.Options{Theme: theme, CodeBlock: codeBlock}
 }
 
-func SidebarSelection(item mygoui.Element, tok *Tokens, selected bool, indicatorActive bool) mygoui.Element {
+func SidebarSelection(item mygoui.Element, tok *Tokens, selected, indicatorActive bool) mygoui.Element {
 	item.Cursor(mygoui.CursorPointer).Font(FontUI).FontSize(FSBody).FontWeight(400).LetterSpacing(0).Radius(Radius).TextColor(tok.Text1)
 	ButtonPress(item, 0.98)
 	if selected {
@@ -297,7 +199,6 @@ func BuildTypography(tok *Tokens) map[TextRole]Typography {
 }
 
 func typography(tok *Tokens) [RoleReadableMeta + 1]Typography {
-	// Weight 550 in CoreText matches browser antialiased 600 on PingFang SC + SF Pro.
 	return [RoleReadableMeta + 1]Typography{
 		RoleReadableMeta:  {FSCaption, 400, tok.Text3, 1.45, 0},
 		RoleMeta:          {FSCaption, 400, tok.Text3, 1.45, 0},

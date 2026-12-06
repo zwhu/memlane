@@ -27,13 +27,9 @@ func (a *App) openSubagentSession(s *pane, parent, child Item) {
 	cancelPaneRead(s)
 	client := a.Client
 	control, hasControl := a.accessClient()
-	// Support pure in-memory UI fixture tests when no control or engine endpoint is configured.
 	if !hasControl && client.Config.ServiceURL == "" && child.Detail != nil {
-		result, sessionPage := sessionItemFromHistoryPage(child, SessionHistoryPage{
-			SessionDetail: *child.Detail, Paging: true, Limit: 20, ParentLabel: child.ParentTitle,
-		})
-		s.Selected, s.SourcePage, s.SessionTools = &result, sessionPage, subagentDefaultTools(result, sessionPage)
-		s.Reading, s.Error = false, ""
+		result, sessionPage := sessionItemFromHistoryPage(child, SessionHistoryPage{SessionDetail: *child.Detail, Paging: true, Limit: 20, ParentLabel: child.ParentTitle})
+		s.Selected, s.SourcePage, s.SessionTools, s.Reading, s.Error = &result, sessionPage, subagentDefaultTools(result, sessionPage), false, ""
 		return
 	}
 	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
@@ -53,8 +49,7 @@ func (a *App) openSubagentSession(s *pane, parent, child Item) {
 				return
 			}
 			result.ParentTitle = orDefault(result.ParentTitle, child.ParentTitle)
-			s.Selected, s.SourcePage, s.SessionSubagents = &result, sessionPage, false
-			s.SessionTools = subagentDefaultTools(result, sessionPage)
+			s.Selected, s.SourcePage, s.SessionSubagents, s.SessionTools = &result, sessionPage, false, subagentDefaultTools(result, sessionPage)
 		})
 	}()
 }
@@ -76,8 +71,7 @@ func (a *App) returnToParentSession(s *pane) {
 		return
 	}
 	cur := s.Selected.Session
-	parentID, history, ret := cur.ParentSessionID, append([]Item(nil), s.History...), s.SourceReturn
-	rows := s.RawCatalog
+	parentID, history, ret, rows := cur.ParentSessionID, append([]Item(nil), s.History...), s.SourceReturn, s.RawCatalog
 	if rows == nil {
 		rows = s.Items
 	}
@@ -106,8 +100,7 @@ func (a *App) returnToParentSession(s *pane) {
 		}
 	}
 	if parent == nil {
-		dataset := s.Selected.Dataset
-		session := &Session{ID: parentID, Dataset: dataset}
+		dataset, session := s.Selected.Dataset, &Session{ID: parentID, Dataset: s.Selected.Dataset}
 		if cur.ArchiveBacked {
 			session.User, session.Agent, session.ArchiveBacked = cur.User, cur.Agent, true
 		}
@@ -123,8 +116,7 @@ func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 	if i.Session == nil || !i.Session.IsSubagent {
 		return
 	}
-	hasParent := s.SubagentParent != nil || i.Session.ParentSessionID != ""
-	parentTitle := strings.TrimSpace(i.ParentTitle)
+	hasParent, parentTitle := s.SubagentParent != nil || i.Session.ParentSessionID != "", strings.TrimSpace(i.ParentTitle)
 	if parentTitle == "" && s.SubagentParent != nil {
 		parentTitle = sessionReadableParentTitle(*s.SubagentParent)
 	}
@@ -135,7 +127,7 @@ func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 	if i.Session.NestingDepth > 1 {
 		badge += fmt.Sprintf(" · L%d", i.Session.NestingDepth)
 	}
-	ui.Column(c).FillWidth().Padding(sp3, sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
+	ui.Column(c).FillWidth().Padding(sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			if hasParent {
 				accentContextBackButton(c, "subagent-return-parent-btn", "sub-back-bg", "返回主会话", func() { a.returnToParentSession(s) })
@@ -155,10 +147,8 @@ func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 
 func (a *App) renderSubagentCard(c *ui.Context, s *pane, parent, child Item) {
 	childTitle := projectDisplayTitle(child)
-	label := fmt.Sprintf("%s：%s", subagentBadgeLabel(child.Session), childTitle)
-	card := ui.ButtonBase(c.Key("subagent-card-"+child.Key())).Role(ui.RoleButton).Label(label).
-		Cursor(ui.CursorPointer).FillWidth().Padding(sp3, sp4).Radius(radius).Border(1, tok.Border).
-		AlignItems(ui.Stretch).Justify(ui.Start)
+	card := ui.ButtonBase(c.Key("subagent-card-"+child.Key())).Role(ui.RoleButton).Label(fmt.Sprintf("%s：%s", subagentBadgeLabel(child.Session), childTitle)).
+		Cursor(ui.CursorPointer).FillWidth().Padding(sp3, sp4).Radius(radius).Border(1, tok.Border).AlignItems(ui.Stretch).Justify(ui.Start)
 	card.Background(kitui.HoverColor(card, "sub-card-bg", tok.BgElevated, tok.Hover))
 	kitui.ButtonPress(card, 0.99)
 	card.Children(func() {

@@ -29,28 +29,32 @@ func (a *App) submitUnifiedSearch()               { a.searchPage.Submit() }
 func (a *App) searchSubmitOrOpen()                { a.searchPage.SubmitOrOpen() }
 func (a *App) visibleSearchRows() []Item          { return a.searchPage.VisibleRows() }
 func (a *App) returnToSearch()                    { a.searchPage.ReturnToSearch() }
+func containsReadingItem(rows []Item, key string) bool {
+	return slices.ContainsFunc(rows, func(i Item) bool { return i.Key() == key })
+}
 
 func (a *App) runUnifiedSearch(retry bool) {
 	if retry {
 		a.searchPage.Retry()
-		return
+	} else {
+		a.searchPage.Submit()
 	}
-	a.searchPage.Submit()
 }
 
 func (a *App) searchCatalog(scope string) []Project {
-	if scope == "@common" {
+	switch scope {
+	case "@common":
 		return slices.Clone(a.Config.Common)
-	}
-	if scope == "" {
+	case "":
 		return overviewProjects(a.Config)
-	}
-	for _, p := range a.Config.Projects {
-		if p.ID == scope {
-			return []Project{p}
+	default:
+		for _, p := range a.Config.Projects {
+			if p.ID == scope {
+				return []Project{p}
+			}
 		}
+		return nil
 	}
-	return nil
 }
 
 func (a *App) searchProjectName(dataset string) string {
@@ -142,10 +146,6 @@ func (a *App) openReadingResult(i Item, searchOrigin *readingLocation) error {
 	return nil
 }
 
-func containsReadingItem(rows []Item, key string) bool {
-	return slices.ContainsFunc(rows, func(i Item) bool { return i.Key() == key })
-}
-
 func (a *App) resolveSearchDocument(s *pane, i Item) {
 	if a.Update == nil {
 		return
@@ -181,10 +181,7 @@ func (a *App) resolveSearchDocument(s *pane, i Item) {
 }
 
 func searchRowText(i Item) (string, string) {
-	body := i.Preview
-	if body == "" {
-		body = itemPresentation(i).VisibleBody
-	}
+	body := orDefault(i.Preview, itemPresentation(i).VisibleBody)
 	lines := strings.Split(body, "\n")
 	clean := make([]string, 0, len(lines))
 	for _, line := range lines {
@@ -202,9 +199,10 @@ func searchRowText(i Item) (string, string) {
 		title = firstReadingSentence(preview)
 	}
 	if title == "" {
-		title = "原始记录"
 		if strings.Contains(i.Kind, "知识") {
 			title = "记忆"
+		} else {
+			title = "原始记录"
 		}
 	}
 	if strings.TrimSpace(preview) == strings.TrimSpace(title) {
@@ -284,8 +282,8 @@ func (a *App) initSearch() {
 func renderSearchMetadata(c *ui.Context, i Item) {
 	if strings.Contains(i.Kind, "知识") {
 		v4RecallChip(c, i)
-		if fields := knowledgeBasisFields(i); len(fields) > 0 {
-			v4CategoryChip(c, fields[0].Value).Shrink(1).MinWidth(0)
+		if cat := knowledgeCategoryLabel(i); cat != "" {
+			v4CategoryChip(c, cat).Shrink(1).MinWidth(0)
 		}
 		return
 	}

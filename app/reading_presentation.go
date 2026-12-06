@@ -13,23 +13,24 @@ import (
 
 // Presentation is derived only. Body always remains the official raw bytes.
 type Presentation struct {
-	DisplayTitle, VisibleBody string
-	WrapperRecognized         bool
-	Unrecognized              bool
-	TechnicalFields           []ReadingField
+	DisplayTitle, VisibleBody       string
+	WrapperRecognized, Unrecognized bool
+	TechnicalFields                 []ReadingField
 }
 type ReadingField struct{ Name, Value string }
 
-var machineName = regexp.MustCompile(`^(?:text_[0-9a-fA-F]{32}(?:\.(?:md|txt))?|(?:user_context|memory)-[0-9a-fA-F]{32}(?:\.txt)?|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
-var imageOnly = regexp.MustCompile(`^!\[[^\]]*\]\([^)]*\)$`)
+var (
+	machineName = regexp.MustCompile(`^(?:text_[0-9a-fA-F]{32}(?:\.(?:md|txt))?|(?:user_context|memory)-[0-9a-fA-F]{32}(?:\.txt)?|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
+	imageOnly   = regexp.MustCompile(`^!\[[^\]]*\]\([^)]*\)$`)
+)
 
 func readableName(s string) string {
-	s = strings.TrimSpace(s)
-	if machineName.MatchString(s) {
+	if s = strings.TrimSpace(s); machineName.MatchString(s) {
 		return ""
 	}
 	return s
 }
+
 func readableDocumentTitle(d Document) string {
 	if d.Label != nil {
 		if s := readableName(*d.Label); s != "" {
@@ -38,6 +39,7 @@ func readableDocumentTitle(d Document) string {
 	}
 	return readableName(d.Name)
 }
+
 func knowledgePlaceholder(date string) string {
 	v := strings.TrimSpace(date)
 	if day, ok := sourceCalendarDate(v); ok {
@@ -48,26 +50,29 @@ func knowledgePlaceholder(date string) string {
 	}
 	return "记忆"
 }
+
 func uniqueLearningSession(d Document) string {
 	var source string
 	for _, s := range nodeSets(d) {
-		if !strings.HasPrefix(s, "session_learnings:") {
-			continue
+		if id, ok := strings.CutPrefix(s, "session_learnings:"); ok {
+			if id == "" || (source != "" && id != source) {
+				return ""
+			}
+			source = id
 		}
-		id := strings.TrimPrefix(s, "session_learnings:")
-		if id == "" || (source != "" && id != source) {
-			return ""
-		}
-		source = id
 	}
 	if id, _ := d.Metadata["session_id"].(string); id != "" && id != source {
 		return ""
 	}
 	return source
 }
+
 func presentKnowledge(d Document, raw string) Presentation {
-	p := Presentation{DisplayTitle: readableDocumentTitle(d), VisibleBody: raw}
-	p.TechnicalFields = []ReadingField{{"官方名称", d.Name}, {"数据组 ID", d.Dataset}, {"文档 ID", d.ID}, {"原始更新时间", d.Updated}, {"入库时间", d.Created}}
+	p := Presentation{
+		DisplayTitle:    readableDocumentTitle(d),
+		VisibleBody:     raw,
+		TechnicalFields: []ReadingField{{"官方名称", d.Name}, {"数据组 ID", d.Dataset}, {"文档 ID", d.ID}, {"原始更新时间", d.Updated}, {"入库时间", d.Created}},
+	}
 	if documentKnowledge(d) {
 		if day, ok := documentKnowledgeDay(d, time.Local); ok {
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"来源日期", day})
@@ -77,8 +82,6 @@ func presentKnowledge(d Document, raw string) Presentation {
 		p.TechnicalFields = append(p.TechnicalFields, ReadingField{"官方 label", *d.Label})
 	}
 	if category := commonCategory(d); category != "" || documentDirectMemory(d) {
-		// A managed common document is ordinary Markdown with explicit metadata;
-		// it is not a malformed session learning and has no wrapper to remove.
 		if documentDirectMemory(d) {
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"内容类型", "直接保存的记忆"})
 		} else {
@@ -87,12 +90,7 @@ func presentKnowledge(d Document, raw string) Presentation {
 		if source, _ := d.Metadata["source"].(string); source != "" {
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"原始来源", source})
 		}
-		if p.DisplayTitle == "" {
-			p.DisplayTitle = firstReadingSentence(raw)
-		}
-		if p.DisplayTitle == "" {
-			p.DisplayTitle = knowledgePlaceholder(documentDate(d))
-		}
+		p.DisplayTitle = firstNonEmptyTrimmed(p.DisplayTitle, firstReadingSentence(raw), knowledgePlaceholder(documentDate(d)))
 		return p
 	}
 	for _, key := range []string{"session_id", "lesson_type", "state_key"} {
@@ -105,41 +103,31 @@ func presentKnowledge(d Document, raw string) Presentation {
 		if source != "" {
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"来源会话 ID", source})
 		}
-		// Match only the exact fixed prefix, including optional typed metadata.
-		lines := strings.SplitAfter(raw, "\n")
-		n := 0
-		for n < len(lines) && strings.TrimSpace(lines[n]) == "" {
-			n++
+		lines, n, seen, valid := strings.SplitAfter(raw, "\n"), 0, map[string]bool{}, source != ""
+		skipBlank := func() {
+			for n < len(lines) && strings.TrimSpace(lines[n]) == "" {
+				n++
+			}
 		}
-		seen := map[string]bool{}
-		valid := source != ""
+		skipBlank()
 		for n < len(lines) {
-			line := strings.TrimSuffix(strings.TrimSuffix(lines[n], "\n"), "\r")
-			field, value, found := strings.Cut(line, ": ")
+			field, value, found := strings.Cut(strings.TrimRight(lines[n], "\r\n"), ": ")
 			key := map[string]string{"Lesson-Type": "lesson_type", "State-Key": "state_key"}[field]
 			if !found || key == "" {
 				break
 			}
-			if seen[key] || value == "" {
+			if seen[key] || value == "" || (d.Metadata[key] != nil && d.Metadata[key] != value) {
 				valid = false
 			}
 			seen[key] = true
-			if meta, exists := d.Metadata[key]; exists && meta != value {
-				valid = false
-			}
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{field, value})
 			n++
 		}
-		for n < len(lines) && strings.TrimSpace(lines[n]) == "" {
-			n++
-		}
+		skipBlank()
 		if valid && n < len(lines) && strings.TrimRight(lines[n], "\r\n") == "# Session learning (session "+source+")" {
 			n++
-			for n < len(lines) && strings.TrimSpace(lines[n]) == "" {
-				n++
-			}
-			p.VisibleBody = strings.Join(lines[n:], "")
-			p.WrapperRecognized = true
+			skipBlank()
+			p.VisibleBody, p.WrapperRecognized = strings.Join(lines[n:], ""), true
 		} else if raw != "" {
 			p.Unrecognized = true
 		}
@@ -147,33 +135,28 @@ func presentKnowledge(d Document, raw string) Presentation {
 	if p.DisplayTitle == "" && !p.Unrecognized {
 		p.DisplayTitle = firstReadingSentence(p.VisibleBody)
 	}
-	if p.DisplayTitle == "" {
-		p.DisplayTitle = knowledgePlaceholder(documentDate(d))
-	}
+	p.DisplayTitle = orDefault(p.DisplayTitle, knowledgePlaceholder(documentDate(d)))
 	return p
 }
 
 func readingSourceLabel(i Item) string {
-	label := "来源会话"
 	if i.SourceDocument != "" {
 		return "来源文档"
 	}
 	if i.Document != nil {
 		if date, _ := i.Document.Metadata["session_date"].(string); date != "" {
 			if t, err := time.Parse(time.RFC3339Nano, date); err == nil {
-				return label + " · " + t.In(time.Local).Format("2006-01-02 15:04")
+				return "来源会话 · " + t.In(time.Local).Format("2006-01-02 15:04")
 			}
 			if t, err := time.Parse("2006-01-02", date); err == nil {
-				return label + " · " + t.Format("2006-01-02")
+				return "来源会话 · " + t.Format("2006-01-02")
 			}
 		}
 	}
-	return label
+	return "来源会话"
 }
 
-func firstReadingSentence(body string) string {
-	return firstReadingSentenceLimit(body, 80)
-}
+func firstReadingSentence(body string) string { return firstReadingSentenceLimit(body, 80) }
 
 func firstReadingSentenceLimit(body string, limit int) string {
 	var paragraph []string
@@ -181,15 +164,14 @@ func firstReadingSentenceLimit(body string, limit int) string {
 	for _, line := range strings.Split(body, "\n") {
 		s := strings.TrimSpace(line)
 		if strings.HasPrefix(s, "```") || strings.HasPrefix(s, "~~~") {
-			mark := s[:3]
 			if fence == "" {
-				fence = mark
-			} else if fence == mark {
+				fence = s[:3]
+			} else if fence == s[:3] {
 				fence = ""
 			}
 			continue
 		}
-		if fence != "" || strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
+		if fence != "" || strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") || imageOnly.MatchString(s) {
 			continue
 		}
 		if s == "" {
@@ -198,11 +180,7 @@ func firstReadingSentenceLimit(body string, limit int) string {
 			}
 			continue
 		}
-		if imageOnly.MatchString(s) {
-			continue
-		}
-		s = strings.TrimLeft(s, "#>*-+ ")
-		if s != "" {
+		if s = strings.TrimLeft(s, "#>*-+ "); s != "" {
 			paragraph = append(paragraph, s)
 		}
 	}
@@ -214,8 +192,7 @@ func firstReadingSentenceLimit(body string, limit int) string {
 			break
 		}
 	}
-	runes = runes[:end]
-	if len(runes) > limit {
+	if runes = runes[:end]; len(runes) > limit {
 		return string(runes[:limit]) + "…"
 	}
 	return string(runes)
@@ -235,9 +212,7 @@ func itemPresentation(i Item) Presentation {
 				p.DisplayTitle = firstReadingSentence(i.Body)
 			}
 		}
-		if p.DisplayTitle == "" {
-			p.DisplayTitle = "检索片段"
-		}
+		p.DisplayTitle = orDefault(p.DisplayTitle, "检索片段")
 	}
 	if i.Kind == "会话" && (i.Title == i.ID || readableName(i.Title) == "") {
 		p.DisplayTitle = "来源会话"
@@ -248,11 +223,7 @@ func itemPresentation(i Item) Presentation {
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"来源 Agent", agent})
 		}
 		if i.Session.IsSubagent {
-			role := subagentRoleLabel(i.Session)
-			if role == "" {
-				role = "未命名角色"
-			}
-			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"子会话角色", role})
+			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"子会话角色", orDefault(subagentRoleLabel(i.Session), "未命名角色")})
 			if i.Session.ParentSessionID != "" {
 				p.TechnicalFields = append(p.TechnicalFields, ReadingField{"所属主会话", i.Session.ParentSessionID})
 			}
@@ -264,18 +235,11 @@ func itemPresentation(i Item) Presentation {
 func readingUnavailable(err error) bool {
 	return errors.Is(err, reading.ErrInvalidBody) || settings.ReadingUnavailable(err)
 }
-
 func readingAuthDenied(err error) bool { return settings.ReadingAuthDenied(err) }
 
-// memoryKindLabel changes system labels only; stored content and route keys stay intact.
 func memoryKindLabel(kind string) string {
-	switch kind {
-	case "知识":
-		return "记忆"
-	case "知识片段":
-		return "记忆片段"
-	case "通用知识":
-		return "通用记忆"
+	if label, ok := map[string]string{"知识": "记忆", "知识片段": "记忆片段", "通用知识": "通用记忆"}[kind]; ok {
+		return label
 	}
 	return kind
 }

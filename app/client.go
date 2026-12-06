@@ -15,7 +15,10 @@ import (
 	"github.com/zwhu/memlane/internal/controlplane"
 )
 
-var sharedHTTPTransport = controlplane.NewLoopbackTransport()
+var (
+	sharedHTTPTransport = controlplane.NewLoopbackTransport()
+	sourceCalendarDate  = reading.SourceCalendarDate
+)
 
 type (
 	OfficialHTTPError    = settings.OfficialHTTPError
@@ -33,12 +36,15 @@ func newHTTPClient(override *http.Client, timeout time.Duration) *http.Client {
 }
 
 func httpStatusCode(err error) (int, bool) { return settings.HTTPStatusCode(err) }
-
 func readCachedToken(path string, minLen int, requirePrivate bool) (string, error) {
 	return settings.ReadCredential(path, minLen, requirePrivate)
 }
-
-func LoadConfig(path string) (Config, error) { return settings.LoadConfig(path) }
+func LoadConfig(path string) (Config, error)       { return settings.LoadConfig(path) }
+func documentSession(d Document) string            { return uniqueLearningSession(d) }
+func metadataString(d Document, key string) string { v, _ := d.Metadata[key].(string); return v }
+func documentKnowledgeDay(d Document, loc *time.Location) (string, bool) {
+	return reading.KnowledgeDay(loc, d.Created, d.FirstSourceDate, metadataString(d, "first_source_date"), metadataString(d, "session_date"))
+}
 
 type Client struct {
 	Config         Config
@@ -54,11 +60,10 @@ func (c Client) controlClient() (ProjectControlClient, bool) {
 }
 
 func (c Client) controlClientOrErr() (ProjectControlClient, error) {
-	control, ok := c.controlClient()
-	if !ok {
-		return ProjectControlClient{}, fmt.Errorf("本地网关尚未配置")
+	if control, ok := c.controlClient(); ok {
+		return control, nil
 	}
-	return control, nil
+	return ProjectControlClient{}, fmt.Errorf("本地网关尚未配置")
 }
 
 func isAPIErrorCode(err error, code string) bool {
@@ -70,17 +75,11 @@ func documentTitle(d Document) string {
 	if documentKnowledge(d) {
 		return presentKnowledge(d, "").DisplayTitle
 	}
-	if s := readableDocumentTitle(d); s != "" {
-		return s
-	}
-	return d.Name
+	return orDefault(readableDocumentTitle(d), d.Name)
 }
 
 func documentKnowledge(d Document) bool {
-	if commonCategory(d) != "" {
-		return true
-	}
-	return slices.ContainsFunc(nodeSets(d), func(n string) bool {
+	return commonCategory(d) != "" || slices.ContainsFunc(nodeSets(d), func(n string) bool {
 		return n == "session_learnings" || n == "user_context" || n == "memory"
 	})
 }
@@ -90,21 +89,7 @@ func documentDirectMemory(d Document) bool {
 		return false
 	}
 	sets := nodeSets(d)
-	return !slices.Contains(sets, "session_learnings") &&
-		(slices.Contains(sets, "user_context") || slices.Contains(sets, "memory"))
-}
-
-func documentSession(d Document) string { return uniqueLearningSession(d) }
-
-var sourceCalendarDate = reading.SourceCalendarDate
-
-func documentKnowledgeDay(d Document, location *time.Location) (string, bool) {
-	return reading.KnowledgeDay(location, d.Created, d.FirstSourceDate, metadataString(d, "first_source_date"), metadataString(d, "session_date"))
-}
-
-func metadataString(d Document, key string) string {
-	value, _ := d.Metadata[key].(string)
-	return value
+	return !slices.Contains(sets, "session_learnings") && (slices.Contains(sets, "user_context") || slices.Contains(sets, "memory"))
 }
 
 func documentDate(d Document) string {
@@ -175,6 +160,10 @@ func (c Client) rawKindPage(ctx context.Context, p Project, kind string, offset 
 	})
 }
 
+func (c Client) sessions(ctx context.Context, p Project, offset int) ([]Item, bool, error) {
+	return c.rawKindPage(ctx, p, "会话", offset)
+}
+
 func (c Client) documents(ctx context.Context, p Project, offset int, raw bool) ([]Item, bool, error) {
 	if raw {
 		return c.rawKindPage(ctx, p, "文档", offset)
@@ -204,10 +193,6 @@ func (c Client) documents(ctx context.Context, p Project, offset int, raw bool) 
 		}
 		return items, resp.NextCursor, resp.HasMore, nil
 	})
-}
-
-func (c Client) sessions(ctx context.Context, p Project, offset int) ([]Item, bool, error) {
-	return c.rawKindPage(ctx, p, "会话", offset)
 }
 
 func (c Client) read(ctx context.Context, i Item) (Item, error) {
@@ -259,9 +244,7 @@ func (c Client) source(ctx context.Context, i Item) (Item, error) {
 		if s.ID != i.Source || (s.Dataset != "" && s.Dataset != i.Dataset) {
 			return i, fmt.Errorf("官方会话身份不匹配")
 		}
-		if s.Dataset == "" {
-			s.Dataset = i.Dataset
-		}
+		s.Dataset = orDefault(s.Dataset, i.Dataset)
 		return Item{ID: s.ID, Dataset: s.Dataset, Kind: "会话", Title: s.ID, Date: s.Updated, Session: &s}, nil
 	}
 	if !settings.IsControlAuthDenied(err) && isAPIErrorCode(err, "session_not_found") {
@@ -286,9 +269,7 @@ func (c Client) documentInfoByID(ctx context.Context, dataset, id string) (Item,
 	if dataset == "" || id == "" {
 		return Item{}, fmt.Errorf("官方未提供可定位的文档出处")
 	}
-	res, err := withAPIClient(control, func(cl *api.Client) (api.DocumentDetail, error) {
-		return cl.GetKnowledgeDocument(ctx, dataset, id)
-	})
+	res, err := withAPIClient(control, func(cl *api.Client) (api.DocumentDetail, error) { return cl.GetKnowledgeDocument(ctx, dataset, id) })
 	if err != nil {
 		if !reading.Status(err, http.StatusUnauthorized, http.StatusForbidden) && !settings.IsControlAuthDenied(err) && isAPIErrorCode(err, "document_not_found") {
 			return Item{}, fmt.Errorf("官方未提供可定位的文档出处")

@@ -16,22 +16,17 @@ func matchesSessionItem(a, b Item) bool {
 		compatibleRecallSubject(a.Session.User, a.Session.Agent, b.Session.User, b.Session.Agent)
 }
 
-func (a *App) selectItem(s *pane, i Item) {
-	a.selectReadingItem(s, i, true)
-}
+func (a *App) selectItem(s *pane, i Item) { a.selectReadingItem(s, i, true) }
 
 func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	if human && s.RawRecall != nil {
-		s.RawRecall.RevealMessage = false
-		s.RawRecall.AutoAdvancePages = 0
+		s.RawRecall.RevealMessage, s.RawRecall.AutoAdvancePages = false, 0
 	}
 	if human && a.page == "知识" && a.kind == "知识" {
 		s.Knowledge.Detail = true
 	}
 	if s.Locating {
-		if s.cancel != nil {
-			s.cancel()
-		}
+		cancelPaneLoad(s)
 		s.request++
 		s.Loading, s.Locating = false, false
 	}
@@ -39,16 +34,13 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 		s.HomeAnchor = nil
 	}
 	s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = nil, false, false, 0
-	s.SubagentParent, s.SubagentParentPage = nil, nil
-	ctx, cancel, request, epoch, authEpoch := a.beginPaneRead(s, 45*time.Second)
-	generation := a.readingGeneration(s)
-	s.Reading = true
-	s.History = nil
-	s.SourceReturn = nil
+	s.SubagentParent, s.SubagentParentPage, s.History, s.SourceReturn, s.Error = nil, nil, nil, nil, ""
 	a.resetOverviewFloor(s)
-	s.Error = ""
+	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
+	fence := a.captureReadFence(s, i.Key())
+	s.Reading = true
 	sameSelected := s.Selected != nil && s.Selected.Key() == i.Key() && matchesSessionItem(*s.Selected, i)
-	if !sameSelected || keyForReading("", *s.Selected, generation) != keyForReading("", i, generation) {
+	if !sameSelected || keyForReading("", *s.Selected, a.readingGeneration(s)) != keyForReading("", i, a.readingGeneration(s)) {
 		s.Selected = &i
 	}
 	update := a.Update
@@ -59,37 +51,29 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	}
 	client := a.Client
 	control, hasControl := a.accessClient()
-	revision := a.readingRevisions[i.Key()]
-	valid := func() bool {
-		return epoch == a.epoch && authEpoch == a.authEpoch && request == s.readRequest &&
-			revision == a.readingRevisions[i.Key()] && a.syncReadingIdentity()
-	}
 	go func() {
 		defer cancel()
 		var result Item
 		var sessionPage *SessionHistoryPage
 		var err error
-		if i.Document != nil {
-			if i.BodyLoaded && !sameSelected {
-				if _, idErr := readingIdentity(client); idErr != nil {
-					err = idErr
-				} else {
-					result = i
-					result.ReadingState = "ready"
-				}
-			} else {
-				result, err = readDocumentItem(ctx, client, i)
+		switch {
+		case i.Document != nil && i.BodyLoaded && !sameSelected:
+			if _, err = readingIdentity(client); err == nil {
+				result = i
+				result.ReadingState = "ready"
 			}
-		} else if i.Session != nil {
+		case i.Document != nil:
+			result, err = readDocumentItem(ctx, client, i)
+		case i.Session != nil:
 			result, sessionPage, err = fetchSessionHistoryPage(ctx, control, hasControl, client, i)
-		} else {
+		default:
 			result, err = client.read(ctx, i)
 		}
 		if result.RecallStats == nil {
 			result.RecallStats = i.RecallStats
 		}
 		update(func() {
-			if !valid() {
+			if !fence.valid(a, s) {
 				return
 			}
 			s.Reading = false
@@ -111,24 +95,19 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 				a.handleReadingFailure(i, err)
 				return
 			}
-			if recalledSession && sessionPage != nil &&
-				sessionPage.HistoryAvailable != nil && !*sessionPage.HistoryAvailable {
+			if recalledSession && sessionPage != nil && sessionPage.HistoryAvailable != nil && !*sessionPage.HistoryAvailable {
 				a.unavailableReadingItem(i)
 				withdrawRawRecallSession(s)
 				return
 			}
-			s.Selected = &result
-			s.SourcePage = sessionPage
-			s.SessionSubagents = false
+			s.Selected, s.SourcePage, s.SessionSubagents = &result, sessionPage, false
 			if subagentDefaultTools(result, sessionPage) {
 				s.SessionTools = true
 			}
 			a.publishOverviewTitle(result)
-			kept := s.Items[:0]
-			updatedSession := false
+			kept, updatedSession := s.Items[:0], false
 			for _, row := range s.Items {
-				rowKey := row.Key()
-				if matchesSessionItem(result, row) && (recalledSession || rowKey == result.Key() || (i.Session != nil && rowKey == i.Key())) {
+				if rowKey := row.Key(); matchesSessionItem(result, row) && (recalledSession || rowKey == result.Key() || (i.Session != nil && rowKey == i.Key())) {
 					if result.Session != nil && s.RevealItem == rowKey {
 						s.RevealItem = result.Key()
 					}
@@ -136,22 +115,14 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 						continue
 					}
 					row.Title = result.Title
-					if result.SessionSummary != "" {
-						row.SessionSummary = result.SessionSummary
-					}
+					row.SessionSummary = orDefault(result.SessionSummary, row.SessionSummary)
+					row.ParentTitle = orDefault(result.ParentTitle, row.ParentTitle)
 					if len(result.Subagents) > 0 {
 						row.Subagents = result.Subagents
 					}
 					if result.Session != nil {
-						updatedSession = true
 						sCopy := *result.Session
-						row.Dataset, row.Session = result.Dataset, &sCopy
-						if result.Date != "" {
-							row.Date = result.Date
-						}
-					}
-					if result.ParentTitle != "" {
-						row.ParentTitle = result.ParentTitle
+						updatedSession, row.Dataset, row.Session, row.Date = true, result.Dataset, &sCopy, orDefault(result.Date, row.Date)
 					}
 					if result.ReadingState == "ready" {
 						row.ReadingState = "ready"
@@ -163,15 +134,13 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 			s.Items = kept
 			a.advanceRawRecallSessionIfNeeded(s)
 		})
-		// The catalog already supplies available recall counts. Revalidate them
-		// independently so a slow stats request cannot hold back readable text.
 		if err == nil && result.Kind == "知识" && hasControl {
 			statsCtx, statsCancel := context.WithTimeout(ctx, 2*time.Second)
 			stats, statsErr := control.knowledgeRecall(statsCtx, result)
 			statsCancel()
 			if statsErr == nil {
 				update(func() {
-					if valid() && s.Selected != nil && s.Selected.Key() == result.Key() {
+					if fence.valid(a, s) && s.Selected != nil && s.Selected.Key() == result.Key() {
 						s.Selected.RecallStats = stats
 					}
 				})
@@ -179,14 +148,15 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 		}
 	}()
 }
+
 func (a *App) source(s *pane) {
-	if s.Selected == nil || s.Selected.Source == "" && s.Selected.SourceDocument == "" {
+	if s.Selected == nil || (s.Selected.Source == "" && s.Selected.SourceDocument == "") {
 		return
 	}
 	original := *s.Selected
-	ctx, cancel, request, epoch, authEpoch := a.beginPaneRead(s, 45*time.Second)
-	s.Reading = true
-	s.ReadingSource = true
+	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
+	fence := a.captureReadFence(s, "")
+	s.Reading, s.ReadingSource = true, true
 	client := a.Client
 	control, hasControl := a.accessClient()
 	go func() {
@@ -194,33 +164,28 @@ func (a *App) source(s *pane) {
 		var i Item
 		var sessionPage *SessionHistoryPage
 		var err error
-		if original.SourceDocument != "" {
-			i, err = client.documentInfoByID(ctx, original.Dataset, original.SourceDocument)
-			if err == nil {
+		switch {
+		case original.SourceDocument != "":
+			if i, err = client.documentInfoByID(ctx, original.Dataset, original.SourceDocument); err == nil {
 				i, err = readDocumentItem(ctx, client, i)
 			}
-		} else if hasControl {
+		case hasControl:
 			target := Item{ID: original.Source, Dataset: original.Dataset, Kind: "会话", Session: &Session{ID: original.Source, Dataset: original.Dataset}}
-			page, fastErr := control.rawSessionHistory(ctx, target, 0, 0)
-			if fastErr == nil {
+			if page, fastErr := control.rawSessionHistory(ctx, target, 0, 0); fastErr == nil {
 				i, sessionPage = sessionItemFromHistoryPage(target, page)
 			} else if !shouldFallbackFromRawControlError(ctx, fastErr) {
 				err = fastErr
 			} else {
 				i, sessionPage, err = client.sourceWithHistory(ctx, original)
 			}
-		} else {
+		default:
 			i, sessionPage, err = client.sourceWithHistory(ctx, original)
 		}
 		a.Update(func() {
-			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.readRequest {
+			if !fence.valid(a, s) {
 				return
 			}
-			if !a.syncReadingIdentity() {
-				return
-			}
-			s.Reading = false
-			s.ReadingSource = false
+			s.Reading, s.ReadingSource = false, false
 			if err != nil {
 				if !readingAuthDenied(err) && original.Source != "" {
 					s.Error = "原文暂时无法读取：" + err.Error()
@@ -234,12 +199,8 @@ func (a *App) source(s *pane) {
 				}
 				return
 			}
-			// Stay in place on the current reading pane so the memory list
-			// remains visible and returning is one click. Users can still jump
-			// to the Raw Records tab via the action in the source context bar.
 			s.History = append(s.History, original)
-			s.Selected = &i
-			s.SubagentParent, s.SubagentParentPage = nil, nil
+			s.Selected, s.SubagentParent, s.SubagentParentPage = &i, nil, nil
 			s.SourcePage, s.SessionTools, s.SessionSubagents = sessionPage, subagentDefaultTools(i, sessionPage), false
 		})
 	}()

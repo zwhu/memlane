@@ -8,27 +8,13 @@ import (
 )
 
 const (
-	sp1               = kitui.Sp1
-	sp2               = kitui.Sp2
-	sp3               = kitui.Sp3
-	sp4               = kitui.Sp4
-	sp5               = kitui.Sp5
-	sp6               = kitui.Sp6
-	sp8               = kitui.Sp8
-	radius            = kitui.Radius
-	radiusSmall       = kitui.RadiusSmall
-	rowHeight2        = kitui.RowHeight2
-	fsBody            = kitui.FSBody
-	fsCaption         = kitui.FSCaption
-	fsFootnote        = kitui.FSFootnote
-	homeBody          = kitui.RoleBody
-	homeHeading       = kitui.RoleHeading
-	homeReadableMeta  = kitui.RoleReadableMeta
-	homeMeta          = kitui.RoleMeta
-	homeAction        = kitui.RoleAction
-	homeStatValue     = kitui.RoleStatValue
-	homeStatUnit      = kitui.RoleStatUnit
-	homeActivityTitle = kitui.RoleActivityTitle
+	sp1, sp2, sp3, sp4, sp5, sp6, sp8 = kitui.Sp1, kitui.Sp2, kitui.Sp3, kitui.Sp4, kitui.Sp5, kitui.Sp6, kitui.Sp8
+	radius, radiusSmall, rowHeight2   = kitui.Radius, kitui.RadiusSmall, kitui.RowHeight2
+	fsBody, fsCaption, fsFootnote     = kitui.FSBody, kitui.FSCaption, kitui.FSFootnote
+	homeBody, homeHeading, homeMeta   = kitui.RoleBody, kitui.RoleHeading, kitui.RoleMeta
+	homeReadableMeta, homeAction      = kitui.RoleReadableMeta, kitui.RoleAction
+	homeStatValue, homeStatUnit       = kitui.RoleStatValue, kitui.RoleStatUnit
+	homeActivityTitle                 = kitui.RoleActivityTitle
 )
 
 var defaultTokens = kitui.LightTokens()
@@ -63,28 +49,20 @@ func (a *Controller) staggerEnter(c *ui.Context, el ui.Element, key string, inde
 }
 
 func MiddleProjectName(name string) string {
-	r := []rune(name)
-	if len(r) <= 10 {
-		return name
+	if r := []rune(name); len(r) > 10 {
+		return string(r[:4]) + "…" + string(r[len(r)-5:])
 	}
-	return string(r[:4]) + "…" + string(r[len(r)-5:])
+	return name
 }
 
-func KnowledgePreview(title string) string {
-	// A source excerpt, not a newly inferred conclusion. Full text stays in
-	// the existing reader; no model call or stored-content rewrite is needed.
-	return strings.Join(strings.Fields(title), " ")
-}
+func KnowledgePreview(title string) string { return strings.Join(strings.Fields(title), " ") }
 
-// Static placeholders match the final row geometry without shifting layout on swap.
 func loadingRows(c *ui.Context, tok *kitui.Tokens, label string, compact bool) {
 	count, lines := 5, 2
 	if compact {
 		count, lines = 4, 1
 	}
-	ui.Column(c).FillWidth().Label(label).Padding(sp1, sp2).Children(func() {
-		kitui.SkeletonGroup(c, tok, count, lines, !compact, false)
-	})
+	ui.Column(c).FillWidth().Label(label).Padding(sp1, sp2).Children(func() { kitui.SkeletonGroup(c, tok, count, lines, !compact, false) })
 }
 
 func scrollFadeOver(bg ui.Color, scroll *ui.ScrollState) func(*ui.Painter, ui.Rect) {

@@ -60,27 +60,21 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 		}
 		lk := strings.ToLower(strings.TrimSpace(row.Kind))
 		if lk == "session" || lk == "raw_session" || lk == "会话" || (row.SessionID != "" && row.DocID == "" && row.DocumentID == "") {
-			if filter == "知识" {
-				continue
+			if filter != "知识" {
+				sess := Session{ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID, AgentKind: row.AgentKind, Started: row.StartedAt, Updated: row.LastActivityAt, IsSubagent: row.ParentSessionID != "", ParentSessionID: row.ParentSessionID, SubagentRole: row.SubagentRole, NestingDepth: row.NestingDepth}
+				add(Item{ID: row.SessionID, Dataset: row.DatasetID, Kind: "会话", Title: orDefault(row.Title, row.SessionID), Date: row.LastActivityAt, Session: &sess})
 			}
-			sess := Session{
-				ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID, AgentKind: row.AgentKind,
-				Started: row.StartedAt, Updated: row.LastActivityAt, IsSubagent: row.ParentSessionID != "",
-				ParentSessionID: row.ParentSessionID, SubagentRole: row.SubagentRole, NestingDepth: row.NestingDepth,
-			}
-			add(Item{ID: row.SessionID, Dataset: row.DatasetID, Kind: "会话", Title: orDefault(row.Title, row.SessionID), Date: row.LastActivityAt, Session: &sess})
 			continue
 		}
 		if catalogItemDocID(row.CatalogItem) == "" {
 			continue
 		}
-		item := catalogItemToItem(row.CatalogItem, "")
-		isKnowledge := item.Kind == "知识"
-		if (filter == "知识" && !isKnowledge) || (filter == "原始材料" && isKnowledge) {
+		catRow := row.CatalogItem
+		item := catalogItemToItem(catRow, "")
+		if (filter == "知识" && item.Kind != "知识") || (filter == "原始材料" && item.Kind == "知识") {
 			continue
 		}
-		if isKnowledge && row.Title != "" && readableName(row.Title) == "" {
-			catRow := row.CatalogItem
+		if item.Kind == "知识" && row.Title != "" && readableName(row.Title) == "" {
 			catRow.Title = ""
 			item = catalogItemToItem(catRow, "")
 		}
@@ -93,18 +87,14 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 		if hit.DocumentID == "" || hit.Snippet == "" {
 			continue
 		}
-		contentType := "原始材料片段"
+		kind := "原始材料片段"
 		if documentKnowledge(Document{Metadata: hit.Metadata}) {
-			contentType = "知识片段"
+			kind = "知识片段"
 		}
-		if (filter == "知识" && contentType != "知识片段") || (filter == "原始材料" && contentType == "知识片段") {
+		if (filter == "知识" && kind != "知识片段") || (filter == "原始材料" && kind == "知识片段") {
 			continue
 		}
-		item := Item{
-			ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: contentType, Title: orDefault(hit.Title, "检索片段"),
-			Body: hit.Snippet, Preview: hit.Snippet, SourceDocument: hit.DocumentID, BodyLoaded: true,
-			CommonCategory: commonCategory(Document{Metadata: hit.Metadata}),
-		}
+		item := Item{ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: kind, Title: orDefault(hit.Title, "检索片段"), Body: hit.Snippet, Preview: hit.Snippet, SourceDocument: hit.DocumentID, BodyLoaded: true, CommonCategory: commonCategory(Document{Metadata: hit.Metadata})}
 		item.Title = itemPresentation(item).DisplayTitle
 		add(item)
 	}

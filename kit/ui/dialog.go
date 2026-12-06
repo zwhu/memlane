@@ -1,8 +1,6 @@
 package ui
 
-import (
-	mygoui "github.com/egoist/mygo/ui"
-)
+import mygoui "github.com/egoist/mygo/ui"
 
 const (
 	DialogSmall float32 = 480
@@ -10,30 +8,23 @@ const (
 )
 
 // DialogOptions configures a V4 modal dialog built on top of mygoui.Modal.
-// Confirm/delete dialogs use DialogSmall (480); forms/details use DialogLarge (640).
-// Danger dialogs render a solid danger primary button and explicitly consume Enter as a no-op.
 type DialogOptions struct {
-	Key             string
-	Title           string
-	Width           float32
-	Label           string
-	Leading         func()
-	Body            func()
-	ScrollBody      bool
-	Hint            string
-	CancelText      string
-	ConfirmText     string
-	ConfirmLabel    string
-	CloseLabel      string
-	HideCancel      bool
-	HideConfirm     bool
-	Danger          bool
-	CancelDisabled  bool
-	ConfirmDisabled bool
-	Closable        *bool
-	ExtraFooter     func()
-	OnCancel        func()
-	OnConfirm       func()
+	Key, Title, Label, Hint                     string
+	Width                                       float32
+	Leading, Body, ExtraFooter                  func()
+	ScrollBody, HideCancel, HideConfirm, Danger bool
+	CancelText, ConfirmText, ConfirmLabel       string
+	CloseLabel                                  string
+	CancelDisabled, ConfirmDisabled             bool
+	Closable                                    *bool
+	OnCancel, OnConfirm                         func()
+}
+
+func strOr(v, fallback string) string {
+	if v != "" {
+		return v
+	}
+	return fallback
 }
 
 // Dialog renders a unified V4 modal dialog backed by mygoui.Modal.
@@ -41,31 +32,13 @@ func Dialog(c *mygoui.Context, tok *Tokens, open *bool, opts DialogOptions) mygo
 	if open == nil || !*open {
 		return mygoui.Element{}
 	}
-	key := opts.Key
-	if key == "" {
-		key = "v4-dialog-" + opts.Title
-	}
+	key, label := strOr(opts.Key, "v4-dialog-"+opts.Title), strOr(opts.Label, opts.Title)
+	cancelText, confirmText := strOr(opts.CancelText, "取消"), strOr(opts.ConfirmText, "确定")
 	width := opts.Width
 	if width <= 0 {
 		width = DialogSmall
 	}
-	closable := true
-	if opts.Closable != nil {
-		closable = *opts.Closable
-	}
-	cancelText := opts.CancelText
-	if cancelText == "" {
-		cancelText = "取消"
-	}
-	confirmText := opts.ConfirmText
-	if confirmText == "" {
-		confirmText = "确定"
-	}
-	label := opts.Label
-	if label == "" {
-		label = opts.Title
-	}
-
+	closable := opts.Closable == nil || *opts.Closable
 	handleCancel := func() {
 		if !closable || opts.CancelDisabled {
 			return
@@ -76,22 +49,14 @@ func Dialog(c *mygoui.Context, tok *Tokens, open *bool, opts DialogOptions) mygo
 		}
 	}
 	handleConfirm := func() {
-		if opts.ConfirmDisabled {
-			return
-		}
-		if opts.OnConfirm != nil {
+		if !opts.ConfirmDisabled && opts.OnConfirm != nil {
 			opts.OnConfirm()
 		}
 	}
-
 	_, winH := c.Size()
-	maxBodyH := winH - 220
-	if maxBodyH < 180 {
-		maxBodyH = 180
-	}
+	maxBodyH := max(float32(180), winH-220)
 
 	modal := mygoui.Modal(c.Key(key), open, func() {
-		// Header
 		if opts.Title != "" || opts.Leading != nil || closable {
 			mygoui.Row(c).FillWidth().Padding(Sp4, Sp5, Sp3, Sp5).Gap(Sp2).AlignItems(mygoui.Center).
 				BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
@@ -104,11 +69,7 @@ func Dialog(c *mygoui.Context, tok *Tokens, open *bool, opts DialogOptions) mygo
 					mygoui.Spacer(c)
 				}
 				if closable {
-					closeLbl := opts.CloseLabel
-					if closeLbl == "" {
-						closeLbl = "关闭" + opts.Title
-					}
-					closeBtn := mygoui.ButtonBase(c.Key(key+"-close")).Role(mygoui.RoleButton).Label(closeLbl).
+					closeBtn := mygoui.ButtonBase(c.Key(key+"-close")).Role(mygoui.RoleButton).Label(strOr(opts.CloseLabel, "关闭"+opts.Title)).
 						Cursor(mygoui.CursorPointer).Size(28, 28).Radius(Radius).BorderWidth(0).
 						AlignItems(mygoui.Center).Justify(mygoui.Center).Shrink(0).Disabled(opts.CancelDisabled)
 					closeBtn.Background(HoverColor(closeBtn, "dlg-close-bg", mygoui.Transparent, tok.Hover))
@@ -117,27 +78,19 @@ func Dialog(c *mygoui.Context, tok *Tokens, open *bool, opts DialogOptions) mygo
 					if closeBtn.Hovered() {
 						icoCol = tok.Text1
 					}
-					closeBtn.Children(func() {
-						mygoui.Icon(c, IconClose).FontSize(14).TextColor(icoCol)
-					}).OnClick(handleCancel)
+					closeBtn.Children(func() { mygoui.Icon(c, IconClose).FontSize(14).TextColor(icoCol) }).OnClick(handleCancel)
 				}
 			})
 		}
-
-		// Body
 		if opts.Body != nil {
+			body := func() { mygoui.Column(c).FillWidth().Padding(Sp4, Sp5).Gap(Sp3).Children(opts.Body) }
 			if opts.ScrollBody {
-				mygoui.Scroll(c.Key(key + "-scroll")).FillWidth().MaxHeight(maxBodyH).Children(func() {
-					mygoui.Column(c).FillWidth().Padding(Sp4, Sp5).Gap(Sp3).Children(opts.Body)
-				})
+				mygoui.Scroll(c.Key(key + "-scroll")).FillWidth().MaxHeight(maxBodyH).Children(body)
 			} else {
-				mygoui.Column(c).FillWidth().Padding(Sp4, Sp5).Gap(Sp3).Children(opts.Body)
+				body()
 			}
 		}
-
-		// Footer
-		showFooter := !opts.HideCancel || !opts.HideConfirm || opts.Hint != "" || opts.ExtraFooter != nil
-		if showFooter {
+		if !opts.HideCancel || !opts.HideConfirm || opts.Hint != "" || opts.ExtraFooter != nil {
 			mygoui.Row(c).FillWidth().Padding(Sp3, Sp5).Gap(Sp2).AlignItems(mygoui.Center).
 				BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
 				if opts.Hint != "" {
@@ -152,16 +105,16 @@ func Dialog(c *mygoui.Context, tok *Tokens, open *bool, opts DialogOptions) mygo
 					opts.ExtraFooter()
 				}
 				if !opts.HideConfirm {
-					var confirmBtn mygoui.Element
+					var btn mygoui.Element
 					if opts.Danger {
-						confirmBtn = DangerButton(c, tok, confirmText, handleConfirm)
+						btn = DangerButton(c, tok, confirmText, handleConfirm)
 					} else {
-						confirmBtn = PrimaryButton(c, tok, confirmText, handleConfirm)
+						btn = PrimaryButton(c, tok, confirmText, handleConfirm)
 					}
 					if opts.ConfirmLabel != "" {
-						confirmBtn.Label(opts.ConfirmLabel)
+						btn.Label(opts.ConfirmLabel)
 					}
-					confirmBtn.Disabled(opts.ConfirmDisabled)
+					btn.Disabled(opts.ConfirmDisabled)
 				}
 			})
 		}
@@ -170,7 +123,6 @@ func Dialog(c *mygoui.Context, tok *Tokens, open *bool, opts DialogOptions) mygo
 	if label != "" {
 		modal.Label(label)
 	}
-
 	if modal.Dismissed() {
 		if !closable || opts.CancelDisabled {
 			*open = true
@@ -182,6 +134,5 @@ func Dialog(c *mygoui.Context, tok *Tokens, open *bool, opts DialogOptions) mygo
 	} else if !opts.HideConfirm && !opts.ConfirmDisabled && opts.OnConfirm != nil && modal.Shortcut(0, mygoui.KeyEnter) {
 		handleConfirm()
 	}
-
 	return modal
 }

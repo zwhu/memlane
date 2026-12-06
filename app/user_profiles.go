@@ -23,12 +23,10 @@ var (
 )
 
 func (a *App) selectedUserProfile() (userProfile, bool) { return a.userProfiles.SelectedProfile() }
-
 func profileController(control ProjectControlClient) (reading.ProfilesController, error) {
 	client, err := newAppAPIClient(control)
 	return reading.ProfilesController{Client: client}, err
 }
-
 func (a *App) handleProfileAuthError(err error) {
 	if reading.Status(err, 401, 403) || settings.IsControlAuthDenied(err) {
 		appShellAdapter{a}.InvalidateReading()
@@ -42,9 +40,7 @@ func (a *App) refreshUserProfiles() {
 		return
 	}
 	s.Loading, s.Next = true, time.Now().Add(4*time.Second)
-	if s.RefreshCancel != nil {
-		s.RefreshCancel()
-	}
+	cancelPaneCtx(&s.RefreshCancel)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	s.RefreshCancel = cancel
 	authEpoch := a.authEpoch
@@ -103,11 +99,9 @@ func (a *App) readUserProfile() {
 		return
 	}
 	s.ReadGeneration++
-	generation, selected, authEpoch := s.ReadGeneration, p.ID, a.authEpoch
+	gen, selected, authEpoch := s.ReadGeneration, p.ID, a.authEpoch
 	s.Reading = true
-	if s.ReadCancel != nil {
-		s.ReadCancel()
-	}
+	cancelPaneCtx(&s.ReadCancel)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	s.ReadCancel = cancel
 	go func() {
@@ -119,7 +113,7 @@ func (a *App) readUserProfile() {
 			profile, body, err = controller.Get(ctx, selected)
 		}
 		a.Update(func() {
-			if generation != s.ReadGeneration || selected != s.Selected || authEpoch != a.authEpoch {
+			if gen != s.ReadGeneration || selected != s.Selected || authEpoch != a.authEpoch {
 				return
 			}
 			s.ReadCancel, s.Reading = nil, false
@@ -163,7 +157,6 @@ func (a *App) userProfileAction(p userProfile, action, body string) {
 	operation, authEpoch := "ui-"+rand.Text(), a.authEpoch
 	s.Busy, s.Message = true, ""
 	if action == "generate" || action == "import" {
-		// Both endpoints own their operation journal. A save must be allowed to finish.
 		hc := newHTTPClient(control.HTTP, 0)
 		hc.Timeout = 0
 		control.HTTP = hc
@@ -181,10 +174,7 @@ func (a *App) userProfileAction(p userProfile, action, body string) {
 			if err != nil {
 				a.handleProfileAuthError(err)
 				s.Message = "操作未确认，正在核对结果"
-				a.refreshUserProfiles()
-				return
-			}
-			if action == "import" {
+			} else if action == "import" {
 				s.Open = false
 			} else if action == "delete" {
 				a.clearUserProfileBody("", "")

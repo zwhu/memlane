@@ -23,35 +23,24 @@ type projectReadingState struct {
 }
 
 type readingLocation struct {
-	Page, Kind, ProjectID string
-	Index                 int
-	FromOverview          bool
-	Floors                map[*pane]int
-	SettingsParent        *readingLocation
-	SettingsProject       string
-	FeedDetail            bool
-	SearchOrigin          *readingLocation
-	SearchAnchor          *Item
-	SearchIdentity        string
+	Page, Kind, ProjectID, SettingsProject, SearchIdentity string
+	Index                                                  int
+	FromOverview, FeedDetail                               bool
+	Floors                                                 map[*pane]int
+	SettingsParent, SearchOrigin                           *readingLocation
+	SearchAnchor                                           *Item
 }
 
 func (a *App) readingLocation() *readingLocation {
 	p, _ := a.current()
-	location := &readingLocation{
-		Page: a.page, Kind: a.kind, ProjectID: p.ID, Index: a.project,
-		FromOverview: a.fromOverview, Floors: a.overviewSourceFloor,
-		FeedDetail: a.state().Knowledge.Detail,
-	}
+	loc := &readingLocation{Page: a.page, Kind: a.kind, ProjectID: p.ID, Index: a.project, FromOverview: a.fromOverview, Floors: a.overviewSourceFloor, FeedDetail: a.state().Knowledge.Detail}
 	if a.hasSearchOriginFor(a.state()) {
-		location.SearchOrigin, location.SearchAnchor, location.SearchIdentity = a.searchOrigin, a.searchAnchor, a.readingIdentity
+		loc.SearchOrigin, loc.SearchAnchor, loc.SearchIdentity = a.searchOrigin, a.searchAnchor, a.readingIdentity
 	}
-	if a.page == "设置" {
-		location.SettingsParent = a.settingsOrigin
-		if a.settingsOrigin != nil {
-			location.SettingsProject = a.access.OpenProject
-		}
+	if a.page == "设置" && a.settingsOrigin != nil {
+		loc.SettingsParent, loc.SettingsProject = a.settingsOrigin, a.access.OpenProject
 	}
-	return location
+	return loc
 }
 
 func (a *App) restoreReadingLocation(v *readingLocation) {
@@ -105,46 +94,46 @@ func (a *App) projectHeader(c *ui.Context) {
 	appToolbar(c, "页面工具栏", func() {
 		var back func()
 		label := "返回总览"
-		if a.hasSearchOriginFor(a.state()) {
-			if len(a.state().History) > 0 {
-				back, label = func() { a.returnFromSource(a.state()) }, "返回搜索结果"
-			} else {
-				back, label = a.returnToSearch, "返回搜索"
-			}
-		} else if (a.page == "知识" || a.page == "通用知识") && len(a.state().History) > a.overviewSourceFloor[a.state()] {
+		switch {
+		case a.hasSearchOriginFor(a.state()) && len(a.state().History) > 0:
+			back, label = func() { a.returnFromSource(a.state()) }, "返回搜索结果"
+		case a.hasSearchOriginFor(a.state()):
+			back, label = a.returnToSearch, "返回搜索"
+		case (a.page == "知识" || a.page == "通用知识") && len(a.state().History) > a.overviewSourceFloor[a.state()]:
 			back, label = func() { a.returnFromSource(a.state()) }, "返回记忆"
-		} else if a.searchPane == a.state() && a.searchAnchor != nil {
+		case a.searchPane == a.state() && a.searchAnchor != nil:
 			back = a.returnToOverview
-		} else if (a.page == "设置" || (a.page == "知识" && a.kind == "管理")) && a.settingsOrigin != nil && a.settingsOrigin.Page != "知识" {
-			back, label = func() { v := a.settingsOrigin; a.restoreReadingLocation(v) }, "返回项目"
-			switch a.settingsOrigin.Page {
-			case "通用知识", "总览", "设置":
-				label = "返回" + memoryKindLabel(a.settingsOrigin.Page)
+		case (a.page == "设置" || (a.page == "知识" && a.kind == "管理")) && a.settingsOrigin != nil && a.settingsOrigin.Page != "知识":
+			back, label = func() { a.restoreReadingLocation(a.settingsOrigin) }, "返回项目"
+			if p := a.settingsOrigin.Page; p == "通用知识" || p == "总览" || p == "设置" {
+				label = "返回" + memoryKindLabel(p)
 			}
 		}
 		if back != nil {
 			readingAction(c, label, readingBack, back)
 		}
-		switch {
-		case a.page == "总览":
-			homeText(c, "总览", homeTopTitle).SingleLine()
-		case a.page == "通用知识":
-			ui.Icon(c, kitui.IconCommon).FontSize(16).TextColor(tok.Text2).Shrink(0)
-			homeText(c, "通用记忆", homeTopTitle).SingleLine()
-		case a.page == "用户画像":
-			ui.Icon(c, kitui.IconProfile).FontSize(16).TextColor(tok.Text2).Shrink(0)
-			homeText(c, "用户画像", homeTopTitle).SingleLine()
-		case a.page == "设置":
+		headerTitle := func(icon *ui.SVG, title string) {
+			if icon != nil {
+				ui.Icon(c, icon).FontSize(16).TextColor(tok.Text2).Shrink(0)
+			}
+			homeText(c, title, homeTopTitle).SingleLine()
+		}
+		switch a.page {
+		case "总览":
+			headerTitle(nil, "总览")
+		case "通用知识":
+			headerTitle(kitui.IconCommon, "通用记忆")
+		case "用户画像":
+			headerTitle(kitui.IconProfile, "用户画像")
+		case "设置":
 			title := "设置"
 			if a.settingsOrigin != nil {
 				title = "项目设置"
 			}
-			ui.Icon(c, kitui.IconSettings).FontSize(16).TextColor(tok.Text2).Shrink(0)
-			homeText(c, title, homeTopTitle).SingleLine()
-		case a.page == "知识" || a.page == "图谱":
+			headerTitle(kitui.IconSettings, title)
+		case "知识", "图谱":
 			if p, ok := a.current(); ok {
-				ui.Icon(c, kitui.IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
-				homeText(c, p.Name, homeTopTitle).SingleLine()
+				headerTitle(kitui.IconFolder, p.Name)
 				if p.Path != "" {
 					homeText(c, p.Path, homeMeta).SingleLine().MaxLines(1).MinWidth(0)
 				}
@@ -155,9 +144,8 @@ func (a *App) projectHeader(c *ui.Context) {
 			var anchor ui.Element
 			ui.Row(c).AlignItems(ui.Center).Gap(sp2).Shrink(0).Children(func() {
 				if a.Config.ProjectControl != nil && a.access.Loaded {
-					if label := a.settingsController.CommonAccessLabel(); label != "" {
-						kitui.SmallButton(c, &tok.Tokens, label, nil, func() { a.commonPage.MenuOpen = !a.commonPage.MenuOpen }).
-							Tooltip("按 Agent 设置通用记忆的只读访问权限")
+					if lbl := a.settingsController.CommonAccessLabel(); lbl != "" {
+						kitui.SmallButton(c, &tok.Tokens, lbl, nil, func() { a.commonPage.MenuOpen = !a.commonPage.MenuOpen }).Tooltip("按 Agent 设置通用记忆的只读访问权限")
 					}
 				}
 				anchor = readingAction(c, "通用记忆菜单", readingMore, func() { a.commonPage.MenuOpen = !a.commonPage.MenuOpen })
@@ -188,7 +176,7 @@ func (a *App) projectNavigation(c *ui.Context) {
 }
 
 func (a *App) projectTabs(c *ui.Context) {
-	labels, selected := []string{"记忆", "遗忘盒子", "原始记录", "图谱", "管理"}, 0
+	selected := 0
 	switch {
 	case a.page == "图谱":
 		selected = 3
@@ -199,7 +187,7 @@ func (a *App) projectTabs(c *ui.Context) {
 	case a.kind != "知识":
 		selected = 2
 	}
-	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, labels, func() {
+	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, []string{"记忆", "遗忘盒子", "原始记录", "图谱", "管理"}, func() {
 		a.projectUI.InfoOpen = false
 		switch selected {
 		case 0:
@@ -235,13 +223,10 @@ func (a *App) projectReading(c *ui.Context) {
 		return
 	}
 	kitui.SplitReadingShell(c, &tok.Tokens, kitui.ReadingPaneOptions{
-		Key:         "project-reading-split",
-		ListWidth:   &a.layout.ProjectListWidth,
-		ListPaneKey: "raw-list-pane",
-		ListHeader:  func() { a.projectNavigation(c) },
+		Key: "project-reading-split", ListWidth: &a.layout.ProjectListWidth, ListPaneKey: "raw-list-pane",
+		ListHeader: func() { a.projectNavigation(c) },
 		ListBody: func() {
-			bodyKey := fmt.Sprintf("raw-list-body-%d", a.motionRuns.rawPage)
-			body := ui.Column(c.Key(bodyKey)).Grow(1).MinHeight(0).FillWidth()
+			body := ui.Column(c.Key(fmt.Sprintf("raw-list-body-%d", a.motionRuns.rawPage))).Grow(1).MinHeight(0).FillWidth()
 			a.poseEnter.PageEnter(c, body, "raw-list-body", a.motionRuns.rawPage)
 			body.Children(func() {
 				ui.Column(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).Shrink(0).Children(func() {
@@ -253,11 +238,7 @@ func (a *App) projectReading(c *ui.Context) {
 							selected = 2
 						}
 						kitui.Segmented(c, &tok.Tokens, "raw-kind-seg", "原始记录筛选", &selected, labels, func() {
-							kind := labels[selected]
-							if selected == 0 {
-								kind = "原始记录"
-							}
-							a.switchProjectKind(kind)
+							a.switchProjectKind([]string{"原始记录", "会话", "文档"}[selected])
 						})
 						ui.Spacer(c)
 						kitui.RefreshAction(c, &tok.Tokens, "刷新列表", func() { a.load(s) })
@@ -290,8 +271,7 @@ func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 	if recall.UnavailableOnly {
 		title = "本次召回的原始问答已清除或暂不可用"
 	}
-	ui.Column(c.Key("raw-recall-banner")).FillWidth().Shrink(0).Padding(sp2, sp3).
-		Radius(radius).Background(tok.AccentSofter).Gap(sp1).Children(func() {
+	ui.Column(c.Key("raw-recall-banner")).FillWidth().Shrink(0).Padding(sp2, sp3).Radius(radius).Background(tok.AccentSofter).Gap(sp1).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			ui.Icon(c, kitui.IconRecall).FontSize(fsBody).TextColor(tok.Accent).Shrink(0)
 			ui.Text(c, title).Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Accent).MinWidth(0).MaxLines(2)
@@ -301,9 +281,7 @@ func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 		})
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			if count := len(recall.Sessions); count > 1 {
-				kitui.TextButton(c, &tok.Tokens, fmt.Sprintf("切换会话 (%d/%d)", recall.SessionIndex+1, count), func() {
-					a.openRawRecallSession(s, (recall.SessionIndex+1)%count)
-				})
+				kitui.TextButton(c, &tok.Tokens, fmt.Sprintf("切换会话 (%d/%d)", recall.SessionIndex+1, count), func() { a.openRawRecallSession(s, (recall.SessionIndex+1)%count) })
 			}
 			ui.Spacer(c)
 			kitui.TextButton(c, &tok.Tokens, "返回动态", func() { a.navigate("总览", 0) })

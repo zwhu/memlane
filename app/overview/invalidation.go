@@ -1,6 +1,10 @@
 package overview
 
-import "github.com/zwhu/memlane/app/api"
+import (
+	"slices"
+
+	"github.com/zwhu/memlane/app/api"
+)
 
 func failureDetailMatchesDataset(detail *FailureDetail, dataset string) (matched, known bool) {
 	if detail == nil {
@@ -30,19 +34,8 @@ func overviewEventMatchesDataset(ev Event, dataset string) bool {
 	if dataset == "" || api.SameDataset(ev.Record.Dataset, dataset) {
 		return true
 	}
-	for _, f := range ev.Failures {
-		if api.SameDataset(f.Dataset, dataset) {
-			return true
-		}
-	}
-	if ev.Recall != nil {
-		for _, hit := range ev.Recall.Hits {
-			if api.SameDataset(hit.Dataset, dataset) {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(ev.Failures, func(f ActivityRow) bool { return api.SameDataset(f.Dataset, dataset) }) ||
+		(ev.Recall != nil && slices.ContainsFunc(ev.Recall.Hits, func(h RecallHit) bool { return api.SameDataset(h.Dataset, dataset) }))
 }
 
 func filterEventsByDataset(events []Event, dataset string, onCheck func(Event)) []Event {
@@ -58,24 +51,13 @@ func filterEventsByDataset(events []Event, dataset string, onCheck func(Event)) 
 			continue
 		}
 		if len(ev.Failures) > 0 {
-			var fs []ActivityRow
-			for _, f := range ev.Failures {
-				if !api.SameDataset(f.Dataset, dataset) {
-					fs = append(fs, f)
-				}
-			}
-			if len(fs) == 0 {
+			ev.Failures = slices.DeleteFunc(slices.Clone(ev.Failures), func(f ActivityRow) bool { return api.SameDataset(f.Dataset, dataset) })
+			if len(ev.Failures) == 0 {
 				continue
 			}
-			ev.Failures = fs
 		}
 		if ev.Recall != nil {
-			var hits []RecallHit
-			for _, h := range ev.Recall.Hits {
-				if !api.SameDataset(h.Dataset, dataset) {
-					hits = append(hits, h)
-				}
-			}
+			hits := slices.DeleteFunc(slices.Clone(ev.Recall.Hits), func(h RecallHit) bool { return api.SameDataset(h.Dataset, dataset) })
 			if len(hits) == 0 {
 				continue
 			}
@@ -92,8 +74,7 @@ func (a *Controller) Invalidate(dataset string) {
 	v := a.State
 	v.SnapshotVersion++
 	a.CancelAll()
-	v.GroupedEvents = nil
-	v.Loaded, v.RawLoaded, v.V2DayBuckets, v.V2TotalKnowledge = false, false, nil, 0
+	v.GroupedEvents, v.Loaded, v.RawLoaded, v.V2DayBuckets, v.V2TotalKnowledge = nil, false, false, nil, 0
 	if dataset == "" {
 		v.ScopeKey, v.ExpandedEvent, v.ExpandedReport, v.ExpandedDetail, v.CopiedEvent = "", "", "", nil, ""
 		v.Error, v.ActivityError, v.HistoryError, v.RecallError = "", "", "", ""
@@ -104,9 +85,7 @@ func (a *Controller) Invalidate(dataset string) {
 		v.Events = filterEventsByDataset(v.Events, dataset, func(ev Event) {
 			if ev.Key != "" && ev.Key == v.ExpandedEvent {
 				expandedFound = true
-				if overviewEventMatchesDataset(ev, dataset) {
-					expandedMatched = true
-				}
+				expandedMatched = expandedMatched || overviewEventMatchesDataset(ev, dataset)
 			}
 		})
 		detailMatched, detailKnown := failureDetailMatchesDataset(v.ExpandedDetail, dataset)
@@ -116,13 +95,9 @@ func (a *Controller) Invalidate(dataset string) {
 		v.History = filterEventsByDataset(v.History, dataset, nil)
 	}
 	if a.WithdrawItem == nil {
-		var kept []Item
-		for _, item := range v.Snapshot.Knowledge {
-			if dataset != "" && !api.SameDataset(item.Dataset, dataset) {
-				kept = append(kept, item)
-			}
-		}
-		v.Snapshot.Knowledge = kept
+		v.Snapshot.Knowledge = slices.DeleteFunc(slices.Clone(v.Snapshot.Knowledge), func(item Item) bool {
+			return dataset == "" || api.SameDataset(item.Dataset, dataset)
+		})
 		return
 	}
 	for n, i := range v.Snapshot.Knowledge {

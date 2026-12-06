@@ -33,9 +33,13 @@ var categoryLabelToLessonType = map[string]string{
 func isControlInvalidCursor(err error) bool {
 	return reading.InvalidCursor(err) || settings.IsControlErrorCode(err, http.StatusBadRequest, "invalid_cursor")
 }
-
 func isControlNotFound(err error) bool {
 	return settings.IsControlErrorCode(err, http.StatusNotFound, "") || reading.Status(err, http.StatusNotFound)
+}
+func catalogItemDocID(row api.CatalogItem) string { return orDefault(row.DocID, row.DocumentID) }
+func shouldFallbackFromRawControlError(ctx context.Context, err error) bool {
+	var ce *ControlResponseError
+	return err != nil && ctx.Err() == nil && !(errors.As(err, &ce) && (ce.Status == 401 || ce.Status == 403 || ce.Status >= 500))
 }
 
 func withAPIClient[T any](c ProjectControlClient, fn func(*api.Client) (T, error)) (T, error) {
@@ -59,64 +63,80 @@ func withControlDecode[T any](c ProjectControlClient, fn func(*api.Client, *T) e
 func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, error) {
 	return withControlDecode(c, func(cl *api.Client, out *AccessDirectory) error { return cl.ControlProjects(ctx, out) })
 }
-
 func (c ProjectControlClient) create(ctx context.Context, rev int64, name, ws, ds string, access map[string]string) (AccessProject, error) {
 	return withControlDecode(c, func(cl *api.Client, out *AccessProject) error {
 		return cl.ControlCreateProject(ctx, rev, name, ws, ds, access, out)
 	})
 }
-
 func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
 	return withAPIClient(c, func(cl *api.Client) ([]DiscoveredWorkspace, error) { return cl.DiscoveredWorkspaces(ctx) })
 }
-
 func (c ProjectControlClient) rename(ctx context.Context, rev int64, project, name string) (AccessProject, error) {
 	return withControlDecode(c, func(cl *api.Client, out *AccessProject) error {
 		return cl.ControlRenameProject(ctx, rev, project, name, out)
 	})
 }
-
-func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, sort, category, agent, event string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
-	opts.ProjectID, opts.Sort, opts.Category, opts.RecallAgentID, opts.RecallEventID, opts.Limit = project, sort, category, agent, event, limit
-	return reading.FetchKnowledgePage(ctx, opts, func(ctx context.Context, o api.KnowledgePageOptions) (api.KnowledgePage, error) {
-		return withAPIClient(c, func(cl *api.Client) (api.KnowledgePage, error) {
-			return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: cl}}).List(ctx, o)
-		})
-	})
-}
-
 func (c ProjectControlClient) commonPage(ctx context.Context, _, category string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
 	opts.CommonCategory, opts.Limit = category, limit
 	return withAPIClient(c, func(cl *api.Client) (api.KnowledgePage, error) {
-		return (reading.CommonController{Client: cl}).List(ctx, opts)
+		return reading.FetchKnowledgePage(ctx, opts, cl.ListCommonMemory)
 	})
 }
-
+func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, sortMode, category, agent, event string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
+	opts.ProjectID, opts.Sort, opts.Category, opts.RecallAgentID, opts.RecallEventID, opts.Limit = project, sortMode, category, agent, event, limit
+	return withAPIClient(c, func(cl *api.Client) (api.KnowledgePage, error) {
+		return reading.FetchKnowledgePage(ctx, opts, cl.ListKnowledge)
+	})
+}
 func (c ProjectControlClient) readingBody(ctx context.Context, dataset, id string) (api.DocumentBody, error) {
 	return withAPIClient(c, func(cl *api.Client) (api.DocumentBody, error) {
-		return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: cl}}).Body(ctx, dataset, id)
+		body, err := cl.GetKnowledgeDocumentBody(ctx, dataset, id)
+		if err == nil {
+			err = reading.ValidateBody(dataset, id, body.DatasetID, body.DocumentID, &body.Content)
+		}
+		return body, err
 	})
 }
-
 func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor string) (api.RawRecordsPage, error) {
-	return withAPIClient(c, func(cl *api.Client) (api.RawRecordsPage, error) {
-		return (reading.RawRecordsController{Client: cl}).Page(ctx, "", api.RawRecordsOptions{ProjectID: project, Kind: kind, Cursor: cursor})
-	})
+	opts := api.RawRecordsOptions{ProjectID: project, Kind: reading.RawKind(kind), Cursor: cursor, Limit: reading.RawBatchSize}
+	return withAPIClient(c, func(cl *api.Client) (api.RawRecordsPage, error) { return cl.ListRawRecords(ctx, opts) })
 }
-
 func (c ProjectControlClient) rawChildren(ctx context.Context, project, _, session, user, agent, cursor string) (api.RawRecordsPage, error) {
+	opts := api.RawRecordsOptions{ProjectID: project, Kind: "session", UserID: user, AgentID: agent, Cursor: cursor, Limit: reading.RawBatchSize}
 	return withAPIClient(c, func(cl *api.Client) (api.RawRecordsPage, error) {
-		return (reading.RawRecordsController{Client: cl}).Page(ctx, session, api.RawRecordsOptions{ProjectID: project, UserID: user, AgentID: agent, Cursor: cursor})
+		return cl.ListSessionChildren(ctx, project, session, opts)
 	})
 }
-
 func (c ProjectControlClient) readingSourceSession(ctx context.Context, dataset, session, user string) (Session, error) {
-	row, err := withAPIClient(c, func(cl *api.Client) (api.RawItem, error) {
-		return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: cl}}).SourceSession(ctx, dataset, session, user)
-	})
+	row, err := withAPIClient(c, func(cl *api.Client) (api.RawItem, error) { return cl.GetSession(ctx, dataset, session, user) })
 	return rawSessionFromAPI(row).Session, err
 }
-
+func (c ProjectControlClient) extractRawSessionQA(ctx context.Context, projectID string, item Item, archiveID string) error {
+	_, err := withAPIClient(c, func(cl *api.Client) (struct{}, error) {
+		return struct{}{}, cl.ExtractRawSessionQA(ctx, projectID, item.ID, item.Session.Agent, item.Session.User, archiveID)
+	})
+	return err
+}
+func (c ProjectControlClient) deleteRawSession(ctx context.Context, projectID string, item Item) (string, error) {
+	return withAPIClient(c, func(cl *api.Client) (string, error) {
+		return cl.RawSessionCleanup(ctx, http.MethodDelete, projectID, item.ID, item.Dataset, item.Session.Agent, item.Session.User)
+	})
+}
+func (c ProjectControlClient) rawSessionCleanupStatus(ctx context.Context, projectID string, item Item) (string, error) {
+	return withAPIClient(c, func(cl *api.Client) (string, error) {
+		return cl.RawSessionCleanup(ctx, http.MethodGet, projectID, item.ID, item.Dataset, item.Session.Agent, item.Session.User)
+	})
+}
+func (c ProjectControlClient) fullSessionMessage(ctx context.Context, item Item, id, kind string) (json.RawMessage, error) {
+	return withAPIClient(c, func(cl *api.Client) (json.RawMessage, error) {
+		return cl.FullSessionMessage(ctx, item.Dataset, item.ID, item.Session.User, item.Session.Agent, kind, id)
+	})
+}
+func (c ProjectControlClient) overviewBootstrap(ctx context.Context, days, recentLimit, activityLimit, recallLimit int) (overviewBootstrapResponse, error) {
+	return withControlDecode(c, func(cl *api.Client, out *overviewBootstrapResponse) error {
+		return cl.ControlOverviewBootstrap(ctx, days, recentLimit, activityLimit, recallLimit, out)
+	})
+}
 func (c ProjectControlClient) rawSessionHistory(ctx context.Context, item Item, qa, trace int, snapshots ...string) (SessionHistoryPage, error) {
 	if item.Session == nil || item.Dataset == "" || item.ID == "" || qa < 0 || trace < 0 {
 		return SessionHistoryPage{}, fmt.Errorf("来源会话身份无效")
@@ -131,38 +151,13 @@ func (c ProjectControlClient) rawSessionHistory(ctx context.Context, item Item, 
 	page, err := withControlDecode(c, func(cl *api.Client, out *SessionHistoryPage) error {
 		return cl.ControlSessionHistory(ctx, item.Dataset, item.ID, item.Session.User, agent, snap, qa, trace, 20, out)
 	})
-	if err != nil {
-		return page, err
+	if err == nil {
+		err = validateSessionHistoryPage(page, item.Dataset, item.ID, item.Session.User, qa, trace)
 	}
-	if err := validateSessionHistoryPage(page, item.Dataset, item.ID, item.Session.User, qa, trace); err != nil {
+	if err != nil {
 		return SessionHistoryPage{}, err
 	}
 	return page, nil
-}
-
-func (c ProjectControlClient) extractRawSessionQA(ctx context.Context, projectID string, item Item, archiveID string) error {
-	_, err := withAPIClient(c, func(cl *api.Client) (struct{}, error) {
-		return struct{}{}, cl.ExtractRawSessionQA(ctx, projectID, item.ID, item.Session.Agent, item.Session.User, archiveID)
-	})
-	return err
-}
-
-func (c ProjectControlClient) deleteRawSession(ctx context.Context, projectID string, item Item) (string, error) {
-	return withAPIClient(c, func(cl *api.Client) (string, error) {
-		return cl.RawSessionCleanup(ctx, http.MethodDelete, projectID, item.ID, item.Dataset, item.Session.Agent, item.Session.User)
-	})
-}
-
-func (c ProjectControlClient) rawSessionCleanupStatus(ctx context.Context, projectID string, item Item) (string, error) {
-	return withAPIClient(c, func(cl *api.Client) (string, error) {
-		return cl.RawSessionCleanup(ctx, http.MethodGet, projectID, item.ID, item.Dataset, item.Session.Agent, item.Session.User)
-	})
-}
-
-func (c ProjectControlClient) fullSessionMessage(ctx context.Context, item Item, id, kind string) (json.RawMessage, error) {
-	return withAPIClient(c, func(cl *api.Client) (json.RawMessage, error) {
-		return cl.FullSessionMessage(ctx, item.Dataset, item.ID, item.Session.User, item.Session.Agent, kind, id)
-	})
 }
 
 type rawSessionEntry struct {
@@ -190,21 +185,27 @@ func rawSessionFromAPI(row api.RawItem) rawSessionEntry {
 
 func rawSessionEntryToItem(dataset string, entry rawSessionEntry, cacheReady bool) Item {
 	sess := entry.Session
-	if sess.Dataset == "" {
-		sess.Dataset = dataset
-	}
-	title, summary, readingState := entry.ID, "", ""
+	sess.Dataset = orDefault(sess.Dataset, dataset)
+	title, summary, state := entry.ID, "", ""
 	if cacheReady {
-		readingState = "ready"
-		summary = sessionCoverage(SessionDetail{Count: entry.MsgCount, ToolCount: entry.ToolCalls})
+		state, summary = "ready", sessionCoverage(SessionDetail{Count: entry.MsgCount, ToolCount: entry.ToolCalls})
 	}
 	if (cacheReady || entry.HostNamed) && strings.TrimSpace(entry.Label) != "" {
 		title = sessionLabelTitle(entry.Label, entry.HostNamed)
 	}
-	return Item{
-		ID: entry.ID, Dataset: sess.Dataset, Kind: "会话", Title: title,
-		SessionSummary: summary, Date: entry.Updated, Session: &sess, ReadingState: readingState,
+	return Item{ID: entry.ID, Dataset: sess.Dataset, Kind: "会话", Title: title, SessionSummary: summary, Date: entry.Updated, Session: &sess, ReadingState: state}
+}
+
+func mapRawSubagents(dataset, parentTitle string, rows []api.RawItem) []Item {
+	out := make([]Item, 0, len(rows))
+	for _, raw := range rows {
+		if entry := rawSessionFromAPI(raw); entry.ID != "" {
+			child := rawSessionEntryToItem(dataset, entry, true)
+			child.ParentTitle = parentTitle
+			out = append(out, child)
+		}
 	}
+	return out
 }
 
 func rawSessionEntriesToItems(dataset string, entries []rawSessionEntry, cacheReady bool) []Item {
@@ -225,94 +226,47 @@ func rawSessionEntriesToItems(dataset string, entries []rawSessionEntry, cacheRe
 	return out
 }
 
-func shouldFallbackFromRawControlError(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil {
-		return false
-	}
-	var ce *ControlResponseError
-	return !(errors.As(err, &ce) && (ce.Status == 401 || ce.Status == 403 || ce.Status >= 500))
-}
-
-func mergeKnowledgeMeta(meta map[string]any, lowerKind, commonCat, category, lessonType, stateKey, sessionID string) map[string]any {
-	if meta == nil {
-		meta = map[string]any{}
-	}
-	set := func(k string, v any) {
-		if _, ok := meta[k]; !ok {
-			meta[k] = v
-		}
-	}
-	if commonCat != "" {
-		set("memlane_kind", "common_knowledge")
-		set("category", commonCat)
-		set("node_set", []any{"memlane_common"})
-		return meta
-	}
-	if lowerKind == "direct_memory" || lowerKind == "user_context" || lowerKind == "memory" || category == "直接保存" {
-		set("node_set", []any{"user_context"})
-		return meta
-	}
-	nodeSets := []any{"session_learnings"}
-	if sessionID != "" {
-		nodeSets = append(nodeSets, "session_learnings:"+sessionID)
-		set("session_id", sessionID)
-	}
-	set("node_set", nodeSets)
-	lt := strings.TrimSpace(lessonType)
-	if lt == "" && category != "" {
-		lt = categoryLabelToLessonType[strings.TrimSpace(category)]
-	}
-	if lt != "" {
-		set("lesson_type", lt)
-	}
-	if stateKey != "" {
-		set("state_key", stateKey)
-	}
-	return meta
-}
-
-func catalogItemDocID(row api.CatalogItem) string {
-	if row.DocID != "" {
-		return row.DocID
-	}
-	return row.DocumentID
-}
-
 func catalogItemToItem(row api.CatalogItem, recallStartedAt string) Item {
-	docID := catalogItemDocID(row)
-	kind, lowerKind := "知识", strings.ToLower(strings.TrimSpace(row.Kind))
+	docID, kind, lowerKind := catalogItemDocID(row), "知识", strings.ToLower(strings.TrimSpace(row.Kind))
 	if lowerKind == "raw_doc" || lowerKind == "document" || lowerKind == "raw" || lowerKind == "raw_document" || row.Kind == "文档" {
 		kind = "文档"
 	}
 	var meta map[string]any
+	var stats *KnowledgeRecallStats
 	if kind == "知识" {
-		meta = mergeKnowledgeMeta(nil, lowerKind, row.CommonCategory, row.Category, row.LessonType, row.StateKey, row.SessionID)
+		meta = map[string]any{}
+		switch {
+		case row.CommonCategory != "":
+			meta["memlane_kind"], meta["category"], meta["node_set"] = "common_knowledge", row.CommonCategory, []any{"memlane_common"}
+		case lowerKind == "direct_memory" || lowerKind == "user_context" || lowerKind == "memory" || row.Category == "直接保存":
+			meta["node_set"] = []any{"user_context"}
+		default:
+			ns := []any{"session_learnings"}
+			if row.SessionID != "" {
+				ns = append(ns, "session_learnings:"+row.SessionID)
+				meta["session_id"] = row.SessionID
+			}
+			meta["node_set"] = ns
+			if lt := orDefault(strings.TrimSpace(row.LessonType), categoryLabelToLessonType[strings.TrimSpace(row.Category)]); lt != "" {
+				meta["lesson_type"] = lt
+			}
+			if row.StateKey != "" {
+				meta["state_key"] = row.StateKey
+			}
+		}
+		stats = &KnowledgeRecallStats{Count: int64(row.RecallCount), StartedAt: recallStartedAt}
 	}
 	var labelPtr *string
 	if row.DocLabel != "" {
 		l := row.DocLabel
 		labelPtr = &l
 	}
-	doc := Document{
-		FirstSourceDate: row.EffectiveDate, ID: docID, Dataset: row.DatasetID,
-		Name: row.DocName, Label: labelPtr, Metadata: meta,
-		Created: row.CreatedAt, Updated: row.UpdatedAt, ContentHash: row.ContentHash,
-	}
-	date := firstNonEmptyTrimmed(row.EffectiveDate, documentDate(doc))
-	title := firstNonEmptyTrimmed(row.Title, documentTitle(doc))
-	readingState := ""
+	doc := Document{FirstSourceDate: row.EffectiveDate, ID: docID, Dataset: row.DatasetID, Name: row.DocName, Label: labelPtr, Metadata: meta, Created: row.CreatedAt, Updated: row.UpdatedAt, ContentHash: row.ContentHash}
+	title, state := firstNonEmptyTrimmed(row.Title, documentTitle(doc)), ""
 	if title != "" {
-		readingState = "ready"
+		state = "ready"
 	}
-	var stats *KnowledgeRecallStats
-	if kind == "知识" {
-		stats = &KnowledgeRecallStats{Count: int64(row.RecallCount), StartedAt: recallStartedAt}
-	}
-	return Item{
-		ID: docID, Dataset: row.DatasetID, Kind: kind, Title: title, Date: date,
-		Source: row.SessionID, SourceAgent: strings.TrimSpace(row.AgentID), SourceAgentKind: strings.TrimSpace(row.AgentKind),
-		CommonCategory: row.CommonCategory, Document: &doc, RecallStats: stats, ReadingState: readingState,
-	}
+	return Item{ID: docID, Dataset: row.DatasetID, Kind: kind, Title: title, Date: firstNonEmptyTrimmed(row.EffectiveDate, documentDate(doc)), Source: row.SessionID, SourceAgent: strings.TrimSpace(row.AgentID), SourceAgentKind: strings.TrimSpace(row.AgentKind), CommonCategory: row.CommonCategory, Document: &doc, RecallStats: stats, ReadingState: state}
 }
 
 type overviewBootstrapResponse struct {
@@ -332,47 +286,32 @@ type overviewBootstrapResponse struct {
 	RecallStartedAt     string               `json:"recall_started_at"`
 }
 
-func (c ProjectControlClient) overviewBootstrap(ctx context.Context, days, recentLimit, activityLimit, recallLimit int) (overviewBootstrapResponse, error) {
-	return withControlDecode(c, func(cl *api.Client, out *overviewBootstrapResponse) error {
-		return cl.ControlOverviewBootstrap(ctx, days, recentLimit, activityLimit, recallLimit, out)
-	})
-}
-
 func buildOverviewFromBootstrap(projects []Project, resp overviewBootstrapResponse, wantActivity int) (overviewSnapshot, map[string]int, []overviewEvent, bool) {
 	allowed := make(map[string]bool, len(projects))
 	for _, p := range projects {
 		allowed[p.Dataset] = true
 	}
 	allowDS := func(ds string) bool { return len(allowed) == 0 || allowed[ds] }
-	recent := make([]Item, 0, len(resp.RecentItems))
+	recent, buckets := make([]Item, 0, len(resp.RecentItems)), make(map[string]int, len(resp.DayBuckets))
 	for _, row := range resp.RecentItems {
 		if catalogItemDocID(row) != "" && allowDS(row.DatasetID) {
 			recent = append(recent, catalogItemToItem(row, resp.RecallStartedAt))
 		}
 	}
-	allAllowed := len(allowed) == 0 || (resp.Common == nil || resp.Common.DatasetID == "" || allowed[resp.Common.DatasetID])
-	if allAllowed && len(allowed) > 0 {
-		for _, proj := range resp.Projects {
-			if proj.DatasetID != "" && !allowed[proj.DatasetID] {
-				allAllowed = false
-				break
-			}
+	allAllowed, rawSum := resp.Common == nil || resp.Common.DatasetID == "" || allowDS(resp.Common.DatasetID), 0
+	for _, proj := range resp.Projects {
+		if proj.DatasetID != "" && !allowDS(proj.DatasetID) {
+			allAllowed = false
+		} else {
+			rawSum += proj.RawDocCount + proj.SessionCount
 		}
 	}
-	rawTotal := 0
+	if resp.Common != nil && allowDS(resp.Common.DatasetID) {
+		rawSum += resp.Common.RawDocCount
+	}
 	if resp.TotalRawCount != nil && allAllowed {
-		rawTotal = *resp.TotalRawCount
-	} else {
-		for _, proj := range resp.Projects {
-			if allowDS(proj.DatasetID) {
-				rawTotal += proj.RawDocCount + proj.SessionCount
-			}
-		}
-		if resp.Common != nil && allowDS(resp.Common.DatasetID) {
-			rawTotal += resp.Common.RawDocCount
-		}
+		rawSum = *resp.TotalRawCount
 	}
-	buckets := make(map[string]int, len(resp.DayBuckets))
 	for _, b := range resp.DayBuckets {
 		if b.Day != "" && b.Count > 0 {
 			buckets[b.Day] = b.Count
@@ -380,11 +319,8 @@ func buildOverviewFromBootstrap(projects []Project, resp overviewBootstrapRespon
 	}
 	events := aggregateActivity(resp.PipelineRuns, projects)
 	more := len(events) > wantActivity || resp.PipelineRunsMore
-	if len(events) > wantActivity {
-		events = events[:wantActivity]
-	}
-	merged, mergedMore := mergeRecallActivity(events, resp.RecallEvents, projects, wantActivity)
-	return overviewSnapshot{Knowledge: recent, Raw: rawTotal}, buckets, merged, more || resp.RecallEventsMore || mergedMore
+	merged, mergedMore := mergeRecallActivity(events[:min(len(events), wantActivity)], resp.RecallEvents, projects, wantActivity)
+	return overviewSnapshot{Knowledge: recent, Raw: rawSum}, buckets, merged, more || resp.RecallEventsMore || mergedMore
 }
 
 func rawRecordsToItems(dataset string, page api.RawRecordsPage) ([]Item, error) {
@@ -400,38 +336,21 @@ func rawRecordsToItems(dataset string, page api.RawRecordsPage) ([]Item, error) 
 			}
 			ds := firstNonEmptyTrimmed(dataset, row.DatasetID)
 			item := rawSessionEntryToItem(ds, rawSessionFromAPI(row), true)
-			item.SubagentTotalCount, item.SubagentsHasMore = row.ChildCount, row.ChildrenHasMore || row.ChildCount > len(row.ChildrenPreview)
-			if len(row.ChildrenPreview) > 0 {
-				parentTitle := sessionReadableParentTitle(item)
-				for _, childRow := range row.ChildrenPreview {
-					if childRow.SessionID != "" {
-						child := rawSessionEntryToItem(ds, rawSessionFromAPI(childRow), true)
-						child.ParentTitle = parentTitle
-						item.Subagents = append(item.Subagents, child)
-					}
-				}
-				item.SubagentTotalCount = max(item.SubagentTotalCount, len(item.Subagents))
-			}
+			item.Subagents = mapRawSubagents(ds, sessionReadableParentTitle(item), row.ChildrenPreview)
+			item.SubagentTotalCount, item.SubagentsHasMore = max(row.ChildCount, len(item.Subagents)), row.ChildrenHasMore || row.ChildCount > len(row.ChildrenPreview)
 			out = append(out, item)
 		case "document":
-			id := firstNonEmptyTrimmed(row.DocID, row.DocumentID)
+			id, ds := firstNonEmptyTrimmed(row.DocID, row.DocumentID), firstNonEmptyTrimmed(row.DatasetID, dataset)
 			if id == "" {
 				continue
 			}
-			label := firstNonEmptyTrimmed(row.DocLabel, row.Title)
-			ds := firstNonEmptyTrimmed(row.DatasetID, dataset)
 			if dataset != "" && !api.SameDataset(ds, dataset) {
 				return nil, fmt.Errorf("官方内容身份不匹配")
 			}
-			doc := Document{
-				ID: id, Dataset: ds, Label: &label, Name: row.DocName,
-				Created: row.CreatedAt, Updated: row.UpdatedAt, FirstSourceDate: row.EffectiveDate,
-			}
+			label := firstNonEmptyTrimmed(row.DocLabel, row.Title)
+			doc := Document{ID: id, Dataset: ds, Label: &label, Name: row.DocName, Created: row.CreatedAt, Updated: row.UpdatedAt, FirstSourceDate: row.EffectiveDate}
 			if !documentKnowledge(doc) && !derivedMaterial(doc) {
-				out = append(out, Item{
-					ID: doc.ID, Dataset: doc.Dataset, Kind: "文档",
-					Title: documentTitle(doc), Date: documentDate(doc), Document: &doc,
-				})
+				out = append(out, Item{ID: doc.ID, Dataset: doc.Dataset, Kind: "文档", Title: documentTitle(doc), Date: documentDate(doc), Document: &doc})
 			}
 		}
 	}

@@ -9,11 +9,9 @@ import (
 )
 
 type inlineMarkdownCacheKey struct {
-	raw    string
-	size   float32
-	color  mygoui.Color
-	codeBg mygoui.Color
-	link   mygoui.Color
+	raw                 string
+	size                float32
+	color, codeBg, link mygoui.Color
 }
 
 type inlineMarkdownCacheEntry struct {
@@ -26,9 +24,6 @@ var (
 	inlineMarkdownCache = map[inlineMarkdownCacheKey]inlineMarkdownCacheEntry{}
 )
 
-// PreviewMarkdownSource flattens multi-line Markdown text into a compact preview
-// string while preserving inline Markdown (`code`, **bold**, *italic*, ~~del~~,
-// [label](url)) and stripping noisy block prefixes (#, -, *, >, ```).
 func PreviewMarkdownSource(s string) string {
 	lines := strings.Split(s, "\n")
 	parts := make([]string, 0, len(lines))
@@ -37,9 +32,7 @@ func PreviewMarkdownSource(s string) string {
 		if line == "" || strings.HasPrefix(line, "```") {
 			continue
 		}
-		line = stripBlockPrefix(line)
-		line = strings.Join(strings.Fields(line), " ")
-		if line != "" {
+		if line = strings.Join(strings.Fields(stripBlockPrefix(line)), " "); line != "" {
 			parts = append(parts, line)
 		}
 	}
@@ -50,9 +43,7 @@ func stripBlockPrefix(line string) string {
 	for {
 		trimmed := strings.TrimLeft(line, " \t")
 		switch {
-		case strings.HasPrefix(trimmed, "> "):
-			line = trimmed[2:]
-		case strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "+ "):
+		case strings.HasPrefix(trimmed, "> "), strings.HasPrefix(trimmed, "- "), strings.HasPrefix(trimmed, "* "), strings.HasPrefix(trimmed, "+ "):
 			line = trimmed[2:]
 		case strings.HasPrefix(trimmed, "#"):
 			i := 0
@@ -70,11 +61,6 @@ func stripBlockPrefix(line string) string {
 	}
 }
 
-// ParseInlineMarkdown turns a preview string into styled mygoui.Span runs:
-// inline code uses SF Mono with a rounded fill-2 pill, plus bold (**...**),
-// italic (*...*), strikethrough (~~...~~), and links ([label](url)).
-// Underscores are intentionally left literal so snake_case / __init__ identifiers
-// keep their original spelling.
 func ParseInlineMarkdown(src string, baseSize float32, textColor, codeBg, linkColor mygoui.Color) []mygoui.Span {
 	if src == "" {
 		return nil
@@ -87,29 +73,18 @@ func ParseInlineMarkdown(src string, baseSize float32, textColor, codeBg, linkCo
 			plain.Reset()
 		}
 	}
-	codeSize := baseSize * 0.9
 	for i := 0; i < len(src); {
 		switch {
 		case src[i] == '`':
 			if end := strings.IndexByte(src[i+1:], '`'); end > 0 {
 				flush()
-				code := src[i+1 : i+1+end]
-				spans = append(spans, mygoui.Span{
-					Text:       code,
-					Font:       "SF Mono",
-					Size:       codeSize,
-					Weight:     400,
-					Color:      textColor,
-					Background: codeBg,
-					Radius:     3,
-				})
+				spans = append(spans, mygoui.Span{Text: src[i+1 : i+1+end], Font: "SF Mono", Size: baseSize * 0.9, Weight: 400, Color: textColor, Background: codeBg, Radius: 3})
 				i += end + 2
 				continue
 			}
 		case strings.HasPrefix(src[i:], "**"):
 			if end := strings.Index(src[i+2:], "**"); end > 0 {
-				inner := src[i+2 : i+2+end]
-				if strings.TrimSpace(inner) != "" && !strings.HasPrefix(inner, " ") && !strings.HasSuffix(inner, " ") {
+				if inner := src[i+2 : i+2+end]; strings.TrimSpace(inner) != "" && !strings.HasPrefix(inner, " ") && !strings.HasSuffix(inner, " ") {
 					flush()
 					spans = append(spans, mygoui.Span{Text: inner, Weight: 600})
 					i += end + 4
@@ -118,8 +93,7 @@ func ParseInlineMarkdown(src string, baseSize float32, textColor, codeBg, linkCo
 			}
 		case strings.HasPrefix(src[i:], "~~"):
 			if end := strings.Index(src[i+2:], "~~"); end > 0 {
-				inner := src[i+2 : i+2+end]
-				if strings.TrimSpace(inner) != "" {
+				if inner := src[i+2 : i+2+end]; strings.TrimSpace(inner) != "" {
 					flush()
 					spans = append(spans, mygoui.Span{Text: inner, Strikethrough: true})
 					i += end + 4
@@ -128,8 +102,7 @@ func ParseInlineMarkdown(src string, baseSize float32, textColor, codeBg, linkCo
 			}
 		case src[i] == '*' && (i+1 >= len(src) || src[i+1] != '*'):
 			if end := findClosingAsterisk(src, i+1); end > i+1 {
-				inner := src[i+1 : end]
-				if !strings.HasPrefix(inner, " ") && !strings.HasSuffix(inner, " ") {
+				if inner := src[i+1 : end]; !strings.HasPrefix(inner, " ") && !strings.HasSuffix(inner, " ") {
 					flush()
 					spans = append(spans, mygoui.Span{Text: inner, Italic: true})
 					i = end + 1
@@ -169,7 +142,7 @@ func findClosingAsterisk(src string, start int) int {
 	return -1
 }
 
-func parseInlineLink(src string, start int) (label string, next int, ok bool) {
+func parseInlineLink(src string, start int) (string, int, bool) {
 	closeBracket := strings.IndexByte(src[start+1:], ']')
 	if closeBracket <= 0 {
 		return "", 0, false
@@ -182,18 +155,15 @@ func parseInlineLink(src string, start int) (label string, next int, ok bool) {
 	if closeParen <= 0 {
 		return "", 0, false
 	}
-	label = src[start+1 : mid]
-	url := strings.TrimSpace(src[mid+2 : mid+2+closeParen])
+	label, url := src[start+1:mid], strings.TrimSpace(src[mid+2:mid+2+closeParen])
 	if label == "" || url == "" || strings.ContainsAny(url, " \t\n") {
 		return "", 0, false
 	}
 	return label, mid + 2 + closeParen + 1, true
 }
 
-// InlineMarkdown renders a single- or multi-line preview with inline Markdown
-// formatting (code pills, bold, italic, strikethrough, link labels).
 func InlineMarkdown(c *mygoui.Context, tok *Tokens, raw string, size float32, weight int, lineHeight float32, color mygoui.Color) mygoui.Element {
-	key := inlineMarkdownCacheKey{raw: raw, size: size, color: color, codeBg: tok.Fill2, link: tok.Accent}
+	key := inlineMarkdownCacheKey{raw, size, color, tok.Fill2, tok.Accent}
 	inlineMarkdownMu.RLock()
 	entry, ok := inlineMarkdownCache[key]
 	inlineMarkdownMu.RUnlock()
@@ -203,7 +173,7 @@ func InlineMarkdown(c *mygoui.Context, tok *Tokens, raw string, size float32, we
 		if strings.ContainsAny(preview, "`*~[") {
 			spans = ParseInlineMarkdown(preview, size, color, tok.Fill2, tok.Accent)
 		}
-		entry = inlineMarkdownCacheEntry{preview: preview, spans: spans}
+		entry = inlineMarkdownCacheEntry{preview, spans}
 		inlineMarkdownMu.Lock()
 		if len(inlineMarkdownCache) > 512 {
 			clear(inlineMarkdownCache)

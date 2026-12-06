@@ -16,9 +16,11 @@ var (
 	overviewActivityTimeout = 60 * time.Second
 )
 
-type overviewViewState = appoverview.State
-type overviewFirstUseState = appoverview.FirstUseState
-type overviewFirstUseKey = appoverview.FirstUseKey
+type (
+	overviewViewState     = appoverview.State
+	overviewFirstUseState = appoverview.FirstUseState
+	overviewFirstUseKey   = appoverview.FirstUseKey
+)
 
 func (a *App) overviewPageController() *appoverview.Controller {
 	if a.overview.State == nil {
@@ -48,14 +50,11 @@ func (a *App) initOverview() {
 		TitlePending: func(i Item) bool {
 			return i.ReadingState != "ready" && i.Preview == "" && (i.Document == nil || readableDocumentTitle(*i.Document) == "")
 		},
-		OpenItem: a.openOverviewItem, OpenRecalled: a.openRecalledCards,
-		SourceName:      a.overviewSourceName,
+		OpenItem: a.openOverviewItem, OpenRecalled: a.openRecalledCards, SourceName: a.overviewSourceName,
 		RenderAgentIcon: func(c *ui.Context, item Item) { agentLogo(c, recentAgentIcon(item), 20) },
 		RenderItemBadges: func(c *ui.Context, item Item) {
 			v4RecallChip(c, item)
-			if fields := knowledgeBasisFields(item); len(fields) > 0 {
-				v4CategoryChip(c, fields[0].Value)
-			}
+			knowledgeBasisTag(c, item)
 		},
 		RenderTopBanners: a.overviewTopBanners,
 	}, &a.overviewState, &a.overviewFirstUse)
@@ -69,7 +68,6 @@ func overviewItemDate(item Item, loc *time.Location) (string, bool) {
 }
 
 func (a *App) overviewProjectRefs() []shell.ProjectRef {
-	// Keep duplicates here so ActivityProject can reject ambiguous routing.
 	projects := overviewProjectRefs(a.Config.Projects)
 	for _, p := range a.Config.Common {
 		ref := projectRef(p)
@@ -89,8 +87,7 @@ func (a *App) loadOverview(identityChecked ...bool) {
 	page := a.overviewPageController()
 	control, hasControl := a.accessClient()
 	if hasControl && !a.access.Loaded {
-		page.RefreshAt = time.Now().Add(overviewRefreshInterval)
-		page.State.Loading, page.State.ActivityLoading = true, true
+		page.RefreshAt, page.State.Loading, page.State.ActivityLoading = time.Now().Add(overviewRefreshInterval), true, true
 		return
 	}
 	a.resetDeferredStartupFallback()
@@ -112,11 +109,9 @@ func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) f
 			return result, err
 		}
 		result.Snapshot, result.Buckets, result.Events, result.More = buildOverviewFromBootstrap(projects, resp, 50)
-		result.FirstUseDays = resp.FirstUseDays
-		result.Generation, result.TotalKnowledge, result.RecallStartedAt = resp.Generation, resp.TotalKnowledgeCount, resp.RecallStartedAt
+		result.FirstUseDays, result.Generation, result.TotalKnowledge, result.RecallStartedAt = resp.FirstUseDays, resp.Generation, resp.TotalKnowledgeCount, resp.RecallStartedAt
 		for _, project := range resp.Projects {
-			result.Projects = append(result.Projects, api.ProjectSummary{ProjectID: project.ProjectID,
-				CatalogVersion: project.CatalogVersion})
+			result.Projects = append(result.Projects, api.ProjectSummary{ProjectID: project.ProjectID, CatalogVersion: project.CatalogVersion})
 		}
 		return result, nil
 	}
@@ -126,27 +121,30 @@ func (a *App) overviewActivityFetcher() func(context.Context) (appoverview.Activ
 	control, hasControl := a.accessClient()
 	client := a.Client
 	return func(ctx context.Context) (appoverview.ActivityPage, error) {
-		const want = 50
 		if !hasControl {
 			return appoverview.ActivityPage{}, errors.New("本地网关尚未配置")
 		}
-		recalls, recallMore, err := control.recallEvents(ctx, want)
+		recalls, recallMore, err := control.recallEvents(ctx, 50)
 		if err != nil {
 			return appoverview.ActivityPage{}, err
 		}
-		events, mergedMore := mergeRecallActivity(nil, recalls, overviewProjects(client.Config), want)
+		events, mergedMore := mergeRecallActivity(nil, recalls, overviewProjects(client.Config), 50)
 		return appoverview.ActivityPage{Events: events, More: recallMore || mergedMore}, nil
 	}
 }
 
-func (a *App) startOverviewFirstUseDaysLoad(now time.Time) { a.overviewPageController().StartFirstUseDaysLoad(now) }
+func (a *App) startOverviewFirstUseDaysLoad(now time.Time) {
+	a.overviewPageController().StartFirstUseDaysLoad(now)
+}
 func (a *App) overviewFirstUseDays(now time.Time) (int, error, bool) {
 	return a.overviewPageController().FirstUseDays(now)
 }
-func (a *App) overviewScope() string                 { return a.overviewPageController().Scope() }
-func (a *App) startOverviewActivity() <-chan struct{} { return a.overviewPageController().LoadActivity() }
-func (a *App) selectOverviewDay(day string)          { a.overviewPageController().SelectDay(day) }
-func (a *App) overviewHome(c *ui.Context)            { a.overviewPageController().RenderHome(c) }
+func (a *App) overviewScope() string { return a.overviewPageController().Scope() }
+func (a *App) startOverviewActivity() <-chan struct{} {
+	return a.overviewPageController().LoadActivity()
+}
+func (a *App) selectOverviewDay(day string) { a.overviewPageController().SelectDay(day) }
+func (a *App) overviewHome(c *ui.Context)   { a.overviewPageController().RenderHome(c) }
 func (a *App) overviewHeatmap(c *ui.Context, now time.Time) {
 	a.overviewPageController().RenderHeatmap(c, now)
 }
@@ -161,9 +159,6 @@ func (a *App) overviewTopBanners(c *ui.Context) {
 }
 
 func (a *App) applyOverviewV2ProjectSummaries(summaries []api.ProjectSummary) {
-	if len(summaries) == 0 {
-		return
-	}
 	byID := make(map[string]api.ProjectSummary, len(summaries))
 	for _, s := range summaries {
 		if s.ProjectID != "" {
@@ -171,21 +166,18 @@ func (a *App) applyOverviewV2ProjectSummaries(summaries []api.ProjectSummary) {
 		}
 	}
 	for _, p := range a.access.Directory.Projects {
-		summary, ok := byID[p.ID]
-		if !ok {
-			continue
+		if summary, ok := byID[p.ID]; ok {
+			q := a.projectQueueStateForAsync(p)
+			if summary.CatalogVersion != "" {
+				q.KnowledgeCatalogVersion = summary.CatalogVersion
+			}
+			q.StateVersion++
 		}
-		q := a.projectQueueStateForAsync(p)
-		if summary.CatalogVersion != "" {
-			q.KnowledgeCatalogVersion = summary.CatalogVersion
-		}
-		q.StateVersion++
 	}
 }
+
 func overviewBuckets(snapshot overviewSnapshot, location *time.Location) map[string]int {
-	return appoverview.Buckets(snapshot.Knowledge, func(item Item) (string, bool) {
-		return overviewItemDate(item, location)
-	})
+	return appoverview.Buckets(snapshot.Knowledge, func(item Item) (string, bool) { return overviewItemDate(item, location) })
 }
 
 func (a *App) openOverviewItem(item Item) {
