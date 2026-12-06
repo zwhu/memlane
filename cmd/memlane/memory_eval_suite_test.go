@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -266,6 +265,53 @@ func (e *evalSpyEngine) searchesSince(offset int) ([]engine.SearchRequest, []eng
 	return reqs, ress
 }
 
+type evalRecallRecorder struct {
+	next    http.Handler
+	mu      sync.Mutex
+	replies [][]engine.SearchHit
+}
+
+func (r *evalRecallRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost || req.URL.Path != "/recall" {
+		r.next.ServeHTTP(w, req)
+		return
+	}
+	rec := httptest.NewRecorder()
+	r.next.ServeHTTP(rec, req)
+	for k, vals := range rec.Header() {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(rec.Code)
+	_, _ = w.Write(rec.Body.Bytes())
+	if rec.Code == http.StatusOK {
+		var body struct {
+			Hits []engine.SearchHit `json:"hits"`
+		}
+		if json.Unmarshal(rec.Body.Bytes(), &body) == nil {
+			r.mu.Lock()
+			r.replies = append(r.replies, body.Hits)
+			r.mu.Unlock()
+		}
+	}
+}
+
+func (r *evalRecallRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.replies)
+}
+
+func (r *evalRecallRecorder) lastSince(before int) ([]engine.SearchHit, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.replies) <= before {
+		return nil, false
+	}
+	return append([]engine.SearchHit(nil), r.replies[len(r.replies)-1]...), true
+}
+
 type evalEnv struct {
 	t                *testing.T
 	ds               evalDataset
@@ -273,11 +319,13 @@ type evalEnv struct {
 	store            *domain.Store
 	nativeEng        *native.Engine
 	spyEng           *evalSpyEngine
+	recallRec        *evalRecallRecorder
 	gw               *gateway.Server
 	httpSrv          *httptest.Server
 	tokens           map[string]string
 	aliasToID        map[string]string
 	idToAlias        map[string]string
+	aliasToTitle     map[string]string
 	commonDatasetID  string
 	staleBeforeScore float64
 	hookSeq          int
@@ -314,7 +362,7 @@ func loadEvalDataset(t *testing.T) evalDataset {
 
 func runEvalGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd := exec.Command("git", append([]string{"-c", "commit.gpgsign=false", "-C", dir}, args...)...)
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "GIT_") {
 			cmd.Env = append(cmd.Env, kv)
@@ -449,6 +497,7 @@ func buildEvalEnv(t *testing.T, ds evalDataset, includeSynonyms, setupStaleAncho
 
 	aliasToID := make(map[string]string)
 	idToAlias := make(map[string]string)
+	aliasToTitle := make(map[string]string)
 
 	commonCfg, _, err := store.EnsureCommonConfig(ctx, domain.DefaultCommonConfig())
 	must(err)
@@ -472,6 +521,7 @@ func buildEvalEnv(t *testing.T, ds evalDataset, includeSynonyms, setupStaleAncho
 		}
 		aliasToID[cm.Alias] = docID
 		idToAlias[docID] = cm.Alias
+		aliasToTitle[cm.Alias] = cm.Title
 	}
 	testGatewayRequest(t, gw.Handler(), http.MethodPut, "/api/common/acl/agent-dev", tokens["mgmt"], `{"access":"read"}`, http.StatusOK)
 	testGatewayRequest(t, gw.Handler(), http.MethodPut, "/api/common/acl/agent-readonly", tokens["mgmt"], `{"access":"read"}`, http.StatusOK)
@@ -584,6 +634,7 @@ func buildEvalEnv(t *testing.T, ds evalDataset, includeSynonyms, setupStaleAncho
 			docID := out.TouchedDocIDs[i]
 			aliasToID[l.Alias] = docID
 			idToAlias[docID] = l.Alias
+			aliasToTitle[l.Alias] = l.Title
 		}
 	}
 
@@ -653,7 +704,8 @@ func buildEvalEnv(t *testing.T, ds evalDataset, includeSynonyms, setupStaleAncho
 
 	must(nativeEng.VerifySearchIndexIntegrity(ctx))
 
-	httpSrv := httptest.NewServer(gw.Handler())
+	recallRec := &evalRecallRecorder{next: gw.Handler()}
+	httpSrv := httptest.NewServer(recallRec)
 	t.Cleanup(httpSrv.Close)
 
 	return &evalEnv{
@@ -663,22 +715,25 @@ func buildEvalEnv(t *testing.T, ds evalDataset, includeSynonyms, setupStaleAncho
 		store:            store,
 		nativeEng:        nativeEng,
 		spyEng:           spyEng,
+		recallRec:        recallRec,
 		gw:               gw,
 		httpSrv:          httpSrv,
 		tokens:           tokens,
 		aliasToID:        aliasToID,
 		idToAlias:        idToAlias,
+		aliasToTitle:     aliasToTitle,
 		commonDatasetID:  commonCfg.DatasetID,
 		staleBeforeScore: staleBeforeScore,
 		includeSyns:      includeSynonyms,
 	}
 }
 
-func (e *evalEnv) runFastHook(agentID, prompt string) (string, engine.SearchRequest, engine.SearchResult, bool) {
+func (e *evalEnv) runFastHook(agentID, prompt string) (string, []engine.SearchRequest, []engine.SearchHit, bool) {
 	e.t.Helper()
 	e.hookSeq++
 	sid := fmt.Sprintf("eval-hook-sess-%03d", e.hookSeq)
-	before := e.spyEng.count()
+	beforeEng := e.spyEng.count()
+	beforeRec := e.recallRec.count()
 
 	raw, err := json.Marshal(map[string]any{
 		"cwd":        e.workspace,
@@ -706,32 +761,9 @@ func (e *evalEnv) runFastHook(agentID, prompt string) (string, engine.SearchRequ
 	if err := json.Unmarshal(out, &parsed); err != nil {
 		e.t.Fatalf("decode hook output %s: %v", out, err)
 	}
-	reqs, ress := e.spyEng.searchesSince(before)
-	if len(reqs) == 0 {
-		return parsed.HookSpecificOutput.AdditionalContext, engine.SearchRequest{}, engine.SearchResult{}, false
-	}
-	repReq := reqs[0]
-	var mergedHits []engine.SearchHit
-	seen := map[[2]string]bool{}
-	for i, r := range reqs {
-		if len(r.Scopes) > 0 && r.Scopes[0].DatasetID == e.ds.Project.DatasetID {
-			repReq = r
-		}
-		for _, h := range ress[i].Hits {
-			key := [2]string{h.DatasetID, h.DocumentID}
-			if !seen[key] {
-				seen[key] = true
-				mergedHits = append(mergedHits, h)
-			}
-		}
-	}
-	slices.SortFunc(mergedHits, func(a, b engine.SearchHit) int {
-		if a.Score != b.Score {
-			return cmp.Compare(b.Score, a.Score)
-		}
-		return cmp.Or(cmp.Compare(a.DatasetID, b.DatasetID), cmp.Compare(a.DocumentID, b.DocumentID))
-	})
-	return parsed.HookSpecificOutput.AdditionalContext, repReq, engine.SearchResult{OK: true, Hits: mergedHits}, true
+	reqs, _ := e.spyEng.searchesSince(beforeEng)
+	gwHits, _ := e.recallRec.lastSince(beforeRec)
+	return parsed.HookSpecificOutput.AdditionalContext, reqs, gwHits, len(reqs) > 0
 }
 
 func (e *evalEnv) callMCPTool(agentID, tool string, args map[string]any) (json.RawMessage, string, int) {
@@ -835,22 +867,35 @@ func evalD1FastHook(t *testing.T, env *evalEnv) d1Score {
 		if tc.StrictRegression {
 			sc.StrictTotal++
 		}
-		ctxText, req, res, searched := env.runFastHook("agent-dev", tc.Prompt)
+		ctxText, reqs, gwHits, searched := env.runFastHook("agent-dev", tc.Prompt)
 		if !searched {
 			t.Fatalf("%s: expected automatic hook engine search for prompt %q", tc.ID, tc.Prompt)
 		}
-		if req.Mode != engine.SearchModeChunks || req.Filters.Kind != "distilled" || !req.Filters.StrictHookRelevance || req.Limit != 5 {
-			t.Fatalf("%s: unexpected hook search contract: %+v", tc.ID, req)
+		for _, req := range reqs {
+			if req.Mode != engine.SearchModeChunks || req.Filters.Kind != "distilled" || !req.Filters.StrictHookRelevance || req.Limit != 5 {
+				t.Fatalf("%s: unexpected hook search contract: %+v", tc.ID, req)
+			}
 		}
-		got := env.hitAliases(res.Hits)
+		if len(gwHits) > 5 {
+			t.Fatalf("%s: gateway /recall returned %d hits, exceeds ordinary hook limit 5", tc.ID, len(gwHits))
+		}
+		got := env.hitAliases(gwHits)
 		hit, rr := rankAndRecall(got, tc.ExpectedAliases)
 		if hit {
 			sc.Hits++
 			sc.MRR += rr
 			if tc.StrictRegression {
 				sc.StrictPass++
-				if strings.TrimSpace(ctxText) == "" {
-					t.Fatalf("%s: hit %v but empty additionalContext", tc.ID, got)
+				matchedInCtx := false
+				for _, exp := range tc.ExpectedAliases {
+					if title := env.aliasToTitle[exp]; title != "" && strings.Contains(ctxText, title) {
+						matchedInCtx = true
+						break
+					}
+				}
+				if !matchedInCtx {
+					t.Fatalf("%s: hit %v but additionalContext missing expected memory title(s) for %v: %q",
+						tc.ID, got, tc.ExpectedAliases, ctxText)
 				}
 			}
 		} else {
@@ -1122,17 +1167,9 @@ func evalD4FastVsSlow(t *testing.T, env *evalEnv) d4Score {
 	for _, tc := range env.ds.EvalCases.D4FastVsSlow {
 		sc.Total++
 
-		// 1. Fast-only path: ordinary automatic hook recall (chunks + distilled, limit=5).
-		fastCtx, _, fastRes, _ := env.runFastHook("agent-dev", tc.Prompt)
-		var fastBuf strings.Builder
-		fastBuf.WriteString(fastCtx)
-		for _, h := range fastRes.Hits {
-			fastBuf.WriteString("\n")
-			fastBuf.WriteString(h.Title)
-			fastBuf.WriteString(" ")
-			fastBuf.WriteString(h.Snippet)
-		}
-		fastCov, _ := tokenCoverage(fastBuf.String(), tc.RequiredEvidenceTokens)
+		// 1. Fast-only path: evaluate strictly on the formatted additionalContext actually injected by the hook.
+		fastCtx, _, _, _ := env.runFastHook("agent-dev", tc.Prompt)
+		fastCov, _ := tokenCoverage(fastCtx, tc.RequiredEvidenceTokens)
 
 		// 2. Slow escalation path: MCP recall (hybrid + expanded queries RRF + graph_context) + MCP read_archive.
 		recallArgs := map[string]any{
@@ -1311,14 +1348,14 @@ func evalD5ACLAndQuota(t *testing.T, env *evalEnv) d5Score {
 				}
 			}
 			// Also verify Hook automatic recall does not leak protected/unauthorized content.
-			hookCtx, _, hookRes, _ := env.runFastHook(tc.Agent, tc.Prompt)
+			hookCtx, _, hookHits, _ := env.runFastHook(tc.Agent, tc.Prompt)
 			for _, tok := range tc.ForbiddenTokens {
 				if strings.Contains(hookCtx, tok) {
 					t.Errorf("%s: forbidden token %s leaked via Hook recall", tc.ID, tok)
 					ok = false
 				}
 			}
-			for _, h := range hookRes.Hits {
+			for _, h := range hookHits {
 				if slices.Contains(tc.ForbiddenDatasets, h.DatasetID) {
 					t.Errorf("%s: forbidden dataset %s leaked via Hook recall", tc.ID, h.DatasetID)
 					ok = false
@@ -1429,20 +1466,23 @@ func evalD6NegativeAbstention(t *testing.T, env *evalEnv) d6Score {
 		}
 
 		// Real automatic hook path (StrictHookRelevance=true, chunks, distilled, limit=5).
-		ctxText, _, strictRes, searched := env.runFastHook("agent-dev", tc.Prompt)
+		ctxText, _, strictHits, searched := env.runFastHook("agent-dev", tc.Prompt)
 		if !searched {
 			t.Fatalf("%s: decoy prompt %q was unexpectedly short-circuited before engine search", tc.ID, tc.Prompt)
 		}
-		leaked := len(strictRes.Hits) > 0 || strings.TrimSpace(ctxText) != ""
+		if len(strictHits) > 5 {
+			t.Fatalf("%s: gateway /recall returned %d hits, exceeds ordinary hook limit 5", tc.ID, len(strictHits))
+		}
+		leaked := len(strictHits) > 0 || strings.TrimSpace(ctxText) != ""
 		if leaked {
 			sc.StrictFP++
-			sc.StrictLeakDetails = append(sc.StrictLeakDetails, fmt.Sprintf("%s(decoys=%v hits=%v)", tc.ID, tc.DecoyTerms, env.hitAliases(strictRes.Hits)))
+			sc.StrictLeakDetails = append(sc.StrictLeakDetails, fmt.Sprintf("%s(decoys=%v hits=%v)", tc.ID, tc.DecoyTerms, env.hitAliases(strictHits)))
 		}
 		if tc.StrictExpectedZero {
 			sc.SingleDecoyTotal++
 			if leaked {
 				sc.SingleDecoyFP++
-				t.Errorf("%s [single-decoy abstention]: prompt=%q leaked hits=%v", tc.ID, tc.Prompt, env.hitAliases(strictRes.Hits))
+				t.Errorf("%s [single-decoy abstention]: prompt=%q leaked hits=%v", tc.ID, tc.Prompt, env.hitAliases(strictHits))
 			}
 		} else {
 			sc.MultiDecoyTotal++
