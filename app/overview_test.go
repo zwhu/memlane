@@ -174,6 +174,18 @@ func TestCompletedBackgroundOperationUsesOfficialEndTime(t *testing.T) {
 	require(t, appoverview.ActivityState(row) == "失败", "end time hid failure")
 }
 
+func TestCaptureActivityUsesReadableAgentTitleAndSavedState(t *testing.T) {
+	projects := []Project{{Dataset: "p", Name: "memlane"}}
+	rows := []activityRow{
+		{ID: "cap-1", Run: "cap-1", Dataset: "p", Kind: "capture", Operation: "add", Origin: "antigravity", Status: "captured", Outcome: "succeeded", Created: "2026-12-06T13:30:00Z"},
+		{ID: "cap-2", Run: "cap-2", Dataset: "p", Kind: "capture", Operation: "add", Origin: "", Status: "captured", Outcome: "succeeded", Created: "2026-12-06T13:20:00Z"},
+	}
+	events := aggregateActivity(rows, projects)
+	requiref(t, len(events) == 2, "events=%+v", events)
+	requiref(t, events[0].Title == "Gemini App 记录会话" && events[0].State == "已保存", "unexpected agent capture event: %+v", events[0])
+	requiref(t, events[1].Title == "保存原始记录" && events[1].State == "已保存", "unexpected generic capture event: %+v", events[1])
+}
+
 func TestOverviewActivityLinearAggregation(t *testing.T) {
 	// Verify O(N) aggregateActivity handles 2000 parent/child rows quickly.
 	projects := []Project{{Dataset: "p", Name: "P"}}

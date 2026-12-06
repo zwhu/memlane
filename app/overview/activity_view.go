@@ -58,7 +58,7 @@ func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
 			for idx, ev := range shown {
 				dotColor, running := tok.Text4, false
 				switch ev.State {
-				case "已完成":
+				case "已完成", "已保存":
 					dotColor = tok.OK
 				case "失败":
 					dotColor = tok.Danger

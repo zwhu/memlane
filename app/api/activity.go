@@ -63,10 +63,51 @@ type ActivityRecallEvent struct {
 	Hits      []ActivityRecallHit `json:"hits"`
 }
 
+var activityOriginLabels = map[string]string{
+	"antigravity": "Gemini App", "agy": "Gemini App", "gemini app": "Gemini App",
+	"codex": "Codex", "pi": "pi", "traex": "TRAE CLI", "trae cli": "TRAE CLI",
+	"trae_ide": "TRAE CN", "trae ide": "TRAE CN", "trae cn": "TRAE CN",
+	"claude_code": "Claude Code", "claude code": "Claude Code",
+	"cursor": "Cursor", "opencode": "OpenCode",
+}
+
+func activityOriginLabel(origin string) string {
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" {
+		return ""
+	}
+	if label, ok := activityOriginLabels[strings.ToLower(trimmed)]; ok {
+		return label
+	}
+	return ""
+}
+
+func isCaptureOperation(r ActivityRow, name string) bool {
+	if r.Kind == "capture" {
+		return true
+	}
+	switch name {
+	case "add_pipeline", "add", "remember":
+		return true
+	default:
+		return false
+	}
+}
+
+func ActivityTitle(r ActivityRow, name string) string {
+	if isCaptureOperation(r, name) {
+		if label := activityOriginLabel(r.Origin); label != "" {
+			return label + " 记录会话"
+		}
+		return "保存原始记录"
+	}
+	return ActivityName(name)
+}
+
 func ActivityName(name string) string {
 	switch name {
 	case "add_pipeline", "add", "remember":
-		return "采集材料"
+		return "保存原始记录"
 	case "cognify_pipeline", "cognify":
 		return "提炼记忆"
 	case "memify_pipeline", "memify", "improve":
@@ -87,6 +128,9 @@ func ActivityState(r ActivityRow) string {
 	if r.Outcome == "failed" || strings.Contains(r.Status, "ERRORED") {
 		return "失败"
 	}
+	if r.Status == "captured" {
+		return "已保存"
+	}
 	if r.Status == "DATASET_PROCESSING_COMPLETED" {
 		return "已完成"
 	}
@@ -95,6 +139,9 @@ func ActivityState(r ActivityRow) string {
 	}
 	_, hasEnd := OfficialTime(r.Ended)
 	if r.Outcome == "succeeded" && (!r.Background || hasEnd) {
+		if r.Kind == "capture" {
+			return "已保存"
+		}
 		return "已完成"
 	}
 	if r.Background {
@@ -204,7 +251,7 @@ func AggregateActivity(rows []ActivityRow, names map[string]string) []ActivityEv
 		if len(failures) > 1 {
 			sort.Slice(failures, func(i, j int) bool { return failures[i].ID < failures[j].ID })
 		}
-		events[root] = ActivityEvent{Key: root, Title: ActivityName(name), State: state, Project: project, At: at, Record: r, Failures: failures}
+		events[root] = ActivityEvent{Key: root, Title: ActivityTitle(r, name), State: state, Project: project, At: at, Record: r, Failures: failures}
 	}
 	result := make([]ActivityEvent, 0, len(events))
 	for _, e := range events {
