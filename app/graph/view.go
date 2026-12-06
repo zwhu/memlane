@@ -137,6 +137,7 @@ func parseSelectedNode(raw string) selectedNodeInfo {
 		EntityType   string   `json:"entity_type"`
 		Stage        string   `json:"stage"`
 		Description  string   `json:"description"`
+		Summary      string   `json:"summary"`
 		DocumentID   string   `json:"document_id"`
 		DataID       string   `json:"data_id"`
 		BelongsToSet []string `json:"belongs_to_set"`
@@ -144,9 +145,13 @@ func parseSelectedNode(raw string) selectedNodeInfo {
 	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
 		return selectedNodeInfo{Title: trimmed}
 	}
+	desc := strings.TrimSpace(strings.ReplaceAll(obj.Description, "\n", " "))
+	if desc == "" {
+		desc = strings.TrimSpace(strings.ReplaceAll(obj.Summary, "\n", " "))
+	}
 	info := selectedNodeInfo{
 		Title: strings.TrimSpace(obj.Name),
-		Desc:  strings.TrimSpace(strings.ReplaceAll(obj.Description, "\n", " ")),
+		Desc:  desc,
 	}
 	if info.Title == "" {
 		info.Title = strings.TrimSpace(obj.Label)

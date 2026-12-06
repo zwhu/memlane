@@ -23,6 +23,16 @@ func NormalizeGraphResponse(resp api.GraphResponse) (Payload, error) {
 	if len(resp.Nodes) > maxNodes || len(resp.Edges) > maxEdges {
 		return Payload{}, fmt.Errorf("官方图数据超出数量限制")
 	}
+	degree := make(map[string]int, len(resp.Nodes))
+	for _, edge := range resp.Edges {
+		if edge.Source != "" {
+			degree[edge.Source]++
+		}
+		if edge.Target != "" {
+			degree[edge.Target]++
+		}
+	}
+	nodeStage := make(map[string]string, len(resp.Nodes))
 	nodes := make([]map[string]any, 0, len(resp.Nodes))
 	for _, node := range resp.Nodes {
 		value := copyProperties(node.Properties)
@@ -35,6 +45,26 @@ func NormalizeGraphResponse(resp api.GraphResponse) (Payload, error) {
 		}
 		if _, ok := value["name"]; !ok {
 			value["name"] = node.ID
+		}
+		stage := trimmedString(value["stage"])
+		if stage == "" {
+			stage = inferNodeStage(node.Type)
+			if stage != "" {
+				value["stage"] = stage
+			}
+		}
+		nodeStage[node.ID] = stage
+		if stage == "entity" {
+			nodeType := strings.TrimSpace(node.Type)
+			if trimmedString(value["entity_type"]) == "" && nodeType != "" && !strings.EqualFold(nodeType, "Entity") {
+				value["entity_type"] = nodeType
+			}
+			if !hasNodeSetMembership(value) && nodeType != "" && !strings.EqualFold(nodeType, "Entity") {
+				value["belongs_to_set"] = []string{nodeType}
+			}
+			if _, ok := value["importance"]; !ok && degree[node.ID] > 0 {
+				value["importance"] = degree[node.ID]
+			}
 		}
 		nodes = append(nodes, value)
 	}
@@ -53,6 +83,17 @@ func NormalizeGraphResponse(resp api.GraphResponse) (Payload, error) {
 		} else if _, ok := value["relation"]; !ok && edge.Label != "" {
 			value["relation"] = edge.Label
 		}
+		if trimmedString(value["edge_class"]) == "" {
+			srcStage, dstStage := nodeStage[edge.Source], nodeStage[edge.Target]
+			switch {
+			case srcStage == "entity" && dstStage == "entity":
+				value["edge_class"] = "semantic"
+			case srcStage == "document" || dstStage == "document" || srcStage == "chunk" || dstStage == "chunk":
+				value["edge_class"] = "provenance"
+			default:
+				value["edge_class"] = "structural"
+			}
+		}
 		links = append(links, value)
 	}
 	colorMaps := map[string]any{"node_set": map[string]string{}}
@@ -68,6 +109,50 @@ func NormalizeGraphResponse(resp api.GraphResponse) (Payload, error) {
 		return Payload{}, err
 	}
 	return DecodePayload(raw)
+}
+
+func inferNodeStage(nodeType string) string {
+	switch strings.ToLower(strings.TrimSpace(nodeType)) {
+	case "textdocument", "document":
+		return "document"
+	case "documentchunk", "chunk":
+		return "chunk"
+	case "entitytype":
+		return "type"
+	case "nodeset":
+		return ""
+	default:
+		return "entity"
+	}
+}
+
+func trimmedString(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func hasNodeSetMembership(props map[string]any) bool {
+	if trimmedString(props["source_node_set"]) != "" {
+		return true
+	}
+	switch v := props["belongs_to_set"].(type) {
+	case []string:
+		for _, item := range v {
+			if strings.TrimSpace(item) != "" {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if trimmedString(item) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func copyProperties(props map[string]any) map[string]any {
