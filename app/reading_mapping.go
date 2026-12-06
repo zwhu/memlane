@@ -230,7 +230,7 @@ func rawSessionEntriesToItems(dataset string, entries []rawSessionEntry, cacheRe
 // = 'direct'): the gateway reports every non-common memory as "knowledge", but a
 // distilled lesson always carries a lesson type, a direct save never does.
 func nativeDirectCatalogRow(row api.CatalogItem) bool {
-	return strings.TrimSpace(row.LessonType) == "" &&
+	return strings.TrimSpace(row.SessionID) == "" && strings.TrimSpace(row.LessonType) == "" &&
 		strings.TrimSpace(row.StateKey) == "" && strings.TrimSpace(row.Category) == "" && row.CommonCategory == ""
 }
 

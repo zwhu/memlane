@@ -49,11 +49,9 @@ func qaMatchesRawRecall(recall *rawRecallContext, q QA) bool {
 		return false
 	}
 	if archiveID := strings.TrimSpace(q.ArchiveID); archiveID != "" {
-		if recall.ArchiveIDs[archiveID] || recall.MessageIDs[archiveID] {
-			return true
-		}
+		return recall.ArchiveIDs[archiveID]
 	}
-	return q.ID != "" && (recall.MessageIDs[q.ID] || recall.ArchiveIDs[q.ID])
+	return q.ID != "" && recall.MessageIDs[q.ID]
 }
 
 func sessionHasRecalledQA(recall *rawRecallContext, qas []QA) bool {
@@ -208,7 +206,8 @@ func (a *App) openRecalledQA(event RecallEvent, dataset string) {
 		if hit.ArchiveID != "" {
 			target.ArchiveBacked = true
 			target.ArchiveIDs[hit.ArchiveID] = true
-		} else if hit.MessageID != "" {
+		}
+		if hit.MessageID != "" {
 			target.MessageIDs[hit.MessageID] = true
 		}
 	}

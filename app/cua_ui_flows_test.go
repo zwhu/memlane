@@ -147,6 +147,10 @@ func TestSilentSSEMarksStaleAndRefreshesOnActivation(t *testing.T) {
 		Projects:       []Project{{ID: "p", Name: "Memlane", Dataset: "ds"}},
 		ProjectControl: &ProjectControlConfig{URL: srv.URL, ManagementTokenFile: tokenFile},
 	}, nil)
+	a.Client.PolicyRevision = "1"
+	a.access.Loaded = true
+	a.access.Directory.Revision = 1
+	a.syncReadingIdentity()
 	a.page, a.kind, a.project = "知识", "知识", 0
 	s := a.state()
 	s.Loaded = true
@@ -164,7 +168,9 @@ func TestSilentSSEMarksStaleAndRefreshesOnActivation(t *testing.T) {
 		case fn := <-updates:
 			fn()
 		case <-deadline:
-			t.Fatal("reactivating window after silent SSE did not refresh knowledge pane")
+			cur, ok := a.current()
+			t.Fatalf("reactivating window after silent SSE did not refresh knowledge pane: stale=%v samePane=%v loading=%v loaded=%v err=%q cur=(%v,%+v) projects=%+v",
+				a.silentEventStale.Load(), a.state() == s, a.state().Loading, a.state().Loaded, a.state().Error, ok, cur, a.Config.Projects)
 		}
 	}
 	require(t, !a.silentEventStale.Load(), "silentEventStale should be cleared after refresh")

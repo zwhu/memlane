@@ -130,6 +130,8 @@ func (a *App) refreshCurrentKnowledgeOrForgottenPane() {
 	case "知识":
 		if s.Loaded {
 			a.requestKnowledgeFeed(s, knowledgeCheckForChanges)
+		} else {
+			a.loadKnowledgeFeed(s)
 		}
 	case "遗忘盒子":
 		a.loadForgottenMemories(s, true)
