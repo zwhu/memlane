@@ -43,6 +43,7 @@
 | [社区项目如何卸载自己的 Hook](research/agent-hook-ownership-20261130.md) | 共享配置的逐条匹配、混合组保留及来源不确定时的卸载提示 |
 | [hindsight-vs-memlane-20261117.md](research/hindsight-vs-memlane-20261117.md) | Hindsight 能力边界与替换可行性审计 |
 | [工具输出与长期记忆](research/tool-output-memory-defaults-20261203.md) | Mem0、Hindsight、Cognee、TencentDB Agent Memory 的默认输入、隔离对照与测试源码 token 成本 |
+| [记忆价值判定、类型体系与非 LLM 护栏](research/memory-worthiness-and-taxonomy-20261207.md) | Cognee、Mem0、Supermemory 如何决定记什么、记成什么类型，LLM 之外的入库门、确定性核验壳与效用反馈，以及 Memlane 的 ROI 优先级 |
 | [macos-updater-20261119.md](research/macos-updater-20261119.md) | macOS 应用更新机制调研与方案建议 |
 | [trae-ide-memory-processing-20261119.md](research/trae-ide-memory-processing-20261119.md) | TRAE IDE 场景下记忆整理模型执行入口调研 |
 | [native-first-screen-performance-20261122.md](research/native-first-screen-performance-20261122.md) | Native 客户端首屏 20× 性能基线拆解、启动并发风暴归因与优化路线研究 |
