@@ -71,13 +71,13 @@ func TestEnsureCommonConfigRebindsUnboundDefaultInPlace(t *testing.T) {
 	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
 	must(t, err)
 	t.Cleanup(func() { _ = store.Close() })
-	fallback := domain.CommonConfig{ID: defaultCommonID, Name: defaultCommonName, DatasetID: defaultCommonDataset}
-	first, created, err := store.EnsureCommonConfig(ctx, fallback)
+	binding := domain.CommonConfig{ID: defaultCommonID, Name: defaultCommonName, DatasetID: defaultCommonDataset}
+	first, created, err := store.EnsureCommonConfig(ctx, binding)
 	must(t, err)
 	if !created || first.DatasetID != defaultCommonDataset {
 		t.Fatalf("first ensure = %+v created=%t", first, created)
 	}
-	if _, created, err = store.EnsureCommonConfig(ctx, fallback); err != nil || created {
+	if _, created, err = store.EnsureCommonConfig(ctx, binding); err != nil || created {
 		t.Fatalf("second ensure created=%t err=%v, want idempotent", created, err)
 	}
 	// Binding another dataset unbinds the default row; removing that binding
@@ -85,7 +85,7 @@ func TestEnsureCommonConfigRebindsUnboundDefaultInPlace(t *testing.T) {
 	must(t, store.UpsertCommonConfig(ctx, domain.CommonConfig{ID: "other", Name: "Other", DatasetID: "other-common"}))
 	_, err = store.DB().ExecContext(ctx, `UPDATE projects SET status='unbound' WHERE dataset_id='other-common'`)
 	must(t, err)
-	again, created, err := store.EnsureCommonConfig(ctx, fallback)
+	again, created, err := store.EnsureCommonConfig(ctx, binding)
 	must(t, err)
 	if !created || again.DatasetID != defaultCommonDataset || again.Status != "active" {
 		t.Fatalf("rebind = %+v created=%t", again, created)

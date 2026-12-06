@@ -50,8 +50,8 @@ func (s *Store) UpsertCommonConfig(ctx context.Context, p CommonConfig) error {
 // binding the provided default when none is bound. An existing bound common
 // dataset always wins; a previously unbound row for the same default dataset is
 // rebound in place (same immutable dataset_id), any other dataset row is refused.
-func (s *Store) EnsureCommonConfig(ctx context.Context, fallback CommonConfig) (CommonConfig, bool, error) {
-	if err := requireIDs(fallback.ID, fallback.Name, fallback.DatasetID); err != nil {
+func (s *Store) EnsureCommonConfig(ctx context.Context, binding CommonConfig) (CommonConfig, bool, error) {
+	if err := requireIDs(binding.ID, binding.Name, binding.DatasetID); err != nil {
 		return CommonConfig{}, false, err
 	}
 	var created bool
@@ -67,7 +67,7 @@ func (s *Store) EnsureCommonConfig(ctx context.Context, fallback CommonConfig) (
 				'applied',json('{}'),'extra',json_object('source','default')),?,?)
 			ON CONFLICT(dataset_id) DO UPDATE SET status='active',deleted_at='',updated_at=excluded.updated_at
 			WHERE projects.kind='common' AND projects.status='unbound'`,
-			fallback.DatasetID, fallback.ID, fallback.Name, defaultText(fallback.DatasetName, fallback.Name), now, now)
+			binding.DatasetID, binding.ID, binding.Name, defaultText(binding.DatasetName, binding.Name), now, now)
 	})
 	if err != nil {
 		return CommonConfig{}, false, err
