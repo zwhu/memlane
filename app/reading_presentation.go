@@ -279,7 +279,7 @@ func itemPresentation(i Item) Presentation {
 	if i.Session != nil {
 		p.TechnicalFields = []ReadingField{{"会话 ID", i.ID}, {"数据组 ID", i.Dataset}, {"所属主体 ID", i.Session.User}, {"最近活动时间", i.Date}, {"服务端首次记录时间", i.Session.Started}}
 		if agent := strings.TrimSpace(i.Session.Agent); agent != "" {
-			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"来源 Agent", agent})
+			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"来源 Agent", sessionSourceAgentDisplay(i)})
 		}
 		if i.Session.IsSubagent {
 			p.TechnicalFields = append(p.TechnicalFields, ReadingField{"子会话角色", orDefault(subagentRoleLabel(i.Session), "未命名角色")})

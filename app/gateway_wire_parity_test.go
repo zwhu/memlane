@@ -1708,7 +1708,7 @@ func TestGatewayWireParityMissingSessionHistoryDegradation(t *testing.T) {
 		"历史会话 ID",
 		prunedSID,
 		"来源 Agent",
-		"Agy",
+		"Gemini App",
 		"返回来源记忆",
 	} {
 		if !tt.HasText(want) {
