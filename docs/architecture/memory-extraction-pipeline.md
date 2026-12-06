@@ -12,7 +12,7 @@
 
 [归档读取](../../core/gateway/raw_archive.go) · [归档搜索](../../core/gateway/search_reading_graph.go) · [原生写入](../../core/engine/native/engine.go) · [补全提供方](../../core/engine/native/completion_provider.go) · [桥接驱动](../../kit/agents/bridge/drivers.go) · [故障分类](../../kit/agents/bridge/fault.go) · [工具摘要](../../core/engine/native/turns.go) · [提炼提示词](../../core/engine/native/prompts/coding_distill_and_graph.txt) · [提炼校验与提交](../../core/engine/native/extract.go) · [声明式结算](../../core/gateway/inbox_worker.go)
 
-**何时进入提炼队列。** 宿主报告会话结束或触发手动同步时，有符合条件的新材料即可排队。自动批次默认累计 150 条已保存问答和可参与的工具轨迹。入库前跳过的调用不计入门槛；低流量会话从本批首条待提炼问答起算 24 小时兜底。自动批次还受同会话上次成功后的 24 小时冷却约束。进入队列与执行完成各自有回执。普通图谱关系随记忆批次提炼，模型通常在同一请求输出结论和关系；对不接受组合格式的模型，引擎支持先提炼结论、再据此抽图。[默认参数](../../cmd/memlane/daemon.go) · [批次调度](../../core/domain/unified_extraction.go) · [提炼执行](../../core/engine/native/extract.go)
+**何时进入提炼队列。** 宿主报告 `SessionEnd`、触发手动单条「提炼这条问答」或显式 MCP `remember` 时立即排队提炼。未收到 `SessionEnd` 的会话采用「空闲防抖 + 长会话双兜底」：同会话连续静默 **30 分钟**无新问答与工具轨迹时整批提炼（持续对话或运行工具期间自动顺延）；若持续活跃，同会话未提炼自动问答累计满 **12 轮**（不计工具轨迹条数）或距首条待提炼问答满 **2 小时**即先切批提炼。失败退避（`retry_backoff`）与已手动触发条目不受防抖或启动收口影响；后台启动时对超过当前策略的存量等待问答幂等收紧到期时间。普通图谱关系随记忆批次提炼，模型通常在同一请求输出结论和关系；对不接受组合格式的模型，引擎支持先提炼结论、再据此抽图。[默认参数](../../cmd/memlane/daemon.go) · [批次调度](../../core/domain/unified_gateway.go) · [提炼执行](../../core/engine/native/extract.go)
 
 **如何有界领取。** 同一数据集同一时间运行一个会话切片，4 个收件 Worker 中保留 1 个快采集槽。同一项目、数据集、会话内，较早批次只要仍有等待、在途或尚未核对的成员，便继续阻断后继。本批仍有未决成员且部分成员已知失败时，先处理本批失败。全批已进入失败终态后，后续批次可以领取，原失败仍可手动重试。候选按大小分三档，小档至多 4 轮、20 条、24 KiB，中档在单片预算内，其余进大档。首片从就绪入队起等满 15 分钟优先，续片从上一片推进起等满 5 分钟优先，老化候选按等待起点排序。
 

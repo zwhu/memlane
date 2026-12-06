@@ -1052,10 +1052,6 @@ func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent d
 	if title, ok := fields["question"].(string); req.Kind == engine.IngestKindCaptureQA && ok && strings.TrimSpace(title) != "" {
 		metadata["archive_title"] = strings.TrimSpace(title)
 	}
-	meta, err := json.Marshal(metadata)
-	if err != nil {
-		return "", "", "", false, err
-	}
 	purpose = "qa"
 	switch req.Kind {
 	case engine.IngestKindCaptureTrace:
@@ -1073,9 +1069,18 @@ func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent d
 			auxiliary = ""
 		}
 	}
+	now := time.Now().UTC()
+	policy := s.sessionExtractPolicy()
 	readyAt := ""
-	if automatic && !explicit && req.Kind == engine.IngestKindCaptureQA && s.cfg.SessionExtractFallback > 0 {
-		readyAt = domain.FormatUTCMicro(time.Now().Add(s.cfg.SessionExtractFallback))
+	if automatic && !explicit && req.Kind == engine.IngestKindCaptureQA {
+		readyAt = policy.InitialReadyAt(now)
+		if readyAt != "" {
+			metadata["deferred_since"] = domain.FormatUTCMicro(now)
+		}
+	}
+	meta, err := json.Marshal(metadata)
+	if err != nil {
+		return "", "", "", false, err
 	}
 	m := domain.UnifiedMessage{ReadyAt: readyAt, AuxiliaryKind: auxiliary, TaskID: newTask, CaptureKey: key, NativeIdempotencyKey: key, DatasetID: p.DatasetID, ProjectID: p.ID,
 		SessionID: req.SessionID, AgentID: agent.ID, UserID: req.UserID, Kind: string(req.Kind), DeliveryPurpose: purpose,
@@ -1085,7 +1090,10 @@ func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent d
 	if !explicit {
 		binding = sessionBindingKey(agent.ID, req.SessionID)
 	}
-	task, purpose, err = s.store.EnqueueGatewayCaptureWithPurpose(ctx, m, automatic, binding)
+	if explicit {
+		policy = domain.SessionExtractPolicy{}
+	}
+	task, purpose, err = s.store.EnqueueGatewayCaptureWithSchedule(ctx, m, automatic, policy, binding)
 	if err == nil {
 		s.inbox.Notify()
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -209,8 +210,59 @@ func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []Unifi
 	})
 }
 
+// SessionExtractPolicy controls automatic per-session extraction batching:
+// idle debounce slides deferred automatic QAs forward while the session is
+// active (capped by Fallback from the batch's first deferred QA), and BatchQAs
+// releases all deferred automatic QAs once enough QA turns accumulate.
+type SessionExtractPolicy struct {
+	Idle     time.Duration
+	Fallback time.Duration
+	BatchQAs int
+}
+
+const unifiedDeferredAutoQA = `archive_state='available' AND kind='capture_qa' AND delivery_purpose='qa'
+	AND extract_phase IN ('awaiting_capture','queued') AND extract_result_unknown=0
+	AND extract_ready_at<>''
+	AND coalesce(json_extract(meta_json,'$.automatic'),1)=1
+	AND coalesce(json_extract(meta_json,'$.explicit_remember'),0)=0
+	AND coalesce(json_extract(meta_json,'$.manual_requested_at'),'')=''`
+
+func parseScheduleTime(s string) (time.Time, bool) {
+	if t, ok := ParseUTCMicro(s); ok {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(s)); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func (p SessionExtractPolicy) enabled() bool {
+	return p.Idle > 0 || p.Fallback > 0 || p.BatchQAs > 0
+}
+
+func (p SessionExtractPolicy) InitialReadyAt(now time.Time) string {
+	var d time.Duration
+	switch {
+	case p.Idle > 0 && p.Fallback > 0:
+		d = min(p.Idle, p.Fallback)
+	case p.Idle > 0:
+		d = p.Idle
+	case p.Fallback > 0:
+		d = p.Fallback
+	default:
+		return ""
+	}
+	return FormatUTCMicro(now.Add(d))
+}
+
 func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m UnifiedMessage, automatic bool, binding ...string) (string, string, error) {
+	return s.EnqueueGatewayCaptureWithSchedule(ctx, m, automatic, SessionExtractPolicy{}, binding...)
+}
+
+func (s *UnifiedStore) EnqueueGatewayCaptureWithSchedule(ctx context.Context, m UnifiedMessage, automatic bool, policy SessionExtractPolicy, binding ...string) (string, string, error) {
 	task := m.TaskID
+	now := time.Now().UTC()
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		acl, _, err := unifiedGatewayAccess(ctx, tx, m.ProjectID, m.DatasetID, m.AgentID)
 		if err != nil {
@@ -242,12 +294,141 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m U
 		if _, err := insertUnifiedMessage(ctx, tx, m); err != nil {
 			return err
 		}
+		if automatic && m.DeliveryPurpose != "archive_only" && (m.Kind == "capture_qa" || m.Kind == "capture_trace") && policy.enabled() {
+			if _, err := applySessionExtractScheduleTx(ctx, tx, m.DatasetID, m.SessionID, m.AgentID, m.UserID, policy, now); err != nil {
+				return err
+			}
+		}
 		if len(binding) > 0 && binding[0] != "" {
-			return upsertUnifiedBinding(ctx, tx, binding[0], m.ProjectID, float64(time.Now().Unix()))
+			return upsertUnifiedBinding(ctx, tx, binding[0], m.ProjectID, float64(now.Unix()))
 		}
 		return nil
 	})
 	return task, m.DeliveryPurpose, err
+}
+
+func applySessionExtractScheduleTx(ctx context.Context, tx *sql.Tx, dataset, session, agent, user string, policy SessionExtractPolicy, now time.Time) (bool, error) {
+	if !policy.enabled() || dataset == "" || session == "" {
+		return false, nil
+	}
+	var count int
+	var firstRaw string
+	err := tx.QueryRowContext(ctx, `SELECT count(*), coalesce(min(coalesce(nullif(json_extract(meta_json,'$.deferred_since'),''), event_at)), '')
+		FROM messages WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND `+unifiedDeferredAutoQA,
+		dataset, session, agent, user).Scan(&count, &firstRaw)
+	if err != nil || count == 0 {
+		return false, err
+	}
+	stamp := FormatUTCMicro(now)
+	if policy.BatchQAs > 0 && count >= policy.BatchQAs {
+		return true, execSQL(ctx, tx, `UPDATE messages SET extract_ready_at='', updated_at=?
+			WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND `+unifiedDeferredAutoQA,
+			stamp, dataset, session, agent, user)
+	}
+	if policy.Idle <= 0 {
+		return false, nil
+	}
+	target := now.Add(policy.Idle)
+	if policy.Fallback > 0 {
+		if firstAt, ok := parseScheduleTime(firstRaw); ok {
+			if capAt := firstAt.Add(policy.Fallback); capAt.Before(target) {
+				target = capAt
+			}
+		}
+	}
+	if !target.After(now) {
+		return true, execSQL(ctx, tx, `UPDATE messages SET extract_ready_at='', updated_at=?
+			WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND `+unifiedDeferredAutoQA,
+			stamp, dataset, session, agent, user)
+	}
+	readyAt := FormatUTCMicro(target)
+	return false, execSQL(ctx, tx, `UPDATE messages SET extract_ready_at=?, updated_at=?
+		WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND `+unifiedDeferredAutoQA,
+		readyAt, stamp, dataset, session, agent, user)
+}
+
+// ClampDeferredExtractions tightens any pre-existing deferred automatic QA
+// deadlines that exceed the active idle/fallback/batch policy (e.g. after
+// upgrading from a 24h fallback) without ever touching retry_backoff or manual rows.
+func (s *UnifiedStore) ClampDeferredExtractions(ctx context.Context, policy SessionExtractPolicy, now time.Time) (clamped, released int, err error) {
+	if !policy.enabled() {
+		return 0, 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	type group struct {
+		dataset, session, agent, user string
+		qaCount                       int
+		firstQA, lastActivity         string
+	}
+	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
+		groups, err := queryOptionalList(ctx, tx, `SELECT m.dataset_id, m.session_id, m.agent_id, m.user_id,
+			count(*),
+			coalesce(min(coalesce(nullif(json_extract(m.meta_json,'$.deferred_since'),''), m.event_at)), ''),
+			coalesce((SELECT max(coalesce(nullif(json_extract(a.meta_json,'$.deferred_since'),''), a.event_at))
+				FROM messages a
+				WHERE a.dataset_id=m.dataset_id AND a.session_id=m.session_id AND a.agent_id=m.agent_id AND a.user_id=m.user_id
+				AND a.archive_state='available' AND a.kind IN ('capture_qa','capture_trace')), '')
+			FROM messages m
+			WHERE `+unifiedDeferredAutoQA+`
+			GROUP BY m.dataset_id, m.session_id, m.agent_id, m.user_id`, func(row scanner) (g group, err error) {
+			err = row.Scan(&g.dataset, &g.session, &g.agent, &g.user, &g.qaCount, &g.firstQA, &g.lastActivity)
+			return
+		})
+		if err != nil {
+			return err
+		}
+		stamp := FormatUTCMicro(now)
+		for _, g := range groups {
+			release := policy.BatchQAs > 0 && g.qaCount >= policy.BatchQAs
+			var target time.Time
+			hasTarget := false
+			if !release {
+				if policy.Idle > 0 {
+					if lastAt, ok := parseScheduleTime(g.lastActivity); ok {
+						target, hasTarget = lastAt.Add(policy.Idle), true
+					}
+				}
+				if policy.Fallback > 0 {
+					if firstAt, ok := parseScheduleTime(g.firstQA); ok {
+						capAt := firstAt.Add(policy.Fallback)
+						if !hasTarget || capAt.Before(target) {
+							target, hasTarget = capAt, true
+						}
+					}
+				}
+				if hasTarget && !target.After(now) {
+					release = true
+				}
+			}
+			if release {
+				n, err := execAffected(ctx, tx, `UPDATE messages SET extract_ready_at='', updated_at=?
+					WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND `+unifiedDeferredAutoQA,
+					stamp, g.dataset, g.session, g.agent, g.user)
+				if err != nil {
+					return err
+				}
+				released += int(n)
+				continue
+			}
+			if !hasTarget {
+				continue
+			}
+			targetStr := FormatUTCMicro(target)
+			n, err := execAffected(ctx, tx, `UPDATE messages SET extract_ready_at=?, updated_at=?
+				WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND extract_ready_at>? AND `+unifiedDeferredAutoQA,
+				targetStr, stamp, g.dataset, g.session, g.agent, g.user, targetStr)
+			if err != nil {
+				return err
+			}
+			clamped += int(n)
+		}
+		return nil
+	})
+	return clamped, released, err
 }
 
 func (s *Store) CaptureArchiveID(ctx context.Context, task, agent string) (string, error) {

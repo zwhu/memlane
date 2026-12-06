@@ -116,6 +116,15 @@ func (w *InboxWorker) Start(ctx context.Context) {
 	go func() {
 		defer close(run.done)
 		defer cancel()
+		if w.server != nil {
+			if policy := w.server.sessionExtractPolicy(); policy.Idle > 0 || policy.Fallback > 0 || policy.BatchQAs > 0 {
+				if _, released, err := w.store.ClampDeferredExtractions(ctx, policy, time.Now()); err != nil {
+					log.Printf("gateway inbox clamp: %s", sanitizeError(err))
+				} else if released > 0 {
+					w.Notify()
+				}
+			}
+		}
 		var group sync.WaitGroup
 		for range w.cfg.InboxWorkers {
 			group.Go(func() { w.runLoop(ctx, run.drain) })

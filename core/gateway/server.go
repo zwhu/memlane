@@ -41,6 +41,7 @@ type Config struct {
 	InboxMaxPendingBytes    int64
 	InboxPruneInterval      int
 	InboxPruneRetention     time.Duration
+	SessionExtractIdle      time.Duration
 	SessionExtractFallback  time.Duration
 	SessionExtractBatchSize int
 	DatasetExtractCooldown  time.Duration
@@ -206,7 +207,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.MaxBodyBytes < 0 || cfg.SearchTimeout < 0 || cfg.InboxWorkers < 0 || cfg.InboxPollInterval < 0 ||
 		cfg.InboxMaxPendingItems < 0 || cfg.InboxMaxPendingBytes < 0 || cfg.InboxPruneInterval < 0 || cfg.InboxPruneRetention < 0 ||
-		cfg.SessionExtractFallback < 0 || cfg.SessionExtractBatchSize < 0 || cfg.DatasetExtractCooldown < 0 {
+		cfg.SessionExtractIdle < 0 || cfg.SessionExtractFallback < 0 || cfg.SessionExtractBatchSize < 0 || cfg.DatasetExtractCooldown < 0 {
 		return nil, errors.New("gateway limits must be positive")
 	}
 	cfg.MaxBodyBytes = cmp.Or(cfg.MaxBodyBytes, 4<<20)
@@ -260,6 +261,14 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	s.handler = s.routes()
 	return s, nil
+}
+
+func (s *Server) sessionExtractPolicy() domain.SessionExtractPolicy {
+	return domain.SessionExtractPolicy{
+		Idle:     s.cfg.SessionExtractIdle,
+		Fallback: s.cfg.SessionExtractFallback,
+		BatchQAs: s.cfg.SessionExtractBatchSize,
+	}
 }
 
 type gatewayRoute struct {

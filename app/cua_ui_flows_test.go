@@ -243,6 +243,7 @@ func TestTraceFormatPrettyJSONLabelsAndUnescapesHTML(t *testing.T) {
 	requiref(t, strings.HasPrefix(encoded[0], traceInputLabel+"\x00"), "missing input label: %q", encoded[0])
 	requiref(t, strings.Contains(encoded[0], "&&") && strings.Contains(encoded[0], ">") && !strings.Contains(encoded[0], `\u0026`) && !strings.Contains(encoded[0], `\u003e`), "HTML entities not unescaped: %q", encoded[0])
 	requiref(t, strings.Contains(encoded[0], "\n  \"CommandLine\": "), "JSON not pretty-indented: %q", encoded[0])
+	requiref(t, traceNoOutput == "未记录返回内容", "unexpected traceNoOutput copy: %q", traceNoOutput)
 	requiref(t, encoded[1] == "empty\x00"+traceOutputLabel+"\x00"+traceNoOutput, "null result should render clean empty output notice, got %q", encoded[1])
 
 	a := projectUIFixture()

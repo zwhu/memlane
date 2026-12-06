@@ -14,7 +14,7 @@ const (
 	traceOutputLabel = "返回结果"
 	traceErrorLabel  = "错误信息"
 	traceNoInput     = "无输入参数"
-	traceNoOutput    = "无返回内容"
+	traceNoOutput    = "未记录返回内容"
 )
 
 // formatTraceJSON turns a stored tool-trace payload into readable text: JSON is

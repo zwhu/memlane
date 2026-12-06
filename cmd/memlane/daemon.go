@@ -243,7 +243,10 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 			ManagementToken: management, GatewayURL: cfg.GatewayURL, DiscoverHostWorkspaces: true,
 			BridgeTokenFile: cfg.CompletionTokenFile, OutputLanguage: cfg.OutputLanguage,
 			BridgeEndpoint: strings.TrimRight(cfg.GatewayURL, "/") + "/v1",
-			InboxWorkers:   4, SessionExtractFallback: 24 * time.Hour, SessionExtractBatchSize: 150,
+			InboxWorkers:            4,
+			SessionExtractIdle:      30 * time.Minute,
+			SessionExtractFallback:  2 * time.Hour,
+			SessionExtractBatchSize: 12,
 			ProbeRuntime:   map[string]any{"output_language": cfg.OutputLanguage},
 		},
 	}

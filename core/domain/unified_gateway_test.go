@@ -194,3 +194,79 @@ func TestRecoverGatewayWorkUpgradesRetiredPushRows(t *testing.T) {
 		}
 	}
 }
+
+func TestClampDeferredExtractionsAndBackoffIsolation(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	fmtTime := func(d time.Duration) string { return FormatUTCMicro(now.Add(d)) }
+
+	must(t, s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `INSERT INTO messages(task_id,entry_id,dataset_id,project_id,session_id,agent_id,user_id,
+			kind,delivery_purpose,archive_state,capture_phase,extract_phase,extract_ready_at,payload_json,meta_json,event_at,updated_at) VALUES
+			('idle-expired','e1','d','p','s-idle','a','u','capture_qa','qa','available','saved','queued',?,'{}','{"automatic":1}',?,?),
+			('trace-recent-qa','e2','d','p','s-trace','a','u','capture_qa','qa','available','saved','queued',?,'{}','{"automatic":1}',?,?),
+			('trace-recent-tr','e3','d','p','s-trace','a','u','capture_trace','tool_evidence','available','saved','reviewed_empty','','{}','{"automatic":1}',?,?),
+			('fallback-qa1','e4','d','p','s-fallback','a','u','capture_qa','qa','available','saved','queued',?,'{}','{"automatic":1}',?,?),
+			('fallback-qa2','e5','d','p','s-fallback','a','u','capture_qa','qa','available','saved','queued',?,'{}','{"automatic":1}',?,?),
+			('batch-1','e6','d','p','s-batch','a','u','capture_qa','qa','available','saved','queued',?,'{}','{"automatic":1}',?,?),
+			('batch-2','e7','d','p','s-batch','a','u','capture_qa','qa','available','saved','queued',?,'{}','{"automatic":1}',?,?),
+			('batch-3','e8','d','p','s-batch','a','u','capture_qa','qa','available','saved','queued',?,'{}','{"automatic":1}',?,?),
+			('backoff-row','e9','d','p','s-backoff','a','u','capture_qa','qa','available','saved','retry_backoff',?,'{}','{"automatic":1}',?,?),
+			('manual-row','e10','d','p','s-manual','a','u','capture_qa','qa','available','saved','queued',?,'{}','{"automatic":1,"manual_requested_at":"2026-12-06T14:00:00.000000Z"}',?,?)`,
+			fmtTime(23*time.Hour), fmtTime(-40*time.Minute), fmtTime(-40*time.Minute),
+			fmtTime(23*time.Hour), fmtTime(-10*time.Minute), fmtTime(-10*time.Minute),
+			fmtTime(-5*time.Minute), fmtTime(-5*time.Minute),
+			fmtTime(22*time.Hour), fmtTime(-110*time.Minute), fmtTime(-110*time.Minute),
+			fmtTime(22*time.Hour), fmtTime(-5*time.Minute), fmtTime(-5*time.Minute),
+			fmtTime(23*time.Hour), fmtTime(-3*time.Minute), fmtTime(-3*time.Minute),
+			fmtTime(23*time.Hour), fmtTime(-2*time.Minute), fmtTime(-2*time.Minute),
+			fmtTime(23*time.Hour), fmtTime(-1*time.Minute), fmtTime(-1*time.Minute),
+			fmtTime(10*time.Minute), fmtTime(-60*time.Minute), fmtTime(-60*time.Minute),
+			fmtTime(5*time.Hour), fmtTime(-60*time.Minute), fmtTime(-60*time.Minute),
+		)
+	}))
+
+	policy := SessionExtractPolicy{Idle: 30 * time.Minute, Fallback: 2 * time.Hour, BatchQAs: 3}
+	clamped, released, err := s.ClampDeferredExtractions(ctx, policy, now)
+	must(t, err)
+	if clamped != 3 || released != 4 {
+		t.Fatalf("first clamp = (clamped=%d, released=%d), want (3, 4)", clamped, released)
+	}
+
+	readReady := func(task string) (string, string) {
+		t.Helper()
+		var phase, ready string
+		must(t, s.Reader().QueryRowContext(ctx, `SELECT extract_phase, extract_ready_at FROM messages WHERE task_id=?`, task).Scan(&phase, &ready))
+		return phase, ready
+	}
+	if _, ready := readReady("idle-expired"); ready != "" {
+		t.Fatalf("idle-expired ready = %q, want empty", ready)
+	}
+	if _, ready := readReady("trace-recent-qa"); ready != fmtTime(25*time.Minute) {
+		t.Fatalf("trace-recent-qa ready = %q, want %q (last trace + 30m)", ready, fmtTime(25*time.Minute))
+	}
+	for _, id := range []string{"fallback-qa1", "fallback-qa2"} {
+		if _, ready := readReady(id); ready != fmtTime(10*time.Minute) {
+			t.Fatalf("%s ready = %q, want %q (first QA + 2h cap)", id, ready, fmtTime(10*time.Minute))
+		}
+	}
+	for _, id := range []string{"batch-1", "batch-2", "batch-3"} {
+		if _, ready := readReady(id); ready != "" {
+			t.Fatalf("%s ready = %q, want empty (batch threshold)", id, ready)
+		}
+	}
+	if phase, ready := readReady("backoff-row"); phase != "retry_backoff" || ready != fmtTime(10*time.Minute) {
+		t.Fatalf("retry_backoff row modified: phase=%q ready=%q", phase, ready)
+	}
+	if _, ready := readReady("manual-row"); ready != fmtTime(5*time.Hour) {
+		t.Fatalf("manual row modified: ready=%q", ready)
+	}
+
+	// Second call at the same timestamp must be idempotent.
+	clamped2, released2, err := s.ClampDeferredExtractions(ctx, policy, now)
+	must(t, err)
+	if clamped2 != 0 || released2 != 0 {
+		t.Fatalf("second clamp not idempotent: (%d, %d)", clamped2, released2)
+	}
+}
