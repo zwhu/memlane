@@ -44,6 +44,8 @@
 | [hindsight-vs-memlane-20261117.md](research/hindsight-vs-memlane-20261117.md) | Hindsight 能力边界与替换可行性审计 |
 | [工具输出与长期记忆](research/tool-output-memory-defaults-20261203.md) | Mem0、Hindsight、Cognee、TencentDB Agent Memory 的默认输入、隔离对照与测试源码 token 成本 |
 | [记忆价值判定、类型体系与非 LLM 护栏](research/memory-worthiness-and-taxonomy-20261207.md) | Cognee、Mem0、Supermemory 如何决定记什么、记成什么类型，LLM 之外的入库门、确定性核验壳与效用反馈，以及 Memlane 的 ROI 优先级 |
+| [业界公开记忆基准实测与 v30 短板诊断](research/industry-memory-benchmark-baseline-20261207.md) | LoCoMo 与 LongMemEval 在 Unified v30 上的快慢检索、抗噪衰减、`state_key` 消融、对抗拒答率与 `hybrid` 延迟实测基线 |
+| [Memlane 专属编码记忆评测集 v1](research/coding-memory-eval-suite-20261207.md) | 纯 Go 零网络 6 维度 44 题常驻回归基准（防呆快查、词法桥接、换版纯净度、快慢取证、ACL 配额与诱饵拒答） |
 | [macos-updater-20261119.md](research/macos-updater-20261119.md) | macOS 应用更新机制调研与方案建议 |
 | [trae-ide-memory-processing-20261119.md](research/trae-ide-memory-processing-20261119.md) | TRAE IDE 场景下记忆整理模型执行入口调研 |
 | [native-first-screen-performance-20261122.md](research/native-first-screen-performance-20261122.md) | Native 客户端首屏 20× 性能基线拆解、启动并发风暴归因与优化路线研究 |
