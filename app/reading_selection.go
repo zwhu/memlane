@@ -33,13 +33,18 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	if s.HomeAnchor != nil && s.HomeAnchor.Key() != i.Key() {
 		s.HomeAnchor = nil
 	}
-	s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = nil, false, false, 0
+	sameSelected := s.Selected != nil && s.Selected.Key() == i.Key() && matchesSessionItem(*s.Selected, i)
+	keepSessionTab := !human && sameSelected && i.Session != nil
+	if !keepSessionTab {
+		s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = nil, false, false, 0
+	}
 	s.SubagentParent, s.SubagentParentPage, s.History, s.SourceReturn, s.Error = nil, nil, nil, nil, ""
-	a.resetOverviewFloor(s)
+	if !keepSessionTab {
+		a.resetOverviewFloor(s)
+	}
 	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
 	fence := a.captureReadFence(s, i.Key())
 	s.Reading = true
-	sameSelected := s.Selected != nil && s.Selected.Key() == i.Key() && matchesSessionItem(*s.Selected, i)
 	if !sameSelected || keyForReading("", *s.Selected, a.readingGeneration(s)) != keyForReading("", i, a.readingGeneration(s)) {
 		s.Selected = &i
 	}
@@ -100,9 +105,14 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 				withdrawRawRecallSession(s)
 				return
 			}
-			s.Selected, s.SourcePage, s.SessionSubagents = &result, sessionPage, false
-			if subagentDefaultTools(result, sessionPage) {
-				s.SessionTools = true
+			if keepSessionTab {
+				s.Selected, s.SourcePage = &result, sessionPage
+				s.SessionSubagents = s.SessionSubagents && len(result.Subagents) > 0
+			} else {
+				s.Selected, s.SourcePage, s.SessionSubagents = &result, sessionPage, false
+				if subagentDefaultTools(result, sessionPage) {
+					s.SessionTools = true
+				}
 			}
 			a.publishOverviewTitle(result)
 			kept, updatedSession := s.Items[:0], false

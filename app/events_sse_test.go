@@ -599,3 +599,56 @@ func TestOverviewMonitorErrorUnreachableNoStormAndNavHopPreservesDue(t *testing.
 	drainReading(t, updates, func() bool { return a.overview.RefreshDue })
 	requiref(t, bootstrapCalls.Load() == 2, "aborted transition timer should restore RefreshDue instead of firing loadOverview: calls=%d", bootstrapCalls.Load())
 }
+
+func TestSessionUpdatedSSEPreservesToolsAndSubagentsTab(t *testing.T) {
+	tokenFile := p1TestTokenFile(t)
+	var historyCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/raw-records":
+			_, _ = w.Write([]byte(`{"items":[{"kind":"session","session_id":"s-1","dataset_id":"ds-1","agent_id":"antigravity","user_id":"u-1","title":"继续","last_activity_at":"2026-12-06T09:03:42Z","msg_count":4,"tool_calls":153,"child_count":1,"children_preview":[{"kind":"session","session_id":"sub-1","dataset_id":"ds-1","agent_id":"antigravity","user_id":"u-1","title":"子会话","is_subagent":true}]}],"has_more":false}`))
+		case "/api/raw-records/session-history":
+			historyCalls.Add(1)
+			_, _ = w.Write([]byte(`{"session_id":"s-1","dataset_id":"ds-1","agent_id":"antigravity","user_id":"u-1","title":"继续","history_paging":true,"page_limit":20,"msg_count":1,"tool_calls":1,"history_available":true,"qas":[{"qa_id":"qa-1","question":"继续","answer":"已处理"}],"traces":[{"id":"tr-1","origin_function":"read_file","method_parameters":{"Path":"a.go"},"method_return_value":null}]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{
+		Projects:       []Project{{ID: "p-1", Name: "memlane", Dataset: "ds-1"}},
+		ProjectControl: &ProjectControlConfig{URL: srv.URL, ManagementTokenFile: tokenFile},
+	}, nil)
+	a.access.Loaded = true
+	a.access.Directory.Revision = 1
+	a.syncReadingIdentity()
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+
+	a.navigateKind("知识", 0, "原始记录")
+	s := a.state()
+	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading && s.Selected != nil && !s.Reading && s.SourcePage != nil })
+
+	// User switches to 工具轨迹 tab.
+	s.SessionTools = true
+	s.SessionSubagents = false
+	beforeCalls := historyCalls.Load()
+
+	// Background session_updated SSE refreshes the raw-records list and re-reads the selected session.
+	a.handleGatewayEvent(api.GatewayEvent{Kind: "session_updated", ProjectID: "p-1", DatasetID: "ds-1"})
+	requiref(t, s.SessionTools, "session_updated must not clear SessionTools while reload starts")
+	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading && historyCalls.Load() > beforeCalls })
+	requiref(t, s.SessionTools, "session_updated background reload must preserve SessionTools=true")
+	requiref(t, !s.SessionSubagents, "session_updated must keep SessionSubagents=false")
+	requiref(t, s.SourcePage != nil && len(s.SourcePage.Traces) == 1, "expected refreshed traces intact")
+
+	// User switches to 子会话 tab; another session_updated preserves it when subagents exist.
+	s.SessionTools = false
+	s.SessionSubagents = true
+	beforeCalls = historyCalls.Load()
+	a.handleGatewayEvent(api.GatewayEvent{Kind: "session_updated", ProjectID: "p-1", DatasetID: "ds-1"})
+	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading && historyCalls.Load() > beforeCalls })
+	requiref(t, s.SessionSubagents && !s.SessionTools, "session_updated must preserve SessionSubagents=true")
+}
