@@ -974,13 +974,13 @@ func TestRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 		switch strings.ToLower(strings.TrimSpace(req.Query)) {
 		case "manager", "tools":
 			out.Hits = []engine.SearchHit{
-				{DatasetID: ds, DocumentID: "both", Score: .17},
-				{DatasetID: ds, DocumentID: "main", Score: .23},
+				{DatasetID: ds, DocumentID: "both", Score: .23},
+				{DatasetID: ds, DocumentID: "main", Score: .17},
 			}
 		case "pnpm", "yarn":
 			out.Hits = []engine.SearchHit{
-				{DatasetID: ds, DocumentID: "extra", Score: .01},
-				{DatasetID: ds, DocumentID: "both", Score: .02},
+				{DatasetID: ds, DocumentID: "extra", Score: .02},
+				{DatasetID: ds, DocumentID: "both", Score: .01},
 				{DatasetID: "hidden-dataset", DocumentID: "hidden-doc"},
 			}
 			gc.Entities = []engine.GraphSearchEntity{
@@ -1032,12 +1032,12 @@ func TestRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 		}
 		switch i {
 		case 0:
-			if result.Hits[0].Score != .17 || result.Hits[1].Score != .23 || strings.Contains(string(data), `"event_id"`) {
+			if result.Hits[0].Score != .23 || result.Hits[1].Score != .17 || strings.Contains(string(data), `"event_id"`) {
 				t.Fatalf("legacy MCP response = %s", data)
 			}
 		case 1, 2, 3, 4:
 			gc := result.GraphContext
-			if result.Hits[0].Score >= result.Hits[1].Score || result.Hits[1].Score >= result.Hits[2].Score ||
+			if result.Hits[0].Score <= result.Hits[1].Score || result.Hits[1].Score <= result.Hits[2].Score ||
 				gc == nil || len(gc.Entities) != 1 || len(gc.Entities[0].Edges) != 2 ||
 				len(gc.Facts) != 1 || gc.Facts[0].Text != "expansion fact" {
 				t.Fatalf("expected fused scores and graph: %s", data)

@@ -510,9 +510,13 @@ func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, ki
 		}
 		if req.Kind == engine.IngestKindDocument {
 			meta := req.SourceMeta.ExternalMetadata
+			effectiveDate := strings.TrimSpace(req.SourceMeta.ContextDate)
+			if effectiveDate == "" {
+				effectiveDate = time.Now().Format(time.DateOnly)
+			}
 			return (memoryWrite{
 				id: id, dataset: ds, kind: kind, key: key, title: title, content: body,
-				hash: hash, session: session, agent: agent, date: req.SourceMeta.ContextDate,
+				hash: hash, session: session, agent: agent, date: effectiveDate,
 				lessonType: field(meta, "lesson_type"), stateKey: field(meta, "state_key"),
 				category: field(meta, "common_category"), metadata: payload, stamp: stamp,
 			}).insert(ctx, tx)

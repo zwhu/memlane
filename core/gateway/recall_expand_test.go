@@ -29,15 +29,15 @@ func (e *expandedRecallEngine) Search(_ context.Context, req engine.SearchReques
 	out := engine.SearchResult{OK: true}
 	switch strings.ToLower(req.Query) {
 	case "manager":
-		out.Hits = []engine.SearchHit{{DatasetID: ds, DocumentID: "both", Title: "primary", Score: .21},
-			{DatasetID: ds, DocumentID: "main", Title: "primary only", Score: .35}}
+		out.Hits = []engine.SearchHit{{DatasetID: ds, DocumentID: "both", Title: "primary", Score: .35},
+			{DatasetID: ds, DocumentID: "main", Title: "primary only", Score: .21}}
 		out.GraphContext = &engine.GraphSearchContext{
 			Entities: []engine.GraphSearchEntity{{DatasetID: ds, Name: "Packages", Edges: []engine.GraphSearchEdge{{Text: "primary edge"}}}},
 			Facts:    []engine.GraphSearchFact{{DatasetID: ds, Text: "primary fact"}},
 		}
 	case "pnpm", "yarn":
-		out.Hits = []engine.SearchHit{{DatasetID: ds, DocumentID: "extra", Title: "extra only", Score: .01},
-			{DatasetID: ds, DocumentID: "both", Title: "extension", Score: .07}}
+		out.Hits = []engine.SearchHit{{DatasetID: ds, DocumentID: "extra", Title: "extra only", Score: .07},
+			{DatasetID: ds, DocumentID: "both", Title: "extension", Score: .01}}
 		out.GraphContext = &engine.GraphSearchContext{
 			Entities: []engine.GraphSearchEntity{
 				{DatasetID: ds, Name: " Packages ", Edges: []engine.GraphSearchEdge{{Text: "extra edge"}}},
@@ -94,14 +94,14 @@ func TestHTTPRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 			wantKeys := []string{"channel", "common_included", "context", "degraded_to_chunks", "event_id", "graph_context", "hits", "mode", "ok", "partial", "scopes"}
 			got := decodeResponse[map[string]any](t, w)
 			if !slices.Equal(slices.Sorted(maps.Keys(got)), wantKeys) || got["channel"] != "automatic" || got["mode"] != "hybrid" ||
-				len(out.Hits) != 2 || out.Hits[0].Score != .21 || out.Hits[1].Score != .35 {
+				len(out.Hits) != 2 || out.Hits[0].Score != .35 || out.Hits[1].Score != .21 {
 				t.Fatalf("legacy recall response = %s", w.Body)
 			}
 		} else {
 			gc := out.GraphContext
 			if len(out.Hits) != 3 || out.Hits[0].DocumentID != "both" || out.Hits[0].Title != "primary" ||
 				out.Hits[1].DocumentID != "main" || out.Hits[2].DocumentID != "extra" ||
-				out.Hits[0].Score >= out.Hits[1].Score || out.Hits[1].Score >= out.Hits[2].Score ||
+				out.Hits[0].Score <= out.Hits[1].Score || out.Hits[1].Score <= out.Hits[2].Score ||
 				len(gc.Entities) != 1 || len(gc.Entities[0].Edges) != 2 || len(gc.Facts) != 2 {
 				t.Fatalf("expected fused hits and graph: %s", w.Body)
 			}

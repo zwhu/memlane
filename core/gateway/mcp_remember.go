@@ -90,6 +90,7 @@ func (m rememberService) Remember(ctx context.Context, in mcp.RememberRequest) (
 		return mcp.RememberResult{}, domain.ErrInvalidArgument
 	}
 	req := captureRequest{hookScope: hookScope{SessionID: session}, Kind: in.Kind, MessageID: in.MessageID,
+		archiveSession: in.Kind == engine.IngestKindDocument && strings.TrimSpace(in.SessionID) == "",
 		inboxPayload: inboxPayload{Content: payload, UserID: in.ReceiptUser, EngineUserID: in.UserID, IdempotencyKey: in.IdempotencyKey,
 			SourceMeta: engine.SourceMeta{ContextDate: in.ContextDate, ExternalMetadata: in.Metadata}}}
 	task, key, _, deduplicated, err := m.server.enqueueCapture(ctx, req, in.Agent, in.Project, fields, in.Automatic, true)

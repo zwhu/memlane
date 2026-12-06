@@ -22,6 +22,10 @@ type catalogItem struct {
 	DocID          string `json:"doc_id"`
 	DocumentID     string `json:"document_id"`
 	Kind           string `json:"kind"`
+	MemoryKind     string `json:"memory_kind,omitempty"` // memories.kind: memory|direct|common
+	// SourceEntryIDs are the raw archive entry ids (QA/tool evidence) the memory
+	// was distilled from, so readers can anchor provenance to the exact entry.
+	SourceEntryIDs []string `json:"source_entry_ids,omitempty"`
 	Title          string `json:"title"`
 	DocName        string `json:"doc_name"`
 	DocLabel       string `json:"doc_label"`
@@ -51,7 +55,7 @@ const documentDay = `-coalesce(CAST(replace(d.effective_date,'-','') AS INTEGER)
 const docFields = `d.dataset_id,d.id,` + documentKind + `,d.title,` + documentName + `,` + documentLabel + `,
   d.effective_date,d.category,` + commonCategory + `,` + documentRecallCount + `,d.created_at,d.updated_at,
   d.lesson_type,d.state_key,d.session_id,d.content_hash,
-  coalesce(json_extract(d.meta_json,'$.pipeline_status'),''),d.agent_id`
+  coalesce(json_extract(d.meta_json,'$.pipeline_status'),''),d.agent_id,d.kind,d.source_message_ids_json`
 
 const projectField = `CASE WHEN json_extract(ref.value,'$.kind')='common' THEN '' ELSE json_extract(ref.value,'$.project') END`
 
@@ -59,11 +63,18 @@ const catalogDatasetSource = ` FROM json_each(?1) ref JOIN memories d ON d.datas
 
 func scanCatalog(row rowScanner, tail ...any) (catalogItem, error) {
 	var item catalogItem
+	var sources string
 	values := []any{&item.DatasetID, &item.DocID, &item.Kind, &item.Title, &item.DocName, &item.DocLabel,
 		&item.EffectiveDate, &item.Category, &item.CommonCategory, &item.RecallCount, &item.CreatedAt, &item.UpdatedAt,
-		&item.LessonType, &item.StateKey, &item.SessionID, &item.ContentHash, &item.PipelineStatus, &item.AgentID, &item.ProjectID}
+		&item.LessonType, &item.StateKey, &item.SessionID, &item.ContentHash, &item.PipelineStatus, &item.AgentID, &item.MemoryKind, &sources, &item.ProjectID}
 	err := row.Scan(append(values, tail...)...)
 	item.DocumentID = item.DocID
+	if err == nil && sources != "" && json.Unmarshal([]byte(sources), &item.SourceEntryIDs) != nil {
+		item.SourceEntryIDs = nil
+	}
+	if len(item.SourceEntryIDs) == 0 {
+		item.SourceEntryIDs = nil
+	}
 	return item, err
 }
 
@@ -377,9 +388,16 @@ func catalogItemFromMemory(project string, row domain.UnifiedMemoryPageRow) cata
 	if row.Kind == "common" {
 		kind = "common"
 	}
+	var sources []string
+	if row.SourceMessageIDsJSON != "" && json.Unmarshal([]byte(row.SourceMessageIDsJSON), &sources) != nil {
+		sources = nil
+	}
+	if len(sources) == 0 {
+		sources = nil
+	}
 	return catalogItem{ProjectID: project, DatasetID: row.DatasetID, DocID: row.ID, DocumentID: row.ID,
 		Title: row.Title, DocName: firstNonEmptyString(row.DocName, row.Title), DocLabel: firstNonEmptyString(row.DocLabel, row.Title),
-		Kind: kind, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal, Category: row.Category, CommonCategory: row.CommonCategory,
+		Kind: kind, MemoryKind: row.Kind, SourceEntryIDs: sources, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal, Category: row.Category, CommonCategory: row.CommonCategory,
 		ContentHash: row.ContentHash, SessionID: row.SessionID, AgentID: row.AgentID, AgentKind: row.AgentKind, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		LessonType: row.LessonType, StateKey: row.StateKey}
 }

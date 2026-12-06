@@ -46,6 +46,36 @@ func (s *Store) UpsertCommonConfig(ctx context.Context, p CommonConfig) error {
 	})
 }
 
+// EnsureCommonConfig returns the bound common-knowledge dataset, atomically
+// binding the provided default when none is bound. An existing bound common
+// dataset always wins; a previously unbound row for the same default dataset is
+// rebound in place (same immutable dataset_id), any other dataset row is refused.
+func (s *Store) EnsureCommonConfig(ctx context.Context, binding CommonConfig) (CommonConfig, bool, error) {
+	if err := requireIDs(binding.ID, binding.Name, binding.DatasetID); err != nil {
+		return CommonConfig{}, false, err
+	}
+	var created bool
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		bound, err := queryScalar[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM projects WHERE kind='common' AND status<>'unbound')`)
+		if err != nil || bound {
+			return err
+		}
+		now := NowUTCMicro()
+		created = true
+		return execOne(ctx, tx, `INSERT INTO projects(dataset_id,id,kind,name,dataset_name,status,config_json,created_at,updated_at)
+			VALUES(?,?,'common',?,?,'active',json_object('code_enabled',0,'desired_revision',0,'operation_id','',
+				'applied',json('{}'),'extra',json_object('source','default')),?,?)
+			ON CONFLICT(dataset_id) DO UPDATE SET status='active',deleted_at='',updated_at=excluded.updated_at
+			WHERE projects.kind='common' AND projects.status='unbound'`,
+			binding.DatasetID, binding.ID, binding.Name, defaultText(binding.DatasetName, binding.Name), now, now)
+	})
+	if err != nil {
+		return CommonConfig{}, false, err
+	}
+	common, err := s.GetCommonConfig(ctx)
+	return common, created, err
+}
+
 func unifiedProjectStatus(status string) string {
 	if status == "" || status == "verified" {
 		return "active"

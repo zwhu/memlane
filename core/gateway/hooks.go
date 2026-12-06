@@ -237,6 +237,9 @@ type captureRequest struct {
 	ParentSessionID string            `json:"parent_session_id,omitempty"`
 	SubagentRole    string            `json:"subagent_role,omitempty"`
 	auxiliaryKind   string
+	// archiveSession marks a SessionID synthesized only to group a document in
+	// the raw archive; it is never published as the memory's source session.
+	archiveSession bool
 }
 
 func validArchiveContent(kind engine.IngestKind, fields map[string]any) bool {
@@ -903,6 +906,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeEngineError(w, engine.ErrUnsupportedCapability)
 		return
 	}
+	req.archiveSession = req.Kind == engine.IngestKindDocument && strings.TrimSpace(req.SessionID) == ""
 	req.SessionID = firstNonEmptyString(req.SessionID, agent.ID)
 	if req.Kind == engine.IngestKindCaptureQA && strings.TrimSpace(stringField(fields, "question")) == "" && strings.TrimSpace(stringField(fields, "answer")) != "" {
 		prompt, found := s.prompts.last(agent.ID, req.SessionID)
@@ -1011,6 +1015,14 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent domain.Agent, p domain.Project,
 	fields map[string]any, automatic, explicit bool) (task, key, purpose string, deduplicated bool, err error) {
 	req.SourceMeta.SessionID = req.SessionID
+	if req.Kind == engine.IngestKindDocument {
+		if req.archiveSession {
+			req.SourceMeta.SessionID = ""
+		}
+		if strings.TrimSpace(req.SourceMeta.ContextDate) == "" {
+			req.SourceMeta.ContextDate = time.Now().Format(time.DateOnly)
+		}
+	}
 	req.UserID = firstNonEmptyString(req.UserID, agent.PrincipalID, agent.ID)
 	if req.SourceMeta.ExternalMetadata == nil {
 		req.SourceMeta.ExternalMetadata = map[string]any{}

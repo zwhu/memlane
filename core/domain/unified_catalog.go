@@ -121,6 +121,7 @@ type UnifiedMemoryPageRow struct {
 	DocName, DocLabel, Category, CommonCategory string
 	ContentHash, SessionID, AgentID, AgentKind  string
 	CreatedAt, UpdatedAt, LessonType, StateKey  string
+	SourceMessageIDsJSON                        string
 }
 
 func (s *UnifiedStore) ListMemoryPage(ctx context.Context, view, dataset string, after *UnifiedPageCursor, limit int) ([]UnifiedMemoryPageRow, error) {
@@ -132,7 +133,7 @@ func (s *UnifiedStore) ListMemoryPage(ctx context.Context, view, dataset string,
 		var r UnifiedMemoryPageRow
 		err := row.Scan(&r.DatasetID, &r.ID, &r.Kind, &r.Title, &r.LifecycleState, &r.EffectiveDate, &r.SortKey, &r.RecallTotal,
 			&r.DocName, &r.DocLabel, &r.Category, &r.CommonCategory, &r.ContentHash, &r.SessionID, &r.AgentID, &r.AgentKind, &r.CreatedAt,
-			&r.UpdatedAt, &r.LessonType, &r.StateKey)
+			&r.UpdatedAt, &r.LessonType, &r.StateKey, &r.SourceMessageIDsJSON)
 		return r, err
 	}, args...)
 }
@@ -192,7 +193,7 @@ func unifiedMemoryPageSQL(view, dataset string, after *UnifiedPageCursor, limit 
 		coalesce(json_extract(meta_json,'$.doc_name'),''),coalesce(json_extract(meta_json,'$.doc_label'),''),
 		category,coalesce(json_extract(meta_json,'$.common_category'),''),content_hash,session_id,agent_id,
 		coalesce((SELECT kind FROM agents WHERE id=memories.agent_id),''),
-		created_at,updated_at,lesson_type,state_key FROM memories WHERE ` + predicate + " ORDER BY " + order + " LIMIT ?", append(args, limit), nil
+		created_at,updated_at,lesson_type,state_key,source_message_ids_json FROM memories WHERE ` + predicate + " ORDER BY " + order + " LIMIT ?", append(args, limit), nil
 }
 
 type UnifiedSessionPageRow struct {

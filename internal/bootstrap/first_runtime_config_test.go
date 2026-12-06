@@ -1,9 +1,13 @@
 package bootstrap
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/zwhu/memlane/core/domain"
 )
 
 func TestColdRuntimePreparationRecognizesPeerBindingWithoutReinitializing(t *testing.T) {
@@ -31,5 +35,39 @@ func TestColdRuntimePreparationRecognizesPeerBindingWithoutReinitializing(t *tes
 	_, err = env.prepareFirstRuntime(t.Context(), prepared.ConfigPath, nil, false)
 	if !errors.Is(err, errStoreBindingChanged) {
 		t.Fatalf("accepted a peer configuration bound to another store: %v", err)
+	}
+}
+
+func TestWriteFirstRuntimeConfigSeedsDefaultCommonDataset(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	requireNoError(t, err)
+	root := filepath.Join(base, "library-native")
+	requireNoError(t, os.MkdirAll(root, 0o700))
+	tokenFile := filepath.Join(root, "owner.token")
+	requireNoError(t, ensurePrivateToken(tokenFile))
+	configPath := filepath.Join(base, "runtime.json")
+	store := StoreResult{
+		Receipt:   StoreReceipt{Schema: 1, StoreID: "0123456789abcdef0123456789abcdef", StorageInitialized: true},
+		Root:      root,
+		TokenFile: tokenFile,
+		Resources: filepath.Join(base, "resources"),
+	}
+	requireNoError(t, writeFirstRuntimeConfig(configPath, store))
+
+	raw, err := os.ReadFile(configPath)
+	requireNoError(t, err)
+	var parsed struct {
+		CommonDatasets []struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			DatasetID string `json:"dataset_id"`
+		} `json:"common_datasets"`
+	}
+	requireNoError(t, json.Unmarshal(raw, &parsed))
+	if len(parsed.CommonDatasets) != 1 ||
+		parsed.CommonDatasets[0].ID != domain.DefaultCommonID ||
+		parsed.CommonDatasets[0].Name != domain.DefaultCommonName ||
+		parsed.CommonDatasets[0].DatasetID != domain.DefaultCommonDatasetID {
+		t.Fatalf("common_datasets = %+v, want single default common entry", parsed.CommonDatasets)
 	}
 }

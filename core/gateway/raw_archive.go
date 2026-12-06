@@ -241,6 +241,9 @@ func (s *Server) queueArchivedQA(w http.ResponseWriter, ctx context.Context, pro
 		return 0, false
 	}
 	s.inbox.Notify()
+	if queued > 0 {
+		s.PublishEvent("queue_updated", projectID, scope.DatasetID)
+	}
 	return queued, true
 }
 

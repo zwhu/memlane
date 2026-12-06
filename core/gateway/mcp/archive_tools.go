@@ -103,7 +103,7 @@ func readArchiveToolDef() toolDefinition {
 			"project_id":        text,
 			"project_path":      text,
 			"archive_id":        map[string]any{"type": "string", "description": "Exact archived message row ID from a previous read_archive."},
-			"entry_id":          map[string]any{"type": "string", "description": "Source entry ID from recall metadata.source_entry_ids or rawqa:<id>."},
+			"entry_id":          map[string]any{"type": "string", "description": "Source entry ID from recall source_entry_ids or rawqa:<id>."},
 			"document_id":       map[string]any{"type": "string", "description": "Distilled memory document_id from recall; resolves its cited source entries."},
 			"session_id":        map[string]any{"type": "string", "description": "Session ID to inspect chronologically."},
 			"context_turns":     map[string]any{"type": "integer", "minimum": 0, "maximum": 5, "default": 2},

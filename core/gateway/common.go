@@ -27,15 +27,71 @@ func (s *Server) commonDocument(w http.ResponseWriter, r *http.Request) {
 }
 
 type commonInput struct {
-	Category *string `json:"common_category"`
-	Title    *string `json:"title"`
-	Label    *string `json:"label"`
-	Content  *string `json:"content"`
+	Category         *string `json:"common_category"`
+	Title            *string `json:"title"`
+	Label            *string `json:"label"`
+	Content          *string `json:"content"`
+	ExpectedRevision *int    `json:"expected_revision"`
+}
+
+// prepareOnly reports a control-plane "prepare/verify common dataset" request
+// (only expected_revision, no document fields) sent to POST /api/common.
+func (in commonInput) prepareOnly() bool {
+	return in.ExpectedRevision != nil && in.Category == nil && in.Title == nil && in.Label == nil && in.Content == nil
+}
+
+const (
+	defaultCommonID      = domain.DefaultCommonID
+	defaultCommonName    = domain.DefaultCommonName
+	defaultCommonDataset = domain.DefaultCommonDatasetID
+)
+
+// ensureDefaultCommon binds a default common-knowledge dataset in the unified
+// store when none is bound, so native single-store installs (whose runtime.json
+// starts with "common_datasets": []) expose a usable 通用记忆 out of the box.
+func (s *Server) ensureDefaultCommon(ctx context.Context) (domain.CommonConfig, error) {
+	s.commonMu.Lock()
+	defer s.commonMu.Unlock()
+	if common, err := s.commonConfig(ctx); !errors.Is(err, domain.ErrNotFound) {
+		return common, err
+	}
+	common, created, err := s.store.EnsureCommonConfig(ctx, domain.DefaultCommonConfig())
+	if err == nil && created {
+		s.PublishEvent("project_updated", common.ID, common.DatasetID)
+	}
+	return common, err
+}
+
+// prepareCommon serves the settings 「准备／核对通用记忆」 action: it ensures the
+// default binding exists and answers with the refreshed project directory.
+func (s *Server) prepareCommon(w http.ResponseWriter, r *http.Request, expected *int) {
+	ctx := r.Context()
+	if writeDomainError(w, s.checkRegistryRevision(ctx, expected)) {
+		return
+	}
+	if _, err := s.ensureDefaultCommon(ctx); writeDomainError(w, err) {
+		return
+	}
+	s.listProjects(w, r)
+}
+
+func (s *Server) reconcileCommon(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ExpectedRevision *int `json:"expected_revision"`
+	}
+	if !s.decodeBody(w, r, &in) {
+		return
+	}
+	s.prepareCommon(w, r, in.ExpectedRevision)
 }
 
 func (s *Server) saveCommon(w http.ResponseWriter, r *http.Request) {
 	var in commonInput
 	if !s.decodeBody(w, r, &in) {
+		return
+	}
+	if r.PathValue("doc") == "" && in.prepareOnly() {
+		s.prepareCommon(w, r, in.ExpectedRevision)
 		return
 	}
 	s.commonMu.Lock()
@@ -108,6 +164,7 @@ func (s *Server) saveCommon(w http.ResponseWriter, r *http.Request) {
 	if old != "" {
 		status = http.StatusOK
 	}
+	s.PublishEvent("memory_updated", common.ID, ds)
 	writeJSON(w, status, map[string]any{"ok": true, "dataset_id": ds, "document_id": doc, "doc_id": doc,
 		"common_category": category, "title": title, "content": content})
 }
@@ -190,6 +247,7 @@ func (s *Server) deleteCommon(w http.ResponseWriter, r *http.Request) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if !writeDomainError(w, s.retireCommonRecord(cleanupCtx, ds, doc)) {
+		s.PublishEvent("memory_updated", common.ID, ds)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

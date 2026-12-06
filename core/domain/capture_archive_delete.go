@@ -17,6 +17,15 @@ func (a CaptureArchiveScope) args() []any {
 const unifiedArchiveScope = `memlane_catalog_identity(dataset_id)=? AND session_id=? AND agent_id=? AND user_id=?`
 const unifiedArchiveCleanupState = `coalesce(json_extract(meta_json,'$.archive_cleanup_state'),'')`
 
+// unifiedArchiveDeferredQA matches an automatic QA that is already queued for
+// extraction but still waits for the session-end fallback (?1 is now). Hosts
+// without a SessionEnd hook would otherwise hold it for the whole fallback window,
+// so the archive offers a manual "extract now" that releases it in place.
+const unifiedArchiveDeferredQA = `(kind='capture_qa' AND auxiliary_kind='' AND delivery_purpose='qa' AND archive_state='available'
+	AND extract_result_unknown=0 AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0
+	AND coalesce(json_extract(meta_json,'$.manual_requested_at'),'')='' AND extract_ready_at<>'' AND extract_ready_at>?1
+	AND (capture_phase='saved' AND extract_phase='queued' AND entry_id<>'' OR capture_phase='pending' AND extract_phase='awaiting_capture'))`
+
 func (s *Store) CaptureArchiveCleanupState(ctx context.Context, a CaptureArchiveScope) (string, error) {
 	return readUnifiedArchiveCleanupState(ctx, s.Reader(), a)
 }
@@ -100,12 +109,26 @@ func (s *Store) QueueArchivedQA(ctx context.Context, project string, a CaptureAr
 		}
 		for _, id := range ids {
 			var size int
-			var eligible bool
+			var eligible, deferred bool
+			stamp := NowUTCMicro()
 			if err := tx.QueryRowContext(ctx, `SELECT length(cast(payload_json AS BLOB)),delivery_purpose='archive_only' AND auxiliary_kind=''
-				AND coalesce(json_extract(meta_json,'$.manual_requested_at'),'')='' AND entry_id=''
+				AND coalesce(json_extract(meta_json,'$.manual_requested_at'),'')='' AND entry_id='',
+				`+unifiedArchiveDeferredQA+`
 				FROM messages WHERE `+unifiedArchiveScope+` AND row_id=? AND project_id=? AND archive_state='available' AND kind='capture_qa'`,
-				append(a.args(), id, project)...).Scan(&size, &eligible); err != nil {
+				append([]any{stamp}, append(a.args(), id, project)...)...).Scan(&size, &eligible, &deferred); err != nil {
 				return rowError(err)
+			}
+			if deferred {
+				// The QA is already in the inbox and only waits for the session-end
+				// fallback. Release it in place as a manual request so the worker can
+				// extract it now even if automatic processing was later paused.
+				if err := execOne(ctx, tx, `UPDATE messages SET extract_ready_at='',updated_at=?1,
+					meta_json=json_set(meta_json,'$.manual_requested_at',?1,'$.trigger_reason','manual','$.automatic',0)
+					WHERE row_id=?2 AND `+unifiedArchiveDeferredQA, stamp, id); err != nil {
+					return err
+				}
+				queued++
+				continue
 			}
 			if !eligible {
 				continue
@@ -113,7 +136,6 @@ func (s *Store) QueueArchivedQA(ctx context.Context, project string, a CaptureAr
 			if err := checkUnifiedInboxCapacity(ctx, tx, limits, size); err != nil {
 				return err
 			}
-			stamp := NowUTCMicro()
 			if err := execOne(ctx, tx, `UPDATE messages SET task_id=coalesce(task_id,?),capture_phase='pending',
 				extract_phase='awaiting_capture',delivery_purpose='qa',updated_at=?,
 				meta_json=json_set(meta_json,'$.manual_requested_at',?) WHERE row_id=?`, rand.Text(), stamp, stamp, id); err != nil {
@@ -163,10 +185,12 @@ func (s *UnifiedStore) ReadArchivedSessionPage(ctx context.Context, scope Captur
 
 func ReadArchivedSessionPage(ctx context.Context, db sqlReader, scope CaptureArchiveScope, kind string, upper int64, limit, offset int) ([]ArchivedSessionMessage, error) {
 	return queryOptionalList(ctx, db, `SELECT `+unifiedArchiveMessageID+`,CAST(row_id AS TEXT),`+unifiedArchiveBody+`,
-		CASE WHEN kind<>'capture_qa' OR auxiliary_kind<>'' THEN '' WHEN coalesce(json_extract(meta_json,'$.manual_requested_at'),'')<>'' THEN 'queued'
-			WHEN delivery_purpose='archive_only' THEN 'available' ELSE '' END,auxiliary_kind`+unifiedArchiveRows+
+		CASE WHEN kind<>'capture_qa' OR auxiliary_kind<>'' THEN ''
+			WHEN coalesce(json_extract(meta_json,'$.manual_requested_at'),'')<>'' THEN
+				CASE WHEN extract_phase IN ('awaiting_capture','debouncing','queued','retry_backoff','claimed','dispatched','engine_waiting','engine_started') THEN 'queued' ELSE '' END
+			WHEN delivery_purpose='archive_only' OR `+unifiedArchiveDeferredQA+` THEN 'available' ELSE '' END,auxiliary_kind`+unifiedArchiveRows+
 		` AND kind=? AND row_id<=? ORDER BY event_at,row_id LIMIT ? OFFSET ?`, scanUnifiedArchiveMessage,
-		scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID, kind, upper, limit, offset)
+		NowUTCMicro(), scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID, kind, upper, limit, offset)
 }
 
 func scanUnifiedArchiveMessage(row scanner) (m ArchivedSessionMessage, err error) {
