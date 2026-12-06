@@ -202,6 +202,9 @@ func (a *App) source(s *pane) {
 			s.History = append(s.History, original)
 			s.Selected, s.SubagentParent, s.SubagentParentPage = &i, nil, nil
 			s.SourcePage, s.SessionTools, s.SessionSubagents = sessionPage, subagentDefaultTools(i, sessionPage), false
+			if len(sourceEntryIDSet(original)) > 0 {
+				s.RevealItem = "__source_anchor__"
+			}
 		})
 	}()
 }

@@ -46,7 +46,7 @@ type detailRow struct {
 	trace                                        Trace
 	child                                        Item
 	expanded, first, last, truncated             bool
-	showLoadFull, codeSplit, recalled, empty     bool
+	showLoadFull, codeSplit, recalled, sourceAnchor, empty bool
 }
 
 func hasDetailTail(i Item) bool {
@@ -152,6 +152,10 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 	}
 	recall := s.RawRecall
 	showRecall := sessionMatchesRawRecall(recall, &i)
+	var sourceEntries map[string]bool
+	if sourceSession(s) && len(s.History) > 0 {
+		sourceEntries = sourceEntryIDSet(s.History[len(s.History)-1])
+	}
 	splitQA := func(slot, text string) []string {
 		return kitui.ResolveMarkdownChunks(text, kitui.VirtualizedMarkdownOptions{
 			Cache: a.detailChunks, Dataset: i.Dataset, ID: i.ID, Slot: slot,
@@ -169,6 +173,7 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 				kind: detailRowQAPrompt, key: fmt.Sprintf("%s:%d", qBase, idx), text: ch, roleLabel: role,
 				first: idx == 0, last: idx == len(qChunks)-1, truncated: q.QuestionTruncated,
 				messageID: q.ArchiveID, recalled: showRecall && qaMatchesRawRecall(recall, q),
+				sourceAnchor: qaMatchesEntrySet(sourceEntries, q),
 			})
 		}
 		aChunks := splitQA(aBase, q.Answer)
@@ -200,6 +205,15 @@ func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey stri
 		}
 		if !s.Reading && (s.SourcePage == nil || !s.SourcePage.QAMore || recall.AutoAdvancePages >= maxRawRecallAutoAdvancePages) {
 			recall.RevealMessage = false
+		}
+	}
+	if s.RevealItem == "__source_anchor__" {
+		for idx, row := range rows {
+			if row.sourceAnchor {
+				listState.ScrollTo(idx, ui.Center)
+				s.RevealItem = ""
+				break
+			}
 		}
 	}
 	mdOpts := a.v4MarkdownOptions(fsReading)
@@ -265,7 +279,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 			padBot, bwBot, padOut = 11, 1, sp3
 		}
 		bg, outline := tok.Fill1, tok.Border
-		if r.recalled {
+		if r.recalled || r.sourceAnchor {
 			bg, outline = tok.AccentSofter, tok.AccentSoft
 		}
 		detailWrap(c, 0, padOut, func() {
@@ -280,6 +294,8 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 						ui.Text(c, r.roleLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3)
 						if r.recalled {
 							ui.Text(c, "本次召回").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Accent)
+						} else if r.sourceAnchor {
+							ui.Text(c, "来源问答").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Accent)
 						}
 					})
 				}

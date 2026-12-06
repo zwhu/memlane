@@ -473,9 +473,57 @@ func accentContextBackButton(c *ui.Context, key, bgKey, label string, onClick fu
 	ui.Box(c).Size(1, 12).Background(tok.Border).Shrink(0)
 }
 
+func sourceEntryIDSet(origin Item) map[string]bool {
+	out := map[string]bool{}
+	for _, id := range origin.SourceEntryIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			out[id] = true
+		}
+	}
+	if origin.Document != nil && origin.Document.Metadata != nil {
+		switch raw := origin.Document.Metadata["source_entry_ids"].(type) {
+		case []string:
+			for _, id := range raw {
+				if id = strings.TrimSpace(id); id != "" {
+					out[id] = true
+				}
+			}
+		case []any:
+			for _, v := range raw {
+				if id, ok := v.(string); ok {
+					if id = strings.TrimSpace(id); id != "" {
+						out[id] = true
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func qaMatchesEntrySet(set map[string]bool, q QA) bool {
+	if len(set) == 0 {
+		return false
+	}
+	if aid := strings.TrimSpace(q.ArchiveID); aid != "" && set[aid] {
+		return true
+	}
+	return q.ID != "" && set[strings.TrimSpace(q.ID)]
+}
+
 func (a *App) sourceContext(c *ui.Context, s *pane) {
 	origin := s.History[len(s.History)-1]
 	summary := orDefault(kitui.StripInlineBackticks(knowledgePreview(overviewReadingTitle(origin))), projectDisplayTitle(origin))
+	entrySet := sourceEntryIDSet(origin)
+	matchedAnchor := false
+	if len(entrySet) > 0 && s.Selected != nil && s.Selected.Detail != nil {
+		for _, q := range s.Selected.Detail.QAs {
+			if qaMatchesEntrySet(entrySet, q) {
+				matchedAnchor = true
+				break
+			}
+		}
+	}
 	ui.Column(c).FillWidth().Padding(sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			accentContextBackButton(c, "source-return-btn", "src-back-bg", "返回来源记忆", func() { a.returnFromSource(s) })
@@ -489,7 +537,14 @@ func (a *App) sourceContext(c *ui.Context, s *pane) {
 		if summary != "" {
 			ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text1).MaxLines(2).LineHeight(1.5)
 		}
-		homeText(c, "会话级出处 · 未提供具体问答或工具轨迹的位置。", homeMeta)
+		switch {
+		case matchedAnchor:
+			homeText(c, "已定位到提炼所依据的来源问答。", homeMeta)
+		case len(entrySet) > 0:
+			homeText(c, fmt.Sprintf("已记录 %d 条来源问答位置，可加载更多问答查看。", len(entrySet)), homeMeta)
+		default:
+			homeText(c, "会话级出处 · 未提供具体问答或工具轨迹的位置。", homeMeta)
+		}
 	})
 }
 

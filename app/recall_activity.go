@@ -49,9 +49,11 @@ func qaMatchesRawRecall(recall *rawRecallContext, q QA) bool {
 		return false
 	}
 	if archiveID := strings.TrimSpace(q.ArchiveID); archiveID != "" {
-		return recall.ArchiveIDs[archiveID]
+		if recall.ArchiveIDs[archiveID] || recall.MessageIDs[archiveID] {
+			return true
+		}
 	}
-	return q.ID != "" && recall.MessageIDs[q.ID]
+	return q.ID != "" && (recall.MessageIDs[q.ID] || recall.ArchiveIDs[q.ID])
 }
 
 func sessionHasRecalledQA(recall *rawRecallContext, qas []QA) bool {

@@ -325,6 +325,7 @@ func (a *App) openRawQAResult(i Item, searchOrigin *readingLocation) error {
 	hit := api.ActivityRecallHit{Dataset: i.Dataset, Document: i.SourceDocument, Kind: "qa",
 		SessionID: strings.TrimSpace(i.Source), AgentID: strings.TrimSpace(i.SourceAgent)}
 	if len(i.SourceEntryIDs) > 0 {
+		hit.ArchiveID = i.SourceEntryIDs[0]
 		hit.MessageID = i.SourceEntryIDs[0]
 	}
 	if hit.Document == "" {

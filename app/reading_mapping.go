@@ -274,7 +274,7 @@ func catalogItemToItem(row api.CatalogItem, recallStartedAt string) Item {
 	if title != "" {
 		state = "ready"
 	}
-	return Item{ID: docID, Dataset: row.DatasetID, Kind: kind, Title: title, Date: firstNonEmptyTrimmed(row.EffectiveDate, documentDate(doc)), Source: row.SessionID, SourceAgent: strings.TrimSpace(row.AgentID), SourceAgentKind: strings.TrimSpace(row.AgentKind), CommonCategory: row.CommonCategory, Document: &doc, RecallStats: stats, ReadingState: state}
+	return Item{ID: docID, Dataset: row.DatasetID, Kind: kind, Title: title, Date: firstNonEmptyTrimmed(row.EffectiveDate, documentDate(doc)), Source: row.SessionID, SourceAgent: strings.TrimSpace(row.AgentID), SourceAgentKind: strings.TrimSpace(row.AgentKind), SourceEntryIDs: append([]string(nil), row.SourceEntryIDs...), CommonCategory: row.CommonCategory, Document: &doc, RecallStats: stats, ReadingState: state}
 }
 
 type overviewBootstrapResponse struct {
