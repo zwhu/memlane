@@ -139,44 +139,19 @@ func (a *App) overviewActivityFetcher() func(context.Context) (appoverview.Activ
 	}
 }
 
-func (a *App) startOverviewFirstUseDaysLoad(now time.Time) {
-	a.overviewPageController().StartFirstUseDaysLoad(now)
-}
-
+func (a *App) startOverviewFirstUseDaysLoad(now time.Time) { a.overviewPageController().StartFirstUseDaysLoad(now) }
 func (a *App) overviewFirstUseDays(now time.Time) (int, error, bool) {
 	return a.overviewPageController().FirstUseDays(now)
 }
-
-func (a *App) overviewScope() string { return a.overviewPageController().Scope() }
-func (a *App) startOverviewActivity() <-chan struct{} {
-	return a.overviewPageController().LoadActivity()
-}
-func (a *App) selectOverviewDay(day string) { a.overviewPageController().SelectDay(day) }
-func (a *App) overviewDisplayedRows(now time.Time) []Item {
-	return a.overviewPageController().DisplayedRows(now)
-}
-func (a *App) overviewCachedBuckets(now time.Time) map[string]int {
-	return a.overviewPageController().CachedBuckets(now)
-}
-
-func (a *App) overviewHome(c *ui.Context) { a.overviewPageController().RenderHome(c) }
+func (a *App) overviewScope() string                 { return a.overviewPageController().Scope() }
+func (a *App) startOverviewActivity() <-chan struct{} { return a.overviewPageController().LoadActivity() }
+func (a *App) selectOverviewDay(day string)          { a.overviewPageController().SelectDay(day) }
+func (a *App) overviewHome(c *ui.Context)            { a.overviewPageController().RenderHome(c) }
 func (a *App) overviewHeatmap(c *ui.Context, now time.Time) {
 	a.overviewPageController().RenderHeatmap(c, now)
 }
 func (a *App) openOverviewFailureDetail(ev overviewEvent, loc *time.Location) {
 	a.overviewPageController().OpenFailureDetail(ev, loc)
-}
-
-func (a *App) overviewActivityProject(event overviewEvent) (int, bool) {
-	project, ok := a.overviewPageController().ActivityProject(event)
-	if ok {
-		for n, candidate := range a.Config.Projects {
-			if candidate.ID == project.ID && candidate.Dataset == project.DatasetID {
-				return n, true
-			}
-		}
-	}
-	return 0, false
 }
 
 func (a *App) overviewTopBanners(c *ui.Context) {

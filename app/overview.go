@@ -25,32 +25,13 @@ type (
 )
 
 var (
-	officialTime          = appoverview.OfficialTime
-	activityName          = appoverview.ActivityName
-	activityState         = appoverview.ActivityState
-	describeFailureClass  = appoverview.DescribeFailureClass
-	eventFailureReason    = appoverview.EventFailureReason
-	formatDurationZH      = appoverview.FormatDurationZH
-	formatLocalWindow     = appoverview.FormatLocalWindow
-	middleProjectName     = appoverview.MiddleProjectName
-	knowledgePreview      = appoverview.KnowledgePreview
-	groupOverviewFailures = appoverview.GroupFailures
+	officialTime      = appoverview.OfficialTime
+	middleProjectName = appoverview.MiddleProjectName
+	knowledgePreview  = appoverview.KnowledgePreview
 )
-
-func firstUseDays(c Config, now time.Time) (int, error) {
-	return appoverview.FirstUseDays(c.ClientStateFile, c.ConfigFile, now)
-}
 
 func overviewDiagnosticSource(c Config) appoverview.DiagnosticSource {
 	return appoverview.DiagnosticSource{ServiceURL: c.ServiceURL, ServiceCommit: c.ServiceCommit, OfficialData: c.OfficialData}
-}
-
-func buildFailureDetail(event overviewEvent, c Config, loc *time.Location) failureDetailModel {
-	return appoverview.BuildFailureDetail(event, overviewDiagnosticSource(c), loc)
-}
-
-func failureReport(event overviewEvent, c Config) string {
-	return appoverview.FailureReport(event, overviewDiagnosticSource(c))
 }
 
 func overviewProjectRefs(projects []Project) []shell.ProjectRef {
@@ -268,41 +249,24 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 	go func() {
 		defer cancel()
 		var (
-			rows, rawItems               []Item
-			v2Items                      []api.CatalogItem
-			found                        Item
-			err                          error
-			more, v2HasPrev              bool
-			v2Next, v2Prev, v2CatalogVer string
-			v2TotalFiltered              int
-			v2CatCounts                  map[string]int
-			latestChange                 api.KnowledgeChange
+			rows, found       = []Item(nil), Item{}
+			resp              api.KnowledgePage
+			err               error
 		)
-		_ = rawItems
 		if !hasControl {
 			err = fmt.Errorf("控制面服务不可用，无法定位这条记忆")
 		} else if !common {
-			resp, v2Err := control.listKnowledgePage(ctx, p.ID, "date", "", "", "", knowledgeBatch, api.KnowledgePageOptions{AnchorDocID: item.ID})
-			err = v2Err
-			if err == nil {
-				v2Next, v2Prev, v2HasPrev, more = resp.NextCursor, resp.PrevCursor, resp.HasPrev, resp.HasMore
-				v2TotalFiltered, v2CatCounts, v2CatalogVer, latestChange, v2Items = resp.TotalFiltered, resp.CategoryCounts, resp.CatalogVersion, resp.LatestChange, resp.Items
-			}
+			resp, err = control.listKnowledgePage(ctx, p.ID, "date", "", "", "", knowledgeBatch, api.KnowledgePageOptions{AnchorDocID: item.ID})
 		} else {
-			resp, v2Err := control.commonPage(ctx, p.Dataset, category, knowledgeBatch, api.KnowledgePageOptions{AnchorDocID: item.ID})
-			err = v2Err
-			if err == nil {
-				v2Next, v2Prev, v2HasPrev, more = resp.NextCursor, resp.PrevCursor, resp.HasPrev, resp.HasMore
-				v2TotalFiltered, v2CatCounts, v2CatalogVer, v2Items = resp.TotalFiltered, resp.CategoryCounts, resp.CatalogVersion, resp.Items
-			}
+			resp, err = control.commonPage(ctx, p.Dataset, category, knowledgeBatch, api.KnowledgePageOptions{AnchorDocID: item.ID})
 		}
 		if err != nil {
 			if isControlNotFound(err) {
 				err = fmt.Errorf("无法在当前官方目录中定位这条记忆，请重新读取")
 			}
 		} else {
-			rows = make([]Item, 0, len(v2Items))
-			for _, r := range v2Items {
+			rows = make([]Item, 0, len(resp.Items))
+			for _, r := range resp.Items {
 				if catalogItemDocID(r) == "" {
 					continue
 				}
@@ -340,17 +304,17 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 					found = rows[n]
 				}
 			}
-			s.Error, s.Offset, s.HomeOffset, s.Items, s.More, s.Loaded = "", 0, 0, rows, more, true
+			s.Error, s.Offset, s.HomeOffset, s.Items, s.More, s.Loaded = "", 0, 0, rows, resp.HasMore, true
 			if common {
 				s.CommonNav, s.CommonCursors, s.CommonPageIndex = []api.KnowledgePageOptions{{AnchorDocID: found.ID}}, []string{""}, 0
-				s.CommonNextCursor, s.CommonPrevCursor, s.CommonHasPrev, s.CommonTotalFiltered = v2Next, v2Prev, v2HasPrev, v2TotalFiltered
+				s.CommonNextCursor, s.CommonPrevCursor, s.CommonHasPrev, s.CommonTotalFiltered = resp.NextCursor, resp.PrevCursor, resp.HasPrev, resp.TotalFiltered
 			} else {
-				s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = v2Next, v2Prev, v2HasPrev
+				s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = resp.NextCursor, resp.PrevCursor, resp.HasPrev
 				s.Knowledge.Prepending, s.Knowledge.AutoPrependArmed, s.Knowledge.PendingChange = false, false, api.KnowledgeChange{}
-				s.Knowledge.TotalFiltered, s.Knowledge.ServerCategoryCounts, s.Knowledge.ServerBaseTotal = v2TotalFiltered, v2CatCounts, v2TotalFiltered
-				s.Knowledge.CatalogVersion, s.Knowledge.LatestChange, s.Knowledge.CheckedVersion = v2CatalogVer, latestChange, v2CatalogVer
+				s.Knowledge.TotalFiltered, s.Knowledge.ServerCategoryCounts, s.Knowledge.ServerBaseTotal = resp.TotalFiltered, resp.CategoryCounts, resp.TotalFiltered
+				s.Knowledge.CatalogVersion, s.Knowledge.LatestChange, s.Knowledge.CheckedVersion = resp.CatalogVersion, resp.LatestChange, resp.CatalogVersion
 				s.Knowledge.CountsLoaded, s.Knowledge.CountsError = true, ""
-				a.syncProjectCatalogVersion(p.ID, p.Dataset, v2CatalogVer)
+				a.syncProjectCatalogVersion(p.ID, p.Dataset, resp.CatalogVersion)
 			}
 			s.HomeAnchor = &found
 			if !preservePosition || previousOffset != 0 {

@@ -162,15 +162,7 @@ func (a *Controller) RenderKnowledge(c *ui.Context, now time.Time) {
 	tok := a.tokens()
 	v := a.State
 	rows := a.DisplayedRows(now)
-	ui.Scroll(c.Key("overview-knowledge")).Label("最近记忆内容").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.KnowledgeScroll).BorderWidth(0).Radius(0).Background(tok.Bg).Padding(0, 0, sp4, 0).DrawOver(func(p *ui.Painter, r ui.Rect) {
-		bg := tok.Bg
-		if v.KnowledgeScroll.MaxY-v.KnowledgeScroll.Y > 1 {
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - 24, W: r.W - 6, H: 24}, ui.LinearGradient{From: bg.Alpha(0), To: bg, Angle: 180}, 0)
-		}
-		if v.KnowledgeScroll.Y > 1 {
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: r.W - 6, H: 16}, ui.LinearGradient{From: bg, To: bg.Alpha(0), Angle: 180}, 0)
-		}
-	}).Children(func() {
+	ui.Scroll(c.Key("overview-knowledge")).Label("最近记忆内容").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.KnowledgeScroll).BorderWidth(0).Radius(0).Background(tok.Bg).Padding(0, 0, sp4, 0).DrawOver(scrollFadeOver(tok.Bg, &v.KnowledgeScroll)).Children(func() {
 		if !v.Loaded && v.Loading && len(rows) == 0 {
 			loadingRows(c, tok, "正在读取记忆", false)
 			return

@@ -86,8 +86,10 @@ func TestTrayFlyoutViewStructureAlertsSyncAndQuitActions(t *testing.T) {
 	a.QuitAppFn = func(stopServices bool) { quitCalls = append(quitCalls, stopServices) }
 
 	tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
-	requiref(t, !(tt.HasText("原生记忆引擎")), "tray flyout must not display redundant 原生记忆引擎 row; got %v", tt.Texts())
-	assertHasText(t, tt, "服务 · 已连接", "接入网关", "Agent 模型代理", "今日新增记忆", "2 条", "项目待处理提醒", "memlane", "退出界面（后台保活）", "彻底停止并退出")
+	for _, redundant := range []string{"原生记忆引擎", "接入网关", "Agent 模型代理"} {
+		requiref(t, !tt.HasText(redundant), "tray flyout must not display redundant %s row; got %v", redundant, tt.Texts())
+	}
+	assertHasText(t, tt, "服务 · 已连接", "今日新增记忆", "2 条", "项目待处理提醒", "memlane", "退出界面（后台保活）", "彻底停止并退出")
 
 	// Clicking project alert hides flyout, shows main window, and opens project queue status.
 	if err := tt.Click("打开项目提醒：memlane"); err != nil {
@@ -238,7 +240,7 @@ func TestTrayIconAndFlyoutTreatInProgressStateAsHealthyLightAndDark(t *testing.T
 	}
 }
 
-func TestTrayFlyoutControlAndChannelLatencies(t *testing.T) {
+func TestTrayFlyoutOmitsComponentMatrixAndKeepsChannelStatus(t *testing.T) {
 	a := settingsFixture()
 	a.Config.ConfigFile = filepath.Join(t.TempDir(), "runtime.json")
 	a.initDesktopPreferences()
@@ -246,33 +248,16 @@ func TestTrayFlyoutControlAndChannelLatencies(t *testing.T) {
 	a.monitor.EngineStatus = "已连接"
 	a.monitor.CompletionStatus = "端点已连接（登录状态以实际请求为准）"
 	a.monitor.State = "ready"
-	a.monitor.HasLatency = true
-	a.monitor.LastLatencyMs = 9.0
-	a.monitor.ControlChecked = true
-	a.monitor.ControlReachable = true
-	a.monitor.HasControlLatency = true
-	a.monitor.ControlLatencyMs = 18.0
 	a.monitor.HasCompletionLatency = true
 	a.monitor.CompletionLatencyMs = 3.0
 
-	recentGenMs := 41494.0
-	a.monitor.Snapshot = &ServiceMonitorSnapshot{
-		State: "ready",
-		Summary: &MonitorBusinessSummary{
-			ProjectsCount:      9,
-			RecentProcessingMs: &recentGenMs,
-		},
-	}
-
-	ctrlDot, ctrlMetric, _ := a.trayControlStatus()
-	requiref(t, !(ctrlDot != "ok" || ctrlMetric != "已连接 · 18 ms"), "trayControlStatus() = (%q, %q), want (%q, %q)", ctrlDot, ctrlMetric, "ok", "已连接 · 18 ms")
 	chDot, chMetric, _ := a.trayChannelStatus()
 	requiref(t, !(chDot != "ok" || chMetric != "已连接 · 3 ms"), "trayChannelStatus() = (%q, %q), want (%q, %q)", chDot, chMetric, "ok", "已连接 · 3 ms")
 
 	tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
-	requiref(t, !(tt.HasText("原生记忆引擎") || tt.HasText("已连接 · 9 ms")), "tray flyout must not render retired engine row; texts=%v", tt.Texts())
-	assertHasText(t, tt, "已连接 · 18 ms", "已连接 · 3 ms")
-	requiref(t, !(tt.HasText("41494")), "tray flyout must not leak RecentProcessingMs onto gateway row: %v", tt.Texts())
+	for _, omitted := range []string{"原生记忆引擎", "接入网关", "Agent 模型代理"} {
+		requiref(t, !tt.HasText(omitted), "tray flyout must not render duplicated component row %q; texts=%v", omitted, tt.Texts())
+	}
 }
 
 func TestTrayFlyoutHeightFitsContentAndCapsScrollableBody(t *testing.T) {

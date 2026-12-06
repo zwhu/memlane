@@ -17,15 +17,7 @@ func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
 		events, loaded, loadError = v.History, v.HistoryLoaded, v.HistoryError
 	}
 	events = events[:min(50, len(events))]
-	ui.Scroll(c.Key("overview-activity")).Label("近期动态内容").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.ActivityScroll).BorderWidth(0).Background(tok.Bg).Radius(0).Padding(sp1, 0, sp4, 0).Gap(0).DrawOver(func(p *ui.Painter, r ui.Rect) {
-		bg := tok.Bg
-		if v.ActivityScroll.MaxY-v.ActivityScroll.Y > 1 {
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - 24, W: r.W - 6, H: 24}, ui.LinearGradient{From: bg.Alpha(0), To: bg, Angle: 180}, 0)
-		}
-		if v.ActivityScroll.Y > 1 {
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: r.W - 6, H: 16}, ui.LinearGradient{From: bg, To: bg.Alpha(0), Angle: 180}, 0)
-		}
-	}).Children(func() {
+	ui.Scroll(c.Key("overview-activity")).Label("近期动态内容").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.ActivityScroll).BorderWidth(0).Background(tok.Bg).Radius(0).Padding(sp1, 0, sp4, 0).Gap(0).DrawOver(scrollFadeOver(tok.Bg, &v.ActivityScroll)).Children(func() {
 		if !loaded && v.ActivityLoading && len(events) == 0 {
 			loadingRows(c, tok, "正在读取动态", true)
 			return

@@ -131,7 +131,6 @@ type FailureTechRecord struct {
 	CreatedUTC      string
 	StartedUTC      string
 	EndedUTC        string
-	LogCandidate    string
 }
 
 type FailureDetail struct {
@@ -154,7 +153,6 @@ type FailureDetail struct {
 	ServiceEndpoint string
 	ServiceCommit   string
 	LogDir          string
-	HasLogCandidate bool
 	TechRecords     []FailureTechRecord
 	BoundaryNote    string
 }
