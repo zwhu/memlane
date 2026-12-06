@@ -95,8 +95,10 @@ func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 		switch code {
 		case "traex_tools_not_isolated":
 			return code, "当前 TRAE 版本的工具隔离尚未验证", "已验证 TRAE CLI 0.217.0。可改用已验证版本或选择其他已验证的提炼方式后重试。"
-		case "codex_context_exceeded":
+		case "codex_context_exceeded", "pi_context_exceeded":
 			return code, "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"
+		case "pi_output_limit":
+			return code, "模型输出达到长度上限被截断", "请点击「一键重试」，或在模型设置中调整输出上限。"
 		}
 		return code, bridgeExtractionSummary(code), "请检查提炼配置后重试，技术详情包含桥接请求 ID。"
 	}
@@ -154,11 +156,11 @@ var inboxFailurePatterns = []struct {
 		inboxFailureDescription{"engine_internal_error", "记忆提炼内部出错（内存不足）", "请释放本机内存后点击「一键重试」。"}},
 	{[]string{"engine_internal_error", "http 500", "internal server error"},
 		inboxFailureDescription{"engine_internal_error", "记忆提炼内部出错", "引擎服务仍在运行，请展开技术详情或服务日志排查后点击「一键重试」。"}},
-	{[]string{"connection refused", "engine_unavailable", "unavailable", "http 502", "503"},
-		inboxFailureDescription{"engine_unavailable", "提炼服务暂时无法连接", "请检查服务状态，恢复后再重试。"}},
+	{[]string{"connection refused", "engine_unavailable", "unavailable", "http 502", "503", "pi_connection_failed", "codex_connection_failed", "pi_stream_disconnected", "codex_stream_disconnected", "pi_upstream_error", "codex_upstream_error"},
+		inboxFailureDescription{"engine_unavailable", "提炼服务暂时无法连接", "请检查网络或服务状态，恢复后再重试。"}},
 	{[]string{"unauthorized", "forbidden", "authentication", "401", "403"},
 		inboxFailureDescription{"authorization_failed", "提炼服务拒绝了请求", "请检查模型凭据和访问权限，更新后再重试。"}},
-	{[]string{"rate limit", "rate_limit", "429"},
+	{[]string{"rate limit", "rate_limit", "429", "quota_exceeded"},
 		inboxFailureDescription{"rate_limited", "模型服务请求过于频繁", "请稍后重试。"}},
 }
 
@@ -186,8 +188,8 @@ func matchInboxFailure(errText string) inboxFailureDescription {
 
 func bridgeExtractionSummary(code string) string {
 	switch code {
-	case "antigravity_authentication_required", "codex_authentication_required":
-		return "宿主尚未登录，提炼无法继续"
+	case "antigravity_authentication_required", "codex_authentication_required", "pi_authentication_required":
+		return "宿主尚未登录或模型凭据无效，提炼无法继续"
 	case "codex_unexpected_tool_execution", "codex_tool_or_rpc_rejected", "pi_tool_rejected", "pi_tool_or_retry_rejected", "antigravity_tool_rejected":
 		return "提炼时宿主请求执行工具或发起交互"
 	case "antigravity_tools_not_isolated":

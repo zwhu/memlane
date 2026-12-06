@@ -28,6 +28,9 @@ func (t *requestTrace) log(event bridge.TraceEvent) {
 		code = "unknown"
 	}
 	switch event.Event {
+	case "pi_turn_error":
+		stopReason := traceLabel(event.ItemType, "error", "length", "aborted", "toolUse", "stop")
+		log.Printf("completion bridge request_id=%s bridge=%s event=pi_turn_error code=%s stop_reason=%s", t.id, kind, code, stopReason)
 	case "codex_turn_error":
 		t.count++
 		t.lastBridge, t.lastCode, t.lastWillRetry = kind, code, event.WillRetry
