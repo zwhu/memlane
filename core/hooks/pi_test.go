@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	pi "github.com/zwhu/memlane/engine/agents/pi"
+	pi "github.com/zwhu/memlane/core/hooks/assets/pi"
 )
 
 const (

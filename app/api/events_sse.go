@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zwhu/memlane/internal/controlplane"
 )
 
 const (
@@ -160,7 +162,7 @@ func (c *EventStreamClient) resolveToken() (string, error) {
 		return c.token, nil
 	}
 	if c.tokenFile != "" {
-		return readToken(c.tokenFile)
+		return controlplane.ReadPrivateToken(c.tokenFile, 1, true)
 	}
 	return "", nil
 }

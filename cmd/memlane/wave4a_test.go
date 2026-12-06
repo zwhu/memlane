@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zwhu/memlane"
+	"github.com/zwhu/memlane/assets/branding"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/kit/daemon"
 )
@@ -283,7 +283,7 @@ func TestResolveDetachedExecutableStagesEphemeralBinary(t *testing.T) {
 		if len(icon) < 16 || string(icon[:4]) != "icns" || string(icon[8:12]) != "ic10" ||
 			int(binary.BigEndian.Uint32(icon[4:8])) != len(icon) ||
 			int(binary.BigEndian.Uint32(icon[12:16])) != len(icon)-8 ||
-			!bytes.Equal(icon[16:], memlane.AppIconPNG) {
+			!bytes.Equal(icon[16:], branding.AppIconPNG) {
 			t.Fatal("staged AppIcon.icns must contain the embedded PNG in a complete ic10 chunk")
 		}
 	}

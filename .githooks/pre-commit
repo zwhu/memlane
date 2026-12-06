@@ -34,7 +34,7 @@ for relpath in $STAGED; do
             NEEDS_LINT=1
             NEEDS_DIFF_GUARD=1
             ;;
-        internal/*.go|cmd/*.go|cmd/*/*.go|kit/*.go|kit/*/*.go|core/*.go|core/*/*.go|arch_guard_test.go)
+        internal/*.go|internal/*/*.go|cmd/*.go|cmd/*/*.go|kit/*.go|kit/*/*.go|core/*.go|core/*/*.go|core/*/*/*.go)
             NEEDS_DIFF_GUARD=1
             ;;
         core/hooks/testdata/*|*contract_test.go|*contract_regression_test.go|app/gateway_wire_parity_test.go)

@@ -1,6 +1,6 @@
 # Memlane 业务核心护栏（`core/`）
 
-本文件为改动 `core/`（`domain/`、`gateway/`、`engine/`、`hooks/`、`profiles/`、`setup/`）时的常驻护栏；完整契约以 [架构边界契约](../docs/architecture/boundaries.md) 为唯一事实源。
+本文件为改动 `core/`（`domain/`、`gateway/`、`engine/`、`hooks/`、`profiles/`）时的常驻护栏；完整契约以 [架构边界契约](../docs/architecture/boundaries.md) 为唯一事实源。
 
 ## 1. 分层与依赖边界
 

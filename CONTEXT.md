@@ -15,7 +15,7 @@ _Avoid_: 控制面、控制面服务、记忆网关、服务网关
 **Agent 模型代理**：在选择使用已连接 Coding Agent（不填 API Key）时，将记忆提炼等模型请求转发给本机 Agent 执行的本地 OpenAI 兼容代理服务（`core/gateway/completion` + `kit/agents/bridge`）；直连 Provider / Ollama 时不经过该代理。
 _Avoid_: Agent 整理通道、整理通道、模型通道、补全端点、补全桥
 
-**单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（六个无环页面包及 `app/api`）、最小非 Go 区（`engine/agents/pi/` 无状态 TypeScript 扩展和 `web/official-graph/` 沙箱 JS/TS 图谱，以及 `web/website/` 静态官网）。全仓 `0` 个 `.py` 文件，工程命令由仅用标准库的独立 Go 工具 `tools/devtool/` 与薄 POSIX sh 包装器驱动。产品运行时零 Python、Cognee、uv、venv。
+**单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（六个无环页面包及 `app/api`）、最小非 Go 区（`core/hooks/assets/pi/` 无状态 TypeScript 扩展和 `web/official-graph/` 沙箱 JS/TS 图谱，以及 `web/website/` 静态官网）。全仓 `0` 个 `.py` 文件，工程命令由仅用标准库的独立 Go 工具 `tools/devtool/` 与薄 POSIX sh 包装器驱动。产品运行时零 Python、Cognee、uv、venv。
 
 **原生日常库**默认位于 `~/.memlane/library-native`，包含 Domain v29 四表治理库 `memlane.sqlite3` 与 Native v7 记忆库 `memory.sqlite3`。Domain v26 增加调度诊断字段，v28 回填历史显式归档，v29 移除 `file_read` 派生索引并保留原始工具记录。Native v4 退役静态代码图谱，v5 索引核验后的来源短语，v6 退役向量检索，v7 增加会话提炼暂存。两库使用 `0600` 和 WAL，历史 `~/.memlane/library` 与带 Cognee 标记的库只读保护。
 
@@ -54,7 +54,7 @@ _Avoid_: AI 判断、排名依据
 
 ### 三、Agent 连接与权限（方案 C）
 
-**方案 C 宿主接入**：支持 Shell Hook 的核心宿主（Codex、Antigravity、TraeX、TRAE CN 等）统一配置调用 Go 子命令 `memlane hook`（`core/hooks`）进行无状态哑转发；无 Shell Hook 的宿主（`pi`）保留极薄无状态转发扩展（`engine/agents/pi/`）；长尾宿主统一接入 Go 网关标准 `/mcp`（`core/gateway/mcp`）。是否允许采集、项目 ACL 与入队由 Go 网关一处裁决。
+**方案 C 宿主接入**：支持 Shell Hook 的核心宿主（Codex、Antigravity、TraeX、TRAE CN 等）统一配置调用 Go 子命令 `memlane hook`（`core/hooks`）进行无状态哑转发；无 Shell Hook 的宿主（`pi`）保留极薄无状态转发扩展（`core/hooks/assets/pi/`）；长尾宿主统一接入 Go 网关标准 `/mcp`（`core/gateway/mcp`）。是否允许采集、项目 ACL 与入队由 Go 网关一处裁决。
 
 **三级 Cognee 冲突策略**：仅针对宿主 Agent 内的记忆插件 / Hook / MCP 挂载点执行检测（不触碰用户独立安装的 Cognee 软件包/Docker/云端账号）：1）旧版 Memlane 派生插件经预览确认后原子迁移替换为 `memlane hook`；2）用户自装第三方/官方 Cognee 插件默认拦截叠加并提示精确路径，严禁静默删除或覆盖；3）其他无关第三方插件/MCP 零改动、零提示。
 

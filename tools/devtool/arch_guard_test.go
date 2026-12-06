@@ -1,4 +1,4 @@
-package memlane
+package main
 
 import (
 	"fmt"
@@ -45,6 +45,8 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 			reason = "product packages cannot depend on tools/devtool"
 		case inPackage("core/engine/cognee"):
 			reason = "Cognee engine has been retired; use core/engine/native"
+		case path.Dir(relPath) == "app/api" && (inPackage("core") || inPackage("kit/ui") || inPackage("app")):
+			reason = "app/api transport client cannot depend on core business packages or UI packages"
 		case path.Dir(relPath) == "app/settings" && !settingsImportAllowed(importPath):
 			reason = "settings dependencies must stay inside its host and transport boundaries"
 		case path.Dir(relPath) == "app/shell" && inPackage("app"):
@@ -72,18 +74,6 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 		}
 	}
 	return violations
-}
-
-func devtoolImportAllowed(importPath string) bool {
-	const prefix = architectureModule + "/tools/devtool"
-	if importPath == prefix || strings.HasPrefix(importPath, prefix+"/") {
-		return true
-	}
-	if strings.Contains(strings.SplitN(importPath, "/", 2)[0], ".") {
-		return false
-	}
-	pkg, err := build.Default.Import(importPath, "", build.FindOnly)
-	return err == nil && pkg.Goroot
 }
 
 func appFeature(name string) string {
@@ -119,8 +109,6 @@ func settingsImportAllowed(importPath string) bool {
 		architectureModule + "/app/shell",
 		architectureModule + "/kit/ui",
 		architectureModule + "/kit/agents",
-		architectureModule + "/kit/aiinstaller",
-		architectureModule + "/core/setup",
 		architectureModule + "/internal/bootstrap",
 		architectureModule + "/internal/controlplane",
 		"github.com/egoist/mygo",
@@ -200,11 +188,19 @@ func checkGoFileSQLiteWAL(relPath string, src []byte) []string {
 
 func walkGoGuardFiles(t *testing.T, skipDir, checkFile func(string) bool, check func(string, []byte) []string) {
 	t.Helper()
-	err := filepath.WalkDir(".", func(filename string, entry fs.DirEntry, err error) error {
+	root, err := repoRoot()
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	err = filepath.WalkDir(root, func(filename string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		relPath := filepath.ToSlash(filename)
+		rel, relErr := filepath.Rel(root, filename)
+		if relErr != nil {
+			return relErr
+		}
+		relPath := filepath.ToSlash(rel)
 		if entry.IsDir() {
 			if relPath != "." && skipDir(relPath) {
 				return filepath.SkipDir
@@ -234,14 +230,11 @@ func TestArchitectureImportBoundaries(t *testing.T) {
 		case ".git", ".local", ".cache", "build", "vendor", "node_modules", "docs",
 			"testdata", "web", "assets", "scripts", "engines":
 			return true
-		case "engine":
-			// core/engine is the in-repo Go engine layer.
-			return dir == "engine"
 		default:
 			return false
 		}
 	}, func(file string) bool {
-		return file != "arch_guard_test.go"
+		return file != "tools/devtool/arch_guard_test.go"
 	}, checkGoFileArchitecture)
 }
 
@@ -281,7 +274,11 @@ func checkZeroPythonInRepo(root string) []string {
 }
 
 func TestZeroPythonInRepo(t *testing.T) {
-	for _, violation := range checkZeroPythonInRepo(".") {
+	root, err := repoRoot()
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	for _, violation := range checkZeroPythonInRepo(root) {
 		t.Error(violation)
 	}
 }
@@ -365,6 +362,10 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		{"app/shell/contracts.go", module + "/app/settings", true},
 		{"app/shell/contracts.go", module + "/app/api", true},
 		{"app/shell/contracts.go", module + "/app", true},
+		{"app/api/client.go", module + "/core/domain", true},
+		{"app/api/client.go", module + "/kit/ui", true},
+		{"app/api/client.go", module + "/app/shell", true},
+		{"app/api/client.go", module + "/internal/controlplane", false},
 		{"app/overview/controller.go", module + "/app/reading", true},
 		{"app/reading/common_test.go", module + "/app/search", true},
 		{"app/search/controller.go", module + "/app/graph", true},

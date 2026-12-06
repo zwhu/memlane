@@ -1,4 +1,4 @@
-package gateway
+package recall
 
 import (
 	"regexp"
@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	defaultRecallContextMaxChars = 6000
-	defaultRecallPassageMaxChars = 1200
-	minTruncatedPassageChars     = 80
+	DefaultContextMaxChars   = 6000
+	DefaultPassageMaxChars   = 1200
+	minTruncatedPassageChars = 80
 )
 
 var (
@@ -20,13 +20,18 @@ var (
 	noiseBelongsToEdgeRE = regexp.MustCompile(`(?i)^.+\s+belongs\s+to\s+set\s+\S+\.?$`)
 )
 
-type recallFormatOptions struct {
+type FormatOptions struct {
 	CommonDatasetID string
 	SessionID       string
 	Channel         string
 	Purpose         string
 	MaxChars        int
 	MaxPassageChars int
+}
+
+// IsCompactionPurpose reports whether a recall purpose represents compaction context restoration.
+func IsCompactionPurpose(purpose string) bool {
+	return purpose == "compact_restore" || purpose == "precompact"
 }
 
 func isNoiseGraphEdge(text string) bool {
@@ -37,15 +42,15 @@ func isNoiseGraphEdge(text string) bool {
 	return noiseIsAEdgeRE.MatchString(trimmed) || noiseBelongsToEdgeRE.MatchString(trimmed)
 }
 
-func filterCurrentSessionHits(hits []engine.SearchHit, sessionID, purpose string) []engine.SearchHit {
-	return filterRecallHitsForSession(hits, sessionID, purpose, false, nil)
+func FilterCurrentSessionHits(hits []engine.SearchHit, sessionID, purpose string) []engine.SearchHit {
+	return FilterHitsForSession(hits, sessionID, purpose, false, nil)
 }
 
-func filterRecallHitsForSession(hits []engine.SearchHit, sessionID, purpose string, suppressCurrentSessionRaw bool, suppressedEntryIDs map[string]struct{}) []engine.SearchHit {
+func FilterHitsForSession(hits []engine.SearchHit, sessionID, purpose string, suppressCurrentSessionRaw bool, suppressedEntryIDs map[string]struct{}) []engine.SearchHit {
 	sid := strings.TrimSpace(sessionID)
 	ordinary := purpose == ""
 	if len(hits) == 0 || ordinary && sid == "" ||
-		!ordinary && (!suppressCurrentSessionRaw || !isCompactionRecallPurpose(purpose)) {
+		!ordinary && (!suppressCurrentSessionRaw || !IsCompactionPurpose(purpose)) {
 		return hits
 	}
 
@@ -120,7 +125,7 @@ func snippetHead(text string, maxRunes int) string {
 
 func isRawTranscriptHit(hit engine.SearchHit) bool {
 	if hit.Metadata != nil {
-		if firstNonEmptyString(stringField(hit.Metadata, "lesson_type"), stringField(hit.Metadata, "state_key")) != "" {
+		if formatFirstNonEmpty(formatStringField(hit.Metadata, "lesson_type"), formatStringField(hit.Metadata, "state_key")) != "" {
 			return false
 		}
 		if v, ok := hit.Metadata["kind"].(string); ok {
@@ -256,17 +261,33 @@ func (b *budgetedMarkdown) addSection(header string, items []string) {
 	}
 }
 
-func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext, opts recallFormatOptions) string {
+func formatStringField(m map[string]any, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func formatFirstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if s := strings.TrimSpace(value); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func FormatContext(hits []engine.SearchHit, gc *engine.GraphSearchContext, opts FormatOptions) string {
 	maxChars := opts.MaxChars
 	if maxChars <= 0 {
-		maxChars = defaultRecallContextMaxChars
+		maxChars = DefaultContextMaxChars
 	}
 	maxPassage := opts.MaxPassageChars
 	if maxPassage <= 0 {
-		maxPassage = defaultRecallPassageMaxChars
+		maxPassage = DefaultPassageMaxChars
 	}
 
-	filteredHits := filterCurrentSessionHits(hits, opts.SessionID, opts.Purpose)
+	filteredHits := FilterCurrentSessionHits(hits, opts.SessionID, opts.Purpose)
 	ordinaryHook := opts.Channel == "automatic" && opts.Purpose == ""
 	if ordinaryHook && len(filteredHits) == 0 {
 		return ""

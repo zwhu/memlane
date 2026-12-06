@@ -11,11 +11,11 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/app/api"
 	appgraph "github.com/zwhu/memlane/app/graph"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
+	officialgraph "github.com/zwhu/memlane/web/official-graph"
 )
 
 type (
@@ -27,7 +27,7 @@ func RegisterGraph(dir string) (*GraphHost, error)     { return appgraph.Registe
 func RegisterGraphFS(assets fs.FS) (*GraphHost, error) { return appgraph.RegisterFS(assets) }
 
 var embeddedGraph = sync.OnceValues(func() (fs.FS, error) {
-	return fs.Sub(memlane.RuntimeAssets, "web/official-graph/dist")
+	return officialgraph.DistFS()
 })
 
 func (a *App) initGraph(dir string) {

@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	profileprompts "github.com/zwhu/memlane/core/profiles/prompts"
 )
 
 const (
@@ -26,7 +26,7 @@ const (
 
 // DefaultPrompt is the built-in profile export prompt.
 var DefaultPrompt = func() string {
-	raw, err := fs.ReadFile(memlane.RuntimeAssets, "engine/prompts/user-profile-export.md")
+	raw, err := fs.ReadFile(profileprompts.Assets, "user-profile-export.md")
 	if err != nil {
 		panic(err)
 	}

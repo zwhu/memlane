@@ -11,7 +11,7 @@ import (
 	"slices"
 	"strings"
 
-	pi "github.com/zwhu/memlane/engine/agents/pi"
+	pi "github.com/zwhu/memlane/core/hooks/assets/pi"
 	"github.com/zwhu/memlane/kit/agents"
 )
 

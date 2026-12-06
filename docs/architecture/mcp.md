@@ -16,8 +16,8 @@
 
 | 通道 | 触发方式 | 核心职责 | 入口与链路 |
 | --- | --- | --- | --- |
-| **Hook / 扩展生命周期通道** | 被动、自动（随每轮对话、工具执行与会话结束触发） | 每轮自动召回并注入上下文、自动采集问答与工具轨迹、会话结束结算 | `memlane hook`（或 `pi` 扩展 [index.ts](../../engine/agents/pi/index.ts)）→ 接入网关 `POST /recall`、`/ingest`、`/session-end` |
-| **MCP 标准工具通道** | 主动、显式（由 Agent 或用户显式发起工具调用） | 显式写入记忆（`remember`）、查询异步保存状态（`remember_status`）、显式检索（`recall`）、探测健康与授权范围（`health`） | `memlane mcp` stdio 桥接（或 `pi` 扩展 [tools.ts](../../engine/agents/pi/tools.ts) / 长尾宿主直连）→ 接入网关 `GET/POST /mcp` |
+| **Hook / 扩展生命周期通道** | 被动、自动（随每轮对话、工具执行与会话结束触发） | 每轮自动召回并注入上下文、自动采集问答与工具轨迹、会话结束结算 | `memlane hook`（或 `pi` 扩展 [index.ts](../../core/hooks/assets/pi/index.ts)）→ 接入网关 `POST /recall`、`/ingest`、`/session-end` |
+| **MCP 标准工具通道** | 主动、显式（由 Agent 或用户显式发起工具调用） | 显式写入记忆（`remember`）、查询异步保存状态（`remember_status`）、显式检索（`recall`）、探测健康与授权范围（`health`） | `memlane mcp` stdio 桥接（或 `pi` 扩展 [tools.ts](../../core/hooks/assets/pi/tools.ts) / 长尾宿主直连）→ 接入网关 `GET/POST /mcp` |
 
 - **对核心宿主（Codex、Antigravity、TraeX、TRAE CN IDE、`pi`）**：MCP 与 Hook 互补共存——Hook 负责无感的自动采集与上下文注入，MCP 负责按需显式保存、状态查询、定向检索与连接诊断。
 - **对长尾宿主（标准 MCP 客户端）**：无需开发或分发宿主专属插件，直接对接接入网关原生暴露的标准 MCP 接口（协议版本 `2025-03-26`，兼容 `2024-11-05`）即可获得受同一套主体鉴权与 ACL 约束的记忆能力。
@@ -35,7 +35,7 @@
 
 例如，问「普通 Hook 最多注入几条」，快查可直接返回已定的 5 条。问「当时为什么选 5 条」，慢查可回到比较 3、5、8 条的实验及随后确认的原话。即使将来上限调整，仍能查到这次决定的过程。
 
-受管 `memlane-recall` Skill v3 指导 Agent 在提炼记忆、知识图谱和原始记录之间按需查证。主动检索也能直接命中已索引的原始问答，再按条目 ID 回读会话。Agent 根据适用范围、生效时间和证据来源判断结果，需要时可在已有权限内写代码进一步核验。[memlane-recall Skill](../../engine/skills/memlane-recall/SKILL.md)
+受管 `memlane-recall` Skill v3 指导 Agent 在提炼记忆、知识图谱和原始记录之间按需查证。主动检索也能直接命中已索引的原始问答，再按条目 ID 回读会话。Agent 根据适用范围、生效时间和证据来源判断结果，需要时可在已有权限内写代码进一步核验。[memlane-recall Skill](../../core/hooks/assets/skills/memlane-recall/SKILL.md)
 
 桌面与 CLI 宿主接入收敛为两步流程：先经 `GET /api/connections/{id}/preview` 预览目标宿主配置与绑定差异，再经 `POST /api/connections/{id}/apply` 原子写入受管条目并更新共享绑定。切换库时，预览列出将断开的宿主，写入前备份共享绑定。
 
@@ -45,7 +45,7 @@ Skill 的归属和版本取自 `SKILL.md` 的 YAML frontmatter。自动升级和
 
 ### 各宿主当前 MCP 接入形态
 
-以 [core/hooks/install.go](../../core/hooks/install.go) 与 [engine/agents/pi/tools.ts](../../engine/agents/pi/tools.ts) 现行实现为准：
+以 [core/hooks/install.go](../../core/hooks/install.go) 与 [core/hooks/assets/pi/tools.ts](../../core/hooks/assets/pi/tools.ts) 现行实现为准：
 
 | 宿主 | 配置文件 / 载体 | 接入形态 |
 | --- | --- | --- |
@@ -53,7 +53,7 @@ Skill 的归属和版本取自 `SKILL.md` 的 YAML frontmatter。自动升级和
 | **TraeX** | `<profile>/traecli.toml`（`[mcp_servers.memlane]`） | 同上 |
 | **Antigravity** | `<profile>/mcp_config.json`（`mcpServers.memlane`） | 同上 |
 | **TRAE CN IDE** | `~/Library/Application Support/Trae CN/User/mcp.json`（`mcpServers.memlane`） | 同上（由 `DefaultHostMCPConfigPath` 解析外部配置路径） |
-| **pi** | 极薄扩展 [engine/agents/pi/tools.ts](../../engine/agents/pi/tools.ts) | 注册 `cognee_health` / `cognee_remember` / `cognee_recall` 及 `memlane_read_archive`，直接转发 JSON-RPC 请求至网关 `POST /mcp`（并在客户端按 `[cwd, data]` 生成确定性幂等键） |
+| **pi** | 极薄扩展 [core/hooks/assets/pi/tools.ts](../../core/hooks/assets/pi/tools.ts) | 注册 `cognee_health` / `cognee_remember` / `cognee_recall` 及 `memlane_read_archive`，直接转发 JSON-RPC 请求至网关 `POST /mcp`（并在客户端按 `[cwd, data]` 生成确定性幂等键） |
 | **长尾标准 MCP 宿主** | 宿主自有 MCP 配置 | 通过 `memlane mcp` stdio 桥接或直接请求 Loopback `GET/POST /mcp`（携 `Authorization: Bearer` 或 `X-Api-Key`） |
 
 ---
@@ -173,4 +173,4 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 | MCP 协议与工具 | [core/gateway/mcp/server.go](../../core/gateway/mcp/server.go)、[tools.go](../../core/gateway/mcp/tools.go)、[recall.go](../../core/gateway/mcp/recall.go)、[archive_tools.go](../../core/gateway/mcp/archive_tools.go) | JSON-RPC 2.0 协议分发、`remember`/`remember_status`/`recall`/`health`/`read_archive` 工具封装 |
 | 显式保存编排 | [core/gateway/mcp_remember.go](../../core/gateway/mcp_remember.go) | 3 秒快路径（`Ingest` → `Extract` 单库原子落盘）与 `messages` 零丢单异步回退 |
 | 统一鉴权与召回引擎 | [core/gateway/agentauth/auth.go](../../core/gateway/agentauth/auth.go)、[core/gateway/recall/recall.go](../../core/gateway/recall/recall.go) | 跨 Hook 与 MCP 共享的主体鉴权、授权范围解析、并发故障隔离检索与项目优先配额合并 |
-| 宿主配置与扩展 | [core/hooks/install.go](../../core/hooks/install.go)、[engine/agents/pi/tools.ts](../../engine/agents/pi/tools.ts) | 受管 MCP 配置预览与原子写入及 `pi` 宿主工具转发 |
+| 宿主配置与扩展 | [core/hooks/install.go](../../core/hooks/install.go)、[core/hooks/assets/pi/tools.ts](../../core/hooks/assets/pi/tools.ts) | 受管 MCP 配置预览与原子写入及 `pi` 宿主工具转发 |

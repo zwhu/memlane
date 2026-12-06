@@ -19,15 +19,14 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 | 目录 | 语言 | 职责 | 模块护栏 |
 | --- | --- | --- | --- |
 | `app/` | Go | MyGo 原生桌面端（窗口装配、托盘、6 个无环页面子包、两步首装向导 `settings/onboarding.go` 与 `api/`，不落盘正文副本） | [app/AGENTS.md](app/AGENTS.md) |
-| `core/` | Go | 业务核心：`domain/`（统一 `ValidateStorePath`）、`gateway/`（单一 `/api/*` 控制面）、`engine/`（含 `native`）、`hooks/`、`profiles/`、`setup/` | [core/AGENTS.md](core/AGENTS.md) |
+| `core/` | Go | 业务核心：`domain/`（统一 `ValidateStorePath`）、`gateway/`（单一 `/api/*` 控制面，含 `eventbus/`、`tracepolicy/`、`recall/`、`mcp/`、`completion/`、`agentauth/`）、`engine/`（含 `native`）、`hooks/`（含 `assets/pi/` 与 `assets/skills/`）、`profiles/`（含 `prompts/`） | [core/AGENTS.md](core/AGENTS.md) |
 | `kit/` | Go | 零业务通用底座：`agents/`（含 `bridge/`）、`daemon/`（单进程守护）、`ui/` | [kit/AGENTS.md](kit/AGENTS.md) |
-| `internal/` | Go | 运行编排：`bootstrap/`、`setupcli/`、`controlplane/` | — |
+| `internal/` | Go | 运行编排：`bootstrap/`、`setupcli/`、`controlplane/`、`runtimeassets/`、`updates/` | — |
 | `cmd/memlane/` | Go | 单一多模式二进制入口：`app` / `daemon` / `hook` / `mcp` / `setup` / `dev` | — |
-| `engine/` | Go / TS / JSON | 嵌入提示词、内置 Skills（`skills/`）与 `pi` 极薄无状态转发扩展（`agents/pi/`） | — |
-| `tools/devtool/` | Go（仅标准库） | 门禁、磁盘守卫、MyGo SDK 补丁、发版与官网物料准备 | — |
+| `assets/` | 静态 / Go | 品牌图标（`branding/`，就近 `//go:embed`） | — |
+| `tools/devtool/` | Go（仅标准库） | 门禁、磁盘守卫、MyGo SDK 补丁、发版、官网物料准备与全仓架构/Lint 守卫测试（`arch_guard_test.go`、`lint_gate_test.go`） | — |
 | `scripts/` | POSIX sh | 薄入口包装器：`bootstrap.sh`、`devtool.sh`、`go.sh`、`install-hooks.sh` | — |
-| `web/` | TS / JS / 静态 | `official-graph/` 沙箱图谱 WebView（无凭据无直连网络）与 `website/` 静态官网 | — |
-| 根目录 | Go | 嵌入资源（`runtime_assets.go`）与架构/Lint 守卫测试（`arch_guard_test.go`、`lint_gate_test.go`） | — |
+| `web/` | TS / JS / 静态 | `official-graph/` 沙箱图谱 WebView（无凭据无直连网络，就近 `//go:embed`）与 `website/` 静态官网 | — |
 
 ## 3. 高频命令
 

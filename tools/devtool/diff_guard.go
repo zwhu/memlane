@@ -219,6 +219,8 @@ func goImportBoundary(rel, imported string) string {
 		return "core/engine 禁止导入 " + imported
 	case strings.HasPrefix(rel, "kit/") && (imported == memlaneModule || inPackage("core") || inPackage("app") || inPackage("internal")):
 		return "kit 禁止导入 " + imported
+	case strings.HasPrefix(rel, "app/api/") && (inPackage("core") || inPackage("kit/ui") || inPackage("app")):
+		return "app/api 传输客户端禁止导入 " + imported
 	case strings.HasPrefix(rel, "core/") && (inPackage("app") || inPackage("kit/ui")):
 		return "core 禁止导入 " + imported
 	case devtool && !devtoolImportAllowed(imported):

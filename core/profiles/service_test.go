@@ -292,7 +292,7 @@ func TestManualSaveVerificationAndHTTP(t *testing.T) {
 		Profiles []profileView
 		Prompt   string
 	}
-	prompt, err := os.ReadFile("../../engine/prompts/user-profile-export.md")
+	prompt, err := os.ReadFile("prompts/user-profile-export.md")
 	failIf(t, err != nil || json.Unmarshal(list.Body.Bytes(), &payload) != nil || payload.Prompt != strings.TrimSpace(string(prompt)) || len(payload.Profiles) != len(sources), "invalid profiles directory: %s", list.Body)
 	request("GET", "/api/profiles/unknown", "", 404)
 	request("GET", "/api/profiles/chatgpt", "", 404)

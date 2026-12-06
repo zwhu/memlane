@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/zwhu/memlane/engine/skills"
+	"github.com/zwhu/memlane/core/hooks/assets/skills"
 )
 
 func TestInstallAndUninstallHostSkillProtectsUserEdits(t *testing.T) {

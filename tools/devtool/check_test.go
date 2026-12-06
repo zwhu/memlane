@@ -142,7 +142,7 @@ func TestCheckTargetPackagesAndEscalation(t *testing.T) {
 	plan := checkPlanForTest(t, r, "--changed")
 	requireEqual(t, checkCommands(plan)["go_test"].Command, strings.Fields("sh scripts/go.sh test -count=1 ./cmd/memlane ./core/hooks"))
 	requireEqual(t, plan.DeletedFiles, []string{"core/gone/only.go", "core/hooks/adapter.go"})
-	for _, rel := range strings.Fields("go.mod go.sum scripts/go.sh scripts/devtool.sh scripts/patches/mygo-antialiased.json runtime_assets.go arch_guard_test.go lint_gate_test.go engine/agents/pi/index.ts") {
+	for _, rel := range strings.Fields("go.mod go.sum scripts/go.sh scripts/devtool.sh scripts/patches/mygo-antialiased.json internal/runtimeassets/assets.go tools/devtool/arch_guard_test.go tools/devtool/lint_gate_test.go core/hooks/assets/pi/index.ts") {
 		r.collectGitChanges = gitChangesFixture(map[string]string{rel: "D"})
 		plan := checkPlanForTest(t, r, "--changed")
 		requireEqual(t, checkCommands(plan)["go_test"].Command, strings.Fields("sh scripts/go.sh test -count=1 ./..."))

@@ -44,7 +44,7 @@ try {
   process.env.XDG_CACHE_HOME = join(root, 'cache');
   await mkdir(process.env.HOME);
   const extensionDir = join(root, 'extensions', 'memlane-cognee');
-  await cp(join(repository, 'engine/agents/pi'), extensionDir, { recursive: true });
+  await cp(join(repository, 'core/hooks/assets/pi'), extensionDir, { recursive: true });
   const tokenFile = join(root, 'agent.key');
   await writeFile(tokenFile, 'synthetic-key\n', { mode: 0o600 });
   await writeFile(join(extensionDir, 'host-binding.json'), JSON.stringify({

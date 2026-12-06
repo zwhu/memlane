@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane"
+	officialgraph "github.com/zwhu/memlane/web/official-graph"
 )
 
 func TestBeta3SetupOnlyGraphTabDoesNotRequestGraph(t *testing.T) {
@@ -59,11 +59,13 @@ func TestBeta3OwnerSwitchHostReverifiesReloadedGraphAssets(t *testing.T) {
 		Projects:  []Project{{ID: "project", Dataset: "entity-dataset"}},
 		TokenFile: p1TestTokenFile(t)}
 	assetsDir := t.TempDir()
-	entries, err := fs.ReadDir(memlane.RuntimeAssets, "web/official-graph/dist")
+	distFS, err := officialgraph.DistFS()
+	requireNoErr(t, err)
+	entries, err := fs.ReadDir(distFS, ".")
 	requireNoErr(t, err)
 	for _, entry := range entries {
 		name := entry.Name()
-		data, err := fs.ReadFile(memlane.RuntimeAssets, "web/official-graph/dist/"+name)
+		data, err := fs.ReadFile(distFS, name)
 		requireNoErr(t, err)
 		requireNoErr(t, os.WriteFile(filepath.Join(assetsDir, name), data, 0600))
 	}

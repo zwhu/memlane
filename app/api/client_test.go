@@ -507,3 +507,29 @@ func TestCaptureStatusWireFields(t *testing.T) {
 		t.Fatalf("monitor fields not decoded: %+v / %v", m, err)
 	}
 }
+
+func TestSameDataset(t *testing.T) {
+	const canonical = "12345678-9abc-def0-1234-56789abcdef0"
+	for _, spelling := range []string{
+		canonical,
+		"12345678-9ABC-DEF0-1234-56789ABCDEF0",
+		"123456789abcdef0123456789abcdef0",
+		"{" + canonical + "}",
+		"urn:uuid:" + canonical,
+		"  URN:UUID:12345678-9ABC-DEF0-1234-56789ABCDEF0  ",
+	} {
+		if !SameDataset(canonical, spelling) {
+			t.Errorf("SameDataset(%q, %q) = false, want true", canonical, spelling)
+		}
+	}
+	for _, pair := range [][2]string{
+		{canonical, "[" + canonical + "]"},
+		{"custom-dataset", "CUSTOM-DATASET"},
+		{"custom-dataset", " custom-dataset "},
+		{canonical, "12345678-9abc-def0-1234-56789abcdef1"},
+	} {
+		if SameDataset(pair[0], pair[1]) {
+			t.Errorf("SameDataset(%q, %q) = true, want false", pair[0], pair[1])
+		}
+	}
+}

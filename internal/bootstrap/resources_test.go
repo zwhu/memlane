@@ -9,7 +9,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/zwhu/memlane"
+	"github.com/zwhu/memlane/internal/runtimeassets"
 )
 
 func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
@@ -99,9 +99,9 @@ func TestBundledRuntimeHashReadOnly(t *testing.T) {
 
 func TestPrepareRuntimeResourcesPreservesEmbeddedFiles(t *testing.T) {
 	root := filepath.Join(privateTestRoot(t), "installation")
-	dir, err := PrepareRuntimeResources(t.Context(), root, memlane.RuntimeAssets)
+	dir, err := PrepareRuntimeResources(t.Context(), root, runtimeassets.FS)
 	requireNoError(t, err)
-	requireNoError(t, fs.WalkDir(memlane.RuntimeAssets, ".", func(path string, entry fs.DirEntry, err error) error {
+	requireNoError(t, fs.WalkDir(runtimeassets.FS, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -112,7 +112,7 @@ func TestPrepareRuntimeResourcesPreservesEmbeddedFiles(t *testing.T) {
 		if entry.IsDir() {
 			wantMode = fs.ModeDir | 0700
 		} else {
-			requireFileContent(t, staged, readFixtureAsset(memlane.RuntimeAssets, path))
+			requireFileContent(t, staged, readFixtureAsset(runtimeassets.FS, path))
 		}
 		requireEqual(t, info.Mode(), wantMode)
 		return nil

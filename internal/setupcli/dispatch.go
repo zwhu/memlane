@@ -18,14 +18,13 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
-	"github.com/zwhu/memlane/core/setup"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/daemon"
 )
 
-const DefaultVersion = setup.DefaultVersion
+const DefaultVersion = bootstrap.DefaultVersion
 
 func DispatchIO(ctx context.Context, args []string, runtimeAssets fs.FS, version string, stdout, stderr io.Writer) (bool, int) {
 	return (Runner{}).DispatchIO(ctx, args, runtimeAssets, version, stdout, stderr)
@@ -81,7 +80,7 @@ func commandManifest() *CommandManifest {
 }
 
 var (
-	componentIDs = setup.ComponentIDs()
+	componentIDs = bootstrap.ComponentIDs()
 	agentKinds   = bootstrap.AllowedAgentKinds()
 )
 

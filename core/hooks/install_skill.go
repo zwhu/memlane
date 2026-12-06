@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/zwhu/memlane/engine/skills"
+	"github.com/zwhu/memlane/core/hooks/assets/skills"
 	"github.com/zwhu/memlane/kit/agents"
 )
 

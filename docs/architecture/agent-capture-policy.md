@@ -14,7 +14,7 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 
 网关在留存前对原文、将写入正文的宿主观察文本和一层 JSON 解包可见的诊断执行隐私检查。回执摘要仍取自裁剪前的原始请求与可信观察。新 Trace 的返回值在写入归档和 Native 前共用一份投影。成功或未知状态的直接读取、搜索、列目录及图像工具保留 1,024 B，其余保留 2,048 B，失败保留 8,192 B。返回字段的别名共享预算，独立错误文本最多 1,024 B。预算按最终 JSON 计，包含字段名与转义。媒体载荷和超限内容留有省略标记，工具参数、路径和来源信息照常保存。
 
-展开工具可读取完整的已保存记录。慢查只搜索仍在归档里的正文。提炼校验仅接受省略处两侧实际保留的证据片段，同一短语不能跨省略处匹配。v28 回填历史 MCP 归档身份和状态，保留可用的历史正文，并清空同主体已有墓碑的 MCP 行。 [留存投影](../../core/gateway/trace_retention.go) · [来源校验](../../core/engine/native/source_phrases.go)
+展开工具可读取完整的已保存记录。慢查只搜索仍在归档里的正文。提炼校验仅接受省略处两侧实际保留的证据片段，同一短语不能跨省略处匹配。v28 回填历史 MCP 归档身份和状态，保留可用的历史正文，并清空同主体已有墓碑的 MCP 行。 [留存投影](../../core/gateway/tracepolicy/retention.go) · [来源校验](../../core/engine/native/source_phrases.go)
 
 ## Codex 的识别条件
 
@@ -26,7 +26,7 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 - 提问完整匹配已验证的内置模板，且分隔符后有正文。标题回答是仅含非空字符串 `title` 的 JSON 对象。摘要回答含非空字符串 `summary` 和字符串或 null 的 `next_action`。额外字段、重复键或尾随内容均走普通采集。
 - 分类只读取已有输入，直接在 Go 中完成。分类本身不调用模型。用户在正常聊天里说「帮我起个标题」或「请总结」会留下普通问答。主动用 `codex exec --ephemeral` 完整复现宿主模板和输出结构时，现有 hook 提供的证据相同，也会按对应的宿主用途归档。
 
-[宿主来源字段](../../core/hooks/codex_capture.go) · [Codex 分类规则](../../core/gateway/codex_capture_policy.go) · [网关问答配对](../../core/gateway/hooks.go)
+[宿主来源字段](../../core/hooks/codex_capture.go) · [Codex 分类规则](../../core/gateway/tracepolicy/codex_policy.go) · [网关问答配对](../../core/gateway/hooks.go)
 
 ## 归档和提炼
 

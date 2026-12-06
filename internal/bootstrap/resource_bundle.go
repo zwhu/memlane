@@ -11,7 +11,7 @@ import (
 	"regexp"
 	"slices"
 
-	"github.com/zwhu/memlane"
+	"github.com/zwhu/memlane/internal/runtimeassets"
 )
 
 const piExtensionPath = "engine/agents/pi/index.ts"
@@ -33,7 +33,7 @@ func bundledRuntimeHash(ctx context.Context, assets fs.FS) (string, error) {
 
 func readRuntimeBundle(ctx context.Context, assets fs.FS) ([]runtimeAsset, string, error) {
 	if assets == nil {
-		assets = memlane.RuntimeAssets
+		assets = runtimeassets.FS
 	}
 	var bundle []runtimeAsset
 	hash := sha256.New()

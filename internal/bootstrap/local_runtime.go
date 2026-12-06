@@ -12,9 +12,12 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/setup"
 	"github.com/zwhu/memlane/kit/daemon"
 )
+
+const DefaultVersion = "0.1.0-beta.3"
+
+func ComponentIDs() []string { return []string{"native-engine"} }
 
 type LocalRuntimeStatus struct {
 	State  string `json:"state"`
@@ -239,8 +242,8 @@ func validateComponentLocation(componentRoot, protectedStore string) error {
 
 func NativeEnginePlan(storeRoot string, status Status, reason string) Plan {
 	return Plan{Items: []Item{{
-		Requirement: Requirement{ID: "native-engine", Name: "Memlane 原生记忆引擎", Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎", Version: setup.DefaultVersion},
-		Observation: Observation{Status: status, Version: setup.DefaultVersion, Path: strings.TrimSpace(storeRoot), Reason: strings.TrimSpace(reason)},
+		Requirement: Requirement{ID: "native-engine", Name: "Memlane 原生记忆引擎", Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎", Version: DefaultVersion},
+		Observation: Observation{Status: status, Version: DefaultVersion, Path: strings.TrimSpace(storeRoot), Reason: strings.TrimSpace(reason)},
 	}}}
 }
 

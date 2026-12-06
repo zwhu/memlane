@@ -1,4 +1,4 @@
-package gateway
+package tracepolicy
 
 import (
 	"bytes"
@@ -15,12 +15,14 @@ import (
 	"github.com/zwhu/memlane/core/hooks"
 )
 
-var traceReturnKeys = [...]string{"method_return_value", "result", "output", "tool_output"}
+var ReturnKeys = [...]string{"method_return_value", "result", "output", "tool_output"}
+var traceReturnKeys = ReturnKeys
 
 const (
 	traceDepthLimit  = 16
 	traceMemberLimit = 32
-	traceOmitted     = "⟦omitted members⟧"
+	OmittedMarker    = "⟦omitted members⟧"
+	traceOmitted     = OmittedMarker
 )
 
 var traceMarker = regexp.MustCompile(`⟦(?:media omitted; chars=[0-9]+|omitted [0-9]+ runes|omitted members)⟧`)
@@ -92,6 +94,14 @@ func traceMediaMarker(n int) string {
 	return "⟦media omitted; chars=" + strconv.Itoa(n) + "⟧"
 }
 
+func ToolName(fields map[string]any) string {
+	return traceTool(fields)
+}
+
+func JSONSize(value any) int { return traceJSONSize(value) }
+
+func EscapedJSONSize(value any, escaped int) int { return traceValueBytes(value, escaped) }
+
 func traceTool(fields map[string]any) string {
 	for _, key := range []string{"origin_function", "tool_name"} {
 		if name, _ := fields[key].(string); strings.TrimSpace(name) != "" {
@@ -162,6 +172,8 @@ func traceErrorText(fields map[string]any, failed bool) (string, bool) {
 	return message, present
 }
 
+func DecodeContainer(s string) any { return decodeTraceContainer(s) }
+
 func decodeTraceContainer(s string) any {
 	s = strings.TrimSpace(s)
 	if !strings.HasPrefix(s, "{") && !strings.HasPrefix(s, "[") {
@@ -229,11 +241,11 @@ func traceObjectKeys(fields map[string]any) []string {
 	return append(keys, ordinary...)
 }
 
-func retainTrace(fields map[string]any) map[string]any {
-	return retainTraceWithCommand(fields, hooks.ResolveTraceCommand(fields))
+func Retain(fields map[string]any) map[string]any {
+	return RetainWithCommand(fields, hooks.ResolveTraceCommand(fields))
 }
 
-func retainTraceWithCommand(fields map[string]any, command traceCommandInfo) map[string]any {
+func RetainWithCommand(fields map[string]any, command traceCommandInfo) map[string]any {
 	out := maps.Clone(fields)
 	delete(out, "trace_retention")
 	budget, split := traceOutputBudget(fields, command)

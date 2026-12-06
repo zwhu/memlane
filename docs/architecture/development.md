@@ -52,9 +52,9 @@ sh scripts/go.sh test ./tools/devtool/...
 ```
 
 - [check.go](../../tools/devtool/check.go) 支持 `--changed`、`--staged`、`--pre-push`、`--full`、`--release`。审改使用 `--changed`，冻结后由单一节点执行 `--full`，候选发版使用 `--release`。全量检查含静态门禁、Go vet/test（自动包含工程工具单测）和 pi 扩展检查，发版另跑 `TestReleaseContractSmoke`。
-- [lint.go](../../tools/devtool/lint.go) 执行 `ML008–ML012`（动效、性能与首页冷启动）和 `ML018`（正式文档隔离）。[lint_gate_test.go](../../lint_gate_test.go) 直接调用 `sh scripts/devtool.sh lint`。
+- [lint.go](../../tools/devtool/lint.go) 执行 `ML008–ML012`（动效、性能与首页冷启动）和 `ML018`（正式文档隔离）。[lint_gate_test.go](../../tools/devtool/lint_gate_test.go) 直接调用 `lintRepo` 随 `go test ./...` 执行。
 - [diff_guard.go](../../tools/devtool/diff_guard.go) 执行 `DG002–DG007`。`DG005` 无条件阻断全仓新增 `.py`，`DG006` 使用 Go AST 检查分层与工具隔离并禁用旧引擎导入，`DG007` 保护契约测试与 golden 样本。
-- [arch_guard_test.go](../../arch_guard_test.go) 运行 `TestArchitectureImportBoundaries`（含工程工具标准库约束与产品隔离）、`TestGoSQLiteWALJournalSizeLimit` 和 `TestZeroPythonInRepo`。
+- [arch_guard_test.go](../../tools/devtool/arch_guard_test.go) 运行 `TestArchitectureImportBoundaries`（含工程工具标准库约束与产品隔离）、`TestGoSQLiteWALJournalSizeLimit` 和 `TestZeroPythonInRepo`。
 - [go.sh](../../scripts/go.sh) 通过 `go-exec` 应用磁盘守卫与 MyGo SDK 补丁。任意受管任务使用 `sh scripts/devtool.sh task -- <cmd>`，磁盘清理使用 `sh scripts/devtool.sh disk-space`。
 
 完整任务分级、双审收敛与发版验收门禁见 [工程规范](../engineering/workflow.md)。
@@ -88,7 +88,7 @@ sh scripts/go.sh test ./tools/devtool/...
 ### 2. 宿主连接调试说明（方案 C）
 
 - **5 个主线支持宿主**：Codex、Antigravity（Gemini App）、pi、TraeX（TRAE CLI）、TRAE CN（IDE）；方案 C 接入原则与受管配置边界见 [架构边界契约 §3](boundaries.md#3-宿主接入与受管配置边界)。
-- **Hook 调试**：核心宿主统一调用 `memlane hook <host> <event> --gateway-url ... --key-file ...`（支持 `--verbose` 输出脱敏诊断）；`pi` 扩展位于 `engine/agents/pi/`，可通过 `node scripts/test_pi_extension.mjs` 验证加载与事件转发；长尾 MCP 宿主直连网关 `/mcp` 端点。
+- **Hook 调试**：核心宿主统一调用 `memlane hook <host> <event> --gateway-url ... --key-file ...`（支持 `--verbose` 输出脱敏诊断）；`pi` 扩展位于 `core/hooks/assets/pi/`，可通过 `node scripts/test_pi_extension.mjs` 验证加载与事件转发；长尾 MCP 宿主直连网关 `/mcp` 端点。
 - **受管配置编辑与两步接入**：宿主配置变更统一走 `GET /api/connections/{id}/preview` 与 `POST /api/connections/{id}/apply`，经 `kit/agents`（支持 JSON/JSONC/TOML 注释保留与原子写入）仅修改带 Memlane 受管标识的条目，不静默修改第三方插件。
 
 ## 纯 Go 首启与发版验证

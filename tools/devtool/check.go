@@ -144,7 +144,7 @@ func newCheckRunner(root, selfExe string) checkRunner {
 
 var goAllFiles = []string{
 	"go.mod", "go.sum", "scripts/go.sh", "scripts/devtool.sh", "scripts/patches/mygo-antialiased.json",
-	"runtime_assets.go", "arch_guard_test.go", "lint_gate_test.go",
+	"internal/runtimeassets/assets.go", "tools/devtool/arch_guard_test.go", "tools/devtool/lint_gate_test.go",
 }
 
 func verification(name string, command ...string) checkStep {
@@ -223,10 +223,10 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 		} else if strings.HasPrefix(rel, "docs/process/") && rel != "docs/process/README.md" {
 			plan.ForbiddenPaths = append(plan.ForbiddenPaths, rel)
 		}
-		if slices.Contains(goAllFiles, rel) || strings.HasPrefix(rel, "engine/") {
+		if slices.Contains(goAllFiles, rel) || strings.HasPrefix(rel, "core/hooks/assets/") || strings.HasPrefix(rel, "core/profiles/prompts/") {
 			plan.EscalationReasons = append(plan.EscalationReasons, rel)
 		}
-		piChanged = piChanged || rel == "scripts/test_pi_extension.mjs" || strings.HasPrefix(rel, "engine/agents/pi/")
+		piChanged = piChanged || rel == "scripts/test_pi_extension.mjs" || strings.HasPrefix(rel, "core/hooks/assets/pi/")
 		if strings.HasSuffix(rel, ".go") {
 			dirs[path.Dir(rel)] = true
 		}

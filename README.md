@@ -63,7 +63,7 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 ![Memlane 系统架构](docs/images/memlane-architecture-20261126.svg)
 
 - **单一 Go 二进制（`cmd/memlane`）**：统一承载 `app`（基于 [MyGo](https://github.com/egoist/mygo) 的原生 macOS 桌面端，只通过本地回环接口读取数据、不缓存正文副本）、`daemon`（本地接入网关、Agent 模型代理与进程守护）、`hook`（宿主事件无状态转发）、`setup`（自举诊断 CLI）与 `dev`（本地开发运维），底层按零业务通用底座（`kit/*`）、领域与网关（`core/*`）、无环页面包（`app/*`）分层隔离。
-- **方案 C 宿主接入**：核心宿主统一经 `memlane hook` 转发事件（`pi` 保留极薄无状态扩展 `engine/agents/pi/`），长尾宿主接入网关原生标准 `/mcp`；项目 ACL、两层流转（`Capture → Memory`）与召回合并 100% 收归 Go 网关与单点私有 `memlane.sqlite3`。
+- **方案 C 宿主接入**：核心宿主统一经 `memlane hook` 转发事件（`pi` 保留极薄无状态扩展 `core/hooks/assets/pi/`），长尾宿主接入网关原生标准 `/mcp`；项目 ACL、两层流转（`Capture → Memory`）与召回合并 100% 收归 Go 网关与单点私有 `memlane.sqlite3`。
 - **内嵌原生记忆引擎（`core/engine/native`）** 在守护进程内实现 `MemoryEngine` 六组原语，记忆、FTS5 索引与图谱数据存入 `memory.sqlite3`。
 
 详细设计见 [架构总览](docs/architecture/overview.md) 与 [架构边界契约](docs/architecture/boundaries.md)。
@@ -76,7 +76,7 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 ## 从源码构建
 
-Phase C Stage 2 已删除全部 16 个 Python 文件，全仓 **0 个 `.py` 文件**。工程命令由仅依赖 Go 标准库的 [`tools/devtool/`](tools/devtool/) 与薄 POSIX sh 包装器驱动。非 Go 功能代码位于 [pi TypeScript 扩展](engine/agents/pi/)、[沙箱图谱 WebView](web/official-graph/) 与 [静态官网](web/website/)。
+Phase C Stage 2 已删除全部 16 个 Python 文件，全仓 **0 个 `.py` 文件**。工程命令由仅依赖 Go 标准库的 [`tools/devtool/`](tools/devtool/) 与薄 POSIX sh 包装器驱动。非 Go 功能代码位于 [pi TypeScript 扩展](core/hooks/assets/pi/)、[沙箱图谱 WebView](web/official-graph/) 与 [静态官网](web/website/)。
 
 ```sh
 sh scripts/bootstrap.sh

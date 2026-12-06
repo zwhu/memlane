@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/zwhu/memlane/core/gateway/tracepolicy"
 )
 
 func TestTraceRetentionJSONBudgets(t *testing.T) {
@@ -22,17 +24,17 @@ func TestTraceRetentionJSONBudgets(t *testing.T) {
 	} {
 		t.Run(c.tool+"/"+c.status+"/"+c.command, func(t *testing.T) {
 			params := map[string]any{"command": c.command, "workdir": "/work", "path": "pkg/file.go"}
-			overhead := traceJSONSize(map[string]any{"method_return_value": ""})
+			overhead := tracepolicy.JSONSize(map[string]any{"method_return_value": ""})
 			for _, delta := range []int{-1, 0, 1, 6000} {
 				result := strings.Repeat("x", c.budget-overhead+delta)
 				fields := map[string]any{"origin_function": c.tool, "status": c.status, "method_params": params,
 					"method_return_value": result, "call_id": "id", "time": "2026-12-01T10:00:00Z",
 					"trace_retention": map[string]any{"version": 999}}
-				out := retainTrace(fields)
+				out := tracepolicy.Retain(fields)
 				if !reflect.DeepEqual(out["method_params"], params) || out["call_id"] != "id" || out["time"] != fields["time"] {
 					t.Fatal("retention changed request metadata")
 				}
-				got := traceJSONSize(map[string]any{"method_return_value": out["method_return_value"]})
+				got := tracepolicy.JSONSize(map[string]any{"method_return_value": out["method_return_value"]})
 				if got > c.budget {
 					t.Fatalf("size = %d, budget = %d", got, c.budget)
 				}
@@ -75,9 +77,9 @@ func TestTraceRetentionStructureDiagnosticsAndMedia(t *testing.T) {
 		"output":              []any{nil, false, json.Number("39"), deep, map[string]any{strings.Repeat("key", 3000): "giant", "_memlane_omitted": "original value"}},
 		"tool_output":         complex,
 	}
-	out := retainTrace(raw)
+	out := tracepolicy.Retain(raw)
 	returns := make(map[string]any)
-	for _, key := range traceReturnKeys {
+	for _, key := range tracepolicy.ReturnKeys {
 		if _, exists := out[key]; !exists {
 			t.Fatalf("lost alias %s", key)
 		}
@@ -92,12 +94,12 @@ func TestTraceRetentionStructureDiagnosticsAndMedia(t *testing.T) {
 	if primary["exit_code"] != json.Number("5") || !strings.Contains(primary["stderr"].(string), "final diagnostic") {
 		t.Fatalf("lost diagnostic priority: %v", primary)
 	}
-	decoded := decodeTraceContainer(returns["result"].(string)).(map[string]any)
+	decoded := tracepolicy.DecodeContainer(returns["result"].(string)).(map[string]any)
 	if decoded["exitCode"] != json.Number("5") || decoded["stderr"] != "late diagnostic" {
 		t.Fatalf("lost JSON string diagnostics: %+v", decoded)
 	}
 	errObj := map[string]any{"error_message": out["error_message"]}
-	if traceJSONSize(errObj) > 1024 || !strings.Contains(out["error_message"].(string), "real error tail") || !strings.Contains(out["error_message"].(string), "failure start") {
+	if tracepolicy.JSONSize(errObj) > 1024 || !strings.Contains(out["error_message"].(string), "real error tail") || !strings.Contains(out["error_message"].(string), "failure start") {
 		t.Fatal("error message budget or real tail was lost")
 	}
 
@@ -115,7 +117,7 @@ func TestTraceRetentionStructureDiagnosticsAndMedia(t *testing.T) {
 		{`[{"type":"input_image","image_url":"data:;base64,ZZZZ"}]`, "chars=4", "ZZZZ"},
 		{manyObjects, "omitted members", "f99"},
 	} {
-		fit := retainTrace(map[string]any{"origin_function": "view_image", "method_return_value": sample.value})
+		fit := tracepolicy.Retain(map[string]any{"origin_function": "view_image", "method_return_value": sample.value})
 		bytes, err := json.Marshal(fit["method_return_value"])
 		must(t, err)
 		if !strings.Contains(string(bytes), sample.want) || strings.Contains(string(bytes), sample.absent) {
@@ -124,24 +126,24 @@ func TestTraceRetentionStructureDiagnosticsAndMedia(t *testing.T) {
 	}
 	hash := strings.Repeat("a", 350)
 	exact := map[string]any{"method_return_value": []any{nil, true, json.Number("12.00"), hash, " [ 1, 2 ] ", "{bad json}"}}
-	if got := retainTrace(exact); !reflect.DeepEqual(got, exact) {
+	if got := tracepolicy.Retain(exact); !reflect.DeepEqual(got, exact) {
 		t.Fatal("small scalars, untouched JSON strings or ordinary hashes changed")
 	}
 }
 
 func TestTraceRetentionStructuredDiagnosticsDoNotDecideStatus(t *testing.T) {
 	fields := map[string]any{"status": "error", "method_return_value": `{"stderr":"human stderr tail","stdout":"FAIL from stdout"}`}
-	errorTrace := retainTrace(fields)
+	errorTrace := tracepolicy.Retain(fields)
 	if errorTrace["error_message"] != "human stderr tail" {
 		t.Fatal("structured stderr did not supply a display summary")
 	}
 	fields["status"] = "unknown"
-	if got := retainTrace(fields); got["error_message"] != nil || got["status"] != "unknown" {
+	if got := tracepolicy.Retain(fields); got["error_message"] != nil || got["status"] != "unknown" {
 		t.Fatal("display parser treated stdout or stderr as a status signal")
 	}
 	fields["status"] = "error"
 	fields["method_return_value"] = `{"stdout":"FAIL","exit_code":2}`
-	if got := retainTrace(fields); got["error_message"] != nil {
+	if got := tracepolicy.Retain(fields); got["error_message"] != nil {
 		t.Fatal("stdout supplied a fabricated host error")
 	}
 }
@@ -172,14 +174,14 @@ func TestTraceOutcomeLegacyShellParameterEnvelopes(t *testing.T) {
 				must(t, err)
 				var stored inboxPayload
 				must(t, json.Unmarshal([]byte(item.PayloadJSON), &stored))
-				return decodeTraceContainer(string(stored.Content)).(map[string]any)
+				return tracepolicy.DecodeContainer(string(stored.Content)).(map[string]any)
 			}
 			rg := ingest("rg", withCommand(`rg '\.go$' README.md`, map[string]any{"exit_code": json.Number("1")}))
 			if rg["status"] != "success" || rg["exit_code"] != json.Number("1") {
 				t.Fatalf("direct rg no-match was normalized to %v", rg)
 			}
 			cat := ingest("cat", withCommand("cat README.md", strings.Repeat("a", 4000)))
-			size := traceJSONSize(map[string]any{"result": cat["result"]})
+			size := tracepolicy.JSONSize(map[string]any{"result": cat["result"]})
 			if size != 1024 {
 				t.Fatalf("direct cat kept %d bytes", size)
 			}
@@ -190,7 +192,7 @@ func TestTraceOutcomeLegacyShellParameterEnvelopes(t *testing.T) {
 func TestTraceRetentionAdjacentDataURIs(t *testing.T) {
 	const want = "⟦media omitted; chars=4⟧⟦media omitted; chars=4⟧"
 	for _, result := range []string{"data:;base64,AAAAdata:;base64,BBBB", "data:image/png;base64,AAAAdata:image/jpeg;charset=utf-8;base64,BBBB"} {
-		out := retainTrace(map[string]any{"origin_function": "view_image", "result": result})
+		out := tracepolicy.Retain(map[string]any{"origin_function": "view_image", "result": result})
 		if out["result"] != want {
 			t.Fatalf("adjacent payloads not fully omitted: %v", out["result"])
 		}
@@ -205,7 +207,7 @@ func TestTraceRetentionBase64PaddingPreservesFollowingText(t *testing.T) {
 		{"data:;base64,QQ%3D%3dnote data:;base64,Qg==", "⟦media omitted; chars=8⟧note ⟦media omitted; chars=4⟧"},
 		{"data:;base64,QQ=%3Dtail", "⟦media omitted; chars=6⟧tail"},
 	} {
-		out := retainTrace(map[string]any{"origin_function": "view_image", "result": tc.input})
+		out := tracepolicy.Retain(map[string]any{"origin_function": "view_image", "result": tc.input})
 		if out["result"] != tc.want {
 			t.Errorf("retaining %q yielded %q, want %q", tc.input, out["result"], tc.want)
 		}
@@ -214,21 +216,21 @@ func TestTraceRetentionBase64PaddingPreservesFollowingText(t *testing.T) {
 
 func TestTraceRetentionOversizedNumberIsDistinctFromNull(t *testing.T) {
 	fields := map[string]any{"origin_function": "read", "result": json.Number("0." + strings.Repeat("1", 1200))}
-	out := retainTrace(fields)
+	out := tracepolicy.Retain(fields)
 	result, ok := out["result"].(string)
-	size := traceJSONSize(map[string]any{"result": out["result"]})
+	size := tracepolicy.JSONSize(map[string]any{"result": out["result"]})
 	meta, hasMeta := out["trace_retention"].(map[string]any)
 	if !ok || !strings.Contains(result, "⟦omitted ") || size > 1024 || !hasMeta || meta["stored_bytes"] != size {
 		t.Fatalf("oversized number disguised as a return value: %v size=%d", out, size)
 	}
 	fields["output"] = nil
-	out = retainTrace(fields)
+	out = tracepolicy.Retain(fields)
 	if result, exists := out["output"]; !exists || result != nil {
 		t.Fatalf("null alias was changed while another return exceeded budget: %v", out)
 	}
 	delete(fields, "output")
 	fields["result"] = nil
-	out = retainTrace(fields)
+	out = tracepolicy.Retain(fields)
 	if result, exists := out["result"]; !exists || result != nil || out["trace_retention"] != nil {
 		t.Fatalf("original null did not survive: %v", out)
 	}
@@ -237,14 +239,14 @@ func TestTraceRetentionOversizedNumberIsDistinctFromNull(t *testing.T) {
 func TestTraceRetentionStructuredStringsKeepExactNumberAndOmissionMarker(t *testing.T) {
 	const precise = "9007199254740993"
 	original := fmt.Sprintf(`{"exitCode":%s,"stderr":%q}`, precise, strings.Repeat("x", 10000))
-	out := retainTrace(map[string]any{"origin_function": "Bash", "status": "error", "error_message": original, "result": original})
+	out := tracepolicy.Retain(map[string]any{"origin_function": "Bash", "status": "error", "error_message": original, "result": original})
 	meta := out["trace_retention"].(map[string]any)
 	if !reflect.DeepEqual(meta["fields"], []string{"result", "error_message"}) {
 		t.Fatalf("expected both structured strings to be cropped, metadata: %v", meta)
 	}
 	for _, key := range []string{"result", "error_message"} {
-		result := decodeTraceContainer(out[key].(string)).(map[string]any)
-		if result["exitCode"] != json.Number(precise) || result["_memlane_omitted"] != traceOmitted {
+		result := tracepolicy.DecodeContainer(out[key].(string)).(map[string]any)
+		if result["exitCode"] != json.Number(precise) || result["_memlane_omitted"] != tracepolicy.OmittedMarker {
 			t.Fatalf("structured %s lost its exact number or omission marker", key)
 		}
 	}
@@ -259,10 +261,10 @@ func TestTraceRetentionEscapedSizeMatchesWire(t *testing.T) {
 	must(t, err)
 	wrapped, err := json.Marshal(string(raw))
 	must(t, err)
-	if got := traceJSONSize(value); got != len(raw) {
+	if got := tracepolicy.JSONSize(value); got != len(raw) {
 		t.Fatalf("JSON size = %d, encoded = %d", got, len(raw))
 	}
-	if got := traceValueBytes(value, 1) + 2; got != len(wrapped) {
+	if got := tracepolicy.EscapedJSONSize(value, 1) + 2; got != len(wrapped) {
 		t.Fatalf("embedded JSON size = %d, encoded = %d", got, len(wrapped))
 	}
 }
@@ -273,6 +275,6 @@ func BenchmarkTraceRetentionLargeResult(b *testing.B) {
 	b.SetBytes(int64(len(result)))
 	b.ReportAllocs()
 	for b.Loop() {
-		retainTrace(fields)
+		tracepolicy.Retain(fields)
 	}
 }

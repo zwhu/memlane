@@ -3,6 +3,8 @@ package gateway
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/zwhu/memlane/core/gateway/tracepolicy"
 )
 
 func codexCaptureBody(t *testing.T, fields map[string]any) string {
@@ -13,8 +15,8 @@ func codexCaptureBody(t *testing.T, fields map[string]any) string {
 }
 
 func TestCodexCapturePolicyConservative(t *testing.T) {
-	title := codexTitleTemplate + "Write a Go test."
-	summary := codexSummaryTemplate + "User: Fix a typo."
+	title := tracepolicy.CodexTitleTemplate + "Write a Go test."
+	summary := tracepolicy.CodexSummaryTemplate + "User: Fix a typo."
 	for _, tc := range []struct{ question, answer, rule string }{
 		{title, `{"title":"Check test"}`, "codex_title"},
 		{summary, `{"summary":"Fixed a typo","next_action":null}`, "codex_summary"},
@@ -23,10 +25,10 @@ func TestCodexCapturePolicyConservative(t *testing.T) {
 		{title, `{"title":"Check test","title":"Check it again"}`, ""},
 		{title, `{"title":"Check test","extra":true}`, ""},
 		{title, `{"title":"Check test"} Explanation`, ""},
-		{codexTitleTemplate, `{"title":"Check test"}`, ""},
+		{tracepolicy.CodexTitleTemplate, `{"title":"Check test"}`, ""},
 		{"Review this prompt: " + title, `{"title":"Check test"}`, ""},
 	} {
-		if rule := codexAuxiliaryRule(tc.question, tc.answer); rule != tc.rule {
+		if rule := tracepolicy.CodexAuxiliaryRule(tc.question, tc.answer); rule != tc.rule {
 			t.Errorf("output %s classified as %q, want %q", tc.answer, rule, tc.rule)
 		}
 	}
@@ -48,7 +50,7 @@ func TestCodexCapturePairKeepsUncertainSources(t *testing.T) {
 	} {
 		t.Run(tc.session, func(t *testing.T) {
 			agentRequest(t, s, "/recall", codexCaptureBody(t, map[string]any{"project_id": "p",
-				"session_id": tc.session, "turn_id": tc.promptTurn, "query": codexTitleTemplate + "Same title and question.",
+				"session_id": tc.session, "turn_id": tc.promptTurn, "query": tracepolicy.CodexTitleTemplate + "Same title and question.",
 				"capture_provenance": map[string]any{"transcript": tc.submitTranscript}}), 200)
 			stop := map[string]any{"project_id": "p", "session_id": tc.session, "turn_id": tc.stopTurn, "message_id": "t1", "host": "codex",
 				"content":            map[string]any{"answer": `{"title":"Same title"}`},

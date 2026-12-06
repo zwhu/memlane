@@ -10,10 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/zwhu/memlane/internal/controlplane"
 )
 
 type Config struct {
@@ -71,7 +71,7 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	token := strings.TrimSpace(cfg.ManagementToken)
 	if token == "" && cfg.ManagementTokenFile != "" {
-		token, err = readToken(cfg.ManagementTokenFile)
+		token, err = controlplane.ReadPrivateToken(cfg.ManagementTokenFile, 1, true)
 		if err != nil {
 			return nil, fmt.Errorf("read management token: %w", err)
 		}
@@ -80,19 +80,16 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, errors.New("invalid gateway credential")
 	}
 
-	hc := http.Client{Timeout: cfg.Timeout}
-	if cfg.HTTPClient != nil {
-		hc = *cfg.HTTPClient
-	} else if hc.Timeout == 0 {
-		hc.Timeout = 15 * time.Second
+	timeout := cfg.Timeout
+	if timeout == 0 {
+		timeout = 15 * time.Second
 	}
-	// A redirect could forward the management header to another origin or route.
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	hc := controlplane.NewLoopbackHTTPClient(cfg.HTTPClient, timeout)
 	limit := cfg.MaxResponseBytes
 	if limit == 0 {
 		limit = 24 << 20
 	}
-	return &Client{u.Scheme + "://" + u.Host, token, &hc, limit}, nil
+	return &Client{u.Scheme + "://" + u.Host, token, hc, limit}, nil
 }
 
 func isLoopbackOrigin(u *url.URL) bool {
@@ -103,32 +100,6 @@ func isLoopbackOrigin(u *url.URL) bool {
 	}
 	host := u.Hostname()
 	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
-}
-
-func readToken(path string) (string, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return "", err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() || info.Mode() != 0o600 {
-		return "", errors.New("management token must be a regular 0600 file")
-	}
-	const maxTokenBytes = 65536
-	raw, err := io.ReadAll(io.LimitReader(f, maxTokenBytes+1))
-	if err != nil {
-		return "", err
-	}
-	token := strings.TrimSpace(string(raw))
-	if len(raw) > maxTokenBytes || token == "" {
-		return "", errors.New("invalid management token file contents")
-	}
-	return token, nil
 }
 
 func (c *Client) newRequest(ctx context.Context, method, target string, headers map[string]string, input any, alwaysJSON bool) (*http.Request, error) {

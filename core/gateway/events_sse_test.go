@@ -55,7 +55,7 @@ func newEventsSSEServer(t *testing.T) (*Server, *httptest.Server) {
 		cfg:    Config{ManagementToken: "mgmt-secret-token"},
 		events: newEventBus(),
 	}
-	s.events.heartbeat = 50 * time.Millisecond
+	s.events.SetHeartbeat(50 * time.Millisecond)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/events", s.handleEventsSSE)
 	ts := httptest.NewServer(mux)
@@ -168,7 +168,7 @@ func TestEventsSSERealtimeAndLastEventIDReplay(t *testing.T) {
 
 func TestEventsSSEResyncOnEpochChangeAndOverflow(t *testing.T) {
 	s, ts := newEventsSSEServer(t)
-	s.events.cap = 4
+	s.events.SetCapacities(4, 0)
 	for range 10 {
 		s.events.Publish("project_updated", "p", "ds")
 	}
@@ -179,7 +179,7 @@ func TestEventsSSEResyncOnEpochChangeAndOverflow(t *testing.T) {
 		wantReason  string
 	}{
 		{"old_epoch", "old-daemon-epoch:1", "daemon_epoch_changed"},
-		{"ring_overflow", fmt.Sprintf("%s:1", s.events.epoch), "ring_buffer_overflow"},
+		{"ring_overflow", fmt.Sprintf("%s:1", s.events.Epoch()), "ring_buffer_overflow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -207,7 +207,7 @@ func TestEventsSSEResyncOnEpochChangeAndOverflow(t *testing.T) {
 
 func TestEventsSSESlowConsumerDoesNotBlockAndShutdownClosesCleanly(t *testing.T) {
 	s, ts := newEventsSSEServer(t)
-	s.events.subBuf = 2
+	s.events.SetCapacities(0, 2)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -250,10 +250,7 @@ func TestEventsSSESlowConsumerDoesNotBlockAndShutdownClosesCleanly(t *testing.T)
 	s.events.Close()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		s.events.mu.Lock()
-		n := len(s.events.subs)
-		s.events.mu.Unlock()
-		if n == 0 {
+		if s.events.SubscriberCount() == 0 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

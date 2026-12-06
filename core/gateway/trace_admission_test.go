@@ -10,11 +10,12 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/gateway/mcp"
+	"github.com/zwhu/memlane/core/gateway/tracepolicy"
 	"github.com/zwhu/memlane/core/hooks"
 )
 
 func TestPreIngestTraceLiteralArgv(t *testing.T) {
-	argv, ok := literalTraceArgv(`'/usr/bin/grep' -e '\.go$' "" "a b" a\ b 'a'"b"`)
+	argv, ok := tracepolicy.LiteralArgv(`'/usr/bin/grep' -e '\.go$' "" "a b" a\ b 'a'"b"`)
 	if !ok || !slices.Equal(argv, []string{"/usr/bin/grep", "-e", `\.go$`, "", "a b", "a b", "ab"}) {
 		t.Fatalf("literal argv = %q, %t", argv, ok)
 	}
@@ -25,7 +26,7 @@ func TestPreIngestTraceLiteralArgv(t *testing.T) {
 		`sh -c 'cat a'`, `bash -c 'cat a'`, `zsh -c 'cat a'`, `env cat a`, `pwsh cat a`,
 		`functions.exec "cat a"`, "./cat a", "/custom/bin/cat a", "tools/cat a",
 	} {
-		if argv, ok := literalTraceArgv(command); ok {
+		if argv, ok := tracepolicy.LiteralArgv(command); ok {
 			t.Errorf("accepted %q as %q", command, argv)
 		}
 	}
@@ -68,8 +69,8 @@ func TestPreIngestTraceClosedCommandTables(t *testing.T) {
 		}},
 	} {
 		for _, command := range group.commands {
-			argv, ok := literalTraceArgv(command)
-			if got := ok && readOnlyTraceArgv(argv); got != group.drop {
+			argv, ok := tracepolicy.LiteralArgv(command)
+			if got := ok && tracepolicy.ReadOnlyArgv(argv); got != group.drop {
 				t.Errorf("%q drop = %t, want %t", command, got, group.drop)
 			}
 		}
@@ -125,9 +126,9 @@ func TestPreIngestTraceToolIdentityAndOutcome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var fields map[string]any
 			must(t, json.Unmarshal([]byte(tc.body), &fields))
-			command, conflicting := normalizeTraceAdmission(captureRequest{}, fields, tc.host)
+			command, conflicting := tracepolicy.NormalizeAdmission("", nil, fields, tc.host)
 			for range 3 {
-				if got := lowSignalAutoTrace(tc.host, fields, command, conflicting); got != tc.drop {
+				if got := tracepolicy.LowSignalAutoTrace(tc.host, fields, command, conflicting); got != tc.drop {
 					t.Fatalf("drop = %t, want %t (fields=%v, command=%+v, conflicting exit=%t)", got, tc.drop, fields, command, conflicting)
 				}
 			}
@@ -135,9 +136,9 @@ func TestPreIngestTraceToolIdentityAndOutcome(t *testing.T) {
 	}
 	for _, command := range []string{"go test", "go build", "go run .", "sh scripts/devtool.sh check --changed", "make", "npm test", "./scripts/verify", "devtool lint"} {
 		fields := map[string]any{"origin_function": "exec_command", "command": command, "result": "exit_code: 0 (stdout only)"}
-		req := captureRequest{TraceObservation: &hooks.TraceObservation{Evidence: "hook_event"}}
-		info, conflicting := normalizeTraceAdmission(req, fields, hooks.HostCodex)
-		if fields["status"] != "unknown" || lowSignalAutoTrace(hooks.HostCodex, fields, info, conflicting) {
+		obs := &hooks.TraceObservation{Evidence: "hook_event"}
+		info, conflicting := tracepolicy.NormalizeAdmission("", obs, fields, hooks.HostCodex)
+		if fields["status"] != "unknown" || tracepolicy.LowSignalAutoTrace(hooks.HostCodex, fields, info, conflicting) {
 			t.Errorf("stdout-only execution %q was not preserved as unknown: %+v", command, fields)
 		}
 	}

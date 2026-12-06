@@ -1,8 +1,7 @@
-package gateway
+package tracepolicy
 
 import (
 	"encoding/json"
-	"net/http"
 	"path"
 	"regexp"
 	"slices"
@@ -11,24 +10,16 @@ import (
 	"github.com/zwhu/memlane/core/hooks"
 )
 
-type traceGateStatus string
+type GateStatus string
 
 const (
-	traceSkipPolicy    traceGateStatus = "skipped_tool_policy"
-	traceSkipLowSignal traceGateStatus = "skipped_low_signal_trace"
+	SkipPolicy    GateStatus = "skipped_tool_policy"
+	SkipLowSignal GateStatus = "skipped_low_signal_trace"
 )
-
-func writeTraceSkip(w http.ResponseWriter, status traceGateStatus) {
-	writeJSON(w, http.StatusOK, struct {
-		OK       bool            `json:"ok"`
-		Accepted bool            `json:"accepted"`
-		Status   traceGateStatus `json:"status"`
-	}{OK: true, Status: status})
-}
 
 // Admission also receives compatible host names from externally provisioned
 // agents. Keep these aliases local to admission and outcome handling.
-func traceAdmissionHost(host string) string {
+func AdmissionHost(host string) string {
 	switch hooks.TraceCommandKey(host) {
 	case "claude", "claude-code", "claude_code":
 		return "claude"
@@ -58,8 +49,8 @@ var directTraceToolsByHost = map[string]map[string]string{
 	},
 }
 
-func lowSignalAutoTrace(host string, fields map[string]any, command traceCommandInfo, uncertainExit bool) bool {
-	host = traceAdmissionHost(host)
+func LowSignalAutoTrace(host string, fields map[string]any, command traceCommandInfo, uncertainExit bool) bool {
+	host = AdmissionHost(host)
 	// Pi permits extensions to override built-ins, including bash. Its wire
 	// format does not attest to which implementation actually ran.
 	if host == "" || host == hooks.HostPi || uncertainExit || command.Ambiguous {
@@ -75,12 +66,12 @@ func lowSignalAutoTrace(host string, fields map[string]any, command traceCommand
 	}
 	name := hooks.TraceCommandKey(traceTool(fields))
 	if !traceIdentityMatches(fields, name, hooks.TraceCommandKey, "origin_function", "tool_name") ||
-		!traceIdentityMatches(fields, host, traceAdmissionHost, "host", "agent_kind") {
+		!traceIdentityMatches(fields, host, AdmissionHost, "host", "agent_kind") {
 		return false
 	}
 	if hooks.IsShellTraceTool(name) {
-		argv, literal := literalTraceArgv(command.Text)
-		return literal && traceAdmissionParams(fields, command.Text, "") && readOnlyTraceArgv(argv)
+		argv, literal := LiteralArgv(command.Text)
+		return literal && traceAdmissionParams(fields, command.Text, "") && ReadOnlyArgv(argv)
 	}
 	if command.Text != "" {
 		return false
@@ -217,7 +208,7 @@ func traceNumberParam(value any) bool {
 }
 
 // literalTraceArgv rules out executable aliases and wrappers before classifying a trace.
-func literalTraceArgv(command string) ([]string, bool) {
+func LiteralArgv(command string) ([]string, bool) {
 	argv, ok := hooks.LiteralTraceArgv(command)
 	if !ok || len(argv) == 0 {
 		return nil, false
@@ -356,7 +347,7 @@ var traceFileCommands = map[string]traceCommandRule{
 
 var traceBatOptions = traceArgRule{short: "n", flags: "--plain"}
 
-func readOnlyTraceArgv(argv []string) bool {
+func ReadOnlyArgv(argv []string) bool {
 	if len(argv) == 0 {
 		return false
 	}
@@ -470,28 +461,27 @@ func readOnlyTraceGit(args []string) bool {
 	return ok && rule.accepts(args)
 }
 
-func hookTraceObservation(req captureRequest, host string) *hooks.TraceObservation {
-	o := req.TraceObservation
-	if o == nil || o.Evidence != "hook_event" || traceAdmissionHost(host) == "" {
+func HookObservation(observation *hooks.TraceObservation, host string) *hooks.TraceObservation {
+	if observation == nil || observation.Evidence != "hook_event" || AdmissionHost(host) == "" {
 		return nil
 	}
-	return o
+	return observation
 }
 
-func normalizeTraceAdmission(req captureRequest, fields map[string]any, host string) (traceCommandInfo, bool) {
+func NormalizeAdmission(messageID string, observation *hooks.TraceObservation, fields map[string]any, host string) (traceCommandInfo, bool) {
 	command := hooks.ResolveTraceCommand(fields)
 	name := traceTool(fields)
 	fallback, _ := fields["status"].(string)
 	// Output and stdout aliases contain body data. Only structured result
 	// envelopes can supply exit evidence.
-	host = traceAdmissionHost(host)
+	host = AdmissionHost(host)
 	event := hooks.ObserveTrace(host, "", name, fields, fields["method_return_value"], fields["result"])
 	event.Evidence = ""
-	if o := hookTraceObservation(req, host); o != nil {
+	if o := HookObservation(observation, host); o != nil {
 		event.Evidence = o.Evidence
 		event.MergeControl(*o)
 		fallback = "success"
-		if o.CallID != "" && req.MessageID == "tool:"+o.CallID {
+		if o.CallID != "" && messageID == "tool:"+o.CallID {
 			fields["call_id"] = o.CallID
 		}
 	}
@@ -511,7 +501,7 @@ func normalizeTraceAdmission(req captureRequest, fields map[string]any, host str
 	return command, event.ConflictingExit || event.UnparseableExit
 }
 
-func tracePrivacySupplements(normalized map[string]any, observation *hooks.TraceObservation, command traceCommandInfo) []any {
+func PrivacySupplements(normalized map[string]any, observation *hooks.TraceObservation, command traceCommandInfo) []any {
 	budget, _ := traceOutputBudget(normalized, command)
 	errorMessage, _ := traceErrorText(normalized, budget == 8192)
 	contents := []any{normalized["call_id"], errorMessage}

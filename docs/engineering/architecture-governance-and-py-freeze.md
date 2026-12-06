@@ -33,12 +33,12 @@
 
 ### 2.2 全仓架构与零 Python 守卫
 
-- **[arch_guard_test.go](../../arch_guard_test.go)**（随 `sh scripts/go.sh test ./...` 自动运行）：
+- **[arch_guard_test.go](../../tools/devtool/arch_guard_test.go)**（随 `sh scripts/go.sh test ./...` 自动运行）：
   - `TestArchitectureImportBoundaries` 守卫 `kit/*` 零业务、`core/*` 零 UI、`app/*` 六个子包无环和设置白名单，并核对工程工具仅用标准库、与产品包双向隔离，以及原生引擎隔离、禁导 Cognee 和禁止引擎反向依赖 `core/domain`。
   - `TestGoSQLiteWALJournalSizeLimit` 校验 Tier-A Go 生产代码启用 WAL 时配置 `journal_size_limit` 或经共享 opener。
   - `TestZeroPythonInRepo` 扫描全仓源码并报告任何 `.py` 文件。
 
-- **[lint.go](../../tools/devtool/lint.go)** 执行 `ML008–ML012`（动效、性能与首页冷启动）和 `ML018`（正式文档隔离）。Stage 2 由 [lint_gate_test.go](../../lint_gate_test.go) 调用 `sh scripts/devtool.sh lint`，也可用 `sh scripts/go.sh test ./tools/devtool/...` 定向验证工程工具。
+- **[lint.go](../../tools/devtool/lint.go)** 执行 `ML008–ML012`（动效、性能与首页冷启动）和 `ML018`（正式文档隔离）。由 [lint_gate_test.go](../../tools/devtool/lint_gate_test.go) 直接执行仓级静态门禁，也可用 `sh scripts/go.sh test ./tools/devtool/...` 定向验证工程工具。
 - Python 专用规则 `ML001–ML003`、`ML007`、`ML015`、`ML016`、`ML023` 已退役。Go SQLite WAL 限额继续由 `TestGoSQLiteWALJournalSizeLimit` 检查。模型参数契约继续由 `sh scripts/go.sh test ./core/... ./kit/agents/...` 验证。
 
 

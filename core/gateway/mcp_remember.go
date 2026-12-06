@@ -10,6 +10,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/mcp"
+	"github.com/zwhu/memlane/core/gateway/tracepolicy"
 	"github.com/zwhu/memlane/core/hooks"
 )
 
@@ -43,7 +44,7 @@ func (m rememberService) Remember(ctx context.Context, in mcp.RememberRequest) (
 			}
 		}
 	}
-	command := traceCommandInfo{}
+	command := hooks.TraceCommand{}
 	if in.Kind == engine.IngestKindCaptureTrace && in.Automatic {
 		store := m.server.store
 		acl, _, err := store.GatewayAccess(ctx, in.Project.ID, in.Project.DatasetID, in.Agent.ID)
@@ -54,14 +55,13 @@ func (m rememberService) Remember(ctx context.Context, in mcp.RememberRequest) (
 		if err != nil {
 			return mcp.RememberResult{}, err
 		}
-		if hooks.IsSelfCaptureTool(traceTool(fields)) || !acl.CanAutoProcess || !computeToolGraphSettings(defaults.ToolGraphJSON, &in.Project.ToolGraphJSON).Effective {
+		if hooks.IsSelfCaptureTool(tracepolicy.ToolName(fields)) || !acl.CanAutoProcess || !computeToolGraphSettings(defaults.ToolGraphJSON, &in.Project.ToolGraphJSON).Effective {
 			return mcp.RememberResult{OK: true, Status: "skipped", DatasetID: in.Project.DatasetID}, nil
 		}
 		normalized := maps.Clone(fields)
-		req := captureRequest{Kind: in.Kind, Host: in.Agent.Kind}
 		var uncertain bool
-		command, uncertain = normalizeTraceAdmission(req, normalized, in.Agent.Kind)
-		if lowSignalAutoTrace(in.Agent.Kind, normalized, command, uncertain) {
+		command, uncertain = tracepolicy.NormalizeAdmission("", nil, normalized, in.Agent.Kind)
+		if tracepolicy.LowSignalAutoTrace(in.Agent.Kind, normalized, command, uncertain) {
 			return mcp.RememberResult{OK: true, Status: "skipped", DatasetID: in.Project.DatasetID}, nil
 		}
 		fields = normalized
@@ -80,7 +80,7 @@ func (m rememberService) Remember(ctx context.Context, in mcp.RememberRequest) (
 		if !in.Automatic {
 			command = hooks.ResolveTraceCommand(fields)
 		}
-		fields = retainTraceWithCommand(fields, command)
+		fields = tracepolicy.RetainWithCommand(fields, command)
 	}
 	if in.Kind == engine.IngestKindCaptureQA && strings.TrimSpace(in.ContextDate) == "" {
 		in.ContextDate = captureQAContextDate(fields)

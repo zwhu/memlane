@@ -15,10 +15,10 @@ description: 仅供 Antigravity（agy）主控与 agy Swarm 审稿 Worker 在 Me
 
 - **A 类 · 生产核心代码（Strict Tier，零 P0 / 零 P1）**：
   - `app/**/*.go`、`core/**/*.go`、`kit/**/*.go`、`internal/**/*.go`、`cmd/**/*.go`、`tools/devtool/**/*.go`（均不含 `*_test.go`）
-  - `runtime_assets.go`、`lint_gate_test.go`、`arch_guard_test.go`、`engine/*.json`、`engine/agents/`、`engine/prompts/`、`web/official-graph/`（不含 `verify.mjs`）
+  - `internal/runtimeassets/`、`tools/devtool/lint_gate_test.go`、`tools/devtool/arch_guard_test.go`、`core/hooks/assets/`、`core/profiles/prompts/`、`web/official-graph/`（不含 `verify.mjs`）
   - `scripts/devtool.sh`、`scripts/bootstrap.sh`、`scripts/go.sh`、`scripts/install-hooks.sh`、`.githooks/*`
 - **B 类 · 测试、验收驱动与开发夹具（Scaffold Tier，仅 4 类真风险可定 P1）**：
-  - `**/*_test.go`（`lint_gate_test.go`、`arch_guard_test.go` 除外）、`scripts/test_*.mjs`、`runtime_assets_test.go`、`web/official-graph/verify.mjs`
+  - `**/*_test.go`（`tools/devtool/lint_gate_test.go`、`tools/devtool/arch_guard_test.go` 除外）、`scripts/test_*.mjs`、`internal/runtimeassets/assets_test.go`、`web/official-graph/verify.mjs`
 - **C 类 · 文档与规范（Doc Tier）**：
   - `docs/**/*.md`、`AGENTS.md`、`CONTEXT.md`、`README*.md`、`.agents/skills/**`、`.agent/skills/**`
 

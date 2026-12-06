@@ -107,3 +107,8 @@ func TestStartLocalRuntimeUsesNativeHealthAndReusesOwner(t *testing.T) {
 	second, err := InspectOwnerRuntimeStatus(ctx, fix.configPath, opts.Root, assets)
 	requireTestf(t, err == nil && second.OwnerFingerprint == first.OwnerFingerprint, "start did not reuse owner: %+v, %v", second, err)
 }
+
+func TestNativeSetupDefaults(t *testing.T) {
+	requireEqual(t, DefaultVersion, "0.1.0-beta.3")
+	requireTestf(t, len(ComponentIDs()) == 1 && ComponentIDs()[0] == "native-engine", "unexpected component IDs: %v", ComponentIDs())
+}

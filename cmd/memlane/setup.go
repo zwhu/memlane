@@ -10,11 +10,10 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
-	"github.com/zwhu/memlane/core/setup"
 	"github.com/zwhu/memlane/internal/bootstrap"
+	"github.com/zwhu/memlane/internal/runtimeassets"
 	"github.com/zwhu/memlane/internal/setupcli"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/daemon"
@@ -27,7 +26,7 @@ func runSetup(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if args[0] == "uninstall" {
 		return runUninstall(ctx, args[1:], stdout, stderr)
 	}
-	if handled, code := setupcli.DispatchIO(ctx, args, memlane.RuntimeAssets, setup.DefaultVersion, stdout, stderr); handled {
+	if handled, code := setupcli.DispatchIO(ctx, args, runtimeassets.FS, bootstrap.DefaultVersion, stdout, stderr); handled {
 		return code
 	}
 	return reportError(stderr, fmt.Errorf("unknown setup command %q", args[0]))

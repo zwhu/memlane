@@ -33,8 +33,8 @@ T2/T3 双独立审核与 Swarm 审波流程封装为 **Antigravity（`agy`）专
 
 ### 代码分层归类与 P0 / P1 / P2 判定清单
 
-- **A 类 · 生产核心代码（零 P0 / 零 P1）**：`app/`、`core/`（含原生引擎和 SQLite schema）、`kit/`、`internal/`、`cmd/` 的非测试 Go 生产代码，`runtime_assets.go`、`lint_gate_test.go`、`engine/agents/pi/` 与嵌入资源、`web/official-graph/`（除 `verify.mjs`）、生产发版/守护/门禁脚本及 `.githooks/*`。
-- **B 类 · 测试、验收驱动与开发 harness（仅 4 类真风险可定 P1）**：`**/*_test.go`（`lint_gate_test.go` 除外）、`scripts/test_*.mjs`、`runtime_assets_test.go`、`scripts/regress-project-queue.sh`、`web/official-graph/verify.mjs`。
+- **A 类 · 生产核心代码（零 P0 / 零 P1）**：`app/`、`core/`（含原生引擎和 SQLite schema）、`kit/`、`internal/`、`cmd/` 的非测试 Go 生产代码，`tools/devtool/lint_gate_test.go`、`tools/devtool/arch_guard_test.go`、`core/hooks/assets/pi/` 与嵌入资源、`web/official-graph/`（除 `verify.mjs`）、生产发版/守护/门禁脚本及 `.githooks/*`。
+- **B 类 · 测试、验收驱动与开发 harness（仅 4 类真风险可定 P1）**：`**/*_test.go`（`tools/devtool/lint_gate_test.go` 与 `tools/devtool/arch_guard_test.go` 除外）、`scripts/test_*.mjs`、`internal/runtimeassets/assets_test.go`、`scripts/regress-project-queue.sh`、`web/official-graph/verify.mjs`。
 - **C 类 · 文档与规范**：`docs/**/*.md`、`AGENTS.md`、`CONTEXT.md`、`README*.md`、`.agents/skills/**`、`.agent/skills/**`。
 
 | 级别 | A 类生产核心代码 | B 类测试与验收脚手架 | C 类文档与规范 |

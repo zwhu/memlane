@@ -19,12 +19,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
+	"github.com/zwhu/memlane/internal/runtimeassets"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/daemon"
 )
@@ -192,7 +192,7 @@ func TestRepairStaleDaemonStagesNativeResourcesWithoutChangingConfig(t *testing.
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
-			f.assets = memlane.RuntimeAssets
+			f.assets = runtimeassets.FS
 			f.doc.First.Setup = setup
 			f.owner.State, f.owner.StaleVersionDetected = "stale_runtime", true
 			f.writeConfig()

@@ -20,6 +20,8 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/recall"
+	"github.com/zwhu/memlane/core/gateway/tracepolicy"
 	"github.com/zwhu/memlane/core/hooks"
 )
 
@@ -817,13 +819,13 @@ func TestRecallContextBudgetAndPrecompactKeepsCurrentSession(t *testing.T) {
 		SessionGuidance: "Active guidance priority 3.",
 	}
 
-	normal := formatRecallContext(hits, gc, recallFormatOptions{
+	normal := recall.FormatContext(hits, gc, recall.FormatOptions{
 		CommonDatasetID: "common",
 		SessionID:       "sess-now",
 		Purpose:         "",
 	})
-	if utf8.RuneCountInString(normal) > defaultRecallContextMaxChars {
-		t.Fatalf("context exceeded budget: %d > %d", utf8.RuneCountInString(normal), defaultRecallContextMaxChars)
+	if utf8.RuneCountInString(normal) > recall.DefaultContextMaxChars {
+		t.Fatalf("context exceeded budget: %d > %d", utf8.RuneCountInString(normal), recall.DefaultContextMaxChars)
 	}
 	if !utf8.ValidString(normal) {
 		t.Fatal("truncated UTF-8 context became invalid")
@@ -836,12 +838,12 @@ func TestRecallContextBudgetAndPrecompactKeepsCurrentSession(t *testing.T) {
 	}
 	// Each passage must be capped at <= 1200 runes.
 	for _, line := range strings.Split(normal, "\n") {
-		if strings.HasPrefix(line, "- **Distilled ") && utf8.RuneCountInString(line) > defaultRecallPassageMaxChars {
-			t.Fatalf("passage exceeded %d runes: %d", defaultRecallPassageMaxChars, utf8.RuneCountInString(line))
+		if strings.HasPrefix(line, "- **Distilled ") && utf8.RuneCountInString(line) > recall.DefaultPassageMaxChars {
+			t.Fatalf("passage exceeded %d runes: %d", recall.DefaultPassageMaxChars, utf8.RuneCountInString(line))
 		}
 	}
 
-	precompact := formatRecallContext(hits[:2], nil, recallFormatOptions{
+	precompact := recall.FormatContext(hits[:2], nil, recall.FormatOptions{
 		CommonDatasetID: "common",
 		SessionID:       "sess-now",
 		Purpose:         "precompact",
@@ -1316,7 +1318,7 @@ func TestTraceRetentionThroughGoHookAndPiIngress(t *testing.T) {
 		must(t, json.Unmarshal([]byte(payload), &wrapper))
 		result := wrapper.Content["method_return_value"].(string)
 		if wrapper.Content["status"] != want || strings.Contains(result, "to omit") || !strings.Contains(result, "⟦omitted") ||
-			traceJSONSize(map[string]any{"method_return_value": result}) > 1024 {
+			tracepolicy.JSONSize(map[string]any{"method_return_value": result}) > 1024 {
 			t.Fatalf("%s lost status or retention", session)
 		}
 	}
@@ -1441,8 +1443,8 @@ func TestTraceOutcomeExplicitTopLevelCommandWinsOverStringInput(t *testing.T) {
 	item, err := store.GetInboxItem(t.Context(), reply["inbox_id"].(string))
 	must(t, err)
 	wrapper := decodeTestJSON[inboxPayload](t, []byte(item.PayloadJSON))
-	content := decodeTraceContainer(string(wrapper.Content)).(map[string]any)
-	size := traceJSONSize(map[string]any{"result": content["result"]})
+	content := tracepolicy.DecodeContainer(string(wrapper.Content)).(map[string]any)
+	size := tracepolicy.JSONSize(map[string]any{"result": content["result"]})
 	reads := countTestQuery(t, store, "SELECT COUNT(*) FROM memories WHERE kind='file'")
 	if content["status"] != "error" || content["exit_code"] != json.Number("1") || size <= 2048 || size > 8192 || reads != 0 {
 		t.Fatalf("cat exit 1 yielded status=%v exit=%v retained=%d file reads=%d", content["status"], content["exit_code"], size, reads)
@@ -1547,7 +1549,7 @@ func TestAntigravityGoHookPreservesPreProjectionEvidence(t *testing.T) {
 					t.Fatalf("HTTP %d: %v", rec.Code, got)
 				}
 				o := wire.TraceObservation
-				if tc.name == "secondary-grep" && decodeTraceContainer(string(wire.Content)).(map[string]any)["status"] != "success" {
+				if tc.name == "secondary-grep" && tracepolicy.DecodeContainer(string(wire.Content)).(map[string]any)["status"] != "success" {
 					t.Fatal("hook did not apply the unambiguous grep exit-1 exception")
 				}
 				if o == nil || o.Ambiguous != tc.ambiguous || o.ExitCode == nil || int(*o.ExitCode) != tc.code {

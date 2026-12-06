@@ -18,8 +18,59 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/recall"
+	"github.com/zwhu/memlane/core/gateway/tracepolicy"
 	"github.com/zwhu/memlane/core/hooks"
 )
+
+type traceGateStatus = tracepolicy.GateStatus
+
+const (
+	traceSkipPolicy    = tracepolicy.SkipPolicy
+	traceSkipLowSignal = tracepolicy.SkipLowSignal
+)
+
+func writeTraceSkip(w http.ResponseWriter, status traceGateStatus) {
+	writeJSON(w, http.StatusOK, struct {
+		OK       bool            `json:"ok"`
+		Accepted bool            `json:"accepted"`
+		Status   traceGateStatus `json:"status"`
+	}{OK: true, Status: status})
+}
+
+func stringField(m map[string]any, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func dedupeTrimmedStrings(items []string) []string {
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
 
 const (
 	maxPendingPromptSessions = 256
@@ -424,7 +475,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 const defaultRecentArchiveMaxChars = 2400
 
 func isCompactionRecallPurpose(purpose string) bool {
-	return purpose == "compact_restore" || purpose == "precompact"
+	return recall.IsCompactionPurpose(purpose)
 }
 
 func (s *Server) authorizedRecentArchive(ctx context.Context, agent domain.Agent, sid string, scopes []engine.Scope, commonDatasetID string) ([]archivedSessionQA, bool) {
@@ -671,7 +722,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		IncludeSessionContext: includeSessionCtx,
 		StrictHookRelevance:   isOrdinaryHook,
 		HitFilter: func(raw []engine.SearchHit) []engine.SearchHit {
-			return filterRecallHitsForSession(raw, req.SessionID, req.Purpose, suppressCurrentSessionRaw, suppressedEntryIDs)
+			return recall.FilterHitsForSession(raw, req.SessionID, req.Purpose, suppressCurrentSessionRaw, suppressedEntryIDs)
 		},
 	})
 	if writeEngineError(w, err) {
@@ -691,7 +742,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	}
 	hits := out.Hits
 	graphContext, degraded := out.GraphContext, out.DegradedToChunks
-	contextText := formatRecallContext(hits, graphContext, recallFormatOptions{
+	contextText := recall.FormatContext(hits, graphContext, recall.FormatOptions{
 		CommonDatasetID: commonDatasetID,
 		SessionID:       req.SessionID,
 		Channel:         req.Channel,
@@ -843,7 +894,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeError(w, http.StatusBadRequest, "invalid_kind", "unsupported ingest kind")
 		return
 	}
-	if req.Kind == engine.IngestKindCaptureTrace && automatic && hooks.IsSelfCaptureTool(traceTool(fields)) {
+	if req.Kind == engine.IngestKindCaptureTrace && automatic && hooks.IsSelfCaptureTool(tracepolicy.ToolName(fields)) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_self_tool"})
 		return
 	}
@@ -866,7 +917,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 			req.Provenance.Transcript == "null" && !req.Provenance.ExplicitSource && !req.Provenance.Incomplete &&
 			prompt.Provenance.Transcript == "null" && !prompt.Provenance.ExplicitSource &&
 			firstNonEmptyString(req.UserID, agent.PrincipalID, agent.ID) == firstNonEmptyString(agent.PrincipalID, agent.ID) {
-			req.auxiliaryKind = codexAuxiliaryRule(prompt.Prompt, stringField(fields, "answer"))
+			req.auxiliaryKind = tracepolicy.CodexAuxiliaryRule(prompt.Prompt, stringField(fields, "answer"))
 		}
 		fields["question"] = prompt.Prompt
 		if stringField(fields, "prompt_time") == "" && prompt.PromptTime != "" {
@@ -894,17 +945,17 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 				return
 			}
 		}
-		if observation := hookTraceObservation(req, agent.Kind); observation != nil && observation.CallID != "" {
+		if observation := tracepolicy.HookObservation(req.TraceObservation, agent.Kind); observation != nil && observation.CallID != "" {
 			req.MessageID = firstNonEmptyString(req.MessageID, "tool:"+observation.CallID)
 		}
 		normalized := maps.Clone(fields)
-		command, uncertainExit := normalizeTraceAdmission(req, normalized, agent.Kind)
-		hostMatches := req.Host == "" || traceAdmissionHost(req.Host) == traceAdmissionHost(agent.Kind)
-		if automatic && hostMatches && lowSignalAutoTrace(agent.Kind, normalized, command, uncertainExit) {
+		command, uncertainExit := tracepolicy.NormalizeAdmission(req.MessageID, req.TraceObservation, normalized, agent.Kind)
+		hostMatches := req.Host == "" || tracepolicy.AdmissionHost(req.Host) == tracepolicy.AdmissionHost(agent.Kind)
+		if automatic && hostMatches && tracepolicy.LowSignalAutoTrace(agent.Kind, normalized, command, uncertainExit) {
 			writeTraceSkip(w, traceSkipLowSignal)
 			return
 		}
-		if s.filterCapture(w, ctx, credentials, agent, p, tracePrivacySupplements(normalized, hookTraceObservation(req, agent.Kind), command)) {
+		if s.filterCapture(w, ctx, credentials, agent, p, tracepolicy.PrivacySupplements(normalized, tracepolicy.HookObservation(req.TraceObservation, agent.Kind), command)) {
 			return
 		}
 		if firstNonEmptyString(req.CaptureKey, req.IdempotencyKey, req.MessageID) == "" {
@@ -914,7 +965,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 			}
 			req.CaptureKey = digest(canonical)
 		}
-		fields = retainTraceWithCommand(normalized, command)
+		fields = tracepolicy.RetainWithCommand(normalized, command)
 	}
 	if s.filterCapture(w, ctx, req, agent, p, content) {
 		return

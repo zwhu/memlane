@@ -4,8 +4,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/app/settings"
+	"github.com/zwhu/memlane/internal/runtimeassets"
 )
 
 func (a *App) settingsHost() settings.Host {
@@ -13,7 +13,7 @@ func (a *App) settingsHost() settings.Host {
 	return settings.Host{
 		Dispatcher: shell, Router: shell, Session: shell, Theme: shell,
 		DispatchReady: func() bool { return a.Update != nil },
-		RuntimeAssets: memlane.RuntimeAssets, BrandMark: sidebarBrandMark,
+		RuntimeAssets: runtimeassets.FS, BrandMark: sidebarBrandMark,
 		WindowHidden:    func() bool { return a.windowHidden },
 		WindowInactive:  func() bool { return a.windowInactive },
 		OverviewPending: a.coldStartOverviewPending,

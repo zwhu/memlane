@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/zwhu/memlane"
+	"github.com/zwhu/memlane/assets/branding"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
@@ -557,7 +557,7 @@ func ensureDevBundleFile(path string, content []byte) error {
 }
 
 func ensureDevAppIcon(contentsDir string) error {
-	if len(memlane.AppIconPNG) == 0 {
+	if len(branding.AppIconPNG) == 0 {
 		return nil
 	}
 	resourcesDir := filepath.Join(contentsDir, "Resources")
@@ -565,7 +565,7 @@ func ensureDevAppIcon(contentsDir string) error {
 		return err
 	}
 	path := filepath.Join(resourcesDir, "AppIcon.icns")
-	icon := encodeDevAppIcon(memlane.AppIconPNG)
+	icon := encodeDevAppIcon(branding.AppIconPNG)
 	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, icon) {
 		return nil
 	}

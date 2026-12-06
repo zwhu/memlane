@@ -123,6 +123,8 @@ func TestDiffGuardGoImportBoundaries(t *testing.T) {
 		{"core/engine/other/sample.go", true, []string{cognee}},
 		{"core/engine/cognee_extra/sample.go", true, []string{cognee}},
 		{"app/sample.go", true, []string{cognee, root + "/tools/devtool"}},
+		{"app/api/client.go", true, []string{root + "/core/domain", root + "/kit/ui", root + "/app/shell"}},
+		{"app/api/client.go", false, []string{root + "/internal/controlplane"}},
 		{"internal/sample.go", true, []string{cognee}},
 		{"internal/sample.go", false, []string{cognee + "tools"}},
 		{"core/engine/cognee/sample.go", true, []string{cognee + "/client", cognee}},

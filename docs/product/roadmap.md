@@ -19,7 +19,7 @@
 - [x] 退役静态代码图谱设置、任务、图谱入口及 `mode=code`。[桌面图谱](../../app/graph/view.go) · [MCP 工具定义](../../core/gateway/mcp/tools.go)
 - [x] 退役历史静态代码图谱派生数据与 v30 前迁移路径，保留普通知识与会话。
 - [x] 退役 `query_file_reads` 与文件读取派生索引，保留原始 Trace 和 `read_archive`。自动 Trace 入库前检查工具设置、自动处理权限及信号强度。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
-- [x] 受管 `memlane-recall` Skill 指导 Agent 改词、追查组件依赖及通过 `read_archive` 核对原话。[Skill](../../engine/skills/memlane-recall/SKILL.md)
+- [x] 受管 `memlane-recall` Skill 指导 Agent 改词、追查组件依赖及通过 `read_archive` 核对原话。[Skill](../../core/hooks/assets/skills/memlane-recall/SKILL.md)
 
 ### 写入时去重
 
@@ -51,7 +51,7 @@
 - ~~评估 Agent 快速模型提炼的实际收益，包括整批耗时、短会话等待、失败重试和关键经验召回。~~ 暂缓，现阶段这项评估作用有限。[模型选择与启用契约](../architecture/agent-effective-model-contract-20261118.md)
 
 - [ ] **复测原生冷启动与大项目首屏。** 启动时阻塞显示和首屏前预热已调整。复测从启动到可见首帧、从选择大项目到首批内容可读的时间，按当前耗时决定后续优化。[首屏测量口径](../research/native-first-screen-performance-20261122.md) · [启动调度回归](../../app/cold_start_scheduling_test.go)
-- [ ] **定时架构巡检。** 现有守卫包括 [diff_guard.go](../../tools/devtool/diff_guard.go)（DG002–DG007）、[lint.go](../../tools/devtool/lint.go) 与 [arch_guard_test.go](../../arch_guard_test.go)。后续按需设计定时巡检。
+- [ ] **定时架构巡检。** 现有守卫包括 [diff_guard.go](../../tools/devtool/diff_guard.go)（DG002–DG007）、[lint.go](../../tools/devtool/lint.go) 与 [arch_guard_test.go](../../tools/devtool/arch_guard_test.go)。后续按需设计定时巡检。
 
 ---
 

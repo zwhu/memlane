@@ -66,7 +66,7 @@ See the [beta installation guide](docs/product/beta-install-guide.md) (Chinese) 
 ![Memlane architecture](docs/images/memlane-architecture-20261126.svg)
 
 - **Single Go binary (`cmd/memlane`)** — unifies `app` (native macOS client built with [MyGo](https://github.com/egoist/mygo), reading exclusively over loopback APIs with no local body cache), `daemon` (loopback access gateway, agent model bridge, and process supervisor), `hook` (stateless host event forwarder), `setup` (zero-skill Setup CLI), and `dev` (local dev lifecycle), structured cleanly into business-free `kit/*`, domain/gateway `core/*`, and acyclic UI subpackages `app/*`.
-- **Option C host integration** — core hosts forward events via `memlane hook` (`pi` keeps a thin stateless extension under `engine/agents/pi/`), and long-tail hosts connect via the gateway's native `/mcp` endpoint; project ACLs, the 2-layer `Capture → Memory` pipeline, and recall merging all live in the Go gateway backed by a single-writer private `memlane.sqlite3`.
+- **Option C host integration** — core hosts forward events via `memlane hook` (`pi` keeps a thin stateless extension under `core/hooks/assets/pi/`), and long-tail hosts connect via the gateway's native `/mcp` endpoint; project ACLs, the 2-layer `Capture → Memory` pipeline, and recall merging all live in the Go gateway backed by a single-writer private `memlane.sqlite3`.
 - **Embedded native memory engine (`core/engine/native`)** runs inside the daemon and implements the six `MemoryEngine` primitives. It stores memory, FTS5 indexes, and graph data in `memory.sqlite3`.
 
 See the [architecture overview](docs/architecture/overview.md) and [architecture boundaries](docs/architecture/boundaries.md) (Chinese) for details.
@@ -79,7 +79,7 @@ See the [architecture overview](docs/architecture/overview.md) and [architecture
 
 ## Building from source
 
-Phase C Stage 2 removed all 16 Python files. The repository has **zero `.py` files**. Engineering commands use the Go standard library in [`tools/devtool/`](tools/devtool/) and thin POSIX shell wrappers. Non-Go feature code lives in the [pi TypeScript extension](engine/agents/pi/), [sandboxed graph WebView](web/official-graph/), and [static website](web/website/).
+Phase C Stage 2 removed all 16 Python files. The repository has **zero `.py` files**. Engineering commands use the Go standard library in [`tools/devtool/`](tools/devtool/) and thin POSIX shell wrappers. Non-Go feature code lives in the [pi TypeScript extension](core/hooks/assets/pi/), [sandboxed graph WebView](web/official-graph/), and [static website](web/website/).
 
 ```sh
 sh scripts/bootstrap.sh
