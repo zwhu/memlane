@@ -479,12 +479,18 @@ type SearchRequest struct {
 }
 
 type SearchHit struct {
-	DatasetID  string         `json:"dataset_id"`
-	DocumentID string         `json:"document_id"`
-	Title      string         `json:"title"`
-	Snippet    string         `json:"snippet"`
-	Score      float64        `json:"score"`
-	Metadata   map[string]any `json:"metadata,omitempty"`
+	DatasetID      string         `json:"dataset_id"`
+	DocumentID     string         `json:"document_id"`
+	SessionID      string         `json:"session_id,omitempty"`
+	AgentID        string         `json:"agent_id,omitempty"`
+	UserID         string         `json:"user_id,omitempty"`
+	SourceEntryIDs []string       `json:"source_entry_ids,omitempty"`
+	NativeKind     string         `json:"native_kind,omitempty"`
+	SourceType     string         `json:"source_type,omitempty"`
+	Title          string         `json:"title"`
+	Snippet        string         `json:"snippet"`
+	Score          float64        `json:"score"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
 }
 
 // SearchItem includes the fields returned for catalog items and sessions.
@@ -513,6 +519,7 @@ type SearchResponse struct {
 type RecentSearchResponse struct {
 	RecentSearches []SearchHistoryEntry `json:"recent_searches"`
 	RecentItems    []CatalogItem        `json:"recent_items"`
+	SessionItems   []SearchItem         `json:"session_items,omitempty"`
 }
 
 type GraphNode struct {

@@ -65,6 +65,7 @@ type Item struct {
 	RecallStats                                                                                         *KnowledgeRecallStats
 	SearchMatch                                                                                         string
 	SessionSummary                                                                                      string
+	SourceEntryIDs                                                                                      []string
 	CommonCategory                                                                                      string
 	ParentTitle                                                                                         string
 	ID, Dataset, Kind, Title, Date, Preview, Body, Source, SourceAgent, SourceAgentKind, SourceDocument string

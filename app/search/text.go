@@ -78,8 +78,9 @@ func HitExcerpt(preview, query string) string {
 		}
 		runes := []rune(preview)
 		hit := utf8.RuneCountInString(folded[:start])
-		from := max(0, hit-50)
-		to := min(len(runes), hit+utf8.RuneCountInString(term)+130)
+		end := hit + utf8.RuneCountInString(term)
+		from := min(wordStart(runes, max(0, hit-50)), hit)
+		to := wordEnd(runes, min(len(runes), end+130), end)
 		text := string(runes[from:to])
 		if from > 0 {
 			text = "…" + text
@@ -139,4 +140,94 @@ func HighlightSpans(sp ui.Span, lowerTerms []string, markBg ui.Color) []ui.Span 
 		out = append(out, sp)
 	}
 	return out
+}
+
+var (
+	mdFenceLineRe  = regexp.MustCompile("(?m)^\\s*(?:```|~~~)[\\w+-]*\\s*$")
+	mdHeadingRe    = regexp.MustCompile(`(?m)^\s{0,3}#{1,6}\s*`)
+	mdQuoteRe      = regexp.MustCompile(`(?m)^\s{0,3}>+\s?`)
+	mdListMarkerRe = regexp.MustCompile(`(?m)^\s*(?:[-*+•]|\d{1,3}[.)、])\s+`)
+	mdRuleLineRe   = regexp.MustCompile(`(?m)^\s*(?:-{3,}|\*{3,}|_{3,}|={3,})\s*$`)
+	mdImageRe      = regexp.MustCompile(`!\[([^\]]*)\]\([^)]*\)`)
+	mdLinkRe       = regexp.MustCompile(`\[([^\]]+)\]\((?:[^)\s]*)\)`)
+	mdBoldPairRe   = regexp.MustCompile(`\*\*([^*\n]+?)\*\*`)
+	mdStrayBoldRe  = regexp.MustCompile(`(^|[^/*])\*\*([^/*]|$)`)
+	spaceRunRe     = regexp.MustCompile(`\s+`)
+)
+
+// CleanMarkdownText flattens Markdown noise (headings, emphasis, list markers,
+// fences and backticks) into one plain line suitable for a search row. It is
+// idempotent and keeps the visible words untouched.
+func CleanMarkdownText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = mdFenceLineRe.ReplaceAllString(s, "")
+	s = mdRuleLineRe.ReplaceAllString(s, "")
+	s = mdHeadingRe.ReplaceAllString(s, "")
+	s = mdQuoteRe.ReplaceAllString(s, "")
+	s = mdListMarkerRe.ReplaceAllString(s, "")
+	s = mdImageRe.ReplaceAllString(s, "$1")
+	s = mdLinkRe.ReplaceAllString(s, "$1")
+	s = mdBoldPairRe.ReplaceAllString(s, "$1")
+	for range 2 {
+		s = mdStrayBoldRe.ReplaceAllString(s, "$1$2")
+	}
+	s = strings.ReplaceAll(s, "`", "")
+	// An inline "N. " / "- " marker left in the middle of a flattened line.
+	return strings.TrimSpace(spaceRunRe.ReplaceAllString(s, " "))
+}
+
+func isWordRune(r rune) bool {
+	return r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_')
+}
+
+// TruncateText keeps at most limit runes. When the cut would split an ASCII
+// word it backs up to the previous boundary; CJK text is cut at a rune.
+func TruncateText(s string, limit int) string {
+	runes := []rune(strings.TrimSpace(s))
+	if limit <= 0 || len(runes) <= limit {
+		return string(runes)
+	}
+	cut := limit
+	if isWordRune(runes[cut-1]) && isWordRune(runes[cut]) {
+		back := cut
+		for back > 0 && isWordRune(runes[back-1]) {
+			back--
+		}
+		if back > limit/2 {
+			cut = back
+		}
+	}
+	out := strings.TrimRightFunc(string(runes[:cut]), func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(",，;；:：、-–—", r)
+	})
+	return out + "…"
+}
+
+// wordStart moves a left cut forward out of an ASCII word (at most 16 runes).
+func wordStart(runes []rune, from int) int {
+	if from <= 0 || from >= len(runes) || !isWordRune(runes[from-1]) || !isWordRune(runes[from]) {
+		return from
+	}
+	for i := from; i < len(runes) && i < from+16; i++ {
+		if !isWordRune(runes[i]) {
+			return i
+		}
+	}
+	return from
+}
+
+// wordEnd moves a right cut back out of an ASCII word (at most 16 runes).
+func wordEnd(runes []rune, to, floor int) int {
+	if to <= floor || to >= len(runes) || !isWordRune(runes[to-1]) || !isWordRune(runes[to]) {
+		return to
+	}
+	for i := to; i > floor && i > to-16; i-- {
+		if !isWordRune(runes[i-1]) {
+			return i
+		}
+	}
+	return to
 }

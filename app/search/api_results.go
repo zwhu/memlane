@@ -76,7 +76,7 @@ func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets ma
 	byDocument := make(map[[2]string]int)
 	for _, row := range resp.Items {
 		i := mapCatalogItem(row.CatalogItem)
-		if !allowedDatasets[i.Dataset] || i.ID == "" {
+		if !datasetAllowed(allowedDatasets, i.Dataset) || i.ID == "" {
 			continue
 		}
 		if i.Session != nil {
@@ -92,7 +92,7 @@ func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets ma
 		out = append(out, i)
 	}
 	for _, hit := range resp.SemanticHits {
-		if !allowedDatasets[hit.DatasetID] || hit.DocumentID == "" {
+		if !datasetAllowed(allowedDatasets, hit.DatasetID) || hit.DocumentID == "" {
 			continue
 		}
 		if index, found := byDocument[[2]string{hit.DatasetID, hit.DocumentID}]; found {
@@ -101,8 +101,7 @@ func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets ma
 			}
 			continue
 		}
-		i := Item{ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: "知识片段", SourceDocument: hit.DocumentID,
-			Title: readableCatalogTitle(hit.Title), Preview: hit.Snippet, SearchMatch: "正文/关联命中"}
+		i := mapSemanticHit(hit)
 		if KeywordMatch(i.Title, i.Preview, query) {
 			i.SearchMatch = "关键词匹配"
 		}
@@ -112,13 +111,58 @@ func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets ma
 	return out
 }
 
+// datasetAllowed follows the gateway's dataset identity rules (UUID spelling
+// variants of one dataset are equal), not just exact string equality.
+func datasetAllowed(allowed map[string]bool, dataset string) bool {
+	if dataset == "" {
+		return false
+	}
+	if allowed[dataset] {
+		return true
+	}
+	for id := range allowed {
+		if api.SameDataset(id, dataset) {
+			return true
+		}
+	}
+	return false
+}
+
+// MapRecentResponse merges recently distilled memories with recent raw
+// sessions. The gateway returns the two groups in separate arrays, so reading
+// only recent_items would show an empty list whenever nothing has been
+// distilled yet.
 func MapRecentResponse(resp api.RecentSearchResponse, allowedDatasets map[string]bool) []Item {
 	var out []Item
-	for _, row := range resp.RecentItems {
-		i := mapCatalogItem(row)
-		if i.ID != "" && allowedDatasets[i.Dataset] {
-			out = append(out, i)
+	seen := make(map[string]bool, len(resp.RecentItems)+len(resp.SessionItems))
+	add := func(i Item) {
+		if i.ID == "" || !datasetAllowed(allowedDatasets, i.Dataset) || seen[itemKey(i)] {
+			return
 		}
+		seen[itemKey(i)] = true
+		out = append(out, i)
+	}
+	for _, row := range resp.RecentItems {
+		add(mapCatalogItem(row))
+	}
+	for _, row := range resp.SessionItems {
+		i := mapCatalogItem(row.CatalogItem)
+		if i.Kind != "会话" && i.Kind != "文档" && i.Kind != "知识" {
+			i.Kind = "会话"
+			if i.ID == "" {
+				i.ID = row.SessionID
+			}
+		}
+		if i.Kind == "会话" {
+			if i.Session == nil {
+				i.Session = &api.Session{ID: i.ID, Dataset: row.DatasetID, Agent: row.AgentID, AgentKind: row.AgentKind}
+			}
+			i.Session.User = row.UserID
+			if row.LastActivityAt != "" {
+				i.Date = row.LastActivityAt
+			}
+		}
+		add(i)
 	}
 	return out
 }
@@ -172,4 +216,120 @@ func mapCatalogItem(row api.CatalogItem) Item {
 		item.Session = &api.Session{ID: id, Dataset: row.DatasetID, Agent: row.AgentID, AgentKind: row.AgentKind}
 	}
 	return item
+}
+
+// Item kinds for hits that are not whole catalog rows. KindRawQA marks a raw
+// question-and-answer chunk (`rawqa:<entry>`): it belongs to 「原始记录」 and opens
+// the session it was captured in, never the 「记忆」 reader.
+const (
+	KindRawQA        = "原始问答"
+	KindKnowledgeHit = "知识片段"
+	KindRawDocument  = "文档"
+)
+
+// IsRawQA reports whether the item is a raw QA chunk.
+func IsRawQA(i Item) bool { return i.Kind == KindRawQA }
+
+const rawQAPrefix = "rawqa:"
+
+// classifyHit decides between distilled memory and raw record using the
+// strongest signal the gateway sent: source_type, then native_kind (top level
+// or metadata), and only then the `rawqa:` document id prefix.
+func classifyHit(hit api.SearchHit) string {
+	switch strings.ToLower(strings.TrimSpace(hit.SourceType)) {
+	case "memory":
+		return "memory"
+	case "raw_qa", "qa":
+		return "qa"
+	case "file", "raw_doc", "raw_document":
+		return "file"
+	}
+	kind := strings.ToLower(strings.TrimSpace(hit.NativeKind))
+	if kind == "" {
+		kind = metaString(hit.Metadata, "native_kind")
+	}
+	switch kind {
+	case "qa", "raw_qa", "rawqa":
+		return "qa"
+	case "file", "raw_doc":
+		return "file"
+	case "memory", "direct", "common", "lesson", "user_context":
+		return "memory"
+	}
+	if strings.HasPrefix(hit.DocumentID, rawQAPrefix) && len(hit.DocumentID) > len(rawQAPrefix) {
+		return "qa"
+	}
+	return "memory"
+}
+
+func metaString(meta map[string]any, key string) string {
+	v, _ := meta[key].(string)
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
+func metaText(meta map[string]any, key string) string {
+	v, _ := meta[key].(string)
+	return strings.TrimSpace(v)
+}
+
+func metaStrings(meta map[string]any, key string) []string {
+	var out []string
+	switch v := meta[key].(type) {
+	case []string:
+		out = append(out, v...)
+	case []any:
+		for _, e := range v {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func hitSourceEntries(hit api.SearchHit) []string {
+	ids := append([]string(nil), hit.SourceEntryIDs...)
+	if len(ids) == 0 {
+		ids = metaStrings(hit.Metadata, "source_entry_ids")
+	}
+	if len(ids) == 0 {
+		if id := metaText(hit.Metadata, "entry_id"); id != "" {
+			ids = []string{id}
+		}
+	}
+	if len(ids) == 0 {
+		if id, ok := strings.CutPrefix(hit.DocumentID, rawQAPrefix); ok && id != "" {
+			ids = []string{id}
+		}
+	}
+	out := ids[:0]
+	for _, id := range ids {
+		if id = strings.TrimPrefix(strings.TrimSpace(id), rawQAPrefix); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func mapSemanticHit(hit api.SearchHit) Item {
+	i := Item{ID: hit.DocumentID, Dataset: hit.DatasetID, SourceDocument: hit.DocumentID,
+		Title: readableCatalogTitle(hit.Title), Preview: hit.Snippet, SearchMatch: "正文/关联命中"}
+	switch classifyHit(hit) {
+	case "qa":
+		i.Kind = KindRawQA
+		i.Source = strings.TrimSpace(hit.SessionID)
+		if i.Source == "" {
+			i.Source = metaText(hit.Metadata, "session_id")
+		}
+		i.SourceAgent = strings.TrimSpace(hit.AgentID)
+		if i.SourceAgent == "" {
+			i.SourceAgent = metaText(hit.Metadata, "agent_id")
+		}
+		i.SourceEntryIDs = hitSourceEntries(hit)
+	case "file":
+		i.Kind = KindRawDocument
+	default:
+		i.Kind = KindKnowledgeHit
+	}
+	return i
 }
