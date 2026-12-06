@@ -233,3 +233,52 @@ func TestMCPRememberDocumentNoForgedSessionAndDefaultDate(t *testing.T) {
 		t.Fatalf("MCP explicit session doc source_meta = %+v", m)
 	}
 }
+
+func TestDeleteKnowledgeDocumentEndpoint(t *testing.T) {
+	s, store, fake := newBareGateway(t)
+	ctx := t.Context()
+	now := time.Now()
+	seedDoc(t, store, "ds", "mem-del-1", "knowledge", "decision", now, 0)
+	// Seed a protected project and a common memory to confirm DELETE /api/knowledge rejects them.
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "ml-user-profiles", Name: "Profiles", DatasetID: "prof-ds", Status: "active"}))
+	_, err := store.DB().ExecContext(ctx, `UPDATE projects SET is_protected=1 WHERE id='ml-user-profiles'`)
+	must(t, err)
+	seedDoc(t, store, "prof-ds", "prof-1", "knowledge", "profile", now, 0)
+	seedDoc(t, store, defaultCommonDataset, "common-1", "common", "preference", now, 0)
+
+	// Unmanaged, common, and protected datasets must be rejected with 403 Forbidden.
+	manage(t, s, http.MethodDelete, "/api/knowledge/unknown-ds/mem-del-1", "", http.StatusForbidden)
+	manage(t, s, http.MethodDelete, "/api/knowledge/"+defaultCommonDataset+"/common-1", "", http.StatusForbidden)
+	manage(t, s, http.MethodDelete, "/api/knowledge/prof-ds/prof-1", "", http.StatusForbidden)
+	// Non-existent / rawqa archive ID must return 404 without invoking Engine.DeleteItem.
+	manage(t, s, http.MethodDelete, "/api/knowledge/ds/rawqa:entry-1", "", http.StatusNotFound)
+	fake.mu.Lock()
+	if len(fake.deleted) != 0 {
+		t.Fatalf("rejected deletes invoked Engine.DeleteItem: %+v", fake.deleted)
+	}
+	fake.mu.Unlock()
+
+	sub, _, _, _, _, closed := s.events.Subscribe("")
+	if closed {
+		t.Fatal("event bus closed")
+	}
+	defer s.events.Unsubscribe(sub)
+
+	manage(t, s, http.MethodDelete, "/api/knowledge/ds/mem-del-1", "", http.StatusNoContent)
+	// Second delete returns 404 once retired.
+	manage(t, s, http.MethodDelete, "/api/knowledge/ds/mem-del-1", "", http.StatusNotFound)
+
+	fake.mu.Lock()
+	deletedDataset := fake.deleted["mem-del-1"]
+	fake.mu.Unlock()
+	if deletedDataset != "ds" {
+		t.Fatalf("Engine.DeleteItem dataset for mem-del-1 = %q, want ds", deletedDataset)
+	}
+	page := manageJSON[map[string]any](t, s, http.MethodGet, "/api/projects/p/knowledge", "", http.StatusOK)
+	if items, _ := page["items"].([]any); len(items) != 0 {
+		t.Fatalf("deleted memory still listed: %+v", items)
+	}
+	if got := drainGatewayEvents(sub); got["memory_updated"] != 1 {
+		t.Fatalf("expected 1 memory_updated SSE event after DELETE /api/knowledge, got %v", got)
+	}
+}

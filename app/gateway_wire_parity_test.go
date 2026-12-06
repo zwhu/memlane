@@ -3941,6 +3941,16 @@ func (e *cuaFixesWireEngine) Extract(_ context.Context, _ engine.ExtractRequest)
 	return engine.ExtractResult{OK: true}, nil
 }
 
+func (e *cuaFixesWireEngine) DeleteItem(_ context.Context, scope engine.Scope, id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.docs, id)
+	e.searchHits = slices.DeleteFunc(e.searchHits, func(h engine.SearchHit) bool {
+		return h.DatasetID == scope.DatasetID && h.DocumentID == id
+	})
+	return nil
+}
+
 func (e *cuaFixesWireEngine) GetItem(_ context.Context, scope engine.Scope, id string) (engine.Item, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -4401,5 +4411,31 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 	sessionsOnly := search.MapRecentResponse(api.RecentSearchResponse{SessionItems: recentResp.SessionItems}, map[string]bool{datasetID: true})
 	if len(sessionsOnly) < 2 || sessionsOnly[0].Kind != "会话" || sessionsOnly[0].Session == nil || sessionsOnly[0].Session.User != userID {
 		t.Fatalf("U1 MapRecentResponse(sessions only) = %+v", sessionsOnly)
+	}
+
+	// --- B5: DELETE /api/knowledge/{ds}/{doc} via api.Client.DeleteKnowledgeDocument ---
+	check(apiClient.DeleteKnowledgeDocument(ctx, datasetID, "mem-direct"))
+	afterDeleteKnowledge, err := apiClient.ListKnowledge(ctx, api.KnowledgePageOptions{ProjectID: projectID, Limit: 10})
+	check(err)
+	for _, it := range afterDeleteKnowledge.Items {
+		if it.DocID == "mem-direct" {
+			t.Fatalf("B5 deleted memory mem-direct still present in ListKnowledge: %+v", afterDeleteKnowledge.Items)
+		}
+	}
+	recallAfterDelReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/recall",
+		strings.NewReader(`{"project_id":"`+projectID+`","query":"distilled","limit":10}`))
+	check(err)
+	recallAfterDelReq.Header.Set("Content-Type", "application/json")
+	recallAfterDelReq.Header.Set("X-Api-Key", agentToken)
+	recallAfterDelRes, err := httpClient.Do(recallAfterDelReq)
+	check(err)
+	rawRecallAfterDel, err := io.ReadAll(recallAfterDelRes.Body)
+	check(err)
+	check(recallAfterDelRes.Body.Close())
+	if recallAfterDelRes.StatusCode != http.StatusOK || strings.Contains(string(rawRecallAfterDel), `"mem-direct"`) {
+		t.Fatalf("B5 deleted memory mem-direct still returned by /recall (%d): %s", recallAfterDelRes.StatusCode, string(rawRecallAfterDel))
+	}
+	if err := apiClient.DeleteKnowledgeDocument(ctx, datasetID, "mem-direct"); err == nil {
+		t.Fatal("B5 expected second DeleteKnowledgeDocument to return 404")
 	}
 }

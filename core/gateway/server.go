@@ -344,6 +344,7 @@ func (s *Server) routes() http.Handler {
 		{"DELETE /api/projects/{id}/acl/{agent_id}", s.projectACL},
 		{"GET /api/knowledge", s.knowledge},
 		{"GET /api/knowledge/{ds}/{doc}", s.document},
+		{"DELETE /api/knowledge/{ds}/{doc}", s.deleteKnowledge},
 		{"GET /api/knowledge/{ds}/{doc}/body", s.document},
 		{"GET /api/common", s.commonList},
 		{"GET /api/common/{doc}", s.commonDocument},

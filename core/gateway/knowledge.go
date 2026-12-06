@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
@@ -298,6 +299,65 @@ func (s *Server) document(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serveDocument(w, r, ds, doc)
+}
+
+func (s *Server) projectForKnowledgeDataset(ctx context.Context, ds string) (projectID, datasetID string, err error) {
+	if ds == "" {
+		return "", "", domain.ErrForbidden
+	}
+	err = s.store.Reader().QueryRowContext(ctx, `SELECT id,dataset_id FROM projects
+		WHERE status='active' AND is_protected=0 AND kind='project'
+		AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?)`, ds).Scan(&projectID, &datasetID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", domain.ErrForbidden
+	}
+	return projectID, datasetID, err
+}
+
+func (s *Server) requireProjectKnowledgeDocument(ctx context.Context, ds, doc string) error {
+	if doc == "" {
+		return domain.ErrInvalidArgument
+	}
+	var id string
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT id FROM memories
+		WHERE dataset_id=? AND id=? AND kind IN ('memory','direct')
+		AND lifecycle_state IN ('active','stale')`, ds, doc).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ErrNotFound
+	}
+	return err
+}
+
+func (s *Server) retireKnowledgeRecord(ctx context.Context, ds, doc string) error {
+	// Native DeleteItem already retires the memory and removes its search/graph indexes.
+	return s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE memories SET lifecycle_state='deleted',updated_at=?
+			WHERE dataset_id=? AND id=? AND kind IN ('memory','direct') AND lifecycle_state IN ('active','stale')
+			AND json_extract(meta_json,'$.catalog_only')=1`, domain.NowUTCMicro(), ds, doc)
+		return err
+	})
+}
+
+func (s *Server) deleteKnowledge(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	ds, doc := r.PathValue("ds"), r.PathValue("doc")
+	projectID, datasetID, err := s.projectForKnowledgeDataset(ctx, ds)
+	if writeDomainError(w, err) {
+		return
+	}
+	if writeDomainError(w, s.requireProjectKnowledgeDocument(ctx, datasetID, doc)) {
+		return
+	}
+	if err := s.cfg.Engine.DeleteItem(ctx, engine.Scope{DatasetID: datasetID}, doc); err != nil && !errors.Is(err, engine.ErrNotFound) {
+		writeEngineError(w, err)
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if !writeDomainError(w, s.retireKnowledgeRecord(cleanupCtx, datasetID, doc)) {
+		s.PublishEvent("memory_updated", projectID, datasetID)
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func (s *Server) knowledge(w http.ResponseWriter, r *http.Request) {
