@@ -1,15 +1,5 @@
 import type { BrainState } from "../sceneTypes";
 import { createSourceEncoding } from "../colorEncoding";
-import type { Spotlight } from "./businessDraw";
-
-// Ports the hover handler's `!spotlight` check (customer_tutorial.html
-// ~7280) — same expiry bug as draw()'s crossfade: `spotlight !== null`
-// checks the state OBJECT's presence, not whether its 9s window has
-// actually elapsed, so type-node hover stayed disabled for the rest of the
-// session after the first search event fired.
-export function isSpotlightActive(spotlight: Spotlight | null): boolean {
-  return spotlight !== null && performance.now() < spotlight.until;
-}
 
 // The rail a source/operator/dataset card sits in (ScrollFadeContainer) can
 // overflow-scroll — a card below the fold is still mounted with a real
@@ -81,13 +71,12 @@ export const EMPTY_PATH_EDGE_KEYS: Set<string> = new Set();
 
 export const EMPTY_BRAIN_STATE: Pick<
   BrainState,
-  | "entities" | "typeNodes" | "typeLinks" | "entityType" | "graphLinks" | "docLinks" | "byId" | "encodings"
+  | "entities" | "typeNodes" | "entityType" | "graphLinks" | "docLinks" | "byId" | "encodings"
   | "sourceNames" | "anchors" | "entityAnchors" | "importanceMax" | "plumbingNodes" | "plumbingEntityId"
   | "importanceCut" | "connectedIds"
 > = {
   entities: [],
   typeNodes: [],
-  typeLinks: [],
   entityType: {},
   graphLinks: [],
   docLinks: [],

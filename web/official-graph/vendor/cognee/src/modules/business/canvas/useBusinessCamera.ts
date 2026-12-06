@@ -64,7 +64,7 @@ export interface BusinessCamera {
   fitToEntities: (entities: BusinessEntity[], width: number, height: number, animate: boolean) => void;
   goToAltimeterLevel: (
     targetLevel: number, width: number, height: number, entities: BusinessEntity[],
-    focusSets: Set<string> | null, focusTypes: Set<string> | null, entityType: Record<string, string>,
+    focusSets: Set<string> | null,
   ) => void;
   // Pan to a world point keeping the current zoom — the minimap's
   // click-to-navigate, which repositions without re-leveling.
@@ -164,7 +164,7 @@ export function useBusinessCamera(
   const goToAltimeterLevel = useCallback(
     (
       targetLevel: number, width: number, height: number, entities: BusinessEntity[],
-      focusSets: Set<string> | null, focusTypes: Set<string> | null, entityType: Record<string, string>,
+      focusSets: Set<string> | null,
     ): void => {
       lastInteractionRef.current = performance.now();
       if (targetLevel === 3) {
@@ -178,19 +178,8 @@ export function useBusinessCamera(
       // transition to happen to cross the hysteresis threshold on its own.
       levelRef.current = targetLevel;
       onLevelChangeRef.current?.(targetLevel, false);
-      // A source focus lens dims OTHER sources' entities but never moves
-      // them out of the simulation — they keep real x/y elsewhere in the
-      // whole graph. Framing on the FULL entity set here recentered the
-      // camera on the whole graph's centroid at a much tighter zoom,
-      // stranding the small focused cluster outside the viewport — reading
-      // as "everything disappeared" after clicking an altimeter level while
-      // a lens was active (COG-6233). Fall back to the full set only if the
-      // lens somehow matches nothing, so this never zooms to an empty mean.
-      // A type lens strands the isolated cluster off-viewport the exact same
-      // way — checking focusSets alone still framed the whole graph's
-      // centroid while a type filter was active with no source filter.
-      const inFocus = (focusSets || focusTypes)
-        ? entities.filter((n) => inLens(n, focusSets, focusTypes, entityType))
+      const inFocus = focusSets
+        ? entities.filter((n) => inLens(n, focusSets))
         : entities;
       const framed = inFocus.length ? inFocus : entities;
       // Business (level 0) is the schema view, and where the schema

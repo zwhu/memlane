@@ -1,9 +1,8 @@
 import { hsl } from "d3-color";
 import type { BusinessGraphNode, BusinessGraphLink } from "./types";
-import type { BusinessEntity, SemanticLink, TypeNode, TypeLink, BrainState } from "./sceneTypes";
+import type { BusinessEntity, SemanticLink, TypeNode, BrainState } from "./sceneTypes";
 import { topImportanceCut } from "./canvas/businessEntityLayer";
 import { computeConnectedIds } from "./canvas/businessGraphFocus";
-import { isCodeNode, normalizeCodeNodes } from "./codeGraph";
 import { endId } from "./linkEndpoint";
 import { createSourceEncoding } from "./colorEncoding";
 import { resolveLayoutGroups } from "./layoutGroups";
@@ -154,18 +153,11 @@ function withEndpointIds<T extends BusinessGraphLink>(links: T[]): (T & { _sid: 
   return links.map((l) => ({ ...l, _sid: endId(l.source), _tid: endId(l.target) }));
 }
 
-// The business-model (L0) layer: entity TYPES and how they relate —
-// "campaign generates customer", not individual campaigns. Types float at
-// the centroid of their members, computed each draw frame by the canvas.
-// `typeEdges` is the drawn graph (graphLinks), not insight links: for a
-// structured dataset the schema (rows belong to a table) is the model, so
-// those edges are kept here on purpose even though insights exclude them.
 function buildTypeLayer(
   entities: BusinessEntity[],
   links: (BusinessGraphLink & { _sid: string; _tid: string })[],
   byId: Record<string, BusinessGraphNode>,
-  typeEdges: SemanticLink[],
-): { typeNodes: TypeNode[]; typeLinks: TypeLink[]; entityType: Record<string, string> } {
+): { typeNodes: TypeNode[]; entityType: Record<string, string> } {
   const typeName: Record<string, string> = {};
   links.forEach((l) => {
     const s = byId[l._sid], t = byId[l._tid];
@@ -175,40 +167,17 @@ function buildTypeLayer(
     }
   });
 
-  // entity_type is present on EVERY node since cognee 1.6.1 (falling back to
-  // the node's own class name — "Entity" — when no is_a edge resolved a real
-  // type), not only on code nodes. Trusting it for an ordinary entity would
-  // surface that literal "Entity" as its own Types-rail tile on every graph;
-  // a code node has no such ambiguity, entity_type there always carries its
-  // actual class (CodeSymbol, CodeModule, …), so this only reads it there.
-  function typeOf(id: string): string {
-    if (typeName[id]) return typeName[id];
-    const node = byId[id];
-    if (node && isCodeNode(node) && node.entity_type) return node.entity_type;
-    return "other";
-  }
-
   const buckets: Record<string, TypeNode> = {};
   const entityType: Record<string, string> = {};
   entities.forEach((n) => {
-    const tn = typeOf(n.id);
+    const tn = typeName[n.id] || "other";
     entityType[n.id] = tn;
     const bucket = (buckets[tn] = buckets[tn] || { name: tn, members: [], sets: {} });
     bucket.members.push(n);
     setsOf(n).forEach((s) => { bucket.sets[s] = (bucket.sets[s] || 0) + 1; });
   });
 
-  const links2: Record<string, TypeLink> = {};
-  typeEdges.forEach((l) => {
-    const a = typeOf(l._sid), b = typeOf(l._tid);
-    if (a === b) return;
-    const relation = l.relation || "related";
-    const key = `${a}→${b}|${relation}`;
-    const slot = (links2[key] = links2[key] || { a, b, relation, count: 0 });
-    slot.count += 1;
-  });
-
-  return { typeNodes: Object.values(buckets), typeLinks: Object.values(links2), entityType };
+  return { typeNodes: Object.values(buckets), entityType };
 }
 
 // Everything the canvas needs about ONE brain, computed from that brain's own
@@ -219,7 +188,7 @@ export function computeBrainState(
   linksArr: BusinessGraphLink[],
   colorsMap?: Record<string, string>,
 ): BrainState {
-  const nodes = normalizeCodeNodes(nodesArr);
+  const nodes = nodesArr;
   const byId: Record<string, BusinessGraphNode> = {};
   nodes.forEach((n) => { byId[n.id] = n; });
   const links = withEndpointIds(linksArr);
@@ -253,7 +222,7 @@ export function computeBrainState(
     );
   }) as SemanticLink[];
 
-  const { typeNodes, typeLinks, entityType } = buildTypeLayer(entities, links, byId, graphLinks);
+  const { typeNodes, entityType } = buildTypeLayer(entities, links, byId);
   const { groupOf, groupOrder } = resolveLayoutGroups(entities, entityType);
   const { anchors, entityAnchors } = buildLayoutAnchors(
     entities.map((n) => ({ id: n.id, sets: setsOf(n), group: groupOf[n.id] })),
@@ -301,7 +270,6 @@ export function computeBrainState(
     anchors,
     entityAnchors,
     typeNodes,
-    typeLinks,
     entityType,
     importanceMax: entities.reduce((max, n) => Math.max(max, n.importance || 0), 1),
     plumbingNodes,

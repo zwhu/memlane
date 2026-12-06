@@ -27,23 +27,10 @@ export interface SemanticLink extends BusinessGraphLink {
   _bridge?: boolean;
 }
 
-// The business-model (L0) layer: one node per entity type, floating at the
-// centroid of its members.
 export interface TypeNode {
   name: string;
   members: BusinessEntity[];
   sets: Record<string, number>;
-  x?: number;
-  y?: number;
-  _r?: number;
-  _visible?: BusinessEntity[];
-}
-
-export interface TypeLink {
-  a: string;
-  b: string;
-  relation: string;
-  count: number;
 }
 
 export interface Anchor {
@@ -84,10 +71,6 @@ export interface BrainState {
   // sources' mean anchor shifted toward its group's sector of the territory.
   entityAnchors: Record<string, Anchor>;
   typeNodes: TypeNode[];
-  typeLinks: TypeLink[];
-  // entityId -> its business-model type name (same bucketing typeNodes uses),
-  // "other" when no is_a/instance_of edge resolved one — lets a type-keyed
-  // focus lens check a single entity without rescanning every TypeNode.
   entityType: Record<string, string>;
   importanceMax: number;
   // The Records (plumbing) layer: every pipeline node the entity/type

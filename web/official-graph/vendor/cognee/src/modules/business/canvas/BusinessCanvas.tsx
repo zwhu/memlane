@@ -2,19 +2,18 @@
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, type MouseEvent, type RefObject } from "react";
 import type { BrainState, BusinessEntity } from "../sceneTypes";
-import type { ColorMode } from "../colorEncoding";
 import { useBusinessSimulation } from "../simulation/useBusinessSimulation";
 import { useViewportActiveIds } from "../simulation/useViewportActiveIds";
-import { useBusinessCamera, computeFitScale } from "./useBusinessCamera";
+import { useBusinessCamera } from "./useBusinessCamera";
 import { useCanvasSize } from "./useCanvasSize";
 import { hitTestScene, type SceneHit } from "./businessHitTest";
-import { draw, computeTypeFadeKMax, computeInstanceAlpha, type Spotlight } from "./businessDraw";
+import { draw, type Spotlight } from "./businessDraw";
 import { drawFilaments, filamentTargets, sourcesWithEntities } from "./businessFilaments";
 import { drawAmbientBackground } from "./businessAmbientBackground";
 import { drawMinimap, minimapWorldPoint, minimapContains } from "./businessMinimap";
 import { usePrefersReducedMotion } from "../usePrefersReducedMotion";
 import {
-  isSpotlightActive, cardScreenPosition, EMPTY_BRAIN_STATE,
+  cardScreenPosition, EMPTY_BRAIN_STATE,
   EMPTY_PATH_IDS, EMPTY_PATH_EDGE_KEYS,
 } from "./businessCanvasHelpers";
 
@@ -27,7 +26,6 @@ export interface BusinessCanvasHandle {
 
 interface BusinessCanvasProps {
   brainState: BrainState | null;
-  colorMode: ColorMode;
   selectedId: string | null;
   onSelectEntity: (entity: BusinessEntity, shiftKey: boolean) => void;
   onHover: (hit: SceneHit) => void;
@@ -35,7 +33,6 @@ interface BusinessCanvasProps {
   onBackgroundClick: () => void;
   spotlight: Spotlight | null;
   focusSets: Set<string> | null;
-  focusTypes: Set<string> | null;
   onLevelChange?: (level: number, plumbing: boolean) => void;
   sourceCardRefs?: CardRefMap;
   activeDatasetId?: string | null;
@@ -45,7 +42,7 @@ interface BusinessCanvasProps {
 
 const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(function BusinessCanvas(
   {
-    brainState, colorMode, selectedId, onSelectEntity, onHover, onHoverMove, onBackgroundClick, spotlight, focusSets, focusTypes,
+    brainState, selectedId, onSelectEntity, onHover, onHoverMove, onBackgroundClick, spotlight, focusSets,
     onLevelChange, sourceCardRefs, activeDatasetId,
     pathIds, pathEdgeKeys,
   },
@@ -63,8 +60,6 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
   spotlightRef.current = spotlight;
   const focusSetsRef = useRef(focusSets);
   focusSetsRef.current = focusSets;
-  const focusTypesRef = useRef(focusTypes);
-  focusTypesRef.current = focusTypes;
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const pathIdsRef = useRef(pathIds);
@@ -72,14 +67,13 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
   const pathEdgeKeysRef = useRef(pathEdgeKeys);
   pathEdgeKeysRef.current = pathEdgeKeys;
   const visibleEntityIdsRef = useRef<Set<string>>(new Set());
-  const typeFadeKMaxRef = useRef(1.55);
 
   const { width, height, dpr } = useCanvasSize(containerRef);
   const reducedMotion = usePrefersReducedMotion();
   const noopTick = useCallback(() => {}, []);
 
   const brain = brainState ?? EMPTY_BRAIN_STATE;
-  const encoding = brain.encodings[colorMode];
+  const encoding = brain.encodings.source;
   const namesWithEntities = useMemo(() => sourcesWithEntities(brain.entities), [brain.entities]);
   const namesWithEntitiesRef = useRef(namesWithEntities);
   namesWithEntitiesRef.current = namesWithEntities;
@@ -100,7 +94,7 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
   useImperativeHandle(ref, () => ({
     fit: (animate) => fitToEntities(brain.entities, width, height, animate),
     goToAltimeterLevel: (level) =>
-      goToAltimeterLevel(level, width, height, brain.entities, focusSetsRef.current, focusTypesRef.current, brain.entityType),
+      goToAltimeterLevel(level, width, height, brain.entities, focusSetsRef.current),
   }));
 
   const lastFitRef = useRef<{ datasetId: string | null; hadEntities: boolean } | undefined>(undefined);
@@ -139,11 +133,6 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
       const now = performance.now();
       drawAmbientBackground(ctx, width, height, now, reducedMotion);
       const canvasRect = canvas.getBoundingClientRect();
-      // Entities move every simulation tick, so the fit scale (and with it
-      // the schema crossfade threshold) is a per-frame quantity — cheap, the
-      // minimap already walks the same array each frame anyway.
-      const typeFadeKMax = computeTypeFadeKMax(computeFitScale(brain.entities, width, height));
-      typeFadeKMaxRef.current = typeFadeKMax;
 
       if (lastMouseRef.current) {
         // The minimap floats over the scene — entities underneath it should
@@ -153,14 +142,11 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
           lastMouseRef.current.x,
           lastMouseRef.current.y,
           transformRef.current,
-          brain.typeNodes,
           brain.entities.filter((n) => visibleEntityIdsRef.current.has(n.id)),
-          isSpotlightActive(spotlightRef.current),
           hoveredIdRef.current,
-          typeFadeKMax,
         );
-        hoveredIdRef.current = hit?.kind === "entity" ? hit.node.id : null;
-        const key = hit ? `${hit.kind}:${hit.kind === "entity" ? hit.node.id : hit.node.name}` : null;
+        hoveredIdRef.current = hit ? hit.node.id : null;
+        const key = hit ? `entity:${hit.node.id}` : null;
         if (key !== lastHoverKeyRef.current) {
           lastHoverKeyRef.current = key;
           onHoverRef.current(hit);
@@ -168,38 +154,11 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
       }
 
       const cardMap = sourceCardRefs?.current;
-      // A source with zero extracted entities and zero links has nothing to
-      // thread a filament to — buildAnchors puts a lone source's anchor at
-      // world origin (0,0), and with an empty entity set fitToEntities
-      // recenters the camera there too, so the filament used to draw a
-      // stray line from the source card straight to screen-center.
       const hasGraphContent = brain.entities.length > 0 || brain.graphLinks.length > 0;
-      // Filaments thread to entity-cluster centroids, so they only mean
-      // anything while the entity layer is actually on screen — past the
-      // schema crossfade those clusters aren't drawn at all and the threads
-      // read as lines crossing the canvas toward nothing. Same treatment
-      // drawSourceHulls gets inside draw() for the same reason.
-      const filamentAlpha = computeInstanceAlpha(
-        transformRef.current.k,
-        typeFadeKMax,
-        brain.typeNodes.length > 0,
-        isSpotlightActive(spotlightRef.current),
-      );
-      if (cardMap && brain.sourceNames.length && hasGraphContent && filamentAlpha > 0.01) {
+      if (cardMap && brain.sourceNames.length && hasGraphContent) {
         const cardPositions: Record<string, { x: number; y: number }> = {};
-        // Filaments follow the focus lens: a filtered-out source's entities
-        // are hidden, so its thread to an empty territory read as stray
-        // lines crossing the canvas from nowhere to nowhere.
         const focusSetsNow = focusSetsRef.current;
-        const focusTypesNow = focusTypesRef.current;
-        const filamentTargetsNow = filamentTargets(brain.entities, brain.anchors, focusTypesNow, brain.entityType);
-        // sourceNames also includes dataset sources with zero extracted
-        // entities (COG-6233) — skip those or the filament threads to a
-        // fallback anchor with nothing real on the other end. Under an
-        // active type lens, filamentTargetsNow additionally omits any source
-        // whose entities exist but don't match the focused type (see its own
-        // comment) — checking for that here too, not just namesWithEntitiesNow
-        // (which is type-unaware), stops the same "thread to nothing" case.
+        const filamentTargetsNow = filamentTargets(brain.entities, brain.anchors);
         const namesWithEntitiesNow = namesWithEntitiesRef.current;
         const filamentNames = (focusSetsNow
           ? brain.sourceNames.filter((name) => focusSetsNow.has(name))
@@ -209,7 +168,7 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
           const pos = cardScreenPosition(cardMap, name, canvasRect);
           if (pos) cardPositions[name] = pos;
         });
-        drawFilaments(ctx, cardPositions, filamentTargetsNow, transformRef.current, now, filamentAlpha);
+        drawFilaments(ctx, cardPositions, filamentTargetsNow, transformRef.current, now, 1);
       }
 
       ctx.translate(transformRef.current.x, transformRef.current.y);
@@ -218,8 +177,6 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
         transform: transformRef.current,
         level: plumbingRef.current ? 3 : levelRef.current,
         entities: brain.entities,
-        typeNodes: brain.typeNodes,
-        typeLinks: brain.typeLinks,
         semanticLinks: brain.graphLinks,
         docLinks: brain.docLinks,
         byId: brain.byId,
@@ -231,14 +188,12 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
         selectedId: selectedIdRef.current,
         spotlight: spotlightRef.current,
         focusSets: focusSetsRef.current,
-        focusTypes: focusTypesRef.current,
         entityType: brain.entityType,
         reducedMotion,
         pathIds: pathIdsRef.current ?? EMPTY_PATH_IDS,
         pathEdgeKeys: pathEdgeKeysRef.current ?? EMPTY_PATH_EDGE_KEYS,
         plumbingNodes: brain.plumbingNodes,
         plumbingEntityId: brain.plumbingEntityId,
-        typeFadeKMax,
         importanceCut: brain.importanceCut,
         connectedIds: brain.connectedIds,
       }, now, visibleEntityIdsRef.current);
@@ -297,19 +252,15 @@ const BusinessCanvas = forwardRef<BusinessCanvasHandle, BusinessCanvasProps>(fun
         ev.nativeEvent.offsetX,
         ev.nativeEvent.offsetY,
         transformRef.current,
-        brain.typeNodes,
         brain.entities.filter((n) => visibleEntityIdsRef.current.has(n.id)),
-        isSpotlightActive(spotlight),
-        undefined,
-        typeFadeKMaxRef.current,
       );
-      if (hit?.kind === "entity") {
+      if (hit) {
         onSelectEntity(hit.node, ev.shiftKey);
         return;
       }
       onBackgroundClick();
     },
-    [transformRef, brain, spotlight, onSelectEntity, onBackgroundClick, centerOnWorld, width, height],
+    [transformRef, brain, onSelectEntity, onBackgroundClick, centerOnWorld, width, height],
   );
 
   return (

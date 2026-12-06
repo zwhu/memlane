@@ -51,9 +51,9 @@ function Graph({frame}: {frame: Frame}) {
     else { setSelectedId(node.id); setTargetId(null); setSource(null); hostEvent(frame, node); }
   }
   return <div className="relative h-full w-full overflow-hidden bg-[#0E1526]">
-    <BusinessGraphCanvas ref={canvas} brainState={brain} colorMode="source" selectedId={selected?.id ?? null}
+    <BusinessGraphCanvas ref={canvas} brainState={brain} selectedId={selected?.id ?? null}
       onSelectEntity={select} onBackgroundClick={() => {setSelectedId(null); setTargetId(null); setSpotlight(null);}}
-      spotlight={spotlight} focusSets={focusSets} focusTypes={null} sourceCardRefs={cardRefs}
+      spotlight={spotlight} focusSets={focusSets} sourceCardRefs={cardRefs}
       activeDatasetId={frame.dataset} pathIds={path.pathIds} pathEdgeKeys={path.pathEdgeKeys}/>
     <div className="host-toolbar"><button onClick={() => canvas.current?.fit(true)}>适应窗口</button>
       <button onClick={() => canvas.current?.goToAltimeterLevel(2)}>查看节点</button>

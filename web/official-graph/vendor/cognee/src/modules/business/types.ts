@@ -20,21 +20,7 @@ export interface BusinessGraphNode {
   is_unnamed?: boolean;
   source_node_set?: string;
   belongs_to_set?: string[];
-  // Present on EVERY node since cognee 1.6.1 (preprocessor.py), not just
-  // code ones — falls back to the node's own class name ("Entity") when no
-  // is_a/instance_of edge resolved a real type. That makes it a reliable
-  // type-bucket fallback (computeBrainState's buildTypeLayer) only for a
-  // code node, whose entity_type always carries its actual class
-  // (CodeSymbol, CodeModule, …) with no such generic value to guard against.
   entity_type?: string;
-  // Set on some code-graph file-reference nodes ("document" for a plain
-  // file, as opposed to a function/class/method symbol) — read by
-  // codeDisplayName to tell a filename apart from a dotted symbol path.
-  symbol_kind?: string;
-  // Names the repository a code node belongs to (matches its part_of
-  // CodeRepository); read by normalizeCodeNodes to give each synced repository
-  // its own territory.
-  repo?: string;
   [key: string]: unknown;
 }
 

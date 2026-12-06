@@ -1,4 +1,4 @@
-import type { BusinessEntity, TypeNode } from "../sceneTypes";
+import type { BusinessEntity } from "../sceneTypes";
 
 export interface Transform {
   x: number;
@@ -10,11 +10,6 @@ export function worldPoint(offsetX: number, offsetY: number, transform: Transfor
   return [(offsetX - transform.x) / transform.k, (offsetY - transform.y) / transform.k];
 }
 
-// Below this zoom, hovering/clicking hits the business-model (type) layer
-// first; at or above it, entities are the direct target.
-export const TYPE_NODE_ZOOM_THRESHOLD = 1.4;
-const TYPE_NODE_HIT_PADDING = 8;
-const TYPE_NODE_DEFAULT_RADIUS = 20;
 // Screen-space 18px hit radius, converted to world units by dividing by k —
 // so the target feels the same size on screen at any zoom level. It is a pad
 // AROUND the entity's drawn disc, never a substitute for it: see entityRadius.
@@ -30,29 +25,11 @@ function entityRadius(n: BusinessEntity): number {
   return n._rVisual ?? n._r ?? 0;
 }
 
-export interface TypeNodeHit {
-  kind: "type";
-  node: TypeNode;
-}
 export interface EntityHit {
   kind: "entity";
   node: BusinessEntity;
 }
-export type SceneHit = TypeNodeHit | EntityHit | null;
-
-export function hitTestTypeNode(typeNodes: TypeNode[], mx: number, my: number): TypeNode | null {
-  let best: TypeNode | null = null;
-  let bestDist = Infinity;
-  typeNodes.forEach((tn) => {
-    if (tn.x == null || tn.y == null) return;
-    const d = Math.hypot(tn.x - mx, tn.y - my);
-    if (d < (tn._r || TYPE_NODE_DEFAULT_RADIUS) + TYPE_NODE_HIT_PADDING && d < bestDist) {
-      best = tn;
-      bestDist = d;
-    }
-  });
-  return best;
-}
+export type SceneHit = EntityHit | null;
 
 // bestD tightens as closer candidates are found — a later, farther entity
 // can't unseat an already-closer one even if it would pass the initial
@@ -102,20 +79,10 @@ export function hitTestScene(
   offsetX: number,
   offsetY: number,
   transform: Transform,
-  typeNodes: TypeNode[],
   entities: BusinessEntity[],
-  spotlightActive: boolean,
   stickyEntityId?: string | null,
-  // The schema crossfade threshold for this graph's size (see
-  // computeTypeFadeKMax) — the type layer must be hit-testable exactly when
-  // it's drawn, and where it's drawn is fit-scale-relative, not a fixed k.
-  typeThresholdK: number = TYPE_NODE_ZOOM_THRESHOLD,
 ): SceneHit {
   const [mx, my] = worldPoint(offsetX, offsetY, transform);
-  if (transform.k < typeThresholdK && !spotlightActive) {
-    const typeHit = hitTestTypeNode(typeNodes, mx, my);
-    if (typeHit) return { kind: "type", node: typeHit };
-  }
   const entityHit = hitTestEntity(entities, mx, my, transform.k, stickyEntityId);
   return entityHit ? { kind: "entity", node: entityHit } : null;
 }

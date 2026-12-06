@@ -1,10 +1,8 @@
-import { mean } from "d3-array";
-import type { BusinessEntity, TypeNode, TypeLink, SemanticLink } from "../sceneTypes";
+import type { BusinessEntity, SemanticLink } from "../sceneTypes";
 import type { BusinessGraphNode } from "../types";
 import type { ColorEncoding } from "../colorEncoding";
 import type { Transform } from "./businessHitTest";
-import { drawTypeModelLayer } from "./businessTypeLayer";
-import { inLens, drawEntities, computeVisibleEntityIds } from "./businessEntityLayer";
+import { drawEntities, computeVisibleEntityIds } from "./businessEntityLayer";
 import { drawDocumentBadges, drawPlumbingLayer } from "./businessAuxLayers";
 import { drawSourceHulls } from "./businessSourceHulls";
 import { quadraticPoint, hashSeed } from "./businessCanvasHelpers";
@@ -34,8 +32,6 @@ export interface DrawState {
   transform: Transform;
   level: number;
   entities: BusinessEntity[];
-  typeNodes: TypeNode[];
-  typeLinks: TypeLink[];
   semanticLinks: SemanticLink[];
   docLinks: SemanticLink[];
   byId: Record<string, BusinessEntity | BusinessGraphNode>;
@@ -46,11 +42,6 @@ export interface DrawState {
   selectedId: string | null;
   spotlight: Spotlight | null;
   focusSets: Set<string> | null;
-  // A second, independent focus lens keyed by business-model type name
-  // (BrainState.entityType) instead of source — an entity must clear BOTH
-  // lenses (whichever are active) to render, same AND composition as the
-  // node_set filter it sits beside on the rail.
-  focusTypes: Set<string> | null;
   entityType: Record<string, string>;
   reducedMotion: boolean;
   importanceMax: number;
@@ -64,102 +55,12 @@ export interface DrawState {
   // the entity it links to, so drawPlumbingLayer places it meaningfully.
   plumbingNodes: BusinessGraphNode[];
   plumbingEntityId: Record<string, string>;
-  // Where the schema crossfade sits for THIS graph's size — computed by
-  // BusinessCanvas from the current fit scale (computeTypeFadeKMax), since
-  // only it knows the viewport dimensions.
-  typeFadeKMax: number;
   // Precomputed once per brainState (computeBrainState) instead of being
   // resorted/rebuilt every draw frame — importanceCut only depends on
   // entities' importance values, connectedIds only on semanticLinks, and
   // neither changes between frames of the same graph.
   importanceCut: number;
   connectedIds: Set<string>;
-}
-
-// Crossfade window between the model (type) layer and the instance layer.
-// The threshold is relative to the graph's own fit scale, not absolute zoom:
-// a fixed k=1.55 assumed a small demo graph that fits the viewport around
-// that zoom, but a large ingested graph only fits at a much lower k — so
-// zooming out to see all of it crossed the fixed threshold long before the
-// whole graph was visible, and the schema "arrived too early" (reviewer 2b),
-// making it impossible to ever see the entire entity graph at once.
-const TYPE_FADE_K_MAX_CAP = 1.55;
-const TYPE_FADE_K_MIN = 0.4;
-const TYPE_FADE_WINDOW_RATIO = 0.16;
-
-// The k below which the schema starts crossfading in, for a graph whose
-// fit-to-viewport scale is kFit (see useBusinessCamera.computeFitScale):
-// just under the fit scale, so the full entity graph is reachable first.
-export function computeTypeFadeKMax(kFit: number): number {
-  return Math.min(TYPE_FADE_K_MAX_CAP, Math.max(TYPE_FADE_K_MIN, kFit * 0.9));
-}
-
-// How present the instance (entity) layer is at this zoom: 1 fully drawn,
-// 0 fully replaced by the schema layer, fractional mid-crossfade. Exported
-// because the source filaments are drawn OUTSIDE draw() (screen space,
-// before the camera transform — see BusinessCanvas) yet must fade with the
-// entities they point at, the same way drawSourceHulls already does. Left
-// ungated, they kept threading at full strength to entity clusters the
-// schema view no longer renders, reading as lines crossing the canvas
-// toward nothing.
-export function computeInstanceAlpha(
-  transformK: number,
-  typeFadeKMax: number,
-  hasTypeNodes: boolean,
-  spotlightActive: boolean,
-): number {
-  if (spotlightActive || !hasTypeNodes) return 1;
-  const fadeWindow = Math.max(0.08, typeFadeKMax * TYPE_FADE_WINDOW_RATIO);
-  const typeAlpha = Math.max(0, Math.min(1, (typeFadeKMax - transformK) / fadeWindow));
-  return 1 - typeAlpha;
-}
-
-const OVERLAP_RELAX_PASSES = 12;
-// Labels need ~40px of clearance beyond the two circles just touching.
-const OVERLAP_MIN_GAP = 46;
-
-// Recomputes each type node's centroid from its (possibly lens-filtered)
-// members every frame — cheap relative to the simulation tick, and keeps the
-// model layer honest about which entities are actually in view. The
-// relaxation pass afterward (customer_tutorial.html ~7160) pushes apart any
-// pair of type circles still overlapping after re-centroiding — with many
-// distinct types (a code-analysis dataset can have a dozen-plus) their
-// member centroids often land close together, and without this the model
-// layer itself becomes the "too many overlapping circles" clutter, not just
-// the links between them.
-function layoutTypeNodes(
-  typeNodes: TypeNode[],
-  focusSets: Set<string> | null,
-  focusTypes: Set<string> | null,
-  entityType: Record<string, string>,
-): void {
-  const hasFocusLens = Boolean(focusSets || focusTypes);
-  typeNodes.forEach((tn) => {
-    const visible = hasFocusLens ? tn.members.filter((m) => inLens(m, focusSets, focusTypes, entityType)) : tn.members;
-    tn._visible = visible;
-    const pool = visible.length ? visible : tn.members;
-    tn.x = mean(pool, (m) => m.x ?? 0) || 0;
-    tn.y = mean(pool, (m) => m.y ?? 0) || 0;
-    tn._r = 14 + 7 * Math.log2(1 + (visible.length || tn.members.length));
-  });
-  for (let pass = 0; pass < OVERLAP_RELAX_PASSES; pass++) {
-    for (let i = 0; i < typeNodes.length; i++) {
-      for (let j = i + 1; j < typeNodes.length; j++) {
-        const a = typeNodes[i], b = typeNodes[j];
-        const dx = (b.x ?? 0) - (a.x ?? 0), dy = (b.y ?? 0) - (a.y ?? 0);
-        const dist = Math.hypot(dx, dy) || 1;
-        const min = (a._r ?? 0) + (b._r ?? 0) + OVERLAP_MIN_GAP;
-        if (dist < min) {
-          const push = (min - dist) / 2;
-          const ux = dx / dist, uy = dy / dist;
-          a.x = (a.x ?? 0) - ux * push;
-          a.y = (a.y ?? 0) - uy * push;
-          b.x = (b.x ?? 0) + ux * push;
-          b.y = (b.y ?? 0) + uy * push;
-        }
-      }
-    }
-  }
 }
 
 // The source's own demo graphs never exceed a few dozen semantic links, so
@@ -304,72 +205,29 @@ export function draw(
   ctx: CanvasRenderingContext2D,
   state: DrawState,
   now: number,
-  // See businessEntityLayer.drawEntities — cleared unconditionally here (not
-  // inside drawEntities) because at low zoom entities aren't drawn at all
-  // (the type-model layer replaces them, instAlpha <= 0.01 below), and a
-  // stale id from the last frame they WERE drawn would still hit-test.
   visibleIdsOut?: Set<string>,
 ): void {
   visibleIdsOut?.clear();
-  // Ports `const spot = spotlight && now < spotlight.until ? spotlight :
-  // (spotlight = null)` (customer_tutorial.html ~7130) — source recomputes
-  // this expiry check every frame; checking raw `state.spotlight` truthiness
-  // instead meant that once a single search event had EVER fired (including
-  // the replay-on-load every session gets), the type layer stayed
-  // permanently suppressed and entities stayed permanently 16%-dimmed for
-  // the rest of the session, long after the spotlight's actual 9s window.
   const spotlightActive = state.spotlight !== null && now < state.spotlight.until;
-  // A graph with no type layer (no is_a/instance_of links produced any type
-  // nodes) has nothing to crossfade INTO — fading entities out at far zoom
-  // would leave an empty canvas, so they stay fully drawn at every zoom.
-  const instAlpha = computeInstanceAlpha(
-    state.transform.k, state.typeFadeKMax, state.typeNodes.length > 0, spotlightActive,
-  );
-  const typeAlpha = 1 - instAlpha;
   const dimmed = spotlightActive ? 0.16 : 1;
 
-  layoutTypeNodes(state.typeNodes, state.focusSets, state.focusTypes, state.entityType);
-  // Hulls fade out with the entity layer they shade: territory polygons
-  // span the ENTITY extents, so left at full strength under the schema view
-  // they dwarfed the compact type cluster (reviewer 2b's screenshot) —
-  // giant colored areas around a tiny model.
-  if (state.level <= 1 && instAlpha > 0.01) {
+  if (state.level <= 1) {
     drawSourceHulls(
-      ctx, state.entities, state.sourceNames, state.encoding, state.focusSets, state.focusTypes, state.entityType,
-      dimmed * instAlpha, state.transform.k,
+      ctx, state.entities, state.sourceNames, state.encoding, state.focusSets,
+      dimmed, state.transform.k,
     );
   }
-  if (typeAlpha > 0.01) {
-    drawTypeModelLayer(
-      ctx, state.typeNodes, state.typeLinks, state.encoding,
-      typeAlpha, dimmed, state.focusSets, state.focusTypes, state.transform.k,
-    );
-  }
-  if (instAlpha > 0.01) {
-    const entityById: Record<string, BusinessEntity> = {};
-    state.entities.forEach((n) => { entityById[n.id] = n; });
-    // Computed only in this branch: below it, the type-model layer replaces
-    // entities entirely, so nothing here is actually on screen to hit-test
-    // against — visibleIdsOut stays at the empty clear() above instead of
-    // reporting entities as visible that this frame never drew.
-    const visibleEntityIds = computeVisibleEntityIds(state, now);
-    visibleEntityIds.forEach((id) => visibleIdsOut?.add(id));
-    drawSemanticLinks(ctx, state, entityById, instAlpha, dimmed, now, visibleEntityIds);
-    // level 3 is plumbing (BusinessCanvas folds the toggle into level
-    // before calling draw), so level >= 2 already covers source's
-    // "level >= 2 || plumbing".
-    if (state.level >= 2) drawDocumentBadges(ctx, state, entityById);
-    drawEntities(ctx, state, instAlpha, dimmed, now, visibleEntityIds);
-  }
-  // Plumbing is a toggle, not a zoom level — level 3 means it's on
-  // (BusinessCanvas folds plumbingRef into level before calling draw), so
-  // this only fires on that exact toggle, not merely "zoomed to level 2+".
+  const entityById: Record<string, BusinessEntity> = {};
+  state.entities.forEach((n) => { entityById[n.id] = n; });
+  const visibleEntityIds = computeVisibleEntityIds(state, now);
+  visibleEntityIds.forEach((id) => visibleIdsOut?.add(id));
+  drawSemanticLinks(ctx, state, entityById, 1, dimmed, now, visibleEntityIds);
+  if (state.level >= 2) drawDocumentBadges(ctx, state, entityById);
+  drawEntities(ctx, state, 1, dimmed, now, visibleEntityIds);
   if (state.level === 3) {
-    const entityById: Record<string, BusinessEntity> = {};
-    state.entities.forEach((n) => { entityById[n.id] = n; });
     drawPlumbingLayer(
       ctx, state.plumbingNodes, state.plumbingEntityId, entityById, state.transform.k,
-      state.focusSets, state.focusTypes, state.entityType,
+      state.focusSets,
     );
   }
 }

@@ -3,7 +3,6 @@
 import type { BusinessEntity } from "../sceneTypes";
 import type { SessionEvent } from "../types";
 import { setsOf } from "../computeBrainState";
-import { codeDisplayName } from "../codeGraph";
 import { truncate } from "../textUtils";
 
 interface NodePanelProps {
@@ -35,20 +34,13 @@ export default function NodePanel({
   if (!entity) return null;
   const sets = setsOf(entity);
   const usedIn = events.filter((e) => e.node_ids?.includes(entity.id));
-  const fullName = String(entity.name ?? "");
-  const displayName = codeDisplayName(entity);
-  const showFullName = displayName !== fullName;
+  const displayName = String(entity.name ?? "");
 
   return (
     <div className="absolute right-4 top-16 z-10 w-72 rounded-xl border border-[#2A3652] bg-[#1A2438] p-4 text-sm text-[#E9EEF6]">
       <div className="flex items-start justify-between">
         <div className="min-w-0 flex-1">
           <div className="truncate font-semibold">{displayName}</div>
-          {showFullName && (
-            <div className="truncate text-[10.5px] font-normal text-[#7E8CA6]" title={fullName}>
-              {fullName}
-            </div>
-          )}
         </div>
         <button type="button" onClick={onClose} className="text-[#7E8CA6] hover:text-[#E9EEF6]">
           ✕

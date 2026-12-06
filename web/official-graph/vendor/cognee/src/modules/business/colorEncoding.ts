@@ -14,15 +14,6 @@ export interface ColorEncoding {
   // agent session memory; null when it has neither.
   entityRing: (sets: string[]) => string | null;
   documentFill: (sets: string[]) => string;
-  // An L0 type node is one color, not a proportional pie: the dominant NON-session
-  // source decides it ("mostly crm with a sliver of google_drive"), or the
-  // focused source when a source lens is active. A code type is the exception:
-  // its palette color is the more specific signal, so a source lens never
-  // recolors it.
-  typeFill: (memberSets: Record<string, number>, focusSets: Set<string> | null, typeName?: string) => string;
-  // A source's own color: its territory hull and every rail swatch. In type
-  // mode a source has no color of its own, so territories and swatches stay
-  // neutral instead of putting a second color system on screen.
   sourceColor: (name: string) => string;
 }
 
@@ -78,13 +69,6 @@ export function createSourceEncoding(
     },
     documentFill(sets) {
       return colorOr(sets[0], SOURCE_FALLBACK_COLOR);
-    },
-    typeFill(memberSets, focusSets, typeName) {
-      const codeColor = own(CODE_TYPE_COLORS, typeName);
-      if (codeColor) return codeColor;
-      const ranked = Object.keys(memberSets).sort((a, b) => memberSets[b] - memberSets[a]);
-      const dominant = focusSets ? [...focusSets][0] : ranked.find((s) => !isSessionSet(s)) || ranked[0];
-      return colorOr(dominant, ENTITY_FALLBACK_COLOR);
     },
     sourceColor(name) {
       return colorOr(name, SOURCE_FALLBACK_COLOR);

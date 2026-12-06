@@ -43,8 +43,8 @@ try {
     nodes: [
       {id:'doc', name:'Synthetic coding lesson', type:'TextDocument', stage:'document', belongs_to_set:['session_learnings']},
       {id:'chunk',name:'Synthetic chunk',type:'DocumentChunk',stage:'chunk',belongs_to_set:['session_learnings']},
-      {id:'a',name:'PaymentService.charge',type:'CodeSymbol',stage:'other',source_node_set:'synthetic-repo'},
-      {id:'b',name:'validateAmount',type:'CodeSymbol',stage:'other',source_node_set:'synthetic-repo'},
+      {id:'a',name:'PaymentService.charge',type:'Entity',stage:'entity',source_node_set:'synthetic-repo'},
+      {id:'b',name:'validateAmount',type:'Entity',stage:'entity',source_node_set:'synthetic-repo'},
     ], links: [
       {source:'doc',target:'chunk',relation:'has_chunk',edge_class:'structural'},
       {source:'chunk',target:'a',relation:'mentions',edge_class:'semantic'},

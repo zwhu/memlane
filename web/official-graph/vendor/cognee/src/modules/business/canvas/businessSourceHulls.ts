@@ -19,21 +19,14 @@ export function drawSourceHulls(
   sourceNames: string[],
   encoding: ColorEncoding,
   focusSets: Set<string> | null,
-  focusTypes: Set<string> | null,
-  entityType: Record<string, string>,
   dimmed: number,
   transformK: number,
 ): void {
   ctx.textAlign = "center";
   const names = focusSets ? [...focusSets] : sourceNames;
   names.forEach((name) => {
-    // A type lens narrows hull membership the same way a source lens
-    // narrows which sources get a hull at all — left unfiltered, a hull
-    // still spanned the source's FULL entity set while a type lens hid most
-    // of them, reading as territory reaching into now-empty regions.
     const members = entities.filter((n) =>
       setsOf(n).includes(name)
-      && (!focusTypes || focusTypes.has(entityType[n.id] || "other"))
       && n.x != null && n.y != null,
     );
     if (members.length < 2) return;
