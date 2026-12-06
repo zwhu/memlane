@@ -242,7 +242,7 @@ type RetryProjectResponse struct {
 }
 
 type OverviewOptions struct {
-	Days, RecentLimit, RecallLimit, SearchLimit int
+	Days, RecentLimit, ActivityLimit, RecallLimit, SearchLimit int
 }
 
 type DayBucket struct {
@@ -259,6 +259,8 @@ type OverviewSnapshot struct {
 	Projects         []ProjectSummary     `json:"projects"`
 	Common           *ProjectSummary      `json:"common"`
 	RecentItems      []CatalogItem        `json:"recent_items"`
+	PipelineRuns     []ActivityRow        `json:"pipeline_runs"`
+	PipelineRunsMore bool                 `json:"pipeline_runs_more"`
 	RecallEvents     []OverviewRecall     `json:"recall_events"`
 	RecallStats      []OverviewRecallStat `json:"recall_query_stats"`
 	RecallEventsMore bool                 `json:"recall_events_more"`

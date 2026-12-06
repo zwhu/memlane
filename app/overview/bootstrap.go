@@ -68,11 +68,13 @@ func FromBootstrap(source api.OverviewSnapshot, projects []shell.ProjectRef) Hyd
 		}
 		recalls = append(recalls, recall)
 	}
-	events, more := MergeRecallActivity(nil, recalls, projects, activityLimit)
+	activity := AggregateActivity(source.PipelineRuns, projects)
+	activityMore := len(activity) > activityLimit || source.PipelineRunsMore
+	events, more := MergeRecallActivity(activity[:min(len(activity), activityLimit)], recalls, projects, activityLimit)
 	return Hydration{
 		Snapshot: Snapshot{Knowledge: items, Raw: source.TotalRaw}, TotalKnowledge: source.TotalKnowledge,
 		Buckets: buckets, RecallStartedAt: source.RecallStartedAt, Projects: source.Projects,
-		Events: events, More: more || source.RecallEventsMore, History: SearchEvents(source.Searches), HistoryLoaded: true,
+		Events: events, More: more || activityMore || source.RecallEventsMore, History: SearchEvents(source.Searches), HistoryLoaded: true,
 	}
 }
 

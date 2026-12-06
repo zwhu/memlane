@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -97,9 +98,10 @@ func TestGatewayWireParityOverviewRawQARecallHits(t *testing.T) {
 	check(err)
 	hydrated := overview.FromBootstrap(apiSnapshot, []shell.ProjectRef{{ID: "project", DatasetID: dataset, Name: "Project"}})
 	if more || len(apiSnapshot.RecallEvents) != 1 || len(controlSnapshot.RecallEvents) != 1 || len(receipts) != 1 ||
-		len(hydrated.Events) != 1 || hydrated.Events[0].Recall == nil {
-		t.Fatalf("recall event missing from one or more consumers: API=%+v control=%+v receipts=%+v hydrated=%+v",
-			apiSnapshot.RecallEvents, controlSnapshot.RecallEvents, receipts, hydrated.Events)
+		len(apiSnapshot.PipelineRuns) != 2 || apiSnapshot.PipelineRuns[0].Operation != "add" || apiSnapshot.PipelineRuns[1].Operation != "add" ||
+		len(hydrated.Events) != 3 || hydrated.Events[0].Recall == nil || hydrated.Events[1].Record.Operation != "add" || hydrated.Events[2].Record.Operation != "add" {
+		t.Fatalf("recall or capture activity event mismatch across consumers: API=%+v runs=%+v control=%+v receipts=%+v hydrated=%+v",
+			apiSnapshot.RecallEvents, apiSnapshot.PipelineRuns, controlSnapshot.RecallEvents, receipts, hydrated.Events)
 	}
 	want := []RecallHit{
 		{Dataset: compact, Document: compactDoc, Kind: "knowledge"},
@@ -3905,4 +3907,439 @@ func TestGatewayWireParityForgottenBox(t *testing.T) {
 
 	cancelStream()
 	<-sseDone
+}
+
+type cuaFixesWireEngine struct {
+	wireEngine
+	mu          sync.Mutex
+	ingested    []engine.IngestRequest
+	docs        map[string]engine.Item
+	searchHits  []engine.SearchHit
+	nextDocNum  int
+}
+
+func (e *cuaFixesWireEngine) Ingest(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.ingested = append(e.ingested, req)
+	e.nextDocNum++
+	id := fmt.Sprintf("wire-doc-%d", e.nextDocNum)
+	body, _ := req.Content.(string)
+	if body == "" {
+		if raw, ok := req.Content.(json.RawMessage); ok {
+			_ = json.Unmarshal(raw, &body)
+		}
+	}
+	if e.docs == nil {
+		e.docs = map[string]engine.Item{}
+	}
+	e.docs[id] = engine.Item{ID: id, DatasetID: req.Scope.DatasetID, Content: body, MimeType: "text/markdown"}
+	return engine.IngestResult{OK: true, EntryID: id, DocumentID: id}, nil
+}
+
+func (e *cuaFixesWireEngine) Extract(_ context.Context, _ engine.ExtractRequest) (engine.ExtractResult, error) {
+	return engine.ExtractResult{OK: true}, nil
+}
+
+func (e *cuaFixesWireEngine) GetItem(_ context.Context, scope engine.Scope, id string) (engine.Item, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if item, ok := e.docs[id]; ok {
+		return item, nil
+	}
+	return engine.Item{ID: id, DatasetID: scope.DatasetID, Content: "Document body for " + id, MimeType: "text/markdown"}, nil
+}
+
+func (e *cuaFixesWireEngine) Search(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	hits := make([]engine.SearchHit, 0, len(e.searchHits))
+	allowed := map[string]bool{}
+	for _, sc := range req.Scopes {
+		allowed[sc.DatasetID] = true
+	}
+	for _, h := range e.searchHits {
+		if len(allowed) == 0 || allowed[h.DatasetID] {
+			hits = append(hits, h)
+		}
+	}
+	return engine.SearchResult{OK: true, Hits: hits}, nil
+}
+
+func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dir := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	const (
+		mgmtToken  = "wire-parity-cua-mgmt-token-32bytes"
+		agentToken = "wire-parity-cua-agent-token-32byte"
+		projectID  = "proj-cua"
+		datasetID  = "ds-cua"
+		agentID    = "agent-agy"
+		userID     = "owner-1"
+	)
+	tokenFile := filepath.Join(dir, "management.token")
+	check(os.WriteFile(tokenFile, []byte(mgmtToken), 0o600))
+
+	// Deliberately start with NO common_datasets binding to verify B1 startup auto-binding.
+	check(store.UpsertProject(ctx, domain.Project{
+		ID: projectID, Name: "CUA Project", DatasetID: datasetID,
+		Aliases: []string{dir}, Status: "active", AutoCapture: true,
+	}))
+	check(store.UpsertAgent(ctx, domain.Agent{
+		ID: agentID, Kind: "antigravity", Name: "Gemini App", DefaultAccess: domain.AccessMaintain,
+	}))
+	maintain := domain.AccessMaintain
+	check(store.SetACLOverride(ctx, domain.ACLOverride{
+		TargetKind: "project", TargetID: projectID, AgentID: agentID, Access: &maintain,
+	}))
+
+	eng := &cuaFixesWireEngine{docs: map[string]engine.Item{}}
+	server, err := gateway.NewServer(gateway.Config{
+		Store:                  store,
+		Engine:                 eng,
+		ManagementToken:        mgmtToken,
+		AgentTokens:            map[string]string{agentID: agentToken},
+		SessionExtractFallback: 24 * time.Hour,
+	})
+	check(err)
+	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
+
+	const base = "http://127.0.0.1:61268"
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	control := settings.ProjectControlClient{
+		Config: settings.ProjectControlConfig{URL: base, ManagementTokenFile: tokenFile},
+		HTTP:   httpClient,
+	}
+	desktop := ProjectControlClient(control)
+	apiClient, err := api.NewClient(api.Config{BaseURL: base, ManagementToken: mgmtToken, HTTPClient: httpClient})
+	check(err)
+
+	// --- B1: Default common binding on GET /api/projects + POST /api/common & /api/common/reconcile ---
+	projectsResp, err := apiClient.ListProjects(ctx)
+	check(err)
+	if projectsResp.Common == nil || projectsResp.Common.ID != domain.DefaultCommonID ||
+		projectsResp.Common.DatasetID != domain.DefaultCommonDatasetID {
+		t.Fatalf("B1 apiClient.ListProjects common = %+v, want default (%s/%s)",
+			projectsResp.Common, domain.DefaultCommonID, domain.DefaultCommonDatasetID)
+	}
+	dirResp, err := desktop.directory(ctx)
+	check(err)
+	if dirResp.Common == nil || dirResp.Common.Dataset != domain.DefaultCommonDatasetID {
+		t.Fatalf("B1 desktop.directory common = %+v", dirResp.Common)
+	}
+	for _, endpoint := range []string{"/api/common", "/api/common/reconcile"} {
+		var refreshed settings.AccessDirectory
+		check(control.RequestWithHeaders(ctx, http.MethodPost, endpoint, nil, map[string]any{
+			"expected_revision": dirResp.Revision,
+		}, &refreshed, 0))
+		if refreshed.Common == nil || refreshed.Common.Dataset != domain.DefaultCommonDatasetID {
+			t.Fatalf("B1 POST %s returned common = %+v", endpoint, refreshed.Common)
+		}
+	}
+	var commonCreated map[string]any
+	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/common", nil, map[string]any{
+		"common_category": "preference",
+		"title":           "缩进约定",
+		"content":         "Go 文件保持 gofmt Tab 缩进。",
+	}, &commonCreated, 0))
+	commonPage, err := desktop.commonPage(ctx, domain.DefaultCommonDatasetID, "preference", 10, api.KnowledgePageOptions{})
+	check(err)
+	if len(commonPage.Items) != 1 || commonPage.Items[0].MemoryKind != "common" {
+		t.Fatalf("B1/B2 commonPage = %+v, want 1 item with memory_kind=common", commonPage)
+	}
+
+	// --- B2: Direct document ingest (empty session_id + default effective_date) & catalog memory_kind/source_entry_ids ---
+	today := time.Now().Format(time.DateOnly)
+	ingestReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/ingest",
+		strings.NewReader(`{"project_id":"`+projectID+`","kind":"document","mode":"manual","content":"# 架构约定\n无会话文档"}`))
+	check(err)
+	ingestReq.Header.Set("Content-Type", "application/json")
+	ingestReq.Header.Set("X-Api-Key", agentToken)
+	ingestRes, err := httpClient.Do(ingestReq)
+	check(err)
+	rawIngest, err := io.ReadAll(ingestRes.Body)
+	check(err)
+	check(ingestRes.Body.Close())
+	if ingestRes.StatusCode != http.StatusAccepted {
+		t.Fatalf("B2 POST /ingest document = %d (%s), want 202", ingestRes.StatusCode, string(rawIngest))
+	}
+	worked, err := server.Inbox().ProcessOnce(ctx)
+	check(err)
+	if !worked {
+		t.Fatal("B2 expected Inbox().ProcessOnce to process document ingest")
+	}
+	eng.mu.Lock()
+	var docMeta *engine.SourceMeta
+	for i := range eng.ingested {
+		if eng.ingested[i].Kind == engine.IngestKindDocument && eng.ingested[i].Scope.DatasetID == datasetID {
+			m := eng.ingested[i].SourceMeta
+			docMeta = &m
+		}
+	}
+	eng.mu.Unlock()
+	if docMeta == nil || docMeta.SessionID != "" || docMeta.ContextDate != today {
+		t.Fatalf("B2 document ingest SourceMeta = %+v, want empty SessionID and ContextDate=%s", docMeta, today)
+	}
+
+	// Seed a distilled memory ("memory" + source_entry_ids) and a direct memory ("direct" + empty session_id + today date).
+	now := time.Now()
+	check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
+		DatasetID: datasetID, DocID: "mem-distilled", Kind: "memory", IsKnowledge: true,
+		DocName: "Distilled Lesson", DocLabel: "Distilled Lesson", SessionID: "sess-done",
+		EffectiveDate: today, CreatedAtNS: domain.FormatUTCNS(now), ContentHash: "h-distilled",
+	}))
+	check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
+		DatasetID: datasetID, DocID: "mem-direct", Kind: "direct", IsKnowledge: true,
+		DocName: "Direct Note", DocLabel: "Direct Note", SessionID: "",
+		EffectiveDate: today, CreatedAtNS: domain.FormatUTCNS(now.Add(-time.Second)), ContentHash: "h-direct",
+	}))
+	check(store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE memories SET source_message_ids_json='["qa-entry-1","qa-entry-2"]' WHERE id='mem-distilled'`)
+		return err
+	}))
+
+	knowledgePage, err := desktop.listKnowledgePage(ctx, projectID, "date", "", "", "", 10, api.KnowledgePageOptions{})
+	check(err)
+	apiKnowledge, err := apiClient.ListKnowledge(ctx, api.KnowledgePageOptions{ProjectID: projectID, Limit: 10})
+	check(err)
+	assertB2Items := func(label string, items []api.CatalogItem) {
+		t.Helper()
+		byID := map[string]api.CatalogItem{}
+		for _, it := range items {
+			byID[it.DocID] = it
+		}
+		dist, ok1 := byID["mem-distilled"]
+		dirItem, ok2 := byID["mem-direct"]
+		if !ok1 || !ok2 {
+			t.Fatalf("B2 %s missing seeded items: %+v", label, items)
+		}
+		if dist.MemoryKind != "memory" || !slices.Equal(dist.SourceEntryIDs, []string{"qa-entry-1", "qa-entry-2"}) || dist.SessionID != "sess-done" {
+			t.Fatalf("B2 %s distilled = %+v", label, dist)
+		}
+		if dirItem.MemoryKind != "direct" || len(dirItem.SourceEntryIDs) != 0 || dirItem.SessionID != "" || dirItem.EffectiveDate != today {
+			t.Fatalf("B2 %s direct = %+v", label, dirItem)
+		}
+		mapped := catalogItemToItem(dist, "")
+		if !slices.Equal(mapped.SourceEntryIDs, []string{"qa-entry-1", "qa-entry-2"}) {
+			t.Fatalf("B2 %s catalogItemToItem dropped SourceEntryIDs: %+v", label, mapped)
+		}
+	}
+	assertB2Items("desktop.listKnowledgePage", knowledgePage.Items)
+	assertB2Items("apiClient.ListKnowledge", apiKnowledge.Items)
+
+	distBody, err := apiClient.GetKnowledgeDocument(ctx, datasetID, "mem-distilled")
+	check(err)
+	if distBody.MemoryKind != "memory" || !slices.Equal(distBody.SourceEntryIDs, []string{"qa-entry-1", "qa-entry-2"}) {
+		t.Fatalf("B2 document detail distilled = %+v", distBody)
+	}
+	directBody, err := apiClient.GetKnowledgeDocument(ctx, datasetID, "mem-direct")
+	check(err)
+	if directBody.MemoryKind != "direct" || directBody.SessionID != "" || directBody.EffectiveDate != today || len(directBody.SourceEntryIDs) != 0 {
+		t.Fatalf("B2 document detail direct = %+v", directBody)
+	}
+
+	// --- B4 & U1 setup: ingest a real deferred QA (held behind +24h fallback) + seed a succeeded extraction session ---
+	qaReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/ingest",
+		strings.NewReader(`{"project_id":"`+projectID+`","session_id":"sess-deferred","message_id":"msg-def-1","user_id":"`+userID+`","kind":"capture_qa","content":{"question":"延迟提炼问题","answer":"延迟提炼回答"}}`))
+	check(err)
+	qaReq.Header.Set("Content-Type", "application/json")
+	qaReq.Header.Set("X-Api-Key", agentToken)
+	qaRes, err := httpClient.Do(qaReq)
+	check(err)
+	rawQA, err := io.ReadAll(qaRes.Body)
+	check(err)
+	check(qaRes.Body.Close())
+	if qaRes.StatusCode != http.StatusAccepted {
+		t.Fatalf("B4 POST /ingest capture_qa = %d (%s), want 202", qaRes.StatusCode, string(rawQA))
+	}
+	worked, err = server.Inbox().ProcessOnce(ctx)
+	check(err)
+	if !worked {
+		t.Fatal("B4 expected Inbox().ProcessOnce to archive deferred capture_qa")
+	}
+
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "ck-done", UserID: userID, DatasetID: datasetID, SessionID: "sess-done",
+			MessageID: "msg-done-1", PayloadSHA256: "sha-done-1", EntryType: "capture_qa", Status: "succeeded",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ID: "task-done-1", ProjectID: projectID, DatasetID: datasetID, AgentID: agentID,
+			SessionID: "sess-done", MessageID: "msg-done-1", CaptureKey: "ck-done",
+			Kind: "capture_qa", PayloadJSON: `{"question":"已完成提炼问题","answer":"已完成提炼回答"}`,
+		},
+		Archive: &domain.CaptureArchiveInput{
+			EventAt: domain.FormatUTCNS(now.Add(-1 * time.Minute)), Title: "已提炼会话", DeliveryPurpose: "qa",
+		},
+	})
+	check(err)
+	check(store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`UPDATE messages SET capture_phase='saved',extract_phase='succeeded',extract_ready_at='' WHERE task_id='task-done-1'`)
+		return err
+	}))
+
+	// --- B4a: Deferred queued QA exposes manual_extract_state="available", and apiClient.ExtractRawSessionQA releases it ---
+	deferredItem := Item{
+		ID: "sess-deferred", Dataset: datasetID, Kind: "会话",
+		Session: &api.Session{ID: "sess-deferred", Dataset: datasetID, User: userID, Agent: agentID, ArchiveBacked: true},
+	}
+	histBefore, err := desktop.rawSessionHistory(ctx, deferredItem, 0, 0)
+	check(err)
+	if len(histBefore.QAs) != 1 || histBefore.QAs[0].ManualExtractState != "available" || histBefore.QAs[0].ArchiveID == "" {
+		t.Fatalf("B4 deferred QA session-history before = %+v, want manual_extract_state=available", histBefore.QAs)
+	}
+	check(apiClient.ExtractRawSessionQA(ctx, projectID, "sess-deferred", agentID, userID, histBefore.QAs[0].ArchiveID))
+	histAfter, err := desktop.rawSessionHistory(ctx, deferredItem, 0, 0)
+	check(err)
+	if len(histAfter.QAs) != 1 || histAfter.QAs[0].ManualExtractState != "queued" {
+		t.Fatalf("B4 deferred QA session-history after release = %+v, want manual_extract_state=queued", histAfter.QAs)
+	}
+
+	// --- B4b: GET /api/overview/bootstrap & GET /api/knowledge/recall-events return pipeline_runs & pipeline_runs_more ---
+	apiOv, err := apiClient.OverviewBootstrap(ctx, api.OverviewOptions{Days: 7, RecentLimit: 10, ActivityLimit: 10, RecallLimit: 10})
+	check(err)
+	ctrlOv, err := desktop.overviewBootstrap(ctx, 7, 10, 10, 10)
+	check(err)
+	_, _, recallRuns, recallRunsMore, err := desktop.recallActivityPage(ctx, 10)
+	check(err)
+	assertPipelineRuns := func(label string, runs []api.ActivityRow) {
+		t.Helper()
+		var hasAdd, hasCognify bool
+		for _, r := range runs {
+			if r.Dataset == datasetID && r.Operation == "add" && r.Status == "captured" {
+				hasAdd = true
+			}
+			if r.Dataset == datasetID && r.Operation == "cognify" && r.Status == "succeeded" {
+				hasCognify = true
+			}
+		}
+		if !hasAdd || !hasCognify {
+			t.Fatalf("B4 %s pipeline_runs missing add/cognify runs: %+v", label, runs)
+		}
+	}
+	assertPipelineRuns("apiClient.OverviewBootstrap", apiOv.PipelineRuns)
+	assertPipelineRuns("desktop.overviewBootstrap", ctrlOv.PipelineRuns)
+	assertPipelineRuns("desktop.recallActivityPage", recallRuns)
+	if recallRunsMore {
+		t.Fatalf("B4 recallRunsMore = true with limit=10 and 2 sessions")
+	}
+	// Verify pipeline_runs_more=true when activity_limit=1 and 2 active sessions exist.
+	apiOvLimited, err := apiClient.OverviewBootstrap(ctx, api.OverviewOptions{Days: 7, RecentLimit: 10, ActivityLimit: 1, RecallLimit: 10})
+	check(err)
+	if !apiOvLimited.PipelineRunsMore {
+		t.Fatalf("B4 expected pipeline_runs_more=true with activity_limit=1 and 2 sessions: %+v", apiOvLimited.PipelineRuns)
+	}
+	hydrated := overview.FromBootstrap(apiOv, []shell.ProjectRef{{ID: projectID, DatasetID: datasetID, Name: "CUA Project"}})
+	_, _, ctrlEvents, _ := buildOverviewFromBootstrap([]Project{{ID: projectID, Name: "CUA Project", Dataset: datasetID}}, ctrlOv, 10)
+	if len(hydrated.Events) < 2 || len(ctrlEvents) < 2 {
+		t.Fatalf("B4 overview events not hydrated from pipeline_runs: hydrated=%+v ctrl=%+v", hydrated.Events, ctrlEvents)
+	}
+	assertB2Items("overview.RecentItems", apiOv.RecentItems)
+
+	// --- B3: /api/search & /recall SearchHit fields + descending relevance score ---
+	eng.mu.Lock()
+	// Supply hits intentionally unsorted to verify /recall sorts descending, then descending for /api/search.
+	eng.searchHits = []engine.SearchHit{
+		{DatasetID: datasetID, DocumentID: "rawqa:qa-entry-1", Title: "Raw QA", Snippet: "raw answer", Score: 0.62, SessionID: "sess-done", SourceEntryIDs: []string{"qa-entry-1"}, NativeKind: "qa", SourceType: engine.SearchSourceRawQA},
+		{DatasetID: datasetID, DocumentID: "mem-distilled", Title: "Distilled Lesson", Snippet: "distilled body", Score: 0.91, SessionID: "sess-done", SourceEntryIDs: []string{"qa-entry-1", "qa-entry-2"}, NativeKind: "memory", SourceType: engine.SearchSourceMemory},
+		{DatasetID: datasetID, DocumentID: "mem-direct", Title: "Direct Note", Snippet: "direct body", Score: 0.78, SessionID: "", SourceEntryIDs: nil, NativeKind: "direct", SourceType: engine.SearchSourceMemory},
+	}
+	eng.mu.Unlock()
+
+	recallReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/recall",
+		strings.NewReader(`{"project_id":"`+projectID+`","query":"distilled","limit":10}`))
+	check(err)
+	recallReq.Header.Set("Content-Type", "application/json")
+	recallReq.Header.Set("X-Api-Key", agentToken)
+	recallRes, err := httpClient.Do(recallReq)
+	check(err)
+	rawRecall, err := io.ReadAll(recallRes.Body)
+	check(err)
+	check(recallRes.Body.Close())
+	if recallRes.StatusCode != http.StatusOK {
+		t.Fatalf("B3 POST /recall = %d (%s), want 200", recallRes.StatusCode, string(rawRecall))
+	}
+	var recallWire struct {
+		Hits []map[string]any `json:"hits"`
+	}
+	check(json.Unmarshal(rawRecall, &recallWire))
+	if len(recallWire.Hits) != 3 {
+		t.Fatalf("B3 /recall hits len = %d, want 3: %s", len(recallWire.Hits), string(rawRecall))
+	}
+	if recallWire.Hits[0]["document_id"] != "mem-distilled" || recallWire.Hits[1]["document_id"] != "mem-direct" || recallWire.Hits[2]["document_id"] != "rawqa:qa-entry-1" {
+		t.Fatalf("B3 /recall hits not sorted descending by relevance score: %s", string(rawRecall))
+	}
+	// Verify source_entry_ids is always a JSON array (never null) and session_id is always present.
+	if arr, ok := recallWire.Hits[1]["source_entry_ids"].([]any); !ok || len(arr) != 0 {
+		t.Fatalf("B3 /recall empty source_entry_ids should serialize as [], got %#v", recallWire.Hits[1]["source_entry_ids"])
+	}
+	if _, present := recallWire.Hits[1]["session_id"]; !present || recallWire.Hits[2]["source_type"] != "raw_qa" || recallWire.Hits[2]["native_kind"] != "qa" {
+		t.Fatalf("B3 /recall provenance fields missing: %s", string(rawRecall))
+	}
+
+	// Arrange engine hits in descending order (mirroring native engine) for /api/search wire parity.
+	eng.mu.Lock()
+	eng.searchHits = []engine.SearchHit{eng.searchHits[1], eng.searchHits[2], eng.searchHits[0]}
+	eng.mu.Unlock()
+	searchResp, err := apiClient.Search(ctx, api.SearchRequest{Query: "Distilled", Filter: "all", ProjectID: projectID, Limit: 10, Semantic: true})
+	check(err)
+	if len(searchResp.SemanticHits) != 3 {
+		t.Fatalf("B3 apiClient.Search semantic_hits = %+v, want 3", searchResp.SemanticHits)
+	}
+	if !(searchResp.SemanticHits[0].Score > searchResp.SemanticHits[1].Score && searchResp.SemanticHits[1].Score > searchResp.SemanticHits[2].Score) {
+		t.Fatalf("B3 apiClient.Search scores not descending: %+v", searchResp.SemanticHits)
+	}
+	h0, h2 := searchResp.SemanticHits[0], searchResp.SemanticHits[2]
+	if h0.SessionID != "sess-done" || !slices.Equal(h0.SourceEntryIDs, []string{"qa-entry-1", "qa-entry-2"}) || h0.NativeKind != "memory" || h0.SourceType != "memory" {
+		t.Fatalf("B3 api.SearchHit[0] parity mismatch: %+v", h0)
+	}
+	if h2.DocumentID != "rawqa:qa-entry-1" || h2.SessionID != "sess-done" || !slices.Equal(h2.SourceEntryIDs, []string{"qa-entry-1"}) || h2.NativeKind != "qa" || h2.SourceType != "raw_qa" {
+		t.Fatalf("B3 api.SearchHit[2] parity mismatch: %+v", h2)
+	}
+	mappedSearch := search.MapSearchResponse(searchResp, "Distilled", map[string]bool{datasetID: true})
+	var foundRawQA, foundMem bool
+	for _, it := range mappedSearch {
+		if search.IsRawQA(it) && it.Source == "sess-done" && it.SourceDocument == "rawqa:qa-entry-1" {
+			foundRawQA = true
+		}
+		if !search.IsRawQA(it) && it.ID == "mem-distilled" {
+			foundMem = true
+		}
+	}
+	if !foundRawQA || !foundMem {
+		t.Fatalf("B3/U1 MapSearchResponse did not classify memory vs raw_qa: %+v", mappedSearch)
+	}
+
+	// --- U1: GET /api/search/recent returns session_items decoded by api.RecentSearchResponse ---
+	recentResp, err := apiClient.RecentSearch(ctx, 10)
+	check(err)
+	if len(recentResp.SessionItems) < 2 {
+		t.Fatalf("U1 apiClient.RecentSearch session_items = %+v, want >= 2", recentResp.SessionItems)
+	}
+	seenSessions := map[string]bool{}
+	for _, si := range recentResp.SessionItems {
+		if si.DatasetID == datasetID && si.SessionID != "" && si.UserID == userID && si.AgentID == agentID && si.LastActivityAt != "" {
+			seenSessions[si.SessionID] = true
+		}
+	}
+	if !seenSessions["sess-deferred"] || !seenSessions["sess-done"] {
+		t.Fatalf("U1 RecentSearchResponse.SessionItems missing expected sessions: %+v", recentResp.SessionItems)
+	}
+	// Verify MapRecentResponse yields sessions even when RecentItems is empty.
+	sessionsOnly := search.MapRecentResponse(api.RecentSearchResponse{SessionItems: recentResp.SessionItems}, map[string]bool{datasetID: true})
+	if len(sessionsOnly) < 2 || sessionsOnly[0].Kind != "会话" || sessionsOnly[0].Session == nil || sessionsOnly[0].Session.User != userID {
+		t.Fatalf("U1 MapRecentResponse(sessions only) = %+v", sessionsOnly)
+	}
 }

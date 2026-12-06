@@ -55,6 +55,7 @@ func (c *Client) OverviewBootstrap(ctx context.Context, opts OverviewOptions) (O
 	q := url.Values{}
 	setPositive(q, "days", opts.Days)
 	setPositive(q, "recent_limit", opts.RecentLimit)
+	setPositive(q, "activity_limit", opts.ActivityLimit)
 	setPositive(q, "recall_limit", opts.RecallLimit)
 	setPositive(q, "search_limit", opts.SearchLimit)
 	return requestValue[OverviewSnapshot](ctx, c, http.MethodGet, "/api/overview/bootstrap", q, nil)
