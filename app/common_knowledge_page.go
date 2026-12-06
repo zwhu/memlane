@@ -70,7 +70,10 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 				label, icon = "继续草稿", nil
 			}
 			p, ok := a.current()
-			kitui.SmallButton(c, &tok.Tokens, label, icon, func() { a.beginCommonDraft(nil) }).Disabled(a.Config.ProjectControl == nil || !ok || p.Dataset == "")
+			add := kitui.SmallButton(c, &tok.Tokens, label, icon, func() { a.beginCommonDraft(nil) }).Disabled(a.Config.ProjectControl == nil || !ok || p.Dataset == "")
+			if len(a.Config.Common) == 0 {
+				add.Tooltip("通用记忆库准备好后即可新增")
+			}
 			kitui.RefreshAction(c, &tok.Tokens, "刷新通用记忆", func() { resetCommonPagination(s); a.load(s) })
 		},
 		ListToolbar: func() {
@@ -133,6 +136,14 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 			if a.commonCategoryFilter() != "" || e.Category != "" {
 				label, hint = "当前分类没有通用记忆", ""
 			}
+			if a.commonListQuietEmpty(s) {
+				// The reader pane owns the single empty-state message and icon;
+				// the list pane only carries a quiet one-line note.
+				ui.Column(c.Key("common-list-quiet-empty")).Label("通用记忆列表为空").Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					homeText(c, "暂无记忆", homeMeta)
+				})
+				return
+			}
 			a.renderReadingList(c, s, readingListSpec{
 				ListKey: "common-list-" + a.routeKey(), ListLabel: "通用记忆列表", LoadingLabel: "正在读取通用记忆…",
 				EmptyKey: "common-list-empty", EmptyTitle: label, EmptyHint: hint,
@@ -191,6 +202,15 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 	})
 }
 
+// commonListQuietEmpty reports whether the list pane has nothing to show and
+// the reader pane is therefore responsible for the empty-state explanation.
+func (a *App) commonListQuietEmpty(s *pane) bool {
+	if len(a.Config.Common) == 0 {
+		return true
+	}
+	return s.Loaded && s.Error == "" && len(s.Items) == 0
+}
+
 func commonListPreview(i Item) string {
 	if i.BodyLoaded {
 		if parts, canonical := commonReadingParts(i); canonical {
@@ -233,7 +253,13 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 		if s.Selected == nil {
 			switch {
 			case len(a.Config.Common) == 0:
-				commonEmptyWithAction(c, "common-unconnected", "尚未连接记忆库", "", func() { kitui.OutlineButton(c, &tok.Tokens, "前往设置", nil, func() { a.navigate("设置", 0) }) })
+				commonEmptyWithAction(c, "common-unconnected", "通用记忆库尚未准备", "准备后可新增个人偏好与跨项目经验，并按 Agent 开放只读权限。", func() {
+					if a.Config.ProjectControl == nil {
+						kitui.OutlineButton(c, &tok.Tokens, "前往设置", nil, func() { a.navigate("设置", 0) })
+						return
+					}
+					kitui.OutlineButton(c, &tok.Tokens, "准备通用记忆", nil, func() { a.commonPage.MenuOpen = true })
+				})
 			case !s.Loaded && s.Error != "":
 				kitui.EmptyState(c, &tok.Tokens, "common-loading", "读取失败", "")
 			case !s.Loaded:

@@ -101,7 +101,7 @@ func (a *App) reconcileProjectReading(oldProjects, oldCommon []Project) {
 	if a.currentRoute().IsProjectScoped() {
 		if next := indexFor(a.page, a.project); next >= 0 {
 			a.project = next
-		} else {
+		} else if !a.retainCommonRoute() {
 			a.page, a.project = "总览", 0
 			a.epoch++
 			a.graphController.Host.Clear()
