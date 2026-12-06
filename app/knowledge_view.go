@@ -2,12 +2,12 @@ package app
 
 import (
 	"fmt"
-	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/reading"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 const knowledgePreviewHeight = 56
@@ -68,17 +68,23 @@ func knowledgeBasisTag(c *ui.Context, i Item) {
 }
 
 func (a *App) knowledgeCategoryCounts(s *pane) (int, map[string]int) {
-	counts := s.Knowledge.ServerCategoryCounts
-	if counts == nil {
-		counts = map[string]int{}
+	if s.Knowledge.ServerCategoryCounts == nil {
+		return s.Knowledge.ServerBaseTotal, map[string]int{}
 	}
-	return s.Knowledge.ServerBaseTotal, counts
+	return s.Knowledge.ServerBaseTotal, s.Knowledge.ServerCategoryCounts
 }
 
 func (a *App) reorderKnowledge(s *pane) {
 	s.ListScroll.Y, s.Knowledge.NextCursor = 0, ""
 	s.Knowledge.Columns = map[string]int{}
 	a.loadKnowledgeFeed(s)
+}
+
+func menuCheckLabel(lbl string, active bool) string {
+	if active {
+		return "✓ " + lbl
+	}
+	return lbl
 }
 
 func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
@@ -89,21 +95,15 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 				if catValue == "" {
 					catValue = "全部"
 				}
-				total, counts := a.knowledgeCategoryCounts(s)
+				counts := s.Knowledge.ServerCategoryCounts
 				kitui.DropdownButton(c, &tok.Tokens, "knowledge-category-btn", "记忆分类筛选", "分类", catValue, s.Knowledge.CategoryFilter != "").Shrink(1).MinWidth(0).PopoverMenuButton(func(m *ui.Menu) {
-					check := func(lbl string, active bool) string {
-						if active {
-							return "✓ " + lbl
-						}
-						return lbl
-					}
-					if m.Item(check(fmt.Sprintf("全部 (%d)", total), s.Knowledge.CategoryFilter == "")).Chosen() {
+					if m.Item(menuCheckLabel(fmt.Sprintf("全部 (%d)", s.Knowledge.ServerBaseTotal), s.Knowledge.CategoryFilter == "")).Chosen() {
 						s.Knowledge.CategoryFilter = ""
 						a.reorderKnowledge(s)
 					}
 					m.Separator()
 					for _, cat := range v4KnowledgeCategories {
-						if m.Item(check(fmt.Sprintf("%s (%d)", cat, counts[cat]), s.Knowledge.CategoryFilter == cat)).Chosen() {
+						if m.Item(menuCheckLabel(fmt.Sprintf("%s (%d)", cat, counts[cat]), s.Knowledge.CategoryFilter == cat)).Chosen() {
 							s.Knowledge.CategoryFilter = cat
 							a.reorderKnowledge(s)
 						}
@@ -115,16 +115,11 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 				sortLabel = "按召回次数"
 			}
 			kitui.DropdownButton(c, &tok.Tokens, "knowledge-sort-btn", "记忆排序", "", sortLabel, false).Tooltip("按时间或已记录的检索命中次数排序").PopoverMenuButton(func(m *ui.Menu) {
-				tLbl, rLbl := "按时间", "按召回次数"
-				if !s.Knowledge.SortByRecalls {
-					tLbl = "✓ " + tLbl
-				} else {
-					rLbl = "✓ " + rLbl
-				}
-				if m.Item(tLbl).Chosen() {
+				if m.Item(menuCheckLabel("按时间", !s.Knowledge.SortByRecalls)).Chosen() {
 					s.Knowledge.SortByRecalls = false
 					a.reorderKnowledge(s)
 				}
+				rLbl := menuCheckLabel("按召回次数", s.Knowledge.SortByRecalls)
 				if !s.Knowledge.CountsLoaded {
 					rLbl += "（暂不可用）"
 				}
@@ -147,10 +142,7 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 					}
 				}
 				ui.Spacer(c)
-				kitui.TextButton(c, &tok.Tokens, "显示全部记忆", func() {
-					clearRecallFilter(s)
-					a.reorderKnowledge(s)
-				})
+				kitui.TextButton(c, &tok.Tokens, "显示全部记忆", func() { clearRecallFilter(s); a.reorderKnowledge(s) })
 				kitui.TextButton(c, &tok.Tokens, "返回动态", func() { a.navigate("总览", 0) })
 			})
 		}
@@ -180,33 +172,38 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 		s.Knowledge.AutoPrependArmed = false
 		a.prependKnowledgeBatchWithReveal(s, false)
 	}
-	readingSplit(c, "project-reading-split", &a.layout.ProjectListWidth, func() {
-		ui.Column(c.Key("knowledge-list-pane")).Fill().Background(tok.Bg).Children(func() {
-			a.projectNavigation(c)
-			ui.Column(c.Key("knowledge-list-body")).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				a.knowledgeFilterBar(c, s)
-				if s.Knowledge.PendingChange.DocID != "" {
-					reading.CatalogUpdateBanner(c, &tok.Tokens, func() {
-						kitui.TextButton(c, &tok.Tokens, "查看记忆", func() { a.requestKnowledgeFeed(s, knowledgeOpenChange) })
-					})
-				}
-				if s.Knowledge.HasPrev {
-					ui.Row(c.Key("knowledge-prev-window-banner")).FillWidth().Padding(sp1, sp4).Gap(sp2).AlignItems(ui.Center).Background(tok.Fill1).Shrink(0).Children(func() {
-						if s.Knowledge.Prepending {
-							homeText(c, "正在加载上一批记忆…", homeMeta)
-						} else {
-							homeText(c, "上方仍有更近的记忆", homeMeta)
-							ui.Spacer(c)
-							kitui.TextButton(c, &tok.Tokens, "加载上一批", func() { a.prependKnowledgeBatchWithReveal(s, true) })
-						}
-					})
-				}
-				renderReadingErrorRow(c, s.Error, "重试读取记忆", func() { a.loadKnowledgeFeed(s) })
-				ui.Column(c.Key("knowledge-list-viewport")).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() { a.knowledgeList(c, s) })
-			})
-			renderReadingCountFooter(c, "记忆加载状态", len(s.Items), s.Knowledge.TotalFiltered, s.Loaded, s.More, false, false)
-		})
-	}, func() { a.projectDetail(c, s) })
+	kitui.SplitReadingShell(c, &tok.Tokens, kitui.ReadingPaneOptions{
+		Key:         "project-reading-split",
+		ListWidth:   &a.layout.ProjectListWidth,
+		ListPaneKey: "knowledge-list-pane",
+		ListHeader:  func() { a.projectNavigation(c) },
+		ListToolbar: func() {
+			a.knowledgeFilterBar(c, s)
+			if s.Knowledge.PendingChange.DocID != "" {
+				reading.CatalogUpdateBanner(c, &tok.Tokens, func() {
+					kitui.TextButton(c, &tok.Tokens, "查看记忆", func() { a.requestKnowledgeFeed(s, knowledgeOpenChange) })
+				})
+			}
+			if s.Knowledge.HasPrev {
+				ui.Row(c.Key("knowledge-prev-window-banner")).FillWidth().Padding(sp1, sp4).Gap(sp2).AlignItems(ui.Center).Background(tok.Fill1).Shrink(0).Children(func() {
+					if s.Knowledge.Prepending {
+						homeText(c, "正在加载上一批记忆…", homeMeta)
+					} else {
+						homeText(c, "上方仍有更近的记忆", homeMeta)
+						ui.Spacer(c)
+						kitui.TextButton(c, &tok.Tokens, "加载上一批", func() { a.prependKnowledgeBatchWithReveal(s, true) })
+					}
+				})
+			}
+			renderReadingErrorRow(c, s.Error, "重试读取记忆", func() { a.loadKnowledgeFeed(s) })
+		},
+		ListBody:        func() { a.knowledgeList(c, s) },
+		ListFooterLabel: "记忆加载状态",
+		ListFooter: func() {
+			readingCountFooterContent(c, len(s.Items), s.Knowledge.TotalFiltered, s.Loaded, s.More, false, false)
+		},
+		DetailPane: func() { a.projectDetail(c, s) },
+	})
 }
 
 func (a *App) knowledgeList(c *ui.Context, s *pane) {
@@ -226,16 +223,8 @@ func (a *App) knowledgeList(c *ui.Context, s *pane) {
 		EnterRun:     run,
 		UseColdStart: true,
 		RenderSkeleton: func() {
-			ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Gap(sp1).Label("正在读取记忆…").Children(func() {
-				for range 5 {
-					ui.Column(c).FillWidth().Padding(sp3).Gap(sp2).Children(func() {
-						ui.Column(c).FillWidth().MinHeight(knowledgePreviewHeight).Gap(sp2).Children(func() {
-							ui.Box(c).FillWidth().Height(fsFootnote).Radius(radiusSmall).Background(tok.Fill2)
-							ui.Box(c).FillWidth().MaxWidth(240).Height(fsFootnote).Radius(radiusSmall).Background(tok.Fill2)
-						})
-						ui.Box(c).Width(140).Height(fsHeading).Radius(radiusSmall).Background(tok.Fill1)
-					})
-				}
+			ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Label("正在读取记忆…").Children(func() {
+				kitui.SkeletonGroup(c, &tok.Tokens, 5, 2, false, false)
 			})
 		},
 		SelectedIndex: func() int {
@@ -259,7 +248,7 @@ func (a *App) knowledgeList(c *ui.Context, s *pane) {
 			}
 			return s.Items[n].Title
 		},
-		RenderRow: func(n int) { a.knowledgeListItem(c, s, s.Items[n], n, n == s.ListSelection) },
+		RenderRow: func(n int) { a.knowledgeListItem(c, s, s.Items[n], n) },
 		OnSelect: func(n int) {
 			a.projectUI.InfoOpen, s.History = false, nil
 			a.selectItem(s, s.Items[n])
@@ -267,24 +256,24 @@ func (a *App) knowledgeList(c *ui.Context, s *pane) {
 	})
 }
 
-func (a *App) knowledgeListItem(c *ui.Context, s *pane, i Item, index int, selected bool) {
-	col := ui.Column(c.Key("kitem-" + i.Key())).FillWidth().MinWidth(0).Padding(sp3).Gap(sp2)
+func (a *App) knowledgeListItem(c *ui.Context, s *pane, i Item, index int) {
+	col := kitui.MetaListCard(c, &tok.Tokens, kitui.MetaListCardOptions{
+		Key:       "kitem-" + i.Key(),
+		TitleSlot: func() { a.knowledgeListPreview(c, s, i) },
+		Badges: func() {
+			agentLogo(c, recentAgentIcon(i), 16).Shrink(0).Tooltip("来源 Agent：" + sourceAgentName(i))
+			v4RecallChip(c, i)
+			if cat := knowledgeCategoryLabel(i); cat != "" {
+				v4CategoryChip(c, cat).Shrink(1).MinWidth(0)
+			}
+		},
+		Trailing: func() {
+			ui.Text(c, knowledgeDateLabel(i)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
+		},
+	})
 	if time.Since(s.Knowledge.ListEnterAt) < kitui.Smooth.Spring.Duration && !s.Knowledge.Appending && !s.Knowledge.Prepending {
 		a.poseEnter.ColdStartStaggerEnter(c, col, "kitem-"+i.Key(), index, s.Knowledge.ListEnter, false)
 	}
-	col.Children(func() {
-		a.knowledgeListPreview(c, s, i)
-		ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).Clip().AlignItems(ui.Center).Gap(sp2).Children(func() {
-				agentLogo(c, recentAgentIcon(i), 16).Shrink(0).Tooltip("来源 Agent：" + sourceAgentName(i))
-				v4RecallChip(c, i)
-				if cat := knowledgeCategoryLabel(i); cat != "" {
-					v4CategoryChip(c, cat).Shrink(1).MinWidth(0)
-				}
-			})
-			ui.Text(c, knowledgeDateLabel(i)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
-		})
-	})
 }
 
 func (a *App) knowledgeListPreview(c *ui.Context, s *pane, i Item) {

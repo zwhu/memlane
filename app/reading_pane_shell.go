@@ -3,12 +3,12 @@ package app
 import (
 	"context"
 	"fmt"
-	kitui "github.com/zwhu/memlane/kit/ui"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/settings"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 type (
@@ -26,7 +26,7 @@ type (
 type paneFence struct {
 	epoch, authEpoch, req, rev uint64
 	key                        string
-	kind                       uint8 // 0=load, 1=read, 2=title
+	kind                       uint8 // 0=load, 1=read
 }
 
 func (a *App) captureLoadFence(s *pane) paneFence {
@@ -41,15 +41,8 @@ func (f paneFence) valid(a *App, s *pane) bool {
 	if a.epoch != f.epoch || a.authEpoch != f.authEpoch {
 		return false
 	}
-	switch f.kind {
-	case 0:
-		if s.request != f.req {
-			return false
-		}
-	case 1:
-		if s.readRequest != f.req {
-			return false
-		}
+	if (f.kind == 0 && s.request != f.req) || (f.kind == 1 && s.readRequest != f.req) {
+		return false
 	}
 	if f.key != "" && a.readingRevisions[f.key] != f.rev {
 		return false
@@ -87,17 +80,6 @@ func (a *App) beginPaneLoad(s *pane, timeout time.Duration) (context.Context, co
 	return ctx, cancel, s.request, a.epoch, a.authEpoch
 }
 
-func listPaneHeader(c *ui.Context, label, title string, actions func()) {
-	ui.Row(c).Label(label).Height(listHeaderH).Shrink(0).Padding(0, sp3, 0, sp4).
-		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(sp2).Children(func() {
-		ui.Text(c, title).Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).SingleLine()
-		ui.Spacer(c)
-		if actions != nil {
-			actions()
-		}
-	})
-}
-
 func clearRecallFilter(s *pane) {
 	s.Knowledge.RecallFilter, s.Knowledge.RecallAgentID, s.Knowledge.RecallEventID = nil, "", ""
 }
@@ -114,9 +96,7 @@ func (a *App) returnFromSource(s *pane) {
 		return
 	}
 	last := len(s.History) - 1
-	original := s.History[last]
-	history := append([]Item(nil), s.History[:last]...)
-	floor := a.overviewSourceFloor[s]
+	original, history, floor := s.History[last], append([]Item(nil), s.History[:last]...), a.overviewSourceFloor[s]
 	a.selectItem(s, original)
 	s.History = history
 	a.clampOverviewFloor(s, floor, len(history))
@@ -160,42 +140,20 @@ func renderReadingErrorRow(c *ui.Context, errText, retryLabel string, onRetry fu
 	})
 }
 
-func renderReadingCountFooter(c *ui.Context, label string, loadedCount, totalCount int, loaded, hasMore, hasError, unknownTotal bool) {
-	appFooter(c, label).Padding(0, sp4).Children(func() {
-		if loaded || loadedCount > 0 {
-			homeText(c, fmt.Sprintf("已载入 %d 项", loadedCount), homeMeta)
-		}
-		ui.Spacer(c)
-		switch {
-		case !loaded || hasError:
-		case unknownTotal && hasMore:
-			homeText(c, "向下滚动加载更多", homeMeta)
-		case hasMore:
-			homeText(c, fmt.Sprintf("共 %d 条 · 向下滚动加载", totalCount), homeMeta)
-		case totalCount > 0:
-			homeText(c, fmt.Sprintf("共 %d 条", totalCount), homeMeta)
-		}
-	})
-}
-
-func renderReadingListSkeleton(c *ui.Context, label string) {
-	ui.Column(c).Grow(1).MinHeight(0).Padding(sp2, sp4).Gap(sp3).Label(label).Children(func() {
-		for range 5 {
-			ui.Column(c).FillWidth().Padding(12, sp2).Gap(8).Children(func() {
-				ui.Box(c).FillWidth().Height(11).Radius(radiusSmall).Background(tok.Fill2)
-				ui.Box(c).Width(240).Height(11).Radius(radiusSmall).Background(tok.Fill2)
-				ui.Box(c).Width(140).Height(9).Radius(3).Background(tok.Fill1)
-			})
-		}
-	})
-}
-
-func renderDetailSkeleton(c *ui.Context) {
-	ui.Column(c).Grow(1).FillWidth().Padding(sp3, sp10, sp8, sp10).Children(func() {
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Children(func() {
-			kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false)
-		})
-	})
+func readingCountFooterContent(c *ui.Context, loadedCount, totalCount int, loaded, hasMore, hasError, unknownTotal bool) {
+	if loaded || loadedCount > 0 {
+		homeText(c, fmt.Sprintf("已载入 %d 项", loadedCount), homeMeta)
+	}
+	ui.Spacer(c)
+	switch {
+	case !loaded || hasError:
+	case unknownTotal && hasMore:
+		homeText(c, "向下滚动加载更多", homeMeta)
+	case hasMore:
+		homeText(c, fmt.Sprintf("共 %d 条 · 向下滚动加载", totalCount), homeMeta)
+	case totalCount > 0:
+		homeText(c, fmt.Sprintf("共 %d 条", totalCount), homeMeta)
+	}
 }
 
 func detailToolbarRow(c *ui.Context, label string, content func()) {
@@ -220,42 +178,39 @@ func detailScrollBody(c *ui.Context, key string, scroll *ui.ScrollState, topPad 
 	})
 }
 
+func (a *App) detailCopyFooterContent(c *ui.Context, leftText string, canCopy, hideWhenDisabled bool, onCopy func()) {
+	if leftText != "" {
+		homeText(c, leftText, homeMeta)
+	}
+	ui.Spacer(c)
+	if time.Now().Before(a.projectUI.CopyUntil) {
+		homeText(c, a.projectUI.Copied+"已复制", homeMeta)
+	}
+	if canCopy || !hideWhenDisabled {
+		btn := kitui.OutlineButton(c, &tok.Tokens, "复制正文", kitui.IconCopy, onCopy)
+		if !hideWhenDisabled {
+			btn.Disabled(!canCopy)
+		}
+	}
+}
+
 func (a *App) renderDetailCopyFooter(c *ui.Context, label, leftText string, canCopy, hideWhenDisabled bool, onCopy func()) {
-	appFooter(c, label).Padding(0, sp6).Gap(sp2).Children(func() {
-		if leftText != "" {
-			homeText(c, leftText, homeMeta)
-		}
-		ui.Spacer(c)
-		if time.Now().Before(a.projectUI.CopyUntil) {
-			homeText(c, a.projectUI.Copied+"已复制", homeMeta)
-		}
-		if canCopy || !hideWhenDisabled {
-			btn := kitui.OutlineButton(c, &tok.Tokens, "复制正文", kitui.IconCopy, onCopy)
-			if !hideWhenDisabled {
-				btn.Disabled(!canCopy)
-			}
-		}
-	})
+	kitui.PaneFooter(c, &tok.Tokens, label, func() {
+		a.detailCopyFooterContent(c, leftText, canCopy, hideWhenDisabled, onCopy)
+	}).Padding(0, sp6)
 }
 
 type readingListSpec struct {
-	ListKey        string
-	ThemeKey       string
-	ListLabel      string
-	LoadingLabel   string
-	EmptyKey       string
-	EmptyTitle     string
-	EmptyHint      string
-	Gap            float32
-	EnterRun       uint64
-	UseColdStart   bool
-	RenderSkeleton func()
-	SelectedIndex  func() int
-	ShouldReveal   func() bool
-	KeepRevealOn   bool
-	RowLabel       func(n int) string
-	RenderRow      func(n int)
-	OnSelect       func(n int)
+	ListKey, ThemeKey, ListLabel, LoadingLabel string
+	EmptyKey, EmptyTitle, EmptyHint            string
+	Gap                                        float32
+	EnterRun                                   uint64
+	UseColdStart, KeepRevealOn                 bool
+	RenderSkeleton                             func()
+	SelectedIndex                              func() int
+	ShouldReveal                               func() bool
+	RowLabel                                   func(n int) string
+	RenderRow, OnSelect                        func(n int)
 }
 
 func (a *App) renderReadingList(c *ui.Context, s *pane, spec readingListSpec) {
@@ -263,7 +218,9 @@ func (a *App) renderReadingList(c *ui.Context, s *pane, spec readingListSpec) {
 		if spec.RenderSkeleton != nil {
 			spec.RenderSkeleton()
 		} else {
-			renderReadingListSkeleton(c, spec.LoadingLabel)
+			ui.Column(c).Grow(1).MinHeight(0).Padding(sp2, sp4).Label(spec.LoadingLabel).Children(func() {
+				kitui.SkeletonGroup(c, &tok.Tokens, 5, 2, false, false)
+			})
 		}
 		return
 	}
@@ -283,9 +240,7 @@ func (a *App) renderReadingList(c *ui.Context, s *pane, spec readingListSpec) {
 		}
 	}
 	s.WidgetList.Key = func(n int) any { return s.Items[n].Key() }
-	s.WidgetList.KeepOffset = true
-	s.WidgetList.Label = spec.RowLabel
-	s.WidgetList.Selected = &s.ListSelection
+	s.WidgetList.KeepOffset, s.WidgetList.Label, s.WidgetList.Selected = true, spec.RowLabel, &s.ListSelection
 	reveal := s.Selected != nil && s.ListSelection >= 0 && s.RevealItem == s.Selected.Key()
 	if spec.ShouldReveal != nil {
 		reveal = spec.ShouldReveal()

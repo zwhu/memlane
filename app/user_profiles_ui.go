@@ -15,8 +15,7 @@ func profileUpdatedDay(ts float64) string {
 	if ts <= 0 {
 		return ""
 	}
-	t := time.Unix(int64(ts), 0).In(time.Local)
-	now := time.Now().In(time.Local)
+	t, now := time.Unix(int64(ts), 0).In(time.Local), time.Now().In(time.Local)
 	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
 		return "今天"
 	}
@@ -24,18 +23,18 @@ func profileUpdatedDay(ts float64) string {
 }
 
 func profileSourceMeta(p userProfile) (text string, fail bool, dotState string) {
-	switch {
-	case p.Status == "generating":
+	switch p.Status {
+	case "generating":
 		return fmt.Sprintf("正在导出 · %d 秒", p.Progress.Elapsed), false, "run"
-	case p.Status == "saving":
+	case "saving":
 		return "正在保存", false, "run"
-	case p.Status == "queued":
+	case "queued":
 		return "等待导出", false, "run"
-	case p.Status == "failed":
+	case "failed":
 		return "导入未完成", true, "fail"
-	case p.Status == "unknown":
+	case "unknown":
 		return "结果待核对", true, "warn"
-	case p.Status == "ready":
+	case "ready":
 		day := profileUpdatedDay(p.Updated)
 		if day == "" {
 			day = "已导入"
@@ -58,10 +57,7 @@ func (a *App) userProfilesPage(c *ui.Context) {
 	if !time.Now().Before(s.Next) && a.page == "用户画像" {
 		a.refreshUserProfiles()
 	}
-
 	pageCol := ui.Column(c.Key("user-profiles-page")).Fill().MinHeight(0)
-	// Window-level ↑ / ↓ navigation across profile sources when no dialog is open,
-	// so switching works immediately upon entering from the sidebar.
 	if len(s.Directory.Profiles) > 0 && !s.Open && !a.searchUI.Open {
 		if c.Shortcut(0, ui.KeyDown) {
 			a.stepUserProfile(1)
@@ -70,12 +66,26 @@ func (a *App) userProfilesPage(c *ui.Context) {
 			a.stepUserProfile(-1)
 		}
 	}
-
 	pageCol.Children(func() {
-		readingSplit(c, "profile-reading-split", &a.layout.ProfileListWidth, func() {
-			a.userProfileSourceColumn(c)
-		}, func() {
-			a.userProfileReaderPane(c)
+		kitui.SplitReadingShell(c, &tok.Tokens, kitui.ReadingPaneOptions{
+			Key:             "profile-reading-split",
+			ListWidth:       &a.layout.ProfileListWidth,
+			ListPaneKey:     "profile-source-col",
+			ListHeaderLabel: "用户画像来源头部",
+			ListTitle:       "来源",
+			ListActions: func() {
+				kitui.RefreshAction(c, &tok.Tokens, "刷新画像列表", func() { s.BodyKey = ""; a.refreshUserProfiles() }).Disabled(s.Loading)
+			},
+			ListBody:        func() { a.userProfileSourceList(c) },
+			ListFooterLabel: "用户画像来源状态",
+			ListFooter: func() {
+				if !s.Loaded && s.Loading {
+					homeText(c, "正在读取…", homeMeta)
+				} else {
+					homeText(c, fmt.Sprintf("共 %d 个来源", len(s.Directory.Profiles)), homeMeta)
+				}
+			},
+			DetailPane: func() { a.userProfileReaderPane(c) },
 		})
 	})
 }
@@ -92,104 +102,76 @@ func (a *App) stepUserProfile(delta int) {
 			break
 		}
 	}
-	next := (idx + delta + len(profiles)) % len(profiles)
-	a.selectUserProfile(profiles[next].ID)
+	a.selectUserProfile(profiles[(idx+delta+len(profiles))%len(profiles)].ID)
 }
 
-func (a *App) userProfileSourceColumn(c *ui.Context) {
+func (a *App) userProfileSourceList(c *ui.Context) {
 	s := &a.userProfiles
-	ui.Column(c.Key("profile-source-col")).Fill().Background(tok.Bg).Children(func() {
-		listPaneHeader(c, "用户画像来源头部", "来源", func() {
-			kitui.RefreshAction(c, &tok.Tokens, "刷新画像列表", func() { s.BodyKey = ""; a.refreshUserProfiles() }).Disabled(s.Loading)
-		})
-
-		// Source list with paint-only spring selection indicator
-		var ind ui.Element
-		var activeBtn ui.Element
-		var listHost ui.Element
-		hasList := false
-		ui.Scroll(c.Key("profile-sources")).Grow(1).MinHeight(0).Padding(sp2).Children(func() {
-			if !s.Loaded {
-				kitui.SkeletonGroup(c, &tok.Tokens, 4, 2, true, false)
-				return
-			}
-			hasList = true
-			listHost = ui.Column(c.Key("profile-sources-host")).FillWidth().MinWidth(0)
-			listHost.Children(func() {
-				indW := a.layout.ProfileListWidth
-				if indW <= 0 {
-					indW = listPaneW
-				}
-				ui.Box(c.Key("profile-ind-bg")).Size(0, 0).Shrink(0).PassThrough().Children(func() {
-					ind = ui.Box(c.Key("profile-ind")).Width(max(float32(180), indW-2*sp2)).Height(52).
-						Radius(radius).Background(tok.AccentSoft).PassThrough()
-				})
-				previousGroup := ""
-				for _, profile := range s.Directory.Profiles {
-					p := profile
-					group := "编码 Agent"
-					if p.Kind == "manual" {
-						group = "其他 AI"
-					}
-					if group != previousGroup {
-						topPad := sp3
-						if previousGroup == "" {
-							topPad = sp1
-						}
-						ui.Text(c, group).Font(fontUI).FontSize(fsCaption).FontWeight(600).
-							TextColor(tok.Text3).Padding(topPad, sp2, sp1, sp2)
-						previousGroup = group
-					}
-					on := s.Selected == p.ID
-					metaText, isFail, dotState := profileSourceMeta(p)
-
-					btn := ui.ButtonBase(c.Key("profile-source-"+p.ID)).Role(ui.RoleButton).
-						Label(p.Name+"用户画像").Cursor(ui.CursorPointer).
-						FillWidth().MinHeight(52).Padding(sp2, sp2).Gap(12).
-						Justify(ui.Start).AlignItems(ui.Center).BorderWidth(0).Radius(radius)
-					if on {
-						btn.Background(ui.Transparent)
-						activeBtn = btn
-					} else {
-						btn.Background(kitui.HoverColor(btn, "profile-src-bg", ui.Transparent, tok.Hover))
-					}
-					kitui.ButtonPress(btn, 0.99)
-					nameCol := tok.Text1
-					if on {
-						nameCol = tok.Accent
-					}
-					metaCol := tok.Text3
-					if isFail {
-						metaCol = tok.Danger
-					}
-					btn.Children(func() {
-						agentLogo(c, agentBrandIconFor(p.Kind, p.Name), 22)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-							ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(8).Children(func() {
-								ui.Text(c, p.Name).Font(fontUI).FontSize(fsBody).FontWeight(500).
-									TextColor(nameCol).SingleLine().Grow(1).MinWidth(0)
-								if dotState != "" {
-									kitui.StatusDot(c, &tok.Tokens, dotState).Tooltip(p.Label())
-								}
-							})
-							ui.Text(c, metaText).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").
-								TextColor(metaCol).SingleLine()
-						})
-					}).OnClick(func() { a.selectUserProfile(p.ID) })
-				}
-			})
-		})
-		if hasList {
-			kitui.SyncSpringIndicator(ind, listHost, activeBtn, &s.LastIndicatorY, true)
+	var ind, activeBtn, listHost ui.Element
+	hasList := false
+	ui.Scroll(c.Key("profile-sources")).Grow(1).MinHeight(0).Padding(sp2).Children(func() {
+		if !s.Loaded {
+			kitui.SkeletonGroup(c, &tok.Tokens, 4, 2, true, false)
+			return
 		}
-		appFooter(c, "用户画像来源状态").Padding(0, sp4).Children(func() {
-			if !s.Loaded && s.Loading {
-				homeText(c, "正在读取…", homeMeta)
-			} else {
-				homeText(c, fmt.Sprintf("共 %d 个来源", len(s.Directory.Profiles)), homeMeta)
+		hasList = true
+		listHost = ui.Column(c.Key("profile-sources-host")).FillWidth().MinWidth(0)
+		listHost.Children(func() {
+			indW := a.layout.ProfileListWidth
+			if indW <= 0 {
+				indW = listPaneW
+			}
+			ui.Box(c.Key("profile-ind-bg")).Size(0, 0).Shrink(0).PassThrough().Children(func() {
+				ind = ui.Box(c.Key("profile-ind")).Width(max(float32(180), indW-2*sp2)).Height(52).
+					Radius(radius).Background(tok.AccentSoft).PassThrough()
+			})
+			previousGroup := ""
+			for _, profile := range s.Directory.Profiles {
+				p := profile
+				group := "编码 Agent"
+				if p.Kind == "manual" {
+					group = "其他 AI"
+				}
+				if group != previousGroup {
+					topPad := sp3
+					if previousGroup == "" {
+						topPad = sp1
+					}
+					ui.Text(c, group).Font(fontUI).FontSize(fsCaption).FontWeight(600).
+						TextColor(tok.Text3).Padding(topPad, sp2, sp1, sp2)
+					previousGroup = group
+				}
+				on := s.Selected == p.ID
+				metaText, isFail, dotState := profileSourceMeta(p)
+				var subCol ui.Color
+				if isFail {
+					subCol = tok.Danger
+				}
+				var badges func()
+				if dotState != "" {
+					badges = func() { kitui.StatusDot(c, &tok.Tokens, dotState).Tooltip(p.Label()) }
+				}
+				btn := kitui.ListRow(c, &tok.Tokens, kitui.ListRowOptions{
+					Key:             "profile-source-" + p.ID,
+					Label:           p.Name + "用户画像",
+					Title:           p.Name,
+					Subtitle:        metaText,
+					SubtitleColor:   subCol,
+					Selected:        on,
+					IndicatorActive: true,
+					Leading:         func() { agentLogo(c, agentBrandIconFor(p.Kind, p.Name), 22) },
+					Badges:          badges,
+					OnClick:         func() { a.selectUserProfile(p.ID) },
+				})
+				if on {
+					activeBtn = btn
+				}
 			}
 		})
 	})
+	if hasList {
+		kitui.SyncSpringIndicatorWithOptions(c, ind, listHost, activeBtn, &s.LastIndicatorY, kitui.SpringIndicatorOptions{MatchWidth: true})
+	}
 }
 
 var (
@@ -202,12 +184,8 @@ func profileReaderListTheme() *ui.Theme {
 		return profileReaderThemeVal
 	}
 	t := *homeTheme
-	t.SurfaceHover = ui.Transparent
-	t.SurfacePressed = ui.Transparent
-	t.Accent = ui.Transparent
-	t.AccentText = tok.Text1
-	profileReaderThemeBase = homeTheme
-	profileReaderThemeVal = &t
+	t.SurfaceHover, t.SurfacePressed, t.Accent, t.AccentText = ui.Transparent, ui.Transparent, ui.Transparent, tok.Text1
+	profileReaderThemeBase, profileReaderThemeVal = homeTheme, &t
 	return profileReaderThemeVal
 }
 
@@ -218,7 +196,6 @@ func profileCachedMarkdownChunks(s *userProfilesState) (string, []string) {
 }
 
 func (a *App) userProfileReaderHeader(c *ui.Context, p userProfile, s *userProfilesState) {
-	// Top meta bar
 	groupLabel := "编码 Agent"
 	if p.Kind == "manual" {
 		groupLabel = "其他 AI"
@@ -244,8 +221,6 @@ func (a *App) userProfileReaderHeader(c *ui.Context, p userProfile, s *userProfi
 			homeText(c, "更新于 "+day, homeMeta).FontFeatures("tnum").SingleLine()
 		}
 	})
-
-	// Progress indicator when generating
 	if p.Status == "generating" {
 		label := fmt.Sprintf("正在导出 · %d 秒", p.Progress.Elapsed)
 		if p.Progress.Idle >= 30 {
@@ -257,16 +232,12 @@ func (a *App) userProfileReaderHeader(c *ui.Context, p userProfile, s *userProfi
 		})
 		kitui.SkeletonGroup(c, &tok.Tokens, 4, 2, false, false)
 	}
-
-	// Error / warning banner
 	message := p.FailureLabel()
 	if message == "" && !p.Working() {
 		message = s.Message
 	}
 	if message != "" {
-		ui.Box(c).FillWidth().Padding(sp3).Radius(radius).Background(v4DangerSoftBg()).Children(func() {
-			homeText(c, message, homeBody).TextColor(tok.Danger)
-		})
+		kitui.AlertBanner(c, &tok.Tokens, "", "danger", message, "", nil)
 	}
 }
 
@@ -276,16 +247,15 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 		p, ok := a.selectedUserProfile()
 		if !ok {
 			kitui.EmptyState(c, &tok.Tokens, "profile-empty-select", "选择一个 AI，查看它对你的了解", s.Message)
-			appFooter(c, "用户画像操作栏").Padding(0, sp6).Children(func() {
+			kitui.PaneFooter(c, &tok.Tokens, "用户画像操作栏", func() {
 				homeText(c, "独立来源 · 仅作个人参考", homeMeta)
-			})
+			}).Padding(0, sp6)
 			return
 		}
 		if s.DocumentKey != p.ID {
 			s.DocumentKey = p.ID
 			s.DocumentEnter++
 		}
-
 		normalized, chunks := profileCachedMarkdownChunks(s)
 		if s.Body != "" && len(chunks) > 1 {
 			ui.Themed(c, profileReaderListTheme()).Grow(1).MinHeight(0).FillWidth().Background(ui.Transparent).Children(func() {
@@ -295,17 +265,13 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 			a.userProfileFooterBar(c, p)
 			return
 		}
-
-		// Scrollable reading body (680px max width, smooth fade-in on switch)
 		ui.Scroll(c.Key("user-profile-document-"+p.ID+"-"+s.BodyKey)).Grow(1).MinHeight(0).
 			TrackScroll(&s.Scroll).Padding(sp6, sp10, sp8, sp10).Children(func() {
 			docKey := fmt.Sprintf("profile-doc-%d-%s", s.DocumentEnter, p.ID)
 			doc := ui.Column(c.Key(docKey)).FillWidth().MaxWidth(readerMaxW).Gap(sp4)
-			a.poseEnter.apply(c, doc, "profile-doc", s.DocumentEnter, ui.Pose{Y: 6, Scale: 1, Fade: 1}, ui.Pose{Scale: 1}, 0, kitui.Smooth)
+			a.poseEnter.Apply(c, doc, "profile-doc", s.DocumentEnter, ui.Pose{Y: 6, Scale: 1, Fade: 1}, ui.Pose{Scale: 1}, 0, kitui.Smooth)
 			doc.Children(func() {
 				a.userProfileReaderHeader(c, p, s)
-
-				// Body content: unified V4 Markdown reading
 				switch {
 				case s.Body != "":
 					markdown.View(c.Key("user-profile-markdown-"+s.BodyKey), normalized, a.v4MarkdownOptions(fsReading))
@@ -326,15 +292,13 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 				}
 			})
 		})
-
-		// Bottom status bar with actions: 重新导入 / 手动导入 / 复制正文
 		a.userProfileFooterBar(c, p)
 	})
 }
 
 func (a *App) userProfileFooterBar(c *ui.Context, p userProfile) {
 	s := &a.userProfiles
-	automatic := "尝试导入"
+	automatic, automaticLabel := "尝试导入", "从"+p.Name+"导入画像"
 	if p.Document != nil || p.Status == "failed" {
 		automatic = "重新导入"
 	}
@@ -342,21 +306,15 @@ func (a *App) userProfileFooterBar(c *ui.Context, p userProfile) {
 		automatic = "结果待确认"
 	}
 	if p.Working() {
-		automatic = "停止导入"
+		automatic, automaticLabel = "停止导入", "停止从"+p.Name+"导入画像"
 	}
 	if p.SaveUnknown {
 		automatic = "核对保存结果"
 	}
-	automaticLabel := "从" + p.Name + "导入画像"
-	if p.Working() {
-		automaticLabel = "停止从" + p.Name + "导入画像"
-	}
 	if p.Status == "saving" {
-		automatic = "保存中…"
-		automaticLabel = "保存" + p.Name + "画像"
+		automatic, automaticLabel = "保存中…", "保存"+p.Name+"画像"
 	}
-
-	appFooter(c, "用户画像操作栏").Padding(0, sp6).Gap(sp2).Children(func() {
+	kitui.PaneFooter(c, &tok.Tokens, "用户画像操作栏", func() {
 		homeText(c, "独立来源 · 仅作个人参考", homeMeta)
 		ui.Spacer(c)
 		if time.Now().Before(s.CopyUntil) {
@@ -364,11 +322,12 @@ func (a *App) userProfileFooterBar(c *ui.Context, p userProfile) {
 		}
 		if p.CanGenerate || p.SaveUnknown || p.Working() || p.Status == "unknown" {
 			onAuto := func() {
-				if p.Working() {
+				switch {
+				case p.Working():
 					a.userProfileAction(p, "cancel", "")
-				} else if p.SaveUnknown {
+				case p.SaveUnknown:
 					a.userProfileAction(p, "reconcile", "")
-				} else {
+				default:
 					a.userProfileAction(p, "generate", "")
 				}
 			}
@@ -384,15 +343,13 @@ func (a *App) userProfileFooterBar(c *ui.Context, p userProfile) {
 		if s.Gateway && p.Document != nil {
 			kitui.DangerOutlineButton(c, &tok.Tokens, "删除画像", false, func() { s.DeleteOpen = true }).Disabled(s.Busy || p.Working())
 		}
-
 		kitui.OutlineButton(c, &tok.Tokens, "复制正文", kitui.IconCopy, func() {
 			if body, ok := reading.ProfileCopy(s.Body); ok {
 				c.WriteClipboard(body)
 			}
-			s.Copied = "正文"
-			s.CopyUntil = time.Now().Add(3 * time.Second)
+			s.Copied, s.CopyUntil = "正文", time.Now().Add(3*time.Second)
 		}).Disabled(s.Body == "")
-	})
+	}).Padding(0, sp6)
 	if s.DeleteOpen {
 		kitui.Dialog(c, &tok.Tokens, &s.DeleteOpen, kitui.DialogOptions{
 			Key: "profile-delete-" + p.ID, Title: "删除此来源的画像？", Danger: true,
@@ -400,7 +357,6 @@ func (a *App) userProfileFooterBar(c *ui.Context, p userProfile) {
 			OnConfirm: func() { s.DeleteOpen = false; a.userProfileAction(p, "delete", "") },
 		})
 	}
-
 }
 
 func (a *App) userProfileImportDialog(c *ui.Context) {
@@ -415,18 +371,12 @@ func (a *App) userProfileImportDialog(c *ui.Context) {
 		}
 	}
 	kitui.Dialog(c, &tok.Tokens, &s.Open, kitui.DialogOptions{
-		Key:             "user-profile-import-" + s.DraftSource,
-		Title:           "手动导入 " + source.Name + " 用户画像",
-		Width:           kitui.DialogLarge,
-		ScrollBody:      true,
-		Hint:            "支持直接粘贴任意 Markdown 正文，保留原文不做改写",
-		CancelText:      "取消",
-		CancelDisabled:  s.Busy,
-		ConfirmText:     "保存画像",
-		ConfirmDisabled: s.Busy || strings.TrimSpace(s.Draft) == "" || len(s.Draft) > 256*1024 || source.ID == "",
-		Leading: func() {
-			agentLogo(c, agentBrandIconFor(source.Kind, source.Name), 22)
-		},
+		Key: "user-profile-import-" + s.DraftSource, Title: "手动导入 " + source.Name + " 用户画像",
+		Width: kitui.DialogLarge, ScrollBody: true,
+		Hint:       "支持直接粘贴任意 Markdown 正文，保留原文不做改写",
+		CancelText: "取消", CancelDisabled: s.Busy,
+		ConfirmText: "保存画像", ConfirmDisabled: s.Busy || strings.TrimSpace(s.Draft) == "" || len(s.Draft) > 256*1024 || source.ID == "",
+		Leading: func() { agentLogo(c, agentBrandIconFor(source.Kind, source.Name), 22) },
 		Body: func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 				homeText(c, "先将提示词发给 "+source.Name+"，再把返回的 Markdown 粘贴到下方：", homeBody).Grow(1).MinWidth(0)
@@ -440,8 +390,6 @@ func (a *App) userProfileImportDialog(c *ui.Context) {
 				homeText(c, s.Message, homeMeta).TextColor(tok.Danger)
 			}
 		},
-		OnConfirm: func() {
-			a.userProfileAction(source, "import", s.Draft)
-		},
+		OnConfirm: func() { a.userProfileAction(source, "import", s.Draft) },
 	})
 }

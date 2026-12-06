@@ -138,24 +138,17 @@ func (a *App) overviewNavigation(c *ui.Context) {
 			})
 		})
 		// Paint-only AnimatePose indicator slides at 120Hz without rebuilding App.View.
-		sbBox := sb.Bounds()
-		itemBox := activeItem.Bounds()
-		hasActive := itemBox.H > 0 && sbBox.H > 0 && selected != "设置"
-		targetY := a.overviewState.LastNavIndY
-		fade := float32(1)
-		if hasActive {
-			targetY = itemBox.Y - sbBox.Y
-			a.overviewState.LastNavIndY = targetY
-			if targetY+itemBox.H >= 0 && targetY <= sbBox.H {
-				fade = 0
-			}
-		}
-		if itemBox.H > 0 {
-			ind.Height(itemBox.H)
-		}
 		// Critically damped vertical slide (Bounce: 0) prevents 176px Overview<->Project
 		// indicator jumps from overshooting/bouncing on the first switch.
-		ind.AnimatePose(ui.Pose{Y: targetY, Scale: 1, Fade: fade}, ui.Animation{Spring: ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0}})
+		active := activeItem
+		if selected == "设置" {
+			active = ui.Element{}
+		}
+		navSlide := ui.Animation{Spring: ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0}}
+		kitui.SyncSpringIndicatorWithOptions(c, ind, sb, active, &a.overviewState.LastNavIndY, kitui.SpringIndicatorOptions{
+			ClipToHost: true,
+			Animation:  &navSlide,
+		})
 
 		ui.Toolbar(c, func() {
 			on := a.page == "设置" && a.settingsOrigin == nil

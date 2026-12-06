@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 	"time"
 
@@ -13,16 +12,14 @@ import (
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 const forgottenPageLimit = 30
 
 func isForgottenRouteUnsupported(err error) bool {
 	var apiErr *api.APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.IsNotFound() || apiErr.IsUnsupportedCapability()
-	}
-	return false
+	return errors.As(err, &apiErr) && (apiErr.IsNotFound() || apiErr.IsUnsupportedCapability())
 }
 
 func forgottenItemFromAPI(dataset string, row api.ForgottenMemory) Item {
@@ -57,11 +54,9 @@ func (a *App) loadForgottenMemories(s *pane, silent bool) {
 	projectID, dataset := p.ID, p.Dataset
 	go func() {
 		defer cancel()
-		client, err := newAppAPIClient(control)
-		var page api.ForgottenMemoriesPage
-		if err == nil {
-			page, err = client.ListForgottenMemories(ctx, projectID, api.ForgottenMemoriesOptions{Limit: forgottenPageLimit})
-		}
+		page, err := withAPIClient(control, func(cl *api.Client) (api.ForgottenMemoriesPage, error) {
+			return cl.ListForgottenMemories(ctx, projectID, api.ForgottenMemoriesOptions{Limit: forgottenPageLimit})
+		})
 		update(func() {
 			if a.epoch != epoch || a.authEpoch != authEpoch || s.request != request {
 				return
@@ -135,11 +130,9 @@ func (a *App) appendForgottenMemories(s *pane) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		client, err := newAppAPIClient(control)
-		var page api.ForgottenMemoriesPage
-		if err == nil {
-			page, err = client.ListForgottenMemories(ctx, projectID, api.ForgottenMemoriesOptions{Limit: forgottenPageLimit, Cursor: cursor})
-		}
+		page, err := withAPIClient(control, func(cl *api.Client) (api.ForgottenMemoriesPage, error) {
+			return cl.ListForgottenMemories(ctx, projectID, api.ForgottenMemoriesOptions{Limit: forgottenPageLimit, Cursor: cursor})
+		})
 		update(func() {
 			if a.epoch != epoch || a.authEpoch != authEpoch || s.request != request {
 				return
@@ -186,15 +179,13 @@ func (a *App) selectForgottenMemory(s *pane, item Item) {
 		return
 	}
 	ctx, cancel, readReq, epoch, authEpoch := a.beginPaneRead(s, 20*time.Second)
-	s.Reading = true
 	dataset, docID := selected.Dataset, selected.ID
+	s.Reading = true
 	go func() {
 		defer cancel()
-		client, err := newAppAPIClient(control)
-		var body api.DocumentBody
-		if err == nil {
-			body, err = client.GetKnowledgeDocumentBody(ctx, dataset, docID)
-		}
+		body, err := withAPIClient(control, func(cl *api.Client) (api.DocumentBody, error) {
+			return cl.GetKnowledgeDocumentBody(ctx, dataset, docID)
+		})
 		update(func() {
 			if a.epoch != epoch || a.authEpoch != authEpoch || s.readRequest != readReq {
 				return
@@ -246,10 +237,9 @@ func (a *App) restoreForgottenMemory(s *pane, target Item) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		client, err := newAppAPIClient(control)
-		if err == nil {
-			_, err = client.RestoreForgottenMemory(ctx, projectID, target.ID)
-		}
+		_, err := withAPIClient(control, func(cl *api.Client) (api.RestoreForgottenMemoryResponse, error) {
+			return cl.RestoreForgottenMemory(ctx, projectID, target.ID)
+		})
 		a.Update(func() {
 			if gen != a.projectUI.RestoreGeneration {
 				return
@@ -269,23 +259,18 @@ func (a *App) restoreForgottenMemory(s *pane, target Item) {
 			cur, hasCur := a.current()
 			sameProject := hasCur && a.page == "知识" && cur.ID == projectID && a.project == projectIdx
 			if s != nil {
-				kept := make([]Item, 0, len(s.Items))
-				for _, row := range s.Items {
-					if row.ID != target.ID {
-						kept = append(kept, row)
-					}
-				}
-				s.Items = kept
+				selectedWasTarget := s.Selected != nil && s.Selected.ID == target.ID
+				s.Items, _ = spliceDeletedItem(s.Items, target)
 				if sameProject && a.kind == "遗忘盒子" {
-					if s.Selected != nil && s.Selected.ID == target.ID {
+					if selectedWasTarget {
 						s.Selected = nil
-						if len(kept) > 0 {
-							a.selectForgottenMemory(s, kept[0])
+						if len(s.Items) > 0 {
+							a.selectForgottenMemory(s, s.Items[0])
 						}
 					}
 					a.loadForgottenMemories(s, true)
 				} else {
-					if s.Selected != nil && s.Selected.ID == target.ID {
+					if selectedWasTarget {
 						s.Selected = nil
 					}
 					s.Loaded, s.ForgottenNextCursor, s.More = false, "", false
@@ -310,21 +295,90 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 	if s.More && s.Loaded && !s.Loading && !s.ForgottenAppending && s.ListScroll.MaxY > 0 && s.ListScroll.Y >= s.ListScroll.MaxY-160 {
 		a.appendForgottenMemories(s)
 	}
-	readingSplit(c, "project-reading-split", &a.layout.ProjectListWidth, func() {
-		ui.Column(c.Key("forgotten-list-pane")).Fill().Background(tok.Bg).Children(func() {
-			a.projectNavigation(c)
-			ui.Column(c.Key("forgotten-list-body")).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				ui.Row(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).AlignItems(ui.Center).Shrink(0).Children(func() {
-					homeText(c, "已被新结论替代的旧记忆", homeMeta).SingleLine().MinWidth(0)
-					ui.Spacer(c)
-					kitui.RefreshAction(c, &tok.Tokens, "刷新遗忘盒子", func() { a.loadForgottenMemories(s, false) })
-				})
-				renderReadingErrorRow(c, s.Error, "重试读取", func() { a.loadForgottenMemories(s, false) })
-				ui.Column(c.Key("forgotten-list-viewport")).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() { a.forgottenList(c, s) })
+	opts := kitui.ReadingPaneOptions{
+		Key:         "project-reading-split",
+		ListWidth:   &a.layout.ProjectListWidth,
+		ListPaneKey: "forgotten-list-pane",
+		ListHeader:  func() { a.projectNavigation(c) },
+		ListToolbar: func() {
+			ui.Row(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).AlignItems(ui.Center).Shrink(0).Children(func() {
+				homeText(c, "已被新结论替代的旧记忆", homeMeta).SingleLine().MinWidth(0)
+				ui.Spacer(c)
+				kitui.RefreshAction(c, &tok.Tokens, "刷新遗忘盒子", func() { a.loadForgottenMemories(s, false) })
 			})
-			renderReadingCountFooter(c, "遗忘盒子加载状态", len(s.Items), len(s.Items), s.Loaded, s.More, s.Error != "", true)
+			renderReadingErrorRow(c, s.Error, "重试读取", func() { a.loadForgottenMemories(s, false) })
+		},
+		ListBody:        func() { a.forgottenList(c, s) },
+		ListFooterLabel: "遗忘盒子加载状态",
+		ListFooter: func() {
+			readingCountFooterContent(c, len(s.Items), len(s.Items), s.Loaded, s.More, s.Error != "", true)
+		},
+		DetailPaneKey:     "forgotten-detail-panel",
+		DetailFooterLabel: "遗忘盒子阅读栏",
+	}
+	if s.Selected == nil {
+		opts.DetailFooter = func() { homeText(c, "只读查看 · 可随时恢复", homeMeta) }
+		switch {
+		case !s.Loaded && s.Loading && s.Error == "":
+		case s.Loaded && len(s.Items) == 0 && s.Error == "":
+			opts.DetailEmpty, opts.DetailEmptyTitle, opts.DetailEmptyHint = true, "遗忘盒子为空", "被新结论完整替代的旧记忆会收纳在这里，随时可查阅或恢复。"
+		default:
+			opts.DetailEmpty, opts.DetailEmptyTitle, opts.DetailEmptyHint = true, "选择一条已遗忘记忆", s.Error
+		}
+		kitui.SplitReadingShell(c, &tok.Tokens, opts)
+		return
+	}
+	i := s.Selected
+	key, scroll := i.Key(), projectDetailScroll(s, i.Key())
+	opts.DetailHeaderKey = "forgotten-detail-header"
+	opts.DetailHeaderBorder = scroll.Y > 2
+	opts.DetailHeader = func() {
+		detailToolbarRow(c, "遗忘盒子内容工具栏", func() {
+			v4CategoryChip(c, "已遗忘")
+			if p, ok := a.current(); ok && p.Name != "" {
+				homeText(c, p.Name, homeBody).SingleLine()
+			}
+			if i.SourceDocument != "" {
+				homeText(c, "· 已被新结论替代", homeMeta).SingleLine().MinWidth(0)
+			}
+			ui.Spacer(c)
+			if a.Config.ProjectControl != nil {
+				kitui.SmallPrimaryButton(c, &tok.Tokens, "恢复记忆", func() {
+					itemCopy := *i
+					a.projectUI.RestoreTarget, a.projectUI.RestoreError = &itemCopy, ""
+				}).Label("恢复已遗忘记忆").Disabled(a.projectUI.RestoreBusy)
+			}
 		})
-	}, func() { a.forgottenDetail(c, s) })
+		homeText(c, i.Title, homeHeading).FontSize(fsTitle).LineHeight(1.35).MinWidth(0).MaxLines(4)
+	}
+	opts.DetailLoading = s.Reading && !i.BodyLoaded
+	opts.DetailScrollKey = "forgotten-detail-scroll-" + key
+	opts.DetailScroll = scroll
+	opts.DetailBody = func() {
+		if i.BodyLoaded && strings.TrimSpace(i.Body) != "" {
+			markdown.View(c.Key("forgotten-body-"+key), i.Body, a.v4MarkdownOptions(fsReading))
+		} else {
+			ui.Text(c, "该记忆已被新结论替代，当前仅展示标题与替代关系。恢复后将重新生效，并可在「记忆」中查看完整正文。").
+				Font(fontUI).FontSize(fsReading).FontWeight(400).LineHeight(1.8).TextColor(tok.Text2)
+		}
+		ui.Column(c).FillWidth().Margin(sp4, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp4, 0, 0, 0).Gap(sp2).Children(func() {
+			kitui.KVRow(c, &tok.Tokens, "记忆标识", i.ID, true, nil)
+			if i.SourceDocument != "" {
+				kitui.KVRow(c, &tok.Tokens, "替代记忆", i.SourceDocument, true, nil)
+			}
+		})
+	}
+	_, canCopy := reading.CopyBody(i.Body, i.BodyLoaded && strings.TrimSpace(i.Body) != "", false)
+	opts.DetailFooter = func() {
+		a.detailCopyFooterContent(c, "只读 · 已停止参与自动召回", canCopy, true, func() {
+			if s.Selected != nil && s.Selected.Key() == i.Key() {
+				c.WriteClipboard(s.Selected.Body)
+				a.copyFeedback("正文")
+			}
+		})
+	}
+	kitui.SplitReadingShell(c, &tok.Tokens, opts)
+	a.forgottenRestoreDialog(c, s, *i)
 }
 
 func (a *App) forgottenList(c *ui.Context, s *pane) {
@@ -332,92 +386,25 @@ func (a *App) forgottenList(c *ui.Context, s *pane) {
 		ListKey: "forgotten-list-" + a.routeKey(), ThemeKey: "forgotten-list-content",
 		ListLabel: "遗忘盒子列表", EmptyKey: "forgotten-empty", EmptyTitle: "暂无已遗忘记忆", Gap: sp1,
 		RenderSkeleton: func() {
-			ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Gap(sp1).Label("正在读取遗忘盒子…").Children(func() { kitui.SkeletonGroup(c, &tok.Tokens, 4, 2, false, false) })
+			ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Label("正在读取遗忘盒子…").Children(func() {
+				kitui.SkeletonGroup(c, &tok.Tokens, 4, 2, false, false)
+			})
 		},
 		RowLabel: func(n int) string { return s.Items[n].Title },
 		RenderRow: func(n int) {
 			i := s.Items[n]
-			ui.Column(c.Key("fitem-" + i.Key())).FillWidth().MinWidth(0).Padding(sp3).Gap(sp2).Children(func() {
-				kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 500, 1.5, tok.Text1).MaxLines(2)
-				ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
+			kitui.MetaListCard(c, &tok.Tokens, kitui.MetaListCardOptions{
+				Key:       "fitem-" + i.Key(),
+				TitleSlot: func() { kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 500, 1.5, tok.Text1).MaxLines(2) },
+				Badges: func() {
 					v4CategoryChip(c, "已遗忘")
 					if i.SourceDocument != "" {
 						homeText(c, "已被新结论替代", homeMeta).SingleLine().MinWidth(0)
 					}
-				})
+				},
 			})
 		},
 		OnSelect: func(n int) { a.projectUI.InfoOpen = false; a.selectForgottenMemory(s, s.Items[n]) },
-	})
-}
-
-func (a *App) forgottenDetail(c *ui.Context, s *pane) {
-	ui.Column(c.Key("forgotten-detail-panel")).Grow(1).MinWidth(0).MinHeight(0).Background(tok.Bg).Children(func() {
-		if s.Selected == nil {
-			switch {
-			case !s.Loaded && s.Loading && s.Error == "":
-				ui.Column(c).Grow(1).MinHeight(0).FillWidth()
-			case s.Loaded && len(s.Items) == 0 && s.Error == "":
-				kitui.EmptyState(c, &tok.Tokens, "forgotten-reader-empty", "遗忘盒子为空", "被新结论完整替代的旧记忆会收纳在这里，随时可查阅或恢复。")
-			default:
-				kitui.EmptyState(c, &tok.Tokens, "forgotten-reader-select", "选择一条已遗忘记忆", s.Error)
-			}
-			appFooter(c, "遗忘盒子阅读栏").Padding(0, sp6).Children(func() { homeText(c, "只读查看 · 可随时恢复", homeMeta) })
-			return
-		}
-		i := s.Selected
-		key, scroll := i.Key(), projectDetailScroll(s, i.Key())
-		detailHeaderContainer(c, "forgotten-detail-header", scroll.Y > 2, func() {
-			detailToolbarRow(c, "遗忘盒子内容工具栏", func() {
-				v4CategoryChip(c, "已遗忘")
-				if p, ok := a.current(); ok && p.Name != "" {
-					homeText(c, p.Name, homeBody).SingleLine()
-				}
-				if i.SourceDocument != "" {
-					homeText(c, "· 已被新结论替代", homeMeta).SingleLine().MinWidth(0)
-				}
-				ui.Spacer(c)
-				if a.Config.ProjectControl != nil {
-					kitui.SmallPrimaryButton(c, &tok.Tokens, "恢复记忆", func() {
-						itemCopy := *i
-						a.projectUI.RestoreTarget, a.projectUI.RestoreError = &itemCopy, ""
-					}).Label("恢复已遗忘记忆").Disabled(a.projectUI.RestoreBusy)
-				}
-			})
-			homeText(c, i.Title, homeHeading).FontSize(fsTitle).LineHeight(1.35).MinWidth(0).MaxLines(4)
-		})
-		ui.Column(c.Key("forgotten-detail-body")).Grow(1).MinHeight(0).FillWidth().Children(func() {
-			if s.Reading && !i.BodyLoaded {
-				renderDetailSkeleton(c)
-				return
-			}
-			detailScrollBody(c, "forgotten-detail-scroll-"+key, scroll, sp3, func() {
-				if i.BodyLoaded && strings.TrimSpace(i.Body) != "" {
-					markdown.View(c.Key("forgotten-body-"+key), i.Body, a.v4MarkdownOptions(fsReading))
-				} else {
-					ui.Text(c, "该记忆已被新结论替代，当前仅展示标题与替代关系。恢复后将重新生效，并可在「记忆」中查看完整正文。").
-						Font(fontUI).FontSize(fsReading).FontWeight(400).LineHeight(1.8).TextColor(tok.Text2)
-				}
-				a.forgottenSupersededNote(c, *i)
-			})
-		})
-		_, canCopy := reading.CopyBody(i.Body, i.BodyLoaded && strings.TrimSpace(i.Body) != "", false)
-		a.renderDetailCopyFooter(c, "遗忘盒子阅读栏", "只读 · 已停止参与自动召回", canCopy, true, func() {
-			if s.Selected != nil && s.Selected.Key() == i.Key() {
-				c.WriteClipboard(s.Selected.Body)
-				a.copyFeedback("正文")
-			}
-		})
-		a.forgottenRestoreDialog(c, s, *i)
-	})
-}
-
-func (a *App) forgottenSupersededNote(c *ui.Context, i Item) {
-	ui.Column(c).FillWidth().Margin(sp4, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp4, 0, 0, 0).Gap(sp2).Children(func() {
-		kitui.KVRow(c, &tok.Tokens, "记忆标识", i.ID, true, nil)
-		if i.SourceDocument != "" {
-			kitui.KVRow(c, &tok.Tokens, "替代记忆", i.SourceDocument, true, nil)
-		}
 	})
 }
 

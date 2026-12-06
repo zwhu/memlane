@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	kitui "github.com/zwhu/memlane/kit/ui"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 type SessionHistoryPage struct {
@@ -28,6 +28,13 @@ type SessionHistoryPage struct {
 	TraceMore   bool              `json:"trace_more"`
 	ParentLabel string            `json:"parent_label,omitempty"`
 	Subagents   []rawSessionEntry `json:"subagents,omitempty"`
+}
+
+func orDefault(v, fallback string) string {
+	if v != "" {
+		return v
+	}
+	return fallback
 }
 
 func sessionPageBody(d SessionDetail) string {
@@ -77,21 +84,13 @@ func mergeSessionHistoryMeta(item *Item, page SessionHistoryPage, refreshChildre
 		sess := page.Session
 		if prev := item.Session; prev != nil {
 			sess.IsSubagent = sess.IsSubagent || prev.IsSubagent
-			if sess.ParentSessionID == "" {
-				sess.ParentSessionID = prev.ParentSessionID
-			}
-			if sess.SubagentRole == "" {
-				sess.SubagentRole = prev.SubagentRole
-			}
+			sess.ParentSessionID = orDefault(sess.ParentSessionID, prev.ParentSessionID)
+			sess.SubagentRole = orDefault(sess.SubagentRole, prev.SubagentRole)
 			if sess.NestingDepth == 0 {
 				sess.NestingDepth = prev.NestingDepth
 			}
-			if sess.Agent == "" {
-				sess.Agent = prev.Agent
-			}
-			if sess.AgentKind == "" {
-				sess.AgentKind = prev.AgentKind
-			}
+			sess.Agent = orDefault(sess.Agent, prev.Agent)
+			sess.AgentKind = orDefault(sess.AgentKind, prev.AgentKind)
 		}
 		item.Session = &sess
 	}
@@ -111,18 +110,8 @@ func sessionHistoryUnavailable(reason string) string {
 }
 
 func sessionItemFromHistoryPage(item Item, page SessionHistoryPage) (Item, *SessionHistoryPage) {
-	if page.Dataset != "" {
-		item.Dataset = page.Dataset
-	}
-	if page.ID != "" {
-		item.ID = page.ID
-	}
-	if item.Kind == "" {
-		item.Kind = "会话"
-	}
-	if page.Updated != "" {
-		item.Date = page.Updated
-	}
+	item.Dataset, item.ID = orDefault(page.Dataset, item.Dataset), orDefault(page.ID, item.ID)
+	item.Kind, item.Date = orDefault(item.Kind, "会话"), orDefault(page.Updated, item.Date)
 	mergeSessionHistoryMeta(&item, page, true)
 	item.Detail, item.Body, item.ReadingState = &page.SessionDetail, sessionPageBody(page.SessionDetail), "ready"
 	if page.HistoryAvailable != nil && !*page.HistoryAvailable {
@@ -155,9 +144,9 @@ func fetchSessionHistoryPage(ctx context.Context, control ProjectControlClient, 
 }
 
 func (c Client) sessionHistory(ctx context.Context, item Item, qa, trace int) (SessionHistoryPage, error) {
-	control, ok := c.controlClient()
-	if !ok {
-		return SessionHistoryPage{}, fmt.Errorf("本地网关尚未配置")
+	control, err := c.controlClientOrErr()
+	if err != nil {
+		return SessionHistoryPage{}, err
 	}
 	return control.rawSessionHistory(ctx, item, qa, trace)
 }
@@ -288,7 +277,7 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 	fence := a.captureReadFence(s, "")
 	s.Reading, s.Error = true, ""
 	control, hasControl := a.accessClient()
-	var historyCursor string
+	historyCursor := ""
 	if s.SourcePage != nil && (qa > 0 || trace > 0) {
 		historyCursor = s.SourcePage.HistoryCursor
 	}
@@ -375,8 +364,7 @@ func (a *App) openSourceRecord(origin *pane, knowledge, session Item, page *Sess
 	s := a.state()
 	cancelPaneRead(s)
 	s.readRequest++
-	s.SourceReturn, s.History = location, []Item{knowledge}
-	s.SubagentParent, s.SubagentParentPage = nil, nil
+	s.SourceReturn, s.History, s.SubagentParent, s.SubagentParentPage = location, []Item{knowledge}, nil, nil
 	s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents = &session, page, subagentDefaultTools(session, page), false
 	s.Reading, s.Error = false, ""
 	if !containsReadingItem(s.Items, session.Key()) {
@@ -392,15 +380,17 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 	if s == nil || parent.Session == nil || parent.SubagentsLoading || a.Update == nil || !ok || !hasControl || p.ID == "" {
 		return
 	}
-	setLoading := func(target *Item) {
-		if target != nil && target.Key() == parent.Key() {
-			target.SubagentsLoading = true
+	forEachPaneMatch := func(fn func(*Item)) {
+		if s.Selected != nil && s.Selected.Key() == parent.Key() {
+			fn(s.Selected)
+		}
+		for idx := range s.Items {
+			if s.Items[idx].Key() == parent.Key() {
+				fn(&s.Items[idx])
+			}
 		}
 	}
-	setLoading(s.Selected)
-	for idx := range s.Items {
-		setLoading(&s.Items[idx])
-	}
+	forEachPaneMatch(func(t *Item) { t.SubagentsLoading = true })
 	fence := a.captureReadFence(s, "")
 	cursor, parentTitle, userID, agentID := parent.SubagentsNextCursor, sessionReadableParentTitle(parent), parent.Session.User, ""
 	if parent.Session.ArchiveBacked {
@@ -418,10 +408,10 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 			if !fence.valid(a, s) {
 				return
 			}
-			applyTarget := func(target *Item) {
-				if target == nil || target.Key() != parent.Key() {
-					return
-				}
+			if err != nil {
+				s.Error = settings.ControlUserError(err)
+			}
+			forEachPaneMatch(func(target *Item) {
 				target.SubagentsLoading = false
 				if err != nil {
 					if readingUnavailable(err) {
@@ -436,8 +426,7 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 				}
 				children := make([]Item, 0, len(resp.Items))
 				for _, raw := range resp.Items {
-					entry := rawSessionFromAPI(raw)
-					if entry.ID != "" {
+					if entry := rawSessionFromAPI(raw); entry.ID != "" {
 						child := rawSessionEntryToItem(parent.Dataset, entry, true)
 						child.ParentTitle = parentTitle
 						children = append(children, child)
@@ -447,14 +436,7 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 				target.SubagentTotalCount = max(target.SubagentTotalCount, len(target.Subagents))
 				target.Subagents, _ = reading.EnforceSlidingWindowDir(target.Subagents, true)
 				target.SubagentsHasMore, target.SubagentsNextCursor = resp.HasMore, resp.NextCursor
-			}
-			if err != nil {
-				s.Error = settings.ControlUserError(err)
-			}
-			applyTarget(s.Selected)
-			for idx := range s.Items {
-				applyTarget(&s.Items[idx])
-			}
+			})
 			if err != nil && readingUnavailable(err) {
 				a.handleReadingFailure(parent, err)
 			}
@@ -527,10 +509,7 @@ func accentContextBackButton(c *ui.Context, key, bgKey, label string, onClick fu
 
 func (a *App) sourceContext(c *ui.Context, s *pane) {
 	origin := s.History[len(s.History)-1]
-	summary := kitui.StripInlineBackticks(knowledgePreview(overviewReadingTitle(origin)))
-	if summary == "" {
-		summary = projectDisplayTitle(origin)
-	}
+	summary := orDefault(kitui.StripInlineBackticks(knowledgePreview(overviewReadingTitle(origin))), projectDisplayTitle(origin))
 	ui.Column(c).FillWidth().Padding(sp3, sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			accentContextBackButton(c, "source-return-btn", "src-back-bg", "返回来源记忆", func() { a.returnFromSource(s) })
@@ -557,21 +536,15 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 	if !hasSubs {
 		s.SessionSubagents = false
 	}
-	selected := 0
-	if hasSubs && s.SessionSubagents {
-		selected = 2
-	} else if s.SessionTools {
-		selected = 1
-	}
-	labels := []string{"问答", "工具记录"}
+	selected, labels := 0, []string{"问答", "工具记录"}
 	if hasSubs {
 		labels = append(labels, fmt.Sprintf("子会话 (%d)", subagentTotal))
 	}
 	statusText := fmt.Sprintf("问答 · 已加载 %d / %d", len(page.QAs), page.Count)
 	if hasSubs && s.SessionSubagents {
-		statusText = fmt.Sprintf("共 %d 个关联子会话", subagentTotal)
+		selected, statusText = 2, fmt.Sprintf("共 %d 个关联子会话", subagentTotal)
 	} else if s.SessionTools {
-		statusText = fmt.Sprintf("工具记录 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
+		selected, statusText = 1, fmt.Sprintf("工具记录 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
 	}
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp3).Margin(sp1, 0, sp1, 0).Children(func() {
 		kitui.Segmented(c, &tok.Tokens, "session-content-type", "会话内容类型", &selected, labels, func() {

@@ -2,13 +2,13 @@ package app
 
 import (
 	"fmt"
-	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 type commonKnowledgePageState struct {
@@ -29,7 +29,7 @@ func resetCommonPagination(s *pane) {
 func (a *App) beginCommonDraft(item *Item) {
 	e := &a.commonEdit
 	a.projectUI.InfoOpen = false
-	if commonHasDraft(*e) || e.Busy {
+	if e.HasDraft() || e.Busy {
 		e.Open = true
 		return
 	}
@@ -62,20 +62,6 @@ func (a *App) discardCommonDraft() {
 	a.commonGeneration++
 	a.commonEdit = commonEditorState{Generation: a.commonGeneration, Category: cat}
 	a.commonPage = commonKnowledgePageState{}
-}
-
-func (a *App) commonListHeader(c *ui.Context) {
-	s, e := a.state(), &a.commonEdit
-	listPaneHeader(c, "通用记忆列表头部", "记忆库", func() {
-		label, icon := "新增通用记忆", kitui.IconPlus
-		if commonHasDraft(*e) {
-			label, icon = "继续草稿", nil
-		}
-		p, ok := a.current()
-		kitui.SmallButton(c, &tok.Tokens, label, icon, func() { a.beginCommonDraft(nil) }).
-			Disabled(a.Config.ProjectControl == nil || !ok || p.Dataset == "")
-		kitui.RefreshAction(c, &tok.Tokens, "刷新通用记忆", func() { resetCommonPagination(s); a.load(s) })
-	})
 }
 
 func (a *App) commonFilterBar(c *ui.Context) {
@@ -116,20 +102,30 @@ func (a *App) commonFilterBar(c *ui.Context) {
 
 func (a *App) commonKnowledgePage(c *ui.Context) {
 	s, e := a.state(), &a.commonEdit
-	readingSplit(c, "common-reading-split", &a.layout.CommonListWidth, func() {
-		ui.Column(c.Key("common-list-pane")).Fill().Background(tok.Bg).Children(func() {
-			a.commonListHeader(c)
+	kitui.SplitReadingShell(c, &tok.Tokens, kitui.ReadingPaneOptions{
+		Key:             "common-reading-split",
+		ListWidth:       &a.layout.CommonListWidth,
+		ListPaneKey:     "common-list-pane",
+		ListHeaderLabel: "通用记忆列表头部",
+		ListTitle:       "记忆库",
+		ListActions: func() {
+			label, icon := "新增通用记忆", kitui.IconPlus
+			if e.HasDraft() {
+				label, icon = "继续草稿", nil
+			}
+			p, ok := a.current()
+			kitui.SmallButton(c, &tok.Tokens, label, icon, func() { a.beginCommonDraft(nil) }).
+				Disabled(a.Config.ProjectControl == nil || !ok || p.Dataset == "")
+			kitui.RefreshAction(c, &tok.Tokens, "刷新通用记忆", func() { resetCommonPagination(s); a.load(s) })
+		},
+		ListToolbar: func() {
 			ui.Column(c).Shrink(0).Padding(sp3, sp4, sp2, sp4).Gap(sp2).Children(func() {
 				a.commonFilterBar(c)
 				if len(s.Knowledge.RecallFilter) > 0 {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Padding(sp1, 0, 0, 0).Children(func() {
 						ui.Text(c, fmt.Sprintf("本次召回 · %d 条", len(s.Knowledge.RecallFilter))).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Accent).SingleLine()
 						ui.Spacer(c)
-						kitui.SmallButton(c, &tok.Tokens, "显示全部记忆", nil, func() {
-							clearRecallFilter(s)
-							resetCommonPagination(s)
-							a.load(s)
-						})
+						kitui.SmallButton(c, &tok.Tokens, "显示全部记忆", nil, func() { clearRecallFilter(s); resetCommonPagination(s); a.load(s) })
 						kitui.SmallButton(c, &tok.Tokens, "返回动态", nil, func() { a.navigate("总览", 0) })
 					})
 				}
@@ -147,26 +143,24 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 					homeText(c, e.Message, homeMeta).MaxLines(3)
 				}
 			})
-			a.commonKnowledgeList(c, s)
-			appFooter(c, "通用记忆分页栏").Padding(0, sp4).Gap(sp2).Children(func() {
-				homeText(c, projectListStatus(s), homeMeta)
-				ui.Spacer(c)
-				pageNum, prevDisabled := s.CommonPageIndex+1, (s.CommonPageIndex == 0 && !s.CommonHasPrev) || s.Loading
-				kitui.SmallButton(c, &tok.Tokens, "上一页", nil, func() {
-					a.stepCommonKnowledge(s, -1)
-				}).Disabled(prevDisabled)
-				ui.Text(c, fmt.Sprint(pageNum)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
-				kitui.SmallButton(c, &tok.Tokens, "下一页", nil, func() {
-					a.stepCommonKnowledge(s, 1)
-				}).Disabled(!s.More || s.Loading || s.CommonNextCursor == "")
-			})
-		})
-	}, func() {
-		if e.Open {
-			a.commonKnowledgeEditor(c)
-		} else {
-			a.commonKnowledgeReader(c, s)
-		}
+		},
+		ListBody:        func() { a.commonKnowledgeList(c, s) },
+		ListFooterLabel: "通用记忆分页栏",
+		ListFooter: func() {
+			homeText(c, projectListStatus(s), homeMeta)
+			ui.Spacer(c)
+			pageNum, prevDisabled := s.CommonPageIndex+1, (s.CommonPageIndex == 0 && !s.CommonHasPrev) || s.Loading
+			kitui.SmallButton(c, &tok.Tokens, "上一页", nil, func() { a.stepCommonKnowledge(s, -1) }).Disabled(prevDisabled)
+			ui.Text(c, fmt.Sprint(pageNum)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
+			kitui.SmallButton(c, &tok.Tokens, "下一页", nil, func() { a.stepCommonKnowledge(s, 1) }).Disabled(!s.More || s.Loading || s.CommonNextCursor == "")
+		},
+		DetailPane: func() {
+			if e.Open {
+				a.commonKnowledgeEditor(c)
+			} else {
+				a.commonKnowledgeReader(c, s)
+			}
+		},
 	})
 }
 
@@ -221,37 +215,39 @@ func (a *App) commonKnowledgeList(c *ui.Context, s *pane) {
 }
 
 func (a *App) commonListItem(c *ui.Context, s *pane, i Item, index int, selected bool) {
-	col := ui.Column(c.Key("citem-"+i.Key())).FillWidth().MinWidth(0).Padding(12, sp3).Gap(8)
+	col := kitui.MetaListCard(c, &tok.Tokens, kitui.MetaListCardOptions{
+		Key: "citem-" + i.Key(),
+		TitleSlot: func() {
+			preview := commonListPreview(i)
+			switch {
+			case i.ReadingState == "failed":
+				homeText(c, "标题读取失败", homeMeta)
+				kitui.SmallButton(c, &tok.Tokens, "重试读取", nil, func() { a.selectItem(s, i) })
+			case preview == "":
+				ui.Column(c).FillWidth().MinHeight(38).Gap(8).Justify(ui.Center).Children(func() {
+					ui.Box(c).FillWidth().Height(11).Radius(radiusSmall).Background(tok.Fill2)
+					ui.Box(c).Width(180).Height(11).Radius(radiusSmall).Background(tok.Fill1)
+				})
+			default:
+				colText := tok.Text1
+				if !i.BodyLoaded && strings.TrimSpace(i.Preview) == "" {
+					colText = tok.Text2
+				}
+				kitui.InlineMarkdown(c, &tok.Tokens, preview, fsFootnote, 400, 1.55, colText).MaxLines(knowledgePreviewLines)
+			}
+		},
+		Badges: func() {
+			agentLogo(c, recentAgentIcon(i), 16).Shrink(0).Tooltip("来源 Agent：" + sourceAgentName(i))
+			v4CategoryChip(c, commonCategoryLabel(i.CommonCategory)).Shrink(1).MinWidth(0)
+			v4RecallChip(c, i)
+		},
+		Trailing: func() {
+			ui.Text(c, displayDate(i.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
+		},
+	})
 	if index > 0 && !selected && index-1 != s.ListSelection {
 		col.BorderWidth(1, 0, 0, 0).BorderColor(tok.Border)
 	}
-	col.Children(func() {
-		preview := commonListPreview(i)
-		switch {
-		case i.ReadingState == "failed":
-			homeText(c, "标题读取失败", homeMeta)
-			kitui.SmallButton(c, &tok.Tokens, "重试读取", nil, func() { a.selectItem(s, i) })
-		case preview == "":
-			ui.Column(c).FillWidth().MinHeight(38).Gap(8).Justify(ui.Center).Children(func() {
-				ui.Box(c).FillWidth().Height(11).Radius(radiusSmall).Background(tok.Fill2)
-				ui.Box(c).Width(180).Height(11).Radius(radiusSmall).Background(tok.Fill1)
-			})
-		default:
-			colText := tok.Text1
-			if !i.BodyLoaded && strings.TrimSpace(i.Preview) == "" {
-				colText = tok.Text2
-			}
-			kitui.InlineMarkdown(c, &tok.Tokens, preview, fsFootnote, 400, 1.55, colText).MaxLines(knowledgePreviewLines)
-		}
-		ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).Clip().AlignItems(ui.Center).Gap(sp2).Children(func() {
-				agentLogo(c, recentAgentIcon(i), 16).Shrink(0).Tooltip("来源 Agent：" + sourceAgentName(i))
-				v4CategoryChip(c, commonCategoryLabel(i.CommonCategory)).Shrink(1).MinWidth(0)
-				v4RecallChip(c, i)
-			})
-			ui.Text(c, displayDate(i.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
-		})
-	})
 }
 
 func commonEmptyWithAction(c *ui.Context, key, message, hint string, action func()) {
@@ -269,7 +265,7 @@ func (a *App) commonReadActions(c *ui.Context, i Item) {
 	}
 	e := &a.commonEdit
 	label := "编辑"
-	if commonHasDraft(*e) {
+	if e.HasDraft() {
 		label = "继续草稿"
 	}
 	kitui.SmallButton(c, &tok.Tokens, label, nil, func() { a.beginCommonDraft(&i) }).Disabled(e.Busy)
@@ -313,12 +309,14 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 					}
 				})
 			}
-			appFooter(c, "通用记忆阅读栏").Padding(0, sp6).Children(func() { homeText(c, "跨项目参考 · 项目明确约定优先", homeMeta) })
+			kitui.PaneFooter(c, &tok.Tokens, "通用记忆阅读栏", func() { homeText(c, "跨项目参考 · 项目明确约定优先", homeMeta) }).Padding(0, sp6)
 			return
 		}
 		i := *s.Selected
 		if e.Delete != nil && e.Delete.ID == i.ID && e.Delete.Dataset == i.Dataset {
-			a.commonDeletionBanner(c, i)
+			asking := true
+			reading.ConfirmDelete(c, &tok.Tokens, &asking, i.ID, e.Busy,
+				func() { e.Delete = nil }, func() { a.deleteCommonKnowledge(*i.Document) })
 		}
 		scroll := projectDetailScroll(s, i.Key())
 		detailScrollBody(c, "common-detail-"+i.Key(), scroll, sp6, func() {
@@ -352,11 +350,11 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 			if !i.BodyLoaded && s.Reading {
 				kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false)
 			} else if canonical {
-				a.commonMarkdown(c, "common-body-"+i.Key(), parts.Body)
+				markdown.View(c.Key("common-body-"+i.Key()), parts.Body, a.v4MarkdownOptions(fsReading))
 				if parts.Applicability != "" {
 					ui.Column(c).FillWidth().Margin(sp2, 0, 0, 0).Padding(sp4, 0, 0, 0).Gap(sp2).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
 						ui.Text(c, "适用条件").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
-						a.commonMarkdown(c, "common-conditions-"+i.Key(), parts.Applicability)
+						markdown.View(c.Key("common-conditions-"+i.Key()), parts.Applicability, a.v4MarkdownOptions(fsReading))
 					})
 				}
 				if parts.Source != "" {
@@ -366,7 +364,7 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 					})
 				}
 			} else {
-				a.commonMarkdown(c, "common-original-"+i.Key(), itemPresentation(i).VisibleBody)
+				markdown.View(c.Key("common-original-"+i.Key()), itemPresentation(i).VisibleBody, a.v4MarkdownOptions(fsReading))
 			}
 			if i.BodyTruncated {
 				ui.Text(c, "正文超过 8 MiB，已截断显示").FontSize(fsCaption).TextColor(tok.Text3)
@@ -379,22 +377,10 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 	})
 }
 
-func (a *App) commonMarkdown(c *ui.Context, key, body string) {
-	markdown.View(c.Key(key), body, a.v4MarkdownOptions(fsReading))
-}
-
-func (a *App) commonDeletionBanner(c *ui.Context, i Item) {
-	e := &a.commonEdit
-	asking := true
-	reading.ConfirmDelete(c, &tok.Tokens, &asking, i.ID, e.Busy,
-		func() { e.Delete = nil }, func() { a.deleteCommonKnowledge(*i.Document) })
-}
-
 func (a *App) commonKnowledgeEditor(c *ui.Context) {
 	e := &a.commonEdit
 	_, h := c.Size()
-	locked := e.Busy
-	gen := fmt.Sprint(e.Generation)
+	locked, gen := e.Busy, fmt.Sprint(e.Generation)
 	ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Background(tok.Bg).Children(func() {
 		ui.Row(c).Label("通用记忆编辑工具栏").Height(listHeaderH).Shrink(0).Padding(0, sp10).AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
@@ -412,11 +398,7 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 				catDisabled := locked || e.Existing != nil
 				seg := kitui.Segmented(c, &tok.Tokens, "common-edit-category", "记忆分类", &catIdx, []string{"个人偏好", "通用经验"}, func() {
 					if !catDisabled {
-						if catIdx == 0 {
-							e.Draft.Category = "preference"
-						} else {
-							e.Draft.Category = "experience"
-						}
+						e.Draft.Category = []string{"preference", "experience"}[catIdx]
 					}
 				})
 				if catDisabled {
@@ -429,11 +411,17 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 				if len(a.Config.Common) > 1 {
 					homeText(c, "保存到："+e.Target.Name, homeMeta)
 				}
-				ui.Field(c, "标题", func() {
-					ui.TextInput(c.Key("common-draft-title-"+gen), &e.Draft.Title).Label("通用记忆标题").Placeholder("一句话概括这条记忆").FillWidth().Height(36).FontSize(fsBody).Disabled(locked)
+				kitui.FormField(c, &tok.Tokens, kitui.FormFieldOptions{
+					Label: "标题",
+					Control: func() {
+						ui.TextInput(c.Key("common-draft-title-"+gen), &e.Draft.Title).Label("通用记忆标题").Placeholder("一句话概括这条记忆").FillWidth().Height(36).FontSize(fsBody).Disabled(locked)
+					},
 				})
-				ui.Field(c, "正文", func() {
-					ui.TextArea(c.Key("common-draft-body-"+gen), &e.Draft.Body).Label("通用记忆正文").Placeholder("写下可复用的约定或经验，支持 Markdown").FillWidth().Height(min(float32(260), max(float32(180), (h-380)/2))).FontSize(fsReading).Disabled(locked)
+				kitui.FormField(c, &tok.Tokens, kitui.FormFieldOptions{
+					Label: "正文",
+					Control: func() {
+						ui.TextArea(c.Key("common-draft-body-"+gen), &e.Draft.Body).Label("通用记忆正文").Placeholder("写下可复用的约定或经验，支持 Markdown").FillWidth().Height(min(float32(260), max(float32(180), (h-380)/2))).FontSize(fsReading).Disabled(locked)
+					},
 				})
 				ui.Column(c).FillWidth().Padding(sp4, 0, 0, 0).Gap(sp4).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
 					label := "补充适用条件与来源（可选）"
@@ -442,15 +430,22 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 					}
 					kitui.SmallButton(c, &tok.Tokens, label, nil, func() { a.commonPage.Options = !a.commonPage.Options })
 					if a.commonPage.Options {
-						ui.Field(c, "适用条件", func() {
-							ui.TextArea(c.Key("common-draft-applicability-"+gen), &e.Draft.Applicability).Label("通用记忆适用条件").Placeholder("例如：适用于 TypeScript 项目").FillWidth().Height(72).FontSize(fsFootnote).Disabled(locked)
+						kitui.FormField(c, &tok.Tokens, kitui.FormFieldOptions{
+							Label: "适用条件",
+							Control: func() {
+								ui.TextArea(c.Key("common-draft-applicability-"+gen), &e.Draft.Applicability).Label("通用记忆适用条件").Placeholder("例如：适用于 TypeScript 项目").FillWidth().Height(72).FontSize(fsFootnote).Disabled(locked)
+							},
 						})
-						ui.Field(c, "原始来源", func() {
-							ui.TextInput(c.Key("common-draft-source-"+gen), &e.Draft.Source).Label("通用记忆来源").Placeholder("可填写出处、链接或说明").FillWidth().Height(34).FontSize(fsFootnote).Disabled(locked || e.Existing != nil)
-						})
+						helper := ""
 						if e.Existing != nil {
-							homeText(c, "编辑保留创建时的分类与原始来源。", homeMeta)
+							helper = "编辑保留创建时的分类与原始来源。"
 						}
+						kitui.FormField(c, &tok.Tokens, kitui.FormFieldOptions{
+							Label: "原始来源", Helper: helper,
+							Control: func() {
+								ui.TextInput(c.Key("common-draft-source-"+gen), &e.Draft.Source).Label("通用记忆来源").Placeholder("可填写出处、链接或说明").FillWidth().Height(34).FontSize(fsFootnote).Disabled(locked || e.Existing != nil)
+							},
+						})
 					}
 				})
 				if e.Message != "" {
@@ -458,7 +453,7 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 				}
 			})
 		})
-		appFooter(c, "通用记忆编辑栏").Padding(0, sp6).Gap(sp2).Children(func() {
+		kitui.PaneFooter(c, &tok.Tokens, "通用记忆编辑栏", func() {
 			status := "仅保存在当前编辑草稿"
 			if e.Busy {
 				status = "正在保存…"
@@ -468,7 +463,7 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 			kitui.OutlineButton(c, &tok.Tokens, "返回阅读", nil, func() { e.Open = false }).Disabled(e.Busy)
 			_, err := e.Draft.FormatDocument()
 			ui.PrimaryButton(c, "保存").OnClick(a.saveCommonKnowledge).Disabled(e.Busy || err != nil)
-		})
+		}).Padding(0, sp6)
 	})
 	reading.ConfirmDiscard(c, &tok.Tokens, &a.commonPage.Discard, func() {
 		a.commonPage.Discard = false

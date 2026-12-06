@@ -6,13 +6,12 @@ import (
 )
 
 type agentBrandSpec struct {
-	kind    string
-	display string
-	aliases []string
+	kind, display string
+	aliases       []string
 }
 
 var knownAgentBrands = []agentBrandSpec{
-	{kind: "trae_ide", display: "TRAE CN", aliases: []string{"trae_ide", "trae-ide", "trae_cn", "trae-cn", "traecn"}},
+	{kind: "trae_ide", display: "TRAE CN", aliases: []string{"trae_ide", "trae-ide", "trae_cn", "trae-cn", "traecn", "trae ide"}},
 	{kind: "traex", display: "TRAE CLI", aliases: []string{"traex", "trae_cli", "trae-cli", "traecli"}},
 	{kind: "claude_code", display: "Claude Code", aliases: []string{"claude_code", "claude-code", "claudecode", "claude"}},
 	{kind: "codex", display: "Codex", aliases: []string{"codex"}},
@@ -29,7 +28,7 @@ func agentBrandFromKind(raw string) (kind, display string, ok bool) {
 		return "", "", false
 	}
 	for _, spec := range knownAgentBrands {
-		if lower == spec.kind {
+		if lower == spec.kind || lower == strings.ToLower(spec.display) {
 			return spec.kind, spec.display, true
 		}
 		for _, alias := range spec.aliases {
@@ -48,14 +47,8 @@ func agentBrandFromID(raw string) (kind, display string, ok bool) {
 	}
 	for _, spec := range knownAgentBrands {
 		for _, alias := range spec.aliases {
-			if lower == alias {
+			if lower == alias || (strings.HasPrefix(lower, alias) && (lower[len(alias)] == '-' || lower[len(alias)] == '_')) {
 				return spec.kind, spec.display, true
-			}
-			if strings.HasPrefix(lower, alias) {
-				next := lower[len(alias)]
-				if next == '-' || next == '_' {
-					return spec.kind, spec.display, true
-				}
 			}
 		}
 	}
@@ -63,8 +56,7 @@ func agentBrandFromID(raw string) (kind, display string, ok bool) {
 }
 
 func shortenSessionKey(key string) string {
-	r := []rune(key)
-	if len(r) > 18 {
+	if r := []rune(key); len(r) > 18 {
 		return string(r[:8]) + "…" + string(r[len(r)-8:])
 	}
 	return key
@@ -73,45 +65,21 @@ func shortenSessionKey(key string) string {
 // Stable host identity is separate from the first captured question. A paused
 // capture may first see a much later turn, and the official detail is a tail.
 func sessionIdentity(id string) string {
-	var host, key string
 	lowerID := strings.ToLower(id)
-	switch {
-	case strings.HasPrefix(lowerID, "antigravity-"), strings.HasPrefix(lowerID, "agy-"):
-		host, key = "Agy", id
-	case strings.HasPrefix(lowerID, "gemini-"):
-		host, key = "Gemini", id
-	case strings.HasPrefix(lowerID, "trae_ide-"):
-		host, key = "TRAE CN", id
-	case strings.HasPrefix(lowerID, "traex-"):
-		host, key = "TRAE CLI", id
-	case strings.HasPrefix(lowerID, "pi-"):
-		host, key = "pi", id
-	case strings.HasPrefix(lowerID, "opencode-"):
-		host, key = "opencode", id
-	default:
-		var ok bool
-		host, key, ok = strings.Cut(id, "_")
-		if !ok {
-			host, key = "Agent", id
+	for _, p := range []struct{ prefix, host string }{
+		{"antigravity-", "Agy"}, {"agy-", "Agy"}, {"gemini-", "Gemini"},
+		{"trae_ide-", "TRAE CN"}, {"traex-", "TRAE CLI"}, {"pi-", "pi"}, {"opencode-", "opencode"},
+	} {
+		if strings.HasPrefix(lowerID, p.prefix) {
+			return p.host + " 会话 · " + shortenSessionKey(id)
 		}
-		switch strings.ToLower(host) {
-		case "codex":
-			host = "Codex"
-		case "claude":
-			host = "Claude Code"
-		case "pi":
-			host = "pi"
-		case "opencode":
-			host = "opencode"
-		case "traex":
-			host = "TRAE CLI"
-		case "antigravity", "agy":
-			host = "Agy"
-		case "gemini":
-			host = "Gemini"
-		case "cursor":
-			host = "Cursor"
-		}
+	}
+	host, key, ok := strings.Cut(id, "_")
+	if !ok {
+		return "Agent 会话 · " + shortenSessionKey(id)
+	}
+	if _, display, found := agentBrandFromKind(host); found {
+		host = display
 	}
 	return host + " 会话 · " + shortenSessionKey(key)
 }
@@ -202,14 +170,13 @@ func sessionHistoryMissing(i Item) bool {
 }
 
 func sessionSourceAgentDisplay(i Item) string {
-	name := sourceAgentName(i)
-	if name != "Agent 未记录" {
+	if name := sourceAgentName(i); name != "Agent 未记录" {
 		return name
 	}
 	if agent := itemSourceAgentID(i); agent != "" {
 		return agent
 	}
-	return name
+	return "Agent 未记录"
 }
 
 func codexAuxiliaryLabel(kind string) string {

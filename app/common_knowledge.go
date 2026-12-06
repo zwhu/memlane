@@ -20,13 +20,13 @@ type (
 
 func commonCategory(d Document) string { return reading.CommonCategory(d.Metadata) }
 
-func (c Client) commonAPI() (reading.CommonController, bool, error) {
-	control, ok := c.controlClient()
-	if !ok {
-		return reading.CommonController{}, false, nil
+func (c Client) commonAPIOrErr() (reading.CommonController, error) {
+	control, err := c.controlClientOrErr()
+	if err != nil {
+		return reading.CommonController{}, err
 	}
 	client, err := newAppAPIClient(control)
-	return reading.CommonController{Client: client}, true, err
+	return reading.CommonController{Client: client}, err
 }
 
 func (c Client) writeCommon(ctx context.Context, p Project, draft CommonDraft, existing *Document) (CommonWriteReceipt, error) {
@@ -35,12 +35,9 @@ func (c Client) writeCommon(ctx context.Context, p Project, draft CommonDraft, e
 	if err != nil {
 		return receipt, err
 	}
-	controller, managed, err := c.commonAPI()
+	controller, err := c.commonAPIOrErr()
 	if err != nil {
 		return receipt, err
-	}
-	if !managed {
-		return receipt, fmt.Errorf("本地网关尚未配置")
 	}
 	var out api.SaveCommonMemoryResponse
 	title := draft.Title
@@ -60,10 +57,7 @@ func (c Client) writeCommon(ctx context.Context, p Project, draft CommonDraft, e
 		receipt.OutcomeUnknown = true
 		return receipt, err
 	}
-	docID := out.DocumentID
-	if docID == "" {
-		docID = out.DocID
-	}
+	docID := firstNonEmptyTrimmed(out.DocumentID, out.DocID)
 	receipt = CommonWriteReceipt{Gateway: true, Status: "completed", DatasetID: out.DatasetID, DataID: docID}
 	if !out.OK || docID == "" || out.DatasetID != p.Dataset {
 		receipt.OutcomeUnknown = true
@@ -76,12 +70,9 @@ func (c Client) deleteCommon(ctx context.Context, p Project, d Document) error {
 	if d.Dataset != p.Dataset || commonCategory(d) == "" {
 		return fmt.Errorf("请选择当前数据组的通用记忆")
 	}
-	controller, managed, err := c.commonAPI()
+	controller, err := c.commonAPIOrErr()
 	if err != nil {
 		return err
-	}
-	if !managed {
-		return fmt.Errorf("本地网关尚未配置")
 	}
 	return controller.Delete(ctx, d.ID)
 }
@@ -132,10 +123,7 @@ func (a *App) deleteCommonKnowledge(document Document) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		controller, managed, err := client.commonAPI()
-		if err == nil && !managed {
-			err = fmt.Errorf("本地网关尚未配置")
-		}
+		controller, err := client.commonAPIOrErr()
 		if err == nil {
 			err = controller.Delete(ctx, document.ID)
 		}
@@ -214,12 +202,9 @@ func (a *App) saveCommonKnowledge() {
 }
 
 func saveCommonDraft(ctx context.Context, client Client, p Project, draft CommonDraft, existing *Document, baseline [32]byte) (CommonWriteReceipt, error) {
-	controller, managed, err := client.commonAPI()
+	controller, err := client.commonAPIOrErr()
 	if err != nil {
 		return CommonWriteReceipt{}, err
-	}
-	if !managed {
-		return CommonWriteReceipt{}, fmt.Errorf("本地网关尚未配置")
 	}
 	id := ""
 	if existing != nil {

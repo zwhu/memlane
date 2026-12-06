@@ -10,61 +10,63 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-type userProfileDocument = reading.ProfileDocument
-type userProfile = reading.Profile
-type userProfilesDirectory = reading.ProfileDirectory
+type (
+	userProfileDocument   = reading.ProfileDocument
+	userProfile           = reading.Profile
+	userProfilesDirectory = reading.ProfileDirectory
+	userProfilesState     = reading.ProfilesState
+)
 
-type userProfilesState = reading.ProfilesState
+var (
+	userProfileIcon        = kitui.HomeSVG(`<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>`)
+	profileReadingMarkdown = reading.UnwrapExportEnvelope
+)
 
-var userProfileIcon = kitui.HomeSVG(`<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>`)
-
-func (a *App) selectedUserProfile() (userProfile, bool) {
-	return a.userProfiles.SelectedProfile()
-}
+func (a *App) selectedUserProfile() (userProfile, bool) { return a.userProfiles.SelectedProfile() }
 
 func profileController(control ProjectControlClient) (reading.ProfilesController, error) {
 	client, err := newAppAPIClient(control)
 	return reading.ProfilesController{Client: client}, err
 }
 
+func (a *App) handleProfileAuthError(err error) {
+	if reading.Status(err, 401, 403) || settings.IsControlAuthDenied(err) {
+		appShellAdapter{a}.InvalidateReading()
+	}
+}
+
 func (a *App) refreshUserProfiles() {
 	s := &a.userProfiles
-	if s.Loading || a.Config.ProjectControl == nil || a.Update == nil {
+	control, ok := a.accessClient()
+	if s.Loading || !ok || a.Update == nil {
 		return
 	}
-	s.Loading = true
-	s.Next = time.Now().Add(4 * time.Second)
+	s.Loading, s.Next = true, time.Now().Add(4*time.Second)
 	if s.RefreshCancel != nil {
 		s.RefreshCancel()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	s.RefreshCancel = cancel
-	client := ProjectControlClient{Config: *a.Config.ProjectControl, HTTP: a.Client.HTTP}
-	shellAdapter := appShellAdapter{a}
-	authEpoch := shellAdapter.AuthEpoch()
+	authEpoch := a.authEpoch
 	go func() {
 		defer cancel()
 		var result userProfilesDirectory
-		controller, err := profileController(client)
+		controller, err := profileController(control)
 		if err == nil {
 			result, err = controller.List(ctx)
 		}
-
 		a.Update(func() {
 			s.Loading = false
-			if authEpoch != shellAdapter.AuthEpoch() {
+			if authEpoch != a.authEpoch {
 				return
 			}
 			s.RefreshCancel = nil
 			if err != nil {
-				if reading.Status(err, 401, 403) || settings.IsControlAuthDenied(err) {
-					shellAdapter.InvalidateReading()
-				}
+				a.handleProfileAuthError(err)
 				s.Message = "用户画像暂时无法加载，请刷新重试"
 				return
 			}
-			s.Loaded, s.Gateway = true, true
-			s.Directory = result
+			s.Loaded, s.Gateway, s.Directory = true, true, result
 			if p, ok := a.selectedUserProfile(); ok && p.Status == "ready" && s.Message == "结果已接收，正在保存" {
 				s.Message = ""
 			}
@@ -80,8 +82,7 @@ func (a *App) refreshUserProfiles() {
 }
 
 func (a *App) selectUserProfile(id string) {
-	s := &a.userProfiles
-	if s.Select(id) {
+	if a.userProfiles.Select(id) {
 		a.readUserProfile()
 	}
 }
@@ -94,117 +95,98 @@ func (a *App) readUserProfile() {
 		return
 	}
 	key := p.ID + "/" + p.Document.Dataset + "/" + p.Document.ID
-	if s.BodyKey != "" && (s.BodyKey != key || p.ContentVersion != "" && s.BodyVersion != p.ContentVersion) {
+	if s.BodyKey != "" && (s.BodyKey != key || (p.ContentVersion != "" && s.BodyVersion != p.ContentVersion)) {
 		s.ClearBody()
 	}
-	if (key == s.BodyKey && time.Since(s.ReadAt) < 30*time.Second) || s.Reading || a.Config.ProjectControl == nil || a.Update == nil {
+	control, hasControl := a.accessClient()
+	if (key == s.BodyKey && time.Since(s.ReadAt) < 30*time.Second) || s.Reading || !hasControl || a.Update == nil {
 		return
 	}
 	s.ReadGeneration++
-	generation, selected := s.ReadGeneration, p.ID
-	shellAdapter := appShellAdapter{a}
-	authEpoch := shellAdapter.AuthEpoch()
+	generation, selected, authEpoch := s.ReadGeneration, p.ID, a.authEpoch
 	s.Reading = true
 	if s.ReadCancel != nil {
 		s.ReadCancel()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	s.ReadCancel = cancel
-	client := ProjectControlClient{Config: *a.Config.ProjectControl, HTTP: a.Client.HTTP}
 	go func() {
 		defer cancel()
-		var result struct {
-			Body           string              `json:"body"`
-			Document       userProfileDocument `json:"document"`
-			ContentVersion string              `json:"content_hash"`
-		}
-		controller, err := profileController(client)
+		var body string
+		var profile userProfile
+		controller, err := profileController(control)
 		if err == nil {
-			var profile userProfile
-			profile, result.Body, err = controller.Get(ctx, selected)
-			result.ContentVersion = profile.ContentVersion
-			if profile.Document != nil {
-				result.Document = *profile.Document
-			}
+			profile, body, err = controller.Get(ctx, selected)
 		}
-
 		a.Update(func() {
-			if generation != s.ReadGeneration || selected != s.Selected || authEpoch != shellAdapter.AuthEpoch() {
+			if generation != s.ReadGeneration || selected != s.Selected || authEpoch != a.authEpoch {
 				return
 			}
-			s.ReadCancel = nil
-			s.Reading = false
+			s.ReadCancel, s.Reading = nil, false
 			current, exists := a.selectedUserProfile()
 			if !exists || current.Document == nil || *current.Document != *p.Document || current.ContentVersion != p.ContentVersion {
 				a.readUserProfile()
 				return
 			}
 			if err != nil {
-				if reading.Status(err, 401, 403) || settings.IsControlAuthDenied(err) {
-					shellAdapter.InvalidateReading()
-				} else if readingUnavailable(err) {
+				a.handleProfileAuthError(err)
+				if readingUnavailable(err) {
 					s.ClearBody()
 				}
 				s.Message = "画像文档暂不可读，请刷新后核对"
 				return
 			}
-			if result.Document != *p.Document || p.ContentVersion != "" && result.ContentVersion != p.ContentVersion {
+			var doc userProfileDocument
+			if profile.Document != nil {
+				doc = *profile.Document
+			}
+			if doc != *p.Document || (p.ContentVersion != "" && profile.ContentVersion != p.ContentVersion) {
 				s.ClearBody()
 				s.Message = "画像文档已变更，请刷新后核对"
 				return
 			}
-			s.Body, s.BodyKey, s.BodyVersion = result.Body, key, result.ContentVersion
-			s.ReadAt = time.Now()
+			s.Body, s.BodyKey, s.BodyVersion, s.ReadAt = body, key, profile.ContentVersion, time.Now()
 		})
 	}()
 }
 
 func (a *App) userProfileAction(p userProfile, action, body string) {
 	s := &a.userProfiles
-	if s.Busy || a.Config.ProjectControl == nil || a.Update == nil {
-		return
-	}
-	if p.Status == "saving" && (action == "cancel" || action == "delete") {
+	control, ok := a.accessClient()
+	if s.Busy || !ok || a.Update == nil || (p.Status == "saving" && (action == "cancel" || action == "delete")) {
 		return
 	}
 	if action == "reconcile" {
 		a.refreshUserProfiles()
 		return
 	}
-	operation := "ui-" + rand.Text()
+	operation, authEpoch := "ui-"+rand.Text(), a.authEpoch
 	s.Busy, s.Message = true, ""
-	control := ProjectControlClient{Config: *a.Config.ProjectControl, HTTP: a.Client.HTTP}
 	if action == "generate" || action == "import" {
 		// Both endpoints own their operation journal. A save must be allowed to finish.
 		hc := newHTTPClient(control.HTTP, 0)
 		hc.Timeout = 0
 		control.HTTP = hc
 	}
-	shellAdapter := appShellAdapter{a}
-	authEpoch := shellAdapter.AuthEpoch()
 	go func() {
-		ctx := context.Background()
 		controller, err := profileController(control)
 		if err == nil {
-			err = controller.Act(ctx, p, action, operation, body)
+			err = controller.Act(context.Background(), p, action, operation, body)
 		}
 		a.Update(func() {
 			s.Busy = false
-			if authEpoch != shellAdapter.AuthEpoch() {
+			if authEpoch != a.authEpoch {
 				return
 			}
 			if err != nil {
-				if reading.Status(err, 401, 403) || settings.IsControlAuthDenied(err) {
-					appShellAdapter{a}.InvalidateReading()
-				}
+				a.handleProfileAuthError(err)
 				s.Message = "操作未确认，正在核对结果"
 				a.refreshUserProfiles()
 				return
 			}
 			if action == "import" {
 				s.Open = false
-			}
-			if action == "delete" {
+			} else if action == "delete" {
 				a.clearUserProfileBody("", "")
 			}
 			a.refreshUserProfiles()
@@ -219,5 +201,3 @@ func (a *App) beginProfileImport(p userProfile) {
 	}
 	s.DraftSource, s.Draft, s.Open = p.ID, s.Drafts[p.ID], true
 }
-
-var profileReadingMarkdown = reading.UnwrapExportEnvelope

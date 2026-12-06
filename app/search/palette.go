@@ -259,22 +259,14 @@ func (a *Controller) RenderDialog(c *ui.Context) {
 					})
 				})
 				if hasList {
-					hostBox := listCol.Bounds()
-					rowBox := activeRow.Bounds()
-					hasActive := s.KeyboardSelection && rowBox.H > 0 && hostBox.W > 0
-					targetY := s.lastSelIndY
-					fade := float32(1)
-					if hasActive {
-						targetY = rowBox.Y - hostBox.Y
-						s.lastSelIndY = targetY
-						fade = 0
-						ind.Width(rowBox.W).Height(rowBox.H)
+					active := activeRow
+					if !s.KeyboardSelection {
+						active = ui.Element{}
 					}
-					if a.Shell.ReduceMotion() || c.Preferences().ReduceMotion {
-						ind.Transform(ui.Translation(0, targetY)).Opacity(1 - fade)
-					} else {
-						ind.AnimatePose(ui.Pose{Y: targetY, Scale: 1, Fade: fade}, kitui.Snappy)
-					}
+					kitui.SyncSpringIndicatorWithOptions(c, ind, listCol, active, &s.lastSelIndY, kitui.SpringIndicatorOptions{
+						MatchWidth:   true,
+						ReduceMotion: a.Shell.ReduceMotion(),
+					})
 				}
 				s.Reveal = false
 

@@ -3,7 +3,6 @@ package app
 import (
 	_ "embed"
 	"fmt"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -97,7 +96,7 @@ const (
 
 type (
 	homeTextRole     = kitui.TextRole
-	poseEnterTracker struct{ kitui.PoseTracker }
+	poseEnterTracker = kitui.PoseTracker
 )
 
 var (
@@ -145,10 +144,6 @@ func (a *App) v4MarkdownOptions(size float32) *markdown.Options {
 	opts := kitui.MarkdownOptions(&tok.Tokens, size, a.md.CodeBlock)
 	a.v4MD[key] = opts
 	return opts
-}
-
-func (t *poseEnterTracker) apply(c *ui.Context, el ui.Element, key string, run uint64, start, rest ui.Pose, delay time.Duration, restAnim ui.Animation) ui.Element {
-	return t.Apply(c, el, key, run, start, rest, delay, restAnim)
 }
 
 func v4CategoryChip(c *ui.Context, label string) ui.Element {

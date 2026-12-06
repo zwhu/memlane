@@ -2,31 +2,26 @@ package app
 
 import (
 	"fmt"
-	kitui "github.com/zwhu/memlane/kit/ui"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 type projectReadingState struct {
-	MenuOpen, InfoOpen bool
-	SidebarMenuOpen    bool
-	SidebarProject     string
-	InfoKey            string
-	Expanded           map[string]bool
-	Copied             string
-	CopyUntil          time.Time
-	InfoScroll         ui.ScrollState
-	DeleteTarget       *Item
-	DeleteBusy         bool
-	DeleteError        string
-	ArchiveCleanup     string
-	DeleteGeneration   uint64
-	RestoreTarget      *Item
-	RestoreBusy        bool
-	RestoreError       string
-	RestoreGeneration  uint64
+	MenuOpen, InfoOpen, SidebarMenuOpen bool
+	SidebarProject, InfoKey             string
+	Expanded                            map[string]bool
+	Copied                              string
+	CopyUntil                           time.Time
+	InfoScroll                          ui.ScrollState
+	DeleteTarget, RestoreTarget         *Item
+	DeleteBusy, RestoreBusy             bool
+	DeleteError, ArchiveCleanup         string
+	RestoreError                        string
+	DeleteGeneration, RestoreGeneration uint64
 }
+
 type readingLocation struct {
 	Page, Kind, ProjectID string
 	Index                 int
@@ -42,12 +37,13 @@ type readingLocation struct {
 
 func (a *App) readingLocation() *readingLocation {
 	p, _ := a.current()
-	location := &readingLocation{Page: a.page, Kind: a.kind, ProjectID: p.ID, Index: a.project, FromOverview: a.fromOverview, Floors: a.overviewSourceFloor}
-	location.FeedDetail = a.state().Knowledge.Detail
+	location := &readingLocation{
+		Page: a.page, Kind: a.kind, ProjectID: p.ID, Index: a.project,
+		FromOverview: a.fromOverview, Floors: a.overviewSourceFloor,
+		FeedDetail: a.state().Knowledge.Detail,
+	}
 	if a.hasSearchOriginFor(a.state()) {
-		location.SearchOrigin = a.searchOrigin
-		location.SearchAnchor = a.searchAnchor
-		location.SearchIdentity = a.readingIdentity
+		location.SearchOrigin, location.SearchAnchor, location.SearchIdentity = a.searchOrigin, a.searchAnchor, a.readingIdentity
 	}
 	if a.page == "设置" {
 		location.SettingsParent = a.settingsOrigin
@@ -57,12 +53,12 @@ func (a *App) readingLocation() *readingLocation {
 	}
 	return location
 }
+
 func (a *App) restoreReadingLocation(v *readingLocation) {
 	if v == nil {
 		return
 	}
-	index := v.Index
-	ps := a.Config.Projects
+	index, ps := v.Index, a.Config.Projects
 	if v.Page == "通用知识" {
 		ps = a.Config.Common
 	}
@@ -82,62 +78,45 @@ func (a *App) restoreReadingLocation(v *readingLocation) {
 	a.navigateKind(v.Page, index, v.Kind)
 	a.state().Knowledge.Detail = v.FeedDetail
 	if v.Page == "设置" {
-		a.settingsOrigin = v.SettingsParent
-		a.access.OpenProject = v.SettingsProject
+		a.settingsOrigin, a.access.OpenProject = v.SettingsParent, v.SettingsProject
 	}
-	a.fromOverview = v.FromOverview
-	a.overviewSourceFloor = v.Floors
+	a.fromOverview, a.overviewSourceFloor = v.FromOverview, v.Floors
 	if p, ok := a.current(); ok && v.SearchOrigin != nil && v.SearchAnchor != nil && v.SearchIdentity == a.readingIdentity && v.SearchAnchor.Dataset == p.Dataset {
-		a.searchOrigin = v.SearchOrigin
-		a.searchPane = a.state()
-		a.searchAnchor = v.SearchAnchor
+		a.searchOrigin, a.searchPane, a.searchAnchor = v.SearchOrigin, a.state(), v.SearchAnchor
 	}
 	if v.Page == "图谱" {
 		a.loadGraph()
 	}
 }
 
-var readingBack = kitui.HomeSVG(`<path d="m15 5-7 7 7 7"/>`)
-var readingMore = kitui.HomeSVG(`<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>`)
-var readingInfo = kitui.HomeSVG(`<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 6v1"/>`)
-var readingCopy = kitui.HomeSVG(`<path d="M8 8h12v13H8zM4 16V3h12"/>`)
-var readingClose = kitui.HomeSVG(`<path d="m6 6 12 12M18 6 6 18"/>`)
+var (
+	readingBack  = kitui.HomeSVG(`<path d="m15 5-7 7 7 7"/>`)
+	readingMore  = kitui.HomeSVG(`<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>`)
+	readingInfo  = kitui.HomeSVG(`<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 6v1"/>`)
+	readingCopy  = kitui.HomeSVG(`<path d="M8 8h12v13H8zM4 16V3h12"/>`)
+	readingClose = kitui.HomeSVG(`<path d="m6 6 12 12M18 6 6 18"/>`)
+)
 
 func readingAction(c *ui.Context, label string, icon *ui.SVG, fn func()) ui.Element {
-	b := ui.ButtonBase(c).Role(ui.RoleButton).Cursor(ui.CursorPointer).Label(label).Tooltip(label).
-		MinWidth(26).MinHeight(26).Padding(4).Gap(8).Radius(radius).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Center)
-	b.Background(kitui.HoverColor(b, "reading-act-bg", ui.Transparent, tok.Hover))
-	kitui.ButtonPress(b, 0.94)
-	icoCol := tok.Text3
-	if b.Hovered() {
-		icoCol = tok.Text1
-	}
-	return b.Children(func() {
-		if icon != nil {
-			ui.Icon(c, icon).FontSize(15).TextColor(icoCol)
-		}
-	}).OnClick(fn)
+	return kitui.SmallIconAction(c, &tok.Tokens, label, icon, fn)
 }
+
 func (a *App) projectHeader(c *ui.Context) {
 	appToolbar(c, "页面工具栏", func() {
 		var back func()
 		label := "返回总览"
 		if a.hasSearchOriginFor(a.state()) {
 			if len(a.state().History) > 0 {
-				back = func() { a.returnFromSource(a.state()) }
-				label = "返回搜索结果"
+				back, label = func() { a.returnFromSource(a.state()) }, "返回搜索结果"
 			} else {
-				back = a.returnToSearch
-				label = "返回搜索"
+				back, label = a.returnToSearch, "返回搜索"
 			}
 		} else if (a.page == "知识" || a.page == "通用知识") && len(a.state().History) > a.overviewSourceFloor[a.state()] {
-			back = func() { a.returnFromSource(a.state()) }
-			label = "返回记忆"
+			back, label = func() { a.returnFromSource(a.state()) }, "返回记忆"
 		} else if a.searchPane == a.state() && a.searchAnchor != nil {
 			back = a.returnToOverview
 		} else if (a.page == "设置" || (a.page == "知识" && a.kind == "管理")) && a.settingsOrigin != nil && a.settingsOrigin.Page != "知识" {
-			back = func() { v := a.settingsOrigin; a.restoreReadingLocation(v) }
-			label = "返回项目"
+			back, label = func() { v := a.settingsOrigin; a.restoreReadingLocation(v) }, "返回项目"
 			switch a.settingsOrigin.Page {
 			case "通用知识", "总览", "设置":
 				label = "返回" + memoryKindLabel(a.settingsOrigin.Page)
@@ -146,7 +125,6 @@ func (a *App) projectHeader(c *ui.Context) {
 		if back != nil {
 			readingAction(c, label, readingBack, back)
 		}
-		// V4: fused titlebar displays current page title, or project name + path.
 		switch {
 		case a.page == "总览":
 			homeText(c, "总览", homeTopTitle).SingleLine()
@@ -198,20 +176,19 @@ func (a *App) projectHeader(c *ui.Context) {
 	}).Height(titlebarH).Padding(0, sp4, 0, sp6).Background(tok.Bg).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).DragWindow()
 }
 
-// One stable tab host, with the reading divider continuing to the toolbar.
 func (a *App) projectNavigation(c *ui.Context) {
 	if a.layout.ProjectListWidth == 0 {
 		a.layout.ProjectListWidth = listPaneW
 	}
-	ui.Row(c.Key("project-view-navigation")).Label("项目列表头部").Height(listHeaderH).Shrink(0).Padding(0, sp4).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Children(func() {
+	ui.Row(c.Key("project-view-navigation")).Label("项目列表头部").Height(listHeaderH).Shrink(0).Padding(0, sp4).
+		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Children(func() {
 		a.projectTabs(c)
 		ui.Spacer(c)
 	})
 }
 
 func (a *App) projectTabs(c *ui.Context) {
-	labels := []string{"记忆", "遗忘盒子", "原始记录", "图谱", "管理"}
-	selected := 0
+	labels, selected := []string{"记忆", "遗忘盒子", "原始记录", "图谱", "管理"}, 0
 	switch {
 	case a.page == "图谱":
 		selected = 3
@@ -257,17 +234,19 @@ func (a *App) projectReading(c *ui.Context) {
 		a.forgottenPage(c, s)
 		return
 	}
-	readingSplit(c, "project-reading-split", &a.layout.ProjectListWidth, func() {
-		ui.Column(c.Key("raw-list-pane")).Fill().Background(tok.Bg).Children(func() {
-			a.projectNavigation(c)
+	kitui.SplitReadingShell(c, &tok.Tokens, kitui.ReadingPaneOptions{
+		Key:         "project-reading-split",
+		ListWidth:   &a.layout.ProjectListWidth,
+		ListPaneKey: "raw-list-pane",
+		ListHeader:  func() { a.projectNavigation(c) },
+		ListBody: func() {
 			bodyKey := fmt.Sprintf("raw-list-body-%d", a.motionRuns.rawPage)
 			body := ui.Column(c.Key(bodyKey)).Grow(1).MinHeight(0).FillWidth()
 			a.poseEnter.PageEnter(c, body, "raw-list-body", a.motionRuns.rawPage)
 			body.Children(func() {
 				ui.Column(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).Shrink(0).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-						labels := []string{"全部", "会话", "文档"}
-						selected := 0
+						labels, selected := []string{"全部", "会话", "文档"}, 0
 						if a.kind == "会话" {
 							selected = 1
 						} else if a.kind == "文档" {
@@ -296,10 +275,13 @@ func (a *App) projectReading(c *ui.Context) {
 				a.rawRecordsAutoLoad(s)
 				a.itemList(c, s, false)
 			})
-			totalRaw := max(len(s.RawCatalog), len(s.Items))
-			renderReadingCountFooter(c, "原始记录加载状态", len(s.Items), totalRaw, s.Loaded, s.More, s.Error != "", true)
-		})
-	}, func() { a.projectDetail(c, s) })
+		},
+		ListFooterLabel: "原始记录加载状态",
+		ListFooter: func() {
+			readingCountFooterContent(c, len(s.Items), max(len(s.RawCatalog), len(s.Items)), s.Loaded, s.More, s.Error != "", true)
+		},
+		DetailPane: func() { a.projectDetail(c, s) },
+	})
 }
 
 func (a *App) rawRecallBanner(c *ui.Context, s *pane) {

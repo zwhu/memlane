@@ -1,8 +1,8 @@
 package app
 
 import (
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/zwhu/memlane/app/api"
 )
@@ -51,13 +51,15 @@ func (a *App) ensureReadingInvalidators() []namedReadingInvalidator {
 	return a.readingInvalidators
 }
 
+func matchesDataset(ds, target string) bool { return target == "" || api.SameDataset(ds, target) }
+
 func (a *App) invalidateProjectUI(dataset string) {
 	a.projectUI.InfoOpen = false
-	if a.projectUI.DeleteTarget != nil && (dataset == "" || api.SameDataset(a.projectUI.DeleteTarget.Dataset, dataset)) {
+	if a.projectUI.DeleteTarget != nil && matchesDataset(a.projectUI.DeleteTarget.Dataset, dataset) {
 		a.projectUI.DeleteTarget, a.projectUI.DeleteBusy, a.projectUI.DeleteError, a.projectUI.ArchiveCleanup = nil, false, "", ""
 		a.projectUI.DeleteGeneration++
 	}
-	if a.projectUI.RestoreTarget != nil && (dataset == "" || api.SameDataset(a.projectUI.RestoreTarget.Dataset, dataset)) {
+	if a.projectUI.RestoreTarget != nil && matchesDataset(a.projectUI.RestoreTarget.Dataset, dataset) {
 		a.projectUI.RestoreTarget, a.projectUI.RestoreBusy, a.projectUI.RestoreError = nil, false, ""
 		a.projectUI.RestoreGeneration++
 	}
@@ -98,14 +100,14 @@ func visitPaneDatasets(s *pane, visit func(string)) {
 			visit(row.Dataset)
 		}
 	}
-	for _, item := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
-		if item != nil {
-			visit(item.Dataset)
+	for _, it := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
+		if it != nil {
+			visit(it.Dataset)
 		}
 	}
-	for _, page := range []*SessionHistoryPage{s.SourcePage, s.SubagentParentPage} {
-		if page != nil {
-			visit(page.Dataset)
+	for _, pg := range []*SessionHistoryPage{s.SourcePage, s.SubagentParentPage} {
+		if pg != nil {
+			visit(pg.Dataset)
 		}
 	}
 	if s.RawRecall != nil {
@@ -113,23 +115,16 @@ func visitPaneDatasets(s *pane, visit func(string)) {
 	}
 }
 
-func paneMatchesDataset(s *pane, dataset string) bool {
-	if dataset == "" ||
-		(s.RawRecall != nil && api.SameDataset(s.RawRecall.Dataset, dataset)) ||
-		(s.SourcePage != nil && api.SameDataset(s.SourcePage.Dataset, dataset)) {
+func paneMatchesDataset(s *pane, ds string) bool {
+	if ds == "" || (s.RawRecall != nil && api.SameDataset(s.RawRecall.Dataset, ds)) || (s.SourcePage != nil && api.SameDataset(s.SourcePage.Dataset, ds)) {
 		return true
 	}
-	for _, item := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
-		if item != nil && api.SameDataset(item.Dataset, dataset) {
+	for _, it := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
+		if it != nil && api.SameDataset(it.Dataset, ds) {
 			return true
 		}
 	}
-	for _, item := range s.Items {
-		if api.SameDataset(item.Dataset, dataset) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(s.Items, func(it Item) bool { return api.SameDataset(it.Dataset, ds) })
 }
 
 func deleteMatchingKeys[V any](m map[string]V, match func(string) bool) {
@@ -140,6 +135,28 @@ func deleteMatchingKeys[V any](m map[string]V, match func(string) bool) {
 	}
 }
 
+func scrubPaneRefs(s *pane, matchItem func(Item) bool, matchPage func(*SessionHistoryPage) bool) bool {
+	if s.HomeAnchor != nil && matchItem(*s.HomeAnchor) {
+		s.HomeAnchor = nil
+	}
+	if s.SubagentParent != nil && matchItem(*s.SubagentParent) {
+		s.SubagentParent, s.SubagentParentPage, s.SessionSubagents = nil, nil, false
+	} else if s.SubagentParent != nil {
+		clearItemsIf(s.SubagentParent.Subagents, matchItem)
+	}
+	if s.SubagentParentPage != nil && matchPage(s.SubagentParentPage) {
+		s.SubagentParentPage = nil
+	}
+	if s.SourcePage != nil && matchPage(s.SourcePage) {
+		s.SourcePage = nil
+	}
+	if s.Selected != nil && matchItem(*s.Selected) {
+		s.Selected = nil
+		return true
+	}
+	return false
+}
+
 func invalidateReadingPane(s *pane, dataset string) {
 	cancelPaneLoad(s)
 	cancelPaneRead(s)
@@ -147,9 +164,8 @@ func invalidateReadingPane(s *pane, dataset string) {
 	s.Knowledge.Appending, s.Knowledge.Prepending, s.RawAppending, s.ForgottenAppending = false, false, false, false
 	if paneMatchesDataset(s, dataset) {
 		s.request++
-		s.RawRecall, s.RawNextCursor = nil, ""
+		s.RawRecall, s.RawNextCursor, s.ForgottenNextCursor, s.ForgottenMeta = nil, "", "", nil
 		s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = "", "", false
-		s.ForgottenNextCursor, s.ForgottenMeta = "", nil
 		resetCommonPagination(s)
 	}
 	matchKey := func(k string) bool { return datasetKeyMatches(k, dataset) }
@@ -160,31 +176,15 @@ func invalidateReadingPane(s *pane, dataset string) {
 			s.More = false
 		}
 	}
-	matchesDS := func(ds string) bool { return dataset == "" || api.SameDataset(ds, dataset) }
-	if s.HomeAnchor != nil && matchesDS(s.HomeAnchor.Dataset) {
-		s.HomeAnchor = nil
-	}
-	if s.SubagentParent != nil && matchesDS(s.SubagentParent.Dataset) {
-		s.SubagentParent, s.SubagentParentPage, s.SessionSubagents = nil, nil, false
-	}
-	if s.SubagentParentPage != nil && matchesDS(s.SubagentParentPage.Dataset) {
-		s.SubagentParentPage = nil
-	}
-	if s.SourcePage != nil && matchesDS(s.SourcePage.Dataset) {
-		s.SourcePage = nil
-	}
-	if s.Selected != nil && matchesDS(s.Selected.Dataset) {
+	matchItem := func(it Item) bool { return matchesDataset(it.Dataset, dataset) }
+	if scrubPaneRefs(s, matchItem, func(p *SessionHistoryPage) bool { return matchesDataset(p.Dataset, dataset) }) {
 		s.readRequest++
-		s.Selected, s.Error = nil, "内容已失效或无权读取，请刷新"
+		s.Error = "内容已失效或无权读取，请刷新"
 	} else if dataset == "" {
 		s.readRequest++
 	}
 	s.History = filterOutDataset(s.History, dataset)
-	for n, i := range s.Items {
-		if matchesDS(i.Dataset) {
-			clearUnavailableItem(&s.Items[n])
-		}
-	}
+	clearItemsIf(s.Items, matchItem)
 }
 
 func clearUnavailableItem(item *Item) {
@@ -198,6 +198,14 @@ func clearUnavailableItem(item *Item) {
 		item.Document, item.Title = &doc, documentTitle(doc)
 	} else if item.Session != nil {
 		item.Title = ""
+	}
+}
+
+func clearItemsIf(rows []Item, match func(Item) bool) {
+	for n := range rows {
+		if match(rows[n]) {
+			clearUnavailableItem(&rows[n])
+		}
 	}
 }
 
@@ -215,22 +223,19 @@ func (a *App) allReadingPanes() []*pane {
 func (a *App) clearUserProfileBody(dataset, id string) {
 	s := &a.userProfiles
 	_, bodyKey, _ := strings.Cut(s.BodyKey, "/")
-	bodyDataset, bodyID, hasBodyKey := strings.Cut(bodyKey, "/")
-	match := dataset == "" || (id == "" && s.BodyKey == "") ||
-		(hasBodyKey && api.SameDataset(bodyDataset, dataset) && (id == "" || bodyID == id))
-	if p, ok := a.selectedUserProfile(); ok && p.Document != nil &&
-		api.SameDataset(p.Document.Dataset, dataset) && (id == "" || p.Document.ID == id) {
-		match = true
-	}
-	if match {
+	bodyDS, bodyID, hasKey := strings.Cut(bodyKey, "/")
+	p, hasP := a.selectedUserProfile()
+	if dataset == "" || (id == "" && s.BodyKey == "") ||
+		(hasKey && api.SameDataset(bodyDS, dataset) && (id == "" || bodyID == id)) ||
+		(hasP && p.Document != nil && api.SameDataset(p.Document.Dataset, dataset) && (id == "" || p.Document.ID == id)) {
 		s.ClearBody()
 	}
 }
 
 func sameReadingItem(a, b Item) bool {
-	_, aKey, _ := strings.Cut(a.Key(), "/")
-	_, bKey, _ := strings.Cut(b.Key(), "/")
-	return aKey == bKey && api.SameDataset(a.Dataset, b.Dataset)
+	_, ak, _ := strings.Cut(a.Key(), "/")
+	_, bk, _ := strings.Cut(b.Key(), "/")
+	return ak == bk && api.SameDataset(a.Dataset, b.Dataset)
 }
 
 func readingItemKeyMatches(key string, item Item) bool {
@@ -238,17 +243,15 @@ func readingItemKeyMatches(key string, item Item) bool {
 		return false
 	}
 	_, suffix, _ := strings.Cut(key, "/")
-	_, identity, _ := strings.Cut(item.Key(), "/")
-	return suffix == identity || suffix == identity+"/tools" || suffix == identity+"/subagents"
+	_, id, _ := strings.Cut(item.Key(), "/")
+	return suffix == id || suffix == id+"/tools" || suffix == id+"/subagents"
 }
 
 func (a *App) unavailableReadingItem(i Item) {
 	a.projectUI.InfoOpen = false
-	for n, r := range a.searchUI.Rows {
-		if api.SameDataset(r.Dataset, i.Dataset) && (r.ID == i.ID || r.SourceDocument == i.ID) {
-			row := &a.searchUI.Rows[n]
-			row.Body, row.BodyLoaded, row.Detail, row.Preview, row.Subagents = "", false, nil, "", nil
-			row.Title, row.ReadingState = "内容已失效", "unavailable"
+	for n := range a.searchUI.Rows {
+		if r := &a.searchUI.Rows[n]; api.SameDataset(r.Dataset, i.Dataset) && (r.ID == i.ID || r.SourceDocument == i.ID) {
+			r.Body, r.BodyLoaded, r.Detail, r.Preview, r.Subagents, r.Title, r.ReadingState = "", false, nil, "", nil, "内容已失效", "unavailable"
 		}
 	}
 	if a.searchAnchor != nil && api.SameDataset(a.searchAnchor.Dataset, i.Dataset) && (a.searchAnchor.ID == i.ID || a.searchAnchor.SourceDocument == i.ID) {
@@ -261,7 +264,6 @@ func (a *App) unavailableReadingItem(i Item) {
 	} else if a.graphController.Selection != "" && (strings.Contains(a.graphController.Selection, i.ID) || (i.Dataset != "" && strings.Contains(a.graphController.Selection, i.Dataset))) {
 		a.graphController.Selection = ""
 	}
-	spellings := map[string]bool{i.Dataset: true}
 	if a.readingRevisions == nil {
 		a.readingRevisions = map[string]uint64{}
 	}
@@ -271,7 +273,8 @@ func (a *App) unavailableReadingItem(i Item) {
 			a.readingRevisions[key]++
 		}
 	}
-	matchItemKey := func(k string) bool { return readingItemKeyMatches(k, i) }
+	spellings, matchKey := map[string]bool{i.Dataset: true}, func(k string) bool { return readingItemKeyMatches(k, i) }
+	matchItem, matchPage := func(it Item) bool { return sameReadingItem(it, i) }, func(p *SessionHistoryPage) bool { return p.ID == i.ID && api.SameDataset(p.Dataset, i.Dataset) }
 	for _, s := range a.allReadingPanes() {
 		visitPaneDatasets(s, func(ds string) {
 			if api.SameDataset(ds, i.Dataset) {
@@ -279,59 +282,30 @@ func (a *App) unavailableReadingItem(i Item) {
 			}
 		})
 		deleteMatchingKeys(s.DetailLists, func(key string) bool {
-			if !matchItemKey(key) {
+			if !matchKey(key) {
 				return false
 			}
 			ds, _, _ := strings.Cut(key, "/")
 			spellings[ds] = true
 			return true
 		})
-		deleteMatchingKeys(s.Knowledge.Measurements, matchItemKey)
-		if s.SourcePage != nil && s.SourcePage.ID == i.ID && api.SameDataset(s.SourcePage.Dataset, i.Dataset) {
-			s.SourcePage = nil
-		}
-		if s.SubagentParent != nil && sameReadingItem(*s.SubagentParent, i) {
-			s.SubagentParent, s.SubagentParentPage = nil, nil
-		} else if s.SubagentParent != nil {
-			for idx := range s.SubagentParent.Subagents {
-				if sameReadingItem(s.SubagentParent.Subagents[idx], i) {
-					clearUnavailableItem(&s.SubagentParent.Subagents[idx])
-				}
-			}
-		}
-		if s.SubagentParentPage != nil && s.SubagentParentPage.ID == i.ID && api.SameDataset(s.SubagentParentPage.Dataset, i.Dataset) {
-			s.SubagentParentPage = nil
-		}
-		if s.HomeAnchor != nil && sameReadingItem(*s.HomeAnchor, i) {
-			s.HomeAnchor = nil
-		}
-		if s.Selected != nil && sameReadingItem(*s.Selected, i) {
-			s.Selected, s.Reading, s.SessionSubagents = nil, false, false
+		deleteMatchingKeys(s.Knowledge.Measurements, matchKey)
+		if scrubPaneRefs(s, matchItem, matchPage) {
+			s.Reading, s.SessionSubagents = false, false
 		}
 		s.History, _ = spliceDeletedItem(s.History, i)
-		for _, rows := range [][]Item{s.Items, s.RawCatalog} {
-			for n, row := range rows {
-				if sameReadingItem(row, i) {
-					clearUnavailableItem(&rows[n])
-				}
-			}
-		}
+		clearItemsIf(s.Items, matchItem)
+		clearItemsIf(s.RawCatalog, matchItem)
 	}
 	for ds := range spellings {
 		a.detailChunks.InvalidateObject(ds, i.ID)
 	}
-	for n, row := range a.overviewState.Snapshot.Knowledge {
-		if sameReadingItem(row, i) || (row.Session == nil && i.Session != nil &&
-			api.SameDataset(row.Dataset, i.Dataset) && row.Kind == i.Kind && row.ID == i.ID) {
-			clearUnavailableItem(&a.overviewState.Snapshot.Knowledge[n])
-		}
-	}
+	clearItemsIf(a.overviewState.Snapshot.Knowledge, func(row Item) bool {
+		return sameReadingItem(row, i) || (row.Session == nil && i.Session != nil && api.SameDataset(row.Dataset, i.Dataset) && row.Kind == i.Kind && row.ID == i.ID)
+	})
 }
 
 func spliceDeletedItem(items []Item, item Item) ([]Item, bool) {
-	if len(items) == 0 {
-		return items, false
-	}
 	kept, removed := items[:0], false
 	for _, row := range items {
 		if sameReadingItem(row, item) {
@@ -348,79 +322,4 @@ func spliceDeletedItem(items []Item, item Item) ([]Item, bool) {
 		return nil, true
 	}
 	return kept, true
-}
-
-func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool) {
-	var curPane *pane
-	curPaneWasLoading, curDataset := false, ""
-	if a.page == "知识" || a.page == "通用知识" {
-		if p, ok := a.current(); ok {
-			curDataset, curPane = p.Dataset, a.state()
-			curPaneWasLoading = curPane != nil && curPane.Loading
-		}
-	}
-	overviewWasBusy := a.overviewState.Loading || a.overviewState.ActivityLoading
-	if overviewWasBusy {
-		a.overviewPageController().CancelAll()
-		a.overviewState.Loading, a.overviewState.ActivityLoading = false, false
-		a.overviewState.ActivityRun++
-	}
-	a.authEpoch++
-	a.unavailableReadingItem(item)
-
-	existedLocally := false
-	for _, s := range a.allReadingPanes() {
-		cancelPaneLoad(s)
-		cancelPaneRead(s)
-		if s.Loading {
-			s.Loading = false
-			s.request++
-		}
-		s.Reading, s.Knowledge.Appending, s.Knowledge.Prepending, s.RawAppending = false, false, false, false
-		var removed bool
-		s.Items, removed = spliceDeletedItem(s.Items, item)
-		existedLocally = existedLocally || removed
-	}
-	a.recent, _ = spliceDeletedItem(a.recent, item)
-
-	v := &a.overviewState
-	day, ok := overviewItemDate(item, time.Local)
-	if !ok && len(item.Date) >= 10 {
-		day = item.Date[:10]
-	}
-	var removedSnap bool
-	v.Snapshot.Knowledge, removedSnap = spliceDeletedItem(v.Snapshot.Knowledge, item)
-	existedLocally = existedLocally || removedSnap
-
-	overviewReloaded := false
-	if allowOptimisticStats && existedLocally {
-		if v.V2TotalKnowledge > 0 {
-			v.V2TotalKnowledge--
-		}
-		if day != "" && v.V2DayBuckets != nil {
-			if cnt := v.V2DayBuckets[day]; cnt > 1 {
-				v.V2DayBuckets[day] = cnt - 1
-			} else {
-				delete(v.V2DayBuckets, day)
-			}
-		}
-		if day != "" && a.monitor.Snapshot != nil && a.monitor.Snapshot.Summary != nil &&
-			a.monitor.Snapshot.Summary.TodayDay == day && a.monitor.Snapshot.Summary.TodayKnowledgeCount != nil &&
-			*a.monitor.Snapshot.Summary.TodayKnowledgeCount > 0 {
-			next := *a.monitor.Snapshot.Summary.TodayKnowledgeCount - 1
-			a.monitor.Snapshot.Summary.TodayKnowledgeCount = &next
-		}
-		v.V2LoadedAt = time.Now()
-	} else if v.Loaded && a.Update != nil {
-		a.loadOverview(true)
-		overviewReloaded = true
-	}
-	v.SnapshotVersion++
-	v.BucketCache, v.HeatmapCache = nil, nil
-	if overviewWasBusy && !overviewReloaded && a.Update != nil {
-		a.loadOverview(true)
-	}
-	if curPane != nil && curPaneWasLoading && !api.SameDataset(curDataset, item.Dataset) && a.Update != nil {
-		a.load(curPane)
-	}
 }

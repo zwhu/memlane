@@ -498,3 +498,75 @@ func (a *App) verifySelectedKnowledgeVersion(s *pane) {
 		})
 	}()
 }
+
+func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool) {
+	var curPane *pane
+	curPaneWasLoading, curDataset := false, ""
+	if a.page == "知识" || a.page == "通用知识" {
+		if p, ok := a.current(); ok {
+			curDataset, curPane = p.Dataset, a.state()
+			curPaneWasLoading = curPane != nil && curPane.Loading
+		}
+	}
+	overviewWasBusy := a.overviewState.Loading || a.overviewState.ActivityLoading
+	if overviewWasBusy {
+		a.overviewPageController().CancelAll()
+		a.overviewState.Loading, a.overviewState.ActivityLoading = false, false
+		a.overviewState.ActivityRun++
+	}
+	a.authEpoch++
+	a.unavailableReadingItem(item)
+	existedLocally := false
+	for _, s := range a.allReadingPanes() {
+		cancelPaneLoad(s)
+		cancelPaneRead(s)
+		if s.Loading {
+			s.Loading = false
+			s.request++
+		}
+		s.Reading, s.Knowledge.Appending, s.Knowledge.Prepending, s.RawAppending = false, false, false, false
+		var removed bool
+		s.Items, removed = spliceDeletedItem(s.Items, item)
+		existedLocally = existedLocally || removed
+	}
+	a.recent, _ = spliceDeletedItem(a.recent, item)
+	v := &a.overviewState
+	day, ok := overviewItemDate(item, time.Local)
+	if !ok && len(item.Date) >= 10 {
+		day = item.Date[:10]
+	}
+	var removedSnap bool
+	v.Snapshot.Knowledge, removedSnap = spliceDeletedItem(v.Snapshot.Knowledge, item)
+	existedLocally = existedLocally || removedSnap
+	overviewReloaded := false
+	if allowOptimisticStats && existedLocally {
+		if v.V2TotalKnowledge > 0 {
+			v.V2TotalKnowledge--
+		}
+		if day != "" && v.V2DayBuckets != nil {
+			if cnt := v.V2DayBuckets[day]; cnt > 1 {
+				v.V2DayBuckets[day] = cnt - 1
+			} else {
+				delete(v.V2DayBuckets, day)
+			}
+		}
+		if day != "" && a.monitor.Snapshot != nil && a.monitor.Snapshot.Summary != nil &&
+			a.monitor.Snapshot.Summary.TodayDay == day && a.monitor.Snapshot.Summary.TodayKnowledgeCount != nil &&
+			*a.monitor.Snapshot.Summary.TodayKnowledgeCount > 0 {
+			next := *a.monitor.Snapshot.Summary.TodayKnowledgeCount - 1
+			a.monitor.Snapshot.Summary.TodayKnowledgeCount = &next
+		}
+		v.V2LoadedAt = time.Now()
+	} else if v.Loaded && a.Update != nil {
+		a.loadOverview(true)
+		overviewReloaded = true
+	}
+	v.SnapshotVersion++
+	v.BucketCache, v.HeatmapCache = nil, nil
+	if overviewWasBusy && !overviewReloaded && a.Update != nil {
+		a.loadOverview(true)
+	}
+	if curPane != nil && curPaneWasLoading && !api.SameDataset(curDataset, item.Dataset) && a.Update != nil {
+		a.load(curPane)
+	}
+}

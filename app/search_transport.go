@@ -28,11 +28,7 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 	if len(validDataset) == 0 {
 		return nil, fmt.Errorf("请先配置项目与官方数据组关联")
 	}
-	control, ok := c.controlClient()
-	if !ok {
-		return nil, fmt.Errorf("本地网关尚未配置")
-	}
-	apiClient, err := newAppAPIClient(control)
+	control, err := c.controlClientOrErr()
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +43,7 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 	if len(projects) == 1 {
 		req.DatasetID = projects[0].Dataset
 	}
-	resp, err := apiClient.Search(ctx, req)
+	resp, err := withAPIClient(control, func(cl *api.Client) (api.SearchResponse, error) { return cl.Search(ctx, req) })
 	if err != nil {
 		return nil, err
 	}
@@ -72,11 +68,7 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 				Started: row.StartedAt, Updated: row.LastActivityAt, IsSubagent: row.ParentSessionID != "",
 				ParentSessionID: row.ParentSessionID, SubagentRole: row.SubagentRole, NestingDepth: row.NestingDepth,
 			}
-			title := row.Title
-			if title == "" {
-				title = row.SessionID
-			}
-			add(Item{ID: row.SessionID, Dataset: row.DatasetID, Kind: "会话", Title: title, Date: row.LastActivityAt, Session: &sess})
+			add(Item{ID: row.SessionID, Dataset: row.DatasetID, Kind: "会话", Title: orDefault(row.Title, row.SessionID), Date: row.LastActivityAt, Session: &sess})
 			continue
 		}
 		if catalogItemDocID(row.CatalogItem) == "" {
@@ -101,10 +93,7 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 		if hit.DocumentID == "" || hit.Snippet == "" {
 			continue
 		}
-		title, contentType := hit.Title, "原始材料片段"
-		if title == "" {
-			title = "检索片段"
-		}
+		contentType := "原始材料片段"
 		if documentKnowledge(Document{Metadata: hit.Metadata}) {
 			contentType = "知识片段"
 		}
@@ -112,7 +101,7 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 			continue
 		}
 		item := Item{
-			ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: contentType, Title: title,
+			ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: contentType, Title: orDefault(hit.Title, "检索片段"),
 			Body: hit.Snippet, Preview: hit.Snippet, SourceDocument: hit.DocumentID, BodyLoaded: true,
 			CommonCategory: commonCategory(Document{Metadata: hit.Metadata}),
 		}
