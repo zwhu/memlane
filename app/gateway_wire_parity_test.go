@@ -4092,7 +4092,12 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 		t.Fatalf("B2 document ingest SourceMeta = %+v, want empty SessionID and ContextDate=%s", docMeta, today)
 	}
 
-	// Seed a distilled memory ("memory" + source_entry_ids) and a direct memory ("direct" + empty session_id + today date).
+	// Seed a distilled memory ("memory" + source_entry_ids using real entry_id UUID distinct from row_id & message_id)
+	// and a direct memory ("direct" + empty session_id + today date).
+	const (
+		doneEntryID1 = "entry-uuid-done-1"
+		doneEntryID2 = "entry-uuid-done-2"
+	)
 	now := time.Now()
 	check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
 		DatasetID: datasetID, DocID: "mem-distilled", Kind: "memory", IsKnowledge: true,
@@ -4105,7 +4110,8 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 		EffectiveDate: today, CreatedAtNS: domain.FormatUTCNS(now.Add(-time.Second)), ContentHash: "h-direct",
 	}))
 	check(store.WriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE memories SET source_message_ids_json='["qa-entry-1","qa-entry-2"]' WHERE id='mem-distilled'`)
+		_, err := tx.ExecContext(ctx, `UPDATE memories SET source_message_ids_json=? WHERE id='mem-distilled'`,
+			fmt.Sprintf("[%q]", doneEntryID1))
 		return err
 	}))
 
@@ -4113,6 +4119,7 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 	check(err)
 	apiKnowledge, err := apiClient.ListKnowledge(ctx, api.KnowledgePageOptions{ProjectID: projectID, Limit: 10})
 	check(err)
+	var mappedDistilled Item
 	assertB2Items := func(label string, items []api.CatalogItem) {
 		t.Helper()
 		byID := map[string]api.CatalogItem{}
@@ -4124,23 +4131,24 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 		if !ok1 || !ok2 {
 			t.Fatalf("B2 %s missing seeded items: %+v", label, items)
 		}
-		if dist.MemoryKind != "memory" || !slices.Equal(dist.SourceEntryIDs, []string{"qa-entry-1", "qa-entry-2"}) || dist.SessionID != "sess-done" {
+		if dist.MemoryKind != "memory" || !slices.Equal(dist.SourceEntryIDs, []string{doneEntryID1}) || dist.SessionID != "sess-done" {
 			t.Fatalf("B2 %s distilled = %+v", label, dist)
 		}
 		if dirItem.MemoryKind != "direct" || len(dirItem.SourceEntryIDs) != 0 || dirItem.SessionID != "" || dirItem.EffectiveDate != today {
 			t.Fatalf("B2 %s direct = %+v", label, dirItem)
 		}
 		mapped := catalogItemToItem(dist, "")
-		if !slices.Equal(mapped.SourceEntryIDs, []string{"qa-entry-1", "qa-entry-2"}) {
+		if !slices.Equal(mapped.SourceEntryIDs, []string{doneEntryID1}) {
 			t.Fatalf("B2 %s catalogItemToItem dropped SourceEntryIDs: %+v", label, mapped)
 		}
+		mappedDistilled = mapped
 	}
 	assertB2Items("desktop.listKnowledgePage", knowledgePage.Items)
 	assertB2Items("apiClient.ListKnowledge", apiKnowledge.Items)
 
 	distBody, err := apiClient.GetKnowledgeDocument(ctx, datasetID, "mem-distilled")
 	check(err)
-	if distBody.MemoryKind != "memory" || !slices.Equal(distBody.SourceEntryIDs, []string{"qa-entry-1", "qa-entry-2"}) {
+	if distBody.MemoryKind != "memory" || !slices.Equal(distBody.SourceEntryIDs, []string{doneEntryID1}) {
 		t.Fatalf("B2 document detail distilled = %+v", distBody)
 	}
 	directBody, err := apiClient.GetKnowledgeDocument(ctx, datasetID, "mem-direct")
@@ -4169,26 +4177,56 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 		t.Fatal("B4 expected Inbox().ProcessOnce to archive deferred capture_qa")
 	}
 
-	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-		Receipt: domain.CaptureReceipt{
-			CaptureKey: "ck-done", UserID: userID, DatasetID: datasetID, SessionID: "sess-done",
-			MessageID: "msg-done-1", PayloadSHA256: "sha-done-1", EntryType: "capture_qa", Status: "succeeded",
-		},
-		Inbox: domain.CaptureInboxItem{
-			ID: "task-done-1", ProjectID: projectID, DatasetID: datasetID, AgentID: agentID,
-			SessionID: "sess-done", MessageID: "msg-done-1", CaptureKey: "ck-done",
-			Kind: "capture_qa", PayloadJSON: `{"question":"已完成提炼问题","answer":"已完成提炼回答"}`,
-		},
-		Archive: &domain.CaptureArchiveInput{
-			EventAt: domain.FormatUTCNS(now.Add(-1 * time.Minute)), Title: "已提炼会话", DeliveryPurpose: "qa",
-		},
-	})
+	for _, seed := range []struct {
+		key, taskID, msgID, entryID, question, answer string
+		offset                                        time.Duration
+	}{
+		{"ck-done-1", "task-done-1", "msg-done-1", doneEntryID1, "已完成提炼问题", "已完成提炼回答", -2 * time.Minute},
+		{"ck-done-2", "task-done-2", "msg-done-2", doneEntryID2, "同会话另一问题", "同会话另一回答", -1 * time.Minute},
+	} {
+		_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+			Receipt: domain.CaptureReceipt{
+				CaptureKey: seed.key, UserID: userID, DatasetID: datasetID, SessionID: "sess-done",
+				MessageID: seed.msgID, PayloadSHA256: "sha-" + seed.key, EntryType: "capture_qa", Status: "succeeded",
+			},
+			Inbox: domain.CaptureInboxItem{
+				ID: seed.taskID, ProjectID: projectID, DatasetID: datasetID, AgentID: agentID,
+				SessionID: "sess-done", MessageID: seed.msgID, CaptureKey: seed.key,
+				Kind: "capture_qa", PayloadJSON: fmt.Sprintf(`{"question":%q,"answer":%q}`, seed.question, seed.answer),
+			},
+			Archive: &domain.CaptureArchiveInput{
+				EventAt: domain.FormatUTCNS(now.Add(seed.offset)), Title: "已提炼会话", DeliveryPurpose: "qa",
+			},
+		})
+		check(err)
+		check(store.WriteTx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx,
+				`UPDATE messages SET entry_id=?,capture_phase='saved',extract_phase='succeeded',extract_ready_at='' WHERE task_id=?`,
+				seed.entryID, seed.taskID)
+			return err
+		}))
+	}
+
+	// Verify real desktop.rawSessionHistory returns distinct ArchiveID (row_id), ID (message_id), and EntryID (entry_id),
+	// and that U2 qaMatchesEntrySet anchors the exact QA turn from mem-distilled's source_entry_ids.
+	doneItem := Item{
+		ID: "sess-done", Dataset: datasetID, Kind: "会话",
+		Session: &api.Session{ID: "sess-done", Dataset: datasetID, User: userID, Agent: agentID, ArchiveBacked: true},
+	}
+	doneHist, err := desktop.rawSessionHistory(ctx, doneItem, 0, 0)
 	check(err)
-	check(store.WriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`UPDATE messages SET capture_phase='saved',extract_phase='succeeded',extract_ready_at='' WHERE task_id='task-done-1'`)
-		return err
-	}))
+	if len(doneHist.QAs) != 2 {
+		t.Fatalf("B2/U2 done session-history QAs len = %d, want 2: %+v", len(doneHist.QAs), doneHist.QAs)
+	}
+	qa0, qa1 := doneHist.QAs[0], doneHist.QAs[1]
+	if qa0.ArchiveID == "" || qa0.ID != "msg-done-1" || qa0.EntryID != doneEntryID1 ||
+		qa0.ArchiveID == qa0.ID || qa0.ArchiveID == qa0.EntryID || qa0.ID == qa0.EntryID {
+		t.Fatalf("B2/U2 expected distinct row_id/message_id/entry_id on real rawSessionHistory QA: %+v", qa0)
+	}
+	entrySet := sourceEntryIDSet(mappedDistilled)
+	if !qaMatchesEntrySet(entrySet, qa0) || qaMatchesEntrySet(entrySet, qa1) {
+		t.Fatalf("B2/U2 qaMatchesEntrySet failed against real rawSessionHistory output: set=%v qa0=%+v qa1=%+v", entrySet, qa0, qa1)
+	}
 
 	// --- B4a: Deferred queued QA exposes manual_extract_state="available", and apiClient.ExtractRawSessionQA releases it ---
 	deferredItem := Item{
@@ -4248,12 +4286,12 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 	}
 	assertB2Items("overview.RecentItems", apiOv.RecentItems)
 
-	// --- B3: /api/search & /recall SearchHit fields + descending relevance score ---
+	// --- B3: /api/search & /recall SearchHit fields + descending relevance score + rawqa enrichment ---
 	eng.mu.Lock()
-	// Supply hits intentionally unsorted to verify /recall sorts descending, then descending for /api/search.
+	// Supply hits intentionally unsorted (and omit AgentID/UserID on rawqa: hit to verify /api/search enrichment).
 	eng.searchHits = []engine.SearchHit{
-		{DatasetID: datasetID, DocumentID: "rawqa:qa-entry-1", Title: "Raw QA", Snippet: "raw answer", Score: 0.62, SessionID: "sess-done", SourceEntryIDs: []string{"qa-entry-1"}, NativeKind: "qa", SourceType: engine.SearchSourceRawQA},
-		{DatasetID: datasetID, DocumentID: "mem-distilled", Title: "Distilled Lesson", Snippet: "distilled body", Score: 0.91, SessionID: "sess-done", SourceEntryIDs: []string{"qa-entry-1", "qa-entry-2"}, NativeKind: "memory", SourceType: engine.SearchSourceMemory},
+		{DatasetID: datasetID, DocumentID: "rawqa:" + doneEntryID1, Title: "Raw QA", Snippet: "raw answer", Score: 0.62, SessionID: "sess-done", SourceEntryIDs: []string{doneEntryID1}, NativeKind: "qa", SourceType: engine.SearchSourceRawQA},
+		{DatasetID: datasetID, DocumentID: "mem-distilled", Title: "Distilled Lesson", Snippet: "distilled body", Score: 0.91, SessionID: "sess-done", SourceEntryIDs: []string{doneEntryID1}, NativeKind: "memory", SourceType: engine.SearchSourceMemory},
 		{DatasetID: datasetID, DocumentID: "mem-direct", Title: "Direct Note", Snippet: "direct body", Score: 0.78, SessionID: "", SourceEntryIDs: nil, NativeKind: "direct", SourceType: engine.SearchSourceMemory},
 	}
 	eng.mu.Unlock()
@@ -4278,7 +4316,7 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 	if len(recallWire.Hits) != 3 {
 		t.Fatalf("B3 /recall hits len = %d, want 3: %s", len(recallWire.Hits), string(rawRecall))
 	}
-	if recallWire.Hits[0]["document_id"] != "mem-distilled" || recallWire.Hits[1]["document_id"] != "mem-direct" || recallWire.Hits[2]["document_id"] != "rawqa:qa-entry-1" {
+	if recallWire.Hits[0]["document_id"] != "mem-distilled" || recallWire.Hits[1]["document_id"] != "mem-direct" || recallWire.Hits[2]["document_id"] != "rawqa:"+doneEntryID1 {
 		t.Fatalf("B3 /recall hits not sorted descending by relevance score: %s", string(rawRecall))
 	}
 	// Verify source_entry_ids is always a JSON array (never null) and session_id is always present.
@@ -4302,24 +4340,46 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 		t.Fatalf("B3 apiClient.Search scores not descending: %+v", searchResp.SemanticHits)
 	}
 	h0, h2 := searchResp.SemanticHits[0], searchResp.SemanticHits[2]
-	if h0.SessionID != "sess-done" || !slices.Equal(h0.SourceEntryIDs, []string{"qa-entry-1", "qa-entry-2"}) || h0.NativeKind != "memory" || h0.SourceType != "memory" {
+	if h0.SessionID != "sess-done" || !slices.Equal(h0.SourceEntryIDs, []string{doneEntryID1}) || h0.NativeKind != "memory" || h0.SourceType != "memory" {
 		t.Fatalf("B3 api.SearchHit[0] parity mismatch: %+v", h0)
 	}
-	if h2.DocumentID != "rawqa:qa-entry-1" || h2.SessionID != "sess-done" || !slices.Equal(h2.SourceEntryIDs, []string{"qa-entry-1"}) || h2.NativeKind != "qa" || h2.SourceType != "raw_qa" {
-		t.Fatalf("B3 api.SearchHit[2] parity mismatch: %+v", h2)
+	if h2.DocumentID != "rawqa:"+doneEntryID1 || h2.SessionID != "sess-done" || h2.AgentID != agentID || h2.UserID != userID ||
+		!slices.Equal(h2.SourceEntryIDs, []string{doneEntryID1}) || h2.NativeKind != "qa" || h2.SourceType != "raw_qa" {
+		t.Fatalf("B3 api.SearchHit[2] parity/enrichment mismatch: %+v", h2)
 	}
 	mappedSearch := search.MapSearchResponse(searchResp, "Distilled", map[string]bool{datasetID: true})
-	var foundRawQA, foundMem bool
-	for _, it := range mappedSearch {
-		if search.IsRawQA(it) && it.Source == "sess-done" && it.SourceDocument == "rawqa:qa-entry-1" {
-			foundRawQA = true
+	var rawQASearchItem *Item
+	var foundMem bool
+	for i := range mappedSearch {
+		it := mappedSearch[i]
+		if search.IsRawQA(it) && it.Source == "sess-done" && it.SourceDocument == "rawqa:"+doneEntryID1 {
+			copyItem := it
+			rawQASearchItem = &copyItem
 		}
 		if !search.IsRawQA(it) && it.ID == "mem-distilled" {
 			foundMem = true
 		}
 	}
-	if !foundRawQA || !foundMem {
+	if rawQASearchItem == nil || !foundMem {
 		t.Fatalf("B3/U1 MapSearchResponse did not classify memory vs raw_qa: %+v", mappedSearch)
+	}
+
+	// End-to-end U1 search click: openRawQAResult -> real gateway rawSessionHistory -> qaMatchesRawRecall matches exact QA by EntryID!
+	appInst, updates := p1TestApp(t, base, base, tokenFile)
+	appInst.Client.HTTP = httpClient
+	appInst.Config.Projects = []Project{{ID: projectID, Name: "CUA Project", Dataset: datasetID}}
+	check(appInst.openRawQAResult(*rawQASearchItem, appInst.readingLocation()))
+	rawPane := appInst.state()
+	drainReading(t, updates, func() bool { return !rawPane.Loading && !rawPane.Reading })
+	if rawPane.RawRecall == nil || !rawPane.RawRecall.EntryIDs[doneEntryID1] || len(rawPane.RawRecall.ArchiveIDs) != 0 ||
+		rawPane.RawRecall.AgentID != agentID || rawPane.RawRecall.UserID != userID {
+		t.Fatalf("U1 openRawQAResult recall context mismatch: %+v", rawPane.RawRecall)
+	}
+	if rawPane.Selected == nil || rawPane.Selected.Detail == nil || len(rawPane.Selected.Detail.QAs) != 2 {
+		t.Fatalf("U1 openRawQAResult did not load real session history: selected=%+v err=%q", rawPane.Selected, rawPane.Error)
+	}
+	if !qaMatchesRawRecall(rawPane.RawRecall, rawPane.Selected.Detail.QAs[0]) || qaMatchesRawRecall(rawPane.RawRecall, rawPane.Selected.Detail.QAs[1]) {
+		t.Fatalf("U1 qaMatchesRawRecall failed on real gateway session history: recall=%+v qas=%+v", rawPane.RawRecall, rawPane.Selected.Detail.QAs)
 	}
 
 	// --- U1: GET /api/search/recent returns session_items decoded by api.RecentSearchResponse ---

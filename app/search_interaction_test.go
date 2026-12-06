@@ -584,15 +584,21 @@ func TestSearchRawQAResultJumpsToRawRecordsSession(t *testing.T) {
 	a := projectUIFixture()
 	a.Update = nil
 	origin := a.readingLocation()
-	i := Item{ID: "rawqa:e-1", Dataset: "ds", Kind: appsearch.KindRawQA, SourceDocument: "rawqa:e-1",
-		Source: "sess-9", SourceAgent: "agy", SourceEntryIDs: []string{"e-1"}, Title: "安装 cua", Preview: "安装 cua-driver"}
+	i := Item{ID: "rawqa:entry-uuid-1", Dataset: "ds", Kind: appsearch.KindRawQA, SourceDocument: "rawqa:entry-uuid-1",
+		Source: "sess-9", SourceAgent: "agy", SourceUser: "u-1", SourceEntryIDs: []string{"entry-uuid-1"}, Title: "安装 cua", Preview: "安装 cua-driver"}
 	if err := a.openReadingResult(i, origin); err != nil {
 		t.Fatal(err)
 	}
 	s := a.state()
 	require(t, a.page == "知识" && a.kind == "原始记录", "raw QA hit must open 原始记录, not 记忆", a.page, a.kind)
-	require(t, s.RawRecall != nil && !s.RawRecall.UnavailableOnly && s.RawRecall.SessionID == "sess-9" && s.RawRecall.MessageIDs["e-1"] && s.RawRecall.AgentID == "agy",
-		"raw QA hit lost its session/turn target", s.RawRecall)
+	require(t, s.RawRecall != nil && !s.RawRecall.UnavailableOnly && s.RawRecall.SessionID == "sess-9" &&
+		s.RawRecall.EntryIDs["entry-uuid-1"] && len(s.RawRecall.ArchiveIDs) == 0 && s.RawRecall.ArchiveBacked &&
+		s.RawRecall.AgentID == "agy" && s.RawRecall.UserID == "u-1",
+		"raw QA hit lost its session/entry target or polluted ArchiveIDs", s.RawRecall)
+	require(t, qaMatchesRawRecall(s.RawRecall, QA{ID: "msg-1", ArchiveID: "42", EntryID: "entry-uuid-1"}),
+		"qaMatchesRawRecall must match archived QA by EntryID when ArchiveID/ID differ")
+	require(t, !qaMatchesRawRecall(s.RawRecall, QA{ID: "msg-2", ArchiveID: "43", EntryID: "entry-uuid-2"}),
+		"qaMatchesRawRecall matched an unrelated archived QA")
 	require(t, s.Selected != nil && s.Selected.ID == "sess-9" && s.Selected.Session != nil, "session was not selected", s.Selected)
 	require(t, a.hasSearchOriginFor(s) && a.searchAnchor == nil, "return-to-search origin missing or anchor leaked a fake row")
 }

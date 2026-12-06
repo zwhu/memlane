@@ -207,6 +207,9 @@ type SearchHit struct {
 	DirectMatch  bool    `json:"-"`
 	// SessionID is the originating session when known, otherwise "".
 	SessionID string `json:"session_id"`
+	// AgentID and UserID identify the owning archived session subject when known.
+	AgentID string `json:"agent_id,omitempty"`
+	UserID  string `json:"user_id,omitempty"`
 	// SourceEntryIDs lists the archive entry IDs a memory was distilled from;
 	// a raw Q&A hit lists its own entry ID. Always serialized as an array.
 	SourceEntryIDs []string `json:"source_entry_ids"`

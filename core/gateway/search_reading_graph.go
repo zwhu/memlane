@@ -108,6 +108,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		if len(hits) > in.Limit {
 			hits = hits[:in.Limit]
 		}
+		if err = enrichSearchHits(searchCtx, s.store.Reader(), hits); writeDomainError(w, err) {
+			return
+		}
 	}
 	if r.Method == http.MethodPost {
 		s.searches.add(searchEntry{in.Query, in.Filter, in.ProjectID, in.DatasetID, len(items) + len(sessions) + len(hits), domain.NowUTCNS()})
@@ -173,6 +176,80 @@ func (s *Server) filterSemanticHits(ctx context.Context, filter string, hits []e
 		}
 	}
 	return out, nil
+}
+
+// enrichSearchHits fills SessionID/AgentID/UserID on rawqa: semantic search hits
+// from archived messages (consistent with enrichRecallHits in overview.go) so
+// desktop search clicks can open the exact agent/user session without ambiguity.
+func enrichSearchHits(ctx context.Context, db sqlRead, hits []engine.SearchHit) error {
+	candidates := map[[2]string][]*engine.SearchHit{}
+	var wanted [][2]string
+	for i := range hits {
+		hit := &hits[i]
+		entryID, ok := strings.CutPrefix(hit.DocumentID, "rawqa:")
+		if !ok || entryID == "" {
+			continue
+		}
+		if hit.SourceType != "" && hit.SourceType != engine.SearchSourceRawQA {
+			continue
+		}
+		if hit.SessionID != "" && hit.AgentID != "" && hit.UserID != "" {
+			continue
+		}
+		key := [2]string{domain.CatalogIdentityKey(hit.DatasetID), entryID}
+		if len(candidates[key]) == 0 {
+			wanted = append(wanted, key)
+		}
+		candidates[key] = append(candidates[key], hit)
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(wanted)
+	if err != nil {
+		return err
+	}
+	type target struct {
+		key                         [2]string
+		sessionID, userID, agentID  string
+	}
+	rows, err := readRows(ctx, db, `WITH wanted AS (
+		SELECT json_extract(value,'$[0]') identity,json_extract(value,'$[1]') entry_id FROM json_each(?)
+	), knowledge AS MATERIALIZED (
+		SELECT DISTINCT w.identity,w.entry_id FROM wanted w JOIN memories m ON m.id='rawqa:'||w.entry_id
+		WHERE memlane_catalog_identity(m.dataset_id)=w.identity AND m.kind IN ('memory','direct')
+		AND m.lifecycle_state IN ('active','stale')
+	), ranked AS (
+		SELECT w.identity,w.entry_id,m.session_id,m.user_id,m.agent_id,
+			row_number() OVER (PARTITION BY w.identity,w.entry_id ORDER BY m.updated_at DESC,m.row_id DESC) AS rank
+		FROM wanted w JOIN messages m ON m.entry_id=w.entry_id AND memlane_catalog_identity(m.dataset_id)=w.identity
+		JOIN projects p ON p.dataset_id=m.dataset_id AND p.status='active'
+		WHERE m.kind='capture_qa' AND m.archive_state='available' AND m.session_id<>''
+		AND NOT EXISTS (SELECT 1 FROM knowledge k WHERE k.identity=w.identity AND k.entry_id=w.entry_id)
+	)
+	SELECT identity,entry_id,session_id,user_id,agent_id FROM ranked WHERE rank=1`,
+		[]any{string(encoded)}, func(row rowScanner) (target, error) {
+			var t target
+			err := row.Scan(&t.key[0], &t.key[1], &t.sessionID, &t.userID, &t.agentID)
+			return t, err
+		})
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		for _, hit := range candidates[row.key] {
+			if hit.SessionID == "" {
+				hit.SessionID = row.sessionID
+			}
+			if hit.AgentID == "" {
+				hit.AgentID = row.agentID
+			}
+			if hit.UserID == "" {
+				hit.UserID = row.userID
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datasetRef, matchedNames map[codexThreadKey]string) ([]catalogItem, []rawItem, error) {

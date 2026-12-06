@@ -33,6 +33,13 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	if page != "设置" {
 		a.settingsOrigin = nil
 	}
+	if a.page == "知识" || a.page == "通用知识" {
+		if leaving := a.state(); leaving != nil && (leaving.ReadingSource ||
+			len(leaving.History) > a.overviewSourceFloor[leaving] ||
+			(leaving.SourcePage != nil && leaving.SourceReturn == nil && len(leaving.History) > 0)) {
+			a.clearInlineSource(leaving)
+		}
+	}
 	if a.page == "总览" && page != "总览" {
 		a.leaveOverview(a.panes)
 	}
@@ -55,11 +62,15 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		if p.readCancel != nil {
 			p.readCancel()
 		}
+		if p.ReadingSource {
+			p.readRequest++
+		}
 		if p.cancel != nil {
 			p.cancel()
 			p.Loading = false
-			p.Reading = false
 		}
+		p.Reading = false
+		p.ReadingSource = false
 	}
 	a.page = page
 	if page == "用户画像" {

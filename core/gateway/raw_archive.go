@@ -17,6 +17,7 @@ type sessionQA struct {
 	AuxiliaryKind      string `json:"auxiliary_kind,omitempty"`
 	ManualExtractState string `json:"manual_extract_state,omitempty"`
 	ArchiveID          string `json:"archive_id,omitempty"`
+	EntryID            string `json:"entry_id,omitempty"`
 	ID                 string `json:"qa_id"`
 	Question           string `json:"question"`
 	Answer             string `json:"answer"`
@@ -85,7 +86,7 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 			_ = json.Unmarshal([]byte(row.Body), &content)
 			question, answer := truncateRunes(content.Question, 16000), truncateRunes(content.Answer, 16000)
 			out.QAs = append(out.QAs, sessionQA{
-				ID: row.ID, ArchiveID: row.ArchiveID, ManualExtractState: row.ManualState, AuxiliaryKind: row.AuxiliaryKind,
+				ID: row.ID, ArchiveID: row.ArchiveID, EntryID: row.EntryID, ManualExtractState: row.ManualState, AuxiliaryKind: row.AuxiliaryKind,
 				Question: question, Answer: answer, QuestionTruncated: question != content.Question, AnswerTruncated: answer != content.Answer,
 			})
 		}

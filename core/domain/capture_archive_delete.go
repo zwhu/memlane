@@ -151,7 +151,7 @@ func (s *Store) QueueArchivedQA(ctx context.Context, project string, a CaptureAr
 	return queued, nil
 }
 
-type ArchivedSessionMessage struct{ ID, ArchiveID, Body, ManualState, AuxiliaryKind string }
+type ArchivedSessionMessage struct{ ID, ArchiveID, EntryID, Body, ManualState, AuxiliaryKind string }
 
 const unifiedArchiveRows = ` FROM messages m WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
 	AND archive_state='available' AND EXISTS(SELECT 1 FROM projects p WHERE p.dataset_id=m.dataset_id AND p.kind='project' AND p.status='active')`
@@ -184,7 +184,7 @@ func (s *UnifiedStore) ReadArchivedSessionPage(ctx context.Context, scope Captur
 }
 
 func ReadArchivedSessionPage(ctx context.Context, db sqlReader, scope CaptureArchiveScope, kind string, upper int64, limit, offset int) ([]ArchivedSessionMessage, error) {
-	return queryOptionalList(ctx, db, `SELECT `+unifiedArchiveMessageID+`,CAST(row_id AS TEXT),`+unifiedArchiveBody+`,
+	return queryOptionalList(ctx, db, `SELECT `+unifiedArchiveMessageID+`,CAST(row_id AS TEXT),coalesce(entry_id,''),`+unifiedArchiveBody+`,
 		CASE WHEN kind<>'capture_qa' OR auxiliary_kind<>'' THEN ''
 			WHEN coalesce(json_extract(meta_json,'$.manual_requested_at'),'')<>'' THEN
 				CASE WHEN extract_phase IN ('awaiting_capture','debouncing','queued','retry_backoff','claimed','dispatched','engine_waiting','engine_started') THEN 'queued' ELSE '' END
@@ -194,12 +194,12 @@ func ReadArchivedSessionPage(ctx context.Context, db sqlReader, scope CaptureArc
 }
 
 func scanUnifiedArchiveMessage(row scanner) (m ArchivedSessionMessage, err error) {
-	err = row.Scan(&m.ID, &m.ArchiveID, &m.Body, &m.ManualState, &m.AuxiliaryKind)
+	err = row.Scan(&m.ID, &m.ArchiveID, &m.EntryID, &m.Body, &m.ManualState, &m.AuxiliaryKind)
 	return
 }
 
 func (s *UnifiedStore) RecentArchivedQA(ctx context.Context, dataset, session, agent, user string) ([]ArchivedSessionMessage, error) {
-	return queryOptionalList(ctx, s.Reader(), `SELECT entry_id,CAST(row_id AS TEXT),`+unifiedArchiveBody+`,'',auxiliary_kind`+
+	return queryOptionalList(ctx, s.Reader(), `SELECT entry_id,CAST(row_id AS TEXT),coalesce(entry_id,''),`+unifiedArchiveBody+`,'',auxiliary_kind`+
 		unifiedArchiveRows+` AND kind='capture_qa' AND auxiliary_kind='' ORDER BY event_at DESC,row_id DESC LIMIT 6`,
 		scanUnifiedArchiveMessage, dataset, session, agent, user)
 }

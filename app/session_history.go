@@ -231,7 +231,7 @@ func (a *App) readFullSessionMessage(s *pane, item Item, id, kind string) {
 					page.QAs = slices.Clone(page.QAs)
 					for n := range page.QAs {
 						if page.QAs[n].ArchiveID == id {
-							full.ID, full.ArchiveID, full.ManualExtractState = page.QAs[n].ID, id, page.QAs[n].ManualExtractState
+							full.ID, full.ArchiveID, full.EntryID, full.ManualExtractState = page.QAs[n].ID, id, page.QAs[n].EntryID, page.QAs[n].ManualExtractState
 							page.QAs[n] = full
 						}
 					}
@@ -342,6 +342,7 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 // Keep the knowledge pane intact while showing the source in its actual record tab.
 func (a *App) openSourceRecord(origin *pane, knowledge, session Item, page *SessionHistoryPage) {
 	location := a.readingLocation()
+	a.clearInlineSource(origin)
 	cancelPaneLoad(origin)
 	origin.Loading = false
 	a.epoch++
@@ -505,6 +506,9 @@ func qaMatchesEntrySet(set map[string]bool, q QA) bool {
 	if len(set) == 0 {
 		return false
 	}
+	if eid := strings.TrimSpace(q.EntryID); eid != "" && set[eid] {
+		return true
+	}
 	if aid := strings.TrimSpace(q.ArchiveID); aid != "" && set[aid] {
 		return true
 	}
@@ -540,8 +544,10 @@ func (a *App) sourceContext(c *ui.Context, s *pane) {
 		switch {
 		case matchedAnchor:
 			homeText(c, "已定位到提炼所依据的来源问答。", homeMeta)
-		case len(entrySet) > 0:
+		case len(entrySet) > 0 && s.SourcePage != nil && s.SourcePage.QAMore:
 			homeText(c, fmt.Sprintf("已记录 %d 条来源问答位置，可加载更多问答查看。", len(entrySet)), homeMeta)
+		case len(entrySet) > 0:
+			homeText(c, "已记录来源问答位置，当前会话中未找到对应问答。", homeMeta)
 		default:
 			homeText(c, "会话级出处 · 未提供具体问答或工具轨迹的位置。", homeMeta)
 		}

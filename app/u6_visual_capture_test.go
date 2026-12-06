@@ -42,7 +42,7 @@ func TestCaptureU6PolishScreenshots(t *testing.T) {
 		// 1. 全部项目 modal (single-row list — no extra top/bottom borders)
 		allProj := settingsFixture()
 		allProj.SetAppearancePreferenceForTest(dark)
-		allProj.Config.Projects = []Project{{ID: "p1", Name: "memlane", Path: "/Users/bytedance/work/AI/memlane", Dataset: "ds-1"}}
+		allProj.Config.Projects = []Project{{ID: "p1", Name: "memlane", Path: "/Users/demo/work/memlane", Dataset: "ds-1"}}
 		allProj.openAllProjects()
 		save("u6-all-projects-single", ui.NewTester(allProj.View, 1200, 820), dark)
 
@@ -76,7 +76,7 @@ func TestCaptureU6PolishScreenshots(t *testing.T) {
 				{ID: "a5", Kind: "traex", Name: "traex"},
 			},
 			Projects: []AccessProject{{
-				ID: "p1", Name: "memlane", Dataset: "ds-1", Aliases: []string{"/Users/bytedance/work/AI/memlane"},
+				ID: "p1", Name: "memlane", Dataset: "ds-1", Aliases: []string{"/Users/demo/work/memlane"},
 				Status: "verified", DesiredRevision: 5,
 				Overrides: map[string]ProjectOverride{"a1": {Access: &maintain}},
 			}},

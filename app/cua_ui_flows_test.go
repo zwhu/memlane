@@ -80,15 +80,15 @@ func TestSourceContextAnchorsExactQAEntry(t *testing.T) {
 	a.page, a.kind, a.project = "知识", "知识", 0
 	s := a.state()
 	origin := *s.Selected
-	origin.SourceEntryIDs = []string{"qa-entry-2"}
+	origin.SourceEntryIDs = []string{"entry-uuid-2"}
 	sess := Session{ID: "antigravity-src-2", Dataset: origin.Dataset, Agent: "antigravity"}
 	srcItem := Item{
 		ID: sess.ID, Dataset: origin.Dataset, Kind: "会话", Session: &sess, BodyLoaded: true,
 		Detail: &SessionDetail{
 			Session: sess, Count: 2,
 			QAs: []QA{
-				{ID: "q1", ArchiveID: "qa-entry-1", Question: "第一问", Answer: "第一答"},
-				{ID: "q2", ArchiveID: "qa-entry-2", Question: "目标出处问题", Answer: "目标出处回答"},
+				{ID: "msg-1", ArchiveID: "41", EntryID: "entry-uuid-1", Question: "第一问", Answer: "第一答"},
+				{ID: "msg-2", ArchiveID: "42", EntryID: "entry-uuid-2", Question: "目标出处问题", Answer: "目标出处回答"},
 			},
 		},
 	}
@@ -101,14 +101,73 @@ func TestSourceContextAnchorsExactQAEntry(t *testing.T) {
 	for _, r := range rows {
 		if r.kind == detailRowQAPrompt && r.sourceAnchor {
 			anchored++
-			requiref(t, r.messageID == "qa-entry-2", "wrong QA anchored: %+v", r)
+			requiref(t, r.messageID == "42", "wrong QA anchored: %+v", r)
 		}
 	}
-	requiref(t, anchored == 1, "expected 1 anchored QA row, got %d", anchored)
+	requiref(t, anchored == 1, "expected 1 anchored QA row via EntryID, got %d", anchored)
 
 	tt := ui.NewTester(a.View, 1200, 820)
 	assertHasText(t, tt, "已定位到提炼所依据的来源问答。", "来源问答")
 	require(t, !tt.HasText("会话级出处 · 未提供具体问答或工具轨迹的位置。"), "should not show generic session-level fallback when source_entry_ids matched")
+
+	// When all QAs are already loaded (!QAMore) and none match, do not tell the user to load more.
+	origin.SourceEntryIDs = []string{"entry-uuid-missing"}
+	s.History = []Item{origin}
+	s.SourcePage.QAMore = false
+	ttAllLoaded := ui.NewTester(a.View, 1200, 820)
+	assertHasText(t, ttAllLoaded, "已记录来源问答位置，当前会话中未找到对应问答。")
+	require(t, !ttAllLoaded.HasText("可加载更多问答查看"), "must not prompt to load more when QAMore is false")
+}
+
+func TestClearInlineSourceAcrossOpenSourceRecordSidebarAndInFlightRead(t *testing.T) {
+	// 1. Clicking 在原始记录中打开 (openSourceRecord) must clear inline provenance on origin 记忆 pane.
+	a := projectUIFixture()
+	a.page, a.kind, a.project = "知识", "知识", 0
+	originPane := a.state()
+	originMem := *originPane.Selected
+	sess := Session{ID: "antigravity-src-open", Dataset: originMem.Dataset, Agent: "antigravity"}
+	sessItem := Item{ID: sess.ID, Dataset: originMem.Dataset, Kind: "会话", Session: &sess}
+	originPane.History = []Item{originMem}
+	originPane.Selected = &sessItem
+	originPane.SourcePage = &SessionHistoryPage{SessionDetail: SessionDetail{Session: sess}}
+
+	a.openSourceRecord(originPane, originMem, sessItem, originPane.SourcePage)
+	requiref(t, len(originPane.History) == 0 && originPane.SourcePage == nil && originPane.Selected != nil && originPane.Selected.ID == originMem.ID,
+		"openSourceRecord left stale inline source on origin pane: selected=%+v history=%+v", originPane.Selected, originPane.History)
+
+	// Returning from 原始记录 restores 记忆 pane with originMem cleanly selected (not stale session).
+	a.returnFromSource(a.state())
+	requiref(t, a.page == "知识" && a.kind == "知识", "returnFromSource did not return to 记忆: %s/%s", a.page, a.kind)
+	requiref(t, len(originPane.History) == 0 && originPane.Selected != nil && originPane.Selected.ID == originMem.ID,
+		"returnFromSource left stale inline source: selected=%+v history=%+v", originPane.Selected, originPane.History)
+
+	// 2. Sidebar navigation (navigateKind) must clear inline provenance on project 记忆 pane.
+	originPane.History = []Item{originMem}
+	originPane.Selected = &sessItem
+	originPane.SourcePage = &SessionHistoryPage{SessionDetail: SessionDetail{Session: sess}}
+	a.navigate("总览", 0)
+	requiref(t, len(originPane.History) == 0 && originPane.SourcePage == nil && originPane.Selected != nil && originPane.Selected.ID == originMem.ID,
+		"navigateKind to sidebar item leaked inline source: selected=%+v history=%+v", originPane.Selected, originPane.History)
+
+	// 3. Navigating away while a.source(s) is still in flight (ReadingSource==true, len(History)==0)
+	// must reset ReadingSource and advance readRequest to fence out the in-flight callback.
+	a.navigateKind("知识", 0, "知识")
+	originPane = a.state()
+	reqBefore := originPane.readRequest
+	originPane.Reading, originPane.ReadingSource = true, true
+	a.switchProjectKind("原始记录")
+	requiref(t, !originPane.Reading && !originPane.ReadingSource && originPane.readRequest > reqBefore,
+		"in-flight ReadingSource was not cleared/fenced on tab switch: reading=%v readingSource=%v req=%d->%d",
+		originPane.Reading, originPane.ReadingSource, reqBefore, originPane.readRequest)
+
+	// Same check on navigateKind while ReadingSource==true and len(History)==0.
+	a.switchProjectKind("知识")
+	reqBefore = originPane.readRequest
+	originPane.Reading, originPane.ReadingSource = true, true
+	a.navigate("通用知识", 0)
+	requiref(t, !originPane.Reading && !originPane.ReadingSource && originPane.readRequest > reqBefore,
+		"in-flight ReadingSource was not cleared/fenced on navigateKind: reading=%v readingSource=%v req=%d->%d",
+		originPane.Reading, originPane.ReadingSource, reqBefore, originPane.readRequest)
 }
 
 func TestKnowledgeFilterBarHasRefreshAndLeftAlignedSort(t *testing.T) {

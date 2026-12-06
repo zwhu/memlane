@@ -325,6 +325,10 @@ func mapSemanticHit(hit api.SearchHit) Item {
 		if i.SourceAgent == "" {
 			i.SourceAgent = metaText(hit.Metadata, "agent_id")
 		}
+		i.SourceUser = strings.TrimSpace(hit.UserID)
+		if i.SourceUser == "" {
+			i.SourceUser = metaText(hit.Metadata, "user_id")
+		}
 		i.SourceEntryIDs = hitSourceEntries(hit)
 	case "file":
 		i.Kind = KindRawDocument

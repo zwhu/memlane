@@ -16,7 +16,22 @@ func isRawRecordKind(kind string) bool {
 // every source-session cursor is dropped, so coming back to 记忆 later never
 // shows a stale provenance session.
 func (a *App) clearInlineSource(s *pane) {
-	if s == nil || len(s.History) == 0 {
+	if s == nil {
+		return
+	}
+	if len(s.History) == 0 {
+		if s.ReadingSource {
+			cancelPaneRead(s)
+			s.readRequest++
+			s.Reading, s.ReadingSource = false, false
+		}
+		return
+	}
+	if s.SourceReturn != nil {
+		// Raw-records pane opened via openSourceRecord keeps its real session
+		// selection and only drops the return-to-memory banner.
+		s.History, s.SourceReturn = nil, nil
+		a.clampOverviewFloor(s, 0, 0)
 		return
 	}
 	original := s.History[0]

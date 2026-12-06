@@ -35,6 +35,7 @@ type QA struct {
 	AuxiliaryKind      string `json:"auxiliary_kind,omitempty"`
 	ManualExtractState string `json:"manual_extract_state,omitempty"`
 	ArchiveID          string `json:"archive_id,omitempty"`
+	EntryID            string `json:"entry_id,omitempty"`
 	ID                 string `json:"qa_id"`
 	Question           string `json:"question"`
 	Answer             string `json:"answer"`
@@ -68,7 +69,7 @@ type Item struct {
 	SourceEntryIDs                                                                                      []string
 	CommonCategory                                                                                      string
 	ParentTitle                                                                                         string
-	ID, Dataset, Kind, Title, Date, Preview, Body, Source, SourceAgent, SourceAgentKind, SourceDocument string
+	ID, Dataset, Kind, Title, Date, Preview, Body, Source, SourceAgent, SourceAgentKind, SourceUser, SourceDocument string
 	Document                                                                                            *Document
 	Session                                                                                             *Session
 	Detail                                                                                              *SessionDetail

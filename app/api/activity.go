@@ -39,6 +39,7 @@ type ActivityRecallHit struct {
 	UserID    string `json:"user_id,omitempty"`
 	AgentID   string `json:"agent_id,omitempty"`
 	ArchiveID string `json:"archive_id,omitempty"`
+	EntryID   string `json:"entry_id,omitempty"`
 }
 
 func isRawQARecallHit(kind, document string) bool {

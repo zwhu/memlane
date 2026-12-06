@@ -323,10 +323,9 @@ func (a *App) openRawQAResult(i Item, searchOrigin *readingLocation) error {
 		return fmt.Errorf("结果范围已失效，请重新搜索")
 	}
 	hit := api.ActivityRecallHit{Dataset: i.Dataset, Document: i.SourceDocument, Kind: "qa",
-		SessionID: strings.TrimSpace(i.Source), AgentID: strings.TrimSpace(i.SourceAgent)}
+		SessionID: strings.TrimSpace(i.Source), AgentID: strings.TrimSpace(i.SourceAgent), UserID: strings.TrimSpace(i.SourceUser)}
 	if len(i.SourceEntryIDs) > 0 {
-		hit.ArchiveID = i.SourceEntryIDs[0]
-		hit.MessageID = i.SourceEntryIDs[0]
+		hit.EntryID = i.SourceEntryIDs[0]
 	}
 	if hit.Document == "" {
 		hit.Document = i.ID
