@@ -320,3 +320,19 @@ func TestUserProfileLargeMarkdownVirtualizedRenderingLightAndDark(t *testing.T) 
 		})
 	}
 }
+
+func TestNormalizeProfileSourceNamesUsesSharedAgentNames(t *testing.T) {
+	dir := userProfilesDirectory{Profiles: []userProfile{
+		{ID: "1", Kind: "traex", Name: "TraeX"},
+		{ID: "2", Kind: "trae_ide", Name: "TRAE IDE"},
+		{ID: "3", Kind: "antigravity", Name: "antigravity"},
+		{ID: "4", Kind: "manual", Name: "ChatGPT"},
+		{ID: "5", Kind: "codex", Name: "Codex"},
+	}}
+	normalizeProfileSourceNames(&dir)
+	got := []string{}
+	for _, p := range dir.Profiles {
+		got = append(got, p.Name)
+	}
+	require(t, strings.Join(got, "|") == "TRAE CLI|TRAE CN|Gemini App|ChatGPT|Codex", got)
+}

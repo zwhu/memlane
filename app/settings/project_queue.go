@@ -329,14 +329,39 @@ func (a *Controller) changeProjectAutoCapture(q *ProjectQueueState, p AccessProj
 	})
 }
 
+// queueWaitingVsActiveNote 说明「等待」与「处理中」的区别，避免把排队中的任务误读为正在运行。
+const queueWaitingVsActiveNote = "「等待处理」表示已采集并排队，尚未开始提炼；「正在处理」表示后台引擎已领取并在提炼。"
+
 type ProjectQueueAlert struct {
 	ProjectID, ProjectName                string
 	ProjectIndex, ActionCount, ErrorCount int
 }
+// ProjectQueueProgress 区分「处理中」与「等待提炼」：Active 为已被引擎领走或正在同步目录的条目，
+// Waiting 为已入队、尚未开始提炼的原始记录与文档；Count = Active + Waiting。
 type ProjectQueueProgress struct {
 	ProjectID, ProjectName string
 	ProjectIndex, Count    int
+	Active, Waiting        int
 }
+
+// BadgeText 托盘/列表用的单行徽标文案：有处理中条目才说「处理中」，其余明确写「等待提炼」，
+// 避免把排队中的任务误报为进行中。
+func (p ProjectQueueProgress) BadgeText() string {
+	switch {
+	case p.Active > 0 && p.Waiting > 0:
+		return fmt.Sprintf("%d 项处理中 · %d 项等待", p.Active, p.Waiting)
+	case p.Active > 0:
+		return fmt.Sprintf("%d 项处理中", p.Active)
+	default:
+		return fmt.Sprintf("%d 项等待提炼", max(p.Waiting, p.Count))
+	}
+}
+
+// DotState 有处理中条目时为强调色进行态，仅等待时为中性灰点。
+func (p ProjectQueueProgress) DotState() string { return ternary(p.Active > 0, "run", "") }
+
+// BadgeTone 与 DotState 对应：处理中用强调色，等待用中性标签。
+func (p ProjectQueueProgress) BadgeTone() string { return ternary(p.Active > 0, "accent", "") }
 type ProjectQueueSummary struct {
 	Alerts        []ProjectQueueAlert
 	Progress      []ProjectQueueProgress
@@ -402,15 +427,17 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 	}
 	var out ProjectQueueSummary
 	for _, p := range a.access.Directory.Projects {
-		syncUnconfirmed, q, errs, prog := p.PolicySyncUnconfirmed(), a.ExistingProjectQueue(p), 0, 0
+		syncUnconfirmed, q, errs, active, waiting := p.PolicySyncUnconfirmed(), a.ExistingProjectQueue(p), 0, 0, 0
 		if q != nil {
 			if q.InboxFailed > 0 || q.CatalogPublishFailed > 0 || q.LastError != "" || q.DocumentError != "" {
 				errs = max(1, q.InboxFailed+q.CatalogPublishFailed)
 			}
 			if (q.Loaded || q.inboxLoaded) && q.DocumentError == "" {
-				prog = max(0, q.InboxPending) + max(0, q.InboxProcessing) + max(0, q.CatalogPublishPending) + max(q.PendingDocumentsCount, len(q.Documents))
+				active = max(0, q.InboxProcessing) + max(0, q.CatalogPublishPending)
+				waiting = max(0, q.InboxPending) + max(q.PendingDocumentsCount, len(q.Documents))
 			}
 		}
+		prog := active + waiting
 		if !syncUnconfirmed && errs == 0 && prog == 0 {
 			continue
 		}
@@ -427,7 +454,7 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 			out.HasErrorAlert = out.HasErrorAlert || errs > 0
 		}
 		if prog > 0 {
-			out.Progress = append(out.Progress, ProjectQueueProgress{p.ID, name, index, prog})
+			out.Progress = append(out.Progress, ProjectQueueProgress{p.ID, name, index, prog, active, waiting})
 		}
 	}
 	a.trayCache.summarySig, a.trayCache.summaryValid, a.trayCache.summary = sig, true, out
@@ -459,7 +486,7 @@ func (a *Controller) projectPermissionCard(c *ui.Context, p AccessProject, agent
 	tok, key := a.tokens(), p.ID+"/"+agent.ID
 	actual := p.EffectivePolicy(a.access.Directory.Defaults, agent)
 	kitui.Row(c, tok, kitui.RowOptions{
-		Key: "permission-row-" + key, Title: AgentDisplayName(agent.Name), Desc: accessTierDesc(actual.Access),
+		Key: "permission-row-" + key, Title: AccessAgentLabel(agent), Desc: accessTierDesc(actual.Access),
 		Leading: func() { agentLogo(tok, c, accessAgentIcon(agent), 20) },
 		Control: func() {
 			if a.access.AccessErrors[key] == "" && time.Now().Before(a.access.PermissionSaved[key]) {
@@ -545,7 +572,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 		if q.InboxProcessing > 0 || q.InboxPending > 0 {
 			pt := ternary(q.InboxProcessing > 0 && q.InboxPending > 0, fmt.Sprintf("正在处理 %d 条，另有 %d 条等待处理", q.InboxProcessing, q.InboxPending),
 				ternary(q.InboxProcessing > 0, fmt.Sprintf("有 %d 条原始记录正在处理", q.InboxProcessing), fmt.Sprintf("有 %d 条原始记录等待处理", q.InboxPending)))
-			statusDotRow(c, tok, "proj-inbox-pending-"+p.ID, pt, "", "run", nil)
+			statusDotRow(c, tok, "proj-inbox-pending-"+p.ID, pt, queueWaitingVsActiveNote, ternary(q.InboxProcessing > 0, "run", ""), nil)
 		}
 		if r := q.ExtractionReminder; r != nil && r.Count > 0 {
 			desc := ternary(r.Interrupted == r.Count, "整理记忆时与后台的连接中断了，可能是服务退出或电脑重启所致。",
@@ -577,7 +604,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			})
 		}
 		if count := max(q.PendingDocumentsCount, len(q.Documents)); q.Loaded && q.DocumentError == "" && count > 0 {
-			statusDotRow(c, tok, "proj-doc-pending-"+p.ID, fmt.Sprintf("有 %d 份文档等待提炼", count), "", "run", nil)
+			statusDotRow(c, tok, "proj-doc-pending-"+p.ID, fmt.Sprintf("有 %d 份文档等待提炼", count), ternary(q.InboxProcessing == 0 && q.InboxPending == 0, queueWaitingVsActiveNote, ""), "", nil)
 		}
 		for _, message := range []string{q.DocumentError, q.AutoCaptureError} {
 			if message != "" {

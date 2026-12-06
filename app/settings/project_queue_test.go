@@ -413,7 +413,7 @@ func TestProjectRemoveModalSemanticsPendingCountsAndSuccessFlow(t *testing.T) {
 	// 3. Clicking Retry loads accurate pending/processing counts and enables confirm.
 	failSummary = false
 	clickAndDrain(t, tt, updates, "重试", func() bool { return !a.access.RemoveSummaryLoading })
-	assertHasText(t, tt, "移除项目『Demo Project』？", "后续可在「新建项目」中选择已有数据组重新接回。", "待提炼 2 条：移除后将取消，不再启动提炼。", "正在提炼 1 条：已发出给模型的在途请求会自然结束，不会再写入当前项目目录。", "确认移除")
+	assertHasText(t, tt, "移除项目『Demo Project』？", "待提炼 2 条：移除后将取消，不再启动提炼。", "正在提炼 1 条：已发出给模型的在途请求会自然结束，不会再写入当前项目目录。", "确认移除")
 	requiref(t, summaryCalls == 2, "expected 2 summary calls, got %d", summaryCalls)
 
 	// 4. Failure path keeps modal open and surfaces error.

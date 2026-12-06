@@ -62,6 +62,7 @@ func (a *App) refreshUserProfiles() {
 				s.Message = "用户画像暂时无法加载，请刷新重试"
 				return
 			}
+			normalizeProfileSourceNames(&result)
 			s.Loaded, s.Gateway, s.Directory = true, true, result
 			if p, ok := a.selectedUserProfile(); ok && p.Status == "ready" && s.Message == "结果已接收，正在保存" {
 				s.Message = ""
@@ -190,4 +191,27 @@ func (a *App) beginProfileImport(p userProfile) {
 		s.Drafts = map[string]string{}
 	}
 	s.DraftSource, s.Draft, s.Open = p.ID, s.Drafts[p.ID], true
+}
+
+// profileDisplayName 返回用户画像来源的用户可见展示名：编码 Agent 走全仓统一展示名，
+// 「其他 AI」（manual）保持网关给出的名称。
+func profileDisplayName(p userProfile) string {
+	if p.Kind == "manual" {
+		return p.Name
+	}
+	if _, ok := settings.AgentKindFromName(p.Kind); ok {
+		return settings.AgentLabel(p.Kind)
+	}
+	if _, ok := settings.AgentKindFromName(p.Name); ok {
+		return settings.AgentLabel(p.Name)
+	}
+	return p.Name
+}
+
+// normalizeProfileSourceNames 把用户画像来源名收敛为全仓统一的 Agent 展示名
+// （网关返回的历史名称如 TraeX / TRAE IDE 会变成 TRAE CLI / TRAE CN）。
+func normalizeProfileSourceNames(dir *userProfilesDirectory) {
+	for i := range dir.Profiles {
+		dir.Profiles[i].Name = profileDisplayName(dir.Profiles[i])
+	}
 }

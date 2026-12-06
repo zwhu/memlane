@@ -243,11 +243,14 @@ func (a *App) allProjectsDialog(c *ui.Context) {
 					ui.Text(c, "暂无项目").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3).Padding(sp4, 0)
 					return
 				}
-				ui.Column(c).FillWidth().Gap(0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
+				ui.Column(c).FillWidth().Gap(0).Children(func() {
 					for idx, p := range a.Config.Projects {
 						index, project, hidden := idx, p, a.projectIsHidden(p)
 						row := ui.Row(c.Key("all-project-"+project.ID)).Label("全部项目："+project.Name).
-							FillWidth().MinHeight(56).AlignItems(ui.Center).Gap(sp3).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border)
+							FillWidth().MinHeight(56).AlignItems(ui.Center).Gap(sp3)
+						if allProjectRowHasSeparator(idx, len(a.Config.Projects)) {
+							row.BorderWidth(0, 0, 1, 0).BorderColor(tok.Border)
+						}
 						a.projectVisibilityMenu(c, row, project)
 						row.Children(func() {
 							open := ui.ButtonBase(c.Key("all-project-open-"+project.ID)).Role(ui.RoleButton).Label("打开项目："+project.Name).
@@ -283,4 +286,10 @@ func (a *App) allProjectsDialog(c *ui.Context) {
 			})
 		},
 	})
+}
+
+// allProjectRowHasSeparator 只在相邻行之间画 1px 分隔线：列表无首顶线、无末底线，
+// 单行列表因此不出现多余上下边框（与 kit/ui.Group 的分隔规则一致）。
+func allProjectRowHasSeparator(index, count int) bool {
+	return index >= 0 && index < count-1
 }

@@ -145,9 +145,10 @@ func (a *App) userProfileSourceList(c *ui.Context) {
 				if dotState != "" {
 					badges = func() { kitui.StatusDot(c, &tok.Tokens, dotState).Tooltip(p.Label()) }
 				}
+				name := profileDisplayName(p)
 				btn := kitui.ListRow(c, &tok.Tokens, kitui.ListRowOptions{
-					Key: "profile-source-" + p.ID, Label: p.Name + "用户画像", Title: p.Name, Subtitle: metaText, SubtitleColor: subCol,
-					Selected: on, IndicatorActive: true, Leading: func() { agentLogo(c, agentBrandIconFor(p.Kind, p.Name), 22) },
+					Key: "profile-source-" + p.ID, Label: name + "用户画像", Title: name, Subtitle: metaText, SubtitleColor: subCol,
+					Selected: on, IndicatorActive: true, Leading: func() { agentLogo(c, agentBrandIconFor(p.Kind, name), 22) },
 					Badges: badges, OnClick: func() { a.selectUserProfile(p.ID) },
 				})
 				if on {
@@ -191,9 +192,10 @@ func (a *App) userProfileReaderHeader(c *ui.Context, p userProfile, s *userProfi
 	} else if p.Status == "failed" {
 		methodLabel = "导入未完成"
 	}
+	name := profileDisplayName(p)
 	detailToolbarRow(c, "用户画像内容工具栏", func() {
-		agentLogo(c, agentBrandIconFor(p.Kind, p.Name), 22)
-		ui.Text(c, p.Name+" 对你的了解").Font(fontUI).FontSize(fsHeading).FontWeight(600).TextColor(tok.Text1).SingleLine()
+		agentLogo(c, agentBrandIconFor(p.Kind, name), 22)
+		ui.Text(c, name+" 对你的了解").Font(fontUI).FontSize(fsHeading).FontWeight(600).TextColor(tok.Text1).SingleLine()
 		homeText(c, "·", homeMeta)
 		homeText(c, profileGroupLabel(p.Kind), homeMeta).SingleLine()
 		homeText(c, "·", homeMeta)
@@ -252,7 +254,7 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 				case s.Reading:
 					kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false)
 				case !p.Working():
-					emptyMsg := fmt.Sprintf("尚未从 %s 导入画像，可点击底部「尝试导入」或「手动导入」", p.Name)
+					emptyMsg := fmt.Sprintf("尚未从 %s 导入画像，可点击底部「尝试导入」或「手动导入」", profileDisplayName(p))
 					switch {
 					case !p.CanGenerate:
 						emptyMsg = "该来源支持手动导入：复制提示词后粘贴画像正文"
@@ -270,15 +272,15 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 }
 
 func (a *App) userProfileFooterBar(c *ui.Context, p userProfile) {
-	s := &a.userProfiles
-	autoText, autoLabel, autoAction := "尝试导入", "从"+p.Name+"导入画像", "generate"
+	s, name := &a.userProfiles, profileDisplayName(p)
+	autoText, autoLabel, autoAction := "尝试导入", "从"+name+"导入画像", "generate"
 	switch {
 	case p.Status == "saving":
-		autoText, autoLabel = "保存中…", "保存"+p.Name+"画像"
+		autoText, autoLabel = "保存中…", "保存"+name+"画像"
 	case p.SaveUnknown:
 		autoText, autoAction = "核对保存结果", "reconcile"
 	case p.Working():
-		autoText, autoLabel, autoAction = "停止导入", "停止从"+p.Name+"导入画像", "cancel"
+		autoText, autoLabel, autoAction = "停止导入", "停止从"+name+"导入画像", "cancel"
 	case p.Status == "unknown":
 		autoText = "结果待确认"
 	case p.Document != nil || p.Status == "failed":
@@ -330,19 +332,20 @@ func (a *App) userProfileImportDialog(c *ui.Context) {
 			source = p
 		}
 	}
+	sourceName := profileDisplayName(source)
 	kitui.Dialog(c, &tok.Tokens, &s.Open, kitui.DialogOptions{
-		Key: "user-profile-import-" + s.DraftSource, Title: "手动导入 " + source.Name + " 用户画像",
+		Key: "user-profile-import-" + s.DraftSource, Title: "手动导入 " + sourceName + " 用户画像",
 		Width: kitui.DialogLarge, ScrollBody: true, Hint: "支持直接粘贴任意 Markdown 正文，保留原文不做改写",
 		CancelText: "取消", CancelDisabled: s.Busy, ConfirmText: "保存画像",
 		ConfirmDisabled: s.Busy || strings.TrimSpace(s.Draft) == "" || len(s.Draft) > 256*1024 || source.ID == "",
-		Leading:         func() { agentLogo(c, agentBrandIconFor(source.Kind, source.Name), 22) },
+		Leading:         func() { agentLogo(c, agentBrandIconFor(source.Kind, sourceName), 22) },
 		Body: func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-				homeText(c, "先将提示词发给 "+source.Name+"，再把返回的 Markdown 粘贴到下方：", homeBody).Grow(1).MinWidth(0)
+				homeText(c, "先将提示词发给 "+sourceName+"，再把返回的 Markdown 粘贴到下方：", homeBody).Grow(1).MinWidth(0)
 				kitui.SmallButton(c, &tok.Tokens, "复制提示词", kitui.IconCopy, func() { c.WriteClipboard(s.Directory.Prompt) }).Disabled(s.Directory.Prompt == "")
 			})
 			ui.TextArea(c.Key("profile-import-body-"+s.DraftSource), &s.Draft).Label("用户画像文档").
-				Placeholder("粘贴 " + source.Name + " 返回的用户画像正文…").FillWidth().Height(220).FontSize(fsBody).Disabled(s.Busy).
+				Placeholder("粘贴 " + sourceName + " 返回的用户画像正文…").FillWidth().Height(220).FontSize(fsBody).Disabled(s.Busy).
 				OnChange(func() { s.Drafts[s.DraftSource] = s.Draft })
 			if s.Message != "" {
 				homeText(c, s.Message, homeMeta).TextColor(tok.Danger)

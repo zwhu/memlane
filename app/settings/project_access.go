@@ -368,10 +368,8 @@ func (a *Controller) CommonAccessLabel() string {
 	}
 	return fmt.Sprintf("Agent 权限 · %d/%d 只读", readable, len(dir.Agents))
 }
-func AgentDisplayName(name string) string {
-	name = strings.TrimPrefix(strings.TrimPrefix(name, "本机 "), "本地 ")
-	return firstNonEmptyText(map[string]string{"TraeX": "TRAE CLI", "TRAE IDE": "TRAE CN"}[name], name)
-}
+// AgentDisplayName 是 AgentLabel 的历史入口，保留给既有调用方；新代码请直接用 AgentLabel / AccessAgentLabel。
+func AgentDisplayName(name string) string { return AgentLabel(name) }
 func accessTierDesc(access string) string {
 	return firstNonEmptyText(map[string]string{"maintain": "读取、写入并维护该项目记忆", "read": "仅允许检索与读取已有记忆，不可写入"}[access], "禁止访问此项目的记忆与原始记录")
 }
@@ -385,7 +383,7 @@ func (a *Controller) agentPolicyEditor(c *ui.Context, p AccessProject, agent Acc
 		cur = "none"
 	}
 	savingVal, saving := a.access.SavingAccess[key]
-	displayVal, errText, agentName := ternary(saving && a.access.Busy, savingVal, cur), a.access.AccessErrors[key], AgentDisplayName(agent.Name)
+	displayVal, errText, agentName := ternary(saving && a.access.Busy, savingVal, cur), a.access.AccessErrors[key], AccessAgentLabel(agent)
 	ui.Column(c.Key("project-access-" + key + "-wrap")).AlignItems(ui.End).Gap(4).Shrink(0).Children(func() {
 		ui.Row(c.Key("agent-policy-" + key)).AlignItems(ui.Center).Gap(kitui.Sp2).Shrink(0).Children(func() {
 			if saving && a.access.Busy {
@@ -436,7 +434,7 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 				saving, errText := isSaving && a.access.Busy, a.access.AccessErrors[key]
 				selected := ternary(ternary(saving, savingVal, current) == "read", 1, 0)
 				kitui.Row(c, tok, kitui.RowOptions{
-					Key: "common-access-row-" + key, Title: AgentDisplayName(agent.Name), Error: errText,
+					Key: "common-access-row-" + key, Title: AccessAgentLabel(agent), Error: errText,
 					Leading: func() { agentLogo(tok, c, accessAgentIcon(agent), 18) },
 					DescExtra: func() {
 						switch {
@@ -449,7 +447,7 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 						}
 					},
 					Control: func() {
-						seg := kitui.Segmented(c, tok, "common-access-seg-"+key, AgentDisplayName(agent.Name)+" 通用记忆访问权限", &selected, []string{"不可访问", "只读"}, func() {
+						seg := kitui.Segmented(c, tok, "common-access-seg-"+key, AccessAgentLabel(agent)+" 通用记忆访问权限", &selected, []string{"不可访问", "只读"}, func() {
 							if next := ternary(selected == 1, "read", "none"); !a.access.Busy && next != current {
 								a.SaveCommonAgentAccess(common.ID, agent.ID, next)
 							}
@@ -481,7 +479,7 @@ func (a *Controller) projectRemoveSection(c *ui.Context, p AccessProject) {
 	kitui.Group(c.Key("project-danger-section-"+p.ID), tok, "危险操作", "", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key: "proj-remove-row-" + p.ID, Title: "解除项目托管",
-			Desc: "仅解除 Memlane 托管，引擎中已有记忆与已留存原始会话会保留，后续可在「新建项目」中选择已有数据组重新接回。",
+			Desc: "仅解除 Memlane 托管，引擎中已有记忆与已留存原始会话会保留。",
 			Control: func() {
 				kitui.SmallButton(c, tok, "移除项目", nil, func() { a.openProjectRemoveDialog(p) }).
 					TextColor(tok.Danger).Disabled(a.access.Busy || a.access.RemoveBusy || a.config.ProjectControl == nil || !a.canDispatch())
@@ -555,7 +553,7 @@ func (a *Controller) projectRemoveModal(c *ui.Context) {
 		},
 		OnConfirm: a.confirmRemoveProject,
 		Body: func() {
-			kitui.Text(c, tok, "移除项目仅解除 Memlane 托管，引擎中已有记忆与已留存原始会话会保留；后续可在「新建项目」中选择已有数据组重新接回。", kitui.RoleBody).FontSize(kitui.FSBody).TextColor(tok.Text1).LineHeight(1.6)
+			kitui.Text(c, tok, "移除项目仅解除 Memlane 托管，引擎中已有记忆与已留存原始会话会保留。", kitui.RoleBody).FontSize(kitui.FSBody).TextColor(tok.Text1).LineHeight(1.6)
 			switch {
 			case s.RemoveSummaryLoading:
 				kitui.Text(c, tok, "正在获取当前待处理任务数…", kitui.RoleMeta).LineHeight(1.5)

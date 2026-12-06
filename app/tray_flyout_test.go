@@ -217,9 +217,9 @@ func TestTrayIconAndFlyoutTreatInProgressStateAsHealthyLightAndDark(t *testing.T
 			a.ShowMainWindowFn = func() { shownMain = true }
 			a.HideTrayFlyoutFn = func() { hidFlyout = true }
 
-			// 2. Flyout must show quiet healthy status + 进行中与待提炼 section, never 项目待处理提醒.
+			// 2. Flyout must show quiet healthy status + 等待提炼 section, never 项目待处理提醒.
 			tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
-			assertHasText(t, tt, "所有项目消息状态正常", "进行中与待提炼", "memlane", "2 项进行中")
+			assertHasText(t, tt, "所有项目无异常", "等待提炼", "memlane", "2 项等待提炼")
 			for _, unwanted := range []string{"项目待处理提醒", "2 项待处理", "1 项待处理"} {
 				requiref(t, !(tt.HasText(unwanted)), "[%s] tray flyout unexpectedly showed alert text %q; texts=%v", tc.name, unwanted, tt.Texts())
 			}
@@ -235,7 +235,7 @@ func TestTrayIconAndFlyoutTreatInProgressStateAsHealthyLightAndDark(t *testing.T
 			_, isTemplateMixed, mixedTip := a.TrayIconState()
 			requiref(t, !(isTemplateMixed || mixedTip != "Memlane · 服务或项目存在异常"), "[%s] expected danger tray icon when real anomaly exists, got isTemplate=%v tip=%q", tc.name, isTemplateMixed, mixedTip)
 			tt.Frame()
-			assertHasText(t, tt, "项目待处理提醒", "1 项待处理", "进行中与待提炼", "2 项进行中")
+			assertHasText(t, tt, "项目待处理提醒", "1 项待处理", "等待提炼", "2 项等待提炼")
 		})
 	}
 }
@@ -436,7 +436,7 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 	a.RefreshForTrayClick()
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
 	tt.Frame()
-	requiref(t, !(!tt.HasText("19 条") || !tt.HasText("1 项进行中")), "tray did not reflect live monitor today count and project progress: texts=%v", tt.Texts())
+	requiref(t, !(!tt.HasText("19 条") || !tt.HasText("1 项处理中")), "tray did not reflect live monitor today count and project progress: texts=%v", tt.Texts())
 
 	// 3. Stale overview state (loaded earlier with 5) must NOT downgrade newer monitor count (19),
 	// and InvalidateReading("") wiping overviewState must NOT drop tray back to 0 条.
@@ -456,7 +456,7 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 	a.RefreshForTrayClick()
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
 	tt.Frame()
-	requiref(t, !(!tt.HasText("20 条") || tt.HasText("1 项进行中")), "tray did not update count to 20 and clear completed progress: texts=%v", tt.Texts())
+	requiref(t, !(!tt.HasText("20 条") || tt.HasText("1 项处理中")), "tray did not update count to 20 and clear completed progress: texts=%v", tt.Texts())
 	require(t, !(a.monitor.Snapshot == nil || a.monitor.Snapshot.Summary == nil || a.monitor.Snapshot.Summary.TodayKnowledgeCount == nil), "expected typed monitor summary today count")
 	_ = settings.MonitorProjectQueueSummary{}
 }
@@ -1166,4 +1166,26 @@ func TestWave4DDualStateHumanizesRawEngineTimeoutReason(t *testing.T) {
 	}
 	dualFallback := a.settingsController.DualStateSummary()
 	requiref(t, !(!strings.Contains(dualFallback.Reason, "响应超时") || strings.Contains(dualFallback.Reason, "engine_timeout")), "expected humanized Chinese fallback reason, got %q", dualFallback.Reason)
+}
+
+func TestTrayFlyoutDistinguishesWaitingFromProcessing(t *testing.T) {
+	a := settingsFixture()
+	a.Config.ConfigFile = filepath.Join(t.TempDir(), "runtime.json")
+	a.initDesktopPreferences()
+	a.monitor.EngineStatus, a.monitor.State = "已连接", "ready"
+	p := a.access.Directory.Projects[0]
+	q := a.projectQueueStateFor(p)
+	q.Loaded, q.InboxPending = true, 12
+
+	tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
+	assertHasText(t, tt, "所有项目无异常", "等待提炼", "12 项等待提炼")
+	require(t, !tt.HasText("12 项进行中") && !tt.HasText("进行中与待提炼") && !tt.HasText("所有项目消息状态正常"), "queued items must not be labelled in progress:", tt.Texts())
+
+	q.InboxProcessing = 1
+	tt.Frame()
+	assertHasText(t, tt, "所有项目无异常", "处理中与等待提炼", "1 项处理中 · 12 项等待")
+
+	q.InboxPending = 0
+	tt.Frame()
+	assertHasText(t, tt, "所有项目无异常", "正在处理", "1 项处理中")
 }

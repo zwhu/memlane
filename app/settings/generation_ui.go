@@ -41,7 +41,10 @@ func (g GenerationDirectory) agentProfileAvailable(p GenerationProfile) bool {
 	return follow || (p.AgentModelMode == "custom" && g.hasAgentModelCatalog(p.BridgeKind))
 }
 func generationBridgeLabel(kind string) string {
-	return firstNonEmptyText(map[string]string{"pi": "pi CLI", "traex": "TRAE CLI", "antigravity": "Gemini CLI"}[kind], "Codex CLI")
+	if spec, ok := lookupAgentNameSpec(kind); ok && spec.cli != "" {
+		return spec.cli
+	}
+	return "Codex CLI"
 }
 
 func generationDefaultModel(g GenerationDirectory, kind string) string {
@@ -445,30 +448,57 @@ func (a *Controller) generationProfileRows(c *ui.Context) {
 						}
 					}, busy
 				}
-				kitui.Row(c, tok, kitui.RowOptions{
-					Key: "model-profile-" + id, Title: item.Title, Label: "选择 " + item.Title,
-					Clickable: true, HideChevron: true, Disabled: !inline || !available, OnClick: selectChoice,
+				// 整行不再是单个 Radio 叶子节点（叶子会吞掉内部「配置」按钮的 AX 节点）：
+				// 行内文本 / 配置按钮 / 单选指示器各自是独立节点，鼠标点击行其余区域仍选择该行。
+				reason := agentRowDisabledReason(inline, available, a.isDetectedProcessingCLI(kind))
+				selectLabel := "选择 " + item.Title
+				radioLabel := selectLabel + ternary(reason != "", "（"+reason+"）", "")
+				rowDisabled := !inline || !available
+				rowEl := kitui.Row(c, tok, kitui.RowOptions{
+					Key: "model-profile-" + id,
+					TitleExtra: func() {
+						ui.Text(c, item.Title).Font(kitui.FontUI).FontSize(kitui.FSBody).FontWeight(500).
+							TextColor(ternary(rowDisabled, tok.Text3, tok.Text1)).LineHeight(1.4)
+					},
 					DescExtra: func() {
-						ui.Text(c, detail).FillWidth().MinWidth(0).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(400).TextColor(tok.Text2).LineHeight(1.45)
+						ui.Text(c, detail).FillWidth().MinWidth(0).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(400).
+							TextColor(ternary(rowDisabled, tok.Text3, tok.Text2)).LineHeight(1.45)
 					},
 					Leading: func() {
-						ui.Box(c).Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Children(func() { agentLogo(tok, c, agentBrandIcon(kind), 20) })
+						iconBox := ui.Box(c).Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Children(func() { agentLogo(tok, c, agentBrandIcon(kind), 20) })
+						if rowDisabled {
+							iconBox.Opacity(0.55)
+						}
 					},
 					Control: func() {
 						switch {
 						case inline && isActive:
 						case isActive:
 							kitui.Badge(c, tok, "使用中", "ok")
-						case !available:
-							kitui.Text(c, tok, ternary(a.isDetectedProcessingCLI(kind), "待登录配置", "未检测到 CLI"), kitui.RoleMeta).SingleLine()
-						case inline && !s.Generation.agentProfileAvailable(row.Profile):
+						case !available || !inline:
+							kitui.Text(c, tok, reason, kitui.RoleMeta).TextColor(tok.Text2).SingleLine()
+						case !s.Generation.agentProfileAvailable(row.Profile):
 							kitui.Text(c, tok, "请先配置", kitui.RoleMeta).TextColor(tok.Text2)
 						}
-						kitui.SmallButton(c, tok, ternary(isOpen, "收起", "配置"), nil, func() { a.toggleAgentModelPicker(id, row) }).
-							Label(ternary(inline, "配置模型：", "配置提炼模型：") + id).Disabled(busy || !available || !inline)
-						v4SelectionIndicator(tok, c, isSelected)
+						configure := kitui.SmallButton(c, tok, ternary(isOpen, "收起", "配置"), nil, func() { a.toggleAgentModelPicker(id, row) }).
+							Label(ternary(inline, "配置模型：", "配置提炼模型：") + id).Disabled(busy || rowDisabled)
+						if reason != "" {
+							configure.Description(reason).Tooltip(reason)
+						}
+						radio := ui.ButtonBase(c.Key("model-profile-radio-"+id)).Role(ui.RoleRadio).Checked(isSelected).Label(radioLabel).
+							Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Radius(12).Cursor(ui.CursorPointer).
+							Disabled(rowDisabled)
+						if reason != "" {
+							radio.Description(reason)
+						}
+						radio.Children(func() { v4SelectionIndicator(tok, c, isSelected) }).OnClick(selectChoice)
 					},
-				}).Role(ui.RoleRadio).Checked(isSelected)
+				})
+				if rowDisabled {
+					rowEl.Disabled(true)
+				} else {
+					rowEl.Cursor(ui.CursorPointer).Background(kitui.HoverColor(rowEl, "v4-gen-cli-row-"+id, ui.Transparent, tok.Hover)).OnClick(selectChoice)
+				}
 				if isOpen {
 					a.agentModelPickerContent(c, busy)
 				} else if usingRow && (s.Busy || generationValidationActive(s.Validation) || s.Error != "") {
@@ -826,4 +856,16 @@ func (a *Controller) emptyProcessingCLIGuide(c *ui.Context) {
 			kitui.Text(c, tok, s.Message, kitui.RoleMeta)
 		}
 	})
+}
+
+// agentRowDisabledReason 说明 CLI 行为何不可选（行内可见文案，同时作为配置按钮与单选节点的 AX 描述）。
+// 可选时返回空串。
+func agentRowDisabledReason(inline, available, detected bool) string {
+	switch {
+	case !available:
+		return ternary(detected, "待登录配置", "未检测到 CLI")
+	case !inline:
+		return "暂不支持单独配置，跟随宿主设置"
+	}
+	return ""
 }
