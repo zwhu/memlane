@@ -17,6 +17,7 @@ import (
 type RawEntryRow struct {
 	ID, DatasetID, SessionID, UserID, AgentID string
 	Kind                                      RawEntryKind
+	DeliveryPurpose                           string
 	ContentHash                               string
 	Payload                                   map[string]any
 	ContextDate                               string
@@ -47,21 +48,23 @@ type BudgetWindow struct {
 	WindowIndex                  int
 	LeadInContext, FormattedText string
 	ClaimedEntryIDs              []string
+	TrimmedEntryIDs              []string `json:"-"`
 	SessionDate                  string
 	ReadOnlyQATexts              []string `json:"read_only_qa_texts,omitempty"`
 	QueryText                    string   `json:"-"`
 }
 
 const (
-	DefaultWindowMaxChars = 24000
-	MaxQAQuestionRunes    = 3000
-	MaxQAAnswerRunes      = 8000
-	MaxLeadInRunes        = 1500
-	MaxEntriesPerWindow   = 40
-	maxWindowsPerRun      = 8
-	minPartTraces         = 5
-	maxParts              = 4
-	tracesPerPart         = 30
+	DefaultWindowMaxChars      = 24000
+	MaxQAQuestionRunes         = 3000
+	MaxQAAnswerRunes           = 8000
+	MaxLeadInRunes             = 1500
+	MaxEntriesPerWindow        = 40
+	MaxSupportingTracesPerTurn = 8
+	maxWindowsPerRun           = 8
+	minPartTraces              = 5
+	maxParts                   = 4
+	tracesPerPart              = 30
 )
 
 func ParseEventTime(value any) time.Time {
@@ -265,6 +268,295 @@ func renderWindowLeadIn(blocks []windowQAContext, budget int) (string, []string,
 	return leadIn.String(), texts, allFit
 }
 
+type windowBuilder struct {
+	active   BudgetWindow
+	contexts []windowQAContext
+	ordinal  int
+	prior    windowQAContext
+}
+
+func (b windowBuilder) clone() windowBuilder {
+	b.active.ClaimedEntryIDs = slices.Clone(b.active.ClaimedEntryIDs)
+	b.active.TrimmedEntryIDs = slices.Clone(b.active.TrimmedEntryIDs)
+	b.active.ReadOnlyQATexts = slices.Clone(b.active.ReadOnlyQATexts)
+	b.contexts = slices.Clone(b.contexts)
+	return b
+}
+
+func (b *windowBuilder) tryAdd(turn Turn, qaContext windowQAContext, hasContext, started, inWindow bool, lastPhase int, fragment windowFragment) bool {
+	nextOrdinal := b.ordinal
+	nextContexts := b.contexts
+	var section string
+	if !inWindow {
+		nextOrdinal++
+		turnLabel := fmt.Sprintf("Turn %d", nextOrdinal)
+		heading := turnLabel
+		if started {
+			heading += " (continued)"
+		}
+		section = "[" + heading + "]\n"
+		switch {
+		case !fragment.qa && hasContext:
+			block := qaContext
+			block.label = "[Context for " + turnLabel + " — read-only, do not cite]\n"
+			nextContexts = append(slices.Clip(b.contexts), block)
+		case fragment.qa && b.ordinal == 0 && b.prior.header != "":
+			nextContexts = []windowQAContext{b.prior}
+		}
+	}
+	if fragment.phaseLabel != "" && (!inWindow || lastPhase != fragment.phaseStart) {
+		section += fragment.phaseLabel
+	}
+	if fragment.readOnly != "" {
+		nextContexts = append(slices.Clip(nextContexts), windowQAContext{label: "Feedback (read-only context): ", header: fragment.readOnly})
+	}
+	first := len(b.active.ClaimedEntryIDs) + 1
+	tag := fmt.Sprintf("[#%d]", first)
+	text := tag + " " + fragment.text
+	if fragment.qa {
+		text = fmt.Sprintf("%s [role=user] User: %s\n%s [role=assistant] Assistant: %s\n",
+			tag, qaContext.question, tag, qaContext.answer)
+	}
+	if fragment.exploration != "" {
+		text = fmt.Sprintf("[#%d]–[#%d] %d consecutive read-only operations (%s)\n",
+			first, first+len(fragment.ids)-1, len(fragment.ids), fragment.exploration)
+	}
+	nextFormatted := b.active.FormattedText + section + text
+	nextLeadIn, readOnlyQA, allContextsFit := renderWindowLeadIn(nextContexts, MaxLeadInRunes)
+	formattedRunes := utf8.RuneCountInString(nextFormatted)
+	available := DefaultWindowMaxChars - formattedRunes
+	overBudget := utf8.RuneCountInString(nextLeadIn) > available
+	if len(b.active.ClaimedEntryIDs) > 0 && (!allContextsFit || overBudget || first-1+len(fragment.ids) > MaxEntriesPerWindow) {
+		return false
+	}
+	if overBudget {
+		nextLeadIn, readOnlyQA, _ = renderWindowLeadIn(nextContexts, available)
+	}
+	b.active.FormattedText, b.active.LeadInContext, b.active.ReadOnlyQATexts = nextFormatted, backgroundMarkers.Replace(nextLeadIn), readOnlyQA
+	if fragment.query != "" {
+		if b.active.QueryText != "" {
+			b.active.QueryText += "\n"
+		}
+		b.active.QueryText += fragment.query
+	}
+	b.active.ClaimedEntryIDs = append(b.active.ClaimedEntryIDs, fragment.ids...)
+	b.active.SessionDate = max(b.active.SessionDate, turn.ContextDate)
+	b.contexts, b.ordinal = nextContexts, nextOrdinal
+	return true
+}
+
+func qaFragmentForTurn(turn Turn) windowFragment {
+	query := clipped(turn.Request, MaxQAQuestionRunes) + "\n" + clipped(turn.FinalAnswer, MaxQAAnswerRunes)
+	return windowFragment{
+		ids:      []string{turn.QAEntryID},
+		query:    strings.TrimSpace(query),
+		qa:       true,
+		readOnly: clipped(turn.Feedback, MaxLeadInRunes),
+	}
+}
+
+func isErrorTrace(trace RawEntryRow) bool {
+	t := readTraceFields(trace)
+	for _, fields := range t.results() {
+		switch strings.ToLower(field(fields, "status")) {
+		case "", "success", "succeeded", "ok", "unknown":
+		default:
+			return true
+		}
+		for _, key := range []string{"error", "error_message", "stderr", "test_summary", "is_error", "isError", "failed", "timed_out", "exit_code", "exitCode"} {
+			switch fmt.Sprint(fields[key]) {
+			case "<nil>", "", "0", "false":
+			default:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func supportingTracePriority(trace RawEntryRow) int {
+	if isErrorTrace(trace) {
+		return 3
+	}
+	switch ClassifyTracePhase(trace) {
+	case PhaseVerify, PhaseChange:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func selectSupportingTraces(traces []RawEntryRow, limit int) []RawEntryRow {
+	if limit <= 0 || len(traces) <= limit {
+		return traces
+	}
+	ranked := make([]int, len(traces))
+	priorities := make([]int, len(traces))
+	for i, trace := range traces {
+		ranked[i] = i
+		priorities[i] = supportingTracePriority(trace)
+	}
+	// Highest signal first; within the same tier, prefer later traces closer to
+	// the turn's final answer.
+	slices.SortFunc(ranked, func(a, b int) int {
+		if order := cmp.Compare(priorities[b], priorities[a]); order != 0 {
+			return order
+		}
+		return cmp.Compare(b, a)
+	})
+	keep := make([]bool, len(traces))
+	for _, idx := range ranked[:limit] {
+		keep[idx] = true
+	}
+	selected := make([]RawEntryRow, 0, limit)
+	for i, trace := range traces {
+		if keep[i] {
+			selected = append(selected, trace)
+		}
+	}
+	return selected
+}
+
+func tryPackQATurn(base windowBuilder, turn Turn, qaContext windowQAContext, hasContext bool, selected []RawEntryRow, trimOverflow bool) (windowBuilder, bool) {
+	b := base.clone()
+	if !b.tryAdd(turn, qaContext, hasContext, false, false, -1, qaFragmentForTurn(turn)) {
+		return windowBuilder{}, false
+	}
+	lastPhase := -1
+	for _, block := range BuildPhaseBlocks(selected) {
+		label := block.heading()
+		for i := block.Start; i < block.End; {
+			trace := selected[i]
+			i++
+			fragment := windowFragment{ids: []string{trace.ID}, phaseStart: block.Start, phaseLabel: label}
+			key := explorationRunKey(trace)
+			limit := max(1, MaxEntriesPerWindow-len(b.active.ClaimedEntryIDs))
+			for key != "" && i < block.End && len(fragment.ids) < limit {
+				next := selected[i]
+				if explorationRunKey(next) != key {
+					break
+				}
+				fragment.ids = append(fragment.ids, next.ID)
+				i++
+			}
+			if len(fragment.ids) > 1 {
+				fragment.exploration = clipped(key, 100)
+			} else {
+				snippet, query := distillTraceContent(trace)
+				fragment.text, fragment.query = snippet+"\n", query
+			}
+			if !b.tryAdd(turn, qaContext, hasContext, true, true, lastPhase, fragment) {
+				if !trimOverflow {
+					return windowBuilder{}, false
+				}
+				continue
+			}
+			lastPhase = fragment.phaseStart
+		}
+	}
+	return b, true
+}
+
+// PackSessionWindows packs QA-anchored session distillation windows so normal
+// session distillation never emits 0-QA trace-only slices. Supporting traces
+// only accompany their claimed QA turn within budget; overflow traces are
+// recorded on each window's TrimmedEntryIDs, and traces on turns without a
+// claimed QA are returned in skipped for zero-LLM reviewed_empty settlement.
+func PackSessionWindows(turns []Turn, expected []string, maxWindows int) (windows []BudgetWindow, skipped []string, deferred []string) {
+	remaining := make(map[string]bool, len(expected))
+	for _, id := range expected {
+		remaining[id] = true
+	}
+	var b windowBuilder
+	flush := func() {
+		if len(b.active.ClaimedEntryIDs) == 0 {
+			return
+		}
+		if maxWindows > 0 && len(windows) == maxWindows {
+			deferred = append(deferred, b.active.ClaimedEntryIDs...)
+			deferred = append(deferred, b.active.TrimmedEntryIDs...)
+		} else {
+			b.active.WindowIndex = len(windows)
+			windows = append(windows, b.active)
+		}
+		b.active, b.contexts, b.ordinal = BudgetWindow{}, nil, 0
+	}
+	for _, turn := range turns {
+		qaContext := turnContext(turn)
+		hasContext := strings.TrimSpace(turn.Request+turn.FinalAnswer+turn.Feedback) != ""
+		hasQA := turn.QAEntryID != "" && remaining[turn.QAEntryID]
+		if hasQA {
+			delete(remaining, turn.QAEntryID)
+		}
+		var claimedTraces []RawEntryRow
+		for _, trace := range turn.Traces {
+			if !remaining[trace.ID] {
+				continue
+			}
+			delete(remaining, trace.ID)
+			claimedTraces = append(claimedTraces, trace)
+		}
+		if !hasQA {
+			for _, trace := range claimedTraces {
+				if len(deferred) > 0 {
+					deferred = append(deferred, trace.ID)
+				} else {
+					skipped = append(skipped, trace.ID)
+				}
+			}
+			if hasContext {
+				b.prior = qaContext
+				b.prior.label = "[Prior turn context — read-only, do not cite]\n"
+			}
+			continue
+		}
+		if maxWindows > 0 && len(windows) == maxWindows {
+			deferred = append(deferred, turn.QAEntryID)
+			for _, trace := range claimedTraces {
+				deferred = append(deferred, trace.ID)
+			}
+			continue
+		}
+		selected := selectSupportingTraces(claimedTraces, MaxSupportingTracesPerTurn)
+		var next windowBuilder
+		packed := false
+		if len(b.active.ClaimedEntryIDs) > 0 {
+			next, packed = tryPackQATurn(b, turn, qaContext, hasContext, selected, false)
+			if !packed {
+				flush()
+				if maxWindows > 0 && len(windows) == maxWindows {
+					deferred = append(deferred, turn.QAEntryID)
+					for _, trace := range claimedTraces {
+						deferred = append(deferred, trace.ID)
+					}
+					continue
+				}
+			}
+		}
+		if !packed {
+			next, _ = tryPackQATurn(b, turn, qaContext, hasContext, selected, true)
+		}
+		if len(claimedTraces) > 0 {
+			kept := make(map[string]bool, len(next.active.ClaimedEntryIDs))
+			for _, id := range next.active.ClaimedEntryIDs {
+				kept[id] = true
+			}
+			for _, trace := range claimedTraces {
+				if !kept[trace.ID] {
+					next.active.TrimmedEntryIDs = append(next.active.TrimmedEntryIDs, trace.ID)
+				}
+			}
+		}
+		b = next
+		if hasContext {
+			b.prior = qaContext
+			b.prior.label = "[Prior turn context — read-only, do not cite]\n"
+		}
+	}
+	flush()
+	return windows, skipped, deferred
+}
+
 // PackBudgetWindows packs claimed entries in turn order, with read-only QA
 // context kept separate from the tagged evidence.
 func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]BudgetWindow, []string) {
@@ -274,21 +566,18 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 	}
 	var windows []BudgetWindow
 	var deferred []string
-	var active BudgetWindow
-	var contexts []windowQAContext
-	var ordinal int
-	var prior windowQAContext
+	var b windowBuilder
 	flush := func() {
-		if len(active.ClaimedEntryIDs) == 0 {
+		if len(b.active.ClaimedEntryIDs) == 0 {
 			return
 		}
 		if maxWindows > 0 && len(windows) == maxWindows {
-			deferred = append(deferred, active.ClaimedEntryIDs...)
+			deferred = append(deferred, b.active.ClaimedEntryIDs...)
 		} else {
-			active.WindowIndex = len(windows)
-			windows = append(windows, active)
+			b.active.WindowIndex = len(windows)
+			windows = append(windows, b.active)
 		}
-		active, contexts, ordinal = BudgetWindow{}, nil, 0
+		b.active, b.contexts, b.ordinal = BudgetWindow{}, nil, 0
 	}
 	for _, turn := range turns {
 		qaContext := turnContext(turn)
@@ -296,76 +585,15 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 		started, inWindow := false, false
 		lastPhase := -1
 		add := func(fragment windowFragment) {
-			for {
-				nextOrdinal := ordinal
-				nextContexts := contexts
-				var section string
-				if !inWindow {
-					nextOrdinal++
-					turnLabel := fmt.Sprintf("Turn %d", nextOrdinal)
-					heading := turnLabel
-					if started {
-						heading += " (continued)"
-					}
-					section = "[" + heading + "]\n"
-					switch {
-					case !fragment.qa && hasContext:
-						block := qaContext
-						block.label = "[Context for " + turnLabel + " — read-only, do not cite]\n"
-						nextContexts = append(slices.Clip(contexts), block)
-					case fragment.qa && ordinal == 0 && prior.header != "":
-						nextContexts = []windowQAContext{prior}
-					}
-				}
-				if fragment.phaseLabel != "" && (!inWindow || lastPhase != fragment.phaseStart) {
-					section += fragment.phaseLabel
-				}
-				if fragment.readOnly != "" {
-					nextContexts = append(slices.Clip(nextContexts), windowQAContext{label: "Feedback (read-only context): ", header: fragment.readOnly})
-				}
-				first := len(active.ClaimedEntryIDs) + 1
-				tag := fmt.Sprintf("[#%d]", first)
-				text := tag + " " + fragment.text
-				if fragment.qa {
-					text = fmt.Sprintf("%s [role=user] User: %s\n%s [role=assistant] Assistant: %s\n",
-						tag, qaContext.question, tag, qaContext.answer)
-				}
-				if fragment.exploration != "" {
-					text = fmt.Sprintf("[#%d]–[#%d] %d consecutive read-only operations (%s)\n",
-						first, first+len(fragment.ids)-1, len(fragment.ids), fragment.exploration)
-				}
-				nextFormatted := active.FormattedText + section + text
-				nextLeadIn, readOnlyQA, allContextsFit := renderWindowLeadIn(nextContexts, MaxLeadInRunes)
-				formattedRunes := utf8.RuneCountInString(nextFormatted)
-				available := DefaultWindowMaxChars - formattedRunes
-				overBudget := utf8.RuneCountInString(nextLeadIn) > available
-				if len(active.ClaimedEntryIDs) > 0 && (!allContextsFit || overBudget || first-1+len(fragment.ids) > MaxEntriesPerWindow) {
-					flush()
-					inWindow = false
-					continue
-				}
-				if overBudget {
-					nextLeadIn, readOnlyQA, _ = renderWindowLeadIn(nextContexts, available)
-				}
-				active.FormattedText, active.LeadInContext, active.ReadOnlyQATexts = nextFormatted, backgroundMarkers.Replace(nextLeadIn), readOnlyQA
-				if fragment.query != "" {
-					if active.QueryText != "" {
-						active.QueryText += "\n"
-					}
-					active.QueryText += fragment.query
-				}
-				active.ClaimedEntryIDs = append(active.ClaimedEntryIDs, fragment.ids...)
-				active.SessionDate = max(active.SessionDate, turn.ContextDate)
-				contexts, ordinal = nextContexts, nextOrdinal
-				started, inWindow, lastPhase = true, true, fragment.phaseStart
-				return
+			for !b.tryAdd(turn, qaContext, hasContext, started, inWindow, lastPhase, fragment) {
+				flush()
+				inWindow = false
 			}
+			started, inWindow, lastPhase = true, true, fragment.phaseStart
 		}
 		if remaining[turn.QAEntryID] {
 			delete(remaining, turn.QAEntryID)
-			query := clipped(turn.Request, MaxQAQuestionRunes) + "\n" + clipped(turn.FinalAnswer, MaxQAAnswerRunes)
-			add(windowFragment{ids: []string{turn.QAEntryID}, query: strings.TrimSpace(query), qa: true,
-				readOnly: clipped(turn.Feedback, MaxLeadInRunes)})
+			add(qaFragmentForTurn(turn))
 		}
 		for _, block := range BuildPhaseBlocks(turn.Traces) {
 			label := block.heading()
@@ -378,7 +606,7 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 				delete(remaining, trace.ID)
 				fragment := windowFragment{ids: []string{trace.ID}, phaseStart: block.Start, phaseLabel: label}
 				key := explorationRunKey(trace)
-				limit := max(1, MaxEntriesPerWindow-len(active.ClaimedEntryIDs))
+				limit := max(1, MaxEntriesPerWindow-len(b.active.ClaimedEntryIDs))
 				for key != "" && i < block.End && len(fragment.ids) < limit {
 					next := turn.Traces[i]
 					if !remaining[next.ID] || explorationRunKey(next) != key {
@@ -398,8 +626,8 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 			}
 		}
 		if hasContext {
-			prior = qaContext
-			prior.label = "[Prior turn context — read-only, do not cite]\n"
+			b.prior = qaContext
+			b.prior.label = "[Prior turn context — read-only, do not cite]\n"
 		}
 	}
 	flush()

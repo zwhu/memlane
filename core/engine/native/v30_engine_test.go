@@ -100,7 +100,7 @@ func TestV30SessionPublicationPartialAndReplay(t *testing.T) {
 	ctx := t.Context()
 	scope := engine.Scope{DatasetID: "d"}
 	for _, session := range []string{"first", "second"} {
-		must(t, testError(e.Ingest(ctx, engine.IngestRequest{Kind: engine.IngestKindCaptureTrace, Scope: scope, SourceMeta: engine.SourceMeta{SessionID: session}, Content: map[string]any{"tool_name": "read", "status": "success"}})))
+		must(t, testError(e.Ingest(ctx, engine.IngestRequest{Kind: engine.IngestKindCaptureQA, Scope: scope, SourceMeta: engine.SourceMeta{SessionID: session}, Content: map[string]any{"question": "How does storage publish?", "answer": "Atomic publication."}})))
 	}
 	denied := errors.New("revoked")
 	calls := 0
@@ -281,7 +281,7 @@ func TestV30ConcurrentGroupPublication(t *testing.T) {
 		}
 	}))
 	scope := engine.Scope{DatasetID: "d"}
-	must(t, testError(e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindCaptureTrace, SourceMeta: engine.SourceMeta{SessionID: "s"}, Content: map[string]any{"tool_name": "read", "status": "success"}})))
+	must(t, testError(e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindCaptureQA, SourceMeta: engine.SourceMeta{SessionID: "s"}, Content: map[string]any{"question": "How is publication serialized?", "answer": "Single winner."}})))
 	callbacks := make(chan string, 2)
 	results := make(chan error, 2)
 	for _, attempt := range []string{"one", "two"} {

@@ -346,7 +346,7 @@ type distillOutput struct {
 func scanRawEntry(rows *sql.Rows) (RawEntryRow, error) {
 	var row RawEntryRow
 	var payload string
-	err := rows.Scan(&row.ID, &row.DatasetID, &row.SessionID, &row.UserID, &row.AgentID, &row.Kind, &row.ContentHash, &payload, &row.ContextDate, &row.CreatedAt)
+	err := rows.Scan(&row.ID, &row.DatasetID, &row.SessionID, &row.UserID, &row.AgentID, &row.Kind, &row.DeliveryPurpose, &row.ContentHash, &payload, &row.ContextDate, &row.CreatedAt)
 	if err == nil {
 		row.Payload, err = parseEntryPayload(row.Kind, payload)
 	}
@@ -402,7 +402,7 @@ func (e *Engine) publishExtraction(ctx context.Context, req engine.ExtractReques
 }
 func (e *Engine) readSessionEntries(ctx context.Context, req engine.ExtractRequest) ([]RawEntryRow, error) {
 	return sqliteutil.Query(ctx, e.store.Reader(), scanRawEntry, `SELECT entry_id,dataset_id,session_id,`+messageUserSQL+`,agent_id,
- CASE kind WHEN 'capture_qa' THEN 'qa' ELSE 'trace' END,
+ CASE kind WHEN 'capture_qa' THEN 'qa' ELSE 'trace' END,delivery_purpose,
  `+messageHashSQL+`,`+messageContentSQL+`,
  coalesce(json_extract(meta_json,'$.context_date'),''),event_at
  FROM messages WHERE dataset_id=? AND (? OR session_id IN (SELECT value FROM json_each(?))) AND `+scopedMessageUserSQL+` AND archive_state='available'
@@ -454,14 +454,28 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 		entries := sessions[session]
 		var expected []string
 		hashes := make(map[string]string, len(entries))
+		hasClaimedQA := false
+		hasSupportingTrace := false
 		for _, entry := range entries {
 			hashes[entry.ID] = entry.ContentHash
 			if len(claimed) == 0 || claimed[entry.ID] {
 				expected = append(expected, entry.ID)
+				if entry.Kind == RawEntryKindQA {
+					hasClaimedQA = true
+				} else if entry.DeliveryPurpose == "tool_evidence" {
+					hasSupportingTrace = true
+				}
 			}
 		}
 
-		windows, pending := PackBudgetWindows(BuildTurns(entries), expected, maxWindowsPerRun)
+		turns := BuildTurns(entries)
+		var windows []BudgetWindow
+		var skipped, pending []string
+		if hasClaimedQA || hasSupportingTrace {
+			windows, skipped, pending = PackSessionWindows(turns, expected, maxWindowsPerRun)
+		} else {
+			windows, pending = PackBudgetWindows(turns, expected, maxWindowsPerRun)
+		}
 		if len(pending) > 0 {
 			out.PendingGroups++
 		}
@@ -476,6 +490,9 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 			docs, err := groupReceipt(ctx, e.store.Reader(), ds, key)
 			if err == nil {
 				recordGroupResult(out, window.ClaimedEntryIDs, docs, true)
+				if err := e.settleReviewedEmptyGroup(ctx, req, ds, session, window.TrimmedEntryIDs, hashes, out); err != nil {
+					return err
+				}
 				continue
 			}
 			if !isMissing(err) {
@@ -497,44 +514,85 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 				}
 				return err
 			}
-			if req.PrepareGroupCommit != nil {
-				if err := req.PrepareGroupCommit(key, window.ClaimedEntryIDs); err != nil {
-					return err
-				}
+			if err := e.commitSessionGroup(ctx, req, ds, session, window.SessionDate, key, digest, window.ClaimedEntryIDs, hashes, result, publisher, out); err != nil {
+				return err
 			}
-			reused := false
-			err = e.publishExtraction(ctx, req, func(tx *sql.Tx) error {
-				docs, err = groupReceipt(ctx, tx, ds, key)
-				if err == nil {
-					reused = true
-					return nil
-				}
-				if !isMissing(err) {
-					return err
-				}
-				if req.OnGroupCommitTx != nil {
-					if err := req.OnGroupCommitTx(ctx, tx, key, digest); err != nil {
-						return err
-					}
-				}
-				date := window.SessionDate
-				if _, err := time.Parse(time.DateOnly, date); err != nil {
-					date = time.Now().In(e.location).Format(time.DateOnly)
-				}
-				accepted := map[string]bool{}
-				for i, lesson := range result.Lessons {
-					id, err := publisher.PublishLessonTx(ctx, tx, ds, session, date, lesson, result.graphOutput, i)
-					if err != nil {
-						return err
-					}
-					docs = append(docs, id)
-					for _, source := range lesson.Sources {
-						accepted[source] = true
-					}
-				}
-				stamp := nowText()
-				payload := jsonList(map[string]any{"document_ids": docs, "entry_ids": window.ClaimedEntryIDs, "group_input_digest": digest})
-				receipt, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+			if err := e.settleReviewedEmptyGroup(ctx, req, ds, session, window.TrimmedEntryIDs, hashes, out); err != nil {
+				return err
+			}
+		}
+		if err := e.settleReviewedEmptyGroup(ctx, req, ds, session, skipped, hashes, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) settleReviewedEmptyGroup(ctx context.Context, req engine.ExtractRequest, ds, session string, entryIDs []string, hashes map[string]string, out *engine.ExtractResult) error {
+	if len(entryIDs) == 0 {
+		return nil
+	}
+	key := contentHash(jsonList([]any{ds, session, entryIDs}))
+	inputHashes := make([]string, 0, len(entryIDs))
+	for _, id := range entryIDs {
+		inputHashes = append(inputHashes, hashes[id])
+	}
+	digest := contentHash(jsonList([]any{key, "trimmed_supporting_traces", inputHashes}))
+	docs, err := groupReceipt(ctx, e.store.Reader(), ds, key)
+	if err == nil {
+		recordGroupResult(out, entryIDs, docs, true)
+		return nil
+	}
+	if !isMissing(err) {
+		return err
+	}
+	return e.commitSessionGroup(ctx, req, ds, session, "", key, digest, entryIDs, hashes, distillOutput{}, nil, out)
+}
+
+func (e *Engine) commitSessionGroup(ctx context.Context, req engine.ExtractRequest, ds, session, sessionDate, key, digest string, entryIDs []string, hashes map[string]string, result distillOutput, publisher MemoryPublisher, out *engine.ExtractResult) error {
+	if req.PrepareGroupCommit != nil {
+		if err := req.PrepareGroupCommit(key, entryIDs); err != nil {
+			return err
+		}
+	}
+	var docs []string
+	reused := false
+	err := e.publishExtraction(ctx, req, func(tx *sql.Tx) error {
+		var err error
+		docs, err = groupReceipt(ctx, tx, ds, key)
+		if err == nil {
+			reused = true
+			return nil
+		}
+		if !isMissing(err) {
+			return err
+		}
+		if req.OnGroupCommitTx != nil {
+			if err := req.OnGroupCommitTx(ctx, tx, key, digest); err != nil {
+				return err
+			}
+		}
+		date := sessionDate
+		if _, err := time.Parse(time.DateOnly, date); err != nil {
+			date = time.Now().In(e.location).Format(time.DateOnly)
+		}
+		accepted := map[string]bool{}
+		if len(result.Lessons) == 0 {
+			docs = []string{}
+		}
+		for i, lesson := range result.Lessons {
+			id, err := publisher.PublishLessonTx(ctx, tx, ds, session, date, lesson, result.graphOutput, i)
+			if err != nil {
+				return err
+			}
+			docs = append(docs, id)
+			for _, source := range lesson.Sources {
+				accepted[source] = true
+			}
+		}
+		stamp := nowText()
+		payload := jsonList(map[string]any{"document_ids": docs, "entry_ids": entryIDs, "group_input_digest": digest})
+		receipt, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
  VALUES(?,'extract_group_run',?,?,?,'committed',?,?,?)
  ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>''
  DO UPDATE SET payload_json=excluded.payload_json,status=excluded.status,error_code='',updated_at=excluded.updated_at
@@ -543,29 +601,27 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
   AND json_array_length(ops_records.payload_json,'$.entry_ids')=json_array_length(excluded.payload_json,'$.entry_ids')
   AND NOT EXISTS(SELECT value FROM json_each(excluded.payload_json,'$.entry_ids')
    EXCEPT SELECT value FROM json_each(ops_records.payload_json,'$.entry_ids')))`,
-					uuid.NewString(), ds, out.PipelineRunID, key, payload, stamp, stamp)
-				if err := requireAffectedRows(receipt, err, 1, engine.ErrConflict); err != nil {
-					return err
-				}
-				for _, entry := range window.ClaimedEntryIDs {
-					phase := "reviewed_empty"
-					if accepted[entry] {
-						phase = "succeeded"
-					}
-					res, err := tx.ExecContext(ctx, `UPDATE messages SET extract_phase=?,extract_result_unknown=0,updated_at=?
+			uuid.NewString(), ds, out.PipelineRunID, key, payload, stamp, stamp)
+		if err := requireAffectedRows(receipt, err, 1, engine.ErrConflict); err != nil {
+			return err
+		}
+		for _, entry := range entryIDs {
+			phase := "reviewed_empty"
+			if accepted[entry] {
+				phase = "succeeded"
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE messages SET extract_phase=?,extract_result_unknown=0,updated_at=?
  WHERE dataset_id=? AND session_id=? AND entry_id=? AND archive_state='available' AND `+scopedMessageUserSQL+` AND `+messageHashSQL+`=?`, phase, stamp, ds, session, entry, req.Scope.UserID, req.Scope.UserID, hashes[entry])
-					if err := requireAffectedRows(res, err, 1, engine.ErrConflict); err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-			if err != nil {
+			if err := requireAffectedRows(res, err, 1, engine.ErrConflict); err != nil {
 				return err
 			}
-			recordGroupResult(out, window.ClaimedEntryIDs, docs, reused)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
+	recordGroupResult(out, entryIDs, docs, reused)
 	return nil
 }
 
