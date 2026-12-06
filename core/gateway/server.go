@@ -70,6 +70,7 @@ type Server struct {
 	secrets      agentauth.SecretFileCache
 	searches     userSearchHistory
 	prompts      pendingPromptStore
+	firstRecall  firstRecallStore
 	since        time.Time
 	mu           sync.Mutex
 	listener     *loopback

@@ -66,7 +66,7 @@ export default function (pi: ExtensionAPI) {
     const session = ctx.sessionManager.getSessionId(), activeTurn = turn;
     const reply = await call("/recall", {
       workspace: ctx.cwd, session_id: session, query: [...prompt].slice(0, 16000).join(""),
-      channel: "automatic", limit: 5, mode: "hybrid", kind: "distilled",
+      channel: "automatic", limit: 5, mode: "chunks", kind: "distilled",
       ...(promptTime ? { prompt_time: promptTime } : {}),
       ...(activeTurn ? { turn_id: activeTurn } : {}),
     });

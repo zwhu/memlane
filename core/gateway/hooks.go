@@ -676,6 +676,19 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		})
 	}
 	isOrdinaryHook := req.Channel == "automatic" && req.Purpose == ""
+	// Mem0-style first-eligible-turn recall: the prompt was recorded above so
+	// Stop capture still recovers it; later ordinary turns skip the engine.
+	firstRecallSID := strings.TrimSpace(req.SessionID)
+	if isOrdinaryHook && firstRecallSID != "" {
+		alreadyRecalled := s.firstRecall.has(agent.ID, firstRecallSID) || archivePresent && len(archivedHistory) > 0
+		if alreadyRecalled || trivialHookPrompt(query) {
+			s.clearHookErrorIfSame(agent.ID, staleReadDenial)
+			resp["hits"], resp["context"] = []engine.SearchHit{}, ""
+			resp["degraded_to_chunks"], resp["partial"] = false, false
+			writeJSON(w, 200, resp)
+			return
+		}
+	}
 	defaultLimit, maxLimit := 30, 50
 	if isOrdinaryHook {
 		defaultLimit, maxLimit = 5, 5
@@ -755,6 +768,9 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		if localContext := formatRecentArchiveWithBudget(archivedHistory, defaultRecentArchiveMaxChars); localContext != "" {
 			contextText = strings.TrimSpace(contextText + "\n\nRecent session history\n" + localContext)
 		}
+	}
+	if isOrdinaryHook && firstRecallSID != "" {
+		s.firstRecall.mark(agent.ID, firstRecallSID)
 	}
 	event := domain.RecallEventInput{
 		AgentID: agent.ID,
@@ -1140,6 +1156,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 		return
 	}
 	s.prompts.clear(agent.ID, req.SessionID)
+	s.firstRecall.clear(agent.ID, req.SessionID)
 	flushStatus := "skipped"
 	if manual || acl.CanAutoProcess {
 		// v30 releases deferred QA in place. Report whether this session end releases
