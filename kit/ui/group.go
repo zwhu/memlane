@@ -9,32 +9,58 @@ func GroupWrap(c *mygoui.Context, content func()) mygoui.Element {
 	return mygoui.Column(c).FillWidth().MaxWidth(ReaderMaxW).AlignSelf(mygoui.Center).Gap(Sp8).Children(content)
 }
 
+func groupHeader(c *mygoui.Context, tok *Tokens, title, desc string, actions func()) {
+	if title == "" && desc == "" && actions == nil {
+		return
+	}
+	mygoui.Row(c).FillWidth().Padding(0, Sp1, Sp2, Sp1).Gap(Sp2).AlignItems(mygoui.Center).Children(func() {
+		if title != "" {
+			mygoui.Text(c, title).Font(FontUI).FontSize(FSBody).FontWeight(600).TextColor(tok.Text1).SingleLine()
+		}
+		if desc != "" && actions == nil {
+			mygoui.Spacer(c)
+			mygoui.Text(c, desc).Font(FontUI).FontSize(FSCaption).FontWeight(400).TextColor(tok.Text3).SingleLine()
+		} else if desc != "" {
+			mygoui.Text(c, desc).Font(FontUI).FontSize(FSCaption).FontWeight(400).TextColor(tok.Text3).SingleLine()
+			mygoui.Spacer(c)
+		} else if actions != nil {
+			mygoui.Spacer(c)
+		}
+		if actions != nil {
+			mygoui.Row(c).AlignItems(mygoui.Center).Gap(Sp2).Shrink(0).Children(actions)
+		}
+	})
+}
+
 // Group renders a macOS inset-grouped V4 section: primary Text1 heading on top,
 // subtle Fill1 rounded container with hairline dividers strictly between rows.
 func Group(c *mygoui.Context, tok *Tokens, title, desc string, actions func(), rows func()) mygoui.Element {
 	return mygoui.Column(c).FillWidth().Gap(0).Children(func() {
-		if title != "" || desc != "" || actions != nil {
-			mygoui.Row(c).FillWidth().Padding(0, Sp1, Sp2, Sp1).Gap(Sp2).AlignItems(mygoui.Center).Children(func() {
-				if title != "" {
-					mygoui.Text(c, title).Font(FontUI).FontSize(FSBody).FontWeight(600).TextColor(tok.Text1).SingleLine()
-				}
-				if desc != "" && actions == nil {
-					mygoui.Spacer(c)
-					mygoui.Text(c, desc).Font(FontUI).FontSize(FSCaption).FontWeight(400).TextColor(tok.Text3).SingleLine()
-				} else if desc != "" {
-					mygoui.Text(c, desc).Font(FontUI).FontSize(FSCaption).FontWeight(400).TextColor(tok.Text3).SingleLine()
-					mygoui.Spacer(c)
-				} else if actions != nil {
-					mygoui.Spacer(c)
-				}
-				if actions != nil {
-					mygoui.Row(c).AlignItems(mygoui.Center).Gap(Sp2).Shrink(0).Children(actions)
-				}
-			})
-		}
-		mygoui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).
+		groupHeader(c, tok, title, desc, actions)
+		GroupBox(c, tok, rows)
+	})
+}
+
+// GroupBox renders a single-layer V4 Fill1 rounded container with 1px hairline
+// dividers strictly between adjacent rows (no outer header, no nested cards).
+func GroupBox(c *mygoui.Context, tok *Tokens, rows func()) mygoui.Element {
+	return mygoui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).
+		Background(tok.Fill1).Border(1, tok.Border).Radius(RadiusCard).
+		Clip().Children(rows)
+}
+
+// SectionCard renders a single-layer V4 Fill1 padded container with optional
+// header title, description and actions for form sections and dialogs.
+func SectionCard(c *mygoui.Context, tok *Tokens, key, title, desc string, actions func(), body func()) mygoui.Element {
+	ctx := c
+	if key != "" {
+		ctx = c.Key(key)
+	}
+	return mygoui.Column(ctx).FillWidth().Gap(0).Children(func() {
+		groupHeader(c, tok, title, desc, actions)
+		mygoui.Column(c).FillWidth().Padding(Sp4).Gap(Sp3).
 			Background(tok.Fill1).Border(1, tok.Border).Radius(RadiusCard).
-			Clip().Children(rows)
+			Children(body)
 	})
 }
 

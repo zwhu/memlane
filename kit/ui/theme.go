@@ -152,6 +152,7 @@ const (
 	SidebarW      float32 = 220
 	ListPaneW     float32 = 360
 	ListHeaderH   float32 = 36
+	ListFooterH   float32 = 48
 	ReaderMaxW    float32 = 680
 )
 
