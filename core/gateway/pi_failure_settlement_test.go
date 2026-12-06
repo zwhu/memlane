@@ -30,27 +30,75 @@ func TestPiFailureSettlementDecisions(t *testing.T) {
 	for _, tc := range []struct {
 		code       string
 		status     int
+		phase      bridge.DispatchPhase
 		wantPhase  string
 		wantReason string
 	}{
-		{"pi_connection_failed", 502, settlementBackoff, "pi_connection_failed"},
-		{"pi_stream_disconnected", 502, settlementBackoff, "pi_stream_disconnected"},
-		{"pi_upstream_error", 502, settlementBackoff, "pi_upstream_error"},
-		{"pi_rate_limited", 429, settlementBackoff, "pi_rate_limited"},
-		{"pi_quota_exceeded", 429, settlementBackoff, "pi_quota_exceeded"},
-		{"pi_authentication_required", 409, settlementPermanent, "pi_authentication_required"},
-		{"pi_context_exceeded", 400, settlementPermanent, "pi_context_exceeded"},
-		{"pi_output_limit", 502, settlementPermanent, "pi_output_limit"},
-		{"pi_model_failed", 502, settlementPermanent, "pi_model_failed"},
+		{"pi_connection_failed", 502, bridge.DispatchPhaseTerminal, settlementBackoff, "pi_connection_failed"},
+		{"pi_stream_disconnected", 502, bridge.DispatchPhaseTerminal, settlementBackoff, "pi_stream_disconnected"},
+		{"pi_upstream_error", 502, bridge.DispatchPhaseTerminal, settlementBackoff, "pi_upstream_error"},
+		{"pi_transport_closed", 502, bridge.DispatchPhaseIssued, settlementBackoff, "pi_transport_closed"},
+		{"pi_transport_closed_or_limit", 502, bridge.DispatchPhaseIssued, settlementBackoff, "pi_transport_closed_or_limit"},
+		{"pi_rate_limited", 429, bridge.DispatchPhaseTerminal, settlementBackoff, "pi_rate_limited"},
+		{"pi_quota_exceeded", 429, bridge.DispatchPhaseTerminal, settlementBackoff, "pi_quota_exceeded"},
+		{"pi_authentication_required", 409, bridge.DispatchPhaseTerminal, settlementPermanent, "pi_authentication_required"},
+		{"pi_context_exceeded", 400, bridge.DispatchPhaseTerminal, settlementPermanent, "pi_context_exceeded"},
+		{"pi_output_limit", 502, bridge.DispatchPhaseTerminal, settlementPermanent, "pi_output_limit"},
+		{"pi_terminal_incomplete", 502, bridge.DispatchPhaseTerminal, settlementPermanent, "pi_terminal_incomplete"},
+		{"pi_tool_rejected", 502, bridge.DispatchPhaseTerminal, settlementPermanent, "pi_tool_rejected"},
+		{"pi_model_failed", 502, bridge.DispatchPhaseTerminal, settlementPermanent, "pi_model_failed"},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
-			err := bridge.NewBridgeError(tc.code, tc.status, bridge.DispatchPhaseTerminal, nil)
+			err := bridge.NewBridgeError(tc.code, tc.status, tc.phase, nil)
 			got := DecideSettlement(ctx, engine.ExtractResult{}, err)
 			if got.NextPhase != tc.wantPhase || got.ReasonCode != tc.wantReason {
 				t.Fatalf("DecideSettlement(%s) = %+v, want phase=%s reason=%s", tc.code, got, tc.wantPhase, tc.wantReason)
 			}
 		})
 	}
+}
+
+func TestPiFailureInboxDescriptions(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		wantCode string
+		wantPart string
+	}{
+		{"pi_connection_failed", "engine_unavailable", "无法连接到模型服务"},
+		{"pi_stream_disconnected", "engine_unavailable", "中途断开"},
+		{"pi_upstream_error", "engine_unavailable", "上游模型服务"},
+		{"pi_transport_closed", "engine_unavailable", "意外退出或连接中断"},
+		{"pi_transport_closed_or_limit", "engine_unavailable", "意外退出或连接中断"},
+		{"pi_process_unavailable", "engine_unavailable", "暂时无法连接"},
+		{"pi_rate_limited", "rate_limited", "请求过于频繁"},
+		{"pi_quota_exceeded", "pi_quota_exceeded", "额度或预算不足"},
+		{"pi_authentication_required", "pi_authentication_required", "凭据无效"},
+		{"pi_context_exceeded", "pi_context_exceeded", "上下文上限"},
+		{"pi_output_limit", "pi_output_limit", "长度上限"},
+		{"pi_terminal_incomplete", "pi_terminal_incomplete", "未完整结束"},
+		{"pi_tool_rejected", "pi_tool_rejected", "执行工具"},
+		{"pi_tool_or_retry_rejected", "pi_tool_or_retry_rejected", "执行工具"},
+		{"pi_auto_compaction_unexpected", "pi_auto_compaction_unexpected", "上下文压缩"},
+		{"pi_event_unrecognized", "pi_event_unrecognized", "协议事件"},
+		{"pi_model_failed", "pi_model_failed", "模型提炼请求失败"},
+		{"pi_timeout", "engine_timeout", "超时"},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			code, summary, nextAction := describeInboxFailure(tc.raw)
+			if code != tc.wantCode || !strings.Contains(summary, tc.wantPart) || nextAction == "" {
+				t.Fatalf("describeInboxFailure(%q) = (%q, %q, %q), want code=%q summary~=%q non-empty action",
+					tc.raw, code, summary, nextAction, tc.wantCode, tc.wantPart)
+			}
+		})
+	}
+}
+
+type switchableProfileGate struct {
+	profile atomic.Pointer[completion.ActiveProfile]
+}
+
+func (g *switchableProfileGate) ResolveActive(ctx context.Context) (*completion.ActiveProfile, error) {
+	return completion.StaticProfileGate{Profile: g.profile.Load()}.ResolveActive(ctx)
 }
 
 // TestLivePiRealNetworkDropAndAutoRecoveryProof runs the REAL `pi` binary against
@@ -261,17 +309,12 @@ func TestLivePiRealNetworkDropAndAutoRecoveryProof(t *testing.T) {
 	})
 
 	// 6. FULL END-TO-END AUTO-RECOVERY:
-	//    Real gateway -> real completion bridge -> real pi 0.84.1 -> fault proxy (TCP drop #1, then healthy #2)
+	//    Real gateway -> real completion bridge -> real pi 0.84.1 -> fault injection
+	//    (BOTH real mid-stream TCP kill AND real ECONNREFUSED on a closed port)
 	//    -> SQLite messages transitions: queued -> retry_backoff (attempt 1) -> succeeded -> real memory committed!
 	t.Run("6_full_e2e_network_drop_to_auto_recovery_in_sqlite", func(t *testing.T) {
-		mode.Store(1) // Start with network drop (TCP kill)!
-		authHome := makeAuthHome(upstream.URL)
-		compToken := "proof-bridge-token-0123456789abcdef"
-		compSrv, err := completion.NewServer(completion.Config{
-			Token:       compToken,
-			IdleTimeout: 20 * time.Second,
-			TurnTimeout: 30 * time.Second,
-			Gate: completion.StaticProfileGate{Profile: &completion.ActiveProfile{
+		newProfile := func(authHome string) *completion.ActiveProfile {
+			return &completion.ActiveProfile{
 				Mode:           "agent_bridge",
 				BridgeKind:     "pi",
 				Model:          "deepseek-flash",
@@ -279,94 +322,147 @@ func TestLivePiRealNetworkDropAndAutoRecoveryProof(t *testing.T) {
 				Executable:     piBin,
 				AuthHome:       authHome,
 				Defaults:       &agents.ModelDefaults{Model: "deepseek-flash", Provider: "deepseek", Source: agents.ExplicitModelSource},
-			}},
-			BridgeOptionsCustomizer: func(opts *bridge.ExecOptions) {
-				opts.WorkspaceRoot = t.TempDir()
-			},
-		})
-		must(t, err)
-		compAddr, err := compSrv.StartLoopback("127.0.0.1:0")
-		must(t, err)
-		defer func() { _ = compSrv.Shutdown(context.Background()) }()
-
-		storeRoot := t.TempDir()
-		store, err := domain.OpenStore(filepath.Join(storeRoot, "memlane.sqlite3"))
-		must(t, err)
-		defer func() { _ = store.Close() }()
-
-		eng, err := native.OpenWithHandles(t.Context(), native.Config{
-			StorePath:      storeRoot,
-			OutputLanguage: "zh-CN",
-		}, store.SQLiteHandles())
-		must(t, err)
-		defer func() { _ = eng.Close() }()
-		_, err = eng.ApplyModel(t.Context(), engine.ApplyModelRequest{
-			OperationID:    "proof-apply",
-			OutputLanguage: "zh-CN",
-			GenerationConfig: map[string]any{
-				"mode":     "agent_bridge",
-				"provider": "deepseek",
-				"model":    "deepseek-flash",
-				"endpoint": "http://" + compAddr + "/v1",
-				"api_key":  compToken,
-			},
-		})
-		must(t, err)
-
-		must(t, store.UpsertProject(t.Context(), domain.Project{ID: "p", Name: "memlane", DatasetID: "ds", AutoCapture: true, Aliases: []string{t.TempDir()}}))
-		must(t, store.ConnectAgent(t.Context(), domain.Agent{ID: "agent", Name: "Antigravity", Kind: "antigravity"}))
-		seedDefaultActiveGeneration(t, store)
-		srv := newTestGateway(t, Config{
-			Store:           store,
-			Engine:          eng,
-			Models:          eng,
-			ManagementToken: testManagement,
-			AgentTokens:     map[string]string{"agent": testAgent},
-			InProcessBridge: true,
-			InboxWorkers:    1,
-		})
-		grantTestProject(t, srv, domain.AccessMaintain)
-
-		// Ingest 1 QA; first ProcessOnce delivers AND runs extraction attempt #1 under REAL TCP drop
-		// -> MUST land in retry_backoff (NOT failed_permanent!).
-		qaTask := agentRequest(t, srv, "/ingest", `{
-			"project_id":"p","session_id":"s-proof","message_id":"m1","kind":"capture_qa",
-			"content":{"question":"断网后能否自动重试恢复？","answer":"pi 驱动分类出断网后进入 retry_backoff，网络恢复后自动提炼入库。"}
-		}`, http.StatusAccepted)["inbox_id"].(string)
-		for range 2 {
-			worked, err := srv.Inbox().ProcessOnce(t.Context())
-			must(t, err)
-			if !worked {
-				break
 			}
 		}
-		var phase1, ready1, errCode1 string
-		var attempts1 int
-		must(t, store.Reader().QueryRowContext(t.Context(),
-			`SELECT extract_phase, extract_ready_at, coalesce(json_extract(meta_json,'$.extract_error_code'),''), coalesce(json_extract(meta_json,'$.extract_attempts'),0) FROM messages WHERE task_id=?`, qaTask).
-			Scan(&phase1, &ready1, &errCode1, &attempts1))
-		t.Logf("AFTER REAL TCP DROP: phase=%s err_code=%s attempts=%d ready_at=%s", phase1, errCode1, attempts1, ready1)
-		if phase1 != "retry_backoff" || attempts1 != 1 || ready1 == "" {
-			t.Fatalf("expected retry_backoff(attempt=1) after real TCP drop, got phase=%s code=%s attempts=%d ready=%s", phase1, errCode1, attempts1, ready1)
-		}
+		for _, tc := range []struct {
+			name          string
+			setupFault    func(gate *switchableProfileGate)
+			healNetwork   func(gate *switchableProfileGate)
+			wantErrCodes  []string
+			sessionSuffix string
+		}{
+			{
+				name: "mid_stream_tcp_kill",
+				setupFault: func(gate *switchableProfileGate) {
+					mode.Store(1) // Real HTTP hijack mid-stream TCP drop.
+					gate.profile.Store(newProfile(makeAuthHome(upstream.URL)))
+				},
+				healNetwork: func(gate *switchableProfileGate) {
+					mode.Store(0)
+				},
+				wantErrCodes:  []string{"pi_stream_disconnected", "pi_connection_failed"},
+				sessionSuffix: "tcp-drop",
+			},
+			{
+				name: "closed_port_econnrefused",
+				setupFault: func(gate *switchableProfileGate) {
+					mode.Store(0)
+					gate.profile.Store(newProfile(makeAuthHome(closedURL))) // Real OS ECONNREFUSED.
+				},
+				healNetwork: func(gate *switchableProfileGate) {
+					mode.Store(0)
+					gate.profile.Store(newProfile(makeAuthHome(upstream.URL)))
+				},
+				wantErrCodes:  []string{"pi_connection_failed"},
+				sessionSuffix: "econnrefused",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate := &switchableProfileGate{}
+				tc.setupFault(gate)
+				compToken := "proof-bridge-token-0123456789abcdef"
+				compSrv, err := completion.NewServer(completion.Config{
+					Token:       compToken,
+					IdleTimeout: 20 * time.Second,
+					TurnTimeout: 30 * time.Second,
+					Gate:        gate,
+					BridgeOptionsCustomizer: func(opts *bridge.ExecOptions) {
+						opts.WorkspaceRoot = t.TempDir()
+					},
+				})
+				must(t, err)
+				compAddr, err := compSrv.StartLoopback("127.0.0.1:0")
+				must(t, err)
+				defer func() { _ = compSrv.Shutdown(context.Background()) }()
 
-		// Now heal the network and fast-forward the 30s backoff clock (simulating 30s elapsed).
-		mode.Store(0)
-		must(t, store.WriteTx(t.Context(), func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(t.Context(), `UPDATE messages SET extract_ready_at=? WHERE task_id=?`, domain.FormatUTCMicro(time.Now().UTC().Add(-time.Second)), qaTask)
-			return err
-		}))
+				storeRoot := t.TempDir()
+				store, err := domain.OpenStore(filepath.Join(storeRoot, "memlane.sqlite3"))
+				must(t, err)
+				defer func() { _ = store.Close() }()
 
-		// Attempt #2 runs automatically with ZERO manual retry button -> MUST succeed and write memory!
-		processExpectedInboxWork(t, srv)
-		var phase2 string
-		var memCount int
-		var memTitle string
-		must(t, store.Reader().QueryRowContext(t.Context(), `SELECT extract_phase FROM messages WHERE task_id=?`, qaTask).Scan(&phase2))
-		must(t, store.Reader().QueryRowContext(t.Context(), `SELECT count(*), coalesce(min(title),'') FROM memories WHERE lifecycle_state='active'`).Scan(&memCount, &memTitle))
-		t.Logf("AFTER NETWORK HEALED & AUTO-RETRY: phase=%s active_memories=%d title=%q", phase2, memCount, memTitle)
-		if phase2 != "succeeded" || memCount < 1 {
-			t.Fatalf("expected auto-recovery to succeeded with >=1 memory, got phase=%s memCount=%d", phase2, memCount)
+				eng, err := native.OpenWithHandles(t.Context(), native.Config{
+					StorePath:      storeRoot,
+					OutputLanguage: "zh-CN",
+				}, store.SQLiteHandles())
+				must(t, err)
+				defer func() { _ = eng.Close() }()
+				_, err = eng.ApplyModel(t.Context(), engine.ApplyModelRequest{
+					OperationID:    "proof-apply-" + tc.sessionSuffix,
+					OutputLanguage: "zh-CN",
+					GenerationConfig: map[string]any{
+						"mode":     "agent_bridge",
+						"provider": "deepseek",
+						"model":    "deepseek-flash",
+						"endpoint": "http://" + compAddr + "/v1",
+						"api_key":  compToken,
+					},
+				})
+				must(t, err)
+
+				must(t, store.UpsertProject(t.Context(), domain.Project{ID: "p", Name: "memlane", DatasetID: "ds", AutoCapture: true, Aliases: []string{t.TempDir()}}))
+				must(t, store.ConnectAgent(t.Context(), domain.Agent{ID: "agent", Name: "Antigravity", Kind: "antigravity"}))
+				seedDefaultActiveGeneration(t, store)
+				srv := newTestGateway(t, Config{
+					Store:           store,
+					Engine:          eng,
+					Models:          eng,
+					ManagementToken: testManagement,
+					AgentTokens:     map[string]string{"agent": testAgent},
+					InProcessBridge: true,
+					InboxWorkers:    1,
+				})
+				grantTestProject(t, srv, domain.AccessMaintain)
+
+				// Ingest 1 QA; first ProcessOnce delivers AND runs extraction attempt #1 under REAL fault
+				// -> MUST land in retry_backoff (NOT failed_permanent!).
+				qaTask := agentRequest(t, srv, "/ingest", fmt.Sprintf(`{
+					"project_id":"p","session_id":"s-proof-%s","message_id":"m1","kind":"capture_qa",
+					"content":{"question":"断网后能否自动重试恢复？","answer":"pi 驱动分类出断网后进入 retry_backoff，网络恢复后自动提炼入库。"}
+				}`, tc.sessionSuffix), http.StatusAccepted)["inbox_id"].(string)
+				for range 2 {
+					worked, err := srv.Inbox().ProcessOnce(t.Context())
+					must(t, err)
+					if !worked {
+						break
+					}
+				}
+				var phase1, ready1, errCode1 string
+				var attempts1 int
+				must(t, store.Reader().QueryRowContext(t.Context(),
+					`SELECT extract_phase, extract_ready_at, coalesce(json_extract(meta_json,'$.extract_error_code'),''), coalesce(json_extract(meta_json,'$.extract_attempts'),0) FROM messages WHERE task_id=?`, qaTask).
+					Scan(&phase1, &ready1, &errCode1, &attempts1))
+				t.Logf("[%s] AFTER REAL FAULT: phase=%s err_code=%s attempts=%d ready_at=%s", tc.name, phase1, errCode1, attempts1, ready1)
+				matchedErr := false
+				for _, want := range tc.wantErrCodes {
+					if errCode1 == want {
+						matchedErr = true
+						break
+					}
+				}
+				if phase1 != "retry_backoff" || attempts1 != 1 || ready1 == "" || !matchedErr {
+					t.Fatalf("[%s] expected retry_backoff(attempt=1, code in %v), got phase=%s code=%s attempts=%d ready=%s",
+						tc.name, tc.wantErrCodes, phase1, errCode1, attempts1, ready1)
+				}
+
+				// Now heal the network and fast-forward the 30s backoff clock (simulating 30s elapsed).
+				tc.healNetwork(gate)
+				must(t, store.WriteTx(t.Context(), func(tx *sql.Tx) error {
+					_, err := tx.ExecContext(t.Context(), `UPDATE messages SET extract_ready_at=? WHERE task_id=?`, domain.FormatUTCMicro(time.Now().UTC().Add(-time.Second)), qaTask)
+					return err
+				}))
+
+				// Attempt #2 runs automatically with ZERO manual retry button -> MUST succeed and write memory!
+				processExpectedInboxWork(t, srv)
+				var phase2 string
+				var memCount int
+				var memTitle string
+				must(t, store.Reader().QueryRowContext(t.Context(), `SELECT extract_phase FROM messages WHERE task_id=?`, qaTask).Scan(&phase2))
+				must(t, store.Reader().QueryRowContext(t.Context(), `SELECT count(*), coalesce(min(title),'') FROM memories WHERE lifecycle_state='active'`).Scan(&memCount, &memTitle))
+				t.Logf("[%s] AFTER NETWORK HEALED & AUTO-RETRY: phase=%s active_memories=%d title=%q", tc.name, phase2, memCount, memTitle)
+				if phase2 != "succeeded" || memCount < 1 {
+					t.Fatalf("[%s] expected auto-recovery to succeeded with >=1 memory, got phase=%s memCount=%d", tc.name, phase2, memCount)
+				}
+			})
 		}
 	})
 }

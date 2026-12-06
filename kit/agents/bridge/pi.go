@@ -143,7 +143,7 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 	var digest string
 	defer func() {
 		w.finish(&out, &err)
-		if err == nil && !piSchemaEvidence(w.transport.process.diagnostics(), opts.SchemaEventPrefix, digest) {
+		if err == nil && (w.transport == nil || !piSchemaEvidence(w.transport.process.diagnostics(), opts.SchemaEventPrefix, digest)) {
 			out, err = "", terminalFault("pi_native_schema_unconfirmed")
 		}
 	}()
@@ -201,6 +201,13 @@ func (p *rpc) finishPiTurn(ctx context.Context, id string, opts ExecOptions) (st
 		kind := text(row["type"])
 		switch kind {
 		case "response":
+			if !accepted && row["id"] == id && row["command"] == "prompt" && row["success"] == false {
+				if errMsg := text(row["error"]); errMsg != "" {
+					if failure := classifyPiMessageFailure("error", errMsg); failure.Code != "pi_model_failed" {
+						return "", emitPiTurnError(opts, "prompt_rejected", failure)
+					}
+				}
+			}
 			if accepted || !piAccepted(row, id, "prompt") {
 				return "", terminalFault("pi_prompt_rejected")
 			}
@@ -215,16 +222,7 @@ func (p *rpc) finishPiTurn(ctx context.Context, id string, opts ExecOptions) (st
 			}
 			if stopReason := text(msg["stopReason"]); stopReason != "stop" {
 				failure := classifyPiMessageFailure(stopReason, text(msg["errorMessage"]))
-				if opts.OnTrace != nil {
-					opts.OnTrace(TraceEvent{
-						RequestID:  opts.RequestID,
-						BridgeKind: "pi",
-						Event:      "pi_turn_error",
-						Code:       failure.Code,
-						ItemType:   stopReason,
-					})
-				}
-				return "", failure
+				return "", emitPiTurnError(opts, stopReason, failure)
 			}
 			var body strings.Builder
 			for _, item := range array(msg["content"]) {
@@ -265,9 +263,25 @@ func (p *rpc) finishPiTurn(ctx context.Context, id string, opts ExecOptions) (st
 	}
 }
 
+func emitPiTurnError(opts ExecOptions, stopReason string, failure *BridgeError) *BridgeError {
+	if opts.OnTrace != nil {
+		opts.OnTrace(TraceEvent{
+			RequestID:  opts.RequestID,
+			BridgeKind: "pi",
+			Event:      "pi_turn_error",
+			Code:       failure.Code,
+			ItemType:   stopReason,
+		})
+	}
+	return failure
+}
+
 func classifyPiMessageFailure(stopReason, errMsg string) *BridgeError {
-	if stopReason == "length" {
+	switch stopReason {
+	case "length":
 		return NewBridgeError("pi_output_limit", 502, DispatchPhaseTerminal, nil)
+	case "toolUse":
+		return terminalFault("pi_tool_rejected")
 	}
 	lower := strings.ToLower(strings.TrimSpace(errMsg))
 	if stopReason == "aborted" && lower == "" {
@@ -275,14 +289,14 @@ func classifyPiMessageFailure(stopReason, errMsg string) *BridgeError {
 	}
 	switch {
 	case containsHTTPStatus(lower, "401", "403") || containsAnyTerm(lower,
-		"unauthorized", "invalid_api_key", "invalid api key", "incorrect api key",
+		"unauthorized", "invalid_api_key", "invalid api key", "incorrect api key", "no api key",
 		"authentication failed", "authentication required", "permission denied", "access denied"):
 		return NewBridgeError("pi_authentication_required", 409, DispatchPhaseTerminal, nil)
 	case containsAnyTerm(lower,
-		"context_length_exceeded", "maximum context length", "context window",
-		"prompt is too long", "exceeds the available context", "exceeds the maximum allowed input",
-		"greater than the context length", "exceeded model token limit", "range of input length",
-		"too large for model", "input is too long"):
+		"context_length_exceeded", "context length exceeded", "maximum context length", "context window",
+		"prompt is too long", "prompt too long", "exceeds the available context", "exceeds the maximum allowed input",
+		"greater than the context length", "exceeded model token limit", "token limit exceeded",
+		"range of input length", "too large for model", "input is too long", "request_too_large"):
 		return NewBridgeError("pi_context_exceeded", 400, DispatchPhaseTerminal, nil)
 	case containsAnyTerm(lower,
 		"insufficient_quota", "quota exceeded", "out of budget", "monthly usage limit",
@@ -294,19 +308,28 @@ func classifyPiMessageFailure(stopReason, errMsg string) *BridgeError {
 	case containsAnyTerm(lower,
 		"stream ended", "ended without", "other side closed", "terminated",
 		"premature close", "unexpected eof", "websocket closed", "websocket error",
-		"connection lost", "aborted"):
+		"connection lost", "socket closed", "closed the socket",
+		"und_err_socket", "und_err_body_timeout", "und_err_closed", "und_err_destroyed", "und_err_aborted") ||
+		containsASCIIWord(lower, "aborted"):
 		return NewBridgeError("pi_stream_disconnected", 502, DispatchPhaseTerminal, nil)
-	case containsAnyTerm(lower,
+	case containsHTTPStatus(lower, "408") || containsAnyTerm(lower,
 		"fetch failed", "network error", "network_error", "connection error", "connection_error",
-		"connection refused", "econnrefused", "econnreset", "etimedout", "enotfound", "eai_again",
-		"ehostunreach", "enetunreach", "getaddrinfo", "socket hang up", "socket connection was closed",
+		"connection refused", "connection_refused", "connection reset", "connection closed",
+		"econnrefused", "econnreset", "econnaborted", "etimedout", "enotfound", "eai_again",
+		"ehostunreach", "enetunreach", "enetdown", "ehostdown", "eaddrnotavail", "broken pipe",
+		"getaddrinfo", "socket hang up", "socket connection was closed", "socket disconnected",
 		"reset before headers", "upstream connect", "timed out", "timeout",
-		"http2 request did not get a response"):
+		"und_err_connect_timeout", "und_err_headers_timeout",
+		"http2 request did not get a response",
+		"certificate", "self_signed_cert", "cert_has_expired", "cert_not_yet_valid",
+		"unable_to_verify_leaf_signature", "depth_zero_self_signed_cert",
+		"tlsv1", "openssl") ||
+		containsASCIIWord(lower, "epipe", "eproto", "tls", "ssl"):
 		return NewBridgeError("pi_connection_failed", 502, DispatchPhaseTerminal, nil)
 	case containsHTTPStatus(lower, "500", "502", "503", "504", "524", "529") || containsAnyTerm(lower,
 		"overloaded", "service unavailable", "service_unavailable", "server error", "server_error",
 		"internal error", "internal_error", "bad gateway", "gateway timeout",
-		"provider returned error", "you can retry your request", "try your request again",
+		"provider returned error", "retry delay", "you can retry your request", "try your request again",
 		"please retry your request"):
 		return NewBridgeError("pi_upstream_error", 502, DispatchPhaseTerminal, nil)
 	default:
@@ -318,6 +341,27 @@ func containsAnyTerm(s string, terms ...string) bool {
 	for _, term := range terms {
 		if strings.Contains(s, term) {
 			return true
+		}
+	}
+	return false
+}
+
+func containsASCIIWord(s string, words ...string) bool {
+	isAlpha := func(b byte) bool { return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+	for _, word := range words {
+		for offset := 0; offset < len(s); {
+			idx := strings.Index(s[offset:], word)
+			if idx < 0 {
+				break
+			}
+			start := offset + idx
+			end := start + len(word)
+			leftOK := start == 0 || !isAlpha(s[start-1])
+			rightOK := end == len(s) || !isAlpha(s[end])
+			if leftOK && rightOK {
+				return true
+			}
+			offset = start + 1
 		}
 	}
 	return false

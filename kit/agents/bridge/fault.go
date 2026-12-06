@@ -62,6 +62,7 @@ func ClassifyFault(code string, status int, cause error) FaultClass {
 		return FaultContextExceeded
 	case "model_unavailable", "model_not_found", "process_unavailable", "cli_unavailable", "remote_interrupted",
 		"engine_unavailable", "temporary_disconnect", "connection_reset", "connection_failed", "stream_disconnected", "upstream_error",
+		"transport_closed", "transport_closed_or_limit",
 		"bridge_inactive", "generation_not_configured", "process_cleanup_unknown", "502", "503", "http_502", "http_503":
 		return FaultUnavailable
 	case "timeout", "deadline_exceeded", "provider_timeout", "engine_timeout", "extract_timeout":
@@ -105,7 +106,7 @@ func IsHTTPDiagnosticCode(code string) bool {
 	case "schema_unsupported", "provider_schema_unsupported", "response_format_unsupported", "schema_invalid", "schema_failed",
 		"authentication_required", "authentication_failed", "quota_exceeded", "model_unavailable", "process_unavailable", "cli_unavailable", "model_failed",
 		"timeout", "cancelled", "process_cleanup_unknown", "context_exceeded", "rate_limited", "remote_interrupted",
-		"connection_failed", "stream_disconnected", "upstream_error":
+		"connection_failed", "stream_disconnected", "upstream_error", "transport_closed", "transport_closed_or_limit", "terminal_incomplete":
 		return true
 	}
 	return false
@@ -129,7 +130,7 @@ func IsTransientUnavailable(code string) bool {
 	kind, _ := diagnosticKind(code)
 	switch kind {
 	case "process_unavailable", "remote_interrupted", "engine_unavailable", "temporary_disconnect", "connection_reset",
-		"connection_failed", "stream_disconnected", "upstream_error",
+		"connection_failed", "stream_disconnected", "upstream_error", "transport_closed", "transport_closed_or_limit",
 		"502", "503", "http_502", "http_503":
 		return true
 	}
