@@ -388,6 +388,7 @@ secondInFlight:
 
 	// 3. RefreshVisibleStatus detecting TodayKnowledgeCount mismatch also refreshes immediately instead of deferring 30s.
 	countNow := 42
+	a.monitor.ControlReachable = true
 	a.monitor.Snapshot = &ServiceMonitorSnapshot{Summary: &settings.MonitorBusinessSummary{TodayDay: today, TodayKnowledgeCount: &countNow}}
 	a.monitor.LastCheckedAt = time.Now().Add(time.Second)
 	a.overview.RefreshAt = time.Now().Add(time.Hour)
@@ -503,4 +504,98 @@ func TestSilentSSEBackgroundedReactivationRefreshesOverview(t *testing.T) {
 	requiref(t, len(a.overviewState.Snapshot.Knowledge) == 1 && a.overviewState.Snapshot.Knowledge[0].Title == "后台提炼完成后切回前台刷新", "unexpected recent items: %+v", a.overviewState.Snapshot.Knowledge)
 	requiref(t, len(a.overviewState.Events) == 1 && a.overviewState.Events[0].State == "已完成", "unexpected activity state: %+v", a.overviewState.Events)
 	requiref(t, a.overviewState.PageRun == pageRunBefore, "reactivation overview refresh unexpectedly replayed page entrance")
+}
+
+func TestOverviewMonitorErrorUnreachableNoStormAndNavHopPreservesDue(t *testing.T) {
+	tokenFile := p1TestTokenFile(t)
+	tokenBytes, err := readCachedToken(tokenFile, 32, true)
+	requireNoErr(t, err)
+
+	now := time.Now()
+	today := now.Format("2006-01-02")
+	var (
+		failBootstrap  atomic.Bool
+		bootstrapCalls atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/overview/bootstrap":
+			if r.Header.Get("Authorization") != "Bearer "+tokenBytes {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			bootstrapCalls.Add(1)
+			if failBootstrap.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"temporary bootstrap failure"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"generation":            1,
+				"first_use_days":        1,
+				"total_knowledge_count": 10,
+				"projects":              []map[string]any{{"project_id": "p", "name": "Memlane", "dataset_id": "ds", "knowledge_count": 10, "catalog_version": "1"}},
+				"day_buckets":           []map[string]any{{"day": today, "count": 10}},
+				"recent_items":          []any{},
+				"activity_events":       []any{},
+				"activity_has_more":     false,
+			})
+		case "/api/projects":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"projects":[{"id":"p","name":"Memlane","dataset_id":"ds"}],"revision":1}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{
+		Projects:       []Project{{ID: "p", Name: "Memlane", Dataset: "ds"}},
+		ProjectControl: &ProjectControlConfig{URL: srv.URL, ManagementTokenFile: tokenFile},
+	}, nil)
+	a.access.Loaded = true
+	a.access.Directory.Revision = 1
+	a.syncReadingIdentity()
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+
+	a.loadOverview()
+	drainReading(t, updates, func() bool { return bootstrapCalls.Load() == 1 && a.overviewState.Loaded && !a.overviewState.Loading })
+
+	// 1. Unreachable monitor with stale mismatched snapshot must NOT trigger overview reload.
+	countDrift := 12
+	a.monitor.ControlReachable = false
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{Summary: &settings.MonitorBusinessSummary{TodayDay: today, TodayKnowledgeCount: &countDrift}}
+	a.monitor.LastCheckedAt = time.Now().Add(time.Second)
+	a.overview.RefreshAt = time.Now().Add(time.Hour)
+	a.RefreshVisibleStatus(time.Now())
+	requiref(t, !a.overview.RefreshDue && bootstrapCalls.Load() == 1, "unreachable monitor triggered reload: due=%v calls=%d", a.overview.RefreshDue, bootstrapCalls.Load())
+
+	// 2. Transient bootstrap failure must NOT loop every 5s RefreshVisibleStatus tick.
+	failBootstrap.Store(true)
+	a.monitor.ControlReachable = true
+	a.monitor.LastCheckedAt = time.Now().Add(2 * time.Second)
+	a.RefreshVisibleStatus(time.Now())
+	drainReading(t, updates, func() bool { return bootstrapCalls.Load() == 2 && !a.overviewState.Loading })
+	requiref(t, a.overviewState.Error != "", "expected bootstrap error state")
+
+	for i := 1; i <= 3; i++ {
+		a.monitor.LastCheckedAt = time.Now().Add(time.Duration(2+i*5) * time.Second)
+		a.overview.RefreshAt = time.Now().Add(time.Hour)
+		a.RefreshVisibleStatus(time.Now())
+		requiref(t, !a.overview.RefreshDue, "tick %d: failed bootstrap re-marked RefreshDue", i)
+	}
+	requiref(t, bootstrapCalls.Load() == 2, "failed bootstrap triggered 5s reload storm: calls=%d", bootstrapCalls.Load())
+
+	// 3. Fast tab hop away from 总览 within the 850ms transition delay preserves RefreshDue.
+	failBootstrap.Store(false)
+	a.overviewState.Error, a.overviewState.ActivityError = "", ""
+	a.navigateKind("设置", 0, "")
+	a.markOverviewRefreshDue()
+	a.navigateKind("总览", 0, "")
+	a.navigateKind("设置", 0, "")
+	drainReading(t, updates, func() bool { return a.overview.RefreshDue })
+	requiref(t, bootstrapCalls.Load() == 2, "aborted transition timer should restore RefreshDue instead of firing loadOverview: calls=%d", bootstrapCalls.Load())
 }

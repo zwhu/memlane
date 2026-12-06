@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -435,5 +436,177 @@ func TestPackSessionWindowsDefersTracesOfDeferredQAs(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("partition mismatch: got %d entries, want %d", len(got), len(want))
+	}
+}
+
+func TestAtomicSessionGroupCommitWithTrimmedAndSkippedTraces(t *testing.T) {
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "d"}
+	e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+		return `{"lessons":[{"title":"Atomic commit","statement":"QA and overflow traces commit in one SQLite transaction.","why_learned":"Prevents stranded unknown traces.","lesson_type":"convention","source_indices":[1],"search_terms":["atomic session commit"]}],"entities":[],"edges":[]}`, nil
+	}))
+
+	// Seed: 1 unattached trace (skipped, prior to QA turn start or on a 0-QA turn) + 1 QA + 10 traces (4 trimmed).
+	// To force an unattached skipped turn, seed an earlier turn without QA? Wait: BuildTurns attaches traces
+	// chronologically to the first QA turn unless there is a prior already-processed QA turn!
+	// Seed qa-old (already succeeded, NOT in ExpectedEntryIDs) + trace-skipped (attached to qa-old, IN ExpectedEntryIDs)
+	// + qa-new (IN ExpectedEntryIDs) + 10 traces (attached to qa-new, IN ExpectedEntryIDs -> 6 kept, 4 trimmed).
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	ingestAt := func(kind engine.IngestKind, content map[string]any, offsetSec int) string {
+		t.Helper()
+		content["time"] = base.Add(time.Duration(offsetSec) * time.Second).Format(time.RFC3339)
+		res, err := e.Ingest(ctx, engine.IngestRequest{
+			Scope: scope, Kind: kind,
+			SourceMeta: engine.SourceMeta{SessionID: "s-atomic", ContextDate: "2026-12-06"},
+			Content:    content,
+		})
+		must(t, err)
+		return res.EntryID
+	}
+	qaOld := ingestAt(engine.IngestKindCaptureQA, map[string]any{
+		"prompt_time": base.Add(1 * time.Second).Format(time.RFC3339),
+		"question":    "Old turn already extracted?",
+		"answer":      "Yes.",
+	}, 3)
+	must(t, execSQLTest(ctx, db, `UPDATE messages SET extract_phase='succeeded' WHERE dataset_id='d' AND entry_id=?`, qaOld))
+
+	skippedTrace := ingestAt(engine.IngestKindCaptureTrace, map[string]any{
+		"origin_function": "read_file", "method_params": map[string]any{"path": "old.go"},
+	}, 2)
+
+	var expected []string
+	expected = append(expected, skippedTrace)
+	qaStart := base.Add(10 * time.Second).Format(time.RFC3339)
+	for i := range 10 {
+		tid := ingestAt(engine.IngestKindCaptureTrace, map[string]any{
+			"origin_function": "read_file", "method_params": map[string]any{"path": fmt.Sprintf("f%d.go", i)},
+		}, 11+i)
+		expected = append(expected, tid)
+	}
+	qaNew := ingestAt(engine.IngestKindCaptureQA, map[string]any{
+		"prompt_time": qaStart,
+		"question":    "New turn with overflow traces?",
+		"answer":      "Commit QA, trimmed, and skipped atomically.",
+	}, 25)
+	expected = append(expected, qaNew)
+
+	// Mark expected entries as engine_started to simulate an active gateway claim.
+	for _, id := range expected {
+		must(t, execSQLTest(ctx, db, `UPDATE messages SET extract_phase='engine_started' WHERE dataset_id='d' AND entry_id=?`, id))
+	}
+
+	// Phase 1: Inject failure on the 3rd OnGroupCommitTx call (skipped companion group) inside tx -> full rollback.
+	injectedErr := errors.New("injected companion commit failure")
+	prepared := map[string][]string{}
+	var seenFailTxs []*sql.Tx
+	failReq := engine.ExtractRequest{
+		Scope:            scope,
+		Mode:             engine.ExtractModeSessions,
+		SessionIDs:       []string{"s-atomic"},
+		ExpectedEntryIDs: expected,
+		AttemptID:        "attempt-fail",
+		PrepareGroupCommit: func(key string, ids []string) error {
+			prepared[key] = slices.Clone(ids)
+			return nil
+		},
+		OnGroupCommitTx: func(_ context.Context, tx *sql.Tx, key, _ string) error {
+			seenFailTxs = append(seenFailTxs, tx)
+			if len(seenFailTxs) == 3 {
+				return injectedErr
+			}
+			return nil
+		},
+	}
+	_, err := e.Extract(ctx, failReq)
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("Extract error = %v, want injectedErr", err)
+	}
+	if len(prepared) != 3 || len(seenFailTxs) != 3 {
+		t.Fatalf("expected 3 groups (claimed + trimmed + skipped), prepared=%d hookCalls=%d", len(prepared), len(seenFailTxs))
+	}
+	if seenFailTxs[0] != seenFailTxs[1] || seenFailTxs[1] != seenFailTxs[2] {
+		t.Fatalf("expected all 3 groups to share one *sql.Tx on rollback path")
+	}
+	// Verify full rollback: 0 lessons, 0 committed ops_records, 0 messages advanced out of engine_started.
+	var lessons, receipts, settled int
+	must(t, db.QueryRowContext(ctx, `SELECT count(*) FROM memories WHERE dataset_id='d' AND kind='memory'`).Scan(&lessons))
+	must(t, db.QueryRowContext(ctx, `SELECT count(*) FROM ops_records WHERE kind='extract_group_run' AND scope_id='d' AND status='committed'`).Scan(&receipts))
+	must(t, db.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE dataset_id='d' AND session_id='s-atomic' AND entry_id<>? AND extract_phase<>'engine_started'`, qaOld).Scan(&settled))
+	if lessons != 0 || receipts != 0 || settled != 0 {
+		t.Fatalf("rollback leaked partial commit: lessons=%d receipts=%d settled=%d", lessons, receipts, settled)
+	}
+
+	// Phase 2: Commit succeeds atomically for all 3 groups in one *sql.Tx.
+	var seenOKTxs []*sql.Tx
+	okReq := engine.ExtractRequest{
+		Scope:            scope,
+		Mode:             engine.ExtractModeSessions,
+		SessionIDs:       []string{"s-atomic"},
+		ExpectedEntryIDs: expected,
+		AttemptID:        "attempt-ok",
+		PrepareGroupCommit: func(key string, ids []string) error {
+			return nil
+		},
+		OnGroupCommitTx: func(_ context.Context, tx *sql.Tx, key, _ string) error {
+			seenOKTxs = append(seenOKTxs, tx)
+			return nil
+		},
+	}
+	out, err := e.Extract(ctx, okReq)
+	must(t, err)
+	if !out.OK || len(seenOKTxs) != 3 {
+		t.Fatalf("ok Extract = %+v, hookCalls=%d", out, len(seenOKTxs))
+	}
+	if seenOKTxs[0] != seenOKTxs[1] || seenOKTxs[1] != seenOKTxs[2] {
+		t.Fatalf("expected all 3 groups to commit in one *sql.Tx")
+	}
+	must(t, db.QueryRowContext(ctx, `SELECT count(*) FROM ops_records WHERE kind='extract_group_run' AND scope_id='d' AND status='committed'`).Scan(&receipts))
+	if receipts != 3 {
+		t.Fatalf("committed receipts = %d, want 3 (claimed + trimmed + skipped)", receipts)
+	}
+	confirmed, err := e.ConfirmSessionEntryCoverage(ctx, okReq)
+	must(t, err)
+	want := slices.Clone(expected)
+	slices.Sort(want)
+	if !slices.Equal(confirmed, want) {
+		t.Fatalf("ConfirmSessionEntryCoverage = %d entries, want %d", len(confirmed), len(want))
+	}
+}
+
+func execSQLTest(ctx context.Context, db *sql.DB, query string, args ...any) error {
+	_, err := db.ExecContext(ctx, query, args...)
+	return err
+}
+
+func TestSelectSupportingTracesPassingTestSummaryDoesNotOutrankError(t *testing.T) {
+	realErr := RawEntryRow{
+		ID: "t-err", Kind: RawEntryKindTrace, DeliveryPurpose: "tool_evidence",
+		Payload: map[string]any{"origin_function": "run_command", "method_params": map[string]any{"command": "go test ./..."}, "result": map[string]any{"exit_code": 1, "stderr": "compile error"}},
+	}
+	passSummary := func(id, summary string) RawEntryRow {
+		return RawEntryRow{
+			ID: id, Kind: RawEntryKindTrace, DeliveryPurpose: "tool_evidence",
+			Payload: map[string]any{"origin_function": "run_command", "method_params": map[string]any{"command": "go test ./..."}, "result": map[string]any{"status": "ok", "test_summary": summary}},
+		}
+	}
+	failSummary := RawEntryRow{
+		ID: "t-fail-summary", Kind: RawEntryKindTrace, DeliveryPurpose: "tool_evidence",
+		Payload: map[string]any{"origin_function": "run_command", "method_params": map[string]any{"command": "go test ./..."}, "result": map[string]any{"test_summary": "3 passed, 1 failed"}},
+	}
+	if !isErrorTrace(realErr) || !isErrorTrace(failSummary) {
+		t.Fatal("expected real error and failing test_summary to classify as error traces")
+	}
+	if isErrorTrace(passSummary("p1", "12 passed, 0 failed")) || isErrorTrace(passSummary("p2", "PASS")) {
+		t.Fatal("passing test_summary must not classify as error trace")
+	}
+
+	traces := []RawEntryRow{
+		realErr,
+		passSummary("p-later-1", "PASS"),
+		passSummary("p-later-2", "12 passed, 0 failed"),
+	}
+	selected := selectSupportingTraces(traces, 2)
+	if len(selected) != 2 || selected[0].ID != "t-err" || selected[1].ID != "p-later-2" {
+		t.Fatalf("selected = [%s, %s], want [t-err, p-later-2]", selected[0].ID, selected[1].ID)
 	}
 }

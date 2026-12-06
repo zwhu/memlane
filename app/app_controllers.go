@@ -146,7 +146,7 @@ type overviewController struct {
 	overviewFirstUse                              overviewFirstUseState
 	startupDeferred                               deferredStartupState
 	overview                                      appoverview.Controller
-	focusRefreshAt                                time.Time
+	focusRefreshAt, overviewMonitorCheckedAt      time.Time
 	focusRefreshNow                               func() time.Time
 	windowActivation                              uint64
 	overviewSourceFloor                           map[*pane]int

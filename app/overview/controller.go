@@ -177,6 +177,7 @@ func (a *Controller) Load() {
 		}
 	}
 	v.Loading, v.ActivityLoading = true, true
+	v.LastBootstrapAttemptAt = time.Now()
 	gen, actGen := v.Generation, v.ActivityGeneration
 	runOverviewAsync(a, 90*time.Second, a.BootstrapTimeout, &v.BootstrapCancel, nil, a.fetchBootstrap(a.projects()), func(data Hydration, err error) {
 		if gen == v.Generation {
@@ -188,6 +189,8 @@ func (a *Controller) Load() {
 func (a *Controller) applyBootstrap(data Hydration, err error, activityGeneration uint64) {
 	v := a.State
 	v.Loading = false
+	now := time.Now()
+	v.LastBootstrapAttemptAt = now
 	if a.OnBootstrapSettled != nil {
 		defer a.OnBootstrapSettled()
 	}
@@ -205,7 +208,7 @@ func (a *Controller) applyBootstrap(data Hydration, err error, activityGeneratio
 	wasLoaded := v.Loaded
 	v.Loaded, v.RawLoaded, v.Error, v.Snapshot = true, true, "", data.Snapshot
 	v.SnapshotVersion++
-	v.V2Generation, v.V2TotalKnowledge, v.V2DayBuckets, v.V2LoadedAt, v.V2RecallStartedAt = data.Generation, data.TotalKnowledge, data.Buckets, time.Now(), data.RecallStartedAt
+	v.V2Generation, v.V2TotalKnowledge, v.V2DayBuckets, v.V2LoadedAt, v.V2RecallStartedAt = data.Generation, data.TotalKnowledge, data.Buckets, now, data.RecallStartedAt
 	if !wasLoaded {
 		a.StartEntrance(v.PageRun == 0)
 	}

@@ -30,7 +30,7 @@ type State struct {
 	cachedHeatmapWeeks                                                                                         int
 	BucketCache, V2DayBuckets                                                                                  map[string]int
 	HeatmapCache                                                                                               []HeatmapCell
-	HeatmapGrowStart, heatmapTapStart, heatmapRingStart, activityFetchedAt, V2LoadedAt                         time.Time
+	HeatmapGrowStart, heatmapTapStart, heatmapRingStart, activityFetchedAt, V2LoadedAt, LastBootstrapAttemptAt time.Time
 	heatmapTapDay, heatmapRingPrevDay, V2RecallStartedAt                                                       string
 	heatmapTapPending, heatmapRingPending                                                                      bool
 	LastNavIndY                                                                                                float32

@@ -45,7 +45,7 @@ type UntaggedSession struct {
 func (s *UnifiedStore) CountDatedKnowledge(ctx context.Context, date string) (int, error) {
 	return queryScalar[int](ctx, s.Reader(), `SELECT count(*) FROM memories m
 		JOIN projects p USING(dataset_id) WHERE p.status='active' AND p.kind IN ('project','common')
-		AND m.lifecycle_state='active' AND m.kind IN ('memory','common','direct') AND m.effective_date=?`, date)
+		AND m.lifecycle_state IN ('active','stale') AND m.kind IN ('memory','common','direct') AND m.effective_date=?`, date)
 }
 
 type MonitorProjectQueue struct {

@@ -105,11 +105,19 @@ func (a *App) RefreshVisibleStatus(now time.Time) {
 	}
 	a.syncSettingsTransport()
 	a.settingsController.RefreshVisibleStatus(now)
-	if snap := a.monitor.Snapshot; snap != nil && snap.Summary != nil && snap.Summary.TodayKnowledgeCount != nil &&
-		snap.Summary.TodayDay != "" && a.overviewState.Loaded &&
-		!a.monitor.LastCheckedAt.Before(a.overviewState.V2LoadedAt) &&
-		a.overviewState.V2DayBuckets[snap.Summary.TodayDay] != *snap.Summary.TodayKnowledgeCount {
-		a.markOverviewRefreshDue()
+	overviewAt := a.overviewState.V2LoadedAt
+	if a.overviewState.LastBootstrapAttemptAt.After(overviewAt) {
+		overviewAt = a.overviewState.LastBootstrapAttemptAt
+	}
+	if a.monitor.ControlReachable && a.overviewState.Error == "" && a.overviewState.ActivityError == "" {
+		if snap := a.monitor.Snapshot; snap != nil && snap.Summary != nil && snap.Summary.TodayKnowledgeCount != nil &&
+			snap.Summary.TodayDay != "" && a.overviewState.Loaded &&
+			!a.monitor.LastCheckedAt.Before(overviewAt) &&
+			!a.monitor.LastCheckedAt.Equal(a.overviewMonitorCheckedAt) &&
+			a.overviewState.V2DayBuckets[snap.Summary.TodayDay] != *snap.Summary.TodayKnowledgeCount {
+			a.overviewMonitorCheckedAt = a.monitor.LastCheckedAt
+			a.markOverviewRefreshDue()
+		}
 	}
 	a.refreshOverviewIfDue(now)
 }

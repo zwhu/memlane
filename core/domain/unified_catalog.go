@@ -233,9 +233,11 @@ func unifiedSessionPageSQL(dataset, parent string, after *UnifiedPageCursor, lim
 	return "SELECT session_id,user_id,agent_id,sort_ts_desc_key,title,parent_session_id,root_session_id,nesting_depth,child_count FROM sessions WHERE " + where + " ORDER BY sort_ts_desc_key,user_id,agent_id,session_id LIMIT ?", append(args, limit), nil
 }
 
-const unifiedHeatmapSQL = `SELECT effective_date,count(*) FROM memories
-	WHERE lifecycle_state IN ('active','stale') AND kind IN ('memory','direct','common')
-	AND effective_date>=? AND effective_date<? GROUP BY effective_date ORDER BY effective_date DESC`
+const unifiedHeatmapSQL = `SELECT m.effective_date,count(*) FROM memories m
+	WHERE m.lifecycle_state IN ('active','stale') AND m.kind IN ('memory','direct','common')
+	AND m.effective_date>=? AND m.effective_date<? AND EXISTS (
+		SELECT 1 FROM projects p WHERE p.dataset_id=m.dataset_id AND p.status='active' AND p.kind IN ('project','common')
+	) GROUP BY m.effective_date ORDER BY m.effective_date DESC`
 
 func (s *UnifiedStore) MemoryHeatmap(ctx context.Context, from, to string) (map[string]int, error) {
 	if from == "" || to <= from {

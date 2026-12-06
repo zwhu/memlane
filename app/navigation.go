@@ -93,6 +93,8 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		} else if a.overview.RefreshDue || a.overview.RefreshAt.IsZero() || !time.Now().Before(a.overview.RefreshAt) {
 			// Defer stale background refresh until after the 780ms enter animation
 			// settles so returning from a project never hitches mid-transition.
+			wasDue := a.overview.RefreshDue
+			prevAttempt := a.overviewState.LastBootstrapAttemptAt
 			a.overview.RefreshDue = false
 			a.overview.RefreshAt = time.Now().Add(overviewRefreshInterval)
 			navEpoch := a.epoch
@@ -100,6 +102,9 @@ func (a *App) navigateKind(page string, index int, kind string) {
 				time.AfterFunc(850*time.Millisecond, func() {
 					a.Update(func() {
 						if a.page != "总览" || a.epoch != navEpoch {
+							if wasDue && !a.overviewState.Loading && a.overviewState.LastBootstrapAttemptAt.Equal(prevAttempt) {
+								a.markOverviewRefreshDue()
+							}
 							return
 						}
 						if a.windowInactive || a.windowHidden {

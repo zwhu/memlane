@@ -480,17 +480,24 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 			out.PendingGroups++
 		}
 		texts := buildSourceEntryTexts(entries)
-		for _, window := range windows {
+		for i, window := range windows {
 			key := contentHash(jsonList([]any{ds, session, window.ClaimedEntryIDs}))
 			inputHashes := make([]string, 0, len(window.ClaimedEntryIDs))
 			for _, id := range window.ClaimedEntryIDs {
 				inputHashes = append(inputHashes, hashes[id])
 			}
 			digest := contentHash(jsonList([]any{key, window.FormattedText, window.LeadInContext, inputHashes}))
+			var companions []sessionCommitGroup
+			if len(window.TrimmedEntryIDs) > 0 {
+				companions = append(companions, newReviewedEmptyGroup(ds, session, window.TrimmedEntryIDs, hashes))
+			}
+			if i == 0 && len(skipped) > 0 {
+				companions = append(companions, newReviewedEmptyGroup(ds, session, skipped, hashes))
+			}
 			docs, err := groupReceipt(ctx, e.store.Reader(), ds, key)
 			if err == nil {
 				recordGroupResult(out, window.ClaimedEntryIDs, docs, true)
-				if err := e.settleReviewedEmptyGroup(ctx, req, ds, session, window.TrimmedEntryIDs, hashes, out); err != nil {
+				if err := e.commitSessionGroups(ctx, req, ds, session, companions, hashes, out); err != nil {
 					return err
 				}
 				continue
@@ -514,85 +521,137 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 				}
 				return err
 			}
-			if err := e.commitSessionGroup(ctx, req, ds, session, window.SessionDate, key, digest, window.ClaimedEntryIDs, hashes, result, publisher, out); err != nil {
-				return err
-			}
-			if err := e.settleReviewedEmptyGroup(ctx, req, ds, session, window.TrimmedEntryIDs, hashes, out); err != nil {
+			groups := make([]sessionCommitGroup, 0, 1+len(companions))
+			groups = append(groups, sessionCommitGroup{
+				key:         key,
+				digest:      digest,
+				entryIDs:    window.ClaimedEntryIDs,
+				sessionDate: window.SessionDate,
+				result:      result,
+				publisher:   publisher,
+			})
+			groups = append(groups, companions...)
+			if err := e.commitSessionGroups(ctx, req, ds, session, groups, hashes, out); err != nil {
 				return err
 			}
 		}
-		if err := e.settleReviewedEmptyGroup(ctx, req, ds, session, skipped, hashes, out); err != nil {
-			return err
+		if len(windows) == 0 && len(skipped) > 0 {
+			if err := e.commitSessionGroups(ctx, req, ds, session, []sessionCommitGroup{newReviewedEmptyGroup(ds, session, skipped, hashes)}, hashes, out); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func (e *Engine) settleReviewedEmptyGroup(ctx context.Context, req engine.ExtractRequest, ds, session string, entryIDs []string, hashes map[string]string, out *engine.ExtractResult) error {
-	if len(entryIDs) == 0 {
-		return nil
-	}
+type sessionCommitGroup struct {
+	key         string
+	digest      string
+	entryIDs    []string
+	sessionDate string
+	result      distillOutput
+	publisher   MemoryPublisher
+}
+
+func newReviewedEmptyGroup(ds, session string, entryIDs []string, hashes map[string]string) sessionCommitGroup {
 	key := contentHash(jsonList([]any{ds, session, entryIDs}))
 	inputHashes := make([]string, 0, len(entryIDs))
 	for _, id := range entryIDs {
 		inputHashes = append(inputHashes, hashes[id])
 	}
 	digest := contentHash(jsonList([]any{key, "trimmed_supporting_traces", inputHashes}))
-	docs, err := groupReceipt(ctx, e.store.Reader(), ds, key)
-	if err == nil {
-		recordGroupResult(out, entryIDs, docs, true)
-		return nil
+	return sessionCommitGroup{
+		key:      key,
+		digest:   digest,
+		entryIDs: entryIDs,
 	}
-	if !isMissing(err) {
-		return err
-	}
-	return e.commitSessionGroup(ctx, req, ds, session, "", key, digest, entryIDs, hashes, distillOutput{}, nil, out)
 }
 
-func (e *Engine) commitSessionGroup(ctx context.Context, req engine.ExtractRequest, ds, session, sessionDate, key, digest string, entryIDs []string, hashes map[string]string, result distillOutput, publisher MemoryPublisher, out *engine.ExtractResult) error {
-	if req.PrepareGroupCommit != nil {
-		if err := req.PrepareGroupCommit(key, entryIDs); err != nil {
-			return err
-		}
+func (e *Engine) commitSessionGroups(ctx context.Context, req engine.ExtractRequest, ds, session string, groups []sessionCommitGroup, hashes map[string]string, out *engine.ExtractResult) error {
+	if len(groups) == 0 {
+		return nil
 	}
-	var docs []string
-	reused := false
-	err := e.publishExtraction(ctx, req, func(tx *sql.Tx) error {
-		var err error
-		docs, err = groupReceipt(ctx, tx, ds, key)
+	preReused := make([]bool, len(groups))
+	preDocs := make([][]string, len(groups))
+	needCommit := false
+	for i, g := range groups {
+		if len(g.entryIDs) == 0 {
+			continue
+		}
+		docs, err := groupReceipt(ctx, e.store.Reader(), ds, g.key)
 		if err == nil {
-			reused = true
-			return nil
+			preReused[i] = true
+			preDocs[i] = docs
+			continue
 		}
 		if !isMissing(err) {
 			return err
 		}
-		if req.OnGroupCommitTx != nil {
-			if err := req.OnGroupCommitTx(ctx, tx, key, digest); err != nil {
+		needCommit = true
+		if req.PrepareGroupCommit != nil {
+			if err := req.PrepareGroupCommit(g.key, g.entryIDs); err != nil {
 				return err
 			}
 		}
-		date := sessionDate
-		if _, err := time.Parse(time.DateOnly, date); err != nil {
-			date = time.Now().In(e.location).Format(time.DateOnly)
+	}
+	if !needCommit {
+		for i, g := range groups {
+			if len(g.entryIDs) == 0 {
+				continue
+			}
+			recordGroupResult(out, g.entryIDs, preDocs[i], true)
 		}
-		accepted := map[string]bool{}
-		if len(result.Lessons) == 0 {
-			docs = []string{}
-		}
-		for i, lesson := range result.Lessons {
-			id, err := publisher.PublishLessonTx(ctx, tx, ds, session, date, lesson, result.graphOutput, i)
-			if err != nil {
+		return nil
+	}
+	var committedDocs [][]string
+	var committedReused []bool
+	err := e.publishExtraction(ctx, req, func(tx *sql.Tx) error {
+		committedDocs = make([][]string, len(groups))
+		committedReused = make([]bool, len(groups))
+		for i, g := range groups {
+			if len(g.entryIDs) == 0 {
+				continue
+			}
+			if preReused[i] {
+				committedDocs[i] = preDocs[i]
+				committedReused[i] = true
+				continue
+			}
+			docs, err := groupReceipt(ctx, tx, ds, g.key)
+			if err == nil {
+				committedDocs[i] = docs
+				committedReused[i] = true
+				continue
+			}
+			if !isMissing(err) {
 				return err
 			}
-			docs = append(docs, id)
-			for _, source := range lesson.Sources {
-				accepted[source] = true
+			if req.OnGroupCommitTx != nil {
+				if err := req.OnGroupCommitTx(ctx, tx, g.key, g.digest); err != nil {
+					return err
+				}
 			}
-		}
-		stamp := nowText()
-		payload := jsonList(map[string]any{"document_ids": docs, "entry_ids": entryIDs, "group_input_digest": digest})
-		receipt, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+			date := g.sessionDate
+			if _, err := time.Parse(time.DateOnly, date); err != nil {
+				date = time.Now().In(e.location).Format(time.DateOnly)
+			}
+			accepted := map[string]bool{}
+			if len(g.result.Lessons) == 0 {
+				docs = []string{}
+			}
+			for lessonIdx, lesson := range g.result.Lessons {
+				id, err := g.publisher.PublishLessonTx(ctx, tx, ds, session, date, lesson, g.result.graphOutput, lessonIdx)
+				if err != nil {
+					return err
+				}
+				docs = append(docs, id)
+				for _, source := range lesson.Sources {
+					accepted[source] = true
+				}
+			}
+			stamp := nowText()
+			payload := jsonList(map[string]any{"document_ids": docs, "entry_ids": g.entryIDs, "group_input_digest": g.digest})
+			receipt, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
  VALUES(?,'extract_group_run',?,?,?,'committed',?,?,?)
  ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>''
  DO UPDATE SET payload_json=excluded.payload_json,status=excluded.status,error_code='',updated_at=excluded.updated_at
@@ -601,27 +660,34 @@ func (e *Engine) commitSessionGroup(ctx context.Context, req engine.ExtractReque
   AND json_array_length(ops_records.payload_json,'$.entry_ids')=json_array_length(excluded.payload_json,'$.entry_ids')
   AND NOT EXISTS(SELECT value FROM json_each(excluded.payload_json,'$.entry_ids')
    EXCEPT SELECT value FROM json_each(ops_records.payload_json,'$.entry_ids')))`,
-			uuid.NewString(), ds, out.PipelineRunID, key, payload, stamp, stamp)
-		if err := requireAffectedRows(receipt, err, 1, engine.ErrConflict); err != nil {
-			return err
-		}
-		for _, entry := range entryIDs {
-			phase := "reviewed_empty"
-			if accepted[entry] {
-				phase = "succeeded"
-			}
-			res, err := tx.ExecContext(ctx, `UPDATE messages SET extract_phase=?,extract_result_unknown=0,updated_at=?
- WHERE dataset_id=? AND session_id=? AND entry_id=? AND archive_state='available' AND `+scopedMessageUserSQL+` AND `+messageHashSQL+`=?`, phase, stamp, ds, session, entry, req.Scope.UserID, req.Scope.UserID, hashes[entry])
-			if err := requireAffectedRows(res, err, 1, engine.ErrConflict); err != nil {
+				uuid.NewString(), ds, out.PipelineRunID, g.key, payload, stamp, stamp)
+			if err := requireAffectedRows(receipt, err, 1, engine.ErrConflict); err != nil {
 				return err
 			}
+			for _, entry := range g.entryIDs {
+				phase := "reviewed_empty"
+				if accepted[entry] {
+					phase = "succeeded"
+				}
+				res, err := tx.ExecContext(ctx, `UPDATE messages SET extract_phase=?,extract_result_unknown=0,updated_at=?
+ WHERE dataset_id=? AND session_id=? AND entry_id=? AND archive_state='available' AND `+scopedMessageUserSQL+` AND `+messageHashSQL+`=?`, phase, stamp, ds, session, entry, req.Scope.UserID, req.Scope.UserID, hashes[entry])
+				if err := requireAffectedRows(res, err, 1, engine.ErrConflict); err != nil {
+					return err
+				}
+			}
+			committedDocs[i] = docs
 		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	recordGroupResult(out, entryIDs, docs, reused)
+	for i, g := range groups {
+		if len(g.entryIDs) == 0 {
+			continue
+		}
+		recordGroupResult(out, g.entryIDs, committedDocs[i], committedReused[i])
+	}
 	return nil
 }
 

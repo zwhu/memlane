@@ -7,6 +7,7 @@ package native
 import (
 	"cmp"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -355,6 +356,16 @@ func qaFragmentForTurn(turn Turn) windowFragment {
 	}
 }
 
+var (
+	failingTestSummaryPattern     = regexp.MustCompile(`(?i)(?:^|\b)(?:fail(?:ed|ure|s)?|error(?:s)?|panic|timed[ _-]?out)(?:\b|$)`)
+	zeroFailureTestSummaryPattern = regexp.MustCompile(`(?i)\b0[[:space:]]+(?:failed|failures?|errors?)\b`)
+)
+
+func hasFailureTestSummary(summary string) bool {
+	cleaned := zeroFailureTestSummaryPattern.ReplaceAllString(strings.TrimSpace(summary), "")
+	return cleaned != "" && failingTestSummaryPattern.MatchString(cleaned)
+}
+
 func isErrorTrace(trace RawEntryRow) bool {
 	t := readTraceFields(trace)
 	for _, fields := range t.results() {
@@ -363,12 +374,15 @@ func isErrorTrace(trace RawEntryRow) bool {
 		default:
 			return true
 		}
-		for _, key := range []string{"error", "error_message", "stderr", "test_summary", "is_error", "isError", "failed", "timed_out", "exit_code", "exitCode"} {
+		for _, key := range []string{"error", "error_message", "stderr", "is_error", "isError", "failed", "timed_out", "exit_code", "exitCode"} {
 			switch fmt.Sprint(fields[key]) {
 			case "<nil>", "", "0", "false":
 			default:
 				return true
 			}
+		}
+		if hasFailureTestSummary(field(fields, "test_summary")) {
+			return true
 		}
 	}
 	return false

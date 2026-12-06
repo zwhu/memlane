@@ -300,3 +300,27 @@ func TestProtectedProjectOverrideOnlyAllowsDenial(t *testing.T) {
 		t.Fatalf("deleted override error = %v, want ErrNotFound", err)
 	}
 }
+
+func TestCountDatedKnowledgeMatchesHeatmapForStaleAndUnbound(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	// Seed a common project and an unbound project alongside active project "p"/"d".
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO projects(dataset_id,id,kind,name,status,created_at,updated_at)
+		VALUES('d-common','common','common','Common','active','',''),
+		('d-unbound','old-proj','project','Unbound','unbound','','')`))
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,lifecycle_state,effective_date,sort_ts_desc_key,created_at,updated_at)
+		VALUES('m-active','d','memory','Active','','','active','2026-12-04',-5,'',''),
+		('m-stale','d','direct','Stale','','','stale','2026-12-04',-4,'',''),
+		('m-common','d-common','common','Common','','','active','2026-12-04',-3,'',''),
+		('m-superseded','d','memory','Superseded','','','superseded','2026-12-04',-2,'',''),
+		('m-unbound','d-unbound','memory','Unbound','','','active','2026-12-04',-1,'','')`))
+
+	dated, err := s.CountDatedKnowledge(ctx, "2026-12-04")
+	must(t, err)
+	heat, err := s.MemoryHeatmap(ctx, "2026-12-04", "2026-12-05")
+	must(t, err)
+	if dated != 3 || heat["2026-12-04"] != 3 {
+		t.Fatalf("CountDatedKnowledge=%d MemoryHeatmap=%d, want both 3 (active + stale + common, excluding superseded and unbound)", dated, heat["2026-12-04"])
+	}
+	must(t, s.CheckHotQueryPlans(ctx, "d", "parent"))
+}
