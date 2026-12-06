@@ -114,8 +114,7 @@ func TestBeta3OwnerSwitchHostReverifiesReloadedGraphAssets(t *testing.T) {
 			}
 			host := a.settingsHost()
 			host.ConfigChanged(config)
-			host.RuntimeConfigLoaded(config)
-			host.ReloadGraphAssets(config.GraphAssets)
+			a.reloadGraphAssetsAfterOwnerSwitch(config.GraphAssets)
 			if a.graphController.AssetsDir != assetsDir || a.graphController.AssetsChecked ||
 				a.graphController.Assets != nil || a.graphController.AssetsErr != nil || a.graphController.AttachErr != nil ||
 				a.graphController.Error != "" || a.graphController.Selection != "" || a.graphController.AssetsCheck == nil || a.graphController.Host != nil ||

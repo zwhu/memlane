@@ -42,12 +42,12 @@ func TestSplitReadingShellStates(t *testing.T) {
 		// Loading, error, and empty states.
 		ttState := mygoui.NewTester(func(c *mygoui.Context) {
 			SplitReadingShell(c, tok, ReadingPaneOptions{
-				Key:               "split-err",
-				ListError:         "列表读取失败",
-				ListErrorAction:   func() { SmallButton(c, tok, "重试列表", nil, func() { retried = true }) },
-				DetailEmpty:       true,
-				DetailEmptyTitle:  "暂无选中项",
-				DetailEmptyHint:   "从左侧选择一条记忆",
+				Key:              "split-err",
+				ListError:        "列表读取失败",
+				ListErrorAction:  func() { SmallButton(c, tok, "重试列表", nil, func() { retried = true }) },
+				DetailEmpty:      true,
+				DetailEmptyTitle: "暂无选中项",
+				DetailEmptyHint:  "从左侧选择一条记忆",
 			})
 		}, 1200, 820)
 		req(t, ttState.HasText("列表读取失败") && ttState.HasText("暂无选中项"), "missing error/empty state text")
@@ -127,7 +127,7 @@ func TestFormFieldSectionCardAndStatusMetricRows(t *testing.T) {
 					Control:    func() { Text(c, tok, "/tmp/demo", RolePath) },
 				})
 			})
-			GroupBox(c, tok, func() {
+			Group(c, tok, "", "", nil, func() {
 				Row(c, tok, RowOptions{Key: "gb-1", Title: "分组行"})
 			})
 			StatusRow(c, tok, StatusRowOptions{
@@ -164,7 +164,7 @@ func TestSpringIndicatorAndBanners(t *testing.T) {
 				})
 				active = ListRow(c, tok, ListRowOptions{Key: "r-act", Title: "活跃项", Selected: true, IndicatorActive: true})
 			})
-			SyncSpringIndicatorWithOptions(c, ind, host, active, &lastY, SpringIndicatorOptions{
+			SyncSpringIndicator(c, ind, host, active, &lastY, SpringIndicatorOptions{
 				MatchWidth: true,
 				ClipToHost: true,
 				Animation:  &anim,
@@ -183,5 +183,5 @@ func TestSpringIndicatorAndBanners(t *testing.T) {
 	tt.SetPreferences(mygoui.Preferences{ReduceMotion: true})
 	tt.Advance(time.Second)
 	tt.Frame()
-	req(t, !tt.FramePending(), "SyncSpringIndicatorWithOptions kept requesting frames under ReduceMotion")
+	req(t, !tt.FramePending(), "SyncSpringIndicator kept requesting frames under ReduceMotion")
 }

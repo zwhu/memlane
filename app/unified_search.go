@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,45 +11,28 @@ import (
 	"github.com/zwhu/memlane/app/api"
 	appsearch "github.com/zwhu/memlane/app/search"
 	"github.com/zwhu/memlane/app/shell"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 type unifiedSearchState = appsearch.State
 
-func stripSearchWrapperPrefixes(s string) string { return appsearch.StripWrapperPrefixes(s) }
+var v4IconUpload = kitui.IconSVG(`<path d="M10 13V4.5M6.5 8L10 4.5 13.5 8M4 15.5h12"/>`)
 
-func (a *App) searchCatalog(scope string) []Project {
-	if scope == "@common" {
-		return append([]Project(nil), a.Config.Common...)
-	}
-	if scope == "" {
-		return overviewProjects(a.Config)
-	}
-	for _, p := range a.Config.Projects {
-		if p.ID == scope {
-			return []Project{p}
-		}
-	}
-	return nil
+func v4DangerSoftBg() ui.Color                    { return appsearch.DangerSoftBg(&tok.Tokens) }
+func v4KbdHint(c *ui.Context, key, desc string)   { appsearch.KeyboardHint(c, &tok.Tokens, key, desc) }
+func looksLikeBareUUID(s string) bool             { return appsearch.LooksLikeBareUUID(s) }
+func stripSearchWrapperPrefixes(s string) string  { return appsearch.StripWrapperPrefixes(s) }
+func (a *App) searchDialog(c *ui.Context)         { a.searchPage.RenderDialog(c) }
+func (a *App) unifiedSearchTrigger(c *ui.Context) { a.searchPage.RenderTrigger(c) }
+func (a *App) searchSignature() string            { return a.searchPage.Signature() }
+func (a *App) submitUnifiedSearch()               { a.searchPage.Submit() }
+func (a *App) searchSubmitOrOpen()                { a.searchPage.SubmitOrOpen() }
+func (a *App) visibleSearchRows() []Item          { return a.searchPage.VisibleRows() }
+func (a *App) returnToSearch()                    { a.searchPage.ReturnToSearch() }
+func containsReadingItem(rows []Item, key string) bool {
+	return slices.ContainsFunc(rows, func(i Item) bool { return i.Key() == key })
 }
-func (a *App) searchSignature() string { return a.searchPage.Signature() }
-func (a *App) openUnifiedSearch(restore bool) {
-	a.projectUI.InfoOpen, a.projectUI.MenuOpen = false, false
-	a.loadProjectVisibility()
-	p, ok := a.current()
-	a.searchPage.Open(restore, a.page, projectRef(p), ok)
-}
-func (c *searchController) closeUnifiedSearch() {
-	if c.searchPage.State != nil {
-		c.searchPage.Close()
-	}
-}
-func (c *searchController) invalidateUnifiedSearch(dataset string) {
-	if c.searchPage.State == nil {
-		c.searchPage.State = &c.searchUI
-	}
-	c.searchPage.Invalidate(dataset)
-}
-func (a *App) submitUnifiedSearch() { a.searchPage.Submit() }
+
 func (a *App) runUnifiedSearch(retry bool) {
 	if retry {
 		a.searchPage.Retry()
@@ -56,14 +40,70 @@ func (a *App) runUnifiedSearch(retry bool) {
 		a.searchPage.Submit()
 	}
 }
-func (a *App) searchSubmitOrOpen()       { a.searchPage.SubmitOrOpen() }
-func (a *App) visibleSearchRows() []Item { return a.searchPage.VisibleRows() }
-func (a *App) returnToSearch()           { a.searchPage.ReturnToSearch() }
+
+func (a *App) searchCatalog(scope string) []Project {
+	switch scope {
+	case "@common":
+		return slices.Clone(a.Config.Common)
+	case "":
+		return overviewProjects(a.Config)
+	default:
+		for _, p := range a.Config.Projects {
+			if p.ID == scope {
+				return []Project{p}
+			}
+		}
+		return nil
+	}
+}
+
+func (a *App) searchProjectName(dataset string) string {
+	for _, list := range [][]Project{overviewProjects(a.Config), a.Config.Common} {
+		for _, p := range list {
+			if p.Dataset == dataset {
+				return p.Name
+			}
+		}
+	}
+	return ""
+}
+
+func (a *App) searchTargetProject() (Project, bool) {
+	if (a.page == "知识" || a.page == "图谱") && a.project >= 0 && a.project < len(a.Config.Projects) {
+		return a.Config.Projects[a.project], true
+	}
+	for _, p := range a.Config.Projects {
+		if !a.projectIsHidden(p) {
+			return p, true
+		}
+	}
+	return Project{}, false
+}
+
+func (a *App) openUnifiedSearch(restore bool) {
+	a.projectUI.InfoOpen, a.projectUI.MenuOpen = false, false
+	a.loadProjectVisibility()
+	p, ok := a.current()
+	a.searchPage.Open(restore, a.page, projectRef(p), ok)
+}
+
+func (c *searchController) closeUnifiedSearch() {
+	if c.searchPage.State != nil {
+		c.searchPage.Close()
+	}
+}
+
+func (c *searchController) invalidateUnifiedSearch(dataset string) {
+	if c.searchPage.State == nil {
+		c.searchPage.State = &c.searchUI
+	}
+	c.searchPage.Invalidate(dataset)
+}
 
 func (a *App) openSearchResult(i Item) error {
-	origin := a.readingLocation()
-	if a.searchOrigin != nil {
-		origin = a.searchOrigin
+	origin := a.searchOrigin
+	if origin == nil {
+		origin = a.readingLocation()
 	}
 	return a.openReadingResult(i, origin)
 }
@@ -85,8 +125,7 @@ func (a *App) openReadingResult(i Item, searchOrigin *readingLocation) error {
 	if index < 0 {
 		for n, p := range a.Config.Common {
 			if api.SameDataset(p.Dataset, i.Dataset) {
-				page = "通用知识"
-				index = n
+				page, index = "通用知识", n
 				break
 			}
 		}
@@ -95,10 +134,8 @@ func (a *App) openReadingResult(i Item, searchOrigin *readingLocation) error {
 		return fmt.Errorf("结果范围已失效，请重新搜索")
 	}
 	a.navigateKind(page, index, kind)
-	a.searchOrigin = searchOrigin
 	target := a.state()
-	a.searchPane = target
-	a.searchAnchor = &i
+	a.searchOrigin, a.searchPane, a.searchAnchor = searchOrigin, target, &i
 	if !containsReadingItem(target.Items, i.Key()) {
 		target.Items = append([]Item{i}, target.Items...)
 	}
@@ -108,14 +145,7 @@ func (a *App) openReadingResult(i Item, searchOrigin *readingLocation) error {
 	}
 	return nil
 }
-func containsReadingItem(rows []Item, key string) bool {
-	for _, i := range rows {
-		if i.Key() == key {
-			return true
-		}
-	}
-	return false
-}
+
 func (a *App) resolveSearchDocument(s *pane, i Item) {
 	if a.Update == nil {
 		return
@@ -123,8 +153,7 @@ func (a *App) resolveSearchDocument(s *pane, i Item) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	a.searchResolveCancel = cancel
 	adapter := appShellAdapter{a}
-	fence := shell.CaptureFence(adapter)
-	client, update := a.Client, a.Update
+	fence, client, update := shell.CaptureFence(adapter), a.Client, a.Update
 	go func() {
 		defer cancel()
 		result, err := client.documentInfoByID(ctx, i.Dataset, i.SourceDocument)
@@ -152,26 +181,20 @@ func (a *App) resolveSearchDocument(s *pane, i Item) {
 }
 
 func searchRowText(i Item) (string, string) {
-	body := i.Preview
-	if body == "" {
-		body = itemPresentation(i).VisibleBody
-	}
-	// Technical headers are presentation-only; keep the original source bytes.
+	body := orDefault(i.Preview, itemPresentation(i).VisibleBody)
 	lines := strings.Split(body, "\n")
 	clean := make([]string, 0, len(lines))
 	for _, line := range lines {
 		v := strings.TrimSpace(line)
 		if rest := stripSearchWrapperPrefixes(v); rest != v {
-			if rest == "" {
-				continue
+			if rest != "" {
+				clean = append(clean, rest)
 			}
-			clean = append(clean, rest)
 			continue
 		}
 		clean = append(clean, line)
 	}
-	preview := stripSearchWrapperPrefixes(strings.Join(clean, "\n"))
-	title := i.Title
+	preview, title := stripSearchWrapperPrefixes(strings.Join(clean, "\n")), i.Title
 	if title == "检索片段" || readableName(title) == "" || strings.HasPrefix(title, "Session ID: ") || stripSearchWrapperPrefixes(title) != strings.TrimSpace(title) {
 		title = firstReadingSentence(preview)
 	}
@@ -188,14 +211,44 @@ func searchRowText(i Item) (string, string) {
 	return title, preview
 }
 
+func searchItemPrimaryText(i Item, query string) (string, string) {
+	if i.Session != nil {
+		topic := strings.TrimSpace(i.Title)
+		if topic == "" || topic == i.ID || topic == "来源会话" || looksLikeBareUUID(topic) {
+			topic = itemSessionIdentity(i)
+		}
+		_, preview := searchHitText(i, query)
+		if strings.TrimSpace(preview) == strings.TrimSpace(topic) {
+			preview = ""
+		}
+		return topic, preview
+	}
+	title, preview := searchHitText(i, query)
+	if preview != "" {
+		trimmedTitle := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(title), "…"))
+		if strings.Contains(i.Kind, "知识") || title == "记忆" || title == "原始记录" || title == "检索片段" ||
+			(trimmedTitle != "" && strings.HasPrefix(strings.TrimSpace(preview), trimmedTitle)) {
+			return preview, ""
+		}
+	}
+	if looksLikeBareUUID(title) {
+		if preview != "" {
+			return firstReadingSentence(preview), preview
+		}
+		if strings.Contains(i.Kind, "知识") {
+			return "记忆", ""
+		}
+		return "原始记录", ""
+	}
+	return title, preview
+}
+
 func (a *App) initSearch() {
 	a.searchType = "全部类型"
-	adapter := appShellAdapter{a}
 	a.searchPage = appsearch.Controller{
 		State: &a.searchUI,
 		Deps: appsearch.Deps{
-			Dispatcher: adapter, Router: adapter, Fence: adapter, Theme: adapter,
-			CanDispatch: func() bool { return a.Update != nil },
+			Shell: a.shellContext(),
 			Catalog: func(scope string) []shell.ProjectRef {
 				projects := a.searchCatalog(scope)
 				rows := make([]shell.ProjectRef, 0, len(projects))
@@ -212,7 +265,6 @@ func (a *App) initSearch() {
 			OnOpenItem:      a.openSearchResult,
 			OnRestoreOrigin: func() { a.restoreReadingLocation(a.searchOrigin) },
 			OnTrigger:       a.OpenSearch,
-			ReadingDenied:   readingUnavailable,
 			Fetch:           a.searchFetch,
 			RenderIcon:      func(c *ui.Context, i Item) { agentLogo(c, recentAgentIcon(i), 20) },
 			RenderMetadata:  renderSearchMetadata,
@@ -230,8 +282,8 @@ func (a *App) initSearch() {
 func renderSearchMetadata(c *ui.Context, i Item) {
 	if strings.Contains(i.Kind, "知识") {
 		v4RecallChip(c, i)
-		if fields := knowledgeBasisFields(i); len(fields) > 0 {
-			v4CategoryChip(c, fields[0].Value).Shrink(1).MinWidth(0)
+		if cat := knowledgeCategoryLabel(i); cat != "" {
+			v4CategoryChip(c, cat).Shrink(1).MinWidth(0)
 		}
 		return
 	}

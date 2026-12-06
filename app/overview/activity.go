@@ -22,24 +22,24 @@ func AggregateActivity(rows []ActivityRow, projects []shell.ProjectRef) []Event 
 	return api.AggregateActivity(rows, names)
 }
 
-// Successful raw pipeline calls do not prove a document was delivered. Once
-// receipt history is available, use those exact identifiers for recall events.
+var recallAgentLabels = map[string]string{
+	"codex": "Codex", "pi": "pi", "traex": "TRAE CLI", "trae_ide": "TRAE CN",
+	"claude_code": "Claude Code", "cursor": "Cursor", "opencode": "OpenCode",
+}
+
 func MergeRecallActivity(events []Event, recalls []RecallEvent, projects []shell.ProjectRef, want int) ([]Event, bool) {
 	merged := []Event{}
 	for _, event := range events {
-		if event.Record.Operation == "recall" && event.State == "已完成" {
-			continue
+		if event.Record.Operation != "recall" || event.State != "已完成" {
+			merged = append(merged, event)
 		}
-		merged = append(merged, event)
 	}
 	for _, recall := range recalls {
-		if len(recall.Hits) == 0 {
+		at, ok := OfficialTime(recall.Received)
+		if len(recall.Hits) == 0 || !ok {
 			continue
 		}
-		name := strings.TrimPrefix(strings.TrimPrefix(recall.AgentName, "本机 "), "本地 ")
-		if label, ok := map[string]string{"codex": "Codex", "pi": "pi", "traex": "TRAE CLI", "trae_ide": "TRAE CN", "claude_code": "Claude Code", "cursor": "Cursor", "opencode": "OpenCode"}[recall.AgentKind]; ok {
-			name = label
-		}
+		name := firstNonEmpty(recallAgentLabels[recall.AgentKind], strings.TrimPrefix(strings.TrimPrefix(recall.AgentName, "本机 "), "本地 "))
 		knowledgeCount, qaCount := RecallHitCounts(recall.Hits)
 		title := name + " 召回记忆"
 		switch {
@@ -49,10 +49,6 @@ func MergeRecallActivity(events []Event, recalls []RecallEvent, projects []shell
 			title = name + " 召回原始问答"
 		case qaCount > 0:
 			title = name + " 召回内容"
-		}
-		at, ok := OfficialTime(recall.Received)
-		if !ok {
-			continue
 		}
 		project := "多个记忆库"
 		if first := recall.Hits[0].Dataset; first != "" {
@@ -72,8 +68,8 @@ func MergeRecallActivity(events []Event, recalls []RecallEvent, projects []shell
 				}
 			}
 		}
-		copy := recall
-		merged = append(merged, Event{Key: "recall/" + recall.AgentID + "/" + recall.ID, Title: title, State: "已完成", Project: project, At: at, Recall: &copy})
+		rc := recall
+		merged = append(merged, Event{Key: "recall/" + recall.AgentID + "/" + recall.ID, Title: title, State: "已完成", Project: project, At: at, Recall: &rc})
 	}
 	sort.SliceStable(merged, func(i, j int) bool {
 		if merged[i].At.Equal(merged[j].At) {
@@ -81,12 +77,11 @@ func MergeRecallActivity(events []Event, recalls []RecallEvent, projects []shell
 		}
 		return merged[i].At.After(merged[j].At)
 	})
-	more := len(merged) > want
-	return merged[:min(want, len(merged))], more
+	return merged[:min(want, len(merged))], len(merged) > want
 }
+
 func GroupFailures(events []Event) []Event {
-	result := make([]Event, 0, len(events))
-	groups, counts := map[string]int{}, map[int]int{}
+	result, groups, counts := make([]Event, 0, len(events)), map[string]int{}, map[int]int{}
 	for _, event := range events {
 		if event.State != "失败" {
 			result = append(result, event)
@@ -100,30 +95,20 @@ func GroupFailures(events []Event) []Event {
 			reason += "/" + event.Title
 		}
 		key := event.Project + "/" + event.Record.Dataset + "/" + event.At.In(time.Local).Format("2006-01-02") + "/" + reason
-		index, found := groups[key]
-		if !found {
-			groups[key] = len(result)
-			counts[len(result)] = 1
-			event.Failures = append([]ActivityRow(nil), event.Failures...)
-			if len(event.Failures) == 0 {
-				event.Failures = []ActivityRow{event.Record}
-			}
+		if index, found := groups[key]; !found {
+			groups[key], counts[len(result)], event.Failures = len(result), 1, append([]ActivityRow(nil), event.Failures...)
 			result = append(result, event)
-			continue
-		}
-		counts[index]++
-		result[index].Title = fmt.Sprintf("%s 失败 ×%d", event.Project, counts[index])
-		if len(event.Failures) == 0 {
-			result[index].Failures = append(result[index].Failures, event.Record)
 		} else {
+			counts[index]++
+			result[index].Title = fmt.Sprintf("%s 失败 ×%d", event.Project, counts[index])
 			result[index].Failures = append(result[index].Failures, event.Failures...)
 		}
 	}
 	return result
 }
+
 func EventDatasets(ev Event) []string {
-	seen := map[string]bool{}
-	var datasets []string
+	seen, datasets := map[string]bool{}, []string(nil)
 	add := func(ds string) {
 		if ds != "" && !seen[ds] {
 			seen[ds] = true
@@ -142,7 +127,8 @@ func EventDatasets(ev Event) []string {
 	return datasets
 }
 
-func RecallHitCounts(hits []RecallHit) (knowledgeCount, qaCount int) {
+func RecallHitCounts(hits []RecallHit) (int, int) {
+	qaCount := 0
 	for _, hit := range hits {
 		if hit.IsQA() {
 			qaCount++
@@ -151,7 +137,7 @@ func RecallHitCounts(hits []RecallHit) (knowledgeCount, qaCount int) {
 	return len(hits) - qaCount, qaCount
 }
 
-func RecallSummary(event RecallEvent, project string) (label, tooltip string) {
+func RecallSummary(event RecallEvent, project string) (string, string) {
 	knowledgeCount, qaCount := RecallHitCounts(event.Hits)
 	switch {
 	case knowledgeCount > 0 && qaCount > 0:

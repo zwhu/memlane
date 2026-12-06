@@ -1,10 +1,8 @@
 package ui
 
-import (
-	mygoui "github.com/egoist/mygo/ui"
-)
+import mygoui "github.com/egoist/mygo/ui"
 
-// SpringIndicatorOptions configures SyncSpringIndicatorWithOptions.
+// SpringIndicatorOptions configures SyncSpringIndicator.
 type SpringIndicatorOptions struct {
 	MatchWidth   bool
 	ClipToHost   bool              // fade out when active row is scrolled outside host bounds
@@ -14,22 +12,14 @@ type SpringIndicatorOptions struct {
 
 // SyncSpringIndicator positions and animates a paint-only spring selection pill
 // inside host to track active's bounds without triggering layout relayouts.
-func SyncSpringIndicator(ind, host, active mygoui.Element, lastY *float32, matchWidth bool) {
-	SyncSpringIndicatorWithOptions(nil, ind, host, active, lastY, SpringIndicatorOptions{MatchWidth: matchWidth})
-}
-
-// SyncSpringIndicatorWithOptions positions and animates a paint-only spring
-// selection pill inside host, honoring ClipToHost, custom Animation, and ReduceMotion.
-func SyncSpringIndicatorWithOptions(c *mygoui.Context, ind, host, active mygoui.Element, lastY *float32, opts SpringIndicatorOptions) {
-	hostBox := host.Bounds()
-	rowBox := active.Bounds()
-	hasActive := rowBox.H > 0 && hostBox.W > 0
+func SyncSpringIndicator(c *mygoui.Context, ind, host, active mygoui.Element, lastY *float32, opts SpringIndicatorOptions) {
+	hostBox, rowBox := host.Bounds(), active.Bounds()
 	var targetY float32
 	if lastY != nil {
 		targetY = *lastY
 	}
 	fade := float32(1)
-	if hasActive {
+	if rowBox.H > 0 && hostBox.W > 0 {
 		targetY = rowBox.Y - hostBox.Y
 		if lastY != nil {
 			*lastY = targetY
@@ -38,10 +28,9 @@ func SyncSpringIndicatorWithOptions(c *mygoui.Context, ind, host, active mygoui.
 			fade = 0
 		}
 		if opts.MatchWidth {
-			ind.Width(rowBox.W).Height(rowBox.H)
-		} else {
-			ind.Height(rowBox.H)
+			ind.Width(rowBox.W)
 		}
+		ind.Height(rowBox.H)
 	}
 	if opts.ReduceMotion || (c != nil && c.Preferences().ReduceMotion) {
 		ind.Transform(mygoui.Translation(0, targetY)).Opacity(1 - fade)
@@ -56,10 +45,6 @@ func SyncSpringIndicatorWithOptions(c *mygoui.Context, ind, host, active mygoui.
 
 // AlertBanner renders an inline tone-tinted notice banner with optional action slot.
 func AlertBanner(c *mygoui.Context, tok *Tokens, key, tone, title, desc string, action func()) mygoui.Element {
-	ctx := c
-	if key != "" {
-		ctx = c.Key(key)
-	}
 	bg, border, fg := tok.Fill1, tok.Border, tok.Text1
 	switch tone {
 	case "ok":
@@ -71,7 +56,7 @@ func AlertBanner(c *mygoui.Context, tok *Tokens, key, tone, title, desc string, 
 	case "accent":
 		bg, border, fg = tok.AccentSofter, tok.Accent.Alpha(0.25), tok.Accent
 	}
-	return mygoui.Row(ctx).FillWidth().Padding(Sp3, Sp4).Gap(Sp3).AlignItems(mygoui.Center).
+	return mygoui.Row(keyedCtx(c, key)).FillWidth().Padding(Sp3, Sp4).Gap(Sp3).AlignItems(mygoui.Center).
 		Background(bg).Border(1, border).Radius(Radius).Children(func() {
 		mygoui.Column(c).Grow(1).MinWidth(0).Gap(Sp1).Children(func() {
 			if title != "" {
@@ -89,14 +74,10 @@ func AlertBanner(c *mygoui.Context, tok *Tokens, key, tone, title, desc string, 
 
 // CopyableCodeBox renders a monospace command/snippet box with a one-click copy button.
 func CopyableCodeBox(c *mygoui.Context, tok *Tokens, key, code, copyLabel string, onCopied func()) mygoui.Element {
-	ctx := c
-	if key != "" {
-		ctx = c.Key(key)
-	}
 	if copyLabel == "" {
 		copyLabel = "复制"
 	}
-	return mygoui.Row(ctx).FillWidth().Padding(Sp2, Sp3).Gap(Sp2).AlignItems(mygoui.Center).
+	return mygoui.Row(keyedCtx(c, key)).FillWidth().Padding(Sp2, Sp3).Gap(Sp2).AlignItems(mygoui.Center).
 		Background(tok.Fill1).Border(1, tok.Border).Radius(RadiusSmall).Children(func() {
 		mygoui.Text(c, code).Font(FontMono).FontSize(FSCaption).TextColor(tok.Text1).Grow(1).MinWidth(0).LineHeight(1.45)
 		SmallButton(c, tok, copyLabel, IconCopy, func() {

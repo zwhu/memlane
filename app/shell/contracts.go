@@ -64,11 +64,67 @@ type ThemeProvider interface {
 	ReduceMotion() bool
 }
 
+// WindowState exposes read-only window lifecycle and runtime-mode predicates
+// shared across feature controllers.
+type WindowState interface {
+	CanDispatch() bool
+	Hidden() bool
+	Inactive() bool
+	SetupOnly() bool
+}
+
+// DesktopPreferences exposes desktop-level user preferences managed by the host.
+type DesktopPreferences interface {
+	Appearance() string
+	SetAppearance(mode string)
+	KeepAliveOnQuit() bool
+	SetKeepAliveOnQuit(keep bool)
+	OpenAtLogin() bool
+	ToggleOpenAtLogin(open bool)
+	OpenAtLoginError() string
+}
+
 // Context bundles the shared shell capabilities passed to feature packages.
 type Context struct {
-	Router     Router
-	Dispatcher Dispatcher
-	Fence      SessionFence
-	Theme      ThemeProvider
-	Notify     func(tone, message string)
+	Router         Router
+	Dispatcher     Dispatcher
+	Fence          SessionFence
+	Theme          ThemeProvider
+	Window         WindowState
+	CurrentProject func() (ProjectRef, bool)
+	Notify         func(tone, message string)
+}
+
+func (c Context) CanDispatch() bool {
+	return c.Dispatcher != nil && (c.Window == nil || c.Window.CanDispatch())
+}
+
+func (c Context) WindowHidden() bool {
+	return c.Window != nil && c.Window.Hidden()
+}
+
+func (c Context) WindowInactive() bool {
+	return c.Window != nil && c.Window.Inactive()
+}
+
+func (c Context) SetupOnly() bool {
+	return c.Window != nil && c.Window.SetupOnly()
+}
+
+func (c Context) Tokens() *kitui.Tokens {
+	if c.Theme != nil {
+		return c.Theme.Tokens()
+	}
+	return nil
+}
+
+func (c Context) ReduceMotion() bool {
+	return c.Theme != nil && c.Theme.ReduceMotion()
+}
+
+func (c Context) ActiveProject() (ProjectRef, bool) {
+	if c.CurrentProject != nil {
+		return c.CurrentProject()
+	}
+	return ProjectRef{}, false
 }

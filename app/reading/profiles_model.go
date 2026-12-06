@@ -43,6 +43,13 @@ type ProfileDirectory struct {
 	Prompt   string    `json:"prompt"`
 }
 
+var profileFailureReasons = map[string]string{
+	"arguments_rejected": "Agent 不接受调用参数", "authentication_required": "Agent 登录失效",
+	"quota_unavailable": "Agent 额度不足", "connection_failed": "无法连接 Agent 服务",
+	"permission_denied": "Agent 权限受限，未返回正文", "empty_response": "Agent 未返回画像正文",
+	"agent_exited": "Agent 异常退出",
+}
+
 func (p Profile) Working() bool {
 	return p.Status == "queued" || p.Status == "generating" || p.Status == "saving"
 }
@@ -82,42 +89,32 @@ func (p Profile) FailureLabel() string {
 	if p.Status != "failed" {
 		return ""
 	}
-	message := p.ErrorDetail
-	if message == "" {
-		message = map[string]string{
-			"arguments_rejected":      "Agent 不接受调用参数",
-			"authentication_required": "Agent 登录失效",
-			"quota_unavailable":       "Agent 额度不足",
-			"connection_failed":       "无法连接 Agent 服务",
-			"permission_denied":       "Agent 权限受限，未返回正文",
-			"empty_response":          "Agent 未返回画像正文",
-			"agent_exited":            "Agent 异常退出",
-		}[p.FailureReason]
+	msg := p.ErrorDetail
+	if msg == "" {
+		msg = profileFailureReasons[p.FailureReason]
 	}
-	if message == "" && p.Error == "profile_generation_timeout" {
-		message = "Agent 导出超时，未生成完整文档（profile_generation_timeout）"
+	if msg == "" && p.Error == "profile_generation_timeout" {
+		msg = "Agent 导出超时，未生成完整文档（profile_generation_timeout）"
 	}
-	if message == "" {
-		message = p.Error
+	if msg == "" {
+		msg = p.Error
 	}
-	if message == "" {
-		message = "未返回错误详情"
+	if msg == "" {
+		msg = "未返回错误详情"
 	}
 	if p.ExitCode != nil {
-		message += fmt.Sprintf("（退出码 %d）", *p.ExitCode)
+		msg += fmt.Sprintf("（退出码 %d）", *p.ExitCode)
 	}
-	return "导入失败：" + message
+	return "导入失败：" + msg
 }
 
 // UnwrapExportEnvelope unwraps an export envelope, never saved content or inner code.
 func UnwrapExportEnvelope(body string) string {
-	text := strings.TrimSpace(body)
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(strings.TrimSpace(body), "\n")
 	if len(lines) < 3 {
 		return body
 	}
-	opener := strings.TrimSpace(lines[0])
-	marker := ""
+	opener, marker := strings.TrimSpace(lines[0]), ""
 	if strings.HasPrefix(opener, "```") {
 		marker = "```"
 	} else if strings.HasPrefix(opener, "~~~") {
@@ -125,8 +122,8 @@ func UnwrapExportEnvelope(body string) string {
 	} else {
 		return body
 	}
-	language := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(opener, marker)))
-	if language != "" && language != "text" && language != "plaintext" && language != "markdown" && language != "md" {
+	lang := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(opener, marker)))
+	if lang != "" && lang != "text" && lang != "plaintext" && lang != "markdown" && lang != "md" {
 		return body
 	}
 	end := -1
@@ -141,12 +138,10 @@ func UnwrapExportEnvelope(body string) string {
 	}
 	inner := strings.Join(lines[1:end], "\n")
 	// Only document-like exports qualify; a real fenced text/code sample stays intact.
-	first := strings.TrimSpace(inner)
-	if !strings.HasPrefix(first, "# ") && !strings.HasPrefix(first, "## ") {
+	if first := strings.TrimSpace(inner); !strings.HasPrefix(first, "# ") && !strings.HasPrefix(first, "## ") {
 		return body
 	}
-	tail := strings.TrimSpace(strings.Join(lines[end+1:], "\n"))
-	if tail != "" {
+	if tail := strings.TrimSpace(strings.Join(lines[end+1:], "\n")); tail != "" {
 		return inner + "\n\n" + tail
 	}
 	return inner
@@ -157,22 +152,15 @@ type ProfilesState struct {
 	Selected, Body, BodyKey, BodyVersion, Message string
 	Loading, Loaded, Reading, Busy, Open          bool
 	Gateway, DeleteOpen                           bool
-	Next                                          time.Time
-	ReadAt                                        time.Time
-	ReadGeneration                                uint64
-	RefreshCancel                                 context.CancelFunc
-	ReadCancel                                    context.CancelFunc
+	Next, ReadAt, CopyUntil                       time.Time
+	ReadGeneration, DocumentEnter                 uint64
+	RefreshCancel, ReadCancel                     context.CancelFunc
 	Scroll                                        ui.ScrollState
 	ReaderList                                    ui.ListState
 	Markdown                                      ProfileMarkdown
 	Drafts                                        map[string]string
-	Draft                                         string
-	DraftSource                                   string
+	Draft, DraftSource, DocumentKey, Copied       string
 	LastIndicatorY                                float32
-	DocumentKey                                   string
-	DocumentEnter                                 uint64
-	Copied                                        string
-	CopyUntil                                     time.Time
 }
 
 func (s *ProfilesState) SelectedProfile() (Profile, bool) {
@@ -185,10 +173,8 @@ func (s *ProfilesState) SelectedProfile() (Profile, bool) {
 }
 
 func (s *ProfilesState) ClearBody() {
-	s.Body, s.BodyKey, s.BodyVersion = "", "", ""
+	s.Body, s.BodyKey, s.BodyVersion, s.ReadAt, s.Reading = "", "", "", time.Time{}, false
 	s.Markdown.Clear()
-	s.ReadAt = time.Time{}
-	s.Reading = false
 	s.ReadGeneration++
 }
 
@@ -206,56 +192,34 @@ func (s *ProfilesState) Invalidate(dataset string) {
 	_, bodyKey, _ := strings.Cut(s.BodyKey, "/")
 	bodyDataset, _, hasBodyKey := strings.Cut(bodyKey, "/")
 	matched := dataset == "" || (hasBodyKey && api.SameDataset(bodyDataset, dataset))
-	if !matched {
-		for _, p := range s.Directory.Profiles {
-			if p.Document != nil && api.SameDataset(p.Document.Dataset, dataset) {
-				matched = true
-				break
-			}
-		}
+	for i := 0; !matched && i < len(s.Directory.Profiles); i++ {
+		p := s.Directory.Profiles[i]
+		matched = p.Document != nil && api.SameDataset(p.Document.Dataset, dataset)
 	}
 	if !matched {
 		return
 	}
-	if s.RefreshCancel != nil {
-		s.RefreshCancel()
-		s.RefreshCancel = nil
+	for _, fn := range []*context.CancelFunc{&s.RefreshCancel, &s.ReadCancel} {
+		if *fn != nil {
+			(*fn)()
+			*fn = nil
+		}
 	}
-	if s.ReadCancel != nil {
-		s.ReadCancel()
-		s.ReadCancel = nil
-	}
-	s.Loading = false
+	s.Loading, s.DeleteOpen, s.Open, s.Loaded = false, false, false, false
+	s.Draft, s.DraftSource, s.Drafts, s.Message, s.Next = "", "", nil, "", time.Time{}
 	s.ClearBody()
-	s.DeleteOpen = false
-	s.Open = false
-	s.Draft = ""
-	s.DraftSource = ""
-	s.Drafts = nil
-	s.Message = ""
-	s.Next = time.Time{}
-	s.Loaded = false
 	if dataset == "" {
-		s.Directory = ProfileDirectory{}
-		s.Selected = ""
+		s.Directory, s.Selected = ProfileDirectory{}, ""
 		return
 	}
 	s.Directory.Prompt = ""
 	for i := range s.Directory.Profiles {
-		p := &s.Directory.Profiles[i]
-		if p.Document != nil && p.Document.Dataset == dataset {
+		if p := &s.Directory.Profiles[i]; p.Document != nil && p.Document.Dataset == dataset {
 			if s.Selected == p.ID {
 				s.Selected = ""
 			}
-			p.Document = nil
-			p.ContentVersion = ""
-			p.Updated = 0
-			p.Status = ""
-			p.FailureReason = ""
-			p.ErrorDetail = ""
-			p.Error = ""
-			p.Operation = ""
-			p.SaveUnknown = false
+			p.Document, p.ContentVersion, p.Updated, p.Status = nil, "", 0, ""
+			p.FailureReason, p.ErrorDetail, p.Error, p.Operation, p.SaveUnknown = "", "", "", "", false
 		}
 	}
 }

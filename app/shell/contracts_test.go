@@ -37,3 +37,35 @@ func TestFence(t *testing.T) {
 		}
 	}
 }
+
+type testWindow struct{ dispatch, hidden, inactive, setupOnly bool }
+
+func (w testWindow) CanDispatch() bool { return w.dispatch }
+func (w testWindow) Hidden() bool      { return w.hidden }
+func (w testWindow) Inactive() bool    { return w.inactive }
+func (w testWindow) SetupOnly() bool   { return w.setupOnly }
+
+func TestContextHelpers(t *testing.T) {
+	var zero Context
+	if zero.CanDispatch() || zero.WindowHidden() || zero.WindowInactive() || zero.SetupOnly() || zero.ReduceMotion() || zero.Tokens() != nil {
+		t.Fatal("zero context should return false/nil for all helpers")
+	}
+	if _, ok := zero.ActiveProject(); ok {
+		t.Fatal("zero context should not report an active project")
+	}
+	ctx := Context{
+		Dispatcher:     DispatchFunc(func(fn func()) { fn() }),
+		Window:         testWindow{dispatch: true, hidden: true, inactive: true, setupOnly: true},
+		CurrentProject: func() (ProjectRef, bool) { return ProjectRef{ID: "p1"}, true },
+	}
+	if !ctx.CanDispatch() || !ctx.WindowHidden() || !ctx.WindowInactive() || !ctx.SetupOnly() {
+		t.Fatal("context did not forward window state")
+	}
+	if p, ok := ctx.ActiveProject(); !ok || p.ID != "p1" {
+		t.Fatalf("ActiveProject() = (%+v, %v), want p1", p, ok)
+	}
+	ctx.Window = testWindow{dispatch: false}
+	if ctx.CanDispatch() {
+		t.Fatal("CanDispatch should respect Window.CanDispatch() == false")
+	}
+}

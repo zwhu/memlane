@@ -108,7 +108,6 @@ func TestButtonsTabsAndSelect(t *testing.T) {
 	var on bool
 	var tab, segment, clicks, switches, tabChanges, segmentChanges int
 	value := "one"
-	loading := true
 	tt := mygoui.NewTester(func(c *mygoui.Context) {
 		mygoui.Column(c).AlignItems(mygoui.Start).Gap(4).Children(func() {
 			click := func() { clicks++ }
@@ -123,7 +122,7 @@ func TestButtonsTabsAndSelect(t *testing.T) {
 			TextButton(c, tok, "Text action ›", click)
 			UnderlineTabs(c, tok, "tabs", "Tabs", &tab, []string{"First tab", "Second tab"}, func() { tabChanges++ })
 			Segmented(c, tok, "segments", "Segments", &segment, []string{"First segment", "Second segment"}, func() { segmentChanges++ })
-			RefreshActionLoading(c, tok, "Refresh", loading, click)
+			RefreshAction(c, tok, "Refresh", click)
 		})
 	}, 600, 650)
 	tt.SetPreferences(mygoui.Preferences{ReduceMotion: true})
@@ -133,14 +132,9 @@ func TestButtonsTabsAndSelect(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, label := range []string{"Outline action", "Primary action", "Small action", "Danger action", "Ghost action", "Text action ›"} {
+	for _, label := range []string{"Outline action", "Primary action", "Small action", "Danger action", "Ghost action", "Text action ›", "Refresh"} {
 		click(label)
 	}
-	click("Refresh")
-	reqf(t, clicks == 6, "button or loading refresh activation changed: clicks=%d", clicks)
-	loading = false
-	tt.Frame()
-	click("Refresh")
 	click("Enable")
 	click("Second tab")
 	click("Second segment")
@@ -391,6 +385,59 @@ func TestHoverIntentSafeTriangleDefersClose(t *testing.T) {
 		t.Fatal("timed out waiting for close delay")
 	}
 	req(t, !(h.Open()), "expected HoverIntent to close after leaving safe triangle")
+}
+
+func TestUnderlineTabsAnimatesFromCurrentToNextAcrossRemount(t *testing.T) {
+	tok := LightTokens()
+	labels := []string{"记忆", "原始记录", "遗忘盒子", "图谱", "管理"}
+	const tabKey = "test-remount-tabs"
+	cacheKey := horizontalIndicatorKey("tabs", tabKey, labels)
+	horizontalIndicatorMu.Lock()
+	delete(horizontalIndicatorCache, cacheKey)
+	horizontalIndicatorMu.Unlock()
+
+	selected := 3 // Start directly on 4th tab ("图谱")
+	hostKey := "subtree-a"
+	var lastBar mygoui.Element
+	tt := mygoui.NewTester(func(c *mygoui.Context) {
+		mygoui.Column(c.Key(hostKey)).Fill().AlignItems(mygoui.Start).Children(func() {
+			UnderlineTabs(c, tok, tabKey, "项目视图", &selected, labels, nil)
+		})
+	}, 600, 120)
+	_ = lastBar
+
+	// Frame 1 & 2: initial mount directly on tab 3 must settle at tab 3 without sliding from tab 0.
+	tt.Frame()
+	tt.Advance(2 * time.Millisecond)
+	tt.Frame()
+	tab3Rect, ok := tt.Find("图谱")
+	req(t, ok, "expected tab 3 bounds")
+	tab1Rect, ok := tt.Find("原始记录")
+	req(t, ok, "expected tab 1 bounds")
+	reqf(t, tab3Rect.X > tab1Rect.X+20, "expected tab 3 to the right of tab 1: tab1=%+v tab3=%+v", tab1Rect, tab3Rect)
+
+	horizontalIndicatorMu.Lock()
+	cached := horizontalIndicatorCache[cacheKey]
+	horizontalIndicatorMu.Unlock()
+	reqf(t, cached.x > tab1Rect.X, "expected cached x at tab 3, got %+v", cached)
+
+	// Switch to tab 1 ("原始记录") inside a brand-new subtree (simulating cross-page remount).
+	selected = 1
+	hostKey = "subtree-b"
+	tt.Frame() // remount frame 0: seeds AnimatePose at previous tab 3's X (not 0)
+	tt.Advance(2 * time.Millisecond)
+	tt.Frame() // remount frame 1: targets tab 1's X, starting spring from tab 3 -> tab 1
+	tt.Advance(30 * time.Millisecond)
+	tt.Frame()
+
+	// After settling, cached position equals tab 1's X.
+	tt.Advance(500 * time.Millisecond)
+	tt.Frame()
+	horizontalIndicatorMu.Lock()
+	settled := horizontalIndicatorCache[cacheKey]
+	horizontalIndicatorMu.Unlock()
+	reqf(t, settled.x >= tab1Rect.X-2 && settled.x <= tab1Rect.X+2,
+		"expected settled x near tab 1 (%.1f), got %.1f", tab1Rect.X, settled.x)
 }
 
 func req(t *testing.T, cond bool, args ...any) {

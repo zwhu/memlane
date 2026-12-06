@@ -23,21 +23,6 @@ type eventStreamRunner struct {
 // StartEventStream starts the authenticated gateway SSE subscription if a local
 // control endpoint is configured. It is idempotent and stops cleanly via StopEventStream.
 func (a *App) StartEventStream() {
-	a.startEventStream()
-}
-
-// StopEventStream stops the active SSE subscription without blocking on UI callbacks.
-func (a *App) StopEventStream() {
-	a.stopEventStream()
-}
-
-// EventStreamConnected reports whether the SSE stream is currently connected
-// (as opposed to disconnected or operating in polling fallback mode).
-func (a *App) EventStreamConnected() bool {
-	return a.eventStreamActive.Load()
-}
-
-func (a *App) startEventStream() {
 	update := a.Update
 	if update == nil || a.Config.ProjectControl == nil || strings.TrimSpace(a.Config.ProjectControl.URL) == "" {
 		return
@@ -50,10 +35,7 @@ func (a *App) startEventStream() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	runner := &eventStreamRunner{
-		cancel: cancel,
-		done:   done,
-	}
+	runner := &eventStreamRunner{cancel: cancel, done: done}
 	setActiveIfCurrent := func(active bool) {
 		eventStreamMu.Lock()
 		isCurrent := a.eventStream == runner
@@ -62,39 +44,25 @@ func (a *App) startEventStream() {
 			a.eventStreamActive.Store(active)
 		}
 	}
+	dispatchIfLive := func(fn func()) {
+		if ctx.Err() != nil || a.foregroundSilent.Load() {
+			return
+		}
+		update(func() {
+			if ctx.Err() == nil {
+				fn()
+			}
+		})
+	}
 	client, err := api.NewEventStreamClient(api.EventStreamConfig{
 		BaseURL:             a.Config.ProjectControl.URL,
 		ManagementTokenFile: a.Config.ProjectControl.ManagementTokenFile,
 		HTTPClient:          a.Client.HTTP,
 		InitialBackoff:      eventStreamInitialBackoff,
-		OnConnected: func(api.EventConnected) {
-			setActiveIfCurrent(true)
-		},
-		OnDisconnected: func() {
-			setActiveIfCurrent(false)
-		},
-		OnEvent: func(ev api.GatewayEvent) {
-			if ctx.Err() != nil || a.foregroundSilent.Load() {
-				return
-			}
-			update(func() {
-				if ctx.Err() != nil {
-					return
-				}
-				a.handleGatewayEvent(ev)
-			})
-		},
-		OnResync: func(resync api.EventResync) {
-			if ctx.Err() != nil || a.foregroundSilent.Load() {
-				return
-			}
-			update(func() {
-				if ctx.Err() != nil {
-					return
-				}
-				a.handleGatewayResync(resync)
-			})
-		},
+		OnConnected:         func(api.EventConnected) { setActiveIfCurrent(true) },
+		OnDisconnected:      func() { setActiveIfCurrent(false) },
+		OnEvent:             func(ev api.GatewayEvent) { dispatchIfLive(func() { a.handleGatewayEvent(ev) }) },
+		OnResync:            func(resync api.EventResync) { dispatchIfLive(func() { a.handleGatewayResync(resync) }) },
 	})
 	if err != nil {
 		cancel()
@@ -110,7 +78,8 @@ func (a *App) startEventStream() {
 	}()
 }
 
-func (a *App) stopEventStream() {
+// StopEventStream stops the active SSE subscription without blocking on UI callbacks.
+func (a *App) StopEventStream() {
 	eventStreamMu.Lock()
 	defer eventStreamMu.Unlock()
 	if runner := a.eventStream; runner != nil && runner.cancel != nil {
@@ -118,6 +87,12 @@ func (a *App) stopEventStream() {
 		runner.cancel = nil
 	}
 	a.eventStreamActive.Store(false)
+}
+
+// EventStreamConnected reports whether the SSE stream is currently connected
+// (as opposed to disconnected or operating in polling fallback mode).
+func (a *App) EventStreamConnected() bool {
+	return a.eventStreamActive.Load()
 }
 
 func (a *App) eventMatchesCurrentProject(ev api.GatewayEvent) bool {

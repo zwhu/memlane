@@ -4,18 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	appgraph "github.com/zwhu/memlane/app/graph"
-	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 )
 
@@ -85,7 +79,8 @@ func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
 	a.graphController.Mode = "实体关系"
 	tt := ui.NewTester(a.View, 1200, 820)
 
-	require(t, !(!tt.HasText("预览建图范围") || !tt.HasText("刷新图谱")), "entity graph toolbar missing V4 action buttons")
+	require(t, tt.HasText("刷新图谱"), "entity graph toolbar missing refresh action button")
+	require(t, !tt.HasText("预览建图范围"), "retired manual tool graph preview action still visible in graph toolbar")
 
 	// Entity node source lookup sets SourceError without polluting graph-level Error.
 	a.graphController.Error = ""
@@ -96,61 +91,6 @@ func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
 	require(t, a.graphController.SourceError != "", "graphSource on entity node did not set SourceError")
 	tt.Frame()
 	require(t, !(tt.HasText("代码图谱") || tt.HasText("关闭代码索引") || tt.HasText("更新代码图谱")), "retired static code graph controls still visible in graph toolbar")
-}
-
-func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		check(t, !(r.Method != "GET" || r.URL.Path != "/api/projects/p/tool-graph/preview"), "unexpected mutation or project", r.Method, r.URL.Path)
-		fmt.Fprint(w, `{"session_count":2,"tool_steps":47,"review_token":"scope"}`)
-	}))
-	defer server.Close()
-	token := filepath.Join(t.TempDir(), "token")
-	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("synthetic", 5)), 0600))
-	a := projectUIFixture()
-	a.Config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}
-	updates := make(chan func(), 4)
-	a.Update = func(fn func()) { updates <- fn }
-	p, _ := a.current()
-	a.page = "图谱"
-	a.graphController.Mode = "实体关系"
-	a.loadGraphPending(p)
-	drainReading(t, updates, func() bool { return !a.graphPending.Busy })
-	tt := ui.NewTester(a.View, 1200, 820)
-	// MyGo Texts includes both the button's accessibility label and its visible text.
-	hasSinglePreviewButton := func() bool { return strings.Count(strings.Join(tt.Texts(), "\n"), "预览建图范围") == 2 }
-	const pending = "当前可建图：缓存中的 2 个会话 · 47 条工具记录 · 建图消耗较多 LLM Token"
-	require(t, !(!tt.HasText(pending) || !hasSinglePreviewButton()), "pending official scope is not visible", tt.Texts())
-	fixtureImage(t, tt, "graph-pending-hint")
-	for _, status := range []string{"queued", "running", "stopping"} {
-		a.graphPending.Preview.Job = &settings.ToolGraphJob{Status: status}
-		tt.Frame()
-		requiref(t, !(!tt.HasText(pending+"（已有建图任务进行中）") || !hasSinglePreviewButton()), "active scope %s did not retain a single preview action: %v", status, tt.Texts())
-	}
-	a.graphPending.Preview.Steps = 0
-	tt.Frame()
-	require(t, !(!tt.HasText("已有建图任务进行中") || !hasSinglePreviewButton()), "active job should remain visible when there is no new scope", tt.Texts())
-	a.graphPending.Preview.Job = nil
-	tt.Frame()
-	require(t, !(tt.HasText(pending) || tt.HasText("已有建图任务进行中") || !hasSinglePreviewButton()), "empty scope should keep only the toolbar preview action", tt.Texts())
-	a.graphPending.Preview = nil
-	a.graphPending.Error = "暂无法核对可建图的工具记录"
-	tt.Frame()
-	require(t, tt.HasText("暂无法核对可建图的工具记录"), "failure silently shown as no pending work")
-	other := p
-	other.ID = "another"
-	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, other) }) }, 1200, 820)
-	require(t, !(tt.HasText("暂无法核对可建图的工具记录")), "scope leaked across projects")
-
-	// Busy state renders compact V4 banner without action button.
-	a.graphPending = graphPendingState{
-		Project:  p.ID,
-		Dataset:  p.Dataset,
-		Identity: a.readingIdentity,
-		Revision: a.access.Directory.Revision,
-		Busy:     true,
-	}
-	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, p) }) }, 1200, 820)
-	require(t, !(!tt.HasText("正在核对可建图的工具记录…") || tt.HasText("预览建图范围")), "busy graph pending banner state unexpected")
 }
 
 func graphTestReceive[T any](t *testing.T, ch <-chan T) T {

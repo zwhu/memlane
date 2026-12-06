@@ -5,29 +5,19 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane/app/shell"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func (g *Controller) toolbar(c *ui.Context, tok *kitui.Tokens) {
-	p, ok := g.project()
 	ui.Row(c).Shrink(0).Padding(kitui.Sp3, kitui.Sp4, kitui.Sp2, kitui.Sp4).Gap(kitui.Sp3).AlignItems(ui.Center).
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
 		kitui.Text(c, tok, "实体关系", kitui.RoleHeading).SingleLine()
 		ui.Spacer(c.Key("graph-toolbar-spacer"))
-		if ok && flag(g.HasControl) && g.OnPreviewToolGraph != nil && (g.ToolGraphSupported == nil || g.ToolGraphSupported()) {
-			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { g.OnPreviewToolGraph(p.ID) })
-		}
 		kitui.SmallButton(c.Key("graph-refresh"), tok, "刷新图谱", kitui.IconRefresh, func() {
 			g.Load()
 		}).Disabled(g.Loading)
 	})
-	if ok && g.RenderPendingHint != nil {
-		g.RenderPendingHint(c, p)
-	}
 }
-
-type PendingHintRenderer func(*ui.Context, shell.ProjectRef)
 
 func humanizeGraphError(raw string) string {
 	trimmed := strings.TrimSpace(raw)
@@ -45,20 +35,17 @@ func humanizeGraphError(raw string) string {
 }
 
 func (g *Controller) RenderView(c *ui.Context) {
-	var tok *kitui.Tokens
-	if g.Theme != nil {
-		tok = g.Theme.Tokens()
-	}
+	tok := g.Shell.Tokens()
 	if tok == nil {
 		tok = kitui.TokensFor(c.Theme().Dark)
 	}
-	if flag(g.IsSetupOnly) {
+	if g.Shell.SetupOnly() {
 		ui.Column(c.Key("graph-setup-notice")).Margin(kitui.Sp3, kitui.PageInset).
 			Padding(kitui.Sp4).Gap(kitui.Sp2).Radius(kitui.Radius).Background(tok.Fill1).Border(1, tok.Border).Children(func() {
 			kitui.Text(c, tok, "配置记忆提炼后可查看图谱", kitui.RoleBody)
-			open := g.OnOpenSettings
-			if open == nil && g.Router != nil {
-				open = func() { g.Router.NavigateSettings("记忆提炼") }
+			var open func()
+			if g.Shell.Router != nil {
+				open = func() { g.Shell.Router.NavigateSettings("记忆提炼") }
 			}
 			kitui.SmallButton(c, tok, "前往配置", nil, open).AlignSelf(ui.Start)
 		})
@@ -248,10 +235,4 @@ func (g *Controller) renderSelectionBar(c *ui.Context, tok *kitui.Tokens) {
 			})
 		})
 	})
-}
-
-func run(fn func()) {
-	if fn != nil {
-		fn()
-	}
 }

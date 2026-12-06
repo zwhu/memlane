@@ -106,169 +106,21 @@ func TestDiscoveredWorkspaceOneClickAddFlow(t *testing.T) {
 	requiref(t, tt.HasText("没有发现尚未关联的项目"), "expected empty suggestion notice after linking, got %v", tt.Texts())
 }
 
-func TestProjectCreateAgentAuthorizationOptOut(t *testing.T) {
-	ctx := context.Background()
-	check := func(err error) {
-		t.Helper()
-		requireNoErr(t, err)
-	}
-
-	const (
-		managementToken = "project-create-authorization-management-token"
-		codexToken      = "project-create-authorization-codex-token"
-		piToken         = "project-create-authorization-pi-token"
-	)
-	codex := domain.Agent{ID: "codex-agent", Kind: "codex", Name: "Codex"}
-	pi := domain.Agent{ID: "pi-agent", Kind: "pi", Name: "Pi"}
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
-	check(err)
-	t.Cleanup(func() { _ = store.Close() })
-	for _, agent := range []domain.Agent{
-		codex, pi,
-		{ID: "archived-agent", Kind: "codex", Name: "Archived Agent", Archived: true},
-		{ID: "retired-agent", Kind: "codex", Name: "Retired Agent", RetiredAt: domain.NowUTCNS()},
-	} {
-		check(store.UpsertAgent(ctx, agent))
-	}
-	srv, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: &zeroDirectStubEngine{}, ManagementToken: managementToken,
-		AgentTokens: map[string]string{codex.ID: codexToken, pi.ID: piToken},
-	})
-	check(err)
-	var submitted struct {
-		AgentAccess map[string]domain.AccessLevel `json:"agent_access"`
-	}
-	a, updates := newProjectCreationTestApp(t, managementToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/api/projects" {
-			var body bytes.Buffer
-			if err := json.NewDecoder(io.TeeReader(r.Body, &body)).Decode(&submitted); err != nil {
-				t.Errorf("decode project submission: %v", err)
-			}
-			r.Body = io.NopCloser(io.MultiReader(&body, r.Body))
-		}
-		srv.Handler().ServeHTTP(w, r)
-	}))
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	check(err)
-	workspace := filepath.Join(base, "project-authorization")
-	check(os.Mkdir(workspace, 0o755))
-	a.ChooseProjectFolder = func() (string, error) { return workspace, nil }
-
-	a.openProjectCreation("")
-	drainReading(t, updates, func() bool { return a.projectCreate.Loaded && !a.projectCreate.Loading })
-	tt := ui.NewTester(a.View, 1200, 820)
-	for _, label := range []string{"授权 Agent", "授权 Agent：" + codex.Name, "授权 Agent：" + pi.Name} {
-		if _, ok := tt.Find(label); !ok {
-			t.Fatalf("missing %q in project creation, got %v", label, tt.Texts())
-		}
-	}
-	for _, label := range []string{"Archived Agent", "Retired Agent"} {
-		requiref(t, !(tt.HasText(label)), "inactive Agent %q appeared in project creation, got %v", label, tt.Texts())
-	}
-	maintainCount := func() int {
-		count := 0
-		for _, label := range tt.Texts() {
-			if label == "读写" {
-				count++
-			}
-		}
-		return count
-	}
-	requiref(t, maintainCount() == 2, "expected both active Agents to show 读写 by default, got %v", tt.Texts())
-	clickProjectUI(t, tt, "授权 Agent："+codex.Name)
-	requiref(t, !(maintainCount() != 1 || !tt.HasText("不可访问")), "expected one 读写 Agent and one 不可访问 Agent after turning Codex off, got %v", tt.Texts())
-	captureProjectAuthorizationView(t, "project-create-agent-authorization", a.View)
-	tt.Frame()
-	clickProjectUI(t, tt, "添加文件夹")
-	tt.Key(0, ui.KeyEnter)
-	drainReading(t, updates, func() bool { return !a.projectCreate.Saving && !a.projectCreate.Open })
-
-	want := map[string]domain.AccessLevel{codex.ID: domain.AccessNone, pi.ID: domain.AccessMaintain}
-	requiref(t, maps.Equal(submitted.AgentAccess, want), "create agent_access = %v, want explicit %v", submitted.AgentAccess, want)
-	requiref(t, !(len(a.Config.Projects) != 1 || a.Config.Projects[0].Path != workspace), "project not created/applied: %+v", a.Config.Projects)
-	project := a.Config.Projects[0]
-	assertProjectCreationIngest(t, srv.Handler(), codexToken, workspace, project, http.StatusForbidden)
-	assertProjectCreationIngest(t, srv.Handler(), piToken, workspace, project, http.StatusAccepted)
-}
-
-func TestProjectCreateAgentToggleAfterRejectedSave(t *testing.T) {
-	agent := AccessAgent{ID: "codex-agent", Name: "Codex", Kind: "codex"}
-	var agentConnected atomic.Bool
-	rejectSave := make(chan struct{})
-	a, updates := newProjectCreationTestApp(t, "project-create-rejection-management-token", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
-			directory := AccessDirectory{Revision: 1}
-			if agentConnected.Load() {
-				directory.Revision++
-				directory.Agents = []AccessAgent{agent}
-			}
-			_ = writeJSON(w, directory)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/projects":
-			select {
-			case <-rejectSave:
-				http.Error(w, `{"error":"conflict"}`, http.StatusConflict)
-			case <-t.Context().Done():
-			}
-		case r.URL.Path == "/api/linkable-datasets" || r.URL.Path == "/api/discovered-workspaces":
-			_, _ = io.WriteString(w, `[]`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	a.openProjectCreation("")
-	drainReading(t, updates, func() bool { return !a.projectCreate.Loading })
-	s := &a.projectCreate
-	requiref(t, !(len(a.access.Directory.Agents) != 0 || s.AgentAccess != nil), "expected no agents or authorization at open, got %v and %v", a.access.Directory.Agents, s.AgentAccess)
-
-	s.Name, s.Folder = "demo-project", t.TempDir()
-	agentConnected.Store(true)
-	a.RefreshProjectDirectory()
-	a.submitProjectCreation()
-	drainReading(t, updates, func() bool { return !a.access.Loading })
-	requiref(t, !(!s.Saving || len(a.access.Directory.Agents) != 1 || s.AgentAccess != nil), "expected one agent with an uninitialized map during save, got state %+v, agents %v", s, a.access.Directory.Agents)
-	close(rejectSave)
-	drainReading(t, updates, func() bool { return !s.Saving })
-	requiref(t, !(!s.Open || s.Message == ""), "expected the dialog to reopen for editing with a rejection message, got %+v", s)
-
-	assertToggle := func(t *testing.T) {
-		t.Helper()
-		tt := ui.NewTester(a.View, 1200, 820)
-		for _, want := range []string{"none", "maintain"} {
-			clickProjectUI(t, tt, "授权 Agent："+agent.Name)
-			if got := s.AgentAccess[agent.ID]; got != want {
-				t.Fatalf("agent access = %q, want %q", got, want)
-			}
-		}
-	}
-	t.Run("after rejection", func(t *testing.T) {
-		if got := s.AgentAccess[agent.ID]; got != "maintain" {
-			t.Fatalf("agent access after rejection = %q, want maintain", got)
-		}
-		captureProjectAuthorizationView(t, "project-create-after-rejected-save", a.View)
-		assertToggle(t)
-	})
-	t.Run("nil map on toggle", func(t *testing.T) {
-		s.AgentAccess = nil
-		assertToggle(t)
-	})
-}
-
-func TestProjectCreationOmitsAgentAccessAfterRetirementOrForProtectedName(t *testing.T) {
+func TestProjectCreationUsesDefaultPolicyAndOmitsAgentAccess(t *testing.T) {
 	for _, tc := range []struct {
-		desc, name       string
-		retire, oneClick bool
+		desc, name          string
+		protected, oneClick bool
 	}{
-		{desc: "manual after retirement", name: "fresh-project", retire: true},
-		{desc: "one-click after retirement", name: "fresh-project", retire: true, oneClick: true},
-		{desc: "manual protected", name: "ml-user-profiles"},
-		{desc: "one-click protected", name: "ml-user-profiles", oneClick: true},
-		{desc: "case-insensitive protected", name: "ML-USER-PROFILES"},
+		{desc: "manual normal", name: "fresh-project"},
+		{desc: "one-click normal", name: "fresh-project", oneClick: true},
+		{desc: "manual protected", name: "ml-user-profiles", protected: true},
+		{desc: "one-click protected", name: "ml-user-profiles", protected: true, oneClick: true},
+		{desc: "case-insensitive protected", name: "ML-USER-PROFILES", protected: true},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			const managementToken = "project-create-regression-management-token"
 			ctx := t.Context()
-			agent := domain.Agent{ID: "last-agent", Kind: "pi", Name: "Pi"}
+			agent := domain.Agent{ID: "active-agent", Kind: "pi", Name: "Pi"}
 			store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
 			requireNoErr(t, err)
 			t.Cleanup(func() { _ = store.Close() })
@@ -308,37 +160,17 @@ func TestProjectCreationOmitsAgentAccessAfterRetirementOrForProtectedName(t *tes
 			requireNoErr(t, os.Mkdir(workspace, 0o700))
 			a.openProjectCreation("")
 			drainReading(t, updates, func() bool { return a.projectCreate.Loaded && !a.projectCreate.Loading })
-			choices := a.projectCreate.AgentAccess
-			requiref(t, choices[agent.ID] == "maintain", "expected active agent to start with a grant, got %v", choices)
+
 			tt := ui.NewTester(a.View, 1200, 820)
 			tt.Frame()
-			choices[agent.ID] = "none"
-			require(t, a.projectCreate.AgentAccess[agent.ID] == "none", "rendering the dialog replaced the authorization map")
-			choices[agent.ID] = "maintain"
+			require(t, !tt.HasText("授权 Agent"), "project creation should not render inline Agent authorization matrix")
 
-			if tc.retire {
-				req := httptest.NewRequest(http.MethodPost, "/api/agents/"+agent.ID+"/retire", nil)
-				req.Header.Set("Authorization", "Bearer "+managementToken)
-				rec := httptest.NewRecorder()
-				srv.Handler().ServeHTTP(rec, req)
-				requiref(t, rec.Code == http.StatusOK, "retirement status = %d, want 200", rec.Code)
-				a.RefreshProjectDirectory()
-				drainReading(t, updates, func() bool { return !a.access.Loading })
-				requiref(t, !(len(a.access.Directory.Agents) != 0 || a.projectCreate.AgentAccess != nil), "stale grants after retirement: %v", a.projectCreate.AgentAccess)
-			} else {
-				a.projectCreate.Name = " " + tc.name + " "
-				tt.Frame()
-				require(t, !(tt.HasText("授权 Agent")), "protected project showed Agent authorization controls")
-			}
 			if tc.oneClick {
 				a.projectCreate.Workspaces = []DiscoveredWorkspace{{Name: tc.name, Path: workspace}}
 				tt.Frame()
 				clickProjectUI(t, tt, "一键加入项目："+tc.name)
 			} else {
 				a.projectCreate.Name = tc.name
-				if tc.name == "ml-user-profiles" {
-					captureProjectAuthorizationView(t, "project-create-protected", a.View)
-				}
 				a.projectCreate.Folder = workspace
 				a.submitProjectCreation()
 			}
@@ -347,14 +179,15 @@ func TestProjectCreationOmitsAgentAccessAfterRetirementOrForProtectedName(t *tes
 			case submitted := <-submissions:
 				requiref(t, !(submitted.rec.Code != http.StatusCreated || a.projectCreate.Open), "create status = %d, dialog open = %t, message = %q", submitted.rec.Code, a.projectCreate.Open, a.projectCreate.Message)
 				if _, ok := submitted.req["agent_access"]; ok {
-					t.Fatal("project creation sent agent_access")
+					t.Fatal("project creation must omit agent_access and rely on backend default policy")
 				}
 				var p AccessProject
 				requireNoErr(t, json.Unmarshal(submitted.rec.Body.Bytes(), &p))
-				requiref(t, !(p.ID == "" || p.Name != tc.name || len(p.Aliases) != 1 || p.Aliases[0] != workspace || p.IsProtected() != !tc.retire), "created project has unexpected name, workspace, or protection")
-				if !tc.retire {
-					acl, err := store.EvaluateProjectACL(ctx, p.ID, agent.ID)
-					requiref(t, !(err != nil || acl.Access != domain.AccessNone), "protected project enabled Agent access: %+v, %v", acl, err)
+				requiref(t, !(p.ID == "" || p.Name != tc.name || len(p.Aliases) != 1 || p.Aliases[0] != workspace || p.IsProtected() != tc.protected), "created project has unexpected name, workspace, or protection")
+				acl, err := store.EvaluateProjectACL(ctx, p.ID, agent.ID)
+				requireNoErr(t, err)
+				if tc.protected {
+					requiref(t, acl.Access == domain.AccessNone, "protected project enabled Agent access: %+v", acl)
 				}
 			default:
 				t.Fatal("project creation did not submit a request")

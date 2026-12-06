@@ -8,169 +8,96 @@ import (
 	"github.com/zwhu/memlane/app/api"
 )
 
+type cacheStamp struct {
+	version                uint64
+	count                  int
+	firstKey, lastKey, day string
+}
+
 type State struct {
-	ExpandedEvent, ExpandedReport, CopiedEvent    string
-	ExpandedDetail                                *FailureDetail
-	ExpandedTechOpen                              bool
-	RawLoaded                                     bool
-	Snapshot                                      Snapshot
-	Loaded, Loading                               bool
-	Error                                         string
-	Events                                        []Event
-	ActivityLoaded, ActivityLoading, More         bool
-	ActivityError                                 string
-	RecallError                                   string
-	SearchHistory                                 bool
-	History                                       []Event
-	HistoryLoaded                                 bool
-	HistoryError                                  string
-	ActivityLimit                                 int
-	Day                                           string
-	ShowAllForDay                                 bool
-	Offset                                        int
-	Scroll                                        ui.ScrollState
-	SidebarScroll                                 ui.ScrollState
-	ActivityScroll                                ui.ScrollState
-	KnowledgeScroll                               ui.ScrollState
-	AllProjects                                   bool
-	ActivityExpanded                              bool
-	ScopeKey                                      string
-	Generation, ActivityGeneration                uint64
-	BootstrapCancel, ActivityCancel, RecallCancel context.CancelFunc
-	ColdStartMotion                               bool
-	PageRun, KnowledgeRun, ActivityRun            uint64
-	SnapshotVersion                               uint64
-	cachedBucketsVersion                          uint64
-	cachedBucketsCount                            int
-	cachedBucketsFirstKey                         string
-	cachedBucketsLastKey                          string
-	cachedBucketsDay                              string
-	BucketCache                                   map[string]int
-	cachedHeatmapVersion                          uint64
-	cachedHeatmapCount                            int
-	cachedHeatmapFirstKey                         string
-	cachedHeatmapLastKey                          string
-	cachedHeatmapDay                              string
-	cachedHeatmapLoaded                           bool
-	cachedHeatmapWeeks                            int
-	HeatmapCache                                  []HeatmapCell
-	HeatmapGrowStart                              time.Time
-	heatmapTapDay                                 string
-	heatmapTapStart                               time.Time
-	heatmapTapPending                             bool
-	heatmapRingPrevDay                            string
-	heatmapRingStart                              time.Time
-	heatmapRingPending                            bool
-	LastNavIndY                                   float32
-	activityFetchedAt                             time.Time
-	cachedGroupedGen                              uint64
-	cachedGroupedHistory                          bool
-	cachedGroupedCount                            int
-	GroupedEvents                                 []Event
-	V2Generation                                  int64
-	V2TotalKnowledge                              int
-	V2DayBuckets                                  map[string]int
-	V2LoadedAt                                    time.Time
-	V2RecallStartedAt                             string
+	ExpandedEvent, ExpandedReport, CopiedEvent, Error, ActivityError, RecallError, HistoryError, Day, ScopeKey string
+	ExpandedDetail                                                                                             *FailureDetail
+	ExpandedTechOpen, RawLoaded, Loaded, Loading, ActivityLoaded, ActivityLoading, More, SearchHistory         bool
+	HistoryLoaded, ShowAllForDay, AllProjects, ActivityExpanded, ColdStartMotion                               bool
+	Snapshot                                                                                                   Snapshot
+	Events, History, GroupedEvents                                                                             []Event
+	ActivityLimit, Offset, cachedGroupedCount, V2TotalKnowledge                                                int
+	Scroll, SidebarScroll, ActivityScroll, KnowledgeScroll                                                     ui.ScrollState
+	Generation, ActivityGeneration, PageRun, KnowledgeRun, ActivityRun, SnapshotVersion, cachedGroupedGen      uint64
+	BootstrapCancel, ActivityCancel, RecallCancel                                                              context.CancelFunc
+	cachedBuckets, cachedHeatmap                                                                               cacheStamp
+	cachedHeatmapLoaded, cachedGroupedHistory                                                                  bool
+	cachedHeatmapWeeks                                                                                         int
+	BucketCache, V2DayBuckets                                                                                  map[string]int
+	HeatmapCache                                                                                               []HeatmapCell
+	HeatmapGrowStart, heatmapTapStart, heatmapRingStart, activityFetchedAt, V2LoadedAt                         time.Time
+	heatmapTapDay, heatmapRingPrevDay, V2RecallStartedAt                                                       string
+	heatmapTapPending, heatmapRingPending                                                                      bool
+	LastNavIndY                                                                                                float32
+	V2Generation                                                                                               int64
 }
 
 type HeatmapCell struct {
-	Week, Weekday int
-	Date          string
-	Level         int
+	Week, Weekday, Level int
+	Date                 string
 }
-type FirstUseKey struct {
-	clientState, config, day string
-}
-
+type FirstUseKey struct{ clientState, config, day string }
 type FirstUseState struct {
-	FallbackDays       int
-	CachedKey          FirstUseKey
-	LoadingKey         FirstUseKey
-	cachedFirstUseDays int
-	Err                error
-	Request            uint64
+	FallbackDays, cachedFirstUseDays int
+	CachedKey, LoadingKey            FirstUseKey
+	Err                              error
+	Request                          uint64
 }
 type Snapshot struct {
-	Knowledge    []Item
-	Raw          int
-	MissingDates int
-	RawError     string
+	Knowledge         []Item
+	Raw, MissingDates int
+	RawError          string
 }
-
 type FirstUseReceipt struct {
 	Version   int    `json:"schema_version"`
 	Completed string `json:"initialization_completed_at"`
 	Date      string `json:"first_used_date"`
 	Zone      string `json:"first_used_timezone"`
 }
-type ActivityRow = api.ActivityRow
-type Event = api.ActivityEvent
-type RecallHit = api.ActivityRecallHit
-type RecallEvent = api.ActivityRecallEvent
+
+type (
+	ActivityRow = api.ActivityRow
+	Event       = api.ActivityEvent
+	RecallHit   = api.ActivityRecallHit
+	RecallEvent = api.ActivityRecallEvent
+	Item        = api.Item
+)
+
 type FailureDetailItem struct {
-	StageLabel  string
-	StageRaw    string
-	ErrorClass  string
-	ReasonLabel string
-	LocalTime   string
-	Duration    string
+	StageLabel, StageRaw, ErrorClass, ReasonLabel, LocalTime, Duration string
 }
 
 type FailureTechRecord struct {
-	StageLabel      string
-	StageRaw        string
-	ErrorClass      string
-	ReasonLabel     string
-	IsParentWrapper bool
-	ID              string
-	Run             string
-	Parent          string
-	Dataset         string
-	Origin          string
-	CreatedUTC      string
-	StartedUTC      string
-	EndedUTC        string
-	LogCandidate    string
+	StageLabel, StageRaw, ErrorClass, ReasonLabel string
+	IsParentWrapper                               bool
+	ID, Run, Parent, Dataset, Origin              string
+	CreatedUTC, StartedUTC, EndedUTC              string
 }
 
 type FailureDetail struct {
-	EventKey        string
-	Datasets        []string
-	DialogTitle     string
-	OperationTitle  string
-	Project         string
-	ReasonLabel     string
-	ErrorClass      string
-	Summary         string
-	Hint            string
-	StageLabel      string
-	StageRaw        string
-	LocalTime       string
-	Duration        string
-	EventUTC        string
-	FailureCount    int
-	Items           []FailureDetailItem
-	ServiceEndpoint string
-	ServiceCommit   string
-	LogDir          string
-	HasLogCandidate bool
-	TechRecords     []FailureTechRecord
-	BoundaryNote    string
+	EventKey, DialogTitle, OperationTitle, Project, ReasonLabel, ErrorClass, Summary, Hint string
+	StageLabel, StageRaw, LocalTime, Duration, EventUTC                                    string
+	ServiceEndpoint, ServiceCommit, LogDir, BoundaryNote                                   string
+	Datasets                                                                               []string
+	FailureCount                                                                           int
+	Items                                                                                  []FailureDetailItem
+	TechRecords                                                                            []FailureTechRecord
 }
 
-type Item = api.Item
-
 type Hydration struct {
-	FirstUseDays        int
-	Snapshot            Snapshot
-	Generation          int64
-	TotalKnowledge      int
-	Buckets             map[string]int
-	RecallStartedAt     string
-	Events, History     []Event
-	More, HistoryLoaded bool
-	Projects            []api.ProjectSummary
+	FirstUseDays, TotalKnowledge int
+	Snapshot                     Snapshot
+	Generation                   int64
+	Buckets                      map[string]int
+	RecallStartedAt              string
+	Events, History              []Event
+	More, HistoryLoaded          bool
+	Projects                     []api.ProjectSummary
 }
 
 type RecallGroup struct {

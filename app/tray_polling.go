@@ -140,11 +140,11 @@ func (a *App) StartForegroundPolling() {
 			a.RefreshVisibleStatus(time.Now())
 		}
 	})
-	a.startEventStream()
+	a.StartEventStream()
 }
 
 // StopForegroundPolling stops the foreground refresh ticker without blocking on UI updates.
 func (a *App) StopForegroundPolling() {
-	a.stopEventStream()
+	a.StopEventStream()
 	stopTickerPoller(&foregroundPollMu, a.foregroundPoll)
 }

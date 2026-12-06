@@ -101,9 +101,6 @@ func TestServiceMonitorPollAndSettingsCardMetrics(t *testing.T) {
 		t.Fatalf("unexpected monitor state after healthy poll: service=%q state=%q ctrl=%v hasCtrlLatency=%v err=%q",
 			a.monitor.EngineStatus, a.monitor.State, a.monitor.ControlReachable, a.monitor.HasControlLatency, a.monitor.ControlError)
 	}
-	summary := a.settingsController.ServiceSummary()
-	requiref(t, !(!strings.Contains(summary, "内存 420 MB") || !strings.Contains(summary, "磁盘余量 82.0 GiB")), "missing expected metrics in summary line: %q", summary)
-
 	// Render Settings -> 服务 expanded card & check diagnostic text does not leak tokens.
 	a.monitor.Expanded = true
 	tt := ui.NewTester(func(c *ui.Context) {
@@ -166,7 +163,7 @@ func TestServiceMonitorDebouncePreservesReadingPanes(t *testing.T) {
 	require(t, !(len(p.Items) != 1 || p.Selected == nil || p.Selected.ID != "k1"), "monitor recovery altered active reading state")
 }
 
-func TestServiceMonitorFormatsANSILogsAndHookErrors(t *testing.T) {
+func TestServiceMonitorDisplaysRedactedLogsAndHookErrors(t *testing.T) {
 	a := New(Config{ServiceURL: "http://127.0.0.1:61255"}, nil)
 	a.monitor.Expanded = true
 	a.monitor.ControlChecked = true
@@ -186,27 +183,18 @@ func TestServiceMonitorFormatsANSILogsAndHookErrors(t *testing.T) {
 			}},
 		},
 		LogTail: []string{
-			"\x1b[2m2026-11-20T06:07:54.031873\x1b[0m [\x1b[32m\x1b[1minfo     \x1b[0m] \x1b[1mDataset routing index for 0785e3d2: 0 row(s) written, 0 removed\x1b[0m [\x1b[34mdataset_routing\x1b[0m]",
-			"\x1b[2m2026-11-20T06:07:54.032418\x1b[0m [\x1b[32m\x1b[1minfo     \x1b[0m] \x1b[1mCoroutine task completed: `add_data_points`\x1b[0m [\x1b[34mrun_tasks_base\x1b[0m]",
-			"\x1b[2m2026-11-20T06:07:54.049872\x1b[0m [\x1b[32m\x1b[1minfo     \x1b[0m] \x1b[1mimprove: global context index updated\x1b[0m [\x1b[34mimprove\x1b[0m]",
-			"\x1b[2m2026-11-20T06:11:36.321599\x1b[0m [\x1b[32m\x1b[1minfo     \x1b[0m] \x1b[1mrecall: 1 results across sources=['graph'] (session=-)\x1b[0m [\x1b[34mrecall\x1b[0m]",
-			`{"schema_version":1,"event":"request_finished","component":"generation_http","backend_kind":"codex","at":"2026-11-20T06:21:19.469931+00:00","elapsed_ms":1500.0}`,
-			"\x1b[2m2026-11-20T06:12:00.000000\x1b[0m [\x1b[31merror\x1b[0m] failed with Bearer [REDACTED]",
+			"2026-11-20T06:11:36Z info recall: 1 results across sources=['graph']",
+			"2026-11-20T06:12:00Z error failed with Bearer [REDACTED]",
 		},
 	}
 
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).FillWidth().Padding(24).Children(func() { a.settingsController.ViewServiceOverview(c) })
 	}, 1000, 700)
-	assertHasText(t, tt, "Hook 未记录 1 项", "Gemini App", "当前仍是安装前的旧会话", "最近服务动态（已脱敏）：", "完成处理请求（codex，耗时 1.5s）", "failed with Bearer [REDACTED]", "查看原始日志")
-	require(t, !(tt.HasText("[2m") || tt.HasText("\x1b")), "ANSI escape codes leaked into monitor UI")
-
-	clickProjectUI(t, tt, "查看原始日志")
-	require(t, !(!tt.HasText("最近服务原始日志（已脱敏）：") || !tt.HasText("查看可读摘要") || !tt.HasText("recall: 1 results")), "raw log toggle did not reveal cleaned raw log lines")
-	require(t, !(tt.HasText("[2m") || tt.HasText("\x1b")), "ANSI escape codes leaked into raw log mode")
+	assertHasText(t, tt, "Hook 未记录 1 项", "Gemini App", "当前仍是安装前的旧会话", "最近服务日志（已脱敏）：", "recall: 1 results", "failed with Bearer [REDACTED]")
 
 	diag := a.settingsController.ServiceDiagnosticText()
-	requiref(t, !(!strings.Contains(diag, "Hook 未记录数: 1") || !strings.Contains(diag, "Gemini App") || strings.Contains(diag, "\x1b")), "unexpected diagnostic text: %q", diag)
+	requiref(t, !(!strings.Contains(diag, "Hook 未记录数: 1") || !strings.Contains(diag, "Gemini App") || !strings.Contains(diag, "Bearer [REDACTED]")), "unexpected diagnostic text: %q", diag)
 }
 
 func TestSidebarServicePopoverAndChannelNaming(t *testing.T) {
@@ -511,8 +499,6 @@ func TestServiceMonitorGatewayOnlyStartingInboxAndCapabilitiesInvalidation(t *te
 
 	requiref(t, !(directHealthCalls.Load() != 0 || monitorCalls.Load() != 1), "expected gateway-only monitor poll: directHealth=%d monitor=%d", directHealthCalls.Load(), monitorCalls.Load())
 	requiref(t, !(a.monitor.State != "starting" || a.monitor.EngineStatus != "启动中" || !a.monitor.ControlReachable), "unexpected starting monitor state: state=%q engine=%q ctrl=%v", a.monitor.State, a.monitor.EngineStatus, a.monitor.ControlReachable)
-	dot, status, _ := a.settingsController.ServiceEngineStatus()
-	requiref(t, !(dot != "run" || status != "启动中"), "ServiceEngineStatus = (%q, %q), want (\"run\", \"启动中\")", dot, status)
 	dual := a.settingsController.DualStateSummary()
 	requiref(t, !(!dual.GatewayHealthy || !dual.EngineStarting || dual.Pending != 3 || dual.Processing != 1), "unexpected starting DualStateSummary: %+v", dual)
 

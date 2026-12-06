@@ -9,24 +9,6 @@ func keyedCtx(c *mygoui.Context, key string) *mygoui.Context {
 	return c
 }
 
-// PaneHeader renders a V4 36px pane top bar with a 1px bottom hairline divider.
-func PaneHeader(c *mygoui.Context, tok *Tokens, label, title string, actions func()) mygoui.Element {
-	row := mygoui.Row(c).Height(ListHeaderH).Shrink(0).Padding(0, Sp3, 0, Sp4).
-		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(mygoui.Center).Gap(Sp2)
-	if label != "" {
-		row.Label(label)
-	}
-	return row.Children(func() {
-		if title != "" {
-			mygoui.Text(c, title).Font(FontUI).FontSize(FSBody).FontWeight(550).TextColor(tok.Text1).SingleLine()
-		}
-		mygoui.Spacer(c)
-		if actions != nil {
-			actions()
-		}
-	})
-}
-
 // PaneFooter renders a V4 48px pane bottom bar with a 1px top hairline divider.
 func PaneFooter(c *mygoui.Context, tok *Tokens, label string, content func()) mygoui.Element {
 	row := mygoui.Row(c).Height(ListFooterH).Shrink(0).Padding(0, Sp4).Gap(Sp2).
@@ -74,7 +56,20 @@ func SplitReadingShell(c *mygoui.Context, tok *Tokens, opts ReadingPaneOptions) 
 			if opts.ListHeader != nil {
 				opts.ListHeader()
 			} else if opts.ListTitle != "" || opts.ListActions != nil {
-				PaneHeader(c, tok, opts.ListHeaderLabel, opts.ListTitle, opts.ListActions)
+				hdr := mygoui.Row(c).Height(ListHeaderH).Shrink(0).Padding(0, Sp3, 0, Sp4).
+					BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(mygoui.Center).Gap(Sp2)
+				if opts.ListHeaderLabel != "" {
+					hdr.Label(opts.ListHeaderLabel)
+				}
+				hdr.Children(func() {
+					if opts.ListTitle != "" {
+						mygoui.Text(c, opts.ListTitle).Font(FontUI).FontSize(FSBody).FontWeight(550).TextColor(tok.Text1).SingleLine()
+					}
+					mygoui.Spacer(c)
+					if opts.ListActions != nil {
+						opts.ListActions()
+					}
+				})
 			}
 			if opts.ListToolbar != nil {
 				opts.ListToolbar()
@@ -113,6 +108,11 @@ func SplitReadingShell(c *mygoui.Context, tok *Tokens, opts ReadingPaneOptions) 
 			opts.DetailPane()
 			return
 		}
+		readerCol := func(topPad float32, body func()) {
+			mygoui.Column(c).Grow(1).FillWidth().Padding(topPad, Sp10, Sp8, Sp10).Children(func() {
+				mygoui.Column(c).FillWidth().MaxWidth(ReaderMaxW).Children(body)
+			})
+		}
 		mygoui.Column(keyedCtx(c, opts.DetailPaneKey)).Grow(1).MinWidth(0).MinHeight(0).Background(tok.Bg).Children(func() {
 			if opts.DetailHeader != nil {
 				border := mygoui.Transparent
@@ -130,15 +130,11 @@ func SplitReadingShell(c *mygoui.Context, tok *Tokens, opts ReadingPaneOptions) 
 					if opts.DetailLoadingView != nil {
 						opts.DetailLoadingView()
 					} else {
-						mygoui.Column(c).Grow(1).FillWidth().Padding(Sp3, Sp10, Sp8, Sp10).Children(func() {
-							mygoui.Column(c).FillWidth().MaxWidth(ReaderMaxW).Children(func() { SkeletonGroup(c, tok, 3, 2, false, false) })
-						})
+						readerCol(Sp3, func() { SkeletonGroup(c, tok, 3, 2, false, false) })
 					}
 				case opts.DetailError != "" && opts.DetailBody == nil:
-					mygoui.Column(c).Grow(1).FillWidth().Padding(PageTopInset, Sp10, Sp8, Sp10).Children(func() {
-						mygoui.Column(c).FillWidth().MaxWidth(ReaderMaxW).Children(func() {
-							AlertBanner(c, tok, opts.Key+"-detail-err", "danger", opts.DetailError, "", opts.DetailErrorAction)
-						})
+					readerCol(PageTopInset, func() {
+						AlertBanner(c, tok, opts.Key+"-detail-err", "danger", opts.DetailError, "", opts.DetailErrorAction)
 					})
 				case opts.DetailEmpty:
 					EmptyState(c, tok, opts.Key+"-detail-empty", opts.DetailEmptyTitle, opts.DetailEmptyHint)

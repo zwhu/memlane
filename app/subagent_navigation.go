@@ -2,62 +2,44 @@ package app
 
 import (
 	"fmt"
-	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func (a *App) openSubagentSession(s *pane, parent, child Item) {
 	if s.Locating {
-		if s.cancel != nil {
-			s.cancel()
-		}
+		cancelPaneLoad(s)
 		s.request++
 		s.Loading, s.Locating = false, false
 	}
 	if parent.ID != "" && parent.ID != child.ID {
 		parentCopy := parent
-		s.SubagentParent = &parentCopy
-		s.SubagentParentPage = s.SourcePage
+		s.SubagentParent, s.SubagentParentPage = &parentCopy, s.SourcePage
 	}
 	if child.ParentTitle == "" && parent.ID != "" {
 		child.ParentTitle = sessionReadableParentTitle(parent)
 	}
 	s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = nil, false, false, 0
-	if s.readCancel != nil {
-		s.readCancel()
-	}
+	cancelPaneRead(s)
 	client := a.Client
 	control, hasControl := a.accessClient()
-	// Support pure in-memory UI fixture tests when no control or engine endpoint is configured.
 	if !hasControl && client.Config.ServiceURL == "" && child.Detail != nil {
-		page := SessionHistoryPage{
-			SessionDetail: *child.Detail,
-			Paging:        true,
-			Limit:         20,
-			ParentLabel:   child.ParentTitle,
-		}
-		result, sessionPage := sessionItemFromHistoryPage(child, page)
-		s.Selected, s.SourcePage = &result, sessionPage
-		s.SessionTools = subagentDefaultTools(result, sessionPage)
-		s.Reading, s.Error = false, ""
+		result, sessionPage := sessionItemFromHistoryPage(child, SessionHistoryPage{SessionDetail: *child.Detail, Paging: true, Limit: 20, ParentLabel: child.ParentTitle})
+		s.Selected, s.SourcePage, s.SessionTools, s.Reading, s.Error = &result, sessionPage, subagentDefaultTools(result, sessionPage), false, ""
 		return
 	}
-	ctx, cancel, request, epoch, authEpoch := a.beginPaneRead(s, 45*time.Second)
-	s.Reading, s.Error = true, ""
-	s.Selected = &child
-	revision := a.readingRevisions[child.Key()]
+	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
+	fence := a.captureReadFence(s, child.Key())
+	s.Reading, s.Error, s.Selected = true, "", &child
 	go func() {
 		defer cancel()
 		result, sessionPage, err := fetchSessionHistoryPage(ctx, control, hasControl, client, child)
 		a.Update(func() {
-			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.readRequest || revision != a.readingRevisions[child.Key()] {
-				return
-			}
-			if !a.syncReadingIdentity() {
+			if !fence.valid(a, s) {
 				return
 			}
 			s.Reading = false
@@ -66,13 +48,8 @@ func (a *App) openSubagentSession(s *pane, parent, child Item) {
 				a.handleReadingFailure(child, err)
 				return
 			}
-			if result.ParentTitle == "" && child.ParentTitle != "" {
-				result.ParentTitle = child.ParentTitle
-			}
-			s.Selected = &result
-			s.SourcePage = sessionPage
-			s.SessionSubagents = false
-			s.SessionTools = subagentDefaultTools(result, sessionPage)
+			result.ParentTitle = orDefault(result.ParentTitle, child.ParentTitle)
+			s.Selected, s.SourcePage, s.SessionSubagents, s.SessionTools = &result, sessionPage, false, subagentDefaultTools(result, sessionPage)
 		})
 	}()
 }
@@ -82,30 +59,19 @@ func (a *App) returnToParentSession(s *pane) {
 		return
 	}
 	if s.SubagentParent != nil {
-		if s.readCancel != nil {
-			s.readCancel()
-		}
+		cancelPaneRead(s)
 		s.readRequest++
-		parent := *s.SubagentParent
-		page := s.SubagentParentPage
+		parent, page := *s.SubagentParent, s.SubagentParentPage
 		s.SubagentParent, s.SubagentParentPage = nil, nil
-		s.Selected = &parent
-		s.SourcePage = page
-		s.SessionTools = false
-		s.SessionSubagents = len(parent.Subagents) > 0
-		s.SessionLoadMaxY = 0
-		s.Error = ""
-		s.Reading = false
+		s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents = &parent, page, false, len(parent.Subagents) > 0
+		s.SessionLoadMaxY, s.Error, s.Reading = 0, "", false
 		return
 	}
 	if s.Selected == nil || s.Selected.Session == nil || s.Selected.Session.ParentSessionID == "" {
 		return
 	}
 	cur := s.Selected.Session
-	parentID := cur.ParentSessionID
-	history := append([]Item(nil), s.History...)
-	ret := s.SourceReturn
-	rows := s.RawCatalog
+	parentID, history, ret, rows := cur.ParentSessionID, append([]Item(nil), s.History...), s.SourceReturn, s.RawCatalog
 	if rows == nil {
 		rows = s.Items
 	}
@@ -127,16 +93,14 @@ func (a *App) returnToParentSession(s *pane) {
 			parent = item
 			break
 		}
-		matches++
-		if matches == 1 {
+		if matches++; matches == 1 {
 			parent = item
 		} else {
 			parent = nil
 		}
 	}
 	if parent == nil {
-		dataset := s.Selected.Dataset
-		session := &Session{ID: parentID, Dataset: dataset}
+		dataset, session := s.Selected.Dataset, &Session{ID: parentID, Dataset: s.Selected.Dataset}
 		if cur.ArchiveBacked {
 			session.User, session.Agent, session.ArchiveBacked = cur.User, cur.Agent, true
 		}
@@ -145,16 +109,14 @@ func (a *App) returnToParentSession(s *pane) {
 		s.RevealItem = parent.Key()
 	}
 	a.selectItem(s, *parent)
-	s.History = history
-	s.SourceReturn = ret
+	s.History, s.SourceReturn = history, ret
 }
 
 func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 	if i.Session == nil || !i.Session.IsSubagent {
 		return
 	}
-	hasParent := s.SubagentParent != nil || i.Session.ParentSessionID != ""
-	parentTitle := strings.TrimSpace(i.ParentTitle)
+	hasParent, parentTitle := s.SubagentParent != nil || i.Session.ParentSessionID != "", strings.TrimSpace(i.ParentTitle)
 	if parentTitle == "" && s.SubagentParent != nil {
 		parentTitle = sessionReadableParentTitle(*s.SubagentParent)
 	}
@@ -165,7 +127,7 @@ func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 	if i.Session.NestingDepth > 1 {
 		badge += fmt.Sprintf(" · L%d", i.Session.NestingDepth)
 	}
-	ui.Column(c).FillWidth().Padding(sp3, sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
+	ui.Column(c).FillWidth().Padding(sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			if hasParent {
 				accentContextBackButton(c, "subagent-return-parent-btn", "sub-back-bg", "返回主会话", func() { a.returnToParentSession(s) })
@@ -185,15 +147,9 @@ func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 
 func (a *App) renderSubagentCard(c *ui.Context, s *pane, parent, child Item) {
 	childTitle := projectDisplayTitle(child)
-	label := fmt.Sprintf("%s：%s", subagentBadgeLabel(child.Session), childTitle)
-	card := ui.ButtonBase(c.Key("subagent-card-"+child.Key())).Role(ui.RoleButton).Label(label).
-		Cursor(ui.CursorPointer).FillWidth().Padding(sp3, sp4).Radius(radius).Border(1, tok.Border).
-		AlignItems(ui.Stretch).Justify(ui.Start)
-	if card.Hovered() {
-		card.Background(tok.Hover)
-	} else {
-		card.Background(tok.BgElevated)
-	}
+	card := ui.ButtonBase(c.Key("subagent-card-"+child.Key())).Role(ui.RoleButton).Label(fmt.Sprintf("%s：%s", subagentBadgeLabel(child.Session), childTitle)).
+		Cursor(ui.CursorPointer).FillWidth().Padding(sp3, sp4).Radius(radius).Border(1, tok.Border).AlignItems(ui.Stretch).Justify(ui.Start)
+	card.Background(kitui.HoverColor(card, "sub-card-bg", tok.BgElevated, tok.Hover))
 	kitui.ButtonPress(card, 0.99)
 	card.Children(func() {
 		childIdentity := itemSessionIdentity(child)
@@ -213,11 +169,7 @@ func (a *App) renderSubagentCard(c *ui.Context, s *pane, parent, child Item) {
 				homeText(c, childIdentity, homeBody).TextColor(tok.Text2).SingleLine()
 			}
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-				summary := child.SessionSummary
-				if summary == "" {
-					summary = childIdentity
-				}
-				homeText(c, summary, homeReadableMeta).SingleLine().Grow(1).MinWidth(0)
+				homeText(c, orDefault(child.SessionSummary, childIdentity), homeReadableMeta).SingleLine().Grow(1).MinWidth(0)
 				ui.Text(c, "查看完整记录 ›").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Accent).SingleLine().Shrink(0)
 			})
 		})

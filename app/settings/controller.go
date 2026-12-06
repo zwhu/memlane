@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,62 +19,28 @@ import (
 )
 
 type Item = api.Item
-type activityRow = api.ActivityRow
-type overviewEvent = api.ActivityEvent
-
-func aggregateActivity(rows []activityRow, projects []Project) []overviewEvent {
-	names := make(map[string]string, len(projects))
-	for _, p := range projects {
-		names[p.Dataset] = p.Name
-	}
-	return api.AggregateActivity(rows, names)
-}
 
 // Host supplies the desktop-owned services used by Settings.
 type Host struct {
-	Dispatcher              shell.Dispatcher
-	DispatchReady           func() bool
-	Router                  shell.Router
-	Session                 shell.SessionFence
-	Theme                   shell.ThemeProvider
+	Shell                   shell.Context
 	HTTP                    *http.Client
+	Prefs                   shell.DesktopPreferences
 	RuntimeAssets           fs.FS
 	BrandMark               ui.ImageSource
-	WindowHidden            func() bool
-	WindowInactive          func() bool
 	OverviewPending         func() bool
 	ConfigChanged           func(Config)
 	RuntimeConfigLoaded     func(Config)
 	RuntimeReady            func()
 	ProjectsChanged         func(previous, current Config)
-	CurrentProject          func() (Project, bool)
 	EditProject             func(projectID string)
 	OpenProjectManagement   func(projectID string)
 	BaseReadingIdentity     func() string
 	ReadingPolicyChanged    func(revision string)
 	InvalidateDataset       func(datasetID string)
 	KnowledgeCatalogChanged func(projectID, datasetID, version string)
-	ReloadGraphAssets       func(dir string)
-	RefreshGraph            func()
-	IndexProjectCode        func(Project)
-	ProjectCodeBusy         func() bool
-	ProjectCodeStatus       func(busy bool, status, problem string)
 	ChooseProjectFolder     func() (string, error)
-	ChooseDiagnosticPath    func() (string, error)
-	OpenExistingAgent       func(string) error
 	OpenExternalURL         func(string) error
-	Appearance              func() string
-	SetAppearance           func(string)
-	KeepAliveOnQuit         func() bool
-	SetKeepAliveOnQuit      func(bool)
-	RefreshOpenAtLogin      func()
-	OpenAtLogin             func() bool
-	SetOpenAtLogin          func(bool) error
-	ToggleOpenAtLogin       func(bool)
-	OpenAtLoginError        func() string
 	RenderVersionUpdate     func(*ui.Context)
-	RenderServiceOverview   func(*ui.Context)
-	ServiceConnected        func() bool
 }
 
 // Controller owns the settings and first-install state for one desktop window.
@@ -92,19 +59,15 @@ type Controller struct {
 	setupDeferredMode  bool
 	integrations       IntegrationState
 	access             ProjectAccessState
-	toolGraph          toolGraphUIState
-	poseEnter          kitui.PoseTracker
 	commonAccessScroll ui.ScrollState
 	monitor            ServiceMonitorState
-	loginError         string
 	trayCache          trayFlyoutCache
-	codeBusy           bool
 }
 
 func New(c Config, err error, host Host) *Controller {
 	a := &Controller{host: host, config: c, client: Client{Config: c, HTTP: host.HTTP}, fallbackTokens: kitui.LightTokens(), monitor: ServiceMonitorState{EngineStatus: "尚未检查", CompletionStatus: "尚未检查"}}
-	if host.Dispatcher != nil {
-		a.dispatch = host.Dispatcher.Dispatch
+	if host.Shell.Dispatcher != nil {
+		a.dispatch = host.Shell.Dispatcher.Dispatch
 	}
 	a.refreshBaseIdentity()
 	if c.GenerationSetupOnly {
@@ -112,39 +75,22 @@ func New(c Config, err error, host Host) *Controller {
 	}
 	if err != nil {
 		a.initialSetup = c.ConfigFile == "" || (c.FirstInstallDefault && errors.Is(err, os.ErrNotExist))
-	}
-	if err == nil && c.FirstInstall != nil {
-		complete, stateError := bootstrap.FirstInitializationComplete(c.ConfigFile)
+	} else if c.FirstInstall != nil {
+		complete, _ := bootstrap.FirstInitializationComplete(c.ConfigFile)
 		a.initialSetup = !complete
 		a.restoreFirstMemoryGuide()
-		if stateError != nil {
-			a.environment.Error = bootstrap.RedactInstallerText(stateError.Error())
-		}
 		if !complete {
-			if deferred, deferErr := bootstrap.FirstSetupDeferred(c.ConfigFile); deferErr != nil {
-				a.environment.Error = bootstrap.RedactInstallerText(deferErr.Error())
-			} else if deferred {
+			if deferred, deferErr := bootstrap.FirstSetupDeferred(c.ConfigFile); deferErr == nil && deferred {
 				a.initialSetup, a.setupDeferredMode = false, true
 			}
 		}
-		if a.initialSetup {
-			state, stepError := bootstrap.ReadFirstWizardState(c.ConfigFile)
-			a.environment.InitialStep = state.Step
-			if stepError != nil && a.environment.Error == "" {
-				a.environment.Error = bootstrap.RedactInstallerText(stepError.Error())
-			}
-		}
-	}
-	if a.initialSetup && a.environment.InitialStep == 0 {
-		a.environment.InitialStep = 2
 	}
 	return a
 }
 
 func (a *Controller) canDispatch() bool {
-	return a.dispatch != nil && (a.host.DispatchReady == nil || a.host.DispatchReady())
+	return a.dispatch != nil && (a.host.Shell.Window == nil || a.host.Shell.Window.CanDispatch())
 }
-
 func (a *Controller) UseTransport(config Config, http *http.Client) {
 	changed := a.client.Config.ServiceURL != config.ServiceURL || a.client.Config.TokenFile != config.TokenFile
 	a.config, a.client.Config, a.client.HTTP = config, config, http
@@ -152,12 +98,10 @@ func (a *Controller) UseTransport(config Config, http *http.Client) {
 		a.refreshBaseIdentity()
 	}
 }
-
 func (a *Controller) ProjectAccessState() *ProjectAccessState   { return &a.access }
 func (a *Controller) ServiceMonitorState() *ServiceMonitorState { return &a.monitor }
 func (a *Controller) IntegrationState() *IntegrationState       { return &a.integrations }
 func (a *Controller) SetupDeferred() bool                       { return a.setupDeferredMode }
-func (a *Controller) ToolGraphOpen() bool                       { return a.toolGraph.Open }
 func (a *Controller) TraySummaryComputations() uint64           { return a.trayCache.summaryComputations }
 func (a *Controller) ResetTraySummaryCache()                    { a.trayCache = trayFlyoutCache{} }
 func (a *Controller) SetInitialSetupForHost(initial bool)       { a.initialSetup = initial }
@@ -166,47 +110,37 @@ func (a *Controller) UseFirstGenerationView() bool {
 	return a.config.GenerationSetupOnly && !a.setupDeferredMode
 }
 func (a *Controller) InitialSetup() bool                  { return a.initialSetup }
-func (a *Controller) SetupOnlyRuntime() bool              { return a.isSetupOnlyRuntime() }
+func (a *Controller) SetupOnlyRuntime() bool              { return a.config.GenerationSetupOnly }
 func (a *Controller) SetSection(section string)           { a.access.SettingsSection = section }
 func (a *Controller) ViewGlobal(c *ui.Context)            { a.globalSettingsPage(c) }
 func (a *Controller) ViewCommonPermissions(c *ui.Context) { a.commonDatasetSettings(c) }
-func (a *Controller) ViewDeferredBanner(c *ui.Context)    {}
+func (a *Controller) ViewDeferredBanner(*ui.Context)      {}
+func (a *Controller) ViewRuntimeAlerts(*ui.Context)       {}
+func (a *Controller) ViewDeferredToast(*ui.Context, bool) {}
+func (a *Controller) OnboardingShortcuts(*ui.Context)     {}
 func (a *Controller) ViewFirstGeneration(c *ui.Context)   { a.generationSetupPage(c) }
-func (a *Controller) OnboardingShortcuts(c *ui.Context)   { a.onboardingShortcuts(c) }
-func (a *Controller) RefreshServiceMonitor()              { a.refreshServiceMonitor() }
+func (a *Controller) RefreshServiceMonitor()              { a.PollServiceMonitor(true) }
 func (a *Controller) EnableServicePolling(enabled bool)   { a.monitor.PollEnabled = enabled }
-func (a *Controller) health()                             { a.refreshServiceMonitor() }
-
+func (a *Controller) ViewProject(c *ui.Context, id string) {
+	a.access.OpenProject = id
+	a.projectSettingsPage(c)
+}
+func (a *Controller) ViewDialogs(c *ui.Context) { a.projectRemoveModal(c) }
 func (a *Controller) ViewOnboarding(c *ui.Context) {
-	if a.host.Theme != nil && a.host.Theme.ReduceMotion() {
+	if a.host.Shell.ReduceMotion() {
 		c.DisableAnimations()
 	}
 	a.initialSetupShell(c)
 }
 
-func (a *Controller) ViewProject(c *ui.Context, projectID string) {
-	a.access.OpenProject = projectID
-	a.projectSettingsPage(c)
-}
-
-func (a *Controller) ViewDialogs(c *ui.Context) {
-	a.toolGraphDialog(c)
-	a.projectRemoveModal(c)
-}
-
 func (a *Controller) tokens() *kitui.Tokens {
-	if a.host.Theme != nil {
-		return a.host.Theme.Tokens()
+	if tok := a.host.Shell.Tokens(); tok != nil {
+		return tok
 	}
 	return a.fallbackTokens
 }
-
-func (a *Controller) windowIsHidden() bool {
-	return a.host.WindowHidden != nil && a.host.WindowHidden()
-}
-func (a *Controller) windowIsInactive() bool {
-	return a.host.WindowInactive != nil && a.host.WindowInactive()
-}
+func (a *Controller) windowIsHidden() bool   { return a.host.Shell.WindowHidden() }
+func (a *Controller) windowIsInactive() bool { return a.host.Shell.WindowInactive() }
 func (a *Controller) coldStartOverviewPending() bool {
 	return a.host.OverviewPending != nil && a.host.OverviewPending()
 }
@@ -235,7 +169,7 @@ func (a *Controller) Start() {
 		}
 		return
 	}
-	if a.config.GenerationSetupOnly && !a.setupDeferredMode {
+	if a.UseFirstGenerationView() {
 		a.RefreshIntegrations()
 		return
 	}
@@ -245,43 +179,37 @@ func (a *Controller) Start() {
 	}
 	a.RefreshProjectDirectory()
 	a.RefreshIntegrations()
-	a.health()
+	a.RefreshServiceMonitor()
 }
 
 func (a *Controller) navigateOverview() {
-	if a.host.Router != nil {
-		a.host.Router.NavigateOverview()
+	if a.host.Shell.Router != nil {
+		a.host.Shell.Router.NavigateOverview()
 	}
 }
-
 func (a *Controller) authEpoch() uint64 {
-	if a.host.Session == nil {
-		return 0
+	if a.host.Shell.Fence != nil {
+		return a.host.Shell.Fence.AuthEpoch()
 	}
-	return a.host.Session.AuthEpoch()
+	return 0
 }
-
 func (a *Controller) ClearProjectQueues(dataset string) {
 	for key, q := range a.access.Queues {
-		i := strings.LastIndexByte(key, '/')
-		if dataset != "" && (i < 0 || !api.SameDataset(key[i+1:], dataset)) {
-			continue
+		if i := strings.LastIndexByte(key, '/'); dataset == "" || (i >= 0 && api.SameDataset(key[i+1:], dataset)) {
+			resetProjectQueue(q)
 		}
-		resetProjectQueue(q)
 	}
 }
-
 func (a *Controller) invalidateReading(dataset string) {
 	if a.host.InvalidateDataset != nil {
 		a.host.InvalidateDataset(dataset)
 		return
 	}
 	a.ClearProjectQueues(dataset)
-	if a.host.Session != nil {
-		a.host.Session.InvalidateReading()
+	if a.host.Shell.Fence != nil {
+		a.host.Shell.Fence.InvalidateReading()
 	}
 }
-
 func (a *Controller) setReadingPolicyRevision(revision string) {
 	if a.client.PolicyRevision == revision {
 		return
@@ -293,96 +221,40 @@ func (a *Controller) setReadingPolicyRevision(revision string) {
 		a.invalidateReading("")
 	}
 }
-
 func (a *Controller) refreshBaseIdentity() {
 	if a.host.BaseReadingIdentity == nil {
 		_, a.baseReadingIdentity, _ = readingIdentityPair(a.client)
 	}
 }
-
 func (a *Controller) cachedBaseReadingIdentity() string {
 	if a.host.BaseReadingIdentity != nil {
 		return a.host.BaseReadingIdentity()
 	}
 	return a.baseReadingIdentity
 }
-
-func (a *Controller) currentProject() (Project, bool) {
-	if a.host.CurrentProject != nil {
-		return a.host.CurrentProject()
-	}
-	return Project{}, false
-}
-
-func (a *Controller) handleKnowledgeCatalogVersionChanged(projectID, datasetID, version string) {
-	if a.host.KnowledgeCatalogChanged != nil {
-		a.host.KnowledgeCatalogChanged(projectID, datasetID, version)
-	}
-}
-
-func (a *Controller) openProjectCreation(id string) {
-	if a.host.EditProject != nil {
-		a.host.EditProject(id)
-	}
-}
-
 func (a *Controller) openSettingsFromDeferredBanner() {
 	a.SetSection("记忆提炼")
 	a.access.OpenProject = ""
-	if a.host.Router != nil {
-		a.host.Router.NavigateSettings("记忆提炼")
+	if a.host.Shell.Router != nil {
+		a.host.Shell.Router.NavigateSettings("记忆提炼")
 	}
 }
-
 func (a *Controller) AppearancePreference() string {
-	if a.host.Appearance != nil {
-		return a.host.Appearance()
+	if a.host.Prefs != nil {
+		return a.host.Prefs.Appearance()
 	}
 	return "system"
 }
-
-func (a *Controller) setAppearancePreference(mode string) {
-	if a.host.SetAppearance != nil {
-		a.host.SetAppearance(mode)
-	}
-}
-
 func (a *Controller) KeepAliveOnQuit() bool {
-	return a.host.KeepAliveOnQuit == nil || a.host.KeepAliveOnQuit()
+	return a.host.Prefs == nil || a.host.Prefs.KeepAliveOnQuit()
 }
-
-func (a *Controller) SetKeepAliveOnQuit(keep bool) {
-	if a.host.SetKeepAliveOnQuit != nil {
-		a.host.SetKeepAliveOnQuit(keep)
-	}
-}
-
-func (a *Controller) OpenAtLogin() bool {
-	return a.host.OpenAtLogin != nil && a.host.OpenAtLogin()
-}
-
-func (a *Controller) ToggleOpenAtLogin(open bool) {
-	if a.host.ToggleOpenAtLogin != nil {
-		a.host.ToggleOpenAtLogin(open)
-		return
-	}
-	if a.host.SetOpenAtLogin != nil {
-		a.loginError = ""
-		if err := a.host.SetOpenAtLogin(open); err != nil {
-			a.loginError = "无法更新登录启动设置：" + err.Error()
-		}
-	}
-}
+func (a *Controller) OpenAtLogin() bool { return a.host.Prefs != nil && a.host.Prefs.OpenAtLogin() }
 
 func (a *Controller) RefreshOnFocus(inSettings bool) {
 	if a.environment.RuntimeStarted || (!a.initialSetup && inSettings) {
 		a.RefreshIntegrations()
 	}
 }
-
-func (a *Controller) ViewRuntimeAlerts(*ui.Context) {}
-
-func (a *Controller) ViewDeferredToast(*ui.Context, bool) {}
 
 func (a *Controller) RefreshVisibleStatus(now time.Time) {
 	if a.windowIsHidden() || a.windowIsInactive() || a.initialSetup || a.UseFirstGenerationView() {
@@ -391,76 +263,61 @@ func (a *Controller) RefreshVisibleStatus(now time.Time) {
 	if !now.Before(a.access.Next) {
 		a.RefreshProjectDirectory()
 	}
-	a.refreshCurrentProjectQueueIfDue(now)
+	if !a.coldStartOverviewPending() && a.canDispatch() && a.access.Loaded && !a.access.Busy {
+		if p, ok := a.activeAccessProject(); ok {
+			if q := a.ProjectQueue(p); !q.Loading && (!q.Loaded || !now.Before(q.Next)) {
+				a.LoadProjectQueue(q, p)
+			}
+		}
+	}
 	a.RefreshSidebarQueueIfDue(now)
 	a.RefreshServiceMonitorIfDue(now)
-}
-
-func (a *Controller) refreshCurrentProjectQueueIfDue(now time.Time) {
-	if a.windowIsInactive() || a.windowIsHidden() || a.coldStartOverviewPending() || !a.canDispatch() || !a.access.Loaded || a.access.Busy {
-		return
-	}
-	p, ok := a.activeAccessProject()
-	if !ok {
-		return
-	}
-	if q := a.ProjectQueue(p); !q.Loading && !a.access.Busy && (!q.Loaded || !now.Before(q.Next)) {
-		a.LoadProjectQueue(q, p)
-	}
 }
 
 func (a *Controller) activeAccessProject() (AccessProject, bool) {
 	targetID, targetDataset := a.access.OpenProject, ""
 	if targetID == "" {
-		if p, ok := a.currentProject(); ok {
-			targetID, targetDataset = p.ID, p.Dataset
+		if ref, ok := a.host.Shell.ActiveProject(); ok {
+			targetID, targetDataset = ref.ID, ref.DatasetID
 		}
 	}
-	if targetID == "" && targetDataset == "" {
-		return AccessProject{}, false
-	}
-	for _, p := range a.access.Directory.Projects {
+	var byDS *AccessProject
+	for i := range a.access.Directory.Projects {
+		p := a.access.Directory.Projects[i]
 		if targetID != "" && p.ID == targetID {
 			return p, true
 		}
-	}
-	if targetDataset != "" {
-		for _, p := range a.access.Directory.Projects {
-			if p.Dataset == targetDataset {
-				return p, true
-			}
+		if byDS == nil && targetDataset != "" && p.Dataset == targetDataset {
+			byDS = &a.access.Directory.Projects[i]
 		}
+	}
+	if byDS != nil {
+		return *byDS, true
 	}
 	return AccessProject{}, false
 }
 
 // ProjectLabels disambiguates colliding project names using shortest unique path suffixes.
 func ProjectLabels(projects []Project) []string {
-	labels, used := make([]string, len(projects)), map[string]bool{"全部项目": true}
+	counts, labels, used := make(map[string]int, len(projects)), make([]string, len(projects)), map[string]bool{"全部项目": true}
+	for _, p := range projects {
+		counts[p.Name]++
+	}
+	pathParts := func(path string) []string {
+		return strings.Split(filepath.Dir(filepath.Clean(path)), string(filepath.Separator))
+	}
 	for i, p := range projects {
-		label, dup := p.Name, 0
-		for _, other := range projects {
-			if other.Name == p.Name {
-				dup++
-			}
-		}
-		if dup > 1 || used[label] {
-			parts, ctx := strings.Split(filepath.Dir(filepath.Clean(p.Path)), string(filepath.Separator)), "未关联路径"
+		label := p.Name
+		if counts[p.Name] > 1 || used[label] {
+			ctx := "未关联路径"
 			if p.Path != "" {
+				parts := pathParts(p.Path)
 				for n := 1; n <= len(parts); n++ {
 					ctx = filepath.Join(parts[len(parts)-n:]...)
-					unique := true
-					for j, other := range projects {
-						if j == i || other.Name != p.Name {
-							continue
-						}
-						op := strings.Split(filepath.Dir(filepath.Clean(other.Path)), string(filepath.Separator))
-						if ctx == filepath.Join(op[max(0, len(op)-n):]...) {
-							unique = false
-							break
-						}
-					}
-					if unique {
+					if !slices.ContainsFunc(projects, func(o Project) bool {
+						op := pathParts(o.Path)
+						return o != p && o.Name == p.Name && ctx == filepath.Join(op[max(0, len(op)-n):]...)
+					}) {
 						break
 					}
 				}

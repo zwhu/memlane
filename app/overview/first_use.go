@@ -20,27 +20,20 @@ func (a *Controller) firstUseKey(now time.Time) FirstUseKey {
 }
 
 func (a *Controller) StartFirstUseDaysLoad(now time.Time) {
-	if a.setupOnly() {
-		return
-	}
-	v := a.FirstUse
-	key := a.firstUseKey(now)
-	if v.CachedKey == key || v.LoadingKey == key {
+	v, key := a.FirstUse, a.firstUseKey(now)
+	if a.setupOnly() || v.CachedKey == key || v.LoadingKey == key {
 		return
 	}
 	if key.config == "" && key.clientState == "" {
 		v.Request++
-		v.LoadingKey = FirstUseKey{}
-		v.CachedKey, v.cachedFirstUseDays = key, 0
-		v.Err = errors.New("尚未完成初始化")
+		v.LoadingKey, v.CachedKey, v.cachedFirstUseDays, v.Err = FirstUseKey{}, key, 0, errors.New("尚未完成初始化")
 		return
 	}
 	if !a.canDispatch() {
 		return
 	}
 	v.Request++
-	req := v.Request
-	fence, dispatcher := shell.CaptureFence(a.Fence), a.Dispatcher
+	req, fence, dispatcher := v.Request, shell.CaptureFence(a.Shell.Fence), a.Shell.Dispatcher
 	v.LoadingKey = key
 	go func() {
 		days, err := FirstUseDays(key.clientState, key.config, now)
@@ -48,8 +41,7 @@ func (a *Controller) StartFirstUseDaysLoad(now time.Time) {
 			if v.Request != req || v.LoadingKey != key {
 				return
 			}
-			valid := fence.Valid(a.Fence)
-			// Release the completed request slot even when its result is stale.
+			valid := fence.Valid(a.Shell.Fence)
 			v.LoadingKey = FirstUseKey{}
 			if valid && a.firstUseKey(now) == key {
 				v.CachedKey, v.cachedFirstUseDays, v.Err = key, days, err
@@ -59,8 +51,7 @@ func (a *Controller) StartFirstUseDaysLoad(now time.Time) {
 }
 
 func (a *Controller) FirstUseDays(now time.Time) (int, error, bool) {
-	v := a.FirstUse
-	key := a.firstUseKey(now)
+	v, key := a.FirstUse, a.firstUseKey(now)
 	if v.CachedKey != key {
 		a.StartFirstUseDaysLoad(now)
 	}

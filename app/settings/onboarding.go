@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -418,11 +417,16 @@ func (a *Controller) prefetchOnboardingPreviews(available []AgentConnection) {
 		return
 	}
 	go func() {
+		apiCl, err := client.apiClient()
+		if err != nil {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		results := make(map[string]controlplane.ConnectionPreview, len(toFetch))
 		for _, id := range toFetch {
-			if preview, err := controlDo[controlplane.ConnectionPreview](ctx, client, http.MethodGet, connectionActionPath(id, "preview"), nil); err == nil {
+			var preview controlplane.ConnectionPreview
+			if err := apiCl.ControlConnectionAction(ctx, http.MethodGet, id, "preview", nil, &preview); err == nil {
 				results[id] = preview
 			}
 		}
@@ -456,6 +460,17 @@ func (a *Controller) connectSelectedOnboardingAgents() {
 	ob.BatchErrors = map[string]string{}
 
 	go func() {
+		apiCl, err := client.apiClient()
+		if err != nil {
+			msg := ControlUserError(err)
+			a.dispatch(func() {
+				ob.BatchBusy, ob.BatchCurrent = false, ""
+				for _, row := range targets {
+					setMap(&ob.BatchErrors, row.ID, msg)
+				}
+			})
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		for i, row := range targets {
@@ -467,8 +482,8 @@ func (a *Controller) connectSelectedOnboardingAgents() {
 				ob.BatchDone = i
 			})
 
-			preview, err := controlDo[controlplane.ConnectionPreview](ctx, client, http.MethodGet, connectionActionPath(id, "preview"), nil)
-			if err != nil {
+			var preview controlplane.ConnectionPreview
+			if err := apiCl.ControlConnectionAction(ctx, http.MethodGet, id, "preview", nil, &preview); err != nil {
 				msg := ControlUserError(err)
 				a.dispatch(func() { setMap(&ob.BatchErrors, id, msg) })
 				continue
@@ -490,12 +505,13 @@ func (a *Controller) connectSelectedOnboardingAgents() {
 				payload["expected_revision"] = preview.Revision
 			}
 			var out controlplane.ConnectionActionResult
-			if err := client.request(ctx, http.MethodPost, connectionActionPath(id, "apply"), payload, &out); err != nil {
+			if err := apiCl.ControlConnectionAction(ctx, http.MethodPost, id, "apply", payload, &out); err != nil {
 				msg := ControlUserError(err)
 				a.dispatch(func() { setMap(&ob.BatchErrors, id, msg) })
 				continue
 			}
-			dir, readErr := controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/api/connections", nil)
+			var dir ConnectionsDirectory
+			readErr := apiCl.ControlConnections(ctx, false, &dir)
 			a.dispatch(func() {
 				if readErr == nil {
 					s.Connections = dir
@@ -506,7 +522,8 @@ func (a *Controller) connectSelectedOnboardingAgents() {
 			})
 		}
 
-		finalDir, readErr := controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/api/connections", nil)
+		var finalDir ConnectionsDirectory
+		readErr := apiCl.ControlConnections(ctx, false, &finalDir)
 		a.dispatch(func() {
 			ob.BatchBusy = false
 			ob.BatchCurrent = ""
@@ -605,6 +622,17 @@ func (a *Controller) startOnboardingVerifyAndActivate() {
 	go func() {
 		defer cancel()
 
+		apiCl, err := client.apiClient()
+		if err != nil {
+			fail(chainSaving, "保存配置失败："+ControlUserError(err))
+			return
+		}
+		validateAPICl, err := validateClient.apiClient()
+		if err != nil {
+			fail(chainValidating, "模型验证请求失败："+ControlUserError(err))
+			return
+		}
+
 		// 1. Save profile candidate
 		saveCtx, saveCancel := context.WithTimeout(ctx, 25*time.Second)
 		payload := map[string]any{"expected_revision": revision, "operation_id": integrationOperation(), "profile": profile}
@@ -614,7 +642,7 @@ func (a *Controller) startOnboardingVerifyAndActivate() {
 		var saveResp struct {
 			Result GenerationRef `json:"result"`
 		}
-		err := client.request(saveCtx, http.MethodPut, "/api/generation/profiles/"+url.PathEscape(profileID), payload, &saveResp)
+		err = apiCl.ControlSaveGenerationProfile(saveCtx, profileID, payload, &saveResp)
 		saveCancel()
 		key = ""
 		delete(payload, "api_key")
@@ -626,8 +654,8 @@ func (a *Controller) startOnboardingVerifyAndActivate() {
 			fail(chainSaving, "保存配置失败："+ControlUserError(err))
 			return
 		}
-		dir, err := controlDo[GenerationDirectory](ctx, client, http.MethodGet, "/api/generation", nil)
-		if err != nil {
+		var dir GenerationDirectory
+		if err = apiCl.ControlGeneration(ctx, &dir); err != nil {
 			fail(chainSaving, "读取已保存配置失败："+ControlUserError(err))
 			return
 		}
@@ -648,7 +676,7 @@ func (a *Controller) startOnboardingVerifyAndActivate() {
 
 		// 2. Real model validation
 		var receipt GenerationValidation
-		err = validateClient.request(ctx, http.MethodPost, "/api/generation/validate", map[string]any{
+		err = validateAPICl.ControlValidateGeneration(ctx, map[string]any{
 			"expected_revision": dir.Revision, "operation_id": integrationOperation(), "profile": saveResp.Result,
 		}, &receipt)
 		if err != nil {
@@ -660,12 +688,11 @@ func (a *Controller) startOnboardingVerifyAndActivate() {
 			return
 		}
 		if receipt.Status != "passed" || !receipt.Plain || !receipt.Schema || !receipt.Quality {
-			detail := firstNonEmptyText(generationValidationMessage(receipt.ErrorCode), generationValidationDiagnosticLine(receipt), "所选模型未通过结构化输出测试，请检查模型配置或改选其他模型。")
+			detail := firstNonEmptyText(generationValidationMessages[receipt.ErrorCode], generationValidationDiagnosticLine(receipt), "所选模型未通过结构化输出测试，请检查模型配置或改选其他模型。")
 			fail(chainValidating, detail)
 			return
 		}
-		dir, err = controlDo[GenerationDirectory](ctx, client, http.MethodGet, "/api/generation", nil)
-		if err != nil {
+		if err = apiCl.ControlGeneration(ctx, &dir); err != nil {
 			fail(chainValidating, "刷新验证状态失败："+ControlUserError(err))
 			return
 		}
@@ -680,7 +707,7 @@ func (a *Controller) startOnboardingVerifyAndActivate() {
 
 		// 3. Synchronous activation + persist first-install receipt
 		actCtx, actCancel := context.WithTimeout(ctx, 25*time.Second)
-		err = client.request(actCtx, http.MethodPost, "/api/generation/activate", map[string]any{
+		err = apiCl.ControlActivateGeneration(actCtx, map[string]any{
 			"profile": saveResp.Result, "expected_revision": dir.Revision, "operation_id": integrationOperation(),
 		}, nil)
 		actCancel()
@@ -688,7 +715,8 @@ func (a *Controller) startOnboardingVerifyAndActivate() {
 			fail(chainActivating, "启用模型失败："+ControlUserError(err))
 			return
 		}
-		finalDir, readErr := controlDo[GenerationDirectory](ctx, client, http.MethodGet, "/api/generation", nil)
+		var finalDir GenerationDirectory
+		readErr := apiCl.ControlGeneration(ctx, &finalDir)
 		var reloaded *Config
 		if syncFirstInstall {
 			if activeRow, ok := finalDir.row(&saveResp.Result); ok && len(activeRow.Digest) == 64 {
@@ -920,7 +948,7 @@ func (a *Controller) onboardingStepConnectBody(c *ui.Context, tok *kitui.Tokens)
 		for _, r := range available {
 			row := r
 			name := connectionName(row.Kind)
-			version := firstNonEmptyText(row.HostVersion, s.HostVersions[row.Kind])
+			version := row.HostVersion
 			connected := onboardingConnectionConnected(row)
 			repair := needsHookRepair(row)
 			actionable := onboardingRowActionable(row)
@@ -1660,7 +1688,7 @@ func (a *Controller) pollFirstMemory(c *ui.Context) {
 	since := g.since
 	a.goTimeout(8*time.Second, func(ctx context.Context) func() {
 		var result api.FirstMemoryProgress
-		apiClient, err := newAppAPIClient(control)
+		apiClient, err := control.apiClient()
 		if err == nil {
 			result, err = apiClient.FirstMemoryProgress(ctx, since)
 		}
@@ -1744,7 +1772,7 @@ func (a *Controller) firstMemoryHint(p api.FirstMemoryProgress) (string, string)
 }
 
 func (a *Controller) openFirstMemory(p api.FirstMemoryProgress, source bool) {
-	if a.host.Router == nil || !a.guideProjectAvailable(p) {
+	if a.host.Shell.Router == nil || !a.guideProjectAvailable(p) {
 		a.firstMemory.message = "暂时无法打开，请重新核对项目。"
 		a.RefreshProjectDirectory()
 		return
@@ -1753,7 +1781,7 @@ func (a *Controller) openFirstMemory(p api.FirstMemoryProgress, source bool) {
 	if source {
 		target = shell.ItemTarget{ProjectID: p.ProjectID, DatasetID: p.DatasetID, Kind: "会话", ItemID: p.SessionID, ArchiveSession: true, AgentID: p.AgentID, UserID: p.UserID, FromOverview: true}
 	}
-	if err := a.host.Router.OpenItem(target); err != nil {
+	if err := a.host.Shell.Router.OpenItem(target); err != nil {
 		a.firstMemory.message = "这条记录暂时无法打开，请重新核对。"
 		return
 	}
@@ -1798,8 +1826,8 @@ func (a *Controller) ViewFirstMemoryGuide(c *ui.Context) {
 				kitui.SmallButton(c, tok, action, kitui.IconRefresh, a.RefreshConnections).Disabled(a.integrations.Loading || a.integrations.Busy)
 			} else if action != "" {
 				kitui.SmallButton(c, tok, action, nil, func() {
-					if a.host.Router != nil {
-						a.host.Router.NavigateSettings("Agent 连接")
+					if a.host.Shell.Router != nil {
+						a.host.Shell.Router.NavigateSettings("Agent 连接")
 					}
 				})
 			}

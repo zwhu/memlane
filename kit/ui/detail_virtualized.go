@@ -20,28 +20,24 @@ const (
 	detailTraceInlineLines   = 40
 )
 
-func ScrollStateFor(states *map[string]*mygoui.ScrollState, key string) *mygoui.ScrollState {
+func mapStateFor[T any](states *map[string]*T, key string) *T {
 	if *states == nil {
-		*states = map[string]*mygoui.ScrollState{}
+		*states = map[string]*T{}
 	}
-	scroll := (*states)[key]
-	if scroll == nil {
-		scroll = &mygoui.ScrollState{}
-		(*states)[key] = scroll
+	v := (*states)[key]
+	if v == nil {
+		v = new(T)
+		(*states)[key] = v
 	}
-	return scroll
+	return v
+}
+
+func ScrollStateFor(states *map[string]*mygoui.ScrollState, key string) *mygoui.ScrollState {
+	return mapStateFor(states, key)
 }
 
 func ListStateFor(states *map[string]*mygoui.ListState, key string) *mygoui.ListState {
-	if *states == nil {
-		*states = map[string]*mygoui.ListState{}
-	}
-	list := (*states)[key]
-	if list == nil {
-		list = &mygoui.ListState{}
-		(*states)[key] = list
-	}
-	return list
+	return mapStateFor(states, key)
 }
 
 func CountNewlinesUpTo(s string, limit int) int {
@@ -71,8 +67,7 @@ func SplitUTF8Chunk(s string, maxBytes int) []string {
 	out := make([]string, 0, len(s)/maxBytes+1)
 	for len(s) > 0 {
 		if len(s) <= maxBytes {
-			out = append(out, strings.Clone(s))
-			break
+			return append(out, strings.Clone(s))
 		}
 		cut := maxBytes
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
@@ -88,41 +83,37 @@ func SplitUTF8Chunk(s string, maxBytes int) []string {
 	return out
 }
 
-func parseFenceOpen(line string) (char byte, length int, ok bool) {
+func trimIndent3(line string) (string, bool) {
 	indent := 0
 	for indent < len(line) && indent < 3 && line[indent] == ' ' {
 		indent++
 	}
 	if indent < len(line) && line[indent] == '\t' {
+		return "", false
+	}
+	return line[indent:], true
+}
+
+func parseFenceOpen(line string) (byte, int, bool) {
+	rest, ok := trimIndent3(line)
+	if !ok || len(rest) < 3 || (rest[0] != '`' && rest[0] != '~') {
 		return 0, 0, false
 	}
-	rest := line[indent:]
-	if len(rest) < 3 || (rest[0] != '`' && rest[0] != '~') {
-		return 0, 0, false
-	}
-	ch := rest[0]
-	n := 0
+	ch, n := rest[0], 0
 	for n < len(rest) && rest[n] == ch {
 		n++
 	}
-	if n < 3 {
-		return 0, 0, false
-	}
-	if ch == '`' && strings.IndexByte(rest[n:], '`') >= 0 {
+	if n < 3 || (ch == '`' && strings.IndexByte(rest[n:], '`') >= 0) {
 		return 0, 0, false
 	}
 	return ch, n, true
 }
 
 func isFenceClose(line string, fenceChar byte, fenceLen int) bool {
-	indent := 0
-	for indent < len(line) && indent < 3 && line[indent] == ' ' {
-		indent++
-	}
-	if indent < len(line) && line[indent] == '\t' {
+	rest, ok := trimIndent3(line)
+	if !ok {
 		return false
 	}
-	rest := line[indent:]
 	n := 0
 	for n < len(rest) && rest[n] == fenceChar {
 		n++
@@ -130,28 +121,31 @@ func isFenceClose(line string, fenceChar byte, fenceLen int) bool {
 	if n < fenceLen {
 		return false
 	}
-	for i := n; i < len(rest); i++ {
-		if rest[i] != ' ' && rest[i] != '\t' {
-			return false
-		}
-	}
-	return true
+	return strings.Trim(rest[n:], " \t") == ""
 }
 
 func isATXHeading(line string) bool {
-	indent := 0
-	for indent < len(line) && indent < 3 && line[indent] == ' ' {
-		indent++
+	rest, _ := trimIndent3(line)
+	if rest == "" {
+		rest = strings.TrimLeft(line, " ")
 	}
-	rest := line[indent:]
 	n := 0
 	for n < len(rest) && n < 6 && rest[n] == '#' {
 		n++
 	}
-	if n == 0 {
-		return false
+	return n > 0 && (n == len(rest) || rest[n] == ' ' || rest[n] == '\t')
+}
+
+func forEachLine(src string, fn func(line string)) {
+	for pos := 0; pos < len(src); {
+		if nl := strings.IndexByte(src[pos:], '\n'); nl >= 0 {
+			fn(strings.TrimSuffix(src[pos:pos+nl], "\r"))
+			pos += nl + 1
+		} else {
+			fn(strings.TrimSuffix(src[pos:], "\r"))
+			break
+		}
 	}
-	return n == len(rest) || rest[n] == ' ' || rest[n] == '\t'
 }
 
 // SplitMarkdownChunks splits large Markdown text into renderable chunks without
@@ -162,12 +156,8 @@ func SplitMarkdownChunks(src string) []string {
 	}
 	var chunks []string
 	var buf strings.Builder
-	bufLines := 0
-	inFence := false
-	pendingFenceHeader := false
 	var fenceChar byte
-	fenceLen := 0
-	fenceHeader := ""
+	bufLines, fenceLen, inFence, pendingHeader, fenceHeader := 0, 0, false, false, ""
 
 	appendLine := func(line string) {
 		if buf.Len() > 0 {
@@ -190,41 +180,26 @@ func SplitMarkdownChunks(src string) []string {
 			chunks = append(chunks, buf.String())
 			buf.Reset()
 		}
-		bufLines = 0
-		pendingFenceHeader = true
+		bufLines, pendingHeader = 0, true
 	}
 
-	for pos := 0; pos < len(src); {
-		nl := strings.IndexByte(src[pos:], '\n')
-		var rawLine string
-		if nl >= 0 {
-			rawLine = src[pos : pos+nl]
-			pos += nl + 1
-		} else {
-			rawLine = src[pos:]
-			pos = len(src)
-		}
-		line := strings.TrimSuffix(rawLine, "\r")
-
+	forEachLine(src, func(line string) {
 		if inFence {
 			if isFenceClose(line, fenceChar, fenceLen) {
-				if pendingFenceHeader {
-					pendingFenceHeader = false
-					inFence = false
-					fenceHeader = ""
-					continue
+				if pendingHeader {
+					pendingHeader, inFence, fenceHeader = false, false, ""
+					return
 				}
 				appendLine(line)
-				inFence = false
-				fenceHeader = ""
+				inFence, fenceHeader = false, ""
 				if bufLines >= detailChunkTargetLines || buf.Len() >= detailChunkTargetBytes {
 					flushPlain()
 				}
-				continue
+				return
 			}
-			if pendingFenceHeader {
+			if pendingHeader {
 				appendLine(fenceHeader)
-				pendingFenceHeader = false
+				pendingHeader = false
 			}
 			if len(line) > detailChunkMaxBytes {
 				if bufLines > 1 {
@@ -237,58 +212,46 @@ func SplitMarkdownChunks(src string) []string {
 				for _, part := range SplitUTF8Chunk(line, detailChunkMaxBytes) {
 					chunks = append(chunks, fenceHeader+"\n"+part+"\n"+closeFence)
 				}
-				pendingFenceHeader = true
-				continue
+				pendingHeader = true
+				return
 			}
 			if bufLines > 1 && (bufLines >= detailCodeChunkMaxLines || buf.Len()+1+len(line) > detailChunkMaxBytes) {
 				flushOpenFence()
 				appendLine(fenceHeader)
-				pendingFenceHeader = false
+				pendingHeader = false
 			}
 			appendLine(line)
-			continue
+			return
 		}
-
 		if ch, flen, ok := parseFenceOpen(line); ok {
 			if buf.Len() > 0 && (bufLines >= detailChunkTargetLines || buf.Len() >= detailChunkTargetBytes) {
 				flushPlain()
 			}
-			inFence = true
-			pendingFenceHeader = false
-			fenceChar = ch
-			fenceLen = flen
-			fenceHeader = line
+			inFence, pendingHeader, fenceChar, fenceLen, fenceHeader = true, false, ch, flen, line
 			appendLine(line)
-			continue
+			return
 		}
-
 		if len(line) > detailChunkMaxBytes {
 			flushPlain()
-			for _, part := range SplitUTF8Chunk(line, detailChunkMaxBytes) {
-				chunks = append(chunks, part)
-			}
-			continue
+			chunks = append(chunks, SplitUTF8Chunk(line, detailChunkMaxBytes)...)
+			return
 		}
-
 		trimmed := strings.TrimSpace(line)
-		isBlank := trimmed == ""
-		isTable := strings.Contains(trimmed, "|")
+		isBlank, isTable := trimmed == "", strings.Contains(trimmed, "|")
 		if buf.Len() > 0 {
 			switch {
 			case isATXHeading(line) && bufLines >= 12 && !isTable:
 				flushPlain()
 			case isTable && bufLines < detailChunkMaxLines && buf.Len()+1+len(line) <= detailChunkMaxBytes:
-				// Keep consecutive Markdown table rows together until hard limit.
 			case bufLines >= detailChunkMaxLines || buf.Len()+1+len(line) > detailChunkMaxBytes:
 				flushPlain()
 			}
 		}
-
 		appendLine(line)
 		if isBlank && (bufLines >= detailChunkTargetLines || buf.Len() >= detailChunkTargetBytes) {
 			flushPlain()
 		}
-	}
+	})
 
 	if buf.Len() > 0 {
 		if inFence {
@@ -311,30 +274,19 @@ func AppendCodeFenceChunks(out *[]string, lang, content string) {
 	var buf strings.Builder
 	lines := 0
 	flush := func() {
-		if buf.Len() == 0 {
-			return
+		if buf.Len() > 0 {
+			*out = append(*out, "```"+lang+"\n"+buf.String()+"\n```")
+			buf.Reset()
+			lines = 0
 		}
-		*out = append(*out, "```"+lang+"\n"+buf.String()+"\n```")
-		buf.Reset()
-		lines = 0
 	}
-	for pos := 0; pos < len(content); {
-		nl := strings.IndexByte(content[pos:], '\n')
-		var line string
-		if nl >= 0 {
-			line = content[pos : pos+nl]
-			pos += nl + 1
-		} else {
-			line = content[pos:]
-			pos = len(content)
-		}
-		line = strings.TrimSuffix(line, "\r")
+	forEachLine(content, func(line string) {
 		if len(line) > detailChunkTargetBytes {
 			flush()
 			for _, part := range SplitUTF8Chunk(line, detailChunkTargetBytes) {
 				*out = append(*out, "```"+lang+"\n"+part+"\n```")
 			}
-			continue
+			return
 		}
 		if buf.Len() > 0 && (lines >= detailCodeChunkMaxLines || buf.Len()+1+len(line) > detailChunkMaxBytes) {
 			flush()
@@ -344,21 +296,15 @@ func AppendCodeFenceChunks(out *[]string, lang, content string) {
 		}
 		buf.WriteString(line)
 		lines++
-	}
+	})
 	flush()
 }
 
 func SplitJSONTraceChunks(paramsJSON, resultJSON []byte, errText string) []string {
-	params := string(paramsJSON)
-	result := string(resultJSON)
-	totalBytes := len(params) + len(result) + len(errText)
-	if totalBytes <= detailTraceInlineBytes {
-		totalLines := CountNewlinesUpTo(params, detailTraceInlineLines+1) +
-			CountNewlinesUpTo(result, detailTraceInlineLines+1) +
-			CountNewlinesUpTo(errText, detailTraceInlineLines+1)
-		if totalLines <= detailTraceInlineLines {
-			return []string{"```json\n" + params + "\n```\n\n```json\n" + result + "\n```\n\n" + errText}
-		}
+	params, result := string(paramsJSON), string(resultJSON)
+	if len(params)+len(result)+len(errText) <= detailTraceInlineBytes &&
+		CountNewlinesUpTo(params, detailTraceInlineLines+1)+CountNewlinesUpTo(result, detailTraceInlineLines+1)+CountNewlinesUpTo(errText, detailTraceInlineLines+1) <= detailTraceInlineLines {
+		return []string{"```json\n" + params + "\n```\n\n```json\n" + result + "\n```\n\n" + errText}
 	}
 	var chunks []string
 	AppendCodeFenceChunks(&chunks, "json", params)
@@ -396,11 +342,7 @@ func ResolveMarkdownChunks(src string, opts VirtualizedMarkdownOptions) []string
 
 func VirtualizedList(c *mygoui.Context, key string, listState *mygoui.ListState, scroll *mygoui.ScrollState, count int, keyFn func(int) any, renderRow func(mygoui.ListRow)) mygoui.Element {
 	listState.Key = keyFn
-	return mygoui.List(c.Key(key), listState, count).
-		TrackScroll(scroll).
-		Padding(Sp3, Sp10, Sp8, Sp10).Gap(0).
-		Grow(1).MinHeight(0).FillWidth().
-		Rows(renderRow)
+	return mygoui.List(c.Key(key), listState, count).TrackScroll(scroll).Padding(Sp3, Sp10, Sp8, Sp10).Gap(0).Grow(1).MinHeight(0).FillWidth().Rows(renderRow)
 }
 
 func MarkdownChunkRow(c *mygoui.Context, key, text string, mdOpts *markdown.Options, maxWidth, padBottom float32) mygoui.Element {
@@ -410,14 +352,12 @@ func MarkdownChunkRow(c *mygoui.Context, key, text string, mdOpts *markdown.Opti
 }
 
 func RenderVirtualizedMarkdownList(c *mygoui.Context, key string, listState *mygoui.ListState, scroll *mygoui.ScrollState, src string, opts VirtualizedMarkdownOptions) mygoui.Element {
-	chunks := ResolveMarkdownChunks(src, opts)
-	maxWidth := opts.MaxWidth
+	chunks, maxWidth := ResolveMarkdownChunks(src, opts), opts.MaxWidth
 	if maxWidth <= 0 {
 		maxWidth = ReaderMaxW
 	}
 	return VirtualizedList(c, key, listState, scroll, len(chunks), func(index int) any { return index }, func(row mygoui.ListRow) {
-		index := row.Index
-		padBottom := Sp2 + 2
+		index, padBottom := row.Index, Sp2+2
 		if index+1 == len(chunks) {
 			padBottom = 0
 		} else if IsFenceSplitBoundary(chunks[index], chunks[index+1]) {

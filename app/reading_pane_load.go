@@ -7,7 +7,6 @@ import (
 
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
-	"github.com/zwhu/memlane/app/settings"
 )
 
 func (a *App) load(s *pane) {
@@ -23,22 +22,19 @@ func (a *App) load(s *pane) {
 	if s.HomeAnchor != nil && len(s.History) == 0 {
 		if a.page == "通用知识" && s.HomeCategory != a.commonCategoryFilter() {
 			s.HomeAnchor = nil
-		}
-	}
-	if s.HomeAnchor != nil && len(s.History) == 0 {
-		if s.Offset == s.HomeOffset && (s.Selected == nil || s.Selected.Key() == s.HomeAnchor.Key()) {
+		} else if s.Offset == s.HomeOffset && (s.Selected == nil || s.Selected.Key() == s.HomeAnchor.Key()) {
 			a.locateOverviewItem(s, *s.HomeAnchor)
 			return
+		} else {
+			s.HomeAnchor = nil
 		}
-		s.HomeAnchor = nil
 	}
 	ctx, cancel, request, epoch, authEpoch := a.beginPaneLoad(s, 45*time.Second)
 	refreshing := s.Loaded
 	s.Loading, s.Error = true, ""
 	p, ok := a.current()
 	page, kind, offset, q := a.page, a.kind, s.Offset, s.Query
-	rawFeed := page == "知识" && isRawRecordKind(kind) && q == ""
-	category, commonPageIdx := a.commonCategoryFilter(), s.CommonPageIndex
+	rawFeed, category, commonPageIdx := page == "知识" && isRawRecordKind(kind) && q == "", a.commonCategoryFilter(), s.CommonPageIndex
 	var commonOpts api.KnowledgePageOptions
 	if commonPageIdx >= 0 && commonPageIdx < len(s.CommonNav) {
 		commonOpts = s.CommonNav[commonPageIdx]
@@ -46,8 +42,7 @@ func (a *App) load(s *pane) {
 		commonOpts = api.KnowledgePageOptions{Cursor: s.CommonCursors[commonPageIdx]}
 	}
 	commonOpts.RecallAgentID, commonOpts.RecallEventID = s.Knowledge.RecallAgentID, s.Knowledge.RecallEventID
-	recallStartedAt := a.overviewState.V2RecallStartedAt
-	filter := "原始材料"
+	recallStartedAt, filter := a.overviewState.V2RecallStartedAt, "原始材料"
 	if kind == "知识" {
 		filter = "知识"
 	}
@@ -64,7 +59,7 @@ func (a *App) load(s *pane) {
 		case q != "":
 			rows, err = client.search(ctx, []Project{p}, q, filter)
 			if page == "通用知识" {
-				filtered := []Item{}
+				filtered := rows[:0]
 				for _, row := range rows {
 					if row.CommonCategory != "" && (category == "" || row.CommonCategory == category) {
 						filtered = append(filtered, row)
@@ -82,18 +77,16 @@ func (a *App) load(s *pane) {
 				break
 			}
 			usedV2Common = true
-			v2Resp, v2Err := control.commonPage(ctx, p.Dataset, category, 30, commonOpts)
+			resp, v2Err := control.commonPage(ctx, p.Dataset, category, 30, commonOpts)
 			if v2Err != nil && isControlInvalidCursor(v2Err) && (commonOpts.Cursor != "" || commonOpts.AnchorDocID != "") {
 				v2CommonCursorReset = true
-				v2Resp, v2Err = control.commonPage(ctx, p.Dataset, category, 30, api.KnowledgePageOptions{
+				resp, v2Err = control.commonPage(ctx, p.Dataset, category, 30, api.KnowledgePageOptions{
 					RecallAgentID: commonOpts.RecallAgentID, RecallEventID: commonOpts.RecallEventID,
 				})
 			}
-			if v2Err == nil {
-				v2CommonNextCursor, v2CommonPrevCursor, v2CommonHasPrev, v2CommonTotal, more = v2Resp.NextCursor, v2Resp.PrevCursor, v2Resp.HasPrev, v2Resp.TotalFiltered, v2Resp.HasMore
-				rows = mapKnowledgePage(v2Resp.Items, recallStartedAt)
-			} else {
-				err = v2Err
+			if err = v2Err; err == nil {
+				v2CommonNextCursor, v2CommonPrevCursor, v2CommonHasPrev, v2CommonTotal, more = resp.NextCursor, resp.PrevCursor, resp.HasPrev, resp.TotalFiltered, resp.HasMore
+				rows = mapKnowledgePage(resp.Items, recallStartedAt)
 			}
 		case page == "知识" && isRawRecordKind(kind):
 			if !hasControl {
@@ -101,9 +94,8 @@ func (a *App) load(s *pane) {
 				break
 			}
 			usedV2Raw = true
-			if resp, readErr := control.rawPage(ctx, p.ID, kind, ""); readErr != nil {
-				err = readErr
-			} else {
+			var resp api.RawRecordsPage
+			if resp, err = control.rawPage(ctx, p.ID, kind, ""); err == nil {
 				rows, err = rawRecordsToItems(p.Dataset, resp)
 				more, rawCacheReady, v2RawNextCursor = resp.HasMore, true, resp.NextCursor
 			}
@@ -118,16 +110,16 @@ func (a *App) load(s *pane) {
 			}
 			s.Loading = false
 			if err != nil {
-				s.Error = settings.ControlUserError(err)
-				if readingUnavailable(err) {
-					a.InvalidateReading(p.Dataset)
-				} else if recall := s.RawRecall; recall != nil && !recall.UnavailableOnly && sessionMatchesRawRecall(recall, s.Selected) {
-					if s.Reading && s.readCancel != nil {
-						cancelPaneRead(s)
-						s.readRequest++
-						s.Reading = false
+				a.failPaneLoad(s, p.Dataset, err)
+				if !readingUnavailable(err) {
+					if recall := s.RawRecall; recall != nil && !recall.UnavailableOnly && sessionMatchesRawRecall(recall, s.Selected) {
+						if s.Reading && s.readCancel != nil {
+							cancelPaneRead(s)
+							s.readRequest++
+							s.Reading = false
+						}
+						withdrawRawRecallBody(s)
 					}
-					withdrawRawRecallBody(s)
 				}
 				return
 			}
@@ -137,11 +129,10 @@ func (a *App) load(s *pane) {
 			if s.SourceReturn != nil && sourceSession(s) && !containsReadingItem(rows, s.Selected.Key()) {
 				rows = append([]Item{*s.Selected}, rows...)
 			}
-			var recalledSession *Item
 			recall := s.RawRecall
 			initialRecallLoad := recall != nil && request == recall.InitialListRequest
-			if recall != nil && !recall.UnavailableOnly &&
-				(sessionMatchesRawRecall(recall, s.Selected) || (s.Selected == nil && recall.SessionID != "")) {
+			var recalledSession *Item
+			if recall != nil && !recall.UnavailableOnly && (sessionMatchesRawRecall(recall, s.Selected) || (s.Selected == nil && recall.SessionID != "")) {
 				for i := range rows {
 					if sessionMatchesRawRecall(recall, &rows[i]) && (s.Selected == nil || matchesSessionItem(*s.Selected, rows[i])) {
 						recalledSession = &rows[i]
@@ -173,7 +164,7 @@ func (a *App) load(s *pane) {
 				preserveResolvedReadingTitles(rows, s.Items)
 			}
 			a.withdrawChangedReadingBody(s, rows)
-			s.Items = rows
+			s.Items, s.More, s.Loaded = rows, more, true
 			if page == "通用知识" {
 				if v2CommonCursorReset || len(s.CommonNav) == 0 {
 					s.CommonNav, s.CommonCursors, s.CommonPageIndex, s.Offset = []api.KnowledgePageOptions{{}}, []string{""}, 0, 0
@@ -187,7 +178,6 @@ func (a *App) load(s *pane) {
 					a.motionRuns.rawList++
 				}
 			}
-			s.More, s.Loaded = more, true
 			if len(s.History) > 0 {
 				return
 			}
@@ -223,12 +213,9 @@ func (a *App) load(s *pane) {
 }
 
 func (a *App) appendRawRecords(s *pane) {
-	if s.Loading || !s.Loaded || !s.More {
-		return
-	}
 	p, ok := a.current()
 	control, hasControl := a.accessClient()
-	if s.RawAppending || s.RawNextCursor == "" || a.Update == nil || !ok || !hasControl || p.ID == "" {
+	if s.Loading || !s.Loaded || !s.More || s.RawAppending || s.RawNextCursor == "" || a.Update == nil || !ok || !hasControl || p.ID == "" {
 		return
 	}
 	s.RawAppending = true
@@ -252,10 +239,7 @@ func (a *App) appendRawRecords(s *pane) {
 					a.load(s)
 					return
 				}
-				s.Error = settings.ControlUserError(err)
-				if readingUnavailable(err) {
-					a.InvalidateReading(p.Dataset)
-				}
+				a.failPaneLoad(s, p.Dataset, err)
 				return
 			}
 			s.Items = reading.AppendDistinct(s.Items, mapped, Item.Key)

@@ -13,13 +13,16 @@ import (
 
 type readingKey struct{ Identity, Dataset, ID, Version string }
 
-func readingIdentityPair(c Client) (full, base string, err error) {
+func readingIdentityPair(c Client) (string, string, error) {
 	return settings.ReadingIdentityPair(c.Config, c.PolicyRevision)
 }
-
 func readingIdentity(c Client) (string, error) {
 	full, _, err := readingIdentityPair(c)
 	return full, err
+}
+func (a *App) readingGeneration(s *pane) string { return fmt.Sprintf("%d/%d", a.epoch, s.request) }
+func (a *App) syncReadingIdentity() bool {
+	return a.applyReadingIdentity(readingIdentityPair(a.Client))
 }
 
 func keyForReading(identity string, i Item, catalogGeneration string) readingKey {
@@ -51,14 +54,11 @@ func readDocumentItem(ctx context.Context, client Client, i Item) (Item, error) 
 	return result, nil
 }
 
-func (a *App) readingGeneration(s *pane) string { return fmt.Sprintf("%d/%d", a.epoch, s.request) }
-
 func (a *App) SetReadingPolicyRevision(revision string) {
-	if a.Client.PolicyRevision == revision {
-		return
+	if a.Client.PolicyRevision != revision {
+		a.Client.PolicyRevision = revision
+		a.syncReadingIdentity()
 	}
-	a.Client.PolicyRevision = revision
-	a.syncReadingIdentity()
 }
 
 func (a *App) handleReadingFailure(i Item, err error) {
@@ -66,8 +66,7 @@ func (a *App) handleReadingFailure(i Item, err error) {
 		return
 	}
 	a.withdrawCommonEditor(i.Dataset)
-	status, ok := httpStatusCode(err)
-	if (ok && status == 401) || strings.Contains(err.Error(), "identity changed") || strings.Contains(err.Error(), "credential unavailable") {
+	if status, ok := httpStatusCode(err); (ok && status == 401) || strings.Contains(err.Error(), "identity changed") || strings.Contains(err.Error(), "credential unavailable") {
 		appShellAdapter{a}.InvalidateReading()
 		return
 	}
@@ -76,9 +75,7 @@ func (a *App) handleReadingFailure(i Item, err error) {
 
 func (a *App) cachedBaseReadingIdentity() string {
 	endpointURL, tokenFile, _ := settings.EffectiveReadingEndpoint(a.Client.Config)
-	if a.baseReadingIdentity != "" &&
-		a.baseIdentityURL == endpointURL &&
-		a.baseIdentityTokenFile == tokenFile {
+	if a.baseReadingIdentity != "" && a.baseIdentityURL == endpointURL && a.baseIdentityTokenFile == tokenFile {
 		return a.baseReadingIdentity
 	}
 	_, base, err := readingIdentityPair(a.Client)
@@ -89,15 +86,13 @@ func (a *App) cachedBaseReadingIdentity() string {
 	return base
 }
 
-// Poll token changes on the existing view cadence without statting token files in View.
 func (a *App) pollViewReadingIdentity(now time.Time) {
 	_, tokenFile, usingControl := settings.EffectiveReadingEndpoint(a.Client.Config)
 	if a.Update == nil || (!usingControl && tokenFile == "") || now.Before(a.nextViewIdentityCheck) {
 		return
 	}
 	a.nextViewIdentityCheck = now.Add(2 * time.Second)
-	client, update := a.Client, a.Update
-	adapter := appShellAdapter{app: a}
+	client, update, adapter := a.Client, a.Update, appShellAdapter{app: a}
 	fence, activation := shell.CaptureFence(adapter), a.windowActivation
 	go func() {
 		full, base, err := readingIdentityPair(client)
@@ -115,14 +110,9 @@ func (a *App) pollViewReadingIdentity(now time.Time) {
 	}()
 }
 
-func (a *App) syncReadingIdentity() bool {
-	return a.applyReadingIdentity(readingIdentityPair(a.Client))
-}
-
 func (a *App) applyReadingIdentity(identity, base string, err error) bool {
 	if err != nil {
-		identity = "unavailable"
-		base = ""
+		identity, base = "unavailable", ""
 	}
 	endpointURL, tokenFile, _ := settings.EffectiveReadingEndpoint(a.Client.Config)
 	a.updateBaseReadingIdentity(base, endpointURL, tokenFile)
@@ -134,11 +124,8 @@ func (a *App) applyReadingIdentity(identity, base string, err error) bool {
 		a.readingIdentity = identity
 		a.epoch++
 		for _, s := range a.panes {
-			if s.cancel != nil {
-				s.cancel()
-			}
-			s.Loading = false
-			s.Loaded = false
+			cancelPaneLoad(s)
+			s.Loading, s.Loaded = false, false
 		}
 		a.InvalidateReading("")
 		return false
@@ -146,8 +133,6 @@ func (a *App) applyReadingIdentity(identity, base string, err error) bool {
 	return err == nil
 }
 
-// Keep presentation metadata for an explicitly unchanged content revision while
-// title hydration runs. Never carry raw bodies or unknown document revisions.
 func preserveResolvedReadingTitles(rows, previous []Item) {
 	old := make(map[string]Item, len(previous))
 	for _, item := range previous {
@@ -160,15 +145,11 @@ func preserveResolvedReadingTitles(rows, previous []Item) {
 		if !ok {
 			continue
 		}
-		same := false
-		if row.Document != nil && before.Document != nil && (row.Document.ContentHash != "" || row.Document.Updated != "") {
-			same = keyForReading("", row, "") == keyForReading("", before, "") && readableDocumentTitle(*row.Document) == ""
-		} else if row.Session != nil && before.Session != nil {
-			same = row.Session.Updated != "" && row.Session.Updated == before.Session.Updated
-		}
+		same := (row.Document != nil && before.Document != nil && (row.Document.ContentHash != "" || row.Document.Updated != "") &&
+			keyForReading("", row, "") == keyForReading("", before, "") && readableDocumentTitle(*row.Document) == "") ||
+			(row.Session != nil && before.Session != nil && row.Session.Updated != "" && row.Session.Updated == before.Session.Updated)
 		if same {
-			rows[n].Title, rows[n].SessionSummary = before.Title, before.SessionSummary
-			rows[n].ReadingState = before.ReadingState
+			rows[n].Title, rows[n].SessionSummary, rows[n].ReadingState = before.Title, before.SessionSummary, before.ReadingState
 		}
 	}
 }
@@ -179,14 +160,12 @@ func (a *App) withdrawChangedReadingBody(s *pane, rows []Item) {
 		return
 	}
 	for _, row := range rows {
-		if row.Document == nil || row.Key() != selected.Key() {
-			continue
+		if row.Document != nil && row.Key() == selected.Key() {
+			if reading.BodyVersionChanged(selected.Document.ContentHash, row.Document.ContentHash, selected.Document.Updated, row.Document.Updated) {
+				a.unavailableReadingItem(*selected)
+				a.selectReadingItem(s, row, false)
+			}
+			return
 		}
-		old, next := selected.Document, row.Document
-		if reading.BodyVersionChanged(old.ContentHash, next.ContentHash, old.Updated, next.Updated) {
-			a.unavailableReadingItem(*selected)
-			a.selectReadingItem(s, row, false)
-		}
-		return
 	}
 }

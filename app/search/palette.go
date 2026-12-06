@@ -2,10 +2,11 @@ package search
 
 import (
 	"fmt"
+	"strings"
+
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/shell"
 	kitui "github.com/zwhu/memlane/kit/ui"
-	"strings"
 )
 
 func markBackground(tok *kitui.Tokens) ui.Color {
@@ -33,8 +34,7 @@ func highlightInlineMarkdown(c *ui.Context, tok *kitui.Tokens, raw, query string
 	if len(baseSpans) == 0 {
 		baseSpans = []ui.Span{{Text: preview}}
 	}
-	markBg := markBackground(tok)
-	out := make([]ui.Span, 0, len(baseSpans)+4)
+	markBg, out := markBackground(tok), make([]ui.Span, 0, len(baseSpans)+4)
 	for _, sp := range baseSpans {
 		out = append(out, HighlightSpans(sp, terms, markBg)...)
 	}
@@ -42,276 +42,216 @@ func highlightInlineMarkdown(c *ui.Context, tok *kitui.Tokens, raw, query string
 }
 
 func scopeChip(c *ui.Context, tok *kitui.Tokens, key, label, text string, active bool, onClick func()) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(label).Tooltip(text).
-		Cursor(ui.CursorPointer).Height(26).MaxWidth(210).Padding(0, kitui.Sp2).Gap(8).
-		Radius(kitui.Radius).AlignItems(ui.Center).Shrink(0)
-	borderCol := tok.BorderStrong
-	bgNormal := ui.Transparent
-	fgCol := tok.Text2
-	weight := 400
-	ico := kitui.IconFolder
+	b := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(label).Tooltip(text).Cursor(ui.CursorPointer).
+		Height(26).MaxWidth(210).Padding(0, kitui.Sp2).Gap(8).Radius(kitui.Radius).AlignItems(ui.Center).Shrink(0)
+	borderCol, bgNormal, fgCol, weight, ico := tok.BorderStrong, ui.Transparent, tok.Text2, 400, kitui.IconFolder
 	if active {
-		borderCol = tok.Accent
-		bgNormal = tok.AccentSoft
-		fgCol = tok.Accent
-		weight = 500
-		ico = kitui.SolidSVG(tok.AccentHex, kitui.PathFolder)
+		borderCol, bgNormal, fgCol, weight, ico = tok.Accent, tok.AccentSoft, tok.Accent, 500, kitui.SolidSVG(tok.AccentHex, kitui.PathFolder)
 	}
 	b.Border(1, borderCol).Background(kitui.HoverColor(b, key+"-bg", bgNormal, tok.Hover))
 	kitui.ButtonPress(b, 0.97)
-	b.Children(func() {
+	return b.Children(func() {
 		ui.Icon(c, ico).FontSize(13).TextColor(fgCol).Shrink(0)
 		ui.Text(c, text).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(weight).TextColor(fgCol).SingleLine().MinWidth(0)
 	}).OnClick(onClick)
-	return b
 }
 
 func KeyboardHint(c *ui.Context, tok *kitui.Tokens, keycap, desc string) {
 	ui.Row(c).AlignItems(ui.Center).Gap(kitui.Sp1).Shrink(0).Children(func() {
-		ui.Row(c).MinWidth(20).Height(20).Padding(0, kitui.Sp1).Radius(kitui.RadiusSmall).
-			Background(tok.Fill2).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-			ui.Text(c, keycap).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(500).
-				TextColor(tok.Text2).SingleLine()
+		ui.Row(c).MinWidth(20).Height(20).Padding(0, kitui.Sp1).Radius(kitui.RadiusSmall).Background(tok.Fill2).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+			ui.Text(c, keycap).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(500).TextColor(tok.Text2).SingleLine()
 		})
 		ui.Text(c, desc).Font(kitui.FontUI).FontSize(kitui.FSCaption).TextColor(tok.Text3).SingleLine()
 	})
 }
 
-func scrimBg(tok *kitui.Tokens) ui.Color {
-	return tok.Backdrop
-}
-
 func (a *Controller) RenderDialog(c *ui.Context) {
-	tok := a.tokens(c)
-	s := a.State
+	tok, s := a.tokens(c), a.State
 	if !s.Open {
 		return
 	}
 	w, h := c.Size()
-	rows := a.VisibleRows()
-	signature := a.Signature()
+	rows, signature := a.VisibleRows(), a.Signature()
 	if len(rows) > 0 && s.Selection >= len(rows) {
 		s.Selection = 0
 	}
-	panelW := min(float32(640), max(0, w-64))
-	topInset := float32(120)
+	panelW, topInset := min(float32(640), max(0, w-64)), float32(120)
 	if h < 500 {
 		topInset = max(float32(24), (h-360)/2)
 	}
 	panelH := min(float32(540), max(0, h-topInset-40))
 	panel := ui.DialogBase(c.Key("unified-search-modal"), &s.Open, func(backdrop, panel ui.Element) {
-		backdrop.Background(scrimBg(tok)).Justify(ui.Start).AlignItems(ui.Center).Padding(topInset, 0, 0, 0)
-		panel.Width(panelW).Height(panelH).Padding(0).Gap(0).
-			Background(tok.BgElevated).Radius(kitui.RadiusDialog).Border(1, tok.Border).
-			Shadow(0, 12, 32, 0, tok.ShadowLift).
-			Label("搜索记忆与原始记录弹框").Transition(kitui.DialogTransition()).
-			Children(func() {
-				// 1. Input bar (52px)
-				ui.Row(c).Height(52).Shrink(0).Padding(0, kitui.Sp4).Gap(kitui.Sp3).AlignItems(ui.Center).
-					BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-					ui.Icon(c, kitui.IconSearch).FontSize(18).TextColor(tok.Text3).Shrink(0)
-					input := ui.TextInput(c.Key("unified-query"), &s.Query).
-						Label("搜索关键词").Placeholder("搜索记忆与原始记录…").
-						Grow(1).MinWidth(0).FontSize(kitui.FSHeading).
-						Background(ui.Transparent).BorderWidth(0).
-						OnSubmit(a.SubmitOrOpen)
-					if input.Changed() {
-						s.HistoryDirty = true
+		backdrop.Background(tok.Backdrop).Justify(ui.Start).AlignItems(ui.Center).Padding(topInset, 0, 0, 0)
+		panel.Width(panelW).Height(panelH).Padding(0).Gap(0).Background(tok.BgElevated).Radius(kitui.RadiusDialog).
+			Border(1, tok.Border).Shadow(0, 12, 32, 0, tok.ShadowLift).Label("搜索记忆与原始记录弹框").Transition(kitui.DialogTransition()).Children(func() {
+			// 1. Input bar (52px)
+			ui.Row(c).Height(52).Shrink(0).Padding(0, kitui.Sp4).Gap(kitui.Sp3).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
+				ui.Icon(c, kitui.IconSearch).FontSize(18).TextColor(tok.Text3).Shrink(0)
+				input := ui.TextInput(c.Key("unified-query"), &s.Query).Label("搜索关键词").Placeholder("搜索记忆与原始记录…").
+					Grow(1).MinWidth(0).FontSize(kitui.FSHeading).Background(ui.Transparent).BorderWidth(0).OnSubmit(a.SubmitOrOpen)
+				if input.Changed() {
+					s.HistoryDirty = true
+					a.CancelChanged()
+				}
+				if s.Focus {
+					input.Focus()
+					s.Focus = false
+				}
+				if s.Query != "" {
+					clearBtn := ui.ButtonBase(c.Key("cmdk-clear")).Role(ui.RoleButton).Label("清空关键词").Tooltip("清空关键词").Cursor(ui.CursorPointer).
+						Height(22).Padding(0, 8).Radius(kitui.RadiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+					clearBtn.Background(kitui.HoverColor(clearBtn, "cmdk-clear-bg", tok.Fill1, tok.Hover))
+					kitui.ButtonPress(clearBtn, 0.96)
+					clearBtn.Children(func() {
+						ui.Text(c, "清空").Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(500).TextColor(tok.Text2).SingleLine()
+					}).OnClick(func() {
+						s.Query, s.HistoryDirty, s.Focus = "", false, true
 						a.CancelChanged()
-					}
-					if s.Focus {
-						input.Focus()
-						s.Focus = false
-					}
-					if s.Query != "" {
-						clearBtn := ui.ButtonBase(c.Key("cmdk-clear")).Role(ui.RoleButton).Label("清空关键词").Tooltip("清空关键词").
-							Cursor(ui.CursorPointer).Height(22).Padding(0, 8).Radius(kitui.RadiusSmall).BorderWidth(0).
-							AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
-						clearBtn.Background(kitui.HoverColor(clearBtn, "cmdk-clear-bg", tok.Fill1, tok.Hover))
-						kitui.ButtonPress(clearBtn, 0.96)
-						clearBtn.Children(func() {
-							ui.Text(c, "清空").Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(500).TextColor(tok.Text2).SingleLine()
-						}).OnClick(func() {
-							s.Query = ""
-							s.HistoryDirty = false
-							s.Focus = true
-							a.CancelChanged()
-							a.Submit()
-						})
-					}
-					kitui.SmallIconAction(c, tok, "关闭搜索", kitui.IconClose, a.Close)
-				})
-
-				// Filters and match statistics.
-				ui.Row(c).Shrink(0).Padding(kitui.Sp2, kitui.Sp4).Gap(kitui.Sp2).AlignItems(ui.Center).
-					BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-					labels := []string{"全部", "知识", "原始记录"}
-					displayLabels := []string{"全部", "记忆", "原始记录"}
-					selected := 0
-					for n, label := range labels {
-						if s.Type == label {
-							selected = n
-						}
-					}
-					kitui.Segmented(c, tok, "cmdk-scope-seg", "搜索内容类型", &selected, displayLabels, func() {
-						a.SetType(labels[selected])
-					})
-					if proj, ok := a.targetProject(); ok {
-						active := s.Scope == proj.ID
-						scopeChip(c, tok, "cmdk-proj-chip", "仅当前项目", "仅当前项目 · "+proj.Name, active, func() {
-							a.ToggleCurrentProject(proj.ID)
-						})
-					}
-					ui.Spacer(c)
-					q := strings.TrimSpace(s.Query)
-					switch {
-					case s.Loading && len(rows) > 0:
-						kitui.Text(c, tok, "正在补充语义与全文结果…", kitui.RoleMeta).FontFeatures("tnum").SingleLine()
-					case s.Loading:
-						kitui.Text(c, tok, "搜索中…", kitui.RoleMeta).FontFeatures("tnum").SingleLine()
-					case q != "" && s.Loaded && s.Submitted == signature:
-						keywords := 0
-						for _, row := range rows {
-							if row.SearchMatch == "关键词匹配" {
-								keywords++
-							}
-						}
-						kitui.Text(c, tok, fmt.Sprintf("关键词匹配 %d · 语义相关 %d", keywords, len(rows)-keywords), kitui.RoleMeta).FontFeatures("tnum").SingleLine()
-					case q == "" && s.Loaded && s.Submitted == signature:
-						kitui.Text(c, tok, fmt.Sprintf("最近 %d 项", len(rows)), kitui.RoleMeta).FontFeatures("tnum").SingleLine()
-					}
-				})
-
-				// 3. Error bar
-				if s.Error != "" {
-					ui.Row(c).Shrink(0).Padding(kitui.Sp2, kitui.Sp4).Gap(kitui.Sp3).AlignItems(ui.Center).
-						Background(DangerSoftBg(tok)).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-						kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger).MaxLines(2).Grow(1).MinWidth(0)
-						kitui.OutlineButton(c, tok, "重试", nil, a.Retry).Disabled(s.Loading)
+						a.Submit()
 					})
 				}
+				kitui.SmallIconAction(c, tok, "关闭搜索", kitui.IconClose, a.Close)
+			})
 
-				// 4. Result list with paint-only spring selection indicator
-				var ind ui.Element
-				var activeRow ui.Element
-				var listCol ui.Element
-				hasList := false
-				scroll := ui.Scroll(c.Key("unified-results")).Grow(1).MinHeight(0).TrackScroll(&s.Scroll).Padding(kitui.Sp2)
-				scroll.Children(func() {
-					if s.Loading && len(rows) == 0 {
-						ui.Column(c).FillWidth().Padding(kitui.Sp2).Label("搜索中…").Children(func() {
-							kitui.SkeletonGroup(c, tok, 4, 2, true, false)
-						})
-						return
-					}
-					if len(rows) == 0 {
-						if s.Error != "" {
-							return
-						}
-						q := strings.TrimSpace(s.Query)
-						message := "没有找到结果"
-						if q != "" && s.Submitted != signature {
-							message = "按回车开始搜索"
-						} else if q == "" {
-							message = "暂无最近记忆或原始记录"
-						}
-						kitui.EmptyState(c, tok, "cmdk-empty", message, "")
-						return
-					}
-					hasList = true
-					listCol = ui.Column(c.Key("cmdk-list-host")).FillWidth().MinWidth(0)
-					listCol.Children(func() {
-						// Normal-flow 0x0 layer paints strictly behind result rows.
-						ui.Box(c.Key("cmdk-sel-bg")).Size(0, 0).Shrink(0).PassThrough().Children(func() {
-							ind = ui.Box(c.Key("cmdk-sel-ind")).Width(max(float32(0), panelW-2*kitui.Sp2)).Height(62).
-								Radius(kitui.Radius).Background(tok.AccentSoft).PassThrough()
-						})
-						group := ""
-						q := strings.TrimSpace(s.Query)
-						for n, row := range rows {
-							i, index := row, n
-							kind := "原始记录"
-							if isKnowledge(i) {
-								kind = "记忆"
-							}
-							if kind != group {
-								title := kind
-								if q == "" {
-									title = "最近" + kind
-								}
-								topPad := kitui.Sp2
-								if group == "" {
-									topPad = kitui.Sp1
-								}
-								ui.Text(c, title).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(600).
-									TextColor(tok.Text3).Padding(topPad, kitui.Sp2, kitui.Sp1, kitui.Sp2)
-								group = kind
-							}
-							selected := s.KeyboardSelection && s.Selection == index
-							el := a.cmdkResultRow(c, tok, i, index, q, selected, s.Submitted != signature || i.ReadingState == "unavailable")
-							if selected {
-								activeRow = el
-								if s.Reveal {
-									el.ScrollIntoView()
-								}
-							}
-						}
-					})
-				})
-				if hasList {
-					hostBox := listCol.Bounds()
-					rowBox := activeRow.Bounds()
-					hasActive := s.KeyboardSelection && rowBox.H > 0 && hostBox.W > 0
-					targetY := s.lastSelIndY
-					fade := float32(1)
-					if hasActive {
-						targetY = rowBox.Y - hostBox.Y
-						s.lastSelIndY = targetY
-						fade = 0
-						ind.Width(rowBox.W).Height(rowBox.H)
-					}
-					if a.Theme != nil && a.Theme.ReduceMotion() || c.Preferences().ReduceMotion {
-						ind.Transform(ui.Translation(0, targetY)).Opacity(1 - fade)
-					} else {
-						ind.AnimatePose(ui.Pose{Y: targetY, Scale: 1, Fade: fade}, kitui.Snappy)
+			// 2. Filters and match statistics
+			ui.Row(c).Shrink(0).Padding(kitui.Sp2, kitui.Sp4).Gap(kitui.Sp2).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
+				labels, selected := []string{"全部", "知识", "原始记录"}, 0
+				for n, label := range labels {
+					if s.Type == label {
+						selected = n
 					}
 				}
-				s.Reveal = false
+				kitui.Segmented(c, tok, "cmdk-scope-seg", "搜索内容类型", &selected, []string{"全部", "记忆", "原始记录"}, func() { a.SetType(labels[selected]) })
+				if proj, ok := a.targetProject(); ok {
+					scopeChip(c, tok, "cmdk-proj-chip", "仅当前项目", "仅当前项目 · "+proj.Name, s.Scope == proj.ID, func() { a.ToggleCurrentProject(proj.ID) })
+				}
+				ui.Spacer(c)
+				q := strings.TrimSpace(s.Query)
+				stat := ""
+				switch {
+				case s.Loading && len(rows) > 0:
+					stat = "正在补充语义与全文结果…"
+				case s.Loading:
+					stat = "搜索中…"
+				case q != "" && s.Loaded && s.Submitted == signature:
+					kw := 0
+					for _, row := range rows {
+						if row.SearchMatch == "关键词匹配" {
+							kw++
+						}
+					}
+					stat = fmt.Sprintf("关键词匹配 %d · 语义相关 %d", kw, len(rows)-kw)
+				case q == "" && s.Loaded && s.Submitted == signature:
+					stat = fmt.Sprintf("最近 %d 项", len(rows))
+				}
+				if stat != "" {
+					kitui.Text(c, tok, stat, kitui.RoleMeta).FontFeatures("tnum").SingleLine()
+				}
+			})
 
-				// 5. Footer shortcut hint bar (38px)
-				ui.Row(c).Height(38).Shrink(0).Padding(0, kitui.Sp4).Gap(kitui.Sp4).AlignItems(ui.Center).
-					BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
-					KeyboardHint(c, tok, "↑↓", "选择")
-					KeyboardHint(c, tok, "↵", "打开")
-					KeyboardHint(c, tok, "Esc", "关闭")
-					ui.Spacer(c)
-					if !s.Loading && len(rows) > 0 {
-						kitui.Text(c, tok, fmt.Sprintf("共 %d 项", len(rows)), kitui.RoleMeta).FontFeatures("tnum").SingleLine()
+			// 3. Error bar
+			if s.Error != "" {
+				ui.Row(c).Shrink(0).Padding(kitui.Sp2, kitui.Sp4).Gap(kitui.Sp3).AlignItems(ui.Center).Background(DangerSoftBg(tok)).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
+					kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger).MaxLines(2).Grow(1).MinWidth(0)
+					kitui.OutlineButton(c, tok, "重试", nil, a.Retry).Disabled(s.Loading)
+				})
+			}
+
+			// 4. Result list with spring selection indicator
+			var ind, activeRow, listCol ui.Element
+			hasList := false
+			ui.Scroll(c.Key("unified-results")).Grow(1).MinHeight(0).TrackScroll(&s.Scroll).Padding(kitui.Sp2).Children(func() {
+				if s.Loading && len(rows) == 0 {
+					ui.Column(c).FillWidth().Padding(kitui.Sp2).Label("搜索中…").Children(func() { kitui.SkeletonGroup(c, tok, 4, 2, true, false) })
+					return
+				}
+				if len(rows) == 0 {
+					if s.Error != "" {
+						return
+					}
+					q, msg := strings.TrimSpace(s.Query), "没有找到结果"
+					if q != "" && s.Submitted != signature {
+						msg = "按回车开始搜索"
+					} else if q == "" {
+						msg = "暂无最近记忆或原始记录"
+					}
+					kitui.EmptyState(c, tok, "cmdk-empty", msg, "")
+					return
+				}
+				hasList = true
+				listCol = ui.Column(c.Key("cmdk-list-host")).FillWidth().MinWidth(0)
+				listCol.Children(func() {
+					ui.Box(c.Key("cmdk-sel-bg")).Size(0, 0).Shrink(0).PassThrough().Children(func() {
+						ind = ui.Box(c.Key("cmdk-sel-ind")).Width(max(float32(0), panelW-2*kitui.Sp2)).Height(62).Radius(kitui.Radius).Background(tok.AccentSoft).PassThrough()
+					})
+					group, q := "", strings.TrimSpace(s.Query)
+					for n, row := range rows {
+						kind := "原始记录"
+						if isKnowledge(row) {
+							kind = "记忆"
+						}
+						if kind != group {
+							title, topPad := kind, kitui.Sp2
+							if q == "" {
+								title = "最近" + kind
+							}
+							if group == "" {
+								topPad = kitui.Sp1
+							}
+							ui.Text(c, title).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(600).TextColor(tok.Text3).Padding(topPad, kitui.Sp2, kitui.Sp1, kitui.Sp2)
+							group = kind
+						}
+						selected := s.KeyboardSelection && s.Selection == n
+						el := a.cmdkResultRow(c, tok, row, n, q, selected, s.Submitted != signature || row.ReadingState == "unavailable")
+						if selected {
+							activeRow = el
+							if s.Reveal {
+								el.ScrollIntoView()
+							}
+						}
 					}
 				})
 			})
+			if hasList {
+				active := activeRow
+				if !s.KeyboardSelection {
+					active = ui.Element{}
+				}
+				kitui.SyncSpringIndicator(c, ind, listCol, active, &s.lastSelIndY, kitui.SpringIndicatorOptions{MatchWidth: true, ReduceMotion: a.Shell.ReduceMotion()})
+			}
+			s.Reveal = false
+
+			// 5. Footer shortcut hint bar
+			ui.Row(c).Height(38).Shrink(0).Padding(0, kitui.Sp4).Gap(kitui.Sp4).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
+				KeyboardHint(c, tok, "↑↓", "选择")
+				KeyboardHint(c, tok, "↵", "打开")
+				KeyboardHint(c, tok, "Esc", "关闭")
+				ui.Spacer(c)
+				if !s.Loading && len(rows) > 0 {
+					kitui.Text(c, tok, fmt.Sprintf("共 %d 项", len(rows)), kitui.RoleMeta).FontFeatures("tnum").SingleLine()
+				}
+			})
+		})
 	})
 
-	// Overlay-level shortcuts keep ↑↓ working even after clicking
-	// segmented tabs or the project-only scope chip.
-	if s.Open {
-		if panel.OverlayShortcut(0, ui.KeyDown) && len(rows) > 0 {
+	if s.Open && len(rows) > 0 {
+		step := func(delta int) {
 			if !s.KeyboardSelection {
-				s.Selection = 0
+				if delta > 0 {
+					s.Selection = 0
+				} else {
+					s.Selection = len(rows) - 1
+				}
 			} else {
-				s.Selection = (s.Selection + 1) % len(rows)
+				s.Selection = (s.Selection + delta + len(rows)) % len(rows)
 			}
-			s.KeyboardSelection = true
-			s.Reveal = true
+			s.KeyboardSelection, s.Reveal = true, true
 		}
-		if panel.OverlayShortcut(0, ui.KeyUp) && len(rows) > 0 {
-			if !s.KeyboardSelection {
-				s.Selection = len(rows) - 1
-			} else {
-				s.Selection = (s.Selection + len(rows) - 1) % len(rows)
-			}
-			s.KeyboardSelection = true
-			s.Reveal = true
+		if panel.OverlayShortcut(0, ui.KeyDown) {
+			step(1)
+		}
+		if panel.OverlayShortcut(0, ui.KeyUp) {
+			step(-1)
 		}
 	}
 	if !s.Open {
@@ -320,23 +260,18 @@ func (a *Controller) RenderDialog(c *ui.Context) {
 }
 
 func (a *Controller) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row Item, index int, query string, selected, disabled bool) ui.Element {
-	title, preview := row.Title, row.Preview
+	title, preview := resultText(row, query)
 	if a.ItemText != nil {
 		title, preview = a.ItemText(row, query)
-	} else {
-		title, preview = resultText(row, query)
 	}
-
-	b := ui.ButtonBase(c.Key("search-hit-"+itemKey(row))).Role(ui.RoleButton).Cursor(ui.CursorPointer).
-		Label(title).FillWidth().MinWidth(0).Justify(ui.Start).AlignItems(ui.Start).
-		Padding(9, kitui.Sp3).BorderWidth(0).Radius(kitui.Radius).Gap(kitui.Sp3).Disabled(disabled)
+	b := ui.ButtonBase(c.Key("search-hit-"+itemKey(row))).Role(ui.RoleButton).Cursor(ui.CursorPointer).Label(title).
+		FillWidth().MinWidth(0).Justify(ui.Start).AlignItems(ui.Start).Padding(9, kitui.Sp3).BorderWidth(0).Radius(kitui.Radius).Gap(kitui.Sp3).Disabled(disabled)
 	if selected {
 		b.Background(ui.Transparent)
 	} else {
 		b.Background(kitui.HoverColor(b, "cmdk-row-bg", ui.Transparent, tok.Hover))
 	}
 	kitui.ButtonPress(b, 0.99)
-
 	tip := title
 	if preview != "" {
 		tip += "\n\n" + preview
@@ -344,9 +279,7 @@ func (a *Controller) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row Item, i
 	if v := []rune(tip); len(v) > 800 {
 		tip = string(v[:800]) + "…"
 	}
-	b.Tooltip(tip)
-
-	b.Children(func() {
+	return b.Tooltip(tip).Children(func() {
 		ui.Box(c).Margin(4, 0, 0, 0).Shrink(0).Children(func() {
 			if a.RenderIcon != nil {
 				a.RenderIcon(c, row)
@@ -360,7 +293,6 @@ func (a *Controller) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row Item, i
 				displayBody = title + " — " + preview
 			}
 			highlightInlineMarkdown(c, tok, displayBody, query, kitui.FSBody, 400, 1.5, tok.Text1).MaxLines(2)
-
 			ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 				if a.ProjectName != nil {
 					if name := a.ProjectName(row.Dataset); name != "" {
@@ -381,18 +313,13 @@ func (a *Controller) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row Item, i
 				ui.Text(c, date).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
 			})
 		})
-	}).OnClick(func() {
-		a.State.Selection = index
-		a.OpenResult(row)
-	})
-	return b
+	}).OnClick(func() { a.State.Selection = index; a.OpenResult(row) })
 }
 
 func (a *Controller) RenderTrigger(c *ui.Context) {
 	tok := a.tokens(c)
-	b := ui.ButtonBase(c.Key("unified-search-trigger")).Role(ui.RoleButton).Cursor(ui.CursorPointer).
-		Label("搜索记忆与原始记录").Width(260).Height(28).Padding(0, kitui.Sp2).Gap(kitui.Sp2).
-		Background(tok.Fill1).Radius(kitui.Radius).AlignItems(ui.Center).Shrink(0)
+	b := ui.ButtonBase(c.Key("unified-search-trigger")).Role(ui.RoleButton).Cursor(ui.CursorPointer).Label("搜索记忆与原始记录").
+		Width(260).Height(28).Padding(0, kitui.Sp2).Gap(kitui.Sp2).Background(tok.Fill1).Radius(kitui.Radius).AlignItems(ui.Center).Shrink(0)
 	borderCol := ui.Transparent
 	if b.Hovered() {
 		borderCol = tok.BorderStrong
@@ -401,9 +328,9 @@ func (a *Controller) RenderTrigger(c *ui.Context) {
 	kitui.ButtonPress(b, 0.98)
 	b.Children(func() {
 		ui.Icon(c, kitui.IconSearch).FontSize(14).TextColor(tok.Text3).Shrink(0)
-		ui.Text(c, "搜索记忆与原始记录").Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine()
+		ui.Text(c, "搜索记忆与原始记录").Font(kitui.FontUI).FontSize(kitui.FSFootnote).TextColor(tok.Text3).SingleLine()
 		ui.Spacer(c)
-		ui.Text(c, "⌘ K").Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(400).TextColor(tok.Text4).SingleLine()
+		ui.Text(c, "⌘ K").Font(kitui.FontUI).FontSize(kitui.FSCaption).TextColor(tok.Text4).SingleLine()
 	}).OnClick(func() {
 		if a.OnTrigger != nil {
 			a.OnTrigger()
@@ -427,14 +354,13 @@ func resultText(i Item, query string) (string, string) {
 		preview = HitExcerpt(preview, query)
 	}
 	if LooksLikeBareUUID(title) || title == "" {
-		title = preview
-		preview = ""
+		title, preview = preview, ""
 	}
 	if title == "" {
-		title = "原始记录"
 		if isKnowledge(i) {
-			title = "记忆"
+			return "记忆", preview
 		}
+		return "原始记录", preview
 	}
 	return title, preview
 }

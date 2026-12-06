@@ -119,8 +119,8 @@ func TestSearchExplicitEnterRecentAndContext(t *testing.T) {
 	router, fence := &testRouter{}, &testFence{identity: "test-reader"}
 	p := searchProjects("p")[0]
 	restoreCount := 0
-	c := New(Deps{Client: client, Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn }), Router: router,
-		Fence: fence, Catalog: searchProjects, OnRestoreOrigin: func() { restoreCount++ }})
+	c := New(Deps{Client: client, Shell: shell.Context{Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn }), Router: router,
+		Fence: fence}, Catalog: searchProjects, OnRestoreOrigin: func() { restoreCount++ }})
 	c.Open(false, "graph", p, true)
 	awaitSearch(t, updates)()
 	req(t, !(c.State.Scope != "p" || len(c.VisibleRows()) != 1 || c.VisibleRows()[0].ID != "recent"), "fresh graph search did not show scoped recent results")
@@ -151,7 +151,7 @@ func TestInFlightSearchIsCanceledWhenQueryChanges(t *testing.T) {
 	started := make(chan struct{})
 	canceled := make(chan struct{})
 	updates := make(chan func(), 4)
-	c := New(Deps{Catalog: searchProjects, Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn })})
+	c := New(Deps{Catalog: searchProjects, Shell: shell.Context{Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn })}})
 	c.Fetch = func(string) Fetcher {
 		return func(ctx context.Context, query string, publish func(Publication)) {
 			close(started)
@@ -192,7 +192,7 @@ func TestSearchReadingFenceAndAuthorization(t *testing.T) {
 			}))
 			updates := make(chan func(), 2)
 			f := &testFence{identity: "reader"}
-			c := New(Deps{Client: client, Catalog: searchProjects, Fence: f, Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn })})
+			c := New(Deps{Client: client, Catalog: searchProjects, Shell: shell.Context{Fence: f, Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn })}})
 			c.State.Open, c.State.Query = true, "wal"
 			c.Submit()
 			finish := awaitSearch(t, updates)
@@ -233,7 +233,7 @@ func TestSearchText(t *testing.T) {
 func TestSearchPaletteLightDarkAndControls(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		p := searchProjects("p")[0]
-		c := New(Deps{Theme: testTheme{dark}, TargetProject: func() (shell.ProjectRef, bool) { return p, true }, Catalog: searchProjects})
+		c := New(Deps{Shell: shell.Context{Theme: testTheme{dark}}, TargetProject: func() (shell.ProjectRef, bool) { return p, true }, Catalog: searchProjects})
 		c.State.Open = true
 		c.State.Focus = true
 		tt := ui.NewTester(c.RenderDialog, 1200, 820)

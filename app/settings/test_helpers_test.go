@@ -4,12 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/png"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,29 +19,17 @@ import (
 
 type testHost struct {
 	*Controller
-	page, kind, appearance       string
-	project                      int
-	authVersion                  uint64
-	windowHidden, windowInactive bool
-	keepAlive, login             bool
-	SetOpenAtLoginFn             func(bool) error
+	page, kind, appearance, loginError string
+	project                            int
+	authVersion                        uint64
+	windowHidden, windowInactive       bool
+	keepAlive, login                   bool
+	SetOpenAtLoginFn                   func(bool) error
 }
 
 var (
-	testTokens    = kitui.LightTokens()
-	testBrandMark = sync.OnceValue(func() *ui.Bitmap {
-		brand, err := fs.ReadFile(runtimeAssetsForTests, "assets/branding/memlane-icon.png")
-		if err != nil {
-			panic(err)
-		}
-		mark, err := ui.DecodeBitmap(brand)
-		if err != nil {
-			panic(err)
-		}
-		return mark
-	})
-	homeTheme             = kitui.HomeTheme(testTokens)
-	runtimeAssetsForTests = os.DirFS("../..")
+	testTokens = kitui.LightTokens()
+	homeTheme  = kitui.HomeTheme(testTokens)
 )
 
 func applyAppearance(dark bool) {
@@ -54,21 +40,14 @@ func applyAppearance(dark bool) {
 func newTestHost(config Config, configErr error) *testHost {
 	h := &testHost{page: "总览", kind: "知识", keepAlive: true, appearance: "system"}
 	h.Controller = New(config, configErr, Host{
-		Router: h, Session: testFence{h}, Theme: h, RuntimeAssets: runtimeAssetsForTests, BrandMark: testBrandMark(),
-		WindowHidden: func() bool { return h.windowHidden }, WindowInactive: func() bool { return h.windowInactive },
-		InvalidateDataset: func(dataset string) { h.authVersion++; h.ClearProjectQueues(dataset) },
-		Appearance:        func() string { return h.appearance }, SetAppearance: func(mode string) { h.appearance = mode },
-		KeepAliveOnQuit: func() bool { return h.keepAlive }, SetKeepAliveOnQuit: func(value bool) { h.keepAlive = value },
-		OpenAtLogin: func() bool { return h.login },
-		SetOpenAtLogin: func(value bool) error {
-			if h.SetOpenAtLoginFn != nil {
-				if err := h.SetOpenAtLoginFn(value); err != nil {
-					return err
-				}
-			}
-			h.login = value
-			return nil
+		Shell: shell.Context{
+			Router: h,
+			Fence:  testFence{h},
+			Theme:  h,
+			Window: h,
 		},
+		Prefs:             h,
+		InvalidateDataset: func(dataset string) { h.authVersion++; h.ClearProjectQueues(dataset) },
 		OpenProjectManagement: func(id string) {
 			h.NavigateProject(id)
 			h.kind = "管理"
@@ -76,6 +55,28 @@ func newTestHost(config Config, configErr error) *testHost {
 		},
 	})
 	return h
+}
+
+func (h *testHost) CanDispatch() bool                { return true }
+func (h *testHost) Hidden() bool                     { return h.windowHidden }
+func (h *testHost) Inactive() bool                   { return h.windowInactive }
+func (h *testHost) SetupOnly() bool                  { return false }
+func (h *testHost) Appearance() string               { return h.appearance }
+func (h *testHost) SetAppearance(mode string)        { h.appearance = mode }
+func (h *testHost) setAppearancePreference(m string) { h.appearance = m }
+func (h *testHost) KeepAliveOnQuit() bool            { return h.keepAlive }
+func (h *testHost) SetKeepAliveOnQuit(val bool)      { h.keepAlive = val }
+func (h *testHost) OpenAtLogin() bool                { return h.login }
+func (h *testHost) OpenAtLoginError() string         { return h.loginError }
+func (h *testHost) ToggleOpenAtLogin(value bool) {
+	h.loginError = ""
+	if h.SetOpenAtLoginFn != nil {
+		if err := h.SetOpenAtLoginFn(value); err != nil {
+			h.loginError = "无法更新登录启动设置：" + err.Error()
+			return
+		}
+	}
+	h.login = value
 }
 
 func (h *testHost) Dispatch(fn func())              { fn() }

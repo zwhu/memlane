@@ -3,7 +3,6 @@ package app
 import (
 	_ "embed"
 	"fmt"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -53,51 +52,30 @@ var (
 )
 
 const (
-	fontUI, fontMono = kitui.FontUI, kitui.FontMono
-	fsCaption        = kitui.FSCaption
-	fsFootnote       = kitui.FSFootnote
-	fsBody           = kitui.FSBody
-	fsReading        = kitui.FSReading
-	fsHeading        = kitui.FSHeading
-	fsTitle          = kitui.FSTitle
-	sp1, sp2, sp3    = kitui.Sp1, kitui.Sp2, kitui.Sp3
-	sp4, sp5, sp6    = kitui.Sp4, kitui.Sp5, kitui.Sp6
-	sp8, sp10        = kitui.Sp8, kitui.Sp10
-	radius           = kitui.Radius
-	radiusSmall      = kitui.RadiusSmall
-	radiusMenu       = kitui.RadiusMenu
-	radiusPopover    = kitui.RadiusPopover
-	rowHeight1       = kitui.RowHeight1
-	rowHeight2       = kitui.RowHeight2
-	titlebarH        = kitui.TitlebarH
-	sidebarW         = kitui.SidebarW
-	listPaneW        = kitui.ListPaneW
-	listHeaderH      = kitui.ListHeaderH
-	readerMaxW       = kitui.ReaderMaxW
-	pageInset        = kitui.PageInset
-	pageTopInset     = kitui.PageTopInset
-	paneInset        = kitui.PaneInset
-	moduleInset      = kitui.ModuleInset
-	sectionGap       = kitui.SectionGap
-	controlGap       = kitui.ControlGap
-	listItemInset    = kitui.ListItemInset
+	fontUI, fontMono                    = kitui.FontUI, kitui.FontMono
+	fsCaption, fsFootnote, fsBody       = kitui.FSCaption, kitui.FSFootnote, kitui.FSBody
+	fsReading, fsHeading, fsTitle       = kitui.FSReading, kitui.FSHeading, kitui.FSTitle
+	sp1, sp2, sp3, sp4, sp5, sp6        = kitui.Sp1, kitui.Sp2, kitui.Sp3, kitui.Sp4, kitui.Sp5, kitui.Sp6
+	sp8, sp10                           = kitui.Sp8, kitui.Sp10
+	radius, radiusSmall                 = kitui.Radius, kitui.RadiusSmall
+	radiusMenu, radiusPopover           = kitui.RadiusMenu, kitui.RadiusPopover
+	rowHeight1, rowHeight2              = kitui.RowHeight1, kitui.RowHeight2
+	titlebarH, sidebarW                 = kitui.TitlebarH, kitui.SidebarW
+	listPaneW, listHeaderH, readerMaxW  = kitui.ListPaneW, kitui.ListHeaderH, kitui.ReaderMaxW
+	pageInset, pageTopInset, paneInset  = kitui.PageInset, kitui.PageTopInset, kitui.PaneInset
+	moduleInset, sectionGap, controlGap = kitui.ModuleInset, kitui.SectionGap, kitui.ControlGap
+	listItemInset                       = kitui.ListItemInset
 
-	homeBody          = kitui.RoleBody
-	homeBrand         = kitui.RoleBrand
-	homeStatValue     = kitui.RoleStatValue
-	homeStatUnit      = kitui.RoleStatUnit
-	homeStatLabel     = kitui.RoleStatLabel
-	homeHeading       = kitui.RoleHeading
-	homeMeta          = kitui.RoleMeta
-	homeAction        = kitui.RoleAction
-	homeActivityTitle = kitui.RoleActivityTitle
-	homeTopTitle      = kitui.RoleTopTitle
-	homeReadableMeta  = kitui.RoleReadableMeta
+	homeBody, homeBrand, homeStatValue = kitui.RoleBody, kitui.RoleBrand, kitui.RoleStatValue
+	homeStatUnit, homeStatLabel        = kitui.RoleStatUnit, kitui.RoleStatLabel
+	homeHeading, homeMeta, homeAction  = kitui.RoleHeading, kitui.RoleMeta, kitui.RoleAction
+	homeActivityTitle, homeTopTitle    = kitui.RoleActivityTitle, kitui.RoleTopTitle
+	homeReadableMeta                   = kitui.RoleReadableMeta
 )
 
 type (
 	homeTextRole     = kitui.TextRole
-	poseEnterTracker struct{ kitui.PoseTracker }
+	poseEnterTracker = kitui.PoseTracker
 )
 
 var (
@@ -147,22 +125,15 @@ func (a *App) v4MarkdownOptions(size float32) *markdown.Options {
 	return opts
 }
 
-func (t *poseEnterTracker) apply(c *ui.Context, el ui.Element, key string, run uint64, start, rest ui.Pose, delay time.Duration, restAnim ui.Animation) ui.Element {
-	return t.Apply(c, el, key, run, start, rest, delay, restAnim)
-}
-
 func v4CategoryChip(c *ui.Context, label string) ui.Element {
 	return kitui.CategoryChip(c, &tok.Tokens, label, "记忆点分类："+label)
 }
-
 func hoverCopyAction(c *ui.Context, row ui.Element, label string, fn func()) ui.Element {
 	return kitui.HoverCopyAction(c, &tok.Tokens, row, readingCopy, label, fn)
 }
-
 func homeText(c *ui.Context, text string, role homeTextRole) ui.Element {
 	return homeType[role].Render(c, text, role)
 }
-
 func sidebarSelection(item ui.Element, selected, indicatorActive bool) ui.Element {
 	return kitui.SidebarSelection(item, &tok.Tokens, selected, indicatorActive)
 }

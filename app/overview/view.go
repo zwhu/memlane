@@ -11,16 +11,13 @@ import (
 )
 
 func (a *Controller) RenderHome(c *ui.Context) {
-	tok := a.tokens()
-	v := a.State
-	now := time.Now()
-	midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
+	tok, v, now := a.tokens(), a.State, time.Now()
 	if !a.windowHidden() {
+		midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
 		c.After(max(midnight.Sub(now), 500*time.Millisecond))
 	}
 	ui.Column(c).Fill().AlignItems(ui.Center).Children(func() {
-		pageKey := fmt.Sprintf("overview-page-%d", v.PageRun)
-		page := ui.Column(c.Key(pageKey)).Grow(1).MinHeight(0).FillWidth().MaxWidth(1040).Padding(0, sp8).Font(kitui.FontUI).FontWeight(400)
+		page := ui.Column(c.Key(fmt.Sprintf("overview-page-%d", v.PageRun))).Grow(1).MinHeight(0).FillWidth().MaxWidth(1040).Padding(0, sp8).Font(kitui.FontUI).FontWeight(400)
 		a.pageEnter(c, page, "overview-page", v.PageRun)
 		page.Children(func() {
 			if a.RenderTopBanners != nil {
@@ -30,23 +27,22 @@ func (a *Controller) RenderHome(c *ui.Context) {
 				kitui.Text(c, tok, "使用时间暂不可用。", homeAction).Margin(0, 0, sp2, 0)
 			}
 			if v.Error != "" {
-				message := "统计读取失败 · " + v.Error
+				prefix := "统计读取失败 · "
 				if v.Loaded {
-					message = "未能刷新，显示上次统计 · " + v.Error
+					prefix = "未能刷新，显示上次统计 · "
 				}
 				ui.Row(c).Gap(sp2).AlignItems(ui.Center).Margin(0, 0, sp2, 0).Children(func() {
-					kitui.Text(c, tok, message, homeBody)
-					kitui.TextButton(c, tok, "重试读取统计", func() { a.reload() })
+					kitui.Text(c, tok, prefix+v.Error, homeBody)
+					kitui.TextButton(c, tok, "重试读取统计", a.reload)
 				})
 			}
 			if v.Snapshot.RawError != "" {
 				ui.Row(c).Gap(sp2).AlignItems(ui.Center).Margin(0, 0, sp2, 0).Children(func() {
 					kitui.Text(c, tok, "原始记录统计暂不可用 · "+v.Snapshot.RawError, homeAction)
-					kitui.TextButton(c, tok, "重试读取记录统计", func() { a.reload() })
+					kitui.TextButton(c, tok, "重试读取记录统计", a.reload)
 				})
 			}
 			a.RenderHeatmap(c, now)
-			// V4: dual columns fill remaining height and scroll independently; no project cards.
 			ui.Row(c).Key("overview-paired-sections").Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Children(func() {
 				ui.Column(c).Key("overview-knowledge-section").Width(0).Grow(1.6).MinWidth(0).MinHeight(0).Padding(sp4, sp6, 0, 0).BorderWidth(0, 1, 0, 0).BorderColor(tok.Border).Gap(sp2).Children(func() {
 					ui.Row(c).Height(28).Shrink(0).AlignItems(ui.Center).Children(func() {
@@ -66,8 +62,7 @@ func (a *Controller) RenderHome(c *ui.Context) {
 					})
 					a.RenderKnowledge(c, now)
 					if v.Loaded && v.Day != "" {
-						displayed := len(a.DisplayedRows(now))
-						total := len(a.KnowledgeRows(now))
+						displayed, total := len(a.DisplayedRows(now)), len(a.KnowledgeRows(now))
 						ui.Row(c).AlignItems(ui.Center).Gap(sp2).Padding(sp2, 0, sp3, 0).Shrink(0).Children(func() {
 							kitui.Text(c, tok, fmt.Sprintf("已显示 %d 条，共 %d 条", displayed, total), homeReadableMeta)
 							ui.Spacer(c)
@@ -90,15 +85,12 @@ func (a *Controller) RenderHome(c *ui.Context) {
 	})
 	a.RenderFailureDialog(c)
 }
+
 func (a *Controller) knowledgeRow(c *ui.Context, now time.Time, i Item, idx int, prevHovered bool) bool {
-	tok := a.tokens()
-	v := a.State
-	rowKey := fmt.Sprintf("recent-%d-%s", v.KnowledgeRun, i.Key())
-	row := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Cursor(ui.CursorPointer).
-		Label(i.Title).FillWidth().Justify(ui.Start).AlignItems(ui.Center).
-		MinHeight(rowHeight2).Padding(sp3, sp2).Radius(radius).Gap(sp3).BorderWidth(0)
-	hovered := row.Hovered()
-	hoverBg := tok.BgElevated
+	tok, v := a.tokens(), a.State
+	row := ui.ButtonBase(c.Key(fmt.Sprintf("recent-%d-%s", v.KnowledgeRun, i.Key()))).Role(ui.RoleButton).Cursor(ui.CursorPointer).
+		Label(i.Title).FillWidth().Justify(ui.Start).AlignItems(ui.Center).MinHeight(rowHeight2).Padding(sp3, sp2).Radius(radius).Gap(sp3).BorderWidth(0)
+	hovered, hoverBg := row.Hovered(), tok.BgElevated
 	if tok.Dark {
 		hoverBg = tok.Fill1
 	}
@@ -107,8 +99,6 @@ func (a *Controller) knowledgeRow(c *ui.Context, now time.Time, i Item, idx int,
 		row.Shadow(0, 2, 10, 0, tok.ShadowLift)
 	}
 	a.staggerEnter(c, row, "recent-"+i.Key(), idx, v.KnowledgeRun, true)
-	// Hairline divider between rows starting after the agent icon.
-	// Hide both above and below a hovered lifted row (.row:hover + .row::before).
 	if idx > 0 && !hovered && !prevHovered {
 		row.DrawOver(func(p *ui.Painter, r ui.Rect) {
 			p.Fill(ui.Rect{X: r.X + 42, Y: r.Y, W: max(0, r.W-50), H: 1}, tok.Border, 0)
@@ -123,17 +113,15 @@ func (a *Controller) knowledgeRow(c *ui.Context, now time.Time, i Item, idx int,
 			}
 		})
 		ui.Column(c).Gap(4).Grow(1).MinWidth(0).Children(func() {
-			// Lock a 2-line title slot height so async title hydration never
-			// stretches the row downward or shifts rows below it.
-			titlePending := a.TitlePending != nil && a.TitlePending(i)
 			ui.Column(c).FillWidth().MinHeight(38).Justify(ui.Center).Children(func() {
-				if titlePending {
+				if a.TitlePending != nil && a.TitlePending(i) {
 					ui.Column(c).FillWidth().Gap(8).Children(func() {
 						ui.Box(c).FillWidth().Height(12).Radius(4).Background(tok.Fill2)
 						ui.Box(c).Width(220).Height(12).Radius(4).Background(tok.Fill1)
 					})
 				} else {
-					kitui.InlineMarkdown(c, tok, KnowledgePreview(i.Title), fsBody, 500, 1.45, tok.Text1).MaxLines(2).Tooltip(stripInlineBackticks(KnowledgePreview(i.Title)))
+					prev := KnowledgePreview(i.Title)
+					kitui.InlineMarkdown(c, tok, prev, fsBody, 500, 1.45, tok.Text1).MaxLines(2).Tooltip(stripInlineBackticks(prev))
 				}
 			})
 			date, ok := a.date(i, now.Location())
@@ -159,18 +147,8 @@ func (a *Controller) knowledgeRow(c *ui.Context, now time.Time, i Item, idx int,
 }
 
 func (a *Controller) RenderKnowledge(c *ui.Context, now time.Time) {
-	tok := a.tokens()
-	v := a.State
-	rows := a.DisplayedRows(now)
-	ui.Scroll(c.Key("overview-knowledge")).Label("最近记忆内容").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.KnowledgeScroll).BorderWidth(0).Radius(0).Background(tok.Bg).Padding(0, 0, sp4, 0).DrawOver(func(p *ui.Painter, r ui.Rect) {
-		bg := tok.Bg
-		if v.KnowledgeScroll.MaxY-v.KnowledgeScroll.Y > 1 {
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - 24, W: r.W - 6, H: 24}, ui.LinearGradient{From: bg.Alpha(0), To: bg, Angle: 180}, 0)
-		}
-		if v.KnowledgeScroll.Y > 1 {
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: r.W - 6, H: 16}, ui.LinearGradient{From: bg, To: bg.Alpha(0), Angle: 180}, 0)
-		}
-	}).Children(func() {
+	tok, v, rows := a.tokens(), a.State, a.DisplayedRows(now)
+	ui.Scroll(c.Key("overview-knowledge")).Label("最近记忆内容").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.KnowledgeScroll).BorderWidth(0).Radius(0).Background(tok.Bg).Padding(0, 0, sp4, 0).DrawOver(scrollFadeOver(tok.Bg, &v.KnowledgeScroll)).Children(func() {
 		if !v.Loaded && v.Loading && len(rows) == 0 {
 			loadingRows(c, tok, "正在读取记忆", false)
 			return
@@ -181,12 +159,12 @@ func (a *Controller) RenderKnowledge(c *ui.Context, now time.Time) {
 		}
 		if len(rows) == 0 {
 			label := "暂无记忆"
-			if !v.Loaded {
+			switch {
+			case !v.Loaded && v.Error != "":
+				label = "记忆读取失败"
+			case !v.Loaded:
 				label = "记忆尚未载入"
-				if v.Error != "" {
-					label = "记忆读取失败"
-				}
-			} else if v.Day != "" {
+			case v.Day != "":
 				label = "这一天没有记忆"
 			}
 			kitui.EmptyState(c, tok, "overview-knowledge-empty", label, "")
@@ -197,9 +175,8 @@ func (a *Controller) RenderKnowledge(c *ui.Context, now time.Time) {
 func (a *Controller) openItem(item Item) {
 	if a.OpenItem != nil {
 		a.OpenItem(item)
-	} else if a.Router != nil {
-		if err := a.Router.OpenItem(shell.ItemTarget{DatasetID: item.Dataset, ItemID: item.ID,
-			Kind: item.Kind, SourceDocument: item.SourceDocument, Title: item.Title, Date: item.Date, Preview: item.Preview}); err != nil {
+	} else if a.Shell.Router != nil {
+		if err := a.Shell.Router.OpenItem(shell.ItemTarget{DatasetID: item.Dataset, ItemID: item.ID, Kind: item.Kind, SourceDocument: item.SourceDocument, Title: item.Title, Date: item.Date, Preview: item.Preview}); err != nil {
 			a.State.Error = a.message(err)
 		}
 	}

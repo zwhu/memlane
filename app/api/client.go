@@ -61,6 +61,39 @@ type Client struct {
 	maxResponseBytes int64
 }
 
+var sharedLoopbackTransport = &http.Transport{
+	Proxy:               nil,
+	MaxIdleConns:        16,
+	MaxIdleConnsPerHost: 16,
+	IdleConnTimeout:     30 * time.Second,
+}
+
+func NewControlClient(baseURL, tokenFile string, httpClient *http.Client) (*Client, error) {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || !isLoopbackOrigin(u) {
+		return nil, errors.New("项目管理服务尚未配置")
+	}
+	token, err := controlplane.ReadPrivateToken(tokenFile, 32, true)
+	if err != nil || len(token) < 32 {
+		return nil, &APIError{Status: http.StatusUnauthorized, Code: "control_credential_unavailable", Message: "项目管理连接凭据不可用"}
+	}
+	hc := http.Client{Timeout: 125 * time.Second, Transport: sharedLoopbackTransport}
+	if httpClient != nil {
+		hc = *httpClient
+		if hc.Timeout == 0 {
+			hc.Timeout = 125 * time.Second
+		}
+		if hc.Transport == nil {
+			hc.Transport = sharedLoopbackTransport
+		}
+	}
+	return NewClient(Config{
+		BaseURL:         u.Scheme + "://" + u.Host,
+		ManagementToken: token,
+		HTTPClient:      &hc,
+	})
+}
+
 func NewClient(cfg Config) (*Client, error) {
 	u, err := url.Parse(strings.TrimSpace(cfg.BaseURL))
 	if err != nil || !isLoopbackOrigin(u) {

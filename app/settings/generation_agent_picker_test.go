@@ -93,7 +93,7 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 		}
 	})}
 	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.generationWorkspaceFor(c, false, true) })
+		ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) })
 	}, 1200, 820)
 	clickProjectUI(t, tt, "配置模型：agent-traex")
 	clickProjectUI(t, tt, "为提炼单独选择")
@@ -162,14 +162,14 @@ func TestAgentModelPickerCatalogOnlyBridgeCanUseCustomModel(t *testing.T) {
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g}
 	a.chooseGenerationSource("agent_bridge")
 	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.generationWorkspaceFor(c, false, true) })
+		ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) })
 	}, 1200, 820)
 	clickProjectUI(t, tt, "配置模型：agent-pi")
 	picker := &a.integrations.AgentModelPicker
 	if _, visible := tt.Find("切换"); visible || !tt.HasText("请先配置") {
 		t.Fatalf("catalog-only CLI did not require configuration: %v", tt.Texts())
 	}
-	requiref(t, !(picker.ID != "agent-pi" || picker.Draft.AgentModelMode != "custom" || a.integrations.hasAvailableProcessingBridge()), "catalog-only bridge was not offered separately from follow: %#v", picker)
+	requiref(t, !(picker.ID != "agent-pi" || picker.Draft.AgentModelMode != "custom" || len(a.integrations.Generation.AgentBridges) > 0), "catalog-only bridge was not offered separately from follow: %#v", picker)
 	picker.Models = []agentModelOption{{Provider: "ollama", Model: "deepseek"}}
 	picker.Error = ""
 	picker.selectModel(0)

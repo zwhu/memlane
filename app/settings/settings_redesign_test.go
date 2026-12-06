@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	kitui "github.com/zwhu/memlane/kit/ui"
+	"github.com/zwhu/memlane/app/api"
 )
 
 func settingsFixture() *testHost {
@@ -25,7 +25,7 @@ func settingsFixture() *testHost {
 	access := "read"
 	p := AccessProject{ID: "p", Name: "memlane", Aliases: []string{"/synthetic/memlane"}, Dataset: "ds", Status: "verified", DesiredRevision: 4, Overrides: map[string]ProjectOverride{"agent": {Access: &access}}, Applied: map[string]AccessApplied{"agent": {Status: "verified", Revision: 4}}}
 	a.ApplyAccessDirectory(AccessDirectory{CodexConnection: &CodexConnection{Status: "configured_pending_new_session", NewSessions: 2, Home: "/synthetic/codex"}, Revision: 4, Defaults: ProjectPolicy{Access: "maintain", Capture: true, AutoProcess: false}, Agents: []AccessAgent{{ID: "agent", Name: "本机 Codex", Installation: &AgentInstallation{Status: "configured"}}}, Projects: []AccessProject{p, {ID: "same", Name: "另一个项目", Dataset: "other"}}, Bindings: []ProjectBinding{{AgentID: "agent", ProjectID: "p", HostSessionKey: "synthetic-session-0001"}, {AgentID: "agent", ProjectID: "same", HostSessionKey: "do-not-show"}}})
-	identity, _ := readingIdentity(Client{Config: a.client.Config})
+	identity, _, _ := readingIdentityPair(Client{Config: a.client.Config})
 	a.access.Queues = map[string]*ProjectQueueState{}
 	for _, p := range a.access.Directory.Projects {
 		a.access.Queues[identity+"/"+p.ID+"/"+p.Dataset] = &ProjectQueueState{Loaded: true, Next: time.Now().Add(time.Hour)}
@@ -36,7 +36,7 @@ func settingsFixture() *testHost {
 func TestProjectSettingsKeepsMessageStatusStableAtTop(t *testing.T) {
 	a := settingsFixture()
 	p := a.access.Directory.Projects[0]
-	q := a.projectQueueStateFor(p)
+	q := a.ProjectQueue(p)
 	q.Loaded = true
 
 	// Healthy project: 消息与采集状态 stays stably pinned above 项目信息.
@@ -305,7 +305,7 @@ func TestProjectControlConflictMessagesPreserveSafeCodesAndPhases(t *testing.T) 
 			tokenFile := filepath.Join(t.TempDir(), "token")
 			requireNoErr(t, os.WriteFile(tokenFile, []byte(token), 0600))
 			client := ProjectControlClient{HTTP: &http.Client{Transport: transport}, Config: ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: tokenFile}}
-			err := client.request(context.Background(), http.MethodPost, "/api/projects", nil, nil)
+			err := client.RequestWithHeaders(context.Background(), http.MethodPost, "/api/projects", nil, nil, nil, 0)
 			response, ok := err.(*ControlResponseError)
 			want := tc.hint
 			if tc.code != "" {
@@ -314,18 +314,18 @@ func TestProjectControlConflictMessagesPreserveSafeCodesAndPhases(t *testing.T) 
 			requiref(t, !(!ok || response.Code != tc.code || response.Phase != tc.phase || response.Error() != want || ControlUserError(err) != want), "unexpected control conflict %+v, want %q", err, want)
 		})
 	}
-	if code, phase := parseControlError([]byte(`{"error":"`+token+`","phase":"`+token+`"}`), token); code != "" || phase != "" {
+	if code, phase := api.ParseControlError([]byte(`{"error":"`+token+`","phase":"`+token+`"}`), token); code != "" || phase != "" {
 		t.Fatal("identifier-shaped credential escaped sanitization")
 	}
-	if code, phase := parseControlError([]byte(`{"error":"server_conflict","phase":"post_mutation"}`), token); code != "server_conflict" || phase != "post_mutation" {
+	if code, phase := api.ParseControlError([]byte(`{"error":"server_conflict","phase":"post_mutation"}`), token); code != "server_conflict" || phase != "post_mutation" {
 		t.Fatal("error field was not accepted as a fallback")
 	}
-	if code, phase := parseControlError([]byte(`{"error":{"code":"bridge_inactive","message":"bridge_inactive","type":"completion_error"}}`), token); code != "bridge_inactive" || phase != "" {
+	if code, phase := api.ParseControlError([]byte(`{"error":{"code":"bridge_inactive","message":"bridge_inactive","type":"completion_error"}}`), token); code != "bridge_inactive" || phase != "" {
 		t.Fatalf("nested completion error code = (%q, %q), want (bridge_inactive, \"\")", code, phase)
 	}
 	for _, empty := range [][]byte{nil, []byte(""), []byte(`{"error":null}`)} {
-		if code, phase := parseControlError(empty, token); code != "" || phase != "" {
-			t.Fatalf("parseControlError(%q) = (%q, %q), want empty", string(empty), code, phase)
+		if code, phase := api.ParseControlError(empty, token); code != "" || phase != "" {
+			t.Fatalf("api.ParseControlError(%q) = (%q, %q), want empty", string(empty), code, phase)
 		}
 	}
 }
@@ -455,7 +455,7 @@ func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testin
 	tt := ui.NewTester(a.View, 1200, 820)
 	require(t, tt.HasText("只读"), "missing initial tri-access value")
 	for _, nextVal := range []string{"none", "read", "maintain"} {
-		a.saveProjectCheckbox("p", "agent", "access", nextVal)
+		a.saveAccessOverride("p", "agent", nextVal)
 		drainAndFrame(t, tt, updates, func() bool { return !a.access.Busy })
 		require(t, a.access.AccessErrors["p/agent"] == "", "confirmed change left error")
 	}
@@ -465,11 +465,11 @@ func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testin
 	fixtureLock.Unlock()
 	require(t, !(!valid || !tt.HasText("读写")), "access update changed an independent capture or processing setting")
 	fail.Store(true)
-	a.saveProjectCheckbox("p", "agent", "access", "read")
+	a.saveAccessOverride("p", "agent", "read")
 	drainAndFrame(t, tt, updates, func() bool { return !a.access.Busy })
 	require(t, a.access.AccessErrors["p/agent"] != "", "failed write did not record inline error")
 	fail.Store(false)
-	a.saveProjectCheckbox("p", "agent", "access", "read")
+	a.saveAccessOverride("p", "agent", "read")
 	drainAndFrame(t, tt, updates, func() bool { return !a.access.Busy })
 	require(t, a.access.AccessErrors["p/agent"] == "" && writes.Load() == 5, "direct retry did not succeed and clear inline error")
 }
@@ -495,7 +495,8 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Gap(20).Children(func() { a.globalToolGraphSettings(c); a.projectToolGraphSettings(c, p) })
 	}, 1200, 820)
-	assertHasText(t, tt, "工具消息参与会话提炼", "跟随全局", "开启", "关闭", "预览建图范围", projectDisabled)
+	assertHasText(t, tt, "工具消息参与会话提炼", "跟随全局", "开启", "关闭", projectDisabled)
+	require(t, !tt.HasText("预览建图范围"), "retired manual tool graph preview action should not be shown")
 	const enabled = "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。项目可单独设置。"
 	const disabled = "关闭后，新的自动工具记录不再保存。已归档记录仍可查看。"
 	require(t, tt.HasText(disabled), "global policy does not explain automatic tool recording when disabled")
@@ -509,153 +510,6 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	require(t, tt.HasText("已保存；关闭后会立即停止未提炼工具记录参与提炼，开启仅适用于以后接收的新记录。"), "saved policy does not explain the effect on existing records")
 	a.access.Message = ""
 	tt.Frame()
-	projectOnly := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Padding(24).Children(func() { a.projectToolGraphSettings(c, p) })
-	}, 1200, 820)
-	title, titleOK := projectOnly.Find("工具记录与图谱")
-	action, actionOK := projectOnly.Find("预览建图范围")
-	require(t, !(!titleOK || !actionOK || action.X <= title.X || action.Y > title.Y+title.H), "create action is not in the card header", title, action)
 	require(t, !(tt.HasText("记忆提炼完成后，在后台构建当前项目的实体关系图谱。") || tt.HasText("更改仅影响后续任务，不会删除已有图谱或打断当前任务。")), "project card still repeats explanatory paragraphs")
 	fixtureImage(t, tt, "tool-graph-settings")
-	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 2, Steps: 7, Token: "reviewed"}}
-	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
-	assertHasText(t, tt, "工具记录建图", "采集到的工具记录会自动保存在「原始记录」中。需要在图谱中查看工具、文件等关系时，可以手动建图。", "可建图：2 个会话 · 7 条工具记录", "仅统计本地记忆引擎中仍可用且尚未建图的工具记录。", "开始建图", "开始建图会调用当前模型，消耗较多 LLM Token、成本较高。")
-	require(t, !(tt.HasText("重新核对范围") || tt.HasText("刷新数量") || !tt.HasText("取消")), "creation confirmation contains an unnecessary refresh action")
-	fixtureImage(t, tt, "tool-graph-confirmation")
-}
-
-func TestToolGraphStartPreservesOriginalOperationAndDoesNotRepeat(t *testing.T) {
-	var posts atomic.Int32
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		check(t, !(r.Method != "POST" || r.URL.Path != "/api/projects/p/tool-graph"), "unexpected graph operation", r.Method, r.URL.Path)
-		posts.Add(1)
-		var body map[string]any
-		json.NewDecoder(r.Body).Decode(&body)
-		check(t, body["review_token"] == "reviewed", "reviewed scope was dropped")
-		writeJSON(w, map[string]any{"operation_id": body["operation_id"], "status": "queued"})
-	})
-
-	token := filepath.Join(t.TempDir(), "manager-token")
-	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("synthetic", 5)), 0600))
-	a := projectUIFixture()
-	a.config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}
-	a.client.HTTP = server.client
-	updates := make(chan func(), 10)
-	a.dispatch = func(fn func()) { updates <- fn }
-	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 1, Steps: 3, Token: "reviewed"}}
-	a.toolGraphAction("start")
-	a.toolGraphAction("start") // In-flight re-entry cannot allocate another job.
-	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
-	require(t, !(posts.Load() != 1 || a.toolGraph.Job == nil || a.toolGraph.Job.Operation == "" || a.toolGraph.Job.Status != "queued"), "job identity/re-entry", posts.Load(), a.toolGraph.Job)
-}
-
-func TestToolGraphCompletedScopeClosesOldConfirmation(t *testing.T) {
-	var posts atomic.Int32
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == "GET" && r.URL.Path == "/api/projects/p/tool-graph/old":
-			json.NewEncoder(w).Encode(ToolGraphJob{
-				Operation: "old", Status: "completed", ReviewToken: "reviewed", Sessions: 1, Steps: 3,
-			})
-		case r.Method == "GET" && r.URL.Path == "/api/projects/p/tool-graph/preview":
-			json.NewEncoder(w).Encode(ToolGraphPreview{
-				Sessions: 1, Steps: 1, Token: "new-range",
-				Job: &ToolGraphJob{Operation: "old", Status: "completed", ReviewToken: "reviewed", Sessions: 1, Steps: 3},
-			})
-		case r.Method == "POST" && r.URL.Path == "/api/projects/p/tool-graph":
-			posts.Add(1)
-			var body map[string]any
-			json.NewDecoder(r.Body).Decode(&body)
-			checkf(t, body["review_token"] == "new-range", "stale range was submitted: %+v", body)
-			writeJSON(w, map[string]any{"operation_id": body["operation_id"], "status": "queued"})
-		default:
-			t.Error("unexpected graph operation", r.Method, r.URL.Path)
-			w.WriteHeader(404)
-		}
-	})
-	tokenPath := filepath.Join(t.TempDir(), "manager-token")
-	requireNoErr(t, os.WriteFile(tokenPath, []byte(strings.Repeat("synthetic", 5)), 0600))
-	a := projectUIFixture()
-	a.config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: tokenPath}
-	a.client.HTTP = server.client
-	updates := make(chan func(), 10)
-	a.dispatch = func(fn func()) { updates <- fn }
-	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Job: &ToolGraphJob{Operation: "old", Status: "running"},
-		Preview: &ToolGraphPreview{Sessions: 1, Steps: 3, Token: "reviewed"}}
-	a.toolGraphAction("review")
-	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
-	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
-	require(t, !(!tt.HasText("本次已处理：1 个会话 · 3 条工具记录") || tt.HasText("可建图：1 个会话 · 3 条工具记录") || tt.HasText("开始建图会调用当前模型，消耗较多 LLM Token、成本较高。") || tt.HasText("开始建图") || !tt.HasText("重新预览")), "completed scope is still displayed as actionable", tt.Texts())
-	if os.Getenv("MEMLANE_OVERVIEW_UI_EVIDENCE") != "" {
-		a.host.Theme = nil
-		tt.SetScale(2)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-		for _, theme := range []struct {
-			name string
-			dark bool
-		}{{"light", false}, {"dark", true}} {
-			a.fallbackTokens = kitui.TokensFor(theme.dark)
-			tt.SetDark(theme.dark)
-			tt.Advance(time.Second)
-			tt.Frame()
-			fixtureImage(t, tt, "tool-graph-completed-"+theme.name)
-		}
-	}
-	a.toolGraphAction("start")
-	require(t, !(a.toolGraph.Busy || posts.Load() != 0), "completed scope generated another operation")
-
-	a.PreviewToolGraph("p")
-	drainAndFrame(t, tt, updates, func() bool { return !a.toolGraph.Busy })
-	require(t, !(!tt.HasText("可建图：1 个会话 · 1 条工具记录") || !tt.HasText("开始建图")), "new preview did not expose newly available tools", tt.Texts())
-	a.toolGraphAction("start")
-	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
-	require(t, !(posts.Load() != 1 || a.toolGraph.Job.Operation == "old"), "new range was not submitted once with a new operation")
-}
-
-func TestToolGraphScopeChangedDiscardsPreviewAndAllowsIndependentUnknownScope(t *testing.T) {
-	var posts atomic.Int32
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/tool-graph/preview"):
-			json.NewEncoder(w).Encode(ToolGraphPreview{Sessions: 1, Steps: 2, Token: "independent",
-				IndependentScope: true, Job: &ToolGraphJob{Operation: "prior", Status: "result_unknown"}})
-		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/tool-graph"):
-			var body struct {
-				Token     string `json:"review_token"`
-				Operation string `json:"operation_id"`
-			}
-			json.NewDecoder(r.Body).Decode(&body)
-			if posts.Add(1) == 1 {
-				w.WriteHeader(http.StatusConflict)
-				writeJSON(w, map[string]string{"error": "tool_graph_scope_changed", "message": "请重新预览"})
-				return
-			}
-			checkf(t, body.Token == "independent", "sent stale scope: %+v", body)
-			writeJSON(w, ToolGraphJob{Operation: body.Operation, Status: "result_unknown"})
-		default:
-			t.Error("unexpected graph operation", r.Method, r.URL.Path)
-		}
-	})
-	tokenPath := filepath.Join(t.TempDir(), "manager-token")
-	requireNoErr(t, os.WriteFile(tokenPath, []byte(strings.Repeat("synthetic", 5)), 0600))
-	a := projectUIFixture()
-	a.config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: tokenPath}
-	a.client.HTTP = server.client
-	updates := make(chan func(), 10)
-	a.dispatch = func(fn func()) { updates <- fn }
-	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 1, Steps: 1, Token: "stale"}}
-	a.toolGraphAction("start")
-	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
-	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
-	require(t, !(a.toolGraph.Preview != nil || !tt.HasText("重新预览") || tt.HasText("开始建图")), "stale response left a stale submission action", tt.Texts())
-	a.toolGraphAction("start")
-	require(t, !(a.toolGraph.Busy || posts.Load() != 1), "stale preview was submitted again")
-
-	a.PreviewToolGraph("p")
-	drainAndFrame(t, tt, updates, func() bool { return !a.toolGraph.Busy })
-	require(t, !(!tt.HasText("开始建图") || !tt.HasText("结果待核对")), "independent scope was hidden by the prior unknown job", tt.Texts())
-	a.toolGraphAction("start")
-	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
-	a.toolGraphAction("start")
-	require(t, !(a.toolGraph.Busy || posts.Load() != 2), "newly unknown scope was submitted again")
 }

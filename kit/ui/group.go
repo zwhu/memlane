@@ -1,8 +1,6 @@
 package ui
 
-import (
-	mygoui "github.com/egoist/mygo/ui"
-)
+import mygoui "github.com/egoist/mygo/ui"
 
 // GroupWrap centers configuration groups within the V4 680px reading column.
 func GroupWrap(c *mygoui.Context, content func()) mygoui.Element {
@@ -19,14 +17,12 @@ func groupHeader(c *mygoui.Context, tok *Tokens, title, desc string, actions fun
 		}
 		if desc != "" && actions == nil {
 			mygoui.Spacer(c)
+		}
+		if desc != "" {
 			mygoui.Text(c, desc).Font(FontUI).FontSize(FSCaption).FontWeight(400).TextColor(tok.Text3).SingleLine()
-		} else if desc != "" {
-			mygoui.Text(c, desc).Font(FontUI).FontSize(FSCaption).FontWeight(400).TextColor(tok.Text3).SingleLine()
-			mygoui.Spacer(c)
-		} else if actions != nil {
-			mygoui.Spacer(c)
 		}
 		if actions != nil {
+			mygoui.Spacer(c)
 			mygoui.Row(c).AlignItems(mygoui.Center).Gap(Sp2).Shrink(0).Children(actions)
 		}
 	})
@@ -37,71 +33,39 @@ func groupHeader(c *mygoui.Context, tok *Tokens, title, desc string, actions fun
 func Group(c *mygoui.Context, tok *Tokens, title, desc string, actions func(), rows func()) mygoui.Element {
 	return mygoui.Column(c).FillWidth().Gap(0).Children(func() {
 		groupHeader(c, tok, title, desc, actions)
-		GroupBox(c, tok, rows)
+		mygoui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).
+			Background(tok.Fill1).Border(1, tok.Border).Radius(RadiusCard).
+			Clip().Children(rows)
 	})
-}
-
-// GroupBox renders a single-layer V4 Fill1 rounded container with 1px hairline
-// dividers strictly between adjacent rows (no outer header, no nested cards).
-func GroupBox(c *mygoui.Context, tok *Tokens, rows func()) mygoui.Element {
-	return mygoui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).
-		Background(tok.Fill1).Border(1, tok.Border).Radius(RadiusCard).
-		Clip().Children(rows)
 }
 
 // SectionCard renders a single-layer V4 Fill1 padded container with optional
 // header title, description and actions for form sections and dialogs.
 func SectionCard(c *mygoui.Context, tok *Tokens, key, title, desc string, actions func(), body func()) mygoui.Element {
-	ctx := c
-	if key != "" {
-		ctx = c.Key(key)
-	}
-	return mygoui.Column(ctx).FillWidth().Gap(0).Children(func() {
+	return mygoui.Column(keyedCtx(c, key)).FillWidth().Gap(0).Children(func() {
 		groupHeader(c, tok, title, desc, actions)
 		mygoui.Column(c).FillWidth().Padding(Sp4).Gap(Sp3).
-			Background(tok.Fill1).Border(1, tok.Border).Radius(RadiusCard).
-			Children(body)
+			Background(tok.Fill1).Border(1, tok.Border).Radius(RadiusCard).Children(body)
 	})
 }
 
 // RowOptions configures a single hairline-separated row inside Group.
 type RowOptions struct {
-	Key         string
-	Title       string
-	TitleExtra  func()
-	Desc        string
-	DescMono    bool
-	DescExtra   func()
-	Error       string
-	Value       string
-	ValueMono   bool
-	ValueColor  mygoui.Color
-	Leading     func()
-	Control     func()
-	Clickable   bool
-	Chevron     bool
-	HideChevron bool
-	Disabled    bool
-	NoBorder    bool
-	Label       string
-	Tooltip     string
-	OnClick     func()
+	Key, Title, Desc, Error, Value, Label, Tooltip string
+	TitleExtra, DescExtra, Leading, Control        func()
+	DescMono, ValueMono                            bool
+	ValueColor                                     mygoui.Color
+	Clickable, Chevron, HideChevron, Disabled      bool
+	NoBorder                                       bool
+	OnClick                                        func()
 }
 
 // Row renders a 32px single-line or 52px double-line V4 settings row.
 func Row(c *mygoui.Context, tok *Tokens, opts RowOptions) mygoui.Element {
-	ctx := c
-	if opts.Key != "" {
-		ctx = c.Key(opts.Key)
-	}
-	double := opts.Desc != "" || opts.DescExtra != nil || opts.Error != ""
-	minH := RowHeight1
-	padV := Sp2
-	colGap := Sp1
-	if double {
-		minH = 52
-		padV = Sp3
-		colGap = Sp1
+	ctx := keyedCtx(c, opts.Key)
+	minH, padV := RowHeight1, Sp2
+	if opts.Desc != "" || opts.DescExtra != nil || opts.Error != "" {
+		minH, padV = 52, Sp3
 	}
 	showChevron := (opts.Clickable || opts.Chevron) && !opts.HideChevron
 
@@ -109,7 +73,7 @@ func Row(c *mygoui.Context, tok *Tokens, opts RowOptions) mygoui.Element {
 		if opts.Leading != nil {
 			mygoui.Row(c).Shrink(0).AlignItems(mygoui.Center).Justify(mygoui.Center).Children(opts.Leading)
 		}
-		mygoui.Column(c).Grow(1).MinWidth(0).Gap(colGap).Children(func() {
+		mygoui.Column(c).Grow(1).MinWidth(0).Gap(Sp1).Children(func() {
 			if opts.Title != "" || opts.TitleExtra != nil {
 				mygoui.Row(c).FillWidth().AlignItems(mygoui.Center).Gap(Sp2).Children(func() {
 					if opts.Title != "" {
@@ -122,11 +86,7 @@ func Row(c *mygoui.Context, tok *Tokens, opts RowOptions) mygoui.Element {
 			}
 			if opts.Desc != "" {
 				t := mygoui.Text(c, opts.Desc).FillWidth().MinWidth(0).FontSize(FSFootnote).FontWeight(400).TextColor(tok.Text3).LineHeight(1.45)
-				if opts.DescMono {
-					t.Font(FontMono).FontSize(FSCaption).FontFeatures("tnum")
-				} else {
-					t.Font(FontUI)
-				}
+				applyFont(t, opts.DescMono, opts.DescMono, FSCaption)
 			}
 			if opts.DescExtra != nil {
 				opts.DescExtra()
@@ -143,11 +103,7 @@ func Row(c *mygoui.Context, tok *Tokens, opts RowOptions) mygoui.Element {
 						vc = opts.ValueColor
 					}
 					vt := mygoui.Text(c, opts.Value).FontSize(FSFootnote).FontWeight(400).FontFeatures("tnum").TextColor(vc).SingleLine()
-					if opts.ValueMono {
-						vt.Font(FontMono).FontSize(FSCaption)
-					} else {
-						vt.Font(FontUI)
-					}
+					applyFont(vt, opts.ValueMono, false, FSCaption)
 				}
 				if opts.Control != nil {
 					opts.Control()
@@ -185,14 +141,12 @@ func Row(c *mygoui.Context, tok *Tokens, opts RowOptions) mygoui.Element {
 		return btn
 	}
 
-	row := mygoui.Row(ctx).FillWidth().MinHeight(minH).Padding(padV, Sp4).Gap(Sp3).
-		AlignItems(mygoui.Center)
+	row := mygoui.Row(ctx).FillWidth().MinHeight(minH).Padding(padV, Sp4).Gap(Sp3).AlignItems(mygoui.Center)
 	if opts.Label != "" {
 		row.Label(opts.Label)
 	}
 	if opts.Tooltip != "" {
 		row.Tooltip(opts.Tooltip)
 	}
-	row.Children(func() { buildContent(false) })
-	return row
+	return row.Children(func() { buildContent(false) })
 }

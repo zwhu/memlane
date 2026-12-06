@@ -16,191 +16,95 @@ func (a *Controller) OpenFailureDetail(ev Event, loc *time.Location) {
 		source = a.Diagnostics()
 	}
 	detail := BuildFailureDetail(ev, source, loc)
-	report := reportForDetail(ev, detail)
 	if v.ExpandedEvent != ev.Key {
 		v.CopiedEvent = ""
 	}
-	v.ExpandedEvent = ev.Key
-	v.ExpandedDetail = &detail
-	v.ExpandedReport = report
-	v.ExpandedTechOpen = false
+	v.ExpandedEvent, v.ExpandedDetail, v.ExpandedReport, v.ExpandedTechOpen = ev.Key, &detail, reportForDetail(ev, detail), false
 }
 
 func (a *Controller) CloseFailureDetail() {
-	v := a.State
-	v.ExpandedEvent = ""
-	v.ExpandedDetail = nil
-	v.ExpandedTechOpen = false
+	a.State.ExpandedEvent, a.State.ExpandedDetail, a.State.ExpandedTechOpen = "", nil, false
 }
 
 func (a *Controller) RenderFailureDialog(c *ui.Context) {
-	tok := a.tokens()
-	v := a.State
+	tok, v := a.tokens(), a.State
 	if v.ExpandedEvent == "" || v.ExpandedDetail == nil {
 		return
 	}
-	detail := v.ExpandedDetail
-	open := true
-	hint := "来自已有官方记录，不含凭据或会话正文"
+	detail, open, hint := v.ExpandedDetail, true, "来自已有官方记录，不含凭据或会话正文"
 	if v.CopiedEvent == v.ExpandedEvent {
 		hint = "已复制诊断信息 · 不含凭据或会话正文"
 	}
 	kitui.Dialog(c, tok, &open, kitui.DialogOptions{
-		Key:         "overview-failure-detail",
-		Title:       detail.DialogTitle,
-		Label:       "任务失败详情",
-		Width:       kitui.DialogLarge,
-		ScrollBody:  true,
-		Leading:     func() { kitui.StatusDot(c, tok, "fail") },
-		Hint:        hint,
-		CancelText:  "关闭",
-		ConfirmText: "复制诊断信息",
-		OnCancel:    a.CloseFailureDetail,
-		OnConfirm: func() {
-			c.WriteClipboard(v.ExpandedReport)
-			v.CopiedEvent = v.ExpandedEvent
-		},
+		Key: "overview-failure-detail", Title: detail.DialogTitle, Label: "任务失败详情", Width: kitui.DialogLarge, ScrollBody: true,
+		Leading: func() { kitui.StatusDot(c, tok, "fail") }, Hint: hint, CancelText: "关闭", ConfirmText: "复制诊断信息",
+		OnCancel: a.CloseFailureDetail, OnConfirm: func() { c.WriteClipboard(v.ExpandedReport); v.CopiedEvent = v.ExpandedEvent },
 		Body: func() {
-			ui.Column(c).FillWidth().Padding(sp3, sp4).Gap(sp2).Background(tok.Fill1).Radius(radius).Children(func() {
-				ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-					kitui.StatusDot(c, tok, "fail")
-					ui.Text(c, detail.ReasonLabel).Font(kitui.FontUI).FontSize(fsBody).FontWeight(600).TextColor(tok.Danger).Grow(1).MinWidth(0)
-					if detail.ErrorClass != "" {
-						ui.Text(c, detail.ErrorClass).Font(kitui.FontMono).FontSize(fsCaption).FontWeight(500).
-							Padding(2, 6).Radius(radiusSmall).Background(tok.Fill2).TextColor(tok.Text2).SingleLine().Shrink(0)
+			var errBadge func()
+			if detail.ErrorClass != "" {
+				errBadge = func() { kitui.Badge(c, tok, detail.ErrorClass, "") }
+			}
+			kitui.AlertBanner(c, tok, "fail-banner", "danger", detail.ReasonLabel, strings.TrimSpace(detail.Summary+"\n"+detail.Hint), errBadge)
+			stageVal, countVal := detail.StageLabel, ""
+			if detail.StageRaw != "" && detail.StageRaw != detail.StageLabel {
+				stageVal = fmt.Sprintf("%s (%s)", detail.StageLabel, detail.StageRaw)
+			}
+			if detail.FailureCount > 1 {
+				countVal = fmt.Sprintf("%d 次", detail.FailureCount)
+			}
+			kitui.SectionCard(c, tok, "fail-overview", "概览", "", nil, func() {
+				for _, kv := range []struct {
+					label, val string
+					mono       bool
+				}{
+					{"所属项目", detail.Project, false}, {"任务操作", detail.OperationTitle, false}, {"失败环节", stageVal, false},
+					{"发生时间", firstNonEmpty(detail.LocalTime, "时间未知"), true}, {"持续耗时", detail.Duration, false}, {"失败次数", countVal, false},
+				} {
+					if kv.val != "" {
+						kitui.KVRow(c, tok, kv.label, kv.val, kv.mono, nil)
 					}
-				})
-				if detail.Summary != "" {
-					ui.Text(c, detail.Summary).Font(kitui.FontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text1).LineHeight(1.55)
-				}
-				if detail.Hint != "" {
-					ui.Text(c, detail.Hint).Font(kitui.FontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).LineHeight(1.5)
 				}
 			})
-
-			kitui.Group(c, tok, "概览", "", nil, func() {
-				if detail.Project != "" {
-					kitui.Row(c, tok, kitui.RowOptions{Key: "fail-proj", Title: "所属项目", Value: detail.Project})
-				}
-				if detail.OperationTitle != "" {
-					kitui.Row(c, tok, kitui.RowOptions{Key: "fail-op", Title: "任务操作", Value: detail.OperationTitle})
-				}
-				if detail.StageLabel != "" {
-					stageDesc := ""
-					if detail.StageRaw != "" && detail.StageRaw != detail.StageLabel {
-						stageDesc = detail.StageRaw
-					}
-					kitui.Row(c, tok, kitui.RowOptions{Key: "fail-stage", Title: "失败环节", Desc: stageDesc, DescMono: stageDesc != "", Value: detail.StageLabel})
-				}
-				localTime := detail.LocalTime
-				if localTime == "" {
-					localTime = "时间未知"
-				}
-				kitui.Row(c, tok, kitui.RowOptions{Key: "fail-time", Title: "发生时间", Value: localTime, ValueMono: true})
-				if detail.Duration != "" {
-					kitui.Row(c, tok, kitui.RowOptions{Key: "fail-dur", Title: "持续耗时", Value: detail.Duration})
-				}
-				if detail.FailureCount > 1 {
-					kitui.Row(c, tok, kitui.RowOptions{Key: "fail-count", Title: "失败次数", Value: fmt.Sprintf("%d 次", detail.FailureCount), ValueColor: tok.Danger})
-				}
-			})
-
 			if len(detail.Items) > 1 {
 				kitui.Group(c, tok, "失败记录", fmt.Sprintf("共 %d 条", len(detail.Items)), nil, func() {
 					for idx, item := range detail.Items {
-						metaParts := []string{}
-						if item.LocalTime != "" {
-							metaParts = append(metaParts, item.LocalTime)
-						}
-						if item.Duration != "" {
-							metaParts = append(metaParts, "耗时 "+item.Duration)
-						}
-						if item.ErrorClass != "" {
-							metaParts = append(metaParts, item.ErrorClass)
-						}
-						kitui.Row(c, tok, kitui.RowOptions{
-							Key:        fmt.Sprintf("fail-item-%d", idx),
-							Title:      item.StageLabel,
-							Desc:       strings.Join(metaParts, " · "),
-							DescMono:   true,
-							Leading:    func() { kitui.StatusDot(c, tok, "fail") },
-							Value:      item.ReasonLabel,
-							ValueColor: tok.Danger,
-						})
-					}
-				})
-			}
-
-			techDesc := "包含记录 ID、运行 ID、UTC 时间与官方服务信息"
-			if detail.HasLogCandidate {
-				techDesc = "包含记录 ID、运行 ID、UTC 时间及相邻日志调用位置"
-			}
-			kitui.Group(c, tok, "技术信息", "", nil, func() {
-				title := "展开技术信息"
-				ico := kitui.IconChev
-				if v.ExpandedTechOpen {
-					title = "收起技术信息"
-					ico = kitui.IconDown
-				}
-				kitui.Row(c, tok, kitui.RowOptions{
-					Key:         "overview-failure-tech-toggle",
-					Title:       title,
-					Desc:        techDesc,
-					Clickable:   true,
-					HideChevron: true,
-					Control:     func() { ui.Icon(c, ico).FontSize(14).TextColor(tok.Text3).Shrink(0) },
-					OnClick:     func() { v.ExpandedTechOpen = !v.ExpandedTechOpen },
-				})
-				if !v.ExpandedTechOpen {
-					return
-				}
-				ui.Column(c.Key("overview-failure-tech-body")).FillWidth().Padding(sp3).Gap(sp2).Background(tok.Fill1).Radius(radius).Children(func() {
-					appendPairs := func(lines []string, pairs [][2]string) []string {
-						for _, p := range pairs {
-							if p[1] != "" {
-								lines = append(lines, p[0]+p[1])
+						var parts []string
+						for _, s := range []string{item.LocalTime, prefixIf("耗时 ", item.Duration), item.ErrorClass} {
+							if s != "" {
+								parts = append(parts, s)
 							}
 						}
-						return lines
-					}
-					metaLines := appendPairs(nil, [][2]string{
-						{"事件 ID：", detail.EventKey}, {"官方服务：", detail.ServiceEndpoint},
-						{"记忆引擎版本：", detail.ServiceCommit}, {"事件时间（UTC）：", detail.EventUTC},
-						{"本机日志目录：", detail.LogDir},
-					})
-					if len(metaLines) > 0 {
-						ui.Text(c, strings.Join(metaLines, "\n")).Font(kitui.FontMono).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text2).LineHeight(1.55)
-					}
-					if len(detail.TechRecords) == 0 {
-						ui.Text(c, "官方未返回失败详情。").Font(kitui.FontUI).FontSize(fsCaption).TextColor(tok.Text3).LineHeight(1.5)
-					}
-					for _, rec := range detail.TechRecords {
-						stage, note := rec.StageLabel, rec.ReasonLabel
-						if rec.StageRaw != "" && rec.StageRaw != rec.StageLabel {
-							stage = fmt.Sprintf("%s (%s)", rec.StageLabel, rec.StageRaw)
-						}
-						if rec.IsParentWrapper {
-							note = "外层任务（由子阶段错误触发，未附额外错误类型）"
-						}
-						lines := appendPairs([]string{"阶段：" + stage}, [][2]string{
-							{"错误类型：", rec.ErrorClass}, {"说明：", note},
-							{"记录 ID：", rec.ID}, {"运行 ID：", rec.Run}, {"父操作 ID：", rec.Parent},
-							{"数据组：", rec.Dataset}, {"来源：", rec.Origin},
-							{"记录时间（UTC）：", rec.CreatedUTC}, {"开始（UTC）：", rec.StartedUTC},
-							{"结束（UTC）：", rec.EndedUTC}, {"日志候选（尚未按任务 ID 精确确认）：\n", rec.LogCandidate},
+						kitui.Row(c, tok, kitui.RowOptions{
+							Key: fmt.Sprintf("fail-item-%d", idx), Title: item.StageLabel, Desc: strings.Join(parts, " · "), DescMono: true,
+							Leading: func() { kitui.StatusDot(c, tok, "fail") }, Value: item.ReasonLabel, ValueColor: tok.Danger,
 						})
-						ui.Column(c).FillWidth().Padding(sp2, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
-							ui.Text(c, strings.Join(lines, "\n")).Font(kitui.FontMono).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text2).LineHeight(1.55)
-						})
-					}
-					if detail.BoundaryNote != "" {
-						ui.Text(c, detail.BoundaryNote).Font(kitui.FontUI).FontSize(fsCaption).TextColor(tok.Text3).LineHeight(1.5).Padding(sp2, 0, 0, 0)
 					}
 				})
+			}
+			kitui.Group(c, tok, "技术信息", "", nil, func() {
+				title, ico := "展开技术信息", kitui.IconChev
+				if v.ExpandedTechOpen {
+					title, ico = "收起技术信息", kitui.IconDown
+				}
+				kitui.Row(c, tok, kitui.RowOptions{
+					Key: "overview-failure-tech-toggle", Title: title, Desc: "包含记录 ID、运行 ID、UTC 时间与官方服务信息",
+					Clickable: true, HideChevron: true, Control: func() { ui.Icon(c, ico).FontSize(14).TextColor(tok.Text3).Shrink(0) },
+					OnClick: func() { v.ExpandedTechOpen = !v.ExpandedTechOpen },
+				})
 			})
+			if v.ExpandedTechOpen {
+				kitui.CopyableCodeBox(c, tok, "overview-failure-tech-body", v.ExpandedReport, "复制报告", func() { v.CopiedEvent = v.ExpandedEvent })
+			}
 		},
 	})
 	if !open {
 		a.CloseFailureDetail()
 	}
+}
+
+func prefixIf(prefix, s string) string {
+	if s == "" {
+		return ""
+	}
+	return prefix + s
 }

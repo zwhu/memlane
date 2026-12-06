@@ -26,7 +26,7 @@ func AgentBrandFromKind(raw string) (kind, display string, ok bool) {
 		return "", "", false
 	}
 	for _, spec := range knownAgentBrands {
-		if lower == spec.kind {
+		if lower == spec.kind || lower == strings.ToLower(spec.display) {
 			return spec.kind, spec.display, true
 		}
 		for _, alias := range spec.aliases {

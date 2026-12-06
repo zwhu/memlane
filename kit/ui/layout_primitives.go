@@ -2,16 +2,26 @@ package ui
 
 import mygoui "github.com/egoist/mygo/ui"
 
+func applyFont(el mygoui.Element, mono, tnumOnMono bool, monoSize float32) {
+	if mono {
+		el.Font(FontMono)
+		if monoSize > 0 {
+			el.FontSize(monoSize)
+		}
+		if tnumOnMono {
+			el.FontFeatures("tnum")
+		}
+	} else {
+		el.Font(FontUI)
+	}
+}
+
 // KVRow renders a single horizontal key-value metadata row.
 func KVRow(c *mygoui.Context, tok *Tokens, label, value string, mono bool, trailing func()) mygoui.Element {
 	return mygoui.Row(c).FillWidth().MinWidth(0).AlignItems(mygoui.Center).Gap(Sp2).Children(func() {
 		Text(c, tok, label, RoleMeta).Shrink(0)
 		val := mygoui.Text(c, value).FontSize(FSFootnote).TextColor(tok.Text2).SingleLine().MinWidth(0)
-		if mono {
-			val.Font(FontMono).FontFeatures("tnum")
-		} else {
-			val.Font(FontUI)
-		}
+		applyFont(val, mono, true, 0)
 		if trailing != nil {
 			trailing()
 		}
@@ -93,10 +103,10 @@ func ListRow(c *mygoui.Context, tok *Tokens, opts ListRowOptions) mygoui.Element
 
 // MetaListCardOptions configures a vertical reading-list item card with title, meta, badges and trailing slots.
 type MetaListCardOptions struct {
-	Key, Label, Title, Meta              string
+	Key, Label, Title, Meta               string
 	TitleSlot, MetaSlot, Badges, Trailing func()
-	Selected, IndicatorActive            bool
-	OnClick                              func() // when nil, renders as a plain Column (e.g. inside ui.List)
+	Selected, IndicatorActive             bool
+	OnClick                               func() // when nil, renders as a plain Column (e.g. inside ui.List)
 }
 
 // MetaListCard renders a V4 reading-list card (Padding Sp3, Gap Sp2, Radius).
@@ -109,8 +119,7 @@ func MetaListCard(c *mygoui.Context, tok *Tokens, opts MetaListCardOptions) mygo
 			if opts.Selected {
 				col = tok.Accent
 			}
-			mygoui.Text(c, opts.Title).Font(FontUI).FontSize(FSFootnote).FontWeight(500).
-				LineHeight(1.5).TextColor(col).MaxLines(2)
+			mygoui.Text(c, opts.Title).Font(FontUI).FontSize(FSFootnote).FontWeight(500).LineHeight(1.5).TextColor(col).MaxLines(2)
 		}
 		if opts.Badges != nil || opts.Meta != "" || opts.MetaSlot != nil || opts.Trailing != nil {
 			mygoui.Row(c).FillWidth().MinWidth(0).AlignItems(mygoui.Center).Gap(Sp2).Children(func() {
@@ -137,8 +146,7 @@ func MetaListCard(c *mygoui.Context, tok *Tokens, opts MetaListCardOptions) mygo
 		}
 		btn := selectableButton(c, tok, opts.Key, label, opts.Selected, opts.IndicatorActive).
 			Padding(Sp3).AlignItems(mygoui.Stretch).Justify(mygoui.Start)
-		btn.Children(func() { mygoui.Column(c).FillWidth().MinWidth(0).Gap(Sp2).Children(body) }).OnClick(opts.OnClick)
-		return btn
+		return btn.Children(func() { mygoui.Column(c).FillWidth().MinWidth(0).Gap(Sp2).Children(body) }).OnClick(opts.OnClick)
 	}
 	col := mygoui.Column(keyedCtx(c, opts.Key)).FillWidth().MinWidth(0).Padding(Sp3).Gap(Sp2).Radius(Radius)
 	if opts.Selected && !opts.IndicatorActive {
@@ -157,7 +165,10 @@ type FormFieldOptions struct {
 
 // FormField renders a labeled vertical or horizontal form field with helper/error text.
 func FormField(c *mygoui.Context, tok *Tokens, opts FormFieldOptions) mygoui.Element {
-	hint := func() {
+	fieldBody := func() {
+		if opts.Control != nil {
+			opts.Control()
+		}
 		if opts.Error != "" {
 			Text(c, tok, opts.Error, RoleMeta).TextColor(tok.Danger)
 		} else if opts.Helper != "" {
@@ -174,22 +185,14 @@ func FormField(c *mygoui.Context, tok *Tokens, opts FormFieldOptions) mygoui.Ele
 				mygoui.Text(c, opts.Label).Font(FontUI).FontSize(FSFootnote).FontWeight(500).
 					TextColor(tok.Text1).Width(lw).Shrink(0).Padding(Sp1, 0, 0, 0)
 			}
-			mygoui.Column(c).Grow(1).MinWidth(0).Gap(Sp1).Children(func() {
-				if opts.Control != nil {
-					opts.Control()
-				}
-				hint()
-			})
+			mygoui.Column(c).Grow(1).MinWidth(0).Gap(Sp1).Children(fieldBody)
 		})
 	}
 	return mygoui.Column(keyedCtx(c, opts.Key)).FillWidth().Gap(Sp1).Children(func() {
 		if opts.Label != "" {
 			mygoui.Text(c, opts.Label).Font(FontUI).FontSize(FSFootnote).FontWeight(500).TextColor(tok.Text1)
 		}
-		if opts.Control != nil {
-			opts.Control()
-		}
-		hint()
+		fieldBody()
 	})
 }
 
@@ -209,21 +212,15 @@ func StatusRow(c *mygoui.Context, tok *Tokens, opts StatusRowOptions) mygoui.Ele
 	}
 	return row.Children(func() {
 		StatusDot(c, tok, opts.State)
-		mygoui.Text(c, opts.Label).Font(FontUI).FontSize(FSFootnote).FontWeight(400).
-			TextColor(tok.Text1).SingleLine().MinWidth(0)
+		mygoui.Text(c, opts.Label).Font(FontUI).FontSize(FSFootnote).FontWeight(400).TextColor(tok.Text1).SingleLine().MinWidth(0)
 		mygoui.Spacer(c)
 		if opts.Metric != "" {
 			mc := tok.Text2
 			if opts.MetricColor.A > 0 {
 				mc = opts.MetricColor
 			}
-			mt := mygoui.Text(c, opts.Metric).FontSize(FSCaption).FontWeight(400).
-				FontFeatures("tnum").TextColor(mc).SingleLine().Shrink(0)
-			if opts.MetricMono {
-				mt.Font(FontMono)
-			} else {
-				mt.Font(FontUI)
-			}
+			mt := mygoui.Text(c, opts.Metric).FontSize(FSCaption).FontWeight(400).FontFeatures("tnum").TextColor(mc).SingleLine().Shrink(0)
+			applyFont(mt, opts.MetricMono, false, 0)
 		}
 		if opts.Action != nil {
 			opts.Action()
@@ -236,13 +233,8 @@ func MetricRow(c *mygoui.Context, tok *Tokens, label, value string, mono bool, t
 	return mygoui.Row(c).FillWidth().MinHeight(20).AlignItems(mygoui.Center).Gap(Sp2).Children(func() {
 		Text(c, tok, label, RoleMeta).SingleLine().MinWidth(0)
 		mygoui.Spacer(c)
-		vt := mygoui.Text(c, value).FontSize(FSCaption).FontWeight(500).
-			FontFeatures("tnum").TextColor(tok.Text1).SingleLine().Shrink(0)
-		if mono {
-			vt.Font(FontMono)
-		} else {
-			vt.Font(FontUI)
-		}
+		vt := mygoui.Text(c, value).FontSize(FSCaption).FontWeight(500).FontFeatures("tnum").TextColor(tok.Text1).SingleLine().Shrink(0)
+		applyFont(vt, mono, false, 0)
 		if trailing != nil {
 			trailing()
 		}

@@ -8,75 +8,48 @@ import (
 )
 
 // Point represents a 2D logical coordinate in window space.
-type Point struct {
-	X, Y float32
-}
+type Point struct{ X, Y float32 }
 
 // PointInSafeTriangle reports whether cursor lies inside (or on the boundary of)
-// the safe triangle formed by anchor (previous pointer position when leaving the
-// trigger) and the two target edge corners of a submenu or hover popover.
+// the safe triangle formed by anchor and the two target edge corners of target.
 func PointInSafeTriangle(cursor, anchor Point, target mygoui.Rect) bool {
 	if target.W <= 0 || target.H <= 0 {
 		return false
 	}
-	c1, c2 := safeTriangleCorners(anchor, target)
-	return pointInTriangle(cursor, anchor, c1, c2)
-}
-
-func safeTriangleCorners(anchor Point, target mygoui.Rect) (Point, Point) {
-	left, right := target.X, target.X+target.W
-	top, bottom := target.Y, target.Y+target.H
+	l, r, t, b := target.X, target.X+target.W, target.Y, target.Y+target.H
+	var c1, c2 Point
 	switch {
-	case anchor.X < left:
-		return Point{left, top}, Point{left, bottom}
-	case anchor.X > right:
-		return Point{right, top}, Point{right, bottom}
-	case anchor.Y < top:
-		return Point{left, top}, Point{right, top}
+	case anchor.X < l:
+		c1, c2 = Point{l, t}, Point{l, b}
+	case anchor.X > r:
+		c1, c2 = Point{r, t}, Point{r, b}
+	case anchor.Y < t:
+		c1, c2 = Point{l, t}, Point{r, t}
 	default:
-		return Point{left, bottom}, Point{right, bottom}
+		c1, c2 = Point{l, b}, Point{r, b}
 	}
-}
-
-func pointInTriangle(p, a, b, c Point) bool {
+	cross := func(p1, p2, p3 Point) float32 { return (p1.X-p3.X)*(p2.Y-p3.Y) - (p2.X-p3.X)*(p1.Y-p3.Y) }
 	const eps = 1e-4
-	d1 := crossSign(p, a, b)
-	d2 := crossSign(p, b, c)
-	d3 := crossSign(p, c, a)
-	hasNeg := d1 < -eps || d2 < -eps || d3 < -eps
-	hasPos := d1 > eps || d2 > eps || d3 > eps
-	return !(hasNeg && hasPos)
-}
-
-func crossSign(p1, p2, p3 Point) float32 {
-	return (p1.X-p3.X)*(p2.Y-p3.Y) - (p2.X-p3.X)*(p1.Y-p3.Y)
+	d1, d2, d3 := cross(cursor, anchor, c1), cross(cursor, c1, c2), cross(cursor, c2, anchor)
+	return !((d1 < -eps || d2 < -eps || d3 < -eps) && (d1 > eps || d2 > eps || d3 > eps))
 }
 
 // HoverIntent manages open delay, close delay, keyboard focus opening, and
 // safe-triangle cursor protection for desktop menus and hover popovers using
 // one-shot timers (zero idle polling).
 type HoverIntent struct {
-	OpenDelay  time.Duration
-	CloseDelay time.Duration
+	OpenDelay, CloseDelay time.Duration
 
-	mu          sync.Mutex
-	open        bool
-	triggerHov  bool
-	panelHov    bool
-	triggerFoc  bool
-	clicked     bool
-	leaveAnchor Point
-	hasAnchor   bool
-	showTimer   *time.Timer
-	hideTimer   *time.Timer
+	mu                                              sync.Mutex
+	open, triggerHov, panelHov, triggerFoc, clicked bool
+	leaveAnchor                                     Point
+	hasAnchor                                       bool
+	showTimer, hideTimer                            *time.Timer
 }
 
 // DefaultHoverIntent returns a HoverIntent configured with 300ms open / 200ms close.
 func DefaultHoverIntent() *HoverIntent {
-	return &HoverIntent{
-		OpenDelay:  300 * time.Millisecond,
-		CloseDelay: 200 * time.Millisecond,
-	}
+	return &HoverIntent{OpenDelay: 300 * time.Millisecond, CloseDelay: 200 * time.Millisecond}
 }
 
 func (h *HoverIntent) Open() bool {
@@ -91,9 +64,7 @@ func (h *HoverIntent) SetOpen(open bool) {
 	h.stopTimersLocked()
 	h.open = open
 	if !open {
-		h.triggerHov = false
-		h.panelHov = false
-		h.hasAnchor = false
+		h.triggerHov, h.panelHov, h.hasAnchor = false, false, false
 	}
 }
 
@@ -102,10 +73,7 @@ func (h *HoverIntent) MarkClicked() {
 	defer h.mu.Unlock()
 	h.clicked = true
 	h.stopTimersLocked()
-	h.open = false
-	h.triggerHov = false
-	h.panelHov = false
-	h.hasAnchor = false
+	h.open, h.triggerHov, h.panelHov, h.hasAnchor = false, false, false, false
 }
 
 func (h *HoverIntent) Cancel() {
@@ -114,34 +82,31 @@ func (h *HoverIntent) Cancel() {
 	h.stopTimersLocked()
 }
 
-func (h *HoverIntent) stopTimersLocked() {
-	if h.showTimer != nil {
-		h.showTimer.Stop()
-		h.showTimer = nil
-	}
-	if h.hideTimer != nil {
-		h.hideTimer.Stop()
-		h.hideTimer = nil
+func stopTimer(t **time.Timer) {
+	if *t != nil {
+		(*t).Stop()
+		*t = nil
 	}
 }
 
+func (h *HoverIntent) stopTimersLocked() {
+	stopTimer(&h.showTimer)
+	stopTimer(&h.hideTimer)
+}
+
 // Sync updates hover/focus/cursor state and schedules one-shot open/close timers
-// through updateFn (typically App.Update). When cursor and targetRect are valid
-// and the pointer travels inside the safe triangle toward the open popover/submenu,
-// closing is deferred until the pointer leaves the triangle or enters the target.
+// through updateFn (typically App.Update).
 func (h *HoverIntent) Sync(triggerHover, panelHover, triggerFocus bool, cursor *Point, targetRect mygoui.Rect, updateFn func(func())) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	openDelay := h.OpenDelay
+	openDelay, closeDelay := h.OpenDelay, h.CloseDelay
 	if openDelay <= 0 {
 		openDelay = 300 * time.Millisecond
 	}
-	closeDelay := h.CloseDelay
 	if closeDelay <= 0 {
 		closeDelay = 200 * time.Millisecond
 	}
-
 	prevFocus := h.triggerFoc
 	h.triggerFoc = triggerFocus
 	if !triggerFocus {
@@ -149,41 +114,25 @@ func (h *HoverIntent) Sync(triggerHover, panelHover, triggerFocus bool, cursor *
 	}
 	if triggerFocus && !prevFocus && !h.clicked {
 		h.stopTimersLocked()
-		h.triggerHov = true
-		h.open = true
+		h.triggerHov, h.open = true, true
 		return
 	}
 	if h.clicked && triggerFocus {
 		return
 	}
-
 	if triggerHover && cursor != nil {
-		h.leaveAnchor = *cursor
-		h.hasAnchor = true
+		h.leaveAnchor, h.hasAnchor = *cursor, true
 	}
-
-	inSafe := false
-	if h.open && !triggerHover && !panelHover && cursor != nil && h.hasAnchor && targetRect.W > 0 && targetRect.H > 0 {
-		inSafe = PointInSafeTriangle(*cursor, h.leaveAnchor, targetRect)
-	}
-
-	prevActive := h.triggerHov || h.panelHov
-	nextActive := triggerHover || panelHover || inSafe
-	h.triggerHov = triggerHover
-	h.panelHov = panelHover || inSafe
-
+	inSafe := h.open && !triggerHover && !panelHover && cursor != nil && h.hasAnchor &&
+		PointInSafeTriangle(*cursor, h.leaveAnchor, targetRect)
+	prevActive, nextActive := h.triggerHov || h.panelHov, triggerHover || panelHover || inSafe
+	h.triggerHov, h.panelHov = triggerHover, panelHover || inSafe
 	if prevActive == nextActive {
 		return
 	}
 	if nextActive {
-		if h.hideTimer != nil {
-			h.hideTimer.Stop()
-			h.hideTimer = nil
-		}
-		if h.open || h.showTimer != nil {
-			return
-		}
-		if updateFn == nil {
+		stopTimer(&h.hideTimer)
+		if h.open || h.showTimer != nil || updateFn == nil {
 			return
 		}
 		h.showTimer = time.AfterFunc(openDelay, func() {
@@ -198,11 +147,7 @@ func (h *HoverIntent) Sync(triggerHover, panelHover, triggerFocus bool, cursor *
 		})
 		return
 	}
-
-	if h.showTimer != nil {
-		h.showTimer.Stop()
-		h.showTimer = nil
-	}
+	stopTimer(&h.showTimer)
 	if !h.open || h.hideTimer != nil {
 		return
 	}
@@ -215,8 +160,7 @@ func (h *HoverIntent) Sync(triggerHover, panelHover, triggerFocus bool, cursor *
 			h.mu.Lock()
 			h.hideTimer = nil
 			if !h.triggerHov && !h.panelHov {
-				h.open = false
-				h.hasAnchor = false
+				h.open, h.hasAnchor = false, false
 			}
 			h.mu.Unlock()
 		})

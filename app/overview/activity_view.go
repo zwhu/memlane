@@ -10,22 +10,13 @@ import (
 )
 
 func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
-	tok := a.tokens()
-	v := a.State
+	tok, v := a.tokens(), a.State
 	events, loaded, loadError := v.Events, v.ActivityLoaded, v.ActivityError
 	if v.SearchHistory {
 		events, loaded, loadError = v.History, v.HistoryLoaded, v.HistoryError
 	}
 	events = events[:min(50, len(events))]
-	ui.Scroll(c.Key("overview-activity")).Label("近期动态内容").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.ActivityScroll).BorderWidth(0).Background(tok.Bg).Radius(0).Padding(sp1, 0, sp4, 0).Gap(0).DrawOver(func(p *ui.Painter, r ui.Rect) {
-		bg := tok.Bg
-		if v.ActivityScroll.MaxY-v.ActivityScroll.Y > 1 {
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - 24, W: r.W - 6, H: 24}, ui.LinearGradient{From: bg.Alpha(0), To: bg, Angle: 180}, 0)
-		}
-		if v.ActivityScroll.Y > 1 {
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: r.W - 6, H: 16}, ui.LinearGradient{From: bg, To: bg.Alpha(0), Angle: 180}, 0)
-		}
-	}).Children(func() {
+	ui.Scroll(c.Key("overview-activity")).Label("近期动态内容").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.ActivityScroll).BorderWidth(0).Background(tok.Bg).Radius(0).Padding(sp1, 0, sp4, 0).Gap(0).DrawOver(scrollFadeOver(tok.Bg, &v.ActivityScroll)).Children(func() {
 		if !loaded && v.ActivityLoading && len(events) == 0 {
 			loadingRows(c, tok, "正在读取动态", true)
 			return
@@ -61,24 +52,18 @@ func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
 				kitui.TextButton(c, tok, "重试读取动态", a.reloadActivity).Margin(0, 0, sp2, 0)
 			}
 			if v.GroupedEvents == nil || v.cachedGroupedGen != v.ActivityGeneration || v.cachedGroupedHistory != v.SearchHistory || v.cachedGroupedCount != len(events) {
-				v.GroupedEvents = GroupFailures(events)
-				v.cachedGroupedGen = v.ActivityGeneration
-				v.cachedGroupedHistory = v.SearchHistory
-				v.cachedGroupedCount = len(events)
+				v.GroupedEvents, v.cachedGroupedGen, v.cachedGroupedHistory, v.cachedGroupedCount = GroupFailures(events), v.ActivityGeneration, v.SearchHistory, len(events)
 			}
 			shown := v.GroupedEvents
-			for idx, event := range shown {
-				ev := event
-				dotColor := tok.Text4
-				running := false
+			for idx, ev := range shown {
+				dotColor, running := tok.Text4, false
 				switch ev.State {
 				case "已完成":
 					dotColor = tok.OK
 				case "失败":
 					dotColor = tok.Danger
 				case "处理中", "已启动":
-					dotColor = tok.Accent
-					running = true
+					dotColor, running = tok.Accent, true
 				}
 				var recallGroups []RecallGroup
 				var summaryLabel, tooltip string
@@ -86,19 +71,16 @@ func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
 					recallGroups = RecallGroups(*ev.Recall, a.projects())
 					summaryLabel, tooltip = RecallSummary(*ev.Recall, ev.Project)
 				}
+				evKey, interactive := fmt.Sprintf("overview-event-%d-%s", v.ActivityRun, ev.Key), ev.Recall != nil && len(recallGroups) > 0 && a.OpenRecalled != nil
 				var row ui.Element
-				evKey := fmt.Sprintf("overview-event-%d-%s", v.ActivityRun, ev.Key)
-				if ev.Recall != nil && len(recallGroups) > 0 && a.OpenRecalled != nil {
-					btn := ui.ButtonBase(c.Key(evKey)).Role(ui.RoleButton).
-						Label(ev.Title+" · "+summaryLabel).
-						FillWidth().Justify(ui.Start).AlignItems(ui.Stretch).
-						Padding(sp2, sp2, sp3, sp2).Gap(sp3).Radius(radius).BorderWidth(0).
-						Cursor(ui.CursorPointer).Tooltip(tooltip)
+				if interactive {
+					btn := ui.ButtonBase(c.Key(evKey)).Role(ui.RoleButton).Label(ev.Title+" · "+summaryLabel).
+						FillWidth().Justify(ui.Start).AlignItems(ui.Stretch).Padding(sp2, sp2, sp3, sp2).Gap(sp3).Radius(radius).BorderWidth(0).Cursor(ui.CursorPointer).Tooltip(tooltip)
 					btn.Background(kitui.HoverColor(btn, "ev-hover", ui.Transparent, tok.Hover))
 					rc := *ev.Recall
 					if len(recallGroups) == 1 {
-						group := recallGroups[0]
-						btn.OnClick(func() { a.OpenRecalled(rc, group.Dataset, group.Kind) })
+						g := recallGroups[0]
+						btn.OnClick(func() { a.OpenRecalled(rc, g.Dataset, g.Kind) })
 					} else {
 						btn.PopoverMenuButton(func(m *ui.Menu) {
 							for _, g := range recallGroups {
@@ -112,7 +94,6 @@ func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
 				} else {
 					row = ui.Row(c).Key(evKey).Padding(sp2, sp2, sp3, sp2).Gap(sp3).Radius(radius).AlignItems(ui.Stretch)
 				}
-				interactive := ev.Recall != nil && len(recallGroups) > 0 && a.OpenRecalled != nil
 				a.staggerEnter(c, row, "event-"+ev.Key, idx, v.ActivityRun, interactive)
 				row.Children(func() {
 					ui.Column(c).Width(8).Shrink(0).Padding(8, 0, 0, 0).AlignItems(ui.Center).Children(func() {
@@ -129,9 +110,11 @@ func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
 							}
 							stamp := "时间未知"
 							if !ev.At.IsZero() {
-								stamp = ev.At.In(now.Location()).Format("15:04")
-								if ev.At.In(now.Location()).Format("2006-01-02") != now.Format("2006-01-02") {
-									stamp = ev.At.In(now.Location()).Format("2006/01/02 15:04")
+								at := ev.At.In(now.Location())
+								if at.Format("2006-01-02") == now.Format("2006-01-02") {
+									stamp = at.Format("15:04")
+								} else {
+									stamp = at.Format("2006/01/02 15:04")
 								}
 							}
 							kitui.Text(c, tok, stamp, homeReadableMeta).FontFeatures("tnum").Shrink(0)
@@ -157,20 +140,16 @@ func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
 							}
 						}
 						if ev.State == "失败" {
-							detailBtn := ui.ButtonBase(c).Role(ui.RoleButton).Label("失败操作："+ev.Key).
-								Cursor(ui.CursorPointer).Height(24).MinHeight(24).Padding(4, 0).Gap(4).
-								Radius(radiusSmall).BorderWidth(0).Background(ui.Transparent).
-								AlignItems(ui.Center).AlignSelf(ui.Start)
+							detailBtn := ui.ButtonBase(c).Role(ui.RoleButton).Label("失败操作："+ev.Key).Cursor(ui.CursorPointer).
+								Height(24).MinHeight(24).Padding(4, 0).Gap(4).Radius(radiusSmall).BorderWidth(0).Background(ui.Transparent).AlignItems(ui.Center).AlignSelf(ui.Start)
 							fg := tok.Text3
 							if detailBtn.Hovered() {
 								fg = tok.Text1
 							}
 							detailBtn.Children(func() {
-								ui.Text(c, "查看详情").Font(kitui.FontUI).FontSize(fsCaption).FontWeight(400).TextColor(fg).SingleLine()
+								ui.Text(c, "查看详情").Font(kitui.FontUI).FontSize(fsCaption).TextColor(fg).SingleLine()
 								ui.Icon(c, kitui.IconChev).FontSize(10).TextColor(fg).Shrink(0)
-							}).OnClick(func() {
-								a.OpenFailureDetail(ev, now.Location())
-							})
+							}).OnClick(func() { a.OpenFailureDetail(ev, now.Location()) })
 						}
 					})
 				})
@@ -178,16 +157,13 @@ func (a *Controller) RenderActivities(c *ui.Context, now time.Time) {
 		})
 	})
 }
+
 func (a *Controller) activityTabs(c *ui.Context) {
-	tok := a.tokens()
-	v := a.State
 	selected := 0
-	if v.SearchHistory {
+	if a.State.SearchHistory {
 		selected = 1
 	}
-	kitui.Segmented(c, tok, "overview-activity-tabs", "近期动态类型", &selected, []string{"动态", "最近搜索"}, func() {
-		a.SetSearchHistory(selected == 1)
-	})
+	kitui.Segmented(c, a.tokens(), "overview-activity-tabs", "近期动态类型", &selected, []string{"动态", "最近搜索"}, func() { a.SetSearchHistory(selected == 1) })
 }
 
 func (a *Controller) reloadActivity() { a.LoadActivity() }
@@ -207,9 +183,7 @@ func (a *Controller) ActivityProject(event Event) (shell.ProjectRef, bool) {
 }
 
 func (a *Controller) navigateProject(id string) {
-	if a.NavigateProject != nil {
-		a.NavigateProject(id)
-	} else if a.Router != nil {
-		a.Router.NavigateProject(id)
+	if a.Shell.Router != nil {
+		a.Shell.Router.NavigateProject(id)
 	}
 }

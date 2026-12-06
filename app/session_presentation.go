@@ -28,11 +28,12 @@ func sessionIdentityWithAgentKind(id, agentID, agentKind string) string {
 func itemSessionIdentity(i Item) string {
 	return reading.SessionIdentityWithAgentKind(i.ID, itemSourceAgentID(i), itemSourceAgentKind(i))
 }
-
 func sessionCoverage(d SessionDetail) string {
 	return fmt.Sprintf("已保存 %d 轮问答 · %d 条工具记录", d.Count, d.ToolCount)
 }
-
+func sessionHistoryMissing(i Item) bool {
+	return i.Detail != nil && i.Detail.HistoryAvailable != nil && !*i.Detail.HistoryAvailable
+}
 func sessionHasTopic(i Item) bool {
 	t := strings.TrimSpace(i.Title)
 	return t != "" && t != i.ID && t != "来源会话"
@@ -66,10 +67,7 @@ func sessionFallbackTitle(i Item) string {
 }
 
 func sessionDisplaySummary(i Item) string {
-	if i.SessionSummary == "" {
-		return ""
-	}
-	if i.Session != nil && i.Session.IsSubagent && sessionHasTopic(i) {
+	if i.SessionSummary != "" && i.Session != nil && i.Session.IsSubagent && sessionHasTopic(i) {
 		if role := subagentRoleLabel(i.Session); role != "" {
 			return role + " · " + i.SessionSummary
 		}
@@ -84,19 +82,11 @@ func sessionReadableParentTitle(i Item) string {
 	return itemSessionIdentity(i)
 }
 
-func sessionHistoryMissing(i Item) bool {
-	return i.Detail != nil && i.Detail.HistoryAvailable != nil && !*i.Detail.HistoryAvailable
-}
-
 func sessionSourceAgentDisplay(i Item) string {
-	name := sourceAgentName(i)
-	if name != "Agent 未记录" {
+	if name := sourceAgentName(i); name != "Agent 未记录" {
 		return name
 	}
-	if agent := itemSourceAgentID(i); agent != "" {
-		return agent
-	}
-	return name
+	return orDefault(itemSourceAgentID(i), "Agent 未记录")
 }
 
 func codexAuxiliaryLabel(kind string) string { return reading.CodexAuxiliaryLabel(kind) }

@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -161,4 +163,21 @@ func checkf(t *testing.T, cond bool, format string, args ...any) {
 	if !cond {
 		t.Errorf(format, args...)
 	}
+}
+
+func (c ProjectControlClient) request(ctx context.Context, method, path string, input, output any) error {
+	return settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, nil, input, output, 2*1024*1024)
+}
+
+func queryPath(base string, pairs ...string) string {
+	q := url.Values{}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if pairs[i+1] != "" {
+			q.Set(pairs[i], pairs[i+1])
+		}
+	}
+	if enc := q.Encode(); enc != "" {
+		return base + "?" + enc
+	}
+	return base
 }

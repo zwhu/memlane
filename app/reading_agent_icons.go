@@ -1,11 +1,11 @@
 package app
 
 import (
-	kitui "github.com/zwhu/memlane/kit/ui"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/settings"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func agentBrandIcon(kind string) *ui.SVG          { return settings.AgentBrandIconFor(kind, "") }
@@ -31,103 +31,79 @@ func sourceAgentLabel(c *ui.Context, item Item) {
 	})
 }
 
-func itemSourceAgentID(item Item) string {
-	if item.Session != nil {
-		if agent := strings.TrimSpace(item.Session.Agent); agent != "" {
-			return agent
-		}
-	}
-	if agent := strings.TrimSpace(item.SourceAgent); agent != "" {
-		return agent
-	}
-	if item.Document != nil {
-		if agent, _ := item.Document.Metadata["agent_id"].(string); strings.TrimSpace(agent) != "" {
-			return strings.TrimSpace(agent)
+func firstNonEmptyTrimmed(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
 		}
 	}
 	return ""
+}
+
+func itemSourceAgentID(item Item) string {
+	var sessAgent, docAgent string
+	if item.Session != nil {
+		sessAgent = item.Session.Agent
+	}
+	if item.Document != nil {
+		docAgent, _ = item.Document.Metadata["agent_id"].(string)
+	}
+	return firstNonEmptyTrimmed(sessAgent, item.SourceAgent, docAgent)
 }
 
 func itemSourceAgentKind(item Item) string {
+	var sessKind, docKind string
 	if item.Session != nil {
-		if kind := strings.TrimSpace(item.Session.AgentKind); kind != "" {
-			return kind
-		}
-	}
-	if kind := strings.TrimSpace(item.SourceAgentKind); kind != "" {
-		return kind
+		sessKind = item.Session.AgentKind
 	}
 	if item.Document != nil {
-		if kind, _ := item.Document.Metadata["agent_kind"].(string); strings.TrimSpace(kind) != "" {
-			return strings.TrimSpace(kind)
-		}
+		docKind, _ = item.Document.Metadata["agent_kind"].(string)
 	}
-	return ""
+	return firstNonEmptyTrimmed(sessKind, item.SourceAgentKind, docKind)
 }
 
 func itemSourceSession(item Item) string {
-	session := ""
-	if item.Document != nil {
-		session = documentSession(*item.Document)
-	}
-	if session == "" {
-		session = strings.TrimSpace(item.Source)
-	}
 	if item.Session != nil {
-		session = item.Session.ID
+		return item.Session.ID
 	}
-	return session
+	if item.Document != nil {
+		if s := documentSession(*item.Document); s != "" {
+			return s
+		}
+	}
+	return strings.TrimSpace(item.Source)
+}
+
+func resolveItemAgentBrand(item Item) (kind, display string, ok bool) {
+	if k, d, ok := agentBrandFromKind(itemSourceAgentKind(item)); ok {
+		return k, d, true
+	}
+	if k, d, ok := agentBrandFromID(itemSourceAgentID(item)); ok {
+		return k, d, true
+	}
+	if session := itemSourceSession(item); session != "" {
+		if name, _, found := strings.Cut(sessionIdentity(session), " 会话"); found && name != "Agent" {
+			if k, d, ok := agentBrandFromKind(name); ok {
+				return k, d, true
+			}
+			return "", name, true
+		}
+	}
+	return "", "", false
 }
 
 // Use the retained source agent kind (preferred) or legacy ID/session identity,
 // never the project name or memory text.
 func recentAgentIcon(item Item) *ui.SVG {
-	if kind, _, ok := agentBrandFromKind(itemSourceAgentKind(item)); ok {
-		return agentBrandIcon(kind)
-	}
-	if kind, _, ok := agentBrandFromID(itemSourceAgentID(item)); ok {
-		return agentBrandIcon(kind)
-	}
-	session := itemSourceSession(item)
-	if session == "" {
-		return kitui.IconDoc
-	}
-	name, _, ok := strings.Cut(sessionIdentity(session), " 会话")
-	if !ok {
-		return kitui.IconDoc
-	}
-	if kind, found := map[string]string{
-		"Codex":       "codex",
-		"TRAE CLI":    "traex",
-		"TRAE IDE":    "trae_ide",
-		"TRAE CN":     "trae_ide",
-		"pi":          "pi",
-		"Claude Code": "claude_code",
-		"opencode":    "opencode",
-		"Cursor":      "cursor",
-		"cursor":      "cursor",
-		"Agy":         "antigravity",
-		"Gemini":      "gemini",
-	}[name]; found {
+	if kind, _, ok := resolveItemAgentBrand(item); ok && kind != "" {
 		return agentBrandIcon(kind)
 	}
 	return kitui.IconDoc
 }
 
 func sourceAgentName(item Item) string {
-	if _, display, ok := agentBrandFromKind(itemSourceAgentKind(item)); ok {
+	if _, display, ok := resolveItemAgentBrand(item); ok && display != "" {
 		return display
 	}
-	if _, display, ok := agentBrandFromID(itemSourceAgentID(item)); ok {
-		return display
-	}
-	session := itemSourceSession(item)
-	if session == "" {
-		return "Agent 未记录"
-	}
-	name, _, ok := strings.Cut(sessionIdentity(session), " 会话")
-	if !ok || name == "Agent" {
-		return "Agent 未记录"
-	}
-	return name
+	return "Agent 未记录"
 }
