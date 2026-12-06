@@ -836,7 +836,11 @@ func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWor
 	if local, err := store.KeepGatewayDeliveryLocal(ctx, item, item.Automatic && !acl.CanAutoProcess); local || err != nil {
 		return local, err
 	}
-	payload.SourceMeta.SessionID = firstNonEmptyString(payload.SourceMeta.SessionID, item.SessionID)
+	if item.Kind != string(engine.IngestKindDocument) {
+		// Documents carry their real source session (if any) from admission; the
+		// archive grouping key is not conversation provenance.
+		payload.SourceMeta.SessionID = firstNonEmptyString(payload.SourceMeta.SessionID, item.SessionID)
+	}
 	if payload.SourceMeta.ExternalMetadata == nil {
 		payload.SourceMeta.ExternalMetadata = map[string]any{}
 	}

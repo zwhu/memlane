@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"log"
 	"maps"
 	"net"
 	"net/http"
@@ -254,6 +255,9 @@ func NewServer(cfg Config) (*Server, error) {
 	s.inbox = &InboxWorker{cfg: cfg, store: store, wake: make(chan struct{}, cfg.InboxWorkers), server: s}
 	s.toolGraph.resetDispatch()
 	s.reconcileStaleToolGraphJobs(context.Background())
+	if _, err := s.ensureDefaultCommon(context.Background()); err != nil {
+		log.Printf("gateway default common dataset not bound: %v", err)
+	}
 	s.handler = s.routes()
 	return s, nil
 }
@@ -348,6 +352,7 @@ func (s *Server) routes() http.Handler {
 		{"PUT /api/common/{doc}", s.saveCommon},
 		{"DELETE /api/common/{doc}", s.deleteCommon},
 		{"PUT /api/common/acl/{agent_id}", s.commonACL},
+		{"POST /api/common/reconcile", s.reconcileCommon},
 		{"GET /api/search", s.search},
 		{"POST /api/search", s.search},
 		{"POST /api/generation/profiles", s.saveProfile},

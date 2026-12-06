@@ -122,7 +122,7 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 
 完整实现位于 [core/gateway/mcp/tools.go](../../core/gateway/mcp/tools.go) 与 [core/gateway/mcp_remember.go](../../core/gateway/mcp_remember.go)：
 
-1. **输入与确定性幂等键**：支持 `kind` 为 `document`（默认）、`capture_qa` 或 `capture_trace`，以及可选 `session_id`、`message_id`、`idempotency_key`、`context_date`、`metadata`。若调用方未显式传入 `idempotency_key`，当 `session_id` 与 `message_id` 齐全时按 `(receiptUser, datasetID, sessionID, messageID, kind)` 计算 `mcp:<sha256>`；否则对完整规范化内容与元数据计算确定性 `mcp:<sha256>`，确保客户端重试不产生重复入库。
+1. **输入与确定性幂等键**：支持 `kind` 为 `document`（默认）、`capture_qa` 或 `capture_trace`，以及可选 `session_id`、`message_id`、`idempotency_key`、`context_date`、`metadata`。若调用方未显式传入 `idempotency_key`，当 `session_id` 与 `message_id` 齐全时按 `(receiptUser, datasetID, sessionID, messageID, kind)` 计算 `mcp:<sha256>`；否则对完整规范化内容与元数据计算确定性 `mcp:<sha256>`，确保客户端重试不产生重复入库。`kind=document` 未显式传 `session_id` 时，网关仅用幂等键作原始归档分组键，不将其写为记忆来源会话（`memories.session_id` 留空，避免伪造「查看来源会话」）；未传 `context_date` 时 `effective_date` 回退为入库当天本地日期。
 2. **单事务入账与去重**：持有 `RegistryLocker` 二次复核项目与 `maintain` 权限后，在 `memlane.sqlite3` 单事务内按采集键核对 `messages` 的消息归属、引擎回执与任务状态（生成确定性 `task_id`）：
    - 同幂等键但载荷或归属不一致 → 返回冲突错误（`ErrConflict`）。
    - 同幂等键且任务已经确认完成 → 直接返回 `status: "saved", saved: true, deduplicated: true`。
