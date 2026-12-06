@@ -131,7 +131,7 @@ const (
 
 func computeToolGraphSettings(defaultsJSON string, projectJSON *string) toolGraphSettingsView {
 	defCfg := domain.ParseToolGraphConfig(defaultsJSON)
-	globalEnabled := defCfg.Enabled != nil && *defCfg.Enabled
+	globalEnabled := defCfg.Enabled == nil || *defCfg.Enabled
 	view := toolGraphSettingsView{
 		GlobalEnabled: globalEnabled,
 		Effective:     globalEnabled,
@@ -470,11 +470,11 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 
 	plan, ok := s.toolGraph.previews[proj.ID]
 	if !ok || plan.ProjectID != proj.ID || plan.DatasetID != proj.DatasetID || plan.ReviewToken != reviewToken || time.Since(plan.CreatedAt) > toolGraphPreviewTTL {
-		writeError(w, http.StatusConflict, "tool_graph_scope_changed", "请重新预览待提炼的工具记录范围")
+		writeError(w, http.StatusConflict, "tool_graph_scope_changed", "请重新预览待提炼的工具轨迹范围")
 		return
 	}
 	if len(plan.SessionIDs) == 0 {
-		writeError(w, http.StatusConflict, "tool_graph_empty_scope", "当前没有需要提炼的新工具记录")
+		writeError(w, http.StatusConflict, "tool_graph_empty_scope", "当前没有需要提炼的新工具轨迹")
 		return
 	}
 	jobs, err := s.projectToolGraphJobs(ctx, proj.ID, proj.DatasetID)

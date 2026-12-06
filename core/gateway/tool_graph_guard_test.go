@@ -106,3 +106,32 @@ func TestToolGraphGuardRetryReconcilesArchivedImmediateTrace(t *testing.T) {
 		t.Fatalf("retry reconciliation: checked=%v ids=%v capture=%s phase=%s unknown=%t", checked, ids, capture, phase, unknown)
 	}
 }
+
+func TestToolGraphDefaultsEnabledWhenUnset(t *testing.T) {
+	s, _, _ := testServer(t, nil)
+	manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	dir := decodeRecMap(t, manage(t, s, http.MethodGet, "/api/projects", "", http.StatusOK))
+	tg, _ := dir["tool_graph"].(map[string]any)
+	if tg["global_enabled"] != true || tg["effective"] != true || tg["source"] != "global" {
+		t.Fatalf("unset global tool_graph defaults = %#v, want global_enabled=true effective=true", tg)
+	}
+	projects, _ := dir["projects"].([]any)
+	if len(projects) != 1 {
+		t.Fatalf("projects = %#v", projects)
+	}
+	ptg, _ := projects[0].(map[string]any)["tool_graph"].(map[string]any)
+	if ptg["global_enabled"] != true || ptg["effective"] != true || ptg["override"] != nil || ptg["source"] != "global" {
+		t.Fatalf("unset project tool_graph defaults = %#v, want effective=true override=nil", ptg)
+	}
+	// Automatic non-low-signal capture_trace is admitted without explicitly enabling the toggle.
+	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"default-on","kind":"capture_trace","content":{"origin_function":"Bash","method_params":{"command":"go test ./..."},"status":"success"}}`, http.StatusAccepted)
+	if out["accepted"] != true || out["delivery_purpose"] != "tool_evidence" {
+		t.Fatalf("default-on trace ingest = %#v", out)
+	}
+	// Explicit global disable still blocks automatic capture_trace.
+	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+	out = agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"default-on","kind":"capture_trace","content":{"origin_function":"Bash","method_params":{"command":"go test ./app"},"status":"success"}}`, http.StatusOK)
+	if out["accepted"] != false || out["status"] != string(traceSkipPolicy) {
+		t.Fatalf("explicitly disabled trace ingest = %#v", out)
+	}
+}

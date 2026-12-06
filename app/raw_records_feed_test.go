@@ -291,7 +291,7 @@ func TestRawRecordsUIParityAndMotionWithKnowledge(t *testing.T) {
 			sess := Session{ID: "codex_demo", Dataset: "ds", User: "u1", Updated: now}
 			doc := Document{ID: "doc-1", Dataset: "ds", Name: "README.md", Updated: now, Created: now}
 			allItems := []Item{
-				{ID: sess.ID, Dataset: "ds", Kind: "会话", Title: "排查原始记录加载性能", SessionSummary: "已保存 3 轮问答 · 8 条工具记录", Date: now, Session: &sess, ReadingState: "ready", BodyLoaded: true, Detail: &SessionDetail{Session: sess, Count: 3, ToolCount: 8, QAs: []QA{{ID: "q1", Question: "Q", Answer: "A"}}}},
+				{ID: sess.ID, Dataset: "ds", Kind: "会话", Title: "排查原始记录加载性能", SessionSummary: "已保存 3 轮问答 · 8 条工具轨迹", Date: now, Session: &sess, ReadingState: "ready", BodyLoaded: true, Detail: &SessionDetail{Session: sess, Count: 3, ToolCount: 8, QAs: []QA{{ID: "q1", Question: "Q", Answer: "A"}}}},
 				{ID: doc.ID, Dataset: "ds", Kind: "文档", Title: doc.Name, Date: now, Document: &doc},
 			}
 			s.Loaded = true

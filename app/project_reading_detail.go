@@ -162,7 +162,7 @@ func (a *App) projectDeleteDialog(c *ui.Context, s *pane, i Item) {
 	archived := target.Session != nil && target.Session.ArchiveBacked
 	title, cancel, confirm, label, desc := fmt.Sprintf("删除『%s』？", projectDeleteTitle(target)), "保留记忆", "确认删除", "确认删除记忆", "产生这条记忆的原始对话会保留。"
 	if archived {
-		title, cancel, confirm, label, desc = "清除会话原文？", "保留原文", "确认清除原文", "确认清除会话原文", "清除本地归档的问答、工具记录与对应的引擎缓存。已生成的记忆会保留。"
+		title, cancel, confirm, label, desc = "清除会话原文？", "保留原文", "确认清除原文", "确认清除会话原文", "清除本地归档的问答、工具轨迹与对应的引擎缓存。已生成的记忆会保留。"
 		if a.projectUI.ArchiveCleanup == "pending" {
 			title, cancel, confirm, label, desc = "引擎缓存待清除", "关闭", "查看清除进度", "查看引擎缓存清除进度", "本地原文已清除。引擎缓存由后台清除，可在这里查看进度。"
 		} else if a.projectUI.ArchiveCleanup == "needs_review" {

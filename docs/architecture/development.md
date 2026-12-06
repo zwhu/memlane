@@ -34,7 +34,7 @@ sh scripts/go.sh run ./cmd/memlane setup doctor --json
 - **单一日常库与重启边界**：日常运行、桌面与真机验证使用同一配置库。新库默认 `~/.memlane/library-native/memlane.sqlite3`（Unified Schema v30 统一单库）。v30 前迁移代码已退役；旧 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及非 v30 旧库只读保护，原生启动拒绝打开。修改服务源码、模型或配置时先用原配置 `dev stop`，再修改并 `dev start`。电脑重启后手动启动，开发态不注册 helper。
 - **磁盘门禁与仓库钩子**：受管开发任务经 `sh scripts/devtool.sh task -- <cmd>` 执行，至少保留 `50 GiB` 可用磁盘空间（运行中低于 `55 GiB` 自动停止；独立 `.app` 安装态监控阈值为最低 `2 GiB` / 告警线 `5 GiB`）。首次提交前执行 `sh scripts/install-hooks.sh` 启用局部 `.githooks` 与仓库级提交身份守卫（不改全局 `~/.gitconfig`）。除非用户明确要求，开发阶段不执行 DMG 打包、签名、公证、更新或 helper 安装。
 - **MyGo 字体抗锯齿补丁**：首页字体抗锯齿通过 `scripts/patches/mygo-antialiased.json` 固定 MyGo 0.7.4 两个源文件及其 SHA，`scripts/go.sh` 经 `sh scripts/devtool.sh go-exec` 调用 [MyGo SDK 工具](../../tools/devtool/mygo_sdk.go)，在 `.local/mygo-sdk/` 准备私有 SDK 并通过 `-modfile` 编译（不改模块缓存与 `go.mod`/`go.sum`）；升级 MyGo 前需先评审该补丁，上游支持等价主题标志后移除。
-- **检索调试。** Hook 快查、主动图谱查询和归档回读共用网关权限。通过 MCP `read_archive` 核对出处并查看授权会话中保存的工具记录。 [MCP 工具](mcp.md)
+- **检索调试。** Hook 快查、主动图谱查询和归档回读共用网关权限。通过 MCP `read_archive` 核对出处并查看授权会话中保存的工具轨迹。 [MCP 工具](mcp.md)
 - **调度默认值。** `InboxWorkers=4`（保留 1 个快采集槽），`CompletionMaxConcurrency=4`，`SessionExtractFallback=24h`，`SessionExtractBatchSize=150`，`DatasetExtractCooldown=0`。同会话成功后 24h 自动冷却单独适用于后继批次。默认量子为 16 轮、48 条、48 KiB，首片和续片老化阈值分别为 15 分钟、5 分钟。 [守护默认值](../../cmd/memlane/daemon.go) · [切片与调度](../../core/domain/unified_extraction.go)
 
 ## 统一门禁与静态检查

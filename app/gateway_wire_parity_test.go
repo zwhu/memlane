@@ -617,7 +617,7 @@ func TestGatewayWireParityRawRecordsSubagentsAndLabelCleanup(t *testing.T) {
 		t.Fatalf("UI missing 子会话 (2) tab on parent session: %v", tt.Texts())
 	}
 	clickProjectUI(t, tt, "子会话 (2)")
-	if !s.SessionSubagents || !tt.HasText("已保存 0 轮问答 · 5 条工具记录") || !tt.HasText("已保存 0 轮问答 · 3 条工具记录") {
+	if !s.SessionSubagents || !tt.HasText("已保存 0 轮问答 · 5 条工具轨迹") || !tt.HasText("已保存 0 轮问答 · 3 条工具轨迹") {
 		t.Fatalf("UI subagents tab missing verifier(5) / monitor(3) cards: %v", tt.Texts())
 	}
 }

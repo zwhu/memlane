@@ -31,7 +31,7 @@ func ToolGraphEffective(defaultsJSON, projectJSON string) bool {
 		return *override
 	}
 	enabled := ParseToolGraphEnabled(defaultsJSON)
-	return enabled != nil && *enabled
+	return enabled == nil || *enabled
 }
 
 func unifiedProjectToolGraphEnabled(ctx context.Context, db sqlReader, project string) (bool, error) {
@@ -74,6 +74,6 @@ func (s *Store) UpdateToolGraphSettings(ctx context.Context, project string, ena
 				OR extract_phase='succeeded' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')<>'tool_graph')
 			AND EXISTS(SELECT 1 FROM projects p WHERE p.dataset_id=messages.dataset_id AND p.id=messages.project_id AND (?='' OR p.id=?)
 				AND NOT coalesce(json_extract(p.tool_graph_json,'$.enabled'),
-					(SELECT json_extract(payload_json,'$.tool_graph.enabled') FROM ops_records WHERE `+unifiedDefaults+`),0))`, stamp, project, project)
+					(SELECT json_extract(payload_json,'$.tool_graph.enabled') FROM ops_records WHERE `+unifiedDefaults+`),1))`, stamp, project, project)
 	})
 }

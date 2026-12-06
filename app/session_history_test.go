@@ -132,8 +132,8 @@ func TestSourceHistoryStartsAtFirstPageAndReturnsToKnowledge(t *testing.T) {
 	require(t, !(len(s.Selected.Detail.QAs) != 40 || s.Selected.Detail.QAs[20].Question != "source question 20"), "next source page did not load")
 	scroll.Y = 0
 	tt.Frame()
-	clickProjectUI(t, tt, "工具记录")
-	require(t, !(!s.SessionTools || !tt.HasText("继续加载工具记录")), "source tool pages are not reachable through the UI")
+	clickProjectUI(t, tt, "工具轨迹")
+	require(t, !(!s.SessionTools || !tt.HasText("继续加载工具轨迹")), "source tool pages are not reachable through the UI")
 	fixtureImage(t, tt, "source-history-tools")
 	toolScroll := s.DetailScroll[s.Selected.Key()+"/tools"]
 	toolScroll.Y = toolScroll.MaxY
@@ -327,7 +327,7 @@ func TestSessionDetailStationaryPanelTabSwitchAndVirtualization(t *testing.T) {
 					Dataset:        "ds",
 					Kind:           "会话",
 					Title:          fmt.Sprintf("subagent topic %d", n),
-					SessionSummary: "已保存 2 轮问答 · 5 条工具记录",
+					SessionSummary: "已保存 2 轮问答 · 5 条工具轨迹",
 					Date:           now,
 					Session:        &subSess,
 				})
@@ -376,8 +376,8 @@ func TestSessionDetailStationaryPanelTabSwitchAndVirtualization(t *testing.T) {
 			docEnter0 := a.motionRuns.docEnter
 			fade0 := a.motionRuns.docBodyFade
 
-			// 1. Switch 问答 -> 工具记录: header/tabs stationary, no docEnter replay, body fades cleanly, virtualized.
-			clickProjectUI(t, tt, "工具记录")
+			// 1. Switch 问答 -> 工具轨迹: header/tabs stationary, no docEnter replay, body fades cleanly, virtualized.
+			clickProjectUI(t, tt, "工具轨迹")
 			tt.Advance(350 * time.Millisecond)
 			tt.Frame()
 			assertHeaderStationary("switching to tools")
@@ -406,7 +406,7 @@ func TestSessionDetailStationaryPanelTabSwitchAndVirtualization(t *testing.T) {
 			requiref(t, a.motionRuns.docBodyFade == fadeBeforeExpand, "[%s] expanding trace must not trigger docBodyFade (%d->%d)", appearance, fadeBeforeExpand, a.motionRuns.docBodyFade)
 			assertHeaderStationary("expanding trace")
 
-			// 2. Switch 工具记录 -> 子会话 (3) -> 问答.
+			// 2. Switch 工具轨迹 -> 子会话 (3) -> 问答.
 			fadeBeforeSub := a.motionRuns.docBodyFade
 			clickProjectUI(t, tt, "子会话 (3)")
 			tt.Advance(350 * time.Millisecond)
@@ -821,7 +821,7 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 
 			// 2. Switch to 子会话 (13) tab -> see BOTH QA+tool subagent and 0-QA tool-only subagent.
 			clickProjectUI(t, tt, "子会话 (13)")
-			requiref(t, !(!s.SessionSubagents || !tt.HasText("共 13 个关联子会话") || !tt.HasText("排查子会话并发") || !tt.HasText("已保存 1 轮问答 · 2 条工具记录") || !tt.HasText("已保存 0 轮问答 · 1 条工具记录")), "[%s] subagents list view missing QA/tool subagent cards: %v", appearance, tt.Texts())
+			requiref(t, !(!s.SessionSubagents || !tt.HasText("共 13 个关联子会话") || !tt.HasText("排查子会话并发") || !tt.HasText("已保存 1 轮问答 · 2 条工具轨迹") || !tt.HasText("已保存 0 轮问答 · 1 条工具轨迹")), "[%s] subagents list view missing QA/tool subagent cards: %v", appearance, tt.Texts())
 			clickProjectUI(t, tt, "btw：汇报进度")
 			drainReading(t, updates, func() bool {
 				return !s.Reading && s.Selected != nil && s.Selected.ID == btwChild.ID && s.SourcePage != nil
@@ -838,24 +838,24 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 				return !s.Reading && s.Selected != nil && s.Selected.ID == childQAID && s.SourcePage != nil
 			})
 			tt.Frame()
-			requiref(t, !(s.SessionTools), "[%s] QA-containing subagent should default to 问答 tab, not 工具记录", appearance)
+			requiref(t, !(s.SessionTools), "[%s] QA-containing subagent should default to 问答 tab, not 工具轨迹", appearance)
 			requiref(t, !(!tt.HasText("返回主会话") || !tt.HasText("上游消息") || !tt.HasText("Research prompt from coordinator") || !tt.HasText("Agent-to-agent finding details")), "[%s] QA subagent reader missing expected dialogue or parent bar: %v", appearance, tt.Texts())
-			// Can also switch to 工具记录 on the same subagent!
-			clickProjectUI(t, tt, "工具记录")
-			requiref(t, !(!s.SessionTools || !tt.HasText("Grep")), "[%s] failed switching to 工具记录 on QA+tools subagent: %v", appearance, tt.Texts())
+			// Can also switch to 工具轨迹 on the same subagent!
+			clickProjectUI(t, tt, "工具轨迹")
+			requiref(t, !(!s.SessionTools || !tt.HasText("Grep")), "[%s] failed switching to 工具轨迹 on QA+tools subagent: %v", appearance, tt.Texts())
 
 			// 4. Click 返回主会话 -> instantaneously returns to parent's 子会话 (13) tab.
 			clickProjectUI(t, tt, "返回主会话")
 			tt.Frame()
 			requiref(t, !(s.Selected == nil || s.Selected.ID != parentID || !s.SessionSubagents), "[%s] expected immediate return to parent subagents tab, got selected=%v subagentsTab=%v", appearance, s.Selected, s.SessionSubagents)
 
-			// 5. Click 0-QA tool-only subagent -> opens full reader defaulting to 工具记录 tab, with 问答 still reachable.
+			// 5. Click 0-QA tool-only subagent -> opens full reader defaulting to 工具轨迹 tab, with 问答 still reachable.
 			clickProjectUI(t, tt, fmt.Sprintf("子会话 · image-generator：子会话 · image-generator"))
 			drainReading(t, updates, func() bool {
 				return !s.Reading && s.Selected != nil && s.Selected.ID == childToolsID && s.SourcePage != nil
 			})
 			tt.Frame()
-			requiref(t, !(!s.SessionTools || !tt.HasText("generate_image")), "[%s] 0-QA subagent should default to 工具记录 and show traces: %v", appearance, tt.Texts())
+			requiref(t, !(!s.SessionTools || !tt.HasText("generate_image")), "[%s] 0-QA subagent should default to 工具轨迹 and show traces: %v", appearance, tt.Texts())
 			clickProjectUI(t, tt, "问答")
 			requiref(t, !(s.SessionTools || !tt.HasText("此会话尚无已保存的问答")), "[%s] 问答 tab should still be inspectable on tool-only subagent: %v", appearance, tt.Texts())
 

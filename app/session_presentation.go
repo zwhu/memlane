@@ -29,7 +29,7 @@ func itemSessionIdentity(i Item) string {
 	return reading.SessionIdentityWithAgentKind(i.ID, itemSourceAgentID(i), itemSourceAgentKind(i))
 }
 func sessionCoverage(d SessionDetail) string {
-	return fmt.Sprintf("已保存 %d 轮问答 · %d 条工具记录", d.Count, d.ToolCount)
+	return fmt.Sprintf("已保存 %d 轮问答 · %d 条工具轨迹", d.Count, d.ToolCount)
 }
 func sessionHistoryMissing(i Item) bool {
 	return i.Detail != nil && i.Detail.HistoryAvailable != nil && !*i.Detail.HistoryAvailable

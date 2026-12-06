@@ -1448,7 +1448,7 @@ func (a *Controller) onboardingProviderSection(c *ui.Context, tok *kitui.Tokens,
 			})
 		})
 
-		note := "对话和工具记录会发送到上述接口地址，费用按服务商规则计算。"
+		note := "对话和工具轨迹会发送到上述接口地址，费用按服务商规则计算。"
 		if isOllama {
 			note = "提炼请求仅发送到本机 Ollama 服务，无需 API Key。"
 		}

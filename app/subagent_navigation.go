@@ -132,7 +132,7 @@ func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 			if hasParent {
 				accentContextBackButton(c, "subagent-return-parent-btn", "sub-back-bg", "返回主会话", func() { a.returnToParentSession(s) })
 			}
-			kitui.AccentChip(c, &tok.Tokens, badge, "由主会话派生的子会话，可能包含 Agent 对话与工具记录")
+			kitui.AccentChip(c, &tok.Tokens, badge, "由主会话派生的子会话，可能包含 Agent 对话与工具轨迹")
 			if parentTitle != "" {
 				homeText(c, parentTitle, homeMeta).SingleLine().Grow(1).MinWidth(0)
 			} else {

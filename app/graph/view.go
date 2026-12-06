@@ -174,7 +174,7 @@ func parseSelectedNode(raw string) selectedNodeInfo {
 	for _, s := range obj.BelongsToSet {
 		switch strings.TrimSpace(s) {
 		case "agent_trace_feedbacks":
-			sources = append(sources, "工具调用消息")
+			sources = append(sources, "工具轨迹")
 		case "user_sessions_from_cache":
 			sources = append(sources, "会话对话")
 		default:

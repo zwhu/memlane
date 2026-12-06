@@ -120,7 +120,7 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 	if paged && s.SessionTools {
 		rows := make([]detailRow, 0, len(i.Detail.Traces)+3)
 		if i.Detail.ToolCount == 0 && len(i.Detail.Traces) == 0 {
-			rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-tools:" + i.Key(), text: "此会话尚无已保存的工具记录。"})
+			rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-tools:" + i.Key(), text: "此会话尚无已保存的工具轨迹。"})
 		} else {
 			rows = appendTraceRows(rows, a, s, i, i.Detail.Traces, uniqueKey)
 		}
@@ -135,9 +135,9 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 		})
 	}
 	if len(i.Detail.QAs) == 0 {
-		msg := "此会话尚无已保存的问答；下方仅为已保存的工具记录。"
+		msg := "此会话尚无已保存的问答；下方仅为已保存的工具轨迹。"
 		if paged {
-			msg = "此会话尚无已保存的问答，可切换到工具记录查看。"
+			msg = "此会话尚无已保存的问答，可切换到工具轨迹查看。"
 		}
 		rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-qas:" + i.Key(), text: msg})
 	}
@@ -348,7 +348,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 					s.Tools[toolKey] = !s.Tools[toolKey]
 				})
 				if r.expanded && t.Truncated && i.Session != nil && i.Session.ArchiveBacked {
-					projectLink(c, "读取完整工具记录", func() { a.readFullSessionMessage(s, i, t.ArchiveID, "capture_trace") }).Disabled(s.Reading)
+					projectLink(c, "读取完整工具轨迹", func() { a.readFullSessionMessage(s, i, t.ArchiveID, "capture_trace") }).Disabled(s.Reading)
 				}
 			})
 		})
@@ -367,7 +367,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		})
 	case detailRowSubagentIntro:
 		detailWrap(c, 0, sp3, func() {
-			homeText(c, "以下子会话由当前主会话派生，可能包含 Agent 之间的问答对话与工具调用，点击查看完整记录。", homeMeta)
+			homeText(c, "以下子会话由当前主会话派生，可能包含 Agent 之间的问答对话与工具轨迹，点击查看完整记录。", homeMeta)
 		})
 	case detailRowSubagentCard:
 		detailWrap(c, 0, sp3, func() { a.renderSubagentCard(c, s, i, r.child) })

@@ -445,7 +445,7 @@ func TestSessionPreloadKeepsListRowGeometry(t *testing.T) {
 	before, ok := tt.Find(sessionIdentity(next.ID))
 	require(t, ok, "second row missing")
 	s.Items[0].Title = "An asynchronously loaded preview that wraps over two lines in the list"
-	s.Items[0].SessionSummary = "已保存 2 轮问答 · 3 条工具记录"
+	s.Items[0].SessionSummary = "已保存 2 轮问答 · 3 条工具轨迹"
 	tt.Frame()
 	after, _ := tt.Find(sessionIdentity(next.ID))
 	requiref(t, !(math.Abs(float64(before.X-after.X)) > .5 || math.Abs(float64(before.Y-after.Y)) > .5 || math.Abs(float64(before.H-after.H)) > .5), "title hydration shifts following row: before=%+v after=%+v", before, after)

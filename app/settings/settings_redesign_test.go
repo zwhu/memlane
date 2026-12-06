@@ -490,15 +490,15 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	a := projectUIFixture()
 	a.access.Loaded = true
 	p := AccessProject{ID: "p", Name: "项目", ToolGraph: ToolGraphSettings{Source: "global"}}
-	const projectDisabled = "关闭后，新的自动工具记录不再保存。已归档记录仍可查看。"
-	const projectEnabled = "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。"
+	const projectDisabled = "关闭后，新的自动工具轨迹不再保存。已归档轨迹仍可查看。"
+	const projectEnabled = "开启后，仅保存可参与提炼的工具轨迹。提炼会消耗较多 LLM Token。"
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Gap(20).Children(func() { a.globalToolGraphSettings(c); a.projectToolGraphSettings(c, p) })
 	}, 1200, 820)
-	assertHasText(t, tt, "工具消息参与会话提炼", "跟随全局", "开启", "关闭", projectDisabled)
+	assertHasText(t, tt, "工具轨迹参与会话提炼", "跟随全局", "开启", "关闭", projectDisabled)
 	require(t, !tt.HasText("预览建图范围"), "retired manual tool graph preview action should not be shown")
-	const enabled = "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。项目可单独设置。"
-	const disabled = "关闭后，新的自动工具记录不再保存。已归档记录仍可查看。"
+	const enabled = "开启后，仅保存可参与提炼的工具轨迹。提炼会消耗较多 LLM Token。项目可单独设置。"
+	const disabled = "关闭后，新的自动工具轨迹不再保存。已归档轨迹仍可查看。"
 	require(t, tt.HasText(disabled), "global policy does not explain automatic tool recording when disabled")
 	a.access.Directory.ToolGraph.GlobalEnabled = true
 	p.ToolGraph.Effective = true
@@ -507,7 +507,7 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	require(t, !(!tt.HasText(projectEnabled) || tt.HasText(projectDisabled)), "project policy does not reflect enabled tool evidence")
 	a.access.Message = "设置已保存；生效状态以官方核对结果为准"
 	tt.Frame()
-	require(t, tt.HasText("已保存；关闭后会立即停止未提炼工具记录参与提炼，开启仅适用于以后接收的新记录。"), "saved policy does not explain the effect on existing records")
+	require(t, tt.HasText("已保存；关闭后会立即停止未提炼工具轨迹参与提炼，开启仅适用于以后接收的新轨迹。"), "saved policy does not explain the effect on existing records")
 	a.access.Message = ""
 	tt.Frame()
 	require(t, !(tt.HasText("记忆提炼完成后，在后台构建当前项目的实体关系图谱。") || tt.HasText("更改仅影响后续任务，不会删除已有图谱或打断当前任务。")), "project card still repeats explanatory paragraphs")

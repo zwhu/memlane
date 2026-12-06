@@ -225,7 +225,7 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		save("settings-general", ttSt, dark)
 
 		// Show the recording policy in both settings surfaces.
-		const toolGraphOff = "关闭后，新的自动工具记录不再保存。已归档记录仍可查看。"
+		const toolGraphOff = "关闭后，新的自动工具轨迹不再保存。已归档轨迹仍可查看。"
 		st.access.SettingsSection = "记忆提炼"
 		ttSt.SetDark(dark)
 		ttSt.Frame()

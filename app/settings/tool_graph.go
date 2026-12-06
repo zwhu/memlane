@@ -8,7 +8,7 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-const toolGraphDisabledCopy = "关闭后，新的自动工具记录不再保存。已归档记录仍可查看。"
+const toolGraphDisabledCopy = "关闭后，新的自动工具轨迹不再保存。已归档轨迹仍可查看。"
 
 type ToolGraphSettings struct {
 	GlobalEnabled bool   `json:"global_enabled"`
@@ -36,12 +36,12 @@ func (a *Controller) saveToolGraphSetting(project string, enabled *bool) {
 
 func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 	tok, enabled := a.tokens(), a.access.Directory.ToolGraph.GlobalEnabled
-	desc := ternary(a.access.Loaded, ternary(enabled, "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。项目可单独设置。", toolGraphDisabledCopy), "正在读取工具消息的提炼设置。")
+	desc := ternary(a.access.Loaded, ternary(enabled, "开启后，仅保存可参与提炼的工具轨迹。提炼会消耗较多 LLM Token。项目可单独设置。", toolGraphDisabledCopy), "正在读取工具轨迹的提炼设置。")
 	if msg := a.access.Message; msg != "" {
-		desc = ternary(msg == "设置已保存；生效状态以官方核对结果为准", "已保存；关闭后会立即停止未提炼工具记录参与提炼，开启仅适用于以后接收的新记录。", msg)
+		desc = ternary(msg == "设置已保存；生效状态以官方核对结果为准", "已保存；关闭后会立即停止未提炼工具轨迹参与提炼，开启仅适用于以后接收的新轨迹。", msg)
 	}
 	kitui.Row(c, tok, kitui.RowOptions{
-		Key: "settings-global-tool-graph", Title: "工具消息参与会话提炼", Desc: desc, Error: a.access.DirectoryError,
+		Key: "settings-global-tool-graph", Title: "工具轨迹参与会话提炼", Desc: desc, Error: a.access.DirectoryError,
 		Control: func() {
 			if !a.access.Loaded {
 				kitui.SmallButton(c, tok, "重新读取", kitui.IconRefresh, a.RefreshProjectDirectory)
@@ -51,7 +51,7 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 				if a.access.Loaded && !a.access.Busy {
 					a.saveToolGraphSetting("", &enabled)
 				}
-			}).Label("工具消息参与会话提炼").Disabled(a.access.Busy)
+			}).Label("工具轨迹参与会话提炼").Disabled(a.access.Busy)
 		},
 	})
 }
@@ -61,12 +61,12 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 	if project.ToolGraph.Override != nil {
 		selected = ternary(*project.ToolGraph.Override, 1, 2)
 	}
-	kitui.Group(c, tok, "工具记录与图谱", "", nil, func() {
+	kitui.Group(c, tok, "工具轨迹与图谱", "", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
-			Key: "project-tool-graph-row-" + project.ID, Title: "工具消息参与会话提炼",
-			Desc: ternary(project.ToolGraph.Effective, "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。", toolGraphDisabledCopy),
+			Key: "project-tool-graph-row-" + project.ID, Title: "工具轨迹参与会话提炼",
+			Desc: ternary(project.ToolGraph.Effective, "开启后，仅保存可参与提炼的工具轨迹。提炼会消耗较多 LLM Token。", toolGraphDisabledCopy),
 			Control: func() {
-				kitui.Segmented(c, tok, "project-tool-graph-"+project.ID, "工具消息参与会话提炼", &selected, []string{"跟随全局", "开启", "关闭"}, func() {
+				kitui.Segmented(c, tok, "project-tool-graph-"+project.ID, "工具轨迹参与会话提炼", &selected, []string{"跟随全局", "开启", "关闭"}, func() {
 					if a.access.Busy {
 						return
 					}

@@ -297,7 +297,7 @@ func TestGraphViewRendersBothAppearances(t *testing.T) {
 		g.OnOpenNodeSource = func() {}
 		g.Selection = `{"belongs_to_set":["agent_trace_feedbacks","project-memlane"],"description":"Test helper for drain","entity_type":"function","id":"ent-1","name":"drainreading","stage":"entity","type":"Entity"}`
 		tt.Frame()
-		for _, want := range []string{"drainreading", "function", "来源：工具调用消息", "Test helper for drain", "概念节点 · 无直接文档出处", "收起"} {
+		for _, want := range []string{"drainreading", "function", "来源：工具轨迹", "Test helper for drain", "概念节点 · 无直接文档出处", "收起"} {
 			if !tt.HasText(want) {
 				t.Errorf("dark=%v entity selection missing %q: %v", dark, want, tt.Texts())
 			}

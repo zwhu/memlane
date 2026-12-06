@@ -412,7 +412,7 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 
 func sessionTabMeta(s *pane, item Item, p *SessionHistoryPage) (name, scrollKey string, more bool) {
 	if s.SessionTools {
-		return "工具记录", item.Key() + "/tools", p.TraceMore
+		return "工具轨迹", item.Key() + "/tools", p.TraceMore
 	}
 	return "问答", item.Key(), p.QAMore
 }
@@ -489,7 +489,7 @@ func (a *App) sourceContext(c *ui.Context, s *pane) {
 		if summary != "" {
 			ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text1).MaxLines(2).LineHeight(1.5)
 		}
-		homeText(c, "会话级出处 · 未提供具体问答或工具记录的位置。", homeMeta)
+		homeText(c, "会话级出处 · 未提供具体问答或工具轨迹的位置。", homeMeta)
 	})
 }
 
@@ -502,14 +502,14 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 	if !hasSubs {
 		s.SessionSubagents = false
 	}
-	selected, labels, statusText := 0, []string{"问答", "工具记录"}, fmt.Sprintf("问答 · 已加载 %d / %d", len(page.QAs), page.Count)
+	selected, labels, statusText := 0, []string{"问答", "工具轨迹"}, fmt.Sprintf("问答 · 已加载 %d / %d", len(page.QAs), page.Count)
 	if hasSubs {
 		labels = append(labels, fmt.Sprintf("子会话 (%d)", subTotal))
 	}
 	if hasSubs && s.SessionSubagents {
 		selected, statusText = 2, fmt.Sprintf("共 %d 个关联子会话", subTotal)
 	} else if s.SessionTools {
-		selected, statusText = 1, fmt.Sprintf("工具记录 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
+		selected, statusText = 1, fmt.Sprintf("工具轨迹 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
 	}
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp3).Margin(sp1, 0, sp1, 0).Children(func() {
 		kitui.Segmented(c, &tok.Tokens, "session-content-type", "会话内容类型", &selected, labels, func() {
