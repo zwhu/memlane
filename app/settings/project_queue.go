@@ -549,25 +549,27 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 		}
 		if failed {
 			headline, detail, tech := formatInboxFailureUI(q.LastError, q.LastErrorAt, q.RecentFailures)
-			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "proj-inbox-failure-" + p.ID, Title: ternary(q.InboxFailed > 0, fmt.Sprintf("采集队列有 %d 项失败", q.InboxFailed), "最近采集失败"),
-				Error: q.InboxRetryError, Leading: func() { kitui.StatusDot(c, tok, "fail") },
-				DescExtra: func() { kitui.Text(c, tok, headline+" · "+detail, kitui.RoleBody).FillWidth().MinWidth(0) },
-				Control: func() {
-					if len(q.RecentFailures) > 0 && q.RecentFailures[0].ErrorCode == "codex_model_unavailable" {
-						kitui.SmallButton(c, tok, "打开提炼设置", nil, a.openSettingsFromDeferredBanner)
-					}
-					if tech != "" {
-						kitui.SmallButton(c, tok, ternary(q.ShowFailureTech, "收起技术详情", "查看技术详情"), nil, func() { q.ShowFailureTech = !q.ShowFailureTech })
-					}
-					kitui.SmallPrimaryButton(c, tok, "一键重试", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled)
-				},
-			})
-			if q.ShowFailureTech && tech != "" {
-				ui.Column(c.Key("proj-inbox-tech-"+p.ID)).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+20).Children(func() {
-					kitui.Text(c, tok, tech, kitui.RoleBody).FillWidth().Padding(kitui.Sp2, kitui.Sp3).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius)
+			ui.Column(c.Key("proj-inbox-failure-item-" + p.ID)).FillWidth().Gap(0).Children(func() {
+				kitui.Row(c, tok, kitui.RowOptions{
+					Key: "proj-inbox-failure-" + p.ID, Title: ternary(q.InboxFailed > 0, fmt.Sprintf("采集队列有 %d 项失败", q.InboxFailed), "最近采集失败"),
+					Error: q.InboxRetryError, Leading: func() { kitui.StatusDot(c, tok, "fail") },
+					DescExtra: func() { kitui.Text(c, tok, headline+" · "+detail, kitui.RoleBody).FillWidth().MinWidth(0) },
+					Control: func() {
+						if len(q.RecentFailures) > 0 && q.RecentFailures[0].ErrorCode == "codex_model_unavailable" {
+							kitui.SmallButton(c, tok, "打开提炼设置", nil, a.openSettingsFromDeferredBanner)
+						}
+						if tech != "" {
+							kitui.SmallButton(c, tok, ternary(q.ShowFailureTech, "收起技术详情", "查看技术详情"), nil, func() { q.ShowFailureTech = !q.ShowFailureTech })
+						}
+						kitui.SmallPrimaryButton(c, tok, "一键重试", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled)
+					},
 				})
-			}
+				if q.ShowFailureTech && tech != "" {
+					ui.Column(c.Key("proj-inbox-tech-"+p.ID)).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+kitui.Sp5).Children(func() {
+						kitui.Text(c, tok, tech, kitui.RoleBody).FillWidth().MinWidth(0).Padding(kitui.Sp2, kitui.Sp3).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius)
+					})
+				}
+			})
 		}
 		if q.InboxProcessing > 0 || q.InboxPending > 0 {
 			pt := ternary(q.InboxProcessing > 0 && q.InboxPending > 0, fmt.Sprintf("正在处理 %d 条，另有 %d 条等待处理", q.InboxProcessing, q.InboxPending),

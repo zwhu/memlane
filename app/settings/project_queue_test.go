@@ -751,3 +751,157 @@ func TestProjectExtractionReminderDismissal(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectQueueFailureWrappedSubtitleAndTechDetailsSpacing(t *testing.T) {
+	const (
+		shortSummary = "提炼服务暂时无法连接"
+		shortNextAct = "点击「一键重试」。"
+		twoLineSum   = "等待模型提炼响应超时。原文已保存在本机"
+		twoLineNext  = "请稍后点击「一键重试」；若持续超时，请检查模型响应速度或网络状态。"
+		threeLineSum = "等待模型提炼响应超时，连续三次请求均未在限定时间内返回结构化结果。原文已保存在本机"
+		threeLineAct = "请稍后点击「一键重试」；若持续超时，请检查模型响应速度、代理配置或当前网络状态，并在「记忆提炼」设置中确认所选模型可用。"
+		techErr      = "codex_timeout · context deadline exceeded (bridge_request_id=0123abcd1234abcd0123abcd1234abcd)"
+	)
+	near := func(got, want, eps float32) bool {
+		d := got - want
+		if d < 0 {
+			d = -d
+		}
+		return d <= eps
+	}
+	makeHost := func(summary, nextAct, retryErr string, expanded bool) (*testHost, *ProjectQueueState) {
+		a, q := projectQueueFixture()
+		q.InboxFailed = 3
+		q.InboxPending = 2
+		q.LastError = techErr
+		q.LastErrorAt = "2026-12-07T02:44:00Z"
+		q.InboxRetryError = retryErr
+		q.RecentFailures = []api.InboxFailure{{
+			ID:                 "flush:TIMEOUT-1",
+			ExtractAttemptID:   "ATTEMPT9988",
+			ExtractFailedPhase: "extract_call",
+			Attempts:           3,
+			LastError:          techErr,
+			LastErrorAt:        "2026-12-07T02:44:00Z",
+			ErrorCode:          "codex_timeout",
+			Summary:            summary,
+			NextAction:         nextAct,
+		}}
+		q.ShowFailureTech = expanded
+		return a, q
+	}
+	renderPage := func(a *testHost, appearance string, w, h int) *ui.Tester {
+		a.appearance = appearance
+		tt := ui.NewTester(func(c *ui.Context) {
+			applyAppearance(a.effectiveDark(c.Theme().Dark))
+			ui.Themed(c, homeTheme).Fill().Background(a.tokens().Bg).Children(func() {
+				a.projectSettingsPage(c)
+			})
+		}, w, h)
+		tt.SetScale(2)
+		tt.SetDark(appearance == "dark")
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		tt.Advance(time.Second)
+		tt.Frame()
+		return tt
+	}
+	t.Cleanup(func() { applyAppearance(false) })
+
+	// 1. Verify exact 2-line wrapped user-reported case across light/dark @2x, both collapsed and expanded.
+	for _, appearance := range []string{"light", "dark"} {
+		a, q := makeHost(twoLineSum, twoLineNext, "", false)
+		tt := renderPage(a, appearance, 1200, 820)
+		headline, detail, tech := formatInboxFailureUI(q.LastError, q.LastErrorAt, q.RecentFailures)
+
+		autoTitle, ok := tt.Find("自动采集已开启 · 正常")
+		require(t, ok, "missing auto-capture sibling title")
+		failTitle, ok := tt.Find("采集队列有 3 项失败")
+		require(t, ok, "missing failure title")
+		failSub, ok := tt.Find(headline + " · " + detail)
+		require(t, ok, "missing failure subtitle")
+		pendTitle, ok := tt.Find("有 2 条原始记录等待处理")
+		require(t, ok, "missing pending sibling title")
+		requiref(t, failTitle.Y > autoTitle.Y+autoTitle.H, "[%s] failure row overlapped auto-capture row", appearance)
+		requiref(t, failSub.Y >= failTitle.Y+failTitle.H+kitui.Sp1-0.5, "[%s] failure subtitle overlapped title", appearance)
+		requiref(t, failSub.H >= 32, "[%s] expected 2-line wrapped failure subtitle, got height %.1f", appearance, failSub.H)
+		collapsedGap := pendTitle.Y - (failSub.Y + failSub.H)
+		requiref(t, near(collapsedGap, 2*kitui.Sp3+1, 1.0), "[%s] collapsed failure->pending gap=%.1f, want %.1f", appearance, collapsedGap, 2*kitui.Sp3+1)
+		fixtureImage(t, tt, "failure-wrapped-collapsed-"+appearance)
+
+		// Expand technical details.
+		q.ShowFailureTech = true
+		tt.Frame()
+		fixtureImage(t, tt, "failure-wrapped-tech-"+appearance)
+
+		failSubExp, ok := tt.Find(headline + " · " + detail)
+		require(t, ok, "missing expanded failure subtitle")
+		techBox, ok := tt.Find(tech)
+		require(t, ok, "missing expanded technical details")
+		pendExp, ok := tt.Find("有 2 条原始记录等待处理")
+		require(t, ok, "missing pending sibling row after expand")
+
+		subToTechGap := techBox.Y - (failSubExp.Y + failSubExp.H)
+		requiref(t, near(subToTechGap, kitui.Sp3, 0.6), "[%s] gap between 2-line subtitle and expanded tech details = %.1f, want %.1f (Sp3, no stray divider)", appearance, subToTechGap, kitui.Sp3)
+		techToPendGap := pendExp.Y - (techBox.Y + techBox.H)
+		requiref(t, near(techToPendGap, 2*kitui.Sp3+1, 1.0), "[%s] gap between expanded tech details and pending sibling = %.1f, want %.1f", appearance, techToPendGap, 2*kitui.Sp3+1)
+
+		// Verify no stray Group divider line is painted in the gap between the failure subtitle and tech details box.
+		img := tt.Image()
+		tok := kitui.TokensFor(appearance == "dark")
+		wantFill := tok.Fill1
+		gutterX := int((failSubExp.X - 24) * 2) // inside Group Fill1 background, left of status dot
+		for y := int((failSubExp.Y+failSubExp.H+2)*2); y < int((techBox.Y-1)*2); y++ {
+			px := img.RGBAAt(gutterX, y)
+			if px.R != wantFill.R || px.G != wantFill.G || px.B != wantFill.B {
+				t.Fatalf("[%s] unexpected non-Fill1 pixel (possible stray divider) at (%d,%d): got %+v want %+v", appearance, gutterX, y, px, wantFill)
+			}
+		}
+	}
+
+	// 2. Verify 1-line, 3-line, retry-error, and narrower viewport all preserve Sp3 spacing with zero overlap.
+	var prevSubH float32
+	for _, tc := range []struct {
+		name     string
+		summary  string
+		nextAct  string
+		retryErr string
+		w        int
+		minLines int
+	}{
+		{"one-line", shortSummary, shortNextAct, "", 1200, 1},
+		{"two-line", twoLineSum, twoLineNext, "", 1200, 2},
+		{"three-line", threeLineSum, threeLineAct, "", 1200, 3},
+		{"two-line-with-retry-error", twoLineSum, twoLineNext, "采集服务暂不可用，请稍后重试。", 1200, 2},
+		{"narrow-window", twoLineSum, twoLineNext, "", 760, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, q := makeHost(tc.summary, tc.nextAct, tc.retryErr, true)
+			tt := renderPage(a, "light", tc.w, 820)
+			headline, detail, tech := formatInboxFailureUI(q.LastError, q.LastErrorAt, q.RecentFailures)
+			failSub, ok := tt.Find(headline + " · " + detail)
+			require(t, ok, "missing subtitle")
+			techBox, ok := tt.Find(tech)
+			require(t, ok, "missing tech box")
+			pendTitle, ok := tt.Find("有 2 条原始记录等待处理")
+			require(t, ok, "missing pending row")
+
+			anchorBottom := failSub.Y + failSub.H
+			if tc.retryErr != "" {
+				errRect, ok := tt.Find(tc.retryErr)
+				require(t, ok, "missing retry error")
+				requiref(t, errRect.Y >= anchorBottom+kitui.Sp1-0.5, "retry error overlapped subtitle: err=%+v sub=%+v", errRect, failSub)
+				anchorBottom = errRect.Y + errRect.H
+			}
+			gap := techBox.Y - anchorBottom
+			requiref(t, near(gap, kitui.Sp3, 0.6), "%s: gap to tech box = %.1f, want %.1f", tc.name, gap, kitui.Sp3)
+			requiref(t, pendTitle.Y-(techBox.Y+techBox.H) >= 2*kitui.Sp3, "%s: pending row too close to tech box: %.1f", tc.name, pendTitle.Y-(techBox.Y+techBox.H))
+			if tc.name == "three-line" {
+				requiref(t, failSub.H > prevSubH+12, "expected 3-line subtitle taller than 2-line: %.1f vs %.1f", failSub.H, prevSubH)
+				fixtureImage(t, tt, "failure-wrapped-3line-light")
+			}
+			if tc.name == "two-line" {
+				prevSubH = failSub.H
+			}
+		})
+	}
+}
