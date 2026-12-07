@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
@@ -215,4 +216,131 @@ func TestPiSchemaFailedDiagnosticPersistenceAndRecovery(t *testing.T) {
 				observedCalls, phase, errCode, errDetail)
 		}
 	})
+}
+
+func TestSleepInterruptionSettlementDecisions(t *testing.T) {
+	ctx := t.Context()
+	for _, code := range []string{
+		"pi_sleep_interrupted",
+		"codex_sleep_interrupted",
+		"antigravity_sleep_interrupted",
+	} {
+		cases := []struct {
+			name string
+			err  error
+		}{
+			{
+				name: "bridge_error",
+				err:  bridge.NewBridgeError(code, 503, bridge.DispatchPhaseIssued, bridge.ErrSystemSleep),
+			},
+			{
+				name: "engine_error_503",
+				err:  &engine.EngineError{StatusCode: 503, Code: code},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(code+"/"+tc.name, func(t *testing.T) {
+				if extractionTransportUnconfirmed(tc.err) {
+					t.Fatalf("extractionTransportUnconfirmed(%v) = true, want false", tc.err)
+				}
+				got := DecideSettlement(ctx, engine.ExtractResult{}, tc.err)
+				if got.NextPhase != settlementBackoff || got.NextPhase == settlementPermanent || got.ReasonCode != code {
+					t.Fatalf("DecideSettlement(%s/%s) = %+v, want NextPhase=%q ReasonCode=%q",
+						code, tc.name, got, settlementBackoff, code)
+				}
+			})
+		}
+	}
+}
+
+func TestSleepInterruptionInboxWorkerSQLiteRecovery(t *testing.T) {
+	ctx := t.Context()
+	var calls int
+	var store *domain.Store
+	s, openedStore, _ := testServer(t, func(cfg *Config) {
+		cfg.Engine = &extractionContractEngine{
+			fakeEngine: cfg.Engine.(*fakeEngine),
+			extract: func(callCtx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+				calls++
+				must(t, req.AuthorizeWork(callCtx))
+				must(t, req.OnDispatched())
+				if calls == 1 {
+					return engine.ExtractResult{}, bridge.NewBridgeError(
+						"pi_sleep_interrupted", 503, bridge.DispatchPhaseIssued, bridge.ErrSystemSleep,
+					)
+				}
+				if err := req.PrepareGroupCommit("g-sleep", req.ExpectedEntryIDs); err != nil {
+					return engine.ExtractResult{}, err
+				}
+				stamp := domain.NowUTCMicro()
+				err := store.WriteTx(callCtx, func(tx *sql.Tx) error {
+					if _, err := tx.ExecContext(callCtx, `INSERT INTO memories(
+						id,dataset_id,kind,lifecycle_state,title,content,content_hash,session_id,agent_id,created_at,updated_at
+					) VALUES(?,?,'memory','active',?,?,?,?,?,?,?)`,
+						"mem-sleep-recovered", req.Scope.DatasetID,
+						"Recovered after sleep", "Active memory persisted on retry after OS sleep",
+						"hash-sleep-recovered", "s-sleep-recover", "agent", stamp, stamp,
+					); err != nil {
+						return err
+					}
+					return req.OnGroupCommitTx(callCtx, tx, "g-sleep", "digest-sleep-recovered")
+				})
+				if err != nil {
+					return engine.ExtractResult{}, err
+				}
+				return engine.ExtractResult{
+					OK:              true,
+					ModelCalls:      1,
+					TouchedDocIDs:   []string{"mem-sleep-recovered"},
+					CoveredEntryIDs: req.ExpectedEntryIDs,
+				}, nil
+			},
+		}
+		cfg.SessionExtractFallback = time.Hour
+	})
+	store = openedStore
+
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	captureCompletedQA(t, s, "p", "s-sleep-recover", "m-sleep")
+	processExpectedInboxWork(t, s)
+
+	end := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-sleep-recover"}`, http.StatusAccepted)
+	if end["queued"] != true {
+		t.Fatalf("session-end did not queue extraction: %+v", end)
+	}
+
+	// Attempt 1: OS sleep interrupts extraction -> retry_backoff (never failed_permanent).
+	processExpectedInboxWork(t, s)
+
+	var phase, errCode, readyAt string
+	var attempts, unknown int
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT extract_phase, extract_result_unknown, extract_ready_at,
+		coalesce(json_extract(meta_json,'$.extract_attempts'),0),
+		coalesce(json_extract(meta_json,'$.extract_error_code'),'')
+		FROM messages WHERE session_id='s-sleep-recover'`).Scan(&phase, &unknown, &readyAt, &attempts, &errCode))
+	if calls != 1 || phase != settlementBackoff || unknown != 0 || readyAt == "" || attempts != 1 || errCode != "pi_sleep_interrupted" {
+		t.Fatalf("after attempt 1 = (calls=%d phase=%q unknown=%d readyAt=%q attempts=%d code=%q), want (1, %q, 0, non-empty, 1, pi_sleep_interrupted)",
+			calls, phase, unknown, readyAt, attempts, errCode, settlementBackoff)
+	}
+
+	// Advance backoff schedule so the next InboxWorker run retries immediately.
+	past := domain.FormatUTCMicro(time.Now().UTC().Add(-time.Second))
+	_, err := store.DB().ExecContext(ctx, `UPDATE messages SET extract_ready_at=? WHERE session_id='s-sleep-recover'`, past)
+	must(t, err)
+
+	// Attempt 2: retry succeeds and commits active memory atomically with message settlement.
+	processExpectedInboxWork(t, s)
+
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT extract_phase, extract_result_unknown
+		FROM messages WHERE session_id='s-sleep-recover'`).Scan(&phase, &unknown))
+	if calls != 2 || phase != "succeeded" || unknown != 0 {
+		t.Fatalf("after attempt 2 = (calls=%d phase=%q unknown=%d), want (2, succeeded, 0)", calls, phase, unknown)
+	}
+
+	var memDataset, memState string
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT dataset_id, lifecycle_state
+		FROM memories WHERE id='mem-sleep-recovered'`).Scan(&memDataset, &memState))
+	if memDataset != "ds" || memState != "active" {
+		t.Fatalf("persisted memory = (dataset=%q state=%q), want (ds, active)", memDataset, memState)
+	}
 }
