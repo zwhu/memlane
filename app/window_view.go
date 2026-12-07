@@ -84,12 +84,12 @@ func (a *App) mainShell(c *ui.Context) {
 					ui.Text(c, "运行配置不可用："+a.configError).Margin(24).TextColor(ink)
 					return
 				}
+				a.externalStoreStoppedBanner(c)
+				a.serviceDualStateBanner(c)
 				// The graph owns its navigation row; reading tabs live in the list pane.
 				if a.page == "图谱" {
 					a.projectNavigation(c)
 				}
-				a.externalStoreStoppedBanner(c)
-				a.serviceDualStateBanner(c)
 				switch a.page {
 				case "用户画像":
 					a.userProfilesPage(c)

@@ -13,6 +13,15 @@ var agentIconFiles embed.FS
 
 func agentOriginalIcon(kind string) *ui.SVG { return agentBrandIcon(kind) }
 func agentLogo(tok *kitui.Tokens, c *ui.Context, mark *ui.SVG, size float32) ui.Element {
+	if mark == kitui.IconDoc {
+		glyphSize := size
+		if glyphSize >= 16 {
+			glyphSize = size - 2
+		}
+		return ui.Box(c).Size(size, size).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			ui.Icon(c, mark).FontSize(glyphSize).TextColor(tok.Text3)
+		})
+	}
 	return ui.Image(c, mark).Size(size, size).Fit(ui.Contain).TextColor(tok.Text1)
 }
 

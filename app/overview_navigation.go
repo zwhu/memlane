@@ -104,7 +104,7 @@ func (a *App) overviewNavigation(c *ui.Context) {
 							ico = tok.SolidFolder
 						}
 						item := ui.SidebarItem(c.Key("project-nav-"+p.ID), id, ico, middleProjectName(lbl)).
-							Label(lbl).Tooltip(p.Name+" · "+p.Path).MinHeight(rowHeight1).Height(rowHeight1).FillWidth().MinWidth(0).Gap(8).Padding(0, sp2)
+							Label(lbl).Tooltip(p.Name+" · "+p.Path).MinHeight(rowHeight1).Height(rowHeight1).FillWidth().MinWidth(0).Gap(12).Padding(0, sp2)
 						a.projectVisibilityMenu(c, item, p)
 						if on {
 							activeItem = item

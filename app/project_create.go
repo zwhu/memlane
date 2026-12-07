@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -238,28 +239,121 @@ func discoveredWorkspaceSummary(ws DiscoveredWorkspace) string {
 	return summary + " · " + compactWorkspacePath(ws.Path)
 }
 
-func (a *App) discoveredWorkspaceSection(c *ui.Context, title string, workspaces []DiscoveredWorkspace) {
+const (
+	projectCreateInputHeight float32 = 36
+	projectCreateRowMinH     float32 = 60
+	projectCreateActionWidth float32 = 96
+)
+
+func projectCreateSection(c *ui.Context, key, label, count string, content func()) ui.Element {
+	ctx := c
+	if key != "" {
+		ctx = c.Key(key)
+	}
+	return ui.Column(ctx).FillWidth().Gap(sp2).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+			ui.Text(c, label).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text2).LineHeight(1.35).SingleLine()
+			if count != "" {
+				ui.Spacer(c)
+				ui.Text(c, count).Font(fontUI).FontSize(fsCaption).FontWeight(400).FontFeatures("tnum").TextColor(tok.Text3).LineHeight(1.35).SingleLine().Shrink(0)
+			}
+		})
+		if content != nil {
+			content()
+		}
+	})
+}
+
+func projectCreateIconSlot(c *ui.Context, content func()) ui.Element {
+	return ui.Box(c).Size(kitui.IconBox, kitui.IconBox).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(content)
+}
+
+func (a *App) projectCreateFolderZone(c *ui.Context) {
+	s := &a.projectCreate
+	zone := ui.Row(c.Key("create-project-folder-zone")).FillWidth().MinHeight(projectCreateRowMinH).
+		Padding(sp3, sp4).Gap(sp3).AlignItems(ui.Center).
+		Background(tok.Fill1).Border(1, tok.Border).Radius(kitui.RadiusCard).Children(func() {
+		if s.Folder == "" {
+			projectCreateIconSlot(c, func() {
+				ui.Icon(c, kitui.IconFolder).FontSize(kitui.IconGlyph).TextColor(tok.Text3)
+			})
+			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+				ui.Text(c, "选择或拖入这台电脑上的项目文件夹").
+					Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).
+					LineHeight(1.35).FillWidth().MinWidth(0).SingleLine().Tooltip("选择或拖入这台电脑上的项目文件夹")
+			})
+			kitui.SmallButton(c, &tok.Tokens, "添加文件夹", kitui.IconPlus, a.selectProjectFolder).
+				Width(projectCreateActionWidth).Justify(ui.Center).
+				Disabled(s.Saving || a.ChooseProjectFolder == nil)
+			return
+		}
+		folderName := filepath.Base(s.Folder)
+		folderPath := compactWorkspacePath(s.Folder)
+		projectCreateIconSlot(c, func() {
+			ui.Icon(c, kitui.IconFolder).FontSize(kitui.IconGlyph).TextColor(tok.Text2)
+		})
+		ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
+			ui.Text(c, folderName).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1).
+				LineHeight(1.35).FillWidth().MinWidth(0).SingleLine().Tooltip(folderName)
+			ui.Text(c, folderPath).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).
+				LineHeight(1.35).FillWidth().MinWidth(0).SingleLine().Tooltip(s.Folder)
+		})
+		removeBtn := ui.ButtonBase(c.Key("create-project-folder-remove")).Role(ui.RoleButton).
+			Label("移除源文件夹").Tooltip("移除源文件夹").Cursor(ui.CursorPointer).
+			Size(28, 28).Radius(radius).BorderWidth(0).
+			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Disabled(s.Saving)
+		removeBtn.Background(kitui.HoverColor(removeBtn, "folder-remove-bg", ui.Transparent, tok.Hover))
+		kitui.ButtonPress(removeBtn, 0.92)
+		icoCol := tok.Text3
+		if removeBtn.Hovered() {
+			icoCol = tok.Text1
+		}
+		removeBtn.Children(func() {
+			ui.Icon(c, kitui.IconClose).FontSize(14).TextColor(icoCol)
+		}).OnClick(func() { s.Folder = "" })
+	})
+	if !s.Saving {
+		if zone.FileDragOver() {
+			zone.BorderColor(tok.Accent).Background(tok.AccentSofter)
+		}
+		if files := zone.DroppedFiles(); len(files) > 0 {
+			a.acceptProjectFolderDrop(files)
+		}
+	}
+}
+
+func (a *App) discoveredWorkspaceSection(c *ui.Context, key, title string, workspaces []DiscoveredWorkspace) {
 	if len(workspaces) == 0 {
 		return
 	}
 	s := &a.projectCreate
-	kitui.Group(c, &tok.Tokens, title, "", nil, func() {
-		for _, ws := range workspaces {
-			kitui.Row(c, &tok.Tokens, kitui.RowOptions{
-				Key: "discovered-ws-" + ws.Path, Title: ws.Name, Desc: discoveredWorkspaceSummary(ws), HideChevron: true, Disabled: s.Saving,
-				Leading: func() {
-					if kind, _, ok := resolveAgentBrand(ws.AgentKind, ws.AgentID); ok {
-						agentLogo(c, agentBrandIcon(kind), 18).Shrink(0)
-						return
-					}
-					ui.Icon(c, kitui.IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
-				},
-				Control: func() {
+	projectCreateSection(c, key, title, strconv.Itoa(len(workspaces)), func() {
+		ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).
+			Background(tok.Fill1).Border(1, tok.Border).Radius(kitui.RadiusCard).Clip().Children(func() {
+			for _, ws := range workspaces {
+				ws := ws
+				summary := discoveredWorkspaceSummary(ws)
+				ui.Row(c.Key("discovered-ws-"+ws.Path)).FillWidth().MinHeight(projectCreateRowMinH).
+					Padding(sp3, sp4).Gap(sp3).AlignItems(ui.Center).Children(func() {
+					projectCreateIconSlot(c, func() {
+						if kind, _, ok := resolveAgentBrand(ws.AgentKind, ws.AgentID); ok {
+							agentLogo(c, agentBrandIcon(kind), kitui.IconGlyph)
+							return
+						}
+						ui.Icon(c, kitui.IconFolder).FontSize(kitui.IconGlyph).TextColor(tok.Text2)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
+						ui.Text(c, ws.Name).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1).
+							LineHeight(1.35).FillWidth().MinWidth(0).SingleLine().Tooltip(ws.Name)
+						ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).
+							LineHeight(1.35).FillWidth().MinWidth(0).SingleLine().Tooltip(summary)
+					})
 					kitui.SmallButton(c, &tok.Tokens, "加入项目", kitui.IconPlus, func() { a.quickAddDiscoveredWorkspace(ws) }).
+						Width(projectCreateActionWidth).Justify(ui.Center).
 						Label("一键加入项目：" + ws.Name).Disabled(s.Saving || !a.access.Loaded || a.access.Busy)
-				},
-			})
-		}
+				})
+			}
+		})
 	})
 }
 
@@ -280,67 +374,47 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 		Key: "project-editor-modal", Title: title, Label: "项目编辑弹框", Width: kitui.DialogLarge, ScrollBody: true,
 		CancelText: "取消", ConfirmText: confirmText, ConfirmDisabled: confirmDisabled, OnConfirm: a.submitProjectCreation,
 		Body: func() {
-			kitui.FormField(c, &tok.Tokens, kitui.FormFieldOptions{
-				Key: "create-project-name-field", Label: "项目名称",
-				Control: func() {
-					input := ui.TextInput(c.Key("create-project-name"), &s.Name).Label("项目名称").Placeholder("项目名称").FillWidth().Disabled(s.Saving)
+			ui.Column(c).FillWidth().Padding(sp1, 0).Gap(sp5).Children(func() {
+				projectCreateSection(c, "create-project-name-field", "项目名称", "", func() {
+					input := ui.TextInput(c.Key("create-project-name"), &s.Name).
+						Label("项目名称").Placeholder("项目名称").
+						Font(fontUI).FontSize(fsBody).Height(projectCreateInputHeight).
+						FillWidth().Disabled(s.Saving)
 					if s.Focus {
 						input.Focus()
 						s.Focus = false
 					}
-				},
-			})
-			if s.TargetProject == "" {
-				kitui.FormField(c, &tok.Tokens, kitui.FormFieldOptions{
-					Key: "create-project-folder-field", Label: "源文件夹",
-					Control: func() {
-						zone := ui.Column(c).FillWidth().MinHeight(96).Padding(sp4).Gap(sp3).Border(1, tok.Border).Radius(radius).Background(tok.Fill1).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-							if s.Folder == "" {
-								ui.Text(c, "选择或拖入这台电脑上的项目文件夹").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3)
-								kitui.SmallButton(c, &tok.Tokens, "添加文件夹", kitui.IconPlus, a.selectProjectFolder).Disabled(s.Saving || a.ChooseProjectFolder == nil)
-								return
-							}
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp3).Children(func() {
-								ui.Icon(c, kitui.IconFolder).FontSize(20).TextColor(tok.Text2).Shrink(0)
-								ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
-									ui.Text(c, filepath.Base(s.Folder)).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1)
-									ui.Text(c, s.Folder).Font(fontMono).FontSize(fsCaption).TextColor(tok.Text3).SingleLine().Tooltip(s.Folder)
-								})
-								kitui.GhostButton(c, &tok.Tokens, "", kitui.IconClose, func() { s.Folder = "" }).Label("移除源文件夹").Disabled(s.Saving)
-							})
-						})
-						if !s.Saving {
-							if zone.FileDragOver() {
-								zone.BorderColor(tok.Accent)
-							}
-							if files := zone.DroppedFiles(); len(files) > 0 {
-								a.acceptProjectFolderDrop(files)
-							}
-						}
-					},
 				})
-				var chatWS, hostWS []DiscoveredWorkspace
-				for _, ws := range s.Workspaces {
-					if ws.LastSource == "host_history" {
-						hostWS = append(hostWS, ws)
-					} else {
-						chatWS = append(chatWS, ws)
+				if s.TargetProject == "" {
+					projectCreateSection(c, "create-project-folder-field", "源文件夹", "", func() {
+						a.projectCreateFolderZone(c)
+					})
+					var chatWS, hostWS []DiscoveredWorkspace
+					for _, ws := range s.Workspaces {
+						if ws.LastSource == "host_history" {
+							hostWS = append(hostWS, ws)
+						} else {
+							chatWS = append(chatWS, ws)
+						}
+					}
+					a.discoveredWorkspaceSection(c, "create-project-chat-ws", "近期对话发现的项目", chatWS)
+					a.discoveredWorkspaceSection(c, "create-project-host-ws", "本机历史项目", hostWS)
+					if s.LoadError != "" {
+						kitui.AlertBanner(c, &tok.Tokens, "create-project-load-err", "danger", s.LoadError, "", func() {
+							kitui.SmallButton(c, &tok.Tokens, "重新读取", kitui.IconRefresh, a.loadProjectSuggestions).
+								Width(projectCreateActionWidth).Justify(ui.Center).
+								Disabled(s.Saving || s.Loading)
+						}).Radius(kitui.RadiusCard)
+					} else if s.Loaded && len(s.Workspaces) == 0 {
+						kitui.EmptyState(c, &tok.Tokens, "create-project-no-ws", "没有发现尚未关联的项目",
+							"在已接入的 Agent 中发起对话，或在「设置 → Agent 与模型」接入宿主后将自动发现项目").
+							MinHeight(144).Padding(sp3, sp5)
 					}
 				}
-				a.discoveredWorkspaceSection(c, "近期对话发现的项目", chatWS)
-				a.discoveredWorkspaceSection(c, "本机历史项目", hostWS)
-				if s.LoadError != "" {
-					kitui.AlertBanner(c, &tok.Tokens, "create-project-load-err", "danger", s.LoadError, "", func() {
-						kitui.SmallButton(c, &tok.Tokens, "重新读取", kitui.IconRefresh, a.loadProjectSuggestions).Disabled(s.Saving || s.Loading)
-					})
-				} else if s.Loaded && len(s.Workspaces) == 0 {
-					kitui.EmptyState(c, &tok.Tokens, "create-project-no-ws", "没有发现尚未关联的项目",
-						"在已接入的 Agent 中发起对话，或在「设置 → Agent 与模型」接入宿主后将自动发现项目")
+				if s.Message != "" {
+					kitui.AlertBanner(c, &tok.Tokens, "create-project-msg", "warn", s.Message, "", nil).Radius(kitui.RadiusCard)
 				}
-			}
-			if s.Message != "" {
-				kitui.AlertBanner(c, &tok.Tokens, "create-project-msg", "warn", s.Message, "", nil)
-			}
+			})
 		},
 	})
 }
