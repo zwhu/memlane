@@ -3,7 +3,7 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -22,7 +22,47 @@ func isForgottenRouteUnsupported(err error) bool {
 }
 
 func forgottenItemFromAPI(dataset string, row api.ForgottenMemory) Item {
-	return Item{ID: row.ID, Dataset: dataset, Kind: "遗忘盒子", Title: orDefault(strings.TrimSpace(row.Title), "未命名记忆"), SourceDocument: row.SupersededBy, ReadingState: "ready"}
+	return Item{
+		ID:             row.ID,
+		Dataset:        dataset,
+		Kind:           "遗忘盒子",
+		Title:          orDefault(strings.TrimSpace(row.Title), "未命名记忆"),
+		SourceDocument: row.SupersededBy,
+		ReadingState:   "ready",
+	}
+}
+
+func (a *App) invalidateForgottenAuth(dataset string, err error) bool {
+	if !readingAuthDenied(err) {
+		return false
+	}
+	if status, ok := httpStatusCode(err); ok && status == http.StatusForbidden {
+		a.InvalidateReading(dataset)
+	} else {
+		a.InvalidateReading("")
+	}
+	return true
+}
+
+func classifyForgottenDetailError(err error) (state, msg string) {
+	var apiErr *api.APIError
+	status, hasStatus := httpStatusCode(err)
+	if hasStatus && status == http.StatusNotFound {
+		if errors.As(err, &apiErr) && apiErr.Code == "not_found" {
+			return "unavailable", "该记忆已不在遗忘盒子中，请刷新列表"
+		}
+		return "unavailable", "当前后台暂不支持读取已遗忘记忆正文，请更新或重启后台服务"
+	}
+	if hasStatus && status == http.StatusRequestEntityTooLarge {
+		return "unavailable", "该记忆正文超过读取大小上限，无法展示"
+	}
+	return "error", formatControlError(err)
+}
+
+func stopForgottenDetailRead(s *pane) {
+	cancelPaneRead(s)
+	s.readRequest++
+	s.Reading = false
 }
 
 func (a *App) loadForgottenMemories(s *pane, silent bool) { a.fetchForgottenMemories(s, "", silent) }
@@ -45,6 +85,7 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 	control, hasControl := a.accessClient()
 	if !ok || p.ID == "" || !hasControl {
 		if !appending {
+			stopForgottenDetailRead(s)
 			s.Loading, s.Loaded, s.ForgottenUnsupported, s.Items, s.Selected, s.Error = false, true, ok && p.ID != "" && !hasControl, nil, nil, ""
 		}
 		return
@@ -65,14 +106,14 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 			return cl.ListForgottenMemories(ctx, projectID, api.ForgottenMemoriesOptions{Limit: forgottenPageLimit, Cursor: cursor})
 		})
 		update(func() {
-			if a.epoch != fence.epoch || a.authEpoch != fence.authEpoch || s.request != fence.req {
+			if !fence.valid(a, s) {
 				return
 			}
 			if appending {
 				s.ForgottenAppending = false
 				if err != nil {
-					if readingUnavailable(err) {
-						a.InvalidateReading(dataset)
+					if !a.invalidateForgottenAuth(dataset, err) || s.Error == "" {
+						s.Error = formatControlError(err)
 					}
 					return
 				}
@@ -93,21 +134,30 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 			s.Loading = false
 			if err != nil {
 				if isForgottenRouteUnsupported(err) {
+					stopForgottenDetailRead(s)
 					s.Loaded, s.ForgottenUnsupported, s.Items, s.Selected, s.ForgottenMeta, s.ForgottenNextCursor, s.More, s.Error = true, true, nil, nil, nil, "", false, ""
+					return
+				}
+				if a.invalidateForgottenAuth(dataset, err) {
+					if s.Error == "" {
+						s.Error = formatControlError(err)
+					}
 					return
 				}
 				a.failPaneLoad(s, dataset, err)
 				return
 			}
 			s.Loaded, s.ForgottenUnsupported, s.Error, s.ForgottenNextCursor, s.More = true, false, "", page.NextCursor, page.NextCursor != ""
-			bodies := make(map[string]Item, len(s.Items)+1)
-			for _, old := range s.Items {
-				if old.BodyLoaded || old.ReadingState == "summary_only" {
-					bodies[old.ID] = old
+			bodies := make(map[string]Item)
+			if silent {
+				for _, old := range s.Items {
+					if old.BodyLoaded && old.ReadingState == "ready" {
+						bodies[old.ID] = old
+					}
 				}
-			}
-			if s.Selected != nil && (s.Selected.BodyLoaded || s.Selected.ReadingState == "summary_only") {
-				bodies[s.Selected.ID] = *s.Selected
+				if s.Selected != nil && s.Selected.BodyLoaded && s.Selected.ReadingState == "ready" {
+					bodies[s.Selected.ID] = *s.Selected
+				}
 			}
 			rows, meta := make([]Item, 0, len(page.Items)), make(map[string]api.ForgottenMemory, len(page.Items))
 			for _, row := range page.Items {
@@ -117,12 +167,17 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 				meta[row.ID] = row
 				item := forgottenItemFromAPI(dataset, row)
 				if prev, ok := bodies[row.ID]; ok {
-					item.Body, item.BodyLoaded, item.ReadingState = prev.Body, prev.BodyLoaded, prev.ReadingState
+					item.Body, item.BodyLoaded, item.ReadingState, item.ReadingError = prev.Body, true, "ready", ""
+					item.Date = prev.Date
+					if item.SourceDocument != "" && item.SourceDocument == prev.SourceDocument {
+						item.ParentTitle = prev.ParentTitle
+					}
 				}
 				rows = append(rows, item)
 			}
 			s.Items, s.ForgottenMeta = rows, meta
 			if len(rows) == 0 {
+				stopForgottenDetailRead(s)
 				s.Selected = nil
 				return
 			}
@@ -130,8 +185,10 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 				if s.Selected != nil && row.ID == s.Selected.ID {
 					copyRow := row
 					s.Selected = &copyRow
-					if !copyRow.BodyLoaded && copyRow.ReadingState != "summary_only" {
+					if !copyRow.BodyLoaded || copyRow.ReadingState != "ready" {
 						a.selectForgottenMemory(s, copyRow)
+					} else {
+						stopForgottenDetailRead(s)
 					}
 					return
 				}
@@ -145,113 +202,81 @@ func (a *App) selectForgottenMemory(s *pane, item Item) {
 	if s == nil {
 		return
 	}
-	selected := item
-	s.Selected = &selected
-	if selected.BodyLoaded || selected.ReadingState == "summary_only" {
-		s.Reading = false
-		return
-	}
-	control, hasControl := a.accessClient()
-	if a.Update == nil || !hasControl || selected.Dataset == "" || selected.ID == "" {
-		selected.ReadingState, s.Selected, s.Reading = "summary_only", &selected, false
-		return
-	}
-	ctx, cancel, _, _, _ := a.beginPaneRead(s, 20*time.Second)
-	fence, dataset, docID := a.captureReadFence(s, ""), selected.Dataset, selected.ID
-	s.Reading = true
-	go func() {
-		defer cancel()
-		body, err := withAPIClient(control, func(cl *api.Client) (api.DocumentBody, error) {
-			return cl.GetKnowledgeDocumentBody(ctx, dataset, docID)
-		})
-		a.Update(func() {
-			if a.epoch != fence.epoch || a.authEpoch != fence.authEpoch || s.readRequest != fence.req {
-				return
-			}
-			s.Reading = false
-			if err != nil && readingUnavailable(err) {
-				a.InvalidateReading(dataset)
-				return
-			}
-			updatePaneItem(s, func(it *Item) bool { return it.ID == docID }, func(target *Item) {
-				if err != nil {
-					target.ReadingState = "summary_only"
-				} else {
-					target.Body, target.BodyLoaded, target.ReadingState = body.Content, true, "ready"
-				}
-			})
-		})
-	}()
-}
-
-func (a *App) restoreForgottenMemory(s *pane, target Item) {
-	if a.projectUI.RestoreBusy || target.ID == "" {
+	prevIdentity := a.readingIdentity
+	if !a.syncReadingIdentity() && (prevIdentity != "" || a.readingIdentity == "unavailable") {
+		stopForgottenDetailRead(s)
 		return
 	}
 	p, ok := a.current()
 	control, hasControl := a.accessClient()
-	if !ok || p.ID == "" {
-		a.projectUI.RestoreError = "当前项目不可用，无法恢复记忆"
+	selected := item
+	if selected.BodyLoaded && selected.ReadingState == "ready" {
+		s.Selected = &selected
+		stopForgottenDetailRead(s)
 		return
 	}
-	if !hasControl {
-		a.projectUI.RestoreError = "控制面服务不可用，无法恢复记忆"
+	selected.Body, selected.BodyLoaded = "", false
+	s.Selected = &selected
+	if a.Update == nil {
+		stopForgottenDetailRead(s)
 		return
 	}
-	if !a.syncReadingIdentity() || a.projectUI.RestoreTarget == nil || a.projectUI.RestoreTarget.Key() != target.Key() {
+	if !ok || p.ID == "" || !hasControl || selected.ID == "" {
+		stopForgottenDetailRead(s)
+		msg := "控制面服务不可用，无法读取正文"
+		if !ok || p.ID == "" {
+			msg = "当前项目不可用，无法读取正文"
+		}
+		updatePaneItem(s, func(it *Item) bool { return it.ID == selected.ID }, func(target *Item) {
+			target.Body, target.BodyLoaded, target.ReadingState, target.ReadingError = "", false, "error", msg
+		})
 		return
 	}
-	projectID, projectIdx, dataset := p.ID, a.project, p.Dataset
-	a.runProjectMutation(&a.projectUI.RestoreBusy, &a.projectUI.RestoreError, &a.projectUI.RestoreGeneration, 30*time.Second,
-		func(ctx context.Context) (string, error) {
-			_, err := withAPIClient(control, func(cl *api.Client) (api.RestoreForgottenMemoryResponse, error) {
-				return cl.RestoreForgottenMemory(ctx, projectID, target.ID)
-			})
-			return "", err
-		},
-		func(_ string, err error) {
-			if err != nil {
-				if readingUnavailable(err) {
-					a.InvalidateReading(dataset)
-				}
-				a.projectUI.RestoreError = formatControlError(err)
+	ctx, cancel, _, _, _ := a.beginPaneRead(s, 20*time.Second)
+	projectID, dataset, docID := p.ID, p.Dataset, selected.ID
+	fence := a.captureReadFence(s, selected.Key())
+	s.Reading = true
+	update := a.Update
+	go func() {
+		defer cancel()
+		detail, err := withAPIClient(control, func(cl *api.Client) (api.ForgottenMemoryDetail, error) {
+			return cl.GetForgottenMemory(ctx, projectID, docID)
+		})
+		update(func() {
+			if !fence.valid(a, s) {
 				return
 			}
-			a.projectUI.RestoreTarget, a.projectUI.RestoreError = nil, ""
-			a.markOverviewRefreshDue()
-			cur, hasCur := a.current()
-			sameProject := hasCur && a.page == "知识" && cur.ID == projectID && a.project == projectIdx
-			if s != nil {
-				selectedWasTarget := s.Selected != nil && s.Selected.ID == target.ID
-				s.Items, _ = spliceDeletedItem(s.Items, target)
-				if selectedWasTarget {
-					s.Selected = nil
+			s.Reading = false
+			if err != nil {
+				if a.invalidateForgottenAuth(dataset, err) {
+					return
 				}
-				if sameProject && a.kind == "遗忘盒子" {
-					if selectedWasTarget && len(s.Items) > 0 {
-						a.selectForgottenMemory(s, s.Items[0])
-					}
-					a.loadForgottenMemories(s, true)
-				} else {
-					s.Loaded, s.ForgottenNextCursor, s.More = false, "", false
-				}
+				state, msg := classifyForgottenDetailError(err)
+				updatePaneItem(s, func(it *Item) bool { return it.ID == docID }, func(target *Item) {
+					target.Body, target.BodyLoaded = "", false
+					target.ReadingState, target.ReadingError = state, msg
+				})
+				return
 			}
-			if kp := a.paneFor(appRoute{Page: "知识", Project: projectIdx, Kind: "知识"}.Key()); kp != nil {
-				kp.Knowledge.CheckedVersion = ""
-				if sameProject && kp.Knowledge.Initialized {
-					a.requestKnowledgeFeed(kp, knowledgeKeepRange)
-				} else {
-					kp.Loaded, kp.Knowledge.Initialized = false, false
-				}
-			}
+			updatePaneItem(s, func(it *Item) bool { return it.ID == docID }, func(target *Item) {
+				target.Title = orDefault(strings.TrimSpace(detail.Title), target.Title)
+				target.Body = detail.Content
+				target.BodyLoaded = true
+				target.ReadingState = "ready"
+				target.ReadingError = ""
+				target.Date = detail.EffectiveDate
+				target.SourceDocument = orDefault(detail.SupersededBy, target.SourceDocument)
+				target.ParentTitle = detail.SupersededByTitle
+			})
 		})
+	}()
 }
 
 func (a *App) forgottenPage(c *ui.Context, s *pane) {
 	if !s.Loaded && !s.Loading && s.Error == "" && a.Update != nil {
 		a.loadForgottenMemories(s, false)
 	}
-	if s.More && s.Loaded && !s.Loading && !s.ForgottenAppending && reading.NearRawListEnd(s.ListScroll.Y, s.ListScroll.MaxY) {
+	if s.More && s.Loaded && !s.Loading && !s.ForgottenAppending && s.Error == "" && reading.NearRawListEnd(s.ListScroll.Y, s.ListScroll.MaxY) {
 		a.appendForgottenMemories(s)
 	}
 	opts := kitui.ReadingPaneOptions{
@@ -295,9 +320,9 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 		DetailFooterLabel: "遗忘盒子阅读栏",
 	}
 	if s.Selected == nil {
-		opts.DetailFooter = func() { homeText(c, "只读查看 · 可随时恢复", homeMeta) }
+		opts.DetailFooter = func() { homeText(c, "只读查看 · 已停止参与自动召回", homeMeta) }
 		if s.Loaded && len(s.Items) == 0 && s.Error == "" {
-			opts.DetailEmpty, opts.DetailEmptyTitle, opts.DetailEmptyHint = true, "遗忘盒子为空", "被新结论完整替代的旧记忆会收纳在这里，随时可查阅或恢复。"
+			opts.DetailEmpty, opts.DetailEmptyTitle, opts.DetailEmptyHint = true, "遗忘盒子为空", "被新结论完整替代的旧记忆会收纳在这里，供只读查阅，不再参与自动召回。"
 		} else if s.Loaded || !s.Loading || s.Error != "" {
 			opts.DetailEmpty, opts.DetailEmptyTitle, opts.DetailEmptyHint = true, "选择一条已遗忘记忆", s.Error
 		}
@@ -318,59 +343,52 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 				homeText(c, "· 已被新结论替代", homeMeta).SingleLine().MinWidth(0)
 			}
 			ui.Spacer(c)
-			if a.Config.ProjectControl != nil {
-				kitui.SmallPrimaryButton(c, &tok.Tokens, "恢复记忆", func() {
-					itemCopy := *i
-					a.projectUI.RestoreTarget, a.projectUI.RestoreError = &itemCopy, ""
-				}).Label("恢复已遗忘记忆").Disabled(a.projectUI.RestoreBusy)
-			}
 		})
 		homeText(c, i.Title, homeHeading).FontSize(fsTitle).LineHeight(1.35).MinWidth(0).MaxLines(4)
 	}
 	opts.DetailBody = func() {
-		if i.BodyLoaded && strings.TrimSpace(i.Body) != "" {
-			markdown.View(c.Key("forgotten-body-"+key), i.Body, a.v4MarkdownOptions(fsReading))
-		} else {
-			ui.Text(c, "该记忆已被新结论替代，当前仅展示标题与替代关系。恢复后将重新生效，并可在「记忆」中查看完整正文。").Font(fontUI).FontSize(fsReading).LineHeight(1.8).TextColor(tok.Text2)
+		switch {
+		case i.BodyLoaded && i.ReadingState == "ready":
+			if strings.TrimSpace(i.Body) != "" {
+				markdown.View(c.Key("forgotten-body-"+key), i.Body, a.v4MarkdownOptions(fsReading))
+			} else {
+				ui.Text(c, "该已遗忘记忆暂无正文内容。").Font(fontUI).FontSize(fsReading).LineHeight(1.8).TextColor(tok.Text2)
+			}
+		case i.ReadingState == "error":
+			kitui.AlertBanner(c, &tok.Tokens, "forgotten-detail-err-"+key, "danger", "正文读取失败", orDefault(i.ReadingError, "请稍后重试读取"), func() {
+				kitui.SmallButton(c, &tok.Tokens, "重试读取", nil, func() {
+					a.selectForgottenMemory(s, *i)
+				})
+			})
+		case i.ReadingState == "unavailable":
+			kitui.AlertBanner(c, &tok.Tokens, "forgotten-detail-unavail-"+key, "warn", "内容暂不可用", orDefault(i.ReadingError, "该记忆已不在遗忘盒子中，请刷新列表"), func() {
+				kitui.SmallButton(c, &tok.Tokens, "刷新列表", nil, func() {
+					a.loadForgottenMemories(s, false)
+				})
+			})
 		}
 		renderDetailSection(c, "", sp4, func() {
 			kitui.KVRow(c, &tok.Tokens, "记忆标识", i.ID, true, nil)
+			if i.Date != "" {
+				kitui.KVRow(c, &tok.Tokens, "生效日期", i.Date, true, nil)
+			}
 			if i.SourceDocument != "" {
-				kitui.KVRow(c, &tok.Tokens, "替代记忆", i.SourceDocument, true, nil)
+				val, mono := i.SourceDocument, true
+				if title := strings.TrimSpace(i.ParentTitle); title != "" {
+					val, mono = title+"（"+i.SourceDocument+"）", false
+				}
+				kitui.KVRow(c, &tok.Tokens, "替代记忆", val, mono, nil)
 			}
 		})
 	}
-	_, canCopy := reading.CopyBody(i.Body, i.BodyLoaded && strings.TrimSpace(i.Body) != "", false)
+	_, canCopy := reading.CopyBody(i.Body, i.BodyLoaded && i.ReadingState == "ready" && strings.TrimSpace(i.Body) != "", i.ReadingState == "unavailable")
 	opts.DetailFooter = func() {
 		a.detailCopyFooterContent(c, "只读 · 已停止参与自动召回", canCopy, true, func() {
-			if s.Selected != nil && s.Selected.Key() == i.Key() {
+			if s.Selected != nil && s.Selected.Key() == i.Key() && s.Selected.BodyLoaded && s.Selected.ReadingState == "ready" {
 				c.WriteClipboard(s.Selected.Body)
 				a.copyFeedback("正文")
 			}
 		})
 	}
 	kitui.SplitReadingShell(c, &tok.Tokens, opts)
-	if a.projectUI.RestoreTarget != nil && a.projectUI.RestoreTarget.Key() == i.Key() {
-		open, target := true, *a.projectUI.RestoreTarget
-		clearTarget := func() {
-			if !a.projectUI.RestoreBusy {
-				a.projectUI.RestoreTarget, a.projectUI.RestoreError = nil, ""
-			}
-		}
-		kitui.Dialog(c, &tok.Tokens, &open, kitui.DialogOptions{
-			Key: "project-forgotten-restore-" + target.Key(), Title: fmt.Sprintf("恢复『%s』？", projectDeleteTitle(target)),
-			Width: kitui.DialogSmall, CancelText: "取消", CancelDisabled: a.projectUI.RestoreBusy,
-			ConfirmText: "确认恢复", ConfirmLabel: "确认恢复已遗忘记忆", ConfirmDisabled: a.projectUI.RestoreBusy,
-			OnCancel: clearTarget, OnConfirm: func() { a.restoreForgottenMemory(s, target) },
-			Body: func() {
-				ui.Text(c, "恢复后，这条记忆会重新回到「记忆」列表并参与检索；替代它的结论将移入遗忘盒子。").Font(fontUI).FontSize(fsBody).TextColor(tok.Text2).LineHeight(1.6)
-				if a.projectUI.RestoreError != "" {
-					ui.Text(c, a.projectUI.RestoreError).Font(fontUI).FontSize(fsCaption).TextColor(tok.Danger).LineHeight(1.5)
-				}
-			},
-		})
-		if !open {
-			clearTarget()
-		}
-	}
 }

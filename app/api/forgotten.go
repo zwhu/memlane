@@ -14,6 +14,23 @@ type ForgottenMemory struct {
 	SupersededBy string `json:"superseded_by_id,omitempty"`
 }
 
+// ForgottenMemoryDetail mirrors core/domain.ForgottenMemoryDetail returned by GET /api/projects/{id}/forgotten/{memory_id}.
+type ForgottenMemoryDetail struct {
+	ForgottenMemory
+	DatasetID         string `json:"dataset_id"`
+	Content           string `json:"content"`
+	MimeType          string `json:"mime_type"`
+	ContentHash       string `json:"content_hash,omitempty"`
+	EffectiveDate     string `json:"effective_date,omitempty"`
+	CreatedAt         string `json:"created_at,omitempty"`
+	UpdatedAt         string `json:"updated_at,omitempty"`
+	Category          string `json:"category,omitempty"`
+	LessonType        string `json:"lesson_type,omitempty"`
+	SupersededByTitle string `json:"superseded_by_title,omitempty"`
+	BytesTotal        int    `json:"bytes_total"`
+	Truncated         bool   `json:"truncated"`
+}
+
 // ForgottenMemoriesOptions specifies keyset pagination parameters for listing forgotten memories.
 type ForgottenMemoriesOptions struct {
 	Limit  int
@@ -40,6 +57,12 @@ func (c *Client) ListForgottenMemories(ctx context.Context, projectID string, op
 		q.Set("cursor", opts.Cursor)
 	}
 	return requestValue[ForgottenMemoriesPage](ctx, c, http.MethodGet, projectPath(projectID)+"/forgotten", q, nil)
+}
+
+// GetForgottenMemory fetches the read-only detail and body of a forgotten memory.
+func (c *Client) GetForgottenMemory(ctx context.Context, projectID, memoryID string) (ForgottenMemoryDetail, error) {
+	path := projectPath(projectID) + "/forgotten/" + segment(memoryID)
+	return requestValue[ForgottenMemoryDetail](ctx, c, http.MethodGet, path, nil, nil)
 }
 
 // RestoreForgottenMemory restores a forgotten memory back to active status.

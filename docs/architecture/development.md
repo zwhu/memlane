@@ -102,4 +102,4 @@ Stage 2 发版入口为 `sh scripts/devtool.sh build-release`，官网物料入�
 
 v30 网关启动后每五分钟检查一次项目所绑定 Git 工作树的 `HEAD`。项目别名需要解析到同一工作树。锚点的相对文件在提交中修改或删除后，记忆仍可检索，分数乘以 `0.75`。
 
-桌面管理令牌可调用 `GET /api/projects/{id}/forgotten` 和 `POST /api/projects/{id}/forgotten/{memory_id}/restore`。恢复会压平项目内替代链，将冲突中的 `active` 和 `stale` 继任者一并放回遗忘盒子，并在同一次提交内同步召回计数、图谱证据和快查索引。
+桌面管理令牌可调用 `GET /api/projects/{id}/forgotten` 获取遗忘盒子分页列表，并通过 `GET /api/projects/{id}/forgotten/{memory_id}` 只读获取单条已遗忘记忆的完整正文、生效日期与替代关系（`superseded_by_id` / `superseded_by_title`，单条正文超过 1 MiB 返回 `413 content_too_large`，非 `superseded` 或跨项目记忆返回 `404 not_found`）。桌面端当前仅开放遗忘盒子的只读查阅入口；后端 `POST /api/projects/{id}/forgotten/{memory_id}/restore` 保持休眠保留（调用时会压平项目内替代链，将冲突中的 `active` 和 `stale` 继任者一并放回遗忘盒子，并在同一次提交内同步召回计数、图谱证据和快查索引）。

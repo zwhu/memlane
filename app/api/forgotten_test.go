@@ -81,3 +81,80 @@ func TestForgottenMemoriesClient(t *testing.T) {
 		t.Fatalf("expected 404 not found error, got %v", err)
 	}
 }
+
+func TestGetForgottenMemoryClient(t *testing.T) {
+	const token = "forgotten-detail-client-token-5678"
+	var gotPath, gotMethod string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/projects/proj-1/forgotten/mem-old":
+			gotPath = r.URL.Path
+			gotMethod = r.Method
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sort_key":            1001,
+				"id":                  "mem-old",
+				"dataset_id":          "ds-1",
+				"title":               "旧方案：默认模型 A",
+				"content":             "## 结论\n\n项目默认提炼模型曾为 A，现已由 B 替代。",
+				"mime_type":           "text/markdown",
+				"content_hash":        "sha256-abc",
+				"effective_date":      "2026-11-18",
+				"created_at":          "2026-11-18T10:00:00Z",
+				"updated_at":          "2026-11-20T08:00:00Z",
+				"category":            "decision",
+				"lesson_type":         "workflow",
+				"superseded_by_id":    "mem-new",
+				"superseded_by_title": "新方案：默认模型 B",
+				"bytes_total":         62,
+				"truncated":           false,
+			})
+		case "/api/projects/proj-1/forgotten/mem-huge":
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "content_too_large", "message": "content exceeds limit"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not_found", "message": "forgotten memory not found"})
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{BaseURL: srv.URL, ManagementToken: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	detail, err := client.GetForgottenMemory(t.Context(), "proj-1", "mem-old")
+	if err != nil {
+		t.Fatalf("GetForgottenMemory: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/api/projects/proj-1/forgotten/mem-old" {
+		t.Fatalf("detail request = %s %s", gotMethod, gotPath)
+	}
+	if detail.SortKey != 1001 || detail.ID != "mem-old" || detail.DatasetID != "ds-1" ||
+		detail.Title != "旧方案：默认模型 A" || detail.MimeType != "text/markdown" ||
+		detail.ContentHash != "sha256-abc" || detail.EffectiveDate != "2026-11-18" ||
+		detail.CreatedAt != "2026-11-18T10:00:00Z" || detail.UpdatedAt != "2026-11-20T08:00:00Z" ||
+		detail.Category != "decision" || detail.LessonType != "workflow" ||
+		detail.SupersededBy != "mem-new" || detail.SupersededByTitle != "新方案：默认模型 B" ||
+		detail.BytesTotal != 62 || detail.Truncated || detail.Content == "" {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+
+	var apiErr *APIError
+	_, err = client.GetForgottenMemory(t.Context(), "proj-1", "mem-missing")
+	if !errors.As(err, &apiErr) || !apiErr.IsNotFound() || apiErr.Code != "not_found" {
+		t.Fatalf("expected 404 not_found error, got %v", err)
+	}
+
+	_, err = client.GetForgottenMemory(t.Context(), "proj-1", "mem-huge")
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusRequestEntityTooLarge || apiErr.Code != "content_too_large" {
+		t.Fatalf("expected 413 content_too_large error, got %v", err)
+	}
+}

@@ -80,3 +80,89 @@ func TestForgottenCoveringPageAndRestore(t *testing.T) {
 		t.Fatalf("restore state=%s total=%d redirect=%s anchor_stale=%v", state, total, last, anchorStale)
 	}
 }
+
+func TestGetForgottenMemory(t *testing.T) {
+	ctx := t.Context()
+	store, err := OpenUnifiedStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	must(t, err)
+	defer store.Close()
+
+	must(t, store.UpsertProject(ctx, Project{ID: "p1", DatasetID: "ds1", Name: "Project 1"}))
+	must(t, store.UpsertProject(ctx, Project{ID: "p2", DatasetID: "ds2", Name: "Project 2"}))
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `INSERT INTO memories(
+ id,dataset_id,kind,lifecycle_state,superseded_by_id,category,lesson_type,state_key,title,content,content_hash,effective_date,sort_ts_desc_key,created_at,updated_at
+) VALUES
+ ('new-1','ds1','memory','active',NULL,'architecture','state','k1','New Decision','new content','hash-new','2026-12-07',10,'2026-12-07T01:00:00Z','2026-12-07T02:00:00Z'),
+ ('old-direct','ds1','memory','superseded','new-1','architecture','state','k1','Old Decision','# Old\nBody content','hash-old','2026-12-01',20,'2026-12-01T01:00:00Z','2026-12-05T03:00:00Z'),
+ ('old-redirect','ds1','memory','superseded',NULL,'bugfix','pitfall','','Redirected Old','redirected body','hash-redir','2026-12-02',25,'2026-12-02T01:00:00Z','2026-12-05T04:00:00Z'),
+ ('old-missing-target','ds1','memory','superseded',NULL,'ops','rule','','Orphan Redirect','orphan body','hash-orphan','2026-12-03',30,'2026-12-03T01:00:00Z','2026-12-05T05:00:00Z'),
+ ('stale-1','ds1','memory','stale',NULL,'architecture','state','','Stale Mem','stale body','hash-stale','2026-12-04',35,'2026-12-04T01:00:00Z','2026-12-04T01:00:00Z'),
+ ('deleted-1','ds1','memory','deleted',NULL,'architecture','state','','Deleted Mem','deleted body','hash-del','2026-12-04',40,'2026-12-04T01:00:00Z','2026-12-04T01:00:00Z'),
+ ('other-ds-mem','ds2','memory','superseded',NULL,'architecture','state','','Other DS Old','other ds body','hash-other','2026-12-04',45,'2026-12-04T01:00:00Z','2026-12-04T01:00:00Z');
+INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at) VALUES
+ ('doc:redirect:1','doc_redirect','ds1','old-redirect','redirect','active','{"target_dataset_id":"ds1","target_doc_id":"new-1"}','2026-12-05T04:00:00Z','2026-12-05T04:00:00Z'),
+ ('doc:redirect:2','doc_redirect','ds1','old-missing-target','redirect','active','{"target_dataset_id":"ds1","target_doc_id":"ghost-id"}','2026-12-05T05:00:00Z','2026-12-05T05:00:00Z');`)
+	}))
+
+	// 1. Direct superseded_by_id with full metadata & replacement title.
+	detail, err := store.GetForgottenMemory(ctx, "ds1", "old-direct")
+	must(t, err)
+	wantContent := `# Old\nBody content`
+	if detail.ID != "old-direct" || detail.DatasetID != "ds1" || detail.SortKey != 20 ||
+		detail.Title != "Old Decision" || detail.Content != wantContent ||
+		detail.MimeType != "text/markdown" || detail.ContentHash != "hash-old" ||
+		detail.EffectiveDate != "2026-12-01" || detail.CreatedAt != "2026-12-01T01:00:00Z" ||
+		detail.UpdatedAt != "2026-12-05T03:00:00Z" || detail.Category != "architecture" ||
+		detail.LessonType != "state" || detail.SupersededBy != "new-1" ||
+		detail.SupersededByTitle != "New Decision" || detail.BytesTotal != len(wantContent) ||
+		detail.Truncated {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+
+	// 2. Fallback via ops_records(kind='doc_redirect') resolves both id and title.
+	redir, err := store.GetForgottenMemory(ctx, "ds1", "old-redirect")
+	must(t, err)
+	if redir.SupersededBy != "new-1" || redir.SupersededByTitle != "New Decision" || redir.Content != "redirected body" {
+		t.Fatalf("unexpected redirect detail: %+v", redir)
+	}
+
+	// 3. Missing replacement target leaves SupersededByTitle empty without failing.
+	orphan, err := store.GetForgottenMemory(ctx, "ds1", "old-missing-target")
+	must(t, err)
+	if orphan.SupersededBy != "ghost-id" || orphan.SupersededByTitle != "" || orphan.Content != "orphan body" {
+		t.Fatalf("unexpected orphan detail: %+v", orphan)
+	}
+
+	// 4. Non-superseded states, unknown id, and cross-dataset queries return ErrNotFound.
+	for _, tc := range []struct {
+		name, ds, id string
+	}{
+		{"active", "ds1", "new-1"},
+		{"stale", "ds1", "stale-1"},
+		{"deleted", "ds1", "deleted-1"},
+		{"missing", "ds1", "does-not-exist"},
+		{"cross-dataset", "ds1", "other-ds-mem"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := store.GetForgottenMemory(ctx, tc.ds, tc.id); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("GetForgottenMemory(%q, %q) err = %v, want ErrNotFound", tc.ds, tc.id, err)
+			}
+		})
+	}
+
+	// 5. Empty arguments return ErrInvalidArgument.
+	for _, tc := range []struct {
+		name, ds, id string
+	}{
+		{"empty-ds", "", "old-direct"},
+		{"empty-id", "ds1", ""},
+		{"both-empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := store.GetForgottenMemory(ctx, tc.ds, tc.id); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("GetForgottenMemory(%q, %q) err = %v, want ErrInvalidArgument", tc.ds, tc.id, err)
+			}
+		})
+	}
+}

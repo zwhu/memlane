@@ -68,7 +68,7 @@ func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
 	a := New(Config{
 		Projects: []Project{{ID: "p", Name: "Memlane", Dataset: "ds"}},
@@ -96,11 +96,11 @@ func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
 
 	// 1. forgotten_updated event refreshes the active forgotten box pane immediately.
 	streamCh <- "id: app-ep-1:2\nevent: forgotten_updated\ndata: {\"seq\":2,\"daemon_epoch\":\"app-ep-1\",\"kind\":\"forgotten_updated\",\"project_id\":\"p\",\"dataset_id\":\"ds\"}\n\n"
-	drainReading(t, updates, func() bool { return forgottenCalls.Load() >= 1 && len(a.state().Items) == 1 })
+	drainReading(t, updates, func() bool { return forgottenCalls.Load() >= 1 && len(a.state().Items) == 1 && !a.state().Reading })
 
 	// 2. project_updated event refreshes the project directory.
 	streamCh <- "id: app-ep-1:3\nevent: project_updated\ndata: {\"seq\":3,\"daemon_epoch\":\"app-ep-1\",\"kind\":\"project_updated\",\"project_id\":\"p\",\"dataset_id\":\"ds\"}\n\n"
-	drainReading(t, updates, func() bool { return directoryCalls.Load() >= 1 })
+	drainReading(t, updates, func() bool { return directoryCalls.Load() >= 1 && a.access.Loaded && !a.access.Loading })
 
 	// 3. Hidden window silences SSE UI wakeups completely.
 	a.SetWindowHidden(true)

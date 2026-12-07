@@ -2854,10 +2854,11 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 	check(err)
 
 	server, err := gateway.NewServer(gateway.Config{
-		Store:           store,
-		ManagementToken: mgmtToken,
-		AgentTokens:     map[string]string{opaqueAgentID: agentToken},
-		Engine:          wireEngine{},
+		Store:            store,
+		ManagementToken:  mgmtToken,
+		AgentTokens:      map[string]string{opaqueAgentID: agentToken},
+		Engine:           wireEngine{},
+		DiscoveryOptions: agents.DiscoveryOptions{Home: dir},
 	})
 	check(err)
 
@@ -4668,4 +4669,126 @@ func TestGatewayWireParityInboxBridgeTimeoutSleepAndSchemaDiagnostics(t *testing
 			t.Fatalf("pi_schema_failed LastError = %q, want group 1 lessons[0].source_phrases preserved", f.LastError)
 		}
 	})
+}
+
+type forgottenDetailWireEngine struct {
+	wireEngine
+	store *domain.UnifiedStore
+}
+
+func (e *forgottenDetailWireEngine) GetItem(ctx context.Context, scope engine.Scope, id string) (engine.Item, error) {
+	var title, content string
+	err := e.store.Reader().QueryRowContext(ctx,
+		`SELECT title, content FROM memories WHERE dataset_id=? AND id=? AND lifecycle_state IN ('active','stale')`,
+		scope.DatasetID, id).Scan(&title, &content)
+	if errors.Is(err, sql.ErrNoRows) {
+		return engine.Item{}, engine.ErrNotFound
+	}
+	if err != nil {
+		return engine.Item{}, err
+	}
+	return engine.Item{ID: id, DatasetID: scope.DatasetID, Name: title, Label: title, Content: content, MimeType: "text/markdown"}, nil
+}
+
+func (e *forgottenDetailWireEngine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+	var hits []engine.SearchHit
+	for _, scope := range req.Scopes {
+		rows, err := e.store.Reader().QueryContext(ctx,
+			`SELECT id, dataset_id, title, content FROM memories WHERE dataset_id=? AND lifecycle_state IN ('active','stale')`,
+			scope.DatasetID)
+		if err != nil {
+			return engine.SearchResult{}, err
+		}
+		for rows.Next() {
+			var id, ds, title, content string
+			if scanErr := rows.Scan(&id, &ds, &title, &content); scanErr != nil {
+				_ = rows.Close()
+				return engine.SearchResult{}, scanErr
+			}
+			if req.Query == "" || strings.Contains(title, req.Query) || strings.Contains(content, req.Query) {
+				hits = append(hits, engine.SearchHit{DocumentID: id, DatasetID: ds, Title: title, Snippet: content, SourceType: engine.SearchSourceMemory})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return engine.SearchResult{}, err
+		}
+		_ = rows.Close()
+	}
+	return engine.SearchResult{OK: true, Hits: hits}, nil
+}
+
+func TestGatewayWireParityForgottenDetailAndVisibility(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	store, err := domain.OpenUnifiedStore(filepath.Join(dir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	check(store.UpsertProject(ctx, domain.Project{ID: "proj-fg-detail", Name: "ForgottenDetailProj", DatasetID: "ds-fg-detail"}, 0))
+	const oldBody = "原先默认提炼模型设置为 A，后续已被模型 B 完整替代。"
+	check(store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, execErr := tx.ExecContext(ctx, `INSERT INTO memories(id,dataset_id,kind,lifecycle_state,superseded_by_id,lesson_type,state_key,title,content,content_hash,effective_date,recall_total,created_at,updated_at)
+ VALUES('mem-new','ds-fg-detail','memory','active',NULL,'state','default-model','默认模型改为 B','现在默认使用模型 B','hash-b','2026-12-05',2,'2026-12-05T00:00:00Z','2026-12-05T00:00:00Z'),
+ ('mem-old','ds-fg-detail','memory','superseded','mem-new','state','default-model','旧默认模型 A',?,'hash-a','2026-12-04',1,'2026-12-04T00:00:00Z','2026-12-04T00:00:00Z')`, oldBody)
+		return execErr
+	}))
+
+	const token = "wire-parity-forgotten-detail-tok-32"
+	server, err := gateway.NewServer(gateway.Config{
+		Store:           store,
+		Engine:          &forgottenDetailWireEngine{store: store},
+		ManagementToken: token,
+	})
+	check(err)
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(func() {
+		check(server.Shutdown(context.Background()))
+		ts.Close()
+	})
+
+	client, err := api.NewClient(api.Config{BaseURL: ts.URL, ManagementToken: token})
+	check(err)
+
+	// 1. Dedicated read-only forgotten detail endpoint returns 200 with full body and replacement metadata.
+	detail, err := client.GetForgottenMemory(ctx, "proj-fg-detail", "mem-old")
+	check(err)
+	if detail.ID != "mem-old" || detail.DatasetID != "ds-fg-detail" || detail.Title != "旧默认模型 A" ||
+		detail.Content != oldBody || detail.MimeType != "text/markdown" ||
+		detail.SupersededBy != "mem-new" || detail.SupersededByTitle != "默认模型改为 B" ||
+		detail.EffectiveDate != "2026-12-04" || detail.BytesTotal != len(oldBody) || detail.Truncated {
+		t.Fatalf("unexpected forgotten detail from real gateway: %+v", detail)
+	}
+
+	// 2. Active knowledge body route MUST still return 404 for superseded memories (CE-02).
+	_, err = client.GetKnowledgeDocumentBody(ctx, "ds-fg-detail", "mem-old")
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || !apiErr.IsNotFound() {
+		t.Fatalf("expected 404 from /api/knowledge/.../body for superseded memory, got %v", err)
+	}
+
+	// 3. ListKnowledge and Search MUST NOT leak superseded memories.
+	knPage, err := client.ListKnowledge(ctx, api.KnowledgePageOptions{ProjectID: "proj-fg-detail", Limit: 20})
+	check(err)
+	if len(knPage.Items) != 1 || knPage.Items[0].DocID != "mem-new" {
+		t.Fatalf("ListKnowledge leaked superseded memory or missed active memory: %+v", knPage.Items)
+	}
+	searchRes, err := client.Search(ctx, api.SearchRequest{Query: "模型", ProjectID: "proj-fg-detail", Limit: 10, Semantic: true})
+	check(err)
+	for _, it := range searchRes.Items {
+		if it.DocumentID == "mem-old" || it.DocID == "mem-old" {
+			t.Fatalf("Search items leaked superseded memory mem-old: %+v", searchRes.Items)
+		}
+	}
+	for _, hit := range searchRes.SemanticHits {
+		if hit.DocumentID == "mem-old" {
+			t.Fatalf("Search semantic_hits leaked superseded memory mem-old: %+v", searchRes.SemanticHits)
+		}
+	}
 }

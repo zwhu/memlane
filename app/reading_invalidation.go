@@ -61,10 +61,6 @@ func (a *App) invalidateProjectUI(dataset string) {
 		a.projectUI.DeleteTarget, a.projectUI.DeleteBusy, a.projectUI.DeleteError, a.projectUI.ArchiveCleanup = nil, false, "", ""
 		a.projectUI.DeleteGeneration++
 	}
-	if a.projectUI.RestoreTarget != nil && matchesDataset(a.projectUI.RestoreTarget.Dataset, dataset) {
-		a.projectUI.RestoreTarget, a.projectUI.RestoreBusy, a.projectUI.RestoreError = nil, false, ""
-		a.projectUI.RestoreGeneration++
-	}
 }
 
 // InvalidateReading withdraws cached content and fences in-flight callbacks on the UI thread.

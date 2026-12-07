@@ -16,6 +16,72 @@ type ForgottenMemory struct {
 	SupersededBy string `json:"superseded_by_id,omitempty"`
 }
 
+type ForgottenMemoryDetail struct {
+	ForgottenMemory
+	DatasetID         string `json:"dataset_id"`
+	Content           string `json:"content"`
+	MimeType          string `json:"mime_type"`
+	ContentHash       string `json:"content_hash,omitempty"`
+	EffectiveDate     string `json:"effective_date,omitempty"`
+	CreatedAt         string `json:"created_at,omitempty"`
+	UpdatedAt         string `json:"updated_at,omitempty"`
+	Category          string `json:"category,omitempty"`
+	LessonType        string `json:"lesson_type,omitempty"`
+	SupersededByTitle string `json:"superseded_by_title,omitempty"`
+	BytesTotal        int    `json:"bytes_total"`
+	Truncated         bool   `json:"truncated"`
+}
+
+const forgottenDetailSQL = `WITH target AS (
+ SELECT m.sort_ts_desc_key,m.id,m.title,m.dataset_id,m.content,m.content_hash,
+  m.effective_date,m.created_at,m.updated_at,m.category,m.lesson_type,
+  coalesce(nullif(m.superseded_by_id,''),(
+   SELECT json_extract(r.payload_json,'$.target_doc_id') FROM ops_records r
+   WHERE r.kind='doc_redirect' AND r.scope_id=m.dataset_id AND r.subject_id=m.id
+   AND r.ref_id='redirect' AND r.status='active' AND json_extract(r.payload_json,'$.target_dataset_id')=m.dataset_id
+   LIMIT 1
+  ),'') AS superseded_by_id
+ FROM memories m
+ WHERE m.dataset_id=? AND m.id=? AND m.lifecycle_state='superseded'
+)
+SELECT t.sort_ts_desc_key,t.id,t.title,t.superseded_by_id,t.dataset_id,t.content,t.content_hash,
+ t.effective_date,t.created_at,t.updated_at,t.category,t.lesson_type,
+ coalesce((
+  SELECT s.title FROM memories s
+  WHERE s.dataset_id=t.dataset_id AND s.id=t.superseded_by_id AND t.superseded_by_id<>''
+ ),'')
+FROM target t`
+
+func (s *UnifiedStore) GetForgottenMemory(ctx context.Context, datasetID, memoryID string) (ForgottenMemoryDetail, error) {
+	if datasetID == "" || memoryID == "" {
+		return ForgottenMemoryDetail{}, ErrInvalidArgument
+	}
+	return queryRow(ctx, s.Reader(), func(row scanner) (detail ForgottenMemoryDetail, err error) {
+		err = row.Scan(
+			&detail.SortKey,
+			&detail.ID,
+			&detail.Title,
+			&detail.SupersededBy,
+			&detail.DatasetID,
+			&detail.Content,
+			&detail.ContentHash,
+			&detail.EffectiveDate,
+			&detail.CreatedAt,
+			&detail.UpdatedAt,
+			&detail.Category,
+			&detail.LessonType,
+			&detail.SupersededByTitle,
+		)
+		if err != nil {
+			return ForgottenMemoryDetail{}, rowError(err)
+		}
+		detail.MimeType = "text/markdown"
+		detail.BytesTotal = len(detail.Content)
+		detail.Truncated = false
+		return detail, nil
+	}, forgottenDetailSQL, datasetID, memoryID)
+}
+
 const forgottenPageSQL = `SELECT sort_ts_desc_key,id,title,coalesce(superseded_by_id,(
  SELECT json_extract(r.payload_json,'$.target_doc_id') FROM ops_records r
  WHERE r.kind='doc_redirect' AND r.scope_id=memories.dataset_id AND r.subject_id=memories.id

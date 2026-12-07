@@ -15,11 +15,11 @@ type projectReadingState struct {
 	Copied                              string
 	CopyUntil                           time.Time
 	InfoScroll                          ui.ScrollState
-	DeleteTarget, RestoreTarget         *Item
-	DeleteBusy, RestoreBusy             bool
-	DeleteError, ArchiveCleanup         string
-	RestoreError                        string
-	DeleteGeneration, RestoreGeneration uint64
+	DeleteTarget     *Item
+	DeleteBusy       bool
+	DeleteError      string
+	ArchiveCleanup   string
+	DeleteGeneration uint64
 }
 
 type readingLocation struct {

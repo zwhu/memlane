@@ -349,6 +349,7 @@ func (s *Server) routes() http.Handler {
 		{"GET /api/knowledge/recall-counts", s.knowledgeRecalls},
 		{"POST /api/generation/profiles/{id}/delete", s.removeProfile},
 		{"GET /api/projects/{id}/forgotten", s.listForgotten},
+		{"GET /api/projects/{id}/forgotten/{memory_id}", s.getForgotten},
 		{"POST /api/projects/{id}/forgotten/{memory_id}/restore", s.restoreForgotten},
 		{"PUT /api/projects/{id}/acl", s.projectACL},
 		{"PUT /api/projects/{id}/acl/{agent_id}", s.projectACL},

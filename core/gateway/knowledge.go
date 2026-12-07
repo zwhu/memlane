@@ -514,6 +514,31 @@ func (s *Server) listForgotten(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
 }
 
+func (s *Server) getForgotten(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p, err := s.store.GetProject(ctx, r.PathValue("id"))
+	if writeDomainError(w, err) {
+		return
+	}
+	if writeDomainError(w, s.managedDataset(ctx, p.DatasetID)) {
+		return
+	}
+	memoryID := strings.TrimSpace(r.PathValue("memory_id"))
+	if memoryID == "" {
+		writeDomainError(w, domain.ErrInvalidArgument)
+		return
+	}
+	detail, err := s.store.GetForgottenMemory(ctx, p.DatasetID, memoryID)
+	if writeDomainError(w, err) {
+		return
+	}
+	if len(detail.Content) > maxDocumentBody {
+		writeEngineError(w, engine.ErrContentTooLarge)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
 func (s *Server) restoreForgotten(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	p, err := s.store.GetProject(ctx, r.PathValue("id"))

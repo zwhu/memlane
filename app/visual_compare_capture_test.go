@@ -127,7 +127,7 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ttPr := ui.NewTester(pr.View, 1200, 820)
 		save("project", ttPr, dark)
 
-		// 2a. Project Forgotten Box (populated + restore dialog + empty state)
+		// 2a. Project Forgotten Box (populated + empty state)
 		fg := projectUIFixture()
 		fg.SetAppearancePreferenceForTest(dark)
 		fg.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777"}
@@ -139,7 +139,9 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 			{
 				ID: "mem-old-model", Dataset: "ds", Kind: "遗忘盒子",
 				Title:          "项目默认提炼模型使用 A（已由 B 替代）",
+				Date:           "2026-11-18",
 				SourceDocument: "mem-new-model",
+				ParentTitle:    "项目默认提炼模型升级为 B",
 				BodyLoaded:     true,
 				Body:           "早期约定在后台提炼时默认使用模型 A。\n\n后续团队切换为模型 B 并确认全量生效，因此本结论已自动收纳进遗忘盒子，停止参与普通快查与自动召回。",
 				ReadingState:   "ready",
@@ -148,15 +150,12 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 				ID: "mem-old-port", Dataset: "ds", Kind: "遗忘盒子",
 				Title:          "旧版网关监听固定端口 18080",
 				SourceDocument: "mem-new-port",
-				ReadingState:   "summary_only",
+				ReadingState:   "ready",
 			},
 		}
 		fgPane.Selected = &fgPane.Items[0]
 		ttFg := ui.NewTester(fg.View, 1200, 820)
 		save("project-forgotten", ttFg, dark)
-		fg.projectUI.RestoreTarget = &fgPane.Items[0]
-		save("project-forgotten-restore-dialog", ttFg, dark)
-		fg.projectUI.RestoreTarget = nil
 		fgPane.Items = nil
 		fgPane.Selected = nil
 		save("project-forgotten-empty", ttFg, dark)
