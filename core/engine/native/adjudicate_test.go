@@ -6,11 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
 func seedTestMemory(t *testing.T, e *Engine, ds, session, date string, lesson lessonOutput, graph graphOutput) string {
@@ -673,4 +678,194 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("empty_context_date_blocks_future_candidate_and_empty_date_publish", func(t *testing.T) {
+		var futureID string
+		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+			switch req.SchemaName {
+			case "CodingDistillAndGraph":
+				return `{"lessons":[{"title":"Current schedule rule","statement":"Schedule runs every 30 minutes","why_learned":"Verified today","lesson_type":"state","state_key":"footprint:current-rule","source_indices":[1],"search_terms":["schedule rule"]}],"entities":[],"edges":[]}`, nil
+			case "LessonAdjudication":
+				return fmt.Sprintf(`{"decisions":[{"draft_index":0,"action":"supersede","reuse_state_key":"footprint:future-rule","supersede_ids":[%q]}]}`, futureID), nil
+			default:
+				return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
+			}
+		}))
+		futureID = seedTestMemory(t, e, "d", "s-future", "2099-01-01", lessonOutput{
+			Title:       "Future schedule rule",
+			Statement:   "Schedule runs every 5 minutes in 2099",
+			WhyLearned:  "Future record",
+			Type:        "state",
+			StateKey:    "footprint:future-rule",
+			SearchTerms: []string{"schedule rule"},
+		}, graphOutput{})
+
+		// Capture QA without ContextDate so window.SessionDate is empty and must resolve to today.
+		capture(t, e, "d", "", "s-no-date", engine.IngestKindCaptureQA, map[string]any{
+			"question": "How often does schedule run?",
+			"answer":   "Schedule runs every 30 minutes.",
+		})
+		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s-no-date"}})
+		must(t, err)
+		if len(out.TouchedDocIDs) != 1 {
+			t.Fatalf("touched docs = %v, want 1", out.TouchedDocIDs)
+		}
+		if !hasDiagnosticCode(out.Diagnostics, "adjudication_date_inversion") || !hasDiagnosticCode(out.Diagnostics, "adjudication_state_key_invalid") {
+			t.Fatalf("expected date_inversion + state_key_invalid diagnostics, got %+v", out.Diagnostics)
+		}
+		var futureState string
+		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", futureID).Scan(&futureState))
+		if futureState != "active" {
+			t.Fatalf("future candidate %s was modified to %q, want active", futureID, futureState)
+		}
+		var newState, newKey string
+		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state, state_key FROM memories WHERE id=?", out.TouchedDocIDs[0]).Scan(&newState, &newKey))
+		if newState != "active" || newKey != "footprint:current-rule" {
+			t.Fatalf("new memory corrupted: state=%q key=%q", newState, newKey)
+		}
+
+		// Direct PublishLessonTx with empty date must NOT supersede a dated future memory.
+		seedTestMemory(t, e, "d", "s-empty-date-direct", "", lessonOutput{
+			Title:        "Empty date direct publish",
+			Statement:    "Empty date must not displace dated memory",
+			WhyLearned:   "Guard check",
+			Type:         "change",
+			SupersedeIDs: []string{futureID},
+		}, graphOutput{})
+		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", futureID).Scan(&futureState))
+		if futureState != "active" {
+			t.Fatalf("direct empty-date publish displaced dated memory: state=%q", futureState)
+		}
+		must(t, e.VerifySearchIndexIntegrity(ctx))
+	})
+
+	t.Run("cross_type_supersede_rejects_mismatched_reuse_state_key", func(t *testing.T) {
+		var oldPitfallID string
+		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+			switch req.SchemaName {
+			case "CodingDistillAndGraph":
+				return `{"lessons":[{"title":"Pi failure settlement updated","statement":"FaultModelFailed now retries via retry_backoff","why_learned":"Fixed in inbox_worker","lesson_type":"state","state_key":"footprint:pi-failure-settlement","source_indices":[1],"search_terms":["FaultModelFailed","retry_backoff"]}],"entities":[],"edges":[]}`, nil
+			case "LessonAdjudication":
+				return fmt.Sprintf(`{"decisions":[{"draft_index":0,"action":"supersede","reuse_state_key":"pitfall:fault-model-failed-no-retry","supersede_ids":[%q]}]}`, oldPitfallID), nil
+			default:
+				return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
+			}
+		}))
+		oldPitfallID = seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
+			Title:       "FaultModelFailed zero retry pitfall",
+			Statement:   "FaultModelFailed previously collapsed to failed_permanent without retry",
+			WhyLearned:  "Earlier bug",
+			Type:        "pitfall",
+			StateKey:    "pitfall:fault-model-failed-no-retry",
+			SearchTerms: []string{"FaultModelFailed", "retry_backoff"},
+		}, graphOutput{})
+
+		capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
+			"question": "How is FaultModelFailed settled now?",
+			"answer":   "FaultModelFailed now retries via retry_backoff.",
+		})
+		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
+		must(t, err)
+		if len(out.TouchedDocIDs) != 1 {
+			t.Fatalf("touched docs = %v, want 1", out.TouchedDocIDs)
+		}
+		if !hasDiagnosticCode(out.Diagnostics, "adjudication_state_key_invalid") {
+			t.Fatalf("expected adjudication_state_key_invalid diagnostic, got %+v", out.Diagnostics)
+		}
+		var oldState, oldBy string
+		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state, coalesce(superseded_by_id,'') FROM memories WHERE id=?", oldPitfallID).Scan(&oldState, &oldBy))
+		if oldState != "superseded" || oldBy != out.TouchedDocIDs[0] {
+			t.Fatalf("old pitfall state=%q superseded_by_id=%q, want superseded by %s", oldState, oldBy, out.TouchedDocIDs[0])
+		}
+		var newKey string
+		must(t, db.QueryRowContext(ctx, "SELECT state_key FROM memories WHERE id=?", out.TouchedDocIDs[0]).Scan(&newKey))
+		if newKey != "footprint:pi-failure-settlement" {
+			t.Fatalf("new state key polluted to %q, want footprint:pi-failure-settlement", newKey)
+		}
+		must(t, e.VerifySearchIndexIntegrity(ctx))
+	})
+}
+
+func TestAdjudicationHTTPCompleterFaultClassification(t *testing.T) {
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "d"}
+
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		wantFault  engine.FaultClass
+	}{
+		{name: "http_429_rate_limit", statusCode: http.StatusTooManyRequests, wantFault: bridge.FaultRateLimited},
+		{name: "http_503_unavailable", statusCode: http.StatusServiceUnavailable, wantFault: bridge.FaultUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read request body: %v", err)
+				}
+				var payload struct {
+					ResponseFormat struct {
+						JSONSchema struct {
+							Name string `json:"name"`
+						} `json:"json_schema"`
+					} `json:"response_format"`
+				}
+				_ = json.Unmarshal(body, &payload)
+				n := calls.Add(1)
+				if n == 1 {
+					if payload.ResponseFormat.JSONSchema.Name != "CodingDistillAndGraph" {
+						t.Errorf("first schema = %q, want CodingDistillAndGraph", payload.ResponseFormat.JSONSchema.Name)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"req-1","model":"gpt-test","choices":[{"message":{"content":"{\"lessons\":[{\"title\":\"Retry classification\",\"statement\":\"HTTP 429 and 503 must be classified as retryable faults\",\"why_learned\":\"Verified\",\"lesson_type\":\"convention\",\"state_key\":\"\",\"source_indices\":[1],\"search_terms\":[\"retryable faults\"]}],\"entities\":[],\"edges\":[]}"}}]}`)
+					return
+				}
+				if payload.ResponseFormat.JSONSchema.Name != "LessonAdjudication" {
+					t.Errorf("second schema = %q, want LessonAdjudication", payload.ResponseFormat.JSONSchema.Name)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.statusCode)
+				_, _ = io.WriteString(w, `{"error":{"message":"upstream busy"}}`)
+			}))
+			defer srv.Close()
+
+			e, _ := openV30TestConfig(t, Config{Completer: HTTPCompleter{Client: srv.Client()}})
+			_, err := e.ApplyModel(ctx, engine.ApplyModelRequest{
+				OperationID: "op-" + tc.name,
+				GenerationConfig: map[string]any{
+					"mode":     "provider",
+					"provider": "openai",
+					"endpoint": srv.URL + "/v1",
+					"model":    "gpt-test",
+					"api_key":  "test-key",
+				},
+			})
+			must(t, err)
+
+			seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
+				Title:       "Prior retry classification",
+				Statement:   "Retryable faults are retried by worker",
+				WhyLearned:  "Prior",
+				Type:        "convention",
+				SearchTerms: []string{"retryable faults"},
+			}, graphOutput{})
+			capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
+				"question": "How should HTTP 429 and 503 be classified?",
+				"answer":   "HTTP 429 and 503 must be classified as retryable faults.",
+			})
+
+			out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
+			if err == nil {
+				t.Fatalf("expected error on HTTP %d, got nil", tc.statusCode)
+			}
+			if got := engine.CompletionFault(err); got != tc.wantFault {
+				t.Fatalf("CompletionFault(%v) = %q, want %q", err, got, tc.wantFault)
+			}
+			if out.OK || len(out.TouchedDocIDs) != 0 || calls.Load() != 2 {
+				t.Fatalf("unexpected result: out=%+v calls=%d", out, calls.Load())
+			}
+		})
+	}
 }

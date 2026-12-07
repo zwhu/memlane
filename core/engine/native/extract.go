@@ -336,7 +336,14 @@ func isCombinedSchemaRejection(err error) bool {
 	return engine.CompletionFault(err) == engine.FaultSchemaUnsupported
 }
 
-func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds string, window BudgetWindow, sourceTexts map[string]sourceEntryTexts, diagnostics *[]engine.ExtractionDiagnostic) (distillOutput, bool, error) {
+func (e *Engine) resolveSessionDate(raw string) string {
+	if date := normalizeISODate(raw); date != "" {
+		return date
+	}
+	return time.Now().In(e.location).Format(time.DateOnly)
+}
+
+func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds string, window BudgetWindow, windowDate string, sourceTexts map[string]sourceEntryTexts, diagnostics *[]engine.ExtractionDiagnostic) (distillOutput, bool, error) {
 	prompt := strings.ReplaceAll(getPrompt("coding_distill_and_graph"), "{{OUTPUT_LANGUAGE}}", run.model.OutputLanguage)
 	input := "ENTITY GLOSSARY\n\nSIMILAR EXISTING LESSONS\n\n<background_context>\n" +
 		window.LeadInContext + "</background_context>\nSESSION WINDOW\n" + window.FormattedText
@@ -370,7 +377,7 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds string
 			result.Lessons = lessons
 			return result, discoveredSplit, nil
 		}
-		lessons, _, err = e.adjudicateLessons(ctx, run, ds, window.SessionDate, lessons, diagnostics)
+		lessons, _, err = e.adjudicateLessons(ctx, run, ds, windowDate, lessons, diagnostics)
 		if err != nil {
 			return distillOutput{}, discoveredSplit, err
 		}
@@ -393,7 +400,7 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds string
 	if len(lessons) == 0 {
 		return result, discoveredSplit, nil
 	}
-	keptLessons, adjRemap, err := e.adjudicateLessons(ctx, run, ds, window.SessionDate, lessons, diagnostics)
+	keptLessons, adjRemap, err := e.adjudicateLessons(ctx, run, ds, windowDate, lessons, diagnostics)
 	if err != nil {
 		return result, discoveredSplit, err
 	}
@@ -587,8 +594,9 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 			if !isMissing(err) {
 				return err
 			}
+			windowDate := e.resolveSessionDate(window.SessionDate)
 			diagStart := len(out.Diagnostics)
-			result, discoveredSplit, err := e.distillWindow(ctx, run, ds, window, texts, &out.Diagnostics)
+			result, discoveredSplit, err := e.distillWindow(ctx, run, ds, window, windowDate, texts, &out.Diagnostics)
 			for j := diagStart; j < len(out.Diagnostics); j++ {
 				if out.Diagnostics[j].Group == 0 {
 					out.Diagnostics[j].Group = groupIndex
@@ -617,7 +625,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 				key:         key,
 				digest:      digest,
 				entryIDs:    window.ClaimedEntryIDs,
-				sessionDate: window.SessionDate,
+				sessionDate: windowDate,
 				result:      result,
 				publisher:   publisher,
 			})
@@ -722,10 +730,7 @@ func (e *Engine) commitSessionGroups(ctx context.Context, req engine.ExtractRequ
 					return err
 				}
 			}
-			date := g.sessionDate
-			if _, err := time.Parse(time.DateOnly, date); err != nil {
-				date = time.Now().In(e.location).Format(time.DateOnly)
-			}
+			date := e.resolveSessionDate(g.sessionDate)
 			accepted := map[string]bool{}
 			if len(g.result.Lessons) == 0 {
 				docs = []string{}

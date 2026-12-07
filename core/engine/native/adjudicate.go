@@ -258,8 +258,10 @@ func (e *Engine) adjudicateLessons(ctx context.Context, run structuredRun, ds, w
 				if !slices.Contains(validTargets, targetID) {
 					validTargets = append(validTargets, targetID)
 				}
-				if key := strings.ToLower(strings.TrimSpace(cand.StateKey)); key != "" {
-					allowedKeys[key] = true
+				if cand.LessonType == lesson.Type {
+					if key := strings.ToLower(strings.TrimSpace(cand.StateKey)); key != "" {
+						allowedKeys[key] = true
+					}
 				}
 			}
 			lesson.SupersedeIDs = validTargets
@@ -327,7 +329,7 @@ func applyExplicitSupersedesTx(ctx context.Context, tx *sql.Tx, ds, winnerID, da
 		}
 		found, err := sqliteutil.Value[string](ctx, tx, `SELECT id FROM memories
  WHERE dataset_id=? AND id=? AND kind='memory' AND lifecycle_state IN ('active','stale')
- AND (?='' OR effective_date='' OR effective_date<=?)`,
+ AND (effective_date='' OR (?<>'' AND effective_date<=?))`,
 			ds, targetID, effectiveDate, effectiveDate)
 		if isMissing(err) {
 			continue
