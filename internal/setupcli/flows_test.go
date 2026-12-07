@@ -511,7 +511,7 @@ func TestDoctorRecognizesSyncedCustomCodexBinary(t *testing.T) {
 	path := filepath.Join(profile, "hooks.json")
 	toml := filepath.Join(profile, "config.toml")
 	installedConfig := readTestFile(t, toml)
-	events := []string{"session_start", "user_prompt_submit", "post_tool_use", "post_tool_use_failure", "stop", "pre_compact", "session_end"}
+	events := []string{"session_start", "user_prompt_submit", "post_tool_use", "post_tool_use_failure", "stop", "subagent_stop", "pre_compact", "session_end"}
 	seedTrust := func(trusted bool) {
 		var state strings.Builder
 		state.Write(installedConfig)
