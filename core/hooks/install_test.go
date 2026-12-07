@@ -135,7 +135,7 @@ func TestInstallAllHosts(t *testing.T) {
 				reject(t, !ok || postGroup["matcher"] != "*", "expected matcher '*' for PostToolUse, got: %+v", postRows[0])
 				nested, ok := postGroup["hooks"].([]any)
 				reject(t, !ok || len(nested) != 1 || !strings.Contains(stringField(nested[0].(object), "command"), "hook antigravity PostToolUse"), "unexpected PostToolUse nested hooks: %+v", postGroup["hooks"])
-				for _, forbidden := range []string{UserPromptSubmit, PostToolUseFailure, PreCompact, SessionEnd} {
+				for _, forbidden := range []string{UserPromptSubmit, PostToolUseFailure, SubagentStop, PreCompact, SessionEnd} {
 					if _, exists := memlane[forbidden]; exists {
 						t.Fatalf("unexpected non-antigravity event %s in: %s", forbidden, raw)
 					}
@@ -146,6 +146,9 @@ func TestInstallAllHosts(t *testing.T) {
 				if host != HostTraeIDE {
 					wantEvents = append(wantEvents, PostToolUseFailure, PreCompact, SessionEnd)
 				}
+				if host == HostCodex {
+					wantEvents = append(wantEvents, SubagentStop)
+				}
 				reject(t, len(hooks) != len(wantEvents), "host %s: got %d events (%v), want %d (%v)\n%s", host, len(hooks), hooks, len(wantEvents), wantEvents, raw)
 				for _, ev := range wantEvents {
 					if _, exists := hooks[ev]; !exists || !strings.Contains(raw, "hook "+host+" "+ev) {
@@ -153,10 +156,15 @@ func TestInstallAllHosts(t *testing.T) {
 					}
 				}
 				if host == HostTraeIDE {
-					for _, forbidden := range []string{PostToolUseFailure, PreCompact, SessionEnd} {
+					for _, forbidden := range []string{PostToolUseFailure, SubagentStop, PreCompact, SessionEnd} {
 						if _, exists := hooks[forbidden]; exists {
 							t.Fatalf("TRAE IDE must not install unsupported event %s: %s", forbidden, raw)
 						}
+					}
+				}
+				if host == HostTraeX {
+					if _, exists := hooks[SubagentStop]; exists {
+						t.Fatalf("TRAE CLI must not install Codex-only SubagentStop: %s", raw)
 					}
 				}
 			}
@@ -422,6 +430,7 @@ func TestInstallStatusMessageProfileAndEmptyBinaryUninstall(t *testing.T) {
 		PostToolUse:        "Memlane · 记录工具调用",
 		PostToolUseFailure: "Memlane · 记录工具失败",
 		Stop:               "Memlane · 保存本轮对话",
+		SubagentStop:       "Memlane · 保存子代理汇报",
 		PreCompact:         "Memlane · 压缩前锚定记忆",
 		SessionEnd:         "Memlane · 会话结束整理",
 	}

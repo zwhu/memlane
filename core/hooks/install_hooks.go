@@ -24,8 +24,9 @@ type hookEdit struct {
 }
 
 var (
-	hookEvents        = []string{SessionStart, UserPromptSubmit, PreInvocation, PostToolUse, PostToolUseFailure, Stop, PreCompact, SessionEnd}
+	hookEvents        = []string{SessionStart, UserPromptSubmit, PreInvocation, PostToolUse, PostToolUseFailure, Stop, SubagentStop, PreCompact, SessionEnd}
 	groupedEvents     = []string{SessionStart, UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop, PreCompact, SessionEnd}
+	codexEvents       = []string{SessionStart, UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop, SubagentStop, PreCompact, SessionEnd}
 	ideEvents         = []string{SessionStart, UserPromptSubmit, PostToolUse, Stop}
 	antigravityEvents = []string{SessionStart, PreInvocation, PostToolUse, Stop}
 )
@@ -150,6 +151,7 @@ var hookStatusMessages = map[string]string{
 	PostToolUse:        "Memlane · 记录工具调用",
 	PostToolUseFailure: "Memlane · 记录工具失败",
 	Stop:               "Memlane · 保存本轮对话",
+	SubagentStop:       "Memlane · 保存子代理汇报",
 	PreCompact:         "Memlane · 压缩前锚定记忆",
 	SessionEnd:         "Memlane · 会话结束整理",
 }

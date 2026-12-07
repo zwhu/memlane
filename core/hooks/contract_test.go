@@ -448,7 +448,7 @@ func TestContractCodexAndTraeIDEInstall(t *testing.T) {
 			t.Fatal(err)
 		}
 		hooksText := string(hooksRaw)
-		for _, keep := range []string{"/synthetic/flux/bin/flux-hook session-start", "/synthetic/flux/bin/flux-hook stop", "hook codex Stop"} {
+		for _, keep := range []string{"/synthetic/flux/bin/flux-hook session-start", "/synthetic/flux/bin/flux-hook stop", "hook codex Stop", "hook codex SubagentStop"} {
 			if !strings.Contains(hooksText, keep) {
 				t.Fatalf("expected %q in hooks.json:\n%s", keep, hooksText)
 			}

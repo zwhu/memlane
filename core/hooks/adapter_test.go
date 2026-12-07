@@ -1743,3 +1743,367 @@ func TestAntigravityMultiRootWorkspaceIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestAntigravityChildSessionStopCapture(t *testing.T) {
+	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
+	workspace := t.TempDir()
+	cfg, requests := ingestGateway(t)
+
+	const coordUUID = "11111111-2222-4333-8444-555555555555"
+	const prevPosterUUID = "99999999-8888-4777-8666-555555555555"
+	const workerUUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	const monitorUUID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+	const subagentUUID = "cccccccc-dddd-4eee-8fff-111111111111"
+
+	t.Run("swarm worker resolves coordinator past step 0 wakeup stub and captures post_message reply", func(t *testing.T) {
+		brainRoot := t.TempDir()
+		transcript := writeBrainTranscript(t, brainRoot, workerUUID,
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T10:00:00Z sender="+prevPosterUUID+" priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #31\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:00Z"}),
+			agySystem(t, 1, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T10:00:01Z sender="+coordUUID+" priority=MESSAGE_PRIORITY_HIGH content=You have just started. Your assignment (recorded on the board as #31 for @author):\n\nFix child Stop capture.\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:01Z"}),
+			agyAssistant(t, 2, "Meanwhile, committing.", object{
+				"created_at": "2026-12-07T10:01:00Z",
+				"tool_calls": []any{object{"name": "run_command", "args": object{"CommandLine": "git commit"}}},
+			}),
+			agyAssistant(t, 3, "", object{
+				"created_at": "2026-12-07T10:02:00Z",
+				"tool_calls": []any{object{"name": "swarm_wait", "args": object{"since": 31}}},
+			}),
+			agyAssistant(t, 4, "", object{
+				"created_at": "2026-12-07T10:03:00Z",
+				"tool_calls": []any{
+					object{"name": "post_message", "args": object{"text": `"@coordinator Done.\nAll tests pass."`}},
+					object{"name": "swarm_wait", "args": object{"since": 32}},
+				},
+			}),
+		)
+		payload := agyPayload(t, workspace, workerUUID, transcript, false, nil)
+		got := capturedHook(t, HostAntigravity, Stop, payload, cfg, requests)
+		content := got["content"].(object)
+		reject(t,
+			got["kind"] != "capture_qa" ||
+				got["session_id"] != "antigravity-"+workerUUID ||
+				got["parent_session_id"] != "antigravity-"+coordUUID ||
+				got["subagent_role"] != "author" ||
+				got["message_id"] != "turn:"+workerUUID+":1:4" ||
+				!strings.Contains(stringField(content, "question"), "Fix child Stop capture.") ||
+				content["answer"] != "@coordinator Done.\nAll tests pass." ||
+				content["prompt_time"] != "2026-12-07T10:00:01Z" ||
+				content["time"] != "2026-12-07T10:03:00Z",
+			"unexpected swarm worker Stop capture: %+v", got)
+	})
+
+	t.Run("swarm worker recovers truncated compact args and sibling transcript_full.jsonl", func(t *testing.T) {
+		brainRoot := t.TempDir()
+		// First test truncated compact JSON-quoted string without sibling full file.
+		transcriptNoFull := writeBrainTranscript(t, brainRoot, workerUUID,
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] sender="+prevPosterUUID+" content=[swarm] new board message #31\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:00Z"}),
+			agySystem(t, 1, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=Implement feature X\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:01Z"}),
+			agyAssistant(t, 2, "", object{
+				"created_at": "2026-12-07T10:03:00Z",
+				"tool_calls": []any{object{"name": "post_message", "args": object{"text": `"@coordinator Done\nLine \"quoted\" \\\\path`}}},
+			}),
+		)
+		swarmDir := filepath.Join(brainRoot, coordUUID, ".system_generated", "swarm")
+		requireOK(t, os.MkdirAll(swarmDir, 0o700))
+		writeConfig(t, filepath.Join(swarmDir, "members.json"), `{"members":{"hook-worker":{"conversation_id":"`+workerUUID+`"}}}`)
+		got := capturedHook(t, HostAntigravity, Stop, agyPayload(t, workspace, workerUUID, transcriptNoFull, false, nil), cfg, requests)
+		reject(t,
+			got["parent_session_id"] != "antigravity-"+coordUUID ||
+				got["subagent_role"] != "hook-worker" ||
+				got["content"].(object)["answer"] != "@coordinator Done\nLine \"quoted\" \\\\path",
+			"unexpected truncated fallback capture: %+v", got)
+
+		// Now write compact transcript with truncated_fields + sibling transcript_full.jsonl.
+		brainRoot2 := t.TempDir()
+		transcript := writeBrainTranscript(t, brainRoot2, workerUUID,
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=Truncated prompt...\n</SYSTEM_MESSAGE>", object{
+				"created_at":       "2026-12-07T10:00:00Z",
+				"truncated_fields": []string{"content"},
+			}),
+			agyAssistant(t, 1, "", object{
+				"created_at":       "2026-12-07T10:03:00Z",
+				"truncated_fields": []string{"tool_calls"},
+				"tool_calls":       []any{object{"name": "post_message", "args": object{"text": `"@coordinator short...`}}},
+			}),
+		)
+		fullPath := filepath.Join(filepath.Dir(transcript), "transcript_full.jsonl")
+		fullLines := strings.Join([]string{
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=Full untruncated assignment for @reviewer): audit everything\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:00Z"}),
+			agyAssistant(t, 1, "", object{
+				"created_at": "2026-12-07T10:03:00Z",
+				"tool_calls": []any{object{"name": "post_message", "args": object{"text": "@coordinator Full untruncated review report"}}},
+			}),
+		}, "\n") + "\n"
+		writeConfig(t, fullPath, fullLines)
+
+		gotFull := capturedHook(t, HostAntigravity, Stop, agyPayload(t, workspace, workerUUID, transcript, false, nil), cfg, requests)
+		contentFull := gotFull["content"].(object)
+		reject(t,
+			!strings.Contains(stringField(contentFull, "question"), "Full untruncated assignment") ||
+				contentFull["answer"] != "@coordinator Full untruncated review report",
+			"expected sibling transcript_full.jsonl untruncation, got: %+v", gotFull)
+	})
+
+	t.Run("monitor silent cron tick skipped while stall alert captured and not re-emitted on later silent tick", func(t *testing.T) {
+		brainRoot := t.TempDir()
+		// 1. Silent cron tick: read_board + swarm_wait, no post_message -> skipped.
+		silentTranscript := writeBrainTranscript(t, brainRoot, monitorUUID,
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=You are monitor for @monitor): check swarm health\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:00Z"}),
+			agyAssistant(t, 1, "", object{
+				"created_at": "2026-12-07T10:00:05Z",
+				"tool_calls": []any{
+					object{"name": "read_board", "args": object{"since": 0}},
+					object{"name": "swarm_wait", "args": object{"since": 1}},
+				},
+			}),
+		)
+		skippedHook(t, HostAntigravity, Stop, agyPayload(t, workspace, monitorUUID, silentTranscript, false, nil), cfg, requests)
+
+		// 2. Monitor posts stall alert -> captured.
+		alertTranscript := writeBrainTranscript(t, brainRoot, monitorUUID,
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=You are monitor for @monitor): check swarm health\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:00Z"}),
+			agyAssistant(t, 1, "", object{
+				"created_at": "2026-12-07T10:05:00Z",
+				"tool_calls": []any{object{"name": "post_message", "args": object{"text": "@author Please check stalled build"}}},
+			}),
+		)
+		gotAlert := capturedHook(t, HostAntigravity, Stop, agyPayload(t, workspace, monitorUUID, alertTranscript, false, nil), cfg, requests)
+		reject(t, gotAlert["content"].(object)["answer"] != "@author Please check stalled build" || gotAlert["subagent_role"] != "monitor", "unexpected alert capture: %+v", gotAlert)
+
+		// 3. Subsequent wakeup + silent tick after stall alert -> skipped (must NOT re-emit step 1).
+		laterSilentTranscript := writeBrainTranscript(t, brainRoot, monitorUUID,
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=You are monitor for @monitor): check swarm health\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:00Z"}),
+			agyAssistant(t, 1, "", object{
+				"created_at": "2026-12-07T10:05:00Z",
+				"tool_calls": []any{object{"name": "post_message", "args": object{"text": "@author Please check stalled build"}}},
+			}),
+			agySystem(t, 2, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=[swarm] new board message #40\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:10:00Z"}),
+			agyAssistant(t, 3, "", object{
+				"created_at": "2026-12-07T10:10:02Z",
+				"tool_calls": []any{
+					object{"name": "read_board", "args": object{"since": 39}},
+					object{"name": "swarm_wait", "args": object{"since": 40}},
+				},
+			}),
+		)
+		skippedHook(t, HostAntigravity, Stop, agyPayload(t, workspace, monitorUUID, laterSilentTranscript, false, nil), cfg, requests)
+	})
+
+	t.Run("multi-turn invoke_subagent send_message and top-level coordinator regression", func(t *testing.T) {
+		brainRoot := t.TempDir()
+		// Turn 1 + Turn 2 for invoke_subagent using send_message.
+		subTranscript := writeBrainTranscript(t, brainRoot, subagentUUID,
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=Turn 1: inspect kit/agents\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:00Z"}),
+			agyAssistant(t, 1, "", object{
+				"created_at": "2026-12-07T10:01:00Z",
+				"tool_calls": []any{object{"name": "send_message", "args": object{"Message": "Turn 1 report: kit/agents clean"}}},
+			}),
+			agySystem(t, 2, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=Turn 2: inspect core/hooks\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:02:00Z"}),
+			agyAssistant(t, 3, "Checking files.", object{
+				"created_at": "2026-12-07T10:02:30Z",
+				"tool_calls": []any{object{"name": "read_file", "args": object{"Path": "/tmp/a.go"}}},
+			}),
+			agyAssistant(t, 4, "", object{
+				"created_at": "2026-12-07T10:03:00Z",
+				"tool_calls": []any{object{"name": "send_message", "args": object{"message": "Turn 2 report: core/hooks clean"}}},
+			}),
+		)
+		gotSub := capturedHook(t, HostAntigravity, Stop, agyPayload(t, workspace, subagentUUID, subTranscript, false, nil), cfg, requests)
+		subContent := gotSub["content"].(object)
+		reject(t,
+			gotSub["parent_session_id"] != "antigravity-"+coordUUID ||
+				gotSub["message_id"] != "turn:"+subagentUUID+":2:4" ||
+				subContent["question"] != "Turn 2: inspect core/hooks" ||
+				subContent["answer"] != "Turn 2 report: core/hooks clean",
+			"unexpected Turn 2 subagent capture: %+v", gotSub)
+
+		// Top-level coordinator with USER_EXPLICIT + subagent reply SYSTEM_MESSAGE stays unlinked.
+		coordTranscript := writeBrainTranscript(t, brainRoot, coordUUID,
+			agyUser(t, 0, "<USER_REQUEST>\nCoordinate the review\n</USER_REQUEST>", object{"created_at": "2026-12-07T10:00:00Z"}),
+			agyAssistant(t, 1, "Dispatching subagent.", object{
+				"created_at": "2026-12-07T10:00:10Z",
+				"tool_calls": []any{object{"name": "invoke_subagent", "args": object{"Prompt": "inspect"}}},
+			}),
+			agySystem(t, 2, "<SYSTEM_MESSAGE>\n[Message] sender="+subagentUUID+" content=Turn 1 report: clean\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:01:00Z"}),
+			agyAssistant(t, 3, "All checks passed across subagents.", object{"created_at": "2026-12-07T10:01:30Z"}),
+		)
+		gotCoord := capturedHook(t, HostAntigravity, Stop, agyPayload(t, workspace, coordUUID, coordTranscript, false, nil), cfg, requests)
+		_, hasParent := gotCoord["parent_session_id"]
+		_, hasRole := gotCoord["subagent_role"]
+		coordContent := gotCoord["content"].(object)
+		reject(t,
+			hasParent || hasRole ||
+				gotCoord["message_id"] != "turn:"+coordUUID+":0:3" ||
+				coordContent["question"] != "Coordinate the review" ||
+				coordContent["answer"] != "All checks passed across subagents.",
+			"unexpected coordinator Stop capture: %+v", gotCoord)
+	})
+}
+
+func TestCodexSubagentRoutingAndSubagentStop(t *testing.T) {
+	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
+	workspace := t.TempDir()
+	cfg, requests := ingestGateway(t)
+
+	const parentUUID = "11111111-2222-4333-8444-555555555555"
+	const childUUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+	t.Run("SubagentStop rejected for non-Codex hosts", func(t *testing.T) {
+		payload := scopedPayload(t, workspace, parentUUID, object{"agent_id": childUUID, "last_assistant_message": "done"})
+		for _, host := range []string{HostTraeX, HostTraeIDE, HostAntigravity} {
+			if _, err := Handle(context.Background(), host, SubagentStop, payload, cfg); !errors.Is(err, ErrEvent) {
+				t.Fatalf("host %s SubagentStop: got err=%v, want ErrEvent", host, err)
+			}
+		}
+	})
+
+	t.Run("PostToolUse and PostToolUseFailure with agent_id route to child session", func(t *testing.T) {
+		parentRollout := writeTranscriptJSONL(t,
+			string(mustJSON(t, object{
+				"type":    "session_meta",
+				"payload": object{"id": parentUUID, "thread_source": "user", "source": "cli"},
+			})),
+		)
+		toolPayload := scopedPayload(t, workspace, parentUUID, object{
+			"agent_id":        childUUID,
+			"agent_type":      "explorer",
+			"transcript_path": parentRollout,
+			"tool_name":       "read_file",
+			"tool_use_id":     "call-sub-1",
+			"tool_input":      object{"path": "core/hooks/adapter.go"},
+			"tool_response":   "ok",
+		})
+		got := capturedHook(t, HostCodex, PostToolUse, toolPayload, cfg, requests)
+		reject(t,
+			got["kind"] != "capture_trace" ||
+				got["session_id"] != childUUID ||
+				got["parent_session_id"] != parentUUID ||
+				got["subagent_role"] != "explorer",
+			"unexpected Codex subagent PostToolUse: %+v", got)
+
+		failPayload := scopedPayload(t, workspace, parentUUID, object{
+			"agent_id":        childUUID,
+			"agent_type":      "btw",
+			"transcript_path": parentRollout,
+			"origin_function": "bash",
+			"call_id":         "call-sub-2",
+			"error":           object{"message": "exit 1"},
+		})
+		gotFail := capturedHook(t, HostCodex, PostToolUseFailure, failPayload, cfg, requests)
+		reject(t,
+			gotFail["session_id"] != childUUID ||
+				gotFail["parent_session_id"] != parentUUID ||
+				gotFail["subagent_role"] != "subagent",
+			"expected btw role sanitized to subagent, got: %+v", gotFail)
+	})
+
+	t.Run("SubagentStop reads agent_transcript_path encrypted agent_message without leaking ciphertext or reading parent rollout", func(t *testing.T) {
+		parentRollout := writeTranscriptJSONL(t,
+			string(mustJSON(t, object{
+				"type":    "session_meta",
+				"payload": object{"id": parentUUID, "thread_source": "user"},
+			})),
+			`{"timestamp":"2026-12-07T09:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"PARENT SECRET QUESTION"}}`,
+			`{"timestamp":"2026-12-07T09:00:05Z","type":"event_msg","payload":{"type":"agent_message","message":"PARENT SECRET ANSWER"}}`,
+		)
+		childRollout := writeTranscriptJSONL(t,
+			string(mustJSON(t, object{
+				"type": "session_meta",
+				"payload": object{
+					"id":               childUUID,
+					"parent_thread_id": parentUUID,
+					"thread_source":    "subagent",
+					"agent_path":       "/root/aux_implement",
+					"agent_nickname":   "Plato",
+					"source": object{
+						"subagent": object{
+							"thread_spawn": object{
+								"parent_thread_id": parentUUID,
+								"agent_path":       "/root/aux_implement",
+								"agent_nickname":   "Plato",
+								"agent_role":       "default",
+							},
+						},
+					},
+				},
+			})),
+			string(mustJSON(t, object{
+				"timestamp": "2026-12-07T10:00:00Z",
+				"type":      "response_item",
+				"payload": object{
+					"type": "agent_message",
+					"content": []any{
+						object{"type": "input_text", "text": "Message Type: NEW_TASK\nTask name: /root/aux_implement\nSender: /root\nPayload:\n"},
+						object{"type": "encrypted_content", "encrypted_content": "gAAAAABencryptedSecretCiphertext"},
+					},
+					"internal_chat_message_metadata_passthrough": object{"turn_id": "turn-sub-42"},
+				},
+			})),
+			`{"timestamp":"2026-12-07T10:02:00Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-sub-42","last_agent_message":"Implemented aux module cleanly."}}`,
+		)
+
+		payload := scopedPayload(t, workspace, parentUUID, object{
+			"agent_id":               childUUID,
+			"agent_type":             "default",
+			"agent_transcript_path":  childRollout,
+			"transcript_path":        parentRollout,
+			"last_assistant_message": "Implemented aux module cleanly.",
+			"turn_id":                "turn-sub-42",
+		})
+		got := capturedHook(t, HostCodex, SubagentStop, payload, cfg, requests)
+		content := got["content"].(object)
+		q := stringField(content, "question")
+		wantQ := "Message Type: NEW_TASK\nTask name: /root/aux_implement\nSender: /root\n[Payload encrypted by Codex host]"
+		reject(t,
+			got["kind"] != "capture_qa" ||
+				got["session_id"] != childUUID ||
+				got["parent_session_id"] != parentUUID ||
+				got["subagent_role"] != "aux_implement" ||
+				got["turn_id"] != "turn-sub-42" ||
+				got["message_id"] != "turn-sub-42" ||
+				q != wantQ ||
+				strings.Contains(q, "gAAAAAB") ||
+				strings.Contains(q, "PARENT SECRET") ||
+				content["answer"] != "Implemented aux module cleanly." ||
+				content["prompt_time"] != "2026-12-07T10:00:00Z" ||
+				content["time"] != "2026-12-07T10:02:00Z",
+			"unexpected Codex SubagentStop capture: %+v", got)
+	})
+
+	t.Run("SubagentStop handles null agent_transcript_path fallback and empty answer skip", func(t *testing.T) {
+		parentRollout := writeTranscriptJSONL(t,
+			string(mustJSON(t, object{
+				"type":    "session_meta",
+				"payload": object{"id": parentUUID, "thread_source": "user"},
+			})),
+			`{"timestamp":"2026-12-07T09:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"DO NOT READ PARENT"}}`,
+		)
+		nullPayload := scopedPayload(t, workspace, parentUUID, object{
+			"agent_id":               childUUID,
+			"agent_type":             "verifier",
+			"agent_transcript_path":  nil,
+			"transcript_path":        parentRollout,
+			"last_assistant_message": "All assertions verified.",
+		})
+		got1 := capturedHook(t, HostCodex, SubagentStop, nullPayload, cfg, requests)
+		got2 := capturedHook(t, HostCodex, SubagentStop, nullPayload, cfg, requests)
+		content := got1["content"].(object)
+		reject(t,
+			got1["session_id"] != childUUID ||
+				got1["parent_session_id"] != parentUUID ||
+				got1["subagent_role"] != "verifier" ||
+				content["question"] != "[Codex Subagent · verifier]" ||
+				content["answer"] != "All assertions verified." ||
+				stringField(got1, "message_id") == "" ||
+				got1["message_id"] != got2["message_id"],
+			"unexpected null-transcript SubagentStop fallback: %+v", got1)
+
+		emptyAnswerPayload := scopedPayload(t, workspace, parentUUID, object{
+			"agent_id":               childUUID,
+			"agent_type":             "verifier",
+			"agent_transcript_path":  nil,
+			"last_assistant_message": "",
+		})
+		skippedHook(t, HostCodex, SubagentStop, emptyAnswerPayload, cfg, requests)
+	})
+}

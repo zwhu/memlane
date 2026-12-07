@@ -27,6 +27,7 @@ const (
 	PostToolUse        = "PostToolUse"
 	PostToolUseFailure = "PostToolUseFailure"
 	Stop               = "Stop"
+	SubagentStop       = "SubagentStop"
 	PreCompact         = "PreCompact"
 	SessionEnd         = "SessionEnd"
 )
@@ -41,7 +42,7 @@ type hostSpec struct {
 var hostSpecs = map[string]hostSpec{
 	HostTraeIDE:     {label: "TRAE CN", discoveryKind: agents.HostTraeIDE, hooksFile: "hooks.json", events: ideEvents},
 	HostTraeX:       {label: "TRAE CLI", hooksFile: "cli/hooks.json", mcpFile: "traecli.toml", events: groupedEvents, statusMessages: true},
-	HostCodex:       {label: "Codex", hooksFile: "hooks.json", mcpFile: "config.toml", events: groupedEvents, statusMessages: true},
+	HostCodex:       {label: "Codex", hooksFile: "hooks.json", mcpFile: "config.toml", events: codexEvents, statusMessages: true},
 	HostAntigravity: {label: "Gemini App", hooksFile: "hooks.json", mcpFile: "mcp_config.json", events: antigravityEvents},
 	HostPi:          {label: "pi"},
 }

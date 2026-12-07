@@ -277,7 +277,7 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 			scope["capture_provenance"] = facts
 		}
 		return recall(ctx, host, recallEvent, scope, cfg)
-	case event == PostToolUse || event == PostToolUseFailure || event == Stop || event == SessionEnd || host == HostPi && event == "capture":
+	case event == PostToolUse || event == PostToolUseFailure || event == Stop || host == HostCodex && event == SubagentStop || event == SessionEnd || host == HostPi && event == "capture":
 		payload, ok, err := normalizeCapture(host, event, sessionID, in)
 		if err != nil {
 			return nil, err
@@ -330,10 +330,15 @@ func ingest(ctx context.Context, cfg Config, host, event, projectID, sessionID s
 	var parent, role string
 	switch host {
 	case HostCodex:
-		if event == Stop {
+		if event == Stop || event == SubagentStop {
 			scope["capture_provenance"] = codexCaptureProvenance(in)
 		}
-		parent, role = codexBTWParent(in, sessionID), "btw"
+		if childID, parentID, subRole := resolveCodexSubagent(event, in, sessionID); childID != "" {
+			scope["session_id"] = childID
+			parent, role = parentID, subRole
+		} else {
+			parent, role = codexBTWParent(in, sessionID), "btw"
+		}
 	case HostAntigravity:
 		parent, role, inputErr = resolveAntigravityParent(in)
 		if inputErr != nil {
@@ -363,6 +368,13 @@ func normalizeCapture(host, event, sessionID string, in object) (object, bool, e
 		return normalizeAntigravityToolCapture(in), true, nil
 	case host == HostAntigravity && (event == Stop || event == SessionEnd):
 		return normalizeAntigravityStopCapture(in)
+	case host == HostCodex && event == SubagentStop:
+		return normalizeCodexSubagentStopCapture(event, in, sessionID)
+	case host == HostCodex && event == Stop:
+		if childID, _, _ := resolveCodexSubagent(event, in, sessionID); childID != "" {
+			return normalizeCodexSubagentStopCapture(event, in, sessionID)
+		}
+		return normalizeStopCapture(in, sessionID)
 	case event == Stop:
 		return normalizeStopCapture(in, sessionID)
 	}

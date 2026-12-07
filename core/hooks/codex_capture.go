@@ -2,8 +2,10 @@ package hooks
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"maps"
+	"path/filepath"
 	"strings"
 )
 
@@ -92,4 +94,134 @@ func codexBTWParent(in object, sessionID string) string {
 		return ""
 	}
 	return meta.Payload.Parent
+}
+
+type codexSessionMeta struct {
+	Type    string `json:"type"`
+	Payload struct {
+		ID             string          `json:"id"`
+		ParentThreadID string          `json:"parent_thread_id"`
+		ThreadSource   string          `json:"thread_source"`
+		ForkedFromID   string          `json:"forked_from_id"`
+		AgentPath      string          `json:"agent_path"`
+		AgentNickname  string          `json:"agent_nickname"`
+		SourceRaw      json.RawMessage `json:"source"`
+		Source         struct {
+			Subagent struct {
+				ThreadSpawn struct {
+					ParentThreadID string `json:"parent_thread_id"`
+					AgentPath      string `json:"agent_path"`
+					AgentNickname  string `json:"agent_nickname"`
+					AgentRole      string `json:"agent_role"`
+				} `json:"thread_spawn"`
+			} `json:"subagent"`
+		} `json:"-"`
+	} `json:"payload"`
+}
+
+func readCodexSessionMeta(path string) (codexSessionMeta, bool) {
+	if path == "" {
+		return codexSessionMeta{}, false
+	}
+	header, err := readRegularFileHead(path, maxTranscriptHeadBytes)
+	if err != nil || len(header) == 0 {
+		return codexSessionMeta{}, false
+	}
+	var meta codexSessionMeta
+	line, _, _ := bytes.Cut(header, []byte{'\n'})
+	if json.Unmarshal(line, &meta) != nil || meta.Type != "session_meta" {
+		return codexSessionMeta{}, false
+	}
+	trimmedSource := bytes.TrimSpace(meta.Payload.SourceRaw)
+	if len(trimmedSource) > 0 && trimmedSource[0] == '{' {
+		_ = json.Unmarshal(trimmedSource, &meta.Payload.Source)
+	}
+	return meta, true
+}
+
+func codexAgentPathRole(rawPath string) string {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" {
+		return ""
+	}
+	base := filepath.Base(strings.TrimRight(rawPath, "/"))
+	if base == "" || base == "." || base == "/" || base == "root" {
+		return ""
+	}
+	return base
+}
+
+func sanitizeCodexSubagentRole(candidate string) string {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" || strings.EqualFold(candidate, "btw") || !isValidRoleName(candidate) {
+		return ""
+	}
+	return candidate
+}
+
+func resolveCodexSubagent(event string, in object, sessionID string) (childSessionID, parentSessionID, role string) {
+	fields := captureFields(in)
+	agentID := stringField(fields, "agent_id")
+	agentType := stringField(fields, "agent_type")
+	agentTranscriptPath := stringField(fields, "agent_transcript_path", "agentTranscriptPath")
+	transcriptPath := stringField(fields, "transcript_path", "transcriptPath")
+
+	var meta codexSessionMeta
+	var hasMeta bool
+	if agentTranscriptPath != "" {
+		meta, hasMeta = readCodexSessionMeta(agentTranscriptPath)
+	} else if event != SubagentStop && transcriptPath != "" {
+		meta, hasMeta = readCodexSessionMeta(transcriptPath)
+	}
+
+	isSubagentMeta := hasMeta && meta.Payload.ThreadSource == "subagent"
+	isSubagentInput := (event == SubagentStop || event == PostToolUse || event == PostToolUseFailure) &&
+		agentID != "" && !strings.EqualFold(agentID, sessionID)
+	if !isSubagentMeta && !isSubagentInput {
+		return "", "", ""
+	}
+	if !isSubagentMeta {
+		meta = codexSessionMeta{}
+	}
+
+	childSessionID = cmp.Or(agentID, strings.TrimSpace(meta.Payload.ID))
+	parentFromInput := ""
+	if sessionID != "" && !strings.EqualFold(sessionID, childSessionID) {
+		parentFromInput = sessionID
+	}
+	spawn := meta.Payload.Source.Subagent.ThreadSpawn
+	parentSessionID = cmp.Or(
+		strings.TrimSpace(meta.Payload.ParentThreadID),
+		strings.TrimSpace(spawn.ParentThreadID),
+		stringField(fields, "parent_session_id", "parent_thread_id"),
+		parentFromInput,
+	)
+	if childSessionID == "" || parentSessionID == "" || strings.EqualFold(childSessionID, parentSessionID) {
+		return "", "", ""
+	}
+
+	var candidates []string
+	if r := strings.TrimSpace(spawn.AgentRole); r != "" && !strings.EqualFold(r, "default") {
+		candidates = append(candidates, r)
+	}
+	if r := codexAgentPathRole(cmp.Or(meta.Payload.AgentPath, spawn.AgentPath)); r != "" {
+		candidates = append(candidates, r)
+	}
+	if agentType != "" && !strings.EqualFold(agentType, "default") {
+		candidates = append(candidates, agentType)
+	}
+	if r := strings.TrimSpace(cmp.Or(meta.Payload.AgentNickname, spawn.AgentNickname)); r != "" {
+		candidates = append(candidates, r)
+	}
+	if agentType != "" {
+		candidates = append(candidates, agentType)
+	}
+	role = "subagent"
+	for _, c := range candidates {
+		if valid := sanitizeCodexSubagentRole(c); valid != "" {
+			role = valid
+			break
+		}
+	}
+	return childSessionID, parentSessionID, role
 }

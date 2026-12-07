@@ -152,7 +152,7 @@ func hookHostMatches(host, want string) bool {
 
 var supportedHookEvents = []string{
 	"SessionStart", "UserPromptSubmit", "PreInvocation", "PostToolUse",
-	"PostToolUseFailure", "Stop", "PreCompact", "SessionEnd",
+	"PostToolUseFailure", "Stop", "SubagentStop", "PreCompact", "SessionEnd",
 }
 
 func validHookEvent(event, want string) bool {
@@ -164,7 +164,10 @@ func validHookEvent(event, want string) bool {
 
 func nativeHookInvocation(words []string, ctx HookCommandContext) bool {
 	return len(words) >= 4 && filepath.IsAbs(words[0]) && words[1] == "hook" &&
-		hookHostMatches(words[2], ctx.HostKind) && (words[3] != "PreInvocation" || hookHostMatches(words[2], HostAntigravity)) && validHookEvent(words[3], ctx.Event) &&
+		hookHostMatches(words[2], ctx.HostKind) &&
+		(words[3] != "PreInvocation" || hookHostMatches(words[2], HostAntigravity)) &&
+		(words[3] != "SubagentStop" || hookHostMatches(words[2], HostCodex)) &&
+		validHookEvent(words[3], ctx.Event) &&
 		(strings.EqualFold(filepath.Base(words[0]), "memlane") || sameConfiguredHookBinary(words[0], ctx.BinaryPath))
 }
 

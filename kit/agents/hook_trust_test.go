@@ -792,3 +792,36 @@ func TestSafeReadPrivateFile(t *testing.T) {
 func hookTestHandler(command string) map[string]any {
 	return map[string]any{"type": "command", "command": command}
 }
+
+func TestSubagentStopHostRestrictionAndDisplayName(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{"SubagentStop", "subagentStop", "subagent_stop"} {
+		if got := DisplayHookEventName(raw); got != "SubagentStop" {
+			t.Errorf("DisplayHookEventName(%q) = %q, want %q", raw, got, "SubagentStop")
+		}
+	}
+	if got := snakeHookEventName("SubagentStop"); got != "subagent_stop" {
+		t.Errorf("snakeHookEventName(SubagentStop) = %q, want subagent_stop", got)
+	}
+	for _, tc := range []struct {
+		host string
+		want bool
+	}{
+		{HostCodex, true},
+		{HostTraeX, false},
+		{"trae-ide", false},
+		{HostAntigravity, false},
+	} {
+		entry := map[string]any{
+			"type":    "command",
+			"command": "/bin/memlane hook " + tc.host + " SubagentStop",
+		}
+		ctx := HookCommandContext{HostKind: tc.host, Event: "SubagentStop"}
+		if got := IsCurrentHookEntry(entry, ctx); got != tc.want {
+			t.Errorf("IsCurrentHookEntry(%s SubagentStop) = %t, want %t", tc.host, got, tc.want)
+		}
+		if got := InspectManagedHookBinding(entry, ctx).Managed; got != tc.want {
+			t.Errorf("InspectManagedHookBinding(%s SubagentStop).Managed = %t, want %t", tc.host, got, tc.want)
+		}
+	}
+}

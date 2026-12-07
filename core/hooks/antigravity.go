@@ -24,14 +24,20 @@ const (
 	maxHeadSystemScan      = 64
 )
 
+type antigravityToolCall struct {
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
+}
+
 type antigravityTranscriptRecord struct {
-	StepIndex       *int     `json:"step_index"`
-	Source          string   `json:"source"`
-	Type            string   `json:"type"`
-	Status          string   `json:"status"`
-	CreatedAt       string   `json:"created_at"`
-	Content         string   `json:"content"`
-	TruncatedFields []string `json:"truncated_fields"`
+	StepIndex       *int                  `json:"step_index"`
+	Source          string                `json:"source"`
+	Type            string                `json:"type"`
+	Status          string                `json:"status"`
+	CreatedAt       string                `json:"created_at"`
+	Content         string                `json:"content"`
+	ToolCalls       []antigravityToolCall `json:"tool_calls"`
+	TruncatedFields []string              `json:"truncated_fields"`
 }
 
 func normalizeAntigravitySessionID(id string) string {
@@ -148,6 +154,31 @@ var roleNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
 func isUUID(s string) bool          { return uuidPattern.MatchString(s) }
 func isValidRoleName(s string) bool { return roleNamePattern.MatchString(s) }
+
+var antigravitySwarmWakeupStubPattern = regexp.MustCompile(`^\[swarm\] new board message #[0-9]+$`)
+
+func unwrapAntigravitySystemMessage(raw string) string {
+	if _, after, found := strings.Cut(raw, "<SYSTEM_MESSAGE>"); found {
+		if end := strings.LastIndex(after, "</SYSTEM_MESSAGE>"); end >= 0 {
+			return strings.TrimSpace(after[:end])
+		}
+		return strings.TrimSpace(after)
+	}
+	return strings.TrimSpace(raw)
+}
+
+func extractAntigravitySystemBody(raw string) string {
+	unwrapped := unwrapAntigravitySystemMessage(raw)
+	_, body, found := strings.Cut(unwrapped, "content=")
+	if !found {
+		return ""
+	}
+	return strings.TrimSpace(body)
+}
+
+func isAntigravitySwarmWakeupStub(body string) bool {
+	return antigravitySwarmWakeupStubPattern.MatchString(strings.TrimSpace(body))
+}
 
 func extractAntigravityMessageSender(content string) string {
 	header, _, _ := strings.Cut(content, "content=")
@@ -431,7 +462,14 @@ func normalizeAntigravityStopCapture(in object) (object, bool, error) {
 	}
 	userIdx := latestAntigravityUser(records)
 	if userIdx < 0 {
-		return nil, false, nil
+		parent, _, err := resolveAntigravityParent(in)
+		if err != nil {
+			return nil, false, err
+		}
+		if parent == "" {
+			return nil, false, nil
+		}
+		return normalizeAntigravityChildStopCapture(in, convID, path, records)
 	}
 	user := records[userIdx]
 	var assistant antigravityTranscriptRecord
@@ -455,6 +493,272 @@ func normalizeAntigravityStopCapture(in object) (object, bool, error) {
 	out["message_id"] = antigravityTurnMessageID(convID, user.StepIndex, assistant.StepIndex, question, answer)
 	if validRFC3339(user.CreatedAt) {
 		out["prompt_time"], out["time"] = user.CreatedAt, user.CreatedAt
+	}
+	if validRFC3339(assistant.CreatedAt) {
+		out["time"] = assistant.CreatedAt
+	}
+	return out, true, nil
+}
+
+func unescapeTruncatedJSONString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case 'n':
+				b.WriteByte('\n')
+				i++
+				continue
+			case 't':
+				b.WriteByte('\t')
+				i++
+				continue
+			case 'r':
+				b.WriteByte('\r')
+				i++
+				continue
+			case '"':
+				b.WriteByte('"')
+				i++
+				continue
+			case '\\':
+				b.WriteByte('\\')
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func decodeAntigravityToolArgString(raw any) string {
+	s, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var decoded string
+		if err := json.Unmarshal([]byte(trimmed), &decoded); err == nil {
+			return strings.TrimSpace(decoded)
+		}
+		return strings.TrimSpace(unescapeTruncatedJSONString(trimmed[1:]))
+	}
+	return trimmed
+}
+
+func extractAntigravityToolReply(rec antigravityTranscriptRecord) string {
+	for _, call := range slices.Backward(rec.ToolCalls) {
+		var keys []string
+		switch call.Name {
+		case "post_message":
+			keys = []string{"text"}
+		case "send_message":
+			keys = []string{"Message", "message", "text"}
+		default:
+			continue
+		}
+		for _, key := range keys {
+			if val := decodeAntigravityToolArgString(call.Args[key]); val != "" {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func isAntigravityChildFinalReply(rec antigravityTranscriptRecord, isLastPlanner bool) bool {
+	if rec.Source != "MODEL" || rec.Type != "PLANNER_RESPONSE" || rec.Status != "DONE" {
+		return false
+	}
+	if extractAntigravityToolReply(rec) != "" {
+		return true
+	}
+	return isLastPlanner && len(rec.ToolCalls) == 0 && strings.TrimSpace(rec.Content) != ""
+}
+
+func isAntigravityExternalSystemPrompt(rec antigravityTranscriptRecord, currentSessionID string) (string, bool) {
+	if rec.Type != "SYSTEM_MESSAGE" || rec.Status != "DONE" {
+		return "", false
+	}
+	sender := extractAntigravityMessageSender(rec.Content)
+	if sender == "" {
+		return "", false
+	}
+	if currentSessionID != "" && strings.EqualFold(normalizeAntigravitySessionID(sender), currentSessionID) {
+		return "", false
+	}
+	body := extractAntigravitySystemBody(rec.Content)
+	if body == "" {
+		return "", false
+	}
+	return body, true
+}
+
+func selectAntigravityExternalSystemPrompt(records []antigravityTranscriptRecord, currentSessionID string) (antigravityTranscriptRecord, bool) {
+	var fallback antigravityTranscriptRecord
+	hasFallback := false
+	for _, rec := range records {
+		body, ok := isAntigravityExternalSystemPrompt(rec, currentSessionID)
+		if !ok {
+			continue
+		}
+		if !isAntigravitySwarmWakeupStub(body) {
+			return rec, true
+		}
+		if !hasFallback {
+			fallback = rec
+			hasFallback = true
+		}
+	}
+	return fallback, hasFallback
+}
+
+func lookupAntigravityFullRecords(compactPath string, wantSteps ...*int) map[int]antigravityTranscriptRecord {
+	if filepath.Base(compactPath) != "transcript.jsonl" {
+		return nil
+	}
+	need := map[int]bool{}
+	for _, step := range wantSteps {
+		if step != nil {
+			need[*step] = true
+		}
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	fullPath := filepath.Join(filepath.Dir(compactPath), "transcript_full.jsonl")
+	found := map[int]antigravityTranscriptRecord{}
+	scan := func(raw []byte) {
+		for rec := range transcriptRecords[antigravityTranscriptRecord](raw) {
+			if rec.StepIndex != nil && need[*rec.StepIndex] {
+				if _, exists := found[*rec.StepIndex]; !exists {
+					found[*rec.StepIndex] = rec
+				}
+			}
+		}
+	}
+	if tailRaw, err := readTranscriptTailBytes(fullPath); err == nil && len(tailRaw) > 0 {
+		scan(tailRaw)
+	}
+	if len(found) < len(need) {
+		if headRaw, err := readRegularFileHead(fullPath, maxTranscriptHeadBytes); err == nil && len(headRaw) > 0 {
+			scan(headRaw)
+		}
+	}
+	return found
+}
+
+func normalizeAntigravityChildStopCapture(in object, convID, path string, records []antigravityTranscriptRecord) (object, bool, error) {
+	currentSessionID := antigravitySessionID(in)
+	if currentSessionID == "" {
+		_, pathConvID, _ := antigravityBrainRootAndConvID(path)
+		currentSessionID = normalizeAntigravitySessionID(pathConvID)
+	}
+	lastPlannerIdx := -1
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Source == "MODEL" && records[i].Type == "PLANNER_RESPONSE" {
+			lastPlannerIdx = i
+			break
+		}
+	}
+	if lastPlannerIdx < 0 {
+		return nil, false, nil
+	}
+	assistantIdx := -1
+	for i := lastPlannerIdx; i >= 0; i-- {
+		if isAntigravityChildFinalReply(records[i], i == lastPlannerIdx) {
+			assistantIdx = i
+			break
+		}
+	}
+	if assistantIdx < 0 {
+		return nil, false, nil
+	}
+	seenNewSys := false
+	for _, rec := range records[assistantIdx+1:] {
+		if !seenNewSys {
+			if _, ok := isAntigravityExternalSystemPrompt(rec, currentSessionID); ok {
+				seenNewSys = true
+			}
+			continue
+		}
+		if rec.Source == "MODEL" && rec.Type == "PLANNER_RESPONSE" {
+			return nil, false, nil
+		}
+	}
+	hasExternalSys := func(slice []antigravityTranscriptRecord) bool {
+		return slices.ContainsFunc(slice, func(rec antigravityTranscriptRecord) bool {
+			_, ok := isAntigravityExternalSystemPrompt(rec, currentSessionID)
+			return ok
+		})
+	}
+	prevFinalIdx := -1
+	for i := assistantIdx - 1; i >= 0; i-- {
+		rec := records[i]
+		if rec.Source != "MODEL" || rec.Type != "PLANNER_RESPONSE" || rec.Status != "DONE" {
+			continue
+		}
+		if extractAntigravityToolReply(rec) != "" ||
+			(len(rec.ToolCalls) == 0 && strings.TrimSpace(rec.Content) != "" && hasExternalSys(records[i+1:assistantIdx])) {
+			prevFinalIdx = i
+			break
+		}
+	}
+	sysRec, foundSys := selectAntigravityExternalSystemPrompt(records[prevFinalIdx+1:assistantIdx], currentSessionID)
+	if !foundSys && prevFinalIdx == -1 {
+		headRaw, err := readRegularFileHead(path, maxTranscriptHeadBytes)
+		if err != nil {
+			return nil, false, err
+		}
+		headRecords := slices.Collect(transcriptRecords[antigravityTranscriptRecord](headRaw))
+		sysRec, foundSys = selectAntigravityExternalSystemPrompt(headRecords, currentSessionID)
+	}
+	if !foundSys {
+		return nil, false, nil
+	}
+	assistant := records[assistantIdx]
+	if len(sysRec.TruncatedFields) > 0 || len(assistant.TruncatedFields) > 0 {
+		var wantSteps []*int
+		if len(sysRec.TruncatedFields) > 0 {
+			wantSteps = append(wantSteps, sysRec.StepIndex)
+		}
+		if len(assistant.TruncatedFields) > 0 {
+			wantSteps = append(wantSteps, assistant.StepIndex)
+		}
+		fullByStep := lookupAntigravityFullRecords(path, wantSteps...)
+		if len(sysRec.TruncatedFields) > 0 && sysRec.StepIndex != nil {
+			if full, ok := fullByStep[*sysRec.StepIndex]; ok && strings.TrimSpace(full.Content) != "" {
+				sysRec.Content = full.Content
+			}
+		}
+		if len(assistant.TruncatedFields) > 0 && assistant.StepIndex != nil {
+			if full, ok := fullByStep[*assistant.StepIndex]; ok {
+				if strings.TrimSpace(full.Content) != "" {
+					assistant.Content = full.Content
+				}
+				if len(full.ToolCalls) > 0 {
+					assistant.ToolCalls = full.ToolCalls
+				}
+			}
+		}
+	}
+	question := cleanAntigravityUserText(extractAntigravitySystemBody(sysRec.Content))
+	answer := cmp.Or(strings.TrimSpace(assistant.Content), strings.TrimSpace(extractAntigravityToolReply(assistant)))
+	if question == "" || answer == "" {
+		return nil, false, nil
+	}
+	out := maps.Clone(in)
+	out["question"] = question
+	out["answer"] = answer
+	out["message_id"] = antigravityTurnMessageID(convID, sysRec.StepIndex, assistant.StepIndex, question, answer)
+	if validRFC3339(sysRec.CreatedAt) {
+		out["prompt_time"], out["time"] = sysRec.CreatedAt, sysRec.CreatedAt
 	}
 	if validRFC3339(assistant.CreatedAt) {
 		out["time"] = assistant.CreatedAt

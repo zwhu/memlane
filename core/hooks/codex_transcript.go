@@ -429,3 +429,271 @@ func normalizeStopCapture(in object, sessionID string) (object, bool, error) {
 	}
 	return out, true, nil
 }
+
+type codexRolloutEntry struct {
+	Text      string
+	Timestamp string
+	TurnID    string
+	Index     int
+}
+
+func extractCodexAgentMessagePrompt(payload object) string {
+	blocks, _ := payload["content"].([]any)
+	var parts []string
+	hasEncrypted := false
+	for _, block := range blocks {
+		b, _ := block.(object)
+		switch stringField(b, "type") {
+		case "input_text":
+			if txt, ok := b["text"].(string); ok && strings.TrimSpace(txt) != "" {
+				parts = append(parts, txt)
+			}
+		case "encrypted_content":
+			hasEncrypted = true
+		}
+	}
+	text := strings.TrimSpace(strings.Join(parts, "\n"))
+	if hasEncrypted {
+		lines := strings.Split(text, "\n")
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "Payload:" {
+			lines = lines[:len(lines)-1]
+		}
+		text = strings.TrimSpace(strings.Join(lines, "\n"))
+		if text != "" {
+			text += "\n[Payload encrypted by Codex host]"
+		} else {
+			text = "[Payload encrypted by Codex host]"
+		}
+	}
+	return text
+}
+
+func parseCodexSubagentEntries(raw []byte) (agentPrompts []codexRolloutEntry, answers []codexRolloutEntry) {
+	idx := 0
+	for rec := range transcriptRecords[object](raw) {
+		idx++
+		recType := stringField(rec, "type")
+		payload, _ := rec["payload"].(object)
+		if payload == nil {
+			continue
+		}
+		stamp := stringField(rec, "timestamp")
+		if recType == "event_msg" {
+			stamp = codexRecordTime(rec, payload)
+		}
+		switch recType {
+		case "response_item":
+			kind := stringField(payload, "type")
+			if kind == "agent_message" {
+				promptText := extractCodexAgentMessagePrompt(payload)
+				if promptText == "" {
+					continue
+				}
+				turnID := stringField(payload, "turn_id")
+				if passthrough, ok := payload["internal_chat_message_metadata_passthrough"].(object); ok {
+					turnID = cmp.Or(stringField(passthrough, "turn_id"), turnID)
+				}
+				agentPrompts = append(agentPrompts, codexRolloutEntry{
+					Text:      promptText,
+					Timestamp: stamp,
+					TurnID:    turnID,
+					Index:     idx,
+				})
+				continue
+			}
+			if (kind == "" || kind == "message") && stringField(payload, "role") == "assistant" {
+				if ans := transcriptText(payload["content"], true); ans != "" {
+					answers = append(answers, codexRolloutEntry{
+						Text:      ans,
+						Timestamp: stamp,
+						Index:     idx,
+					})
+				}
+			}
+		case "event_msg":
+			turnID := stringField(payload, "turn_id")
+			switch stringField(payload, "type") {
+			case "task_complete":
+				if ans := stringField(payload, "last_agent_message"); ans != "" {
+					answers = append(answers, codexRolloutEntry{
+						Text:      ans,
+						Timestamp: cmp.Or(stringField(rec, "timestamp"), stamp),
+						TurnID:    turnID,
+						Index:     idx,
+					})
+				}
+			case "agent_message":
+				ans := cmp.Or(stringField(payload, "message", "text"), transcriptText(payload["content"], true))
+				if ans != "" {
+					answers = append(answers, codexRolloutEntry{
+						Text:      ans,
+						Timestamp: stamp,
+						TurnID:    turnID,
+						Index:     idx,
+					})
+				}
+			case "item_completed":
+				item, _ := payload["item"].(object)
+				if stringField(item, "type") == "AgentMessage" {
+					if ans := transcriptText(item["content"], true); ans != "" {
+						answers = append(answers, codexRolloutEntry{
+							Text:      ans,
+							Timestamp: stamp,
+							TurnID:    turnID,
+							Index:     idx,
+						})
+					}
+				}
+			}
+		}
+	}
+	return agentPrompts, answers
+}
+
+func normalizeCodexSubagentStopCapture(event string, in object, sessionID string) (object, bool, error) {
+	fields := captureFields(in)
+	childID, _, role := resolveCodexSubagent(event, in, sessionID)
+	effectiveSessionID := cmp.Or(childID, sessionID)
+
+	var childTranscriptPath string
+	if event == SubagentStop {
+		childTranscriptPath = stringField(fields, "agent_transcript_path", "agentTranscriptPath")
+	} else {
+		childTranscriptPath = cmp.Or(
+			stringField(fields, "agent_transcript_path", "agentTranscriptPath"),
+			stringField(fields, "transcript_path", "transcriptPath"),
+		)
+	}
+
+	var raw []byte
+	if childTranscriptPath != "" {
+		var err error
+		raw, err = readTranscriptTailBytes(childTranscriptPath)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+
+	hintQuestion := stringField(fields, "question", "prompt")
+	hintAnswer := stringField(fields, "answer", "last_assistant_message")
+	hintTurnID := stringField(fields, "turn_id", "turnId", "event_id", "message_id")
+
+	var (
+		question   = hintQuestion
+		answer     = hintAnswer
+		promptTime string
+		answerTime string
+		turnID     = stringField(fields, "turn_id", "turnId")
+	)
+
+	if len(raw) > 0 {
+		// Priority 2: plaintext user / UserMessage units in child rollout.
+		if units := parseTranscriptUnits(raw); len(units) > 0 {
+			if qa, status := selectTranscriptQA(units, hintQuestion, hintAnswer, hintTurnID); status == transcriptMatched {
+				question = cmp.Or(question, qa.Question)
+				answer = cmp.Or(answer, qa.Answer)
+				promptTime = cmp.Or(promptTime, qa.PromptTime)
+				answerTime = cmp.Or(answerTime, qa.AnswerTime)
+				turnID = cmp.Or(turnID, qa.TurnID)
+			}
+		}
+
+		// Priority 3: structured response_item agent_message and standalone assistant answers.
+		agentPrompts, rolloutAnswers := parseCodexSubagentEntries(raw)
+		var matchedAnswer codexRolloutEntry
+		hasMatchedAnswer := false
+		if hintTurnID != "" {
+			for _, ans := range slices.Backward(rolloutAnswers) {
+				if ans.TurnID == hintTurnID {
+					matchedAnswer, hasMatchedAnswer = ans, true
+					break
+				}
+			}
+		}
+		if !hasMatchedAnswer && answer != "" {
+			want := normalizeWhitespace(answer)
+			for _, ans := range slices.Backward(rolloutAnswers) {
+				if normalizeWhitespace(ans.Text) == want {
+					matchedAnswer, hasMatchedAnswer = ans, true
+					break
+				}
+			}
+		}
+		if !hasMatchedAnswer && len(rolloutAnswers) > 0 {
+			matchedAnswer, hasMatchedAnswer = rolloutAnswers[len(rolloutAnswers)-1], true
+		}
+		if hasMatchedAnswer {
+			if answer == "" {
+				answer = matchedAnswer.Text
+			}
+			answerTime = cmp.Or(answerTime, matchedAnswer.Timestamp)
+			turnID = cmp.Or(turnID, matchedAnswer.TurnID)
+		}
+
+		if question == "" && len(agentPrompts) > 0 {
+			matchTurn := cmp.Or(hintTurnID, turnID)
+			var matchedPrompt codexRolloutEntry
+			hasPrompt := false
+			if matchTurn != "" {
+				for _, p := range slices.Backward(agentPrompts) {
+					if p.TurnID == matchTurn {
+						matchedPrompt, hasPrompt = p, true
+						break
+					}
+				}
+			}
+			if !hasPrompt && hasMatchedAnswer {
+				for _, p := range slices.Backward(agentPrompts) {
+					if p.Index < matchedAnswer.Index {
+						matchedPrompt, hasPrompt = p, true
+						break
+					}
+				}
+			}
+			if !hasPrompt {
+				matchedPrompt, hasPrompt = agentPrompts[len(agentPrompts)-1], true
+			}
+			if hasPrompt {
+				question = matchedPrompt.Text
+				promptTime = cmp.Or(promptTime, matchedPrompt.Timestamp)
+				turnID = cmp.Or(turnID, matchedPrompt.TurnID)
+			}
+		}
+	}
+
+	if answer == "" {
+		return nil, false, nil
+	}
+	if question == "" {
+		question = "[Codex Subagent · " + cmp.Or(role, "subagent") + "]"
+	}
+
+	out := maps.Clone(in)
+	fillQA := func(target object) {
+		target["question"] = question
+		target["answer"] = answer
+	}
+	fillQA(out)
+	if entry := readEntry(in); entry != nil {
+		entry = maps.Clone(entry)
+		fillQA(entry)
+		out["entry"] = entry
+	}
+	for key, stamp := range map[string]string{"prompt_time": promptTime, "time": answerTime} {
+		if stringField(out, key) == "" && validRFC3339(stamp) {
+			out[key] = stamp
+		}
+	}
+	if stringField(out, "turn_id", "turnId") == "" && turnID != "" {
+		out["turn_id"] = turnID
+	}
+	if tid := stringField(out, "turn_id", "turnId"); tid != "" {
+		out["message_id"] = tid
+	} else if stringField(out, "event_id", "message_id") == "" {
+		out["message_id"] = hashedTurnID(effectiveSessionID, promptTime, question, answer)
+	}
+	return out, true, nil
+}
