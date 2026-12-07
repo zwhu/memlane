@@ -261,6 +261,51 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m U
 	return s.EnqueueGatewayCaptureWithSchedule(ctx, m, automatic, SessionExtractPolicy{}, binding...)
 }
 
+func archiveSubagentRelationFromMeta(metaJSON, sessionID string) (parentID, role string) {
+	if strings.TrimSpace(metaJSON) == "" {
+		return "", ""
+	}
+	var meta struct {
+		ParentID string `json:"archive_parent_id"`
+		Role     string `json:"archive_subagent_role"`
+	}
+	if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+		return "", ""
+	}
+	parentID = strings.TrimSpace(meta.ParentID)
+	role = strings.TrimSpace(meta.Role)
+	if parentID != "" && parentID == strings.TrimSpace(sessionID) {
+		parentID = ""
+	}
+	return parentID, role
+}
+
+func sessionSubagentRelationTx(ctx context.Context, db sqlReader, datasetID, sessionID, agentID, userID string) (parentID, role string, err error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return "", "", nil
+	}
+	err = db.QueryRowContext(ctx, `SELECT parent_session_id, subagent_role FROM sessions
+		WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND status<>'deleted'`,
+		datasetID, sessionID, agentID, userID).Scan(&parentID, &role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	parentID = strings.TrimSpace(parentID)
+	role = strings.TrimSpace(role)
+	if parentID == sessionID {
+		parentID = ""
+	}
+	return parentID, role, nil
+}
+
+func (s *UnifiedStore) SessionSubagentRelation(ctx context.Context, datasetID, sessionID, agentID, userID string) (parentID, role string, err error) {
+	return sessionSubagentRelationTx(ctx, s.Reader(), datasetID, sessionID, agentID, userID)
+}
+
 func (s *UnifiedStore) EnqueueGatewayCaptureWithSchedule(ctx context.Context, m UnifiedMessage, automatic bool, policy SessionExtractPolicy, binding ...string) (string, string, error) {
 	task := m.TaskID
 	now := time.Now().UTC()
@@ -288,9 +333,26 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithSchedule(ctx context.Context, m 
 		if m.AuxiliaryKind != "" || automatic && !acl.CanAutoProcess && (m.DeliveryPurpose == "qa" || m.DeliveryPurpose == "tool_evidence") {
 			m.DeliveryPurpose, m.ExtractPhase = "archive_only", "not_required"
 		}
+		if automatic && m.AuxiliaryKind == "" && (m.DeliveryPurpose == "qa" || m.DeliveryPurpose == "tool_evidence") {
+			incomingParent, incomingRole := archiveSubagentRelationFromMeta(m.MetaJSON, m.SessionID)
+			var storedParent, storedRole string
+			if m.SessionID != "" && (incomingParent == "" || incomingRole == "") {
+				storedParent, storedRole, err = sessionSubagentRelationTx(ctx, tx, m.DatasetID, m.SessionID, m.AgentID, m.UserID)
+				if err != nil {
+					return err
+				}
+			}
+			effectiveParent := defaultText(incomingParent, storedParent)
+			effectiveRole := defaultText(incomingRole, storedRole)
+			if (effectiveParent != "" || effectiveRole != "") && !strings.EqualFold(effectiveRole, "btw") {
+				m.DeliveryPurpose, m.ExtractPhase, m.ReadyAt = "archive_only", "not_required", ""
+			}
+		}
 		m.CapturePhase = "pending"
 		if m.DeliveryPurpose == "archive_only" {
 			m.CapturePhase = "saved"
+			m.ExtractPhase = "not_required"
+			m.ReadyAt = ""
 		}
 		if _, err := insertUnifiedMessage(ctx, tx, m); err != nil {
 			return err

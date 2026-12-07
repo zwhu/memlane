@@ -20,6 +20,7 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/mcp"
 	"github.com/zwhu/memlane/core/gateway/recall"
 	"github.com/zwhu/memlane/core/gateway/tracepolicy"
 	"github.com/zwhu/memlane/core/hooks"
@@ -1638,5 +1639,220 @@ func TestUnassociatedWorkspaceDoesNotFallBackToSessionBinding(t *testing.T) {
 		http.StatusAccepted)
 	if n := countRows(t, store, "messages"); n != 2 {
 		t.Fatalf("empty workspace session_binding fallback failed: rows=%d", n)
+	}
+}
+
+func TestSubagentNonBTWArchiveOnlyEndToEnd(t *testing.T) {
+	s, store, fake := testServer(t, func(cfg *Config) {
+		cfg.SessionExtractIdle = 30 * time.Minute
+	})
+	ctx := t.Context()
+	grantTestProject(t, s, domain.AccessMaintain)
+	enableToolEvidence(t, store)
+
+	// 1. Parent session QA stays normal deferred qa.
+	parentResp := agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"parent-1","message_id":"p-m1","content":{"question":"Parent question","answer":"Parent answer"}}`,
+		http.StatusAccepted)
+	if parentResp["delivery_purpose"] != "qa" || parentResp["status"] != "pending" {
+		t.Fatalf("parent QA = %v", parentResp)
+	}
+
+	assertArchiveOnlyRow := func(t *testing.T, resp map[string]any) string {
+		t.Helper()
+		archiveID, _ := resp["archive_id"].(string)
+		taskID, _ := resp["task_id"].(string)
+		if resp["delivery_purpose"] != "archive_only" || resp["status"] != "archived_only" || archiveID == "" || taskID == "" {
+			t.Fatalf("expected archive_only response, got %v", resp)
+		}
+		var purpose, capturePhase, extractPhase, readyAt, deferredSince string
+		must(t, store.DB().QueryRowContext(ctx, `SELECT delivery_purpose, capture_phase, extract_phase, extract_ready_at,
+			coalesce(json_extract(meta_json,'$.deferred_since'),'') FROM messages WHERE task_id=?`, taskID).
+			Scan(&purpose, &capturePhase, &extractPhase, &readyAt, &deferredSince))
+		if purpose != "archive_only" || capturePhase != "saved" || extractPhase != "not_required" || readyAt != "" || deferredSince != "" {
+			t.Fatalf("archive_only DB row = purpose=%q capture=%q extract=%q ready=%q deferred_since=%q",
+				purpose, capturePhase, extractPhase, readyAt, deferredSince)
+		}
+		return archiveID
+	}
+
+	// 2. Non-btw child sessions (wt-author QA+trace, aux_implement QA, parent-only QA).
+	childWTQA1 := assertArchiveOnlyRow(t, agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"child-wt","parent_session_id":"parent-1","subagent_role":"wt-author","message_id":"c-m1","content":{"question":"Implement gateway rule","answer":"Implemented archive_only"}}`,
+		http.StatusAccepted))
+	assertArchiveOnlyRow(t, agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"child-wt","parent_session_id":"parent-1","subagent_role":"wt-author","kind":"capture_trace","message_id":"c-t1","content":{"origin_function":"Bash","status":"success","method_params":{"command":"go test ./core/..."},"result":"ok"}}`,
+		http.StatusAccepted))
+	assertArchiveOnlyRow(t, agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"child-aux","parent_session_id":"parent-1","subagent_role":"aux_implement","message_id":"a-m1","content":{"question":"Aux task","answer":"Aux done"}}`,
+		http.StatusAccepted))
+	assertArchiveOnlyRow(t, agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"child-parent-only","parent_session_id":"parent-1","message_id":"po-m1","content":{"question":"Parent-only task","answer":"Parent-only done"}}`,
+		http.StatusAccepted))
+
+	// 3. Subsequent automatic QA and trace on child-wt omitting parent_session_id and subagent_role inherit stored relation.
+	assertArchiveOnlyRow(t, agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"child-wt","message_id":"c-m2","content":{"question":"Follow-up check","answer":"All green"}}`,
+		http.StatusAccepted))
+	assertArchiveOnlyRow(t, agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"child-wt","kind":"capture_trace","message_id":"c-t2","content":{"origin_function":"edit_file","status":"success","method_params":{"Path":"hooks.go"},"result":"edited"}}`,
+		http.StatusAccepted))
+
+	// 4. Verify sessions summary & parent-child UI APIs (/api/raw-records & /api/raw-records/session-history).
+	var parentID, role string
+	var isTopLevel, qaCount, traceCount, parentChildCount int
+	must(t, store.DB().QueryRowContext(ctx,
+		`SELECT parent_session_id, subagent_role, is_top_level, qa_count, trace_count FROM sessions
+		 WHERE dataset_id='ds' AND session_id='child-wt' AND agent_id='agent' AND user_id='agent'`).
+		Scan(&parentID, &role, &isTopLevel, &qaCount, &traceCount))
+	if parentID != "parent-1" || role != "wt-author" || isTopLevel != 0 || qaCount != 2 || traceCount != 2 {
+		t.Fatalf("child-wt sessions row = parent=%q role=%q top=%d qa=%d trace=%d", parentID, role, isTopLevel, qaCount, traceCount)
+	}
+	must(t, store.DB().QueryRowContext(ctx,
+		`SELECT child_count FROM sessions WHERE dataset_id='ds' AND session_id='parent-1' AND agent_id='agent' AND user_id='agent'`).
+		Scan(&parentChildCount))
+	if parentChildCount != 3 {
+		t.Fatalf("parent-1 child_count = %d, want 3", parentChildCount)
+	}
+
+	rawResp := manageJSON[map[string]any](t, s, "GET", "/api/raw-records?project_id=p", "", http.StatusOK)
+	rawItems, _ := rawResp["items"].([]any)
+	var parentItem map[string]any
+	for _, it := range rawItems {
+		m, _ := it.(map[string]any)
+		if m["session_id"] == "parent-1" {
+			parentItem = m
+			break
+		}
+	}
+	if parentItem == nil {
+		t.Fatalf("parent-1 missing from /api/raw-records: %v", rawItems)
+	}
+	preview, _ := parentItem["children_preview"].([]any)
+	if len(preview) != 3 {
+		t.Fatalf("parent-1 children_preview len = %d, want 3: %v", len(preview), preview)
+	}
+
+	parentHist := manageJSON[map[string]any](t, s, "GET",
+		"/api/raw-records/session-history?dataset_id=ds&session_id=parent-1&agent_id=agent&user_id=agent", "", http.StatusOK)
+	subagents, _ := parentHist["subagents"].([]any)
+	if len(subagents) != 3 {
+		t.Fatalf("parent-1 session-history subagents len = %d, want 3: %v", len(subagents), subagents)
+	}
+	childHist := manageJSON[map[string]any](t, s, "GET",
+		"/api/raw-records/session-history?dataset_id=ds&session_id=child-wt&agent_id=agent&user_id=agent", "", http.StatusOK)
+	childQAs, _ := childHist["qas"].([]any)
+	childTraces, _ := childHist["traces"].([]any)
+	if len(childQAs) != 2 || len(childTraces) != 2 {
+		t.Fatalf("child-wt session-history qas=%d traces=%d, want 2 and 2", len(childQAs), len(childTraces))
+	}
+
+	// 5. Remains readable via ReadArchive after PruneSucceededInboxPayloads.
+	_, err := store.PruneSucceededInboxPayloads(ctx, "2099-01-01T00:00:00.000000+00:00")
+	must(t, err)
+	agentObj, err := store.GetAgent(ctx, "agent")
+	must(t, err)
+	readback, err := s.ReadArchive(ctx, agentObj, mcp.ReadArchiveRequest{ProjectID: "p", SessionID: "child-wt", IncludeTraces: "full"})
+	must(t, err)
+	if len(readback.Messages) != 4 {
+		t.Fatalf("ReadArchive child-wt after prune = %d messages, want 4: %+v", len(readback.Messages), readback.Messages)
+	}
+
+	// 6. POST /session-end on non-btw child sessions triggers ZERO background extraction calls.
+	for _, sid := range []string{"child-wt", "child-aux", "child-parent-only"} {
+		agentRequest(t, s, "/session-end", fmt.Sprintf(`{"project_id":"p","session_id":%q}`, sid), http.StatusAccepted)
+	}
+	for range 10 {
+		worked, err := s.Inbox().ProcessOnce(ctx)
+		must(t, err)
+		if !worked {
+			break
+		}
+	}
+	if len(fake.extract) != 0 {
+		t.Fatalf("non-btw child sessions triggered unexpected extraction: %+v", fake.extract)
+	}
+
+	// 7. /btw child session (including 2nd turn omitting subagent_role) stays qa/tool_evidence and extracts automatically.
+	btwQA1 := agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"btw-1","parent_session_id":"parent-1","subagent_role":"btw","message_id":"b-m1","content":{"question":"Quick human side question","answer":"Side answer"}}`,
+		http.StatusAccepted)
+	if btwQA1["delivery_purpose"] != "qa" || btwQA1["status"] != "pending" {
+		t.Fatalf("btw QA1 = %v", btwQA1)
+	}
+	btwTrace := agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"btw-1","parent_session_id":"parent-1","subagent_role":"btw","kind":"capture_trace","message_id":"b-t1","content":{"origin_function":"Bash","status":"success","method_params":{"command":"go test"},"result":"ok"}}`,
+		http.StatusAccepted)
+	if btwTrace["delivery_purpose"] != "tool_evidence" || btwTrace["status"] != "pending" {
+		t.Fatalf("btw trace = %v", btwTrace)
+	}
+	btwQA2 := agentRequest(t, s, "/ingest",
+		`{"project_id":"p","session_id":"btw-1","parent_session_id":"parent-1","message_id":"b-m2","content":{"question":"Second btw turn omitting role","answer":"Second side answer"}}`,
+		http.StatusAccepted)
+	if btwQA2["delivery_purpose"] != "qa" || btwQA2["status"] != "pending" {
+		t.Fatalf("btw QA2 (omitting role) = %v", btwQA2)
+	}
+	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"btw-1"}`, http.StatusAccepted)
+	for range 10 {
+		worked, err := s.Inbox().ProcessOnce(ctx)
+		must(t, err)
+		if !worked {
+			break
+		}
+	}
+	if len(fake.extract) != 1 || !slices.Equal(fake.extract[0].SessionIDs, []string{"btw-1"}) {
+		t.Fatalf("btw-1 automatic extraction = %+v, want 1 extract for btw-1", fake.extract)
+	}
+
+	// 8. Explicit MCP remember inside child-wt is NOT downgraded and saves/extracts normally.
+	projectObj, err := store.GetProject(ctx, "p")
+	must(t, err)
+	beforeMCPExtracts := len(fake.extract)
+	rememberRes, err := s.MCPRememberService().Remember(ctx, mcp.RememberRequest{
+		Agent:          agentObj,
+		Project:        projectObj,
+		ReceiptUser:    agentObj.ID,
+		SessionID:      "child-wt",
+		Kind:           engine.IngestKindCaptureQA,
+		IdempotencyKey: "explicit-child-remember",
+		Content:        json.RawMessage(`{"question":"Remember this explicit decision","answer":"Keep archive_only for subagents"}`),
+	})
+	must(t, err)
+	if !rememberRes.Saved || rememberRes.TaskID == "" {
+		t.Fatalf("explicit MCP remember inside child-wt = %+v", rememberRes)
+	}
+	var explicitPurpose string
+	must(t, store.DB().QueryRowContext(ctx, `SELECT delivery_purpose FROM messages WHERE task_id=?`, rememberRes.TaskID).Scan(&explicitPurpose))
+	if explicitPurpose != "qa" {
+		t.Fatalf("explicit MCP remember delivery_purpose = %q, want qa", explicitPurpose)
+	}
+	for range 10 {
+		worked, err := s.Inbox().ProcessOnce(ctx)
+		must(t, err)
+		if !worked {
+			break
+		}
+	}
+	if len(fake.extract) != beforeMCPExtracts+1 || !slices.Equal(fake.extract[len(fake.extract)-1].SessionIDs, []string{"child-wt"}) {
+		t.Fatalf("explicit MCP remember inside child-wt did not extract: %+v", fake.extract[beforeMCPExtracts:])
+	}
+
+	// 9. Manual UI single-QA extraction on an archive_only child QA extracts normally.
+	beforeExtracts := len(fake.extract)
+	manualResp := agentRequest(t, s, "/session-end",
+		fmt.Sprintf(`{"project_id":"p","session_id":"child-wt","mode":"manual","archive_ids":[%q]}`, childWTQA1),
+		http.StatusAccepted)
+	if manualResp["archive_qa_queued"] != float64(1) {
+		t.Fatalf("manual archive extraction response = %v", manualResp)
+	}
+	for range 10 {
+		worked, err := s.Inbox().ProcessOnce(ctx)
+		must(t, err)
+		if !worked {
+			break
+		}
+	}
+	if len(fake.extract) != beforeExtracts+1 || !slices.Equal(fake.extract[len(fake.extract)-1].SessionIDs, []string{"child-wt"}) {
+		t.Fatalf("manual child-wt archive QA extraction = %+v", fake.extract[beforeExtracts:])
 	}
 }

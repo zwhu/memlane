@@ -36,9 +36,11 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 
 旧版曾将这两种会话另行暂存。升级时按原记录身份和处置状态迁回统一归档。原文仍在的记录恢复到统一归档；用户已清除的正文继续保持清除；用户先前手动恢复并启动的工作按原决策完成。新采集直接写入原文表。
 
-## `btw` 会话
+## `btw` 会话与子会话（Subagent）采集
 
-原始记录沿用已有的主子会话关系，在主会话的「子会话」页显示 `btw`。问答保留用户和宿主的实际身份。
+原始记录沿用已有的主子会话关系，在主会话的「子会话」页展示。问答与工具轨迹保留实际主体与父子标识。
+
+### `btw` 侧聊会话
 
 | 宿主 | 用于归组的记录 |
 | --- | --- |
@@ -46,6 +48,17 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 | Codex | 持久化会话的 rollout 首条 `session_meta` 标记 `thread_source=tui_side_chat`，同时提供子会话 ID 和 `forked_from_id`。0.172.0 的临时侧聊可上报问答，但实测缺少这组来源字段，保留独立记录。 |
 | TraeX | 0.218.0 的 `/btw` 答复出现在宿主侧问历史中。该回合走 `turn/btw/completed`，实测普通采集 Hook 只收到了同场的主会话问答。 |
 | Pi | 本机 0.84.1 与已安装的扩展将带 `/btw` 的输入按普通问答提交。 |
+
+### 三宿主子会话采集与 `archive_only` 网关策略
+
+| 宿主 | 子会话采集契约 |
+| --- | --- |
+| Antigravity（`invoke_subagent` / `swarm`） | 以 `parent_session_id` 归组子会话，采集上游 `SYSTEM_MESSAGE` 任务简报、最终答复或 `post_message` 汇报及工具轨迹。 |
+| Codex（`multi_agent` v2） | 安装 `SubagentStop`，按子 `agent_id` 与 `session_meta`（`thread_source="subagent"`）将 `SubagentStop` 与 `PostToolUse` / `PostToolUseFailure` 路由到 `parent_thread_id` 下，记录明文 `agent_message` 任务头（不含宿主密文）与明文汇报。 |
+| Pi | 保持主会话与 `subagent` 工具轨迹，不构造合成子会话。 |
+
+- **网关统一裁决（非 `btw` 子会话默认仅归档）**：`core/gateway` 与 `core/domain` 在入库事务内合并本次请求的 `parent_session_id` / `subagent_role` 与同主体 `sessions` 已有父子关系（自引用父 ID 视为无父关系）。凡属自动采集（`capture_qa` / `capture_trace`）且存在父子关系或子角色、且 `subagent_role` 非 `btw` 的 AI 子会话，统一落为 `delivery_purpose='archive_only'`、`capture_phase='saved'`、`extract_phase='not_required'`、`extract_ready_at=''`，完整保留原始归档、MCP `read_archive` 回读与主子会话 UI 浏览，不触发自动 LLM 提炼。
+- **例外与人工入口**：人类侧聊 `/btw`（`subagent_role='btw'`，含后续省略该字段的同会话轮次）继续按普通 `qa` / `tool_evidence` 自动提炼；子会话内显式 MCP `remember`（非自动采集）以及 UI 手动单条问答提炼（`POST /session-end` 携带 `mode="manual"` 与 `archive_ids`）仍正常触发提炼。[网关入队](../../core/gateway/hooks.go) · [事务裁决](../../core/domain/unified_gateway.go)
 
 ## 原始记录列表的会话汇总成本
 

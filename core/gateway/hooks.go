@@ -1043,6 +1043,12 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	writeJSON(w, status, reply)
 }
 
+func isArchiveOnlySubagent(parentSessionID, subagentRole string) bool {
+	parentSessionID = strings.TrimSpace(parentSessionID)
+	subagentRole = strings.TrimSpace(subagentRole)
+	return (parentSessionID != "" || subagentRole != "") && !strings.EqualFold(subagentRole, "btw")
+}
+
 func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent domain.Agent, p domain.Project,
 	fields map[string]any, automatic, explicit bool) (task, key, purpose string, deduplicated bool, err error) {
 	req.SourceMeta.SessionID = req.SessionID
@@ -1090,6 +1096,25 @@ func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent d
 	case engine.IngestKindDocument:
 		purpose = "document"
 	}
+	if automatic && !explicit && (req.Kind == engine.IngestKindCaptureQA || req.Kind == engine.IngestKindCaptureTrace) {
+		effectiveParent := strings.TrimSpace(req.ParentSessionID)
+		effectiveRole := strings.TrimSpace(req.SubagentRole)
+		if req.SessionID != "" && (effectiveParent == "" || effectiveRole == "") {
+			storedParent, storedRole, err := s.store.SessionSubagentRelation(ctx, p.DatasetID, req.SessionID, agent.ID, req.UserID)
+			if err != nil {
+				return "", "", "", false, err
+			}
+			if effectiveParent == "" {
+				effectiveParent = storedParent
+			}
+			if effectiveRole == "" {
+				effectiveRole = storedRole
+			}
+		}
+		if isArchiveOnlySubagent(effectiveParent, effectiveRole) {
+			purpose = "archive_only"
+		}
+	}
 	auxiliary := req.auxiliaryKind
 	if auxiliary != "" {
 		known, err := s.store.KnownCaptureSource(ctx, p.DatasetID, req.SessionID)
@@ -1103,7 +1128,7 @@ func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent d
 	now := time.Now().UTC()
 	policy := s.sessionExtractPolicy()
 	readyAt := ""
-	if automatic && !explicit && req.Kind == engine.IngestKindCaptureQA {
+	if automatic && !explicit && req.Kind == engine.IngestKindCaptureQA && purpose != "archive_only" {
 		readyAt = policy.InitialReadyAt(now)
 		if readyAt != "" {
 			metadata["deferred_since"] = domain.FormatUTCMicro(now)
@@ -1113,9 +1138,13 @@ func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent d
 	if err != nil {
 		return "", "", "", false, err
 	}
+	extractPhase := "awaiting_capture"
+	if purpose == "archive_only" {
+		extractPhase = "not_required"
+	}
 	m := domain.UnifiedMessage{ReadyAt: readyAt, AuxiliaryKind: auxiliary, TaskID: newTask, CaptureKey: key, NativeIdempotencyKey: key, DatasetID: p.DatasetID, ProjectID: p.ID,
 		SessionID: req.SessionID, AgentID: agent.ID, UserID: req.UserID, Kind: string(req.Kind), DeliveryPurpose: purpose,
-		ArchiveState: "available", ExtractPhase: "awaiting_capture", PayloadJSON: string(payload), MetaJSON: string(meta),
+		ArchiveState: "available", ExtractPhase: extractPhase, PayloadJSON: string(payload), MetaJSON: string(meta),
 		EventAt: eventAt}
 	var binding string
 	if !explicit {

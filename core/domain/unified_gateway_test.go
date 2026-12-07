@@ -351,3 +351,139 @@ func TestResolveGatewayProjectSymlinksAndSessionBindingIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestEnqueueGatewayCaptureNonBTWSubagentArchiveOnly(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	must(t, s.UpsertProject(ctx, Project{ID: "p", DatasetID: "d", Name: "Project", AutoCapture: true}))
+	must(t, s.UpsertAgent(ctx, Agent{ID: "agent", Name: "agent"}))
+	access := AccessMaintain
+	enabled := true
+	must(t, s.SetACLOverride(ctx, ACLOverride{
+		TargetKind: "project", TargetID: "p", AgentID: "agent",
+		Access: &access, Capture: &enabled, AutoProcess: &enabled,
+	}))
+
+	policy := SessionExtractPolicy{Idle: 30 * time.Minute, Fallback: 2 * time.Hour, BatchQAs: 5}
+	enqueue := func(task, session, kind, purpose, metaJSON string, automatic bool) (string, string) {
+		t.Helper()
+		id, gotPurpose, err := s.EnqueueGatewayCaptureWithSchedule(ctx, UnifiedMessage{
+			TaskID:          task,
+			CaptureKey:      "ck-" + task,
+			DatasetID:       "d",
+			ProjectID:       "p",
+			SessionID:       session,
+			AgentID:         "agent",
+			UserID:          "u1",
+			Kind:            kind,
+			DeliveryPurpose: purpose,
+			ArchiveState:    "available",
+			ExtractPhase:    "awaiting_capture",
+			ReadyAt:         "2099-01-01T00:00:00.000000Z",
+			PayloadJSON:     `{"content":{"question":"q-` + task + `","answer":"a-` + task + `"}}`,
+			MetaJSON:        metaJSON,
+			EventAt:         NowUTCMicro(),
+		}, automatic, policy)
+		must(t, err)
+		return id, gotPurpose
+	}
+
+	readRow := func(task string) (purpose, capturePhase, extractPhase, readyAt string) {
+		t.Helper()
+		must(t, s.Reader().QueryRowContext(ctx,
+			`SELECT delivery_purpose, capture_phase, extract_phase, extract_ready_at FROM messages WHERE task_id=?`,
+			task).Scan(&purpose, &capturePhase, &extractPhase, &readyAt))
+		return
+	}
+
+	// 1. Parent top-level session QA remains normal qa / pending / awaiting_capture.
+	_, purpose := enqueue("parent-qa", "parent-1", "capture_qa", "qa", `{"archive_title":"Parent title"}`, true)
+	if purpose != "qa" {
+		t.Fatalf("parent QA purpose = %q, want qa", purpose)
+	}
+	if p, cp, ep, _ := readRow("parent-qa"); p != "qa" || cp != "pending" || ep != "awaiting_capture" {
+		t.Fatalf("parent QA row = (%q, %q, %q), want (qa, pending, awaiting_capture)", p, cp, ep)
+	}
+
+	// 2. Non-btw child QA (wt-author) is downgraded to archive_only / saved / not_required / empty readyAt.
+	_, purpose = enqueue("child-wt-qa1", "child-wt", "capture_qa", "qa",
+		`{"archive_parent_id":"parent-1","archive_subagent_role":"wt-author","archive_title":"Child task"}`, true)
+	if purpose != "archive_only" {
+		t.Fatalf("child-wt QA1 purpose = %q, want archive_only", purpose)
+	}
+	if p, cp, ep, r := readRow("child-wt-qa1"); p != "archive_only" || cp != "saved" || ep != "not_required" || r != "" {
+		t.Fatalf("child-wt QA1 row = (%q, %q, %q, %q), want (archive_only, saved, not_required, '')", p, cp, ep, r)
+	}
+
+	// 3. Subsequent automatic QA & trace on child-wt omitting parent/role inherit stored sessions relation.
+	_, purpose = enqueue("child-wt-trace1", "child-wt", "capture_trace", "tool_evidence", `{}`, true)
+	if purpose != "archive_only" {
+		t.Fatalf("child-wt trace1 purpose = %q, want archive_only", purpose)
+	}
+	if p, cp, ep, r := readRow("child-wt-trace1"); p != "archive_only" || cp != "saved" || ep != "not_required" || r != "" {
+		t.Fatalf("child-wt trace1 row = (%q, %q, %q, %q), want (archive_only, saved, not_required, '')", p, cp, ep, r)
+	}
+	_, purpose = enqueue("child-wt-qa2", "child-wt", "capture_qa", "qa", `{}`, true)
+	if purpose != "archive_only" {
+		t.Fatalf("child-wt QA2 purpose = %q, want archive_only", purpose)
+	}
+	if p, cp, ep, r := readRow("child-wt-qa2"); p != "archive_only" || cp != "saved" || ep != "not_required" || r != "" {
+		t.Fatalf("child-wt QA2 row = (%q, %q, %q, %q), want (archive_only, saved, not_required, '')", p, cp, ep, r)
+	}
+
+	// Verify sessions projection for child-wt and parent-1.
+	var parentID, role, title string
+	var isTopLevel, qaCount, traceCount, parentChildCount int
+	must(t, s.Reader().QueryRowContext(ctx,
+		`SELECT parent_session_id, subagent_role, is_top_level, qa_count, trace_count, title FROM sessions
+		 WHERE dataset_id='d' AND session_id='child-wt' AND agent_id='agent' AND user_id='u1'`).
+		Scan(&parentID, &role, &isTopLevel, &qaCount, &traceCount, &title))
+	if parentID != "parent-1" || role != "wt-author" || isTopLevel != 0 || qaCount != 2 || traceCount != 1 || title != "Child task" {
+		t.Fatalf("child-wt session summary = parent=%q role=%q top=%d qa=%d trace=%d title=%q",
+			parentID, role, isTopLevel, qaCount, traceCount, title)
+	}
+	must(t, s.Reader().QueryRowContext(ctx,
+		`SELECT child_count FROM sessions WHERE dataset_id='d' AND session_id='parent-1' AND agent_id='agent' AND user_id='u1'`).
+		Scan(&parentChildCount))
+	if parentChildCount != 1 {
+		t.Fatalf("parent-1 child_count = %d, want 1", parentChildCount)
+	}
+
+	// 4. Non-btw child with parent_session_id and empty role is also archive_only.
+	_, purpose = enqueue("child-no-role", "child-parent-only", "capture_qa", "qa", `{"archive_parent_id":"parent-1"}`, true)
+	if purpose != "archive_only" {
+		t.Fatalf("child-parent-only purpose = %q, want archive_only", purpose)
+	}
+
+	// 5. Self-parent (archive_parent_id == session_id) with empty role is NOT treated as child.
+	_, purpose = enqueue("self-parent", "self-1", "capture_qa", "qa", `{"archive_parent_id":"self-1"}`, true)
+	if purpose != "qa" {
+		t.Fatalf("self-parent purpose = %q, want qa", purpose)
+	}
+
+	// 6. /btw child session (including 2nd turn omitting subagent_role) stays normal qa.
+	_, purpose = enqueue("btw-qa1", "btw-1", "capture_qa", "qa",
+		`{"archive_parent_id":"parent-1","archive_subagent_role":"btw"}`, true)
+	if purpose != "qa" {
+		t.Fatalf("btw-1 QA1 purpose = %q, want qa", purpose)
+	}
+	_, purpose = enqueue("btw-qa2", "btw-1", "capture_qa", "qa",
+		`{"archive_parent_id":"parent-1"}`, true)
+	if purpose != "qa" {
+		t.Fatalf("btw-1 QA2 (omitting role, with parent) purpose = %q, want qa", purpose)
+	}
+	_, purpose = enqueue("btw-qa3", "btw-1", "capture_qa", "qa", `{}`, true)
+	if purpose != "qa" {
+		t.Fatalf("btw-1 QA3 (omitting parent & role) purpose = %q, want qa", purpose)
+	}
+
+	// 7. Explicit capture (automatic=false, e.g. MCP remember) inside child-wt is NOT downgraded.
+	_, purpose = enqueue("child-explicit", "child-wt", "capture_qa", "qa",
+		`{"archive_parent_id":"parent-1","archive_subagent_role":"wt-author"}`, false)
+	if purpose != "qa" {
+		t.Fatalf("explicit capture inside child-wt purpose = %q, want qa", purpose)
+	}
+	if p, cp, ep, _ := readRow("child-explicit"); p != "qa" || cp != "pending" || ep != "awaiting_capture" {
+		t.Fatalf("explicit capture row = (%q, %q, %q), want (qa, pending, awaiting_capture)", p, cp, ep)
+	}
+}
