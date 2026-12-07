@@ -48,7 +48,7 @@ export default function (pi) {
         throw new Error("Unexpected Responses payload");
       }
       evidence("_bound");
-      return {...payload, text: {format: {type: "json_schema", name, schema}}};
+      return {...payload, text: {format: {type: "json_schema", name, strict: true, schema}}};
     }
     evidence("_bound");
     return {...payload, response_format: {type: "json_schema", json_schema: {name, strict: true, schema}}};

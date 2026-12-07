@@ -11,6 +11,7 @@ import (
 	"log"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -466,9 +467,26 @@ func (e *Executor) run(ctx context.Context, active *ActiveProfile, req *bridge.P
 	if admitted != nil {
 		inflight = admitted.Load()
 	}
-	log.Printf("completion bridge request_id=%s bridge=%s model=%s status=%d code=%s wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d request_bytes=%d",
-		id, active.BridgeKind, active.Model, status, code, waitDur.Milliseconds(), execDur.Milliseconds(), totalDur.Milliseconds(), inflight, limit, bodyBytes)
+	log.Printf("completion bridge request_id=%s bridge=%s model=%s status=%d code=%s wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d request_bytes=%d%s",
+		id, active.BridgeKind, active.Model, status, code, waitDur.Milliseconds(), execDur.Milliseconds(), totalDur.Milliseconds(), inflight, limit, bodyBytes, schemaDiagnosticSuffix(err))
 	return ExecuteResult{RequestID: id, Model: active.Model, Content: content, WaitDur: waitDur, ExecDur: execDur, TotalDur: totalDur}, err
+}
+
+func schemaDiagnosticSuffix(err error) string {
+	be, _ := classifiedError(err)
+	if be == nil {
+		return ""
+	}
+	var suffix strings.Builder
+	if reason := be.OutputSchemaReason(); bridge.ValidOutputSchemaReason(reason) {
+		suffix.WriteString(" schema_reason=")
+		suffix.WriteString(reason)
+	}
+	if location := be.OutputSchemaLocation(); bridge.ValidOutputSchemaLocation(location) {
+		suffix.WriteString(" schema_location=")
+		suffix.WriteString(location)
+	}
+	return suffix.String()
 }
 
 func randomID() string {

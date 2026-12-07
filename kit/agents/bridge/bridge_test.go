@@ -785,20 +785,27 @@ func TestStrictifyAndValidate(t *testing.T) {
 		t.Fatal("strictification mutated the source or retained unsupported keywords")
 	}
 	for _, test := range []struct {
-		raw  string
-		pass bool
+		raw        string
+		strictPass bool
+		outputPass bool
 	}{
-		{`{"a":["first",2],"choice":2,"z":"keep"}`, true},
-		{`{"a":["first",2],"choice":"other","z":"keep"}`, true},
-		{`{"a":["first",2],"choice":3,"z":"keep"}`, false},
-		{`{"a":["first",2],"choice":5,"z":"keep"}`, false},
-		{`{"a":["first",2],"choice":2,"z":"keep","extra":0}`, false},
-		{`{"a":["first",2.5],"choice":2,"z":"keep"}`, false},
-		{`{"a":["first",2],"choice":2}`, false},
+		{`{"a":["first",2],"choice":2,"z":"keep"}`, true, true},
+		{`{"a":["first",2],"choice":"other","z":"keep"}`, true, true},
+		{`{"a":["first",2],"choice":3,"z":"keep"}`, false, false},
+		{`{"a":["first",2],"choice":5,"z":"keep"}`, false, false},
+		{`{"a":["first",2],"choice":2,"z":"keep","extra":0}`, false, true},
+		{`{"a":["first",2.5],"choice":2,"z":"keep"}`, false, false},
+		{`{"a":["first",2],"choice":2}`, false, true},
+		{`{"a":["first",2],"z":"keep"}`, false, false},
 	} {
+		var decoded any
+		must(t, decode([]byte(test.raw), &decoded))
+		if (ValidateJSON(strict, decoded) == nil) != test.strictPass {
+			t.Errorf("strict %s: want pass=%t", test.raw, test.strictPass)
+		}
 		out, err := ValidateOutput(test.raw, schema, strict, 0)
-		if (err == nil) != test.pass || err == nil && out != test.raw {
-			t.Errorf("%s: %q %v", test.raw, out, err)
+		if (err == nil) != test.outputPass || err == nil && out != test.raw {
+			t.Errorf("output %s: %q %v (want pass=%t)", test.raw, out, err, test.outputPass)
 		}
 	}
 	for _, bad := range []map[string]any{

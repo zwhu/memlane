@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -434,5 +435,38 @@ read -r _
 				}
 			}
 		})
+	}
+}
+
+func TestPiExtensionDeepSeekStrictJSONSchema(t *testing.T) {
+	opts := ExecOptions{
+		BridgeProvider:    "deepseek",
+		SchemaEventPrefix: "memlane_schema",
+		SchemaName:        "memlane_organization",
+	}
+	schema := map[string]any{
+		"type":                 "object",
+		"properties":           map[string]any{"ok": map[string]any{"type": "boolean"}},
+		"required":             []any{"ok"},
+		"additionalProperties": false,
+	}
+	rendered, digest, err := renderPiExtension(opts, schema)
+	if err != nil {
+		t.Fatalf("renderPiExtension: %v", err)
+	}
+	if digest == "" {
+		t.Fatal("renderPiExtension returned empty digest")
+	}
+	script := string(rendered)
+	wantDeepSeek := `return {...payload, text: {format: {type: "json_schema", name, strict: true, schema}}};`
+	if !strings.Contains(script, wantDeepSeek) {
+		t.Fatalf("DeepSeek Responses text.format missing strict: true in rendered extension:\n%s", script)
+	}
+	wantOllama := `return {...payload, response_format: {type: "json_schema", json_schema: {name, strict: true, schema}}};`
+	if !strings.Contains(script, wantOllama) {
+		t.Fatalf("Ollama response_format missing strict: true in rendered extension:\n%s", script)
+	}
+	if !strings.Contains(string(PiExtensionSource()), wantDeepSeek) {
+		t.Fatal("PiExtensionSource() missing DeepSeek strict: true")
 	}
 }

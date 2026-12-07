@@ -254,19 +254,8 @@ func (v *validator) matches(schema, value any, depth int) bool {
 			return false
 		}
 	}
-	if t, ok := node["type"]; ok {
-		switch types := t.(type) {
-		case string:
-			if !hasType(types, value) {
-				return false
-			}
-		case []any:
-			if !slices.ContainsFunc(types, func(t any) bool { return hasType(text(t), value) }) {
-				return false
-			}
-		default:
-			return false
-		}
+	if t, ok := node["type"]; ok && !matchesType(t, value) {
+		return false
 	}
 	if raw, ok := node["const"]; ok && !equalJSON(raw, value) {
 		return false
@@ -426,19 +415,54 @@ func ValidateJSON(schema map[string]any, value any) error {
 	return nil
 }
 
+const (
+	SchemaReasonInvalidJSON        = "invalid_json"
+	SchemaReasonOutputTooLarge     = "output_too_large"
+	SchemaReasonMissingRequired    = "missing_required"
+	SchemaReasonAdditionalProperty = "additional_property"
+	SchemaReasonTypeMismatch       = "type_mismatch"
+	SchemaReasonSchemaMismatch     = "schema_mismatch"
+)
+
+// ValidOutputSchemaReason limits egress to fixed allowlisted schema failure reason codes.
+func ValidOutputSchemaReason(reason string) bool {
+	switch reason {
+	case SchemaReasonInvalidJSON,
+		SchemaReasonOutputTooLarge,
+		SchemaReasonMissingRequired,
+		SchemaReasonAdditionalProperty,
+		SchemaReasonTypeMismatch,
+		SchemaReasonSchemaMismatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func matchesType(t, value any) bool {
+	switch types := t.(type) {
+	case string:
+		return hasType(types, value)
+	case []any:
+		return slices.ContainsFunc(types, func(item any) bool { return hasType(text(item), value) })
+	default:
+		return false
+	}
+}
+
 func ValidateOutput(rawJSON string, originalSchema, transportSchema map[string]any, maxBytes int64) (string, error) {
 	if maxBytes == 0 {
 		maxBytes = MaxBodyBytes
 	}
-	if int64(len(rawJSON)) > maxBytes || !utf8.ValidString(rawJSON) {
-		return "", errSchema
+	if int64(len(rawJSON)) > maxBytes {
+		return "", outputSchemaError{reason: SchemaReasonOutputTooLarge}
+	}
+	if !utf8.ValidString(rawJSON) {
+		return "", outputSchemaError{reason: SchemaReasonInvalidJSON}
 	}
 	var value any
 	if decode([]byte(rawJSON), &value) != nil {
-		return "", errSchema
-	}
-	if ValidateJSON(transportSchema, value) != nil {
-		return "", validatedOutputError(value, transportSchema)
+		return "", outputSchemaError{reason: SchemaReasonInvalidJSON}
 	}
 	if originalSchema != nil {
 		if ValidateJSON(originalSchema, value) != nil {
@@ -446,69 +470,160 @@ func ValidateOutput(rawJSON string, originalSchema, transportSchema map[string]a
 		}
 		return rawJSON, nil
 	}
+	if ValidateJSON(transportSchema, value) != nil {
+		return "", validatedOutputError(value, transportSchema)
+	}
 	result, ok := object(value)["text"].(string)
 	if !ok {
-		return "", errSchema
+		return "", outputSchemaError{location: "text", reason: SchemaReasonTypeMismatch}
 	}
 	return result, nil
 }
 
-type outputSchemaError struct{ location string }
+type outputSchemaError struct {
+	location string
+	reason   string
+}
 
 func (e outputSchemaError) Error() string { return errSchema.Error() }
 func (e outputSchemaError) Unwrap() error { return errSchema }
 
-// Report schema-declared field names and array indexes. Model values and
-// undeclared object keys never become part of the location.
+// Report schema-declared field names, array indexes, and allowlisted reason codes.
+// Model values and undeclared object keys never become part of the location or reason.
 func validatedOutputError(value any, schema map[string]any) error {
-	v := validator{root: schema, budget: 100000}
-	if location := invalidOutputLocation(&v, schema, value, "", 0); ValidOutputSchemaLocation(location) {
-		return outputSchemaError{location: location}
+	root := normalizedSchema(schema)
+	if root == nil {
+		return outputSchemaError{reason: SchemaReasonSchemaMismatch}
 	}
-	return errSchema
+	v := validator{root: root, budget: 100000}
+	location, reason := invalidOutputDetail(&v, root, value, "", 0)
+	if !ValidOutputSchemaLocation(location) {
+		location = ""
+	}
+	if !ValidOutputSchemaReason(reason) {
+		reason = SchemaReasonSchemaMismatch
+	}
+	return outputSchemaError{location: location, reason: reason}
 }
 
 var schemaPropertyName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,47}$`)
 
-func invalidOutputLocation(v *validator, schema map[string]any, value any, path string, depth int) string {
-	if depth > 8 || len(path) > 120 || v.exhausted {
+func joinSchemaPath(path, key string) string {
+	if !schemaPropertyName.MatchString(key) {
 		return path
 	}
+	candidate := key
+	if path != "" {
+		candidate = path + "." + key
+	}
+	if !ValidOutputSchemaLocation(candidate) {
+		return path
+	}
+	return candidate
+}
+
+func joinSchemaIndex(path string, index int) string {
+	candidate := fmt.Sprintf("%s[%d]", path, index)
+	if !ValidOutputSchemaLocation(candidate) {
+		return path
+	}
+	return candidate
+}
+
+func invalidOutputDetail(v *validator, rawSchema, value any, path string, depth int) (string, string) {
+	if depth > 8 || len(path) > 120 || v.exhausted {
+		return path, SchemaReasonSchemaMismatch
+	}
+	schema := object(rawSchema)
+	if schema == nil {
+		return path, SchemaReasonSchemaMismatch
+	}
+	for _, name := range schemaRefs {
+		if ref, ok := schema[name]; ok {
+			target := v.reference(text(ref))
+			if !v.matches(target, value, depth+1) {
+				return invalidOutputDetail(v, target, value, path, depth+1)
+			}
+		}
+	}
+	if t, ok := schema["type"]; ok && !matchesType(t, value) {
+		return path, SchemaReasonTypeMismatch
+	}
 	if fields := object(value); fields != nil {
-		properties, required := object(schema["properties"]), array(schema["required"])
+		var missing []string
+		for _, rawKey := range array(schema["required"]) {
+			key := text(rawKey)
+			if _, present := fields[key]; !present {
+				missing = append(missing, key)
+			}
+		}
+		if len(missing) > 0 {
+			slices.Sort(missing)
+			return joinSchemaPath(path, missing[0]), SchemaReasonMissingRequired
+		}
+		properties := object(schema["properties"])
 		for _, key := range slices.Sorted(maps.Keys(properties)) {
-			if !schemaPropertyName.MatchString(key) {
+			child, present := fields[key]
+			if !present {
 				continue
 			}
-			nested := key
-			if path != "" {
-				nested = path + "." + key
-			}
-			child, present := fields[key]
-			shape := object(properties[key])
-			switch {
-			case !present && slices.Contains(required, any(key)):
-				return nested
-			case present && !v.matches(shape, child, depth+1):
-				return invalidOutputLocation(v, shape, child, nested, depth+1)
-			}
-		}
-	}
-	if shape := object(schema["items"]); len(shape) > 0 {
-		for i, child := range array(value) {
+			shape := properties[key]
 			if !v.matches(shape, child, depth+1) {
-				return invalidOutputLocation(v, shape, child, fmt.Sprintf("%s[%d]", path, i), depth+1)
+				return invalidOutputDetail(v, shape, child, joinSchemaPath(path, key), depth+1)
+			}
+		}
+		patternProps := object(schema["patternProperties"])
+		addlSchema, hasAddl := schema["additionalProperties"]
+		for _, key := range slices.Sorted(maps.Keys(fields)) {
+			_, found := properties[key]
+			item := fields[key]
+			for _, pattern := range slices.Sorted(maps.Keys(patternProps)) {
+				p, err := regexp.Compile(pattern)
+				if err != nil {
+					return path, SchemaReasonSchemaMismatch
+				}
+				if p.MatchString(key) {
+					found = true
+					if !v.matches(patternProps[pattern], item, depth+1) {
+						return invalidOutputDetail(v, patternProps[pattern], item, path, depth+1)
+					}
+				}
+			}
+			if hasAddl && !found && !v.matches(addlSchema, item, depth+1) {
+				return path, SchemaReasonAdditionalProperty
 			}
 		}
 	}
-	return path
+	if items := array(value); items != nil {
+		prefix := array(schema["prefixItems"])
+		itemShape, hasItems := schema["items"]
+		for i, child := range items {
+			var shape any
+			if i < len(prefix) {
+				shape = prefix[i]
+			} else if hasItems {
+				shape = itemShape
+			} else {
+				continue
+			}
+			if !v.matches(shape, child, depth+1) {
+				return invalidOutputDetail(v, shape, child, joinSchemaIndex(path, i), depth+1)
+			}
+		}
+	}
+	return path, SchemaReasonSchemaMismatch
 }
 
 func outputSchemaFault(code string, err error) *BridgeError {
 	out := terminalFault(code)
 	var located outputSchemaError
 	if errors.As(err, &located) {
-		out.SchemaLocation = located.location
+		if ValidOutputSchemaLocation(located.location) {
+			out.SchemaLocation = located.location
+		}
+		if ValidOutputSchemaReason(located.reason) {
+			out.SchemaReason = located.reason
+		}
 	}
 	return out
 }

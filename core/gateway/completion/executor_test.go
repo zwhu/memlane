@@ -1,8 +1,10 @@
 package completion
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/http/httptest"
 	"regexp"
 	"strings"
@@ -250,5 +252,134 @@ func TestExecutorParsedRequestStillChecksRawBody(t *testing.T) {
 		if status, code := failureStatusAndCode(err); status != test.status || code != test.code || res.RequestID != "" {
 			t.Fatalf("want %d %s, got %+v, %v", test.status, test.code, res, err)
 		}
+	}
+}
+
+func TestSanitizeBridgeErrorSchemaReasonAllowlist(t *testing.T) {
+	for _, reason := range []string{
+		bridge.SchemaReasonInvalidJSON,
+		bridge.SchemaReasonOutputTooLarge,
+		bridge.SchemaReasonMissingRequired,
+		bridge.SchemaReasonAdditionalProperty,
+		bridge.SchemaReasonTypeMismatch,
+		bridge.SchemaReasonSchemaMismatch,
+	} {
+		in := bridge.NewBridgeErrorWithSchemaReason("pi_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "lessons[0].title", reason)
+		got := SanitizeBridgeError(in)
+		var be *bridge.BridgeError
+		if !errors.As(got, &be) || be.OutputSchemaLocation() != "lessons[0].title" || be.OutputSchemaReason() != reason {
+			t.Fatalf("reason %q: got %#v", reason, got)
+		}
+	}
+
+	// Raw struct literals bypassing constructors must still be scrubbed by SanitizeBridgeError.
+	dirty := &bridge.BridgeError{
+		Code:           "pi_schema_failed",
+		Status:         502,
+		Phase:          "private phase",
+		SchemaLocation: "private\nsecret_key",
+		SchemaReason:   "raw model text secret",
+	}
+	got := SanitizeBridgeError(dirty)
+	var be *bridge.BridgeError
+	if !errors.As(got, &be) || be.Code != "pi_schema_failed" || be.Phase != bridge.DispatchPhaseUnknown ||
+		be.OutputSchemaLocation() != "" || be.OutputSchemaReason() != "" {
+		t.Fatalf("dirty error not scrubbed: %#v", got)
+	}
+}
+
+func TestExecutorLogsAllowlistedSchemaDiagnostics(t *testing.T) {
+	profile := exitProfile(t, 0)
+	cases := []struct {
+		name           string
+		execErr        error
+		wantSubstrings []string
+		banSubstrings  []string
+	}{
+		{
+			name:    "status_200_stays_clean",
+			execErr: nil,
+			wantSubstrings: []string{
+				"status=200 code=ok",
+			},
+			banSubstrings: []string{
+				"schema_reason=",
+				"schema_location=",
+			},
+		},
+		{
+			name:    "pi_schema_failed_reason_only",
+			execErr: bridge.NewBridgeErrorWithSchemaReason("pi_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "", bridge.SchemaReasonInvalidJSON),
+			wantSubstrings: []string{
+				"status=502 code=pi_schema_failed",
+				"schema_reason=invalid_json",
+			},
+			banSubstrings: []string{
+				"schema_location=",
+			},
+		},
+		{
+			name:    "pi_schema_failed_reason_and_location",
+			execErr: bridge.NewBridgeErrorWithSchemaReason("pi_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "lessons[0].title", bridge.SchemaReasonTypeMismatch),
+			wantSubstrings: []string{
+				"status=502 code=pi_schema_failed",
+				"schema_reason=type_mismatch schema_location=lessons[0].title",
+			},
+		},
+		{
+			name: "unsafe_schema_fields_never_logged",
+			execErr: &bridge.BridgeError{
+				Code:           "pi_schema_failed",
+				Status:         502,
+				Phase:          bridge.DispatchPhaseTerminal,
+				SchemaLocation: "secret\nundeclared_key",
+				SchemaReason:   "private raw model output",
+			},
+			wantSubstrings: []string{
+				"status=502 code=pi_schema_failed",
+			},
+			banSubstrings: []string{
+				"schema_reason=",
+				"schema_location=",
+				"secret",
+				"private",
+				"undeclared_key",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(previous)
+
+			e, err := NewExecutor(ExecutorConfig{
+				Gate: StaticProfileGate{profile},
+				Executor: func(_ context.Context, _ bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
+					if tc.execErr != nil {
+						return "", tc.execErr
+					}
+					return "ok", nil
+				},
+			})
+			requireTestOK(t, err)
+			_, err = e.Execute(t.Context(), ExecuteRequest{RawBody: []byte(testRequest)})
+			if (err != nil) != (tc.execErr != nil) {
+				t.Fatalf("Execute err=%v, wantErr=%t", err, tc.execErr != nil)
+			}
+			got := logs.String()
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(got, want) {
+					t.Fatalf("missing %q in log:\n%s", want, got)
+				}
+			}
+			for _, ban := range tc.banSubstrings {
+				if strings.Contains(got, ban) {
+					t.Fatalf("unexpected %q in log:\n%s", ban, got)
+				}
+			}
+		})
 	}
 }
