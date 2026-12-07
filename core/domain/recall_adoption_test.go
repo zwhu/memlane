@@ -9,7 +9,11 @@ func TestRecordMemoryAnchorAdoption(t *testing.T) {
 	s := openUnifiedRepoTest(t)
 	ctx := t.Context()
 	must(t, execSQL(ctx, s.Writer(), `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,lifecycle_state,meta_json,created_at,updated_at)
-		VALUES('m','d','memory','M','','','active','{"keep":"x"}','',''),('other','d','memory','O','','','active','{}','','')`))
+		VALUES('m','d','memory','M','','','active','{"keep":"x"}','',''),
+		('other','d','memory','O','','','active','{}','',''),
+		('stale-m','d','memory','S','','','stale','{}','',''),
+		('deleted-m','d','memory','D','','','deleted','{}','',''),
+		('superseded-m','d','memory','P','','','superseded','{}','','')`))
 	// Absent fields coalesce to zero values for existing callers.
 	count, err := s.RecallCount(ctx, "d", "m")
 	must(t, err)
@@ -59,10 +63,29 @@ func TestRecordMemoryAnchorAdoption(t *testing.T) {
 	if other.AdoptedSessions != 0 || other.Rev != 0 {
 		t.Fatalf("adoption leaked to another memory: %+v", other)
 	}
-	// Unknown memories and raw QA documents are no-ops; empty credits are rejected.
+	// Unknown memories, raw QA documents, and deleted/superseded rows are no-ops;
+	// stale memories remain eligible; empty credits are rejected.
+	if !record(AnchorAdoptionInput{DatasetID: "d", DocumentID: "stale-m", AddSession: true, AddRead: true}) {
+		t.Fatal("stale memory adoption must be applied")
+	}
+	staleCount, err := s.RecallCount(ctx, "d", "stale-m")
+	must(t, err)
+	if staleCount.AdoptedSessions != 1 || staleCount.AdoptedReads != 1 || staleCount.Rev != 1 {
+		t.Fatalf("stale adoption: %+v", staleCount)
+	}
+	for _, id := range []string{"deleted-m", "superseded-m"} {
+		if record(AnchorAdoptionInput{DatasetID: "d", DocumentID: id, AddSession: true, AddRead: true}) {
+			t.Fatalf("%s memory must not accept adoption", id)
+		}
+		got, err := s.RecallCount(ctx, "d", id)
+		must(t, err)
+		if got.AdoptedSessions != 0 || got.AdoptedReads != 0 || got.AdoptedEdits != 0 || got.Rev != 0 || got.LastAdoptedAt != "" {
+			t.Fatalf("%s metadata mutated: %+v", id, got)
+		}
+	}
 	if record(AnchorAdoptionInput{DatasetID: "d", DocumentID: "rawqa:x", AddSession: true, AddRead: true}) ||
 		record(AnchorAdoptionInput{DatasetID: "other-ds", DocumentID: "m", AddSession: true, AddRead: true}) {
-		t.Fatal("adoption must only touch an existing memory in its dataset")
+		t.Fatal("adoption must only touch an existing active/stale memory in its dataset")
 	}
 	if _, err := s.RecordMemoryAnchorAdoption(ctx, AnchorAdoptionInput{DatasetID: "d", DocumentID: "m"}); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("empty adoption credit: %v", err)

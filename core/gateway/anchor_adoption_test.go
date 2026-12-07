@@ -126,10 +126,23 @@ func TestAnchorAdoptionWindowTurnBudgetAndSessionEnd(t *testing.T) {
 		return engine.SearchHit{DatasetID: "ds", DocumentID: id, Snippet: "see pkg/" + id + "/main.go"}
 	}
 
-	// Control: after exactly adoptionTurnBudget QA turns the window is open.
-	adoptionRecall(t, s, fake, "keep", hit("m-keep"))
-	for i := range adoptionTurnBudget {
+	// Control: after exactly adoptionTurnBudget QA turns (plus skipped/deduped
+	// retries that must not consume budget) the window is still open.
+	fake.mu.Lock()
+	fake.hits = []engine.SearchHit{hit("m-keep")}
+	fake.mu.Unlock()
+	agentRequest(t, s, "/recall", `{"query":"ingest hooks","project_id":"p","channel":"explicit","session_id":"keep","turn_id":"t-keep"}`, 200)
+	for i := range adoptionTurnBudget - 1 {
 		adoptionQATurn(t, s, "keep", i)
+	}
+	const lastTurn = `{"project_id":"p","session_id":"keep","idempotency_key":"keep-last","kind":"capture_qa","content":{"question":"last turn question","answer":"last turn answer"}}`
+	agentRequest(t, s, "/ingest", lastTurn, 202)
+	// Missing-question skip and idempotent retry must not burn extra turns.
+	if got := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"keep","turn_id":"t-other","kind":"capture_qa","content":{"answer":"orphan answer"}}`, 200); got["status"] != "skipped_missing_question" {
+		t.Fatalf("missing question = %v", got)
+	}
+	if got := agentRequest(t, s, "/ingest", lastTurn, 200); got["deduplicated"] != true {
+		t.Fatalf("deduplicated QA = %v", got)
 	}
 	adoptionTrace(t, s, "keep", "read_file", `{"path":"pkg/m-keep/main.go"}`, 200)
 	wantAdoption(t, store, "m-keep", 1, 1, 0)
@@ -189,10 +202,19 @@ func TestAnchorAdoptionTrackerIdempotencyAndBounds(t *testing.T) {
 	if len(tr.sessions) != maxAdoptionSessions || len(tr.order) != maxAdoptionSessions || tr.active("a", "s0", "ds") || !tr.active("a", fmt.Sprint("s", maxAdoptionSessions+9), "ds") {
 		t.Fatalf("tracker bound: %d sessions %d order", len(tr.sessions), len(tr.order))
 	}
-	// Empty registrations never allocate a session.
+	// Empty or invalid-only registrations never allocate a session or evict the
+	// oldest active session (s10 after s0..s9 were evicted above).
 	tr.register("a", "empty", "ds", map[string][]string{"m": nil})
-	if tr.active("a", "empty", "ds") {
-		t.Fatal("empty registration allocated a window")
+	tr.register("a", "empty-invalid", "ds", map[string][]string{"m": {"", "../escape.go"}})
+	if _, exists := tr.sessions[makeFirstRecallKey("a", "empty", "ds")]; exists {
+		t.Fatal("empty registration allocated a session entry")
+	}
+	if _, exists := tr.sessions[makeFirstRecallKey("a", "empty-invalid", "ds")]; exists {
+		t.Fatal("invalid-only registration allocated a session entry")
+	}
+	if !tr.active("a", "s10", "ds") || len(tr.sessions) != maxAdoptionSessions || len(tr.order) != maxAdoptionSessions {
+		t.Fatalf("empty registration evicted active session s10: active=%t sessions=%d order=%d",
+			tr.active("a", "s10", "ds"), len(tr.sessions), len(tr.order))
 	}
 }
 
@@ -200,22 +222,22 @@ func TestAnchorAdoptionPathExtraction(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "repo")
 	aliases := []string{root}
 	for _, tc := range []struct {
-		name, host string
-		fields     map[string]any
-		command    hooks.TraceCommand
-		paths      []string
-		edit       bool
+		name    string
+		fields  map[string]any
+		command hooks.TraceCommand
+		paths   []string
+		edit    bool
 	}{
-		{"antigravityView", "antigravity", map[string]any{"origin_function": "view_file", "method_params": map[string]any{"AbsolutePath": filepath.Join(root, "core", "a.go")}}, hooks.TraceCommand{}, []string{"core/a.go"}, false},
-		{"claudeRead", "claude", map[string]any{"tool_name": "Read", "tool_input": map[string]any{"file_path": "./core/b.go:12"}}, hooks.TraceCommand{}, []string{"core/b.go"}, false},
-		{"claudeEdit", "claude", map[string]any{"tool_name": "Edit", "tool_input": map[string]any{"file_path": filepath.Join(root, "c.go")}}, hooks.TraceCommand{}, []string{"c.go"}, true},
-		{"mcpWrite", "codex", map[string]any{"origin_function": "functions.mcp__fs__write_file", "arguments": `{"path":"d/e.go"}`}, hooks.TraceCommand{}, []string{"d/e.go"}, true},
-		{"outsideAlias", "codex", map[string]any{"origin_function": "read_file", "params": map[string]any{"path": "/etc/passwd"}}, hooks.TraceCommand{}, nil, false},
-		{"parentEscape", "codex", map[string]any{"origin_function": "read_file", "params": map[string]any{"path": "../secret.go"}}, hooks.TraceCommand{}, nil, false},
-		{"shell", "codex", map[string]any{"origin_function": "Bash"}, hooks.TraceCommand{Text: "sed -n 1,20p core/f.go | head > out"}, []string{"core/f.go"}, false},
-		{"ambiguousShell", "codex", map[string]any{"origin_function": "Bash"}, hooks.TraceCommand{Text: "cat core/f.go", Ambiguous: true}, nil, false},
-		{"shellPatch", "codex", map[string]any{"origin_function": "exec_command"}, hooks.TraceCommand{Text: "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: g/h.go\n*** End Patch\nEOF"}, []string{"g/h.go"}, true},
-		{"pathList", "codex", map[string]any{"origin_function": "read_many", "params": map[string]any{"paths": []any{"x/y.go", 3, "x/z.md"}}}, hooks.TraceCommand{}, []string{"x/y.go", "x/z.md"}, false},
+		{"antigravityView", map[string]any{"origin_function": "view_file", "method_params": map[string]any{"AbsolutePath": filepath.Join(root, "core", "a.go")}}, hooks.TraceCommand{}, []string{"core/a.go"}, false},
+		{"claudeRead", map[string]any{"tool_name": "Read", "tool_input": map[string]any{"file_path": "./core/b.go:12"}}, hooks.TraceCommand{}, []string{"core/b.go"}, false},
+		{"claudeEdit", map[string]any{"tool_name": "Edit", "tool_input": map[string]any{"file_path": filepath.Join(root, "c.go")}}, hooks.TraceCommand{}, []string{"c.go"}, true},
+		{"mcpWrite", map[string]any{"origin_function": "functions.mcp__fs__write_file", "arguments": `{"path":"d/e.go"}`}, hooks.TraceCommand{}, []string{"d/e.go"}, true},
+		{"outsideAlias", map[string]any{"origin_function": "read_file", "params": map[string]any{"path": "/etc/passwd"}}, hooks.TraceCommand{}, nil, false},
+		{"parentEscape", map[string]any{"origin_function": "read_file", "params": map[string]any{"path": "../secret.go"}}, hooks.TraceCommand{}, nil, false},
+		{"shell", map[string]any{"origin_function": "Bash"}, hooks.TraceCommand{Text: "sed -n 1,20p core/f.go | head > out"}, []string{"core/f.go"}, false},
+		{"ambiguousShell", map[string]any{"origin_function": "Bash"}, hooks.TraceCommand{Text: "cat core/f.go", Ambiguous: true}, nil, false},
+		{"shellPatch", map[string]any{"origin_function": "exec_command"}, hooks.TraceCommand{Text: "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: g/h.go\n*** End Patch\nEOF"}, []string{"g/h.go"}, true},
+		{"pathList", map[string]any{"origin_function": "read_many", "params": map[string]any{"paths": []any{"x/y.go", 3, "x/z.md"}}}, hooks.TraceCommand{}, []string{"x/y.go", "x/z.md"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			paths, edit := adoptionTouchedPaths(tc.fields, tc.command, aliases)
@@ -240,7 +262,7 @@ func TestAnchorAdoptionPathExtraction(t *testing.T) {
 			t.Errorf("anchorPathMatches(%q,%q)=%t", tc.anchor, tc.touched, got)
 		}
 	}
-	if got := anchorPathTokens("Use `core/gateway/hooks.go:12-20` and (README.md); not /abs/x.go or ../up.go", nil); !slices.Equal(got, []string{"core/gateway/hooks.go", "README.md"}) {
+	if got := anchorPathTokens("Use `core/gateway/hooks.go:12-20`, (README.md), and go.mod; ignore 0.75, v1.2, s.store, /abs/x.go or ../up.go", nil); !slices.Equal(got, []string{"core/gateway/hooks.go", "README.md", "go.mod"}) {
 		t.Fatalf("anchor tokens = %v", got)
 	}
 	for _, failed := range []map[string]any{

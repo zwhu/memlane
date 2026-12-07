@@ -206,7 +206,8 @@ func incrementUnifiedRecall(ctx context.Context, tx *sql.Tx, h RecallHit, channe
 
 // RecordMemoryAnchorAdoption atomically adds one session's adoption credit to
 // memories.meta_json (Schema v30 has no dedicated column or ops kind for it).
-// It reports false when no memory row matched (raw QA, deleted or unknown ids).
+// It reports false when no active/stale memory row matched (raw QA, deleted,
+// superseded, or unknown ids).
 func (s *UnifiedStore) RecordMemoryAnchorAdoption(ctx context.Context, in AnchorAdoptionInput) (bool, error) {
 	if err := requireIDs(in.DatasetID, in.DocumentID); err != nil {
 		return false, err
@@ -222,7 +223,7 @@ func (s *UnifiedStore) RecordMemoryAnchorAdoption(ctx context.Context, in Anchor
 		'$.recall_adopted_reads',coalesce(json_extract(meta_json,'$.recall_adopted_reads'),0)+?,
 		'$.recall_adopted_edits',coalesce(json_extract(meta_json,'$.recall_adopted_edits'),0)+?,
 		'$.recall_rev',coalesce(json_extract(meta_json,'$.recall_rev'),0)+1,
-		'$.last_adopted_at',max(coalesce(json_extract(meta_json,'$.last_adopted_at'),''),?)) WHERE dataset_id=? AND id=?`,
+		'$.last_adopted_at',max(coalesce(json_extract(meta_json,'$.last_adopted_at'),''),?)) WHERE dataset_id=? AND id=? AND lifecycle_state IN ('active','stale')`,
 			in.AddSession, in.AddRead, in.AddEdit, at, in.DatasetID, in.DocumentID)
 		updated = n > 0
 		return err

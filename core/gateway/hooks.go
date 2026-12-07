@@ -920,10 +920,6 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeError(w, http.StatusBadRequest, "invalid_kind", "unsupported ingest kind")
 		return
 	}
-	if req.Kind == engine.IngestKindCaptureQA && adoptionSID != "" {
-		// Each closed QA turn narrows the anchor adoption window.
-		s.adoption.tickTurn(agent.ID, adoptionSID, p.DatasetID)
-	}
 	if req.Kind == engine.IngestKindCaptureTrace && automatic && hooks.IsSelfCaptureTool(tracepolicy.ToolName(fields)) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_self_tool"})
 		return
@@ -1026,6 +1022,10 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if deduplicated {
 		status = http.StatusOK
 	} else {
+		if req.Kind == engine.IngestKindCaptureQA && adoptionSID != "" {
+			// Each newly accepted QA turn narrows the anchor adoption window.
+			s.adoption.tickTurn(agent.ID, adoptionSID, p.DatasetID)
+		}
 		s.PublishEvent("session_updated", p.ID, p.DatasetID)
 		s.PublishEvent("queue_updated", p.ID, p.DatasetID)
 	}

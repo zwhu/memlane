@@ -89,6 +89,28 @@ func (a *anchorAdoptionTracker) register(agentID, sessionID, datasetID string, a
 	if len(anchors) == 0 {
 		return
 	}
+	filtered := make(map[string][]string, len(anchors))
+	for id, rawPaths := range anchors {
+		id = strings.TrimSpace(id)
+		if id == "" || len(rawPaths) == 0 {
+			continue
+		}
+		var valid []string
+		for _, p := range rawPaths {
+			if rel := adoptionRelPath(p, nil); rel != "" && !slices.Contains(valid, rel) {
+				valid = append(valid, rel)
+				if len(valid) >= maxAdoptionAnchors {
+					break
+				}
+			}
+		}
+		if len(valid) > 0 {
+			filtered[id] = valid
+		}
+	}
+	if len(filtered) == 0 {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	sess, key, ok := a.lookupLocked(agentID, sessionID, datasetID)
@@ -105,11 +127,8 @@ func (a *anchorAdoptionTracker) register(agentID, sessionID, datasetID string, a
 		a.order = append(a.order, key)
 	}
 	sess.seen = now
-	for _, id := range slices.Sorted(maps.Keys(anchors)) {
-		paths := anchors[id]
-		if len(paths) == 0 {
-			continue
-		}
+	for _, id := range slices.Sorted(maps.Keys(filtered)) {
+		paths := filtered[id]
 		mem, exists := sess.memories[id]
 		if !exists {
 			if len(sess.memories) >= maxAdoptionMemories && !sess.evictExpiredLocked() {
@@ -240,6 +259,24 @@ func anchorPathMatches(anchor, touched string) bool {
 	return strings.Contains(anchor, "/") && strings.HasSuffix(touched, "/"+anchor)
 }
 
+var recognizedRootAnchorExts = map[string]bool{
+	".go": true, ".md": true, ".sql": true, ".json": true, ".toml": true,
+	".yaml": true, ".yml": true, ".sh": true, ".ts": true, ".tsx": true,
+	".js": true, ".mjs": true, ".html": true, ".css": true, ".txt": true,
+	".mod": true, ".sum": true,
+}
+
+func anchorTokenLooksLikePath(rel string) bool {
+	if !anchorPathPattern.MatchString(rel) {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(rel))
+	if !strings.ContainsAny(ext, "abcdefghijklmnopqrstuvwxyz") {
+		return false
+	}
+	return strings.Contains(rel, "/") || recognizedRootAnchorExts[ext]
+}
+
 // anchorPathTokens extracts repo-relative path-shaped tokens from free text
 // (memory title/snippet or a literal shell command).
 func anchorPathTokens(text string, aliases []string) []string {
@@ -247,7 +284,7 @@ func anchorPathTokens(text string, aliases []string) []string {
 	for _, token := range strings.FieldsFunc(text, func(r rune) bool {
 		return strings.ContainsRune(" \t\r\n\x60\"'()[]{},;!?<>|&=", r)
 	}) {
-		if rel := adoptionRelPath(token, aliases); rel != "" && anchorPathPattern.MatchString(rel) && !slices.Contains(out, rel) {
+		if rel := adoptionRelPath(token, aliases); rel != "" && anchorTokenLooksLikePath(rel) && !slices.Contains(out, rel) {
 			out = append(out, rel)
 		}
 	}
