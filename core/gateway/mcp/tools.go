@@ -99,11 +99,20 @@ type projectSelector struct {
 	ProjectPath string `json:"project_path"`
 }
 
+func (sel projectSelector) normalized() projectSelector {
+	return projectSelector{
+		ProjectID:   strings.TrimSpace(sel.ProjectID),
+		ProjectPath: strings.TrimSpace(sel.ProjectPath),
+	}
+}
+
 func (sel projectSelector) empty() bool {
+	sel = sel.normalized()
 	return sel.ProjectID == "" && sel.ProjectPath == ""
 }
 
 func selectProject(ctx context.Context, store *domain.Store, sel projectSelector) (domain.Project, error) {
+	sel = sel.normalized()
 	if sel.empty() {
 		return domain.Project{}, domain.ErrInvalidArgument
 	}
@@ -214,6 +223,7 @@ func deterministicRememberKey(agentID, receiptUser, datasetID string, args remem
 }
 
 func (s *Server) remember(ctx context.Context, agent domain.Agent, args rememberArgs) (any, error) {
+	args.projectSelector = args.projectSelector.normalized()
 	if args.Kind == "" {
 		args.Kind = engine.IngestKindDocument
 	}

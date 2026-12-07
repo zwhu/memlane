@@ -1715,13 +1715,16 @@ func TestAntigravityMultiRootWorkspaceIsolation(t *testing.T) {
 	})
 
 	t.Run("single-root workspacePaths remains supported with and without cwd", func(t *testing.T) {
+		rootASub := filepath.Join(rootA, "pkg", "web")
+		requireOK(t, os.MkdirAll(rootASub, 0o700))
 		for _, tc := range []struct {
 			name   string
 			cwd    string
 			wantWS string
 		}{
 			{"single root without cwd", "", rootA},
-			{"single root with subdir cwd", rootBSub, rootBSub},
+			{"single root with subdir cwd", rootASub, rootASub},
+			{"single root with outside cwd", rootBSub, rootBSub},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				fields := object{

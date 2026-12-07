@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -556,10 +557,11 @@ func (s *UnifiedStore) matchActiveProjectByPath(ctx context.Context, workspace s
 	for _, row := range rows {
 		register(row.rootPath, row.id)
 		var aliases []string
-		if json.Unmarshal([]byte(row.aliasesJSON), &aliases) == nil {
-			for _, alias := range aliases {
-				register(alias, row.id)
-			}
+		if err := json.Unmarshal([]byte(row.aliasesJSON), &aliases); err != nil {
+			return Project{}, fmt.Errorf("decode project aliases: %w", err)
+		}
+		for _, alias := range aliases {
+			register(alias, row.id)
 		}
 	}
 	for path := canon; filepath.IsAbs(path); path = filepath.Dir(path) {

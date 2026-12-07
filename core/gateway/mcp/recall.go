@@ -17,6 +17,7 @@ type authorizedScope = recall.AuthorizedScope
 func (s *Server) scopes(ctx context.Context, agent domain.Agent, selected projectSelector, allowEmpty bool) ([]recall.AuthorizedScope, error) {
 	unlock := s.lockRegistry()
 	defer unlock()
+	selected = selected.normalized()
 	var projects []domain.Project
 	explicit := !selected.empty()
 	if explicit {
@@ -52,6 +53,7 @@ type recallArgs struct {
 }
 
 func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs) (any, error) {
+	args.projectSelector = args.projectSelector.normalized()
 	if strings.TrimSpace(args.Query) == "" || args.Limit < 0 {
 		return nil, domain.ErrInvalidArgument
 	}

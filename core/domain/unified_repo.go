@@ -161,7 +161,7 @@ func checkProjectAliasConflict(ctx context.Context, db sqlReader, projectID stri
 		}
 		var aliases []string
 		if err := json.Unmarshal([]byte(row.aliasesJSON), &aliases); err != nil {
-			continue
+			return fmt.Errorf("decode project aliases: %w", err)
 		}
 		for _, alias := range aliases {
 			if canon := CanonicalWorkspacePath(alias); canon != "" {

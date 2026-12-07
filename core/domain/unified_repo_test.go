@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -405,4 +406,29 @@ func TestProjectAliasConflictAndCanonicalization(t *testing.T) {
 	must(t, s.UpsertProject(ctx, Project{
 		ID: "proj-rebound", DatasetID: "ds-rebound", Name: "Rebound", Aliases: []string{realDir},
 	}))
+}
+
+func TestProjectAliasesMalformedJSONFailsClosed(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+
+	base := t.TempDir()
+	otherDir := filepath.Join(base, "other")
+	must(t, os.MkdirAll(otherDir, 0o700))
+
+	// SQLite CHECK(json_type(aliases_json)='array') allows non-string array elements such as [123].
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO projects(dataset_id,id,kind,name,root_path,aliases_json,status,created_at,updated_at)
+		VALUES('ds-bad','proj-bad','project','Bad Aliases','','[123]','active','','')`))
+
+	if err := s.CheckProjectAliasConflict(ctx, "proj-new", []string{otherDir}); err == nil || !strings.Contains(err.Error(), "decode project aliases") {
+		t.Fatalf("CheckProjectAliasConflict with malformed aliases_json = %v, want decode project aliases error", err)
+	}
+	if err := s.UpsertProject(ctx, Project{
+		ID: "proj-new", DatasetID: "ds-new", Name: "New", Aliases: []string{otherDir},
+	}); err == nil || !strings.Contains(err.Error(), "decode project aliases") {
+		t.Fatalf("UpsertProject with malformed aliases_json = %v, want decode project aliases error", err)
+	}
+	if _, err := s.MatchProjectByPath(ctx, otherDir); err == nil || !strings.Contains(err.Error(), "decode project aliases") {
+		t.Fatalf("MatchProjectByPath with malformed aliases_json = %v, want decode project aliases error", err)
+	}
 }

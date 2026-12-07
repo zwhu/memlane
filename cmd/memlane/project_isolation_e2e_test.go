@@ -2180,7 +2180,7 @@ func loadReadOnlyActiveSnapshot(t *testing.T, dbPath, datasetID string) isoEvalP
 	t.Helper()
 	ctx := t.Context()
 	// Open strictly read-only so the live user DB is NEVER written or modified.
-	dsn := "file:" + url.PathEscape(dbPath) + "?mode=ro&_query_only=1"
+	dsn := "file:" + url.PathEscape(dbPath) + "?mode=ro&_pragma=query_only(1)"
 	dsn = strings.ReplaceAll(dsn, "%2F", "/")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -2570,7 +2570,7 @@ func TestProjectIsolationOfflineABEval(t *testing.T) {
 	ctx := t.Context()
 
 	// Discover the primary real memlane dataset_id strictly read-only.
-	dsn := "file:" + strings.ReplaceAll(url.PathEscape(sourceDB), "%2F", "/") + "?mode=ro&_query_only=1"
+	dsn := "file:" + strings.ReplaceAll(url.PathEscape(sourceDB), "%2F", "/") + "?mode=ro&_pragma=query_only(1)"
 	roDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatalf("open source DB read-only: %v", err)

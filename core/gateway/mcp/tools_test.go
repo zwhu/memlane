@@ -734,13 +734,14 @@ func TestMCPUnassociatedWorkspaceObservation(t *testing.T) {
 		for _, tc := range []struct {
 			name, selector string
 			wantErr        error
+			wantRPCCode    int
 			observe        bool
 		}{
-			{"unassociated path", fmt.Sprintf(`"project_id":"","project_path":%q`, workspacePath+" \t\n"), domain.ErrNotFound, true},
-			{"unknown ID", `"project_id":"missing"`, domain.ErrNotFound, false},
-			{"unknown ID with path", fmt.Sprintf(`"project_id":"missing","project_path":%q`, workspacePath), domain.ErrNotFound, false},
-			{"blank path", `"project_path":" \t\n "`, domain.ErrNotFound, false},
-			{"forbidden path", fmt.Sprintf(`"project_path":%q`, tool.forbiddenPath), domain.ErrForbidden, false},
+			{"unassociated path", fmt.Sprintf(`"project_id":"","project_path":%q`, workspacePath+" \t\n"), domain.ErrNotFound, 0, true},
+			{"unknown ID", `"project_id":"missing"`, domain.ErrNotFound, 0, false},
+			{"unknown ID with path", fmt.Sprintf(`"project_id":"missing","project_path":%q`, workspacePath), domain.ErrNotFound, 0, false},
+			{"blank path", `"project_path":" \t\n "`, domain.ErrInvalidArgument, -32602, false},
+			{"forbidden path", fmt.Sprintf(`"project_path":%q`, tool.forbiddenPath), domain.ErrForbidden, 0, false},
 		} {
 			t.Run(tool.name+"/"+tc.name, func(t *testing.T) {
 				sources = nil
@@ -748,7 +749,12 @@ func TestMCPUnassociatedWorkspaceObservation(t *testing.T) {
 				if result, err := tool.call(t.Context(), agent, json.RawMessage(args)); result != nil || !errors.Is(err, tc.wantErr) {
 					t.Fatalf("tool returned (%v, %v), want (nil, %v)", result, err, tc.wantErr)
 				}
-				if _, msg := callTool(t, h, tool.name, args); msg != "Access denied" {
+				if tc.wantRPCCode != 0 {
+					reply := rpc(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, tool.name, args))
+					if reply.Error == nil || reply.Error.Code != tc.wantRPCCode {
+						t.Fatalf("MCP reply = %+v, want error code %d", reply, tc.wantRPCCode)
+					}
+				} else if _, msg := callTool(t, h, tool.name, args); msg != "Access denied" {
 					t.Fatalf("MCP tool error = %q, want Access denied", msg)
 				}
 				var wantSources []string
@@ -1151,12 +1157,16 @@ func TestRecallStrictProjectScopingAndAllAuthorized(t *testing.T) {
 		t.Fatal("recall tool missing from tools/list")
 	}
 
-	// 2. Omitted project selector (with or without all_authorized=false) and contradictory selector + all_authorized=true fail closed before ACL/engine/audit.
+	// 2. Omitted or whitespace-only project selector (with or without all_authorized=false) and contradictory selector + all_authorized=true fail closed before ACL/engine/audit.
 	for i, args := range []string{
 		`{"query":"auth"}`,
 		`{"query":"auth","all_authorized":false}`,
 		`{"query":"auth","project_id":"","project_path":""}`,
+		`{"query":"auth","project_id":"   "}`,
+		`{"query":"auth","project_path":" \t "}`,
+		`{"query":"auth","project_id":"  ","project_path":"\t\n"}`,
 		`{"query":"auth","project_id":"write","all_authorized":true}`,
+		`{"query":"auth","project_id":" write ","all_authorized":true}`,
 		`{"query":"auth","project_path":"/tmp/mcp/write","all_authorized":true}`,
 		`{"query":"auth","project_id":"write","project_path":"/tmp/mcp/write","all_authorized":true}`,
 	} {
@@ -1202,9 +1212,12 @@ func TestRecallStrictProjectScopingAndAllAuthorized(t *testing.T) {
 		}
 	}
 
-	// 3. Explicit project_id and project_path stay strictly isolated to that single project (+ authorized common), never mixing in the other authorized project.
+	// 3. Explicit project_id and project_path (including padded whitespace) stay strictly isolated to that single project (+ authorized common), never mixing in the other authorized project.
 	runScoped(`{"project_id":"write","query":"auth"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"})
+	runScoped(`{"project_id":" write ","query":"auth"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"})
+	runScoped(`{"project_id":"write","project_path":"   ","query":"auth"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"})
 	runScoped(`{"project_path":"/tmp/mcp/write/nested/dir","query":"auth"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"})
+	runScoped(`{"project_path":" /tmp/mcp/write/nested/dir ","query":"auth"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"})
 	runScoped(`{"project_id":"read","query":"auth"}`, []string{"read-dataset", "common-dataset"}, []string{"read-doc", "common-doc"})
 
 	// 4. Explicit all_authorized=true searches across authorized projects (+ common), while still excluding unauthorized (none) and protected (ml-user-profiles).

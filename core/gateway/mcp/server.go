@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -130,10 +129,11 @@ func (s *Server) SetRegistryLocker(locker sync.Locker) {
 }
 
 func (s *Server) observeUnassociatedWorkspace(ctx context.Context, agent domain.Agent, sel projectSelector, err error, source string) {
+	sel = sel.normalized()
 	if !errors.Is(err, domain.ErrNotFound) || sel.ProjectID != "" {
 		return
 	}
-	workspacePath := strings.TrimSpace(sel.ProjectPath)
+	workspacePath := sel.ProjectPath
 	if workspacePath == "" {
 		return
 	}
