@@ -43,7 +43,7 @@ func DiscoverHostWorkspacesForProfiles(ctx context.Context, opts DiscoveryOption
 		kinds = AllowedKinds()
 	}
 
-	filter := newWorkspacePathFilter(opts.Home)
+	filter := NewWorkspacePathFilter(opts.Home)
 	workspaces := make(map[string]HostWorkspace)
 	for _, kind := range kinds {
 		if ctx.Err() != nil {
@@ -446,14 +446,27 @@ func workspaceURIPath(raw string) string {
 	return path
 }
 
-type workspacePathFilter struct {
+// WorkspacePathFilter filters candidate workspace directories using the same
+// host-internal, system, credential, and temporary-directory exclusions as
+// local host workspace discovery.
+type WorkspacePathFilter struct {
 	home, temp   []string
 	homeExcluded [][3]string
 	homeInTemp   bool
 }
 
-func newWorkspacePathFilter(home string) workspacePathFilter {
-	filter := workspacePathFilter{home: workspacePathAliases(home)}
+// NewWorkspacePathFilter constructs a WorkspacePathFilter rooted at home.
+// When home is empty, os.UserHomeDir is used.
+func NewWorkspacePathFilter(home string) WorkspacePathFilter {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	return newWorkspacePathFilter(home)
+}
+
+func newWorkspacePathFilter(home string) WorkspacePathFilter {
+	filter := WorkspacePathFilter{home: workspacePathAliases(home)}
 	for _, path := range []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders", os.TempDir()} {
 		filter.temp = append(filter.temp, workspacePathAliases(path)...)
 	}
@@ -464,6 +477,24 @@ func newWorkspacePathFilter(home string) workspacePathFilter {
 		})
 	}
 	return filter
+}
+
+// AllowsDirectory reports whether raw is an existing absolute directory that
+// passes the filter's host-internal, system, credential, and temp exclusions.
+func (filter WorkspacePathFilter) AllowsDirectory(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if !filepath.IsAbs(raw) || strings.IndexByte(raw, 0) >= 0 {
+		return false
+	}
+	_, ok := filter.allowedDirectory(filepath.Clean(raw))
+	return ok
+}
+
+// ResolveWorkspace validates raw against the filter and, when it sits inside a
+// Git repository, climbs to the enclosing repository root while re-checking the
+// root against the same exclusions.
+func (filter WorkspacePathFilter) ResolveWorkspace(raw string) (path, canonical string, ok bool) {
+	return filter.workspace(raw)
 }
 
 func workspacePathAliases(path string) []string {
@@ -507,7 +538,7 @@ func workspaceUnderAny(path string, roots []string) bool {
 	})
 }
 
-func (filter workspacePathFilter) workspace(raw string) (path, canonical string, ok bool) {
+func (filter WorkspacePathFilter) workspace(raw string) (path, canonical string, ok bool) {
 	raw = strings.TrimSpace(raw)
 	if !filepath.IsAbs(raw) || strings.IndexByte(raw, 0) >= 0 {
 		return "", "", false
@@ -545,7 +576,7 @@ func sameWorkspaceDirectory(a, b string) bool {
 	return err == nil && os.SameFile(first, second)
 }
 
-func (filter workspacePathFilter) allowedDirectory(path string) (string, bool) {
+func (filter WorkspacePathFilter) allowedDirectory(path string) (string, bool) {
 	if !isDirectory(path) {
 		return "", false
 	}
@@ -564,7 +595,7 @@ var workspaceSystemRoots = []string{
 	"/dev", "/proc", "/sys", "/opt/homebrew",
 }
 
-func (filter workspacePathFilter) excluded(path string) bool {
+func (filter WorkspacePathFilter) excluded(path string) bool {
 	if path == string(filepath.Separator) {
 		return true
 	}
@@ -605,7 +636,7 @@ func (filter workspacePathFilter) excluded(path string) bool {
 	return false
 }
 
-func (filter workspacePathFilter) repoRoot(path string) string {
+func (filter WorkspacePathFilter) repoRoot(path string) string {
 	for {
 		parent := filepath.Dir(path)
 		if parent == path || slices.ContainsFunc(filter.home, func(home string) bool {

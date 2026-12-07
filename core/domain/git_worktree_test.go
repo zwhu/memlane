@@ -412,3 +412,97 @@ func TestNestedGitWorktreeBoundaryRouting(t *testing.T) {
 		t.Fatalf("explicitly registered nested worktree = (%q, %v), want proj-nested-wt", p.ID, err)
 	}
 }
+
+func TestIsBrokenGitWorktree(t *testing.T) {
+	mainRepo, wtDir := setupTestGitRepoWithWorktree(t)
+
+	// 1. Active linked worktree, normal main repo, and plain directory are NOT broken.
+	plainDir := filepath.Join(t.TempDir(), "plain-project")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		wtDir,
+		filepath.Join(wtDir, "packages", "api", "src"),
+		mainRepo,
+		filepath.Join(mainRepo, "packages", "api"),
+		plainDir,
+	} {
+		if IsBrokenGitWorktree(path) {
+			t.Errorf("IsBrokenGitWorktree(%q) = true, want false", path)
+		}
+	}
+
+	// 2. Valid git submodule (.git file -> existing ../../.git/modules/submod) is NOT broken.
+	submodDir := filepath.Join(mainRepo, "deps", "submod")
+	submodSub := filepath.Join(submodDir, "src")
+	submodMeta := filepath.Join(mainRepo, ".git", "modules", "submod")
+	for _, d := range []string{submodSub, submodMeta} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(submodDir, ".git"), []byte("gitdir: ../../.git/modules/submod\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(submodMeta, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{submodDir, submodSub} {
+		if IsBrokenGitWorktree(path) {
+			t.Errorf("valid git submodule IsBrokenGitWorktree(%q) = true, want false", path)
+		}
+	}
+
+	// 3. Forged/copied .git pointing to existing mainRepo/.git/worktrees/<name> (handshake fails) IS broken.
+	realDotGit, err := os.ReadFile(filepath.Join(wtDir, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedDir := filepath.Join(t.TempDir(), "forged-or-moved-wt")
+	forgedSub := filepath.Join(forgedDir, "pkg")
+	if err := os.MkdirAll(forgedSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(forgedDir, ".git"), realDotGit, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{forgedDir, forgedSub} {
+		if !IsBrokenGitWorktree(path) {
+			t.Errorf("forged/moved worktree IsBrokenGitWorktree(%q) = false, want true", path)
+		}
+	}
+
+	// 4. Pruned / orphaned worktree (.git points to deleted .git/worktrees/<name>) IS broken.
+	realGitDir := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(realDotGit)), "gitdir:"))
+	if err := os.RemoveAll(realGitDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{wtDir, filepath.Join(wtDir, "packages", "api", "src")} {
+		if !IsBrokenGitWorktree(path) {
+			t.Errorf("pruned/orphaned worktree IsBrokenGitWorktree(%q) = false, want true", path)
+		}
+	}
+
+	// 5. Dangling non-worktree gitdir target and empty gitdir pointer ARE broken.
+	danglingDir := filepath.Join(t.TempDir(), "dangling-gitdir")
+	if err := os.MkdirAll(danglingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(danglingDir, ".git"), []byte("gitdir: /nonexistent/path/.git/modules/deleted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !IsBrokenGitWorktree(danglingDir) {
+		t.Errorf("dangling gitdir IsBrokenGitWorktree(%q) = false, want true", danglingDir)
+	}
+	emptyGitDir := filepath.Join(t.TempDir(), "empty-gitdir")
+	if err := os.MkdirAll(emptyGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyGitDir, ".git"), []byte("gitdir:   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !IsBrokenGitWorktree(emptyGitDir) {
+		t.Errorf("empty gitdir IsBrokenGitWorktree(%q) = false, want true", emptyGitDir)
+	}
+}

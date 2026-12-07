@@ -741,3 +741,45 @@ func TestDiscoverHostWorkspacesSkipsOversizedWholeFileSources(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkspacePathFilterExportedHelpers(t *testing.T) {
+	home := t.TempDir()
+	filter := NewWorkspacePathFilter(home)
+
+	normalRepo := workspaceTestDir(t, filepath.Join(home, "work", "service"))
+	workspaceTestDir(t, filepath.Join(normalRepo, ".git"))
+	normalSubdir := workspaceTestDir(t, filepath.Join(normalRepo, "cmd", "api"))
+	plainDir := workspaceTestDir(t, filepath.Join(home, "notes"))
+	externalTemp := t.TempDir()
+
+	if !filter.AllowsDirectory(normalRepo) || !filter.AllowsDirectory(normalSubdir) || !filter.AllowsDirectory(plainDir) {
+		t.Fatalf("expected normal directories inside home to be allowed")
+	}
+	if resolved, _, ok := filter.ResolveWorkspace(normalSubdir); !ok || resolved != normalRepo {
+		t.Fatalf("ResolveWorkspace(normalSubdir) = (%q, %v), want (%q, true)", resolved, ok, normalRepo)
+	}
+	if resolved, _, ok := filter.ResolveWorkspace(plainDir); !ok || resolved != plainDir {
+		t.Fatalf("ResolveWorkspace(plainDir) = (%q, %v), want (%q, true)", resolved, ok, plainDir)
+	}
+
+	excludedDirs := []string{
+		"", "relative/path", "/", home, externalTemp,
+		workspaceTestDir(t, filepath.Join(home, ".gemini", "antigravity", "worktrees", "run-1", "swarm-clone")),
+		workspaceTestDir(t, filepath.Join(home, ".gemini", "antigravity", "worktrees", "run-2", "empty-shell", ".local")),
+		workspaceTestDir(t, filepath.Join(home, "work", "service", ".worktrees", "wt-1")),
+		workspaceTestDir(t, filepath.Join(home, "worktrees", "wt-2")),
+		workspaceTestDir(t, filepath.Join(home, ".codex", "sessions")),
+		workspaceTestDir(t, filepath.Join(home, ".claude", "worktrees", "wt-3")),
+		workspaceTestDir(t, filepath.Join(home, ".cache", "repo")),
+		workspaceTestDir(t, filepath.Join(home, ".local", "share", "repo")),
+		workspaceTestDir(t, filepath.Join(home, "work", "service", "node_modules", "pkg")),
+	}
+	for _, dir := range excludedDirs {
+		if filter.AllowsDirectory(dir) {
+			t.Errorf("AllowsDirectory(%q) = true, want false", dir)
+		}
+		if resolved, _, ok := filter.ResolveWorkspace(dir); ok {
+			t.Errorf("ResolveWorkspace(%q) = (%q, true), want false", dir, resolved)
+		}
+	}
+}

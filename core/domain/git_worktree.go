@@ -22,6 +22,89 @@ func ResolveGitWorktreeMainPath(rawPath string) (mappedMainPath string, mainRepo
 	return mappedMainPath, mainRepoRoot, ok
 }
 
+// IsBrokenGitWorktree reports whether rawPath sits inside a directory whose
+// nearest enclosing .git regular file declares a gitdir pointer that cannot
+// resolve as an active linked worktree — either because the gitdir target does
+// not exist (pruned or deleted worktree) or because it points into a
+// .git/worktrees/* metadata tree without passing ResolveGitWorktreeMainPath
+// (orphaned, moved, or forged worktree).
+//
+// Active linked worktrees, normal repositories (.git directories), non-git
+// directories, and valid git submodules (whose .git file points to an existing
+// .git/modules/* directory) all return false.
+func IsBrokenGitWorktree(rawPath string) bool {
+	canon := CanonicalWorkspacePath(rawPath)
+	if canon == "" {
+		return false
+	}
+
+	var wtRoot, wtDotGit string
+	for dir := canon; ; dir = filepath.Dir(dir) {
+		dotGit := filepath.Join(dir, ".git")
+		info, err := os.Lstat(dotGit)
+		if err == nil {
+			if info.IsDir() || !info.Mode().IsRegular() {
+				return false
+			}
+			wtRoot = dir
+			wtDotGit = dotGit
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+	}
+
+	rawDotGit, _, ok := readRegularGitMetaFile(wtDotGit)
+	if !ok {
+		return false
+	}
+	dotGitLine := strings.TrimSpace(rawDotGit)
+	if !strings.HasPrefix(dotGitLine, "gitdir:") || strings.ContainsAny(dotGitLine, "\r\n") {
+		return false
+	}
+	gitDirRaw := strings.TrimSpace(strings.TrimPrefix(dotGitLine, "gitdir:"))
+	if gitDirRaw == "" {
+		return true
+	}
+	if !filepath.IsAbs(gitDirRaw) {
+		gitDirRaw = filepath.Join(wtRoot, gitDirRaw)
+	}
+	gitDirClean := filepath.Clean(gitDirRaw)
+
+	// Valid active linked worktrees pass the bidirectional handshake and are not broken.
+	if _, _, _, valid := resolveGitWorktree(wtRoot); valid {
+		return false
+	}
+
+	// Dangling gitdir target (e.g. pruned worktree or deleted main repository).
+	info, err := os.Stat(gitDirClean)
+	if err != nil || !info.IsDir() {
+		return true
+	}
+
+	// Target exists inside .git/worktrees/* but failed the bidirectional handshake
+	// (e.g. orphaned, moved, copied, corrupted, or forged worktree).
+	if isGitWorktreesMetaPath(gitDirClean) {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(gitDirClean); err == nil && isGitWorktreesMetaPath(resolved) {
+		return true
+	}
+	return false
+}
+
+func isGitWorktreesMetaPath(path string) bool {
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(path)), "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if strings.EqualFold(parts[i], ".git") && strings.EqualFold(parts[i+1], "worktrees") {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveGitWorktree(rawPath string) (mappedMainPath, mainRepoRoot, wtRootCanon string, ok bool) {
 	canon := CanonicalWorkspacePath(rawPath)
 	if canon == "" {

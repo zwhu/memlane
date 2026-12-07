@@ -18,6 +18,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/mcp"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 type mcpFastPathEngine struct {
@@ -309,6 +310,7 @@ func TestMCPRememberUncoveredDocumentStaysUnconfirmedAcrossReplay(t *testing.T) 
 func TestMCPUnassociatedWorkspacesReachGatewayDiscovery(t *testing.T) {
 	const agentID = "workspace-test-agent"
 	const token = "mcp-workspace-test-agent-token"
+	root := t.TempDir()
 	var mcpServer *mcp.Server
 	srv, store, _ := testServer(t, func(cfg *Config) {
 		var err error
@@ -316,13 +318,13 @@ func TestMCPUnassociatedWorkspacesReachGatewayDiscovery(t *testing.T) {
 		must(t, err)
 		cfg.AgentTokens[agentID] = token
 		cfg.MCPHandler = mcpServer.Handler()
+		cfg.DiscoveryOptions = agents.DiscoveryOptions{Home: root}
 	})
 	mcpServer.SetRememberService(srv.MCPRememberService())
 	mcpServer.SetRegistryLocker(srv.RegistryLocker())
 	mcpServer.SetUnassociatedWorkspaceObserver(srv.ObserveUnassociatedWorkspace)
 	must(t, store.UpsertAgent(t.Context(), domain.Agent{ID: agentID, Name: "Workspace test Codex", Kind: "codex"}))
 
-	root := t.TempDir()
 	repo := filepath.Join(root, "recall-repo")
 	subdir := filepath.Join(repo, "pkg", "worker")
 	rememberPath := filepath.Join(root, "remember-workspace")

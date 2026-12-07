@@ -20,6 +20,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 func TestDiscoveredWorkspaceOneClickAddFlow(t *testing.T) {
@@ -51,10 +52,11 @@ func TestDiscoveredWorkspaceOneClickAddFlow(t *testing.T) {
 	check(os.MkdirAll(subDir, 0o755))
 
 	srv, err := gateway.NewServer(gateway.Config{
-		Store:           store,
-		Engine:          &zeroDirectStubEngine{},
-		ManagementToken: mgmtToken,
-		AgentTokens:     map[string]string{"e2e-codex-agent": agentToken},
+		Store:            store,
+		Engine:           &zeroDirectStubEngine{},
+		ManagementToken:  mgmtToken,
+		AgentTokens:      map[string]string{"e2e-codex-agent": agentToken},
+		DiscoveryOptions: agents.DiscoveryOptions{Home: base},
 	})
 	check(err)
 
@@ -416,6 +418,7 @@ func TestDiscoveredWorkspaceMixedSectionsAndHostHistoryAdd(t *testing.T) {
 
 	srv, err := gateway.NewServer(gateway.Config{
 		Store: store, Engine: wireEngine{}, ManagementToken: mgmtToken,
+		DiscoveryOptions: agents.DiscoveryOptions{Home: base},
 	})
 	check(err)
 	a := New(Config{ProjectControl: &ProjectControlConfig{

@@ -21,8 +21,10 @@ import (
 
 func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
 	const customToken = "custom-discovered-workspace-token"
+	root := t.TempDir()
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.AgentTokens["e2e-codex-agent"] = customToken
+		cfg.DiscoveryOptions = agents.DiscoveryOptions{Home: root}
 	})
 	ctx := t.Context()
 
@@ -31,7 +33,6 @@ func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
 		ID: "e2e-codex-agent", Kind: "codex", Name: "E2E Codex Agent",
 	}))
 
-	root := t.TempDir()
 	gitRepo := filepath.Join(root, "alpha-service")
 	gitSubdir := filepath.Join(gitRepo, "cmd", "api")
 	plainProj := filepath.Join(root, "beta-notes")
@@ -132,10 +133,14 @@ func awaitDiscoveredWorkspaceTestResult[T any](t *testing.T, ch <-chan T) T {
 }
 
 func TestObserveUnassociatedWorkspaceSerializesWithProjectLink(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	ctx := t.Context()
-	path, err := filepath.EvalSymlinks(t.TempDir())
+	home, err := filepath.EvalSymlinks(t.TempDir())
 	must(t, err)
+	path := filepath.Join(home, "workspace")
+	must(t, os.MkdirAll(path, 0o700))
+	s, store, _ := testServer(t, func(cfg *Config) {
+		cfg.DiscoveryOptions = agents.DiscoveryOptions{Home: home}
+	})
+	ctx := t.Context()
 	agent, err := store.GetAgent(ctx, "agent")
 	must(t, err)
 	s.ObserveUnassociatedWorkspace(ctx, agent, path, "mcp_remember")
@@ -293,7 +298,8 @@ func TestDiscoveredWorkspacesHostHistoryLimits(t *testing.T) {
 				cfg.DiscoverHostWorkspaces = true
 				cfg.DiscoveryOptions = opts
 			})
-			root := t.TempDir()
+			root := filepath.Join(home, fmt.Sprintf("pending-batch-%d", tc.pending))
+			must(t, os.MkdirAll(root, 0o700))
 			for i := range tc.pending {
 				path := filepath.Join(root, fmt.Sprintf("pending-%02d", i))
 				must(t, os.Mkdir(path, 0o700))

@@ -28,31 +28,17 @@ type discoveredWorkspaceView struct {
 	SeenCount  int    `json:"seen_count"`
 }
 
-func newTrivialWorkspaceChecker() func(string) bool {
-	homeDir, _ := os.UserHomeDir()
-	var homeClean, homeResolved string
-	if homeDir != "" {
-		homeClean = filepath.Clean(homeDir)
-		if resolved, err := filepath.EvalSymlinks(homeClean); err == nil {
-			homeResolved = filepath.Clean(resolved)
-		}
+func (s *Server) workspaceHome() string {
+	if home := strings.TrimSpace(s.cfg.DiscoveryOptions.Home); home != "" {
+		return filepath.Clean(home)
 	}
-	isRoot := func(path, home string) bool {
-		return path == home || path == string(os.PathSeparator) || filepath.Dir(path) == path
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Clean(home)
 	}
-	return func(path string) bool {
-		clean := filepath.Clean(path)
-		if isRoot(clean, homeClean) {
-			return true
-		}
-		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-			return isRoot(filepath.Clean(resolved), homeResolved)
-		}
-		return false
-	}
+	return ""
 }
 
-func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
+func resolveDiscoverableWorkspace(rawPath string, filter agents.WorkspacePathFilter) (string, bool) {
 	rawPath = strings.TrimSpace(rawPath)
 	if rawPath == "" || !filepath.IsAbs(rawPath) || strings.ContainsRune(rawPath, 0) {
 		return "", false
@@ -62,23 +48,24 @@ func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
 	if err != nil || !info.IsDir() {
 		return "", false
 	}
-	isTrivial := newTrivialWorkspaceChecker()
-	// Prefer the enclosing repository or worktree. Stop before home or a filesystem root.
-	for dir := clean; ; dir = filepath.Dir(dir) {
-		if isTrivial(dir) {
-			if dir == clean {
-				return "", false
-			}
-			break
+	// Step 1: resolve active linked worktrees to their durable main repository
+	// root before applying path exclusions so an active worktree under
+	// ~/.gemini/antigravity/worktrees/ or .worktrees/ still maps to its main repo.
+	if _, mainRoot, ok := domain.ResolveGitWorktreeMainPath(clean); ok {
+		if domain.IsBrokenGitWorktree(mainRoot) || !filter.AllowsDirectory(mainRoot) {
+			return "", false
 		}
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			if _, mainRoot, ok := domain.ResolveGitWorktreeMainPath(dir); ok && !isTrivial(mainRoot) {
-				return mainRoot, true
-			}
-			return dir, true
-		}
+		return mainRoot, true
 	}
-	return clean, true
+	// Step 2: reject broken/dangling worktrees and host-internal/excluded paths.
+	if domain.IsBrokenGitWorktree(clean) {
+		return "", false
+	}
+	resolved, _, ok := filter.ResolveWorkspace(clean)
+	if !ok || domain.IsBrokenGitWorktree(resolved) {
+		return "", false
+	}
+	return resolved, true
 }
 
 func (s *Server) ObserveUnassociatedWorkspace(ctx context.Context, agent domain.Agent, workspacePath, source string) {
@@ -92,7 +79,7 @@ func (s *Server) observeUnassociatedWorkspace(ctx context.Context, scope hookSco
 	if strings.TrimSpace(scope.ProjectID) != "" || strings.TrimSpace(scope.Workspace) == "" {
 		return
 	}
-	workspace, ok := resolveDiscoverableWorkspace(scope.Workspace)
+	workspace, ok := resolveDiscoverableWorkspace(scope.Workspace, agents.NewWorkspacePathFilter(s.workspaceHome()))
 	if !ok {
 		return
 	}
@@ -235,12 +222,7 @@ func (s *Server) scanHostWorkspaceHistory(ctx context.Context, extraProfiles map
 		return nil
 	}
 	opts := s.cfg.DiscoveryOptions
-	if opts.Home == "" {
-		opts.Home, _ = os.UserHomeDir()
-	}
-	if opts.Home != "" {
-		opts.Home = filepath.Clean(opts.Home)
-	}
+	opts.Home = s.workspaceHome()
 	kinds := agents.AllowedKinds()
 	if len(opts.Kinds) > 0 {
 		kinds = agents.NormalizeKinds(opts.Kinds)
@@ -320,10 +302,14 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
+	pathFilter := agents.NewWorkspacePathFilter(s.workspaceHome())
 	seen := make(map[string]struct{}, len(rows))
 	var seenIdentities agents.FileIdentitySet
 	include := func(cleanPath string) bool {
 		if !filepath.IsAbs(cleanPath) || ctx.Err() != nil {
+			return false
+		}
+		if domain.IsBrokenGitWorktree(cleanPath) || !pathFilter.AllowsDirectory(cleanPath) {
 			return false
 		}
 		info, err := os.Stat(cleanPath)
@@ -348,25 +334,30 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 		seen[dedupKey] = struct{}{}
 		return true
 	}
-	isTrivial := newTrivialWorkspaceChecker()
 	out := make([]discoveredWorkspaceView, 0, len(rows))
 	add := func(view discoveredWorkspaceView) bool {
-		origClean := filepath.Clean(view.Path)
+		trimmedPath := strings.TrimSpace(view.Path)
+		if trimmedPath == "" {
+			return false
+		}
+		origClean := filepath.Clean(trimmedPath)
 		if !filepath.IsAbs(origClean) || pathCoveredByAliases(origClean, &managedAliases) {
 			return false
 		}
 		view.Path = origClean
+		// Step 1: resolve active linked worktrees to their durable main repository
+		// root before applying broken-worktree and path-exclusion checks.
 		if mapped, mainRoot, ok := domain.ResolveGitWorktreeMainPath(origClean); ok {
 			if pathCoveredByAliases(mapped, &managedAliases) || pathCoveredByAliases(mainRoot, &managedAliases) {
 				return false
 			}
-			if !isTrivial(mainRoot) {
-				view.Path = mainRoot
-				if trimmed := strings.TrimSpace(view.Name); trimmed == "" || trimmed == filepath.Base(origClean) {
-					view.Name = filepath.Base(mainRoot)
-				}
+			view.Path = mainRoot
+			if trimmed := strings.TrimSpace(view.Name); trimmed == "" || trimmed == filepath.Base(origClean) {
+				view.Name = filepath.Base(mainRoot)
 			}
 		}
+		// Step 2: reject broken worktrees, excluded/host-internal paths,
+		// missing/managed paths, and duplicates.
 		if !include(view.Path) {
 			return false
 		}
