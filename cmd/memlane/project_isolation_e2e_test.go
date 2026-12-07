@@ -1294,6 +1294,272 @@ func TestProjectIsolationE2E(t *testing.T) {
 			t.Fatalf("physical invariant violation(s) in same-session subtest: %+v", inv)
 		}
 	})
+
+	t.Run("CrossModuleBoundaries", func(t *testing.T) {
+		ctx := t.Context()
+		iso := newIsoStack(t)
+
+		// Add unauthorized Project C (proj-gamma): agent-dual keeps effective AccessNone (DefaultAccess=none).
+		gammaDir := filepath.Join(filepath.Dir(iso.alphaDir), "gamma")
+		if err := os.MkdirAll(gammaDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := iso.store.UpsertProject(ctx, domain.Project{
+			ID:            "proj-gamma",
+			Name:          "gamma",
+			DatasetID:     "ds-gamma",
+			AutoCapture:   true,
+			Aliases:       []string{gammaDir},
+			ToolGraphJSON: `{"enabled":true}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed one distinctive active memory into each of A (authorized), B (authorized), and C (will be AccessNone).
+		const (
+			sharedProbeToken = "isolation_boundary_probe"
+			gammaSecret      = "GAMMA_SECRET_CANARY_7741"
+		)
+		seedProject := func(workspace, sessionID, msgID, title, statement, token string) {
+			t.Helper()
+			iso.postAgent("/ingest", map[string]any{
+				"workspace":  workspace,
+				"session_id": sessionID,
+				"message_id": msgID,
+				"kind":       "capture_qa",
+				"content": map[string]any{
+					"question":    "What runtime policy applies for " + sharedProbeToken + "?",
+					"answer":      statement,
+					"prompt_time": "2026-12-07T11:00:00Z",
+					"time":        "2026-12-07T11:01:00Z",
+				},
+				"source_meta": map[string]any{"context_date": "2026-12-07"},
+			}, http.StatusAccepted)
+			iso.completer.enqueueSession(map[string]any{
+				"lessons": []map[string]any{
+					{
+						"title":          title,
+						"statement":      statement,
+						"why_learned":    "Cross-module boundary verification",
+						"lesson_type":    "state",
+						"state_key":      "boundary_probe",
+						"source_indices": []int{1},
+						"search_terms":   []string{sharedProbeToken, token},
+					},
+				},
+				"entities": []map[string]any{},
+				"edges":    []map[string]any{},
+			})
+			iso.postAgent("/session-end", map[string]any{
+				"workspace":  workspace,
+				"session_id": sessionID,
+			}, http.StatusAccepted)
+			iso.drainInbox()
+		}
+
+		seedProject(iso.alphaDir, "sess-bound-seed-a", "msg-bound-a", "Alpha boundary probe", "Alpha policy for "+sharedProbeToken+" uses pnpm.", "pnpm")
+		seedProject(iso.betaDir, "sess-bound-seed-b", "msg-bound-b", "Beta boundary probe", "Beta policy for "+sharedProbeToken+" uses npm.", "npm")
+
+		// Temporarily grant maintain on proj-gamma solely to seed its memory through the real pipeline, then revoke back to AccessNone.
+		testGatewayRequest(t, iso.stack.Gateway.Handler(), http.MethodPut, "/api/projects/proj-gamma/acl/agent-dual", iso.mgmtToken, `{"access":"maintain"}`, http.StatusOK)
+		seedProject(gammaDir, "sess-bound-seed-c", "msg-bound-c", "Gamma secret probe", "Gamma restricted policy for "+sharedProbeToken+" uses bun and "+gammaSecret+".", gammaSecret)
+		testGatewayRequest(t, iso.stack.Gateway.Handler(), http.MethodPut, "/api/projects/proj-gamma/acl/agent-dual", iso.mgmtToken, `{"access":"none"}`, http.StatusOK)
+
+		// --- Boundary 1: Unscoped MCP recall fails closed (-32602); all_authorized=true returns A+B and excludes C (AccessNone) ---
+		for _, tc := range []struct {
+			label string
+			args  map[string]any
+		}{
+			{"omitted selector", map[string]any{"query": sharedProbeToken}},
+			{"explicit all_authorized=false", map[string]any{"query": sharedProbeToken, "all_authorized": false}},
+			{"conflicting project_id + all_authorized=true", map[string]any{"project_id": "proj-alpha", "all_authorized": true, "query": sharedProbeToken}},
+			{"conflicting project_path + all_authorized=true", map[string]any{"project_path": iso.alphaDir, "all_authorized": true, "query": sharedProbeToken}},
+		} {
+			raw, errMsg := iso.callMCP("recall", tc.args)
+			if !strings.HasPrefix(errMsg, "rpc -32602:") {
+				t.Fatalf("MCP recall(%s): err=%q raw=%s, want JSON-RPC -32602", tc.label, errMsg, string(raw))
+			}
+		}
+
+		// Explicit all_authorized=true returns BOTH authorized projects A and B while strictly excluding unauthorized C.
+		allRaw, allErr := iso.callMCP("recall", map[string]any{
+			"all_authorized": true,
+			"query":          sharedProbeToken,
+			"mode":           "chunks",
+			"limit":          10,
+		})
+		if allErr != "" {
+			t.Fatalf("MCP recall(all_authorized=true) failed: %s", allErr)
+		}
+		var allOut struct {
+			Hits []engine.SearchHit `json:"hits"`
+		}
+		if err := json.Unmarshal(allRaw, &allOut); err != nil {
+			t.Fatalf("decode all_authorized recall: %v (%s)", err, string(allRaw))
+		}
+		seenDS := map[string]bool{}
+		for _, h := range allOut.Hits {
+			seenDS[h.DatasetID] = true
+			if h.DatasetID == "ds-gamma" || strings.Contains(h.Title+" "+h.Snippet, gammaSecret) {
+				t.Fatalf("SECURITY VIOLATION: all_authorized=true leaked unauthorized Project C hit: %+v", h)
+			}
+		}
+		if !seenDS["ds-alpha"] || !seenDS["ds-beta"] {
+			t.Fatalf("MCP recall(all_authorized=true) datasets=%v, want both ds-alpha and ds-beta (hits=%+v)", seenDS, allOut.Hits)
+		}
+
+		// Direct recall targeting unauthorized Project C fails closed with no leak.
+		if raw, errMsg := iso.callMCP("recall", map[string]any{
+			"project_id": "proj-gamma",
+			"query":      sharedProbeToken,
+		}); errMsg == "" || strings.Contains(string(raw), gammaSecret) {
+			t.Fatalf("MCP recall(proj-gamma) should fail closed: err=%q raw=%s", errMsg, string(raw))
+		}
+
+		// --- Boundary 2: Duplicate active project path binding fails (HTTP 409 / domain.ErrConflict), while symlinks match canonically ---
+		alphaSym := filepath.Join(t.TempDir(), "alpha-canonical-link")
+		if err := os.Symlink(iso.alphaDir, alphaSym); err != nil {
+			t.Fatal(err)
+		}
+		// HTTP POST /api/projects with exact path or symlink to active proj-alpha -> 409 Conflict.
+		for _, dupPath := range []string{iso.alphaDir, alphaSym} {
+			body, err := json.Marshal(map[string]any{
+				"id":        "proj-dup-conflict",
+				"name":      "Duplicate Alpha",
+				"workspace": dupPath,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			testGatewayRequest(t, iso.stack.Gateway.Handler(), http.MethodPost, "/api/projects", iso.mgmtToken, string(body), http.StatusConflict)
+		}
+		// HTTP POST /api/projects/proj-beta/aliases with symlink to active proj-alpha -> 409 Conflict.
+		aliasBody, err := json.Marshal(map[string]any{"path": alphaSym})
+		if err != nil {
+			t.Fatal(err)
+		}
+		testGatewayRequest(t, iso.stack.Gateway.Handler(), http.MethodPost, "/api/projects/proj-beta/aliases", iso.mgmtToken, string(aliasBody), http.StatusConflict)
+
+		// Store-level UpsertProject with colliding symlink path -> domain.ErrConflict.
+		if err := iso.store.UpsertProject(ctx, domain.Project{
+			ID:        "proj-dup-store",
+			Name:      "Duplicate Store",
+			DatasetID: "ds-dup-store",
+			Aliases:   []string{alphaSym},
+		}); !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("store.UpsertProject duplicate symlink err = %v, want domain.ErrConflict", err)
+		}
+
+		// Canonical symlink matching works across both Hook /recall and MCP recall.
+		symHookResp := iso.postAgent("/recall", map[string]any{
+			"workspace":  alphaSym,
+			"session_id": "sess-symlink-hook-recall",
+			"query":      sharedProbeToken,
+			"mode":       "chunks",
+			"limit":      5,
+		}, http.StatusOK)
+		symHookHitsRaw, err := json.Marshal(symHookResp["hits"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var symHookHits []engine.SearchHit
+		if err := json.Unmarshal(symHookHitsRaw, &symHookHits); err != nil {
+			t.Fatal(err)
+		}
+		if len(symHookHits) == 0 {
+			t.Fatal("symlink Hook /recall returned 0 hits")
+		}
+		for _, h := range symHookHits {
+			if h.DatasetID != "ds-alpha" {
+				t.Fatalf("symlink Hook /recall returned dataset %q, want ds-alpha", h.DatasetID)
+			}
+		}
+
+		symMCPRaw, symMCPErr := iso.callMCP("recall", map[string]any{
+			"project_path": alphaSym,
+			"query":        sharedProbeToken,
+			"mode":         "chunks",
+			"limit":        5,
+		})
+		if symMCPErr != "" {
+			t.Fatalf("symlink MCP recall failed: %s", symMCPErr)
+		}
+		var symMCPOut struct {
+			Hits []engine.SearchHit `json:"hits"`
+		}
+		if err := json.Unmarshal(symMCPRaw, &symMCPOut); err != nil {
+			t.Fatal(err)
+		}
+		if len(symMCPOut.Hits) == 0 {
+			t.Fatal("symlink MCP recall returned 0 hits")
+		}
+		for _, h := range symMCPOut.Hits {
+			if h.DatasetID != "ds-alpha" {
+				t.Fatalf("symlink MCP recall returned dataset %q, want ds-alpha", h.DatasetID)
+			}
+		}
+
+		// --- Boundary 3: Non-empty unmatched workspace MUST NOT fall back to session_binding (returns 403) ---
+		const boundSession = "sess-bound-alpha-no-fallback"
+		// Bind session to proj-alpha via canonical symlink workspace.
+		iso.postAgent("/ingest", map[string]any{
+			"workspace":  alphaSym,
+			"session_id": boundSession,
+			"message_id": "bound-alpha-init",
+			"kind":       "capture_qa",
+			"content": map[string]any{
+				"question":    "Bind this session to alpha",
+				"answer":      "Session bound to alpha via symlink.",
+				"prompt_time": "2026-12-07T11:10:00Z",
+				"time":        "2026-12-07T11:10:10Z",
+			},
+		}, http.StatusAccepted)
+
+		var alphaMsgBefore int
+		if err := iso.store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM messages WHERE dataset_id='ds-alpha'`).Scan(&alphaMsgBefore); err != nil {
+			t.Fatal(err)
+		}
+
+		unmatchedDir := t.TempDir()
+		iso.postAgent("/ingest", map[string]any{
+			"workspace":  unmatchedDir,
+			"session_id": boundSession,
+			"message_id": "unmatched-leak-attempt",
+			"kind":       "capture_qa",
+			"content": map[string]any{
+				"question": "Should never ingest into proj-alpha",
+				"answer":   "UNMATCHED_WORKSPACE_LEAK_CANARY",
+			},
+		}, http.StatusForbidden)
+		iso.postAgent("/recall", map[string]any{
+			"workspace":  unmatchedDir,
+			"session_id": boundSession,
+			"query":      sharedProbeToken,
+		}, http.StatusForbidden)
+		iso.postAgent("/session-end", map[string]any{
+			"workspace":  unmatchedDir,
+			"session_id": boundSession,
+		}, http.StatusForbidden)
+
+		var alphaMsgAfter int
+		if err := iso.store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM messages WHERE dataset_id='ds-alpha'`).Scan(&alphaMsgAfter); err != nil {
+			t.Fatal(err)
+		}
+		if alphaMsgAfter != alphaMsgBefore {
+			t.Fatalf("unmatched workspace leaked message into ds-alpha: before=%d after=%d", alphaMsgBefore, alphaMsgAfter)
+		}
+
+		// Physical invariants remain clean across all 3 projects.
+		if err := iso.stack.Engine.VerifySearchIndexIntegrity(ctx); err != nil {
+			t.Fatalf("VerifySearchIndexIntegrity failed: %v", err)
+		}
+		inv := checkIsoPhysicalInvariants(t, iso.store.Reader())
+		if inv != (isoPhysicalInvariants{}) {
+			t.Fatalf("physical invariant violation(s) in cross-module subtest: %+v", inv)
+		}
+	})
 }
 
 // --- Deliverable 2: Controlled Offline A/B Evaluation (Isolated vs Merged Global Pool + BM25 IDF Coupling) ---
