@@ -58,12 +58,21 @@ func canonicalAliasRoots(paths []string) []string {
 }
 
 func workspaceCoveredByRoots(candidate string, roots []string) bool {
-	for _, path := range workspacePaths(candidate) {
-		for _, root := range roots {
-			if pathEqualOrDescendant(path, root) {
-				return true
+	covered := func(target string) bool {
+		for _, path := range workspacePaths(target) {
+			for _, root := range roots {
+				if pathEqualOrDescendant(path, root) {
+					return true
+				}
 			}
 		}
+		return false
+	}
+	if covered(candidate) {
+		return true
+	}
+	if mapped, _, ok := ResolveGitWorktreeMainPath(candidate); ok {
+		return covered(mapped)
 	}
 	return false
 }

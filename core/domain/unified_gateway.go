@@ -564,12 +564,26 @@ func (s *UnifiedStore) matchActiveProjectByPath(ctx context.Context, workspace s
 			register(alias, row.id)
 		}
 	}
-	for path := canon; filepath.IsAbs(path); path = filepath.Dir(path) {
-		if matchedID := byPath[path]; matchedID != "" {
-			return s.GetProject(ctx, matchedID)
+	if len(byPath) == 0 {
+		return Project{}, ErrNotFound
+	}
+	matchByPath := func(target string) (string, bool) {
+		for path := target; filepath.IsAbs(path); path = filepath.Dir(path) {
+			if matchedID := byPath[path]; matchedID != "" {
+				return matchedID, true
+			}
+			if filepath.Dir(path) == path {
+				break
+			}
 		}
-		if filepath.Dir(path) == path {
-			break
+		return "", false
+	}
+	if matchedID, ok := matchByPath(canon); ok {
+		return s.GetProject(ctx, matchedID)
+	}
+	if mappedMainPath, _, ok := ResolveGitWorktreeMainPath(canon); ok {
+		if matchedID, ok := matchByPath(mappedMainPath); ok {
+			return s.GetProject(ctx, matchedID)
 		}
 	}
 	return Project{}, ErrNotFound

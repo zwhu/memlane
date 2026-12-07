@@ -49,21 +49,27 @@ func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
 	isRoot := func(path, home string) bool {
 		return path == home || path == string(os.PathSeparator) || filepath.Dir(path) == path
 	}
+	isTrivial := func(path string) bool {
+		if isRoot(path, homeClean) {
+			return true
+		}
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			return isRoot(filepath.Clean(resolved), homeResolved)
+		}
+		return false
+	}
 	// Prefer the enclosing repository or worktree. Stop before home or a filesystem root.
 	for dir := clean; ; dir = filepath.Dir(dir) {
-		trivial := isRoot(dir, homeClean)
-		if !trivial {
-			if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-				trivial = isRoot(filepath.Clean(resolved), homeResolved)
-			}
-		}
-		if trivial {
+		if isTrivial(dir) {
 			if dir == clean {
 				return "", false
 			}
 			break
 		}
 		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			if _, mainRoot, ok := domain.ResolveGitWorktreeMainPath(dir); ok && !isTrivial(mainRoot) {
+				return mainRoot, true
+			}
 			return dir, true
 		}
 	}
@@ -318,6 +324,11 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 		info, err := os.Stat(cleanPath)
 		if err != nil || !info.IsDir() || pathCoveredByAliases(cleanPath, &managedAliases) {
 			return false
+		}
+		if mapped, mainRoot, ok := domain.ResolveGitWorktreeMainPath(cleanPath); ok {
+			if pathCoveredByAliases(mapped, &managedAliases) || pathCoveredByAliases(mainRoot, &managedAliases) {
+				return false
+			}
 		}
 		dedupKey := cleanPath
 		if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil && resolved != cleanPath {
