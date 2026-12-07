@@ -171,6 +171,34 @@ func TestResolveGitWorktreeSecurityRedlines(t *testing.T) {
 		t.Fatalf("forged .git MatchProjectByPath err = %v, want ErrNotFound", err)
 	}
 
+	// 1b. Self-signed external metadata dir: evil/.git -> evil-meta, evil-meta/gitdir -> evil/.git,
+	// evil-meta/commondir -> victim mainRepo/.git. Must be rejected because canonGitDir is not
+	// anchored under victim mainRepo/.git/worktrees/<name>.
+	selfSignedBase := t.TempDir()
+	selfSignedEvil := filepath.Join(selfSignedBase, "evil-self-signed")
+	selfSignedMeta := filepath.Join(selfSignedBase, "evil-meta")
+	if err := os.MkdirAll(selfSignedEvil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(selfSignedMeta, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(selfSignedEvil, ".git"), []byte("gitdir: "+selfSignedMeta+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(selfSignedMeta, "gitdir"), []byte(filepath.Join(selfSignedEvil, ".git")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(selfSignedMeta, "commondir"), []byte(filepath.Join(mainRepo, ".git")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if m, r, ok := ResolveGitWorktreeMainPath(selfSignedEvil); ok {
+		t.Fatalf("self-signed external gitdir/commondir must be rejected, got (%q, %q, true)", m, r)
+	}
+	if _, err := store.MatchProjectByPath(ctx, selfSignedEvil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("self-signed external gitdir MatchProjectByPath err = %v, want ErrNotFound", err)
+	}
+
 	// 2. .git is a symlink to the real worktree's .git file.
 	evilSymlink := filepath.Join(t.TempDir(), "evil-symlink")
 	if err := os.MkdirAll(evilSymlink, 0o755); err != nil {
@@ -315,5 +343,72 @@ func TestMarkDiscoveredWorkspacesLinkedCoversGitWorktree(t *testing.T) {
 	pendingAfter, err := store.ListPendingDiscoveredWorkspaces(ctx, 20)
 	if err != nil || len(pendingAfter) != 0 {
 		t.Fatalf("pendingAfter = (%+v, %v), want 0", pendingAfter, err)
+	}
+}
+
+func TestNestedGitWorktreeBoundaryRouting(t *testing.T) {
+	mainRepo, _ := setupTestGitRepoWithWorktree(t)
+
+	// 1. Worktree nested inside the main repo itself (e.g. <repo>/.claude/worktrees/nested-wt).
+	nestedWT := filepath.Join(mainRepo, ".claude", "worktrees", "nested-wt")
+	runGit(t, mainRepo, "worktree", "add", "-b", "feature/nested", nestedWT)
+
+	// 2. External unregistered repo whose worktree is mounted inside the managed mainRepo directory.
+	extBase := t.TempDir()
+	extRepo := filepath.Join(extBase, "ext-unregistered")
+	if err := os.MkdirAll(extRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extRepo, "README.md"), []byte("ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, extRepo, "init")
+	runGit(t, extRepo, "add", ".")
+	runGit(t, extRepo, "commit", "-m", "init ext")
+	extMountedWT := filepath.Join(mainRepo, ".nested-external", "ext-wt")
+	runGit(t, extRepo, "worktree", "add", "-b", "feature/ext", extMountedWT)
+
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.UpsertProject(ctx, Project{
+		ID: "proj-root", DatasetID: "ds-root", Name: "Root", Aliases: []string{mainRepo},
+	}); err != nil {
+		t.Fatalf("UpsertProject root: %v", err)
+	}
+	if err := store.UpsertProject(ctx, Project{
+		ID: "proj-api", DatasetID: "ds-api", Name: "API", Aliases: []string{filepath.Join(mainRepo, "packages", "api")},
+	}); err != nil {
+		t.Fatalf("UpsertProject api: %v", err)
+	}
+
+	// Nested worktree subpackage must hit proj-api (not enclosing proj-root!).
+	p, err := store.MatchProjectByPath(ctx, filepath.Join(nestedWT, "packages", "api", "src"))
+	if err != nil || p.ID != "proj-api" {
+		t.Fatalf("nested worktree api subdir = (%q, %v), want proj-api", p.ID, err)
+	}
+	// Nested worktree other subdir hits proj-root via mapped main path.
+	p, err = store.MatchProjectByPath(ctx, filepath.Join(nestedWT, "packages", "web", "src"))
+	if err != nil || p.ID != "proj-root" {
+		t.Fatalf("nested worktree web subdir = (%q, %v), want proj-root", p.ID, err)
+	}
+	// External unregistered repo's worktree mounted inside managed mainRepo must NOT inherit proj-root!
+	if got, err := store.MatchProjectByPath(ctx, extMountedWT); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("external unregistered worktree mounted under mainRepo = (%q, %v), want ErrNotFound", got.ID, err)
+	}
+
+	// Explicitly registering the nested worktree itself must still take priority.
+	if err := store.UpsertProject(ctx, Project{
+		ID: "proj-nested-wt", DatasetID: "ds-nested-wt", Name: "Nested WT", Aliases: []string{nestedWT},
+	}); err != nil {
+		t.Fatalf("UpsertProject nested-wt: %v", err)
+	}
+	p, err = store.MatchProjectByPath(ctx, filepath.Join(nestedWT, "packages", "api", "src"))
+	if err != nil || p.ID != "proj-nested-wt" {
+		t.Fatalf("explicitly registered nested worktree = (%q, %v), want proj-nested-wt", p.ID, err)
 	}
 }

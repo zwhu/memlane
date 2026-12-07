@@ -13,13 +13,19 @@ const maxGitWorktreeMetaBytes = 4096
 // ResolveGitWorktreeMainPath resolves a path inside a linked Git worktree to
 // the corresponding path inside its main repository without spawning git.
 //
-// It enforces a bidirectional gitdir handshake so an untrusted directory with
-// a forged .git file pointing into a managed repository's .git/worktrees/*
-// metadata cannot gain access to that project's memories.
+// It enforces a bidirectional gitdir handshake rooted under the main
+// repository's .git/worktrees/<name> directory so an untrusted directory with
+// a forged or self-signed .git metadata pair cannot gain access to another
+// project's memories.
 func ResolveGitWorktreeMainPath(rawPath string) (mappedMainPath string, mainRepoRoot string, ok bool) {
+	mappedMainPath, mainRepoRoot, _, ok = resolveGitWorktree(rawPath)
+	return mappedMainPath, mainRepoRoot, ok
+}
+
+func resolveGitWorktree(rawPath string) (mappedMainPath, mainRepoRoot, wtRootCanon string, ok bool) {
 	canon := CanonicalWorkspacePath(rawPath)
 	if canon == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 
 	var wtRoot, wtDotGit string
@@ -29,10 +35,10 @@ func ResolveGitWorktreeMainPath(rawPath string) (mappedMainPath string, mainRepo
 		if err == nil {
 			if info.IsDir() {
 				// Already inside a normal main repository, not a linked worktree.
-				return "", "", false
+				return "", "", "", false
 			}
 			if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxGitWorktreeMetaBytes {
-				return "", "", false
+				return "", "", "", false
 			}
 			wtRoot = dir
 			wtDotGit = dotGit
@@ -40,42 +46,42 @@ func ResolveGitWorktreeMainPath(rawPath string) (mappedMainPath string, mainRepo
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", "", false
+			return "", "", "", false
 		}
 	}
 
-	rawDotGit, ok := readRegularGitMetaFile(wtDotGit)
+	rawDotGit, wtDotGitInfo, ok := readRegularGitMetaFile(wtDotGit)
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
 	dotGitLine := strings.TrimSpace(rawDotGit)
 	if !strings.HasPrefix(dotGitLine, "gitdir:") || strings.ContainsAny(dotGitLine, "\r\n") {
-		return "", "", false
+		return "", "", "", false
 	}
 	gitDirRaw := strings.TrimSpace(strings.TrimPrefix(dotGitLine, "gitdir:"))
 	if gitDirRaw == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	if !filepath.IsAbs(gitDirRaw) {
 		gitDirRaw = filepath.Join(wtRoot, gitDirRaw)
 	}
 	canonGitDir := CanonicalWorkspacePath(gitDirRaw)
 	if canonGitDir == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	if info, err := os.Stat(canonGitDir); err != nil || !info.IsDir() {
-		return "", "", false
+		return "", "", "", false
 	}
 
 	// Bidirectional handshake: main repo's .git/worktrees/<name>/gitdir must
-	// point back to this exact worktree's .git file.
-	backPtrRaw, ok := readRegularGitMetaFile(filepath.Join(canonGitDir, "gitdir"))
+	// point back to this exact worktree's .git regular file.
+	backPtrRaw, _, ok := readRegularGitMetaFile(filepath.Join(canonGitDir, "gitdir"))
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
 	backPtr := strings.TrimSpace(backPtrRaw)
 	if backPtr == "" || strings.ContainsAny(backPtr, "\r\n") {
-		return "", "", false
+		return "", "", "", false
 	}
 	if !filepath.IsAbs(backPtr) {
 		backPtr = filepath.Join(canonGitDir, backPtr)
@@ -83,68 +89,90 @@ func ResolveGitWorktreeMainPath(rawPath string) (mappedMainPath string, mainRepo
 	canonBackPtr := CanonicalWorkspacePath(backPtr)
 	canonWtDotGit := CanonicalWorkspacePath(wtDotGit)
 	if canonBackPtr == "" || canonWtDotGit == "" || canonBackPtr != canonWtDotGit {
-		return "", "", false
+		return "", "", "", false
+	}
+	backTargetInfo, err := os.Lstat(backPtr)
+	if err != nil || !backTargetInfo.Mode().IsRegular() || !os.SameFile(wtDotGitInfo, backTargetInfo) {
+		return "", "", "", false
 	}
 
 	// Resolve commondir back to the main repository's .git directory.
-	commonDirRaw, ok := readRegularGitMetaFile(filepath.Join(canonGitDir, "commondir"))
+	commonDirRaw, _, ok := readRegularGitMetaFile(filepath.Join(canonGitDir, "commondir"))
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
 	commonDir := strings.TrimSpace(commonDirRaw)
 	if commonDir == "" || strings.ContainsAny(commonDir, "\r\n") {
-		return "", "", false
+		return "", "", "", false
 	}
 	if !filepath.IsAbs(commonDir) {
 		commonDir = filepath.Join(canonGitDir, commonDir)
 	}
 	canonCommonGitDir := CanonicalWorkspacePath(commonDir)
 	if canonCommonGitDir == "" || filepath.Base(canonCommonGitDir) != ".git" {
-		return "", "", false
+		return "", "", "", false
 	}
 	if info, err := os.Stat(canonCommonGitDir); err != nil || !info.IsDir() {
-		return "", "", false
+		return "", "", "", false
 	}
 	if headInfo, err := os.Stat(filepath.Join(canonCommonGitDir, "HEAD")); err != nil || headInfo.IsDir() {
-		return "", "", false
+		return "", "", "", false
+	}
+
+	// Anchor canonGitDir directly under <main>/.git/worktrees/<name> with real
+	// non-symlink directories so attacker-controlled metadata directories outside
+	// the victim repository cannot self-sign a commondir pointing at a victim repo.
+	worktreesDir := filepath.Join(canonCommonGitDir, "worktrees")
+	if filepath.Dir(canonGitDir) != worktreesDir {
+		return "", "", "", false
+	}
+	wtEntryName := filepath.Base(canonGitDir)
+	if wtEntryName == "" || wtEntryName == "." || wtEntryName == ".." {
+		return "", "", "", false
+	}
+	if wtParentInfo, err := os.Lstat(worktreesDir); err != nil || !wtParentInfo.IsDir() || wtParentInfo.Mode()&os.ModeSymlink != 0 {
+		return "", "", "", false
+	}
+	if wtEntryInfo, err := os.Lstat(filepath.Join(worktreesDir, wtEntryName)); err != nil || !wtEntryInfo.IsDir() || wtEntryInfo.Mode()&os.ModeSymlink != 0 {
+		return "", "", "", false
 	}
 
 	mainRepoRoot = filepath.Dir(canonCommonGitDir)
 	if mainRepoRoot == "" || filepath.Dir(mainRepoRoot) == mainRepoRoot {
-		return "", "", false
+		return "", "", "", false
 	}
 
-	wtRootCanon := CanonicalWorkspacePath(wtRoot)
+	wtRootCanon = CanonicalWorkspacePath(wtRoot)
 	if wtRootCanon == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	if canon == wtRootCanon {
-		return mainRepoRoot, mainRepoRoot, true
+		return mainRepoRoot, mainRepoRoot, wtRootCanon, true
 	}
 	rel, err := filepath.Rel(wtRootCanon, canon)
 	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", "", false
+		return "", "", "", false
 	}
-	return filepath.Join(mainRepoRoot, rel), mainRepoRoot, true
+	return filepath.Join(mainRepoRoot, rel), mainRepoRoot, wtRootCanon, true
 }
 
-func readRegularGitMetaFile(path string) (string, bool) {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxGitWorktreeMetaBytes {
-		return "", false
+func readRegularGitMetaFile(path string) (string, os.FileInfo, bool) {
+	linfo, err := os.Lstat(path)
+	if err != nil || !linfo.Mode().IsRegular() || linfo.Size() <= 0 || linfo.Size() > maxGitWorktreeMetaBytes {
+		return "", nil, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return "", false
+		return "", nil, false
 	}
 	defer func() { _ = f.Close() }()
 	fInfo, err := f.Stat()
-	if err != nil || !fInfo.Mode().IsRegular() || fInfo.Size() <= 0 || fInfo.Size() > maxGitWorktreeMetaBytes {
-		return "", false
+	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(linfo, fInfo) || fInfo.Size() <= 0 || fInfo.Size() > maxGitWorktreeMetaBytes {
+		return "", nil, false
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxGitWorktreeMetaBytes+1))
 	if err != nil || len(data) == 0 || len(data) > maxGitWorktreeMetaBytes || bytes.IndexByte(data, 0) >= 0 {
-		return "", false
+		return "", nil, false
 	}
-	return string(data), true
+	return string(data), fInfo, true
 }

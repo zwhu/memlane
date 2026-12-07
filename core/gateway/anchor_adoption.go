@@ -305,15 +305,23 @@ func adoptionRelPath(raw string, aliases []string) string {
 		if target == "" {
 			return ""
 		}
-		for _, alias := range aliases {
-			canonAlias := domain.CanonicalWorkspacePath(alias)
-			if canonAlias == "" {
-				continue
+		matchAliases := func(candidate string) string {
+			for _, alias := range aliases {
+				canonAlias := domain.CanonicalWorkspacePath(alias)
+				if canonAlias == "" {
+					continue
+				}
+				r, err := filepath.Rel(canonAlias, candidate)
+				if err == nil && r != "." && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+					return filepath.ToSlash(r)
+				}
 			}
-			r, err := filepath.Rel(canonAlias, target)
-			if err == nil && r != "." && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
-				rel = filepath.ToSlash(r)
-				break
+			return ""
+		}
+		rel = matchAliases(target)
+		if rel == "" {
+			if mapped, _, ok := domain.ResolveGitWorktreeMainPath(target); ok {
+				rel = matchAliases(mapped)
 			}
 		}
 		if rel == "" {

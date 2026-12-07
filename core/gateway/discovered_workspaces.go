@@ -28,16 +28,7 @@ type discoveredWorkspaceView struct {
 	SeenCount  int    `json:"seen_count"`
 }
 
-func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
-	rawPath = strings.TrimSpace(rawPath)
-	if rawPath == "" || !filepath.IsAbs(rawPath) || strings.ContainsRune(rawPath, 0) {
-		return "", false
-	}
-	clean := filepath.Clean(rawPath)
-	info, err := os.Stat(clean)
-	if err != nil || !info.IsDir() {
-		return "", false
-	}
+func newTrivialWorkspaceChecker() func(string) bool {
 	homeDir, _ := os.UserHomeDir()
 	var homeClean, homeResolved string
 	if homeDir != "" {
@@ -49,15 +40,29 @@ func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
 	isRoot := func(path, home string) bool {
 		return path == home || path == string(os.PathSeparator) || filepath.Dir(path) == path
 	}
-	isTrivial := func(path string) bool {
-		if isRoot(path, homeClean) {
+	return func(path string) bool {
+		clean := filepath.Clean(path)
+		if isRoot(clean, homeClean) {
 			return true
 		}
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
 			return isRoot(filepath.Clean(resolved), homeResolved)
 		}
 		return false
 	}
+}
+
+func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" || !filepath.IsAbs(rawPath) || strings.ContainsRune(rawPath, 0) {
+		return "", false
+	}
+	clean := filepath.Clean(rawPath)
+	info, err := os.Stat(clean)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	isTrivial := newTrivialWorkspaceChecker()
 	// Prefer the enclosing repository or worktree. Stop before home or a filesystem root.
 	for dir := clean; ; dir = filepath.Dir(dir) {
 		if isTrivial(dir) {
@@ -343,9 +348,25 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 		seen[dedupKey] = struct{}{}
 		return true
 	}
+	isTrivial := newTrivialWorkspaceChecker()
 	out := make([]discoveredWorkspaceView, 0, len(rows))
 	add := func(view discoveredWorkspaceView) bool {
-		view.Path = filepath.Clean(view.Path)
+		origClean := filepath.Clean(view.Path)
+		if !filepath.IsAbs(origClean) || pathCoveredByAliases(origClean, &managedAliases) {
+			return false
+		}
+		view.Path = origClean
+		if mapped, mainRoot, ok := domain.ResolveGitWorktreeMainPath(origClean); ok {
+			if pathCoveredByAliases(mapped, &managedAliases) || pathCoveredByAliases(mainRoot, &managedAliases) {
+				return false
+			}
+			if !isTrivial(mainRoot) {
+				view.Path = mainRoot
+				if trimmed := strings.TrimSpace(view.Name); trimmed == "" || trimmed == filepath.Base(origClean) {
+					view.Name = filepath.Base(mainRoot)
+				}
+			}
+		}
 		if !include(view.Path) {
 			return false
 		}

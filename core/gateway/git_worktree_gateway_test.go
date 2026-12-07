@@ -229,7 +229,28 @@ func TestGatewayAndMCPGitWorktreeRoutingAndSecurity(t *testing.T) {
 		t.Fatalf("forged .git MCP recall must be denied, got %s", evilMCPRec.Body.String())
 	}
 
-	// 5. Discovered workspaces filtering:
+	// 4b. Self-signed external metadata dir (evil/.git -> meta/{gitdir,commondir -> victim/.git})
+	// must also be rejected with 403 / MCP error.
+	ssBase := t.TempDir()
+	ssEvil := filepath.Join(ssBase, "ss-evil")
+	ssMeta := filepath.Join(ssBase, "ss-meta")
+	must(t, os.MkdirAll(ssEvil, 0o755))
+	must(t, os.MkdirAll(ssMeta, 0o755))
+	must(t, os.WriteFile(filepath.Join(ssEvil, ".git"), []byte("gitdir: "+ssMeta+"\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(ssMeta, "gitdir"), []byte(filepath.Join(ssEvil, ".git")+"\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(ssMeta, "commondir"), []byte(filepath.Join(mainRepo, ".git")+"\n"), 0o644))
+
+	ssRecall, _ := json.Marshal(map[string]any{
+		"workspace": ssEvil, "session_id": "sess-ss", "query": "worktree routing rule", "channel": "automatic",
+	})
+	requireCode(t, request(t, srv, http.MethodPost, "/recall", string(ssRecall), authHeaders, http.StatusForbidden), "dataset_read_denied")
+	ssIngest, _ := json.Marshal(map[string]any{
+		"workspace": ssEvil, "session_id": "sess-ss", "kind": "capture_qa",
+		"content": map[string]any{"question": "steal?", "answer": "no"},
+	})
+	requireCode(t, request(t, srv, http.MethodPost, "/ingest", string(ssIngest), authHeaders, http.StatusForbidden), "project_access_denied")
+
+	// 5. Discovered workspaces filtering & merging:
 	// 5a. Pre-existing pending discovered record for wtDir is hidden because mainRepo is managed.
 	must(t, store.RecordDiscoveredWorkspace(ctx, domain.DiscoveredWorkspaceInput{
 		WorkspacePath: wtDir, AgentID: "wt-agent", AgentKind: "codex", Source: "hook_recall",
@@ -241,26 +262,54 @@ func TestGatewayAndMCPGitWorktreeRoutingAndSecurity(t *testing.T) {
 	})
 	requireCode(t, request(t, srv, http.MethodPost, "/recall", string(unregRecall), authHeaders, http.StatusForbidden), "dataset_read_denied")
 
+	// 5c. Pre-existing ops_records pending row pointing directly to an unregistered worktree
+	// is normalized to its main repo root & name and deduplicated on GET /api/discovered-workspaces.
+	unregMain2, unregWT2 := createGitRepoWithWorktree(t, "legacy-pending-repo")
+	must(t, store.RecordDiscoveredWorkspace(ctx, domain.DiscoveredWorkspaceInput{
+		WorkspacePath: unregWT2, Name: filepath.Base(unregWT2), AgentID: "wt-agent", AgentKind: "codex", Source: "hook_recall",
+	}))
+	must(t, store.RecordDiscoveredWorkspace(ctx, domain.DiscoveredWorkspaceInput{
+		WorkspacePath: unregMain2, Name: filepath.Base(unregMain2), AgentID: "wt-agent", AgentKind: "codex", Source: "hook_recall",
+	}))
+
 	listResp := request(t, srv, http.MethodGet, "/api/discovered-workspaces", "", mgmtHeaders, http.StatusOK)
 	var discovered []discoveredWorkspaceView
 	must(t, json.Unmarshal(listResp.Body.Bytes(), &discovered))
 	canonUnregMain := domain.CanonicalWorkspacePath(unregMain)
+	canonUnregMain2 := domain.CanonicalWorkspacePath(unregMain2)
 	canonWT := domain.CanonicalWorkspacePath(wtDir)
 	canonUnregWT := domain.CanonicalWorkspacePath(unregWT)
+	canonUnregWT2 := domain.CanonicalWorkspacePath(unregWT2)
 	foundUnregMain := false
+	unregMain2Count := 0
 	for _, row := range discovered {
 		c := domain.CanonicalWorkspacePath(row.Path)
 		if c == canonWT {
 			t.Fatalf("managed project's worktree %q must be hidden from discovered workspaces: %+v", wtDir, discovered)
 		}
-		if c == canonUnregWT {
-			t.Fatalf("unregistered worktree %q should map to main repo %q, not appear directly: %+v", unregWT, unregMain, discovered)
+		if c == canonUnregWT || c == canonUnregWT2 {
+			t.Fatalf("unregistered worktree %q should merge to main repo, not appear directly: %+v", row.Path, discovered)
 		}
 		if c == canonUnregMain {
 			foundUnregMain = true
 		}
+		if c == canonUnregMain2 {
+			unregMain2Count++
+			if row.Name != filepath.Base(unregMain2) {
+				t.Fatalf("merged discovered workspace Name = %q, want %q", row.Name, filepath.Base(unregMain2))
+			}
+		}
 	}
 	if !foundUnregMain {
 		t.Fatalf("expected unregistered main repo %q in discovered workspaces, got %+v", canonUnregMain, discovered)
+	}
+	if unregMain2Count != 1 {
+		t.Fatalf("expected legacy pending worktree + main repo to deduplicate to 1 entry for %q, got %d in %+v", canonUnregMain2, unregMain2Count, discovered)
+	}
+
+	// 6. Anchor adoption: absolute file path inside linked worktree resolves to main repo relative path.
+	wtFile := filepath.Join(wtDir, "internal", "svc", "svc.go")
+	if rel := adoptionRelPath(wtFile, []string{mainRepo}); rel != "internal/svc/svc.go" {
+		t.Fatalf("adoptionRelPath(worktree file) = %q, want %q", rel, "internal/svc/svc.go")
 	}
 }

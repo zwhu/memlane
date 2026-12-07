@@ -567,10 +567,13 @@ func (s *UnifiedStore) matchActiveProjectByPath(ctx context.Context, workspace s
 	if len(byPath) == 0 {
 		return Project{}, ErrNotFound
 	}
-	matchByPath := func(target string) (string, bool) {
+	matchByPath := func(target, stopAt string) (string, bool) {
 		for path := target; filepath.IsAbs(path); path = filepath.Dir(path) {
 			if matchedID := byPath[path]; matchedID != "" {
 				return matchedID, true
+			}
+			if stopAt != "" && path == stopAt {
+				break
 			}
 			if filepath.Dir(path) == path {
 				break
@@ -578,13 +581,21 @@ func (s *UnifiedStore) matchActiveProjectByPath(ctx context.Context, workspace s
 		}
 		return "", false
 	}
-	if matchedID, ok := matchByPath(canon); ok {
-		return s.GetProject(ctx, matchedID)
-	}
-	if mappedMainPath, _, ok := ResolveGitWorktreeMainPath(canon); ok {
-		if matchedID, ok := matchByPath(mappedMainPath); ok {
+	if mappedMainPath, _, wtRootCanon, ok := resolveGitWorktree(canon); ok {
+		// Inside a verified linked worktree: prefer projects explicitly
+		// registered inside [canon .. wtRootCanon] without climbing past the
+		// worktree root into an enclosing parent repository, then fall back
+		// to the mapped main repository path.
+		if matchedID, ok := matchByPath(canon, wtRootCanon); ok {
 			return s.GetProject(ctx, matchedID)
 		}
+		if matchedID, ok := matchByPath(mappedMainPath, ""); ok {
+			return s.GetProject(ctx, matchedID)
+		}
+		return Project{}, ErrNotFound
+	}
+	if matchedID, ok := matchByPath(canon, ""); ok {
+		return s.GetProject(ctx, matchedID)
 	}
 	return Project{}, ErrNotFound
 }
