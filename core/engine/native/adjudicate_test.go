@@ -123,8 +123,61 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 		})
 		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s3"}})
 		must(t, err)
-		if out.ModelCalls != 2 || len(adjInput.Drafts) != 1 || len(adjInput.Drafts[0].Candidates) == 0 || adjInput.Drafts[0].Candidates[0].ID != existingID {
+		if out.ModelCalls != 2 || len(adjInput.Drafts) != 1 || len(adjInput.CandidatePool) != 1 || len(adjInput.Drafts[0].CandidateIDs) == 0 || adjInput.Drafts[0].CandidateIDs[0] != existingID || adjInput.CandidatePool[0].ID != existingID {
 			t.Fatalf("fallback retrieval failed: calls=%d input=%+v", out.ModelCalls, adjInput)
+		}
+	})
+
+	t.Run("deduplicates_candidate_pool_and_preserves_full_persisted_statement", func(t *testing.T) {
+		var adjInput adjudicationInput
+		longStmt := "StrictHookRelevance 接线补充细节：" + strings.Repeat("验证多词元过滤规则", 30)
+		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+			switch req.SchemaName {
+			case "CodingDistillAndGraph":
+				return fmt.Sprintf(`{"lessons":[
+					{"title":"StrictHookRelevance 规则一","statement":%q,"why_learned":"实测确认","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["StrictHookRelevance"]},
+					{"title":"StrictHookRelevance 规则二","statement":"StrictHookRelevance 单字查询直接跳过","why_learned":"实测确认","lesson_type":"constraint","state_key":"","source_indices":[1],"search_terms":["StrictHookRelevance"]}
+				],"entities":[],"edges":[]}`, longStmt), nil
+			case "LessonAdjudication":
+				must(t, json.Unmarshal([]byte(req.Messages[1].Content), &adjInput))
+				return `{"decisions":[
+					{"draft_index":0,"action":"keep","reuse_state_key":"","supersede_ids":[]},
+					{"draft_index":1,"action":"keep","reuse_state_key":"","supersede_ids":[]}
+				]}`, nil
+			default:
+				return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
+			}
+		}))
+		sharedID := seedTestMemory(t, e, "d", "old", "2026-12-01", lessonOutput{
+			Title:       "StrictHookRelevance 历史说明",
+			Statement:   "历史背景：" + strings.Repeat("旧检索说明文本", 35),
+			WhyLearned:  "Audit",
+			Type:        "state",
+			StateKey:    "footprint:strict-hook",
+			SearchTerms: []string{"StrictHookRelevance"},
+		}, graphOutput{})
+		capture(t, e, "d", "", "s-pool", engine.IngestKindCaptureQA, map[string]any{
+			"question": "StrictHookRelevance 的两条边界是什么？",
+			"answer":   longStmt + "；同时单字查询直接跳过。",
+		})
+		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s-pool"}})
+		must(t, err)
+		if len(adjInput.CandidatePool) != 1 || adjInput.CandidatePool[0].ID != sharedID {
+			t.Fatalf("expected 1 deduplicated candidate in pool, got %+v", adjInput.CandidatePool)
+		}
+		if len([]rune(adjInput.CandidatePool[0].Statement)) != adjudicationCandidateMaxRunes {
+			t.Fatalf("candidate statement runes = %d, want %d", len([]rune(adjInput.CandidatePool[0].Statement)), adjudicationCandidateMaxRunes)
+		}
+		if len([]rune(adjInput.Drafts[0].Statement)) != adjudicationDraftMaxRunes {
+			t.Fatalf("draft prompt statement runes = %d, want %d", len([]rune(adjInput.Drafts[0].Statement)), adjudicationDraftMaxRunes)
+		}
+		if !slices.Equal(adjInput.Drafts[0].CandidateIDs, []string{sharedID}) || !slices.Equal(adjInput.Drafts[1].CandidateIDs, []string{sharedID}) {
+			t.Fatalf("draft candidate_ids mismatch: %+v", adjInput.Drafts)
+		}
+		var stored string
+		must(t, db.QueryRowContext(ctx, "SELECT content FROM memories WHERE dataset_id='d' AND id=?", out.TouchedDocIDs[0]).Scan(&stored))
+		if stored != longStmt {
+			t.Fatalf("persisted statement was truncated: got len=%d, want len=%d", len(stored), len(longStmt))
 		}
 	})
 }

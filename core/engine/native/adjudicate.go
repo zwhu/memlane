@@ -16,7 +16,8 @@ import (
 
 const (
 	adjudicationCandidateLimit    = 5
-	adjudicationCandidateMaxRunes = 280
+	adjudicationCandidateMaxRunes = 160
+	adjudicationDraftMaxRunes     = 220
 )
 
 type adjudicationCandidate struct {
@@ -29,18 +30,18 @@ type adjudicationCandidate struct {
 }
 
 type adjudicationDraftInput struct {
-	DraftIndex    int                     `json:"draft_index"`
-	LessonType    string                  `json:"lesson_type"`
-	StateKey      string                  `json:"state_key"`
-	Title         string                  `json:"title"`
-	Statement     string                  `json:"statement"`
-	EffectiveDate string                  `json:"effective_date"`
-	Candidates    []adjudicationCandidate `json:"candidates"`
+	DraftIndex   int      `json:"draft_index"`
+	LessonType   string   `json:"lesson_type"`
+	StateKey     string   `json:"state_key"`
+	Title        string   `json:"title"`
+	Statement    string   `json:"statement"`
+	CandidateIDs []string `json:"candidate_ids"`
 }
 
 type adjudicationInput struct {
-	WindowDate string                   `json:"window_date"`
-	Drafts     []adjudicationDraftInput `json:"drafts"`
+	WindowDate    string                   `json:"window_date"`
+	CandidatePool []adjudicationCandidate  `json:"candidate_pool"`
+	Drafts        []adjudicationDraftInput `json:"drafts"`
 }
 
 type adjudicationDecision struct {
@@ -162,25 +163,34 @@ func (e *Engine) adjudicateLessons(ctx context.Context, run structuredRun, ds, w
 		return lessons, nil, nil
 	}
 	effectiveDate := normalizeISODate(windowDate)
+	var pool []adjudicationCandidate
+	seenPool := map[string]bool{}
 	payload := adjudicationInput{
 		WindowDate: effectiveDate,
 		Drafts:     make([]adjudicationDraftInput, len(lessons)),
 	}
 	for i, lesson := range lessons {
-		candidates := perDraft[i]
-		if candidates == nil {
-			candidates = []adjudicationCandidate{}
+		ids := make([]string, 0, len(perDraft[i]))
+		for _, cand := range perDraft[i] {
+			ids = append(ids, cand.ID)
+			if !seenPool[cand.ID] {
+				seenPool[cand.ID] = true
+				pool = append(pool, cand)
+			}
 		}
 		payload.Drafts[i] = adjudicationDraftInput{
-			DraftIndex:    i,
-			LessonType:    lesson.Type,
-			StateKey:      lesson.StateKey,
-			Title:         lesson.Title,
-			Statement:     lesson.Statement,
-			EffectiveDate: effectiveDate,
-			Candidates:    candidates,
+			DraftIndex:   i,
+			LessonType:   lesson.Type,
+			StateKey:     lesson.StateKey,
+			Title:        lesson.Title,
+			Statement:    truncateUTF8Runes(lesson.Statement, adjudicationDraftMaxRunes),
+			CandidateIDs: ids,
 		}
 	}
+	if pool == nil {
+		pool = []adjudicationCandidate{}
+	}
+	payload.CandidatePool = pool
 	rawInput, err := json.Marshal(payload)
 	if err != nil {
 		return nil, nil, err
