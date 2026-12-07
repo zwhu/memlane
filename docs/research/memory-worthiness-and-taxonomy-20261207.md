@@ -24,11 +24,9 @@
    日常库只读实测：37 条有效 pitfall 中只有 6 条引用过任何工具轨迹。
 5. **非 LLM 手段的边界**：能判断“有没有证据”“是不是新内容”“是否仍然有效”，不能判断“下次任务是否用得上”。它们适合作为门槛、权重和反馈，不能取代 LLM 的价值判断。
 6. **建议优先补三项**（详见第 5 节）：
-   - P0：写入前做相似检索，填回 `SIMILAR EXISTING LESSONS`，写入时再做词元近重复拦截；
-   - P0：用 Go 移植 fail→fix 状态机，生成确定性的 pitfall 键；
-   - P1：记录锚点采纳反馈。
-
-   另有一项 P1 待核实：L2 的 Antigravity 直读白名单可能已落后于当前工具名。
+   - P0-1（已定案）：弃用写前整窗 FTS 主路与词元 Jaccard 硬删门，改为「写后草稿 `Title + SearchTerms` Top-5 检索 + 轻量 LLM 裁决（`keep` / `drop_duplicate` / `supersede`）+ 候选白名单跨分类显式换版」；
+   - P0-2：用 Go 移植 fail→fix 状态机，生成确定性的 pitfall 键；
+   - P1（已实现）：记录锚点采纳反馈并核对 L2 宿主工具名。
 
 ## 1. 证据范围
 
@@ -196,7 +194,7 @@ flowchart LR
 
 | 优先级 | 护栏 | 做法（纯 Go，零新依赖） | 依据 | 风险与边界 |
 | --- | --- | --- | --- | --- |
-| **P0** | **写入前相似检索 + 写入时近重复拦截** | ① 用窗口里的路径、命令和报错首行做查询，经现有 `search_fts` 取同数据集 BM25 Top-5 有效记忆，填进已有的 `SIMILAR EXISTING LESSONS` 标题下，同时填 `ENTITY GLOSSARY`。② 写入前，对同类型、无 `state_key` 的结论与 Top-k 计算词元 Jaccard（或 MinHash）；超过阈值时记诊断 `lesson_rejected_near_duplicate`，不再新建记录 | 提示词已要求“已有相同结论应省略”，但模型拿不到旧记忆；Cognee 和 Mem0 都把旧记忆放进提示词；Graphiti 证明了确定性预筛可行 | 近重复不等于同一事实（见 A4）：带键记录走换版，不做拦截。阈值需要用本库回放标定。提示词变长要计入窗口预算 |
+| **P0-1（已定案）** | **写后 S3t Top-5 候选 + 轻量 LLM 裁决与跨类换版** | ① 草稿通过 `source_phrases` 逐字核验后，以每条草稿的 `Title + SearchTerms`（零命中时回退补 `Statement`）查同 `dataset_id` `active/stale` `kind='memory'` 的 `search_fts` Top-5 候选（S3t）；全部草稿均无候选时零额外模型调用直接提交。② 存在候选时发起一次不含原会话窗口的轻量结构化裁决（`LessonAdjudication`：`keep` / `drop_duplicate` / `supersede`），允许在同一 `MemoryPublisher` 事务内对候选白名单且生效日期不晚于本窗口的同库 `kind='memory'` 旧条目显式标为 `superseded`（覆盖跨 `lesson_type` 与无 `state_key` 的状态演化，如 `pitfall` 未修复 → `state`/`change` 已修复）；`direct` 与 `common` 不参与自动下架；裁决结构化校验失败时记诊断并安全回退保留草稿。③ 明确弃用写前整窗 FTS 主路与纯词元 Jaccard / MinHash 硬删门 | 同库控制变量消融实证（40 对真实孪生/演化）：写前整窗 FTS 因 `sampleFTSTerms` 12 词抽样上限 `Recall@5` 仅 `40.0%`，而写后草稿 `Title + SearchTerms` 达 `97.5%`（新旧演化子集 `100.0%`，单次 `~2.4 ms`）；纯词元 Jaccard 在中文代码记忆中同义转述（`0.09~0.44`）与「未修复→已修复」状态更新（`0.20~0.40`）区间完全重叠，高阈值零召回、低阈值误杀真实修复更新；65% 真实演化跨 `lesson_type` 或无 `state_key`，需裁决显式换版 | 措辞零词面重合的极少数孪生（实测 1/40）仍属纯词法检索边界；裁决必须严格限制候选 ID 白名单、候选日期不晚于本窗口，且排除 `direct`/`common`，避免越权下架；裁决不重生成 `source_phrases`，直接复用已核验原文摘录 |
 | **P0** | **fail→fix 状态机与确定性 pitfall 键** | 用 Go 移植 `group_repeated_errors`：按工具名 + 规范化首行分组，修复调用须改了同一文件或重跑同一程序与目标。① 在窗口中渲染“重复错误与修复”段；② 结论引用到组内轨迹时，用 `pitfall:<tool>:<slug>[:<qualifier>]` 覆盖模型给的键；③ 证据形态写入 `meta_json` | Cognee 上游已有、且同为 Apache-2.0，可在 NOTICE 注明后移植；解决 B3 的键漂移；报错轨迹稀少，成本低 | 不稳定测试和环境错误（见 A2）；规范化首行要先脱敏 |
 | **P1（已实现）** | **锚点采纳反馈** | 保持 Unified Schema v30 零 DDL / 零 `ops_records.kind` `CHECK` 改动，直接在 `memories.meta_json` 中与 `recall_auto`/`recall_explicit`/`recall_rev` 并列记录 `recall_adopted_sessions`、`recall_adopted_reads`、`recall_adopted_edits` 与 `last_adopted_at`（按[数据库状态字段准则](../architecture/boundaries.md#database-state-rules)拆分）；Hook `/recall` 建立有界会话追踪窗口，Native 检索对 active 记忆施加有界小幅乘性先验（`×(1 + min(0.15, 0.05·min(sessions,2) + 0.05·(edits>0)))`，stale 维持 `0.75`），与现有先验同一风格 | Memlane 独有的信号源；把“被召回”升级为“被用上” | 相关不等于因果（见 C1）；仅挂接带 `session_id` 的 Hook `/recall`，只调整排序、不自动遗忘 |
 | **P1（已实现）** | **核对 L2 宿主工具名** | 已核实 Antigravity 当前只读工具与被动看板轮询工具，在 `directTraceToolsByHost[HostAntigravity]` 中按参数分组补齐 `read_file`、`list_resources`/`read_resource`（`resource` 组）及 `read_board`/`swarm_wait`（`board` 组）并校验只读标量参数；写操作/歧义/失败轨迹与其它宿主保持不变 | 本库实测（见 A1） | 严格限定在 `HostAntigravity` 与参数白名单内，且在入站采纳追踪之后才执行低信号跳过，不影响锚点采纳计数 |
@@ -205,7 +203,8 @@ flowchart LR
 **不建议做的**：
 
 - **把零写入会话设为硬门槛**：有实测反例，见 A3′。
-- **重新引入向量做去重**：Native v6 已经退役向量检索，与安装瘦身方向冲突，而 FTS5 BM25 加 MinHash 足以覆盖近重复。
+- **用纯词元 Jaccard / MinHash 做硬删门**：控制变量消融实测显示，中文代码记忆中同义转述（`0.09~0.44`）与「未修复→已修复」状态更新（`0.20~0.40`）区间完全重叠，高阈值零召回、低阈值误杀真实修复更新，故明确弃用词法硬删门。
+- **重新引入向量做去重**：Native v6 已经退役向量检索，与安装瘦身方向冲突；写后草稿 `Title + SearchTerms` 的 FTS5 BM25 检索已达 `97.5%` `Recall@5`（新旧演化子集 `100.0%`），配合轻量 LLM 裁决足以覆盖绝大多数重复与换版。
 - **只靠熵或长度过滤 QA**：短句也可能是关键约定，例如“禁止清空 `build/`”。
 
 ## 6. 未验证项与附带发现

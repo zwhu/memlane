@@ -115,7 +115,7 @@
   - 受来源约束的事实、冲突及通过边溯源得到的支持分块，均须有符合当前检索过滤条件的有效记忆文档来源。查询带有 `node_sets`、`kind`、`session_id` 等文档过滤条件时，无边独立实体也必须有符合条件的当前有效支撑文档校验。[检索编排](../../core/engine/native/v30_search.go)
 - **记忆日期口径与同键刷新契约**：目录展示日期优先取 `memories` 中锁定的 `source_date`（系统元数据优先于用户可编辑元数据，GET 目录纯只读无写副作用），缺失时回退 `created_at` 对应本地日历日（`created_at` 单独保留）。对同 `id` 重扫/回填锁定该记忆自身最早来源日期；对 `state` / `pitfall` 且带 `state_key` 的同键自动替换，新记忆采用本次来源证据日期并在同一事务原子迁移旧记忆的 `recall_count`，避免「新内容、新出处、旧日期」倒挂。其他类型（`convention` / `constraint` / `location` / `change`）可并存。
 - **文件读取索引退役**：v30 单库不建立 `file_read` 派生索引，原始读取 Trace 保留在 `messages` 中，仍可按权限经 MCP `read_archive` 回读。
-- **后台自动遗忘（已确认，遗忘盒子与恢复已在 v30 单库落地）**：空闲审查发现图谱冲突后，核对同一项目中新旧提炼记忆的正文及原始证据。若两者适用范围一致，且新结论已完整取代旧结论，即使 `state_key` 不同也自动将旧条目标为 `superseded`，记录接替它的新条目，保留旧正文供遗忘盒子读取与恢复。仅替代一条图谱关系、仅部分结论过期或证据不足时，保留旧记忆。除同键自动刷新及本项自动遗忘外，AI 提出的合并、覆盖、删除或跨项目移动仍须用户明确确认。[遗忘盒子](../product/product.md#遗忘盒子) · [遗忘与恢复](../../core/domain/unified_forgotten.go)
+- **写后轻量裁决与自动换版（已确认，遗忘盒子与恢复已在 v30 单库落地）**：窗口草稿通过 `source_phrases` 逐字核验后，原生引擎对同数据集 `kind='memory'` 活跃/陈旧记忆执行写后 `Title + SearchTerms` Top-5 检索与轻量结构化裁决（`LessonAdjudication`：`keep` / `drop_duplicate` / `supersede`）。若新结论完整取代候选白名单内的同数据集 `kind='memory'` 旧条目（且候选生效日期不晚于本窗口日期），即使跨 `lesson_type` 或无 `state_key`，也在同一 `MemoryPublisher` 事务内显式将旧条目标为 `superseded`、撤下旧 `search_chunks`/`search_fts` 与图谱边，并保留 `superseded_by_id` 替代链与旧正文供遗忘盒子读取与 `RestoreForgottenMemory` 恢复；用户直写记忆（`direct`）与通用记忆（`common`）不参与自动下架。仅部分结论过期或证据不足时保留旧记忆；裁决校验失败时安全回退保留已核验草稿。除同键自动刷新及本项裁决显式换版外，AI 提出的合并、覆盖、删除或跨项目移动仍须用户明确确认。[提炼与换版](memory-extraction-pipeline.md) · [遗忘盒子](../product/product.md#遗忘盒子) · [遗忘与恢复](../../core/domain/unified_forgotten.go)
 
 ---
 

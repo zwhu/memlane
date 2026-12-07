@@ -2,7 +2,7 @@
 
 ## 原生引擎的 Pure-Pull 会话提炼
 
-当前 Memlane 由 Go 原生引擎执行 Pure-Pull 提炼：后台 `InboxWorker` 按批次领取待提炼会话，经 `CompletionProvider`（直连 Provider 或 2A `BridgeDriver` 注册表 + 统一 `FaultClass` 故障分类）获取结构化结果，再经 `MemoryPublisher` 在单库事务内原子写入 `memories`、`search_chunks`/`search_fts`、`graph_entities`/`graph_edges`、`ops_records` 组回执与 `messages` 状态，最后由 `InboxWorker` 的声明式 `DecideSettlement` 决定收件状态结算。以 Agent 读取 `docs/release.md` 后确认「发版前要跑集成测试」为例：
+当前 Memlane 由 Go 原生引擎执行 Pure-Pull 提炼：后台 `InboxWorker` 按批次领取待提炼会话，经 `CompletionProvider`（直连 Provider 或 2A `BridgeDriver` 注册表 + 统一 `FaultClass` 故障分类）获取结构化草稿并完成 `source_phrases` 原文逐字核验；若本窗存在有效草稿，引擎以草稿 `Title + SearchTerms`（零命中时回退补 `Statement`）在同 `dataset_id` 检索 `kind='memory'` 活跃/陈旧相似候选（Top-5/条），全部无候选时零额外模型调用直接提交，存在候选时发起一次不含原会话窗口的轻量结构化裁决（`LessonAdjudication`：`keep` / `drop_duplicate` / `supersede`）；再经 `MemoryPublisher` 在单库事务内原子写入 `memories`（含同键换版与裁决显式换版）、`search_chunks`/`search_fts`、`graph_entities`/`graph_edges`、`ops_records` 组回执与 `messages` 状态，最后由 `InboxWorker` 的声明式 `DecideSettlement` 决定收件状态结算。以 Agent 读取 `docs/release.md` 后确认「发版前要跑集成测试」为例：
 
 | 要回答的问题 | 哪份数据提供依据 | 当前如何读取或索引 |
 | --- | --- | --- |
@@ -22,7 +22,7 @@
 
 **来源短语如何进入 FTS5。** 模型可为结论提交来源条目 ID、角色与原话。写入时先核对该来源属于本窗口和本条结论，再按角色匹配原始文本。只索引核验通过的短语，召回展示记忆结论，主动 MCP 可回读原文。 [来源核验](../../core/engine/native/source_phrases.go)
 
-**记忆如何换版。** 同一数据集、同一记忆类型且具有相同状态键的状态或经验记录，按生效日期选择当前版本；同日新写入的记录胜出。旧文档保留替代指针，旧的可检索片段被撤下。`ExtractModeConflictReview` 已退役；遗忘与恢复通过 `memories` 的替代链与 `core/domain/unified_forgotten.go` 管理。[记忆换版](../../core/engine/native/extract.go) · [遗忘与恢复](../../core/domain/unified_forgotten.go)
+**记忆如何换版。** 窗口草稿通过 `source_phrases` 原文逐字核验后，若本窗存在有效草稿，引擎以每条草稿的 `Title + SearchTerms`（零命中时回退补 `Statement`）在同 `dataset_id` 检索 `kind='memory'` 的活跃（`active`）或陈旧（`stale`）相似候选（每条 Top-5）；若全部草稿均无候选则零额外模型调用直接提交，否则发起一次不含原会话窗口的轻量结构化裁决（`LessonAdjudication`：`keep` / `drop_duplicate` / `supersede`）。换版覆盖两条路径：① 同一数据集、同一 `lesson_type` 且相同 `state_key` 的记录按 `effective_date` 自动选择当前版本（同日新写入胜出）；② 轻量裁决对本草稿候选白名单内的同数据集 `kind='memory'` 旧条目（且候选生效日期不晚于本窗口日期），可在同一 `MemoryPublisher` 事务内显式标为 `superseded`，覆盖跨 `lesson_type` 或无 `state_key` 的状态演化（如 `pitfall` 未修复 → `state`/`change` 已修复）。上述换版均在同一事务内撤下旧 `search_chunks`/`search_fts` 与相关图谱边，并保留 `superseded_by_id` 替代链供 `RestoreForgottenMemory` 恢复；用户直写记忆（`direct`）与通用记忆（`common`）不参与自动下架。裁决若发生结构化输出校验失败，则记录诊断并安全回退保留已核验草稿。`ExtractModeConflictReview` 已退役；遗忘与恢复通过 `memories` 的替代链与 `core/domain/unified_forgotten.go` 管理。[记忆换版](../../core/engine/native/extract.go) · [遗忘与恢复](../../core/domain/unified_forgotten.go)
 
 **怎样找到关系和证据。** 原生检索使用统一 `search_fts`（FTS5）和已保存的图谱关系。FTS5 按词项匹配，原生查询可用 OR 组合多个词。搜索「刷盘间隔」时，只有「WAL 检查点」的结论可能漏召回。图检索有两个词法入口：直接从统一 `search_fts` 命中实体或关系文本；或在混合检索中从命中文档经 `graph_edges` 找到活跃关系，沿实体展开一跳、取回其他来源。查一个错误码的原话通常只需文本命中；追查某个包依赖哪些组件时，另一份来源记录可能改变答案。[查询编译](../../core/engine/native/fts_query.go) · [检索编排](../../core/engine/native/v30_search.go) · [图谱检索边界](boundaries.md#4-可替换记忆引擎接口边界memoryengine) · [单库引擎回归](../../core/engine/native/v30_engine_test.go)
 
