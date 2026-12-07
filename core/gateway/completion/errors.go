@@ -23,7 +23,11 @@ func SanitizeBridgeError(err error) error {
 		if !bridge.ValidOutputSchemaReason(reason) {
 			reason = ""
 		}
-		return bridge.NewBridgeErrorWithSchemaReason(be.Code, be.Status, be.Phase, be.Unwrap(), location, reason)
+		expected := be.SchemaExpected
+		if !bridge.ValidOutputSchemaExpected(expected) {
+			expected = ""
+		}
+		return bridge.NewBridgeErrorWithSchemaDetail(be.Code, be.Status, be.Phase, be.Unwrap(), location, reason, expected)
 	}
 	if ae != nil {
 		return gatewayError(ae.Code, ae.Status)

@@ -184,7 +184,7 @@ func uniqueStrings(values []any, valid func(string) bool) bool {
 }
 
 func validType(s string) bool {
-	return slices.Contains([]string{"object", "array", "string", "number", "integer", "boolean", "null"}, s)
+	return ValidOutputSchemaExpected(s)
 }
 
 func hasType(name string, value any) bool {
@@ -439,6 +439,16 @@ func ValidOutputSchemaReason(reason string) bool {
 	}
 }
 
+// ValidOutputSchemaExpected limits egress to the 7 JSON Schema primitive/container types.
+func ValidOutputSchemaExpected(expected string) bool {
+	switch expected {
+	case "object", "array", "string", "integer", "number", "boolean", "null":
+		return true
+	default:
+		return false
+	}
+}
+
 func matchesType(t, value any) bool {
 	switch types := t.(type) {
 	case string:
@@ -475,7 +485,7 @@ func ValidateOutput(rawJSON string, originalSchema, transportSchema map[string]a
 	}
 	result, ok := object(value)["text"].(string)
 	if !ok {
-		return "", outputSchemaError{location: "text", reason: SchemaReasonTypeMismatch}
+		return "", outputSchemaError{location: "text", reason: SchemaReasonTypeMismatch, expected: "string"}
 	}
 	return result, nil
 }
@@ -483,27 +493,52 @@ func ValidateOutput(rawJSON string, originalSchema, transportSchema map[string]a
 type outputSchemaError struct {
 	location string
 	reason   string
+	expected string
 }
 
 func (e outputSchemaError) Error() string { return errSchema.Error() }
 func (e outputSchemaError) Unwrap() error { return errSchema }
 
-// Report schema-declared field names, array indexes, and allowlisted reason codes.
-// Model values and undeclared object keys never become part of the location or reason.
+// Report schema-declared field names, array indexes, allowlisted reason codes, and expected JSON types.
+// Model values and undeclared object keys never become part of the location, reason, or expected type.
 func validatedOutputError(value any, schema map[string]any) error {
 	root := normalizedSchema(schema)
 	if root == nil {
 		return outputSchemaError{reason: SchemaReasonSchemaMismatch}
 	}
 	v := validator{root: root, budget: 100000}
-	location, reason := invalidOutputDetail(&v, root, value, "", 0)
+	location, reason, expected := invalidOutputDetail(&v, root, value, "", 0)
 	if !ValidOutputSchemaLocation(location) {
 		location = ""
 	}
 	if !ValidOutputSchemaReason(reason) {
 		reason = SchemaReasonSchemaMismatch
 	}
-	return outputSchemaError{location: location, reason: reason}
+	if !ValidOutputSchemaExpected(expected) {
+		expected = ""
+	}
+	return outputSchemaError{location: location, reason: reason, expected: expected}
+}
+
+func schemaExpectedType(v *validator, rawSchema any, depth int) string {
+	if depth > 8 {
+		return ""
+	}
+	schema := object(rawSchema)
+	if schema == nil {
+		return ""
+	}
+	if t, ok := schema["type"].(string); ok && ValidOutputSchemaExpected(t) {
+		return t
+	}
+	for _, name := range schemaRefs {
+		if ref, ok := schema[name]; ok {
+			if expected := schemaExpectedType(v, v.reference(text(ref)), depth+1); expected != "" {
+				return expected
+			}
+		}
+	}
+	return ""
 }
 
 var schemaPropertyName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,47}$`)
@@ -530,13 +565,13 @@ func joinSchemaIndex(path string, index int) string {
 	return candidate
 }
 
-func invalidOutputDetail(v *validator, rawSchema, value any, path string, depth int) (string, string) {
+func invalidOutputDetail(v *validator, rawSchema, value any, path string, depth int) (string, string, string) {
 	if depth > 8 || len(path) > 120 || v.exhausted {
-		return path, SchemaReasonSchemaMismatch
+		return path, SchemaReasonSchemaMismatch, ""
 	}
 	schema := object(rawSchema)
 	if schema == nil {
-		return path, SchemaReasonSchemaMismatch
+		return path, SchemaReasonSchemaMismatch, ""
 	}
 	for _, name := range schemaRefs {
 		if ref, ok := schema[name]; ok {
@@ -547,9 +582,10 @@ func invalidOutputDetail(v *validator, rawSchema, value any, path string, depth 
 		}
 	}
 	if t, ok := schema["type"]; ok && !matchesType(t, value) {
-		return path, SchemaReasonTypeMismatch
+		return path, SchemaReasonTypeMismatch, schemaExpectedType(v, schema, 0)
 	}
 	if fields := object(value); fields != nil {
+		properties := object(schema["properties"])
 		var missing []string
 		for _, rawKey := range array(schema["required"]) {
 			key := text(rawKey)
@@ -559,9 +595,8 @@ func invalidOutputDetail(v *validator, rawSchema, value any, path string, depth 
 		}
 		if len(missing) > 0 {
 			slices.Sort(missing)
-			return joinSchemaPath(path, missing[0]), SchemaReasonMissingRequired
+			return joinSchemaPath(path, missing[0]), SchemaReasonMissingRequired, schemaExpectedType(v, properties[missing[0]], 0)
 		}
-		properties := object(schema["properties"])
 		for _, key := range slices.Sorted(maps.Keys(properties)) {
 			child, present := fields[key]
 			if !present {
@@ -580,7 +615,7 @@ func invalidOutputDetail(v *validator, rawSchema, value any, path string, depth 
 			for _, pattern := range slices.Sorted(maps.Keys(patternProps)) {
 				p, err := regexp.Compile(pattern)
 				if err != nil {
-					return path, SchemaReasonSchemaMismatch
+					return path, SchemaReasonSchemaMismatch, schemaExpectedType(v, schema, 0)
 				}
 				if p.MatchString(key) {
 					found = true
@@ -590,7 +625,7 @@ func invalidOutputDetail(v *validator, rawSchema, value any, path string, depth 
 				}
 			}
 			if hasAddl && !found && !v.matches(addlSchema, item, depth+1) {
-				return path, SchemaReasonAdditionalProperty
+				return path, SchemaReasonAdditionalProperty, ""
 			}
 		}
 	}
@@ -611,7 +646,7 @@ func invalidOutputDetail(v *validator, rawSchema, value any, path string, depth 
 			}
 		}
 	}
-	return path, SchemaReasonSchemaMismatch
+	return path, SchemaReasonSchemaMismatch, schemaExpectedType(v, schema, 0)
 }
 
 func outputSchemaFault(code string, err error) *BridgeError {
@@ -623,6 +658,9 @@ func outputSchemaFault(code string, err error) *BridgeError {
 		}
 		if ValidOutputSchemaReason(located.reason) {
 			out.SchemaReason = located.reason
+		}
+		if ValidOutputSchemaExpected(located.expected) {
+			out.SchemaExpected = located.expected
 		}
 	}
 	return out

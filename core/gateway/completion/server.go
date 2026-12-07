@@ -151,6 +151,12 @@ func writeFailure(w http.ResponseWriter, err error, requestID string) {
 		if bridge.ValidOutputSchemaLocation(fault.SchemaLocation) {
 			w.Header().Set("X-Memlane-Output-Schema-Location", fault.SchemaLocation)
 		}
+		if bridge.ValidOutputSchemaReason(fault.SchemaReason) {
+			w.Header().Set("X-Memlane-Output-Schema-Reason", fault.SchemaReason)
+		}
+		if bridge.ValidOutputSchemaExpected(fault.SchemaExpected) {
+			w.Header().Set("X-Memlane-Output-Schema-Expected", fault.SchemaExpected)
+		}
 		if phase := string(fault.Phase); bridge.ValidDispatchPhase(phase) {
 			w.Header().Set("X-Memlane-Bridge-Phase", phase)
 		}

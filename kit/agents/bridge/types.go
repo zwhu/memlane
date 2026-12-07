@@ -61,14 +61,18 @@ func recognizedCause(err error) error {
 func IsRecognizedCause(err error) bool { return recognizedCause(err) != nil }
 
 func NewBridgeError(code string, status int, phase DispatchPhase, cause error) *BridgeError {
-	return NewBridgeErrorWithSchemaReason(code, status, phase, cause, "", "")
+	return NewBridgeErrorWithSchemaDetail(code, status, phase, cause, "", "", "")
 }
 
 func NewBridgeErrorWithSchema(code string, status int, phase DispatchPhase, cause error, schemaLocation string) *BridgeError {
-	return NewBridgeErrorWithSchemaReason(code, status, phase, cause, schemaLocation, "")
+	return NewBridgeErrorWithSchemaDetail(code, status, phase, cause, schemaLocation, "", "")
 }
 
 func NewBridgeErrorWithSchemaReason(code string, status int, phase DispatchPhase, cause error, schemaLocation, schemaReason string) *BridgeError {
+	return NewBridgeErrorWithSchemaDetail(code, status, phase, cause, schemaLocation, schemaReason, "")
+}
+
+func NewBridgeErrorWithSchemaDetail(code string, status int, phase DispatchPhase, cause error, schemaLocation, schemaReason, schemaExpected string) *BridgeError {
 	if !ValidDispatchPhase(string(phase)) {
 		phase = DispatchPhaseUnknown
 	}
@@ -78,6 +82,9 @@ func NewBridgeErrorWithSchemaReason(code string, status int, phase DispatchPhase
 	if !ValidOutputSchemaReason(schemaReason) {
 		schemaReason = ""
 	}
+	if !ValidOutputSchemaExpected(schemaExpected) {
+		schemaExpected = ""
+	}
 	return &BridgeError{
 		Code:           code,
 		Class:          ClassifyFault(code, status, cause),
@@ -86,6 +93,7 @@ func NewBridgeErrorWithSchemaReason(code string, status int, phase DispatchPhase
 		cause:          recognizedCause(cause),
 		SchemaLocation: schemaLocation,
 		SchemaReason:   schemaReason,
+		SchemaExpected: schemaExpected,
 	}
 }
 
@@ -105,6 +113,7 @@ type BridgeError struct {
 	Status         int
 	SchemaLocation string
 	SchemaReason   string
+	SchemaExpected string
 	Phase          DispatchPhase
 	cause          error
 }
@@ -122,6 +131,7 @@ func (e *BridgeError) HTTPStatus() int              { return e.Status }
 func (e *BridgeError) Error() string                { return e.Code }
 func (e *BridgeError) OutputSchemaLocation() string { return e.SchemaLocation }
 func (e *BridgeError) OutputSchemaReason() string   { return e.SchemaReason }
+func (e *BridgeError) OutputSchemaExpected() string { return e.SchemaExpected }
 
 func terminalFault(code string) *BridgeError {
 	return NewBridgeError(code, 502, DispatchPhaseTerminal, nil)

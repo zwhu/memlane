@@ -267,8 +267,18 @@ func TestSanitizeBridgeErrorSchemaReasonAllowlist(t *testing.T) {
 		in := bridge.NewBridgeErrorWithSchemaReason("pi_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "lessons[0].title", reason)
 		got := SanitizeBridgeError(in)
 		var be *bridge.BridgeError
-		if !errors.As(got, &be) || be.OutputSchemaLocation() != "lessons[0].title" || be.OutputSchemaReason() != reason {
+		if !errors.As(got, &be) || be.OutputSchemaLocation() != "lessons[0].title" || be.OutputSchemaReason() != reason || be.OutputSchemaExpected() != "" {
 			t.Fatalf("reason %q: got %#v", reason, got)
+		}
+	}
+
+	for _, expected := range []string{"object", "array", "string", "integer", "number", "boolean", "null"} {
+		in := bridge.NewBridgeErrorWithSchemaDetail("pi_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "lessons[0].search_terms", bridge.SchemaReasonTypeMismatch, expected)
+		got := SanitizeBridgeError(in)
+		var be *bridge.BridgeError
+		if !errors.As(got, &be) || be.OutputSchemaLocation() != "lessons[0].search_terms" ||
+			be.OutputSchemaReason() != bridge.SchemaReasonTypeMismatch || be.OutputSchemaExpected() != expected {
+			t.Fatalf("expected %q: got %#v", expected, got)
 		}
 	}
 
@@ -279,11 +289,12 @@ func TestSanitizeBridgeErrorSchemaReasonAllowlist(t *testing.T) {
 		Phase:          "private phase",
 		SchemaLocation: "private\nsecret_key",
 		SchemaReason:   "raw model text secret",
+		SchemaExpected: "secret expected type",
 	}
 	got := SanitizeBridgeError(dirty)
 	var be *bridge.BridgeError
 	if !errors.As(got, &be) || be.Code != "pi_schema_failed" || be.Phase != bridge.DispatchPhaseUnknown ||
-		be.OutputSchemaLocation() != "" || be.OutputSchemaReason() != "" {
+		be.OutputSchemaLocation() != "" || be.OutputSchemaReason() != "" || be.OutputSchemaExpected() != "" {
 		t.Fatalf("dirty error not scrubbed: %#v", got)
 	}
 }
@@ -305,6 +316,7 @@ func TestExecutorLogsAllowlistedSchemaDiagnostics(t *testing.T) {
 			banSubstrings: []string{
 				"schema_reason=",
 				"schema_location=",
+				"schema_expected=",
 			},
 		},
 		{
@@ -316,6 +328,7 @@ func TestExecutorLogsAllowlistedSchemaDiagnostics(t *testing.T) {
 			},
 			banSubstrings: []string{
 				"schema_location=",
+				"schema_expected=",
 			},
 		},
 		{
@@ -324,6 +337,17 @@ func TestExecutorLogsAllowlistedSchemaDiagnostics(t *testing.T) {
 			wantSubstrings: []string{
 				"status=502 code=pi_schema_failed",
 				"schema_reason=type_mismatch schema_location=lessons[0].title",
+			},
+			banSubstrings: []string{
+				"schema_expected=",
+			},
+		},
+		{
+			name:    "pi_schema_failed_reason_location_and_expected",
+			execErr: bridge.NewBridgeErrorWithSchemaDetail("pi_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "lessons[0].search_terms", bridge.SchemaReasonTypeMismatch, "array"),
+			wantSubstrings: []string{
+				"status=502 code=pi_schema_failed",
+				"schema_reason=type_mismatch schema_location=lessons[0].search_terms schema_expected=array",
 			},
 		},
 		{
@@ -334,6 +358,7 @@ func TestExecutorLogsAllowlistedSchemaDiagnostics(t *testing.T) {
 				Phase:          bridge.DispatchPhaseTerminal,
 				SchemaLocation: "secret\nundeclared_key",
 				SchemaReason:   "private raw model output",
+				SchemaExpected: "secret expected type",
 			},
 			wantSubstrings: []string{
 				"status=502 code=pi_schema_failed",
@@ -341,6 +366,7 @@ func TestExecutorLogsAllowlistedSchemaDiagnostics(t *testing.T) {
 			banSubstrings: []string{
 				"schema_reason=",
 				"schema_location=",
+				"schema_expected=",
 				"secret",
 				"private",
 				"undeclared_key",

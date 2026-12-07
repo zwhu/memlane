@@ -697,3 +697,82 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 		t.Fatalf("stale in-flight ResolveActive overwrote shrunk limit: got %d, want 4", got)
 	}
 }
+
+func TestHTTPFailureEmitsAllowlistedOutputSchemaHeaders(t *testing.T) {
+	profile := exitProfile(t, 0)
+	cases := []struct {
+		name         string
+		execErr      error
+		wantLoc      string
+		wantReason   string
+		wantExpected string
+		wantPhase    string
+	}{
+		{
+			name:         "type_mismatch_all_three_headers",
+			execErr:      bridge.NewBridgeErrorWithSchemaDetail("pi_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "lessons[0].search_terms", bridge.SchemaReasonTypeMismatch, "array"),
+			wantLoc:      "lessons[0].search_terms",
+			wantReason:   bridge.SchemaReasonTypeMismatch,
+			wantExpected: "array",
+			wantPhase:    string(bridge.DispatchPhaseTerminal),
+		},
+		{
+			name:         "enum_schema_mismatch_with_string_expected",
+			execErr:      bridge.NewBridgeErrorWithSchemaDetail("codex_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "lessons[0].lesson_type", bridge.SchemaReasonSchemaMismatch, "string"),
+			wantLoc:      "lessons[0].lesson_type",
+			wantReason:   bridge.SchemaReasonSchemaMismatch,
+			wantExpected: "string",
+			wantPhase:    string(bridge.DispatchPhaseTerminal),
+		},
+		{
+			name:       "invalid_json_reason_only",
+			execErr:    bridge.NewBridgeErrorWithSchemaDetail("pi_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "", bridge.SchemaReasonInvalidJSON, ""),
+			wantReason: bridge.SchemaReasonInvalidJSON,
+			wantPhase:  string(bridge.DispatchPhaseTerminal),
+		},
+		{
+			name: "dirty_struct_literal_headers_omitted",
+			execErr: &bridge.BridgeError{
+				Code:           "pi_schema_failed",
+				Status:         502,
+				Phase:          "private phase",
+				SchemaLocation: "secret\nundeclared_key",
+				SchemaReason:   "raw secret model output",
+				SchemaExpected: "secret expected type",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t, Config{
+				Token: testToken,
+				Gate:  StaticProfileGate{profile},
+				Executor: func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error) {
+					return "", tc.execErr
+				},
+			})
+			w := completeRequest(s, t.Context())
+			var be *bridge.BridgeError
+			if !errors.As(tc.execErr, &be) {
+				t.Fatalf("test error must be BridgeError: %v", tc.execErr)
+			}
+			failCode(t, w, be.Status, be.Code)
+			if got := w.Header().Get("X-Memlane-Output-Schema-Location"); got != tc.wantLoc {
+				t.Fatalf("X-Memlane-Output-Schema-Location = %q, want %q", got, tc.wantLoc)
+			}
+			if got := w.Header().Get("X-Memlane-Output-Schema-Reason"); got != tc.wantReason {
+				t.Fatalf("X-Memlane-Output-Schema-Reason = %q, want %q", got, tc.wantReason)
+			}
+			if got := w.Header().Get("X-Memlane-Output-Schema-Expected"); got != tc.wantExpected {
+				t.Fatalf("X-Memlane-Output-Schema-Expected = %q, want %q", got, tc.wantExpected)
+			}
+			if got := w.Header().Get("X-Memlane-Bridge-Phase"); got != tc.wantPhase {
+				t.Fatalf("X-Memlane-Bridge-Phase = %q, want %q", got, tc.wantPhase)
+			}
+			if strings.Contains(w.Body.String(), "secret") || strings.Contains(w.Body.String(), "private") {
+				t.Fatalf("leaked secret in response body: %s", w.Body.String())
+			}
+		})
+	}
+}

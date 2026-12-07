@@ -499,6 +499,10 @@ func schemaDiagnosticSuffix(err error) string {
 		suffix.WriteString(" schema_location=")
 		suffix.WriteString(location)
 	}
+	if expected := be.OutputSchemaExpected(); bridge.ValidOutputSchemaExpected(expected) {
+		suffix.WriteString(" schema_expected=")
+		suffix.WriteString(expected)
+	}
 	return suffix.String()
 }
 
