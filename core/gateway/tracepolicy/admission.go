@@ -45,7 +45,11 @@ var directTraceToolsByHost = map[string]map[string]string{
 	hooks.HostTraeIDE: traeDirectTraceTools,
 	hooks.HostTraeX:   traeDirectTraceTools,
 	hooks.HostAntigravity: {
+		// Legacy names.
 		"view_file": "", "view_code_item": "", "grep_search": "search", "find_by_name": "search", "list_dir": "search",
+		// Current read-only built-ins and passive swarm-board polling.
+		"read_file": "", "list_resources": "resource", "read_resource": "resource",
+		"read_board": "board", "swarm_wait": "board",
 	},
 }
 
@@ -176,7 +180,7 @@ func passiveTraceParam(key string, value any, command, group string) bool {
 	case "path", "file", "file_path", "filepath", "filename", "file_name", "directory", "dir", "cwd", "uri",
 		"notebook_path", "absolute_path", "target_file", "symbol", "code_item", "page_token", "cursor":
 		return isText
-	case "offset", "limit", "start_line", "end_line", "start", "end", "line", "line_start", "line_end", "page", "page_size", "max_results":
+	case "offset", "limit", "start_line", "end_line", "start", "end", "line", "line_start", "line_end", "page", "page_size", "max_results", "startline", "endline", "byteoffset":
 		if isText {
 			return traceInteger.MatchString(text)
 		}
@@ -192,6 +196,24 @@ func passiveTraceParam(key string, value any, command, group string) bool {
 		})
 	case "query", "pattern", "glob", "filter", "include", "exclude", "file_type":
 		return group == "search" && isText
+	case "servername":
+		return group == "resource" && isText
+	case "since":
+		if group != "board" {
+			return false
+		}
+		if isText {
+			return traceInteger.MatchString(text)
+		}
+		return traceNumberParam(value)
+	case "seqs":
+		seqs, ok := value.([]any)
+		return group == "board" && ok && !slices.ContainsFunc(seqs, func(seq any) bool { return !traceNumberParam(seq) })
+	case "status", "mentions_only":
+		_, ok := value.(bool)
+		return group == "board" && ok
+	case "channel":
+		return group == "board" && isText
 	case "recursive", "ignore_case", "case_sensitive", "hidden":
 		_, ok := value.(bool)
 		return group == "search" && ok
