@@ -21,7 +21,7 @@ const (
 	maxTranscriptTailBytes = 1 << 20
 	maxTranscriptHeadBytes = 64 << 10
 	maxSwarmMembersBytes   = 128 << 10
-	maxHeadSystemScan      = 8
+	maxHeadSystemScan      = 64
 )
 
 type antigravityTranscriptRecord struct {
@@ -159,6 +159,28 @@ func extractAntigravityMessageSender(content string) string {
 	return ""
 }
 
+func antigravityMessageBody(content string) string {
+	_, body, found := strings.Cut(content, "content=")
+	if !found {
+		return ""
+	}
+	body, _, _ = strings.Cut(body, "</SYSTEM_MESSAGE>")
+	return strings.TrimSpace(body)
+}
+
+func isAntigravitySwarmBoardNotice(content string) bool {
+	return strings.HasPrefix(antigravityMessageBody(content), "[swarm] new board message")
+}
+
+func isAntigravitySwarmAssignment(content string) bool {
+	body := antigravityMessageBody(content)
+	if body == "" {
+		return false
+	}
+	return strings.HasPrefix(body, "You have just started. Your assignment") ||
+		extractAntigravitySwarmRoleFromContent(content) != ""
+}
+
 func antigravityMessageOpening(content string) string {
 	if _, body, found := strings.Cut(content, "content="); found {
 		content = body
@@ -271,6 +293,7 @@ func resolveAntigravityParent(in object) (string, string, error) {
 		return "", "", err
 	}
 	var parentUUID, matchedContent string
+	var fallbackParentUUID, fallbackContent string
 	scanned := 0
 	for rec := range transcriptRecords[antigravityTranscriptRecord](raw) {
 		if scanned == maxHeadSystemScan {
@@ -290,9 +313,22 @@ func resolveAntigravityParent(in object) (string, string, error) {
 		if currentSessionID != "" && strings.EqualFold(normalizeAntigravitySessionID(sender), currentSessionID) {
 			continue
 		}
-		parentUUID = sender
-		matchedContent = rec.Content
-		break
+		if isAntigravitySwarmBoardNotice(rec.Content) {
+			continue
+		}
+		if isAntigravitySwarmAssignment(rec.Content) {
+			parentUUID = sender
+			matchedContent = rec.Content
+			break
+		}
+		if fallbackParentUUID == "" {
+			fallbackParentUUID = sender
+			fallbackContent = rec.Content
+		}
+	}
+	if parentUUID == "" {
+		parentUUID = fallbackParentUUID
+		matchedContent = fallbackContent
 	}
 	if parentUUID == "" {
 		if parent := antigravityBTWParent(transcriptPath, currentSessionID); parent != "" {
