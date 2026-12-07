@@ -864,3 +864,59 @@ func TestOverviewRefreshAutomaticAndPreservesView(t *testing.T) {
 	require(t, v.Loading, "foreground did not refresh stale homepage")
 	drainReading(t, updates, func() bool { return !v.Loading && !v.ActivityLoading })
 }
+
+func TestOverviewRecentRowCompactHeightDateRightAlignAndHidesZeroRecall(t *testing.T) {
+	a := overviewFixture(t)
+	v := &a.overviewState
+	day := "2026-12-07"
+	v.Snapshot.Knowledge = []Item{
+		{
+			ID:           "zero-recall",
+			Dataset:      "0",
+			Kind:         "知识",
+			Title:        "成本预估与实际净增行数对照",
+			Date:         day,
+			ReadingState: "ready",
+			Document:     &Document{ID: "zero-recall", FirstSourceDate: day, Created: day + "T08:00:00Z"},
+			RecallStats:  &KnowledgeRecallStats{Count: 0},
+		},
+		{
+			ID:           "long-zero-recall",
+			Dataset:      "0",
+			Kind:         "知识",
+			Title:        "Memlane dev 更新流程：守护进程优雅停止重编译，桌面端替换 .app 后重开窗口并校验健康状态",
+			Date:         day,
+			ReadingState: "ready",
+			Document:     &Document{ID: "long-zero-recall", FirstSourceDate: day, Created: day + "T08:00:00Z"},
+			RecallStats:  &KnowledgeRecallStats{Count: 0},
+		},
+		{
+			ID:           "pos-recall",
+			Dataset:      "0",
+			Kind:         "知识",
+			Title:        "带 enum 的新 Schema 真机回环基线",
+			Date:         "2026-12-06",
+			ReadingState: "ready",
+			Document:     &Document{ID: "pos-recall", FirstSourceDate: "2026-12-06", Created: "2026-12-06T08:00:00Z"},
+			RecallStats:  &KnowledgeRecallStats{Count: 3, StartedAt: day + "T00:00:00Z"},
+		},
+	}
+	tt := ui.NewTester(a.overviewShell, 1200, 820)
+	tt.Frame()
+
+	row1, ok := tt.Find("成本预估与实际净增行数对照")
+	require(t, ok, "missing first recent memory row")
+	requiref(t, row1.H >= 52 && row1.H <= 68, "single-line recent row height should be compact (~54-62px), got %.1f", row1.H)
+
+	row2, ok := tt.Find("Memlane dev 更新流程：守护进程优雅停止重编译，桌面端替换 .app 后重开窗口并校验健康状态")
+	require(t, ok, "missing long-title recent memory row")
+	requiref(t, row2.H-row1.H >= -1 && row2.H-row1.H <= 1, "long title should clamp to single line with same row height: short=%.1f long=%.1f", row1.H, row2.H)
+
+	date1, ok := tt.Find(day)
+	require(t, ok, "missing right-aligned date on first row")
+	// Date should sit near the right edge of the row (accounting for right padding + chevron + gap).
+	requiref(t, date1.X+date1.W >= row1.X+row1.W-52, "date should be right-aligned in row: row=%+v date=%+v", row1, date1)
+
+	require(t, !tt.HasText("召回 0"), "list should hide zero recall chip")
+	require(t, tt.HasText("召回 3"), "list should show positive recall chip")
+}

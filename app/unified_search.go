@@ -288,7 +288,7 @@ func (a *App) initSearch() {
 
 func renderSearchMetadata(c *ui.Context, i Item) {
 	if strings.Contains(i.Kind, "知识") {
-		v4RecallChip(c, i)
+		v4ListRecallChip(c, i)
 		if cat := knowledgeCategoryLabel(i); cat != "" {
 			v4CategoryChip(c, cat).Shrink(1).MinWidth(0)
 		}

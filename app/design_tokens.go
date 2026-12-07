@@ -167,3 +167,10 @@ func v4RecallChip(c *ui.Context, i Item) ui.Element {
 	}
 	return kitui.RecallChip(c, &tok.Tokens, label, tip, count)
 }
+
+func v4ListRecallChip(c *ui.Context, i Item) {
+	if i.RecallStats == nil || i.RecallStats.Count <= 0 {
+		return
+	}
+	v4RecallChip(c, i)
+}

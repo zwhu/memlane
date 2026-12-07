@@ -219,7 +219,7 @@ func (a *App) knowledgeListItem(c *ui.Context, s *pane, i Item, index int) {
 		TitleSlot: func() { a.knowledgeListPreview(c, s, i) },
 		Badges: func() {
 			agentLogo(c, recentAgentIcon(i), 16).Shrink(0).Tooltip("来源 Agent：" + sourceAgentName(i))
-			v4RecallChip(c, i)
+			v4ListRecallChip(c, i)
 			if cat := knowledgeCategoryLabel(i); cat != "" {
 				v4CategoryChip(c, cat).Shrink(1).MinWidth(0)
 			}

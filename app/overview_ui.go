@@ -53,7 +53,7 @@ func (a *App) initOverview() {
 		OpenItem: a.openOverviewItem, OpenRecalled: a.openRecalledCards, SourceName: a.overviewSourceName,
 		RenderAgentIcon: func(c *ui.Context, item Item) { agentLogo(c, recentAgentIcon(item), 20) },
 		RenderItemBadges: func(c *ui.Context, item Item) {
-			v4RecallChip(c, item)
+			v4ListRecallChip(c, item)
 			knowledgeBasisTag(c, item)
 		},
 		RenderTopBanners: a.overviewTopBanners,

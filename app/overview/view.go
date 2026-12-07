@@ -89,7 +89,7 @@ func (a *Controller) RenderHome(c *ui.Context) {
 func (a *Controller) knowledgeRow(c *ui.Context, now time.Time, i Item, idx int, prevHovered bool) bool {
 	tok, v := a.tokens(), a.State
 	row := ui.ButtonBase(c.Key(fmt.Sprintf("recent-%d-%s", v.KnowledgeRun, i.Key()))).Role(ui.RoleButton).Cursor(ui.CursorPointer).
-		Label(i.Title).FillWidth().Justify(ui.Start).AlignItems(ui.Center).MinHeight(rowHeight2).Padding(sp3, sp2).Radius(radius).Gap(sp3).BorderWidth(0)
+		Label(i.Title).FillWidth().Justify(ui.Start).AlignItems(ui.Center).MinHeight(rowHeight2).Padding(sp2, sp2).Radius(radius).Gap(sp3).BorderWidth(0)
 	hovered, hoverBg := row.Hovered(), tok.BgElevated
 	if tok.Dark {
 		hoverBg = tok.Fill1
@@ -112,29 +112,28 @@ func (a *Controller) knowledgeRow(c *ui.Context, now time.Time, i Item, idx int,
 				ui.Icon(c, kitui.IconDoc).FontSize(20).TextColor(tok.Text3)
 			}
 		})
-		ui.Column(c).Gap(4).Grow(1).MinWidth(0).Children(func() {
-			ui.Column(c).FillWidth().MinHeight(38).Justify(ui.Center).Children(func() {
-				if a.TitlePending != nil && a.TitlePending(i) {
-					ui.Column(c).FillWidth().Gap(8).Children(func() {
-						ui.Box(c).FillWidth().Height(12).Radius(4).Background(tok.Fill2)
-						ui.Box(c).Width(220).Height(12).Radius(4).Background(tok.Fill1)
-					})
-				} else {
-					prev := KnowledgePreview(i.Title)
-					kitui.InlineMarkdown(c, tok, prev, fsBody, 500, 1.45, tok.Text1).MaxLines(2).Tooltip(stripInlineBackticks(prev))
-				}
-			})
+		ui.Column(c).Gap(sp1).Grow(1).MinWidth(0).Children(func() {
+			if a.TitlePending != nil && a.TitlePending(i) {
+				ui.Column(c).FillWidth().MinHeight(32).Justify(ui.Center).Gap(sp2).Children(func() {
+					ui.Box(c).FillWidth().Height(12).Radius(radiusSmall).Background(tok.Fill2)
+					ui.Box(c).Width(220).Height(12).Radius(radiusSmall).Background(tok.Fill1)
+				})
+			} else {
+				prev := KnowledgePreview(i.Title)
+				kitui.InlineMarkdown(c, tok, prev, fsBody, 500, 1.45, tok.Text1).FillWidth().MinWidth(0).MaxLines(1).Tooltip(stripInlineBackticks(prev))
+			}
 			date, ok := a.date(i, now.Location())
 			if !ok {
 				date = "来源日期未知"
 			}
-			ui.Row(c).AlignItems(ui.Center).Gap(sp2).Children(func() {
+			ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
 				source := a.sourceName(i)
 				kitui.Text(c, tok, MiddleProjectName(source), homeReadableMeta).Tooltip("所属项目：" + source).MaxLines(1)
 				if a.RenderItemBadges != nil {
 					a.RenderItemBadges(c, i)
 				}
-				kitui.Text(c, tok, date, homeReadableMeta)
+				ui.Spacer(c)
+				kitui.Text(c, tok, date, homeReadableMeta).FontFeatures("tnum").SingleLine().Shrink(0)
 			})
 		})
 		chevColor := tok.Text4.Alpha(0)

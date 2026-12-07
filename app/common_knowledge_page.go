@@ -171,7 +171,7 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 						Badges: func() {
 							agentLogo(c, recentAgentIcon(i), 16).Shrink(0).Tooltip("来源 Agent：" + sourceAgentName(i))
 							v4CategoryChip(c, commonCategoryLabel(i.CommonCategory)).Shrink(1).MinWidth(0)
-							v4RecallChip(c, i)
+							v4ListRecallChip(c, i)
 						},
 						Trailing: func() {
 							ui.Text(c, displayDate(i.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
