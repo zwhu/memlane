@@ -48,6 +48,17 @@ const documentEdgesSchema = `"edges":{"type":"array","items":{
   "properties":{` + edgeFields + `}
 }}`
 
+const adjudicationDecisionSchema = `"decisions":{"type":"array","items":{
+  "type":"object","additionalProperties":false,
+  "required":["draft_index","action","reuse_state_key","supersede_ids"],
+  "properties":{
+    "draft_index":{"type":"integer"},
+    "action":{"type":"string","enum":["keep","drop_duplicate","supersede"]},
+    "reuse_state_key":{"type":"string"},
+    "supersede_ids":{"type":"array","items":{"type":"string"}}
+  }
+}}`
+
 func extractionSchema(required, fields string) json.RawMessage {
 	return json.RawMessage(`{"type":"object","additionalProperties":false,"required":[` + required + `],"properties":{` + fields + `}}`)
 }
@@ -57,6 +68,7 @@ var (
 	CodingDistillOnlySchema     = extractionSchema(`"lessons"`, lessonSchema)
 	sessionGraphSchema          = extractionSchema(`"entities","edges"`, entitiesSchema+","+sessionEdgesSchema)
 	GraphExtractionSchema       = extractionSchema(`"entities","edges"`, entitiesSchema+","+documentEdgesSchema)
+	LessonAdjudicationSchema    = extractionSchema(`"decisions"`, adjudicationDecisionSchema)
 )
 
 // Direct strict providers require all declared properties on the wire. The

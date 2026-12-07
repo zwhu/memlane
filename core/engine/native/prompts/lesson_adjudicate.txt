@@ -1,0 +1,13 @@
+你负责在写入长期记忆前，对照同项目已有记忆候选，对本窗口提炼出的草稿记忆（drafts）逐条做去重与换版裁决。
+输入为纯 JSON，包含 window_date（本窗口日期）和 drafts 数组；每条草稿包含 draft_index、lesson_type、state_key、title、statement、effective_date，以及该草稿在同库检索到的 candidates（每条含 id、lesson_type、state_key、effective_date、title、statement）。
+
+请对每条草稿在以下三种 action 中三选一：
+1. drop_duplicate：草稿的核心事实、结论或避坑要点已被某条 candidates（或同批更靠前的另一条草稿）实质覆盖，无实质新信息（包括纯措辞转述、跨 lesson_type 重复记录、同一坑的重复描述）→ 丢弃不入库。reuse_state_key 填 ""，supersede_ids 填 []。
+2. supersede：草稿的新证据更新、修复或推翻了某条（或多条）已有候选旧记忆（例如“尚未修复→已修复”、“旧触发规则→新触发规则”、“旧路径/旧结论→新落地实现”、新版 test-baseline 取代旧版，即使跨 lesson_type 或旧记忆无 state_key）→ 保留新草稿，在 supersede_ids 填入被取代的候选 id（可填 1 个或多个，必须严格来自该草稿自己的 candidates 列表）。若新草稿的 lesson_type 为 state 或 pitfall，且某被取代候选有合适的规范非空 state_key，则在 reuse_state_key 填入该键以消除键名漂移；否则填 ""。
+   - 严禁误杀独立维度：若草稿只是同一问题的“根因之二 / 独立补充维度 / 不同层级的补充事实”，并未推翻或替代旧结论，应选 keep 而非 supersede。
+   - 严禁时间倒挂：若候选的 effective_date 严格晚于本窗口日期（draft 的 effective_date 或 window_date），不得将该候选放入 supersede_ids，也不得复用其 state_key。
+3. keep：草稿包含候选未覆盖的独立新事实，且未推翻任何已有候选 → 保留入库。reuse_state_key 填 ""，supersede_ids 填 []。
+
+严格按指定 JSON Schema 输出纯 JSON（不要使用 Markdown 代码块围栏）：
+- 顶层仅包含 decisions 数组，为每条输入草稿输出且仅输出一条决策。
+- 严禁编造或改写候选 id；reuse_state_key 和 supersede_ids 无值时分别填 "" 和 []，不要省略任何字段。

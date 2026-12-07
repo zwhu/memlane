@@ -38,7 +38,9 @@ source_index_stripped lesson_rejected_no_valid_source lesson_rejected_falsified_
 source_phrase_omitted source_phrase_entry_unlisted source_phrase_unmatched
 source_phrase_wrong_entry source_phrase_ambiguous source_phrase_role_repaired
 lesson_source_repaired graph_endpoint_name_missing graph_endpoint_type_mismatch
-group_graph_dependency_changed cancelled timeout missing_raw_entries model_unavailable extract_failed`)
+group_graph_dependency_changed cancelled timeout missing_raw_entries model_unavailable extract_failed
+adjudication_fallback_keep adjudication_index_invalid adjudication_target_invalid
+adjudication_date_inversion adjudication_state_key_invalid`)
 
 func sanitizeExtractionDiagnostic(d engine.ExtractionDiagnostic) engine.ExtractionDiagnostic {
 	if !extractionDiagnosticCodes[d.Code] && !isDefiniteSessionOutputCode(d.Code) {
@@ -70,7 +72,7 @@ func schemaFailureCode(path string) string {
 
 var sourceFieldPosition = regexp.MustCompile(`^lessons\[[0-9]{1,7}\]\.(source_entry_ids\[[0-9]{1,7}\]|source_phrases\[[0-9]{1,7}\]\.entry_id)$`)
 
-var sessionOutputPosition = regexp.MustCompile(`^(lessons|entities|edges)(\[[0-9]{1,7}\](\.(title|statement|why_learned|lesson_type|state_key|source_indices|source_index|search_terms|source_entry_ids|source_phrases|entry_id|role|phrase|name|entity_type|summary|aliases|lesson_index|src_name|src_type|dst_name|dst_type|rel|fact_text)(\[[0-9]{1,7}\](\.(entry_id|source_index|role|phrase))?)?)?)?$`)
+var sessionOutputPosition = regexp.MustCompile(`^(lessons|entities|edges|decisions)(\[[0-9]{1,7}\](\.(title|statement|why_learned|lesson_type|state_key|source_indices|source_index|search_terms|source_entry_ids|source_phrases|entry_id|role|phrase|name|entity_type|summary|aliases|lesson_index|src_name|src_type|dst_name|dst_type|rel|fact_text|draft_index|action|reuse_state_key|supersede_ids)(\[[0-9]{1,7}\](\.(entry_id|source_index|role|phrase))?)?)?)?$`)
 
 func bridgeOutputError(code, path string) error {
 	if sourceFieldPosition.MatchString(path) {

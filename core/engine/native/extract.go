@@ -228,6 +228,8 @@ func resetStructuredTarget(target any) {
 		*dst = distillOutput{}
 	case *graphOutput:
 		*dst = graphOutput{}
+	case *adjudicationOutput:
+		*dst = adjudicationOutput{}
 	}
 }
 
@@ -299,6 +301,7 @@ func getPrompt(name string) string {
 
 type lessonOutput struct {
 	AgentID       string         `json:"-"`
+	SupersedeIDs  []string       `json:"-"`
 	Title         string         `json:"title"`
 	Statement     string         `json:"statement"`
 	WhyLearned    string         `json:"why_learned"`
@@ -362,19 +365,43 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds string
 		}
 		return result, false, err
 	}
-	result.Lessons = lessons
 	if split {
 		if len(lessons) == 0 {
+			result.Lessons = lessons
+			return result, discoveredSplit, nil
+		}
+		lessons, _, err = e.adjudicateLessons(ctx, run, ds, window.SessionDate, lessons, diagnostics)
+		if err != nil {
+			return distillOutput{}, discoveredSplit, err
+		}
+		result.Lessons = lessons
+		if len(lessons) == 0 {
+			result.Entities, result.Edges = nil, nil
 			return result, discoveredSplit, nil
 		}
 		input := "ENTITY GLOSSARY\n\nLESSONS (zero-based)\n" + jsonList(lessons)
 		if err := run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", input, "GraphExtraction", sessionGraphSchema, &result.graphOutput); err != nil {
 			return result, discoveredSplit, err
 		}
-		remap = nil // The second call indexes the filtered lessons.
+		err = e.filterSessionGraph(ctx, ds, &result.graphOutput, nil, len(lessons), diagnostics)
+		return result, discoveredSplit, err
 	}
-	err = e.filterSessionGraph(ctx, ds, &result.graphOutput, remap, len(lessons), diagnostics)
-	return result, discoveredSplit, err
+	result.Lessons = lessons
+	if err := e.filterSessionGraph(ctx, ds, &result.graphOutput, remap, len(lessons), diagnostics); err != nil {
+		return result, discoveredSplit, err
+	}
+	if len(lessons) == 0 {
+		return result, discoveredSplit, nil
+	}
+	keptLessons, adjRemap, err := e.adjudicateLessons(ctx, run, ds, window.SessionDate, lessons, diagnostics)
+	if err != nil {
+		return result, discoveredSplit, err
+	}
+	result.Lessons = keptLessons
+	if adjRemap != nil {
+		remapGraphAfterAdjudication(&result.graphOutput, adjRemap, len(keptLessons))
+	}
+	return result, discoveredSplit, nil
 }
 
 func entityKey(name, kind string) [2]string { return [2]string{NormalizeText(name), kind} }
@@ -778,6 +805,9 @@ func (sqliteMemoryPublisher) PublishLessonTx(ctx context.Context, tx *sql.Tx, ds
  AND (?='' OR (agent_id=? AND session_id=? AND source_message_ids_json=?)) ORDER BY effective_date DESC,id LIMIT 1`,
 		ds, hash, lesson.Type, lesson.StateKey, lesson.AgentID, lesson.AgentID, session, sources)
 	if err == nil {
+		if err := applyExplicitSupersedesTx(ctx, tx, ds, existing, date, stamp, lesson.SupersedeIDs); err != nil {
+			return "", err
+		}
 		return existing, nil
 	}
 	if !isMissing(err) {
@@ -796,23 +826,29 @@ func (sqliteMemoryPublisher) PublishLessonTx(ctx context.Context, tx *sql.Tx, ds
 	if err := storeGraph(ctx, tx, ds, id, hash, date, graph, index); err != nil {
 		return "", err
 	}
-	if lesson.StateKey == "" {
-		return id, nil
-	}
-	ids, err := sqliteutil.Strings(ctx, tx, `SELECT id FROM memories WHERE dataset_id=? AND kind='memory' AND lesson_type=? AND state_key=? AND lifecycle_state IN ('active','stale')
+	winnerID := id
+	if lesson.StateKey != "" {
+		ids, err := sqliteutil.Strings(ctx, tx, `SELECT id FROM memories WHERE dataset_id=? AND kind='memory' AND lesson_type=? AND state_key=? AND lifecycle_state IN ('active','stale')
  ORDER BY effective_date DESC,(id=?) DESC,id`, ds, lesson.Type, lesson.StateKey, id)
-	if err != nil {
-		return "", err
-	}
-	for _, loser := range ids[1:] {
-		if err := forgetMemoryIndexes(ctx, tx, ds, []string{loser}); err != nil {
+		if err != nil {
 			return "", err
 		}
-		if err := sqliteutil.Exec(ctx, tx, "UPDATE memories SET lifecycle_state='superseded',superseded_by_id=?,updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", ids[0], stamp, v30SortTSDescKey(stamp), ds, loser); err != nil {
+		winnerID = ids[0]
+		for _, loser := range ids[1:] {
+			if err := forgetMemoryIndexes(ctx, tx, ds, []string{loser}); err != nil {
+				return "", err
+			}
+			if err := sqliteutil.Exec(ctx, tx, "UPDATE memories SET lifecycle_state='superseded',superseded_by_id=?,updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", winnerID, stamp, v30SortTSDescKey(stamp), ds, loser); err != nil {
+				return "", err
+			}
+		}
+	}
+	if winnerID == id {
+		if err := applyExplicitSupersedesTx(ctx, tx, ds, winnerID, date, stamp, lesson.SupersedeIDs); err != nil {
 			return "", err
 		}
 	}
-	return ids[0], nil
+	return winnerID, nil
 }
 
 func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest, run structuredRun, out *engine.ExtractResult) error {
