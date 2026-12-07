@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1210,4 +1211,39 @@ func TestProjectDuplicatePathConflictAcrossAPI(t *testing.T) {
 	manage(t, s, http.MethodDelete, "/api/projects/proj-a", "", http.StatusNoContent)
 	manage(t, s, http.MethodPost, "/api/projects/proj-b/aliases",
 		fmt.Sprintf(`{"path":%q}`, realDir), http.StatusOK)
+}
+
+func TestCodexThreadNamesMatchesSymlinkedWorkspace(t *testing.T) {
+	_, store, _ := testServer(t, nil)
+	ctx := t.Context()
+
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-repo")
+	subDir := filepath.Join(realDir, "pkg")
+	must(t, os.MkdirAll(subDir, 0o700))
+	symDir := filepath.Join(base, "repo-link")
+	must(t, os.Symlink(realDir, symDir))
+	profileDir := filepath.Join(base, "codex-profile")
+	must(t, os.MkdirAll(profileDir, 0o700))
+
+	must(t, store.UpsertProject(ctx, domain.Project{
+		ID: "proj-sym", Name: "SymRepo", DatasetID: "ds-sym", Aliases: []string{realDir},
+	}))
+	must(t, store.UpsertAgent(ctx, domain.Agent{
+		ID: "agent-codex-sym", Name: "CodexSym", Kind: "codex", HostProfile: profileDir,
+	}))
+
+	db, err := sql.Open("sqlite", filepath.Join(profileDir, "state_5.sqlite"))
+	must(t, err)
+	_, err = db.Exec(`CREATE TABLE threads(id TEXT PRIMARY KEY, name TEXT, cwd TEXT)`)
+	must(t, err)
+	_, err = db.Exec(`INSERT INTO threads VALUES ('thr-1', 'Symlinked native title', ?)`, filepath.Join(symDir, "pkg"))
+	must(t, err)
+	must(t, db.Close())
+
+	got := codexThreadNames(ctx, store.Reader(), map[string][]string{"agent-codex-sym": {"thr-1"}}, "")
+	wantKey := codexThreadKey{Dataset: domain.CatalogIdentityKey("ds-sym"), Agent: "agent-codex-sym", ID: "thr-1"}
+	if got[wantKey] != "Symlinked native title" {
+		t.Fatalf("codexThreadNames symlink lookup = %+v, want %q for %+v", got, "Symlinked native title", wantKey)
+	}
 }

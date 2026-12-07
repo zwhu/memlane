@@ -301,12 +301,16 @@ func adoptionRelPath(raw string, aliases []string) string {
 	}
 	var rel string
 	if filepath.IsAbs(raw) {
-		target := filepath.Clean(raw)
+		target := domain.CanonicalWorkspacePath(raw)
+		if target == "" {
+			return ""
+		}
 		for _, alias := range aliases {
-			if !filepath.IsAbs(alias) {
+			canonAlias := domain.CanonicalWorkspacePath(alias)
+			if canonAlias == "" {
 				continue
 			}
-			r, err := filepath.Rel(filepath.Clean(alias), target)
+			r, err := filepath.Rel(canonAlias, target)
 			if err == nil && r != "." && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
 				rel = filepath.ToSlash(r)
 				break

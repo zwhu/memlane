@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -313,4 +314,18 @@ func TestAnchorAdoptionAntigravityReadFileCrossSlice(t *testing.T) {
 		filepath.Join(root, "core", "gateway", "hooks.go"))
 	agentRequest(t, s, "/ingest", editBody, 202)
 	wantAdoption(t, store, "m-agy", 1, 1, 1)
+}
+
+func TestAdoptionRelPathCanonicalizesSymlinks(t *testing.T) {
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "real-repo")
+	must(t, os.MkdirAll(filepath.Join(realRoot, "core", "gateway"), 0o700))
+	symRoot := filepath.Join(base, "link-repo")
+	must(t, os.Symlink(realRoot, symRoot))
+
+	canonRoot := domain.CanonicalWorkspacePath(realRoot)
+	got := adoptionRelPath(filepath.Join(symRoot, "core", "gateway", "hooks.go"), []string{canonRoot})
+	if got != "core/gateway/hooks.go" {
+		t.Fatalf("adoptionRelPath via symlink = %q, want %q", got, "core/gateway/hooks.go")
+	}
 }

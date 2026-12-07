@@ -44,14 +44,20 @@ func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, 
 			}
 			projects = make(map[string]string, len(aliases))
 			for _, alias := range aliases {
-				projects[alias[0]] = domain.CatalogIdentityKey(alias[1])
+				if canon := domain.CanonicalWorkspacePath(alias[0]); canon != "" {
+					projects[canon] = domain.CatalogIdentityKey(alias[1])
+				}
 			}
 		}
 		for _, thread := range threads {
-			if !filepath.IsAbs(thread.Workspace) || hooks.EvaluateCaptureFilter(hooks.CaptureFilterInput{Content: thread.Name}).Blocked {
+			if hooks.EvaluateCaptureFilter(hooks.CaptureFilterInput{Content: thread.Name}).Blocked {
 				continue
 			}
-			for dir := filepath.Clean(thread.Workspace); ; dir = filepath.Dir(dir) {
+			dir := domain.CanonicalWorkspacePath(thread.Workspace)
+			if dir == "" {
+				continue
+			}
+			for ; ; dir = filepath.Dir(dir) {
 				if dataset, ok := projects[dir]; ok {
 					names[codexThreadKey{dataset, profile[0], thread.ID}] = strings.TrimSpace(thread.Name)
 					break
