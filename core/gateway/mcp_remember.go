@@ -51,16 +51,21 @@ func (m rememberService) Remember(ctx context.Context, in mcp.RememberRequest) (
 		if err != nil {
 			return mcp.RememberResult{}, err
 		}
-		defaults, err := store.GetRegistryDefaults(ctx)
-		if err != nil {
-			return mcp.RememberResult{}, err
-		}
-		if hooks.IsSelfCaptureTool(tracepolicy.ToolName(fields)) || !acl.CanAutoProcess || !computeToolGraphSettings(defaults.ToolGraphJSON, &in.Project.ToolGraphJSON).Effective {
+		if hooks.IsSelfCaptureTool(tracepolicy.ToolName(fields)) {
 			return mcp.RememberResult{OK: true, Status: "skipped", DatasetID: in.Project.DatasetID}, nil
 		}
 		normalized := maps.Clone(fields)
 		var uncertain bool
 		command, uncertain = tracepolicy.NormalizeAdmission("", nil, normalized, in.Agent.Kind)
+		// Observed before the skip policies, as on the HTTP /ingest path.
+		m.server.observeAnchorAdoption(ctx, in.Agent, in.Project, in.SessionID, normalized, command)
+		defaults, err := store.GetRegistryDefaults(ctx)
+		if err != nil {
+			return mcp.RememberResult{}, err
+		}
+		if !acl.CanAutoProcess || !computeToolGraphSettings(defaults.ToolGraphJSON, &in.Project.ToolGraphJSON).Effective {
+			return mcp.RememberResult{OK: true, Status: "skipped", DatasetID: in.Project.DatasetID}, nil
+		}
 		if tracepolicy.LowSignalAutoTrace(in.Agent.Kind, normalized, command, uncertain) {
 			return mcp.RememberResult{OK: true, Status: "skipped", DatasetID: in.Project.DatasetID}, nil
 		}

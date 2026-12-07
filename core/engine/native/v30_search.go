@@ -26,6 +26,16 @@ const memorySourcesSQL = `CASE WHEN json_array_length(m.source_message_ids_json)
 // wins a comparable lexical match, while a clearly stronger raw match can still rank first.
 const rawQAScorePrior = "0.8"
 
+// anchorAdoptionPrior is a small, capped multiplicative boost for active
+// memories whose anchored files were read or edited after recall in earlier
+// sessions (meta_json counters written by the gateway). It is 1.0 for
+// unadopted memories, 1.05 per adopted session (at most two), +0.05 once any
+// session edited an anchored file, capped at 1.15. Stale memories keep only
+// their 0.75 factor: adoption never outweighs a changed anchor.
+const anchorAdoptionPrior = `CASE WHEN m.lifecycle_state='active' THEN 1.0 + min(0.15,
+ 0.05 * min(max(coalesce(json_extract(m.meta_json,'$.recall_adopted_sessions'),0),0),2)
+ + 0.05 * (coalesce(json_extract(m.meta_json,'$.recall_adopted_edits'),0) > 0)) ELSE 1.0 END`
+
 func searchSourceEntryIDs(raw string) []string {
 	var values []any
 	if json.Unmarshal([]byte(raw), &values) != nil {
@@ -173,7 +183,7 @@ WITH matches AS MATERIALIZED (
  SELECT c.*, -bm25(search_fts) AS relevance FROM search_fts JOIN search_chunks c ON c.chunk_rowid=search_fts.rowid
  WHERE search_fts MATCH ? AND c.dataset_id=? AND c.lifecycle_state IN ('active','stale')
 ), candidates AS (
- SELECT m.id,m.kind,c.title,c.content,m.lifecycle_state,m.session_id,m.meta_json,1.0 + c.relevance AS score, true AS direct_match,`+memorySourcesSQL+` AS sources,`+directCoverage+`
+ SELECT m.id,m.kind,c.title,c.content,m.lifecycle_state,m.session_id,m.meta_json,(1.0 + c.relevance) * `+anchorAdoptionPrior+` AS score, true AS direct_match,`+memorySourcesSQL+` AS sources,`+directCoverage+`
  FROM matches c JOIN memories m ON m.id=c.memory_id
  WHERE m.lifecycle_state IN ('active','stale') AND m.kind IN ('memory','direct','common','file') AND ?<>'graph'
  UNION ALL

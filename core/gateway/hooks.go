@@ -789,6 +789,9 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	} else if len(hits) > 0 {
 		resp["event_id"] = event.EventID
 	}
+	if sid := strings.TrimSpace(req.SessionID); sid != "" && canTrackSession && len(hits) > 0 {
+		s.registerAnchorAdoption(ctx, agent.ID, sid, scopeDatasets, hits)
+	}
 	resp["hits"], resp["context"] = hits, contextText
 	resp["degraded_to_chunks"], resp["partial"] = degraded, out.Partial
 	if len(out.ScopeErrors) > 0 {
@@ -880,6 +883,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	ctx := r.Context()
 	store := s.store
 	req.SessionID = firstNonEmptyString(req.SessionID, req.SourceMeta.SessionID)
+	adoptionSID := strings.TrimSpace(req.SessionID)
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	p, ok := s.writableHookProject(w, r, req.hookScope, agent, "ingest")
@@ -915,6 +919,10 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	default:
 		writeError(w, http.StatusBadRequest, "invalid_kind", "unsupported ingest kind")
 		return
+	}
+	if req.Kind == engine.IngestKindCaptureQA && adoptionSID != "" {
+		// Each closed QA turn narrows the anchor adoption window.
+		s.adoption.tickTurn(agent.ID, adoptionSID, p.DatasetID)
 	}
 	if req.Kind == engine.IngestKindCaptureTrace && automatic && hooks.IsSelfCaptureTool(tracepolicy.ToolName(fields)) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_self_tool"})
@@ -958,6 +966,15 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	credentials := req
 	credentials.Kind = engine.IngestKindCaptureQA
 	if req.Kind == engine.IngestKindCaptureTrace {
+		if observation := tracepolicy.HookObservation(req.TraceObservation, agent.Kind); observation != nil && observation.CallID != "" {
+			req.MessageID = firstNonEmptyString(req.MessageID, "tool:"+observation.CallID)
+		}
+		normalized := maps.Clone(fields)
+		command, uncertainExit := tracepolicy.NormalizeAdmission(req.MessageID, req.TraceObservation, normalized, agent.Kind)
+		// Adoption is observed before the skip policies: a successful read of a
+		// recalled memory's anchored file is low-signal for capture, yet it is
+		// exactly the evidence that the memory was used.
+		s.observeAnchorAdoption(ctx, agent, p, adoptionSID, normalized, command)
 		if automatic {
 			defaults, err := store.GetRegistryDefaults(ctx)
 			if writeDomainError(w, err) {
@@ -968,11 +985,6 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 				return
 			}
 		}
-		if observation := tracepolicy.HookObservation(req.TraceObservation, agent.Kind); observation != nil && observation.CallID != "" {
-			req.MessageID = firstNonEmptyString(req.MessageID, "tool:"+observation.CallID)
-		}
-		normalized := maps.Clone(fields)
-		command, uncertainExit := tracepolicy.NormalizeAdmission(req.MessageID, req.TraceObservation, normalized, agent.Kind)
 		hostMatches := req.Host == "" || tracepolicy.AdmissionHost(req.Host) == tracepolicy.AdmissionHost(agent.Kind)
 		if automatic && hostMatches && tracepolicy.LowSignalAutoTrace(agent.Kind, normalized, command, uncertainExit) {
 			writeTraceSkip(w, traceSkipLowSignal)
@@ -1160,6 +1172,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 	}
 	s.prompts.clear(agent.ID, req.SessionID)
 	s.firstRecall.clear(agent.ID, req.SessionID, p.DatasetID)
+	s.adoption.clear(agent.ID, req.SessionID, p.DatasetID)
 	flushStatus := "skipped"
 	if manual || acl.CanAutoProcess {
 		// v30 releases deferred QA in place. Report whether this session end releases

@@ -1,0 +1,256 @@
+package gateway
+
+import (
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/hooks"
+)
+
+func seedAdoptionMemory(t *testing.T, store *domain.Store, id, anchors string) {
+	t.Helper()
+	_, err := store.Writer().ExecContext(t.Context(), `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,lifecycle_state,code_anchors_json,created_at,updated_at)
+		VALUES(?,'ds','memory',?,'','hash','active',?,'','')`, id, id, anchors)
+	must(t, err)
+}
+
+func adoptionCount(t *testing.T, store *domain.Store, id string) domain.RecallDocCount {
+	t.Helper()
+	count, err := store.GetRecallDocCount(t.Context(), "ds", id)
+	must(t, err)
+	return count
+}
+
+func wantAdoption(t *testing.T, store *domain.Store, id string, sessions, reads, edits int) {
+	t.Helper()
+	if got := adoptionCount(t, store, id); got.AdoptedSessions != sessions || got.AdoptedReads != reads || got.AdoptedEdits != edits {
+		t.Fatalf("%s adoption = sessions %d reads %d edits %d (last %q), want %d/%d/%d",
+			id, got.AdoptedSessions, got.AdoptedReads, got.AdoptedEdits, got.LastAdoptedAt, sessions, reads, edits)
+	}
+}
+
+func adoptionRecall(t *testing.T, s *Server, fake *fakeEngine, session string, hits ...engine.SearchHit) {
+	t.Helper()
+	fake.mu.Lock()
+	fake.hits = hits
+	fake.mu.Unlock()
+	out := agentRequest(t, s, "/recall", fmt.Sprintf(`{"query":"ingest hooks","project_id":"p","channel":"explicit","session_id":%q}`, session), 200)
+	if len(out["hits"].([]any)) != len(hits) {
+		t.Fatalf("recall hits = %v", out)
+	}
+}
+
+func adoptionTrace(t *testing.T, s *Server, session, tool, params string, want int) map[string]any {
+	t.Helper()
+	return agentRequest(t, s, "/ingest", fmt.Sprintf(`{"project_id":"p","session_id":%q,"kind":"capture_trace",
+		"content":{"origin_function":%q,"status":"success","method_params":%s}}`, session, tool, params), want)
+}
+
+func adoptionQATurn(t *testing.T, s *Server, session string, n int) {
+	t.Helper()
+	agentRequest(t, s, "/ingest", fmt.Sprintf(`{"project_id":"p","session_id":%q,"kind":"capture_qa",
+		"content":{"question":"turn %d question","answer":"turn %d answer"}}`, session, n, n), 202)
+}
+
+func TestAnchorAdoptionGatewayFlow(t *testing.T) {
+	s, store, fake := testServer(t, nil)
+	grantTestProject(t, s, domain.AccessMaintain)
+	enableToolEvidence(t, store)
+	project, err := store.GetProject(t.Context(), "p")
+	must(t, err)
+	root := project.Aliases[0]
+	seedAdoptionMemory(t, store, "m-text", "[]")
+	seedAdoptionMemory(t, store, "m-bound", `[{"path":"internal/bound/anchor.go","blob_sha":"`+strings.Repeat("a", 40)+`"}]`)
+	textHit := engine.SearchHit{DatasetID: "ds", DocumentID: "m-text", Title: "Ingest gate", Snippet: "Edit `core/gateway/hooks.go:120` before the skip policy."}
+	boundHit := engine.SearchHit{DatasetID: "ds", DocumentID: "m-bound", Title: "Bound anchor", Snippet: "no path in text"}
+	rawHit := engine.SearchHit{DatasetID: "ds", DocumentID: "rawqa:entry", Snippet: "core/gateway/hooks.go"}
+
+	// Session 1: a codex read_file is dropped by LowSignalAutoTrace, yet it
+	// still credits read adoption for the text-anchored memory only.
+	adoptionRecall(t, s, fake, "s1", textHit, boundHit, rawHit)
+	checkTraceSkip(t, s, `{"project_id":"p","session_id":"s1","kind":"capture_trace",
+		"content":{"origin_function":"read_file","status":"success","params":{"path":"core/gateway/hooks.go"}}}`, traceSkipLowSignal)
+	wantAdoption(t, store, "m-text", 1, 1, 0)
+	wantAdoption(t, store, "m-bound", 0, 0, 0)
+	if got := adoptionCount(t, store, "m-text"); got.LastAdoptedAt == "" || got.TotalHits != 1 {
+		t.Fatalf("read adoption metadata: %+v", got)
+	}
+	// Repeated read: no-op. Absolute edit under the project alias upgrades the
+	// same session to edit-adopted without a second session credit.
+	checkTraceSkip(t, s, `{"project_id":"p","session_id":"s1","kind":"capture_trace",
+		"content":{"origin_function":"read_file","status":"success","params":{"path":"core/gateway/hooks.go"}}}`, traceSkipLowSignal)
+	adoptionTrace(t, s, "s1", "replace_file_content", fmt.Sprintf(`{"TargetFile":%q}`, filepath.Join(root, "core", "gateway", "hooks.go")), 202)
+	wantAdoption(t, store, "m-text", 1, 1, 1)
+	rev := adoptionCount(t, store, "m-text").Rev
+	adoptionTrace(t, s, "s1", "replace_file_content", fmt.Sprintf(`{"TargetFile":%q,"Instruction":"second edit"}`, filepath.Join(root, "core", "gateway", "hooks.go")), 202)
+	if got := adoptionCount(t, store, "m-text"); got.Rev != rev || got.AdoptedEdits != 1 {
+		t.Fatalf("further touches must not write: %+v (rev %d)", got, rev)
+	}
+	// The bound code_anchors_json path is tracked too; a failed read never credits.
+	adoptionTrace(t, s, "s1", "read_file", `{"path":"internal/bound/missing.go"}`, 200)
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s1","kind":"capture_trace",
+		"content":{"origin_function":"read_file","status":"error","params":{"path":"internal/bound/anchor.go"}}}`, 202)
+	wantAdoption(t, store, "m-bound", 0, 0, 0)
+	adoptionTrace(t, s, "s1", "Bash", `{"command":"cat internal/bound/anchor.go"}`, 200)
+	wantAdoption(t, store, "m-bound", 1, 1, 0)
+
+	// Session 2: an apply_patch edit first counts a new session and an edit.
+	adoptionRecall(t, s, fake, "s2", textHit)
+	adoptionTrace(t, s, "s2", "apply_patch", `{"input":"*** Begin Patch\n*** Update File: core/gateway/hooks.go\n@@\n-a\n+b\n*** End Patch"}`, 202)
+	wantAdoption(t, store, "m-text", 2, 1, 2)
+	// A read after an edit in the same session is a no-op.
+	adoptionTrace(t, s, "s2", "read_file", `{"path":"core/gateway/hooks.go"}`, 200)
+	wantAdoption(t, store, "m-text", 2, 1, 2)
+	// Another agent session and an unrelated path never touch the counters.
+	adoptionTrace(t, s, "s-unrecalled", "read_file", `{"path":"core/gateway/hooks.go"}`, 200)
+	adoptionRecall(t, s, fake, "s-other", textHit)
+	adoptionTrace(t, s, "s-other", "read_file", `{"path":"core/gateway/server.go"}`, 200)
+	adoptionTrace(t, s, "s-other", "read_file", `{"path":"hooks.go"}`, 200)
+	wantAdoption(t, store, "m-text", 2, 1, 2)
+}
+
+func TestAnchorAdoptionWindowTurnBudgetAndSessionEnd(t *testing.T) {
+	s, store, fake := testServer(t, nil)
+	grantTestProject(t, s, domain.AccessMaintain)
+	enableToolEvidence(t, store)
+	seedAdoptionMemory(t, store, "m-expire", "[]")
+	seedAdoptionMemory(t, store, "m-keep", "[]")
+	seedAdoptionMemory(t, store, "m-end", "[]")
+	hit := func(id string) engine.SearchHit {
+		return engine.SearchHit{DatasetID: "ds", DocumentID: id, Snippet: "see pkg/" + id + "/main.go"}
+	}
+
+	// Control: after exactly adoptionTurnBudget QA turns the window is open.
+	adoptionRecall(t, s, fake, "keep", hit("m-keep"))
+	for i := range adoptionTurnBudget {
+		adoptionQATurn(t, s, "keep", i)
+	}
+	adoptionTrace(t, s, "keep", "read_file", `{"path":"pkg/m-keep/main.go"}`, 200)
+	wantAdoption(t, store, "m-keep", 1, 1, 0)
+
+	// More than adoptionTurnBudget turns without touching the file closes it.
+	adoptionRecall(t, s, fake, "expire", hit("m-expire"))
+	for i := range adoptionTurnBudget + 1 {
+		adoptionQATurn(t, s, "expire", i)
+	}
+	adoptionTrace(t, s, "expire", "read_file", `{"path":"pkg/m-expire/main.go"}`, 200)
+	wantAdoption(t, store, "m-expire", 0, 0, 0)
+	// A fresh recall in the same session reopens the window.
+	adoptionRecall(t, s, fake, "expire", hit("m-expire"))
+	adoptionTrace(t, s, "expire", "read_file", `{"path":"pkg/m-expire/main.go"}`, 200)
+	wantAdoption(t, store, "m-expire", 1, 1, 0)
+
+	// /session-end clears the window.
+	adoptionRecall(t, s, fake, "end", hit("m-end"))
+	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"end"}`, 202)
+	adoptionTrace(t, s, "end", "read_file", `{"path":"pkg/m-end/main.go"}`, 200)
+	wantAdoption(t, store, "m-end", 0, 0, 0)
+}
+
+func TestAnchorAdoptionTrackerIdempotencyAndBounds(t *testing.T) {
+	now := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	tr := anchorAdoptionTracker{now: func() time.Time { return now }}
+	tr.register("a", "s", "ds", map[string][]string{"m": {"core/x.go"}})
+	credits := func(paths []string, edit bool) []domain.AnchorAdoptionInput {
+		return tr.observe("a", "s", "ds", paths, edit)
+	}
+	if got := credits([]string{"core/x.go"}, false); len(got) != 1 || !got[0].AddSession || !got[0].AddRead || got[0].AddEdit {
+		t.Fatalf("first read: %+v", got)
+	}
+	if got := credits([]string{"core/x.go"}, false); len(got) != 0 {
+		t.Fatalf("second read: %+v", got)
+	}
+	if got := credits([]string{"core/x.go"}, true); len(got) != 1 || got[0].AddSession || got[0].AddRead || !got[0].AddEdit {
+		t.Fatalf("edit upgrade: %+v", got)
+	}
+	if got := credits([]string{"core/x.go"}, true); len(got) != 0 {
+		t.Fatalf("second edit: %+v", got)
+	}
+	// Re-registration keeps per-session credit state.
+	tr.register("a", "s", "ds", map[string][]string{"m": {"core/x.go"}})
+	if got := credits([]string{"core/x.go"}, false); len(got) != 0 {
+		t.Fatalf("re-registered read: %+v", got)
+	}
+	// TTL expiry.
+	now = now.Add(adoptionSessionTTL + time.Second)
+	if tr.active("a", "s", "ds") {
+		t.Fatal("session survived TTL")
+	}
+	// LRU bound.
+	for i := range maxAdoptionSessions + 10 {
+		tr.register("a", fmt.Sprint("s", i), "ds", map[string][]string{"m": {"core/x.go"}})
+	}
+	if len(tr.sessions) != maxAdoptionSessions || len(tr.order) != maxAdoptionSessions || tr.active("a", "s0", "ds") || !tr.active("a", fmt.Sprint("s", maxAdoptionSessions+9), "ds") {
+		t.Fatalf("tracker bound: %d sessions %d order", len(tr.sessions), len(tr.order))
+	}
+	// Empty registrations never allocate a session.
+	tr.register("a", "empty", "ds", map[string][]string{"m": nil})
+	if tr.active("a", "empty", "ds") {
+		t.Fatal("empty registration allocated a window")
+	}
+}
+
+func TestAnchorAdoptionPathExtraction(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "repo")
+	aliases := []string{root}
+	for _, tc := range []struct {
+		name, host string
+		fields     map[string]any
+		command    hooks.TraceCommand
+		paths      []string
+		edit       bool
+	}{
+		{"antigravityView", "antigravity", map[string]any{"origin_function": "view_file", "method_params": map[string]any{"AbsolutePath": filepath.Join(root, "core", "a.go")}}, hooks.TraceCommand{}, []string{"core/a.go"}, false},
+		{"claudeRead", "claude", map[string]any{"tool_name": "Read", "tool_input": map[string]any{"file_path": "./core/b.go:12"}}, hooks.TraceCommand{}, []string{"core/b.go"}, false},
+		{"claudeEdit", "claude", map[string]any{"tool_name": "Edit", "tool_input": map[string]any{"file_path": filepath.Join(root, "c.go")}}, hooks.TraceCommand{}, []string{"c.go"}, true},
+		{"mcpWrite", "codex", map[string]any{"origin_function": "functions.mcp__fs__write_file", "arguments": `{"path":"d/e.go"}`}, hooks.TraceCommand{}, []string{"d/e.go"}, true},
+		{"outsideAlias", "codex", map[string]any{"origin_function": "read_file", "params": map[string]any{"path": "/etc/passwd"}}, hooks.TraceCommand{}, nil, false},
+		{"parentEscape", "codex", map[string]any{"origin_function": "read_file", "params": map[string]any{"path": "../secret.go"}}, hooks.TraceCommand{}, nil, false},
+		{"shell", "codex", map[string]any{"origin_function": "Bash"}, hooks.TraceCommand{Text: "sed -n 1,20p core/f.go | head > out"}, []string{"core/f.go"}, false},
+		{"ambiguousShell", "codex", map[string]any{"origin_function": "Bash"}, hooks.TraceCommand{Text: "cat core/f.go", Ambiguous: true}, nil, false},
+		{"shellPatch", "codex", map[string]any{"origin_function": "exec_command"}, hooks.TraceCommand{Text: "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: g/h.go\n*** End Patch\nEOF"}, []string{"g/h.go"}, true},
+		{"pathList", "codex", map[string]any{"origin_function": "read_many", "params": map[string]any{"paths": []any{"x/y.go", 3, "x/z.md"}}}, hooks.TraceCommand{}, []string{"x/y.go", "x/z.md"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths, edit := adoptionTouchedPaths(tc.fields, tc.command, aliases)
+			slices.Sort(paths)
+			if !slices.Equal(paths, tc.paths) || edit != tc.edit {
+				t.Fatalf("paths=%v edit=%t, want %v %t", paths, edit, tc.paths, tc.edit)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		anchor, touched string
+		want            bool
+	}{
+		{"core/a.go", "core/a.go", true},
+		{"repo/core/a.go", "core/a.go", true},
+		{"core/a.go", "sub/core/a.go", true},
+		{"core/a.go", "a.go", false},
+		{"a.go", "core/a.go", false},
+		{"core/a.go", "xcore/a.go", false},
+	} {
+		if got := anchorPathMatches(tc.anchor, tc.touched); got != tc.want {
+			t.Errorf("anchorPathMatches(%q,%q)=%t", tc.anchor, tc.touched, got)
+		}
+	}
+	if got := anchorPathTokens("Use `core/gateway/hooks.go:12-20` and (README.md); not /abs/x.go or ../up.go", nil); !slices.Equal(got, []string{"core/gateway/hooks.go", "README.md"}) {
+		t.Fatalf("anchor tokens = %v", got)
+	}
+	for _, failed := range []map[string]any{
+		{"status": "error"}, {"status": "failed"}, {"event": "PostToolUseFailure"}, {"result": map[string]any{"isError": true}},
+	} {
+		if !adoptionTraceFailed(failed) {
+			t.Errorf("failure not detected: %v", failed)
+		}
+	}
+	if adoptionTraceFailed(map[string]any{"status": "success"}) || adoptionTraceFailed(map[string]any{"status": "unknown"}) {
+		t.Fatal("successful trace treated as failure")
+	}
+}

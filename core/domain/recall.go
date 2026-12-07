@@ -24,6 +24,19 @@ type RecallDocCount struct {
 	TotalHits, AutoHits, ExplicitHits int
 	LastRecalledAt                    string
 	Rev                               int64
+	// Anchor adoption: distinct (agent, session) recall windows in which an
+	// anchored repository file of this memory was subsequently read or edited.
+	AdoptedSessions, AdoptedReads, AdoptedEdits int
+	LastAdoptedAt                               string
+}
+
+// AnchorAdoptionInput credits one recall session's adoption of a memory. The
+// caller enforces per-session idempotency: AddSession is set only on the first
+// touch, AddRead/AddEdit only on the first read/edit touch in that session.
+type AnchorAdoptionInput struct {
+	DatasetID, DocumentID        string
+	AddSession, AddRead, AddEdit bool
+	AdoptedAt                    string
 }
 
 type RecallQueryStat struct {
@@ -191,15 +204,44 @@ func incrementUnifiedRecall(ctx context.Context, tx *sql.Tx, h RecallHit, channe
 		h.DatasetID, h.DocumentID, h.DatasetID, h.DocumentID, automatic, explicit, now, now, now, automatic, explicit, now, now)
 }
 
+// RecordMemoryAnchorAdoption atomically adds one session's adoption credit to
+// memories.meta_json (Schema v30 has no dedicated column or ops kind for it).
+// It reports false when no memory row matched (raw QA, deleted or unknown ids).
+func (s *UnifiedStore) RecordMemoryAnchorAdoption(ctx context.Context, in AnchorAdoptionInput) (bool, error) {
+	if err := requireIDs(in.DatasetID, in.DocumentID); err != nil {
+		return false, err
+	}
+	if !in.AddSession && !in.AddRead && !in.AddEdit {
+		return false, ErrInvalidArgument
+	}
+	at := defaultText(strings.TrimSpace(in.AdoptedAt), NowUTCMicro())
+	updated := false
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		n, err := execAffected(ctx, tx, `UPDATE memories SET meta_json=json_set(meta_json,
+		'$.recall_adopted_sessions',coalesce(json_extract(meta_json,'$.recall_adopted_sessions'),0)+?,
+		'$.recall_adopted_reads',coalesce(json_extract(meta_json,'$.recall_adopted_reads'),0)+?,
+		'$.recall_adopted_edits',coalesce(json_extract(meta_json,'$.recall_adopted_edits'),0)+?,
+		'$.recall_rev',coalesce(json_extract(meta_json,'$.recall_rev'),0)+1,
+		'$.last_adopted_at',max(coalesce(json_extract(meta_json,'$.last_adopted_at'),''),?)) WHERE dataset_id=? AND id=?`,
+			in.AddSession, in.AddRead, in.AddEdit, at, in.DatasetID, in.DocumentID)
+		updated = n > 0
+		return err
+	})
+	return updated && err == nil, err
+}
+
 func (s *UnifiedStore) RecallCount(ctx context.Context, dataset, id string) (RecallDocCount, error) {
 	out := RecallDocCount{DatasetID: dataset, DocumentID: id}
 	err := s.Reader().QueryRowContext(ctx, `SELECT recall_total,coalesce(json_extract(meta_json,'$.recall_auto'),0),
 		coalesce(json_extract(meta_json,'$.recall_explicit'),0),coalesce(json_extract(meta_json,'$.last_recalled_at'),''),
-		coalesce(json_extract(meta_json,'$.recall_rev'),0) FROM memories WHERE dataset_id=? AND id=?
+		coalesce(json_extract(meta_json,'$.recall_rev'),0),coalesce(json_extract(meta_json,'$.recall_adopted_sessions'),0),
+		coalesce(json_extract(meta_json,'$.recall_adopted_reads'),0),coalesce(json_extract(meta_json,'$.recall_adopted_edits'),0),
+		coalesce(json_extract(meta_json,'$.last_adopted_at'),'') FROM memories WHERE dataset_id=? AND id=?
 		UNION ALL SELECT json_extract(payload_json,'$.total_hits'),json_extract(payload_json,'$.auto_hits'),
-		json_extract(payload_json,'$.explicit_hits'),json_extract(payload_json,'$.last_recalled_at'),json_extract(payload_json,'$.rev')
+		json_extract(payload_json,'$.explicit_hits'),json_extract(payload_json,'$.last_recalled_at'),json_extract(payload_json,'$.rev'),0,0,0,''
 		FROM ops_records WHERE kind='recall_count' AND scope_id=? AND subject_id=? AND ref_id='count' LIMIT 1`,
-		dataset, id, dataset, id).Scan(&out.TotalHits, &out.AutoHits, &out.ExplicitHits, &out.LastRecalledAt, &out.Rev)
+		dataset, id, dataset, id).Scan(&out.TotalHits, &out.AutoHits, &out.ExplicitHits, &out.LastRecalledAt, &out.Rev,
+		&out.AdoptedSessions, &out.AdoptedReads, &out.AdoptedEdits, &out.LastAdoptedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, nil
 	}

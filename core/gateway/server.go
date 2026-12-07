@@ -71,6 +71,7 @@ type Server struct {
 	searches     userSearchHistory
 	prompts      pendingPromptStore
 	firstRecall  firstRecallStore
+	adoption     anchorAdoptionTracker
 	since        time.Time
 	mu           sync.Mutex
 	listener     *loopback
