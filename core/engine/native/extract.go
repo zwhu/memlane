@@ -159,20 +159,46 @@ func (r structuredRun) call(ctx context.Context, prompt, input, name string, sch
 	if err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if r.beforeCall != nil {
-		if err := r.beforeCall(ctx); err != nil {
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if r.beforeCall != nil {
+			if err := r.beforeCall(ctx); err != nil {
+				return err
+			}
+		}
+		if attempt > 0 {
+			resetStructuredTarget(target)
+		}
+		if r.calls != nil {
+			(*r.calls)++
+		}
+		err := r.callOnce(ctx, req, name, schema, target)
+		if err == nil {
+			return nil
+		}
+		if attempt == 0 && ctx.Err() == nil && shouldRetrySchemaInvalid(err) {
+			continue
+		}
+		return err
 	}
-	(*r.calls)++
+	return nil
+}
+
+func (r structuredRun) callOnce(ctx context.Context, req CompletionRequest, name string, schema json.RawMessage, target any) error {
 	res, err := r.provider.Complete(ctx, req)
 	if err != nil {
-		var located interface{ OutputSchemaLocation() string }
+		var located interface {
+			error
+			OutputSchemaLocation() string
+		}
 		if errors.As(err, &located) && engine.CompletionFault(err) == engine.FaultSchemaInvalid {
-			return bridgeOutputError(completionErrorCode(err), located.OutputSchemaLocation())
+			code := completionErrorCode(err)
+			if !isDefiniteSessionOutputCode(code) {
+				code = completionErrorCode(located)
+			}
+			return bridgeOutputError(code, located.OutputSchemaLocation())
 		}
 		return err
 	}
@@ -180,6 +206,29 @@ func (r structuredRun) call(ctx context.Context, prompt, input, name string, sch
 		return decodeSessionOutput(res.Content, target)
 	}
 	return decodeStructured(res.Content, schema, target)
+}
+
+func shouldRetrySchemaInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	if engine.CompletionFault(err) == engine.FaultSchemaInvalid {
+		return true
+	}
+	switch completionErrorCode(err) {
+	case "completion_schema_invalid", "completion_response_invalid":
+		return true
+	}
+	return false
+}
+
+func resetStructuredTarget(target any) {
+	switch dst := target.(type) {
+	case *distillOutput:
+		*dst = distillOutput{}
+	case *graphOutput:
+		*dst = graphOutput{}
+	}
 }
 
 func decodeStructured(raw string, schema json.RawMessage, target any) error {
@@ -335,6 +384,10 @@ func completionErrorCode(err error) string {
 	if errors.As(err, &remote) {
 		return remote.Code
 	}
+	var schema *schemaError
+	if errors.As(err, &schema) {
+		return schema.code
+	}
 	return err.Error()
 }
 
@@ -450,6 +503,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 	if len(order) == 0 {
 		order = slices.Sorted(maps.Keys(sessions))
 	}
+	groupIndex := 0
 	for _, session := range order {
 		entries := sessions[session]
 		var expected []string
@@ -481,6 +535,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 		}
 		texts := buildSourceEntryTexts(entries)
 		for i, window := range windows {
+			groupIndex++
 			key := contentHash(jsonList([]any{ds, session, window.ClaimedEntryIDs}))
 			inputHashes := make([]string, 0, len(window.ClaimedEntryIDs))
 			for _, id := range window.ClaimedEntryIDs {
@@ -505,11 +560,20 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 			if !isMissing(err) {
 				return err
 			}
+			diagStart := len(out.Diagnostics)
 			result, discoveredSplit, err := e.distillWindow(ctx, run, ds, window, texts, &out.Diagnostics)
+			for j := diagStart; j < len(out.Diagnostics); j++ {
+				if out.Diagnostics[j].Group == 0 {
+					out.Diagnostics[j].Group = groupIndex
+				}
+			}
 			if err != nil {
-				if completionErrorCode(err) == "evidence_rejected" {
-					detail := sessionErrorDiagnostic(err)
+				detail := sessionErrorDiagnostic(err)
+				detail.Group = groupIndex
+				if detail.Code != "" {
 					out.Failure = &detail
+				}
+				if completionErrorCode(err) == "evidence_rejected" {
 					persist := context.WithoutCancel(ctx)
 					if recordErr := e.store.WriteTx(persist, func(tx *sql.Tx) error {
 						stamp := nowText()
@@ -753,6 +817,7 @@ func (sqliteMemoryPublisher) PublishLessonTx(ctx context.Context, tx *sql.Tx, ds
 
 func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest, run structuredRun, out *engine.ExtractResult) error {
 	ds := req.Scope.DatasetID
+	groupIndex := 0
 	for _, id := range uniqueStrings(req.DocIDs) {
 		item, err := e.GetItem(ctx, req.Scope, id)
 		if err != nil {
@@ -761,13 +826,25 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 		var graphs []graphOutput
 		body := item.Content
 		for {
+			groupIndex++
 			count := min(len(body), DefaultWindowMaxChars)
 			for count < len(body) && !utf8.RuneStart(body[count]) {
 				count--
 			}
 			input := "DOC_ID: " + id + "\nTITLE: " + item.Label + "\nCONTENT\n" + body[:count]
+			diagStart := len(out.Diagnostics)
 			graph, err := e.extractDocumentGraph(ctx, run, ds, input, &out.Diagnostics)
+			for j := diagStart; j < len(out.Diagnostics); j++ {
+				if out.Diagnostics[j].Group == 0 {
+					out.Diagnostics[j].Group = groupIndex
+				}
+			}
 			if err != nil {
+				detail := sessionErrorDiagnostic(err)
+				detail.Group = groupIndex
+				if detail.Code != "" {
+					out.Failure = &detail
+				}
 				return err
 			}
 			graphs = append(graphs, graph)

@@ -72,7 +72,7 @@ func decodeSessionOutput(raw string, target any) error {
 	if result, ok := target.(*distillOutput); ok {
 		var lessons []json.RawMessage
 		if field := fields["lessons"]; len(field) == 0 || bytes.Equal(field, []byte("null")) || json.Unmarshal(field, &lessons) != nil {
-			return &schemaError{"completion_schema_invalid"}
+			return sourceDiagnostic("completion_schema_invalid", "lessons", 0, 0)
 		}
 		result.Lessons = appendDecodedItems(result.Lessons, lessons, lessonOutput{})
 		graph = &result.graphOutput

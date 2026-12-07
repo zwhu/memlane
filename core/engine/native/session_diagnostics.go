@@ -70,7 +70,7 @@ func schemaFailureCode(path string) string {
 
 var sourceFieldPosition = regexp.MustCompile(`^lessons\[[0-9]{1,7}\]\.(source_entry_ids\[[0-9]{1,7}\]|source_phrases\[[0-9]{1,7}\]\.entry_id)$`)
 
-var sessionOutputPosition = regexp.MustCompile(`^(lessons|entities|edges)(\[[0-9]{1,7}\](\.(title|statement|why_learned|lesson_type|state_key|source_indices|source_index|source_entry_ids|source_phrases|entry_id|role|phrase|name|entity_type|summary|aliases|lesson_index|src_name|src_type|dst_name|dst_type|rel|fact_text)(\[[0-9]{1,7}\](\.(entry_id|source_index|role|phrase))?)?)?)?$`)
+var sessionOutputPosition = regexp.MustCompile(`^(lessons|entities|edges)(\[[0-9]{1,7}\](\.(title|statement|why_learned|lesson_type|state_key|source_indices|source_index|search_terms|source_entry_ids|source_phrases|entry_id|role|phrase|name|entity_type|summary|aliases|lesson_index|src_name|src_type|dst_name|dst_type|rel|fact_text)(\[[0-9]{1,7}\](\.(entry_id|source_index|role|phrase))?)?)?)?$`)
 
 func bridgeOutputError(code, path string) error {
 	if sourceFieldPosition.MatchString(path) {

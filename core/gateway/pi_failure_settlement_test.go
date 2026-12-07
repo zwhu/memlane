@@ -1,9 +1,14 @@
 package gateway
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/kit/agents/bridge"
 )
@@ -74,4 +79,136 @@ func TestPiFailureInboxDescriptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPiSchemaFailedDiagnosticPersistenceAndRecovery(t *testing.T) {
+	t.Run("permanent failure persists group field and model calls into extract_error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			result      engine.ExtractResult
+			err         error
+			wantExtract string
+		}{
+			{
+				name: "group 1 source_phrases",
+				result: engine.ExtractResult{
+					ModelCalls: 2,
+					Failure: &engine.ExtractionDiagnostic{
+						Group: 1,
+						Field: "lessons[0].source_phrases",
+						Code:  "pi_schema_failed",
+					},
+				},
+				err:         bridge.NewBridgeErrorWithSchema("pi_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "lessons[0].source_phrases"),
+				wantExtract: "group 1 lessons[0].source_phrases pi_schema_failed (0 pending, 0 reused, 2 model calls): pi_schema_failed",
+			},
+			{
+				name: "group 2 root json syntax error without field",
+				result: engine.ExtractResult{
+					ReusedGroups: 1,
+					ModelCalls:   2,
+					Failure: &engine.ExtractionDiagnostic{
+						Group: 2,
+						Code:  "pi_schema_failed",
+					},
+				},
+				err:         errors.New("pi_schema_failed"),
+				wantExtract: "group 2 pi_schema_failed (0 pending, 1 reused, 2 model calls): pi_schema_failed",
+			},
+			{
+				name: "group 1 search_terms",
+				result: engine.ExtractResult{
+					ModelCalls: 2,
+					Failure: &engine.ExtractionDiagnostic{
+						Group: 1,
+						Field: "lessons[0].search_terms",
+						Code:  "pi_schema_failed",
+					},
+				},
+				err:         errors.New("pi_schema_failed"),
+				wantExtract: "group 1 lessons[0].search_terms pi_schema_failed (0 pending, 0 reused, 2 model calls): pi_schema_failed",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, store, _ := testServer(t, func(cfg *Config) {
+					cfg.Engine = &extractionContractEngine{
+						fakeEngine: cfg.Engine.(*fakeEngine),
+						extract: func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
+							return tc.result, tc.err
+						},
+					}
+					cfg.SessionExtractFallback = time.Hour
+				})
+				manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+				captureCompletedQA(t, s, "p", "s-pi-diag", "m-1")
+				processExpectedInboxWork(t, s)
+				end := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-pi-diag"}`, http.StatusAccepted)
+				if end["queued"] != true {
+					t.Fatalf("session-end did not queue extraction: %+v", end)
+				}
+				processExpectedInboxWork(t, s)
+
+				var phase, errCode, errDetail string
+				must(t, store.Reader().QueryRowContext(t.Context(), `SELECT extract_phase,
+					coalesce(json_extract(meta_json,'$.extract_error_code'),''),
+					coalesce(json_extract(meta_json,'$.extract_error'),'')
+					FROM messages WHERE session_id='s-pi-diag'`).Scan(&phase, &errCode, &errDetail))
+				if phase != settlementPermanent || errCode != "pi_schema_failed" || errDetail != tc.wantExtract {
+					t.Fatalf("persisted failure = (phase=%q code=%q detail=%q), want (%q, %q, %q)",
+						phase, errCode, errDetail, settlementPermanent, "pi_schema_failed", tc.wantExtract)
+				}
+
+				stats, err := s.Inbox().Summary(t.Context(), "p")
+				must(t, err)
+				if stats.Failed != 1 || len(stats.RecentFailures) != 1 || stats.RecentFailures[0].LastError != tc.wantExtract {
+					t.Fatalf("inbox summary = %+v, want LastError=%q", stats, tc.wantExtract)
+				}
+			})
+		}
+	})
+
+	t.Run("single in-call retry recovery settles cleanly and never enters failed_permanent", func(t *testing.T) {
+		var observedCalls int
+		var store *domain.Store
+		s, openedStore, _ := testServer(t, func(cfg *Config) {
+			cfg.Engine = &extractionContractEngine{
+				fakeEngine: cfg.Engine.(*fakeEngine),
+				extract: func(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+					observedCalls++
+					// Simulate native engine succeeding on attempt 2 (ModelCalls == 2)
+					// and marking the message succeeded inside its group commit tx.
+					_, err := store.DB().ExecContext(ctx, `UPDATE messages SET extract_phase='succeeded', extract_result_unknown=0 WHERE session_id='s-pi-recover'`)
+					if err != nil {
+						return engine.ExtractResult{}, err
+					}
+					return engine.ExtractResult{
+						OK:              true,
+						ModelCalls:      2,
+						TouchedDocIDs:   []string{"doc-recovered"},
+						CoveredEntryIDs: req.ExpectedEntryIDs,
+					}, nil
+				},
+			}
+			cfg.SessionExtractFallback = time.Hour
+		})
+		store = openedStore
+		manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+		captureCompletedQA(t, s, "p", "s-pi-recover", "m-recover")
+		processExpectedInboxWork(t, s)
+		end := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-pi-recover"}`, http.StatusAccepted)
+		if end["queued"] != true {
+			t.Fatalf("session-end did not queue extraction: %+v", end)
+		}
+		processExpectedInboxWork(t, s)
+
+		var phase, errCode, errDetail string
+		must(t, store.Reader().QueryRowContext(t.Context(), `SELECT extract_phase,
+			coalesce(json_extract(meta_json,'$.extract_error_code'),''),
+			coalesce(json_extract(meta_json,'$.extract_error'),'')
+			FROM messages WHERE session_id='s-pi-recover'`).Scan(&phase, &errCode, &errDetail))
+		if observedCalls != 1 || phase != "succeeded" || errCode != "" || errDetail != "" {
+			t.Fatalf("recovered message = (calls=%d phase=%q code=%q detail=%q), want (1, succeeded, '', '')",
+				observedCalls, phase, errCode, errDetail)
+		}
+	})
 }

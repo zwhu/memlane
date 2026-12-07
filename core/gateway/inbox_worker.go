@@ -755,8 +755,10 @@ var extractionDiagnosticField = regexp.MustCompile(`^(lessons|entities|edges)(\[
 
 func formatExtractionDiagnostic(result engine.ExtractResult, code string, err error) string {
 	message := code
-	if receipt := bridgeFailureReceipt.FindStringSubmatch(err.Error()); len(receipt) != 0 && receipt[1] == code {
-		message = strings.TrimPrefix(receipt[0], ": ")
+	if err != nil {
+		if receipt := bridgeFailureReceipt.FindStringSubmatch(err.Error()); len(receipt) != 0 && receipt[1] == code {
+			message = strings.TrimPrefix(receipt[0], ": ")
+		}
 	}
 	detail := result.Failure
 	if detail == nil || detail.Group <= 0 || detail.Code != code {
