@@ -467,9 +467,22 @@ func (e *Executor) run(ctx context.Context, active *ActiveProfile, req *bridge.P
 	if admitted != nil {
 		inflight = admitted.Load()
 	}
-	log.Printf("completion bridge request_id=%s bridge=%s model=%s status=%d code=%s wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d request_bytes=%d%s",
-		id, active.BridgeKind, active.Model, status, code, waitDur.Milliseconds(), execDur.Milliseconds(), totalDur.Milliseconds(), inflight, limit, bodyBytes, schemaDiagnosticSuffix(err))
+	log.Printf("completion bridge request_id=%s bridge=%s model=%s status=%d code=%s wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d request_bytes=%d%s%s",
+		id, active.BridgeKind, active.Model, status, code, waitDur.Milliseconds(), execDur.Milliseconds(), totalDur.Milliseconds(), inflight, limit, bodyBytes, timeoutKindSuffix(err), schemaDiagnosticSuffix(err))
 	return ExecuteResult{RequestID: id, Model: active.Model, Content: content, WaitDur: waitDur, ExecDur: execDur, TotalDur: totalDur}, err
+}
+
+func timeoutKindSuffix(err error) string {
+	switch {
+	case errors.Is(err, bridge.ErrSystemSleep):
+		return " timeout_kind=sleep"
+	case errors.Is(err, bridge.ErrIdleTimeout):
+		return " timeout_kind=idle"
+	case errors.Is(err, bridge.ErrTurnTimeout):
+		return " timeout_kind=turn"
+	default:
+		return ""
+	}
 }
 
 func schemaDiagnosticSuffix(err error) string {

@@ -43,7 +43,7 @@ func ClassifyFault(code string, status int, cause error) FaultClass {
 	switch {
 	case IsWatchdogTimeout(code, cause):
 		return FaultTimeout
-	case errors.Is(cause, ErrRemoteInterrupted), errors.Is(cause, ErrPoolClosing):
+	case errors.Is(cause, ErrRemoteInterrupted), errors.Is(cause, ErrPoolClosing), errors.Is(cause, ErrSystemSleep):
 		return FaultUnavailable
 	case errors.Is(cause, context.DeadlineExceeded):
 		return FaultTimeout
@@ -60,7 +60,7 @@ func ClassifyFault(code string, status int, cause error) FaultClass {
 		return FaultAuthRequired
 	case "context_exceeded", "completion_input_limit", "context_length_exceeded":
 		return FaultContextExceeded
-	case "model_unavailable", "model_not_found", "process_unavailable", "cli_unavailable", "remote_interrupted",
+	case "model_unavailable", "model_not_found", "process_unavailable", "cli_unavailable", "remote_interrupted", "sleep_interrupted",
 		"engine_unavailable", "temporary_disconnect", "connection_reset", "connection_failed", "stream_disconnected", "upstream_error",
 		"transport_closed", "transport_closed_or_limit",
 		"bridge_inactive", "generation_not_configured", "process_cleanup_unknown", "502", "503", "http_502", "http_503":
@@ -105,7 +105,7 @@ func IsHTTPDiagnosticCode(code string) bool {
 	switch kind {
 	case "schema_unsupported", "provider_schema_unsupported", "response_format_unsupported", "schema_invalid", "schema_failed",
 		"authentication_required", "authentication_failed", "quota_exceeded", "model_unavailable", "process_unavailable", "cli_unavailable", "model_failed",
-		"timeout", "cancelled", "process_cleanup_unknown", "context_exceeded", "rate_limited", "remote_interrupted",
+		"timeout", "cancelled", "process_cleanup_unknown", "context_exceeded", "rate_limited", "remote_interrupted", "sleep_interrupted",
 		"connection_failed", "stream_disconnected", "upstream_error", "transport_closed", "transport_closed_or_limit", "terminal_incomplete":
 		return true
 	}
@@ -129,7 +129,7 @@ func IsExtractionFailure(code string) bool {
 func IsTransientUnavailable(code string) bool {
 	kind, _ := diagnosticKind(code)
 	switch kind {
-	case "process_unavailable", "remote_interrupted", "engine_unavailable", "temporary_disconnect", "connection_reset",
+	case "process_unavailable", "remote_interrupted", "sleep_interrupted", "engine_unavailable", "temporary_disconnect", "connection_reset",
 		"connection_failed", "stream_disconnected", "upstream_error", "transport_closed", "transport_closed_or_limit",
 		"502", "503", "http_502", "http_503":
 		return true

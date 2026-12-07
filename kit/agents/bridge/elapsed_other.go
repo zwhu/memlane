@@ -6,4 +6,9 @@ import "time"
 
 var elapsedOrigin = time.Now()
 
-func elapsedNow() time.Duration { return time.Since(elapsedOrigin) }
+func sampleClock() clockSample {
+	now := max(time.Duration(0), time.Since(elapsedOrigin))
+	return clockSample{monotonic: now, uptime: now}
+}
+
+func elapsedNow() time.Duration { return sampleClock().monotonic }

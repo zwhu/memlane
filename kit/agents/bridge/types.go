@@ -39,6 +39,7 @@ const (
 var (
 	ErrIdleTimeout       = errors.New("process idle timeout")
 	ErrTurnTimeout       = errors.New("process turn timeout")
+	ErrSystemSleep       = errors.New("system sleep interrupted execution")
 	ErrPoolClosing       = errors.New("codex worker pool closing")
 	ErrRemoteInterrupted = errors.New("provider turn interrupted")
 	ErrCleanupUnknown    = errors.New("process group cleanup unconfirmed")
@@ -49,7 +50,7 @@ func ValidDispatchPhase(phase string) bool {
 }
 
 func recognizedCause(err error) error {
-	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded, ErrIdleTimeout, ErrTurnTimeout, ErrPoolClosing, ErrRemoteInterrupted, ErrCleanupUnknown} {
+	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded, ErrIdleTimeout, ErrTurnTimeout, ErrSystemSleep, ErrPoolClosing, ErrRemoteInterrupted, ErrCleanupUnknown} {
 		if errors.Is(err, sentinel) {
 			return sentinel
 		}

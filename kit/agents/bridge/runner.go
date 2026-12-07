@@ -307,9 +307,12 @@ func (t *transport) failure(err error) error {
 }
 
 func executionFailure(kind string, phase DispatchPhase, err error) *BridgeError {
+	kind = errorKind(kind)
 	switch {
 	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 		return NewBridgeError(kind+"_cancelled", 499, phase, err)
+	case errors.Is(err, ErrSystemSleep):
+		return NewBridgeError(kind+"_sleep_interrupted", 503, phase, ErrSystemSleep)
 	case errors.Is(err, ErrIdleTimeout) || errors.Is(err, ErrTurnTimeout):
 		return NewBridgeError(kind+"_timeout", 504, phase, err)
 	default:
@@ -326,6 +329,7 @@ func preflightFailure(ctx context.Context, clock *ActivityClock, kind string) er
 
 func interrupted(err error) bool {
 	return errors.Is(err, ErrIdleTimeout) || errors.Is(err, ErrTurnTimeout) ||
+		errors.Is(err, ErrSystemSleep) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 

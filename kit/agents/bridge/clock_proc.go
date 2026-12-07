@@ -18,11 +18,21 @@ import (
 	"github.com/zwhu/memlane/kit/daemon"
 )
 
+const defaultSleepThreshold = 15 * time.Second
+
+type clockSample struct {
+	monotonic time.Duration
+	uptime    time.Duration
+}
+
 var errLineLimit = errors.New("process output limit")
 
 type ActivityClock struct {
 	mu                  sync.Mutex
-	now                 func() time.Duration
+	sample              func() clockSample
+	lastMonotonic       time.Duration
+	lastUptime          time.Duration
+	sleepThreshold      time.Duration
 	idleTimeout, idleAt time.Duration
 	hasHard             bool
 	hardAt              time.Duration
@@ -35,20 +45,41 @@ func NewActivityClock(timeout time.Duration) *ActivityClock {
 }
 
 func NewExecutionClock(idleTimeout, turnTimeout time.Duration) *ActivityClock {
-	return newActivityClock(idleTimeout, turnTimeout, nil, 0)
+	return newActivityClockWithSampler(idleTimeout, turnTimeout, nil, 0, defaultSleepThreshold)
 }
 
 func newActivityClock(idleTimeout, turnTimeout time.Duration, now func() time.Duration, maxWaitStep time.Duration) *ActivityClock {
-	if now == nil {
-		now = elapsedNow
+	var sample func() clockSample
+	if now != nil {
+		sample = func() clockSample {
+			t := now()
+			return clockSample{monotonic: t, uptime: t}
+		}
+	}
+	return newActivityClockWithSampler(idleTimeout, turnTimeout, sample, maxWaitStep, defaultSleepThreshold)
+}
+
+func newActivityClockWithSampler(idleTimeout, turnTimeout time.Duration, sample func() clockSample, maxWaitStep, sleepThreshold time.Duration) *ActivityClock {
+	if sample == nil {
+		sample = sampleClock
 	}
 	if maxWaitStep <= 0 {
 		maxWaitStep = 10 * time.Second
 	}
-	start := now()
+	if sleepThreshold <= 0 {
+		sleepThreshold = defaultSleepThreshold
+	}
+	start := sample()
 	return &ActivityClock{
-		now: now, idleTimeout: idleTimeout, idleAt: deadlineAfter(start, idleTimeout),
-		hasHard: turnTimeout > 0, hardAt: deadlineAfter(start, turnTimeout), maxWaitStep: maxWaitStep,
+		sample:         sample,
+		lastMonotonic:  start.monotonic,
+		lastUptime:     start.uptime,
+		sleepThreshold: sleepThreshold,
+		idleTimeout:    idleTimeout,
+		idleAt:         deadlineAfter(start.monotonic, idleTimeout),
+		hasHard:        turnTimeout > 0,
+		hardAt:         deadlineAfter(start.monotonic, turnTimeout),
+		maxWaitStep:    maxWaitStep,
 	}
 }
 
@@ -101,15 +132,23 @@ func (c *ActivityClock) nextDeadline() (time.Duration, error) {
 	return c.idleAt, ErrIdleTimeout
 }
 
-func (c *ActivityClock) remainingLocked(now time.Duration) (time.Duration, error) {
+func (c *ActivityClock) remainingLocked(s clockSample) (time.Duration, error) {
+	mono := max(c.lastMonotonic, s.monotonic)
+	uptime := max(c.lastUptime, s.uptime)
+	sleepGap := (mono - c.lastMonotonic) - (uptime - c.lastUptime)
+	c.lastMonotonic = mono
+	c.lastUptime = uptime
+	if c.expiredErr == nil && c.sleepThreshold > 0 && sleepGap >= c.sleepThreshold {
+		c.expiredErr = ErrSystemSleep
+	}
 	deadline, cause := c.nextDeadline()
-	if c.expiredErr == nil && now >= deadline {
+	if c.expiredErr == nil && mono >= deadline {
 		c.expiredErr = cause
 	}
 	if c.expiredErr != nil {
 		return 0, c.expiredErr
 	}
-	return deadline - now, nil
+	return deadline - mono, nil
 }
 
 func (c *ActivityClock) Touch()         { c.TryTouch() }
@@ -121,21 +160,20 @@ func (c *ActivityClock) Reset(timeout time.Duration) { c.renew(&timeout) }
 func (c *ActivityClock) renew(timeout *time.Duration) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.now()
-	if _, err := c.remainingLocked(now); err != nil {
+	if _, err := c.remainingLocked(c.sample()); err != nil {
 		return false
 	}
 	if timeout != nil {
 		c.idleTimeout = *timeout
 	}
-	c.idleAt = deadlineAfter(now, c.idleTimeout)
+	c.idleAt = deadlineAfter(c.lastMonotonic, c.idleTimeout)
 	return true
 }
 
 func (c *ActivityClock) remaining() (time.Duration, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.remainingLocked(c.now())
+	return c.remainingLocked(c.sample())
 }
 
 func (c *ActivityClock) Remaining() time.Duration {
@@ -158,9 +196,17 @@ func (c *ActivityClock) nextWait() (time.Duration, error) {
 func (c *ActivityClock) probeClock() *ActivityClock {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.now()
+	_, _ = c.remainingLocked(c.sample())
 	deadline, _ := c.nextDeadline()
-	return &ActivityClock{now: c.now, idleAt: min(deadline, deadlineAfter(now, 5*time.Second)), maxWaitStep: c.maxWaitStep}
+	return &ActivityClock{
+		sample:         c.sample,
+		lastMonotonic:  c.lastMonotonic,
+		lastUptime:     c.lastUptime,
+		sleepThreshold: c.sleepThreshold,
+		idleAt:         min(deadline, deadlineAfter(c.lastMonotonic, 5*time.Second)),
+		maxWaitStep:    c.maxWaitStep,
+		expiredErr:     c.expiredErr,
+	}
 }
 
 func executionErr(ctx context.Context, clock *ActivityClock) error {
