@@ -1159,3 +1159,55 @@ func TestKnowledgeRecallFilterMatchesDatasetAndDocumentUUIDSpellings(t *testing.
 		}
 	}
 }
+
+func TestProjectDuplicatePathConflictAcrossAPI(t *testing.T) {
+	s, _, _ := testServer(t, nil)
+	base := t.TempDir()
+	realDir := filepath.Join(base, "repo-a")
+	subDir := filepath.Join(realDir, "packages", "child")
+	otherDir := filepath.Join(base, "repo-b")
+	must(t, os.MkdirAll(subDir, 0o700))
+	must(t, os.MkdirAll(otherDir, 0o700))
+	symDir := filepath.Join(base, "repo-a-link")
+	must(t, os.Symlink(realDir, symDir))
+
+	// Create project A bound to realDir.
+	bodyA := fmt.Sprintf(`{"id":"proj-a","name":"Repo A","workspace":%q}`, realDir)
+	createdA := manageJSON[projectView](t, s, http.MethodPost, "/api/projects", bodyA, http.StatusCreated)
+	wantCanon := domain.CanonicalWorkspacePath(realDir)
+	if !slices.Equal(createdA.Aliases, []string{wantCanon}) {
+		t.Fatalf("createdA.Aliases = %v, want [%q]", createdA.Aliases, wantCanon)
+	}
+
+	// Reject creating a distinct project with the same canonical path (exact or symlink).
+	for _, dup := range []string{realDir, symDir} {
+		requireCode(t, manage(t, s, http.MethodPost, "/api/projects",
+			fmt.Sprintf(`{"id":"proj-dup","name":"Dup","workspace":%q}`, dup), http.StatusConflict), "conflict")
+	}
+
+	// Create distinct project B on another directory.
+	manage(t, s, http.MethodPost, "/api/projects",
+		fmt.Sprintf(`{"id":"proj-b","name":"Repo B","workspace":%q}`, otherDir), http.StatusCreated)
+
+	// Reject addAlias and PATCH aliases on project B colliding with project A (exact or symlink).
+	requireCode(t, manage(t, s, http.MethodPost, "/api/projects/proj-b/aliases",
+		fmt.Sprintf(`{"path":%q}`, symDir), http.StatusConflict), "conflict")
+	requireCode(t, manage(t, s, http.MethodPatch, "/api/projects/proj-b",
+		fmt.Sprintf(`{"aliases":[%q,%q]}`, otherDir, realDir), http.StatusConflict), "conflict")
+
+	// Adding symlink alias to the SAME project A succeeds and deduplicates cleanly.
+	same := manageJSON[projectView](t, s, http.MethodPost, "/api/projects/proj-a/aliases",
+		fmt.Sprintf(`{"path":%q}`, symDir), http.StatusOK)
+	if !slices.Equal(same.Aliases, []string{wantCanon}) {
+		t.Fatalf("same-project symlink addAlias = %v, want [%q]", same.Aliases, wantCanon)
+	}
+
+	// Nested child project (monorepo sub-package) is allowed.
+	manage(t, s, http.MethodPost, "/api/projects",
+		fmt.Sprintf(`{"id":"proj-child","name":"Child","workspace":%q}`, subDir), http.StatusCreated)
+
+	// After deleting project A, its path can be rebound by another project.
+	manage(t, s, http.MethodDelete, "/api/projects/proj-a", "", http.StatusNoContent)
+	manage(t, s, http.MethodPost, "/api/projects/proj-b/aliases",
+		fmt.Sprintf(`{"path":%q}`, realDir), http.StatusOK)
+}

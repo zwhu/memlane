@@ -1614,3 +1614,129 @@ func TestCaptureFilterShellArgumentsAndStructuredCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityMultiRootWorkspaceIsolation(t *testing.T) {
+	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
+	base := t.TempDir()
+	rootA := filepath.Join(base, "repo-a")
+	rootB := filepath.Join(base, "repo-b")
+	rootBSub := filepath.Join(rootB, "pkg", "api")
+	outside := filepath.Join(base, "outside")
+	requireOK(t, os.MkdirAll(rootA, 0o700))
+	requireOK(t, os.MkdirAll(rootBSub, 0o700))
+	requireOK(t, os.MkdirAll(outside, 0o700))
+	symRootB := filepath.Join(base, "repo-b-link")
+	requireOK(t, os.Symlink(rootB, symRootB))
+
+	cfg, requests := recordGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/recall" {
+			_, _ = io.WriteString(w, `{"hits":[{"title":"Memory","snippet":"ok"}]}`)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	t.Run("multi-root without cwd fails closed even with supplied project_id", func(t *testing.T) {
+		for _, tc := range []struct {
+			event   string
+			payload object
+		}{
+			{PreInvocation, object{
+				"conversationId": "conv-multi-1",
+				"workspacePaths": []string{rootA, rootB},
+				"project_id":     "supplied",
+				"lastUserInput":  "check isolation",
+			}},
+			{PostToolUse, object{
+				"conversationId": "conv-multi-1",
+				"workspacePaths": []string{rootA, rootB},
+				"project_id":     "supplied",
+				"toolCall":       object{"id": "call-1", "name": "run_command", "args": object{"CommandLine": "go test"}},
+			}},
+			{Stop, object{
+				"conversationId": "conv-multi-1",
+				"workspacePaths": []string{rootA, rootB},
+				"project_id":     "supplied",
+				"question":       "q",
+				"answer":         "a",
+			}},
+		} {
+			skippedHook(t, HostAntigravity, tc.event, mustJSON(t, tc.payload), cfg, requests)
+		}
+	})
+
+	t.Run("multi-root with cwd uniquely matching one root uses cwd including symlinks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			roots []string
+			cwd   string
+		}{
+			{"exact root match", []string{rootA, rootB}, rootB},
+			{"nested subdir match", []string{rootA, rootB}, rootBSub},
+			{"symlinked root match", []string{rootA, symRootB}, rootBSub},
+			{"duplicate symlinked same root", []string{rootB, symRootB}, rootBSub},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				payload := mustJSON(t, object{
+					"conversationId": "conv-multi-ok",
+					"workspacePaths": tc.roots,
+					"cwd":            tc.cwd,
+					"lastUserInput":  "find notes",
+				})
+				out, err := Handle(context.Background(), HostAntigravity, PreInvocation, payload, cfg)
+				reject(t, err != nil || !bytes.Contains(out, []byte("injectSteps")), "out=%s err=%v", out, err)
+				got := receiveHook(t, requests)
+				reject(t, got.path != "/recall" || got.body["workspace"] != filepath.Clean(tc.cwd), "got=%+v want workspace=%q", got, tc.cwd)
+			})
+		}
+	})
+
+	t.Run("multi-root rejects outside, ambiguous nested, or invalid roots", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			roots any
+			cwd   string
+		}{
+			{"cwd outside all roots", []string{rootA, rootB}, outside},
+			{"ambiguous nested roots", []string{rootB, rootBSub}, filepath.Join(rootBSub, "handler")},
+			{"relative root entry", []string{rootA, "relative/root"}, rootA},
+			{"non-string root entry", []any{rootA, 42}, rootA},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				payload := mustJSON(t, object{
+					"conversationId": "conv-multi-bad",
+					"workspacePaths": tc.roots,
+					"cwd":            tc.cwd,
+					"lastUserInput":  "find notes",
+				})
+				skippedHook(t, HostAntigravity, PreInvocation, payload, cfg, requests)
+			})
+		}
+	})
+
+	t.Run("single-root workspacePaths remains supported with and without cwd", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			cwd    string
+			wantWS string
+		}{
+			{"single root without cwd", "", rootA},
+			{"single root with subdir cwd", rootBSub, rootBSub},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fields := object{
+					"conversationId": "conv-single",
+					"workspacePaths": []string{rootA},
+					"lastUserInput":  "find notes",
+				}
+				if tc.cwd != "" {
+					fields["cwd"] = tc.cwd
+				}
+				out, err := Handle(context.Background(), HostAntigravity, PreInvocation, mustJSON(t, fields), cfg)
+				reject(t, err != nil || !bytes.Contains(out, []byte("injectSteps")), "out=%s err=%v", out, err)
+				got := receiveHook(t, requests)
+				reject(t, got.path != "/recall" || got.body["workspace"] != tc.wantWS, "got=%+v want workspace=%q", got, tc.wantWS)
+			})
+		}
+	})
+}

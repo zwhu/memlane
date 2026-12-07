@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -303,10 +302,8 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 	if p.Name == "" || strings.ContainsAny(p.ID, "/\\") || len(p.Name) > 512 {
 		return domain.ErrInvalidArgument
 	}
-	for _, alias := range p.Aliases {
-		if !filepath.IsAbs(alias) || strings.ContainsRune(alias, 0) {
-			return domain.ErrInvalidArgument
-		}
+	if err := s.store.CheckProjectAliasConflict(ctx, p.ID, p.Aliases); err != nil {
+		return err
 	}
 	canonDS := domain.CanonicalUUID(p.DatasetID)
 	canonCodeDS := domain.CanonicalUUID(p.CodeDatasetID)

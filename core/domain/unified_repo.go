@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -83,6 +84,96 @@ func scanUnifiedProject(row scanner) (p Project, err error) {
 	return p, json.Unmarshal([]byte(aliases), &p.Aliases)
 }
 
+// CanonicalWorkspacePath normalizes an absolute path by cleaning it and
+// resolving symlinks on the deepest existing ancestor while preserving
+// non-existent leaf segments. It returns "" if raw is not an absolute path or
+// contains a NUL byte.
+func CanonicalWorkspacePath(raw string) string {
+	if !filepath.IsAbs(raw) || strings.ContainsRune(raw, 0) {
+		return ""
+	}
+	cleaned := filepath.Clean(raw)
+	for path := cleaned; ; path = filepath.Dir(path) {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil && filepath.IsAbs(resolved) {
+			return filepath.Clean(filepath.Join(resolved, strings.TrimPrefix(cleaned, path)))
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(path) == path {
+			return cleaned
+		}
+	}
+}
+
+func normalizeProjectAliases(aliases []string) ([]string, error) {
+	paths := make([]string, 0, len(aliases))
+	seen := make(map[string]struct{}, len(aliases))
+	for _, alias := range aliases {
+		canon := CanonicalWorkspacePath(alias)
+		if canon == "" {
+			return nil, ErrInvalidArgument
+		}
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		paths = append(paths, canon)
+	}
+	return paths, nil
+}
+
+// CheckProjectAliasConflict verifies that none of the supplied aliases share a
+// canonical path with another active project (status<>'unbound', kind='project').
+// Nested parent/child directories (e.g. monorepo root vs sub-package) are
+// permitted; ResolveGatewayProject resolves them by deepest-ancestor match.
+func (s *UnifiedStore) CheckProjectAliasConflict(ctx context.Context, projectID string, aliases []string) error {
+	paths, err := normalizeProjectAliases(aliases)
+	if err != nil {
+		return err
+	}
+	return checkProjectAliasConflict(ctx, s.Reader(), projectID, paths)
+}
+
+func checkProjectAliasConflict(ctx context.Context, db sqlReader, projectID string, canonicalPaths []string) error {
+	if len(canonicalPaths) == 0 {
+		return nil
+	}
+	wanted := make(map[string]struct{}, len(canonicalPaths))
+	for _, path := range canonicalPaths {
+		wanted[path] = struct{}{}
+	}
+	type projectPaths struct {
+		rootPath    string
+		aliasesJSON string
+	}
+	rows, err := queryOptionalList(ctx, db, `SELECT root_path, aliases_json FROM projects
+		WHERE id<>? AND status<>'unbound' AND kind='project'`, func(row scanner) (p projectPaths, err error) {
+		err = row.Scan(&p.rootPath, &p.aliasesJSON)
+		return
+	}, projectID)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if canon := CanonicalWorkspacePath(row.rootPath); canon != "" {
+			if _, dup := wanted[canon]; dup {
+				return ErrConflict
+			}
+		}
+		var aliases []string
+		if err := json.Unmarshal([]byte(row.aliasesJSON), &aliases); err != nil {
+			continue
+		}
+		for _, alias := range aliases {
+			if canon := CanonicalWorkspacePath(alias); canon != "" {
+				if _, dup := wanted[canon]; dup {
+					return ErrConflict
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // UpsertProject creates, updates or reattaches a project under a registry revision.
 func (s *UnifiedStore) UpsertProject(ctx context.Context, p Project, revision ...int) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
@@ -94,12 +185,12 @@ func upsertUnifiedProject(ctx context.Context, tx *sql.Tx, p Project, revision .
 	if err := requireIDs(p.ID, p.DatasetID, p.Name); err != nil {
 		return err
 	}
-	paths := make([]string, 0, len(p.Aliases))
-	for _, alias := range p.Aliases {
-		if !filepath.IsAbs(alias) || strings.ContainsRune(alias, 0) {
-			return ErrInvalidArgument
-		}
-		paths = append(paths, filepath.Clean(alias))
+	paths, err := normalizeProjectAliases(p.Aliases)
+	if err != nil {
+		return err
+	}
+	if err := checkProjectAliasConflict(ctx, tx, p.ID, paths); err != nil {
+		return err
 	}
 	now := NowUTCMicro()
 	activeDataset, err := queryScalar[string](ctx, tx, `SELECT dataset_id FROM projects WHERE id=? AND status<>'unbound'`, p.ID)

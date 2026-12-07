@@ -76,22 +76,54 @@ func presentField(in object, keys ...string) (any, string) {
 }
 
 func workspacePath(host string, in object) string {
+	workspace, _ := resolveWorkspacePath(host, in)
+	return workspace
+}
+
+func resolveWorkspacePath(host string, in object) (string, bool) {
 	if host == HostTraeIDE {
 		workspace := stringField(in, "cwd", "workspace")
 		if !filepath.IsAbs(workspace) {
-			return ""
+			return "", true
 		}
 		if raw, present := in["workspace_roots"]; present {
 			roots, _ := raw.([]any)
 			if len(roots) != 1 {
-				return ""
+				return "", true
 			}
 			root, _ := roots[0].(string)
 			if !filepath.IsAbs(root) || resolvedPath(root) != resolvedPath(workspace) {
-				return ""
+				return "", true
 			}
 		}
-		return filepath.Clean(workspace)
+		return filepath.Clean(workspace), false
+	}
+	if host == HostAntigravity {
+		if roots, present := stringListField(in["workspacePaths"]); present && len(roots) > 1 {
+			cwd := stringField(in, "cwd")
+			if !filepath.IsAbs(cwd) {
+				return "", true
+			}
+			canonCWD := resolvedPath(cwd)
+			matchedRoot := ""
+			for _, root := range roots {
+				if !filepath.IsAbs(root) {
+					return "", true
+				}
+				canonRoot := resolvedPath(root)
+				if !pathEqualOrUnder(canonCWD, canonRoot) {
+					continue
+				}
+				if matchedRoot != "" && matchedRoot != canonRoot {
+					return "", true
+				}
+				matchedRoot = canonRoot
+			}
+			if matchedRoot == "" {
+				return "", true
+			}
+			return filepath.Clean(cwd), false
+		}
 	}
 	candidates := []string{stringField(in, "cwd"), stringField(in, "workspace"), stringField(in, "project_path")}
 	if host == HostAntigravity {
@@ -99,18 +131,52 @@ func workspacePath(host string, in object) string {
 	}
 	for _, candidate := range candidates {
 		if filepath.IsAbs(candidate) {
-			return filepath.Clean(candidate)
+			return filepath.Clean(candidate), false
 		}
 	}
-	return ""
+	return "", false
+}
+
+func stringListField(raw any) ([]string, bool) {
+	switch list := raw.(type) {
+	case []any:
+		out := make([]string, len(list))
+		for i, item := range list {
+			if value, ok := item.(string); ok {
+				out[i] = strings.TrimSpace(value)
+			}
+		}
+		return out, true
+	case []string:
+		out := make([]string, len(list))
+		for i, item := range list {
+			out[i] = strings.TrimSpace(item)
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func pathEqualOrUnder(candidate, root string) bool {
+	if candidate == "" || root == "" {
+		return false
+	}
+	if candidate == root {
+		return true
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(candidate, prefix)
 }
 
 func resolvedPath(path string) string {
-	path = filepath.Clean(path)
-	if target, err := filepath.EvalSymlinks(path); err == nil {
-		return target
+	_, canonical := CanonicalHookProfileKey(path)
+	if canonical != "" {
+		return canonical
 	}
-	return path
+	return filepath.Clean(path)
 }
 
 func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config) ([]byte, error) {
@@ -146,11 +212,11 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 	if host == HostAntigravity {
 		sessionID = antigravitySessionID(in)
 	}
-	workspace := workspacePath(host, in)
+	workspace, rejectedWorkspace := resolveWorkspacePath(host, in)
 	projectID := stringField(in, "project_id")
 	scope := object{"workspace": workspace, "session_id": sessionID}
 	// A rejected IDE workspace must never be replaced by a supplied project ID.
-	if host == HostTraeIDE && workspace == "" {
+	if rejectedWorkspace || (host == HostTraeIDE && workspace == "") {
 		return []byte(neutral), nil
 	}
 	switch {

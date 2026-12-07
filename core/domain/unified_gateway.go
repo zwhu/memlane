@@ -508,33 +508,69 @@ func (s *UnifiedStore) FailGatewayDelivery(ctx context.Context, w UnifiedGateway
 }
 
 func (s *UnifiedStore) ResolveGatewayProject(ctx context.Context, id, workspace, binding, session string) (Project, error) {
+	id = strings.TrimSpace(id)
 	if id != "" {
 		return s.GetProject(ctx, id)
 	}
-	for path := filepath.Clean(workspace); filepath.IsAbs(path); path = filepath.Dir(path) {
-		id, err := queryScalar[string](ctx, s.Reader(), `SELECT p.id FROM projects p
-			WHERE p.status='active' AND p.kind='project' AND (p.root_path=? OR EXISTS
-			(SELECT 1 FROM json_each(p.aliases_json) WHERE value=?)) ORDER BY p.id LIMIT 1`, path, path)
-		if err == nil {
-			return s.GetProject(ctx, id)
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return Project{}, err
-		}
-		if filepath.Dir(path) == path {
-			break
-		}
+	if ws := strings.TrimSpace(workspace); ws != "" {
+		return s.matchActiveProjectByPath(ctx, ws)
 	}
-	if session == "" {
+	if strings.TrimSpace(session) == "" {
 		return Project{}, ErrNotFound
 	}
-	id, err := queryRequiredScalar[string](ctx, s.Reader(), `SELECT json_extract(payload_json,'$.project_id') FROM ops_records
+	matchedID, err := queryRequiredScalar[string](ctx, s.Reader(), `SELECT json_extract(payload_json,'$.project_id') FROM ops_records
 		WHERE kind='session_binding' AND scope_id='' AND subject_id='' AND status='active' AND ref_id IN (?,?)
 		ORDER BY (ref_id=?) DESC LIMIT 1`, binding, session, binding)
 	if err != nil {
 		return Project{}, rowError(err)
 	}
-	return s.GetProject(ctx, id)
+	return s.GetProject(ctx, matchedID)
+}
+
+func (s *UnifiedStore) matchActiveProjectByPath(ctx context.Context, workspace string) (Project, error) {
+	canon := CanonicalWorkspacePath(workspace)
+	if canon == "" {
+		return Project{}, ErrNotFound
+	}
+	type projectRow struct {
+		id          string
+		rootPath    string
+		aliasesJSON string
+	}
+	rows, err := queryOptionalList(ctx, s.Reader(), `SELECT id, root_path, aliases_json FROM projects
+		WHERE status='active' AND kind='project' ORDER BY id`, func(row scanner) (p projectRow, err error) {
+		err = row.Scan(&p.id, &p.rootPath, &p.aliasesJSON)
+		return
+	})
+	if err != nil {
+		return Project{}, err
+	}
+	byPath := make(map[string]string, len(rows))
+	register := func(raw, projectID string) {
+		if c := CanonicalWorkspacePath(raw); c != "" {
+			if _, exists := byPath[c]; !exists {
+				byPath[c] = projectID
+			}
+		}
+	}
+	for _, row := range rows {
+		register(row.rootPath, row.id)
+		var aliases []string
+		if json.Unmarshal([]byte(row.aliasesJSON), &aliases) == nil {
+			for _, alias := range aliases {
+				register(alias, row.id)
+			}
+		}
+	}
+	for path := canon; filepath.IsAbs(path); path = filepath.Dir(path) {
+		if matchedID := byPath[path]; matchedID != "" {
+			return s.GetProject(ctx, matchedID)
+		}
+		if filepath.Dir(path) == path {
+			break
+		}
+	}
+	return Project{}, ErrNotFound
 }
 
 func (s *UnifiedStore) RecoverGatewayWork(ctx context.Context) error {

@@ -3,7 +3,8 @@ package domain
 import (
 	"database/sql"
 	"errors"
-
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -323,4 +324,85 @@ func TestCountDatedKnowledgeMatchesHeatmapForStaleAndUnbound(t *testing.T) {
 		t.Fatalf("CountDatedKnowledge=%d MemoryHeatmap=%d, want both 3 (active + stale + common, excluding superseded and unbound)", dated, heat["2026-12-04"])
 	}
 	must(t, s.CheckHotQueryPlans(ctx, "d", "parent"))
+}
+
+func TestProjectAliasConflictAndCanonicalization(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-repo")
+	subDir := filepath.Join(realDir, "packages", "web")
+	must(t, os.MkdirAll(subDir, 0o700))
+	symlinkDir := filepath.Join(base, "repo-link")
+	must(t, os.Symlink(realDir, symlinkDir))
+
+	// Create first active project via symlinked path; stored alias is canonicalized.
+	must(t, s.UpsertProject(ctx, Project{
+		ID: "proj-a", DatasetID: "ds-a", Name: "Repo A", Aliases: []string{symlinkDir, realDir},
+	}))
+	projA, err := s.GetProject(ctx, "proj-a")
+	must(t, err)
+	wantCanon := CanonicalWorkspacePath(realDir)
+	if len(projA.Aliases) != 1 || projA.Aliases[0] != wantCanon {
+		t.Fatalf("canonical deduplicated aliases = %v, want [%q]", projA.Aliases, wantCanon)
+	}
+
+	// Exact duplicate canonical path across distinct active projects must fail with ErrConflict.
+	for _, dupPath := range []string{realDir, symlinkDir, realDir + "/"} {
+		err := s.UpsertProject(ctx, Project{
+			ID: "proj-b", DatasetID: "ds-b", Name: "Repo B", Aliases: []string{dupPath},
+		})
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("UpsertProject duplicate %q = %v, want ErrConflict", dupPath, err)
+		}
+		err = s.CreateProjectWithACL(ctx, Project{
+			ID: "proj-b", DatasetID: "ds-b", Name: "Repo B", Aliases: []string{dupPath},
+		}, nil, false)
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("CreateProjectWithACL duplicate %q = %v, want ErrConflict", dupPath, err)
+		}
+	}
+
+	// Updating the same project with its own path succeeds.
+	must(t, s.UpsertProject(ctx, Project{
+		ID: "proj-a", DatasetID: "ds-a", Name: "Repo A Renamed", Aliases: []string{symlinkDir},
+	}))
+
+	// Legacy SQL-seeded root_path on an active project also blocks duplicate binding.
+	legacyDir := filepath.Join(base, "legacy-root")
+	must(t, os.Mkdir(legacyDir, 0o700))
+	legacyLink := filepath.Join(base, "legacy-link")
+	must(t, os.Symlink(legacyDir, legacyLink))
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO projects(dataset_id,id,kind,name,root_path,aliases_json,status,created_at,updated_at)
+		VALUES('ds-legacy','proj-legacy','project','Legacy',?,'[]','active','','')`, legacyLink))
+	if err := s.UpsertProject(ctx, Project{
+		ID: "proj-dup-legacy", DatasetID: "ds-dup-legacy", Name: "Dup Legacy", Aliases: []string{legacyDir},
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate against legacy root_path = %v, want ErrConflict", err)
+	}
+
+	// Nested parent/child directories (monorepo root vs sub-package) are allowed,
+	// and deepest-ancestor matching selects the more specific child project.
+	must(t, s.UpsertProject(ctx, Project{
+		ID: "proj-sub", DatasetID: "ds-sub", Name: "Web Package", Aliases: []string{subDir},
+	}))
+	nestedLeaf := filepath.Join(symlinkDir, "packages", "web", "src")
+	gotChild, err := s.MatchProjectByPath(ctx, nestedLeaf)
+	must(t, err)
+	if gotChild.ID != "proj-sub" {
+		t.Fatalf("nested leaf resolved to %q, want proj-sub", gotChild.ID)
+	}
+	siblingLeaf := filepath.Join(symlinkDir, "scripts", "ci")
+	gotParent, err := s.MatchProjectByPath(ctx, siblingLeaf)
+	must(t, err)
+	if gotParent.ID != "proj-a" {
+		t.Fatalf("sibling leaf resolved to %q, want proj-a", gotParent.ID)
+	}
+
+	// After unbinding proj-a, another active project may claim its path.
+	must(t, s.DeleteProject(ctx, "proj-a"))
+	must(t, s.UpsertProject(ctx, Project{
+		ID: "proj-rebound", DatasetID: "ds-rebound", Name: "Rebound", Aliases: []string{realDir},
+	}))
 }

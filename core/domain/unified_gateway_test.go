@@ -2,6 +2,9 @@ package domain
 
 import (
 	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -268,5 +271,83 @@ func TestClampDeferredExtractionsAndBackoffIsolation(t *testing.T) {
 	must(t, err)
 	if clamped2 != 0 || released2 != 0 {
 		t.Fatalf("second clamp not idempotent: (%d, %d)", clamped2, released2)
+	}
+}
+
+func TestResolveGatewayProjectSymlinksAndSessionBindingIsolation(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+
+	base := t.TempDir()
+	realProj := filepath.Join(base, "real-proj")
+	must(t, os.MkdirAll(filepath.Join(realProj, "nested"), 0o700))
+	symProj := filepath.Join(base, "sym-proj")
+	must(t, os.Symlink(realProj, symProj))
+	unmanaged := filepath.Join(base, "unmanaged")
+	must(t, os.MkdirAll(unmanaged, 0o700))
+
+	must(t, s.UpsertProject(ctx, Project{
+		ID: "proj-real", DatasetID: "ds-real", Name: "Real Project", Aliases: []string{realProj},
+	}))
+	// Also test synthetic non-existent paths like /workspace/a and /tmp/proj-synth.
+	must(t, s.UpsertProject(ctx, Project{
+		ID: "proj-synth", DatasetID: "ds-synth", Name: "Synth Project", Aliases: []string{"/workspace/a", "/tmp/proj-synth"},
+	}))
+	// Seed a legacy un-canonicalized row directly via SQL (e.g. symlink stored in root_path).
+	legacyReal := filepath.Join(base, "legacy-real")
+	must(t, os.MkdirAll(legacyReal, 0o700))
+	legacySym := filepath.Join(base, "legacy-sym")
+	must(t, os.Symlink(legacyReal, legacySym))
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO projects(dataset_id,id,kind,name,root_path,aliases_json,status,created_at,updated_at)
+		VALUES('ds-legacy','proj-legacy','project','Legacy',?,'[]','active','','')`, legacySym))
+
+	// Seed an active session_binding to proj-real.
+	const bindingKey = `["agent-1", "sess-1"]`
+	const sessionID = "sess-1"
+	must(t, s.UpsertSessionBinding(ctx, bindingKey, "proj-real", 100))
+
+	// 1. Symlinked workspace (including non-existent descendant) resolves to proj-real.
+	for _, queryPath := range []string{
+		symProj,
+		filepath.Join(symProj, "nested"),
+		filepath.Join(symProj, "does-not-exist", "leaf"),
+	} {
+		got, err := s.ResolveGatewayProject(ctx, "", queryPath, bindingKey, sessionID)
+		must(t, err)
+		if got.ID != "proj-real" {
+			t.Fatalf("ResolveGatewayProject(%q) = %q, want proj-real", queryPath, got.ID)
+		}
+	}
+
+	// 2. Legacy symlinked root_path matches when queried by real path.
+	gotLegacy, err := s.MatchProjectByPath(ctx, filepath.Join(legacyReal, "child"))
+	must(t, err)
+	if gotLegacy.ID != "proj-legacy" {
+		t.Fatalf("legacy real path resolved to %q, want proj-legacy", gotLegacy.ID)
+	}
+
+	// 3. Synthetic non-existent paths remain matchable.
+	for _, queryPath := range []string{"/workspace/a", "/workspace/a/sub", "/tmp/proj-synth/sub"} {
+		got, err := s.MatchProjectByPath(ctx, queryPath)
+		must(t, err)
+		if got.ID != "proj-synth" {
+			t.Fatalf("MatchProjectByPath(%q) = %q, want proj-synth", queryPath, got.ID)
+		}
+	}
+
+	// 4. Non-empty unmanaged or relative workspace MUST NOT fall back to session_binding.
+	for _, unmatched := range []string{unmanaged, "/unmanaged/other", "relative/path"} {
+		if got, err := s.ResolveGatewayProject(ctx, "", unmatched, bindingKey, sessionID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("ResolveGatewayProject(workspace=%q) = (%q, %v), want ErrNotFound without session_binding fallback", unmatched, got.ID, err)
+		}
+	}
+
+	// 5. Empty or whitespace-only workspace with empty id DOES fall back to session_binding.
+	for _, emptyWS := range []string{"", "   "} {
+		got, err := s.ResolveGatewayProject(ctx, "", emptyWS, bindingKey, sessionID)
+		must(t, err)
+		if got.ID != "proj-real" {
+			t.Fatalf("ResolveGatewayProject(empty workspace=%q) = %q, want proj-real via session_binding", emptyWS, got.ID)
+		}
 	}
 }

@@ -1597,3 +1597,46 @@ func TestTraceExternalMetadataOverflowReachesEngine(t *testing.T) {
 		t.Fatalf("worked=%t state=%s deliveries=%v", worked, item.Status, fake.ingest)
 	}
 }
+
+func TestUnassociatedWorkspaceDoesNotFallBackToSessionBinding(t *testing.T) {
+	s, store, _ := testServer(t, nil)
+	ctx := t.Context()
+	grantTestProject(t, s, domain.AccessMaintain)
+
+	project, err := store.GetProject(ctx, "p")
+	must(t, err)
+	managedDir := project.Aliases[0]
+	symManaged := filepath.Join(t.TempDir(), "managed-link")
+	must(t, os.Symlink(managedDir, symManaged))
+	unmanagedDir := t.TempDir()
+
+	// Bind session "sess-switch" to project "p" via a legitimate ingest through the symlinked workspace.
+	agentRequest(t, s, "/ingest", fmt.Sprintf(
+		`{"workspace":%q,"session_id":"sess-switch","message_id":"m1","content":{"question":"q1","answer":"a1"}}`,
+		symManaged), http.StatusAccepted)
+	if n := countRows(t, store, "messages"); n != 1 {
+		t.Fatalf("expected 1 message after symlinked ingest, got %d", n)
+	}
+
+	// Switching the same session into an unmanaged workspace MUST NOT fall back to project "p".
+	agentRequest(t, s, "/ingest", fmt.Sprintf(
+		`{"workspace":%q,"session_id":"sess-switch","message_id":"m2","content":{"question":"q2","answer":"a2"}}`,
+		unmanagedDir), http.StatusForbidden)
+	agentRequest(t, s, "/recall", fmt.Sprintf(
+		`{"workspace":%q,"session_id":"sess-switch","query":"q1"}`,
+		unmanagedDir), http.StatusForbidden)
+	agentRequest(t, s, "/session-end", fmt.Sprintf(
+		`{"workspace":%q,"session_id":"sess-switch"}`,
+		unmanagedDir), http.StatusForbidden)
+	if n := countRows(t, store, "messages"); n != 1 {
+		t.Fatalf("unmanaged workspace leaked message into bound project: rows=%d", n)
+	}
+
+	// Omitting workspace completely still falls back to the active session_binding.
+	agentRequest(t, s, "/ingest",
+		`{"session_id":"sess-switch","message_id":"m3","content":{"question":"q3","answer":"a3"}}`,
+		http.StatusAccepted)
+	if n := countRows(t, store, "messages"); n != 2 {
+		t.Fatalf("empty workspace session_binding fallback failed: rows=%d", n)
+	}
+}
