@@ -50,6 +50,12 @@ type fastRecallSeedCompleter struct {
 }
 
 func (c *fastRecallSeedCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+	if req.SchemaName == "LessonAdjudication" {
+		return native.CompletionResponse{
+			Content:     `{"decisions":[]}`,
+			ModelDigest: req.ExpectedModelDigest,
+		}, nil
+	}
 	c.mu.Lock()
 	payload := c.payloads[min(c.idx, len(c.payloads)-1)]
 	c.idx++

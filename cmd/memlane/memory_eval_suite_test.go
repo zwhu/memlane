@@ -215,6 +215,12 @@ func (c *evalQueuedCompleter) enqueue(payload string) {
 }
 
 func (c *evalQueuedCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+	if req.SchemaName == "LessonAdjudication" {
+		return native.CompletionResponse{
+			Content:     `{"decisions":[]}`,
+			ModelDigest: req.ExpectedModelDigest,
+		}, nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.idx >= len(c.payloads) {

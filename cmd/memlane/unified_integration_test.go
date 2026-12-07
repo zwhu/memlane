@@ -17,6 +17,12 @@ import (
 type unifiedIntegrationCompleter func() error
 
 func (c unifiedIntegrationCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+	if req.SchemaName == "LessonAdjudication" {
+		return native.CompletionResponse{
+			Content:     `{"decisions":[]}`,
+			ModelDigest: req.ExpectedModelDigest,
+		}, nil
+	}
 	return native.CompletionResponse{
 		Content:     `{"lessons":[{"title":"Storage","statement":"Atomic publication","why_learned":"Observed rollback","lesson_type":"convention","source_indices":[1],"search_terms":["commit barrier"]}],"entities":[],"edges":[]}`,
 		ModelDigest: req.ExpectedModelDigest,

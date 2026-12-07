@@ -1111,6 +1111,8 @@ func (c *splitSchemaInboxCompleter) Complete(_ context.Context, req native.Compl
 			return native.CompletionResponse{}, err
 		}
 		return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Storage rule","statement":%q,"why_learned":"Confirmed","lesson_type":"convention","state_key":"","source_indices":%s,"source_phrases":[]}]}`, statement, indices)}, nil
+	case "LessonAdjudication":
+		return native.CompletionResponse{Content: `{"decisions":[]}`}, nil
 	case "GraphExtraction":
 		return native.CompletionResponse{Content: `{"entities":[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}],"edges":[{"lesson_index":0,"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]}`}, nil
 	default:
@@ -1138,7 +1140,7 @@ func TestNativeInboxSplitSchemaDiscoverySucceedsWithoutFailedState(t *testing.T)
 	t.Cleanup(func() { require(t, e.Close()) })
 	for i, want := range [][]string{
 		{"CodingDistillAndGraph", "CodingDistillOnly", "GraphExtraction"},
-		{"CodingDistillOnly", "GraphExtraction"},
+		{"CodingDistillOnly", "LessonAdjudication", "GraphExtraction"},
 	} {
 		t.Run(fmt.Sprintf("capture-%d", i+1), func(t *testing.T) {
 			ctx := t.Context()

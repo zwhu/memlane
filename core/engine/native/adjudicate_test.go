@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	"github.com/zwhu/memlane/core/engine"
-	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
 func seedTestMemory(t *testing.T, e *Engine, ds, session, date string, lesson lessonOutput, graph graphOutput) string {
@@ -848,8 +847,8 @@ func TestAdjudicationHTTPCompleterFaultClassification(t *testing.T) {
 		statusCode int
 		wantFault  engine.FaultClass
 	}{
-		{name: "http_429_rate_limit", statusCode: http.StatusTooManyRequests, wantFault: bridge.FaultRateLimited},
-		{name: "http_503_unavailable", statusCode: http.StatusServiceUnavailable, wantFault: bridge.FaultUnavailable},
+		{name: "http_429_rate_limit", statusCode: http.StatusTooManyRequests, wantFault: engine.FaultClass("rate_limited")},
+		{name: "http_503_unavailable", statusCode: http.StatusServiceUnavailable, wantFault: engine.FaultClass("unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
