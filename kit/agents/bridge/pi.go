@@ -220,6 +220,7 @@ func (p *rpc) finishPiTurn(ctx context.Context, id string, opts ExecOptions) (st
 			if hasFinal || ended {
 				return "", terminalFault("pi_model_failed")
 			}
+			emitPiTokenUsage(opts, object(msg["usage"]))
 			if stopReason := text(msg["stopReason"]); stopReason != "stop" {
 				failure := classifyPiMessageFailure(stopReason, text(msg["errorMessage"]))
 				return "", emitPiTurnError(opts, stopReason, failure)
@@ -261,6 +262,21 @@ func (p *rpc) finishPiTurn(ctx context.Context, id string, opts ExecOptions) (st
 			return "", terminalFault("pi_event_unrecognized")
 		}
 	}
+}
+
+func emitPiTokenUsage(opts ExecOptions, usage map[string]any) {
+	if opts.OnTrace == nil || len(usage) == 0 {
+		return
+	}
+	opts.trace(TraceEvent{
+		Event:            "pi_token_usage",
+		InputTokens:      traceTokenCount(usage["input"]),
+		CacheReadTokens:  traceTokenCount(usage["cacheRead"]),
+		CacheWriteTokens: traceTokenCount(usage["cacheWrite"]),
+		OutputTokens:     traceTokenCount(usage["output"]),
+		ReasoningTokens:  traceTokenCount(usage["reasoning"]),
+		TotalTokens:      traceTokenCount(usage["totalTokens"]),
+	})
 }
 
 func emitPiTurnError(opts ExecOptions, stopReason string, failure *BridgeError) *BridgeError {

@@ -1,6 +1,7 @@
 package completion
 
 import (
+	"fmt"
 	"log"
 	"strconv"
 	"sync"
@@ -9,11 +10,11 @@ import (
 )
 
 type requestTrace struct {
-	mu                       sync.Mutex
-	id, lastBridge, lastCode string
-	lastWillRetry            bool
-	count                    int
-	finished                 bool
+	mu                               sync.Mutex
+	id, schema, lastBridge, lastCode string
+	lastWillRetry                    bool
+	count                            int
+	finished                         bool
 }
 
 func (t *requestTrace) log(event bridge.TraceEvent) {
@@ -57,6 +58,17 @@ func (t *requestTrace) log(event bridge.TraceEvent) {
 	case "codex_token_usage":
 		log.Printf("completion bridge request_id=%s bridge=%s event=codex_token_usage last_input_tokens=%s model_context_window=%s auto_compact_limit=%s",
 			t.id, kind, traceCount(event.LastInputTokens), traceCount(event.ModelContextWindow), traceCount(event.AutoCompactTokenLimit))
+	case "pi_token_usage":
+		input := traceCount(event.InputTokens)
+		cacheRead := traceCount(event.CacheReadTokens)
+		cacheWrite := traceCount(event.CacheWriteTokens)
+		output := traceCount(event.OutputTokens)
+		reasoning := traceCount(event.ReasoningTokens)
+		total := traceCount(event.TotalTokens)
+		prompt, hitPct := formatCacheSummary(input, cacheRead, cacheWrite)
+		schema := traceSchemaLabel(t.schema)
+		log.Printf("completion bridge request_id=%s bridge=%s event=pi_token_usage schema=%s input_tokens=%s cache_read_tokens=%s cache_write_tokens=%s prompt_tokens=%s cache_hit_pct=%s output_tokens=%s reasoning_tokens=%s total_tokens=%s",
+			t.id, kind, schema, input, cacheRead, cacheWrite, prompt, hitPct, output, reasoning, total)
 	}
 }
 
@@ -84,4 +96,31 @@ func traceCount(value string) string {
 		return "unknown"
 	}
 	return strconv.FormatUint(count, 10)
+}
+
+func traceSchemaName(req *bridge.ParsedRequest) string {
+	if req == nil {
+		return "unknown"
+	}
+	return traceSchemaLabel(req.SchemaName)
+}
+
+func traceSchemaLabel(value string) string {
+	return traceLabel(value,
+		"CodingDistillAndGraph", "CodingDistillOnly", "LessonAdjudication", "GraphExtraction",
+		"MemlaneSchemaCheck", "MemlaneNativeSchemaCheck", "MemlaneQualityCheck", "text")
+}
+
+func formatCacheSummary(input, cacheRead, cacheWrite string) (string, string) {
+	in, err1 := strconv.ParseUint(input, 10, 63)
+	read, err2 := strconv.ParseUint(cacheRead, 10, 63)
+	write, err3 := strconv.ParseUint(cacheWrite, 10, 63)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return "unknown", "unknown"
+	}
+	prompt := in + read + write
+	if prompt == 0 {
+		return "0", "0.0%"
+	}
+	return strconv.FormatUint(prompt, 10), fmt.Sprintf("%.1f%%", float64(read)*100/float64(prompt))
 }

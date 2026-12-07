@@ -452,9 +452,10 @@ func (e *Executor) run(ctx context.Context, active *ActiveProfile, req *bridge.P
 		return ExecuteResult{}, err
 	}
 	reqClock := bridge.NewExecutionClock(opts.IdleTimeout, opts.TurnTimeout)
+	schema := traceSchemaName(req)
 	opts.OnTrace = e.cfg.OnTrace
 	if opts.OnTrace == nil {
-		trace := requestTrace{id: id}
+		trace := requestTrace{id: id, schema: schema}
 		opts.OnTrace = trace.log
 		defer trace.summary()
 	}
@@ -467,8 +468,8 @@ func (e *Executor) run(ctx context.Context, active *ActiveProfile, req *bridge.P
 	if admitted != nil {
 		inflight = admitted.Load()
 	}
-	log.Printf("completion bridge request_id=%s bridge=%s model=%s status=%d code=%s wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d request_bytes=%d%s%s",
-		id, active.BridgeKind, active.Model, status, code, waitDur.Milliseconds(), execDur.Milliseconds(), totalDur.Milliseconds(), inflight, limit, bodyBytes, timeoutKindSuffix(err), schemaDiagnosticSuffix(err))
+	log.Printf("completion bridge request_id=%s bridge=%s model=%s schema=%s status=%d code=%s wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d request_bytes=%d%s%s",
+		id, active.BridgeKind, active.Model, schema, status, code, waitDur.Milliseconds(), execDur.Milliseconds(), totalDur.Milliseconds(), inflight, limit, bodyBytes, timeoutKindSuffix(err), schemaDiagnosticSuffix(err))
 	return ExecuteResult{RequestID: id, Model: active.Model, Content: content, WaitDur: waitDur, ExecDur: execDur, TotalDur: totalDur}, err
 }
 

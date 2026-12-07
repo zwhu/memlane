@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -269,6 +270,7 @@ func (p httpCompletionProvider) complete(ctx context.Context, req CompletionRequ
 		ID      string
 		Model   string
 		Choices []completionChoice
+		Usage   *httpCompletionUsage `json:"usage"`
 	}
 	data, err := readBodyWithIdleTimeout(ctx, body, 4<<20, p.http.IdleReadTimeout)
 	if err != nil {
@@ -277,8 +279,78 @@ func (p httpCompletionProvider) complete(ctx context.Context, req CompletionRequ
 	if json.Unmarshal(data, &reply) != nil || len(reply.Choices) == 0 {
 		return out, choice, &schemaError{"completion_response_invalid"}
 	}
+	latencyMS := time.Since(start).Milliseconds()
+	if !viaBridge && reply.Usage != nil {
+		logHTTPCompletionUsage(completeWireModel(field(cfg, "provider"), field(cfg, "mode"), model), req.SchemaName, latencyMS, reply.Usage)
+	}
 	choice = reply.Choices[0]
-	return CompletionResponse{Content: choice.Message.Content, Model: reply.Model, RequestID: reply.ID, LatencyMS: time.Since(start).Milliseconds()}, choice, nil
+	return CompletionResponse{Content: choice.Message.Content, Model: reply.Model, RequestID: reply.ID, LatencyMS: latencyMS}, choice, nil
+}
+
+type httpCompletionUsage struct {
+	PromptTokens            *int64 `json:"prompt_tokens"`
+	CompletionTokens        *int64 `json:"completion_tokens"`
+	TotalTokens             *int64 `json:"total_tokens"`
+	PromptCacheHitTokens    *int64 `json:"prompt_cache_hit_tokens"`
+	PromptCacheMissTokens   *int64 `json:"prompt_cache_miss_tokens"`
+	PromptTokensDetails     *struct {
+		CachedTokens *int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
+func safeHTTPUsageCount(v *int64) (int64, string, bool) {
+	if v == nil || *v < 0 {
+		return 0, "unknown", false
+	}
+	return *v, strconv.FormatInt(*v, 10), true
+}
+
+func safeHTTPSchemaLabel(name string) string {
+	switch name {
+	case "":
+		return "text"
+	case "CodingDistillAndGraph", "CodingDistillOnly", "LessonAdjudication", "GraphExtraction",
+		"MemlaneSchemaCheck", "MemlaneNativeSchemaCheck", "MemlaneQualityCheck":
+		return name
+	default:
+		return "unknown"
+	}
+}
+
+func logHTTPCompletionUsage(model, schemaName string, latencyMS int64, u *httpCompletionUsage) {
+	promptVal, promptStr, hasPrompt := safeHTTPUsageCount(u.PromptTokens)
+	cachePtr := u.PromptCacheHitTokens
+	if cachePtr == nil && u.PromptTokensDetails != nil {
+		cachePtr = u.PromptTokensDetails.CachedTokens
+	}
+	cacheVal, cacheStr, hasCache := safeHTTPUsageCount(cachePtr)
+	_, outputStr, _ := safeHTTPUsageCount(u.CompletionTokens)
+	_, totalStr, _ := safeHTTPUsageCount(u.TotalTokens)
+	var reasoningPtr *int64
+	if u.CompletionTokensDetails != nil {
+		reasoningPtr = u.CompletionTokensDetails.ReasoningTokens
+	}
+	_, reasoningStr, _ := safeHTTPUsageCount(reasoningPtr)
+
+	inputStr := "unknown"
+	if _, missStr, hasMiss := safeHTTPUsageCount(u.PromptCacheMissTokens); hasMiss {
+		inputStr = missStr
+	} else if hasPrompt && hasCache && promptVal >= cacheVal {
+		inputStr = strconv.FormatInt(promptVal-cacheVal, 10)
+	}
+	hitPct := "unknown"
+	if hasPrompt && hasCache {
+		if promptVal == 0 {
+			hitPct = "0.0%"
+		} else {
+			hitPct = fmt.Sprintf("%.1f%%", float64(cacheVal)*100/float64(promptVal))
+		}
+	}
+	log.Printf("completion http model=%s schema=%s latency_ms=%d input_tokens=%s cache_read_tokens=%s prompt_tokens=%s cache_hit_pct=%s output_tokens=%s reasoning_tokens=%s total_tokens=%s",
+		model, safeHTTPSchemaLabel(schemaName), latencyMS, inputStr, cacheStr, promptStr, hitPct, outputStr, reasoningStr, totalStr)
 }
 
 func (h HTTPCompleter) openAIError(ctx context.Context, res *http.Response, viaBridge, structured, session bool) error {

@@ -154,7 +154,7 @@ type Message struct {
 	Content string `json:"content"`
 }
 type ParsedRequest struct {
-	System, Prompt                  string
+	System, Prompt, SchemaName      string
 	OriginalSchema, TransportSchema map[string]any
 	Sampling                        SamplingParams
 }
@@ -163,6 +163,8 @@ type TraceEvent struct {
 	WillRetry                                                  bool
 	Method, ItemType                                           string
 	LastInputTokens, ModelContextWindow, AutoCompactTokenLimit string
+	InputTokens, CacheReadTokens, CacheWriteTokens             string
+	OutputTokens, ReasoningTokens, TotalTokens                 string
 }
 type ExecOptions struct {
 	RequestID, BridgeKind, Executable, LauncherDir, AuthHome, Model, BridgeProvider string
@@ -230,13 +232,16 @@ func ParseChatRequest(raw []byte, expectedModel string, maxBodyBytes int64) (*Pa
 	format := object(body["response_format"])
 	switch {
 	case body["response_format"] == nil || format["type"] == "text":
+		out.SchemaName = "text"
 		out.TransportSchema = map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}, "required": []any{"text"}, "additionalProperties": false}
 	case format["type"] == "json_schema":
-		schema := object(object(format["json_schema"])["schema"])
+		jsonSchema := object(format["json_schema"])
+		schema := object(jsonSchema["schema"])
 		rawSchema, err := json.Marshal(schema)
 		if err != nil || len(rawSchema) > 65536 {
 			return nil, fault("codex_schema_invalid", 400)
 		}
+		out.SchemaName = text(jsonSchema["name"])
 		out.OriginalSchema = schema
 		out.TransportSchema, err = StrictifySchema(schema)
 		if err != nil {
