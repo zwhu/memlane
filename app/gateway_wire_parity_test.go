@@ -4439,3 +4439,233 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 		t.Fatal("B5 expected second DeleteKnowledgeDocument to return 404")
 	}
 }
+
+type bridgeFailureWireEngine struct {
+	wireEngine
+	extractFn func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error)
+}
+
+func (bridgeFailureWireEngine) Ingest(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
+	return engine.IngestResult{OK: true, EntryID: "entry-" + req.IdempotencyKey}, nil
+}
+
+func (e bridgeFailureWireEngine) Extract(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+	return e.extractFn(ctx, req)
+}
+
+func TestGatewayWireParityInboxBridgeTimeoutSleepAndSchemaDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setup := func(t *testing.T, port int, extractFn func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error)) (*domain.Store, *gateway.Server, *api.Client, *http.Client, string, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+		check(t, err)
+		t.Cleanup(func() { check(t, store.Close()) })
+
+		const (
+			token     = "wire-parity-bridge-failure-mgmt-token"
+			agentKey  = "wire-parity-bridge-failure-agent-key"
+			projectID = "memlane"
+			datasetID = "memlane-ds"
+		)
+		tokenFile := filepath.Join(dir, "management.token")
+		check(t, os.WriteFile(tokenFile, []byte(token), 0o600))
+		check(t, store.UpsertProject(ctx, domain.Project{
+			ID: projectID, Name: "memlane", DatasetID: datasetID, DatasetName: "memlane",
+			Aliases: []string{filepath.Join(dir, "memlane")}, Status: "verified", DesiredRevision: 1, AutoCapture: true,
+		}))
+		check(t, store.UpsertAgent(ctx, domain.Agent{
+			ID: "pi-agent", Kind: "pi", Name: "pi", DefaultAccess: domain.AccessMaintain,
+		}))
+		activeGen, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
+			ProfileID: "wire-pi-bridge", Mode: "agent_bridge", BridgeKind: "pi", BridgeProvider: "deepseek", Model: "deepseek-chat",
+		})
+		check(t, err)
+		check(t, store.SetActiveGeneration(ctx, activeGen.ProfileID, activeGen.Revision))
+
+		server, err := gateway.NewServer(gateway.Config{
+			Store:                  store,
+			Engine:                 bridgeFailureWireEngine{extractFn: extractFn},
+			ManagementToken:        token,
+			AgentTokens:            map[string]string{"pi-agent": agentKey},
+			SessionExtractFallback: time.Hour,
+		})
+		check(t, err)
+		t.Cleanup(func() { check(t, server.Shutdown(context.Background())) })
+
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+		httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+		apiClient, err := api.NewClient(api.Config{
+			BaseURL: baseURL, ManagementToken: token, HTTPClient: httpClient,
+		})
+		check(t, err)
+		return store, server, apiClient, httpClient, baseURL, tokenFile, agentKey
+	}
+
+	postAgent := func(t *testing.T, httpClient *http.Client, url, agentKey, body string, wantStatus int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBufferString(body))
+		check(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Api-Key", agentKey)
+		res, err := httpClient.Do(req)
+		check(t, err)
+		raw, err := io.ReadAll(res.Body)
+		check(t, err)
+		check(t, res.Body.Close())
+		if res.StatusCode != wantStatus {
+			t.Fatalf("POST %s = %d (%s), want %d", url, res.StatusCode, string(raw), wantStatus)
+		}
+	}
+
+	t.Run("pi_timeout", func(t *testing.T) {
+		_, server, apiClient, httpClient, baseURL, tokenFile, agentKey := setup(t, 61291, func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
+			return engine.ExtractResult{}, &engine.EngineError{
+				StatusCode: http.StatusGatewayTimeout,
+				Code:       "pi_timeout",
+			}
+		})
+		postAgent(t, httpClient, baseURL+"/ingest", agentKey,
+			`{"project_id":"memlane","session_id":"sess-timeout","message_id":"msg-timeout","kind":"capture_qa","content":{"question":"为什么超时","answer":"宿主等待模型超时"}}`,
+			http.StatusAccepted)
+		if worked, err := server.Inbox().ProcessOnce(ctx); err != nil || !worked {
+			t.Fatalf("deliver ProcessOnce = (%v, %v), want (true, nil)", worked, err)
+		}
+		postAgent(t, httpClient, baseURL+"/session-end", agentKey,
+			`{"project_id":"memlane","session_id":"sess-timeout"}`,
+			http.StatusAccepted)
+		if worked, err := server.Inbox().ProcessOnce(ctx); err != nil || !worked {
+			t.Fatalf("extract ProcessOnce = (%v, %v), want (true, nil)", worked, err)
+		}
+
+		proj, err := apiClient.GetProject(ctx, "memlane")
+		check(t, err)
+		inbox := proj.Inbox
+		if inbox.Failed != 1 || len(inbox.RecentFailures) != 1 {
+			t.Fatalf("pi_timeout inbox = %+v, want 1 failure", inbox)
+		}
+		f := inbox.RecentFailures[0]
+		if f.ErrorCode != "pi_timeout" || f.LastError != "pi_timeout" {
+			t.Fatalf("pi_timeout failure codes = (ErrorCode=%q LastError=%q), want both pi_timeout", f.ErrorCode, f.LastError)
+		}
+		if !strings.Contains(f.Summary, "等待模型提炼响应超时") || strings.Contains(f.Summary, "提炼服务连接超时") {
+			t.Fatalf("pi_timeout failure.Summary = %q, want 等待模型提炼响应超时 and NOT 提炼服务连接超时", f.Summary)
+		}
+
+		// Verify real settings UI never renders contradictory "engine_timeout · pi_timeout".
+		a := New(Config{
+			ServiceURL:     baseURL,
+			ProjectControl: &ProjectControlConfig{URL: baseURL, ManagementTokenFile: tokenFile},
+			Projects:       []Project{{ID: "memlane", Name: "memlane", Dataset: "memlane-ds"}},
+		}, nil)
+		a.Client.HTTP = httpClient
+		a.syncSettingsTransport()
+		a.access.Loaded = true
+		a.access.Next = time.Now().Add(time.Hour)
+		a.access.Directory.Projects = []settings.AccessProject{{ID: "memlane", Name: "memlane", Dataset: "memlane-ds"}}
+		a.monitor.EngineStatus = "已连接"
+		updates := make(chan func(), 64)
+		a.Update = func(fn func()) { updates <- fn }
+		t.Cleanup(func() { a.cancelAndResetPanes() })
+
+		q := a.settingsController.ProjectQueue(a.access.Directory.Projects[0])
+		a.loadProjectQueue(q, a.access.Directory.Projects[0])
+		drainReading(t, updates, func() bool { return q.Loaded && !q.Loading })
+		q.ShowFailureTech = true
+		a.openProjectSettings(0)
+		tt := ui.NewTester(a.View, 1200, 1200)
+		tt.Frame()
+		rendered := strings.Join(tt.Texts(), "\n")
+		if !strings.Contains(rendered, "等待模型提炼响应超时") || !strings.Contains(rendered, "pi_timeout") {
+			t.Fatalf("UI missing expected pi_timeout presentation; texts=%q", rendered)
+		}
+		if strings.Contains(rendered, "engine_timeout · pi_timeout") || strings.Contains(rendered, "提炼服务连接超时") {
+			t.Fatalf("UI rendered misleading timeout copy; texts=%q", rendered)
+		}
+	})
+
+	t.Run("pi_sleep_interrupted", func(t *testing.T) {
+		store, _, apiClient, _, _, _, _ := setup(t, 61292, func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
+			return engine.ExtractResult{OK: true}, nil
+		})
+		now := domain.NowUTCNS()
+		_, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+			Receipt: domain.CaptureReceipt{
+				CaptureKey: "sleep-cap-1", UserID: "user-1", DatasetID: "memlane-ds", SessionID: "sess-sleep",
+				MessageID: "msg-sleep", PayloadSHA256: "sha-sleep", EntryType: "capture_qa", Status: "saved",
+			},
+			Inbox: domain.CaptureInboxItem{
+				ID: "task-sleep-1", ProjectID: "memlane", DatasetID: "memlane-ds", AgentID: "pi-agent",
+				SessionID: "sess-sleep", MessageID: "msg-sleep", CaptureKey: "sleep-cap-1", Kind: "capture_qa",
+				PayloadJSON: `{"question":"休眠中断","answer":"唤醒后应清晰提示"}`,
+			},
+			Archive: &domain.CaptureArchiveInput{EventAt: now, Title: "休眠中断", DeliveryPurpose: "qa"},
+		})
+		check(t, err)
+		_, err = store.DB().ExecContext(ctx, `UPDATE messages
+			SET capture_phase='saved', extract_phase='failed_permanent', extract_attempt_id='att-sleep-1',
+				meta_json=json_set(coalesce(meta_json,'{}'),'$.extract_error','pi_sleep_interrupted','$.extract_error_code','pi_sleep_interrupted','$.extract_error_at',?)
+			WHERE task_id='task-sleep-1'`, now)
+		check(t, err)
+
+		proj, err := apiClient.GetProject(ctx, "memlane")
+		check(t, err)
+		inbox := proj.Inbox
+		if inbox.Failed != 1 || len(inbox.RecentFailures) != 1 {
+			t.Fatalf("pi_sleep_interrupted inbox = %+v, want 1 failure", inbox)
+		}
+		f := inbox.RecentFailures[0]
+		if f.ErrorCode != "pi_sleep_interrupted" || f.LastError != "pi_sleep_interrupted" {
+			t.Fatalf("pi_sleep_interrupted failure codes = (ErrorCode=%q LastError=%q), want both pi_sleep_interrupted", f.ErrorCode, f.LastError)
+		}
+		if !strings.Contains(f.Summary, "休眠") {
+			t.Fatalf("pi_sleep_interrupted failure.Summary = %q, want summary mentioning 休眠", f.Summary)
+		}
+	})
+
+	t.Run("pi_schema_failed_diagnostic_location", func(t *testing.T) {
+		_, server, apiClient, httpClient, baseURL, _, agentKey := setup(t, 61293, func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
+			return engine.ExtractResult{
+				ModelCalls: 2,
+				Failure: &engine.ExtractionDiagnostic{
+					Group: 1,
+					Field: "lessons[0].source_phrases",
+					Code:  "pi_schema_failed",
+				},
+			}, errors.New("pi_schema_failed")
+		})
+		postAgent(t, httpClient, baseURL+"/ingest", agentKey,
+			`{"project_id":"memlane","session_id":"sess-schema","message_id":"msg-schema","kind":"capture_qa","content":{"question":"格式错误","answer":"保留定位字段"}}`,
+			http.StatusAccepted)
+		if worked, err := server.Inbox().ProcessOnce(ctx); err != nil || !worked {
+			t.Fatalf("deliver ProcessOnce = (%v, %v), want (true, nil)", worked, err)
+		}
+		postAgent(t, httpClient, baseURL+"/session-end", agentKey,
+			`{"project_id":"memlane","session_id":"sess-schema"}`,
+			http.StatusAccepted)
+		if worked, err := server.Inbox().ProcessOnce(ctx); err != nil || !worked {
+			t.Fatalf("extract ProcessOnce = (%v, %v), want (true, nil)", worked, err)
+		}
+
+		proj, err := apiClient.GetProject(ctx, "memlane")
+		check(t, err)
+		inbox := proj.Inbox
+		if inbox.Failed != 1 || len(inbox.RecentFailures) != 1 {
+			t.Fatalf("pi_schema_failed inbox = %+v, want 1 failure", inbox)
+		}
+		f := inbox.RecentFailures[0]
+		if f.ErrorCode != "pi_schema_failed" {
+			t.Fatalf("pi_schema_failed ErrorCode = %q, want pi_schema_failed", f.ErrorCode)
+		}
+		if !strings.Contains(f.LastError, "group 1 lessons[0].source_phrases") {
+			t.Fatalf("pi_schema_failed LastError = %q, want group 1 lessons[0].source_phrases preserved", f.LastError)
+		}
+	})
+}

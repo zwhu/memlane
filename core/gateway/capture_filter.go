@@ -70,7 +70,8 @@ func (s *Server) listFilteredCaptures(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "filtered_count": count})
 }
 
-var bridgeFailureReceipt = regexp.MustCompile(`(?m)(?:^|: )HTTP 502: ([a-z0-9_]+): bridge_request_id=[a-f0-9]{32}$`)
+var bridgeFailureReceipt = regexp.MustCompile(`(?m)(?:^|: )HTTP 50[234]: ([a-z0-9_]+): bridge_request_id=[a-f0-9]{32}$`)
+var bridgeCodeToken = regexp.MustCompile(`\b[a-z][a-z0-9_]*\b`)
 var missingCodexModel = regexp.MustCompile(`(?m)(?:^|: )codex_model_unavailable(?:: bridge_request_id=[a-f0-9]{32})?$`)
 var nativeSourceValidationCode = regexp.MustCompile(`\b(?:lesson_source_invalid|source_phrase_wrong_entry)\b`)
 var nativeSchemaValidationCode = regexp.MustCompile(`\b(?:graph_endpoint_invalid|graph_edge_invalid|graph_entity_invalid|lesson_invalid|lesson_state_key_required|lesson_type_invalid|completion_schema_invalid|completion_response_invalid|conflict_review_incomplete|codex_schema_failed|pi_schema_failed|antigravity_schema_failed|antigravity_structured_output_missing)\b`)
@@ -86,25 +87,102 @@ func describeNativeValidationFailure(errText string) (code, summary, nextAction 
 	return "", "", "", false
 }
 
+func describeBridgeFailureCode(code string, hasReceipt bool) (inboxFailureDescription, bool) {
+	switch code {
+	case "pi_sleep_interrupted", "codex_sleep_interrupted", "antigravity_sleep_interrupted":
+		return inboxFailureDescription{
+			code:       code,
+			summary:    bridgeExtractionSummary(code),
+			nextAction: "设备唤醒后将自动重试，也可点击「一键重试」。",
+		}, true
+	case "pi_timeout", "codex_timeout", "antigravity_timeout":
+		return inboxFailureDescription{
+			code:       code,
+			summary:    bridgeExtractionSummary(code),
+			nextAction: "请稍后点击「一键重试」；若持续超时，请检查模型响应速度或网络状态。",
+		}, true
+	}
+	if !engine.IsBridgeExtractionFailure(code) {
+		return inboxFailureDescription{}, false
+	}
+	switch code {
+	case "traex_tools_not_isolated":
+		return inboxFailureDescription{
+			code:       code,
+			summary:    "当前 TRAE 版本的工具隔离尚未验证",
+			nextAction: "已验证 TRAE CLI 0.217.0。可改用已验证版本或选择其他已验证的提炼方式后重试。",
+		}, true
+	case "codex_context_exceeded", "pi_context_exceeded":
+		return inboxFailureDescription{
+			code:       code,
+			summary:    "提炼请求超过模型上下文上限",
+			nextAction: "请切换到上下文更大的模型，再点击「一键重试」。",
+		}, true
+	case "pi_output_limit":
+		return inboxFailureDescription{
+			code:       code,
+			summary:    "模型输出达到长度上限被截断",
+			nextAction: "请点击「一键重试」，或在模型设置中调整输出上限。",
+		}, true
+	}
+	if hasReceipt {
+		return inboxFailureDescription{
+			code:       code,
+			summary:    bridgeExtractionSummary(code),
+			nextAction: "请检查提炼配置后重试，技术详情包含桥接请求 ID。",
+		}, true
+	}
+	if nativeSchemaValidationCode.MatchString(code) {
+		return inboxFailureDescription{}, false
+	}
+	return inboxFailureDescription{
+		code:       code,
+		summary:    bridgeExtractionSummary(code),
+		nextAction: bareBridgeFailureAction(code),
+	}, true
+}
+
+func matchBareBridgeFailure(errText string) (inboxFailureDescription, bool) {
+	for _, token := range bridgeCodeToken.FindAllString(errText, -1) {
+		if desc, ok := describeBridgeFailureCode(token, false); ok {
+			return desc, true
+		}
+	}
+	return inboxFailureDescription{}, false
+}
+
+func bareBridgeFailureAction(code string) string {
+	switch code {
+	case "pi_authentication_required":
+		return "请检查 Pi 登录状态或模型凭据，更新后再点击「一键重试」。"
+	case "codex_authentication_required", "antigravity_authentication_required":
+		return "请检查宿主登录状态或模型凭据，更新后再点击「一键重试」。"
+	case "pi_auto_compaction_unexpected":
+		return "请检查 Pi 配置后点击「一键重试」。"
+	case "pi_event_unrecognized":
+		return "请检查 Pi 版本与配置后点击「一键重试」。"
+	case "codex_event_unrecognized":
+		return "请检查 Codex 版本与配置后点击「一键重试」。"
+	case "codex_process_cleanup_unknown":
+		return "请稍后点击「一键重试」，或检查本机宿主进程状态。"
+	default:
+		return "请检查提炼配置后点击「一键重试」。"
+	}
+}
+
 func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 	if missingCodexModel.MatchString(rawErr) {
 		return "codex_model_unavailable", "Codex 找不到当前提炼模型", "请在「记忆提炼」设置中更换模型，启用后回到这里点「一键重试」。"
 	}
-	if match := bridgeFailureReceipt.FindStringSubmatch(rawErr); len(match) != 0 && engine.IsBridgeExtractionFailure(match[1]) {
-		code = match[1]
-		switch code {
-		case "traex_tools_not_isolated":
-			return code, "当前 TRAE 版本的工具隔离尚未验证", "已验证 TRAE CLI 0.217.0。可改用已验证版本或选择其他已验证的提炼方式后重试。"
-		case "codex_context_exceeded", "pi_context_exceeded":
-			return code, "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"
-		case "pi_output_limit":
-			return code, "模型输出达到长度上限被截断", "请点击「一键重试」，或在模型设置中调整输出上限。"
+	if match := bridgeFailureReceipt.FindStringSubmatch(rawErr); len(match) != 0 {
+		if desc, ok := describeBridgeFailureCode(match[1], true); ok {
+			return desc.code, desc.summary, desc.nextAction
 		}
-		return code, bridgeExtractionSummary(code), "请检查提炼配置后重试，技术详情包含桥接请求 ID。"
 	}
 	errText := strings.ToLower(rawErr)
 	isTimeout := containsFailureText(errText, "timed out", "timeout", "deadline", "超时")
 	nativeCode, nativeSummary, nativeAction, isNativeValidation := describeNativeValidationFailure(errText)
+	bareBridge, isBareBridge := matchBareBridgeFailure(errText)
 	switch {
 	case errText == "unsupported_capability":
 		return "unsupported_capability", "当前记忆引擎不支持此提炼操作", ""
@@ -116,6 +194,8 @@ func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 		return "schema_validation_failed", "模型返回的内容未通过提炼格式校验", "请检查提炼模型设置后重试。"
 	case isInboxDeliveryTimeout(errText):
 		return "engine_timeout", "采集投递超时，尚未收到引擎保存回执", "请稍后点击「一键重试」。"
+	case isBareBridge:
+		return bareBridge.code, bareBridge.summary, bareBridge.nextAction
 	case strings.Contains(errText, "extract_timeout") || (strings.Contains(errText, "extract") && isTimeout):
 		code, summary, nextAction = "extract_timeout", "记忆提炼超时（耗时超过上限）", "引擎可能仍在处理大数据集，请稍后刷新或点击「一键重试」。"
 	case isTimeout:
@@ -233,7 +313,9 @@ func bridgeExtractionSummary(code string) string {
 	case "pi_auto_compaction_unexpected":
 		return "Pi 在提炼时意外触发上下文压缩"
 	case "codex_timeout", "pi_timeout", "antigravity_timeout":
-		return "等待宿主提炼响应超时"
+		return "等待模型提炼响应超时"
+	case "codex_sleep_interrupted", "pi_sleep_interrupted", "antigravity_sleep_interrupted":
+		return "提炼过程中设备休眠，连接已中断"
 	default:
 		return "宿主返回的内容未通过提炼格式校验"
 	}

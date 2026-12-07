@@ -69,13 +69,17 @@ func TestPiFailureInboxDescriptions(t *testing.T) {
 		{"pi_auto_compaction_unexpected", "pi_auto_compaction_unexpected", "上下文压缩"},
 		{"pi_event_unrecognized", "pi_event_unrecognized", "协议事件"},
 		{"pi_model_failed", "pi_model_failed", "模型提炼请求失败"},
-		{"pi_timeout", "engine_timeout", "超时"},
+		{"pi_timeout", "pi_timeout", "等待模型提炼响应超时"},
+		{"pi_sleep_interrupted", "pi_sleep_interrupted", "提炼过程中设备休眠，连接已中断"},
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
 			code, summary, nextAction := describeInboxFailure(tc.raw)
 			if code != tc.wantCode || !strings.Contains(summary, tc.wantPart) || nextAction == "" {
 				t.Fatalf("describeInboxFailure(%q) = (%q, %q, %q), want code=%q summary~=%q non-empty action",
 					tc.raw, code, summary, nextAction, tc.wantCode, tc.wantPart)
+			}
+			if tc.raw == "pi_timeout" && strings.Contains(summary, "提炼服务连接超时") {
+				t.Fatalf("describeInboxFailure(%q) produced misleading service connection timeout summary: %q", tc.raw, summary)
 			}
 		})
 	}

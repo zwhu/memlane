@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,5 +206,89 @@ func checkInboxSummaryValidationFailure(t *testing.T, code, raw, summary, action
 	}
 	if failure.LastError != lastError {
 		t.Errorf("LastError = %q, want %q", failure.LastError, lastError)
+	}
+}
+
+func TestDescribeInboxFailureBridgeHostTimeoutAndSleepInterrupted(t *testing.T) {
+	const (
+		timeoutSummary = "等待模型提炼响应超时"
+		timeoutAction  = "请稍后点击「一键重试」；若持续超时，请检查模型响应速度或网络状态。"
+		sleepSummary   = "提炼过程中设备休眠，连接已中断"
+		sleepAction    = "设备唤醒后将自动重试，也可点击「一键重试」。"
+	)
+	for _, hostCode := range []string{"pi_timeout", "codex_timeout", "antigravity_timeout"} {
+		for _, raw := range []string{
+			hostCode,
+			"extract inbox: " + hostCode,
+			"HTTP 504: " + hostCode,
+			"HTTP 504: " + hostCode + validationReceiptSuffix,
+			"extract inbox: HTTP 504: " + hostCode + validationReceiptSuffix,
+			"extract inbox: HTTP 502: " + hostCode + validationReceiptSuffix,
+		} {
+			code, summary, action := describeInboxFailure(raw)
+			if code != hostCode || summary != timeoutSummary || action != timeoutAction {
+				t.Errorf("describeInboxFailure(%q) = (%q, %q, %q), want (%q, %q, %q)",
+					raw, code, summary, action, hostCode, timeoutSummary, timeoutAction)
+			}
+			if strings.Contains(summary, "提炼服务连接超时") {
+				t.Errorf("describeInboxFailure(%q) must not misreport as service connection timeout: %q", raw, summary)
+			}
+		}
+	}
+
+	for _, sleepCode := range []string{"pi_sleep_interrupted", "codex_sleep_interrupted", "antigravity_sleep_interrupted"} {
+		for _, raw := range []string{
+			sleepCode,
+			"extract inbox: " + sleepCode,
+			"HTTP 503: " + sleepCode,
+			"HTTP 503: " + sleepCode + validationReceiptSuffix,
+			"extract inbox: HTTP 503: " + sleepCode + validationReceiptSuffix,
+			"extract inbox: HTTP 502: " + sleepCode + validationReceiptSuffix,
+		} {
+			code, summary, action := describeInboxFailure(raw)
+			if code != sleepCode || summary != sleepSummary || action != sleepAction {
+				t.Errorf("describeInboxFailure(%q) = (%q, %q, %q), want (%q, %q, %q)",
+					raw, code, summary, action, sleepCode, sleepSummary, sleepAction)
+			}
+		}
+	}
+}
+
+func TestDescribeInboxFailureBareBridgeExtractionCodes(t *testing.T) {
+	cases := []struct {
+		code        string
+		wantSummary string
+		wantAction  string
+	}{
+		{"codex_model_or_permissions_changed", "宿主实际使用的模型或权限与提炼配置不一致", "请检查提炼配置后点击「一键重试」。"},
+		{"codex_unexpected_tool_execution", "提炼时宿主请求执行工具或发起交互", "请检查提炼配置后点击「一键重试」。"},
+		{"codex_tool_or_rpc_rejected", "提炼时宿主请求执行工具或发起交互", "请检查提炼配置后点击「一键重试」。"},
+		{"antigravity_tools_not_isolated", "当前提炼配置无法隔离宿主工具", "请检查提炼配置后点击「一键重试」。"},
+		{"codex_process_cleanup_unknown", "无法确认宿主提炼进程是否已退出", "请稍后点击「一键重试」，或检查本机宿主进程状态。"},
+		{"codex_event_unrecognized", "提炼时收到无法识别的宿主协议事件", "请检查 Codex 版本与配置后点击「一键重试」。"},
+		{"antigravity_tool_rejected", "提炼时宿主请求执行工具或发起交互", "请检查提炼配置后点击「一键重试」。"},
+		{"antigravity_authentication_required", "宿主尚未登录或模型凭据无效，提炼无法继续", "请检查宿主登录状态或模型凭据，更新后再点击「一键重试」。"},
+		{"codex_authentication_required", "宿主尚未登录或模型凭据无效，提炼无法继续", "请检查宿主登录状态或模型凭据，更新后再点击「一键重试」。"},
+		{"pi_authentication_required", "宿主尚未登录或模型凭据无效，提炼无法继续", "请检查 Pi 登录状态或模型凭据，更新后再点击「一键重试」。"},
+		{"pi_tool_rejected", "提炼时宿主请求执行工具或发起交互", "请检查提炼配置后点击「一键重试」。"},
+		{"pi_tool_or_retry_rejected", "提炼时宿主请求执行工具或发起交互", "请检查提炼配置后点击「一键重试」。"},
+		{"pi_auto_compaction_unexpected", "Pi 在提炼时意外触发上下文压缩", "请检查 Pi 配置后点击「一键重试」。"},
+		{"pi_event_unrecognized", "提炼时收到无法识别的宿主协议事件", "请检查 Pi 版本与配置后点击「一键重试」。"},
+		{"traex_tools_not_isolated", "当前 TRAE 版本的工具隔离尚未验证", "已验证 TRAE CLI 0.217.0。可改用已验证版本或选择其他已验证的提炼方式后重试。"},
+		{"codex_context_exceeded", "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"},
+		{"pi_context_exceeded", "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"},
+		{"pi_output_limit", "模型输出达到长度上限被截断", "请点击「一键重试」，或在模型设置中调整输出上限。"},
+	}
+	for _, tc := range cases {
+		if !engine.IsBridgeExtractionFailure(tc.code) {
+			t.Fatalf("%q expected to be in engine.IsBridgeExtractionFailure", tc.code)
+		}
+		for _, raw := range []string{tc.code, "extract inbox: " + tc.code} {
+			code, summary, action := describeInboxFailure(raw)
+			if code != tc.code || summary != tc.wantSummary || action != tc.wantAction {
+				t.Errorf("describeInboxFailure(%q) = (%q, %q, %q), want (%q, %q, %q)",
+					raw, code, summary, action, tc.code, tc.wantSummary, tc.wantAction)
+			}
+		}
 	}
 }
