@@ -275,7 +275,7 @@ func archiveSubagentRelationFromMeta(metaJSON, sessionID string) (parentID, role
 	parentID = strings.TrimSpace(meta.ParentID)
 	role = strings.TrimSpace(meta.Role)
 	if parentID != "" && parentID == strings.TrimSpace(sessionID) {
-		parentID = ""
+		parentID, role = "", ""
 	}
 	return parentID, role
 }
@@ -296,8 +296,8 @@ func sessionSubagentRelationTx(ctx context.Context, db sqlReader, datasetID, ses
 	}
 	parentID = strings.TrimSpace(parentID)
 	role = strings.TrimSpace(role)
-	if parentID == sessionID {
-		parentID = ""
+	if parentID != "" && parentID == sessionID {
+		parentID, role = "", ""
 	}
 	return parentID, role, nil
 }

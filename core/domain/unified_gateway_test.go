@@ -455,10 +455,10 @@ func TestEnqueueGatewayCaptureNonBTWSubagentArchiveOnly(t *testing.T) {
 		t.Fatalf("child-parent-only purpose = %q, want archive_only", purpose)
 	}
 
-	// 5. Self-parent (archive_parent_id == session_id) with empty role is NOT treated as child.
-	_, purpose = enqueue("self-parent", "self-1", "capture_qa", "qa", `{"archive_parent_id":"self-1"}`, true)
+	// 5. Self-parent (archive_parent_id == session_id) clears both parent and role so it is NOT treated as child.
+	_, purpose = enqueue("self-parent", "self-1", "capture_qa", "qa", `{"archive_parent_id":"self-1","archive_subagent_role":"wt-author"}`, true)
 	if purpose != "qa" {
-		t.Fatalf("self-parent purpose = %q, want qa", purpose)
+		t.Fatalf("self-parent with role purpose = %q, want qa", purpose)
 	}
 
 	// 6. /btw child session (including 2nd turn omitting subagent_role) stays normal qa.

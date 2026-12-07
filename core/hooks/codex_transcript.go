@@ -556,6 +556,9 @@ func parseCodexSubagentEntries(raw []byte) (agentPrompts []codexRolloutEntry, an
 func normalizeCodexSubagentStopCapture(event string, in object, sessionID string) (object, bool, error) {
 	fields := captureFields(in)
 	childID, _, role := resolveCodexSubagent(event, in, sessionID)
+	if event == SubagentStop && childID == "" {
+		return nil, false, nil
+	}
 	effectiveSessionID := cmp.Or(childID, sessionID)
 
 	var childTranscriptPath string
@@ -623,7 +626,10 @@ func normalizeCodexSubagentStopCapture(event string, in object, sessionID string
 			}
 		}
 		if !hasMatchedAnswer && len(rolloutAnswers) > 0 {
-			matchedAnswer, hasMatchedAnswer = rolloutAnswers[len(rolloutAnswers)-1], true
+			lastAns := rolloutAnswers[len(rolloutAnswers)-1]
+			if hintTurnID == "" || lastAns.TurnID == "" || lastAns.TurnID == hintTurnID {
+				matchedAnswer, hasMatchedAnswer = lastAns, true
+			}
 		}
 		if hasMatchedAnswer {
 			if answer == "" {

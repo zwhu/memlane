@@ -311,8 +311,13 @@ func resolveAntigravityParent(in object) (string, string, error) {
 			return "", "", nil
 		}
 		role := explicitRole
+		fromBTW := false
 		if role == "" && antigravityBTWParent(transcriptPath, currentSessionID) == parentSessionID {
 			role = "btw"
+			fromBTW = true
+		}
+		if !fromBTW && strings.EqualFold(role, "btw") {
+			role = "subagent"
 		}
 		return parentSessionID, cmp.Or(role, "subagent"), nil
 	}
@@ -380,6 +385,9 @@ func resolveAntigravityParent(in object) (string, string, error) {
 	}
 	if role == "" {
 		role = extractAntigravitySubagentRoleLine(matchedContent)
+	}
+	if strings.EqualFold(role, "btw") {
+		role = "subagent"
 	}
 	return parentSessionID, cmp.Or(role, "subagent"), nil
 }
@@ -749,7 +757,7 @@ func normalizeAntigravityChildStopCapture(in object, convID, path string, record
 		}
 	}
 	question := cleanAntigravityUserText(extractAntigravitySystemBody(sysRec.Content))
-	answer := cmp.Or(strings.TrimSpace(assistant.Content), strings.TrimSpace(extractAntigravityToolReply(assistant)))
+	answer := cmp.Or(strings.TrimSpace(extractAntigravityToolReply(assistant)), strings.TrimSpace(assistant.Content))
 	if question == "" || answer == "" {
 		return nil, false, nil
 	}

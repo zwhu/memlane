@@ -174,7 +174,7 @@ func resolveCodexSubagent(event string, in object, sessionID string) (childSessi
 		meta, hasMeta = readCodexSessionMeta(transcriptPath)
 	}
 
-	isSubagentMeta := hasMeta && meta.Payload.ThreadSource == "subagent"
+	isSubagentMeta := hasMeta && (meta.Payload.ThreadSource == "subagent" || strings.TrimSpace(meta.Payload.Source.Subagent.ThreadSpawn.ParentThreadID) != "")
 	isSubagentInput := (event == SubagentStop || event == PostToolUse || event == PostToolUseFailure) &&
 		agentID != "" && !strings.EqualFold(agentID, sessionID)
 	if !isSubagentMeta && !isSubagentInput {

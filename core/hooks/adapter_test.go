@@ -1938,6 +1938,24 @@ func TestAntigravityChildSessionStopCapture(t *testing.T) {
 				coordContent["answer"] != "All checks passed across subagents.",
 			"unexpected coordinator Stop capture: %+v", gotCoord)
 	})
+
+	t.Run("tool reply takes precedence over transitional preamble content and non-btw role is sanitized", func(t *testing.T) {
+		brainRoot := t.TempDir()
+		transcript := writeBrainTranscript(t, brainRoot, workerUUID,
+			agySystem(t, 0, "<SYSTEM_MESSAGE>\n[Message] sender="+coordUUID+" content=You have just started. Your assignment (recorded on the board as #50 for @btw):\n\nAudit hooks.\n</SYSTEM_MESSAGE>", object{"created_at": "2026-12-07T10:00:00Z"}),
+			agyAssistant(t, 1, "Posting report.", object{
+				"created_at": "2026-12-07T10:02:00Z",
+				"tool_calls": []any{object{"name": "post_message", "args": object{"text": "@coordinator Full report: all checks passed."}}},
+			}),
+		)
+		got := capturedHook(t, HostAntigravity, Stop, agyPayload(t, workspace, workerUUID, transcript, false, nil), cfg, requests)
+		content := got["content"].(object)
+		reject(t,
+			got["parent_session_id"] != "antigravity-"+coordUUID ||
+				got["subagent_role"] != "subagent" ||
+				content["answer"] != "@coordinator Full report: all checks passed.",
+			"expected tool reply over preamble and btw->subagent sanitization, got: %+v", got)
+	})
 }
 
 func TestCodexSubagentRoutingAndSubagentStop(t *testing.T) {
@@ -2105,5 +2123,39 @@ func TestCodexSubagentRoutingAndSubagentStop(t *testing.T) {
 			"last_assistant_message": "",
 		})
 		skippedHook(t, HostCodex, SubagentStop, emptyAnswerPayload, cfg, requests)
+	})
+
+	t.Run("SubagentStop with missing or self agent_id and non-subagent transcript skips without writing parent session", func(t *testing.T) {
+		nonSubRollout := writeTranscriptJSONL(t,
+			string(mustJSON(t, object{
+				"type":    "session_meta",
+				"payload": object{"id": parentUUID, "thread_source": "user"},
+			})),
+		)
+		for _, tc := range []struct {
+			name   string
+			fields object
+		}{
+			{
+				name: "missing agent_id with null transcript",
+				fields: object{
+					"agent_transcript_path":  nil,
+					"last_assistant_message": "Should not leak to parent",
+				},
+			},
+			{
+				name: "self agent_id with non-subagent transcript",
+				fields: object{
+					"agent_id":               parentUUID,
+					"agent_transcript_path":  nonSubRollout,
+					"last_assistant_message": "Should not leak to parent",
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				payload := scopedPayload(t, workspace, parentUUID, tc.fields)
+				skippedHook(t, HostCodex, SubagentStop, payload, cfg, requests)
+			})
+		}
 	})
 }

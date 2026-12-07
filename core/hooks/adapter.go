@@ -336,7 +336,7 @@ func ingest(ctx context.Context, cfg Config, host, event, projectID, sessionID s
 		if childID, parentID, subRole := resolveCodexSubagent(event, in, sessionID); childID != "" {
 			scope["session_id"] = childID
 			parent, role = parentID, subRole
-		} else {
+		} else if event != SubagentStop {
 			parent, role = codexBTWParent(in, sessionID), "btw"
 		}
 	case HostAntigravity:
