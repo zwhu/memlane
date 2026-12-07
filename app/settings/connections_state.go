@@ -109,6 +109,10 @@ func isTraeIDEHookRepairErrorCode(c string) bool {
 func needsHookRepair(r AgentConnection) bool {
 	return r.NeedsHookRepair || isTraeIDEHookRepairErrorCode(r.ErrorCode)
 }
+func isPiExtensionUpdateOnly(r AgentConnection) bool {
+	return r.Kind == "pi" && r.Status == "configured_pending_new_session" &&
+		(r.Capture == nil || r.Capture.Reason != "hook_binding_mismatch")
+}
 func needsHookTrust(r AgentConnection) bool {
 	return (r.Capture == nil || r.Capture.Reason != "hook_binding_mismatch") && (r.NeedsHookTrust || (r.Capture != nil && r.Capture.State == "needs_hook_trust"))
 }
@@ -143,6 +147,9 @@ func connectionStatus(row AgentConnection) string {
 	case needsHookTrust(row):
 		return "待信任 Hooks"
 	case needsHookRepair(row):
+		if row.Kind == "pi" {
+			return ternary(isPiExtensionUpdateOnly(row), "扩展需更新", "扩展需修复")
+		}
 		return "Hooks 需修复"
 	case row.Capture != nil && row.Capture.State == "awaiting_generation_activation":
 		return "等待启用提炼后验证保存"
@@ -187,6 +194,15 @@ func hookRepairNotice(row AgentConnection) string {
 	switch {
 	case row.RepairSummary != "":
 		return row.RepairSummary
+	case row.Kind == "pi":
+		switch {
+		case row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch":
+			return "当前记忆库的 pi 扩展绑定（host-binding.json）与当前服务不一致，请点击「修复连接」更新绑定。"
+		case isPiExtensionUpdateOnly(row):
+			return "检测到旧版 Memlane pi 扩展文件，请点击「修复连接」升级到当前版本。"
+		default:
+			return "检测到 pi 扩展配置异常或文件不完整，请点击「修复连接」同步更新扩展与绑定文件。"
+		}
 	case row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch":
 		return "当前记忆库的 Hook 动态绑定与宿主配置不一致（或绑定文件缺失），请运行修复/同步命令更新绑定；更新后切换记忆库不会再触发宿主重新信任。"
 	case row.Kind == "traex":
@@ -427,7 +443,7 @@ func (a *Controller) applyConnection(id, action string) {
 		delete(s.ConnectionPreviews, id)
 		setMap(&s.ItemMessages, id, "")
 		if action == "repair" {
-			s.Message, s.MessageScope = "Hooks 已修复，原配置已备份。", "connections"
+			s.Message, s.MessageScope = ternary(out.Connection.Kind == "pi", "pi 扩展已更新。", "Hooks 已修复，原配置已备份。"), "connections"
 		}
 		a.RefreshProjectDirectory()
 	}) {

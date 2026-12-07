@@ -2,6 +2,7 @@ package settings
 
 import (
 	"encoding/json"
+	"image/png"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -549,4 +550,104 @@ func TestOllamaSaveUsesExistingManagementAPIWithoutACloudKeyOrActiveSwitch(t *te
 	requiref(t, !(a.integrations.Error != "" || a.integrations.Busy || !a.integrations.cleanSaved()), "save not reconciled: %s", a.integrations.Error)
 	require(t, !(a.integrations.Generation.Active != nil || a.integrations.Generation.Next != nil), "save selected or activated the local model")
 	require(t, len(requests) == 2, "save did not use exactly PUT then configuration read")
+}
+
+func TestPiExtensionRepairNoticeAndStatus(t *testing.T) {
+	cases := []struct {
+		name       string
+		row        AgentConnection
+		wantStatus string
+		wantNotice string
+		forbid     string
+	}{
+		{
+			name: "pi outdated official extension",
+			row: AgentConnection{
+				ID: "pi", Kind: "pi", Detected: true, Status: "configured_pending_new_session",
+				NeedsHookRepair: true, Capture: &AgentCaptureState{State: "waiting_session"},
+			},
+			wantStatus: "扩展需更新",
+			wantNotice: "检测到旧版 Memlane pi 扩展文件，请点击「修复连接」升级到当前版本。",
+			forbid:     "命令内嵌网关与密钥路径",
+		},
+		{
+			name: "pi binding mismatch",
+			row: AgentConnection{
+				ID: "pi", Kind: "pi", Detected: true, Status: "configured_pending_new_session",
+				NeedsHookRepair: true, Capture: &AgentCaptureState{State: "needs_hook_repair", Reason: "hook_binding_mismatch"},
+			},
+			wantStatus: "扩展需修复",
+			wantNotice: "当前记忆库的 pi 扩展绑定（host-binding.json）与当前服务不一致，请点击「修复连接」更新绑定。",
+			forbid:     "重新信任",
+		},
+		{
+			name: "pi incomplete extension",
+			row: AgentConnection{
+				ID: "pi", Kind: "pi", Detected: true, Status: "staging_not_complete", NeedsHookRepair: true,
+			},
+			wantStatus: "扩展需修复",
+			wantNotice: "检测到 pi 扩展配置异常或文件不完整，请点击「修复连接」同步更新扩展与绑定文件。",
+			forbid:     "命令内嵌网关与密钥路径",
+		},
+		{
+			name: "codex legacy static hook unchanged",
+			row: AgentConnection{
+				ID: "codex", Kind: "codex", Detected: true, Status: "configured_pending_new_session",
+				NeedsHookRepair: true, Capture: &AgentCaptureState{State: "waiting_session"},
+			},
+			wantStatus: "Hooks 需修复",
+			wantNotice: "检测到旧版 Hook 配置（命令内嵌网关与密钥路径），建议执行一次迁移升级；升级后切换记忆库或重新构建将不再触发宿主重新信任。",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := connectionStatus(tc.row); got != tc.wantStatus {
+				t.Fatalf("connectionStatus = %q, want %q", got, tc.wantStatus)
+			}
+			gotNotice := hookRepairNotice(tc.row)
+			if gotNotice != tc.wantNotice {
+				t.Fatalf("hookRepairNotice = %q, want %q", gotNotice, tc.wantNotice)
+			}
+			if tc.forbid != "" && strings.Contains(gotNotice, tc.forbid) {
+				t.Fatalf("hookRepairNotice unexpectedly contains %q: %q", tc.forbid, gotNotice)
+			}
+		})
+	}
+
+	a := settingsFixture()
+	a.page = "设置"
+	a.access.SettingsSection = "Agent 连接"
+	a.integrations.Loaded = true
+	a.integrations.Connections = ConnectionsDirectory{Connections: []AgentConnection{
+		{
+			ID: "pi", Kind: "pi", Detected: true, Status: "configured_pending_new_session",
+			Profile: "/Users/demo/.pi/agent", NeedsHookRepair: true,
+			Capture: &AgentCaptureState{State: "waiting_session"},
+		},
+	}}
+	tt := ui.NewTester(a.View, 1200, 820)
+	assertHasText(t, tt, "扩展需更新", "检测到旧版 Memlane pi 扩展文件，请点击「修复连接」升级到当前版本。")
+	if tt.HasText("命令内嵌网关与密钥路径") {
+		t.Fatalf("pi row still rendered CLI hook legacy notice: %v", tt.Texts())
+	}
+	if outDir := os.Getenv("MEMLANE_CAPTURE_UI_DIR"); outDir != "" {
+		requireNoErr(t, os.MkdirAll(outDir, 0o755))
+		for _, dark := range []bool{false, true} {
+			tt.SetScale(2)
+			tt.SetDark(dark)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+			tt.Advance(time.Second)
+			tt.Frame()
+			f, err := os.Create(filepath.Join(outDir, ternary(dark, "pi-repair-dark.png", "pi-repair-light.png")))
+			requireNoErr(t, err)
+			requireNoErr(t, png.Encode(f, tt.Image()))
+			requireNoErr(t, f.Close())
+		}
+	}
+
+	a.integrations.ConnectionPreviews = map[string]controlplane.ConnectionPreview{
+		"pi": {OK: true, InstanceID: "pi", Kind: "pi", Files: []string{"~/.pi/agent/extensions/memlane-cognee/index.ts"}},
+	}
+	ttPreview := ui.NewTester(a.View, 1200, 820)
+	assertHasText(t, ttPreview, "将更新 pi 的 Memlane 扩展与绑定配置。")
 }

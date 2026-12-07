@@ -226,7 +226,10 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection, preview controlplane.ConnectionPreview, repair bool) {
 	tok, s := a.tokens(), &a.integrations
 	insetCard(c, tok, "connection-preview-"+row.ID, "", kitui.Sp1, func() {
-		heading := ternary(repair, "将修复 "+connectionName(row.Kind)+" 的 Memlane Hooks 配置，原配置会自动备份。", "将为 "+connectionName(row.Kind)+" 写入内置 Hooks 与连接配置，原配置会自动备份。")
+		heading := ternary(repair,
+			ternary(row.Kind == "pi", "将更新 "+connectionName(row.Kind)+" 的 Memlane 扩展与绑定配置。", "将修复 "+connectionName(row.Kind)+" 的 Memlane Hooks 配置，原配置会自动备份。"),
+			ternary(row.Kind == "pi", "将为 "+connectionName(row.Kind)+" 写入 Memlane 扩展与连接配置。", "将为 "+connectionName(row.Kind)+" 写入内置 Hooks 与连接配置，原配置会自动备份。"),
+		)
 		kitui.Text(c, tok, heading, kitui.RoleBody).FontWeight(500)
 		files := preview.Files
 		if len(files) == 0 && preview.Target != "" {
