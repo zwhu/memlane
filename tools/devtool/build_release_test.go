@@ -240,8 +240,6 @@ func TestValidateManifestAndGraphAssetsIntegrity(t *testing.T) {
 	}
 }
 
-func fakeSDK(string, string) (string, error) { return "/tmp/fake.mod", nil }
-
 func TestLicenseFilesDeclaredPresentAndBundled(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
@@ -250,7 +248,7 @@ func TestLicenseFilesDeclaredPresentAndBundled(t *testing.T) {
 	undeclared := filepath.Join(root, "undeclared")
 	writeFakeRepo(t, undeclared, repoFixture{undeclared: true})
 	result(verifyLicenseSources(undeclared)).fails(t, "must declare license files")
-	_, _, err := runBuild(undeclared, buildOptions{dryRun: true}, buildDeps{prepareSDK: fakeSDK})
+	_, _, err := runBuild(undeclared, buildOptions{dryRun: true}, buildDeps{})
 	requireError(t, err, "must declare license files")
 	missing := filepath.Join(root, "missing")
 	writeFakeRepo(t, missing, repoFixture{})
@@ -336,7 +334,7 @@ func TestDryRunGitRefValidatesTargetRefNotDirtyWorkspace(t *testing.T) {
 	putTest(t, filepath.Join(root, graphDist, "app.css"), "dirty-tamper\n")
 	out := filepath.Join(root, "out")
 	opts := result(parseBuildOptions([]string{"--git-ref", "HEAD", "--out-dir", out, "--dry-run", "--json"}, io.Discard)).must(t)
-	deps := buildDeps{prepareSDK: fakeSDK}
+	deps := buildDeps{}
 	code, receipt, err := runBuild(root, opts, deps)
 	must(t, err)
 	requireEqual(t, code, 0)
@@ -411,7 +409,6 @@ func TestExecuteBuildRunsContractSmokeFailClosedAndSupportsSkip(t *testing.T) {
 			opts := result(parseBuildOptions([]string{"--out-dir", out, "--skip-dmg", "--json"}, io.Discard)).must(t)
 			opts.skipContractSmoke = tc.skip
 			code, receipt, err := runBuild(root, opts, buildDeps{
-				prepareSDK: fakeSDK,
 				build: func(cmd *exec.Cmd) (int, error) {
 					requireEqual(t, cmd.Dir, root)
 					requireEqual(t, cmd.Args, []string{"sh", filepath.Join(root, "scripts/go.sh"), "tool", "mygo", "build", "-platform", "darwin/arm64", "-o", out, "-sign", "-", "-skip-notarize", "-skip-dmg"})
@@ -460,7 +457,7 @@ func TestRealRepoGraphAssetsAndReleaseDryRun(t *testing.T) {
 	root := result(findRepoRoot()).must(t)
 	graph := result(verifyGraphAssets(root)).must(t)
 	opts := result(parseBuildOptions([]string{"--dry-run", "--json"}, io.Discard)).must(t)
-	code, receipt, err := runBuild(root, opts, buildDeps{prepareSDK: fakeSDK})
+	code, receipt, err := runBuild(root, opts, buildDeps{})
 	must(t, err)
 	requireEqual(t, code, 0)
 	requireEqual(t, receipt["status"], "dry_run")

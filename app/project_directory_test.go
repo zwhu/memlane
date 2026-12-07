@@ -68,7 +68,7 @@ func TestAllProjectsSidebarClickRevealsRestorableHiddenCard(t *testing.T) {
 	box, found := tt.Find(label)
 	requiref(t, !(!found || box.W <= 0 || box.H <= 0 || box.Y < 48 || box.Y+box.H > 820), "all click left the hidden project's recovery card outside the viewport: found=%v box=%+v scroll=%+v", found, box, a.overviewState.Scroll)
 	fixtureImage(t, tt, "all-projects-modal-1200")
-	requireNoErr(t, tt.RightClick(label))
+	requireNoErr(t, tt.RightClick("打开项目："+p.Name))
 	requireNoErr(t, tt.ChooseMenuItem("取消隐藏"))
 	require(t, !(a.projectIsHidden(p)), "all-project entry did not restore the hidden project")
 	require(t, a.allProjectsOpen, "restoring unexpectedly closed the project list")
@@ -276,7 +276,7 @@ func TestProjectVisibilityMenuHideRestoreAndFilteredNavigation(t *testing.T) {
 	require(t, !(a.project != 1 || a.page != "知识"), "filtered sidebar navigated to the wrong project")
 	all := fmt.Sprintf("全部 %d", len(a.Config.Projects))
 	requireNoErr(t, tt.Click(all))
-	requireNoErr(t, tt.RightClick("全部项目："+p.Name))
+	requireNoErr(t, tt.RightClick("打开项目："+p.Name))
 	requireNoErr(t, tt.ChooseMenuItem("取消隐藏"))
 	requireNoErr(t, tt.Click("关闭全部项目"))
 	if _, listed := tt.Find(p.Name); a.projectIsHidden(p) || !listed || a.project != 1 {

@@ -34,7 +34,7 @@ python3 -m http.server 18790 --bind 127.0.0.1
 
 ## 动效与 MyGo 能力对照
 
-| 原型效果 | MyGo v0.7.4 对应 |
+| 原型效果 | MyGo v0.11.1 对应 |
 | --- | --- |
 | 弹簧预设 smooth（0.35s, bounce 0）／snappy（0.3s, 0.15）／bouncy（0.42s, 0.3） | `ui.Smooth` / `ui.Snappy` / `ui.Bouncy`，`Element.Spring` |
 | 侧栏选中块、列表选中块、分段滑块弹性移动 | 对 `Translate` 目标值使用 `Spring` / `AnimateTo`，目标变化时保留速度 |

@@ -143,7 +143,7 @@ func newCheckRunner(root, selfExe string) checkRunner {
 }
 
 var goAllFiles = []string{
-	"go.mod", "go.sum", "scripts/go.sh", "scripts/devtool.sh", "scripts/patches/mygo-antialiased.json",
+	"go.mod", "go.sum", "scripts/go.sh", "scripts/devtool.sh",
 	"internal/runtimeassets/assets.go", "tools/devtool/arch_guard_test.go", "tools/devtool/lint_gate_test.go",
 }
 

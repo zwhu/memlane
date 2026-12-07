@@ -40,6 +40,12 @@ func putTest(t *testing.T, path, body string) {
 	must(t, os.WriteFile(path, []byte(body), 0600))
 }
 
+func readTest(t *testing.T, path string) string {
+	t.Helper()
+	data := result(os.ReadFile(path)).must(t)
+	return string(data)
+}
+
 func jsonTest(t *testing.T, path string, value any) {
 	t.Helper()
 	data := result(json.Marshal(value)).must(t)

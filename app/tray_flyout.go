@@ -423,7 +423,7 @@ func (a *App) trayFlyoutFooter(c *ui.Context) {
 		primaryLabel = "退出界面（后台保活）"
 	}
 	ui.Column(c.Key("tray-footer")).FillWidth().Shrink(0).Padding(sp2, sp3).Gap(sp1).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
-		kitui.OutlineButton(c, &tok.Tokens, primaryLabel, nil, func() { a.requestQuit(!keepAlive) }).Key("tray-quit-primary").FillWidth().Justify(ui.Center)
+		kitui.OutlineButton(c.Key("tray-quit-primary"), &tok.Tokens, primaryLabel, nil, func() { a.requestQuit(!keepAlive) }).FillWidth().Justify(ui.Center)
 		if keepAlive {
 			hardBtn := ui.ButtonBase(c.Key("tray-quit-hard")).Role(ui.RoleButton).Label("彻底停止并退出").Cursor(ui.CursorPointer).
 				FillWidth().Height(24).Padding(0, sp2).Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Center)

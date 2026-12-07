@@ -1,6 +1,6 @@
 # MyGo 动效实施与复用契约
 
-> 弹簧档位（`smooth` / `snappy` / `bouncy` / `fast`）、曲线参数与标志性动效以 [视觉规范 V4 第 6 节](visual-standards-v4-20261120.md#6-动效) 为准；本文规定 Memlane 在固定版本 **MyGo v0.7.4** 上的动效架构、SDK 能力边界、减少动态效果与能耗红线。
+> 弹簧档位（`smooth` / `snappy` / `bouncy` / `fast`）、曲线参数与标志性动效以 [视觉规范 V4 第 6 节](visual-standards-v4-20261120.md#6-动效) 为准；本文规定 Memlane 在固定版本 **MyGo v0.11.1** 上的动效架构、SDK 能力边界、减少动态效果与能耗红线。
 
 ## 1. 所有动效共用的架构规则
 
@@ -34,7 +34,7 @@ flowchart LR
 
 三栏的顶栏、筛选栏、列表视口和底栏保持原位。目录首次读取时，列表在卡片位置显示占位；收到首批真实数据后，仅首屏可见条目播放一次错开入场。选中第一项沿用现有策略。阅读区取得正文即可显示，召回统计随后更新。后台刷新、分页和返回热项目保留已有内容。权威结果确认当前项目已清空时，撤回旧选择、正文和在途回执。「减少动态效果」下直接呈现当前阶段的终态。
 
-## 2. 已核对的 MyGo v0.7.4 能力
+## 2. 已核对的 MyGo v0.11.1 能力
 
 依据仓库 `go.mod` 固定版本核对以下接口（接口存在不等于新场景已实测）：
 
@@ -51,7 +51,7 @@ flowchart LR
 | 系统减少动态效果 | `c.Preferences().ReduceMotion`；内置动画遵循系统偏好，自绘循环必须显式停止 |
 
 - **3D 变换平面约束**：MyGo 的 3D 变换将子元素投影到父元素平面（接近 CSS `transform-style: flat`），不能机械照搬 DOM `preserve-3d` 层级；需要 Z 深度差时应在绘制前计算投影坐标或在同一绘制面施加透视。
-- **官方固定版本文档**：[绘制](https://github.com/egoist/mygo/blob/v0.7.4/docs/ui/drawing.md)、[动效](https://github.com/egoist/mygo/blob/v0.7.4/docs/ui/motion.md)、[变换](https://github.com/egoist/mygo/blob/v0.7.4/docs/ui/transforms.md)、[系统偏好](https://github.com/egoist/mygo/blob/v0.7.4/docs/ui/styling.md)。
+- **官方固定版本文档**：[绘制](https://github.com/egoist/mygo/blob/v0.11.1/docs/ui/drawing.md)、[动效](https://github.com/egoist/mygo/blob/v0.11.1/docs/ui/motion.md)、[变换](https://github.com/egoist/mygo/blob/v0.11.1/docs/ui/transforms.md)、[系统偏好](https://github.com/egoist/mygo/blob/v0.11.1/docs/ui/styling.md)。
 
 ## 3. 生产组件与复用边界
 

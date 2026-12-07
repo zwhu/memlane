@@ -622,11 +622,10 @@ func parseBuildOptions(args []string, output io.Writer) (buildOptions, error) {
 }
 
 type buildDeps struct {
-	prepareSDK func(string, string) (string, error)
-	build      commandRunner
-	verify     func([]string) error
-	doctor     func(string, string) (map[string]any, error)
-	smoke      func(string, string, string) (int, map[string]any, error)
+	build  commandRunner
+	verify func([]string) error
+	doctor func(string, string) (map[string]any, error)
+	smoke  func(string, string, string) (int, map[string]any, error)
 }
 
 func runBuild(repoRoot string, opts buildOptions, deps buildDeps) (code int, receipt map[string]any, err error) {
@@ -660,13 +659,6 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if err != nil {
 		return 1, nil, err
 	}
-	if deps.prepareSDK == nil {
-		deps.prepareSDK = prepareMyGoSDK
-	}
-	modfile, err := deps.prepareSDK(buildRoot, filepath.Join(buildRoot, sdkManifestPath))
-	if err != nil {
-		return 1, nil, err
-	}
 	outDir := opts.outDir
 	if outDir == "" {
 		outDir = filepath.Join(repoRoot, "build", "release-v"+manifest["version"])
@@ -693,7 +685,7 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if opts.gitRef != "" {
 		receipt["git_ref"], receipt["commit"] = opts.gitRef, commit
 	}
-	details := map[string]any{"manifest": manifest, "modfile": modfile, "out_dir": outDir, "platform_dir": platformDir}
+	details := map[string]any{"manifest": manifest, "out_dir": outDir, "platform_dir": platformDir}
 	if opts.dryRun {
 		maps.Copy(receipt, map[string]any{
 			"status": "dry_run", "graph_assets": graphFiles, "license_files": licenses,
@@ -801,7 +793,7 @@ func runBuildRelease(args []string) int {
 		_, err := verifiedOutput(exec.Command(args[0], args[1:]...), args[0]+" verify failed")
 		return err
 	}
-	code, result, err := runBuild(root, opts, buildDeps{prepareMyGoSDK, stream, verify, verifyPackagedCLIDoctor, smoke})
+	code, result, err := runBuild(root, opts, buildDeps{stream, verify, verifyPackagedCLIDoctor, smoke})
 	if err != nil {
 		return printError(os.Stderr, 1, err)
 	}

@@ -6,7 +6,7 @@ Memlane 基于多个开源项目构建。本文件按核心直接依赖清单列
 
 | 组件 | 锁定版本 | 许可协议 | 用途说明 |
 | --- | --- | --- | --- |
-| `github.com/egoist/mygo` | `v0.7.4` | MIT | macOS 原生桌面界面与窗口/托盘运行时框架（主界面纯自绘，图谱画布使用沙箱官方 WebView） |
+| `github.com/egoist/mygo` | `v0.11.1` | MIT | macOS 原生桌面界面与窗口/托盘运行时框架（主界面纯自绘，图谱画布使用沙箱官方 WebView） |
 | `github.com/ebitengine/purego` | `v0.11.1` | Apache-2.0 | 免 CGO 调用 macOS 原生系统框架 |
 | `github.com/go-text/typesetting` | `v0.3.5` | Unlicense / MIT / BSD | 原生文本排版与字体塑形引擎 |
 | `golang.org/x/image` | `v0.46.0` | BSD-3-Clause | 图像解码与绘制原语 |

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unicode"
 )
 
 func commandIn(dir, name string, args ...string) *exec.Cmd {
@@ -233,4 +234,59 @@ func (c treeCopy) directory(source, target string, mode os.FileMode) error {
 		return os.Chmod(target, mode)
 	}
 	return nil
+}
+
+func publishTempFile(temp *os.File, path string, data []byte, sync bool) error {
+	defer os.Remove(temp.Name())
+	_, err := temp.Write(data)
+	if sync {
+		err = errors.Join(err, temp.Sync())
+	}
+	if err := errors.Join(err, temp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), path)
+}
+
+func shellWords(input string) ([]string, error) {
+	var words []string
+	var word strings.Builder
+	var quote rune
+	started, escaped := false, false
+	for _, r := range input {
+		switch {
+		case escaped:
+			if quote == '"' && r != '"' && r != '\\' {
+				word.WriteRune('\\')
+			}
+			word.WriteRune(r)
+			escaped = false
+		case r == '\\' && quote != '\'':
+			escaped, started = true, true
+		case quote != 0:
+			if r != quote {
+				word.WriteRune(r)
+				continue
+			}
+			quote = 0
+		case r == '\'' || r == '"':
+			quote, started = r, true
+		case unicode.IsSpace(r):
+			if started {
+				words = append(words, word.String())
+				word.Reset()
+				started = false
+			}
+		default:
+			started = true
+			word.WriteRune(r)
+		}
+	}
+	if escaped || quote != 0 {
+		return nil, errors.New("unterminated quote or escape")
+	}
+	if started {
+		words = append(words, word.String())
+	}
+	return words, nil
 }

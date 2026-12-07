@@ -27,7 +27,7 @@ func TestSearchTypeSwitchKeepsResultsClickableAndOpensReader(t *testing.T) {
 	a.searchUI.Loading = false
 	a.searchUI.Submitted = a.searchSignature()
 	tt := ui.NewTester(a.View, 1200, 820)
-	clickProjectUI(t, tt, "搜索内容类型") // middle segment: knowledge
+	clickProjectUI(t, tt, "记忆") // middle segment: knowledge
 	clickProjectUI(t, tt, "A knowledge result")
 	require(t, !(a.searchUI.Open), "switching result type disabled an already returned result")
 	require(t, !(a.page != "知识" || a.project != 0 || a.kind != "知识" || !tt.HasText("项目内容工具栏") || !tt.HasText("A knowledge result")), "result did not open the corresponding knowledge reader", a.page, a.kind)
@@ -261,7 +261,7 @@ func TestSearchPaletteV4ProjectScopeChipAndPersistence(t *testing.T) {
 	require(t, !(tt.HasText("123e4567-e89b-12d3-a456-426614174000")), "bare UUID leaked in search palette row")
 
 	// Clicking v4Segmented keeps ↑↓ working via overlay shortcuts, and ⌘↵ no longer navigates to 检索结果.
-	clickProjectUI(t, tt, "搜索内容类型")
+	clickProjectUI(t, tt, "记忆")
 	tt.Key(0, ui.KeyDown)
 	requiref(t, !(!a.searchUI.KeyboardSelection || a.searchUI.Selection != 0), "↑↓ keyboard selection broke after clicking segmented filter: kb=%v sel=%d", a.searchUI.KeyboardSelection, a.searchUI.Selection)
 	tt.Key(ui.Cmd, ui.KeyEnter)

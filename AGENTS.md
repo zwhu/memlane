@@ -24,7 +24,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 | `internal/` | Go | 运行编排：`bootstrap/`、`setupcli/`、`controlplane/`、`runtimeassets/`、`updates/` | — |
 | `cmd/memlane/` | Go | 单一多模式二进制入口：`app` / `daemon` / `hook` / `mcp` / `setup` / `dev` | — |
 | `assets/` | 静态 / Go | 品牌图标（`branding/`，就近 `//go:embed`） | — |
-| `tools/devtool/` | Go（仅标准库） | 门禁、磁盘守卫、MyGo SDK 补丁、发版、官网物料准备与全仓架构/Lint 守卫测试（`arch_guard_test.go`、`lint_gate_test.go`） | — |
+| `tools/devtool/` | Go（仅标准库） | 门禁、磁盘守卫、发版、官网物料准备与全仓架构/Lint 守卫测试（`arch_guard_test.go`、`lint_gate_test.go`） | — |
 | `scripts/` | POSIX sh | 薄入口包装器：`bootstrap.sh`、`devtool.sh`、`go.sh`、`install-hooks.sh` | — |
 | `web/` | TS / JS / 静态 | `official-graph/` 沙箱图谱 WebView（无凭据无直连网络，就近 `//go:embed`）与 `website/` 静态官网 | — |
 

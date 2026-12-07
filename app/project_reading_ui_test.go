@@ -255,7 +255,7 @@ func TestProjectLongTitleSearchKeyboardAndStateFixtures(t *testing.T) {
 			require(t, !(a.searchUI.Selection != 0 || !a.searchUI.KeyboardSelection), "first down key did not select the first result")
 			tt.Key(0, ui.KeyDown)
 			require(t, a.searchUI.Selection == 1, "down key did not select next result")
-			clickProjectUI(t, tt, "搜索内容类型")
+			clickProjectUI(t, tt, "记忆")
 			require(t, a.searchUI.Submitted == a.searchSignature(), "local type switch invalidated completed results")
 			tt.Key(0, ui.KeyEscape)
 			require(t, !(a.searchUI.Open), "escape left search open")

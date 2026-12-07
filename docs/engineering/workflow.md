@@ -76,7 +76,7 @@ T2/T3 双独立审核与 Swarm 审波流程封装为 **Antigravity（`agy`）专
 
 ## Go与MyGo
 
-工具链固定Go 1.27.4、MyGo v0.7.4，以go.mod/go.sum和scripts/go.sh为准，不改系统默认环境。当前锁版本静态检查采用该Go工具链的gofmt与go vet；尚未引入第三方lint，不能写成已配置golangci-lint。
+工具链固定Go 1.27.4、MyGo v0.11.1，以go.mod/go.sum和scripts/go.sh为准，不改系统默认环境。当前锁版本静态检查采用该Go工具链的gofmt与go vet；尚未引入第三方lint，不能写成已配置golangci-lint。
 
 Go 文件改动先运行 `gofmt`，开发与审改轮优先运行 `sh scripts/devtool.sh check --changed`（或 `sh scripts/go.sh vet ./受影响包` 与定向测试）；冻结后单一全量集成门禁为 `sh scripts/devtool.sh check --full`（覆盖静态门禁、`sh scripts/go.sh vet ./...`、`sh scripts/go.sh test -count=1 ./...` 与 pi 扩展检查）。有并发所有权变更时对受影响包运行 `--race-pkg` 或 `go test -race`，不重复无关全矩阵。
 

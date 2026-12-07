@@ -162,3 +162,13 @@ func terminateGroup(group int, grace time.Duration) {
 func runTask(args []string) int {
 	return inRepo(func(root string) int { return newTaskRunner(root).run(args, os.Environ()) })
 }
+
+func runGoExec(args []string) int {
+	args = stripSeparator(args)
+	if len(args) == 0 {
+		return printError(os.Stderr, 2, errors.New("usage: devtool go-exec GO [arguments...]"))
+	}
+	return inRepo(func(root string) int {
+		return newTaskRunner(root).run(args, os.Environ())
+	})
+}

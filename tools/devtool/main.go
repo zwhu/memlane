@@ -65,7 +65,6 @@ func findReleaseRoot(followLinks, resolveExecutable bool) string {
 var builtinCommands = map[string]func([]string) int{
 	"disk-space":           runDiskSpace,
 	"task":                 runTask,
-	"mygo-sdk":             runMyGoSDK,
 	"go-exec":              runGoExec,
 	"lint":                 runLint,
 	"diff-guard":           runDiffGuard,

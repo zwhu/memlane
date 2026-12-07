@@ -104,7 +104,7 @@ func HomeTheme(tok *Tokens) *mygoui.Theme {
 	if tok.Dark {
 		t = *mygoui.DarkTheme()
 	}
-	t.Font, t.FontSize, t.Radius, t.Antialiased = FontUI, FSBody, Radius, true
+	t.Font, t.FontSize, t.Radius = FontUI, FSBody, Radius
 	t.Text, t.TextMuted, t.Border, t.Background = tok.Text1, tok.Text3, tok.Border, tok.Bg
 	t.Surface, t.SurfaceHover, t.SurfacePressed = tok.Fill1, tok.Hover, tok.Pressed
 	t.Accent, t.AccentText, t.Inverse, t.InverseText = tok.Accent, tok.OnAccent, tok.TooltipBg, tok.TooltipText
