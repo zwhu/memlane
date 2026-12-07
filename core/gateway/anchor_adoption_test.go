@@ -254,3 +254,41 @@ func TestAnchorAdoptionPathExtraction(t *testing.T) {
 		t.Fatal("successful trace treated as failure")
 	}
 }
+
+func TestAnchorAdoptionAntigravityReadFileCrossSlice(t *testing.T) {
+	s, store, fake := testServer(t, nil)
+	grantTestProject(t, s, domain.AccessMaintain)
+	enableToolEvidence(t, store)
+	agent, err := store.GetAgent(t.Context(), "agent")
+	must(t, err)
+	agent.Kind = hooks.HostAntigravity
+	must(t, store.UpsertAgent(t.Context(), agent))
+	project, err := store.GetProject(t.Context(), "p")
+	must(t, err)
+	root := project.Aliases[0]
+
+	seedAdoptionMemory(t, store, "m-agy", `[{"path":"core/gateway/hooks.go","blob_sha":"`+strings.Repeat("b", 40)+`"}]`)
+	adoptionRecall(t, s, fake, "agy-s1", engine.SearchHit{
+		DatasetID:  "ds",
+		DocumentID: "m-agy",
+		Title:      "Antigravity anchor",
+		Snippet:    "no inline path",
+	})
+
+	readBody := fmt.Sprintf(`{"project_id":"p","session_id":"agy-s1","kind":"capture_trace",
+		"content":{"origin_function":"read_file","status":"success","method_params":{"Path":%q,"StartLine":1,"EndLine":80,"ByteOffset":0}}}`,
+		filepath.Join(root, "core", "gateway", "hooks.go"))
+	checkTraceSkip(t, s, readBody, traceSkipLowSignal)
+	wantAdoption(t, store, "m-agy", 1, 1, 0)
+	if got := adoptionCount(t, store, "m-agy"); got.LastAdoptedAt == "" || got.TotalHits != 1 {
+		t.Fatalf("antigravity read adoption metadata: %+v", got)
+	}
+
+	// Mutating Antigravity edit_file on the same anchored file is NOT skipped
+	// and upgrades the same session to edit-adopted without double-counting sessions.
+	editBody := fmt.Sprintf(`{"project_id":"p","session_id":"agy-s1","kind":"capture_trace",
+		"content":{"origin_function":"edit_file","status":"success","method_params":{"Path":%q,"Target":"a","Replacement":"b"}}}`,
+		filepath.Join(root, "core", "gateway", "hooks.go"))
+	agentRequest(t, s, "/ingest", editBody, 202)
+	wantAdoption(t, store, "m-agy", 1, 1, 1)
+}
