@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -751,8 +750,6 @@ func extractionValidationCode(result engine.ExtractResult, err error, structured
 	return code
 }
 
-var extractionDiagnosticField = regexp.MustCompile(`^(lessons|entities|edges)(\[[0-9]+\])?(\.[a-z_]+(\[[0-9]+\])?)*$`)
-
 func formatExtractionDiagnostic(result engine.ExtractResult, code string, err error) string {
 	message := code
 	if err != nil {
@@ -765,7 +762,7 @@ func formatExtractionDiagnostic(result engine.ExtractResult, code string, err er
 		return message
 	}
 	location := fmt.Sprintf("group %d", detail.Group)
-	if extractionDiagnosticField.MatchString(detail.Field) {
+	if engine.ValidExtractionDiagnosticField(detail.Field) {
 		location += " " + detail.Field
 	}
 	if detail.SourcePosition > 0 {

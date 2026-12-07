@@ -10,14 +10,14 @@ const lessonSchema = `"lessons":{"type":"array","items":{
   "type":"object","additionalProperties":false,
   "properties":{
     "title":{"type":"string"},"statement":{"type":"string"},"why_learned":{"type":"string"},
-    "lesson_type":{"type":"string"},
+    "lesson_type":{"type":"string","enum":["pitfall","state","convention","location","change","constraint","other"]},
     "state_key":{"type":"string"},"source_indices":{"type":"array","items":{"type":"integer"}},
     "search_terms":{"type":"array","items":{"type":"string"}},
     "source_phrases":{"type":"array","items":{
       "type":"object","additionalProperties":false,
       "properties":{
         "source_index":{"type":"integer"},
-        "role":{"type":"string"},
+        "role":{"type":"string","enum":["user","assistant","tool"]},
         "phrase":{"type":"string"}
       }
     }}

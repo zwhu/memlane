@@ -11,7 +11,9 @@ import (
 
 type outputDiagnosticError struct {
 	*schemaError
-	diagnostic engine.ExtractionDiagnostic
+	diagnostic     engine.ExtractionDiagnostic
+	schemaReason   string
+	schemaExpected string
 }
 
 func (e *outputDiagnosticError) Unwrap() error { return e.schemaError }
@@ -74,12 +76,59 @@ var sourceFieldPosition = regexp.MustCompile(`^lessons\[[0-9]{1,7}\]\.(source_en
 
 var sessionOutputPosition = regexp.MustCompile(`^(lessons|entities|edges|decisions)(\[[0-9]{1,7}\](\.(title|statement|why_learned|lesson_type|state_key|source_indices|source_index|search_terms|source_entry_ids|source_phrases|entry_id|role|phrase|name|entity_type|summary|aliases|lesson_index|src_name|src_type|dst_name|dst_type|rel|fact_text|draft_index|action|reuse_state_key|supersede_ids)(\[[0-9]{1,7}\](\.(entry_id|source_index|role|phrase))?)?)?)?$`)
 
+func validSchemaReason(reason string) bool {
+	switch reason {
+	case "invalid_json", "output_too_large", "missing_required",
+		"additional_property", "type_mismatch", "schema_mismatch":
+		return true
+	default:
+		return false
+	}
+}
+
+func validSchemaExpected(expected string) bool {
+	switch expected {
+	case "object", "array", "string", "integer", "number", "boolean", "null":
+		return true
+	default:
+		return false
+	}
+}
+
 func bridgeOutputError(code, path string) error {
+	return bridgeOutputDetailError(code, path, "", "")
+}
+
+func bridgeOutputDetailError(code, path, reason, expected string) error {
+	if !validSchemaReason(reason) {
+		reason = ""
+	}
+	if !validSchemaExpected(expected) {
+		expected = ""
+	}
 	if sourceFieldPosition.MatchString(path) {
-		return sourceDiagnostic("lesson_source_invalid", path, 0, 0)
+		return &outputDiagnosticError{
+			schemaError:    &schemaError{"lesson_source_invalid"},
+			diagnostic:     engine.ExtractionDiagnostic{Code: "lesson_source_invalid", Field: path},
+			schemaReason:   reason,
+			schemaExpected: expected,
+		}
 	}
 	if sessionOutputPosition.MatchString(path) {
-		return sourceDiagnostic(code, path, 0, 0)
+		return &outputDiagnosticError{
+			schemaError:    &schemaError{code},
+			diagnostic:     engine.ExtractionDiagnostic{Code: code, Field: path},
+			schemaReason:   reason,
+			schemaExpected: expected,
+		}
+	}
+	if reason != "" || expected != "" {
+		return &outputDiagnosticError{
+			schemaError:    &schemaError{code},
+			diagnostic:     engine.ExtractionDiagnostic{Code: code},
+			schemaReason:   reason,
+			schemaExpected: expected,
+		}
 	}
 	return &schemaError{code}
 }

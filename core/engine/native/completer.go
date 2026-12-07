@@ -196,6 +196,9 @@ func (p httpCompletionProvider) Complete(ctx context.Context, req CompletionRequ
 		return response, err
 	}
 	if len(req.JSONSchema) > 0 && (choice.Message.Refusal != "" || choice.FinishReason == "length" || !json.Valid([]byte(response.Content))) {
+		if choice.Message.Refusal == "" && choice.FinishReason != "length" && !json.Valid([]byte(response.Content)) {
+			return CompletionResponse{}, bridgeOutputDetailError("completion_schema_invalid", "", "invalid_json", "")
+		}
 		return CompletionResponse{}, &schemaError{"completion_schema_invalid"}
 	}
 	return response, nil
@@ -290,7 +293,12 @@ func (h HTTPCompleter) openAIError(ctx context.Context, res *http.Response, viaB
 	if viaBridge && engine.IsBridgeHTTPDiagnosticCode(code) {
 		switch {
 		case structured && isDefiniteSessionOutputCode(code):
-			return bridgeOutputError(code, res.Header.Get("X-Memlane-Output-Schema-Location"))
+			return bridgeOutputDetailError(
+				code,
+				res.Header.Get("X-Memlane-Output-Schema-Location"),
+				res.Header.Get("X-Memlane-Output-Schema-Reason"),
+				res.Header.Get("X-Memlane-Output-Schema-Expected"),
+			)
 		case engine.ClassifyCompletionFault(code, status, nil) == engine.FaultSchemaUnsupported:
 			return &schemaError{"completion_schema_unsupported"}
 		default:

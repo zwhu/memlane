@@ -64,15 +64,22 @@ func (l *lessonOutput) UnmarshalJSON(raw []byte) error {
 }
 
 func decodeSessionOutput(raw string, target any) error {
+	if !json.Valid([]byte(raw)) {
+		return bridgeOutputDetailError("completion_schema_invalid", "", "invalid_json", "")
+	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal([]byte(raw), &fields) != nil || fields == nil {
-		return &schemaError{"completion_schema_invalid"}
+		return bridgeOutputDetailError("completion_schema_invalid", "", "type_mismatch", "object")
 	}
 	var graph *graphOutput
 	if result, ok := target.(*distillOutput); ok {
 		var lessons []json.RawMessage
-		if field := fields["lessons"]; len(field) == 0 || bytes.Equal(field, []byte("null")) || json.Unmarshal(field, &lessons) != nil {
-			return sourceDiagnostic("completion_schema_invalid", "lessons", 0, 0)
+		field, present := fields["lessons"]
+		if !present {
+			return bridgeOutputDetailError("completion_schema_invalid", "lessons", "missing_required", "array")
+		}
+		if len(field) == 0 || bytes.Equal(bytes.TrimSpace(field), []byte("null")) || json.Unmarshal(field, &lessons) != nil {
+			return bridgeOutputDetailError("completion_schema_invalid", "lessons", "type_mismatch", "array")
 		}
 		result.Lessons = appendDecodedItems(result.Lessons, lessons, lessonOutput{})
 		graph = &result.graphOutput

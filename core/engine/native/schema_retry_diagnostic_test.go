@@ -2,6 +2,7 @@ package native
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -545,4 +546,408 @@ func TestExtractDocumentsSingleRetryAndDiagnosticPropagation(t *testing.T) {
 			t.Fatalf("out.Failure = %+v, want group=1 field=entities[0].name code=completion_schema_invalid", out.Failure)
 		}
 	})
+}
+
+type detailedSchemaTestError struct {
+	code     string
+	location string
+	reason   string
+	expected string
+	rawLeak  string
+}
+
+func (e *detailedSchemaTestError) Error() string {
+	if e.rawLeak != "" {
+		return e.code + ": " + e.rawLeak
+	}
+	return e.code
+}
+func (e *detailedSchemaTestError) OutputSchemaLocation() string { return e.location }
+func (e *detailedSchemaTestError) OutputSchemaReason() string   { return e.reason }
+func (e *detailedSchemaTestError) OutputSchemaExpected() string { return e.expected }
+func (e *detailedSchemaTestError) FaultClass() engine.FaultClass {
+	return engine.ClassifyCompletionFault(e.code, 502, nil)
+}
+
+func wrapBridgeDetailedErr(e *detailedSchemaTestError) error {
+	return &engine.EngineError{StatusCode: 502, Code: e.code, Message: e.rawLeak, Err: e}
+}
+
+func assertGuidedRetryMessages(t *testing.T, attempt0, attempt1 []CompletionMessage, wantSubstrings, forbidSubstrings []string) {
+	t.Helper()
+	if len(attempt0) != 2 || len(attempt1) != 2 {
+		t.Fatalf("message counts = (%d, %d), want (2, 2)", len(attempt0), len(attempt1))
+	}
+	if attempt0[0].Role != "system" || attempt1[0].Role != "system" || attempt0[1].Role != "user" || attempt1[1].Role != "user" {
+		t.Fatalf("unexpected message roles: attempt0=%+v attempt1=%+v", attempt0, attempt1)
+	}
+	// Guardrail #1: user input MUST remain byte-for-byte unchanged.
+	if attempt1[1].Content != attempt0[1].Content {
+		t.Fatalf("user message mutated on retry!\nattempt0=%q\nattempt1=%q", attempt0[1].Content, attempt1[1].Content)
+	}
+	prefix := attempt0[0].Content + "\n"
+	if !strings.HasPrefix(attempt1[0].Content, prefix) {
+		t.Fatalf("retry system prompt did not append hint to original system prompt")
+	}
+	hint := strings.TrimPrefix(attempt1[0].Content, prefix)
+	if hint == "" {
+		t.Fatal("retry system hint is empty")
+	}
+	// Guardrail #2: dry imperative rule wording only — never narrative past-tense wording.
+	for _, narrative := range []string{"上一次", "上次", "未通过校验", "校验失败"} {
+		if strings.Contains(hint, narrative) {
+			t.Errorf("system repair hint contains forbidden narrative %q: %q", narrative, hint)
+		}
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(hint, want) {
+			t.Errorf("system repair hint missing %q: %q", want, hint)
+		}
+	}
+	for _, forbid := range forbidSubstrings {
+		if strings.Contains(hint, forbid) {
+			t.Errorf("system repair hint leaked forbidden text %q: %q", forbid, hint)
+		}
+	}
+}
+
+func TestExtractGuidedSystemPromptRepairRetryInProcess(t *testing.T) {
+	const rawSecret = "SECRET_RAW_MODEL_OUTPUT_LEAK_999"
+	cases := []struct {
+		name             string
+		firstResp        string
+		firstErr         error
+		wantSubstrings   []string
+		forbidSubstrings []string
+	}{
+		{
+			name: "type_mismatch on lessons[0].search_terms",
+			firstErr: wrapBridgeDetailedErr(&detailedSchemaTestError{
+				code: "pi_schema_failed", location: "lessons[0].search_terms",
+				reason: "type_mismatch", expected: "array", rawLeak: rawSecret,
+			}),
+			wantSubstrings:   []string{"lessons[0].search_terms", "array"},
+			forbidSubstrings: []string{rawSecret},
+		},
+		{
+			name: "schema_mismatch enum on lessons[0].lesson_type",
+			firstErr: &detailedSchemaTestError{
+				code: "pi_schema_failed", location: "lessons[0].lesson_type",
+				reason: "schema_mismatch", rawLeak: rawSecret,
+			},
+			wantSubstrings:   []string{"lessons[0].lesson_type", `"pitfall"`, `"convention"`, `"constraint"`, `"other"`},
+			forbidSubstrings: []string{rawSecret},
+		},
+		{
+			name: "schema_mismatch enum on lessons[0].source_phrases[0].role",
+			firstErr: &detailedSchemaTestError{
+				code: "pi_schema_failed", location: "lessons[0].source_phrases[0].role",
+				reason: "schema_mismatch", rawLeak: rawSecret,
+			},
+			wantSubstrings:   []string{"lessons[0].source_phrases[0].role", `"user"`, `"assistant"`, `"tool"`},
+			forbidSubstrings: []string{rawSecret},
+		},
+		{
+			name:           "missing_required on lessons from decodeSessionOutput",
+			firstResp:      `{"entities":[],"edges":[]}`,
+			wantSubstrings: []string{"lessons", "array", "必填"},
+		},
+		{
+			name:           "type_mismatch on lessons from decodeSessionOutput",
+			firstResp:      `{"lessons":"oops","entities":[],"edges":[]}`,
+			wantSubstrings: []string{"lessons", "array"},
+		},
+		{
+			name: "additional_property on lessons[0]",
+			firstErr: &detailedSchemaTestError{
+				code: "pi_schema_failed", location: "lessons[0]",
+				reason: "additional_property", rawLeak: rawSecret,
+			},
+			wantSubstrings:   []string{"lessons[0]", "未声明"},
+			forbidSubstrings: []string{rawSecret},
+		},
+		{
+			name: "invalid_json via bridge reason",
+			firstErr: &detailedSchemaTestError{
+				code: "pi_schema_failed", reason: "invalid_json", rawLeak: rawSecret,
+			},
+			wantSubstrings:   []string{"纯 JSON", "Markdown"},
+			forbidSubstrings: []string{rawSecret},
+		},
+		{
+			name:             "invalid_json from decodeSessionOutput fenced garbage",
+			firstResp:        "```json\n" + rawSecret,
+			wantSubstrings:   []string{"纯 JSON", "Markdown"},
+			forbidSubstrings: []string{rawSecret},
+		},
+		{
+			name: "untrusted location reason expected are scrubbed",
+			firstErr: &detailedSchemaTestError{
+				code: "pi_schema_failed", location: "lessons[0].undeclared_secret_key",
+				reason: "injected_reason_token", expected: "EVIL_TYPE", rawLeak: rawSecret,
+			},
+			wantSubstrings:   []string{"JSON Schema"},
+			forbidSubstrings: []string{"undeclared_secret_key", "injected_reason_token", "EVIL_TYPE", rawSecret},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			scope := engine.Scope{DatasetID: "d"}
+			var seen [][]CompletionMessage
+			e, _ := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+				seen = append(seen, slices.Clone(req.Messages))
+				if len(seen) == 1 {
+					return tc.firstResp, tc.firstErr
+				}
+				return validSingleLessonJSON, nil
+			}))
+			entryID := seedSingleQASession(t, e, scope, "s-guided-"+tc.name)
+
+			out, err := e.Extract(ctx, engine.ExtractRequest{
+				Scope:            scope,
+				Mode:             engine.ExtractModeSessions,
+				SessionIDs:       []string{"s-guided-" + tc.name},
+				ExpectedEntryIDs: []string{entryID},
+				AttemptID:        "attempt-guided-" + tc.name,
+			})
+			must(t, err)
+			if !out.OK || out.ModelCalls != 2 || len(seen) != 2 || out.Failure != nil {
+				t.Fatalf("unexpected recovery: calls=%d out=%+v", len(seen), out)
+			}
+			assertGuidedRetryMessages(t, seen[0], seen[1], tc.wantSubstrings, tc.forbidSubstrings)
+		})
+	}
+}
+
+func TestExtractGuidedSystemPromptRepairRetryHTTPHeaders(t *testing.T) {
+	cases := []struct {
+		name           string
+		location       string
+		reason         string
+		expected       string
+		wantSubstrings []string
+	}{
+		{
+			name:           "http header type_mismatch search_terms",
+			location:       "lessons[0].search_terms",
+			reason:         "type_mismatch",
+			expected:       "array",
+			wantSubstrings: []string{"lessons[0].search_terms", "array"},
+		},
+		{
+			name:           "http header enum lesson_type without expected uses static schema",
+			location:       "lessons[0].lesson_type",
+			reason:         "schema_mismatch",
+			wantSubstrings: []string{"lessons[0].lesson_type", `"pitfall"`, `"state"`, `"other"`},
+		},
+		{
+			name:           "http header additional_property",
+			location:       "lessons[0]",
+			reason:         "additional_property",
+			wantSubstrings: []string{"lessons[0]", "未声明"},
+		},
+		{
+			name:           "http header invalid_json root",
+			reason:         "invalid_json",
+			wantSubstrings: []string{"纯 JSON", "Markdown"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			scope := engine.Scope{DatasetID: "d"}
+			e, _ := openV30Test(t, nil)
+			_, err := e.ApplyModel(ctx, engine.ApplyModelRequest{
+				OperationID: "bridge-guided-op",
+				GenerationConfig: map[string]any{
+					"mode":     "agent_bridge",
+					"endpoint": "http://127.0.0.1:18791/v1",
+					"model":    "pi/deepseek-flash",
+					"api_key":  "local",
+				},
+				OutputLanguage: "zh-CN",
+			})
+			must(t, err)
+
+			var seen [][]CompletionMessage
+			e.httpCompleter.Client = &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				var payload struct {
+					Messages []CompletionMessage `json:"messages"`
+				}
+				if err := json.Unmarshal(body, &payload); err != nil {
+					return nil, err
+				}
+				seen = append(seen, payload.Messages)
+				if len(seen) == 1 {
+					res := &http.Response{
+						StatusCode: http.StatusBadGateway,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"pi_schema_failed"}}`)),
+					}
+					if tc.location != "" {
+						res.Header.Set("X-Memlane-Output-Schema-Location", tc.location)
+					}
+					if tc.reason != "" {
+						res.Header.Set("X-Memlane-Output-Schema-Reason", tc.reason)
+					}
+					if tc.expected != "" {
+						res.Header.Set("X-Memlane-Output-Schema-Expected", tc.expected)
+					}
+					return res, nil
+				}
+				reply, _ := json.Marshal(map[string]any{
+					"id":      "ok-1",
+					"model":   "pi/deepseek-flash",
+					"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": validSingleLessonJSON}}},
+				})
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(string(reply))),
+				}, nil
+			})}
+
+			entryID := seedSingleQASession(t, e, scope, "s-http-guided-"+tc.name)
+			out, err := e.Extract(ctx, engine.ExtractRequest{
+				Scope:            scope,
+				Mode:             engine.ExtractModeSessions,
+				SessionIDs:       []string{"s-http-guided-" + tc.name},
+				ExpectedEntryIDs: []string{entryID},
+				AttemptID:        "attempt-http-guided-" + tc.name,
+			})
+			must(t, err)
+			if !out.OK || out.ModelCalls != 2 || len(seen) != 2 || out.Failure != nil {
+				t.Fatalf("http guided recovery: calls=%d out=%+v", len(seen), out)
+			}
+			assertGuidedRetryMessages(t, seen[0], seen[1], tc.wantSubstrings, nil)
+		})
+	}
+}
+
+func TestDecodeStructuredGuidedRepairReasons(t *testing.T) {
+	t.Run("document graph type_mismatch missing_required additional_property", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			raw         string
+			wantField   string
+			wantReason  string
+			wantExpect  string
+			wantHintSub []string
+		}{
+			{
+				name:        "invalid_json",
+				raw:         "not json",
+				wantReason:  "invalid_json",
+				wantHintSub: []string{"纯 JSON", "Markdown"},
+			},
+			{
+				name:        "missing_required edges",
+				raw:         `{"entities":[]}`,
+				wantField:   "edges",
+				wantReason:  "missing_required",
+				wantExpect:  "array",
+				wantHintSub: []string{"edges", "array", "必填"},
+			},
+			{
+				name:        "type_mismatch entities[0].name",
+				raw:         `{"entities":[{"name":123,"entity_type":"concept","summary":"","aliases":[]}],"edges":[]}`,
+				wantField:   "entities[0].name",
+				wantReason:  "type_mismatch",
+				wantExpect:  "string",
+				wantHintSub: []string{"entities[0].name", "string"},
+			},
+			{
+				name:        "additional_property on entity",
+				raw:         `{"entities":[{"name":"WAL","entity_type":"concept","summary":"","aliases":[],"extra":"bad"}],"edges":[]}`,
+				wantField:   "entities[0]",
+				wantReason:  "additional_property",
+				wantHintSub: []string{"entities[0]", "未声明"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var out graphOutput
+				err := decodeStructured(tc.raw, GraphExtractionSchema, &out)
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				var detail *outputDiagnosticError
+				if !errors.As(err, &detail) {
+					t.Fatalf("expected *outputDiagnosticError, got %T", err)
+				}
+				if detail.diagnostic.Field != tc.wantField || detail.schemaReason != tc.wantReason || detail.schemaExpected != tc.wantExpect {
+					t.Fatalf("detail = (field=%q reason=%q expected=%q), want (%q, %q, %q)",
+						detail.diagnostic.Field, detail.schemaReason, detail.schemaExpected, tc.wantField, tc.wantReason, tc.wantExpect)
+				}
+				hint := schemaRepairHint(GraphExtractionSchema, err)
+				for _, sub := range tc.wantHintSub {
+					if !strings.Contains(hint, sub) {
+						t.Errorf("hint %q missing %q", hint, sub)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("adjudication enum mismatch surfaces allowed action literals", func(t *testing.T) {
+		var out adjudicationOutput
+		err := decodeStructured(`{"decisions":[{"draft_index":0,"action":"delete_all","reuse_state_key":"","supersede_ids":[]}]}`, LessonAdjudicationSchema, &out)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		var detail *outputDiagnosticError
+		if !errors.As(err, &detail) {
+			t.Fatalf("expected *outputDiagnosticError, got %T", err)
+		}
+		if detail.diagnostic.Field != "decisions[0].action" || detail.schemaReason != "schema_mismatch" {
+			t.Fatalf("detail = (field=%q reason=%q), want (decisions[0].action, schema_mismatch)", detail.diagnostic.Field, detail.schemaReason)
+		}
+		hint := schemaRepairHint(LessonAdjudicationSchema, err)
+		for _, sub := range []string{"decisions[0].action", `"keep"`, `"drop_duplicate"`, `"supersede"`} {
+			if !strings.Contains(hint, sub) {
+				t.Errorf("adjudication hint %q missing %q", hint, sub)
+			}
+		}
+		if strings.Contains(hint, "delete_all") {
+			t.Errorf("adjudication hint leaked raw model value: %q", hint)
+		}
+	})
+}
+
+func TestAnthropicOutputSchemaEnforcesEnum(t *testing.T) {
+	var schema anthropicOutputSchema
+	if err := json.Unmarshal(strictSessionSchema(CodingDistillAndGraphSchema), &schema); err != nil {
+		t.Fatalf("unmarshal strict CodingDistillAndGraphSchema: %v", err)
+	}
+	decode := func(raw string) any {
+		t.Helper()
+		var out any
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&out); err != nil {
+			t.Fatalf("decode %q: %v", raw, err)
+		}
+		return out
+	}
+
+	valid := `{"lessons":[{"title":"WAL","statement":"Use WAL.","why_learned":"QA","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["wal"],"source_phrases":[{"source_index":1,"role":"user","phrase":"WAL"}]}],"entities":[],"edges":[]}`
+	if !schema.matches(decode(valid)) {
+		t.Fatal("anthropicOutputSchema rejected valid enum values")
+	}
+
+	badLessonType := strings.Replace(valid, `"convention"`, `"architecture_rule"`, 1)
+	if schema.matches(decode(badLessonType)) {
+		t.Fatal("anthropicOutputSchema accepted invalid lesson_type enum")
+	}
+
+	badRole := strings.Replace(valid, `"role":"user"`, `"role":"engineer"`, 1)
+	if schema.matches(decode(badRole)) {
+		t.Fatal("anthropicOutputSchema accepted invalid source_phrases.role enum")
+	}
 }

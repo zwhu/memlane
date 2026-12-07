@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/zwhu/memlane/kit/agents/bridge"
@@ -68,6 +69,20 @@ func IsBridgeHTTPDiagnosticCode(code string) bool { return bridge.IsHTTPDiagnost
 
 // IsBridgeExtractionFailure reports whether the runner can attach its request reference.
 func IsBridgeExtractionFailure(code string) bool { return bridge.IsExtractionFailure(code) }
+
+var extractionDiagnosticField = regexp.MustCompile(`^(lessons|entities|edges|decisions)(\[[0-9]+\])?(\.[a-z_]+(\[[0-9]+\])?)*$`)
+
+// ValidExtractionDiagnosticField reports whether field is an allowlisted
+// extraction diagnostic path safe for user-facing failure formatting and prompts.
+func ValidExtractionDiagnosticField(field string) bool {
+	return extractionDiagnosticField.MatchString(field)
+}
+
+// ValidOutputSchemaLocation reports whether location matches the bridge schema
+// location allowlist.
+func ValidOutputSchemaLocation(location string) bool {
+	return bridge.ValidOutputSchemaLocation(location)
+}
 
 // CompletionFault normalizes typed completion errors and preserves their diagnostic code.
 func CompletionFault(err error) FaultClass {

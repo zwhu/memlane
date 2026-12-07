@@ -166,6 +166,11 @@ func TestInboxSummaryFormatsNativeValidationFailure(t *testing.T) {
 			lastError:  "group 1 lessons[0].title codex_schema_failed (1 pending, 0 reused, 2 model calls): codex_schema_failed",
 		},
 		{
+			code: "pi_schema_failed", raw: "pi_schema_failed", summary: "模型返回的提炼内容未通过格式校验", action: nativeValidationRetryAction,
+			diagnostic: &engine.ExtractionDiagnostic{Group: 1, Field: "decisions[0].action", Code: "pi_schema_failed"},
+			lastError:  "group 1 decisions[0].action pi_schema_failed (1 pending, 0 reused, 2 model calls): pi_schema_failed",
+		},
+		{
 			code: "antigravity_structured_output_missing", raw: "antigravity_structured_output_missing",
 			summary: "模型返回的提炼内容未通过格式校验", action: nativeValidationRetryAction, lastError: "antigravity_structured_output_missing",
 		},

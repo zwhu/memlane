@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -131,6 +132,7 @@ type anthropicOutputSchema struct {
 	Properties           map[string]anthropicOutputSchema
 	Required             []string
 	Items                *anthropicOutputSchema
+	Enum                 []string
 	AdditionalProperties *bool `json:"additionalProperties"`
 }
 
@@ -170,8 +172,8 @@ func (s anthropicOutputSchema) matches(value any) bool {
 		}
 		return true
 	case "string":
-		_, ok := value.(string)
-		return ok
+		text, ok := value.(string)
+		return ok && (len(s.Enum) == 0 || slices.Contains(s.Enum, text))
 	case "boolean":
 		_, ok := value.(bool)
 		return ok
@@ -184,6 +186,10 @@ func (s anthropicOutputSchema) matches(value any) bool {
 	case "null":
 		return value == nil
 	case "":
+		if len(s.Enum) > 0 {
+			text, ok := value.(string)
+			return ok && slices.Contains(s.Enum, text)
+		}
 		return true
 	}
 	return false

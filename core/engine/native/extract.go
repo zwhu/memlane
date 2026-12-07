@@ -5,6 +5,7 @@
 package native
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"embed"
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -179,6 +181,13 @@ func (r structuredRun) call(ctx context.Context, prompt, input, name string, sch
 			return nil
 		}
 		if attempt == 0 && ctx.Err() == nil && shouldRetrySchemaInvalid(err) {
+			if hint := schemaRepairHint(schema, err); hint != "" {
+				// Append constraint hint ONLY to system prompt (Messages[0]); never modify user input (Messages[1]).
+				req.Messages = []CompletionMessage{
+					{Role: "system", Content: prompt + "\n" + hint},
+					{Role: "user", Content: input},
+				}
+			}
 			continue
 		}
 		return err
@@ -189,16 +198,47 @@ func (r structuredRun) call(ctx context.Context, prompt, input, name string, sch
 func (r structuredRun) callOnce(ctx context.Context, req CompletionRequest, name string, schema json.RawMessage, target any) error {
 	res, err := r.provider.Complete(ctx, req)
 	if err != nil {
-		var located interface {
-			error
-			OutputSchemaLocation() string
-		}
-		if errors.As(err, &located) && engine.CompletionFault(err) == engine.FaultSchemaInvalid {
-			code := completionErrorCode(err)
-			if !isDefiniteSessionOutputCode(code) {
-				code = completionErrorCode(located)
+		if engine.CompletionFault(err) == engine.FaultSchemaInvalid {
+			var location, reason, expected string
+			var codeSource error
+			var located interface {
+				error
+				OutputSchemaLocation() string
 			}
-			return bridgeOutputError(code, located.OutputSchemaLocation())
+			if errors.As(err, &located) {
+				location = located.OutputSchemaLocation()
+				codeSource = located
+			}
+			var reasoned interface {
+				error
+				OutputSchemaReason() string
+			}
+			if errors.As(err, &reasoned) {
+				reason = reasoned.OutputSchemaReason()
+				if codeSource == nil {
+					codeSource = reasoned
+				}
+			}
+			var expectedType interface {
+				error
+				OutputSchemaExpected() string
+			}
+			if errors.As(err, &expectedType) {
+				expected = expectedType.OutputSchemaExpected()
+				if codeSource == nil {
+					codeSource = expectedType
+				}
+			}
+			if codeSource != nil {
+				code := completionErrorCode(err)
+				if !isDefiniteSessionOutputCode(code) {
+					code = completionErrorCode(codeSource)
+				}
+				if !isDefiniteSessionOutputCode(code) {
+					code = "completion_schema_invalid"
+				}
+				return bridgeOutputDetailError(code, location, reason, expected)
+			}
 		}
 		return err
 	}
@@ -206,6 +246,112 @@ func (r structuredRun) callOnce(ctx context.Context, req CompletionRequest, name
 		return decodeSessionOutput(res.Content, target)
 	}
 	return decodeStructured(res.Content, schema, target)
+}
+
+func lookupSchemaNode(schema json.RawMessage, field string) (string, []string) {
+	if len(schema) == 0 {
+		return "", nil
+	}
+	var node schemaShape
+	if json.Unmarshal(schema, &node) != nil {
+		return "", nil
+	}
+	if field == "" {
+		return node.Type, node.Enum
+	}
+	for _, seg := range strings.Split(field, ".") {
+		name := seg
+		brackets := 0
+		if idx := strings.IndexByte(seg, '['); idx >= 0 {
+			name = seg[:idx]
+			brackets = strings.Count(seg[idx:], "[")
+		}
+		if name != "" {
+			child, ok := node.Properties[name]
+			if !ok {
+				return "", nil
+			}
+			node = child
+		}
+		for range brackets {
+			if node.Items == nil {
+				return "", nil
+			}
+			node = *node.Items
+		}
+	}
+	return node.Type, node.Enum
+}
+
+// schemaRepairHint builds a dry imperative system-prompt constraint from
+// allowlisted diagnostic metadata and static JSON Schema lookup only.
+// Raw model text and untrusted keys never enter this string.
+func schemaRepairHint(schema json.RawMessage, err error) string {
+	var field, reason, expected string
+	var detail *outputDiagnosticError
+	if errors.As(err, &detail) {
+		if sessionOutputPosition.MatchString(detail.diagnostic.Field) && engine.ValidExtractionDiagnosticField(detail.diagnostic.Field) {
+			field = detail.diagnostic.Field
+		}
+		if validSchemaReason(detail.schemaReason) {
+			reason = detail.schemaReason
+		}
+		if validSchemaExpected(detail.schemaExpected) {
+			expected = detail.schemaExpected
+		}
+	}
+	var enum []string
+	if field != "" {
+		staticType, staticEnum := lookupSchemaNode(schema, field)
+		if expected == "" && validSchemaExpected(staticType) {
+			expected = staticType
+		}
+		enum = staticEnum
+	}
+	switch reason {
+	case "invalid_json":
+		return "格式硬约束补充：仅输出合法纯 JSON 对象，禁止 Markdown 代码块围栏、注释或任何额外说明文字。"
+	case "output_too_large":
+		return "格式硬约束补充：精简输出长度并严格按 JSON Schema 输出合法纯 JSON，不要使用 Markdown 代码块。"
+	case "missing_required":
+		if field != "" && len(enum) > 0 {
+			return fmt.Sprintf("格式硬约束补充：必须包含必填字段 %s（类型 %s，取值限定 %s），不可省略；仅严格按 JSON Schema 输出合法纯 JSON。", field, cmp.Or(expected, "string"), jsonList(enum))
+		}
+		if field != "" && expected != "" {
+			return fmt.Sprintf("格式硬约束补充：必须包含必填字段 %s（类型 %s），不可省略或为 null；仅严格按 JSON Schema 输出合法纯 JSON。", field, expected)
+		}
+		if field != "" {
+			return fmt.Sprintf("格式硬约束补充：必须包含必填字段 %s，不可省略；仅严格按 JSON Schema 输出合法纯 JSON。", field)
+		}
+		return "格式硬约束补充：必须包含 JSON Schema 声明的全部必填字段，不可省略；仅严格按 JSON Schema 输出合法纯 JSON。"
+	case "additional_property":
+		if field != "" {
+			return fmt.Sprintf("格式硬约束补充：%s 禁止包含 JSON Schema 未声明的额外字段；仅严格按 JSON Schema 输出合法纯 JSON。", field)
+		}
+		return "格式硬约束补充：根对象及子对象均禁止包含 JSON Schema 未声明的额外字段；仅严格按 JSON Schema 输出合法纯 JSON。"
+	}
+	if field != "" && len(enum) > 0 {
+		return fmt.Sprintf("格式硬约束补充：字段 %s 必须为类型 %s 且取值严格限定在 %s 内；仅严格按 JSON Schema 输出合法纯 JSON。", field, cmp.Or(expected, "string"), jsonList(enum))
+	}
+	if reason == "type_mismatch" {
+		if field != "" && expected != "" {
+			return fmt.Sprintf("格式硬约束补充：字段 %s 必须为 JSON %s 类型；仅严格按 JSON Schema 输出合法纯 JSON。", field, expected)
+		}
+		if field == "" && expected != "" {
+			return fmt.Sprintf("格式硬约束补充：根输出必须为 JSON %s 类型；仅严格按 JSON Schema 输出合法纯 JSON。", expected)
+		}
+		if field != "" {
+			return fmt.Sprintf("格式硬约束补充：字段 %s 必须严格符合 JSON Schema 定义的类型；仅严格按 JSON Schema 输出合法纯 JSON。", field)
+		}
+		return "格式硬约束补充：所有字段必须严格符合 JSON Schema 定义的类型；仅严格按 JSON Schema 输出合法纯 JSON。"
+	}
+	if field != "" && expected != "" {
+		return fmt.Sprintf("格式硬约束补充：字段 %s 必须严格符合 JSON Schema 约束（类型 %s）；仅严格按 JSON Schema 输出合法纯 JSON。", field, expected)
+	}
+	if field != "" {
+		return fmt.Sprintf("格式硬约束补充：字段 %s 必须严格符合 JSON Schema 约束；仅严格按 JSON Schema 输出合法纯 JSON。", field)
+	}
+	return "格式硬约束补充：严格按 JSON Schema 输出合法纯 JSON 对象，不要使用 Markdown 代码块围栏或额外说明。"
 }
 
 func shouldRetrySchemaInvalid(err error) bool {
@@ -234,16 +380,19 @@ func resetStructuredTarget(target any) {
 }
 
 func decodeStructured(raw string, schema json.RawMessage, target any) error {
+	if !json.Valid([]byte(raw)) {
+		return bridgeOutputDetailError("completion_schema_invalid", "", "invalid_json", "")
+	}
 	var data any
 	var shape schemaShape
 	if json.Unmarshal([]byte(raw), &data) != nil || json.Unmarshal(schema, &shape) != nil {
-		return &schemaError{"completion_schema_invalid"}
+		return bridgeOutputDetailError("completion_schema_invalid", "", "invalid_json", "")
 	}
 	if err := shape.validate(data, ""); err != nil {
 		return err
 	}
 	if json.Unmarshal([]byte(raw), target) != nil {
-		return &schemaError{"completion_schema_invalid"}
+		return bridgeOutputDetailError("completion_schema_invalid", "", "schema_mismatch", "")
 	}
 	return nil
 }
@@ -259,36 +408,73 @@ type schemaShape struct {
 func (s schemaShape) validate(value any, path string) error {
 	switch s.Type {
 	case "object":
-		if fields, ok := value.(map[string]any); ok {
-			for _, key := range s.Required {
+		fields, ok := value.(map[string]any)
+		if !ok {
+			return bridgeOutputDetailError(schemaFailureCode(path), path, "type_mismatch", "object")
+		}
+		for _, key := range s.Required {
+			childPath := strings.TrimPrefix(path+"."+key, ".")
+			childVal, present := fields[key]
+			if !present {
+				return bridgeOutputDetailError(schemaFailureCode(childPath), childPath, "missing_required", s.Properties[key].Type)
+			}
+			if err := s.Properties[key].validate(childVal, childPath); err != nil {
+				return err
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(fields)) {
+			childSchema, known := s.Properties[key]
+			if !known {
+				return bridgeOutputDetailError(schemaFailureCode(path), path, "additional_property", "")
+			}
+			if !slices.Contains(s.Required, key) {
 				childPath := strings.TrimPrefix(path+"."+key, ".")
-				if err := s.Properties[key].validate(fields[key], childPath); err != nil {
+				if err := childSchema.validate(fields[key], childPath); err != nil {
 					return err
 				}
 			}
-			if len(fields) == len(s.Required) {
-				return nil
-			}
 		}
+		return nil
 	case "array":
-		if items, ok := value.([]any); ok && s.Items != nil {
+		items, ok := value.([]any)
+		if !ok {
+			return bridgeOutputDetailError(schemaFailureCode(path), path, "type_mismatch", "array")
+		}
+		if s.Items != nil {
 			for i, item := range items {
 				if err := s.Items.validate(item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
 					return err
 				}
 			}
-			return nil
 		}
+		return nil
 	case "string":
-		if text, ok := value.(string); ok && (len(s.Enum) == 0 || slices.Contains(s.Enum, text)) {
-			return nil
+		text, ok := value.(string)
+		if !ok {
+			return bridgeOutputDetailError(schemaFailureCode(path), path, "type_mismatch", "string")
 		}
+		if len(s.Enum) > 0 && !slices.Contains(s.Enum, text) {
+			return bridgeOutputDetailError(schemaFailureCode(path), path, "schema_mismatch", "string")
+		}
+		return nil
 	case "number", "integer":
-		if _, ok := value.(float64); ok {
-			return nil // Typed unmarshalling enforces integer ranges and rejects fractions.
+		num, ok := value.(float64)
+		if !ok || (s.Type == "integer" && (math.IsNaN(num) || math.IsInf(num, 0) || math.Trunc(num) != num)) {
+			return bridgeOutputDetailError(schemaFailureCode(path), path, "type_mismatch", s.Type)
 		}
+		return nil
+	case "boolean":
+		if _, ok := value.(bool); !ok {
+			return bridgeOutputDetailError(schemaFailureCode(path), path, "type_mismatch", "boolean")
+		}
+		return nil
+	case "null":
+		if value != nil {
+			return bridgeOutputDetailError(schemaFailureCode(path), path, "type_mismatch", "null")
+		}
+		return nil
 	}
-	return sourceDiagnostic(schemaFailureCode(path), path, 0, 0)
+	return bridgeOutputDetailError(schemaFailureCode(path), path, "schema_mismatch", s.Type)
 }
 
 func getPrompt(name string) string {
