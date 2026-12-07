@@ -31,6 +31,7 @@ const (
 type ReadArchiveRequest struct {
 	ProjectID       string `json:"project_id"`
 	ProjectPath     string `json:"project_path"`
+	AllAuthorized   bool   `json:"all_authorized"`
 	ArchiveID       string `json:"archive_id"`
 	EntryID         string `json:"entry_id"`
 	DocumentID      string `json:"document_id"`
@@ -95,17 +96,17 @@ func NewDefaultArchiveService(store *domain.Store, eng engine.MemoryEngine) *Def
 }
 
 func readArchiveToolDef() toolDefinition {
-	text := map[string]string{"type": "string"}
 	return toolDefinition{
 		Name:        "read_archive",
-		Description: "Read exact archived QA turns or tool traces (slow query) by archive_id, entry_id, document_id, or session_id within authorized projects. Enforces ACL, tombstone filtering, max 10 messages, and 32 KiB payload budget.",
+		Description: "Read exact archived QA turns or tool traces (slow query) by archive_id, entry_id, document_id, or session_id within authorized projects. Pass project_id or project_path to keep reads strictly project-scoped; session_id queries require either project_id/project_path or explicit all_authorized=true (mutually exclusive). Unique provenance anchors (archive_id, entry_id, document_id) may omit the project selector to follow recall citations across authorized projects with anti-probing isolation. Enforces ACL, tombstone filtering, max 10 messages, and 32 KiB payload budget.",
 		InputSchema: schema(map[string]any{
-			"project_id":        text,
-			"project_path":      text,
+			"project_id":        map[string]any{"type": "string", "description": "Target project ID for single-project isolation. Mutually exclusive with all_authorized=true."},
+			"project_path":      map[string]any{"type": "string", "description": "Absolute workspace path of the active project. Mutually exclusive with all_authorized=true."},
+			"all_authorized":    map[string]any{"type": "boolean", "default": false, "description": "Explicit opt-in to resolve a session_id across all authorized projects (required when querying by session_id without project_id/project_path). Mutually exclusive with project_id/project_path."},
 			"archive_id":        map[string]any{"type": "string", "description": "Exact archived message row ID from a previous read_archive."},
 			"entry_id":          map[string]any{"type": "string", "description": "Source entry ID from recall source_entry_ids or rawqa:<id>."},
 			"document_id":       map[string]any{"type": "string", "description": "Distilled memory document_id from recall; resolves its cited source entries."},
-			"session_id":        map[string]any{"type": "string", "description": "Session ID to inspect chronologically."},
+			"session_id":        map[string]any{"type": "string", "description": "Session ID to inspect chronologically (requires project_id/project_path or all_authorized=true)."},
 			"context_turns":     map[string]any{"type": "integer", "minimum": 0, "maximum": 5, "default": 2},
 			"limit":             map[string]any{"type": "integer", "minimum": 1, "maximum": 10, "default": 6},
 			"before_archive_id": map[string]any{"type": "string", "description": "Cursor to read older messages strictly before this archive_id."},
@@ -200,8 +201,19 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 	if before != "" && after != "" || utf8.RuneCountInString(req.Contains) > 200 {
 		return ReadArchiveResponse{}, domain.ErrInvalidArgument
 	}
+	projectID, projectPath := strings.TrimSpace(req.ProjectID), strings.TrimSpace(req.ProjectPath)
+	hasProject := projectID != "" || projectPath != ""
+	if hasProject && req.AllAuthorized {
+		return ReadArchiveResponse{}, domain.ErrInvalidArgument
+	}
+	// Session scans require explicit project scoping or deliberate all_authorized=true opt-in.
+	// Unique provenance anchors (archive_id/entry_id/document_id) may omit the project selector
+	// while keeping strict ACL and anti-probing semantics intact.
+	if anchorType == "" && !hasProject && !req.AllAuthorized {
+		return ReadArchiveResponse{}, domain.ErrInvalidArgument
+	}
 
-	projects, err := svc.authorizedProjects(ctx, agent, req.ProjectID, req.ProjectPath)
+	projects, err := svc.authorizedProjects(ctx, agent, projectID, projectPath)
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}

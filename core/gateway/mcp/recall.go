@@ -43,15 +43,21 @@ type RecallObservation struct {
 
 type recallArgs struct {
 	projectSelector
-	Query   string            `json:"query"`
-	Queries json.RawMessage   `json:"queries"`
-	Kind    string            `json:"kind"`
-	Mode    engine.SearchMode `json:"mode"`
-	Limit   int               `json:"limit"`
+	AllAuthorized bool              `json:"all_authorized"`
+	Query         string            `json:"query"`
+	Queries       json.RawMessage   `json:"queries"`
+	Kind          string            `json:"kind"`
+	Mode          engine.SearchMode `json:"mode"`
+	Limit         int               `json:"limit"`
 }
 
 func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs) (any, error) {
 	if strings.TrimSpace(args.Query) == "" || args.Limit < 0 {
+		return nil, domain.ErrInvalidArgument
+	}
+	// Require either an explicit project selector (single-project isolation + optional authorized common)
+	// or explicit all_authorized=true (deliberate cross-project recall), never both or neither.
+	if hasProject := !args.projectSelector.empty(); hasProject == args.AllAuthorized {
 		return nil, domain.ErrInvalidArgument
 	}
 	expandedQueries, err := recall.ParseExpandedQueries(args.Query, args.Queries)

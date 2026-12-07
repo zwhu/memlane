@@ -582,3 +582,173 @@ func TestRememberArchiveReadUsesStoredRecordsThroughDeletion(t *testing.T) {
 		t.Fatalf("replay restored deleted anchor: %v", err)
 	}
 }
+
+func TestMCPReadArchiveProjectScopingAndAllAuthorized(t *testing.T) {
+	ctx := t.Context()
+	store := openTestStore(t)
+
+	dsA := "aaaaaaaa-1111-1111-1111-111111111111"
+	dsB := "bbbbbbbb-2222-2222-2222-222222222222"
+	dsDenied := "cccccccc-3333-3333-3333-333333333333"
+	dsProtected := "dddddddd-4444-4444-4444-444444444444"
+	for _, p := range []domain.Project{
+		{ID: "proj-a", Name: "ProjA", DatasetID: dsA, Aliases: []string{"/tmp/archive/proj-a"}},
+		{ID: "proj-b", Name: "ProjB", DatasetID: dsB, Aliases: []string{"/tmp/archive/proj-b"}},
+		{ID: "proj-denied", Name: "Denied", DatasetID: dsDenied, Aliases: []string{"/tmp/archive/denied"}},
+		{ID: "ml-user-profiles", Name: "ml-user-profiles", DatasetID: dsProtected, DatasetName: "ml-user-profiles"},
+	} {
+		requireOK(t, store.UpsertProject(ctx, p))
+	}
+	agent := domain.Agent{
+		ID:            "active",
+		Name:          "Codex",
+		Kind:          "codex",
+		PrincipalID:   activePrincipalID,
+		DefaultAccess: domain.AccessNone,
+	}
+	addAgent(t, store, agent, activeToken, 0o600)
+	setTestACL(t, store, "proj-a", agent.ID, domain.AccessRead)
+	setTestACL(t, store, "proj-b", agent.ID, domain.AccessRead)
+	setTestACL(t, store, "proj-denied", agent.ID, domain.AccessNone)
+
+	seed := func(projectID, ds, sessionID, key, entryID, q string) string {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"question": q, "answer": "ans-" + q})
+		aid := enqueueTestArchive(t, store, agent, domain.CaptureInboxItem{
+			ProjectID: projectID, DatasetID: ds, AgentID: agent.ID, SessionID: sessionID,
+			MessageID: "m-" + key, CaptureKey: key, Kind: "capture_qa", PayloadJSON: string(payload),
+		}, "sha-"+key, "2026-12-03T10:00:00Z", "qa")
+		if entryID != "" {
+			requireOK(t, store.MarkCaptureReceiptSaved(ctx, key, entryID))
+		}
+		return aid
+	}
+	aidA := seed("proj-a", dsA, "sess-only-a", "k-a", "entry-a", "Q-A")
+	aidB := seed("proj-b", dsB, "sess-only-b", "k-b", "entry-b", "Q-B")
+	seed("proj-a", dsA, "sess-shared", "k-shared-a", "entry-shared-a", "Q-Shared-A")
+	seed("proj-b", dsB, "sess-shared", "k-shared-b", "entry-shared-b", "Q-Shared-B")
+	aidDenied := seed("proj-denied", dsDenied, "sess-denied", "k-denied", "entry-denied", "Q-Denied")
+	aidProtected := seed("ml-user-profiles", dsProtected, "sess-prof", "k-prof", "entry-prof", "Q-Prof")
+
+	eng := &archiveStubEngine{
+		items: map[string]engine.Item{
+			dsA + ":doc-a":             {ID: "doc-a", Metadata: map[string]any{"source_qa_ids": []string{"entry-a"}}},
+			dsB + ":doc-b":             {ID: "doc-b", Metadata: map[string]any{"source_qa_ids": []string{"entry-b"}}},
+			dsDenied + ":doc-denied":   {ID: "doc-denied", Metadata: map[string]any{"source_qa_ids": []string{"entry-denied"}}},
+			dsProtected + ":doc-prof":  {ID: "doc-prof", Metadata: map[string]any{"source_qa_ids": []string{"entry-prof"}}},
+		},
+	}
+	svc := NewDefaultArchiveService(store, eng)
+
+	// 1. session_id without project_id/project_path and without all_authorized=true fails closed with ErrInvalidArgument.
+	for _, req := range []ReadArchiveRequest{
+		{SessionID: "sess-only-a"},
+		{SessionID: "sess-only-a", AllAuthorized: false},
+		{ProjectID: "   ", SessionID: "sess-only-a"},
+		{ProjectPath: " \t ", SessionID: "sess-only-a"},
+	} {
+		if _, err := svc.ReadArchive(ctx, agent, req); !errors.Is(err, domain.ErrInvalidArgument) {
+			t.Fatalf("unscoped session read_archive %+v returned %v, want ErrInvalidArgument", req, err)
+		}
+	}
+
+	// 2. Contradictory project selector + all_authorized=true is rejected for all anchor types.
+	for _, req := range []ReadArchiveRequest{
+		{ProjectID: "proj-a", AllAuthorized: true, SessionID: "sess-only-a"},
+		{ProjectPath: "/tmp/archive/proj-a", AllAuthorized: true, SessionID: "sess-only-a"},
+		{ProjectID: "proj-a", AllAuthorized: true, ArchiveID: aidA},
+		{ProjectPath: "/tmp/archive/proj-a", AllAuthorized: true, EntryID: "entry-a"},
+		{ProjectID: "proj-a", AllAuthorized: true, DocumentID: "doc-a"},
+	} {
+		if _, err := svc.ReadArchive(ctx, agent, req); !errors.Is(err, domain.ErrInvalidArgument) {
+			t.Fatalf("contradictory read_archive %+v returned %v, want ErrInvalidArgument", req, err)
+		}
+	}
+
+	// 3. Explicit project_id/project_path strictly isolates session_id and unique anchors to that single project.
+	respA, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectPath: "/tmp/archive/proj-a/sub", SessionID: "sess-only-a"})
+	requireOK(t, err)
+	if respA.ProjectID != "proj-a" || len(respA.Messages) != 1 || respA.Messages[0].ArchiveID != aidA {
+		t.Fatalf("explicit project_path session read = %+v", respA)
+	}
+	for _, cross := range []ReadArchiveRequest{
+		{ProjectID: "proj-a", SessionID: "sess-only-b"},
+		{ProjectID: "proj-a", ArchiveID: aidB},
+		{ProjectID: "proj-a", EntryID: "entry-b"},
+		{ProjectID: "proj-a", DocumentID: "doc-b"},
+	} {
+		if _, err := svc.ReadArchive(ctx, agent, cross); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("cross-project read_archive %+v returned %v, want ErrNotFound", cross, err)
+		}
+	}
+
+	// 4. session_id with explicit all_authorized=true resolves unique authorized sessions, rejects cross-project session collision, and never reads denied/protected sessions.
+	respB, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{AllAuthorized: true, SessionID: "sess-only-b"})
+	requireOK(t, err)
+	if respB.ProjectID != "proj-b" || len(respB.Messages) != 1 || respB.Messages[0].ArchiveID != aidB {
+		t.Fatalf("all_authorized unique session read = %+v", respB)
+	}
+	if _, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{AllAuthorized: true, SessionID: "sess-shared"}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("colliding session_id across two authorized projects returned %v, want ErrForbidden", err)
+	}
+	for _, forbiddenSess := range []string{"sess-denied", "sess-prof", "sess-missing"} {
+		if _, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{AllAuthorized: true, SessionID: forbiddenSess}); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("all_authorized session_id=%s returned %v, want identical ErrNotFound", forbiddenSess, err)
+		}
+	}
+
+	// 5. Unique provenance anchors (archive_id/entry_id/document_id) without project selector resolve authorized targets and preserve identical ErrNotFound anti-probing.
+	for _, tc := range []struct {
+		name string
+		req  ReadArchiveRequest
+	}{
+		{"archive_id", ReadArchiveRequest{ArchiveID: aidB}},
+		{"entry_id", ReadArchiveRequest{EntryID: "entry-b"}},
+		{"document_id", ReadArchiveRequest{DocumentID: "doc-b"}},
+	} {
+		got, err := svc.ReadArchive(ctx, agent, tc.req)
+		requireOK(t, err)
+		if got.ProjectID != "proj-b" || len(got.Messages) != 1 || got.Messages[0].ArchiveID != aidB {
+			t.Fatalf("unique anchor %s = %+v, want proj-b/%s", tc.name, got, aidB)
+		}
+	}
+	for _, probe := range []ReadArchiveRequest{
+		{ArchiveID: aidDenied},
+		{ArchiveID: aidProtected},
+		{ArchiveID: "999999"},
+		{EntryID: "entry-denied"},
+		{EntryID: "entry-prof"},
+		{EntryID: "entry-missing"},
+		{DocumentID: "doc-denied"},
+		{DocumentID: "doc-prof"},
+		{DocumentID: "doc-missing"},
+	} {
+		if _, err := svc.ReadArchive(ctx, agent, probe); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("anti-probing anchor %+v returned %v, want identical ErrNotFound", probe, err)
+		}
+	}
+
+	// 6. Wire-level check: unscoped session_id returns JSON-RPC -32602 and schema advertises all_authorized.
+	h := newTestServer(t, Config{Store: store, Engine: eng})
+	badSession := rpc(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_archive","arguments":{"session_id":"sess-only-a"}}}`)
+	if badSession.Error == nil || badSession.Error.Code != -32602 {
+		t.Fatalf("wire unscoped session_id returned %+v, want -32602", badSession)
+	}
+	listReply := rpc(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	list := decodeTestJSON[struct{ Tools []toolDefinition }](t, listReply.Result)
+	foundArchive := false
+	for _, tool := range list.Tools {
+		if tool.Name != "read_archive" {
+			continue
+		}
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		allProp, _ := props["all_authorized"].(map[string]any)
+		if allProp["type"] != "boolean" || allProp["default"] != false {
+			t.Fatalf("read_archive schema missing all_authorized boolean: %+v", tool)
+		}
+		foundArchive = true
+	}
+	if !foundArchive {
+		t.Fatal("read_archive tool missing from tools/list")
+	}
+}

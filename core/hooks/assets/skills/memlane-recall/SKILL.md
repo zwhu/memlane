@@ -19,9 +19,9 @@ version: 3
 
 ## 怎样找到原文
 
-- 只有主题或几个字时，用 `recall` 搜授权项目。默认 `hybrid` 可返回文本命中、相关实体和关系以及可用的来源 ID。用 `chunks` 搜原话、配置名或错误码，用 `graph` 优先找组件关系。图谱模式也使用文本候选。
+- 只有主题或几个字时，用 `recall` 搜当前项目。**默认必须按项目隔离**：调用 `recall` 时必须显式传入当前工作区的 `project_path` 或 `project_id`（网关会限定在该项目内检索，并在有权读取通用记忆时自动纳入通用记忆）；仅当确实需要跨所有已授权项目检索时，才改传 `all_authorized=true`（与 `project_id`/`project_path` 互斥，两者都省略会返回 `-32602 Invalid params`）。默认 `hybrid` 可返回文本命中、相关实体和关系以及可用的来源 ID。用 `chunks` 搜原话、配置名或错误码，用 `graph` 优先找组件关系。图谱模式也使用文本候选。
 - 命中少时，用 `queries` 补 1–4 种说法，例如用户的用词、代码标识符或文件名。只记得「平级」也可直接搜：若返回 `rawqa:` 命中，用其 `metadata.entry_id` 调 `read_archive(entry_id=...)` 读原话和前后文，无需预先知道会话 ID。
-- 有提炼记忆的出处时，用 `read_archive(document_id=...)` 或传入一个来源 `entry_id`。已知会话可直接按 `session_id` 回读，`contains` 只在该会话内过滤。这条路径也适用于仅归档的会话。
+- 有提炼记忆的出处时，用 `read_archive(document_id=...)` 或传入一个来源 `entry_id`（建议同时传 `project_id`/`project_path` 以收窄到当前项目；唯一出处锚点 `archive_id`/`entry_id`/`document_id` 省略项目参数时仍可在已授权项目内按防探测规则定位）。已知会话按 `session_id` 回读时，**必须**提供 `project_id`/`project_path` 或显式 `all_authorized=true`（两者互斥），`contains` 只在该会话内过滤。这条路径也适用于仅归档的会话。
 
 ## 何时采用结果，何时继续查
 

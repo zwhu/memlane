@@ -361,20 +361,21 @@ func TestMCPStdioBridgeEndToEnd(t *testing.T) {
 	gw.Start()
 	defer gw.Close()
 
-	// 1. Full handshake + notification (202 -> no output) + tools/list + tools/call recall.
+	// 1. Full handshake + notification (202 -> no output) + tools/list + tools/call recall (scoped + fail-closed unscoped).
 	stdin := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"recall","arguments":{"query":"stdio bridge"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"recall","arguments":{"project_id":"proj-demo","query":"stdio bridge"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"recall","arguments":{"query":"stdio bridge"}}}`,
 	}, "\n") + "\n"
 	code, out, notes := invoke(t, stdin, "mcp", "--gateway-url", gw.URL, "--key-file", keyFile)
 	if code != 0 || notes != "" {
 		t.Fatalf("mcp bridge failed: code=%d stderr=%q out=%q", code, notes, out)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 JSON-RPC responses (notification must emit none), got %d:\n%s", len(lines), out)
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 JSON-RPC responses (notification must emit none), got %d:\n%s", len(lines), out)
 	}
 	byID := map[float64]map[string]any{}
 	for _, line := range lines {
@@ -397,6 +398,10 @@ func TestMCPStdioBridgeEndToEnd(t *testing.T) {
 	recallText, _ := json.Marshal(byID[3]["result"])
 	if !strings.Contains(string(recallText), "MCP Bridge Note") || eng.lastReq.Mode != engine.SearchModeHybrid {
 		t.Fatalf("unexpected recall response=%s lastReq=%+v", recallText, eng.lastReq)
+	}
+	unscopedErr, _ := byID[4]["error"].(map[string]any)
+	if unscopedErr == nil || unscopedErr["code"] != float64(-32602) {
+		t.Fatalf("expected unscoped recall to fail closed with -32602 through transparent stdio bridge, got %+v", byID[4])
 	}
 
 	// 2. Wrong key returns -32001 without leaking token, and notification emits nothing.

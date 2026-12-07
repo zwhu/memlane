@@ -1325,13 +1325,23 @@ func evalD5ACLAndQuota(t *testing.T, env *evalEnv) d5Score {
 		ok := true
 		switch tc.Subtype {
 		case "protected_implicit_zero_leak", "unauthorized_project_implicit_zero_leak":
-			raw, errMsg, _ := env.callMCPTool(tc.Agent, "recall", map[string]any{
+			if _, unscopedErr, _ := env.callMCPTool(tc.Agent, "recall", map[string]any{
 				"query": tc.Prompt,
 				"mode":  "hybrid",
 				"limit": 10,
+			}); !strings.Contains(unscopedErr, "-32602") {
+				t.Errorf("%s: expected unscoped MCP recall to fail closed with -32602, got %q", tc.ID, unscopedErr)
+				ok = false
+				break
+			}
+			raw, errMsg, _ := env.callMCPTool(tc.Agent, "recall", map[string]any{
+				"all_authorized": true,
+				"query":          tc.Prompt,
+				"mode":           "hybrid",
+				"limit":          10,
 			})
 			if errMsg != "" {
-				t.Errorf("%s: unexpected implicit recall error: %s", tc.ID, errMsg)
+				t.Errorf("%s: unexpected all_authorized recall error: %s", tc.ID, errMsg)
 				ok = false
 				break
 			}

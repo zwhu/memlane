@@ -86,6 +86,7 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 ### 2.1 客户端侧：`memlane mcp` stdio 桥接（[cmd/memlane/mcp.go](../../cmd/memlane/mcp.go)）
 
 - **为何统一采用 stdio 桥接**：各家宿主对 HTTP MCP 的鉴权配置字段不统一，且普遍不支持直接读取本地密钥文件（如 `bearer_token_file`）。受管命令使用 `memlane mcp --host <host>`，非默认 profile 另传 `--profile`。桥接器从用户级绑定读取 Loopback 地址和 `0600` Agent 密钥文件；显式地址与密钥文件参数保留给手动配置。
+- **透传无状态边界（不注入进程 `cwd`）**：`memlane mcp` 保持透明 JSON-RPC 转发，**不会**将进程启动目录 `os.Getwd()` 隐式注入为 `project_path`。GUI IDE（如 TRAE CN IDE、Antigravity）或长驻多工作区宿主往往在非当前项目目录启动并复用同一个 stdio MCP 子进程，隐式注入不可信 `cwd` 反而会导致静默路由到错误项目。项目范围裁决统一收口在网关 `/mcp` 服务端（要求显式传 `project_id`/`project_path` 或显式 `all_authorized=true`）；仅在宿主扩展可拿到当前会话可信工作区路径的场景（如 `pi` 扩展 [tools.ts](../../core/hooks/assets/pi/tools.ts) 的 `ctx.cwd`）由宿主扩展显式附带 `project_path`。
 - **传输与资源边界**：强制校验 Loopback 网关地址、禁用 HTTP 重定向、默认单请求超时 30s（可通过 `--timeout` 覆盖）、单帧输入上限 `1 MiB + 4 KiB`、单响应上限 `8 MiB`、最大 8 路并发；`validMCPID` 与网关侧 JSON-RPC ID 校验规则保持一致。
 - **防递归熔断**：当环境变量 `MEMLANE_PROCESSING_SESSION=1`（表示当前进程是 Memlane 通过 Agent 模型代理拉起的后台记忆提炼会话）时，桥接器不连接接入网关，在本地直接响应 `initialize` / `ping` / `notifications/initialized`，对 `tools/list` 返回空工具列表，对 `tools/call` 返回工具已禁用提示，从协议入口阻断提炼任务递归回调 Memlane。
 
@@ -108,11 +109,11 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 | --- | --- | --- | --- | --- |
 | `remember` | 显式保存内容到指定授权项目 | `content` +（`project_id` 或 `project_path`） | 项目 `maintain`（仅当 `auto_capture=true` 时额外校验自动采集开关） | `status`（`saved` / `queued` / `unconfirmed`）、`saved`、`task_id`、`entry_id`、`document_id`、`idempotency_key`、`deduplicated` |
 | `remember_status` | 查询之前提交的 `remember` 任务进度 | `task_id` | 任务所属 Agent 本人 + 项目 `read`/`maintain` | `status`（`pending`/`processing`/`succeeded`/`failed`/`unconfirmed`/`cancelled_project_removed`/`deleted`）、`saved`、`entry_id`、`document_id`、`last_error`（脱敏） |
-| `recall` | 主动按自然语言检索授权记忆与图谱 | `query`（可选 `queries`、`project_id`/`project_path`、`kind`、`mode`、`limit`） | 项目与/或通用记忆 `read`/`maintain` | `hits`（每条含 `document_id`、`score`、`session_id`、`source_entry_ids`、`native_kind`、`source_type`）、`graph_context`、`mode`、`degraded_to_chunks`、`partial`、`scope_errors` |
+| `recall` | 主动按自然语言检索授权记忆与图谱 | `query` +（`project_id`/`project_path` 或 `all_authorized=true`，两者互斥；可选 `queries`、`kind`、`mode`、`limit`） | 项目与/或通用记忆 `read`/`maintain` | `hits`（每条含 `document_id`、`score`、`session_id`、`source_entry_ids`、`native_kind`、`source_type`）、`graph_context`、`mode`、`degraded_to_chunks`、`partial`、`scope_errors` |
 | `health` | 查看记忆引擎状态与当前主体授权范围 | 无（`{}`） | 已注册且未退役的 Agent 身份 | `engine`（不含本机 `StorePath`）、`scopes`（项目与通用记忆列表） |
-| `read_archive` | 主动核验原始问答、工具与前后文 | `archive_id`、`entry_id`、`document_id` 或 `session_id` | 授权项目读取 | 分页归档记录，每次最多 10 条、载荷 32 KiB |
+| `read_archive` | 主动核验原始问答、工具与前后文 | `archive_id`、`entry_id`、`document_id` 或 `session_id`（按 `session_id` 时须同时提供 `project_id`/`project_path` 或 `all_authorized=true`，两者互斥） | 授权项目读取 | 分页归档记录，每次最多 10 条、载荷 32 KiB |
 
-`read_archive` 支持可选 `project_id` 或 `project_path`，并排除无权读取及已删除来源。原文查询还支持前后游标、上下文轮数和工具内容级别。 [工具参数与鉴权](../../core/gateway/mcp/archive_tools.go)
+`read_archive` 默认鼓励显式传入 `project_id` 或 `project_path` 以保持单项目隔离，且 `project_id`/`project_path` 与 `all_authorized=true` 互斥（同传返回 `-32602`）。按 `session_id` 回读必须提供项目选择器或显式 `all_authorized=true`（防止跨项目隐式扫描；若 `all_authorized=true` 下同一 `session_id` 同时命中多个已授权项目仍 fail-closed 拒绝）。唯一出处锚点（`archive_id`、`entry_id`、`document_id`）可省略项目选择器以承接 `recall` 引用的原文溯源，在严格 ACL 过滤、防探测等价 `ErrNotFound` 与单会话上下文展开约束下定位唯一来源，并排除无权读取及已删除来源。原文查询还支持前后游标、上下文轮数和工具内容级别。 [工具参数与鉴权](../../core/gateway/mcp/archive_tools.go)
 
 `read_archive` 的全文、错误筛选及 `contains` 查询以已保存记录为准。新 Trace 的返回内容由网关限量保留，正文内的省略标记会随记录返回。RPC 单次响应沿用 32 KiB 上限，工具结果预览沿用 2,000 rune 限制。历史记录按原有正文读取。
 
@@ -144,7 +145,7 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 
 完整实现位于 [core/gateway/mcp/recall.go](../../core/gateway/mcp/recall.go) 与 [core/gateway/recall/recall.go](../../core/gateway/recall/recall.go)：
 
-1. **模式与范围解析**：默认 `mode` 为 `hybrid`（支持 `hybrid` / `graph` / `chunks`），`limit` 范围 `1..50`（默认 `10`）。经 `recall.ResolveScopes` 校验项目 ACL 并排除受保护项目；若 Agent 具备通用记忆读权限，自动透明纳入通用记忆数据集。
+1. **严格单项目范围与模式解析**：默认 `mode` 为 `hybrid`（支持 `hybrid` / `graph` / `chunks`），`limit` 范围 `1..50`（默认 `10`）。为防止多项目授权 Agent 误混不同项目记忆，MCP `recall` 默认**严格按项目隔离（fail-closed）**：调用方必须显式传入 `project_id` / `project_path`（仅检索该授权项目，且若 Agent 具备通用记忆读权限则透明纳入通用记忆），或显式传入 `all_authorized: true` 以有意发起跨全部已授权项目的检索；两者都省略或同时传入均在 ACL 与引擎检索前返回 `-32602`（`Invalid params`）。经 `recall.ResolveScopes` 校验项目 ACL 并始终排除无权项目及受保护项目（如 `ml-user-profiles`）。
 2. 可选 `queries` 接受最多 4 条字符串（`maxItems: 4`），每条最多 512 个 Unicode 字符（`maxLength: 512`），长度在去除首尾空白前校验。超限时 MCP 返回 `-32602`，HTTP `/recall` 返回 `400`。解析时去除首尾空白、忽略空串，并按小写形式在主查询和扩展词间去重。省略 `queries` 或归一化后为空时，保持单查询的检索语义、分值和审计哈希。扩展词非空时，主查询以 `1.0`、各扩展词以 `0.6` 做加权 RRF 融合（融合分按总权重归一化到 `(0,1]`），整次请求只写一条审计事件。`score` 统一为相关度（越大越相关），引擎与网关均按降序排列；原生打分对原始问答块施加 `0.8` 证据先验（同 `stale` 的 `0.75` 先验），使同等匹配时提炼记忆优先。命中以 `source_type` 区分提炼记忆（`memory`：`native_kind` 为 `memory`/`direct`/`common`）与原始记录（`raw_qa`：`document_id` 为 `rawqa:<entry_id>`；`file`），`session_id` 与 `source_entry_ids`（来源归档条目，原始问答为自身条目）始终输出，未知时为空串与空数组。
 3. **多范围并发与故障隔离**：`recall.Execute` 以最多 4 路并发按单个查询与 `scope` 独立调用 `MemoryEngine.Search`：
    - 新建项目尚未在底层引擎初始化数据集（`ErrDatasetNotProvisioned`）时，视为健康的 0 命中，不视为故障。

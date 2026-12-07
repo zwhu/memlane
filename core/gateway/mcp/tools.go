@@ -53,19 +53,39 @@ func (s *Server) memoryTools() []tool {
 		"auto_capture": map[string]any{"type": "boolean", "default": false},
 	}, "content")
 	remember["anyOf"] = []map[string][]string{{"required": {"project_id"}}, {"required": {"project_path"}}}
+	recallSchema := schema(map[string]any{
+		"project_id": map[string]any{
+			"type":        "string",
+			"description": "Target project ID (preferred when known from health). Mutually exclusive with all_authorized=true.",
+		},
+		"project_path": map[string]any{
+			"type":        "string",
+			"description": "Absolute workspace path of the active project. Mutually exclusive with all_authorized=true.",
+		},
+		"all_authorized": map[string]any{
+			"type":        "boolean",
+			"default":     false,
+			"description": "Explicit opt-in to search across all authorized projects instead of a single project. Mutually exclusive with project_id/project_path.",
+		},
+		"query": text,
+		"kind":  text,
+		"queries": map[string]any{
+			"type":        "array",
+			"items":       map[string]any{"type": "string", "maxLength": recall.MaxExpandedQueryRunes},
+			"maxItems":    recall.MaxExpandedQueries,
+			"description": `Provide 1–4 synonyms, bilingual variants, or specific tool or symbol names for lexical and graph recall. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].`,
+		},
+		"mode":  map[string]any{"type": "string", "enum": []string{"hybrid", "graph", "chunks"}, "default": "hybrid"},
+		"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+	}, "query")
+	recallSchema["anyOf"] = []map[string][]string{
+		{"required": {"project_id"}},
+		{"required": {"project_path"}},
+		{"required": {"all_authorized"}},
+	}
 	return []tool{
 		bindTool(toolDefinition{"remember", "Save content to an authorized project.", remember}, s.remember),
-		bindTool(toolDefinition{"recall", `Search authorized project and common distilled memories (fast query). Use when you need prior decisions, conventions, bug pitfalls, or component relationships beyond auto-recalled items. Always supply 1–4 queries (synonyms, bilingual terms, exact symbols/paths) when wording may vary. Use mode="graph" for component dependencies or impact analysis. Results include document_id, session_id, and source_entry_ids; call read_archive when you need exact original wording/context.`, schema(map[string]any{
-			"project_id": text, "project_path": text, "query": text, "kind": text,
-			"queries": map[string]any{
-				"type":        "array",
-				"items":       map[string]any{"type": "string", "maxLength": recall.MaxExpandedQueryRunes},
-				"maxItems":    recall.MaxExpandedQueries,
-				"description": `Provide 1–4 synonyms, bilingual variants, or specific tool or symbol names for lexical and graph recall. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].`,
-			},
-			"mode":  map[string]any{"type": "string", "enum": []string{"hybrid", "graph", "chunks"}, "default": "hybrid"},
-			"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
-		}, "query")}, s.recall),
+		bindTool(toolDefinition{"recall", `Search authorized project and common distilled memories (fast query). Require either project_id/project_path for single-project isolation (plus authorized common memory) or all_authorized=true for deliberate cross-project recall; omitting both fails with Invalid params. Use when you need prior decisions, conventions, bug pitfalls, or component relationships beyond auto-recalled items. Always supply 1–4 queries (synonyms, bilingual terms, exact symbols/paths) when wording may vary. Use mode="graph" for component dependencies or impact analysis. Results include document_id, session_id, and source_entry_ids; call read_archive when you need exact original wording/context.`, recallSchema}, s.recall),
 		{toolDefinition{"health", "Show engine health and authorized scopes.", schema(map[string]any{})}, s.health},
 		bindTool(toolDefinition{"remember_status", "Check the status of a previously submitted remember task.", schema(map[string]any{
 			"task_id": text,

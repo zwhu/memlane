@@ -220,7 +220,11 @@ func TestRecallAuthorizationFilteringAndTelemetry(t *testing.T) {
 	check(`{"query":"text","project_id":"read"}`, []string{"read-dataset"}, []string{"read-doc"}, 10)
 	allow(t, store, "common", "common", domain.AccessRead)
 	check(`{"query":"text","project_id":"read","limit":100}`, []string{"read-dataset", "common-dataset"}, []string{"read-doc", "common-doc"}, 50)
-	check(`{"query":"text"}`, []string{"read-dataset", "write-dataset", "common-dataset"}, []string{"read-doc", "write-doc", "common-doc"}, 10)
+	unscoped := rpc(t, h, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"recall","arguments":{"query":"text"}}}`)
+	if unscoped.Error == nil || unscoped.Error.Code != -32602 {
+		t.Fatalf("recall without project selector or all_authorized should return -32602, got %+v", unscoped)
+	}
+	check(`{"query":"text","all_authorized":true}`, []string{"read-dataset", "write-dataset", "common-dataset"}, []string{"read-doc", "write-doc", "common-doc"}, 10)
 	check(`{"query":"text","project_id":"write"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"}, 10)
 	if len(observations) != 4 || observations[1].Channel != "mcp" || !strings.HasPrefix(observations[1].EventID, "mcp:") ||
 		observations[1].AgentID != "active" || len(observations[1].Hits) != 2 {
@@ -292,7 +296,7 @@ func TestRecallTimeoutAndHealthScopePrivacy(t *testing.T) {
 		return engine.SearchResult{OK: true}, nil
 	}
 	h := newTestServer(t, Config{Store: store, Engine: eng, SearchTimeout: timeout})
-	if _, msg := callTool(t, h, "recall", `{"query":"slow"}`); msg != "Operation timed out" {
+	if _, msg := callTool(t, h, "recall", `{"all_authorized":true,"query":"slow"}`); msg != "Operation timed out" {
 		t.Fatalf("timeout: %q", msg)
 	}
 	data, msg := callTool(t, h, "health", "{}")
@@ -1101,5 +1105,128 @@ func TestRecallRejectsInvalidExpandedQueriesBeforeACL(t *testing.T) {
 	requireOK(t, store.DB().QueryRow("SELECT COUNT(*) FROM ops_records WHERE kind='recall_event'").Scan(&events))
 	if searches.Load() != 0 || locker.locks.Load() != 0 || events != 0 {
 		t.Fatalf("invalid queries reached ACL, engine, or audit: locks=%d, searches=%d, events=%d", locker.locks.Load(), searches.Load(), events)
+	}
+}
+
+func TestRecallStrictProjectScopingAndAllAuthorized(t *testing.T) {
+	store, eng := fixture(t)
+	configureScopes(t, store)
+	allow(t, store, "common", "common", domain.AccessRead)
+
+	locker := &trackingLocker{}
+	var searchMu sync.Mutex
+	var searches []engine.SearchRequest
+	eng.search = func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		searchMu.Lock()
+		searches = append(searches, req)
+		searchMu.Unlock()
+		return engine.SearchResult{OK: true, Hits: []engine.SearchHit{
+			{DatasetID: "write-dataset", DocumentID: "write-doc"},
+			{DatasetID: "read-dataset", DocumentID: "read-doc"},
+			{DatasetID: "common-dataset", DocumentID: "common-doc"},
+			{DatasetID: "hidden-dataset", DocumentID: "hidden-doc"},
+			{DatasetID: "private-profiles", DocumentID: "profile-doc"},
+		}}, nil
+	}
+	h := newTestServer(t, Config{Store: store, Engine: eng, RegistryLocker: locker})
+
+	// 1. Tool schema advertises all_authorized boolean (default false) and anyOf selector contract.
+	listReply := rpc(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	list := decodeTestJSON[struct{ Tools []toolDefinition }](t, listReply.Result)
+	foundSchema := false
+	for _, tool := range list.Tools {
+		if tool.Name != "recall" {
+			continue
+		}
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		allProp, _ := props["all_authorized"].(map[string]any)
+		anyOf, _ := tool.InputSchema["anyOf"].([]any)
+		if allProp["type"] != "boolean" || allProp["default"] != false || len(anyOf) != 3 ||
+			!strings.Contains(tool.Description, "all_authorized") {
+			t.Fatalf("unexpected recall scoping schema: %+v", tool)
+		}
+		foundSchema = true
+	}
+	if !foundSchema {
+		t.Fatal("recall tool missing from tools/list")
+	}
+
+	// 2. Omitted project selector (with or without all_authorized=false) and contradictory selector + all_authorized=true fail closed before ACL/engine/audit.
+	for i, args := range []string{
+		`{"query":"auth"}`,
+		`{"query":"auth","all_authorized":false}`,
+		`{"query":"auth","project_id":"","project_path":""}`,
+		`{"query":"auth","project_id":"write","all_authorized":true}`,
+		`{"query":"auth","project_path":"/tmp/mcp/write","all_authorized":true}`,
+		`{"query":"auth","project_id":"write","project_path":"/tmp/mcp/write","all_authorized":true}`,
+	} {
+		reply := rpc(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"recall","arguments":%s}}`, i+10, args))
+		if reply.Error == nil || reply.Error.Code != -32602 {
+			t.Fatalf("case %d (%s): reply = %+v, want -32602", i, args, reply)
+		}
+	}
+	var events int
+	requireOK(t, store.DB().QueryRow("SELECT COUNT(*) FROM ops_records WHERE kind='recall_event'").Scan(&events))
+	if len(searches) != 0 || locker.locks.Load() != 0 || events != 0 {
+		t.Fatalf("invalid scoping reached ACL/engine/audit: searches=%d locks=%d events=%d", len(searches), locker.locks.Load(), events)
+	}
+
+	runScoped := func(args string, wantDatasets, wantDocs []string) {
+		t.Helper()
+		searchMu.Lock()
+		before := len(searches)
+		searchMu.Unlock()
+		data, msg := callTool(t, h, "recall", args)
+		if msg != "" {
+			t.Fatalf("recall %s failed: %s", args, msg)
+		}
+		searchMu.Lock()
+		batch := append([]engine.SearchRequest(nil), searches[before:]...)
+		searchMu.Unlock()
+		var gotDatasets []string
+		for _, req := range batch {
+			for _, sc := range req.Scopes {
+				gotDatasets = append(gotDatasets, sc.DatasetID)
+			}
+		}
+		slices.Sort(gotDatasets)
+		wantSorted := slices.Clone(wantDatasets)
+		slices.Sort(wantSorted)
+		out := decodeTestJSON[struct{ Hits []engine.SearchHit }](t, data)
+		var gotDocs []string
+		for _, hit := range out.Hits {
+			gotDocs = append(gotDocs, hit.DocumentID)
+		}
+		if !slices.Equal(gotDatasets, wantSorted) || !slices.Equal(gotDocs, wantDocs) {
+			t.Fatalf("recall %s: datasets=%v (want %v), docs=%v (want %v)", args, gotDatasets, wantSorted, gotDocs, wantDocs)
+		}
+	}
+
+	// 3. Explicit project_id and project_path stay strictly isolated to that single project (+ authorized common), never mixing in the other authorized project.
+	runScoped(`{"project_id":"write","query":"auth"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"})
+	runScoped(`{"project_path":"/tmp/mcp/write/nested/dir","query":"auth"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"})
+	runScoped(`{"project_id":"read","query":"auth"}`, []string{"read-dataset", "common-dataset"}, []string{"read-doc", "common-doc"})
+
+	// 4. Explicit all_authorized=true searches across authorized projects (+ common), while still excluding unauthorized (none) and protected (ml-user-profiles).
+	runScoped(`{"all_authorized":true,"query":"auth"}`, []string{"read-dataset", "write-dataset", "common-dataset"}, []string{"read-doc", "write-doc", "common-doc"})
+
+	// 5. Revoking common keeps explicit project recall strictly to that project alone.
+	allow(t, store, "common", "common", domain.AccessNone)
+	runScoped(`{"project_id":"write","query":"auth"}`, []string{"write-dataset"}, []string{"write-doc"})
+
+	// 6. all_authorized=true with zero authorized projects still fails closed with Access denied without invoking the engine.
+	allow(t, store, "project", "write", domain.AccessNone)
+	allow(t, store, "project", "read", domain.AccessNone)
+	searchMu.Lock()
+	beforeDenied := len(searches)
+	searchMu.Unlock()
+	if _, msg := callTool(t, h, "recall", `{"all_authorized":true,"query":"auth"}`); msg != "Access denied" {
+		t.Fatalf("all_authorized with zero grants returned %q, want Access denied", msg)
+	}
+	searchMu.Lock()
+	afterDenied := len(searches)
+	searchMu.Unlock()
+	if afterDenied != beforeDenied {
+		t.Fatalf("denied all_authorized recall reached engine (%d -> %d)", beforeDenied, afterDenied)
 	}
 }
