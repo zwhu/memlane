@@ -117,10 +117,9 @@ func readArchiveToolDef() toolDefinition {
 	}
 }
 
-func (svc *DefaultArchiveService) authorizedProjects(ctx context.Context, agent domain.Agent, projectID, projectPath string) ([]domain.Project, error) {
+func authorizedArchiveProjects(ctx context.Context, store *domain.Store, agent domain.Agent, projectID, projectPath string) ([]domain.Project, error) {
 	projectID = strings.TrimSpace(projectID)
 	projectPath = strings.TrimSpace(projectPath)
-	store := svc.store
 	var projects []domain.Project
 	var err error
 	if projectID != "" || projectPath != "" {
@@ -177,52 +176,104 @@ func archiveCount(value *int, fallback, low, high int) int {
 	return min(max(*value, low), high)
 }
 
-func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.Agent, req ReadArchiveRequest) (ReadArchiveResponse, error) {
-	archiveID, entryID := strings.TrimSpace(req.ArchiveID), strings.TrimSpace(req.EntryID)
-	documentID, sessionID := strings.TrimSpace(req.DocumentID), strings.TrimSpace(req.SessionID)
-	before, after := strings.TrimSpace(req.BeforeArchiveID), strings.TrimSpace(req.AfterArchiveID)
-	traces := cmp.Or(strings.ToLower(strings.TrimSpace(req.IncludeTraces)), "none")
-	switch traces {
+type parsedReadArchiveRequest struct {
+	req         ReadArchiveRequest
+	archiveID   string
+	entryID     string
+	documentID  string
+	sessionID   string
+	before      string
+	after       string
+	traces      string
+	anchorType  string
+	projectID   string
+	projectPath string
+	hasProject  bool
+	cursor      int64
+}
+
+func validateReadArchiveRequest(req ReadArchiveRequest) (parsedReadArchiveRequest, error) {
+	p := parsedReadArchiveRequest{
+		req:         req,
+		archiveID:   strings.TrimSpace(req.ArchiveID),
+		entryID:     strings.TrimSpace(req.EntryID),
+		documentID:  strings.TrimSpace(req.DocumentID),
+		sessionID:   strings.TrimSpace(req.SessionID),
+		before:      strings.TrimSpace(req.BeforeArchiveID),
+		after:       strings.TrimSpace(req.AfterArchiveID),
+		traces:      cmp.Or(strings.ToLower(strings.TrimSpace(req.IncludeTraces)), "none"),
+		projectID:   strings.TrimSpace(req.ProjectID),
+		projectPath: strings.TrimSpace(req.ProjectPath),
+	}
+	switch p.traces {
 	case "none", "errors", "summary", "full":
 	default:
-		return ReadArchiveResponse{}, domain.ErrInvalidArgument
+		return parsedReadArchiveRequest{}, domain.ErrInvalidArgument
 	}
-	anchorType := ""
 	switch {
-	case archiveID != "":
-		anchorType = "archive_id"
-	case entryID != "":
-		anchorType = "entry_id"
-	case documentID != "":
-		anchorType = "document_id"
-	case sessionID == "":
-		return ReadArchiveResponse{}, domain.ErrInvalidArgument
+	case p.archiveID != "":
+		p.anchorType = "archive_id"
+	case p.entryID != "":
+		p.anchorType = "entry_id"
+	case p.documentID != "":
+		p.anchorType = "document_id"
+	case p.sessionID == "":
+		return parsedReadArchiveRequest{}, domain.ErrInvalidArgument
 	}
-	if before != "" && after != "" || utf8.RuneCountInString(req.Contains) > 200 {
-		return ReadArchiveResponse{}, domain.ErrInvalidArgument
+	if p.before != "" && p.after != "" || utf8.RuneCountInString(req.Contains) > 200 {
+		return parsedReadArchiveRequest{}, domain.ErrInvalidArgument
 	}
-	projectID, projectPath := strings.TrimSpace(req.ProjectID), strings.TrimSpace(req.ProjectPath)
-	hasProject := projectID != "" || projectPath != ""
-	if hasProject && req.AllAuthorized {
-		return ReadArchiveResponse{}, domain.ErrInvalidArgument
+	p.hasProject = p.projectID != "" || p.projectPath != ""
+	if p.hasProject && req.AllAuthorized {
+		return parsedReadArchiveRequest{}, domain.ErrInvalidArgument
 	}
 	// Session scans require explicit project scoping or deliberate all_authorized=true opt-in.
 	// Unique provenance anchors (archive_id/entry_id/document_id) may omit the project selector
 	// while keeping strict ACL and anti-probing semantics intact.
-	if anchorType == "" && !hasProject && !req.AllAuthorized {
-		return ReadArchiveResponse{}, domain.ErrInvalidArgument
+	if p.anchorType == "" && !p.hasProject && !req.AllAuthorized {
+		return parsedReadArchiveRequest{}, domain.ErrInvalidArgument
 	}
+	switch p.anchorType {
+	case "":
+		cursor, err := parseArchiveCursor(cmp.Or(p.before, p.after))
+		if err != nil {
+			return parsedReadArchiveRequest{}, err
+		}
+		p.cursor = cursor
+	case "archive_id":
+		if _, err := parseArchiveCursor(p.archiveID); err != nil {
+			return parsedReadArchiveRequest{}, err
+		}
+	case "entry_id":
+		if strings.TrimSpace(strings.TrimPrefix(p.entryID, "rawqa:")) == "" {
+			return parsedReadArchiveRequest{}, domain.ErrInvalidArgument
+		}
+	}
+	return p, nil
+}
 
-	projects, err := svc.authorizedProjects(ctx, agent, projectID, projectPath)
+func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.Agent, req ReadArchiveRequest) (ReadArchiveResponse, error) {
+	parsed, err := validateReadArchiveRequest(req)
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}
+	projects, err := authorizedArchiveProjects(ctx, svc.store, agent, parsed.projectID, parsed.projectPath)
+	if err != nil {
+		return ReadArchiveResponse{}, err
+	}
+	return svc.readArchiveAuthorized(ctx, agent, parsed, projects)
+}
+
+func (svc *DefaultArchiveService) readArchiveAuthorized(ctx context.Context, agent domain.Agent, parsed parsedReadArchiveRequest, projects []domain.Project) (ReadArchiveResponse, error) {
+	req := parsed.req
+	anchorType := parsed.anchorType
 	var provenanceIDs []string
 	var provenanceSession string
+	var err error
 	if anchorType == "document_id" {
 		// Resolve engine provenance before acquiring the archive connection.
 		var project domain.Project
-		project, provenanceIDs, provenanceSession, err = svc.resolveDocumentSourceEntries(ctx, agent, documentID, projects)
+		project, provenanceIDs, provenanceSession, err = svc.resolveDocumentSourceEntries(ctx, agent, parsed.documentID, projects)
 		if err != nil || len(provenanceIDs) == 0 {
 			return ReadArchiveResponse{}, domain.ErrNotFound
 		}
@@ -236,23 +287,19 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 	}
 	defer transaction.Rollback()
 	tx := archiveReadTx{
-		Tx: transaction, source: domain.GatewayArchiveSource(), traces: traces,
+		Tx: transaction, source: domain.GatewayArchiveSource(), traces: parsed.traces,
 		contains: strings.ToLower(req.Contains), agentKinds: agentKinds,
 	}
 
 	if anchorType == "" {
-		cursor, err := parseArchiveCursor(cmp.Or(before, after))
-		if err != nil {
-			return ReadArchiveResponse{}, err
-		}
-		return tx.readSessionPage(ctx, projects, sessionID, cursor, before != "", archiveCount(req.Limit, 6, 1, maxArchiveMessagesPerCall))
+		return tx.readSessionPage(ctx, projects, parsed.sessionID, parsed.cursor, parsed.before != "", archiveCount(req.Limit, 6, 1, maxArchiveMessagesPerCall))
 	}
 	byDataset := make(map[string]domain.Project, len(projects))
 	for _, project := range projects {
 		byDataset[domain.CatalogIdentityKey(project.DatasetID)] = project
 	}
 	if anchorType != "document_id" {
-		row, project, err := tx.lookupAnchor(ctx, archiveID, entryID, byDataset)
+		row, project, err := tx.lookupAnchor(ctx, parsed.archiveID, parsed.entryID, byDataset)
 		if err != nil {
 			return ReadArchiveResponse{}, err
 		}

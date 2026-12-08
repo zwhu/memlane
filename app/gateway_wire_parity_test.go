@@ -2698,7 +2698,7 @@ func (wireNativeCapabilityEngine) Health(context.Context) (engine.HealthStatus, 
 			SessionContext: true,
 			CodeSearch:     false,
 			FileSync:       true,
-			SearchModes:    []string{"chunks", "hybrid"},
+			SearchModes:    []string{"chunks"},
 		},
 	}, nil
 }
@@ -2739,7 +2739,7 @@ func TestGatewayWireParityNativeCapabilities(t *testing.T) {
 	apiCaps, err := apiClient.Capabilities(ctx)
 	check(err)
 	if apiCaps.Capabilities.CodeSearch || !apiCaps.Capabilities.FileSync ||
-		!apiCaps.Capabilities.SessionContext || !slices.Equal(apiCaps.Capabilities.SearchModes, []string{"chunks", "hybrid"}) {
+		!apiCaps.Capabilities.SessionContext || !slices.Equal(apiCaps.Capabilities.SearchModes, []string{"chunks"}) {
 		t.Fatalf("api capabilities mismatch: %+v", apiCaps.Capabilities)
 	}
 	var rawCaps map[string]any

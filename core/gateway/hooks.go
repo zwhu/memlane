@@ -789,7 +789,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 			Scopes:              authScopes,
 			Query:               query,
 			Mode:                mode,
-			Limit:               1,
+			Limit:               5,
 			NodeSets:            nodeSets,
 			SessionID:           searchSessionID,
 			StrictHookRelevance: false,

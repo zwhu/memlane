@@ -66,6 +66,9 @@ func isCurrentSessionHit(hit engine.SearchHit, sessionID string) bool {
 	if sid == "" {
 		return false
 	}
+	if strings.TrimSpace(hit.SessionID) == sid {
+		return true
+	}
 	if hit.Metadata != nil {
 		for _, key := range []string{"session_id", "source_session_id"} {
 			if raw, ok := hit.Metadata[key].(string); ok && strings.TrimSpace(raw) == sid {
@@ -110,6 +113,12 @@ func snippetHead(text string, maxRunes int) string {
 }
 
 func isRawTranscriptHit(hit engine.SearchHit) bool {
+	if isRawQAHit(hit) ||
+		strings.EqualFold(strings.TrimSpace(hit.NativeKind), "qa") ||
+		strings.EqualFold(strings.TrimSpace(formatStringField(hit.Metadata, "native_kind")), "qa") ||
+		strings.EqualFold(strings.TrimSpace(formatStringField(hit.Metadata, "kind")), "raw_qa") {
+		return true
+	}
 	if hit.Metadata != nil {
 		if formatFirstNonEmpty(formatStringField(hit.Metadata, "lesson_type"), formatStringField(hit.Metadata, "state_key")) != "" {
 			return false

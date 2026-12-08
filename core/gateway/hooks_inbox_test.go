@@ -757,21 +757,61 @@ func TestL1DualGatedZeroHitNavigationHint(t *testing.T) {
 	searchReqs = nil
 	probeHits = nil
 	out = agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-empty","query":"为什么之前决定放弃 Graph?","channel":"automatic"}`, 200)
-	if out["context"] != "" || len(searchReqs) != 2 || searchReqs[1].Filters.StrictHookRelevance || searchReqs[1].Limit != 1 {
+	if out["context"] != "" || len(searchReqs) != 2 || searchReqs[1].Filters.StrictHookRelevance || searchReqs[1].Limit < 5 {
 		t.Fatalf("empty Gate 2 probe: context=%q reqs=%+v", out["context"], searchReqs)
 	}
 
-	// 3. Historical prompt where only current-session hit exists -> filtered out -> 0 bytes.
+	// 3. Historical prompt where only current-session native hit exists -> filtered by hit.SessionID -> 0 bytes.
 	searchReqs = nil
-	probeHits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "self-hit", Title: "Current", Snippet: "Session ID: s-self\nUser: hi"}}
+	probeHits = []engine.SearchHit{{
+		DatasetID:  "ds",
+		DocumentID: "rawqa:e1",
+		SessionID:  "s-self",
+		SourceType: engine.SearchSourceRawQA,
+		NativeKind: "qa",
+		Title:      "Current Q&A",
+		Snippet:    "## Question\n\n上次排查的根因是什么?\n\n## Answer\n\n还在排查中",
+		Metadata:   map[string]any{"native_kind": "qa"},
+	}}
 	out = agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-self","query":"上次排查的根因是什么?","channel":"automatic"}`, 200)
 	if out["context"] != "" {
-		t.Fatalf("current-session-only probe should stay silent, got %q", out["context"])
+		t.Fatalf("current-session-only native probe should stay silent, got %q", out["context"])
 	}
 
-	// 4. Historical prompt with >=1 external lexical candidate -> concise 1-line hint.
+	// 4. Rank-1 current-session native hit + rank-2 prior-session native hit -> rank-2 survives filter and emits hint.
 	searchReqs = nil
-	probeHits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "mem-hist", Title: "Past decision", Snippet: "Chose FTS5"}}
+	probeHits = []engine.SearchHit{
+		{
+			DatasetID:  "ds",
+			DocumentID: "rawqa:e-curr",
+			SessionID:  "s-curr",
+			SourceType: engine.SearchSourceRawQA,
+			NativeKind: "qa",
+			Title:      "Current Q&A",
+			Snippet:    "## Question\n\n为什么之前决定放弃 Graph?\n\n## Answer\n\n刚问的",
+			Metadata:   map[string]any{"native_kind": "qa"},
+			Score:      9.5,
+		},
+		{
+			DatasetID:  "ds",
+			DocumentID: "rawqa:e-prior",
+			SessionID:  "s-prior",
+			SourceType: engine.SearchSourceRawQA,
+			NativeKind: "qa",
+			Title:      "Prior Q&A",
+			Snippet:    "## Question\n\n为什么决定放弃 Graph?\n\n## Answer\n\n单二进制纯 FTS5 更稳",
+			Metadata:   map[string]any{"native_kind": "qa"},
+			Score:      5.0,
+		},
+	}
+	out = agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-curr","query":"为什么之前决定放弃 Graph?","channel":"automatic"}`, 200)
+	if out["context"] != l1ZeroHitRecallHint || len(out["hits"].([]any)) != 0 || out["event_id"] != "" {
+		t.Fatalf("rank-2 prior-session probe = %+v, want hint %q", out, l1ZeroHitRecallHint)
+	}
+
+	// 5. Historical prompt with >=1 external lexical candidate -> concise 1-line hint.
+	searchReqs = nil
+	probeHits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "mem-hist", SessionID: "s-old", Title: "Past decision", Snippet: "Chose FTS5"}}
 	out = agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-hit","query":"why did we choose FTS5 in an earlier session?","channel":"automatic"}`, 200)
 	if out["context"] != l1ZeroHitRecallHint || len(out["hits"].([]any)) != 0 || out["event_id"] != "" {
 		t.Fatalf("dual-gated hint response = %+v, want hint %q", out, l1ZeroHitRecallHint)

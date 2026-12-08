@@ -17,24 +17,26 @@ import (
 
 type authorizedScope = recall.AuthorizedScope
 
-func (s *Server) scopes(ctx context.Context, agent domain.Agent, selected projectSelector, allowEmpty bool) ([]recall.AuthorizedScope, error) {
+func (s *Server) resolveScopes(ctx context.Context, agent domain.Agent, selected projectSelector, allowEmpty bool) ([]recall.AuthorizedScope, string, error) {
 	unlock := s.lockRegistry()
 	defer unlock()
 	selected = selected.normalized()
 	var projects []domain.Project
+	var projectID string
 	explicit := !selected.empty()
 	if explicit {
 		project, err := selectProject(ctx, s.store, selected)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
+		projectID = project.ID
 		projects = []domain.Project{project}
 	}
 
 	out, err := recall.ResolveScopes(ctx, recall.ResolveInput{
 		Store: s.store, Agent: agent, UserID: recall.AgentUserID(agent), Projects: projects, Explicit: explicit, AllowEmpty: allowEmpty,
 	})
-	return out.Scopes, err
+	return out.Scopes, projectID, err
 }
 
 type RecallObservation struct {
@@ -55,31 +57,34 @@ type recallArgs struct {
 	Limit         int               `json:"limit"`
 }
 
-func (s *Server) burstScopeKey(ctx context.Context, selected projectSelector, allAuthorized bool) string {
-	if allAuthorized {
-		return "all_authorized"
-	}
-	selected = selected.normalized()
-	if selected.empty() {
-		return "anchor"
-	}
-	if project, err := selectProject(ctx, s.store, selected); err == nil && project.ID != "" {
-		return "project:" + project.ID
-	}
-	if selected.ProjectID != "" {
-		return "project:" + selected.ProjectID
-	}
-	return "path:" + selected.ProjectPath
-}
-
 func (s *Server) readArchive(ctx context.Context, agent domain.Agent, req ReadArchiveRequest) (any, error) {
-	scopeKey := s.burstScopeKey(ctx, projectSelector{ProjectID: req.ProjectID, ProjectPath: req.ProjectPath}, req.AllAuthorized)
+	parsed, err := validateReadArchiveRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	unlock := s.lockRegistry()
+	projects, err := authorizedArchiveProjects(ctx, s.store, agent, parsed.projectID, parsed.projectPath)
+	unlock()
+	if err != nil {
+		s.observeUnassociatedWorkspace(ctx, agent, projectSelector{ProjectID: parsed.projectID, ProjectPath: parsed.projectPath}, err, "mcp_read_archive")
+		return nil, err
+	}
+	scopeKey := "anchor"
+	switch {
+	case parsed.hasProject:
+		scopeKey = "project:" + projects[0].ID
+	case req.AllAuthorized:
+		scopeKey = "all_authorized"
+	}
 	if !s.burst.allow(agent.ID, scopeKey) {
 		return map[string]any{
 			"rate_limited": true,
 			"messages":     []ArchiveMessage{},
 			"message":      fmt.Sprintf("Per-turn recall query budget (%d) exhausted; stop querying and answer with gathered evidence.", s.burst.budget()),
 		}, nil
+	}
+	if svc, ok := s.cfg.Archive.(*DefaultArchiveService); ok {
+		return svc.readArchiveAuthorized(ctx, agent, parsed, projects)
 	}
 	return s.cfg.Archive.ReadArchive(ctx, agent, req)
 }
@@ -112,12 +117,15 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs
 		args.Limit = 10
 	}
 	args.Limit = min(args.Limit, 50)
-	scopes, err := s.scopes(ctx, agent, args.projectSelector, false)
+	scopes, projectID, err := s.resolveScopes(ctx, agent, args.projectSelector, false)
 	if err != nil {
 		s.observeUnassociatedWorkspace(ctx, agent, args.projectSelector, err, "mcp_recall")
 		return nil, err
 	}
-	scopeKey := s.burstScopeKey(ctx, args.projectSelector, args.AllAuthorized)
+	scopeKey := "all_authorized"
+	if !args.AllAuthorized {
+		scopeKey = "project:" + projectID
+	}
 	if !s.burst.allow(agent.ID, scopeKey) {
 		return map[string]any{
 			"rate_limited": true,
@@ -187,7 +195,7 @@ func (s *Server) health(ctx context.Context, agent domain.Agent, _ json.RawMessa
 	if err != nil {
 		return nil, err
 	}
-	scopes, err := s.scopes(ctx, agent, projectSelector{}, true)
+	scopes, _, err := s.resolveScopes(ctx, agent, projectSelector{}, true)
 	if err != nil {
 		return nil, err
 	}

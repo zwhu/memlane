@@ -543,6 +543,121 @@ func TestRecallAndReadArchiveBurstGuard(t *testing.T) {
 	}
 }
 
+func TestBurstGuardValidationAuthOrderingAndCap(t *testing.T) {
+	store, eng := fixture(t)
+	configureScopes(t, store)
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	eng.search = func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		return engine.SearchResult{
+			OK:   true,
+			Hits: []engine.SearchHit{{DatasetID: req.Scopes[0].DatasetID, DocumentID: "doc-1", Title: "Note", Snippet: "Body"}},
+		}, nil
+	}
+	archiveStub := archiveReaderFunc(func(_ context.Context, _ domain.Agent, req ReadArchiveRequest) (ReadArchiveResponse, error) {
+		return ReadArchiveResponse{ProjectID: req.ProjectID, AnchorType: "session_id", Messages: []ArchiveMessage{}}, nil
+	})
+	h := newTestServer(t, Config{
+		Store:   store,
+		Engine:  eng,
+		Archive: archiveStub,
+		Now:     func() time.Time { return now },
+	})
+
+	// 1. Exhaust project "write" bucket.
+	for i := range 6 {
+		data, msg := callTool(t, h, "recall", `{"project_id":"write","query":"auth"}`)
+		if msg != "" || decodeTestJSON[map[string]any](t, data)["rate_limited"] == true {
+			t.Fatalf("warmup recall %d failed: data=%s msg=%s", i+1, data, msg)
+		}
+	}
+	// While exhausted, invalid read_archive args must still return -32602 (never rate_limited).
+	for i, badArgs := range []string{
+		`{}`,
+		`{"project_id":"write"}`,
+		`{"project_id":"write","all_authorized":true,"session_id":"s1"}`,
+		`{"project_id":"write","session_id":"s1","include_traces":"bogus"}`,
+		`{"project_id":"write","archive_id":"not-a-number"}`,
+	} {
+		reply := rpc(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"read_archive","arguments":%s}}`, 100+i, badArgs))
+		if reply.Error == nil || reply.Error.Code != -32602 {
+			t.Fatalf("exhausted invalid read_archive %s: reply=%+v, want -32602", badArgs, reply)
+		}
+	}
+	// While exhausted, forbidden or protected project read_archive must still return Access denied.
+	for _, deniedArgs := range []string{
+		`{"project_id":"none","session_id":"s1"}`,
+		`{"project_id":"protected","session_id":"s1"}`,
+	} {
+		if _, msg := callTool(t, h, "read_archive", deniedArgs); msg != "Access denied" {
+			t.Fatalf("exhausted denied read_archive %s: msg=%q, want Access denied", deniedArgs, msg)
+		}
+	}
+
+	// 2. Invalid read_archive / recall calls and forbidden calls on project "read" must not burn its burst quota.
+	for i, badArgs := range []string{
+		`{"project_id":"read"}`,
+		`{"project_id":"read","all_authorized":true,"session_id":"s1"}`,
+	} {
+		reply := rpc(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"read_archive","arguments":%s}}`, 200+i, badArgs))
+		if reply.Error == nil || reply.Error.Code != -32602 {
+			t.Fatalf("invalid read_archive %s: reply=%+v, want -32602", badArgs, reply)
+		}
+	}
+	for i, badRecall := range []string{
+		`{"project_id":"read","query":""}`,
+		`{"project_id":"read","all_authorized":true,"query":"auth"}`,
+	} {
+		reply := rpc(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"recall","arguments":%s}}`, 210+i, badRecall))
+		if reply.Error == nil || reply.Error.Code != -32602 {
+			t.Fatalf("invalid recall %s: reply=%+v, want -32602", badRecall, reply)
+		}
+	}
+	for i := range 6 {
+		data, msg := callTool(t, h, "read_archive", `{"project_id":"read","session_id":"s1"}`)
+		if msg != "" || decodeTestJSON[map[string]any](t, data)["rate_limited"] == true {
+			t.Fatalf("valid read_archive %d on fresh project 'read' should not be rate-limited: data=%s msg=%s", i+1, data, msg)
+		}
+	}
+
+	// 3. burstGuard strictly caps map size at maxBurstBuckets under >maxBurstBuckets fresh keys within the same second.
+	tick := now
+	g := newBurstGuard(6, 10*time.Second, func() time.Time { return tick })
+	for i := range maxBurstBuckets + 250 {
+		tick = now.Add(time.Duration(i) * time.Nanosecond)
+		if !g.allow("agent-1", fmt.Sprintf("project:%d", i)) {
+			t.Fatalf("fresh key %d should be allowed", i)
+		}
+		if len(g.buckets) > maxBurstBuckets {
+			t.Fatalf("bucket count %d exceeded maxBurstBuckets (%d) at iteration %d", len(g.buckets), maxBurstBuckets, i)
+		}
+	}
+	if len(g.buckets) != maxBurstBuckets {
+		t.Fatalf("final bucket count = %d, want %d", len(g.buckets), maxBurstBuckets)
+	}
+	// Oldest keys must have been evicted while the newest keys remain.
+	if _, exists := g.buckets[burstKey{agentID: "agent-1", scopeKey: "project:0"}]; exists {
+		t.Fatal("expected oldest bucket project:0 to be evicted")
+	}
+	if _, exists := g.buckets[burstKey{agentID: "agent-1", scopeKey: fmt.Sprintf("project:%d", maxBurstBuckets+249)}]; !exists {
+		t.Fatal("expected newest bucket to remain")
+	}
+
+	// 4. recall tool description matches read_archive input schema (singular entry_id + document_id).
+	listReply := rpc(t, h, `{"jsonrpc":"2.0","id":300,"method":"tools/list"}`)
+	listResult := decodeTestJSON[struct {
+		Tools []toolDefinition `json:"tools"`
+	}](t, listReply.Result)
+	for _, tool := range listResult.Tools {
+		if tool.Name == "recall" {
+			if !strings.Contains(tool.Description, "session_id, document_id, or entry_id") ||
+				strings.Contains(tool.Description, "session_id or entry_ids") {
+				t.Fatalf("unexpected recall tool description: %s", tool.Description)
+			}
+		}
+	}
+}
+
 type archiveReaderFunc func(context.Context, domain.Agent, ReadArchiveRequest) (ReadArchiveResponse, error)
 
 func (f archiveReaderFunc) ReadArchive(ctx context.Context, agent domain.Agent, req ReadArchiveRequest) (ReadArchiveResponse, error) {

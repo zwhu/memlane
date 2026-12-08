@@ -544,6 +544,76 @@ func TestFormatContextProvenanceAndSupersededNote(t *testing.T) {
 	}
 }
 
+func TestNativeSearchHitSessionFilterAndRawTranscriptClassification(t *testing.T) {
+	currRaw := engine.SearchHit{
+		DatasetID:  "ds-p",
+		DocumentID: "rawqa:e1",
+		SessionID:  "s-curr",
+		SourceType: engine.SearchSourceRawQA,
+		NativeKind: "qa",
+		Title:      "Current Q&A",
+		Snippet:    "## Question\n\nWhy did build fail?\n\n## Answer\n\nMissing flag",
+		Metadata:   map[string]any{"native_kind": "qa"},
+	}
+	priorRaw := engine.SearchHit{
+		DatasetID:  "ds-p",
+		DocumentID: "rawqa:e2",
+		SessionID:  "s-prior",
+		SourceType: engine.SearchSourceRawQA,
+		NativeKind: "qa",
+		Title:      "Prior Q&A",
+		Snippet:    "## Question\n\nWhich DB engine?\n\n## Answer\n\nSQLite FTS5",
+		Metadata:   map[string]any{"native_kind": "qa"},
+	}
+	currMem := engine.SearchHit{
+		DatasetID:  "ds-p",
+		DocumentID: "mem-curr",
+		SessionID:  "s-curr",
+		SourceType: engine.SearchSourceMemory,
+		NativeKind: "memory",
+		Title:      "Current Memory",
+		Snippet:    "In-session memory without Session ID line",
+		Metadata:   map[string]any{"native_kind": "memory"},
+	}
+	priorMem := engine.SearchHit{
+		DatasetID:  "ds-p",
+		DocumentID: "mem-prior",
+		SessionID:  "s-prior",
+		SourceType: engine.SearchSourceMemory,
+		NativeKind: "memory",
+		Title:      "Prior Memory",
+		Snippet:    "FTS5 single binary decision",
+		Metadata:   map[string]any{"native_kind": "memory"},
+	}
+
+	// 1. Ordinary FilterCurrentSessionHits filters native hits by hit.SessionID without needing "Session ID:" in Snippet.
+	filtered := FilterCurrentSessionHits([]engine.SearchHit{currRaw, priorRaw, currMem, priorMem}, "s-curr", "")
+	requireHitIDs(t, filtered, []string{"rawqa:e2", "mem-prior"})
+
+	// 2. FormatContext places native rawqa hits under "## Project Transcripts", not "## Project Memories".
+	rendered := FormatContext([]engine.SearchHit{priorMem, priorRaw}, FormatOptions{
+		SessionID: "s-curr",
+		Channel:   "explicit",
+	})
+	memIdx := strings.Index(rendered, "## Project Memories")
+	trIdx := strings.Index(rendered, "## Project Transcripts")
+	rawIdx := strings.Index(rendered, "[rawqa:e2 | session:s-prior]")
+	priorMemIdx := strings.Index(rendered, "[mem:mem-prior | session:s-prior]")
+	if memIdx < 0 || trIdx < 0 || priorMemIdx < memIdx || priorMemIdx > trIdx || rawIdx < trIdx {
+		t.Fatalf("expected native rawqa under Project Transcripts and memory under Project Memories:\n%s", rendered)
+	}
+
+	// 3. Compaction restore suppresses current-session native rawqa while keeping current-session memory and prior rawqa.
+	compactFiltered := FilterHitsForSession(
+		[]engine.SearchHit{currRaw, priorRaw, currMem, priorMem},
+		"s-curr",
+		"compact_restore",
+		true,
+		nil,
+	)
+	requireHitIDs(t, compactFiltered, []string{"rawqa:e2", "mem-curr", "mem-prior"})
+}
+
 func TestRawQACrowdingOutQuotaReservation(t *testing.T) {
 	const ds = "ds-p"
 	var observedFetchLimit int

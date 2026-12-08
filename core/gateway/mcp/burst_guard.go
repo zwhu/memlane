@@ -57,17 +57,29 @@ func (g *burstGuard) allow(agentID, scopeKey string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if len(g.buckets) > maxBurstBuckets {
-		staleCutoff := now.Add(-time.Duration(g.capacity) * g.refill * 2)
-		for k, b := range g.buckets {
-			if b.lastRefill.Before(staleCutoff) {
-				delete(g.buckets, k)
-			}
-		}
-	}
-
 	b, ok := g.buckets[key]
 	if !ok {
+		if len(g.buckets) >= maxBurstBuckets {
+			staleCutoff := now.Add(-time.Duration(g.capacity) * g.refill * 2)
+			for k, bucket := range g.buckets {
+				if bucket.lastRefill.Before(staleCutoff) {
+					delete(g.buckets, k)
+				}
+			}
+			for len(g.buckets) >= maxBurstBuckets {
+				var oldestKey burstKey
+				var oldestTime time.Time
+				first := true
+				for k, bucket := range g.buckets {
+					if first || bucket.lastRefill.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = bucket.lastRefill
+						first = false
+					}
+				}
+				delete(g.buckets, oldestKey)
+			}
+		}
 		g.buckets[key] = &tokenBucket{
 			tokens:     float64(g.capacity - 1),
 			lastRefill: now,
