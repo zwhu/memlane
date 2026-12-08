@@ -728,6 +728,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		}
 	}
 	suppressCurrentSessionRaw := attachRecentArchive || includeSessionCtx
+	started := time.Now()
 	out, err := recall.Execute(searchCtx, recall.SearchOptions{
 		Engine:                s.cfg.Engine,
 		Scopes:                authScopes,
@@ -744,6 +745,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 			return recall.FilterHitsForSession(raw, req.SessionID, req.Purpose, suppressCurrentSessionRaw, suppressedEntryIDs)
 		},
 	})
+	logSlowOrTimedOutSearch("hook_recall", mode, len(authScopes), started, err)
 	if writeEngineError(w, err) {
 		return
 	}

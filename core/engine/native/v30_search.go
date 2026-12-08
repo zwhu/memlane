@@ -182,6 +182,25 @@ func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out 
 WITH matches AS MATERIALIZED (
  SELECT c.*, -bm25(search_fts) AS relevance FROM search_fts JOIN search_chunks c ON c.chunk_rowid=search_fts.rowid
  WHERE search_fts MATCH ? AND c.dataset_id=? AND c.lifecycle_state IN ('active','stale')
+), matched_edges AS MATERIALIZED (
+ SELECT DISTINCT edge_id AS id FROM matches WHERE edge_id IS NOT NULL
+), matched_memories AS MATERIALIZED (
+ SELECT DISTINCT memory_id AS id FROM matches WHERE memory_id IS NOT NULL
+), anchor_edges AS MATERIALIZED (
+ SELECT DISTINCT anchor.src_id, anchor.dst_id
+ FROM graph_edges anchor
+ CROSS JOIN json_each(anchor.sources_json) evidence
+ CROSS JOIN memories seed
+ WHERE ?<>'chunks' AND anchor.dataset_id=? AND anchor.superseded_by IS NULL
+ AND seed.dataset_id=anchor.dataset_id AND seed.id=json_extract(evidence.value,'$.document_id')
+ AND seed.content_hash=json_extract(evidence.value,'$.content_hash') AND seed.lifecycle_state IN ('active','stale')
+ AND (anchor.id IN (SELECT id FROM matched_edges) OR seed.id IN (SELECT id FROM matched_memories))
+), seed_entities AS MATERIALIZED (
+ SELECT DISTINCT entity_id AS id FROM matches WHERE entity_id IS NOT NULL
+ UNION
+ SELECT src_id FROM anchor_edges
+ UNION
+ SELECT dst_id FROM anchor_edges
 ), candidates AS (
  SELECT m.id,m.kind,c.title,c.content,m.lifecycle_state,m.session_id,m.meta_json,(1.0 + c.relevance) * `+anchorAdoptionPrior+` AS score, true AS direct_match,`+memorySourcesSQL+` AS sources,`+directCoverage+`
  FROM matches c JOIN memories m ON m.id=c.memory_id
@@ -192,16 +211,9 @@ WITH matches AS MATERIALIZED (
  WHERE q.kind='capture_qa' AND q.archive_state='available' AND q.delivery_purpose='qa' AND q.extract_result_unknown=0 AND coalesce(json_extract(q.meta_json,'$.session_end_result_unknown'),0)=0 AND q.entry_id<>'' AND (?='' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''),q.user_id)=?) AND ?<>'graph'
  UNION ALL
  SELECT m.id,m.kind,m.title,e.fact_text,m.lifecycle_state,m.session_id,m.meta_json,0.5,false,`+memorySourcesSQL+`,`+noCoverage+`
- FROM graph_edges e JOIN json_each(e.sources_json) source JOIN memories m ON `+liveGraphSourceSQL+`
- WHERE e.dataset_id=? AND e.superseded_by IS NULL AND ?<>'chunks' AND EXISTS (
- SELECT 1 FROM matches c WHERE c.edge_id=e.id OR c.entity_id IN (e.src_id,e.dst_id) OR
- EXISTS (
- SELECT 1 FROM graph_edges anchor JOIN json_each(anchor.sources_json) evidence
- JOIN memories seed ON seed.id=json_extract(evidence.value,'$.document_id') AND seed.dataset_id=e.dataset_id
- AND seed.content_hash=json_extract(evidence.value,'$.content_hash') AND seed.lifecycle_state IN ('active','stale')
- WHERE anchor.dataset_id=e.dataset_id AND anchor.superseded_by IS NULL AND (c.edge_id=anchor.id OR c.memory_id=seed.id)
- AND (anchor.src_id IN (e.src_id,e.dst_id) OR anchor.dst_id IN (e.src_id,e.dst_id))
- ))
+ FROM graph_edges e CROSS JOIN json_each(e.sources_json) source CROSS JOIN memories m
+ WHERE ?<>'chunks' AND e.dataset_id=? AND e.superseded_by IS NULL AND `+liveGraphSourceSQL+`
+ AND (e.id IN (SELECT id FROM matched_edges) OR e.src_id IN (SELECT id FROM seed_entities) OR e.dst_id IN (SELECT id FROM seed_entities))
 )
 SELECT id,kind,title,content,score*CASE lifecycle_state WHEN 'stale' THEN 0.75 ELSE 1 END,direct_match,session_id,sources,cov_exact,cov_words,cov_title,cov_synonyms
 FROM candidates WHERE (?='' OR session_id=?)
@@ -209,7 +221,7 @@ AND (coalesce(json_array_length(?),0)=0 OR kind IN (SELECT value FROM json_each(
 AND (coalesce(json_array_length(?),0)=0 OR EXISTS (
  SELECT 1 FROM (SELECT 1) WHERE 1=1 `+recallNodeSets+`
 ))
-ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.UserID, scope.UserID, req.Mode, scope.DatasetID, req.Mode,
+ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.DatasetID, req.Mode, scope.UserID, scope.UserID, req.Mode, req.Mode, scope.DatasetID,
 				session, session, kinds, kinds, tags, tags)
 			if err != nil {
 				return err
@@ -274,7 +286,7 @@ func (e *Engine) Graph(ctx context.Context, req engine.GraphRequest) (out engine
 		rows, err := tx.QueryContext(ctx, `SELECT e.id,e.src_id,e.dst_id,e.rel,e.fact_text,a.name,a.entity_type,b.name,b.entity_type
 FROM graph_edges e JOIN graph_entities a ON a.dataset_id=e.dataset_id AND a.id=e.src_id JOIN graph_entities b ON b.dataset_id=e.dataset_id AND b.id=e.dst_id
 WHERE e.dataset_id=? AND e.superseded_by IS NULL AND (?='' OR instr(lower(a.name||' '||b.name||' '||e.fact_text),lower(?))>0)
-AND EXISTS (SELECT 1 FROM json_each(e.sources_json) source JOIN memories m ON `+liveGraphSourceSQL+`) ORDER BY e.seq LIMIT 2000`, req.Scope.DatasetID, req.Filter, req.Filter)
+AND EXISTS (SELECT 1 FROM json_each(e.sources_json) source CROSS JOIN memories m WHERE `+liveGraphSourceSQL+`) ORDER BY e.seq LIMIT 2000`, req.Scope.DatasetID, req.Filter, req.Filter)
 		if err != nil {
 			return err
 		}

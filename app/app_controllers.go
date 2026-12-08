@@ -267,7 +267,9 @@ func desktopProject(p shell.ProjectRef) Project {
 	return Project{ID: p.ID, Name: p.Name, Dataset: p.DatasetID, Path: p.Path}
 }
 func newAppAPIClient(control ProjectControlClient) (*api.Client, error) {
-	return api.NewClient(api.Config{BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile, HTTPClient: control.HTTP})
+	// Keep HTTP client timeout above gateway's 15s SearchTimeout so structured
+	// 504 engine_timeout responses reach the UI instead of racing Client.Timeout.
+	return api.NewClient(api.Config{BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile, HTTPClient: control.HTTP, Timeout: 25 * time.Second})
 }
 func newControlAPIClient(control ProjectControlClient) (*api.Client, error) {
 	return api.NewControlClient(control.Config.URL, control.Config.ManagementTokenFile, control.HTTP)

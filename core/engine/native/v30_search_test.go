@@ -190,3 +190,151 @@ func hitScore(hits []engine.SearchHit, id string) float64 {
 	}
 	return 0
 }
+
+// Regression test for graph-expansion nested-loop blowup: querying a high-frequency
+// token (e.g. "gemma-2" expanding to "2") across hundreds of memories and edges must
+// preserve exact 1-hop graph expansion semantics while staying fast (millisecond-scale).
+func TestV30SearchGraphExpansionEquivalenceAndScale(t *testing.T) {
+	e, db := openV30Test(t, nil)
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "d"}
+
+	ingestDoc := func(content string) (id, hash string) {
+		t.Helper()
+		res, err := e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: content})
+		must(t, err)
+		must(t, db.QueryRowContext(ctx, `SELECT content_hash FROM memories WHERE id=?`, res.DocumentID).Scan(&hash))
+		return res.DocumentID, hash
+	}
+
+	// Seed memories covering every graph expansion path:
+	// - seedDoc matches "gemma-2" directly and backs anchorEdge (entA -> entB)
+	// - hopDoc has no match for "gemma-2", only connected via hopEdge (entB -> entC)
+	// - entMatchDoc has no match for "gemma-2", backed by entMatchEdge touching entity named "gemma-2"
+	// - deadDoc backs a superseded edge that must never appear
+	seedID, seedHash := ingestDoc("gemma-2 quantization rollout step 2")
+	hopID, hopHash := ingestDoc("unmatched neighbor memory about tensor offload")
+	entMatchID, entMatchHash := ingestDoc("unmatched entity-linked memory about cache warmup")
+	deadID, deadHash := ingestDoc("unmatched superseded memory about legacy config")
+
+	// Bulk filler memories matching "2" + bulk edges to reproduce the real-world scale
+	// that caused >15s timeout before the CTE + CROSS JOIN rewrite.
+	type docRef struct{ id, hash string }
+	fillers := make([]docRef, 0, 220)
+	for i := range 220 {
+		id, hash := ingestDoc(fmt.Sprintf("release checklist item %d phase 2 verification notes", i))
+		fillers = append(fillers, docRef{id: id, hash: hash})
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	must(t, err)
+	defer tx.Rollback()
+	repo := GraphEdgeRepo{}
+	ent := func(name string) string {
+		id, err := repo.upsertEntityTx(ctx, tx, scope.DatasetID, entityOutput{Name: name, Type: "Concept"})
+		must(t, err)
+		return id
+	}
+	entA := ent("AlphaNode")
+	entB := ent("BetaHub")
+	entC := ent("GammaLeaf")
+	entGemma := ent("gemma-2")
+	entWarmup := ent("WarmupTarget")
+
+	for _, edge := range []GraphEdgeRecord{
+		{ID: "edge-anchor", DatasetID: scope.DatasetID, SourceID: entA, TargetID: entB, Relation: "uses", Fact: "AlphaNode uses BetaHub", Sources: []GraphSource{{DocumentID: seedID, ContentHash: seedHash}}},
+		{ID: "edge-hop", DatasetID: scope.DatasetID, SourceID: entB, TargetID: entC, Relation: "feeds", Fact: "BetaHub feeds GammaLeaf", Sources: []GraphSource{{DocumentID: hopID, ContentHash: hopHash}}},
+		{ID: "edge-ent", DatasetID: scope.DatasetID, SourceID: entGemma, TargetID: entWarmup, Relation: "needs", Fact: "gemma-2 needs WarmupTarget", Sources: []GraphSource{{DocumentID: entMatchID, ContentHash: entMatchHash}}},
+		{ID: "edge-dead", DatasetID: scope.DatasetID, SourceID: entB, TargetID: entWarmup, Relation: "old", Fact: "Superseded edge fact", Sources: []GraphSource{{DocumentID: deadID, ContentHash: deadHash}}},
+	} {
+		must(t, repo.UpsertEdgeSourcesTx(ctx, tx, edge))
+	}
+	must(t, testError(tx.ExecContext(ctx, `UPDATE graph_edges SET superseded_by='edge-hop' WHERE id='edge-dead'`)))
+	// Add 140 unrelated edges across filler nodes to amplify join cost.
+	for i := range 140 {
+		src := ent(fmt.Sprintf("FillerSrc%d", i))
+		dst := ent(fmt.Sprintf("FillerDst%d", i))
+		doc := fillers[i%len(fillers)]
+		must(t, repo.UpsertEdgeSourcesTx(ctx, tx, GraphEdgeRecord{
+			ID:        fmt.Sprintf("edge-filler-%d", i),
+			DatasetID: scope.DatasetID,
+			SourceID:  src,
+			TargetID:  dst,
+			Relation:  "links",
+			Fact:      fmt.Sprintf("FillerSrc%d links FillerDst%d", i, i),
+			Sources:   []GraphSource{{DocumentID: doc.id, ContentHash: doc.hash}},
+		}))
+	}
+	must(t, tx.Commit())
+
+	started := time.Now()
+	out, err := e.Search(ctx, engine.SearchRequest{
+		Scopes: []engine.Scope{scope},
+		Query:  "gemma-2",
+		Mode:   engine.SearchModeHybrid,
+		Limit:  300,
+	})
+	elapsed := time.Since(started)
+	must(t, err)
+	if elapsed > 2*time.Second {
+		t.Fatalf("hybrid search for high-frequency query took %v, want <2s", elapsed)
+	}
+	byID := map[string]engine.SearchHit{}
+	for _, h := range out.Hits {
+		byID[h.DocumentID] = h
+	}
+	if _, ok := byID[seedID]; !ok {
+		t.Fatalf("direct seed memory missing from hits")
+	}
+	if _, ok := byID[hopID]; !ok {
+		t.Fatalf("1-hop graph-expanded neighbor memory missing from hits")
+	}
+	if _, ok := byID[entMatchID]; !ok {
+		t.Fatalf("entity-matched graph memory missing from hits")
+	}
+	if _, ok := byID[deadID]; ok {
+		t.Fatalf("superseded edge memory must not appear in hits")
+	}
+	if out.GraphContext == nil {
+		t.Fatalf("expected GraphContext in hybrid mode")
+	}
+	var facts []string
+	for _, f := range out.GraphContext.Facts {
+		facts = append(facts, f.Text)
+	}
+	if !slices.Contains(facts, "BetaHub feeds GammaLeaf") {
+		t.Fatalf("expected 1-hop graph fact in GraphContext, got %d facts", len(facts))
+	}
+	if slices.Contains(facts, "Superseded edge fact") {
+		t.Fatalf("superseded edge fact leaked into GraphContext")
+	}
+
+	// Chunks mode must skip graph expansion completely.
+	chunksOut, err := e.Search(ctx, engine.SearchRequest{
+		Scopes: []engine.Scope{scope},
+		Query:  "gemma-2",
+		Mode:   engine.SearchModeChunks,
+		Limit:  300,
+	})
+	must(t, err)
+	for _, h := range chunksOut.Hits {
+		if h.DocumentID == hopID || h.DocumentID == entMatchID {
+			t.Fatalf("chunks mode must not return graph-only hit %s", h.DocumentID)
+		}
+	}
+
+	// Graph() must also return active live edges and exclude superseded edges quickly.
+	graphStarted := time.Now()
+	graphOut, err := e.Graph(ctx, engine.GraphRequest{Scope: scope})
+	must(t, err)
+	if time.Since(graphStarted) > 2*time.Second {
+		t.Fatalf("Graph() took %v, want <2s", time.Since(graphStarted))
+	}
+	var edgeIDs []string
+	for _, edge := range graphOut.Edges {
+		edgeIDs = append(edgeIDs, edge.ID)
+	}
+	if !slices.Contains(edgeIDs, "edge-hop") || slices.Contains(edgeIDs, "edge-dead") {
+		t.Fatalf("unexpected Graph() edges: has edge-hop=%v has edge-dead=%v", slices.Contains(edgeIDs, "edge-hop"), slices.Contains(edgeIDs, "edge-dead"))
+	}
+}

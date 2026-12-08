@@ -2,9 +2,14 @@ package search
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/zwhu/memlane/app/api"
 )
@@ -44,12 +49,79 @@ func (c *Controller) APIFetcher(scope string) Fetcher {
 		}
 		p.Loaded = p.Err == nil
 		if p.Err != nil {
-			p.Message = "搜索失败：" + p.Err.Error()
-			if query == "" {
-				p.Message = "最近内容读取失败：" + p.Err.Error()
+			p.Message = formatSearchError(query, p.Err)
+		}
+	}
+}
+
+func formatSearchError(query string, err error) string {
+	if err == nil {
+		return ""
+	}
+	recent := strings.TrimSpace(query) == ""
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		if mapped := api.ControlUserError(err); mapped != "" && mapped != err.Error() {
+			if recent {
+				return "最近内容读取失败：" + mapped
+			}
+			return "搜索失败：" + mapped
+		}
+		switch {
+		case apiErr.Status == http.StatusGatewayTimeout || apiErr.Code == "engine_timeout":
+			if recent {
+				return "最近内容读取超时，本地记忆服务响应较慢，请稍后重试"
+			}
+			return "搜索超时，本地记忆服务响应较慢，请稍后重试"
+		case apiErr.Status == http.StatusServiceUnavailable || apiErr.Code == "engine_unavailable":
+			if recent {
+				return "记忆引擎暂不可用，暂时无法读取最近内容"
+			}
+			return "记忆引擎暂不可用，请稍后重试"
+		case apiErr.Status == http.StatusBadRequest:
+			if !recent {
+				return "搜索条件无效，请缩短关键词后重试"
 			}
 		}
 	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		if recent {
+			return "最近内容读取超时，本地记忆服务响应较慢，请稍后重试"
+		}
+		return "搜索超时，本地记忆服务响应较慢，请稍后重试"
+	}
+	var opErr *net.OpError
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.As(err, &opErr) {
+		if recent {
+			return "无法连接本地记忆服务，暂时无法读取最近内容"
+		}
+		return "无法连接本地记忆服务，请检查服务状态后重试"
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if recent {
+			return "最近内容读取失败，连接本地服务异常，请重试"
+		}
+		return "搜索失败，连接本地服务异常，请重试"
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timed out") || strings.Contains(lower, "engine_timeout"):
+		if recent {
+			return "最近内容读取超时，本地记忆服务响应较慢，请稍后重试"
+		}
+		return "搜索超时，本地记忆服务响应较慢，请稍后重试"
+	case strings.Contains(lower, "connection refused"):
+		if recent {
+			return "无法连接本地记忆服务，暂时无法读取最近内容"
+		}
+		return "无法连接本地记忆服务，请检查服务状态后重试"
+	}
+	if recent {
+		return "最近内容读取失败：" + err.Error()
+	}
+	return "搜索失败：" + err.Error()
 }
 
 func readAPIResults(ctx context.Context, client Searcher, request api.SearchRequest, query string, allowed map[string]bool) ([]Item, error) {

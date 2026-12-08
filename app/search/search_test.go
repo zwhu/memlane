@@ -3,12 +3,15 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -298,6 +301,87 @@ func TestMapCatalogItemKindNormalizationAndMachineNameFiltering(t *testing.T) {
 	reqf(t, byID["sem-1"].Title == "", "semantic hit leaked machine name: %+v", byID["sem-1"])
 	if title, _ := resultText(byID["sem-1"], "WAL"); title != "WAL checkpoint tuning" {
 		t.Fatalf("semantic hit fallback did not use snippet: %q", title)
+	}
+}
+
+func TestFormatSearchErrorHumanizedMessages(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		err   error
+		want  string
+	}{
+		{
+			name:  "api gateway timeout",
+			query: "gemma-2",
+			err:   &api.APIError{Status: http.StatusGatewayTimeout, Code: "engine_timeout", Message: "engine request timed out", Endpoint: "/api/search"},
+			want:  "搜索超时，本地记忆服务响应较慢，请稍后重试",
+		},
+		{
+			name:  "recent api gateway timeout",
+			query: "",
+			err:   &api.APIError{Status: http.StatusGatewayTimeout, Code: "engine_timeout", Message: "engine request timed out", Endpoint: "/api/search/recent"},
+			want:  "最近内容读取超时，本地记忆服务响应较慢，请稍后重试",
+		},
+		{
+			name:  "client timeout wrapped in url.Error hides loopback URL",
+			query: "gemma-2",
+			err:   &url.Error{Op: "Post", URL: "http://127.0.0.1:61997/api/search", Err: context.DeadlineExceeded},
+			want:  "搜索超时，本地记忆服务响应较慢，请稍后重试",
+		},
+		{
+			name:  "engine unavailable",
+			query: "gemma-2",
+			err:   &api.APIError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: "engine unavailable", Endpoint: "/api/search"},
+			want:  "记忆引擎暂不可用，请稍后重试",
+		},
+		{
+			name:  "connection refused hides raw dial error",
+			query: "gemma-2",
+			err:   &url.Error{Op: "Post", URL: "http://127.0.0.1:61997/api/search", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}},
+			want:  "无法连接本地记忆服务，请检查服务状态后重试",
+		},
+		{
+			name:  "unknown transport url.Error never leaks loopback URL",
+			query: "gemma-2",
+			err:   &url.Error{Op: "Post", URL: "http://127.0.0.1:61997/api/search", Err: errors.New("unexpected EOF")},
+			want:  "搜索失败，连接本地服务异常，请重试",
+		},
+		{
+			name:  "mapped control error",
+			query: "gemma-2",
+			err:   &api.APIError{Status: http.StatusServiceUnavailable, Code: "catalog_index_rebuilding", Message: "rebuilding", Endpoint: "/api/search"},
+			want:  "搜索失败：索引正在构建中，请稍候刷新",
+		},
+		{
+			name:  "invalid query bad request",
+			query: strings.Repeat("x", 300),
+			err:   &api.APIError{Status: http.StatusBadRequest, Code: "invalid_argument", Message: "invalid argument", Endpoint: "/api/search"},
+			want:  "搜索条件无效，请缩短关键词后重试",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatSearchError(tc.query, tc.err)
+			if got != tc.want {
+				t.Fatalf("formatSearchError(%q, %v) = %q, want %q", tc.query, tc.err, got, tc.want)
+			}
+			if strings.Contains(got, "127.0.0.1") || strings.Contains(got, "Client.Timeout") || strings.Contains(got, "http://") {
+				t.Fatalf("formatSearchError leaked raw transport details: %q", got)
+			}
+		})
+	}
+
+	// End-to-end APIFetcher verification against a 504 engine_timeout response.
+	client := searchAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusGatewayTimeout)
+		fmt.Fprint(w, `{"error":"engine_timeout","message":"engine request timed out"}`)
+	}))
+	c := New(Deps{Client: client, Catalog: searchProjects})
+	var pub Publication
+	c.APIFetcher("p")(context.Background(), "gemma-2", func(p Publication) { pub = p })
+	if pub.Loaded || pub.Message != "搜索超时，本地记忆服务响应较慢，请稍后重试" {
+		t.Fatalf("APIFetcher 504 publication = %+v", pub)
 	}
 }
 

@@ -324,6 +324,18 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ttSr := ui.NewTester(sr.View, 1200, 820)
 		save("search", ttSr, dark)
 
+		srErr := projectUIFixture()
+		srErr.SetAppearancePreferenceForTest(dark)
+		srErr.OpenSearch()
+		srErr.searchUI.Query = "gemma-2"
+		srErr.searchUI.Rows = nil
+		srErr.searchUI.Loaded = false
+		srErr.searchUI.Loading = false
+		srErr.searchUI.Submitted = srErr.searchSignature()
+		srErr.searchUI.Error = "搜索超时，本地记忆服务响应较慢，请稍后重试"
+		ttSrErr := ui.NewTester(srErr.View, 1200, 820)
+		save("search-error", ttSrErr, dark)
+
 		// 6. Tray flyout
 		tr := settingsFixture()
 		tr.SetAppearancePreferenceForTest(dark)

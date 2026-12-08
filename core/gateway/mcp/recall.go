@@ -3,8 +3,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
@@ -89,6 +91,7 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs
 	}
 
 	searchCtx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
+	started := time.Now()
 	out, err := recall.Execute(searchCtx, recall.SearchOptions{
 		Engine:  s.cfg.Engine,
 		Scopes:  scopes,
@@ -99,6 +102,16 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs
 		Kind:    args.Kind,
 	})
 	cancel()
+	if elapsed := time.Since(started); errors.Is(err, context.DeadlineExceeded) || elapsed >= 2*time.Second {
+		reason := "slow_search"
+		if errors.Is(err, context.DeadlineExceeded) {
+			reason = "engine_timeout"
+		} else if errors.Is(err, context.Canceled) {
+			reason = "client_canceled"
+		}
+		log.Printf("gateway search diagnostic endpoint=mcp_recall mode=%s scopes=%d elapsed_ms=%d reason=%s",
+			mode, len(scopes), elapsed.Milliseconds(), reason)
+	}
 	if err != nil {
 		return nil, err
 	}

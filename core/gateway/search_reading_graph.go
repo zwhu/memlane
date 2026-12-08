@@ -4,14 +4,40 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 )
+
+const slowSearchLogThreshold = 2 * time.Second
+
+func logSlowOrTimedOutSearch(endpoint string, mode engine.SearchMode, scopeCount int, started time.Time, err error) {
+	elapsed := time.Since(started)
+	reason := ""
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		reason = "engine_timeout"
+	case errors.Is(err, context.Canceled) && elapsed >= slowSearchLogThreshold:
+		reason = "client_canceled"
+	case elapsed >= slowSearchLogThreshold:
+		reason = "slow_search"
+	default:
+		return
+	}
+	modeLabel := string(mode)
+	if modeLabel == "" {
+		modeLabel = "default"
+	}
+	log.Printf("gateway search diagnostic endpoint=%s mode=%s scopes=%d elapsed_ms=%d reason=%s",
+		endpoint, modeLabel, scopeCount, elapsed.Milliseconds(), reason)
+}
 
 type searchInput struct {
 	Query     string `json:"q"`
@@ -89,11 +115,13 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		}
 		searchCtx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
 		defer cancel()
+		started := time.Now()
 		res, err := s.cfg.Engine.Search(searchCtx, engine.SearchRequest{Scopes: scopes, Query: in.Query, Limit: engineLimit,
 			Filters: engine.SearchFilters{Limit: engineLimit}})
 		if err == nil {
 			err = searchCtx.Err()
 		}
+		logSlowOrTimedOutSearch("api_search", "", len(scopes), started, err)
 		if err == nil && !res.OK {
 			err = engine.ErrUnavailable
 		}
