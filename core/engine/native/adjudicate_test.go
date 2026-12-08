@@ -737,45 +737,85 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 		must(t, e.VerifySearchIndexIntegrity(ctx))
 	})
 
-	t.Run("omitted_draft_keeps_existing_db_state_key", func(t *testing.T) {
-		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
-			switch req.SchemaName {
-			case "CodingDistill":
-				return `{"lessons":[
-					{"title":"Build flag note","statement":"Always pass -count=1 for native tests","why_learned":"No stale cache","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["native tests"]},
-					{"title":"Secondary channel note","statement":"Internal mirror also tracks beta channel","why_learned":"Parallel channel","lesson_type":"state","state_key":"deploy:channel","source_indices":[1],"search_terms":["deploy channel"]}
-				]}`, nil
-			case "LessonAdjudication":
-				// Explicitly decide draft 0 only; omit draft 1.
-				return `{"decisions":[{"draft_index":0,"action":"keep","reuse_state_key":"","supersede_ids":[]}]}`, nil
-			default:
-				return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
+	t.Run("explicit_keep_preserves_db_state_key_and_omitted_draft_falls_back_to_supersede", func(t *testing.T) {
+		t.Run("explicit_keep_preserves_existing_db_state_key", func(t *testing.T) {
+			e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+				switch req.SchemaName {
+				case "CodingDistill":
+					return `{"lessons":[
+						{"title":"Secondary channel note","statement":"Internal mirror also tracks beta channel","why_learned":"Parallel channel","lesson_type":"state","state_key":"deploy:channel","source_indices":[1],"search_terms":["deploy channel"]}
+					]}`, nil
+				case "LessonAdjudication":
+					return `{"decisions":[{"draft_index":0,"action":"keep","reuse_state_key":"","supersede_ids":[]}]}`, nil
+				default:
+					return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
+				}
+			}))
+			existingID := seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
+				Title:       "Primary deploy channel",
+				Statement:   "Production deploy channel is stable",
+				WhyLearned:  "Existing policy",
+				Type:        "state",
+				StateKey:    "deploy:channel",
+				SearchTerms: []string{"deploy channel"},
+			})
+
+			capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
+				"question": "Any channel updates?",
+				"answer":   "Internal mirror also tracks beta channel.",
+			})
+			out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
+			must(t, err)
+			if len(out.TouchedDocIDs) != 1 {
+				t.Fatalf("touched docs = %v, want 1", out.TouchedDocIDs)
 			}
-		}))
-		existingID := seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
-			Title:       "Primary deploy channel",
-			Statement:   "Production deploy channel is stable",
-			WhyLearned:  "Existing policy",
-			Type:        "state",
-			StateKey:    "deploy:channel",
-			SearchTerms: []string{"deploy channel"},
+			var existingState string
+			must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", existingID).Scan(&existingState))
+			if existingState != "active" {
+				t.Fatalf("existing DB state_key memory was clobbered despite explicit keep: state=%q", existingState)
+			}
+			must(t, e.VerifySearchIndexIntegrity(ctx))
 		})
 
-		capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
-			"question": "Any channel updates?",
-			"answer":   "Internal mirror tracks beta channel; always pass -count=1 for native tests.",
+		t.Run("omitted_draft_falls_back_to_deterministic_state_key_supersede", func(t *testing.T) {
+			e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+				switch req.SchemaName {
+				case "CodingDistill":
+					return `{"lessons":[
+						{"title":"Channel switched to beta","statement":"Production deploy channel switched to beta","why_learned":"Release update","lesson_type":"state","state_key":"deploy:channel","source_indices":[1],"search_terms":["deploy channel"]}
+					]}`, nil
+				case "LessonAdjudication":
+					// Omit draft 0 completely so it remains Adjudicated=false.
+					return `{"decisions":[]}`, nil
+				default:
+					return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
+				}
+			}))
+			existingID := seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
+				Title:       "Primary deploy channel",
+				Statement:   "Production deploy channel is stable",
+				WhyLearned:  "Existing policy",
+				Type:        "state",
+				StateKey:    "deploy:channel",
+				SearchTerms: []string{"deploy channel"},
+			})
+
+			capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
+				"question": "Any channel updates?",
+				"answer":   "Production deploy channel switched to beta.",
+			})
+			out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
+			must(t, err)
+			if len(out.TouchedDocIDs) != 1 {
+				t.Fatalf("touched docs = %v, want 1", out.TouchedDocIDs)
+			}
+			var existingState, existingBy string
+			must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state, coalesce(superseded_by_id,'') FROM memories WHERE id=?", existingID).Scan(&existingState, &existingBy))
+			if existingState != "superseded" || existingBy != out.TouchedDocIDs[0] {
+				t.Fatalf("omitted draft did not fall back to state_key supersede: state=%q superseded_by=%q want superseded by %s", existingState, existingBy, out.TouchedDocIDs[0])
+			}
+			must(t, e.VerifySearchIndexIntegrity(ctx))
 		})
-		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
-		must(t, err)
-		if len(out.TouchedDocIDs) != 2 {
-			t.Fatalf("touched docs = %v, want 2", out.TouchedDocIDs)
-		}
-		var existingState string
-		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", existingID).Scan(&existingState))
-		if existingState != "active" {
-			t.Fatalf("existing DB state_key memory was clobbered when draft was omitted from adjudication: state=%q", existingState)
-		}
-		must(t, e.VerifySearchIndexIntegrity(ctx))
 	})
 
 	t.Run("intra_batch_duplicate_state_key_supersedes_earlier_draft_without_clobbering_kept_db", func(t *testing.T) {
