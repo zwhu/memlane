@@ -75,7 +75,7 @@ func TestSidebarNavigationAndProjectAlignment(t *testing.T) {
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
 
-	// 1. All sidebar text labels (Memlane brand, top nav items, and project rows) must share the exact 44px text axis.
+	// 1. All sidebar text labels (Memlane brand, top nav items, and project rows) must share the exact 40px text axis.
 	brandText, ok := tt.Find("Memlane")
 	requiref(t, ok, "missing Memlane brand text")
 	overviewText, ok := tt.Find("总览")
@@ -101,7 +101,8 @@ func TestSidebarNavigationAndProjectAlignment(t *testing.T) {
 		}
 	}
 
-	// 2. Project row containers and bottom 设置 button share identical outer X and width, and 项目 header aligns to the 16px icon axis.
+	// 2. Project row containers and bottom 设置 button share identical outer X and width,
+	// 项目 header aligns to the 16px icon axis, and icon-to-label gap stays compact (sp2=8px).
 	projContainer, ok := tt.Find("memlane · synthetic")
 	requiref(t, ok, "missing project row container")
 	settingsContainer, ok := tt.Find("设置")
@@ -115,6 +116,77 @@ func TestSidebarNavigationAndProjectAlignment(t *testing.T) {
 	wantIconAxis := projContainer.X + sp2
 	if math.Abs(float64(projHeader.X-wantIconAxis)) > 0.5 {
 		t.Errorf("项目 section header X=%.1f, want icon axis %.1f", projHeader.X, wantIconAxis)
+	}
+	wantTextAxis := wantIconAxis + 16 + sp2
+	if math.Abs(float64(overviewText.X-wantTextAxis)) > 0.5 {
+		t.Errorf("sidebar text axis X=%.1f, want compact %.1f (icon axis %.1f + 16 + gap %.1f)",
+			overviewText.X, wantTextAxis, wantIconAxis, sp2)
+	}
+
+	// 3. Rendered @2x pixels: sidebar icons must be vertically centered with their CJK labels
+	// and keep a tight visual gap without double-inset shrinkage.
+	a.SetAppearancePreferenceForTest(false)
+	tt2 := ui.NewTester(a.View, 1200, 820)
+	tt2.SetScale(2)
+	tt2.SetDark(false)
+	tt2.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt2.Frame()
+	img := tt2.Image()
+	measureInk := func(x1, x2, y1, y2 float32) (minX, maxX, minY, maxY float64, count int) {
+		bg := img.At(int(196*2), int(((y1+y2)/2)*2))
+		br, bgc, bb, _ := bg.RGBA()
+		minX, minY = 1e9, 1e9
+		maxX, maxY = -1, -1
+		for py := int(y1 * 2); py < int(y2*2); py++ {
+			for px := int(x1 * 2); px < int(x2*2); px++ {
+				r, g, bl, _ := img.At(px, py).RGBA()
+				dr := int(r>>8) - int(br>>8)
+				dg := int(g>>8) - int(bgc>>8)
+				db := int(bl>>8) - int(bb>>8)
+				if dr < 0 {
+					dr = -dr
+				}
+				if dg < 0 {
+					dg = -dg
+				}
+				if db < 0 {
+					db = -db
+				}
+				if dr+dg+db > 35 {
+					fx, fy := float64(px)/2.0, float64(py)/2.0
+					if fx < minX {
+						minX = fx
+					}
+					if fx > maxX {
+						maxX = fx
+					}
+					if fy < minY {
+						minY = fy
+					}
+					if fy > maxY {
+						maxY = fy
+					}
+					count++
+				}
+			}
+		}
+		return
+	}
+	for _, label := range []string{"总览", "通用记忆", "用户画像"} {
+		tr, ok := tt2.Find(label)
+		requiref(t, ok, "missing %q in @2x frame", label)
+		rowTop, rowBottom := tr.Y-8, tr.Y+tr.H+8
+		_, ix2, iy1, iy2, ic := measureInk(wantIconAxis-2, wantIconAxis+18, rowTop, rowBottom)
+		tx1, _, ty1, ty2, tc := measureInk(wantTextAxis-2, wantTextAxis+80, rowTop, rowBottom)
+		requiref(t, ic > 0 && tc > 0, "%q rendered empty icon(%d) or text(%d)", label, ic, tc)
+		icoMidY := (iy1 + iy2) / 2
+		txtMidY := (ty1 + ty2) / 2
+		if math.Abs(icoMidY-txtMidY) > 0.5 {
+			t.Errorf("%q icon midY=%.2f not vertically centered with text midY=%.2f (diff=%.2f)", label, icoMidY, txtMidY, icoMidY-txtMidY)
+		}
+		if visGap := tx1 - ix2; visGap > 12.5 || visGap < 6.0 {
+			t.Errorf("%q visual icon-to-text gap=%.2fpt out of compact range [6.0, 12.5]", label, visGap)
+		}
 	}
 }
 

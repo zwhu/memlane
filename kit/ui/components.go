@@ -16,19 +16,19 @@ const (
 
 func SolidSVG(color, paths string) *mygoui.SVG {
 	return mygoui.MustParseSVG([]byte(fmt.Sprintf(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="%s" stroke="%s" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(2 2)">%s</g></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="%s" stroke="%s" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">%s</svg>`,
 		color, color, paths,
 	)))
 }
 
 func HomeSVG(paths string) *mygoui.SVG {
-	return mygoui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">` + paths + `</svg>`))
+	return mygoui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">` + paths + `</svg>`))
 }
 
 func MonoIcon(paths string) *mygoui.SVG { return HomeSVG(paths) }
 
 func IconSVG(paths string) *mygoui.SVG {
-	return HomeSVG(`<g transform="translate(2 2)">` + paths + `</g>`)
+	return mygoui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">` + paths + `</svg>`))
 }
 
 var (

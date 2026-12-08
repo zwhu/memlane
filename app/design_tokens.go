@@ -12,8 +12,16 @@ import (
 
 type palette struct {
 	kitui.Tokens
-	SolidOverview, SolidCommon, SolidProfile, SolidFolder *ui.SVG
-	BrandMark                                             ui.ImageSource
+	SidebarOverview, SidebarCommon, SidebarProfile, SidebarFolder *ui.SVG
+	SolidOverview, SolidCommon, SolidProfile, SolidFolder         *ui.SVG
+	BrandMark                                                     ui.ImageSource
+}
+
+// sidebarAlignedPath applies a +0.65 viewBox unit (~0.52pt at 16px) optical
+// downward shift so sidebar icons align vertically with CoreText SF Pro /
+// PingFang SC glyphs inside 32px SidebarItem rows.
+func sidebarAlignedPath(paths string) string {
+	return `<g transform="translate(0 0.65)">` + paths + `</g>`
 }
 
 //go:embed brand_icons/sidebar_brand.png
@@ -37,10 +45,14 @@ func mustDecodeBrandBitmap(data []byte) *ui.Bitmap {
 }
 
 func makePalette(p palette) palette {
-	p.SolidOverview = kitui.SolidSVG(p.AccentHex, kitui.PathOverview)
-	p.SolidCommon = kitui.SolidSVG(p.AccentHex, kitui.PathCommon)
-	p.SolidProfile = kitui.SolidSVG(p.AccentHex, kitui.PathProfile)
-	p.SolidFolder = kitui.SolidSVG(p.AccentHex, kitui.PathFolder)
+	p.SidebarOverview = kitui.IconSVG(sidebarAlignedPath(kitui.PathOverview))
+	p.SidebarCommon = kitui.IconSVG(sidebarAlignedPath(kitui.PathCommon))
+	p.SidebarProfile = kitui.IconSVG(sidebarAlignedPath(kitui.PathProfile))
+	p.SidebarFolder = kitui.IconSVG(sidebarAlignedPath(kitui.PathFolder))
+	p.SolidOverview = kitui.SolidSVG(p.AccentHex, sidebarAlignedPath(kitui.PathOverview))
+	p.SolidCommon = kitui.SolidSVG(p.AccentHex, sidebarAlignedPath(kitui.PathCommon))
+	p.SolidProfile = kitui.SolidSVG(p.AccentHex, sidebarAlignedPath(kitui.PathProfile))
+	p.SolidFolder = kitui.SolidSVG(p.AccentHex, sidebarAlignedPath(kitui.PathFolder))
 	p.BrandMark = sidebarBrandMark
 	return p
 }

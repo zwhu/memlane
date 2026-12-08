@@ -141,14 +141,14 @@ func MarkdownOptions(tok *Tokens, size float32, codeBlock func(*mygoui.Context, 
 }
 
 func SidebarSelection(item mygoui.Element, tok *Tokens, selected, indicatorActive bool) mygoui.Element {
-	item.Cursor(mygoui.CursorPointer).Font(FontUI).FontSize(FSBody).FontWeight(400).LetterSpacing(0).Radius(Radius).TextColor(tok.Text1)
+	item.Cursor(mygoui.CursorPointer).Font(FontUI).FontSize(FSBody).FontWeight(500).LetterSpacing(0).Radius(Radius).TextColor(tok.Text1)
 	ButtonPress(item, 0.98)
 	if selected {
 		bg := tok.AccentSoft
 		if indicatorActive {
 			bg = mygoui.Transparent
 		}
-		item.Background(bg).TextColor(tok.Accent).FontWeight(500)
+		item.Background(bg).TextColor(tok.Accent).FontWeight(550)
 	}
 	return item
 }

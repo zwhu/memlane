@@ -46,7 +46,7 @@ func (a *App) overviewNavigation(c *ui.Context) {
 	}
 	sidebar.Children(func() {
 		ui.Row(c).Height(titlebarH).Shrink(0).DragWindow()
-		ui.Row(c).Height(32).Shrink(0).Padding(0, sp4, sp2, sp4).AlignItems(ui.Center).Gap(sp2).DragWindow().Children(func() {
+		ui.Row(c).Height(32).Shrink(0).Padding(0, sp4, sp2, sp4).AlignItems(ui.Center).Gap(sp1).DragWindow().Children(func() {
 			ui.Image(c, tok.BrandMark).Size(20, 20).Fit(ui.Contain)
 			homeText(c, "Memlane", homeBrand)
 		})
@@ -70,16 +70,16 @@ func (a *App) overviewNavigation(c *ui.Context) {
 						if on {
 							ico = solid
 						}
-						item := ui.SidebarItem(c.Key("nav-item-"+id), id, ico, label).Height(rowHeight1).Gap(12).Padding(0, sp2)
+						item := ui.SidebarItem(c.Key("nav-item-"+id), id, ico, label).Height(rowHeight1).Gap(sp2).Padding(0, sp2)
 						if on {
 							activeItem = item
 						}
 						sidebarSelection(item, on, activeItem.Bounds().H > 0)
 					})
 				}
-				navEntry("总览", "总览", kitui.IconOverview, tok.SolidOverview)
-				navEntry("通用知识", "通用记忆", kitui.IconCommon, tok.SolidCommon)
-				navEntry("用户画像", "用户画像", kitui.IconProfile, tok.SolidProfile)
+				navEntry("总览", "总览", tok.SidebarOverview, tok.SolidOverview)
+				navEntry("通用知识", "通用记忆", tok.SidebarCommon, tok.SolidCommon)
+				navEntry("用户画像", "用户画像", tok.SidebarProfile, tok.SolidProfile)
 
 				ui.Row(c).Padding(sp5, sp1, sp1, sp2).AlignItems(ui.Center).Gap(sp1).Children(func() {
 					ui.Text(c, "项目").Font(fontUI).FontSize(fsCaption).FontWeight(550).TextColor(tok.Text3)
@@ -99,12 +99,12 @@ func (a *App) overviewNavigation(c *ui.Context) {
 					id := "project:" + proj.ID
 					on, p, lbl := selected == id, proj, labels[idx]
 					themedEntry("project-wrap-"+p.ID, on, func() {
-						ico := kitui.IconFolder
+						ico := tok.SidebarFolder
 						if on {
 							ico = tok.SolidFolder
 						}
 						item := ui.SidebarItem(c.Key("project-nav-"+p.ID), id, ico, middleProjectName(lbl)).
-							Label(lbl).Tooltip(p.Name+" · "+p.Path).MinHeight(rowHeight1).Height(rowHeight1).FillWidth().MinWidth(0).Gap(12).Padding(0, sp2)
+							Label(lbl).Tooltip(p.Name+" · "+p.Path).MinHeight(rowHeight1).Height(rowHeight1).FillWidth().MinWidth(0).Gap(sp2).Padding(0, sp2)
 						a.projectVisibilityMenu(c, item, p)
 						if on {
 							activeItem = item
@@ -131,11 +131,11 @@ func (a *App) overviewNavigation(c *ui.Context) {
 
 		ui.Toolbar(c, func() {
 			on := a.page == "设置" && a.settingsOrigin == nil
-			entry := ui.ButtonBase(c).Role(ui.RoleButton).Cursor(ui.CursorPointer).Label("设置").FillWidth().Height(rowHeight1).Padding(0, sp2).Gap(12).Radius(radius).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
-			icoCol, txtCol, weight := tok.Text2, tok.Text1, 400
+			entry := ui.ButtonBase(c).Role(ui.RoleButton).Cursor(ui.CursorPointer).Label("设置").FillWidth().Height(rowHeight1).Padding(0, sp2).Gap(sp2).Radius(radius).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+			icoCol, txtCol, weight := tok.Text2, tok.Text1, 500
 			if on {
 				entry.Background(tok.AccentSoft)
-				icoCol, txtCol, weight = tok.Accent, tok.Accent, 500
+				icoCol, txtCol, weight = tok.Accent, tok.Accent, 550
 			} else {
 				entry.Background(kitui.HoverColor(entry, "settings-nav-bg", ui.Transparent, tok.Hover))
 			}
