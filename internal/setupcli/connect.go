@@ -3,8 +3,6 @@ package setupcli
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -69,8 +67,7 @@ func hookPreviewSHA(previews []agents.EditPreview, binding ...hooks.HookBindingP
 		bindingData, _ := json.Marshal(binding[0])
 		data = append(data, bindingData...)
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return agents.SHA256Hex(data)
 }
 
 func (s *session) configureHostHooks(kind string, repair bool) {
@@ -256,7 +253,7 @@ func (s *session) verifyHostHooks() {
 			s.connectionPreviewAdvice(kind, "connection_confirmation_required")
 			continue
 		}
-		if supportsHookTrust(kind) {
+		if agents.SupportsHookTrust(kind) {
 			hookPaths, _ := agents.HookTrustConfigFiles(kind, host.ProfileDir)
 			report := s.probeHookTrust(s.ctx, host, hookPaths)
 			if report.NeedsTrust() {
@@ -350,10 +347,6 @@ func (s *session) syncedOrCurrentHookBinary(host agents.DetectedHost) string {
 	return s.hookBinaryPath(host)
 }
 
-func supportsHookTrust(kind string) bool {
-	return kind == agents.HostCodex || kind == agents.HostTraeX
-}
-
 func (h *hostSummary) recordHookTrust(report agents.HostHookTrustReport) {
 	h.NeedsHookTrust = true
 	h.UntrustedHookCount = report.UntrustedCount
@@ -399,7 +392,7 @@ func (s *session) unavailableConnectionTarget(kind string) {
 
 func (s *session) reloadSteps(kind string) {
 	s.addHumanSteps("重启 " + hostDisplayName(kind) + "，在已确认的项目中新建会话并执行一次工具调用，等待采集回执。")
-	if supportsHookTrust(kind) {
+	if agents.SupportsHookTrust(kind) {
 		s.addHumanSteps("如需批准 Memlane Hook，在「Hooks need review」或 /hooks 中选择 Trust all。")
 	}
 	if kind == agents.HostTraeIDE {

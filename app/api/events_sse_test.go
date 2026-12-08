@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -212,16 +211,5 @@ func TestEventStreamClientRejectsNonLoopbackOrigin(t *testing.T) {
 	}
 	if _, err := NewEventStreamClient(EventStreamConfig{BaseURL: "http://127.0.0.1:9999", ManagementToken: "bad\ntoken"}); err == nil {
 		t.Fatal("expected control character in token to be rejected")
-	}
-	c, err := NewClient(Config{BaseURL: "http://127.0.0.1:9999", ManagementToken: "valid-token"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stream, err := c.NewEventStream(EventStreamConfig{})
-	if err != nil {
-		t.Fatalf("NewEventStream failed: %v", err)
-	}
-	if !strings.HasPrefix(stream.baseURL, "http://127.0.0.1:9999") {
-		t.Fatalf("unexpected baseURL: %q", stream.baseURL)
 	}
 }

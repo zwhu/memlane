@@ -551,9 +551,10 @@ func TestRememberArchiveReadUsesStoredRecordsThroughDeletion(t *testing.T) {
 	req := domain.EnqueueCaptureInput{
 		Receipt: domain.CaptureReceipt{CaptureKey: "k", UserID: "u", DatasetID: "ds", SessionID: "s", MessageID: "k", PayloadSHA256: "sha", EntryType: "capture_trace"},
 		Inbox: domain.CaptureInboxItem{ID: "task", ProjectID: "p", DatasetID: "ds", AgentID: "a", SessionID: "s", MessageID: "k", CaptureKey: "k", Kind: "capture_trace",
-			PayloadJSON: `{"content":{"origin_function":"Bash","status":"error","method_params":{"command":"go test"},"method_return_value":"alpha head ⟦omitted 12000 runes⟧ omega tail","error_message":"real failure"}}`},
+			PayloadJSON: `{"capture_origin":"remember","content":{"origin_function":"Bash","status":"error","method_params":{"command":"go test"},"method_return_value":"alpha head ⟦omitted 12000 runes⟧ omega tail","error_message":"real failure"}}`},
+		Archive: &domain.CaptureArchiveInput{ExplicitManual: true},
 	}
-	submitted, err := store.SubmitRememberCapture(ctx, req, nil, false)
+	submitted, err := store.ReserveAndEnqueueCapture(ctx, req)
 	requireOK(t, err)
 	svc := NewDefaultArchiveService(store, &archiveStubEngine{})
 	for _, mode := range []string{"full", "errors"} {
@@ -577,9 +578,6 @@ func TestRememberArchiveReadUsesStoredRecordsThroughDeletion(t *testing.T) {
 	}
 	if _, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "p", ArchiveID: submitted.ArchiveID}); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("deleted anchor fetched: %v", err)
-	}
-	if _, err := store.SubmitRememberCapture(ctx, req, nil, false); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("replay restored deleted anchor: %v", err)
 	}
 }
 

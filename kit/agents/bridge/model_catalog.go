@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -152,6 +153,13 @@ func listPiModels(ctx context.Context, p *rpc) ([]ModelOption, error) {
 		for _, raw := range levels {
 			if level := catalogText(raw); optionIdentifier.MatchString(level) {
 				option.ReasoningEfforts = append(option.ReasoningEfforts, level)
+			}
+		}
+		if len(option.ReasoningEfforts) > 0 {
+			if state, stateErr := p.call(ctx, p.process.Clock, "get_state", nil); stateErr == nil {
+				if def := catalogText(state["thinkingLevel"]); optionIdentifier.MatchString(def) && slices.Contains(option.ReasoningEfforts, def) {
+					option.DefaultReasoningEffort = def
+				}
 			}
 		}
 		options = append(options, option)

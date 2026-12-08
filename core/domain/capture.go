@@ -1,10 +1,6 @@
 package domain
 
-import (
-	"encoding/json"
-	"strings"
-	"time"
-)
+import "github.com/zwhu/memlane/core/wire"
 
 const RememberCaptureOrigin = "mcp_remember"
 
@@ -71,41 +67,6 @@ type EnqueueCaptureResult struct {
 	NeedsInboxWake  bool
 }
 
-func validateRememberContent(kind string, body json.RawMessage) (CaptureArchiveInput, bool) {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || fields == nil {
-		return CaptureArchiveInput{}, false
-	}
-	// Validate the fields used by archive readers. Return values and tool
-	// parameters are arbitrary JSON, as are caller-defined extensions.
-	textFields := []string{"time"}
-	switch kind {
-	case "capture_qa":
-		textFields = append(textFields, "question", "answer", "prompt_time")
-	case "capture_trace":
-		textFields = append(textFields, "origin_function", "tool_name", "status", "error_message", "call_id")
-	}
-	values := make(map[string]string, len(textFields))
-	for _, key := range textFields {
-		if raw, exists := fields[key]; exists {
-			var value *string
-			if json.Unmarshal(raw, &value) != nil || value == nil {
-				return CaptureArchiveInput{}, false
-			}
-			values[key] = *value
-		}
-	}
-	archive := CaptureArchiveInput{}
-	if event, err := time.Parse(time.RFC3339Nano, values["time"]); err == nil {
-		archive.EventAt = FormatUTCMicro(event)
-	}
-	if kind == "capture_qa" {
-		runes := []rune(strings.TrimSpace(values["question"]))
-		archive.Title = string(runes[:min(len(runes), 160)])
-	}
-	return archive, true
-}
-
 type UnknownExtraction struct {
 	RowID                                                       int64
 	BatchID, AttemptID, ProjectID, DatasetID, SessionID, UserID string
@@ -114,17 +75,4 @@ type UnknownExtraction struct {
 
 const captureFilterRetention = 200
 
-type CaptureFilterEvent struct {
-	ID         string `json:"id"`
-	ProjectID  string `json:"project_id"`
-	AgentID    string `json:"agent_id"`
-	HostKind   string `json:"host_kind"`
-	SessionID  string `json:"session_id"`
-	ToolName   string `json:"tool_name"`
-	Rule       string `json:"rule"`
-	Category   string `json:"category"`
-	Source     string `json:"source"`
-	Reason     string `json:"reason"`
-	NextAction string `json:"next_action"`
-	OccurredAt string `json:"occurred_at"`
-}
+type CaptureFilterEvent = wire.CaptureFilterEvent

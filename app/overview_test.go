@@ -15,7 +15,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	appoverview "github.com/zwhu/memlane/app/overview"
 )
 
 func readingControlConfig(t *testing.T, url string) *ProjectControlConfig {
@@ -122,7 +121,7 @@ func TestOverviewFirstUseCalendarAndMissingState(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "client-state.json")
 	c := Config{ConfigFile: filepath.Join(root, "runtime.json")}
-	if _, err := appoverview.FirstUseDays(c.ClientStateFile, c.ConfigFile, time.Now()); err == nil {
+	if _, err := FirstUseDays(c.ClientStateFile, c.ConfigFile, time.Now()); err == nil {
 		t.Fatal("missing state must not invent day")
 	}
 	state := firstUseState{Version: 1, Completed: "2026-03-08T07:00:00Z", Date: "2026-03-08", Zone: "America/New_York"}
@@ -135,13 +134,13 @@ func TestOverviewFirstUseCalendarAndMissingState(t *testing.T) {
 		want int
 	}{{"2026-03-08", 1}, {"2026-03-09", 2}, {"2026-03-07", 1}} {
 		now, _ := time.ParseInLocation("2006-01-02", check.date, loc)
-		got, err := appoverview.FirstUseDays(c.ClientStateFile, c.ConfigFile, now)
+		got, err := FirstUseDays(c.ClientStateFile, c.ConfigFile, now)
 		requiref(t, !(err != nil || got != check.want), "%s got %d %v", check.date, got, err)
 	}
 	state.Date = "bad"
 	b, _ = json.Marshal(state)
 	os.WriteFile(path, b, 0600)
-	if _, err := appoverview.FirstUseDays(c.ClientStateFile, c.ConfigFile, time.Now()); err == nil {
+	if _, err := FirstUseDays(c.ClientStateFile, c.ConfigFile, time.Now()); err == nil {
 		t.Fatal("invalid date accepted")
 	}
 }
@@ -165,13 +164,13 @@ func TestOverviewActivityGroupsRunsAndNeverAssumesBackgroundCompletion(t *testin
 
 func TestCompletedBackgroundOperationUsesOfficialEndTime(t *testing.T) {
 	row := activityRow{ID: "dcim-improve", Operation: "improve", Background: true, Outcome: "succeeded"}
-	require(t, appoverview.ActivityState(row) == "已启动", "submission alone was treated as completed")
+	require(t, ActivityState(row) == "已启动", "submission alone was treated as completed")
 	row.Ended = "unknown"
-	require(t, appoverview.ActivityState(row) == "已启动", "invalid timestamp was treated as completion")
+	require(t, ActivityState(row) == "已启动", "invalid timestamp was treated as completion")
 	row.Ended = "2026-11-15T01:51:05.610946"
-	require(t, appoverview.ActivityState(row) == "已完成", "completed background operation still shows started")
+	require(t, ActivityState(row) == "已完成", "completed background operation still shows started")
 	row.Outcome = "failed"
-	require(t, appoverview.ActivityState(row) == "失败", "end time hid failure")
+	require(t, ActivityState(row) == "失败", "end time hid failure")
 }
 
 func TestCaptureActivityUsesReadableAgentTitleAndSavedState(t *testing.T) {

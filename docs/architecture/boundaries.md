@@ -52,7 +52,7 @@
   core/profiles     各 AI 来源独立用户画像导出与存储（含就近嵌入提示词 prompts/）
   core/hooks        方案 C 宿主 Hook 事件解析、无状态转发与嵌入资产（assets/pi、assets/skills）
   internal/         启动编排（bootstrap）、CLI（setupcli）、控制面传输（controlplane）、运行资产组合（runtimeassets）与更新检查（updates）
-  app/              桌面 UI 组合根 + 6 个无环子包 (shell/overview/reading/search/graph/settings) + api/
+  app/              桌面 UI 根包（总览/阅读/搜索/图谱/托盘）+ 无环子包 (shell/settings) + api/
   cmd/memlane       单一 Go 二进制入口（app | daemon | hook | mcp | setup | dev）
 
 =========================== 宿主扩展与沙箱画布 (非 Go 最小区) ===========================
@@ -68,7 +68,7 @@
 | --- | --- | --- |
 | **通用层零业务污染** | `kit/*` 下任何包**严禁** `import` 根模块、`core/*`、`app/*` 或 `internal/*` | `tools/devtool/arch_guard_test.go` + `DG006` |
 | **领域层无 UI 依赖** | `core/*` **严禁** `import` `app/*` 或 `kit/ui` | `tools/devtool/arch_guard_test.go` + `DG006` |
-| **UI 与传输层无环隔离** | `app/shell` 禁止导入 `app` 控制器；`app/api` 禁止导入 `core/*`、`kit/ui` 或 UI 子包；`overview`/`reading`/`search`/`graph`/`settings` 禁止互相导入或反向导入 `app` 根包；`app/settings` 仅允许白名单依赖 | `tools/devtool/arch_guard_test.go` + `DG006` |
+| **UI 与传输层无环隔离** | `app/shell` 禁止导入 `app` 控制器；`app/api` 禁止导入业务核心（纯标准库契约包 `core/wire` 除外）、`kit/ui` 或 UI 子包；`app/settings` 禁止反向导入 `app` 根包且仅允许白名单依赖 | `tools/devtool/arch_guard_test.go` + `DG006` |
 | **引擎隔离** | `core/engine/native` 的现有导入方限于原生引擎自身与 `cmd/`。原生包的仓内依赖限于 `core/engine` 接口及原生引擎自身，全仓禁止导入 `core/engine/cognee`，`core/engine/*` 禁止反向导入 `core/domain` | `TestArchitectureImportBoundaries` + `DG006` |
 | **全仓零 `.py`** | Phase C Stage 2 契约覆盖整个仓库 | `TestZeroPythonInRepo` + `DG005` |
 | **工程工具隔离** | `tools/devtool/` 仅用 Go 标准库，禁止与产品包互相导入 | `TestArchitectureImportBoundaries` + `DG006` |
@@ -179,7 +179,7 @@ WHERE capture_key = ? AND capture_key <> '';
 | --- | ---: | ---: | ---: | --- |
 | **全仓 Python** | 41,945 *(原 Python 生产)* | 3,229 *(历史薄壳)* | **0** | Phase C Stage 2 删除全部 16 个剩余脚本，由 `DG005` 与 `TestZeroPythonInRepo` 守护 |
 | **Go 底座 + 领域 + 入口** (`kit/*` + `core/*` + `cmd/` + 存量 `internal/`) | 16,635 *(原底座)* | 42,425 *(含 `internal/` 11,040)* | **≤ 18,000** *(远期瘦身)* | 已接管原 4 万行 Python 全部控制面/网关/存储/代理，并收敛统一 `OwnerCodec` 与 Gateway-First 守护；后续继续收拢 `internal/*` 残留并精简冗余代码 |
-| **Go 原生桌面 UI** (`app/`) | 41,404 *(`simpledesktop`)* | 41,399 | **≤ 22,000** *(远期瘦身)* | 已完成 6 个无环子包拆分与 `arch_guard_test.go` 隔离；后续持续收敛大文件与旧 UI 样板 |
+| **Go 原生桌面 UI** (`app/`) | 41,404 *(`simpledesktop`)* | 41,399 | **≤ 22,000** *(远期瘦身)* | 已收敛为桌面 UI 根包（总览/阅读/搜索/图谱/托盘）+ 无环子包（`shell`/`settings`）+ `api/` 并由 `arch_guard_test.go` 隔离；后续持续收敛大文件与旧 UI 样板 |
 | **图谱画布 + 极薄宿主扩展** (`web/official-graph/src` + `core/hooks/assets/pi`) | 7,469 *(含 vendor 5,487)* | **239** *(自研源码)* | **≤ 4,000** *(自研)* | 已达标；已淘汰 OpenCode 厚插件与历史补丁 |
 | **工程脚手架** (`scripts/`) | 14,967 | **2,339** | **≤ 2,500** | 已达标；日常运维收归 Go，工程入口由 POSIX sh 包装 |
 

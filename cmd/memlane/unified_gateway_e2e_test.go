@@ -270,10 +270,12 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		request("GET", path, management, nil, 200, nil)
 	}
 	var active struct {
-		Profile string `json:"active_profile_id"`
+		State struct {
+			Profile string `json:"active_profile_id"`
+		} `json:"state"`
 	}
-	request("GET", "/api/generation/state", management, nil, 200, &active)
-	if active.Profile != "active" {
+	request("GET", "/api/generation", management, nil, 200, &active)
+	if active.State.Profile != "active" {
 		t.Fatal("missing active model profile")
 	}
 	request("GET", "/mcp", agent, nil, 200, nil)
@@ -448,8 +450,8 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		"profile_id": "next", "mode": "agent_bridge", "bridge_kind": "codex", "model": "next-test-model", "operation_id": "save-next",
 	}, 201, nil)
 	request("POST", "/api/generation/activate", management, map[string]any{"profile_id": "next", "revision": 1, "operation_id": "activate-next"}, 200, nil)
-	request("GET", "/api/generation/state", management, nil, 200, &active)
-	if active.Profile != "next" {
+	request("GET", "/api/generation", management, nil, 200, &active)
+	if active.State.Profile != "next" {
 		t.Fatal("model activation did not persist its selection")
 	}
 	if _, err := os.Stat(filepath.Join(root, "memory.sqlite3")); !errors.Is(err, os.ErrNotExist) {

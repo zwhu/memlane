@@ -52,24 +52,6 @@ func (s *Server) recordCaptureFilter(ctx context.Context, projectID, agentID, se
 	})
 }
 
-func (s *Server) listFilteredCaptures(w http.ResponseWriter, r *http.Request) {
-	ctx, id := r.Context(), r.PathValue("id")
-	store := s.store
-
-	if _, err := store.GetProject(ctx, id); writeDomainError(w, err) {
-		return
-	}
-	items, err := store.ListCaptureFilterEvents(ctx, id, parseLimit(r.URL.Query().Get("limit"), 20, 200))
-	if writeDomainError(w, err) {
-		return
-	}
-	count, err := store.CountCaptureFilterEvents(ctx, id)
-	if writeDomainError(w, err) {
-		return
-	}
-	writeJSON(w, 200, map[string]any{"items": items, "filtered_count": count})
-}
-
 var bridgeFailureReceipt = regexp.MustCompile(`(?m)(?:^|: )HTTP 50[234]: ([a-z0-9_]+): bridge_request_id=[a-f0-9]{32}$`)
 var bridgeCodeToken = regexp.MustCompile(`\b[a-z][a-z0-9_]*\b`)
 var missingCodexModel = regexp.MustCompile(`(?m)(?:^|: )codex_model_unavailable(?:: bridge_request_id=[a-f0-9]{32})?$`)

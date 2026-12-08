@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 )
 
 func (a *App) load(s *pane) {
@@ -242,7 +241,7 @@ func (a *App) appendRawRecords(s *pane) {
 				a.failPaneLoad(s, p.Dataset, err)
 				return
 			}
-			s.Items = reading.AppendDistinct(s.Items, mapped, Item.Key)
+			s.Items = AppendDistinct(s.Items, mapped, Item.Key)
 			sortRawRecordItems(s.Items)
 			enforceListSlidingWindow(s)
 			s.RawNextCursor, s.More = resp.NextCursor, resp.HasMore
@@ -251,7 +250,7 @@ func (a *App) appendRawRecords(s *pane) {
 }
 
 func (a *App) rawRecordsAutoLoad(s *pane) {
-	if s.SourceReturn == nil && s.Query == "" && reading.NearRawListEnd(s.ListScroll.Y, s.ListScroll.MaxY) {
+	if s.SourceReturn == nil && s.Query == "" && NearRawListEnd(s.ListScroll.Y, s.ListScroll.MaxY) {
 		a.appendRawRecords(s)
 	}
 }

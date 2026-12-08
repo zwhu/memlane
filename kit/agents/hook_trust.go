@@ -143,19 +143,44 @@ func (id managedHookIdentity) stateKey() string {
 	return id.sourcePath + ":" + snakeHookEventName(id.event) + ":" + strconv.Itoa(id.groupIdx) + ":" + strconv.Itoa(id.handlerIdx)
 }
 
+func SupportsHookTrust(hostKind string) bool {
+	def := hostDefinitions[hostKind]
+	return def != nil && def.hookFile != ""
+}
+
 func canonicalHookPath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}
 	cleaned := filepath.Clean(p)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != "" {
-		return filepath.Clean(resolved)
-	}
-	if parentResolved, err := filepath.EvalSymlinks(filepath.Dir(cleaned)); err == nil && parentResolved != "" {
-		return filepath.Join(parentResolved, filepath.Base(cleaned))
+	if filepath.IsAbs(cleaned) {
+		_, canon := ResolveExistingAncestorSymlinks(cleaned)
+		return canon
 	}
 	return cleaned
+}
+
+func WalkHookCommandEntries(groups map[string]any, visit func(event string, groupIdx, handlerIdx int, entry map[string]any)) {
+	for _, rawEvent := range slices.Sorted(maps.Keys(groups)) {
+		rows, ok := groups[rawEvent].([]any)
+		if !ok {
+			continue
+		}
+		event := DisplayHookEventName(rawEvent)
+		if event == "" {
+			continue
+		}
+		for groupIdx, row := range rows {
+			if children, nested := object(row)["hooks"].([]any); nested {
+				for handlerIdx, child := range children {
+					visit(event, groupIdx, handlerIdx, object(child))
+				}
+			} else {
+				visit(event, groupIdx, 0, object(row))
+			}
+		}
+	}
 }
 
 type managedHookIndex struct {
@@ -183,38 +208,22 @@ func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath str
 		if wrapped := object(doc["hooks"]); wrapped != nil {
 			groups = wrapped
 		}
-		for _, event := range slices.Sorted(maps.Keys(groups)) {
-			rows, ok := groups[event].([]any)
-			if !ok {
-				continue
-			}
-			eventName := DisplayHookEventName(event)
+		WalkHookCommandEntries(groups, func(eventName string, groupIdx, handlerIdx int, obj map[string]any) {
 			if !validHookEvent(eventName, "") {
-				continue
+				return
 			}
 			ctx := HookCommandContext{HostKind: hostKind, Event: eventName, BinaryPath: binaryPath}
-			for groupIdx, row := range rows {
-				add := func(obj map[string]any, handlerIdx int) {
-					command, _ := obj["command"].(string)
-					if obj["type"] != "command" || !isTrustHookCommand(command, ctx) {
-						return
-					}
-					entry := managedHookFileEntry{
-						managedHookIdentity: managedHookIdentity{cleaned, eventName, groupIdx, handlerIdx},
-						command:             strings.TrimSpace(command),
-					}
-					index.entries = append(index.entries, entry)
-					index.handlers[managedHookIdentity{canon, eventName, groupIdx, handlerIdx}] = entry
-				}
-				if children, nested := object(row)["hooks"].([]any); nested {
-					for handlerIdx, child := range children {
-						add(object(child), handlerIdx)
-					}
-				} else {
-					add(object(row), 0)
-				}
+			command, _ := obj["command"].(string)
+			if obj["type"] != "command" || !isTrustHookCommand(command, ctx) {
+				return
 			}
-		}
+			entry := managedHookFileEntry{
+				managedHookIdentity: managedHookIdentity{cleaned, eventName, groupIdx, handlerIdx},
+				command:             strings.TrimSpace(command),
+			}
+			index.entries = append(index.entries, entry)
+			index.handlers[managedHookIdentity{canon, eventName, groupIdx, handlerIdx}] = entry
+		})
 	}
 	return index
 }

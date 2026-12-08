@@ -108,7 +108,7 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	}
 	a.KeyFile, a.HostProfile = keyFile, host.ProfileDir
 	p.agent = a
-	p.view.RequiresTrust = managedHookLayouts[kind].requiresTrust
+	p.view.RequiresTrust = agents.SupportsHookTrust(kind)
 	binary := s.hookBinaryPath(kind, host.ProfileDir)
 	if kind != agents.HostPi && binary == "" {
 		return p.blocked("binary_unavailable"), nil
@@ -132,11 +132,11 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 		if err != nil {
 			return p.blocked("hook_binding_update_failed"), nil
 		}
-		p.view.Target = managedHooksPath(kind, host.ProfileDir)
+		p.view.Target = hooks.ManagedHooksPath(kind, host.ProfileDir)
 	}
-	status := inspectManagedHookStatus(kind, host.ProfileDir, binary, s.cfg.GatewayURL, keyFile, bindingPath)
+	status := hooks.InspectManagedHooks(kind, host.ProfileDir, binary, s.cfg.GatewayURL, keyFile, bindingPath)
 	if kind == agents.HostPi {
-		p.view.Target = status.configPath
+		p.view.Target = status.ConfigPath
 	}
 	if len(p.edit.Previews) > 0 {
 		p.view.Target = p.edit.Previews[0].Path
@@ -159,8 +159,8 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 			p.binding.Baseline.StoreRoot, strings.Join(replaced, "、"))
 		p.view.DisabledPlugins = replaced
 	}
-	p.row.Status = hookConnectionStatus(registered, status.installed || status.bindingMismatch)
-	p.row.NeedsHookRepair = status.needsRepair || status.bindingMismatch
+	p.row.Status = hookConnectionStatus(registered, status.Installed || status.BindingMismatch)
+	p.row.NeedsHookRepair = status.NeedsRepair || status.BindingMismatch
 	p.view.NeedsRepair = p.row.NeedsHookRepair
 	p.view.Status = p.row.Status
 	p.view.OK = true
@@ -270,9 +270,9 @@ func (s *Server) applyConnectionHandler(w http.ResponseWriter, r *http.Request) 
 	s.clearHookErrorForAgent(plan.agent.ID)
 	plan.row.Status, plan.row.Registered = "configured_pending_new_session", true
 	plan.row.Capture = &connectionCaptureState{State: "waiting_session", Permission: "observed"}
-	status := inspectManagedHookStatus(plan.view.Kind, plan.opts.ProfileDir, plan.opts.BinaryPath,
+	status := hooks.InspectManagedHooks(plan.view.Kind, plan.opts.ProfileDir, plan.opts.BinaryPath,
 		plan.opts.GatewayURL, plan.opts.KeyFile, plan.binding.Path)
-	plan.row.NeedsHookRepair = status.needsRepair || status.bindingMismatch || (action == "repair" && !status.installed)
+	plan.row.NeedsHookRepair = status.NeedsRepair || status.BindingMismatch || (action == "repair" && !status.Installed)
 	res := map[string]any{
 		"revision":          defaults.Revision + 1,
 		"action":            action,

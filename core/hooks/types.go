@@ -5,10 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/zwhu/memlane/kit/agents"
@@ -33,18 +32,35 @@ const (
 )
 
 type hostSpec struct {
-	label, hooksFile, mcpFile string
-	events                    []string
-	statusMessages            bool
-	discoveryKind             string
+	label, hooksFile, mcpFile             string
+	events                                []string
+	statusMessages                        bool
+	groupedHooks, versioned, receiptStale bool
+	discoveryKind                         string
 }
 
 var hostSpecs = map[string]hostSpec{
-	HostTraeIDE:     {label: "TRAE CN", discoveryKind: agents.HostTraeIDE, hooksFile: "hooks.json", events: ideEvents},
-	HostTraeX:       {label: "TRAE CLI", hooksFile: "cli/hooks.json", mcpFile: "traecli.toml", events: groupedEvents, statusMessages: true},
-	HostCodex:       {label: "Codex", hooksFile: "hooks.json", mcpFile: "config.toml", events: codexEvents, statusMessages: true},
-	HostAntigravity: {label: "Gemini App", hooksFile: "hooks.json", mcpFile: "mcp_config.json", events: antigravityEvents},
+	HostTraeIDE:     {label: "TRAE CN", discoveryKind: agents.HostTraeIDE, hooksFile: "hooks.json", events: ideEvents, versioned: true, receiptStale: true},
+	HostTraeX:       {label: "TRAE CLI", hooksFile: "cli/hooks.json", mcpFile: "traecli.toml", events: groupedEvents, statusMessages: true, receiptStale: true},
+	HostCodex:       {label: "Codex", hooksFile: "hooks.json", mcpFile: "config.toml", events: codexEvents, statusMessages: true, receiptStale: true},
+	HostAntigravity: {label: "Gemini App", hooksFile: "hooks.json", mcpFile: "mcp_config.json", events: antigravityEvents, groupedHooks: true},
 	HostPi:          {label: "pi"},
+}
+
+func IsCaptureManagedHost(kind string) bool {
+	return CanonicalHost(kind) != ""
+}
+
+func HostReceiptCanStale(kind string) bool {
+	return hostSpecs[CanonicalHost(kind)].receiptStale
+}
+
+func ManagedHooksPath(kind, profileDir string) string {
+	spec := hostSpecs[CanonicalHost(kind)]
+	if spec.hooksFile == "" {
+		return ""
+	}
+	return filepath.Join(profileDir, spec.hooksFile)
 }
 
 func CanonicalHost(host string) string {
@@ -94,18 +110,11 @@ func ValidateGatewayURL(raw string) error {
 }
 
 func ReadPrivateKey(path string) (string, error) {
-	f, _, err := openVerifiedRegular(path, func(info os.FileInfo) bool {
-		return info.Mode() == 0o600 && info.Size() >= 1 && info.Size() <= hookKeyFileLimit
-	})
-	if err != nil {
+	key, _, ok := agents.ReadVerifiedKeyFile(path, false)
+	if !ok {
 		return "", ErrInvalidKey
 	}
-	defer f.Close()
-	data, err := readBounded(f, hookKeyFileLimit, ErrInvalidKey)
-	if err != nil {
-		return "", err
-	}
-	return parsePrivateToken(data)
+	return key, nil
 }
 
 func readBounded(reader io.Reader, limit int64, failure error) ([]byte, error) {
@@ -114,26 +123,6 @@ func readBounded(reader io.Reader, limit int64, failure error) ([]byte, error) {
 		return nil, failure
 	}
 	return raw, nil
-}
-
-func openVerifiedRegular(path string, valid func(os.FileInfo) bool) (*os.File, os.FileInfo, error) {
-	initial, err := os.Lstat(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !valid(initial) {
-		return nil, nil, ErrInput
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, nil, ErrInput
-	}
-	info, err := f.Stat()
-	if err != nil || !valid(info) || !os.SameFile(initial, info) {
-		f.Close()
-		return nil, nil, ErrInput
-	}
-	return f, info, nil
 }
 
 func ReadPrivateKeyFile(path string) (string, error) {
@@ -145,8 +134,8 @@ func ReadPrivateKeyFile(path string) (string, error) {
 }
 
 func parsePrivateToken(data []byte) (string, error) {
-	key := strings.TrimSpace(string(data))
-	if key == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+	key, ok := agents.ParsePrintableToken(data)
+	if !ok {
 		return "", ErrInvalidKey
 	}
 	return key, nil

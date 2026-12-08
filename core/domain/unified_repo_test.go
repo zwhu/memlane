@@ -226,13 +226,6 @@ func TestUnifiedWireSeeds(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("unconfirmed fixture: %d", n)
 	}
-	top, err := s.ListSessionPage(ctx, "dataset", "", nil, 10)
-	must(t, err)
-	for _, row := range top {
-		if row.ID == "title" {
-			t.Fatal("title-only auxiliary session appeared in the directory")
-		}
-	}
 }
 
 func TestUnifiedUnknownAttemptRecoversEmptyGroup(t *testing.T) {

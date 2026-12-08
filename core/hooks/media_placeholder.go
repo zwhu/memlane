@@ -89,32 +89,27 @@ func countContentMediaBlocks(content any) (images, others int) {
 }
 
 func countMediaList(raw any, defaultImage bool) (images, others int) {
+	addURI := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if defaultImage || isImageMimeOrPath("", s) {
+			images++
+		} else {
+			others++
+		}
+	}
 	switch list := raw.(type) {
 	case []string:
 		for _, item := range list {
-			item = strings.TrimSpace(item)
-			if item == "" {
-				continue
-			}
-			if defaultImage || isImageMimeOrPath("", item) {
-				images++
-			} else {
-				others++
-			}
+			addURI(item)
 		}
 	case []any:
 		for _, item := range list {
 			switch v := item.(type) {
 			case string:
-				v = strings.TrimSpace(v)
-				if v == "" {
-					continue
-				}
-				if defaultImage || isImageMimeOrPath("", v) {
-					images++
-				} else {
-					others++
-				}
+				addURI(v)
 			case object:
 				if len(v) == 0 {
 					continue

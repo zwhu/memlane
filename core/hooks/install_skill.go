@@ -2,9 +2,7 @@ package hooks
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,7 +51,7 @@ func InstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 		return SkillInstallResult{}, err
 	}
 	desired := skills.MemlaneRecallSkillMD
-	result := SkillInstallResult{Path: target, Action: "created", SHA256: fmt.Sprintf("%x", sha256.Sum256(desired)), Version: MemlaneRecallSkillVersion}
+	result := SkillInstallResult{Path: target, Action: "created", SHA256: agents.SHA256Hex(desired), Version: MemlaneRecallSkillVersion}
 	existing, err := agents.SafeReadFile(target, 1<<20)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return SkillInstallResult{}, err
@@ -68,7 +66,7 @@ func InstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 		return result, nil
 	}
 	if !opts.DryRun {
-		if err := agents.ApplyEditPreview(filePreview(target, existing, desired, ""), 0o644); err != nil {
+		if err := agents.ApplyEditPreview(agents.NewEditPreview(target, existing, desired, ""), 0o644); err != nil {
 			return SkillInstallResult{}, err
 		}
 	}

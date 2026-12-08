@@ -9,7 +9,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -136,7 +135,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 				}
 			}
 		})
-		_, canCopy := reading.CopyBody(i.Body, !sessionHistoryMissing(*i) && (i.BodyLoaded || i.Detail != nil || (i.Document == nil && i.Preview != "")), i.ReadingState == "unavailable")
+		_, canCopy := CopyBody(i.Body, !sessionHistoryMissing(*i) && (i.BodyLoaded || i.Detail != nil || (i.Document == nil && i.Preview != "")), i.ReadingState == "unavailable")
 		leftText := ""
 		if i.Kind != "知识" {
 			leftText = "只读"

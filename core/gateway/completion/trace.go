@@ -56,8 +56,15 @@ func (t *requestTrace) log(event bridge.TraceEvent) {
 		method := traceLabel(event.Method, "thread/compacted", "item/started", "item/completed")
 		log.Printf("completion bridge request_id=%s bridge=%s event=codex_context_compaction method=%s", t.id, kind, method)
 	case "codex_token_usage":
-		log.Printf("completion bridge request_id=%s bridge=%s event=codex_token_usage last_input_tokens=%s model_context_window=%s auto_compact_limit=%s",
-			t.id, kind, traceCount(event.LastInputTokens), traceCount(event.ModelContextWindow), traceCount(event.AutoCompactTokenLimit))
+		lastIn := traceCount(event.LastInputTokens)
+		cacheRead := traceCount(event.CacheReadTokens)
+		output := traceCount(event.OutputTokens)
+		reasoning := traceCount(event.ReasoningTokens)
+		total := traceCount(event.TotalTokens)
+		hitPct := formatTotalCacheHitPct(lastIn, cacheRead)
+		schema := traceSchemaLabel(t.schema)
+		log.Printf("completion bridge request_id=%s bridge=%s event=codex_token_usage last_input_tokens=%s schema=%s cache_read_tokens=%s cache_hit_pct=%s output_tokens=%s reasoning_tokens=%s total_tokens=%s model_context_window=%s auto_compact_limit=%s",
+			t.id, kind, lastIn, schema, cacheRead, hitPct, output, reasoning, total, traceCount(event.ModelContextWindow), traceCount(event.AutoCompactTokenLimit))
 	case "pi_token_usage":
 		input := traceCount(event.InputTokens)
 		cacheRead := traceCount(event.CacheReadTokens)
@@ -123,4 +130,16 @@ func formatCacheSummary(input, cacheRead, cacheWrite string) (string, string) {
 		return "0", "0.0%"
 	}
 	return strconv.FormatUint(prompt, 10), fmt.Sprintf("%.1f%%", float64(read)*100/float64(prompt))
+}
+
+func formatTotalCacheHitPct(totalInput, cacheRead string) string {
+	total, err1 := strconv.ParseUint(totalInput, 10, 63)
+	read, err2 := strconv.ParseUint(cacheRead, 10, 63)
+	if err1 != nil || err2 != nil || read > total {
+		return "unknown"
+	}
+	if total == 0 {
+		return "0.0%"
+	}
+	return fmt.Sprintf("%.1f%%", float64(read)*100/float64(total))
 }

@@ -6,8 +6,6 @@ import (
 	"strings"
 
 	"github.com/zwhu/memlane/app/api"
-	appsearch "github.com/zwhu/memlane/app/search"
-	"github.com/zwhu/memlane/app/settings"
 )
 
 func searchHitText(i Item, query string) (string, string) {
@@ -15,7 +13,7 @@ func searchHitText(i Item, query string) (string, string) {
 	if i.SearchMatch != "关键词匹配" || preview == "" {
 		return title, preview
 	}
-	return title, appsearch.HitExcerpt(preview, query)
+	return title, HitExcerpt(preview, query)
 }
 
 func (c Client) search(ctx context.Context, projects []Project, q string, filters ...string) ([]Item, error) {
@@ -99,31 +97,4 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 		add(item)
 	}
 	return items, nil
-}
-
-func (a *App) searchFetch(scope string) appsearch.Fetcher {
-	projects, client := a.searchCatalog(scope), a.Client
-	control, hasControl := a.accessClient()
-	page := a.searchPage
-	if hasControl {
-		page.ClientFactory = func() (appsearch.Searcher, error) {
-			if _, err := readingIdentity(Client{Config: client.Config}); err != nil {
-				return nil, err
-			}
-			return newAppAPIClient(control)
-		}
-	}
-	modern := page.APIFetcher(scope)
-	return func(ctx context.Context, query string, publish func(appsearch.Publication)) {
-		if len(projects) == 0 {
-			publish(appsearch.Publication{Sequence: 1, Rows: []Item{}, Loaded: true, Done: true})
-			return
-		}
-		if !hasControl {
-			err := fmt.Errorf("控制面服务不可用，无法加载最近记忆")
-			publish(appsearch.Publication{Sequence: 1, Err: err, Message: settings.ControlUserError(err), Done: true})
-			return
-		}
-		modern(ctx, query, publish)
-	}
 }

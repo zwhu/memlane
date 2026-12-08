@@ -115,19 +115,6 @@ func NewEventStreamClient(cfg EventStreamConfig) (*EventStreamClient, error) {
 	}, nil
 }
 
-func (c *Client) NewEventStream(cfg EventStreamConfig) (*EventStreamClient, error) {
-	if strings.TrimSpace(cfg.BaseURL) == "" {
-		cfg.BaseURL = c.baseURL
-	}
-	if strings.TrimSpace(cfg.ManagementToken) == "" && strings.TrimSpace(cfg.ManagementTokenFile) == "" {
-		cfg.ManagementToken = c.token
-	}
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = c.http
-	}
-	return NewEventStreamClient(cfg)
-}
-
 func (c *EventStreamClient) LastEventID() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()

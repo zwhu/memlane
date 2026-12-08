@@ -450,7 +450,7 @@ func TestPiExtensionDeepSeekStrictJSONSchema(t *testing.T) {
 		"required":             []any{"ok"},
 		"additionalProperties": false,
 	}
-	rendered, digest, err := renderPiExtension(opts, schema)
+	rendered, digest, err := renderPiExtension(opts, schema, "memlane:testkey")
 	if err != nil {
 		t.Fatalf("renderPiExtension: %v", err)
 	}
@@ -458,13 +458,13 @@ func TestPiExtensionDeepSeekStrictJSONSchema(t *testing.T) {
 		t.Fatal("renderPiExtension returned empty digest")
 	}
 	script := string(rendered)
-	wantDeepSeek := `return {...payload, text: {format: {type: "json_schema", name, strict: true, schema}}};`
-	if !strings.Contains(script, wantDeepSeek) {
-		t.Fatalf("DeepSeek Responses text.format missing strict: true in rendered extension:\n%s", script)
+	wantDeepSeek := `text: {format: {type: "json_schema", name, strict: true, schema}}`
+	if !strings.Contains(script, wantDeepSeek) || !strings.Contains(script, "prompt_cache_key: cacheKey") || !strings.Contains(script, "input: stripDynamicCwd(payload.input)") {
+		t.Fatalf("DeepSeek Responses payload missing strict schema or cache prefix handling in rendered extension:\n%s", script)
 	}
-	wantOllama := `return {...payload, response_format: {type: "json_schema", json_schema: {name, strict: true, schema}}};`
-	if !strings.Contains(script, wantOllama) {
-		t.Fatalf("Ollama response_format missing strict: true in rendered extension:\n%s", script)
+	wantOllama := `response_format: {type: "json_schema", json_schema: {name, strict: true, schema}}`
+	if !strings.Contains(script, wantOllama) || !strings.Contains(script, "messages: stripDynamicCwd(payload.messages)") {
+		t.Fatalf("Ollama payload missing strict schema or cache prefix handling in rendered extension:\n%s", script)
 	}
 	if !strings.Contains(string(PiExtensionSource()), wantDeepSeek) {
 		t.Fatal("PiExtensionSource() missing DeepSeek strict: true")

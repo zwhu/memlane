@@ -7,7 +7,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
-	"github.com/zwhu/memlane/app/reading"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -176,8 +175,6 @@ func profileReaderListTheme() *ui.Theme {
 	return profileReaderThemeVal
 }
 
-var splitProfileMarkdownChunks = reading.SplitProfileMarkdownChunks
-
 func profileCachedMarkdownChunks(s *userProfilesState) (string, []string) {
 	return s.Markdown.Resolve(s.BodyKey, s.Body)
 }
@@ -237,7 +234,7 @@ func (a *App) userProfileReaderPane(c *ui.Context) {
 		normalized, chunks := s.Markdown.Resolve(s.BodyKey, s.Body)
 		if s.Body != "" && len(chunks) > 1 {
 			ui.Themed(c, profileReaderListTheme()).Grow(1).MinHeight(0).FillWidth().Background(ui.Transparent).Children(func() {
-				reading.RenderProfileWithHeader(c, p.ID, s.BodyKey, chunks, &s.ReaderList, &s.Scroll, readerMaxW,
+				RenderProfileWithHeader(c, p.ID, s.BodyKey, chunks, &s.ReaderList, &s.Scroll, readerMaxW,
 					a.v4MarkdownOptions(fsReading), func() { a.userProfileReaderHeader(c, p, s) })
 			})
 			a.userProfileFooterBar(c, p)
@@ -306,7 +303,7 @@ func (a *App) userProfileFooterBar(c *ui.Context, p userProfile) {
 			kitui.DangerOutlineButton(c, &tok.Tokens, "删除画像", false, func() { s.DeleteOpen = true }).Disabled(s.Busy || p.Working())
 		}
 		kitui.OutlineButton(c, &tok.Tokens, "复制正文", kitui.IconCopy, func() {
-			if body, ok := reading.ProfileCopy(s.Body); ok {
+			if body, ok := ProfileCopy(s.Body); ok {
 				c.WriteClipboard(body)
 			}
 			s.Copied, s.CopyUntil = "正文", time.Now().Add(3*time.Second)

@@ -59,7 +59,7 @@ func EnsureBoundAgentKey(storeRoot, keyFile, legacyFile string) (created bool, e
 	if err != nil {
 		return false, err
 	}
-	err = agents.ApplyEditPreview(filePreview(path, nil, []byte(token), "provision agent key"), 0o600)
+	err = agents.ApplyEditPreview(agents.NewEditPreview(path, nil, []byte(token), "provision agent key"), 0o600)
 	if err != nil && !errors.Is(err, os.ErrExist) {
 		return false, err
 	}

@@ -127,7 +127,7 @@ func (s *session) inspectHostHooks(hosts []agents.DetectedHost) {
 			continue
 		}
 		files, _ := agents.HookTrustConfigFiles(host.Kind, host.ProfileDir)
-		if supportsHookTrust(host.Kind) && agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, files, s.syncedOrCurrentHookBinary(host)) {
+		if agents.SupportsHookTrust(host.Kind) && agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, files, s.syncedOrCurrentHookBinary(host)) {
 			probes.Go(func() {
 				ctx, cancel := context.WithTimeout(s.ctx, doctorHookTrustProbeTimeout)
 				defer cancel()

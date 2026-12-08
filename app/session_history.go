@@ -11,7 +11,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
@@ -399,9 +398,9 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 				if reloaded {
 					target.Subagents = nil
 				}
-				target.Subagents = reading.AppendDistinct(target.Subagents, mapRawSubagents(parent.Dataset, parentTitle, resp.Items), Item.Key)
+				target.Subagents = AppendDistinct(target.Subagents, mapRawSubagents(parent.Dataset, parentTitle, resp.Items), Item.Key)
 				target.SubagentTotalCount = max(target.SubagentTotalCount, len(target.Subagents))
-				target.Subagents, _ = reading.EnforceSlidingWindowDir(target.Subagents, true)
+				target.Subagents, _ = EnforceSlidingWindowDir(target.Subagents, true)
 				target.SubagentsHasMore, target.SubagentsNextCursor = resp.HasMore, resp.NextCursor
 			})
 			if err != nil && readingUnavailable(err) {

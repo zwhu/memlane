@@ -166,10 +166,19 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 		}
 		t.finished = true
 		if opts.OnTrace != nil {
-			inputTokens := traceTokenCount(object(row["usage"])["input_tokens"])
+			usage := object(row["usage"])
+			inputTokens := traceTokenCount(usage["input_tokens"])
 			if inputTokens != "unknown" {
-				opts.trace(TraceEvent{Event: "codex_token_usage", LastInputTokens: inputTokens,
-					ModelContextWindow: "unknown", AutoCompactTokenLimit: "unknown"})
+				opts.trace(TraceEvent{
+					Event:                 "codex_token_usage",
+					LastInputTokens:       inputTokens,
+					ModelContextWindow:    "unknown",
+					AutoCompactTokenLimit: "unknown",
+					CacheReadTokens:       optionalTraceTokenCount(usage, "cached_input_tokens", "cachedInputTokens"),
+					OutputTokens:          optionalTraceTokenCount(usage, "output_tokens", "outputTokens"),
+					ReasoningTokens:       optionalTraceTokenCount(usage, "reasoning_tokens", "reasoning_output_tokens", "reasoningOutputTokens"),
+					TotalTokens:           optionalTraceTokenCount(usage, "total_tokens", "totalTokens"),
+				})
 			}
 		}
 	case "turn.failed", "error":

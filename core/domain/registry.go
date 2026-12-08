@@ -6,14 +6,15 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/zwhu/memlane/core/wire"
 )
 
-type AccessLevel string
+type AccessLevel = wire.AccessLevel
 
 const (
-	AccessNone     AccessLevel = "none"
-	AccessRead     AccessLevel = "read"
-	AccessMaintain AccessLevel = "maintain"
+	AccessNone     = wire.AccessNone
+	AccessRead     = wire.AccessRead
+	AccessMaintain = wire.AccessMaintain
 )
 
 func ValidateAccessLevel(access AccessLevel) error {

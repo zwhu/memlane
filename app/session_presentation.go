@@ -3,30 +3,10 @@ package app
 import (
 	"fmt"
 	"strings"
-
-	"github.com/zwhu/memlane/app/reading"
 )
 
-func agentBrandFromKind(raw string) (kind, display string, ok bool) {
-	return reading.AgentBrandFromKind(raw)
-}
-
-func agentBrandFromID(raw string) (kind, display string, ok bool) {
-	return reading.AgentBrandFromID(raw)
-}
-
-func sessionIdentity(id string) string { return reading.SessionIdentity(id) }
-
-func sessionIdentityWithAgent(id, agentID string) string {
-	return reading.SessionIdentityWithAgent(id, agentID)
-}
-
-func sessionIdentityWithAgentKind(id, agentID, agentKind string) string {
-	return reading.SessionIdentityWithAgentKind(id, agentID, agentKind)
-}
-
 func itemSessionIdentity(i Item) string {
-	return reading.SessionIdentityWithAgentKind(i.ID, itemSourceAgentID(i), itemSourceAgentKind(i))
+	return sessionIdentityWithAgentKind(i.ID, itemSourceAgentID(i), itemSourceAgentKind(i))
 }
 func sessionCoverage(d SessionDetail) string {
 	return fmt.Sprintf("已保存 %d 轮问答 · %d 条工具轨迹", d.Count, d.ToolCount)
@@ -122,5 +102,3 @@ func sessionSourceAgentDisplay(i Item) string {
 	}
 	return orDefault(itemSourceAgentID(i), "Agent 未记录")
 }
-
-func codexAuxiliaryLabel(kind string) string { return reading.CodexAuxiliaryLabel(kind) }

@@ -8,19 +8,9 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane/app/api"
-	appgraph "github.com/zwhu/memlane/app/graph"
 	"github.com/zwhu/memlane/app/shell"
 	officialgraph "github.com/zwhu/memlane/web/official-graph"
 )
-
-type (
-	GraphHost = appgraph.Host
-	graphLoad = appgraph.LoadResult
-)
-
-func RegisterGraph(dir string) (*GraphHost, error)     { return appgraph.Register(dir) }
-func RegisterGraphFS(assets fs.FS) (*GraphHost, error) { return appgraph.RegisterFS(assets) }
 
 var embeddedGraph = sync.OnceValues(func() (fs.FS, error) {
 	return officialgraph.DistFS()
@@ -28,51 +18,19 @@ var embeddedGraph = sync.OnceValues(func() (fs.FS, error) {
 
 func (a *App) initGraph(dir string) {
 	assets, _ := embeddedGraph()
-	a.graphController.Controller = appgraph.New(appgraph.Deps{
-		Shell: a.shellContext(), AssetsDir: dir, EmbeddedAssets: assets,
-		HasControl:       func() bool { return a.Config.ProjectControl != nil },
-		OnOpenNodeSource: a.graphSource, OnWindowClosed: a.startupDeferred.stopAllTimers,
-		OnRenderError: func(err error) {
-			if a.page == "图谱" {
-				a.graphController.Error = err.Error()
-			}
-		},
-	})
+	a.graphController = newGraphController(graphDeps{app: a, Shell: a.shellContext(), AssetsDir: dir, EmbeddedAssets: assets})
 }
 
-func (a *App) configureGraphTransport() {
-	g := &a.graphController.Controller
-	g.ClientFactory = nil
-	control, ok := a.accessClient()
-	if a.Update == nil || !ok {
-		return
-	}
-	client := a.Client
-	g.ClientFactory = func() (*api.Client, error) {
-		if _, err := readingIdentity(Client{Config: client.Config}); err != nil {
-			return nil, err
-		}
-		return newAppAPIClient(control)
-	}
-}
-
-func (a *App) BindGraphWindow(win *mygo.Window) { a.graphController.BindWindow(win) }
-func (a *App) verifyGraphAssetsAsync() {
-	a.configureGraphTransport()
-	a.graphController.VerifyAssetsAsync()
-}
-func (a *App) EnsureGraphAttached() { a.configureGraphTransport(); a.graphController.EnsureAttached() }
-func (a *App) PrewarmGraph()        { a.configureGraphTransport(); a.graphController.Prewarm() }
-func (a *App) AttachGraph(win *mygo.Window) error {
-	a.configureGraphTransport()
-	return a.graphController.Attach(win)
-}
-func (a *App) loadGraph()                 { a.configureGraphTransport(); a.graphController.Load() }
-func (a *App) graphView(c *ui.Context)    { a.graphController.RenderView(c) }
-func (a *App) resetGraphView(mode string) { a.graphController.ResetView(mode) }
-func (a *App) cancelGraphLoad()           { a.graphController.CancelLoad() }
+func (a *App) BindGraphWindow(win *mygo.Window)   { a.graphController.BindWindow(win) }
+func (a *App) verifyGraphAssetsAsync()             { a.graphController.VerifyAssetsAsync() }
+func (a *App) EnsureGraphAttached()                { a.graphController.EnsureAttached() }
+func (a *App) PrewarmGraph()                       { a.graphController.Prewarm() }
+func (a *App) AttachGraph(win *mygo.Window) error  { return a.graphController.Attach(win) }
+func (a *App) loadGraph()                          { a.graphController.Load() }
+func (a *App) graphView(c *ui.Context)             { a.graphController.RenderView(c) }
+func (a *App) resetGraphView(mode string)          { a.graphController.ResetView(mode) }
+func (a *App) cancelGraphLoad()                    { a.graphController.CancelLoad() }
 func (a *App) reloadGraphAssetsAfterOwnerSwitch(dir string) {
-	a.configureGraphTransport()
 	a.graphController.ReloadAssets(dir, a.page == "图谱")
 }
 
@@ -82,7 +40,7 @@ func (a *App) graphSource() {
 		return
 	}
 	a.graphController.SourceError = ""
-	id := appgraph.SourceDocumentID(a.graphController.Selection)
+	id := graphSourceDocumentID(a.graphController.Selection)
 	if id == "" {
 		a.graphController.SourceError = "该节点为聚合概念，没有对应的单篇来源文档。"
 		return

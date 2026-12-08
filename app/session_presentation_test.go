@@ -15,7 +15,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	appsearch "github.com/zwhu/memlane/app/search"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/gateway"
@@ -572,7 +571,7 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 	// 5. Unified search via real gateway -> app/search -> desktopSearchItems preserves TRAE icon & identity.
 	searchResp, err := apiClient.Search(ctx, api.SearchRequest{Query: traeUUID, Filter: "all", Limit: 10})
 	check(err)
-	desktopItems := appsearch.MapSearchResponse(searchResp, traeUUID, map[string]bool{datasetID: true})
+	desktopItems := MapSearchResponse(searchResp, traeUUID, map[string]bool{datasetID: true})
 	requiref(t, len(desktopItems) >= 2, "unified search desktop items = %d, want >=2", len(desktopItems))
 	for _, item := range desktopItems {
 		if recentAgentIcon(item) != traeIcon || sourceAgentName(item) != "TRAE CLI" {
@@ -774,7 +773,7 @@ func TestAgentKindIconParityWithoutIDPrefix(t *testing.T) {
 	// 5. Unified search preserves agent_kind="codex" on both knowledge & session hits.
 	searchResp, err := apiClient.Search(ctx, api.SearchRequest{Query: sessionID, Filter: "all", Limit: 10})
 	check(err)
-	desktopItems := appsearch.MapSearchResponse(searchResp, sessionID, map[string]bool{datasetID: true})
+	desktopItems := MapSearchResponse(searchResp, sessionID, map[string]bool{datasetID: true})
 	requiref(t, len(desktopItems) >= 2, "search items = %d, want >=2", len(desktopItems))
 	for _, item := range desktopItems {
 		requiref(t, !(recentAgentIcon(item) != codexIcon || sourceAgentName(item) != "Codex"), "search item (%s %s) lost codex kind: kind=%q agent=%q", item.Kind, item.ID, item.SourceAgentKind, item.SourceAgent)

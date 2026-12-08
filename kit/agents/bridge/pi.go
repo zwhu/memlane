@@ -20,6 +20,17 @@ const digest = __DIGEST__;
 const provider = __PROVIDER__;
 const prefix = __PREFIX__;
 const name = __NAME__;
+const cacheKey = __CACHE_KEY__;
+const stripDynamicCwd = (items) => {
+  if (!Array.isArray(items) || items.length === 0) return items;
+  const first = items[0];
+  if (!first || typeof first !== "object" || (first.role !== "system" && first.role !== "developer") || typeof first.content !== "string") {
+    return items;
+  }
+  const cleaned = first.content.replace(/\nCurrent working directory: [^\n]*$/, "");
+  if (cleaned === first.content) return items;
+  return [{...first, content: cleaned}, ...items.slice(1)];
+};
 
 export default function (pi) {
   if (provider === "deepseek") {
@@ -48,10 +59,19 @@ export default function (pi) {
         throw new Error("Unexpected Responses payload");
       }
       evidence("_bound");
-      return {...payload, text: {format: {type: "json_schema", name, strict: true, schema}}};
+      return {
+        ...payload,
+        input: stripDynamicCwd(payload.input),
+        prompt_cache_key: cacheKey,
+        text: {format: {type: "json_schema", name, strict: true, schema}}
+      };
     }
     evidence("_bound");
-    return {...payload, response_format: {type: "json_schema", json_schema: {name, strict: true, schema}}};
+    return {
+      ...payload,
+      messages: stripDynamicCwd(payload.messages),
+      response_format: {type: "json_schema", json_schema: {name, strict: true, schema}}
+    };
   });
   pi.on("after_provider_response", (event) => evidence("_response", {status: event.status}));
 };
@@ -60,7 +80,16 @@ export default function (pi) {
 // PiExtensionSource identifies the trusted adapter template for runtime validation.
 func PiExtensionSource() []byte { return []byte(piExtension) }
 
-func renderPiExtension(opts ExecOptions, schema map[string]any) ([]byte, string, error) {
+func piSystemPrompt(req *ParsedRequest) string {
+	return req.System + "\nReturn only JSON matching:\n" + encodeJSON(req.TransportSchema)
+}
+
+func piPromptCacheKey(provider, model, systemPrompt string) string {
+	sum := sha256.Sum256([]byte(provider + "\x00" + model + "\x00" + systemPrompt))
+	return "memlane:" + hex.EncodeToString(sum[:8])
+}
+
+func renderPiExtension(opts ExecOptions, schema map[string]any, cacheKey string) ([]byte, string, error) {
 	raw, err := json.Marshal(schema)
 	if err != nil {
 		return nil, "", err
@@ -69,7 +98,7 @@ func renderPiExtension(opts ExecOptions, schema map[string]any) ([]byte, string,
 	digest := hex.EncodeToString(sum[:])
 	script := strings.NewReplacer("__SCHEMA__", string(raw), "__DIGEST__", encodeJSON(digest),
 		"__PROVIDER__", encodeJSON(opts.BridgeProvider), "__PREFIX__", encodeJSON(opts.SchemaEventPrefix),
-		"__NAME__", encodeJSON(opts.SchemaName)).Replace(piExtension)
+		"__NAME__", encodeJSON(opts.SchemaName), "__CACHE_KEY__", encodeJSON(cacheKey)).Replace(piExtension)
 	return []byte(script), digest, nil
 }
 
@@ -106,7 +135,7 @@ func stagePiIdentity(opts ExecOptions, w workspace) error {
 	return os.Symlink(filepath.Join(opts.AuthHome, "auth.json"), filepath.Join(w.private, "auth.json"))
 }
 
-func stagePi(opts ExecOptions, w workspace, req *ParsedRequest) (string, string, error) {
+func stagePi(opts ExecOptions, w workspace, req *ParsedRequest, systemPrompt string) (string, string, error) {
 	if err := stagePiIdentity(opts, w); err != nil {
 		return "", "", err
 	}
@@ -117,7 +146,8 @@ func stagePi(opts ExecOptions, w workspace, req *ParsedRequest) (string, string,
 	if err := os.WriteFile(filepath.Join(w.private, "settings.json"), []byte(encodeJSON(settings)), 0o600); err != nil {
 		return "", "", err
 	}
-	extension, digest, err := renderPiExtension(opts, req.TransportSchema)
+	cacheKey := piPromptCacheKey(opts.BridgeProvider, opts.Model, systemPrompt)
+	extension, digest, err := renderPiExtension(opts, req.TransportSchema, cacheKey)
 	if err != nil {
 		return "", "", err
 	}
@@ -147,7 +177,8 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 			out, err = "", terminalFault("pi_native_schema_unconfirmed")
 		}
 	}()
-	extension, digest, e := stagePi(opts, w, req)
+	systemPrompt := piSystemPrompt(req)
+	extension, digest, e := stagePi(opts, w, req, systemPrompt)
 	if e != nil {
 		if agentErr, ok := e.(*agents.AgentError); ok {
 			return "", fault(agentErr.Code, agentErr.Status)
@@ -155,7 +186,7 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 		return "", fault("pi_process_unavailable", 503)
 	}
 	t, err := w.start(ctx, opts, reqClock, "--provider", opts.BridgeProvider, "--model", opts.Model,
-		"--system-prompt", req.System, "--extension", extension)
+		"--system-prompt", systemPrompt, "--extension", extension)
 	if err != nil {
 		return "", err
 	}
@@ -168,7 +199,7 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 	if err = p.checkPiState(ctx, opts); err != nil {
 		return "", err
 	}
-	id, err := p.request(ctx, reqClock, "prompt", map[string]any{"message": req.Prompt + "\nReturn only JSON matching:\n" + encodeJSON(req.TransportSchema)})
+	id, err := p.request(ctx, reqClock, "prompt", map[string]any{"message": req.Prompt})
 	if err != nil {
 		return "", err
 	}

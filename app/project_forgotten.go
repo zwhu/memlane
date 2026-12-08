@@ -10,7 +10,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -128,7 +127,7 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 						extra = append(extra, forgottenItemFromAPI(dataset, row))
 					}
 				}
-				s.Items = reading.AppendDistinct(s.Items, extra, Item.Key)
+				s.Items = AppendDistinct(s.Items, extra, Item.Key)
 				return
 			}
 			s.Loading = false
@@ -276,7 +275,7 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 	if !s.Loaded && !s.Loading && s.Error == "" && a.Update != nil {
 		a.loadForgottenMemories(s, false)
 	}
-	if s.More && s.Loaded && !s.Loading && !s.ForgottenAppending && s.Error == "" && reading.NearRawListEnd(s.ListScroll.Y, s.ListScroll.MaxY) {
+	if s.More && s.Loaded && !s.Loading && !s.ForgottenAppending && s.Error == "" && NearRawListEnd(s.ListScroll.Y, s.ListScroll.MaxY) {
 		a.appendForgottenMemories(s)
 	}
 	opts := kitui.ReadingPaneOptions{
@@ -381,7 +380,7 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 			}
 		})
 	}
-	_, canCopy := reading.CopyBody(i.Body, i.BodyLoaded && i.ReadingState == "ready" && strings.TrimSpace(i.Body) != "", i.ReadingState == "unavailable")
+	_, canCopy := CopyBody(i.Body, i.BodyLoaded && i.ReadingState == "ready" && strings.TrimSpace(i.Body) != "", i.ReadingState == "unavailable")
 	opts.DetailFooter = func() {
 		a.detailCopyFooterContent(c, "只读 · 已停止参与自动召回", canCopy, true, func() {
 			if s.Selected != nil && s.Selected.Key() == i.Key() && s.Selected.BodyLoaded && s.Selected.ReadingState == "ready" {

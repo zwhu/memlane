@@ -10,14 +10,12 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/internal/controlplane"
 )
 
 var (
 	sharedHTTPTransport = controlplane.NewLoopbackTransport()
-	sourceCalendarDate  = reading.SourceCalendarDate
 )
 
 type (
@@ -43,7 +41,7 @@ func LoadConfig(path string) (Config, error)       { return settings.LoadConfig(
 func documentSession(d Document) string            { return uniqueLearningSession(d) }
 func metadataString(d Document, key string) string { v, _ := d.Metadata[key].(string); return v }
 func documentKnowledgeDay(d Document, loc *time.Location) (string, bool) {
-	return reading.KnowledgeDay(loc, d.Created, d.FirstSourceDate, metadataString(d, "first_source_date"), metadataString(d, "session_date"))
+	return KnowledgeDay(loc, d.Created, d.FirstSourceDate, metadataString(d, "first_source_date"), metadataString(d, "session_date"))
 }
 
 type Client struct {
@@ -206,7 +204,7 @@ func (c Client) read(ctx context.Context, i Item) (Item, error) {
 		}
 		res, err := control.readingBody(ctx, i.Dataset, i.ID)
 		if err == nil {
-			if err := reading.ValidateBody(i.Dataset, i.ID, res.DatasetID, res.DocumentID, &res.Content); err != nil {
+			if err := ValidateBody(i.Dataset, i.ID, res.DatasetID, res.DocumentID, &res.Content); err != nil {
 				return i, err
 			}
 			i.Body, i.BodyLoaded = res.Content, true
@@ -215,7 +213,7 @@ func (c Client) read(ctx context.Context, i Item) (Item, error) {
 			}
 			return i, nil
 		}
-		if !settings.IsControlAuthDenied(err) && (reading.Status(err, http.StatusNotFound) || settings.IsControlErrorCode(err, http.StatusNotFound, "document_not_found")) {
+		if !settings.IsControlAuthDenied(err) && (readingAPIStatus(err, http.StatusNotFound) || settings.IsControlErrorCode(err, http.StatusNotFound, "document_not_found")) {
 			return i, &OfficialHTTPError{Status: http.StatusNotFound, Body: "document_not_found"}
 		}
 		return i, err
@@ -271,7 +269,7 @@ func (c Client) documentInfoByID(ctx context.Context, dataset, id string) (Item,
 	}
 	res, err := withAPIClient(control, func(cl *api.Client) (api.DocumentDetail, error) { return cl.GetKnowledgeDocument(ctx, dataset, id) })
 	if err != nil {
-		if !reading.Status(err, http.StatusUnauthorized, http.StatusForbidden) && !settings.IsControlAuthDenied(err) && isAPIErrorCode(err, "document_not_found") {
+		if !readingAPIStatus(err, http.StatusUnauthorized, http.StatusForbidden) && !settings.IsControlAuthDenied(err) && isAPIErrorCode(err, "document_not_found") {
 			return Item{}, fmt.Errorf("未找到可定位的文档出处")
 		}
 		return Item{}, err
@@ -283,7 +281,7 @@ func (c Client) documentInfoByID(ctx context.Context, dataset, id string) (Item,
 	item := catalogItemToItem(res.CatalogItem, "")
 	if res.Content != "" {
 		content := res.Content
-		if err := reading.ValidateBody(dataset, id, res.DatasetID, docID, &content); err != nil {
+		if err := ValidateBody(dataset, id, res.DatasetID, docID, &content); err != nil {
 			return Item{}, err
 		}
 		item.Body, item.BodyLoaded = content, true

@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -282,7 +283,10 @@ func TestRetryFailedProjectScope(t *testing.T) {
 		must(t, err)
 		_, err = store.ClaimNextInboxItem(ctx)
 		must(t, err)
-		must(t, store.MarkInboxFailed(ctx, item.ID, "test failure"))
+		must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE messages SET capture_phase='failed' WHERE task_id=?`, item.ID)
+			return err
+		}))
 	}
 	for _, tc := range []struct {
 		project string
@@ -398,14 +402,16 @@ func TestIngestPersistsSessionRelations(t *testing.T) {
 		"message_id":"m4","kind":"capture_trace","content":{"origin_function":"Edit"}
 	}`, http.StatusAccepted)
 
-	rels, err := store.ListSessionRelations(ctx, "ds")
+	sessions, err := store.ListCatalogSessions(ctx, "ds", 20)
 	must(t, err)
-	if len(rels) != 2 {
-		t.Fatalf("session relations = %+v, want 2", rels)
+	byID := map[string]domain.CatalogSession{}
+	for _, s := range sessions {
+		if s.ParentSessionID != "" {
+			byID[s.SessionID] = s
+		}
 	}
-	byID := map[string]domain.SessionRelation{}
-	for _, r := range rels {
-		byID[r.SessionID] = r
+	if len(byID) != 2 {
+		t.Fatalf("session relations = %+v, want 2", byID)
 	}
 	if r := byID["child-top"]; r.ParentSessionID != "parent-1" || r.SubagentRole != "research" {
 		t.Fatalf("child-top relation = %+v", r)
@@ -1747,15 +1753,12 @@ func TestSubagentNonBTWArchiveOnlyEndToEnd(t *testing.T) {
 		t.Fatalf("child-wt session-history qas=%d traces=%d, want 2 and 2", len(childQAs), len(childTraces))
 	}
 
-	// 5. Remains readable via ReadArchive after PruneSucceededInboxPayloads.
-	_, err := store.PruneSucceededInboxPayloads(ctx, "2099-01-01T00:00:00.000000+00:00")
-	must(t, err)
 	agentObj, err := store.GetAgent(ctx, "agent")
 	must(t, err)
 	readback, err := s.ReadArchive(ctx, agentObj, mcp.ReadArchiveRequest{ProjectID: "p", SessionID: "child-wt", IncludeTraces: "full"})
 	must(t, err)
 	if len(readback.Messages) != 4 {
-		t.Fatalf("ReadArchive child-wt after prune = %d messages, want 4: %+v", len(readback.Messages), readback.Messages)
+		t.Fatalf("ReadArchive child-wt = %d messages, want 4: %+v", len(readback.Messages), readback.Messages)
 	}
 
 	// 6. POST /session-end on non-btw child sessions triggers ZERO background extraction calls.

@@ -14,7 +14,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	appsearch "github.com/zwhu/memlane/app/search"
 	"github.com/zwhu/memlane/app/shell"
 )
 
@@ -584,7 +583,7 @@ func TestSearchRawQAResultJumpsToRawRecordsSession(t *testing.T) {
 	a := projectUIFixture()
 	a.Update = nil
 	origin := a.readingLocation()
-	i := Item{ID: "rawqa:entry-uuid-1", Dataset: "ds", Kind: appsearch.KindRawQA, SourceDocument: "rawqa:entry-uuid-1",
+	i := Item{ID: "rawqa:entry-uuid-1", Dataset: "ds", Kind: KindRawQA, SourceDocument: "rawqa:entry-uuid-1",
 		Source: "sess-9", SourceAgent: "agy", SourceUser: "u-1", SourceEntryIDs: []string{"entry-uuid-1"}, Title: "安装 cua", Preview: "安装 cua-driver"}
 	if err := a.openReadingResult(i, origin); err != nil {
 		t.Fatal(err)
@@ -606,12 +605,12 @@ func TestSearchRawQAResultJumpsToRawRecordsSession(t *testing.T) {
 func TestSearchRawQAResultWithoutSessionStillLandsInRawRecords(t *testing.T) {
 	a := projectUIFixture()
 	a.Update = nil
-	i := Item{ID: "rawqa:e-2", Dataset: "ds", Kind: appsearch.KindRawQA, SourceDocument: "rawqa:e-2", Preview: "no session"}
+	i := Item{ID: "rawqa:e-2", Dataset: "ds", Kind: KindRawQA, SourceDocument: "rawqa:e-2", Preview: "no session"}
 	require(t, a.openReadingResult(i, a.readingLocation()) == nil, "raw QA without session must not error")
 	s := a.state()
 	require(t, a.page == "知识" && a.kind == "原始记录" && s.RawRecall != nil && s.RawRecall.UnavailableOnly,
 		"missing session should fall back to 原始记录 with the unavailable banner", a.page, a.kind, s.RawRecall)
-	err := a.openReadingResult(Item{ID: "rawqa:e-3", Dataset: "gone", Kind: appsearch.KindRawQA}, a.readingLocation())
+	err := a.openReadingResult(Item{ID: "rawqa:e-3", Dataset: "gone", Kind: KindRawQA}, a.readingLocation())
 	require(t, err != nil, "unknown dataset must report an invalid scope")
 }
 

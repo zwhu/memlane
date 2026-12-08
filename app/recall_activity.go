@@ -5,11 +5,10 @@ import (
 	"strings"
 
 	"github.com/zwhu/memlane/app/api"
-	appoverview "github.com/zwhu/memlane/app/overview"
 )
 
-type RecallHit = appoverview.RecallHit
-type RecallEvent = appoverview.RecallEvent
+type RecallHit = api.ActivityRecallHit
+type RecallEvent = api.ActivityRecallEvent
 
 const maxRawRecallAutoAdvancePages = 10
 
@@ -125,7 +124,7 @@ func (c ProjectControlClient) recallEvents(ctx context.Context, limit int) ([]Re
 }
 
 func mergeRecallActivity(events []overviewEvent, recalls []RecallEvent, projects []Project, want int) ([]overviewEvent, bool) {
-	return appoverview.MergeRecallActivity(events, recalls, overviewProjectRefs(projects), want)
+	return MergeRecallActivity(events, recalls, overviewProjectRefs(projects), want)
 }
 
 func (a *App) openRecalledCards(event RecallEvent, dataset, kind string) {

@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/internal/controlplane"
+	"github.com/zwhu/memlane/kit/agents"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -79,6 +80,15 @@ func formatAutoCaptureStatus(enabled bool, updatedAt, actor, reason string) (str
 	}
 	why := ternary(actor == "system", "由系统暂停", ternary(reason == "user_disabled" || actor == "user", "由用户关闭", "原因未记录"))
 	return "自动采集已关闭", fmt.Sprintf("自动采集已暂停 · %s · %s；关闭期间的新会话不会自动采集，开启右侧开关可恢复。", ts, why), "neutral"
+}
+
+func isExtractionTimeoutCode(code string) bool {
+	switch code {
+	case "pi_timeout", "codex_timeout", "antigravity_timeout", "engine_timeout":
+		return true
+	default:
+		return false
+	}
 }
 
 func formatInboxFailureUI(rawErr, lastErrorAt string, recent []api.InboxFailure) (headline, detail, tech string) {
@@ -549,14 +559,28 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 		}
 		if failed {
 			headline, detail, tech := formatInboxFailureUI(q.LastError, q.LastErrorAt, q.RecentFailures)
+			highEffortTimeout := false
+			timeoutEffort := ""
+			if len(q.RecentFailures) > 0 && isExtractionTimeoutCode(q.RecentFailures[0].ErrorCode) {
+				if _, _, eff, controllable := activeAgentEffectiveEffort(a.integrations.Generation); controllable && agents.IsHighReasoningEffort(eff) {
+					highEffortTimeout = true
+					timeoutEffort = eff
+				}
+			}
+			desc := headline + " · " + detail
+			if highEffortTimeout {
+				desc += fmt.Sprintf(" 当前开启了高思考（%s），容易导致等待超时，建议先调低思考强度再重试。", timeoutEffort)
+			}
 			ui.Column(c.Key("proj-inbox-failure-item-" + p.ID)).FillWidth().Gap(0).Children(func() {
 				kitui.Row(c, tok, kitui.RowOptions{
 					Key: "proj-inbox-failure-" + p.ID, Title: ternary(q.InboxFailed > 0, fmt.Sprintf("采集队列有 %d 项失败", q.InboxFailed), "最近采集失败"),
 					Error: q.InboxRetryError, Leading: func() { kitui.StatusDot(c, tok, "fail") },
-					DescExtra: func() { kitui.Text(c, tok, headline+" · "+detail, kitui.RoleBody).FillWidth().MinWidth(0) },
+					DescExtra: func() { kitui.Text(c, tok, desc, kitui.RoleBody).FillWidth().MinWidth(0) },
 					Control: func() {
 						if len(q.RecentFailures) > 0 && q.RecentFailures[0].ErrorCode == "codex_model_unavailable" {
 							kitui.SmallButton(c, tok, "打开提炼设置", nil, a.openSettingsFromDeferredBanner)
+						} else if highEffortTimeout {
+							kitui.SmallButton(c, tok, "调低思考强度", nil, a.openActiveAgentEffortSettings)
 						}
 						if tech != "" {
 							kitui.SmallButton(c, tok, ternary(q.ShowFailureTech, "收起技术详情", "查看技术详情"), nil, func() { q.ShowFailureTech = !q.ShowFailureTech })

@@ -1,9 +1,12 @@
 package hooks
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -31,40 +34,162 @@ var (
 	antigravityEvents = []string{SessionStart, PreInvocation, PostToolUse, Stop}
 )
 
-func (e hookEdit) grouped(doc object, remove bool) error {
-	if e.host == HostTraeIDE && !remove {
+func (e hookEdit) editDoc(doc object, remove bool) error {
+	spec := hostSpecs[e.host]
+	if spec.versioned && !remove {
 		if version, ok := doc["version"]; !ok {
 			doc["version"] = float64(1)
 		} else if version != float64(1) && version != json.Number("1") {
 			return errors.New("unsupported Trae IDE hooks version")
 		}
 	}
-	groups, err := configGroup(doc, "hooks", !remove)
-	if err != nil {
+	groupKey := "hooks"
+	if spec.groupedHooks {
+		groupKey = "memlane"
+	}
+	groups, err := configGroup(doc, groupKey, !remove)
+	if err != nil || groups == nil {
 		return err
 	}
 	var installEvents []string
 	if !remove {
-		installEvents = hostSpecs[e.host].events
+		installEvents = spec.events
 	}
-	_, err = e.events(groups, installEvents)
+	changed, err := e.events(groups, installEvents)
+	if spec.groupedHooks && changed && len(groups) == 0 {
+		delete(doc, groupKey)
+	}
 	return err
 }
 
-func (e hookEdit) antigravity(doc object, remove bool) error {
-	group, err := configGroup(doc, "memlane", !remove)
-	if err != nil || group == nil {
-		return err
+type ManagedHookStatus struct {
+	Installed       bool
+	NeedsRepair     bool
+	BindingMismatch bool
+	PluginVersion   string
+	ConfigPath      string
+	ConfigModAt     float64
+}
+
+type hookBindingExpectation struct {
+	expectedGatewayURL string
+	expectedKeyFile    string
+	bindingPath        string
+	profileDir         string
+}
+
+func (exp hookBindingExpectation) matches(gatewayURL, keyFile string) bool {
+	return (exp.expectedGatewayURL == "" || agents.SameLoopbackGatewayURL(gatewayURL, exp.expectedGatewayURL)) &&
+		(exp.expectedKeyFile == "" || agents.SameHookKeyFile(keyFile, exp.expectedKeyFile))
+}
+
+func executableHookBinary(path string) bool {
+	path = strings.TrimSpace(path)
+	if !filepath.IsAbs(path) {
+		return false
 	}
-	var installEvents []string
-	if !remove {
-		installEvents = hostSpecs[e.host].events
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+}
+
+func dynamicHookBindingMatches(hostKind string, diag agents.HookBindingInspection, exp hookBindingExpectation) bool {
+	if strings.TrimSpace(exp.bindingPath) == "" {
+		return false
 	}
-	changed, err := e.events(group, installEvents)
-	if changed && len(group) == 0 {
-		delete(doc, "memlane")
+	lookupProfile := cmp.Or(strings.TrimSpace(diag.ProfileDir), strings.TrimSpace(exp.profileDir))
+	if lookupProfile == "" {
+		return false
 	}
-	return err
+	file, entry, found, err := ReadHookBinding(exp.bindingPath, hostKind, lookupProfile)
+	if err != nil || !found {
+		return false
+	}
+	return exp.matches(cmp.Or(strings.TrimSpace(entry.GatewayURL), strings.TrimSpace(file.GatewayURL)), strings.TrimSpace(entry.KeyFile))
+}
+
+func fileModUnix(path string) float64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return float64(info.ModTime().UnixNano()) / 1e9
+}
+
+func scanManagedHooksFile(path, kind, binaryPath string, exp hookBindingExpectation) (status ManagedHookStatus) {
+	raw, err := agents.SafeReadFile(path, 1<<20)
+	if err != nil {
+		return status
+	}
+	doc, err := agents.ParseJSONC(raw)
+	if err != nil {
+		return status
+	}
+	spec := hostSpecs[CanonicalHost(kind)]
+	groupKey := "hooks"
+	if spec.groupedHooks {
+		groupKey = "memlane"
+	}
+	if spec.versioned && doc["version"] != float64(1) && doc["version"] != json.Number("1") {
+		return status
+	}
+	groups, _ := doc[groupKey].(map[string]any)
+	checkBinding := exp.expectedGatewayURL != "" || exp.expectedKeyFile != ""
+	enforceEvents := spec.versioned || spec.groupedHooks
+	agents.WalkHookCommandEntries(groups, func(event string, _, _ int, row map[string]any) {
+		ctx := agents.HookCommandContext{HostKind: kind, Event: event, BinaryPath: binaryPath}
+		diag := agents.InspectManagedHookBinding(row, ctx)
+		if !diag.Managed {
+			return
+		}
+		status.Installed = true
+		mismatch := false
+		if checkBinding {
+			switch {
+			case diag.Dynamic:
+				mismatch = !executableHookBinary(diag.BinaryPath) || !dynamicHookBindingMatches(kind, diag, exp)
+			case diag.Static:
+				mismatch = !exp.matches(diag.GatewayURL, diag.KeyFile)
+			default:
+				mismatch = true
+			}
+		}
+		status.BindingMismatch = status.BindingMismatch || mismatch
+		status.NeedsRepair = status.NeedsRepair || mismatch || (!diag.Dynamic && !diag.Static) ||
+			(enforceEvents && !slices.Contains(spec.events, event))
+	})
+	return status
+}
+
+func InspectManagedHooks(kind, profileDir, binaryPath, expectedGatewayURL, expectedKeyFile, bindingPath string) ManagedHookStatus {
+	if strings.TrimSpace(profileDir) == "" {
+		return ManagedHookStatus{}
+	}
+	canonical := CanonicalHost(kind)
+	if canonical == HostPi {
+		path, installed, repair, mismatch := InspectPiExtensionWithExpected(profileDir, expectedGatewayURL, expectedKeyFile)
+		status := ManagedHookStatus{Installed: installed, NeedsRepair: repair, BindingMismatch: mismatch, ConfigPath: path}
+		if installed || mismatch {
+			status.PluginVersion, status.ConfigModAt = "memlane-pi", fileModUnix(path)
+		}
+		return status
+	}
+	path := ManagedHooksPath(canonical, profileDir)
+	if path == "" {
+		return ManagedHookStatus{}
+	}
+	exp := hookBindingExpectation{
+		expectedGatewayURL: expectedGatewayURL, expectedKeyFile: expectedKeyFile,
+		bindingPath: bindingPath, profileDir: profileDir,
+	}
+	status := scanManagedHooksFile(path, kind, binaryPath, exp)
+	if canonical == HostTraeX {
+		rootHooks := scanManagedHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath, exp)
+		status.NeedsRepair = status.NeedsRepair || rootHooks.Installed || rootHooks.NeedsRepair || rootHooks.BindingMismatch
+	}
+	if status.Installed {
+		status.ConfigPath, status.PluginVersion, status.ConfigModAt = path, "memlane-hook", fileModUnix(path)
+	}
+	return status
 }
 
 // events edits individual commands, retaining the order and attributes of each

@@ -6,11 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
-	"strconv"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/zwhu/memlane/kit/agents/bridge"
@@ -29,17 +25,8 @@ type Config struct {
 }
 
 type Server struct {
-	exec     *Executor
-	auth     []byte
-	mu       sync.Mutex
-	listener *loopbackServer
-}
-
-type loopbackServer struct {
-	server   *http.Server
-	stop     context.CancelFunc
-	done     chan struct{}
-	serveErr error
+	exec *Executor
+	auth []byte
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -112,24 +99,15 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, err, res.RequestID)
 		return
 	}
-	writeReceipt(w, res.RequestID, "ok")
+	writeRequestID(w, res.RequestID)
 	writeJSON(w, 200, map[string]any{"id": "chatcmpl-" + res.RequestID, "object": "chat.completion", "created": time.Now().Unix(), "model": res.Model,
 		"choices": []any{map[string]any{"index": 0, "message": bridge.Message{Role: "assistant", Content: res.Content}, "finish_reason": "stop"}}})
 }
 
-// Preserve the request reference across Cognee's error-text scrubber.
-func writeReceipt(w http.ResponseWriter, id, code string) string {
-	if len(id) != 32 {
-		return ""
+func writeRequestID(w http.ResponseWriter, id string) {
+	if len(id) == 32 {
+		w.Header().Set("X-Memlane-Bridge-Request-Id", id)
 	}
-	var parts [8]string
-	for i := range parts {
-		parts[i] = id[i*4 : (i+1)*4]
-	}
-	receipt := "memlane-bridge " + code + " ref:" + strings.Join(parts[:], ".")
-	w.Header().Set("X-Memlane-Bridge-Request-Id", id)
-	w.Header().Set("X-Memlane-Bridge-Receipt", receipt)
-	return receipt
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
@@ -162,65 +140,6 @@ func writeFailure(w http.ResponseWriter, err error, requestID string) {
 		}
 	}
 	status, code := failureStatusAndCode(err)
-	message := writeReceipt(w, requestID, code)
-	if message == "" {
-		message = code
-	}
-	writeCompletionError(w, status, code, message)
-}
-
-func (s *Server) StartLoopback(addr string) (string, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || host != "127.0.0.1" {
-		return "", errors.New("completion listener requires 127.0.0.1")
-	}
-	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return "", errors.New("completion listener requires a numeric port")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.listener != nil {
-		return "", errors.New("completion listener already started")
-	}
-	ln, err := net.Listen("tcp4", addr)
-	if err != nil {
-		return "", err
-	}
-	ctx, stop := context.WithCancel(context.Background())
-	instance := &loopbackServer{stop: stop, done: make(chan struct{})}
-	instance.server = &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return ctx }}
-	s.listener = instance
-	go func() {
-		err := instance.server.Serve(ln)
-		if !errors.Is(err, http.ErrServerClosed) {
-			instance.serveErr = err
-		}
-		close(instance.done)
-	}()
-	return ln.Addr().String(), nil
-}
-
-func (s *Server) Shutdown(ctx context.Context) error {
-	s.mu.Lock()
-	instance := s.listener
-	s.mu.Unlock()
-	if instance == nil {
-		return nil
-	}
-	instance.stop()
-	if err := instance.server.Shutdown(ctx); err != nil {
-		return err
-	}
-	select {
-	case <-instance.done:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	s.mu.Lock()
-	if s.listener == instance {
-		s.listener = nil
-	}
-	s.mu.Unlock()
-	return instance.serveErr
+	writeRequestID(w, requestID)
+	writeCompletionError(w, status, code, code)
 }

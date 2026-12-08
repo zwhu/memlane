@@ -88,34 +88,64 @@ func SameHookKeyFile(actual, expected string) bool {
 
 var errHookKeyTooLarge = errors.New("hook key exceeds size limit")
 
-// ValidPrivateKeyFile checks an absolute hook key path and returns the validated file's identity.
-func ValidPrivateKeyFile(path string) (os.FileInfo, bool) {
-	if !filepath.IsAbs(path) {
-		return nil, false
+func ParsePrintableToken(data []byte) (string, bool) {
+	token := strings.TrimSpace(string(data))
+	if token == "" || strings.ContainsFunc(token, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+		return "", false
+	}
+	return token, true
+}
+
+func OpenVerifiedRegularFile(path string, valid func(os.FileInfo) bool) (*os.File, os.FileInfo, error) {
+	initial, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if valid != nil && !valid(initial) {
+		return nil, nil, errRegularFile
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || (valid != nil && !valid(info)) || !os.SameFile(initial, info) {
+		_ = f.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, errRegularFile
+	}
+	return f, info, nil
+}
+
+func ReadVerifiedKeyFile(path string, requireAbs bool) (string, os.FileInfo, bool) {
+	if requireAbs && !filepath.IsAbs(path) {
+		return "", nil, false
 	}
 	valid := func(info os.FileInfo) bool {
 		return info.Mode() == 0o600 && info.Size() >= 1 && info.Size() <= 4096
 	}
-	initial, err := os.Lstat(path)
-	if err != nil || !valid(initial) {
-		return nil, false
-	}
-	fd, err := syscall.Open(path, fileReadFlags, 0)
+	f, info, err := OpenVerifiedRegularFile(path, valid)
 	if err != nil {
-		return nil, false
+		return "", nil, false
 	}
-	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !valid(info) || !os.SameFile(initial, info) {
-		return nil, false
-	}
 	data, err := readBounded(f, 4096, info.Size(), errHookKeyTooLarge)
-	key := strings.TrimSpace(string(data))
-	if err != nil || key == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
-		return nil, false
+	if err != nil {
+		return "", nil, false
 	}
-	return info, true
+	key, ok := ParsePrintableToken(data)
+	if !ok {
+		return "", nil, false
+	}
+	return key, info, true
+}
+
+// ValidPrivateKeyFile checks an absolute hook key path and returns the validated file's identity.
+func ValidPrivateKeyFile(path string) (os.FileInfo, bool) {
+	_, info, ok := ReadVerifiedKeyFile(path, true)
+	return info, ok
 }
 
 const (
@@ -193,18 +223,8 @@ func canonicalMissingHookBinary(path string) (string, bool) {
 	if strings.HasSuffix(path, sep) || slices.Contains(strings.Split(path, sep), "..") {
 		return "", false
 	}
-	var suffix []string
-	for path = filepath.Clean(path); ; path = filepath.Dir(path) {
-		resolved, err := filepath.EvalSymlinks(path)
-		if err == nil {
-			slices.Reverse(suffix)
-			return filepath.Join(append([]string{resolved}, suffix...)...), true
-		}
-		if !errors.Is(err, os.ErrNotExist) || path == filepath.Dir(path) {
-			return "", false
-		}
-		suffix = append(suffix, filepath.Base(path))
-	}
+	_, canon := ResolveExistingAncestorSymlinks(path)
+	return canon, canon != ""
 }
 
 // IsCurrentHookEntry identifies a literal dynamic command the installer can edit.

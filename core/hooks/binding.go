@@ -109,19 +109,7 @@ func IsDevHookBinary(binaryPath, home string, env []string) bool {
 // the deepest existing ancestor so non-existent leaf paths are also stable,
 // eliminating macOS /var vs /private/var lookup misses).
 func CanonicalHookProfileKey(dir string) (cleaned, canonical string) {
-	if !filepath.IsAbs(dir) {
-		return "", ""
-	}
-	cleaned = filepath.Clean(dir)
-	for path := cleaned; ; path = filepath.Dir(path) {
-		resolved, err := filepath.EvalSymlinks(path)
-		if err == nil {
-			return cleaned, filepath.Join(resolved, strings.TrimPrefix(cleaned, path))
-		}
-		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(path) == path {
-			return cleaned, cleaned
-		}
-	}
+	return agents.ResolveExistingAncestorSymlinks(dir)
 }
 
 func canonicalProfile(dir string) string {
@@ -182,7 +170,7 @@ func ValidateBoundKeyFile(storeRoot, keyFile string) (string, error) {
 
 // boundKeyPath accepts the canonical store spelling and macOS system aliases.
 func boundKeyPath(storeRoot, keyFile string) (string, error) {
-	cleanKey, cleanStore := cleanSystemPath(keyFile), cleanSystemPath(storeRoot)
+	cleanKey, cleanStore := agents.CleanSystemPath(keyFile), agents.CleanSystemPath(storeRoot)
 	agentKeysDir := filepath.Join(cleanStore, "agent-keys")
 	if !filepath.IsAbs(storeRoot) || !filepath.IsAbs(keyFile) ||
 		hasParentSegment(keyFile) ||
@@ -190,14 +178,6 @@ func boundKeyPath(storeRoot, keyFile string) (string, error) {
 		return "", fmt.Errorf("key file %s escapes %s", keyFile, agentKeysDir)
 	}
 	return cleanKey, nil
-}
-
-func cleanSystemPath(path string) string {
-	path = filepath.Clean(path)
-	if runtime.GOOS == "darwin" && (strings.HasPrefix(path, "/var/") || strings.HasPrefix(path, "/tmp/")) {
-		return "/private" + path
-	}
-	return path
 }
 
 // boundHookBinary reads the executable registered for this host and profile.

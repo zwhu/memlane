@@ -101,14 +101,6 @@ func (s *Store) ListCatalogSessions(ctx context.Context, dataset string, limit i
 		ORDER BY sort_ts_desc_key,user_id,session_id LIMIT ?`, dataset, pageLimit(limit))
 }
 
-func (s *Store) ListSessionRelations(ctx context.Context, dataset string) ([]SessionRelation, error) {
-	return queryList(ctx, s.Reader(), func(row scanner) (p SessionRelation, err error) {
-		err = row.Scan(&p.DatasetID, &p.SessionID, &p.ParentSessionID, &p.RootSessionID, &p.SubagentRole, &p.UpdatedAt)
-		return
-	}, `SELECT dataset_id,session_id,parent_session_id,root_session_id,subagent_role,updated_at FROM sessions
-		WHERE (?1='' OR dataset_id=?1) AND status<>'deleted' AND parent_session_id<>'' ORDER BY dataset_id,session_id,agent_id,user_id`, dataset)
-}
-
 type UnifiedPageCursor struct {
 	EffectiveDate, DatasetID, ID, UserID, AgentID string
 	SortKey                                       int64
@@ -194,24 +186,6 @@ func unifiedMemoryPageSQL(view, dataset string, after *UnifiedPageCursor, limit 
 		category,coalesce(json_extract(meta_json,'$.common_category'),''),content_hash,session_id,agent_id,
 		coalesce((SELECT kind FROM agents WHERE id=memories.agent_id),''),
 		created_at,updated_at,lesson_type,state_key,source_message_ids_json FROM memories WHERE ` + predicate + " ORDER BY " + order + " LIMIT ?", append(args, limit), nil
-}
-
-type UnifiedSessionPageRow struct {
-	UnifiedPageCursor
-	Title, ParentID, RootID string
-	Depth, ChildCount       int
-}
-
-func (s *UnifiedStore) ListSessionPage(ctx context.Context, dataset, parent string, after *UnifiedPageCursor, limit int) ([]UnifiedSessionPageRow, error) {
-	query, args, err := unifiedSessionPageSQL(dataset, parent, after, limit)
-	if err != nil {
-		return nil, err
-	}
-	return queryOptionalList(ctx, s.Reader(), query, func(row scanner) (UnifiedSessionPageRow, error) {
-		r := UnifiedSessionPageRow{UnifiedPageCursor: UnifiedPageCursor{DatasetID: dataset}}
-		err := row.Scan(&r.ID, &r.UserID, &r.AgentID, &r.SortKey, &r.Title, &r.ParentID, &r.RootID, &r.Depth, &r.ChildCount)
-		return r, err
-	}, args...)
 }
 
 func unifiedSessionPageSQL(dataset, parent string, after *UnifiedPageCursor, limit int) (string, []any, error) {

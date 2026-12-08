@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	appgraph "github.com/zwhu/memlane/app/graph"
 	"github.com/zwhu/memlane/app/shell"
 )
 
@@ -111,7 +110,7 @@ func TestGraphBlockedJSDoesNotBlockUIAndCoalescesLatest(t *testing.T) {
 	updates := make(chan func(), 20)
 	sent := make(chan string, 20)
 	release := make(chan struct{})
-	g := appgraph.NewTestHost(func(fn func()) { updates <- fn }, func(ctx context.Context, code string) (any, error) {
+	g := newTestGraphHost(func(fn func()) { updates <- fn }, func(ctx context.Context, code string) (any, error) {
 		sent <- code
 		<-release // Model JS which has not completed, even after cancellation.
 		return nil, errors.New("old renderer failed")
@@ -145,7 +144,7 @@ func TestGraphBlockedJSDoesNotBlockUIAndCoalescesLatest(t *testing.T) {
 
 func TestGraphBindingStateIsDispatchedAndCancellationIsSafe(t *testing.T) {
 	updates := make(chan func(), 1)
-	g := appgraph.NewTestHost(func(fn func()) { updates <- fn }, nil)
+	g := newTestGraphHost(func(fn func()) { updates <- fn }, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	mutated := false

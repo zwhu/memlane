@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/wire"
 	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
@@ -47,47 +48,11 @@ type inboxRun struct {
 	stopping bool
 }
 
-// InboxWorkCounts separates capture delivery from extraction of saved records.
-type InboxWorkCounts struct {
-	CapturePending      int `json:"capture_pending"`
-	CaptureProcessing   int `json:"capture_processing"`
-	ExtractionPending   int `json:"extraction_pending"`
-	ExtractionBatches   int `json:"extraction_batches"`
-	ExtractionRecords   int `json:"extraction_records"`
-	ExtractionUnbatched int `json:"extraction_unbatched"`
-	ExtractionUnknown   int `json:"extraction_unknown"`
-}
-
-type InboxSummary struct {
-	Work                      *InboxWorkCounts           `json:"work,omitempty"`
-	Running                   bool                       `json:"running"`
-	Pending                   int                        `json:"pending"`
-	Processing                int                        `json:"processing"`
-	Succeeded                 int                        `json:"succeeded"`
-	Failed                    int                        `json:"failed"`
-	RecentFailures            []InboxFailure             `json:"recent_failures"`
-	ExtractionUnconfirmed     int                        `json:"extraction_unconfirmed,omitempty"`
-	ExtractionChecked         int                        `json:"extraction_checked,omitempty"`
-	ExtractionCheckedArchived int                        `json:"extraction_checked_archived,omitempty"`
-	ExtractionReminder        *domain.ExtractionReminder `json:"extraction_reminder,omitempty"`
-
-	FilteredCount  int                      `json:"filtered_count,omitempty"`
-	RecentFiltered []CaptureFilterEventView `json:"recent_filtered,omitempty"`
-}
-type InboxFailure struct {
-	ID        string `json:"id"`
-	ProjectID string `json:"project_id"`
-	LastError string `json:"last_error"`
-	Attempts  int    `json:"attempts"`
-	UpdatedAt string `json:"updated_at"`
-
-	ExtractAttemptID   string `json:"extract_attempt_id,omitempty"`
-	ExtractFailedPhase string `json:"extract_failed_phase,omitempty"`
-	LastErrorAt        string `json:"last_error_at,omitempty"`
-	ErrorCode          string `json:"error_code,omitempty"`
-	Summary            string `json:"summary,omitempty"`
-	NextAction         string `json:"next_action,omitempty"`
-}
+type (
+	InboxWorkCounts = wire.InboxWorkCounts
+	InboxSummary    = wire.InboxSummary
+	InboxFailure    = wire.InboxFailure
+)
 
 func (w *InboxWorker) Notify() {
 	for range w.cfg.InboxWorkers {

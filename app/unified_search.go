@@ -9,19 +9,13 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	appsearch "github.com/zwhu/memlane/app/search"
 	"github.com/zwhu/memlane/app/shell"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-type unifiedSearchState = appsearch.State
-
 var v4IconUpload = kitui.IconSVG(`<path d="M10 13V4.5M6.5 8L10 4.5 13.5 8M4 15.5h12"/>`)
 
-func v4DangerSoftBg() ui.Color                    { return appsearch.DangerSoftBg(&tok.Tokens) }
-func v4KbdHint(c *ui.Context, key, desc string)   { appsearch.KeyboardHint(c, &tok.Tokens, key, desc) }
-func looksLikeBareUUID(s string) bool             { return appsearch.LooksLikeBareUUID(s) }
-func stripSearchWrapperPrefixes(s string) string  { return appsearch.StripWrapperPrefixes(s) }
+func v4KbdHint(c *ui.Context, key, desc string)   { searchKeyboardHint(c, &tok.Tokens, key, desc) }
 func (a *App) searchDialog(c *ui.Context)         { a.searchPage.RenderDialog(c) }
 func (a *App) unifiedSearchTrigger(c *ui.Context) { a.searchPage.RenderTrigger(c) }
 func (a *App) searchSignature() string            { return a.searchPage.Signature() }
@@ -112,7 +106,7 @@ func (a *App) openReadingResult(i Item, searchOrigin *readingLocation) error {
 	if i.ReadingState == "unavailable" {
 		return fmt.Errorf("结果暂不可读取")
 	}
-	if appsearch.IsRawQA(i) {
+	if IsRawQA(i) {
 		return a.openRawQAResult(i, searchOrigin)
 	}
 	page, index, kind := "知识", -1, "原始记录"
@@ -199,9 +193,9 @@ func searchRowText(i Item) (string, string) {
 	}
 	preview, title := stripSearchWrapperPrefixes(strings.Join(clean, "\n")), i.Title
 	if title == "检索片段" || readableName(title) == "" || strings.HasPrefix(title, "Session ID: ") || stripSearchWrapperPrefixes(title) != strings.TrimSpace(title) {
-		title = appsearch.TruncateText(appsearch.CleanMarkdownText(firstReadingSentenceLimit(preview, 400)), 80)
+		title = TruncateText(CleanMarkdownText(firstReadingSentenceLimit(preview, 400)), 80)
 	}
-	title, preview = appsearch.CleanMarkdownText(title), appsearch.CleanMarkdownText(preview)
+	title, preview = CleanMarkdownText(title), CleanMarkdownText(preview)
 	if title == "" {
 		if strings.Contains(i.Kind, "知识") {
 			title = "记忆"
@@ -237,7 +231,7 @@ func searchItemPrimaryText(i Item, query string) (string, string) {
 	}
 	if looksLikeBareUUID(title) {
 		if preview != "" {
-			return appsearch.TruncateText(appsearch.CleanMarkdownText(firstReadingSentenceLimit(preview, 400)), 80), preview
+			return TruncateText(CleanMarkdownText(firstReadingSentenceLimit(preview, 400)), 80), preview
 		}
 		if strings.Contains(i.Kind, "知识") {
 			return "记忆", ""
@@ -247,41 +241,33 @@ func searchItemPrimaryText(i Item, query string) (string, string) {
 	return title, preview
 }
 
+func (a *App) searchCatalogRefs(scope string) []shell.ProjectRef {
+	projects := a.searchCatalog(scope)
+	rows := make([]shell.ProjectRef, 0, len(projects))
+	for _, p := range projects {
+		ref := projectRef(p)
+		ref.Common = scope == "@common"
+		rows = append(rows, ref)
+	}
+	return rows
+}
+
+func searchItemDate(i Item) string {
+	if IsRawQA(i) && i.Date == "" {
+		return ""
+	}
+	if strings.Contains(i.Kind, "知识") {
+		return knowledgeDateLabel(i)
+	}
+	return displayDate(i.Date)
+}
+
 func (a *App) initSearch() {
-	a.searchType = "全部类型"
-	a.searchPage = appsearch.Controller{
+	a.searchPage = searchPageController{
 		State: &a.searchUI,
-		Deps: appsearch.Deps{
+		searchPageDeps: searchPageDeps{
+			app:   a,
 			Shell: a.shellContext(),
-			Catalog: func(scope string) []shell.ProjectRef {
-				projects := a.searchCatalog(scope)
-				rows := make([]shell.ProjectRef, 0, len(projects))
-				for _, p := range projects {
-					ref := projectRef(p)
-					ref.Common = scope == "@common"
-					rows = append(rows, ref)
-				}
-				return rows
-			},
-			TargetProject:   func() (shell.ProjectRef, bool) { p, ok := a.searchTargetProject(); return projectRef(p), ok },
-			ProjectName:     a.searchProjectName,
-			OnRememberQuery: func(_, _ string) { a.rememberManualSearch() },
-			OnOpenItem:      a.openSearchResult,
-			OnRestoreOrigin: func() { a.restoreReadingLocation(a.searchOrigin) },
-			OnTrigger:       a.OpenSearch,
-			Fetch:           a.searchFetch,
-			RenderIcon:      func(c *ui.Context, i Item) { agentLogo(c, recentAgentIcon(i), 20) },
-			RenderMetadata:  renderSearchMetadata,
-			ItemText:        searchItemPrimaryText,
-			ItemDate: func(i Item) string {
-				if appsearch.IsRawQA(i) && i.Date == "" {
-					return ""
-				}
-				if strings.Contains(i.Kind, "知识") {
-					return knowledgeDateLabel(i)
-				}
-				return displayDate(i.Date)
-			},
 		},
 	}
 }
@@ -295,7 +281,7 @@ func renderSearchMetadata(c *ui.Context, i Item) {
 		return
 	}
 	rawTag := "会话"
-	if appsearch.IsRawQA(i) {
+	if IsRawQA(i) {
 		rawTag = "问答"
 	} else if i.Session == nil && !strings.Contains(i.Kind, "会话") {
 		rawTag = "文档"

@@ -22,7 +22,7 @@ func segment(value string) string {
 
 func queryStrings(params ...string) url.Values {
 	q := url.Values{}
-	for i := 0; i < len(params); i += 2 {
+	for i := 0; i+1 < len(params); i += 2 {
 		if params[i+1] != "" {
 			q.Set(params[i], params[i+1])
 		}
@@ -75,28 +75,8 @@ func (c *Client) CreateProject(ctx context.Context, input CreateProjectRequest) 
 	return requestValue[ProjectView](ctx, c, http.MethodPost, "/api/projects", nil, input)
 }
 
-func (c *Client) UpdateProject(ctx context.Context, id string, input UpdateProjectRequest) (ProjectView, error) {
-	return requestValue[ProjectView](ctx, c, http.MethodPatch, projectPath(id), nil, input)
-}
-
-func (c *Client) RenameProject(ctx context.Context, id, name string) (ProjectView, error) {
-	return requestValue[ProjectView](ctx, c, http.MethodPut, projectPath(id)+"/name", nil, map[string]string{"name": name})
-}
-
-func (c *Client) SetProjectAutoCapture(ctx context.Context, id string, enabled bool) (ProjectView, error) {
-	return requestValue[ProjectView](ctx, c, http.MethodPut, projectPath(id)+"/auto-capture", nil, map[string]bool{"auto_capture": enabled})
-}
-
-func (c *Client) AddProjectAlias(ctx context.Context, id, path string) (ProjectView, error) {
-	return requestValue[ProjectView](ctx, c, http.MethodPost, projectPath(id)+"/aliases", nil, map[string]string{"path": path})
-}
-
 func (c *Client) DeleteProject(ctx context.Context, id string) error {
 	return c.request(ctx, http.MethodDelete, projectPath(id), nil, nil, nil)
-}
-
-func (c *Client) RetryProject(ctx context.Context, id string) (RetryProjectResponse, error) {
-	return requestValue[RetryProjectResponse](ctx, c, http.MethodPost, projectPath(id)+"/retry", nil, nil)
 }
 
 func (c *Client) RetryProjectFailures(ctx context.Context, id string) (RetryProjectResponse, error) {
@@ -109,15 +89,6 @@ func (c *Client) ReconcileProjectExtractions(ctx context.Context, id string) (Re
 
 func (c *Client) DismissProjectExtractionReminder(ctx context.Context, id, fingerprint string) error {
 	return c.request(ctx, http.MethodPost, projectPath(id)+"/dismiss-extraction-reminder", nil, map[string]string{"fingerprint": fingerprint}, nil)
-}
-
-func (c *Client) SetProjectACL(ctx context.Context, id, agentID string, input ACLOverride) (ACLOverride, error) {
-	input.AgentID = agentID
-	return requestValue[ACLOverride](ctx, c, http.MethodPut, projectPath(id)+"/acl/"+segment(agentID), nil, input)
-}
-
-func (c *Client) DeleteProjectACL(ctx context.Context, id, agentID string) error {
-	return c.request(ctx, http.MethodDelete, projectPath(id)+"/acl/"+segment(agentID), nil, nil, nil)
 }
 
 func (c *Client) ListKnowledge(ctx context.Context, opts KnowledgePageOptions) (KnowledgePage, error) {
@@ -186,10 +157,6 @@ func (c *Client) DeleteCommonMemory(ctx context.Context, doc string) error {
 	return c.request(ctx, http.MethodDelete, "/api/common/"+segment(doc), nil, nil, nil)
 }
 
-func (c *Client) SetCommonACL(ctx context.Context, agentID string, access AccessLevel) (ACLOverride, error) {
-	return requestValue[ACLOverride](ctx, c, http.MethodPut, "/api/common/acl/"+segment(agentID), nil, ACLOverride{AgentID: agentID, Access: &access})
-}
-
 func (c *Client) Search(ctx context.Context, input SearchRequest) (SearchResponse, error) {
 	return requestValue[SearchResponse](ctx, c, http.MethodPost, "/api/search", nil, input)
 }
@@ -209,40 +176,8 @@ func (c *Client) GetGeneration(ctx context.Context) (GenerationOverviewResponse,
 	return requestValue[GenerationOverviewResponse](ctx, c, http.MethodGet, "/api/generation", nil, nil)
 }
 
-func (c *Client) CreateGenerationProfile(ctx context.Context, input SaveGenerationProfileRequest) (GenerationProfile, error) {
-	return requestValue[GenerationProfile](ctx, c, http.MethodPost, "/api/generation/profiles", nil, input)
-}
-
-func (c *Client) SaveGenerationProfile(ctx context.Context, id string, input SaveGenerationProfileRequest) (GenerationProfile, error) {
-	return requestValue[GenerationProfile](ctx, c, http.MethodPut, "/api/generation/profiles/"+segment(id), nil, input)
-}
-
-func (c *Client) DeleteGenerationProfile(ctx context.Context, id string) error {
-	return c.request(ctx, http.MethodDelete, "/api/generation/profiles/"+segment(id), nil, nil, nil)
-}
-
-func (c *Client) ValidateGenerationProfile(ctx context.Context, input ProfileSelection) (ProbeResult, error) {
-	return requestValue[ProbeResult](ctx, c, http.MethodPost, "/api/generation/validate", nil, input)
-}
-
-func (c *Client) ActivateGenerationProfile(ctx context.Context, input ProfileSelection) (ActivateProfileResponse, error) {
-	return requestValue[ActivateProfileResponse](ctx, c, http.MethodPost, "/api/generation/activate", nil, input)
-}
-
-func (c *Client) ListAgents(ctx context.Context) (ListAgentsResponse, error) {
-	return requestValue[ListAgentsResponse](ctx, c, http.MethodGet, "/api/agents", nil, nil)
-}
-
 func (c *Client) ConnectAgent(ctx context.Context, input ConnectAgentRequest) (AgentView, error) {
 	return requestValue[AgentView](ctx, c, http.MethodPost, "/api/agents", nil, input)
-}
-
-func (c *Client) RetireAgent(ctx context.Context, id string) (AgentView, error) {
-	return requestValue[AgentView](ctx, c, http.MethodPost, "/api/agents/"+segment(id)+"/retire", nil, nil)
-}
-
-func (c *Client) AgentConflicts(ctx context.Context, kind string) (AgentConflictsResponse, error) {
-	return requestValue[AgentConflictsResponse](ctx, c, http.MethodGet, "/api/agents/conflicts", queryStrings("kind", kind), nil)
 }
 
 func profilePath(source string) string { return "/api/profiles/" + segment(source) }
@@ -269,16 +204,6 @@ func (c *Client) CancelUserProfileImport(ctx context.Context, source, operationI
 
 func (c *Client) DeleteUserProfile(ctx context.Context, source string) (ProfileDeleteResponse, error) {
 	return requestValue[ProfileDeleteResponse](ctx, c, http.MethodDelete, profilePath(source), nil, nil)
-}
-
-type DiscoveredWorkspace struct {
-	Path       string `json:"path"`
-	Name       string `json:"name"`
-	AgentID    string `json:"agent_id,omitempty"`
-	AgentKind  string `json:"agent_kind,omitempty"`
-	LastSource string `json:"last_source,omitempty"`
-	LastSeenAt string `json:"last_seen_at,omitempty"`
-	SeenCount  int    `json:"seen_count"`
 }
 
 func (c *Client) DiscoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {

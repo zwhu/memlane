@@ -331,11 +331,3 @@ func CopyableText(c *mygoui.Context, tok *Tokens, display, raw, label string, ro
 func RefreshAction(c *mygoui.Context, tok *Tokens, label string, fn func()) mygoui.Element {
 	return SmallIconAction(c, tok, label, IconRefresh24, fn)
 }
-
-func IntentReveal(c *mygoui.Context, host mygoui.Element, content func()) mygoui.Element {
-	row := mygoui.Row(c).AlignItems(mygoui.Center).Gap(Sp2).Shrink(0).Children(content)
-	if !host.Hovered() && !host.FocusWithin() {
-		row.Opacity(0)
-	}
-	return row
-}

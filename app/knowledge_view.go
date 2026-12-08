@@ -7,7 +7,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -19,12 +18,7 @@ func knowledgeBasisFields(i Item) []ReadingField {
 	if i.Kind != "知识" || i.Document == nil || !documentKnowledge(*i.Document) || commonCategory(*i.Document) != "" {
 		return nil
 	}
-	basis := reading.BasisFields(documentDirectMemory(*i.Document), i.Document.Metadata)
-	fields := make([]ReadingField, len(basis))
-	for n, field := range basis {
-		fields[n] = ReadingField(field)
-	}
-	return fields
+	return BasisFields(documentDirectMemory(*i.Document), i.Document.Metadata)
 }
 
 func knowledgeCategoryLabel(i Item) string {
@@ -155,7 +149,7 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 		ListToolbar: func() {
 			a.knowledgeFilterBar(c, s)
 			if s.Knowledge.PendingChange.DocID != "" {
-				reading.CatalogUpdateBanner(c, &tok.Tokens, func() {
+				CatalogUpdateBanner(c, &tok.Tokens, func() {
 					kitui.TextButton(c, &tok.Tokens, "查看记忆", func() { a.requestKnowledgeFeed(s, knowledgeOpenChange) })
 				})
 			}

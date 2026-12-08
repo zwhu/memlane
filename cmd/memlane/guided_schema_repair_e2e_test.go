@@ -135,11 +135,19 @@ func runFakePiGuidedRepairHelper(args []string) int {
 	emit(map[string]any{"type": "response", "command": "prompt", "id": promptRow["id"], "success": true})
 
 	fullMsg, _ := promptRow["message"].(string)
-	userMsg, schemaRaw, _ := strings.Cut(fullMsg, "\nReturn only JSON matching:\n")
+	if strings.Contains(fullMsg, "\nReturn only JSON matching:\n") {
+		fmt.Fprintf(os.Stderr, "unexpected schema block inside user message\n")
+		return 6
+	}
+	sysBody, schemaRaw, hasSchema := strings.Cut(systemPrompt, "\nReturn only JSON matching:\n")
+	if !hasSchema || strings.TrimSpace(schemaRaw) == "" {
+		fmt.Fprintf(os.Stderr, "missing schema block in --system-prompt\n")
+		return 7
+	}
 	appendFakePiTurn(os.Getenv("MEMLANE_FAKE_PI_LOG"), fakePiRecordedTurn{
 		Attempt:      attempt,
-		SystemPrompt: systemPrompt,
-		UserMessage:  userMsg,
+		SystemPrompt: sysBody,
+		UserMessage:  fullMsg,
 		SchemaJSON:   schemaRaw,
 	})
 

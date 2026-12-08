@@ -21,69 +21,15 @@ const (
 )
 
 type (
-	MonitoredProcess        = controlplane.MonitoredProcess
-	DiskMonitorState        = controlplane.DiskMonitorState
-	MonitorHookError        = controlplane.MonitorHookError
-	MonitorRecallQueryStats = controlplane.MonitorRecallQueryStats
+	MonitoredProcess           = controlplane.MonitoredProcess
+	DiskMonitorState           = controlplane.DiskMonitorState
+	MonitorHookError           = controlplane.MonitorHookError
+	MonitorRecallQueryStats    = controlplane.MonitorRecallQueryStats
+	MonitorProjectQueueSummary = controlplane.MonitorProjectQueueSummary
+	MonitorBusinessSummary     = controlplane.MonitorBusinessSummary
+	MonitorInboxSummary        = controlplane.MonitorInboxSummary
+	ServiceMonitorSnapshot     = controlplane.ServiceMonitorSnapshot
 )
-
-type MonitorProjectQueueSummary struct {
-	ProjectID      string `json:"project_id"`
-	DatasetID      string `json:"dataset_id"`
-	Pending        int    `json:"pending"`
-	Processing     int    `json:"processing"`
-	Failed         int    `json:"failed"`
-	PublishPending int    `json:"publish_pending"`
-	PublishFailed  int    `json:"publish_failed"`
-}
-type MonitorBusinessSummary struct {
-	FilteredCount             int                          `json:"filtered_count,omitempty"`
-	RecentFiltered            []api.CaptureFilterEvent     `json:"recent_filtered,omitempty"`
-	ProjectsCount             int                          `json:"projects_count"`
-	TodayDay                  string                       `json:"today_day,omitempty"`
-	TodayKnowledgeCount       *int                         `json:"today_knowledge_count,omitempty"`
-	ProjectQueues             []MonitorProjectQueueSummary `json:"project_queues,omitempty"`
-	GenerationMode            string                       `json:"generation_mode"`
-	GenerationReceiptVerified *bool                        `json:"generation_receipt_verified"`
-	RecentProcessingMs        *float64                     `json:"recent_processing_ms"`
-	HookErrorsCount           int                          `json:"hook_errors_count"`
-	HookErrors                []MonitorHookError           `json:"hook_errors,omitempty"`
-	BacklogFilesCount         int                          `json:"backlog_files_count,omitempty"`
-	LargestGraphDBBytes       int64                        `json:"largest_graph_db_bytes,omitempty"`
-	RecallQueries             *MonitorRecallQueryStats     `json:"recall_queries,omitempty"`
-}
-type MonitorInboxSummary struct {
-	Work             *api.InboxWorkCounts `json:"work,omitempty"`
-	Pending          int                  `json:"pending"`
-	Processing       int                  `json:"processing"`
-	Failed           int                  `json:"failed"`
-	ExtractionPaused bool                 `json:"extraction_paused"`
-	PauseReason      string               `json:"pause_reason,omitempty"`
-}
-type ServiceMonitorSnapshot struct {
-	GatewayOK           *bool                       `json:"gateway_ok,omitempty"`
-	EngineOK            *bool                       `json:"engine_ok,omitempty"`
-	EnginePhase         string                      `json:"engine_phase,omitempty"`
-	StartupError        string                      `json:"startup_error,omitempty"`
-	Inbox               *MonitorInboxSummary        `json:"inbox,omitempty"`
-	CheckedAtISO        string                      `json:"checked_at_iso,omitempty"`
-	LastOKAtISO         string                      `json:"last_ok_at_iso,omitempty"`
-	LastErrorAt         string                      `json:"last_error_at,omitempty"`
-	StatusSummary       string                      `json:"status_summary,omitempty"`
-	NextAction          string                      `json:"next_action,omitempty"`
-	State               string                      `json:"state"`
-	CheckedAt           float64                     `json:"checked_at"`
-	LastOKAt            float64                     `json:"last_ok_at"`
-	LatencyMs           *float64                    `json:"latency_ms"`
-	ConsecutiveFailures int                         `json:"consecutive_failures"`
-	LastError           string                      `json:"last_error"`
-	ServiceURL          string                      `json:"service_url"`
-	OwnerPID            int                         `json:"owner_pid"`
-	Processes           map[string]MonitoredProcess `json:"processes"`
-	Disk                *DiskMonitorState           `json:"disk"`
-	Summary             *MonitorBusinessSummary     `json:"summary"`
-	LogTail             []string                    `json:"log_tail"`
-}
 type DualStateSummary struct {
 	Work                                                          *api.InboxWorkCounts
 	GatewayHealthy, EngineStarting, ExtractionPaused, EngineFault bool
@@ -107,9 +53,6 @@ type ServiceMonitorState struct {
 func BoolPtr(v bool) *bool { return &v }
 func HasServiceMonitorEndpoint(cfg Config) bool {
 	return strings.TrimSpace(cfg.ServiceURL) != "" || (cfg.ProjectControl != nil && strings.TrimSpace(cfg.ProjectControl.URL) != "")
-}
-func (s *ServiceMonitorSnapshot) GatewayHealthy() bool {
-	return s != nil && s.GatewayOK != nil && *s.GatewayOK
 }
 func (a *Controller) EffectiveCompletionURL() string {
 	return firstNonEmptyText(a.monitor.CompletionEndpoint, a.config.CompletionURL)

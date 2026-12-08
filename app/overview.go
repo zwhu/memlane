@@ -6,34 +6,16 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/app/api"
-	appoverview "github.com/zwhu/memlane/app/overview"
 	"github.com/zwhu/memlane/app/shell"
 )
 
-const (
-	overviewRefreshInterval = appoverview.RefreshInterval
-	focusRefreshDebounce    = 2 * time.Second
-)
+const focusRefreshDebounce = 2 * time.Second
 
-type (
-	overviewSnapshot   = appoverview.Snapshot
-	firstUseState      = appoverview.FirstUseReceipt
-	activityRow        = appoverview.ActivityRow
-	overviewEvent      = appoverview.Event
-	failureDetailModel = appoverview.FailureDetail
-)
-
-var (
-	officialTime      = appoverview.OfficialTime
-	middleProjectName = appoverview.MiddleProjectName
-	knowledgePreview  = appoverview.KnowledgePreview
-)
-
-func overviewDiagnosticSource(c Config) appoverview.DiagnosticSource {
-	return appoverview.DiagnosticSource{ServiceURL: c.ServiceURL, ServiceCommit: c.ServiceCommit, OfficialData: c.OfficialData}
+func overviewDiagnosticSource(c Config) DiagnosticSource {
+	return DiagnosticSource{ServiceURL: c.ServiceURL, ServiceCommit: c.ServiceCommit, OfficialData: c.OfficialData}
 }
 func aggregateActivity(rows []activityRow, projects []Project) []overviewEvent {
-	return appoverview.AggregateActivity(rows, overviewProjectRefs(projects))
+	return AggregateActivity(rows, overviewProjectRefs(projects))
 }
 func overviewProjectRefs(projects []Project) []shell.ProjectRef {
 	result := make([]shell.ProjectRef, 0, len(projects))

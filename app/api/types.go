@@ -1,83 +1,30 @@
 package api
 
-import "encoding/json"
+import (
+	"encoding/json"
 
-type AccessLevel string
-
-const (
-	AccessNone     AccessLevel = "none"
-	AccessRead     AccessLevel = "read"
-	AccessMaintain AccessLevel = "maintain"
+	"github.com/zwhu/memlane/core/wire"
 )
 
-type CaptureFilterEvent struct {
-	ID         string `json:"id"`
-	ProjectID  string `json:"project_id"`
-	AgentID    string `json:"agent_id"`
-	HostKind   string `json:"host_kind"`
-	SessionID  string `json:"session_id"`
-	ToolName   string `json:"tool_name"`
-	Rule       string `json:"rule"`
-	Category   string `json:"category"`
-	Source     string `json:"source"`
-	Reason     string `json:"reason"`
-	NextAction string `json:"next_action"`
-	OccurredAt string `json:"occurred_at"`
-}
+type (
+	AccessLevel         = wire.AccessLevel
+	CaptureFilterEvent  = wire.CaptureFilterEvent
+	ExtractionReminder  = wire.ExtractionReminder
+	InboxWorkCounts     = wire.InboxWorkCounts
+	InboxSummary        = wire.InboxSummary
+	InboxFailure        = wire.InboxFailure
+	ProjectSummary      = wire.ProjectSummary
+	ACLOverride         = wire.ACLOverride
+	AppliedACL          = wire.AppliedACL
+	DayBucket           = wire.DayBucket
+	DiscoveredWorkspace = wire.DiscoveredWorkspace
+)
 
-type ExtractionReminder struct {
-	Fingerprint string `json:"fingerprint"`
-	Count       int    `json:"count"`
-	Interrupted int    `json:"interrupted"`
-	Archived    int    `json:"archived"`
-}
-
-type InboxWorkCounts struct {
-	CapturePending      int `json:"capture_pending"`
-	CaptureProcessing   int `json:"capture_processing"`
-	ExtractionPending   int `json:"extraction_pending"`
-	ExtractionBatches   int `json:"extraction_batches"`
-	ExtractionRecords   int `json:"extraction_records"`
-	ExtractionUnbatched int `json:"extraction_unbatched"`
-	ExtractionUnknown   int `json:"extraction_unknown"`
-}
-
-type InboxSummary struct {
-	Work                      *InboxWorkCounts    `json:"work,omitempty"`
-	Running                   bool                `json:"running"`
-	Pending                   int                 `json:"pending"`
-	Processing                int                 `json:"processing"`
-	Succeeded                 int                 `json:"succeeded"`
-	Failed                    int                 `json:"failed"`
-	RecentFailures            []InboxFailure      `json:"recent_failures"`
-	ExtractionUnconfirmed     int                 `json:"extraction_unconfirmed,omitempty"`
-	ExtractionChecked         int                 `json:"extraction_checked,omitempty"`
-	ExtractionCheckedArchived int                 `json:"extraction_checked_archived,omitempty"`
-	ExtractionReminder        *ExtractionReminder `json:"extraction_reminder,omitempty"`
-
-	FilteredCount  int                  `json:"filtered_count,omitempty"`
-	RecentFiltered []CaptureFilterEvent `json:"recent_filtered,omitempty"`
-
-	CatalogPublishPending int    `json:"catalog_publish_pending,omitempty"`
-	CatalogPublishFailed  int    `json:"catalog_publish_failed,omitempty"`
-	CatalogPublishError   string `json:"catalog_publish_error,omitempty"`
-	CatalogPublishErrorAt string `json:"catalog_publish_error_at,omitempty"`
-}
-
-type InboxFailure struct {
-	ID        string `json:"id"`
-	ProjectID string `json:"project_id"`
-	LastError string `json:"last_error"`
-	Attempts  int    `json:"attempts"`
-	UpdatedAt string `json:"updated_at"`
-
-	ExtractAttemptID   string `json:"extract_attempt_id,omitempty"`
-	ExtractFailedPhase string `json:"extract_failed_phase,omitempty"`
-	LastErrorAt        string `json:"last_error_at,omitempty"`
-	ErrorCode          string `json:"error_code,omitempty"`
-	Summary            string `json:"summary,omitempty"`
-	NextAction         string `json:"next_action,omitempty"`
-}
+const (
+	AccessNone     = wire.AccessNone
+	AccessRead     = wire.AccessRead
+	AccessMaintain = wire.AccessMaintain
+)
 
 type EngineCapabilities struct {
 	ToolGraph      bool     `json:"tool_graph"`
@@ -135,35 +82,6 @@ type RuntimeMonitorResponse struct {
 	} `json:"summary"`
 }
 
-type ProjectSummary struct {
-	ProjectID          string `json:"project_id"`
-	Name               string `json:"name"`
-	DatasetID          string `json:"dataset_id"`
-	AutoCapture        bool   `json:"auto_capture"`
-	AutoCaptureVersion int    `json:"auto_capture_version"`
-	KnowledgeCount     int    `json:"knowledge_count"`
-	RawDocCount        int    `json:"raw_doc_count"`
-	SessionCount       int    `json:"session_count"`
-	CatalogVersion     string `json:"catalog_version"`
-	InboxPending       int    `json:"inbox_pending"`
-	InboxProcessing    int    `json:"inbox_processing"`
-	InboxFailed        int    `json:"inbox_failed"`
-	LastError          string `json:"last_error"`
-
-	AutoCaptureUpdatedAt string `json:"auto_capture_updated_at"`
-	AutoCaptureReason    string `json:"auto_capture_reason"`
-	AutoCaptureActor     string `json:"auto_capture_actor"`
-	LastErrorAt          string `json:"last_error_at"`
-	FilteredCount        int    `json:"filtered_count"`
-}
-
-type ACLOverride struct {
-	AgentID     string       `json:"agent_id"`
-	Access      *AccessLevel `json:"access,omitempty"`
-	Capture     *bool        `json:"capture,omitempty"`
-	AutoProcess *bool        `json:"auto_process,omitempty"`
-}
-
 type ProjectView struct {
 	ProjectSummary
 	ID              string                 `json:"id"`
@@ -208,23 +126,10 @@ func (r CreateProjectRequest) MarshalJSON() ([]byte, error) {
 	return json.Marshal(wire)
 }
 
-type UpdateProjectRequest struct {
-	Name          *string   `json:"name,omitempty"`
-	AutoCapture   *bool     `json:"auto_capture,omitempty"`
-	Aliases       *[]string `json:"aliases,omitempty"`
-	Status        *string   `json:"status,omitempty"`
-	CodeEnabled   *bool     `json:"code_enabled,omitempty"`
-	CodeDatasetID *string   `json:"code_dataset_id,omitempty"`
-}
-
 type ProjectPolicy struct {
 	Access      AccessLevel `json:"access"`
 	Capture     bool        `json:"capture"`
 	AutoProcess bool        `json:"auto_process"`
-}
-type AppliedACL struct {
-	Status   string `json:"status"`
-	Revision int64  `json:"revision"`
 }
 type ListProjectsResponse struct {
 	Projects []ProjectView `json:"projects"`
@@ -243,11 +148,6 @@ type RetryProjectResponse struct {
 
 type OverviewOptions struct {
 	Days, RecentLimit, ActivityLimit, RecallLimit, SearchLimit int
-}
-
-type DayBucket struct {
-	Day   string `json:"day"`
-	Count int    `json:"count"`
 }
 
 type OverviewSnapshot struct {

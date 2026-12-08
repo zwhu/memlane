@@ -1290,14 +1290,11 @@ func (a *Controller) onboardingAgentModelInlinePicker(c *ui.Context, tok *kitui.
 			if p.Draft.AgentModelMode == "custom" {
 				a.agentModelPickerFields(c, locked)
 				a.syncOnboardingPickerToDraft()
-				hint := "仅用于 Memlane 后台提炼，不改变 CLI 自身默认配置。"
-				if idx, ok := p.selectedModel(); ok && len(p.Models[idx].Efforts) == 0 {
-					hint = "此模型由 CLI 管理思考强度，仅用于 Memlane 后台提炼。"
-				}
-				ui.Text(c, hint).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(400).TextColor(tok.Text3).LineHeight(1.5)
+				hint, warn := agentPickerEffortHint(s.Generation, p, true)
+				ui.Text(c, hint).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(400).TextColor(ternary(warn, tok.Warning, tok.Text3)).LineHeight(1.5)
 			} else {
-				ui.Text(c, "当前跟随 CLI 设置："+generationDefaultModel(s.Generation, p.Draft.BridgeKind)).
-					Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(400).TextColor(tok.Text3).LineHeight(1.5)
+				hint, warn := agentPickerEffortHint(s.Generation, p, true)
+				ui.Text(c, hint).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(400).TextColor(ternary(warn, tok.Warning, tok.Text3)).LineHeight(1.5)
 			}
 		})
 	})

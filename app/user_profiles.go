@@ -5,30 +5,19 @@ import (
 	"crypto/rand"
 	"time"
 
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-type (
-	userProfileDocument   = reading.ProfileDocument
-	userProfile           = reading.Profile
-	userProfilesDirectory = reading.ProfileDirectory
-	userProfilesState     = reading.ProfilesState
-)
-
-var (
-	userProfileIcon        = kitui.HomeSVG(`<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>`)
-	profileReadingMarkdown = reading.UnwrapExportEnvelope
-)
+var userProfileIcon = kitui.HomeSVG(`<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>`)
 
 func (a *App) selectedUserProfile() (userProfile, bool) { return a.userProfiles.SelectedProfile() }
-func profileController(control ProjectControlClient) (reading.ProfilesController, error) {
+func profileController(control ProjectControlClient) (ProfilesController, error) {
 	client, err := newAppAPIClient(control)
-	return reading.ProfilesController{Client: client}, err
+	return ProfilesController{Client: client}, err
 }
 func (a *App) handleProfileAuthError(err error) {
-	if reading.Status(err, 401, 403) || settings.IsControlAuthDenied(err) {
+	if readingAPIStatus(err, 401, 403) || settings.IsControlAuthDenied(err) {
 		appShellAdapter{a}.InvalidateReading()
 	}
 }

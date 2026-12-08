@@ -9,6 +9,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	"github.com/zwhu/memlane/core/wire"
 )
 
 const extractionReminderScope = `project_id=? AND extract_result_unknown<>0 AND auxiliary_kind=''`
@@ -100,9 +102,4 @@ func (s *Store) DismissExtractionReminder(ctx context.Context, projectID, finger
 	})
 }
 
-type ExtractionReminder struct {
-	Fingerprint string `json:"fingerprint"`
-	Count       int    `json:"count"`
-	Interrupted int    `json:"interrupted"`
-	Archived    int    `json:"archived"`
-}
+type ExtractionReminder = wire.ExtractionReminder

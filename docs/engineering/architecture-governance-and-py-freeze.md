@@ -46,7 +46,7 @@
 
 Wave 0–4 重构已彻底完成原 `ML019` 清零与桌面端架构收口：
 
-- [x] 旧 `internal/simpledesktop/` 已重构拆分为 `app/` 组合根 + 6 个无环子包与 `app/api/`，并移除全部 `overviewDocuments` / `overviewSessions` / `loadOverviewLegacy` 旧全量拉表回退。
+- [x] 旧 `internal/simpledesktop/` 已重构收敛为 `app/` 根包 + 无环子包（`shell`/`settings`）与 `app/api/`，并移除全部 `overviewDocuments` / `overviewSessions` / `loadOverviewLegacy` 旧全量拉表回退。
 - [x] `tools/devtool/lint.go` 中原过渡期规则 `ML019`–`ML022` 已随旧 Python 模块一并清理退场，不再保留僵尸规则与白名单；首页冷启动继续由 `ML012` 守卫走单次聚合 `overviewBootstrap`。
 
 ---

@@ -15,18 +15,11 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/wire"
 	"github.com/zwhu/memlane/kit/agents"
 )
 
-type discoveredWorkspaceView struct {
-	Path       string `json:"path"`
-	Name       string `json:"name"`
-	AgentID    string `json:"agent_id,omitempty"`
-	AgentKind  string `json:"agent_kind,omitempty"`
-	LastSource string `json:"last_source,omitempty"`
-	LastSeenAt string `json:"last_seen_at,omitempty"`
-	SeenCount  int    `json:"seen_count"`
-}
+type discoveredWorkspaceView = wire.DiscoveredWorkspace
 
 func (s *Server) workspaceHome() string {
 	if home := strings.TrimSpace(s.cfg.DiscoveryOptions.Home); home != "" {

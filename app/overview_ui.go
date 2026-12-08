@@ -7,7 +7,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	appoverview "github.com/zwhu/memlane/app/overview"
 	"github.com/zwhu/memlane/app/shell"
 )
 
@@ -16,13 +15,7 @@ var (
 	overviewActivityTimeout = 60 * time.Second
 )
 
-type (
-	overviewViewState     = appoverview.State
-	overviewFirstUseState = appoverview.FirstUseState
-	overviewFirstUseKey   = appoverview.FirstUseKey
-)
-
-func (a *App) overviewPageController() *appoverview.Controller {
+func (a *App) overviewPageController() *overviewPage {
 	if a.overview.State == nil {
 		a.initOverview()
 	}
@@ -30,33 +23,15 @@ func (a *App) overviewPageController() *appoverview.Controller {
 }
 
 func (a *App) initOverview() {
-	a.overview = appoverview.NewWithState(appoverview.Deps{
-		Shell:              a.shellContext(),
-		FetchActivity:      a.overviewActivityFetcher,
-		FetchSearchHistory: func() func(context.Context) ([]overviewEvent, error) { return a.Client.overviewSearchHistory },
-		Projects:           a.overviewProjectRefs,
-		ValidateReading:    a.syncReadingIdentity,
-		FirstUseFiles:      func() (string, string) { return a.Config.ClientStateFile, a.Config.ConfigFile },
-		Diagnostics:        func() appoverview.DiagnosticSource { return overviewDiagnosticSource(a.Config) },
-		BootstrapTimeout:   func() time.Duration { return overviewLoadTimeout },
-		ActivityTimeout:    func() time.Duration { return overviewActivityTimeout },
-		OnBootstrapSettled: a.onOverviewBootstrapSettled,
-		OnBootstrapApplied: func(snapshot appoverview.Hydration) {
-			a.overviewFirstUse.FallbackDays = snapshot.FirstUseDays
-			a.applyOverviewV2ProjectSummaries(snapshot.Projects)
-		},
-		Reload:   func() { a.loadOverview(true) },
-		ItemDate: overviewItemDate, WithdrawItem: clearUnavailableItem,
-		TitlePending: func(i Item) bool {
-			return i.ReadingState != "ready" && i.Preview == "" && (i.Document == nil || readableDocumentTitle(*i.Document) == "")
-		},
-		OpenItem: a.openOverviewItem, OpenRecalled: a.openRecalledCards, SourceName: a.overviewSourceName,
-		RenderAgentIcon: func(c *ui.Context, item Item) { agentLogo(c, recentAgentIcon(item), 20) },
-		RenderItemBadges: func(c *ui.Context, item Item) {
-			v4ListRecallChip(c, item)
-			knowledgeBasisTag(c, item)
-		},
-		RenderTopBanners: a.overviewTopBanners,
+	a.overview = newOverviewPageWithState(overviewPageDeps{
+		app:           a,
+		Shell:         a.shellContext(),
+		Projects:      a.overviewProjectRefs,
+		FirstUseFiles: func() (string, string) { return a.Config.ClientStateFile, a.Config.ConfigFile },
+		Diagnostics:   func() DiagnosticSource { return overviewDiagnosticSource(a.Config) },
+		Reload:        func() { a.loadOverview(true) },
+		OpenRecalled:  a.openRecalledCards,
+		WithdrawItem:  clearUnavailableItem,
 	}, &a.overviewState, &a.overviewFirstUse)
 }
 
@@ -92,16 +67,13 @@ func (a *App) loadOverview(identityChecked ...bool) {
 		return
 	}
 	a.resetDeferredStartupFallback()
-	page.FetchBootstrap = func() func(context.Context) (appoverview.Hydration, error) {
-		return a.overviewBootstrap(control, hasControl)
-	}
-	page.Load()
+	page.Load(a.overviewBootstrap(control, hasControl))
 }
 
-func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) func(context.Context) (appoverview.Hydration, error) {
+func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) func(context.Context) (overviewHydration, error) {
 	projects := overviewProjects(a.Config)
-	return func(ctx context.Context) (appoverview.Hydration, error) {
-		var result appoverview.Hydration
+	return func(ctx context.Context) (overviewHydration, error) {
+		var result overviewHydration
 		if !hasControl {
 			return result, errors.New("控制面服务不可用，请确认服务已启动")
 		}
@@ -118,21 +90,21 @@ func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) f
 	}
 }
 
-func (a *App) overviewActivityFetcher() func(context.Context) (appoverview.ActivityPage, error) {
+func (a *App) overviewActivityFetcher() func(context.Context) (overviewActivityPage, error) {
 	control, hasControl := a.accessClient()
 	client := a.Client
-	return func(ctx context.Context) (appoverview.ActivityPage, error) {
+	return func(ctx context.Context) (overviewActivityPage, error) {
 		if !hasControl {
-			return appoverview.ActivityPage{}, errors.New("本地网关尚未配置")
+			return overviewActivityPage{}, errors.New("本地网关尚未配置")
 		}
 		recalls, recallMore, runs, runsMore, err := control.recallActivityPage(ctx, 50)
 		if err != nil {
-			return appoverview.ActivityPage{}, err
+			return overviewActivityPage{}, err
 		}
 		projects := overviewProjects(client.Config)
 		baseEvents := aggregateActivity(runs, projects)
 		events, mergedMore := mergeRecallActivity(baseEvents[:min(len(baseEvents), 50)], recalls, projects, 50)
-		return appoverview.ActivityPage{Events: events, More: recallMore || runsMore || len(baseEvents) > 50 || mergedMore}, nil
+		return overviewActivityPage{Events: events, More: recallMore || runsMore || len(baseEvents) > 50 || mergedMore}, nil
 	}
 }
 
@@ -180,7 +152,7 @@ func (a *App) applyOverviewV2ProjectSummaries(summaries []api.ProjectSummary) {
 }
 
 func overviewBuckets(snapshot overviewSnapshot, location *time.Location) map[string]int {
-	return appoverview.Buckets(snapshot.Knowledge, func(item Item) (string, bool) { return overviewItemDate(item, location) })
+	return Buckets(snapshot.Knowledge, func(item Item) (string, bool) { return overviewItemDate(item, location) })
 }
 
 func (a *App) openOverviewItem(item Item) {

@@ -258,13 +258,6 @@ func TestPreIngestTraceExplicitRememberAndArchiveOnlyQA(t *testing.T) {
 	if qa["delivery_purpose"] != "archive_only" {
 		t.Fatal(qa)
 	}
-	_, err = store.PruneSucceededInboxPayloads(ctx, "2099-01-01T00:00:00.000000+00:00")
-	must(t, err)
-	readback, err = s.ReadArchive(ctx, agent, mcp.ReadArchiveRequest{ProjectID: "p", SessionID: "archive-qa"})
-	must(t, err)
-	if len(readback.Messages) != 1 || readback.Messages[0].Answer != "Archived answer" {
-		t.Fatalf("archive-only answer after pruning = %+v", readback)
-	}
 }
 
 func TestPreIngestTraceDirectToolsRespectHTTPHost(t *testing.T) {

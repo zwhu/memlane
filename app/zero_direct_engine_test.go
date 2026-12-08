@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/app/api"
-	appgraph "github.com/zwhu/memlane/app/graph"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 	"github.com/zwhu/memlane/core/domain"
@@ -294,7 +293,7 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	graphResp, err := apiClient.Graph(ctx, projectID, projectDS, "")
 	requiref(t, !(err != nil || !graphResp.OK || len(graphResp.Nodes) != 1 || graphResp.Nodes[0].ID != "node-1"), "graph via gateway failed: resp=%+v err=%v", graphResp, err)
 	// Verify graph controller normalizes the gateway response cleanly without any RawFetcher.
-	if _, err := appgraph.NormalizeGraphResponse(graphResp); err != nil {
+	if _, err := NormalizeGraphResponse(graphResp); err != nil {
 		t.Fatalf("NormalizeGraphResponse failed: err=%v", err)
 	}
 	_ = shell.ProjectRef{ID: projectID, DatasetID: projectDS}

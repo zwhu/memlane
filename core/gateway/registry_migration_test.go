@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"database/sql"
 	"errors"
 	"testing"
 
@@ -19,7 +20,10 @@ func TestRegistryProjectRetryDoesNotReviveWorkFromPreviousDataset(t *testing.T) 
 	must(t, err)
 	_, err = store.ClaimNextInboxItem(ctx)
 	must(t, err)
-	must(t, store.MarkInboxFailed(ctx, item.ID, "retryable"))
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE messages SET capture_phase='failed' WHERE task_id=?`, item.ID)
+		return err
+	}))
 	project.DatasetID = "oldscope"
 	must(t, store.UpsertProject(ctx, project))
 	summary, err := s.Inbox().Summary(ctx, "p")

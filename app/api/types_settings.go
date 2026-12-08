@@ -1,6 +1,10 @@
 package api
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/zwhu/memlane/core/wire"
+)
 
 type GenerationState struct {
 	ActiveProfileID string `json:"active_profile_id"`
@@ -30,11 +34,6 @@ type GenerationProfile struct {
 	CreatedAt             string   `json:"created_at,omitempty"`
 	CredentialConfigured  bool     `json:"credential_configured,omitempty"`
 	HasCredential         bool     `json:"has_credential,omitempty"`
-}
-
-type SaveGenerationProfileRequest struct {
-	GenerationProfile
-	APIKey *string `json:"api_key,omitempty"`
 }
 
 type ModelStatus struct {
@@ -71,16 +70,6 @@ type ProbeResult struct {
 	OperationID    string `json:"operation_id"`
 }
 
-type ActivateProfileResponse struct {
-	OK              bool   `json:"ok"`
-	Applied         bool   `json:"applied"`
-	ActiveCommitted bool   `json:"active_committed"`
-	OperationID     string `json:"operation_id"`
-	ProfileID       string `json:"profile_id"`
-	Revision        int    `json:"revision"`
-	ModelDigest     string `json:"model_digest"`
-}
-
 type DetectedHost struct {
 	Kind                  string `json:"kind"`
 	DisplayName           string `json:"display_name"`
@@ -107,56 +96,11 @@ type AgentView struct {
 	RetiredAt     string      `json:"retired_at,omitempty"`
 }
 
-type ListAgentsResponse struct {
-	DetectedHosts    []DetectedHost `json:"detected_hosts"`
-	RegisteredAgents []AgentView    `json:"registered_agents"`
-}
-
-type AgentCaptureStatus struct {
-	ProjectID   string  `json:"project_id,omitempty"`
-	State       string  `json:"state"`
-	Permission  string  `json:"permission,omitempty"`
-	ReviewSHA   string  `json:"review_sha,omitempty"`
-	Reason      string  `json:"reason,omitempty"`
-	SavedCount  int     `json:"saved_count,omitempty"`
-	LastSavedAt float64 `json:"last_saved_at,omitempty"`
-	CheckedAt   float64 `json:"checked_at,omitempty"`
-}
-
-type AgentHookError struct {
-	At          float64  `json:"at"`
-	Script      string   `json:"script"`
-	ErrorType   string   `json:"error_type"`
-	Reason      string   `json:"reason"`
-	PayloadKeys []string `json:"payload_keys,omitempty"`
-}
-
-type AgentConnection struct {
-	ID                  string              `json:"instance_id"`
-	Kind                string              `json:"kind"`
-	Status              string              `json:"status"`
-	Detected            bool                `json:"detected"`
-	AgentRegistered     bool                `json:"agent_registered"`
-	HostVersion         string              `json:"host_version,omitempty"`
-	Profile             string              `json:"profile,omitempty"`
-	NewSessions         int                 `json:"new_sessions"`
-	NeedsHookRepair     bool                `json:"needs_hook_repair"`
-	NeedsHookTrust      bool                `json:"needs_hook_trust,omitempty"`
-	UntrustedHookCount  int                 `json:"untrusted_hook_count,omitempty"`
-	ModifiedHookCount   int                 `json:"modified_hook_count,omitempty"`
-	DisabledHookCount   int                 `json:"disabled_hook_count,omitempty"`
-	UntrustedHookEvents []string            `json:"untrusted_hook_events,omitempty"`
-	LastReceiptAt       float64             `json:"last_receipt_at,omitempty"`
-	PluginVersion       string              `json:"plugin_version,omitempty"`
-	EnvironmentVerified bool                `json:"environment_verified,omitempty"`
-	Capture             *AgentCaptureStatus `json:"capture,omitempty"`
-	LastHookError       *AgentHookError     `json:"last_hook_error,omitempty"`
-}
-
-type ListConnectionsResponse struct {
-	Revision    int64             `json:"revision"`
-	Connections []AgentConnection `json:"connections"`
-}
+type (
+	AgentHookError          = wire.AgentHookError
+	AgentConnection         = wire.AgentConnection
+	ListConnectionsResponse = wire.ConnectionsDirectory
+)
 
 type ConnectAgentRequest struct {
 	ID               string `json:"id"`
@@ -167,22 +111,6 @@ type ConnectAgentRequest struct {
 	KeyFile          string `json:"key_file"`
 	ControlTokenFile string `json:"control_token_file"`
 	HostProfile      string `json:"host_profile"`
-}
-
-type ConflictFinding struct {
-	Kind    string `json:"host_kind"`
-	Surface string `json:"surface"`
-	Name    string `json:"entry_name"`
-	Path    string `json:"config_path"`
-	Action  string `json:"action"`
-	Blocked bool   `json:"blocked"`
-}
-
-type AgentConflictsResponse struct {
-	ManagedLegacy       []ConflictFinding `json:"managed_legacy"`
-	ThirdPartyConflicts []ConflictFinding `json:"third_party_conflicts"`
-	UnrelatedCount      int               `json:"unrelated_count"`
-	Blocked             bool              `json:"blocked"`
 }
 
 type ProfileDocumentRef struct {

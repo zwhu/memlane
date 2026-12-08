@@ -61,13 +61,6 @@ type Client struct {
 	maxResponseBytes int64
 }
 
-var sharedLoopbackTransport = &http.Transport{
-	Proxy:               nil,
-	MaxIdleConns:        16,
-	MaxIdleConnsPerHost: 16,
-	IdleConnTimeout:     30 * time.Second,
-}
-
 func NewControlClient(baseURL, tokenFile string, httpClient *http.Client) (*Client, error) {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || !isLoopbackOrigin(u) {
@@ -77,20 +70,17 @@ func NewControlClient(baseURL, tokenFile string, httpClient *http.Client) (*Clie
 	if err != nil || len(token) < 32 {
 		return nil, &APIError{Status: http.StatusUnauthorized, Code: "control_credential_unavailable", Message: "项目管理连接凭据不可用"}
 	}
-	hc := http.Client{Timeout: 125 * time.Second, Transport: sharedLoopbackTransport}
-	if httpClient != nil {
-		hc = *httpClient
-		if hc.Timeout == 0 {
-			hc.Timeout = 125 * time.Second
-		}
-		if hc.Transport == nil {
-			hc.Transport = sharedLoopbackTransport
-		}
+	hc := httpClient
+	if hc != nil && hc.Timeout <= 0 {
+		cloned := *hc
+		cloned.Timeout = 125 * time.Second
+		hc = &cloned
 	}
 	return NewClient(Config{
 		BaseURL:         u.Scheme + "://" + u.Host,
 		ManagementToken: token,
-		HTTPClient:      &hc,
+		HTTPClient:      hc,
+		Timeout:         125 * time.Second,
 	})
 }
 
@@ -245,17 +235,7 @@ func (c *Client) RequestWithHeaders(ctx context.Context, method, path string, he
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		return nil
 	}
-	if maxBytes <= 0 {
-		maxBytes = 2 * 1024 * 1024
-	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
-	if err != nil || int64(len(data)) > maxBytes {
-		return &ReceiptError{Message: "项目管理回执未确认，请刷新核对"}
-	}
-	if json.Unmarshal(data, output) != nil {
-		return &ReceiptError{Message: "项目管理回执未确认，请刷新核对"}
-	}
-	return nil
+	return controlplane.DecodeBoundedJSON(res.Body, maxBytes, 2<<20, output)
 }
 
 func Do[T any](ctx context.Context, c *Client, method, path string, input any) (T, error) {

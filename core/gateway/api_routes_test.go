@@ -92,12 +92,6 @@ func TestStep1APIRouteCompleteness(t *testing.T) {
 		if got := manageJSON[recallCount](t, s, http.MethodGet, "/api/knowledge/recalls"+query, "", http.StatusOK); got != want {
 			t.Fatalf("unexpected recall count: %+v", got)
 		}
-		counts := manageJSON[struct {
-			Items []recallCount `json:"items"`
-		}](t, s, http.MethodGet, "/api/knowledge/recall-counts"+query, "", http.StatusOK)
-		if len(counts.Items) != 1 || counts.Items[0] != want {
-			t.Fatalf("unexpected recall counts wrapper: %+v", counts)
-		}
 	})
 
 	t.Run("generation", func(t *testing.T) {
@@ -687,7 +681,7 @@ func TestCaptureFilterGatewayFlow(t *testing.T) {
 	_, err = time.Parse(time.RFC3339Nano, changed.AutoCaptureUpdatedAt)
 	must(t, err)
 	if changed.AutoCapture || changed.AutoCaptureActor != "system" || changed.AutoCaptureReason != "maintenance" {
-		t.Fatal(changed.projectSummary)
+		t.Fatal(changed.ProjectSummary)
 	}
 	agentRequest(t, s, "/ingest", patchRequest("paused", path, raw), 403)
 	manage(t, s, "PUT", "/api/projects/p/auto-capture", `{"auto_capture":true}`, 200)
@@ -696,8 +690,7 @@ func TestCaptureFilterGatewayFlow(t *testing.T) {
 	if processed, err := s.inbox.ProcessOnce(ctx); err != nil || !processed {
 		t.Fatalf("failed capture was not processed: %v, %v", processed, err)
 	}
-	for _, route := range []string{"/api/projects/p", "/api/projects", "/api/overview/bootstrap", "/api/runtime/monitor",
-		"/api/projects/p/filtered-captures"} {
+	for _, route := range []string{"/api/projects/p", "/api/projects", "/api/overview/bootstrap", "/api/runtime/monitor"} {
 		response := manage(t, s, "GET", route, "", 200).Body.String()
 		for _, denied := range []string{path, raw, secret} {
 			if strings.Contains(response, denied) {
@@ -717,7 +710,6 @@ func TestCaptureFilterGatewayFlow(t *testing.T) {
 	if failure.LastErrorAt != project.LastErrorAt || failure.ErrorCode != "engine_unavailable" || failure.Summary == "" || failure.NextAction == "" {
 		t.Fatal(failure)
 	}
-	request(t, s, "GET", "/api/projects/p/filtered-captures", "", map[string]string{"X-Api-Key": testAgent}, 403)
 	manage(t, s, "POST", "/api/projects/p/retry", "", 200)
 	project = manageJSON[projectView](t, s, "GET", "/api/projects/p", "", 200)
 	if project.LastErrorAt != "" || project.Inbox.Failed != 0 || project.FilteredCount != 2 {

@@ -1,9 +1,7 @@
 package hooks
 
 import (
-	"bytes"
 	"cmp"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,10 +85,7 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 		if opts.HomeDir != "" {
 			edit.boundBinary = boundHookBinary(opts.HomeDir, host, opts.ProfileDir)
 		}
-		if host == HostAntigravity {
-			return edit.antigravity(doc, remove)
-		}
-		return edit.grouped(doc, remove)
+		return edit.editDoc(doc, remove)
 	}))
 	if err != nil {
 		return result, err
@@ -175,20 +170,7 @@ func formattedJSONPreview(path string, before []byte, doc object, summary string
 	if err != nil {
 		return agents.EditPreview{}, err
 	}
-	return filePreview(path, before, append(data, '\n'), summary), nil
-}
-
-func sameFileContent(a, b []byte) bool {
-	return (a == nil) == (b == nil) && bytes.Equal(a, b)
-}
-
-func filePreview(path string, before, after []byte, summary string) agents.EditPreview {
-	return agents.EditPreview{
-		Path: path, Before: before, After: after, Summary: summary,
-		BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(before)),
-		AfterSHA256:  fmt.Sprintf("%x", sha256.Sum256(after)),
-		Changed:      !sameFileContent(before, after),
-	}
+	return agents.NewEditPreview(path, before, append(data, '\n'), summary), nil
 }
 
 func nonDefaultProfileArg(host, profileDir, homeDir string) string {

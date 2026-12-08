@@ -92,9 +92,6 @@ func (s *Server) generationSnapshot(w http.ResponseWriter, r *http.Request) {
 		"revision": state.Revision, "startup_error": startup}, "profiles": out, "model_status": model, "validations": validations,
 		"output_language": outputLanguage, "detected_processing_clis": processing,
 		"agent_defaults": agentDefaults, "agent_bridges": agentBridges, "agent_catalog_kinds": catalogKinds}
-	if strings.HasSuffix(r.URL.Path, "/state") {
-		resp["active_profile_id"], resp["active_revision"] = state.ActiveProfileID, state.ActiveRevision
-	}
 	writeJSON(w, 200, resp)
 }
 

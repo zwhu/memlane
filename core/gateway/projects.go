@@ -14,47 +14,23 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/gateway/recall"
+	"github.com/zwhu/memlane/core/wire"
 )
 
 func (s *Server) RegistryLocker() sync.Locker { return &s.registryMu }
 
-type projectSummary struct {
-	ProjectID          string `json:"project_id"`
-	Name               string `json:"name"`
-	DatasetID          string `json:"dataset_id"`
-	Protected          bool   `json:"protected,omitempty"`
-	AutoCapture        bool   `json:"auto_capture"`
-	AutoCaptureVersion int    `json:"auto_capture_version"`
-	KnowledgeCount     int    `json:"knowledge_count"`
-	RawDocCount        int    `json:"raw_doc_count"`
-	SessionCount       int    `json:"session_count"`
-	CatalogVersion     string `json:"catalog_version"`
-	InboxPending       int    `json:"inbox_pending"`
-	InboxProcessing    int    `json:"inbox_processing"`
-	InboxFailed        int    `json:"inbox_failed"`
-	LastError          string `json:"last_error"`
+type (
+	aclBody        = wire.ACLOverride
+	projectApplied = wire.AppliedACL
+)
 
-	AutoCaptureUpdatedAt string `json:"auto_capture_updated_at"`
-	AutoCaptureReason    string `json:"auto_capture_reason"`
-	AutoCaptureActor     string `json:"auto_capture_actor"`
-	LastErrorAt          string `json:"last_error_at"`
-	FilteredCount        int    `json:"filtered_count"`
-}
-
-type aclBody struct {
-	AgentID     string              `json:"agent_id"`
-	Access      *domain.AccessLevel `json:"access,omitempty"`
-	Capture     *bool               `json:"capture,omitempty"`
-	AutoProcess *bool               `json:"auto_process,omitempty"`
-}
-
-func (in aclBody) override(kind, id string) domain.ACLOverride {
+func aclOverrideToDomain(in wire.ACLOverride, kind, id string) domain.ACLOverride {
 	return domain.ACLOverride{TargetKind: kind, TargetID: id, AgentID: in.AgentID,
 		Access: in.Access, Capture: in.Capture, AutoProcess: in.AutoProcess}
 }
 
 type projectView struct {
-	projectSummary
+	wire.ProjectSummary
 	ID              string                    `json:"id"`
 	DatasetName     string                    `json:"dataset_name"`
 	CodeDatasetID   string                    `json:"code_dataset_id"`
@@ -71,11 +47,6 @@ type projectView struct {
 	RecentFiltered []CaptureFilterEventView `json:"recent_filtered,omitempty"`
 }
 
-type projectApplied struct {
-	Status   string `json:"status"`
-	Revision int64  `json:"revision"`
-}
-
 func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, kind, appliedJSON string, agents []accessAgent) error {
 	view.Overrides = map[string]aclBody{}
 	overrides, err := s.store.ListACLOverrides(ctx, kind, view.ID)
@@ -83,7 +54,7 @@ func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, k
 		return err
 	}
 	for _, a := range overrides {
-		view.Overrides[a.AgentID] = aclBody{a.AgentID, a.Access, a.Capture, a.AutoProcess}
+		view.Overrides[a.AgentID] = aclBody{AgentID: a.AgentID, Access: a.Access, Capture: a.Capture, AutoProcess: a.AutoProcess}
 	}
 	view.Applied = map[string]projectApplied{}
 	if view.DatasetID == "" {
@@ -98,7 +69,7 @@ func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, k
 			return err
 		}
 	}
-	current := projectApplied{view.Status, view.DesiredRevision}
+	current := projectApplied{Status: view.Status, Revision: view.DesiredRevision}
 	for _, a := range agents {
 		applied := current
 		if view.Status != "verified" {
@@ -111,8 +82,8 @@ func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, k
 	return nil
 }
 
-func (s *Server) summarizeProject(ctx context.Context, p domain.Project) (projectSummary, InboxSummary, error) {
-	summary := projectSummary{
+func (s *Server) summarizeProject(ctx context.Context, p domain.Project) (wire.ProjectSummary, InboxSummary, error) {
+	summary := wire.ProjectSummary{
 		ProjectID: p.ID, Name: p.Name, DatasetID: p.DatasetID, Protected: recall.IsProtectedProject(p),
 		AutoCapture: p.AutoCapture, AutoCaptureVersion: p.AutoCaptureVersion, AutoCaptureUpdatedAt: p.AutoCaptureUpdatedAt,
 		AutoCaptureReason: p.AutoCaptureReason, AutoCaptureActor: p.AutoCaptureActor,
@@ -139,7 +110,7 @@ func (s *Server) projectView(ctx context.Context, p domain.Project, toolGraphJSO
 		return projectView{}, err
 	}
 	view := projectView{
-		projectSummary: summary, Inbox: inbox, RecentFiltered: inbox.RecentFiltered,
+		ProjectSummary: summary, Inbox: inbox, RecentFiltered: inbox.RecentFiltered,
 		ID: p.ID, DatasetName: p.DatasetName, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
 		DesiredRevision: int64(p.DesiredRevision), CodeConfigured: p.CodeConfigured,
 	}
@@ -148,7 +119,7 @@ func (s *Server) projectView(ctx context.Context, p domain.Project, toolGraphJSO
 	return view, err
 }
 
-func catalogCounts(ctx context.Context, db sqlRead, ds string, out *projectSummary) error {
+func catalogCounts(ctx context.Context, db sqlRead, ds string, out *wire.ProjectSummary) error {
 	if ds == "" {
 		return nil
 	}
@@ -193,9 +164,9 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	var common *projectView
 	c, err := s.commonConfig(ctx)
 	if err == nil {
-		common = &projectView{projectSummary: projectSummary{ProjectID: c.ID, Name: c.Name, DatasetID: c.DatasetID},
+		common = &projectView{ProjectSummary: wire.ProjectSummary{ProjectID: c.ID, Name: c.Name, DatasetID: c.DatasetID},
 			ID: c.ID, DatasetName: c.DatasetName, Status: c.Status, Aliases: []string{}, DesiredRevision: int64(c.DesiredRevision)}
-		err = catalogCounts(ctx, s.store.Reader(), c.DatasetID, &common.projectSummary)
+		err = catalogCounts(ctx, s.store.Reader(), c.DatasetID, &common.ProjectSummary)
 		if err == nil {
 			err = s.populateProjectAccess(ctx, common, "common", c.AppliedJSON, agents)
 		}
@@ -208,28 +179,6 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"projects": views, "agents": agents, "common": common,
 		"tool_graph": computeToolGraphSettings(defaults.ToolGraphJSON, nil),
 		"defaults":   map[string]any{"access": defaults.Access, "capture": defaults.Capture, "auto_process": defaults.AutoProcess}, "revision": defaults.Revision})
-}
-
-func (s *Server) updateDefaults(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		ExpectedRevision *int    `json:"expected_revision"`
-		Fields           aclBody `json:"fields"`
-	}
-	if !s.decodeBody(w, r, &in) {
-		return
-	}
-	s.registryMu.Lock()
-	defer s.registryMu.Unlock()
-	if writeDomainError(w, s.checkRegistryRevision(r.Context(), in.ExpectedRevision)) {
-		return
-	}
-	// The Go gateway only supports explicit, per-agent grants.
-	if in.Fields.Access != nil && *in.Fields.Access != domain.AccessNone ||
-		in.Fields.Capture != nil && *in.Fields.Capture || in.Fields.AutoProcess != nil && *in.Fields.AutoProcess {
-		writeDomainError(w, domain.ErrForbidden)
-		return
-	}
-	s.listProjects(w, r)
 }
 
 func (s *Server) checkRegistryRevision(ctx context.Context, expected *int) error {
@@ -594,7 +543,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
-	if err := s.store.UpdateACLOverride(ctx, in.override(targetKind, id), request.ExpectedRevision); err != nil {
+	if err := s.store.UpdateACLOverride(ctx, aclOverrideToDomain(in, targetKind, id), request.ExpectedRevision); err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -717,10 +666,6 @@ func (s *Server) managedDataset(ctx context.Context, ds string) error {
 		err = domain.ErrForbidden
 	}
 	return err
-}
-
-func (s *Server) listLinkableDatasets(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, []any{})
 }
 
 // newDatasetUUID returns a random RFC 4122 version-4 dataset identifier.

@@ -21,9 +21,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/overview"
-	"github.com/zwhu/memlane/app/reading"
-	"github.com/zwhu/memlane/app/search"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 	"github.com/zwhu/memlane/core/domain"
@@ -96,7 +93,7 @@ func TestGatewayWireParityOverviewRawQARecallHits(t *testing.T) {
 	check(err)
 	receipts, more, err := control.recallEvents(ctx, 10)
 	check(err)
-	hydrated := overview.FromBootstrap(apiSnapshot, []shell.ProjectRef{{ID: "project", DatasetID: dataset, Name: "Project"}})
+	hydrated := FromBootstrap(apiSnapshot, []shell.ProjectRef{{ID: "project", DatasetID: dataset, Name: "Project"}})
 	if more || len(apiSnapshot.RecallEvents) != 1 || len(controlSnapshot.RecallEvents) != 1 || len(receipts) != 1 ||
 		len(apiSnapshot.PipelineRuns) != 2 || apiSnapshot.PipelineRuns[0].Operation != "add" || apiSnapshot.PipelineRuns[1].Operation != "add" ||
 		len(hydrated.Events) != 3 || hydrated.Events[0].Recall == nil || hydrated.Events[1].Record.Operation != "add" || hydrated.Events[2].Record.Operation != "add" {
@@ -326,7 +323,7 @@ func TestGatewayWireParity(t *testing.T) {
 	}
 	typedOverview, err := apiClient.OverviewBootstrap(ctx, api.OverviewOptions{})
 	check(err)
-	hydrated := overview.FromBootstrap(typedOverview, []shell.ProjectRef{{ID: "project", DatasetID: "project-ds"}})
+	hydrated := FromBootstrap(typedOverview, []shell.ProjectRef{{ID: "project", DatasetID: "project-ds"}})
 	if typedOverview.Generation == 0 || hydrated.TotalKnowledge != 2 || hydrated.Buckets[day] != 2 || len(hydrated.Events) != 1 {
 		t.Fatalf("API overview: %+v", hydrated)
 	}
@@ -362,7 +359,7 @@ func TestGatewayWireParity(t *testing.T) {
 	if len(children.Items) != 1 || children.Items[0].SessionID != "child" {
 		t.Fatal(children)
 	}
-	rawController := reading.RawRecordsController{Client: apiClient}
+	rawController := RawRecordsController{Client: apiClient}
 	rawPage, err := rawController.Page(ctx, "", api.RawRecordsOptions{ProjectID: "project"})
 	check(err)
 	if len(rawPage.Items) != 2 {
@@ -374,10 +371,10 @@ func TestGatewayWireParity(t *testing.T) {
 	check(desktop.request(ctx, "GET", queryPath("/api/search", "q", "needle", "filter", "knowledge", "limit", "10", "project_id", "project"), nil, &metadata))
 	results, err := apiClient.Search(ctx, api.SearchRequest{Query: "needle", Filter: "knowledge"})
 	check(err)
-	if len(recent.RecentItems) == 0 || len(metadata.Items) != 1 || len(search.MapSearchResponse(results, "needle", map[string]bool{"project-ds": true})) != 1 {
+	if len(recent.RecentItems) == 0 || len(metadata.Items) != 1 || len(MapSearchResponse(results, "needle", map[string]bool{"project-ds": true})) != 1 {
 		t.Fatal(recent, metadata, results)
 	}
-	profileController := reading.ProfilesController{Client: apiClient}
+	profileController := ProfilesController{Client: apiClient}
 	profileDirectory, err := profileController.List(ctx)
 	check(err)
 	if len(profileDirectory.Profiles) == 0 || profileDirectory.Prompt == "" {
@@ -1972,7 +1969,7 @@ func TestGatewayWireParityInboxEngineInternalError(t *testing.T) {
 		strings.Contains(failure.Summary, "提炼服务暂时无法连接") {
 		t.Fatalf("failure.Summary = %q, want internal FD error copy without unavailable wording", failure.Summary)
 	}
-	if exp := overview.DescribeFailureClass(failure.ErrorCode); exp.Label != "记忆提炼内部出错" {
+	if exp := DescribeFailureClass(failure.ErrorCode); exp.Label != "记忆提炼内部出错" {
 		t.Fatalf("overview.DescribeFailureClass(%q) = %+v, want 记忆提炼内部出错", failure.ErrorCode, exp)
 	}
 }
@@ -2944,7 +2941,7 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 	}
 	searchAPI, err := apiClient.Search(ctx, api.SearchRequest{Query: "checkpoint", Filter: "knowledge"})
 	check(err)
-	mappedHits := search.MapSearchResponse(searchAPI, "checkpoint", map[string]bool{"proj-1-ds": true})
+	mappedHits := MapSearchResponse(searchAPI, "checkpoint", map[string]bool{"proj-1-ds": true})
 	if len(mappedHits) != 1 || mappedHits[0].SourceAgentKind != "codex" {
 		t.Fatalf("api Search mapped hit mismatch: %+v", mappedHits)
 	}
@@ -3675,12 +3672,12 @@ func TestGatewayWireParityCompactRestoreAndFollowupRecall(t *testing.T) {
 	check(err)
 	snap, err := client.OverviewBootstrap(ctx, api.OverviewOptions{})
 	check(err)
-	hydrated := overview.FromBootstrap(snap, []shell.ProjectRef{{ID: "proj-compact", DatasetID: datasetID, Name: "CompactProject"}})
+	hydrated := FromBootstrap(snap, []shell.ProjectRef{{ID: "proj-compact", DatasetID: datasetID, Name: "CompactProject"}})
 
 	summaries := make(map[string]string)
 	for _, ev := range hydrated.Events {
 		if ev.Recall != nil {
-			label, _ := overview.RecallSummary(*ev.Recall, "CompactProject")
+			label, _ := RecallSummary(*ev.Recall, "CompactProject")
 			summaries[ev.Recall.ID] = label
 		}
 	}
@@ -4290,7 +4287,7 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 	if !apiOvLimited.PipelineRunsMore {
 		t.Fatalf("B4 expected pipeline_runs_more=true with activity_limit=1 and 2 sessions: %+v", apiOvLimited.PipelineRuns)
 	}
-	hydrated := overview.FromBootstrap(apiOv, []shell.ProjectRef{{ID: projectID, DatasetID: datasetID, Name: "CUA Project"}})
+	hydrated := FromBootstrap(apiOv, []shell.ProjectRef{{ID: projectID, DatasetID: datasetID, Name: "CUA Project"}})
 	_, _, ctrlEvents, _ := buildOverviewFromBootstrap([]Project{{ID: projectID, Name: "CUA Project", Dataset: datasetID}}, ctrlOv, 10)
 	if len(hydrated.Events) < 2 || len(ctrlEvents) < 2 {
 		t.Fatalf("B4 overview events not hydrated from pipeline_runs: hydrated=%+v ctrl=%+v", hydrated.Events, ctrlEvents)
@@ -4358,16 +4355,16 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 		!slices.Equal(h2.SourceEntryIDs, []string{doneEntryID1}) || h2.NativeKind != "qa" || h2.SourceType != "raw_qa" {
 		t.Fatalf("B3 api.SearchHit[2] parity/enrichment mismatch: %+v", h2)
 	}
-	mappedSearch := search.MapSearchResponse(searchResp, "Distilled", map[string]bool{datasetID: true})
+	mappedSearch := MapSearchResponse(searchResp, "Distilled", map[string]bool{datasetID: true})
 	var rawQASearchItem *Item
 	var foundMem bool
 	for i := range mappedSearch {
 		it := mappedSearch[i]
-		if search.IsRawQA(it) && it.Source == "sess-done" && it.SourceDocument == "rawqa:"+doneEntryID1 {
+		if IsRawQA(it) && it.Source == "sess-done" && it.SourceDocument == "rawqa:"+doneEntryID1 {
 			copyItem := it
 			rawQASearchItem = &copyItem
 		}
-		if !search.IsRawQA(it) && it.ID == "mem-distilled" {
+		if !IsRawQA(it) && it.ID == "mem-distilled" {
 			foundMem = true
 		}
 	}
@@ -4409,7 +4406,7 @@ func TestGatewayWireParityCUAEDefectFixesB1ToB4AndU1(t *testing.T) {
 		t.Fatalf("U1 RecentSearchResponse.SessionItems missing expected sessions: %+v", recentResp.SessionItems)
 	}
 	// Verify MapRecentResponse yields sessions even when RecentItems is empty.
-	sessionsOnly := search.MapRecentResponse(api.RecentSearchResponse{SessionItems: recentResp.SessionItems}, map[string]bool{datasetID: true})
+	sessionsOnly := MapRecentResponse(api.RecentSearchResponse{SessionItems: recentResp.SessionItems}, map[string]bool{datasetID: true})
 	if len(sessionsOnly) < 2 || sessionsOnly[0].Kind != "会话" || sessionsOnly[0].Session == nil || sessionsOnly[0].Session.User != userID {
 		t.Fatalf("U1 MapRecentResponse(sessions only) = %+v", sessionsOnly)
 	}

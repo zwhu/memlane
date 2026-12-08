@@ -17,7 +17,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	appoverview "github.com/zwhu/memlane/app/overview"
 )
 
 // Pure UI fixture: no Start, model, write endpoint, directory discovery, or
@@ -393,7 +392,7 @@ func TestOverviewCurrentRuntimeReadOnly(t *testing.T) {
 		require(t, !(!allowed[item.Dataset] || seen[item.Key()]), "recent knowledge contains a foreign or duplicate document", item.Key())
 		seen[item.Key()] = true
 	}
-	first, err := appoverview.FirstUseDays(a.Config.ClientStateFile, a.Config.ConfigFile, time.Now())
+	first, err := FirstUseDays(a.Config.ClientStateFile, a.Config.ConfigFile, time.Now())
 	requireNoErr(t, err)
 	statePath := cfg.ClientStateFile
 	if statePath == "" {
@@ -647,7 +646,7 @@ BrokenPipeError: private-error-payload
 	os.WriteFile(filepath.Join(root, "logs", "official.log"), []byte(log), 0600)
 	failed := activityRow{ID: "failure-row", Run: "run-id", Dataset: "p", Operation: "recall", Origin: "api", ErrorClass: "engine_unavailable", Created: "2026-11-13T03:34:38.850027", Outcome: "failed"}
 	event := overviewEvent{Key: "run-id", Title: "召回记忆", State: "失败", Project: "Project", At: time.Date(2026, 11, 13, 3, 34, 38, 0, time.UTC), Failures: []activityRow{failed}}
-	report := appoverview.FailureReport(event, overviewDiagnosticSource(Config{OfficialData: root, ServiceURL: "http://user:secret-url-password@127.0.0.1:61255/?key=secret-query-token", TokenFile: "secret-token-file", ServiceCommit: "fixed-commit"}))
+	report := FailureReport(event, overviewDiagnosticSource(Config{OfficialData: root, ServiceURL: "http://user:secret-url-password@127.0.0.1:61255/?key=secret-query-token", TokenFile: "secret-token-file", ServiceCommit: "fixed-commit"}))
 	for _, want := range []string{"engine_unavailable", "run-id", "failure-row", "fixed-commit", "127.0.0.1:61255"} {
 		requiref(t, strings.Contains(report, want), "missing %q in report", want)
 	}
@@ -658,7 +657,7 @@ BrokenPipeError: private-error-payload
 
 func TestOverviewFailureReportDoesNotInventMissingDetails(t *testing.T) {
 	event := overviewEvent{Key: "x", State: "失败"}
-	report := appoverview.FailureReport(event, appoverview.DiagnosticSource{})
+	report := FailureReport(event, DiagnosticSource{})
 	require(t, !(!strings.Contains(report, "未返回失败详情") || !strings.Contains(report, "发生时间：时间未知") || strings.Contains(report, "BrokenPipeError")), "invented failure context")
 }
 
@@ -669,7 +668,7 @@ func TestOverviewChildFailureRetainsItsOriginalDiagnosticIdentity(t *testing.T) 
 	}
 	events := aggregateActivity(rows, []Project{{Dataset: "p", Name: "Project"}})
 	requiref(t, !(len(events) != 1 || events[0].State != "失败" || len(events[0].Failures) != 1 || events[0].Failures[0].Run != "pipeline"), "child failure lost: %+v", events)
-	require(t, appoverview.EventFailureReason(events[0]) == "连接管道已断开", "human readable error missing")
+	require(t, EventFailureReason(events[0]) == "连接管道已断开", "human readable error missing")
 }
 
 func TestOverviewFailureDetailCollapsesParentWrapperAndFormatsScreenshotScenario(t *testing.T) {
@@ -716,7 +715,7 @@ func TestOverviewFailureDetailCollapsesParentWrapperAndFormatsScreenshotScenario
 	}
 	cst := time.FixedZone("CST", 8*3600)
 	src := overviewDiagnosticSource(cfg)
-	detail := appoverview.BuildFailureDetail(event, src, cst)
+	detail := BuildFailureDetail(event, src, cst)
 	requiref(t, !(detail.ReasonLabel != "连接超时" || detail.ErrorClass != "ConnectTimeout"), "unexpected primary reason: %+v", detail)
 	requiref(t, !(detail.StageLabel != "提炼记忆流水线" || detail.StageRaw != "memify_pipeline"), "unexpected stage: %+v", detail)
 	requiref(t, !(detail.FailureCount != 1 || len(detail.Items) != 1), "expected parent wrapper collapsed from Items, got count=%d items=%+v", detail.FailureCount, detail.Items)
@@ -729,11 +728,11 @@ func TestOverviewFailureDetailCollapsesParentWrapperAndFormatsScreenshotScenario
 	childNoTiming.Started, childNoTiming.Ended = "", ""
 	eventBorrowed := event
 	eventBorrowed.Failures = []activityRow{parent, childNoTiming}
-	borrowed := appoverview.BuildFailureDetail(eventBorrowed, src, cst)
+	borrowed := BuildFailureDetail(eventBorrowed, src, cst)
 	requiref(t, !(borrowed.LocalTime != "2026/11/21 03:57:53 – 04:21:46" || borrowed.Duration != "23 分 53 秒"), "unexpected borrowed window: time=%q dur=%q", borrowed.LocalTime, borrowed.Duration)
 	requiref(t, !(borrowed.TechRecords[0].StartedUTC != "" || borrowed.TechRecords[0].EndedUTC != ""), "raw tech record fabricated child timestamps: %+v", borrowed.TechRecords[0])
 
-	report := appoverview.FailureReport(event, src)
+	report := FailureReport(event, src)
 	if idxErr, idxParent := strings.Index(report, "ConnectTimeout"), strings.Index(report, "操作：提炼记忆任务（improve）"); idxErr < 0 || idxParent < 0 || idxErr > idxParent {
 		t.Fatalf("expected ConnectTimeout prioritized before improve wrapper in report:\n%s", report)
 	}
@@ -751,33 +750,33 @@ func TestOverviewFailureDetailMergedMultipleFailures(t *testing.T) {
 		At:       time.Date(2026, 11, 20, 19, 0, 0, 0, time.UTC),
 		Failures: []activityRow{earlier, later},
 	}
-	detail := appoverview.BuildFailureDetail(event, appoverview.DiagnosticSource{}, time.UTC)
+	detail := BuildFailureDetail(event, DiagnosticSource{}, time.UTC)
 	requiref(t, !(detail.FailureCount != 2 || len(detail.Items) != 2), "expected 2 merged failures, got %+v", detail)
 	requiref(t, !(detail.Items[0].ErrorClass != "BadGatewayError" || detail.Items[1].ErrorClass != "ConnectTimeout"), "expected newest failure first, got %+v", detail.Items)
 }
 
 func TestOverviewFailureDurationLocalWindowAndExplanations(t *testing.T) {
-	if got := appoverview.FormatDurationZH(400 * time.Millisecond); got != "小于 1 秒" {
+	if got := FormatDurationZH(400 * time.Millisecond); got != "小于 1 秒" {
 		t.Fatalf("sub-second=%q", got)
 	}
-	if got := appoverview.FormatDurationZH(42 * time.Second); got != "42 秒" {
+	if got := FormatDurationZH(42 * time.Second); got != "42 秒" {
 		t.Fatalf("seconds=%q", got)
 	}
-	if got := appoverview.FormatDurationZH(5 * time.Minute); got != "5 分钟" {
+	if got := FormatDurationZH(5 * time.Minute); got != "5 分钟" {
 		t.Fatalf("exact minutes=%q", got)
 	}
-	if got := appoverview.FormatDurationZH(23*time.Minute + 52528*time.Millisecond); got != "23 分 53 秒" {
+	if got := FormatDurationZH(23*time.Minute + 52528*time.Millisecond); got != "23 分 53 秒" {
 		t.Fatalf("minutes+seconds=%q", got)
 	}
-	if got := appoverview.FormatDurationZH(2*time.Hour + 15*time.Minute); got != "2 小时 15 分" {
+	if got := FormatDurationZH(2*time.Hour + 15*time.Minute); got != "2 小时 15 分" {
 		t.Fatalf("hours+minutes=%q", got)
 	}
 	cst := time.FixedZone("CST", 8*3600)
-	win, dur := appoverview.FormatLocalWindow("2026-11-20T15:50:00Z", "2026-11-20T16:10:00Z", "", time.Time{}, cst)
+	win, dur := FormatLocalWindow("2026-11-20T15:50:00Z", "2026-11-20T16:10:00Z", "", time.Time{}, cst)
 	requiref(t, !(win != "2026/11/20 23:50:00 – 2026/11/21 00:10:00" || dur != "20 分钟"), "cross-day window=%q dur=%q", win, dur)
-	fb, fbDur := appoverview.FormatLocalWindow("", "", "", time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC), cst)
+	fb, fbDur := FormatLocalWindow("", "", "", time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC), cst)
 	requiref(t, !(fb != "2026/11/20 20:00:00" || fbDur != ""), "fallback=%q dur=%q", fb, fbDur)
-	if unk, _ := appoverview.FormatLocalWindow("", "", "", time.Time{}, cst); unk != "时间未知" {
+	if unk, _ := FormatLocalWindow("", "", "", time.Time{}, cst); unk != "时间未知" {
 		t.Fatalf("unknown=%q", unk)
 	}
 	for class, want := range map[string]string{
@@ -798,7 +797,7 @@ func TestOverviewFailureDurationLocalWindowAndExplanations(t *testing.T) {
 		"capture_paused":            "自动采集已暂停",
 		"capture_filtered":          "因采集规则未采集",
 	} {
-		exp := appoverview.DescribeFailureClass(class)
+		exp := DescribeFailureClass(class)
 		requiref(t, !(exp.Label != want || exp.Summary == "" || exp.Hint == ""), "class=%q got=%+v wantLabel=%q", class, exp, want)
 	}
 }
@@ -812,9 +811,9 @@ func TestOverviewFailureGroupingPreservesDiagnosticsAndProjectBoundaries(t *test
 		{Key: "different-cause", Project: "daily-cli", State: "失败", At: at, Record: activityRow{Run: "different", ErrorClass: "PermissionDeniedError"}},
 		{Key: "same-name-other-dataset", Project: "daily-cli", State: "失败", At: at, Record: activityRow{Run: "separate", Dataset: "other-project", ErrorClass: "BrokenPipeError"}},
 	}
-	grouped := appoverview.GroupFailures(rows)
+	grouped := GroupFailures(rows)
 	require(t, !(len(grouped) != 4 || grouped[0].Title != "daily-cli 失败 ×2" || len(grouped[0].Failures) != 2), "same failure was not grouped independently per project")
-	report := appoverview.FailureReport(grouped[0], appoverview.DiagnosticSource{})
+	report := FailureReport(grouped[0], DiagnosticSource{})
 	require(t, !(!strings.Contains(report, "one") || !strings.Contains(report, "two") || len(rows[0].Failures) != 0), "grouping lost diagnostics or modified original activity data")
 }
 

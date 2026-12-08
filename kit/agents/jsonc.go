@@ -261,7 +261,7 @@ func PreviewJSONEdit(path string, mutator func(map[string]any) error, summary st
 	if err != nil || !bytes.Equal(a, b) {
 		return EditPreview{}, fmt.Errorf("JSON edit did not preserve the intended document")
 	}
-	return previewEdit(path, raw, result, summary), nil
+	return NewEditPreview(path, raw, result, summary), nil
 }
 
 func writeJSONEdit(raw []byte, node jsonNode, before, after map[string]any) ([]byte, error) {

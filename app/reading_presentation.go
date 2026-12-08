@@ -7,7 +7,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 )
 
@@ -292,7 +291,7 @@ func itemPresentation(i Item) Presentation {
 }
 
 func readingUnavailable(err error) bool {
-	return errors.Is(err, reading.ErrInvalidBody) || settings.ReadingUnavailable(err)
+	return errors.Is(err, ErrInvalidBody) || settings.ReadingUnavailable(err)
 }
 func readingAuthDenied(err error) bool { return settings.ReadingAuthDenied(err) }
 

@@ -3,8 +3,6 @@ package domain
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"strings"
 )
 
 const unifiedInboxActiveProject = `EXISTS(SELECT 1 FROM projects p WHERE p.dataset_id=messages.dataset_id
@@ -38,22 +36,6 @@ func (s *Store) RetryInboxItem(ctx context.Context, id string) (CaptureInboxItem
 	})
 }
 
-func (s *Store) MarkInboxFailed(ctx context.Context, id, lastError string) error {
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		stamp := NowUTCMicro()
-		return execOne(ctx, tx, `UPDATE messages SET updated_at=?,
-			capture_phase=CASE WHEN NOT `+unifiedInboxActiveProject+` THEN 'cancelled_project_removed'
-				WHEN capture_phase='saved' THEN 'saved' ELSE 'failed' END,
-			extract_phase=CASE WHEN NOT `+unifiedInboxActiveProject+` THEN 'cancelled_project_removed'
-				WHEN extract_phase IN ('not_required','awaiting_capture','claimed','dispatched','engine_waiting','engine_started') THEN 'failed_permanent'
-				ELSE extract_phase END,
-			meta_json=json_set(meta_json,'$.extract_error',?,'$.extract_error_at',?)
-			WHERE task_id=? AND archive_state<>'deleted' AND extract_result_unknown=0
-			AND (capture_phase IN ('claimed','saved') OR extract_phase IN ('claimed','dispatched','engine_waiting','engine_started'))`,
-			stamp, lastError, stamp, id)
-	})
-}
-
 func (s *Store) GetCaptureTaskDetail(ctx context.Context, id string) (p CaptureTaskDetail, err error) {
 	err = transact(ctx, s.Reader(), &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error {
 		p.Item, err = scanUnifiedInboxItem(tx.QueryRowContext(ctx, `SELECT `+unifiedInboxCols+` FROM messages WHERE task_id=?`, id))
@@ -72,36 +54,6 @@ func (s *Store) GetCaptureTaskDetail(ctx context.Context, id string) (p CaptureT
 			Scan(&p.DocumentID, &p.ArchiveState, &p.ExtractWorkPhase, &p.ExtractEngineResultAt, &p.ExtractResultUnknown)
 	})
 	return
-}
-
-func (s *Store) SubmitRememberCapture(ctx context.Context, in EnqueueCaptureInput, legacyDigests []string, claimInline bool) (EnqueueCaptureResult, error) {
-	// Retired receipts own their idempotency key even after erasure.
-	deleted, err := queryScalar[bool](ctx, s.Reader(), `SELECT EXISTS(SELECT 1 FROM messages WHERE capture_key=? AND archive_state='deleted')`, in.Inbox.CaptureKey)
-	if err != nil {
-		return EnqueueCaptureResult{}, err
-	}
-	if deleted {
-		return EnqueueCaptureResult{}, ErrConflict
-	}
-	var envelope map[string]json.RawMessage
-	if json.Unmarshal([]byte(in.Inbox.PayloadJSON), &envelope) != nil || envelope == nil {
-		return EnqueueCaptureResult{}, ErrInvalidArgument
-	}
-	if in.Inbox.Kind == "capture_qa" || in.Inbox.Kind == "capture_trace" {
-		archive, ok := validateRememberContent(in.Inbox.Kind, envelope["content"])
-		if !ok {
-			return EnqueueCaptureResult{}, ErrInvalidArgument
-		}
-		in.Archive = &archive
-		envelope["capture_origin"] = json.RawMessage(`"` + RememberCaptureOrigin + `"`)
-		payload, err := json.Marshal(envelope)
-		if err != nil {
-			return EnqueueCaptureResult{}, err
-		}
-		in.Inbox.PayloadJSON = string(payload)
-	}
-	in.PreviousTraceDigests = append(in.PreviousTraceDigests, legacyDigests...)
-	return s.reserveAndEnqueueUnifiedCapture(ctx, in, claimInline)
 }
 
 func (s *Store) RecoverStaleProcessingBefore(ctx context.Context, cutoff string) (inbox, extract int, err error) {
@@ -125,17 +77,4 @@ func (s *Store) RecoverStaleProcessingBefore(ctx context.Context, cutoff string)
 		return err
 	})
 	return
-}
-
-func (s *Store) PruneSucceededInboxPayloads(ctx context.Context, olderThan string) (int64, error) {
-	olderThan = strings.TrimSpace(olderThan)
-	return writeValue(ctx, s, func(tx *sql.Tx) (int64, error) {
-		return execAffected(ctx, tx, `UPDATE messages SET payload_json='{}' WHERE archive_state='' AND capture_phase='saved'
-      AND extract_phase IN ('not_required','succeeded','reviewed_empty') AND extract_result_unknown=0
-      AND payload_json<>'{}' AND (?='' OR updated_at<?)`, olderThan, olderThan)
-	})
-}
-
-func (s *Store) RecoverStaleProcessing(ctx context.Context) (int, int, error) {
-	return s.RecoverStaleProcessingBefore(ctx, "")
 }

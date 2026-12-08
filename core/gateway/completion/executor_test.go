@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -162,26 +161,21 @@ func TestExecutorFailureReceipt(t *testing.T) {
 		t.Fatalf("failure result: %+v, %v", res, err)
 	}
 	s := newTestServer(t, Config{Token: testToken, SharedExecutor: e})
-	assertReceipt := func(w *httptest.ResponseRecorder, code string) string {
+	assertRequestID := func(w *httptest.ResponseRecorder) {
 		t.Helper()
-		receipt := w.Header().Get("X-Memlane-Bridge-Receipt")
-		pattern := "^memlane-bridge " + code + ` ref:[0-9a-f]{4}(\.[0-9a-f]{4}){7}$`
-		if w.Header().Get("X-Memlane-Bridge-Request-Id") != id ||
-			!regexp.MustCompile(pattern).MatchString(receipt) ||
-			strings.ReplaceAll(strings.TrimPrefix(receipt, "memlane-bridge "+code+" ref:"), ".", "") != id {
-			t.Fatalf("receipt %q, headers %v, want ID %q", receipt, w.Header(), id)
+		if got := w.Header().Get("X-Memlane-Bridge-Request-Id"); got != id {
+			t.Fatalf("request ID header %q, headers %v, want ID %q", got, w.Header(), id)
 		}
-		return receipt
 	}
 	w := completeRequest(s, ctx)
 	failCode(t, w, 502, "bridge_execution_failed")
-	receipt := assertReceipt(w, "bridge_execution_failed")
-	if !strings.Contains(w.Body.String(), receipt) || strings.Contains(w.Body.String(), execErr.Error()) {
+	assertRequestID(w)
+	if !strings.Contains(w.Body.String(), "bridge_execution_failed") || strings.Contains(w.Body.String(), execErr.Error()) {
 		t.Fatalf("unexpected failure body: %s", w.Body)
 	}
 	execErr = nil
 	w = completeRequest(s, ctx)
-	assertReceipt(w, "ok")
+	assertRequestID(w)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "chatcmpl-"+id) {
 		t.Fatalf("unexpected success response: %d %s", w.Code, w.Body)
 	}

@@ -41,18 +41,18 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 		switch {
 		case strings.HasPrefix(relPath, "tools/devtool/") && !devtoolImportAllowed(importPath):
 			reason = "tools/devtool may only import Go stdlib or tools/devtool packages"
+		case strings.HasPrefix(relPath, "core/wire/") && !stdlibImportAllowed(importPath):
+			reason = "core/wire may only import Go stdlib packages"
 		case inPackage("tools/devtool") && !strings.HasPrefix(relPath, "tools/devtool/"):
 			reason = "product packages cannot depend on tools/devtool"
 		case inPackage("core/engine/cognee"):
 			reason = "Cognee engine has been retired; use core/engine/native"
-		case path.Dir(relPath) == "app/api" && (inPackage("core") || inPackage("kit/ui") || inPackage("app")):
+		case (path.Dir(relPath) == "app/api" || strings.HasPrefix(relPath, "app/api/")) && ((inPackage("core") && !inPackage("core/wire")) || inPackage("kit/ui") || inPackage("app")):
 			reason = "app/api transport client cannot depend on core business packages or UI packages"
-		case path.Dir(relPath) == "app/settings" && !settingsImportAllowed(importPath):
+		case (path.Dir(relPath) == "app/settings" || strings.HasPrefix(relPath, "app/settings/")) && !settingsImportAllowed(importPath):
 			reason = "settings dependencies must stay inside its host and transport boundaries"
-		case path.Dir(relPath) == "app/shell" && inPackage("app"):
+		case (path.Dir(relPath) == "app/shell" || strings.HasPrefix(relPath, "app/shell/")) && inPackage("app"):
 			reason = "shell cannot depend on application controllers"
-		case crossesAppFeatureBoundary(relPath, importPath):
-			reason = "application features cannot depend on sibling features or the composition root"
 		case strings.HasPrefix(relPath, "core/engine/native/") &&
 			(importPath == architectureModule || strings.HasPrefix(importPath, architectureModule+"/")) &&
 			importPath != architectureModule+"/core/engine" && !inPackage("core/engine/native"):
@@ -76,37 +76,11 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 	return violations
 }
 
-func appFeature(name string) string {
-	rest, ok := strings.CutPrefix(name, "app/")
-	if !ok {
-		return ""
-	}
-	feature, _, _ := strings.Cut(rest, "/")
-	switch feature {
-	case "overview", "reading", "search", "graph", "settings":
-		return feature
-	default:
-		return ""
-	}
-}
-
-func crossesAppFeatureBoundary(relPath, importPath string) bool {
-	source := appFeature(path.Dir(relPath))
-	if source == "" {
-		return false
-	}
-	localPath, ok := strings.CutPrefix(importPath, architectureModule+"/")
-	if !ok {
-		return false
-	}
-	target := appFeature(localPath)
-	return localPath == "app" || (target != "" && source != target)
-}
-
 func settingsImportAllowed(importPath string) bool {
 	switch importPath {
 	case architectureModule + "/app/api",
 		architectureModule + "/app/shell",
+		architectureModule + "/core/wire",
 		architectureModule + "/kit/ui",
 		architectureModule + "/kit/agents",
 		architectureModule + "/internal/bootstrap",
@@ -363,26 +337,21 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		{"app/shell/contracts.go", module + "/app/api", true},
 		{"app/shell/contracts.go", module + "/app", true},
 		{"app/api/client.go", module + "/core/domain", true},
+		{"app/api/client.go", module + "/core/wire", false},
 		{"app/api/client.go", module + "/kit/ui", true},
 		{"app/api/client.go", module + "/app/shell", true},
 		{"app/api/client.go", module + "/internal/controlplane", false},
-		{"app/overview/controller.go", module + "/app/reading", true},
-		{"app/reading/common_test.go", module + "/app/search", true},
-		{"app/search/controller.go", module + "/app/graph", true},
-		{"app/graph/controller.go", module + "/app/settings", true},
-		{"app/overview/controller.go", module + "/app", true},
+		{"core/wire/types.go", "encoding/json", false},
+		{"core/wire/types.go", module + "/core/domain", true},
+		{"core/wire/types.go", "github.com/egoist/mygo", true},
+		{"kit/agents/sample.go", module + "/core/wire", true},
+		{"core/engine/native/store.go", module + "/core/wire", true},
+		{"app/settings/controller.go", module + "/core/wire", false},
 		{"app/settings/controller.go", module + "/app", true},
-		{"app/reading/nested/file.go", module + "/app/search/nested", true},
-		{"app/graph/controller.go", module + "/app/shell", false},
-		{"app/overview/controller.go", module + "/app/api", false},
+		{"app/settings/nested/file.go", module + "/app", true},
+		{"app/shell/nested/file.go", module + "/app", true},
 		{"app/app.go", module + "/app/settings", false},
-		{"app/app.go", module + "/app/overview", false},
-		{"app/app.go", module + "/app/graph", false},
 		{"app/settings/controller.go", module, true},
-		{"app/settings/controller.go", module + "/app/overview", true},
-		{"app/settings/controller.go", module + "/app/reading", true},
-		{"app/settings/controller.go", module + "/app/search", true},
-		{"app/settings/controller.go", module + "/app/graph", true},
 		{"app/settings/controller.go", module + "/app/shell", false},
 		{"app/settings/controller.go", module + "/kit/ui", false},
 		{"app/settings/controller_test.go", "net/http/httptest", false},

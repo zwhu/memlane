@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 )
 
@@ -22,7 +21,6 @@ type (
 
 const (
 	readingContract    = api.ReadingContract
-	maxActiveListItems = reading.MaxActiveListItems
 )
 
 var categoryLabelToLessonType = map[string]string{
@@ -31,10 +29,10 @@ var categoryLabelToLessonType = map[string]string{
 }
 
 func isControlInvalidCursor(err error) bool {
-	return reading.InvalidCursor(err) || settings.IsControlErrorCode(err, http.StatusBadRequest, "invalid_cursor")
+	return InvalidCursor(err) || settings.IsControlErrorCode(err, http.StatusBadRequest, "invalid_cursor")
 }
 func isControlNotFound(err error) bool {
-	return settings.IsControlErrorCode(err, http.StatusNotFound, "") || reading.Status(err, http.StatusNotFound)
+	return settings.IsControlErrorCode(err, http.StatusNotFound, "") || readingAPIStatus(err, http.StatusNotFound)
 }
 func catalogItemDocID(row api.CatalogItem) string { return orDefault(row.DocID, row.DocumentID) }
 func shouldFallbackFromRawControlError(ctx context.Context, err error) bool {
@@ -79,30 +77,30 @@ func (c ProjectControlClient) rename(ctx context.Context, rev int64, project, na
 func (c ProjectControlClient) commonPage(ctx context.Context, _, category string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
 	opts.CommonCategory, opts.Limit = category, limit
 	return withAPIClient(c, func(cl *api.Client) (api.KnowledgePage, error) {
-		return reading.FetchKnowledgePage(ctx, opts, cl.ListCommonMemory)
+		return FetchKnowledgePage(ctx, opts, cl.ListCommonMemory)
 	})
 }
 func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, sortMode, category, agent, event string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
 	opts.ProjectID, opts.Sort, opts.Category, opts.RecallAgentID, opts.RecallEventID, opts.Limit = project, sortMode, category, agent, event, limit
 	return withAPIClient(c, func(cl *api.Client) (api.KnowledgePage, error) {
-		return reading.FetchKnowledgePage(ctx, opts, cl.ListKnowledge)
+		return FetchKnowledgePage(ctx, opts, cl.ListKnowledge)
 	})
 }
 func (c ProjectControlClient) readingBody(ctx context.Context, dataset, id string) (api.DocumentBody, error) {
 	return withAPIClient(c, func(cl *api.Client) (api.DocumentBody, error) {
 		body, err := cl.GetKnowledgeDocumentBody(ctx, dataset, id)
 		if err == nil {
-			err = reading.ValidateBody(dataset, id, body.DatasetID, body.DocumentID, &body.Content)
+			err = ValidateBody(dataset, id, body.DatasetID, body.DocumentID, &body.Content)
 		}
 		return body, err
 	})
 }
 func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor string) (api.RawRecordsPage, error) {
-	opts := api.RawRecordsOptions{ProjectID: project, Kind: reading.RawKind(kind), Cursor: cursor, Limit: reading.RawBatchSize}
+	opts := api.RawRecordsOptions{ProjectID: project, Kind: RawKind(kind), Cursor: cursor, Limit: RawBatchSize}
 	return withAPIClient(c, func(cl *api.Client) (api.RawRecordsPage, error) { return cl.ListRawRecords(ctx, opts) })
 }
 func (c ProjectControlClient) rawChildren(ctx context.Context, project, _, session, user, agent, cursor string) (api.RawRecordsPage, error) {
-	opts := api.RawRecordsOptions{ProjectID: project, Kind: "session", UserID: user, AgentID: agent, Cursor: cursor, Limit: reading.RawBatchSize}
+	opts := api.RawRecordsOptions{ProjectID: project, Kind: "session", UserID: user, AgentID: agent, Cursor: cursor, Limit: RawBatchSize}
 	return withAPIClient(c, func(cl *api.Client) (api.RawRecordsPage, error) {
 		return cl.ListSessionChildren(ctx, project, session, opts)
 	})

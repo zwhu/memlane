@@ -22,7 +22,7 @@ python3 scripts/task.py -- pnpm --dir web/official-graph build
 - 点击实体仅调用 `OfficialGraph.Select`，传当前epoch／project／instance／dataset／node ID。宿主必须核对可信CallerPage、当前epoch、该节点确实属于当前已发布payload，并重新确认项目／dataset权限后才解析来源导航；不能相信网页自填路径或将ID当文件／URL。
 - Go 宿主已接入桌面端 [`app/graph_host.go`](../../app/graph_host.go) 与 [`web/official-graph/assets.go`](assets.go)（`//go:embed` 随二进制内嵌并支持外部 `graph_assets` 目录），在项目详情页与图谱视图按需加载真实官方图谱数据。本目录不承担代码图谱授权门禁；知识／代码数据集范围、代码主动开启与索引仍由控制面与策略层独立控制，仅打开图谱页不扫描代码仓库。
 
-宿主接法：桌面端通过 `RegisterGraph(绝对dist路径)` 或 `RegisterGraphFS(memlane.RuntimeAssets)`（延迟按需 `loadEmbeddedGraphHost()`）校验 `assets.json` 全部白名单资产的 SHA-256 摘要并读入只读内存，注册 `memlanegraph://graph/*` 私有静态协议与仅暴露 `OfficialGraph.Ready` / `OfficialGraph.Select` 的绑定门面。窗口就绪后通过 `App.AttachGraph(win)` 挂载沙箱 `mygo.WebView`；权限失效、切项目或身份变更时由宿主立即调用 `clear()` 并清空 `graphSelection`，防止旧图谱画布残留。
+宿主接法：桌面端通过 `ValidateDirAssets(绝对dist路径)` 或 `ValidateFSAssets(embeddedFS)` 校验 `assets.json` 全部白名单资产的 SHA-256 摘要并读入只读内存，再调用 `RegisterFromAssets(assets)` 注册 `memlanegraph://graph/*` 私有静态协议与仅暴露 `OfficialGraph.Ready` / `OfficialGraph.Select` 的绑定门面。窗口就绪后通过 `App.AttachGraph(win)` 挂载沙箱 `mygo.WebView`；权限失效、切项目或身份变更时由宿主立即调用 `clear()` 并清空 `graphSelection`，防止旧图谱画布残留。
 
 ## 开发检查
 

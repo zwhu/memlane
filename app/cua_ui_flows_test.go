@@ -13,7 +13,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 )
 
 func TestNativeMemoryPresentationAndDirectDocumentDeduplicatesH1(t *testing.T) {
@@ -36,7 +35,7 @@ func TestNativeMemoryPresentationAndDirectDocumentDeduplicatesH1(t *testing.T) {
 	p := itemPresentation(lessonItem)
 	requiref(t, !p.Unrecognized && p.VisibleBody == lessonItem.Body, "native lesson marked unrecognized: %+v", p)
 	requiref(t, len(lessonItem.SourceEntryIDs) == 1 && lessonItem.SourceEntryIDs[0] == "entry-42", "source_entry_ids not preserved: %+v", lessonItem.SourceEntryIDs)
-	fields := reading.BasisFields(false, lessonItem.Document.Metadata)
+	fields := BasisFields(false, lessonItem.Document.Metadata)
 	requiref(t, len(fields) == 1 && fields[0].Value == "约束条件", "unexpected fabricated basis fields: %+v", fields)
 
 	// Direct memory via remember(kind="document"): no session_id, duplicate H1 stripped,

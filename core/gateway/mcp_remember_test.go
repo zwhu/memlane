@@ -290,7 +290,7 @@ func TestMCPRememberUncoveredDocumentStaysUnconfirmedAcrossReplay(t *testing.T) 
 	}
 	taskID := result["task_id"].(string)
 	must(t, srv.Inbox().Stop(ctx))
-	_, _, err := store.RecoverStaleProcessing(ctx)
+	_, _, err := store.RecoverStaleProcessingBefore(ctx, "")
 	must(t, err)
 	replay, msg := callMCPTool(t, h, token, "remember", args)
 	if msg != "" || replay["status"] != "unconfirmed" || replay["task_id"] != taskID || replay["saved"] != false {

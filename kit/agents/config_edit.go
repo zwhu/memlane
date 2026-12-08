@@ -35,7 +35,7 @@ func openParent(path string, create bool) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	path = canonicalSystemPath(path)
+	path = CleanSystemPath(path)
 	parts := splitPath(path)
 	if len(parts) == 0 {
 		return nil, "", errors.New("file path required")
@@ -135,14 +135,25 @@ type EditPreview struct {
 	Summary                         string
 }
 
-func digest(data []byte) string {
+func SHA256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
 
-func previewEdit(path string, before, after []byte, summary string) EditPreview {
-	a, b := digest(before), digest(after)
-	return EditPreview{path, a, b, before, after, a != b, summary}
+func SameFileBytes(a, b []byte) bool {
+	return (a == nil) == (b == nil) && bytes.Equal(a, b)
+}
+
+func NewEditPreview(path string, before, after []byte, summary string) EditPreview {
+	return EditPreview{
+		Path:         path,
+		BeforeSHA256: SHA256Hex(before),
+		AfterSHA256:  SHA256Hex(after),
+		Before:       before,
+		After:        after,
+		Changed:      !SameFileBytes(before, after),
+		Summary:      summary,
+	}
 }
 
 var (
@@ -192,7 +203,7 @@ func atomicWriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode,
 		if err != nil {
 			return err
 		}
-		if digest(current) != expected {
+		if SHA256Hex(current) != expected {
 			return errStalePreview
 		}
 	} else if err := checkWriteTarget(dir, name); err != nil {
@@ -209,7 +220,7 @@ func atomicWriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode,
 func ApplyEditPreview(preview EditPreview, perm os.FileMode) error {
 	editMu.Lock()
 	defer editMu.Unlock()
-	if digest(preview.Before) != preview.BeforeSHA256 || digest(preview.After) != preview.AfterSHA256 {
+	if SHA256Hex(preview.Before) != preview.BeforeSHA256 || SHA256Hex(preview.After) != preview.AfterSHA256 {
 		return fmt.Errorf("invalid edit preview")
 	}
 	limit := int64(max(configLimit, len(preview.Before)))
@@ -226,7 +237,7 @@ func ApplyEditPreview(preview EditPreview, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if digest(current) != preview.BeforeSHA256 {
+	if SHA256Hex(current) != preview.BeforeSHA256 {
 		return errStalePreview
 	}
 	return nil
@@ -250,7 +261,8 @@ func RemoveReviewedFile(path string, before []byte) error {
 	return unix.Unlinkat(int(dir.Fd()), name, 0)
 }
 
-func canonicalSystemPath(path string) string {
+func CleanSystemPath(path string) string {
+	path = filepath.Clean(path)
 	if runtime.GOOS == "darwin" {
 		for _, alias := range []string{"/tmp", "/var"} {
 			if strings.HasPrefix(path, alias+"/") {
@@ -259,6 +271,22 @@ func canonicalSystemPath(path string) string {
 		}
 	}
 	return path
+}
+
+func ResolveExistingAncestorSymlinks(dir string) (cleaned, canonical string) {
+	if !filepath.IsAbs(dir) {
+		return "", ""
+	}
+	cleaned = filepath.Clean(dir)
+	for path := cleaned; ; path = filepath.Dir(path) {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			return cleaned, filepath.Join(resolved, strings.TrimPrefix(cleaned, path))
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(path) == path {
+			return cleaned, cleaned
+		}
+	}
 }
 
 func splitPath(path string) []string {
@@ -485,5 +513,9 @@ func PreviewTOMLEdit(path string, before []byte, edits []TOMLChange, summary str
 	if _, err := ParseTOML([]byte(after)); err != nil {
 		return EditPreview{}, err
 	}
-	return previewEdit(path, before, []byte(after), summary), nil
+	var afterBytes []byte
+	if before != nil || after != "" {
+		afterBytes = []byte(after)
+	}
+	return NewEditPreview(path, before, afterBytes, summary), nil
 }

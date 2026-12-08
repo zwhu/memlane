@@ -39,10 +39,6 @@ type CatalogSyncState struct {
 	SessionSig, CatalogVersion, SyncedAt                   string
 }
 
-type SessionRelation struct {
-	DatasetID, SessionID, ParentSessionID, RootSessionID, SubagentRole, UpdatedAt string
-}
-
 func parseProvenanceDate(raw string) (time.Time, string) {
 	raw = strings.TrimSpace(raw)
 	if len(raw) < 10 {

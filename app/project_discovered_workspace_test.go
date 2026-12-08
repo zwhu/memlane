@@ -286,11 +286,6 @@ func TestProjectCreateSuggestionRaceAndErrorSurfacing(t *testing.T) {
 	var failDiscovered atomic.Bool
 	httpClient := &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/linkable-datasets":
-			if !failDiscovered.Load() {
-				<-releaseSuggestions
-			}
-			_ = writeJSON(w, []any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/discovered-workspaces":
 			if failDiscovered.Load() {
 				http.Error(w, `{"code":"internal_error","message":"db unavailable"}`, http.StatusInternalServerError)

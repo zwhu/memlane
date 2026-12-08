@@ -405,29 +405,7 @@ func normalizeStopCapture(in object, sessionID string) (object, bool, error) {
 	case transcriptFallback:
 		return in, true, nil
 	}
-	out := maps.Clone(in)
-	fillQA := func(fields object) {
-		if question == "" && qa.Question != "" {
-			fields["question"] = qa.Question
-		}
-		if answer == "" && qa.Answer != "" {
-			fields["answer"] = qa.Answer
-		}
-	}
-	fillQA(out)
-	if entry := readEntry(in); entry != nil {
-		entry = maps.Clone(entry)
-		fillQA(entry)
-		out["entry"] = entry
-	}
-	for key, stamp := range map[string]string{"prompt_time": qa.PromptTime, "time": qa.AnswerTime} {
-		if stringField(out, key) == "" && validRFC3339(stamp) {
-			out[key] = stamp
-		}
-	}
-	if stringField(out, "turn_id", "turnId") == "" && qa.TurnID != "" {
-		out["turn_id"] = qa.TurnID
-	}
+	out := applyTranscriptQA(in, question == "", answer == "", qa.Question, qa.Answer, qa.PromptTime, qa.AnswerTime, qa.TurnID)
 	if stringField(out, "turn_id", "turnId", "event_id", "message_id") == "" {
 		if qa.MessageID != "" {
 			out["message_id"] = "turn:" + qa.MessageID
@@ -690,10 +668,24 @@ func normalizeCodexSubagentStopCapture(event string, in object, sessionID string
 		question = "[Codex Subagent · " + cmp.Or(role, "subagent") + "]"
 	}
 
+	out := applyTranscriptQA(in, true, true, question, answer, promptTime, answerTime, turnID)
+	if tid := stringField(out, "turn_id", "turnId"); tid != "" {
+		out["message_id"] = tid
+	} else if stringField(out, "event_id", "message_id") == "" {
+		out["message_id"] = hashedTurnID(effectiveSessionID, promptTime, question, answer)
+	}
+	return out, true, nil
+}
+
+func applyTranscriptQA(in object, writeQ, writeA bool, question, answer, promptTime, answerTime, turnID string) object {
 	out := maps.Clone(in)
 	fillQA := func(target object) {
-		target["question"] = question
-		target["answer"] = answer
+		if writeQ && question != "" {
+			target["question"] = question
+		}
+		if writeA && answer != "" {
+			target["answer"] = answer
+		}
 	}
 	fillQA(out)
 	if entry := readEntry(in); entry != nil {
@@ -709,10 +701,5 @@ func normalizeCodexSubagentStopCapture(event string, in object, sessionID string
 	if stringField(out, "turn_id", "turnId") == "" && turnID != "" {
 		out["turn_id"] = turnID
 	}
-	if tid := stringField(out, "turn_id", "turnId"); tid != "" {
-		out["message_id"] = tid
-	} else if stringField(out, "event_id", "message_id") == "" {
-		out["message_id"] = hashedTurnID(effectiveSessionID, promptTime, question, answer)
-	}
-	return out, true, nil
+	return out
 }

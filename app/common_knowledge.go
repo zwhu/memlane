@@ -8,32 +8,25 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/shell"
 )
 
-type (
-	CommonDraft        = reading.CommonDraft
-	CommonWriteReceipt = reading.CommonWriteReceipt
-	commonEditorState  = reading.CommonEditorState
-)
-
-func commonCategory(d Document) string { return reading.CommonCategory(d.Metadata) }
+func commonCategory(d Document) string { return CommonCategory(d.Metadata) }
 func commonDraftFor(i Item) CommonDraft {
 	source, _ := i.Document.Metadata["source"].(string)
-	return reading.ParseDocument(i.Title, i.Body, commonCategory(*i.Document), source)
+	return ParseDocument(i.Title, i.Body, commonCategory(*i.Document), source)
 }
 func (a *App) commonCategoryFilter() string {
 	return map[string]string{"个人偏好": "preference", "通用经验": "experience"}[a.commonEdit.Category]
 }
 
-func (c Client) commonAPIOrErr() (reading.CommonController, error) {
+func (c Client) commonAPIOrErr() (CommonController, error) {
 	control, err := c.controlClientOrErr()
 	if err != nil {
-		return reading.CommonController{}, err
+		return CommonController{}, err
 	}
 	client, err := newAppAPIClient(control)
-	return reading.CommonController{Client: client}, err
+	return CommonController{Client: client}, err
 }
 
 func (c Client) writeCommon(ctx context.Context, p Project, draft CommonDraft, existing *Document) (CommonWriteReceipt, error) {
@@ -110,7 +103,7 @@ func (a *App) runCommonMutation(dataset string, timeout time.Duration, op, authE
 			if authEpoch != a.authEpoch || !a.syncReadingIdentity() {
 				return
 			}
-			if errors.Is(err, reading.ErrCommonChanged) {
+			if errors.Is(err, ErrCommonChanged) {
 				a.commonEdit.Message = "原记忆已变化或无法读取，请刷新后重新编辑；本次未提交修改。"
 				return
 			}

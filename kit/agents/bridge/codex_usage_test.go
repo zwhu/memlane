@@ -32,4 +32,22 @@ func TestCodexUsageBelongsToActiveRequest(t *testing.T) {
 	if events[0] != valid || events[1] != missing {
 		t.Fatalf("unexpected usage snapshots: %+v", events)
 	}
+
+	// Verify optional cached/output/reasoning token fields are captured cleanly.
+	events = nil
+	var rich map[string]any
+	if err := decode([]byte(`{"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"turn","tokenUsage":{"last":{"inputTokens":4000,"cachedInputTokens":1000,"outputTokens":500,"reasoningOutputTokens":300,"totalTokens":4500},"modelContextWindow":200000,"autoCompactTokenLimit":165424}}}`), &rich); err != nil {
+		t.Fatal(err)
+	}
+	if done, _, err := turn.consume(rich, 0, opts); err != nil || done {
+		t.Fatalf("rich usage notification ended turn: done=%v err=%v", done, err)
+	}
+	wantRich := TraceEvent{
+		RequestID: "request", BridgeKind: "traex", Event: "codex_token_usage",
+		LastInputTokens: "4000", ModelContextWindow: "200000", AutoCompactTokenLimit: "165424",
+		CacheReadTokens: "1000", OutputTokens: "500", ReasoningTokens: "300", TotalTokens: "4500",
+	}
+	if len(events) != 1 || events[0] != wantRich {
+		t.Fatalf("unexpected rich usage snapshot: %+v, want [%+v]", events, wantRich)
+	}
 }

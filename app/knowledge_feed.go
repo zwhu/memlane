@@ -8,11 +8,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
 )
 
 const (
-	knowledgeBatch                = reading.KnowledgeBatchSize
 	knowledgeInset        float32 = pageInset
 	knowledgeGap          float32 = sectionGap
 	knowledgeBodySize     float32 = fsReading
@@ -72,7 +70,7 @@ func enforceListSlidingWindowDir(s *pane, trimFront bool) {
 	if s == nil {
 		return
 	}
-	kept, evicted := reading.EnforceSlidingWindowDir(s.Items, trimFront)
+	kept, evicted := EnforceSlidingWindowDir(s.Items, trimFront)
 	if len(evicted) == 0 {
 		return
 	}
@@ -291,7 +289,7 @@ func (a *App) loadAdjacentKnowledgePage(s *pane, backward, centerJunction bool) 
 			mapped := mapKnowledgePage(resp.Items, recallStartedAt)
 			a.withdrawChangedReadingBody(s, mapped)
 			if backward {
-				if prefix := reading.DistinctPageRows(s.Items, mapped, Item.Key); len(prefix) > 0 {
+				if prefix := DistinctPageRows(s.Items, mapped, Item.Key); len(prefix) > 0 {
 					s.Items = append(prefix, s.Items...)
 					if s.ListSelection >= 0 {
 						s.ListSelection += len(prefix)
@@ -305,7 +303,7 @@ func (a *App) loadAdjacentKnowledgePage(s *pane, backward, centerJunction bool) 
 				}
 				s.Knowledge.PrevCursor, s.Knowledge.HasPrev = resp.PrevCursor, resp.HasPrev
 			} else {
-				s.Items = reading.AppendDistinct(s.Items, mapped, Item.Key)
+				s.Items = AppendDistinct(s.Items, mapped, Item.Key)
 				enforceListSlidingWindowDir(s, true)
 				s.Knowledge.NextCursor, s.More = resp.NextCursor, resp.HasMore
 			}
@@ -416,7 +414,7 @@ func (a *App) applyCatalogChangeNow(s *pane, page api.KnowledgePage) bool {
 	}
 	s.Knowledge.PendingChange = pending
 	detailScrolled := s.Selected != nil && s.DetailScroll[s.Selected.Key()] != nil && s.DetailScroll[s.Selected.Key()].Y > 2
-	return reading.ShouldSilentRefreshOnCatalogChange(s.ListScroll.Y, s.Knowledge.Detail || detailScrolled, false) &&
+	return ShouldSilentRefreshOnCatalogChange(s.ListScroll.Y, s.Knowledge.Detail || detailScrolled, false) &&
 		(pending.DocID == "" || len(page.Items) > 0 && catalogItemDocID(page.Items[0]) == pending.DocID)
 }
 
@@ -443,10 +441,10 @@ func (a *App) verifySelectedKnowledgeVersion(s *pane) {
 			}
 			row := detail.CatalogItem
 			if row.DatasetID != selected.Dataset || catalogItemDocID(row) != selected.ID {
-				a.handleReadingFailure(selected, reading.ErrInvalidBody)
+				a.handleReadingFailure(selected, ErrInvalidBody)
 				return
 			}
-			if old := selected.Document; reading.BodyVersionChanged(old.ContentHash, row.ContentHash, old.Updated, row.UpdatedAt) || (detail.Content != selected.Body && !selected.BodyTruncated) {
+			if old := selected.Document; BodyVersionChanged(old.ContentHash, row.ContentHash, old.Updated, row.UpdatedAt) || (detail.Content != selected.Body && !selected.BodyTruncated) {
 				a.unavailableReadingItem(selected)
 				a.selectReadingItem(s, catalogItemToItem(row, a.overviewState.V2RecallStartedAt), false)
 			}

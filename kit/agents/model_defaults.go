@@ -114,7 +114,7 @@ func sqliteSessionPath(path string) (string, bool, error) {
 		snapshot = !present
 	}
 	path, err = filepath.Abs(path)
-	return canonicalSystemPath(path), snapshot, err
+	return CleanSystemPath(path), snapshot, err
 }
 
 func hasSessionSidecars(path string) (bool, error) {
@@ -352,19 +352,19 @@ func BridgeRuntimeFingerprint(kind, executable, home string, extensionBytes []by
 		if err != nil {
 			return "", err
 		}
-		value["models_sha256"], value["extension_sha256"] = digest(data), digest(extensionBytes)
+		value["models_sha256"], value["extension_sha256"] = SHA256Hex(data), SHA256Hex(extensionBytes)
 	case HostAntigravity:
 		data, err := SafeReadFile(agySettings(selected.Home), configLimit)
 		if err != nil {
 			return "", agentError("agent_default_model_unavailable")
 		}
-		value["settings_sha256"] = digest(data)
+		value["settings_sha256"] = SHA256Hex(data)
 	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return "", err
 	}
-	return digest(raw), nil
+	return SHA256Hex(raw), nil
 }
 
 func ReadPiModels(home string) ([]byte, error) {

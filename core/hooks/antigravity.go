@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 const (
@@ -141,7 +143,7 @@ func openTranscriptFile(path string) (*os.File, os.FileInfo, error) {
 	if !filepath.IsAbs(path) {
 		return nil, nil, ErrInput
 	}
-	f, info, err := openVerifiedRegular(path, func(info os.FileInfo) bool { return info.Mode().IsRegular() })
+	f, info, err := agents.OpenVerifiedRegularFile(path, func(info os.FileInfo) bool { return info.Mode().IsRegular() })
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil
 	}

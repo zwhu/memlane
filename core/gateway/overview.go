@@ -12,12 +12,10 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/wire"
 )
 
-type dayBucket struct {
-	Day   string `json:"day"`
-	Count int    `json:"count"`
-}
+type dayBucket = wire.DayBucket
 
 type overviewSnapshot struct {
 	Generation       int64                    `json:"generation"`
@@ -26,8 +24,8 @@ type overviewSnapshot struct {
 	TotalKnowledge   int                      `json:"total_knowledge_count"`
 	TotalRaw         int                      `json:"total_raw_count"`
 	DayBuckets       []dayBucket              `json:"day_buckets"`
-	Projects         []projectSummary         `json:"projects"`
-	Common           *projectSummary          `json:"common"`
+	Projects         []wire.ProjectSummary    `json:"projects"`
+	Common           *wire.ProjectSummary     `json:"common"`
 	RecentItems      []catalogItem            `json:"recent_items"`
 	RecallEvents     []overviewRecall         `json:"recall_events"`
 	RecallStats      []domain.RecallQueryStat `json:"recall_query_stats"`
@@ -263,7 +261,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	out := overviewSnapshot{Generation: catalogGeneration, LocalTZName: localZone(time.Now()), Projects: make([]projectSummary, 0, len(projects)),
+	out := overviewSnapshot{Generation: catalogGeneration, LocalTZName: localZone(time.Now()), Projects: make([]wire.ProjectSummary, 0, len(projects)),
 		DayBuckets: []dayBucket{}, RecentItems: []catalogItem{}, RecallEvents: []overviewRecall{}, RecallStats: []domain.RecallQueryStat{},
 		Searches: s.searches.recent(20)}
 	projectByDataset := make(map[string]string, len(projects)+1)
@@ -278,7 +276,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		projectByDataset[summary.DatasetID] = summary.ProjectID
 	}
 	if common, err := s.store.GetCommonConfig(ctx); err == nil {
-		out.Common = &projectSummary{ProjectID: common.ID, Name: common.Name, DatasetID: common.DatasetID}
+		out.Common = &wire.ProjectSummary{ProjectID: common.ID, Name: common.Name, DatasetID: common.DatasetID}
 		if writeDomainError(w, catalogCounts(ctx, s.store.Reader(), common.DatasetID, out.Common)) {
 			return
 		}

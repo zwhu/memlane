@@ -107,25 +107,12 @@ var (
 	readingAuthDenied            = api.ReadingAuthDenied
 )
 
-func isControlStatus(err error, status int) bool { return api.IsErrorCode(err, status, "") }
-func HTTPStatusCode(err error) (int, bool) {
-	var shared *controlplane.ControlError
-	if errors.As(err, &shared) {
-		return shared.Status, true
-	}
-	return api.HTTPStatusCode(err)
-}
+func isControlStatus(err error, status int) bool          { return api.IsErrorCode(err, status, "") }
+func HTTPStatusCode(err error) (int, bool)                { return api.HTTPStatusCode(err) }
 func IsControlErrorCode(err error, status int, code string) bool {
-	var shared *controlplane.ControlError
-	return api.IsErrorCode(err, status, code) || (errors.As(err, &shared) && shared.Status == status && (code == "" || shared.Code == code))
+	return api.IsErrorCode(err, status, code)
 }
-func ControlUserError(err error) string {
-	var shared *controlplane.ControlError
-	if errors.As(err, &shared) && shared.IsConflict() {
-		return api.FormatControlConflictMessage(shared.Code, shared.Phase)
-	}
-	return api.ControlUserError(err)
-}
+func ControlUserError(err error) string { return api.ControlUserError(err) }
 
 type controlFeatures []string
 

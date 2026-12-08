@@ -8,23 +8,32 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	appgraph "github.com/zwhu/memlane/app/graph"
-	appoverview "github.com/zwhu/memlane/app/overview"
-	appsearch "github.com/zwhu/memlane/app/search"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 type searchController struct {
-	searchUI                  unifiedSearchState
-	searchPage                appsearch.Controller
-	searchOrigin              *readingLocation
-	searchPane                *pane
-	searchAnchor              *Item
-	searchResolveCancel       context.CancelFunc
-	searchType, searchProject string
-	focusSearch               bool
+	searchUI            unifiedSearchState
+	searchPage          searchPageController
+	searchOrigin        *readingLocation
+	searchPane          *pane
+	searchAnchor        *Item
+	searchResolveCancel context.CancelFunc
+}
+
+func (a *App) readingClientFactory(missingErr string) func() (*api.Client, error) {
+	control, ok := a.accessClient()
+	client := a.Client
+	return func() (*api.Client, error) {
+		if !ok {
+			return nil, fmt.Errorf("%s", missingErr)
+		}
+		if _, err := readingIdentity(Client{Config: client.Config}); err != nil {
+			return nil, err
+		}
+		return newAppAPIClient(control)
+	}
 }
 
 func (c *searchController) clearSearchOrigin() {
@@ -43,10 +52,6 @@ func (c *searchController) invalidateReading(dataset string) {
 func (c *searchController) hasSearchOriginFor(p *pane) bool {
 	return c.searchOrigin != nil && c.searchPane == p
 }
-
-type graphController struct{ appgraph.Controller }
-
-func (c *graphController) invalidateReading(dataset string) { c.InvalidateReading(dataset) }
 
 type readingController struct {
 	detailChunks                           *detailChunkCache
@@ -145,7 +150,7 @@ type overviewController struct {
 	overviewState                                 overviewViewState
 	overviewFirstUse                              overviewFirstUseState
 	startupDeferred                               deferredStartupState
-	overview                                      appoverview.Controller
+	overview                                      overviewPage
 	focusRefreshAt, overviewMonitorCheckedAt      time.Time
 	focusRefreshNow                               func() time.Time
 	windowActivation                              uint64

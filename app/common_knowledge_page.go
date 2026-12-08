@@ -6,7 +6,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
@@ -15,8 +14,6 @@ type commonKnowledgePageState struct {
 	Options, Discard, MenuOpen bool
 	EditorScroll, AccessScroll ui.ScrollState
 }
-
-var commonCategoryLabel = reading.CommonCategoryLabel
 
 func commonHasDraft(e commonEditorState) bool { return e.HasDraft() }
 
@@ -43,7 +40,7 @@ func (a *App) beginCommonDraft(item *Item) {
 			return
 		}
 		d := *item.Document
-		next.Existing, next.Draft, next.Baseline = &d, commonDraftFor(*item), reading.BaselineSHA256(item.Body)
+		next.Existing, next.Draft, next.Baseline = &d, commonDraftFor(*item), BaselineSHA256(item.Body)
 	}
 	a.commonEdit = next
 	a.commonPage = commonKnowledgePageState{Options: next.Draft.Source != "" || next.Draft.Applicability != ""}
@@ -285,7 +282,7 @@ func (a *App) commonKnowledgeReader(c *ui.Context, s *pane) {
 		i := *s.Selected
 		if e.Delete != nil && e.Delete.ID == i.ID && e.Delete.Dataset == i.Dataset {
 			asking := true
-			reading.ConfirmDelete(c, &tok.Tokens, &asking, i.ID, e.Busy, func() { e.Delete = nil }, func() { a.deleteCommonKnowledge(*i.Document) })
+			ConfirmDelete(c, &tok.Tokens, &asking, i.ID, e.Busy, func() { e.Delete = nil }, func() { a.deleteCommonKnowledge(*i.Document) })
 		}
 		detailScrollBody(c, "common-detail-"+i.Key(), projectDetailScroll(s, i.Key()), sp6, func() {
 			detailToolbarRow(c, "通用记忆内容工具栏", func() {
@@ -424,5 +421,5 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 			ui.PrimaryButton(c, "保存").OnClick(a.saveCommonKnowledge).Disabled(e.Busy || err != nil)
 		}).Padding(0, sp6)
 	})
-	reading.ConfirmDiscard(c, &tok.Tokens, &a.commonPage.Discard, func() { a.commonPage.Discard = false; a.discardCommonDraft() })
+	ConfirmDiscard(c, &tok.Tokens, &a.commonPage.Discard, func() { a.commonPage.Discard = false; a.discardCommonDraft() })
 }

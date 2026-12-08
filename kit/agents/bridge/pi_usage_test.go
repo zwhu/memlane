@@ -99,3 +99,36 @@ func TestPiTurnEmitsSanitizedTokenUsage(t *testing.T) {
 		t.Fatalf("sanitized events = %+v, want [%+v]", events, wantSanitized)
 	}
 }
+
+func TestPiCachePrefixExtensionAndDeterministicKey(t *testing.T) {
+	req := &ParsedRequest{
+		System:          "Extract durable lessons.",
+		Prompt:          `[{"role":"user","content":"window A"}]`,
+		TransportSchema: map[string]any{"type": "object", "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}, "required": []any{"ok"}, "additionalProperties": false},
+	}
+	sysA := piSystemPrompt(req)
+	reqB := *req
+	reqB.Prompt = `[{"role":"user","content":"window B"}]`
+	sysB := piSystemPrompt(&reqB)
+	if sysA != sysB {
+		t.Fatalf("system prompt must not depend on user prompt:\nA=%q\nB=%q", sysA, sysB)
+	}
+	if !bytes.Contains([]byte(sysA), []byte("Return only JSON matching:\n")) {
+		t.Fatalf("expected schema instruction in system prompt: %q", sysA)
+	}
+	keyA := piPromptCacheKey("deepseek", "deepseek-flash", sysA)
+	keyB := piPromptCacheKey("deepseek", "deepseek-flash", sysB)
+	if keyA != keyB || len(keyA) == 0 || len(keyA) > 64 {
+		t.Fatalf("unexpected cache keys: A=%q B=%q", keyA, keyB)
+	}
+	ext, _, err := renderPiExtension(ExecOptions{BridgeProvider: "deepseek", SchemaEventPrefix: "memlane_schema", SchemaName: "memlane_organization"}, req.TransportSchema, keyA)
+	if err != nil {
+		t.Fatalf("renderPiExtension failed: %v", err)
+	}
+	src := string(ext)
+	for _, want := range []string{"stripDynamicCwd", "prompt_cache_key: cacheKey", keyA} {
+		if !bytes.Contains([]byte(src), []byte(want)) {
+			t.Fatalf("rendered pi extension missing %q", want)
+		}
+	}
+}

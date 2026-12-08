@@ -693,7 +693,8 @@ func (h cliHarness) pi() {
 		return
 	}
 	message := text(prompt["message"])
-	_, schemaRaw, ok := strings.Cut(message, "Return only JSON matching:\n")
+	cliRequire(!strings.Contains(message, "Return only JSON matching:\n"))
+	_, schemaRaw, ok := strings.Cut(h.hasArg("--system-prompt"), "Return only JSON matching:\n")
 	var schema map[string]any
 	cliRequire(ok && decode([]byte(schemaRaw), &schema) == nil)
 	digest := exports["digest"]

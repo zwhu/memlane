@@ -201,6 +201,17 @@ func devtoolImportAllowed(imported string) bool {
 	return err == nil && pkg.Goroot
 }
 
+func stdlibImportAllowed(imported string) bool {
+	if imported == "C" {
+		return false
+	}
+	if strings.Contains(strings.SplitN(imported, "/", 2)[0], ".") {
+		return false
+	}
+	pkg, err := build.Default.Import(imported, "", build.FindOnly)
+	return err == nil && pkg.Goroot
+}
+
 func goImportBoundary(rel, imported string) string {
 	pkg, local := strings.CutPrefix(imported, memlaneModule+"/")
 	inPackage := func(prefix string) bool {
@@ -209,6 +220,8 @@ func goImportBoundary(rel, imported string) string {
 	devtool := strings.HasPrefix(rel, "tools/devtool/")
 	native := strings.HasPrefix(rel, "core/engine/native/")
 	switch {
+	case strings.HasPrefix(rel, "core/wire/") && !stdlibImportAllowed(imported):
+		return "core/wire 仅允许导入 Go 标准库，禁止导入 " + imported
 	case inPackage("core/engine/cognee"):
 		return "Cognee 引擎已退役，禁止导入 " + imported
 	case native && (local || imported == memlaneModule) && pkg != "core/engine" && !inPackage("core/engine/native"):
@@ -219,7 +232,7 @@ func goImportBoundary(rel, imported string) string {
 		return "core/engine 禁止导入 " + imported
 	case strings.HasPrefix(rel, "kit/") && (imported == memlaneModule || inPackage("core") || inPackage("app") || inPackage("internal")):
 		return "kit 禁止导入 " + imported
-	case strings.HasPrefix(rel, "app/api/") && (inPackage("core") || inPackage("kit/ui") || inPackage("app")):
+	case strings.HasPrefix(rel, "app/api/") && ((inPackage("core") && !inPackage("core/wire")) || inPackage("kit/ui") || inPackage("app")):
 		return "app/api 传输客户端禁止导入 " + imported
 	case strings.HasPrefix(rel, "core/") && (inPackage("app") || inPackage("kit/ui")):
 		return "core 禁止导入 " + imported

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 )
@@ -161,7 +160,7 @@ func (a *App) withdrawChangedReadingBody(s *pane, rows []Item) {
 	}
 	for _, row := range rows {
 		if row.Document != nil && row.Key() == selected.Key() {
-			if reading.BodyVersionChanged(selected.Document.ContentHash, row.Document.ContentHash, selected.Document.Updated, row.Document.Updated) {
+			if BodyVersionChanged(selected.Document.ContentHash, row.Document.ContentHash, selected.Document.Updated, row.Document.Updated) {
 				a.unavailableReadingItem(*selected)
 				a.selectReadingItem(s, row, false)
 			}

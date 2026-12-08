@@ -168,23 +168,30 @@ func (c *Client) RequestWithHeaders(ctx context.Context, method, path string, he
 		return decodeControlError(response.StatusCode, response.Body, token)
 	}
 
-	if maxBytes <= 0 {
-		maxBytes = defaultResponseBytes
-	}
-	maxBytes = min(maxBytes, math.MaxInt64-1)
-	limited := io.LimitReader(response.Body, maxBytes+1)
 	if output == nil {
-		n, err := io.Copy(io.Discard, limited)
+		if maxBytes <= 0 {
+			maxBytes = defaultResponseBytes
+		}
+		maxBytes = min(maxBytes, math.MaxInt64-1)
+		n, err := io.Copy(io.Discard, io.LimitReader(response.Body, maxBytes+1))
 		if err == nil && n <= maxBytes {
 			return nil
 		}
-	} else {
-		data, err := io.ReadAll(limited)
-		if err == nil && int64(len(data)) <= maxBytes && json.Unmarshal(data, output) == nil {
-			return nil
-		}
+		return errors.New("项目管理回执未确认，请刷新核对")
 	}
-	return errors.New("项目管理回执未确认，请刷新核对")
+	return DecodeBoundedJSON(response.Body, maxBytes, defaultResponseBytes, output)
+}
+
+func DecodeBoundedJSON(body io.Reader, maxBytes, defaultBytes int64, output any) error {
+	if maxBytes <= 0 {
+		maxBytes = defaultBytes
+	}
+	maxBytes = min(maxBytes, math.MaxInt64-1)
+	data, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil || int64(len(data)) > maxBytes || json.Unmarshal(data, output) != nil {
+		return &ReceiptError{Message: "项目管理回执未确认，请刷新核对"}
+	}
+	return nil
 }
 
 func validRequestPath(path string) bool {

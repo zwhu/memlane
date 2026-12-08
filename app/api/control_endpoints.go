@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"net/http"
-	"net/url"
 	"strconv"
 )
 
@@ -13,13 +12,7 @@ const (
 )
 
 func controlQueryPath(base string, pairs ...string) string {
-	q := url.Values{}
-	for i := 0; i+1 < len(pairs); i += 2 {
-		if pairs[i+1] != "" {
-			q.Set(pairs[i], pairs[i+1])
-		}
-	}
-	if enc := q.Encode(); enc != "" {
+	if enc := queryStrings(pairs...).Encode(); enc != "" {
 		return base + "?" + enc
 	}
 	return base

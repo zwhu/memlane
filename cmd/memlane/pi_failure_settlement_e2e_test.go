@@ -310,9 +310,8 @@ func TestLivePiRealNetworkDropAndAutoRecoveryProof(t *testing.T) {
 					},
 				})
 				must(err)
-				compAddr, err := compSrv.StartLoopback("127.0.0.1:0")
-				must(err)
-				defer func() { _ = compSrv.Shutdown(context.Background()) }()
+				compHTTP := httptest.NewServer(compSrv.Handler())
+				defer compHTTP.Close()
 
 				storeRoot := t.TempDir()
 				store, err := domain.OpenStore(filepath.Join(storeRoot, "memlane.sqlite3"))
@@ -332,7 +331,7 @@ func TestLivePiRealNetworkDropAndAutoRecoveryProof(t *testing.T) {
 						"mode":     "agent_bridge",
 						"provider": "deepseek",
 						"model":    "deepseek-flash",
-						"endpoint": "http://" + compAddr + "/v1",
+						"endpoint": compHTTP.URL + "/v1",
 						"api_key":  compToken,
 					},
 				})

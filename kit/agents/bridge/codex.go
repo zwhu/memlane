@@ -80,13 +80,6 @@ func codexConfig(opts ExecOptions, provider, work string, features []string) []b
 	return []byte(strings.Join(lines, "\n"))
 }
 
-func ExecuteCodexOrTraeX(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out string, err error) {
-	if opts.BridgeKind == "traex" {
-		return executeTraeCompletion(ctx, opts, req)
-	}
-	return executeCodexWithPool(ctx, opts, req, defaultCodexPool)
-}
-
 func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequest, pool *codexWorkerPool) (out string, err error) {
 	opts, reqClock, err := prepareExecution(ctx, opts, req, "codex")
 	if err != nil {
@@ -318,9 +311,17 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 		// A pooled worker may still emit telemetry for a previous thread.
 		if opts.OnTrace != nil && matchesTurn() {
 			usage := object(params["tokenUsage"])
-			opts.trace(TraceEvent{Event: "codex_token_usage",
-				LastInputTokens:    traceTokenCount(object(usage["last"])["inputTokens"]),
-				ModelContextWindow: traceTokenCount(usage["modelContextWindow"]), AutoCompactTokenLimit: traceTokenCount(usage["autoCompactTokenLimit"])})
+			last := object(usage["last"])
+			opts.trace(TraceEvent{
+				Event:                 "codex_token_usage",
+				LastInputTokens:       traceTokenCount(last["inputTokens"]),
+				ModelContextWindow:    traceTokenCount(usage["modelContextWindow"]),
+				AutoCompactTokenLimit: traceTokenCount(usage["autoCompactTokenLimit"]),
+				CacheReadTokens:       optionalTraceTokenCount(last, "cachedInputTokens", "cached_input_tokens"),
+				OutputTokens:          optionalTraceTokenCount(last, "outputTokens", "output_tokens"),
+				ReasoningTokens:       optionalTraceTokenCount(last, "reasoningOutputTokens", "reasoning_output_tokens", "reasoningTokens", "reasoning_tokens"),
+				TotalTokens:           optionalTraceTokenCount(last, "totalTokens", "total_tokens"),
+			})
 		}
 	case method == "command/exec/outputDelta":
 		return false, false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
@@ -433,6 +434,15 @@ func traceTokenCount(value any) string {
 		return "unknown"
 	}
 	return n.String()
+}
+
+func optionalTraceTokenCount(fields map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value, present := fields[key]; present {
+			return traceTokenCount(value)
+		}
+	}
+	return ""
 }
 
 func traceRejectedCodexItem(method string, item map[string]any, failure *BridgeError, opts ExecOptions) *BridgeError {

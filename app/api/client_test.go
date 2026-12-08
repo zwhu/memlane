@@ -49,9 +49,6 @@ func TestProjectRetryActionsDoNotFallBackToLegacyCombinedRetry(t *testing.T) {
 	if combinedCalls != 0 {
 		t.Fatalf("new actions invoked the legacy combined retry %d times", combinedCalls)
 	}
-	if _, err := client.RetryProject(context.Background(), "p"); err != nil || combinedCalls != 1 {
-		t.Fatalf("legacy retry compatibility failed, calls=%d err=%v", combinedCalls, err)
-	}
 }
 
 func TestClientHeadersAndTokenFile(t *testing.T) {
@@ -181,9 +178,6 @@ func TestCancellationAndResponseLimit(t *testing.T) {
 
 func TestRoutes(t *testing.T) {
 	ctx := context.Background()
-	acl := ACLOverride{Access: ptr(AccessMaintain), Capture: ptr(false)}
-	model := SaveGenerationProfileRequest{GenerationProfile: GenerationProfile{Mode: "provider", Model: "m"}, APIKey: ptr("key")}
-	selection := ProfileSelection{ProfileID: "g", Revision: 2}
 	common := SaveCommonMemoryRequest{Content: ptr("body"), Category: ptr("preference"), Title: ptr("Title")}
 	cases := []struct {
 		method, uri    string
@@ -216,32 +210,9 @@ func TestRoutes(t *testing.T) {
 			func(c *Client) (any, error) {
 				return c.CreateProject(ctx, CreateProjectRequest{Name: "Name", AutoCapture: ptr(false)})
 			}},
-		{"PATCH", "/api/projects/p", 200,
-			`{"aliases":[],"code_enabled":false}`, `{"id":"p"}`,
-			func(c *Client) (any, error) {
-				return c.UpdateProject(ctx, "p", UpdateProjectRequest{Aliases: ptr([]string{}), CodeEnabled: ptr(false)})
-			}},
-		{"PUT", "/api/projects/p/name", 200,
-			`{"name":"New name"}`, `{"name":"New name"}`,
-			func(c *Client) (any, error) { return c.RenameProject(ctx, "p", "New name") }},
-		{"PUT", "/api/projects/p/auto-capture", 200,
-			`{"auto_capture":false}`, `{"auto_capture":false,"auto_capture_version":2}`,
-			func(c *Client) (any, error) { return c.SetProjectAutoCapture(ctx, "p", false) }},
-		{"POST", "/api/projects/p/aliases", 200,
-			`{"path":"/workspace"}`, `{"aliases":["/workspace"]}`,
-			func(c *Client) (any, error) { return c.AddProjectAlias(ctx, "p", "/workspace") }},
 		{"DELETE", "/api/projects/p", 204,
 			``, ``,
 			func(c *Client) (any, error) { return nil, c.DeleteProject(ctx, "p") }},
-		{"POST", "/api/projects/p/retry", 200,
-			``, `{"project_id":"p","retried_count":1,"item_ids":["inbox-1"]}`,
-			func(c *Client) (any, error) { return c.RetryProject(ctx, "p") }},
-		{"PUT", "/api/projects/p/acl/a%2Fb", 200,
-			`{"agent_id":"a/b","access":"maintain","capture":false}`, `{"agent_id":"a/b","access":"maintain","capture":false}`,
-			func(c *Client) (any, error) { return c.SetProjectACL(ctx, "p", "a/b", acl) }},
-		{"DELETE", "/api/projects/p/acl/a", 204,
-			``, ``,
-			func(c *Client) (any, error) { return nil, c.DeleteProjectACL(ctx, "p", "a") }},
 		{"GET", "/api/knowledge?category=design&cursor=a%2Bb&direction=prev&project_id=p&recall_agent_id=a&recall_event_id=e&sort=recall", 200,
 			``, `{"items":[{"document_id":"d"}],"prev_cursor":"opaque","category_counts":{"design":4}}`,
 			func(c *Client) (any, error) {
@@ -288,9 +259,6 @@ func TestRoutes(t *testing.T) {
 		{"DELETE", "/api/common/d", 204,
 			``, ``,
 			func(c *Client) (any, error) { return nil, c.DeleteCommonMemory(ctx, "d") }},
-		{"PUT", "/api/common/acl/a", 200,
-			`{"agent_id":"a","access":"read"}`, `{"agent_id":"a","access":"read"}`,
-			func(c *Client) (any, error) { return c.SetCommonACL(ctx, "a", AccessRead) }},
 		{"POST", "/api/search", 200,
 			`{"q":"words","filter":"all","project_id":"p","dataset_id":"ds","limit":3,"semantic":true}`, `{"ok":true,"items":[{"doc_id":"d"},{"session_id":"s","user_id":"reader"}],"semantic_hits":[{"document_id":"d","score":0.42}]}`,
 			func(c *Client) (any, error) {
@@ -305,35 +273,11 @@ func TestRoutes(t *testing.T) {
 		{"GET", "/api/generation", 200,
 			``, `{"state":{"next_revision":2},"profiles":[{"profile_id":"g","temperature":0,"has_credential":true}],"model_status":{"active_tasks":5}}`,
 			func(c *Client) (any, error) { return c.GetGeneration(ctx) }},
-		{"POST", "/api/generation/profiles", 201,
-			`{"mode":"provider","model":"m","api_key":"key"}`, `{"profile_id":"g","has_credential":true}`,
-			func(c *Client) (any, error) { return c.CreateGenerationProfile(ctx, model) }},
-		{"PUT", "/api/generation/profiles/g", 200,
-			`{"mode":"provider","model":"m","api_key":"key"}`, `{"profile_id":"g","revision":2}`,
-			func(c *Client) (any, error) { return c.SaveGenerationProfile(ctx, "g", model) }},
-		{"DELETE", "/api/generation/profiles/g", 204,
-			``, ``,
-			func(c *Client) (any, error) { return nil, c.DeleteGenerationProfile(ctx, "g") }},
-		{"POST", "/api/generation/validate", 200,
-			`{"profile_id":"g","revision":2}`, `{"status":"passed","operation_id":"op","schema_passed":true}`,
-			func(c *Client) (any, error) { return c.ValidateGenerationProfile(ctx, selection) }},
-		{"POST", "/api/generation/activate", 200,
-			`{"profile_id":"g","revision":2}`, `{"active_committed":true,"model_digest":"digest","revision":2}`,
-			func(c *Client) (any, error) { return c.ActivateGenerationProfile(ctx, selection) }},
-		{"GET", "/api/agents", 200,
-			``, `{"detected_hosts":[{"supports_capture":true}],"registered_agents":[{"default_access":"none"}]}`,
-			func(c *Client) (any, error) { return c.ListAgents(ctx) }},
 		{"POST", "/api/agents", 201,
 			`{"id":"a","agent_id":"","kind":"pi","name":"","principal_id":"","key_file":"","control_token_file":"","host_profile":"profile"}`, `{"id":"a","kind":"pi"}`,
 			func(c *Client) (any, error) {
 				return c.ConnectAgent(ctx, ConnectAgentRequest{ID: "a", Kind: "pi", HostProfile: "profile"})
 			}},
-		{"POST", "/api/agents/a/retire", 200,
-			``, `{"retired_at":"when"}`,
-			func(c *Client) (any, error) { return c.RetireAgent(ctx, "a") }},
-		{"GET", "/api/agents/conflicts?kind=pi", 200,
-			``, `{"managed_legacy":[{"entry_name":"managed"}],"third_party_conflicts":[{"blocked":true}],"blocked":true}`,
-			func(c *Client) (any, error) { return c.AgentConflicts(ctx, "pi") }},
 		{"GET", "/api/profiles", 200,
 			``, `{"profiles":[{"source":"pi","document":{"dataset_id":"ds","data_id":"d"}}],"prompt":"Prompt"}`,
 			func(c *Client) (any, error) { return c.ListUserProfiles(ctx) }},
@@ -450,7 +394,7 @@ func TestGenerationOptionalParametersPreserveExplicitZero(t *testing.T) {
 	profile.MaxOutputTokens = ptr(0)
 	profile.MaxConcurrentRequests = ptr(0)
 	for _, p := range []GenerationProfile{profile, empty} {
-		if _, err := client.SaveGenerationProfile(context.Background(), "g", SaveGenerationProfileRequest{GenerationProfile: p}); err != nil {
+		if err := client.RequestWithHeaders(context.Background(), http.MethodPut, "/api/generation/profiles/g", nil, p, nil, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -531,5 +475,31 @@ func TestSameDataset(t *testing.T) {
 		if SameDataset(pair[0], pair[1]) {
 			t.Errorf("SameDataset(%q, %q) = true, want false", pair[0], pair[1])
 		}
+	}
+}
+
+func TestClientTimeoutOverridePreserved(t *testing.T) {
+	c, err := NewClient(Config{
+		BaseURL:    "http://127.0.0.1:1234",
+		HTTPClient: &http.Client{Timeout: 0},
+		Timeout:    25 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.http.Timeout != 0 {
+		t.Fatalf("NewClient overrode explicit zero timeout: got %v, want 0", c.http.Timeout)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "management.token")
+	if err := os.WriteFile(tokenFile, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := NewControlClient("http://127.0.0.1:1234", tokenFile, &http.Client{Timeout: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctrl.http.Timeout != 125*time.Second {
+		t.Fatalf("NewControlClient timeout = %v, want 125s", ctrl.http.Timeout)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/internal/bootstrap"
+	"github.com/zwhu/memlane/kit/agents"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -64,6 +65,66 @@ func generationDefaultModel(g GenerationDirectory, kind string) string {
 		return p.Model
 	}
 	return "未读取到当前模型"
+}
+
+func agentDefaultEffort(g GenerationDirectory, kind string) string {
+	actual, ok := g.AgentDefaults[kind]
+	if !ok {
+		return ""
+	}
+	return ternary(kind == "pi", actual.ThinkingLevel, actual.ReasoningEffort)
+}
+
+func activeAgentEffectiveEffort(g GenerationDirectory) (id string, row GenerationRow, effective string, controllable bool) {
+	if g.Active == nil {
+		return "", GenerationRow{}, "", false
+	}
+	row, ok := g.row(g.Active)
+	if !ok || row.Profile.Mode != "agent_bridge" || !supportsAgentModelPicker(row.Profile.BridgeKind) {
+		return "", GenerationRow{}, "", false
+	}
+	kind := row.Profile.BridgeKind
+	if row.Profile.AgentModelMode == "custom" {
+		effective = firstNonEmptyText(row.Profile.ReasoningEffort, agentDefaultEffort(g, kind))
+	} else {
+		effective = agentDefaultEffort(g, kind)
+	}
+	return g.Active.ID, row, effective, true
+}
+
+func (a *Controller) openActiveAgentEffortSettings() {
+	a.openSettingsFromDeferredBanner()
+	id, row, _, ok := activeAgentEffectiveEffort(a.integrations.Generation)
+	if !ok {
+		return
+	}
+	a.integrations.DraftMode = "agent_bridge"
+	if a.integrations.AgentModelPicker.ID != id {
+		a.toggleAgentModelPicker(id, row)
+	}
+	a.integrations.AgentModelPicker.Draft.AgentModelMode = "custom"
+}
+
+func agentPickerEffortHint(g GenerationDirectory, p *agentModelPicker, onboarding bool) (string, bool) {
+	if p.Draft.AgentModelMode == "custom" {
+		idx, ok := p.selectedModel()
+		if ok && len(p.Models[idx].Efforts) == 0 {
+			return ternary(onboarding, "此模型由 CLI 管理思考强度，仅用于 Memlane 后台提炼。", "此模型由 CLI 管理思考强度。"), false
+		}
+		if ok {
+			m := p.Models[idx]
+			effective := firstNonEmptyText(p.Draft.ReasoningEffort, m.DefaultEffort, agentDefaultEffort(g, p.Draft.BridgeKind))
+			if rec, lower := agents.LowerExtractionEffort(m.Efforts, effective); lower {
+				return fmt.Sprintf("当前为高思考（%s），后台提炼耗时与消耗偏高；建议改用推荐档位（%s）以提速。", effective, rec), true
+			}
+		}
+		return ternary(onboarding, "仅用于 Memlane 后台提炼，不改变 CLI 自身默认配置。", "只用于 Memlane 后台提炼。"), false
+	}
+	base := ternary(onboarding, "当前跟随 CLI 设置："+generationDefaultModel(g, p.Draft.BridgeKind), "当前 CLI 设置为 "+generationDefaultModel(g, p.Draft.BridgeKind)+"。")
+	if eff := agentDefaultEffort(g, p.Draft.BridgeKind); supportsAgentModelPicker(p.Draft.BridgeKind) && agents.IsHighReasoningEffort(eff) {
+		return base + " 后台提炼通常无需高思考，可切换「为提炼单独选择」调低。", true
+	}
+	return base, false
 }
 
 func generationAgentModelLabel(g GenerationDirectory, p GenerationProfile) string {
@@ -579,16 +640,21 @@ func (a *Controller) agentModelPickerFields(c *ui.Context, locked bool) {
 		}).Grow(1).MinWidth(0)
 		if found && len(p.Models[modelIndex].Efforts) > 0 {
 			m := p.Models[modelIndex]
+			recommended := agents.RecommendedExtractionEffort(m.Efforts)
 			efforts := []kitui.SelectOption{{Value: "", Label: "模型默认" + ternary(m.DefaultEffort != "", "（"+m.DefaultEffort+"）", "")}}
 			for _, e := range m.Efforts {
-				efforts = append(efforts, kitui.SelectOption{Value: e, Label: ternary(effortLabels[e] != "", effortLabels[e]+"（"+e+"）", e)})
+				label := ternary(effortLabels[e] != "", effortLabels[e]+"（"+e+"）", e)
+				if e == recommended {
+					label += " · 推荐"
+				}
+				efforts = append(efforts, kitui.SelectOption{Value: e, Label: label})
 			}
 			kitui.FormField(c, tok, kitui.FormFieldOptions{
 				Label: "思考强度",
 				Control: func() {
 					kitui.Select(c, tok, "agent-effort-select", "思考强度", p.Draft.ReasoningEffort, efforts, locked, false, func(next string) { p.Draft.ReasoningEffort = next }).FillWidth()
 				},
-			}).Width(192)
+			}).Width(212)
 		}
 	})
 }
@@ -612,10 +678,15 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 		})
 		if p.Draft.AgentModelMode == "custom" {
 			a.agentModelPickerFields(c, locked)
-			idx, ok := p.selectedModel()
-			kitui.Text(c, tok, ternary(ok && len(p.Models[idx].Efforts) == 0, "此模型由 CLI 管理思考强度。", "只用于 Memlane 后台提炼。"), kitui.RoleMeta).TextColor(tok.Text2)
+			hint, warn := agentPickerEffortHint(s.Generation, p, false)
+			kitui.Text(c, tok, hint, kitui.RoleMeta).TextColor(ternary(warn, tok.Warning, tok.Text2))
 		} else {
-			kitui.Text(c, tok, ternary(s.availableProcessingBridge(p.Draft.BridgeKind), "当前 CLI 设置为 "+generationDefaultModel(s.Generation, p.Draft.BridgeKind)+"。", "CLI 默认模型暂不能用于提炼，请单独选择提炼模型。"), kitui.RoleMeta).TextColor(tok.Text2)
+			if s.availableProcessingBridge(p.Draft.BridgeKind) {
+				hint, warn := agentPickerEffortHint(s.Generation, p, false)
+				kitui.Text(c, tok, hint, kitui.RoleMeta).TextColor(ternary(warn, tok.Warning, tok.Text2))
+			} else {
+				kitui.Text(c, tok, "CLI 默认模型暂不能用于提炼，请单独选择提炼模型。", kitui.RoleMeta).TextColor(tok.Text2)
+			}
 		}
 		if s.Busy {
 			kitui.Text(c, tok, "正在保存候选配置…", kitui.RoleMeta).TextColor(tok.Text2)
