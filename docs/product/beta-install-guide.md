@@ -26,7 +26,7 @@ xattr -dr com.apple.quarantine /Applications/Memlane.app
 
 ## 4. 当前开发版首次启动
 
-打开 Memlane 后按向导启动本地服务。新装初始化 `~/.memlane/library-native` 中的 `memlane.sqlite3` 与 `memory.sqlite3`，健康的既有原生库按运行配置复用。历史 `~/.memlane/library` 与带 Cognee 标记的库保留作只读数据。网关与原生引擎就绪后，继续连接 Agent、配置提炼或先进入总览。
+打开 Memlane 后按向导启动本地服务。新装初始化 `~/.memlane/library-native/memlane.sqlite3`（Unified Schema v30 统一单库），健康的既有原生库按运行配置复用。历史 `~/.memlane/library`、带 Cognee 标记的历史库及非 v30 旧库保留作只读数据，原生启动拒绝直接打开。网关与原生引擎就绪后，通过两步向导配置记忆提炼与接入 AI 工具，或先进入总览。
 
 - **连接 Agent**。选择需要采集的宿主。已有正确 Hook 可直接复用。若宿主提示信任 Hook 或开启新会话，按提示操作，收到采集回执后即可确认连接。
 - **配置记忆提炼**。本机 Agent 使用当前账号的额度；远程 API 可能计费；本机 Ollama 使用本机算力。验证所选模型成功后再启用，也可选择「稍后配置，先进入 Memlane」。
@@ -89,7 +89,7 @@ xattr -dr com.apple.quarantine /Applications/Memlane.app
 | **桌面应用与登录项** | `Memlane.app`、macOS 登录项（`SMAppService`）与旧版 LaunchAgent | `/Applications/Memlane.app`、`~/Library/LaunchAgents/io.github.zwhu.memlane.plist`（及旧版 `com.memlane.desktop.plist`） | 退出后可单独移除桌面应用；在 macOS 设置核对登录项 |
 | **网关与原生引擎** | 随 App 交付的同一二进制 | `/Applications/Memlane.app/Contents/MacOS/Memlane` | 退出后随 App 移除 |
 | **宿主 Agent 接入项** | 受管 Hook、MCP 与 pi 扩展 | 以 `setup uninstall --dry-run --json` 所列宿主和 profile 为准 | 确认后清理受管条目并备份宿主修改 |
-| **个人记忆库与运行配置** | `memlane.sqlite3`、`memory.sqlite3` 与 `runtime.json` | 新库默认 `~/.memlane/library-native`，运行配置默认位于 `~/Library/Application Support/Memlane/` | 卸载保留实际库与运行配置 |
+| **个人记忆库与运行配置** | `memlane.sqlite3` 与 `runtime.json` | 新库默认 `~/.memlane/library-native`，运行配置默认位于 `~/Library/Application Support/Memlane/` | 卸载保留实际库与运行配置 |
 
 ### 7.2 预览保留的库和宿主配置
 

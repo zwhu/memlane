@@ -32,9 +32,9 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 - **跨 Agent 共享项目记忆**：在一个 Agent 里确认的约定，换一个 Agent 也能在需要时找到。
 - **可追溯的出处**：每条记忆都保留记忆点和来源日期，可以回到当时的问答与工具操作，看懂约定为什么存在。
 - **用已有的 Agent 额度提炼**：可直接借用本机已登录 Agent 的模型（Coding Plan 或订阅额度）整理记忆，无需另购 API；也支持直连 LLM Provider 或本地 Ollama。
-- **本地优先**：记忆、FTS5 索引与知识图谱都存放在本机。
-- **按项目授权**：Agent 接入本机不等于获得项目权限，每个项目单独授权，通用记忆与用户画像分开保存。
-- **原生 macOS 客户端**：总览、项目记忆、通用记忆、用户画像、原始记录、知识图谱和 `⌘K` 全局搜索，支持浅色与深色外观。
+- **本地优先单库存储**：原始会话、记忆条目、统一 FTS5 索引与知识图谱全部保存在本机单一 SQLite 库（Unified Schema v30）。
+- **按项目授权与严格隔离**：Agent 接入本机不等于获得项目权限，每个项目单独授权，支持 linked git worktree 自动归属主仓；通用记忆与用户画像分开保存。
+- **原生 macOS 客户端**：总览、项目记忆、原始记录、遗忘盒子、通用记忆、用户画像、知识图谱和 `⌘K` 全局搜索，支持浅色与深色外观。
 
 ## 支持的 Agent
 
@@ -62,9 +62,9 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 ![Memlane 系统架构](docs/images/memlane-architecture-20261126.svg)
 
-- **单一 Go 二进制（`cmd/memlane`）**：统一承载 `app`（基于 [MyGo](https://github.com/egoist/mygo) 的原生 macOS 桌面端，只通过本地回环接口读取数据、不缓存正文副本）、`daemon`（本地接入网关、Agent 模型代理与进程守护）、`hook`（宿主事件无状态转发）、`setup`（自举诊断 CLI）与 `dev`（本地开发运维），底层按零业务通用底座（`kit/*`）、领域与网关（`core/*`）、无环页面包（`app/*`）分层隔离。
-- **方案 C 宿主接入**：核心宿主统一经 `memlane hook` 转发事件（`pi` 保留极薄无状态扩展 `core/hooks/assets/pi/`），长尾宿主接入网关原生标准 `/mcp`；项目 ACL、两层流转（`Capture → Memory`）与召回合并 100% 收归 Go 网关与单点私有 `memlane.sqlite3`。
-- **内嵌原生记忆引擎（`core/engine/native`）** 在守护进程内实现 `MemoryEngine` 六组原语，记忆、FTS5 索引与图谱数据存入 `memory.sqlite3`。
+- **单一 Go 二进制（`cmd/memlane`）**：统一承载 `app`（基于 [MyGo](https://github.com/egoist/mygo) 的原生 macOS 桌面端，只通过本地回环接口读取数据、不缓存正文副本）、`daemon`（本地接入网关、Agent 模型代理与进程守护）、`hook`（宿主事件无状态转发）、`mcp`（stdio MCP 桥接）、`setup`（自举诊断 CLI）与 `dev`（本地开发运维），底层按零业务通用底座（`kit/*`）、领域与网关（`core/*`）、桌面根包与无环子包（`app/`）分层隔离。
+- **方案 C 宿主接入**：核心宿主统一经 `memlane hook` 转发事件（`pi` 保留极薄无状态扩展 `core/hooks/assets/pi/`），长尾宿主接入网关原生标准 `/mcp`；项目 ACL、两层流转（`Capture → Memory`）与召回合并 100% 收归 Go 网关。
+- **内嵌原生记忆引擎（`core/engine/native`）**：在守护进程内实现 `MemoryEngine` 六组原语，与领域层共享同一原生单库 `memlane.sqlite3`（Unified Schema v30：11 张窄业务表 + 统一 `search_fts` FTS5 虚表），持久化原始会话、提炼记忆、来源短语索引与知识图谱。
 
 详细设计见 [架构总览](docs/architecture/overview.md) 与 [架构边界契约](docs/architecture/boundaries.md)。
 

@@ -16,7 +16,7 @@
   - [x] 压缩恢复独立组装近期问答并去重，随后普通召回零命中时留空。[连续回归](../../core/gateway/recall_1b_2b_test.go)
 - [x] 移除向量相似度查询，由统一 `search_fts`（FTS5）与普通知识图谱提供直接命中及一跳来源扩展。[原生检索](../../core/engine/native/v30_search.go) · [单库引擎回归](../../core/engine/native/v30_engine_test.go)
 - [x] 移除向量生成、回填、持久化、运行配置及 `modernc.org/sqlite/vec` 依赖。[单库 v30 DDL](../../core/domain/unified_schema.sql)
-- [x] 退役静态代码图谱设置、任务、图谱入口及 `mode=code`。[桌面图谱](../../app/graph/view.go) · [MCP 工具定义](../../core/gateway/mcp/tools.go)
+- [x] 退役静态代码图谱设置、任务、图谱入口及 `mode=code`。[桌面图谱](../../app/graph_view.go) · [MCP 工具定义](../../core/gateway/mcp/tools.go)
 - [x] 退役历史静态代码图谱派生数据与 v30 前迁移路径，保留普通知识与会话。
 - [x] 退役 `query_file_reads` 与文件读取派生索引，保留原始 Trace 和 `read_archive`。自动 Trace 入库前检查工具设置、自动处理权限及信号强度。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
 - [x] 受管 `memlane-recall` Skill 指导 Agent 改词、追查组件依赖及通过 `read_archive` 核对原话。[Skill](../../core/hooks/assets/skills/memlane-recall/SKILL.md)
@@ -40,7 +40,7 @@
 
 - [ ] **关闭自动采集后的真实长会话。** 开关修复已通过隔离 HTTP 验收（`39cac4c3`）。在 Codex、TRAE CN 长会话里关闭、重启、重开，按回执核对在途记录，确认关闭期间的问答与工具记录均未被补采。
 - [ ] **首装向导实窗。** 向导已完成重设计和浅、深色渲染检查。在 macOS 原生 `1200×820` 窗口逐屏核对浅色、深色与「减少动态效果」。[设计与交互规范](../design/visual-standards-v4-20261120.md#77-首次启动向导2026-11-25-专注式向导重设计)
-- **宿主与图谱样本。** 在有登录态的 Antigravity 原生提炼会话中核对压缩通知及实际发给模型的工具列表。图谱仍缺真实空图样本；聚合概念节点没有单篇来源，已按此行为覆盖回归。[桥接复盘](../engineering/defect-postmortems.md#2026-11-30-提炼队列把上下文压缩和命令请求报成同一种失败) · [图谱来源回归](../../app/graph/graph_test.go)
+- **宿主与图谱样本。** 在有登录态的 Antigravity 原生提炼会话中核对压缩通知及实际发给模型的工具列表。图谱仍缺真实空图样本；聚合概念节点没有单篇来源，已按此行为覆盖回归。[桥接复盘](../engineering/defect-postmortems.md#2026-11-30-提炼队列把上下文压缩和命令请求报成同一种失败) · [图谱来源回归](../../app/graph_test.go)
 - **Beta 安装与升级**由[安装问题清单](../engineering/beta-install-issues.md#验收边界)跟踪。旧库 I-05 的四轮失败作为历史记录保留，原库与回执继续保护。
 
 ---
@@ -92,3 +92,11 @@
 ### 词云与 Top-K 记忆（2026-11-08）
 
 - [ ] 增加记忆词云（关键词与主题分布）与 Top-K 记忆展示；实施前再定权重规则、排序依据、时间窗口与范围，不预设检索命中等同实际采用。
+
+### 桌面搜索接入用户 Agent（2026-12-08）
+
+- **背景与时机**：当前桌面 `⌘K` 全局搜索仅走 `POST /api/search` + 本地 `search_fts`（FTS5 分词与图谱一跳），缺乏 MCP 侧由调用方提供的查询侧语义扩词能力，且界面将非整串命中的分词/正文结果统称为「语义相关」易造成误解。待后续涉及文档检索/处理能力演进时统一排期落地。
+- [ ] 评估并落地桌面 `⌘K` 接入用户当前活跃 Agent（复用 `completion.Executor` 与 `recall` 多路扩词融合）的增量语义检索，保持毫秒级本地 FTS5 首屏不阻塞、离线与无模型自动降级：
+  - 优先考虑**两阶段渐进扩词**（首屏先出 FTS5，后台异步由用户 Agent 生成 2–4 个同义词/双语/符号查询并经 `Publication` 流式补齐结果）；
+  - 较重的 **Top-K 语义重排/去噪** 或 **多跳 Agentic 深度查找**（挂只读 `recall` + `read_archive`）仅作显式触发，不替代瞬时检索，亦不将全库原始记录直接灌入模型上下文；
+  - 同步理顺搜索结果命中标签，区分「关键词命中」「分词/正文命中」与「Agent 语义扩展」。[搜索控制流](../../app/search_controller.go) · [搜索面板](../../app/search_palette.go) · [网关搜索](../../core/gateway/search_reading_graph.go) · [多路扩词融合](../../core/gateway/recall/recall.go) · [模型桥接执行器](../../core/gateway/completion/executor.go)
