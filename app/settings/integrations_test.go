@@ -196,7 +196,7 @@ func TestAgentConnectionRowRegisteredAndHealthyShowBalancedBadges(t *testing.T) 
 		}},
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
-	assertHasText(t, tt, "Codex", "0.114.0", "已登记", "已在 Memlane 登记", "Gemini App", "1.150.1.1579", "自动采集正常", "最近采集")
+	assertHasText(t, tt, "Codex", "0.114.0", "已登记", "已在 Memlane 登记", "Gemini App", "1.150.1.1579", "连接正常", "最近采集")
 	titleBox, tOK := tt.Find("Codex")
 	badgeBox, bOK := tt.Find("已登记")
 	requiref(t, !(!tOK || !bOK || badgeBox.X <= titleBox.X+200), "expected registered status badge in right control column: title=%+v badge=%+v", titleBox, badgeBox)
@@ -253,7 +253,7 @@ func TestAgentRefreshUsesForceAndKeepsLayoutStableWhileSpinning(t *testing.T) {
 	drainAndFrame(t, tt, updates, func() bool { return !a.integrations.Loading })
 	requiref(t, gotQuery == "force=1", "expected force=1 query, got %q", gotQuery)
 	require(t, gotGeneration.Load() == 0, "connection recheck unexpectedly blocked on /api/generation")
-	require(t, tt.HasText("自动采集正常"), "forced refresh did not update capture status")
+	require(t, tt.HasText("连接正常"), "forced refresh did not update capture status")
 }
 
 func TestConnectionPreviewAndApplyTwoStepFlow(t *testing.T) {

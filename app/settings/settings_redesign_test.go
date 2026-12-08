@@ -161,18 +161,24 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 			}
 
 			tt := ui.NewTester(a.View, 1200, 820)
-			// Verify exact tab order: 记忆提炼 | Agent 连接 | 服务 | 通用
+			// Verify exact tab order: Agent 连接 | 记忆提炼 | 服务 | 通用
 			var prevX float32 = -1
-			for _, tab := range []string{"记忆提炼", "Agent 连接", "服务", "通用"} {
+			for _, tab := range []string{"Agent 连接", "记忆提炼", "服务", "通用"} {
 				rect, ok := tt.Find(tab)
 				requiref(t, ok, "[%s] missing settings tab %q", appearance, tab)
 				requiref(t, rect.X > prevX, "[%s] tab %q out of order: x=%.1f prevX=%.1f", appearance, tab, rect.X, prevX)
 				prevX = rect.X
 			}
 
-			// Tab 1 (记忆提炼): no stale switched message, no 管理 Agent 与模型 jump row, no 外观/记忆语言.
+			// Tab 1 (Agent 连接): isolated from generation messages and model configuration.
+			requiref(t, !(tt.HasText("已切换到 Codex CLI") || tt.HasText("模型配置") || tt.HasText("qwen3:4b-instruct")), "[%s] Agent 连接 leaked generation state or model config: %v", appearance, tt.Texts())
+			requiref(t, !(!tt.HasText("管理本机 Agent 接入，支持自动采集与记忆召回") || !tt.HasText("Gemini App") || !tt.HasText("连接正常") || !tt.HasText("收起步骤")), "[%s] Agent 连接 missing expected subtitle, hosts, healthy badge, or checklist toggle: %v", appearance, tt.Texts())
+			fixtureImage(t, tt, "settings-tab1-agents-"+appearance)
+
+			// Tab 2 (记忆提炼): no stale switched message, no 管理 Agent 与模型 jump row, no 外观/记忆语言.
+			clickProjectUI(t, tt, "记忆提炼")
 			requiref(t, !(tt.HasText("已切换到 Codex CLI") || tt.HasText("管理 Agent 与模型") || tt.HasText("记忆语言") || tt.HasText("外观模式")), "[%s] 记忆提炼 tab still contains removed or moved items: %v", appearance, tt.Texts())
-			fixtureImage(t, tt, "settings-tab1-processing-cli-"+appearance)
+			fixtureImage(t, tt, "settings-tab2-processing-cli-"+appearance)
 
 			// Switch source to 直接调用模型 API -> merged Provider management right in 记忆提炼.
 			clickProjectUI(t, tt, "直接调用模型 API")
@@ -181,13 +187,7 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 			}
 			clickProjectUI(t, tt, "选择模型：ollama-1")
 			assertHasText(t, tt, "添加配置", "qwen3:4b-instruct", "qwen3:4b-thinking", "切换", "配置", "删除")
-			fixtureImage(t, tt, "settings-tab1-processing-api-"+appearance)
-
-			// Tab 2 (Agent 连接): isolated from generation messages and model configuration.
-			clickProjectUI(t, tt, "Agent 连接")
-			requiref(t, !(tt.HasText("已切换到 Codex CLI") || tt.HasText("模型配置") || tt.HasText("qwen3:4b-instruct")), "[%s] Agent 连接 leaked generation state or model config: %v", appearance, tt.Texts())
-			requiref(t, !(!tt.HasText("Gemini App") || !tt.HasText("收起步骤")), "[%s] Agent 连接 missing expected hosts or checklist toggle: %v", appearance, tt.Texts())
-			fixtureImage(t, tt, "settings-tab2-agents-"+appearance)
+			fixtureImage(t, tt, "settings-tab2-processing-api-"+appearance)
 
 			// Tab 3 (服务): pure service & diagnostics without general settings.
 			clickProjectUI(t, tt, "服务")

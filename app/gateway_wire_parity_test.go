@@ -2449,8 +2449,8 @@ done
 			t.Fatalf("desktop settings view missing %q; texts=%v", want, tt.Texts())
 		}
 	}
-	if tt.HasText("自动采集正常") {
-		t.Fatalf("desktop settings view must not show green 自动采集正常 while hooks untrusted: %v", tt.Texts())
+	if tt.HasText("连接正常") {
+		t.Fatalf("desktop settings view must not show green 连接正常 while hooks untrusted: %v", tt.Texts())
 	}
 	clickProjectUI(t, tt, "复制 /hooks：Codex")
 	if got := tt.Clipboard(); got != "/hooks" || !tt.HasText("已复制") {
@@ -2465,8 +2465,8 @@ done
 	clickProjectUI(t, tt, "重新检测自动采集：Codex")
 	drainReading(t, updates, func() bool { return !s.Loading })
 	tt.Frame()
-	if !tt.HasText("自动采集正常") {
-		t.Fatalf("expected Codex to flip to 自动采集正常 after trusting hooks and clicking 重新检测: %v", tt.Texts())
+	if !tt.HasText("连接正常") {
+		t.Fatalf("expected Codex to flip to 连接正常 after trusting hooks and clicking 重新检测: %v", tt.Texts())
 	}
 }
 

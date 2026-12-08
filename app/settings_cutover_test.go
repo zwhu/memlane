@@ -177,7 +177,7 @@ func TestSettingsProjectPermissionsCardsAndNavigation(t *testing.T) {
 			fixtureImage(t, tt, fmt.Sprintf("settings-%dx%d-global", wh[0], wh[1]))
 			a.access.SettingsSection = "高级"
 			tt.Frame()
-			require(t, !(a.access.SettingsSection != "记忆提炼" || !tt.HasText("提炼策略")), "retired tab left the settings page blank after reload")
+			require(t, !(a.access.SettingsSection != "Agent 连接" || !tt.HasText("管理本机 Agent 接入，支持自动采集与记忆召回")), "retired tab left the settings page blank after reload")
 			clickProjectUI(t, tt, "通用")
 			require(t, !(!tt.HasText("记忆语言") || !tt.HasText("桌面端运行方式") || !tt.HasText("版本与更新") || tt.HasText("高级")), "general settings tab lost its content")
 

@@ -44,7 +44,7 @@ func insetCard(c *ui.Context, tok *kitui.Tokens, key, label string, gap float32,
 func (a *Controller) agentConnectionSettings(c *ui.Context) {
 	tok, s := a.tokens(), &a.integrations
 	a.refreshAgentReceiptsIfDue(time.Now())
-	kitui.Group(c, tok, ternary(a.initialSetup, "Agent 接入", "Agent 连接"), "", func() {
+	kitui.Group(c, tok, ternary(a.initialSetup, "Agent 接入", "Agent 连接"), ternary(a.initialSetup, "", "管理本机 Agent 接入，支持自动采集与记忆召回"), func() {
 		kitui.SmallButton(c, tok, "重新检测", kitui.IconRefresh, a.RefreshConnections).Disabled(s.Busy || s.Loading)
 	}, func() {
 		connErr := firstNonEmptyText(s.ConnectionsError, ternary(!s.Loaded, s.Error, ""))

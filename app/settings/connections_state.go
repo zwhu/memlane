@@ -24,7 +24,7 @@ var (
 	activeConnectionStatuses = append([]string{"configured_pending_new_session", "prepared"}, reviewConnectionStatuses...)
 	captureStatusLabels = map[string]string{
 		"needs_hook_trust": "待信任 Hooks", "needs_permission": "需要允许自动采集", "deferred": "自动采集未开启",
-		"waiting_session": "等待新会话验证", "waiting_message": "等待消息采集", "healthy": "自动采集正常",
+		"waiting_session": "等待新会话验证", "waiting_message": "等待消息采集", "healthy": "连接正常",
 		"check_failed": "采集状态读取失败", "project_disabled": "项目未开启自动采集",
 		"project_write_denied": "Agent 无项目写入权限", "project_pending": "项目设置待确认",
 	}

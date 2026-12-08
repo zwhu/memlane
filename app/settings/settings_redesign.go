@@ -22,7 +22,7 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 	if alias := map[string]string{"服务与连接": "服务", "知识处理": "记忆提炼", "记忆处理": "记忆提炼", "Agent 与模型": "Agent 连接"}[a.access.SettingsSection]; alias != "" {
 		a.access.SettingsSection = alias
 	}
-	tabs := []string{"记忆提炼", "Agent 连接", "服务", "通用"}
+	tabs := []string{"Agent 连接", "记忆提炼", "服务", "通用"}
 	selected := max(0, slices.Index(tabs, a.access.SettingsSection))
 	a.access.SettingsSection = tabs[selected]
 	ui.Row(c).Height(kitui.ListHeaderH).FillWidth().Shrink(0).Padding(0, kitui.Sp8).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Children(func() {
@@ -31,9 +31,6 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 	ui.Scroll(c.Key("global-settings-"+a.access.SettingsSection)).Grow(1).MinHeight(0).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
 		kitui.GroupWrap(c, func() {
 			switch a.access.SettingsSection {
-			case "记忆提炼":
-				a.generationConfiguration(c)
-				kitui.Group(c, tok, "提炼策略", "", nil, func() { a.globalToolGraphSettings(c) })
 			case "Agent 连接":
 				if a.config.ProjectControl != nil {
 					if !a.windowIsHidden() && !a.windowIsInactive() && a.integrations.hasPendingAgentReceipts() {
@@ -41,6 +38,9 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 					}
 					a.agentConnectionSettings(c)
 				}
+			case "记忆提炼":
+				a.generationConfiguration(c)
+				kitui.Group(c, tok, "提炼策略", "", nil, func() { a.globalToolGraphSettings(c) })
 			case "服务":
 				a.ViewServiceOverview(c)
 			case "通用":
