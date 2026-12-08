@@ -210,7 +210,7 @@ func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey stri
 	if s.RevealItem == "__source_anchor__" {
 		for idx, row := range rows {
 			if row.sourceAnchor {
-				listState.ScrollTo(idx, ui.Center)
+				listState.ScrollTo(idx, ui.Start)
 				s.RevealItem = ""
 				break
 			}
