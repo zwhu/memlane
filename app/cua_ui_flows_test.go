@@ -40,7 +40,7 @@ func TestNativeMemoryPresentationAndDirectDocumentDeduplicatesH1(t *testing.T) {
 	requiref(t, len(fields) == 1 && fields[0].Value == "约束条件", "unexpected fabricated basis fields: %+v", fields)
 
 	// Direct memory via remember(kind="document"): no session_id, duplicate H1 stripped,
-	// no provenance footer or "官方未提供可定位的会话出处".
+	// no provenance footer or "未记录可定位的会话出处".
 	directItem := catalogItemToItem(api.CatalogItem{
 		DatasetID:     "ds",
 		DocID:         "direct-1",

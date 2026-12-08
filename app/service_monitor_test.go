@@ -294,7 +294,7 @@ func TestServiceConnectionCardsAttributeGenerationLatencyLightAndDark(t *testing
 			a.monitor.EngineStatus = "已连接"
 			a.Config.CompletionURL = "http://127.0.0.1:18173"
 			a.syncSettingsTransport()
-			a.monitor.CompletionStatus = "端点已连接（登录状态以实际请求为准）"
+			a.monitor.CompletionStatus = "端点已连接"
 			a.monitor.State = "ready"
 			a.monitor.HasLatency = true
 			a.monitor.LastLatencyMs = 9.0

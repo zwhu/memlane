@@ -79,7 +79,7 @@ func ConfirmDelete(c *ui.Context, tokens *kitui.Tokens, open *bool, id string, b
 		Danger: true, CancelText: "保留记忆", ConfirmText: "确认删除此条", ConfirmDisabled: busy,
 		OnCancel: cancel, OnConfirm: confirm,
 		Body: func() {
-			ui.Text(c, "官方确认后将移除记忆及关联索引。此操作无法在客户端撤销。").Font(kitui.FontUI).FontSize(kitui.FSBody).TextColor(tokens.Text2).LineHeight(1.6)
+			ui.Text(c, "删除后将移除这条记忆及关联索引，且无法撤销。").Font(kitui.FontUI).FontSize(kitui.FSBody).TextColor(tokens.Text2).LineHeight(1.6)
 		},
 	})
 }

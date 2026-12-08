@@ -93,7 +93,7 @@ func GroupFailures(events []Event) []Event {
 			event.Failures = []ActivityRow{event.Record}
 		}
 		reason := EventFailureReason(event)
-		if reason == "官方未提供详细原因" {
+		if reason == "未返回详细原因" {
 			reason += "/" + event.Title
 		}
 		key := event.Project + "/" + event.Record.Dataset + "/" + event.At.In(time.Local).Format("2006-01-02") + "/" + reason

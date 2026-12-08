@@ -26,7 +26,7 @@ func (c Client) search(ctx context.Context, projects []Project, q string, filter
 		}
 	}
 	if len(validDataset) == 0 {
-		return nil, fmt.Errorf("请先配置项目与官方数据组关联")
+		return nil, fmt.Errorf("请先配置项目与数据组关联")
 	}
 	control, err := c.controlClientOrErr()
 	if err != nil {

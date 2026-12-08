@@ -21,7 +21,7 @@ const maxNodes, maxEdges = 1000, 50000
 
 func NormalizeGraphResponse(resp api.GraphResponse) (Payload, error) {
 	if len(resp.Nodes) > maxNodes || len(resp.Edges) > maxEdges {
-		return Payload{}, fmt.Errorf("官方图数据超出数量限制")
+		return Payload{}, fmt.Errorf("图谱数据超出数量限制")
 	}
 	degree := make(map[string]int, len(resp.Nodes))
 	for _, edge := range resp.Edges {
@@ -174,17 +174,17 @@ func DecodePayload(raw json.RawMessage) (Payload, error) {
 		Colors map[string]any `json:"color_maps"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil || wire.Nodes == nil || len(wire.Nodes) > maxNodes {
-		return Payload{}, fmt.Errorf("官方图数据结构不匹配")
+		return Payload{}, fmt.Errorf("图谱数据结构不匹配")
 	}
 	if wire.Edges != nil && wire.Links == nil && len(wire.Edges) <= maxEdges {
 		var standard api.GraphResponse
 		if err := json.Unmarshal(raw, &standard); err != nil {
-			return Payload{}, fmt.Errorf("官方图数据结构不匹配: %w", err)
+			return Payload{}, fmt.Errorf("图谱数据结构不匹配: %w", err)
 		}
 		return NormalizeGraphResponse(standard)
 	}
 	if wire.Edges != nil || wire.Links == nil || wire.Colors == nil || len(wire.Links) > maxEdges {
-		return Payload{}, fmt.Errorf("官方图数据结构不匹配")
+		return Payload{}, fmt.Errorf("图谱数据结构不匹配")
 	}
 	nodes := make(map[string]json.RawMessage, len(wire.Nodes))
 	for _, node := range wire.Nodes {
@@ -192,13 +192,13 @@ func DecodePayload(raw json.RawMessage) (Payload, error) {
 			ID string `json:"id"`
 		}
 		if json.Unmarshal(node, &n) != nil || strings.TrimSpace(n.ID) == "" || nodes[n.ID] != nil {
-			return Payload{}, fmt.Errorf("官方图节点身份不匹配")
+			return Payload{}, fmt.Errorf("图谱节点身份不匹配")
 		}
 		nodes[n.ID] = node
 	}
 	for _, link := range wire.Links {
 		if nodes[link.Source] == nil || nodes[link.Target] == nil {
-			return Payload{}, fmt.Errorf("官方图边身份不匹配")
+			return Payload{}, fmt.Errorf("图谱边身份不匹配")
 		}
 	}
 	return Payload{bytes.Clone(raw), nodes}, nil

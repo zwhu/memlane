@@ -61,7 +61,7 @@ func TestTrayFlyoutViewStructureAlertsSyncAndQuitActions(t *testing.T) {
 	a.monitor.LastLatencyMs = 14
 	a.monitor.ControlChecked = true
 	a.monitor.ControlReachable = true
-	a.monitor.CompletionStatus = "端点已连接（登录状态以实际请求为准）"
+	a.monitor.CompletionStatus = "端点已连接"
 
 	nowRFC := time.Now().Format(time.RFC3339)
 	a.overviewState.Loaded = true
@@ -246,7 +246,7 @@ func TestTrayFlyoutOmitsComponentMatrixAndKeepsChannelStatus(t *testing.T) {
 	a.initDesktopPreferences()
 	a.Config.CompletionURL = "http://127.0.0.1:18173"
 	a.monitor.EngineStatus = "已连接"
-	a.monitor.CompletionStatus = "端点已连接（登录状态以实际请求为准）"
+	a.monitor.CompletionStatus = "端点已连接"
 	a.monitor.State = "ready"
 	a.monitor.HasCompletionLatency = true
 	a.monitor.CompletionLatencyMs = 3.0

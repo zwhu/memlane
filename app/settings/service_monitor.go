@@ -272,7 +272,7 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 				t1, err := time.Now(), apiCl.ControlCompletionHealth(ctx, &cp)
 				switch {
 				case err == nil:
-					compMs, hasCompMs, completion, endpoint = float64(time.Since(t1).Microseconds())/1000.0, true, "端点已连接（登录状态以实际请求为准）", controlClient.Config.URL
+					compMs, hasCompMs, completion, endpoint = float64(time.Since(t1).Microseconds())/1000.0, true, "端点已连接", controlClient.Config.URL
 				case IsControlErrorCode(err, http.StatusServiceUnavailable, "bridge_inactive"):
 					completion, endpoint = CompletionInactiveStatus, controlClient.Config.URL
 				case IsControlErrorCode(err, http.StatusNotFound, "not_configured"), isControlStatus(err, http.StatusNotFound):

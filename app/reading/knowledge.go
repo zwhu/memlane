@@ -115,7 +115,7 @@ func BasisFields(direct bool, meta map[string]any) []BasisField {
 	fields := []BasisField{{"记录分类", label}}
 	key := value("state_key")
 	if kind == "state" && key == "test-baseline" {
-		fields = append(fields, BasisField{"分类规则", "测试基线：官方规则允许将测试命令、通过数和失败数保存为项目状态。"})
+		fields = append(fields, BasisField{"分类规则", "测试基线：记录测试命令、通过数和失败数作为项目状态。"})
 	} else if kind == "state" && strings.HasPrefix(key, "footprint:") && len(key) > len("footprint:") {
 		fields = append(fields, BasisField{"分类规则", "功能现状：记录该功能当前涉及的实现范围。"})
 	}

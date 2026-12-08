@@ -155,7 +155,7 @@ func TestOverviewLayoutAndContinuousUIFixture(t *testing.T) {
 			requireNoErr(t, tt.Click("展开技术信息"))
 			require(t, !(!tt.HasText("fixture-row") || !tt.HasText("收起技术信息")), "expanded technical section missing record ID")
 			requireNoErr(t, tt.Click("复制诊断信息"))
-			require(t, !(!strings.Contains(tt.Clipboard(), "fixture-run") || a.overviewState.CopiedEvent != "failed" || !tt.HasText("已复制诊断信息 · 不含凭据或会话正文")), "diagnostic clipboard/feedback missing")
+			require(t, !(!strings.Contains(tt.Clipboard(), "fixture-run") || a.overviewState.CopiedEvent != "failed" || !tt.HasText("已复制诊断信息") || tt.HasText("不含凭据或会话正文")), "diagnostic clipboard/feedback missing")
 			// Close diagnostic modal before checking project layout.
 			requireNoErr(t, tt.Click("关闭"))
 			require(t, !(a.overviewState.ExpandedEvent != "" || tt.HasText("任务失败详情")), "failure detail dialog did not close")
@@ -659,7 +659,7 @@ BrokenPipeError: private-error-payload
 func TestOverviewFailureReportDoesNotInventMissingDetails(t *testing.T) {
 	event := overviewEvent{Key: "x", State: "失败"}
 	report := appoverview.FailureReport(event, appoverview.DiagnosticSource{})
-	require(t, !(!strings.Contains(report, "官方未返回失败详情") || !strings.Contains(report, "发生时间：时间未知") || strings.Contains(report, "BrokenPipeError")), "invented failure context")
+	require(t, !(!strings.Contains(report, "未返回失败详情") || !strings.Contains(report, "发生时间：时间未知") || strings.Contains(report, "BrokenPipeError")), "invented failure context")
 }
 
 func TestOverviewChildFailureRetainsItsOriginalDiagnosticIdentity(t *testing.T) {
@@ -789,7 +789,7 @@ func TestOverviewFailureDurationLocalWindowAndExplanations(t *testing.T) {
 		"BrokenPipeError":           "连接管道已断开",
 		"PermissionDeniedError":     "访问被拒绝",
 		"RateLimitError":            "请求频率受限",
-		"":                          "官方未提供详细原因",
+		"":                          "未返回详细原因",
 		"CustomError":               "CustomError",
 		"engine_unavailable":        "提炼服务暂时无法连接",
 		"engine_internal_error":     "记忆提炼内部出错",

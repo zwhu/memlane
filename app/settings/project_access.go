@@ -313,7 +313,7 @@ func (a *Controller) mutateAccess(operation func(context.Context, *api.Client, i
 			fn()
 		}
 		a.ApplyAccessDirectory(dir)
-		a.access.Message = "设置已保存；生效状态以官方核对结果为准"
+		a.access.Message = "设置已保存"
 	}) {
 		a.access.Message = "正在保存并核对实际权限…"
 	}

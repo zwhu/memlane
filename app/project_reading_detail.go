@@ -351,7 +351,7 @@ func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 			}
 			ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 				ui.Text(c, "出处 · "+readingSourceLabel(*i)).Font(fontUI).FontSize(fsFootnote).FontWeight(550).TextColor(tok.Text1).MaxLines(2)
-				sub := "官方关联材料"
+				sub := "关联材料"
 				if i.Source != "" {
 					sub = sessionIdentityWithAgentKind(i.Source, itemSourceAgentID(*i), itemSourceAgentKind(*i))
 				}
@@ -366,7 +366,7 @@ func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 			kitui.OutlineButton(c, &tok.Tokens, label, nil, func() { a.projectUI.InfoOpen = false; a.source(s) }).Disabled(loadingSource)
 		})
 	} else if lessonWithoutSource(*i) {
-		homeText(c, "官方未提供可定位的会话出处", homeMeta).Margin(sp3, 0, 0, 0)
+		homeText(c, "未记录可定位的会话出处", homeMeta).Margin(sp3, 0, 0, 0)
 	}
 }
 

@@ -458,7 +458,7 @@ func agentTakeoverConnectionTroubleshootPrompt(kind string) string {
 		"3. 完成后运行 verify --stage connection --agent " + ternary(takeoverAgentName(kind) != "", kind, "<kind>") + " --json 核验，若返回退出码 11 请把重启宿主/开启全局 Hooks/新会话验证步骤交给我。"
 }
 func agentTakeoverInstallCLIPrompt(hostName string) string {
-	return "我正在使用 " + firstNonEmptyText(hostName, "当前 Agent") + "。可以帮我检查本机是否已有 Codex CLI 或 TRAE CLI 吗？Memlane 需要一个可用的 CLI，把会话整理成记忆。如果需要安装，请先提供官方安装来源和预计改动，等我确认后再执行。请勿读取或输出密钥。安装后告诉我如何在 Memlane 中重新检测并完成提炼设置。"
+	return "我正在使用 " + firstNonEmptyText(hostName, "当前 Agent") + "。可以帮我检查本机是否已有 Codex CLI 或 TRAE CLI 吗？Memlane 需要一个可用的 CLI，把会话整理成记忆。如果需要安装，请先说明安装来源和预计改动，等我确认后再执行。安装后告诉我如何在 Memlane 中重新检测并完成提炼设置。"
 }
 func takeoverAgentName(kind string) string {
 	return ternary(slices.Contains([]string{"trae_ide", "codex", "pi", "antigravity", "traex", "claude_code", "cursor", "opencode"}, kind), connectionName(kind), "")

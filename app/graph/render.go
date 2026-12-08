@@ -94,7 +94,7 @@ func (g *Host) startRender() {
 		}
 		if err == nil && job.frame != nil {
 			if applied, ok := result.(bool); ok && !applied {
-				err = fmt.Errorf("官方图渲染器拒绝了当前数据帧")
+				err = fmt.Errorf("图谱渲染器拒绝了当前数据帧")
 			}
 		}
 		update(func() {

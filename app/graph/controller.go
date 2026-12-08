@@ -299,17 +299,17 @@ func (g *Controller) Load() {
 
 func loadPayload(ctx context.Context, client *api.Client, p shell.ProjectRef, dataset string) (Payload, error) {
 	if client == nil {
-		return Payload{}, fmt.Errorf("本地网关尚未配置，官方图服务不可用")
+		return Payload{}, fmt.Errorf("本地网关尚未配置，图谱服务不可用")
 	}
 	resp, err := client.Graph(ctx, p.ID, dataset, "")
 	if err != nil {
 		return Payload{}, err
 	}
 	if resp.Nodes == nil || resp.Edges == nil {
-		return Payload{}, fmt.Errorf("官方图数据结构不匹配")
+		return Payload{}, fmt.Errorf("图谱数据结构不匹配")
 	}
 	if resp.DatasetID != "" && resp.DatasetID != dataset {
-		return Payload{}, fmt.Errorf("官方图数据集身份不匹配")
+		return Payload{}, fmt.Errorf("图谱数据集身份不匹配")
 	}
 	return NormalizeGraphResponse(resp)
 }
@@ -320,7 +320,7 @@ func (g *Controller) currentLoad(result LoadResult) bool {
 
 func (g *Controller) applyLoad(result LoadResult, ticket *uint64) {
 	if g.Host == nil {
-		g.Error = "官方图组件不可用"
+		g.Error = "图谱组件不可用"
 		return
 	}
 	if err := g.Host.ApplyParsed(result.project, result.dataset, result.data, ticket); err != nil {

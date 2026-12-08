@@ -618,7 +618,7 @@ func TestManagedPointLookupsUseOnlyUnifiedRoutes(t *testing.T) {
 
 		// 5. 404 document_not_found returns immediately without calling legacy pagination.
 		docStatus.Store(404)
-		if _, err := client.documentInfoByID(ctx, "ds-1", "doc-1"); err == nil || !strings.Contains(err.Error(), "官方未提供") {
+		if _, err := client.documentInfoByID(ctx, "ds-1", "doc-1"); err == nil || !strings.Contains(err.Error(), "未找到可定位的文档出处") {
 			t.Fatalf("expected not-found error on document_not_found, got %v", err)
 		}
 

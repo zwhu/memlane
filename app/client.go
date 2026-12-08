@@ -233,7 +233,7 @@ func (c Client) source(ctx context.Context, i Item) (Item, error) {
 		return i, err
 	}
 	if i.Dataset == "" || i.Source == "" {
-		return i, fmt.Errorf("官方未保留此记忆关联的会话")
+		return i, fmt.Errorf("未保留此记忆关联的会话")
 	}
 	userID := ""
 	if i.Session != nil {
@@ -242,13 +242,13 @@ func (c Client) source(ctx context.Context, i Item) (Item, error) {
 	s, err := control.readingSourceSession(ctx, i.Dataset, i.Source, userID)
 	if err == nil {
 		if s.ID != i.Source || (s.Dataset != "" && s.Dataset != i.Dataset) {
-			return i, fmt.Errorf("官方会话身份不匹配")
+			return i, fmt.Errorf("会话身份不匹配")
 		}
 		s.Dataset = orDefault(s.Dataset, i.Dataset)
 		return Item{ID: s.ID, Dataset: s.Dataset, Kind: "会话", Title: s.ID, Date: s.Updated, Session: &s}, nil
 	}
 	if !settings.IsControlAuthDenied(err) && isAPIErrorCode(err, "session_not_found") {
-		return i, fmt.Errorf("官方未保留此记忆关联的会话")
+		return i, fmt.Errorf("未保留此记忆关联的会话")
 	}
 	return i, err
 }
@@ -267,12 +267,12 @@ func (c Client) documentInfoByID(ctx context.Context, dataset, id string) (Item,
 		return Item{}, err
 	}
 	if dataset == "" || id == "" {
-		return Item{}, fmt.Errorf("官方未提供可定位的文档出处")
+		return Item{}, fmt.Errorf("未找到可定位的文档出处")
 	}
 	res, err := withAPIClient(control, func(cl *api.Client) (api.DocumentDetail, error) { return cl.GetKnowledgeDocument(ctx, dataset, id) })
 	if err != nil {
 		if !reading.Status(err, http.StatusUnauthorized, http.StatusForbidden) && !settings.IsControlAuthDenied(err) && isAPIErrorCode(err, "document_not_found") {
-			return Item{}, fmt.Errorf("官方未提供可定位的文档出处")
+			return Item{}, fmt.Errorf("未找到可定位的文档出处")
 		}
 		return Item{}, err
 	}

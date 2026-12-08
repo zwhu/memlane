@@ -226,7 +226,7 @@ func (a *App) renderQATruncatedNotice(c *ui.Context, s *pane, i Item, messageID 
 	if i.Session != nil && i.Session.ArchiveBacked {
 		projectLink(c, "读取完整问答", func() { a.readFullSessionMessage(s, i, messageID, "capture_qa") }).Disabled(s.Reading)
 	} else {
-		ui.Text(c, "官方内容已截断").FontSize(fsCaption).TextColor(tok.Text3)
+		ui.Text(c, "内容已截断").FontSize(fsCaption).TextColor(tok.Text3)
 	}
 }
 

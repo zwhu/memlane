@@ -38,7 +38,7 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 	tok, enabled := a.tokens(), a.access.Directory.ToolGraph.GlobalEnabled
 	desc := ternary(a.access.Loaded, ternary(enabled, "开启后，仅保存可参与提炼的工具轨迹。提炼会消耗较多 LLM Token。项目可单独设置。", toolGraphDisabledCopy), "正在读取工具轨迹的提炼设置。")
 	if msg := a.access.Message; msg != "" {
-		desc = ternary(msg == "设置已保存；生效状态以官方核对结果为准", "已保存；关闭后会立即停止未提炼工具轨迹参与提炼，开启仅适用于以后接收的新轨迹。", msg)
+		desc = ternary(msg == "设置已保存", "已保存；关闭后会立即停止未提炼工具轨迹参与提炼，开启仅适用于以后接收的新轨迹。", msg)
 	}
 	kitui.Row(c, tok, kitui.RowOptions{
 		Key: "settings-global-tool-graph", Title: "工具轨迹参与会话提炼", Desc: desc, Error: a.access.DirectoryError,

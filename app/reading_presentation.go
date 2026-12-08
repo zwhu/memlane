@@ -71,7 +71,7 @@ func presentKnowledge(d Document, raw string) Presentation {
 	p := Presentation{
 		DisplayTitle:    readableDocumentTitle(d),
 		VisibleBody:     raw,
-		TechnicalFields: []ReadingField{{"官方名称", d.Name}, {"数据组 ID", d.Dataset}, {"文档 ID", d.ID}, {"原始更新时间", d.Updated}, {"入库时间", d.Created}},
+		TechnicalFields: []ReadingField{{"文档名称", d.Name}, {"数据组 ID", d.Dataset}, {"文档 ID", d.ID}, {"原始更新时间", d.Updated}, {"入库时间", d.Created}},
 	}
 	if documentKnowledge(d) {
 		if day, ok := documentKnowledgeDay(d, time.Local); ok {
@@ -79,7 +79,7 @@ func presentKnowledge(d Document, raw string) Presentation {
 		}
 	}
 	if d.Label != nil {
-		p.TechnicalFields = append(p.TechnicalFields, ReadingField{"官方 label", *d.Label})
+		p.TechnicalFields = append(p.TechnicalFields, ReadingField{"文档标签", *d.Label})
 	}
 	if category := commonCategory(d); category != "" || documentDirectMemory(d) {
 		if documentDirectMemory(d) {

@@ -89,6 +89,12 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ov.SetAppearancePreferenceForTest(dark)
 		ttOv := ui.NewTester(ov.View, 1200, 820)
 		save("overview", ttOv, dark)
+		if err := ttOv.Click("失败操作：failed"); err == nil {
+			save("overview-failure-detail", ttOv, dark)
+			if err := ttOv.Click("展开技术信息"); err == nil {
+				save("overview-failure-detail-expanded", ttOv, dark)
+			}
+		}
 
 		// 2. Project 3-column reading (populated list + markdown reader with non-prefix agent_kind)
 		pr := projectUIFixture()
@@ -266,7 +272,7 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		st.monitor.ControlReachable = true
 		st.monitor.HasControlLatency = true
 		st.monitor.ControlLatencyMs = 5
-		st.monitor.CompletionStatus = "端点已连接（登录状态以实际请求为准）"
+		st.monitor.CompletionStatus = "端点已连接"
 		st.monitor.CompletionProvider = "codex"
 		st.monitor.CompletionModel = "gpt-6.2-sol"
 		st.monitor.HasCompletionLatency = true
@@ -560,7 +566,7 @@ func TestCaptureGraphStatesScreenshots(t *testing.T) {
 		trayApp.monitor.ControlReachable = true
 		trayApp.monitor.HasControlLatency = true
 		trayApp.monitor.ControlLatencyMs = 8
-		trayApp.monitor.CompletionStatus = "端点已连接（登录状态以实际请求为准）"
+		trayApp.monitor.CompletionStatus = "端点已连接"
 		trayApp.monitor.HasCompletionLatency = true
 		trayApp.monitor.CompletionLatencyMs = 3
 		trayApp.monitor.LastCheckedAt = time.Now()

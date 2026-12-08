@@ -79,3 +79,46 @@ func TestOverviewActivityRunsProjectCaptureAndExtraction(t *testing.T) {
 		}
 	})
 }
+
+func TestOverviewActivityFailedRunBindsLatestFailureTimestampStartAndErrorCode(t *testing.T) {
+	s, store, _ := testServer(t, func(cfg *Config) { cfg.SessionExtractFallback = 24 * time.Hour })
+	ctx := t.Context()
+	_, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions(dataset_id,session_id,agent_id,user_id,title,status,is_top_level,qa_count,trace_count,archive_msg_count,started_at,last_activity_at,sort_ts_desc_key,updated_at)
+		VALUES('ds','mixed-sess','antigravity','u1','Mixed','active',1,3,0,3,'2026-12-07T13:30:00Z','2026-12-07T17:56:07Z',memlane_v30_sort('2026-12-07T17:56:07Z'),'2026-12-07T17:56:07Z');
+		INSERT INTO messages(task_id,entry_id,dataset_id,project_id,session_id,agent_id,user_id,kind,archive_state,capture_phase,extract_phase,event_at,payload_json,meta_json,updated_at)
+		VALUES
+		('t1','e1','ds','p','mixed-sess','antigravity','u1','capture_qa','available','saved','failed_permanent','2026-12-07T13:36:00Z','{}','{"extract_dispatched_at":"2026-12-07T14:41:41Z","extract_error_code":"processing_failed"}','2026-12-07T14:42:29Z'),
+		('t2','e2','ds','p','mixed-sess','antigravity','u1','capture_qa','available','saved','failed_permanent','2026-12-07T16:14:00Z','{}','{"extract_dispatched_at":"2026-12-07T16:59:05Z","extract_error_code":"pi_connection_failed"}','2026-12-07T16:59:16Z'),
+		('t3','e3','ds','p','mixed-sess','antigravity','u1','capture_qa','available','saved','succeeded','2026-12-07T17:24:00Z','{}','{"extract_dispatched_at":"2026-12-07T17:54:57Z"}','2026-12-07T17:56:07Z');
+	`)
+	if err != nil {
+		t.Fatalf("seed mixed session: %v", err)
+	}
+	type feed struct {
+		Runs []activityRun `json:"pipeline_runs"`
+	}
+	got := manageJSON[feed](t, s, "GET", "/api/overview/bootstrap?activity_limit=10", "", http.StatusOK)
+	var ext *activityRun
+	for i := range got.Runs {
+		if got.Runs[i].Kind == "extraction" {
+			ext = &got.Runs[i]
+			break
+		}
+	}
+	if ext == nil {
+		t.Fatalf("missing extraction run in feed: %+v", got.Runs)
+	}
+	if ext.Status != "failed" || ext.Outcome != "failed" {
+		t.Fatalf("status/outcome = %s/%s, want failed/failed", ext.Status, ext.Outcome)
+	}
+	if ext.ErrorClass != "pi_connection_failed" {
+		t.Fatalf("error_class = %q, want latest failure pi_connection_failed (not alphabetical max processing_failed)", ext.ErrorClass)
+	}
+	if ext.CreatedAt != "2026-12-07T16:59:16Z" || ext.EndedAt != "2026-12-07T16:59:16Z" {
+		t.Fatalf("created/ended = %q/%q, want 2026-12-07T16:59:16Z (must not borrow later succeeded timestamp)", ext.CreatedAt, ext.EndedAt)
+	}
+	if ext.StartedAt != "2026-12-07T16:59:05Z" {
+		t.Fatalf("started_at = %q, want 2026-12-07T16:59:05Z", ext.StartedAt)
+	}
+}

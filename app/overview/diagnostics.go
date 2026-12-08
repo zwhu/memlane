@@ -34,7 +34,7 @@ var (
 		"BrokenPipeError":       {"连接管道已断开", "与本地服务或子进程的通信管道中途断开。", "常见于进程被中断、重启或输出流提前关闭。"},
 		"PermissionDeniedError": {"访问被拒绝", "服务拒绝了本次请求的凭据或访问权限。", "请检查模型 API Key、访问权限或本地服务凭据。"},
 		"RateLimitError":        {"请求频率受限", "触发了模型接口的请求频率或额度限制。", "请稍后重试，或在「设置 › 记忆提炼」核对当前模型额度。"},
-		"":                      {"官方未提供详细原因", "官方记录仅标注任务失败，未返回具体错误类型。", "可展开下方「技术信息」核对时间与运行 ID，或复制诊断信息排查。"},
+		"":                      {"未返回详细原因", "任务失败，未返回具体错误类型。", "可展开下方「技术信息」核对时间与运行 ID，或复制诊断信息排查。"},
 	}
 	failureStageLabels = map[string]string{
 		"memify_pipeline": "提炼记忆流水线", "cognify_pipeline": "提炼记忆流水线", "memify": "提炼记忆任务", "improve": "提炼记忆任务", "cognify": "提炼记忆任务",
@@ -44,8 +44,6 @@ var (
 	diagnosticIdentifier = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,160}$`)
 	diagnosticClass      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]{0,127}$`)
 )
-
-const failureBoundaryNote = "此信息来自已有官方记录和本机日志位置，不代表已修复或已重试。未包含凭据、请求内容或会话正文。请结合任务时间和调用位置分析原因，先核对当前进程与任务所有权，再决定修复或重试。"
 
 func firstNonEmpty(a, b string) string {
 	if a != "" {
@@ -87,7 +85,7 @@ func EventFailureReason(event Event) string {
 			return FailureReason(r.ErrorClass)
 		}
 	}
-	return "官方未提供详细原因"
+	return "未返回详细原因"
 }
 
 func FailureStageName(row ActivityRow) (string, string) {
@@ -185,7 +183,7 @@ func BuildFailureDetail(event Event, c DiagnosticSource, loc *time.Location) Fai
 	if event.Title != "" {
 		dialogTitle = event.Title + " · 失败详情"
 	}
-	detail := FailureDetail{EventKey: diagnosticID(event.Key), Datasets: EventDatasets(event), DialogTitle: dialogTitle, OperationTitle: event.Title, Project: event.Project, ServiceCommit: diagnosticID(c.ServiceCommit), BoundaryNote: failureBoundaryNote}
+	detail := FailureDetail{EventKey: diagnosticID(event.Key), Datasets: EventDatasets(event), DialogTitle: dialogTitle, OperationTitle: event.Title, Project: event.Project, ServiceCommit: diagnosticID(c.ServiceCommit)}
 	if !event.At.IsZero() {
 		detail.EventUTC = event.At.UTC().Format(time.RFC3339Nano)
 	}
@@ -256,10 +254,10 @@ func reportForDetail(event Event, detail FailureDetail) string {
 		when += "（耗时 " + detail.Duration + "）"
 	}
 	out.WriteString("# Memlane 失败诊断\n\n")
-	writePairs([][2]string{{"操作", detail.OperationTitle}, {"状态", event.State}, {"项目", detail.Project}, {"主要原因", reason}, {"发生时间", when}, {"时间（UTC）", detail.EventUTC}, {"事件 ID", detail.EventKey}, {"官方服务", detail.ServiceEndpoint}, {"记忆引擎版本", detail.ServiceCommit}})
-	out.WriteString("\n## 官方失败记录\n")
+	writePairs([][2]string{{"操作", detail.OperationTitle}, {"状态", event.State}, {"项目", detail.Project}, {"主要原因", reason}, {"发生时间", when}, {"时间（UTC）", detail.EventUTC}, {"事件 ID", detail.EventKey}, {"服务地址", detail.ServiceEndpoint}, {"记忆引擎版本", detail.ServiceCommit}})
+	out.WriteString("\n## 失败记录\n")
 	if len(detail.TechRecords) == 0 {
-		out.WriteString("官方未返回失败详情。\n")
+		out.WriteString("未返回失败详情。\n")
 	}
 	for _, rec := range detail.TechRecords {
 		stage, note := rec.StageLabel, rec.ReasonLabel
@@ -270,11 +268,10 @@ func reportForDetail(event Event, detail FailureDetail) string {
 			note = "外层任务（由子阶段错误触发，未附额外错误类型）"
 		}
 		fmt.Fprintf(&out, "\n操作：%s\n", stage)
-		writePairs([][2]string{{"错误类型", rec.ErrorClass}, {"说明", note}, {"记录 ID", rec.ID}, {"运行 ID", rec.Run}, {"父操作 ID", rec.Parent}, {"数据组", rec.Dataset}, {"来源", rec.Origin}, {"记录时间（官方 UTC）", rec.CreatedUTC}, {"开始（UTC）", rec.StartedUTC}, {"结束（UTC）", rec.EndedUTC}})
+		writePairs([][2]string{{"错误类型", rec.ErrorClass}, {"说明", note}, {"记录 ID", rec.ID}, {"运行 ID", rec.Run}, {"父操作 ID", rec.Parent}, {"数据组", rec.Dataset}, {"来源", rec.Origin}, {"记录时间（UTC）", rec.CreatedUTC}, {"开始（UTC）", rec.StartedUTC}, {"结束（UTC）", rec.EndedUTC}})
 	}
 	if detail.LogDir != "" {
-		fmt.Fprintf(&out, "\n本机官方日志目录：%s\n", detail.LogDir)
+		fmt.Fprintf(&out, "\n本机日志目录：%s\n", detail.LogDir)
 	}
-	fmt.Fprintf(&out, "\n## 排查边界\n\n%s\n", detail.BoundaryNote)
 	return out.String()
 }

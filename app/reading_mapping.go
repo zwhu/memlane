@@ -340,7 +340,7 @@ func rawRecordsToItems(dataset string, page api.RawRecordsPage) ([]Item, error) 
 				continue
 			}
 			if row.DatasetID != "" && dataset != "" && !api.SameDataset(row.DatasetID, dataset) {
-				return nil, fmt.Errorf("官方会话身份不匹配")
+				return nil, fmt.Errorf("会话身份不匹配")
 			}
 			ds := firstNonEmptyTrimmed(dataset, row.DatasetID)
 			item := rawSessionEntryToItem(ds, rawSessionFromAPI(row), true)
@@ -353,7 +353,7 @@ func rawRecordsToItems(dataset string, page api.RawRecordsPage) ([]Item, error) 
 				continue
 			}
 			if dataset != "" && !api.SameDataset(ds, dataset) {
-				return nil, fmt.Errorf("官方内容身份不匹配")
+				return nil, fmt.Errorf("内容身份不匹配")
 			}
 			label := firstNonEmptyTrimmed(row.DocLabel, row.Title)
 			doc := Document{ID: id, Dataset: ds, Label: &label, Name: row.DocName, Created: row.CreatedAt, Updated: row.UpdatedAt, FirstSourceDate: row.EffectiveDate}

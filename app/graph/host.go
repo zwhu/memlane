@@ -85,7 +85,7 @@ func ValidateAssets(readFile func(string) ([]byte, error)) (map[string][]byte, e
 		Files    map[string]string `json:"files"`
 	}
 	if json.Unmarshal(raw, &manifest) != nil || manifest.Protocol != 1 || manifest.Upstream != "8853378eae5366addb064e758e560a456146ae1a" {
-		return nil, fmt.Errorf("官方图组件版本不匹配")
+		return nil, fmt.Errorf("图谱组件版本不匹配")
 	}
 	allowed := map[string]bool{"index.html": true, "app.js": true, "app.css": true, "host.css": true, "app.js.LEGAL.txt": true, "COGNEE-LICENSE": true, "THIRD-PARTY-LICENSES.txt": true, "build.json": true}
 	assets := make(map[string][]byte, len(manifest.Files))
@@ -174,7 +174,7 @@ func RegisterFromAssets(source map[string][]byte) *Host {
 
 func ValidateDirAssets(directory string) (map[string][]byte, error) {
 	if !filepath.IsAbs(directory) {
-		return nil, fmt.Errorf("官方图组件目录必须为绝对路径")
+		return nil, fmt.Errorf("图谱组件目录必须为绝对路径")
 	}
 	return ValidateAssets(func(name string) ([]byte, error) {
 		return os.ReadFile(filepath.Join(directory, name))
@@ -239,7 +239,7 @@ func (g *Host) Attach(win *mygo.Window, selected func(json.RawMessage)) error {
 		if loadErr == nil || loadErr.Code == -999 || loadErr.URL != officialGraphURL {
 			return
 		}
-		g.reportAsyncError(fmt.Errorf("官方图页面加载失败: %s", loadErr.Description))
+		g.reportAsyncError(fmt.Errorf("图谱页面加载失败: %s", loadErr.Description))
 	})
 	v.Page().OnRenderProcessGone(func(_ string) {
 		g.handleRenderProcessGone()

@@ -39,32 +39,49 @@ const activityExtractDone = `('succeeded','reviewed_empty')`
 func (out *overviewSnapshot) loadActivityRuns(ctx context.Context, db sqlRead, limit int) error {
 	type sessionActivity struct {
 		dataset, session, agent, user, lastActivity string
-		running, failed, retrying, done, unknown    bool
-		latestSort                                  int64
-		errorCode                                   string
+		stateRank                                   int
+		sortKey                                     int64
+		startedAt, errorCode                        string
 	}
 	rows, err := readRows(ctx, db, `WITH top AS (
 		SELECT s.dataset_id,s.session_id,s.agent_id,s.user_id,s.last_activity_at,s.sort_ts_desc_key
 		FROM sessions s JOIN projects p ON p.dataset_id=s.dataset_id AND p.status='active' AND p.kind='project'
 		WHERE s.is_top_level=1 AND s.status<>'deleted' AND s.auxiliary_kind<>'codex_title' AND (s.qa_count>0 OR s.trace_count>0)
-		ORDER BY s.sort_ts_desc_key,s.dataset_id,s.user_id,s.agent_id,s.session_id LIMIT ?1)
+		ORDER BY s.sort_ts_desc_key,s.dataset_id,s.user_id,s.agent_id,s.session_id LIMIT ?1),
+	candidates AS (
+		SELECT m.dataset_id,m.session_id,m.agent_id,m.user_id,m.row_id,
+			CASE
+				WHEN m.extract_phase IN `+activityExtractRunning+` THEN 1
+				WHEN m.extract_result_unknown=1 THEN 2
+				WHEN m.extract_phase IN `+activityExtractFailed+` THEN 3
+				WHEN m.extract_phase='retry_backoff' THEN 4
+				WHEN m.extract_phase IN `+activityExtractDone+` THEN 5
+				ELSE 0
+			END AS state_rank,
+			memlane_v30_sort(m.updated_at) AS sort_key,
+			coalesce(nullif(json_extract(m.meta_json,'$.extract_dispatched_at'),''),nullif(json_extract(m.meta_json,'$.extract_engine_started_at'),''),'') AS started_at,
+			coalesce(json_extract(m.meta_json,'$.extract_error_code'),'') AS error_code
+		FROM top t JOIN messages m ON m.dataset_id=t.dataset_id AND m.session_id=t.session_id AND m.agent_id=t.agent_id
+			AND m.user_id=t.user_id AND m.archive_state='available' AND m.kind='capture_qa' AND m.auxiliary_kind=''
+	),
+	ranked AS (
+		SELECT dataset_id,session_id,agent_id,user_id,state_rank,sort_key,started_at,error_code,
+			row_number() OVER (
+				PARTITION BY dataset_id,session_id,agent_id,user_id
+				ORDER BY state_rank ASC,sort_key ASC,(error_code='') ASC,row_id DESC
+			) AS rn
+		FROM candidates
+		WHERE state_rank>0
+	)
 	SELECT t.dataset_id,t.session_id,t.agent_id,t.user_id,t.last_activity_at,
-		coalesce(max(m.extract_phase IN `+activityExtractRunning+`),0),
-		coalesce(max(m.extract_phase IN `+activityExtractFailed+`),0),
-		coalesce(max(m.extract_phase='retry_backoff'),0),
-		coalesce(max(m.extract_phase IN `+activityExtractDone+`),0),
-		coalesce(max(m.extract_result_unknown),0),
-		coalesce(min(CASE WHEN m.extract_result_unknown=1 OR m.extract_phase IN `+activityExtractRunning+` OR m.extract_phase IN `+activityExtractFailed+`
-			OR m.extract_phase IN `+activityExtractDone+` OR m.extract_phase='retry_backoff' THEN memlane_v30_sort(m.updated_at) END),0),
-		coalesce(max(CASE WHEN m.extract_phase IN `+activityExtractFailed+` THEN coalesce(json_extract(m.meta_json,'$.extract_error_code'),'') END),'')
-	FROM top t LEFT JOIN messages m ON m.dataset_id=t.dataset_id AND m.session_id=t.session_id AND m.agent_id=t.agent_id
-		AND m.user_id=t.user_id AND m.archive_state='available' AND m.kind='capture_qa' AND m.auxiliary_kind=''
-	GROUP BY t.dataset_id,t.session_id,t.agent_id,t.user_id
+		coalesce(r.state_rank,0),coalesce(r.sort_key,0),coalesce(r.started_at,''),coalesce(r.error_code,'')
+	FROM top t LEFT JOIN ranked r ON r.dataset_id=t.dataset_id AND r.session_id=t.session_id
+		AND r.agent_id=t.agent_id AND r.user_id=t.user_id AND r.rn=1
 	ORDER BY t.sort_ts_desc_key,t.dataset_id,t.user_id,t.agent_id,t.session_id`, []any{limit + 1},
 		func(row rowScanner) (sessionActivity, error) {
 			var a sessionActivity
 			err := row.Scan(&a.dataset, &a.session, &a.agent, &a.user, &a.lastActivity,
-				&a.running, &a.failed, &a.retrying, &a.done, &a.unknown, &a.latestSort, &a.errorCode)
+				&a.stateRank, &a.sortKey, &a.startedAt, &a.errorCode)
 			return a, err
 		})
 	if err != nil {
@@ -82,30 +99,47 @@ func (out *overviewSnapshot) loadActivityRuns(ctx context.Context, db sqlRead, l
 		out.PipelineRuns = append(out.PipelineRuns, activityRun{ID: capture, RunID: capture, DatasetID: a.dataset,
 			Kind: "capture", Pipeline: "add", Operation: "add", Status: "captured", Outcome: "succeeded",
 			Origin: a.agent, CreatedAt: a.lastActivity})
-		if a.latestSort == 0 {
+		if a.stateRank == 0 || a.sortKey == 0 {
 			continue
 		}
+		at := time.Unix(0, -a.sortKey).UTC()
+		ts := at.Format(time.RFC3339Nano)
+		startedAt := ts
+		if parsed, ok := parseActivityTimestamp(a.startedAt); ok && !parsed.After(at) {
+			startedAt = parsed.UTC().Format(time.RFC3339Nano)
+		}
 		run := activityRun{ID: "extraction:" + string(key), DatasetID: a.dataset, Kind: "extraction", Pipeline: "cognify",
-			Operation: "cognify", Origin: a.agent, CreatedAt: time.Unix(0, -a.latestSort).UTC().Format(time.RFC3339Nano)}
-		run.RunID, run.StartedAt = run.ID, run.CreatedAt
+			Operation: "cognify", Origin: a.agent, CreatedAt: ts, StartedAt: startedAt}
+		run.RunID = run.ID
 		// Precedence keeps unresolved work visible: a running or unknown attempt
-		// outranks an earlier failure, which outranks earlier successes.
-		switch {
-		case a.running:
+		// outranks an earlier failure, which outranks earlier successes, while
+		// binding timestamp, start time, and error code strictly to the winning state.
+		switch a.stateRank {
+		case 1:
 			run.Status = "processing"
-		case a.unknown:
+		case 2:
 			// Started but the result still needs reconciliation; never report it as done or failed.
 			run.Status, run.Background = "result_unknown", true
-		case a.failed:
-			run.Status, run.Outcome, run.ErrorClass, run.EndedAt = "failed", "failed", a.errorCode, run.CreatedAt
-		case a.retrying:
+		case 3:
+			run.Status, run.Outcome, run.ErrorClass, run.EndedAt = "failed", "failed", a.errorCode, ts
+		case 4:
 			run.Status = "retrying"
-		case a.done:
-			run.Status, run.Outcome, run.EndedAt = "succeeded", "succeeded", run.CreatedAt
+		case 5:
+			run.Status, run.Outcome, run.EndedAt = "succeeded", "succeeded", ts
 		default:
 			continue
 		}
 		out.PipelineRuns = append(out.PipelineRuns, run)
 	}
 	return nil
+}
+
+func parseActivityTimestamp(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
 }

@@ -82,7 +82,7 @@ type FailureTechRecord struct {
 type FailureDetail struct {
 	EventKey, DialogTitle, OperationTitle, Project, ReasonLabel, ErrorClass, Summary, Hint string
 	StageLabel, StageRaw, LocalTime, Duration, EventUTC                                    string
-	ServiceEndpoint, ServiceCommit, LogDir, BoundaryNote                                   string
+	ServiceEndpoint, ServiceCommit, LogDir                                                 string
 	Datasets                                                                               []string
 	FailureCount                                                                           int
 	Items                                                                                  []FailureDetailItem

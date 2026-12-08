@@ -94,17 +94,17 @@ func (c KnowledgeController) Open(ctx context.Context, dataset, id string, publi
 	}()
 }
 
-var ErrInvalidBody = errors.New("官方文档正文无效")
+var ErrInvalidBody = errors.New("文档正文无效")
 
 func ValidateBody(dataset, id, resultDataset, resultID string, body *string) error {
 	match := func(a, b string) bool {
 		return a != "" && b != "" && strings.EqualFold(strings.ReplaceAll(a, "-", ""), strings.ReplaceAll(b, "-", ""))
 	}
 	if body == nil || !match(dataset, resultDataset) || !match(id, resultID) {
-		return fmt.Errorf("官方文档正文回执不完整: %w", ErrInvalidBody)
+		return fmt.Errorf("文档正文回执不完整: %w", ErrInvalidBody)
 	}
 	if !utf8.ValidString(*body) || strings.IndexByte(*body, 0) >= 0 {
-		return fmt.Errorf("此官方文档不是 UTF-8 文本: %w", ErrInvalidBody)
+		return fmt.Errorf("此文档不是 UTF-8 文本: %w", ErrInvalidBody)
 	}
 	return nil
 }

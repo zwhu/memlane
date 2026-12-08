@@ -31,9 +31,9 @@ func (a *Controller) RenderFailureDialog(c *ui.Context) {
 	if v.ExpandedEvent == "" || v.ExpandedDetail == nil {
 		return
 	}
-	detail, open, hint := v.ExpandedDetail, true, "来自已有官方记录，不含凭据或会话正文"
+	detail, open, hint := v.ExpandedDetail, true, ""
 	if v.CopiedEvent == v.ExpandedEvent {
-		hint = "已复制诊断信息 · 不含凭据或会话正文"
+		hint = "已复制诊断信息"
 	}
 	kitui.Dialog(c, tok, &open, kitui.DialogOptions{
 		Key: "overview-failure-detail", Title: detail.DialogTitle, Label: "任务失败详情", Width: kitui.DialogLarge, ScrollBody: true,
@@ -87,7 +87,7 @@ func (a *Controller) RenderFailureDialog(c *ui.Context) {
 					title, ico = "收起技术信息", kitui.IconDown
 				}
 				kitui.Row(c, tok, kitui.RowOptions{
-					Key: "overview-failure-tech-toggle", Title: title, Desc: "包含记录 ID、运行 ID、UTC 时间与官方服务信息",
+					Key: "overview-failure-tech-toggle", Title: title, Desc: "包含记录 ID、运行 ID、UTC 时间与服务信息",
 					Clickable: true, HideChevron: true, Control: func() { ui.Icon(c, ico).FontSize(14).TextColor(tok.Text3).Shrink(0) },
 					OnClick: func() { v.ExpandedTechOpen = !v.ExpandedTechOpen },
 				})

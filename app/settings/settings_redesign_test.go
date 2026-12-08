@@ -21,7 +21,7 @@ func settingsFixture() *testHost {
 	a.config.ProjectControl = &ProjectControlConfig{}
 	a.config.ServiceURL = "http://127.0.0.1:60000"
 	a.config.Model = "当前配置的 Codex 模型"
-	a.monitor.CompletionStatus = "端点已连接（登录状态以实际请求为准）"
+	a.monitor.CompletionStatus = "端点已连接"
 	access := "read"
 	p := AccessProject{ID: "p", Name: "memlane", Aliases: []string{"/synthetic/memlane"}, Dataset: "ds", Status: "verified", DesiredRevision: 4, Overrides: map[string]ProjectOverride{"agent": {Access: &access}}, Applied: map[string]AccessApplied{"agent": {Status: "verified", Revision: 4}}}
 	a.ApplyAccessDirectory(AccessDirectory{CodexConnection: &CodexConnection{Status: "configured_pending_new_session", NewSessions: 2, Home: "/synthetic/codex"}, Revision: 4, Defaults: ProjectPolicy{Access: "maintain", Capture: true, AutoProcess: false}, Agents: []AccessAgent{{ID: "agent", Name: "本机 Codex", Installation: &AgentInstallation{Status: "configured"}}}, Projects: []AccessProject{p, {ID: "same", Name: "另一个项目", Dataset: "other"}}, Bindings: []ProjectBinding{{AgentID: "agent", ProjectID: "p", HostSessionKey: "synthetic-session-0001"}, {AgentID: "agent", ProjectID: "same", HostSessionKey: "do-not-show"}}})
@@ -505,7 +505,7 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	tt.Frame()
 	require(t, !(!tt.HasText(enabled) || tt.HasText(disabled)), "global policy does not reflect enabled tool evidence")
 	require(t, !(!tt.HasText(projectEnabled) || tt.HasText(projectDisabled)), "project policy does not reflect enabled tool evidence")
-	a.access.Message = "设置已保存；生效状态以官方核对结果为准"
+	a.access.Message = "设置已保存"
 	tt.Frame()
 	require(t, tt.HasText("已保存；关闭后会立即停止未提炼工具轨迹参与提炼，开启仅适用于以后接收的新轨迹。"), "saved policy does not explain the effect on existing records")
 	a.access.Message = ""

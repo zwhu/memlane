@@ -160,7 +160,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 				for _, row := range a.access.Directory.Agents {
 					a.projectPermissionCard(c, p, row)
 				}
-				if a.access.Message != "" && a.access.Message != "设置已保存；生效状态以官方核对结果为准" {
+				if a.access.Message != "" && a.access.Message != "设置已保存" {
 					paddedMetaRow(c, tok, a.access.Message, tok.Text3)
 				}
 				if a.access.DirectoryError != "" {

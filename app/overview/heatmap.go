@@ -34,7 +34,7 @@ func (a *Controller) RenderHeatmap(c *ui.Context, now time.Time) {
 	}
 	ui.Column(c).Key("overview-heatmap-module").FillWidth().Shrink(0).Padding(sp2, 0, sp5, 0).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Gap(sp3).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(sp3).Children(func() {
-			kitui.Text(c, tok, "记忆分布", homeHeading).Tooltip("日期优先取自原始记录，不代表提炼完成时间。")
+			kitui.Text(c, tok, "记忆分布", homeHeading).Tooltip("按原始记录日期分布")
 			kitui.Text(c, tok, start.Format("2006.01")+" — "+today.Format("2006.01"), homeReadableMeta)
 			ui.Spacer(c)
 			for idx, metric := range []struct{ value, unit, label string }{{usage, "天", "已使用"}, {knowledge, "条", "记忆"}, {raw, "条", "原始记录"}} {
