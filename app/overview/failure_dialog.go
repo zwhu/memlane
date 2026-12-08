@@ -93,7 +93,10 @@ func (a *Controller) RenderFailureDialog(c *ui.Context) {
 				})
 			})
 			if v.ExpandedTechOpen {
-				kitui.CopyableCodeBox(c, tok, "overview-failure-tech-body", v.ExpandedReport, "复制报告", func() { v.CopiedEvent = v.ExpandedEvent })
+				ui.Column(c.Key("overview-failure-tech-body")).FillWidth().Padding(kitui.Sp3, kitui.Sp3).
+					Background(tok.Fill1).Border(1, tok.Border).Radius(kitui.RadiusSmall).Children(func() {
+					ui.Text(c, v.ExpandedReport).Font(kitui.FontMono).FontSize(kitui.FSCaption).TextColor(tok.Text1).FillWidth().MinWidth(0).LineHeight(1.45)
+				})
 			}
 		},
 	})

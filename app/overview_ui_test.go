@@ -153,7 +153,7 @@ func TestOverviewLayoutAndContinuousUIFixture(t *testing.T) {
 			require(t, !(!tt.HasText("连接管道已断开") || !tt.HasText("BrokenPipeError") || !tt.HasText("展开技术信息")), "failure detail dialog missing human-readable explanation or collapsed tech toggle")
 			require(t, !(tt.HasText("fixture-row")), "technical row ID should be collapsed by default")
 			requireNoErr(t, tt.Click("展开技术信息"))
-			require(t, !(!tt.HasText("fixture-row") || !tt.HasText("收起技术信息")), "expanded technical section missing record ID")
+			require(t, !(!tt.HasText("fixture-row") || !tt.HasText("收起技术信息") || tt.HasText("复制报告")), "expanded technical section missing record ID or showed duplicate copy button")
 			requireNoErr(t, tt.Click("复制诊断信息"))
 			require(t, !(!strings.Contains(tt.Clipboard(), "fixture-run") || a.overviewState.CopiedEvent != "failed" || !tt.HasText("已复制诊断信息") || tt.HasText("不含凭据或会话正文")), "diagnostic clipboard/feedback missing")
 			// Close diagnostic modal before checking project layout.
