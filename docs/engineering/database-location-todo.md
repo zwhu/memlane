@@ -2,7 +2,7 @@
 
 **迁移记录。** 2026-12-01 完成旧路径迁入 `~/.memlane/library`。纯 Go 原生新库默认 `~/.memlane/library-native`，历史 `~/.memlane/library` 与带 Cognee 标记的库只读保护。下文记录当时的路径和操作。
 
-默认用户库曾为 `~/.memlane/library`，历史四表 STI 设计（原 `database-consolidation-todo.md`）与 `scripts/store-move` 工具均已随 Unified Schema v30 单库收口退役；现行统一单库见 [单库 v30 DDL](../../core/domain/unified_schema.sql) 与 `core/domain.ValidateStorePath`。
+默认用户库曾为 `~/.memlane/library`，历史四表 STI 设计（原 `database-consolidation-todo.md`）与 `scripts/store-move` 工具均已随 Unified Schema v30/v31 单库收口退役；现行统一单库见 [单库 v31 DDL](../../core/domain/unified_schema.sql) 与 `core/domain.ValidateStorePath`（打开 v30 单库时自动原子无损升级至 v31）。
 
 ## 迁移前的数据库位置
 

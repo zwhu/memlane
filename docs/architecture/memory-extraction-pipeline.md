@@ -1,18 +1,18 @@
 # 记忆提炼拆分、切块与冲突审查设计
 
-## 原生引擎的 Pure-Pull 会话提炼
+## 原生引擎的零图谱单趟会话提炼（Unified v31）
 
-当前 Memlane 由 Go 原生引擎执行 Pure-Pull 提炼：后台 `InboxWorker` 按批次领取待提炼会话，经 `CompletionProvider`（直连 Provider 或 2A `BridgeDriver` 注册表 + 统一 `FaultClass` 故障分类）获取结构化草稿并完成 `source_phrases` 原文逐字核验；若本窗存在有效草稿，引擎以草稿 `Title + SearchTerms`（零命中时回退补 `Statement`）在同 `dataset_id` 检索 `kind='memory'` 活跃/陈旧相似候选（Top-5/条），全部无候选时零额外模型调用直接提交，存在候选时发起一次不含原会话窗口的轻量结构化裁决（`LessonAdjudication`：`keep` / `drop_duplicate` / `supersede`）；再经 `MemoryPublisher` 在单库事务内原子写入 `memories`（含同键换版与裁决显式换版）、`search_chunks`/`search_fts`、`graph_entities`/`graph_edges`、`ops_records` 组回执与 `messages` 状态，最后由 `InboxWorker` 的声明式 `DecideSettlement` 决定收件状态结算。以 Agent 读取 `docs/release.md` 后确认「发版前要跑集成测试」为例：
+当前 Memlane 由 Go 原生引擎执行**单趟零图谱** Pure-Pull 提炼：后台 `InboxWorker` 按批次领取待提炼会话，经 `CompletionProvider`（直连 Provider 或 2A `BridgeDriver` 注册表 + 统一 `FaultClass` 故障分类）调用 `coding_distill.txt`（会话）或 `document_distill.txt`（文档）执行单趟提炼，并内建 **Rejecter-Gate 拒收规则**（直接过滤可从代码现查的 `code_derivable` 与非持久过程噪音 `not_durable`；整窗无合格结论时落 `reviewed_empty` 而不强行产噪）。通过 `source_phrases` 原文逐字核验的草稿会产出非逐字口语检索词 `search_terms`（专门路由至 `search_chunks.synonym_tokens` 辅列，不污染精确词列）；随后引擎构造全证据候选集（`FTS5 Top-8 UNION state_key UNION shared code_anchors`）检索同 `dataset_id` 下 `kind='memory'` 的活跃/陈旧相似候选，全部无候选时零额外模型调用直接提交，存在候选时发起一次全证据三路结构化裁决（`LessonAdjudication`：`keep` / `drop_duplicate` / `supersede`）；最后经 `MemoryPublisher` 在单库事务内原子写入 `memories`（含同键换版与裁决显式换版）、`search_chunks`/`search_fts`（含轨迹增强 `qa` FTS 块，并从 `search_fts` 删除被取代旧记忆的分块）、`ops_records` 组回执与 `messages` 状态，由 `InboxWorker` 的声明式 `DecideSettlement` 决定收件状态结算。以 Agent 读取 `docs/release.md` 后确认「发版前要跑集成测试」为例：
 
 | 要回答的问题 | 哪份数据提供依据 | 当前如何读取或索引 |
 | --- | --- | --- |
-| 这次工具调用读了什么？ | 已获准归档的工具轨迹包含工具名、参数、宿主返回的内容和状态。读取文件和命令报错都属于 `capture_trace`。自动采集先检查有效设置与自动处理权限（L1），再跳过低信号调用（L2）。过滤审计只反映已通过入库判断的候选。 | 网关可按会话分页或按归档 ID 读消息。桌面归档搜索还会对子串逐条匹配。进入原生引擎的问答会切片，原始工具轨迹不直接进入 `search_fts`。 |
-| 这个项目发版前要求什么？ | 后台从会话中提炼出可复用的结论，允许本批产出零条。 | 提炼时工具轨迹以包含路径、命令或报错等可用字段的摘要进入窗口；成功读取的长篇正文通常不会完整进入提示词。生成的记忆文档按标题、结论正文等字段建立统一 `search_fts` FTS5 索引。若这些字段没有路径，单靠结论命中无法覆盖每次文件读取。 |
-| 哪些组件依赖这项约定？ | 会话提炼可以同时给出实体和关系。每条关系引用本批的一条结论，每条结论必须引用本窗口可认领的来源条目。 | 记忆与有依据的关系经 `MemoryPublisher` 在同一事务提交，`graph_edges.sources_json` 记录支持关系的文档及内容哈希。跨文档查询可据此回到有效来源。 |
+| 这次工具调用读了什么？ | 已获准归档的工具轨迹包含工具名、参数、宿主返回的内容和状态。读取文件和命令报错都属于 `capture_trace`。自动采集先检查有效设置（`tool_evidence`）与自动处理权限（L1），再跳过低信号调用（L2）。过滤审计只反映已通过入库判断的候选。 | 网关可按会话分页或按归档 ID 经 L3 `read_archive` 读消息；同时入库的 `qa` FTS 块会自动拼入同轮关键工具轨迹摘要（轨迹增强 `qa` 块），支持 L2 兜底检索。 |
+| 这个项目发版前要求什么？ | 后台从会话中通过 Rejecter-Gate 提炼出高信噪比可复用结论，无合格经验时落 `reviewed_empty`。 | 提炼时工具轨迹以包含路径、命令或报错等可用字段的摘要进入窗口；生成的记忆文档按标题、正文、核验后 `source_phrases` 与口语 `search_terms`（写入 `synonym_tokens`）建立统一 7 列加权 `search_fts` FTS5 索引。 |
+| 旧约定被推翻后如何不毒化召回？ | 全证据三路裁决（`keep` / `drop_duplicate` / `supersede`）对比新草稿与 `FTS5 Top-8 UNION state_key UNION shared code_anchors` 候选。 | 被 `supersede` 的旧记忆在同一 `MemoryPublisher` 事务内删除其 `search_chunks`/`search_fts` 索引、仅保留 `memories` 历史正文供「遗忘盒子」只读查阅；L2 兜底命中对应 `raw_qa` 时附 `superseded_memory_exists` 防毒化标记。 |
 
-[归档读取](../../core/gateway/raw_archive.go) · [归档搜索](../../core/gateway/search_reading_graph.go) · [原生写入](../../core/engine/native/engine.go) · [补全提供方](../../core/engine/native/completion_provider.go) · [桥接驱动](../../kit/agents/bridge/drivers.go) · [故障分类](../../kit/agents/bridge/fault.go) · [工具摘要](../../core/engine/native/turns.go) · [提炼提示词](../../core/engine/native/prompts/coding_distill_and_graph.txt) · [提炼校验与提交](../../core/engine/native/extract.go) · [声明式结算](../../core/gateway/inbox_worker.go)
+[归档读取](../../core/gateway/raw_archive.go) · [原生写入](../../core/engine/native/engine.go) · [补全提供方](../../core/engine/native/completion_provider.go) · [桥接驱动](../../kit/agents/bridge/drivers.go) · [故障分类](../../kit/agents/bridge/fault.go) · [工具摘要](../../core/engine/native/turns.go) · [会话提炼提示词](../../core/engine/native/prompts/coding_distill.txt) · [文档提炼提示词](../../core/engine/native/prompts/document_distill.txt) · [裁决提示词](../../core/engine/native/prompts/lesson_adjudicate.txt) · [提炼校验与提交](../../core/engine/native/extract.go) · [全证据裁决](../../core/engine/native/adjudicate.go) · [声明式结算](../../core/gateway/inbox_worker.go)
 
-**何时进入提炼队列。** 宿主报告 `SessionEnd`、触发手动单条「提炼这条问答」或显式 MCP `remember` 时立即排队提炼。未收到 `SessionEnd` 的会话采用「空闲防抖 + 长会话双兜底」：同会话连续静默 **30 分钟**无新问答与工具轨迹时整批提炼（持续对话或运行工具期间自动顺延）；若持续活跃，同会话未提炼自动问答累计满 **12 轮**（不计工具轨迹条数）或距首条待提炼问答满 **2 小时**即先切批提炼。失败退避（`retry_backoff`）与已手动触发条目不受防抖或启动收口影响；后台启动时对超过当前策略的存量等待问答幂等收紧到期时间。普通图谱关系随记忆批次提炼，模型通常在同一请求输出结论和关系；对不接受组合格式的模型，引擎支持先提炼结论、再据此抽图。[默认参数](../../cmd/memlane/daemon.go) · [批次调度](../../core/domain/unified_gateway.go) · [提炼执行](../../core/engine/native/extract.go)
+**何时进入提炼队列。** 宿主报告 `SessionEnd`、触发手动单条「提炼这条问答」或显式 MCP `remember` 时立即排队提炼。未收到 `SessionEnd` 的会话采用「空闲防抖 + 长会话双兜底」：同会话连续静默 **30 分钟**无新问答与工具轨迹时整批提炼（持续对话或运行工具期间自动顺延）；若持续活跃，同会话未提炼自动问答累计满 **12 轮**（不计工具轨迹条数）或距首条待提炼问答满 **2 小时**即先切批提炼。失败退避（`retry_backoff`）与已手动触发条目不受防抖或启动收口影响；后台启动时对超过当前策略的存量等待问答幂等收紧到期时间。全流程单趟零图谱执行，不再构造知识图谱。[默认参数](../../cmd/memlane/daemon.go) · [批次调度](../../core/domain/unified_gateway.go) · [提炼执行](../../core/engine/native/extract.go)
 
 **如何有界领取。** 同一数据集同一时间运行一个会话切片，4 个收件 Worker 中保留 1 个快采集槽。同一项目、数据集、会话内，较早批次只要仍有等待、在途或尚未核对的成员，便继续阻断后继。本批仍有未决成员且部分成员已知失败时，先处理本批失败。全批已进入失败终态后，后续批次可以领取，原失败仍可手动重试。候选按大小分三档，小档至多 4 轮、20 条、24 KiB，中档在单片预算内，其余进大档。首片从就绪入队起等满 15 分钟优先，续片从上一片推进起等满 5 分钟优先，老化候选按等待起点排序。
 
@@ -20,17 +20,17 @@
 
 每片默认 16 轮、48 条、48 KiB UTF-8 载荷。把一轮问答及其新绑定和恢复后仍有归属的工具轨迹一起计入，首个超大轮次可以独占一片。新问答进入新批，旧批续片可继续排空，单片失败后此前已经提交的切片仍可用。 [领取与恢复](../../core/domain/unified_extraction.go) · [收件 Worker](../../core/gateway/inbox_worker.go)
 
-**来源短语如何进入 FTS5。** 模型可为结论提交来源条目 ID、角色与原话。写入时先核对该来源属于本窗口和本条结论，再按角色匹配原始文本。只索引核验通过的短语，召回展示记忆结论，主动 MCP 可回读原文。 [来源核验](../../core/engine/native/source_phrases.go)
+**来源短语与口语同义词如何进入 FTS5。** 模型为结论提交的 `source_phrases` 写入前须核对属于本窗口与本条结论并按角色逐字匹配原文，核验通过后写入 `phrase_exact_tokens` / `phrase_fts_tokens`；非逐字口语/双语检索词 `search_terms` 专门路由至 `search_chunks.synonym_tokens`（BM25 权重 `0.8`，不污染精确词与正文列），既提升 L2 口语改写召回率，又保持 L1 严格快查精确度。[来源核验](../../core/engine/native/source_phrases.go) · [索引写入](../../core/engine/native/v30_search_index.go)
 
-**记忆如何换版。** 窗口草稿通过 `source_phrases` 原文逐字核验后，若本窗存在有效草稿，引擎以每条草稿的 `Title + SearchTerms`（零命中时回退补 `Statement`）在同 `dataset_id` 检索 `kind='memory'` 的活跃（`active`）或陈旧（`stale`）相似候选（每条 Top-5）；若全部草稿均无候选则零额外模型调用直接提交，否则发起一次不含原会话窗口的轻量结构化裁决（`LessonAdjudication`：`keep` / `drop_duplicate` / `supersede`）。换版覆盖两条路径：① 同一数据集、同一 `lesson_type` 且相同 `state_key` 的记录按 `effective_date` 自动选择当前版本（同日新写入胜出）；② 轻量裁决对本草稿候选白名单内的同数据集 `kind='memory'` 旧条目（且候选生效日期不晚于本窗口日期），可在同一 `MemoryPublisher` 事务内显式标为 `superseded`，覆盖跨 `lesson_type` 或无 `state_key` 的状态演化（如 `pitfall` 未修复 → `state`/`change` 已修复）。上述换版均在同一事务内撤下旧 `search_chunks`/`search_fts` 与相关图谱边，并保留 `superseded_by_id` 替代链供 `RestoreForgottenMemory` 恢复；用户直写记忆（`direct`）与通用记忆（`common`）不参与自动下架。裁决若发生结构化输出校验失败，则记录诊断并安全回退保留已核验草稿。`ExtractModeConflictReview` 已退役；遗忘与恢复通过 `memories` 的替代链与 `core/domain/unified_forgotten.go` 管理。[记忆换版](../../core/engine/native/extract.go) · [遗忘与恢复](../../core/domain/unified_forgotten.go)
+**记忆如何换版。** 窗口草稿通过 Rejecter-Gate 与 `source_phrases` 原文逐字核验后，若本窗存在有效草稿，引擎对每条草稿在同 `dataset_id` 内构造全证据候选集（`FTS5 Top-8 UNION state_key UNION shared code_anchors`）检索 `kind='memory'` 的活跃（`active`）或陈旧（`stale`）相似旧条目；若全部草稿均无候选则零额外模型调用直接提交，否则发起一次三路结构化裁决（`LessonAdjudication`：`keep` / `drop_duplicate` / `supersede`）。换版覆盖两条路径：① 同一数据集、同一 `lesson_type` 且相同 `state_key` 的记录按 `effective_date` 自动选择当前版本（同日新写入胜出）；② 全证据裁决对候选白名单内的同数据集 `kind='memory'` 旧条目（且候选生效日期不晚于本窗口日期），可在同一 `MemoryPublisher` 事务内显式标为 `superseded`，覆盖跨 `lesson_type` 或无 `state_key` 的状态演化（如 `pitfall` 未修复 → `state`/`change` 已修复）。上述换版均在同一事务内从 `search_chunks`/`search_fts` 删除被取代的旧索引块，并保留 `memories` 中的 `superseded_by_id` 替代链与旧正文供遗忘盒子查阅及 `RestoreForgottenMemory` 恢复；用户直写记忆（`direct`）与通用记忆（`common`）不参与自动下架。裁决若发生结构化输出校验失败，则记录诊断并安全回退保留已核验草稿。`ExtractModeConflictReview` 已退役。[记忆换版](../../core/engine/native/extract.go) · [全证据裁决](../../core/engine/native/adjudicate.go) · [遗忘与恢复](../../core/domain/unified_forgotten.go)
 
-**怎样找到关系和证据。** 原生检索使用统一 `search_fts`（FTS5）和已保存的图谱关系。FTS5 按词项匹配，原生查询可用 OR 组合多个词。搜索「刷盘间隔」时，只有「WAL 检查点」的结论可能漏召回。图检索有两个词法入口：直接从统一 `search_fts` 命中实体或关系文本；或在混合检索中从命中文档经 `graph_edges` 找到活跃关系，沿实体展开一跳、取回其他来源。查一个错误码的原话通常只需文本命中；追查某个包依赖哪些组件时，另一份来源记录可能改变答案。[查询编译](../../core/engine/native/fts_query.go) · [检索编排](../../core/engine/native/v30_search.go) · [图谱检索边界](boundaries.md#4-可替换记忆引擎接口边界memoryengine) · [单库引擎回归](../../core/engine/native/v30_engine_test.go)
+**三层检索如何衔接（L1 / L2 / L3）。** 原生检索统一基于 7 列加权 `search_fts`（BM25 `10.0/5.0/8.0/3.0/6.0/3.0/0.8`）：L1 首轮 Hook 走严格词法探针（`StrictHookRelevance` + 强项目锚点门控，普通编码轮次 0-token 静默）；L2 主动 MCP `recall` 通过主 `query` + `0–4` 条口语/双语/符号 `queries` 加权 RRF 融合检索活跃记忆与预留的 `raw_qa` 兜底槽位；L3 `read_archive` 按 L1/L2 返回的 `session_id` / `entry_ids` 深读原始会话与工具轨迹。[查询编译](../../core/engine/native/fts_query.go) · [检索编排](../../core/engine/native/v30_search.go) · [引擎边界](boundaries.md#4-可替换记忆引擎接口边界memoryengine) · [单库引擎回归](../../core/engine/native/v30_engine_test.go)
 
-宿主触发及返回内容见 [Hook 与 MCP](mcp.md#会话检索与上下文注入)。当前索引范围与提炼标准见 [Roadmap](../product/roadmap.md#本期检索精简待办2026-12-03)。
+宿主触发及返回内容见 [Hook 与 MCP](mcp.md#三层会话检索与上下文注入l1--l2--l3)。当前索引范围与提炼标准见 [Roadmap](../product/roadmap.md#本期检索精简待办2026-12-03)。
 
 ## 历史对照 · Cognee 1.6.7
 
-以下编号章节记录 Memlane 曾接入 Cognee 1.6.7 时的实现、测量与权衡。512 token 抽图块、分阶段蒸馏和旧库统计均按该版本阅读。旧适配器源码可按 Git 提交 `44eb7c03` 中的路径查阅。历史调用顺序见 [Cognee 模型角色](cognee-llm-roles.md)。
+以下编号章节记录 Memlane 曾接入 Cognee 1.6.7 时的实现、测量与权衡（历史 Cognee 引擎与独立模型角色说明文档均已退役）。512 token 抽图块、分阶段蒸馏和旧库统计均按该版本阅读。旧适配器源码可按 Git 提交 `44eb7c03` 中的路径查阅。
 
 ---
 

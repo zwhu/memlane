@@ -1,6 +1,6 @@
 # Memlane MCP 架构与工具契约
 
-- **状态**：现行生效架构文档（对齐 2026-12-03 主线实现）
+- **状态**：现行生效架构文档（对齐 Unified Schema v31 与三层会话检索实现）
 - **定位**：说明 MCP（Model Context Protocol）在 Memlane 方案 C 架构中的职责边界、两段式传输形态、标准工具契约、执行链路与安全约束。
 - **关联文档**：
   - 系统架构全景与源码映射：[overview.md](overview.md)
@@ -22,20 +22,17 @@
 - **对核心宿主（Codex、Antigravity、TraeX、TRAE CN IDE、`pi`）**：MCP 与 Hook 互补共存——Hook 负责无感的自动采集与上下文注入，MCP 负责按需显式保存、状态查询、定向检索与连接诊断。
 - **对长尾宿主（标准 MCP 客户端）**：无需开发或分发宿主专属插件，直接对接接入网关原生暴露的标准 MCP 接口（协议版本 `2025-03-26`，兼容 `2024-11-05`）即可获得受同一套主体鉴权与 ACL 约束的记忆能力。
 
-### 会话检索与上下文注入
+### 三层会话检索与上下文注入（L1 / L2 / L3）
 
-以 Codex 为例，普通新会话在首条消息提交前跳过召回。同一会话中，第一条有实质内容的普通消息触发一次自动快查（`mode="chunks"`，不做图谱扩展），最多注入 **5 条**相关且有权读取的提炼记忆，零命中留空。「你好」「继续」这类不含技术词的短问候不占用这次快查机会。同会话后续普通消息不再自动召回，但网关仍记录每轮提问，保证 `Stop` 问答归档完整。压缩恢复通过 `compact_restore` 独立读取近期问答，按归档与引擎条目身份去重，并使用独立的条数和大小预算。图谱和已归档的原话、工具轨迹由 Agent 主动查证。 [宿主事件](../../core/hooks/adapter.go) · [网关组装](../../core/gateway/hooks.go) · [连续回归](../../core/gateway/recall_1b_2b_test.go)
+Memlane 采用「低占用、低 token 开销、跨 Agent 高效检索」的三层检索架构（统一基于 7 列加权 `search_fts` FTS5，无知识图谱扩展）：
 
-#### 本次重构的快慢查询设计
+- **L1 被动快查（Hook）**：以 Codex 为例，普通新会话在首条消息提交前跳过召回。同一会话中，第一条有实质内容的普通消息触发一次严格 FTS5 词法探针（`StrictHookRelevance`，采用 7 列加权 BM25 `10.0/5.0/8.0/3.0/6.0/3.0/0.8` 与强项目锚点门控），最多注入 **5 条**相关且有权读取的活跃提炼记忆，每条命中统一附 `[mem:<id> | session:<session_id> | date:<effective_date>]` 溯源头。「你好」「继续」这类不含技术词的短问候不占用这次快查机会。0 命中时，仅在双门控确认属于历史追问场景时输出 `<25` token 的 L2 召回提示；普通编码轮次 0-token 彻底静默。同会话后续普通消息不再自动召回，但网关仍记录每轮提问，保证 `Stop` 问答归档完整。压缩恢复通过 `compact_restore` 独立读取近期问答，按归档与引擎条目身份去重，并使用独立的条数和大小预算。[宿主事件](../../core/hooks/adapter.go) · [网关组装](../../core/gateway/hooks.go) · [连续回归](../../core/gateway/recall_1b_2b_test.go)
+- **L2 主动多同义词召回（MCP `recall` / Pi 工具）**：由 Agent 显式发起，支持主 `query` + 可选 `0–4` 条口语/双语/符号扩展 `queries`，经加权 RRF 融合检索活跃提炼记忆（命中 `synonym_tokens` 辅列）与预留的 `raw_qa` FTS5 兜底槽位（附 `superseded_memory_exists` 防毒化标记，避免将已被换版淘汰的旧结论从原始问答重新注入）。L2 召回受按 `(agent_id, scope)` 计数的轻量突发令牌桶（`capacity=6, refill=1/10s`）保护。
+- **L3 会话深读（MCP `read_archive` / Pi 工具）**：当需要核对「当时怎么说、为什么这样定」时，Agent 依据 L1/L2 返回的 `session_id` / `entry_ids` 发起项目隔离的参数化会话与轮次原文查证，按需读取前后文与工具轨迹。
 
-- **快查提炼记忆。** 需要知道「现在按什么做」时，直接检索已沉淀、当前有效的结论。普通 Hook 在会话首条有效消息走一次 `chunks` 快查，最多注入 **5 条**相关提炼记忆，零命中就留空；压缩恢复（`compact_restore` / `precompact`）仍用 `hybrid` 并独立预算。后续追问由 Agent 经 MCP 或 `memlane-recall` Skill 主动慢查。
-- **慢查原始依据。** 需要知道「当时怎么说、为什么这样定」时，Agent 通过 MCP 主动检索有权读取的会话记录、文档等来源，按需核对原文和前后文。查找和阅读这些材料需要更多时间，能更准确地还原当时的说法和决策依据。
+提炼记忆可以随新证据自动换版或被遗忘。换版后，旧记忆从 `search_fts` 中移除、仅保留在 `memories` 表与「遗忘盒子」中，L1/L2 快查只返回当前有效结论。已归档的原始会话、工具轨迹和文档是历史依据，不会因记忆换版而被改写或删除，之后仍可按权限经 L3 慢查。
 
-提炼记忆可以随新证据更新，也可以被遗忘。更新后，快查返回当前结论。遗忘后，该结论退出快查。已归档的原始会话、工具轨迹和文档是历史依据。记忆的更新或遗忘不会改写或删除这些事实记录，之后仍可按权限慢查。
-
-例如，问「普通 Hook 最多注入几条」，快查可直接返回已定的 5 条。问「当时为什么选 5 条」，慢查可回到比较 3、5、8 条的实验及随后确认的原话。即使将来上限调整，仍能查到这次决定的过程。
-
-受管 `memlane-recall` Skill v3 指导 Agent 在提炼记忆、知识图谱和原始记录之间按需查证。主动检索也能直接命中已索引的原始问答，再按条目 ID 回读会话。Agent 根据适用范围、生效时间和证据来源判断结果，需要时可在已有权限内写代码进一步核验。[memlane-recall Skill](../../core/hooks/assets/skills/memlane-recall/SKILL.md)
+受管 `memlane-recall` Skill 指导 Agent 在 L2 多同义词 `recall` 与 L3 `read_archive` 之间按需查证，结合适用范围、生效时间、证据来源与 `superseded_memory_exists` 标记做出判断，需要时可在已有权限内写代码进一步核验。[memlane-recall Skill](../../core/hooks/assets/skills/memlane-recall/SKILL.md)
 
 桌面与 CLI 宿主接入收敛为两步流程：先经 `GET /api/connections/{id}/preview` 预览目标宿主配置与绑定差异，再经 `POST /api/connections/{id}/apply` 原子写入受管条目并更新共享绑定。切换库时，预览列出将断开的宿主，写入前备份共享绑定。
 
@@ -78,7 +75,7 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
    │    ├─ recall / health            ──▶ core/gateway/recall（多范围并发故障隔离 + 配额合并 + 授权过滤）
    │    └─ 单点状态与 ACL             ──▶ core/domain（memlane.sqlite3）
    ▼
-[引擎无关接口 core/engine.MemoryEngine（6 原语）]
+[引擎无关接口 core/engine.MemoryEngine（5 原语）]
    ▼
 [Go 原生记忆引擎 core/engine/native → 经 SQLiteHandles 共享 memlane.sqlite3]
 ```
@@ -109,7 +106,7 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 | --- | --- | --- | --- | --- |
 | `remember` | 显式保存内容到指定授权项目 | `content` +（`project_id` 或 `project_path`） | 项目 `maintain`（仅当 `auto_capture=true` 时额外校验自动采集开关） | `status`（`saved` / `queued` / `unconfirmed`）、`saved`、`task_id`、`entry_id`、`document_id`、`idempotency_key`、`deduplicated` |
 | `remember_status` | 查询之前提交的 `remember` 任务进度 | `task_id` | 任务所属 Agent 本人 + 项目 `read`/`maintain` | `status`（`pending`/`processing`/`succeeded`/`failed`/`unconfirmed`/`cancelled_project_removed`/`deleted`）、`saved`、`entry_id`、`document_id`、`last_error`（脱敏） |
-| `recall` | 主动按自然语言检索授权记忆与图谱 | `query` +（`project_id`/`project_path` 或 `all_authorized=true`，两者互斥；可选 `queries`、`kind`、`mode`、`limit`） | 项目与/或通用记忆 `read`/`maintain` | `hits`（每条含 `document_id`、`score`、`session_id`、`source_entry_ids`、`native_kind`、`source_type`）、`graph_context`、`mode`、`degraded_to_chunks`、`partial`、`scope_errors` |
+| `recall` | L2 主动多同义词检索授权记忆与原始问答兜底 | `query` +（`project_id`/`project_path` 或 `all_authorized=true`，两者互斥；可选 `0–4` 条 `queries`、`kind`、`limit`） | 项目与/或通用记忆 `read`/`maintain` | `hits`（每条含 `document_id`、`score`、`session_id`、`source_entry_ids`、`native_kind`、`source_type`、`superseded_memory_exists`）、`partial`、`scope_errors` |
 | `health` | 查看记忆引擎状态与当前主体授权范围 | 无（`{}`） | 已注册且未退役的 Agent 身份 | `engine`（不含本机 `StorePath`）、`scopes`（项目与通用记忆列表） |
 | `read_archive` | 主动核验原始问答、工具与前后文 | `archive_id`、`entry_id`、`document_id` 或 `session_id`（按 `session_id` 时须同时提供 `project_id`/`project_path` 或 `all_authorized=true`，两者互斥） | 授权项目读取 | 分页归档记录，每次最多 10 条、载荷 32 KiB |
 
@@ -134,25 +131,25 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
    - 新建任务、补建待处理任务或恢复已取消任务时，与 Hook 共用收件箱容量。超过条数或字节数上限时，MCP 返回工具错误 `Capture inbox capacity limit reached`，事务回滚。已计入积压的失败任务原位重排，已保存的旧回执仍可补建用于查询的完成记录。
 3. **3 秒快路径（Fast-Path）**：当当前无在途模型热切换且存在有效 `active` 模型摘要时，尝试在 3 秒预算内（且为上游 context 预留 500ms 余量）连续完成：
    - `MemoryEngine.Ingest` 写入原始记录 → 在 `messages` 记下引擎条目 ID 和采集成功；
-   - `MemoryEngine.Extract` 触发记忆提炼（`capture_trace` 除外），在同一 `WriteCoordinator` 事务内原子落盘记忆（`memories`）、词法索引（`search_chunks`/`search_fts`）、图谱与回执；
+   - `MemoryEngine.Extract` 触发记忆提炼（`capture_trace` 除外），在同一 `WriteCoordinator` 事务内原子落盘记忆（`memories`）、统一词法索引（`search_chunks`/`search_fts`）与回执；
    - 在该消息行标记任务为 `succeeded`，向调用方返回 `status: "saved", saved: true`。
 4. **分层回退（零丢单、零重复调模型）**：
    - **明确 4xx 客户端拒绝**（参数非法、非 UTF-8、内容超限、权限拒绝等，不含 408/409/429）：移除该次被拒绝且仍待保存的消息并返回错误，不入重试队列。
    - **无有效模型摘要、正处模型切换、快路径超时或引擎暂时不可用**：将可安全续跑的任务置回 `pending` 并唤醒 `InboxWorker` 后台异步续跑，向调用方返回 `status: "queued", saved: false, task_id, message: "已接收，等待保存"`，宿主可按 `task_id` 轮询 `remember_status`。
    - **原文已保存，提炼结果待核对**。已提交的请求中断，或者引擎返回的覆盖集合未包含本条时，返回 `status: "unconfirmed"`、`saved: false` 和原任务 ID。调用方可用 `entry_id` 核对原文回执；同键重放仍指向原任务。
 
-### 3.2 `recall`：共享召回引擎、故障隔离与项目优先配额
+### 3.2 `recall`：L2 多同义词 RRF 融合、突发限流与项目优先配额
 
 完整实现位于 [core/gateway/mcp/recall.go](../../core/gateway/mcp/recall.go) 与 [core/gateway/recall/recall.go](../../core/gateway/recall/recall.go)：
 
-1. **严格单项目范围与模式解析**：默认 `mode` 为 `hybrid`（支持 `hybrid` / `graph` / `chunks`），`limit` 范围 `1..50`（默认 `10`）。为防止多项目授权 Agent 误混不同项目记忆，MCP `recall` 默认**严格按项目隔离（fail-closed）**：调用方必须显式传入 `project_id` / `project_path`（仅检索该授权项目，且若 Agent 具备通用记忆读权限则透明纳入通用记忆），或显式传入 `all_authorized: true` 以有意发起跨全部已授权项目的检索；两者都省略或同时传入均在 ACL 与引擎检索前返回 `-32602`（`Invalid params`）。经 `recall.ResolveScopes` 校验项目 ACL 并始终排除无权项目及受保护项目（如 `ml-user-profiles`）。
-2. 可选 `queries` 接受最多 4 条字符串（`maxItems: 4`），每条最多 512 个 Unicode 字符（`maxLength: 512`），长度在去除首尾空白前校验。超限时 MCP 返回 `-32602`，HTTP `/recall` 返回 `400`。解析时去除首尾空白、忽略空串，并按小写形式在主查询和扩展词间去重。省略 `queries` 或归一化后为空时，保持单查询的检索语义、分值和审计哈希。扩展词非空时，主查询以 `1.0`、各扩展词以 `0.6` 做加权 RRF 融合（融合分按总权重归一化到 `(0,1]`），整次请求只写一条审计事件。`score` 统一为相关度（越大越相关），引擎与网关均按降序排列；原生打分对原始问答块施加 `0.8` 证据先验（同 `stale` 的 `0.75` 先验），使同等匹配时提炼记忆优先。命中以 `source_type` 区分提炼记忆（`memory`：`native_kind` 为 `memory`/`direct`/`common`）与原始记录（`raw_qa`：`document_id` 为 `rawqa:<entry_id>`；`file`），`session_id` 与 `source_entry_ids`（来源归档条目，原始问答为自身条目）始终输出，未知时为空串与空数组。
+1. **严格单项目范围与限流**：`limit` 范围 `1..50`（默认 `10`），底层统一走 7 列加权 `search_fts` FTS5（兼容旧 `mode` 参数但不再执行图谱扩展）。为防止多项目授权 Agent 误混不同项目记忆，MCP `recall` 默认**严格按项目隔离（fail-closed）**：调用方必须显式传入 `project_id` / `project_path`（仅检索该授权项目，且若 Agent 具备通用记忆读权限则透明纳入通用记忆），或显式传入 `all_authorized: true` 以有意发起跨全部已授权项目的检索；两者都省略或同时传入均在 ACL 与引擎检索前返回 `-32602`（`Invalid params`）。经 `recall.ResolveScopes` 校验项目 ACL 并始终排除无权项目及受保护项目（如 `ml-user-profiles`）。同时，网关对 L2 `recall` 施加按 `(agent_id, scope)` 隔离的轻量突发令牌桶（`capacity=6, refill=1/10s`），防止异常循环刷爆检索。
+2. **多同义词加权 RRF 与 `raw_qa` 预留兜底**：可选 `queries` 接受最多 4 条口语/双语/符号扩展词（`maxItems: 4`），每条最多 512 个 Unicode 字符（`maxLength: 512`），长度在去除首尾空白前校验。超限时 MCP 返回 `-32602`，HTTP `/recall` 返回 `400`。解析时去除首尾空白、忽略空串，并按小写形式在主查询和扩展词间去重。省略 `queries` 或归一化后为空时，保持单查询的检索语义、分值和审计哈希。扩展词非空时，主查询以 `1.0`、各扩展词以 `0.6` 做加权 RRF 融合（融合分按总权重归一化到 `(0,1]`），整次请求只写一条审计事件。`score` 统一为相关度（越大越相关），引擎与网关均按降序排列；结果同时覆盖活跃提炼记忆（命中 `synonym_tokens` 辅列）与预留的 `raw_qa` FTS5 兜底槽位（原生打分对原始问答块施加 `0.8` 证据先验，同 `stale` 的 `0.75` 先验，使同等匹配时提炼记忆优先；命中 `raw_qa` 时附带 `superseded_memory_exists` 防毒化标记）。命中以 `source_type` 区分提炼记忆（`memory`：`native_kind` 为 `memory`/`direct`/`common`）与原始记录（`raw_qa`：`document_id` 为 `rawqa:<entry_id>`；`file`），`session_id` 与 `source_entry_ids`（来源归档条目，原始问答为自身条目）始终输出，未知时为空串与空数组。
 3. **多范围并发与故障隔离**：`recall.Execute` 以最多 4 路并发按单个查询与 `scope` 独立调用 `MemoryEngine.Search`：
    - 新建项目尚未在底层引擎初始化数据集（`ErrDatasetNotProvisioned`）时，视为健康的 0 命中，不视为故障。
    - 若所有主项目范围全部失败（或仅请求通用记忆且失败），**fail-closed 直接报错**，绝不静默降级成只返回通用记忆。
    - 若部分范围失败而其余范围成功，返回可用结果并显式标记 `partial: true` 与脱敏 `scope_errors`。
 4. **项目优先配额合并（`mergeHitsWithQuota`）**：`limit < 3` 时优先填满主项目命中；`limit >= 3` 时为通用记忆预留 `max(1, limit/5)` 配额，其余归主项目并允许空位回补，防止通用记忆挤占当前项目约定。
-5. **图谱上下文白名单过滤与显式打点**：`mergeGraphContexts` 按授权 `dataset_id` 白名单过滤并去重 `entities`、`facts`、`conflicts` 与 `session_guidance`，透出 `degraded_to_chunks` 降级标记。每次召回请求在 `memlane.sqlite3` 中记入 `channel: "explicit"` 统计与命中事件（与 Hook 自动召回和桌面端人工搜索区分；打点写入异常仅脱敏记日志，不阻塞召回响应）。
+5. **显式打点**：每次召回请求在 `memlane.sqlite3` 中记入 `channel: "explicit"` 统计与命中事件（与 Hook 自动召回和桌面端人工搜索区分；打点写入异常仅脱敏记日志，不阻塞召回响应）。
 
 ---
 

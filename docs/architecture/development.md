@@ -31,9 +31,9 @@ sh scripts/go.sh run ./cmd/memlane setup doctor --json
 
 ### 开发态运维约束
 
-- **单一日常库与重启边界**：日常运行、桌面与真机验证使用同一配置库。新库默认 `~/.memlane/library-native/memlane.sqlite3`（Unified Schema v30 统一单库）。v30 前迁移代码已退役；旧 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及非 v30 旧库只读保护，原生启动拒绝打开。修改服务源码、模型或配置时先用原配置 `dev stop`，再修改并 `dev start`。电脑重启后手动启动，开发态不注册 helper。
+- **单一日常库与重启边界**：日常运行、桌面与真机验证使用同一配置库。新库默认 `~/.memlane/library-native/memlane.sqlite3`（Unified Schema v31 统一单库，打开 v30 库时自动原子无损升级至 v31）。v30 前迁移代码已退役；旧 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及 `<v30` 旧库只读保护，原生启动拒绝打开。修改服务源码、模型或配置时先用原配置 `dev stop`，再修改并 `dev start`。电脑重启后手动启动，开发态不注册 helper。
 - **磁盘门禁与仓库钩子**：受管开发任务经 `sh scripts/devtool.sh task -- <cmd>` 执行，至少保留 `50 GiB` 可用磁盘空间（运行中低于 `55 GiB` 自动停止；独立 `.app` 安装态监控阈值为最低 `2 GiB` / 告警线 `5 GiB`）。首次提交前执行 `sh scripts/install-hooks.sh` 启用局部 `.githooks` 与仓库级提交身份守卫（不改全局 `~/.gitconfig`）。除非用户明确要求，开发阶段不执行 DMG 打包、签名、公证、更新或 helper 安装。
-- **检索调试。** Hook 快查、主动图谱查询和归档回读共用网关权限。通过 MCP `read_archive` 核对出处并查看授权会话中保存的工具轨迹。 [MCP 工具](mcp.md)
+- **检索调试。** L1 Hook 严格快查、L2 MCP `recall` 多同义词召回与 L3 `read_archive` 归档深读共用网关权限。通过 MCP `read_archive` 核对出处并查看授权会话中保存的工具轨迹。 [MCP 工具](mcp.md)
 - **调度默认值。** `InboxWorkers=4`（保留 1 个快采集槽），`CompletionMaxConcurrency=4`，`SessionExtractIdle=30m`（同会话自动问答与工具轨迹到来时滑动续期），`SessionExtractFallback=2h`（自批次首条延迟问答起最长等待），`SessionExtractBatchSize=12`（仅计自动 `capture_qa` 轮次，不计 `capture_trace`），`DatasetExtractCooldown=0`；启动时自动收口超限的历史延迟队列。默认量子为 16 轮、48 条、48 KiB，首片和续片老化阈值分别为 15 分钟、5 分钟。 [守护默认值](../../cmd/memlane/daemon.go) · [切片与调度](../../core/domain/unified_extraction.go)
 
 ## 统一门禁与静态检查
@@ -68,12 +68,11 @@ sh scripts/go.sh test ./tools/devtool/...
 
 | 关键字段 | 配置含义 |
 | --- | --- |
-| `store_root` | 持久绝对路径，持有 `.service-owner` 锁与统一单库 `memlane.sqlite3`（Unified Schema v30），新库默认 `~/.memlane/library-native`。严禁将日常库指向临时目录。 |
+| `store_root` | 持久绝对路径，持有 `.service-owner` 锁与统一单库 `memlane.sqlite3`（Unified Schema v31），新库默认 `~/.memlane/library-native`。严禁将日常库指向临时目录。 |
 | `engine` | 省略或为空时使用 `native`，显式配置 `cognee` 返回退役错误。 |
 | `gateway_url` / `project_control.url` | Go 接入网关唯一 loopback origin（默认 `http://127.0.0.1:18790`），承接单一控制面 `/api/*` 及外部契约 `/ingest`、`/recall`、`/session-end`、`/mcp` 与 `/v1/chat/completions`。 |
 | `management_token_file` / `completion_token_file` | 分别用于网关管理面与 Agent 模型代理，使用独立的 `0600` 凭据文件。 |
 | `agent_key_files` | 各接入宿主（`codex`、`antigravity`、`pi`、`traex`、`trae_cn` 等）独立主体令牌文件（`0600`），仅用于 `memlane hook` / `pi` / `/mcp` 鉴权，不共享管理面令牌。 |
-| `graph_assets` | 官方图谱 Web 静态资产目录（[`web/official-graph/dist`](../../web/official-graph/dist/)），供桌面端沙箱 `mygo.WebView` 加载。 |
 
 ## 多 Agent 与模型调试
 
@@ -92,14 +91,14 @@ sh scripts/go.sh test ./tools/devtool/...
 
 ## 纯 Go 首启与发版验证
 
-安装后的 App 与 CLI 复用同一启动路径，通过 `core/domain.ValidateStorePath` 只读校验库路径与版本（历史旧库与带 Cognee 标记的目录只读保护，拒绝打开）。通过两步首装向导（`app/settings/onboarding.go`）或 `start --json` 创建或打开原生统一单库 `memlane.sqlite3`（Unified Schema v30），以 `doctor --json` 和 `/api/health` 核对网关与引擎状态。产品运行时零 Python、Cognee、uv、venv。
+安装后的 App 与 CLI 复用同一启动路径，通过 `core/domain.ValidateStorePath` 只读校验库路径与版本（历史旧库与带 Cognee 标记的目录只读保护，拒绝打开）。通过两步首装向导（`app/settings/onboarding.go`）或 `start --json` 创建或打开原生统一单库 `memlane.sqlite3`（Unified Schema v31，打开 v30 库自动原子无损升级），以 `doctor --json` 和 `/api/health` 核对网关与引擎状态。产品运行时零 Python、Cognee、uv、venv。
 
-Stage 2 发版入口为 `sh scripts/devtool.sh build-release`，官网物料入口为 `sh scripts/devtool.sh prepare-release-site`。[发版构建](../../tools/devtool/build_release.go)校验 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、`web/official-graph/dist` SHA-256 清单、Info.plist 与 codesign，运行随包 CLI 的 `verify_packaged_cli_doctor`（`doctor --json`）及 Level 0 `TestReleaseContractSmoke`，并复核 DMG 与 `SHA256SUMS.txt`。发行包已移除 Cognee/Python 及首装归档，原 `--check-first-store-resources` Python 探针已退役。官网物料实现见 [prepare_release_site.go](../../tools/devtool/prepare_release_site.go)。完整发版要求见[首装发版门禁](../engineering/workflow.md#首装发版门禁)。
+Stage 2 发版入口为 `sh scripts/devtool.sh build-release`，官网物料入口为 `sh scripts/devtool.sh prepare-release-site`。[发版构建](../../tools/devtool/build_release.go)校验 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、Info.plist 与 codesign，运行随包 CLI 的 `verify_packaged_cli_doctor`（`doctor --json`）及 Level 0 `TestReleaseContractSmoke`，并复核 DMG 与 `SHA256SUMS.txt`。发行包已移除 Cognee/Python、图谱 Web 资源及首装归档，原 `--check-first-store-resources` Python 探针已退役。官网物料实现见 [prepare_release_site.go](../../tools/devtool/prepare_release_site.go)。完整发版要求见[首装发版门禁](../engineering/workflow.md#首装发版门禁)。
 
-## v30 单库与记忆生命周期
+## v31 单库与记忆生命周期
 
-统一单库 `memlane.sqlite3` 直接采用 Unified Schema v30（`PRAGMA user_version = 30`）。v30 前的在线与离线迁移代码已退役；历史 Cognee 库（`~/.memlane/library`、`.local/daily/official-store` 及带 Cognee 标记的目录）与非 v30 旧库保持只读保护，启动时拒绝打开。
+统一单库 `memlane.sqlite3` 采用 Unified Schema v31（`PRAGMA user_version = 31`；9 张窄业务表 + 1 张统一 `search_fts` FTS5 虚表，打开既有 v30 单库时自动原子无损升级至 v31）。v30 前的在线与离线迁移代码已退役；历史 Cognee 库（`~/.memlane/library`、`.local/daily/official-store` 及带 Cognee 标记的目录）与 `<v30` 旧库保持只读保护，启动时拒绝打开。
 
-v30 网关启动后每五分钟检查一次项目所绑定 Git 工作树的 `HEAD`。项目别名需要解析到同一工作树。锚点的相对文件在提交中修改或删除后，记忆仍可检索，分数乘以 `0.75`。
+v31 网关启动后每五分钟检查一次项目所绑定 Git 工作树的 `HEAD`。项目别名需要解析到同一工作树。锚点的相对文件在提交中修改或删除后，记忆仍可检索，分数乘以 `0.75`。
 
-桌面管理令牌可调用 `GET /api/projects/{id}/forgotten` 获取遗忘盒子分页列表，并通过 `GET /api/projects/{id}/forgotten/{memory_id}` 只读获取单条已遗忘记忆的完整正文、生效日期与替代关系（`superseded_by_id` / `superseded_by_title`，单条正文超过 1 MiB 返回 `413 content_too_large`，非 `superseded` 或跨项目记忆返回 `404 not_found`）。桌面端当前仅开放遗忘盒子的只读查阅入口；后端 `POST /api/projects/{id}/forgotten/{memory_id}/restore` 保持休眠保留（调用时会压平项目内替代链，将冲突中的 `active` 和 `stale` 继任者一并放回遗忘盒子，并在同一次提交内同步召回计数、图谱证据和快查索引）。
+桌面管理令牌可调用 `GET /api/projects/{id}/forgotten` 获取遗忘盒子分页列表，并通过 `GET /api/projects/{id}/forgotten/{memory_id}` 只读获取单条已遗忘记忆的完整正文、生效日期与替代关系（`superseded_by_id` / `superseded_by_title`，单条正文超过 1 MiB 返回 `413 content_too_large`，非 `superseded` 或跨项目记忆返回 `404 not_found`）。桌面端当前仅开放遗忘盒子的只读查阅入口；后端 `POST /api/projects/{id}/forgotten/{memory_id}/restore` 保持休眠保留（调用时会压平项目内替代链，将冲突中的 `active` 和 `stale` 继任者一并放回遗忘盒子，并在同一次提交内同步召回计数与统一 `search_fts` 索引）。

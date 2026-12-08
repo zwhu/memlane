@@ -7,7 +7,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 ## 1. 硬红线（不可违背）
 
 - **单向分层与零 Python**：`kit/*` 零业务、`core/*` 无 UI、`core/engine` 与 `core/domain` 解耦、`tools/devtool/` 仅用 Go 标准库、全仓禁新增 `.py`（`arch_guard_test.go` + `DG005`/`DG006` 机械拦截）。
-- **单一日常库与历史库保护**：日常运行、UI 与真机验收共用运行配置中的同一原生单库（默认 `~/.memlane/library-native/memlane.sqlite3`，Unified Schema v30，11 张窄业务表 + 1 张统一 `search_fts` FTS5，0 视图 / 0 触发器）。旧 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及非 v30 旧库只读保护，原生启动拒绝打开（v30 前在线/离线迁移代码已退役）。
+- **单一日常库与历史库保护**：日常运行、UI 与真机验收共用运行配置中的同一原生单库（默认 `~/.memlane/library-native/memlane.sqlite3`，Unified Schema v31，9 张窄业务表 + 1 张统一 `search_fts` FTS5，0 视图 / 0 触发器；打开 v30 库时自动原子无损升级至 v31）。旧 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及 `<v30` 旧库只读保护，原生启动拒绝打开（v30 前在线/离线迁移代码已退役）。
 - **磁盘门禁与 `build/` 保护**：受管任务经 `sh scripts/devtool.sh task -- <cmd>` 至少保留 `50 GiB`（运行中低于 `55 GiB` 自动停止；独立 `.app` 阈值 `2 GiB` / 告警 `5 GiB`）。**禁止清空 `build/`**（`disk-space` 依赖 `build/disk-cleanup/`；清理旧运行包前须核对运行中 daemon/helper 依赖，未知则保留，见 [11-11 事故](docs/engineering/runtime-package-cleanup-incident-20261111.md)）。
 - **隐私、发版与提交身份**：运行配置、凭据与真实库留在 `.local/`，严禁提交；除非用户明确要求，不构建 DMG 或执行签名、公证、更新与 helper 安装。提交身份固定为 `zwhu <331946763@qq.com>`（仅写仓库配置，不改全局 `~/.gitconfig`），新工作区首次提交前执行 `sh scripts/install-hooks.sh`。
 - **过程产物与正式文档隔离**：临时草稿、截图、录屏与验收日志一律放 `docs/process/`（本地忽略），临时 `.app`/二进制走 `$TMPDIR` 并退出清理；正式 `docs/` 严禁引用 `docs/process/`（`ML018` 拦截）。正式文档坚持「无 `docs/archive/`、唯一事实源、淘汰即 `git rm`、变更必同步」。
@@ -18,7 +18,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 
 | 目录 | 语言 | 职责 | 模块护栏 |
 | --- | --- | --- | --- |
-| `app/` | Go | MyGo 原生桌面端（根包承载主窗口、托盘、总览/阅读/全局搜索/图谱页面 + 无环子包 `shell/`、`settings/`（含两步首装向导 `settings/onboarding.go`）与传输包 `api/`，不落盘正文副本） | [app/AGENTS.md](app/AGENTS.md) |
+| `app/` | Go | MyGo 原生桌面端（根包承载主窗口、托盘、总览/阅读/全局搜索页面，项目页四标签「记忆｜原始记录｜遗忘盒子｜管理」+ 无环子包 `shell/`、`settings/`（含两步首装向导 `settings/onboarding.go`）与传输包 `api/`，不落盘正文副本） | [app/AGENTS.md](app/AGENTS.md) |
 | `core/` | Go | 业务核心：`domain/`（统一 `ValidateStorePath`）、`gateway/`（单一 `/api/*` 控制面，含 `eventbus/`、`tracepolicy/`、`recall/`、`mcp/`、`completion/`、`agentauth/`）、`engine/`（含 `native`）、`hooks/`（含 `assets/pi/` 与 `assets/skills/`）、`profiles/`（含 `prompts/`） | [core/AGENTS.md](core/AGENTS.md) |
 | `kit/` | Go | 零业务通用底座：`agents/`（含 `bridge/`）、`daemon/`（单进程守护）、`ui/` | [kit/AGENTS.md](kit/AGENTS.md) |
 | `internal/` | Go | 运行编排：`bootstrap/`、`setupcli/`、`controlplane/`、`runtimeassets/`、`updates/` | — |
@@ -26,7 +26,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 | `assets/` | 静态 / Go | 品牌图标（`branding/`，就近 `//go:embed`） | — |
 | `tools/devtool/` | Go（仅标准库） | 门禁、磁盘守卫、发版、官网物料准备与全仓架构/Lint 守卫测试（`arch_guard_test.go`、`lint_gate_test.go`） | — |
 | `scripts/` | POSIX sh | 薄入口包装器：`bootstrap.sh`、`devtool.sh`、`go.sh`、`install-hooks.sh` | — |
-| `web/` | TS / JS / 静态 | `official-graph/` 沙箱图谱 WebView（无凭据无直连网络，就近 `//go:embed`）与 `website/` 静态官网 | — |
+| `web/` | 静态 | `website/` 静态官网 | — |
 
 ## 3. 高频命令
 

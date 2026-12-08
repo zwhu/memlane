@@ -4,7 +4,7 @@
 
 ## 工具状态、留存和慢查
 
-工具结果状态记录在 `content.status`。宿主明确失败优先，随后采用可信的结构化 shell 退出码，再采用宿主明确成功。确认直接执行 `grep`、`rg` 或 `diff` 时，退出码 1 按无匹配或存在差异处理。Codex 的 Bash、`exec_command`、shell 若只返回 stdout，状态为 `unknown`，正文中的失败词和伪退出码不参与判断。统一单库 v30 不建立文件读取派生索引，既有读取 Trace 仍可按权限回读。 [状态判定](../../core/hooks/trace_outcome.go)
+工具结果状态记录在 `content.status`。宿主明确失败优先，随后采用可信的结构化 shell 退出码，再采用宿主明确成功。确认直接执行 `grep`、`rg` 或 `diff` 时，退出码 1 按无匹配或存在差异处理。Codex 的 Bash、`exec_command`、shell 若只返回 stdout，状态为 `unknown`，正文中的失败词和伪退出码不参与判断。统一单库 v31 不建立文件读取派生索引，既有读取 Trace 仍可按权限经 L3 `read_archive` 回读。 [状态判定](../../core/hooks/trace_outcome.go)
 
 Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权限和内容验证后再次过滤自动请求，覆盖 Pi 和旧客户端。手动采集与 MCP `remember` 仍可显式保存这些工具材料。
 
@@ -82,7 +82,7 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 
 #### 1. 一条汇总记录代表什么
 
-在统一单库 v30 中，归档会话汇总由独立物理表 `sessions` 承载，消息原文与采集/提炼状态保存在 `messages`（历史 v24–v29 曾存于 `conversation` 表的 `archive_session` 记录类型）。数据集用 `CatalogIdentityKey` 统一合法 UUID 的历史拼写，其他标识保持原值。消息行是重建依据，问答和工具正文只保存在消息行。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [身份规范化](../../core/domain/registry.go)
+在统一单库 v31 中，归档会话汇总由独立物理表 `sessions` 承载，消息原文与采集/提炼状态保存在 `messages`（历史 v24–v29 曾存于 `conversation` 表的 `archive_session` 记录类型）。数据集用 `CatalogIdentityKey` 统一合法 UUID 的历史拼写，其他标识保持原值。消息行是重建依据，问答和工具正文只保存在消息行。[单库 v31 DDL](../../core/domain/unified_schema.sql) · [身份规范化](../../core/domain/registry.go)
 
 | 汇总内容 | 取值与用途 |
 | --- | --- |
@@ -115,7 +115,7 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 
 #### 4. 从 v23 日常库切换
 
-1. **演练结构升级（历史 v24 记录；v30 前迁移已退役）。** 早期 v23→v24 曾在事务内重建 `conversation` 表与依赖索引、视图和触发器并校验版本；当前 Unified v30 单库已将 `sessions` 与 `messages` 拆分为独立窄表（0 视图 / 0 触发器），由 [单库打开守卫](../../core/domain/unified_store.go) 校验版本。[SQLite 的表结构迁移流程](https://www.sqlite.org/lang_altertable.html#making_other_kinds_of_table_schema_changes)
+1. **演练结构升级（历史 v24 记录；v30 前迁移已退役）。** 早期 v23→v24 曾在事务内重建 `conversation` 表与依赖索引、视图和触发器并校验版本；当前 Unified v31 单库已将 `sessions` 与 `messages` 拆分为独立窄表（0 视图 / 0 触发器，且支持从 v30 无损自动升级），由 [单库打开守卫](../../core/domain/unified_store.go) 校验版本。[SQLite 的表结构迁移流程](https://www.sqlite.org/lang_altertable.html#making_other_kinds_of_table_schema_changes)
 2. **原子回填。** v24 在改表的同一个 SQLite 写事务中从原消息生成汇总，装好增量维护触发器，最后发布版本。其他连接只能看到完整的 v23 或 v24。进程中断后，SQLite 回滚整次迁移，重启从头回填。获取写锁前已提交的归档参与回填，之后提交的归档由触发器维护。这个实现适合当前日常库规模。若单次写锁时间超出可用停服窗口，再拆分为带游标、可续跑的后台回填。
 3. **用完整响应核对两种读法。** 候选和旧版从同一快照分别运行，逐字段比较跨项目列表、分页、预览、详情和搜索。网关默认用汇总，设置 `MEMLANE_RAW_SESSIONS_FROM_MESSAGES=1` 后重启会切回按消息聚合的读法。两种读取模式共用同一套写入逻辑，消息和汇总在同一事务内提交。
 4. **可恢复地回退。** 升级前验证备份可读并保存版本。读结果异常时在兼容新结构的网关内切回旧查询，原文和新写入继续保留。v23 程序会拒绝更高版本库。需要回退二进制时，先保全升级后的新增记录，只有在可完整回放新增归档、删除及授权变更并通过对账时才恢复旧版备份，否则继续用兼容新结构的旧查询，向前修复。旧查询保留到迁移和日常验收通过，之后只保留按原文重建、对账所需的代码。
@@ -143,7 +143,7 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 
 ### v24 迁移演练与已知边界（历史基准）
 
-2026-12-02，从 v23 日常库冻结快照升级。原记录逐列对账，保留 44,595 条原会话记录及行号，新增 209 条汇总。外键与 SQLite 完整性检查通过。在写入 WAL 时强制终止升级，重新查询得到原 v23 数据，随后重新打开可完成升级。现行单库 v30 结构见 [单库 v30 DDL](../../core/domain/unified_schema.sql)。
+2026-12-02，从 v23 日常库冻结快照升级。原记录逐列对账，保留 44,595 条原会话记录及行号，新增 209 条汇总。外键与 SQLite 完整性检查通过。在写入 WAL 时强制终止升级，重新查询得到原 v23 数据，随后重新打开可完成升级。现行单库 v31 结构见 [单库 v31 DDL](../../core/domain/unified_schema.sql)。
 
 这份快照首次打开并完成升级用时 3.95 秒，再打开为 20 ms。主库文件从 228.71 MiB 增至 344.96 MiB，其中约 153 MiB 是 SQLite 可复用的空闲页。每 10 ms 采样，WAL 最大 180.85 MiB，主库和 WAL 合计额外占用的最高观测值为 297.10 MiB。按全库规模计算迁移空间，升级前备份另占空间。批量清除 3,771 条消息的专项测试中，在第 1,000 条注入失败可同时恢复原文与汇总，同名的另一位用户始终可读。[原文清除与回执](../../core/domain/capture_archive_delete.go)
 

@@ -29,12 +29,11 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 ## 核心特性
 
-- **跨 Agent 共享项目记忆**：在一个 Agent 里确认的约定，换一个 Agent 也能在需要时找到。
-- **可追溯的出处**：每条记忆都保留记忆点和来源日期，可以回到当时的问答与工具操作，看懂约定为什么存在。
-- **用已有的 Agent 额度提炼**：可直接借用本机已登录 Agent 的模型（Coding Plan 或订阅额度）整理记忆，无需另购 API；也支持直连 LLM Provider 或本地 Ollama。
-- **本地优先单库存储**：原始会话、记忆条目、统一 FTS5 索引与知识图谱全部保存在本机单一 SQLite 库（Unified Schema v30）。
+- **会话即资产，三层高效检索**：低占用、低 token 开销的跨 Agent 检索链路——L1 首轮 Hook 严格 FTS5 快查（普通编码轮次 0-token 静默，命中附 `[mem:<id> | session:<session_id> | date:<effective_date>]` 溯源）、L2 MCP `recall` 多同义词加权 RRF 召回（含活跃记忆 + 预留 `raw_qa` 兜底）、L3 MCP `read_archive` 项目隔离会话深读。
+- **离线零图谱提炼与自动换版**：可借用本机已登录 Agent 的模型额度（或直连 LLM Provider / 本地 Ollama）离线单趟提炼高价值经验，通过 Rejecter-Gate 过滤低价值噪音，并基于全证据三路裁决自动淘汰过时记忆（历史正文保留在「遗忘盒子」）。
+- **本地优先单库存储**：原始会话、提炼记忆与统一 7 列 FTS5 索引全部保存在本机单一 SQLite 库（Unified Schema v31，9 张窄业务表 + 1 张 `search_fts` FTS5 虚表，打开 v30 库自动原子无损升级）。
 - **按项目授权与严格隔离**：Agent 接入本机不等于获得项目权限，每个项目单独授权，支持 linked git worktree 自动归属主仓；通用记忆与用户画像分开保存。
-- **原生 macOS 客户端**：总览、项目记忆、原始记录、遗忘盒子、通用记忆、用户画像、知识图谱和 `⌘K` 全局搜索，支持浅色与深色外观。
+- **原生 macOS 客户端**：总览、项目四标签（记忆｜原始记录｜遗忘盒子｜管理）、通用记忆、用户画像和 `⌘K` 全局搜索，支持浅色与深色外观。
 
 ## 支持的 Agent
 
@@ -64,19 +63,19 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 - **单一 Go 二进制（`cmd/memlane`）**：统一承载 `app`（基于 [MyGo](https://github.com/egoist/mygo) 的原生 macOS 桌面端，只通过本地回环接口读取数据、不缓存正文副本）、`daemon`（本地接入网关、Agent 模型代理与进程守护）、`hook`（宿主事件无状态转发）、`mcp`（stdio MCP 桥接）、`setup`（自举诊断 CLI）与 `dev`（本地开发运维），底层按零业务通用底座（`kit/*`）、领域与网关（`core/*`）、桌面根包与无环子包（`app/`）分层隔离。
 - **方案 C 宿主接入**：核心宿主统一经 `memlane hook` 转发事件（`pi` 保留极薄无状态扩展 `core/hooks/assets/pi/`），长尾宿主接入网关原生标准 `/mcp`；项目 ACL、两层流转（`Capture → Memory`）与召回合并 100% 收归 Go 网关。
-- **内嵌原生记忆引擎（`core/engine/native`）**：在守护进程内实现 `MemoryEngine` 六组原语，与领域层共享同一原生单库 `memlane.sqlite3`（Unified Schema v30：11 张窄业务表 + 统一 `search_fts` FTS5 虚表），持久化原始会话、提炼记忆、来源短语索引与知识图谱。
+- **内嵌原生记忆引擎（`core/engine/native`）**：在守护进程内实现 `MemoryEngine` 五组原语，与领域层共享同一原生单库 `memlane.sqlite3`（Unified Schema v31：9 张窄业务表 + 统一 `search_fts` FTS5 虚表），持久化原始会话、零图谱提炼记忆与 7 列加权词法索引（含口语同义词列 `synonym_tokens` 与轨迹增强 `qa` 块）。
 
 详细设计见 [架构总览](docs/architecture/overview.md) 与 [架构边界契约](docs/architecture/boundaries.md)。
 
 ## 隐私与数据
 
-- 记忆正文、FTS5 索引与图谱都保存在本机，不上传到 Memlane 的任何服务器（Memlane 本身没有云端服务）。
+- 记忆正文与 FTS5 索引都保存在本机，不上传到 Memlane 的任何服务器（Memlane 本身没有云端服务）。
 - 提炼记忆时，相关对话内容会发送给**你选择的**模型：本机 Agent 的模型代理、你配置的 LLM Provider，或本地 Ollama。
 - 「检查更新」会访问 GitHub Releases。
 
 ## 从源码构建
 
-Phase C Stage 2 已删除全部 16 个 Python 文件，全仓 **0 个 `.py` 文件**。工程命令由仅依赖 Go 标准库的 [`tools/devtool/`](tools/devtool/) 与薄 POSIX sh 包装器驱动。非 Go 功能代码位于 [pi TypeScript 扩展](core/hooks/assets/pi/)、[沙箱图谱 WebView](web/official-graph/) 与 [静态官网](web/website/)。
+Phase C Stage 2 已删除全部 16 个 Python 文件，全仓 **0 个 `.py` 文件**。工程命令由仅依赖 Go 标准库的 [`tools/devtool/`](tools/devtool/) 与薄 POSIX sh 包装器驱动。非 Go 功能代码仅位于 [pi TypeScript 扩展](core/hooks/assets/pi/) 与 [静态官网](web/website/)。
 
 ```sh
 sh scripts/bootstrap.sh

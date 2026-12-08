@@ -11,7 +11,7 @@
 - **基线与锚点**：`SLICE_BASE_REF=<sha>` | `R1_BASE_REF=<sha>` | `R1_END_REF=<sha>`
 - **改动文件分层清单**：
   - **A 类（生产核心代码，含 `tools/devtool/**/*.go` 中的生产代码、`scripts/devtool.sh`、`lint_gate_test.go`、`arch_guard_test.go`）**：`<files>`
-  - **B 类（测试与验收脚手架，含常规 `*_test.go`、`web/official-graph/verify.mjs`）**：`<files>`
+  - **B 类（测试与验收脚手架，含常规 `*_test.go`、`scripts/test_*.mjs`）**：`<files>`
   - **C 类（文档与规范）**：`<files>`
 - **开审前定向门禁与 `diff_guard` 回执**：`sh scripts/devtool.sh check --changed [--lock ... --allow ...]`（退出码 `0`、耗时 `<Ns>`；此阶段不跑全量；将 `diff_guard` 吐出的新增防御/兜底/豁免/跨层 `import` 关注清单贴入 R1 指令）
 

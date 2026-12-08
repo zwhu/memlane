@@ -6,20 +6,23 @@ Memlane 积累项目记忆，并供获准的 Agent 使用。这里约定系统�
 
 ### 一、系统三组件与代码分层（唯一名称）
 
-**记忆引擎（原生 Go 引擎）** 由 `core/engine/native` 在守护进程内实现 `MemoryEngine` 六组原语。`memory.sqlite3` 持久化文档、分块、FTS5、实体、边与冲突，工具补图通过独立的 `tool_graph_*` 水位分批处理。治理、项目登记、ACL、采集、目录和回执由 `core/domain` 存入 `memlane.sqlite3`。
-_Avoid_: Cognee 引擎、Cognee 记忆服务（状态列表与服务详情统一称为「记忆引擎（原生 Go 引擎）」）。
+**记忆引擎（原生 Go 引擎）** 由 `core/engine/native` 在守护进程内实现 `MemoryEngine` 五组原语（`Health`/`Ingest`/`Extract`/`Search`/`GetItem+DeleteItem`），经 `SQLiteHandles` 与 `core/domain` 共享同一原生单库 `memlane.sqlite3`（Unified Schema v31：9 张窄业务表 + 1 张统一 `search_fts` FTS5 虚表，0 视图 / 0 触发器，无知识图谱、无向量 RAG），承担零图谱单趟提炼（Rejecter-Gate 拒收低价值噪音 + 全证据三路裁决换版）与统一 7 列加权 FTS5 词法检索。
+_Avoid_: Cognee 引擎、Cognee 记忆服务、知识图谱引擎（状态列表与服务详情统一称为「记忆引擎（原生 Go 引擎）」）。
 
-**接入网关**：由 Go 单二进制 `cmd/memlane daemon` 承载的本地控制面与宿主入口（`core/gateway`），暴露 `/api/*`（兼容 `/v1/*`）、`/ingest`、`/recall`、`/mcp`，并由单点独占写入的私有 SQLite（`memlane.sqlite3`，`core/domain`）维护项目注册表、主体 ACL、获准采集的会话原文、投递回执、溯源日期、召回打点与目录投影。
+**接入网关**：由 Go 单二进制 `cmd/memlane daemon` 承载的本地控制面与宿主入口（`core/gateway`），暴露 `/api/*`、`/ingest`、`/recall`、`/session-end`、`/mcp`，并由单点独占写入的私有 SQLite（`memlane.sqlite3`，`core/domain`）维护项目注册表、主体 ACL、获准采集的会话原文、投递回执、溯源日期、召回打点与目录投影。
 _Avoid_: 控制面、控制面服务、记忆网关、服务网关
 
 **Agent 模型代理**：在选择使用已连接 Coding Agent（不填 API Key）时，将记忆提炼等模型请求转发给本机 Agent 执行的本地 OpenAI 兼容代理服务（`core/gateway/completion` + `kit/agents/bridge`）；直连 Provider / Ollama 时不经过该代理。
 _Avoid_: Agent 整理通道、整理通道、模型通道、补全端点、补全桥
 
-**单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（六个无环页面包及 `app/api`）、最小非 Go 区（`core/hooks/assets/pi/` 无状态 TypeScript 扩展和 `web/official-graph/` 沙箱 JS/TS 图谱，以及 `web/website/` 静态官网）。全仓 `0` 个 `.py` 文件，工程命令由仅用标准库的独立 Go 工具 `tools/devtool/` 与薄 POSIX sh 包装器驱动。产品运行时零 Python、Cognee、uv、venv。
+**单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（桌面根包、无环子包 `shell`/`settings` 及 `app/api`，项目页四标签「记忆｜原始记录｜遗忘盒子｜管理」）、最小非 Go 区（`core/hooks/assets/pi/` 无状态 TypeScript 扩展与 `web/website/` 静态官网）。全仓 `0` 个 `.py` 文件，工程命令由仅用标准库的独立 Go 工具 `tools/devtool/` 与薄 POSIX sh 包装器驱动。产品运行时零 Python、Cognee、uv、venv。
 
-**原生日常库**默认位于 `~/.memlane/library-native`，包含 Domain v29 四表治理库 `memlane.sqlite3` 与 Native v7 记忆库 `memory.sqlite3`。Domain v26 增加调度诊断字段，v28 回填历史显式归档，v29 移除 `file_read` 派生索引并保留原始工具轨迹。Native v4 退役静态代码图谱，v5 索引核验后的来源短语，v6 退役向量检索，v7 增加会话提炼暂存。两库使用 `0600` 和 WAL，历史 `~/.memlane/library` 与带 Cognee 标记的库只读保护。
+**原生日常库**默认位于 `~/.memlane/library-native/memlane.sqlite3`（Unified Schema v31：9 张窄业务表 + 1 张统一 `search_fts` FTS5 虚表，0 视图 / 0 触发器；打开 v30 单库时自动原子无损升级至 v31）。单库使用 `0600` 与 WAL，历史 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的库及 `<v30` 旧库只读保护，启动拒绝打开。
 
-**图谱词法召回**使用 `graph_fts` 从 `graph_lexical` 的实体或关系文本选种。混合检索还可从 FTS5 命中文档经 `edge_sources` 展开一跳，找回其他文档提供的证据。
+**三层会话检索（L1 / L2 / L3）**：Memlane 以「会话即资产」为核心定位，按「低占用、低 token 开销、跨 Agent 高效检索」分层协作：
+- **L1 被动快查（Hook）**：首轮有效提问触发严格 FTS5 词法探针（`StrictHookRelevance`，7 列加权 BM25 `10.0/5.0/8.0/3.0/6.0/3.0/0.8` 与强项目锚点门控），命中附 `[mem:<id> | session:<session_id> | date:<effective_date>]` 溯源；0 命中历史追问仅在双门控下输出 `<25` token 的 L2 提示；普通编码轮次 0-token 静默。
+- **L2 主动多同义词召回（MCP `recall` / Pi 工具）**：主 `query` + 可选 `0–4` 条口语/双语/符号扩展 `queries` 经加权 RRF 融合检索活跃记忆（含 `synonym_tokens` 辅列）与预留的 `raw_qa` FTS5 兜底槽位（附 `superseded_memory_exists` 防毒化标记），受按 `(agent_id, scope)` 计数的轻量突发令牌桶（`capacity=6, refill=1/10s`）保护。
+- **L3 会话深读（MCP `read_archive` / Pi 工具）**：按 L1/L2 返回的 `session_id` / `entry_ids` 执行项目隔离的参数化会话/轮次原文查证。
 
 ### 二、两层记忆内容与「采集 → 提炼」链路
 
@@ -31,7 +34,7 @@ _Avoid_: 面向用户的「通用知识」「搜索知识」「整理知识」�
 **自动采集**：从已授权 Coding Agent 会话与工作区实时接收新材料（对话、工具轨迹、文档）并按授权落盘并记录投递策略的动作与开关。统一词族：自动采集、消息与采集状态、采集状态、采集规则、待采集、等待采集、开始采集、恢复采集、采集受阻、采集异常；表单参数落盘仍使用「保存 / 已保存 / 保存草稿」。
 _Avoid_: 自动保存、后台保存、等待保存、保存受阻（避免与「保存配置」混淆）
 
-**记忆提炼**：大模型（经 Agent 模型代理或直连模型 API）从已采集原始记录中抽取结构化记忆条目与关系图谱的动作。统一词族：记忆提炼、提炼方式、提炼来源、提炼与记忆策略、待提炼、等待提炼、提炼异常、提炼进度。
+**记忆提炼**：大模型（经 Agent 模型代理或直连模型 API）通过单趟零图谱提示词（`coding_distill.txt` / `document_distill.txt`）与 Rejecter-Gate 规则从已采集原始记录中抽取高信噪比结构化记忆条目与口语检索词（`search_terms` → `synonym_tokens`）的动作，并经全证据三路裁决完成去重与换版。统一词族：记忆提炼、提炼方式、提炼来源、提炼与记忆策略、工具轨迹提炼（`tool_evidence`）、待提炼、等待提炼、提炼异常、提炼进度。
 _Avoid_: 记忆处理、记忆整理、整理记忆、待整理、整理异常、处理方式、处理来源（「整理」语义保留给未来记忆去重与合并）
 
 **已采集记录（Capture / 已保存记忆）**：Memlane 已取得持久化成功回执的原始记录或记忆条目，属于明确的项目或通用范围。采集完成不等于已完成索引，也不等于原始记录已经提炼为记忆条目。

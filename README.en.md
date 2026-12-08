@@ -32,12 +32,11 @@ Memlane keeps that project knowledge on your own Mac, lets every connected agent
 
 ## Features
 
-- **Shared memory across agents** — a convention confirmed in one agent can be recalled by another.
-- **Traceable provenance** — every memory keeps its key points and source date, and links back to the original Q&A and tool calls.
-- **Distill with the agents you already pay for** — reuse the model of a locally signed-in agent (its coding plan or subscription) to distill memories, with no extra API key; direct LLM providers and local Ollama are also supported.
-- **Local-first single SQLite store** — archived sessions, distilled memories, the unified FTS5 index, and the knowledge graph all live in a single local database (Unified Schema v30).
+- **Conversations as assets — 3-layer session retrieval** — minimal footprint, low token overhead, high cross-agent recall: L1 first-turn strict FTS5 hook probe (0-token silence on ordinary turns, provenance `[mem:<id> | session:<session_id> | date:<effective_date>]`), L2 active MCP `recall` with multi-synonym weighted RRF fusion over distilled memories + reserved `raw_qa` fallback, and L3 project-isolated MCP `read_archive` deep session inspection.
+- **Offline zero-graph distillation & expiration** — reuse the model of a locally signed-in agent (or direct LLM provider / local Ollama) for single-pass lesson distillation with Rejecter-Gate noise filtering and full-evidence 3-way adjudication that cleanly supersedes outdated memories (preserving history in the Forgotten Box).
+- **Local-first single SQLite store** — archived sessions, distilled memories, and the unified 7-column FTS5 index all live in a single local database (Unified Schema v31: 9 narrow business tables + 1 unified `search_fts` FTS5, with lossless auto-upgrade from v30 on open).
 - **Per-project authorization & isolation** — connecting an agent to your Mac does not grant project access; each project is authorized separately with automatic linked git worktree mapping, while general memory and user profiles are stored independently.
-- **Native macOS app** — overview, project memory, raw records, forgotten box, general memory, user profiles, knowledge graph, and global `⌘K` search, in both light and dark appearance.
+- **Native macOS app** — overview, project tabs (Memory | Raw Records | Forgotten Box | Manage), general memory, user profiles, and global `⌘K` search, in both light and dark appearance.
 
 ## Supported agents
 
@@ -67,19 +66,19 @@ See the [beta installation guide](docs/product/beta-install-guide.md) (Chinese) 
 
 - **Single Go binary (`cmd/memlane`)** — unifies `app` (native macOS client built with [MyGo](https://github.com/egoist/mygo), reading exclusively over loopback APIs with no local body cache), `daemon` (loopback access gateway, agent model bridge, and process supervisor), `hook` (stateless host event forwarder), `mcp` (stdio MCP bridge), `setup` (zero-skill Setup CLI), and `dev` (local dev lifecycle), structured cleanly into business-free `kit/*`, domain/gateway `core/*`, and desktop UI `app/`.
 - **Option C host integration** — core hosts forward events via `memlane hook` (`pi` keeps a thin stateless extension under `core/hooks/assets/pi/`), and long-tail hosts connect via the gateway's native `/mcp` endpoint; project ACLs, the 2-layer `Capture → Memory` pipeline, and recall merging all live in the Go gateway.
-- **Embedded native memory engine (`core/engine/native`)** — runs inside the daemon and implements the six `MemoryEngine` primitives, sharing a single native SQLite store (`memlane.sqlite3`, Unified Schema v30: 11 narrow tables + unified `search_fts` FTS5) with the domain layer for sessions, memories, source-phrase indexes, and knowledge graphs.
+- **Embedded native memory engine (`core/engine/native`)** — runs inside the daemon and implements the five `MemoryEngine` primitives, sharing a single native SQLite store (`memlane.sqlite3`, Unified Schema v31: 9 narrow tables + unified 7-column `search_fts` FTS5) with the domain layer for sessions, zero-graph distilled memories, colloquial `synonym_tokens`, and trace-enriched `qa` chunks.
 
 See the [architecture overview](docs/architecture/overview.md) and [architecture boundaries](docs/architecture/boundaries.md) (Chinese) for details.
 
 ## Privacy
 
-- Memory content, FTS5 indexes, and graphs are stored locally. Memlane has no cloud service and uploads nothing to its own servers.
+- Memory content and FTS5 indexes are stored locally. Memlane has no cloud service and uploads nothing to its own servers.
 - When distilling memories, relevant conversation content is sent to **the model you choose**: a local agent's model bridge, an LLM provider you configure, or local Ollama.
 - **Check for Updates** contacts GitHub Releases.
 
 ## Building from source
 
-Phase C Stage 2 removed all 16 Python files. The repository has **zero `.py` files**. Engineering commands use the Go standard library in [`tools/devtool/`](tools/devtool/) and thin POSIX shell wrappers. Non-Go feature code lives in the [pi TypeScript extension](core/hooks/assets/pi/), [sandboxed graph WebView](web/official-graph/), and [static website](web/website/).
+Phase C Stage 2 removed all 16 Python files. The repository has **zero `.py` files**. Engineering commands use the Go standard library in [`tools/devtool/`](tools/devtool/) and thin POSIX shell wrappers. Non-Go feature code lives only in the [pi TypeScript extension](core/hooks/assets/pi/) and [static website](web/website/).
 
 ```sh
 sh scripts/bootstrap.sh

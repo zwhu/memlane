@@ -6,20 +6,21 @@
 
 ## 统一单库与原生记忆引擎
 
-- [x] **Unified Schema v30 单库收口（`memlane.sqlite3`）**：合并原双 SQLite 库与四表 STI 为统一单库，含 11 张窄业务表 + 1 张统一 `search_fts` FTS5 虚表（0 视图 / 0 触发器），由 `WriteCoordinator` 与 `core/engine.SQLiteHandles` 共享事务与读写池。v30 前在线/离线迁移代码已退役；全仓零向量 RAG、零 `modernc.org/sqlite/vec` 依赖、零静态代码图谱。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [单库打开守卫](../../core/domain/unified_store.go) · [共享事务句柄](../../core/engine/tx_handles.go)
-- [x] 原生新库默认 `~/.memlane/library-native/memlane.sqlite3`，开发与桌面按运行配置共用同一库。历史 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及非 v30 旧库只读保护，启动拒绝打开。[迁移与回滚](../engineering/database-location-todo.md)
+- [x] **Unified Schema v31 单库收口与知识图谱彻底移除（`memlane.sqlite3`）**：精简为 9 张窄业务表 + 1 张统一 7 列 `search_fts` FTS5 虚表（0 视图 / 0 触发器），打开既有 v30 单库自动原子无损升级至 v31；彻底移除 `graph_entities`、`graph_edges`、嵌入式图谱前端、`tool_graph` 与桌面「图谱」标签，全仓零知识图谱、零向量 RAG、零 `modernc.org/sqlite/vec` 依赖、零静态代码图谱。[单库 v31 DDL](../../core/domain/unified_schema.sql) · [单库打开守卫](../../core/domain/unified_store.go) · [共享事务句柄](../../core/engine/tx_handles.go)
+- [x] **三层会话检索与 Rejecter-Gate 零图谱提炼**：落地 L1 首轮 Hook 严格 FTS5 探针（7 列加权 BM25 + 强项目锚点门控 + 0-token 普通编码静默）、L2 MCP `recall` 多同义词加权 RRF + 预留 `raw_qa` 兜底（含 `superseded_memory_exists` 防毒化与突发令牌桶）、L3 `read_archive` 项目隔离深读；离线提炼升级为单趟零图谱（Rejecter-Gate 过滤 `code_derivable`/`not_durable` → `reviewed_empty` + 口语 `search_terms` 写入 `synonym_tokens` + 轨迹增强 `qa` 块 + 全证据三路裁决 `keep`/`drop_duplicate`/`supersede`）。
+- [x] 原生新库默认 `~/.memlane/library-native/memlane.sqlite3`，开发与桌面按运行配置共用同一库。历史 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及 `<v30` 旧库只读保护，启动拒绝打开。[迁移与回滚](../engineering/database-location-todo.md)
 
 ### 本期检索精简待办（2026-12-03）
 
-- [x] 提炼时核验来源原话，按条目 ID 与角色匹配后写入统一 `search_fts`，召回展示记忆结论。[来源短语](../../core/engine/native/source_phrases.go)
-- [x] 普通 Hook 自动召回最多 5 条有权读取的相关提炼记忆，零命中留空。[普通 Hook 回归](../../core/gateway/recall_1b_2b_test.go)
+- [x] 提炼时核验来源原话，按条目 ID 与角色匹配后写入统一 `search_fts`，口语检索词 `search_terms` 专门路由至 `synonym_tokens`，召回展示记忆结论。[来源短语](../../core/engine/native/source_phrases.go)
+- [x] 普通 Hook 自动召回最多 5 条有权读取的相关提炼记忆，普通编码轮次 0-token 静默。[普通 Hook 回归](../../core/gateway/recall_1b_2b_test.go)
   - [x] 压缩恢复独立组装近期问答并去重，随后普通召回零命中时留空。[连续回归](../../core/gateway/recall_1b_2b_test.go)
-- [x] 移除向量相似度查询，由统一 `search_fts`（FTS5）与普通知识图谱提供直接命中及一跳来源扩展。[原生检索](../../core/engine/native/v30_search.go) · [单库引擎回归](../../core/engine/native/v30_engine_test.go)
-- [x] 移除向量生成、回填、持久化、运行配置及 `modernc.org/sqlite/vec` 依赖。[单库 v30 DDL](../../core/domain/unified_schema.sql)
-- [x] 退役静态代码图谱设置、任务、图谱入口及 `mode=code`。[桌面图谱](../../app/graph_view.go) · [MCP 工具定义](../../core/gateway/mcp/tools.go)
+- [x] 移除向量相似度查询与知识图谱检索，由统一 7 列加权 `search_fts`（FTS5）与 L2 多同义词 RRF 融合提供活跃记忆与 `raw_qa` 兜底检索。[原生检索](../../core/engine/native/v30_search.go) · [单库引擎回归](../../core/engine/native/v30_engine_test.go)
+- [x] 移除向量生成、回填、持久化、运行配置及 `modernc.org/sqlite/vec` 依赖。[单库 v31 DDL](../../core/domain/unified_schema.sql)
+- [x] 退役静态代码图谱与全部知识图谱入口、设置、表及嵌入式图谱前端。[MCP 工具定义](../../core/gateway/mcp/tools.go)
 - [x] 退役历史静态代码图谱派生数据与 v30 前迁移路径，保留普通知识与会话。
-- [x] 退役 `query_file_reads` 与文件读取派生索引，保留原始 Trace 和 `read_archive`。自动 Trace 入库前检查工具设置、自动处理权限及信号强度。[单库 v30 DDL](../../core/domain/unified_schema.sql) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
-- [x] 受管 `memlane-recall` Skill 指导 Agent 改词、追查组件依赖及通过 `read_archive` 核对原话。[Skill](../../core/hooks/assets/skills/memlane-recall/SKILL.md)
+- [x] 退役 `query_file_reads` 与文件读取派生索引，保留原始 Trace 和 `read_archive`。自动 Trace 入库前检查工具设置（`tool_evidence`）、自动处理权限及信号强度。[单库 v31 DDL](../../core/domain/unified_schema.sql) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
+- [x] 受管 `memlane-recall` Skill 指导 Agent 改词多路检索及通过 `read_archive` 核对原话。[Skill](../../core/hooks/assets/skills/memlane-recall/SKILL.md)
 
 ### 写入时去重
 
@@ -40,7 +41,7 @@
 
 - [ ] **关闭自动采集后的真实长会话。** 开关修复已通过隔离 HTTP 验收（`39cac4c3`）。在 Codex、TRAE CN 长会话里关闭、重启、重开，按回执核对在途记录，确认关闭期间的问答与工具记录均未被补采。
 - [ ] **首装向导实窗。** 向导已完成重设计和浅、深色渲染检查。在 macOS 原生 `1200×820` 窗口逐屏核对浅色、深色与「减少动态效果」。[设计与交互规范](../design/visual-standards-v4-20261120.md#77-首次启动向导2026-11-25-专注式向导重设计)
-- **宿主与图谱样本。** 在有登录态的 Antigravity 原生提炼会话中核对压缩通知及实际发给模型的工具列表。图谱仍缺真实空图样本；聚合概念节点没有单篇来源，已按此行为覆盖回归。[桥接复盘](../engineering/defect-postmortems.md#2026-11-30-提炼队列把上下文压缩和命令请求报成同一种失败) · [图谱来源回归](../../app/graph_test.go)
+- **宿主样本。** 在有登录态的 Antigravity 原生提炼会话中核对压缩通知及实际发给模型的工具列表。[桥接复盘](../engineering/defect-postmortems.md#2026-11-30-提炼队列把上下文压缩和命令请求报成同一种失败)
 - **Beta 安装与升级**由[安装问题清单](../engineering/beta-install-issues.md#验收边界)跟踪。旧库 I-05 的四轮失败作为历史记录保留，原库与回执继续保护。
 
 ---
@@ -95,7 +96,7 @@
 
 ### 桌面搜索接入用户 Agent（2026-12-08）
 
-- **背景与时机**：当前桌面 `⌘K` 全局搜索仅走 `POST /api/search` + 本地 `search_fts`（FTS5 分词与图谱一跳），缺乏 MCP 侧由调用方提供的查询侧语义扩词能力，且界面将非整串命中的分词/正文结果统称为「语义相关」易造成误解。待后续涉及文档检索/处理能力演进时统一排期落地。
+- **背景与时机**：当前桌面 `⌘K` 全局搜索仅走 `POST /api/search` + 本地 `search_fts`（7 列加权 FTS5），缺乏 MCP 侧由调用方提供的查询侧语义扩词能力，且界面将非整串命中的分词/正文结果统称为「语义相关」易造成误解。待后续涉及文档检索/处理能力演进时统一排期落地。
 - [ ] 评估并落地桌面 `⌘K` 接入用户当前活跃 Agent（复用 `completion.Executor` 与 `recall` 多路扩词融合）的增量语义检索，保持毫秒级本地 FTS5 首屏不阻塞、离线与无模型自动降级：
   - 优先考虑**两阶段渐进扩词**（首屏先出 FTS5，后台异步由用户 Agent 生成 2–4 个同义词/双语/符号查询并经 `Publication` 流式补齐结果）；
   - 较重的 **Top-K 语义重排/去噪** 或 **多跳 Agentic 深度查找**（挂只读 `recall` + `read_archive`）仅作显式触发，不替代瞬时检索，亦不将全库原始记录直接灌入模型上下文；
