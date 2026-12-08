@@ -365,6 +365,32 @@ SET meta_json = json_remove(meta_json, '$.graph_entity_ids', '$.graph_entity_has
 WHERE json_type(meta_json, '$.graph_entity_ids') IS NOT NULL
    OR json_type(meta_json, '$.graph_entity_hash') IS NOT NULL;
 
+UPDATE messages
+SET extract_phase = CASE WHEN delivery_purpose = 'archive_only' THEN 'not_required' ELSE 'reviewed_empty' END,
+    extract_result_unknown = 0,
+    extract_ready_at = '',
+    extract_attempt_id = '',
+    extract_batch_id = '',
+    meta_json = CASE
+        WHEN coalesce(json_extract(meta_json, '$.extract_mode'), '') = 'tool_graph'
+        THEN json_remove(meta_json, '$.tool_graph', '$.extract_mode')
+        ELSE json_remove(meta_json, '$.tool_graph')
+    END
+WHERE kind = 'capture_trace'
+  AND (
+      coalesce(json_extract(meta_json, '$.extract_mode'), json_extract(payload_json, '$.extract_mode'), '') = 'tool_graph'
+      OR extract_phase NOT IN ('not_required', 'reviewed_empty', 'succeeded', 'cancelled_project_removed')
+      OR extract_result_unknown = 1
+  );
+
+UPDATE messages
+SET extract_phase = 'not_required',
+    extract_result_unknown = 0,
+    extract_ready_at = '',
+    meta_json = json_remove(meta_json, '$.tool_graph', '$.extract_mode')
+WHERE kind = 'document'
+  AND coalesce(json_extract(meta_json, '$.extract_mode'), json_extract(payload_json, '$.extract_mode'), '') = 'tool_graph';
+
 PRAGMA user_version = 31;
 `
 
@@ -374,11 +400,19 @@ func migrateV30ToV31(ctx context.Context, writer *sql.DB) error {
 		return err
 	}
 	defer conn.Close()
+	evictBadConn := func() {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
 		return err
 	}
+	fkRestored := false
 	defer func() {
-		_, _ = conn.ExecContext(context.Background(), "PRAGMA foreign_keys = ON")
+		if !fkRestored {
+			if _, fkErr := conn.ExecContext(context.Background(), "PRAGMA foreign_keys = ON"); fkErr != nil {
+				evictBadConn()
+			}
+		}
 	}()
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
@@ -386,7 +420,9 @@ func migrateV30ToV31(ctx context.Context, writer *sql.DB) error {
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			if _, rbErr := conn.ExecContext(context.Background(), "ROLLBACK"); rbErr != nil {
+				evictBadConn()
+			}
 		}
 	}()
 	version, err := queryScalar[int](ctx, conn, sqliteUserVersion)
@@ -398,6 +434,11 @@ func migrateV30ToV31(ctx context.Context, writer *sql.DB) error {
 			return err
 		}
 		committed = true
+		if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+			evictBadConn()
+			return err
+		}
+		fkRestored = true
 		return nil
 	}
 	if version != unifiedSchemaV30 {
@@ -406,14 +447,19 @@ func migrateV30ToV31(ctx context.Context, writer *sql.DB) error {
 	if _, err := conn.ExecContext(ctx, migrateV30ToV31SQL); err != nil {
 		return fmt.Errorf("migrate unified schema v30 to v31: %w", err)
 	}
+	if err := checkForeignKeys(ctx, conn); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}
 	committed = true
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+		evictBadConn()
 		return err
 	}
-	return checkForeignKeys(ctx, conn)
+	fkRestored = true
+	return nil
 }
 
 func checkForeignKeys(ctx context.Context, conn *sql.Conn) error {

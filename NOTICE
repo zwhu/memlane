@@ -12,10 +12,8 @@ Licensed under the Apache License, Version 2.0.
 Modified files relative to core/engine/native/:
 - turns.go
 - extract.go
-- conflicts.go
-- prompts/coding_distill_and_graph.txt
-- prompts/document_distill_and_graph.txt
-- prompts/conflict_review.txt
+- prompts/coding_distill.txt
+- prompts/document_distill.txt
 
 See core/engine/native/prompts/NOTICE for the adaptation details.
 

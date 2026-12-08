@@ -536,6 +536,12 @@ INSERT INTO sessions(dataset_id,session_id,project_id,title,updated_at)
 VALUES('ds-1','sess-1','proj-1','Session 1','2026-01-02T00:00:00Z');
 INSERT INTO messages(row_id,dataset_id,project_id,session_id,kind,payload_json,event_at,updated_at)
 VALUES(42,'ds-1','proj-1','sess-1','capture_qa','{"content":"qa body"}','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');
+INSERT INTO messages(row_id,dataset_id,project_id,session_id,kind,delivery_purpose,capture_phase,extract_phase,extract_result_unknown,extract_ready_at,extract_attempt_id,extract_batch_id,payload_json,meta_json,event_at,updated_at)
+VALUES
+  (43,'ds-1','proj-1','sess-1','capture_trace','tool_evidence','saved','queued',0,'2026-01-02T00:01:00Z','att-1','batch-1','{"extract_mode":"tool_graph"}','{"extract_mode":"tool_graph","tool_graph":{"job":"j1"},"keep":"yes"}','2026-01-02T00:00:01Z','2026-01-02T00:00:01Z'),
+  (44,'ds-1','proj-1','sess-1','capture_trace','tool_evidence','saved','dispatched',1,'2026-01-02T00:02:00Z','att-2','batch-2','{}','{"tool_graph":{"job":"j2"}}','2026-01-02T00:00:02Z','2026-01-02T00:00:02Z'),
+  (45,'ds-1','proj-1','sess-1','capture_trace','archive_only','saved','queued',0,'2026-01-02T00:03:00Z','att-3','batch-3','{}','{"extract_mode":"tool_graph"}','2026-01-02T00:00:03Z','2026-01-02T00:00:03Z'),
+  (46,'ds-1','proj-1','sess-1','document','document','saved','queued',1,'2026-01-02T00:04:00Z','att-4','batch-4','{"extract_mode":"tool_graph"}','{"extract_mode":"tool_graph","tool_graph":{"job":"j4"}}','2026-01-02T00:00:04Z','2026-01-02T00:00:04Z');
 INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,meta_json,created_at,updated_at)
 VALUES('mem-1','ds-1','memory','Strict Hook Policy','Hook relevance details','hash-1','{"doc_name":"keep-me","graph_entity_ids":["e1"],"graph_entity_hash":"gh1"}','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');
 INSERT INTO graph_entities(id,dataset_id,name,norm_name,created_at,updated_at)
@@ -648,6 +654,33 @@ PRAGMA user_version = 30;
 		t.Fatalf("retired graph chunks still in search_fts: %d", graphHits)
 	}
 	retirementExec(t, store.Writer(), "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)")
+
+	// Verify legacy tool_graph messages (capture_trace queued/unknown/archive_only + document) were normalized.
+	type msgCheck struct {
+		rowID      int64
+		wantPhase  string
+		wantKeep   string
+	}
+	for _, tc := range []msgCheck{
+		{rowID: 43, wantPhase: "reviewed_empty", wantKeep: "yes"},
+		{rowID: 44, wantPhase: "reviewed_empty", wantKeep: ""},
+		{rowID: 45, wantPhase: "not_required", wantKeep: ""},
+		{rowID: 46, wantPhase: "not_required", wantKeep: ""},
+	} {
+		var phase, readyAt, attemptID, batchID, keep string
+		var unknown, staleMeta int
+		must(t, store.Reader().QueryRowContext(ctx, `SELECT extract_phase, extract_result_unknown, extract_ready_at,
+			extract_attempt_id, extract_batch_id, coalesce(json_extract(meta_json,'$.keep'),''),
+			(json_type(meta_json,'$.tool_graph') IS NOT NULL) + (coalesce(json_extract(meta_json,'$.extract_mode'),'')='tool_graph')
+			FROM messages WHERE row_id=?`, tc.rowID).Scan(&phase, &unknown, &readyAt, &attemptID, &batchID, &keep, &staleMeta))
+		if phase != tc.wantPhase || unknown != 0 || readyAt != "" || staleMeta != 0 || keep != tc.wantKeep {
+			t.Fatalf("row %d after v30->v31: phase=%q unknown=%d readyAt=%q staleMeta=%d keep=%q",
+				tc.rowID, phase, unknown, readyAt, staleMeta, keep)
+		}
+		if tc.rowID != 46 && (attemptID != "" || batchID != "") {
+			t.Fatalf("capture_trace row %d kept attempt=%q batch=%q", tc.rowID, attemptID, batchID)
+		}
+	}
 
 	// Verify PRAGMA foreign_key_check is clean.
 	fkRows, err := store.Reader().QueryContext(ctx, "PRAGMA foreign_key_check")

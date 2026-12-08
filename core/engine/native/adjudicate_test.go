@@ -736,6 +736,102 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 		}
 		must(t, e.VerifySearchIndexIntegrity(ctx))
 	})
+
+	t.Run("omitted_draft_keeps_existing_db_state_key", func(t *testing.T) {
+		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+			switch req.SchemaName {
+			case "CodingDistill":
+				return `{"lessons":[
+					{"title":"Build flag note","statement":"Always pass -count=1 for native tests","why_learned":"No stale cache","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["native tests"]},
+					{"title":"Secondary channel note","statement":"Internal mirror also tracks beta channel","why_learned":"Parallel channel","lesson_type":"state","state_key":"deploy:channel","source_indices":[1],"search_terms":["deploy channel"]}
+				]}`, nil
+			case "LessonAdjudication":
+				// Explicitly decide draft 0 only; omit draft 1.
+				return `{"decisions":[{"draft_index":0,"action":"keep","reuse_state_key":"","supersede_ids":[]}]}`, nil
+			default:
+				return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
+			}
+		}))
+		existingID := seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
+			Title:       "Primary deploy channel",
+			Statement:   "Production deploy channel is stable",
+			WhyLearned:  "Existing policy",
+			Type:        "state",
+			StateKey:    "deploy:channel",
+			SearchTerms: []string{"deploy channel"},
+		})
+
+		capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
+			"question": "Any channel updates?",
+			"answer":   "Internal mirror tracks beta channel; always pass -count=1 for native tests.",
+		})
+		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
+		must(t, err)
+		if len(out.TouchedDocIDs) != 2 {
+			t.Fatalf("touched docs = %v, want 2", out.TouchedDocIDs)
+		}
+		var existingState string
+		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", existingID).Scan(&existingState))
+		if existingState != "active" {
+			t.Fatalf("existing DB state_key memory was clobbered when draft was omitted from adjudication: state=%q", existingState)
+		}
+		must(t, e.VerifySearchIndexIntegrity(ctx))
+	})
+
+	t.Run("intra_batch_duplicate_state_key_supersedes_earlier_draft_without_clobbering_kept_db", func(t *testing.T) {
+		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+			switch req.SchemaName {
+			case "CodingDistill":
+				return `{"lessons":[
+					{"title":"Channel set to canary","statement":"Release channel switched to canary","why_learned":"First step","lesson_type":"state","state_key":"deploy:channel","source_indices":[1],"search_terms":["release channel canary"]},
+					{"title":"Channel promoted to stable","statement":"Release channel promoted to stable","why_learned":"Final step","lesson_type":"state","state_key":"deploy:channel","source_indices":[1],"search_terms":["release channel stable"]}
+				]}`, nil
+			case "LessonAdjudication":
+				return `{"decisions":[{"draft_index":0,"action":"keep","reuse_state_key":"","supersede_ids":[]},{"draft_index":1,"action":"keep","reuse_state_key":"","supersede_ids":[]}]}`, nil
+			default:
+				return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
+			}
+		}))
+		keptDBID := seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
+			Title:       "Legacy channel baseline",
+			Statement:   "Legacy channel baseline kept for reference",
+			WhyLearned:  "Historical baseline",
+			Type:        "state",
+			StateKey:    "deploy:channel",
+			SearchTerms: []string{"release channel baseline"},
+		})
+
+		capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
+			"question": "How did release channel evolve today?",
+			"answer":   "First switched to canary, then promoted to stable.",
+		})
+		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
+		must(t, err)
+		if len(out.TouchedDocIDs) != 2 {
+			t.Fatalf("touched docs = %v, want 2", out.TouchedDocIDs)
+		}
+		firstDraftID, secondDraftID := out.TouchedDocIDs[0], out.TouchedDocIDs[1]
+
+		var firstState, firstBy, secondState, keptState string
+		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state, coalesce(superseded_by_id,'') FROM memories WHERE id=?", firstDraftID).Scan(&firstState, &firstBy))
+		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", secondDraftID).Scan(&secondState))
+		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", keptDBID).Scan(&keptState))
+		if firstState != "superseded" || firstBy != secondDraftID {
+			t.Fatalf("earlier intra-batch draft state=%q superseded_by=%q, want superseded by %s", firstState, firstBy, secondDraftID)
+		}
+		if secondState != "active" {
+			t.Fatalf("later intra-batch draft state=%q, want active", secondState)
+		}
+		if keptState != "active" {
+			t.Fatalf("LLM-kept existing DB memory was clobbered: state=%q, want active", keptState)
+		}
+		var firstChunks int
+		must(t, db.QueryRowContext(ctx, "SELECT count(*) FROM search_chunks WHERE memory_id=?", firstDraftID).Scan(&firstChunks))
+		if firstChunks != 0 {
+			t.Fatalf("superseded intra-batch draft still has %d search_chunks", firstChunks)
+		}
+		must(t, e.VerifySearchIndexIntegrity(ctx))
+	})
 }
 
 func TestAdjudicationHTTPCompleterFaultClassification(t *testing.T) {

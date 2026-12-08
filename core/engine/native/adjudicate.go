@@ -359,12 +359,12 @@ func (e *Engine) adjudicateLessons(ctx context.Context, run structuredRun, ds, w
 	}
 	kept := make([]lessonOutput, 0, len(lessons))
 	for i, lesson := range lessons {
+		lesson.Adjudicated = true
 		entry, ok := byDraft[i]
 		if !ok {
 			kept = append(kept, lesson)
 			continue
 		}
-		lesson.Adjudicated = true
 		switch entry.dec.Action {
 		case "drop_duplicate":
 			continue

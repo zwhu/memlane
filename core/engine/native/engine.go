@@ -94,6 +94,9 @@ func OpenWithHandles(ctx context.Context, cfg Config, handles engine.SQLiteHandl
 	if err := e.verifyFTS(ctx); err != nil {
 		return nil, err
 	}
+	if err := e.ensureV31SynonymReindex(ctx); err != nil {
+		return nil, err
+	}
 	state, err := e.LoadRuntimeState(ctx)
 	if err != nil {
 		return nil, err
@@ -522,7 +525,10 @@ func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, ki
 			return err
 		}
 
-		enrichment := recentTurnTraceEnrichmentTx(ctx, tx, ds, session, row)
+		enrichment, err := recentTurnTraceEnrichmentTx(ctx, tx, ds, session, agent, req.Scope.UserID, row)
+		if err != nil {
+			return err
+		}
 		return indexText(ctx, tx, SearchIndexChunk{
 			ChunkRecord:  ChunkRecord{DatasetID: ds, Kind: "qa", Title: title, SourcePhrases: enrichment},
 			MessageRowID: row,
@@ -582,33 +588,46 @@ func requireAffectedRows(res sql.Result, err error, want int, mismatch error) er
 	return err
 }
 
-func recentTurnTraceEnrichmentTx(ctx context.Context, tx *sql.Tx, ds, session string, qaRowID int64) []string {
+func recentTurnTraceEnrichmentTx(ctx context.Context, tx *sql.Tx, ds, session, agent, userID string, qaRowID int64) ([]string, error) {
 	if session == "" {
-		return nil
+		return nil, nil
 	}
-	traces, err := sqliteutil.Query(ctx, tx, func(rows *sql.Rows) (RawEntryRow, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT entry_id,`+messageContentSQL+` FROM messages
+ WHERE dataset_id=? AND session_id=? AND agent_id=? AND `+scopedMessageUserSQL+`
+ AND kind='capture_trace' AND delivery_purpose='tool_evidence' AND archive_state='available' AND capture_phase='saved'
+ AND row_id > COALESCE((SELECT MAX(row_id) FROM messages WHERE dataset_id=? AND session_id=? AND agent_id=? AND `+scopedMessageUserSQL+` AND kind='capture_qa' AND row_id < ?), 0)
+ AND row_id < ?
+ ORDER BY row_id DESC LIMIT 32`, ds, session, agent, userID, userID, ds, session, agent, userID, userID, qaRowID, qaRowID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var traces []RawEntryRow
+	for rows.Next() {
 		var row RawEntryRow
 		var payload string
-		var err error
-		if err = rows.Scan(&row.ID, &payload); err != nil {
-			return row, err
+		if err := rows.Scan(&row.ID, &payload); err != nil {
+			return nil, err
 		}
 		row.Kind = RawEntryKindTrace
-		row.Payload, err = parseEntryPayload(RawEntryKindTrace, payload)
-		return row, err
-	}, `SELECT entry_id,`+messageContentSQL+` FROM messages
- WHERE dataset_id=? AND session_id=? AND kind='capture_trace' AND archive_state='available' AND capture_phase='saved'
- AND row_id > COALESCE((SELECT MAX(row_id) FROM messages WHERE dataset_id=? AND session_id=? AND kind='capture_qa' AND row_id < ?), 0)
- AND row_id < ?
- ORDER BY row_id DESC LIMIT 32`, ds, session, ds, session, qaRowID, qaRowID)
-	if err != nil || len(traces) == 0 {
-		return nil
+		parsed, err := parseEntryPayload(RawEntryKindTrace, payload)
+		if err != nil {
+			continue
+		}
+		row.Payload = parsed
+		traces = append(traces, row)
 	}
-	return extractTraceEnrichmentPhrases(traces)
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(traces) == 0 {
+		return nil, nil
+	}
+	return extractTraceEnrichmentPhrases(traces), nil
 }
 
 func enrichQASearchChunkTx(ctx context.Context, tx *sql.Tx, ds, entryID string, phrases []string) error {
-	if entryID == "" || len(phrases) == 0 {
+	if entryID == "" {
 		return nil
 	}
 	var rowID int64
@@ -618,8 +637,23 @@ func enrichQASearchChunkTx(ctx context.Context, tx *sql.Tx, ds, entryID string, 
  AND delivery_purpose='qa' AND extract_result_unknown=0
  AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0
  LIMIT 1`, ds, entryID).Scan(&rowID, &payload)
-	if isMissing(err) || err != nil {
+	if isMissing(err) {
 		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(phrases) == 0 {
+		hasStalePhrases, err := sqliteutil.Value[bool](ctx, tx, `SELECT EXISTS(
+ SELECT 1 FROM search_chunks
+ WHERE dataset_id=? AND source_kind='qa' AND message_row_id=?
+ AND (phrase_exact_tokens<>'' OR phrase_fts_tokens<>''))`, ds, rowID)
+		if err != nil {
+			return err
+		}
+		if !hasStalePhrases {
+			return nil
+		}
 	}
 	raw, err := parseEntryPayload(RawEntryKindQA, payload)
 	if err != nil {
@@ -634,4 +668,77 @@ func enrichQASearchChunkTx(ctx context.Context, tx *sql.Tx, ds, entryID string, 
 		ChunkRecord:  ChunkRecord{DatasetID: ds, Kind: "qa", Title: title, SourcePhrases: phrases},
 		MessageRowID: rowID,
 	}, body)
+}
+
+const v31SynonymReindexReceiptID = "config:v31_synonym_reindex"
+
+func (e *Engine) ensureV31SynonymReindex(ctx context.Context) error {
+	hasOps, err := sqliteutil.Value[bool](ctx, e.store.Reader(),
+		`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_records')`)
+	if err != nil || !hasOps {
+		return err
+	}
+	done, err := sqliteutil.Value[bool](ctx, e.store.Reader(),
+		`SELECT EXISTS(SELECT 1 FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='v31_synonym_reindex' AND status='committed')`)
+	if err != nil || done {
+		return err
+	}
+	hasCandidates, err := sqliteutil.Value[bool](ctx, e.store.Reader(),
+		`SELECT EXISTS(SELECT 1 FROM memories WHERE kind IN ('memory','common','direct','file') AND lifecycle_state IN ('active','stale') AND json_type(search_terms_json)='array' AND json_array_length(search_terms_json) > 0)`)
+	if err != nil || !hasCandidates {
+		return err
+	}
+	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		committed, err := sqliteutil.Value[bool](ctx, tx,
+			`SELECT EXISTS(SELECT 1 FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='v31_synonym_reindex' AND status='committed')`)
+		if err != nil || committed {
+			return err
+		}
+		type reindexRow struct {
+			dataset, id, kind, lifecycle, title, content, rawTerms, rawPhrases string
+		}
+		rows, err := sqliteutil.Query(ctx, tx, func(r *sql.Rows) (reindexRow, error) {
+			var out reindexRow
+			err := r.Scan(&out.dataset, &out.id, &out.kind, &out.lifecycle, &out.title, &out.content, &out.rawTerms, &out.rawPhrases)
+			return out, err
+		}, `SELECT dataset_id,id,kind,lifecycle_state,title,content,search_terms_json,source_phrases_json
+ FROM memories
+ WHERE kind IN ('memory','common','direct','file')
+ AND lifecycle_state IN ('active','stale')
+ AND json_type(search_terms_json)='array'
+ AND json_array_length(search_terms_json) > 0`)
+		if err != nil {
+			return err
+		}
+		for _, m := range rows {
+			var terms []string
+			if err := json.Unmarshal([]byte(m.rawTerms), &terms); err != nil {
+				continue
+			}
+			var phraseObjs []SourcePhrase
+			var phrases []string
+			if err := json.Unmarshal([]byte(m.rawPhrases), &phraseObjs); err == nil {
+				phrases = extractPhraseStrings(phraseObjs)
+			} else {
+				_ = json.Unmarshal([]byte(m.rawPhrases), &phrases)
+			}
+			if err := removeMemoryIndexes(ctx, tx, m.dataset, m.id); err != nil {
+				return err
+			}
+			if err := indexMemory(ctx, tx, m.dataset, m.id, m.kind, m.title, m.content, terms, phrases); err != nil {
+				return err
+			}
+			if m.lifecycle == "stale" {
+				if err := sqliteutil.Exec(ctx, tx, `UPDATE search_chunks SET lifecycle_state='stale' WHERE dataset_id=? AND memory_id=?`, m.dataset, m.id); err != nil {
+					return err
+				}
+			}
+		}
+		stamp := nowText()
+		return sqliteutil.Exec(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+ VALUES(?,'app_config','native_engine','','v31_synonym_reindex','committed','{}',?,?)
+ ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>''
+ DO UPDATE SET status='committed',updated_at=excluded.updated_at`,
+			v31SynonymReindexReceiptID, stamp, stamp)
+	})
 }

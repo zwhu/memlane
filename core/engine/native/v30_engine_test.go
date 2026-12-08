@@ -386,3 +386,151 @@ func TestV30BM25Ranking(t *testing.T) {
 		t.Fatalf("BM25 ranking: %+v %v", out, err)
 	}
 }
+
+func TestRecentTurnTraceEnrichmentRespectsDeliveryPurposeAndScope(t *testing.T) {
+	e, db := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) {
+		return `{"lessons":[]}`, nil
+	}))
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "d", UserID: "u1"}
+
+	// 1. Archive-only trace for same agent/user: must NOT enrich QA.
+	archiveTrace, err := e.Ingest(ctx, engine.IngestRequest{
+		Scope:          scope,
+		Kind:           engine.IngestKindCaptureTrace,
+		IdempotencyKey: "trace-archive-only",
+		SourceMeta:     engine.SourceMeta{SessionID: "s-scope", ExternalMetadata: map[string]any{"agent_id": "agent-a"}},
+		Content: map[string]any{
+			"tool_name":     "edit_file",
+			"method_params": map[string]any{"file_path": "secret_archive_only.go"},
+		},
+	})
+	must(t, err)
+	must(t, testError(db.ExecContext(ctx, `UPDATE messages SET delivery_purpose='archive_only' WHERE entry_id=?`, archiveTrace.EntryID)))
+
+	// 2. tool_evidence trace from a different agent in the same session: must NOT enrich agent-a's QA.
+	_, err = e.Ingest(ctx, engine.IngestRequest{
+		Scope:          scope,
+		Kind:           engine.IngestKindCaptureTrace,
+		IdempotencyKey: "trace-other-agent",
+		SourceMeta:     engine.SourceMeta{SessionID: "s-scope", ExternalMetadata: map[string]any{"agent_id": "agent-b"}},
+		Content: map[string]any{
+			"tool_name":     "edit_file",
+			"method_params": map[string]any{"file_path": "other_agent_only.go"},
+		},
+	})
+	must(t, err)
+
+	// 3. Valid tool_evidence trace from the same agent & user: MUST enrich QA.
+	validTrace, err := e.Ingest(ctx, engine.IngestRequest{
+		Scope:          scope,
+		Kind:           engine.IngestKindCaptureTrace,
+		IdempotencyKey: "trace-valid-agent",
+		SourceMeta:     engine.SourceMeta{SessionID: "s-scope", ExternalMetadata: map[string]any{"agent_id": "agent-a"}},
+		Content: map[string]any{
+			"tool_name":     "edit_file",
+			"method_params": map[string]any{"file_path": "allowed_agent_file.go"},
+		},
+	})
+	must(t, err)
+
+	qa, err := e.Ingest(ctx, engine.IngestRequest{
+		Scope:          scope,
+		Kind:           engine.IngestKindCaptureQA,
+		IdempotencyKey: "qa-scope-1",
+		SourceMeta:     engine.SourceMeta{SessionID: "s-scope", ExternalMetadata: map[string]any{"agent_id": "agent-a"}},
+		Content:        map[string]any{"question": "Did the patch land?", "answer": "Yes, patched cleanly."},
+	})
+	must(t, err)
+
+	var pExact, pFTS string
+	must(t, db.QueryRowContext(ctx, `SELECT sc.phrase_exact_tokens, sc.phrase_fts_tokens
+		FROM search_chunks sc JOIN messages m ON m.row_id=sc.message_row_id
+		WHERE sc.source_kind='qa' AND m.entry_id=?`, qa.EntryID).Scan(&pExact, &pFTS))
+	if !strings.Contains(pFTS, "allowed agent file go") || pExact == "" {
+		t.Fatalf("expected allowed_agent_file.go tokens in QA phrase_fts_tokens, got fts=%q exact=%q", pFTS, pExact)
+	}
+	if strings.Contains(pFTS, "secret") || strings.Contains(pFTS, "other") {
+		t.Fatalf("leaked archive_only or cross-agent trace into QA phrase_fts_tokens: %q", pFTS)
+	}
+
+	// 4. Revoke tool_evidence before session extraction: commitSessionGroups must clear stale QA phrase tokens.
+	must(t, testError(db.ExecContext(ctx, `UPDATE messages SET delivery_purpose='archive_only' WHERE entry_id=?`, validTrace.EntryID)))
+	_, err = e.Extract(ctx, engine.ExtractRequest{
+		Scope:                scope,
+		Mode:                 engine.ExtractModeSessions,
+		SessionIDs:           []string{"s-scope"},
+		CaptureAgentID:       "agent-a",
+		CaptureArchiveUserID: "u1",
+		ExpectedEntryIDs:     []string{qa.EntryID},
+	})
+	must(t, err)
+
+	must(t, db.QueryRowContext(ctx, `SELECT sc.phrase_exact_tokens, sc.phrase_fts_tokens
+		FROM search_chunks sc JOIN messages m ON m.row_id=sc.message_row_id
+		WHERE sc.source_kind='qa' AND m.entry_id=?`, qa.EntryID).Scan(&pExact, &pFTS))
+	if pExact != "" || pFTS != "" {
+		t.Fatalf("expected stale QA phrase tokens to be cleared on commit, got exact=%q fts=%q", pExact, pFTS)
+	}
+	must(t, e.VerifySearchIndexIntegrity(ctx))
+}
+
+func TestOpenWithHandlesReindexesV30SynonymTokensOnce(t *testing.T) {
+	e, db := openV30Test(t, nil)
+	ctx := t.Context()
+
+	// Seed a memory with both source_phrases_json and search_terms_json, then
+	// overwrite search_chunks to simulate a v30 pre-baked chunk (synonym_tokens=''
+	// and unfiltered search_terms baked into phrase_*).
+	stamp := nowText()
+	must(t, testError(db.ExecContext(ctx, `INSERT INTO memories(
+		id,dataset_id,kind,title,content,content_hash,lifecycle_state,
+		search_terms_json,source_phrases_json,created_at,updated_at)
+		VALUES('mem-v30','d','memory','Gateway retry policy','Gateway retries transient 503 failures','hash-v30','active',
+		'["config","exponential_backoff_alias"]','[{"entry_id":"e1","role":"user","phrase":"inbox_worker.go"}]',?,?)`, stamp, stamp)))
+	must(t, testError(db.ExecContext(ctx, `INSERT INTO search_chunks(
+		dataset_id,source_kind,memory_id,title,content,exact_tokens,fts_tokens,
+		phrase_exact_tokens,phrase_fts_tokens,synonym_tokens,updated_at)
+		VALUES('d','memory','mem-v30','Gateway retry policy','Gateway retries transient 503 failures',
+		'gateway retry policy','gateway retry policy',
+		'inbox_worker.go config exponential_backoff_alias','inbox worker go config exponential backoff alias','',?)`, stamp)))
+	must(t, testError(db.ExecContext(ctx, `INSERT INTO search_fts(search_fts) VALUES('rebuild')`)))
+
+	// Re-open engine on the same handles: one-time v31 synonym re-index must run.
+	reopened, err := OpenWithHandles(ctx, Config{}, e.store)
+	must(t, err)
+	t.Cleanup(func() { must(t, reopened.Close()) })
+
+	var pExact, pFTS, syn string
+	must(t, db.QueryRowContext(ctx, `SELECT phrase_exact_tokens, phrase_fts_tokens, synonym_tokens
+		FROM search_chunks WHERE dataset_id='d' AND memory_id='mem-v30'`).Scan(&pExact, &pFTS, &syn))
+	if !strings.Contains(pFTS, "inbox worker go") || pExact == "" {
+		t.Fatalf("expected source phrase inbox_worker.go tokens in phrase_fts_tokens, got fts=%q exact=%q", pFTS, pExact)
+	}
+	if strings.Contains(pFTS, "exponential") || strings.Contains(" "+pFTS+" ", " config ") {
+		t.Fatalf("search_terms leaked into phrase_fts_tokens after reindex: %q", pFTS)
+	}
+	if !strings.Contains(syn, "exponential") {
+		t.Fatalf("expected filtered search_term in synonym_tokens, got %q", syn)
+	}
+	if strings.Contains(" "+syn+" ", " config ") {
+		t.Fatalf("generic decoy term 'config' was not filtered from synonym_tokens: %q", syn)
+	}
+
+	var receiptCount int
+	must(t, db.QueryRowContext(ctx, `SELECT count(*) FROM ops_records
+		WHERE kind='app_config' AND scope_id='native_engine' AND ref_id='v31_synonym_reindex' AND status='committed'`).Scan(&receiptCount))
+	if receiptCount != 1 {
+		t.Fatalf("v31_synonym_reindex receipt count = %d, want 1", receiptCount)
+	}
+
+	// Second reopen must be a fast no-op (does not overwrite manual marker).
+	must(t, testError(db.ExecContext(ctx, `UPDATE search_chunks SET synonym_tokens='sentinel_unchanged' WHERE dataset_id='d' AND memory_id='mem-v30'`)))
+	reopened2, err := OpenWithHandles(ctx, Config{}, e.store)
+	must(t, err)
+	t.Cleanup(func() { must(t, reopened2.Close()) })
+	must(t, db.QueryRowContext(ctx, `SELECT synonym_tokens FROM search_chunks WHERE dataset_id='d' AND memory_id='mem-v30'`).Scan(&syn))
+	if syn != "sentinel_unchanged" {
+		t.Fatalf("second OpenWithHandles unexpectedly re-indexed after receipt was committed: %q", syn)
+	}
+}

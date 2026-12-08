@@ -455,3 +455,98 @@ func TestV30SearchExplainQueryPlanGuard(t *testing.T) {
 	must(t, testError(db.ExecContext(ctx, `ANALYZE`)))
 	checkPlans("after-analyze")
 }
+
+func TestStrictHookRelevanceDomainPlusGenericQualifier(t *testing.T) {
+	e, _ := openV30Test(t, nil)
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "d"}
+
+	ollamaID := publishProofLesson(t, e, "2026-04-01", lessonOutput{
+		Title:      "Ollama 超时配置",
+		Statement:  "本地 Ollama 超时阈值需要设置为 120 秒以覆盖冷启动加载。",
+		WhyLearned: "Avoid timeout on cold start",
+		Type:       "convention",
+	})
+	mygoID := publishProofLesson(t, e, "2026-04-01", lessonOutput{
+		Title:      "MyGo 配置说明",
+		Statement:  "MyGo 配置通过 runtime.json 注入窗口尺寸和字体缩放。",
+		WhyLearned: "Desktop config",
+		Type:       "convention",
+	})
+
+	for _, tc := range []struct {
+		query  string
+		wantID string
+	}{
+		{query: "Ollama 超时", wantID: ollamaID},
+		{query: "MyGo 配置", wantID: mygoID},
+	} {
+		out, err := e.Search(ctx, engine.SearchRequest{
+			Scopes:  []engine.Scope{scope},
+			Query:   tc.query,
+			Mode:    engine.SearchModeChunks,
+			Limit:   5,
+			Filters: engine.SearchFilters{StrictHookRelevance: true},
+		})
+		must(t, err)
+		if len(out.Hits) == 0 || out.Hits[0].DocumentID != tc.wantID {
+			t.Fatalf("strict L1 query %q: want %s at rank 1, got %+v", tc.query, tc.wantID, out.Hits)
+		}
+	}
+
+	// Single-word generic qualifier alone must still produce 0 hits.
+	for _, generic := range []string{"超时", "配置", "error", "status"} {
+		out, err := e.Search(ctx, engine.SearchRequest{
+			Scopes:  []engine.Scope{scope},
+			Query:   generic,
+			Mode:    engine.SearchModeChunks,
+			Limit:   5,
+			Filters: engine.SearchFilters{StrictHookRelevance: true},
+		})
+		must(t, err)
+		if len(out.Hits) != 0 {
+			t.Fatalf("generic query %q unexpectedly hit: %+v", generic, out.Hits)
+		}
+	}
+}
+
+func TestStrictHookRelevanceSmallCorpusChineseIDFCollapse(t *testing.T) {
+	e, _ := openV30Test(t, nil)
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "d"}
+
+	// Simulate a new project with 1 session of 3 QAs + 1 extracted memory all sharing "发布通道".
+	for i := range 3 {
+		_, err := e.Ingest(ctx, engine.IngestRequest{
+			Scope:          scope,
+			Kind:           engine.IngestKindCaptureQA,
+			IdempotencyKey: fmt.Sprintf("qa-channel-%d", i),
+			SourceMeta:     engine.SourceMeta{SessionID: "sess-1"},
+			Content: map[string]any{
+				"question": fmt.Sprintf("发布通道第 %d 轮确认什么？", i+1),
+				"answer":   "发布通道已经切换成 canary 灰度通道。",
+			},
+		})
+		must(t, err)
+	}
+	memID := publishProofLesson(t, e, "2026-04-01", lessonOutput{
+		Title:      "发布通道已切换成 canary",
+		Statement:  "当前发布通道已经切换成 canary 灰度通道进行内测验证。",
+		WhyLearned: "Release channel decision",
+		Type:       "state",
+		StateKey:   "release:channel",
+	})
+
+	// Second session asks a natural Chinese question with no ASCII strong anchor.
+	out, err := e.Search(ctx, engine.SearchRequest{
+		Scopes:  []engine.Scope{scope},
+		Query:   "发布通道现在切换成什么了",
+		Mode:    engine.SearchModeChunks,
+		Limit:   5,
+		Filters: engine.SearchFilters{StrictHookRelevance: true},
+	})
+	must(t, err)
+	if len(out.Hits) == 0 || out.Hits[0].DocumentID != memID {
+		t.Fatalf("small-corpus Chinese L1 query failed (IDF collapse): want %s at rank 1, got %+v", memID, out.Hits)
+	}
+}

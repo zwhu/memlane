@@ -831,6 +831,7 @@ func (e *Engine) commitSessionGroups(ctx context.Context, req engine.ExtractRequ
 	err := e.publishExtraction(ctx, req, func(tx *sql.Tx) error {
 		committedDocs = make([][]string, len(groups))
 		committedReused = make([]bool, len(groups))
+		batchStateKey := map[[2]string]string{}
 		for i, g := range groups {
 			if len(g.entryIDs) == 0 {
 				continue
@@ -860,9 +861,18 @@ func (e *Engine) commitSessionGroups(ctx context.Context, req engine.ExtractRequ
 				docs = []string{}
 			}
 			for _, lesson := range g.result.Lessons {
+				if lesson.StateKey != "" {
+					key := [2]string{lesson.Type, lesson.StateKey}
+					if prevID, exists := batchStateKey[key]; exists && !slices.Contains(lesson.SupersedeIDs, prevID) {
+						lesson.SupersedeIDs = append(slices.Clone(lesson.SupersedeIDs), prevID)
+					}
+				}
 				id, err := g.publisher.PublishLessonTx(ctx, tx, ds, session, date, lesson)
 				if err != nil {
 					return err
+				}
+				if lesson.StateKey != "" && id != "" {
+					batchStateKey[[2]string{lesson.Type, lesson.StateKey}] = id
 				}
 				docs = append(docs, id)
 				for _, source := range lesson.Sources {
@@ -894,10 +904,8 @@ func (e *Engine) commitSessionGroups(ctx context.Context, req engine.ExtractRequ
 				if err := requireAffectedRows(res, err, 1, engine.ErrConflict); err != nil {
 					return err
 				}
-				if phrases := qaEnrichment[entry]; len(phrases) > 0 {
-					if err := enrichQASearchChunkTx(ctx, tx, ds, entry, phrases); err != nil {
-						return err
-					}
+				if err := enrichQASearchChunkTx(ctx, tx, ds, entry, qaEnrichment[entry]); err != nil {
+					return err
 				}
 			}
 			committedDocs[i] = docs
@@ -1046,9 +1054,20 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 					return err
 				}
 			}
+			batchStateKey := map[[2]string]string{}
 			for _, lesson := range docLessons {
-				if _, err := (sqliteMemoryPublisher{}).PublishLessonTx(ctx, tx, ds, "", docDate, lesson); err != nil {
+				if lesson.StateKey != "" {
+					key := [2]string{lesson.Type, lesson.StateKey}
+					if prevID, exists := batchStateKey[key]; exists && !slices.Contains(lesson.SupersedeIDs, prevID) {
+						lesson.SupersedeIDs = append(slices.Clone(lesson.SupersedeIDs), prevID)
+					}
+				}
+				docID, err := (sqliteMemoryPublisher{}).PublishLessonTx(ctx, tx, ds, "", docDate, lesson)
+				if err != nil {
 					return err
+				}
+				if lesson.StateKey != "" && docID != "" {
+					batchStateKey[[2]string{lesson.Type, lesson.StateKey}] = docID
 				}
 			}
 			stamp := nowText()

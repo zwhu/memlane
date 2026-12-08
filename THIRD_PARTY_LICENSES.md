@@ -43,9 +43,8 @@ SOFTWARE.
 
 ### Go 原生记忆引擎的 Apache-2.0 修改声明
 
-`core/engine/native/` 中的 `turns.go`、`extract.go`、`conflicts.go`、
-`prompts/coding_distill_and_graph.txt`、`prompts/document_distill_and_graph.txt`
-和 `prompts/conflict_review.txt` 源自并修改自 `topoteretes/cognee`
+`core/engine/native/` 中的 `turns.go`、`extract.go`、
+`prompts/coding_distill.txt` 和 `prompts/document_distill.txt` 源自并修改自 `topoteretes/cognee`
 提交 `ec6f40859e5f2df9e7862dde27d580ac3268ed43`。
 Copyright (c) 2024 Topoteretes UG (haftungsbeschraenkt)。
 适用 Apache License, Version 2.0。改编细节见 [原生引擎 NOTICE](core/engine/native/prompts/NOTICE)。

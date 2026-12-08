@@ -264,9 +264,6 @@ func (s strictCoverage) keeps(exactTokens, wordTokens, title, synonyms string, r
 		return false
 	}
 	needNonGeneric := min(2, len(s.nonGeneric))
-	if len(s.terms) >= 2 && needNonGeneric < 2 {
-		needNonGeneric = 2
-	}
 
 	primarySet := make(map[string]bool)
 	for _, w := range slices.Concat(strings.Fields(wordTokens), titleWords) {
@@ -301,17 +298,21 @@ func (s strictCoverage) keeps(exactTokens, wordTokens, title, synonyms string, r
 	if nonGenericMatched < needNonGeneric {
 		return false
 	}
+	if len(s.terms) >= 2 && needNonGeneric == 1 && (totalMatched < 2 || primaryMatched < 1) {
+		return false
+	}
 	if primaryMatched < 1 {
 		if synonymMatched < 3 || (enforceBM25 && relevance < 3.5) {
 			return false
 		}
 	}
 	if enforceBM25 {
+		strongPrimaryMatch := primaryMatched >= 2 && nonGenericMatched >= needNonGeneric
 		minRel := 2.2
 		if len(s.terms) >= 5 && totalMatched == 2 {
 			minRel = 3.8
 		}
-		if relevance < minRel {
+		if relevance < minRel && !strongPrimaryMatch {
 			return false
 		}
 	}
@@ -385,14 +386,16 @@ func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out 
 	querySQL := searchMatchSQL(coverage != nil)
 	var rows []searchRow
 	err := e.readTx(ctx, func(tx *sql.Tx) error {
-		enforceBM25 := false
-		if coverage != nil {
-			var chunkCount int
-			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM search_chunks").Scan(&chunkCount); err == nil && chunkCount >= 4 {
-				enforceBM25 = true
-			}
-		}
 		for _, scope := range req.Scopes {
+			enforceBM25 := false
+			if coverage != nil {
+				var memChunkCount int
+				if err := tx.QueryRowContext(ctx,
+					`SELECT count(*) FROM search_chunks WHERE dataset_id=? AND source_kind IN ('memory','common','direct','file') AND lifecycle_state IN ('active','stale')`,
+					scope.DatasetID).Scan(&memChunkCount); err == nil && memChunkCount >= 12 {
+					enforceBM25 = true
+				}
+			}
 			hits, err := sqliteutil.Query(ctx, tx, func(row *sql.Rows) (out searchRow, err error) {
 				var kind, sources, effectiveDate, codeAnchorsRaw, sourcePhrasesRaw string
 				var covExact, covWords, covTitle, covSynonyms string
