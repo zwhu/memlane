@@ -94,7 +94,7 @@ func TestUnifiedStoreRejectsHistoricalDatabasesWithoutWrites(t *testing.T) {
 	for name, ddl := range map[string]string{
 		"unversioned": "CREATE TABLE historical (id INTEGER)",
 		"v29":         "PRAGMA user_version=29",
-		"v31":         "PRAGMA user_version=31",
+		"v32":         "PRAGMA user_version=32",
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -155,13 +155,13 @@ func TestUnifiedDDL(t *testing.T) {
 		query string
 		want  int
 	}{
-		{"PRAGMA user_version", 30},
+		{"PRAGMA user_version", 31},
 		{"PRAGMA foreign_keys", 1},
 		{"PRAGMA journal_size_limit", 4194304},
-		{"SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%'", 11},
+		{"SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%'", 9},
 		{"SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type='virtual' AND name='search_fts'", 1},
 		{"SELECT count(*) FROM sqlite_schema WHERE type IN ('view','trigger')", 0},
-		{"SELECT count(*) FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL", 33},
+		{"SELECT count(*) FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL", 28},
 	} {
 		var got int
 		must(t, db.QueryRow(tc.query).Scan(&got))
@@ -190,18 +190,15 @@ func TestUnifiedConstraints(t *testing.T) {
 	db := s.Writer()
 	retirementExec(t, db, `
 INSERT INTO projects(dataset_id,id,kind,name,created_at,updated_at) VALUES ('a','a','project','a','',''),('b','b','project','b','','');
-INSERT INTO graph_entities(id,dataset_id,name,norm_name,created_at,updated_at) VALUES ('a1','a','a1','a1','',''),('a2','a','a2','a2','',''),('b1','b','b1','b1','','');
-INSERT INTO graph_edges(id,dataset_id,src_id,dst_id,rel,norm_rel,fact_text,created_at,updated_at) VALUES
- ('e','a','a1','a2','r','r','fact','',''),('e2','a','a1','a2','r','r','another fact','','');
 INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,created_at,updated_at) VALUES ('m','a','memory','title','','','','');
 INSERT INTO model_profiles(profile_id,revision,digest,mode,is_active,created_at) VALUES('primary',1,'d','provider',1,'');
 `)
 	for _, tc := range []struct{ name, sql string }{
-		{"cross dataset edge", `INSERT INTO graph_edges(id,dataset_id,src_id,dst_id,rel,norm_rel,fact_text,created_at,updated_at) VALUES('bad','a','a1','b1','r','r','fact','','')`},
-		{"duplicate active fact", `INSERT INTO graph_edges(id,dataset_id,src_id,dst_id,rel,norm_rel,fact_text,created_at,updated_at) VALUES('bad','a','a1','a2','r','r','fact','','')`},
 		{"delete project with history", `DELETE FROM projects WHERE dataset_id='a'`},
 		{"second active model", `INSERT INTO model_profiles(profile_id,revision,digest,mode,is_active,created_at) VALUES('next',1,'d','provider',1,'')`},
 		{"cross dataset chunk", `INSERT INTO search_chunks(dataset_id,source_kind,memory_id,updated_at) VALUES('b','memory','m','')`},
+		{"retired entity chunk kind", `INSERT INTO search_chunks(dataset_id,source_kind,memory_id,updated_at) VALUES('a','entity','m','')`},
+		{"retired tool_graph_job ops kind", `INSERT INTO ops_records(id,kind,created_at,updated_at) VALUES('tg','tool_graph_job','','')`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := db.Exec(tc.sql); err == nil {
@@ -209,7 +206,6 @@ INSERT INTO model_profiles(profile_id,revision,digest,mode,is_active,created_at)
 			}
 		})
 	}
-	retirementExec(t, db, "DELETE FROM graph_edges")
 	retirementExec(t, db, `INSERT INTO search_chunks(dataset_id,source_kind,memory_id,exact_tokens,updated_at) VALUES('a','memory','m','needle','')`)
 	const checkFTS = "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)"
 	if _, err := db.ExecContext(t.Context(), checkFTS); err == nil {
@@ -284,5 +280,390 @@ func TestWriteCoordinatorCancellationAndConcurrency(t *testing.T) {
 	must(t, s.Reader().QueryRow("SELECT n FROM counter").Scan(&n))
 	if n != workers {
 		t.Fatalf("committed %d of %d writes", n, workers)
+	}
+}
+
+func TestMigrateV30ToV31LosslessAndDropsGraphTables(t *testing.T) {
+	ctx := t.Context()
+	root := filepath.Join(t.TempDir(), "v30-store")
+	must(t, os.MkdirAll(root, 0o700))
+	path := filepath.Join(root, "memlane.sqlite3")
+
+	rawDB, err := sql.Open("sqlite", path)
+	must(t, err)
+	const v30DDL = `
+PRAGMA foreign_keys = ON;
+CREATE TABLE projects (
+    dataset_id TEXT PRIMARY KEY,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('project','common','profile','code')),
+    name TEXT NOT NULL,
+    dataset_name TEXT NOT NULL DEFAULT '',
+    code_dataset_id TEXT NOT NULL DEFAULT '',
+    root_path TEXT NOT NULL DEFAULT '',
+    aliases_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(aliases_json)='array'),
+    is_protected INTEGER NOT NULL DEFAULT 0 CHECK(is_protected IN (0,1)),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','unbound','disabled','removing')),
+    auto_capture INTEGER NOT NULL DEFAULT 1 CHECK(auto_capture IN (0,1)),
+    auto_capture_version INTEGER NOT NULL DEFAULT 0,
+    auto_capture_updated_at TEXT NOT NULL DEFAULT '',
+    auto_capture_reason TEXT NOT NULL DEFAULT '',
+    auto_capture_actor TEXT NOT NULL DEFAULT '',
+    tool_graph_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(tool_graph_json)='object'),
+    conflict_last_reviewed_seq INTEGER NOT NULL DEFAULT 0,
+    conflict_dirty INTEGER NOT NULL DEFAULT 0 CHECK(conflict_dirty IN (0,1)),
+    conflict_state_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(conflict_state_json)='object'),
+    config_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(config_json)='object'),
+    catalog_version TEXT NOT NULL DEFAULT '1',
+    deleted_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX idx_projects_active_id ON projects(id) WHERE status <> 'unbound';
+
+CREATE TABLE agents (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
+    principal_id TEXT NOT NULL DEFAULT '', key_file TEXT NOT NULL DEFAULT '',
+    control_token_file TEXT NOT NULL DEFAULT '',
+    default_access TEXT NOT NULL DEFAULT 'none' CHECK(default_access IN ('none','read','maintain')),
+    host_profile TEXT NOT NULL DEFAULT '', host_profile_fingerprint TEXT NOT NULL DEFAULT '',
+    capabilities_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(capabilities_json)),
+    entrypoints_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(entrypoints_json)),
+    installation_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(installation_json)),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+    retired_at TEXT NOT NULL DEFAULT '',
+    extra_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(extra_json)='object'),
+    last_seen_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_agents_principal ON agents(principal_id) WHERE principal_id <> '';
+
+CREATE TABLE acl_overrides (
+    target_kind TEXT NOT NULL CHECK(target_kind IN ('project','common')),
+    target_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    access TEXT NULL CHECK(access IS NULL OR access IN ('none','read','maintain')),
+    capture INTEGER NULL CHECK(capture IS NULL OR capture IN (0,1)),
+    auto_process INTEGER NULL CHECK(auto_process IS NULL OR auto_process IN (0,1)),
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY (target_kind, target_id, agent_id)
+);
+
+CREATE TABLE model_profiles (
+    profile_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL CHECK(mode IN ('provider','local','in_session','agent_bridge')),
+    provider TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '', credential_ref TEXT NOT NULL DEFAULT '',
+    credential_version INTEGER NOT NULL DEFAULT 0, bridge_kind TEXT NOT NULL DEFAULT '',
+    bridge_provider TEXT NOT NULL DEFAULT '', agent_model_mode TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '', temperature REAL,
+    max_output_tokens INTEGER, max_concurrent_requests INTEGER,
+    is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0,1)),
+    is_next INTEGER NOT NULL DEFAULT 0 CHECK(is_next IN (0,1)),
+    removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
+    removed_at TEXT NOT NULL DEFAULT '',
+    validation_status TEXT NOT NULL DEFAULT 'unvalidated' CHECK(validation_status IN ('unvalidated','running','passed','failed','result_unknown')),
+    validation_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(validation_json)='object'),
+    created_at TEXT NOT NULL, PRIMARY KEY (profile_id, revision)
+);
+CREATE UNIQUE INDEX idx_model_profiles_single_active ON model_profiles(is_active) WHERE is_active = 1 AND removed = 0;
+CREATE UNIQUE INDEX idx_model_profiles_single_next ON model_profiles(is_next) WHERE is_next = 1 AND removed = 0;
+CREATE INDEX idx_model_profiles_digest ON model_profiles(digest);
+
+CREATE TABLE sessions (
+    dataset_id TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
+    session_id TEXT NOT NULL, agent_id TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '', parent_session_id TEXT NOT NULL DEFAULT '',
+    root_session_id TEXT NOT NULL DEFAULT '', subagent_role TEXT NOT NULL DEFAULT '',
+    nesting_depth INTEGER NOT NULL DEFAULT 0,
+    is_top_level INTEGER NOT NULL DEFAULT 1 CHECK(is_top_level IN (0,1)),
+    child_count INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '',
+    title_priority INTEGER NOT NULL DEFAULT 2, title_event_at TEXT NOT NULL DEFAULT '',
+    title_row_id INTEGER NOT NULL DEFAULT 0, auxiliary_kind TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','ended','archived','deleted')),
+    archive_msg_count INTEGER NOT NULL DEFAULT 0, qa_count INTEGER NOT NULL DEFAULT 0,
+    trace_count INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL DEFAULT '',
+    last_activity_at TEXT NOT NULL DEFAULT '', sort_ts_desc_key INTEGER NOT NULL DEFAULT 0,
+    cache_cleanup_state TEXT NOT NULL DEFAULT '' CHECK(cache_cleanup_state IN ('','pending','complete','needs_review')),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (dataset_id, session_id, agent_id, user_id)
+);
+CREATE INDEX idx_sessions_top_level ON sessions(dataset_id, sort_ts_desc_key ASC, user_id ASC, agent_id ASC, session_id ASC) WHERE is_top_level = 1 AND status <> 'deleted' AND auxiliary_kind <> 'codex_title';
+CREATE INDEX idx_sessions_parent ON sessions(dataset_id, parent_session_id, sort_ts_desc_key ASC, user_id ASC, agent_id ASC, session_id ASC) WHERE is_top_level = 0 AND status <> 'deleted' AND auxiliary_kind <> 'codex_title';
+
+CREATE TABLE messages (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NULL, entry_id TEXT NOT NULL DEFAULT '',
+    capture_key TEXT NOT NULL DEFAULT '', native_idem_key TEXT NOT NULL DEFAULT '',
+    dataset_id TEXT NOT NULL, project_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK(kind IN ('capture_qa','capture_trace','document','session_end')),
+    delivery_purpose TEXT NOT NULL DEFAULT 'qa' CHECK(delivery_purpose IN ('qa','tool_evidence','archive_only','direct_memory','document','in_session_pending')),
+    archive_state TEXT NOT NULL DEFAULT 'available' CHECK(archive_state IN ('','available','legacy_missing','deleted')),
+    auxiliary_kind TEXT NOT NULL DEFAULT '',
+    capture_phase TEXT NOT NULL DEFAULT 'pending' CHECK(capture_phase IN ('pending','claimed','saved','failed','cancelled_project_removed','historical_unknown')),
+    extract_phase TEXT NOT NULL DEFAULT 'not_required' CHECK(extract_phase IN ('awaiting_capture','not_required','debouncing','queued','claimed','dispatched','engine_waiting','engine_started','retry_backoff','succeeded','reviewed_empty','evidence_rejected','in_session_waiting','in_session_committed','in_session_failed','paused_config_error','failed_permanent','cancelled_project_removed','historical_unknown')),
+    session_end_phase TEXT NOT NULL DEFAULT '' CHECK(session_end_phase IN ('','not_required','debouncing','queued','claimed','dispatched','engine_waiting','engine_started','retry_backoff','succeeded','reviewed_empty','evidence_rejected','paused_config_error','failed_permanent','cancelled_project_removed','historical_unknown')),
+    extract_result_unknown INTEGER NOT NULL DEFAULT 0 CHECK(extract_result_unknown IN (0,1)),
+    extract_batch_id TEXT NOT NULL DEFAULT '', extract_attempt_id TEXT NOT NULL DEFAULT '',
+    extract_ready_at TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+    meta_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(meta_json)='object'),
+    event_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(dataset_id, row_id)
+);
+
+CREATE TABLE memories (
+    id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
+    kind TEXT NOT NULL CHECK(kind IN ('memory','common','direct','file','profile')),
+    idempotency_key TEXT NOT NULL DEFAULT '', file_key TEXT NOT NULL DEFAULT '',
+    lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle_state IN ('active','stale','superseded','deleted')),
+    superseded_by_id TEXT NULL, category TEXT NOT NULL DEFAULT '',
+    lesson_type TEXT NOT NULL DEFAULT '', state_key TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL, content TEXT NOT NULL, content_hash TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '', agent_id TEXT NOT NULL DEFAULT '',
+    effective_date TEXT NOT NULL DEFAULT '', sort_ts_desc_key INTEGER NOT NULL DEFAULT 0,
+    source_message_ids_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(source_message_ids_json)='array'),
+    source_phrases_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(source_phrases_json)='array'),
+    search_terms_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(search_terms_json)='array'),
+    code_anchors_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(code_anchors_json)='array'),
+    meta_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(meta_json)='object'),
+    recall_total INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(dataset_id, id),
+    CHECK(superseded_by_id IS NULL OR superseded_by_id <> id),
+    FOREIGN KEY(dataset_id, superseded_by_id) REFERENCES memories(dataset_id, id)
+);
+
+CREATE TABLE graph_entities (
+    id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
+    name TEXT NOT NULL, norm_name TEXT NOT NULL, entity_type TEXT NOT NULL DEFAULT 'concept',
+    summary TEXT NOT NULL DEFAULT '', aliases_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(aliases_json)='array'),
+    meta_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(meta_json)='object'),
+    mention_count INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(dataset_id, id), UNIQUE(dataset_id, entity_type, norm_name)
+);
+CREATE INDEX idx_graph_entities_dataset_name ON graph_entities(dataset_id, norm_name);
+
+CREATE TABLE graph_edges (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    dataset_id TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
+    src_id TEXT NOT NULL, dst_id TEXT NOT NULL, rel TEXT NOT NULL, norm_rel TEXT NOT NULL,
+    fact_text TEXT NOT NULL, source_date TEXT NOT NULL DEFAULT '',
+    superseded_by TEXT NULL, superseded_at TEXT NOT NULL DEFAULT '',
+    sources_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(sources_json)='array'),
+    confidence REAL NOT NULL DEFAULT 1.0,
+    meta_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(meta_json)='object'),
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(dataset_id, id), CHECK(src_id <> dst_id),
+    CHECK(superseded_by IS NULL OR superseded_by <> id),
+    FOREIGN KEY(dataset_id, src_id) REFERENCES graph_entities(dataset_id, id) ON DELETE CASCADE,
+    FOREIGN KEY(dataset_id, dst_id) REFERENCES graph_entities(dataset_id, id) ON DELETE CASCADE,
+    FOREIGN KEY(dataset_id, superseded_by) REFERENCES graph_edges(dataset_id, id)
+);
+CREATE UNIQUE INDEX idx_graph_edges_active_fact ON graph_edges(dataset_id, src_id, dst_id, rel, fact_text) WHERE superseded_by IS NULL;
+CREATE INDEX idx_graph_edges_active_seq ON graph_edges(dataset_id, superseded_by, seq);
+CREATE INDEX idx_graph_edges_src_dst ON graph_edges(dataset_id, src_id, dst_id);
+
+CREATE TABLE search_chunks (
+    chunk_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+    dataset_id TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('memory','common','direct','file','qa','entity','edge')),
+    memory_id TEXT NULL, message_row_id INTEGER NULL, entity_id TEXT NULL, edge_id TEXT NULL,
+    ordinal INTEGER NOT NULL DEFAULT 0,
+    lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle_state IN ('active','stale','superseded')),
+    title TEXT NOT NULL DEFAULT '', heading_path TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '', exact_tokens TEXT NOT NULL DEFAULT '',
+    fts_tokens TEXT NOT NULL DEFAULT '', phrase_exact_tokens TEXT NOT NULL DEFAULT '',
+    phrase_fts_tokens TEXT NOT NULL DEFAULT '', synonym_tokens TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    CHECK(((memory_id IS NOT NULL) + (message_row_id IS NOT NULL) + (entity_id IS NOT NULL) + (edge_id IS NOT NULL)) = 1),
+    CHECK(
+        (source_kind IN ('memory','common','direct','file') AND memory_id IS NOT NULL) OR
+        (source_kind = 'qa' AND message_row_id IS NOT NULL) OR
+        (source_kind = 'entity' AND entity_id IS NOT NULL) OR
+        (source_kind = 'edge' AND edge_id IS NOT NULL)
+    ),
+    FOREIGN KEY(dataset_id, memory_id) REFERENCES memories(dataset_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY(dataset_id, message_row_id) REFERENCES messages(dataset_id, row_id) ON DELETE RESTRICT,
+    FOREIGN KEY(dataset_id, entity_id) REFERENCES graph_entities(dataset_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY(dataset_id, edge_id) REFERENCES graph_edges(dataset_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_search_chunks_memory ON search_chunks(dataset_id, memory_id) WHERE memory_id IS NOT NULL;
+CREATE INDEX idx_search_chunks_message ON search_chunks(dataset_id, message_row_id) WHERE message_row_id IS NOT NULL;
+CREATE INDEX idx_search_chunks_graph ON search_chunks(dataset_id, source_kind, entity_id, edge_id) WHERE entity_id IS NOT NULL OR edge_id IS NOT NULL;
+
+CREATE VIRTUAL TABLE search_fts USING fts5(
+    exact_tokens, fts_tokens, title, heading_path, phrase_exact_tokens, phrase_fts_tokens, synonym_tokens,
+    content='search_chunks', content_rowid='chunk_rowid', tokenize='unicode61 tokenchars ''_.-:/'''
+);
+
+CREATE TABLE ops_records (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN (
+        'app_config','extract_attempt','extract_group_run',
+        'recall_event','recall_stat','recall_count',
+        'session_binding','removed_owner','removed_binding','key_evidence',
+        'doc_redirect','filter_event','discovered_workspace','user_profile',
+        'profile_attempt','tool_graph_job','file_scan_run','legacy_history',
+        'model_validation','model_handoff','model_receipt','migration_quarantine'
+    )),
+    scope_id TEXT NOT NULL DEFAULT '', subject_id TEXT NOT NULL DEFAULT '',
+    ref_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '' CHECK(status IN (
+        '','active','pending','running','staged','linked','dismissed',
+        'passed','committed','applied','succeeded','partial_failed',
+        'failed','rejected_conflict','result_unknown','interrupted',
+        'cancelled','aborted_unbind','archived'
+    )),
+    error_code TEXT NOT NULL DEFAULT '', attempt_count INTEGER NOT NULL DEFAULT 0,
+    schema_ver INTEGER NOT NULL DEFAULT 1,
+    payload_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(payload_json)='object'),
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    CHECK(kind <> 'removed_binding' OR (scope_id <> '' AND subject_id <> '' AND ref_id <> '')),
+    CHECK(kind <> 'model_receipt' OR (subject_id = '' AND ((scope_id = 'generation' AND ref_id <> '') OR (scope_id = 'generation_source' AND ref_id = 'source'))))
+);
+CREATE UNIQUE INDEX idx_ops_records_identity ON ops_records(kind, scope_id, subject_id, ref_id) WHERE ref_id <> '';
+CREATE UNIQUE INDEX idx_ops_records_group_committed ON ops_records(scope_id, ref_id) WHERE kind = 'extract_group_run' AND status = 'committed';
+CREATE INDEX idx_ops_records_kind_created ON ops_records(kind, created_at DESC, id);
+CREATE INDEX idx_ops_records_scope_kind ON ops_records(scope_id, kind, status, updated_at DESC) WHERE scope_id <> '';
+
+INSERT INTO projects(dataset_id,id,kind,name,tool_graph_json,created_at,updated_at)
+VALUES('ds-1','proj-1','project','Demo','{"enabled":false,"changed_at":"2026-01-02T00:00:00Z"}','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z');
+INSERT INTO sessions(dataset_id,session_id,project_id,title,updated_at)
+VALUES('ds-1','sess-1','proj-1','Session 1','2026-01-02T00:00:00Z');
+INSERT INTO messages(row_id,dataset_id,project_id,session_id,kind,payload_json,event_at,updated_at)
+VALUES(42,'ds-1','proj-1','sess-1','capture_qa','{"content":"qa body"}','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');
+INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,meta_json,created_at,updated_at)
+VALUES('mem-1','ds-1','memory','Strict Hook Policy','Hook relevance details','hash-1','{"doc_name":"keep-me","graph_entity_ids":["e1"],"graph_entity_hash":"gh1"}','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');
+INSERT INTO graph_entities(id,dataset_id,name,norm_name,created_at,updated_at)
+VALUES('e1','ds-1','Entity1','entity1','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z'),
+      ('e2','ds-1','Entity2','entity2','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');
+INSERT INTO graph_edges(id,dataset_id,src_id,dst_id,rel,norm_rel,fact_text,created_at,updated_at)
+VALUES('edge-1','ds-1','e1','e2','uses','uses','Entity1 uses Entity2','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');
+INSERT INTO search_chunks(chunk_rowid,dataset_id,source_kind,memory_id,title,exact_tokens,fts_tokens,updated_at)
+VALUES(101,'ds-1','memory','mem-1','Strict Hook Policy','strict_hook_relevance','strict hook policy','2026-01-02T00:00:00Z');
+INSERT INTO search_chunks(chunk_rowid,dataset_id,source_kind,message_row_id,title,exact_tokens,fts_tokens,updated_at)
+VALUES(202,'ds-1','qa',42,'QA Session','qa_needle_token','qa needle token','2026-01-02T00:00:00Z');
+INSERT INTO search_chunks(chunk_rowid,dataset_id,source_kind,entity_id,title,exact_tokens,fts_tokens,updated_at)
+VALUES(303,'ds-1','entity','e1','Entity1','graph_only_entity','graph only entity','2026-01-02T00:00:00Z');
+INSERT INTO search_chunks(chunk_rowid,dataset_id,source_kind,edge_id,title,exact_tokens,fts_tokens,updated_at)
+VALUES(404,'ds-1','edge','edge-1','Edge1','graph_only_edge','graph only edge','2026-01-02T00:00:00Z');
+INSERT INTO search_fts(search_fts) VALUES('rebuild');
+INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+VALUES('config:defaults','app_config','global','','global_defaults','active','{"access":"maintain","tool_graph":{"enabled":false,"changed_at":"2026-01-01T00:00:00Z"}}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
+      ('tool-graph:["control","op1"]','tool_graph_job','ds-1','control','op1','succeeded','{"legacy_status":"completed"}','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z'),
+      ('fe-1','filter_event','','','','committed','{"project_id":"proj-1"}','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');
+PRAGMA user_version = 30;
+`
+	retirementExec(t, rawDB, v30DDL)
+	must(t, rawDB.Close())
+
+	// Pre-upgrade v30 store must be recognized as valid native unified store.
+	isUnified, err := IsUnifiedDatabase(ctx, path)
+	must(t, err)
+	if !isUnified {
+		t.Fatal("IsUnifiedDatabase returned false for valid v30 store")
+	}
+	must(t, ValidateStorePath(ctx, root, ""))
+
+	// OpenUnifiedStore must atomically migrate v30 -> v31.
+	store, err := OpenUnifiedStore(path)
+	must(t, err)
+	t.Cleanup(func() { must(t, store.Close()) })
+
+	var userVer int
+	must(t, store.Reader().QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVer))
+	if userVer != 31 {
+		t.Fatalf("user_version = %d, want 31", userVer)
+	}
+
+	// Graph tables must be gone.
+	var graphTables int
+	must(t, store.Reader().QueryRowContext(ctx,
+		"SELECT count(*) FROM sqlite_schema WHERE name IN ('graph_entities','graph_edges')").Scan(&graphTables))
+	if graphTables != 0 {
+		t.Fatalf("graph tables still present: %d", graphTables)
+	}
+
+	// Verify projects.tool_evidence_json preserved boolean setting.
+	proj, err := store.GetProject(ctx, "proj-1")
+	must(t, err)
+	if enabled := ParseToolEvidenceEnabled(proj.ToolEvidenceJSON); enabled == nil || *enabled {
+		t.Fatalf("project ToolEvidenceJSON = %q, want enabled=false", proj.ToolEvidenceJSON)
+	}
+
+	// Verify app_config $.tool_graph migrated to $.tool_evidence as JSON object.
+	defs, err := store.GetRegistryDefaults(ctx)
+	must(t, err)
+	if enabled := ParseToolEvidenceEnabled(defs.ToolEvidenceJSON); enabled == nil || *enabled {
+		t.Fatalf("defaults ToolEvidenceJSON = %q, want enabled=false", defs.ToolEvidenceJSON)
+	}
+	var oldToolGraphType sql.NullString
+	must(t, store.Reader().QueryRowContext(ctx,
+		"SELECT json_type(payload_json, '$.tool_graph') FROM ops_records WHERE id='config:defaults'").Scan(&oldToolGraphType))
+	if oldToolGraphType.Valid {
+		t.Fatalf("legacy $.tool_graph still present with type %q", oldToolGraphType.String)
+	}
+
+	// Verify tool_graph_job deleted and non-graph ops_records preserved.
+	var toolGraphJobs, filterEvents int
+	must(t, store.Reader().QueryRowContext(ctx, "SELECT count(*) FROM ops_records WHERE kind='tool_graph_job'").Scan(&toolGraphJobs))
+	must(t, store.Reader().QueryRowContext(ctx, "SELECT count(*) FROM ops_records WHERE kind='filter_event'").Scan(&filterEvents))
+	if toolGraphJobs != 0 || filterEvents != 1 {
+		t.Fatalf("ops_records counts: tool_graph_job=%d filter_event=%d, want 0 and 1", toolGraphJobs, filterEvents)
+	}
+	if _, err := store.Writer().ExecContext(ctx,
+		`INSERT INTO ops_records(id,kind,created_at,updated_at) VALUES('bad-tg','tool_graph_job','','')`); err == nil {
+		t.Fatal("v31 ops_records accepted retired tool_graph_job kind")
+	}
+
+	// Verify memories.meta_json stripped graph keys while keeping other keys.
+	var docName string
+	var graphKeys int
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(meta_json,'$.doc_name'),''),
+		(json_type(meta_json,'$.graph_entity_ids') IS NOT NULL) + (json_type(meta_json,'$.graph_entity_hash') IS NOT NULL)
+		FROM memories WHERE id='mem-1'`).Scan(&docName, &graphKeys))
+	if docName != "keep-me" || graphKeys != 0 {
+		t.Fatalf("memories.meta_json doc_name=%q graphKeys=%d, want keep-me and 0", docName, graphKeys)
+	}
+
+	// Verify search_chunks kept memory(101) and qa(202) with original rowids, dropped entity(303) and edge(404).
+	var chunkCount int
+	must(t, store.Reader().QueryRowContext(ctx, "SELECT count(*) FROM search_chunks").Scan(&chunkCount))
+	if chunkCount != 2 {
+		t.Fatalf("search_chunks count = %d, want 2", chunkCount)
+	}
+	var memRowID, qaRowID int64
+	must(t, store.Reader().QueryRowContext(ctx, "SELECT rowid FROM search_fts WHERE search_fts MATCH 'strict_hook_relevance'").Scan(&memRowID))
+	must(t, store.Reader().QueryRowContext(ctx, "SELECT rowid FROM search_fts WHERE search_fts MATCH 'qa_needle_token'").Scan(&qaRowID))
+	if memRowID != 101 || qaRowID != 202 {
+		t.Fatalf("search_fts rowids = (%d, %d), want (101, 202)", memRowID, qaRowID)
+	}
+	var graphHits int
+	must(t, store.Reader().QueryRowContext(ctx, "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'graph_only_entity OR graph_only_edge'").Scan(&graphHits))
+	if graphHits != 0 {
+		t.Fatalf("retired graph chunks still in search_fts: %d", graphHits)
+	}
+	retirementExec(t, store.Writer(), "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)")
+
+	// Verify PRAGMA foreign_key_check is clean.
+	fkRows, err := store.Reader().QueryContext(ctx, "PRAGMA foreign_key_check")
+	must(t, err)
+	defer fkRows.Close()
+	if fkRows.Next() {
+		t.Fatal("PRAGMA foreign_key_check reported violations after v30->v31 migration")
+	}
+
+	// Verify v29 DB is still rejected with ErrConflict.
+	v29Path := filepath.Join(t.TempDir(), "v29.sqlite3")
+	v29DB, err := sql.Open("sqlite", v29Path)
+	must(t, err)
+	retirementExec(t, v29DB, "PRAGMA user_version = 29")
+	must(t, v29DB.Close())
+	if _, err := OpenUnifiedStore(v29Path); !errors.Is(err, ErrConflict) {
+		t.Fatalf("v29 OpenUnifiedStore error = %v, want ErrConflict", err)
 	}
 }

@@ -49,7 +49,14 @@ func init() {
 //go:embed unified_schema.sql
 var unifiedSchema string
 
-const UnifiedSchemaVersion = 30
+const (
+	UnifiedSchemaVersion = 31
+	unifiedSchemaV30     = 30
+)
+
+func isSupportedUnifiedVersion(version int) bool {
+	return version == UnifiedSchemaVersion || version == unifiedSchemaV30
+}
 
 type UnifiedStore = Store
 
@@ -207,7 +214,7 @@ const sqliteUserVersion = "PRAGMA user_version"
 
 func unifiedVersion(ctx context.Context, db sqlReader, allowEmpty bool) (int, error) {
 	version, err := queryScalar[int](ctx, db, sqliteUserVersion)
-	if err != nil || version == UnifiedSchemaVersion {
+	if err != nil || isSupportedUnifiedVersion(version) {
 		return version, err
 	}
 	if allowEmpty && version == 0 {
@@ -219,8 +226,224 @@ func unifiedVersion(ctx context.Context, db sqlReader, allowEmpty bool) (int, er
 	return version, fmt.Errorf("unsupported unified schema version %d: %w", version, ErrConflict)
 }
 
-// InitUnifiedSchema initializes an empty database through the configured writer.
+const migrateV30ToV31SQL = `
+DROP TABLE IF EXISTS search_fts;
+
+CREATE TABLE search_chunks_v31 (
+    chunk_rowid         INTEGER PRIMARY KEY AUTOINCREMENT,
+    dataset_id          TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
+    source_kind         TEXT NOT NULL CHECK(source_kind IN ('memory','common','direct','file','qa')),
+    memory_id           TEXT NULL,
+    message_row_id      INTEGER NULL,
+    ordinal             INTEGER NOT NULL DEFAULT 0,
+    lifecycle_state     TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle_state IN ('active','stale','superseded')),
+    title               TEXT NOT NULL DEFAULT '',
+    heading_path        TEXT NOT NULL DEFAULT '',
+    content             TEXT NOT NULL DEFAULT '',
+    exact_tokens        TEXT NOT NULL DEFAULT '',
+    fts_tokens          TEXT NOT NULL DEFAULT '',
+    phrase_exact_tokens TEXT NOT NULL DEFAULT '',
+    phrase_fts_tokens   TEXT NOT NULL DEFAULT '',
+    synonym_tokens      TEXT NOT NULL DEFAULT '',
+    content_hash        TEXT NOT NULL DEFAULT '',
+    updated_at          TEXT NOT NULL,
+    CHECK(((memory_id IS NOT NULL) + (message_row_id IS NOT NULL)) = 1),
+    CHECK(
+        (source_kind IN ('memory','common','direct','file') AND memory_id IS NOT NULL) OR
+        (source_kind = 'qa' AND message_row_id IS NOT NULL)
+    ),
+    FOREIGN KEY(dataset_id, memory_id)      REFERENCES memories(dataset_id, id)     ON DELETE RESTRICT,
+    FOREIGN KEY(dataset_id, message_row_id) REFERENCES messages(dataset_id, row_id) ON DELETE RESTRICT
+);
+INSERT INTO search_chunks_v31 (
+    chunk_rowid, dataset_id, source_kind, memory_id, message_row_id,
+    ordinal, lifecycle_state, title, heading_path, content,
+    exact_tokens, fts_tokens, phrase_exact_tokens, phrase_fts_tokens,
+    synonym_tokens, content_hash, updated_at
+)
+SELECT
+    chunk_rowid, dataset_id, source_kind, memory_id, message_row_id,
+    ordinal, lifecycle_state, title, heading_path, content,
+    exact_tokens, fts_tokens, phrase_exact_tokens, phrase_fts_tokens,
+    synonym_tokens, content_hash, updated_at
+FROM search_chunks
+WHERE source_kind IN ('memory','common','direct','file','qa')
+  AND ((memory_id IS NOT NULL) + (message_row_id IS NOT NULL)) = 1;
+DROP TABLE search_chunks;
+ALTER TABLE search_chunks_v31 RENAME TO search_chunks;
+CREATE INDEX IF NOT EXISTS idx_search_chunks_memory
+    ON search_chunks(dataset_id, memory_id) WHERE memory_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_search_chunks_message
+    ON search_chunks(dataset_id, message_row_id) WHERE message_row_id IS NOT NULL;
+CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+    exact_tokens,
+    fts_tokens,
+    title,
+    heading_path,
+    phrase_exact_tokens,
+    phrase_fts_tokens,
+    synonym_tokens,
+    content='search_chunks',
+    content_rowid='chunk_rowid',
+    tokenize='unicode61 tokenchars ''_.-:/'''
+);
+INSERT INTO search_fts(search_fts) VALUES('rebuild');
+
+DROP TABLE IF EXISTS graph_edges;
+DROP TABLE IF EXISTS graph_entities;
+
+ALTER TABLE projects RENAME COLUMN tool_graph_json TO tool_evidence_json;
+
+UPDATE ops_records
+SET payload_json = json_set(
+    json_remove(payload_json, '$.tool_graph'),
+    '$.tool_evidence',
+    CASE
+        WHEN json_type(payload_json, '$.tool_graph') IN ('object','array')
+        THEN json(json_extract(payload_json, '$.tool_graph'))
+        ELSE json_extract(payload_json, '$.tool_graph')
+    END
+)
+WHERE kind = 'app_config'
+  AND json_type(payload_json, '$.tool_graph') IS NOT NULL
+  AND json_type(payload_json, '$.tool_evidence') IS NULL;
+UPDATE ops_records
+SET payload_json = json_remove(payload_json, '$.tool_graph')
+WHERE kind = 'app_config'
+  AND json_type(payload_json, '$.tool_graph') IS NOT NULL;
+DELETE FROM ops_records WHERE kind = 'tool_graph_job';
+CREATE TABLE ops_records_v31 (
+    id            TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL CHECK(kind IN (
+                      'app_config','extract_attempt','extract_group_run',
+                      'recall_event','recall_stat','recall_count',
+                      'session_binding','removed_owner','removed_binding','key_evidence',
+                      'doc_redirect','filter_event','discovered_workspace','user_profile',
+                      'profile_attempt','file_scan_run','legacy_history',
+                      'model_validation','model_handoff','model_receipt','migration_quarantine'
+                  )),
+    scope_id      TEXT NOT NULL DEFAULT '',
+    subject_id    TEXT NOT NULL DEFAULT '',
+    ref_id        TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT '' CHECK(status IN (
+                      '','active','pending','running','staged','linked','dismissed',
+                      'passed','committed','applied','succeeded','partial_failed',
+                      'failed','rejected_conflict','result_unknown','interrupted',
+                      'cancelled','aborted_unbind','archived'
+                  )),
+    error_code    TEXT NOT NULL DEFAULT '',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    schema_ver    INTEGER NOT NULL DEFAULT 1,
+    payload_json  TEXT NOT NULL DEFAULT '{}' CHECK(json_type(payload_json)='object'),
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    CHECK(kind <> 'removed_binding' OR (scope_id <> '' AND subject_id <> '' AND ref_id <> '')),
+    CHECK(kind <> 'model_receipt' OR (subject_id = '' AND ((scope_id = 'generation' AND ref_id <> '') OR (scope_id = 'generation_source' AND ref_id = 'source'))))
+);
+INSERT INTO ops_records_v31 (
+    id, kind, scope_id, subject_id, ref_id, status,
+    error_code, attempt_count, schema_ver, payload_json, created_at, updated_at
+)
+SELECT
+    id, kind, scope_id, subject_id, ref_id, status,
+    error_code, attempt_count, schema_ver, payload_json, created_at, updated_at
+FROM ops_records;
+DROP TABLE ops_records;
+ALTER TABLE ops_records_v31 RENAME TO ops_records;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ops_records_identity
+    ON ops_records(kind, scope_id, subject_id, ref_id) WHERE ref_id <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ops_records_group_committed
+    ON ops_records(scope_id, ref_id)
+    WHERE kind = 'extract_group_run' AND status = 'committed';
+CREATE INDEX IF NOT EXISTS idx_ops_records_kind_created
+    ON ops_records(kind, created_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_ops_records_scope_kind
+    ON ops_records(scope_id, kind, status, updated_at DESC) WHERE scope_id <> '';
+
+UPDATE memories
+SET meta_json = json_remove(meta_json, '$.graph_entity_ids', '$.graph_entity_hash')
+WHERE json_type(meta_json, '$.graph_entity_ids') IS NOT NULL
+   OR json_type(meta_json, '$.graph_entity_hash') IS NOT NULL;
+
+PRAGMA user_version = 31;
+`
+
+func migrateV30ToV31(ctx context.Context, writer *sql.DB) error {
+	conn, err := writer.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), "PRAGMA foreign_keys = ON")
+	}()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	version, err := queryScalar[int](ctx, conn, sqliteUserVersion)
+	if err != nil {
+		return err
+	}
+	if version == UnifiedSchemaVersion {
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+	if version != unifiedSchemaV30 {
+		return fmt.Errorf("unsupported unified schema version %d: %w", version, ErrConflict)
+	}
+	if _, err := conn.ExecContext(ctx, migrateV30ToV31SQL); err != nil {
+		return fmt.Errorf("migrate unified schema v30 to v31: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+		return err
+	}
+	return checkForeignKeys(ctx, conn)
+}
+
+func checkForeignKeys(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var table, parent string
+		var rowid, fkid sql.NullInt64
+		if scanErr := rows.Scan(&table, &rowid, &parent, &fkid); scanErr != nil {
+			return fmt.Errorf("foreign_key_check failed: %w", scanErr)
+		}
+		return fmt.Errorf("foreign_key_check failed on table %q rowid=%d parent=%q", table, rowid.Int64, parent)
+	}
+	return rows.Err()
+}
+
+// InitUnifiedSchema initializes an empty database or upgrades a v30 database through the configured writer.
 func InitUnifiedSchema(ctx context.Context, writer *sql.DB) error {
+	version, err := unifiedVersion(ctx, writer, true)
+	if err != nil {
+		return err
+	}
+	if version == unifiedSchemaV30 {
+		if err := migrateV30ToV31(ctx, writer); err != nil {
+			return err
+		}
+	}
 	return transact(ctx, writer, nil, func(tx *sql.Tx) error {
 		version, err := unifiedVersion(ctx, tx, true)
 		if err != nil {
@@ -240,14 +463,14 @@ func InitUnifiedSchema(ctx context.Context, writer *sql.DB) error {
 		if err := execSQL(ctx, tx, unifiedSchema); err != nil {
 			return err
 		}
-		return execSQL(ctx, tx, "PRAGMA user_version = 30")
+		return execSQL(ctx, tx, "PRAGMA user_version = 31")
 	})
 }
 
 // SQLiteHandles lends the shared pools and transaction coordinator to the engine.
 func (s *UnifiedStore) SQLiteHandles() *WriteCoordinator { return s.WriteCoordinator }
 
-// IsUnifiedDatabase reports whether the database has the current schema version.
+// IsUnifiedDatabase reports whether the database has a supported native unified schema version (v30 or v31).
 func IsUnifiedDatabase(ctx context.Context, path string) (bool, error) {
 	path, err := privatesqlite.AbsolutePath(path)
 	if err != nil {
@@ -273,7 +496,7 @@ func IsUnifiedDatabase(ctx context.Context, path string) (bool, error) {
 		version, err = queryScalar[int](ctx, db, sqliteUserVersion)
 		return err
 	})
-	return err == nil && version == UnifiedSchemaVersion, err
+	return err == nil && isSupportedUnifiedVersion(version), err
 }
 
 func (s *UnifiedStore) Path() string { return s.path }

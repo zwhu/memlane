@@ -14,9 +14,8 @@ import (
 
 func nativeTestAssets() fstest.MapFS {
 	return fstest.MapFS{
-		piExtensionPath:                      {Data: []byte("export {}")},
-		"engine/prompts/native.txt":          {Data: []byte("native prompt")},
-		"web/official-graph/dist/index.html": {Data: []byte("<title>Graph</title>")},
+		piExtensionPath:             {Data: []byte("export {}")},
+		"engine/prompts/native.txt": {Data: []byte("native prompt")},
 	}
 }
 

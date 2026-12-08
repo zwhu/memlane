@@ -11,10 +11,9 @@ import (
 
 	pi "github.com/zwhu/memlane/core/hooks/assets/pi"
 	profileprompts "github.com/zwhu/memlane/core/profiles/prompts"
-	officialgraph "github.com/zwhu/memlane/web/official-graph"
 )
 
-// FS ships the Pi extension, profile export prompt, and official graph bundle
+// FS ships the Pi extension and profile export prompt
 // under the canonical materialized paths consumed by bootstrap.PrepareRuntimeResources.
 var FS fs.FS = buildRuntimeAssetsFS()
 
@@ -29,7 +28,6 @@ func buildRuntimeAssetsFS() fs.FS {
 	mounts := []assetMount{
 		{prefix: "engine/agents/pi", source: pi.Assets},
 		{prefix: "engine/prompts", source: profileprompts.Assets},
-		{prefix: "web/official-graph", source: officialgraph.Dist},
 	}
 	for _, mount := range mounts {
 		addDirChain(dirs, mount.prefix)

@@ -1,5 +1,5 @@
--- Memlane Unified SQLite Schema (v30 — Stage 0 FROZEN)
--- 11 narrow business tables (max 25 cols, 207 total) + 1 unified FTS5 | 0 views | 0 triggers | 33 indexes
+-- Memlane Unified SQLite Schema (v31 — 9 narrow business tables + 1 unified FTS5 | 0 views | 0 triggers)
+-- 9 narrow business tables (max 25 cols) + 1 unified FTS5 | 0 views | 0 triggers | 28 indexes
 -- ============================================================================
 
 -- 1. projects (24 cols): 以不可变 dataset_id 为主键 + 活跃逻辑 id 偏唯一索引（闭环 P1-1：同 project_id 换新 dataset_id 重建零主键/外键冲突，旧解绑记忆完整保留且旧 ACL 绝不复活）
@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS projects (
     auto_capture_updated_at    TEXT NOT NULL DEFAULT '',
     auto_capture_reason        TEXT NOT NULL DEFAULT '',
     auto_capture_actor         TEXT NOT NULL DEFAULT '',
-    tool_graph_json            TEXT NOT NULL DEFAULT '{}' CHECK(json_type(tool_graph_json)='object'),
+    tool_evidence_json         TEXT NOT NULL DEFAULT '{}' CHECK(json_type(tool_evidence_json)='object'),
     conflict_last_reviewed_seq INTEGER NOT NULL DEFAULT 0,
     conflict_dirty             INTEGER NOT NULL DEFAULT 0 CHECK(conflict_dirty IN (0,1)),
     conflict_state_json        TEXT NOT NULL DEFAULT '{}' CHECK(json_type(conflict_state_json)='object'),
@@ -157,7 +157,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_parent
 --      manual_requested_at, reminder_ignored_at, reminder_fingerprint, policy_version, archive_title,
 --      archive_parent_id, archive_subagent_role, auxiliary_turn_id, auxiliary_stop_hash,
 --      auxiliary_answer_hash, auxiliary_question_hash, baseline_count, document_id, task_aliases:[string],
---      tool_graph:{state,doc_id,op_id,updated_at}, last_outcome, output_doc_ids:[string],
+--      last_outcome, output_doc_ids:[string],
 --      in_session_receipt_id, in_session_fallback_attempt_id}
 CREATE TABLE IF NOT EXISTS messages (
     row_id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -229,8 +229,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_project_work
 -- 7. memories (25 cols): ON DELETE RESTRICT (软解绑保留记忆!) + 与真实游标完全对齐的零临时排序索引
 --    meta_json 确定键: {doc_name, doc_label, mime_type, root_id, source_path, source_mtime_ns, last_seen_gen,
 --      effective_date_src, extract_state, index_revoked_at, origin_channel, stale_reason, superseded_at,
---      recall_auto, recall_explicit, recall_rev, last_recalled_at, graph_entity_ids:[string],
---      graph_entity_hash, extraction_diagnostics:[string]}
+--      recall_auto, recall_explicit, recall_rev, last_recalled_at,
+--      extraction_diagnostics:[string]}
 CREATE TABLE IF NOT EXISTS memories (
     id                      TEXT PRIMARY KEY,
     dataset_id              TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
@@ -288,15 +288,13 @@ CREATE INDEX IF NOT EXISTS idx_memories_state_key
     ON memories(dataset_id, lifecycle_state, lesson_type, state_key)
     WHERE state_key <> '';
 
--- 8. search_chunks (19 cols) + search_fts (1 统一 FTS5 虚表): 4 路同数据集复合外键 + ON DELETE RESTRICT
+-- 8. search_chunks (17 cols) + search_fts (1 统一 FTS5 虚表): 2 路同数据集复合外键 + ON DELETE RESTRICT
 CREATE TABLE IF NOT EXISTS search_chunks (
     chunk_rowid         INTEGER PRIMARY KEY AUTOINCREMENT,
     dataset_id          TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
-    source_kind         TEXT NOT NULL CHECK(source_kind IN ('memory','common','direct','file','qa','entity','edge')),
+    source_kind         TEXT NOT NULL CHECK(source_kind IN ('memory','common','direct','file','qa')),
     memory_id           TEXT NULL,
     message_row_id      INTEGER NULL,
-    entity_id           TEXT NULL,
-    edge_id             TEXT NULL,
     ordinal             INTEGER NOT NULL DEFAULT 0,
     lifecycle_state     TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle_state IN ('active','stale','superseded')),
     title               TEXT NOT NULL DEFAULT '',
@@ -309,24 +307,18 @@ CREATE TABLE IF NOT EXISTS search_chunks (
     synonym_tokens      TEXT NOT NULL DEFAULT '',
     content_hash        TEXT NOT NULL DEFAULT '',
     updated_at          TEXT NOT NULL,
-    CHECK(((memory_id IS NOT NULL) + (message_row_id IS NOT NULL) + (entity_id IS NOT NULL) + (edge_id IS NOT NULL)) = 1),
+    CHECK(((memory_id IS NOT NULL) + (message_row_id IS NOT NULL)) = 1),
     CHECK(
         (source_kind IN ('memory','common','direct','file') AND memory_id IS NOT NULL) OR
-        (source_kind = 'qa'     AND message_row_id IS NOT NULL) OR
-        (source_kind = 'entity' AND entity_id      IS NOT NULL) OR
-        (source_kind = 'edge'   AND edge_id        IS NOT NULL)
+        (source_kind = 'qa' AND message_row_id IS NOT NULL)
     ),
-    FOREIGN KEY(dataset_id, memory_id)      REFERENCES memories(dataset_id, id)       ON DELETE RESTRICT,
-    FOREIGN KEY(dataset_id, message_row_id) REFERENCES messages(dataset_id, row_id)   ON DELETE RESTRICT,
-    FOREIGN KEY(dataset_id, entity_id)      REFERENCES graph_entities(dataset_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY(dataset_id, edge_id)        REFERENCES graph_edges(dataset_id, id)    ON DELETE RESTRICT
+    FOREIGN KEY(dataset_id, memory_id)      REFERENCES memories(dataset_id, id)     ON DELETE RESTRICT,
+    FOREIGN KEY(dataset_id, message_row_id) REFERENCES messages(dataset_id, row_id) ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS idx_search_chunks_memory
     ON search_chunks(dataset_id, memory_id) WHERE memory_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_search_chunks_message
     ON search_chunks(dataset_id, message_row_id) WHERE message_row_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_search_chunks_graph
-    ON search_chunks(dataset_id, source_kind, entity_id, edge_id) WHERE entity_id IS NOT NULL OR edge_id IS NOT NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     exact_tokens,
@@ -341,60 +333,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     tokenize='unicode61 tokenchars ''_.-:/'''
 );
 
--- 9. graph_entities (11 cols): ON DELETE RESTRICT + UNIQUE(dataset_id, id)
-CREATE TABLE IF NOT EXISTS graph_entities (
-    id            TEXT PRIMARY KEY,
-    dataset_id    TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
-    name          TEXT NOT NULL,
-    norm_name     TEXT NOT NULL,
-    entity_type   TEXT NOT NULL DEFAULT 'concept',
-    summary       TEXT NOT NULL DEFAULT '',
-    aliases_json  TEXT NOT NULL DEFAULT '[]' CHECK(json_type(aliases_json)='array'),
-    meta_json     TEXT NOT NULL DEFAULT '{}' CHECK(json_type(meta_json)='object'),
-    mention_count INTEGER NOT NULL DEFAULT 1,
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
-    UNIQUE(dataset_id, id),
-    UNIQUE(dataset_id, entity_type, norm_name)
-);
-CREATE INDEX IF NOT EXISTS idx_graph_entities_dataset_name
-    ON graph_entities(dataset_id, norm_name);
-
--- 10. graph_edges (16 cols): 同数据集复合外键 + 同端点同关系多 fact_text 共存 + 成对 sources_json (唯一事务入口强校验)
---     sources_json 元素强校验契约: [{"document_id":"...","content_hash":"..."}]，每个元素须在同 dataset_id 的 memories 中存在且去重
-CREATE TABLE IF NOT EXISTS graph_edges (
-    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
-    id            TEXT NOT NULL UNIQUE,
-    dataset_id    TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
-    src_id        TEXT NOT NULL,
-    dst_id        TEXT NOT NULL,
-    rel           TEXT NOT NULL,
-    norm_rel      TEXT NOT NULL,
-    fact_text     TEXT NOT NULL,
-    source_date   TEXT NOT NULL DEFAULT '',
-    superseded_by TEXT NULL,
-    superseded_at TEXT NOT NULL DEFAULT '',
-    sources_json  TEXT NOT NULL DEFAULT '[]' CHECK(json_type(sources_json)='array'),
-    confidence    REAL NOT NULL DEFAULT 1.0,
-    meta_json     TEXT NOT NULL DEFAULT '{}' CHECK(json_type(meta_json)='object'),
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
-    UNIQUE(dataset_id, id),
-    CHECK(src_id <> dst_id),
-    CHECK(superseded_by IS NULL OR superseded_by <> id),
-    FOREIGN KEY(dataset_id, src_id)        REFERENCES graph_entities(dataset_id, id) ON DELETE CASCADE,
-    FOREIGN KEY(dataset_id, dst_id)        REFERENCES graph_entities(dataset_id, id) ON DELETE CASCADE,
-    FOREIGN KEY(dataset_id, superseded_by) REFERENCES graph_edges(dataset_id, id)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edges_active_fact
-    ON graph_edges(dataset_id, src_id, dst_id, rel, fact_text)
-    WHERE superseded_by IS NULL;
-CREATE INDEX IF NOT EXISTS idx_graph_edges_active_seq
-    ON graph_edges(dataset_id, superseded_by, seq);
-CREATE INDEX IF NOT EXISTS idx_graph_edges_src_dst
-    ON graph_edges(dataset_id, src_id, dst_id);
-
--- 11. ops_records (12 cols): 修正后的全部自然键与状态词表（支持多组回执、跨数据集绑定墓碑、工作区规范路径去重与完整扫描态）
+-- 9. ops_records (12 cols): 修正后的全部自然键与状态词表（支持多组回执、跨数据集绑定墓碑、工作区规范路径去重与完整扫描态）
 CREATE TABLE IF NOT EXISTS ops_records (
     id            TEXT PRIMARY KEY,
     kind          TEXT NOT NULL CHECK(kind IN (
@@ -402,7 +341,7 @@ CREATE TABLE IF NOT EXISTS ops_records (
                       'recall_event','recall_stat','recall_count',
                       'session_binding','removed_owner','removed_binding','key_evidence',
                       'doc_redirect','filter_event','discovered_workspace','user_profile',
-                      'profile_attempt','tool_graph_job','file_scan_run','legacy_history',
+                      'profile_attempt','file_scan_run','legacy_history',
                       'model_validation','model_handoff','model_receipt','migration_quarantine'
                   )),
     scope_id      TEXT NOT NULL DEFAULT '',

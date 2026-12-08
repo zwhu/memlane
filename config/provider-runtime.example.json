@@ -8,7 +8,6 @@
   "token_file": "/absolute/private/official.token",
   "service_environment_file": "/absolute/private/service-environment.json",
   "generation_file": "/absolute/private/generation.json",
-  "graph_assets": "/absolute/web/official-graph/dist",
   "projects": [],
   "common_datasets": [],
   "agent_host_home": "/absolute/existing/user-home",

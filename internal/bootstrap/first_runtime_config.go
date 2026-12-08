@@ -34,7 +34,6 @@ type RuntimeConfig struct {
 	ResourcesDir        string                    `json:"resources_dir"`
 	Engine              string                    `json:"engine"`
 	GatewayURL          string                    `json:"gateway_url"`
-	GraphAssets         json.RawMessage           `json:"graph_assets"`
 	CompletionURL       string                    `json:"completion_url"`
 	TokenFile           string                    `json:"token_file"`
 	GenerationFile      string                    `json:"generation_file"`
@@ -287,7 +286,6 @@ func ensurePrivateToken(path string) error {
 	return atomicPrivateFile(path, []byte(base64.RawURLEncoding.EncodeToString(secret[:])))
 }
 
-const graphAssetsSuffix = "web/official-graph/dist"
 
 func validateManagedResourcePath(path string) error {
 	if !filepath.IsAbs(path) {
@@ -336,7 +334,7 @@ func lockBoundConfig(path string, expected firstRuntimeConfig, bindingErr error)
 }
 
 func updateRuntimeResources(configPath string, config firstRuntimeConfig, resources string) error {
-	if config.ResourcesDir == resources && len(config.GraphAssets) == 0 {
+	if config.ResourcesDir == resources {
 		return nil
 	}
 	if config.ResourcesDir != "" {
@@ -353,9 +351,5 @@ func updateRuntimeResources(configPath string, config firstRuntimeConfig, resour
 	if latest.ResourcesDir != config.ResourcesDir && latest.ResourcesDir != resources {
 		return bindingErr
 	}
-	fields := map[string]any{"resources_dir": resources}
-	if currentGraph, ok := jsonString(latest.GraphAssets); ok && filepath.Clean(currentGraph) == filepath.Join(latest.ResourcesDir, graphAssetsSuffix) {
-		fields["graph_assets"] = ""
-	}
-	return updateRuntimeJSON(configPath, fields)
+	return updateRuntimeJSON(configPath, map[string]any{"resources_dir": resources})
 }

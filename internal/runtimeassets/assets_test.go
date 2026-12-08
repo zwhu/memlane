@@ -2,7 +2,6 @@ package runtimeassets_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -22,8 +21,6 @@ func TestRuntimeAssetsFSConformance(t *testing.T) {
 		"engine/agents/pi/tools.ts",
 		"engine/agents/pi/LICENSE.pi-cognee",
 		"engine/prompts/user-profile-export.md",
-		"web/official-graph/dist/index.html",
-		"web/official-graph/dist/build.json",
 	); err != nil {
 		t.Fatalf("runtimeassets.FS failed fstest.TestFS: %v", err)
 	}
@@ -48,7 +45,6 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 		{filepath.Join(repoRoot, "core/hooks/assets/pi/*.ts"), "engine/agents/pi", filepath.Join(repoRoot, "core/hooks/assets/pi")},
 		{filepath.Join(repoRoot, "core/hooks/assets/pi/LICENSE.pi-cognee"), "engine/agents/pi", filepath.Join(repoRoot, "core/hooks/assets/pi")},
 		{filepath.Join(repoRoot, "core/profiles/prompts/*.md"), "engine/prompts", filepath.Join(repoRoot, "core/profiles/prompts")},
-		{filepath.Join(repoRoot, "web/official-graph/dist/*"), "web/official-graph/dist", filepath.Join(repoRoot, "web/official-graph/dist")},
 	} {
 		matches, err := filepath.Glob(group.diskPattern)
 		if err != nil || len(matches) == 0 {
@@ -76,23 +72,9 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 		}
 	}
 
-	buildRaw, err := fs.ReadFile(runtimeassets.FS, "web/official-graph/dist/build.json")
-	if err != nil {
-		t.Fatalf("read embedded build.json failed: %v", err)
-	}
-	var buildMeta struct {
-		MissingLicenseTexts []string `json:"missingLicenseTexts"`
-	}
-	if err := json.Unmarshal(buildRaw, &buildMeta); err != nil {
-		t.Fatalf("unmarshal embedded build.json failed: %v", err)
-	}
-	if len(buildMeta.MissingLicenseTexts) != 0 {
-		t.Fatalf("embedded graph build.json still has missingLicenseTexts: %v", buildMeta.MissingLicenseTexts)
-	}
-
 	forbidden := []string{
 		"engines/", "engine/python/", "engine/agents/opencode/", "engine/patches/",
-		"scripts/", "deps/cognee-rs/",
+		"scripts/", "deps/cognee-rs/", "web/official-graph/",
 	}
 	for _, name := range []string{
 		"engine/coding-memory-components.json", "engine/embedding-components.json",

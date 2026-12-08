@@ -42,7 +42,7 @@ type Project struct {
 	DesiredRevision                                 int
 	OperationID                                     string
 	ImportACL                                       bool
-	ToolGraphJSON, AppliedJSON, ExtraJSON           string
+	ToolEvidenceJSON, AppliedJSON, ExtraJSON        string
 	Aliases                                         []string
 
 	AutoCaptureReason, AutoCaptureActor string
@@ -68,7 +68,7 @@ type RegistryDefaults struct {
 	Revision                                                        int
 	ServiceNamespace                                                string
 	RuntimeCatalogImported                                          bool
-	ReservedDatasetsJSON, ToolGraphJSON, HostTargetsJSON, ExtraJSON string
+	ReservedDatasetsJSON, ToolEvidenceJSON, HostTargetsJSON, ExtraJSON string
 }
 
 const (

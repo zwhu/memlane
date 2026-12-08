@@ -116,7 +116,6 @@ type daemonSummary struct {
 	OwnerFingerprint     string            `json:"owner_fingerprint"`
 	RunningRuntimeHash   string            `json:"running_runtime_hash"`
 	StaleVersionDetected bool              `json:"stale_version_detected"`
-	GraphAssetsStale     bool              `json:"graph_assets_stale"`
 	DeveloperCheckout    bool              `json:"developer_checkout"`
 	Endpoints            map[string]string `json:"endpoints"`
 }

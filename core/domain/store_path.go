@@ -30,7 +30,7 @@ func validateStoreVersion(ctx context.Context, root string) error {
 		return err
 	}
 	if _, err := os.Lstat(filepath.Join(root, "memory.sqlite3")); !errors.Is(err, os.ErrNotExist) {
-		return errors.Join(fmt.Errorf("unsupported native store; expected a v30 database: %w", ErrConflict), err)
+		return errors.Join(fmt.Errorf("unsupported native store; expected a v31 database: %w", ErrConflict), err)
 	}
 	return nil
 }

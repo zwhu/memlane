@@ -26,8 +26,6 @@ type OwnerRuntimeStatus struct {
 	RunningRuntimeHash   string              `json:"running_runtime_hash,omitempty"`
 	BundledRuntimeHash   string              `json:"bundled_runtime_hash,omitempty"`
 	StaleVersionDetected bool                `json:"stale_version_detected"`
-	GraphAssetsPath      string              `json:"graph_assets_path,omitempty"`
-	GraphAssetsStale     bool                `json:"graph_assets_stale"`
 	DeveloperCheckout    bool                `json:"developer_checkout,omitempty"`
 	Record               *daemon.OwnerRecord `json:"-"`
 }
@@ -58,7 +56,6 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 	if err != nil {
 		return status, err
 	}
-	status.GraphAssetsPath, _ = jsonString(config.GraphAssets)
 	inspection, err := daemon.InspectOwnerReadOnly(config.Root)
 	if err != nil {
 		return status, err

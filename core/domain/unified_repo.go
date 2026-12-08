@@ -35,10 +35,10 @@ func (s *UnifiedStore) UpsertRegistryDefaults(ctx context.Context, p RegistryDef
 		VALUES('config:defaults','app_config','global','global_defaults','active',
 		json_object('access',?,'capture',?,'auto_process',?,'registry_revision',?,
 			'service_namespace',?,'runtime_catalog_imported',?,'reserved_datasets',json(?),
-			'tool_graph',json(?),'host_targets',json(?),'extra',json(?)),?,?)`+upsertOpPayload,
+			'tool_evidence',json(?),'host_targets',json(?),'extra',json(?)),?,?)`+upsertOpPayload,
 		p.Access, p.Capture, p.AutoProcess, p.Revision, p.ServiceNamespace,
 		p.RuntimeCatalogImported, defaultText(p.ReservedDatasetsJSON, "[]"),
-		defaultText(p.ToolGraphJSON, "{}"), defaultText(p.HostTargetsJSON, "{}"), defaultText(p.ExtraJSON, "{}"), now, now)
+		defaultText(p.ToolEvidenceJSON, "{}"), defaultText(p.HostTargetsJSON, "{}"), defaultText(p.ExtraJSON, "{}"), now, now)
 }
 
 func advanceUnifiedRevision(ctx context.Context, tx *sql.Tx, now string, revision ...int) error {
@@ -67,7 +67,7 @@ func getUnifiedProject(ctx context.Context, db sqlReader, id string) (Project, e
 }
 
 const unifiedProjectColumns = `id,dataset_id,name,dataset_name,code_dataset_id,aliases_json,status,
-		auto_capture,auto_capture_version,auto_capture_updated_at,auto_capture_reason,auto_capture_actor,tool_graph_json,
+		auto_capture,auto_capture_version,auto_capture_updated_at,auto_capture_reason,auto_capture_actor,tool_evidence_json,
 		coalesce(json_extract(config_json,'$.code_enabled'),0),coalesce(json_extract(config_json,'$.code_configured'),0),
 		coalesce(json_extract(config_json,'$.source'),''),coalesce(json_extract(config_json,'$.desired_revision'),0),
 		coalesce(json_extract(config_json,'$.operation_id'),''),coalesce(json_extract(config_json,'$.import_acl'),0),
@@ -76,7 +76,7 @@ const unifiedProjectColumns = `id,dataset_id,name,dataset_name,code_dataset_id,a
 func scanUnifiedProject(row scanner) (p Project, err error) {
 	var aliases string
 	err = row.Scan(&p.ID, &p.DatasetID, &p.Name, &p.DatasetName, &p.CodeDatasetID, &aliases, &p.Status,
-		&p.AutoCapture, &p.AutoCaptureVersion, &p.AutoCaptureUpdatedAt, &p.AutoCaptureReason, &p.AutoCaptureActor, &p.ToolGraphJSON,
+		&p.AutoCapture, &p.AutoCaptureVersion, &p.AutoCaptureUpdatedAt, &p.AutoCaptureReason, &p.AutoCaptureActor, &p.ToolEvidenceJSON,
 		&p.CodeEnabled, &p.CodeConfigured, &p.Source, &p.DesiredRevision, &p.OperationID, &p.ImportACL, &p.AppliedJSON, &p.ExtraJSON)
 	if err != nil {
 		return p, rowError(err)
@@ -215,7 +215,7 @@ func upsertUnifiedProject(ctx context.Context, tx *sql.Tx, p Project, revision .
 	}
 	return execOne(ctx, tx, `INSERT INTO projects(dataset_id,id,kind,name,dataset_name,code_dataset_id,
 			aliases_json,is_protected,auto_capture,auto_capture_version,auto_capture_updated_at,auto_capture_reason,auto_capture_actor,
-			tool_graph_json,config_json,created_at,updated_at)
+			tool_evidence_json,config_json,created_at,updated_at)
 			VALUES(?,?,'project',?,?,?,?,?,?,?,?,?,?,?,json_object('code_enabled',?,'code_configured',?,'source',?,
 			'desired_revision',?,'operation_id',?,'import_acl',?,'applied',json(?),'extra',json(?)),?,?)
 			ON CONFLICT(dataset_id) DO UPDATE SET id=excluded.id,name=excluded.name,dataset_name=excluded.dataset_name,
@@ -223,12 +223,12 @@ func upsertUnifiedProject(ctx context.Context, tx *sql.Tx, p Project, revision .
 			auto_capture=excluded.auto_capture,auto_capture_version=max(projects.auto_capture_version,excluded.auto_capture_version)
 				+(projects.auto_capture<>excluded.auto_capture AND excluded.auto_capture_version<=projects.auto_capture_version),
 			auto_capture_updated_at=excluded.auto_capture_updated_at,auto_capture_reason=excluded.auto_capture_reason,
-			auto_capture_actor=excluded.auto_capture_actor,tool_graph_json=excluded.tool_graph_json,
+			auto_capture_actor=excluded.auto_capture_actor,tool_evidence_json=excluded.tool_evidence_json,
 			config_json=json_patch(projects.config_json,excluded.config_json),
 			status=CASE WHEN projects.status='unbound' THEN 'active' ELSE projects.status END,deleted_at='',updated_at=excluded.updated_at
 			WHERE projects.kind='project' AND (projects.status='unbound' OR projects.id=excluded.id AND projects.status='active')`,
 		p.DatasetID, p.ID, p.Name, p.DatasetName, p.CodeDatasetID, stringListJSON(paths), isProtectedProject(p),
-		p.AutoCapture, p.AutoCaptureVersion, p.AutoCaptureUpdatedAt, p.AutoCaptureReason, p.AutoCaptureActor, defaultText(p.ToolGraphJSON, "{}"),
+		p.AutoCapture, p.AutoCaptureVersion, p.AutoCaptureUpdatedAt, p.AutoCaptureReason, p.AutoCaptureActor, defaultText(p.ToolEvidenceJSON, "{}"),
 		p.CodeEnabled, p.CodeConfigured, p.Source, p.DesiredRevision, p.OperationID, p.ImportACL,
 		defaultText(p.AppliedJSON, "{}"), defaultText(p.ExtraJSON, "{}"), now, now)
 }

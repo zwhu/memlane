@@ -124,7 +124,6 @@ type MonitorBusinessSummary struct {
 	HookErrorsCount           int                          `json:"hook_errors_count"`
 	HookErrors                []MonitorHookError           `json:"hook_errors,omitempty"`
 	BacklogFilesCount         int                          `json:"backlog_files_count,omitempty"`
-	LargestGraphDBBytes       int64                        `json:"largest_graph_db_bytes,omitempty"`
 	RecallQueries             *MonitorRecallQueryStats     `json:"recall_queries,omitempty"`
 }
 

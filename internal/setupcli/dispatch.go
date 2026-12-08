@@ -518,7 +518,7 @@ func (s *session) startLocal() {
 
 func ownerCurrent(owner bootstrap.OwnerRuntimeStatus, bundled string) bool {
 	return owner.State == "ready" && owner.OwnerLocked && !ownerStarting(owner) &&
-		!owner.StaleVersionDetected && !owner.GraphAssetsStale && bundled != "" && owner.RunningRuntimeHash == bundled
+		!owner.StaleVersionDetected && bundled != "" && owner.RunningRuntimeHash == bundled
 }
 
 func ownerStarting(owner bootstrap.OwnerRuntimeStatus) bool {
@@ -614,7 +614,6 @@ func (s *session) inspectOwner() (bootstrap.OwnerRuntimeStatus, bool) {
 	s.Daemon.OwnerFingerprint = SafeHash(owner.OwnerFingerprint, false)
 	s.Daemon.RunningRuntimeHash = SafeHash(owner.RunningRuntimeHash, true)
 	s.Daemon.StaleVersionDetected = owner.StaleVersionDetected
-	s.Daemon.GraphAssetsStale = owner.GraphAssetsStale
 	s.Daemon.DeveloperCheckout = owner.DeveloperCheckout
 	for name, value := range map[string]string{
 		"gateway_url": cmp.Or(s.config.GatewayURL, s.config.Control.URL), "project_control_url": s.config.Control.URL, "completion_url": s.config.CompletionURL,

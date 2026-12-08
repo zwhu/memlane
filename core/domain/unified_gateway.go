@@ -59,18 +59,18 @@ func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64, 
 		SELECT * FROM eligible WHERE archive_state<>'deleted' AND task_id IS NOT NULL
 		AND (?3='' OR (task_id=?3 AND capture_phase='pending'))
 		AND ((?2=0 AND capture_phase='pending' AND entry_id='') OR (capture_phase='saved' AND ready_to_extract AND (?2=0 OR row_id=?2)
-			AND (kind<>'capture_trace' OR extract_mode='tool_graph')))
+			AND kind<>'capture_trace'))
 		ORDER BY (capture_phase='pending') DESC,row_id LIMIT 1)
 		SELECT m.row_id,m.updated_at,m.task_id,m.dataset_id,m.project_id,m.session_id,m.agent_id,m.user_id,
 		m.kind,m.native_idem_key,m.capture_phase,m.delivery_purpose,m.payload_json,m.entry_id,
 		coalesce(json_extract(m.meta_json,'$.document_id'),''),coalesce(json_extract(m.meta_json,'$.content_hash'),''),
 		m.automatic,m.explicit_remember,m.engine_user,m.extract_mode
 		FROM eligible m JOIN first f ON m.row_id=f.row_id OR
-		(f.capture_phase='saved' AND f.kind IN ('capture_qa','capture_trace') AND m.dataset_id=f.dataset_id
+		(f.capture_phase='saved' AND f.kind='capture_qa' AND m.dataset_id=f.dataset_id
 				AND m.session_id=f.session_id AND m.agent_id=f.agent_id AND m.user_id=f.user_id
 		AND (m.engine_user,m.explicit_remember,m.extract_mode,m.automatic)=(f.engine_user,f.explicit_remember,f.extract_mode,f.automatic)
 		AND m.archive_state='available' AND m.task_id IS NOT NULL AND m.capture_phase='saved'
-		AND ((m.kind='capture_qa' OR m.kind='capture_trace' AND m.extract_mode='tool_graph') AND m.ready_to_extract OR
+		AND (m.kind='capture_qa' AND m.ready_to_extract OR
 			f.kind='capture_qa' AND m.kind='capture_trace' AND m.delivery_purpose='tool_evidence'
 			AND (m.ready_to_extract OR (m.extract_phase IN ('not_required','reviewed_empty') AND m.extract_attempt_id=''))
 			AND m.event_at<=(SELECT max(q.event_at) FROM eligible q
@@ -99,10 +99,7 @@ func (s *UnifiedStore) FinishGatewayDelivery(ctx context.Context, w UnifiedGatew
 		}
 		stamp := NowUTCMicro()
 		return execOne(ctx, tx, `UPDATE messages SET capture_phase='saved',entry_id=?,
-      extract_phase=CASE WHEN kind='capture_trace' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')<>'tool_graph'
-        THEN 'reviewed_empty'
-        WHEN kind='document' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')='tool_graph'
-        THEN 'not_required' ELSE 'queued' END,
+      extract_phase=CASE WHEN kind='capture_trace' THEN 'reviewed_empty' ELSE 'queued' END,
       meta_json=json_patch(meta_json,json_object('document_id',?,'content_hash',?,'capture_phase_at',?)),updated_at=?
       WHERE row_id=? AND capture_phase='pending' AND extract_phase='awaiting_capture' AND archive_state<>'deleted'
       AND `+unifiedInboxActiveProject, entry, doc, hash, stamp, stamp, w.RowID)
@@ -162,9 +159,9 @@ func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []Unifi
 		for _, w := range work {
 			// A rejected QA attempt must not strand its supporting traces in
 			// the failed queue. Preserve unknown leases for reconciliation.
-			if w.Kind == "capture_trace" && w.ExtractMode != "tool_graph" && attempt != "" &&
+			if w.Kind == "capture_trace" && attempt != "" &&
 				phase != "unknown" && phase != "succeeded" && phase != "reviewed_empty" {
-				enabled, err := unifiedProjectToolGraphEnabled(ctx, tx, w.ProjectID)
+				enabled, err := unifiedProjectToolEvidenceEnabled(ctx, tx, w.ProjectID)
 				if err != nil {
 					return err
 				}
@@ -724,12 +721,12 @@ func (s *UnifiedStore) OllamaSchemaEvidence(ctx context.Context, digest string) 
 func (s *UnifiedStore) GetRegistryDefaults(ctx context.Context) (p RegistryDefaults, err error) {
 	err = s.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(payload_json,'$.access'),'maintain'),
 		coalesce(json_extract(payload_json,'$.capture'),1),coalesce(json_extract(payload_json,'$.auto_process'),1),
-		coalesce(json_extract(payload_json,'$.registry_revision'),0),coalesce(json_extract(payload_json,'$.tool_graph'),'{}'),
+		coalesce(json_extract(payload_json,'$.registry_revision'),0),coalesce(json_extract(payload_json,'$.tool_evidence'),'{}'),
 		coalesce(json_extract(payload_json,'$.service_namespace'),''),coalesce(json_extract(payload_json,'$.runtime_catalog_imported'),0),
 		coalesce(json_extract(payload_json,'$.reserved_datasets'),'[]'),
 		coalesce(json_extract(payload_json,'$.host_targets'),'{}'),coalesce(json_extract(payload_json,'$.extra'),'{}')
 		FROM (SELECT coalesce((SELECT payload_json FROM ops_records WHERE `+unifiedDefaults+`),'{}') payload_json)`).
-		Scan(&p.Access, &p.Capture, &p.AutoProcess, &p.Revision, &p.ToolGraphJSON, &p.ServiceNamespace,
+		Scan(&p.Access, &p.Capture, &p.AutoProcess, &p.Revision, &p.ToolEvidenceJSON, &p.ServiceNamespace,
 			&p.RuntimeCatalogImported, &p.ReservedDatasetsJSON, &p.HostTargetsJSON, &p.ExtraJSON)
 	return
 }
@@ -939,58 +936,4 @@ func scanUserProfile(row scanner) (UserProfile, error) {
 		&p.Document.DataID, &p.Previous.DatasetID, &p.Previous.DataID, &p.ContentHash, &p.StartedAt, &p.UpdatedAt, &p.ProgressJSON,
 		&p.ExtraJSON)
 	return p, rowError(err)
-}
-
-const unifiedToolGraphColumns = `subject_id,ref_id,scope_id,coalesce(json_extract(payload_json,'$.user_id'),''),
-	coalesce(json_extract(payload_json,'$.legacy_status'),status),coalesce(json_extract(payload_json,'$.signature'),''),
-	coalesce(json_extract(payload_json,'$.error_code'),error_code),created_at,coalesce(json_extract(payload_json,'$.started_at'),''),
-	coalesce(json_extract(payload_json,'$.ended_at'),''),coalesce(json_extract(payload_json,'$.payload'),'{}')`
-
-type ToolGraphJob struct {
-	Scope, OperationID, DatasetID, UserID string
-	Status, Signature, ErrorCode          string
-	CreatedAt, StartedAt, EndedAt         string
-	PayloadJSON                           string
-}
-
-func scanUnifiedToolGraphJob(row scanner) (p ToolGraphJob, err error) {
-	err = row.Scan(&p.Scope, &p.OperationID, &p.DatasetID, &p.UserID, &p.Status, &p.Signature, &p.ErrorCode,
-		&p.CreatedAt, &p.StartedAt, &p.EndedAt, &p.PayloadJSON)
-	return p, rowError(err)
-}
-
-func (s *Store) UpsertToolGraphJob(ctx context.Context, p ToolGraphJob) error {
-	if requireIDs(p.OperationID) != nil || p.Scope != "control" && p.Scope != "service" {
-		return ErrInvalidArgument
-	}
-	status := p.Status
-	switch status {
-	case "queued":
-		status = "pending"
-	case "stopping":
-		status = "running"
-	case "completed":
-		status = "succeeded"
-	case "", "pending", "running", "succeeded", "failed", "result_unknown", "cancelled", "interrupted", "partial_failed":
-	default:
-		status = "archived"
-	}
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		now := NowUTCMicro()
-		return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
-			VALUES('tool-graph:'||json_array(?,?),'tool_graph_job',?,?,?,?,?,json_object('legacy_status',?,'user_id',?,'signature',?,
-			'started_at',?,'ended_at',?,'payload',json(?)),?,?)`+upsertOpStatusAndError,
-			p.Scope, p.OperationID, p.DatasetID, p.Scope, p.OperationID, status, p.ErrorCode, p.Status, p.UserID, p.Signature,
-			p.StartedAt, p.EndedAt, defaultText(p.PayloadJSON, "{}"), defaultText(p.CreatedAt, now), now)
-	})
-}
-
-func (s *Store) GetToolGraphJob(ctx context.Context, scope, operation string) (ToolGraphJob, error) {
-	return queryRow(ctx, s.Reader(), scanUnifiedToolGraphJob, `SELECT `+unifiedToolGraphColumns+
-		` FROM ops_records WHERE kind='tool_graph_job' AND subject_id=? AND ref_id=? ORDER BY updated_at DESC LIMIT 1`, scope, operation)
-}
-
-func (s *Store) ListToolGraphJobs(ctx context.Context, scope string) ([]ToolGraphJob, error) {
-	return queryList(ctx, s.Reader(), scanUnifiedToolGraphJob, `SELECT `+unifiedToolGraphColumns+
-		` FROM ops_records WHERE kind='tool_graph_job' AND (?1='' OR subject_id=?1) ORDER BY subject_id,ref_id`, scope)
 }

@@ -3,7 +3,6 @@ package bootstrap
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -170,14 +169,10 @@ func TestInspectOwnerRuntimeStatusReadOnly(t *testing.T) {
 	t.Parallel()
 	prepared := newReadOnlyRuntimeFixture(t)
 	assets := testRuntimeAssets("new runtime")
-	config := mustLoadRuntimeConfig(t, prepared.ConfigPath)
 	component := filepath.Join(prepared.HostHome, "missing components")
-	old := filepath.Join(component, "installation", "runtime-1111111111111111")
-	config.GraphAssets, _ = json.Marshal(filepath.Join(old, graphAssetsSuffix))
-	writeBootstrapTestJSON(t, prepared.ConfigPath, config)
 	before := readTestFile(t, prepared.ConfigPath)
 	status, err := InspectOwnerRuntimeStatus(context.Background(), prepared.ConfigPath, component, assets)
-	requireTest(t, err == nil && status.State == "stopped" && !status.GraphAssetsStale && !status.OwnerLocked && !status.HasReceipt, status, err)
+	requireTest(t, err == nil && status.State == "stopped" && !status.OwnerLocked && !status.HasReceipt, status, err)
 	if _, err := os.Stat(component); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
@@ -205,10 +200,6 @@ func TestInspectOwnerRuntimeStatusReportsStaleLiveOwner(t *testing.T) {
 	const oldHash = "1111111111111111"
 	oldRuntime := filepath.Join(component, "installation", "runtime-"+oldHash)
 	requireNoError(t, os.MkdirAll(oldRuntime, 0700))
-	config := mustLoadRuntimeConfig(t, prepared.ConfigPath)
-	graphPath := filepath.Join(oldRuntime, graphAssetsSuffix)
-	config.GraphAssets, _ = json.Marshal(graphPath)
-	writeBootstrapTestJSON(t, prepared.ConfigPath, config)
 	lock, err := daemon.AcquireOwner(prepared.StoreRoot)
 	requireNoError(t, err)
 	defer lock.Release()
@@ -220,7 +211,6 @@ func TestInspectOwnerRuntimeStatusReportsStaleLiveOwner(t *testing.T) {
 	requireNoError(t, lock.WriteRecord(record))
 	status, err := InspectOwnerRuntimeStatus(t.Context(), prepared.ConfigPath, component, testRuntimeAssets("new runtime"))
 	requireNoError(t, err)
-	requireTest(t, status.GraphAssetsPath == graphPath && !status.GraphAssetsStale, "graph assets status was not populated")
 	if status.State != "stale_runtime" || !status.OwnerLocked || !status.HasReceipt || status.OwnerPID != pid ||
 		status.OwnerFingerprint != daemon.OwnerFingerprint(record) || status.RunningRuntimeHash != oldHash || !status.StaleVersionDetected {
 		t.Fatalf("unexpected live owner status: %+v", status)
@@ -315,8 +305,6 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	requireNoError(t, err)
 	prepared.Resources = oldResources
 	cfg := mustLoadRuntimeConfig(t, prepared.ConfigPath)
-	graph := filepath.Join(oldResources, graphAssetsSuffix)
-	cfg.GraphAssets, _ = json.Marshal(graph)
 	cfg.ResourcesDir = oldResources
 	writeBootstrapTestJSON(t, prepared.ConfigPath, cfg)
 	t.Cleanup(func() {
@@ -357,8 +345,7 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	newOwner, err := daemon.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
 	requireTest(t, err == nil && daemon.OwnerFingerprint(newOwner) != daemon.OwnerFingerprint(oldOwner), newOwner, err)
 	status, err := InspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, filepath.Dir(install), newAssets)
-	if err != nil || status.RunningRuntimeHash != status.BundledRuntimeHash || status.GraphAssetsStale ||
-		status.GraphAssetsPath != "" {
+	if err != nil || status.RunningRuntimeHash != status.BundledRuntimeHash {
 		t.Fatal(status, err)
 	}
 }
