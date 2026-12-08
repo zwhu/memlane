@@ -8,6 +8,10 @@ const customType = "memlane-cognee-context";
 const processing = () => process.env.MEMLANE_PROCESSING_SESSION === "1";
 const text = (content: unknown): string => typeof content === "string" ? content :
   Array.isArray(content) ? content.filter(b => b?.type === "text").map(b => b.text).join("\n") : "";
+const mediaPlaceholder = (images: unknown): string => {
+  if (!Array.isArray(images) || images.length === 0) return "";
+  return images.length === 1 ? "[图片]" : `[图片 ×${images.length}]`;
+};
 
 const call: MemoryCall = async (path, payload, signal) => {
   if (processing()) return { status: "skipped_processing_session" };
@@ -39,11 +43,11 @@ const call: MemoryCall = async (path, payload, signal) => {
 };
 
 export default function (pi: ExtensionAPI) {
-  let prompt = "", turn = "", promptTime = "";
+  let prompt = "", captureQuestion = "", turn = "", promptTime = "";
   let recalledSession = "", recalledCwd = "", recalledContent = "";
   const inputs = new Map<string, unknown>();
   const clearRecalled = () => { recalledSession = ""; recalledCwd = ""; recalledContent = ""; };
-  const resetTurn = () => { prompt = ""; turn = ""; promptTime = ""; inputs.clear(); };
+  const resetTurn = () => { prompt = ""; captureQuestion = ""; turn = ""; promptTime = ""; inputs.clear(); };
   const resetSession = () => { resetTurn(); clearRecalled(); };
   pi.on("session_start", async () => resetSession());
   pi.on("session_shutdown", async (_event, ctx) => {
@@ -61,7 +65,9 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_end", async () => resetTurn());
   pi.on("before_agent_start", async event => {
     if (processing()) return;
-    prompt = event.prompt.trim(); turn = randomUUID(); promptTime = new Date().toISOString();
+    prompt = typeof event.prompt === "string" ? event.prompt.trim() : "";
+    captureQuestion = prompt || mediaPlaceholder((event as { images?: unknown }).images);
+    turn = randomUUID(); promptTime = new Date().toISOString();
   });
   pi.on("context", async (event, ctx) => {
     const messages = event.messages.filter(m => !(m.role === "custom" && m.customType === customType));
@@ -96,11 +102,11 @@ export default function (pi: ExtensionAPI) {
     return { messages };
   });
   pi.on("message_end", async ({ message }, ctx) => {
-    if (processing() || message.role !== "assistant" || message.stopReason !== "stop" || !turn || !prompt) return;
+    if (processing() || message.role !== "assistant" || message.stopReason !== "stop" || !turn || !captureQuestion) return;
     const answer = text(message.content).trim();
     if (!answer) return;
     await call("/ingest", { kind: "capture_qa", workspace: ctx.cwd, session_id: ctx.sessionManager.getSessionId(),
-      message_id: turn, content: { question: prompt, answer, prompt_time: promptTime, time: new Date().toISOString() } });
+      message_id: turn, content: { question: captureQuestion, answer, prompt_time: promptTime, time: new Date().toISOString() } });
   });
   pi.on("tool_execution_start", async event => {
     if (!processing()) inputs.set(event.toolCallId, event.args);

@@ -456,6 +456,9 @@ func captureWithOptions(host string, in object, event string, allowEmptyQuestion
 		return "capture_trace", id, content, &o
 	}
 	question, answer := stringField(fields, "question", "prompt"), stringField(fields, "answer", "last_assistant_message")
+	if question == "" {
+		question = payloadMediaPlaceholder(fields)
+	}
 	if answer == "" || (!allowEmptyQuestion && question == "") {
 		return "", "", nil, nil
 	}

@@ -231,6 +231,9 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 				switch stringField(payload, "role") {
 				case "user":
 					text := transcriptText(payload["content"], false)
+					if text == "" && !hasToolResultBlock(payload["content"]) {
+						text = transcriptMediaPlaceholder(payload["content"])
+					}
 					if !hasAnyPrefix(text, codexInjectedPrefixes) {
 						addTranscriptPrompt(&codexResponseUnits, text, stamp, "", "")
 					}
@@ -255,6 +258,9 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 				if text == "" {
 					text = transcriptText(payload["content"], !user)
 				}
+				if user && text == "" {
+					text = payloadMediaPlaceholder(payload)
+				}
 				if user {
 					addTranscriptPrompt(&codexEventUnits, text, stamp, turnID, "")
 				} else {
@@ -264,7 +270,11 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 				item, _ := payload["item"].(object)
 				switch stringField(item, "type") {
 				case "UserMessage":
-					addTranscriptPrompt(&codexEventUnits, transcriptText(item["content"], false), stamp, turnID, stringField(item, "id"))
+					text := transcriptText(item["content"], false)
+					if text == "" {
+						text = transcriptMediaPlaceholder(item["content"])
+					}
+					addTranscriptPrompt(&codexEventUnits, text, stamp, turnID, stringField(item, "id"))
 				case "AgentMessage":
 					setTranscriptAnswer(codexEventUnits, transcriptText(item["content"], true), stamp, turnID)
 				}
@@ -289,6 +299,9 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 			}
 			if hasToolResultBlock(content) || rec["isMeta"] == true || rec["isCompactSummary"] == true {
 				continue
+			}
+			if rawText == "" {
+				rawText = transcriptMediaPlaceholder(content)
 			}
 			addTranscriptPrompt(&claudeUnits, rawText, stamp, "", stringField(rec, "uuid"))
 		}

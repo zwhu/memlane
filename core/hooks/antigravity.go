@@ -29,6 +29,11 @@ type antigravityToolCall struct {
 	Args map[string]any `json:"args"`
 }
 
+type antigravityMedia struct {
+	MimeType string `json:"mime_type"`
+	URI      string `json:"uri"`
+}
+
 type antigravityTranscriptRecord struct {
 	StepIndex       *int                  `json:"step_index"`
 	Source          string                `json:"source"`
@@ -36,6 +41,7 @@ type antigravityTranscriptRecord struct {
 	Status          string                `json:"status"`
 	CreatedAt       string                `json:"created_at"`
 	Content         string                `json:"content"`
+	Media           []antigravityMedia    `json:"media"`
 	ToolCalls       []antigravityToolCall `json:"tool_calls"`
 	TruncatedFields []string              `json:"truncated_fields"`
 }
@@ -451,6 +457,9 @@ func normalizeAntigravityStopCapture(in object) (object, bool, error) {
 			question = cleanAntigravityUserText(stringField(in, "lastUserInput"))
 		}
 		if question == "" {
+			question = payloadMediaPlaceholder(in)
+		}
+		if question == "" {
 			return nil, false, nil
 		}
 		out := maps.Clone(in)
@@ -490,6 +499,9 @@ func normalizeAntigravityStopCapture(in object) (object, bool, error) {
 	question := cleanAntigravityUserText(user.Content)
 	if lastInput := cleanAntigravityUserText(stringField(in, "lastUserInput", "question", "prompt")); lastInput != "" && (question == "" || len(user.TruncatedFields) > 0) {
 		question = lastInput
+	}
+	if question == "" {
+		question = antigravityMediaPlaceholder(user.Media, in)
 	}
 	answer := strings.TrimSpace(assistant.Content)
 	if question == "" || answer == "" {
