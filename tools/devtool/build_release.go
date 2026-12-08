@@ -25,16 +25,6 @@ import (
 	"unicode/utf8"
 )
 
-const graphDist = "web/official-graph/dist"
-
-var RequiredGraphDistFiles = []string{"index.html", "app.js", "app.css", "host.css", "app.js.LEGAL.txt", "THIRD-PARTY-LICENSES.txt", "build.json"}
-var RequiredGraphFiles = func() []string {
-	files := []string{graphDist + "/assets.json"}
-	for _, name := range RequiredGraphDistFiles {
-		files = append(files, graphDist+"/"+name)
-	}
-	return files
-}()
 var RequiredLicenseFiles = []string{"LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"}
 var SecretMarkers = []string{"Bearer ", "X-Api-Key", "management.token", "owner.token", ".local/"}
 var secretPrefix = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])sk-`)
@@ -228,63 +218,6 @@ func verifyBundledLicenses(appPath, sourceRoot string) (map[string]string, error
 
 func missingAssets(root string, paths []string) []string {
 	return slices.DeleteFunc(slices.Clone(paths), func(path string) bool { return validAsset(filepath.Join(root, path)) })
-}
-
-func verifyGraphAssets(root string) ([]string, error) {
-	dir := filepath.Join(root, graphDist)
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("missing or invalid embedded graph assets directory: %s", dir)
-	}
-	if missing := missingAssets(root, RequiredGraphFiles); len(missing) > 0 {
-		return nil, fmt.Errorf("missing or invalid embedded graph assets: %s", strings.Join(missing, ", "))
-	}
-	manifest, err := readJSONObject(filepath.Join(dir, "assets.json"))
-	if err != nil {
-		return nil, fmt.Errorf("invalid graph assets.json: %w", err)
-	}
-	if manifest["protocol"] != json.Number("1") || manifestString(manifest, "upstream") == "" {
-		return nil, errors.New("invalid graph assets.json protocol or upstream metadata")
-	}
-	files, _ := manifest["files"].(map[string]any)
-	if len(files) == 0 {
-		return nil, errors.New("graph assets.json missing files digest map")
-	}
-	missing := slices.DeleteFunc(slices.Clone(RequiredGraphDistFiles), func(name string) bool {
-		_, ok := files[name]
-		return ok
-	})
-	if len(missing) > 0 {
-		slices.Sort(missing)
-		return nil, fmt.Errorf("graph assets.json missing required entries: %s", strings.Join(missing, ", "))
-	}
-	for _, name := range sortedKeys(files) {
-		if name == "" || name == "." || filepath.Base(name) != name || strings.ContainsAny(name, "/\\") {
-			return nil, fmt.Errorf("invalid graph asset filename in assets.json: %q", name)
-		}
-		expected, _ := files[name].(string)
-		if len(expected) != 64 {
-			return nil, fmt.Errorf("invalid sha256 digest in assets.json for %s", name)
-		}
-		target := filepath.Join(dir, name)
-		if !validAsset(target) {
-			return nil, fmt.Errorf("missing or invalid graph asset listed in assets.json: %s", name)
-		}
-		digest, err := sha256File(target)
-		if err != nil {
-			return nil, err
-		}
-		if digest != expected {
-			return nil, fmt.Errorf("graph asset sha256 mismatch for %s: got %s, expected %s", name, digest, expected)
-		}
-	}
-	build, err := readJSONObject(filepath.Join(dir, "build.json"))
-	if err != nil {
-		return nil, fmt.Errorf("invalid graph build.json: %w", err)
-	}
-	if missing, ok := build["missingLicenseTexts"].([]any); !ok || len(missing) != 0 {
-		return nil, fmt.Errorf("graph build.json has unresolved missingLicenseTexts: %v", build["missingLicenseTexts"])
-	}
-	return slices.Clone(RequiredGraphFiles), nil
 }
 
 func plistStrings(raw []byte) (map[string]string, error) {
@@ -651,10 +584,6 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if err != nil {
 		return 1, nil, err
 	}
-	graphFiles, err := verifyGraphAssets(buildRoot)
-	if err != nil {
-		return 1, nil, err
-	}
 	licenses, err := verifyLicenseSources(buildRoot)
 	if err != nil {
 		return 1, nil, err
@@ -688,7 +617,7 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	details := map[string]any{"manifest": manifest, "out_dir": outDir, "platform_dir": platformDir}
 	if opts.dryRun {
 		maps.Copy(receipt, map[string]any{
-			"status": "dry_run", "graph_assets": graphFiles, "license_files": licenses,
+			"status": "dry_run", "license_files": licenses,
 			"command": args, "planned_app": appPath, "planned_dmg": dmgPath, "planned_checksums": filepath.Join(platformDir, checksumName),
 		})
 		maps.Copy(receipt, details)

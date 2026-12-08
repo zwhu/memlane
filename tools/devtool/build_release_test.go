@@ -170,9 +170,8 @@ func TestPackagedCLIDoctorRejectsTimeoutSlowExecutionAndTempPath(t *testing.T) {
 }
 
 type repoFixture struct {
-	version, minSystem  string
-	noGraph, undeclared bool
-	missingLicenses     []string
+	version, minSystem string
+	undeclared         bool
 }
 
 func writeFakeRepo(t *testing.T, root string, fixture repoFixture) {
@@ -191,52 +190,14 @@ func writeFakeRepo(t *testing.T, root string, fixture repoFixture) {
 	for _, name := range RequiredLicenseFiles {
 		putTest(t, filepath.Join(root, name), name+" text\n")
 	}
-	if fixture.noGraph {
-		return
-	}
-	const upstream = "8853378eae5366addb064e758e560a456146ae1a"
-	payloads := map[string]string{"build.json": encodeFixture(t, map[string]any{
-		"upstream": upstream, "missingLicenseTexts": append([]string{}, fixture.missingLicenses...),
-	})}
-	for _, name := range RequiredGraphDistFiles {
-		if name != "build.json" {
-			payloads[name] = "synthetic " + name + "\n"
-		}
-	}
-	hashes := make(map[string]string)
-	for name, body := range payloads {
-		putTest(t, filepath.Join(root, graphDist, name), body)
-		hashes[name] = fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
-	}
-	putTest(t, filepath.Join(root, graphDist, "assets.json"), encodeFixture(t, map[string]any{"protocol": 1, "upstream": upstream, "files": hashes}))
 }
 
-func TestValidateManifestAndGraphAssetsIntegrity(t *testing.T) {
+func TestValidateReleaseManifest(t *testing.T) {
 	t.Parallel()
 	for _, fixture := range []repoFixture{{version: "0.0.1"}, {minSystem: "14.0"}} {
 		root := t.TempDir()
 		writeFakeRepo(t, root, fixture)
 		result(loadReleaseManifest(root)).fails(t, "mygo.json")
-	}
-	for _, tc := range []struct {
-		fixture repoFixture
-		change  func(*testing.T, string)
-		want    string
-	}{
-		{fixture: repoFixture{noGraph: true}, want: "assets directory"},
-		{change: func(t *testing.T, root string) {
-			requireEqual(t, result(verifyGraphAssets(root)).must(t), RequiredGraphFiles)
-			putTest(t, filepath.Join(root, graphDist, "app.css"), "body{color:red}\n")
-		}, want: "sha256 mismatch for app.css"},
-		{change: func(t *testing.T, root string) { must(t, os.Remove(filepath.Join(root, graphDist, "host.css"))) }, want: "host.css"},
-		{fixture: repoFixture{missingLicenses: []string{"example-pkg@1.0.0"}}, want: "missingLicenseTexts"},
-	} {
-		root := t.TempDir()
-		writeFakeRepo(t, root, tc.fixture)
-		if tc.change != nil {
-			tc.change(t, root)
-		}
-		result(verifyGraphAssets(root)).fails(t, tc.want)
 	}
 }
 
@@ -318,9 +279,9 @@ func TestVerifyInfoPlistNormalizeDMGAndSHA256Sums(t *testing.T) {
 	requireEqual(t, readTest(t, sumsPath), digest+"  "+name+"\n")
 }
 
-func initGitRepo(t *testing.T, root string, noGraph bool) string {
+func initGitRepo(t *testing.T, root string, fixture repoFixture) string {
 	t.Helper()
-	writeFakeRepo(t, root, repoFixture{noGraph: noGraph})
+	writeFakeRepo(t, root, fixture)
 	putTest(t, filepath.Join(root, "README.md"), "# fixture\n")
 	commitFixtures(t, root)
 	return strings.TrimSpace(devtoolGit(t, root, "rev-parse", "HEAD"))
@@ -329,9 +290,8 @@ func initGitRepo(t *testing.T, root string, noGraph bool) string {
 func TestDryRunGitRefValidatesTargetRefNotDirtyWorkspace(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	head := initGitRepo(t, root, false)
+	head := initGitRepo(t, root, repoFixture{})
 	writeFakeRepo(t, root, repoFixture{version: "0.0.1"})
-	putTest(t, filepath.Join(root, graphDist, "app.css"), "dirty-tamper\n")
 	out := filepath.Join(root, "out")
 	opts := result(parseBuildOptions([]string{"--git-ref", "HEAD", "--out-dir", out, "--dry-run", "--json"}, io.Discard)).must(t)
 	deps := buildDeps{}
@@ -372,12 +332,12 @@ func TestDryRunGitRefValidatesTargetRefNotDirtyWorkspace(t *testing.T) {
 		requireEqual(t, readTest(t, filepath.Join(root, name)), body)
 	}
 	require(t, !strings.Contains(devtoolGit(t, root, "worktree", "list", "--porcelain"), worktreeParent), "temporary worktree still registered")
-	noGraph := t.TempDir()
-	commit := initGitRepo(t, noGraph, true)
-	writeFakeRepo(t, noGraph, repoFixture{})
+	undeclared := t.TempDir()
+	commit := initGitRepo(t, undeclared, repoFixture{undeclared: true})
+	writeFakeRepo(t, undeclared, repoFixture{})
 	opts.gitRef = commit
-	_, _, err = runBuild(noGraph, opts, deps)
-	requireError(t, err, "embedded graph assets directory")
+	_, _, err = runBuild(undeclared, opts, deps)
+	requireError(t, err, "must declare license files")
 }
 
 func prepareBuiltAppFixture(t *testing.T, root, out string) (string, string) {
@@ -452,14 +412,14 @@ func TestExecuteBuildRunsContractSmokeFailClosedAndSupportsSkip(t *testing.T) {
 	}
 }
 
-func TestRealRepoGraphAssetsAndReleaseDryRun(t *testing.T) {
+func TestRealRepoReleaseDryRun(t *testing.T) {
 	t.Parallel()
 	root := result(findRepoRoot()).must(t)
-	graph := result(verifyGraphAssets(root)).must(t)
+	licenses := result(verifyLicenseSources(root)).must(t)
 	opts := result(parseBuildOptions([]string{"--dry-run", "--json"}, io.Discard)).must(t)
 	code, receipt, err := runBuild(root, opts, buildDeps{})
 	must(t, err)
 	requireEqual(t, code, 0)
 	requireEqual(t, receipt["status"], "dry_run")
-	requireEqual(t, receipt["graph_assets"], graph)
+	requireEqual(t, receipt["license_files"], licenses)
 }

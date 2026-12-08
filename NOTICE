@@ -19,9 +19,6 @@ Modified files relative to core/engine/native/:
 
 See core/engine/native/prompts/NOTICE for the adaptation details.
 
-The graph canvas under web/official-graph/ includes Apache-2.0 licensed
-components listed in THIRD_PARTY_LICENSES.md.
-
 This product embeds sqlite-vec (modernc.org/sqlite/vec, v0.1.9).
 Copyright (c) 2024 Alex Garcia. Licensed under the MIT License.
 The full license text is in THIRD_PARTY_LICENSES.md.

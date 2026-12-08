@@ -6,7 +6,7 @@ Memlane 基于多个开源项目构建。本文件按核心直接依赖清单列
 
 | 组件 | 锁定版本 | 许可协议 | 用途说明 |
 | --- | --- | --- | --- |
-| `github.com/egoist/mygo` | `v0.11.1` | MIT | macOS 原生桌面界面与窗口/托盘运行时框架（主界面纯自绘，图谱画布使用沙箱官方 WebView） |
+| `github.com/egoist/mygo` | `v0.11.1` | MIT | macOS 原生桌面界面与窗口/托盘运行时框架（主界面纯自绘） |
 | `github.com/ebitengine/purego` | `v0.11.1` | Apache-2.0 | 免 CGO 调用 macOS 原生系统框架 |
 | `github.com/go-text/typesetting` | `v0.3.5` | Unlicense / MIT / BSD | 原生文本排版与字体塑形引擎 |
 | `golang.org/x/image` | `v0.46.0` | BSD-3-Clause | 图像解码与绘制原语 |
@@ -49,16 +49,3 @@ SOFTWARE.
 提交 `ec6f40859e5f2df9e7862dde27d580ac3268ed43`。
 Copyright (c) 2024 Topoteretes UG (haftungsbeschraenkt)。
 适用 Apache License, Version 2.0。改编细节见 [原生引擎 NOTICE](core/engine/native/prompts/NOTICE)。
-
-## 2. 内嵌官方图谱前端依赖（`web/official-graph/`）
-
-官方图谱局部资源随桌面端二进制嵌入（仅运行于无网络、无凭证的私有协议沙箱 WebView）。上游完整许可正文与全部传递前端依赖声明见 [`web/official-graph/dist/COGNEE-LICENSE`](web/official-graph/dist/COGNEE-LICENSE) 与 [`web/official-graph/dist/THIRD-PARTY-LICENSES.txt`](web/official-graph/dist/THIRD-PARTY-LICENSES.txt)，锁定版本见 [`web/official-graph/pnpm-lock.yaml`](web/official-graph/pnpm-lock.yaml)。
-
-| 组件 | 锁定版本 | 许可协议 | 用途说明 |
-| --- | --- | --- | --- |
-| `cognee` 官方图谱前端模块（上游固定提交 `8853378eae5366addb064e758e560a456146ae1a`） | `8853378` | Apache-2.0 | 知识图谱 Canvas 渲染、力导向布局、命中测试与节点详情面板 |
-| `react` / `react-dom` | `19.2.4` | MIT | 官方图谱局部前端组件运行时 |
-| `@mantine/core` / `@mantine/hooks` | `8.3.14` | MIT | 官方图谱面板与交互控件基础组件库 |
-| `d3`（含 `d3-array` `3.2.4`、`d3-color` `3.1.0`、`d3-force` `3.0.0`、`d3-polygon` `3.0.1`） | `7.9.0` | ISC | 图谱力导向模拟、缩放相机与几何计算 |
-| `react-remove-scroll-bar`（传递依赖） | `2.3.8` | MIT | Mantine 浮层滚动锁定辅助（已随附上游 MIT 许可正文） |
-| `use-composed-ref`（传递依赖） | `1.4.0` | MIT | Mantine Ref 组合辅助（已随附上游声明 MIT 许可正文） |
