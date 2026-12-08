@@ -40,7 +40,7 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 				}
 			case "记忆提炼":
 				a.generationConfiguration(c)
-				kitui.Group(c, tok, "提炼策略", "", nil, func() { a.globalToolGraphSettings(c) })
+				kitui.Group(c, tok, "提炼策略", "", nil, func() { a.globalToolEvidenceSettings(c) })
 			case "服务":
 				a.ViewServiceOverview(c)
 			case "通用":
@@ -167,7 +167,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 					paddedMetaRow(c, tok, a.access.DirectoryError, tok.Danger)
 				}
 			})
-			a.projectToolGraphSettings(c, p)
+			a.projectToolEvidenceSettings(c, p)
 			if !p.IsProtected() {
 				a.projectRemoveSection(c, p)
 			}

@@ -63,7 +63,7 @@ func (a *App) searchProjectName(dataset string) string {
 }
 
 func (a *App) searchTargetProject() (Project, bool) {
-	if (a.page == "知识" || a.page == "图谱") && a.project >= 0 && a.project < len(a.Config.Projects) {
+	if a.page == "知识" && a.project >= 0 && a.project < len(a.Config.Projects) {
 		return a.Config.Projects[a.project], true
 	}
 	for _, p := range a.Config.Projects {

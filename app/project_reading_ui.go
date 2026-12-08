@@ -73,9 +73,6 @@ func (a *App) restoreReadingLocation(v *readingLocation) {
 	if p, ok := a.current(); ok && v.SearchOrigin != nil && v.SearchAnchor != nil && v.SearchIdentity == a.readingIdentity && v.SearchAnchor.Dataset == p.Dataset {
 		a.searchOrigin, a.searchPane, a.searchAnchor = v.SearchOrigin, a.state(), v.SearchAnchor
 	}
-	if v.Page == "图谱" {
-		a.loadGraph()
-	}
 }
 
 var (
@@ -131,7 +128,7 @@ func (a *App) projectHeader(c *ui.Context) {
 				title = "项目设置"
 			}
 			headerTitle(kitui.IconSettings, title)
-		case "知识", "图谱":
+		case "知识":
 			if p, ok := a.current(); ok {
 				headerTitle(kitui.IconFolder, p.Name)
 				if p.Path != "" {
@@ -178,16 +175,14 @@ func (a *App) projectNavigation(c *ui.Context) {
 func (a *App) projectTabs(c *ui.Context) {
 	selected := 0
 	switch {
-	case a.page == "图谱":
-		selected = 3
 	case a.kind == "管理" || (a.page == "设置" && a.settingsOrigin != nil):
-		selected = 4
+		selected = 3
 	case a.kind == "遗忘盒子":
 		selected = 2
 	case a.kind != "知识":
 		selected = 1
 	}
-	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, []string{"记忆", "原始记录", "遗忘盒子", "图谱", "管理"}, func() {
+	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, []string{"记忆", "原始记录", "遗忘盒子", "管理"}, func() {
 		a.projectUI.InfoOpen = false
 		if selected != 0 && a.page == "知识" && a.kind == "知识" {
 			a.clearInlineSource(a.state())
@@ -200,9 +195,6 @@ func (a *App) projectTabs(c *ui.Context) {
 		case 2:
 			a.switchProjectKind("遗忘盒子")
 		case 3:
-			a.navigate("图谱", a.project)
-			a.loadGraph()
-		case 4:
 			a.openProjectSettings(a.project)
 		}
 	})

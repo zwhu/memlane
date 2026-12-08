@@ -43,29 +43,29 @@ func TestProjectNoticeBannerAboveTabsAcrossReadingAndGraph(t *testing.T) {
 
 	readBanner, ok := tt.Find("原因：提炼服务连接超时")
 	requiref(t, ok, "missing notice banner on reading page, got %v", tt.Texts())
-	readTab, ok := tt.Find("图谱")
-	requiref(t, ok, "missing 图谱 tab on reading page, got %v", tt.Texts())
+	readTab, ok := tt.Find("管理")
+	requiref(t, ok, "missing 管理 tab on reading page, got %v", tt.Texts())
 	if !(readBanner.Y < readTab.Y) {
 		t.Fatalf("reading page banner Y=%.1f must be above tabs Y=%.1f", readBanner.Y, readTab.Y)
 	}
 
-	a.page = "图谱"
-	a.graphController.Mode = "实体关系"
-	a.graphController.AssetsChecked = true
+	a.page = "知识"
+	a.kind = "管理"
+	a.access.OpenProject = a.Config.Projects[0].ID
 	tt.Frame()
 
-	graphBanner, ok := tt.Find("原因：提炼服务连接超时")
-	requiref(t, ok, "missing notice banner on graph page, got %v", tt.Texts())
-	graphTab, ok := tt.Find("图谱")
-	requiref(t, ok, "missing 图谱 tab on graph page, got %v", tt.Texts())
-	if !(graphBanner.Y < graphTab.Y) {
-		t.Fatalf("graph page banner Y=%.1f must be above tabs Y=%.1f", graphBanner.Y, graphTab.Y)
+	mgmtBanner, ok := tt.Find("原因：提炼服务连接超时")
+	requiref(t, ok, "missing notice banner on management page, got %v", tt.Texts())
+	mgmtTab, ok := tt.Find("管理")
+	requiref(t, ok, "missing 管理 tab on management page, got %v", tt.Texts())
+	if !(mgmtBanner.Y < mgmtTab.Y) {
+		t.Fatalf("management page banner Y=%.1f must be above tabs Y=%.1f", mgmtBanner.Y, mgmtTab.Y)
 	}
-	if math.Abs(float64(readBanner.Y-graphBanner.Y)) > 0.5 {
-		t.Errorf("banner Y shifted between reading (%.1f) and graph (%.1f)", readBanner.Y, graphBanner.Y)
+	if math.Abs(float64(readBanner.Y-mgmtBanner.Y)) > 0.5 {
+		t.Errorf("banner Y shifted between reading (%.1f) and management (%.1f)", readBanner.Y, mgmtBanner.Y)
 	}
-	if math.Abs(float64(readTab.Y-graphTab.Y)) > 0.5 {
-		t.Errorf("tabs Y shifted between reading (%.1f) and graph (%.1f)", readTab.Y, graphTab.Y)
+	if math.Abs(float64(readTab.Y-mgmtTab.Y)) > 0.5 {
+		t.Errorf("tabs Y shifted between reading (%.1f) and management (%.1f)", readTab.Y, mgmtTab.Y)
 	}
 }
 
@@ -258,7 +258,7 @@ func TestCaptureGlobalUIFixScreenshots(t *testing.T) {
 		)
 		save("global-fallback-doc-icon", pr, dark)
 
-		// 2. Notice banner position on 记忆 vs 图谱 (both must place banner above tabs at identical Y).
+		// 2. Notice banner position on 记忆 vs 管理 (both must place banner above tabs at identical Y).
 		bannerApp := projectUIFixture()
 		bannerApp.Config.ConfigFile = "/synthetic/runtime.json"
 		bannerApp.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777"}
@@ -280,9 +280,8 @@ func TestCaptureGlobalUIFixScreenshots(t *testing.T) {
 		bannerApp.page = "知识"
 		bannerApp.kind = "知识"
 		save("global-banner-reading", bannerApp, dark)
-		bannerApp.page = "图谱"
-		bannerApp.graphController.Mode = "实体关系"
-		bannerApp.graphController.AssetsChecked = true
-		save("global-banner-graph", bannerApp, dark)
+		bannerApp.kind = "管理"
+		bannerApp.access.OpenProject = bannerApp.Config.Projects[0].ID
+		save("global-banner-management", bannerApp, dark)
 	}
 }

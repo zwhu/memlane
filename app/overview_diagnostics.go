@@ -38,7 +38,7 @@ var (
 	}
 	failureStageLabels = map[string]string{
 		"memify_pipeline": "提炼记忆流水线", "cognify_pipeline": "提炼记忆流水线", "memify": "提炼记忆任务", "improve": "提炼记忆任务", "cognify": "提炼记忆任务",
-		"add_pipeline": "记录保存流程", "add": "记录保存任务", "remember": "记录保存任务", "code_graph_pipeline": "更新代码图谱流水线",
+		"add_pipeline": "记录保存流程", "add": "记录保存任务", "remember": "记录保存任务",
 		"recall": "召回记忆", "search": "搜索记忆", "forget": "清理内容", "delete": "清理内容", "prune": "清理内容",
 	}
 	diagnosticIdentifier = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,160}$`)

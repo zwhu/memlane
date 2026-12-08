@@ -118,8 +118,6 @@ func ActivityName(name string) string {
 		return "召回记忆"
 	case "forget", "delete", "prune":
 		return "清理内容"
-	case "code_graph_pipeline":
-		return "更新代码图谱"
 	default:
 		return "记忆活动"
 	}

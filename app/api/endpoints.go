@@ -167,11 +167,6 @@ func (c *Client) RecentSearch(ctx context.Context, limit int) (RecentSearchRespo
 	return requestValue[RecentSearchResponse](ctx, c, http.MethodGet, "/api/search/recent", q, nil)
 }
 
-func (c *Client) Graph(ctx context.Context, projectID, datasetID, filter string) (GraphResponse, error) {
-	q := queryStrings("project_id", projectID, "dataset_id", datasetID, "filter", filter)
-	return requestValue[GraphResponse](ctx, c, http.MethodGet, "/api/graph", q, nil)
-}
-
 func (c *Client) GetGeneration(ctx context.Context) (GenerationOverviewResponse, error) {
 	return requestValue[GenerationOverviewResponse](ctx, c, http.MethodGet, "/api/generation", nil, nil)
 }

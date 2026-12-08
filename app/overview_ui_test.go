@@ -577,14 +577,7 @@ func TestDesktopPagesSuppressTransientLoadingAndRefreshFlicker(t *testing.T) {
 			tt.Frame()
 			requiref(t, tt.HasText("此项目暂无文档"), "[%s] empty raw records disappeared during background refresh: %v", appearance, tt.Texts())
 
-			// 3. 项目 -> 图谱：a.graphController.Loading=true 时工具栏无“正在读取…”。
-			a.page = "图谱"
-			a.graphController.Mode = "实体关系"
-			a.graphController.Loading = true
-			tt.Frame()
-			requiref(t, !(tt.HasText("正在读取…") || !tt.HasText("刷新图谱")), "[%s] graph toolbar flashed loading text or hid action: %v", appearance, tt.Texts())
-
-			// 4. 项目 -> 管理：q.Loading 与未载入消息状态不闪“更新中…”/“正在读取消息状态…”。
+			// 3. 项目 -> 管理：q.Loading 与未载入消息状态不闪“更新中…”/“正在读取消息状态…”。
 			sa := settingsFixture()
 			setTestAppearance(t, sa, appearance)
 			sa.kind = "管理"

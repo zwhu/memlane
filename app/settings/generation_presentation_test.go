@@ -130,7 +130,7 @@ func TestProcessingSourcesDoNotEnableWhileConfiguring(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Children(func() {
 			a.generationConfiguration(c)
-			a.globalToolGraphSettings(c)
+			a.globalToolEvidenceSettings(c)
 		})
 	}, 1200, 820)
 	clickProjectUI(t, tt, "直接调用模型 API")

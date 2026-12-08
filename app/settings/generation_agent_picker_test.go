@@ -209,7 +209,7 @@ func TestCaptureAgentModelPickerScreenshots(t *testing.T) {
 		a := newTestHost(Config{}, nil)
 		a.SetSection("记忆提炼")
 		a.access.Loaded = true
-		a.access.Directory.ToolGraph.GlobalEnabled = true
+		a.access.Directory.ToolEvidence.GlobalEnabled = true
 		g := agentModelPickerFixture()
 		a.integrations = IntegrationState{
 			Loaded: true, GenerationLoaded: true, Generation: g,

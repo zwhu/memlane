@@ -402,7 +402,7 @@ func (a *Controller) ServiceDiagnosticText() string {
 			if s.GenerationReceiptVerified != nil {
 				add(true, "模型回执校验: %v", *s.GenerationReceiptVerified)
 			}
-			add(s.BacklogFilesCount > 0 || s.LargestGraphDBBytes > 0, "积压文件数: %d | 最大图谱库: %s", s.BacklogFilesCount, FormatBytesCompact(s.LargestGraphDBBytes))
+			add(s.BacklogFilesCount > 0, "积压文件数: %d", s.BacklogFilesCount)
 			if rq := s.RecallQueries; rq != nil && rq.TotalQueries > 0 {
 				rate := ""
 				if rq.HitRate != nil {

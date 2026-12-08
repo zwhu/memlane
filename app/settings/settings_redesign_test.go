@@ -480,28 +480,28 @@ func TestSameNameProjectsHaveDistinctChoicesAndNeverShareSearchScope(t *testing.
 	requiref(t, !(labels[0] != "same · one" || labels[1] != "same · two" || labels[2] == "全部项目"), "ambiguous choices: %v", labels)
 }
 
-func TestToolGraphSettingsDoNotInvalidateReadingPermissions(t *testing.T) {
+func TestToolEvidenceSettingsDoNotInvalidateReadingPermissions(t *testing.T) {
 	a := AccessDirectory{Projects: []AccessProject{{ID: "p"}}}
-	b := AccessDirectory{ToolGraph: ToolGraphSettings{GlobalEnabled: true}, Projects: []AccessProject{{ID: "p", ToolGraph: ToolGraphSettings{Effective: true}}}}
-	require(t, !(accessPolicyChanged(a, b)), "graph preference invalidated reading policy")
+	b := AccessDirectory{ToolEvidence: ToolEvidenceSettings{GlobalEnabled: true}, Projects: []AccessProject{{ID: "p", ToolEvidence: ToolEvidenceSettings{Effective: true}}}}
+	require(t, !(accessPolicyChanged(a, b)), "tool evidence preference invalidated reading policy")
 }
 
-func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
+func TestToolEvidenceGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	a := projectUIFixture()
 	a.access.Loaded = true
-	p := AccessProject{ID: "p", Name: "项目", ToolGraph: ToolGraphSettings{Source: "global"}}
+	p := AccessProject{ID: "p", Name: "项目", ToolEvidence: ToolEvidenceSettings{Source: "global"}}
 	const projectDisabled = "关闭后，新的自动工具轨迹不再保存。已归档轨迹仍可查看。"
 	const projectEnabled = "开启后，仅保存可参与提炼的工具轨迹。提炼会消耗较多 LLM Token。"
 	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Padding(24).Gap(20).Children(func() { a.globalToolGraphSettings(c); a.projectToolGraphSettings(c, p) })
+		ui.Column(c).Fill().Padding(24).Gap(20).Children(func() { a.globalToolEvidenceSettings(c); a.projectToolEvidenceSettings(c, p) })
 	}, 1200, 820)
-	assertHasText(t, tt, "工具轨迹参与会话提炼", "跟随全局", "开启", "关闭", projectDisabled)
-	require(t, !tt.HasText("预览建图范围"), "retired manual tool graph preview action should not be shown")
+	assertHasText(t, tt, "工具轨迹提炼", "工具轨迹参与会话提炼", "跟随全局", "开启", "关闭", projectDisabled)
+	require(t, !tt.HasText("工具轨迹与图谱"), "retired tool graph heading should not be shown")
 	const enabled = "开启后，仅保存可参与提炼的工具轨迹。提炼会消耗较多 LLM Token。项目可单独设置。"
 	const disabled = "关闭后，新的自动工具轨迹不再保存。已归档轨迹仍可查看。"
 	require(t, tt.HasText(disabled), "global policy does not explain automatic tool recording when disabled")
-	a.access.Directory.ToolGraph.GlobalEnabled = true
-	p.ToolGraph.Effective = true
+	a.access.Directory.ToolEvidence.GlobalEnabled = true
+	p.ToolEvidence.Effective = true
 	tt.Frame()
 	require(t, !(!tt.HasText(enabled) || tt.HasText(disabled)), "global policy does not reflect enabled tool evidence")
 	require(t, !(!tt.HasText(projectEnabled) || tt.HasText(projectDisabled)), "project policy does not reflect enabled tool evidence")
@@ -510,6 +510,5 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	require(t, tt.HasText("已保存；关闭后会立即停止未提炼工具轨迹参与提炼，开启仅适用于以后接收的新轨迹。"), "saved policy does not explain the effect on existing records")
 	a.access.Message = ""
 	tt.Frame()
-	require(t, !(tt.HasText("记忆提炼完成后，在后台构建当前项目的实体关系图谱。") || tt.HasText("更改仅影响后续任务，不会删除已有图谱或打断当前任务。")), "project card still repeats explanatory paragraphs")
-	fixtureImage(t, tt, "tool-graph-settings")
+	fixtureImage(t, tt, "tool-evidence-settings")
 }

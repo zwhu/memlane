@@ -35,7 +35,7 @@ func (a *App) overviewNavigation(c *ui.Context) {
 	a.refreshSidebarQueueIfDue(time.Now())
 	a.refreshServiceMonitorIfDue(time.Now())
 	selected := a.page
-	if (a.page == "知识" || a.page == "图谱") && a.project >= 0 && a.project < len(a.Config.Projects) {
+	if a.page == "知识" && a.project >= 0 && a.project < len(a.Config.Projects) {
 		selected = "project:" + a.Config.Projects[a.project].ID
 	} else if a.page == "设置" && a.settingsOrigin != nil {
 		selected = "project:" + a.access.OpenProject

@@ -135,7 +135,6 @@ func (a *App) releaseVisibleStartupTasks(settingsRefreshed bool) {
 	a.settingsController.EnableServicePolling(true)
 	if !a.windowInactive && !a.windowHidden {
 		a.health()
-		a.verifyGraphAssetsAsync()
 		if !settingsRefreshed {
 			a.refreshSidebarQueueIfDue(time.Now())
 		}
@@ -150,9 +149,6 @@ func (a *App) schedulePostFirstFrameStartup(skipLoginRefresh bool) {
 		s.postFrameDone = true
 		if !skipLoginRefresh && !a.desktopPrefs.LoginSynced {
 			a.RefreshOpenAtLoginAsync()
-		}
-		if !a.windowInactive && !a.windowHidden {
-			a.PrewarmGraph()
 		}
 	}
 	update := a.Update

@@ -291,12 +291,14 @@ func TestProjectKindSwitchCancelsInFlightAndKeepsPane(t *testing.T) {
 	require(t, !(a.state() != original || original.Selected == nil), "return to knowledge discarded selection")
 }
 
-func TestProjectCodeGraphEmptyDoesNotStartWork(t *testing.T) {
+func TestProjectReadingTabsOmitRetiredGraphTab(t *testing.T) {
 	for _, wh := range [][2]int{{1200, 820}, {1440, 900}} {
 		a := projectUIFixture()
-		a.page = "图谱"
 		tt := ui.NewTester(a.View, wh[0], wh[1])
-		require(t, !(!tt.HasText("实体关系") || tt.HasText("代码图谱") || tt.HasText("更新代码图谱") || tt.HasText("开启代码图谱")), "retired static code graph controls still visible")
+		for _, tab := range []string{"记忆", "原始记录", "遗忘盒子", "管理"} {
+			requiref(t, tt.HasText(tab), "missing project tab %q", tab)
+		}
+		require(t, !tt.HasText("图谱"), "retired graph tab should not be shown")
 	}
 }
 

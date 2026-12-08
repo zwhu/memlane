@@ -253,7 +253,6 @@ func TestServiceMonitorDeserializesExtendedMetricsAndFormatsDiagnostics(t *testi
 			"projects_count": 4,
 			"hook_errors_count": 0,
 			"backlog_files_count": 7,
-			"largest_graph_db_bytes": 41943040,
 			"recall_queries": {"total_queries": 10, "hit_queries": 7, "empty_queries": 3, "total_hits": 12, "hit_rate": 0.7}
 		}
 	}`
@@ -263,12 +262,12 @@ func TestServiceMonitorDeserializesExtendedMetricsAndFormatsDiagnostics(t *testi
 	}
 	proc := snap.Processes["official"]
 	requiref(t, !(proc.ChildCount != 2 || proc.SelfRSSBytes == nil || *proc.SelfRSSBytes != 314572800), "unexpected extended process fields: %+v", proc)
-	requiref(t, !(snap.Summary.BacklogFilesCount != 7 || snap.Summary.LargestGraphDBBytes != 41943040 || snap.Summary.RecallQueries == nil || snap.Summary.RecallQueries.HitRate == nil || *snap.Summary.RecallQueries.HitRate != 0.7), "unexpected extended summary fields: %+v", snap.Summary)
+	requiref(t, !(snap.Summary.BacklogFilesCount != 7 || snap.Summary.RecallQueries == nil || snap.Summary.RecallQueries.HitRate == nil || *snap.Summary.RecallQueries.HitRate != 0.7), "unexpected extended summary fields: %+v", snap.Summary)
 
 	a := New(Config{ServiceURL: "http://127.0.0.1:61255"}, nil)
 	a.monitor.Snapshot = &snap
 	diag := a.settingsController.ServiceDiagnosticText()
-	for _, want := range []string{"self_rss=300 MB", "children=2", "积压文件数: 7", "最大图谱库: 40.0 MB", "记忆召回统计: 查询 10 次 | 命中 7 次 (命中率 70.0%)"} {
+	for _, want := range []string{"self_rss=300 MB", "children=2", "积压文件数: 7", "记忆召回统计: 查询 10 次 | 命中 7 次 (命中率 70.0%)"} {
 		requiref(t, strings.Contains(diag, want), "serviceDiagnosticText missing %q in:\n%s", want, diag)
 	}
 }

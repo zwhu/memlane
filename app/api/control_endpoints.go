@@ -69,10 +69,10 @@ func (c *Client) ControlPrepareCommon(ctx context.Context, reconcile bool, revis
 func (c *Client) ControlDeleteProject(ctx context.Context, projectID, datasetID string) error {
 	return c.RequestWithHeaders(ctx, http.MethodDelete, controlQueryPath(projectPath(projectID), "dataset_id", datasetID), nil, nil, nil, 0)
 }
-func (c *Client) ControlSetToolGraphSetting(ctx context.Context, revision int64, projectID string, enabled *bool, out any) error {
-	path := "/api/tool-graph/settings"
+func (c *Client) ControlSetToolEvidenceSetting(ctx context.Context, revision int64, projectID string, enabled *bool, out any) error {
+	path := "/api/tool-evidence/settings"
 	if projectID != "" {
-		path = projectPath(projectID) + "/tool-graph/settings"
+		path = projectPath(projectID) + "/tool-evidence/settings"
 	}
 	return c.RequestWithHeaders(ctx, http.MethodPut, path, nil, map[string]any{"expected_revision": revision, "enabled": enabled}, out, 0)
 }

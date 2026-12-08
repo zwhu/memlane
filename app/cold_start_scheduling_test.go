@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -24,93 +23,6 @@ func nextStartupUpdate(t *testing.T, updates <-chan func()) func() {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for UI update")
 		return nil
-	}
-}
-
-func TestColdStartGraphVerificationFailsClosed(t *testing.T) {
-	dir := t.TempDir()
-	manifest := `{"protocol":1,"upstream":"8853378eae5366addb064e758e560a456146ae1a","files":{"app.js":"bad-hash"}}`
-	requireNoErr(t, os.WriteFile(filepath.Join(dir, "assets.json"), []byte(manifest), 0600))
-	requireNoErr(t, os.WriteFile(filepath.Join(dir, "app.js"), []byte("tampered"), 0600))
-	a := New(Config{GraphAssets: dir}, nil)
-	require(t, !(!mygo.Protocol.IsHandled("memlanegraph") || a.graphController.Host != nil || a.graphController.Error != "" || a.graphController.AssetsChecked), "New must register the protocol and leave verification pending")
-	updates := make(chan func(), 4)
-	a.Update = func(fn func()) { updates <- fn }
-	a.graphController.AttachHost = func(*GraphHost) error {
-		t.Fatal("attach ran with unverified assets")
-		return nil
-	}
-	a.graphController.PendingLoad = &graphLoad{}
-	a.graphController.Loading = true
-	a.EnsureGraphAttached()
-	require(t, !(a.graphController.AssetsChecked), "verification published before the UI callback")
-	nextStartupUpdate(t, updates)()
-	requiref(t, !(!a.graphController.AssetsChecked || a.graphController.AssetsErr == nil || a.graphController.Error != "图组件校验失败" || a.graphController.Host != nil || a.graphController.PendingLoad != nil || a.graphController.Loading), "verification did not fail closed: %q", a.graphController.Error)
-	if err := a.AttachGraph(nil); err == nil {
-		t.Fatal("synchronous attachment accepted failed verification")
-	}
-}
-
-func TestColdStartGraphAttachesOnceAndAppliesWaitingHTTPResult(t *testing.T) {
-	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/graph":
-			checkf(t, r.URL.Query().Get("dataset_id") == "ds", "unexpected graph query %s", r.URL)
-			_, _ = w.Write([]byte(`{"ok":true,"dataset_id":"ds","nodes":[{"id":"n"}],"edges":[]}`))
-		case "/api/projects/p/tool-graph/preview", "/api/generation", "/api/connections":
-			_, _ = w.Write([]byte(`{}`))
-		default:
-			t.Errorf("unexpected graph request %s", r.URL)
-			http.NotFound(w, r)
-		}
-	})
-
-	for _, scenario := range []string{"attach", "closed", "navigate", "reset", "invalidate", "sync attach"} {
-		t.Run(scenario, func(t *testing.T) {
-			a := New(Config{ProjectControl: readingControlConfig(t, coldStartTestURL), Projects: []Project{{ID: "p", Dataset: "ds"}}}, nil)
-			a.Client.HTTP = &http.Client{Transport: transport}
-			updates := make(chan func(), 16)
-			a.Update = func(fn func()) { updates <- fn }
-			attaches := 0
-			a.graphController.AttachHost = func(*GraphHost) error { attaches++; return nil }
-
-			a.PrewarmGraph()
-			check := a.graphController.AssetsCheck
-			a.navigate("图谱", 0)
-			require(t, !(check == nil || a.graphController.AssetsCheck != check || attaches != 0 || a.graphController.Host != nil), "graph entry did not share the asynchronous verification")
-			publishAssets := nextStartupUpdate(t, updates)
-			a.loadGraph()
-			drainReading(t, updates, func() bool { return a.graphController.PendingLoad != nil })
-			require(t, !(a.graphController.PendingLoad == nil || !a.graphController.Loading || a.graphController.Host != nil), "HTTP result was lost before asset publication")
-			switch scenario {
-			case "closed":
-				a.graphController.WindowClosed = true
-				a.cancelGraphLoad()
-			case "navigate":
-				a.navigate("设置", 0)
-			case "reset":
-				a.resetGraphView("代码结构")
-			case "invalidate":
-				a.InvalidateReading("ds")
-			case "sync attach":
-				requireNoErr(t, a.AttachGraph(nil))
-			}
-			publishAssets()
-			a.EnsureGraphAttached()
-			a.PrewarmGraph()
-			require(t, !(!a.graphController.AssetsChecked || a.graphController.AssetsErr != nil || a.graphController.PendingLoad != nil || a.graphController.Loading), "graph did not settle")
-			if scenario == "closed" {
-				require(t, !(a.graphController.Host != nil || attaches != 0), "closed window was attached")
-				return
-			}
-			requiref(t, !(a.graphController.Host == nil || attaches != 1 || a.graphController.Host.Asset("index.html") == nil), "expected one verified attach, got %d", attaches)
-			t.Cleanup(a.graphController.Host.Close)
-			if scenario == "attach" || scenario == "sync attach" {
-				require(t, !(a.graphController.Host.Project() != "p" || a.graphController.Host.Dataset() != "ds" || a.graphController.Host.Node("n") == nil), "pending graph was not published")
-			} else if a.graphController.Host.HasFrame() {
-				t.Fatal("superseded graph result was published")
-			}
-		})
 	}
 }
 
@@ -171,13 +83,6 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 			a.Update = func(fn func()) { updates <- fn }
 			loginReads := atomic.Int32{}
 			a.ReadOpenAtLoginFn = func() bool { loginReads.Add(1); return true }
-			attaches := 0
-			a.graphController.AttachHost = func(*GraphHost) error { attaches++; return nil }
-			defer func() {
-				if a.graphController.Host != nil {
-					a.graphController.Host.Close()
-				}
-			}()
 
 			hidden := scenario == "hidden at login"
 			if hidden {
@@ -191,19 +96,18 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 				require(t, !(len(bootstrapStarted) != 0 || a.overviewState.Loading), "hidden repaint started overview bootstrap")
 				nextStartupUpdate(t, updates)()
 				drainReading(t, updates, func() bool { return a.settingsController.IntegrationState().Loaded && a.OpenAtLogin() })
-				require(t, !(a.monitor.Request != 0 || a.graphController.AssetsCheck != nil || a.graphController.Host != nil || a.overviewFirstScreenReady || a.monitor.PollEnabled), "hidden startup started visible monitor, prewarm, or marked first screen ready")
-				// First reveal must run overview bootstrap BEFORE releasing monitor/sidebar/prewarm.
+				require(t, !(a.monitor.Request != 0 || a.overviewFirstScreenReady || a.monitor.PollEnabled), "hidden startup started visible monitor or marked first screen ready")
+				// First reveal must run overview bootstrap BEFORE releasing monitor/sidebar.
 				a.SetWindowHidden(false)
 				select {
 				case <-bootstrapStarted:
 				case <-time.After(3 * time.Second):
 					t.Fatal("first reveal did not start overview bootstrap")
 				}
-				require(t, !(a.monitor.Polling || a.monitor.Request != 0 || a.graphController.AssetsCheck != nil || attaches != 0 || !a.coldStartOverviewPending()), "first reveal overlapped monitor/prewarm with initial overview bootstrap")
+				require(t, !(a.monitor.Polling || a.monitor.Request != 0 || !a.coldStartOverviewPending()), "first reveal overlapped monitor with initial overview bootstrap")
 				releaseBootstrap <- struct{}{}
 				drainReading(t, updates, func() bool { return a.overviewState.Loaded && a.monitor.PollEnabled })
-				require(t, attaches == 0, "first reveal attached WebView before post-first-frame delay")
-				drainReading(t, updates, func() bool { return attaches == 1 })
+				drainReading(t, updates, func() bool { return a.startupDeferred.postFrameDone })
 				return
 			}
 
@@ -212,7 +116,7 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("first directory render did not start overview bootstrap")
 			}
-			require(t, !(!a.coldStartOverviewPending() || a.settingsController.IntegrationState().Request != 0 || a.monitor.Request != 0 || loginReads.Load() != 0 || a.graphController.AssetsCheck != nil || a.existingProjectQueueState(a.access.Directory.Projects[0]) != nil), "noncritical startup work began before bootstrap settled")
+			require(t, !(!a.coldStartOverviewPending() || a.settingsController.IntegrationState().Request != 0 || a.monitor.Request != 0 || loginReads.Load() != 0 || a.existingProjectQueueState(a.access.Directory.Projects[0]) != nil), "noncritical startup work began before bootstrap settled")
 			if request := <-requests; request != "/api/projects" || len(requests) != 0 {
 				t.Fatalf("premature request after directory: %s (queued: %d)", request, len(requests))
 			}
@@ -234,7 +138,7 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 			}
 			require(t, !(!a.startupDeferred.done || a.startupDeferred.timer != nil || !a.overviewFirstScreenReady || !a.monitor.PollEnabled || a.settingsController.IntegrationState().Request != 1 || a.monitor.Request != 1), "settlement did not release deferred work exactly once")
 			if scenario == "success" {
-				requiref(t, !(attaches != 0 || loginReads.Load() != 0), "main-thread prewarm/login ran before post-first-frame delay: attaches=%d loginReads=%d", attaches, loginReads.Load())
+				requiref(t, loginReads.Load() == 0, "main-thread login ran before post-first-frame delay: loginReads=%d", loginReads.Load())
 				require(t, a.overviewState.ColdStartMotion, "first payload did not arm cold-start motion")
 				assertColdStartHeatmapPainted(t, tt)
 			} else if scenario == "fail closed" && (a.overviewState.Error == "" || a.overviewState.Loading) {
@@ -255,7 +159,7 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 					t.Fatalf("missing released requests: %v", want)
 				}
 			}
-			drainReading(t, updates, func() bool { return a.OpenAtLogin() && attaches == 1 })
+			drainReading(t, updates, func() bool { return a.OpenAtLogin() && a.startupDeferred.postFrameDone })
 			requiref(t, loginReads.Load() == 1, "unexpected login reads: %d", loginReads.Load())
 			if scenario == "success" {
 				a.navigate("设置", 0)
@@ -572,13 +476,6 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 		defer a.cancelAndResetPanes()
 		updates := make(chan func(), 64)
 		a.Update = func(fn func()) { updates <- fn }
-		attaches := 0
-		a.graphController.AttachHost = func(*GraphHost) error { attaches++; return nil }
-		defer func() {
-			if a.graphController.Host != nil {
-				a.graphController.Host.Close()
-			}
-		}()
 
 		a.SetWindowHidden(true)
 		a.Start()
@@ -588,7 +485,7 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 		// Reveal while /api/projects is still failing: must re-arm fallback and release visible startup.
 		a.SetWindowHidden(false)
 		require(t, a.startupDeferred.timer != nil, "reveal with failing directory did not re-arm visible startup fallback")
-		drainReading(t, updates, func() bool { return a.startupDeferred.visibleDone && a.monitor.PollEnabled && attaches == 1 })
+		drainReading(t, updates, func() bool { return a.startupDeferred.visibleDone && a.monitor.PollEnabled && a.startupDeferred.postFrameDone })
 	})
 
 	t.Run("bootstrap settles while hidden then quick reopen releases visible startup", func(t *testing.T) {
@@ -623,13 +520,6 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 		defer a.cancelAndResetPanes()
 		updates := make(chan func(), 64)
 		a.Update = func(fn func()) { updates <- fn }
-		attaches := 0
-		a.graphController.AttachHost = func(*GraphHost) error { attaches++; return nil }
-		defer func() {
-			if a.graphController.Host != nil {
-				a.graphController.Host.Close()
-			}
-		}()
 
 		a.Start()
 		drainReading(t, updates, func() bool { return a.access.Loaded })
@@ -647,7 +537,7 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 		a.searchUI.Open = true
 		a.SetWindowHidden(false)
 		require(t, !(!a.startupDeferred.visibleDone || !a.monitor.PollEnabled || !a.monitor.Polling), "reopening after hidden bootstrap settlement deadlocked visible startup")
-		drainReading(t, updates, func() bool { return attaches == 1 })
+		drainReading(t, updates, func() bool { return a.startupDeferred.postFrameDone })
 	})
 }
 

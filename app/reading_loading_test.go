@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/zwhu/memlane/app/api"
@@ -17,7 +16,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane/app/shell"
 )
 
 func TestPolicyRevisionWithdrawsCommonBodyWithoutClaimingDenial(t *testing.T) {
@@ -177,13 +175,6 @@ func TestRevocationAndIdentityChangeClearAllMemoryCopiesGraphAndProfile(t *testi
 			otherItem,
 		}
 
-		// Graph canvas + selection.
-		a.graphController.Host = graphFixtureHost(t, "ds1")
-		a.graphController.Host.Clear()
-		requireNoErr(t, a.graphController.Host.ApplyRaw(context.Background(), shell.ProjectRef{ID: "p1"}, "ds1", json.RawMessage(`{"nodes":[{"id":"n1"}],"links":[],"color_maps":{}}`), nil))
-		a.graphController.Selection = `{"id":"n1","dataset":"ds1"}`
-		a.graphController.Loading = true
-
 		// User profile cached body.
 		a.userProfiles = userProfilesState{
 			Loaded:         true,
@@ -212,13 +203,12 @@ func TestRevocationAndIdentityChangeClearAllMemoryCopiesGraphAndProfile(t *testi
 	requiref(t, !(s.Items[0].Body != "" || s.Items[0].BodyLoaded || s.Items[0].Detail != nil || s.Items[0].Preview != "" || len(s.Items[0].Subagents) != 0), "unavailableReadingItem retained item content copies: %+v", s.Items[0])
 	requiref(t, !(a.overviewState.Snapshot.Knowledge[0].Body != "" || a.overviewState.Snapshot.Knowledge[0].BodyLoaded), "unavailableReadingItem retained overview knowledge body: %+v", a.overviewState.Snapshot.Knowledge[0])
 
-	// 2. Dataset-level InvalidateReading("ds1") clears all ds1 state & graph while preserving ds2.
+	// 2. Dataset-level InvalidateReading("ds1") clears all ds1 state while preserving ds2.
 	a, s, _, _ = makePopulatedApp()
 	a.InvalidateReading("ds1")
 	require(t, !(s.SubagentParent != nil || s.SubagentParentPage != nil || s.HomeAnchor != nil || a.searchAnchor != nil), "InvalidateReading(ds1) retained parent/anchor pointers")
 	requiref(t, !(s.Items[0].Detail != nil || s.Items[0].Preview != "" || len(s.Items[0].Subagents) != 0 || s.Items[0].Body != ""), "InvalidateReading(ds1) retained ds1 item copies: %+v", s.Items[0])
 	require(t, !(s.Items[1].Body != "ds2 body" || !s.Items[1].BodyLoaded), "InvalidateReading(ds1) unexpectedly cleared unrelated ds2 item")
-	requiref(t, !(a.graphController.Host.HasFrame() || a.graphController.Host.Node("n1") != nil || a.graphController.Host.Epoch() <= 3 || a.graphController.Selection != "" || a.graphController.Loading), "InvalidateReading(ds1) did not clear graph canvas/selection: frame=%v nodes=%v epoch=%d sel=%q", a.graphController.Host.HasFrame(), a.graphController.Host.Node("n1"), a.graphController.Host.Epoch(), a.graphController.Selection)
 	require(t, !(a.overviewState.Snapshot.Knowledge[0].Body != "" || a.overviewState.Snapshot.Knowledge[0].BodyLoaded), "InvalidateReading(ds1) retained overview body")
 
 	// 3. Global revocation / identity change via SetReadingPolicyRevision clears EVERYTHING including userProfiles.Body/BodyKey
@@ -227,7 +217,6 @@ func TestRevocationAndIdentityChangeClearAllMemoryCopiesGraphAndProfile(t *testi
 	prevGen := a.userProfiles.ReadGeneration
 	a.SetReadingPolicyRevision("revoked-v2")
 	requiref(t, !(a.userProfiles.Body != "" || a.userProfiles.BodyKey != "" || a.userProfiles.ReadGeneration <= prevGen), "identity change retained user profile body/key: body=%q key=%q gen=%d", a.userProfiles.Body, a.userProfiles.BodyKey, a.userProfiles.ReadGeneration)
-	require(t, !(a.graphController.Host.HasFrame() || a.graphController.Host.Node("n1") != nil || a.graphController.Selection != ""), "identity change retained graph canvas or selection")
 	require(t, !(s.SubagentParent != nil || s.SubagentParentPage != nil || s.HomeAnchor != nil || a.searchAnchor != nil), "identity change retained pane/search state")
 	for n, row := range s.Items {
 		requiref(t, !(row.Body != "" || row.BodyLoaded || row.Detail != nil || row.Preview != "" || len(row.Subagents) != 0), "identity change retained item %d content: %+v", n, row)
@@ -576,7 +565,7 @@ func TestRevocationCancelsInFlightOverviewAndDropsLateCallbacks(t *testing.T) {
 }
 
 func TestInvalidateReadingUnifiedHooks(t *testing.T) {
-	wantOrder := []string{"common-editor", "search", "project-ui", "user-profiles", "graph", "reading", "overview", "project-queues"}
+	wantOrder := []string{"common-editor", "search", "project-ui", "user-profiles", "reading", "overview", "project-queues"}
 	t.Run("zero value", func(t *testing.T) {
 		a := &App{}
 		a.InvalidateReading("ds-1")
@@ -630,7 +619,6 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	a.searchOrigin, a.searchAnchor, a.searchPane = &readingLocation{}, &second, p2
 	a.projectUI.InfoOpen = true
 	a.userProfiles = userProfilesState{Body: first.Body, BodyKey: "profile/" + hyphenated + "/one", Reading: true}
-	a.graphController.Host, a.graphController.Selection, a.graphController.PendingLoad, a.graphController.Loading = graphFixtureHost(t, second.Dataset), "node", &graphLoad{}, true
 	a.recent = []Item{second}
 	for _, item := range []Item{first, second} {
 		a.detailChunks.GetOrSplit(item.Dataset, item.ID, "body", detailContentKey{}, func() []string { return []string{item.Body} })
@@ -672,9 +660,8 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 		t.Fatal("scoped invalidation did not withdraw editor/profile content and preserve the save receipt")
 	}
 	if a.searchUI.Open || a.searchUI.Loading || len(a.searchUI.Rows) != 1 ||
-		a.searchUI.Rows[0].ID != second.ID || a.searchAnchor != &second ||
-		a.graphController.PendingLoad != nil || a.graphController.Loading || a.graphController.Selection != "node" || a.graphController.LoadRequest != 1 || a.graphController.Host.Epoch() != 1 {
-		t.Fatal("scoped invalidation changed unrelated search/graph content or left graphLoading stuck")
+		a.searchUI.Rows[0].ID != second.ID || a.searchAnchor != &second {
+		t.Fatal("scoped invalidation changed unrelated search content")
 	}
 	if a.detailChunks.Len() != 1 || !a.detailChunks.HasDataset(second.Dataset) || len(a.recent) != 1 {
 		t.Fatal("scoped invalidation did not preserve unrelated cached reading state")
@@ -721,7 +708,6 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	}
 	if a.commonEdit.Open || a.commonEdit.Existing != nil || a.userProfiles.Body != "" || a.userProfiles.ReadGeneration != 2 ||
 		a.searchOrigin != nil || a.searchAnchor != nil || a.searchPane != nil || a.searchUI.Rows != nil ||
-		a.graphController.Host.Epoch() != 2 || a.graphController.Selection != "" || a.graphController.Loading || a.graphController.LoadRequest != 2 ||
 		a.detailChunks.Len() != 0 || a.recent != nil {
 		t.Fatal("global invalidation retained controller state")
 	}
@@ -740,7 +726,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	checkQueueReset(qAlias, 2)
 	checkQueueReset(q2, 1)
 
-	t.Run("evicted expanded failure detail and unrelated graphLoading", func(t *testing.T) {
+	t.Run("evicted expanded failure detail", func(t *testing.T) {
 		app := New(Config{}, nil)
 		evDS1 := overviewEvent{
 			Key: "ev-ds1", Title: "提炼记忆", Project: "Proj1",
@@ -756,13 +742,9 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 		app.openOverviewFailureDetail(evDS1, time.UTC)
 		app.overviewState.CopiedEvent = evDS1.Key
 		app.overviewState.Events = []overviewEvent{evDS2}
-		app.graphController.Host = graphFixtureHost(t, "ds-2")
-		app.graphController.Selection = "node-ds2"
-		app.graphController.Loading = true
 
 		app.InvalidateReading("ds-1")
 		require(t, !(app.overviewState.ExpandedEvent != "" || app.overviewState.ExpandedReport != "" || app.overviewState.ExpandedDetail != nil || app.overviewState.CopiedEvent != ""), "revoking ds-1 retained evicted failure dialog or copy report")
-		require(t, !(app.graphController.Loading || app.graphController.LoadRequest != 1 || app.graphController.Host.Dataset() != "ds-2" || app.graphController.Host.Epoch() != 1 || app.graphController.Selection != "node-ds2"), "revoking ds-1 left ds-2 graphLoading stuck or cleared ds-2 graph canvas")
 
 		// 2. Open ds-2 failure detail, evict it from v.Events, then revoke ds-1: ds-2 detail stays open.
 		app.openOverviewFailureDetail(evDS2, time.UTC)
@@ -800,13 +782,6 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 		require(t, !(pEmpty.Loading || pEmpty.Knowledge.Appending), "empty pane stayed stuck in loading after dataset invalidation")
 		require(t, !(!otherCancelled || pOther.Loading || pOther.Reading || pOther.Selected == nil || pOther.Items[0].Title != "keep-ds2"), "unrelated pane stayed stuck loading or lost its already-loaded ds-2 data")
 	})
-}
-
-func graphFixtureHost(t *testing.T, dataset string) *GraphHost {
-	t.Helper()
-	h := &GraphHost{}
-	requireNoErr(t, h.ApplyRaw(context.Background(), shell.ProjectRef{ID: "p"}, dataset, json.RawMessage(`{"nodes":[],"links":[],"color_maps":{}}`), nil))
-	return h
 }
 
 // TestReviewFixInvalidateReadingFencesInFlightCallbacks verifies GO-P0-02:

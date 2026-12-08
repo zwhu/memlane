@@ -124,9 +124,9 @@ func TestSearchExplicitEnterRecentAndContext(t *testing.T) {
 	restoreCount := 0
 	c := newSearchPageController(searchPageDeps{Client: client, Shell: shell.Context{Dispatcher: shell.DispatchFunc(func(fn func()) { updates <- fn }), Router: router,
 		Fence: fence}, Catalog: searchProjects, OnRestoreOrigin: func() { restoreCount++ }})
-	c.Open(false, "graph", p, true)
+	c.Open(false, "project", p, true)
 	awaitSearch(t, updates)()
-	require(t, !(c.State.Scope != "p" || len(c.VisibleRows()) != 1 || c.VisibleRows()[0].ID != "recent"), "fresh graph search did not show scoped recent results")
+	require(t, !(c.State.Scope != "p" || len(c.VisibleRows()) != 1 || c.VisibleRows()[0].ID != "recent"), "fresh project search did not show scoped recent results")
 	c.State.Query = "wal"
 	c.CancelChanged()
 	require(t, !(len(c.VisibleRows()) != 0 || c.State.Loading || searches.Load() != 0), "query editing fetched or exposed old rows")

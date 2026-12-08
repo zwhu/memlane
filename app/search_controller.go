@@ -108,7 +108,7 @@ func (c *searchPageController) Open(restore bool, activePage string, currentProj
 	hasCached := strings.TrimSpace(s.Query) != "" && (s.Loaded || len(s.Rows) > 0 || s.Submitted != "")
 	if !restore && !hasCached {
 		s.Scope, s.Query, s.Type = "", "", "全部"
-		if hasCurrent && (activePage == "知识" || activePage == "图谱" || activePage == "project" || activePage == "graph") {
+		if hasCurrent && (activePage == "知识" || activePage == "project") {
 			s.Scope = currentProject.ID
 		}
 	}

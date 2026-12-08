@@ -44,7 +44,7 @@ func (a *App) ensureReadingInvalidators() []namedReadingInvalidator {
 		a.readingInvalidators = []namedReadingInvalidator{
 			{"common-editor", readingInvalidatorFunc(a.withdrawCommonEditor)}, {"search", &a.searchController},
 			{"project-ui", readingInvalidatorFunc(a.invalidateProjectUI)}, {"user-profiles", readingInvalidatorFunc(a.userProfiles.Invalidate)},
-			{"graph", &a.graphController}, {"reading", &a.readingController}, {"overview", &a.overviewController},
+			{"reading", &a.readingController}, {"overview", &a.overviewController},
 			{"project-queues", readingInvalidatorFunc(func(ds string) {
 				if a.settingsController != nil {
 					a.settingsController.ClearProjectQueues(ds)
@@ -246,12 +246,6 @@ func (a *App) unavailableReadingItem(i Item) {
 		a.clearSearchOrigin()
 	}
 	a.clearUserProfileBody(i.Dataset, i.ID)
-	if a.graphController.Host != nil && api.SameDataset(a.graphController.Host.Dataset(), i.Dataset) {
-		a.graphController.Host.Clear()
-		a.graphController.Selection, a.graphController.Loading = "", false
-	} else if a.graphController.Selection != "" && (strings.Contains(a.graphController.Selection, i.ID) || (i.Dataset != "" && strings.Contains(a.graphController.Selection, i.Dataset))) {
-		a.graphController.Selection = ""
-	}
 	if a.readingRevisions == nil {
 		a.readingRevisions = map[string]uint64{}
 	}

@@ -40,7 +40,6 @@ type Config struct {
 	OfficialData        string                       `json:"official_data"`
 	StoreRoot           string                       `json:"store_root,omitempty"`
 	ServiceCommit       string                       `json:"service_commit"`
-	GraphAssets         string                       `json:"graph_assets"`
 	ConfigFile          string                       `json:"-"`
 	ServiceURL          string                       `json:"service_url"`
 	TokenFile           string                       `json:"token_file"`
@@ -137,10 +136,8 @@ func (f *controlFeatures) UnmarshalJSON(raw []byte) error {
 }
 
 type ControlEngineCapabilities struct {
-	ToolGraph      *bool    `json:"tool_graph,omitempty"`
 	LanguageEgress bool     `json:"language_egress"`
 	ModelHandoff   bool     `json:"model_handoff"`
-	HybridRecall   bool     `json:"hybrid_recall,omitempty"`
 	SessionContext bool     `json:"session_context,omitempty"`
 	CodeSearch     *bool    `json:"code_search,omitempty"`
 	FileSync       bool     `json:"file_sync,omitempty"`
@@ -155,9 +152,6 @@ type ControlCapabilities struct {
 	CapabilitiesEpoch int64                      `json:"capabilities_epoch"`
 }
 
-func (caps ControlCapabilities) ToolGraphSupported() bool {
-	return !caps.EngineReady || caps.Capabilities == nil || caps.Capabilities.ToolGraph == nil || *caps.Capabilities.ToolGraph
-}
 func (caps ControlCapabilities) CodeSearchSupported() bool {
 	return !caps.EngineReady || caps.Capabilities == nil || caps.Capabilities.CodeSearch == nil || *caps.Capabilities.CodeSearch
 }

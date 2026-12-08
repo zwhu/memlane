@@ -48,8 +48,6 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		a.overviewPageController().StartEntrance(false)
 	}
 	a.epoch++
-	a.cancelGraphLoad()
-	a.graphController.Host.Clear()
 	for _, p := range a.panes {
 		p.RawRecall = nil
 		p.Knowledge.RecallFilter = nil
@@ -84,9 +82,6 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		}
 	}
 	a.project = index
-	if page == "图谱" {
-		a.EnsureGraphAttached()
-	}
 	if page == "总览" {
 		if !a.overviewState.Loaded || a.overviewState.ScopeKey != a.overviewScope() {
 			a.loadOverview()
@@ -131,7 +126,7 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	if page == "通用知识" {
 		a.kind = "知识"
 	}
-	if page != "总览" && page != "设置" && page != "图谱" && page != "用户画像" && !(page == "知识" && a.kind == "管理") {
+	if page != "总览" && page != "设置" && page != "用户画像" && !(page == "知识" && a.kind == "管理") {
 		s := a.state()
 		if page == "知识" && a.kind == "知识" {
 			a.requestKnowledgeFeed(s, knowledgeKeepRange)

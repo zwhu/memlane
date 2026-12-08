@@ -230,13 +230,13 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		save("settings-general", ttSt, dark)
 
 		// Show the recording policy in both settings surfaces.
-		const toolGraphOff = "关闭后，新的自动工具轨迹不再保存。已归档轨迹仍可查看。"
+		const toolEvidenceOff = "关闭后，新的自动工具轨迹不再保存。已归档轨迹仍可查看。"
 		st.access.SettingsSection = "记忆提炼"
 		ttSt.SetDark(dark)
 		ttSt.Frame()
 		ttSt.Scroll(900, 650, 0, 2000)
-		save("settings-global-tool-graph", ttSt, dark)
-		require(t, ttSt.HasText(toolGraphOff), "global tool settings are missing the recording policy")
+		save("settings-global-tool-evidence", ttSt, dark)
+		require(t, ttSt.HasText(toolEvidenceOff), "global tool settings are missing the recording policy")
 
 		projectSettings, _ := projectQueueFixture()
 		projectSettings.SetAppearancePreferenceForTest(dark)
@@ -244,8 +244,8 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ttProject.SetDark(dark)
 		ttProject.Frame()
 		ttProject.Scroll(900, 650, 0, 580)
-		save("settings-project-tool-graph", ttProject, dark)
-		require(t, ttProject.HasText(toolGraphOff), "project tool settings are missing the recording policy")
+		save("settings-project-tool-evidence", ttProject, dark)
+		require(t, ttProject.HasText(toolEvidenceOff), "project tool settings are missing the recording policy")
 
 		st.access.SettingsSection = "服务"
 		tokenDir, err := filepath.EvalSymlinks(t.TempDir())
@@ -480,13 +480,13 @@ func (a *App) SetAppearancePreferenceForTest(dark bool) {
 	a.desktopPrefs.Loaded = true
 }
 
-// TestCaptureGraphStatesScreenshots renders 1200x820 @2x PNG snapshots of the
-// entity graph loading, error, and empty states in both light and dark modes
+// TestCaptureReadingAndTrayScreenshots renders 1200x820 @2x PNG snapshots of
+// anchored knowledge locate and tray flyout states in both light and dark modes
 // when MEMLANE_CAPTURE_UI_DIR is set.
-func TestCaptureGraphStatesScreenshots(t *testing.T) {
+func TestCaptureReadingAndTrayScreenshots(t *testing.T) {
 	outDir := os.Getenv("MEMLANE_CAPTURE_UI_DIR")
 	if outDir == "" {
-		t.Skip("set MEMLANE_CAPTURE_UI_DIR to capture graph state screenshots")
+		t.Skip("set MEMLANE_CAPTURE_UI_DIR to capture reading and tray screenshots")
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", outDir, err)
@@ -517,37 +517,7 @@ func TestCaptureGraphStatesScreenshots(t *testing.T) {
 	}
 
 	for _, dark := range []bool{false, true} {
-		mkApp := func() *App {
-			a := projectUIFixture()
-			a.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777"}
-			a.SetAppearancePreferenceForTest(dark)
-			a.page = "图谱"
-			a.graphController.Mode = "实体关系"
-			a.graphController.AssetsChecked = true
-			return a
-		}
-
-		// 1. Loading state
-		loadingApp := mkApp()
-		loadingApp.graphController.Loading = true
-		save("graph-loading", ui.NewTester(loadingApp.View, 1200, 820), dark)
-
-		// 2. Humanized error state with retry button
-		errApp := mkApp()
-		errApp.graphController.Error = "engine_unavailable: engine unavailable"
-		save("graph-error", ui.NewTester(errApp.View, 1200, 820), dark)
-
-		// 3. Empty state + selected entity node bar
-		emptyApp := mkApp()
-		emptyApp.graphController.Selection = `{"belongs_to_set":["agent_trace_feedbacks","project-memlane-d96c239137d9f169"],"description":"Test helper accepting a testing pointer, a channel of functions, and a readiness predicate.","entity_type":"function","id":"dbc159c2-fe9e-58d1-ad82-4273300dd541","importance":0.189,"label_priority":true,"name":"drainreading","stage":"entity","type":"Entity"}`
-		save("graph-selected-entity", ui.NewTester(emptyApp.View, 1200, 820), dark)
-
-		// 4. Selected chunk node with document_id -> shows 查看来源记忆
-		chunkApp := mkApp()
-		chunkApp.graphController.Selection = `{"belongs_to_set":["user_sessions_from_cache"],"description":"Gateway graph payload normalization and limit guard.","document_id":"doc-99","id":"chunk-1","name":"图谱加载与体积限制设计","stage":"chunk","type":"DocumentChunk"}`
-		save("graph-selected-chunk", ui.NewTester(chunkApp.View, 1200, 820), dark)
-
-		// 5. Project knowledge list anchored cleanly on target row 0 with HasPrev banner and zero stale refresh banner
+		// 1. Project knowledge list anchored cleanly on target row 0 with HasPrev banner and zero stale refresh banner
 		locApp := projectUIFixture()
 		locApp.SetAppearancePreferenceForTest(dark)
 		locApp.page = "知识"

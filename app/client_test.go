@@ -566,7 +566,7 @@ func TestManagedPointLookupsUseOnlyUnifiedRoutes(t *testing.T) {
 			switch r.URL.Path {
 			case "/api/capabilities":
 				capCalls.Add(1)
-				fmt.Fprint(w, `{"api_versions":["v1"],"reading_contract":"catalog-cursor-v1","features":["document_lookup_v2","session_lookup_v2","code_activity_v2","tool_graph_batched_v2"]}`)
+				fmt.Fprint(w, `{"api_versions":["v1"],"reading_contract":"catalog-cursor-v1","features":["document_lookup_v2","session_lookup_v2","code_activity_v2"]}`)
 			case "/api/knowledge/ds-1/doc-1":
 				switch docStatus.Load() {
 				case 403:

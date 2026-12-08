@@ -104,7 +104,6 @@ func (a *App) reconcileProjectReading(oldProjects, oldCommon []Project) {
 		} else if !a.retainCommonRoute() {
 			a.page, a.project = "总览", 0
 			a.epoch++
-			a.graphController.Host.Clear()
 			a.closeUnifiedSearch()
 		}
 	}

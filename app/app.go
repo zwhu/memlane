@@ -69,7 +69,6 @@ type pane struct {
 }
 type App struct {
 	searchController
-	graphController
 	readingController
 	overviewController
 
@@ -168,7 +167,6 @@ func New(c Config, err error) *App {
 	a.settingsController = settings.New(c, err, a.settingsHost())
 	a.access = a.settingsController.ProjectAccessState()
 	a.monitor = a.settingsController.ServiceMonitorState()
-	a.initGraph(c.GraphAssets)
 	if a.settingsController.SetupDeferred() {
 		a.page = "总览"
 	}
@@ -188,7 +186,7 @@ type appRoute struct {
 func (r appRoute) Key() string { return fmt.Sprintf("%s/%d/%s", r.Page, r.Project, r.Kind) }
 
 func (r appRoute) IsProjectScoped() bool {
-	return r.Page == "知识" || r.Page == "通用知识" || r.Page == "图谱"
+	return r.Page == "知识" || r.Page == "通用知识"
 }
 
 func parsePaneRoute(key string) (appRoute, bool) {

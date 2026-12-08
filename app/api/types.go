@@ -27,10 +27,8 @@ const (
 )
 
 type EngineCapabilities struct {
-	ToolGraph      bool     `json:"tool_graph"`
 	LanguageEgress bool     `json:"language_egress"`
 	ModelHandoff   bool     `json:"model_handoff"`
-	HybridRecall   bool     `json:"hybrid_recall,omitempty"`
 	SessionContext bool     `json:"session_context,omitempty"`
 	CodeSearch     bool     `json:"code_search,omitempty"`
 	FileSync       bool     `json:"file_sync,omitempty"`
@@ -422,28 +420,4 @@ type RecentSearchResponse struct {
 	RecentSearches []SearchHistoryEntry `json:"recent_searches"`
 	RecentItems    []CatalogItem        `json:"recent_items"`
 	SessionItems   []SearchItem         `json:"session_items,omitempty"`
-}
-
-type GraphNode struct {
-	ID         string         `json:"id"`
-	Label      string         `json:"label,omitempty"`
-	Type       string         `json:"type,omitempty"`
-	Properties map[string]any `json:"properties,omitempty"`
-}
-
-type GraphEdge struct {
-	ID           string         `json:"id,omitempty"`
-	Source       string         `json:"source"`
-	Target       string         `json:"target"`
-	Label        string         `json:"label,omitempty"`
-	Relationship string         `json:"relationship,omitempty"`
-	Properties   map[string]any `json:"properties,omitempty"`
-}
-
-type GraphResponse struct {
-	OK        bool                         `json:"ok"`
-	DatasetID string                       `json:"dataset_id"`
-	Nodes     []GraphNode                  `json:"nodes"`
-	Edges     []GraphEdge                  `json:"edges"`
-	ColorMaps map[string]map[string]string `json:"color_maps,omitempty"`
 }

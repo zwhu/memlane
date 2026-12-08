@@ -161,7 +161,6 @@ func (a *App) refreshReactivatedWindow(reactivated, wasHidden bool) {
 		return
 	}
 	if reactivated && a.startupDeferred.done && a.startupDeferred.visibleDone {
-		a.PrewarmGraph()
 		now := time.Now()
 		a.refreshServiceMonitorIfDue(now)
 		if p, ok := a.current(); a.page == "知识" && ok {

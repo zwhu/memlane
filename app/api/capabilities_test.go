@@ -12,14 +12,12 @@ func TestNativeCapabilitiesAndErrorHelpers(t *testing.T) {
 		"api_versions": ["v2", "v1"],
 		"reading_contract": "catalog-cursor-v1",
 		"capabilities": {
-			"tool_graph": false,
 			"language_egress": false,
 			"model_handoff": true,
-			"hybrid_recall": true,
 			"session_context": true,
 			"code_search": false,
 			"file_sync": true,
-			"search_modes": ["chunks", "hybrid", "graph"]
+			"search_modes": ["chunks", "hybrid"]
 		},
 		"features": {"file_sync": true}
 	}`
@@ -27,10 +25,10 @@ func TestNativeCapabilitiesAndErrorHelpers(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
 		t.Fatalf("unmarshal capabilities: %v", err)
 	}
-	if resp.Capabilities.ToolGraph || resp.Capabilities.CodeSearch || !resp.Capabilities.FileSync || !resp.Capabilities.HybridRecall || !resp.Capabilities.SessionContext {
+	if resp.Capabilities.CodeSearch || !resp.Capabilities.FileSync || !resp.Capabilities.SessionContext {
 		t.Fatalf("unexpected capabilities: %+v", resp.Capabilities)
 	}
-	if len(resp.Capabilities.SearchModes) != 3 {
+	if len(resp.Capabilities.SearchModes) != 2 {
 		t.Fatalf("unexpected search_modes: %+v", resp.Capabilities.SearchModes)
 	}
 

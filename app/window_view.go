@@ -86,10 +86,6 @@ func (a *App) mainShell(c *ui.Context) {
 				}
 				a.externalStoreStoppedBanner(c)
 				a.serviceDualStateBanner(c)
-				// The graph owns its navigation row; reading tabs live in the list pane.
-				if a.page == "图谱" {
-					a.projectNavigation(c)
-				}
 				switch a.page {
 				case "用户画像":
 					a.userProfilesPage(c)
@@ -97,8 +93,6 @@ func (a *App) mainShell(c *ui.Context) {
 					a.home(c)
 				case "设置":
 					a.settings(c)
-				case "图谱":
-					a.graphView(c)
 				case "通用知识":
 					a.commonKnowledgePage(c)
 				case "知识":

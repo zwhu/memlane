@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/zwhu/memlane/app/api"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,118 +16,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	officialgraph "github.com/zwhu/memlane/web/official-graph"
 )
-
-func TestBeta3SetupOnlyGraphTabDoesNotRequestGraph(t *testing.T) {
-	token := p1TestTokenFile(t)
-	a := New(Config{GenerationSetupOnly: true, GenerationMode: "unconfigured", ProjectControl: &ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: token},
-		Projects: []Project{{ID: "demo", Dataset: "demo"}}}, nil)
-	a.page, a.kind, a.project = "知识", "知识", 0
-	var requests atomic.Int32
-	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		t.Errorf("unexpected graph request %s %s", r.Method, r.URL.Path)
-		w.WriteHeader(http.StatusServiceUnavailable)
-	})}
-	a.Update = func(func()) {}
-	a.graphController.AttachHost = func(*GraphHost) error {
-		t.Error("graph surface was attached in setup-only mode")
-		return nil
-	}
-	a.graphController.Error, a.graphController.Loading = "HTTP 503", true
-	a.loadGraph()
-	require(t, !(a.graphController.Loading || a.graphController.Error != "" || a.graphController.AttachRequested), "setup-only graph did not clear a pending load and stale error")
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			a.projectTabs(c)
-			if a.page == "图谱" {
-				a.graphView(c)
-			}
-		})
-	}, 1200, 820)
-	clickProjectUI(t, tt, "图谱")
-	requiref(t, !(a.page != "图谱" || a.graphController.Loading || a.graphController.AttachRequested || requests.Load() != 0 || !tt.HasText("配置记忆提炼后可查看图谱") || tt.HasText("HTTP 503")), "unexpected setup-only graph: %v", tt.Texts())
-	a.Update = nil
-	clickProjectUI(t, tt, "前往配置")
-	require(t, !(a.page != "设置" || a.access.SettingsSection != "记忆提炼"), "graph CTA did not navigate to generation settings")
-}
-
-func TestBeta3OwnerSwitchHostReverifiesReloadedGraphAssets(t *testing.T) {
-	config := Config{ServiceURL: coldStartTestURL,
-		Projects:  []Project{{ID: "project", Dataset: "entity-dataset"}},
-		TokenFile: p1TestTokenFile(t)}
-	assetsDir := t.TempDir()
-	distFS, err := officialgraph.DistFS()
-	requireNoErr(t, err)
-	entries, err := fs.ReadDir(distFS, ".")
-	requireNoErr(t, err)
-	for _, entry := range entries {
-		name := entry.Name()
-		data, err := fs.ReadFile(distFS, name)
-		requireNoErr(t, err)
-		requireNoErr(t, os.WriteFile(filepath.Join(assetsDir, name), data, 0600))
-	}
-	config.GraphAssets = assetsDir
-	config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:61255")
-	for _, scenario := range []string{"asset_error", "attach_error_same_dir", "attached_host_changed_dir"} {
-		t.Run(scenario, func(t *testing.T) {
-			previous := config
-			if scenario != "attach_error_same_dir" {
-				previous.GraphAssets = filepath.Join(t.TempDir(), "old-assets")
-			}
-			a := New(previous, nil)
-			var oldHost *GraphHost
-			a.graphController.Assets = map[string][]byte{"old": []byte("old")}
-			a.graphController.AssetsChecked = true
-			switch scenario {
-			case "asset_error":
-				a.graphController.AssetsErr = errors.New("old asset error")
-				a.graphController.Error = a.graphController.AssetsErr.Error()
-			case "attach_error_same_dir":
-				a.graphController.AttachErr = errors.New("old attach error")
-				a.graphController.Error = a.graphController.AttachErr.Error()
-				a.graphController.AttachRequested = true
-			case "attached_host_changed_dir":
-				a.syncReadingIdentity()
-				oldHost = &GraphHost{}
-				a.graphController.Host = oldHost
-				a.graphController.Error = "old host render error"
-				a.graphController.Selection = "old node"
-				a.page, a.project, a.graphController.Mode = "图谱", 0, "实体关系"
-			}
-			attachRequested := scenario != "asset_error"
-			updates := make(chan func(), 16)
-			a.Update = func(fn func()) { updates <- fn }
-			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/graph" && r.URL.Query().Get("dataset_id") == "entity-dataset" {
-					w.Write([]byte(`{"ok":true,"dataset_id":"entity-dataset","nodes":[{"id":"reloaded"}],"edges":[]}`))
-					return
-				}
-				w.Write([]byte("{}"))
-			})}
-			a.graphController.AttachHost = func(host *GraphHost) error {
-				check(t, attachRequested, "graph attached before it was requested")
-				t.Cleanup(host.Close)
-				return nil
-			}
-			host := a.settingsHost()
-			host.ConfigChanged(config)
-			a.reloadGraphAssetsAfterOwnerSwitch(config.GraphAssets)
-			if a.graphController.AssetsDir != assetsDir || a.graphController.AssetsChecked ||
-				a.graphController.Assets != nil || a.graphController.AssetsErr != nil || a.graphController.AttachErr != nil ||
-				a.graphController.Error != "" || a.graphController.Selection != "" || a.graphController.AssetsCheck == nil || a.graphController.Host != nil ||
-				(oldHost != nil && (!oldHost.IsClosed() || !a.graphController.Loading)) {
-				t.Fatalf("restart did not reset graph host and schedule verification for %q: %q", assetsDir, a.graphController.Error)
-			}
-			drainReading(t, updates, func() bool {
-				return a.graphController.AssetsChecked && !a.graphController.Loading
-			})
-			requiref(t, !(a.graphController.AssetsErr != nil || len(a.graphController.Assets["app.js"]) == 0 || a.graphController.AssetsCheck != nil || (a.graphController.Host != nil) != attachRequested), "reloaded graph assets were not verified and attached as requested: %v", a.graphController.AssetsErr)
-			requiref(t, !(oldHost != nil && (a.graphController.Host == oldHost || a.graphController.Host.Node("reloaded") == nil || a.graphController.Error != "")), "active graph did not load data on the replacement host: %q", a.graphController.Error)
-		})
-	}
-}
 
 func TestSettingsServiceDesktopRuntimeSyncWithTray(t *testing.T) {
 	a := settingsFixture()

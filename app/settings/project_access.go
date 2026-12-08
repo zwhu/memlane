@@ -61,7 +61,7 @@ type AccessProject struct {
 	AutoCapture          *bool                      `json:"auto_capture,omitempty"`
 	AutoCaptureVersion   int64                      `json:"auto_capture_version,omitempty"`
 	AutoCaptureUpdatedAt string                     `json:"auto_capture_updated_at,omitempty"`
-	ToolGraph            ToolGraphSettings          `json:"tool_graph"`
+	ToolEvidence         ToolEvidenceSettings       `json:"tool_evidence"`
 	ID                   string                     `json:"id"`
 	Name                 string                     `json:"name"`
 	Aliases              []string                   `json:"aliases"`
@@ -135,8 +135,8 @@ type CodexConnection struct {
 	NewSessions int    `json:"new_sessions"`
 }
 type AccessDirectory struct {
-	ToolGraph       ToolGraphSettings `json:"tool_graph"`
-	Revision        int64             `json:"revision"`
+	ToolEvidence    ToolEvidenceSettings `json:"tool_evidence"`
+	Revision        int64                `json:"revision"`
 	Defaults        ProjectPolicy     `json:"defaults"`
 	Agents          []AccessAgent     `json:"agents"`
 	Projects        []AccessProject   `json:"projects"`
