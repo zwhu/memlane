@@ -19,17 +19,17 @@ func TestSessionShortIndexValidationAndEvidence(t *testing.T) {
 		{"title":"Falsified","statement":"Drop this","why_learned":"why","lesson_type":"other","state_key":"","source_indices":[1],"source_phrases":[{"source_index":1,"role":"assistant","phrase":"made up"}],"search_terms":[]},
 		{"title":"Keep","statement":"Keep this","why_learned":"why","lesson_type":"convention","state_key":"","source_indices":[1,-2,99],
 		 "source_phrases":[{"source_index":99,"role":"user","phrase":"unclaimed"},{"source_index":1,"role":"user","phrase":"SQLite WAL."}],"search_terms":[]}
-	],"entities":[],"edges":[]}`
+	]}`
 	var result distillOutput
 	must(t, decodeSessionOutput(raw, &result))
 	var diagnostics []engine.ExtractionDiagnostic
 	window := BudgetWindow{ClaimedEntryIDs: []string{"entry"}}
 	texts := map[string]sourceEntryTexts{"entry": {Kind: RawEntryKindQA, Assistant: normalizeForPhraseMatch("SQLite WAL.")}}
-	kept, remap, err := filterSessionLessons(result.Lessons, window, texts, &diagnostics)
+	kept, err := filterSessionLessons(result.Lessons, window, texts, &diagnostics)
 	must(t, err)
-	if len(kept) != 1 || remap[3] != 0 || len(remap) != 1 || kept[0].Title != "Keep" ||
+	if len(kept) != 1 || kept[0].Title != "Keep" ||
 		!slices.Equal(kept[0].Sources, []string{"entry"}) || !slices.Equal(kept[0].SourcePhrases, []SourcePhrase{{EntryID: "entry", Role: "assistant", Phrase: "SQLite WAL."}}) {
-		t.Fatalf("kept=%+v remap=%+v", kept, remap)
+		t.Fatalf("kept=%+v", kept)
 	}
 	for _, code := range []string{"lesson_invalid", "source_index_stripped", "lesson_rejected_no_valid_source", "lesson_rejected_falsified_evidence", "source_phrase_role_repaired"} {
 		if !slices.ContainsFunc(diagnostics, func(d engine.ExtractionDiagnostic) bool { return d.Code == code }) {
@@ -41,7 +41,7 @@ func TestSessionShortIndexValidationAndEvidence(t *testing.T) {
 		{"title":"short string","statement":"claim","why_learned":"why","lesson_type":"other","source_indices":["#1","1"],"source_phrases":[{"source_index":"#1","role":"assistant","phrase":"SQLite WAL."}]},
 		{"title":"old checkpoint","statement":"claim","why_learned":"why","lesson_type":"other","source_entry_ids":["entry"]}
 	]}`, &legacy))
-	kept, _, err = filterSessionLessons(legacy.Lessons, window, texts, nil)
+	kept, err = filterSessionLessons(legacy.Lessons, window, texts, nil)
 	must(t, err)
 	if len(kept) != 2 || !slices.Equal(kept[0].Sources, kept[1].Sources) || len(kept[0].SourcePhrases) != 1 {
 		t.Fatalf("normalized legacy output = %+v", kept)
@@ -73,7 +73,7 @@ func TestSessionHTTPCompletionTransientClassification(t *testing.T) {
 				return &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
 			_, err := h.Complete(t.Context(), CompletionRequest{
-				SchemaName: "CodingDistillAndGraph", JSONSchema: CodingDistillAndGraphSchema,
+				SchemaName: "CodingDistill", JSONSchema: CodingDistillSchema,
 				GenerationConfig: map[string]any{"mode": tc.mode, "endpoint": "http://localhost:1234", "model": "test", "api_key": "test"},
 			})
 			if err == nil || completionErrorCode(err) != tc.wantCode {

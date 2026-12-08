@@ -94,8 +94,7 @@ func IsHTTPDiagnosticCode(code string) bool {
 	switch code {
 	case "bridge_busy", "bridge_inactive", "generation_not_configured", "generation_handoff_in_progress",
 		"bridge_execution_failed", "completion_schema_invalid", "completion_response_invalid", "lesson_source_invalid",
-		"evidence_rejected", "lesson_invalid", "lesson_state_key_required", "lesson_type_invalid",
-		"graph_entity_invalid", "graph_edge_invalid", "graph_endpoint_invalid":
+		"evidence_rejected", "lesson_invalid", "lesson_state_key_required", "lesson_type_invalid":
 		return true
 	}
 	kind, host := diagnosticKind(code)

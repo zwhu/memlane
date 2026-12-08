@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -15,9 +17,10 @@ import (
 )
 
 const (
-	adjudicationCandidateLimit    = 5
-	adjudicationCandidateMaxRunes = 160
-	adjudicationDraftMaxRunes     = 220
+	adjudicationCandidateLimit    = 8
+	adjudicationAnchorLimit       = 6
+	adjudicationCandidateMaxRunes = 1200
+	adjudicationDraftMaxRunes     = 1200
 )
 
 type adjudicationCandidate struct {
@@ -55,9 +58,85 @@ type adjudicationOutput struct {
 	Decisions []adjudicationDecision `json:"decisions"`
 }
 
-// retrieveAdjudicationCandidates runs per-draft S3t Top-5 retrieval against
+var (
+	codeAnchorTokenPattern = regexp.MustCompile(`^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9_-]+$`)
+	codeAnchorLineSuffix   = regexp.MustCompile(`:[0-9]+(?:-[0-9]+)?$`)
+	versionNumberPattern   = regexp.MustCompile(`^v?[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9.]+)?$`)
+)
+
+func extractDraftCodeAnchorKeys(lesson lessonOutput) (exactSet, baseSet map[string]bool) {
+	text := lesson.Title + " " + lesson.Statement + " " + lesson.WhyLearned
+	for _, p := range lesson.SourcePhrases {
+		text += " " + p.Phrase
+	}
+	exactSet = map[string]bool{}
+	baseSet = map[string]bool{}
+	for _, token := range strings.FieldsFunc(text, func(r rune) bool {
+		return strings.ContainsRune(" \t\r\n\x60\"'()[],;!?<>", r)
+	}) {
+		cleaned := strings.TrimPrefix(codeAnchorLineSuffix.ReplaceAllString(strings.TrimSuffix(token, ":"), ""), "./")
+		if !codeAnchorTokenPattern.MatchString(cleaned) {
+			continue
+		}
+		lower := strings.ToLower(cleaned)
+		if versionNumberPattern.MatchString(lower) {
+			continue
+		}
+		exactSet[lower] = true
+		if base := strings.ToLower(path.Base(lower)); base != "" && base != "." && base != "/" {
+			baseSet[base] = true
+		}
+	}
+	return exactSet, baseSet
+}
+
+func parseCodeAnchorPaths(raw string) []string {
+	var items []any
+	if json.Unmarshal([]byte(raw), &items) != nil {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		var p string
+		switch v := item.(type) {
+		case string:
+			p = strings.TrimSpace(v)
+		case map[string]any:
+			if s, ok := v["path"].(string); ok {
+				p = strings.TrimSpace(s)
+			}
+		}
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+type anchoredMemoryRow struct {
+	ID      string
+	Anchors []string
+}
+
+func (e *Engine) loadAnchoredMemories(ctx context.Context, ds string) ([]anchoredMemoryRow, error) {
+	return sqliteutil.Query(ctx, e.store.Reader(), func(row *sql.Rows) (anchoredMemoryRow, error) {
+		var id, raw string
+		if err := row.Scan(&id, &raw); err != nil {
+			return anchoredMemoryRow{}, err
+		}
+		return anchoredMemoryRow{ID: id, Anchors: parseCodeAnchorPaths(raw)}, nil
+	}, `SELECT id,code_anchors_json FROM memories
+ WHERE dataset_id=? AND kind='memory' AND lifecycle_state IN ('active','stale')
+ AND json_array_length(code_anchors_json)>0
+ ORDER BY effective_date DESC, sort_ts_desc_key ASC, id ASC`, ds)
+}
+
+// retrieveAdjudicationCandidates runs per-draft candidate pre-filtering against
 // same-dataset active/stale session memories (kind='memory' only, never 'direct'
-// or 'common') with zero-hit fallback to Title + Statement.
+// or 'common'): FTS5 Top-8 UNION same non-empty state_key UNION up to 6 recent
+// memories sharing any code_anchors (exact path or normalized basename).
 func (e *Engine) retrieveAdjudicationCandidates(ctx context.Context, ds string, lessons []lessonOutput) ([][]adjudicationCandidate, int, error) {
 	if len(lessons) == 0 {
 		return nil, 0, nil
@@ -65,6 +144,17 @@ func (e *Engine) retrieveAdjudicationCandidates(ctx context.Context, ds string, 
 	draftHitIDs := make([][]string, len(lessons))
 	var allIDs []string
 	seenAll := map[string]bool{}
+	addID := func(ids *[]string, id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || slices.Contains(*ids, id) {
+			return
+		}
+		*ids = append(*ids, id)
+		if !seenAll[id] {
+			seenAll[id] = true
+			allIDs = append(allIDs, id)
+		}
+	}
 	searchMem := func(query string) ([]engine.SearchHit, error) {
 		res, err := e.Search(ctx, engine.SearchRequest{
 			Scopes: []engine.Scope{{DatasetID: ds}},
@@ -81,7 +171,11 @@ func (e *Engine) retrieveAdjudicationCandidates(ctx context.Context, ds string, 
 		}
 		return res.Hits, nil
 	}
+	var anchoredRows []anchoredMemoryRow
+	anchoredLoaded := false
 	for i, lesson := range lessons {
+		var ids []string
+		// 1. FTS5 Top-8 (title + search_terms, fallback title + statement).
 		primary := strings.TrimSpace(lesson.Title + " " + strings.Join(lesson.SearchTerms, " "))
 		var hits []engine.SearchHit
 		var err error
@@ -100,16 +194,51 @@ func (e *Engine) retrieveAdjudicationCandidates(ctx context.Context, ds string, 
 				}
 			}
 		}
-		ids := make([]string, 0, len(hits))
 		for _, hit := range hits {
-			id := strings.TrimSpace(hit.DocumentID)
-			if id == "" || slices.Contains(ids, id) {
-				continue
+			addID(&ids, hit.DocumentID)
+		}
+		// 2. UNION active/stale memories in same dataset with same non-empty state_key.
+		if key := strings.ToLower(strings.TrimSpace(lesson.StateKey)); key != "" {
+			sameKeyIDs, err := sqliteutil.Strings(ctx, e.store.Reader(), `SELECT id FROM memories
+ WHERE dataset_id=? AND kind='memory' AND lifecycle_state IN ('active','stale') AND state_key=?
+ ORDER BY effective_date DESC, sort_ts_desc_key ASC, id ASC`, ds, key)
+			if err != nil {
+				return nil, 0, err
 			}
-			ids = append(ids, id)
-			if !seenAll[id] {
-				seenAll[id] = true
-				allIDs = append(allIDs, id)
+			for _, id := range sameKeyIDs {
+				addID(&ids, id)
+			}
+		}
+		// 3. UNION up to 6 recent active/stale memories sharing any code_anchors (exact or normalized basename).
+		exactAnchors, baseAnchors := extractDraftCodeAnchorKeys(lesson)
+		if len(exactAnchors) > 0 {
+			if !anchoredLoaded {
+				anchoredRows, err = e.loadAnchoredMemories(ctx, ds)
+				if err != nil {
+					return nil, 0, err
+				}
+				anchoredLoaded = true
+			}
+			matchedAnchors := 0
+			for _, row := range anchoredRows {
+				if matchedAnchors >= adjudicationAnchorLimit {
+					break
+				}
+				hitAnchor := false
+				for _, anchor := range row.Anchors {
+					norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(anchor), "./"))
+					if norm == "" {
+						continue
+					}
+					if exactAnchors[norm] || baseAnchors[strings.ToLower(path.Base(norm))] {
+						hitAnchor = true
+						break
+					}
+				}
+				if hitAnchor {
+					addID(&ids, row.ID)
+					matchedAnchors++
+				}
 			}
 		}
 		draftHitIDs[i] = ids
@@ -147,20 +276,19 @@ func (e *Engine) retrieveAdjudicationCandidates(ctx context.Context, ds string, 
 	return perDraft, total, nil
 }
 
-// adjudicateLessons runs post-draft S3t candidate retrieval and lightweight LLM
-// adjudication. When no existing candidates match, it returns immediately with
-// zero extra model calls. When any draft is dropped, remap maps surviving
-// original draft indices to their new positions.
-func (e *Engine) adjudicateLessons(ctx context.Context, run structuredRun, ds, windowDate string, lessons []lessonOutput, diagnostics *[]engine.ExtractionDiagnostic) ([]lessonOutput, map[int]int, error) {
+// adjudicateLessons runs post-draft candidate retrieval and full-evidence 3-way
+// LLM adjudication (keep / drop_duplicate / supersede). When no existing
+// candidates match, it returns immediately with zero extra model calls.
+func (e *Engine) adjudicateLessons(ctx context.Context, run structuredRun, ds, windowDate string, lessons []lessonOutput, diagnostics *[]engine.ExtractionDiagnostic) ([]lessonOutput, error) {
 	if len(lessons) == 0 {
-		return lessons, nil, nil
+		return lessons, nil
 	}
 	perDraft, totalCandidates, err := e.retrieveAdjudicationCandidates(ctx, ds, lessons)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if totalCandidates == 0 {
-		return lessons, nil, nil
+		return lessons, nil
 	}
 	effectiveDate := normalizeISODate(windowDate)
 	var pool []adjudicationCandidate
@@ -193,7 +321,7 @@ func (e *Engine) adjudicateLessons(ctx context.Context, run structuredRun, ds, w
 	payload.CandidatePool = pool
 	rawInput, err := json.Marshal(payload)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var output adjudicationOutput
 	if err := run.call(ctx, getPrompt("lesson_adjudicate"), string(rawInput), "LessonAdjudication", LessonAdjudicationSchema, &output); err != nil {
@@ -202,9 +330,10 @@ func (e *Engine) adjudicateLessons(ctx context.Context, run structuredRun, ds, w
 				Code:  "adjudication_fallback_keep",
 				Field: "decisions",
 			})
-			return lessons, nil, nil
+			// Leave Adjudicated=false so PublishLessonTx can apply deterministic same-state_key fallback.
+			return lessons, nil
 		}
-		return nil, nil, err
+		return nil, err
 	}
 	type indexedDecision struct {
 		dec adjudicationDecision
@@ -229,14 +358,13 @@ func (e *Engine) adjudicateLessons(ctx context.Context, run structuredRun, ds, w
 		byDraft[dec.DraftIndex] = indexedDecision{dec: dec, pos: pos}
 	}
 	kept := make([]lessonOutput, 0, len(lessons))
-	remap := make(map[int]int, len(lessons))
 	for i, lesson := range lessons {
 		entry, ok := byDraft[i]
 		if !ok {
-			remap[i] = len(kept)
 			kept = append(kept, lesson)
 			continue
 		}
+		lesson.Adjudicated = true
 		switch entry.dec.Action {
 		case "drop_duplicate":
 			continue
@@ -285,46 +413,12 @@ func (e *Engine) adjudicateLessons(ctx context.Context, run structuredRun, ds, w
 					})
 				}
 			}
-			remap[i] = len(kept)
 			kept = append(kept, lesson)
 		default:
-			remap[i] = len(kept)
 			kept = append(kept, lesson)
 		}
 	}
-	if len(kept) == len(lessons) {
-		return kept, nil, nil
-	}
-	return kept, remap, nil
-}
-
-// remapGraphAfterAdjudication updates edge LessonIndex values and prunes edges
-// and orphaned entities belonging to drafts dropped by adjudication without
-// emitting spurious graph_edge_invalid diagnostics.
-func remapGraphAfterAdjudication(graph *graphOutput, remap map[int]int, lessonCount int) {
-	if lessonCount == 0 {
-		graph.Entities, graph.Edges = nil, nil
-		return
-	}
-	edges := make([]edgeOutput, 0, len(graph.Edges))
-	referenced := make(map[[2]string]bool, len(graph.Edges)*2)
-	for _, edge := range graph.Edges {
-		newIdx, ok := remap[edge.LessonIndex]
-		if !ok {
-			continue
-		}
-		edge.LessonIndex = newIdx
-		edges = append(edges, edge)
-		referenced[entityKey(edge.SrcName, edge.SrcType)] = true
-		referenced[entityKey(edge.DstName, edge.DstType)] = true
-	}
-	entities := make([]entityOutput, 0, len(graph.Entities))
-	for _, entity := range graph.Entities {
-		if referenced[entityKey(entity.Name, entity.Type)] {
-			entities = append(entities, entity)
-		}
-	}
-	graph.Entities, graph.Edges = entities, edges
+	return kept, nil
 }
 
 func applyExplicitSupersedesTx(ctx context.Context, tx *sql.Tx, ds, winnerID, date, stamp string, targets []string) error {

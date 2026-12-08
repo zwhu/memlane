@@ -105,10 +105,12 @@ func (e *Engine) admitExtraction(ctx context.Context, expected string) (context.
 	}, nil
 }
 
+func extractionLanguage(model modelSnapshot, language string) modelSnapshot {
+	model.OutputLanguage = cmp.Or(language, model.OutputLanguage, "简体中文")
+	return model
+}
+
 func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out engine.ExtractResult, err error) {
-	if req.Mode == engine.ExtractModeToolGraph {
-		return e.extractToolGraph(ctx, req)
-	}
 	if strings.TrimSpace(req.Scope.DatasetID) == "" || (req.Mode != engine.ExtractModeSessions && req.Mode != engine.ExtractModeDocuments) {
 		return out, engine.ErrInvalidArgument
 	}
@@ -242,8 +244,8 @@ func (r structuredRun) callOnce(ctx context.Context, req CompletionRequest, name
 		}
 		return err
 	}
-	if _, session := target.(*distillOutput); session || name == "GraphExtraction" && slices.Equal(schema, sessionGraphSchema) {
-		return decodeSessionOutput(res.Content, target)
+	if dst, ok := target.(*distillOutput); ok {
+		return decodeSessionOutput(res.Content, dst)
 	}
 	return decodeStructured(res.Content, schema, target)
 }
@@ -372,8 +374,6 @@ func resetStructuredTarget(target any) {
 	switch dst := target.(type) {
 	case *distillOutput:
 		*dst = distillOutput{}
-	case *graphOutput:
-		*dst = graphOutput{}
 	case *adjudicationOutput:
 		*dst = adjudicationOutput{}
 	}
@@ -487,6 +487,7 @@ func getPrompt(name string) string {
 
 type lessonOutput struct {
 	AgentID       string         `json:"-"`
+	Adjudicated   bool           `json:"-"`
 	SupersedeIDs  []string       `json:"-"`
 	Title         string         `json:"title"`
 	Statement     string         `json:"statement"`
@@ -498,29 +499,6 @@ type lessonOutput struct {
 	Sources       []string       `json:"source_entry_ids"`
 	SourcePhrases []SourcePhrase `json:"source_phrases,omitempty"`
 }
-type entityOutput struct {
-	Name    string   `json:"name"`
-	Type    string   `json:"entity_type"`
-	Summary string   `json:"summary"`
-	Aliases []string `json:"aliases"`
-}
-type edgeOutput struct {
-	LessonIndex int    `json:"lesson_index"`
-	SrcName     string `json:"src_name"`
-	SrcType     string `json:"src_type"`
-	DstName     string `json:"dst_name"`
-	DstType     string `json:"dst_type"`
-	Rel         string `json:"rel"`
-	Fact        string `json:"fact_text"`
-}
-type graphOutput struct {
-	Entities []entityOutput `json:"entities"`
-	Edges    []edgeOutput   `json:"edges"`
-}
-
-func isCombinedSchemaRejection(err error) bool {
-	return engine.CompletionFault(err) == engine.FaultSchemaUnsupported
-}
 
 func (e *Engine) resolveSessionDate(raw string) string {
 	if date := normalizeISODate(raw); date != "" {
@@ -529,75 +507,28 @@ func (e *Engine) resolveSessionDate(raw string) string {
 	return time.Now().In(e.location).Format(time.DateOnly)
 }
 
-func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds string, window BudgetWindow, windowDate string, sourceTexts map[string]sourceEntryTexts, diagnostics *[]engine.ExtractionDiagnostic) (distillOutput, bool, error) {
-	prompt := strings.ReplaceAll(getPrompt("coding_distill_and_graph"), "{{OUTPUT_LANGUAGE}}", run.model.OutputLanguage)
-	input := "ENTITY GLOSSARY\n\nSIMILAR EXISTING LESSONS\n\n<background_context>\n" +
-		window.LeadInContext + "</background_context>\nSESSION WINDOW\n" + window.FormattedText
+func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds string, window BudgetWindow, windowDate string, sourceTexts map[string]sourceEntryTexts, diagnostics *[]engine.ExtractionDiagnostic) (distillOutput, error) {
+	prompt := strings.ReplaceAll(getPrompt("coding_distill"), "{{OUTPUT_LANGUAGE}}", run.model.OutputLanguage)
+	input := "<background_context>\n" + window.LeadInContext + "</background_context>\nSESSION WINDOW\n" + window.FormattedText
 	var result distillOutput
-	split := e.useSplitSchema(run.model.ModelDigest)
-	discoveredSplit := false
-	if !split {
-		err := run.call(ctx, prompt, input, "CodingDistillAndGraph", CodingDistillAndGraphSchema, &result)
-		if err != nil {
-			if !isCombinedSchemaRejection(err) {
-				return distillOutput{}, false, err
-			}
-			e.markSplitSchema(run.model.ModelDigest)
-			split, discoveredSplit, result = true, true, distillOutput{}
-		}
+	if err := run.call(ctx, prompt, input, "CodingDistill", CodingDistillSchema, &result); err != nil {
+		return distillOutput{}, err
 	}
-	if split {
-		if err := run.call(ctx, prompt+"\n本次只输出 lessons。", input, "CodingDistillOnly", CodingDistillOnlySchema, &result); err != nil {
-			return distillOutput{}, discoveredSplit, err
-		}
-	}
-	lessons, remap, err := filterSessionLessons(result.Lessons, window, sourceTexts, diagnostics)
+	lessons, err := filterSessionLessons(result.Lessons, window, sourceTexts, diagnostics)
 	if err != nil {
-		if split {
-			return distillOutput{}, discoveredSplit, err
-		}
-		return result, false, err
-	}
-	if split {
-		if len(lessons) == 0 {
-			result.Lessons = lessons
-			return result, discoveredSplit, nil
-		}
-		lessons, _, err = e.adjudicateLessons(ctx, run, ds, windowDate, lessons, diagnostics)
-		if err != nil {
-			return distillOutput{}, discoveredSplit, err
-		}
-		result.Lessons = lessons
-		if len(lessons) == 0 {
-			result.Entities, result.Edges = nil, nil
-			return result, discoveredSplit, nil
-		}
-		input := "ENTITY GLOSSARY\n\nLESSONS (zero-based)\n" + jsonList(lessons)
-		if err := run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", input, "GraphExtraction", sessionGraphSchema, &result.graphOutput); err != nil {
-			return result, discoveredSplit, err
-		}
-		err = e.filterSessionGraph(ctx, ds, &result.graphOutput, nil, len(lessons), diagnostics)
-		return result, discoveredSplit, err
-	}
-	result.Lessons = lessons
-	if err := e.filterSessionGraph(ctx, ds, &result.graphOutput, remap, len(lessons), diagnostics); err != nil {
-		return result, discoveredSplit, err
+		return distillOutput{}, err
 	}
 	if len(lessons) == 0 {
-		return result, discoveredSplit, nil
+		result.Lessons = lessons
+		return result, nil
 	}
-	keptLessons, adjRemap, err := e.adjudicateLessons(ctx, run, ds, windowDate, lessons, diagnostics)
+	keptLessons, err := e.adjudicateLessons(ctx, run, ds, windowDate, lessons, diagnostics)
 	if err != nil {
-		return result, discoveredSplit, err
+		return distillOutput{}, err
 	}
 	result.Lessons = keptLessons
-	if adjRemap != nil {
-		remapGraphAfterAdjudication(&result.graphOutput, adjRemap, len(keptLessons))
-	}
-	return result, discoveredSplit, nil
+	return result, nil
 }
-
-func entityKey(name, kind string) [2]string { return [2]string{NormalizeText(name), kind} }
 
 func completionErrorCode(err error) string {
 	var remote *engine.EngineError
@@ -613,7 +544,6 @@ func completionErrorCode(err error) string {
 
 type distillOutput struct {
 	Lessons []lessonOutput `json:"lessons"`
-	graphOutput
 }
 
 func scanRawEntry(rows *sql.Rows) (RawEntryRow, error) {
@@ -743,6 +673,14 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 		}
 
 		turns := BuildTurns(entries)
+		qaEnrichment := make(map[string][]string)
+		for _, turn := range turns {
+			if turn.QAEntryID != "" && len(turn.Traces) > 0 {
+				if phrases := extractTraceEnrichmentPhrases(turn.Traces); len(phrases) > 0 {
+					qaEnrichment[turn.QAEntryID] = phrases
+				}
+			}
+		}
 		var windows []BudgetWindow
 		var skipped, pending []string
 		if hasClaimedQA || hasSupportingTrace {
@@ -772,7 +710,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 			docs, err := groupReceipt(ctx, e.store.Reader(), ds, key)
 			if err == nil {
 				recordGroupResult(out, window.ClaimedEntryIDs, docs, true)
-				if err := e.commitSessionGroups(ctx, req, ds, session, companions, hashes, out); err != nil {
+				if err := e.commitSessionGroups(ctx, req, ds, session, companions, hashes, qaEnrichment, out); err != nil {
 					return err
 				}
 				continue
@@ -782,7 +720,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 			}
 			windowDate := e.resolveSessionDate(window.SessionDate)
 			diagStart := len(out.Diagnostics)
-			result, discoveredSplit, err := e.distillWindow(ctx, run, ds, window, windowDate, texts, &out.Diagnostics)
+			result, err := e.distillWindow(ctx, run, ds, window, windowDate, texts, &out.Diagnostics)
 			for j := diagStart; j < len(out.Diagnostics); j++ {
 				if out.Diagnostics[j].Group == 0 {
 					out.Diagnostics[j].Group = groupIndex
@@ -799,7 +737,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 					if recordErr := e.store.WriteTx(persist, func(tx *sql.Tx) error {
 						stamp := nowText()
 						return sqliteutil.Exec(persist, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
-                         VALUES(?,'extract_group_run',?,?,?,'failed','evidence_rejected',?,?,?)`, uuid.NewString(), ds, out.PipelineRunID, key, jsonList(map[string]any{"discovered_split": discoveredSplit, "diagnostic": detail, "terminated_at": stamp}), stamp, stamp)
+                         VALUES(?,'extract_group_run',?,?,?,'failed','evidence_rejected',?,?,?)`, uuid.NewString(), ds, out.PipelineRunID, key, jsonList(map[string]any{"diagnostic": detail, "terminated_at": stamp}), stamp, stamp)
 					}); recordErr != nil {
 						return errors.Join(err, recordErr)
 					}
@@ -816,12 +754,12 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 				publisher:   publisher,
 			})
 			groups = append(groups, companions...)
-			if err := e.commitSessionGroups(ctx, req, ds, session, groups, hashes, out); err != nil {
+			if err := e.commitSessionGroups(ctx, req, ds, session, groups, hashes, qaEnrichment, out); err != nil {
 				return err
 			}
 		}
 		if len(windows) == 0 && len(skipped) > 0 {
-			if err := e.commitSessionGroups(ctx, req, ds, session, []sessionCommitGroup{newReviewedEmptyGroup(ds, session, skipped, hashes)}, hashes, out); err != nil {
+			if err := e.commitSessionGroups(ctx, req, ds, session, []sessionCommitGroup{newReviewedEmptyGroup(ds, session, skipped, hashes)}, hashes, qaEnrichment, out); err != nil {
 				return err
 			}
 		}
@@ -852,7 +790,7 @@ func newReviewedEmptyGroup(ds, session string, entryIDs []string, hashes map[str
 	}
 }
 
-func (e *Engine) commitSessionGroups(ctx context.Context, req engine.ExtractRequest, ds, session string, groups []sessionCommitGroup, hashes map[string]string, out *engine.ExtractResult) error {
+func (e *Engine) commitSessionGroups(ctx context.Context, req engine.ExtractRequest, ds, session string, groups []sessionCommitGroup, hashes map[string]string, qaEnrichment map[string][]string, out *engine.ExtractResult) error {
 	if len(groups) == 0 {
 		return nil
 	}
@@ -921,8 +859,8 @@ func (e *Engine) commitSessionGroups(ctx context.Context, req engine.ExtractRequ
 			if len(g.result.Lessons) == 0 {
 				docs = []string{}
 			}
-			for lessonIdx, lesson := range g.result.Lessons {
-				id, err := g.publisher.PublishLessonTx(ctx, tx, ds, session, date, lesson, g.result.graphOutput, lessonIdx)
+			for _, lesson := range g.result.Lessons {
+				id, err := g.publisher.PublishLessonTx(ctx, tx, ds, session, date, lesson)
 				if err != nil {
 					return err
 				}
@@ -956,6 +894,11 @@ func (e *Engine) commitSessionGroups(ctx context.Context, req engine.ExtractRequ
 				if err := requireAffectedRows(res, err, 1, engine.ErrConflict); err != nil {
 					return err
 				}
+				if phrases := qaEnrichment[entry]; len(phrases) > 0 {
+					if err := enrichQASearchChunkTx(ctx, tx, ds, entry, phrases); err != nil {
+						return err
+					}
+				}
 			}
 			committedDocs[i] = docs
 		}
@@ -981,14 +924,14 @@ func recordGroupResult(out *engine.ExtractResult, entries, docs []string, reused
 	out.CoveredEntryIDs = append(out.CoveredEntryIDs, entries...)
 }
 
-// MemoryPublisher writes a validated lesson and its graph inside the group transaction.
+// MemoryPublisher writes a validated lesson inside the group transaction.
 type MemoryPublisher interface {
-	PublishLessonTx(ctx context.Context, tx *sql.Tx, dataset, session, date string, lesson lessonOutput, graph graphOutput, index int) (string, error)
+	PublishLessonTx(ctx context.Context, tx *sql.Tx, dataset, session, date string, lesson lessonOutput) (string, error)
 }
 
 type sqliteMemoryPublisher struct{}
 
-func (sqliteMemoryPublisher) PublishLessonTx(ctx context.Context, tx *sql.Tx, ds, session, date string, lesson lessonOutput, graph graphOutput, index int) (string, error) {
+func (sqliteMemoryPublisher) PublishLessonTx(ctx context.Context, tx *sql.Tx, ds, session, date string, lesson lessonOutput) (string, error) {
 	hash, stamp, id := contentHash(lesson.Statement), nowText(), uuid.NewString()
 	sources := jsonList(lesson.Sources)
 	existing, err := sqliteutil.Value[string](ctx, tx, `SELECT id FROM memories WHERE dataset_id=? AND kind='memory' AND content_hash=?
@@ -1014,11 +957,11 @@ func (sqliteMemoryPublisher) PublishLessonTx(ctx context.Context, tx *sql.Tx, ds
 	if err := memory.insert(ctx, tx); err != nil {
 		return "", err
 	}
-	if err := storeGraph(ctx, tx, ds, id, hash, date, graph, index); err != nil {
-		return "", err
-	}
 	winnerID := id
-	if lesson.StateKey != "" {
+	// Deterministic same-state_key supersede runs ONLY as a fallback when LLM
+	// adjudication was unavailable or fell back on schema error. When
+	// adjudicated, explicit 3-way decisions (keep/drop_duplicate/supersede) govern.
+	if !lesson.Adjudicated && lesson.StateKey != "" {
 		ids, err := sqliteutil.Strings(ctx, tx, `SELECT id FROM memories WHERE dataset_id=? AND kind='memory' AND lesson_type=? AND state_key=? AND lifecycle_state IN ('active','stale')
  ORDER BY effective_date DESC,(id=?) DESC,id`, ds, lesson.Type, lesson.StateKey, id)
 		if err != nil {
@@ -1044,13 +987,14 @@ func (sqliteMemoryPublisher) PublishLessonTx(ctx context.Context, tx *sql.Tx, ds
 
 func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest, run structuredRun, out *engine.ExtractResult) error {
 	ds := req.Scope.DatasetID
+	prompt := strings.ReplaceAll(getPrompt("document_distill"), "{{OUTPUT_LANGUAGE}}", run.model.OutputLanguage)
 	groupIndex := 0
 	for _, id := range uniqueStrings(req.DocIDs) {
 		item, err := e.GetItem(ctx, req.Scope, id)
 		if err != nil {
 			return err
 		}
-		var graphs []graphOutput
+		var docLessons []lessonOutput
 		body := item.Content
 		for {
 			groupIndex++
@@ -1060,7 +1004,8 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 			}
 			input := "DOC_ID: " + id + "\nTITLE: " + item.Label + "\nCONTENT\n" + body[:count]
 			diagStart := len(out.Diagnostics)
-			graph, err := e.extractDocumentGraph(ctx, run, ds, input, &out.Diagnostics)
+			var result distillOutput
+			err := run.call(ctx, prompt, input, "DocumentDistill", DocumentDistillSchema, &result)
 			for j := diagStart; j < len(out.Diagnostics); j++ {
 				if out.Diagnostics[j].Group == 0 {
 					out.Diagnostics[j].Group = groupIndex
@@ -1074,10 +1019,18 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 				}
 				return err
 			}
-			graphs = append(graphs, graph)
+			filtered := filterDocumentLessons(result.Lessons, &out.Diagnostics)
+			docLessons = append(docLessons, filtered...)
 			body = body[count:]
 			if body == "" {
 				break
+			}
+		}
+		docDate := e.resolveSessionDate(field(item.Metadata, "context_date"))
+		if len(docLessons) > 0 {
+			docLessons, err = e.adjudicateLessons(ctx, run, ds, docDate, docLessons, &out.Diagnostics)
+			if err != nil {
+				return err
 			}
 		}
 		err = e.publishExtraction(ctx, req, func(tx *sql.Tx) error {
@@ -1093,11 +1046,8 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 					return err
 				}
 			}
-			if err := (GraphEdgeRepo{}).PruneDocumentTx(ctx, tx, ds, id); err != nil {
-				return err
-			}
-			for _, graph := range graphs {
-				if err := storeGraph(ctx, tx, ds, id, item.ContentHash, "", graph, 0); err != nil {
+			for _, lesson := range docLessons {
+				if _, err := (sqliteMemoryPublisher{}).PublishLessonTx(ctx, tx, ds, "", docDate, lesson); err != nil {
 					return err
 				}
 			}
@@ -1108,49 +1058,6 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 			return err
 		}
 		out.TouchedDocIDs = append(out.TouchedDocIDs, id)
-	}
-	return nil
-}
-
-func (e *Engine) extractDocumentGraph(ctx context.Context, run structuredRun, dataset, input string, diagnostics *[]engine.ExtractionDiagnostic) (graphOutput, error) {
-	var graph graphOutput
-	if err := run.call(ctx, getPrompt("document_distill_and_graph"), input, "GraphExtraction", GraphExtractionSchema, &graph); err != nil {
-		return graph, err
-	}
-	err := e.filterSessionGraph(ctx, dataset, &graph, nil, 1, diagnostics)
-	return graph, err
-}
-
-func storeGraph(ctx context.Context, tx *sql.Tx, ds, doc, hash, date string, g graphOutput, index int) error {
-	entities := map[[2]string]entityOutput{}
-	for _, entity := range g.Entities {
-		entities[entityKey(entity.Name, entity.Type)] = entity
-	}
-	repo := GraphEdgeRepo{}
-	for _, edge := range g.Edges {
-		if edge.LessonIndex != index {
-			continue
-		}
-		ids := [2]string{}
-		for i, key := range [][2]string{entityKey(edge.SrcName, edge.SrcType), entityKey(edge.DstName, edge.DstType)} {
-			var err error
-			if entity, ok := entities[key]; ok {
-				ids[i], err = repo.upsertEntityTx(ctx, tx, ds, entity)
-			} else {
-				ids[i], err = sqliteutil.Value[string](ctx, tx, "SELECT id FROM graph_entities WHERE dataset_id=? AND norm_name=? AND entity_type=?", ds, key[0], key[1])
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if ids[0] == ids[1] {
-			continue
-		}
-		record := GraphEdgeRecord{DatasetID: ds, SourceID: ids[0], TargetID: ids[1], Relation: edge.Rel, Fact: edge.Fact, SourceDate: date}
-		source := GraphSource{DocumentID: doc, ContentHash: hash}
-		if err := repo.addSourceTx(ctx, tx, record, source); err != nil {
-			return err
-		}
 	}
 	return nil
 }

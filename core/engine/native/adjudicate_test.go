@@ -17,12 +17,12 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
-func seedTestMemory(t *testing.T, e *Engine, ds, session, date string, lesson lessonOutput, graph graphOutput) string {
+func seedTestMemory(t *testing.T, e *Engine, ds, session, date string, lesson lessonOutput) string {
 	t.Helper()
 	var id string
 	err := e.store.WriteTx(t.Context(), func(tx *sql.Tx) error {
 		var err error
-		id, err = (sqliteMemoryPublisher{}).PublishLessonTx(t.Context(), tx, ds, session, date, lesson, graph, 0)
+		id, err = (sqliteMemoryPublisher{}).PublishLessonTx(t.Context(), tx, ds, session, date, lesson)
 		return err
 	})
 	must(t, err)
@@ -52,7 +52,7 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 		})
 		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
 		must(t, err)
-		if out.ModelCalls != 1 || len(out.TouchedDocIDs) != 1 || !slices.Equal(schemas, []string{"CodingDistillAndGraph"}) {
+		if out.ModelCalls != 1 || len(out.TouchedDocIDs) != 1 || !slices.Equal(schemas, []string{"CodingDistill"}) {
 			t.Fatalf("fast path mismatch: calls=%d docs=%v schemas=%v", out.ModelCalls, out.TouchedDocIDs, schemas)
 		}
 		must(t, e.VerifySearchIndexIntegrity(ctx))
@@ -65,7 +65,7 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 			if req.SchemaName == "LessonAdjudication" {
 				t.Fatalf("LessonAdjudication must not run when only kind=direct matches")
 			}
-			return `{"lessons":[{"title":"Atomic storage barrier","statement":"Atomic storage barrier commits in one transaction","why_learned":"Observed single tx","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["atomic storage barrier"]}],"entities":[],"edges":[]}`, nil
+			return `{"lessons":[{"title":"Atomic storage barrier","statement":"Atomic storage barrier commits in one transaction","why_learned":"Observed single tx","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["atomic storage barrier"]}]}`, nil
 		}))
 		// Seed a user-authored direct memory with identical keywords (kind='direct').
 		_, err := e.Ingest(ctx, engine.IngestRequest{
@@ -81,7 +81,7 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 			WhyLearned:  "Config check",
 			Type:        "convention",
 			SearchTerms: []string{"redis timeout"},
-		}, graphOutput{})
+		})
 
 		capture(t, e, "d", "", "s2", engine.IngestKindCaptureQA, map[string]any{
 			"question": "How does atomic storage barrier work?",
@@ -89,7 +89,7 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 		})
 		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s2"}})
 		must(t, err)
-		if out.ModelCalls != 1 || len(out.TouchedDocIDs) != 1 || !slices.Equal(schemas, []string{"CodingDistillAndGraph"}) {
+		if out.ModelCalls != 1 || len(out.TouchedDocIDs) != 1 || !slices.Equal(schemas, []string{"CodingDistill"}) {
 			t.Fatalf("direct-only fast path mismatch: calls=%d docs=%v schemas=%v", out.ModelCalls, out.TouchedDocIDs, schemas)
 		}
 		must(t, e.VerifySearchIndexIntegrity(ctx))
@@ -99,9 +99,9 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 		var adjInput adjudicationInput
 		e, _ := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
 			switch req.SchemaName {
-			case "CodingDistillAndGraph":
+			case "CodingDistill":
 				// Title has zero lexical overlap with existing memory; only Statement mentions "LoCoMo".
-				return `{"lessons":[{"title":"闲聊记忆榜不适用纯词法引擎","statement":"LoCoMo 闲聊榜结论不能外推到纯词法代码记忆","why_learned":"实验核验","lesson_type":"constraint","state_key":"","source_indices":[1],"search_terms":[]}],"entities":[],"edges":[]}`, nil
+				return `{"lessons":[{"title":"闲聊记忆榜不适用纯词法引擎","statement":"LoCoMo 闲聊榜结论不能外推到纯词法代码记忆","why_learned":"实验核验","lesson_type":"constraint","state_key":"","source_indices":[1],"search_terms":[]}]}`, nil
 			case "LessonAdjudication":
 				must(t, json.Unmarshal([]byte(req.Messages[1].Content), &adjInput))
 				return `{"decisions":[{"draft_index":0,"action":"keep","reuse_state_key":"","supersede_ids":[]}]}`, nil
@@ -115,7 +115,7 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 			WhyLearned:  "Audit",
 			Type:        "convention",
 			SearchTerms: []string{"LoCoMo"},
-		}, graphOutput{})
+		})
 		capture(t, e, "d", "", "s3", engine.IngestKindCaptureQA, map[string]any{
 			"question": "LoCoMo 榜单能直接指导 FTS5 引擎吗？",
 			"answer":   "不能，LoCoMo 闲聊榜结论不能外推到纯词法代码记忆。",
@@ -127,16 +127,17 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 		}
 	})
 
-	t.Run("deduplicates_candidate_pool_and_preserves_full_persisted_statement", func(t *testing.T) {
+	t.Run("deduplicates_candidate_pool_and_passes_full_statement_above_160_runes", func(t *testing.T) {
 		var adjInput adjudicationInput
 		longStmt := "StrictHookRelevance 接线补充细节：" + strings.Repeat("验证多词元过滤规则", 30)
+		candStmt := "历史背景：" + strings.Repeat("旧检索说明文本", 35)
 		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
 			switch req.SchemaName {
-			case "CodingDistillAndGraph":
+			case "CodingDistill":
 				return fmt.Sprintf(`{"lessons":[
 					{"title":"StrictHookRelevance 规则一","statement":%q,"why_learned":"实测确认","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["StrictHookRelevance"]},
 					{"title":"StrictHookRelevance 规则二","statement":"StrictHookRelevance 单字查询直接跳过","why_learned":"实测确认","lesson_type":"constraint","state_key":"","source_indices":[1],"search_terms":["StrictHookRelevance"]}
-				],"entities":[],"edges":[]}`, longStmt), nil
+				]}`, longStmt), nil
 			case "LessonAdjudication":
 				must(t, json.Unmarshal([]byte(req.Messages[1].Content), &adjInput))
 				return `{"decisions":[
@@ -149,12 +150,12 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 		}))
 		sharedID := seedTestMemory(t, e, "d", "old", "2026-12-01", lessonOutput{
 			Title:       "StrictHookRelevance 历史说明",
-			Statement:   "历史背景：" + strings.Repeat("旧检索说明文本", 35),
+			Statement:   candStmt,
 			WhyLearned:  "Audit",
 			Type:        "state",
 			StateKey:    "footprint:strict-hook",
 			SearchTerms: []string{"StrictHookRelevance"},
-		}, graphOutput{})
+		})
 		capture(t, e, "d", "", "s-pool", engine.IngestKindCaptureQA, map[string]any{
 			"question": "StrictHookRelevance 的两条边界是什么？",
 			"answer":   longStmt + "；同时单字查询直接跳过。",
@@ -164,11 +165,11 @@ func TestAdjudicationEmptyLibraryAndZeroCandidateFastPath(t *testing.T) {
 		if len(adjInput.CandidatePool) != 1 || adjInput.CandidatePool[0].ID != sharedID {
 			t.Fatalf("expected 1 deduplicated candidate in pool, got %+v", adjInput.CandidatePool)
 		}
-		if len([]rune(adjInput.CandidatePool[0].Statement)) != adjudicationCandidateMaxRunes {
-			t.Fatalf("candidate statement runes = %d, want %d", len([]rune(adjInput.CandidatePool[0].Statement)), adjudicationCandidateMaxRunes)
+		if adjInput.CandidatePool[0].Statement != candStmt {
+			t.Fatalf("candidate statement was prematurely truncated: got %d runes, want %d runes", len([]rune(adjInput.CandidatePool[0].Statement)), len([]rune(candStmt)))
 		}
-		if len([]rune(adjInput.Drafts[0].Statement)) != adjudicationDraftMaxRunes {
-			t.Fatalf("draft prompt statement runes = %d, want %d", len([]rune(adjInput.Drafts[0].Statement)), adjudicationDraftMaxRunes)
+		if adjInput.Drafts[0].Statement != longStmt {
+			t.Fatalf("draft prompt statement was prematurely truncated: got %d runes, want %d runes", len([]rune(adjInput.Drafts[0].Statement)), len([]rune(longStmt)))
 		}
 		if !slices.Equal(adjInput.Drafts[0].CandidateIDs, []string{sharedID}) || !slices.Equal(adjInput.Drafts[1].CandidateIDs, []string{sharedID}) {
 			t.Fatalf("draft candidate_ids mismatch: %+v", adjInput.Drafts)
@@ -187,8 +188,8 @@ func TestAdjudicationDropDuplicateAllWindow(t *testing.T) {
 	var adjCalls int
 	e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
 		switch req.SchemaName {
-		case "CodingDistillAndGraph":
-			return `{"lessons":[{"title":"edit_file exact match","statement":"edit_file Target must match whitespace verbatim","why_learned":"Observed edit failure","lesson_type":"pitfall","state_key":"pitfall:edit_file-exact-match","source_indices":[1],"search_terms":["edit_file","Target"]}],"entities":[],"edges":[]}`, nil
+		case "CodingDistill":
+			return `{"lessons":[{"title":"edit_file exact match","statement":"edit_file Target must match whitespace verbatim","why_learned":"Observed edit failure","lesson_type":"pitfall","state_key":"pitfall:edit_file-exact-match","source_indices":[1],"search_terms":["edit_file","Target"]}]}`, nil
 		case "LessonAdjudication":
 			adjCalls++
 			return `{"decisions":[{"draft_index":0,"action":"drop_duplicate","reuse_state_key":"","supersede_ids":[]}]}`, nil
@@ -203,7 +204,7 @@ func TestAdjudicationDropDuplicateAllWindow(t *testing.T) {
 		Type:        "pitfall",
 		StateKey:    "pitfall:edit-file-exact-target-match",
 		SearchTerms: []string{"edit_file", "Target"},
-	}, graphOutput{})
+	})
 
 	qa := capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
 		"question": "Why did edit_file fail?",
@@ -234,146 +235,58 @@ func TestAdjudicationDropDuplicateAllWindow(t *testing.T) {
 	must(t, e.VerifySearchIndexIntegrity(ctx))
 }
 
-func TestAdjudicationDropDuplicateMixedWindowGraphRemap(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		split bool
-	}{
-		{name: "combined_schema", split: false},
-		{name: "split_schema", split: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			scope := engine.Scope{DatasetID: "d"}
-			var graphInput string
-			e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
-				switch req.SchemaName {
-				case "CodingDistillAndGraph":
-					if tc.split {
-						return "", &engine.EngineError{StatusCode: 400, Code: "response_format_unsupported", Err: engine.ErrInvalidArgument}
-					}
-					return `{
-						"lessons":[
-							{"title":"Duplicate hook rule","statement":"Hook recall uses FTS5","why_learned":"Known","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["FTS5","hook recall"]},
-							{"title":"Graph pruning rule","statement":"GraphEdgeRepo prunes edges on supersede","why_learned":"Verified in code","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["GraphEdgeRepo","supersede"]}
-						],
-						"entities":[
-							{"name":"HookRecall","entity_type":"component","summary":"Hook recall","aliases":[]},
-							{"name":"FTS5","entity_type":"database","summary":"FTS5 index","aliases":[]},
-							{"name":"GraphEdgeRepo","entity_type":"component","summary":"Edge repo","aliases":[]},
-							{"name":"GraphEdgesTable","entity_type":"table","summary":"graph_edges","aliases":[]}
-						],
-						"edges":[
-							{"lesson_index":0,"src_name":"HookRecall","src_type":"component","dst_name":"FTS5","dst_type":"database","rel":"queries","fact_text":"HookRecall queries FTS5"},
-							{"lesson_index":1,"src_name":"GraphEdgeRepo","src_type":"component","dst_name":"GraphEdgesTable","dst_type":"table","rel":"prunes","fact_text":"GraphEdgeRepo prunes GraphEdgesTable"}
-						]
-					}`, nil
-				case "CodingDistillOnly":
-					return `{
-						"lessons":[
-							{"title":"Duplicate hook rule","statement":"Hook recall uses FTS5","why_learned":"Known","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["FTS5","hook recall"]},
-							{"title":"Graph pruning rule","statement":"GraphEdgeRepo prunes edges on supersede","why_learned":"Verified in code","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["GraphEdgeRepo","supersede"]}
-						]
-					}`, nil
-				case "LessonAdjudication":
-					return `{"decisions":[
-						{"draft_index":0,"action":"drop_duplicate","reuse_state_key":"","supersede_ids":[]},
-						{"draft_index":1,"action":"keep","reuse_state_key":"","supersede_ids":[]}
-					]}`, nil
-				case "GraphExtraction":
-					graphInput = req.Messages[1].Content
-					return `{
-						"entities":[
-							{"name":"GraphEdgeRepo","entity_type":"component","summary":"Edge repo","aliases":[]},
-							{"name":"GraphEdgesTable","entity_type":"table","summary":"graph_edges","aliases":[]}
-						],
-						"edges":[
-							{"lesson_index":0,"src_name":"GraphEdgeRepo","src_type":"component","dst_name":"GraphEdgesTable","dst_type":"table","rel":"prunes","fact_text":"GraphEdgeRepo prunes GraphEdgesTable"}
-						]
-					}`, nil
-				default:
-					return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
-				}
-			}))
-			seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
-				Title:       "Hook recall FTS5",
-				Statement:   "Hook recall queries search_fts via FTS5",
-				WhyLearned:  "Prior session",
-				Type:        "convention",
-				SearchTerms: []string{"FTS5", "hook recall"},
-			}, graphOutput{})
-
-			capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
-				"question": "How do recall and graph pruning work?",
-				"answer":   "Hook recall uses FTS5, and GraphEdgeRepo prunes edges on supersede.",
-			})
-			out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
-			must(t, err)
-			if len(out.TouchedDocIDs) != 1 {
-				t.Fatalf("touched docs = %v, want 1 surviving doc", out.TouchedDocIDs)
-			}
-			if hasDiagnosticCode(out.Diagnostics, "graph_edge_invalid") {
-				t.Fatalf("unexpected spurious graph_edge_invalid diagnostic: %+v", out.Diagnostics)
-			}
-			if tc.split && strings.Contains(graphInput, "Duplicate hook rule") {
-				t.Fatalf("split GraphExtraction received dropped draft: %s", graphInput)
-			}
-
-			// Verify only the surviving edge and its entities exist in DB.
-			var edgeCount int
-			var factText, sourcesJSON string
-			must(t, db.QueryRowContext(ctx, "SELECT count(*) FROM graph_edges WHERE dataset_id='d'").Scan(&edgeCount))
-			if edgeCount != 1 {
-				t.Fatalf("graph_edges count = %d, want 1", edgeCount)
-			}
-			must(t, db.QueryRowContext(ctx, "SELECT fact_text, sources_json FROM graph_edges WHERE dataset_id='d'").Scan(&factText, &sourcesJSON))
-			if factText != "GraphEdgeRepo prunes GraphEdgesTable" || !strings.Contains(sourcesJSON, out.TouchedDocIDs[0]) {
-				t.Fatalf("surviving edge mismatch: fact=%q sources=%s doc=%s", factText, sourcesJSON, out.TouchedDocIDs[0])
-			}
-			var orphanCount int
-			must(t, db.QueryRowContext(ctx, "SELECT count(*) FROM graph_entities WHERE dataset_id='d' AND name IN ('HookRecall','FTS5')").Scan(&orphanCount))
-			if orphanCount != 0 {
-				t.Fatalf("orphaned entities from dropped draft were persisted: %d", orphanCount)
-			}
-			must(t, e.VerifySearchIndexIntegrity(ctx))
-		})
-	}
-
-	t.Run("split_schema_all_dropped_skips_graph_extraction", func(t *testing.T) {
-		ctx := t.Context()
-		scope := engine.Scope{DatasetID: "d"}
-		e, _ := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
-			switch req.SchemaName {
-			case "CodingDistillAndGraph":
-				return "", &engine.EngineError{StatusCode: 400, Code: "response_format_unsupported", Err: engine.ErrInvalidArgument}
-			case "CodingDistillOnly":
-				return `{"lessons":[{"title":"Duplicate hook rule","statement":"Hook recall uses FTS5","why_learned":"Known","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["FTS5","hook recall"]}]}`, nil
-			case "LessonAdjudication":
-				return `{"decisions":[{"draft_index":0,"action":"drop_duplicate","reuse_state_key":"","supersede_ids":[]}]}`, nil
-			case "GraphExtraction":
-				t.Fatalf("GraphExtraction should be skipped when adjudication drops all drafts")
-				return "", nil
-			default:
-				return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
-			}
-		}))
-		seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
-			Title:       "Hook recall FTS5",
-			Statement:   "Hook recall queries search_fts via FTS5",
-			WhyLearned:  "Prior session",
-			Type:        "convention",
-			SearchTerms: []string{"FTS5", "hook recall"},
-		}, graphOutput{})
-		capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
-			"question": "How does hook recall work?",
-			"answer":   "Hook recall uses FTS5.",
-		})
-		out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
-		must(t, err)
-		if len(out.TouchedDocIDs) != 0 {
-			t.Fatalf("expected 0 touched docs, got %v", out.TouchedDocIDs)
+func TestAdjudicationSameStateKeyAndCodeAnchorExpansion(t *testing.T) {
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "d"}
+	var adjInput adjudicationInput
+	e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+		switch req.SchemaName {
+		case "CodingDistill":
+			// Draft has same state_key as oldStateKeyID and mentions go.mod (basename match with oldAnchorID),
+			// with zero other lexical overlap with either existing memory.
+			return `{"lessons":[{"title":"Toolchain version note","statement":"go.mod pins Go 1.27.4 for reproducible builds","why_learned":"Verified in CI","lesson_type":"state","state_key":"shared:toolchain","source_indices":[1],"search_terms":[]}]}`, nil
+		case "LessonAdjudication":
+			must(t, json.Unmarshal([]byte(req.Messages[1].Content), &adjInput))
+			// Explicitly choose keep: must NOT blindly SQL-overwrite oldStateKeyID!
+			return `{"decisions":[{"draft_index":0,"action":"keep","reuse_state_key":"","supersede_ids":[]}]}`, nil
+		default:
+			return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
 		}
+	}))
+	oldStateKeyID := seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
+		Title:      "Unrelated phrasing alpha",
+		Statement:  "Completely distinct lexical content beta",
+		WhyLearned: "Prior",
+		Type:       "state",
+		StateKey:   "shared:toolchain",
 	})
+	oldAnchorID := seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
+		Title:      "Unrelated anchor gamma",
+		Statement:  "Completely distinct lexical content delta",
+		WhyLearned: "Prior",
+		Type:       "convention",
+	})
+	must(t, testError(db.ExecContext(ctx, `UPDATE memories SET code_anchors_json='[{"path":"sub/go.mod","blob_sha":"0123456789abcdef0123456789abcdef01234567"}]' WHERE id=?`, oldAnchorID)))
+
+	capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
+		"question": "Which Go version is pinned?",
+		"answer":   "go.mod pins Go 1.27.4 for reproducible builds.",
+	})
+	out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{"s1"}})
+	must(t, err)
+	if len(out.TouchedDocIDs) != 1 {
+		t.Fatalf("touched docs = %v, want 1", out.TouchedDocIDs)
+	}
+	if len(adjInput.Drafts) != 1 || !slices.Contains(adjInput.Drafts[0].CandidateIDs, oldStateKeyID) || !slices.Contains(adjInput.Drafts[0].CandidateIDs, oldAnchorID) {
+		t.Fatalf("expected both same-state_key (%s) and shared-anchor (%s) candidates, got %+v", oldStateKeyID, oldAnchorID, adjInput.Drafts)
+	}
+	// Because LLM adjudication chose "keep", oldStateKeyID must remain active (no blind SQL overwrite).
+	var oldState string
+	must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", oldStateKeyID).Scan(&oldState))
+	if oldState != "active" {
+		t.Fatalf("same-state_key memory was blindly overwritten despite keep decision: state=%q", oldState)
+	}
+	must(t, e.VerifySearchIndexIntegrity(ctx))
 }
 
 func TestAdjudicationCrossTypeSupersedeAndReuseKeyAndRestore(t *testing.T) {
@@ -383,8 +296,8 @@ func TestAdjudicationCrossTypeSupersedeAndReuseKeyAndRestore(t *testing.T) {
 	var oldPitfallID, oldStateID, oldChangeID string
 	e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
 		switch req.SchemaName {
-		case "CodingDistillAndGraph":
-			return `{"lessons":[{"title":"首轮快查已上线","statement":"普通 Hook 快查已改为仅在会话首轮有效提问触发","why_learned":"代码已落地","lesson_type":"state","state_key":"footprint:first-turn-recall","source_indices":[1],"search_terms":["Hook","首轮快查","触发"]}],"entities":[],"edges":[]}`, nil
+		case "CodingDistill":
+			return `{"lessons":[{"title":"首轮快查已上线","statement":"普通 Hook 快查已改为仅在会话首轮有效提问触发","why_learned":"代码已落地","lesson_type":"state","state_key":"footprint:first-turn-recall","source_indices":[1],"search_terms":["Hook","首轮快查","触发"]}]}`, nil
 		case "LessonAdjudication":
 			return fmt.Sprintf(`{"decisions":[{"draft_index":0,"action":"supersede","reuse_state_key":"footprint:hook-trigger-cadence","supersede_ids":[%q,%q,%q]}]}`, oldPitfallID, oldStateID, oldChangeID), nil
 		default:
@@ -392,7 +305,7 @@ func TestAdjudicationCrossTypeSupersedeAndReuseKeyAndRestore(t *testing.T) {
 		}
 	}))
 
-	// Seed 3 outdated memories across pitfall (keyed + graph edge), state (old key), and change (keyless).
+	// Seed 3 outdated memories across pitfall (keyed), state (old key), and change (keyless).
 	oldPitfallID = seedTestMemory(t, e, "d", "s0", "2026-11-20", lessonOutput{
 		Title:       "Hook 每轮触发尚未修复",
 		Statement:   "普通 Hook 快查每条消息都触发，尚未修复",
@@ -400,14 +313,6 @@ func TestAdjudicationCrossTypeSupersedeAndReuseKeyAndRestore(t *testing.T) {
 		Type:        "pitfall",
 		StateKey:    "pitfall:hook-every-turn-unfixed",
 		SearchTerms: []string{"Hook", "快查", "触发"},
-	}, graphOutput{
-		Entities: []entityOutput{
-			{Name: "HookFastRecall", Type: "feature", Summary: "Hook fast recall"},
-			{Name: "EveryTurnBug", Type: "concept", Summary: "Old per-message trigger"},
-		},
-		Edges: []edgeOutput{
-			{LessonIndex: 0, SrcName: "HookFastRecall", SrcType: "feature", DstName: "EveryTurnBug", DstType: "concept", Rel: "has_bug", Fact: "HookFastRecall triggered on every message"},
-		},
 	})
 	oldStateID = seedTestMemory(t, e, "d", "s0", "2026-11-21", lessonOutput{
 		Title:       "Hook 触发频率现状",
@@ -416,7 +321,7 @@ func TestAdjudicationCrossTypeSupersedeAndReuseKeyAndRestore(t *testing.T) {
 		Type:        "state",
 		StateKey:    "footprint:hook-trigger-cadence",
 		SearchTerms: []string{"Hook", "触发", "快查"},
-	}, graphOutput{})
+	})
 	oldChangeID = seedTestMemory(t, e, "d", "s0", "2026-11-22", lessonOutput{
 		Title:       "首轮快查方案锁定",
 		Statement:   "首轮快查方案已锁定但运行中尚未上线",
@@ -424,7 +329,7 @@ func TestAdjudicationCrossTypeSupersedeAndReuseKeyAndRestore(t *testing.T) {
 		Type:        "change",
 		StateKey:    "",
 		SearchTerms: []string{"首轮快查", "Hook", "触发"},
-	}, graphOutput{})
+	})
 
 	capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
 		"question": "Hook 快查现在怎么触发？",
@@ -482,11 +387,6 @@ func TestAdjudicationCrossTypeSupersedeAndReuseKeyAndRestore(t *testing.T) {
 	if len(restoredHits.Hits) == 0 || restoredHits.Hits[0].DocumentID != oldPitfallID {
 		t.Fatalf("restored memory not searchable: %+v", restoredHits.Hits)
 	}
-	var restoredEdges int
-	must(t, db.QueryRowContext(ctx, "SELECT count(*) FROM graph_edges WHERE dataset_id='d' AND fact_text='HookFastRecall triggered on every message'").Scan(&restoredEdges))
-	if restoredEdges != 1 {
-		t.Fatalf("restored forgotten edge count = %d, want 1", restoredEdges)
-	}
 }
 
 func TestAdjudicationSafetyGuards(t *testing.T) {
@@ -497,7 +397,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 		var directID, otherDSID, unrelatedID, validCandID string
 		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
 			switch req.SchemaName {
-			case "CodingDistillAndGraph":
+			case "CodingDistill":
 				return `{
 					"lessons":[
 						{"title":"Cache invalidation updated","statement":"Cache invalidation now clears L2 shards","why_learned":"Updated","lesson_type":"state","state_key":"footprint:cache-v2","source_indices":[1],"search_terms":["cache invalidation","shards"]},
@@ -525,7 +425,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			Type:        "state",
 			StateKey:    "footprint:other-cache",
 			SearchTerms: []string{"cache invalidation"},
-		}, graphOutput{})
+		})
 		directRes, err := e.Ingest(ctx, engine.IngestRequest{
 			Scope:   scope,
 			Kind:    engine.IngestKindDocument,
@@ -539,7 +439,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			WhyLearned:  "Config",
 			Type:        "convention",
 			SearchTerms: []string{"telemetry", "9090"},
-		}, graphOutput{})
+		})
 		validCandID = seedTestMemory(t, e, "d", "s0", "2026-12-01", lessonOutput{
 			Title:       "Cache invalidation v1",
 			Statement:   "Cache invalidation only cleared L1 shards",
@@ -547,7 +447,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			Type:        "state",
 			StateKey:    "footprint:cache-v1",
 			SearchTerms: []string{"cache invalidation", "shards"},
-		}, graphOutput{})
+		})
 
 		capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
 			"question": "How did cache invalidation change?",
@@ -590,7 +490,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 		var newerID string
 		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
 			switch req.SchemaName {
-			case "CodingDistillAndGraph":
+			case "CodingDistill":
 				return `{"lessons":[{"title":"Old retry policy","statement":"Retry policy used 1 attempt","why_learned":"Historical session","lesson_type":"state","state_key":"footprint:retry-old","source_indices":[1],"search_terms":["retry policy"]}],"entities":[],"edges":[]}`, nil
 			case "LessonAdjudication":
 				return fmt.Sprintf(`{"decisions":[{"draft_index":0,"action":"supersede","reuse_state_key":"footprint:retry-current","supersede_ids":[%q]}]}`, newerID), nil
@@ -605,7 +505,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			Type:        "state",
 			StateKey:    "footprint:retry-current",
 			SearchTerms: []string{"retry policy"},
-		}, graphOutput{})
+		})
 
 		// Ingest an older historical QA with context_date = 2026-01-01.
 		_, err := e.Ingest(ctx, engine.IngestRequest{
@@ -639,7 +539,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			WhyLearned:   "Backfill",
 			Type:         "change",
 			SupersedeIDs: []string{newerID},
-		}, graphOutput{})
+		})
 		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", newerID).Scan(&state))
 		if state != "active" {
 			t.Fatalf("DB-level date inversion failed: newer memory state=%q", state)
@@ -651,7 +551,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 		adjCalls := 0
 		e, _ := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
 			switch req.SchemaName {
-			case "CodingDistillAndGraph":
+			case "CodingDistill":
 				return `{"lessons":[{"title":"WAL checkpoint","statement":"WAL checkpoint runs on close","why_learned":"Verified","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["WAL checkpoint"]}],"entities":[],"edges":[]}`, nil
 			case "LessonAdjudication":
 				adjCalls++
@@ -667,7 +567,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			WhyLearned:  "Prior",
 			Type:        "convention",
 			SearchTerms: []string{"WAL checkpoint"},
-		}, graphOutput{})
+		})
 		capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
 			"question": "When does WAL checkpoint run?",
 			"answer":   "WAL checkpoint runs on close.",
@@ -715,7 +615,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 					WhyLearned:  "Prior",
 					Type:        "convention",
 					SearchTerms: []string{"queue backoff"},
-				}, graphOutput{})
+				})
 				capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
 					"question": "How does queue backoff work?",
 					"answer":   "Queue backoff retries transient errors.",
@@ -735,7 +635,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 		var futureID string
 		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
 			switch req.SchemaName {
-			case "CodingDistillAndGraph":
+			case "CodingDistill":
 				return `{"lessons":[{"title":"Current schedule rule","statement":"Schedule runs every 30 minutes","why_learned":"Verified today","lesson_type":"state","state_key":"footprint:current-rule","source_indices":[1],"search_terms":["schedule rule"]}],"entities":[],"edges":[]}`, nil
 			case "LessonAdjudication":
 				return fmt.Sprintf(`{"decisions":[{"draft_index":0,"action":"supersede","reuse_state_key":"footprint:future-rule","supersede_ids":[%q]}]}`, futureID), nil
@@ -750,7 +650,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			Type:        "state",
 			StateKey:    "footprint:future-rule",
 			SearchTerms: []string{"schedule rule"},
-		}, graphOutput{})
+		})
 
 		// Capture QA without ContextDate so window.SessionDate is empty and must resolve to today.
 		capture(t, e, "d", "", "s-no-date", engine.IngestKindCaptureQA, map[string]any{
@@ -783,7 +683,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			WhyLearned:   "Guard check",
 			Type:         "change",
 			SupersedeIDs: []string{futureID},
-		}, graphOutput{})
+		})
 		must(t, db.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE id=?", futureID).Scan(&futureState))
 		if futureState != "active" {
 			t.Fatalf("direct empty-date publish displaced dated memory: state=%q", futureState)
@@ -795,7 +695,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 		var oldPitfallID string
 		e, db := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
 			switch req.SchemaName {
-			case "CodingDistillAndGraph":
+			case "CodingDistill":
 				return `{"lessons":[{"title":"Pi failure settlement updated","statement":"FaultModelFailed now retries via retry_backoff","why_learned":"Fixed in inbox_worker","lesson_type":"state","state_key":"footprint:pi-failure-settlement","source_indices":[1],"search_terms":["FaultModelFailed","retry_backoff"]}],"entities":[],"edges":[]}`, nil
 			case "LessonAdjudication":
 				return fmt.Sprintf(`{"decisions":[{"draft_index":0,"action":"supersede","reuse_state_key":"pitfall:fault-model-failed-no-retry","supersede_ids":[%q]}]}`, oldPitfallID), nil
@@ -810,7 +710,7 @@ func TestAdjudicationSafetyGuards(t *testing.T) {
 			Type:        "pitfall",
 			StateKey:    "pitfall:fault-model-failed-no-retry",
 			SearchTerms: []string{"FaultModelFailed", "retry_backoff"},
-		}, graphOutput{})
+		})
 
 		capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
 			"question": "How is FaultModelFailed settled now?",
@@ -867,11 +767,11 @@ func TestAdjudicationHTTPCompleterFaultClassification(t *testing.T) {
 				_ = json.Unmarshal(body, &payload)
 				n := calls.Add(1)
 				if n == 1 {
-					if payload.ResponseFormat.JSONSchema.Name != "CodingDistillAndGraph" {
-						t.Errorf("first schema = %q, want CodingDistillAndGraph", payload.ResponseFormat.JSONSchema.Name)
+					if payload.ResponseFormat.JSONSchema.Name != "CodingDistill" {
+						t.Errorf("first schema = %q, want CodingDistill", payload.ResponseFormat.JSONSchema.Name)
 					}
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = io.WriteString(w, `{"id":"req-1","model":"gpt-test","choices":[{"message":{"content":"{\"lessons\":[{\"title\":\"Retry classification\",\"statement\":\"HTTP 429 and 503 must be classified as retryable faults\",\"why_learned\":\"Verified\",\"lesson_type\":\"convention\",\"state_key\":\"\",\"source_indices\":[1],\"search_terms\":[\"retryable faults\"]}],\"entities\":[],\"edges\":[]}"}}]}`)
+					_, _ = io.WriteString(w, `{"id":"req-1","model":"gpt-test","choices":[{"message":{"content":"{\"lessons\":[{\"title\":\"Retry classification\",\"statement\":\"HTTP 429 and 503 must be classified as retryable faults\",\"why_learned\":\"Verified\",\"lesson_type\":\"convention\",\"state_key\":\"\",\"source_indices\":[1],\"search_terms\":[\"retryable faults\"]}]}"}}]}`)
 					return
 				}
 				if payload.ResponseFormat.JSONSchema.Name != "LessonAdjudication" {
@@ -902,7 +802,7 @@ func TestAdjudicationHTTPCompleterFaultClassification(t *testing.T) {
 				WhyLearned:  "Prior",
 				Type:        "convention",
 				SearchTerms: []string{"retryable faults"},
-			}, graphOutput{})
+			})
 			capture(t, e, "d", "", "s1", engine.IngestKindCaptureQA, map[string]any{
 				"question": "How should HTTP 429 and 503 be classified?",
 				"answer":   "HTTP 429 and 503 must be classified as retryable faults.",

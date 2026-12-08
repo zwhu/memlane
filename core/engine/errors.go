@@ -70,7 +70,7 @@ func IsBridgeHTTPDiagnosticCode(code string) bool { return bridge.IsHTTPDiagnost
 // IsBridgeExtractionFailure reports whether the runner can attach its request reference.
 func IsBridgeExtractionFailure(code string) bool { return bridge.IsExtractionFailure(code) }
 
-var extractionDiagnosticField = regexp.MustCompile(`^(lessons|entities|edges|decisions)(\[[0-9]+\])?(\.[a-z_]+(\[[0-9]+\])?)*$`)
+var extractionDiagnosticField = regexp.MustCompile(`^(lessons|decisions)(\[[0-9]+\])?(\.[a-z_]+(\[[0-9]+\])?)*$`)
 
 // ValidExtractionDiagnosticField reports whether field is an allowlisted
 // extraction diagnostic path safe for user-facing failure formatting and prompts.

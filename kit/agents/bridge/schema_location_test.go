@@ -32,12 +32,12 @@ func TestValidateOutputReportsOnlySchemaLocations(t *testing.T) {
 }
 
 func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(t *testing.T) {
-	// Mirrors CodingDistillAndGraphSchema: top-level requires lessons/entities/edges,
-	// entities items require all 4 fields, while lessons items intentionally omit required
-	// so optional properties (e.g. source_phrases, search_terms) may be omitted by models.
+	// Mirrors CodingDistillSchema with a required top-level array and an item schema
+	// where optional lesson properties (e.g. source_phrases, search_terms) may be omitted,
+	// while nested required fields (e.g. source_phrases items) are still enforced.
 	var originalSchema map[string]any
 	err := decode([]byte(`{
-		"type":"object","additionalProperties":false,"required":["lessons","entities","edges"],
+		"type":"object","additionalProperties":false,"required":["lessons"],
 		"properties":{
 			"lessons":{"type":"array","items":{
 				"type":"object","additionalProperties":false,
@@ -50,29 +50,13 @@ func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(
 					"source_indices":{"type":"array","items":{"type":"integer"}},
 					"search_terms":{"type":"array","items":{"type":"string"}},
 					"source_phrases":{"type":"array","items":{
-						"type":"object","additionalProperties":false,
+						"type":"object","additionalProperties":false,"required":["source_index","role","phrase"],
 						"properties":{
 							"source_index":{"type":"integer"},
 							"role":{"type":"string"},
 							"phrase":{"type":"string"}
 						}
 					}}
-				}
-			}},
-			"entities":{"type":"array","items":{
-				"type":"object","additionalProperties":false,"required":["name","entity_type","summary","aliases"],
-				"properties":{
-					"name":{"type":"string"},
-					"entity_type":{"type":"string"},
-					"summary":{"type":"string"},
-					"aliases":{"type":"array","items":{"type":"string"}}
-				}
-			}},
-			"edges":{"type":"array","items":{
-				"type":"object","additionalProperties":false,
-				"properties":{
-					"lesson_index":{"type":"integer"},
-					"src_name":{"type":"string"}
 				}
 			}}
 		}
@@ -88,7 +72,7 @@ func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(
 	// Before/after contrast: JSON omitting optional source_phrases/search_terms/state_key/source_indices
 	// fails transportSchema (StrictifySchema forced all properties into required),
 	// yet ValidateOutput MUST accept it because originalSchema permits omission.
-	omittedOptional := `{"lessons":[{"title":"Keep","statement":"Use WAL","why_learned":"perf","lesson_type":"convention"}],"entities":[],"edges":[]}`
+	omittedOptional := `{"lessons":[{"title":"Keep","statement":"Use WAL","why_learned":"perf","lesson_type":"convention"}]}`
 	var decoded any
 	if err := decode([]byte(omittedOptional), &decoded); err != nil {
 		t.Fatal(err)
@@ -113,21 +97,21 @@ func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(
 	}{
 		{
 			name:         "missing_root_required",
-			raw:          `{"lessons":[],"entities":[]}`,
-			wantLoc:      "edges",
+			raw:          `{}`,
+			wantLoc:      "lessons",
 			wantReason:   SchemaReasonMissingRequired,
 			wantExpected: "array",
 		},
 		{
 			name:         "missing_nested_required",
-			raw:          `{"lessons":[],"entities":[{"name":"Go","entity_type":"lang","summary":"s"}],"edges":[]}`,
-			wantLoc:      "entities[0].aliases",
+			raw:          `{"lessons":[{"title":"Keep","source_phrases":[{"source_index":1,"role":"user"}]}]}`,
+			wantLoc:      "lessons[0].source_phrases[0].phrase",
 			wantReason:   SchemaReasonMissingRequired,
-			wantExpected: "array",
+			wantExpected: "string",
 		},
 		{
 			name:         "wrong_nested_field_type",
-			raw:          `{"lessons":[{"title":"Keep","source_indices":["not-an-int"]}],"entities":[],"edges":[]}`,
+			raw:          `{"lessons":[{"title":"Keep","source_indices":["not-an-int"]}]}`,
 			wantLoc:      "lessons[0].source_indices[0]",
 			wantReason:   SchemaReasonTypeMismatch,
 			wantExpected: "integer",
@@ -135,7 +119,7 @@ func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(
 		},
 		{
 			name:         "wrong_search_terms_type",
-			raw:          `{"lessons":[{"title":"Keep","search_terms":"single-string-secret"}],"entities":[],"edges":[]}`,
+			raw:          `{"lessons":[{"title":"Keep","search_terms":"single-string-secret"}]}`,
 			wantLoc:      "lessons[0].search_terms",
 			wantReason:   SchemaReasonTypeMismatch,
 			wantExpected: "array",
@@ -143,7 +127,7 @@ func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(
 		},
 		{
 			name:         "enum_mismatch_keeps_schema_mismatch_and_string_expected",
-			raw:          `{"lessons":[{"title":"Keep","lesson_type":"architecture_rule_secret"}],"entities":[],"edges":[]}`,
+			raw:          `{"lessons":[{"title":"Keep","lesson_type":"architecture_rule_secret"}]}`,
 			wantLoc:      "lessons[0].lesson_type",
 			wantReason:   SchemaReasonSchemaMismatch,
 			wantExpected: "string",
@@ -159,7 +143,7 @@ func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(
 		},
 		{
 			name:         "undeclared_nested_property",
-			raw:          `{"lessons":[{"title":"Keep","secret_extra_key":"secret_val"}],"entities":[],"edges":[]}`,
+			raw:          `{"lessons":[{"title":"Keep","secret_extra_key":"secret_val"}]}`,
 			wantLoc:      "lessons[0]",
 			wantReason:   SchemaReasonAdditionalProperty,
 			wantExpected: "",
@@ -167,7 +151,7 @@ func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(
 		},
 		{
 			name:         "undeclared_root_property",
-			raw:          `{"lessons":[],"entities":[],"edges":[],"secret_root_key":"secret_val"}`,
+			raw:          `{"lessons":[],"secret_root_key":"secret_val"}`,
 			wantLoc:      "",
 			wantReason:   SchemaReasonAdditionalProperty,
 			wantExpected: "",
@@ -175,7 +159,7 @@ func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(
 		},
 		{
 			name:         "markdown_fenced_json",
-			raw:          "```json\n{\"lessons\":[],\"entities\":[],\"edges\":[]}\n```",
+			raw:          "```json\n{\"lessons\":[]}\n```",
 			wantLoc:      "",
 			wantReason:   SchemaReasonInvalidJSON,
 			wantExpected: "",
@@ -191,7 +175,7 @@ func TestValidateOutputHonorsOriginalOptionalFieldsAndReportsAllowlistedReasons(
 		},
 		{
 			name:         "output_too_large",
-			raw:          `{"lessons":[],"entities":[],"edges":[]}`,
+			raw:          `{"lessons":[]}`,
 			maxBytes:     8,
 			wantLoc:      "",
 			wantReason:   SchemaReasonOutputTooLarge,

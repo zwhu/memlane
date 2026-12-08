@@ -11,7 +11,7 @@ import (
 
 const (
 	EngineName               = "native"
-	EngineVersion            = "30"
+	EngineVersion            = "31"
 	RawQADocPrefix           = "rawqa:"
 	ReservedProfileDatasetID = "ml-user-profiles"
 	ReservedCommonDatasetID  = "common"
@@ -105,6 +105,7 @@ type ChunkRecord struct {
 	SearchTerms       []string
 	PhraseExactTokens string
 	PhraseFTSTokens   string
+	SynonymTokens     string
 	ContentHash       string
 }
 

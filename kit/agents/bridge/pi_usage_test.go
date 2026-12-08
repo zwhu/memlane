@@ -13,13 +13,13 @@ func TestParseChatRequestCapturesSchemaName(t *testing.T) {
 	structured, err := ParseChatRequest([]byte(`{
 		"model":"deepseek-flash",
 		"messages":[{"role":"user","content":"hi"}],
-		"response_format":{"type":"json_schema","json_schema":{"name":"CodingDistillAndGraph","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}
+		"response_format":{"type":"json_schema","json_schema":{"name":"CodingDistill","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}
 	}`), "deepseek-flash", 0)
 	if err != nil {
 		t.Fatalf("ParseChatRequest structured failed: %v", err)
 	}
-	if structured.SchemaName != "CodingDistillAndGraph" {
-		t.Fatalf("structured SchemaName = %q, want CodingDistillAndGraph", structured.SchemaName)
+	if structured.SchemaName != "CodingDistill" {
+		t.Fatalf("structured SchemaName = %q, want CodingDistill", structured.SchemaName)
 	}
 
 	plain, err := ParseChatRequest([]byte(`{

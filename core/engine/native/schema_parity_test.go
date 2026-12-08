@@ -153,20 +153,10 @@ func walkSchemaPaths(node paritySchemaNode, path string, visit func(path string,
 }
 
 func TestNativeSchemasStructAndDiagnosticsParity(t *testing.T) {
-	// Legacy decode-only fields kept for backward compatibility with older inputs,
-	// plus documented split-schema / document-graph omissions.
+	// Legacy decode-only fields kept for backward compatibility with older inputs.
 	sessionLegacyAllow := map[string]bool{
-		"lessons[].source_entry_ids":        true,
+		"lessons[].source_entry_ids":          true,
 		"lessons[].source_phrases[].entry_id": true,
-	}
-	distillOnlyAllow := map[string]bool{
-		"lessons[].source_entry_ids":        true,
-		"lessons[].source_phrases[].entry_id": true,
-		"entities":                          true,
-		"edges":                             true,
-	}
-	documentGraphAllow := map[string]bool{
-		"edges[].lesson_index": true,
 	}
 
 	schemas := []struct {
@@ -176,27 +166,16 @@ func TestNativeSchemasStructAndDiagnosticsParity(t *testing.T) {
 		allowlist map[string]bool
 	}{
 		{
-			name:      "CodingDistillAndGraphSchema",
-			raw:       CodingDistillAndGraphSchema,
+			name:      "CodingDistillSchema",
+			raw:       CodingDistillSchema,
 			goType:    reflect.TypeFor[distillOutput](),
 			allowlist: sessionLegacyAllow,
 		},
 		{
-			name:      "CodingDistillOnlySchema",
-			raw:       CodingDistillOnlySchema,
+			name:      "DocumentDistillSchema",
+			raw:       DocumentDistillSchema,
 			goType:    reflect.TypeFor[distillOutput](),
-			allowlist: distillOnlyAllow,
-		},
-		{
-			name:   "sessionGraphSchema",
-			raw:    sessionGraphSchema,
-			goType: reflect.TypeFor[graphOutput](),
-		},
-		{
-			name:      "GraphExtractionSchema",
-			raw:       GraphExtractionSchema,
-			goType:    reflect.TypeFor[graphOutput](),
-			allowlist: documentGraphAllow,
+			allowlist: sessionLegacyAllow,
 		},
 		{
 			name:   "LessonAdjudicationSchema",
@@ -249,10 +228,10 @@ func TestNativeSchemaEnumParityAndStrictPreservation(t *testing.T) {
 	wantActions := []string{"keep", "drop_duplicate", "supersede"}
 
 	for _, schema := range []json.RawMessage{
-		CodingDistillAndGraphSchema,
-		strictSessionSchema(CodingDistillAndGraphSchema),
-		CodingDistillOnlySchema,
-		strictSessionSchema(CodingDistillOnlySchema),
+		CodingDistillSchema,
+		strictSessionSchema(CodingDistillSchema),
+		DocumentDistillSchema,
+		strictSessionSchema(DocumentDistillSchema),
 	} {
 		typ, enum := lookupSchemaNode(schema, "lessons[0].lesson_type")
 		if typ != "string" || !slices.Equal(enum, wantLessonTypes) {

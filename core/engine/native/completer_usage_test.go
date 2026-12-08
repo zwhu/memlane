@@ -22,9 +22,9 @@ func TestHTTPCompleterLogsUsageAndCacheHitRate(t *testing.T) {
 		{
 			name:        "deepseek_prompt_cache_hit_tokens",
 			mode:        "provider",
-			schemaName:  "CodingDistillAndGraph",
+			schemaName:  "CodingDistill",
 			usageJSON:   `{"prompt_tokens":6000,"completion_tokens":300,"total_tokens":6300,"prompt_cache_hit_tokens":1500,"prompt_cache_miss_tokens":4500,"completion_tokens_details":{"reasoning_tokens":200}}`,
-			wantContain: `completion http model=deepseek-chat schema=CodingDistillAndGraph `,
+			wantContain: `completion http model=deepseek-chat schema=CodingDistill `,
 		},
 		{
 			name:        "openai_cached_tokens_details",
@@ -41,11 +41,11 @@ func TestHTTPCompleterLogsUsageAndCacheHitRate(t *testing.T) {
 			wantContain: `schema=unknown `,
 		},
 		{
-			name:      "via_bridge_skips_duplicate_http_usage_log",
-			mode:      "agent_bridge",
-			schemaName: "CodingDistillAndGraph",
-			usageJSON: `{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"prompt_cache_hit_tokens":500}`,
-			wantEmpty: true,
+			name:       "via_bridge_skips_duplicate_http_usage_log",
+			mode:       "agent_bridge",
+			schemaName: "CodingDistill",
+			usageJSON:  `{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"prompt_cache_hit_tokens":500}`,
+			wantEmpty:  true,
 		},
 	}
 

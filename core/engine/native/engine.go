@@ -24,8 +24,6 @@ type Engine struct {
 	completer              Completer
 	httpCompleter          HTTPCompleter
 	modelMu                sync.Mutex
-	schemaMu               sync.Mutex
-	splitSchema            map[string]bool
 	drainCond              *sync.Cond
 	drainTimeout           time.Duration
 	model                  modelSnapshot
@@ -116,21 +114,6 @@ func (e *Engine) VerifySearchIndexIntegrity(ctx context.Context) error {
 
 const timestampLayout = "2006-01-02T15:04:05.000000000Z"
 
-func (e *Engine) useSplitSchema(digest string) bool {
-	e.schemaMu.Lock()
-	defer e.schemaMu.Unlock()
-	return e.splitSchema[digest]
-}
-
-func (e *Engine) markSplitSchema(digest string) {
-	e.schemaMu.Lock()
-	defer e.schemaMu.Unlock()
-	if e.splitSchema == nil {
-		e.splitSchema = make(map[string]bool)
-	}
-	e.splitSchema[digest] = true
-}
-
 func nowText() string { return time.Now().UTC().Format(timestampLayout) }
 func contentHash(text string) string {
 	sum := sha256.Sum256([]byte(text))
@@ -189,7 +172,7 @@ func (e *Engine) Close() error {
 }
 func (e *Engine) Health(ctx context.Context) (engine.HealthStatus, error) {
 	status := engine.HealthStatus{Engine: EngineName, Version: EngineVersion, StorePath: e.path, Mode: engine.HealthModeSetupReady,
-		Capabilities: engine.Capabilities{ToolGraph: true, ModelHandoff: true, HybridRecall: true, CodeSearch: false, SearchModes: []string{"chunks", "hybrid", "graph"}}}
+		Capabilities: engine.Capabilities{ModelHandoff: true, CodeSearch: false, SearchModes: []string{"chunks"}}}
 	end, err := e.begin()
 	if err != nil {
 		return status, err
@@ -425,10 +408,7 @@ func readItem(ctx context.Context, db sqliteutil.RowQueryer, scope engine.Scope,
 	return item, err
 }
 func removeMemoryIndexes(ctx context.Context, tx *sql.Tx, ds, id string) error {
-	if err := (SearchIndexRepo{}).deleteTx(ctx, tx, "dataset_id=? AND memory_id=?", ds, id); err != nil {
-		return err
-	}
-	return (GraphEdgeRepo{}).PruneDocumentTx(ctx, tx, ds, id)
+	return (SearchIndexRepo{}).deleteTx(ctx, tx, "dataset_id=? AND memory_id=?", ds, id)
 }
 func indexMemory(ctx context.Context, tx *sql.Tx, ds, id, kind, title, body string, terms []string, phrases []string) error {
 	if kind == "profile" {
@@ -530,7 +510,7 @@ func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, ki
 		err = tx.QueryRowContext(ctx, `INSERT INTO messages(entry_id,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,kind,delivery_purpose,capture_phase,payload_json,meta_json,event_at,updated_at)
  VALUES(?,?,?,?,?,?,?,?,?,'saved',?,json_object('content_hash',?,'context_date',?),?,?)
  ON CONFLICT(dataset_id,kind,native_idem_key) WHERE native_idem_key<>'' DO UPDATE SET
- entry_id=excluded.entry_id,capture_phase='saved',extract_phase=CASE WHEN messages.extract_phase='awaiting_capture' AND messages.kind='capture_trace' AND coalesce(json_extract(messages.meta_json,'$.extract_mode'),json_extract(messages.payload_json,'$.extract_mode'),'')<>'tool_graph' THEN 'reviewed_empty' WHEN messages.extract_phase='awaiting_capture' THEN 'queued' ELSE messages.extract_phase END,payload_json=CASE WHEN json_type(messages.payload_json,'$.content')='object' AND json_type(messages.payload_json,'$.source_meta')='object' THEN json_set(messages.payload_json,'$.content',json(excluded.payload_json)) ELSE excluded.payload_json END,
+ entry_id=excluded.entry_id,capture_phase='saved',extract_phase=CASE WHEN messages.extract_phase='awaiting_capture' AND messages.kind='capture_trace' THEN 'reviewed_empty' WHEN messages.extract_phase='awaiting_capture' THEN 'queued' ELSE messages.extract_phase END,payload_json=CASE WHEN json_type(messages.payload_json,'$.content')='object' AND json_type(messages.payload_json,'$.source_meta')='object' THEN json_set(messages.payload_json,'$.content',json(excluded.payload_json)) ELSE excluded.payload_json END,
  meta_json=json_patch(messages.meta_json,excluded.meta_json),updated_at=excluded.updated_at
  WHERE messages.entry_id='' AND messages.archive_state='available' AND messages.session_id=excluded.session_id
  AND messages.agent_id=excluded.agent_id AND coalesce(json_extract(messages.meta_json,'$.engine_user_id'),messages.user_id)=excluded.user_id
@@ -542,8 +522,9 @@ func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, ki
 			return err
 		}
 
+		enrichment := recentTurnTraceEnrichmentTx(ctx, tx, ds, session, row)
 		return indexText(ctx, tx, SearchIndexChunk{
-			ChunkRecord:  ChunkRecord{DatasetID: ds, Kind: "qa", Title: title},
+			ChunkRecord:  ChunkRecord{DatasetID: ds, Kind: "qa", Title: title, SourcePhrases: enrichment},
 			MessageRowID: row,
 		}, body)
 	})
@@ -599,4 +580,58 @@ func requireAffectedRows(res sql.Result, err error, want int, mismatch error) er
 		return mismatch
 	}
 	return err
+}
+
+func recentTurnTraceEnrichmentTx(ctx context.Context, tx *sql.Tx, ds, session string, qaRowID int64) []string {
+	if session == "" {
+		return nil
+	}
+	traces, err := sqliteutil.Query(ctx, tx, func(rows *sql.Rows) (RawEntryRow, error) {
+		var row RawEntryRow
+		var payload string
+		var err error
+		if err = rows.Scan(&row.ID, &payload); err != nil {
+			return row, err
+		}
+		row.Kind = RawEntryKindTrace
+		row.Payload, err = parseEntryPayload(RawEntryKindTrace, payload)
+		return row, err
+	}, `SELECT entry_id,`+messageContentSQL+` FROM messages
+ WHERE dataset_id=? AND session_id=? AND kind='capture_trace' AND archive_state='available' AND capture_phase='saved'
+ AND row_id > COALESCE((SELECT MAX(row_id) FROM messages WHERE dataset_id=? AND session_id=? AND kind='capture_qa' AND row_id < ?), 0)
+ AND row_id < ?
+ ORDER BY row_id DESC LIMIT 32`, ds, session, ds, session, qaRowID, qaRowID)
+	if err != nil || len(traces) == 0 {
+		return nil
+	}
+	return extractTraceEnrichmentPhrases(traces)
+}
+
+func enrichQASearchChunkTx(ctx context.Context, tx *sql.Tx, ds, entryID string, phrases []string) error {
+	if entryID == "" || len(phrases) == 0 {
+		return nil
+	}
+	var rowID int64
+	var payload string
+	err := tx.QueryRowContext(ctx, `SELECT row_id,`+messageContentSQL+` FROM messages
+ WHERE dataset_id=? AND entry_id=? AND kind='capture_qa' AND archive_state='available'
+ AND delivery_purpose='qa' AND extract_result_unknown=0
+ AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0
+ LIMIT 1`, ds, entryID).Scan(&rowID, &payload)
+	if isMissing(err) || err != nil {
+		return nil
+	}
+	raw, err := parseEntryPayload(RawEntryKindQA, payload)
+	if err != nil {
+		return nil
+	}
+	title := cleanSessionLabel(field(raw, "question"))
+	body := formatQA(raw)
+	if err := (SearchIndexRepo{}).DeleteSourceTx(ctx, tx, ds, "qa", rowID); err != nil {
+		return err
+	}
+	return indexText(ctx, tx, SearchIndexChunk{
+		ChunkRecord:  ChunkRecord{DatasetID: ds, Kind: "qa", Title: title, SourcePhrases: phrases},
+		MessageRowID: rowID,
+	}, body)
 }

@@ -253,17 +253,12 @@ func TestHighTraceSession11QAs290TracesReduction(t *testing.T) {
 	}
 }
 
-func TestZeroQATraceOnlySessionMakesZeroLLMCallsAndPreservesToolGraph(t *testing.T) {
+func TestZeroQATraceOnlySessionMakesZeroLLMCalls(t *testing.T) {
 	ctx := t.Context()
 	scope := engine.Scope{DatasetID: "d"}
-	toolGraphCalls := 0
-	allowLLM := false
 	e, db := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) {
-		if !allowLLM {
-			t.Fatal("normal session distillation must not call LLM on 0-QA trace-only session")
-		}
-		toolGraphCalls++
-		return `{"entities":[{"name":"Inputs","entity_type":"concept","summary":"Primary","aliases":[]},{"name":"Outputs","entity_type":"concept","summary":"Secondary","aliases":[]}],"edges":[{"src_name":"Inputs","src_type":"concept","dst_name":"Outputs","dst_type":"concept","rel":"links","fact_text":"Inputs link outputs"}]}`, nil
+		t.Fatal("normal session distillation must not call LLM on 0-QA trace-only session")
+		return "", nil
 	}))
 	var traceIDs []string
 	for i := range 60 {
@@ -300,24 +295,6 @@ func TestZeroQATraceOnlySessionMakesZeroLLMCallsAndPreservesToolGraph(t *testing
 	must(t, db.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE session_id='trace-only' AND extract_phase='reviewed_empty' AND extract_result_unknown=0`).Scan(&reviewedEmpty))
 	if reviewedEmpty != 60 {
 		t.Fatalf("reviewed_empty = %d, want 60", reviewedEmpty)
-	}
-
-	// Explicit ExtractModeToolGraph on the same trace-only session still runs normally.
-	allowLLM = true
-	preview, err := e.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{Scope: scope, SessionIDs: []string{"trace-only"}})
-	must(t, err)
-	if len(preview.Sessions) != 1 {
-		t.Fatalf("tool_graph preview = %+v", preview)
-	}
-	tgOut, err := e.Extract(ctx, engine.ExtractRequest{
-		Scope:          scope,
-		Mode:           engine.ExtractModeToolGraph,
-		SessionIDs:     []string{"trace-only"},
-		ToolGraphScope: []engine.ToolGraphSessionPreview{preview.Sessions[0]},
-	})
-	must(t, err)
-	if !tgOut.OK || toolGraphCalls == 0 || len(tgOut.TouchedDocIDs) == 0 {
-		t.Fatalf("explicit tool_graph broken: calls=%d out=%+v", toolGraphCalls, tgOut)
 	}
 }
 

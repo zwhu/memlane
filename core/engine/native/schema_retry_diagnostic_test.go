@@ -44,7 +44,7 @@ func seedSingleQASession(t *testing.T, e *Engine, scope engine.Scope, session st
 	return res.EntryID
 }
 
-const validSingleLessonJSON = `{"lessons":[{"title":"SQLite WAL","statement":"SQLite writes WAL frames and checkpoints them into the main database file.","why_learned":"Confirmed in session QA.","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["sqlite wal"],"source_phrases":[]}],"entities":[],"edges":[]}`
+const validSingleLessonJSON = `{"lessons":[{"title":"SQLite WAL","statement":"SQLite writes WAL frames and checkpoints them into the main database file.","why_learned":"Confirmed in session QA.","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["wal checkpointing"],"source_phrases":[]}]}`
 
 func TestExtractSingleInCallRetryRecoversSchemaInvalid(t *testing.T) {
 	cases := []struct {
@@ -289,36 +289,25 @@ func TestExtractSchemaInvalidStrictRetryCapAndDiagnosticPropagation(t *testing.T
 }
 
 func TestExtractNoRetryBoundaries(t *testing.T) {
-	t.Run("FaultSchemaUnsupported falls back to split schema without wasting a retry", func(t *testing.T) {
+	t.Run("FaultSchemaUnsupported does not retry", func(t *testing.T) {
 		ctx := t.Context()
 		scope := engine.Scope{DatasetID: "d"}
-		var schemas []string
+		calls := 0
 		e, _ := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
-			schemas = append(schemas, req.SchemaName)
-			switch req.SchemaName {
-			case "CodingDistillAndGraph":
-				return "", &locatedTestError{code: "pi_provider_schema_unsupported", fault: engine.FaultSchemaUnsupported}
-			case "CodingDistillOnly":
-				return `{"lessons":[{"title":"SQLite WAL","statement":"SQLite writes WAL frames.","why_learned":"Confirmed.","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":[],"source_phrases":[]}]}`, nil
-			case "GraphExtraction":
-				return `{"entities":[],"edges":[]}`, nil
-			default:
-				return "", fmt.Errorf("unexpected schema %s", req.SchemaName)
-			}
+			calls++
+			return "", &locatedTestError{code: "pi_provider_schema_unsupported", fault: engine.FaultSchemaUnsupported}
 		}))
-		entryID := seedSingleQASession(t, e, scope, "s-split")
+		entryID := seedSingleQASession(t, e, scope, "s-unsupported")
 
 		out, err := e.Extract(ctx, engine.ExtractRequest{
 			Scope:            scope,
 			Mode:             engine.ExtractModeSessions,
-			SessionIDs:       []string{"s-split"},
+			SessionIDs:       []string{"s-unsupported"},
 			ExpectedEntryIDs: []string{entryID},
-			AttemptID:        "attempt-split",
+			AttemptID:        "attempt-unsupported",
 		})
-		must(t, err)
-		wantSchemas := []string{"CodingDistillAndGraph", "CodingDistillOnly", "GraphExtraction"}
-		if !out.OK || out.ModelCalls != 3 || !slices.Equal(schemas, wantSchemas) {
-			t.Fatalf("split fallback: out=%+v schemas=%v, want %v", out, schemas, wantSchemas)
+		if err == nil || out.OK || out.ModelCalls != 1 || calls != 1 {
+			t.Fatalf("unsupported schema should fail in 1 call: calls=%d out=%+v err=%v", calls, out, err)
 		}
 	})
 
@@ -461,8 +450,7 @@ func TestSessionOutputPositionSearchTermsAndPromptContract(t *testing.T) {
 		"lessons[0].search_terms[2]",
 		"lessons[0].source_phrases",
 		"lessons[0].source_phrases[0].phrase",
-		"entities[0].name",
-		"edges[0].fact_text",
+		"decisions[0].action",
 	} {
 		if !sessionOutputPosition.MatchString(valid) {
 			t.Errorf("sessionOutputPosition rejected valid path %q", valid)
@@ -471,6 +459,8 @@ func TestSessionOutputPositionSearchTermsAndPromptContract(t *testing.T) {
 	for _, invalid := range []string{
 		"",
 		"lessons[0].undeclared_secret_key",
+		"entities[0].name",
+		"edges[0].fact_text",
 		"../etc/passwd",
 	} {
 		if sessionOutputPosition.MatchString(invalid) {
@@ -484,7 +474,7 @@ func TestSessionOutputPositionSearchTermsAndPromptContract(t *testing.T) {
 		t.Fatalf("bridgeOutputError diagnostic = %+v", diag)
 	}
 
-	prompt := getPrompt("coding_distill_and_graph")
+	prompt := getPrompt("coding_distill")
 	if strings.Contains(prompt, "省略引文") || strings.Contains(prompt, "必要时返回 lessons: []") {
 		t.Fatalf("prompt still contains contradictory omission wording: %s", prompt)
 	}
@@ -492,12 +482,12 @@ func TestSessionOutputPositionSearchTermsAndPromptContract(t *testing.T) {
 		"纯 JSON",
 		"不要使用 Markdown 代码块围栏",
 		"lessons",
-		"entities",
-		"edges",
 		"state_key",
 		"source_phrases",
 		"search_terms",
 		"不要省略",
+		"code_derivable",
+		"not_durable",
 	} {
 		if !strings.Contains(prompt, required) {
 			t.Errorf("prompt missing expected schema guidance %q", required)
@@ -509,14 +499,14 @@ func TestExtractDocumentsSingleRetryAndDiagnosticPropagation(t *testing.T) {
 	ctx := t.Context()
 	scope := engine.Scope{DatasetID: "d"}
 
-	t.Run("recovers on attempt 2 after decodeStructured failure", func(t *testing.T) {
+	t.Run("recovers on attempt 2 after decodeSessionOutput failure", func(t *testing.T) {
 		calls := 0
 		e, _ := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) {
 			calls++
 			if calls == 1 {
-				return `{"entities":[{"name":123,"entity_type":"concept","summary":"","aliases":[]}],"edges":[]}`, nil
+				return `{"lessons":"not-an-array"}`, nil
 			}
-			return `{"entities":[],"edges":[]}`, nil
+			return `{"lessons":[]}`, nil
 		}))
 		doc, err := e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: "doc body"})
 		must(t, err)
@@ -531,7 +521,7 @@ func TestExtractDocumentsSingleRetryAndDiagnosticPropagation(t *testing.T) {
 		calls := 0
 		e, _ := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) {
 			calls++
-			return `{"entities":[{"name":123,"entity_type":"concept","summary":"","aliases":[]}],"edges":[]}`, nil
+			return `{"lessons":"not-an-array"}`, nil
 		}))
 		doc, err := e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: "doc body"})
 		must(t, err)
@@ -542,8 +532,8 @@ func TestExtractDocumentsSingleRetryAndDiagnosticPropagation(t *testing.T) {
 		if out.OK || out.ModelCalls != 2 || calls != 2 {
 			t.Fatalf("calls=%d out=%+v", calls, out)
 		}
-		if out.Failure == nil || out.Failure.Group != 1 || out.Failure.Field != "entities[0].name" || out.Failure.Code != "completion_schema_invalid" {
-			t.Fatalf("out.Failure = %+v, want group=1 field=entities[0].name code=completion_schema_invalid", out.Failure)
+		if out.Failure == nil || out.Failure.Group != 1 || out.Failure.Field != "lessons" || out.Failure.Code != "completion_schema_invalid" {
+			t.Fatalf("out.Failure = %+v, want group=1 field=lessons code=completion_schema_invalid", out.Failure)
 		}
 	})
 }
@@ -848,32 +838,32 @@ func TestDecodeStructuredGuidedRepairReasons(t *testing.T) {
 				wantHintSub: []string{"纯 JSON", "Markdown"},
 			},
 			{
-				name:        "missing_required edges",
-				raw:         `{"entities":[]}`,
-				wantField:   "edges",
+				name:        "missing_required lessons",
+				raw:         `{}`,
+				wantField:   "lessons",
 				wantReason:  "missing_required",
 				wantExpect:  "array",
-				wantHintSub: []string{"edges", "array", "必填"},
+				wantHintSub: []string{"lessons", "array", "必填"},
 			},
 			{
-				name:        "type_mismatch entities[0].name",
-				raw:         `{"entities":[{"name":123,"entity_type":"concept","summary":"","aliases":[]}],"edges":[]}`,
-				wantField:   "entities[0].name",
+				name:        "type_mismatch lessons[0].title",
+				raw:         `{"lessons":[{"title":123}]}`,
+				wantField:   "lessons[0].title",
 				wantReason:  "type_mismatch",
 				wantExpect:  "string",
-				wantHintSub: []string{"entities[0].name", "string"},
+				wantHintSub: []string{"lessons[0].title", "string"},
 			},
 			{
-				name:        "additional_property on entity",
-				raw:         `{"entities":[{"name":"WAL","entity_type":"concept","summary":"","aliases":[],"extra":"bad"}],"edges":[]}`,
-				wantField:   "entities[0]",
+				name:        "additional_property on lesson",
+				raw:         `{"lessons":[{"title":"WAL","extra":"bad"}]}`,
+				wantField:   "lessons[0]",
 				wantReason:  "additional_property",
-				wantHintSub: []string{"entities[0]", "未声明"},
+				wantHintSub: []string{"lessons[0]", "未声明"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				var out graphOutput
-				err := decodeStructured(tc.raw, GraphExtractionSchema, &out)
+				var out distillOutput
+				err := decodeStructured(tc.raw, CodingDistillSchema, &out)
 				if err == nil {
 					t.Fatal("expected error")
 				}
@@ -885,7 +875,7 @@ func TestDecodeStructuredGuidedRepairReasons(t *testing.T) {
 					t.Fatalf("detail = (field=%q reason=%q expected=%q), want (%q, %q, %q)",
 						detail.diagnostic.Field, detail.schemaReason, detail.schemaExpected, tc.wantField, tc.wantReason, tc.wantExpect)
 				}
-				hint := schemaRepairHint(GraphExtractionSchema, err)
+				hint := schemaRepairHint(CodingDistillSchema, err)
 				for _, sub := range tc.wantHintSub {
 					if !strings.Contains(hint, sub) {
 						t.Errorf("hint %q missing %q", hint, sub)
@@ -922,8 +912,8 @@ func TestDecodeStructuredGuidedRepairReasons(t *testing.T) {
 
 func TestAnthropicOutputSchemaEnforcesEnum(t *testing.T) {
 	var schema anthropicOutputSchema
-	if err := json.Unmarshal(strictSessionSchema(CodingDistillAndGraphSchema), &schema); err != nil {
-		t.Fatalf("unmarshal strict CodingDistillAndGraphSchema: %v", err)
+	if err := json.Unmarshal(strictSessionSchema(CodingDistillSchema), &schema); err != nil {
+		t.Fatalf("unmarshal strict CodingDistillSchema: %v", err)
 	}
 	decode := func(raw string) any {
 		t.Helper()
@@ -936,7 +926,7 @@ func TestAnthropicOutputSchemaEnforcesEnum(t *testing.T) {
 		return out
 	}
 
-	valid := `{"lessons":[{"title":"WAL","statement":"Use WAL.","why_learned":"QA","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["wal"],"source_phrases":[{"source_index":1,"role":"user","phrase":"WAL"}]}],"entities":[],"edges":[]}`
+	valid := `{"lessons":[{"title":"WAL","statement":"Use WAL.","why_learned":"QA","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["wal"],"source_phrases":[{"source_index":1,"role":"user","phrase":"WAL"}]}]}`
 	if !schema.matches(decode(valid)) {
 		t.Fatal("anthropicOutputSchema rejected valid enum values")
 	}

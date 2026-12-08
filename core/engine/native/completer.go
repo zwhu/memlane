@@ -312,7 +312,7 @@ func safeHTTPSchemaLabel(name string) string {
 	switch name {
 	case "":
 		return "text"
-	case "CodingDistillAndGraph", "CodingDistillOnly", "LessonAdjudication", "GraphExtraction",
+	case "CodingDistill", "DocumentDistill", "LessonAdjudication",
 		"MemlaneSchemaCheck", "MemlaneNativeSchemaCheck", "MemlaneQualityCheck":
 		return name
 	default:
@@ -630,10 +630,9 @@ func ProbeQualityPrompt(language string) string {
 }
 
 func usesSessionSchema(req CompletionRequest) bool {
-	return req.SchemaName == "CodingDistillAndGraph" ||
-		req.SchemaName == "CodingDistillOnly" ||
-		req.SchemaName == "LessonAdjudication" ||
-		bytes.Equal(req.JSONSchema, sessionGraphSchema)
+	return req.SchemaName == "CodingDistill" ||
+		req.SchemaName == "DocumentDistill" ||
+		req.SchemaName == "LessonAdjudication"
 }
 
 func readCompletionError[T any](ctx context.Context, res *http.Response, idle time.Duration, target *T) error {

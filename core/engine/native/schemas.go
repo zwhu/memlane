@@ -24,30 +24,6 @@ const lessonSchema = `"lessons":{"type":"array","items":{
   }
 }}`
 
-const entitiesSchema = `"entities":{"type":"array","items":{
-  "type":"object","additionalProperties":false,"required":["name","entity_type","summary","aliases"],
-  "properties":{
-    "name":{"type":"string"},"entity_type":{"type":"string"},"summary":{"type":"string"},
-    "aliases":{"type":"array","items":{"type":"string"}}
-  }
-}}`
-
-const edgeFields = `"src_name":{"type":"string"},"src_type":{"type":"string"},
-"dst_name":{"type":"string"},"dst_type":{"type":"string"},
-"rel":{"type":"string"},"fact_text":{"type":"string"}`
-
-const edgeNames = `"src_name","src_type","dst_name","dst_type","rel","fact_text"`
-
-const sessionEdgesSchema = `"edges":{"type":"array","items":{
-  "type":"object","additionalProperties":false,
-  "properties":{"lesson_index":{"type":"integer"},` + edgeFields + `}
-}}`
-
-const documentEdgesSchema = `"edges":{"type":"array","items":{
-  "type":"object","additionalProperties":false,"required":[` + edgeNames + `],
-  "properties":{` + edgeFields + `}
-}}`
-
 const adjudicationDecisionSchema = `"decisions":{"type":"array","items":{
   "type":"object","additionalProperties":false,
   "required":["draft_index","action","reuse_state_key","supersede_ids"],
@@ -64,11 +40,9 @@ func extractionSchema(required, fields string) json.RawMessage {
 }
 
 var (
-	CodingDistillAndGraphSchema = extractionSchema(`"lessons","entities","edges"`, lessonSchema+","+entitiesSchema+","+sessionEdgesSchema)
-	CodingDistillOnlySchema     = extractionSchema(`"lessons"`, lessonSchema)
-	sessionGraphSchema          = extractionSchema(`"entities","edges"`, entitiesSchema+","+sessionEdgesSchema)
-	GraphExtractionSchema       = extractionSchema(`"entities","edges"`, entitiesSchema+","+documentEdgesSchema)
-	LessonAdjudicationSchema    = extractionSchema(`"decisions"`, adjudicationDecisionSchema)
+	CodingDistillSchema      = extractionSchema(`"lessons"`, lessonSchema)
+	DocumentDistillSchema    = extractionSchema(`"lessons"`, lessonSchema)
+	LessonAdjudicationSchema = extractionSchema(`"decisions"`, adjudicationDecisionSchema)
 )
 
 // Direct strict providers require all declared properties on the wire. The

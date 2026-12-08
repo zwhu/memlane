@@ -30,7 +30,7 @@ func TestV30SearchHitProvenanceAndRawQAPrior(t *testing.T) {
 		SourceMeta: engine.SourceMeta{SessionID: "sess-qa"}, Content: map[string]any{"question": "zephyr checksum rotation?", "answer": "ok"}})
 	must(t, err)
 
-	out, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Query: "zephyr checksum rotation", Mode: engine.SearchModeHybrid, Limit: 10})
+	out, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Query: "zephyr checksum rotation", Mode: engine.SearchModeChunks, Limit: 10})
 	if err != nil || len(out.Hits) < 2 {
 		t.Fatalf("search %+v %v", out, err)
 	}
@@ -131,7 +131,7 @@ func TestV30SearchAnchorAdoptionPrior(t *testing.T) {
 	}
 	search := func(query string) map[string]engine.SearchHit {
 		t.Helper()
-		out, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Query: query, Mode: engine.SearchModeHybrid, Limit: 10})
+		out, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Query: query, Mode: engine.SearchModeChunks, Limit: 10})
 		must(t, err)
 		byID := map[string]engine.SearchHit{}
 		for _, hit := range out.Hits {
@@ -192,151 +192,132 @@ func hitScore(hits []engine.SearchHit, id string) float64 {
 	return 0
 }
 
-// Regression test for graph-expansion nested-loop blowup: querying a high-frequency
-// token (e.g. "gemma-2" expanding to "2") across hundreds of memories and edges must
-// preserve exact 1-hop graph expansion semantics while staying fast (millisecond-scale).
-func TestV30SearchGraphExpansionEquivalenceAndScale(t *testing.T) {
+func TestV31SearchRichMetadataAndSupersededQAFlag(t *testing.T) {
 	e, db := openV30Test(t, nil)
 	ctx := t.Context()
 	scope := engine.Scope{DatasetID: "d"}
 
-	ingestDoc := func(content string) (id, hash string) {
-		t.Helper()
-		res, err := e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: content})
-		must(t, err)
-		must(t, db.QueryRowContext(ctx, `SELECT content_hash FROM memories WHERE id=?`, res.DocumentID).Scan(&hash))
-		return res.DocumentID, hash
-	}
-
-	// Seed memories covering every graph expansion path:
-	// - seedDoc matches "gemma-2" directly and backs anchorEdge (entA -> entB)
-	// - hopDoc has no match for "gemma-2", only connected via hopEdge (entB -> entC)
-	// - entMatchDoc has no match for "gemma-2", backed by entMatchEdge touching entity named "gemma-2"
-	// - deadDoc backs a superseded edge that must never appear
-	seedID, seedHash := ingestDoc("gemma-2 quantization rollout step 2")
-	hopID, hopHash := ingestDoc("unmatched neighbor memory about tensor offload")
-	entMatchID, entMatchHash := ingestDoc("unmatched entity-linked memory about cache warmup")
-	deadID, deadHash := ingestDoc("unmatched superseded memory about legacy config")
-
-	// Bulk filler memories matching "2" + bulk edges to reproduce the real-world scale
-	// that caused >15s timeout before the CTE + CROSS JOIN rewrite.
-	type docRef struct{ id, hash string }
-	fillers := make([]docRef, 0, 220)
-	for i := range 220 {
-		id, hash := ingestDoc(fmt.Sprintf("release checklist item %d phase 2 verification notes", i))
-		fillers = append(fillers, docRef{id: id, hash: hash})
-	}
-
-	tx, err := db.BeginTx(ctx, nil)
-	must(t, err)
-	defer tx.Rollback()
-	repo := GraphEdgeRepo{}
-	ent := func(name string) string {
-		id, err := repo.upsertEntityTx(ctx, tx, scope.DatasetID, entityOutput{Name: name, Type: "Concept"})
-		must(t, err)
-		return id
-	}
-	entA := ent("AlphaNode")
-	entB := ent("BetaHub")
-	entC := ent("GammaLeaf")
-	entGemma := ent("gemma-2")
-	entWarmup := ent("WarmupTarget")
-
-	for _, edge := range []GraphEdgeRecord{
-		{ID: "edge-anchor", DatasetID: scope.DatasetID, SourceID: entA, TargetID: entB, Relation: "uses", Fact: "AlphaNode uses BetaHub", Sources: []GraphSource{{DocumentID: seedID, ContentHash: seedHash}}},
-		{ID: "edge-hop", DatasetID: scope.DatasetID, SourceID: entB, TargetID: entC, Relation: "feeds", Fact: "BetaHub feeds GammaLeaf", Sources: []GraphSource{{DocumentID: hopID, ContentHash: hopHash}}},
-		{ID: "edge-ent", DatasetID: scope.DatasetID, SourceID: entGemma, TargetID: entWarmup, Relation: "needs", Fact: "gemma-2 needs WarmupTarget", Sources: []GraphSource{{DocumentID: entMatchID, ContentHash: entMatchHash}}},
-		{ID: "edge-dead", DatasetID: scope.DatasetID, SourceID: entB, TargetID: entWarmup, Relation: "old", Fact: "Superseded edge fact", Sources: []GraphSource{{DocumentID: deadID, ContentHash: deadHash}}},
-	} {
-		must(t, repo.UpsertEdgeSourcesTx(ctx, tx, edge))
-	}
-	must(t, testError(tx.ExecContext(ctx, `UPDATE graph_edges SET superseded_by='edge-hop' WHERE id='edge-dead'`)))
-	// Add 140 unrelated edges across filler nodes to amplify join cost.
-	for i := range 140 {
-		src := ent(fmt.Sprintf("FillerSrc%d", i))
-		dst := ent(fmt.Sprintf("FillerDst%d", i))
-		doc := fillers[i%len(fillers)]
-		must(t, repo.UpsertEdgeSourcesTx(ctx, tx, GraphEdgeRecord{
-			ID:        fmt.Sprintf("edge-filler-%d", i),
-			DatasetID: scope.DatasetID,
-			SourceID:  src,
-			TargetID:  dst,
-			Relation:  "links",
-			Fact:      fmt.Sprintf("FillerSrc%d links FillerDst%d", i, i),
-			Sources:   []GraphSource{{DocumentID: doc.id, ContentHash: doc.hash}},
-		}))
-	}
-	must(t, tx.Commit())
-
-	started := time.Now()
-	out, err := e.Search(ctx, engine.SearchRequest{
-		Scopes: []engine.Scope{scope},
-		Query:  "gemma-2",
-		Mode:   engine.SearchModeHybrid,
-		Limit:  300,
+	qa, err := e.Ingest(ctx, engine.IngestRequest{
+		Scope:          scope,
+		Kind:           engine.IngestKindCaptureQA,
+		IdempotencyKey: "qa-meta-1",
+		SourceMeta:     engine.SourceMeta{SessionID: "sess-meta"},
+		Content:        map[string]any{"question": "How does quartz rotation work?", "answer": "Use v1 rotation token."},
 	})
-	elapsed := time.Since(started)
 	must(t, err)
-	if elapsed > 2*time.Second {
-		t.Fatalf("hybrid search for high-frequency query took %v, want <2s", elapsed)
-	}
+
+	memID := publishProofLesson(t, e, "2026-04-01", lessonOutput{
+		Title:         "Quartz rotation policy",
+		Statement:     "Quartz rotation uses v1 token in core/gateway/hooks.go.",
+		WhyLearned:    "Session QA",
+		Type:          "state",
+		StateKey:      "quartz_rotation",
+		Sources:       []string{qa.EntryID},
+		SourcePhrases: []SourcePhrase{{EntryID: qa.EntryID, Role: "assistant", Phrase: "Use v1 rotation token."}},
+	})
+	must(t, testError(db.ExecContext(ctx, `UPDATE memories SET code_anchors_json='[{"path":"core/gateway/hooks.go","blob_sha":"0123456789abcdef0123456789abcdef01234567"}]' WHERE id=?`, memID)))
+
+	// Before supersede: memory carries effective_date, code_anchors, source_phrases; raw QA has no superseded flag.
+	out, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Query: "quartz rotation", Mode: engine.SearchModeChunks, Limit: 10})
+	must(t, err)
 	byID := map[string]engine.SearchHit{}
 	for _, h := range out.Hits {
 		byID[h.DocumentID] = h
 	}
-	if _, ok := byID[seedID]; !ok {
-		t.Fatalf("direct seed memory missing from hits")
+	memHit, ok := byID[memID]
+	if !ok {
+		t.Fatalf("missing memory hit %s in %+v", memID, out.Hits)
 	}
-	if _, ok := byID[hopID]; !ok {
-		t.Fatalf("1-hop graph-expanded neighbor memory missing from hits")
+	if memHit.Metadata["effective_date"] != "2026-04-01" {
+		t.Fatalf("effective_date = %v, want 2026-04-01", memHit.Metadata["effective_date"])
 	}
-	if _, ok := byID[entMatchID]; !ok {
-		t.Fatalf("entity-matched graph memory missing from hits")
+	anchors, _ := memHit.Metadata["code_anchors"].([]string)
+	if !slices.Equal(anchors, []string{"core/gateway/hooks.go"}) {
+		t.Fatalf("code_anchors = %#v, want [core/gateway/hooks.go]", memHit.Metadata["code_anchors"])
 	}
-	if _, ok := byID[deadID]; ok {
-		t.Fatalf("superseded edge memory must not appear in hits")
+	phrases, _ := memHit.Metadata["source_phrases"].([]string)
+	if !slices.Equal(phrases, []string{"Use v1 rotation token."}) {
+		t.Fatalf("source_phrases = %#v, want [Use v1 rotation token.]", memHit.Metadata["source_phrases"])
 	}
-	if out.GraphContext == nil {
-		t.Fatalf("expected GraphContext in hybrid mode")
+	qaHit, ok := byID[RawQADocPrefix+qa.EntryID]
+	if !ok {
+		t.Fatalf("missing qa hit in %+v", out.Hits)
 	}
-	var facts []string
-	for _, f := range out.GraphContext.Facts {
-		facts = append(facts, f.Text)
-	}
-	if !slices.Contains(facts, "BetaHub feeds GammaLeaf") {
-		t.Fatalf("expected 1-hop graph fact in GraphContext, got %d facts", len(facts))
-	}
-	if slices.Contains(facts, "Superseded edge fact") {
-		t.Fatalf("superseded edge fact leaked into GraphContext")
+	if _, exists := qaHit.Metadata["superseded_memory_exists"]; exists {
+		t.Fatalf("superseded_memory_exists should not be set before supersede: %+v", qaHit.Metadata)
 	}
 
-	// Chunks mode must skip graph expansion completely.
-	chunksOut, err := e.Search(ctx, engine.SearchRequest{
-		Scopes: []engine.Scope{scope},
-		Query:  "gemma-2",
-		Mode:   engine.SearchModeChunks,
-		Limit:  300,
+	// Supersede the memory and verify raw QA hit now carries superseded_memory_exists=true.
+	publishProofLesson(t, e, "2026-04-02", lessonOutput{
+		Title:      "Quartz rotation policy v2",
+		Statement:  "Quartz rotation upgraded to v2 token.",
+		WhyLearned: "Upgraded",
+		Type:       "state",
+		StateKey:   "quartz_rotation",
+		Sources:    []string{"other-entry"},
+	})
+	qaOnly, err := e.Search(ctx, engine.SearchRequest{
+		Scopes:  []engine.Scope{scope},
+		Query:   "v1 rotation token",
+		Mode:    engine.SearchModeChunks,
+		Filters: engine.SearchFilters{Kind: "raw_doc"},
+		Limit:   10,
 	})
 	must(t, err)
-	for _, h := range chunksOut.Hits {
-		if h.DocumentID == hopID || h.DocumentID == entMatchID {
-			t.Fatalf("chunks mode must not return graph-only hit %s", h.DocumentID)
-		}
+	if len(qaOnly.Hits) != 1 || qaOnly.Hits[0].DocumentID != RawQADocPrefix+qa.EntryID {
+		t.Fatalf("qaOnly = %+v", qaOnly.Hits)
 	}
+	if qaOnly.Hits[0].Metadata["superseded_memory_exists"] != true {
+		t.Fatalf("expected superseded_memory_exists=true on raw QA hit, got %+v", qaOnly.Hits[0].Metadata)
+	}
+}
 
-	// Graph() must also return active live edges and exclude superseded edges quickly.
-	graphStarted := time.Now()
-	graphOut, err := e.Graph(ctx, engine.GraphRequest{Scope: scope})
+func TestV31RawQATraceEnrichmentSearch(t *testing.T) {
+	e, _ := openV30Test(t, nil)
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "d"}
+
+	// Trace in the same turn edits go.mod and surfaces a specific error code.
+	_, err := e.Ingest(ctx, engine.IngestRequest{
+		Scope:          scope,
+		Kind:           engine.IngestKindCaptureTrace,
+		IdempotencyKey: "trace-enrich-1",
+		SourceMeta:     engine.SourceMeta{SessionID: "sess-enrich"},
+		Content: map[string]any{
+			"tool_name": "edit_file",
+			"method_params": map[string]any{
+				"file_path": "go.mod",
+			},
+			"method_return_value": map[string]any{
+				"error_message": "ERR_GOMOD_CHECKSUM_MISMATCH: go 1.27.4 toolchain required\nstack line 2",
+			},
+		},
+	})
 	must(t, err)
-	if time.Since(graphStarted) > 2*time.Second {
-		t.Fatalf("Graph() took %v, want <2s", time.Since(graphStarted))
-	}
-	var edgeIDs []string
-	for _, edge := range graphOut.Edges {
-		edgeIDs = append(edgeIDs, edge.ID)
-	}
-	if !slices.Contains(edgeIDs, "edge-hop") || slices.Contains(edgeIDs, "edge-dead") {
-		t.Fatalf("unexpected Graph() edges: has edge-hop=%v has edge-dead=%v", slices.Contains(edgeIDs, "edge-hop"), slices.Contains(edgeIDs, "edge-dead"))
+
+	// QA text itself does not mention go.mod or ERR_GOMOD_CHECKSUM_MISMATCH.
+	qa, err := e.Ingest(ctx, engine.IngestRequest{
+		Scope:          scope,
+		Kind:           engine.IngestKindCaptureQA,
+		IdempotencyKey: "qa-enrich-1",
+		SourceMeta:     engine.SourceMeta{SessionID: "sess-enrich"},
+		Content:        map[string]any{"question": "Did the dependency bump finish?", "answer": "Yes, updated and verified."},
+	})
+	must(t, err)
+
+	// L2 raw_qa search finds the QA chunk via enriched trace file path & error code.
+	for _, query := range []string{"go.mod", "ERR_GOMOD_CHECKSUM_MISMATCH"} {
+		out, err := e.Search(ctx, engine.SearchRequest{
+			Scopes:  []engine.Scope{scope},
+			Query:   query,
+			Mode:    engine.SearchModeChunks,
+			Filters: engine.SearchFilters{Kind: "raw_doc"},
+			Limit:   5,
+		})
+		must(t, err)
+		if len(out.Hits) != 1 || out.Hits[0].DocumentID != RawQADocPrefix+qa.EntryID {
+			t.Fatalf("enriched raw_qa search for %q: got %+v, want %s", query, out.Hits, RawQADocPrefix+qa.EntryID)
+		}
 	}
 }
 
@@ -374,22 +355,7 @@ func formatEQP(plan []eqpNode) string {
 
 func assertSearchEQP(t *testing.T, label string, plan []eqpNode) {
 	t.Helper()
-	byID := make(map[int]eqpNode, len(plan))
-	for _, n := range plan {
-		byID[n.id] = n
-	}
-	hasAncestor := func(id int, prefix string) bool {
-		for cur, ok := byID[id]; ok && cur.parent != 0; cur, ok = byID[cur.parent] {
-			if p, exists := byID[cur.parent]; exists && strings.HasPrefix(p.detail, prefix) {
-				return true
-			}
-		}
-		return false
-	}
-
-	var sawMessagesPK, sawMemoriesID, sawAnchorSeed bool
-	var anchorParentID int
-	var anchorChildren []eqpNode
+	var sawMessagesPK, sawMemoriesID bool
 	for _, n := range plan {
 		d := n.detail
 		// 1. Never scan messages or walk idx_messages_* (e.g. idx_messages_entry_id).
@@ -403,43 +369,15 @@ func assertSearchEQP(t *testing.T, label string, plan []eqpNode) {
 			sawMessagesPK = true
 		}
 
-		// 2. Never scan memories (alias m / seed) without id=?.
-		if strings.HasPrefix(d, "SCAN m ") || d == "SCAN m" ||
-			strings.HasPrefix(d, "SCAN seed ") || d == "SCAN seed" ||
-			strings.HasPrefix(d, "SCAN memories") {
+		// 2. Never scan memories (alias m) without id=?.
+		if strings.HasPrefix(d, "SCAN m ") || d == "SCAN m" || strings.HasPrefix(d, "SCAN memories") {
 			t.Fatalf("%s: forbidden memories table scan %q in plan:\n%s", label, d, formatEQP(plan))
 		}
-		if strings.HasPrefix(d, "SEARCH m ") || strings.HasPrefix(d, "SEARCH seed ") || strings.HasPrefix(d, "SEARCH memories ") {
+		if strings.HasPrefix(d, "SEARCH m ") || strings.HasPrefix(d, "SEARCH memories ") {
 			if !strings.Contains(d, "id=?") {
 				t.Fatalf("%s: memories lookup must constrain id=?, got %q in plan:\n%s", label, d, formatEQP(plan))
 			}
-			if strings.HasPrefix(d, "SEARCH m ") {
-				sawMemoriesID = true
-			}
-			if strings.HasPrefix(d, "SEARCH seed ") {
-				sawAnchorSeed = true
-			}
-		}
-
-		// 3. No correlated scalar subquery inside CO-ROUTINE candidates (prevents
-		//    nested-loop graph expansion blowup). Outside candidates, only the
-		//    json_each recallNodeSets predicate may exist and must never touch DB tables.
-		if strings.HasPrefix(d, "CORRELATED SCALAR SUBQUERY") && hasAncestor(n.id, "CO-ROUTINE candidates") {
-			t.Fatalf("%s: forbidden correlated scalar subquery inside candidates %q in plan:\n%s", label, d, formatEQP(plan))
-		}
-		if hasAncestor(n.id, "CORRELATED SCALAR SUBQUERY") {
-			for _, forbidden := range []string{"memories", "messages", "graph_edges", "graph_entities", "search_chunks", "search_fts", "SEARCH m ", "SEARCH seed ", "SEARCH q ", "SEARCH e ", "SEARCH anchor "} {
-				if strings.Contains(d, forbidden) {
-					t.Fatalf("%s: correlated scalar subquery touches table (%s) in %q:\n%s", label, forbidden, d, formatEQP(plan))
-				}
-			}
-		}
-
-		if d == "MATERIALIZE anchor_edges" {
-			anchorParentID = n.id
-		}
-		if anchorParentID != 0 && n.parent == anchorParentID {
-			anchorChildren = append(anchorChildren, n)
+			sawMemoriesID = true
 		}
 	}
 
@@ -449,114 +387,34 @@ func assertSearchEQP(t *testing.T, label string, plan []eqpNode) {
 	if !sawMemoriesID {
 		t.Fatalf("%s: expected memories id=? lookup in plan:\n%s", label, formatEQP(plan))
 	}
-	if !sawAnchorSeed || anchorParentID == 0 {
-		t.Fatalf("%s: expected MATERIALIZE anchor_edges with seed id=? lookup in plan:\n%s", label, formatEQP(plan))
-	}
-	// 4. anchor_edges must filter via matched_edges / matched_memories LIST SUBQUERY
-	//    before probing memories seed.
-	seedIdx, listCountBeforeSeed := -1, 0
-	for i, child := range anchorChildren {
-		if strings.HasPrefix(child.detail, "SEARCH seed ") {
-			seedIdx = i
-			break
-		}
-		if strings.HasPrefix(child.detail, "LIST SUBQUERY") {
-			listCountBeforeSeed++
-		}
-	}
-	if seedIdx < 0 || listCountBeforeSeed < 2 {
-		t.Fatalf("%s: anchor_edges must evaluate matched_edges and matched_memories filters before probing memories seed (seedIdx=%d, listCountBeforeSeed=%d) in plan:\n%s",
-			label, seedIdx, listCountBeforeSeed, formatEQP(plan))
-	}
 }
 
-func assertGraphEQP(t *testing.T, label string, plan []eqpNode) {
-	t.Helper()
-	byID := make(map[int]eqpNode, len(plan))
-	for _, n := range plan {
-		byID[n.id] = n
-	}
-	correlatedDepth := func(id int) int {
-		depth := 0
-		for cur, ok := byID[id]; ok; cur, ok = byID[cur.parent] {
-			if strings.HasPrefix(cur.detail, "CORRELATED SCALAR SUBQUERY") {
-				depth++
-			}
-			if cur.parent == 0 {
-				break
-			}
-		}
-		return depth
-	}
-
-	var sawMemoriesID, sawEdgesIndex bool
-	for _, n := range plan {
-		d := n.detail
-		if strings.Contains(d, "idx_messages_") || strings.HasPrefix(d, "SCAN q") || strings.HasPrefix(d, "SCAN messages") {
-			t.Fatalf("%s: forbidden messages scan %q in plan:\n%s", label, d, formatEQP(plan))
-		}
-		if strings.HasPrefix(d, "SCAN m ") || d == "SCAN m" || strings.HasPrefix(d, "SCAN memories") {
-			t.Fatalf("%s: forbidden memories scan %q in plan:\n%s", label, d, formatEQP(plan))
-		}
-		if strings.HasPrefix(d, "SEARCH m ") || strings.HasPrefix(d, "SEARCH memories ") {
-			if !strings.Contains(d, "id=?") {
-				t.Fatalf("%s: memories lookup must constrain id=?, got %q in plan:\n%s", label, d, formatEQP(plan))
-			}
-			sawMemoriesID = true
-		}
-		if strings.HasPrefix(d, "SEARCH e USING INDEX idx_graph_edges_active_seq") {
-			sawEdgesIndex = true
-		}
-		if correlatedDepth(n.id) > 1 {
-			t.Fatalf("%s: forbidden multi-level CORRELATED SCALAR SUBQUERY %q in plan:\n%s", label, d, formatEQP(plan))
-		}
-	}
-	if !sawMemoriesID {
-		t.Fatalf("%s: expected memories id=? lookup in plan:\n%s", label, formatEQP(plan))
-	}
-	if !sawEdgesIndex {
-		t.Fatalf("%s: expected graph_edges active_seq index scan in plan:\n%s", label, formatEQP(plan))
-	}
-}
-
-// Regression guard for SQLite query plans on Search (chunks & hybrid) and Graph:
-// verifies the exact production SQL never regresses to scanning messages
-// (e.g. idx_messages_entry_id), scanning memories by dataset_id alone without
-// id=?, probing anchor_edges seed memories before matched_memories filtering,
-// or introducing multi-level correlated scalar subqueries.
-func TestV30SearchAndGraphExplainQueryPlanGuard(t *testing.T) {
+// Regression guard for SQLite query plans on Search: verifies the exact
+// production SQL never regresses to scanning messages (e.g. idx_messages_entry_id)
+// or scanning memories by dataset_id alone without id=?.
+func TestV30SearchExplainQueryPlanGuard(t *testing.T) {
 	e, db := openV30Test(t, nil)
 	ctx := t.Context()
 	scope := engine.Scope{DatasetID: "d", UserID: "u1"}
 	otherScope := engine.Scope{DatasetID: "other", UserID: "u1"}
 	must(t, testError(db.ExecContext(ctx, "INSERT INTO projects(dataset_id,id,kind,name,created_at,updated_at) VALUES('other','other','project','Other','','')")))
 
-	type docRef struct{ id, hash string }
-	docs := make([]docRef, 0, 24)
 	for i := range 24 {
-		res, err := e.Ingest(ctx, engine.IngestRequest{
+		_, err := e.Ingest(ctx, engine.IngestRequest{
 			Scope:      scope,
 			Kind:       engine.IngestKindDocument,
 			SourceMeta: engine.SourceMeta{SessionID: fmt.Sprintf("sess-%d", i%3)},
 			Content:    fmt.Sprintf("eqp guard memory %d about quartz pipeline indexing", i),
 		})
 		must(t, err)
-		var hash string
-		must(t, db.QueryRowContext(ctx, `SELECT content_hash FROM memories WHERE id=?`, res.DocumentID).Scan(&hash))
-		docs = append(docs, docRef{id: res.DocumentID, hash: hash})
 	}
-	otherDocRes, err := e.Ingest(ctx, engine.IngestRequest{
+	_, err := e.Ingest(ctx, engine.IngestRequest{
 		Scope:   otherScope,
 		Kind:    engine.IngestKindDocument,
 		Content: "other dataset memory for planner selectivity",
 	})
 	must(t, err)
-	var otherDocHash string
-	must(t, db.QueryRowContext(ctx, `SELECT content_hash FROM memories WHERE id=?`, otherDocRes.DocumentID).Scan(&otherDocHash))
 
-	// Populate both capture_trace and capture_qa messages so idx_messages_entry_id
-	// has realistic volume across kinds (the exact shape that triggers SQLite to
-	// invert `matches JOIN messages` without CROSS JOIN).
 	for i := range 60 {
 		_, err := e.Ingest(ctx, engine.IngestRequest{
 			Scope:          scope,
@@ -578,62 +436,18 @@ func TestV30SearchAndGraphExplainQueryPlanGuard(t *testing.T) {
 		must(t, err)
 	}
 
-	tx, err := db.BeginTx(ctx, nil)
-	must(t, err)
-	defer tx.Rollback()
-	repo := GraphEdgeRepo{}
-	for i := range 20 {
-		src, err := repo.upsertEntityTx(ctx, tx, scope.DatasetID, entityOutput{Name: fmt.Sprintf("NodeSrc%d", i), Type: "Concept"})
-		must(t, err)
-		dst, err := repo.upsertEntityTx(ctx, tx, scope.DatasetID, entityOutput{Name: fmt.Sprintf("NodeDst%d", i), Type: "Concept"})
-		must(t, err)
-		doc := docs[i%len(docs)]
-		must(t, repo.UpsertEdgeSourcesTx(ctx, tx, GraphEdgeRecord{
-			ID:        fmt.Sprintf("edge-eqp-%d", i),
-			DatasetID: scope.DatasetID,
-			SourceID:  src,
-			TargetID:  dst,
-			Relation:  "relates",
-			Fact:      fmt.Sprintf("NodeSrc%d relates NodeDst%d", i, i),
-			Sources:   []GraphSource{{DocumentID: doc.id, ContentHash: doc.hash}},
-		}))
-	}
-	for i := range 40 {
-		src, err := repo.upsertEntityTx(ctx, tx, otherScope.DatasetID, entityOutput{Name: fmt.Sprintf("OtherSrc%d", i), Type: "Concept"})
-		must(t, err)
-		dst, err := repo.upsertEntityTx(ctx, tx, otherScope.DatasetID, entityOutput{Name: fmt.Sprintf("OtherDst%d", i), Type: "Concept"})
-		must(t, err)
-		must(t, repo.UpsertEdgeSourcesTx(ctx, tx, GraphEdgeRecord{
-			ID:        fmt.Sprintf("edge-other-%d", i),
-			DatasetID: otherScope.DatasetID,
-			SourceID:  src,
-			TargetID:  dst,
-			Relation:  "links",
-			Fact:      fmt.Sprintf("OtherSrc%d links OtherDst%d", i, i),
-			Sources:   []GraphSource{{DocumentID: otherDocRes.DocumentID, ContentHash: otherDocHash}},
-		}))
-	}
-	must(t, tx.Commit())
-
 	checkPlans := func(phase string) {
 		t.Helper()
-		for _, mode := range []engine.SearchMode{engine.SearchModeChunks, engine.SearchModeHybrid} {
-			for _, withCoverage := range []bool{false, true} {
-				label := fmt.Sprintf("%s/search/mode=%s/coverage=%v", phase, mode, withCoverage)
-				plan := explainQueryPlan(t, db, searchMatchSQL(withCoverage),
-					`"quartz"`, scope.DatasetID, mode, scope.UserID, "", "[]", "[]")
-				assertSearchEQP(t, label, plan)
+		for _, withCoverage := range []bool{false, true} {
+			label := fmt.Sprintf("%s/search/coverage=%v", phase, withCoverage)
+			plan := explainQueryPlan(t, db, searchMatchSQL(withCoverage),
+				`"quartz"`, scope.DatasetID, scope.UserID, "", "[]", "[]")
+			assertSearchEQP(t, label, plan)
 
-				filteredLabel := label + "/filtered"
-				filteredPlan := explainQueryPlan(t, db, searchMatchSQL(withCoverage),
-					`"quartz"`, scope.DatasetID, mode, scope.UserID, "sess-0", `["memory","qa"]`, `["alpha"]`)
-				assertSearchEQP(t, filteredLabel, filteredPlan)
-			}
-		}
-		for _, filter := range []string{"", "NodeSrc"} {
-			label := fmt.Sprintf("%s/graph/filter=%q", phase, filter)
-			plan := explainQueryPlan(t, db, graphQuerySQL, scope.DatasetID, filter)
-			assertGraphEQP(t, label, plan)
+			filteredLabel := label + "/filtered"
+			filteredPlan := explainQueryPlan(t, db, searchMatchSQL(withCoverage),
+				`"quartz"`, scope.DatasetID, scope.UserID, "sess-0", `["memory","qa"]`, `["alpha"]`)
+			assertSearchEQP(t, filteredLabel, filteredPlan)
 		}
 	}
 

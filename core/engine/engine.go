@@ -13,7 +13,6 @@ type MemoryEngine interface {
 	Search(ctx context.Context, req SearchRequest) (SearchResult, error)
 	GetItem(ctx context.Context, scope Scope, itemID string) (Item, error)
 	DeleteItem(ctx context.Context, scope Scope, itemID string) error
-	Graph(ctx context.Context, req GraphRequest) (GraphPayload, error)
 }
 
 type Scope struct {
@@ -27,10 +26,8 @@ const (
 )
 
 type Capabilities struct {
-	ToolGraph      bool     `json:"tool_graph"`
 	LanguageEgress bool     `json:"language_egress"`
 	ModelHandoff   bool     `json:"model_handoff"`
-	HybridRecall   bool     `json:"hybrid_recall,omitempty"`
 	SessionContext bool     `json:"session_context,omitempty"`
 	CodeSearch     bool     `json:"code_search,omitempty"`
 	FileSync       bool     `json:"file_sync,omitempty"`
@@ -84,7 +81,6 @@ type ExtractMode string
 const (
 	ExtractModeDocuments ExtractMode = "documents"
 	ExtractModeSessions  ExtractMode = "sessions"
-	ExtractModeToolGraph ExtractMode = "tool_graph"
 )
 
 type ExtractRequest struct {
@@ -101,7 +97,6 @@ type ExtractRequest struct {
 	CaptureAgentID       string                                         `json:"-"`
 	CaptureArchiveUserID string                                         `json:"-"`
 	ExpectedEntryIDs     []string                                       `json:"expected_entry_ids,omitempty"`
-	ToolGraphScope       []ToolGraphSessionPreview                      `json:"tool_graph_scope,omitempty"`
 	OnDispatched         func() error                                   `json:"-"`
 	AttemptID            string                                         `json:"attempt_id,omitempty"`
 	// Session work is identified independently of the transport attempt.
@@ -150,8 +145,6 @@ type SearchMode string
 
 const (
 	SearchModeChunks SearchMode = "chunks"
-	SearchModeHybrid SearchMode = "hybrid"
-	SearchModeGraph  SearchMode = "graph"
 )
 
 type SearchFilters struct {
@@ -245,45 +238,9 @@ func (h *SearchHit) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type GraphSearchEdge struct {
-	Text          string `json:"text"`
-	Source        string `json:"source,omitempty"`
-	Target        string `json:"target,omitempty"`
-	Relationship  string `json:"relationship,omitempty"`
-	Superseded    bool   `json:"superseded,omitempty"`
-	Authoritative bool   `json:"authoritative,omitempty"`
-}
-
-type GraphSearchEntity struct {
-	DatasetID string            `json:"dataset_id,omitempty"`
-	Name      string            `json:"name"`
-	Type      string            `json:"type,omitempty"`
-	Edges     []GraphSearchEdge `json:"edges,omitempty"`
-	Conflicts []string          `json:"conflicts,omitempty"`
-}
-
-type GraphSearchFact struct {
-	DatasetID string `json:"dataset_id,omitempty"`
-	Text      string `json:"text"`
-}
-
-type GraphSearchConflict struct {
-	DatasetID string `json:"dataset_id"`
-	Text      string `json:"text"`
-}
-
-type GraphSearchContext struct {
-	Entities         []GraphSearchEntity   `json:"entities,omitempty"`
-	Facts            []GraphSearchFact     `json:"facts,omitempty"`
-	Conflicts        []GraphSearchConflict `json:"conflicts,omitempty"`
-	SessionGuidance  string                `json:"session_guidance,omitempty"`
-	DegradedToChunks bool                  `json:"degraded_to_chunks,omitempty"`
-}
-
 type SearchResult struct {
-	OK           bool                `json:"ok"`
-	Hits         []SearchHit         `json:"hits"`
-	GraphContext *GraphSearchContext `json:"graph_context,omitempty"`
+	OK   bool        `json:"ok"`
+	Hits []SearchHit `json:"hits"`
 }
 
 type ListRequest struct {
@@ -313,69 +270,4 @@ type ListResult struct {
 	Items      []Item `json:"items"`
 	NextCursor string `json:"next_cursor,omitempty"`
 	HasMore    bool   `json:"has_more,omitempty"`
-}
-
-type GraphRequest struct {
-	Scope  Scope
-	Filter string
-}
-
-type GraphNode struct {
-	ID         string         `json:"id"`
-	Label      string         `json:"label,omitempty"`
-	Type       string         `json:"type,omitempty"`
-	Properties map[string]any `json:"properties,omitempty"`
-}
-
-type GraphEdge struct {
-	ID           string         `json:"id,omitempty"`
-	Source       string         `json:"source"`
-	Target       string         `json:"target"`
-	Label        string         `json:"label,omitempty"`
-	Relationship string         `json:"relationship,omitempty"`
-	Properties   map[string]any `json:"properties,omitempty"`
-}
-
-type GraphPayload struct {
-	OK        bool                         `json:"ok"`
-	Nodes     []GraphNode                  `json:"nodes"`
-	Edges     []GraphEdge                  `json:"edges"`
-	ColorMaps map[string]map[string]string `json:"color_maps,omitempty"`
-}
-
-type ToolGraphPreviewRequest struct {
-	Scope            Scope                     `json:"scope"`
-	SessionIDs       []string                  `json:"session_ids"`
-	ReviewedScope    []ToolGraphSessionPreview `json:"reviewed_scope,omitempty"`
-	RequireSources   bool                      `json:"require_sources,omitempty"`
-	ExpectedEntryIDs []string                  `json:"expected_entry_ids,omitempty"`
-	ExcludedEntryIDs []string                  `json:"excluded_entry_ids,omitempty"`
-}
-
-type ToolGraphSessionPreview struct {
-	SessionID string `json:"session_id"`
-	Total     int    `json:"total"`
-	Persisted int    `json:"persisted"`
-	Pending   int    `json:"pending"`
-	Prefix    string `json:"prefix,omitempty"`
-}
-
-type ToolGraphPreviewResult struct {
-	OK              bool                      `json:"ok"`
-	SessionCount    int                       `json:"session_count"`
-	ToolSteps       int                       `json:"tool_steps"`
-	Sessions        []ToolGraphSessionPreview `json:"sessions"`
-	CoveredReviewed []ToolGraphSessionPreview `json:"covered_reviewed,omitempty"`
-	EntryCoverage   map[string]bool           `json:"entry_coverage,omitempty"`
-}
-
-// ToolGraphPreviewer is an optional MemoryEngine capability for reading pending
-// tool-trace watermarks before submitting a tool_graph extraction job.
-type ToolGraphPreviewer interface {
-	PreviewToolGraph(ctx context.Context, req ToolGraphPreviewRequest) (ToolGraphPreviewResult, error)
-}
-
-func AsToolGraphPreviewer(e MemoryEngine) (ToolGraphPreviewer, bool) {
-	p, ok := e.(ToolGraphPreviewer)
-	return p, ok
 }

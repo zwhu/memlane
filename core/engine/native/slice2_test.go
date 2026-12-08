@@ -433,9 +433,12 @@ func TestNoticeNativeAttribution(t *testing.T) {
 	for _, file := range []string{"../../../NOTICE", "../../../THIRD_PARTY_LICENSES.md", "prompts/NOTICE"} {
 		text, err := os.ReadFile(file)
 		must(t, err)
-		fragments := []string{"ec6f40859e5f2df9e7862dde27d580ac3268ed43", "turns.go", "extract.go", "conflicts.go",
-			"prompts/coding_distill_and_graph.txt", "prompts/document_distill_and_graph.txt", "prompts/conflict_review.txt",
-			"sqlite-vec", "Copyright (c) 2024 Alex Garcia", "MIT"}
+		fragments := []string{"ec6f40859e5f2df9e7862dde27d580ac3268ed43", "turns.go", "extract.go"}
+		if file == "prompts/NOTICE" {
+			fragments = append(fragments, "prompts/coding_distill.txt", "prompts/document_distill.txt")
+		} else {
+			fragments = append(fragments, "sqlite-vec", "Copyright (c) 2024 Alex Garcia", "MIT")
+		}
 		if strings.HasSuffix(file, "THIRD_PARTY_LICENSES.md") {
 			fragments = append(fragments, "Permission is hereby granted", "THE SOFTWARE IS PROVIDED")
 		}

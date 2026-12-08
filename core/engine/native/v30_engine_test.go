@@ -42,13 +42,56 @@ func openV30TestConfig(t *testing.T, cfg Config) (*Engine, *sql.DB) {
 
 func openV30TestDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "v30.sqlite3")+"?_pragma=foreign_keys(1)")
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "v31.sqlite3")+"?_pragma=foreign_keys(1)")
 	must(t, err)
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { db.Close() })
 	schema, err := os.ReadFile("../../domain/unified_schema.sql")
 	must(t, err)
 	must(t, testError(db.ExecContext(t.Context(), string(schema))))
+	// Normalize pre-merge v30 DDL to v31 graph-free schema when graph_entities is still present.
+	var hasGraph int
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='graph_entities'").Scan(&hasGraph); err == nil && hasGraph > 0 {
+		must(t, testError(db.ExecContext(t.Context(), `
+			DROP TABLE IF EXISTS search_fts;
+			DROP TABLE IF EXISTS search_chunks;
+			DROP TABLE IF EXISTS graph_edges;
+			DROP TABLE IF EXISTS graph_entities;
+			ALTER TABLE projects RENAME COLUMN tool_graph_json TO tool_evidence_json;
+			CREATE TABLE search_chunks (
+				chunk_rowid         INTEGER PRIMARY KEY AUTOINCREMENT,
+				dataset_id          TEXT NOT NULL REFERENCES projects(dataset_id) ON DELETE RESTRICT,
+				source_kind         TEXT NOT NULL CHECK(source_kind IN ('memory','common','direct','file','qa')),
+				memory_id           TEXT NULL,
+				message_row_id      INTEGER NULL,
+				ordinal             INTEGER NOT NULL DEFAULT 0,
+				lifecycle_state     TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle_state IN ('active','stale','superseded')),
+				title               TEXT NOT NULL DEFAULT '',
+				heading_path        TEXT NOT NULL DEFAULT '',
+				content             TEXT NOT NULL DEFAULT '',
+				exact_tokens        TEXT NOT NULL DEFAULT '',
+				fts_tokens          TEXT NOT NULL DEFAULT '',
+				phrase_exact_tokens TEXT NOT NULL DEFAULT '',
+				phrase_fts_tokens   TEXT NOT NULL DEFAULT '',
+				synonym_tokens      TEXT NOT NULL DEFAULT '',
+				content_hash        TEXT NOT NULL DEFAULT '',
+				updated_at          TEXT NOT NULL,
+				CHECK(((memory_id IS NOT NULL) + (message_row_id IS NOT NULL)) = 1),
+				CHECK(
+					(source_kind IN ('memory','common','direct','file') AND memory_id IS NOT NULL) OR
+					(source_kind = 'qa' AND message_row_id IS NOT NULL)
+				),
+				FOREIGN KEY(dataset_id, memory_id)      REFERENCES memories(dataset_id, id)     ON DELETE RESTRICT,
+				FOREIGN KEY(dataset_id, message_row_id) REFERENCES messages(dataset_id, row_id) ON DELETE RESTRICT
+			);
+			CREATE INDEX idx_search_chunks_memory ON search_chunks(dataset_id, memory_id) WHERE memory_id IS NOT NULL;
+			CREATE INDEX idx_search_chunks_message ON search_chunks(dataset_id, message_row_id) WHERE message_row_id IS NOT NULL;
+			CREATE VIRTUAL TABLE search_fts USING fts5(
+				exact_tokens, fts_tokens, title, heading_path, phrase_exact_tokens, phrase_fts_tokens, synonym_tokens,
+				content='search_chunks', content_rowid='chunk_rowid', tokenize='unicode61 tokenchars ''_.-:/'''
+			);
+		`)))
+	}
 	return db
 }
 
@@ -83,8 +126,8 @@ func TestV30EngineCRUDAndSearchLifecycle(t *testing.T) {
 	if _, err := e.GetItem(ctx, scope, ids[0]); !errors.Is(err, engine.ErrNotFound) {
 		t.Fatalf("deleted document: %v", err)
 	}
-	if graph, err := e.Graph(ctx, engine.GraphRequest{Scope: scope}); err != nil || !graph.OK {
-		t.Fatalf("graph: %+v %v", graph, err)
+	if _, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Query: "isolation", Mode: engine.SearchMode("graph")}); !errors.Is(err, engine.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for removed graph search mode, got %v", err)
 	}
 	must(t, e.VerifySearchIndexIntegrity(ctx))
 	must(t, e.Close())
@@ -137,7 +180,7 @@ func TestV30SessionPublicationPartialAndReplay(t *testing.T) {
 }
 
 func TestV30DocumentPublicationHook(t *testing.T) {
-	e, db := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) { return `{"entities":[],"edges":[]}`, nil }))
+	e, db := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) { return `{"lessons":[]}`, nil }))
 	ctx := t.Context()
 	scope := engine.Scope{DatasetID: "d"}
 	doc, err := e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: "source document"})
@@ -174,38 +217,24 @@ func TestV30DocumentPublicationHook(t *testing.T) {
 	must(t, e.VerifySearchIndexIntegrity(ctx))
 }
 
-func TestV30GraphAndQAIndexPaths(t *testing.T) {
-	graphJSON := `{"entities":[{"name":"Alpha","entity_type":"concept","summary":"Primary","aliases":["Alias","ALIAS"]},{"name":"Beta","entity_type":"concept","summary":"Secondary","aliases":[]}],"edges":[{"src_name":"Alpha","src_type":"concept","dst_name":"Beta","dst_type":"concept","rel":"links","fact_text":"Alpha links Beta"}]}`
-	e, db := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) { return graphJSON, nil }))
+func TestV30DocumentDistillAndQAIndexPaths(t *testing.T) {
+	docLessonsJSON := `{"lessons":[{"title":"Alpha rule","statement":"Alpha links Beta via unified FTS5","why_learned":"Documented in source","lesson_type":"convention","state_key":"","source_indices":[],"source_phrases":[],"search_terms":["alpha-beta link"]}]}`
+	e, db := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) { return docLessonsJSON, nil }))
 	ctx := t.Context()
 	scope := engine.Scope{DatasetID: "d", UserID: "user"}
 	check := func() {
 		t.Helper()
 		must(t, e.VerifySearchIndexIntegrity(ctx))
 	}
-	ids := []string{}
-	for _, body := range []string{"first source", "second source"} {
-		doc, err := e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: body})
-		must(t, err)
-		ids = append(ids, doc.DocumentID)
-		must(t, testError(e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeDocuments, DocIDs: []string{doc.DocumentID}})))
-		check()
+	doc, err := e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: "first source"})
+	must(t, err)
+	must(t, testError(e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeDocuments, DocIDs: []string{doc.DocumentID}})))
+	check()
+	if search, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Mode: engine.SearchModeChunks, Query: "alpha-beta link"}); err != nil || len(search.Hits) == 0 {
+		t.Fatalf("document distilled lesson search %+v %v", search, err)
 	}
-	var aliases int
-	if err := db.QueryRowContext(ctx, "SELECT json_array_length(aliases_json) FROM graph_entities WHERE norm_name='alpha'").Scan(&aliases); err != nil || aliases != 1 {
-		t.Fatalf("aliases %d: %v", aliases, err)
-	}
-	if search, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Mode: engine.SearchModeGraph, Query: "Alias"}); err != nil || len(search.Hits) != 2 {
-		t.Fatalf("graph search %+v %v", search, err)
-	}
-	for i, id := range ids {
-		must(t, e.DeleteItem(ctx, scope, id))
-		check()
-		g, err := e.Graph(ctx, engine.GraphRequest{Scope: scope})
-		if err != nil || len(g.Edges) != 1-i || len(g.Nodes) != 2*(1-i) {
-			t.Fatalf("graph after deletion %+v %v", g, err)
-		}
-	}
+	must(t, e.DeleteItem(ctx, scope, doc.DocumentID))
+	check()
 	scope.UserID = "engine-user"
 	if _, err := db.ExecContext(ctx, `INSERT INTO messages(native_idem_key,dataset_id,project_id,session_id,user_id,kind,delivery_purpose,payload_json,meta_json,event_at,updated_at)
       VALUES('qa-key','d','d','s','archive-user','capture_qa','qa','{"content":{"question":"checksum","answer":"verified"},"source_meta":{"node_set":["qa-tag"]},"idempotency_key":"qa-key"}','{"engine_user_id":"engine-user","payload_sha256":"envelope-hash"}','','')`); err != nil {
@@ -317,7 +346,7 @@ func TestV30ExactReplacementAndIndex(t *testing.T) {
 		var id string
 		err := store.WriteTx(ctx, func(tx *sql.Tx) error {
 			var err error
-			id, err = (sqliteMemoryPublisher{}).PublishLessonTx(ctx, tx, "d", "s", date, lesson, graphOutput{}, 0)
+			id, err = (sqliteMemoryPublisher{}).PublishLessonTx(ctx, tx, "d", "s", date, lesson)
 			return err
 		})
 		must(t, err)
@@ -338,95 +367,6 @@ func TestV30ExactReplacementAndIndex(t *testing.T) {
 	if err := db.QueryRowContext(ctx, "SELECT lifecycle_state,superseded_by_id FROM memories WHERE id=?", old).Scan(&state, &successor); err != nil || state != "superseded" || successor != current {
 		t.Fatalf("replacement state: %s %v", state, err)
 	}
-}
-
-func TestV30ToolGraphBatchIndex(t *testing.T) {
-	response := `{"entities":[{"name":"Inputs","entity_type":"concept","summary":"Primary","aliases":[]},{"name":"Outputs","entity_type":"concept","summary":"Secondary","aliases":[]}],"edges":[{"src_name":"Inputs","src_type":"concept","dst_name":"Outputs","dst_type":"concept","rel":"links","fact_text":"Inputs link outputs"}]}`
-	e, _ := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) { return response, nil }))
-	ctx := t.Context()
-	scope := engine.Scope{DatasetID: "d"}
-	must(t, testError(e.Ingest(ctx, engine.IngestRequest{Kind: engine.IngestKindCaptureTrace, Scope: scope, SourceMeta: engine.SourceMeta{SessionID: "s"}, Content: map[string]any{"tool_name": "read", "status": "success"}})))
-	preview, err := e.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{Scope: scope, SessionIDs: []string{"s"}})
-	if err != nil || len(preview.Sessions) != 1 {
-		t.Fatalf("preview %+v %v", preview, err)
-	}
-	out, err := e.Extract(ctx, engine.ExtractRequest{
-		Scope: scope, Mode: engine.ExtractModeToolGraph, SessionIDs: []string{"s"},
-		ToolGraphScope: []engine.ToolGraphSessionPreview{preview.Sessions[0]},
-	})
-	if err != nil || !out.OK || len(out.TouchedDocIDs) != 1 {
-		t.Fatalf("extract %+v %v", out, err)
-	}
-	must(t, e.VerifySearchIndexIntegrity(ctx))
-	must(t, e.DeleteItem(ctx, scope, out.TouchedDocIDs[0]))
-	must(t, e.VerifySearchIndexIntegrity(ctx))
-}
-
-func TestV30PruningPreservesEntityUsedByAnotherEdge(t *testing.T) {
-	ctx := t.Context()
-	tx := v30TestTx(t)
-	repo := GraphEdgeRepo{}
-	third, err := repo.upsertEntityTx(ctx, tx, "d", entityOutput{Name: "Third", Type: "concept"})
-	must(t, err)
-	for _, edge := range []GraphEdgeRecord{
-		{ID: "first", DatasetID: "d", SourceID: "src", TargetID: "dst", Relation: "uses", Fact: "first fact", Sources: []GraphSource{{DocumentID: "a", ContentHash: "hash-a"}}},
-		{ID: "second", DatasetID: "d", SourceID: "dst", TargetID: third, Relation: "uses", Fact: "second fact", Sources: []GraphSource{{DocumentID: "b", ContentHash: "hash-b"}}},
-	} {
-		must(t, repo.UpsertEdgeSourcesTx(ctx, tx, edge))
-	}
-	must(t, repo.PruneDocumentTx(ctx, tx, "d", "a"))
-	var shared, orphan, remaining bool
-	err = tx.QueryRowContext(ctx, `SELECT
- EXISTS (SELECT 1 FROM graph_entities WHERE id='dst'),
- EXISTS (SELECT 1 FROM graph_entities WHERE id='src'),
- EXISTS (SELECT 1 FROM graph_edges WHERE id='second')`).Scan(&shared, &orphan, &remaining)
-	if err != nil || !shared || orphan || !remaining {
-		t.Fatalf("prune state shared=%v orphan=%v remaining=%v: %v", shared, orphan, remaining, err)
-	}
-	must(t, (SearchIndexRepo{}).VerifyIntegrityTx(ctx, tx))
-}
-
-func TestV30GraphSearchExpandsOneHop(t *testing.T) {
-	e, _ := openV30Test(t, nil)
-	ctx := t.Context()
-	scope := engine.Scope{DatasetID: "d"}
-	docs := make([]engine.IngestResult, 3)
-	for i, body := range []string{"western document", "central document", "eastern document"} {
-		var err error
-		docs[i], err = e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: body})
-		must(t, err)
-	}
-	repo := GraphEdgeRepo{}
-	if err := e.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		var ids []string
-		for _, name := range []string{"North", "South", "East", "West"} {
-			id, err := repo.upsertEntityTx(ctx, tx, "d", entityOutput{Name: name, Type: "concept"})
-			if err != nil {
-				return err
-			}
-			ids = append(ids, id)
-		}
-		for i, fact := range []string{"quartz deposit", "granite seam", "limestone ridge"} {
-			doc := docs[i]
-			err := repo.UpsertEdgeSourcesTx(ctx, tx, GraphEdgeRecord{ID: doc.DocumentID, DatasetID: "d", SourceID: ids[i], TargetID: ids[i+1], Relation: "connects", Fact: fact, Sources: []GraphSource{{DocumentID: doc.DocumentID, ContentHash: doc.ContentHash}}})
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	out, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Mode: engine.SearchModeGraph, Query: "quartz"})
-	if err != nil || len(out.Hits) != 2 {
-		t.Fatalf("one-hop search %+v %v", out, err)
-	}
-	for _, hit := range out.Hits {
-		if hit.DocumentID == docs[2].DocumentID {
-			t.Fatal("search included a two-hop hit")
-		}
-	}
-	must(t, e.VerifySearchIndexIntegrity(ctx))
 }
 
 func TestV30BM25Ranking(t *testing.T) {

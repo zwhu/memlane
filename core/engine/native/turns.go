@@ -651,3 +651,99 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 func hasHan(s string) bool {
 	return strings.ContainsFunc(s, func(r rune) bool { return unicode.Is(unicode.Han, r) })
 }
+
+const (
+	maxQAEnrichmentLineBytes = 300
+	maxQAEnrichmentPhrases   = 16
+)
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return strings.TrimSpace(s[:end])
+}
+
+func firstNonEmptyLine(s string) string {
+	for line := range strings.SplitSeq(s, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func cleanRepoRelativePath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~") || strings.Contains(p, "..") {
+		return ""
+	}
+	p = strings.TrimPrefix(p, "./")
+	if p == "" || isOpaqueOrSensitiveTraceValue("path", p) {
+		return ""
+	}
+	return truncateUTF8Bytes(p, maxQAEnrichmentLineBytes)
+}
+
+// extractTraceEnrichmentPhrases extracts concise repo-relative file paths and
+// first-line error/command summaries (<= 300 B each) from traces in a turn so
+// raw QA FTS5 chunks can surface un-distilled details in L2 search.
+func extractTraceEnrichmentPhrases(traces []RawEntryRow) []string {
+	if len(traces) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(val string) {
+		val = strings.TrimSpace(val)
+		if val == "" || len(out) >= maxQAEnrichmentPhrases {
+			return
+		}
+		key := NormalizeText(val)
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, val)
+	}
+	pathKeys := []string{"file_path", "path", "target_file", "TargetFile", "file"}
+	lineKeys := []string{"error_message", "error", "stderr", "test_summary", "command", "cmd"}
+	for _, trace := range traces {
+		if len(out) >= maxQAEnrichmentPhrases {
+			break
+		}
+		t := readTraceFields(trace)
+		sources := append([]map[string]any{t.params}, t.results()...)
+		for _, m := range sources {
+			if m == nil {
+				continue
+			}
+			for _, k := range pathKeys {
+				if v, ok := m[k].(string); ok {
+					add(cleanRepoRelativePath(v))
+				}
+			}
+		}
+		if detail := firstNonEmptyLine(t.errorDetail()); detail != "" && !isOpaqueOrSensitiveTraceValue("error", detail) {
+			add(truncateUTF8Bytes(detail, maxQAEnrichmentLineBytes))
+		}
+		for _, m := range sources {
+			if m == nil {
+				continue
+			}
+			for _, k := range lineKeys {
+				if v, ok := m[k].(string); ok {
+					line := firstNonEmptyLine(v)
+					if line != "" && !isOpaqueOrSensitiveTraceValue(k, line) {
+						add(truncateUTF8Bytes(line, maxQAEnrichmentLineBytes))
+					}
+				}
+			}
+		}
+	}
+	return out
+}
