@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/zwhu/memlane/core/hooks/assets/skills"
@@ -12,9 +13,22 @@ import (
 )
 
 const (
-	MemlaneRecallSkillVersion = 3
+	MemlaneRecallSkillVersion = 4
 	MemlaneRecallSkillName    = "memlane-recall"
 )
+
+// memlaneRecallSkillLegacyDigests lists SHA-256 hex digests of prior unmodified
+// official memlane-recall SKILL.md releases so InstallHostSkill upgrades them
+// in place and UninstallHostSkill removes them cleanly while still protecting
+// user-modified copies.
+var memlaneRecallSkillLegacyDigests = []string{
+	"e2d27390ff892ffac94474b57693e0940449ae8f775b5c09db7f7254bd7b85bf", // v3 (v0.1.0-beta.3)
+}
+
+func isOfficialMemlaneRecallSkill(content []byte) bool {
+	return bytes.Equal(content, skills.MemlaneRecallSkillMD) ||
+		slices.Contains(memlaneRecallSkillLegacyDigests, agents.SHA256Hex(content))
+}
 
 type SkillInstallOptions struct {
 	HomeDir string
@@ -23,7 +37,7 @@ type SkillInstallOptions struct {
 
 type SkillInstallResult struct {
 	Path    string
-	Action  string // "created" | "unchanged" | "skipped_user_modified" | "removed" | "not_installed"
+	Action  string // "created" | "updated" | "unchanged" | "skipped_user_modified" | "removed" | "not_installed"
 	SHA256  string
 	Version int
 }
@@ -59,11 +73,14 @@ func InstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 	if err == nil {
 		if bytes.Equal(existing, desired) {
 			result.Action = "unchanged"
-		} else {
+			return result, nil
+		}
+		if !slices.Contains(memlaneRecallSkillLegacyDigests, agents.SHA256Hex(existing)) {
 			result.Action = "skipped_user_modified"
 			result.Version = 0
+			return result, nil
 		}
-		return result, nil
+		result.Action = "updated"
 	}
 	if !opts.DryRun {
 		if err := agents.ApplyEditPreview(agents.NewEditPreview(target, existing, desired, ""), 0o644); err != nil {
@@ -99,7 +116,7 @@ func UninstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 		}
 		return SkillInstallResult{}, err
 	}
-	if !bytes.Equal(existing, skills.MemlaneRecallSkillMD) {
+	if !isOfficialMemlaneRecallSkill(existing) {
 		return result, nil
 	}
 	if !opts.DryRun {
