@@ -20,17 +20,22 @@ import (
 	"github.com/zwhu/memlane/kit/agents"
 )
 
-type toolGraphGuardCompleter struct {
+const (
+	toolEvidenceTestAgent = "tool-evidence-agent"
+	toolEvidenceTestToken = "tool-evidence-token"
+)
+
+type toolEvidenceGuardCompleter struct {
 	requests  [][]byte
 	fail      bool
 	onRequest func(context.Context, []byte) error
 }
 
-func (*toolGraphGuardCompleter) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
+func (*toolEvidenceGuardCompleter) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
 	return engine.ProbeResult{Status: "passed"}, nil
 }
 
-func (c *toolGraphGuardCompleter) Complete(ctx context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+func (c *toolEvidenceGuardCompleter) Complete(ctx context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
 	body, err := json.Marshal(req.Messages)
 	if err != nil {
 		return native.CompletionResponse{}, err
@@ -43,7 +48,7 @@ func (c *toolGraphGuardCompleter) Complete(ctx context.Context, req native.Compl
 	}
 	res := native.CompletionResponse{ModelDigest: req.ExpectedModelDigest}
 	switch req.SchemaName {
-	case "CodingDistillAndGraph":
+	case "CodingDistill":
 		if c.fail {
 			return res, errors.New("test completion failed")
 		}
@@ -51,38 +56,36 @@ func (c *toolGraphGuardCompleter) Complete(ctx context.Context, req native.Compl
 		if err != nil {
 			return res, err
 		}
-		res.Content = fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use SQLite WAL for durable writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_indices":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, indices)
-	case "ConflictReview":
-		res.Content = `{"reviewed_entity_ids":[],"supersessions":[]}`
-	case "GraphExtraction":
-		res.Content = `{"entities":[],"edges":[]}`
+		res.Content = fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use SQLite WAL for durable writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_indices":%s,"source_phrases":[]}]}`, indices)
+	case "LessonAdjudication":
+		res.Content = `{"decisions":[]}`
 	default:
 		return res, fmt.Errorf("unexpected model schema %q", req.SchemaName)
 	}
 	return res, nil
 }
 
-type toolGraphGuardHarness struct {
+type toolEvidenceGuardHarness struct {
 	server *gateway.Server
 	store  *domain.Store
 	engine *native.Engine
 	raw    *sql.DB
-	model  *toolGraphGuardCompleter
+	model  *toolEvidenceGuardCompleter
 }
 
-func newToolGraphGuardHarness(t *testing.T, configure ...func(*gateway.Config)) toolGraphGuardHarness {
+func newToolEvidenceGuardHarness(t *testing.T, configure ...func(*gateway.Config)) toolEvidenceGuardHarness {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
 	require(t, err)
 	t.Cleanup(func() { require(t, store.Close()) })
-	model := &toolGraphGuardCompleter{}
+	model := &toolEvidenceGuardCompleter{}
 	eng, err := native.OpenWithHandles(ctx, native.Config{Completer: model}, store.SQLiteHandles())
 	require(t, err)
 	t.Cleanup(func() { require(t, eng.Close()) })
 	raw := store.Reader()
-	require(t, store.ConnectAgent(ctx, domain.Agent{ID: toolGraphTestAgent, Name: toolGraphTestAgent, Kind: "pi"}))
+	require(t, store.ConnectAgent(ctx, domain.Agent{ID: toolEvidenceTestAgent, Name: toolEvidenceTestAgent, Kind: "pi"}))
 	profile, err := store.SaveGenerationProfile(ctx, domain.GenerationProfile{
 		ProfileID: "guard-model", Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostTraeX, Model: "guard-test",
 	}, "")
@@ -90,7 +93,7 @@ func newToolGraphGuardHarness(t *testing.T, configure ...func(*gateway.Config)) 
 	require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
 	cfg := gateway.Config{
 		Store: store, Engine: eng, Models: eng, SessionExtractFallback: time.Hour,
-		ManagementToken: nativeTestManagement, AgentTokens: map[string]string{toolGraphTestAgent: toolGraphTestToken},
+		ManagementToken: nativeTestManagement, AgentTokens: map[string]string{toolEvidenceTestAgent: toolEvidenceTestToken},
 	}
 	for _, option := range configure {
 		option(&cfg)
@@ -99,24 +102,24 @@ func newToolGraphGuardHarness(t *testing.T, configure ...func(*gateway.Config)) 
 	require(t, err)
 	t.Cleanup(func() { require(t, server.Shutdown(context.Background())) })
 	require(t, server.ApplyActiveGeneration(ctx))
-	h := toolGraphGuardHarness{server: server, store: store, engine: eng, raw: raw, model: model}
+	h := toolEvidenceGuardHarness{server: server, store: store, engine: eng, raw: raw, model: model}
 	h.setting(t, "", "true")
 	return h
 }
 
-func (h toolGraphGuardHarness) project(t *testing.T, project string) {
+func (h toolEvidenceGuardHarness) project(t *testing.T, project string) {
 	t.Helper()
 	require(t, h.store.UpsertProject(t.Context(), domain.Project{ID: project, Name: project, DatasetID: project, AutoCapture: true}))
 	maintain := domain.AccessMaintain
 	require(t, h.store.SetACLOverride(t.Context(), domain.ACLOverride{
-		TargetKind: "project", TargetID: project, AgentID: toolGraphTestAgent, Access: &maintain,
+		TargetKind: "project", TargetID: project, AgentID: toolEvidenceTestAgent, Access: &maintain,
 	}))
 }
 
-func (h toolGraphGuardHarness) agentRequest(t *testing.T, path, body string) map[string]any {
+func (h toolEvidenceGuardHarness) agentRequest(t *testing.T, path, body string) map[string]any {
 	t.Helper()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+toolGraphTestToken)
+	req.Header.Set("Authorization", "Bearer "+toolEvidenceTestToken)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.server.Handler().ServeHTTP(rec, req)
@@ -128,21 +131,21 @@ func (h toolGraphGuardHarness) agentRequest(t *testing.T, path, body string) map
 	return result
 }
 
-func (h toolGraphGuardHarness) setting(t *testing.T, project, value string) {
+func (h toolEvidenceGuardHarness) setting(t *testing.T, project, value string) {
 	t.Helper()
-	path := "/api/tool-graph/settings"
+	path := "/api/tool-evidence/settings"
 	if project != "" {
-		path = "/api/projects/" + project + "/tool-graph/settings"
+		path = "/api/projects/" + project + "/tool-evidence/settings"
 	}
 	nativeHandlerRequest(t, h.server.Handler(), "PUT", path, `{"enabled":`+value+`}`, 200)
 }
 
-func (h toolGraphGuardHarness) capture(t *testing.T, project, session, marker string, trace bool) string {
+func (h toolEvidenceGuardHarness) capture(t *testing.T, project, session, marker string, trace bool) string {
 	t.Helper()
 	return h.captureWithMode(t, project, session, marker, trace, "")
 }
 
-func (h toolGraphGuardHarness) captureWithMode(t *testing.T, project, session, marker string, trace bool, mode string) string {
+func (h toolEvidenceGuardHarness) captureWithMode(t *testing.T, project, session, marker string, trace bool, mode string) string {
 	t.Helper()
 	kind := "capture_qa"
 	content := fmt.Sprintf(`{"question":%q,"answer":"Use SQLite WAL for durable writes."}`, marker)
@@ -161,7 +164,7 @@ func (h toolGraphGuardHarness) captureWithMode(t *testing.T, project, session, m
 	return key
 }
 
-func (h toolGraphGuardHarness) process(t *testing.T) {
+func (h toolEvidenceGuardHarness) process(t *testing.T) {
 	t.Helper()
 	worked, err := h.server.Inbox().ProcessOnce(t.Context())
 	require(t, err)
@@ -170,7 +173,7 @@ func (h toolGraphGuardHarness) process(t *testing.T) {
 	}
 }
 
-func (h toolGraphGuardHarness) queue(t *testing.T, project, session string) {
+func (h toolEvidenceGuardHarness) queue(t *testing.T, project, session string) {
 	t.Helper()
 	out := h.agentRequest(t, "/session-end", fmt.Sprintf(`{"project_id":%q,"session_id":%q}`, project, session))
 	if out["queued"] != true {
@@ -178,7 +181,7 @@ func (h toolGraphGuardHarness) queue(t *testing.T, project, session string) {
 	}
 }
 
-func (h toolGraphGuardHarness) rawTrace(t *testing.T, key, marker string) string {
+func (h toolEvidenceGuardHarness) rawTrace(t *testing.T, key, marker string) string {
 	t.Helper()
 	receipt, err := h.store.GetCaptureReceipt(t.Context(), key)
 	require(t, err)
@@ -190,7 +193,7 @@ func (h toolGraphGuardHarness) rawTrace(t *testing.T, key, marker string) string
 	return receipt.EntryID
 }
 
-func (h toolGraphGuardHarness) checkTrace(t *testing.T, key, marker, wantPurpose, wantPhase string) {
+func (h toolEvidenceGuardHarness) checkTrace(t *testing.T, key, marker, wantPurpose, wantPhase string) {
 	t.Helper()
 	var purpose, phase, state, payload, batch, attempt string
 	require(t, h.store.DB().QueryRowContext(t.Context(), `SELECT delivery_purpose,extract_phase,archive_state,payload_json,
@@ -203,7 +206,7 @@ func (h toolGraphGuardHarness) checkTrace(t *testing.T, key, marker, wantPurpose
 	}
 }
 
-func (h toolGraphGuardHarness) checkDistillation(t *testing.T, project, session, qa string, included, excluded []string) {
+func (h toolEvidenceGuardHarness) checkDistillation(t *testing.T, project, session, qa string, included, excluded []string) {
 	t.Helper()
 	var sawQA bool
 	for _, req := range h.model.requests {
@@ -238,10 +241,10 @@ func (h toolGraphGuardHarness) checkDistillation(t *testing.T, project, session,
 }
 
 func TestPreIngestTraceNativeSkipsNeverWriteRawEntries(t *testing.T) {
-	h := newToolGraphGuardHarness(t)
+	h := newToolEvidenceGuardHarness(t)
 	const project = "trace-admission-native"
 	h.project(t, project)
-	agent, err := h.store.GetAgent(t.Context(), toolGraphTestAgent)
+	agent, err := h.store.GetAgent(t.Context(), toolEvidenceTestAgent)
 	require(t, err)
 	agent.Kind = agents.HostCodex
 	require(t, h.store.UpsertAgent(t.Context(), agent))
@@ -260,7 +263,7 @@ func TestPreIngestTraceNativeSkipsNeverWriteRawEntries(t *testing.T) {
 		body := fmt.Sprintf(`{"project_id":%q,"session_id":%q,"kind":"capture_trace",
 			"content":{"origin_function":%q,"method_params":{"path":"safe.go"}}}`, project, tc.status, tc.tool)
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/ingest", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+toolGraphTestToken)
+		req.Header.Set("Authorization", "Bearer "+toolEvidenceTestToken)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		h.server.Handler().ServeHTTP(rec, req)
@@ -280,10 +283,21 @@ func TestPreIngestTraceNativeSkipsNeverWriteRawEntries(t *testing.T) {
 	}
 }
 
-func TestToolGraphGuardGlobalDisableAndRetry(t *testing.T) {
+func TestToolEvidenceGuardRejectsRemovedExtractMode(t *testing.T) {
+	h := newToolEvidenceGuardHarness(t)
+	const project = "bad-extract-mode-project"
+	h.project(t, project)
+	body := fmt.Sprintf(`{"project_id":%q,"session_id":"s1","kind":"document","extract_mode":"tool_graph","content":"legacy mode"}`, project)
+	rec := testGatewayRequest(t, h.server.Handler(), "POST", "/ingest", toolEvidenceTestToken, body, http.StatusBadRequest)
+	if !strings.Contains(rec.Body.String(), "invalid_extract_mode") {
+		t.Fatalf("expected invalid_extract_mode rejection, got %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestToolEvidenceGuardGlobalDisableAndRetry(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retry=%t", retry), func(t *testing.T) {
-			h := newToolGraphGuardHarness(t)
+			h := newToolEvidenceGuardHarness(t)
 			const project, session, qa, trace = "global-project", "global-session", "QA_GLOBAL_WAL", "TRACE_GLOBAL_SECRET"
 			h.project(t, project)
 			key := h.capture(t, project, session, trace, true)
@@ -328,8 +342,8 @@ func TestToolGraphGuardGlobalDisableAndRetry(t *testing.T) {
 	}
 }
 
-func TestToolGraphGuardProjectOverrides(t *testing.T) {
-	h := newToolGraphGuardHarness(t)
+func TestToolEvidenceGuardProjectOverrides(t *testing.T) {
+	h := newToolEvidenceGuardHarness(t)
 	const blocked, allowed = "blocked-project", "allowed-project"
 	h.project(t, blocked)
 	h.project(t, allowed)
@@ -338,7 +352,7 @@ func TestToolGraphGuardProjectOverrides(t *testing.T) {
 	h.setting(t, "", "false")
 	body := fmt.Sprintf(`{"project_id":%q,"session_id":"policy","kind":"capture_trace",
 	"content":{"origin_function":"apply_patch","method_params":{"path":"policy.go"}}}`, blocked)
-	rec := testGatewayRequest(t, h.server.Handler(), "POST", "/ingest", toolGraphTestToken, body, http.StatusOK)
+	rec := testGatewayRequest(t, h.server.Handler(), "POST", "/ingest", toolEvidenceTestToken, body, http.StatusOK)
 	if !strings.Contains(rec.Body.String(), "skipped_tool_policy") {
 		t.Fatalf("disabled project response: %s", rec.Body)
 	}
@@ -348,72 +362,8 @@ func TestToolGraphGuardProjectOverrides(t *testing.T) {
 	h.checkTrace(t, key, "TRACE_OVERRIDE", "archive_only", "not_required")
 }
 
-func makeHistoricalInboxItem(t *testing.T, store *domain.Store, id string) error {
-	t.Helper()
-	_, err := store.Writer().ExecContext(t.Context(), `UPDATE messages SET archive_state='available',
-		native_idem_key=task_id,meta_json=json_set(meta_json,'$.automatic',1) WHERE task_id=?`, id)
-	return err
-}
-
-func TestNativeToolGraphGuardAutomaticBatchExcludesPreviouslyArchivedTrace(t *testing.T) {
-	h := newToolGraphGuardHarness(t)
-	const project, session = "automatic-graph-project", "automatic-graph-session"
-	const archived, allowed = "ARCHIVED_BEFORE_REENABLE", "AUTHORIZED_AFTER_REENABLE"
-	h.project(t, project)
-	key := h.capture(t, project, session, archived, true)
-	archivedID := h.rawTrace(t, key, archived)
-	h.setting(t, "", "false")
-	h.setting(t, "", "true")
-	h.checkTrace(t, key, archived, "archive_only", "not_required")
-
-	accepted := h.agentRequest(t, "/ingest", fmt.Sprintf(`{"project_id":%q,"session_id":%q,
-	"message_id":"legacy-graph-intent","mode":"manual","kind":"capture_trace",
-	"content":{"origin_function":"Read","method_params":{"path":%q}}}`, project, session, allowed+".go"))
-	taskID, _ := accepted["inbox_id"].(string)
-	res, err := h.store.Writer().ExecContext(t.Context(), `UPDATE messages SET
-	payload_json=json_set(payload_json,'$.extract_mode','tool_graph'),
-	meta_json=json_set(meta_json,'$.extract_mode','tool_graph','$.automatic',1)
-	WHERE task_id=? AND capture_phase='pending'`, taskID)
-	require(t, err)
-	count, err := res.RowsAffected()
-	require(t, err)
-	if count != 1 {
-		t.Fatalf("historical graph fixture updated %d rows: %v", count, accepted)
-	}
-	h.process(t)
-	task, err := h.store.GetCaptureTaskDetail(t.Context(), taskID)
-	require(t, err)
-	status, phase := task.Item.Status, task.ExtractWorkPhase
-	if status != "succeeded" || phase != "succeeded" || len(h.model.requests) != 1 ||
-		!strings.Contains(string(h.model.requests[0]), allowed) || strings.Contains(string(h.model.requests[0]), archived) {
-		t.Fatalf("automatic tool graph: status=%s phase=%s error=%q model requests=%q", status, phase, task.Item.LastError, h.model.requests)
-	}
-	var state string
-	require(t, h.raw.QueryRowContext(t.Context(), `SELECT coalesce(json_extract(meta_json,'$.tool_graph.state'),'pending') FROM messages WHERE entry_id=?`, archivedID).Scan(&state))
-	if state != native.ToolGraphStatePending {
-		t.Fatalf("archived trace unexpectedly received a graph watermark: %s", state)
-	}
-}
-
-func TestNativeToolGraphGuardAllowsReviewedManualGraphWhileDisabled(t *testing.T) {
-	server, store, _ := newNativeToolGraphServer(t, nativeToolGraphCompleter{})
-	handler := server.Handler()
-	postNativeToolGraphTrace(t, handler, "manual-graph", "cached-trace", "")
-	worked, err := server.Inbox().ProcessOnce(t.Context())
-	require(t, err)
-	if !worked {
-		t.Fatal("trace was not cached before disabling tool extraction")
-	}
-	// A stale or absent session projection must not hide cached traces from
-	// the explicit manual preview.
-	_, err = store.DB().ExecContext(t.Context(), `DELETE FROM sessions WHERE dataset_id=?`, toolGraphTestDataset)
-	require(t, err)
-	nativeHandlerRequest(t, handler, "PUT", "/api/tool-graph/settings", `{"enabled":false}`, 200)
-	runNativeReviewedToolGraphJob(t, handler, "reviewed-while-disabled", 1)
-}
-
-func TestToolGraphGuardDisableBetweenClaimAndDispatch(t *testing.T) {
-	h := newToolGraphGuardHarness(t)
+func TestToolEvidenceGuardDisableBetweenClaimAndDispatch(t *testing.T) {
+	h := newToolEvidenceGuardHarness(t)
 	const project, session, trace = "race-project", "race-session", "RACE_TRACE"
 	h.project(t, project)
 	h.setting(t, "", "true")
@@ -431,8 +381,8 @@ func TestToolGraphGuardDisableBetweenClaimAndDispatch(t *testing.T) {
 	h.checkDistillation(t, project, session, "QA_RACE_WAL", nil, []string{trace})
 }
 
-func TestNativeToolGraphGuardRevokesWaitingBatchAndPreservesIssuedReceipt(t *testing.T) {
-	h := newToolGraphGuardHarness(t)
+func TestNativeToolEvidenceGuardRevokesWaitingBatchAndPreservesIssuedReceipt(t *testing.T) {
+	h := newToolEvidenceGuardHarness(t)
 	const project, session, trace, qa = "lock-project", "lock-session", "TRACE_LOCK_POLICY", "QA_LOCK_WAL"
 	h.project(t, project)
 	h.setting(t, "", "true")

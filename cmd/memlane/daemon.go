@@ -34,6 +34,7 @@ type StackConfig struct {
 	CompletionToken          string
 	CompletionMaxConcurrency int
 	CompletionTurnTimeout    time.Duration
+	RecallBurstCapacity      int
 }
 
 type GatewayStack struct {
@@ -89,7 +90,7 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 			err = errors.Join(err, adapter.Close())
 		}
 	}()
-	mcpServer, err := mcp.NewServer(mcp.Config{Store: cfg.Store, Engine: adapter})
+	mcpServer, err := mcp.NewServer(mcp.Config{Store: cfg.Store, Engine: adapter, RecallBurstCapacity: cfg.RecallBurstCapacity})
 	if err != nil {
 		return nil, err
 	}

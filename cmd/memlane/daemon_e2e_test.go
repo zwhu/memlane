@@ -155,12 +155,6 @@ func TestLiveGoNativeGatewayE2E(t *testing.T) {
 	if items, ok := search["items"].([]any); !ok || len(items) == 0 {
 		t.Fatalf("native search did not find ingested content: %v", search)
 	}
-	graph := manage("GET", "/api/graph?project_id=project", nil, 200)
-	_, hasNodes := graph["nodes"].([]any)
-	_, hasEdges := graph["edges"].([]any)
-	if !hasNodes || !hasEdges || graph["ok"] != true || graph["dataset_id"] != dataset {
-		t.Fatalf("native graph = %v", graph)
-	}
 }
 
 func TestUnifiedStartupReadsSharedStore(t *testing.T) {

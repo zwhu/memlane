@@ -77,17 +77,6 @@ func TestAnchorForgottenRestoreEndToEnd(t *testing.T) {
 				if _, err := tx.ExecContext(ctx, "UPDATE memories SET lesson_type='state',state_key='same',superseded_by_id=? WHERE id=?", predecessorLink, old.DocumentID); err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `INSERT INTO graph_entities(id,dataset_id,name,norm_name,entity_type,created_at,updated_at) VALUES
- ('one','ds','One','one','service','',''),('two','ds','Two','two','module','','')`); err != nil {
-					return err
-				}
-				repo := native.GraphEdgeRepo{}
-				if err := repo.UpsertEdgeSourcesTx(ctx, tx, native.GraphEdgeRecord{ID: "edge", DatasetID: "ds",
-					SourceID: "one", TargetID: "two", Relation: "documents", Fact: "shared evidence",
-					Sources: []native.GraphSource{{DocumentID: old.DocumentID, ContentHash: old.ContentHash},
-						{DocumentID: newer.DocumentID, ContentHash: newer.ContentHash}}}); err != nil {
-					return err
-				}
 				if _, err := tx.ExecContext(ctx, "UPDATE memories SET lifecycle_state='superseded' WHERE id=?", old.DocumentID); err != nil {
 					return err
 				}
@@ -145,19 +134,6 @@ func TestAnchorForgottenRestoreEndToEnd(t *testing.T) {
 			request("POST", restore, management, 200)
 			if readState(old.DocumentID) != "active" || readState(newer.DocumentID) != "superseded" || search().DocumentID != old.DocumentID {
 				t.Fatal("restored predecessor was not the only searchable memory")
-			}
-			var evidenceID, sourceType, targetType string
-			check(store.Reader().QueryRowContext(ctx, `SELECT json_extract(e.sources_json,'$[0].document_id'),src.entity_type,dst.entity_type
- FROM graph_edges e JOIN graph_entities src ON src.dataset_id=e.dataset_id AND src.id=e.src_id
- JOIN graph_entities dst ON dst.dataset_id=e.dataset_id AND dst.id=e.dst_id
- WHERE e.dataset_id='ds' AND json_array_length(e.sources_json)=1 AND e.superseded_by IS NULL`).Scan(&evidenceID, &sourceType, &targetType))
-			if evidenceID != old.DocumentID {
-				t.Fatal("graph evidence did not follow the restored predecessor")
-			}
-			var entityCount int
-			check(store.Reader().QueryRowContext(ctx, "SELECT count(*) FROM graph_entities WHERE dataset_id='ds'").Scan(&entityCount))
-			if sourceType != "service" || targetType != "module" || entityCount != 2 {
-				t.Fatalf("restored graph has source type %q, target type %q and %d entities", sourceType, targetType, entityCount)
 			}
 			check(eng.VerifySearchIndexIntegrity(ctx))
 		})

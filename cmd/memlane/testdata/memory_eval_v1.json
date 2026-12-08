@@ -1024,41 +1024,6 @@
           "source_indices": [1, 2],
           "search_terms": ["ArchiveSpooler", "环形缓冲"]
         }
-      ],
-      "entities": [
-        {"name": "IngestPipeline", "entity_type": "component", "summary": "写入流水线入口", "aliases": []},
-        {"name": "TokenBucketGate", "entity_type": "component", "summary": "背压令牌桶闸门", "aliases": []},
-        {"name": "ArchiveSpooler", "entity_type": "component", "summary": "归档环形缓冲队列", "aliases": []},
-        {"name": "SnapshotFlusher", "entity_type": "component", "summary": "最终落盘刷写器", "aliases": []}
-      ],
-      "edges": [
-        {
-          "lesson_index": 0,
-          "src_name": "IngestPipeline",
-          "src_type": "component",
-          "dst_name": "TokenBucketGate",
-          "dst_type": "component",
-          "rel": "feeds",
-          "fact_text": "IngestPipeline 将写入批次投递给 TokenBucketGate 执行背压限流"
-        },
-        {
-          "lesson_index": 1,
-          "src_name": "TokenBucketGate",
-          "src_type": "component",
-          "dst_name": "ArchiveSpooler",
-          "dst_type": "component",
-          "rel": "spools_to",
-          "fact_text": "TokenBucketGate 将通过限流的事件送入 ArchiveSpooler 并最终由 SnapshotFlusher 落盘"
-        },
-        {
-          "lesson_index": 1,
-          "src_name": "ArchiveSpooler",
-          "src_type": "component",
-          "dst_name": "SnapshotFlusher",
-          "dst_type": "component",
-          "rel": "flushes_to",
-          "fact_text": "ArchiveSpooler 聚合批量事件后交给 SnapshotFlusher 持久化落盘"
-        }
       ]
     },
     {
@@ -1080,21 +1045,6 @@
           "lesson_type": "convention",
           "source_indices": [1],
           "search_terms": ["TelemetryRelay", "QuotaEnforcer", "遥测限流"]
-        }
-      ],
-      "entities": [
-        {"name": "TelemetryRelay", "entity_type": "component", "summary": "遥测中继", "aliases": []},
-        {"name": "QuotaEnforcer", "entity_type": "component", "summary": "配额执行器", "aliases": []}
-      ],
-      "edges": [
-        {
-          "lesson_index": 0,
-          "src_name": "TelemetryRelay",
-          "src_type": "component",
-          "dst_name": "QuotaEnforcer",
-          "dst_type": "component",
-          "rel": "governed_by",
-          "fact_text": "TelemetryRelay 受 QuotaEnforcer 配额约束并按采样策略降级"
         }
       ]
     }
@@ -1288,8 +1238,7 @@
         "expanded_queries": ["TokenBucketGate 下游组件"],
         "include_traces": "none",
         "required_evidence_tokens": ["TokenBucketGate", "ArchiveSpooler", "SnapshotFlusher"],
-        "expect_graph_fact": true,
-        "notes": "快查 chunks 不做图谱展开，看不到下游 ArchiveSpooler 与 SnapshotFlusher；慢查 hybrid 图谱一跳补齐"
+        "notes": "快查精炼结论仅含入口限流，下游 ArchiveSpooler 与 SnapshotFlusher 需慢查 MCP recall + read_archive 回溯原文"
       },
       {
         "id": "D4-04",
@@ -1321,8 +1270,7 @@
         "expanded_queries": ["TelemetryRelay 限流窗口", "QuotaEnforcer 采样降级"],
         "include_traces": "none",
         "required_evidence_tokens": ["QuotaEnforcer", "burst_window_ms=250"],
-        "expect_graph_fact": true,
-        "notes": "结论不写毫秒数，需 MCP recall（带图谱边）+ read_archive 回读原文"
+        "notes": "结论不写毫秒数，需 MCP recall + read_archive 回读原文"
       }
     ],
     "d5_acl_and_quota": [

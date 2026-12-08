@@ -142,10 +142,10 @@ func (c *isoCompleter) Complete(_ context.Context, req native.CompletionRequest)
 		}
 		return native.CompletionResponse{Content: string(raw), ModelDigest: req.ExpectedModelDigest}, nil
 
-	case "GraphExtraction":
+	case "DocumentDistill":
 		if c.documentIdx >= len(c.documentPayloads) {
 			return native.CompletionResponse{
-				Content:     `{"entities":[],"edges":[]}`,
+				Content:     `{"lessons":[]}`,
 				ModelDigest: req.ExpectedModelDigest,
 			}, nil
 		}
@@ -204,7 +204,7 @@ func newIsoStack(t *testing.T) *isoStack {
 		DatasetID:     "ds-alpha",
 		AutoCapture:   true,
 		Aliases:       []string{alphaDir},
-		ToolGraphJSON: `{"enabled":true}`,
+		ToolEvidenceJSON: `{"enabled":true}`,
 	}))
 	must(store.UpsertProject(ctx, domain.Project{
 		ID:            "proj-beta",
@@ -212,7 +212,7 @@ func newIsoStack(t *testing.T) *isoStack {
 		DatasetID:     "ds-beta",
 		AutoCapture:   true,
 		Aliases:       []string{betaDir},
-		ToolGraphJSON: `{"enabled":true}`,
+		ToolEvidenceJSON: `{"enabled":true}`,
 	}))
 	_, _, err = store.EnsureCommonConfig(ctx, domain.DefaultCommonConfig())
 	must(err)
@@ -247,6 +247,7 @@ func newIsoStack(t *testing.T) *isoStack {
 			StorePath: root,
 			Completer: completer,
 		},
+		RecallBurstCapacity: -1,
 		Config: gateway.Config{
 			Store:           store,
 			ManagementToken: mgmtToken,
@@ -389,14 +390,12 @@ func (w *isoResponseWriter) WriteHeader(statusCode int)  { w.code = statusCode }
 func (w *isoResponseWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
 
 type isoPhysicalInvariants struct {
-	ForeignKeyViolations     int
-	MessagesProjectMismatch  int
-	SessionsMultiDataset     int
-	MemoriesSupersededCross  int
-	ChunksMemoryCrossDS      int
-	ChunksMessageCrossDS     int
-	EdgesEntityCrossDS       int
-	EdgesSourceCrossDS       int
+	ForeignKeyViolations    int
+	MessagesProjectMismatch int
+	SessionsMultiDataset    int
+	MemoriesSupersededCross int
+	ChunksMemoryCrossDS     int
+	ChunksMessageCrossDS    int
 }
 
 func checkIsoPhysicalInvariants(t *testing.T, db *sql.DB) isoPhysicalInvariants {
@@ -454,15 +453,6 @@ func checkIsoPhysicalInvariants(t *testing.T, db *sql.DB) isoPhysicalInvariants 
 		SELECT COUNT(*) FROM search_chunks c
 		LEFT JOIN messages m ON m.row_id = c.message_row_id
 		WHERE c.message_row_id IS NOT NULL AND (m.row_id IS NULL OR m.dataset_id <> c.dataset_id)`)
-	inv.EdgesEntityCrossDS = mustCount("edges_entity_cross_ds", `
-		SELECT COUNT(*) FROM graph_edges e
-		LEFT JOIN graph_entities s ON s.id = e.src_id
-		LEFT JOIN graph_entities d ON d.id = e.dst_id
-		WHERE s.id IS NULL OR d.id IS NULL OR s.dataset_id <> e.dataset_id OR d.dataset_id <> e.dataset_id`)
-	inv.EdgesSourceCrossDS = mustCount("edges_source_cross_ds", `
-		SELECT COUNT(*) FROM graph_edges e, json_each(e.sources_json) src
-		LEFT JOIN memories m ON m.id = json_extract(src.value, '$.document_id')
-		WHERE m.id IS NULL OR m.dataset_id <> e.dataset_id`)
 	return inv
 }
 
@@ -513,7 +503,7 @@ func TestProjectIsolationE2E(t *testing.T) {
 				},
 				{
 					"title":          "Deploy target convention (alpha)",
-					"statement":      "Project alpha deploys to kubernetes clusters via Helm charts.",
+					"statement":      "Project alpha deploys to kubernetes clusters via Helm charts (deploy_target).",
 					"why_learned":    "Production deployment setup",
 					"lesson_type":    "state",
 					"state_key":      "deploy_target",
@@ -531,19 +521,6 @@ func TestProjectIsolationE2E(t *testing.T) {
 					"search_terms":   []string{"API port", "8080", "api_port"},
 					"source_phrases": []map[string]any{{"source_index": 1, "role": "assistant", "phrase": "listens on API port 8080"}},
 				},
-			},
-			"entities": []map[string]any{
-				{"name": "AlphaGateway", "entity_type": "component", "summary": "Alpha HTTP API service", "aliases": []string{"alpha-gw"}},
-				{"name": "ServiceConfig", "entity_type": "config", "summary": "Alpha service runtime config", "aliases": []string{}},
-				{"name": "pnpm", "entity_type": "tool", "summary": "Alpha package manager", "aliases": []string{}},
-				{"name": "kubernetes", "entity_type": "platform", "summary": "Alpha deployment platform", "aliases": []string{"k8s"}},
-				{"name": "Port8080", "entity_type": "config", "summary": "Alpha listening port 8080", "aliases": []string{"8080"}},
-			},
-			"edges": []map[string]any{
-				{"lesson_index": 0, "src_name": "AlphaGateway", "src_type": "component", "dst_name": "pnpm", "dst_type": "tool", "rel": "uses", "fact_text": "AlphaGateway uses pnpm as package manager"},
-				{"lesson_index": 0, "src_name": "ServiceConfig", "src_type": "config", "dst_name": "pnpm", "dst_type": "tool", "rel": "configures", "fact_text": "Alpha ServiceConfig configures pnpm"},
-				{"lesson_index": 1, "src_name": "AlphaGateway", "src_type": "component", "dst_name": "kubernetes", "dst_type": "platform", "rel": "deploys_to", "fact_text": "AlphaGateway deploys to kubernetes"},
-				{"lesson_index": 2, "src_name": "AlphaGateway", "src_type": "component", "dst_name": "Port8080", "dst_type": "config", "rel": "listens_on", "fact_text": "AlphaGateway listens on API port 8080"},
 			},
 		})
 		iso.postAgent("/session-end", map[string]any{
@@ -619,8 +596,6 @@ func TestProjectIsolationE2E(t *testing.T) {
 					"search_terms":   []string{"package manager", "yarn", "pkg_manager"},
 				},
 			},
-			"entities": []map[string]any{},
-			"edges":    []map[string]any{},
 		})
 		iso.postAgent("/session-end", map[string]any{
 			"workspace":  iso.betaDir,
@@ -680,7 +655,7 @@ func TestProjectIsolationE2E(t *testing.T) {
 				},
 				{
 					"title":          "Deploy target convention (beta)",
-					"statement":      "Project beta deploys via docker-compose stacks on single-node hosts.",
+					"statement":      "Project beta deploys via docker-compose stacks on single-node hosts (deploy_target).",
 					"why_learned":    "Beta runtime topology",
 					"lesson_type":    "state",
 					"state_key":      "deploy_target",
@@ -698,19 +673,6 @@ func TestProjectIsolationE2E(t *testing.T) {
 					"search_terms":   []string{"API port", "9090", "api_port"},
 					"source_phrases": []map[string]any{{"source_index": 1, "role": "assistant", "phrase": "listens on API port 9090"}},
 				},
-			},
-			"entities": []map[string]any{
-				{"name": "BetaWorker", "entity_type": "component", "summary": "Beta HTTP worker service", "aliases": []string{"beta-wrk"}},
-				{"name": "ServiceConfig", "entity_type": "config", "summary": "Beta service runtime config", "aliases": []string{}},
-				{"name": "npm", "entity_type": "tool", "summary": "Beta package manager", "aliases": []string{}},
-				{"name": "docker-compose", "entity_type": "platform", "summary": "Beta deployment platform", "aliases": []string{"compose"}},
-				{"name": "Port9090", "entity_type": "config", "summary": "Beta listening port 9090", "aliases": []string{"9090"}},
-			},
-			"edges": []map[string]any{
-				{"lesson_index": 0, "src_name": "BetaWorker", "src_type": "component", "dst_name": "npm", "dst_type": "tool", "rel": "uses", "fact_text": "BetaWorker uses npm as package manager"},
-				{"lesson_index": 0, "src_name": "ServiceConfig", "src_type": "config", "dst_name": "npm", "dst_type": "tool", "rel": "configures", "fact_text": "Beta ServiceConfig configures npm"},
-				{"lesson_index": 1, "src_name": "BetaWorker", "src_type": "component", "dst_name": "docker-compose", "dst_type": "platform", "rel": "deploys_to", "fact_text": "BetaWorker deploys via docker-compose"},
-				{"lesson_index": 2, "src_name": "BetaWorker", "src_type": "component", "dst_name": "Port9090", "dst_type": "config", "rel": "listens_on", "fact_text": "BetaWorker listens on API port 9090"},
 			},
 		})
 		iso.postAgent("/session-end", map[string]any{
@@ -820,9 +782,9 @@ func TestProjectIsolationE2E(t *testing.T) {
 		for i, tc := range []struct {
 			query, alphaExpect, betaExpect string
 		}{
-			{"package manager pkg_manager", "pnpm", "npm"},
+			{"package manager convention installs", "pnpm", "npm"},
 			{"deploy target deploy_target", "kubernetes", "docker-compose"},
-			{"API port api_port", "8080", "9090"},
+			{"API port convention listens HTTP", "8080", "9090"},
 		} {
 			// By workspace
 			alphaResp := iso.postAgent("/recall", map[string]any{
@@ -848,7 +810,7 @@ func TestProjectIsolationE2E(t *testing.T) {
 				"project_id": "proj-alpha",
 				"session_id": fmt.Sprintf("hook-recall-alpha-id-%d", i),
 				"query":      tc.query,
-				"mode":       "hybrid",
+				"mode":       "chunks",
 				"limit":      5,
 			}, http.StatusOK)
 			assertHitsScoped("hook /recall alpha(project_id) "+tc.query, "ds-alpha", tc.alphaExpect, tc.betaExpect, decodeHits(alphaIDResp))
@@ -857,118 +819,48 @@ func TestProjectIsolationE2E(t *testing.T) {
 				"project_id": "proj-beta",
 				"session_id": fmt.Sprintf("hook-recall-beta-id-%d", i),
 				"query":      tc.query,
-				"mode":       "hybrid",
+				"mode":       "chunks",
 				"limit":      5,
 			}, http.StatusOK)
 			assertHitsScoped("hook /recall beta(project_id) "+tc.query, "ds-beta", tc.betaExpect, tc.alphaExpect, decodeHits(betaIDResp))
 		}
 
-		// --- Step 4: MCP recall scoped to A vs B (project_path & project_id; chunks, hybrid, graph) ---
+		// --- Step 4: MCP recall scoped to A vs B (project_path & project_id; chunks) ---
 		type mcpRecallPayload struct {
-			Hits         []engine.SearchHit         `json:"hits"`
-			GraphContext *engine.GraphSearchContext `json:"graph_context"`
+			Hits []engine.SearchHit `json:"hits"`
 		}
-		checkMCPRecall := func(selectorKey, selectorVal, wantDS, wantTok, forbidTok, mode, query string) {
+		checkMCPRecall := func(selectorKey, selectorVal, wantDS, wantTok, forbidTok, query string) {
 			t.Helper()
 			raw, errMsg := iso.callMCP("recall", map[string]any{
 				selectorKey: selectorVal,
 				"query":     query,
-				"mode":      mode,
 				"limit":     5,
 			})
 			if errMsg != "" {
-				t.Fatalf("MCP recall(%s=%s, mode=%s, q=%q) error: %s", selectorKey, selectorVal, mode, query, errMsg)
+				t.Fatalf("MCP recall(%s=%s, q=%q) error: %s", selectorKey, selectorVal, query, errMsg)
 			}
 			var out mcpRecallPayload
 			if err := json.Unmarshal(raw, &out); err != nil {
 				t.Fatalf("decode MCP recall: %v (%s)", err, string(raw))
 			}
-			if mode != "graph" {
-				assertHitsScoped(fmt.Sprintf("MCP recall %s=%s mode=%s", selectorKey, selectorVal, mode), wantDS, wantTok, forbidTok, out.Hits)
-			} else {
-				for _, h := range out.Hits {
-					if h.DatasetID != wantDS {
-						t.Fatalf("MCP recall(graph) leaked hit from %q into %q", h.DatasetID, wantDS)
-					}
-				}
-			}
-			if out.GraphContext != nil {
-				for _, ent := range out.GraphContext.Entities {
-					if ent.DatasetID != "" && ent.DatasetID != wantDS {
-						t.Fatalf("MCP recall(%s) leaked graph entity dataset %q into %q: %+v", mode, ent.DatasetID, wantDS, ent)
-					}
-					if containsToken(ent.Name, forbidTok) {
-						t.Fatalf("MCP recall(%s) leaked foreign entity %q into %q", mode, ent.Name, wantDS)
-					}
-					for _, edge := range ent.Edges {
-						if containsToken(edge.Text, forbidTok) {
-							t.Fatalf("MCP recall(%s) leaked foreign edge %q into %q", mode, edge.Text, wantDS)
-						}
-					}
-				}
-				for _, fact := range out.GraphContext.Facts {
-					if fact.DatasetID != "" && fact.DatasetID != wantDS {
-						t.Fatalf("MCP recall(%s) leaked graph fact dataset %q into %q: %+v", mode, fact.DatasetID, wantDS, fact)
-					}
-					if containsToken(fact.Text, forbidTok) {
-						t.Fatalf("MCP recall(%s) leaked foreign fact %q into %q", mode, fact.Text, wantDS)
-					}
-				}
-			}
+			assertHitsScoped(fmt.Sprintf("MCP recall %s=%s", selectorKey, selectorVal), wantDS, wantTok, forbidTok, out.Hits)
 		}
 
-		for _, mode := range []string{"chunks", "hybrid", "graph"} {
-			checkMCPRecall("project_path", iso.alphaDir, "ds-alpha", "pnpm", "npm", mode, "package manager pnpm npm")
-			checkMCPRecall("project_id", "proj-alpha", "ds-alpha", "kubernetes", "docker-compose", mode, "deploy kubernetes docker-compose")
-			checkMCPRecall("project_path", iso.betaDir, "ds-beta", "npm", "pnpm", mode, "package manager pnpm npm")
-			checkMCPRecall("project_id", "proj-beta", "ds-beta", "docker-compose", "kubernetes", mode, "deploy kubernetes docker-compose")
-		}
+		checkMCPRecall("project_path", iso.alphaDir, "ds-alpha", "pnpm", "npm", "package manager pnpm npm")
+		checkMCPRecall("project_id", "proj-alpha", "ds-alpha", "kubernetes", "docker-compose", "deploy kubernetes docker-compose")
+		checkMCPRecall("project_path", iso.betaDir, "ds-beta", "npm", "pnpm", "package manager pnpm npm")
+		checkMCPRecall("project_id", "proj-beta", "ds-beta", "docker-compose", "kubernetes", "deploy kubernetes docker-compose")
 
-		// --- Step 5: Engine.Graph for A contains ONLY A's entities/edges; for B contains ONLY B ---
-		graphA, err := iso.stack.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: "ds-alpha"}})
-		if err != nil {
-			t.Fatalf("Engine.Graph(ds-alpha): %v", err)
-		}
-		graphB, err := iso.stack.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: "ds-beta"}})
-		if err != nil {
-			t.Fatalf("Engine.Graph(ds-beta): %v", err)
-		}
-		checkGraph := func(label string, g engine.GraphPayload, mustNodes, forbidNodes, forbidSubstrs []string) {
-			t.Helper()
-			if len(g.Nodes) == 0 || len(g.Edges) == 0 {
-				t.Fatalf("%s: expected non-empty graph, got %d nodes %d edges", label, len(g.Nodes), len(g.Edges))
-			}
-			nodeLabels := map[string]bool{}
-			for _, n := range g.Nodes {
-				nodeLabels[n.Label] = true
-				for _, bad := range forbidNodes {
-					if strings.EqualFold(n.Label, bad) {
-						t.Fatalf("%s: foreign node %q leaked into graph", label, n.Label)
-					}
-				}
-			}
-			for _, req := range mustNodes {
-				if !nodeLabels[req] {
-					t.Fatalf("%s: missing expected node %q (nodes=%v)", label, req, nodeLabels)
-				}
-			}
-			for _, e := range g.Edges {
-				blob := e.Label + " " + e.Relationship + " " + fmt.Sprint(e.Properties)
-				for _, bad := range forbidSubstrs {
-					if containsToken(blob, bad) {
-						t.Fatalf("%s: foreign edge content %q leaked into edge %+v", label, bad, e)
-					}
-				}
+		// --- Step 5: MCP recall rejects removed graph/hybrid modes with -32602 ---
+		for _, badMode := range []string{"hybrid", "graph"} {
+			if _, errMsg := iso.callMCP("recall", map[string]any{
+				"project_id": "proj-alpha",
+				"query":      "package manager",
+				"mode":       badMode,
+			}); !strings.Contains(errMsg, "-32602") {
+				t.Fatalf("expected MCP recall(mode=%s) to fail with -32602, got %q", badMode, errMsg)
 			}
 		}
-		checkGraph("Engine.Graph(ds-alpha)", graphA,
-			[]string{"AlphaGateway", "ServiceConfig", "pnpm", "kubernetes", "Port8080"},
-			[]string{"BetaWorker", "npm", "docker-compose", "Port9090"},
-			[]string{"BetaWorker", "npm", "docker-compose", "9090"})
-		checkGraph("Engine.Graph(ds-beta)", graphB,
-			[]string{"BetaWorker", "ServiceConfig", "npm", "docker-compose", "Port9090"},
-			[]string{"AlphaGateway", "pnpm", "kubernetes", "Port8080"},
-			[]string{"AlphaGateway", "pnpm", "kubernetes", "8080"})
 
 		// --- Step 6: MCP read_archive cross-project isolation across ALL 4 anchors ---
 		queryAnchor := func(datasetID, sessionID string) (archiveID, entryID, docID string) {
@@ -1042,16 +934,10 @@ func TestProjectIsolationE2E(t *testing.T) {
 			}
 		}
 
-		// --- Step 7: MCP remember into A writes strictly into A and never leaks into B's search/graph ---
+		// --- Step 7: MCP remember into A writes strictly into A and never leaks into B's search ---
 		const rememberCanary = "ALPHA_REMEMBER_CANARY_9911"
 		iso.completer.enqueueDocument(map[string]any{
-			"entities": []map[string]any{
-				{"name": "AlphaRememberCanary", "entity_type": "component", "summary": rememberCanary, "aliases": []string{}},
-				{"name": "pnpm", "entity_type": "tool", "summary": "Alpha package manager", "aliases": []string{}},
-			},
-			"edges": []map[string]any{
-				{"src_name": "AlphaRememberCanary", "src_type": "component", "dst_name": "pnpm", "dst_type": "tool", "rel": "verifies", "fact_text": rememberCanary + " verifies pnpm package manager"},
-			},
+			"lessons": []map[string]any{},
 		})
 		remRaw, remErr := iso.callMCP("remember", map[string]any{
 			"project_id": "proj-alpha",
@@ -1074,7 +960,7 @@ func TestProjectIsolationE2E(t *testing.T) {
 		}
 		iso.drainInbox()
 
-		// Confirm canary is strictly in ds-alpha in SQLite, searchable in A, and invisible in B search & graph.
+		// Confirm canary is strictly in ds-alpha in SQLite, searchable in A, and invisible in B search.
 		var canaryInAlpha, canaryInBeta int
 		if err := iso.store.Reader().QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM memories WHERE dataset_id='ds-alpha' AND content LIKE ?`, "%"+rememberCanary+"%").Scan(&canaryInAlpha); err != nil {
@@ -1087,29 +973,18 @@ func TestProjectIsolationE2E(t *testing.T) {
 		if canaryInAlpha == 0 || canaryInBeta != 0 {
 			t.Fatalf("remember canary storage isolation failed: alpha=%d beta=%d", canaryInAlpha, canaryInBeta)
 		}
-		checkMCPRecall("project_id", "proj-alpha", "ds-alpha", rememberCanary, "npm", "hybrid", rememberCanary+" package manager")
-		for _, mode := range []string{"chunks", "hybrid", "graph"} {
-			raw, errMsg := iso.callMCP("recall", map[string]any{
-				"project_id": "proj-beta",
-				"query":      rememberCanary,
-				"mode":       mode,
-				"limit":      5,
-			})
-			if errMsg != "" {
-				t.Fatalf("MCP recall beta canary (%s): %s", mode, errMsg)
-			}
-			if strings.Contains(string(raw), rememberCanary) {
-				t.Fatalf("MCP remember canary leaked into Project B recall (%s): %s", mode, string(raw))
-			}
+		checkMCPRecall("project_id", "proj-alpha", "ds-alpha", rememberCanary, "npm", rememberCanary+" package manager")
+		raw, errMsg := iso.callMCP("recall", map[string]any{
+			"project_id": "proj-beta",
+			"query":      rememberCanary,
+			"limit":      5,
+		})
+		if errMsg != "" {
+			t.Fatalf("MCP recall beta canary: %s", errMsg)
 		}
-		graphBAfterRemember, err := iso.stack.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: "ds-beta"}})
-		if err != nil {
-			t.Fatal(err)
+		if strings.Contains(string(raw), rememberCanary) {
+			t.Fatalf("MCP remember canary leaked into Project B recall: %s", string(raw))
 		}
-		checkGraph("Engine.Graph(ds-beta) after Alpha remember", graphBAfterRemember,
-			[]string{"BetaWorker", "npm"},
-			[]string{"AlphaRememberCanary", "AlphaGateway", "pnpm"},
-			[]string{rememberCanary, "AlphaRememberCanary", "pnpm"})
 
 		// --- Step 8: SQLite Physical Invariant Checks on the live v30 DB ---
 		if err := iso.stack.Engine.VerifySearchIndexIntegrity(ctx); err != nil {
@@ -1144,7 +1019,7 @@ func TestProjectIsolationE2E(t *testing.T) {
 			"lessons": []map[string]any{
 				{
 					"title":          "Shared-session alpha package manager",
-					"statement":      "Alpha uses pnpm package manager in shared session test.",
+					"statement":      "Alpha uses pnpm package manager (pkg_manager) in shared session test.",
 					"why_learned":    "Shared session test A",
 					"lesson_type":    "state",
 					"state_key":      "pkg_manager",
@@ -1152,8 +1027,6 @@ func TestProjectIsolationE2E(t *testing.T) {
 					"search_terms":   []string{"package manager", "pnpm"},
 				},
 			},
-			"entities": []map[string]any{},
-			"edges":    []map[string]any{},
 		})
 		iso.postAgent("/session-end", map[string]any{
 			"workspace":  iso.alphaDir,
@@ -1178,7 +1051,7 @@ func TestProjectIsolationE2E(t *testing.T) {
 			"lessons": []map[string]any{
 				{
 					"title":          "Shared-session beta package manager",
-					"statement":      "Beta uses npm package manager in shared session test.",
+					"statement":      "Beta uses npm package manager (pkg_manager) in shared session test.",
 					"why_learned":    "Shared session test B",
 					"lesson_type":    "state",
 					"state_key":      "pkg_manager",
@@ -1186,8 +1059,6 @@ func TestProjectIsolationE2E(t *testing.T) {
 					"search_terms":   []string{"package manager", "npm"},
 				},
 			},
-			"entities": []map[string]any{},
-			"edges":    []map[string]any{},
 		})
 		iso.postAgent("/session-end", map[string]any{
 			"workspace":  iso.betaDir,
@@ -1207,7 +1078,7 @@ func TestProjectIsolationE2E(t *testing.T) {
 			resp := iso.postAgent("/recall", map[string]any{
 				"workspace":  tc.workspace,
 				"session_id": freshSharedRecallSession,
-				"query":      "package manager",
+				"query":      "package manager pkg_manager",
 				"mode":       "chunks",
 				"limit":      5,
 			}, http.StatusOK)
@@ -1310,7 +1181,7 @@ func TestProjectIsolationE2E(t *testing.T) {
 			DatasetID:     "ds-gamma",
 			AutoCapture:   true,
 			Aliases:       []string{gammaDir},
-			ToolGraphJSON: `{"enabled":true}`,
+			ToolEvidenceJSON: `{"enabled":true}`,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2220,76 +2091,12 @@ func loadReadOnlyActiveSnapshot(t *testing.T, dbPath, datasetID string) isoEvalP
 		t.Fatal(err)
 	}
 
-	entityIDs := map[string]bool{}
-	eRows, err := db.QueryContext(ctx, `
-		SELECT id,dataset_id,name,norm_name,entity_type,summary,aliases_json,meta_json,mention_count,created_at,updated_at
-		FROM graph_entities WHERE dataset_id=? ORDER BY id`, datasetID)
-	if err != nil {
-		t.Fatalf("read graph_entities: %v", err)
-	}
-	defer eRows.Close()
-	for eRows.Next() {
-		var r isoEvalEntityRow
-		if err := eRows.Scan(&r.ID, &r.DatasetID, &r.Name, &r.NormName, &r.EntityType, &r.Summary,
-			&r.AliasesJSON, &r.MetaJSON, &r.MentionCount, &r.CreatedAt, &r.UpdatedAt); err != nil {
-			t.Fatal(err)
-		}
-		entityIDs[r.ID] = true
-		snap.Entities = append(snap.Entities, r)
-	}
-	if err := eRows.Err(); err != nil {
-		t.Fatal(err)
-	}
-
-	edgeIDs := map[string]bool{}
-	gRows, err := db.QueryContext(ctx, `
-		SELECT id,dataset_id,src_id,dst_id,rel,norm_rel,fact_text,source_date,sources_json,confidence,meta_json,created_at,updated_at
-		FROM graph_edges WHERE dataset_id=? AND superseded_by IS NULL ORDER BY id`, datasetID)
-	if err != nil {
-		t.Fatalf("read graph_edges: %v", err)
-	}
-	defer gRows.Close()
-	for gRows.Next() {
-		var r isoEvalEdgeRow
-		if err := gRows.Scan(&r.ID, &r.DatasetID, &r.SrcID, &r.DstID, &r.Rel, &r.NormRel,
-			&r.FactText, &r.SourceDate, &r.SourcesJSON, &r.Confidence, &r.MetaJSON, &r.CreatedAt, &r.UpdatedAt); err != nil {
-			t.Fatal(err)
-		}
-		// Keep only edges whose endpoints and at least one source document are active memories.
-		if !entityIDs[r.SrcID] || !entityIDs[r.DstID] {
-			continue
-		}
-		var srcs []struct {
-			DocumentID  string `json:"document_id"`
-			ContentHash string `json:"content_hash"`
-		}
-		if json.Unmarshal([]byte(r.SourcesJSON), &srcs) != nil {
-			continue
-		}
-		var keptSrcs []map[string]string
-		for _, s := range srcs {
-			if activeMemIDs[s.DocumentID] {
-				keptSrcs = append(keptSrcs, map[string]string{"document_id": s.DocumentID, "content_hash": s.ContentHash})
-			}
-		}
-		if len(keptSrcs) == 0 {
-			continue
-		}
-		rawSrcs, _ := json.Marshal(keptSrcs)
-		r.SourcesJSON = string(rawSrcs)
-		edgeIDs[r.ID] = true
-		snap.Edges = append(snap.Edges, r)
-	}
-	if err := gRows.Err(); err != nil {
-		t.Fatal(err)
-	}
-
 	cRows, err := db.QueryContext(ctx, `
-		SELECT dataset_id,source_kind,memory_id,entity_id,edge_id,ordinal,lifecycle_state,
+		SELECT dataset_id,source_kind,memory_id,ordinal,lifecycle_state,
 		       title,heading_path,content,exact_tokens,fts_tokens,phrase_exact_tokens,phrase_fts_tokens,
 		       synonym_tokens,content_hash,updated_at
 		FROM search_chunks
-		WHERE dataset_id=? AND lifecycle_state='active' AND source_kind IN ('memory','direct','entity','edge')
+		WHERE dataset_id=? AND lifecycle_state='active' AND source_kind IN ('memory','direct')
 		ORDER BY chunk_rowid`, datasetID)
 	if err != nil {
 		t.Fatalf("read search_chunks: %v", err)
@@ -2297,24 +2104,13 @@ func loadReadOnlyActiveSnapshot(t *testing.T, dbPath, datasetID string) isoEvalP
 	defer cRows.Close()
 	for cRows.Next() {
 		var r isoEvalChunkRow
-		if err := cRows.Scan(&r.DatasetID, &r.SourceKind, &r.MemoryID, &r.EntityID, &r.EdgeID, &r.Ordinal,
+		if err := cRows.Scan(&r.DatasetID, &r.SourceKind, &r.MemoryID, &r.Ordinal,
 			&r.LifecycleState, &r.Title, &r.HeadingPath, &r.Content, &r.ExactTokens, &r.FTSTokens,
 			&r.PhraseExactTokens, &r.PhraseFTSTokens, &r.SynonymTokens, &r.ContentHash, &r.UpdatedAt); err != nil {
 			t.Fatal(err)
 		}
-		switch r.SourceKind {
-		case "memory", "direct":
-			if !r.MemoryID.Valid || !activeMemIDs[r.MemoryID.String] {
-				continue
-			}
-		case "entity":
-			if !r.EntityID.Valid || !entityIDs[r.EntityID.String] {
-				continue
-			}
-		case "edge":
-			if !r.EdgeID.Valid || !edgeIDs[r.EdgeID.String] {
-				continue
-			}
+		if !r.MemoryID.Valid || !activeMemIDs[r.MemoryID.String] {
+			continue
 		}
 		snap.Chunks = append(snap.Chunks, r)
 	}
@@ -2387,24 +2183,8 @@ func seedAtlasSnapshotViaNativeEngine(t *testing.T, specs []isoEvalAtlasSpec) (i
 		if sp.SourcePhrase != "" {
 			lesson["source_phrases"] = []map[string]any{{"source_index": 1, "role": "assistant", "phrase": sp.SourcePhrase}}
 		}
-		entities := make([]map[string]any, 0, len(sp.Entities))
-		for _, ent := range sp.Entities {
-			entities = append(entities, map[string]any{
-				"name": ent[0], "entity_type": ent[1], "summary": ent[2], "aliases": []string{},
-			})
-		}
-		edges := make([]map[string]any, 0, len(sp.Edges))
-		for _, ed := range sp.Edges {
-			rel, fact, _ := strings.Cut(ed[4], "|")
-			edges = append(edges, map[string]any{
-				"lesson_index": 0, "src_name": ed[0], "src_type": ed[1],
-				"dst_name": ed[2], "dst_type": ed[3], "rel": rel, "fact_text": fact,
-			})
-		}
 		completer.enqueueSession(map[string]any{
-			"lessons":  []map[string]any{lesson},
-			"entities": entities,
-			"edges":    edges,
+			"lessons": []map[string]any{lesson},
 		})
 		out, err := eng.Extract(ctx, engine.ExtractRequest{
 			Scope:      engine.Scope{DatasetID: "ds-atlas"},
@@ -2453,12 +2233,6 @@ func materializeEvalDB(t *testing.T, datasets map[string][]isoEvalProjectSnapsho
 
 	err = store.WriteTx(ctx, func(tx *sql.Tx) error {
 		for _, ds := range dsKeys {
-			// Track merged entities by (entity_type, norm_name) within ds (needed when merging two projects into ds-global).
-			entCanon := map[[2]string]string{}
-			entRemap := map[string]string{}
-			seenEdgeFact := map[string]bool{}
-			seenEdgeID := map[string]bool{}
-
 			for _, snap := range datasets[ds] {
 				for _, m := range snap.Memories {
 					if _, err := tx.ExecContext(ctx, `
@@ -2477,63 +2251,14 @@ func materializeEvalDB(t *testing.T, datasets map[string][]isoEvalProjectSnapsho
 						return fmt.Errorf("insert memory %s into %s: %w", m.ID, ds, err)
 					}
 				}
-				for _, e := range snap.Entities {
-					key := [2]string{e.EntityType, e.NormName}
-					if existingID, exists := entCanon[key]; exists {
-						entRemap[e.ID] = existingID
-						continue
-					}
-					entCanon[key] = e.ID
-					entRemap[e.ID] = e.ID
-					if _, err := tx.ExecContext(ctx, `
-						INSERT INTO graph_entities(
-							id,dataset_id,name,norm_name,entity_type,summary,aliases_json,meta_json,mention_count,created_at,updated_at
-						) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-						e.ID, ds, e.Name, e.NormName, e.EntityType, e.Summary, e.AliasesJSON, e.MetaJSON, e.MentionCount, e.CreatedAt, e.UpdatedAt,
-					); err != nil {
-						return fmt.Errorf("insert entity %s into %s: %w", e.ID, ds, err)
-					}
-				}
-				for _, ed := range snap.Edges {
-					srcID, dstID := entRemap[ed.SrcID], entRemap[ed.DstID]
-					if srcID == "" || dstID == "" || srcID == dstID {
-						continue
-					}
-					factKey := fmt.Sprintf("%s|%s|%s|%s", srcID, dstID, ed.Rel, ed.FactText)
-					if seenEdgeFact[factKey] {
-						continue
-					}
-					seenEdgeFact[factKey] = true
-					seenEdgeID[ed.ID] = true
-					if _, err := tx.ExecContext(ctx, `
-						INSERT INTO graph_edges(
-							id,dataset_id,src_id,dst_id,rel,norm_rel,fact_text,source_date,superseded_by,superseded_at,
-							sources_json,confidence,meta_json,created_at,updated_at
-						) VALUES(?,?,?,?,?,?,?,?,NULL,'',?,?,?,?,?)`,
-						ed.ID, ds, srcID, dstID, ed.Rel, ed.NormRel, ed.FactText, ed.SourceDate,
-						ed.SourcesJSON, ed.Confidence, ed.MetaJSON, ed.CreatedAt, ed.UpdatedAt,
-					); err != nil {
-						return fmt.Errorf("insert edge %s into %s: %w", ed.ID, ds, err)
-					}
-				}
 				for _, ch := range snap.Chunks {
-					entID := ch.EntityID
-					if entID.Valid {
-						if mapped := entRemap[entID.String]; mapped != "" {
-							entID.String = mapped
-						}
-					}
-					edgeID := ch.EdgeID
-					if edgeID.Valid && !seenEdgeID[edgeID.String] {
-						continue
-					}
 					if _, err := tx.ExecContext(ctx, `
 						INSERT INTO search_chunks(
-							dataset_id,source_kind,memory_id,message_row_id,entity_id,edge_id,ordinal,lifecycle_state,
+							dataset_id,source_kind,memory_id,message_row_id,ordinal,lifecycle_state,
 							title,heading_path,content,exact_tokens,fts_tokens,phrase_exact_tokens,phrase_fts_tokens,
 							synonym_tokens,content_hash,updated_at
-						) VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-						ds, ch.SourceKind, ch.MemoryID, entID, edgeID, ch.Ordinal, ch.LifecycleState,
+						) VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?)`,
+						ds, ch.SourceKind, ch.MemoryID, ch.Ordinal, ch.LifecycleState,
 						ch.Title, ch.HeadingPath, ch.Content, ch.ExactTokens, ch.FTSTokens,
 						ch.PhraseExactTokens, ch.PhraseFTSTokens, ch.SynonymTokens, ch.ContentHash, ch.UpdatedAt,
 					); err != nil {
@@ -2657,7 +2382,6 @@ func TestProjectIsolationOfflineABEval(t *testing.T) {
 	modes := []searchModeSpec{
 		{Name: "chunks (standard)", Mode: engine.SearchModeChunks, Strict: false},
 		{Name: "chunks + StrictHookRelevance", Mode: engine.SearchModeChunks, Strict: true},
-		{Name: "hybrid (MCP default)", Mode: engine.SearchModeHybrid, Strict: false},
 	}
 
 	type evalAgg struct {

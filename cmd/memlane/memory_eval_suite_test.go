@@ -76,8 +76,6 @@ type evalSessionSpec struct {
 	QAs         []evalQASpec     `json:"qas"`
 	Traces      []evalTraceSpec  `json:"traces"`
 	Lessons     []evalLessonSpec `json:"lessons"`
-	Entities    []evalEntitySpec `json:"entities"`
-	Edges       []evalEdgeSpec   `json:"edges"`
 }
 
 type evalQASpec struct {
@@ -112,23 +110,6 @@ type evalLessonSpec struct {
 	SourceIndices []int            `json:"source_indices"`
 	SearchTerms   []string         `json:"search_terms,omitempty"`
 	SourcePhrases []evalPhraseSpec `json:"source_phrases,omitempty"`
-}
-
-type evalEntitySpec struct {
-	Name       string   `json:"name"`
-	EntityType string   `json:"entity_type"`
-	Summary    string   `json:"summary"`
-	Aliases    []string `json:"aliases"`
-}
-
-type evalEdgeSpec struct {
-	LessonIndex int    `json:"lesson_index"`
-	SrcName     string `json:"src_name"`
-	SrcType     string `json:"src_type"`
-	DstName     string `json:"dst_name"`
-	DstType     string `json:"dst_type"`
-	Rel         string `json:"rel"`
-	FactText    string `json:"fact_text"`
 }
 
 type evalCasesSpec struct {
@@ -176,7 +157,6 @@ type evalD4Case struct {
 	ExpandedQueries        []string `json:"expanded_queries"`
 	IncludeTraces          string   `json:"include_traces"`
 	RequiredEvidenceTokens []string `json:"required_evidence_tokens"`
-	ExpectGraphFact        bool     `json:"expect_graph_fact"`
 	Notes                  string   `json:"notes"`
 }
 
@@ -476,7 +456,7 @@ func buildEvalEnv(t *testing.T, ds evalDataset, includeSynonyms, setupStaleAncho
 	t.Cleanup(func() { _ = nativeEng.Close() })
 
 	spyEng := &evalSpyEngine{Engine: nativeEng}
-	mcpSrv, err := mcp.NewServer(mcp.Config{Store: store, Engine: spyEng})
+	mcpSrv, err := mcp.NewServer(mcp.Config{Store: store, Engine: spyEng, RecallBurstCapacity: -1})
 	must(err)
 
 	newGW := func() *gateway.Server {
@@ -609,18 +589,8 @@ func buildEvalEnv(t *testing.T, ds evalDataset, includeSynonyms, setupStaleAncho
 			}
 			lessonsPayload = append(lessonsPayload, item)
 		}
-		entitiesPayload := sess.Entities
-		if entitiesPayload == nil {
-			entitiesPayload = []evalEntitySpec{}
-		}
-		edgesPayload := sess.Edges
-		if edgesPayload == nil {
-			edgesPayload = []evalEdgeSpec{}
-		}
 		raw, err := json.Marshal(map[string]any{
-			"lessons":  lessonsPayload,
-			"entities": entitiesPayload,
-			"edges":    edgesPayload,
+			"lessons": lessonsPayload,
 		})
 		must(err)
 		completer.enqueue(string(raw))
@@ -1100,11 +1070,11 @@ func evalD3TemporalLifecycle(t *testing.T, env *evalEnv) d3Score {
 		}
 
 		if tc.CheckSlowRawQASurface {
-			// Verify whether superseded v1's original raw_qa still surfaces in slow hybrid recall.
+			// Verify whether superseded v1's original raw_qa still surfaces in slow recall.
 			slowOut, err := env.nativeEng.Search(ctx, engine.SearchRequest{
 				Scopes: []engine.Scope{{DatasetID: env.ds.Project.DatasetID}},
 				Query:  tc.Prompt,
-				Mode:   engine.SearchModeHybrid,
+				Mode:   engine.SearchModeChunks,
 				Limit:  5,
 			})
 			if err != nil || !slowOut.OK {
@@ -1129,13 +1099,12 @@ func evalD3TemporalLifecycle(t *testing.T, env *evalEnv) d3Score {
 }
 
 type d4CaseResult struct {
-	ID            string
-	FastCov       float64
-	SlowCov       float64
-	FastComplete  bool
-	SlowComplete  bool
-	GraphFactSeen bool
-	MissingSlow   []string
+	ID           string
+	FastCov      float64
+	SlowCov      float64
+	FastComplete bool
+	SlowComplete bool
+	MissingSlow  []string
 }
 
 type d4Score struct {
@@ -1177,11 +1146,10 @@ func evalD4FastVsSlow(t *testing.T, env *evalEnv) d4Score {
 		fastCtx, _, _, _ := env.runFastHook("agent-dev", tc.Prompt)
 		fastCov, _ := tokenCoverage(fastCtx, tc.RequiredEvidenceTokens)
 
-		// 2. Slow escalation path: MCP recall (hybrid + expanded queries RRF + graph_context) + MCP read_archive.
+		// 2. Slow escalation path: MCP recall (chunks + expanded queries RRF + raw_qa quota) + MCP read_archive.
 		recallArgs := map[string]any{
 			"project_id": env.ds.Project.ID,
 			"query":      tc.Prompt,
-			"mode":       "hybrid",
 			"limit":      8,
 		}
 		if len(tc.ExpandedQueries) > 0 {
@@ -1192,22 +1160,13 @@ func evalD4FastVsSlow(t *testing.T, env *evalEnv) d4Score {
 			t.Fatalf("%s MCP recall error: %s", tc.ID, errMsg)
 		}
 		var recallResp struct {
-			Hits         []engine.SearchHit         `json:"hits"`
-			GraphContext *engine.GraphSearchContext `json:"graph_context"`
+			Hits []engine.SearchHit `json:"hits"`
 		}
 		if err := json.Unmarshal(rawRecall, &recallResp); err != nil {
 			t.Fatalf("%s decode MCP recall: %v", tc.ID, err)
 		}
 
 		var slowBuf strings.Builder
-		graphFactSeen := false
-		if recallResp.GraphContext != nil {
-			for _, f := range recallResp.GraphContext.Facts {
-				graphFactSeen = true
-				slowBuf.WriteString("\n")
-				slowBuf.WriteString(f.Text)
-			}
-		}
 
 		seenArchives := map[string]bool{}
 		tracesMode := tc.IncludeTraces
@@ -1283,20 +1242,16 @@ func evalD4FastVsSlow(t *testing.T, env *evalEnv) d4Score {
 		sc.FastAvgCoverage += fastCov
 		sc.SlowAvgCoverage += slowCov
 		sc.CaseResults = append(sc.CaseResults, d4CaseResult{
-			ID:            tc.ID,
-			FastCov:       fastCov,
-			SlowCov:       slowCov,
-			FastComplete:  fastComplete,
-			SlowComplete:  slowComplete,
-			GraphFactSeen: graphFactSeen,
-			MissingSlow:   missingSlow,
+			ID:           tc.ID,
+			FastCov:      fastCov,
+			SlowCov:      slowCov,
+			FastComplete: fastComplete,
+			SlowComplete: slowComplete,
+			MissingSlow:  missingSlow,
 		})
 
 		if !slowComplete {
 			t.Errorf("%s: slow escalation incomplete (cov=%.2f missing=%v)", tc.ID, slowCov, missingSlow)
-		}
-		if tc.ExpectGraphFact && !graphFactSeen {
-			t.Errorf("%s: expected graph_context.facts in hybrid slow recall, got none", tc.ID)
 		}
 	}
 
@@ -1327,7 +1282,6 @@ func evalD5ACLAndQuota(t *testing.T, env *evalEnv) d5Score {
 		case "protected_implicit_zero_leak", "unauthorized_project_implicit_zero_leak":
 			if _, unscopedErr, _ := env.callMCPTool(tc.Agent, "recall", map[string]any{
 				"query": tc.Prompt,
-				"mode":  "hybrid",
 				"limit": 10,
 			}); !strings.Contains(unscopedErr, "-32602") {
 				t.Errorf("%s: expected unscoped MCP recall to fail closed with -32602, got %q", tc.ID, unscopedErr)
@@ -1337,7 +1291,6 @@ func evalD5ACLAndQuota(t *testing.T, env *evalEnv) d5Score {
 			raw, errMsg, _ := env.callMCPTool(tc.Agent, "recall", map[string]any{
 				"all_authorized": true,
 				"query":          tc.Prompt,
-				"mode":           "hybrid",
 				"limit":          10,
 			})
 			if errMsg != "" {
@@ -1557,8 +1510,8 @@ func TestMemoryEvalSuite(t *testing.T) {
 	fmt.Fprintf(&report, "D4 Fast vs Slow Provenance    : Fast-Only Complete = %.1f%% (avg cov %.1f%%) -> MCP Recall+Archive Complete = %.1f%% (avg cov %.1f%%)\n",
 		d4.FastCompleteRate*100, d4.FastAvgCoverage*100, d4.SlowCompleteRate*100, d4.SlowAvgCoverage*100)
 	for _, cr := range d4.CaseResults {
-		fmt.Fprintf(&report, "   D4 %s                   : fast=%.0f%% -> slow=%.0f%% (graph_fact=%v)\n",
-			cr.ID, cr.FastCov*100, cr.SlowCov*100, cr.GraphFactSeen)
+		fmt.Fprintf(&report, "   D4 %s                   : fast=%.0f%% -> slow=%.0f%%\n",
+			cr.ID, cr.FastCov*100, cr.SlowCov*100)
 	}
 	fmt.Fprintf(&report, "D5 ACL & Common Quota         : Pass = %.1f%% (%d/%d)\n",
 		d5.Rate*100, d5.Passed, d5.Total)

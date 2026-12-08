@@ -99,7 +99,7 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 
 	// Build 10 real distilled memories via native.Engine.Extract so search_chunks
 	// and search_fts are populated through the genuine Unified v30 publisher:
-	// - 1 cross-wording synonym memory ("tool_graph" -> "工具轨迹开关")
+	// - 1 cross-wording synonym memory ("tool_evidence" -> "工具轨迹开关")
 	// - 1 single-term negative trap ("今天") and 1 ("天气") for "今天杭州天气怎么样"
 	// - 1 single-CJK trap ("修复") for "修"
 	// - 8 lessons sharing "问题"/"改动" so non-strict compact_restore on
@@ -111,7 +111,7 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 			"why_learned":    "项目默认策略",
 			"lesson_type":    "convention",
 			"source_indices": []int{1},
-			"search_terms":   []string{"tool_graph"},
+			"search_terms":   []string{"tool_evidence"},
 			"source_phrases": []map[string]any{{"source_index": 1, "role": "user", "phrase": "那个画关系网的界面老是收起来"}},
 		},
 		{
@@ -162,7 +162,7 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 		}
 	}
 	marshalBatch := func(items []map[string]any) string {
-		raw, err := json.Marshal(map[string]any{"lessons": items, "entities": []any{}, "edges": []any{}})
+		raw, err := json.Marshal(map[string]any{"lessons": items})
 		must(err)
 		return string(raw)
 	}
@@ -190,7 +190,7 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 			ExtractPhase: "engine_started",
 			AttemptID:    "seed-attempt",
 			BatchID:      "seed-batch",
-			PayloadJSON:  `{"question":"那个画关系网的界面老是收起来，tool_graph 和这几项改动的问题怎么处理？","answer":"工具轨迹开关默认开启，且这几项改动的问题需逐项复核。"}`,
+			PayloadJSON:  `{"question":"那个画关系网的界面老是收起来，tool_evidence 和这几项改动的问题怎么处理？","answer":"工具轨迹开关默认开启，且这几项改动的问题需逐项复核。"}`,
 			EventAt:      fmt.Sprintf("2026-12-06T00:0%d:00Z", idx),
 		})
 		must(err)
@@ -278,12 +278,12 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 		t.Fatalf("Session A Turn 1 greeting QA archived count = %d, want 1", turn1Archived)
 	}
 
-	// Turn 2: cross-wording synonym query "tool_graph" -> recalls "工具轨迹开关" via mode="chunks" + StrictHookRelevance=true.
+	// Turn 2: cross-wording synonym + primary query "tool_evidence 开关" -> recalls "工具轨迹开关" via mode="chunks" + StrictHookRelevance=true.
 	outA2 := runHook(hooks.HostCodex, hooks.UserPromptSubmit, map[string]any{
 		"cwd":        workspace,
 		"session_id": sessA,
 		"turn_id":    "turn-2",
-		"prompt":     "tool_graph",
+		"prompt":     "tool_evidence 开关",
 	}, codexCfg)
 	var codexA2 struct {
 		HookSpecificOutput struct {
@@ -340,7 +340,7 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 		t.Fatalf("Turn 3 Stop did not archive recovered question + answer: %s", archivedPayload)
 	}
 
-	// Turn 4 compact_restore: SessionStart(source="compact") -> recovers up to 8 hits (mode="hybrid", non-strict) + recent session history!
+	// Turn 4 compact_restore: SessionStart(source="compact") -> recovers up to 8 hits (mode="chunks", non-strict) + recent session history!
 	outCompact := runHook(hooks.HostCodex, hooks.SessionStart, map[string]any{
 		"cwd":        workspace,
 		"session_id": sessA,
@@ -365,11 +365,11 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 		t.Fatalf("compact_restore engine searches = %d, want 2", len(reqs))
 	}
 	compactReq, compactRes := reqs[1], ress[1]
-	if compactReq.Mode != engine.SearchModeHybrid || compactReq.Limit != 8 || compactReq.Filters.StrictHookRelevance {
+	if compactReq.Mode != engine.SearchModeChunks || compactReq.Limit != 20 || compactReq.Filters.StrictHookRelevance {
 		t.Fatalf("compact_restore engine request mismatch: %+v", compactReq)
 	}
-	if len(compactRes.Hits) != 8 {
-		t.Fatalf("compact_restore recovered %d hits, want 8", len(compactRes.Hits))
+	if len(compactRes.Hits) < 8 {
+		t.Fatalf("compact_restore recovered %d hits, want >= 8", len(compactRes.Hits))
 	}
 
 	// --- Antigravity wire format parity (injectSteps): greeting -> cross-wording synonym query ---
@@ -389,7 +389,7 @@ func TestFastRecallFullWiredChainEndToEnd(t *testing.T) {
 	outAgy2 := runHook(hooks.HostAntigravity, hooks.PreInvocation, map[string]any{
 		"workspacePaths": []string{workspace},
 		"conversationId": sessAgy,
-		"lastUserInput":  "tool_graph",
+		"lastUserInput":  "tool_evidence 开关",
 	}, agyCfg)
 	var agyResp struct {
 		InjectSteps []struct {

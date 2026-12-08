@@ -215,7 +215,7 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 	if !unified {
 		t.Fatal("daemon probe did not recognize v30")
 	}
-	check(store.UpsertProject(ctx, domain.Project{ID: "p", DatasetID: "d", Name: "Project", AutoCapture: true, ToolGraphJSON: `{"enabled":true}`}, 0))
+	check(store.UpsertProject(ctx, domain.Project{ID: "p", DatasetID: "d", Name: "Project", AutoCapture: true, ToolEvidenceJSON: `{"enabled":true}`}, 0))
 	check(store.WriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO agents(id,kind,name,principal_id,created_at,updated_at) VALUES('agent','codex','Agent','principal','','')`)
 		if err != nil {
@@ -265,7 +265,7 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 			check(json.Unmarshal(response.Body.Bytes(), out))
 		}
 	}
-	for _, path := range []string{"/api/overview/bootstrap", "/api/projects", "/api/projects/p", "/api/projects/p/graph",
+	for _, path := range []string{"/api/overview/bootstrap", "/api/projects", "/api/projects/p",
 		"/api/capabilities", "/api/runtime/monitor", "/api/agents"} {
 		request("GET", path, management, nil, 200, nil)
 	}
@@ -368,7 +368,7 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 			EventID string             `json:"event_id"`
 			Hits    []engine.SearchHit `json:"hits"`
 		}
-		request("POST", "/recall", agent, map[string]any{"project_id": "p", "query": "commit barrier", "channel": channel}, 200, &recall)
+		request("POST", "/recall", agent, map[string]any{"project_id": "p", "query": "Atomic publication commit barrier", "channel": channel}, 200, &recall)
 		if recall.EventID == "" || len(recall.Hits) != 1 || recall.Hits[0].DocumentID != firstID || recall.Hits[0].Score <= 1 {
 			t.Fatalf("%s recall did not return the committed BM25 hit", channel)
 		}
@@ -462,8 +462,8 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 type unifiedGatewayCompleter struct{ unifiedIntegrationCompleter }
 
 func (c unifiedGatewayCompleter) Complete(ctx context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
-	if slices.Equal(req.JSONSchema, native.GraphExtractionSchema) {
-		return native.CompletionResponse{Content: `{"entities":[],"edges":[]}`, ModelDigest: req.ExpectedModelDigest}, nil
+	if req.SchemaName == "DocumentDistill" {
+		return native.CompletionResponse{Content: `{"lessons":[]}`, ModelDigest: req.ExpectedModelDigest}, nil
 	}
 	return c.unifiedIntegrationCompleter.Complete(ctx, req)
 }

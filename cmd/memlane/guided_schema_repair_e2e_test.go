@@ -170,11 +170,9 @@ func runFakePiGuidedRepairHelper(args []string) int {
 				"search_terms":   "a,b",
 				"source_phrases": []map[string]any{{"source_index": 1, "role": "assistant", "phrase": "自动修复入库"}},
 			}},
-			"entities": []map[string]any{},
-			"edges":    []map[string]any{},
 		}
 	} else {
-		// Attempt 1: valid JSON matching CodingDistillAndGraphSchema (including wire enums).
+		// Attempt 1: valid JSON matching CodingDistillSchema (including wire enums).
 		responsePayload = map[string]any{
 			"lessons": []map[string]any{{
 				"title":          "Schema 自动修复回归验证记忆",
@@ -186,8 +184,6 @@ func runFakePiGuidedRepairHelper(args []string) int {
 				"search_terms":   []string{"a", "b"},
 				"source_phrases": []map[string]any{{"source_index": 1, "role": "assistant", "phrase": "自动修复入库"}},
 			}},
-			"entities": []map[string]any{},
-			"edges":    []map[string]any{},
 		}
 	}
 	payloadBytes, _ := json.Marshal(responsePayload)

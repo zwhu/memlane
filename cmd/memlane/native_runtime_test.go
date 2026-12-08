@@ -221,8 +221,8 @@ func TestNativeGatewayStack(t *testing.T) {
 	if codeSearch, ok := caps["code_search"].(bool); ok && codeSearch {
 		t.Fatalf("capabilities.code_search = %#v (present=%v), want false", caps["code_search"], ok)
 	}
-	if caps["tool_graph"] != true || caps["file_sync"] != false ||
-		!reflect.DeepEqual(caps["search_modes"], []any{"chunks", "hybrid", "graph"}) {
+	if _, hasToolGraph := caps["tool_graph"]; hasToolGraph || caps["file_sync"] != false ||
+		!reflect.DeepEqual(caps["search_modes"], []any{"chunks"}) {
 		t.Fatalf("capabilities = %v", caps)
 	}
 	monitor := nativeHandlerRequest(t, handler, "GET", "/api/runtime/monitor", "", 200)
@@ -235,34 +235,26 @@ func TestNativeGatewayStack(t *testing.T) {
 	require(t, store.ConnectAgent(ctx, domain.Agent{ID: "agent", Kind: "codex", Name: "Agent"}))
 	maintain := domain.AccessMaintain
 	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "native-project", AgentID: "agent", Access: &maintain, Capture: new(true), AutoProcess: new(true)}, 0))
-	const legacyPayload = `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`
-	legacy, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
-		ProjectID: "native-project", DatasetID: "native-dataset", MessageID: "legacy", AgentID: "agent", SessionID: "legacy-session",
-		Kind: "capture_trace", PayloadJSON: legacyPayload,
+	docItem, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
+		ProjectID: "native-project", DatasetID: "native-dataset", MessageID: "doc-paused", AgentID: "agent", SessionID: "paused-session",
+		Kind: "document", PayloadJSON: `{"content":"Document waiting for model configuration"}`,
 	})
 	require(t, err)
-	_, err = store.Writer().ExecContext(ctx, `UPDATE messages SET archive_state='available', native_idem_key=task_id WHERE task_id=?`, legacy.ID)
-	require(t, err)
-	// First pass delivers the trace into the archive; extraction pauses while no model is configured.
+	// First pass delivers the document into the archive; extraction pauses while no active generation profile is configured.
 	_, err = stack.Gateway.Inbox().ProcessOnce(ctx)
 	require(t, err)
 	worked, err := stack.Gateway.Inbox().ProcessOnce(ctx)
 	require(t, err)
-	item, err := store.GetInboxItem(ctx, legacy.ID)
+	item, err := store.GetInboxItem(ctx, docItem.ID)
 	require(t, err)
 	if worked || item.Status != "pending" || item.LastError != "" {
-		t.Fatalf("legacy tool graph with no active model: worked=%v item=%+v", worked, item)
+		t.Fatalf("document with no active model: worked=%v item=%+v", worked, item)
 	}
 
 	testGatewayRequest(t, handler, "POST", "/api/projects/native-project/code-index", nativeTestManagement, "{}", 404)
-	preview := nativeHandlerRequest(t, handler, "GET", "/api/projects/native-project/tool-graph/preview", "", 200)
-	if preview["supported"] != true {
-		t.Fatalf("preview = %v", preview)
-	}
-	out := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/tool-graph", "{}", 400)
-	if out["error"] != "invalid_tool_graph_request" {
-		t.Fatalf("tool graph = %v", out)
-	}
+	testGatewayRequest(t, handler, "GET", "/api/projects/native-project/tool-graph/preview", nativeTestManagement, "", 404)
+	testGatewayRequest(t, handler, "POST", "/api/projects/native-project/tool-graph", nativeTestManagement, "{}", 404)
+	testGatewayRequest(t, handler, "GET", "/api/graph?project_id=native-project", nativeTestManagement, "", 404)
 
 	applied, err := eng.ApplyModel(ctx, engine.ApplyModelRequest{OperationID: "native-test-apply",
 		GenerationConfig: map[string]any{"mode": "agent_bridge", "model": "test-model"}})
@@ -716,7 +708,7 @@ func (nativeTimeline2Completer) Complete(_ context.Context, req native.Completio
 		return native.CompletionResponse{}, errors.New("target model configuration was not hydrated")
 	}
 	return native.CompletionResponse{
-		Content:     `{"lessons":[],"entities":[],"edges":[]}`,
+		Content:     `{"lessons":[]}`,
 		ModelDigest: req.ExpectedModelDigest,
 	}, nil
 }
@@ -1094,18 +1086,12 @@ func mockSessionSourceIndices(req native.CompletionRequest) ([]byte, error) {
 }
 
 func (c *splitSchemaInboxCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
-	switch req.SchemaName {
-	case "ConflictReview":
-		return native.CompletionResponse{Content: `{"reviewed_entity_ids":[],"supersessions":[]}`}, nil
-	}
 	c.mu.Lock()
 	c.schemas = append(c.schemas, req.SchemaName)
 	statement := c.statement
 	c.mu.Unlock()
 	switch req.SchemaName {
-	case "CodingDistillAndGraph":
-		return native.CompletionResponse{}, &engine.EngineError{Code: "codex_schema_unsupported"}
-	case "CodingDistillOnly":
+	case "CodingDistill":
 		indices, err := mockSessionSourceIndices(req)
 		if err != nil {
 			return native.CompletionResponse{}, err
@@ -1113,14 +1099,12 @@ func (c *splitSchemaInboxCompleter) Complete(_ context.Context, req native.Compl
 		return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Storage rule","statement":%q,"why_learned":"Confirmed","lesson_type":"convention","state_key":"","source_indices":%s,"source_phrases":[]}]}`, statement, indices)}, nil
 	case "LessonAdjudication":
 		return native.CompletionResponse{Content: `{"decisions":[]}`}, nil
-	case "GraphExtraction":
-		return native.CompletionResponse{Content: `{"entities":[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}],"edges":[{"lesson_index":0,"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]}`}, nil
 	default:
 		return native.CompletionResponse{}, fmt.Errorf("unexpected schema %q", req.SchemaName)
 	}
 }
 
-func TestNativeInboxSplitSchemaDiscoverySucceedsWithoutFailedState(t *testing.T) {
+func TestNativeInboxDistillAndAdjudicationSucceedsWithoutFailedState(t *testing.T) {
 	ctx := t.Context()
 	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "gateway.sqlite3"))
 	require(t, err)
@@ -1139,8 +1123,8 @@ func TestNativeInboxSplitSchemaDiscoverySucceedsWithoutFailedState(t *testing.T)
 	require(t, err)
 	t.Cleanup(func() { require(t, e.Close()) })
 	for i, want := range [][]string{
-		{"CodingDistillAndGraph", "CodingDistillOnly", "GraphExtraction"},
-		{"CodingDistillOnly", "LessonAdjudication", "GraphExtraction"},
+		{"CodingDistill"},
+		{"CodingDistill", "LessonAdjudication"},
 	} {
 		t.Run(fmt.Sprintf("capture-%d", i+1), func(t *testing.T) {
 			ctx := t.Context()
@@ -1176,11 +1160,6 @@ func TestNativeInboxSplitSchemaDiscoverySucceedsWithoutFailedState(t *testing.T)
 			require(t, store.Reader().QueryRowContext(ctx, "SELECT count(*) FROM memories WHERE dataset_id='ds' AND kind='memory' AND session_id=?", session).Scan(&documents))
 			if documents != 1 {
 				t.Fatalf("published memories = %d", documents)
-			}
-			graph, err := e.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: "ds"}})
-			require(t, err)
-			if !slices.ContainsFunc(graph.Edges, func(edge engine.GraphEdge) bool { return edge.Relationship == "uses" }) {
-				t.Fatal(graph)
 			}
 		})
 	}

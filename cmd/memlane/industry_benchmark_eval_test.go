@@ -500,29 +500,12 @@ func (c *deterministicBenchCompleter) Complete(_ context.Context, req native.Com
 	c.mu.Unlock()
 
 	lessons := make([]map[string]any, 0, len(candidates))
-	entities := make([]map[string]any, 0)
-	edges := make([]map[string]any, 0)
-	seenEntity := map[string]bool{}
-	addEntity := func(name, kind string) {
-		key := strings.ToLower(strings.TrimSpace(name)) + "|" + kind
-		if strings.TrimSpace(name) == "" || seenEntity[key] {
-			return
-		}
-		seenEntity[key] = true
-		entities = append(entities, map[string]any{
-			"name":        name,
-			"entity_type": kind,
-			"summary":     name,
-			"aliases":     []string{},
-		})
-	}
 
 	for _, cand := range candidates {
 		idxs := indexByQuestion[cand.MatchQuestion]
 		if len(idxs) == 0 {
 			continue
 		}
-		lessonIdx := len(lessons)
 		lType := cmp.Or(cand.LessonType, "convention")
 		lessons = append(lessons, map[string]any{
 			"title":          cand.Title,
@@ -533,54 +516,10 @@ func (c *deterministicBenchCompleter) Complete(_ context.Context, req native.Com
 			"source_indices": []int{idxs[0]},
 			"search_terms":   cand.SearchTerms,
 		})
-
-		if hub := strings.TrimSpace(cand.HubEntity); hub != "" {
-			addEntity(hub, "person")
-			for _, dst := range cand.TopicEntities {
-				dst = strings.TrimSpace(dst)
-				if dst == "" || strings.EqualFold(dst, hub) {
-					continue
-				}
-				addEntity(dst, "concept")
-				edges = append(edges, map[string]any{
-					"lesson_index": lessonIdx,
-					"src_name":     hub,
-					"src_type":     "person",
-					"dst_name":     dst,
-					"dst_type":     "concept",
-					"rel":          "discussed",
-					"fact_text":    cand.Statement,
-				})
-			}
-			continue
-		}
-
-		// Connect specific concept pairs (aligns with coding_distill_and_graph.txt:
-		// avoid attaching every memory to a generic User/Speaker super-hub).
-		for i := 0; i+1 < len(cand.TopicEntities); i++ {
-			src := strings.TrimSpace(cand.TopicEntities[i])
-			dst := strings.TrimSpace(cand.TopicEntities[i+1])
-			if src == "" || dst == "" || strings.EqualFold(src, dst) {
-				continue
-			}
-			addEntity(src, "concept")
-			addEntity(dst, "concept")
-			edges = append(edges, map[string]any{
-				"lesson_index": lessonIdx,
-				"src_name":     src,
-				"src_type":     "concept",
-				"dst_name":     dst,
-				"dst_type":     "concept",
-				"rel":          "related_to",
-				"fact_text":    cand.Statement,
-			})
-		}
 	}
 
 	payload, err := json.Marshal(map[string]any{
-		"lessons":  lessons,
-		"entities": entities,
-		"edges":    edges,
+		"lessons": lessons,
 	})
 	if err != nil {
 		return native.CompletionResponse{}, err
@@ -1407,13 +1346,7 @@ func runLoCoMoBenchmark(t *testing.T, samples []locomoSample) locomoEvalReport {
 			recordErr(err)
 			return
 		}
-		gp, err := c.eng.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: c.ds}})
-		if err != nil {
-			recordErr(err)
-			return
-		}
 		c.distilledCount = len(ext.TouchedDocIDs)
-		c.edgeCount = len(gp.Edges)
 	})
 	if buildErr != nil {
 		t.Fatalf("distill LoCoMo stores: %v", buildErr)
@@ -1441,7 +1374,7 @@ func runLoCoMoBenchmark(t *testing.T, samples []locomoSample) locomoEvalReport {
 			}
 			t1 := time.Now()
 			_, err = recall.Execute(ctx, recall.SearchOptions{
-				Engine: c.eng, Scopes: c.scopes, Query: qa.Question, Mode: engine.SearchModeHybrid, Limit: 10,
+				Engine: c.eng, Scopes: c.scopes, Query: qa.Question, Mode: engine.SearchModeChunks, Limit: 10,
 			})
 			seqLatHybrid = append(seqLatHybrid, float64(time.Since(t1).Microseconds()))
 			if err != nil {
@@ -1594,7 +1527,7 @@ func runLoCoMoBenchmark(t *testing.T, samples []locomoSample) locomoEvalReport {
 			t1 := time.Now()
 			resHybrid, err := recall.Execute(ctx, recall.SearchOptions{
 				Engine: c.eng, Scopes: c.scopes, Query: qa.Question,
-				Mode: engine.SearchModeHybrid, Limit: 10, StrictHookRelevance: false,
+				Mode: engine.SearchModeChunks, Limit: 10, StrictHookRelevance: false,
 			})
 			dHybrid := time.Since(t1)
 			if err != nil {
@@ -2079,7 +2012,7 @@ func runLongMemEvalBenchmark(t *testing.T, items []longMemEvalItem, sessions []l
 		}
 		t1 := time.Now()
 		_, err = recall.Execute(ctx, recall.SearchOptions{
-			Engine: b50.eng, Scopes: b50.scopes, Query: it.Question, Mode: engine.SearchModeHybrid, Limit: 10,
+			Engine: b50.eng, Scopes: b50.scopes, Query: it.Question, Mode: engine.SearchModeChunks, Limit: 10,
 		})
 		seqLat50h = append(seqLat50h, float64(time.Since(t1).Microseconds()))
 		if err != nil {
@@ -2095,7 +2028,7 @@ func runLongMemEvalBenchmark(t *testing.T, items []longMemEvalItem, sessions []l
 		}
 		t3 := time.Now()
 		_, err = recall.Execute(ctx, recall.SearchOptions{
-			Engine: b100.eng, Scopes: b100.scopes, Query: it.Question, Mode: engine.SearchModeHybrid, Limit: 10,
+			Engine: b100.eng, Scopes: b100.scopes, Query: it.Question, Mode: engine.SearchModeChunks, Limit: 10,
 		})
 		seqLat100h = append(seqLat100h, float64(time.Since(t3).Microseconds()))
 		if err != nil {
@@ -2294,7 +2227,7 @@ func runLongMemEvalBenchmark(t *testing.T, items []longMemEvalItem, sessions []l
 			t50h := time.Now()
 			res50h, err50h := recall.Execute(ctx, recall.SearchOptions{
 				Engine: b50.eng, Scopes: b50.scopes, Query: it.Question,
-				Mode: engine.SearchModeHybrid, Limit: 10, StrictHookRelevance: false,
+				Mode: engine.SearchModeChunks, Limit: 10, StrictHookRelevance: false,
 			})
 			d50h := time.Since(t50h)
 
@@ -2354,7 +2287,7 @@ func runLongMemEvalBenchmark(t *testing.T, items []longMemEvalItem, sessions []l
 			t100h := time.Now()
 			res100h, err := recall.Execute(ctx, recall.SearchOptions{
 				Engine: b100.eng, Scopes: b100.scopes, Query: it.Question,
-				Mode: engine.SearchModeHybrid, Limit: 10, StrictHookRelevance: false,
+				Mode: engine.SearchModeChunks, Limit: 10, StrictHookRelevance: false,
 			})
 			d100h := time.Since(t100h)
 			if err != nil {
@@ -2690,7 +2623,7 @@ func runKnowledgeUpdateLifecycleAblation(t *testing.T, items []longMemEvalItem, 
 				}
 				resAll, err := recall.Execute(ctx, recall.SearchOptions{
 					Engine: eng, Scopes: scopes, Query: it.Question,
-					Mode: engine.SearchModeHybrid, Kind: "", Limit: 5,
+					Mode: engine.SearchModeChunks, Kind: "", Limit: 5,
 				})
 				if err != nil {
 					outs[vIdx].err = err
@@ -2945,9 +2878,8 @@ func TestIndustryBenchmarkHarnessSelfCheck(t *testing.T) {
 		t.Fatalf("denominator split mismatch: pos=%d adv=%d skip=%d",
 			locomoRep.PositiveQACount, locomoRep.AdversarialQACount, locomoRep.SkippedEmptyEvidence)
 	}
-	if locomoRep.DistilledMemories != 3 || locomoRep.GraphEdges == 0 {
-		t.Fatalf("expected 3 distilled memories and >0 concept graph edges, got mem=%d edges=%d",
-			locomoRep.DistilledMemories, locomoRep.GraphEdges)
+	if locomoRep.DistilledMemories != 3 {
+		t.Fatalf("expected 3 distilled memories, got mem=%d", locomoRep.DistilledMemories)
 	}
 	if locomoRep.GroupBHookLenient.FalsePositiveInjectRate != 1.0 || math.Abs(locomoRep.GroupBHookStrict.AbstentionRate-0.5) > 1e-9 {
 		t.Fatalf("strict hook abstention control failed: lenient=%+v strict=%+v",

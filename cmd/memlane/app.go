@@ -474,7 +474,6 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 	})
 	win.OnBlur(func() { win.Update(func() { desktop.SetWindowActive(false) }) })
 	win.OnHide(func() { win.Update(func() { desktop.SetWindowHidden(true) }) })
-	desktop.BindGraphWindow(win)
 	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
 		{Role: mygo.RoleAppMenu},
 		{Label: "文件", Submenu: []*mygo.MenuItem{

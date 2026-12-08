@@ -100,13 +100,6 @@ func TestLivePiRealNetworkDropAndAutoRecoveryProof(t *testing.T) {
 					"search_terms":   []string{"pi_connection_failed", "retry_backoff"},
 					"source_phrases": []map[string]any{{"source_index": 1, "role": "assistant", "phrase": "retry_backoff"}},
 				}},
-				"entities": []map[string]any{{
-					"name":        "pi 桥接重试",
-					"entity_type": "component",
-					"summary":     "处理 pi 断网与瞬态故障的退避重试机制",
-					"aliases":     []string{"pi_connection_failed"},
-				}},
-				"edges": []map[string]any{},
 			}
 			jsonText, _ := json.Marshal(payload)
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -147,7 +140,7 @@ func TestLivePiRealNetworkDropAndAutoRecoveryProof(t *testing.T) {
 	_ = closedLn.Close()
 
 	var schemaMap map[string]any
-	must(json.Unmarshal(native.CodingDistillAndGraphSchema, &schemaMap))
+	must(json.Unmarshal(native.CodingDistillSchema, &schemaMap))
 	// Ensure strict required fields for transport schema.
 	runDirectPi := func(authHome string) (*bridge.BridgeError, string) {
 		req := &bridge.ParsedRequest{
@@ -167,7 +160,7 @@ func TestLivePiRealNetworkDropAndAutoRecoveryProof(t *testing.T) {
 			Defaults:          &agents.ModelDefaults{Model: "deepseek-flash", Provider: "deepseek", Source: agents.ExplicitModelSource},
 			WorkspaceRoot:     t.TempDir(),
 			SchemaEventPrefix: "memlane_proof",
-			SchemaName:        "CodingDistillAndGraph",
+			SchemaName:        "CodingDistill",
 			IdleTimeout:       20 * time.Second,
 			TurnTimeout:       30 * time.Second,
 			OnTrace:           func(ev bridge.TraceEvent) { traced = append(traced, ev) },

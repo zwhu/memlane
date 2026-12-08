@@ -24,7 +24,7 @@ func (c unifiedIntegrationCompleter) Complete(_ context.Context, req native.Comp
 		}, nil
 	}
 	return native.CompletionResponse{
-		Content:     `{"lessons":[{"title":"Storage","statement":"Atomic publication","why_learned":"Observed rollback","lesson_type":"convention","source_indices":[1],"search_terms":["commit barrier"]}],"entities":[],"edges":[]}`,
+		Content:     `{"lessons":[{"title":"Storage","statement":"Atomic publication","why_learned":"Observed rollback","lesson_type":"convention","source_indices":[1],"search_terms":["commit barrier"]}]}`,
 		ModelDigest: req.ExpectedModelDigest,
 	}, c()
 }

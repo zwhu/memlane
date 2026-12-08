@@ -132,7 +132,7 @@ func TestHookSessionStartRuntimeFallback(t *testing.T) {
 	}
 	select {
 	case got := <-requests:
-		if got["purpose"] != "compact_restore" || got["mode"] != "hybrid" {
+		if got["purpose"] != "compact_restore" || got["mode"] != "chunks" {
 			t.Fatalf("unexpected recall body: %+v", got)
 		}
 	default:
@@ -324,10 +324,6 @@ func (s *stubMCPEngine) DeleteItem(context.Context, engine.Scope, string) error 
 	return nil
 }
 
-func (s *stubMCPEngine) Graph(context.Context, engine.GraphRequest) (engine.GraphPayload, error) {
-	return engine.GraphPayload{}, nil
-}
-
 func TestMCPStdioBridgeEndToEnd(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	t.Setenv("MEMLANE_GATEWAY_URL", "")
@@ -396,7 +392,7 @@ func TestMCPStdioBridgeEndToEnd(t *testing.T) {
 		t.Fatalf("expected non-empty tools list: %+v", toolsResult)
 	}
 	recallText, _ := json.Marshal(byID[3]["result"])
-	if !strings.Contains(string(recallText), "MCP Bridge Note") || eng.lastReq.Mode != engine.SearchModeHybrid {
+	if !strings.Contains(string(recallText), "MCP Bridge Note") || eng.lastReq.Mode != engine.SearchModeChunks {
 		t.Fatalf("unexpected recall response=%s lastReq=%+v", recallText, eng.lastReq)
 	}
 	unscopedErr, _ := byID[4]["error"].(map[string]any)
