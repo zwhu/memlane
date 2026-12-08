@@ -43,6 +43,62 @@ func TestUnifiedGatewayWorkBackoff(t *testing.T) {
 	}
 }
 
+func TestRetryResetsExtractAttempts(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+	must(t, s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `INSERT INTO projects(id,dataset_id,name,kind,status,created_at,updated_at)
+			VALUES('p','d','P','project','active','','');
+			INSERT INTO messages(task_id,entry_id,dataset_id,project_id,session_id,kind,capture_phase,extract_phase,
+				extract_batch_id,extract_attempt_id,payload_json,meta_json,event_at,updated_at)
+			VALUES
+				(NULL,'e-batch','d','p','s-batch','capture_qa','saved','failed_permanent',
+					'batch-1','att-1','{}','{"extract_attempts":3,"extract_error_code":"pi_connection_failed","extract_error":"pi_connection_failed","extract_error_at":"2026-12-08T00:59:16Z"}','',''),
+				('task-doc','e-doc','d','p','s-doc','document','saved','failed_permanent',
+					'','att-2','{}','{"extract_attempts":3,"extract_error_code":"pi_connection_failed","extract_error":"pi_connection_failed","extract_error_at":"2026-12-08T00:59:16Z"}','','')`)
+	}))
+
+	// 1. Manual batch retry clears extract_attempts so a subsequent transient error
+	// (such as pi_sleep_interrupted) gets a fresh retry_backoff budget.
+	must(t, s.RetryGatewayExtractionBatch(ctx, "batch-1"))
+	var rowID int64
+	var phase, errCode string
+	var tries int
+	must(t, s.Reader().QueryRowContext(ctx, `SELECT row_id,extract_phase,coalesce(json_extract(meta_json,'$.extract_error_code'),''),
+		coalesce(json_extract(meta_json,'$.extract_attempts'),0) FROM messages WHERE extract_batch_id='batch-1'`).Scan(&rowID, &phase, &errCode, &tries))
+	if phase != "queued" || errCode != "" || tries != 0 {
+		t.Fatalf("after RetryGatewayExtractionBatch = (phase=%q errCode=%q tries=%d), want (queued, \"\", 0)", phase, errCode, tries)
+	}
+	must(t, s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `UPDATE messages SET extract_phase='dispatched',extract_attempt_id='att-retry-1' WHERE row_id=?`, rowID)
+	}))
+	must(t, s.SettleGatewayExtraction(ctx, []UnifiedGatewayWork{{UnifiedMessageVersion: UnifiedMessageVersion{RowID: rowID}}}, "att-retry-1", "retry_backoff", "pi_sleep_interrupted", ""))
+	var ready string
+	must(t, s.Reader().QueryRowContext(ctx, `SELECT extract_phase,extract_ready_at,coalesce(json_extract(meta_json,'$.extract_attempts'),0)
+		FROM messages WHERE row_id=?`, rowID).Scan(&phase, &ready, &tries))
+	if phase != "retry_backoff" || ready == "" || tries != 1 {
+		t.Fatalf("after first transient failure post-retry = (phase=%q ready=%q tries=%d), want (retry_backoff, non-empty, 1)", phase, ready, tries)
+	}
+
+	// 2. Manual task retry (documents / inbox items) also clears extract_attempts and extract_error_code.
+	_, err := s.RetryInboxItem(ctx, "task-doc")
+	must(t, err)
+	must(t, s.Reader().QueryRowContext(ctx, `SELECT row_id,extract_phase,coalesce(json_extract(meta_json,'$.extract_error_code'),''),
+		coalesce(json_extract(meta_json,'$.extract_attempts'),0) FROM messages WHERE task_id='task-doc'`).Scan(&rowID, &phase, &errCode, &tries))
+	if phase != "queued" || errCode != "" || tries != 0 {
+		t.Fatalf("after RetryInboxItem = (phase=%q errCode=%q tries=%d), want (queued, \"\", 0)", phase, errCode, tries)
+	}
+	must(t, s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `UPDATE messages SET extract_phase='dispatched',extract_attempt_id='att-retry-2' WHERE row_id=?`, rowID)
+	}))
+	must(t, s.SettleGatewayExtraction(ctx, []UnifiedGatewayWork{{UnifiedMessageVersion: UnifiedMessageVersion{RowID: rowID}}}, "att-retry-2", "retry_backoff", "pi_sleep_interrupted", ""))
+	must(t, s.Reader().QueryRowContext(ctx, `SELECT extract_phase,extract_ready_at,coalesce(json_extract(meta_json,'$.extract_attempts'),0)
+		FROM messages WHERE row_id=?`, rowID).Scan(&phase, &ready, &tries))
+	if phase != "retry_backoff" || ready == "" || tries != 1 {
+		t.Fatalf("after first transient failure post-RetryInboxItem = (phase=%q ready=%q tries=%d), want (retry_backoff, non-empty, 1)", phase, ready, tries)
+	}
+}
+
 func TestUnifiedGatewayCrashRecovery(t *testing.T) {
 	s := openTestUnified(t)
 	ctx := t.Context()

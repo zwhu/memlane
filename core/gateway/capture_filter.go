@@ -93,7 +93,7 @@ func describeBridgeFailureCode(code string, hasReceipt bool) (inboxFailureDescri
 		return inboxFailureDescription{
 			code:       code,
 			summary:    bridgeExtractionSummary(code),
-			nextAction: "设备唤醒后将自动重试，也可点击「一键重试」。",
+			nextAction: "已超过自动重试次数，请点击「一键重试」。",
 		}, true
 	case "pi_timeout", "codex_timeout", "antigravity_timeout":
 		return inboxFailureDescription{

@@ -510,7 +510,7 @@ func (s *UnifiedStore) RetryGatewayExtractionBatch(ctx context.Context, batch st
 		}
 		now := NowUTCMicro()
 		return execRequired(ctx, tx, `UPDATE messages SET extract_phase='queued',extract_ready_at='',updated_at=?,
-      meta_json=json_set(json_remove(meta_json,'$.extract_error_code','$.extract_error','$.extract_error_at'),
+      meta_json=json_set(json_remove(meta_json,'$.extract_error_code','$.extract_error','$.extract_error_at','$.extract_attempts'),
         '$.queued_at',?,'$.trigger_reason','retry')
       WHERE extract_batch_id=? AND extract_attempt_id=? AND archive_state<>'deleted'
       AND extract_phase='failed_permanent' AND `+unifiedWorkKnown+` AND `+unifiedInboxActiveProject, now, now, batch, attempt)

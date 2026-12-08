@@ -219,7 +219,7 @@ func TestDescribeInboxFailureBridgeHostTimeoutAndSleepInterrupted(t *testing.T) 
 		timeoutSummary = "等待模型提炼响应超时"
 		timeoutAction  = "请稍后点击「一键重试」；若持续超时，请检查模型响应速度或网络状态。"
 		sleepSummary   = "提炼过程中设备休眠，连接已中断"
-		sleepAction    = "设备唤醒后将自动重试，也可点击「一键重试」。"
+		sleepAction    = "已超过自动重试次数，请点击「一键重试」。"
 	)
 	for _, hostCode := range []string{"pi_timeout", "codex_timeout", "antigravity_timeout"} {
 		for _, raw := range []string{

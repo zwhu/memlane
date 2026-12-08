@@ -4629,6 +4629,9 @@ func TestGatewayWireParityInboxBridgeTimeoutSleepAndSchemaDiagnostics(t *testing
 		if !strings.Contains(f.Summary, "休眠") {
 			t.Fatalf("pi_sleep_interrupted failure.Summary = %q, want summary mentioning 休眠", f.Summary)
 		}
+		if !strings.Contains(f.NextAction, "已超过自动重试次数") || !strings.Contains(f.NextAction, "一键重试") {
+			t.Fatalf("pi_sleep_interrupted failure.NextAction = %q, want exhausted-retry guidance", f.NextAction)
+		}
 	})
 
 	t.Run("pi_schema_failed_diagnostic_location", func(t *testing.T) {
