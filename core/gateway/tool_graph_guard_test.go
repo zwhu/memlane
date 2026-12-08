@@ -10,10 +10,8 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
-func TestToolGraphGuardRejectsDocumentIngestMode(t *testing.T) {
-	s, _, fake := testServer(t, func(cfg *Config) {
-		cfg.Engine = &previewCapableFakeEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
-	})
+func TestToolEvidenceGuardRejectsDocumentIngestMode(t *testing.T) {
+	s, _, fake := testServer(t, nil)
 	manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
 	out := agentRequest(t, s, "/ingest", `{"project_id":"p","kind":"document","extract_mode":"tool_graph","content":{"text":"bypass"}}`, http.StatusBadRequest)
 	if out["error"] != "invalid_extract_mode" {
@@ -26,45 +24,24 @@ func TestToolGraphGuardRejectsDocumentIngestMode(t *testing.T) {
 	}
 }
 
-func TestToolGraphGuardDeliversHistoricalDocumentWithoutExtraction(t *testing.T) {
-	s, store, fake := testServer(t, func(cfg *Config) {
-		cfg.Engine = &previewCapableFakeEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
-	})
-	ctx := t.Context()
-	grantTestProject(t, s, domain.AccessMaintain)
-	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
-	item, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
-		ProjectID: "p", DatasetID: "ds", SessionID: "legacy", AgentID: "agent", MessageID: "queued-document",
-		Kind: "document", PayloadJSON: `{"content":"Legacy document body","extract_mode":"tool_graph"}`,
-	})
-	must(t, err)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	saved, err := store.GetInboxItem(ctx, item.ID)
-	must(t, err)
-	if !worked || saved.Status != "succeeded" || len(fake.ingest) != 1 || len(fake.extract) != 0 || len(fake.documents) != 1 {
-		t.Fatalf("legacy document delivery: status=%s ingests=%d extracts=%d documents=%d", saved.Status, len(fake.ingest), len(fake.extract), len(fake.documents))
-	}
-}
-
-type toolGraphPhaseEngine struct {
+type toolEvidencePhaseEngine struct {
 	*fakeEngine
 	extractWithPhases func(engine.ExtractRequest) (engine.ExtractResult, error)
 	proveCoverage     func(engine.ExtractRequest) []string
 }
 
-func (e *toolGraphPhaseEngine) Extract(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+func (e *toolEvidencePhaseEngine) Extract(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
 	return e.extractWithPhases(req)
 }
 
-func (e *toolGraphPhaseEngine) ConfirmSessionEntryCoverage(_ context.Context, req engine.ExtractRequest) ([]string, error) {
+func (e *toolEvidencePhaseEngine) ConfirmSessionEntryCoverage(_ context.Context, req engine.ExtractRequest) ([]string, error) {
 	return e.proveCoverage(req), nil
 }
 
-func TestToolGraphGuardRetryReconcilesArchivedImmediateTrace(t *testing.T) {
+func TestToolEvidenceGuardRetryReconcilesArchivedSession(t *testing.T) {
 	var checked []string
 	s, store, _ := testServer(t, func(cfg *Config) {
-		cfg.Engine = &toolGraphPhaseEngine{
+		cfg.Engine = &toolEvidencePhaseEngine{
 			fakeEngine: cfg.Engine.(*fakeEngine),
 			proveCoverage: func(req engine.ExtractRequest) []string {
 				if req.Scope.DatasetID != "ds" || !slices.Equal(req.SessionIDs, []string{"session"}) {
@@ -98,7 +75,7 @@ func TestToolGraphGuardRetryReconcilesArchivedImmediateTrace(t *testing.T) {
 	must(t, store.AdvanceGatewayExtraction(ctx, "attempt", "dispatched"))
 	must(t, store.AdvanceGatewayExtraction(ctx, "attempt", "engine_started"))
 	must(t, store.RecoverGatewayWork(ctx))
-	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+	manage(t, s, http.MethodPut, "/api/tool-evidence/settings", `{"enabled":false}`, http.StatusOK)
 	ids, err := s.Inbox().RetryFailed(ctx, "p")
 	must(t, err)
 	capture, phase, unknown := extractionContractPhase(t, store, qa)
@@ -107,21 +84,21 @@ func TestToolGraphGuardRetryReconcilesArchivedImmediateTrace(t *testing.T) {
 	}
 }
 
-func TestToolGraphDefaultsEnabledWhenUnset(t *testing.T) {
+func TestToolEvidenceDefaultsEnabledWhenUnset(t *testing.T) {
 	s, _, _ := testServer(t, nil)
 	manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
 	dir := decodeRecMap(t, manage(t, s, http.MethodGet, "/api/projects", "", http.StatusOK))
-	tg, _ := dir["tool_graph"].(map[string]any)
-	if tg["global_enabled"] != true || tg["effective"] != true || tg["source"] != "global" {
-		t.Fatalf("unset global tool_graph defaults = %#v, want global_enabled=true effective=true", tg)
+	te, _ := dir["tool_evidence"].(map[string]any)
+	if te["global_enabled"] != true || te["effective"] != true || te["source"] != "global" {
+		t.Fatalf("unset global tool_evidence defaults = %#v, want global_enabled=true effective=true", te)
 	}
 	projects, _ := dir["projects"].([]any)
 	if len(projects) != 1 {
 		t.Fatalf("projects = %#v", projects)
 	}
-	ptg, _ := projects[0].(map[string]any)["tool_graph"].(map[string]any)
-	if ptg["global_enabled"] != true || ptg["effective"] != true || ptg["override"] != nil || ptg["source"] != "global" {
-		t.Fatalf("unset project tool_graph defaults = %#v, want effective=true override=nil", ptg)
+	pte, _ := projects[0].(map[string]any)["tool_evidence"].(map[string]any)
+	if pte["global_enabled"] != true || pte["effective"] != true || pte["override"] != nil || pte["source"] != "global" {
+		t.Fatalf("unset project tool_evidence defaults = %#v, want effective=true override=nil", pte)
 	}
 	// Automatic non-low-signal capture_trace is admitted without explicitly enabling the toggle.
 	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"default-on","kind":"capture_trace","content":{"origin_function":"Bash","method_params":{"command":"go test ./..."},"status":"success"}}`, http.StatusAccepted)
@@ -129,9 +106,15 @@ func TestToolGraphDefaultsEnabledWhenUnset(t *testing.T) {
 		t.Fatalf("default-on trace ingest = %#v", out)
 	}
 	// Explicit global disable still blocks automatic capture_trace.
-	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+	manage(t, s, http.MethodPut, "/api/tool-evidence/settings", `{"enabled":false}`, http.StatusOK)
 	out = agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"default-on","kind":"capture_trace","content":{"origin_function":"Bash","method_params":{"command":"go test ./app"},"status":"success"}}`, http.StatusOK)
 	if out["accepted"] != false || out["status"] != string(traceSkipPolicy) {
 		t.Fatalf("explicitly disabled trace ingest = %#v", out)
+	}
+	// Project override can re-enable tool evidence while global is disabled.
+	manage(t, s, http.MethodPut, "/api/projects/p/tool-evidence/settings", `{"enabled":true}`, http.StatusOK)
+	out = agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"override-on","kind":"capture_trace","content":{"origin_function":"Bash","method_params":{"command":"go test ./core"},"status":"success"}}`, http.StatusAccepted)
+	if out["accepted"] != true || out["delivery_purpose"] != "tool_evidence" {
+		t.Fatalf("project override trace ingest = %#v", out)
 	}
 }

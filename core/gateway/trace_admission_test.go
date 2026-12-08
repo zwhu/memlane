@@ -200,7 +200,7 @@ func TestPreIngestTraceAuthorizationAndOrdering(t *testing.T) {
 		t.Fatal(got)
 	}
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain","capture":false}`, 200)
-	manage(t, s, "PUT", "/api/tool-graph/settings", `{"enabled":false}`, 200)
+	manage(t, s, "PUT", "/api/tool-evidence/settings", `{"enabled":false}`, 200)
 	if got := agentRequest(t, s, "/ingest", plain, 403); got["error"] != "capture_paused" || got["capture_scope"] != "agent" {
 		t.Fatal(got)
 	}
@@ -209,15 +209,16 @@ func TestPreIngestTraceAuthorizationAndOrdering(t *testing.T) {
 		t.Fatalf("capture pause diagnostic = %+v", diag)
 	}
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain","capture":true}`, 200)
-	const invalid = `{"project_id":"p","kind":"capture_trace","extract_mode":"tool_graph","content":[]}`
+	const invalid = `{"project_id":"p","kind":"capture_trace","content":[]}`
 	if got := agentRequest(t, s, "/ingest", invalid, 400); got["error"] != "invalid_content" {
 		t.Fatal(got)
 	}
 	const explicit = `{"project_id":"p","kind":"capture_trace","extract_mode":"tool_graph","content":{"origin_function":"Read"}}`
-	if got := agentRequest(t, s, "/ingest", explicit, 501); got["error"] != "unsupported_capability" {
+	if got := agentRequest(t, s, "/ingest", explicit, 400); got["error"] != "invalid_extract_mode" {
 		t.Fatal(got)
 	}
-	if got := agentRequest(t, s, "/ingest", strings.Replace(explicit, "Read", "mcp__memlane__remember", 1), 200); got["status"] != "skipped_self_tool" {
+	const selfTool = `{"project_id":"p","kind":"capture_trace","content":{"origin_function":"mcp__memlane__remember"}}`
+	if got := agentRequest(t, s, "/ingest", selfTool, 200); got["status"] != "skipped_self_tool" {
 		t.Fatal(got)
 	}
 }
@@ -228,7 +229,7 @@ func TestPreIngestTraceExplicitRememberAndArchiveOnlyQA(t *testing.T) {
 	startMCPWorker(t, s)
 	ctx := t.Context()
 	off := false
-	must(t, store.UpdateToolGraphSettings(ctx, "", &off, domain.NowUTCMicro()))
+	must(t, store.UpdateToolEvidenceSettings(ctx, "", &off, domain.NowUTCMicro()))
 	maintain := domain.AccessMaintain
 	must(t, store.SetACLOverride(ctx, domain.ACLOverride{
 		TargetKind: "project", TargetID: "p", AgentID: "agent-a", Access: &maintain, AutoProcess: &off,

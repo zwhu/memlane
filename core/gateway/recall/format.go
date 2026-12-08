@@ -1,7 +1,6 @@
 package recall
 
 import (
-	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -13,11 +12,6 @@ const (
 	DefaultContextMaxChars   = 6000
 	DefaultPassageMaxChars   = 1200
 	minTruncatedPassageChars = 80
-)
-
-var (
-	noiseIsAEdgeRE       = regexp.MustCompile(`(?i)^.+?\s+is\s+an?\s+[a-z]+(?:[ _-][a-z]+)?\.?$`)
-	noiseBelongsToEdgeRE = regexp.MustCompile(`(?i)^.+\s+belongs\s+to\s+set\s+\S+\.?$`)
 )
 
 type FormatOptions struct {
@@ -32,14 +26,6 @@ type FormatOptions struct {
 // IsCompactionPurpose reports whether a recall purpose represents compaction context restoration.
 func IsCompactionPurpose(purpose string) bool {
 	return purpose == "compact_restore" || purpose == "precompact"
-}
-
-func isNoiseGraphEdge(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return true
-	}
-	return noiseIsAEdgeRE.MatchString(trimmed) || noiseBelongsToEdgeRE.MatchString(trimmed)
 }
 
 func FilterCurrentSessionHits(hits []engine.SearchHit, sessionID, purpose string) []engine.SearchHit {
@@ -170,20 +156,6 @@ func extractStringSlice(raw any) []string {
 	}
 }
 
-func dedupeTrimmedStrings(items []string) []string {
-	seen := make(map[string]bool, len(items))
-	out := make([]string, 0, len(items))
-	for _, item := range items {
-		trimmed := strings.TrimSpace(item)
-		if trimmed == "" || seen[trimmed] {
-			continue
-		}
-		seen[trimmed] = true
-		out = append(out, trimmed)
-	}
-	return out
-}
-
 func truncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
@@ -277,7 +249,7 @@ func formatFirstNonEmpty(values ...string) string {
 	return ""
 }
 
-func FormatContext(hits []engine.SearchHit, gc *engine.GraphSearchContext, opts FormatOptions) string {
+func FormatContext(hits []engine.SearchHit, opts FormatOptions) string {
 	maxChars := opts.MaxChars
 	if maxChars <= 0 {
 		maxChars = DefaultContextMaxChars
@@ -293,77 +265,6 @@ func FormatContext(hits []engine.SearchHit, gc *engine.GraphSearchContext, opts 
 		return ""
 	}
 	doc := budgetedMarkdown{maxRunes: maxChars}
-
-	if gc != nil && !ordinaryHook {
-		orderedEntities := orderProjectFirst(gc.Entities, opts.CommonDatasetID, func(item engine.GraphSearchEntity) string { return item.DatasetID })
-		var rawConflicts []string
-		for _, conflict := range orderProjectFirst(gc.Conflicts, opts.CommonDatasetID, func(item engine.GraphSearchConflict) string { return item.DatasetID }) {
-			rawConflicts = append(rawConflicts, conflict.Text)
-		}
-		for _, entity := range orderedEntities {
-			rawConflicts = append(rawConflicts, entity.Conflicts...)
-		}
-		conflicts := dedupeTrimmedStrings(rawConflicts)
-		for i, conflict := range conflicts {
-			conflicts[i] = "- " + truncateWithEllipsis(conflict, maxPassage)
-		}
-		doc.addSection("## Conflicts & Updates", conflicts)
-
-		renderedEdges := make(map[string]bool)
-		entityBlocks := make([]string, 0, len(orderedEntities))
-		for _, entity := range orderedEntities {
-			name := strings.TrimSpace(entity.Name)
-			if name == "" {
-				continue
-			}
-			edgeLines := make([]string, 0, len(entity.Edges))
-			seenEntityEdge := make(map[string]bool, len(entity.Edges))
-			for _, edge := range entity.Edges {
-				text := strings.TrimSpace(edge.Text)
-				if isNoiseGraphEdge(text) {
-					continue
-				}
-				if edge.Superseded && !strings.Contains(strings.ToLower(text), "superseded") {
-					text += " [superseded]"
-				}
-				if edge.Authoritative && !strings.Contains(strings.ToLower(text), "authoritative") {
-					text += " [authoritative]"
-				}
-				if seenEntityEdge[text] {
-					continue
-				}
-				seenEntityEdge[text] = true
-				renderedEdges[strings.TrimSpace(edge.Text)] = true
-				renderedEdges[text] = true
-				edgeLines = append(edgeLines, "  - "+truncateWithEllipsis(text, maxPassage))
-			}
-			if len(edgeLines) == 0 {
-				continue
-			}
-			header := "- **" + name + "**"
-			if kind := strings.TrimSpace(entity.Type); kind != "" {
-				header += " (" + kind + ")"
-			}
-			entityBlocks = append(entityBlocks, header+"\n"+strings.Join(edgeLines, "\n"))
-		}
-		doc.addSection("## Relevant Entities", entityBlocks)
-
-		orderedFacts := orderProjectFirst(gc.Facts, opts.CommonDatasetID, func(item engine.GraphSearchFact) string { return item.DatasetID })
-		factLines := make([]string, 0, len(orderedFacts))
-		seenFacts := make(map[string]bool, len(orderedFacts))
-		for _, fact := range orderedFacts {
-			text := strings.TrimSpace(fact.Text)
-			if isNoiseGraphEdge(text) || seenFacts[text] || renderedEdges[text] {
-				continue
-			}
-			seenFacts[text] = true
-			factLines = append(factLines, "- "+truncateWithEllipsis(text, maxPassage))
-		}
-		doc.addSection("## Related Facts", factLines)
-		if guidance := stripLeadingHeading(gc.SessionGuidance, "## Active Session Guidance"); guidance != "" {
-			doc.addSection("## Active Session Guidance", []string{truncateWithEllipsis(guidance, maxPassage)})
-		}
-	}
 
 	var distilledProject, rawProject, commonHits []engine.SearchHit
 	for _, hit := range filteredHits {
@@ -388,37 +289,31 @@ func FormatContext(hits []engine.SearchHit, gc *engine.GraphSearchContext, opts 
 	return strings.TrimSpace(doc.buf.String())
 }
 
-func stripLeadingHeading(text, heading string) string {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
+func formatHitProvenance(hit engine.SearchHit) string {
+	docID := strings.TrimSpace(hit.DocumentID)
+	if docID == "" {
 		return ""
 	}
-	firstLine, rest, hasRest := strings.Cut(trimmed, "\n")
-	if strings.EqualFold(strings.TrimSpace(firstLine), heading) {
-		if !hasRest {
-			return ""
+	sid := formatFirstNonEmpty(hit.SessionID, formatStringField(hit.Metadata, "session_id"))
+	if strings.HasPrefix(docID, "rawqa:") {
+		tag := "[" + docID
+		if sid != "" {
+			tag += " | session:" + sid
 		}
-		return strings.TrimSpace(rest)
+		tag += "]"
+		if superseded, _ := hit.Metadata["superseded_memory_exists"].(bool); superseded {
+			tag += " (note: an older memory from this Q&A was later superseded)"
+		}
+		return tag
 	}
-	return trimmed
-}
-
-func orderProjectFirst[T any](items []T, commonDatasetID string, datasetID func(T) string) []T {
-	if commonDatasetID == "" || len(items) <= 1 {
-		return items
+	parts := []string{"mem:" + docID}
+	if sid != "" {
+		parts = append(parts, "session:"+sid)
 	}
-	ordered := slices.Clone(items)
-	slices.SortStableFunc(ordered, func(a, b T) int {
-		aIsCommon, bIsCommon := datasetID(a) == commonDatasetID, datasetID(b) == commonDatasetID
-		if aIsCommon == bIsCommon {
-			return 0
-		}
-		if aIsCommon {
-			return 1
-		}
-		return -1
-	})
-	return ordered
+	if effDate := strings.TrimSpace(formatStringField(hit.Metadata, "effective_date")); effDate != "" {
+		parts = append(parts, "date:"+effDate)
+	}
+	return "[" + strings.Join(parts, " | ") + "]"
 }
 
 func formatHitPassages(hits []engine.SearchHit, maxPassage int) []string {
@@ -429,14 +324,18 @@ func formatHitPassages(hits []engine.SearchHit, maxPassage int) []string {
 		if title == "" && snippet == "" {
 			continue
 		}
+		prefix := "- "
+		if prov := formatHitProvenance(hit); prov != "" {
+			prefix += prov + " "
+		}
 		var passage string
 		switch {
 		case title != "" && snippet != "":
-			passage = "- **" + title + "**: " + snippet
+			passage = prefix + "**" + title + "**: " + snippet
 		case title != "":
-			passage = "- **" + title + "**"
+			passage = prefix + "**" + title + "**"
 		default:
-			passage = "- " + snippet
+			passage = prefix + snippet
 		}
 		lines = append(lines, truncateWithEllipsis(passage, maxPassage))
 	}

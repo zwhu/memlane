@@ -12,7 +12,7 @@ import (
 
 func TestDefaultTraceLogsPiTokenUsageAndSanitizesUnknownFields(t *testing.T) {
 	profile := setupProfile(t, "#!/bin/sh\nexit 0\n")
-	structuredBody := `{"model":"test","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"CodingDistillAndGraph","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}`
+	structuredBody := `{"model":"test","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"CodingDistill","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}`
 	privateSchemaBody := `{"model":"test","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"private-custom-schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}`
 
 	tests := []struct {
@@ -36,8 +36,8 @@ func TestDefaultTraceLogsPiTokenUsageAndSanitizesUnknownFields(t *testing.T) {
 				TotalTokens:      "6300",
 			},
 			wantParts: []string{
-				"bridge=pi event=pi_token_usage schema=CodingDistillAndGraph input_tokens=4800 cache_read_tokens=1200 cache_write_tokens=0 prompt_tokens=6000 cache_hit_pct=20.0% output_tokens=300 reasoning_tokens=500 total_tokens=6300",
-				"bridge=codex model=test schema=CodingDistillAndGraph status=200 code=ok",
+				"bridge=pi event=pi_token_usage schema=CodingDistill input_tokens=4800 cache_read_tokens=1200 cache_write_tokens=0 prompt_tokens=6000 cache_hit_pct=20.0% output_tokens=300 reasoning_tokens=500 total_tokens=6300",
+				"bridge=codex model=test schema=CodingDistill status=200 code=ok",
 			},
 		},
 		{

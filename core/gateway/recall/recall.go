@@ -219,22 +219,15 @@ type SearchOptions struct {
 }
 
 type SearchOutput struct {
-	Hits             []engine.SearchHit
-	GraphContext     *engine.GraphSearchContext
-	DegradedToChunks bool
-	Partial          bool
-	ScopeErrors      []ScopeError
+	Hits        []engine.SearchHit
+	Partial     bool
+	ScopeErrors []ScopeError
 }
 
 type scopeOutcome struct {
 	scope AuthorizedScope
 	res   engine.SearchResult
 	err   error
-}
-
-type scopedGraphPart struct {
-	datasetID string
-	gc        *engine.GraphSearchContext
 }
 
 const maxConcurrentScopeSearches = 4
@@ -321,6 +314,14 @@ func Execute(ctx context.Context, opts SearchOptions) (SearchOutput, error) {
 	return mergeQueryOutcomes(opts, searchQueries(ctx, opts, queries, limit), limit)
 }
 
+func allowsMixedMemoryAndRawQA(opts SearchOptions) bool {
+	if opts.StrictHookRelevance {
+		return false
+	}
+	kind := strings.TrimSpace(opts.Kind)
+	return kind == "" || strings.EqualFold(kind, "all")
+}
+
 func searchQueries(ctx context.Context, opts SearchOptions, queries []string, limit int) [][]scopeOutcome {
 	// Only attach session context to the first primary scope so we don't fetch it redundantly.
 	sessionCtxIdx := -1
@@ -328,9 +329,13 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 		sessionCtxIdx = slices.IndexFunc(opts.Scopes, func(scope AuthorizedScope) bool { return scope.Kind != ScopeKindCommon })
 	}
 
+	fetchLimit := limit
+	if allowsMixedMemoryAndRawQA(opts) && limit >= 4 {
+		fetchLimit = max(limit*2, 20)
+	}
 	filters := engine.SearchFilters{
 		Kind:                opts.Kind,
-		Limit:               limit,
+		Limit:               fetchLimit,
 		NodeSets:            opts.NodeSets,
 		StrictHookRelevance: opts.StrictHookRelevance,
 		MultiScope:          len(opts.Scopes) > 1,
@@ -360,7 +365,7 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 					Scopes:  []engine.Scope{scope.Scope},
 					Query:   query,
 					Mode:    opts.Mode,
-					Limit:   limit,
+					Limit:   fetchLimit,
 					Filters: filters,
 				}
 				if qIdx == 0 && scopeIdx == sessionCtxIdx {
@@ -407,7 +412,6 @@ func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int
 	}
 
 	var output SearchOutput
-	var graphParts []scopedGraphPart
 	var primary, common scopeResults
 	if expanded {
 		primary.fused = make(map[[2]string]fusedHit)
@@ -447,9 +451,6 @@ func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int
 					results.hits = append(results.hits, hit)
 				}
 			}
-			if out.res.GraphContext != nil {
-				graphParts = append(graphParts, scopedGraphPart{datasetID: out.scope.DatasetID, gc: out.res.GraphContext})
-			}
 		}
 		if expanded {
 			weight := 1.0
@@ -468,8 +469,7 @@ func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int
 		return SearchOutput{}, common.first
 	}
 
-	output.Hits = mergeHitsWithQuota(primary.ranked(expanded, weightSum), common.ranked(expanded, weightSum), limit)
-	output.GraphContext, output.DegradedToChunks = mergeGraphContexts(graphParts, authorized, expanded)
+	output.Hits = mergeHitsWithQuota(primary.ranked(expanded, weightSum), common.ranked(expanded, weightSum), limit, allowsMixedMemoryAndRawQA(opts))
 	output.Partial = len(output.ScopeErrors) > 0
 	return output, nil
 }
@@ -569,7 +569,11 @@ func compareSearchHits(a, b engine.SearchHit) int {
 	return 0
 }
 
-func mergeHitsWithQuota(primaryHits, commonHits []engine.SearchHit, limit int) []engine.SearchHit {
+func isRawQAHit(hit engine.SearchHit) bool {
+	return hit.SourceType == engine.SearchSourceRawQA || strings.HasPrefix(strings.TrimSpace(hit.DocumentID), "rawqa:")
+}
+
+func mergeHitsWithQuota(primaryHits, commonHits []engine.SearchHit, limit int, reserveRawQA bool) []engine.SearchHit {
 	if limit <= 0 {
 		return []engine.SearchHit{}
 	}
@@ -579,108 +583,55 @@ func mergeHitsWithQuota(primaryHits, commonHits []engine.SearchHit, limit int) [
 	}
 	primaryTake := min(len(primaryHits), limit-commonReserve)
 	commonTake := min(len(commonHits), limit-primaryTake)
-	out := make([]engine.SearchHit, 0, primaryTake+commonTake)
-	out = append(out, primaryHits[:primaryTake]...)
+	selectedPrimary := slices.Clone(primaryHits[:primaryTake])
+	if reserveRawQA && limit >= 4 && primaryTake > 0 && len(primaryHits) > primaryTake {
+		totalRawQA := 0
+		for _, hit := range primaryHits {
+			if isRawQAHit(hit) {
+				totalRawQA++
+			}
+		}
+		targetRawQA := min(totalRawQA, max(2, limit/3))
+		targetRawQA = min(targetRawQA, primaryTake)
+		haveRawQA := 0
+		for _, hit := range selectedPrimary {
+			if isRawQAHit(hit) {
+				haveRawQA++
+			}
+		}
+		if need := targetRawQA - haveRawQA; need > 0 {
+			rescued := make([]engine.SearchHit, 0, need)
+			for _, hit := range primaryHits[primaryTake:] {
+				if isRawQAHit(hit) {
+					rescued = append(rescued, hit)
+					if len(rescued) == need {
+						break
+					}
+				}
+			}
+			if len(rescued) > 0 {
+				drop := len(rescued)
+				kept := make([]engine.SearchHit, 0, primaryTake)
+				dropIdx := make([]bool, len(selectedPrimary))
+				for i := len(selectedPrimary) - 1; i >= 0 && drop > 0; i-- {
+					if !isRawQAHit(selectedPrimary[i]) {
+						dropIdx[i] = true
+						drop--
+					}
+				}
+				for i, hit := range selectedPrimary {
+					if !dropIdx[i] {
+						kept = append(kept, hit)
+					}
+				}
+				selectedPrimary = append(kept, rescued...)
+			}
+		}
+	}
+	out := make([]engine.SearchHit, 0, len(selectedPrimary)+commonTake)
+	out = append(out, selectedPrimary...)
 	out = append(out, commonHits[:commonTake]...)
 	return out
-}
-
-func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, mergeEntities bool) (*engine.GraphSearchContext, bool) {
-	var graph engine.GraphSearchContext
-	seenFacts, seenConflicts := make(map[[2]string]bool), make(map[[2]string]bool)
-	var entityIndices map[[3]string]int
-	if mergeEntities {
-		entityIndices = make(map[[3]string]int)
-	}
-
-	for _, part := range parts {
-		gc := part.gc
-		if gc == nil {
-			continue
-		}
-		graph.DegradedToChunks = graph.DegradedToChunks || gc.DegradedToChunks
-		if graph.SessionGuidance == "" {
-			graph.SessionGuidance = strings.TrimSpace(gc.SessionGuidance)
-		}
-		if !authorized[part.datasetID] {
-			continue
-		}
-		for _, entity := range gc.Entities {
-			if entity.DatasetID != part.datasetID {
-				continue
-			}
-			if mergeEntities {
-				graph.Entities = mergeGraphEntity(graph.Entities, entityIndices, entity)
-				continue
-			}
-			entity.Edges = slices.Clone(entity.Edges)
-			if len(entity.Conflicts) > 0 {
-				entity.Conflicts = appendGraphConflicts(make([]string, 0, len(entity.Conflicts)), entity.Conflicts)
-			}
-			graph.Entities = append(graph.Entities, entity)
-		}
-		for _, fact := range gc.Facts {
-			fact.Text = strings.TrimSpace(fact.Text)
-			if fact.DatasetID == part.datasetID && newGraphStatement(seenFacts, fact.DatasetID, fact.Text) {
-				graph.Facts = append(graph.Facts, fact)
-			}
-		}
-		for _, conflict := range gc.Conflicts {
-			conflict.Text = strings.TrimSpace(conflict.Text)
-			if conflict.DatasetID == part.datasetID && newGraphStatement(seenConflicts, conflict.DatasetID, conflict.Text) {
-				graph.Conflicts = append(graph.Conflicts, conflict)
-			}
-		}
-	}
-
-	if len(graph.Entities) == 0 && len(graph.Facts) == 0 && len(graph.Conflicts) == 0 && graph.SessionGuidance == "" {
-		return nil, graph.DegradedToChunks
-	}
-	return &graph, graph.DegradedToChunks
-}
-
-func newGraphStatement(seen map[[2]string]bool, dataset, text string) bool {
-	key := [2]string{dataset, text}
-	if text == "" || seen[key] {
-		return false
-	}
-	seen[key] = true
-	return true
-}
-
-func mergeGraphEntity(entities []engine.GraphSearchEntity, indices map[[3]string]int, entity engine.GraphSearchEntity) []engine.GraphSearchEntity {
-	key := [3]string{entity.DatasetID, strings.TrimSpace(entity.Name), strings.TrimSpace(entity.Type)}
-	idx, seen := indices[key]
-	if !seen {
-		idx = len(entities)
-		indices[key] = idx
-		entities = append(entities, engine.GraphSearchEntity{DatasetID: entity.DatasetID, Name: entity.Name, Type: entity.Type})
-	}
-	merged := &entities[idx]
-	for _, edge := range entity.Edges {
-		if !slices.Contains(merged.Edges, edge) {
-			merged.Edges = append(merged.Edges, edge)
-		}
-	}
-	merged.Conflicts = appendGraphConflicts(merged.Conflicts, entity.Conflicts)
-	return entities
-}
-
-func appendGraphConflicts(dst, conflicts []string) []string {
-	if len(conflicts) == 0 {
-		return dst
-	}
-	seen := make(map[string]bool, len(dst)+len(conflicts))
-	for _, conflict := range dst {
-		seen[conflict] = true
-	}
-	for _, conflict := range conflicts {
-		if conflict = strings.TrimSpace(conflict); conflict != "" && !seen[conflict] {
-			seen[conflict] = true
-			dst = append(dst, conflict)
-		}
-	}
-	return dst
 }
 
 func classifyScopeError(scope AuthorizedScope, err error) ScopeError {

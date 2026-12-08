@@ -31,7 +31,6 @@ type fakeEngine struct {
 	remaining                                  time.Duration
 	probe                                      []engine.ProbeRequest
 	apply                                      []engine.ApplyModelRequest
-	graph                                      []engine.GraphRequest
 	hits                                       []engine.SearchHit
 	probeReply                                 engine.ProbeResult
 	ingestErr, extractErr, applyErr, searchErr error
@@ -51,7 +50,7 @@ func (f *fakeEngine) Health(context.Context) (engine.HealthStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return engine.HealthStatus{OK: true, Engine: "fake", Version: "2", Mode: engine.HealthModeReady, ModelDigest: f.modelDigest,
-		Capabilities: engine.Capabilities{ToolGraph: true, ModelHandoff: true, LanguageEgress: true}}, nil
+		Capabilities: engine.Capabilities{ModelHandoff: true, LanguageEgress: true}}, nil
 }
 
 func (f *fakeEngine) Ingest(_ context.Context, in engine.IngestRequest) (engine.IngestResult, error) {
@@ -119,13 +118,6 @@ func (f *fakeEngine) DeleteItem(_ context.Context, scope engine.Scope, id string
 	f.deleted[id] = scope.DatasetID
 	delete(f.documents, id)
 	return nil
-}
-
-func (f *fakeEngine) Graph(_ context.Context, in engine.GraphRequest) (engine.GraphPayload, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.graph = append(f.graph, in)
-	return engine.GraphPayload{OK: true, Nodes: []engine.GraphNode{{ID: "node-a"}}}, nil
 }
 
 func (f *fakeEngine) ApplyModel(_ context.Context, in engine.ApplyModelRequest) (engine.ApplyModelResult, error) {
@@ -217,7 +209,7 @@ func enableToolEvidence(t *testing.T, store *domain.Store) {
 	ctx := t.Context()
 	defaults, err := store.GetRegistryDefaults(ctx)
 	must(t, err)
-	defaults.ToolGraphJSON = `{"enabled":true}`
+	defaults.ToolEvidenceJSON = `{"enabled":true}`
 	must(t, store.UpsertRegistryDefaults(ctx, defaults))
 }
 

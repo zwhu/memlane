@@ -14,7 +14,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -621,14 +620,12 @@ func TestRawRecordsCommonAndSearch(t *testing.T) {
 	}
 }
 
-func TestGraphAuthorization(t *testing.T) {
-	s, _, fake := testServer(t, nil)
-	graph := manageJSON[engine.GraphPayload](t, s, "GET", "/api/graph?project_id=p&filter=topic", "", 200)
-	if !graph.OK || len(graph.Nodes) != 1 || graph.Edges == nil || fake.graph[0].Filter != "topic" {
-		t.Fatal(graph)
-	}
-	manage(t, s, "GET", "/api/graph?dataset_id=unmanaged", "", 403)
-	manage(t, s, "GET", "/api/graph?project_id=p&dataset_id=common", "", 403)
+func TestGraphRoutesRemoved(t *testing.T) {
+	s, _, _ := testServer(t, nil)
+	manage(t, s, "GET", "/api/graph?project_id=p&filter=topic", "", http.StatusNotFound)
+	manage(t, s, "GET", "/api/projects/p/graph", "", http.StatusNotFound)
+	manage(t, s, "PUT", "/api/tool-graph/settings", `{"enabled":false}`, http.StatusNotFound)
+	manage(t, s, "GET", "/api/projects/p/tool-graph/preview", "", http.StatusNotFound)
 }
 
 func TestCaptureFilterGatewayFlow(t *testing.T) {
@@ -979,51 +976,6 @@ func TestSearchDoesNotForwardDesktopFilterAsEngineKind(t *testing.T) {
 	}
 }
 
-type toolGraphTestEngine struct {
-	fakeEngine
-	mu          sync.Mutex
-	previewRes  engine.ToolGraphPreviewResult
-	previewErr  error
-	previewReqs []engine.ToolGraphPreviewRequest
-	extractGate chan struct{}
-	extractDone chan engine.ExtractRequest
-	graphRes    engine.GraphPayload
-}
-
-func (e *toolGraphTestEngine) PreviewToolGraph(_ context.Context, req engine.ToolGraphPreviewRequest) (engine.ToolGraphPreviewResult, error) {
-	e.mu.Lock()
-	e.previewReqs = append(e.previewReqs, req)
-	res, err := e.previewRes, e.previewErr
-	e.mu.Unlock()
-	return res, err
-}
-
-func (e *toolGraphTestEngine) Extract(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-	if e.extractGate != nil {
-		e.extractDone <- req
-		select {
-		case <-e.extractGate:
-		case <-ctx.Done():
-			return engine.ExtractResult{}, ctx.Err()
-		}
-	}
-	res, err := e.fakeEngine.Extract(ctx, req)
-	if e.extractDone != nil {
-		select {
-		case e.extractDone <- req:
-		default:
-		}
-	}
-	return res, err
-}
-
-func (e *toolGraphTestEngine) Graph(_ context.Context, req engine.GraphRequest) (engine.GraphPayload, error) {
-	if e.graphRes.OK {
-		return e.graphRes, nil
-	}
-	return e.fakeEngine.Graph(context.Background(), req)
-}
-
 func itoa(v int) string {
 	if v == 0 {
 		return "0"
@@ -1034,66 +986,6 @@ func itoa(v int) string {
 		v /= 10
 	}
 	return string(digits)
-}
-
-func TestToolGraphUnknownScopeRequiresProofOrIndependentSession(t *testing.T) {
-	ctx := t.Context()
-	old := engine.ToolGraphSessionPreview{SessionID: "same", Total: 1, Pending: 1, Prefix: "original-prefix"}
-	tail := engine.ToolGraphSessionPreview{SessionID: "same", Total: 2, Pending: 2, Prefix: "different-prefix"}
-	independent := engine.ToolGraphSessionPreview{SessionID: "other", Total: 1, Pending: 1, Prefix: "unrelated-prefix"}
-	eng := &toolGraphTestEngine{
-		extractDone: make(chan engine.ExtractRequest, 2),
-		previewRes:  engine.ToolGraphPreviewResult{OK: true, Sessions: []engine.ToolGraphSessionPreview{tail, independent}},
-	}
-	s, store, _ := testServer(t, func(cfg *Config) { cfg.Engine = eng })
-	for _, sid := range []string{"same", "other"} {
-		must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{DatasetID: "ds", UserID: "owner", SessionID: sid}))
-	}
-	payload, err := json.Marshal(toolGraphJobPayload{SessionIDs: []string{"same"}, Scope: []engine.ToolGraphSessionPreview{old}, ToolSteps: 1})
-	must(t, err)
-	unknown := domain.ToolGraphJob{Scope: toolGraphJobScopeControl, OperationID: "unknown", DatasetID: "ds",
-		Status: "result_unknown", Signature: "old-token", PayloadJSON: string(payload), CreatedAt: "2026-11-29T00:00:00Z"}
-	must(t, store.UpsertToolGraphJob(ctx, unknown))
-	const path = "/api/projects/p/tool-graph"
-	s.toolGraph.previews = map[string]toolGraphPreviewPlan{"p": {
-		ProjectID: "p", DatasetID: "ds", ReviewToken: "old-token", SessionIDs: []string{"same"},
-		Scope: []engine.ToolGraphSessionPreview{old}, CreatedAt: time.Now(),
-	}}
-	manage(t, s, http.MethodPost, path, `{"operation_id":"force-unknown","review_token":"old-token"}`, 409)
-	preview := manageJSON[map[string]any](t, s, "GET", path+"/preview", "", 200)
-	if preview["independent_scope"] != true || preview["session_count"] != float64(1) || preview["tool_steps"] != float64(1) {
-		t.Fatalf("a changed prefix allowed overlap or hid independent evidence: %+v", preview)
-	}
-	manage(t, s, "POST", path, `{"operation_id":"other-job","review_token":"`+preview["review_token"].(string)+`"}`, 200)
-	select {
-	case req := <-eng.extractDone:
-		if !reflect.DeepEqual(req.SessionIDs, []string{"other"}) {
-			t.Fatalf("unknown job scope was replayed: %v", req.SessionIDs)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("independent scope did not start")
-	}
-	unknown, err = store.GetToolGraphJob(ctx, toolGraphJobScopeControl, "unknown")
-	must(t, err)
-	if unknown.Status != "result_unknown" {
-		t.Fatalf("unverified scope was reconciled: %+v", unknown)
-	}
-
-	// Only after a matching prefix is proven by the official watermark does the same-session tail become eligible.
-	tail.Persisted, tail.Pending = 1, 1
-	eng.previewRes = engine.ToolGraphPreviewResult{OK: true, Sessions: []engine.ToolGraphSessionPreview{tail},
-		CoveredReviewed: []engine.ToolGraphSessionPreview{old}}
-	preview = manageJSON[map[string]any](t, s, "GET", path+"/preview", "", 200)
-	if preview["session_count"] != float64(1) || preview["tool_steps"] != float64(1) {
-		t.Fatalf("verified new tail was not offered: %+v", preview)
-	}
-	unknown, err = store.GetToolGraphJob(ctx, toolGraphJobScopeControl, "unknown")
-	must(t, err)
-	if unknown.Status != "completed" {
-		t.Fatalf("covered scope was not reconciled: %+v", unknown)
-	}
-	must(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Rebound", DatasetID: "ds-2", AutoCapture: true}))
-	manage(t, s, "POST", path, `{"operation_id":"unknown","review_token":"old-token"}`, 409)
 }
 
 func TestOverviewRecentRecallKeepsHitsAheadOfEmptyQueries(t *testing.T) {

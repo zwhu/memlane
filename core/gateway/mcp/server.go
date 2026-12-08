@@ -74,6 +74,9 @@ type Config struct {
 	Archive                 ArchiveReader
 	RegistryLocker          sync.Locker
 	SearchTimeout           time.Duration
+	RecallBurstCapacity     int
+	RecallBurstRefill       time.Duration
+	Now                     func() time.Time
 	SecretReader            func(path string) ([]byte, error)
 	OnRecall                func(RecallObservation)
 	OnUnassociatedWorkspace func(ctx context.Context, agent domain.Agent, workspacePath, source string)
@@ -85,6 +88,7 @@ type Server struct {
 	tools []tool
 	mu    sync.RWMutex
 	auth  *agentauth.Authenticator
+	burst *burstGuard
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -100,8 +104,10 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.Archive = NewDefaultArchiveService(store, cfg.Engine)
 	}
 	s := &Server{
-		cfg: cfg, store: store,
-		auth: agentauth.New(agentauth.Config{Store: store, SecretReader: cfg.SecretReader}),
+		cfg:   cfg,
+		store: store,
+		auth:  agentauth.New(agentauth.Config{Store: store, SecretReader: cfg.SecretReader}),
+		burst: newBurstGuard(cfg.RecallBurstCapacity, cfg.RecallBurstRefill, cfg.Now),
 	}
 	s.tools = s.memoryTools()
 	return s, nil

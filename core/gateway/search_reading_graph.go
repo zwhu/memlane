@@ -417,31 +417,3 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 	applyCodexThreadNames(ctx, s.store.Reader(), sessions)
 	writeJSON(w, 200, map[string]any{"recent_searches": s.searches.recent(limit), "recent_items": items, "generation": catalogGeneration, "knowledge_items": items, "session_items": sessions})
 }
-
-func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	q := r.URL.Query()
-	id := firstNonEmptyString(r.PathValue("id"), q.Get("project_id"))
-	ds := q.Get("dataset_id")
-	if id != "" {
-		p, err := s.store.GetProject(ctx, id)
-		if writeDomainError(w, err) {
-			return
-		}
-		if ds == "" {
-			ds = p.DatasetID
-		} else if ds != p.DatasetID && ds != p.CodeDatasetID {
-			writeDomainError(w, domain.ErrForbidden)
-			return
-		}
-	}
-	if writeDomainError(w, s.managedDataset(ctx, ds)) {
-		return
-	}
-	out, err := s.cfg.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: ds}, Filter: q.Get("filter")})
-	if writeEngineError(w, err) {
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": out.OK, "dataset_id": ds, "nodes": append([]engine.GraphNode{}, out.Nodes...),
-		"edges": append([]engine.GraphEdge{}, out.Edges...), "color_maps": out.ColorMaps})
-}

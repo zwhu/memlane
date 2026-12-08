@@ -73,9 +73,8 @@ func (s *Server) memoryTools() []tool {
 			"type":        "array",
 			"items":       map[string]any{"type": "string", "maxLength": recall.MaxExpandedQueryRunes},
 			"maxItems":    recall.MaxExpandedQueries,
-			"description": `Provide 1–4 synonyms, bilingual variants, or specific tool or symbol names for lexical and graph recall. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].`,
+			"description": `Optional 0–4 colloquial, symptom-oriented, or bilingual synonyms to broaden lexical recall. Omit queries when searching an exact symbol, file path, or error code. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].`,
 		},
-		"mode":  map[string]any{"type": "string", "enum": []string{"hybrid", "graph", "chunks"}, "default": "hybrid"},
 		"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
 	}, "query")
 	recallSchema["anyOf"] = []map[string][]string{
@@ -85,12 +84,12 @@ func (s *Server) memoryTools() []tool {
 	}
 	return []tool{
 		bindTool(toolDefinition{"remember", "Save content to an authorized project.", remember}, s.remember),
-		bindTool(toolDefinition{"recall", `Search authorized project and common distilled memories (fast query). Require either project_id/project_path for single-project isolation (plus authorized common memory) or all_authorized=true for deliberate cross-project recall; omitting both fails with Invalid params. Use when you need prior decisions, conventions, bug pitfalls, or component relationships beyond auto-recalled items. Always supply 1–4 queries (synonyms, bilingual terms, exact symbols/paths) when wording may vary. Use mode="graph" for component dependencies or impact analysis. Results include document_id, session_id, and source_entry_ids; call read_archive when you need exact original wording/context.`, recallSchema}, s.recall),
+		bindTool(toolDefinition{"recall", `Search authorized project and common distilled memories and raw Q&A (fast query). Require either project_id/project_path for single-project isolation (plus authorized common memory) or all_authorized=true for deliberate cross-project recall; omitting both fails with Invalid params. Use optional queries (0–4 colloquial, symptom-oriented, or bilingual synonyms) when wording may vary; omit queries when searching an exact symbol, file path, or error code. Stop querying if 2 consecutive searches yield no new relevant clues. Results include document_id, session_id, source_entry_ids, and metadata (effective_date, code_anchors, source_phrases, superseded_memory_exists); call read_archive with session_id or entry_ids when full transcript context is needed.`, recallSchema}, s.recall),
 		{toolDefinition{"health", "Show engine health and authorized scopes.", schema(map[string]any{})}, s.health},
 		bindTool(toolDefinition{"remember_status", "Check the status of a previously submitted remember task.", schema(map[string]any{
 			"task_id": text,
 		}, "task_id")}, s.rememberStatus),
-		bindTool(readArchiveToolDef(), s.cfg.Archive.ReadArchive),
+		bindTool(readArchiveToolDef(), s.readArchive),
 	}
 }
 

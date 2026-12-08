@@ -210,8 +210,7 @@ func (s *Server) hookProject(ctx context.Context, scope hookScope, agentID strin
 type captureExtractMode string
 
 const (
-	captureExtractDefault   captureExtractMode = "default"
-	captureExtractToolGraph captureExtractMode = "tool_graph"
+	captureExtractDefault captureExtractMode = "default"
 )
 
 type inboxPayload struct {
@@ -322,20 +321,36 @@ type recallRequest struct {
 	PromptTime            string            `json:"prompt_time"`
 }
 
+const l1ZeroHitRecallHint = "[Memlane: 自动精确匹配未命中；若需核查本项目历史决策或会话细节，请调 MCP recall 附同义词检索]"
+
+var historicalInquiryCues = []string{
+	"之前", "上次", "当时", "历史", "为什么", "怎么定", "哪个会话", "哪次",
+	"根因", "排查", "采纳", "否决", "废弃", "升到", "哪个版本",
+	"prior", "previous", "earlier session", "why did we", "root cause",
+}
+
+func hasHistoricalInquiryCue(prompt string) bool {
+	lower := strings.ToLower(strings.TrimSpace(prompt))
+	if lower == "" {
+		return false
+	}
+	for _, cue := range historicalInquiryCues {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveRecallMode(raw engine.SearchMode, kind, scope string) (engine.SearchMode, bool) {
 	if strings.EqualFold(strings.TrimSpace(kind), "code") || strings.EqualFold(strings.TrimSpace(scope), "code") {
 		return "", false
 	}
 	mode := engine.SearchMode(strings.TrimSpace(string(raw)))
-	if mode == "" {
-		return engine.SearchModeHybrid, true
+	if mode == "" || mode == engine.SearchModeChunks {
+		return engine.SearchModeChunks, true
 	}
-	switch mode {
-	case engine.SearchModeHybrid, engine.SearchModeGraph, engine.SearchModeChunks:
-		return mode, true
-	default:
-		return "", false
-	}
+	return "", false
 }
 
 func validRecallPurpose(purpose string) bool {
@@ -650,7 +665,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	}
 	resp := map[string]any{
 		"ok": true, "event_id": "", "channel": req.Channel,
-		"scopes": scopes, "common_included": resolved.CommonIncluded, "mode": mode,
+		"scopes": scopes, "common_included": resolved.CommonIncluded,
 	}
 	ownership, sessionUserID := s.verifyAuthorizedSession(ctx, agent, req.SessionID, scopes, commonDatasetID)
 	var archivedHistory []archivedSessionQA
@@ -686,8 +701,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 			archivePresent && archivedHistoryHasEligiblePrompt(archivedHistory)
 		if alreadyRecalled || trivialHookPrompt(query) {
 			s.clearHookErrorIfSame(agent.ID, staleReadDenial)
-			resp["hits"], resp["context"] = []engine.SearchHit{}, ""
-			resp["degraded_to_chunks"], resp["partial"] = false, false
+			resp["hits"], resp["context"], resp["partial"] = []engine.SearchHit{}, "", false
 			writeJSON(w, 200, resp)
 			return
 		}
@@ -728,6 +742,9 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		}
 	}
 	suppressCurrentSessionRaw := attachRecentArchive || includeSessionCtx
+	hitFilter := func(raw []engine.SearchHit) []engine.SearchHit {
+		return recall.FilterHitsForSession(raw, req.SessionID, req.Purpose, suppressCurrentSessionRaw, suppressedEntryIDs)
+	}
 	started := time.Now()
 	out, err := recall.Execute(searchCtx, recall.SearchOptions{
 		Engine:                s.cfg.Engine,
@@ -741,9 +758,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		SessionID:             searchSessionID,
 		IncludeSessionContext: includeSessionCtx,
 		StrictHookRelevance:   isOrdinaryHook,
-		HitFilter: func(raw []engine.SearchHit) []engine.SearchHit {
-			return recall.FilterHitsForSession(raw, req.SessionID, req.Purpose, suppressCurrentSessionRaw, suppressedEntryIDs)
-		},
+		HitFilter:             hitFilter,
 	})
 	logSlowOrTimedOutSearch("hook_recall", mode, len(authScopes), started, err)
 	if writeEngineError(w, err) {
@@ -762,13 +777,28 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		}
 	}
 	hits := out.Hits
-	graphContext, degraded := out.GraphContext, out.DegradedToChunks
-	contextText := recall.FormatContext(hits, graphContext, recall.FormatOptions{
+	contextText := recall.FormatContext(hits, recall.FormatOptions{
 		CommonDatasetID: commonDatasetID,
 		SessionID:       req.SessionID,
 		Channel:         req.Channel,
 		Purpose:         req.Purpose,
 	})
+	if isOrdinaryHook && len(hits) == 0 && contextText == "" && hasHistoricalInquiryCue(query) {
+		probeOut, probeErr := recall.Execute(searchCtx, recall.SearchOptions{
+			Engine:              s.cfg.Engine,
+			Scopes:              authScopes,
+			Query:               query,
+			Mode:                mode,
+			Limit:               1,
+			NodeSets:            nodeSets,
+			SessionID:           searchSessionID,
+			StrictHookRelevance: false,
+			HitFilter:           hitFilter,
+		})
+		if probeErr == nil && len(probeOut.Hits) > 0 {
+			contextText = l1ZeroHitRecallHint
+		}
+	}
 	if attachRecentArchive {
 		if localContext := formatRecentArchiveWithBudget(archivedHistory, defaultRecentArchiveMaxChars); localContext != "" {
 			contextText = strings.TrimSpace(contextText + "\n\nRecent session history\n" + localContext)
@@ -794,13 +824,9 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if sid := strings.TrimSpace(req.SessionID); sid != "" && canTrackSession && len(hits) > 0 {
 		s.registerAnchorAdoption(ctx, agent.ID, sid, scopeDatasets, hits)
 	}
-	resp["hits"], resp["context"] = hits, contextText
-	resp["degraded_to_chunks"], resp["partial"] = degraded, out.Partial
+	resp["hits"], resp["context"], resp["partial"] = hits, contextText, out.Partial
 	if len(out.ScopeErrors) > 0 {
 		resp["scope_errors"] = out.ScopeErrors
-	}
-	if graphContext != nil {
-		resp["graph_context"] = graphContext
 	}
 	s.clearHookErrorIfSame(agent.ID, staleReadDenial)
 	writeJSON(w, 200, resp)
@@ -900,8 +926,8 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if req.Kind == "" {
 		req.Kind = engine.IngestKindCaptureQA
 	}
-	if req.Kind == engine.IngestKindDocument && req.ExtractMode == captureExtractToolGraph {
-		writeError(w, http.StatusBadRequest, "invalid_extract_mode", "tool graph extraction requires explicit review")
+	if req.ExtractMode != "" && req.ExtractMode != captureExtractDefault {
+		writeError(w, http.StatusBadRequest, "invalid_extract_mode", "unsupported extract_mode")
 		return
 	}
 	var content any
@@ -924,11 +950,6 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	}
 	if req.Kind == engine.IngestKindCaptureTrace && automatic && hooks.IsSelfCaptureTool(tracepolicy.ToolName(fields)) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_self_tool"})
-		return
-	}
-	if req.ExtractMode != "" && req.ExtractMode != captureExtractDefault &&
-		!(req.ExtractMode == captureExtractToolGraph && req.Kind == engine.IngestKindCaptureTrace && !automatic && supportsToolGraphExtraction(s.cfg.Engine)) {
-		writeEngineError(w, engine.ErrUnsupportedCapability)
 		return
 	}
 	req.archiveSession = req.Kind == engine.IngestKindDocument && strings.TrimSpace(req.SessionID) == ""
@@ -978,7 +999,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 			if writeDomainError(w, err) {
 				return
 			}
-			if !acl.CanAutoProcess || !computeToolGraphSettings(defaults.ToolGraphJSON, &p.ToolGraphJSON).Effective {
+			if !acl.CanAutoProcess || !computeToolEvidenceSettings(defaults.ToolEvidenceJSON, &p.ToolEvidenceJSON).Effective {
 				writeTraceSkip(w, traceSkipPolicy)
 				return
 			}

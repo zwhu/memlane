@@ -1125,7 +1125,7 @@ func TestSessionStartCompactRestore(t *testing.T) {
 		requireOK(t, Run(context.Background(), HostCodex, SessionStart, bytes.NewReader(payload), &runOut, cfg))
 		got := receiveHook(t, requests)
 		reject(t,
-			got.path != "/recall" || got.body["purpose"] != "compact_restore" || got.body["mode"] != "hybrid" ||
+			got.path != "/recall" || got.body["purpose"] != "compact_restore" || got.body["mode"] != "chunks" ||
 				got.body["include_session_context"] != true || got.body["channel"] != "automatic" ||
 				got.body["limit"] != float64(8) || got.body["query"] != "" || got.body["project_id"] != "proj-1",
 			"unexpected compact restore request: %+v", got)
@@ -1214,7 +1214,7 @@ func TestPreCompactAnchor(t *testing.T) {
 		requireOK(t, err)
 		got := receiveHook(t, requests)
 		reject(t,
-			got.path != "/recall" || got.body["purpose"] != "precompact" || got.body["mode"] != "hybrid" ||
+			got.path != "/recall" || got.body["purpose"] != "precompact" || got.body["mode"] != "chunks" ||
 				got.body["include_session_context"] != true || got.body["channel"] != "automatic" ||
 				got.body["limit"] != float64(5) || got.body["query"] != "keep current refactor state",
 			"unexpected PreCompact request: %+v", got)

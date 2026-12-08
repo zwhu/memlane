@@ -61,18 +61,17 @@ export function registerTools(pi: ExtensionAPI, call: MemoryCall) {
   });
   pi.registerTool({
     name: "cognee_recall", label: "Recall Memory",
-    description: "Recall authorized current project and common knowledge; project conventions take priority. Include queries to improve lexical and graph recall with alternate terms. Call memlane_read_archive to inspect exact original wording/context.",
+    description: "Recall authorized current project and common distilled memories and raw Q&A; project conventions take priority. Supply optional queries (0–4 colloquial, symptom-oriented, or bilingual synonyms) when wording may vary; omit queries for exact symbols, file paths, or error codes. Stop querying if 2 consecutive searches yield no new relevant clues. Call memlane_read_archive with session_id or entry_id when full transcript context is needed.",
     parameters: Type.Object({
       query: Type.String({ maxLength: 16000, description: "Natural-language query." }),
-      mode: Type.Optional(Type.Union([Type.Literal("hybrid"), Type.Literal("graph"), Type.Literal("chunks")])),
       queries: Type.Optional(Type.Array(Type.String({ maxLength: 512 }), {
         maxItems: 4,
-        description: 'Provide 1–4 synonyms, bilingual variants, or specific tool or symbol names for lexical and graph recall. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].',
+        description: 'Optional 0–4 colloquial, symptom-oriented, or bilingual synonyms for lexical recall. Omit queries when searching an exact symbol, file path, or error code. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].',
       })),
     }),
     async execute(_id, params, signal, _update, ctx) {
       const args = Array.isArray(params.queries) ? { query: params.query, queries: params.queries } : { query: params.query };
-      return tool(ctx, "recall", { ...args, mode: params.mode }, signal);
+      return tool(ctx, "recall", args, signal);
     },
   });
   pi.registerTool({

@@ -43,7 +43,7 @@ func (e *controllableHealthEngine) Health(ctx context.Context) (engine.HealthSta
 func TestHealthEndpointDecouplesGatewayAndEngine(t *testing.T) {
 	store := openTestStore(t)
 	eng := &controllableHealthEngine{
-		status: engine.HealthStatus{OK: true, Engine: "cognee", Capabilities: engine.Capabilities{HybridRecall: true}},
+		status: engine.HealthStatus{OK: true, Engine: "native", Capabilities: engine.Capabilities{SessionContext: true}},
 	}
 	state := daemonkit.StateStarting
 	srv := newTestGateway(t, Config{
@@ -107,7 +107,7 @@ func TestCapabilitiesEndpointNonBlockingAndEpochRefresh(t *testing.T) {
 	eng.mu.Lock()
 	eng.delay = 0
 	eng.err = nil
-	eng.status = engine.HealthStatus{OK: true, Engine: "cognee", Capabilities: engine.Capabilities{HybridRecall: true, ToolGraph: true}}
+	eng.status = engine.HealthStatus{OK: true, Engine: "native", Capabilities: engine.Capabilities{SessionContext: true}}
 	eng.mu.Unlock()
 
 	srv.NotifyEngineStatus(true, "")
@@ -117,14 +117,14 @@ func TestCapabilitiesEndpointNonBlockingAndEpochRefresh(t *testing.T) {
 	for time.Now().Before(deadline) {
 		second = manageJSON[map[string]any](t, srv, http.MethodGet, "/api/capabilities", "", http.StatusOK)
 		caps, _ := second["capabilities"].(map[string]any)
-		if second["engine_ready"] == true && caps["hybrid_recall"] == true {
+		if second["engine_ready"] == true && caps["session_context"] == true {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	caps, _ := second["capabilities"].(map[string]any)
 	nextEpoch, _ := second["capabilities_epoch"].(float64)
-	if second["engine_ready"] != true || caps["hybrid_recall"] != true || nextEpoch <= initialEpoch {
+	if second["engine_ready"] != true || caps["session_context"] != true || nextEpoch <= initialEpoch {
 		t.Fatalf("expected refreshed capabilities and incremented epoch, initial=%v second=%+v", initialEpoch, second)
 	}
 }

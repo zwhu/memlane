@@ -42,7 +42,7 @@ type projectView struct {
 	Applied         map[string]projectApplied `json:"applied"`
 	CodeConfigured  bool                      `json:"code_configured"`
 	Inbox           InboxSummary              `json:"inbox"`
-	ToolGraph       toolGraphSettingsView     `json:"tool_graph"`
+	ToolEvidence    toolEvidenceSettingsView  `json:"tool_evidence"`
 
 	RecentFiltered []CaptureFilterEventView `json:"recent_filtered,omitempty"`
 }
@@ -104,7 +104,7 @@ func (s *Server) summarizeProject(ctx context.Context, p domain.Project) (wire.P
 	return summary, inbox, nil
 }
 
-func (s *Server) projectView(ctx context.Context, p domain.Project, toolGraphJSON string, agents []accessAgent) (projectView, error) {
+func (s *Server) projectView(ctx context.Context, p domain.Project, toolEvidenceJSON string, agents []accessAgent) (projectView, error) {
 	summary, inbox, err := s.summarizeProject(ctx, p)
 	if err != nil {
 		return projectView{}, err
@@ -114,7 +114,7 @@ func (s *Server) projectView(ctx context.Context, p domain.Project, toolGraphJSO
 		ID: p.ID, DatasetName: p.DatasetName, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
 		DesiredRevision: int64(p.DesiredRevision), CodeConfigured: p.CodeConfigured,
 	}
-	view.ToolGraph = computeToolGraphSettings(toolGraphJSON, &p.ToolGraphJSON)
+	view.ToolEvidence = computeToolEvidenceSettings(toolEvidenceJSON, &p.ToolEvidenceJSON)
 	err = s.populateProjectAccess(ctx, &view, "project", p.AppliedJSON, agents)
 	return view, err
 }
@@ -131,14 +131,14 @@ func catalogCounts(ctx context.Context, db sqlRead, ds string, out *wire.Project
 		Scan(&out.KnowledgeCount, &out.RawDocCount, &out.SessionCount, &out.CatalogVersion)
 }
 
-func (s *Server) projectViews(ctx context.Context, toolGraphJSON string, agents []accessAgent) ([]projectView, error) {
+func (s *Server) projectViews(ctx context.Context, toolEvidenceJSON string, agents []accessAgent) ([]projectView, error) {
 	projects, err := s.store.ListProjects(ctx)
 	if err != nil {
 		return nil, err
 	}
 	views := make([]projectView, 0, len(projects))
 	for _, project := range projects {
-		view, err := s.projectView(ctx, project, toolGraphJSON, agents)
+		view, err := s.projectView(ctx, project, toolEvidenceJSON, agents)
 		if err != nil {
 			return nil, err
 		}
@@ -157,7 +157,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	views, err := s.projectViews(ctx, defaults.ToolGraphJSON, agents)
+	views, err := s.projectViews(ctx, defaults.ToolEvidenceJSON, agents)
 	if writeDomainError(w, err) {
 		return
 	}
@@ -177,8 +177,8 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"projects": views, "agents": agents, "common": common,
-		"tool_graph": computeToolGraphSettings(defaults.ToolGraphJSON, nil),
-		"defaults":   map[string]any{"access": defaults.Access, "capture": defaults.Capture, "auto_process": defaults.AutoProcess}, "revision": defaults.Revision})
+		"tool_evidence": computeToolEvidenceSettings(defaults.ToolEvidenceJSON, nil),
+		"defaults":      map[string]any{"access": defaults.Access, "capture": defaults.Capture, "auto_process": defaults.AutoProcess}, "revision": defaults.Revision})
 }
 
 func (s *Server) checkRegistryRevision(ctx context.Context, expected *int) error {
@@ -199,7 +199,7 @@ func (s *Server) respondProject(w http.ResponseWriter, r *http.Request, p domain
 		return
 	}
 	defaults, _ := s.store.GetRegistryDefaults(ctx)
-	view, err := s.projectView(ctx, p, defaults.ToolGraphJSON, agents)
+	view, err := s.projectView(ctx, p, defaults.ToolEvidenceJSON, agents)
 	writeStoreResult(w, status, view, err)
 }
 

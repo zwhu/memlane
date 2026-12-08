@@ -114,7 +114,7 @@ func traceSchemaName(req *bridge.ParsedRequest) string {
 
 func traceSchemaLabel(value string) string {
 	return traceLabel(value,
-		"CodingDistillAndGraph", "CodingDistillOnly", "LessonAdjudication", "GraphExtraction",
+		"CodingDistill", "DocumentDistill", "LessonAdjudication",
 		"MemlaneSchemaCheck", "MemlaneNativeSchemaCheck", "MemlaneQualityCheck", "text")
 }
 

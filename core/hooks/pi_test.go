@@ -15,7 +15,7 @@ import (
 
 const (
 	previousPiToolsSHA256 = "ff546c88733c6fed21c9eb507b23f689d9500f61af13eb20d99d7ff31ca63422"
-	currentPiToolsSHA256  = "90769b6b515dd0488e4d49dd6bf099fbfa758a9a9a9a396c8c1daa2a91846676"
+	currentPiToolsSHA256  = "d4ddb055d3b90cbe55696aa40dcbf86aa28bcd7ba51a24712e8da996d1193086"
 	preV29PiToolsSHA256   = "1faacc0b6f05613576b9a0899e1dfec27e656af348e017a364deca3659b52f5a"
 	queriesPiToolsSHA256  = "ee03f196380fab5fe9e52a0cc398df9885506393f70d84f009b1290ba4fcb4d6"
 )
@@ -74,8 +74,8 @@ func TestPiUpgradesPreviousOfficialBundle(t *testing.T) {
 	result, err := InstallHostConfig(opts)
 	reject(t, err != nil || !result.Applied || len(result.Previews) != 1, "install applied=%t edits=%d err=%v, want one applied edit", result.Applied, len(result.Previews), err)
 	upgraded := readConfig(t, toolsPath)
-	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(upgraded))); got != currentPiToolsSHA256 || !strings.Contains(upgraded, "queries") || !strings.Contains(upgraded, "mode") {
-		t.Fatalf("upgraded tools SHA-256 = %s, want %s and support for queries and mode", got, currentPiToolsSHA256)
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(upgraded))); got != currentPiToolsSHA256 || !strings.Contains(upgraded, "queries") || strings.Contains(upgraded, `Type.Literal("graph")`) {
+		t.Fatalf("upgraded tools SHA-256 = %s, want %s with queries and without graph mode", got, currentPiToolsSHA256)
 	}
 	files["tools.ts"] = string(edit.After)
 	checkPiFiles(t, dir, files)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -54,6 +55,35 @@ type recallArgs struct {
 	Limit         int               `json:"limit"`
 }
 
+func (s *Server) burstScopeKey(ctx context.Context, selected projectSelector, allAuthorized bool) string {
+	if allAuthorized {
+		return "all_authorized"
+	}
+	selected = selected.normalized()
+	if selected.empty() {
+		return "anchor"
+	}
+	if project, err := selectProject(ctx, s.store, selected); err == nil && project.ID != "" {
+		return "project:" + project.ID
+	}
+	if selected.ProjectID != "" {
+		return "project:" + selected.ProjectID
+	}
+	return "path:" + selected.ProjectPath
+}
+
+func (s *Server) readArchive(ctx context.Context, agent domain.Agent, req ReadArchiveRequest) (any, error) {
+	scopeKey := s.burstScopeKey(ctx, projectSelector{ProjectID: req.ProjectID, ProjectPath: req.ProjectPath}, req.AllAuthorized)
+	if !s.burst.allow(agent.ID, scopeKey) {
+		return map[string]any{
+			"rate_limited": true,
+			"messages":     []ArchiveMessage{},
+			"message":      fmt.Sprintf("Per-turn recall query budget (%d) exhausted; stop querying and answer with gathered evidence.", s.burst.budget()),
+		}, nil
+	}
+	return s.cfg.Archive.ReadArchive(ctx, agent, req)
+}
+
 func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs) (any, error) {
 	args.projectSelector = args.projectSelector.normalized()
 	if strings.TrimSpace(args.Query) == "" || args.Limit < 0 {
@@ -73,11 +103,9 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs
 	}
 	mode := engine.SearchMode(strings.TrimSpace(string(args.Mode)))
 	if mode == "" {
-		mode = engine.SearchModeHybrid
+		mode = engine.SearchModeChunks
 	}
-	switch mode {
-	case engine.SearchModeHybrid, engine.SearchModeGraph, engine.SearchModeChunks:
-	default:
+	if mode != engine.SearchModeChunks {
 		return nil, domain.ErrInvalidArgument
 	}
 	if args.Limit == 0 {
@@ -88,6 +116,14 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs
 	if err != nil {
 		s.observeUnassociatedWorkspace(ctx, agent, args.projectSelector, err, "mcp_recall")
 		return nil, err
+	}
+	scopeKey := s.burstScopeKey(ctx, args.projectSelector, args.AllAuthorized)
+	if !s.burst.allow(agent.ID, scopeKey) {
+		return map[string]any{
+			"rate_limited": true,
+			"hits":         []engine.SearchHit{},
+			"message":      fmt.Sprintf("Per-turn recall query budget (%d) exhausted; stop querying and answer with gathered evidence.", s.burst.budget()),
+		}, nil
 	}
 
 	searchCtx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
@@ -136,17 +172,12 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, args recallArgs
 		s.cfg.OnRecall(RecallObservation{AgentID: agent.ID, EventID: id, Channel: "mcp", ReceivedAt: at, Hits: recorded})
 	}
 	reply := map[string]any{
-		"hits":               out.Hits,
-		"channel":            "mcp",
-		"mode":               mode,
-		"degraded_to_chunks": out.DegradedToChunks,
-		"partial":            out.Partial,
+		"hits":    out.Hits,
+		"channel": "mcp",
+		"partial": out.Partial,
 	}
 	if len(out.ScopeErrors) > 0 {
 		reply["scope_errors"] = out.ScopeErrors
-	}
-	if out.GraphContext != nil {
-		reply["graph_context"] = out.GraphContext
 	}
 	return reply, nil
 }

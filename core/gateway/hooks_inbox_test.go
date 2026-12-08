@@ -576,20 +576,12 @@ func TestDescribeInboxFailureEngineInternalError(t *testing.T) {
 
 type hybridRecallTestEngine struct {
 	*fakeEngine
-	mu           sync.Mutex
-	graphContext *engine.GraphSearchContext
-	extractHook  func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error)
+	mu          sync.Mutex
+	extractHook func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error)
 }
 
 func (h *hybridRecallTestEngine) Search(ctx context.Context, in engine.SearchRequest) (engine.SearchResult, error) {
-	res, err := h.fakeEngine.Search(ctx, in)
-	if err != nil {
-		return res, err
-	}
-	h.mu.Lock()
-	res.GraphContext = h.graphContext
-	h.mu.Unlock()
-	return res, nil
+	return h.fakeEngine.Search(ctx, in)
 }
 
 func (h *hybridRecallTestEngine) Extract(ctx context.Context, in engine.ExtractRequest) (engine.ExtractResult, error) {
@@ -623,9 +615,11 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 	grantTestProject(t, s, domain.AccessRead)
 	manage(t, s, "PUT", "/api/common/acl/agent", `{"access":"read"}`, 200)
 
-	// Invalid mode / purpose rejected with 400 before hitting engine.
-	requireCode(t, request(t, s, "POST", "/recall", `{"project_id":"p","query":"q","mode":"bogus"}`,
-		map[string]string{"X-Api-Key": testAgent}, 400), "invalid_recall")
+	// Invalid/retired mode or purpose rejected with 400 before hitting engine.
+	for _, badMode := range []string{"bogus", "graph", "hybrid"} {
+		requireCode(t, request(t, s, "POST", "/recall", fmt.Sprintf(`{"project_id":"p","query":"q","mode":%q}`, badMode),
+			map[string]string{"X-Api-Key": testAgent}, 400), "invalid_recall")
+	}
 	requireCode(t, request(t, s, "POST", "/recall", `{"project_id":"p","query":"q","purpose":"unknown"}`,
 		map[string]string{"X-Api-Key": testAgent}, 400), "invalid_recall")
 	if len(fake.search) != 0 {
@@ -637,55 +631,8 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 		{DatasetID: "ds", DocumentID: "self-1", Title: "Current transcript", Snippet: "Session ID: sess-1\nUser: current question"},
 		{DatasetID: "ds", DocumentID: "self-2", Title: "Current learning", Snippet: "# Session learning 2026-11-26 (session sess-1)\nEchoed learning"},
 		{DatasetID: "ds", DocumentID: "prefix-ok", Title: "Other session", Snippet: "Session ID: sess-10\nUser: keep prefix neighbor", Metadata: map[string]any{"kind": "raw_doc"}},
-		{DatasetID: "ds", DocumentID: "distilled-1", Title: "WAL rule", Snippet: "Always set PRAGMA journal_size_limit on SQLite WAL.", Metadata: map[string]any{"lesson_type": "convention"}},
+		{DatasetID: "ds", DocumentID: "distilled-1", SessionID: "sess-9", Title: "WAL rule", Snippet: "Always set PRAGMA journal_size_limit on SQLite WAL.", Metadata: map[string]any{"lesson_type": "convention", "effective_date": "2026-12-01"}},
 		{DatasetID: "common", DocumentID: "common-1", Title: "General Go tip", Snippet: "Prefer concise error messages."},
-	}
-	eng.graphContext = &engine.GraphSearchContext{
-		Entities: []engine.GraphSearchEntity{
-			{
-				DatasetID: "secret-ds",
-				Name:      "SecretEntity",
-				Type:      "Service",
-				Edges:     []engine.GraphSearchEdge{{Text: "SecretEntity stores private keys."}},
-				Conflicts: []string{"Secret conflict must not leak"},
-			},
-			{
-				DatasetID: "ds",
-				Name:      "OnlyNoiseEntity",
-				Type:      "Concept",
-				Edges: []engine.GraphSearchEdge{
-					{Text: "OnlyNoiseEntity is a concept."},
-					{Text: "OnlyNoiseEntity belongs to set session_learnings."},
-				},
-			},
-			{
-				DatasetID: "ds",
-				Name:      "Gateway",
-				Type:      "Component",
-				Edges: []engine.GraphSearchEdge{
-					{Text: "Gateway is a web service."},
-					{Text: "Gateway belongs to set core"},
-					{Text: "Gateway enforces project ACL before search.", Authoritative: true},
-					{Text: "Gateway used legacy sync ingest.", Superseded: true},
-				},
-				Conflicts: []string{"Ingest switched from sync to async inbox."},
-			},
-		},
-		Facts: []engine.GraphSearchFact{
-			{DatasetID: "secret-ds", Text: "Secret fact must be dropped."},
-			{DatasetID: "ds", Text: "Gateway is an application."},
-			{DatasetID: "ds", Text: "Gateway enforces project ACL before search."},
-			{DatasetID: "ds", Text: "Daemon holds flock on .service-owner."},
-		},
-		Conflicts: []engine.GraphSearchConflict{
-			{DatasetID: "secret-ds", Text: "Secret conflict must not leak"},
-			{DatasetID: "secret-ds", Text: "Chunk secret conflict must not leak"},
-			{DatasetID: "", Text: "Unscoped conflict must not leak"},
-			{DatasetID: "ds", Text: "Ingest switched from sync to async inbox."},
-			{DatasetID: "ds", Text: "Ingest switched from sync to async inbox."},
-		},
-		SessionGuidance:  "## Active session guidance\nKeep focus on recall ACL filtering.",
-		DegradedToChunks: true,
 	}
 
 	out := agentRequest(t, s, "/recall", `{
@@ -703,17 +650,19 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 			primaryReq = sr
 		}
 	}
-	if primaryReq.Mode != engine.SearchModeHybrid {
-		t.Fatalf("default mode = %q, want hybrid", primaryReq.Mode)
+	if primaryReq.Mode != engine.SearchModeChunks {
+		t.Fatalf("default mode = %q, want chunks", primaryReq.Mode)
 	}
 	if primaryReq.Filters.IncludeSessionContext ||
 		!slices.Equal(primaryReq.Filters.NodeSets, []string{"session_learnings", "user_context"}) {
 		t.Fatalf("unexpected search filters: %+v", primaryReq.Filters)
 	}
 
-	// Verify response metadata & ACL-filtered hits (current session excluded, prefix neighbor kept, secret excluded).
-	if out["mode"] != "hybrid" || out["degraded_to_chunks"] != true {
-		t.Fatalf("unexpected mode/degraded fields: %+v", out)
+	// Verify response omits retired graph/mode fields and returns ACL-filtered hits.
+	for _, retired := range []string{"mode", "degraded_to_chunks", "graph_context"} {
+		if _, present := out[retired]; present {
+			t.Fatalf("response should omit retired field %q: %+v", retired, out)
+		}
 	}
 	rawHits := out["hits"].([]any)
 	hitIDs := make([]string, 0, len(rawHits))
@@ -724,64 +673,29 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 		t.Fatalf("filtered hit IDs = %v, want [prefix-ok distilled-1 common-1]", hitIDs)
 	}
 
-	// Verify graph_context strictly filtered to authorized scopes.
-	rawGC, err := json.Marshal(out["graph_context"])
-	must(t, err)
-	gcJSON := string(rawGC)
-	for _, forbidden := range []string{"secret-ds", "SecretEntity", "Secret fact", "Secret conflict", "Chunk secret conflict", "Unscoped conflict", "secretFunc"} {
-		if strings.Contains(gcJSON, forbidden) {
-			t.Fatalf("graph_context leaked unauthorized %q: %s", forbidden, gcJSON)
-		}
-	}
-
-	// Verify rendered Markdown context denoising, self-filtering, dedupe, and section ordering.
+	// Verify rendered Markdown context provenance, self-filtering, and section ordering.
 	contextText := out["context"].(string)
 	for _, absent := range []string{
-		"SecretEntity", "Secret fact", "Secret conflict", "Chunk secret conflict", "Unscoped conflict", "secretFunc", "classified",
-		"OnlyNoiseEntity", "is a web service", "belongs to set core", "Gateway is an application",
-		"current question", "Echoed learning",
+		"classified", "current question", "Echoed learning",
 	} {
 		if strings.Contains(contextText, absent) {
 			t.Fatalf("context should not contain %q:\n%s", absent, contextText)
 		}
 	}
-	if strings.Count(strings.ToLower(contextText), "## active session guidance") != 1 {
-		t.Fatalf("active session guidance heading duplicated:\n%s", contextText)
-	}
-	if strings.Count(contextText, "Ingest switched from sync to async inbox.") != 1 {
-		t.Fatalf("conflict was not deduplicated:\n%s", contextText)
-	}
-	if strings.Count(contextText, "Gateway enforces project ACL before search.") != 1 {
-		t.Fatalf("entity edge duplicated in facts:\n%s", contextText)
-	}
 	for _, want := range []string{
-		"## Conflicts & Updates",
-		"## Relevant Entities",
-		"- **Gateway** (Component)",
-		"[authoritative]",
-		"[superseded]",
-		"## Related Facts",
-		"Daemon holds flock on .service-owner.",
-		"## Active Session Guidance",
-		"Keep focus on recall ACL filtering.",
 		"## Project Memories",
-		"WAL rule",
+		"[mem:distilled-1 | session:sess-9 | date:2026-12-01] **WAL rule**",
 		"## Project Transcripts",
 		"keep prefix neighbor",
 		"## Common Reference",
 		"Project conventions take precedence over common reference.",
-		"General Go tip",
+		"[mem:common-1] **General Go tip**",
 	} {
 		if !strings.Contains(contextText, want) {
 			t.Fatalf("context missing %q:\n%s", want, contextText)
 		}
 	}
-	// Check section ordering: Conflicts -> Entities -> Facts -> Guidance -> Code -> Project Memories -> Transcripts -> Common.
 	orderMarkers := []string{
-		"## Conflicts & Updates",
-		"## Relevant Entities",
-		"## Related Facts",
-		"## Active Session Guidance",
 		"## Project Memories",
 		"## Project Transcripts",
 		"## Common Reference",
@@ -810,6 +724,69 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 	}
 }
 
+func TestL1DualGatedZeroHitNavigationHint(t *testing.T) {
+	var mu sync.Mutex
+	var searchReqs []engine.SearchRequest
+	var probeHits []engine.SearchHit
+	s, _, _ := testServer(t, func(cfg *Config) {
+		base := cfg.Engine.(*fakeEngine)
+		cfg.Engine = &l1ProbeTestEngine{
+			fakeEngine: base,
+			onSearch: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+				mu.Lock()
+				searchReqs = append(searchReqs, req)
+				hits := slices.Clone(probeHits)
+				mu.Unlock()
+				if req.Filters.StrictHookRelevance {
+					return engine.SearchResult{OK: true}, nil
+				}
+				return engine.SearchResult{OK: true, Hits: hits}, nil
+			},
+		}
+	})
+	grantTestProject(t, s, domain.AccessRead)
+
+	// 1. Ordinary coding prompt (no history cue) -> 0 bytes, no Gate 2 probe.
+	probeHits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "mem-1", Title: "Candidate", Snippet: "Body"}}
+	out := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-coding","query":"refactor http handler timeout","channel":"automatic"}`, 200)
+	if out["context"] != "" || len(searchReqs) != 1 {
+		t.Fatalf("ordinary coding prompt: context=%q reqs=%d, want empty context and 1 req", out["context"], len(searchReqs))
+	}
+
+	// 2. Historical prompt with 0 lexical candidates on Gate 2 -> 0 bytes.
+	searchReqs = nil
+	probeHits = nil
+	out = agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-empty","query":"为什么之前决定放弃 Graph?","channel":"automatic"}`, 200)
+	if out["context"] != "" || len(searchReqs) != 2 || searchReqs[1].Filters.StrictHookRelevance || searchReqs[1].Limit != 1 {
+		t.Fatalf("empty Gate 2 probe: context=%q reqs=%+v", out["context"], searchReqs)
+	}
+
+	// 3. Historical prompt where only current-session hit exists -> filtered out -> 0 bytes.
+	searchReqs = nil
+	probeHits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "self-hit", Title: "Current", Snippet: "Session ID: s-self\nUser: hi"}}
+	out = agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-self","query":"上次排查的根因是什么?","channel":"automatic"}`, 200)
+	if out["context"] != "" {
+		t.Fatalf("current-session-only probe should stay silent, got %q", out["context"])
+	}
+
+	// 4. Historical prompt with >=1 external lexical candidate -> concise 1-line hint.
+	searchReqs = nil
+	probeHits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "mem-hist", Title: "Past decision", Snippet: "Chose FTS5"}}
+	out = agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-hit","query":"why did we choose FTS5 in an earlier session?","channel":"automatic"}`, 200)
+	if out["context"] != l1ZeroHitRecallHint || len(out["hits"].([]any)) != 0 || out["event_id"] != "" {
+		t.Fatalf("dual-gated hint response = %+v, want hint %q", out, l1ZeroHitRecallHint)
+	}
+}
+
+type l1ProbeTestEngine struct {
+	*fakeEngine
+	onSearch func(context.Context, engine.SearchRequest) (engine.SearchResult, error)
+}
+
+func (e *l1ProbeTestEngine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+	return e.onSearch(ctx, req)
+}
+
 func TestRecallContextBudgetAndPrecompactKeepsCurrentSession(t *testing.T) {
 	longSnippet := strings.Repeat("项目架构规范", 400) // 2400 runes (> 1200 per-passage cap)
 	hits := []engine.SearchHit{
@@ -821,12 +798,8 @@ func TestRecallContextBudgetAndPrecompactKeepsCurrentSession(t *testing.T) {
 		{DatasetID: "ds", DocumentID: "d5", Title: "Distilled 5", Snippet: strings.Repeat("e", 1500), Metadata: map[string]any{"lesson_type": "constraint"}},
 		{DatasetID: "common", DocumentID: "c1", Title: "Common 1", Snippet: strings.Repeat("z", 1500)},
 	}
-	gc := &engine.GraphSearchContext{
-		Conflicts:       []engine.GraphSearchConflict{{DatasetID: "ds", Text: "Critical migration conflict must survive tight budget."}},
-		SessionGuidance: "Active guidance priority 3.",
-	}
 
-	normal := recall.FormatContext(hits, gc, recall.FormatOptions{
+	normal := recall.FormatContext(hits, recall.FormatOptions{
 		CommonDatasetID: "common",
 		SessionID:       "sess-now",
 		Purpose:         "",
@@ -840,17 +813,14 @@ func TestRecallContextBudgetAndPrecompactKeepsCurrentSession(t *testing.T) {
 	if strings.Contains(normal, "active turn") {
 		t.Fatalf("normal recall should exclude current-session hit:\n%s", normal)
 	}
-	if !strings.Contains(normal, "Critical migration conflict") || !strings.Contains(normal, "Active guidance priority 3.") {
-		t.Fatalf("high-priority conflict/guidance dropped under budget:\n%s", normal)
-	}
 	// Each passage must be capped at <= 1200 runes.
 	for _, line := range strings.Split(normal, "\n") {
-		if strings.HasPrefix(line, "- **Distilled ") && utf8.RuneCountInString(line) > recall.DefaultPassageMaxChars {
+		if strings.Contains(line, "**Distilled ") && utf8.RuneCountInString(line) > recall.DefaultPassageMaxChars {
 			t.Fatalf("passage exceeded %d runes: %d", recall.DefaultPassageMaxChars, utf8.RuneCountInString(line))
 		}
 	}
 
-	precompact := recall.FormatContext(hits[:2], nil, recall.FormatOptions{
+	precompact := recall.FormatContext(hits[:2], recall.FormatOptions{
 		CommonDatasetID: "common",
 		SessionID:       "sess-now",
 		Purpose:         "precompact",
@@ -878,7 +848,7 @@ func TestRecallCompactEmptyQueryResolution(t *testing.T) {
 	// Empty query with precompact / compact_restore and no prior prompt returns clean 200 without calling engine.
 	for _, purpose := range []string{"precompact", "compact_restore"} {
 		out := agentRequest(t, s, "/recall", fmt.Sprintf(`{"project_id":"p","session_id":"s-empty","purpose":%q}`, purpose), 200)
-		if out["ok"] != true || out["event_id"] != "" || out["context"] != "" || out["mode"] != "hybrid" || len(out["hits"].([]any)) != 0 {
+		if out["ok"] != true || out["event_id"] != "" || out["context"] != "" || len(out["hits"].([]any)) != 0 {
 			t.Fatalf("%s empty recall = %+v", purpose, out)
 		}
 	}

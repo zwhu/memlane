@@ -242,7 +242,6 @@ func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID
 	reader, ok := w.cfg.Engine.(interface {
 		ConfirmSessionEntryCoverage(context.Context, engine.ExtractRequest) ([]string, error)
 	})
-	previewer, canPreview := engine.AsToolGraphPreviewer(w.cfg.Engine)
 	items, err := w.store.ListUnknownSessionExtractions(ctx, projectID)
 	if err != nil {
 		return nil, err
@@ -255,24 +254,14 @@ func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID
 		scope := engine.Scope{DatasetID: item.DatasetID, UserID: item.UserID}
 		sessions, entries := []string{item.SessionID}, []string{item.EntryID}
 		var proofErr error
-		switch {
-		case item.EntryID == "":
-		case item.Kind == string(engine.IngestKindCaptureTrace) && item.Mode == string(captureExtractToolGraph):
-			if !canPreview {
-				continue
-			}
-			proof, err := previewer.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{
-				Scope: scope, SessionIDs: sessions, ExpectedEntryIDs: entries, RequireSources: true,
-			})
-			covered, proofErr = proof.OK && proof.EntryCoverage[item.EntryID], err
-		default:
+		if item.EntryID != "" {
 			if !ok {
 				continue
 			}
-			confirmed, err := reader.ConfirmSessionEntryCoverage(ctx, engine.ExtractRequest{
+			confirmedEntries, err := reader.ConfirmSessionEntryCoverage(ctx, engine.ExtractRequest{
 				Mode: engine.ExtractModeSessions, Scope: scope, SessionIDs: sessions, ExpectedEntryIDs: entries,
 			})
-			covered, proofErr = slices.Contains(confirmed, item.EntryID), err
+			covered, proofErr = slices.Contains(confirmedEntries, item.EntryID), err
 		}
 		if proofErr != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("%w: %w", errRetryEngine, proofErr))
@@ -416,7 +405,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		if !delivered {
 			return false, nil
 		}
-		if item.Kind == string(engine.IngestKindCaptureTrace) && item.ExtractMode != string(captureExtractToolGraph) {
+		if item.Kind == string(engine.IngestKindCaptureTrace) {
 			return true, nil
 		}
 		if item.Kind == string(engine.IngestKindDocument) {
@@ -503,9 +492,6 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		}
 		return err
 	}
-	if item.Kind != string(engine.IngestKindDocument) && item.ExtractMode == string(captureExtractToolGraph) {
-		req.Mode = engine.ExtractModeToolGraph
-	}
 	req.AuthorizeResult = req.AuthorizeWork
 	req.OnDispatched = func() error { return store.AdvanceGatewayExtraction(ctx, attempt, "dispatched") }
 	req.OnEnginePhase = func(phase string) error { return store.AdvanceGatewayExtraction(ctx, attempt, phase) }
@@ -519,13 +505,6 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	phase, code := decision.NextPhase, decision.ReasonCode
 	if req.Mode == engine.ExtractModeDocuments && err == nil && !slices.Contains(result.TouchedDocIDs, item.DocumentID) {
 		phase, code = "unknown", "result_unconfirmed"
-	}
-	if req.Mode == engine.ExtractModeToolGraph && err == nil {
-		if slices.ContainsFunc(req.ExpectedEntryIDs, func(id string) bool { return !slices.Contains(result.CoveredEntryIDs, id) }) {
-			phase, code = "unknown", "result_unconfirmed"
-		} else {
-			phase = "succeeded"
-		}
 	}
 	var detail string
 	if decision.IncludeDiagnostic {

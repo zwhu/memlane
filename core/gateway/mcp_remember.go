@@ -63,7 +63,7 @@ func (m rememberService) Remember(ctx context.Context, in mcp.RememberRequest) (
 		if err != nil {
 			return mcp.RememberResult{}, err
 		}
-		if !acl.CanAutoProcess || !computeToolGraphSettings(defaults.ToolGraphJSON, &in.Project.ToolGraphJSON).Effective {
+		if !acl.CanAutoProcess || !computeToolEvidenceSettings(defaults.ToolEvidenceJSON, &in.Project.ToolEvidenceJSON).Effective {
 			return mcp.RememberResult{OK: true, Status: "skipped", DatasetID: in.Project.DatasetID}, nil
 		}
 		if tracepolicy.LowSignalAutoTrace(in.Agent.Kind, normalized, command, uncertain) {

@@ -31,20 +31,9 @@ func (e *expandedRecallEngine) Search(_ context.Context, req engine.SearchReques
 	case "manager":
 		out.Hits = []engine.SearchHit{{DatasetID: ds, DocumentID: "both", Title: "primary", Score: .35},
 			{DatasetID: ds, DocumentID: "main", Title: "primary only", Score: .21}}
-		out.GraphContext = &engine.GraphSearchContext{
-			Entities: []engine.GraphSearchEntity{{DatasetID: ds, Name: "Packages", Edges: []engine.GraphSearchEdge{{Text: "primary edge"}}}},
-			Facts:    []engine.GraphSearchFact{{DatasetID: ds, Text: "primary fact"}},
-		}
 	case "pnpm", "yarn":
 		out.Hits = []engine.SearchHit{{DatasetID: ds, DocumentID: "extra", Title: "extra only", Score: .07},
 			{DatasetID: ds, DocumentID: "both", Title: "extension", Score: .01}}
-		out.GraphContext = &engine.GraphSearchContext{
-			Entities: []engine.GraphSearchEntity{
-				{DatasetID: ds, Name: " Packages ", Edges: []engine.GraphSearchEdge{{Text: "extra edge"}}},
-				{DatasetID: "private", Name: "private entity"},
-			},
-			Facts: []engine.GraphSearchFact{{DatasetID: ds, Text: "primary fact"}, {DatasetID: ds, Text: "extra fact"}},
-		}
 	}
 	return out, nil
 }
@@ -83,27 +72,24 @@ func TestHTTPRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 			t.Fatalf("%s: queries = %v", tc.args, gotQueries)
 		}
 		out := decodeResponse[struct {
-			EventID      string `json:"event_id"`
-			Hits         []engine.SearchHit
-			GraphContext *engine.GraphSearchContext `json:"graph_context"`
+			EventID string `json:"event_id"`
+			Hits    []engine.SearchHit
 		}](t, w)
-		if out.EventID == "" || out.GraphContext == nil || strings.Contains(w.Body.String(), "private") {
+		if out.EventID == "" || strings.Contains(w.Body.String(), "private") {
 			t.Fatalf("recall response = %s", w.Body)
 		}
 		if i == 0 {
-			wantKeys := []string{"channel", "common_included", "context", "degraded_to_chunks", "event_id", "graph_context", "hits", "mode", "ok", "partial", "scopes"}
+			wantKeys := []string{"channel", "common_included", "context", "event_id", "hits", "ok", "partial", "scopes"}
 			got := decodeResponse[map[string]any](t, w)
-			if !slices.Equal(slices.Sorted(maps.Keys(got)), wantKeys) || got["channel"] != "automatic" || got["mode"] != "hybrid" ||
+			if !slices.Equal(slices.Sorted(maps.Keys(got)), wantKeys) || got["channel"] != "automatic" ||
 				len(out.Hits) != 2 || out.Hits[0].Score != .35 || out.Hits[1].Score != .21 {
 				t.Fatalf("legacy recall response = %s", w.Body)
 			}
 		} else {
-			gc := out.GraphContext
 			if len(out.Hits) != 3 || out.Hits[0].DocumentID != "both" || out.Hits[0].Title != "primary" ||
 				out.Hits[1].DocumentID != "main" || out.Hits[2].DocumentID != "extra" ||
-				out.Hits[0].Score <= out.Hits[1].Score || out.Hits[1].Score <= out.Hits[2].Score ||
-				len(gc.Entities) != 1 || len(gc.Entities[0].Edges) != 2 || len(gc.Facts) != 2 {
-				t.Fatalf("expected fused hits and graph: %s", w.Body)
+				out.Hits[0].Score <= out.Hits[1].Score || out.Hits[1].Score <= out.Hits[2].Score {
+				t.Fatalf("expected fused hits: %s", w.Body)
 			}
 		}
 		for _, hit := range out.Hits {

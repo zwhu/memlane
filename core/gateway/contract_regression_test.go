@@ -61,7 +61,6 @@ func (m *contractMockEngine) Health(context.Context) (engine.HealthStatus, error
 		Mode:        engine.HealthModeReady,
 		ModelDigest: m.modelDigest,
 		Capabilities: engine.Capabilities{
-			ToolGraph:      true,
 			LanguageEgress: true,
 			ModelHandoff:   true,
 		},
@@ -125,10 +124,6 @@ func (m *contractMockEngine) GetItem(context.Context, engine.Scope, string) (eng
 }
 
 func (m *contractMockEngine) DeleteItem(context.Context, engine.Scope, string) error { return nil }
-
-func (m *contractMockEngine) Graph(context.Context, engine.GraphRequest) (engine.GraphPayload, error) {
-	return engine.GraphPayload{OK: true}, nil
-}
 
 func openContractStoreAndServer(t *testing.T, eng *contractMockEngine, agentTokens map[string]string) (*domain.Store, *gateway.Server) {
 	t.Helper()
@@ -431,7 +426,7 @@ func TestContractBatchCaptureTraceFastPathAndQASessionExtract(t *testing.T) {
 	store, srv := openContractStoreAndServer(t, eng, map[string]string{"agent-batch": agentToken})
 
 	if err := store.UpsertRegistryDefaults(ctx, domain.RegistryDefaults{
-		Access: domain.AccessMaintain, Capture: true, AutoProcess: true, Revision: 1, ToolGraphJSON: `{"enabled":true}`,
+		Access: domain.AccessMaintain, Capture: true, AutoProcess: true, Revision: 1, ToolEvidenceJSON: `{"enabled":true}`,
 	}); err != nil {
 		t.Fatal(err)
 	}

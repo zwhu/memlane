@@ -178,11 +178,10 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 	if health.OK {
 		capabilityResponse = struct {
 			engine.Capabilities
-			HybridRecall   bool `json:"hybrid_recall"`
 			SessionContext bool `json:"session_context"`
 			CodeSearch     bool `json:"code_search"`
 			FileSync       bool `json:"file_sync"`
-		}{caps, caps.HybridRecall, caps.SessionContext, caps.CodeSearch, caps.FileSync}
+		}{caps, caps.SessionContext, caps.CodeSearch, caps.FileSync}
 	}
 	writeJSON(w, 200, map[string]any{
 		"api_versions":       []string{"v2"},

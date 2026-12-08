@@ -2,31 +2,12 @@ package gateway
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"net/http"
 	"testing"
 
 	"github.com/zwhu/memlane/core/engine"
 )
-
-type previewCapableFakeEngine struct {
-	*fakeEngine
-}
-
-func (*previewCapableFakeEngine) PreviewToolGraph(context.Context, engine.ToolGraphPreviewRequest) (engine.ToolGraphPreviewResult, error) {
-	return engine.ToolGraphPreviewResult{OK: true}, nil
-}
-
-type unsupportedToolGraphWorkerStub struct {
-	engine.MemoryEngine
-	extractCalls int
-}
-
-func (e *unsupportedToolGraphWorkerStub) Extract(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
-	e.extractCalls++
-	return engine.ExtractResult{}, errors.New("unexpected extraction")
-}
 
 func TestNativeCapabilityReadiness(t *testing.T) {
 	for _, tc := range []struct {

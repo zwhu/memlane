@@ -329,7 +329,7 @@ func (s *Server) requireProjectKnowledgeDocument(ctx context.Context, ds, doc st
 }
 
 func (s *Server) retireKnowledgeRecord(ctx context.Context, ds, doc string) error {
-	// Native DeleteItem already retires the memory and removes its search/graph indexes.
+	// Native DeleteItem already retires the memory and removes its search index.
 	return s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE memories SET lifecycle_state='deleted',updated_at=?
 			WHERE dataset_id=? AND id=? AND kind IN ('memory','direct') AND lifecycle_state IN ('active','stale')

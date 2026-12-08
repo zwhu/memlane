@@ -217,15 +217,15 @@ func TestRecallAuthorizationFilteringAndTelemetry(t *testing.T) {
 			t.Fatalf("recall batch %+v response %s, want datasets %v documents %v limit %d", batch, data, datasets, documents, limit)
 		}
 	}
-	check(`{"query":"text","project_id":"read"}`, []string{"read-dataset"}, []string{"read-doc"}, 10)
+	check(`{"query":"text","project_id":"read"}`, []string{"read-dataset"}, []string{"read-doc"}, 20)
 	allow(t, store, "common", "common", domain.AccessRead)
-	check(`{"query":"text","project_id":"read","limit":100}`, []string{"read-dataset", "common-dataset"}, []string{"read-doc", "common-doc"}, 50)
+	check(`{"query":"text","project_id":"read","limit":100}`, []string{"read-dataset", "common-dataset"}, []string{"read-doc", "common-doc"}, 100)
 	unscoped := rpc(t, h, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"recall","arguments":{"query":"text"}}}`)
 	if unscoped.Error == nil || unscoped.Error.Code != -32602 {
 		t.Fatalf("recall without project selector or all_authorized should return -32602, got %+v", unscoped)
 	}
-	check(`{"query":"text","all_authorized":true}`, []string{"read-dataset", "write-dataset", "common-dataset"}, []string{"read-doc", "write-doc", "common-doc"}, 10)
-	check(`{"query":"text","project_id":"write"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"}, 10)
+	check(`{"query":"text","all_authorized":true}`, []string{"read-dataset", "write-dataset", "common-dataset"}, []string{"read-doc", "write-doc", "common-doc"}, 20)
+	check(`{"query":"text","project_id":"write"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"}, 20)
 	if len(observations) != 4 || observations[1].Channel != "mcp" || !strings.HasPrefix(observations[1].EventID, "mcp:") ||
 		observations[1].AgentID != "active" || len(observations[1].Hits) != 2 {
 		t.Fatalf("observations %+v", observations)
@@ -350,18 +350,16 @@ func TestRememberCaptureKinds(t *testing.T) {
 	}
 }
 
-func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
+func TestRecallModesAndGraphRemoval(t *testing.T) {
 	store, eng := fixture(t)
 	configureScopes(t, store)
 	allow(t, store, "common", "common", domain.AccessRead)
 
 	var mu sync.Mutex
 	var requests []engine.SearchRequest
-	var nextGC *engine.GraphSearchContext
 	eng.search = func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
 		mu.Lock()
 		requests = append(requests, req)
-		gc := nextGC
 		mu.Unlock()
 		return engine.SearchResult{
 			OK: true,
@@ -370,39 +368,35 @@ func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
 				{DatasetID: "write-dataset", DocumentID: "doc-1", Title: "Note", Snippet: "Body"},
 				{DatasetID: "write-code", DocumentID: "code-1", Title: "Code", Snippet: "Func"},
 			},
-			GraphContext: gc,
 		}, nil
 	}
 	h := newTestServer(t, Config{Store: store, Engine: eng})
 
-	// 1. Tool schema advertises recall mode enum and default hybrid.
+	// 1. Tool schema omits retired mode property.
 	listReply := rpc(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	list := decodeTestJSON[struct{ Tools []toolDefinition }](t, listReply.Result)
-	foundModeSchema := false
+	foundRecall := false
 	for _, tool := range list.Tools {
 		if tool.Name != "recall" {
 			continue
 		}
 		props, _ := tool.InputSchema["properties"].(map[string]any)
-		modeProp, _ := props["mode"].(map[string]any)
-		if modeProp["default"] != "hybrid" {
-			t.Fatalf("recall mode schema default = %+v, want hybrid", modeProp)
+		if _, hasMode := props["mode"]; hasMode {
+			t.Fatalf("recall tool schema should omit mode property: %+v", props)
 		}
-		foundModeSchema = true
+		foundRecall = true
 	}
-	if !foundModeSchema {
-		t.Fatal("recall tool schema missing mode property")
+	if !foundRecall {
+		t.Fatal("recall tool missing from tools/list")
 	}
 
-	// 2. Default mode is hybrid; explicit modes pass through; retired code mode/kind are rejected.
+	// 2. Default mode and explicit chunks succeed without mode/degraded_to_chunks/graph_context in response.
 	for _, tc := range []struct {
 		args      string
-		wantMode  engine.SearchMode
 		wantScope string
 	}{
-		{`{"project_id":"write","query":"auth"}`, engine.SearchModeHybrid, "write-dataset"},
-		{`{"project_id":"write","query":"auth","mode":"graph"}`, engine.SearchModeGraph, "write-dataset"},
-		{`{"project_id":"write","query":"auth","mode":"chunks"}`, engine.SearchModeChunks, "write-dataset"},
+		{`{"project_id":"write","query":"auth"}`, "write-dataset"},
+		{`{"project_id":"write","query":"auth","mode":"chunks"}`, "write-dataset"},
 	} {
 		mu.Lock()
 		before := len(requests)
@@ -416,8 +410,8 @@ func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
 		mu.Unlock()
 		matchedScope := false
 		for _, req := range batch {
-			if req.Mode != tc.wantMode || len(req.Scopes) == 0 {
-				t.Fatalf("%s -> req=%+v, want mode=%q", tc.args, req, tc.wantMode)
+			if req.Mode != engine.SearchModeChunks || len(req.Scopes) == 0 {
+				t.Fatalf("%s -> req=%+v, want mode=%q", tc.args, req, engine.SearchModeChunks)
 			}
 			for _, sc := range req.Scopes {
 				if sc.DatasetID == tc.wantScope {
@@ -429,112 +423,130 @@ func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
 			t.Fatalf("%s -> batch=%+v, want scope=%q", tc.args, batch, tc.wantScope)
 		}
 		out := decodeTestJSON[map[string]any](t, data)
-		if out["mode"] != string(tc.wantMode) || out["degraded_to_chunks"] != false {
-			t.Fatalf("%s -> out=%+v", tc.args, out)
+		for _, retired := range []string{"mode", "degraded_to_chunks", "graph_context"} {
+			if _, present := out[retired]; present {
+				t.Fatalf("%s should omit %q: %s", tc.args, retired, data)
+			}
 		}
-		if _, hasGC := out["graph_context"]; hasGC {
-			t.Fatalf("%s should omit empty graph_context: %s", tc.args, data)
+		if strings.Contains(string(data), "hidden-dataset") {
+			t.Fatalf("MCP recall leaked unauthorized dataset: %s", data)
 		}
 	}
 
-	// 3. Invalid mode returns JSON-RPC Invalid params (-32602) without invoking engine.
-	mu.Lock()
-	beforeInvalid := len(requests)
-	mu.Unlock()
-	badReply := rpc(t, h, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"recall","arguments":{"project_id":"write","query":"auth","mode":"invalid"}}}`)
-	if badReply.Error == nil || badReply.Error.Code != -32602 {
-		t.Fatalf("invalid mode reply = %+v, want -32602", badReply)
+	// 3. Retired graph/hybrid and invalid modes return JSON-RPC Invalid params (-32602) without invoking engine.
+	for _, badMode := range []string{"graph", "hybrid", "invalid"} {
+		mu.Lock()
+		beforeInvalid := len(requests)
+		mu.Unlock()
+		badReply := rpc(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"recall","arguments":{"project_id":"write","query":"auth","mode":%q}}}`, badMode))
+		if badReply.Error == nil || badReply.Error.Code != -32602 {
+			t.Fatalf("mode=%q reply = %+v, want -32602", badMode, badReply)
+		}
+		mu.Lock()
+		afterInvalid := len(requests)
+		mu.Unlock()
+		if afterInvalid != beforeInvalid {
+			t.Fatalf("mode=%q reached engine", badMode)
+		}
 	}
-	mu.Lock()
-	afterInvalid := len(requests)
-	mu.Unlock()
-	if afterInvalid != beforeInvalid {
-		t.Fatal("invalid mode reached engine")
+}
+
+func TestRecallAndReadArchiveBurstGuard(t *testing.T) {
+	store, eng := fixture(t)
+	configureScopes(t, store)
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	var searchCalls int
+	eng.search = func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		searchCalls++
+		return engine.SearchResult{
+			OK:   true,
+			Hits: []engine.SearchHit{{DatasetID: req.Scopes[0].DatasetID, DocumentID: "doc-1", Title: "Note", Snippet: "Body"}},
+		}, nil
+	}
+	var archiveCalls int
+	archiveStub := archiveReaderFunc(func(_ context.Context, _ domain.Agent, _ ReadArchiveRequest) (ReadArchiveResponse, error) {
+		archiveCalls++
+		return ReadArchiveResponse{ProjectID: "write", DatasetID: "write-dataset", AnchorType: "session_id", Messages: []ArchiveMessage{}}, nil
+	})
+	h := newTestServer(t, Config{
+		Store:   store,
+		Engine:  eng,
+		Archive: archiveStub,
+		Now:     func() time.Time { return now },
+	})
+
+	// Consume all 6 tokens across recall (4) and read_archive (2) on the same project.
+	for i := range 4 {
+		data, msg := callTool(t, h, "recall", `{"project_id":"write","query":"auth"}`)
+		if msg != "" {
+			t.Fatalf("recall %d failed: %s", i+1, msg)
+		}
+		out := decodeTestJSON[map[string]any](t, data)
+		if out["rate_limited"] == true {
+			t.Fatalf("recall %d unexpectedly rate-limited: %s", i+1, data)
+		}
+	}
+	for i := range 2 {
+		data, msg := callTool(t, h, "read_archive", `{"project_id":"write","session_id":"s1"}`)
+		if msg != "" {
+			t.Fatalf("read_archive %d failed: %s", i+1, msg)
+		}
+		out := decodeTestJSON[map[string]any](t, data)
+		if out["rate_limited"] == true {
+			t.Fatalf("read_archive %d unexpectedly rate-limited: %s", i+1, data)
+		}
+	}
+	if searchCalls != 4 || archiveCalls != 2 {
+		t.Fatalf("calls = (%d, %d), want (4, 2)", searchCalls, archiveCalls)
 	}
 
-	// 4. GraphContext strictly filters unauthorized datasets including chunk/graph conflicts.
-	mu.Lock()
-	nextGC = &engine.GraphSearchContext{
-		Entities: []engine.GraphSearchEntity{
-			{DatasetID: "hidden-dataset", Name: "HiddenEntity", Conflicts: []string{"hidden-only-conflict"}},
-			{DatasetID: "private-profiles", Name: "ProfileEntity"},
-			{DatasetID: "write-dataset", Name: "AllowedEntity", Edges: []engine.GraphSearchEdge{{Text: "AllowedEntity handles auth"}}},
-		},
-		Facts: []engine.GraphSearchFact{
-			{DatasetID: "hidden-dataset", Text: "hidden fact"},
-			{DatasetID: "write-dataset", Text: "allowed fact"},
-		},
-		Conflicts: []engine.GraphSearchConflict{
-			{DatasetID: "hidden-dataset", Text: "hidden-only-conflict"},
-			{DatasetID: "hidden-dataset", Text: "hidden-chunk-conflict"},
-			{DatasetID: "", Text: "unscoped-conflict"},
-			{DatasetID: "write-dataset", Text: "allowed-conflict"},
-			{DatasetID: "write-dataset", Text: "allowed-conflict"},
-		},
-		DegradedToChunks: true,
-	}
-	mu.Unlock()
-	data, msg := callTool(t, h, "recall", `{"project_id":"write","query":"auth","mode":"hybrid"}`)
+	// 7th rapid recall is rate-limited cleanly without calling engine.
+	data, msg := callTool(t, h, "recall", `{"project_id":"write","query":"auth"}`)
 	if msg != "" {
-		t.Fatalf("recall with graph_context failed: %s", msg)
+		t.Fatalf("rate-limited recall should be non-fatal, got error: %s", msg)
 	}
-	raw := string(data)
-	for _, forbidden := range []string{"hidden-dataset", "HiddenEntity", "private-profiles", "ProfileEntity", "hidden fact", "hidden-only-conflict", "hidden-chunk-conflict", "unscoped-conflict", "hidden-code", "hiddenFn"} {
-		if strings.Contains(raw, forbidden) {
-			t.Fatalf("MCP recall leaked unauthorized %q: %s", forbidden, raw)
-		}
-	}
-	out := decodeTestJSON[struct {
-		Channel          string                     `json:"channel"`
-		Mode             engine.SearchMode          `json:"mode"`
-		DegradedToChunks bool                       `json:"degraded_to_chunks"`
-		GraphContext     *engine.GraphSearchContext `json:"graph_context"`
-	}](t, data)
-	if out.Channel != "mcp" || out.Mode != engine.SearchModeHybrid || !out.DegradedToChunks || out.GraphContext == nil {
-		t.Fatalf("unexpected MCP recall envelope: %+v", out)
-	}
-	wantConflicts := []engine.GraphSearchConflict{{DatasetID: "write-dataset", Text: "allowed-conflict"}}
-	if len(out.GraphContext.Entities) != 1 || out.GraphContext.Entities[0].Name != "AllowedEntity" ||
-		len(out.GraphContext.Facts) != 1 || out.GraphContext.Facts[0].Text != "allowed fact" ||
-		!slices.Equal(out.GraphContext.Conflicts, wantConflicts) {
-		t.Fatalf("unexpected filtered graph_context: %+v", out.GraphContext)
+	limited := decodeTestJSON[map[string]any](t, data)
+	if limited["rate_limited"] != true || searchCalls != 4 {
+		t.Fatalf("expected rate_limited recall without engine call, got %s (calls=%d)", data, searchCalls)
 	}
 
-	// 5. When all graph_context entries (including conflicts) are unauthorized, graph_context is omitted while degraded_to_chunks stays true.
-	mu.Lock()
-	nextGC = &engine.GraphSearchContext{
-		Entities:         []engine.GraphSearchEntity{{DatasetID: "hidden-dataset", Name: "OnlyHidden"}},
-		Facts:            []engine.GraphSearchFact{{DatasetID: "hidden-dataset", Text: "OnlyHiddenFact"}},
-		Conflicts:        []engine.GraphSearchConflict{{DatasetID: "hidden-dataset", Text: "OnlyHiddenConflict"}},
-		DegradedToChunks: true,
+	// 7th rapid read_archive on the same project is also rate-limited cleanly.
+	data, msg = callTool(t, h, "read_archive", `{"project_id":"write","session_id":"s1"}`)
+	if msg != "" {
+		t.Fatalf("rate-limited read_archive should be non-fatal, got error: %s", msg)
 	}
-	mu.Unlock()
+	limited = decodeTestJSON[map[string]any](t, data)
+	if limited["rate_limited"] != true || archiveCalls != 2 {
+		t.Fatalf("expected rate_limited read_archive without archive call, got %s (calls=%d)", data, archiveCalls)
+	}
+
+	// Different scope (all_authorized) has its own bucket and succeeds.
+	data, msg = callTool(t, h, "recall", `{"all_authorized":true,"query":"auth"}`)
+	if msg != "" {
+		t.Fatalf("all_authorized recall failed: %s", msg)
+	}
+	otherScope := decodeTestJSON[map[string]any](t, data)
+	if otherScope["rate_limited"] == true || searchCalls != 6 { // read + write projects = 2 scopes
+		t.Fatalf("all_authorized scope should not be rate-limited: %s (calls=%d)", data, searchCalls)
+	}
+
+	// Advance clock by 10 seconds -> 1 token refills for project "write".
+	now = now.Add(10 * time.Second)
 	data, msg = callTool(t, h, "recall", `{"project_id":"write","query":"auth"}`)
 	if msg != "" {
-		t.Fatalf("recall with only unauthorized graph_context failed: %s", msg)
+		t.Fatalf("refilled recall failed: %s", msg)
 	}
-	degradedOut := decodeTestJSON[map[string]any](t, data)
-	if degradedOut["degraded_to_chunks"] != true {
-		t.Fatalf("expected degraded_to_chunks=true, got %+v", degradedOut)
+	refilled := decodeTestJSON[map[string]any](t, data)
+	if refilled["rate_limited"] == true {
+		t.Fatalf("expected 10s refill to allow recall, got %s", data)
 	}
-	if _, hasGC := degradedOut["graph_context"]; hasGC {
-		t.Fatalf("expected empty filtered graph_context to be omitted: %s", data)
-	}
+}
 
-	// 6. An authorized-only graph remains visible without reporting degradation.
-	allowedFact := engine.GraphSearchFact{DatasetID: "write-dataset", Text: "Current project constraint"}
-	mu.Lock()
-	nextGC = &engine.GraphSearchContext{Facts: []engine.GraphSearchFact{allowedFact}}
-	mu.Unlock()
-	data, msg = callTool(t, h, "recall", `{"project_id":"write","query":"project constraint","mode":"graph"}`)
-	if msg != "" {
-		t.Fatalf("recall of only authorized graph data failed: %s", msg)
-	}
-	out.GraphContext, out.DegradedToChunks = nil, true
-	requireOK(t, json.Unmarshal(data, &out))
-	if out.DegradedToChunks || out.GraphContext == nil || !slices.Equal(out.GraphContext.Facts, []engine.GraphSearchFact{allowedFact}) {
-		t.Fatalf("authorized graph fact was lost or degraded: %s", data)
-	}
+type archiveReaderFunc func(context.Context, domain.Agent, ReadArchiveRequest) (ReadArchiveResponse, error)
+
+func (f archiveReaderFunc) ReadArchive(ctx context.Context, agent domain.Agent, req ReadArchiveRequest) (ReadArchiveResponse, error) {
+	return f(ctx, agent, req)
 }
 
 func TestRememberDeterministicIdempotencyKeyWithoutSessionOrMessage(t *testing.T) {
@@ -977,10 +989,7 @@ func TestRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 		requestsMu.Lock()
 		queries = append(queries, req.Query)
 		requestsMu.Unlock()
-		gc := &engine.GraphSearchContext{Entities: []engine.GraphSearchEntity{
-			{DatasetID: ds, Name: "Packages", Edges: []engine.GraphSearchEdge{{Text: "primary edge"}}},
-		}}
-		out := engine.SearchResult{OK: true, GraphContext: gc}
+		out := engine.SearchResult{OK: true}
 		switch strings.ToLower(strings.TrimSpace(req.Query)) {
 		case "manager", "tools":
 			out.Hits = []engine.SearchHit{
@@ -993,11 +1002,6 @@ func TestRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 				{DatasetID: ds, DocumentID: "both", Score: .01},
 				{DatasetID: "hidden-dataset", DocumentID: "hidden-doc"},
 			}
-			gc.Entities = []engine.GraphSearchEntity{
-				{DatasetID: ds, Name: " Packages ", Edges: []engine.GraphSearchEdge{{Text: "expansion edge"}}},
-				{DatasetID: "hidden-dataset", Name: "hidden entity"},
-			}
-			gc.Facts = []engine.GraphSearchFact{{DatasetID: ds, Text: "expansion fact"}, {DatasetID: "hidden-dataset", Text: "hidden fact"}}
 		}
 		return out, nil
 	}
@@ -1024,8 +1028,7 @@ func TestRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 			t.Fatal(msg)
 		}
 		result := decodeTestJSON[struct {
-			Hits         []engine.SearchHit
-			GraphContext *engine.GraphSearchContext `json:"graph_context"`
+			Hits []engine.SearchHit
 		}](t, data)
 		gotQueries := slices.Clone(queries[before:])
 		slices.Sort(gotQueries)
@@ -1046,11 +1049,8 @@ func TestRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 				t.Fatalf("legacy MCP response = %s", data)
 			}
 		case 1, 2, 3, 4:
-			gc := result.GraphContext
-			if result.Hits[0].Score <= result.Hits[1].Score || result.Hits[1].Score <= result.Hits[2].Score ||
-				gc == nil || len(gc.Entities) != 1 || len(gc.Entities[0].Edges) != 2 ||
-				len(gc.Facts) != 1 || gc.Facts[0].Text != "expansion fact" {
-				t.Fatalf("expected fused scores and graph: %s", data)
+			if result.Hits[0].Score <= result.Hits[1].Score || result.Hits[1].Score <= result.Hits[2].Score {
+				t.Fatalf("expected fused scores: %s", data)
 			}
 		}
 		if len(observations) != i+1 || observations[i].EventID == "" || len(observations[i].Hits) != len(tc.hits) {

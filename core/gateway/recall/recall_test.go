@@ -58,7 +58,7 @@ func TestExecuteFaultToleranceMatrix(t *testing.T) {
 				return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: ds, DocumentID: id, Snippet: "rule A"}}}, nil
 			}}
 			out, err := Execute(t.Context(), SearchOptions{
-				Engine: eng, Scopes: tc.scopes, Query: tc.query, Mode: engine.SearchModeHybrid, Limit: 10,
+				Engine: eng, Scopes: tc.scopes, Query: tc.query, Mode: engine.SearchModeChunks, Limit: 10,
 			})
 			if !errors.Is(err, tc.wantError) {
 				t.Fatalf("error = %v, want %v", err, tc.wantError)
@@ -108,7 +108,7 @@ func TestProjectPriorityQuotaPreventsCommonCrowding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := Execute(t.Context(), SearchOptions{Engine: eng, Scopes: []AuthorizedScope{proj, common},
-				Query: "quota", Mode: engine.SearchModeHybrid, Limit: tc.limit})
+				Query: "quota", Mode: engine.SearchModeChunks, Limit: tc.limit})
 			requireTestOK(t, err)
 			requireHitIDs(t, out.Hits, tc.documents)
 		})
@@ -159,7 +159,7 @@ func TestMultiProjectScoreSort(t *testing.T) {
 		Engine: eng,
 		Scopes: []AuthorizedScope{projA, projB},
 		Query:  "sort",
-		Mode:   engine.SearchModeHybrid,
+		Mode:   engine.SearchModeChunks,
 		Limit:  2,
 	})
 	requireTestOK(t, err)
@@ -187,7 +187,7 @@ func TestNullScoreRanksAfterExplicitZeroAndPositiveScores(t *testing.T) {
 		Engine: eng,
 		Scopes: []AuthorizedScope{proj},
 		Query:  "score",
-		Mode:   engine.SearchModeHybrid,
+		Mode:   engine.SearchModeChunks,
 		Limit:  5,
 	})
 	requireTestOK(t, err)
@@ -285,7 +285,7 @@ func TestExecuteRanksByDescendingRelevanceAndKeepsProvenance(t *testing.T) {
 	}}
 	scopes := []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindProject}}
 	for _, queries := range [][]string{nil, {"cua recall", "召回"}} {
-		out, err := Execute(t.Context(), SearchOptions{Engine: eng, Scopes: scopes, Query: "recall ordering", Queries: queries, Mode: engine.SearchModeHybrid, Limit: 10})
+		out, err := Execute(t.Context(), SearchOptions{Engine: eng, Scopes: scopes, Query: "recall ordering", Queries: queries, Mode: engine.SearchModeChunks, Limit: 10})
 		requireTestOK(t, err)
 		requireHitIDs(t, out.Hits, []string{"mem-exact", "mem-near", "rawqa:e9"})
 		for i := 1; i < len(out.Hits); i++ {
@@ -339,7 +339,7 @@ func TestExecuteScopeTiePrefersDirectHit(t *testing.T) {
 		return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: ds, DocumentID: ds + "-doc", Score: 0.5, DirectMatch: ds == "direct"}}}, nil
 	}}
 	out, err := Execute(t.Context(), SearchOptions{
-		Engine: eng, Query: "needle", Limit: 1, Mode: engine.SearchModeHybrid,
+		Engine: eng, Query: "needle", Limit: 1, Mode: engine.SearchModeChunks,
 		Scopes: []AuthorizedScope{
 			{Scope: engine.Scope{DatasetID: "graph"}, Kind: ScopeKindProject},
 			{Scope: engine.Scope{DatasetID: "direct"}, Kind: ScopeKindProject},
@@ -370,7 +370,7 @@ func TestExecuteExpandedTiePreservesDirectMatch(t *testing.T) {
 		}
 	}}
 	out, err := Execute(t.Context(), SearchOptions{
-		Engine: eng, Query: "primary", Queries: []string{"first", "second"}, Limit: 2, Mode: engine.SearchModeHybrid,
+		Engine: eng, Query: "primary", Queries: []string{"first", "second"}, Limit: 2, Mode: engine.SearchModeChunks,
 		Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindProject}},
 	})
 	if err != nil || len(out.Hits) != 2 || out.Hits[0].DocumentID != "z-direct" ||
@@ -465,36 +465,15 @@ func TestExecuteExpandedQueryTiesAndLimit(t *testing.T) {
 	}
 }
 
-func TestExecuteExpandedQueryGraphAndFilters(t *testing.T) {
+func TestExecuteExpandedQueryFilters(t *testing.T) {
 	const ds = "project"
-	first := engine.GraphSearchEdge{Text: "depends on a"}
-	second := engine.GraphSearchEdge{Text: "depends on a", Authoritative: true}
 	var requestsMu sync.Mutex
 	var requests []engine.SearchRequest
 	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
 		requestsMu.Lock()
 		requests = append(requests, req)
 		requestsMu.Unlock()
-		if req.Scopes[0].DatasetID != ds {
-			return engine.SearchResult{OK: true}, nil
-		}
-		gc := &engine.GraphSearchContext{
-			Entities: []engine.GraphSearchEntity{
-				{DatasetID: ds, Name: "Pkg", Type: "tool", Edges: []engine.GraphSearchEdge{first}, Conflicts: []string{" old "}},
-				{DatasetID: "private", Name: "Forbidden"},
-				{DatasetID: "common", Name: "WrongScope"},
-			},
-			Facts:           []engine.GraphSearchFact{{DatasetID: ds, Text: " fact "}, {DatasetID: "private", Text: "hidden"}},
-			Conflicts:       []engine.GraphSearchConflict{{DatasetID: ds, Text: " issue "}, {DatasetID: "private", Text: "hidden"}},
-			SessionGuidance: "primary",
-		}
-		if req.Query != "manager" {
-			gc.Entities[0] = engine.GraphSearchEntity{DatasetID: ds, Name: " Pkg ", Type: "tool ", Edges: []engine.GraphSearchEdge{first, second},
-				Conflicts: []string{"old", " new ", " "}}
-			gc.SessionGuidance = "expansion"
-			gc.DegradedToChunks = true
-		}
-		return engine.SearchResult{OK: true, GraphContext: gc}, nil
+		return engine.SearchResult{OK: true}, nil
 	}}
 	opts := SearchOptions{
 		Engine: eng, Scopes: []AuthorizedScope{
@@ -504,7 +483,8 @@ func TestExecuteExpandedQueryGraphAndFilters(t *testing.T) {
 		Query: "manager", Queries: []string{"pnpm", "npm"}, Limit: 2, Kind: "document", NodeSets: []string{"docs"},
 		SessionID: "session", IncludeSessionContext: true,
 	}
-	out, err := Execute(t.Context(), opts)
+	_, err := Execute(t.Context(), opts)
+	requireTestOK(t, err)
 	if len(requests) != 6 {
 		t.Fatalf("got %d search requests", len(requests))
 	}
@@ -527,17 +507,80 @@ func TestExecuteExpandedQueryGraphAndFilters(t *testing.T) {
 		}
 		seen[key] = true
 	}
-	gc := out.GraphContext
-	if err != nil || gc == nil || !out.DegradedToChunks || gc.SessionGuidance != "primary" || len(gc.Entities) != 1 ||
-		!slices.Equal(gc.Facts, []engine.GraphSearchFact{{DatasetID: ds, Text: "fact"}}) ||
-		!slices.Equal(gc.Conflicts, []engine.GraphSearchConflict{{DatasetID: ds, Text: "issue"}}) {
-		t.Fatalf("merged graph = %+v, %v", gc, err)
+}
+
+func TestFormatContextProvenanceAndSupersededNote(t *testing.T) {
+	hits := []engine.SearchHit{
+		{
+			DatasetID: "ds-p", DocumentID: "doc-1", SessionID: "sess-1",
+			Title: "Schema v31", Snippet: "Drop graph tables",
+			Metadata: map[string]any{"effective_date": "2026-12-08"},
+		},
+		{
+			DatasetID: "ds-p", DocumentID: "doc-2",
+			Title: "No session or date", Snippet: "Clean tag",
+		},
+		{
+			DatasetID: "ds-p", DocumentID: "rawqa:e42", SessionID: "sess-9",
+			Title: "Raw turn", Snippet: "Original wording",
+			Metadata: map[string]any{"kind": "raw_qa", "superseded_memory_exists": true},
+		},
+		{
+			DatasetID: "ds-c", DocumentID: "common-1",
+			Title: "Global pref", Snippet: "Use Go stdlib",
+			Metadata: map[string]any{"effective_date": "2026-11-01"},
+		},
 	}
-	entity := gc.Entities[0]
-	if entity.Name != "Pkg" || entity.Type != "tool" || !slices.Equal(entity.Edges, []engine.GraphSearchEdge{first, second}) ||
-		!slices.Equal(entity.Conflicts, []string{"old", "new"}) {
-		t.Fatalf("merged entity = %+v", entity)
+	rendered := FormatContext(hits, FormatOptions{CommonDatasetID: "ds-c", Channel: "explicit"})
+	for _, want := range []string{
+		"- [mem:doc-1 | session:sess-1 | date:2026-12-08] **Schema v31**: Drop graph tables",
+		"- [mem:doc-2] **No session or date**: Clean tag",
+		"- [rawqa:e42 | session:sess-9] (note: an older memory from this Q&A was later superseded) **Raw turn**: Original wording",
+		"- [mem:common-1 | date:2026-11-01] **Global pref**: Use Go stdlib",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered context missing %q:\n%s", want, rendered)
+		}
 	}
+}
+
+func TestRawQACrowdingOutQuotaReservation(t *testing.T) {
+	const ds = "ds-p"
+	var observedFetchLimit int
+	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		observedFetchLimit = req.Limit
+		hits := make([]engine.SearchHit, 0, 14)
+		for i := 1; i <= 10; i++ {
+			hits = append(hits, engine.SearchHit{
+				DatasetID:  ds,
+				DocumentID: fmt.Sprintf("mem-%d", i),
+				SourceType: engine.SearchSourceMemory,
+				Score:      float64(20 - i),
+			})
+		}
+		for i := 1; i <= 4; i++ {
+			hits = append(hits, engine.SearchHit{
+				DatasetID:  ds,
+				DocumentID: fmt.Sprintf("rawqa:e%d", i),
+				SourceType: engine.SearchSourceRawQA,
+				Score:      float64(5 - i),
+			})
+		}
+		return engine.SearchResult{OK: true, Hits: hits}, nil
+	}}
+	out, err := Execute(t.Context(), SearchOptions{
+		Engine: eng,
+		Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindProject}},
+		Query:  "exact raw evidence",
+		Mode:   engine.SearchModeChunks,
+		Limit:  10,
+	})
+	requireTestOK(t, err)
+	if observedFetchLimit != 20 {
+		t.Fatalf("fetchLimit = %d, want 20", observedFetchLimit)
+	}
+	want := []string{"mem-1", "mem-2", "mem-3", "mem-4", "mem-5", "mem-6", "mem-7", "rawqa:e1", "rawqa:e2", "rawqa:e3"}
+	requireHitIDs(t, out.Hits, want)
 }
 
 func TestExecuteExpandedQueriesLimitConcurrentSearches(t *testing.T) {

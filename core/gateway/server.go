@@ -95,7 +95,6 @@ type Server struct {
 	activeDigestRevision  int
 	activeDigestValue     string
 
-	toolGraph      toolGraphCoordinator
 	monitorHistory runtimeMonitorHistory
 	events         *eventBus
 }
@@ -256,8 +255,6 @@ func NewServer(cfg Config) (*Server, error) {
 		events:            newEventBus(),
 	}
 	s.inbox = &InboxWorker{cfg: cfg, store: store, wake: make(chan struct{}, cfg.InboxWorkers), server: s}
-	s.toolGraph.resetDispatch()
-	s.reconcileStaleToolGraphJobs(context.Background())
 	if _, err := s.ensureDefaultCommon(context.Background()); err != nil {
 		log.Printf("gateway default common dataset not bound: %v", err)
 	}
@@ -319,15 +316,9 @@ func (s *Server) routes() http.Handler {
 		{"POST /api/projects/{id}/raw-records/sessions/{sid}/extract-qa", s.extractArchivedQA},
 		{"GET /api/datasets/{ds}/sessions/{sid}", s.session},
 		{"GET /api/search/recent", s.searchRecent},
-		{"GET /api/graph", s.graph},
-		{"PUT /api/tool-graph/settings", s.updateToolGraphSettings},
-		{"PUT /api/projects/{id}/tool-graph/settings", s.updateToolGraphSettings},
-		{"GET /api/projects/{id}/tool-graph/preview", s.previewToolGraph},
-		{"POST /api/projects/{id}/tool-graph", s.startToolGraph},
-		{"GET /api/projects/{id}/tool-graph/{operation}", s.toolGraphJob},
-		{"DELETE /api/projects/{id}/tool-graph/{operation}", s.toolGraphJob},
+		{"PUT /api/tool-evidence/settings", s.updateToolEvidenceSettings},
+		{"PUT /api/projects/{id}/tool-evidence/settings", s.updateToolEvidenceSettings},
 		{"GET /api/generation", s.generation},
-		{"GET /api/projects/{id}/graph", s.graph},
 		{"GET /api/generation/snapshot", s.generationSnapshot},
 		{"GET /api/generation/agent-models", s.agentModels},
 		{"PUT /api/generation/profiles/{id}", s.saveProfile},
@@ -521,7 +512,6 @@ func (s *Server) start(addr string) (string, *loopback, error) {
 	l.http = &http.Server{Handler: s.handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	s.listener = l
-	s.toolGraph.resetDispatch()
 	s.inbox.Start(ctx)
 	l.anchorDone = make(chan struct{})
 	go func() {
@@ -563,9 +553,6 @@ func (s *Server) ListenAndServeLoopback(ctx context.Context, addr string) error 
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	l := s.listener
-	if l == nil {
-		s.toolGraph.stop()
-	}
 	s.mu.Unlock()
 	if l == nil {
 		s.events.Close()
@@ -583,7 +570,6 @@ func (s *Server) shutdown(ctx context.Context, l *loopback) error {
 	if !current {
 		return l.err
 	}
-	s.toolGraph.stop()
 	s.events.Close()
 	active := s.beginValidationShutdown()
 	httpErr := l.http.Shutdown(ctx)

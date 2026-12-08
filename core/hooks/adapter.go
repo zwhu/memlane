@@ -254,12 +254,7 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 		}
 		query := []rune(prompt)
 		scope["project_id"], scope["query"] = projectID, string(query[:min(len(query), 16000)])
-		// Compaction restore keeps hybrid graph expansion; ordinary prompts use pure chunks.
-		mode := "chunks"
-		if event == SessionStart || event == PreCompact {
-			mode = "hybrid"
-		}
-		scope["channel"], scope["limit"], scope["mode"] = "automatic", limit, mode
+		scope["channel"], scope["limit"], scope["mode"] = "automatic", limit, "chunks"
 		copyStringField(scope, "turn_id", in, "turn_id", "turnId")
 		if promptTime := stringField(in, "prompt_time"); validRFC3339(promptTime) {
 			scope["prompt_time"] = promptTime

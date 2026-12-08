@@ -199,7 +199,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 	t.Run("budgets oversized anchor and retains following anchor", func(t *testing.T) {
 		huge := enqueueQA("huge", "m-huge", "entry-huge", "2026-12-03T12:00:00Z",
 			strings.Repeat("😀", 4000), strings.Repeat("😀<>&\"\\\u2028\x00\n", 700), "qa")
-		server, err := NewServer(Config{Store: store, Engine: eng})
+		server, err := NewServer(Config{Store: store, Engine: eng, RecallBurstCapacity: -1})
 		requireOK(t, err)
 		request := `{"jsonrpc":"2.0","id":"archive-budget-\u003ctest\u003e","method":"tools/call","params":{"name":"read_archive","arguments":{"project_id":"proj-1","archive_id":"` +
 			huge + `","context_turns":5}}}`
