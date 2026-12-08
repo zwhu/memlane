@@ -2693,14 +2693,12 @@ func (wireNativeCapabilityEngine) Health(context.Context) (engine.HealthStatus, 
 		Mode:       "setup_ready",
 		VectorMode: "fts_fallback",
 		Capabilities: engine.Capabilities{
-			ToolGraph:      false,
 			LanguageEgress: false,
 			ModelHandoff:   true,
-			HybridRecall:   true,
 			SessionContext: true,
 			CodeSearch:     false,
 			FileSync:       true,
-			SearchModes:    []string{"chunks", "hybrid", "graph"},
+			SearchModes:    []string{"chunks", "hybrid"},
 		},
 	}, nil
 }
@@ -2737,32 +2735,77 @@ func TestGatewayWireParityNativeCapabilities(t *testing.T) {
 	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
 	check(err)
 
-	// 1. /api/capabilities & /api/capabilities decoded by app/api and app/settings.
+	// 1. /api/capabilities decoded by app/api and app/settings (no retired graph fields).
 	apiCaps, err := apiClient.Capabilities(ctx)
 	check(err)
-	if apiCaps.Capabilities.ToolGraph || apiCaps.Capabilities.CodeSearch || !apiCaps.Capabilities.FileSync ||
-		!apiCaps.Capabilities.HybridRecall || !apiCaps.Capabilities.SessionContext || len(apiCaps.Capabilities.SearchModes) != 3 {
+	if apiCaps.Capabilities.CodeSearch || !apiCaps.Capabilities.FileSync ||
+		!apiCaps.Capabilities.SessionContext || !slices.Equal(apiCaps.Capabilities.SearchModes, []string{"chunks", "hybrid"}) {
 		t.Fatalf("api capabilities mismatch: %+v", apiCaps.Capabilities)
+	}
+	var rawCaps map[string]any
+	check(control.RequestWithHeaders(ctx, "GET", "/api/capabilities", nil, nil, &rawCaps, 0))
+	if capMap, ok := rawCaps["capabilities"].(map[string]any); !ok {
+		t.Fatalf("raw capabilities payload missing capabilities object: %+v", rawCaps)
+	} else {
+		for _, retired := range []string{"tool_graph", "hybrid_recall"} {
+			if _, exists := capMap[retired]; exists {
+				t.Fatalf("capabilities must not expose retired field %q: %+v", retired, capMap)
+			}
+		}
 	}
 	var ctrlCaps settings.ControlCapabilities
 	check(control.RequestWithHeaders(ctx, "GET", "/api/capabilities", nil, nil, &ctrlCaps, 0))
-	if !ctrlCaps.EngineReady || ctrlCaps.ToolGraphSupported() || ctrlCaps.CodeSearchSupported() {
-		t.Fatalf("settings capabilities mismatch: ready=%v toolGraph=%v codeSearch=%v",
-			ctrlCaps.EngineReady, ctrlCaps.ToolGraphSupported(), ctrlCaps.CodeSearchSupported())
+	if !ctrlCaps.EngineReady || ctrlCaps.CodeSearchSupported() {
+		t.Fatalf("settings capabilities mismatch: ready=%v codeSearch=%v",
+			ctrlCaps.EngineReady, ctrlCaps.CodeSearchSupported())
 	}
 
-	// 2. GET /api/projects/{id}/tool-graph/preview -> 200 {supported:false}.
-	var preview settings.ToolGraphPreview
-	check(control.RequestWithHeaders(ctx, "GET", "/api/projects/p-native/tool-graph/preview", nil, nil, &preview, 0))
-	if preview.IsSupported() {
-		t.Fatalf("expected preview.IsSupported()==false, got %+v", preview)
+	// 2. Tool evidence settings wire parity: GET /api/projects + PUT /api/tool-evidence/settings
+	//    + PUT /api/projects/{id}/tool-evidence/settings via api.Client.ControlSetToolEvidenceSetting.
+	var initialDir settings.AccessDirectory
+	check(control.RequestWithHeaders(ctx, "GET", "/api/projects", nil, nil, &initialDir, 0))
+	if !initialDir.ToolEvidence.GlobalEnabled || !initialDir.ToolEvidence.Effective || initialDir.ToolEvidence.Source != "global" ||
+		len(initialDir.Projects) != 1 || !initialDir.Projects[0].ToolEvidence.Effective || initialDir.Projects[0].ToolEvidence.Override != nil {
+		t.Fatalf("unexpected initial tool_evidence settings: %+v", initialDir)
+	}
+	enableTrue, enableFalse := true, false
+	var globalOffDir settings.AccessDirectory
+	check(apiClient.ControlSetToolEvidenceSetting(ctx, initialDir.Revision, "", &enableFalse, &globalOffDir))
+	if globalOffDir.ToolEvidence.GlobalEnabled || globalOffDir.ToolEvidence.Effective || globalOffDir.ToolEvidence.ChangedAt == "" ||
+		len(globalOffDir.Projects) != 1 || globalOffDir.Projects[0].ToolEvidence.Effective || globalOffDir.Projects[0].ToolEvidence.Source != "global" {
+		t.Fatalf("unexpected global-disabled tool_evidence settings: %+v", globalOffDir)
+	}
+	var projOnDir settings.AccessDirectory
+	check(apiClient.ControlSetToolEvidenceSetting(ctx, globalOffDir.Revision, "p-native", &enableTrue, &projOnDir))
+	if len(projOnDir.Projects) != 1 || projOnDir.Projects[0].ToolEvidence.Override == nil ||
+		!*projOnDir.Projects[0].ToolEvidence.Override || !projOnDir.Projects[0].ToolEvidence.Effective ||
+		projOnDir.Projects[0].ToolEvidence.Source != "project" || projOnDir.Projects[0].ToolEvidence.ChangedAt == "" {
+		t.Fatalf("unexpected project-override tool_evidence settings: %+v", projOnDir)
+	}
+	var projResetDir settings.AccessDirectory
+	check(apiClient.ControlSetToolEvidenceSetting(ctx, projOnDir.Revision, "p-native", nil, &projResetDir))
+	if len(projResetDir.Projects) != 1 || projResetDir.Projects[0].ToolEvidence.Override != nil ||
+		projResetDir.Projects[0].ToolEvidence.Effective || projResetDir.Projects[0].ToolEvidence.Source != "global" {
+		t.Fatalf("unexpected reset tool_evidence settings: %+v", projResetDir)
 	}
 
-	// 3. 501 unsupported_capability on POST /tool-graph.
+	// 3. Retired graph and tool-graph endpoints return 404.
 	var dummy map[string]any
-	err = control.RequestWithHeaders(ctx, "POST", "/api/projects/p-native/tool-graph", nil, map[string]any{"operation_id": "op-1", "review_token": "tok"}, &dummy, 0)
-	if !settings.IsUnsupportedCapabilityError(err) {
-		t.Fatalf("expected 501 unsupported_capability on POST /tool-graph, got %v", err)
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{"GET", "/api/graph?project_id=p-native", nil},
+		{"GET", "/api/projects/p-native/graph", nil},
+		{"GET", "/api/projects/p-native/tool-graph/preview", nil},
+		{"POST", "/api/projects/p-native/tool-graph", map[string]any{"operation_id": "op-1", "review_token": "tok"}},
+		{"PUT", "/api/tool-graph/settings", map[string]any{"expected_revision": projResetDir.Revision, "enabled": true}},
+	} {
+		err = control.RequestWithHeaders(ctx, tc.method, tc.path, nil, tc.body, &dummy, 0)
+		if status, ok := httpStatusCode(err); !ok || status != http.StatusNotFound {
+			t.Fatalf("expected 404 on retired %s %s, got %v", tc.method, tc.path, err)
+		}
 	}
 
 	// 4. /api/health (setup_required) & /api/runtime/monitor (vector_mode).

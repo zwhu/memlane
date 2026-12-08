@@ -137,14 +137,6 @@ func (e *zeroDirectStubEngine) DeleteItem(_ context.Context, _ engine.Scope, id 
 	return nil
 }
 
-func (e *zeroDirectStubEngine) Graph(_ context.Context, req engine.GraphRequest) (engine.GraphPayload, error) {
-	return engine.GraphPayload{
-		OK:    true,
-		Nodes: []engine.GraphNode{{ID: "node-1", Label: "GatewayNode", Type: "Entity"}},
-		Edges: []engine.GraphEdge{},
-	}, nil
-}
-
 func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -287,17 +279,19 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	}
 	requiref(t, foundSemantic, "search via gateway missing expected semantic snippet hit: rows=%+v", searchRows)
 
-	// 9. Graph loading via gateway GET /api/graph.
+	// 9. Tool evidence settings via gateway PUT /api/tool-evidence/settings (and retired /api/graph returns 404).
 	apiClient, err := newAppAPIClient(control)
 	requireNoErr(t, err)
-	graphResp, err := apiClient.Graph(ctx, projectID, projectDS, "")
-	requiref(t, !(err != nil || !graphResp.OK || len(graphResp.Nodes) != 1 || graphResp.Nodes[0].ID != "node-1"), "graph via gateway failed: resp=%+v err=%v", graphResp, err)
-	// Verify graph controller normalizes the gateway response cleanly without any RawFetcher.
-	if _, err := NormalizeGraphResponse(graphResp); err != nil {
-		t.Fatalf("NormalizeGraphResponse failed: err=%v", err)
+	enableFalse := false
+	var updatedDir settings.AccessDirectory
+	requireNoErr(t, apiClient.ControlSetToolEvidenceSetting(ctx, appInst.access.Directory.Revision, "", &enableFalse, &updatedDir))
+	requiref(t, !updatedDir.ToolEvidence.GlobalEnabled && !updatedDir.ToolEvidence.Effective && updatedDir.ToolEvidence.ChangedAt != "", "tool evidence setting via gateway failed: %+v", updatedDir.ToolEvidence)
+	var retiredResp map[string]any
+	err = control.request(ctx, "GET", "/api/graph?project_id="+projectID, nil, &retiredResp)
+	if status, ok := httpStatusCode(err); !ok || status != http.StatusNotFound {
+		t.Fatalf("expected 404 for retired /api/graph, got %v", err)
 	}
 	_ = shell.ProjectRef{ID: projectID, DatasetID: projectDS}
-	_ = api.GraphResponse(graphResp)
 	_ = settings.Config(cfg)
 }
 

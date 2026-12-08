@@ -144,8 +144,9 @@ try {
   assert.equal(queriesSchema.maxItems, 4);
   assert.equal(queriesSchema.items.type, 'string');
   assert.equal(queriesSchema.items.maxLength, 512);
-  assert.match(queriesSchema.description, /Provide 1–4 synonyms/);
+  assert.match(queriesSchema.description, /Optional 0–4 colloquial, symptom-oriented, or bilingual synonyms/);
   assert.ok(queriesSchema.description.includes('Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"]'));
+  assert.equal(recallTool.parameters.properties.mode, undefined);
   const alternateQueries = ['pnpm', 'npm', 'package manager'];
   for (const [args, expected] of [
     [{ query: 'note' }, { query: 'note', project_path: root }],
