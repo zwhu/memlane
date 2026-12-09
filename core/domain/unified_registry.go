@@ -76,6 +76,44 @@ func (s *Store) EnsureCommonConfig(ctx context.Context, binding CommonConfig) (C
 	return common, created, err
 }
 
+// EnsureProtectedProfileDataset returns the active protected dataset_id used to
+// store user profiles, atomically provisioning the reserved ml-user-profiles
+// row (kind='profile', is_protected=1, auto_capture=0) when absent.
+func (s *Store) EnsureProtectedProfileDataset(ctx context.Context) (string, error) {
+	var datasetID string
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		existing, err := queryScalar[string](ctx, tx, `SELECT dataset_id FROM projects
+			WHERE status='active' AND (
+				kind='profile'
+				OR (is_protected=1 AND (
+					lower(trim(dataset_id))='ml-user-profiles'
+					OR lower(trim(dataset_name))='ml-user-profiles'
+					OR lower(trim(name))='ml-user-profiles'
+				))
+			)
+			ORDER BY CASE WHEN kind='profile' THEN 0 ELSE 1 END, dataset_id
+			LIMIT 1`)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if strings.TrimSpace(existing) != "" {
+			datasetID = existing
+			return nil
+		}
+		now := NowUTCMicro()
+		if err := execOne(ctx, tx, `INSERT INTO projects(dataset_id,id,kind,name,dataset_name,is_protected,status,auto_capture,config_json,created_at,updated_at)
+			VALUES(?,?,'profile',?,?,1,'active',0,'{}',?,?)
+			ON CONFLICT(dataset_id) DO UPDATE SET kind='profile',is_protected=1,status='active',auto_capture=0,deleted_at='',updated_at=excluded.updated_at
+			WHERE projects.kind='profile'`,
+			DefaultProfileDatasetID, DefaultProfileID, DefaultProfileName, DefaultProfileName, now, now); err != nil {
+			return err
+		}
+		datasetID = DefaultProfileDatasetID
+		return nil
+	})
+	return datasetID, err
+}
+
 func unifiedProjectStatus(status string) string {
 	if status == "" || status == "verified" {
 		return "active"

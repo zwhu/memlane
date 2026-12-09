@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 type documentView struct {
@@ -73,13 +74,33 @@ func (s *Service) directory(ctx context.Context) (any, error) {
 	for _, row := range rows {
 		bySource[row.InstanceID] = row
 	}
+	var detectedByKind map[string]agents.DetectedHost
+	if s.cfg.FilterDetectedHosts {
+		hosts := agents.DetectHosts(s.cfg.Discovery)
+		detectedByKind = make(map[string]agents.DetectedHost, len(hosts))
+		for _, host := range hosts {
+			detectedByKind[host.Kind] = host
+		}
+	}
 	list := make([]profileView, 0, len(sources))
 	for _, source := range sources {
 		row, ok := bySource[source.id]
 		if !ok {
 			row = domain.UserProfile{InstanceID: source.id, Kind: sourceKind(source.id), Status: "manual"}
 		}
-		list = append(list, source.view(row, ""))
+		hasSavedOrActive := ok && (row.Document.DataID != "" || canCancel(row.Status) || row.Status == "saving")
+		if s.cfg.FilterDetectedHosts {
+			host, isHost := detectedByKind[source.id]
+			if (!isHost || !host.Detected) && !hasSavedOrActive {
+				continue
+			}
+		}
+		view := source.view(row, "")
+		if s.cfg.FilterDetectedHosts && view.CanGenerate {
+			host := detectedByKind[source.id]
+			view.CanGenerate = host.Detected && host.Executable != ""
+		}
+		list = append(list, view)
 	}
 	return map[string]any{"profiles": list, "prompt": s.cfg.Prompt}, nil
 }

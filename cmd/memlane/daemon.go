@@ -101,7 +101,13 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 	if err != nil {
 		return nil, err
 	}
-	profileService, err := profiles.NewService(profiles.Config{Store: cfg.Store, Engine: adapter})
+	profileService, err := profiles.NewService(profiles.Config{
+		Store:               cfg.Store,
+		Engine:              adapter,
+		DatasetResolver:     cfg.Store.EnsureProtectedProfileDataset,
+		Discovery:           cfg.DiscoveryOptions,
+		FilterDetectedHosts: true,
+	})
 	if err != nil {
 		return nil, err
 	}

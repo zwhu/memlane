@@ -72,9 +72,12 @@ type RegistryDefaults struct {
 }
 
 const (
-	DefaultCommonID        = "memlane-common"
-	DefaultCommonName      = "通用记忆"
-	DefaultCommonDatasetID = "common"
+	DefaultCommonID         = "memlane-common"
+	DefaultCommonName       = "通用记忆"
+	DefaultCommonDatasetID  = "common"
+	DefaultProfileID        = "ml-user-profiles"
+	DefaultProfileName      = "ml-user-profiles"
+	DefaultProfileDatasetID = "ml-user-profiles"
 )
 
 type CommonConfig struct {

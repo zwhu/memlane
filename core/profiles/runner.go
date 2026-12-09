@@ -92,12 +92,13 @@ func (r CLIRunner) command(req RunRequest, work string) (*exec.Cmd, string, erro
 		if filepath.Base(host.ProfileDir) != "config" || filepath.Base(parent) != ".gemini" {
 			return nil, "", ErrImportUnavailable
 		}
-		env["HOME"] = filepath.Dir(parent)
+		home := filepath.Dir(parent)
+		env["HOME"] = home
 		if err := isolateAntigravity(work); err != nil {
 			return nil, "", err
 		}
 		args = append(args, "--model", defaults.Model, "--disable-slash-commands", "--sandbox")
-		req.Prompt = "--print=" + req.Prompt
+		req.Prompt = "--print=" + appendAntigravityContext(req.Prompt, collectAntigravityContext(home))
 	}
 	if recipe.config != "" {
 		outputFile = filepath.Join(work, "answer.md")
@@ -155,7 +156,7 @@ func isolateAntigravity(work string) error {
 			return err
 		}
 	}
-	const instructions = "Export from your own stored context. Do not use tools, run commands, or read external files.\n"
+	const instructions = "Export from the provided local Antigravity history context and any stored context. Do not use tools, run commands, or read external files.\n"
 	const hooks = `{"memlane-profile-export":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Tools disabled during profile export\"}'","timeout":5}]}]}}`
 	for _, file := range [][2]string{{"AGENTS.md", instructions}, {".agents/hooks.json", hooks}} {
 		if err := os.WriteFile(filepath.Join(work, file[0]), []byte(file[1]), 0o600); err != nil {

@@ -549,3 +549,113 @@ done
 		t.Fatalf("pooled codex worker %d survived serveDaemon shutdown: %v", pid, killErr)
 	}
 }
+
+func TestUserProfileSaveAndDetectedDirectoryEndToEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	home := t.TempDir()
+	appsDir := t.TempDir()
+	binDir := t.TempDir()
+	codexBin := filepath.Join(binDir, "codex")
+	require(t, os.WriteFile(codexBin, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+
+	db, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	require(t, err)
+	defer db.Close()
+
+	const management = "management-token-profile-e2e"
+	stack, err := MountGatewayStack(StackConfig{
+		Native: &native.Config{StorePath: dir},
+		Config: gateway.Config{
+			Store:           db,
+			ManagementToken: management,
+			GatewayURL:      "http://127.0.0.1:0",
+			DiscoveryOptions: agents.DiscoveryOptions{
+				Home:    home,
+				AppDirs: []string{appsDir},
+				Environ: func(string) string { return "" },
+				LookPath: func(name string) (string, error) {
+					if name == "codex" {
+						return codexBin, nil
+					}
+					return "", errors.New("not found")
+				},
+			},
+		},
+	})
+	require(t, err)
+	defer func() {
+		_ = stack.Gateway.Shutdown(ctx)
+		_ = stack.Profiles.Close(ctx)
+		_ = stack.Engine.Close()
+	}()
+
+	call := func(method, path, body string, want int) []byte {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+management)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		stack.Gateway.Handler().ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s = %d (want %d): %s", method, path, rec.Code, want, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+
+	// 1. Directory aligns strictly with detected local agents (only codex here).
+	var dirResp struct {
+		Profiles []struct {
+			InstanceID  string `json:"instance_id"`
+			CanGenerate bool   `json:"can_generate"`
+		} `json:"profiles"`
+	}
+	require(t, json.Unmarshal(call(http.MethodGet, "/api/profiles", "", http.StatusOK), &dirResp))
+	if len(dirResp.Profiles) != 1 || dirResp.Profiles[0].InstanceID != "codex" || !dirResp.Profiles[0].CanGenerate {
+		t.Fatalf("unexpected detected profiles directory: %+v", dirResp.Profiles)
+	}
+
+	// 2. Saving a profile on a fresh native store must auto-provision ml-user-profiles
+	// and succeed (no profile_save_unconfirmed).
+	const profileBody = "# Codex 对我的了解\n\n- 偏好先给结论再给依据。\n"
+	savePayload, err := json.Marshal(map[string]string{"body": profileBody, "operation_id": "op-save-1"})
+	require(t, err)
+	var saved struct {
+		Status   string `json:"status"`
+		Body     string `json:"body"`
+		Document *struct {
+			DatasetID string `json:"dataset_id"`
+			DataID    string `json:"data_id"`
+		} `json:"document"`
+	}
+	require(t, json.Unmarshal(call(http.MethodPost, "/api/profiles/codex/manual", string(savePayload), http.StatusOK), &saved))
+	if saved.Status != "saved" || saved.Body != profileBody || saved.Document == nil || saved.Document.DatasetID != domain.DefaultProfileDatasetID || saved.Document.DataID == "" {
+		t.Fatalf("unexpected saved profile response: %+v", saved)
+	}
+
+	// 3. Reading it back returns exact body; /api/projects never exposes ml-user-profiles.
+	var readBack struct {
+		Body string `json:"body"`
+	}
+	require(t, json.Unmarshal(call(http.MethodGet, "/api/profiles/codex", "", http.StatusOK), &readBack))
+	if readBack.Body != profileBody {
+		t.Fatalf("readBack body = %q, want %q", readBack.Body, profileBody)
+	}
+	var projResp struct {
+		Projects []struct {
+			ID string `json:"id"`
+		} `json:"projects"`
+	}
+	require(t, json.Unmarshal(call(http.MethodGet, "/api/projects", "", http.StatusOK), &projResp))
+	if len(projResp.Projects) != 0 {
+		t.Fatalf("protected profile dataset leaked into /api/projects: %+v", projResp.Projects)
+	}
+
+	// 4. Delete works cleanly against native engine.
+	call(http.MethodDelete, "/api/profiles/codex", "", http.StatusOK)
+	call(http.MethodGet, "/api/profiles/codex", "", http.StatusNotFound)
+}

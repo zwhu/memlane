@@ -16,6 +16,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	profileprompts "github.com/zwhu/memlane/core/profiles/prompts"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 const (
@@ -98,13 +99,19 @@ type ProfileStore interface {
 }
 
 type Config struct {
-	Store           ProfileStore
-	Engine          engine.MemoryEngine
-	DatasetID       string
-	DatasetResolver func(context.Context) (string, error)
-	Prompt          string
-	IdleThreshold   time.Duration
-	Runner          Runner
+	Store               ProfileStore
+	Engine              engine.MemoryEngine
+	DatasetID           string
+	DatasetResolver     func(context.Context) (string, error)
+	Prompt              string
+	IdleThreshold       time.Duration
+	Runner              Runner
+	Discovery           agents.DiscoveryOptions
+	FilterDetectedHosts bool
+}
+
+type protectedProfileDatasetEnsurer interface {
+	EnsureProtectedProfileDataset(context.Context) (string, error)
 }
 
 type Service struct {
@@ -127,8 +134,13 @@ func NewService(cfg Config) (*Service, error) {
 		return nil, domain.ErrInvalidArgument
 	}
 	cfg.Prompt = cmp.Or(cfg.Prompt, strings.TrimSpace(DefaultPrompt))
+	if cfg.DatasetResolver == nil && strings.TrimSpace(cfg.DatasetID) == "" {
+		if ensurer, ok := cfg.Store.(protectedProfileDatasetEnsurer); ok {
+			cfg.DatasetResolver = ensurer.EnsureProtectedProfileDataset
+		}
+	}
 	cfg.DatasetID = cmp.Or(cfg.DatasetID, ProtectedDatasetName)
-	cfg.Runner = cmp.Or(cfg.Runner, Runner(CLIRunner{}))
+	cfg.Runner = cmp.Or(cfg.Runner, Runner(CLIRunner{Discovery: cfg.Discovery}))
 	if cfg.IdleThreshold <= 0 {
 		cfg.IdleThreshold = defaultIdleThreshold
 	}

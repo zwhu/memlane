@@ -53,7 +53,17 @@ func (a *App) refreshUserProfiles() {
 			}
 			normalizeProfileSourceNames(&result)
 			s.Loaded, s.Gateway, s.Directory = true, true, result
-			if p, ok := a.selectedUserProfile(); ok && p.Status == "ready" && s.Message == "结果已接收，正在保存" {
+			anyWorking := false
+			for _, item := range result.Profiles {
+				if item.Working() {
+					anyWorking = true
+					break
+				}
+			}
+			if anyWorking {
+				s.Next = time.Now().Add(1500 * time.Millisecond)
+			}
+			if p, ok := a.selectedUserProfile(); ok && p.IsSaved() && s.Message == "结果已接收，正在保存" {
 				s.Message = ""
 			}
 			if _, ok := a.selectedUserProfile(); !ok {
@@ -179,7 +189,7 @@ func (a *App) beginProfileImport(p userProfile) {
 	if s.Drafts == nil {
 		s.Drafts = map[string]string{}
 	}
-	s.DraftSource, s.Draft, s.Open = p.ID, s.Drafts[p.ID], true
+	s.DraftSource, s.Draft, s.Open, s.PromptExpanded, s.Message = p.ID, s.Drafts[p.ID], true, false, ""
 }
 
 // profileDisplayName 返回用户画像来源的用户可见展示名：编码 Agent 走全仓统一展示名，

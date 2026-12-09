@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 )
 
 func profileUIFixture(t *testing.T) *App {
@@ -335,4 +337,116 @@ func TestNormalizeProfileSourceNamesUsesSharedAgentNames(t *testing.T) {
 		got = append(got, p.Name)
 	}
 	require(t, strings.Join(got, "|") == "TRAE CLI|TRAE CN|Gemini App|ChatGPT|Codex", got)
+}
+
+func TestUserProfileEmptyAndSingleGroupPresentation(t *testing.T) {
+	a := profileUIFixture(t)
+	a.userProfiles.Directory.Profiles = nil
+	a.userProfiles.Selected = ""
+	a.userProfiles.Body, a.userProfiles.BodyKey = "", ""
+	tt := ui.NewTester(a.View, 1200, 820)
+	requiref(t, tt.HasText("未检测到本机 AI 工具") && tt.HasText("暂未检测到本机已安装的编码 Agent"), "empty detected hosts state missing: %v", tt.Texts())
+
+	a.userProfiles.Directory.Profiles = []userProfile{
+		{ID: "codex", Kind: "codex", Name: "Codex", Status: "manual", CanGenerate: true},
+		{ID: "antigravity", Kind: "antigravity", Name: "Gemini App", Status: "manual", CanGenerate: true},
+	}
+	a.userProfiles.Selected = "codex"
+	tt = ui.NewTester(a.View, 1200, 820)
+	requiref(t, !tt.HasText("其他 AI"), "unexpected manual group heading when only coding agents exist: %v", tt.Texts())
+	if got := (userProfile{Status: "failed", Error: "profile_save_unconfirmed"}).FailureLabel(); !strings.Contains(got, "画像保存未确认") {
+		t.Fatalf("unexpected profile_save_unconfirmed label: %q", got)
+	}
+}
+
+func TestUserProfileBackendStatusContractAndWorkingProgressViews(t *testing.T) {
+	// ProfileFromAPI must decode float64 progress seconds and failure_detail from backend ExtraJSON.
+	apiRow := api.UserProfileView{
+		InstanceID:  "codex",
+		Kind:        "codex",
+		Name:        "Codex",
+		Status:      "waiting",
+		CanGenerate: true,
+		Progress:    json.RawMessage(`{"elapsed_seconds":12.6,"idle_seconds":3.2,"process_state":"running"}`),
+		Extra:       json.RawMessage(`{"failure_reason":"quota_unavailable","failure_detail":"本月额度已用尽"}`),
+	}
+	decoded := ProfileFromAPI(apiRow)
+	requiref(t, decoded.Working() && decoded.IsRunning(), "waiting status must be recognized as working/running")
+	requiref(t, decoded.ElapsedSec() == 13 && decoded.IdleSec() == 3, "float64 progress seconds lost: elapsed=%d idle=%d", decoded.ElapsedSec(), decoded.IdleSec())
+	requiref(t, decoded.FailureDetail == "本月额度已用尽", "failure_detail lost: %q", decoded.FailureDetail)
+
+	// Saved backend status ("saved") must show OK dot and "自动生成" instead of "尚未导入".
+	savedProfile := userProfile{ID: "pi", Kind: "pi", Name: "pi", Status: "saved", Method: "agent", Updated: float64(time.Now().Unix()), CanGenerate: true, Document: &userProfileDocument{Dataset: "ds", ID: "doc"}}
+	meta, isFail, dot := profileSourceMeta(savedProfile)
+	requiref(t, !isFail && dot == "ok" && strings.Contains(meta, "自动生成") && !strings.Contains(meta, "尚未导入"), "saved status misclassified: meta=%q dot=%q", meta, dot)
+	requiref(t, savedProfile.Label() == "自动生成" && savedProfile.StatusTone() == "ok", "saved label/tone mismatch: %q %q", savedProfile.Label(), savedProfile.StatusTone())
+
+	// Queued / waiting / activity / saving must all render visible progress copy (never blank screen).
+	for _, tc := range []struct {
+		status   string
+		expected string
+	}{
+		{"queued", "正在排队等待导出"},
+		{"waiting", "正在向 Codex 请求画像"},
+		{"activity", "正在接收 Codex 返回内容"},
+		{"saving", "正在保存 Codex 画像"},
+	} {
+		a := profileUIFixture(t)
+		a.userProfiles.Body, a.userProfiles.BodyKey = "", ""
+		a.userProfiles.Directory.Profiles[0].Document = nil
+		a.userProfiles.Directory.Profiles[0].Status = tc.status
+		a.userProfiles.Directory.Profiles[0].CanGenerate = true
+		a.userProfiles.Directory.Profiles[0].Progress.Elapsed = 15.4
+		tt := ui.NewTester(a.View, 1200, 820)
+		requiref(t, tt.HasText(tc.expected), "[%s] progress copy missing from view: %v", tc.status, tt.Texts())
+		if tc.status != "saving" {
+			requiref(t, tt.HasText("停止导入"), "[%s] stop button missing", tc.status)
+		}
+	}
+
+	// Failed source without document must NOT show misleading "更新于 今天".
+	a := profileUIFixture(t)
+	a.userProfiles.Body, a.userProfiles.BodyKey = "", ""
+	a.userProfiles.Directory.Profiles[0].Document = nil
+	a.userProfiles.Directory.Profiles[0].Status = "failed"
+	a.userProfiles.Directory.Profiles[0].CanGenerate = true
+	a.userProfiles.Directory.Profiles[0].Updated = float64(time.Now().Unix())
+	tt := ui.NewTester(a.View, 1200, 820)
+	requiref(t, !tt.HasText("更新于 今天"), "failed empty profile must not display 更新于 今天")
+	requiref(t, tt.HasText("上次从 Codex 导入未完成") && tt.HasText("重新导入"), "failed empty state should present nearby retry CTA")
+}
+
+func TestProfileMarkdownUnwrapWithAssistantIntroAndNestedFences(t *testing.T) {
+	piBody := "我已直接检索历史会话记录，整理如下：\n\n```markdown\n## 协作指令\n\n- **文档语言**：默认中文\n\n```go\npackage main\nfunc main() {}\n```\n\n## 通用偏好\n\n- 结论先行\n```\n\n本次导出已包含全部内容。"
+	unwrapped := profileReadingMarkdown(piBody)
+	requiref(t, strings.Contains(unwrapped, "## 协作指令") && strings.Contains(unwrapped, "```go\npackage main") && strings.Contains(unwrapped, "## 通用偏好") && strings.Contains(unwrapped, "本次导出已包含全部内容。"), "unexpected unwrap output:\n%s", unwrapped)
+	requiref(t, !strings.Contains(unwrapped, "```markdown"), "outer markdown fence was not stripped:\n%s", unwrapped)
+
+	geminiBody := "```markdown\n暂无可确认的已保存记忆或过往对话上下文。\n```\n\n本次导出已包含当前存储上下文中的全部内容。"
+	geminiUnwrapped := profileReadingMarkdown(geminiBody)
+	requiref(t, !strings.Contains(geminiUnwrapped, "```") && strings.Contains(geminiUnwrapped, "暂无可确认的已保存记忆"), "explicit markdown fence without heading should still unwrap:\n%s", geminiUnwrapped)
+
+	// Rendered UI must not turn piBody into a horizontal code scroll block.
+	a := profileUIFixture(t)
+	a.userProfiles.Body = piBody
+	a.userProfiles.BodyKey = "pi/ds/1"
+	tt := ui.NewTester(a.View, 1200, 820)
+	requiref(t, tt.HasText("协作指令") && tt.HasText("通用偏好"), "unwrapped markdown sections not rendered")
+	// Verbatim copy still copies exact raw body.
+	clickProjectUI(t, tt, "复制正文")
+	requiref(t, tt.Clipboard() == piBody, "verbatim copy altered raw body")
+}
+
+func TestUserProfileImportDialogPromptPreviewAndCopyFeedback(t *testing.T) {
+	a := profileUIFixture(t)
+	a.userProfiles.Selected = "manual:grok"
+	a.userProfiles.Body, a.userProfiles.BodyKey = "", ""
+	tt := ui.NewTester(a.View, 1200, 820)
+	clickProjectUI(t, tt, "导入此来源画像")
+	require(t, a.userProfiles.Open, "import dialog did not open")
+	require(t, tt.HasText("查看提示词"), "prompt preview toggle missing")
+	clickProjectUI(t, tt, "查看提示词")
+	requiref(t, a.userProfiles.PromptExpanded && tt.HasText("收起提示词") && tt.HasText("尽可能保留我的原话"), "prompt preview did not expand")
+	clickProjectUI(t, tt, "复制提示词")
+	requiref(t, tt.Clipboard() == a.userProfiles.Directory.Prompt && tt.HasText("已复制"), "copy prompt feedback missing")
 }

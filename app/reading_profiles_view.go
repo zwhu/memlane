@@ -52,22 +52,37 @@ func (m *ProfileMarkdown) Render(c *ui.Context, key, body string, list *ui.ListS
 func RenderProfileWithHeader(c *ui.Context, id, key string, chunks []string, list *ui.ListState, scroll *ui.ScrollState, width float32, md *markdown.Options, header func()) ui.Element {
 	list.KeepOffset = true
 	list.Selected = nil
+	hasHeader := header != nil
+	offset := 0
+	if hasHeader {
+		offset = 1
+	}
 	list.Key = func(row int) any {
-		if row == 0 {
+		if hasHeader && row == 0 {
 			return "header/" + id + "/" + key
 		}
-		return fmt.Sprintf("chunk/%s/%s/%d", id, key, row-1)
+		return fmt.Sprintf("chunk/%s/%s/%d", id, key, row-offset)
 	}
-	return ui.List(c.Key("user-profile-list-"+id+"-"+key), list, 1+len(chunks), func(row int) {
+	return ui.List(c.Key("user-profile-list-"+id+"-"+key), list, offset+len(chunks), func(row int) {
 		ui.Column(c.Key(fmt.Sprintf("profile-vrow-%s-%d", key, row))).FillWidth().MaxWidth(width).Padding(0, kitui.Sp10).Gap(kitui.Sp4).Children(func() {
-			if row == 0 {
+			if hasHeader && row == 0 {
 				ui.Column(c).FillWidth().Padding(kitui.Sp6, 0, kitui.Sp2, 0).Gap(kitui.Sp4).Children(header)
 				return
 			}
-			idx := row - 1
+			idx := row - offset
+			padTop := float32(0)
+			if !hasHeader && idx == 0 {
+				padTop = kitui.Sp4
+			}
 			padBottom := float32(kitui.Sp2)
 			if idx == len(chunks)-1 {
 				padBottom = kitui.Sp8
+			}
+			if padTop > 0 {
+				ui.Column(c).FillWidth().Padding(padTop, 0, 0, 0).Children(func() {
+					kitui.MarkdownChunkRow(c, fmt.Sprintf("user-profile-markdown-%s-%d", key, idx), chunks[idx], md, width, padBottom)
+				})
+				return
 			}
 			kitui.MarkdownChunkRow(c, fmt.Sprintf("user-profile-markdown-%s-%d", key, idx), chunks[idx], md, width, padBottom)
 		})

@@ -425,3 +425,45 @@ func TestProjectAliasesMalformedJSONFailsClosed(t *testing.T) {
 		t.Fatalf("MatchProjectByPath with malformed aliases_json = %v, want decode project aliases error", err)
 	}
 }
+
+func TestEnsureProtectedProfileDataset(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+
+	ds, err := s.EnsureProtectedProfileDataset(ctx)
+	must(t, err)
+	if ds != DefaultProfileDatasetID {
+		t.Fatalf("dataset_id = %q, want %q", ds, DefaultProfileDatasetID)
+	}
+	// Idempotent second call returns the same dataset.
+	again, err := s.EnsureProtectedProfileDataset(ctx)
+	must(t, err)
+	if again != ds {
+		t.Fatalf("second EnsureProtectedProfileDataset = %q, want %q", again, ds)
+	}
+	var kind, status string
+	var protected, autoCapture int
+	must(t, s.Reader().QueryRowContext(ctx,
+		`SELECT kind, status, is_protected, auto_capture FROM projects WHERE dataset_id=?`, ds).
+		Scan(&kind, &status, &protected, &autoCapture))
+	if kind != "profile" || status != "active" || protected != 1 || autoCapture != 0 {
+		t.Fatalf("profile project row = kind:%q status:%q protected:%d auto_capture:%d", kind, status, protected, autoCapture)
+	}
+	// Protected profile dataset must never surface in user-facing ListProjects.
+	projects, err := s.ListProjects(ctx)
+	must(t, err)
+	if len(projects) != 0 {
+		t.Fatalf("ListProjects leaked protected profile dataset: %+v", projects)
+	}
+
+	// Reuses a legacy protected project row when one is already present.
+	legacy := openTestUnified(t)
+	must(t, legacy.UpsertProject(ctx, Project{
+		ID: "legacy-profiles", Name: "Profiles", DatasetID: "custom-prof-ds", DatasetName: "ml-user-profiles",
+	}))
+	gotLegacy, err := legacy.EnsureProtectedProfileDataset(ctx)
+	must(t, err)
+	if gotLegacy != "custom-prof-ds" {
+		t.Fatalf("legacy protected dataset = %q, want custom-prof-ds", gotLegacy)
+	}
+}

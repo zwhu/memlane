@@ -19,6 +19,7 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 type runnerFunc func(context.Context, RunRequest, func(Progress)) (string, error)
@@ -412,3 +413,76 @@ func TestProcessCancellationAndIsolatedEnvironment(t *testing.T) {
 }
 
 func shell(script string) *exec.Cmd { return exec.Command("/bin/sh", "-c", script) }
+
+func TestDirectoryFiltersToDetectedHostsAndPreservesSavedProfiles(t *testing.T) {
+	store, eng := profileFixture(t)
+	home := t.TempDir()
+	appsDir := t.TempDir()
+	binDir := t.TempDir()
+
+	writeExec := func(path string) {
+		t.Helper()
+		noError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		noError(t, os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	}
+	writePlist := func(appName string) {
+		t.Helper()
+		plist := filepath.Join(appsDir, appName, "Contents", "Info.plist")
+		noError(t, os.MkdirAll(filepath.Dir(plist), 0o700))
+		noError(t, os.WriteFile(plist, []byte("<plist></plist>"), 0o600))
+	}
+
+	// Detected on machine: codex (CLI), claude_code (app only, no CLI), trae_ide (app only).
+	codexBin := filepath.Join(binDir, "codex")
+	writeExec(codexBin)
+	writePlist("Claude.app")
+	writePlist("Trae CN.app")
+
+	discovery := agents.DiscoveryOptions{
+		Home:    home,
+		AppDirs: []string{appsDir},
+		Environ: func(string) string { return "" },
+		LookPath: func(name string) (string, error) {
+			if name == "codex" {
+				return codexBin, nil
+			}
+			return "", exec.ErrNotFound
+		},
+	}
+
+	s := serviceFixture(t, store, eng, Config{
+		Discovery:           discovery,
+		FilterDetectedHosts: true,
+	})
+	request := profileRequests(t, s)
+
+	listSources := func() map[string]profileView {
+		t.Helper()
+		rec := request("GET", "/api/profiles", "", 200)
+		var payload struct {
+			Profiles []profileView `json:"profiles"`
+		}
+		noError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+		out := make(map[string]profileView, len(payload.Profiles))
+		for _, p := range payload.Profiles {
+			out[p.InstanceID] = p
+		}
+		return out
+	}
+
+	got := listSources()
+	failIf(t, len(got) != 3, "expected exactly 3 detected hosts, got %d: %+v", len(got), got)
+	failIf(t, !got["codex"].CanGenerate, "codex with CLI should allow automatic import")
+	failIf(t, got["claude_code"].CanGenerate, "claude_code detected only via Claude.app without CLI must not advertise CanGenerate")
+	failIf(t, got["trae_ide"].CanGenerate, "trae_ide should not advertise CanGenerate")
+	for _, hidden := range []string{"pi", "traex", "antigravity", "cursor", "opencode", "manual:chatgpt", "manual:claude", "manual:gemini", "manual:grok", "manual:deepseek"} {
+		_, present := got[hidden]
+		failIf(t, present, "undetected or unsaved manual source %q should not appear in directory", hidden)
+	}
+
+	// If a user already saved a profile for a source that is no longer detected (e.g. legacy manual:chatgpt),
+	// keep it visible so existing data is never silently hidden.
+	noError(t, s.Manual(t.Context(), "chatgpt", "saved-legacy", "# Saved ChatGPT profile"))
+	after := listSources()
+	failIf(t, len(after) != 4 || after["manual:chatgpt"].Document == nil, "saved legacy profile missing from directory: %+v", after)
+}

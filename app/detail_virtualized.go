@@ -285,8 +285,13 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		detailWrap(c, 0, padOut, func() {
 			card := ui.Column(c).FillWidth().Padding(padTop, 16, padBot, 16).Background(bg).
 				BorderWidth(bwTop, 1, bwBot, 1).BorderColor(outline).Gap(8)
-			if r.first && r.last {
+			switch {
+			case r.first && r.last:
 				card.Radius(radius)
+			case r.first:
+				card.Radius(radius, radius, 0, 0)
+			case r.last:
+				card.Radius(0, 0, radius, radius)
 			}
 			card.Children(func() {
 				if r.first {
@@ -336,13 +341,17 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		}
 		detailWrap(c, 0, padOut, func() {
 			card := ui.Column(c).FillWidth().BorderWidth(1, 1, bwBot, 1).BorderColor(tok.Border).Background(tok.BgElevated)
-			if !r.expanded {
+			if r.expanded {
+				card.Radius(radius, radius, 0, 0)
+			} else {
 				card.Radius(radius)
 			}
 			card.Children(func() {
 				head := ui.ButtonBase(c.Key("tool-head-"+r.key)).Role(ui.RoleButton).Label(t.Name+" · "+t.Status).
 					Cursor(ui.CursorPointer).FillWidth().Padding(sp2, sp3).Gap(sp2).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
-				if !r.expanded {
+				if r.expanded {
+					head.Radius(radius, radius, 0, 0)
+				} else {
 					head.Radius(radius)
 				}
 				if head.Hovered() {
@@ -384,18 +393,21 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 			padBot, bwBot, padOut = sp3, 1, sp2
 		}
 		detailWrap(c, 0, padOut, func() {
-			ui.Column(c).FillWidth().Padding(padTop, sp3, padBot, sp3).Gap(sp1).
-				BorderWidth(bwTop, 1, bwBot, 1).BorderColor(tok.Border).Background(tok.BgElevated).
-				Children(func() {
-					if r.roleLabel != "" {
-						ui.Text(c, r.roleLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine()
-					}
-					if r.empty {
-						homeText(c, r.text, homeMeta)
-						return
-					}
-					markdown.View(c.Key(r.key), r.text, mdOpts)
-				})
+			body := ui.Column(c).FillWidth().Padding(padTop, sp3, padBot, sp3).Gap(sp1).
+				BorderWidth(bwTop, 1, bwBot, 1).BorderColor(tok.Border).Background(tok.BgElevated)
+			if r.last {
+				body.Radius(0, 0, radius, radius)
+			}
+			body.Children(func() {
+				if r.roleLabel != "" {
+					ui.Text(c, r.roleLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine()
+				}
+				if r.empty {
+					homeText(c, r.text, homeMeta)
+					return
+				}
+				markdown.View(c.Key(r.key), r.text, mdOpts)
+			})
 		})
 	case detailRowSubagentIntro:
 		detailWrap(c, 0, sp3, func() {
