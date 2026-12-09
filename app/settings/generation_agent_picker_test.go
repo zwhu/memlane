@@ -121,7 +121,7 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 	require(t, !(len(calls) != 3 || <-calls != "save" || <-calls != "validate" || <-calls != "apply"), "candidate was not saved, validated and activated")
 	requiref(t, !(s.AgentModelPicker.ID != "" || *s.Generation.Active != ref), "activate did not activate validated candidate: state=%v", s.Generation.Active)
 	clickAndDrain(t, tt, updates, "配置模型：agent-traex", func() bool { return !s.AgentModelPicker.Loading })
-	requiref(t, !(s.AgentModelPicker.Draft.AgentModelMode != "custom" || s.AgentModelPicker.Draft.ReasoningEffort != "" || !tt.HasText("使用中 · V4 Pro · 模型默认")), "reopen did not show active custom model: %v", tt.Texts())
+	requiref(t, !(s.AgentModelPicker.Draft.AgentModelMode != "custom" || s.AgentModelPicker.Draft.ReasoningEffort != "" || !tt.HasText("使用中") || !tt.HasText("V4 Pro · 模型默认")), "reopen did not show active custom model: %v", tt.Texts())
 }
 
 func TestMissingAgentModelRequiresManualSelection(t *testing.T) {
@@ -196,6 +196,130 @@ func TestAgentModelPickerPiPrefillsOnlyMatchingProviderAndLevel(t *testing.T) {
 	}
 }
 
+func TestAntigravityModelDefaultDeduplicatesEffortSuffix(t *testing.T) {
+	cases := []struct {
+		name   string
+		actual AgentModelDefaults
+		want   string
+	}{
+		{
+			name:   "bracketed display avoids duplicate effort",
+			actual: AgentModelDefaults{Model: "Gemini 4 Neon (XHigh)", Provider: "google", ReasoningEffort: "xhigh", ConfigurationSource: "agy_cli_settings"},
+			want:   "Gemini 4 Neon (XHigh) · agy 默认配置",
+		},
+		{
+			name:   "variant id avoids duplicate effort",
+			actual: AgentModelDefaults{Model: "gemini-4-neon-xhigh", Provider: "google", ReasoningEffort: "xhigh", ConfigurationSource: "agy_cli_settings"},
+			want:   "gemini-4-neon-xhigh · agy 默认配置",
+		},
+		{
+			name:   "non-effort parenthesis preserved",
+			actual: AgentModelDefaults{Model: "Orchestrator (Neon)", Provider: "google", ConfigurationSource: "agy_cli_settings"},
+			want:   "Orchestrator (Neon) · agy 默认配置",
+		},
+		{
+			name:   "base id keeps explicit effort",
+			actual: AgentModelDefaults{Model: "gemini-4-neon", Provider: "google", ReasoningEffort: "low", ConfigurationSource: "agy_cli_settings"},
+			want:   "gemini-4-neon · low · agy 默认配置",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := GenerationDirectory{AgentDefaults: map[string]AgentModelDefaults{"antigravity": tc.actual}}
+			if got := generationDefaultModel(g, "antigravity"); got != tc.want {
+				t.Fatalf("generationDefaultModel() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAntigravityModelPickerPrefillsAndCustomizes(t *testing.T) {
+	catalog := []agentModelOption{
+		{Model: "gemini-4-neon", DisplayName: "Gemini 4 Neon", Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "high"},
+		{Model: "gemini-4-carbon", DisplayName: "Gemini 4 Carbon", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+		{Model: "gemini-pro-orchestrator-neon", DisplayName: "Orchestrator (Neon)"},
+		{Model: "claude-opus-5-5", DisplayName: "Claude Opus 5.5", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "low"},
+	}
+	cases := []struct {
+		name       string
+		rawModel   string
+		effort     string
+		wantModel  string
+		wantEffort string
+	}{
+		{"bracketed display name", "Gemini 4 Neon (XHigh)", "xhigh", "gemini-4-neon", "xhigh"},
+		{"bracketed without backend effort field", "Gemini 4 Neon (XHigh)", "", "gemini-4-neon", "xhigh"},
+		{"variant id", "gemini-4-neon-xhigh", "xhigh", "gemini-4-neon", "xhigh"},
+		{"non-effort parenthesis display", "Orchestrator (Neon)", "", "gemini-pro-orchestrator-neon", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := agentModelPicker{
+				PrefillCLI: true,
+				Models:     catalog,
+				Draft:      GenerationProfile{Mode: "agent_bridge", BridgeKind: "antigravity", Model: tc.rawModel},
+			}
+			p.prefillCurrentCLI(AgentModelDefaults{Model: tc.rawModel, Provider: "google", ReasoningEffort: tc.effort})
+			if p.Draft.Model != tc.wantModel || p.Draft.ReasoningEffort != tc.wantEffort {
+				t.Fatalf("prefill(%q, %q) = (%q, %q), want (%q, %q)", tc.rawModel, tc.effort, p.Draft.Model, p.Draft.ReasoningEffort, tc.wantModel, tc.wantEffort)
+			}
+		})
+	}
+
+	// 端到端交互：在常规设置页点开 Antigravity CLI「配置」→ 切到「为提炼单独选择」→ 确认预填与高思考提示 → 降档到 low。
+	root := t.TempDir()
+	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
+	g := agentModelPickerFixture()
+	g.AgentBridges["antigravity"] = GenerationProfile{Mode: "agent_bridge", BridgeKind: "antigravity", Model: "Gemini 4 Neon (XHigh)"}
+	g.AgentDefaults["antigravity"] = AgentModelDefaults{Model: "Gemini 4 Neon (XHigh)", Provider: "google", ReasoningEffort: "xhigh", ConfigurationSource: "agy_cli_settings"}
+	g.AgentCatalogKinds = []string{"codex", "pi", "traex", "antigravity"}
+	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g}
+	a.chooseGenerationSource("agent_bridge")
+	updates := make(chan func(), 16)
+	a.dispatch = func(f func()) { updates <- f }
+	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/generation/agent-models" && r.URL.Query().Get("kind") == "antigravity" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": catalog})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})}
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) })
+	}, 1200, 820)
+	clickAndDrain(t, tt, updates, "配置模型：agent-antigravity", func() bool { return !a.integrations.AgentModelPicker.Loading })
+	clickProjectUI(t, tt, "为提炼单独选择")
+	tt.Frame()
+	p := &a.integrations.AgentModelPicker
+	requiref(t, p.Draft.Model == "gemini-4-neon" && p.Draft.ReasoningEffort == "xhigh", "expected prefilled gemini-4-neon/xhigh, got %+v", p.Draft)
+	requiref(t, tt.HasText("Gemini 4 Neon") && tt.HasText("极高（xhigh）") && tt.HasText("当前为高思考（xhigh）"), "missing prefilled Antigravity UI or warning: %v", tt.Texts())
+
+	clickProjectUI(t, tt, "极高（xhigh）")
+	clickProjectUI(t, tt, "低（low） · 推荐")
+	tt.Frame()
+	requiref(t, p.Draft.ReasoningEffort == "low" && !tt.HasText("当前为高思考"), "expected low effort selected and warning cleared: %+v, %v", p.Draft, tt.Texts())
+
+	// 首装向导同样为 Antigravity CLI 解锁「自定义模型」并保持一致的预填。
+	aOb := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
+	aOb.initialSetup = true
+	aOb.onboarding.Step = onboardingStepGeneration
+	aOb.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g}
+	aOb.selectGenerationProfile("agent-antigravity", GenerationRow{Profile: g.AgentBridges["antigravity"]})
+	obUpdates := make(chan func(), 16)
+	aOb.dispatch = func(f func()) { obUpdates <- f }
+	aOb.client.HTTP = a.client.HTTP
+	ttOb := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() { aOb.onboardingAgentCLISection(c, aOb.tokens(), false) })
+	}, 960, 720)
+	ttOb.Frame()
+	requiref(t, ttOb.HasText("Antigravity CLI") && ttOb.HasText("自定义模型"), "onboarding Antigravity CLI must unlock custom model button: %v", ttOb.Texts())
+	clickAndDrain(t, ttOb, obUpdates, "自定义模型：Antigravity CLI", func() bool { return !aOb.integrations.AgentModelPicker.Loading })
+	clickProjectUI(t, ttOb, "为提炼单独选择")
+	ttOb.Frame()
+	requiref(t, aOb.integrations.Model == "gemini-4-neon" && aOb.integrations.ReasoningEffort == "xhigh",
+		"onboarding sync did not prefill normalized Antigravity model/effort: model=%q effort=%q", aOb.integrations.Model, aOb.integrations.ReasoningEffort)
+}
+
 func TestCaptureAgentModelPickerScreenshots(t *testing.T) {
 	outDir := os.Getenv("MEMLANE_CAPTURE_UI_DIR")
 	if outDir == "" {
@@ -228,7 +352,7 @@ func TestCaptureAgentModelPickerScreenshots(t *testing.T) {
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 		tt.Advance(time.Second)
 		tt.Frame()
-		requiref(t, !(!tt.HasText("模型默认（max）") || !tt.HasText("使用中 · DeepSeek-V4.1-Flash · low")), "screenshot is missing the inline editor or current CLI effort: %v", tt.Texts())
+		requiref(t, !(!tt.HasText("模型默认（max）") || !tt.HasText("使用中") || !tt.HasText("DeepSeek-V4.1-Flash · low")), "screenshot is missing the inline editor or current CLI effort: %v", tt.Texts())
 		saveScreenshot := func(kind string) {
 			t.Helper()
 			path := filepath.Join(outDir, kind+"-"+name+".png")
@@ -250,7 +374,7 @@ func TestCaptureAgentModelPickerScreenshots(t *testing.T) {
 		clickProjectUI(t, tt, "选择 Codex CLI")
 		tt.Frame()
 		if _, visible := tt.Find("切换"); !visible || a.integrations.AgentChoiceID != "agent-codex" ||
-			!tt.HasText("使用中 · DeepSeek-V4.1-Flash · low") {
+			!tt.HasText("使用中") || !tt.HasText("DeepSeek-V4.1-Flash · low") {
 			t.Fatalf("screenshot must show active TRAE and selected Codex: %v", tt.Texts())
 		}
 		saveScreenshot("agent-choice-selected")

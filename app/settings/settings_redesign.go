@@ -25,8 +25,10 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 	tabs := []string{"Agent 连接", "记忆提炼", "服务", "通用"}
 	selected := max(0, slices.Index(tabs, a.access.SettingsSection))
 	a.access.SettingsSection = tabs[selected]
-	ui.Row(c).Height(kitui.ListHeaderH).FillWidth().Shrink(0).Padding(0, kitui.Sp8).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Children(func() {
-		kitui.UnderlineTabs(c, tok, "settings-tabs", "设置分类", &selected, tabs, func() { a.access.SettingsSection = tabs[selected] })
+	ui.Row(c).Height(kitui.ListHeaderH).FillWidth().Shrink(0).Padding(0, kitui.Sp8).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().MaxWidth(kitui.ReaderMaxW).AlignItems(ui.Center).Children(func() {
+			kitui.UnderlineTabs(c, tok, "settings-tabs", "设置分类", &selected, tabs, func() { a.access.SettingsSection = tabs[selected] })
+		})
 	})
 	ui.Scroll(c.Key("global-settings-"+a.access.SettingsSection)).Grow(1).MinHeight(0).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
 		kitui.GroupWrap(c, func() {
@@ -37,6 +39,14 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 						c.After(2 * time.Second)
 					}
 					a.agentConnectionSettings(c)
+				} else {
+					kitui.Group(c, tok, "本机编码 Agent", "", nil, func() {
+						kitui.Row(c, tok, kitui.RowOptions{
+							Key:   "agents-control-unavailable",
+							Title: "Agent 连接暂不可用",
+							Desc:  "当前运行配置未启用本地控制服务，无法检测本机编码 Agent。",
+						})
+					})
 				}
 			case "记忆提炼":
 				a.generationConfiguration(c)
@@ -66,7 +76,7 @@ func (a *Controller) generalSettingsGroups(c *ui.Context) {
 				})
 			},
 		})
-		kitui.Row(c, tok, kitui.RowOptions{Key: "settings-language-row", Title: "记忆语言", Desc: "中文提炼指令在模型请求出口自动注入，原生记忆引擎默认输出简体中文", Value: "简体中文"})
+		kitui.Row(c, tok, kitui.RowOptions{Key: "settings-language-row", Title: "记忆语言", Desc: "记忆提炼与整理结果默认输出简体中文", Value: "简体中文", ValueColor: tok.Text3})
 	})
 	keepAlive, openAtLogin, loginError := a.KeepAliveOnQuit(), a.OpenAtLogin(), ""
 	if a.host.Prefs != nil {
@@ -109,8 +119,20 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 	tok := a.tokens()
 	idx := slices.IndexFunc(a.access.Directory.Projects, func(row AccessProject) bool { return row.ID == a.access.OpenProject })
 	if idx < 0 {
-		kitui.Text(c, tok, "项目设置尚未载入", kitui.RoleHeading).Margin(28)
-		kitui.RefreshAction(c, tok, "重新读取项目", a.RefreshProjectDirectory)
+		ui.Scroll(c.Key("project-settings-unloaded")).Grow(1).MinHeight(0).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
+			kitui.GroupWrap(c, func() {
+				kitui.Group(c, tok, "项目设置", "", nil, func() {
+					kitui.Row(c, tok, kitui.RowOptions{
+						Key:   "project-settings-unloaded-row",
+						Title: "项目设置尚未载入",
+						Desc:  "当前项目的配置信息尚未就绪，可点击右侧重新读取。",
+						Control: func() {
+							kitui.SmallButton(c, tok, "重新读取项目", kitui.IconRefresh, a.RefreshProjectDirectory).Disabled(a.access.Loading || a.access.Busy)
+						},
+					})
+				})
+			})
+		})
 		return
 	}
 	p := a.access.Directory.Projects[idx]

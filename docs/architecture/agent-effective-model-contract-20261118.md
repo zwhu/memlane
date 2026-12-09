@@ -8,7 +8,7 @@
 
 **跟随 CLI 设置。** 桥接请求在进入执行槽时读取宿主有效模型并冻结本次调用。Memlane 存储的型号用于引擎路由和历史记录。
 
-**为提炼单独选择。** Codex、TRAE 与 pi 的行内编辑器读取宿主账号可用的模型和各模型的思考强度。Codex/TRAE 使用 app-server 的 `model/list` 并遍历分页。pi 在临时 RPC 会话中调用 `get_available_models`，逐个切到桥接支持的 DeepSeek/Ollama 模型后读取 `get_available_thinking_levels`。目录查询不发送推理请求。常规设置中 Gemini CLI（agy）整行置灰，仍可查看历史已生效的配置。
+**为提炼单独选择。** Codex、TRAE、Antigravity CLI（agy）与 pi 的行内编辑器读取宿主账号可用的模型和各模型的思考强度。Codex/TRAE 使用 app-server 的 `model/list` 并遍历分页；Antigravity CLI 在保留真实 `HOME`（由 `~/.gemini/config` 推导）并隔离仓库外临时 `cwd` 与精简环境变量（含 `MEMLANE_PROCESSING_SESSION=1`）的前提下执行 `agy --output-format json models`（`--output-format json` 须置于 `models` 之前），将同族 `-<effort>` / ` (<Effort>)` 变体聚合为单个基础模型与排序后的思考强度档位（无档位项原样保留）；pi 在临时 RPC 会话中调用 `get_available_models`，逐个切到桥接支持的 DeepSeek/Ollama 模型后读取 `get_available_thinking_levels`。目录查询均不发送推理请求。
 
 用户选择的型号、pi 的供应商与显式强度随提炼配置修订保存。选择「模型默认」时省略强度。验证先核对当前目录，再用目标配置进行结构化输出探测。只有经过验证的专用修订可以启用，切换沿用现有交接与结果核对流程。后台通过任务私有的 CLI 环境传入参数，用户在宿主中继续编程时沿用其原配置。模型或强度的单独修改都会改变配置摘要。
 
@@ -33,7 +33,7 @@
 | Agent | 配置地址相对于选定 home | 会话来源 | 显式参数 |
 | --- | --- | --- | --- |
 | Codex | `config.toml`，支持选中 profile | 精确 `CODEX_THREAD_ID` / `CODEX_SESSION_ID` 对应官方 `state_*.sqlite` 的 threads 行 | model、provider、reasoning effort、service tier |
-| Antigravity（Gemini App） | 选定 profile 为 `~/.gemini/config`，CLI 模型配置读自同级 `../antigravity-cli/settings.json`（即 `~/.gemini/antigravity-cli/settings.json`） | 当前实现读取 CLI 默认配置（`source: agent_config`、`configuration_source: agy_cli_settings`），不扫描或猜测前台对话窗口 | `model`（`provider: google`；原生模型别名可能隐含推理档位，不额外推断 `--effort` 或 `service_tier`） |
+| Antigravity（Gemini App） | 选定 profile 为 `~/.gemini/config`，CLI 模型配置读自同级 `../antigravity-cli/settings.json`（即 `~/.gemini/antigravity-cli/settings.json`） | 当前实现读取 CLI 默认配置（`source: agent_config`、`configuration_source: agy_cli_settings`），不扫描或猜测前台对话窗口 | `model`（`provider: google`；跟随模式保留原模型名并从末尾 `(<Effort>)` / `-<effort>` 解析只读 `reasoning_effort` 用于高思考提醒，绝不向 `agy` 附加 `--effort`；显式 custom 模式传基础模型 ID 与可选 `--effort <tier>`） |
 | TraeX | `traecli.toml`，支持选中 profile | 精确 TRAE 会话身份；兼容身份仅在该 Trae home 官方数据库中确实存在时生效 | model、provider、reasoning effort、service tier |
 | pi | `settings.json` | 当前实现使用默认配置，尚未接入会话临时覆盖 | defaultProvider、defaultModel、defaultThinkingLevel |
 
@@ -45,10 +45,10 @@
 
 **运行期跟随本机 CLI 默认模型（`FollowAgentDefaults: true`）**：
 - `cmd/memlane/daemon.go` 的 `activeProfileGate` 对处于 `active` 状态且跟随 CLI 的 `agent_bridge` 配置设置 `FollowAgentDefaults: true` 并保留 `RouteModel = p.Model`。
-- 当用户在本机更改 Codex / TRAE CLI / Gemini CLI / pi 的默认模型时，`core/gateway/completion/server.go` 接收来自引擎的 `RouteModel` 路由占位并在进入执行槽时实时冻结该 Agent 当前的默认模型快照执行推理，不因本机默认模型升级而返回 `409 bridge_profile_mismatch` 卡死后台提炼；无关联的未知模型名仍返回 `400` 拒绝。
+- 当用户在本机更改 Codex / TRAE CLI / Antigravity CLI / pi 的默认模型时，`core/gateway/completion/server.go` 接收来自引擎的 `RouteModel` 路由占位并在进入执行槽时实时冻结该 Agent 当前的默认模型快照执行推理，不因本机默认模型升级而返回 `409 bridge_profile_mismatch` 卡死后台提炼；无关联的未知模型名仍返回 `400` 拒绝。
 - 验证探测（`POST /v1/generation/validations`）使用独立临时 completion 端点且 `FollowAgentDefaults: false`，严格按待验证配置精确核对。
 
-Codex 提炼通过官方 app-server，每次请求新建临时线程。TRAE 的模型目录仍由 app-server 查询；提炼使用已验证版本的单次 `traex exec`，在任务私有配置中使用 minimal 模式、关闭 `exec` 和 `wait`，沿用所选模型、思考强度与只读权限。真实 0.217.0 的原生请求在启用输出格式时会声明一个结构化输出工具，仅用于返回答案。可执行工具数量为零。未经验证的 TRAE 版本在发送材料前返回工具隔离兼容性错误。Codex/TRAE 的 app-server 压缩进度属于当前线程与轮次，最终内容必须通过单独的终态与格式校验。Antigravity（Gemini App）代理通过原生 `agy --input-format stream-json --output-format stream-json --model <model> --agent memlane-processing --json-schema <schema> --disable-slash-commands` 在仓库外临时工作区与私有 `.gemini/config`（清空 `plugins`/`hooks`/`mcpServers` 与 `tools: []`）中运行，复用操作系统用户 keyring 登录而不复制凭据、历史或自定义配置。画像导入通过 `core/profiles` 调度各宿主只读 CLI 链路执行，与后台提炼链路分别验收、不能互相替代：画像只读导出原生已有记忆，不启动原生记忆生成任务；内部记忆模型若必须传入，统一使用同一模型快照。此约束仅覆盖 Memlane 发起的调用，不修改独立运行的外部 Agent 行为。
+Codex 提炼通过官方 app-server，每次请求新建临时线程。TRAE 的模型目录仍由 app-server 查询；提炼使用已验证版本的单次 `traex exec`，在任务私有配置中使用 minimal 模式、关闭 `exec` 和 `wait`，沿用所选模型、思考强度与只读权限。真实 0.217.0 的原生请求在启用输出格式时会声明一个结构化输出工具，仅用于返回答案。可执行工具数量为零。未经验证的 TRAE 版本在发送材料前返回工具隔离兼容性错误。Codex/TRAE 的 app-server 压缩进度属于当前线程与轮次，最终内容必须通过单独的终态与格式校验。Antigravity（Gemini App）代理通过原生 `agy --input-format stream-json --output-format stream-json --model <model> [--effort <effort>] --agent memlane-processing --json-schema <schema> --disable-slash-commands` 在仓库外临时工作区与私有 `.gemini/config`（清空 `plugins`/`hooks`/`mcpServers` 与 `tools: []`）中运行，复用操作系统用户 keyring 登录而不复制凭据、历史或自定义配置：仅在显式 custom 模式且指定非空 `reasoning_effort` 时附加 `--effort`，跟随模式严禁附加 `--effort`；`init` 握手校验允许 `init.model` 与请求精确一致，或在请求基础模型 ID 时匹配同族已解析变体 `<base>-<effort>`（显式指定强度时须精确命中该档位，未指定时须为合法档位，严禁静默切族或切档）。画像导入通过 `core/profiles` 调度各宿主只读 CLI 链路执行，与后台提炼链路分别验收、不能互相替代：画像只读导出原生已有记忆，不启动原生记忆生成任务；内部记忆模型若必须传入，统一使用同一模型快照。此约束仅覆盖 Memlane 发起的调用，不修改独立运行的外部 Agent 行为。
 
 Codex 画像使用官方 `exec --ignore-user-config` 后显式传入所需模型参数（并按命名 profile 合并 `features`/`memories`），保持原 home 与原生记忆可读；Antigravity 画像与 pi 画像均统一经 `kit/agents` `ReadModelDefaults` 读取有效模型，前者在临时隔离 git 工作区中通过 `agy --output-format json --mode plan --model <model> --disable-slash-commands --sandbox --print=...` 配合 `PreToolUse` 工具拒绝钩子执行，后者沿用原配置与结构化适配不固定替代模型；TraeX home 与 CLI home 分别指向选定目录及其 `cli` 子目录。画像运行器（`core/profiles`）启动子进程前剥离 `LLM_*`、`OPENAI_*`、`ANTHROPIC_*`、`GEMINI_*`、`OLLAMA_*`、`FALLBACK_*`、`COGNEE_*` 与 `MEMLANE_PROJECT_*` 环境变量，杜绝跨通道环境污染。
 

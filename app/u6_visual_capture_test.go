@@ -88,7 +88,7 @@ func TestCaptureU6PolishScreenshots(t *testing.T) {
 		mq.Loaded, mq.Next, mq.InboxPending = true, time.Now().Add(time.Hour), 12
 		save("u6-project-manage", ui.NewTester(manage.View, 1200, 1480), dark)
 
-		// 4. 设置 → 记忆提炼 CLI list (separate 配置 button + disabled Gemini CLI reason)
+		// 4. 设置 → 记忆提炼 CLI list (separate 配置 button + enabled Antigravity CLI)
 		gen := settingsFixture()
 		gen.SetAppearancePreferenceForTest(dark)
 		gen.page = "设置"
@@ -99,15 +99,15 @@ func TestCaptureU6PolishScreenshots(t *testing.T) {
 				"codex":       {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-5.4"},
 				"pi":          {Mode: "agent_bridge", BridgeKind: "pi", BridgeProvider: "deepseek", Model: "deepseek-chat"},
 				"traex":       {Mode: "agent_bridge", BridgeKind: "traex", Model: "doubao-seed-code"},
-				"antigravity": {Mode: "agent_bridge", BridgeKind: "antigravity", Model: "gemini-3-pro"},
+				"antigravity": {Mode: "agent_bridge", BridgeKind: "antigravity", Model: "Gemini 4 Neon (XHigh)"},
 			},
 			AgentDefaults: map[string]settings.AgentModelDefaults{
 				"codex":       {Model: "gpt-5.4", ReasoningEffort: "medium"},
 				"pi":          {Model: "deepseek-chat"},
 				"traex":       {Model: "doubao-seed-code"},
-				"antigravity": {Model: "gemini-3-pro", ConfigurationSource: "agy_cli_settings"},
+				"antigravity": {Model: "Gemini 4 Neon (XHigh)", Provider: "google", ReasoningEffort: "xhigh", ConfigurationSource: "agy_cli_settings"},
 			},
-			AgentCatalogKinds: []string{"codex", "pi", "traex"},
+			AgentCatalogKinds: []string{"codex", "pi", "traex", "antigravity"},
 			Profiles: map[string][]settings.GenerationRow{
 				"agent-codex": {{Revision: 1, Profile: settings.GenerationProfile{Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-5.4"}}},
 			},

@@ -410,12 +410,12 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 		statusText = dir.Common.SyncLabel(dir.Agents...)
 	}
 	kitui.Text(c, tok, statusText, kitui.RoleMeta).TextColor(ternary(dir.Common != nil, tok.Text2, tok.Text3)).LineHeight(1.5)
-	kitui.TextButton(c, tok, "准备／核对通用记忆", nil).Disabled(!a.access.Loaded || a.access.Busy).OnClick(func() {
+	kitui.SmallButton(c, tok, "准备／核对通用记忆", kitui.IconRefresh, func() {
 		a.mutateAccess(func(ctx context.Context, client *api.Client, rev int64) (AccessDirectory, error) {
 			var out AccessDirectory
 			return out, client.ControlPrepareCommon(ctx, dir.Common != nil, rev, &out)
 		})
-	})
+	}).Disabled(!a.access.Loaded || a.access.Busy).AlignSelf(ui.Start)
 	if !a.access.Loaded || dir.Common == nil {
 		return
 	}
@@ -481,8 +481,8 @@ func (a *Controller) projectRemoveSection(c *ui.Context, p AccessProject) {
 			Key: "proj-remove-row-" + p.ID, Title: "解除项目托管",
 			Desc: "仅解除 Memlane 托管，引擎中已有记忆与已留存原始会话会保留。",
 			Control: func() {
-				kitui.SmallButton(c, tok, "移除项目", nil, func() { a.openProjectRemoveDialog(p) }).
-					TextColor(tok.Danger).Disabled(a.access.Busy || a.access.RemoveBusy || a.config.ProjectControl == nil || !a.canDispatch())
+				kitui.DangerOutlineButton(c, tok, "移除项目", true, func() { a.openProjectRemoveDialog(p) }).
+					Disabled(a.access.Busy || a.access.RemoveBusy || a.config.ProjectControl == nil || !a.canDispatch())
 			},
 		})
 	})

@@ -36,7 +36,7 @@ func ValidateGenerationProfile(p GenerationProfile) error {
 		return fmt.Errorf("invalid generation capacity: %w", ErrInvalidArgument)
 	}
 	if (p.AgentModelMode != "" || p.ReasoningEffort != "") &&
-		(p.AgentModelMode != "custom" || p.Mode != "agent_bridge" || p.BridgeKind == "antigravity" ||
+		(p.AgentModelMode != "custom" || p.Mode != "agent_bridge" ||
 			(p.ReasoningEffort != "" && !generationIdentifier.MatchString(p.ReasoningEffort))) {
 		return fmt.Errorf("invalid extraction model selection: %w", ErrInvalidArgument)
 	}

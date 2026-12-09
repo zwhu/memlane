@@ -186,9 +186,21 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		archive.Config.ProjectControl = &ProjectControlConfig{}
 		panel := archive.state()
 		session := Session{ID: "archived", Dataset: "ds", Agent: "codex", User: "owner", ArchiveBacked: true}
-		history := SessionHistoryPage{Paging: true, SessionDetail: SessionDetail{Session: session, Count: 1,
+		history := SessionHistoryPage{Paging: true, SessionDetail: SessionDetail{Session: session, Count: 1, ToolCount: 2,
 			QAs: []QA{{ArchiveID: "109", ID: "turn-1", Question: "怎样验证受理后原文仍可阅读？",
 				Answer: "从本地归档打开会话，核对问答、分页和来源。", ManualExtractState: "available"}},
+			Traces: []Trace{
+				{
+					ArchiveID: "201", ID: "tr-1", Name: "run_command", Status: "success",
+					Params: []byte(`{"CommandLine":"git commit -m \"feat(trace): keep high-signal actions\""}`),
+					Result: []byte(`"[main 1a2b3c4] feat(trace): keep high-signal actions\n 3 files changed"`),
+				},
+				{
+					ArchiveID: "202", ID: "tr-2", Name: "edit_file", Status: "success",
+					Params: []byte(`{"Path":"/repo/app/detail_virtualized.go","Target":"⟦file content omitted; chars=420⟧","Replacement":"⟦file content omitted; chars=510⟧"}`),
+					Result: []byte(`null`),
+				},
+			},
 		}}
 		panel.Loaded = true
 		record, page := sessionItemFromHistoryPage(Item{Session: &session}, history)
@@ -196,6 +208,15 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		tArchive := ui.NewTester(archive.View, 1200, 820)
 		save("session-archive", tArchive, dark)
 		require(t, !(!tArchive.HasText("Memlane 本地归档") || !tArchive.HasText("提炼这条问答")), "archived read surface is missing its source label or per-QA action")
+		panel.SessionTools = true
+		save("session-traces-collapsed", tArchive, dark)
+		panel.Tools = map[string]bool{
+			record.Key() + "/201": true,
+			record.Key() + "/202": true,
+		}
+		save("session-traces-expanded", tArchive, dark)
+		panel.SessionTools = false
+		panel.Tools = nil
 		archive.projectUI.DeleteTarget = panel.Selected
 		save("session-archive-clear-confirmation", tArchive, dark)
 		require(t, !(!tArchive.HasText("清除会话原文？") || !tArchive.HasText("已生成的记忆会保留。")), "archive clear confirmation is missing its scope")
@@ -281,11 +302,113 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		st.monitor.Snapshot = &ServiceMonitorSnapshot{
 			State:   "ready",
 			Summary: &MonitorBusinessSummary{ProjectsCount: 1},
+			Disk: &settings.DiskMonitorState{
+				FreeBytes:        82*1024*1024*1024 + 400*1024*1024,
+				StopFreeBytes:    55 * 1024 * 1024 * 1024,
+				MinimumFreeBytes: 50 * 1024 * 1024 * 1024,
+			},
+			LogTail: []string{
+				"10:57:23 [gateway] health ready · latency=5ms · projects=2 · schema=v31",
+				"10:57:18 [proxy] completion probe ok · provider=codex · model=gpt-6.2-sol · 3ms",
+				"10:54:02 [inbox] session=sess_94af extracted 3 memories (duration=1.8s)",
+			},
 		}
 		ttSt.Frame()
 		save("settings-service", ttSt, dark)
 		clickProjectUI(t, ttSt, "服务日志与诊断信息")
 		save("settings-service-details", ttSt, dark)
+
+		// 4b. Settings full-chrome redesign coverage: Agent 连接, 记忆提炼 (CLI / inline picker / API), Provider 配置弹窗
+		stFull := settingsFixture()
+		stFull.SetAppearancePreferenceForTest(dark)
+		stFull.desktopPrefs.Loaded = true
+		stFull.desktopPrefs.KeepAliveOnQuit = true
+		stFull.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777", ManagementTokenFile: tokenFile}
+		stFull.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/api/generation/agent-models" {
+				if r.URL.Query().Get("kind") == "antigravity" {
+					_, _ = w.Write([]byte(`{"models":[{"model":"gemini-4-neon","display_name":"Gemini 4 Neon","reasoning_efforts":["low","medium","high","xhigh"],"default_reasoning_effort":"high"},{"model":"gemini-4-carbon","display_name":"Gemini 4 Carbon","reasoning_efforts":["low","medium","high"],"default_reasoning_effort":"medium"},{"model":"gemini-pro-orchestrator-neon","display_name":"Orchestrator (Neon)","reasoning_efforts":[]},{"model":"claude-opus-5-5","display_name":"Claude Opus 5.5","reasoning_efforts":["low","medium","high"],"default_reasoning_effort":"low"}]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"models":[{"model":"DeepSeek-V4.1-Flash","display_name":"DeepSeek-V4.1-Flash","reasoning_efforts":["low","medium","high","max"],"default_reasoning_effort":"max"}]}`))
+				return
+			}
+			http.NotFound(w, r)
+		})}
+		stFull.syncSettingsTransport()
+		stFullUpdates := make(chan func(), 16)
+		stFull.Update = func(fn func()) { stFullUpdates <- fn }
+		stFull.page = "设置"
+		stFull.access.SettingsSection = "Agent 连接"
+		stFull.access.Directory.ToolEvidence.GlobalEnabled = true
+		intFull := stFull.settingsController.IntegrationState()
+		intFull.Loaded = true
+		intFull.ConnectionsLoaded = true
+		intFull.GenerationLoaded = true
+		intFull.Connections = settings.ConnectionsDirectory{
+			Connections: []settings.AgentConnection{
+				{ID: "agy", Kind: "antigravity", Detected: true, Status: "configured_pending_new_session", HostVersion: "1.150.1", Profile: "/Users/demo/.gemini/config", Capture: &settings.AgentCaptureState{State: "healthy", LastSavedAt: 1795700000}},
+				{ID: "codex", Kind: "codex", Detected: true, Status: "configured_pending_new_session", HostVersion: "26.1120", Profile: "/Users/demo/.codex", Capture: &settings.AgentCaptureState{State: "healthy", LastSavedAt: 1795650000}},
+				{ID: "pi", Kind: "pi", Detected: true, Status: "configured_pending_new_session", HostVersion: "0.84.1", Profile: "/Users/demo/.pi/agent", Capture: &settings.AgentCaptureState{State: "waiting_session"}},
+				{ID: "trae-cn", Kind: "trae_ide", Detected: true, Status: "not_connected", HostVersion: "1.8.2", Profile: "/Users/demo/.trae"},
+				{ID: "claude", Kind: "claude_code", Detected: false, Status: "not_connected"},
+				{ID: "cursor", Kind: "cursor", Detected: false, Status: "not_connected"},
+			},
+		}
+		intFull.Generation = settings.GenerationDirectory{
+			Active: &settings.GenerationRef{ID: "agent-traex", Revision: 1},
+			AgentBridges: map[string]settings.GenerationProfile{
+				"codex":       {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-6.2-sol"},
+				"pi":          {Mode: "agent_bridge", BridgeKind: "pi", BridgeProvider: "deepseek", Model: "deepseek-flash"},
+				"traex":       {Mode: "agent_bridge", BridgeKind: "traex", Model: "DeepSeek-V4.1-Flash"},
+				"antigravity": {Mode: "agent_bridge", BridgeKind: "antigravity", Model: "Gemini 4 Neon (XHigh)"},
+			},
+			AgentDefaults: map[string]settings.AgentModelDefaults{
+				"codex":       {Model: "gpt-6.2-sol", ReasoningEffort: "low"},
+				"pi":          {Model: "deepseek-flash", ThinkingLevel: "low"},
+				"traex":       {Model: "DeepSeek-V4.1-Flash", ReasoningEffort: "low"},
+				"antigravity": {Model: "Gemini 4 Neon (XHigh)", Provider: "google", ReasoningEffort: "xhigh", ConfigurationSource: "agy_cli_settings"},
+			},
+			AgentCatalogKinds: []string{"codex", "pi", "traex", "antigravity"},
+			Profiles: map[string][]settings.GenerationRow{
+				"agent-traex":   {{Revision: 1, Profile: settings.GenerationProfile{Mode: "agent_bridge", BridgeKind: "traex", Model: "DeepSeek-V4.1-Flash"}}},
+				"current-api":   {{Revision: 1, Digest: "d-cur", Profile: settings.GenerationProfile{Mode: "provider", Provider: "ollama", Endpoint: "http://127.0.0.1:11434", Model: "qwen3:4b-instruct"}}},
+				"candidate-api": {{Revision: 1, Digest: "d-cand", Profile: settings.GenerationProfile{Mode: "provider", Provider: "custom", Endpoint: "https://api.deepseek.com/v1", Model: "deepseek-chat"}}},
+				"unchecked-api": {{Revision: 1, Digest: "d-raw", Profile: settings.GenerationProfile{Mode: "provider", Provider: "ollama", Endpoint: "http://127.0.0.1:11434", Model: "qwen3:4b-thinking"}}},
+			},
+			Validations: map[string]settings.GenerationValidation{
+				"v-cur":  {Digest: "d-cur", Status: "passed", Plain: true, Schema: true, Quality: true},
+				"v-cand": {Digest: "d-cand", Status: "passed", Plain: true, Schema: true, Quality: true},
+			},
+		}
+		ttFull := ui.NewTester(stFull.View, 1200, 820)
+		save("settings-agents", ttFull, dark)
+
+		stFull.access.SettingsSection = "记忆提炼"
+		intFull.DraftMode = "agent_bridge"
+		intFull.Editor = true
+		save("settings-generation-cli", ttFull, dark)
+
+		clickProjectUI(t, ttFull, "配置模型：agent-traex")
+		drainReading(t, stFullUpdates, func() bool { return !intFull.AgentModelPicker.Loading })
+		intFull.AgentModelPicker.Draft = settings.GenerationProfile{Mode: "agent_bridge", BridgeKind: "traex", AgentModelMode: "custom", Model: "DeepSeek-V4.1-Flash"}
+		save("settings-generation-picker", ttFull, dark)
+
+		clickProjectUI(t, ttFull, "配置模型：agent-antigravity")
+		drainReading(t, stFullUpdates, func() bool { return !intFull.AgentModelPicker.Loading })
+		ttFull.Frame()
+		clickProjectUI(t, ttFull, "为提炼单独选择")
+		save("settings-generation-antigravity-picker", ttFull, dark)
+
+		clickProjectUI(t, ttFull, "直接调用模型 API")
+		intFull.Generation.Active = &settings.GenerationRef{ID: "current-api", Revision: 1}
+		ttFull.Frame()
+		clickProjectUI(t, ttFull, "选择模型：candidate-api")
+		save("settings-generation-api", ttFull, dark)
+
+		clickProjectUI(t, ttFull, "配置模型：candidate-api")
+		save("settings-provider-dialog", ttFull, dark)
 
 		// 5. Command Palette (⌘K) with populated search hits
 		sr := projectUIFixture()
@@ -566,5 +689,27 @@ func TestCaptureReadingAndTrayScreenshots(t *testing.T) {
 		}
 		trayApp.overviewState.Loaded = false
 		save("tray-aligned-live", ui.NewTester(trayApp.TrayFlyoutView, TrayFlyoutWidth, trayApp.TrayFlyoutHeight()), dark)
+
+		// 9. User profiles aligned with detected local coding agents (no duplicate manual AI rows)
+		profApp := profileUIFixture(t)
+		profApp.SetAppearancePreferenceForTest(dark)
+		profApp.userProfiles.Directory.Profiles = []userProfile{
+			{ID: "codex", Kind: "codex", Name: "Codex", Status: "ready", Method: "automatic", CanGenerate: true, Updated: float64(time.Now().Unix()), Document: &userProfileDocument{Dataset: "ml-user-profiles", ID: "doc-1"}},
+			{ID: "claude_code", Kind: "claude_code", Name: "Claude Code", Status: "manual", CanGenerate: true},
+			{ID: "traex", Kind: "traex", Name: "TRAE CLI", Status: "manual", CanGenerate: true},
+			{ID: "antigravity", Kind: "antigravity", Name: "Gemini App", Status: "manual", CanGenerate: true},
+			{ID: "pi", Kind: "pi", Name: "pi", Status: "manual", CanGenerate: true},
+			{ID: "trae_ide", Kind: "trae_ide", Name: "TRAE CN", Status: "manual", CanGenerate: false},
+		}
+		profApp.userProfiles.Selected = "codex"
+		profApp.userProfiles.BodyKey = "codex/ml-user-profiles/doc-1"
+		save("user-profiles-detected", ui.NewTester(profApp.View, 1200, 820), dark)
+
+		emptyProfApp := profileUIFixture(t)
+		emptyProfApp.SetAppearancePreferenceForTest(dark)
+		emptyProfApp.userProfiles.Directory.Profiles = nil
+		emptyProfApp.userProfiles.Selected = ""
+		emptyProfApp.userProfiles.Body, emptyProfApp.userProfiles.BodyKey = "", ""
+		save("user-profiles-empty", ui.NewTester(emptyProfApp.View, 1200, 820), dark)
 	}
 }

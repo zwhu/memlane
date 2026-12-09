@@ -37,14 +37,14 @@ func insetCard(c *ui.Context, tok *kitui.Tokens, key, label string, gap float32,
 		col.Label(label)
 	}
 	col.Children(func() {
-		ui.Column(c).FillWidth().Padding(kitui.Sp3).Gap(gap).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).Children(fn)
+		ui.Column(c).FillWidth().Padding(kitui.Sp3).Gap(gap).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.RadiusCard).Children(fn)
 	})
 }
 
 func (a *Controller) agentConnectionSettings(c *ui.Context) {
 	tok, s := a.tokens(), &a.integrations
 	a.refreshAgentReceiptsIfDue(time.Now())
-	kitui.Group(c, tok, ternary(a.initialSetup, "Agent 接入", "Agent 连接"), ternary(a.initialSetup, "", "管理本机 Agent 接入，支持自动采集与记忆召回"), func() {
+	kitui.Group(c, tok, ternary(a.initialSetup, "Agent 接入", "本机编码 Agent"), ternary(a.initialSetup, "", "管理本机 Agent 接入，支持自动采集与记忆召回"), func() {
 		kitui.SmallButton(c, tok, "重新检测", kitui.IconRefresh, a.RefreshConnections).Disabled(s.Busy || s.Loading)
 	}, func() {
 		connErr := firstNonEmptyText(s.ConnectionsError, ternary(!s.Loaded, s.Error, ""))
@@ -158,10 +158,24 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 	preview, previewOpen := s.ConnectionPreviews[row.ID]
 	unknownReview, allowed, version := review && row.Status != "requires_review", connectionCanConnect(row), firstNonEmptyText(row.HostVersion, "—")
 	tone, desc, descMono := agentConnectionSummary(row, repair, review)
+	cp := compactHomePath(row.Profile)
+	splitPathSaved := !needsHookTrust(row) && cp != "" && row.Capture != nil && row.Capture.LastSavedAt > 0
+	var descExtra func()
+	if splitPathSaved {
+		savedText := "最近采集：" + formatUnixTimeLocal(row.Capture.LastSavedAt)
+		desc = ""
+		descExtra = func() {
+			ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Baseline).Gap(kitui.Sp1).Children(func() {
+				ui.Text(c, cp).Font(kitui.FontMono).FontSize(kitui.FSCaption).FontFeatures("tnum").TextColor(tok.Text2).SingleLine().MinWidth(0).Tooltip(row.Profile)
+				ui.Text(c, "·").Font(kitui.FontUI).FontSize(kitui.FSCaption).TextColor(tok.Text4).SingleLine().Shrink(0)
+				ui.Text(c, savedText).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
+			})
+		}
+	}
 	hasEnv := row.Profile != "" || row.EnvironmentIssue != "" || len(row.Environments) > 0
 	ui.Column(c.Key("agent-connection-" + row.ID)).FillWidth().Gap(0).Children(func() {
 		kitui.Row(c, tok, kitui.RowOptions{
-			Key: "agent-row-" + row.ID, Title: name, Desc: desc, DescMono: descMono,
+			Key: "agent-row-" + row.ID, Title: name, Desc: desc, DescMono: descMono, DescExtra: descExtra,
 			TitleExtra: func() {
 				ui.Text(c, version).Font(kitui.FontMono).FontSize(kitui.FSCaption).TextColor(tok.Text3).Label(name + " 版本：" + version).SingleLine()
 			},
@@ -214,7 +228,7 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 		if repair || review || row.ErrorCode != "" || s.ItemMessages[row.ID] != "" || row.Status == "check_failed" ||
 			(row.Capture != nil && row.Capture.State == "check_failed") || (row.LastHookError != nil && !captureVerifiedHealthy(row)) {
 			ui.Row(c).Padding(0, kitui.Sp4, kitui.Sp2, kitui.Sp4+36).Children(func() {
-				kitui.TextButton(c, tok, "复制排障指令交给 Agent", func() { c.WriteClipboard(agentTakeoverConnectionTroubleshootPrompt(row.Kind)) })
+				kitui.SmallButton(c, tok, "复制排障指令交给 Agent", kitui.IconCopy, func() { c.WriteClipboard(agentTakeoverConnectionTroubleshootPrompt(row.Kind)) })
 			})
 		}
 		if hasEnv {
@@ -247,7 +261,7 @@ func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection
 		renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
 		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
 			kitui.SmallPrimaryButton(c, tok, ternary(repair, "确认修复", "确认连接"), func() { a.applyConnection(row.ID, ternary(repair, "repair", "connect")) }).Disabled(s.Busy || s.Loading || !preview.OK)
-			kitui.TextButton(c, tok, "取消", func() { delete(s.ConnectionPreviews, row.ID) })
+			kitui.SmallButton(c, tok, "取消", nil, func() { delete(s.ConnectionPreviews, row.ID) })
 		})
 	})
 }
@@ -278,15 +292,15 @@ func (a *Controller) agentEnvironmentDetails(c *ui.Context, row AgentConnection)
 			}
 			profile := option.Profile
 			label := ternary(option.Verification, "测试目录 · 不可用于日常连接", firstNonEmptyText(map[string]string{"default": "默认目录", "environment": "启动时指定的目录"}[option.Source], "其他目录"))
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp3).Children(func() {
 				kitui.Text(c, tok, label+"："+profile, kitui.RoleMeta).Grow(1).MinWidth(0)
 				if option.Exists && !option.Verification {
-					kitui.TextButton(c, tok, "使用此目录", func() { a.selectAgentEnvironment(row, profile) }).Label("使用目录：" + profile).Disabled(s.Busy || s.Loading)
+					kitui.SmallButton(c, tok, "使用此目录", nil, func() { a.selectAgentEnvironment(row, profile) }).Label("使用目录：" + profile).Disabled(s.Busy || s.Loading)
 				}
 			})
 		}
 		if a.host.ChooseProjectFolder != nil {
-			kitui.TextButton(c, tok, "更换目录", func() {
+			kitui.SmallButton(c, tok, "更换目录", nil, func() {
 				if path, err := a.host.ChooseProjectFolder(); err == nil && path != "" {
 					a.selectAgentEnvironment(row, path)
 				}
@@ -315,7 +329,7 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 			}[row.Capture.State]; msg != "" {
 				kitui.Text(c, tok, msg, kitui.RoleMeta)
 				if slices.ContainsFunc(a.config.Projects, func(p Project) bool { return p.ID == row.Capture.ProjectID }) {
-					kitui.TextButton(c, tok, "项目设置", func() { a.OpenProjectManagement(row.Capture.ProjectID) }).AlignSelf(ui.Start)
+					kitui.SmallButton(c, tok, "项目设置", nil, func() { a.OpenProjectManagement(row.Capture.ProjectID) }).AlignSelf(ui.Start)
 				} else {
 					kitui.Text(c, tok, "调整项目设置后，再发送新消息。", kitui.RoleMeta)
 				}
@@ -331,7 +345,7 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 			}
 		} else {
 			steps = []string{ternary(row.Kind == "antigravity", "1. 如果你原本已打开 Gemini App，请先 ⌘Q 完全退出后重新打开，并在右上角打开 Antigravity。", "1. 如果你原本已打开 "+hostName+"，请先 ⌘Q 完全退出后重新打开。")}
-			const newSessionStep = "打开项目工作区新建会话，发送一条消息；无需等待此处变绿即可继续后续步骤。"
+			newSessionStep := ternary(a.initialSetup, "打开项目工作区新建会话，发送一条消息；无需等待此处变绿即可继续后续步骤。", "打开项目工作区新建会话，发送一条消息以完成采集验证。")
 			if row.Kind == "trae_ide" {
 				steps = append(steps, "2. 在 TRAE 设置 → Hooks → 全局 中开启开关并确认安全提示。", "3. "+newSessionStep)
 			} else {
@@ -344,8 +358,8 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 				t.FontWeight(500).TextColor(tok.Text1)
 			}
 		}
-		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
-			if trust {
+		if trust {
+			ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
 				kitui.SmallButton(c, tok, "复制 /hooks", kitui.IconCopy, func() { c.WriteClipboard("/hooks"); setMap(&s.HookCommandCopiedAt, copyKey, c.Now()) }).Label("复制 /hooks：" + hostName)
 				if copiedAt := s.HookCommandCopiedAt[copyKey]; !copiedAt.IsZero() {
 					if elapsed := c.Now().Sub(copiedAt); elapsed < hookCommandCopyFeedbackDuration {
@@ -354,11 +368,11 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 						kitui.Text(c, tok, "已复制", kitui.RoleMeta).TextColor(tok.OK).SingleLine()
 					}
 				}
-			}
-			kitui.SmallButton(c, tok, "重新检测", kitui.IconRefresh, a.RefreshConnections).Label("重新检测自动采集：" + hostName).Disabled(s.Busy || s.Loading)
-			if s.Loading {
-				ui.Spinner(c).Size(13, 13).TextColor(tok.Accent)
-			}
-		})
+				kitui.SmallButton(c, tok, "重新检测", kitui.IconRefresh, a.RefreshConnections).Label("重新检测自动采集：" + hostName).Disabled(s.Busy || s.Loading)
+				if s.Loading {
+					ui.Spinner(c).Size(13, 13).TextColor(tok.Accent)
+				}
+			})
+		}
 	})
 }

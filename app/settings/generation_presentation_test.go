@@ -5,7 +5,6 @@ import (
 	"maps"
 	"net/http"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -24,8 +23,8 @@ func TestGenerationCardsSeparateBridgeAndGroupProviderModels(t *testing.T) {
 		AgentDefaults: map[string]AgentModelDefaults{"codex": {Model: "session-model", ReasoningEffort: "medium", ServiceTier: "fast"}},
 	}
 	tt := ui.NewTester(func(c *ui.Context) { a.generationProfileRows(c) }, 1200, 820)
-	assertHasText(t, tt, "Codex CLI", "session-model / medium / fast")
-	require(t, !(tt.HasText("obsolete-model") || tt.HasText("当前模型 · session-model / medium / fast")), "bridge rendered as a fixed model")
+	assertHasText(t, tt, "Codex CLI", "session-model · medium · fast")
+	require(t, !(tt.HasText("obsolete-model") || tt.HasText("当前模型 · session-model · medium · fast")), "bridge rendered as a fixed model")
 	require(t, !(tt.HasText("Ollama")), "inactive provider form rendered alongside bridge")
 	activeBefore := a.integrations.Generation.Active
 	a.integrations.DraftMode = "provider"
@@ -139,6 +138,7 @@ func TestProcessingSourcesDoNotEnableWhileConfiguring(t *testing.T) {
 	require(t, tt.HasText("供应商协议"), "provider dialog did not open")
 	a.integrations.Model, a.integrations.APIKey, a.integrations.Temperature = "private-draft-model", "unsaved-key", "0"
 	require(t, !a.integrations.cleanSaved(), "unsaved candidate considered eligible to enable")
+	tt.Frame()
 	clickProjectUI(t, tt, "取消修改")
 	require(t, !(a.integrations.Model != "target" || a.integrations.APIKey != "" || a.integrations.Generation.Active != active), "discard did not restore saved candidate")
 }
@@ -256,7 +256,7 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 		t.Fatalf("active row should be the initial selection: %v", tt.Texts())
 	}
 	clickAndDrain(t, tt, updates, "配置模型：existing-codex", func() bool { return !s.AgentModelPicker.Loading })
-	requiref(t, !(!tt.HasText("当前 CLI 设置为 gpt-6.2-sol / low") || !tt.HasText("验证并启用")), "updated CLI default was not offered as a follow candidate: %v", tt.Texts())
+	requiref(t, !(!tt.HasText("当前 CLI 设置为 gpt-6.2-sol · low") || !tt.HasText("验证并启用")), "updated CLI default was not offered as a follow candidate: %v", tt.Texts())
 	clickProjectUI(t, tt, "取消")
 	require(t, !(s.AgentModelPicker.ID != "" || s.AgentChoiceID != "" || s.Busy || *s.Generation.Active != active), "configuration alone started a switch")
 	clickProjectUI(t, tt, "选择 Codex CLI")
@@ -329,30 +329,32 @@ func TestAgentValidationDoesNotClaimAnOldDefaultIsStillVerified(t *testing.T) {
 	require(t, g.Validations["v"].AgentDefaults.Model == "current", "historical validation was rewritten")
 }
 
-func TestGeminiProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
+func TestAntigravityProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
 	g := GenerationDirectory{Active: &GenerationRef{ID: "existing-codex", Revision: 1},
-		AgentBridges: map[string]GenerationProfile{}, AgentDefaults: map[string]AgentModelDefaults{}}
+		AgentBridges: map[string]GenerationProfile{}, AgentDefaults: map[string]AgentModelDefaults{},
+		AgentCatalogKinds: []string{"codex", "pi", "traex", "antigravity"}}
 	for _, kind := range []string{"codex", "pi", "traex", "antigravity"} {
 		g.AgentBridges[kind] = GenerationProfile{Mode: "agent_bridge", BridgeKind: kind, Model: "current " + kind}
 		g.AgentDefaults[kind] = AgentModelDefaults{Model: "current " + kind}
 	}
-	g.AgentDefaults["antigravity"] = AgentModelDefaults{Model: "native configured Gemini", Provider: "google", Source: "agent_config", ConfigurationSource: "agy_cli_settings"}
+	g.AgentDefaults["antigravity"] = AgentModelDefaults{Model: "Gemini 4 Neon (XHigh)", Provider: "google", ReasoningEffort: "xhigh", Source: "agent_config", ConfigurationSource: "agy_cli_settings"}
 	items := generationWorkspaceGroups(g, "agent_bridge")[0].Items
 	for i, kind := range []string{"codex", "pi", "traex", "antigravity"} {
 		require(t, items[i].Icon == kind, "existing order changed", items)
 	}
-	require(t, !(items[3].Title != "Gemini CLI" || !strings.Contains(items[3].Detail, "agy CLI 默认配置")), "Gemini identity or model source missing", items[3])
+	require(t, items[3].Title == "Antigravity CLI" && items[3].Detail == "Gemini 4 Neon (XHigh) · agy 默认配置", "Antigravity identity, deduplicated effort or model source wrong", items[3])
 	a := newTestHost(Config{}, nil)
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g,
 		Connections: ConnectionsDirectory{Connections: []AgentConnection{{Kind: "codex", Status: "configured_pending_new_session"}, {Kind: "antigravity", Status: "configured_pending_new_session"}}}}
 	a.chooseGenerationSource("agent_bridge")
 	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) }) }, 1200, 820)
-	clickProjectUI(t, tt, "Gemini CLI")
-	if _, visible := tt.Find("配置模型：agent-antigravity"); visible {
-		clickProjectUI(t, tt, "配置模型：agent-antigravity")
-	}
-	requiref(t, !(a.integrations.AgentChoiceID != "" || a.integrations.AgentModelPicker.ID != "" || tt.HasText("切换")), "Gemini row became selectable: %v", tt.Texts())
-	require(t, *a.integrations.Generation.Active == *g.Active, "browsing Gemini changed the current processor")
+	clickProjectUI(t, tt, "Antigravity CLI")
+	requiref(t, a.integrations.AgentChoiceID == "agent-antigravity" && tt.HasText("切换"), "Antigravity row should be selectable: %v", tt.Texts())
+	require(t, *a.integrations.Generation.Active == *g.Active, "selecting Antigravity changed the current processor before confirmation")
+	clickProjectUI(t, tt, "配置模型：agent-antigravity")
+	requiref(t, a.integrations.AgentModelPicker.ID == "agent-antigravity", "Antigravity model picker did not open: %+v", a.integrations.AgentModelPicker)
+	require(t, *a.integrations.Generation.Active == *g.Active, "opening Antigravity picker changed the current processor")
+	a.closeAgentModelPicker()
 	a.integrations.Connections.Connections[1].Status = "not_connected"
 
 	active := GenerationRef{ID: "agent-antigravity", Revision: 4}
@@ -362,8 +364,10 @@ func TestGeminiProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
 		active.ID: {{Revision: active.Revision, Profile: legacy}},
 	}
 	a.integrations.Generation.AgentBridges = nil
+	a.integrations.Generation.AgentCatalogKinds = nil
+	a.integrations.AgentChoiceID = ""
 	tt.Frame()
-	requiref(t, !(!tt.HasText("Gemini CLI") || !tt.HasText("使用中") || tt.HasText("切换")), "historical active Gemini was hidden or could be selected: %v", tt.Texts())
+	requiref(t, !(!tt.HasText("Antigravity CLI") || !tt.HasText("使用中") || tt.HasText("切换")), "historical active Antigravity was hidden or showed switch: %v", tt.Texts())
 }
 
 func TestGenerationParameterDraftLabelsSavedValidation(t *testing.T) {

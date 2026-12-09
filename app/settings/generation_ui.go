@@ -32,7 +32,7 @@ type agentModelPicker struct {
 }
 
 func supportsAgentModelPicker(kind string) bool {
-	return kind == "codex" || kind == "traex" || kind == "pi"
+	return kind == "codex" || kind == "traex" || kind == "pi" || kind == "antigravity"
 }
 func (g GenerationDirectory) hasAgentModelCatalog(kind string) bool {
 	return supportsAgentModelPicker(kind) && slices.Contains(g.AgentCatalogKinds, kind)
@@ -48,18 +48,70 @@ func generationBridgeLabel(kind string) string {
 	return "Codex CLI"
 }
 
+func isAntigravityEffortToken(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
+}
+
+// splitModelEffortSuffix 从带括号展示名（如 "Gemini 4 Neon (XHigh)"）或带档位后缀的变体 ID
+// （如 "gemini-4-neon-xhigh"）中剥离思考强度档位；非档位后缀（如 "Orchestrator (Neon)"）原样返回。
+func splitModelEffortSuffix(raw string) (base, effort string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	if strings.HasSuffix(trimmed, ")") {
+		if idx := strings.LastIndex(trimmed, " ("); idx > 0 {
+			cand := strings.TrimSpace(trimmed[idx+2 : len(trimmed)-1])
+			if isAntigravityEffortToken(cand) {
+				return strings.TrimSpace(trimmed[:idx]), strings.ToLower(cand)
+			}
+		}
+	}
+	if idx := strings.LastIndex(trimmed, "-"); idx > 0 && idx < len(trimmed)-1 {
+		cand := trimmed[idx+1:]
+		if isAntigravityEffortToken(cand) {
+			return trimmed[:idx], strings.ToLower(cand)
+		}
+	}
+	return trimmed, ""
+}
+
+func (o agentModelOption) matchesDefault(actual AgentModelDefaults) bool {
+	if o.Provider != "" && o.Provider != actual.Provider {
+		return false
+	}
+	if o.Model == actual.Model {
+		return true
+	}
+	base, _ := splitModelEffortSuffix(actual.Model)
+	if base == "" {
+		return false
+	}
+	return strings.EqualFold(o.Model, base) || (o.DisplayName != "" && strings.EqualFold(o.DisplayName, base))
+}
+
 func generationDefaultModel(g GenerationDirectory, kind string) string {
 	if actual, ok := g.AgentDefaults[kind]; ok && actual.Model != "" {
 		parts := []string{actual.Model}
+		_, embeddedEffort := splitModelEffortSuffix(actual.Model)
 		for _, extra := range []string{actual.ReasoningEffort, actual.ThinkingLevel, actual.ServiceTier} {
-			if extra != "" {
-				parts = append(parts, extra)
+			if extra == "" {
+				continue
 			}
+			if embeddedEffort != "" && strings.EqualFold(extra, embeddedEffort) {
+				continue
+			}
+			parts = append(parts, extra)
 		}
 		if kind == "antigravity" && actual.ConfigurationSource == "agy_cli_settings" {
-			parts = append(parts, "agy CLI 默认配置")
+			parts = append(parts, "agy 默认配置")
 		}
-		return strings.Join(parts, " / ")
+		return strings.Join(parts, " · ")
 	}
 	if p, ok := g.AgentBridges[kind]; ok && p.Model != "" {
 		return p.Model
@@ -72,7 +124,17 @@ func agentDefaultEffort(g GenerationDirectory, kind string) string {
 	if !ok {
 		return ""
 	}
-	return ternary(kind == "pi", actual.ThinkingLevel, actual.ReasoningEffort)
+	if kind == "pi" {
+		return actual.ThinkingLevel
+	}
+	if actual.ReasoningEffort != "" {
+		return actual.ReasoningEffort
+	}
+	if kind == "antigravity" {
+		_, effort := splitModelEffortSuffix(actual.Model)
+		return effort
+	}
+	return ""
 }
 
 func activeAgentEffectiveEffort(g GenerationDirectory) (id string, row GenerationRow, effective string, controllable bool) {
@@ -131,7 +193,7 @@ func generationAgentModelLabel(g GenerationDirectory, p GenerationProfile) strin
 	if p.AgentModelMode != "custom" {
 		return generationDefaultModel(g, p.BridgeKind)
 	}
-	return ternary(p.BridgeKind == "pi" && p.BridgeProvider != "", p.BridgeProvider+" · "+p.Model, p.Model) + " / " + firstNonEmptyText(p.ReasoningEffort, "模型默认")
+	return ternary(p.BridgeKind == "pi" && p.BridgeProvider != "", p.BridgeProvider+" · "+p.Model, p.Model) + " · " + firstNonEmptyText(p.ReasoningEffort, "模型默认")
 }
 
 func generationLabel(g GenerationDirectory, ref *GenerationRef) string {
@@ -225,7 +287,7 @@ func (a *Controller) generationCanUse(ref *GenerationRef) bool {
 	return s.Generation.validated(ref)
 }
 
-// --- 2A Agent Model Picker (Codex / TRAE / pi model + reasoning effort) ---
+// --- 2A Agent Model Picker (Codex / TRAE / pi / Antigravity model + reasoning effort) ---
 
 func (p agentModelPicker) selectedModel() (int, bool) {
 	i := slices.IndexFunc(p.Models, func(o agentModelOption) bool { return o.Model == p.Draft.Model && o.Provider == p.Draft.BridgeProvider })
@@ -327,15 +389,34 @@ func (p *agentModelPicker) prefillCurrentCLI(actual AgentModelDefaults) {
 		return
 	}
 	p.PrefillCLI = false
+	rawModel := p.Draft.Model
+	_, parsedEffort := splitModelEffortSuffix(rawModel)
 	i, found := p.selectedModel()
+	if !found && rawModel != "" {
+		base, _ := splitModelEffortSuffix(rawModel)
+		if idx := slices.IndexFunc(p.Models, func(o agentModelOption) bool {
+			if o.Provider != "" && p.Draft.BridgeProvider != "" && o.Provider != p.Draft.BridgeProvider {
+				return false
+			}
+			return strings.EqualFold(o.Model, base) || (o.DisplayName != "" && strings.EqualFold(o.DisplayName, base))
+		}); idx >= 0 {
+			p.Draft.Model, p.Draft.BridgeProvider = p.Models[idx].Model, p.Models[idx].Provider
+			i, found = idx, true
+		}
+	}
 	if !found {
 		if p.Draft.Model == "" && len(p.Models) > 0 {
 			p.selectModel(0)
 		}
 		return
 	}
-	if m := p.Models[i]; m.Model == actual.Model && (m.Provider == "" || m.Provider == actual.Provider) {
-		if effort := ternary(p.Draft.BridgeKind == "pi", actual.ThinkingLevel, actual.ReasoningEffort); effort != "" && slices.Contains(m.Efforts, effort) {
+	if m := p.Models[i]; m.matchesDefault(actual) {
+		effort := ternary(p.Draft.BridgeKind == "pi", actual.ThinkingLevel, actual.ReasoningEffort)
+		if effort == "" && p.Draft.BridgeKind == "antigravity" {
+			_, actualEffort := splitModelEffortSuffix(actual.Model)
+			effort = firstNonEmptyText(parsedEffort, actualEffort)
+		}
+		if effort != "" && slices.Contains(m.Efforts, effort) {
 			p.Draft.ReasoningEffort = effort
 		}
 	}
@@ -383,15 +464,15 @@ func (a *Controller) generationSetupPage(c *ui.Context) {
 	if s.generationReady() && !s.Editor && s.Generation.Active == nil && len(generationWorkspaceGroups(s.Generation, "provider")) > 0 {
 		a.chooseGenerationSource("provider")
 	}
-	ui.Column(c).Fill().Padding(28).Gap(20).Background(tok.Bg).Children(func() {
-		kitui.Text(c, tok, "配置记忆提炼", kitui.RoleHeading).FontSize(22)
+	ui.Column(c).Fill().Padding(kitui.Sp6).Gap(kitui.Sp5).Background(tok.Bg).Children(func() {
+		kitui.Text(c, tok, "配置记忆提炼", kitui.RoleHeading).FontSize(kitui.FSTitle)
 		kitui.Text(c, tok, "选择提炼记忆的 Agent 或模型。", kitui.RoleMeta).LineHeight(1.7)
 		ui.Scroll(c.Key("generation-first-setup")).Grow(1).MinHeight(0).Children(func() {
 			kitui.GroupWrap(c, func() {
 				a.generationConfiguration(c)
 				if s.generationReady() && s.Editor && s.DraftMode == "provider" {
 					kitui.Group(c, tok, "Provider 配置", "", nil, func() {
-						ui.Column(c).FillWidth().Padding(kitui.Sp4).Children(func() { a.generationEditorContent(c) })
+						ui.Column(c).FillWidth().Padding(kitui.Sp4).Children(func() { a.generationEditorContent(c, false) })
 					})
 				}
 			})
@@ -402,12 +483,16 @@ func (a *Controller) generationSetupPage(c *ui.Context) {
 func (a *Controller) generationConfiguration(c *ui.Context) {
 	tok, s := a.tokens(), &a.integrations
 	if !s.generationReady() {
-		ui.Column(c.Key("generation-unloaded")).FillWidth().Gap(kitui.Sp3).AlignItems(ui.Start).Children(func() {
-			kitui.Text(c, tok, "记忆提炼配置尚未载入", kitui.RoleMeta)
-			if s.GenerationError != "" {
-				kitui.Text(c, tok, s.GenerationError, kitui.RoleMeta).TextColor(tok.Danger)
-			}
-			kitui.TextButton(c, tok, "读取记忆提炼配置", a.RefreshIntegrations)
+		kitui.Group(c, tok, "提炼方式", "", nil, func() {
+			kitui.Row(c, tok, kitui.RowOptions{
+				Key:   "generation-unloaded",
+				Title: "记忆提炼配置尚未载入",
+				Desc:  "当前尚未读取到提炼模型配置，可点击右侧重新读取。",
+				Error: s.GenerationError,
+				Control: func() {
+					kitui.SmallButton(c, tok, "读取记忆提炼配置", kitui.IconRefresh, a.RefreshIntegrations).Disabled(s.Busy || s.Loading)
+				},
+			})
 		})
 		return
 	}
@@ -423,10 +508,7 @@ func (a *Controller) generationConfiguration(c *ui.Context) {
 		}
 		a.chooseGenerationSource(mode)
 	}
-	desc := ""
-	if active, ok := s.Generation.row(s.Generation.Active); !ok || active.Profile.Mode != "agent_bridge" || s.DraftMode != "agent_bridge" || !supportsAgentModelPicker(active.Profile.BridgeKind) {
-		desc = "当前：" + generationLabel(s.Generation, s.Generation.Active)
-	}
+	desc := "当前：" + generationLabel(s.Generation, s.Generation.Active)
 	selected := ternary(s.DraftMode == "provider", 1, 0)
 	var groupActions func()
 	if s.DraftMode == "provider" {
@@ -440,8 +522,7 @@ func (a *Controller) generationConfiguration(c *ui.Context) {
 	kitui.Group(c, tok, "提炼方式", desc, groupActions, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key: "generation-source-row", Title: "提炼来源",
-			Desc:     ternary(s.DraftMode == "provider", "直连 OpenAI 兼容或 Ollama 接口", "复用本机已登录的 CLI，无需 API Key"),
-			NoBorder: s.DraftMode == "agent_bridge" && !s.showProcessingAgentRows(),
+			Desc: ternary(s.DraftMode == "provider", "直连 OpenAI 兼容或 Ollama 接口", "复用本机已登录的 CLI，无需 API Key"),
 			Control: func() {
 				kitui.Segmented(c, tok, "generation-source", "提炼来源", &selected, []string{"用本机 Agent CLI 提炼", "直接调用模型 API"}, func() {
 					if !s.Busy {
@@ -471,6 +552,7 @@ func (a *Controller) generationProfileRows(c *ui.Context) {
 		return
 	}
 	var switchChoice func()
+	var switchLabel string
 	var switchDisabled bool
 	for _, group := range groups {
 		for _, item := range group.Items {
@@ -496,11 +578,12 @@ func (a *Controller) generationProfileRows(c *ui.Context) {
 				}
 				if isActive && inline {
 					if active, ok := s.Generation.row(s.Generation.Active); ok {
-						detail = "使用中 · " + agentSwitchModel(s.Generation, active.Profile)
+						detail = agentSwitchModel(s.Generation, active.Profile)
 					}
 				}
 				usingRow, isOpen := s.AgentModelPicker.ID == id && s.AgentModelPicker.UsingSaved, inline && s.AgentModelPicker.ID == id && !s.AgentModelPicker.UsingSaved
 				if isSelected && inline && available && !isActive && s.Generation.agentProfileAvailable(row.Profile) && (s.AgentModelPicker.ID == "" || s.AgentModelPicker.UsingSaved) {
+					switchLabel = item.Title + ternary(detail != "", " · "+detail, "")
 					switchChoice, switchDisabled = func() {
 						if !busy && s.Generation.agentProfileAvailable(row.Profile) {
 							a.closeAgentModelPicker()
@@ -511,87 +594,96 @@ func (a *Controller) generationProfileRows(c *ui.Context) {
 				}
 				// 整行不再是单个 Radio 叶子节点（叶子会吞掉内部「配置」按钮的 AX 节点）：
 				// 行内文本 / 配置按钮 / 单选指示器各自是独立节点，鼠标点击行其余区域仍选择该行。
+				// 禁用行不叠加外层 rowEl.Disabled(true)，避免多重 opacity 导致深色下不可读（H4）。
 				reason := agentRowDisabledReason(inline, available, a.isDetectedProcessingCLI(kind))
 				selectLabel := "选择 " + item.Title
 				radioLabel := selectLabel + ternary(reason != "", "（"+reason+"）", "")
 				rowDisabled := !inline || !available
-				rowEl := kitui.Row(c, tok, kitui.RowOptions{
-					Key: "model-profile-" + id,
-					TitleExtra: func() {
-						ui.Text(c, item.Title).Font(kitui.FontUI).FontSize(kitui.FSBody).FontWeight(500).
-							TextColor(ternary(rowDisabled, tok.Text3, tok.Text1)).LineHeight(1.4)
-					},
-					DescExtra: func() {
-						ui.Text(c, detail).FillWidth().MinWidth(0).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(400).
-							TextColor(ternary(rowDisabled, tok.Text3, tok.Text2)).LineHeight(1.45)
-					},
-					Leading: func() {
-						iconBox := ui.Box(c).Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Children(func() { agentLogo(tok, c, agentBrandIcon(kind), 20) })
-						if rowDisabled {
-							iconBox.Opacity(0.55)
-						}
-					},
-					Control: func() {
-						switch {
-						case inline && isActive:
-						case isActive:
-							kitui.Badge(c, tok, "使用中", "ok")
-						case !available || !inline:
-							kitui.Text(c, tok, reason, kitui.RoleMeta).TextColor(tok.Text2).SingleLine()
-						case !s.Generation.agentProfileAvailable(row.Profile):
-							kitui.Text(c, tok, "请先配置", kitui.RoleMeta).TextColor(tok.Text2)
-						}
-						configure := kitui.SmallButton(c, tok, ternary(isOpen, "收起", "配置"), nil, func() { a.toggleAgentModelPicker(id, row) }).
-							Label(ternary(inline, "配置模型：", "配置提炼模型：") + id).Disabled(busy || rowDisabled)
-						if reason != "" {
-							configure.Description(reason).Tooltip(reason)
-						}
-						radio := ui.ButtonBase(c.Key("model-profile-radio-"+id)).Role(ui.RoleRadio).Checked(isSelected).Label(radioLabel).
-							Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Radius(12).Cursor(ui.CursorPointer).
-							Disabled(rowDisabled)
-						if reason != "" {
-							radio.Description(reason)
-						}
-						radio.Children(func() { v4SelectionIndicator(tok, c, isSelected) }).OnClick(selectChoice)
-					},
-				})
-				if rowDisabled {
-					rowEl.Disabled(true)
-				} else {
-					rowEl.Cursor(ui.CursorPointer).Background(kitui.HoverColor(rowEl, "v4-gen-cli-row-"+id, ui.Transparent, tok.Hover)).OnClick(selectChoice)
-				}
-				if isOpen {
-					a.agentModelPickerContent(c, busy)
-				} else if usingRow && (s.Busy || generationValidationActive(s.Validation) || s.Error != "") {
-					ui.Column(c).FillWidth().Padding(kitui.Sp2, kitui.Sp4).Gap(kitui.Sp2).Children(func() {
-						if s.Busy {
-							kitui.Text(c, tok, "正在保存候选配置…", kitui.RoleMeta).TextColor(tok.Text2)
-						}
-						a.generationValidationStatusFor(c, false)
-						if s.Error != "" {
-							kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger)
-						}
+				ui.Column(c.Key("agent-profile-item-" + id)).FillWidth().Gap(0).Children(func() {
+					rowEl := kitui.Row(c, tok, kitui.RowOptions{
+						Key: "model-profile-" + id,
+						TitleExtra: func() {
+							ui.Text(c, item.Title).Font(kitui.FontUI).FontSize(kitui.FSBody).FontWeight(500).
+								TextColor(ternary(rowDisabled, tok.Text2, tok.Text1)).LineHeight(1.4)
+						},
+						DescExtra: func() {
+							ui.Text(c, detail).FillWidth().MinWidth(0).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(400).
+								TextColor(ternary(rowDisabled, tok.Text3, tok.Text2)).LineHeight(1.45)
+						},
+						Leading: func() {
+							iconBox := ui.Box(c).Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Children(func() { agentLogo(tok, c, agentCLIIcon(kind), 20) })
+							if rowDisabled {
+								iconBox.Opacity(0.65)
+							}
+						},
+						Control: func() {
+							switch {
+							case isActive:
+								kitui.Badge(c, tok, "使用中", "accent")
+							case !available || !inline:
+								kitui.Text(c, tok, reason, kitui.RoleMeta).TextColor(tok.Text3).SingleLine()
+							case !s.Generation.agentProfileAvailable(row.Profile):
+								kitui.Text(c, tok, "请先配置", kitui.RoleMeta).TextColor(tok.Text3)
+							}
+							configure := kitui.SmallButton(c, tok, ternary(isOpen, "收起", "配置"), nil, func() { a.toggleAgentModelPicker(id, row) }).
+								Label(ternary(inline, "配置模型：", "配置提炼模型：") + id).Disabled(busy || rowDisabled)
+							if reason != "" {
+								configure.Description(reason).Tooltip(reason)
+							}
+							radio := ui.ButtonBase(c.Key("model-profile-radio-"+id)).Role(ui.RoleRadio).Checked(isSelected).Label(radioLabel).
+								Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Radius(12).Cursor(ui.CursorPointer).
+								Disabled(rowDisabled)
+							if reason != "" {
+								radio.Description(reason)
+							}
+							radio.Children(func() { v4SelectionIndicator(tok, c, isSelected) }).OnClick(selectChoice)
+						},
 					})
-				}
+					if !rowDisabled {
+						rowEl.Cursor(ui.CursorPointer).Background(kitui.HoverColor(rowEl, "v4-gen-cli-row-"+id, ui.Transparent, tok.Hover)).OnClick(selectChoice)
+					}
+					if isOpen {
+						a.agentModelPickerContent(c, busy)
+					} else if usingRow && (s.Busy || generationValidationActive(s.Validation) || s.Error != "") {
+						insetCard(c, tok, "agent-profile-status-"+id, "", kitui.Sp2, func() {
+							if s.Busy {
+								kitui.Text(c, tok, "正在保存候选配置…", kitui.RoleMeta).TextColor(tok.Text2)
+							}
+							a.generationValidationStatusFor(c, false)
+							if s.Error != "" {
+								kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger)
+							}
+						})
+					}
+				})
 			} else {
 				validated, reason, desc := s.Generation.validated(ref), s.generationDeleteBlock(id), group.Title+ternary(item.Detail != "", " · "+item.Detail, "")
 				if isSelected && !isActive {
+					switchLabel = item.Title + ternary(group.Title != "", "（"+group.Title+"）", "")
 					switchChoice, switchDisabled = func() { a.selectGenerationProfile(id, row); a.activateGenerationProfile(*ref) }, busy || !a.generationCanUse(ref)
 				}
-				kitui.Row(c, tok, kitui.RowOptions{
-					Key: "model-profile-" + id, Title: item.Title, Desc: desc, DescMono: desc != "", Clickable: true, HideChevron: true, OnClick: selectChoice,
+				rowEl := kitui.Row(c, tok, kitui.RowOptions{
+					Key: "model-profile-" + id, Title: item.Title, Desc: desc,
 					Control: func() {
-						kitui.Badge(c, tok, ternary(isActive, "使用中", ternary(validated, "已验证", "未验证")), ternary(isActive || validated, "ok", ""))
+						kitui.Badge(c, tok, ternary(isActive, "使用中", ternary(validated, "已验证", "未验证")), ternary(isActive, "accent", ""))
 						kitui.SmallButton(c, tok, "配置", nil, func() { a.selectGenerationProfile(id, row); s.GenerationProviderDialog = true }).Label("配置模型：" + id).Disabled(s.Busy)
 						kitui.DangerOutlineButton(c, tok, "删除", true, func() { s.DeleteProfile, s.DeleteOpen, s.DeleteError = ref, true, "" }).Label("删除模型：" + id).Disabled(s.Busy || reason != "").Tooltip(reason)
-						v4SelectionIndicator(tok, c, isSelected)
+						ui.ButtonBase(c.Key("model-profile-radio-"+id)).Role(ui.RoleRadio).Checked(isSelected).
+							Label("选择模型："+id).Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Radius(12).Cursor(ui.CursorPointer).
+							Children(func() { v4SelectionIndicator(tok, c, isSelected) }).OnClick(selectChoice)
 					},
-				}).Role(ui.RoleRadio).Checked(isSelected).Label("选择模型：" + id)
+				})
+				rowEl.Cursor(ui.CursorPointer).Background(kitui.HoverColor(rowEl, "v4-gen-api-row-"+id, ui.Transparent, tok.Hover)).OnClick(selectChoice)
 			}
 		}
 	}
 	if switchChoice != nil {
-		ui.Row(c).FillWidth().MinHeight(44).Padding(kitui.Sp2, kitui.Sp4).AlignItems(ui.Center).Justify(ui.End).Children(func() {
+		ui.Row(c).FillWidth().MinHeight(44).Padding(kitui.Sp2, kitui.Sp4).Gap(kitui.Sp3).AlignItems(ui.Center).Children(func() {
+			if switchLabel != "" {
+				kitui.Text(c, tok, "即将切换为 "+switchLabel, kitui.RoleMeta).TextColor(tok.Text2).SingleLine().Grow(1).MinWidth(0)
+			} else {
+				ui.Spacer(c)
+			}
 			kitui.SmallPrimaryButton(c, tok, ternary(s.Generation.Active == nil, "启用", "切换"), switchChoice).Disabled(switchDisabled)
 		})
 	}
@@ -665,9 +757,9 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 		return
 	}
 	locked := busy || generationValidationActive(s.Validation)
-	ui.Column(c.Key("agent-model-picker-"+p.ID)).FillWidth().Padding(kitui.Sp3, kitui.Sp4).Gap(kitui.Sp3).Children(func() {
+	insetCard(c, tok, "agent-model-picker-"+p.ID, "", kitui.Sp3, func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
-			kitui.Text(c, tok, "模型设置", kitui.RoleBody).FontWeight(500)
+			kitui.Text(c, tok, "模型设置", kitui.RoleBody).FontWeight(500).TextColor(tok.Text1)
 			ui.Spacer(c)
 			mode := ternary(p.Draft.AgentModelMode == "custom", 1, 0)
 			kitui.Segmented(c, tok, "agent-model-mode", "提炼模型设置", &mode, []string{"跟随 CLI 设置", "为提炼单独选择"}, func() {
@@ -699,11 +791,7 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 		}
 		ui.Row(c).FillWidth().Justify(ui.End).Gap(kitui.Sp2).Children(func() {
 			kitui.SmallButton(c, tok, "取消", nil, a.closeAgentModelPicker).Disabled(busy)
-			bt := *tok
-			if tok.Dark {
-				bt.OnAccent = tok.Bg
-			}
-			kitui.SmallPrimaryButton(c, &bt, "验证并启用", func() {
+			kitui.SmallPrimaryButton(c, tok, "验证并启用", func() {
 				if p.ID != "" && !p.UsingSaved && !busy && p.canApply(s.Generation) {
 					a.applyAgentChoice(p.ID, p.Draft)
 				}
@@ -712,41 +800,63 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 	})
 }
 
-func (a *Controller) generationEditorContent(c *ui.Context) {
+var providerSelectOptions = []kitui.SelectOption{
+	{Value: "OpenAI", Label: "OpenAI"},
+	{Value: "Anthropic", Label: "Anthropic"},
+	{Value: "Gemini", Label: "Gemini"},
+	{Value: "OpenAI 兼容", Label: "OpenAI 兼容"},
+	{Value: "Ollama", Label: "Ollama"},
+}
+
+func (a *Controller) generationEditorContent(c *ui.Context, inDialog bool) {
 	tok, s, locked := a.tokens(), &a.integrations, a.integrations.Busy
 	fKey := func(name string) *ui.Context {
 		return c.Key(fmt.Sprintf("generation-%s-%s-%d", name, s.ProfileID, s.KeyEpoch))
 	}
-	textField := func(title, key, label, placeholder string, value *string) {
-		ui.Field(c, title, func() {
-			ui.TextInput(fKey(key), value).Label(label).Placeholder(placeholder).FillWidth().Disabled(locked)
+	textField := func(title, key, label, placeholder string, value *string) ui.Element {
+		return kitui.FormField(c, tok, kitui.FormFieldOptions{
+			Label: title,
+			Control: func() {
+				ui.TextInput(fKey(key), value).Label(label).Placeholder(placeholder).FillWidth().Disabled(locked)
+			},
 		})
 	}
-	ui.Column(c.Key("generation-editor-fields-" + s.ProfileID)).FillWidth().Gap(16).Children(func() {
-		ui.Form(c, func() {
-			ui.Field(c, "供应商协议", func() {
-				ui.Select(fKey("provider"), &s.ProviderLabel, []string{"OpenAI", "Anthropic", "Gemini", "OpenAI 兼容", "Ollama"}).FillWidth().Disabled(locked)
-			})
-			textField("API 地址", "endpoint", "Provider API 地址", "https://…", &s.Endpoint)
-			textField("模型 ID", "model", "提炼模型 ID", "实际模型 ID", &s.Model)
-			textField("采样温度（可选）", "temperature", "模型采样温度", "例如 0.6", &s.Temperature)
-			textField("最大输出 Token（可选）", "output-tokens", "模型最大输出 Token", "例如 16384", &s.MaxOutputTokens)
-			if s.draftProfile().Provider != "ollama" {
-				ui.Field(c, "API Key", func() {
+	ui.Column(c.Key("generation-editor-fields-" + s.ProfileID)).FillWidth().Gap(kitui.Sp3).Children(func() {
+		ui.Row(c).FillWidth().Gap(kitui.Sp3).Children(func() {
+			kitui.FormField(c, tok, kitui.FormFieldOptions{
+				Label: "供应商协议",
+				Control: func() {
+					kitui.Select(c, tok, fmt.Sprintf("generation-provider-%s-%d", s.ProfileID, s.KeyEpoch), "供应商协议", s.ProviderLabel, providerSelectOptions, locked, false, func(next string) {
+						s.ProviderLabel = next
+					}).FillWidth()
+				},
+			}).Grow(1).MinWidth(0)
+			textField("模型 ID", "model", "提炼模型 ID", "实际模型 ID", &s.Model).Grow(1).MinWidth(0)
+		})
+		textField("API 地址", "endpoint", "Provider API 地址", "https://…", &s.Endpoint)
+		ui.Row(c).FillWidth().Gap(kitui.Sp3).Children(func() {
+			textField("采样温度（可选）", "temperature", "模型采样温度", "例如 0.6", &s.Temperature).Grow(1).MinWidth(0)
+			textField("最大输出 Token（可选）", "output-tokens", "模型最大输出 Token", "例如 16384", &s.MaxOutputTokens).Grow(1).MinWidth(0)
+		})
+		if s.draftProfile().Provider != "ollama" {
+			helper := ternary(s.CredentialConfigured, "已保存密钥；不会回填显示", "")
+			kitui.FormField(c, tok, kitui.FormFieldOptions{
+				Label:  "API Key",
+				Helper: helper,
+				Control: func() {
 					ui.TextInput(c.Key(fmt.Sprintf("generation-key-%d", s.KeyEpoch)), &s.APIKey).Label("Provider API Key").Placeholder("已保存时留空保留").Password().FillWidth().Disabled(locked)
-				})
-				if s.CredentialConfigured {
-					kitui.Text(c, tok, "已保存密钥；不会回填显示", kitui.RoleMeta)
-				}
-			} else {
-				kitui.Text(c, tok, "填写Ollama 地址，例如 http://127.0.0.1:11434，无需 API Key；模型需已在服务中可用。", kitui.RoleMeta)
-			}
-		})
-		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
-			kitui.PrimaryButton(c, tok, ternary(a.initialSetup, "保存草稿", "保存配置"), a.saveGeneration).Disabled(locked)
-			kitui.OutlineButton(c, tok, ternary(s.draftProfile().Provider == "ollama", "验证（调用模型）", "验证（会消耗额度）"), nil, a.validateGeneration).Disabled(s.Busy || !s.cleanSaved() || generationValidationActive(s.Validation))
-			kitui.GhostButton(c, tok, "取消修改", nil, a.discardGenerationDraft).Disabled(s.Busy)
-		})
+				},
+			})
+		} else {
+			kitui.Text(c, tok, "填写 Ollama 地址，例如 http://127.0.0.1:11434，无需 API Key；模型需已在服务中可用。", kitui.RoleMeta).LineHeight(1.5)
+		}
+		if !inDialog {
+			ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
+				kitui.PrimaryButton(c, tok, ternary(a.initialSetup, "保存草稿", "保存配置"), a.saveGeneration).Disabled(locked)
+				kitui.OutlineButton(c, tok, ternary(s.draftProfile().Provider == "ollama", "验证（调用模型）", "验证（会消耗额度）"), nil, a.validateGeneration).Disabled(s.Busy || !s.cleanSaved() || generationValidationActive(s.Validation))
+				kitui.GhostButton(c, tok, "取消修改", nil, a.discardGenerationDraft).Disabled(s.Busy)
+			})
+		}
 		if !s.cleanSaved() {
 			kitui.Text(c, tok, "配置有未保存修改。", kitui.RoleMeta)
 		}
@@ -830,7 +940,7 @@ var generationValidationMessages = map[string]string{
 	"pi_model_or_state_changed": "pi 运行时模型或会话状态与配置不一致。",
 	"pi_thinking_level_changed": "pi 运行时思考强度与配置不一致。",
 	"codex_timeout": "Codex 请求超时。", "codex_sleep_interrupted": "提炼过程中设备休眠，连接已中断。", "codex_connection_failed": "Codex 无法连接模型服务。", "codex_model_failed": "Codex 模型请求失败。",
-	"antigravity_timeout": "Gemini CLI 请求超时。", "antigravity_sleep_interrupted": "提炼过程中设备休眠，连接已中断。", "antigravity_model_failed": "Gemini CLI 模型请求失败。",
+	"antigravity_timeout": "Antigravity CLI 请求超时。", "antigravity_sleep_interrupted": "提炼过程中设备休眠，连接已中断。", "antigravity_model_failed": "Antigravity CLI 模型请求失败。",
 	"traex_timeout": "TRAE CLI 请求超时。", "traex_connection_failed": "TRAE CLI 无法连接模型服务。", "traex_model_failed": "TRAE CLI 模型请求失败。",
 	"authentication_failed": "API 密钥无效，请检查凭据。", "permission_denied": "当前凭据没有访问此模型的权限。",
 	"payment_required": "供应商额度或余额不足。", "quota_exhausted": "供应商可用额度已耗尽。",
@@ -852,8 +962,17 @@ func (a *Controller) generationProviderDialog(c *ui.Context) {
 	clearKey := func() { s.APIKey = ""; s.KeyEpoch++ }
 	kitui.Dialog(c, tok, &s.GenerationProviderDialog, kitui.DialogOptions{
 		Key: "provider-dialog-" + s.ProfileID, Title: "Provider 配置", CloseLabel: "关闭 Provider 配置",
-		Width: kitui.DialogLarge, ScrollBody: true, HideCancel: true, HideConfirm: true,
-		Hint: "保存配置不会自动启用此模型", OnCancel: clearKey, Body: func() { a.generationEditorContent(c) },
+		Width: kitui.DialogLarge, ScrollBody: true,
+		CancelText: "取消", ConfirmText: ternary(a.initialSetup, "保存草稿", "保存配置"),
+		CancelDisabled: s.Busy, ConfirmDisabled: s.Busy,
+		Hint: "保存配置不会自动启用此模型", OnCancel: clearKey, OnConfirm: a.saveGeneration,
+		ExtraFooter: func() {
+			if !s.cleanSaved() {
+				kitui.GhostButton(c, tok, "取消修改", nil, a.discardGenerationDraft).Disabled(s.Busy)
+			}
+			kitui.OutlineButton(c, tok, ternary(s.draftProfile().Provider == "ollama", "验证（调用模型）", "验证（会消耗额度）"), nil, a.validateGeneration).Disabled(s.Busy || !s.cleanSaved() || generationValidationActive(s.Validation))
+		},
+		Body: func() { a.generationEditorContent(c, true) },
 	})
 	if !s.GenerationProviderDialog {
 		clearKey()
@@ -908,37 +1027,40 @@ func (a *Controller) emptyProcessingCLIGuide(c *ui.Context) {
 			break
 		}
 	}
-	ui.Column(c.Key("empty-processing-cli-guide")).FillWidth().Padding(kitui.Sp3, kitui.Sp4).Gap(kitui.Sp2).Children(func() {
-		kitui.AlertBanner(c, tok, "cli-guide-banner", "accent", heading, desc, nil)
-		for _, cl := range clis {
-			opts := kitui.RowOptions{
-				Key: ternary(hasDetected, "detected-unconfigured-cli-", "recommended-cli-") + cl.Kind, Title: cl.DisplayName,
-				Desc: ternary(hasDetected, strings.TrimPrefix(strings.TrimPrefix(cl.LoginHint, "安装后"), "安装并"), cl.LoginHint),
-				Control: func() {
-					if !hasDetected && cl.InstallCommand != "" {
-						kitui.SmallButton(c, tok, "复制命令", kitui.IconCopy, func() {
-							c.WriteClipboard(cl.InstallCommand)
-							s.Message = "已复制 " + cl.DisplayName + " 安装命令"
-						}).Label("复制命令 " + cl.DisplayName)
-					}
-					if cl.DocsURL != "" {
-						kitui.SmallButton(c, tok, "查看文档", nil, func() {
-							if a.host.OpenExternalURL != nil {
-								if err := a.host.OpenExternalURL(cl.DocsURL); err != nil {
-									s.Message = bootstrap.RedactInstallerText(err.Error())
-								}
-							}
-						}).Label("查看文档 " + cl.DisplayName).Disabled(a.host.OpenExternalURL == nil)
-					}
-				},
-			}
-			if !hasDetected && cl.InstallCommand != "" {
-				opts.DescExtra = func() {
-					ui.Text(c, cl.InstallCommand).Font(kitui.FontMono).FontSize(kitui.FSCaption).TextColor(tok.Text2).LineHeight(1.45)
+	kitui.Row(c, tok, kitui.RowOptions{
+		Key: "empty-processing-cli-guide", Title: heading, Desc: desc,
+		LeadingAlignTop: true, Leading: func() { kitui.StatusDot(c, tok, "run") },
+	})
+	for _, cl := range clis {
+		opts := kitui.RowOptions{
+			Key: ternary(hasDetected, "detected-unconfigured-cli-", "recommended-cli-") + cl.Kind, Title: cl.DisplayName,
+			Desc: ternary(hasDetected, strings.TrimPrefix(strings.TrimPrefix(cl.LoginHint, "安装后"), "安装并"), cl.LoginHint),
+			Control: func() {
+				if !hasDetected && cl.InstallCommand != "" {
+					kitui.SmallButton(c, tok, "复制命令", kitui.IconCopy, func() {
+						c.WriteClipboard(cl.InstallCommand)
+						s.Message = "已复制 " + cl.DisplayName + " 安装命令"
+					}).Label("复制命令 " + cl.DisplayName)
 				}
-			}
-			kitui.Row(c, tok, opts)
+				if cl.DocsURL != "" {
+					kitui.SmallButton(c, tok, "查看文档", nil, func() {
+						if a.host.OpenExternalURL != nil {
+							if err := a.host.OpenExternalURL(cl.DocsURL); err != nil {
+								s.Message = bootstrap.RedactInstallerText(err.Error())
+							}
+						}
+					}).Label("查看文档 " + cl.DisplayName).Disabled(a.host.OpenExternalURL == nil)
+				}
+			},
 		}
+		if !hasDetected && cl.InstallCommand != "" {
+			opts.DescExtra = func() {
+				ui.Text(c, cl.InstallCommand).Font(kitui.FontMono).FontSize(kitui.FSCaption).TextColor(tok.Text2).LineHeight(1.45)
+			}
+		}
+		kitui.Row(c, tok, opts)
+	}
+	ui.Column(c.Key("empty-processing-cli-actions")).FillWidth().Padding(kitui.Sp3, kitui.Sp4).Gap(kitui.Sp2).Children(func() {
 		ui.Row(c).FillWidth().Gap(kitui.Sp2).Children(func() {
 			kitui.SmallButton(c, tok, recheck, kitui.IconRefresh, a.RefreshIntegrations).Disabled(s.Busy || s.Loading)
 			if !hasDetected {

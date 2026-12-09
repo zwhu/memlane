@@ -252,7 +252,87 @@ func ReadModelDefaults(kind, home string, opts ModelDefaultsOptions) (ModelDefau
 	if out.Model, _ = doc[spec.modelKey].(string); !validScalar(out.Model, 200) {
 		return ModelDefaults{}, invalid
 	}
+	if kind == HostAntigravity {
+		_, out.ReasoningEffort = SplitAntigravityModelEffort(out.Model)
+	}
 	return out, nil
+}
+
+var antigravityEffortOrder = map[string]int{
+	"none":    0,
+	"minimal": 1,
+	"low":     2,
+	"medium":  3,
+	"high":    4,
+	"xhigh":   5,
+	"max":     6,
+}
+
+// NormalizeAntigravityEffort returns the canonical lowercase reasoning effort
+// supported by Antigravity CLI, or "" if the value is not a recognized tier.
+func NormalizeAntigravityEffort(raw string) string {
+	effort := strings.ToLower(strings.TrimSpace(raw))
+	if _, ok := antigravityEffortOrder[effort]; ok {
+		return effort
+	}
+	return ""
+}
+
+// AntigravityEffortRank returns the canonical sort order for an Antigravity
+// reasoning effort tier (none < minimal < low < medium < high < xhigh < max).
+func AntigravityEffortRank(effort string) (int, bool) {
+	rank, ok := antigravityEffortOrder[strings.ToLower(strings.TrimSpace(effort))]
+	return rank, ok
+}
+
+// SplitAntigravityLabelEffort extracts a trailing "(<Effort>)" suffix from an
+// Antigravity model display label (e.g. "Gemini 4 Neon (XHigh)" -> "Gemini 4 Neon", "xhigh").
+func SplitAntigravityLabelEffort(raw string) (base, effort string) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasSuffix(trimmed, ")") {
+		return trimmed, ""
+	}
+	open := strings.LastIndex(trimmed, "(")
+	if open <= 0 {
+		return trimmed, ""
+	}
+	candidate := NormalizeAntigravityEffort(trimmed[open+1 : len(trimmed)-1])
+	if candidate == "" {
+		return trimmed, ""
+	}
+	base = strings.TrimSpace(trimmed[:open])
+	if base == "" {
+		return trimmed, ""
+	}
+	return base, candidate
+}
+
+// SplitAntigravityIDEffort extracts a trailing "-<effort>" suffix from an
+// Antigravity model identifier (e.g. "gemini-4-neon-xhigh" -> "gemini-4-neon", "xhigh").
+func SplitAntigravityIDEffort(raw string) (base, effort string) {
+	trimmed := strings.TrimSpace(raw)
+	dash := strings.LastIndex(trimmed, "-")
+	if dash <= 0 || dash == len(trimmed)-1 {
+		return trimmed, ""
+	}
+	candidate := NormalizeAntigravityEffort(trimmed[dash+1:])
+	if candidate == "" {
+		return trimmed, ""
+	}
+	base = strings.TrimSpace(trimmed[:dash])
+	if base == "" {
+		return trimmed, ""
+	}
+	return base, candidate
+}
+
+// SplitAntigravityModelEffort extracts a trailing "(<Effort>)" or "-<effort>"
+// tier from an Antigravity model identifier or display label.
+func SplitAntigravityModelEffort(raw string) (base, effort string) {
+	if base, effort := SplitAntigravityLabelEffort(raw); effort != "" {
+		return base, effort
+	}
+	return SplitAntigravityIDEffort(raw)
 }
 
 func optionalScalar(doc map[string]any, key string) (string, error) {

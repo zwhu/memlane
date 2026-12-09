@@ -8,7 +8,7 @@ import "strings"
 //
 // 命名约定：
 //   - antigravity（宿主）统一叫「Gemini App」，与「设置 → Agent 连接」一致；
-//   - 作为后台提炼引擎时由 AgentCLIName 返回「Gemini CLI」（同一个 agy CLI）；
+//   - 作为后台提炼引擎时由 AgentCLIName 返回「Antigravity CLI」（同一个 agy CLI）；
 //   - trae_ide 叫「TRAE CN」，traex 叫「TRAE CLI」。
 type agentNameSpec struct {
 	kind    string
@@ -18,7 +18,7 @@ type agentNameSpec struct {
 }
 
 var agentNameSpecs = []agentNameSpec{
-	{kind: "antigravity", display: "Gemini App", cli: "Gemini CLI", aliases: []string{"antigravity", "agy", "agycli", "antigravitycli", "geminiapp"}},
+	{kind: "antigravity", display: "Gemini App", cli: "Antigravity CLI", aliases: []string{"antigravity", "agy", "agycli", "antigravitycli", "geminiapp"}},
 	{kind: "codex", display: "Codex", cli: "Codex CLI", aliases: []string{"codex", "codexcli"}},
 	{kind: "pi", display: "pi", cli: "pi CLI", aliases: []string{"pi", "picli"}},
 	{kind: "traex", display: "TRAE CLI", cli: "TRAE CLI", aliases: []string{"traex", "traecli", "trae"}},

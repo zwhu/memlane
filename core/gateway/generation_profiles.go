@@ -319,6 +319,8 @@ func customAgentDefaults(p domain.GenerationProfile) *agents.ModelDefaults {
 		defaults.Provider = "openai"
 	case agents.HostTraeX:
 		defaults.Provider = "trae"
+	case agents.HostAntigravity:
+		defaults.Provider = "google"
 	case agents.HostPi:
 		defaults.Provider = p.BridgeProvider
 		defaults.ThinkingLevel = p.ReasoningEffort
@@ -501,5 +503,5 @@ func detectBridgeDefaultsForKind(opts agents.DiscoveryOptions, kind string, cred
 }
 
 func hasAgentModelCatalog(kind string) bool {
-	return kind == agents.HostCodex || kind == agents.HostTraeX || kind == agents.HostPi
+	return kind == agents.HostCodex || kind == agents.HostTraeX || kind == agents.HostPi || kind == agents.HostAntigravity
 }

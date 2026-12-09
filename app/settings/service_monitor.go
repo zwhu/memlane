@@ -45,7 +45,7 @@ type ServiceMonitorState struct {
 	Expanded, Polling, PollEnabled                                          bool
 	ConsecutiveFailures                                                     int
 	LastLatencyMs, ControlLatencyMs, CompletionLatencyMs                    float64
-	LastOKAt, LastCheckedAt, NextPollAt                                     time.Time
+	LastOKAt, LastCheckedAt, NextPollAt, CopiedAt                           time.Time
 	Snapshot                                                                *ServiceMonitorSnapshot
 	Request                                                                 uint64
 }

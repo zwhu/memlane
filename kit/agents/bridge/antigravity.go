@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 func stageAntigravity(opts ExecOptions, w workspace, req *ParsedRequest, schema string) error {
@@ -55,8 +57,14 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 	if err := stageAntigravity(opts, w, req, schema); err != nil {
 		return "", fault("antigravity_process_unavailable", 503)
 	}
-	t, err := w.start(ctx, opts, reqClock, "--model", opts.Model, "--agent", opts.AgentName,
-		"--json-schema", schema, "--disable-slash-commands")
+	args := []string{"--model", opts.Model}
+	if opts.Defaults != nil && opts.Defaults.Source == agents.ExplicitModelSource {
+		if effort := strings.TrimSpace(opts.Defaults.ReasoningEffort); effort != "" {
+			args = append(args, "--effort", effort)
+		}
+	}
+	args = append(args, "--agent", opts.AgentName, "--json-schema", schema, "--disable-slash-commands")
+	t, err := w.start(ctx, opts, reqClock, args...)
 	if err != nil {
 		return "", err
 	}
@@ -186,7 +194,7 @@ func agyInitialized(row map[string]any, opts ExecOptions, work string, transport
 	}
 	cwd, err := filepath.EvalSymlinks(text(init["cwd"]))
 	resolved, e := filepath.EvalSymlinks(work)
-	if err != nil || e != nil || cwd != resolved || init["model"] != opts.Model || init["agent"] != opts.AgentName {
+	if err != nil || e != nil || cwd != resolved || !agyModelMatches(init, opts) || init["agent"] != opts.AgentName {
 		return "", fault("antigravity_model_or_context_changed", 409)
 	}
 	schema := init["json_schema"]
@@ -204,6 +212,34 @@ func agyInitialized(row map[string]any, opts ExecOptions, work string, transport
 		return "", fault("antigravity_conversation_unconfirmed")
 	}
 	return id, nil
+}
+
+func agyModelMatches(init map[string]any, opts ExecOptions) bool {
+	actualModel := text(init["model"])
+	if actualModel == "" || opts.Model == "" {
+		return false
+	}
+	expectedEffort := ""
+	if opts.Defaults != nil && opts.Defaults.Source == agents.ExplicitModelSource {
+		expectedEffort = strings.ToLower(strings.TrimSpace(opts.Defaults.ReasoningEffort))
+	}
+	if initEffort := strings.ToLower(strings.TrimSpace(text(init["effort"]))); expectedEffort != "" && initEffort != "" && initEffort != expectedEffort {
+		return false
+	}
+	if actualModel == opts.Model {
+		return true
+	}
+	if _, reqEffort := agents.SplitAntigravityModelEffort(opts.Model); reqEffort != "" {
+		return false
+	}
+	actualBase, actualEffort := agents.SplitAntigravityModelEffort(actualModel)
+	if actualBase != opts.Model || actualEffort == "" {
+		return false
+	}
+	if expectedEffort != "" {
+		return actualEffort == expectedEffort
+	}
+	return true
 }
 
 func agyFailure(result map[string]any) *BridgeError {

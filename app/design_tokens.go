@@ -12,9 +12,9 @@ import (
 
 type palette struct {
 	kitui.Tokens
-	SidebarOverview, SidebarCommon, SidebarProfile, SidebarFolder *ui.SVG
-	SolidOverview, SolidCommon, SolidProfile, SolidFolder         *ui.SVG
-	BrandMark                                                     ui.ImageSource
+	SidebarOverview, SidebarCommon, SidebarProfile, SidebarFolder, SidebarSettings *ui.SVG
+	SolidOverview, SolidCommon, SolidProfile, SolidFolder, SolidSettings           *ui.SVG
+	BrandMark                                                                      ui.ImageSource
 }
 
 // sidebarAlignedPath applies a +0.65 viewBox unit (~0.52pt at 16px) optical
@@ -49,10 +49,12 @@ func makePalette(p palette) palette {
 	p.SidebarCommon = kitui.IconSVG(sidebarAlignedPath(kitui.PathCommon))
 	p.SidebarProfile = kitui.IconSVG(sidebarAlignedPath(kitui.PathProfile))
 	p.SidebarFolder = kitui.IconSVG(sidebarAlignedPath(kitui.PathFolder))
+	p.SidebarSettings = kitui.IconSVG(sidebarAlignedPath(kitui.PathSettings))
 	p.SolidOverview = kitui.SolidSVG(p.AccentHex, sidebarAlignedPath(kitui.PathOverview))
 	p.SolidCommon = kitui.SolidSVG(p.AccentHex, sidebarAlignedPath(kitui.PathCommon))
 	p.SolidProfile = kitui.SolidSVG(p.AccentHex, sidebarAlignedPath(kitui.PathProfile))
 	p.SolidFolder = kitui.SolidSVG(p.AccentHex, sidebarAlignedPath(kitui.PathFolder))
+	p.SolidSettings = kitui.EvenOddSolidSVG(p.AccentHex, sidebarAlignedPath(kitui.PathSettingsSolid))
 	p.BrandMark = sidebarBrandMark
 	return p
 }

@@ -150,8 +150,53 @@ func TestModelDefaults(t *testing.T) {
 	agy := filepath.Join(home, ".gemini", "config")
 	putFile(t, agySettings(agy), `{"model":"google_alias"}`, 0o600)
 	defaults, err = ReadModelDefaults(HostAntigravity, agy, ModelDefaultsOptions{})
-	if err != nil || defaults.Model != "google_alias" || defaults.Provider != "google" || defaults.ConfigurationSource != "agy_cli_settings" {
+	if err != nil || defaults.Model != "google_alias" || defaults.Provider != "google" || defaults.ConfigurationSource != "agy_cli_settings" || defaults.ReasoningEffort != "" {
 		t.Fatalf("%+v %v", defaults, err)
+	}
+	for _, tc := range []struct {
+		model      string
+		wantEffort string
+		wantHigh   bool
+	}{
+		{model: "Gemini 4 Neon (XHigh)", wantEffort: "xhigh", wantHigh: true},
+		{model: "Gemini 4 Neon (High)", wantEffort: "high", wantHigh: true},
+		{model: "Gemini 4 Carbon (Medium)", wantEffort: "medium", wantHigh: false},
+		{model: "gemini-4-neon-xhigh", wantEffort: "xhigh", wantHigh: true},
+		{model: "gemini-4-neon-low", wantEffort: "low", wantHigh: false},
+		{model: "claude-opus-5-5-max", wantEffort: "max", wantHigh: true},
+		{model: "gemini-4-neon-minimal", wantEffort: "minimal", wantHigh: false},
+		{model: "gemini-4-neon-none", wantEffort: "none", wantHigh: false},
+		{model: "Orchestrator (Neon)", wantEffort: "", wantHigh: false},
+		{model: "gemini-pro-orchestrator-neon", wantEffort: "", wantHigh: false},
+	} {
+		putFile(t, agySettings(agy), `{"model":"`+tc.model+`"}`, 0o600)
+		defaults, err = ReadModelDefaults(HostAntigravity, agy, ModelDefaultsOptions{})
+		if err != nil || defaults.Model != tc.model || defaults.ReasoningEffort != tc.wantEffort || IsHighReasoningEffort(defaults.ReasoningEffort) != tc.wantHigh {
+			t.Fatalf("antigravity model %q: got %+v err=%v, want effort=%q high=%t", tc.model, defaults, err, tc.wantEffort, tc.wantHigh)
+		}
+	}
+}
+
+func TestSplitAntigravityModelEffort(t *testing.T) {
+	for _, tc := range []struct {
+		raw        string
+		wantBase   string
+		wantEffort string
+	}{
+		{"Gemini 4 Neon (XHigh)", "Gemini 4 Neon", "xhigh"},
+		{"Gemini 4 Neon (Low)", "Gemini 4 Neon", "low"},
+		{"gemini-4-neon-xhigh", "gemini-4-neon", "xhigh"},
+		{"claude-opus-5-5-high", "claude-opus-5-5", "high"},
+		{"Orchestrator (Neon)", "Orchestrator (Neon)", ""},
+		{"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-neon", ""},
+		{"(High)", "(High)", ""},
+		{"-high", "-high", ""},
+		{"Gemini (Preview) (Medium)", "Gemini (Preview)", "medium"},
+	} {
+		base, effort := SplitAntigravityModelEffort(tc.raw)
+		if base != tc.wantBase || effort != tc.wantEffort {
+			t.Errorf("SplitAntigravityModelEffort(%q) = (%q, %q), want (%q, %q)", tc.raw, base, effort, tc.wantBase, tc.wantEffort)
+		}
 	}
 }
 

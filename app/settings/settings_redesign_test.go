@@ -170,9 +170,17 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 				prevX = rect.X
 			}
 
-			// Tab 1 (Agent 连接): isolated from generation messages and model configuration.
+			// Tab 1 (Agent 连接): isolated from generation messages and model configuration, no duplicate heading or onboarding copy.
 			requiref(t, !(tt.HasText("已切换到 Codex CLI") || tt.HasText("模型配置") || tt.HasText("qwen3:4b-instruct")), "[%s] Agent 连接 leaked generation state or model config: %v", appearance, tt.Texts())
-			requiref(t, !(!tt.HasText("管理本机 Agent 接入，支持自动采集与记忆召回") || !tt.HasText("Gemini App") || !tt.HasText("连接正常") || !tt.HasText("收起步骤")), "[%s] Agent 连接 missing expected subtitle, hosts, healthy badge, or checklist toggle: %v", appearance, tt.Texts())
+			requiref(t, !(!tt.HasText("本机编码 Agent") || !tt.HasText("管理本机 Agent 接入，支持自动采集与记忆召回") || !tt.HasText("Gemini App") || !tt.HasText("连接正常") || !tt.HasText("收起步骤")), "[%s] Agent 连接 missing expected heading, subtitle, hosts, healthy badge, or checklist toggle: %v", appearance, tt.Texts())
+			requiref(t, !tt.HasText("无需等待此处变绿即可继续后续步骤"), "[%s] Agent 连接 leaked onboarding wizard step copy: %v", appearance, tt.Texts())
+			// H1: centered tab bar aligns its left edge with the 680px GroupWrap heading below.
+			tabRect, okTab := tt.Find("Agent 连接")
+			headRect, okHead := tt.Find("本机编码 Agent")
+			requiref(t, okTab && okHead, "[%s] missing tab or group heading rects", appearance)
+			if diff := tabRect.X - headRect.X; diff < -8 || diff > 8 {
+				t.Fatalf("[%s] H1 axis drift: tab.X=%.1f heading.X=%.1f", appearance, tabRect.X, headRect.X)
+			}
 			fixtureImage(t, tt, "settings-tab1-agents-"+appearance)
 
 			// Tab 2 (记忆提炼): no stale switched message, no 管理 Agent 与模型 jump row, no 外观/记忆语言.
@@ -195,9 +203,12 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 			requiref(t, !(tt.HasText("桌面端运行方式") || tt.HasText("外观与语言")), "[%s] 服务 tab still includes general settings: %v", appearance, tt.Texts())
 			fixtureImage(t, tt, "settings-tab3-service-"+appearance)
 
-			// Tab 4 (通用): holds 外观与语言 + 桌面端运行方式.
+			// Tab 4 (通用): holds 外观与语言 + 桌面端运行方式, with H2 left-aligned group desc.
 			clickProjectUI(t, tt, "通用")
 			assertHasText(t, tt, "外观与语言", "外观模式", "记忆语言", "桌面端运行方式", "退出时保持后台运行", "登录时静默启动")
+			rtTitle, okT := tt.Find("桌面端运行方式")
+			rtDesc, okD := tt.Find("与顶部菜单栏状态面板实时同步")
+			requiref(t, okT && okD && rtDesc.X > rtTitle.X && rtDesc.X < rtTitle.X+rtTitle.W+32, "[%s] H2 group desc not left-aligned next to title: title=%+v desc=%+v", appearance, rtTitle, rtDesc)
 			fixtureImage(t, tt, "settings-tab4-general-"+appearance)
 
 			a.access.SettingsSection = "Agent 与模型"

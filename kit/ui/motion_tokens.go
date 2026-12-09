@@ -220,7 +220,7 @@ func SkeletonBar(c *mygoui.Context, tok *Tokens, width, height, cornerRadius flo
 		box.FillWidth()
 	}
 	return box.Draw(func(p *mygoui.Painter, r mygoui.Rect) {
-		p.Fill(r, tok.Fill2, cornerRadius)
+		p.Fill(r, tok.BorderStrong.Alpha(0.65), cornerRadius)
 		if reduce || r.W <= 0 {
 			return
 		}
@@ -228,9 +228,9 @@ func SkeletonBar(c *mygoui.Context, tok *Tokens, width, height, cornerRadius flo
 		phase, bandW := math.Mod(float64(p.Now().UnixNano())/1e9/1.4, 1), r.W*0.36
 		x := r.X - bandW + float32(phase)*(r.W+bandW)
 		if left, right := max(r.X, x), min(r.X+r.W, x+bandW); right > left {
-			shine := tok.BgElevated.Alpha(0.55)
+			shine := tok.BgElevated.Alpha(0.35)
 			if tok.Dark {
-				shine = tok.Hover.Alpha(0.22)
+				shine = tok.Hover.Alpha(0.16)
 			}
 			p.Fill(mygoui.Rect{X: left, Y: r.Y, W: right - left, H: r.H}, shine, cornerRadius)
 		}

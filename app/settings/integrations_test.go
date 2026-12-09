@@ -509,7 +509,7 @@ func TestOllamaEditorHidesCloudCredentialAndKeepsSavedConfiguration(t *testing.T
 	for _, label := range tt.Texts() {
 		require(t, !(label == "API Key" || label == "Provider API Key"), "local provider showed a cloud credential field")
 	}
-	requiref(t, !(!tt.HasText("Ollama") || !tt.HasText("填写Ollama 地址，例如 http://127.0.0.1:11434，无需 API Key；模型需已在服务中可用。")), "local provider editor did not explain its address/auth contract: %q", tt.Texts())
+	requiref(t, !(!tt.HasText("Ollama") || !tt.HasText("填写 Ollama 地址，例如 http://127.0.0.1:11434，无需 API Key；模型需已在服务中可用。")), "local provider editor did not explain its address/auth contract: %q", tt.Texts())
 }
 
 func TestOllamaSaveUsesExistingManagementAPIWithoutACloudKeyOrActiveSwitch(t *testing.T) {

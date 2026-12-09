@@ -41,6 +41,19 @@ var (
 		}
 		return icons
 	}()
+	agentCLIIcons = func() map[string]*ui.SVG {
+		icons := make(map[string]*ui.SVG)
+		for kind, file := range map[string]string{
+			"antigravity": "antigravity",
+		} {
+			data, err := agentIconFiles.ReadFile("agent_icons/" + file + ".svg")
+			if err != nil {
+				panic(err)
+			}
+			icons[kind] = ui.MustParseSVG(data)
+		}
+		return icons
+	}()
 	agentIconAliases = map[string]string{
 		"traecn": "trae_ide", "traeide": "trae_ide", "trae": "traex", "traecli": "traex",
 		"claudecode": "claude_code", "agy": "antigravity", "agycli": "antigravity",
@@ -65,6 +78,25 @@ func agentBrandIcon(kind string) *ui.SVG {
 		return icon
 	}
 	return kitui.IconDoc
+}
+
+// agentCLIIcon 仅用于后台提炼 CLI 列表（设置 › 记忆提炼、首装向导 CLI 列表），
+// 优先返回 CLI 专属图标（如 Antigravity CLI 使用 antigravity.svg），未命中回落到宿主图标。
+func agentCLIIcon(kind string) *ui.SVG {
+	key := strings.ToLower(strings.TrimSpace(kind))
+	if icon := agentCLIIcons[key]; icon != nil {
+		return icon
+	}
+	compact := strings.NewReplacer(" ", "", "-", "", "_", "").Replace(key)
+	if alias := agentIconAliases[compact]; alias != "" {
+		if icon := agentCLIIcons[alias]; icon != nil {
+			return icon
+		}
+	}
+	if icon := agentCLIIcons[compact]; icon != nil {
+		return icon
+	}
+	return agentBrandIcon(kind)
 }
 
 func AgentBrandIconFor(kind, name string) *ui.SVG {

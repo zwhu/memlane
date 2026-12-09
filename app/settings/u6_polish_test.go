@@ -28,7 +28,7 @@ func TestAgentLabelUnifiesDisplayNames(t *testing.T) {
 			t.Errorf("raw agent id %q leaked as display name", raw)
 		}
 	}
-	cli := map[string]string{"antigravity": "Gemini CLI", "codex": "Codex CLI", "pi": "pi CLI", "traex": "TRAE CLI", "trae_ide": "TRAE CN"}
+	cli := map[string]string{"antigravity": "Antigravity CLI", "codex": "Codex CLI", "pi": "pi CLI", "traex": "TRAE CLI", "trae_ide": "TRAE CN"}
 	for raw, want := range cli {
 		if got := AgentCLIName(raw); got != want {
 			t.Errorf("AgentCLIName(%q) = %q, want %q", raw, got, want)
@@ -39,7 +39,11 @@ func TestAgentLabelUnifiesDisplayNames(t *testing.T) {
 	}
 	require(t, AgentDisplayName("TraeX") == "TRAE CLI", "legacy AgentDisplayName entry must use the shared names")
 	require(t, connectionName("antigravity") == "Gemini App" && connectionName("trae_ide") == "TRAE CN", "connection names diverged from the shared names")
-	require(t, generationBridgeLabel("antigravity") == "Gemini CLI" && generationBridgeLabel("traex") == "TRAE CLI" && generationBridgeLabel("") == "Codex CLI", "engine labels diverged")
+	require(t, generationBridgeLabel("antigravity") == "Antigravity CLI" && generationBridgeLabel("traex") == "TRAE CLI" && generationBridgeLabel("") == "Codex CLI", "engine labels diverged")
+	require(t, agentCLIIcon("antigravity") != nil && agentCLIIcon("antigravity") != agentBrandIcon("antigravity"), "Antigravity CLI must use its dedicated CLI icon")
+	require(t, agentCLIIcon("agy") == agentCLIIcon("antigravity"), "agy alias must resolve to dedicated Antigravity CLI icon")
+	require(t, agentBrandIcon("antigravity") == agentBrandIcon("geminiapp") && AgentBrandIconFor("antigravity", "Gemini App") == agentBrandIcon("antigravity"), "Gemini App host icon must remain brand icon")
+	require(t, agentCLIIcon("codex") == agentBrandIcon("codex"), "other CLI icons must fall back to brand icon")
 }
 
 func TestAccessAgentLabelPrefersKnownIdentityOverRawName(t *testing.T) {
@@ -113,35 +117,40 @@ func TestAgentRowDisabledReason(t *testing.T) {
 	require(t, strings.Contains(agentRowDisabledReason(false, true, true), "暂不支持单独配置"), "follow-host reason")
 }
 
-func TestGeminiCLIRowShowsDisabledReasonAndConfigureHasOwnLabel(t *testing.T) {
+func TestAntigravityCLIRowIsSelectableAndConfigurable(t *testing.T) {
 	g := GenerationDirectory{Active: &GenerationRef{ID: "existing-codex", Revision: 1},
-		AgentBridges: map[string]GenerationProfile{}, AgentDefaults: map[string]AgentModelDefaults{}}
-	for _, kind := range []string{"codex", "pi", "traex", "antigravity"} {
+		AgentBridges: map[string]GenerationProfile{}, AgentDefaults: map[string]AgentModelDefaults{},
+		AgentCatalogKinds: []string{"codex", "pi", "traex", "antigravity"}}
+	for _, kind := range []string{"codex", "traex", "antigravity"} {
 		g.AgentBridges[kind] = GenerationProfile{Mode: "agent_bridge", BridgeKind: kind, Model: "current " + kind}
 		g.AgentDefaults[kind] = AgentModelDefaults{Model: "current " + kind}
 	}
+	// 留一条不可用的 pi（已检测到但未就绪），确保不可用行仍展示原因并保持独立配置/单选 AX 标签。
+	g.Profiles = map[string][]GenerationRow{
+		"agent-pi": {{Revision: 1, Profile: GenerationProfile{Mode: "agent_bridge", BridgeKind: "pi", Model: "deepseek-flash"}}},
+	}
 	a := newTestHost(Config{}, nil)
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g,
-		Connections: ConnectionsDirectory{Connections: []AgentConnection{{Kind: "codex", Status: "configured_pending_new_session"}, {Kind: "antigravity", Status: "configured_pending_new_session"}}}}
+		Connections: ConnectionsDirectory{Connections: []AgentConnection{
+			{Kind: "codex", Status: "configured_pending_new_session"},
+			{Kind: "pi", Detected: true, Status: "not_connected"},
+			{Kind: "antigravity", Detected: true, Status: "configured_pending_new_session"},
+		}}}
 	a.chooseGenerationSource("agent_bridge")
 	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) }) }, 1200, 820)
 	tt.Frame()
-	require(t, tt.HasText("Gemini CLI"), tt.Texts())
-	// 禁用原因对用户可见。
-	require(t, tt.HasText("暂不支持单独配置，跟随宿主设置"), "disabled Gemini CLI reason not visible:", tt.Texts())
-	// 「配置」按钮与单选节点各有独立 AX 标签，且单选标签携带不可选原因。
-	_, hasConfigure := tt.Find("配置提炼模型：agent-antigravity")
-	require(t, hasConfigure, "configure button lost its own label")
-	_, hasRadio := tt.Find("选择 Gemini CLI（暂不支持单独配置，跟随宿主设置）")
-	require(t, hasRadio, "radio node missing disabled reason label")
-	// 可选行（Codex CLI）的配置按钮与选择单选同样是独立节点。
+	require(t, tt.HasText("Antigravity CLI"), tt.Texts())
+	require(t, !tt.HasText("暂不支持单独配置，跟随宿主设置"), "Antigravity CLI must no longer show unsupported reason:", tt.Texts())
+	_, hasAgyConfigure := tt.Find("配置模型：agent-antigravity")
+	_, hasAgyRadio := tt.Find("选择 Antigravity CLI")
+	require(t, hasAgyConfigure && hasAgyRadio, "Antigravity CLI configure/radio nodes missing")
 	_, hasCodexConfigure := tt.Find("配置模型：agent-codex")
 	_, hasCodexRadio := tt.Find("选择 Codex CLI")
 	require(t, hasCodexConfigure && hasCodexRadio, "Codex row nodes missing")
-	// 点击单选节点仍可选中；禁用的 Gemini 单选不响应。
-	before := a.integrations.AgentChoiceID
-	_ = tt.Click("选择 Gemini CLI（暂不支持单独配置，跟随宿主设置）")
-	require(t, a.integrations.AgentChoiceID == before, "disabled Gemini row became selectable")
+	// 点击 Antigravity CLI 单选节点可以选中并出现「切换」按钮。
+	clickProjectUI(t, tt, "选择 Antigravity CLI")
+	tt.Frame()
+	requiref(t, a.integrations.AgentChoiceID == "agent-antigravity" && tt.HasText("切换"), "Antigravity CLI row must be selectable: %v", tt.Texts())
 }
 
 func fileContains(t *testing.T, name, sub string) bool {

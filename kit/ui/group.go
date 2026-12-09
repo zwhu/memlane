@@ -11,18 +11,20 @@ func groupHeader(c *mygoui.Context, tok *Tokens, title, desc string, actions fun
 	if title == "" && desc == "" && actions == nil {
 		return
 	}
-	mygoui.Row(c).FillWidth().Padding(0, Sp1, Sp2, Sp1).Gap(Sp2).AlignItems(mygoui.Center).Children(func() {
-		if title != "" {
-			mygoui.Text(c, title).Font(FontUI).FontSize(FSBody).FontWeight(600).TextColor(tok.Text1).SingleLine()
-		}
-		if desc != "" && actions == nil {
+	mygoui.Row(c).FillWidth().MinHeight(24+Sp2).Padding(0, Sp1, Sp2, Sp1).Gap(Sp3).AlignItems(mygoui.Center).Children(func() {
+		if title != "" || desc != "" {
+			mygoui.Row(c).Grow(1).MinWidth(0).Gap(Sp2).AlignItems(mygoui.Baseline).Children(func() {
+				if title != "" {
+					mygoui.Text(c, title).Font(FontUI).FontSize(FSBody).FontWeight(600).TextColor(tok.Text1).SingleLine().Shrink(0)
+				}
+				if desc != "" {
+					mygoui.Text(c, desc).Font(FontUI).FontSize(FSCaption).FontWeight(400).TextColor(tok.Text3).SingleLine().MinWidth(0)
+				}
+			})
+		} else {
 			mygoui.Spacer(c)
-		}
-		if desc != "" {
-			mygoui.Text(c, desc).Font(FontUI).FontSize(FSCaption).FontWeight(400).TextColor(tok.Text3).SingleLine()
 		}
 		if actions != nil {
-			mygoui.Spacer(c)
 			mygoui.Row(c).AlignItems(mygoui.Center).Gap(Sp2).Shrink(0).Children(actions)
 		}
 	})
@@ -53,10 +55,9 @@ func SectionCard(c *mygoui.Context, tok *Tokens, key, title, desc string, action
 type RowOptions struct {
 	Key, Title, Desc, Error, Value, Label, Tooltip string
 	TitleExtra, DescExtra, Leading, Control        func()
-	DescMono, ValueMono                            bool
+	DescMono, ValueMono, LeadingAlignTop           bool
 	ValueColor                                     mygoui.Color
 	Clickable, Chevron, HideChevron, Disabled      bool
-	NoBorder                                       bool
 	OnClick                                        func()
 }
 
@@ -64,14 +65,19 @@ type RowOptions struct {
 func Row(c *mygoui.Context, tok *Tokens, opts RowOptions) mygoui.Element {
 	ctx := keyedCtx(c, opts.Key)
 	minH, padV := RowHeight1, Sp2
-	if opts.Desc != "" || opts.DescExtra != nil || opts.Error != "" {
+	hasDesc := opts.Desc != "" || opts.DescExtra != nil || opts.Error != ""
+	if hasDesc {
 		minH, padV = 52, Sp3
 	}
 	showChevron := (opts.Clickable || opts.Chevron) && !opts.HideChevron
 
 	buildContent := func(hovered bool) {
 		if opts.Leading != nil {
-			mygoui.Row(c).Shrink(0).AlignItems(mygoui.Center).Justify(mygoui.Center).Children(opts.Leading)
+			lead := mygoui.Row(c).Shrink(0).AlignItems(mygoui.Center).Justify(mygoui.Center)
+			if opts.LeadingAlignTop && hasDesc {
+				lead.Height(18).AlignSelf(mygoui.Start)
+			}
+			lead.Children(opts.Leading)
 		}
 		mygoui.Column(c).Grow(1).MinWidth(0).Gap(Sp1).Children(func() {
 			if opts.Title != "" || opts.TitleExtra != nil {
@@ -85,7 +91,7 @@ func Row(c *mygoui.Context, tok *Tokens, opts RowOptions) mygoui.Element {
 				})
 			}
 			if opts.Desc != "" {
-				t := mygoui.Text(c, opts.Desc).FillWidth().MinWidth(0).FontSize(FSFootnote).FontWeight(400).TextColor(tok.Text3).LineHeight(1.45)
+				t := mygoui.Text(c, opts.Desc).FillWidth().MinWidth(0).FontSize(FSFootnote).FontWeight(400).FontFeatures("tnum").TextColor(tok.Text3).LineHeight(1.45)
 				applyFont(t, opts.DescMono, opts.DescMono, FSCaption)
 			}
 			if opts.DescExtra != nil {

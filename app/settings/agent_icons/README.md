@@ -15,3 +15,7 @@ ui.Image to preserve SVG fills; pi/opencode retain original black marks.
 2026-11-21: switched traex back to monochrome trae.svg (currentColor, rendered
 with tok.Text1) from the same pinned 1.102.0 package because trae-color.svg's
 neon green #32F08C had harsh contrast on light surfaces.
+
+2026-12-09: added monochrome antigravity.svg (currentColor, rendered with
+tok.Text1) from the same pinned 1.102.0 package for Antigravity CLI rows
+(agentCLIIcon); Gemini App host positions continue using gemini-color.svg.

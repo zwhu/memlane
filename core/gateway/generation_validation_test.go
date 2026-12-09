@@ -578,3 +578,35 @@ echo '{"id":2,"result":{"data":[{"model":"model-b","supportedReasoningEfforts":[
 		t.Fatalf("persisted validation = %+v", record)
 	}
 }
+
+func TestAgentCompletionProfileAntigravityCustom(t *testing.T) {
+	home := t.TempDir()
+	agyConfig := filepath.Join(home, ".gemini", "config")
+	must(t, os.MkdirAll(agyConfig, 0o700))
+	exe := filepath.Join(home, "agy")
+	must(t, os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	discovery := agents.DiscoveryOptions{
+		Home:    home,
+		AppDirs: []string{},
+		LookPath: func(name string) (string, error) {
+			if name == "agy" {
+				return exe, nil
+			}
+			return "", os.ErrNotExist
+		},
+	}
+	p := domain.GenerationProfile{
+		Mode:            "agent_bridge",
+		BridgeKind:      agents.HostAntigravity,
+		Model:           "gemini-4-neon",
+		AgentModelMode:  "custom",
+		ReasoningEffort: "low",
+		Digest:          "digest-agy-custom",
+	}
+	active := AgentCompletionProfile(p, discovery, true)
+	if active.FollowAgentDefaults || active.Defaults == nil ||
+		active.Defaults.Model != "gemini-4-neon" || active.Defaults.Provider != "google" ||
+		active.Defaults.Source != agents.ExplicitModelSource || active.Defaults.ReasoningEffort != "low" {
+		t.Fatalf("AgentCompletionProfile custom antigravity = %+v (defaults=%+v)", active, active.Defaults)
+	}
+}

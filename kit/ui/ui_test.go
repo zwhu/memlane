@@ -310,11 +310,10 @@ func TestGroupedRowMultilineDescAndNoBorder(t *testing.T) {
 				GroupWrap(c, func() {
 					Group(c, tok, "提炼方式", "", nil, func() {
 						Row(c, tok, RowOptions{
-							Key:      "source-row",
-							Label:    "source-row",
-							Title:    "提炼来源",
-							Desc:     desc,
-							NoBorder: true,
+							Key:   "source-row",
+							Label: "source-row",
+							Title: "提炼来源",
+							Desc:  desc,
 							Control: func() {
 								Segmented(c, tok, "gen-src", "提炼来源", &selected, []string{"用本机 Agent CLI 提炼", "直接调用模型 API"}, nil)
 							},

@@ -109,7 +109,7 @@ func renderPreviewBlockers(c *ui.Context, tok *kitui.Tokens, details []controlpl
 
 func statusDotRow(c *ui.Context, tok *kitui.Tokens, key, title, desc, dot string, control func()) ui.Element {
 	return kitui.Row(c, tok, kitui.RowOptions{
-		Key: key, Title: title, Desc: desc, Leading: func() { kitui.StatusDot(c, tok, dot) }, Control: control,
+		Key: key, Title: title, Desc: desc, LeadingAlignTop: true, Leading: func() { kitui.StatusDot(c, tok, dot) }, Control: control,
 	})
 }
 

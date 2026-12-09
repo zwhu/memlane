@@ -1,9 +1,14 @@
 package bridge
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"errors"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -24,7 +29,7 @@ type ModelOption struct {
 // ListModelOptions uses only catalogue RPCs in a private workspace. Pi's set_model
 // switches the private RPC session so the host can enumerate that model's levels.
 func ListModelOptions(ctx context.Context, kind, executable, home string) (options []ModelOption, err error) {
-	if kind != agents.HostCodex && kind != agents.HostTraeX && kind != agents.HostPi {
+	if kind != agents.HostCodex && kind != agents.HostTraeX && kind != agents.HostPi && kind != agents.HostAntigravity {
 		return nil, fault("unsupported_generation_bridge", 400)
 	}
 	runtime, err := agents.CheckBridgeRuntime(kind, executable, home, agents.ModelDefaultsOptions{})
@@ -33,6 +38,9 @@ func ListModelOptions(ctx context.Context, kind, executable, home string) (optio
 	}
 	opts := ExecOptions{BridgeKind: kind, Executable: runtime.Executable, LauncherDir: runtime.LauncherDir, AuthHome: runtime.Home,
 		TempPrefix: "agent-catalog", ProcessingEnvKey: "AGENT_BRIDGE_PROCESSING_SESSION", Environ: os.Getenv, IdleTimeout: 10 * time.Second}
+	if kind == agents.HostAntigravity {
+		return listAntigravityModels(ctx, runtime, opts)
+	}
 	driver := catalogDriver
 	driver.kind = kind
 	driver.combinedFrameError = kind != agents.HostCodex
@@ -163,6 +171,140 @@ func listPiModels(ctx context.Context, p *rpc) ([]ModelOption, error) {
 			}
 		}
 		options = append(options, option)
+	}
+	return options, nil
+}
+
+func listAntigravityModels(ctx context.Context, runtime agents.BridgeRuntimeInfo, opts ExecOptions) (options []ModelOption, err error) {
+	parent := filepath.Dir(runtime.Home)
+	if filepath.Base(runtime.Home) != "config" || filepath.Base(parent) != ".gemini" {
+		return nil, fault("antigravity_auth_home_layout_unsupported", 409)
+	}
+	realHome := filepath.Dir(parent)
+	// The native client searches ancestors for project instructions.
+	opts.WorkspaceRoot = os.TempDir()
+	if !outsideGitWorkspace(opts.WorkspaceRoot) {
+		return nil, fault("catalog_workspace_unavailable", 503)
+	}
+	driver := catalogDriver
+	driver.kind = agents.HostAntigravity
+	w, err := driver.workspace(opts)
+	if err != nil {
+		return nil, err
+	}
+	defer w.close(&err)
+
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	clock := NewActivityClock(opts.IdleTimeout)
+
+	env := []string{"HOME=" + realHome, "TMPDIR=" + w.root, "PATH=" + buildChildPath(opts)}
+	for _, key := range forwardedEnv {
+		if value := opts.Environ(key); value != "" {
+			env = append(env, key+"="+value)
+		}
+	}
+	env = append(env, "MEMLANE_PROCESSING_SESSION=1")
+
+	cmd := exec.Command(opts.Executable, "--output-format", "json", "models")
+	cmd.Dir, cmd.Env = w.task, env
+	p, startErr := startIsolatedProcess(ctx, cmd, clock, true)
+	if startErr != nil {
+		if budgetErr := preflightFailure(ctx, clock, agents.HostAntigravity); budgetErr != nil {
+			return nil, budgetErr
+		}
+		return nil, fault("antigravity_process_unavailable", 503)
+	}
+	t := &transport{process: p, kind: agents.HostAntigravity, lineLimit: driver.lineLimit, totalLimit: driver.totalLimit}
+	w.transport = t
+	_ = p.Stdin.Close()
+
+	var stdout bytes.Buffer
+	for {
+		line, readErr := t.frame(ctx, clock)
+		if len(line) > 0 {
+			stdout.Write(line)
+		}
+		switch {
+		case errors.Is(readErr, io.EOF):
+			if waitErr := waitForDone(ctx, clock, p.done); waitErr != nil {
+				return nil, t.failure(waitErr)
+			}
+			if p.waitErr != nil {
+				return nil, t.fault("antigravity_process_failed")
+			}
+			return parseAntigravityModels(stdout.Bytes())
+		case readErr == errTotalLimit || errors.Is(readErr, errLineLimit):
+			return nil, t.fault("antigravity_output_limit")
+		case readErr != nil:
+			return nil, t.failure(readErr)
+		}
+	}
+}
+
+func parseAntigravityModels(raw []byte) ([]ModelOption, error) {
+	var doc map[string]any
+	if err := decode(bytes.TrimSpace(raw), &doc); err != nil || doc == nil {
+		return nil, fault("catalog_invalid_response")
+	}
+	if status := text(doc["status"]); status != "" && status != "SUCCESS" {
+		return nil, fault("catalog_invalid_response")
+	}
+	command := object(doc["command"])
+	data := object(command["data"])
+	rows, ok := data["models"].([]any)
+	if !ok {
+		return nil, fault("catalog_invalid_response")
+	}
+	options := []ModelOption{}
+	indexByModel := map[string]int{}
+	for _, row := range rows {
+		m := object(row)
+		id := catalogText(m["id"])
+		if id == "" {
+			continue
+		}
+		label := catalogText(m["label"])
+		idBase, idEffort := agents.SplitAntigravityIDEffort(id)
+		labelBase, labelEffort := agents.SplitAntigravityLabelEffort(label)
+		if idEffort != "" && labelEffort == idEffort && optionIdentifier.MatchString(idEffort) {
+			display := cmp.Or(labelBase, idBase)
+			idx, exists := indexByModel[idBase]
+			if !exists {
+				idx = len(options)
+				indexByModel[idBase] = idx
+				options = append(options, ModelOption{
+					Model:                  idBase,
+					DisplayName:            display,
+					ReasoningEfforts:       []string{idEffort},
+					DefaultReasoningEffort: idEffort,
+				})
+				continue
+			}
+			if options[idx].DefaultReasoningEffort == "" {
+				options[idx].DefaultReasoningEffort = idEffort
+			}
+			if !slices.Contains(options[idx].ReasoningEfforts, idEffort) {
+				options[idx].ReasoningEfforts = append(options[idx].ReasoningEfforts, idEffort)
+			}
+			continue
+		}
+		if _, exists := indexByModel[id]; exists {
+			continue
+		}
+		indexByModel[id] = len(options)
+		options = append(options, ModelOption{
+			Model:            id,
+			DisplayName:      cmp.Or(label, id),
+			ReasoningEfforts: []string{},
+		})
+	}
+	for i := range options {
+		slices.SortStableFunc(options[i].ReasoningEfforts, func(a, b string) int {
+			ra, _ := agents.AntigravityEffortRank(a)
+			rb, _ := agents.AntigravityEffortRank(b)
+			return cmp.Compare(ra, rb)
+		})
 	}
 	return options, nil
 }

@@ -141,7 +141,11 @@ func (a *App) overviewNavigation(c *ui.Context) {
 			}
 			kitui.ButtonPress(entry, 0.98)
 			entry.Children(func() {
-				ui.Icon(c, kitui.IconSettings).FontSize(16).TextColor(icoCol)
+				ico := tok.SidebarSettings
+				if on {
+					ico = tok.SolidSettings
+				}
+				ui.Icon(c, ico).FontSize(16).TextColor(icoCol)
 				ui.Text(c, "设置").Font(fontUI).FontSize(fsBody).FontWeight(weight).TextColor(txtCol)
 			}).OnClick(func() { a.settingsOrigin, a.access.OpenProject = nil, ""; a.navigate("设置", 0) })
 		}).Height(40).Shrink(0).Padding(0, sp2)

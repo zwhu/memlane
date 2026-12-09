@@ -529,7 +529,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 		}
 		title, desc, tone := q.autoCaptureStatus(p)
 		statusDotRow(c, tok, "proj-capture-status-"+p.ID, title, desc, tone, func() {
-			kitui.Switch(c, tok, "proj-autosave-"+p.ID, &enabled, "自动采集", func() { a.changeProjectAutoCapture(q, p, enabled) }).Label("自动采集").Disabled(a.queueActionDisabled(q.AutoCaptureBusy))
+			kitui.Switch(c, tok, "proj-autosave-"+p.ID, &enabled, "", func() { a.changeProjectAutoCapture(q, p, enabled) }).Label("自动采集").Disabled(a.queueActionDisabled(q.AutoCaptureBusy))
 			kitui.SmallButton(c, tok, "刷新", kitui.IconRefresh, func() { a.LoadProjectQueue(q, p) }).Disabled(q.Loading || a.access.Busy)
 		})
 		if filteredCount > 0 || len(filtered) > 0 {
@@ -574,7 +574,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			ui.Column(c.Key("proj-inbox-failure-item-" + p.ID)).FillWidth().Gap(0).Children(func() {
 				kitui.Row(c, tok, kitui.RowOptions{
 					Key: "proj-inbox-failure-" + p.ID, Title: ternary(q.InboxFailed > 0, fmt.Sprintf("采集队列有 %d 项失败", q.InboxFailed), "最近采集失败"),
-					Error: q.InboxRetryError, Leading: func() { kitui.StatusDot(c, tok, "fail") },
+					Error: q.InboxRetryError, LeadingAlignTop: true, Leading: func() { kitui.StatusDot(c, tok, "fail") },
 					DescExtra: func() { kitui.Text(c, tok, desc, kitui.RoleBody).FillWidth().MinWidth(0) },
 					Control: func() {
 						if len(q.RecentFailures) > 0 && q.RecentFailures[0].ErrorCode == "codex_model_unavailable" {
@@ -607,7 +607,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "proj-extract-unconfirmed-" + p.ID, Title: fmt.Sprintf("有 %d 条消息的提炼结果未确认", r.Count),
 				DescExtra: func() { kitui.Text(c, tok, desc, kitui.RoleBody).FillWidth().MinWidth(0) }, Error: q.ExtractionDismissError,
-				Leading: func() { kitui.StatusDot(c, tok, "warn") },
+				LeadingAlignTop: true, Leading: func() { kitui.StatusDot(c, tok, "warn") },
 				Control: func() {
 					kitui.SmallButton(c, tok, "忽略本次提醒", nil, func() { a.runProjectInboxAction(q, p, true, r.Fingerprint) }).Disabled(retryDisabled)
 				},
@@ -623,7 +623,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			}
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "proj-catalog-publish-failed-" + p.ID, Title: "记忆已保存，列表更新失败", Desc: desc, Error: q.InboxRetryError,
-				Leading: func() { kitui.StatusDot(c, tok, "warn") },
+				LeadingAlignTop: true, Leading: func() { kitui.StatusDot(c, tok, "warn") },
 				Control: func() {
 					kitui.SmallPrimaryButton(c, tok, "重试更新列表", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled)
 				},
@@ -634,7 +634,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 		}
 		for _, message := range []string{q.DocumentError, q.AutoCaptureError} {
 			if message != "" {
-				kitui.Text(c, tok, message, kitui.RoleMeta).TextColor(tok.Danger)
+				paddedMetaRow(c, tok, message, tok.Danger)
 			}
 		}
 		if !q.Loaded && !failed && !publishPending && !publishFailed && q.InboxPending == 0 && q.InboxProcessing == 0 {

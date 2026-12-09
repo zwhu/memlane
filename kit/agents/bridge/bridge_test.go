@@ -252,6 +252,84 @@ func TestPiAndAntigravityProtocol(t *testing.T) {
 	}
 }
 
+func TestAntigravityEffortFlagsAndInitValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		scenario string
+		model    string
+		source   string
+		effort   string
+		wantCode string
+	}{
+		{
+			name:     "custom with explicit effort matches resolved variant",
+			scenario: "custom-effort-resolved",
+			model:    "gemini-4-neon",
+			source:   agents.ExplicitModelSource,
+			effort:   "low",
+		},
+		{
+			name:     "custom with default effort omits --effort and matches default variant",
+			scenario: "custom-default-effort-resolved",
+			model:    "gemini-4-neon",
+			source:   agents.ExplicitModelSource,
+			effort:   "",
+		},
+		{
+			name:     "follow mode omits --effort even when ReasoningEffort is parsed from display name",
+			scenario: "require-no-effort",
+			model:    "Gemini 4 Neon (XHigh)",
+			source:   "agent_config",
+			effort:   "xhigh",
+		},
+		{
+			name:     "custom rejects wrong effort variant",
+			scenario: "custom-wrong-effort",
+			model:    "gemini-4-neon",
+			source:   agents.ExplicitModelSource,
+			effort:   "low",
+			wantCode: "antigravity_model_or_context_changed",
+		},
+		{
+			name:     "custom rejects cross-family switch",
+			scenario: "custom-wrong-family",
+			model:    "gemini-4-neon",
+			source:   agents.ExplicitModelSource,
+			effort:   "low",
+			wantCode: "antigravity_model_or_context_changed",
+		},
+		{
+			name:     "custom rejects non-effort suffix variant",
+			scenario: "custom-invalid-suffix",
+			model:    "gemini-4-neon",
+			source:   agents.ExplicitModelSource,
+			effort:   "",
+			wantCode: "antigravity_model_or_context_changed",
+		},
+		{
+			name:     "follow mode rejects silent effort change on variant model id",
+			scenario: "follow-variant-switched",
+			model:    "gemini-4-neon-xhigh",
+			source:   "agent_config",
+			effort:   "xhigh",
+			wantCode: "antigravity_model_or_context_changed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, _ := cliOptions(t, "antigravity", tc.scenario)
+			opts.Model = tc.model
+			opts.Defaults = &agents.ModelDefaults{
+				Model:           tc.model,
+				Provider:        "google",
+				Source:          tc.source,
+				ReasoningEffort: tc.effort,
+			}
+			result, err := Execute(t.Context(), opts, testRequest(t, tc.model, "", "sample", true, false))
+			requireCompletion(t, result, err, tc.wantCode, true)
+		})
+	}
+}
+
 func TestCancellationReapsProcessGroup(t *testing.T) {
 	for _, kind := range []string{"codex", "traex", "pi", "antigravity"} {
 		t.Run(kind, func(t *testing.T) {
@@ -716,7 +794,35 @@ func (h cliHarness) agy() {
 	cliRequire(err == nil && decode(raw, &schema) == nil)
 	cwd, err := os.Getwd()
 	cliRequire(err == nil)
-	init := map[string]any{"tools": []any{}, "model": "model-1", "agent": h.hasArg("--agent"), "cwd": cwd, "json_schema": schema}
+	reqModel := h.hasArg("--model")
+	reqEffort := h.hasArg("--effort")
+	initModel := reqModel
+	if initModel == "" {
+		initModel = "model-1"
+	}
+	switch h.scenario {
+	case "require-no-effort":
+		cliRequire(reqEffort == "")
+	case "custom-effort-resolved":
+		cliRequire(reqModel == "gemini-4-neon" && reqEffort == "low")
+		initModel = "gemini-4-neon-low"
+	case "custom-default-effort-resolved":
+		cliRequire(reqModel == "gemini-4-neon" && reqEffort == "")
+		initModel = "gemini-4-neon-high"
+	case "custom-wrong-effort":
+		cliRequire(reqModel == "gemini-4-neon" && reqEffort == "low")
+		initModel = "gemini-4-neon-high"
+	case "custom-wrong-family":
+		cliRequire(reqModel == "gemini-4-neon" && reqEffort == "low")
+		initModel = "gemini-4-carbon-low"
+	case "custom-invalid-suffix":
+		cliRequire(reqModel == "gemini-4-neon" && reqEffort == "")
+		initModel = "gemini-4-neon-unknown"
+	case "follow-variant-switched":
+		cliRequire(reqEffort == "")
+		initModel = "gemini-4-neon-low"
+	}
+	init := map[string]any{"tools": []any{}, "model": initModel, "agent": h.hasArg("--agent"), "cwd": cwd, "json_schema": schema}
 	if reason := map[string]string{"auth": "authentication failed", "location": "not currently available in your location"}[h.scenario]; reason != "" {
 		cliEmit(map[string]any{"event": "result", "result": map[string]any{"status": "ERROR", "error": reason + ": Bearer secret"}})
 		return
@@ -730,7 +836,7 @@ func (h cliHarness) agy() {
 		init[bad.field] = bad.value
 	}
 	cliEmit(map[string]any{"event": "init", "conversation_id": "conversation", "init": init})
-	if strings.HasSuffix(h.scenario, "-init") {
+	if strings.HasSuffix(h.scenario, "-init") || h.scenario == "custom-wrong-effort" || h.scenario == "custom-wrong-family" || h.scenario == "custom-invalid-suffix" || h.scenario == "follow-variant-switched" {
 		return
 	}
 	h.expect("event", "user")

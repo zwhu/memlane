@@ -390,7 +390,7 @@ func TestOnboardingStepTwoCustomAgentModelSyncsToVerifyAndActivate(t *testing.T)
 	a.integrations.AgentModelPicker.selectModel(1)
 	a.integrations.AgentModelPicker.Draft.ReasoningEffort = "low"
 	tt.Frame()
-	require(t, tt.HasText("gpt-6.2-mini / low"), tt.Texts())
+	require(t, tt.HasText("gpt-6.2-mini · low"), tt.Texts())
 
 	clickProjectUI(t, tt, "验证并启用")
 	for i := 0; i < 3; i++ {

@@ -3,10 +3,13 @@ package settings
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
+
+const serviceCopiedNoticeDuration = 2500 * time.Millisecond
 
 type ServiceComponentView struct {
 	ID, Name, DotState, StatusText string
@@ -131,7 +134,11 @@ func (a *Controller) ServiceChannelComponent() ServiceComponentView {
 			"bridge_profile_mismatch": "未读取到 CLI 默认模型，请检查登录与配置", "generation_bridge_changed_revalidate": "CLI 配置已变更，请重新检查",
 		}[m.CompletionErrorCode], "连接状态待核对")}
 	}
-	return a.makeServiceComponent("channel", "Agent 模型代理", dot, status, ternary(m.CompletionStatus != "未配置", completionURL, ""), m.HasCompletionLatency, m.CompletionLatencyMs, compact, nil)
+	rawURL := ternary(m.CompletionStatus != "未配置", completionURL, "")
+	if a.config.ProjectControl != nil && rawURL != "" && SanitizedMonitorURL(rawURL) == SanitizedMonitorURL(a.config.ProjectControl.URL) {
+		rawURL = ""
+	}
+	return a.makeServiceComponent("channel", "Agent 模型代理", dot, status, rawURL, m.HasCompletionLatency, m.CompletionLatencyMs, compact, nil)
 }
 
 func (a *Controller) ServiceComponents() []ServiceComponentView {
@@ -160,54 +167,68 @@ func (a *Controller) ViewServiceOverview(c *ui.Context) {
 		}
 		for _, row := range a.ServiceComponents() {
 			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "svc-row-" + row.ID, Leading: func() { kitui.StatusDot(c, tok, row.DotState) },
-				Title: row.Name, Desc: row.DetailMetrics, DescMono: true, Value: row.StatusText, ValueColor: row.StatusColor,
+				Key: "svc-row-" + row.ID, LeadingAlignTop: true, Leading: func() { kitui.StatusDot(c, tok, row.DotState) },
+				Title: row.Name, Desc: row.DetailMetrics, Value: row.StatusText, ValueColor: row.StatusColor,
 			})
 		}
 		a.serviceMonitorAlerts(c)
 	})
+	if m.CopiedNotice != "" && !m.CopiedAt.IsZero() {
+		if elapsed := c.Now().Sub(m.CopiedAt); elapsed < serviceCopiedNoticeDuration {
+			c.After(serviceCopiedNoticeDuration - elapsed)
+		} else {
+			m.CopiedNotice, m.CopiedAt = "", time.Time{}
+		}
+	}
 	expanded, logCount := m.Expanded || m.State == "degraded" || m.State == "exited", 0
 	if m.Snapshot != nil {
 		logCount = len(m.Snapshot.LogTail)
 	}
 	kitui.Group(c, tok, "诊断", firstNonEmptyText(m.CopiedNotice, "日志默认收起，已脱敏"), func() {
-		kitui.SmallButton(c, tok, "复制诊断", kitui.IconCopy, func() { c.WriteClipboard(a.ServiceDiagnosticText()); m.CopiedNotice = "已复制诊断信息" }).Label("复制服务诊断")
+		kitui.SmallButton(c, tok, "复制诊断", kitui.IconCopy, func() {
+			c.WriteClipboard(a.ServiceDiagnosticText())
+			m.CopiedNotice, m.CopiedAt = "已复制诊断信息", c.Now()
+		}).Label("复制服务诊断")
 	}, func() {
-		kitui.Row(c, tok, kitui.RowOptions{
-			Key: "svc-diag-toggle", Title: "服务日志与诊断信息", Clickable: true, HideChevron: true,
-			Desc: fmt.Sprintf("最近 %d 条记录 · 点击%s详情", logCount, ternary(expanded, "收起", "展开")),
-			Control: func() {
-				ui.Icon(c, ternary(expanded, kitui.IconDown, kitui.IconChev)).FontSize(14).TextColor(tok.Text3).Shrink(0)
-			},
-			OnClick: func() {
-				m.Expanded = !m.Expanded
-				if m.Expanded {
-					a.RefreshServiceMonitor()
-				}
-			},
-		})
-		if !expanded {
-			return
-		}
-		ui.Column(c.Key("svc-diag-panel")).FillWidth().Padding(0, kitui.Sp4, kitui.Sp4, kitui.Sp4).Gap(kitui.Sp2).Children(func() {
-			if m.LastError != "" && m.State != "ready" {
-				kitui.Text(c, tok, "最近技术错误："+m.LastError, kitui.RoleMeta).LineHeight(1.5)
-			}
-			if m.Snapshot == nil || len(m.Snapshot.LogTail) == 0 {
-				kitui.Text(c, tok, "暂无服务日志记录。", kitui.RoleMeta)
+		ui.Column(c.Key("svc-diag-item")).FillWidth().Gap(0).Children(func() {
+			kitui.Row(c, tok, kitui.RowOptions{
+				Key: "svc-diag-toggle", Title: "服务日志与诊断信息", Clickable: true, HideChevron: true,
+				Desc: fmt.Sprintf("最近 %d 条记录 · 点击%s详情", logCount, ternary(expanded, "收起", "展开")),
+				Control: func() {
+					ui.Icon(c, ternary(expanded, kitui.IconDown, kitui.IconChev)).FontSize(14).TextColor(tok.Text3).Shrink(0)
+				},
+				OnClick: func() {
+					m.Expanded = !m.Expanded
+					if m.Expanded {
+						a.RefreshServiceMonitor()
+					}
+				},
+			})
+			if !expanded {
 				return
 			}
-			kitui.Text(c, tok, "最近服务日志（已脱敏）：", kitui.RoleMeta)
-			var lines []string
-			for _, line := range m.Snapshot.LogTail[max(0, len(m.Snapshot.LogTail)-8):] {
-				if cleaned := strings.TrimSpace(line); cleaned != "" {
-					lines = append(lines, cleaned)
-				}
-			}
-			if len(lines) > 0 {
-				ui.Text(c, strings.Join(lines, "\n")).FillWidth().Padding(kitui.Sp3).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.Radius).
-					Font(kitui.FontMono).FontSize(kitui.FSCaption).FontFeatures("tnum").TextColor(tok.Text2).LineHeight(1.55)
-			}
+			ui.Column(c.Key("svc-diag-panel")).FillWidth().Padding(0, kitui.Sp4, kitui.Sp4, kitui.Sp4).Children(func() {
+				ui.Column(c).FillWidth().Padding(kitui.Sp3).Gap(kitui.Sp2).Background(tok.Bg).Border(1, tok.Border).Radius(kitui.RadiusCard).Children(func() {
+					if m.LastError != "" && m.State != "ready" {
+						kitui.Text(c, tok, "最近技术错误："+m.LastError, kitui.RoleMeta).LineHeight(1.5)
+					}
+					if m.Snapshot == nil || len(m.Snapshot.LogTail) == 0 {
+						kitui.Text(c, tok, "暂无服务日志记录。", kitui.RoleMeta)
+						return
+					}
+					kitui.Text(c, tok, "最近服务日志（已脱敏）：", kitui.RoleMeta)
+					var lines []string
+					for _, line := range m.Snapshot.LogTail[max(0, len(m.Snapshot.LogTail)-8):] {
+						if cleaned := strings.TrimSpace(line); cleaned != "" {
+							lines = append(lines, cleaned)
+						}
+					}
+					if len(lines) > 0 {
+						ui.Text(c, strings.Join(lines, "\n")).FillWidth().
+							Font(kitui.FontMono).FontSize(kitui.FSCaption).FontFeatures("tnum").TextColor(tok.Text2).LineHeight(1.55)
+					}
+				})
+			})
 		})
 	})
 }

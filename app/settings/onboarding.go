@@ -1359,7 +1359,7 @@ func (a *Controller) onboardingAgentCLISection(c *ui.Context, tok *kitui.Tokens,
 					}
 					row.Children(func() {
 						ui.Box(c).Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-							agentLogo(tok, c, agentBrandIcon(it.Icon), 20)
+							agentLogo(tok, c, agentCLIIcon(it.Icon), 20)
 						})
 						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 							ui.Text(c, it.Title).Font(kitui.FontUI).FontSize(kitui.FSBody).FontWeight(500).TextColor(tok.Text1).SingleLine()
