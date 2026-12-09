@@ -69,7 +69,7 @@ xattr -dr com.apple.quarantine /Applications/Memlane.app
 - **TraeX**
 - **TRAE CN** 使用经过校验的 4 事件 `hooks.json` 配置（`SessionStart`、`UserPromptSubmit`、`PostToolUse`、`Stop`）。从 `beta.2` 升级时，可用**「一键修复 TRAE Hooks」**迁移旧版 6 事件配置。接入或迁移后，用 `⌘Q` 完全退出 TRAE CN 并重新打开，在 **「设置 → Hooks → 全局开关」**确认已开启。
 
-接入前支持查看具体修改范围预览；原生记忆引擎、接入网关与 Agent 模型代理状态可在顶部菜单栏图标及**「设置 › 服务」**查看。若在**「设置 › 服务 › 版本与更新」**点击**「检查更新」**，会按需向 GitHub Releases 查询新版本（含内测预发布版本）并提供安全跳转链接。
+接入前支持查看具体修改范围预览；原生记忆引擎、接入网关与 Agent 模型代理状态可在顶部菜单栏图标及**「设置 › 服务」**查看。若在**「设置 › 通用 › 版本与更新」**点击**「检查更新」**，会按需向 GitHub Releases 查询新版本（含内测预发布版本）并提供安全跳转链接。
 
 ## 6. 内测已知限制
 
