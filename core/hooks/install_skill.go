@@ -22,7 +22,12 @@ const (
 // in place and UninstallHostSkill removes them cleanly while still protecting
 // user-modified copies.
 var memlaneRecallSkillLegacyDigests = []string{
-	"e2d27390ff892ffac94474b57693e0940449ae8f775b5c09db7f7254bd7b85bf", // v3 (v0.1.0-beta.3)
+	"e2d27390ff892ffac94474b57693e0940449ae8f775b5c09db7f7254bd7b85bf", // v3 (49b13bf2, v0.1.0-beta.3)
+	"dd19afa03d8b1193218f923d681e8a251bd60f74fa0ffb852ef796041538001e", // v3 (3237c694)
+	"beb3874922286244b6c617bdb40fdee9cfb746b5d7a10646a2e4f3ff3ab81ee7", // v3 (83960a6e / 24bfb792)
+	"d76393e11474f65294909eac9f01bcedd8e4fea08920d47611ec480780ae6902", // v2 (pre-v30 daily release)
+	"09ff06575c2e83b53d289bd5a5ea663a79fcc7c1883672cf8ca10f1c5abbdd2d", // v1 (bf1f79bf)
+	"618db4852583297343559125734ca759958f0670702866356aba34ad98c5fb1b", // unversioned (f5ebb224)
 }
 
 func isOfficialMemlaneRecallSkill(content []byte) bool {
