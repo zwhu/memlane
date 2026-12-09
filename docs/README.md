@@ -72,7 +72,7 @@
 
 ## 6. 图表与参考截图 (`images/`)
 
-- [memlane-architecture-20261126.svg](images/memlane-architecture-20261126.svg)：系统架构与五条动态数据流全景图（Wave 0–4 收口版）
+- [memlane-architecture-20261209.svg](images/memlane-architecture-20261209.svg)：系统架构与五条动态数据流全景图（纯 Go 单二进制、内嵌原生引擎与 Unified v31 单库版）
 - [visual-v4-20261120/](images/visual-v4-20261120/)：V4 原型浅色/深色关键界面参考截图
 - [memlane-gatekeeper-open-anyway-20261123.jpg](images/memlane-gatekeeper-open-anyway-20261123.jpg)：macOS Gatekeeper 首次放行操作示意
 

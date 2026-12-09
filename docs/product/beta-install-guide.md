@@ -24,9 +24,9 @@
 xattr -dr com.apple.quarantine /Applications/Memlane.app
 ```
 
-## 4. 当前开发版首次启动
+## 4. 首次启动
 
-打开 Memlane 后按向导启动本地服务。新装初始化 `~/.memlane/library-native/memlane.sqlite3`（Unified Schema v30 统一单库），健康的既有原生库按运行配置复用。历史 `~/.memlane/library`、带 Cognee 标记的历史库及非 v30 旧库保留作只读数据，原生启动拒绝直接打开。网关与原生引擎就绪后，通过两步向导配置记忆提炼与接入 AI 工具，或先进入总览。
+打开 Memlane 后按向导启动本地服务。新装初始化 `~/.memlane/library-native/memlane.sqlite3`（Unified Schema v31 统一单库），健康的既有原生库按运行配置复用（打开 v30 单库时自动原子无损升级至 v31）。历史 `~/.memlane/library`、带 Cognee 标记的历史库及 `<v30` 旧库保留作只读数据，原生启动拒绝直接打开。网关与原生引擎就绪后，通过两步向导配置记忆提炼与接入 AI 工具，或先进入总览。
 
 - **连接 Agent**。选择需要采集的宿主。已有正确 Hook 可直接复用。若宿主提示信任 Hook 或开启新会话，按提示操作，收到采集回执后即可确认连接。
 - **配置记忆提炼**。本机 Agent 使用当前账号的额度；远程 API 可能计费；本机 Ollama 使用本机算力。验证所选模型成功后再启用，也可选择「稍后配置，先进入 Memlane」。
@@ -93,7 +93,7 @@ xattr -dr com.apple.quarantine /Applications/Memlane.app
 
 ### 7.2 预览保留的库和宿主配置
 
-用正在使用的 Memlane 程序查看卸载预览。当前开发版输出会列出受影响的宿主配置和保留的个人记忆库。通过自定义配置启动时，在同一命令附加 `--config` 和原配置的绝对路径。
+用正在使用的 Memlane 程序查看卸载预览。命令输出会列出受影响的宿主配置和保留的个人记忆库。通过自定义配置启动时，在同一命令附加 `--config` 和原配置的绝对路径。
 
 ```sh
 /Applications/Memlane.app/Contents/MacOS/Memlane setup uninstall --dry-run --json

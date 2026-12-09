@@ -59,7 +59,7 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 ## 工作原理
 
-![Memlane 系统架构](docs/images/memlane-architecture-20261126.svg)
+![Memlane 系统架构](docs/images/memlane-architecture-20261209.svg)
 
 - **单一 Go 二进制（`cmd/memlane`）**：统一承载 `app`（基于 [MyGo](https://github.com/egoist/mygo) 的原生 macOS 桌面端，只通过本地回环接口读取数据、不缓存正文副本）、`daemon`（本地接入网关、Agent 模型代理与进程守护）、`hook`（宿主事件无状态转发）、`mcp`（stdio MCP 桥接）、`setup`（自举诊断 CLI）与 `dev`（本地开发运维），底层按零业务通用底座（`kit/*`）、领域与网关（`core/*`）、桌面根包与无环子包（`app/`）分层隔离。
 - **方案 C 宿主接入**：核心宿主统一经 `memlane hook` 转发事件（`pi` 保留极薄无状态扩展 `core/hooks/assets/pi/`），长尾宿主接入网关原生标准 `/mcp`；项目 ACL、两层流转（`Capture → Memory`）与召回合并 100% 收归 Go 网关。

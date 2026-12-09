@@ -242,7 +242,7 @@ func validateComponentLocation(componentRoot, protectedStore string) error {
 
 func NativeEnginePlan(storeRoot string, status Status, reason string) Plan {
 	return Plan{Items: []Item{{
-		Requirement: Requirement{ID: "native-engine", Name: "Memlane 原生记忆引擎", Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎", Version: DefaultVersion},
+		Requirement: Requirement{ID: "native-engine", Name: "Memlane 原生记忆引擎", Purpose: "内置 Go SQLite + FTS5 检索引擎", Version: DefaultVersion},
 		Observation: Observation{Status: status, Version: DefaultVersion, Path: strings.TrimSpace(storeRoot), Reason: strings.TrimSpace(reason)},
 	}}}
 }

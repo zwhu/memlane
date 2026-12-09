@@ -62,7 +62,7 @@ See the [beta installation guide](docs/product/beta-install-guide.md) (Chinese) 
 
 ## How it works
 
-![Memlane architecture](docs/images/memlane-architecture-20261126.svg)
+![Memlane architecture](docs/images/memlane-architecture-20261209.svg)
 
 - **Single Go binary (`cmd/memlane`)** — unifies `app` (native macOS client built with [MyGo](https://github.com/egoist/mygo), reading exclusively over loopback APIs with no local body cache), `daemon` (loopback access gateway, agent model bridge, and process supervisor), `hook` (stateless host event forwarder), `mcp` (stdio MCP bridge), `setup` (zero-skill Setup CLI), and `dev` (local dev lifecycle), structured cleanly into business-free `kit/*`, domain/gateway `core/*`, and desktop UI `app/`.
 - **Option C host integration** — core hosts forward events via `memlane hook` (`pi` keeps a thin stateless extension under `core/hooks/assets/pi/`), and long-tail hosts connect via the gateway's native `/mcp` endpoint; project ACLs, the 2-layer `Capture → Memory` pipeline, and recall merging all live in the Go gateway.

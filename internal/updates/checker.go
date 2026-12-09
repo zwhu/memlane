@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	AppVersion            = "0.1.0-beta.2"
+	AppVersion            = "0.1.0-beta.3"
 	DefaultReleasesAPIURL = "https://api.github.com/repos/zwhu/memlane/releases?per_page=10"
 	ReleasesPagePrefix    = "https://github.com/zwhu/memlane/releases/"
 	ReleasesIndexURL      = "https://github.com/zwhu/memlane/releases"
