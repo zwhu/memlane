@@ -91,8 +91,8 @@ func describeBridgeFailureCode(code string, hasReceipt bool) (inboxFailureDescri
 	case "traex_tools_not_isolated":
 		return inboxFailureDescription{
 			code:       code,
-			summary:    "当前 TRAE 版本的工具隔离尚未验证",
-			nextAction: "已验证 TRAE CLI 0.217.0。可改用已验证版本或选择其他已验证的提炼方式后重试。",
+			summary:    "当前 TRAE CLI 缺少必需的工具隔离参数",
+			nextAction: "请更新 TRAE CLI 至支持工具隔离参数的版本，或改用其他提炼方式后重试。",
 		}, true
 	case "codex_context_exceeded", "pi_context_exceeded":
 		return inboxFailureDescription{

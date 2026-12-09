@@ -599,6 +599,7 @@ var (
 	generationPhaseLabels = map[string]string{
 		"queued": "正在等待执行", "prepare": "正在准备验证环境", "bridge_start": "正在启动 Agent 模型代理",
 		"process_spawn": "正在启动验证进程", "probe": "正在向模型发送真实验证", "cleanup": "正在清理验证进程",
+		"plain": "基础对话校验", "schema": "结构化输出校验", "quality": "提炼质量校验",
 	}
 	validationDiagnosticCodes = map[string]string{
 		"dns_resolution_failed": "DNS 解析失败", "connection_refused": "连接被拒绝", "connection_error": "连接异常",
@@ -636,10 +637,17 @@ func generationValidationDiagnosticLine(v GenerationValidation) string {
 	if label := validationDiagnosticCodes[v.DiagnosticCode]; label != "" && !slices.Contains(parts, label) {
 		parts = append(parts, label)
 	}
-	if v.BridgeErrorCode == "pi_authentication_required" {
-		parts = append(parts, "Pi 需要登录")
-	} else if label := strings.TrimSuffix(generationValidationMessages[v.BridgeErrorCode], "。"); label != "" {
-		parts = append(parts, label)
+	if v.BridgeErrorCode != "" && v.BridgeErrorCode != v.ErrorCode {
+		if v.BridgeErrorCode == "pi_authentication_required" {
+			parts = append(parts, "Pi 需要登录")
+		} else if label := strings.TrimSuffix(generationValidationMessages[v.BridgeErrorCode], "。"); label != "" {
+			parts = append(parts, label)
+		}
+	}
+	if code := firstNonEmptyText(v.BridgeErrorCode, v.ErrorCode); code != "" {
+		if _, known := generationValidationMessages[code]; known {
+			parts = append(parts, "错误码："+code)
+		}
 	}
 	if v.ProcessExitCode != nil && *v.ProcessExitCode != 0 {
 		parts = append(parts, fmt.Sprintf("验证进程退出码 %d", *v.ProcessExitCode))

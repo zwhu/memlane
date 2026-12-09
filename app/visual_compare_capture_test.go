@@ -401,7 +401,7 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		clickProjectUI(t, ttFull, "为提炼单独选择")
 		save("settings-generation-antigravity-picker", ttFull, dark)
 
-		clickProjectUI(t, ttFull, "直接调用模型 API")
+		clickProjectUI(t, ttFull, "模型 API")
 		intFull.Generation.Active = &settings.GenerationRef{ID: "current-api", Revision: 1}
 		ttFull.Frame()
 		clickProjectUI(t, ttFull, "选择模型：candidate-api")

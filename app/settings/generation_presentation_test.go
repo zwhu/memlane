@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -132,7 +133,7 @@ func TestProcessingSourcesDoNotEnableWhileConfiguring(t *testing.T) {
 			a.globalToolEvidenceSettings(c)
 		})
 	}, 1200, 820)
-	clickProjectUI(t, tt, "直接调用模型 API")
+	clickProjectUI(t, tt, "模型 API")
 	require(t, a.integrations.Generation.Active == active && a.integrations.DraftMode == "provider", "source switch changed active runtime")
 	clickProjectUI(t, tt, "配置模型：provider")
 	require(t, tt.HasText("供应商协议"), "provider dialog did not open")
@@ -166,7 +167,10 @@ func TestProcessingAgentChoiceShowsAvailabilityAndValidationSeparately(t *testin
 	requiref(t, !(tt.HasText("未验证") || tt.HasText("已验证") || tt.HasText("验证（会消耗额度）")), "regular Settings Agent CLI list should not clutter with validation badges: %v", tt.Texts())
 	clickProjectUI(t, tt, "配置模型：agent-pi")
 	requiref(t, !(a.integrations.BridgeKind != "pi" || !tt.HasText("验证并启用") || a.integrations.Generation.Active != nil), "locally detected Agent did not open its candidate editor: bridge=%q texts=%v", a.integrations.BridgeKind, tt.Texts())
-	clickProjectUI(t, tt, "配置模型：agent-traex")
+	if _, hasTraexToggle := tt.Find("配置模型：agent-traex"); hasTraexToggle {
+		t.Fatalf("unavailable CLI should not render expand toggle")
+	}
+	clickProjectUI(t, tt, "TRAE CLI")
 	require(t, a.integrations.BridgeKind == "pi", "unavailable CLI could be selected")
 	clickProjectUI(t, tt, "配置模型：agent-codex")
 	require(t, !(a.integrations.BridgeKind != "codex" || !tt.HasText("验证并启用") || a.integrations.Generation.Active != nil), "available Codex CLI did not open its candidate editor")
@@ -252,33 +256,19 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) })
 	}, 1200, 820)
-	if _, visible := tt.Find("切换"); visible || s.AgentChoiceID != "" {
-		t.Fatalf("active row should be the initial selection: %v", tt.Texts())
+	if _, visible := tt.Find("切换"); visible {
+		t.Fatalf("unified accordion interaction should not show a bottom switch bar: %v", tt.Texts())
 	}
 	clickAndDrain(t, tt, updates, "配置模型：existing-codex", func() bool { return !s.AgentModelPicker.Loading })
 	requiref(t, !(!tt.HasText("当前 CLI 设置为 gpt-6.2-sol · low") || !tt.HasText("验证并启用")), "updated CLI default was not offered as a follow candidate: %v", tt.Texts())
-	clickProjectUI(t, tt, "取消")
-	require(t, !(s.AgentModelPicker.ID != "" || s.AgentChoiceID != "" || s.Busy || *s.Generation.Active != active), "configuration alone started a switch")
-	clickProjectUI(t, tt, "选择 Codex CLI")
-	tt.Frame()
-	requiref(t, !(s.AgentChoiceID != candidate.ID || *s.Generation.Active != active || s.Busy || s.AgentModelPicker.ID != ""), "radio selection should only update the pending choice: %v", tt.Texts())
-	if _, visible := tt.Find("切换"); !visible {
-		t.Fatalf("missing bottom switch for selected Codex: %v", tt.Texts())
-	}
-	clickAndDrain(t, tt, updates, "配置模型：agent-traex", func() bool { return !s.AgentModelPicker.Loading })
-	requiref(t, !(s.AgentModelPicker.ID != active.ID || s.AgentChoiceID != candidate.ID), "opening the active model configuration changed the pending radio: %v", tt.Texts())
-	clickProjectUI(t, tt, "取消")
-	require(t, !(s.AgentModelPicker.ID != "" || s.AgentChoiceID != candidate.ID), "cancelling configuration lost the pending radio")
-	clickProjectUI(t, tt, "选择 TRAE CLI")
-	tt.Frame()
-	if _, visible := tt.Find("切换"); visible || *s.Generation.Active != active {
-		t.Fatalf("returning to the active radio should remove the switch: %v", tt.Texts())
-	}
-	clickProjectUI(t, tt, "选择 Codex CLI")
-	clickProjectUI(t, tt, "切换")
+	clickProjectUI(t, tt, "配置模型：existing-codex")
+	require(t, !(s.AgentModelPicker.ID != "" || s.Busy || *s.Generation.Active != active), "expanding and collapsing alone started a switch")
+	clickAndDrain(t, tt, updates, "Codex CLI", func() bool { return !s.AgentModelPicker.Loading })
+	requiref(t, s.AgentModelPicker.ID == candidate.ID && *s.Generation.Active == active && !s.Busy, "clicking row should expand without switching active: %v", tt.Texts())
+	clickProjectUI(t, tt, "验证并启用")
 	drainAndFrame(t, tt, updates, func() bool { return !s.Busy && s.Generation.Active != nil && *s.Generation.Active == candidate })
 	requiref(t, !(saved.Model != defaults.Model || saved.AgentModelMode != "" || saved.ReasoningEffort != "" || validated != candidate), "expected latest CLI default saved and validated in follow mode: saved=%+v validated=%+v", saved, validated)
-	requiref(t, !(tt.HasText("模型设置")), "switching the selected row opened its configuration editor: %v", tt.Texts())
+	requiref(t, !(tt.HasText("模型设置")), "activating candidate should collapse inline editor: %v", tt.Texts())
 	requiref(t, !(saves != 1 || validations != 1 || posts != 1), "choice repeated requests: saves=%d validations=%d activations=%d", saves, validations, posts)
 	requiref(t, !(activated != candidate || s.Generation.Active == nil || *s.Generation.Active != candidate), "expected activation to revision 3, got activated=%+v active=%+v", activated, s.Generation.Active)
 }
@@ -349,11 +339,12 @@ func TestAntigravityProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) 
 	a.chooseGenerationSource("agent_bridge")
 	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) }) }, 1200, 820)
 	clickProjectUI(t, tt, "Antigravity CLI")
-	requiref(t, a.integrations.AgentChoiceID == "agent-antigravity" && tt.HasText("切换"), "Antigravity row should be selectable: %v", tt.Texts())
-	require(t, *a.integrations.Generation.Active == *g.Active, "selecting Antigravity changed the current processor before confirmation")
+	_, hasBottomSwitch := tt.Find("切换")
+	requiref(t, a.integrations.AgentModelPicker.ID == "agent-antigravity" && tt.HasText("验证并启用") && !hasBottomSwitch, "clicking Antigravity row should expand inline panel: %v", tt.Texts())
+	require(t, *a.integrations.Generation.Active == *g.Active, "expanding Antigravity changed the current processor before confirmation")
 	clickProjectUI(t, tt, "配置模型：agent-antigravity")
-	requiref(t, a.integrations.AgentModelPicker.ID == "agent-antigravity", "Antigravity model picker did not open: %+v", a.integrations.AgentModelPicker)
-	require(t, *a.integrations.Generation.Active == *g.Active, "opening Antigravity picker changed the current processor")
+	requiref(t, a.integrations.AgentModelPicker.ID == "", "toggling Antigravity row again should collapse panel: %+v", a.integrations.AgentModelPicker)
+	require(t, *a.integrations.Generation.Active == *g.Active, "toggling Antigravity picker changed the current processor")
 	a.closeAgentModelPicker()
 	a.integrations.Connections.Connections[1].Status = "not_connected"
 
@@ -380,4 +371,41 @@ func TestGenerationParameterDraftLabelsSavedValidation(t *testing.T) {
 	a.integrations.MaxOutputTokens = "8192"
 	tt := ui.NewTester(a.View, 1200, 820)
 	require(t, tt.HasText("已保存配置的原验证：验证通过"), "changed parameters displayed an unqualified validation success")
+}
+
+func TestGenerationValidationShowsSpecificBridgeReasonAndDiagnosticLine(t *testing.T) {
+	a := settingsFixture()
+	a.page = "设置"
+	a.access.SettingsSection = "记忆提炼"
+	row := GenerationRow{Revision: 1, Digest: "d-traex", Profile: GenerationProfile{Mode: "agent_bridge", BridgeKind: "traex", Model: "DeepSeek-V4.1-Flash", AgentModelMode: "custom", ReasoningEffort: "low"}}
+	val := GenerationValidation{
+		Status:          "failed",
+		Digest:          "d-traex",
+		ErrorCode:       "traex_tools_not_isolated",
+		BridgeErrorCode: "traex_tools_not_isolated",
+		FailedPhase:     "plain",
+		HTTPStatus:      409,
+		ElapsedMs:       120,
+	}
+	a.integrations = IntegrationState{
+		Loaded: true, GenerationLoaded: true, ProfileID: "agent-traex", DraftMode: "agent_bridge",
+		BridgeKind: "traex", Model: "DeepSeek-V4.1-Flash", AgentModelMode: "custom", ReasoningEffort: "low",
+		Saved: &GenerationRef{ID: "agent-traex", Revision: 1},
+		Generation: GenerationDirectory{
+			Profiles:          map[string][]GenerationRow{"agent-traex": {row}},
+			AgentBridges:      map[string]GenerationProfile{"traex": row.Profile},
+			AgentCatalogKinds: []string{"traex"},
+			Validations:       map[string]GenerationValidation{"op-1": val},
+		},
+		AgentModelPicker:    agentModelPicker{ID: "agent-traex", Draft: row.Profile},
+		ValidationOperation: "op-1",
+		Validation:          val,
+	}
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() { a.generationValidationStatusFor(c, false) })
+	}, 800, 240)
+	requiref(t, tt.HasText("当前 TRAE CLI 缺少必需的工具隔离参数，请更新 TRAE CLI 或改用其他提炼方式。"), "missing traex isolation message: %v", tt.Texts())
+	diag := generationValidationDiagnosticLine(val)
+	requiref(t, strings.Contains(diag, "失败阶段：基础对话校验") && strings.Contains(diag, "HTTP 409") && strings.Contains(diag, "错误码：traex_tools_not_isolated"), "unexpected diagnostic line: %q", diag)
+	requiref(t, tt.HasText(diag), "diagnostic line not rendered: %v", tt.Texts())
 }

@@ -9,9 +9,18 @@ import (
 	"github.com/zwhu/memlane/kit/agents"
 )
 
-// This release's native execute path respects the exec and wait deny list.
-// The same switches do not remove tools from later releases by contract.
-const verifiedTraeExecVersion = "traecli 0.217.0"
+// traeExecRequiredFlags must all be advertised by `traecli exec --help` before
+// running isolated extraction turns, so version upgrades keep working while
+// binaries that drop isolation switches fail closed.
+var traeExecRequiredFlags = []string{
+	"--strict-config",
+	"--ephemeral",
+	"--skip-git-repo-check",
+	"--ignore-rules",
+	"--json",
+	"--output-schema",
+	"--disallowed-tool",
+}
 
 func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out string, err error) {
 	opts, reqClock, err := prepareExecution(ctx, opts, req, "codex")
@@ -42,7 +51,7 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 		return "", err
 	}
 	defer w.finish(&out, &err)
-	if err := checkTraeExecVersion(ctx, opts, key, &w, reqClock); err != nil {
+	if err := checkTraeExecIsolation(ctx, opts, key, &w, reqClock); err != nil {
 		return "", err
 	}
 	auth, err := agents.SafeReadFile(codexAuthPath(opts), 1<<20)
@@ -99,37 +108,46 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 	return t.validateOutput(ctx, reqClock, turn.final, req)
 }
 
-func checkTraeExecVersion(ctx context.Context, opts ExecOptions, key featureKey, w *workspace, clock *ActivityClock) (err error) {
+func checkTraeExecIsolation(ctx context.Context, opts ExecOptions, key featureKey, w *workspace, clock *ActivityClock) (err error) {
 	defer preserveProbeBudget(ctx, clock, &err)
 	if err := preflightFailure(ctx, clock, "codex"); err != nil {
 		return err
 	}
 	featureCache.Lock()
-	version := ""
+	checked, isolated := false, false
 	if elem := featureCache.entries[key]; elem != nil {
-		version = elem.Value.(*featureEntry).traeExecVersion
+		entry := elem.Value.(*featureEntry)
+		checked, isolated = entry.traeExecChecked, entry.traeExecIsolated
 	}
 	featureCache.Unlock()
-	if version == "" {
-		failed := w.probe(ctx, opts, clock, []string{"--version"}, 256, 7*256, func(line string, index int) bool {
-			if index == 0 {
-				version = strings.TrimSpace(line)
+	if !checked {
+		found := make(map[string]bool, len(traeExecRequiredFlags))
+		failed := w.probe(ctx, opts, clock, []string{"exec", "--help"}, 4096, 128*1024, func(line string, _ int) bool {
+			for _, token := range strings.Fields(line) {
+				token = strings.TrimRight(token, ",;:")
+				if flag, _, ok := strings.Cut(token, "="); ok {
+					token = flag
+				}
+				for _, required := range traeExecRequiredFlags {
+					if token == required {
+						found[required] = true
+					}
+				}
 			}
-			return index < 7
+			return true
 		}, &err)
 		if err != nil {
 			return err
 		}
-		if failed {
-			return fault("traex_tools_not_isolated", 409)
-		}
+		isolated = !failed && len(found) == len(traeExecRequiredFlags)
 		featureCache.Lock()
 		if elem := featureCache.entries[key]; elem != nil {
-			elem.Value.(*featureEntry).traeExecVersion = version
+			entry := elem.Value.(*featureEntry)
+			entry.traeExecChecked, entry.traeExecIsolated = true, isolated
 		}
 		featureCache.Unlock()
 	}
-	if version != verifiedTraeExecVersion {
+	if !isolated {
 		return fault("traex_tools_not_isolated", 409)
 	}
 	return nil

@@ -25,9 +25,9 @@ type featureKey struct {
 	size, modified   int64
 }
 type featureEntry struct {
-	key                 featureKey
-	supported, excluded map[string]bool
-	traeExecVersion     string
+	key                               featureKey
+	supported, excluded               map[string]bool
+	traeExecChecked, traeExecIsolated bool
 }
 
 var featureCache = struct {

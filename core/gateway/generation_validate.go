@@ -64,6 +64,10 @@ type validationView struct {
 	QualityPassed      bool                    `json:"quality_passed"`
 	StructuredMode     string                  `json:"structured_mode"`
 	ErrorCode          string                  `json:"error_code"`
+	FailedPhase        string                  `json:"failed_phase,omitempty"`
+	BridgeErrorCode    string                  `json:"bridge_error_code,omitempty"`
+	HTTPStatus         int                     `json:"http_status,omitempty"`
+	ElapsedMs          float64                 `json:"elapsed_ms,omitempty"`
 	AgentDefaults      *agentModelDefaultsView `json:"agent_defaults,omitempty"`
 	Reference          generationRef           `json:"reference"`
 }
@@ -71,6 +75,10 @@ type validationView struct {
 type validationPayload struct {
 	AgentDefaults        *agentModelDefaultsView `json:"agent_defaults,omitempty"`
 	OllamaSchemaEvidence map[string]string       `json:"ollama_schema_evidence,omitempty"`
+	FailedPhase          string                  `json:"failed_phase,omitempty"`
+	BridgeErrorCode      string                  `json:"bridge_error_code,omitempty"`
+	HTTPStatus           int                     `json:"http_status,omitempty"`
+	ElapsedMs            float64                 `json:"elapsed_ms,omitempty"`
 }
 
 func validationViewFromRecord(r domain.GenerationValidation, secrets []string) validationView {
@@ -86,12 +94,20 @@ func validationViewFromRecord(r domain.GenerationValidation, secrets []string) v
 		ErrorCode:          cleanReceipt(r.ErrorCode, secrets...),
 		Reference:          generationRef{safeModelDigest(r.ProfileID, secrets...), r.ProfileRevision},
 	}
-	var payload struct {
-		AgentDefaults *agentModelDefaultsView `json:"agent_defaults"`
-	}
-	if json.Unmarshal([]byte(r.PayloadJSON), &payload) == nil && payload.AgentDefaults != nil {
-		if clean, ok := sanitizeAgentDefaults(*payload.AgentDefaults, secrets); ok {
-			v.AgentDefaults = &clean
+	var payload validationPayload
+	if json.Unmarshal([]byte(r.PayloadJSON), &payload) == nil {
+		if payload.AgentDefaults != nil {
+			if clean, ok := sanitizeAgentDefaults(*payload.AgentDefaults, secrets); ok {
+				v.AgentDefaults = &clean
+			}
+		}
+		v.FailedPhase = cleanReceipt(payload.FailedPhase, secrets...)
+		v.BridgeErrorCode = cleanReceipt(payload.BridgeErrorCode, secrets...)
+		if payload.HTTPStatus >= 100 && payload.HTTPStatus <= 599 {
+			v.HTTPStatus = payload.HTTPStatus
+		}
+		if payload.ElapsedMs > 0 {
+			v.ElapsedMs = payload.ElapsedMs
 		}
 	}
 	return v
@@ -127,6 +143,19 @@ func (s *Server) generationValidations(ctx context.Context, secrets []string) (m
 		}
 	}
 	return out, nil
+}
+
+func intFromDetail(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
 }
 
 func cleanReceipt(value string, secrets ...string) string {
@@ -247,6 +276,7 @@ func (s *Server) validateProfileSync(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	validateStart := time.Now()
 	probeCtx, cancel := context.WithTimeout(ctx, defaultValidationBudget)
 	av := &activeValidation{operationID: op, profileID: p.ProfileID, cancel: cancel, done: make(chan struct{})}
 	s.activeValidations[op] = av
@@ -331,6 +361,20 @@ func (s *Server) validateProfileSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var payload validationPayload
+	if elapsed := float64(time.Since(validateStart).Milliseconds()); elapsed > 0 {
+		payload.ElapsedMs = elapsed
+	}
+	if res.Status != "passed" && res.Details != nil {
+		if phase, ok := res.Details["failed_phase"].(string); ok {
+			payload.FailedPhase = cleanReceipt(phase, secrets...)
+		}
+		if bridgeCode, ok := res.Details["bridge_error_code"].(string); ok {
+			payload.BridgeErrorCode = cleanReceipt(bridgeCode, secrets...)
+		}
+		if statusCode, ok := intFromDetail(res.Details["http_status"]); ok && statusCode >= 100 && statusCode <= 599 {
+			payload.HTTPStatus = statusCode
+		}
+	}
 	if p.Mode == "agent_bridge" && res.Status == "passed" {
 		var defaults agentModelDefaultsView
 		var ok bool

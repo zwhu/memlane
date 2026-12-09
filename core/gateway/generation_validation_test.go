@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -608,5 +609,40 @@ func TestAgentCompletionProfileAntigravityCustom(t *testing.T) {
 		active.Defaults.Model != "gemini-4-neon" || active.Defaults.Provider != "google" ||
 		active.Defaults.Source != agents.ExplicitModelSource || active.Defaults.ReasoningEffort != "low" {
 		t.Fatalf("AgentCompletionProfile custom antigravity = %+v (defaults=%+v)", active, active.Defaults)
+	}
+}
+
+func TestValidateProfileSyncPersistsSafeFailureDiagnostics(t *testing.T) {
+	ctrl := &controllableProbeEngine{
+		fakeEngine: newFakeEngine(),
+		probeFn: func(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
+			return engine.ProbeResult{
+				Status:    "failed",
+				ErrorCode: "traex_tools_not_isolated",
+				Details: map[string]any{
+					"failed_phase":      "plain",
+					"bridge_error_code": "traex_tools_not_isolated",
+					"http_status":       409,
+				},
+			}, nil
+		},
+	}
+	s, store, _ := testServer(t, ctrl.configure)
+	manage(t, s, "PUT", "/api/generation/profiles/p-diag",
+		`{"mode":"provider","provider":"ollama","model":"qwen3","endpoint":"http://127.0.0.1:11434"}`, http.StatusOK)
+
+	rec := manage(t, s, "POST", "/api/generation/validate",
+		`{"profile":{"id":"p-diag","revision":1},"operation_id":"op-diag-1"}`, http.StatusOK)
+	var resp validationView
+	must(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	if resp.Status != "failed" || resp.ErrorCode != "traex_tools_not_isolated" ||
+		resp.FailedPhase != "plain" || resp.BridgeErrorCode != "traex_tools_not_isolated" || resp.HTTPStatus != 409 {
+		t.Fatalf("unexpected validation diagnostic response: %+v", resp)
+	}
+	stored, err := store.GetGenerationValidation(t.Context(), "op-diag-1")
+	must(t, err)
+	reloaded := validationViewFromRecord(stored, nil)
+	if reloaded.FailedPhase != "plain" || reloaded.BridgeErrorCode != "traex_tools_not_isolated" || reloaded.HTTPStatus != 409 {
+		t.Fatalf("persisted validation lost diagnostics: %+v", reloaded)
 	}
 }

@@ -377,14 +377,14 @@ func TestBridgeCLIHelper(t *testing.T) {
 	h.input.Buffer(make([]byte, 4096), 8<<20)
 	switch h.kind {
 	case "traex":
-		switch h.args[0] {
-		case "--version":
-			if h.scenario == "exec-unknown-version" {
-				fmt.Println("traecli 0.218.0")
+		switch {
+		case len(h.args) >= 2 && h.args[0] == "exec" && h.args[1] == "--help":
+			if h.scenario == "exec-tools-not-isolated" {
+				fmt.Println("Usage: traecli exec --strict-config --ephemeral --skip-git-repo-check --ignore-rules --json --output-schema <FILE>")
 			} else {
-				fmt.Println("traecli 0.217.0")
+				fmt.Println("Usage: traecli exec --strict-config --ephemeral --skip-git-repo-check --ignore-rules --json --output-schema <FILE> --disallowed-tool <TOOL>")
 			}
-		case "exec":
+		case h.args[0] == "exec":
 			h.traeExec()
 		default:
 			h.codex()

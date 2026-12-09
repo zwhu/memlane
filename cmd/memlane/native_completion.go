@@ -116,13 +116,24 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 func probeStageFailure(ctx context.Context, out engine.ProbeResult, err error) (engine.ProbeResult, error) {
 	if err != nil {
 		var be *bridge.BridgeError
+		hasBridgeErr := errors.As(err, &be) && be != nil
 		if errors.Is(err, bridge.ErrCleanupUnknown) ||
-			errors.As(err, &be) && be != nil && strings.HasSuffix(be.Code, "_process_cleanup_unknown") ||
+			hasBridgeErr && strings.HasSuffix(be.Code, "_process_cleanup_unknown") ||
 			strings.Contains(err.Error(), "_process_cleanup_unknown") {
 			return out, err
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return out, err
+		}
+		if hasBridgeErr && be.Code != "" {
+			out.ErrorCode = be.Code
+			if out.Details == nil {
+				out.Details = map[string]any{}
+			}
+			out.Details["bridge_error_code"] = be.Code
+			if be.Status >= 100 && be.Status <= 599 {
+				out.Details["http_status"] = be.Status
+			}
 		}
 	}
 	return out, ctx.Err()

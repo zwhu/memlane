@@ -276,7 +276,7 @@ func TestDescribeInboxFailureBareBridgeExtractionCodes(t *testing.T) {
 		{"pi_tool_or_retry_rejected", "提炼时宿主请求执行工具或发起交互", "请检查提炼配置后点击「一键重试」。"},
 		{"pi_auto_compaction_unexpected", "Pi 在提炼时意外触发上下文压缩", "请检查 Pi 配置后点击「一键重试」。"},
 		{"pi_event_unrecognized", "提炼时收到无法识别的宿主协议事件", "请检查 Pi 版本与配置后点击「一键重试」。"},
-		{"traex_tools_not_isolated", "当前 TRAE 版本的工具隔离尚未验证", "已验证 TRAE CLI 0.217.0。可改用已验证版本或选择其他已验证的提炼方式后重试。"},
+		{"traex_tools_not_isolated", "当前 TRAE CLI 缺少必需的工具隔离参数", "请更新 TRAE CLI 至支持工具隔离参数的版本，或改用其他提炼方式后重试。"},
 		{"codex_context_exceeded", "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"},
 		{"pi_context_exceeded", "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"},
 		{"pi_output_limit", "模型输出达到长度上限被截断", "请点击「一键重试」，或在模型设置中调整输出上限。"},

@@ -510,9 +510,13 @@ func (a *Controller) generationConfiguration(c *ui.Context) {
 	}
 	desc := "当前：" + generationLabel(s.Generation, s.Generation.Active)
 	selected := ternary(s.DraftMode == "provider", 1, 0)
-	var groupActions func()
-	if s.DraftMode == "provider" {
-		groupActions = func() {
+	groupActions := func() {
+		kitui.Segmented(c, tok, "generation-source", "提炼方式", &selected, []string{"本机 Agent CLI", "模型 API"}, func() {
+			if !s.Busy {
+				a.chooseGenerationSource(ternary(selected == 1, "provider", "agent_bridge"))
+			}
+		})
+		if s.DraftMode == "provider" {
 			kitui.SmallButton(c, tok, "添加配置", kitui.IconPlus, func() {
 				a.selectGenerationProfile("api-"+integrationOperation(), GenerationRow{Profile: GenerationProfile{Mode: "provider", Provider: "openai"}})
 				s.GenerationProviderDialog = true
@@ -520,17 +524,6 @@ func (a *Controller) generationConfiguration(c *ui.Context) {
 		}
 	}
 	kitui.Group(c, tok, "提炼方式", desc, groupActions, func() {
-		kitui.Row(c, tok, kitui.RowOptions{
-			Key: "generation-source-row", Title: "提炼来源",
-			Desc: ternary(s.DraftMode == "provider", "直连 OpenAI 兼容或 Ollama 接口", "复用本机已登录的 CLI，无需 API Key"),
-			Control: func() {
-				kitui.Segmented(c, tok, "generation-source", "提炼来源", &selected, []string{"用本机 Agent CLI 提炼", "直接调用模型 API"}, func() {
-					if !s.Busy {
-						a.chooseGenerationSource(ternary(selected == 1, "provider", "agent_bridge"))
-					}
-				})
-			},
-		})
 		a.generationProfileRows(c)
 	})
 	a.generationProviderDialog(c)
@@ -581,24 +574,14 @@ func (a *Controller) generationProfileRows(c *ui.Context) {
 						detail = agentSwitchModel(s.Generation, active.Profile)
 					}
 				}
-				usingRow, isOpen := s.AgentModelPicker.ID == id && s.AgentModelPicker.UsingSaved, inline && s.AgentModelPicker.ID == id && !s.AgentModelPicker.UsingSaved
-				if isSelected && inline && available && !isActive && s.Generation.agentProfileAvailable(row.Profile) && (s.AgentModelPicker.ID == "" || s.AgentModelPicker.UsingSaved) {
-					switchLabel = item.Title + ternary(detail != "", " · "+detail, "")
-					switchChoice, switchDisabled = func() {
-						if !busy && s.Generation.agentProfileAvailable(row.Profile) {
-							a.closeAgentModelPicker()
-							s.AgentModelPicker.ID, s.AgentModelPicker.Draft, s.AgentModelPicker.UsingSaved = id, row.Profile, true
-							a.applyAgentChoice(id, row.Profile)
-						}
-					}, busy
-				}
-				// 整行不再是单个 Radio 叶子节点（叶子会吞掉内部「配置」按钮的 AX 节点）：
-				// 行内文本 / 配置按钮 / 单选指示器各自是独立节点，鼠标点击行其余区域仍选择该行。
-				// 禁用行不叠加外层 rowEl.Disabled(true)，避免多重 opacity 导致深色下不可读（H4）。
+				isOpen := inline && s.AgentModelPicker.ID == id && !s.AgentModelPicker.UsingSaved
 				reason := agentRowDisabledReason(inline, available, a.isDetectedProcessingCLI(kind))
-				selectLabel := "选择 " + item.Title
-				radioLabel := selectLabel + ternary(reason != "", "（"+reason+"）", "")
 				rowDisabled := !inline || !available
+				toggleRow := func() {
+					if !busy && !rowDisabled {
+						a.toggleAgentModelPicker(id, row)
+					}
+				}
 				ui.Column(c.Key("agent-profile-item-" + id)).FillWidth().Gap(0).Children(func() {
 					rowEl := kitui.Row(c, tok, kitui.RowOptions{
 						Key: "model-profile-" + id,
@@ -625,35 +608,28 @@ func (a *Controller) generationProfileRows(c *ui.Context) {
 							case !s.Generation.agentProfileAvailable(row.Profile):
 								kitui.Text(c, tok, "请先配置", kitui.RoleMeta).TextColor(tok.Text3)
 							}
-							configure := kitui.SmallButton(c, tok, ternary(isOpen, "收起", "配置"), nil, func() { a.toggleAgentModelPicker(id, row) }).
-								Label(ternary(inline, "配置模型：", "配置提炼模型：") + id).Disabled(busy || rowDisabled)
-							if reason != "" {
-								configure.Description(reason).Tooltip(reason)
+							if !rowDisabled {
+								chev := ui.ButtonBase(c.Key("model-profile-toggle-"+id)).Role(ui.RoleButton).
+									Label(ternary(inline, "配置模型：", "配置提炼模型：")+id).
+									Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Radius(kitui.RadiusSmall).
+									Cursor(ui.CursorPointer).Disabled(busy).
+									Children(func() {
+										ui.Icon(c, ternary(isOpen, kitui.IconDown, kitui.IconChev)).FontSize(14).
+											TextColor(ternary(isOpen, tok.Accent, tok.Text3)).Shrink(0)
+									}).OnClick(toggleRow)
+								if reason != "" {
+									chev.Description(reason).Tooltip(reason)
+								}
 							}
-							radio := ui.ButtonBase(c.Key("model-profile-radio-"+id)).Role(ui.RoleRadio).Checked(isSelected).Label(radioLabel).
-								Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Radius(12).Cursor(ui.CursorPointer).
-								Disabled(rowDisabled)
-							if reason != "" {
-								radio.Description(reason)
-							}
-							radio.Children(func() { v4SelectionIndicator(tok, c, isSelected) }).OnClick(selectChoice)
 						},
 					})
 					if !rowDisabled {
-						rowEl.Cursor(ui.CursorPointer).Background(kitui.HoverColor(rowEl, "v4-gen-cli-row-"+id, ui.Transparent, tok.Hover)).OnClick(selectChoice)
+						rowEl.Cursor(ui.CursorPointer).
+							Background(kitui.HoverColor(rowEl, "v4-gen-cli-row-"+id, ui.Transparent, tok.Hover)).
+							OnClick(toggleRow)
 					}
 					if isOpen {
 						a.agentModelPickerContent(c, busy)
-					} else if usingRow && (s.Busy || generationValidationActive(s.Validation) || s.Error != "") {
-						insetCard(c, tok, "agent-profile-status-"+id, "", kitui.Sp2, func() {
-							if s.Busy {
-								kitui.Text(c, tok, "正在保存候选配置…", kitui.RoleMeta).TextColor(tok.Text2)
-							}
-							a.generationValidationStatusFor(c, false)
-							if s.Error != "" {
-								kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger)
-							}
-						})
 					}
 				})
 			} else {
@@ -789,14 +765,15 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 		if s.Error != "" {
 			kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger)
 		}
-		ui.Row(c).FillWidth().Justify(ui.End).Gap(kitui.Sp2).Children(func() {
-			kitui.SmallButton(c, tok, "取消", nil, a.closeAgentModelPicker).Disabled(busy)
-			kitui.SmallPrimaryButton(c, tok, "验证并启用", func() {
-				if p.ID != "" && !p.UsingSaved && !busy && p.canApply(s.Generation) {
-					a.applyAgentChoice(p.ID, p.Draft)
-				}
-			}).Disabled(locked || !p.canApply(s.Generation))
-		})
+		if !generationValidationActive(s.Validation) {
+			ui.Row(c).FillWidth().Justify(ui.End).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
+				kitui.SmallPrimaryButton(c, tok, "验证并启用", func() {
+					if p.ID != "" && !p.UsingSaved && !busy && p.canApply(s.Generation) {
+						a.applyAgentChoice(p.ID, p.Draft)
+					}
+				}).Disabled(locked || !p.canApply(s.Generation))
+			})
+		}
 	})
 }
 
@@ -913,36 +890,79 @@ var generationValidationMessages = map[string]string{
 	"validation_interrupted": "验证已停止。", "validation_owner_interrupted": "验证期间服务中断，请重试。",
 	"validation_cleanup_unconfirmed": "验证进程尚未完全退出，请稍后重试。", "validation_not_recorded": "未找到该次验证记录，请重新验证。",
 	"pi_timeout": "pi 请求超时。", "pi_sleep_interrupted": "提炼过程中设备休眠，连接已中断。", "pi_cancelled": "pi 验证已取消。",
-	"pi_connection_failed": "pi 无法连接模型服务，请检查网络或代理。",
+	"pi_connection_failed":   "pi 无法连接模型服务，请检查网络或代理。",
 	"pi_stream_disconnected": "pi 模型连接中途断开。", "pi_rate_limited": "pi 触发模型限流，请稍后重试。",
 	"pi_upstream_error": "pi 上游模型服务暂时异常。", "pi_authentication_required": "pi 模型凭据无效或已过期。",
 	"pi_context_exceeded": "pi 请求超过模型上下文上限。", "pi_output_limit": "pi 模型输出达到长度上限。",
 	"pi_quota_exceeded": "pi 模型额度或预算不足。", "pi_model_failed": "pi 模型请求失败。",
-	"pi_process_unavailable": "无法启动 pi 进程，请检查本机安装状态。",
-	"pi_process_cleanup_unknown": "无法确认 pi 进程是否已退出，请稍后重试。",
-	"pi_transport_closed": "pi 进程连接意外中断，请重试。",
-	"pi_transport_closed_or_limit": "pi 进程提前退出或单条响应超限，请重试。",
-	"pi_transport_invalid": "pi 返回了无法解析的协议数据。",
-	"pi_terminal_incomplete": "pi 响应未完整结束，请重试。",
-	"pi_schema_failed": "pi 返回的内容不符合结构化格式要求。",
-	"pi_native_schema_unconfirmed": "pi 未能确认原生结构化输出绑定。",
-	"pi_provider_schema_unsupported": "当前 pi 供应商暂不支持原生结构化输出。",
+	"pi_process_unavailable":            "无法启动 pi 进程，请检查本机安装状态。",
+	"pi_process_cleanup_unknown":        "无法确认 pi 进程是否已退出，请稍后重试。",
+	"pi_transport_closed":               "pi 进程连接意外中断，请重试。",
+	"pi_transport_closed_or_limit":      "pi 进程提前退出或单条响应超限，请重试。",
+	"pi_transport_invalid":              "pi 返回了无法解析的协议数据。",
+	"pi_terminal_incomplete":            "pi 响应未完整结束，请重试。",
+	"pi_schema_failed":                  "pi 返回的内容不符合结构化格式要求。",
+	"pi_native_schema_unconfirmed":      "pi 未能确认原生结构化输出绑定。",
+	"pi_provider_schema_unsupported":    "当前 pi 供应商暂不支持原生结构化输出。",
 	"pi_provider_configuration_invalid": "pi 供应商配置无效，请检查 models.json。",
 	"pi_command_credential_unsupported": "pi 当前命令凭据配置不受支持。",
-	"pi_tool_rejected": "pi 在提炼时请求执行工具，已被拦截。",
-	"pi_tool_or_retry_rejected": "pi 在提炼时触发工具调用或内部重试，已被拦截。",
-	"pi_auto_compaction_unexpected": "pi 在提炼时意外触发上下文压缩。",
-	"pi_event_unrecognized": "收到无法识别的 pi 协议事件。",
-	"pi_prompt_rejected": "pi 拒绝了当前提炼请求。", "pi_rpc_rejected": "pi RPC 指令被拒绝。",
-	"pi_retry_or_terminal_invalid": "pi 结束状态异常或尝试内部重试。",
+	"pi_tool_rejected":                  "pi 在提炼时请求执行工具，已被拦截。",
+	"pi_tool_or_retry_rejected":         "pi 在提炼时触发工具调用或内部重试，已被拦截。",
+	"pi_auto_compaction_unexpected":     "pi 在提炼时意外触发上下文压缩。",
+	"pi_event_unrecognized":             "收到无法识别的 pi 协议事件。",
+	"pi_prompt_rejected":                "pi 拒绝了当前提炼请求。", "pi_rpc_rejected": "pi RPC 指令被拒绝。",
+	"pi_retry_or_terminal_invalid":    "pi 结束状态异常或尝试内部重试。",
 	"pi_interactive_request_rejected": "pi 发起了交互式请求，已被拦截。",
-	"pi_unexpected_startup_event": "pi 启动时发送了意外事件。",
-	"pi_model_or_state_changed": "pi 运行时模型或会话状态与配置不一致。",
-	"pi_thinking_level_changed": "pi 运行时思考强度与配置不一致。",
-	"codex_timeout": "Codex 请求超时。", "codex_sleep_interrupted": "提炼过程中设备休眠，连接已中断。", "codex_connection_failed": "Codex 无法连接模型服务。", "codex_model_failed": "Codex 模型请求失败。",
-	"antigravity_timeout": "Antigravity CLI 请求超时。", "antigravity_sleep_interrupted": "提炼过程中设备休眠，连接已中断。", "antigravity_model_failed": "Antigravity CLI 模型请求失败。",
-	"traex_timeout": "TRAE CLI 请求超时。", "traex_connection_failed": "TRAE CLI 无法连接模型服务。", "traex_model_failed": "TRAE CLI 模型请求失败。",
-	"authentication_failed": "API 密钥无效，请检查凭据。", "permission_denied": "当前凭据没有访问此模型的权限。",
+	"pi_unexpected_startup_event":     "pi 启动时发送了意外事件。",
+	"pi_model_or_state_changed":       "pi 运行时模型或会话状态与配置不一致。",
+	"pi_thinking_level_changed":       "pi 运行时思考强度与配置不一致。",
+	"codex_timeout":                   "CLI 请求超时。", "codex_sleep_interrupted": "提炼过程中设备休眠，连接已中断。",
+	"codex_connection_failed": "CLI 无法连接模型服务，请检查网络或代理。", "codex_stream_disconnected": "CLI 模型连接中途断开，请重试。",
+	"codex_upstream_error": "CLI 上游模型服务暂时异常，请稍后重试。", "codex_model_failed": "CLI 模型请求失败，请检查登录状态或更换模型后重试。",
+	"codex_authentication_required":      "CLI 尚未登录或登录凭据已过期，请先在终端重新登录。",
+	"codex_authentication_failed":        "CLI 登录凭据无效，请先在终端重新登录。",
+	"codex_model_unavailable":            "当前所选模型在宿主中不可用，请更换模型后重试。",
+	"codex_quota_exceeded":               "CLI 模型额度或预算不足，请检查账号额度。",
+	"codex_rate_limited":                 "CLI 触发模型限流，请稍后重试。",
+	"codex_context_exceeded":             "请求超过模型上下文上限，请更换上下文更大的模型。",
+	"codex_schema_failed":                "模型返回的内容不符合结构化格式要求，请重试或更换模型。",
+	"codex_schema_unsupported":           "此模型暂不支持所需的结构化输出格式，请更换模型。",
+	"codex_process_unavailable":          "无法启动 CLI 进程，请检查本机安装状态。",
+	"codex_process_cleanup_unknown":      "无法确认 CLI 进程是否已退出，请稍后重试。",
+	"codex_transport_closed":             "CLI 进程连接意外中断，请重试。",
+	"codex_transport_closed_or_limit":    "CLI 进程提前退出或单条响应超限，请重试。",
+	"codex_unexpected_tool_execution":    "CLI 在提炼时尝试执行工具，已被安全拦截。",
+	"codex_tool_or_rpc_rejected":         "CLI 在提炼时发起工具或交互请求，已被拦截。",
+	"codex_event_unrecognized":           "收到无法识别的 CLI 协议事件，请检查 CLI 版本后重试。",
+	"codex_model_or_permissions_changed": "CLI 运行时实际使用的模型或权限与配置不一致。",
+	"antigravity_timeout":                "Antigravity CLI 请求超时。", "antigravity_sleep_interrupted": "提炼过程中设备休眠，连接已中断。",
+	"antigravity_model_failed":                 "Antigravity CLI 模型请求失败。",
+	"antigravity_authentication_required":      "Antigravity CLI 尚未登录或凭据已过期，请先重新登录。",
+	"antigravity_account_location_unavailable": "当前账号地区暂不支持 Antigravity CLI 模型服务。",
+	"antigravity_tools_not_isolated":           "当前 Antigravity CLI 无法隔离工具调用，请更新后重试。",
+	"antigravity_schema_failed":                "Antigravity CLI 返回的内容不符合结构化格式要求。",
+	"antigravity_schema_not_bound":             "Antigravity CLI 未能绑定结构化输出格式。",
+	"antigravity_structured_output_missing":    "Antigravity CLI 未返回结构化输出内容。",
+	"antigravity_process_unavailable":          "无法启动 Antigravity CLI 进程，请检查安装状态。",
+	"antigravity_process_failed":               "Antigravity CLI 进程异常退出，请重试。",
+	"antigravity_model_or_context_changed":     "Antigravity CLI 运行时模型或上下文与配置不一致。",
+	"antigravity_tool_rejected":                "Antigravity CLI 在提炼时请求执行工具，已被拦截。",
+	"traex_timeout":                            "TRAE CLI 请求超时。", "traex_connection_failed": "TRAE CLI 无法连接模型服务。",
+	"traex_model_failed":               "TRAE CLI 模型请求失败。",
+	"traex_tools_not_isolated":         "当前 TRAE CLI 缺少必需的工具隔离参数，请更新 TRAE CLI 或改用其他提炼方式。",
+	"bridge_profile_mismatch":          "所选 CLI 与当前模型配置不匹配，请重新选择后重试。",
+	"bridge_busy":                      "本机 CLI 代理正忙，请稍后重试。",
+	"bridge_execution_failed":          "本机 CLI 代理执行失败，请检查 CLI 状态后重试。",
+	"unsupported_generation_bridge":    "当前提炼方式不受支持。",
+	"agent_catalog_unavailable":        "无法读取当前 CLI 的可用模型列表，请检查 CLI 安装和登录状态。",
+	"agent_model_option_unavailable":   "所选模型或思考强度已不在当前 CLI 可用列表中，请重新选择。",
+	"agent_bridge_unavailable":         "本机 Agent 模型代理未就绪，请检查服务状态后重试。",
+	"invalid_generation_config":        "模型配置参数无效，请检查后重试。",
+	"ollama_native_schema_unconfirmed": "Ollama 模型未通过原生结构化输出校验，请更换支持 JSON Schema 的模型。",
+	"probe_plain_failed":               "基础对话校验未通过，模型未返回有效回复。",
+	"probe_schema_failed":              "结构化输出校验未通过，模型未按 JSON Schema 返回有效结果。",
+	"probe_quality_failed":             "提炼质量校验未通过，模型未能准确提取测试结论。",
+	"authentication_failed":            "API 密钥无效，请检查凭据。", "permission_denied": "当前凭据没有访问此模型的权限。",
 	"payment_required": "供应商额度或余额不足。", "quota_exhausted": "供应商可用额度已耗尽。",
 	"rate_or_quota_limit": "触发限流或额度不足，请稍后重试。", "provider_refusal": "模型拒绝了验证请求。",
 	"completion_truncated": "模型输出被截断，验证未通过。", "schema_validation_failed": "模型返回内容不符合结构化格式要求。",

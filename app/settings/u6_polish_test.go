@@ -142,15 +142,24 @@ func TestAntigravityCLIRowIsSelectableAndConfigurable(t *testing.T) {
 	require(t, tt.HasText("Antigravity CLI"), tt.Texts())
 	require(t, !tt.HasText("暂不支持单独配置，跟随宿主设置"), "Antigravity CLI must no longer show unsupported reason:", tt.Texts())
 	_, hasAgyConfigure := tt.Find("配置模型：agent-antigravity")
-	_, hasAgyRadio := tt.Find("选择 Antigravity CLI")
-	require(t, hasAgyConfigure && hasAgyRadio, "Antigravity CLI configure/radio nodes missing")
+	require(t, hasAgyConfigure, "Antigravity CLI expand toggle missing")
 	_, hasCodexConfigure := tt.Find("配置模型：agent-codex")
-	_, hasCodexRadio := tt.Find("选择 Codex CLI")
-	require(t, hasCodexConfigure && hasCodexRadio, "Codex row nodes missing")
-	// 点击 Antigravity CLI 单选节点可以选中并出现「切换」按钮。
-	clickProjectUI(t, tt, "选择 Antigravity CLI")
+	require(t, hasCodexConfigure, "Codex row expand toggle missing")
+	// 统一单套手风琴交互：行内不重复放「配置」「收起」按钮、单选圆圈或底部「切换」栏。
+	_, hasConfigBtn := tt.Find("配置")
+	_, hasSwitchBtn := tt.Find("切换")
+	_, hasRadio := tt.Find("选择 Antigravity CLI")
+	requiref(t, !hasConfigBtn && !hasSwitchBtn && !hasRadio, "redundant row/footer buttons should not appear: %v", tt.Texts())
+	// 点击 Antigravity CLI 行直接展开内联配置面板，且不立即切换当前生效模型。
+	clickProjectUI(t, tt, "Antigravity CLI")
 	tt.Frame()
-	requiref(t, a.integrations.AgentChoiceID == "agent-antigravity" && tt.HasText("切换"), "Antigravity CLI row must be selectable: %v", tt.Texts())
+	_, hasCancelBtn := tt.Find("取消")
+	requiref(t, a.integrations.AgentModelPicker.ID == "agent-antigravity" && tt.HasText("验证并启用") && !hasCancelBtn,
+		"clicking Antigravity CLI row should open single-CTA inline panel: %v", tt.Texts())
+	// 再次点击该行收起面板。
+	clickProjectUI(t, tt, "Antigravity CLI")
+	tt.Frame()
+	requiref(t, a.integrations.AgentModelPicker.ID == "", "clicking open row again should collapse panel")
 }
 
 func fileContains(t *testing.T, name, sub string) bool {

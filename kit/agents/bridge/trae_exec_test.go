@@ -74,7 +74,7 @@ func TestTraeExecCompletion(t *testing.T) {
 		{"error", "codex_model_failed", false}, {"context-limit", "codex_context_exceeded", false},
 		{"model-switch", "codex_model_or_permissions_changed", false}, {"unknown", "codex_event_unrecognized", false},
 		{"other-thread", "codex_event_identity_invalid", false}, {"timeout", "codex_timeout", false},
-		{"unknown-version", "traex_tools_not_isolated", false},
+		{"tools-not-isolated", "traex_tools_not_isolated", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts, _ := cliOptions(t, "traex", "exec-"+tc.name)

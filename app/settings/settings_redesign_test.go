@@ -188,8 +188,8 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 			requiref(t, !(tt.HasText("已切换到 Codex CLI") || tt.HasText("管理 Agent 与模型") || tt.HasText("记忆语言") || tt.HasText("外观模式")), "[%s] 记忆提炼 tab still contains removed or moved items: %v", appearance, tt.Texts())
 			fixtureImage(t, tt, "settings-tab2-processing-cli-"+appearance)
 
-			// Switch source to 直接调用模型 API -> merged Provider management right in 记忆提炼.
-			clickProjectUI(t, tt, "直接调用模型 API")
+			// Switch source to 模型 API -> merged Provider management right in 记忆提炼.
+			clickProjectUI(t, tt, "模型 API")
 			if _, visible := tt.Find("切换"); visible {
 				t.Fatalf("[%s] a provider was selected before choosing a model", appearance)
 			}

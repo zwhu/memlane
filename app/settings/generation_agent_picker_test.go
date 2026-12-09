@@ -109,8 +109,8 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 	if _, shown := tt.Find("思考强度"); shown || s.AgentModelPicker.Draft.ReasoningEffort != "" {
 		t.Fatalf("model without effort retained previous setting: %v", tt.Texts())
 	}
-	clickProjectUI(t, tt, "取消")
-	require(t, !(s.AgentModelPicker.ID != "" || *s.Generation.Active != *g.Active || len(calls) != 0), "cancelling a draft changed persisted state")
+	clickProjectUI(t, tt, "配置模型：agent-traex")
+	require(t, !(s.AgentModelPicker.ID != "" || *s.Generation.Active != *g.Active || len(calls) != 0), "collapsing a draft changed persisted state")
 	clickAndDrain(t, tt, updates, "配置模型：agent-traex", func() bool { return !s.AgentModelPicker.Loading })
 	clickProjectUI(t, tt, "为提炼单独选择")
 	clickProjectUI(t, tt, "DeepSeek-V4.1-Flash")

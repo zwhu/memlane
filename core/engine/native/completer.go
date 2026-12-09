@@ -288,12 +288,12 @@ func (p httpCompletionProvider) complete(ctx context.Context, req CompletionRequ
 }
 
 type httpCompletionUsage struct {
-	PromptTokens            *int64 `json:"prompt_tokens"`
-	CompletionTokens        *int64 `json:"completion_tokens"`
-	TotalTokens             *int64 `json:"total_tokens"`
-	PromptCacheHitTokens    *int64 `json:"prompt_cache_hit_tokens"`
-	PromptCacheMissTokens   *int64 `json:"prompt_cache_miss_tokens"`
-	PromptTokensDetails     *struct {
+	PromptTokens          *int64 `json:"prompt_tokens"`
+	CompletionTokens      *int64 `json:"completion_tokens"`
+	TotalTokens           *int64 `json:"total_tokens"`
+	PromptCacheHitTokens  *int64 `json:"prompt_cache_hit_tokens"`
+	PromptCacheMissTokens *int64 `json:"prompt_cache_miss_tokens"`
+	PromptTokensDetails   *struct {
 		CachedTokens *int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 	CompletionTokensDetails *struct {
@@ -394,7 +394,13 @@ func (h HTTPCompleter) openAIError(ctx context.Context, res *http.Response, viaB
 	if class, _ := engine.ExtractionCompletionClass(code, status); session && class != "" {
 		return &engine.EngineError{StatusCode: status, Code: class}
 	}
-	return fmt.Errorf("completion HTTP status %d", status)
+	return completionHTTPStatusError{status: status}
+}
+
+type completionHTTPStatusError struct{ status int }
+
+func (e completionHTTPStatusError) Error() string {
+	return fmt.Sprintf("completion HTTP status %d", e.status)
 }
 
 func configuredCompletion(s modelSnapshot, messages []CompletionMessage, name string, schema json.RawMessage) (CompletionRequest, error) {
@@ -488,8 +494,14 @@ func RunThreeStageProbe(
 	onFailure func(context.Context, engine.ProbeResult, error) (engine.ProbeResult, error),
 ) (engine.ProbeResult, error) {
 	out := engine.ProbeResult{Status: "failed"}
-	fail := func(code string, err error) (engine.ProbeResult, error) {
+	fail := func(phase, code string, err error) (engine.ProbeResult, error) {
 		out.ErrorCode = code
+		if phase != "" {
+			if out.Details == nil {
+				out.Details = map[string]any{}
+			}
+			out.Details["failed_phase"] = phase
+		}
 		if onFailure != nil {
 			return onFailure(ctx, out, err)
 		}
@@ -505,27 +517,27 @@ func RunThreeStageProbe(
 
 	plain, err := invoke("Reply with OK.", "", nil)
 	if err != nil || strings.TrimSpace(plain.Content) == "" || plain.Refusal != "" {
-		return fail("probe_plain_failed", err)
+		return fail("plain", "probe_plain_failed", err)
 	}
 	out.PlainPassed = true
 
 	if provider == "ollama" {
 		var challenge [16]byte
 		if _, err := rand.Read(challenge[:]); err != nil {
-			return fail("ollama_native_schema_unconfirmed", err)
+			return fail("schema", "ollama_native_schema_unconfirmed", err)
 		}
 		nonce := hex.EncodeToString(challenge[:])
 		schema := fmt.Appendf(nil, `{"type":"object","properties":{"proof":{"type":"string","enum":[%q]},"absent":{"type":"null"}},"required":["proof","absent"],"additionalProperties":false}`, nonce)
 		reply, err := invoke("Return exactly the plain text MEMLANE-SCHEMA-CHECK.", "MemlaneNativeSchemaCheck", schema)
 		var proof map[string]any
 		if err != nil || reply.FinishReason != "stop" || reply.Refusal != "" || json.Unmarshal([]byte(reply.Content), &proof) != nil || len(proof) != 2 || proof["proof"] != nonce || !hasNull(proof, "absent") {
-			return fail("ollama_native_schema_unconfirmed", err)
+			return fail("schema", "ollama_native_schema_unconfirmed", err)
 		}
 		out.Details = map[string]any{"native_schema_evidence": map[string]any{"contract": "ollama-native-nonce-v1", "status": "verified", "model": envModel, "endpoint_sha256": contentHash(endpoint)}}
 	} else {
 		reply, err := invoke("Return ok=true and a short summary confirming the schema check.", "MemlaneSchemaCheck", probeSchema)
 		if err != nil || reply.Refusal != "" || !validProbeSummary(reply.Content) {
-			return fail("probe_schema_failed", err)
+			return fail("schema", "probe_schema_failed", err)
 		}
 	}
 	out.SchemaPassed = true
@@ -534,7 +546,7 @@ func RunThreeStageProbe(
 	language := field(req.Runtime, "output_language")
 	reply, err := invoke(ProbeQualityPrompt(language), "MemlaneQualityCheck", probeSchema)
 	if err != nil || reply.Refusal != "" || !validProbeSummary(reply.Content) || !validProbeQuality(reply.Content, language) {
-		return fail("probe_quality_failed", err)
+		return fail("quality", "probe_quality_failed", err)
 	}
 	out.QualityPassed = true
 	out.Status = "passed"
@@ -577,7 +589,92 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 			call.SchemaName, call.JSONSchema = name, schema
 			res, choice, err := completion.complete(ctx, call)
 			return ProbeCallOutput{Content: res.Content, FinishReason: choice.FinishReason, Refusal: choice.Message.Refusal}, err
-		}, nil)
+		}, httpProbeFailure)
+}
+
+func httpProbeFailure(ctx context.Context, out engine.ProbeResult, err error) (engine.ProbeResult, error) {
+	if err == nil {
+		return out, nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return out, err
+	}
+	ensureDetails := func() map[string]any {
+		if out.Details == nil {
+			out.Details = map[string]any{}
+		}
+		return out.Details
+	}
+	var engErr *engine.EngineError
+	if errors.As(err, &engErr) && engErr != nil {
+		if engErr.StatusCode >= 100 && engErr.StatusCode <= 599 {
+			ensureDetails()["http_status"] = engErr.StatusCode
+		}
+		switch {
+		case engine.IsBridgeHTTPDiagnosticCode(engErr.Code):
+			out.ErrorCode = engErr.Code
+			ensureDetails()["bridge_error_code"] = engErr.Code
+		case engErr.Code == "invalid_generation_config":
+			out.ErrorCode = engErr.Code
+		case engErr.StatusCode >= 400:
+			if mapped := probeHTTPStatusCode(engErr.StatusCode); mapped != "" {
+				out.ErrorCode = mapped
+			}
+		}
+		return out, ctx.Err()
+	}
+	var statusErr completionHTTPStatusError
+	if errors.As(err, &statusErr) {
+		if statusErr.status >= 100 && statusErr.status <= 599 {
+			ensureDetails()["http_status"] = statusErr.status
+		}
+		if mapped := probeHTTPStatusCode(statusErr.status); mapped != "" {
+			out.ErrorCode = mapped
+		}
+		return out, ctx.Err()
+	}
+	var schErr *schemaError
+	if errors.As(err, &schErr) && schErr != nil {
+		switch schErr.code {
+		case "completion_schema_unsupported":
+			out.ErrorCode = "structured_output_unsupported"
+		case "completion_output_limit":
+			out.ErrorCode = "completion_truncated"
+		default:
+			out.ErrorCode = "schema_validation_failed"
+		}
+		return out, ctx.Err()
+	}
+	if errors.Is(err, ErrCompleterUnavailable) {
+		out.ErrorCode = "provider_connection_unconfirmed"
+	}
+	return out, ctx.Err()
+}
+
+func probeHTTPStatusCode(status int) string {
+	switch status {
+	case http.StatusUnauthorized:
+		return "authentication_failed"
+	case http.StatusForbidden:
+		return "permission_denied"
+	case http.StatusPaymentRequired:
+		return "payment_required"
+	case http.StatusNotFound:
+		return "provider_endpoint_or_model_not_found"
+	case http.StatusTooManyRequests:
+		return "rate_or_quota_limit"
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return "provider_bad_request"
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return "provider_timeout"
+	case http.StatusBadGateway, http.StatusServiceUnavailable, 529:
+		return "provider_unavailable"
+	default:
+		if status >= 300 && status < 400 {
+			return "provider_redirect_rejected"
+		}
+		return ""
+	}
 }
 
 var probeSchema = json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"},"summary":{"type":"string"}},"required":["ok","summary"],"additionalProperties":false}`)
