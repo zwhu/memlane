@@ -12,6 +12,11 @@ const (
 	DefaultContextMaxChars   = 6000
 	DefaultPassageMaxChars   = 1200
 	minTruncatedPassageChars = 80
+
+	// OrdinaryHookFollowupNote guides agents on first-turn automatic recall when
+	// the top lexical summaries are insufficient, without inducing spurious searches
+	// on ordinary coding tasks.
+	OrdinaryHookFollowupNote = "> 首轮自动快查摘要（非全量）。仅当任务确需核查项目历史约定或会话原话、且下文不足时，可调 Memlane `recall` 换词检索，或以 `mem:<id>` 为 `document_id` 调 `read_archive` 查原文。"
 )
 
 type FormatOptions struct {
@@ -288,7 +293,11 @@ func FormatContext(hits []engine.SearchHit, opts FormatOptions) string {
 		}
 	}
 
-	doc.addSection("## Project Memories", formatHitPassages(distilledProject, maxPassage))
+	projectHeading := "## Project Memories"
+	if ordinaryHook {
+		projectHeading += "\n" + OrdinaryHookFollowupNote
+	}
+	doc.addSection(projectHeading, formatHitPassages(distilledProject, maxPassage))
 	if !ordinaryHook {
 		doc.addSection("## Project Transcripts", formatHitPassages(rawProject, maxPassage))
 	}

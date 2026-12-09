@@ -532,6 +532,9 @@ func TestFormatContextProvenanceAndSupersededNote(t *testing.T) {
 		},
 	}
 	rendered := FormatContext(hits, FormatOptions{CommonDatasetID: "ds-c", Channel: "explicit"})
+	if strings.Contains(rendered, OrdinaryHookFollowupNote) {
+		t.Fatalf("explicit channel must not emit ordinary hook followup note:\n%s", rendered)
+	}
 	for _, want := range []string{
 		"- [mem:doc-1 | session:sess-1 | date:2026-12-08] **Schema v31**: Drop graph tables",
 		"- [mem:doc-2] **No session or date**: Clean tag",
@@ -540,6 +543,24 @@ func TestFormatContextProvenanceAndSupersededNote(t *testing.T) {
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("rendered context missing %q:\n%s", want, rendered)
+		}
+	}
+
+	hookRendered := FormatContext(hits, FormatOptions{CommonDatasetID: "ds-c", Channel: "automatic"})
+	wantHookPrefix := "## Project Memories\n" + OrdinaryHookFollowupNote + "\n- [mem:doc-1 | session:sess-1 | date:2026-12-08]"
+	if !strings.HasPrefix(hookRendered, wantHookPrefix) {
+		t.Fatalf("ordinary hook context missing followup note prefix:\n%s", hookRendered)
+	}
+	if strings.Contains(hookRendered, "## Project Transcripts") {
+		t.Fatalf("ordinary hook context must omit raw project transcripts:\n%s", hookRendered)
+	}
+	if emptyHook := FormatContext(nil, FormatOptions{Channel: "automatic"}); emptyHook != "" {
+		t.Fatalf("zero-hit ordinary hook must stay 0-token silent, got %q", emptyHook)
+	}
+	for _, purpose := range []string{"precompact", "compact_restore"} {
+		compactRendered := FormatContext(hits, FormatOptions{CommonDatasetID: "ds-c", Channel: "automatic", Purpose: purpose})
+		if strings.Contains(compactRendered, OrdinaryHookFollowupNote) {
+			t.Fatalf("purpose %q must not emit ordinary hook followup note:\n%s", purpose, compactRendered)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
 func TestFormatRecentArchiveBudgetAndOversizedLatestTurn(t *testing.T) {
@@ -70,15 +71,21 @@ func TestOrdinaryHookRecallCapFiveAndIsolatedFromCompactRestore(t *testing.T) {
 	if len(hits) != 5 {
 		t.Fatalf("ordinary hook hits = %d, want 5", len(hits))
 	}
+	if ctxText, _ := out["context"].(string); !strings.Contains(ctxText, recall.OrdinaryHookFollowupNote) {
+		t.Fatalf("ordinary hook context missing followup note:\n%s", ctxText)
+	}
 	lastReq := fake.search[len(fake.search)-1]
 	if lastReq.Limit != 5 || lastReq.Filters.Kind != "distilled" || !lastReq.Filters.StrictHookRelevance || lastReq.Filters.IncludeSessionContext {
 		t.Fatalf("unexpected ordinary hook engine request: %+v", lastReq)
 	}
 
-	// compact_restore is isolated from the 5-hit cap and StrictHookRelevance.
+	// compact_restore is isolated from the 5-hit cap, StrictHookRelevance, and interactive followup note.
 	compact := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-cap","query":"convention","channel":"automatic","purpose":"compact_restore","limit":8,"include_session_context":true}`, 200)
 	if len(compact["hits"].([]any)) != 8 {
 		t.Fatalf("compact_restore hits = %d, want 8", len(compact["hits"].([]any)))
+	}
+	if compactCtx, _ := compact["context"].(string); strings.Contains(compactCtx, recall.OrdinaryHookFollowupNote) {
+		t.Fatalf("compact_restore should omit interactive followup note:\n%s", compactCtx)
 	}
 	compactReq := fake.search[len(fake.search)-1]
 	if compactReq.Limit < 8 || compactReq.Filters.Kind == "distilled" || compactReq.Filters.StrictHookRelevance {
