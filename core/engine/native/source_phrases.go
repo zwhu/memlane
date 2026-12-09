@@ -176,7 +176,7 @@ func normalizeForPhraseMatch(s string) string {
 	return string(text)
 }
 
-var traceRetentionMarker = regexp.MustCompile(`⟦(?:media omitted; chars=[0-9]+|omitted [0-9]+ runes|omitted members)⟧`)
+var traceRetentionMarker = regexp.MustCompile(`⟦(?:media omitted; chars=[0-9]+|file content omitted; (?:chars|items)=[0-9]+|omitted [0-9]+ runes|omitted members)⟧`)
 var traceTextKeys = append([]string{"origin_function", "tool_name", "tool", "status"}, traceSnippetKeys[:]...)
 var traceContainerKeys = []string{"method_params", "method_return_value", "tool_input", "params", "result"}
 

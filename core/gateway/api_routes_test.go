@@ -669,8 +669,8 @@ func TestCaptureFilterGatewayFlow(t *testing.T) {
 	}
 	ingested, err := json.Marshal(fake.ingest[0].Content)
 	must(t, err)
-	if !strings.Contains(string(ingested), "obj.key = item.key") {
-		t.Fatal("ordinary patch did not reach the engine with body intact")
+	if !strings.Contains(string(ingested), `"foo.go"`) || !strings.Contains(string(ingested), `⟦file content omitted;`) || strings.Contains(string(ingested), "obj.key = item.key") {
+		t.Fatalf("ordinary patch should reach the engine with path retained and body omitted, got: %s", string(ingested))
 	}
 
 	changed := decodeResponse[projectView](t, manage(t, s, "PUT", "/api/projects/p/auto-capture",

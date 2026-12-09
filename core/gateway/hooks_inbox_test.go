@@ -392,7 +392,7 @@ func TestIngestPersistsSessionRelations(t *testing.T) {
 	// 3. Fallback to source_meta.external_metadata.
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"child-ext","message_id":"m3","kind":"capture_trace",
-		"content":{"origin_function":"Bash"},
+		"content":{"origin_function":"Bash","method_params":{"command":"go test"}},
 		"source_meta":{"external_metadata":{"parent_session_id":"parent-2","subagent_role":"worker"}}
 	}`, http.StatusAccepted)
 
@@ -1059,7 +1059,7 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 	// Attacker (maintain on p) self-creates session_bindings(["agent", "sess-active-b"] -> p) via /ingest, then calls /recall.
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"sess-active-b","message_id":"atk-1","kind":"capture_trace",
-		"content":{"origin_function":"Bash"}
+		"content":{"origin_function":"Bash","method_params":{"command":"go test"}}
 	}`, 202)
 	beforeAttack := len(fake.search)
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-active-b","query":"steal","include_session_context":true}`, 200)
@@ -1221,7 +1221,7 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	// Verify Stop cancels an in-flight blocked session-end flush cleanly with zero goroutine leaks.
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-cancel","message_id":"trace-cancel","kind":"capture_trace",
-		"content":{"origin_function":"Bash"}
+		"content":{"origin_function":"Bash","method_params":{"command":"go test"}}
 	}`, 202)
 	processExpectedInboxWork(t, s)
 	captureCompletedQA(t, s, "p", "s-cancel", "qa-cancel")

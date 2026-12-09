@@ -1,7 +1,6 @@
 package tracepolicy
 
 import (
-	"encoding/json"
 	"path"
 	"regexp"
 	"slices"
@@ -30,34 +29,44 @@ func AdmissionHost(host string) string {
 	}
 }
 
-var traeDirectTraceTools = map[string]string{
-	"read": "", "read_file": "", "get_file_content": "", "file_read": "",
-	"grep": "search", "glob": "search", "ls": "search", "list_directory": "search", "search": "search",
+var fileWriteTraceTools = map[string]struct{}{
+	"write_file": {}, "edit_file": {}, "multi_edit": {}, "multiedit": {},
+	"apply_patch": {}, "replace_file_content": {}, "multi_replace_file_content": {},
+	"write_to_file": {}, "create_file": {}, "delete_file": {},
+	"edit": {}, "write": {}, "notebookedit": {}, "notebook_edit": {},
+	"patch_file": {}, "str_replace_editor": {}, "str_replace_based_edit_tool": {},
+	"file_edit": {}, "file_write": {},
 }
 
-var directTraceToolsByHost = map[string]map[string]string{
-	hooks.HostCodex: {
-		"view_image": "", "read": "", "read_file": "", "list_directory": "search",
-	},
-	"claude": {
-		"read": "", "notebookread": "", "glob": "search", "grep": "search", "ls": "search",
-	},
-	hooks.HostTraeIDE: traeDirectTraceTools,
-	hooks.HostTraeX:   traeDirectTraceTools,
-	hooks.HostAntigravity: {
-		// Legacy names.
-		"view_file": "", "view_code_item": "", "grep_search": "search", "find_by_name": "search", "list_dir": "search",
-		// Current read-only built-ins and passive swarm-board polling.
-		"read_file": "", "list_resources": "resource", "read_resource": "resource",
-		"read_board": "board", "swarm_wait": "board",
-	},
+// IsFileWriteTool reports whether the tool mutates local files directly.
+// Matching traces are admitted with file-body parameters stripped so only
+// paths and lightweight metadata are stored.
+func IsFileWriteTool(name string) bool {
+	key := hooks.TraceCommandKey(name)
+	if _, ok := fileWriteTraceTools[key]; ok {
+		return true
+	}
+	if _, tool, ok := strings.Cut(key, "__"); ok {
+		if _, suffix, hasTool := strings.Cut(tool, "__"); hasTool {
+			tool = suffix
+		}
+		_, matched := fileWriteTraceTools[tool]
+		return matched
+	}
+	if idx := strings.LastIndexAny(key, ".:"); idx >= 0 {
+		_, matched := fileWriteTraceTools[key[idx+1:]]
+		return matched
+	}
+	return false
 }
 
+// LowSignalAutoTrace implements L2 pre-ingest admission for automatic traces:
+// keep every failed or uncertain-exit trace; for successful or non-failing
+// unknown traces, admit only high-signal whitelist actions (local file write
+// tools, git history mutations, build/test/lint checks, and dependency/env
+// changes) across all hosts.
 func LowSignalAutoTrace(host string, fields map[string]any, command traceCommandInfo, uncertainExit bool) bool {
-	host = AdmissionHost(host)
-	// Pi permits extensions to override built-ins, including bash. Its wire
-	// format does not attest to which implementation actually ran.
-	if host == "" || host == hooks.HostPi || uncertainExit || command.Ambiguous {
+	if uncertainExit || traceAdmissionFailure(fields) {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(stringField(fields, "status"))) {
@@ -65,31 +74,409 @@ func LowSignalAutoTrace(host string, fields map[string]any, command traceCommand
 	default:
 		return false
 	}
-	if traceAdmissionFailure(fields) {
-		return false
-	}
 	name := hooks.TraceCommandKey(traceTool(fields))
-	if !traceIdentityMatches(fields, name, hooks.TraceCommandKey, "origin_function", "tool_name") ||
-		!traceIdentityMatches(fields, host, AdmissionHost, "host", "agent_kind") {
+	if name == "" {
 		return false
 	}
-	if hooks.IsShellTraceTool(name) {
-		argv, literal := LiteralArgv(command.Text)
-		return literal && traceAdmissionParams(fields, command.Text, "") && ReadOnlyArgv(argv)
-	}
-	if command.Text != "" {
+	if !traceIdentityMatches(fields, name, hooks.TraceCommandKey, "origin_function", "tool_name") {
 		return false
 	}
-	if group, direct := directTraceToolsByHost[host][name]; direct {
-		return traceAdmissionParams(fields, "", group)
+	if host = AdmissionHost(host); host != "" && !traceIdentityMatches(fields, host, AdmissionHost, "host", "agent_kind") {
+		return false
 	}
-	switch name {
-	case "clocksleep", "clock.sleep", "clock__sleep", "functions.clocksleep", "functions.clock.sleep", "functions.clock__sleep",
-		"clockcurr_time", "clock.curr_time", "clock__curr_time", "functions.clockcurr_time", "functions.clock.curr_time", "functions.clock__curr_time",
-		"request_user_input_async", "functions.request_user_input_async",
-		"list_agents", "collaboration.list_agents", "collaboration__list_agents", "collaborationlist_agents", "functions.list_agents", "functions.collaboration.list_agents", "functions.collaboration__list_agents",
-		"wait_agent", "collaboration.wait_agent", "collaboration__wait_agent", "collaborationwait_agent", "functions.wait_agent", "functions.collaboration.wait_agent", "functions.collaboration__wait_agent":
+	if IsFileWriteTool(name) {
+		return false
+	}
+	if hooks.IsShellTraceTool(name) || command.Text != "" || command.Ambiguous {
+		if command.Ambiguous {
+			return false
+		}
+		return !HighSignalShellCommand(command.Text)
+	}
+	return true
+}
+
+// HighSignalShellCommand reports whether any simple command segment in a shell
+// command line performs a high-signal mutation or verification action:
+// git history mutations (commit/merge/rebase/cherry-pick/revert/reset/tag/push/pull),
+// build/test/lint checks, dependency/environment changes, or apply_patch.
+func HighSignalShellCommand(command string) bool {
+	for _, segment := range splitShellCommandSegments(command) {
+		if highSignalShellArgv(segment) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitShellCommandSegments tokenizes a shell command line into simple command
+// argv segments separated by &&, ||, ;, |, &, or unquoted newlines.
+func splitShellCommandSegments(command string) [][]string {
+	var segments [][]string
+	var cur []string
+	var word strings.Builder
+	inWord := false
+	var quote byte
+	flushWord := func() {
+		if inWord {
+			cur = append(cur, word.String())
+			word.Reset()
+			inWord = false
+		}
+	}
+	flushSeg := func() {
+		flushWord()
+		if len(cur) > 0 {
+			segments = append(segments, cur)
+			cur = nil
+		}
+	}
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			if c == '\\' && quote == '"' && i+1 < len(command) {
+				i++
+				c = command[i]
+			}
+			word.WriteByte(c)
+			inWord = true
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+			inWord = true
+		case '\\':
+			if i+1 < len(command) {
+				i++
+				if command[i] == '\n' {
+					continue
+				}
+				word.WriteByte(command[i])
+				inWord = true
+			}
+		case ' ', '\t', '\r':
+			flushWord()
+		case '\n', ';':
+			flushSeg()
+		case '&', '|':
+			flushSeg()
+			if i+1 < len(command) && command[i+1] == c {
+				i++
+			}
+		case '(', ')', '{', '}':
+			flushSeg()
+		default:
+			word.WriteByte(c)
+			inWord = true
+		}
+	}
+	flushSeg()
+	return segments
+}
+
+func highSignalShellArgv(argv []string) bool {
+	argv = unwrapShellPrefix(argv)
+	if len(argv) == 0 {
+		return false
+	}
+	rawProg := argv[0]
+	prog := strings.ToLower(path.Base(rawProg))
+	args := argv[1:]
+	switch prog {
+	case "sh", "bash", "zsh":
+		if len(args) == 0 {
+			return false
+		}
+		if args[0] == "-c" || args[0] == "-lc" {
+			if len(args) >= 2 {
+				return HighSignalShellCommand(args[1])
+			}
+			return false
+		}
+		return highSignalScriptArgv(args[0], args[1:])
+	case "git":
+		return highSignalGitArgv(args)
+	case "go":
+		return highSignalGoArgv(args)
+	case "devtool":
+		return highSignalDevtoolArgv(args)
+	case "npm", "pnpm", "yarn", "bun":
+		return highSignalNodePkgArgv(args)
+	case "npx":
+		if len(args) == 0 {
+			return false
+		}
+		sub := strings.ToLower(path.Base(args[0]))
+		switch sub {
+		case "vitest", "jest", "playwright", "cypress", "tsc", "eslint", "prettier", "vite", "next", "turbo", "nx":
+			return true
+		}
+		return false
+	case "cargo":
+		if len(args) == 0 {
+			return false
+		}
+		switch strings.ToLower(args[0]) {
+		case "test", "build", "check", "clippy", "run", "install", "add", "remove", "update", "fmt":
+			return true
+		}
+		return false
+	case "swift":
+		if len(args) == 0 {
+			return false
+		}
+		switch strings.ToLower(args[0]) {
+		case "test", "build", "package":
+			return true
+		}
+		return false
+	case "pip", "pip3", "uv", "poetry", "pdm":
+		if len(args) == 0 {
+			return false
+		}
+		switch strings.ToLower(args[0]) {
+		case "install", "uninstall", "add", "remove", "sync", "lock", "upgrade", "run":
+			if strings.ToLower(args[0]) == "run" {
+				return highSignalShellArgv(args[1:])
+			}
+			return true
+		}
+		return false
+	case "python", "python3":
+		if len(args) >= 2 && args[0] == "-m" {
+			switch strings.ToLower(args[1]) {
+			case "pytest", "unittest", "build", "mypy", "ruff", "flake8", "black":
+				return true
+			case "pip":
+				return highSignalShellArgv(args[1:])
+			}
+		}
+		return false
+	case "brew":
+		if len(args) == 0 {
+			return false
+		}
+		switch strings.ToLower(args[0]) {
+		case "install", "uninstall", "upgrade", "reinstall", "tap", "untap":
+			return true
+		}
+		return false
+	case "apt", "apt-get", "dnf", "yum", "apk":
+		if len(args) == 0 {
+			return false
+		}
+		switch strings.ToLower(args[0]) {
+		case "install", "remove", "upgrade", "purge", "add", "del":
+			return true
+		}
+		return false
+	case "dotnet":
+		if len(args) == 0 {
+			return false
+		}
+		switch strings.ToLower(args[0]) {
+		case "test", "build", "publish", "add", "remove", "restore":
+			return true
+		}
+		return false
+	case "make", "cmake", "ninja", "bazel", "just", "xcodebuild",
+		"pytest", "vitest", "jest", "playwright", "cypress",
+		"golangci-lint", "eslint", "tsc", "mypy", "ruff",
+		"mvn", "gradle", "gradlew", "apply_patch":
 		return true
+	}
+	if strings.Contains(rawProg, "/") {
+		return highSignalScriptArgv(rawProg, args)
+	}
+	return false
+}
+
+func unwrapShellPrefix(argv []string) []string {
+	for len(argv) > 0 {
+		head := argv[0]
+		if isShellEnvAssignment(head) {
+			argv = argv[1:]
+			continue
+		}
+		switch strings.ToLower(path.Base(head)) {
+		case "env":
+			argv = argv[1:]
+			for len(argv) > 0 && (strings.HasPrefix(argv[0], "-") || isShellEnvAssignment(argv[0])) {
+				if argv[0] == "-u" && len(argv) >= 2 {
+					argv = argv[2:]
+					continue
+				}
+				argv = argv[1:]
+			}
+		case "command", "builtin", "time", "nohup", "!":
+			argv = argv[1:]
+		case "timeout":
+			argv = argv[1:]
+			for len(argv) > 0 && strings.HasPrefix(argv[0], "-") {
+				argv = argv[1:]
+			}
+			if len(argv) > 0 {
+				argv = argv[1:] // duration argument
+			}
+		default:
+			return argv
+		}
+	}
+	return argv
+}
+
+func isShellEnvAssignment(token string) bool {
+	eq := strings.IndexByte(token, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := token[i]
+		if i == 0 && !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+		if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func highSignalGitArgv(args []string) bool {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix":
+			if len(args) < 2 {
+				return false
+			}
+			args = args[2:]
+		default:
+			args = args[1:]
+		}
+	}
+	if len(args) == 0 {
+		return false
+	}
+	sub := strings.ToLower(args[0])
+	rest := args[1:]
+	switch sub {
+	case "commit", "merge", "rebase", "cherry-pick", "revert", "reset", "push", "pull", "am", "apply", "rm", "mv", "submodule":
+		return true
+	case "tag":
+		if len(rest) == 0 {
+			return false
+		}
+		for _, a := range rest {
+			if a == "-l" || a == "--list" || a == "-v" || a == "--verify" {
+				return false
+			}
+		}
+		return true
+	case "branch":
+		for _, a := range rest {
+			switch a {
+			case "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy":
+				return true
+			}
+		}
+		return false
+	case "checkout", "switch":
+		for _, a := range rest {
+			switch a {
+			case "-b", "-B", "-c", "-C", "--orphan":
+				return true
+			}
+		}
+		return false
+	case "stash":
+		if len(rest) == 0 {
+			return true
+		}
+		switch strings.ToLower(rest[0]) {
+		case "list", "show":
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func highSignalGoArgv(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToLower(args[0]) {
+	case "test", "build", "vet", "generate", "install", "run", "get":
+		return true
+	case "mod":
+		if len(args) < 2 {
+			return false
+		}
+		switch strings.ToLower(args[1]) {
+		case "tidy", "download", "vendor", "init", "edit":
+			return true
+		}
+	}
+	return false
+}
+
+func highSignalDevtoolArgv(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToLower(args[0]) {
+	case "check", "lint", "diff-guard", "build-release", "prepare-release-site":
+		return true
+	case "task":
+		if idx := slices.Index(args[1:], "--"); idx >= 0 && idx+2 < len(args) {
+			return highSignalShellArgv(args[idx+2:])
+		}
+		return false
+	}
+	return false
+}
+
+func highSignalScriptArgv(script string, args []string) bool {
+	base := strings.ToLower(path.Base(script))
+	switch base {
+	case "go.sh":
+		return highSignalGoArgv(args)
+	case "devtool.sh":
+		return highSignalDevtoolArgv(args)
+	case "bootstrap.sh", "install-hooks.sh":
+		return true
+	}
+	for _, kw := range []string{"verify", "check", "test", "build", "lint", "release"} {
+		if strings.Contains(base, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func highSignalNodePkgArgv(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToLower(args[0]) {
+	case "test", "t", "build", "lint", "typecheck", "check",
+		"install", "i", "add", "remove", "rm", "uninstall", "update", "up", "upgrade", "ci", "dedupe", "prune":
+		return true
+	case "run":
+		if len(args) < 2 {
+			return false
+		}
+		script := strings.ToLower(args[1])
+		for _, kw := range []string{"test", "build", "lint", "check", "typecheck", "verify", "e2e", "fmt", "format", "gen", "codegen", "migrate", "release"} {
+			if strings.Contains(script, kw) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -120,111 +507,6 @@ func traceAdmissionFailure(fields map[string]any) bool {
 		if hooks.TraceControlFailed(result) {
 			return true
 		}
-	}
-	return false
-}
-
-// Parameters in alternate envelopes are checked too. Top-level fields shared
-// with result metadata are left to the outcome and identity checks.
-func traceAdmissionParams(fields map[string]any, command, group string) bool {
-	for key, value := range fields {
-		switch hooks.TraceCommandKey(key) {
-		case "method_params", "tool_input", "params", "arguments", "args", "input":
-			switch params := value.(type) {
-			case map[string]any:
-				for field, arg := range params {
-					if !passiveTraceParam(field, arg, command, group) {
-						return false
-					}
-				}
-			case string:
-				if !passiveTraceParam("input", params, command, group) {
-					return false
-				}
-			default:
-				return false
-			}
-		case "origin_function", "tool_name", "host", "agent_kind", "status", "event", "event_name", "hook_event_name",
-			"call_id", "tool_use_id", "time", "timestamp", "error", "error_message", "errormessage", "is_error", "iserror",
-			"exit_code", "exitcode", "method_return_value", "result", "output", "stdout", "stderr", "content", "tool_output":
-			// These fields describe the call or its output.
-		default:
-			if !passiveTraceParam(key, value, command, group) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func passiveTraceParam(key string, value any, command, group string) bool {
-	key = hooks.TraceCommandKey(key)
-	text, isText := value.(string)
-	if command != "" {
-		switch key {
-		case "command", "cmd", "commandline", "command_line", "input":
-			return isText && !strings.ContainsAny(text, "\r\n") && strings.TrimSpace(text) == command
-		case "shell":
-			switch text {
-			case "sh", "bash", "zsh", "/bin/sh", "/bin/bash", "/bin/zsh":
-				return true
-			}
-		case "cwd", "workdir", "working_directory", "description", "session_id":
-			return isText
-		case "timeout", "timeout_ms", "yield_time_ms", "max_output_tokens":
-			return traceNumberParam(value)
-		}
-		return false
-	}
-	switch key {
-	case "path", "file", "file_path", "filepath", "filename", "file_name", "directory", "dir", "cwd", "uri",
-		"notebook_path", "absolute_path", "target_file", "symbol", "code_item", "page_token", "cursor":
-		return isText
-	case "offset", "limit", "start_line", "end_line", "start", "end", "line", "line_start", "line_end", "page", "page_size", "max_results", "startline", "endline", "byteoffset":
-		if isText {
-			return traceInteger.MatchString(text)
-		}
-		return traceNumberParam(value)
-	case "range":
-		bounds, ok := value.([]any)
-		return ok && len(bounds) == 2 && traceNumberParam(bounds[0]) && traceNumberParam(bounds[1])
-	case "paths":
-		paths, ok := value.([]any)
-		return ok && !slices.ContainsFunc(paths, func(path any) bool {
-			_, isPath := path.(string)
-			return !isPath
-		})
-	case "query", "pattern", "glob", "filter", "include", "exclude", "file_type":
-		return group == "search" && isText
-	case "servername":
-		return group == "resource" && isText
-	case "since":
-		if group != "board" {
-			return false
-		}
-		if isText {
-			return traceInteger.MatchString(text)
-		}
-		return traceNumberParam(value)
-	case "seqs":
-		seqs, ok := value.([]any)
-		return group == "board" && ok && !slices.ContainsFunc(seqs, func(seq any) bool { return !traceNumberParam(seq) })
-	case "status", "mentions_only":
-		_, ok := value.(bool)
-		return group == "board" && ok
-	case "channel":
-		return group == "board" && isText
-	case "recursive", "ignore_case", "case_sensitive", "hidden":
-		_, ok := value.(bool)
-		return group == "search" && ok
-	}
-	return false
-}
-
-func traceNumberParam(value any) bool {
-	switch value.(type) {
-	case json.Number, float64, int:
-		return true
 	}
 	return false
 }

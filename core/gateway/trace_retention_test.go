@@ -269,6 +269,77 @@ func TestTraceRetentionEscapedSizeMatchesWire(t *testing.T) {
 	}
 }
 
+func TestTraceRetentionStripsFileWriteBodiesAndKeepsPaths(t *testing.T) {
+	t.Run("write_file and edit_file keep path metadata and omit content body", func(t *testing.T) {
+		writeFields := map[string]any{
+			"origin_function": "write_file",
+			"status":          "success",
+			"method_params": map[string]any{
+				"Path":      "/repo/app/foo.go",
+				"Content":   "package app\nfunc hello() {}\n",
+				"Overwrite": true,
+			},
+		}
+		out := tracepolicy.Retain(writeFields)
+		params := out["method_params"].(map[string]any)
+		if params["Path"] != "/repo/app/foo.go" || params["Overwrite"] != true {
+			t.Fatalf("write_file metadata lost: %+v", params)
+		}
+		if got, _ := params["Content"].(string); !strings.HasPrefix(got, "⟦file content omitted; chars=") {
+			t.Fatalf("write_file Content not omitted: %q", got)
+		}
+		if orig := writeFields["method_params"].(map[string]any)["Content"]; orig != "package app\nfunc hello() {}\n" {
+			t.Fatalf("caller map mutated: %v", orig)
+		}
+
+		editFields := map[string]any{
+			"origin_function": "edit_file",
+			"status":          "success",
+			"method_params": map[string]any{
+				"Path":        "/repo/app/foo.go",
+				"Target":      "old line",
+				"Replacement": "new line",
+			},
+		}
+		editOut := tracepolicy.Retain(editFields)
+		editParams := editOut["method_params"].(map[string]any)
+		if editParams["Path"] != "/repo/app/foo.go" ||
+			editParams["Target"] != "⟦file content omitted; chars=8⟧" ||
+			editParams["Replacement"] != "⟦file content omitted; chars=8⟧" {
+			t.Fatalf("edit_file params = %+v", editParams)
+		}
+	})
+
+	t.Run("apply_patch extracts file paths and omits patch body", func(t *testing.T) {
+		patch := "*** Begin Patch\n*** Update File: core/a.go\n@@\n-old\n+new\n*** Add File: core/b.go\n+hello\n*** End Patch"
+		out := tracepolicy.Retain(map[string]any{
+			"origin_function": "apply_patch",
+			"status":          "success",
+			"method_params":   map[string]any{"input": patch},
+		})
+		params := out["method_params"].(map[string]any)
+		gotPaths, _ := params["paths"].([]any)
+		if len(gotPaths) != 2 || gotPaths[0] != "core/a.go" || gotPaths[1] != "core/b.go" {
+			t.Fatalf("apply_patch extracted paths = %#v", gotPaths)
+		}
+		if got, _ := params["input"].(string); !strings.HasPrefix(got, "⟦file content omitted; chars=") {
+			t.Fatalf("apply_patch input not omitted: %q", got)
+		}
+	})
+
+	t.Run("git commit preserves full commit message parameter", func(t *testing.T) {
+		cmd := `git commit -m "feat(trace): keep commit messages intact"`
+		out := tracepolicy.Retain(map[string]any{
+			"origin_function": "run_command",
+			"status":          "success",
+			"method_params":   map[string]any{"CommandLine": cmd},
+		})
+		if got := out["method_params"].(map[string]any)["CommandLine"]; got != cmd {
+			t.Fatalf("git commit CommandLine altered: %v", got)
+		}
+	})
+}
+
 func BenchmarkTraceRetentionLargeResult(b *testing.B) {
 	result := strings.Repeat("line of output < 42\n", 1<<16)
 	fields := map[string]any{"origin_function": "Bash", "status": "error", "result": result}

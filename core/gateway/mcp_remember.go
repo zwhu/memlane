@@ -67,6 +67,7 @@ func (m rememberService) Remember(ctx context.Context, in mcp.RememberRequest) (
 			return mcp.RememberResult{OK: true, Status: "skipped", DatasetID: in.Project.DatasetID}, nil
 		}
 		if tracepolicy.LowSignalAutoTrace(in.Agent.Kind, normalized, command, uncertain) {
+			m.server.touchSessionExtractSchedule(ctx, in.Project.DatasetID, session, in.Agent.ID, firstNonEmptyString(in.ReceiptUser, in.Agent.PrincipalID, in.Agent.ID))
 			return mcp.RememberResult{OK: true, Status: "skipped", DatasetID: in.Project.DatasetID}, nil
 		}
 		fields = normalized

@@ -25,7 +25,173 @@ const (
 	traceOmitted     = OmittedMarker
 )
 
-var traceMarker = regexp.MustCompile(`⟦(?:media omitted; chars=[0-9]+|omitted [0-9]+ runes|omitted members)⟧`)
+var traceMarker = regexp.MustCompile(`⟦(?:media omitted; chars=[0-9]+|file content omitted; (?:chars|items)=[0-9]+|omitted [0-9]+ runes|omitted members)⟧`)
+
+var traceFileBodyKeys = map[string]struct{}{
+	"content": {}, "codecontent": {}, "code_content": {}, "text": {},
+	"target": {}, "replacement": {},
+	"targetcontent": {}, "target_content": {},
+	"replacementcontent": {}, "replacement_content": {},
+	"old_string": {}, "new_string": {}, "old_str": {}, "new_str": {},
+	"oldtext": {}, "newtext": {}, "old_text": {}, "new_text": {},
+	"patch": {}, "diff": {}, "edits": {},
+	"replacementchunks": {}, "replacement_chunks": {},
+}
+
+var traceFilePathKeys = map[string]struct{}{
+	"path": {}, "paths": {}, "file": {}, "file_path": {}, "filepath": {},
+	"target_file": {}, "targetfile": {}, "filename": {}, "file_name": {},
+	"absolute_path": {}, "notebook_path": {},
+}
+
+func fileContentOmittedMarker(n int) string {
+	return "⟦file content omitted; chars=" + strconv.Itoa(n) + "⟧"
+}
+
+func fileItemsOmittedMarker(n int) string {
+	return "⟦file content omitted; items=" + strconv.Itoa(n) + "⟧"
+}
+
+func isApplyPatchTool(name string) bool {
+	key := hooks.TraceCommandKey(name)
+	return key == "apply_patch" || strings.HasSuffix(key, "__apply_patch") || strings.HasSuffix(key, ".apply_patch")
+}
+
+func hasFilePathKey(m map[string]any) bool {
+	for k, v := range m {
+		if _, ok := traceFilePathKeys[hooks.TraceCommandKey(k)]; !ok {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			if strings.TrimSpace(x) != "" {
+				return true
+			}
+		case []any:
+			if len(x) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractPatchFilePaths(text string) []string {
+	var paths []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "/dev/null" {
+			return
+		}
+		if !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		for _, prefix := range []string{"*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "} {
+			if rest, ok := strings.CutPrefix(trimmed, prefix); ok {
+				add(rest)
+			}
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "+++ "); ok {
+			rest = strings.TrimPrefix(rest, "b/")
+			add(rest)
+		}
+	}
+	return paths
+}
+
+func stripFileWriteParams(out map[string]any) []string {
+	tool := traceTool(out)
+	if !IsFileWriteTool(tool) {
+		return nil
+	}
+	applyPatch := isApplyPatchTool(tool)
+	var changed []string
+	mark := func(key string) {
+		if !slices.Contains(changed, key) {
+			changed = append(changed, key)
+		}
+	}
+	isBodyKey := func(k string) bool {
+		key := hooks.TraceCommandKey(k)
+		if _, ok := traceFileBodyKeys[key]; ok {
+			return true
+		}
+		return applyPatch && (key == "input" || key == "command" || key == "cmd")
+	}
+	for _, containerKey := range []string{"method_params", "tool_input", "params", "arguments", "args"} {
+		raw, exists := out[containerKey]
+		if !exists {
+			continue
+		}
+		params, ok := raw.(map[string]any)
+		if !ok || len(params) == 0 {
+			continue
+		}
+		var cloned map[string]any
+		hasPath := hasFilePathKey(params)
+		var extractedPaths []string
+		for k, v := range params {
+			if !isBodyKey(k) {
+				continue
+			}
+			switch val := v.(type) {
+			case string:
+				if val == "" || traceMarker.MatchString(val) && strings.HasPrefix(val, "⟦file content omitted;") {
+					continue
+				}
+				if !hasPath {
+					for _, p := range extractPatchFilePaths(val) {
+						if !slices.Contains(extractedPaths, p) {
+							extractedPaths = append(extractedPaths, p)
+						}
+					}
+				}
+				if cloned == nil {
+					cloned = maps.Clone(params)
+				}
+				cloned[k] = fileContentOmittedMarker(utf8.RuneCountInString(val))
+			case []any:
+				if len(val) == 0 {
+					continue
+				}
+				if cloned == nil {
+					cloned = maps.Clone(params)
+				}
+				cloned[k] = fileItemsOmittedMarker(len(val))
+			}
+		}
+		if cloned != nil {
+			if !hasPath && len(extractedPaths) > 0 {
+				pathAny := make([]any, len(extractedPaths))
+				for i, p := range extractedPaths {
+					pathAny[i] = p
+				}
+				cloned["paths"] = pathAny
+			}
+			out[containerKey] = cloned
+			mark(containerKey)
+		}
+	}
+	if applyPatch {
+		for _, topKey := range []string{"command", "input", "patch", "diff"} {
+			if val, ok := out[topKey].(string); ok && val != "" && !strings.HasPrefix(val, "⟦file content omitted;") {
+				if paths := extractPatchFilePaths(val); len(paths) > 0 && !hasFilePathKey(out) {
+					pathAny := make([]any, len(paths))
+					for i, p := range paths {
+						pathAny[i] = p
+					}
+					out["paths"] = pathAny
+				}
+				out[topKey] = fileContentOmittedMarker(utf8.RuneCountInString(val))
+				mark(topKey)
+			}
+		}
+	}
+	return changed
+}
 
 var traceDataURIHeader = regexp.MustCompile(`(?i)data:[^,:\s"'<>]*;base64,`)
 
@@ -292,6 +458,9 @@ func RetainWithCommand(fields map[string]any, command traceCommandInfo) map[stri
 		if out["error_message"] != message {
 			changed = append(changed, "error_message")
 		}
+	}
+	if paramChanged := stripFileWriteParams(out); len(paramChanged) > 0 {
+		changed = append(changed, paramChanged...)
 	}
 	if len(changed) > 0 {
 		out["trace_retention"] = map[string]any{"version": 1, "original_bytes": original,

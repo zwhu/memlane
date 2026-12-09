@@ -10,12 +10,12 @@ import (
 func TestTraceRetentionEvidenceUsesOnlyRealFragments(t *testing.T) {
 	payload := map[string]any{
 		"origin_function": "run_command", "status": "error",
-		"method_params":       map[string]any{"command": "cat retained-parameter.go"},
+		"method_params":       map[string]any{"command": "cat retained-parameter.go", "Content": "⟦file content omitted; chars=900⟧"},
 		"method_return_value": `{"stderr":"real retained start ⟦omitted 420 runes⟧ real retained ending","image":"⟦media omitted; chars=12000⟧","_memlane_omitted":"⟦omitted members⟧"}`,
 		"result":              map[string]any{"message": "unique result fragment"},
 		"output":              []any{"independent phrase ⟦omitted 83 runes⟧ suffix", "independent phrase suffix", "⟦omitted members⟧"},
 		"error_message":       "runner timeout ⟦omitted 4000 runes⟧ process group terminated",
-		"trace_retention":     map[string]any{"version": json.Number("1"), "fields": []any{"method_return_value", "output", "error_message"}},
+		"trace_retention":     map[string]any{"version": json.Number("1"), "fields": []any{"method_params", "method_return_value", "output", "error_message"}},
 	}
 	entry := sourceEntryTexts{Kind: RawEntryKindTrace, ToolValues: traceSourceValues(payload)}
 	for _, phrase := range []string{"real retained start", "real retained ending", "cat retained-parameter.go", "runner timeout", "process group terminated", "unique result fragment", "independent phrase suffix"} {
@@ -23,7 +23,7 @@ func TestTraceRetentionEvidenceUsesOnlyRealFragments(t *testing.T) {
 			t.Errorf("rejected genuine evidence %q", phrase)
 		}
 	}
-	for _, phrase := range []string{"retained start real retained ending", "runner timeout process group terminated", "omitted 420 runes", "media omitted", "chars=12000", "omitted members", "removed middle secret", "_memlane_omitted"} {
+	for _, phrase := range []string{"retained start real retained ending", "runner timeout process group terminated", "omitted 420 runes", "media omitted", "chars=12000", "file content omitted", "chars=900", "omitted members", "removed middle secret", "_memlane_omitted"} {
 		if matchesSourcePhrase(entry, "tool", phrase) {
 			t.Errorf("accepted generated or missing evidence %q", phrase)
 		}

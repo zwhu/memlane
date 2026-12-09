@@ -101,11 +101,11 @@ func TestSessionExtractTraceKeepAliveDoesNotTriggerQABatch(t *testing.T) {
 	}
 
 	time.Sleep(80 * time.Millisecond)
-	// Send 6 traces (> SessionExtractBatchSize=4): must slide deadline, NOT trigger batch release.
+	// Send 6 high-signal traces (> SessionExtractBatchSize=4): must slide deadline, NOT trigger batch release.
 	for i := range 6 {
 		agentRequest(t, s, "/ingest", fmt.Sprintf(`{
 			"project_id":"p","session_id":"s-trace","message_id":"tr-%d","kind":"capture_trace",
-			"content":{"origin_function":"read_file","method_parameters":{"path":"f%d.go"}}
+			"content":{"origin_function":"edit_file","method_params":{"Path":"f%d.go","Target":"a","Replacement":"b"}}
 		}`, i, i), http.StatusAccepted)
 		processExpectedInboxWork(t, s)
 	}
@@ -337,7 +337,7 @@ func TestSessionExtractRetryBackoffUntouchedByNewQAAndTrace(t *testing.T) {
 	// Now send 2 new QAs (hits BatchSize=2) plus a trace in the same session.
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-backoff","message_id":"tr1","kind":"capture_trace",
-		"content":{"origin_function":"read_file","method_parameters":{"path":"f.go"}}
+		"content":{"origin_function":"edit_file","method_params":{"Path":"f.go","Target":"a","Replacement":"b"}}
 	}`, http.StatusAccepted)
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-backoff","message_id":"m2","kind":"capture_qa",
@@ -462,5 +462,41 @@ func TestSessionExtractLegacyFallbackOnlyBackwardCompat(t *testing.T) {
 		if !ok || due.Before(time.Now().UTC().Add(50*time.Minute)) {
 			t.Fatalf("fallback-only QA %s ready=%q should remain ~1h in the future", id, ready)
 		}
+	}
+}
+
+// 10. Low-signal automatic traces skipped at L2 do not persist a row yet still slide deferred QA idle deadline.
+func TestSessionExtractSkippedLowSignalTraceStillSlidesIdle(t *testing.T) {
+	s, store, _ := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 1
+		cfg.SessionExtractIdle = 220 * time.Millisecond
+		cfg.SessionExtractFallback = 2 * time.Second
+		cfg.SessionExtractBatchSize = 12
+	})
+	grantTestProject(t, s, domain.AccessMaintain)
+	enableToolEvidence(t, store)
+
+	qa1 := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-skip-keepalive","message_id":"qa1","kind":"capture_qa",
+		"content":{"question":"inspect files","answer":"reading"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+	processExpectedInboxWork(t, s)
+	_, readyBefore := queryMessageSchedule(t, store, qa1)
+	if readyBefore == "" {
+		t.Fatal("QA1 should be deferred")
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	checkTraceSkip(t, s, `{
+		"project_id":"p","session_id":"s-skip-keepalive","message_id":"tr-read","kind":"capture_trace",
+		"content":{"origin_function":"read_file","status":"success","method_params":{"Path":"README.md"}}
+	}`, traceSkipLowSignal)
+
+	_, readyAfter := queryMessageSchedule(t, store, qa1)
+	if readyAfter == "" || readyAfter <= readyBefore {
+		t.Fatalf("skipped low-signal trace should still slide QA1 ready_at: before=%q after=%q", readyBefore, readyAfter)
+	}
+	if got := countRows(t, store, "messages"); got != 1 {
+		t.Fatalf("skipped low-signal trace must not persist a message row, got %d rows", got)
 	}
 }

@@ -367,6 +367,36 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithSchedule(ctx context.Context, m 
 	return task, m.DeliveryPurpose, err
 }
 
+// TouchSessionExtractSchedule slides the idle debounce deadline for any
+// already-deferred automatic QA rows in the session without persisting a new
+// message row (used when low-signal automatic traces are skipped at L2).
+func (s *UnifiedStore) TouchSessionExtractSchedule(ctx context.Context, dataset, session, agent, user string, policy SessionExtractPolicy, now time.Time) (bool, error) {
+	if !policy.enabled() || dataset == "" || session == "" {
+		return false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	var hasDeferred int
+	if err := s.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages
+		WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND `+unifiedDeferredAutoQA+`)`,
+		dataset, session, agent, user).Scan(&hasDeferred); err != nil {
+		return false, err
+	}
+	if hasDeferred == 0 {
+		return false, nil
+	}
+	var released bool
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		released, txErr = applySessionExtractScheduleTx(ctx, tx, dataset, session, agent, user, policy, now)
+		return txErr
+	})
+	return released, err
+}
+
 func applySessionExtractScheduleTx(ctx context.Context, tx *sql.Tx, dataset, session, agent, user string, policy SessionExtractPolicy, now time.Time) (bool, error) {
 	if !policy.enabled() || dataset == "" || session == "" {
 		return false, nil

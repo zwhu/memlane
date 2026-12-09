@@ -1006,6 +1006,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		}
 		hostMatches := req.Host == "" || tracepolicy.AdmissionHost(req.Host) == tracepolicy.AdmissionHost(agent.Kind)
 		if automatic && hostMatches && tracepolicy.LowSignalAutoTrace(agent.Kind, normalized, command, uncertainExit) {
+			s.touchSessionExtractSchedule(ctx, p.DatasetID, req.SessionID, agent.ID, firstNonEmptyString(req.UserID, agent.PrincipalID, agent.ID))
 			writeTraceSkip(w, traceSkipLowSignal)
 			return
 		}
@@ -1070,6 +1071,20 @@ func isArchiveOnlySubagent(parentSessionID, subagentRole string) bool {
 	parentSessionID = strings.TrimSpace(parentSessionID)
 	subagentRole = strings.TrimSpace(subagentRole)
 	return (parentSessionID != "" || subagentRole != "") && !strings.EqualFold(subagentRole, "btw")
+}
+
+func (s *Server) touchSessionExtractSchedule(ctx context.Context, dataset, session, agent, user string) {
+	policy := s.sessionExtractPolicy()
+	if (policy.Idle <= 0 && policy.Fallback <= 0 && policy.BatchQAs <= 0) || s.store == nil {
+		return
+	}
+	released, err := s.store.TouchSessionExtractSchedule(ctx, dataset, session, agent, user, policy, time.Now().UTC())
+	if err != nil {
+		return // best-effort keepalive on skipped trace; extract still runs on idle/fallback deadline
+	}
+	if released && s.inbox != nil {
+		s.inbox.Notify()
+	}
 }
 
 func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent domain.Agent, p domain.Project,
