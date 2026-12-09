@@ -421,3 +421,23 @@ func TestMarkRefreshDueReloadsImmediatelyInsteadOfDeferring(t *testing.T) {
 	require(t, c.RefreshIfDue(now), "RefreshIfDue deferred instead of reloading after MarkRefreshDue")
 	requiref(t, reloads == 1, "expected 1 reload after MarkRefreshDue, got %d", reloads)
 }
+
+func TestHeatmapLevelThresholds(t *testing.T) {
+	cases := []struct {
+		count int
+		want  int
+	}{
+		{0, 0},
+		{1, 1},
+		{29, 1},
+		{30, 2},
+		{99, 2},
+		{100, 3},
+		{249, 3},
+		{250, 4},
+		{304, 4},
+	}
+	for _, tc := range cases {
+		requiref(t, heatmapLevel(tc.count) == tc.want, "heatmapLevel(%d) = %d, want %d", tc.count, heatmapLevel(tc.count), tc.want)
+	}
+}

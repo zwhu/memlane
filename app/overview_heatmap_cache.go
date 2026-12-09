@@ -39,22 +39,28 @@ func (a *overviewPage) CachedHeatmapCells(now, today, start, gridStart time.Time
 			}
 			date, level := d.Format("2006-01-02"), 0
 			if v.Loaded {
-				switch count := buckets[date]; {
-				case count >= 10:
-					level = 4
-				case count >= 6:
-					level = 3
-				case count >= 3:
-					level = 2
-				case count > 0:
-					level = 1
-				}
+				level = heatmapLevel(buckets[date])
 			}
 			cells = append(cells, overviewHeatmapCell{Week: w, Weekday: wd, Date: date, Level: level})
 		}
 	}
 	v.HeatmapCache, v.cachedHeatmap, v.cachedHeatmapLoaded, v.cachedHeatmapWeeks = cells, stamp, v.Loaded, weeks
 	return v.HeatmapCache
+}
+
+func heatmapLevel(count int) int {
+	switch {
+	case count >= 250:
+		return 4
+	case count >= 100:
+		return 3
+	case count >= 30:
+		return 2
+	case count > 0:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func Buckets(items []Item, date func(Item) (string, bool)) map[string]int {

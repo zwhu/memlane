@@ -379,7 +379,7 @@ secondInFlight:
 			break
 		}
 	}
-	requiref(t, todayCellLevel == 4, "expected lit heatmap cell level 4 for today, got %d", todayCellLevel)
+	requiref(t, todayCellLevel == 2, "expected lit heatmap cell level 2 for today (count=37), got %d", todayCellLevel)
 	assertHasText(t, ttAfter, "37", "增量提炼完成并实时刷新", "Memlane · 已完成")
 	require(t, !ttAfter.HasText("暂无记忆") && !ttAfter.HasText("正在读取记忆"), "background SSE refresh left empty/spinner state")
 	requiref(t, a.overviewState.PageRun == pageRunBefore && a.overviewState.KnowledgeRun == knowledgeRunBefore,
