@@ -258,7 +258,7 @@ func goImportBoundary(rel, imported string) string {
 		return "core/wire 仅允许导入 Go 标准库，禁止导入 " + imported
 	case inPackage("core/engine/cognee"):
 		return "Cognee 引擎已退役，禁止导入 " + imported
-	case native && (local || imported == memlaneModule) && pkg != "core/engine" && !inPackage("core/engine/native"):
+	case native && (local || imported == memlaneModule) && pkg != "core/engine" && pkg != "kit/llm" && !inPackage("core/engine/native"):
 		return "core/engine/native 禁止导入 " + imported
 	case inPackage("core/engine/native") && !native && !strings.HasPrefix(rel, "cmd/") && path.Dir(rel) != "core/engine":
 		return "只有原生引擎、引擎工厂和 cmd 可以导入 " + imported

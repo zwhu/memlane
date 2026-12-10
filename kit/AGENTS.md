@@ -1,6 +1,6 @@
 # Memlane 通用底座护栏（`kit/`）
 
-本文件为改动 `kit/`（`agents/`、`daemon/`、`ui/`）时的常驻护栏。
+本文件为改动 `kit/`（`agents/`、`llm/`、`daemon/`、`ui/`）时的常驻护栏。
 
 ## 1. 零业务污染红线
 
@@ -12,6 +12,8 @@
 - **`kit/agents`（宿主发现、配置编辑与 2A CLI 模型代理 `bridge/`）**：
   - **仅改受管项**：JSON/JSONC/TOML 配置编辑须保留注释并原子写入，仅修改带 Memlane 受管标识（`_memlane_managed`）的条目，严禁触碰无关插件、MCP、密钥与历史会话。
   - **模型代理隔离（`bridge/`）**：按 `BridgeDriver` 注册表（`drivers.go`）与统一故障分类 `FaultClass`（`fault.go`）执行隔离调用，仅提取目标必要认证状态到单次隔离临时目录，不加载日常插件、hooks/skills、历史或项目工具；遵守参数不补默认值契约（桥接不开放不受支持字段）。
+- **`kit/llm`（直连 LLM HTTP 传输客户端）**：
+  - 仅依赖 Go 标准库，承载 OpenAI-compatible `/chat/completions`、Anthropic `/v1/messages` 与 Ollama 本地端点传输、idle-read 超时、禁重定向凭据绑定、usage 提取与 JSON Schema 校验；严禁混入 Memlane 领域错误码或业务探针文案。
 - **`kit/ui`（原生组件、令牌与动效原语）**：
   - 统一承载双外观令牌、字体/字号/间距/圆角常量与通用组件，同步遵守 [app/AGENTS.md](../app/AGENTS.md) 的字重（禁 `.Bold()`）、4px 栅格、`HoverIntent`、`Dialog` 与 `ReduceMotion` 规范。
 - **`kit/daemon`（单进程守护与单实例锁）**：

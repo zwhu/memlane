@@ -20,7 +20,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 | --- | --- | --- | --- |
 | `app/` | Go | MyGo 原生桌面端（根包承载主窗口、托盘、总览/阅读/全局搜索页面，项目页四标签「记忆｜原始记录｜遗忘盒子｜管理」+ 无环子包 `shell/`、`settings/`（含两步首装向导 `settings/onboarding.go`）与传输包 `api/`，不落盘正文副本） | [app/AGENTS.md](app/AGENTS.md) |
 | `core/` | Go | 业务核心：`domain/`（统一 `ValidateStorePath`）、`gateway/`（单一 `/api/*` 控制面，含 `eventbus/`、`tracepolicy/`、`recall/`、`mcp/`、`completion/`、`agentauth/`）、`engine/`（含 `native`）、`hooks/`（含 `assets/pi/` 与 `assets/skills/`）、`profiles/`（含 `prompts/`） | [core/AGENTS.md](core/AGENTS.md) |
-| `kit/` | Go | 零业务通用底座：`agents/`（含 `bridge/`）、`daemon/`（单进程守护）、`ui/` | [kit/AGENTS.md](kit/AGENTS.md) |
+| `kit/` | Go | 零业务通用底座：`agents/`（含 `bridge/`）、`llm/`（直连 LLM HTTP 客户端）、`daemon/`（单进程守护）、`ui/` | [kit/AGENTS.md](kit/AGENTS.md) |
 | `internal/` | Go | 运行编排：`bootstrap/`、`setupcli/`、`controlplane/`、`runtimeassets/`、`updates/` | — |
 | `cmd/memlane/` | Go | 单一多模式二进制入口：`app` / `daemon` / `hook` / `mcp` / `setup` / `dev` | — |
 | `assets/` | 静态 / Go | 品牌图标（`branding/`，就近 `//go:embed`） | — |

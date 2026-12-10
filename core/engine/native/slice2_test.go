@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/kit/llm"
 )
 
 type completionFunc func(context.Context, CompletionRequest) (string, error)
@@ -558,11 +559,11 @@ func TestTurnHeaderPreservesLongAuditAnswerAndHeadTailClips(t *testing.T) {
 
 func TestHTTPCompleterBridgeHeaderTimeoutSelection(t *testing.T) {
 	h := NewHTTPCompleter()
-	if h.Client != defaultCompletionClient {
+	if h.Client != llm.DefaultHTTPClient() {
 		t.Fatal("constructor should use the default client")
 	}
 	transport := func(bridge bool) *http.Transport {
-		return h.completionClient(bridge).Transport.(*http.Transport)
+		return h.llmClient().HTTPClient(bridge).Transport.(*http.Transport)
 	}
 	if got := transport(true).ResponseHeaderTimeout; got != 6*time.Minute {
 		t.Fatal(got)
@@ -574,7 +575,7 @@ func TestHTTPCompleterBridgeHeaderTimeoutSelection(t *testing.T) {
 	e, _ := openV30TestConfig(t, Config{BridgeResponseHeaderTimeout: override})
 	h = e.httpCompleter
 	if transport(true).ResponseHeaderTimeout != override || transport(false).ResponseHeaderTimeout != 90*time.Second ||
-		defaultBridgeCompletionClient.Transport.(*http.Transport).ResponseHeaderTimeout != 6*time.Minute {
+		llm.DefaultExtendedHTTPClient().Transport.(*http.Transport).ResponseHeaderTimeout != 6*time.Minute {
 		t.Fatal("default client override leaked across modes")
 	}
 	custom := &http.Transport{ResponseHeaderTimeout: time.Second}
@@ -585,7 +586,7 @@ func TestHTTPCompleterBridgeHeaderTimeoutSelection(t *testing.T) {
 	}
 	opaque := transportFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("unexpected request") })
 	h.Client.Transport = &opaque
-	if h.completionClient(true).Transport != &opaque {
+	if h.llmClient().HTTPClient(true).Transport != &opaque {
 		t.Fatal("custom round tripper was replaced")
 	}
 }

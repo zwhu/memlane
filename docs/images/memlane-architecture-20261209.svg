@@ -126,7 +126,7 @@
     </g>
 
     <text x="96" y="45" class="sans" font-size="21" font-weight="700" fill="#0F172A">Memlane 系统架构全景</text>
-    <text x="96" y="67" class="sans" font-size="12" fill="#475569">2026-12-09 · 纯 Go 单一多模式二进制 · 内嵌原生记忆引擎 · 本地 SQLite 单库 · 全仓零 Python</text>
+    <text x="96" y="67" class="sans" font-size="12" fill="#475569">2026-12-09 · 纯 Go 单一多模式二进制 · 内嵌原生记忆引擎 · 本地 SQLite + FTS5 单库</text>
 
     <rect x="1084" y="34" width="132" height="28" rx="14" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
     <text x="1150" y="52" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#334155">v0.1.0-beta.3</text>
@@ -282,7 +282,7 @@
     <!-- 两层实时收件箱 -->
     <rect x="622" y="445" width="592" height="54" rx="9" fill="url(#gw-strip-grad)" stroke="#F59E0B" stroke-width="1.1"/>
     <text x="636" y="466" class="sans" font-size="12" font-weight="700" fill="#92400E">异步提炼队列（InboxWorker · Capture → Memory 防饿死切片调度）</text>
-    <text x="636" y="486" class="sans" font-size="11" fill="#78350F">同会话 FIFO 整轮切片 · 跨会话小批优先防饿死 · 声明式 DecideSettlement · 休眠检测与一键重试</text>
+    <text x="636" y="486" class="sans" font-size="11" fill="#78350F">同会话 FIFO 整轮切片 · 跨会话小批优先防饿死 · 声明式 DecideSettlement · 故障/休眠结算与一键重试</text>
 
     <!-- 右上子卡：core/hooks + internal/{bootstrap,setupcli} 与 core/domain -->
     <rect x="1244" y="332" width="392" height="48" rx="9" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.1"/>
@@ -298,7 +298,7 @@
     <text x="1258" y="432" class="sans" font-size="11.2" font-weight="600" fill="#0F172A">领域模型与统一单库治理（自动无损升级）</text>
     <text x="1258" y="453" class="sans" font-size="11" fill="#334155">• 项目 / 独立主体 ACL / 宿主连接 / 采集回执</text>
     <text x="1258" y="473" class="sans" font-size="11" fill="#334155">• 召回打点 · 提炼配置与验证账本 · 遗忘盒子</text>
-    <text x="1258" y="493" class="sans" font-size="11" fill="#334155">• 历史库只读保护（拒绝打开旧版不兼容库）</text>
+    <text x="1258" y="493" class="sans" font-size="11" fill="#334155">• 单写者事务协调与存储路径安全校验</text>
 
     <!-- 下排左：core/engine（引擎无关抽象） -->
     <rect x="608" y="522" width="448" height="154" rx="11" fill="#F8FAFC" stroke="#93C5FD" stroke-width="1.2"/>
@@ -355,25 +355,32 @@
     <text x="1148" y="756" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#334155">DG006 + arch_guard_test.go 强制守卫</text>
 
     <!-- kit/ui -->
-    <rect x="44" y="776" width="404" height="68" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.1"/>
+    <rect x="44" y="776" width="300" height="68" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.1"/>
     <text x="58" y="797" class="mono" font-size="12" font-weight="700" fill="#3730A3">kit/ui</text>
-    <text x="114" y="797" class="sans" font-size="11" font-weight="600" fill="#64748B">通用 MyGo 原生界面库</text>
-    <text x="58" y="817" class="sans" font-size="11" fill="#334155">V4 浅/深外观令牌 · 通用控件 · 动效与减少动态效果</text>
-    <text x="58" y="834" class="mono" font-size="9.8" fill="#64748B">theme · controls · motion_tokens · virtual list</text>
+    <text x="112" y="797" class="sans" font-size="11" font-weight="600" fill="#64748B">通用 MyGo 原生界面库</text>
+    <text x="58" y="817" class="sans" font-size="10.6" fill="#334155">V4 浅/深外观令牌 · 通用控件 · 动效</text>
+    <text x="58" y="834" class="mono" font-size="9.5" fill="#64748B">theme · controls · motion_tokens</text>
 
     <!-- kit/daemon -->
-    <rect x="466" y="776" width="404" height="68" rx="9" fill="#FFFBFB" stroke="#FDA4AF" stroke-width="1.2"/>
-    <text x="480" y="797" class="mono" font-size="12" font-weight="700" fill="#9F1239">kit/daemon</text>
-    <text x="568" y="797" class="sans" font-size="11" font-weight="600" fill="#BE123C">单进程原生守护引擎</text>
-    <text x="480" y="817" class="sans" font-size="11" fill="#334155">.service-owner flock · Setsid 进程组 · 活 inode 日志截尾</text>
-    <text x="480" y="834" class="sans" font-size="10.5" fill="#64748B">M1 保活/退出策略 · 优雅停服 · 崩溃不静默自启</text>
+    <rect x="360" y="776" width="300" height="68" rx="9" fill="#FFFBFB" stroke="#FDA4AF" stroke-width="1.2"/>
+    <text x="374" y="797" class="mono" font-size="12" font-weight="700" fill="#9F1239">kit/daemon</text>
+    <text x="458" y="797" class="sans" font-size="11" font-weight="600" fill="#BE123C">单进程原生守护</text>
+    <text x="374" y="817" class="sans" font-size="10.6" fill="#334155">.service-owner flock · Setsid · 活 inode 日志</text>
+    <text x="374" y="834" class="sans" font-size="10.2" fill="#64748B">M1 保活/退出 · 优雅停服 · 不静默自启</text>
 
     <!-- kit/agents -->
-    <rect x="888" y="776" width="404" height="68" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.1"/>
-    <text x="902" y="797" class="mono" font-size="12" font-weight="700" fill="#1D4ED8">kit/agents</text>
-    <text x="988" y="797" class="sans" font-size="11" font-weight="600" fill="#64748B">宿主治理与 2A 模型桥接</text>
-    <text x="902" y="817" class="sans" font-size="11" fill="#334155">本机宿主发现 · 逐条 Hook 分类 · 配置安全编辑</text>
-    <text x="902" y="834" class="sans" font-size="10.5" fill="#B45309">bridge/：BridgeDriver 注册表 · FaultClass · 4 家 CLI 代理</text>
+    <rect x="676" y="776" width="300" height="68" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.1"/>
+    <text x="690" y="797" class="mono" font-size="12" font-weight="700" fill="#1D4ED8">kit/agents</text>
+    <text x="774" y="797" class="sans" font-size="11" font-weight="600" fill="#64748B">宿主治理与 CLI 桥接</text>
+    <text x="690" y="817" class="sans" font-size="10.6" fill="#334155">宿主发现 · Hook 信任 · 隔离临时工作区</text>
+    <text x="690" y="834" class="sans" font-size="10.2" fill="#B45309">bridge/：4 家 CLI 驱动 · 活动时钟休眠检测</text>
+
+    <!-- kit/llm -->
+    <rect x="992" y="776" width="300" height="68" rx="9" fill="#FFFDF7" stroke="#FDE68A" stroke-width="1.2"/>
+    <text x="1006" y="797" class="mono" font-size="12" font-weight="700" fill="#B45309">kit/llm</text>
+    <text x="1068" y="797" class="sans" font-size="11" font-weight="600" fill="#92400E">直连 LLM HTTP 客户端</text>
+    <text x="1006" y="817" class="sans" font-size="10.6" fill="#334155">OpenAI / Anthropic / Ollama 通用传输层</text>
+    <text x="1006" y="834" class="sans" font-size="10.2" fill="#64748B">idle 超时 · 禁重定向 · JSON Schema 校验</text>
   </g>
 
   <!-- 右侧垂直数据与推理总线通道框架 -->
@@ -381,21 +388,21 @@
     <rect x="1326" y="736" width="326" height="118" rx="14" fill="url(#bus-grad)" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="5 4"/>
   </g>
 
-  <!-- ==================== Band 4：双通道推理 + 统一单库安全存储 ==================== -->
+  <!-- ==================== Band 4：外部模型推理端点 + 统一单库安全存储 ==================== -->
   <g id="layer-bottom">
-    <!-- 左：双通道 LLM 推理 -->
+    <!-- 左：外部模型推理端点 -->
     <rect x="28" y="914" width="720" height="184" rx="14" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.3" filter="url(#card-shadow)"/>
     <rect x="28" y="914" width="720" height="34" rx="14" fill="#FFFBEB"/>
     <rect x="28" y="934" width="720" height="14" fill="#FFFBEB"/>
     <line x1="28" y1="948" x2="748" y2="948" stroke="#FEF3C7" stroke-width="1"/>
 
-    <text x="44" y="936" class="sans" font-size="13.5" font-weight="700" fill="#78350F">Pure-Pull 双通道 LLM 推理（并存 · 唯一 active 生效 · 严格模型参数契约）</text>
+    <text x="44" y="936" class="sans" font-size="13.5" font-weight="700" fill="#78350F">外部模型推理端点（双通道并存 · 唯一 active 生效 · 严格参数契约）</text>
 
-    <!-- 通道 1：agent_bridge -->
+    <!-- 通道 1：本机已登录 Agent CLI 进程 -->
     <rect x="44" y="958" width="340" height="126" rx="9" fill="#FFFDF7" stroke="#FDE68A" stroke-width="1.1"/>
-    <text x="56" y="978" class="sans" font-size="12" font-weight="700" fill="#92400E">通道 1：内嵌 Go agent_bridge（4 家 CLI）</text>
-    <text x="56" y="996" class="mono" font-size="9.8" fill="#B45309">completion.Executor → kit/agents/bridge</text>
-    <text x="56" y="1016" class="sans" font-size="10.8" fill="#334155">• 独立沙箱工作区 · 能力探测隔离零工具执行</text>
+    <text x="56" y="978" class="sans" font-size="12" font-weight="700" fill="#92400E">通道 1：本机已登录 Agent CLI 进程</text>
+    <text x="56" y="996" class="mono" font-size="9.8" fill="#B45309">由 kit/agents/bridge 隔离临时目录拉起</text>
+    <text x="56" y="1016" class="sans" font-size="10.8" fill="#334155">• 独立 0700 临时目录与环境 · 禁工具参数执行</text>
     <text x="56" y="1034" class="sans" font-size="10.8" fill="#334155">• 支持跟随宿主或单独选模型与思考强度</text>
     <rect x="56" y="1048" width="64" height="22" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1"/>
     <text x="88" y="1063" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#0F172A">Codex</text>
@@ -406,10 +413,10 @@
     <rect x="268" y="1048" width="104" height="22" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1"/>
     <text x="320" y="1063" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#0F172A">Antigravity</text>
 
-    <!-- 通道 2：直连 Provider / Ollama -->
+    <!-- 通道 2：远程 Provider / 本地 Ollama -->
     <rect x="398" y="958" width="334" height="126" rx="9" fill="#FFFDF7" stroke="#FDE68A" stroke-width="1.1"/>
-    <text x="410" y="978" class="sans" font-size="12" font-weight="700" fill="#92400E">通道 2：直连 LLM Provider / 本地 Ollama</text>
-    <text x="410" y="996" class="mono" font-size="9.8" fill="#B45309">core/engine/native HTTPCompleter</text>
+    <text x="410" y="978" class="sans" font-size="12" font-weight="700" fill="#92400E">通道 2：远程 LLM Provider / 本地 Ollama</text>
+    <text x="410" y="996" class="mono" font-size="9.8" fill="#B45309">由 kit/llm 直连 HTTP 传输层调用</text>
     <text x="410" y="1016" class="sans" font-size="10.8" fill="#334155">• OpenAI / Anthropic / Gemini / DeepSeek / Ollama</text>
     <text x="410" y="1034" class="sans" font-size="10.8" fill="#334155">• 未配置参数保持省略 · 显式 0 值严格保留</text>
     <text x="410" y="1052" class="sans" font-size="10.8" fill="#334155">• 三阶段探针验证（Plain → Schema → Quality）</text>
@@ -438,16 +445,16 @@
     <rect x="974" y="1050" width="160" height="24" rx="6" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1"/>
     <text x="1054" y="1066" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#0F766E">纯本地全文检索</text>
     <rect x="1144" y="1050" width="158" height="24" rx="6" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1"/>
-    <text x="1223" y="1066" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#0F766E">全仓 0 个 .py 文件</text>
+    <text x="1223" y="1066" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#0F766E">单写者原子事务</text>
 
-    <!-- 凭据配置与历史库保护 -->
+    <!-- 配置与凭据隔离 -->
     <rect x="1330" y="958" width="306" height="126" rx="9" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.1"/>
-    <text x="1344" y="978" class="mono" font-size="11" font-weight="700" fill="#92400E">配置隔离与历史库保护</text>
+    <text x="1344" y="978" class="mono" font-size="11" font-weight="700" fill="#92400E">配置与凭据隔离</text>
     <text x="1344" y="999" class="sans" font-size="10.8" fill="#78350F">• Application Support/Memlane/</text>
     <text x="1344" y="1017" class="mono" font-size="9.8" fill="#92400E">  runtime.json · hook-binding.json</text>
-    <text x="1344" y="1036" class="sans" font-size="10.8" fill="#78350F">• 独立 0600 属主与主体密钥文件</text>
-    <text x="1344" y="1055" class="sans" font-size="10.8" fill="#78350F">• 历史 ~/.memlane/library 等旧版库</text>
-    <text x="1344" y="1073" class="sans" font-size="10.5" font-weight="600" fill="#B45309">  只读保护，原生启动拒绝打开</text>
+    <text x="1344" y="1036" class="sans" font-size="10.8" fill="#78350F">• 独立 0600 属主与 Agent 密钥文件</text>
+    <text x="1344" y="1055" class="sans" font-size="10.8" fill="#78350F">• 本地优先存储，私有数据不上传云端</text>
+    <text x="1344" y="1073" class="sans" font-size="10.5" font-weight="600" fill="#B45309">  权限最小化，按项目独立授权</text>
   </g>
 
   <!-- ==================== 5 条流动动画数据流 + 依赖线 + 流光粒子 + 胶囊标签 ==================== -->
@@ -631,6 +638,6 @@
 
   <!-- 底部核心约束摘要 -->
   <text x="840" y="1196" text-anchor="middle" class="sans" font-size="11.2" fill="#475569">
-    核心红线：全仓零 Python (DG005) · kit/* 零业务单向底座 (DG006) · core/* 无 UI · 本地 SQLite 单库 (search_fts) · 历史库只读保护
+    架构边界：kit/* 零业务单向底座 (DG006) · core/* 无 UI · core/engine 与 core/domain 解耦 · 本地 SQLite + FTS5 单库
   </text>
 </svg>

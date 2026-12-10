@@ -55,7 +55,7 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 			reason = "shell cannot depend on application controllers"
 		case strings.HasPrefix(relPath, "core/engine/native/") &&
 			(importPath == architectureModule || strings.HasPrefix(importPath, architectureModule+"/")) &&
-			importPath != architectureModule+"/core/engine" && !inPackage("core/engine/native"):
+			importPath != architectureModule+"/core/engine" && importPath != architectureModule+"/kit/llm" && !inPackage("core/engine/native"):
 			reason = "native engine dependencies must stay inside its engine boundary"
 		case inPackage("core/engine/native") &&
 			!strings.HasPrefix(relPath, "core/engine/native/") &&
@@ -329,6 +329,8 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		{"core/engine/native/store.go", module + "/app/shell", true},
 		{"core/engine/native/store.go", module + "/kit/ui", true},
 		{"core/engine/native/store.go", module + "/core/engine", false},
+		{"core/engine/native/completer.go", module + "/kit/llm", false},
+		{"kit/llm/client.go", module + "/core/engine", true},
 		{"cmd/memlane/daemon.go", native, false},
 		{"cmd/memlane/daemon.go", module + "/core/engine/cognee", true},
 		{"core/engine/factory.go", module + "/core/engine/cognee", true},

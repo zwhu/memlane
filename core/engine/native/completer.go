@@ -1,30 +1,25 @@
 package native
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"math"
-	"net"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/kit/llm"
 )
 
-// HTTPCompleter sends OpenAI-compatible and Anthropic Messages requests.
+// HTTPCompleter adapts kit/llm.Client to the native engine Completer contract.
 type HTTPCompleter struct {
 	Client                      *http.Client
 	IdleReadTimeout             time.Duration
@@ -33,158 +28,51 @@ type HTTPCompleter struct {
 
 var _ Completer = HTTPCompleter{}
 
-const (
-	defaultCompletionIdleReadTimeout   = 90 * time.Second
-	defaultBridgeResponseHeaderTimeout = 6 * time.Minute
-)
-
-type completionBody struct {
-	io.Reader
-	close func() error
-}
-
-func (b completionBody) Close() error { return b.close() }
-
-func readBodyWithIdleTimeout(ctx context.Context, body io.ReadCloser, limit int64, idleTimeout time.Duration) ([]byte, error) {
-	if idleTimeout <= 0 {
-		idleTimeout = defaultCompletionIdleReadTimeout
-	}
-	var timedOut atomic.Bool
-	read := func(p []byte) (int, error) {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		done := make(chan struct{})
-		timer := time.AfterFunc(idleTimeout, func() {
-			defer close(done)
-			timedOut.Store(true)
-			_ = body.Close()
-		})
-		n, err := body.Read(p)
-		if !timer.Stop() {
-			// Join the callback before starting another read or closing the body.
-			<-done
-		}
-		if timedOut.Load() {
-			return n, fmt.Errorf("%w: response body idle timeout", ErrCompleterUnavailable)
-		}
-		return n, err
-	}
-	return io.ReadAll(io.LimitReader(completionBodyReader(read), limit))
-}
-
-type completionBodyReader func([]byte) (int, error)
-
-func (read completionBodyReader) Read(p []byte) (int, error) { return read(p) }
-
 // NewHTTPCompleter returns a standalone completer with the default HTTP client.
 func NewHTTPCompleter() HTTPCompleter {
-	return HTTPCompleter{Client: defaultCompletionClient}
+	return HTTPCompleter{Client: llm.DefaultHTTPClient()}
 }
 
-var defaultCompletionClient = func() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	transport.TLSHandshakeTimeout = 15 * time.Second
-	transport.ResponseHeaderTimeout = 90 * time.Second
-	transport.IdleConnTimeout = 90 * time.Second
-	return &http.Client{Transport: transport}
-}()
-
-var defaultBridgeCompletionClient = func() *http.Client {
-	transport := defaultCompletionClient.Transport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = defaultBridgeResponseHeaderTimeout
-	return &http.Client{Transport: transport}
-}()
-
-func (h HTTPCompleter) completionClient(bridge bool) http.Client {
-	client := h.Client
-	if client == nil {
-		client = defaultCompletionClient
+func (h HTTPCompleter) llmClient() llm.Client {
+	return llm.Client{
+		HTTP:                  h.Client,
+		IdleReadTimeout:       h.IdleReadTimeout,
+		ExtendedHeaderTimeout: h.BridgeResponseHeaderTimeout,
 	}
-	if !bridge {
-		return *client
-	}
-	if client == defaultCompletionClient {
-		client = defaultBridgeCompletionClient
-	}
-	copy := *client
-	if transport, ok := client.Transport.(*http.Transport); ok && h.BridgeResponseHeaderTimeout > 0 {
-		clone := transport.Clone()
-		clone.ResponseHeaderTimeout = h.BridgeResponseHeaderTimeout
-		copy.Transport = clone
-	}
-	return copy
 }
 
 var bridgeRequestIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type completionChoice struct {
-	FinishReason string `json:"finish_reason"`
-	Message      struct {
-		Content string `json:"content"`
-		Refusal string `json:"refusal"`
-	} `json:"message"`
+	FinishReason string
+	Refusal      string
 }
 
 type schemaError struct{ code string }
 
-func (e *schemaError) Error() string { return e.code }
+func (e *schemaError) Error() string          { return e.code }
+func (e *schemaError) DiagnosticCode() string { return e.code }
 func (e *schemaError) FaultClass() engine.FaultClass {
 	return engine.ClassifyCompletionFault(e.code, 0, nil)
-}
-
-func loopbackHost(host string) bool {
-	switch strings.ToLower(host) {
-	case "127.0.0.1", "::1", "localhost":
-		return true
-	}
-	return false
-}
-
-func completionURL(endpoint string) (*url.URL, error) {
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
-		return nil, ErrCompleterUnavailable
-	}
-	return u, nil
-}
-
-func localOllama(model, endpoint string) bool {
-	u, err := completionURL(endpoint)
-	if err != nil {
-		return false
-	}
-	if port := u.Port(); port != "" {
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-			return false
-		}
-	}
-	return strings.HasPrefix(model, "ollama_chat/") && loopbackHost(u.Hostname()) &&
-		u.RawQuery == "" && !u.ForceQuery && (u.EscapedPath() == "" || u.EscapedPath() == "/") && !strings.Contains(endpoint, "#")
-}
-
-func completeWireModel(provider, mode, model string) string {
-	if provider != "ollama" && mode != "ollama" {
-		return model
-	}
-	for _, prefix := range []string{"ollama_chat/", "ollama/"} {
-		if rest, ok := strings.CutPrefix(model, prefix); ok {
-			return rest
-		}
-	}
-	return model
 }
 
 func probeWireModel(provider, model string) string {
 	switch provider {
 	case "ollama":
-		return completeWireModel(provider, "", model)
+		return llm.NormalizeWireModel(provider, "", model)
 	case "", "custom", "openai":
 		return strings.TrimPrefix(model, "openai/")
 	default:
 		return strings.TrimPrefix(model, provider+"/")
 	}
+}
+
+func toLLMMessages(messages []CompletionMessage) []llm.Message {
+	out := make([]llm.Message, len(messages))
+	for i, m := range messages {
+		out[i] = llm.Message{Role: m.Role, Content: m.Content}
+	}
+	return out
 }
 
 func (h HTTPCompleter) Complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
@@ -196,8 +84,8 @@ func (p httpCompletionProvider) Complete(ctx context.Context, req CompletionRequ
 	if err != nil {
 		return response, err
 	}
-	if len(req.JSONSchema) > 0 && (choice.Message.Refusal != "" || choice.FinishReason == "length" || !json.Valid([]byte(response.Content))) {
-		if choice.Message.Refusal == "" && choice.FinishReason != "length" && !json.Valid([]byte(response.Content)) {
+	if len(req.JSONSchema) > 0 && (choice.Refusal != "" || choice.FinishReason == "length" || !json.Valid([]byte(response.Content))) {
+		if choice.Refusal == "" && choice.FinishReason != "length" && !json.Valid([]byte(response.Content)) {
 			return CompletionResponse{}, bridgeOutputDetailError("completion_schema_invalid", "", "invalid_json", "")
 		}
 		return CompletionResponse{}, &schemaError{"completion_schema_invalid"}
@@ -207,20 +95,7 @@ func (p httpCompletionProvider) Complete(ctx context.Context, req CompletionRequ
 
 // OpenAIPayload builds the wire request shared by HTTP and in-process bridges.
 func (req CompletionRequest) OpenAIPayload(model string, schema json.RawMessage) map[string]any {
-	payload := map[string]any{"model": model, "messages": req.Messages}
-	if req.Temperature != nil {
-		payload["temperature"] = *req.Temperature
-	}
-	if req.MaxTokens != nil {
-		payload["max_tokens"] = *req.MaxTokens
-	}
-	if len(schema) > 0 {
-		payload["response_format"] = map[string]any{
-			"type":        "json_schema",
-			"json_schema": map[string]any{"name": req.SchemaName, "strict": true, "schema": schema},
-		}
-	}
-	return payload
+	return llm.OpenAIPayload(model, toLLMMessages(req.Messages), req.Temperature, req.MaxTokens, req.SchemaName, schema)
 }
 
 func (p httpCompletionProvider) complete(ctx context.Context, req CompletionRequest) (CompletionResponse, completionChoice, error) {
@@ -228,77 +103,140 @@ func (p httpCompletionProvider) complete(ctx context.Context, req CompletionRequ
 	var choice completionChoice
 	cfg := req.GenerationConfig
 	endpoint, model, key := field(cfg, "endpoint"), field(cfg, "model"), field(cfg, "api_key")
-	u, err := completionURL(endpoint)
-	if err != nil || model == "" {
+	provider, mode := field(cfg, "provider"), field(cfg, "mode")
+	if _, err := llm.ParseEndpointURL(endpoint); err != nil || model == "" {
 		return out, choice, ErrCompleterUnavailable
 	}
-	viaBridge := p.bridge
-	if viaBridge && (!loopbackHost(u.Hostname()) || key == "") {
-		return out, choice, ErrCompleterUnavailable
-	}
-	u.Path = strings.TrimRight(u.Path, "/")
-	u.RawPath = ""
 	if caps := p.Capabilities(); caps.RequiresMaxTokens && (req.MaxTokens == nil || *req.MaxTokens < 0) {
 		return out, choice, &engine.EngineError{Code: "invalid_generation_config"}
 	}
-	if p.anthropic {
-		return p.http.completeAnthropic(ctx, req, u, model, key)
-	}
-	if (field(cfg, "provider") == "ollama" || field(cfg, "mode") == "ollama") && u.Path == "" {
-		u.Path = "/v1"
-	}
-	if !strings.HasSuffix(u.Path, "/chat/completions") {
-		u.Path += "/chat/completions"
-	}
-
 	schema := req.JSONSchema
 	sessionSchema := usesSessionSchema(req)
 	if p.Capabilities().StrictSessionSchema && sessionSchema && len(schema) > 0 {
 		schema = strictSessionSchema(schema)
 	}
-	payload := req.OpenAIPayload(completeWireModel(field(cfg, "provider"), field(cfg, "mode"), model), schema)
-	res, start, err := p.http.sendCompletion(ctx, u, payload, key, viaBridge, false)
+	res, err := p.http.llmClient().Complete(ctx, llm.Request{
+		Endpoint:           endpoint,
+		Provider:           provider,
+		Mode:               mode,
+		Model:              model,
+		APIKey:             key,
+		Messages:           toLLMMessages(req.Messages),
+		Temperature:        req.Temperature,
+		MaxTokens:          req.MaxTokens,
+		SchemaName:         req.SchemaName,
+		JSONSchema:         schema,
+		ExtendedTimeout:    p.bridge,
+		RequireLoopbackKey: p.bridge,
+		ReadErrorBody:      p.bridge,
+	})
 	if err != nil {
-		return out, choice, err
+		return out, choice, p.mapWireError(err, len(req.JSONSchema) > 0, sessionSchema)
 	}
-	body := res.Body
-	defer body.Close()
-	if res.StatusCode != http.StatusOK {
-		return out, choice, p.http.openAIError(ctx, res, viaBridge, len(req.JSONSchema) > 0, sessionSchema)
+	if !p.bridge && res.Usage != nil {
+		logHTTPCompletionUsage(llm.NormalizeWireModel(provider, mode, model), req.SchemaName, res.LatencyMS, res.Usage)
 	}
-	var reply struct {
-		ID      string
-		Model   string
-		Choices []completionChoice
-		Usage   *httpCompletionUsage `json:"usage"`
-	}
-	data, err := readBodyWithIdleTimeout(ctx, body, 4<<20, p.http.IdleReadTimeout)
-	if err != nil {
-		return out, choice, err
-	}
-	if json.Unmarshal(data, &reply) != nil || len(reply.Choices) == 0 {
-		return out, choice, &schemaError{"completion_response_invalid"}
-	}
-	latencyMS := time.Since(start).Milliseconds()
-	if !viaBridge && reply.Usage != nil {
-		logHTTPCompletionUsage(completeWireModel(field(cfg, "provider"), field(cfg, "mode"), model), req.SchemaName, latencyMS, reply.Usage)
-	}
-	choice = reply.Choices[0]
-	return CompletionResponse{Content: choice.Message.Content, Model: reply.Model, RequestID: reply.ID, LatencyMS: latencyMS}, choice, nil
+	choice = completionChoice{FinishReason: res.FinishReason, Refusal: res.Refusal}
+	return CompletionResponse{
+		Content:   res.Content,
+		Model:     res.Model,
+		RequestID: res.RequestID,
+		LatencyMS: res.LatencyMS,
+	}, choice, nil
 }
 
-type httpCompletionUsage struct {
-	PromptTokens          *int64 `json:"prompt_tokens"`
-	CompletionTokens      *int64 `json:"completion_tokens"`
-	TotalTokens           *int64 `json:"total_tokens"`
-	PromptCacheHitTokens  *int64 `json:"prompt_cache_hit_tokens"`
-	PromptCacheMissTokens *int64 `json:"prompt_cache_miss_tokens"`
-	PromptTokensDetails   *struct {
-		CachedTokens *int64 `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
-	CompletionTokensDetails *struct {
-		ReasoningTokens *int64 `json:"reasoning_tokens"`
-	} `json:"completion_tokens_details"`
+func (p httpCompletionProvider) mapWireError(err error, structured, session bool) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var wireErr *llm.WireError
+	if !errors.As(err, &wireErr) || wireErr == nil {
+		if errors.Is(err, llm.ErrUnavailable) {
+			return fmt.Errorf("%w: %v", ErrCompleterUnavailable, err)
+		}
+		return err
+	}
+	switch wireErr.Kind {
+	case llm.ErrKindUnavailable:
+		if strings.Contains(wireErr.Error(), "idle timeout") {
+			return fmt.Errorf("%w: response body idle timeout", ErrCompleterUnavailable)
+		}
+		return ErrCompleterUnavailable
+	case llm.ErrKindInvalidArgument:
+		if wireErr.Code == "invalid_generation_config" {
+			return &engine.EngineError{Code: wireErr.Code}
+		}
+		return engine.ErrInvalidArgument
+	case llm.ErrKindOutputLimit, llm.ErrKindSchemaInvalid, llm.ErrKindInvalidResponse:
+		return &schemaError{wireErr.Code}
+	case llm.ErrKindHTTPStatus:
+		if p.anthropic {
+			return mapAnthropicHTTPError(wireErr)
+		}
+		return mapOpenAIHTTPError(wireErr, p.bridge, structured, session)
+	default:
+		return err
+	}
+}
+
+func mapAnthropicHTTPError(wireErr *llm.WireError) error {
+	status := wireErr.StatusCode
+	code, _ := engine.ExtractionCompletionClass("", status)
+	if code == "" {
+		switch status {
+		case http.StatusBadRequest:
+			code = "invalid_request"
+			message := strings.ToLower(wireErr.Message)
+			if wireErr.Type == "context_length_exceeded" || strings.Contains(message, "prompt is too long") ||
+				strings.Contains(message, "context window") {
+				code = "completion_input_limit"
+			}
+		case http.StatusRequestEntityTooLarge:
+			code = "completion_input_limit"
+		case 529:
+			code = "503"
+		default:
+			code = "completion_http_error"
+		}
+	}
+	return &engine.EngineError{StatusCode: status, Code: code}
+}
+
+func mapOpenAIHTTPError(wireErr *llm.WireError, viaBridge, structured, session bool) error {
+	status, code := wireErr.StatusCode, wireErr.Code
+	if viaBridge && engine.IsBridgeHTTPDiagnosticCode(code) {
+		switch {
+		case structured && isDefiniteSessionOutputCode(code):
+			return bridgeOutputDetailError(
+				code,
+				wireErr.Headers.Get("X-Memlane-Output-Schema-Location"),
+				wireErr.Headers.Get("X-Memlane-Output-Schema-Reason"),
+				wireErr.Headers.Get("X-Memlane-Output-Schema-Expected"),
+			)
+		case engine.ClassifyCompletionFault(code, status, nil) == engine.FaultSchemaUnsupported:
+			return &schemaError{"completion_schema_unsupported"}
+		default:
+			failure := &engine.EngineError{StatusCode: status, Code: code}
+			if id := wireErr.Headers.Get("X-Memlane-Bridge-Request-Id"); engine.IsBridgeExtractionFailure(code) && bridgeRequestIDPattern.MatchString(id) {
+				failure.Message = "bridge_request_id=" + id
+			}
+			return failure
+		}
+	}
+	if structured && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+		switch code {
+		case "invalid_json_schema", "json_schema_unsupported", "response_format_unsupported":
+			return &schemaError{"completion_schema_unsupported"}
+		case "unsupported_value", "unsupported_parameter":
+			if wireErr.Param == "response_format" {
+				return &schemaError{"completion_schema_unsupported"}
+			}
+		}
+	}
+	if class, _ := engine.ExtractionCompletionClass(code, status); session && class != "" {
+		return &engine.EngineError{StatusCode: status, Code: class}
+	}
+	return completionHTTPStatusError{status: status}
 }
 
 func safeHTTPUsageCount(v *int64) (int64, string, bool) {
@@ -320,7 +258,7 @@ func safeHTTPSchemaLabel(name string) string {
 	}
 }
 
-func logHTTPCompletionUsage(model, schemaName string, latencyMS int64, u *httpCompletionUsage) {
+func logHTTPCompletionUsage(model, schemaName string, latencyMS int64, u *llm.Usage) {
 	promptVal, promptStr, hasPrompt := safeHTTPUsageCount(u.PromptTokens)
 	cachePtr := u.PromptCacheHitTokens
 	if cachePtr == nil && u.PromptTokensDetails != nil {
@@ -351,50 +289,6 @@ func logHTTPCompletionUsage(model, schemaName string, latencyMS int64, u *httpCo
 	}
 	log.Printf("completion http model=%s schema=%s latency_ms=%d input_tokens=%s cache_read_tokens=%s prompt_tokens=%s cache_hit_pct=%s output_tokens=%s reasoning_tokens=%s total_tokens=%s",
 		model, safeHTTPSchemaLabel(schemaName), latencyMS, inputStr, cacheStr, promptStr, hitPct, outputStr, reasoningStr, totalStr)
-}
-
-func (h HTTPCompleter) openAIError(ctx context.Context, res *http.Response, viaBridge, structured, session bool) error {
-	status := res.StatusCode
-	var rejected struct{ Code, Param string }
-	if viaBridge || structured {
-		if err := readCompletionError(ctx, res, h.IdleReadTimeout, &rejected); err != nil {
-			return err
-		}
-	}
-	code := rejected.Code
-	if viaBridge && engine.IsBridgeHTTPDiagnosticCode(code) {
-		switch {
-		case structured && isDefiniteSessionOutputCode(code):
-			return bridgeOutputDetailError(
-				code,
-				res.Header.Get("X-Memlane-Output-Schema-Location"),
-				res.Header.Get("X-Memlane-Output-Schema-Reason"),
-				res.Header.Get("X-Memlane-Output-Schema-Expected"),
-			)
-		case engine.ClassifyCompletionFault(code, status, nil) == engine.FaultSchemaUnsupported:
-			return &schemaError{"completion_schema_unsupported"}
-		default:
-			failure := &engine.EngineError{StatusCode: status, Code: code}
-			if id := res.Header.Get("X-Memlane-Bridge-Request-Id"); engine.IsBridgeExtractionFailure(code) && bridgeRequestIDPattern.MatchString(id) {
-				failure.Message = "bridge_request_id=" + id
-			}
-			return failure
-		}
-	}
-	if structured && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
-		switch code {
-		case "invalid_json_schema", "json_schema_unsupported", "response_format_unsupported":
-			return &schemaError{"completion_schema_unsupported"}
-		case "unsupported_value", "unsupported_parameter":
-			if rejected.Param == "response_format" {
-				return &schemaError{"completion_schema_unsupported"}
-			}
-		}
-	}
-	if class, _ := engine.ExtractionCompletionClass(code, status); session && class != "" {
-		return &engine.EngineError{StatusCode: status, Code: class}
-	}
-	return completionHTTPStatusError{status: status}
 }
 
 type completionHTTPStatusError struct{ status int }
@@ -574,7 +468,7 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 	if completion.Capabilities().RequiresMaxTokens && (maxTokens == nil || *maxTokens < 0) {
 		return engine.ProbeResult{Status: "failed", ErrorCode: "invalid_generation_config"}, nil
 	}
-	if provider == "ollama" && !localOllama(envModel, endpoint) {
+	if provider == "ollama" && !llm.IsLocalOllama(envModel, endpoint) {
 		return engine.ProbeResult{Status: "failed", ErrorCode: "ollama_native_schema_unconfirmed"}, nil
 	}
 	call := CompletionRequest{
@@ -588,7 +482,7 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 			call.Messages = []CompletionMessage{{Role: "user", Content: prompt}}
 			call.SchemaName, call.JSONSchema = name, schema
 			res, choice, err := completion.complete(ctx, call)
-			return ProbeCallOutput{Content: res.Content, FinishReason: choice.FinishReason, Refusal: choice.Message.Refusal}, err
+			return ProbeCallOutput{Content: res.Content, FinishReason: choice.FinishReason, Refusal: choice.Refusal}, err
 		}, httpProbeFailure)
 }
 
@@ -730,57 +624,4 @@ func usesSessionSchema(req CompletionRequest) bool {
 	return req.SchemaName == "CodingDistill" ||
 		req.SchemaName == "DocumentDistill" ||
 		req.SchemaName == "LessonAdjudication"
-}
-
-func readCompletionError[T any](ctx context.Context, res *http.Response, idle time.Duration, target *T) error {
-	data, err := readBodyWithIdleTimeout(ctx, res.Body, 16<<10, idle)
-	if err != nil {
-		return err
-	}
-	var response struct{ Error T }
-	if json.Unmarshal(data, &response) == nil {
-		*target = response.Error
-	}
-	return nil
-}
-
-func (h HTTPCompleter) sendCompletion(ctx context.Context, u *url.URL, payload map[string]any, key string, bridge, anthropic bool) (*http.Response, time.Time, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	callCtx, cancel := context.WithCancel(ctx)
-	call, err := http.NewRequestWithContext(callCtx, http.MethodPost, u.String(), bytes.NewReader(raw))
-	if err != nil {
-		cancel()
-		return nil, time.Time{}, ErrCompleterUnavailable
-	}
-	call.Header.Set("Content-Type", "application/json")
-	if anthropic {
-		call.Header.Set("anthropic-version", "2023-06-01")
-		if key != "" {
-			call.Header.Set("x-api-key", key)
-		}
-	} else if key != "" {
-		call.Header.Set("Authorization", "Bearer "+key)
-	}
-	client := h.completionClient(bridge)
-	// Keep the verified destination and its credentials bound to this request.
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	start := time.Now()
-	res, err := client.Do(call)
-	if err != nil {
-		cancel()
-		if ctx.Err() != nil {
-			return nil, start, ctx.Err()
-		}
-		return nil, start, ErrCompleterUnavailable
-	}
-	body := res.Body
-	res.Body = completionBody{Reader: body, close: sync.OnceValue(func() error {
-		// Cancel before Close, which can wait for an in-flight read.
-		cancel()
-		return body.Close()
-	})}
-	return res, start, nil
 }

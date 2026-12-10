@@ -1,6 +1,10 @@
 package native
 
-import "context"
+import (
+	"context"
+
+	"github.com/zwhu/memlane/kit/llm"
+)
 
 // ProviderCapabilities identifies the wire constraints for a completion path.
 type ProviderCapabilities struct {
@@ -33,8 +37,8 @@ func (p httpCompletionProvider) Capabilities() ProviderCapabilities {
 
 func (h HTTPCompleter) provider(cfg map[string]any) httpCompletionProvider {
 	provider := httpCompletionProvider{http: h, bridge: field(cfg, "mode") == "agent_bridge"}
-	if u, err := completionURL(field(cfg, "endpoint")); err == nil && !provider.bridge {
-		provider.anthropic = anthropicEndpoint(field(cfg, "provider"), u.Path)
+	if u, err := llm.ParseEndpointURL(field(cfg, "endpoint")); err == nil && !provider.bridge {
+		provider.anthropic = llm.IsAnthropicEndpoint(field(cfg, "provider"), u.Path)
 	}
 	return provider
 }

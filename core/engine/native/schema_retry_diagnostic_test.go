@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/kit/llm"
 )
 
 type locatedTestError struct {
@@ -911,33 +912,19 @@ func TestDecodeStructuredGuidedRepairReasons(t *testing.T) {
 }
 
 func TestAnthropicOutputSchemaEnforcesEnum(t *testing.T) {
-	var schema anthropicOutputSchema
-	if err := json.Unmarshal(strictSessionSchema(CodingDistillSchema), &schema); err != nil {
-		t.Fatalf("unmarshal strict CodingDistillSchema: %v", err)
-	}
-	decode := func(raw string) any {
-		t.Helper()
-		var out any
-		dec := json.NewDecoder(strings.NewReader(raw))
-		dec.UseNumber()
-		if err := dec.Decode(&out); err != nil {
-			t.Fatalf("decode %q: %v", raw, err)
-		}
-		return out
-	}
-
+	schema := strictSessionSchema(CodingDistillSchema)
 	valid := `{"lessons":[{"title":"WAL","statement":"Use WAL.","why_learned":"QA","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":["wal"],"source_phrases":[{"source_index":1,"role":"user","phrase":"WAL"}]}]}`
-	if !schema.matches(decode(valid)) {
-		t.Fatal("anthropicOutputSchema rejected valid enum values")
+	if !llm.ValidateJSONSchema(schema, valid) {
+		t.Fatal("ValidateJSONSchema rejected valid enum values")
 	}
 
 	badLessonType := strings.Replace(valid, `"convention"`, `"architecture_rule"`, 1)
-	if schema.matches(decode(badLessonType)) {
-		t.Fatal("anthropicOutputSchema accepted invalid lesson_type enum")
+	if llm.ValidateJSONSchema(schema, badLessonType) {
+		t.Fatal("ValidateJSONSchema accepted invalid lesson_type enum")
 	}
 
 	badRole := strings.Replace(valid, `"role":"user"`, `"role":"engineer"`, 1)
-	if schema.matches(decode(badRole)) {
-		t.Fatal("anthropicOutputSchema accepted invalid source_phrases.role enum")
+	if llm.ValidateJSONSchema(schema, badRole) {
+		t.Fatal("ValidateJSONSchema accepted invalid source_phrases.role enum")
 	}
 }
