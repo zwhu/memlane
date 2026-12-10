@@ -52,11 +52,47 @@ const documentKind = `CASE d.kind WHEN 'memory' THEN 'knowledge' WHEN 'direct' T
 const documentName = `coalesce(nullif(json_extract(d.meta_json,'$.doc_name'),''),d.title)`
 const documentLabel = `coalesce(nullif(json_extract(d.meta_json,'$.doc_label'),''),d.title)`
 const commonCategory = `coalesce(json_extract(d.meta_json,'$.common_category'),'')`
+const knowledgeCategoryExpr = `CASE
+  WHEN trim(d.category)<>'' THEN trim(d.category)
+  WHEN d.kind='direct' AND trim(d.lesson_type)='' THEN '直接保存'
+  WHEN trim(d.lesson_type)='state' THEN '项目状态'
+  WHEN trim(d.lesson_type)='pitfall' THEN '踩坑经验'
+  WHEN trim(d.lesson_type)='convention' THEN '项目约定'
+  WHEN trim(d.lesson_type)='location' THEN '代码位置与关联'
+  WHEN trim(d.lesson_type)='change' THEN '代码变更'
+  WHEN trim(d.lesson_type)='constraint' THEN '约束条件'
+  WHEN trim(d.lesson_type)='other' THEN '其他'
+  ELSE trim(d.lesson_type)
+END`
 const documentDay = `-coalesce(CAST(replace(d.effective_date,'-','') AS INTEGER),0)`
 const docFields = `d.dataset_id,d.id,` + documentKind + `,d.title,` + documentName + `,` + documentLabel + `,
-  d.effective_date,d.category,` + commonCategory + `,` + documentRecallCount + `,d.created_at,d.updated_at,
+  d.effective_date,` + knowledgeCategoryExpr + `,` + commonCategory + `,` + documentRecallCount + `,d.created_at,d.updated_at,
   d.lesson_type,d.state_key,d.session_id,d.content_hash,
   coalesce(json_extract(d.meta_json,'$.pipeline_status'),''),d.agent_id,d.kind,d.source_message_ids_json`
+
+var lessonTypeCategoryLabels = map[string]string{
+	"state":      "项目状态",
+	"pitfall":    "踩坑经验",
+	"convention": "项目约定",
+	"location":   "代码位置与关联",
+	"change":     "代码变更",
+	"constraint": "约束条件",
+	"other":      "其他",
+}
+
+func effectiveKnowledgeCategory(kind, category, lessonType string) string {
+	if c := strings.TrimSpace(category); c != "" {
+		return c
+	}
+	lt := strings.TrimSpace(lessonType)
+	if kind == "direct" && lt == "" {
+		return "直接保存"
+	}
+	if label := lessonTypeCategoryLabels[lt]; label != "" {
+		return label
+	}
+	return lt
+}
 
 const projectField = `CASE WHEN json_extract(ref.value,'$.kind')='common' THEN '' ELSE json_extract(ref.value,'$.project') END`
 
@@ -149,7 +185,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	}
 	from := catalogDatasetSource + " AND " + knowledgeDocument
 	args := []any{string(raw)}
-	category := "d.category"
+	category := knowledgeCategoryExpr
 	first, second := documentDay, "d.sort_ts_desc_key"
 	if in.kind == "common" {
 		from += " AND d.kind='common'"
@@ -164,7 +200,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 		category string
 		count    int
 	}
-	groups, err := readRows(ctx, db, "SELECT "+category+",COUNT(*)"+from+" GROUP BY "+category, args, func(row rowScanner) (count, error) {
+	groups, err := readRows(ctx, db, "SELECT "+category+",COUNT(*)"+from+" GROUP BY 1", args, func(row rowScanner) (count, error) {
 		var group count
 		err := row.Scan(&group.category, &group.count)
 		return group, err
@@ -176,15 +212,22 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	if in.kind == "common" {
 		counts["preference"], counts["experience"] = 0, 0
 	}
-	total := 0
 	for _, g := range groups {
 		counts[g.category] = g.count
-		if in.category == "" || g.category == in.category {
-			total += g.count
+	}
+	if in.kind != "common" {
+		if mapped := lessonTypeCategoryLabels[strings.TrimSpace(in.category)]; mapped != "" && counts[in.category] == 0 {
+			in.category = mapped
+		}
+	}
+	total := 0
+	for cat, n := range counts {
+		if in.category == "" || cat == in.category {
+			total += n
 		}
 	}
 	if in.category != "" {
-		from += " AND " + category + "=?"
+		from += " AND (" + category + ")=?"
 		args = append(args, in.category)
 	}
 	binding := cursorBinding{Endpoint: r.URL.Path, Dataset: digest(raw), Sort: in.sort,
@@ -457,7 +500,8 @@ func catalogItemFromMemory(project string, row domain.UnifiedMemoryPageRow) cata
 	}
 	return catalogItem{ProjectID: project, DatasetID: row.DatasetID, DocID: row.ID, DocumentID: row.ID,
 		Title: row.Title, DocName: firstNonEmptyString(row.DocName, row.Title), DocLabel: firstNonEmptyString(row.DocLabel, row.Title),
-		Kind: kind, MemoryKind: row.Kind, SourceEntryIDs: sources, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal, Category: row.Category, CommonCategory: row.CommonCategory,
+		Kind: kind, MemoryKind: row.Kind, SourceEntryIDs: sources, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal,
+		Category: effectiveKnowledgeCategory(row.Kind, row.Category, row.LessonType), CommonCategory: row.CommonCategory,
 		ContentHash: row.ContentHash, SessionID: row.SessionID, AgentID: row.AgentID, AgentKind: row.AgentKind, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		LessonType: row.LessonType, StateKey: row.StateKey}
 }

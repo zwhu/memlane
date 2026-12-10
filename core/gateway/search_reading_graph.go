@@ -286,7 +286,7 @@ func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, 
 		return nil, nil, err
 	}
 	match := `(instr(lower(` + documentName + `),lower(?2))>0 OR instr(lower(` + documentLabel + `),lower(?2))>0
-    OR instr(lower(d.category),lower(?2))>0 OR instr(lower(` + commonCategory + `),lower(?2))>0 OR d.id=?2 OR d.session_id=?2)`
+    OR instr(lower(` + knowledgeCategoryExpr + `),lower(?2))>0 OR instr(lower(` + commonCategory + `),lower(?2))>0 OR d.id=?2 OR d.session_id=?2)`
 	query := "SELECT " + docFields + "," + projectField + catalogDatasetSource + " AND " + match
 	switch in.Filter {
 	case "knowledge":
