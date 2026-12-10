@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1680 1210" width="1680" height="1210" role="img" aria-label="Memlane 系统架构全景图（2026-12-09）">
-  <title>Memlane 系统架构全景图（2026-12-09 · 纯 Go 单二进制 + 内嵌原生引擎 + Unified Schema v31）</title>
+  <title>Memlane 系统架构全景图（2026-12-09 · 纯 Go 单二进制 + 内嵌原生引擎 + 本地 SQLite 单库）</title>
   <defs>
     <style>
       .sans {
@@ -126,26 +126,26 @@
     </g>
 
     <text x="96" y="45" class="sans" font-size="21" font-weight="700" fill="#0F172A">Memlane 系统架构全景</text>
-    <text x="96" y="67" class="sans" font-size="12" fill="#475569">2026-12-09 · 纯 Go 单一多模式二进制 · 内嵌原生记忆引擎 · Unified Schema v31 · 全仓零 Python / 零知识图谱</text>
+    <text x="96" y="67" class="sans" font-size="12" fill="#475569">2026-12-09 · 纯 Go 单一多模式二进制 · 内嵌原生记忆引擎 · 本地 SQLite 单库 · 全仓零 Python</text>
 
     <rect x="1084" y="34" width="132" height="28" rx="14" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
     <text x="1150" y="52" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#334155">v0.1.0-beta.3</text>
 
     <rect x="1228" y="34" width="196" height="28" rx="14" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
-    <text x="1326" y="52" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#1D4ED8">Unified Schema v31</text>
+    <text x="1326" y="52" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#1D4ED8">SQLite + FTS5 单库</text>
 
     <rect x="1436" y="34" width="200" height="28" rx="14" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
     <text x="1536" y="52" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#0F766E">DG002–007 · ML008–018</text>
   </g>
 
-  <!-- ==================== Band 1：宿主 Coding Agents（方案 C） ==================== -->
+  <!-- ==================== Band 1：宿主 Coding Agents ==================== -->
   <g id="layer-agents">
     <rect x="28" y="96" width="1624" height="124" rx="14" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.3" filter="url(#card-shadow)"/>
     <rect x="28" y="96" width="1624" height="32" rx="14" fill="#EFF6FF"/>
     <rect x="28" y="114" width="1624" height="14" fill="#EFF6FF"/>
     <line x1="28" y1="128" x2="1652" y2="128" stroke="#DBEAFE" stroke-width="1"/>
 
-    <text x="46" y="117" class="sans" font-size="13.5" font-weight="700" fill="#1E3A8A">宿主 Coding Agents（方案 C · 稳定 Hook 入口 · 电脑级接入零默认项目授权）</text>
+    <text x="46" y="117" class="sans" font-size="13.5" font-weight="700" fill="#1E3A8A">宿主 Coding Agents（稳定 Hook 入口 · 电脑级接入零默认项目授权）</text>
     <rect x="1228" y="102" width="408" height="20" rx="10" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1"/>
     <text x="1432" y="116" text-anchor="middle" class="sans" font-size="10.5" font-weight="600" fill="#1D4ED8">hook-binding.json 解耦库路径 · 按项目 ACL 与 Worktree 主仓归属</text>
 
@@ -185,7 +185,7 @@
     <line x1="28" y1="322" x2="500" y2="322" stroke="#E0E7FF" stroke-width="1"/>
 
     <text x="44" y="296" class="sans" font-size="14.5" font-weight="700" fill="#312E81">Go 原生桌面端（app/ + kit/ui）</text>
-    <text x="44" y="314" class="sans" font-size="11" fill="#4338CA">1200×820 纯 MyGo 自绘（零 WebView · 无图谱页 · 浅/深双外观）</text>
+    <text x="44" y="314" class="sans" font-size="11" fill="#4338CA">1200×820 纯 MyGo 自绘（零 WebView · 浅/深双外观）</text>
 
     <!-- 2×2 模块卡片 -->
     <rect x="44" y="334" width="212" height="110" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
@@ -295,10 +295,10 @@
     <text x="1258" y="410" class="mono" font-size="12.5" font-weight="700" fill="#134E4A">core/domain</text>
     <rect x="1364" y="395" width="260" height="20" rx="10" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1"/>
     <text x="1494" y="409" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#0F766E">WriteCoordinator · ValidateStorePath</text>
-    <text x="1258" y="432" class="sans" font-size="11.2" font-weight="600" fill="#0F172A">领域模型与统一单库治理（v30 → v31 自动升级）</text>
+    <text x="1258" y="432" class="sans" font-size="11.2" font-weight="600" fill="#0F172A">领域模型与统一单库治理（自动无损升级）</text>
     <text x="1258" y="453" class="sans" font-size="11" fill="#334155">• 项目 / 独立主体 ACL / 宿主连接 / 采集回执</text>
     <text x="1258" y="473" class="sans" font-size="11" fill="#334155">• 召回打点 · 提炼配置与验证账本 · 遗忘盒子</text>
-    <text x="1258" y="493" class="sans" font-size="11" fill="#334155">• 历史库只读保护（拒绝打开 Cognee / &lt;v30 库）</text>
+    <text x="1258" y="493" class="sans" font-size="11" fill="#334155">• 历史库只读保护（拒绝打开旧版不兼容库）</text>
 
     <!-- 下排左：core/engine（引擎无关抽象） -->
     <rect x="608" y="522" width="448" height="154" rx="11" fill="#F8FAFC" stroke="#93C5FD" stroke-width="1.2"/>
@@ -316,7 +316,7 @@
     <rect x="958" y="556" width="84" height="24" rx="6" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
     <text x="1000" y="572" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#1D4ED8">Get/Delete</text>
 
-    <text x="624" y="601" class="sans" font-size="11" fill="#475569">引擎无关契约 · 无图谱接口 · Extract 仅含 documents / sessions</text>
+    <text x="624" y="601" class="sans" font-size="11" fill="#475569">引擎无关契约 · 统一 5 组原语 · Extract 仅含 documents / sessions</text>
 
     <rect x="622" y="614" width="206" height="48" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
     <text x="634" y="633" class="mono" font-size="11" font-weight="700" fill="#0F766E">SQLiteHandles</text>
@@ -335,12 +335,12 @@
     <rect x="1114" y="522" width="464" height="154" rx="11" fill="#EFF6FF" stroke="#60A5FA" stroke-width="1.2"/>
     <text x="1130" y="544" class="mono" font-size="12.5" font-weight="700" fill="#1E3A8A">core/engine/native</text>
     <text x="1292" y="544" class="sans" font-size="12" font-weight="700" fill="#0F172A">（内嵌纯 Go 原生引擎）</text>
-    <text x="1130" y="569" class="sans" font-size="11.2" fill="#1E293B">• 单趟零图谱提炼（Rejecter-Gate 过滤低价值噪音）</text>
+    <text x="1130" y="569" class="sans" font-size="11.2" fill="#1E293B">• 离线单趟提炼（自动过滤低价值噪音）</text>
     <text x="1130" y="592" class="sans" font-size="11.2" fill="#1E293B">• 全证据三路裁决（keep / drop_duplicate / supersede）</text>
     <text x="1130" y="615" class="sans" font-size="11.2" fill="#1E293B">• 7 列加权 search_fts FTS5 + synonym_tokens + qa 块</text>
     <text x="1130" y="638" class="sans" font-size="11.2" fill="#1E293B">• L1 严格快查 / L2 多同义词 RRF + raw_qa 兜底 / L3 深读</text>
     <rect x="1130" y="647" width="432" height="20" rx="6" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1"/>
-    <text x="1346" y="661" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#1D4ED8">extract.go · adjudicate.go · v30_search.go · completer.go</text>
+    <text x="1346" y="661" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#1D4ED8">extract.go · adjudicate.go · FTS5 search · completer.go</text>
   </g>
 
   <!-- ==================== Band 3：横跨底座 · 零业务通用底座 kit/* ==================== -->
@@ -427,16 +427,16 @@
     <rect x="794" y="958" width="522" height="126" rx="9" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.2"/>
     <text x="808" y="978" class="mono" font-size="11.5" font-weight="700" fill="#134E4A">~/.memlane/library-native/memlane.sqlite3</text>
     <rect x="1152" y="963" width="152" height="20" rx="10" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1"/>
-    <text x="1228" y="977" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#0F766E">0600 · WAL · v31</text>
+    <text x="1228" y="977" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#0F766E">0600 · WAL · FTS5</text>
 
-    <text x="808" y="1001" class="sans" font-size="11" font-weight="600" fill="#0F172A">9 张窄业务表 + 1 张统一 7 列 search_fts FTS5 虚表（0 视图 / 0 触发器）</text>
+    <text x="808" y="1001" class="sans" font-size="11" font-weight="600" fill="#0F172A">单一业务库 + 统一 search_fts FTS5 全文检索表（0 视图 / 0 触发器）</text>
     <text x="808" y="1021" class="mono" font-size="10" fill="#334155">projects · agents · acl_overrides · model_profiles · ops_records</text>
     <text x="808" y="1039" class="mono" font-size="10" fill="#334155">sessions · messages · memories · search_chunks · search_fts</text>
 
     <rect x="808" y="1050" width="156" height="24" rx="6" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1"/>
-    <text x="886" y="1066" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#0F766E">v30 自动无损升 v31</text>
+    <text x="886" y="1066" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#0F766E">自动无损升级</text>
     <rect x="974" y="1050" width="160" height="24" rx="6" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1"/>
-    <text x="1054" y="1066" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#0F766E">零知识图谱 / 零向量</text>
+    <text x="1054" y="1066" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#0F766E">纯本地全文检索</text>
     <rect x="1144" y="1050" width="158" height="24" rx="6" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1"/>
     <text x="1223" y="1066" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#0F766E">全仓 0 个 .py 文件</text>
 
@@ -446,7 +446,7 @@
     <text x="1344" y="999" class="sans" font-size="10.8" fill="#78350F">• Application Support/Memlane/</text>
     <text x="1344" y="1017" class="mono" font-size="9.8" fill="#92400E">  runtime.json · hook-binding.json</text>
     <text x="1344" y="1036" class="sans" font-size="10.8" fill="#78350F">• 独立 0600 属主与主体密钥文件</text>
-    <text x="1344" y="1055" class="sans" font-size="10.8" fill="#78350F">• 历史 ~/.memlane/library 与 &lt;v30 库</text>
+    <text x="1344" y="1055" class="sans" font-size="10.8" fill="#78350F">• 历史 ~/.memlane/library 等旧版库</text>
     <text x="1344" y="1073" class="sans" font-size="10.5" font-weight="600" fill="#B45309">  只读保护，原生启动拒绝打开</text>
   </g>
 
@@ -481,7 +481,7 @@
     <path id="flow-2c-sqlite" d="M 1602 510 L 1602 912" class="flow-base" stroke="#6366F1" stroke-width="2.6"/>
     <path d="M 1602 510 L 1602 912" class="flow-dash" stroke="#6366F1" stroke-width="2.3" marker-end="url(#arrow-indigo)"/>
 
-    <!-- ===== ③ 离线零图谱提炼与双通道推理流（Amber #D97706） ===== -->
+    <!-- ===== ③ 离线提炼与双通道推理流（Amber #D97706） ===== -->
     <path id="flow-3a-infer" d="M 1378 676 L 1378 884 L 388 884 L 388 912" class="flow-base" stroke="#D97706" stroke-width="2.6"/>
     <path d="M 1378 676 L 1378 884 L 388 884 L 388 912" class="flow-dash" stroke="#D97706" stroke-width="2.3" marker-end="url(#arrow-amber)"/>
 
@@ -575,7 +575,7 @@
 
       <rect x="1556" y="756" width="90" height="36" rx="8" fill="#FFFFFF" stroke="#A5B4FC" stroke-width="1"/>
       <text x="1601" y="771" text-anchor="middle" class="sans" font-size="9.8" font-weight="700" fill="#4338CA">单写者 WAL</text>
-      <text x="1601" y="785" text-anchor="middle" class="mono" font-size="9.5" fill="#4338CA">Unified v31</text>
+      <text x="1601" y="785" text-anchor="middle" class="mono" font-size="9.5" fill="#4338CA">SQLite WAL</text>
 
       <!-- Corridor D 胶囊（水平分轨，互不重叠） -->
       <rect x="650" y="873" width="236" height="22" rx="11" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1"/>
@@ -609,7 +609,7 @@
     <!-- ③ 离线提炼与推理流 -->
     <path d="M 714 1136 L 748 1136" class="flow-base" stroke="#D97706" stroke-width="2.6"/>
     <path d="M 714 1136 L 748 1136" class="flow-dash" stroke="#D97706" stroke-width="2.2" marker-end="url(#arrow-amber)"/>
-    <text x="758" y="1140" class="sans" font-size="12" font-weight="700" fill="#92400E">③ 离线零图谱提炼与推理流</text>
+    <text x="758" y="1140" class="sans" font-size="12" font-weight="700" fill="#92400E">③ 离线记忆提炼与推理流</text>
     <text x="714" y="1161" class="sans" font-size="10" fill="#475569">InboxWorker → native → completion → CLI Bridge / LLM</text>
 
     <line x1="1044" y1="1125" x2="1044" y2="1166" stroke="#E2E8F0" stroke-width="1"/>
@@ -631,6 +631,6 @@
 
   <!-- 底部核心约束摘要 -->
   <text x="840" y="1196" text-anchor="middle" class="sans" font-size="11.2" fill="#475569">
-    核心红线：全仓零 Python (DG005) · kit/* 零业务单向底座 (DG006) · core/* 无 UI · 统一单库 Unified v31 (9 表 + search_fts) · 历史库只读保护
+    核心红线：全仓零 Python (DG005) · kit/* 零业务单向底座 (DG006) · core/* 无 UI · 本地 SQLite 单库 (search_fts) · 历史库只读保护
   </text>
 </svg>

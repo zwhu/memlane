@@ -29,9 +29,9 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 ## 核心特性
 
-- **会话即资产，三层高效检索**：低占用、低 token 开销的跨 Agent 检索链路——L1 首轮 Hook 严格 FTS5 快查（普通编码轮次 0-token 静默，命中附 `[mem:<id> | session:<session_id> | date:<effective_date>]` 溯源）、L2 MCP `recall` 多同义词加权 RRF 召回（含活跃记忆 + 预留 `raw_qa` 兜底）、L3 MCP `read_archive` 项目隔离会话深读。
-- **离线零图谱提炼与自动换版**：可借用本机已登录 Agent 的模型额度（或直连 LLM Provider / 本地 Ollama）离线单趟提炼高价值经验，通过 Rejecter-Gate 过滤低价值噪音，并基于全证据三路裁决自动淘汰过时记忆（历史正文保留在「遗忘盒子」）。
-- **本地优先单库存储**：原始会话、提炼记忆与统一 7 列 FTS5 索引全部保存在本机单一 SQLite 库（Unified Schema v31，9 张窄业务表 + 1 张 `search_fts` FTS5 虚表，打开 v30 库自动原子无损升级）。
+- **会话即资产，三层高效检索**：低占用、低 token 开销的跨 Agent 检索链路——首轮 Hook 严格全文快查（普通编码轮次 0-token 静默，命中带来源追溯）、MCP `recall` 多同义词召回（活跃记忆为主、原始问答兜底）、MCP `read_archive` 项目隔离深读原始会话。
+- **离线记忆提炼与自动更新**：可借用本机已登录 Agent 的模型额度（或直连 LLM Provider / 本地 Ollama）离线提炼高价值经验，自动过滤低价值噪音并替换过时记忆（历史正文保留在「遗忘盒子」）。
+- **本地优先单库存储**：原始会话、提炼记忆与全文索引全部保存在本机单一 SQLite 数据库中，轻量、易备份、零云端依赖。
 - **按项目授权与严格隔离**：Agent 接入本机不等于获得项目权限，每个项目单独授权，支持 linked git worktree 自动归属主仓；通用记忆与用户画像分开保存。
 - **原生 macOS 客户端**：总览、项目四标签（记忆｜原始记录｜遗忘盒子｜管理）、通用记忆、用户画像和 `⌘K` 全局搜索，支持浅色与深色外观。
 
@@ -62,8 +62,8 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 ![Memlane 系统架构](docs/images/memlane-architecture-20261209.svg)
 
 - **单一 Go 二进制（`cmd/memlane`）**：统一承载 `app`（基于 [MyGo](https://github.com/egoist/mygo) 的原生 macOS 桌面端，只通过本地回环接口读取数据、不缓存正文副本）、`daemon`（本地接入网关、Agent 模型代理与进程守护）、`hook`（宿主事件无状态转发）、`mcp`（stdio MCP 桥接）、`setup`（自举诊断 CLI）与 `dev`（本地开发运维），底层按零业务通用底座（`kit/*`）、领域与网关（`core/*`）、桌面根包与无环子包（`app/`）分层隔离。
-- **方案 C 宿主接入**：核心宿主统一经 `memlane hook` 转发事件（`pi` 保留极薄无状态扩展 `core/hooks/assets/pi/`），长尾宿主接入网关原生标准 `/mcp`；项目 ACL、两层流转（`Capture → Memory`）与召回合并 100% 收归 Go 网关。
-- **内嵌原生记忆引擎（`core/engine/native`）**：在守护进程内实现 `MemoryEngine` 五组原语，与领域层共享同一原生单库 `memlane.sqlite3`（Unified Schema v31：9 张窄业务表 + 统一 `search_fts` FTS5 虚表），持久化原始会话、零图谱提炼记忆与 7 列加权词法索引（含口语同义词列 `synonym_tokens` 与轨迹增强 `qa` 块）。
+- **统一宿主接入**：核心宿主统一经 `memlane hook` 转发事件（`pi` 保留极薄无状态扩展 `core/hooks/assets/pi/`），其他宿主接入网关原生标准 `/mcp`；项目 ACL、两层流转（`Capture → Memory`）与召回合并 100% 收归 Go 网关。
+- **内嵌原生记忆引擎（`core/engine/native`）**：在守护进程内实现 `MemoryEngine` 五组原语，与领域层共享同一本地 SQLite 单库 `memlane.sqlite3`，统一持久化原始会话、提炼记忆与加权 FTS5 全文索引。
 
 详细设计见 [架构总览](docs/architecture/overview.md) 与 [架构边界契约](docs/architecture/boundaries.md)。
 
@@ -75,7 +75,7 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 ## 从源码构建
 
-Phase C Stage 2 已删除全部 16 个 Python 文件，全仓 **0 个 `.py` 文件**。工程命令由仅依赖 Go 标准库的 [`tools/devtool/`](tools/devtool/) 与薄 POSIX sh 包装器驱动。非 Go 功能代码仅位于 [pi TypeScript 扩展](core/hooks/assets/pi/) 与 [静态官网](web/website/)。
+Memlane 采用纯 Go 构建，全仓 **0 个 `.py` 文件**。工程命令由仅依赖 Go 标准库的 [`tools/devtool/`](tools/devtool/) 与薄 POSIX sh 包装器驱动。非 Go 功能代码仅位于 [pi TypeScript 扩展](core/hooks/assets/pi/) 与 [静态官网](web/website/)。
 
 ```sh
 sh scripts/bootstrap.sh
