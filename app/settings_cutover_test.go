@@ -267,16 +267,16 @@ func TestFetchLatestReleaseFiltersDraftsAndUnsafeURLs(t *testing.T) {
 				Prerelease: false,
 			},
 			{
-				TagName:    "v0.1.0-beta.4",
-				Name:       "Beta 4",
-				HTMLURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.4",
+				TagName:    "v0.1.0-beta.5",
+				Name:       "Beta 5",
+				HTMLURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.5",
 				Draft:      false,
 				Prerelease: true,
 			},
 			{
-				TagName:    "v0.1.0-beta.3",
-				Name:       "Beta 3",
-				HTMLURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.3",
+				TagName:    "v0.1.0-beta.4",
+				Name:       "Beta 4",
+				HTMLURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.4",
 				Draft:      false,
 				Prerelease: true,
 			},
@@ -286,7 +286,7 @@ func TestFetchLatestReleaseFiltersDraftsAndUnsafeURLs(t *testing.T) {
 
 	latest, relURL, _, hasUpdate, err := fetchLatestRelease(context.Background(), srv.Client(), srv.URL, AppVersion)
 	requiref(t, err == nil, "fetchLatestRelease failed: %v", err)
-	requiref(t, !(!hasUpdate || latest != "v0.1.0-beta.4" || relURL != "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.4"), "unexpected release result: latest=%q url=%q hasUpdate=%v", latest, relURL, hasUpdate)
+	requiref(t, !(!hasUpdate || latest != "v0.1.0-beta.5" || relURL != "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.5"), "unexpected release result: latest=%q url=%q hasUpdate=%v", latest, relURL, hasUpdate)
 
 	sameSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode([]githubReleaseRecord{
@@ -323,8 +323,8 @@ func TestVersionUpdateSettingsUIAndOpenDownloadPage(t *testing.T) {
 	a.updateCheck = updateCheckState{
 		Checked:       true,
 		HasUpdate:     true,
-		LatestVersion: "v0.1.0-beta.4",
-		ReleaseURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.4",
+		LatestVersion: "v0.1.0-beta.5",
+		ReleaseURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.5",
 		CheckedAt:     time.Now(),
 	}
 
@@ -336,10 +336,10 @@ func TestVersionUpdateSettingsUIAndOpenDownloadPage(t *testing.T) {
 		})
 	}, 1200, 820)
 
-	requiref(t, !(!tt.HasText("版本与更新") || !tt.HasText("v0.1.0-beta.3") || !tt.HasText("发现新版本") || !tt.HasText("前往下载页面")), "missing version update settings UI text: %v", tt.Texts())
+	requiref(t, !(!tt.HasText("版本与更新") || !tt.HasText("v0.1.0-beta.4") || !tt.HasText("发现新版本") || !tt.HasText("前往下载页面")), "missing version update settings UI text: %v", tt.Texts())
 
 	clickProjectUI(t, tt, "前往下载页面")
-	requiref(t, openedURL == "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.4", "expected validated GitHub release URL opened, got %q", openedURL)
+	requiref(t, openedURL == "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.5", "expected validated GitHub release URL opened, got %q", openedURL)
 
 	// Spoofed ReleaseURL falls back safely to releasesIndexURL.
 	openedURL = ""
