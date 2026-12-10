@@ -70,27 +70,14 @@ var htmlEscapeReplacer = strings.NewReplacer(`\u0026`, "&", `\u003c`, "<", `\u00
 
 func unescapeHTMLEntities(s string) string { return htmlEscapeReplacer.Replace(s) }
 
-func splitTraceSection(raw []byte) []string {
-	text, lang, ok := formatTraceJSON(raw)
-	if !ok {
-		return nil
-	}
-	var chunks []string
-	kitui.AppendCodeFenceChunks(&chunks, lang, text)
-	return chunks
-}
-
 // encodeTraceChunks builds one cached slice per trace so the chunk cache keeps
 // a single atomic entry per tool call (each element carries a tiny header tag:
 // "label\x00" for code/markdown or "empty\x00label\x00" for an empty section).
 func encodeTraceChunks(params, result []byte, errText string) []string {
 	var out []string
-	appendSection := func(label, emptyText string, raw []byte) {
-		chunks := splitTraceSection(raw)
-		if len(chunks) == 0 {
-			out = append(out, "empty\x00"+label+"\x00"+emptyText)
-			return
-		}
+	appendCodeSection := func(label, lang, text string) {
+		var chunks []string
+		kitui.AppendCodeFenceChunks(&chunks, lang, text)
 		for idx, ch := range chunks {
 			head := ""
 			if idx == 0 {
@@ -99,10 +86,23 @@ func encodeTraceChunks(params, result []byte, errText string) []string {
 			out = append(out, head+"\x00"+ch)
 		}
 	}
-	appendSection(traceInputLabel, traceNoInput, params)
-	appendSection(traceOutputLabel, traceNoOutput, result)
-	if trimmed := strings.TrimSpace(errText); trimmed != "" {
-		for idx, ch := range kitui.SplitMarkdownChunks(trimmed) {
+	if paramText, paramLang, ok := formatTraceJSON(params); !ok {
+		out = append(out, "empty\x00"+traceInputLabel+"\x00"+traceNoInput)
+	} else {
+		appendCodeSection(traceInputLabel, paramLang, paramText)
+	}
+	trimmedErr := strings.TrimSpace(errText)
+	resultText, resultLang, resultOK := formatTraceJSON(result)
+	omitOutput := trimmedErr != "" && (!resultOK || (resultLang == "text" && strings.TrimSpace(resultText) == trimmedErr))
+	if !omitOutput {
+		if !resultOK {
+			out = append(out, "empty\x00"+traceOutputLabel+"\x00"+traceNoOutput)
+		} else {
+			appendCodeSection(traceOutputLabel, resultLang, resultText)
+		}
+	}
+	if trimmedErr != "" {
+		for idx, ch := range kitui.SplitMarkdownChunks(trimmedErr) {
 			head := ""
 			if idx == 0 {
 				head = traceErrorLabel

@@ -20,7 +20,9 @@ func TestThemesAndTypography(t *testing.T) {
 		reqf(t, !(tok.Dark != dark || tok.Heat[0] != tok.Fill2), "incorrect palette for dark=%v: %+v", dark, tok)
 		home, sidebar, selected, list := HomeTheme(tok), SidebarTheme(tok), SidebarSelectedTheme(tok), ListTheme(tok)
 		if home.Background != tok.Bg || home.Text != tok.Text1 || home.FontSize != FSBody ||
-			sidebar.Accent != tok.Text2 || selected.Accent != tok.Accent || list.Accent != tok.AccentSoft {
+			sidebar.Accent != tok.Text2 || sidebar.InactiveAccent != tok.Text2 ||
+			selected.Accent != tok.Accent || selected.InactiveAccent != tok.Accent ||
+			list.Accent != tok.AccentSoft || list.InactiveAccent != tok.AccentSoft {
 			t.Fatalf("incorrect theme colors for dark=%v", dark)
 		}
 		if md := MarkdownOptions(tok, 0, nil); md.Theme.FontSize != FSReading || md.Theme.Text != tok.Text1 ||
@@ -692,6 +694,39 @@ func TestDropdownMenuAlignEndStaysInsidePane(t *testing.T) {
 
 	req(t, tt.Click("按召回次数") == nil, "clicking menu item failed")
 	reqf(t, chosen == "recalls" && !open, "menu selection failed: chosen=%q open=%v", chosen, open)
+}
+
+func TestListThemeSelectedRowStaysSoftWhenWindowInactive(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		tok := TokensFor(dark)
+		listTheme := ListTheme(tok)
+		sel := 0
+		var state mygoui.ListState
+		items := []string{"第一条会话", "第二条会话"}
+		tt := mygoui.NewTester(func(c *mygoui.Context) {
+			state.Selected = &sel
+			state.Label = func(n int) string { return items[n] }
+			mygoui.Themed(c, listTheme).Fill().Background(tok.Bg).Children(func() {
+				mygoui.List(c.Key("inactive-list"), &state, len(items), func(n int) {
+					mygoui.Column(c).FillWidth().Padding(Sp3).Children(func() {
+						mygoui.Text(c, items[n]).Font(FontUI).FontSize(FSFootnote).TextColor(tok.Text1)
+					})
+				}).Grow(1).FillWidth().Padding(Sp2).Gap(Sp1)
+			})
+		}, 360, 180)
+		tt.SetDark(dark)
+		tt.SetPreferences(mygoui.Preferences{ReduceMotion: true})
+		req(t, tt.Click("第二条会话") == nil, "clicking second row failed")
+		tt.Frame()
+		activeImg := tt.Image()
+
+		tt.SetWindowActive(false)
+		tt.Frame()
+		inactiveImg := tt.Image()
+
+		reqf(t, bytes.Equal(activeImg.Pix, inactiveImg.Pix),
+			"dark=%v: selected list row changed appearance (e.g. dark fallback gray) when window became inactive", dark)
+	}
 }
 
 func req(t *testing.T, cond bool, args ...any) {

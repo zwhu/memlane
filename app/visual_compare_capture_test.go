@@ -186,17 +186,23 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		archive.Config.ProjectControl = &ProjectControlConfig{}
 		panel := archive.state()
 		session := Session{ID: "archived", Dataset: "ds", Agent: "codex", User: "owner", ArchiveBacked: true}
-		history := SessionHistoryPage{Paging: true, SessionDetail: SessionDetail{Session: session, Count: 1, ToolCount: 2,
+		history := SessionHistoryPage{Paging: true, SessionDetail: SessionDetail{Session: session, Count: 1, ToolCount: 3,
 			QAs: []QA{{ArchiveID: "109", ID: "turn-1", Question: "怎样验证受理后原文仍可阅读？",
 				Answer: "从本地归档打开会话，核对问答、分页和来源。", ManualExtractState: "available"}},
 			Traces: []Trace{
 				{
-					ArchiveID: "201", ID: "tr-1", Name: "run_command", Status: "success",
+					ArchiveID: "201", ID: "tr-1", Name: "read_file", Status: "error",
+					Params: []byte(`{"Path":"/repo/core/engine/types.go","StartLine":1,"EndLine":120}`),
+					Result: []byte(`"file does not exist"`),
+					Error:  "file does not exist",
+				},
+				{
+					ArchiveID: "202", ID: "tr-2", Name: "run_command", Status: "success",
 					Params: []byte(`{"CommandLine":"git commit -m \"feat(trace): keep high-signal actions\""}`),
 					Result: []byte(`"[main 1a2b3c4] feat(trace): keep high-signal actions\n 3 files changed"`),
 				},
 				{
-					ArchiveID: "202", ID: "tr-2", Name: "edit_file", Status: "success",
+					ArchiveID: "203", ID: "tr-3", Name: "edit_file", Status: "success",
 					Params: []byte(`{"Path":"/repo/app/detail_virtualized.go","Target":"⟦file content omitted; chars=420⟧","Replacement":"⟦file content omitted; chars=510⟧"}`),
 					Result: []byte(`null`),
 				},
@@ -213,8 +219,13 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		panel.Tools = map[string]bool{
 			record.Key() + "/201": true,
 			record.Key() + "/202": true,
+			record.Key() + "/203": true,
 		}
 		save("session-traces-expanded", tArchive, dark)
+		_ = tArchive.Click(itemSessionIdentity(record))
+		tArchive.SetWindowActive(false)
+		save("session-traces-error-inactive", tArchive, dark)
+		tArchive.SetWindowActive(true)
 		panel.SessionTools = false
 		panel.Tools = nil
 		archive.projectUI.DeleteTarget = panel.Selected

@@ -250,6 +250,33 @@ func TestTraceFormatPrettyJSONLabelsAndUnescapesHTML(t *testing.T) {
 	requiref(t, opts.Theme.TableMaxColumn > 0 && opts.Theme.TableMaxColumn <= 16, "wide table max column should wrap comfortably inside 680px reader, got %v", opts.Theme.TableMaxColumn)
 }
 
+func TestTraceFormatDeduplicatesIdenticalErrorOutput(t *testing.T) {
+	params := json.RawMessage(`{"Path":"/tmp/missing.go"}`)
+
+	// Identical plain-text result and error_message: omit duplicate output section.
+	same := encodeTraceChunks(params, json.RawMessage(`"file does not exist"`), "file does not exist")
+	requiref(t, len(same) == 2, "expected 2 sections (input + error), got %d: %#v", len(same), same)
+	requiref(t, strings.HasPrefix(same[0], traceInputLabel+"\x00"), "missing input label: %q", same[0])
+	requiref(t, same[1] == traceErrorLabel+"\x00file does not exist", "expected single error section, got %q", same[1])
+
+	// Empty/null result with error_message: omit redundant empty-output placeholder.
+	nullRes := encodeTraceChunks(params, json.RawMessage(`null`), "request timed out")
+	requiref(t, len(nullRes) == 2, "expected 2 sections (input + error), got %d: %#v", len(nullRes), nullRes)
+	requiref(t, nullRes[1] == traceErrorLabel+"\x00request timed out", "expected error section without empty output placeholder, got %q", nullRes[1])
+
+	// Structured JSON result with error_message: keep all 3 sections.
+	jsonRes := encodeTraceChunks(params, json.RawMessage(`{"exit_code":1,"stderr":"boom"}`), "boom")
+	requiref(t, len(jsonRes) == 3, "expected 3 sections for structured result + error, got %d: %#v", len(jsonRes), jsonRes)
+	requiref(t, strings.HasPrefix(jsonRes[1], traceOutputLabel+"\x00"), "missing output label: %q", jsonRes[1])
+	requiref(t, jsonRes[2] == traceErrorLabel+"\x00boom", "missing error label: %q", jsonRes[2])
+
+	// Distinct plain-text result with error_message: keep all 3 sections.
+	diffRes := encodeTraceChunks(params, json.RawMessage(`"partial stdout\nboom"`), "boom")
+	requiref(t, len(diffRes) == 3, "expected 3 sections for distinct text result + error, got %d: %#v", len(diffRes), diffRes)
+	requiref(t, strings.HasPrefix(diffRes[1], traceOutputLabel+"\x00"), "missing output label: %q", diffRes[1])
+	requiref(t, diffRes[2] == traceErrorLabel+"\x00boom", "missing error label: %q", diffRes[2])
+}
+
 func TestRawRecordsSortingCompactSummaryAndChipTooltips(t *testing.T) {
 	page := api.RawRecordsPage{
 		Items: []api.RawItem{

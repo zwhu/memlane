@@ -114,19 +114,19 @@ func HomeTheme(tok *Tokens) *mygoui.Theme {
 
 func SidebarTheme(tok *Tokens) *mygoui.Theme {
 	t := *HomeTheme(tok)
-	t.Accent, t.AccentText, t.SurfacePressed = tok.Text2, tok.Accent, tok.AccentSoft
+	t.Accent, t.InactiveAccent, t.AccentText, t.SurfacePressed = tok.Text2, tok.Text2, tok.Accent, tok.AccentSoft
 	return &t
 }
 
 func SidebarSelectedTheme(tok *Tokens) *mygoui.Theme {
 	t := *SidebarTheme(tok)
-	t.Accent = tok.Accent
+	t.Accent, t.InactiveAccent = tok.Accent, tok.Accent
 	return &t
 }
 
 func ListTheme(tok *Tokens) *mygoui.Theme {
 	t := *HomeTheme(tok)
-	t.Accent, t.AccentText, t.SurfacePressed = tok.AccentSoft, tok.Text1, tok.AccentSoft
+	t.Accent, t.InactiveAccent, t.AccentText, t.SurfacePressed = tok.AccentSoft, tok.AccentSoft, tok.Text1, tok.AccentSoft
 	return &t
 }
 
