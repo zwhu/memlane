@@ -80,6 +80,7 @@ var controlConflictMessages = map[string]string{
 	"codex_configuration_changed":                    "Codex 配置已变动，请刷新后核对",
 	"trae_ide_hook_changed_requires_review":          "TRAE CN Hooks 配置与记录不一致，请使用「一键修复 TRAE Hooks」或核对连接",
 	"trae_ide_unsupported_hook_events":               "TRAE CN Hooks 包含旧版不兼容事件，请点击「一键修复 TRAE Hooks」",
+	"connection_config_unreadable":                   "宿主配置文件无法读取，或存在非 Memlane 托管的同名配置/旧版扩展，请打开「配置目录」核对",
 	"connection_operation_ambiguous_requires_review": "该次历史连接操作存在写入风险，需人工核对后处理",
 	"host_executable_changed":                        "Agent 应用版本已更新，请点击「核对连接」确认",
 	"project_binding_conflict":                       "该项目目录已关联到其他项目，请检查目录后重试",

@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -76,6 +77,39 @@ func isProtectedContractPath(rel string) bool {
 	return rel == "app/gateway_wire_parity_test.go" || strings.HasPrefix(rel, "core/hooks/testdata/") ||
 		name == "contract_test.go" || name == "contract_regression_test.go" ||
 		strings.HasSuffix(name, "_contract_test.go") || strings.HasSuffix(name, "_contract_regression_test.go")
+}
+
+// managedHostAssetDigestRegistry maps embedded host assets that rely on legacy
+// SHA-256 allowlists for safe in-place upgrades to the Go file storing those digests.
+var managedHostAssetDigestRegistry = map[string]string{
+	"core/hooks/assets/pi/index.ts":                     "core/hooks/pi.go",
+	"core/hooks/assets/pi/tools.ts":                     "core/hooks/pi.go",
+	"core/hooks/assets/pi/LICENSE.pi-cognee":            "core/hooks/pi.go",
+	"core/hooks/assets/skills/memlane-recall/SKILL.md": "core/hooks/install_skill.go",
+}
+
+func checkManagedHostAssetLegacyDigest(root, rel, baselineRef string, staged bool) (string, string, bool, error) {
+	registryRel, tracked := managedHostAssetDigestRegistry[rel]
+	if !tracked {
+		return "", "", true, nil
+	}
+	baseline, err := gitOutput(root, "show", baselineRef+":"+rel)
+	if err != nil {
+		return "", "", true, err
+	}
+	oldSHA := fmt.Sprintf("%x", sha256.Sum256([]byte(baseline)))
+	var registrySource string
+	if staged {
+		registrySource, err = gitOutput(root, "show", ":"+registryRel)
+	} else {
+		var data []byte
+		data, err = os.ReadFile(filepath.Join(root, registryRel))
+		registrySource = string(data)
+	}
+	if err != nil {
+		return oldSHA, registryRel, false, err
+	}
+	return oldSHA, registryRel, strings.Contains(registrySource, `"`+oldSHA+`"`), nil
 }
 
 func gitOutput(root string, args ...string) (string, error) {
@@ -487,6 +521,13 @@ func diffGuard(root string, opts guardOptions) (guardReport, error) {
 					"禁止删除或重命名移走受保护的契约测试/黄金夹具文件；如确属契约重构请经确认并通过 --allow-contract 放行")
 			}
 			continue
+		}
+		if status == "M" {
+			if oldSHA, registryRel, ok, checkErr := checkManagedHostAssetLegacyDigest(root, rel, baselineRef, opts.Staged); checkErr != nil {
+				return report, checkErr
+			} else if !ok {
+				report.block("DG008", rel, 1, fmt.Sprintf("修改托管宿主资产后须将旧版 SHA-256 (%s) 登记到 %s，避免老用户升级连接失败", oldSHA, registryRel))
+			}
 		}
 		if !strings.HasSuffix(rel, ".go") {
 			continue

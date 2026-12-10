@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -61,13 +62,26 @@ var piLegacyDigests = map[string][]string{
 	},
 }
 
+// piLegacyBeta1IndexStub matches the single-line dynamic-path re-export stub
+// written by 0.1.0-beta.1 Cognee builds into ~/.pi/agent/extensions/memlane-cognee/index.ts.
+var piLegacyBeta1IndexStub = regexp.MustCompile(`^export\s*\{\s*default\s*\}\s*from\s*["'][^"'\r\n]+/managed-marketplaces/pi-[0-9a-f]+/[0-9a-f]+/plugins/cognee/extension/index\.ts["']\s*;?\s*$`)
+
 func (asset piExtensionFile) currentVersion() bool {
 	return bytes.Equal(asset.current, asset.embedded)
 }
 
 func (asset piExtensionFile) official() bool {
-	return asset.current != nil && (asset.currentVersion() ||
-		slices.Contains(piLegacyDigests[filepath.Base(asset.path)], agents.SHA256Hex(asset.current)))
+	if asset.current == nil {
+		return false
+	}
+	if asset.currentVersion() {
+		return true
+	}
+	name := filepath.Base(asset.path)
+	if slices.Contains(piLegacyDigests[name], agents.SHA256Hex(asset.current)) {
+		return true
+	}
+	return name == "index.ts" && piLegacyBeta1IndexStub.MatchString(strings.TrimSpace(string(asset.current)))
 }
 
 func managedPiBinding(doc object) bool {

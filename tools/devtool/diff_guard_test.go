@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"iter"
 	"os"
@@ -315,5 +316,41 @@ func guardAuditLines(report guardReport, kind string) iter.Seq[int] {
 				return
 			}
 		}
+	}
+}
+
+func TestDiffGuardManagedHostAssetLegacyDigest(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		assetRel string
+		regRel   string
+	}{
+		{"pi index", "core/hooks/assets/pi/index.ts", "core/hooks/pi.go"},
+		{"recall skill", "core/hooks/assets/skills/memlane-recall/SKILL.md", "core/hooks/install_skill.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const oldAsset = "old official managed asset\n"
+			const newAsset = "new official managed asset\n"
+			oldSHA := fmt.Sprintf("%x", sha256.Sum256([]byte(oldAsset)))
+			root := devtoolRepo(t, map[string]string{
+				tc.assetRel: oldAsset,
+				tc.regRel:   "package hooks\nvar digests = []string{}\n",
+			})
+
+			writeTestFile(t, root, tc.assetRel, newAsset)
+			report := guardForTest(t, root, guardOptions{})
+			require(t, !report.OK && guardHasBlock(report, "DG008", tc.assetRel, 1), "missing DG008 block: %+v", report.Blocks)
+
+			writeTestFile(t, root, tc.regRel, fmt.Sprintf("package hooks\nvar digests = []string{%q}\n", oldSHA))
+			requireGuardOK(t, root)
+
+			devtoolGit(t, root, "add", tc.assetRel)
+			stagedMissing := guardForTest(t, root, guardOptions{Staged: true})
+			require(t, !stagedMissing.OK && guardHasBlock(stagedMissing, "DG008", tc.assetRel, 1), "missing staged DG008 block: %+v", stagedMissing.Blocks)
+
+			devtoolGit(t, root, "add", tc.regRel)
+			stagedOK := guardForTest(t, root, guardOptions{Staged: true})
+			require(t, stagedOK.OK, "expected staged DG008 pass: %+v", stagedOK.Blocks)
+		})
 	}
 }

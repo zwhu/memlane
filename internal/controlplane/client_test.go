@@ -324,3 +324,10 @@ func TestPreMutationControlError(t *testing.T) {
 		t.Fatalf("unexpected legacy conflict: %#v", ce)
 	}
 }
+
+func TestFormatControlConflictMessageConnectionConfigUnreadable(t *testing.T) {
+	got := FormatControlConflictMessage("connection_config_unreadable", "")
+	if !strings.Contains(got, "配置目录") || !strings.Contains(got, "（connection_config_unreadable）") {
+		t.Fatalf("unexpected message: %q", got)
+	}
+}

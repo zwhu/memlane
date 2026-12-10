@@ -438,3 +438,56 @@ func TestRetireFileReadsKeepsPiToolsSymlinkProtected(t *testing.T) {
 	files["tools.ts"] = string(baseline)
 	checkPiFiles(t, dir, files)
 }
+
+func TestPiUpgradesLegacyBeta1StubAndProtectsCustomIndex(t *testing.T) {
+	const beta1Stub = `export { default } from "/Users/zwhu/Library/Application Support/Memlane/library/managed-marketplaces/pi-a3b04b614e30a0e0a19c0e8d/bde82b37fd6628e8495a/plugins/cognee/extension/index.ts";` + "\n"
+
+	t.Run("upgrades unmodified beta1 stub without binding", func(t *testing.T) {
+		opts := InstallOptions{Host: HostPi, ProfileDir: t.TempDir(), GatewayURL: "http://127.0.0.1:18790", KeyFile: "/key"}
+		dir := piExtensionDir(opts.ProfileDir)
+		requireOK(t, os.MkdirAll(dir, 0o700))
+		indexPath := filepath.Join(dir, "index.ts")
+		writeConfig(t, indexPath, beta1Stub)
+
+		preview, err := InstallHostConfig(opts)
+		reject(t, err != nil || preview.Applied || len(preview.Previews) != 4,
+			"expected 4-file preview for beta1 stub, got applied=%t edits=%d err=%v", preview.Applied, len(preview.Previews), err)
+		reject(t, readConfig(t, indexPath) != beta1Stub, "dry-run mutated beta1 stub")
+
+		opts.Apply = true
+		result, err := InstallHostConfig(opts)
+		reject(t, err != nil || !result.Applied || len(result.Previews) != 4,
+			"expected 4-file apply for beta1 stub, got applied=%t edits=%d err=%v", result.Applied, len(result.Previews), err)
+		if _, installed, repair := InspectPiExtension(opts.ProfileDir); !installed || repair {
+			t.Fatalf("upgraded beta1 stub inspection: installed=%t needsRepair=%t", installed, repair)
+		}
+		expectUnchangedInstall(t, opts)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "beta1 stub with extra user code",
+			content: beta1Stub + "console.log('custom');\n",
+		},
+		{
+			name:    "custom non-marketplace re-export",
+			content: `export { default } from "/Users/zwhu/my-pi-extension/index.ts";` + "\n",
+		},
+	} {
+		t.Run("protects "+tc.name, func(t *testing.T) {
+			opts := InstallOptions{Host: HostPi, ProfileDir: t.TempDir(), GatewayURL: "http://127.0.0.1:18790", KeyFile: "/key", Apply: true}
+			dir := piExtensionDir(opts.ProfileDir)
+			requireOK(t, os.MkdirAll(dir, 0o700))
+			indexPath := filepath.Join(dir, "index.ts")
+			writeConfig(t, indexPath, tc.content)
+
+			if _, err := InstallHostConfig(opts); err == nil || !strings.Contains(err.Error(), "Pi extension file is not managed by this release") {
+				t.Fatalf("install error = %v, want unmanaged file error", err)
+			}
+			reject(t, readConfig(t, indexPath) != tc.content, "unmanaged index.ts was mutated")
+		})
+	}
+}
