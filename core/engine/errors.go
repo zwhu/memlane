@@ -84,6 +84,19 @@ func ValidOutputSchemaLocation(location string) bool {
 	return bridge.ValidOutputSchemaLocation(location)
 }
 
+// DiagnosticCode extracts a safe structured diagnostic code from typed engine errors.
+func DiagnosticCode(err error) string {
+	var remote *EngineError
+	if errors.As(err, &remote) && remote != nil && remote.Code != "" {
+		return remote.Code
+	}
+	var coded interface{ DiagnosticCode() string }
+	if errors.As(err, &coded) && coded != nil {
+		return coded.DiagnosticCode()
+	}
+	return ""
+}
+
 // CompletionFault normalizes typed completion errors and preserves their diagnostic code.
 func CompletionFault(err error) FaultClass {
 	var fault interface{ FaultClass() FaultClass }

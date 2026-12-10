@@ -88,7 +88,7 @@ const unifiedInboxStatus = `CASE
 	WHEN extract_result_unknown=1 OR capture_phase='historical_unknown' THEN 'unconfirmed'
 	WHEN capture_phase='claimed' OR extract_phase IN ('claimed','dispatched','engine_waiting','engine_started') THEN 'processing'
 	WHEN capture_phase='pending' OR extract_phase='retry_backoff' OR (extract_phase='queued' AND kind<>'capture_qa') THEN 'pending'
-	WHEN capture_phase='failed' OR extract_phase='failed_permanent' THEN 'failed'
+	WHEN capture_phase='failed' OR extract_phase IN ('failed_permanent','evidence_rejected') THEN 'failed'
 	WHEN capture_phase='saved' THEN 'succeeded' ELSE '' END`
 
 const unifiedInboxCols = `coalesce(task_id,''),project_id,dataset_id,agent_id,session_id,

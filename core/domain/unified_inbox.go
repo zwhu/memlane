@@ -29,7 +29,7 @@ func (s *Store) RetryInboxItem(ctx context.Context, id string) (CaptureInboxItem
 	return writeValue(ctx, s, func(tx *sql.Tx) (CaptureInboxItem, error) {
 		return queryRow(ctx, tx, scanUnifiedInboxItem, `UPDATE messages SET
 			capture_phase=CASE WHEN capture_phase='failed' THEN 'pending' ELSE capture_phase END,
-			extract_phase=CASE WHEN extract_phase='failed_permanent' THEN 'queued' ELSE extract_phase END,
+			extract_phase=CASE WHEN extract_phase IN ('failed_permanent','evidence_rejected') THEN 'queued' ELSE extract_phase END,
 			extract_ready_at='',updated_at=?,meta_json=json_remove(meta_json,'$.extract_error_code','$.extract_error','$.extract_error_at','$.extract_attempts')
 			WHERE task_id=? AND (`+unifiedInboxStatus+`)='failed' AND extract_result_unknown=0 AND archive_state<>'deleted'
 			AND `+unifiedInboxActiveProject+` RETURNING `+unifiedInboxCols, NowUTCMicro(), id)

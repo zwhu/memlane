@@ -159,11 +159,18 @@ type structuredRun struct {
 }
 
 func (r structuredRun) call(ctx context.Context, prompt, input, name string, schema json.RawMessage, target any) error {
+	return r.callWithBudget(ctx, prompt, input, name, schema, target, 2)
+}
+
+func (r structuredRun) callWithBudget(ctx context.Context, prompt, input, name string, schema json.RawMessage, target any, maxAttempts int) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
 	req, err := configuredCompletion(r.model, []CompletionMessage{{Role: "system", Content: prompt}, {Role: "user", Content: input}}, name, schema)
 	if err != nil {
 		return err
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -182,7 +189,7 @@ func (r structuredRun) call(ctx context.Context, prompt, input, name string, sch
 		if err == nil {
 			return nil
 		}
-		if attempt == 0 && ctx.Err() == nil && shouldRetrySchemaInvalid(err) {
+		if attempt+1 < maxAttempts && ctx.Err() == nil && shouldRetrySchemaInvalid(err) {
 			if hint := schemaRepairHint(schema, err); hint != "" {
 				// Append constraint hint ONLY to system prompt (Messages[0]); never modify user input (Messages[1]).
 				req.Messages = []CompletionMessage{
@@ -507,15 +514,87 @@ func (e *Engine) resolveSessionDate(raw string) string {
 	return time.Now().In(e.location).Format(time.DateOnly)
 }
 
+// evidenceRepairHint builds a dry imperative system-prompt constraint from
+// allowlisted evidence diagnostics and window entry count only.
+// Raw model text and user content never enter this string.
+func evidenceRepairHint(diagnostics []engine.ExtractionDiagnostic, claimedCount int) string {
+	var hasInvalid, hasType, hasStateKey, hasNoSource, hasFalsified bool
+	for _, d := range diagnostics {
+		switch d.Code {
+		case "lesson_invalid":
+			hasInvalid = true
+		case "lesson_type_invalid":
+			hasType = true
+		case "lesson_state_key_required":
+			hasStateKey = true
+		case "lesson_rejected_no_valid_source":
+			hasNoSource = true
+		case "lesson_rejected_falsified_evidence", "source_phrase_unmatched", "source_phrase_wrong_entry", "source_phrase_entry_unlisted":
+			hasFalsified = true
+		}
+	}
+	var rules []string
+	if hasInvalid {
+		rules = append(rules, "每条 lesson 的 title、statement、why_learned 均为非空字符串，绝不可省略或留空。")
+	}
+	if hasType {
+		rules = append(rules, "lesson_type 只能从 pitfall、state、convention、location、change、constraint、other 中取值。")
+	}
+	if hasStateKey {
+		rules = append(rules, "lesson_type 为 state 时必须提供非空稳定的 state_key；若无合适 state_key 请改用 convention/change/other 并将 state_key 设为空字符串 \"\"。")
+	}
+	if hasNoSource && claimedCount > 0 {
+		rules = append(rules, fmt.Sprintf("source_indices 必须至少包含一个 1 到 %d 之间的整数序号（仅限本窗口 [#N] 条目，禁止引用 <background_context>）。", claimedCount))
+	}
+	if hasFalsified {
+		rules = append(rules, "source_phrases 的 phrase 必须严格从对应序号条目的原文中原样逐字复制（不要改写、加省略号或摘录只读摘要）；若无法保证 100% 逐字原样复制，直接返回空数组 []。")
+	}
+	if len(rules) == 0 {
+		rules = append(rules, "请确保每条 lesson 的必填字段非空、source_indices 仅引用本窗口有效 [#N] 序号，且 source_phrases 严格逐字来自原文或返回 []。")
+	}
+	return "证据与字段硬约束补充（上次输出全部未通过校验）：" + strings.Join(rules, " ")
+}
+
 func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds string, window BudgetWindow, windowDate string, sourceTexts map[string]sourceEntryTexts, diagnostics *[]engine.ExtractionDiagnostic) (distillOutput, error) {
 	prompt := strings.ReplaceAll(getPrompt("coding_distill"), "{{OUTPUT_LANGUAGE}}", run.model.OutputLanguage)
 	input := "<background_context>\n" + window.LeadInContext + "</background_context>\nSESSION WINDOW\n" + window.FormattedText
-	var result distillOutput
-	if err := run.call(ctx, prompt, input, "CodingDistill", CodingDistillSchema, &result); err != nil {
-		return distillOutput{}, err
+	curPrompt := prompt
+	callsBefore := 0
+	if run.calls != nil {
+		callsBefore = *run.calls
 	}
-	lessons, err := filterSessionLessons(result.Lessons, window, sourceTexts, diagnostics)
-	if err != nil {
+	var result distillOutput
+	var lessons []lessonOutput
+	for attempt := 0; attempt < 2; attempt++ {
+		result = distillOutput{}
+		maxAttempts := 2
+		if run.calls != nil {
+			maxAttempts = max(1, 2-(*run.calls-callsBefore))
+		}
+		if err := run.callWithBudget(ctx, curPrompt, input, "CodingDistill", CodingDistillSchema, &result, maxAttempts); err != nil {
+			return distillOutput{}, err
+		}
+		diagStart := 0
+		if diagnostics != nil {
+			diagStart = len(*diagnostics)
+		}
+		var err error
+		lessons, err = filterSessionLessons(result.Lessons, window, sourceTexts, diagnostics)
+		if err == nil {
+			break
+		}
+		usedCalls := attempt + 1
+		if run.calls != nil {
+			usedCalls = *run.calls - callsBefore
+		}
+		if attempt == 0 && usedCalls < 2 && ctx.Err() == nil && completionErrorCode(err) == "evidence_rejected" {
+			var groupDiags []engine.ExtractionDiagnostic
+			if diagnostics != nil && diagStart < len(*diagnostics) {
+				groupDiags = (*diagnostics)[diagStart:]
+			}
+			curPrompt = prompt + "\n" + evidenceRepairHint(groupDiags, len(window.ClaimedEntryIDs))
+			continue
+		}
 		return distillOutput{}, err
 	}
 	if len(lessons) == 0 {
@@ -736,8 +815,12 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 					persist := context.WithoutCancel(ctx)
 					if recordErr := e.store.WriteTx(persist, func(tx *sql.Tx) error {
 						stamp := nowText()
+						payload := map[string]any{"diagnostic": detail, "terminated_at": stamp}
+						if groupDiags := out.Diagnostics[diagStart:]; len(groupDiags) > 0 {
+							payload["diagnostics"] = groupDiags
+						}
 						return sqliteutil.Exec(persist, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
-                         VALUES(?,'extract_group_run',?,?,?,'failed','evidence_rejected',?,?,?)`, uuid.NewString(), ds, out.PipelineRunID, key, jsonList(map[string]any{"diagnostic": detail, "terminated_at": stamp}), stamp, stamp)
+                         VALUES(?,'extract_group_run',?,?,?,'failed','evidence_rejected',?,?,?)`, uuid.NewString(), ds, out.PipelineRunID, key, jsonList(payload), stamp, stamp)
 					}); recordErr != nil {
 						return errors.Join(err, recordErr)
 					}

@@ -6,9 +6,7 @@ import (
 	"slices"
 )
 
-const lessonSchema = `"lessons":{"type":"array","items":{
-  "type":"object","additionalProperties":false,
-  "properties":{
+const lessonItemProperties = `"properties":{
     "title":{"type":"string"},"statement":{"type":"string"},"why_learned":{"type":"string"},
     "lesson_type":{"type":"string","enum":["pitfall","state","convention","location","change","constraint","other"]},
     "state_key":{"type":"string"},"source_indices":{"type":"array","items":{"type":"integer"}},
@@ -21,8 +19,12 @@ const lessonSchema = `"lessons":{"type":"array","items":{
         "phrase":{"type":"string"}
       }
     }}
-  }
-}}`
+  }`
+
+const (
+	sessionLessonSchema  = `"lessons":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","statement","why_learned","lesson_type","source_indices"],` + lessonItemProperties + `}}`
+	documentLessonSchema = `"lessons":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","statement","why_learned","lesson_type"],` + lessonItemProperties + `}}`
+)
 
 const adjudicationDecisionSchema = `"decisions":{"type":"array","items":{
   "type":"object","additionalProperties":false,
@@ -40,8 +42,8 @@ func extractionSchema(required, fields string) json.RawMessage {
 }
 
 var (
-	CodingDistillSchema      = extractionSchema(`"lessons"`, lessonSchema)
-	DocumentDistillSchema    = extractionSchema(`"lessons"`, lessonSchema)
+	CodingDistillSchema      = extractionSchema(`"lessons"`, sessionLessonSchema)
+	DocumentDistillSchema    = extractionSchema(`"lessons"`, documentLessonSchema)
 	LessonAdjudicationSchema = extractionSchema(`"decisions"`, adjudicationDecisionSchema)
 )
 

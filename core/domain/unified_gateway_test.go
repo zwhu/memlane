@@ -543,3 +543,41 @@ func TestEnqueueGatewayCaptureNonBTWSubagentArchiveOnly(t *testing.T) {
 		t.Fatalf("explicit capture row = (%q, %q, %q), want (qa, pending, awaiting_capture)", p, cp, ep)
 	}
 }
+
+func TestRetryEvidenceRejectedWork(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+	must(t, s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `INSERT INTO projects(id,dataset_id,name,kind,status,created_at,updated_at)
+			VALUES('p','d','P','project','active','','');
+			INSERT INTO messages(task_id,entry_id,dataset_id,project_id,session_id,kind,capture_phase,extract_phase,
+				extract_batch_id,extract_attempt_id,payload_json,meta_json,event_at,updated_at)
+			VALUES
+				('t-perm','e-perm','d','p','s-perm','capture_qa','saved','failed_permanent',
+					'batch-perm','att-perm','{}','{"extract_error_code":"evidence_rejected","extract_error":"group 1 evidence_rejected"}','2026-12-10T04:00:00Z','2026-12-10T04:30:05Z'),
+				('t-phase','e-phase','d','p','s-phase','capture_qa','saved','evidence_rejected',
+					'batch-phase','att-phase','{}','{"extract_error_code":"evidence_rejected"}','2026-12-10T04:01:00Z','2026-12-10T04:30:06Z'),
+				('t-doc','e-doc','d','p','s-doc','document','saved','evidence_rejected',
+					'','att-doc','{}','{"extract_error_code":"evidence_rejected"}','2026-12-10T04:02:00Z','2026-12-10T04:30:07Z')`)
+	}))
+
+	tasks, batches, err := s.RetryableInboxWork(ctx, "p")
+	must(t, err)
+	if len(tasks) != 1 || tasks[0] != "t-doc" {
+		t.Fatalf("RetryableInboxWork tasks = %v, want [t-doc]", tasks)
+	}
+	if len(batches) != 2 || batches[0] != "batch-perm" || batches[1] != "batch-phase" {
+		t.Fatalf("RetryableInboxWork batches = %v, want [batch-perm batch-phase]", batches)
+	}
+	for _, b := range batches {
+		must(t, s.RetryGatewayExtractionBatch(ctx, b))
+	}
+	_, err = s.RetryInboxItem(ctx, "t-doc")
+	must(t, err)
+
+	var queued int
+	must(t, s.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE project_id='p' AND extract_phase='queued' AND coalesce(json_extract(meta_json,'$.extract_error_code'),'')=''`).Scan(&queued))
+	if queued != 3 {
+		t.Fatalf("requeued evidence_rejected rows = %d, want 3", queued)
+	}
+}

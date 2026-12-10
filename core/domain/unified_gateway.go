@@ -530,7 +530,7 @@ func (s *Store) CaptureArchiveID(ctx context.Context, task, agent string) (strin
 func (s *UnifiedStore) RetryGatewayExtractionBatch(ctx context.Context, batch string) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		attempt, err := queryRequiredScalar[string](ctx, tx, `SELECT extract_attempt_id FROM messages
-      WHERE extract_batch_id=? AND extract_phase='failed_permanent' AND archive_state<>'deleted'
+      WHERE extract_batch_id=? AND extract_phase IN ('failed_permanent','evidence_rejected') AND archive_state<>'deleted'
       AND `+unifiedWorkKnown+` AND `+unifiedInboxActiveProject+` ORDER BY updated_at DESC,row_id DESC LIMIT 1`, batch)
 		if err != nil {
 			return err
@@ -540,7 +540,7 @@ func (s *UnifiedStore) RetryGatewayExtractionBatch(ctx context.Context, batch st
       meta_json=json_set(json_remove(meta_json,'$.extract_error_code','$.extract_error','$.extract_error_at','$.extract_attempts'),
         '$.queued_at',?,'$.trigger_reason','retry')
       WHERE extract_batch_id=? AND extract_attempt_id=? AND archive_state<>'deleted'
-      AND extract_phase='failed_permanent' AND `+unifiedWorkKnown+` AND `+unifiedInboxActiveProject, now, now, batch, attempt)
+      AND extract_phase IN ('failed_permanent','evidence_rejected') AND `+unifiedWorkKnown+` AND `+unifiedInboxActiveProject, now, now, batch, attempt)
 	})
 }
 

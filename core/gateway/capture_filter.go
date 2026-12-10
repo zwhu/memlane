@@ -55,11 +55,15 @@ func (s *Server) recordCaptureFilter(ctx context.Context, projectID, agentID, se
 var bridgeFailureReceipt = regexp.MustCompile(`(?m)(?:^|: )HTTP 50[234]: ([a-z0-9_]+): bridge_request_id=[a-f0-9]{32}$`)
 var bridgeCodeToken = regexp.MustCompile(`\b[a-z][a-z0-9_]*\b`)
 var missingCodexModel = regexp.MustCompile(`(?m)(?:^|: )codex_model_unavailable(?:: bridge_request_id=[a-f0-9]{32})?$`)
+var nativeEvidenceValidationCode = regexp.MustCompile(`\bevidence_rejected\b`)
 var nativeSourceValidationCode = regexp.MustCompile(`\b(?:lesson_source_invalid|source_phrase_wrong_entry)\b`)
 var nativeSchemaValidationCode = regexp.MustCompile(`\b(?:lesson_invalid|lesson_state_key_required|lesson_type_invalid|completion_schema_invalid|completion_response_invalid|conflict_review_incomplete|codex_schema_failed|pi_schema_failed|antigravity_schema_failed|antigravity_structured_output_missing)\b`)
 
 func describeNativeValidationFailure(errText string) (code, summary, nextAction string, ok bool) {
 	const retry = "请点击「一键重试」，或展开技术详情查看具体出错位置。"
+	if nativeEvidenceValidationCode.MatchString(errText) {
+		return "evidence_rejected", "模型提炼的结论未通过原文证据校验", "请点击「一键重试」，或展开技术详情查看具体被拒原因。", true
+	}
 	if code := nativeSourceValidationCode.FindString(errText); code != "" {
 		return code, "模型输出的来源引用未通过校验", retry, true
 	}

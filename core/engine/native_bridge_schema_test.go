@@ -28,4 +28,9 @@ func TestSessionShortIndexBridgeSchemaValidation(t *testing.T) {
 	if validated == "" {
 		t.Fatal("bridge.ValidateOutput returned empty payload")
 	}
+
+	const missingWhy = `{"lessons":[{"title":"Keep","statement":"Keep this","lesson_type":"convention","source_indices":[1]}]}`
+	if _, err := bridge.ValidateOutput(missingWhy, schema, transport, 0); err == nil {
+		t.Fatal("bridge.ValidateOutput should reject lesson omitting required why_learned")
+	}
 }

@@ -406,7 +406,7 @@ func (p *firstMemoryProgress) read(ctx context.Context, tx *sql.Tx, since time.T
 	WHEN MAX(extract_result_unknown OR capture_phase='historical_unknown') THEN 'unknown'
 	WHEN MAX(extract_phase IN ('claimed','dispatched','engine_waiting','engine_started')) THEN 'processing'
 	WHEN MAX(extract_phase IN ('queued','debouncing','retry_backoff')) THEN 'queued'
-	WHEN MAX(extract_phase IN ('failed_permanent','paused_config_error')) THEN 'failed'
+	WHEN MAX(extract_phase IN ('failed_permanent','paused_config_error','evidence_rejected')) THEN 'failed'
 	WHEN MAX(capture_phase='failed') THEN 'capture_failed'
 	WHEN MAX(extract_phase IN ('succeeded','reviewed_empty')) THEN 'no_memory'
 	ELSE 'captured' END

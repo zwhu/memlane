@@ -28,7 +28,7 @@ type activityRun struct {
 }
 
 const activityExtractRunning = `('claimed','dispatched','engine_waiting','engine_started')`
-const activityExtractFailed = `('failed_permanent','paused_config_error')`
+const activityExtractFailed = `('failed_permanent','paused_config_error','evidence_rejected')`
 const activityExtractDone = `('succeeded','reviewed_empty')`
 
 // loadActivityRuns emits, for each of the most recently active top-level

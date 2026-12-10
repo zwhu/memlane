@@ -206,6 +206,9 @@ func extractionErrorDetails(err error) (code string, status int) {
 			status = bridgeErr.HTTPStatus()
 		}
 	}
+	if code == "" {
+		code = engine.DiagnosticCode(err)
+	}
 	return code, status
 }
 
@@ -715,8 +718,52 @@ func formatExtractionDiagnostic(result engine.ExtractResult, code string, err er
 	if detail.OtherPosition > 0 {
 		location += fmt.Sprintf(" matched source %d", detail.OtherPosition)
 	}
+	if code == "evidence_rejected" {
+		if reasons := summarizeGroupDiagnosticCodes(result.Diagnostics, detail.Group); reasons != "" {
+			message += " (" + reasons + ")"
+		}
+	}
 	return sanitizeError(fmt.Errorf("%s %s (%d pending, %d reused, %d model calls): %s",
 		location, code, result.PendingGroups, result.ReusedGroups, result.ModelCalls, message))
+}
+
+func summarizeGroupDiagnosticCodes(diagnostics []engine.ExtractionDiagnostic, group int) string {
+	var order []string
+	counts := make(map[string]int)
+	for _, d := range diagnostics {
+		if d.Group != group || d.Code == "" || !safeDiagnosticCode(d.Code) {
+			continue
+		}
+		if _, exists := counts[d.Code]; !exists {
+			if len(order) >= 6 {
+				continue
+			}
+			order = append(order, d.Code)
+		}
+		counts[d.Code]++
+	}
+	if len(order) == 0 {
+		return ""
+	}
+	parts := make([]string, len(order))
+	for i, c := range order {
+		parts[i] = fmt.Sprintf("%s=%d", c, counts[c])
+	}
+	return strings.Join(parts, ", ")
+}
+
+func safeDiagnosticCode(code string) bool {
+	if len(code) < 2 || len(code) > 64 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		ch := code[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			continue
+		}
+		return false
+	}
+	return code[0] >= 'a' && code[0] <= 'z'
 }
 
 func inboxFailureViews(failures []domain.InboxFailureRow) []InboxFailure {

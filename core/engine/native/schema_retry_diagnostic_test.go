@@ -388,11 +388,6 @@ func TestExtractNoRetryBoundaries(t *testing.T) {
 				wantField: "lessons[0].source_phrases[0].entry_id",
 			},
 			{
-				name:     "evidence_rejected",
-				resp:     `{"lessons":[{"title":"Bad","statement":"Claim","why_learned":"Why","lesson_type":"convention","state_key":"","source_indices":[99],"search_terms":[],"source_phrases":[]}],"entities":[],"edges":[]}`,
-				wantCode: "evidence_rejected",
-			},
-			{
 				name:     "pi_timeout",
 				err:      &engine.EngineError{StatusCode: 504, Code: "pi_timeout"},
 				wantCode: "extract_failed",
@@ -440,6 +435,97 @@ func TestExtractNoRetryBoundaries(t *testing.T) {
 					t.Fatalf("out.Failure = %+v, want group=1 code=%q field=%q", out.Failure, tc.wantCode, tc.wantField)
 				}
 			})
+		}
+	})
+
+	t.Run("evidence_rejected retries once with targeted hint and respects shared 2-call budget", func(t *testing.T) {
+		ctx := t.Context()
+		scope := engine.Scope{DatasetID: "d"}
+		badResp := `{"lessons":[{"title":"Bad","statement":"Claim","why_learned":"Why","lesson_type":"convention","state_key":"","source_indices":[99],"search_terms":[],"source_phrases":[]}]}`
+		goodResp := `{"lessons":[{"title":"WAL","statement":"SQLite writes WAL frames.","why_learned":"Verified in QA","lesson_type":"convention","state_key":"","source_indices":[1],"search_terms":[],"source_phrases":[{"source_index":1,"role":"assistant","phrase":"SQLite writes WAL frames"}]}]}`
+
+		// 1. First attempt evidence_rejected -> targeted system hint -> second attempt succeeds.
+		calls := 0
+		var prompts, inputs []string
+		e, _ := openV30Test(t, completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+			calls++
+			prompts = append(prompts, req.Messages[0].Content)
+			inputs = append(inputs, req.Messages[1].Content)
+			if calls == 1 {
+				return badResp, nil
+			}
+			return goodResp, nil
+		}))
+		entryID := seedSingleQASession(t, e, scope, "s-ev-recover")
+		out, err := e.Extract(ctx, engine.ExtractRequest{
+			Scope:            scope,
+			Mode:             engine.ExtractModeSessions,
+			SessionIDs:       []string{"s-ev-recover"},
+			ExpectedEntryIDs: []string{entryID},
+			AttemptID:        "att-ev-recover",
+		})
+		if err != nil {
+			t.Fatalf("expected evidence retry recovery, got err=%v", err)
+		}
+		if calls != 2 || out.ModelCalls != 2 || len(out.TouchedDocIDs) != 1 {
+			t.Fatalf("calls=%d ModelCalls=%d docs=%d, want 2/2/1", calls, out.ModelCalls, len(out.TouchedDocIDs))
+		}
+		if inputs[0] != inputs[1] {
+			t.Fatal("evidence retry mutated user input")
+		}
+		if !strings.Contains(prompts[1], "source_indices") || !strings.Contains(prompts[1], "1 到 1") {
+			t.Fatalf("second prompt missing targeted source_indices hint: %q", prompts[1])
+		}
+
+		// 2. Repeated evidence_rejected stops strictly at 2 calls and persists group diagnostics.
+		calls = 0
+		e2, _ := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) {
+			calls++
+			return badResp, nil
+		}))
+		entryID2 := seedSingleQASession(t, e2, scope, "s-ev-fail")
+		out2, err2 := e2.Extract(ctx, engine.ExtractRequest{
+			Scope:            scope,
+			Mode:             engine.ExtractModeSessions,
+			SessionIDs:       []string{"s-ev-fail"},
+			ExpectedEntryIDs: []string{entryID2},
+			AttemptID:        "att-ev-fail",
+		})
+		if err2 == nil || engine.DiagnosticCode(err2) != "evidence_rejected" {
+			t.Fatalf("err = %v (code=%q), want evidence_rejected", err2, engine.DiagnosticCode(err2))
+		}
+		if calls != 2 || out2.ModelCalls != 2 {
+			t.Fatalf("calls=%d ModelCalls=%d, want 2", calls, out2.ModelCalls)
+		}
+		var payload string
+		must(t, e2.store.Reader().QueryRowContext(ctx, `SELECT payload_json FROM ops_records
+			WHERE kind='extract_group_run' AND subject_id='att-ev-fail' AND status='failed' AND error_code='evidence_rejected'`).Scan(&payload))
+		if !strings.Contains(payload, `"lesson_rejected_no_valid_source"`) {
+			t.Fatalf("extract_group_run payload_json missing group diagnostics: %s", payload)
+		}
+
+		// 3. Schema retry consumes the 2-call budget; a subsequent evidence_rejected does NOT trigger a 3rd call.
+		calls = 0
+		e3, _ := openV30Test(t, completionFunc(func(context.Context, CompletionRequest) (string, error) {
+			calls++
+			if calls == 1 {
+				return "not-json", nil
+			}
+			return badResp, nil
+		}))
+		entryID3 := seedSingleQASession(t, e3, scope, "s-ev-budget")
+		out3, err3 := e3.Extract(ctx, engine.ExtractRequest{
+			Scope:            scope,
+			Mode:             engine.ExtractModeSessions,
+			SessionIDs:       []string{"s-ev-budget"},
+			ExpectedEntryIDs: []string{entryID3},
+			AttemptID:        "att-ev-budget",
+		})
+		if err3 == nil || engine.DiagnosticCode(err3) != "evidence_rejected" {
+			t.Fatalf("err = %v, want evidence_rejected", err3)
+		}
+		if calls != 2 || out3.ModelCalls != 2 {
+			t.Fatalf("shared budget exceeded: calls=%d ModelCalls=%d, want 2", calls, out3.ModelCalls)
 		}
 	})
 }
@@ -855,8 +941,16 @@ func TestDecodeStructuredGuidedRepairReasons(t *testing.T) {
 				wantHintSub: []string{"lessons[0].title", "string"},
 			},
 			{
+				name:        "missing_required lessons[0].why_learned",
+				raw:         `{"lessons":[{"title":"WAL","statement":"Use WAL.","lesson_type":"convention","source_indices":[1]}]}`,
+				wantField:   "lessons[0].why_learned",
+				wantReason:  "missing_required",
+				wantExpect:  "string",
+				wantHintSub: []string{"lessons[0].why_learned", "string", "必填"},
+			},
+			{
 				name:        "additional_property on lesson",
-				raw:         `{"lessons":[{"title":"WAL","extra":"bad"}]}`,
+				raw:         `{"lessons":[{"title":"WAL","statement":"Use WAL.","why_learned":"QA","lesson_type":"convention","source_indices":[1],"extra":"bad"}]}`,
 				wantField:   "lessons[0]",
 				wantReason:  "additional_property",
 				wantHintSub: []string{"lessons[0]", "未声明"},

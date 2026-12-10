@@ -66,6 +66,15 @@ func TestDescribeInboxFailureNativeOutputValidation(t *testing.T) {
 				tc.raw, code, summary, action, tc.wantCode, tc.wantSummary, nativeValidationRetryAction)
 		}
 	}
+	for _, raw := range []string{
+		"evidence_rejected",
+		"group 1 evidence_rejected (0 pending, 0 reused, 1 model calls): evidence_rejected (lesson_invalid=2, lesson_rejected_falsified_evidence=1)",
+	} {
+		code, summary, action := describeInboxFailure(raw)
+		if code != "evidence_rejected" || summary != "模型提炼的结论未通过原文证据校验" || action != "请点击「一键重试」，或展开技术详情查看具体被拒原因。" {
+			t.Errorf("describeInboxFailure(%q) = (%q, %q, %q)", raw, code, summary, action)
+		}
+	}
 }
 
 func TestDescribeInboxFailureNativeValidationBoundariesAndPrecedence(t *testing.T) {

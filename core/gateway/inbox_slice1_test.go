@@ -41,7 +41,8 @@ func TestUnifiedExtractionOutcome(t *testing.T) {
 		{name: "process unavailable", err: bridgeError("pi_process_unavailable", 503, pre, nil), want: SettlementDecision{NextPhase: settlementBackoff, ReasonCode: "pi_process_unavailable"}},
 		{name: "model unavailable", err: bridgeError("codex_model_unavailable", 502, pre, nil), want: SettlementDecision{NextPhase: settlementPermanent, ReasonCode: "codex_model_unavailable"}},
 		{name: "anonymous upstream failure", err: engineError(502, ""), want: SettlementDecision{NextPhase: settlementBackoff, ReasonCode: "502"}},
-		{name: "evidence rejected", err: engineError(0, "evidence_rejected"), want: SettlementDecision{NextPhase: settlementPermanent, ReasonCode: "evidence_rejected"}},
+		{name: "evidence rejected", err: engineError(0, "evidence_rejected"), want: SettlementDecision{NextPhase: settlementPermanent, ReasonCode: "evidence_rejected", IncludeDiagnostic: true}},
+		{name: "evidence rejected typed diagnostic error", err: typedDiagnosticError("evidence_rejected"), want: SettlementDecision{NextPhase: settlementPermanent, ReasonCode: "evidence_rejected", IncludeDiagnostic: true}},
 		{name: "before dispatch", err: bridgeError("pi_cancelled", 499, pre, context.Canceled), want: SettlementDecision{NextPhase: "queued"}},
 		{name: "after dispatch", err: bridgeError("pi_cancelled", 499, issued, context.Canceled), want: SettlementDecision{NextPhase: "unknown", ReasonCode: "result_unconfirmed"}},
 		{name: "cancelled", err: context.Canceled, want: SettlementDecision{NextPhase: "unknown", ReasonCode: "result_unconfirmed"}},
@@ -79,5 +80,34 @@ func TestUnifiedExtractionOutcome(t *testing.T) {
 				t.Fatalf("settlement = %+v, want %+v", got, test.want)
 			}
 		})
+	}
+}
+
+type typedDiagnosticError string
+
+func (e typedDiagnosticError) Error() string          { return string(e) }
+func (e typedDiagnosticError) DiagnosticCode() string { return string(e) }
+
+func TestFormatExtractionDiagnosticEvidenceRejectedSummary(t *testing.T) {
+	res := engine.ExtractResult{
+		ModelCalls: 1,
+		Failure:    &engine.ExtractionDiagnostic{Group: 1, Code: "evidence_rejected"},
+		Diagnostics: []engine.ExtractionDiagnostic{
+			{Group: 1, Code: "lesson_invalid", Field: "lessons[0]"},
+			{Group: 1, Code: "source_phrase_unmatched", Field: "lessons[1].source_phrases[0].phrase"},
+			{Group: 1, Code: "lesson_rejected_falsified_evidence", Field: "lessons[1]"},
+			{Group: 1, Code: "lesson_invalid", Field: "lessons[2]"},
+			{Group: 1, Code: "secret leaked text!"},
+			{Group: 2, Code: "other_group_code"},
+		},
+	}
+	got := formatExtractionDiagnostic(res, "evidence_rejected", typedDiagnosticError("evidence_rejected"))
+	want := "group 1 evidence_rejected (0 pending, 0 reused, 1 model calls): evidence_rejected (lesson_invalid=2, source_phrase_unmatched=1, lesson_rejected_falsified_evidence=1)"
+	if got != want {
+		t.Fatalf("formatExtractionDiagnostic = %q, want %q", got, want)
+	}
+	code, summary, action := describeInboxFailure(got)
+	if code != "evidence_rejected" || summary != "模型提炼的结论未通过原文证据校验" || action == "" {
+		t.Fatalf("describeInboxFailure(%q) = (%q, %q, %q)", got, code, summary, action)
 	}
 }

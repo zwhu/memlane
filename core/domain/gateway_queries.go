@@ -130,7 +130,7 @@ const unifiedWorkFailed = `('failed_permanent','paused_config_error','evidence_r
 
 func (s *UnifiedStore) RetryableInboxWork(ctx context.Context, project string) ([]string, []string, error) {
 	where := ` FROM messages m WHERE (?1='' OR project_id=?1) AND ` + unifiedWorkKnown + ` AND ` + unifiedWorkActive + `
-		AND coalesce(json_extract(meta_json,'$.extract_error_code'),'') NOT IN ('unsupported_capability','engine_session_scope_requires_review','evidence_rejected')`
+		AND coalesce(json_extract(meta_json,'$.extract_error_code'),'') NOT IN ('unsupported_capability','engine_session_scope_requires_review')`
 	tasks, err := queryStrings(ctx, s.Reader(), `SELECT task_id`+where+` AND task_id IS NOT NULL AND
 		(capture_phase='failed' OR (kind='document' AND extract_phase IN `+unifiedWorkFailed+`)) ORDER BY event_at,row_id`, project)
 	if err != nil {
