@@ -364,7 +364,7 @@ func (a *Controller) loadAgentModels() {
 	var resp struct {
 		Models []agentModelOption `json:"models"`
 	}
-	a.runControl(15*time.Second, client, func(ctx context.Context, apiCl *api.Client) error {
+	a.runControl(35*time.Second, client, func(ctx context.Context, apiCl *api.Client) error {
 		return apiCl.ControlGenerationAgentModels(ctx, kind, &resp)
 	}, func(err error) {
 		if p.Request != req {

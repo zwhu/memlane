@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,10 +15,17 @@ import (
 )
 
 const (
-	AppVersion            = "0.1.0-beta.4"
-	DefaultReleasesAPIURL = "https://api.github.com/repos/zwhu/memlane/releases?per_page=10"
-	ReleasesPagePrefix    = "https://github.com/zwhu/memlane/releases/"
-	ReleasesIndexURL      = "https://github.com/zwhu/memlane/releases"
+	AppVersion             = "0.1.0-beta.4"
+	DefaultReleasesAPIURL  = "https://api.github.com/repos/zwhu/memlane/releases?per_page=10"
+	DefaultReleasesAtomURL = "https://github.com/zwhu/memlane/releases.atom"
+	ReleasesPagePrefix     = "https://github.com/zwhu/memlane/releases/"
+	ReleasesTagPrefix      = "https://github.com/zwhu/memlane/releases/tag/"
+	ReleasesIndexURL       = "https://github.com/zwhu/memlane/releases"
+)
+
+var (
+	ErrRateLimited = errors.New("rate_limited")
+	ErrInvalidFeed = errors.New("invalid_feed")
 )
 
 type ReleaseRecord struct {
@@ -128,6 +137,29 @@ func IsSafeReleaseURL(raw string) bool {
 }
 
 func FetchLatestRelease(ctx context.Context, client *http.Client, apiURL, currentVersion string) (latestVersion, releaseURL, releaseName string, hasUpdate bool, err error) {
+	atomURL := ""
+	if apiURL == DefaultReleasesAPIURL {
+		atomURL = DefaultReleasesAtomURL
+	}
+	return fetchLatestReleaseWithFallback(ctx, client, apiURL, atomURL, currentVersion)
+}
+
+func fetchLatestReleaseWithFallback(ctx context.Context, client *http.Client, apiURL, atomURL, currentVersion string) (latestVersion, releaseURL, releaseName string, hasUpdate bool, err error) {
+	latest, relURL, relName, hasUpdate, apiErr := fetchLatestReleaseFromJSON(ctx, client, apiURL, currentVersion)
+	if apiErr == nil {
+		return latest, relURL, relName, hasUpdate, nil
+	}
+	if atomURL == "" || ctx.Err() != nil {
+		return "", "", "", false, apiErr
+	}
+	latest, relURL, relName, hasUpdate, atomErr := fetchLatestReleaseFromAtom(ctx, client, atomURL, currentVersion)
+	if atomErr == nil {
+		return latest, relURL, relName, hasUpdate, nil
+	}
+	return "", "", "", false, apiErr
+}
+
+func fetchLatestReleaseFromJSON(ctx context.Context, client *http.Client, apiURL, currentVersion string) (latestVersion, releaseURL, releaseName string, hasUpdate bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return "", "", "", false, err
@@ -139,13 +171,87 @@ func FetchLatestRelease(ctx context.Context, client *http.Client, apiURL, curren
 		return "", "", "", false, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return "", "", "", false, fmt.Errorf("%w: HTTP %d", ErrRateLimited, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", "", "", false, fmt.Errorf("检查更新失败（HTTP %d）", resp.StatusCode)
 	}
 	var records []ReleaseRecord
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&records); err != nil {
+		return "", "", "", false, fmt.Errorf("%w: %v", ErrInvalidFeed, err)
+	}
+	return selectBestRelease(records, currentVersion)
+}
+
+type atomFeed struct {
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomEntry struct {
+	Title string     `xml:"title"`
+	Links []atomLink `xml:"link"`
+}
+
+type atomLink struct {
+	Rel  string `xml:"rel,attr"`
+	Href string `xml:"href,attr"`
+}
+
+func fetchLatestReleaseFromAtom(ctx context.Context, client *http.Client, atomURL, currentVersion string) (latestVersion, releaseURL, releaseName string, hasUpdate bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, atomURL, nil)
+	if err != nil {
 		return "", "", "", false, err
 	}
+	req.Header.Set("Accept", "application/atom+xml, application/xml;q=0.9, */*;q=0.8")
+	req.Header.Set("User-Agent", "Memlane/"+AppVersion)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return "", "", "", false, fmt.Errorf("%w: HTTP %d", ErrRateLimited, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", false, fmt.Errorf("检查更新失败（HTTP %d）", resp.StatusCode)
+	}
+	var feed atomFeed
+	if err := xml.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&feed); err != nil {
+		return "", "", "", false, fmt.Errorf("%w: %v", ErrInvalidFeed, err)
+	}
+	var records []ReleaseRecord
+	for _, entry := range feed.Entries {
+		href := ""
+		for _, link := range entry.Links {
+			if link.Rel == "" || link.Rel == "alternate" {
+				if candidate := strings.TrimSpace(link.Href); candidate != "" {
+					href = candidate
+					break
+				}
+			}
+		}
+		if !IsSafeReleaseURL(href) || !strings.HasPrefix(href, ReleasesTagPrefix) {
+			continue
+		}
+		rawTag := strings.TrimPrefix(href, ReleasesTagPrefix)
+		if idx := strings.IndexAny(rawTag, "?#/"); idx >= 0 {
+			rawTag = rawTag[:idx]
+		}
+		tag, unescapeErr := url.PathUnescape(rawTag)
+		if unescapeErr != nil || strings.TrimSpace(tag) == "" {
+			continue
+		}
+		records = append(records, ReleaseRecord{
+			TagName: strings.TrimSpace(tag),
+			Name:    strings.TrimSpace(entry.Title),
+			HTMLURL: href,
+		})
+	}
+	return selectBestRelease(records, currentVersion)
+}
+
+func selectBestRelease(records []ReleaseRecord, currentVersion string) (latestVersion, releaseURL, releaseName string, hasUpdate bool, err error) {
 	var best *ReleaseRecord
 	for i := range records {
 		rec := &records[i]
@@ -163,6 +269,22 @@ func FetchLatestRelease(ctx context.Context, client *http.Client, apiURL, curren
 		return currentVersion, ReleasesIndexURL, "", false, nil
 	}
 	return best.TagName, best.HTMLURL, best.Name, CompareSemver(best.TagName, currentVersion) > 0, nil
+}
+
+// UserErrorMessage returns a sanitized, user-facing Chinese error message without leaking URLs or raw errors.
+func UserErrorMessage(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrRateLimited):
+		return "GitHub 接口请求受限，请稍后重试或前往发布页查看"
+	case errors.Is(err, ErrInvalidFeed):
+		return "发布信息解析失败，请稍后重试或前往发布页查看"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "检查更新超时，请检查网络连接或前往发布页查看"
+	default:
+		return "检查更新失败（网络或服务暂不可用），请稍后重试或前往发布页查看"
+	}
 }
 
 func FormatDisplayVersion(raw string) string {

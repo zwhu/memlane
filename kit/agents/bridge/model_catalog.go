@@ -37,7 +37,7 @@ func ListModelOptions(ctx context.Context, kind, executable, home string) (optio
 		return nil, err
 	}
 	opts := ExecOptions{BridgeKind: kind, Executable: runtime.Executable, LauncherDir: runtime.LauncherDir, AuthHome: runtime.Home,
-		TempPrefix: "agent-catalog", ProcessingEnvKey: "AGENT_BRIDGE_PROCESSING_SESSION", Environ: os.Getenv, IdleTimeout: 10 * time.Second}
+		TempPrefix: "agent-catalog", ProcessingEnvKey: "AGENT_BRIDGE_PROCESSING_SESSION", Environ: os.Getenv, IdleTimeout: 25 * time.Second}
 	if kind == agents.HostAntigravity {
 		return listAntigravityModels(ctx, runtime, opts)
 	}
@@ -52,7 +52,7 @@ func ListModelOptions(ctx context.Context, kind, executable, home string) (optio
 		return nil, err
 	}
 	defer w.close(&err)
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if kind == agents.HostPi {
 		if err = stagePiIdentity(opts, w); err != nil {
@@ -194,7 +194,7 @@ func listAntigravityModels(ctx context.Context, runtime agents.BridgeRuntimeInfo
 	}
 	defer w.close(&err)
 
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	clock := NewActivityClock(opts.IdleTimeout)
 

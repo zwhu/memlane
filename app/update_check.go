@@ -49,7 +49,7 @@ func (a *App) CheckForUpdates() {
 			u := &a.updateCheck
 			u.Checking, u.Checked, u.CheckedAt = false, true, time.Now()
 			if err != nil {
-				u.Error, u.HasUpdate = "检查更新失败，请稍后重试或前往发布页查看", false
+				u.Error, u.HasUpdate = updates.UserErrorMessage(err), false
 				return
 			}
 			u.Error, u.HasUpdate, u.LatestVersion, u.ReleaseURL, u.ReleaseName = "", hasUpdate, latest, relURL, relName
