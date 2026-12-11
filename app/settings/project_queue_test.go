@@ -905,3 +905,29 @@ func TestProjectQueueFailureWrappedSubtitleAndTechDetailsSpacing(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatInboxFailureUISanitizesCodexModelFailed(t *testing.T) {
+	headline, detail, tech := formatInboxFailureUI("codex_model_failed", "2026-12-11T15:43:37Z", []api.InboxFailure{
+		{
+			ID:                 "QIXUXABU6QWVBUOKZR2L5L3RCY",
+			ErrorCode:          "cli_model_failed",
+			Summary:            "本机 CLI 模型提炼请求失败。原文已保存在本机",
+			NextAction:         "请点击「一键重试」，或在「设置 › 记忆提炼」核对所选 CLI 的登录状态与可用模型。",
+			LastError:          "codex_model_failed",
+			Attempts:           1,
+			LastErrorAt:        "2026-12-11T15:43:37Z",
+			ExtractAttemptID:   "987d5dcf-22e7-4485-82f7-549e725a5859",
+			ExtractFailedPhase: "extract",
+		},
+	})
+	requiref(t, !strings.Contains(headline, "codex_model_failed"), "headline must not expose codex_model_failed: %q", headline)
+	requiref(t, !strings.Contains(detail, "codex_model_failed"), "detail must not expose codex_model_failed: %q", detail)
+	requiref(t, !strings.Contains(tech, "codex_model_failed") && !strings.Contains(tech, "processing_failed"),
+		"tech must not expose misleading processing_failed/codex_model_failed: %q", tech)
+	requiref(t, strings.Contains(tech, "cli_model_failed"), "tech should show sanitized cli_model_failed: %q", tech)
+
+	// Legacy fallback when RecentFailures is empty.
+	h2, _, t2 := formatInboxFailureUI("codex_model_failed", "2026-12-11T15:43:37Z", nil)
+	requiref(t, strings.Contains(h2, "本机 CLI") && !strings.Contains(t2, "codex_model_failed"),
+		"fallback formatInboxFailureUI = (%q, %q)", h2, t2)
+}

@@ -91,6 +91,29 @@ func isExtractionTimeoutCode(code string) bool {
 	}
 }
 
+func sanitizeInboxFailureDetail(code, lastErr string) string {
+	t := strings.TrimSpace(controlplane.RedactSecretText(lastErr))
+	if t == "codex_model_failed" {
+		if code == "" || code == "processing_failed" || code == "cli_model_failed" {
+			return "cli_model_failed · 本机 CLI 模型提炼请求失败"
+		}
+		return code + " · 本机 CLI 模型提炼请求失败"
+	}
+	if strings.Contains(t, "codex_model_failed") {
+		t = strings.ReplaceAll(t, "codex_model_failed", "cli_model_failed")
+	}
+	if code == "processing_failed" && t != "" {
+		return t
+	}
+	if code != "" && !strings.Contains(t, code) {
+		if t == "" {
+			return code
+		}
+		return code + " · " + t
+	}
+	return t
+}
+
 func formatInboxFailureUI(rawErr, lastErrorAt string, recent []api.InboxFailure) (headline, detail, tech string) {
 	headline, detail = readableFailure(rawErr, "采集记录暂未处理完成"), "点击右侧「一键重试」重新处理，或展开技术详情排查。"
 	var diag []string
@@ -99,17 +122,16 @@ func formatInboxFailureUI(rawErr, lastErrorAt string, recent []api.InboxFailure)
 		headline, lastErrorAt, detail = firstNonEmptyText(f0.Summary, headline), firstNonEmptyText(lastErrorAt, f0.LastErrorAt), firstNonEmptyText(f0.NextAction, detail)
 		for _, f := range recent {
 			attempt := ternary(f.ExtractAttemptID != "", "\n提炼尝试 "+f.ExtractAttemptID+ternary(f.ExtractFailedPhase != "", " · "+f.ExtractFailedPhase, ""), "")
-			t := controlplane.RedactSecretText(f.LastError)
-			if f.ErrorCode != "" && !strings.Contains(t, f.ErrorCode) {
-				t = f.ErrorCode + " · " + t
-			}
+			t := sanitizeInboxFailureDetail(f.ErrorCode, f.LastError)
 			diag = append(diag, fmt.Sprintf("%s · 尝试 %d 次 · %s%s\n%s", f.ID, f.Attempts, formatEventTimeLocal(f.LastErrorAt), attempt, t))
 		}
 	} else if rawErr != "" {
 		if strings.Contains(rawErr, "official_extract_failed") {
 			headline = "记忆提炼失败，原因未记录"
+		} else if strings.Contains(rawErr, "codex_model_failed") {
+			headline = "本机 CLI 模型提炼请求失败"
 		}
-		diag = append(diag, controlplane.RedactSecretText(rawErr))
+		diag = append(diag, sanitizeInboxFailureDetail("", rawErr))
 	}
 	return headline, formatEventTimeLocal(lastErrorAt) + " · " + detail, strings.Join(diag, "\n\n")
 }

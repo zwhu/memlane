@@ -104,6 +104,7 @@ func IsHTTPDiagnosticCode(code string) bool {
 	switch kind {
 	case "schema_unsupported", "provider_schema_unsupported", "response_format_unsupported", "schema_invalid", "schema_failed",
 		"authentication_required", "authentication_failed", "quota_exceeded", "model_unavailable", "process_unavailable", "cli_unavailable", "model_failed",
+		"output_limit", "request_invalid",
 		"timeout", "cancelled", "process_cleanup_unknown", "context_exceeded", "rate_limited", "remote_interrupted", "sleep_interrupted",
 		"connection_failed", "stream_disconnected", "upstream_error", "transport_closed", "transport_closed_or_limit", "terminal_incomplete":
 		return true

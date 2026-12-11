@@ -158,7 +158,7 @@ func bareBridgeFailureAction(code string) string {
 
 func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 	if missingCodexModel.MatchString(rawErr) {
-		return "codex_model_unavailable", "Codex 找不到当前提炼模型", "请在「记忆提炼」设置中更换模型，启用后回到这里点「一键重试」。"
+		return "codex_model_unavailable", "所选本机 CLI 找不到当前提炼模型", "请在「记忆提炼」设置中更换模型，启用后回到这里点「一键重试」。"
 	}
 	if match := bridgeFailureReceipt.FindStringSubmatch(rawErr); len(match) != 0 {
 		if desc, ok := describeBridgeFailureCode(match[1], true); ok {
@@ -234,11 +234,15 @@ var inboxFailurePatterns = []struct {
 		inboxFailureDescription{"engine_unavailable", "提炼服务暂时无法连接", "请检查网络或服务状态，恢复后再重试。"}},
 	{[]string{"pi_authentication_required"},
 		inboxFailureDescription{"pi_authentication_required", "宿主尚未登录或模型凭据无效，提炼无法继续", "请检查 Pi 登录状态或模型凭据，更新后再点击「一键重试」。"}},
+	{[]string{"codex_authentication_failed"},
+		inboxFailureDescription{"authorization_failed", "本机 CLI 登录状态或模型凭据无效", "请检查所选 CLI 的登录状态或模型凭据，更新后再点击「一键重试」。"}},
 	{[]string{"unauthorized", "forbidden", "authentication", "401", "403"},
 		inboxFailureDescription{"authorization_failed", "提炼服务拒绝了请求", "请检查模型凭据和访问权限，更新后再重试。"}},
 	{[]string{"pi_quota_exceeded"},
 		inboxFailureDescription{"pi_quota_exceeded", "模型额度或预算不足", "请检查模型账户余额或额度后重试。"}},
-	{[]string{"rate limit", "rate_limit", "429", "quota_exceeded"},
+	{[]string{"codex_quota_exceeded"},
+		inboxFailureDescription{"cli_quota_exceeded", "模型额度或预算不足", "请检查模型账户余额或额度后重试。"}},
+	{[]string{"codex_rate_limited", "rate limit", "rate_limit", "429", "quota_exceeded"},
 		inboxFailureDescription{"rate_limited", "模型服务请求过于频繁", "请稍后重试。"}},
 	{[]string{"pi_context_exceeded"},
 		inboxFailureDescription{"pi_context_exceeded", "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"}},
@@ -246,6 +250,10 @@ var inboxFailurePatterns = []struct {
 		inboxFailureDescription{"codex_context_exceeded", "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"}},
 	{[]string{"pi_output_limit"},
 		inboxFailureDescription{"pi_output_limit", "模型输出达到长度上限被截断", "请点击「一键重试」，或在模型设置中调整输出上限。"}},
+	{[]string{"codex_output_limit"},
+		inboxFailureDescription{"cli_output_limit", "模型输出达到长度上限被截断", "请点击「一键重试」，或在模型设置中调整输出上限。"}},
+	{[]string{"codex_request_invalid"},
+		inboxFailureDescription{"request_invalid", "提炼请求被模型服务拒绝", "请检查模型配置后点击「一键重试」。"}},
 	{[]string{"pi_terminal_incomplete"},
 		inboxFailureDescription{"pi_terminal_incomplete", "模型响应未完整结束", "请点击「一键重试」，或检查模型服务稳定性。"}},
 	{[]string{"pi_tool_or_retry_rejected"},
@@ -258,6 +266,8 @@ var inboxFailurePatterns = []struct {
 		inboxFailureDescription{"pi_event_unrecognized", "提炼时收到无法识别的宿主协议事件", "请检查 Pi 版本与配置后点击「一键重试」。"}},
 	{[]string{"pi_model_failed"},
 		inboxFailureDescription{"pi_model_failed", "模型提炼请求失败", "请点击「一键重试」，或检查模型状态与配置。"}},
+	{[]string{"codex_model_failed"},
+		inboxFailureDescription{"cli_model_failed", "本机 CLI 模型提炼请求失败", "请点击「一键重试」，或在「设置 › 记忆提炼」核对所选 CLI 的登录状态与可用模型。"}},
 }
 
 func containsFailureText(text string, terms ...string) bool {

@@ -100,9 +100,11 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 		return "", t.failure(err)
 	}
 	if !turn.finished {
-		return "", t.fault("codex_model_failed")
+		opts.trace(TraceEvent{Event: "codex_turn_error", Code: "codex_transport_closed", WillRetry: false})
+		return "", t.fault("codex_transport_closed")
 	}
 	if t.process.waitErr != nil || !turn.hasFinal {
+		opts.trace(TraceEvent{Event: "codex_turn_error", Code: "codex_model_failed", WillRetry: false})
 		return "", terminalFault("codex_model_failed")
 	}
 	return t.validateOutput(ctx, reqClock, turn.final, req)
@@ -200,7 +202,21 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 			}
 		}
 	case "turn.failed", "error":
-		return false, traeExecFailure(text(object(row["error"])["message"]))
+		msg := text(object(row["error"])["message"])
+		if msg == "" {
+			msg = text(row["message"])
+		}
+		if kind == "error" && isTraeBenignStartupError(msg) {
+			return false, nil
+		}
+		failure := traeExecFailure(msg)
+		if kind == "error" && isTraeTransientNotice(msg) {
+			opts.trace(TraceEvent{Event: "codex_turn_error", Code: failure.Code, WillRetry: true})
+			t.final, t.hasFinal = "", false
+			return false, nil
+		}
+		opts.trace(TraceEvent{Event: "codex_turn_error", Code: failure.Code, WillRetry: false})
+		return false, failure
 	case "item.started", "item.updated", "item.completed":
 		item := object(row["item"])
 		itemKind := text(item["type"])
@@ -211,7 +227,7 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 			"collab_tool_call", "collab_agent_tool_call", "todo_list", "image_view", "image_generation", "request_user_input":
 			return false, traceRejectedItem(opts, kind, itemKind, fault("codex_unexpected_tool_execution"))
 		}
-		if failure := t.consumeItem(kind, item); failure != nil {
+		if failure := t.consumeItem(kind, item, opts); failure != nil {
 			return false, traceRejectedItem(opts, kind, "unknown", failure)
 		}
 		if itemKind == "agent_message" && kind == "item.completed" {
@@ -234,11 +250,11 @@ func (t *traeExecTurn) consume(row map[string]any, opts ExecOptions) (bool, erro
 	return true, nil
 }
 
-func (t *traeExecTurn) consumeItem(event string, item map[string]any) *BridgeError {
+func (t *traeExecTurn) consumeItem(event string, item map[string]any, opts ExecOptions) *BridgeError {
 	kind := text(item["type"])
 	if !t.started {
-		// In 0.217.0 exec reports this startup warning as a completed item.
-		if event == "item.completed" && kind == "error" && strings.HasPrefix(text(item["message"]), "Code Mode is unavailable because code-mode host is disabled.") {
+		// In 0.217.0+ exec reports benign startup warnings as completed error items.
+		if event == "item.completed" && kind == "error" && isTraeBenignStartupError(text(item["message"])) {
 			return nil
 		}
 		return fault("codex_event_identity_invalid")
@@ -256,7 +272,13 @@ func (t *traeExecTurn) consumeItem(event string, item map[string]any) *BridgeErr
 		t.hasFinal = true
 		t.final = text(item["text"])
 	case "error":
-		return traeExecFailure(text(item["message"]))
+		msg := text(item["message"])
+		if isTraeBenignStartupError(msg) {
+			return nil
+		}
+		failure := traeExecFailure(msg)
+		opts.trace(TraceEvent{Event: "codex_turn_error", Code: failure.Code, WillRetry: false})
+		return failure
 	default:
 		return fault("codex_event_unrecognized")
 	}
@@ -270,9 +292,149 @@ func traceRejectedItem(opts ExecOptions, method, kind string, failure *BridgeErr
 	return failure
 }
 
-func traeExecFailure(message string) *BridgeError {
-	if message == "TRAE CLI ran out of room in the model's context window. Start a new thread or clear earlier history before retrying." {
-		return fault("codex_context_exceeded", 400)
+func isTraeBenignStartupError(message string) bool {
+	return strings.HasPrefix(message, "Code Mode is unavailable because code-mode host is disabled.") ||
+		strings.HasPrefix(message, "Failed to set up built-in plugin marketplace ")
+}
+
+func isTraeTransientNotice(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if lower == "" {
+		return false
 	}
-	return fault("codex_model_failed")
+	for _, prefix := range []string{
+		"reconnecting...",
+		"falling back from websockets to https transport",
+		"stream disconnected - retrying",
+		"stream connection failed; waiting to retry",
+		"rate limit exceeded; sleeping",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func traeExecFailure(message string) *BridgeError {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	switch {
+	case containsAny(lower,
+		"ran out of room in the model's context window",
+		"context window exceeded",
+		"context_length_exceeded",
+		"request body budget exceeded",
+		"maximum context length",
+	):
+		return fault("codex_context_exceeded", 400)
+	case containsAny(lower,
+		"quota exceeded",
+		"usage limit",
+		"free account limit",
+		"on-demand usage billing",
+		"upper limit, please come back tomorrow",
+		"session budget",
+	):
+		return fault("codex_quota_exceeded", 429)
+	case containsAny(lower,
+		"rate limit",
+		"rate_limit",
+		"rate limited",
+		"429",
+		"too many requests",
+		"maximum number of devices simultaneously",
+		"session turns has exceeded",
+	):
+		return fault("codex_rate_limited", 429)
+	case containsAny(lower,
+		"unauthorized",
+		"401",
+		"authentication",
+		"refresh token",
+		"refreshtokenfailed",
+		"token expired",
+		"invalid api key",
+		"invite-only access",
+		"upgrade your account plan",
+		"restricted in the current workspace",
+	):
+		return fault("codex_authentication_failed", 502)
+	case containsAny(lower,
+		"stream disconnected",
+		"stream closed before response.completed",
+		"event stream disconnected",
+		"reconnecting...",
+		"incomplete response returned",
+	):
+		return fault("codex_stream_disconnected", 502)
+	case containsAny(lower,
+		"connection failed",
+		"connection reset",
+		"connection refused",
+		"broken pipe",
+		"waiting for network",
+		"retry limit reached",
+		"too many failed attempts",
+	):
+		return fault("codex_connection_failed", 502)
+	case containsAny(lower,
+		"internal server error",
+		"server overloaded",
+		"at capacity",
+		"high demand",
+		"temporarily unavailable",
+		"service unavailable",
+		"502",
+		"503",
+		"504",
+		"529",
+		"gateway timeout",
+		"server timeout",
+		"request has timed out",
+		"model response timeout",
+		"request timed out",
+		"please try again later",
+		"retryable error",
+		"agent loop died unexpectedly",
+	):
+		return fault("codex_upstream_error", 502)
+	case containsAny(lower,
+		"model_not_found",
+		"model not found",
+		"list of available models",
+		"model endpoint unavailable",
+		"model metadata unavailable",
+	):
+		return fault("codex_model_unavailable", 502)
+	case containsAny(lower,
+		"output was too long",
+		"output limit",
+		"outputlimitexceeded",
+	):
+		return fault("codex_output_limit", 502)
+	case containsAny(lower,
+		"invalid_json_schema",
+		"strict structured output failed",
+		"codex_output_schema",
+	):
+		return fault("codex_schema_unsupported", 400)
+	case containsAny(lower,
+		"invalid request",
+		"invalid_request_error",
+		"cybersecurity risk",
+		"policy violation",
+	):
+		return fault("codex_request_invalid", 400)
+	default:
+		return fault("codex_model_failed")
+	}
+}
+
+func containsAny(s string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
 }

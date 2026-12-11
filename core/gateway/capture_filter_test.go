@@ -303,3 +303,27 @@ func TestDescribeInboxFailureBareBridgeExtractionCodes(t *testing.T) {
 		}
 	}
 }
+
+func TestDescribeInboxFailureNeutralCLIBridgeCodes(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		wantCode string
+		wantSub  string
+	}{
+		{"codex_model_failed", "cli_model_failed", "本机 CLI 模型提炼请求失败"},
+		{"codex_rate_limited", "rate_limited", "过于频繁"},
+		{"codex_quota_exceeded", "cli_quota_exceeded", "额度"},
+		{"codex_authentication_failed", "authorization_failed", "登录状态"},
+		{"codex_output_limit", "cli_output_limit", "截断"},
+		{"codex_request_invalid", "request_invalid", "拒绝"},
+	} {
+		code, summary, action := describeInboxFailure(tc.raw)
+		if code != tc.wantCode || !strings.Contains(summary, tc.wantSub) || action == "" {
+			t.Errorf("describeInboxFailure(%q) = (%q, %q, %q), want code=%q summary~=%q",
+				tc.raw, code, summary, action, tc.wantCode, tc.wantSub)
+		}
+		if strings.Contains(summary, "Codex") || strings.Contains(summary, "codex_model_failed") {
+			t.Errorf("describeInboxFailure(%q) summary must be neutral, got %q", tc.raw, summary)
+		}
+	}
+}
