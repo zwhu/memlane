@@ -231,6 +231,22 @@ func (a *Controller) ViewServiceOverview(c *ui.Context) {
 			})
 		})
 	})
+	kitui.Group(c, tok, "首装引导", "", nil, func() {
+		kitui.Row(c, tok, kitui.RowOptions{
+			Key: "svc-reopen-onboarding", Title: "重新打开首装引导",
+			Desc: "回到确认页检查或补齐设置，已完成的部分会保留",
+			Control: func() {
+				kitui.SmallButton(c, tok, "打开", nil, a.OpenOnboardingReview).Label("重新打开首装引导")
+			},
+		})
+		kitui.Row(c, tok, kitui.RowOptions{
+			Key: "svc-replay-coach", Title: "重新播放界面提示",
+			Desc: "⌘K、项目记忆、通用记忆与菜单栏海獭",
+			Control: func() {
+				kitui.SmallButton(c, tok, "播放", nil, a.ReplayCoachMarks).Label("重新播放界面提示")
+			},
+		})
+	})
 }
 
 func (a *Controller) serviceMonitorAlerts(c *ui.Context) {

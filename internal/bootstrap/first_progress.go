@@ -36,6 +36,8 @@ type appState struct {
 	GuideSince     string `json:"first_memory_since,omitempty"`
 	GuideDismissed bool   `json:"first_memory_dismissed,omitempty"`
 	Deferred       bool   `json:"deferred,omitempty"`
+	CoachMarksDone bool   `json:"coach_marks_done,omitempty"`
+	StarterHidden  bool   `json:"starter_hidden,omitempty"`
 }
 
 func (config firstRuntimeConfig) appStatePath() string {
@@ -256,11 +258,81 @@ func ClearFirstSetupDeferred(configPath string) error {
 	return setFirstSetupDeferred(configPath, false)
 }
 
+func ensureFirstUseDate(state *appState) {
+	now := time.Now()
+	if state.Date == "" {
+		state.Date = now.Format("2006-01-02")
+	}
+	if state.Zone == "" {
+		zone, _ := now.Zone()
+		if loc := now.Location().String(); loc != "" && loc != "Local" {
+			zone = loc
+		}
+		if zone == "" {
+			zone = "Local"
+		}
+		state.Zone = zone
+	}
+}
+
 func setFirstSetupDeferred(configPath string, deferred bool) error {
-	return updateAppState(configPath, func(state *appState) error { state.Deferred = deferred; return nil })
+	return updateAppState(configPath, func(state *appState) error {
+		state.Deferred = deferred
+		if deferred {
+			ensureFirstUseDate(state)
+		}
+		return nil
+	})
 }
 
 func FirstSetupDeferred(configPath string) (bool, error) {
 	state, err := readAppState(configPath)
 	return state.Deferred, err
+}
+
+func EnsureFirstMemoryGuideSince(configPath string) (time.Time, error) {
+	var since time.Time
+	err := updateAppState(configPath, func(state *appState) error {
+		ensureFirstUseDate(state)
+		if state.GuideSince == "" {
+			now := time.Now().UTC()
+			state.GuideSince = now.Format(time.RFC3339Nano)
+			since = now
+			return nil
+		}
+		parsed, parseErr := time.Parse(time.RFC3339Nano, state.GuideSince)
+		if parseErr != nil {
+			now := time.Now().UTC()
+			state.GuideSince = now.Format(time.RFC3339Nano)
+			since = now
+			return nil
+		}
+		since = parsed
+		return nil
+	})
+	return since, err
+}
+
+func CoachMarksDone(configPath string) (bool, error) {
+	state, err := readAppState(configPath)
+	return state.CoachMarksDone, err
+}
+
+func SetCoachMarksDone(configPath string, done bool) error {
+	return updateAppState(configPath, func(state *appState) error {
+		state.CoachMarksDone = done
+		return nil
+	})
+}
+
+func StarterChecklistHidden(configPath string) (bool, error) {
+	state, err := readAppState(configPath)
+	return state.StarterHidden, err
+}
+
+func SetStarterChecklistHidden(configPath string, hidden bool) error {
+	return updateAppState(configPath, func(state *appState) error {
+		state.StarterHidden = hidden
+		return nil
+	})
 }

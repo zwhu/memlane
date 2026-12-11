@@ -13,11 +13,12 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 )
 
-func TestOnboardingAutoStartsRuntimeAndLoadsStepOne(t *testing.T) {
+func TestOnboardingAutoStartsRuntimeAndLoadsScanPage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/generation":
@@ -26,7 +27,7 @@ func TestOnboardingAutoStartsRuntimeAndLoadsStepOne(t *testing.T) {
 				"revision":       1,
 				"profiles":       map[string]any{},
 				"validations":    map[string]any{},
-				"agent_bridges":  map[string]any{"codex": map[string]any{"kind": "codex", "available": true}},
+				"agent_bridges":  map[string]any{"codex": map[string]any{"kind": "codex", "mode": "agent_bridge", "bridge_kind": "codex", "model": "gpt-5.1-codex"}},
 				"agent_catalogs": []string{},
 				"active":         nil,
 				"next":           nil,
@@ -36,9 +37,15 @@ func TestOnboardingAutoStartsRuntimeAndLoadsStepOne(t *testing.T) {
 				"schema_version": 1,
 				"revision":       1,
 				"connections": []map[string]any{
-					{"id": "codex", "kind": "codex", "detected": true, "status": "not_connected", "profile": "/Users/demo/.codex"},
+					{"instance_id": "codex", "kind": "codex", "detected": true, "status": "not_connected", "profile": "/Users/demo/.codex"},
 				},
 			})
+		case "/api/discovered-workspaces":
+			_ = writeJSON(w, []api.DiscoveredWorkspace{
+				{Name: "memlane", Path: "/Users/demo/work/memlane", AgentKind: "codex", LastSource: "hook_session"},
+			})
+		case "/api/projects":
+			_ = writeJSON(w, map[string]any{"revision": 1, "projects": []any{}, "agents": []any{}})
 		case "/api/connections/codex/preview":
 			_ = writeJSON(w, controlplane.ConnectionPreview{
 				Revision:  1,
@@ -74,7 +81,7 @@ func TestOnboardingAutoStartsRuntimeAndLoadsStepOne(t *testing.T) {
 		}, nil
 	}
 
-	updates := make(chan func(), 16)
+	updates := make(chan func(), 32)
 	a.dispatch = func(fn func()) { updates <- fn }
 
 	tt := ui.NewTester(func(c *ui.Context) {
@@ -95,24 +102,40 @@ func TestOnboardingAutoStartsRuntimeAndLoadsStepOne(t *testing.T) {
 	require(t, a.environment.RuntimeStarted, "expected RuntimeStarted=true")
 	require(t, a.config.ProjectControl != nil, "expected ProjectControl loaded")
 
-	for i := 0; i < 4; i++ {
+	deadline := time.After(5 * time.Second)
+	for !a.onboardingScanComplete() {
 		select {
 		case fn := <-updates:
 			fn()
-		default:
+		case <-deadline:
+			t.Fatalf("timed out waiting for scan completion")
 		}
 	}
 	tt.Frame()
-	require(t, !tt.HasText("正在初始化本地记忆引擎…"), tt.Texts())
-	require(t, tt.HasText("连接你常用的编码 Agent"), tt.Texts())
+	require(t, tt.HasText("内嵌 SQLite · 已启动"), tt.Texts())
+	require(t, tt.HasText("查看建议设置"), tt.Texts())
+
+	// Proceed to Review stage: discovered project defaults UNCHECKED, detected agent defaults ON
+	clickProjectUI(t, tt, "查看建议设置")
+	tt.Frame()
+	require(t, tt.HasText("确认一下，就可以开始"), tt.Texts())
+	require(t, !a.onboarding.SelectedProjects["/Users/demo/work/memlane"], "discovered workspace must default unchecked")
+	require(t, a.onboarding.SelectedAgents["codex"], "detected agent must default ON")
 }
 
-func TestOnboardingStepOneBatchConnectAndInstallPathTransparency(t *testing.T) {
+func TestOnboardingReviewFilesSheetAndApplySequence(t *testing.T) {
 	applied := map[string]bool{}
+	createdProjects := []string{}
 	revision := 1
+	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	var validated, activated bool
+
+	projDir := t.TempDir()
+	projName := filepath.Base(projDir)
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/connections":
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/connections":
 			rowStatus := func(id string) string {
 				if applied[id] {
 					return "configured_pending_new_session"
@@ -126,7 +149,7 @@ func TestOnboardingStepOneBatchConnectAndInstallPathTransparency(t *testing.T) {
 					{ID: "trae_ide", Kind: "trae_ide", Detected: true, Status: rowStatus("trae_ide"), Profile: "/Users/demo/.trae-cn"},
 				},
 			})
-		case "/api/connections/codex/preview":
+		case r.URL.Path == "/api/connections/codex/preview":
 			_ = writeJSON(w, controlplane.ConnectionPreview{
 				Revision:  int64(revision),
 				OK:        true,
@@ -135,25 +158,59 @@ func TestOnboardingStepOneBatchConnectAndInstallPathTransparency(t *testing.T) {
 				Files:     []string{"/Users/demo/.codex/hooks.json", "/Users/demo/.codex/config.toml"},
 				SkillPath: "/Users/demo/.agents/skills/memlane-recall/SKILL.md",
 			})
-		case "/api/connections/trae_ide/preview":
+		case r.URL.Path == "/api/connections/trae_ide/preview":
 			_ = writeJSON(w, controlplane.ConnectionPreview{
 				Revision:  int64(revision),
 				OK:        true,
 				Kind:      "trae_ide",
 				Target:    "/Users/demo/.trae-cn/hooks.json",
-				Files:     []string{"/Users/demo/.trae-cn/hooks.json", "/Users/demo/Library/Application Support/Trae CN/User/mcp.json"},
+				Files:     []string{"/Users/demo/.trae-cn/hooks.json"},
 				SkillPath: "/Users/demo/.agents/skills/memlane-recall/SKILL.md",
 			})
-		case "/api/connections/codex/apply":
+		case r.URL.Path == "/api/connections/codex/apply":
 			applied["codex"] = true
 			revision++
 			_ = writeJSON(w, controlplane.ConnectionActionResult{Revision: int64(revision), Action: "connect", Applied: true})
-		case "/api/connections/trae_ide/apply":
+		case r.URL.Path == "/api/connections/trae_ide/apply":
 			applied["trae_ide"] = true
 			revision++
 			_ = writeJSON(w, controlplane.ConnectionActionResult{Revision: int64(revision), Action: "connect", Applied: true})
-		case "/api/projects":
-			_ = writeJSON(w, map[string]any{"projects": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
+			projs := []AccessProject{}
+			for _, p := range createdProjects {
+				projs = append(projs, AccessProject{ID: "proj-1", Name: projName, Dataset: "ds-1", Aliases: []string{p}})
+			}
+			_ = writeJSON(w, AccessDirectory{Revision: int64(revision), Projects: projs})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/projects":
+			var body struct {
+				Workspace string `json:"workspace"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdProjects = append(createdProjects, body.Workspace)
+			revision++
+			_ = writeJSON(w, map[string]any{"project": AccessProject{ID: "proj-1", Name: projName, Dataset: "ds-1", Aliases: []string{body.Workspace}}})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/generation/profiles/agent-codex":
+			_ = writeJSON(w, map[string]any{"result": GenerationRef{ID: "agent-codex", Revision: 2}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/generation/validate":
+			validated = true
+			_ = writeJSON(w, GenerationValidation{Status: "passed", Plain: true, Schema: true, Quality: true, Digest: digest})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/generation/activate":
+			activated = true
+			_ = writeJSON(w, map[string]any{"active_committed": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
+			dir := GenerationDirectory{
+				Revision:     2,
+				AgentBridges: map[string]GenerationProfile{"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-5.1-codex"}},
+				Profiles: map[string][]GenerationRow{
+					"agent-codex": {{Revision: 2, Digest: digest, Profile: GenerationProfile{Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-5.1-codex"}}},
+				},
+			}
+			if activated {
+				dir.Active = &GenerationRef{ID: "agent-codex", Revision: 2}
+			}
+			_ = writeJSON(w, dir)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/discovered-workspaces":
+			_ = writeJSON(w, []api.DiscoveredWorkspace{})
 		default:
 			http.NotFound(w, r)
 		}
@@ -166,9 +223,12 @@ func TestOnboardingStepOneBatchConnectAndInstallPathTransparency(t *testing.T) {
 	}, nil)
 	a.initialSetup = true
 	a.environment.RuntimeStarted = true
+	a.onboarding.Stage = onboardingStageReview
+	a.onboarding.WorkspacesLoaded = true
 	a.integrations = IntegrationState{
 		Loaded:            true,
 		ConnectionsLoaded: true,
+		GenerationLoaded:  true,
 		Connections: ConnectionsDirectory{
 			Revision: 1,
 			Connections: []AgentConnection{
@@ -176,41 +236,62 @@ func TestOnboardingStepOneBatchConnectAndInstallPathTransparency(t *testing.T) {
 				{ID: "trae_ide", Kind: "trae_ide", Detected: true, Status: "not_connected", Profile: "/Users/demo/.trae-cn"},
 			},
 		},
+		Generation: GenerationDirectory{
+			Revision:     1,
+			Profiles:     map[string][]GenerationRow{},
+			AgentBridges: map[string]GenerationProfile{"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-5.1-codex"}},
+		},
 	}
-	updates := make(chan func(), 32)
+	a.host.ChooseProjectFolder = func() (string, error) { return projDir, nil }
+	updates := make(chan func(), 64)
 	a.dispatch = func(fn func()) { updates <- fn }
 
 	tt := ui.NewTester(func(c *ui.Context) {
 		a.ViewOnboarding(c)
 	}, 1200, 820)
 	tt.Frame()
-	// Prefetch preview finishes
 	nextStartupUpdate(t, updates)()
 	tt.Frame()
 
-	require(t, tt.HasText("批量连接（2）"), tt.Texts())
-	clickProjectUI(t, tt, "查看安装位置")
+	// Manually pick folder -> checked by default
+	clickProjectUI(t, tt, "选择项目文件夹")
+	tt.Frame()
+	require(t, a.onboarding.SelectedProjects[projDir], "manual folder must default checked")
+
+	// Open "查看将写入的文件" sheet
+	clickProjectUI(t, tt, "查看将写入的文件")
 	tt.Frame()
 	require(t, tt.HasText("/Users/demo/.agents/skills/memlane-recall/SKILL.md"), tt.Texts())
 	require(t, tt.HasText("/Users/demo/.codex/hooks.json"), tt.Texts())
-	require(t, tt.HasText("/Users/demo/.codex/config.toml"), tt.Texts())
-	require(t, tt.HasText("/Users/demo/.trae-cn/hooks.json"), tt.Texts())
+	clickProjectUI(t, tt, "好")
+	tt.Frame()
 
-	// Execute batch connect
-	clickProjectUI(t, tt, "批量连接（2）")
+	// Execute one-click Apply
+	clickProjectUI(t, tt, "应用")
 	deadline := time.After(5 * time.Second)
-	for a.onboarding.BatchBusy {
+	for a.onboarding.Apply.Running {
 		select {
 		case fn := <-updates:
 			fn()
 		case <-deadline:
-			t.Fatal("timed out waiting for batch connect to finish")
+			t.Fatal("timed out waiting for onboarding apply to finish")
 		}
 	}
 	tt.Frame()
-	require(t, applied["codex"] && applied["trae_ide"], "expected both agents applied in batch")
-	require(t, a.onboardingHasConnectedAgent(), "expected step 1 marked connected")
-	require(t, tt.HasText("下一步：记忆提炼"), tt.Texts())
+
+	require(t, applied["codex"] && applied["trae_ide"], "expected both agents applied")
+	require(t, len(createdProjects) == 1 && createdProjects[0] == projDir, "expected project created")
+	require(t, validated && activated, "expected generation validated and activated")
+	require(t, a.onboarding.Apply.Done && !a.onboarding.Apply.Failed, "expected apply done cleanly")
+	// TRAE CN should produce a non-blocking warning
+	foundTraeWarn := false
+	for _, it := range a.onboarding.Apply.Items {
+		if it.Ref == "trae_ide" && it.Status == applyWarn {
+			foundTraeWarn = true
+		}
+	}
+	require(t, foundTraeWarn, "expected non-blocking warning for TRAE CN restart")
+	require(t, tt.HasText("下一步：试一下"), tt.Texts())
 }
 
 func TestOnboardingRuntimeErrorShowsRetryAndRecovers(t *testing.T) {
@@ -238,10 +319,11 @@ func TestOnboardingRuntimeErrorShowsRetryAndRecovers(t *testing.T) {
 	tt.Frame()
 	nextStartupUpdate(t, updates)()
 	tt.Frame()
-	require(t, tt.HasText("本地记忆服务未能就绪"), tt.Texts())
-	require(t, tt.HasText("重试启动"), tt.Texts())
+	require(t, tt.HasText("本地记忆服务未能启动"), tt.Texts())
+	require(t, tt.HasText("复制诊断"), tt.Texts())
+	require(t, tt.HasText("重试"), tt.Texts())
 
-	clickProjectUI(t, tt, "重试启动")
+	clickProjectUI(t, tt, "重试")
 	nextStartupUpdate(t, updates)()
 	require(t, attempts == 2, "expected retry to invoke runtime startup a second time")
 	require(t, a.environment.RuntimeStarted, "expected RuntimeStarted after retry")
@@ -257,10 +339,14 @@ func TestDeferOnboardingPreservesDeferredModeAndNavigatesOverview(t *testing.T) 
 	a.initialSetup = true
 	a.environment.RuntimeStarted = true
 
+	var coachTriggered bool
+	a.host.OnboardingExited = func(triggerCoach bool) { coachTriggered = triggerCoach }
+
 	a.deferOnboarding()
 	require(t, !a.InitialSetup(), "expected deferOnboarding to exit initialSetup")
 	require(t, a.SetupDeferred(), "expected deferOnboarding to preserve setupDeferredMode")
 	require(t, !a.UseFirstGenerationView(), "expected deferred mode not to bounce into generation setup view")
+	require(t, coachTriggered, "expected deferOnboarding to trigger coach marks on first exit")
 }
 
 func TestInspectOwnerRuntimeStatusAutoStartsStoppedDaemon(t *testing.T) {
@@ -297,8 +383,11 @@ func TestOnboardingHeaderRespectsTrafficLightSafeArea(t *testing.T) {
 	}, nil)
 	a.initialSetup = true
 	a.environment.RuntimeStarted = true
+	a.onboarding.Stage = onboardingStageReview
+	a.onboarding.WorkspacesLoaded = true
 	a.integrations.Loaded = true
 	a.integrations.ConnectionsLoaded = true
+	a.integrations.GenerationLoaded = true
 
 	tt := ui.NewTester(func(c *ui.Context) {
 		a.ViewOnboarding(c)
@@ -311,98 +400,147 @@ func TestOnboardingHeaderRespectsTrafficLightSafeArea(t *testing.T) {
 		"onboarding brand X=%.1f overlaps macOS traffic lights (< %.1f)", rect.X, onboardingTrafficLightInset)
 }
 
-func TestOnboardingStepTwoCustomAgentModelSyncsToVerifyAndActivate(t *testing.T) {
-	var savedProfile GenerationProfile
-	var validated, activated bool
-	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/generation/agent-models":
-			_ = writeJSON(w, map[string]any{
-				"models": []agentModelOption{
-					{Model: "gpt-6.2-astra", DisplayName: "GPT-6.2 Astra", Efforts: []string{"medium", "high", "xhigh"}, DefaultEffort: "high"},
-					{Model: "gpt-6.2-mini", DisplayName: "GPT-6.2 Mini", Efforts: []string{"low", "medium"}, DefaultEffort: "medium"},
-				},
-			})
-		case r.Method == http.MethodPut && r.URL.Path == "/api/generation/profiles/agent-codex":
-			var body struct {
-				Profile GenerationProfile `json:"profile"`
-			}
-			require(t, json.NewDecoder(r.Body).Decode(&body) == nil, "decode put profile")
-			savedProfile = body.Profile
-			_ = writeJSON(w, map[string]any{"result": GenerationRef{ID: "agent-codex", Revision: 2}})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/generation/validate":
-			validated = true
-			_ = writeJSON(w, GenerationValidation{Status: "passed", Plain: true, Schema: true, Quality: true, Digest: digest})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/generation/activate":
-			activated = true
-			_ = writeJSON(w, map[string]any{"active_committed": true})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
-			dir := GenerationDirectory{
-				Revision:     2,
-				AgentBridges: map[string]GenerationProfile{"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-6.2-astra"}},
-				Profiles: map[string][]GenerationRow{
-					"agent-codex": {{Revision: 2, Digest: digest, Profile: savedProfile}},
-				},
-			}
-			if activated {
-				dir.Active = &GenerationRef{ID: "agent-codex", Revision: 2}
-			}
-			_ = writeJSON(w, dir)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
+func TestOnboardingTryStageCrossAgentRecallUI(t *testing.T) {
 	a := newTestHost(Config{
 		ConfigFile:     filepath.Join(t.TempDir(), "runtime.json"),
-		ProjectControl: readingControlConfig(t, server.URL),
+		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
+		Projects:       []Project{{ID: "proj-1", Name: "memlane", Dataset: "ds-1", Path: "/Users/demo/work/memlane"}},
 	}, nil)
 	a.initialSetup = true
 	a.environment.RuntimeStarted = true
-	a.onboarding.Step = onboardingStepGeneration
+	a.onboarding.Stage = onboardingStageTry
+	a.onboarding.WorkspacesLoaded = true
 	a.integrations = IntegrationState{
-		Loaded:           true,
-		GenerationLoaded: true,
+		Loaded:            true,
+		ConnectionsLoaded: true,
+		GenerationLoaded:  true,
+		Connections: ConnectionsDirectory{
+			Connections: []AgentConnection{
+				{ID: "codex", Kind: "codex", Detected: true, Status: "configured_pending_new_session"},
+				{ID: "pi", Kind: "pi", Detected: true, Status: "configured_pending_new_session"},
+			},
+		},
 		Generation: GenerationDirectory{
-			Revision:     1,
-			Profiles:     map[string][]GenerationRow{},
-			AgentBridges: map[string]GenerationProfile{"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-6.2-astra"}},
+			Active: &GenerationRef{ID: "agent-codex", Revision: 1},
 		},
 	}
-	updates := make(chan func(), 16)
-	a.dispatch = func(fn func()) { updates <- fn }
+	a.firstMemory = firstMemoryGuide{
+		since: time.Now().UTC().Add(-time.Minute),
+		probe: &firstMemoryProbe{
+			identity: a.cachedBaseReadingIdentity(),
+			next:     time.Now().Add(time.Minute),
+			progress: api.FirstMemoryProgress{
+				State:              "ready",
+				ProjectID:          "proj-1",
+				DatasetID:          "ds-1",
+				SessionID:          "sess-1",
+				AgentID:            "codex",
+				AgentKind:          "codex",
+				DocID:              "doc-1",
+				DocTitle:           "预览服务统一使用 4317 端口",
+				DocPreview:         "本地预览服务固定用 4317 端口启动，不再使用 3000。",
+				DocCategory:        "项目约定",
+				Recalled:           true,
+				CrossAgentRecalled: true,
+				RecallCount:        1,
+				RecallAgentID:      "pi",
+				RecallAgentKind:    "pi",
+				RecallQuery:        "预览服务应该用哪个端口启动？",
+			},
+		},
+	}
 
 	tt := ui.NewTester(func(c *ui.Context) {
 		a.ViewOnboarding(c)
 	}, 1200, 820)
 	tt.Frame()
+	require(t, tt.HasText("预览服务统一使用 4317 端口"), tt.Texts())
+	require(t, tt.HasText("pi 新会话 · 调用 memlane-recall"), tt.Texts())
+	require(t, tt.HasText("换个 Agent，接着做。"), tt.Texts())
+	require(t, tt.HasText("完整跑通：采集 → 提炼 → 跨 Agent 召回"), tt.Texts())
+}
 
-	clickProjectUI(t, tt, "自定义模型：Codex CLI")
+func TestOnboardingTryPollsWhileInactiveAndPreservesProbeOnFinish(t *testing.T) {
+	pollCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/overview/first-memory" {
+			pollCalls++
+			_ = writeJSON(w, api.FirstMemoryProgress{State: "queued", ProjectID: "proj-1", DatasetID: "ds-1", SessionID: "s1", AgentID: "codex"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "runtime.json")
+	a := newTestHost(Config{
+		ConfigFile:     cfgPath,
+		FirstInstall:   &bootstrap.FirstInstallation{Schema: 1, StoreID: "store-1", Setup: true},
+		ProjectControl: readingControlConfig(t, server.URL),
+		Projects:       []Project{{ID: "proj-1", Name: "memlane", Dataset: "ds-1", Path: "/Users/demo/work/memlane"}},
+	}, nil)
+	a.initialSetup = true
+	a.environment.RuntimeStarted = true
+	a.onboarding.Stage = onboardingStageTry
+	a.onboarding.WorkspacesLoaded = true
+	a.integrations = IntegrationState{
+		Loaded:            true,
+		ConnectionsLoaded: true,
+		GenerationLoaded:  true,
+		Connections: ConnectionsDirectory{
+			Connections: []AgentConnection{{ID: "codex", Kind: "codex", Detected: true, Status: "configured_pending_new_session"}},
+		},
+	}
+	// Simulate user switching focus to Codex/Terminal while Memlane stays visible (inactive)
+	a.windowInactive = true
+	updates := make(chan func(), 16)
+	a.dispatch = func(fn func()) { updates <- fn }
+
+	tt := ui.NewTester(func(c *ui.Context) { a.ViewOnboarding(c) }, 1200, 820)
+	t.Cleanup(func() { a.firstMemory.probe.stopTryTimer() })
+	tt.Frame()
 	nextStartupUpdate(t, updates)()
 	tt.Frame()
-	require(t, a.integrations.AgentModelPicker.ID == "agent-codex", "expected codex model picker open")
-	require(t, len(a.integrations.AgentModelPicker.Models) == 2, "expected 2 agent models loaded")
 
-	a.integrations.AgentModelPicker.Draft.AgentModelMode = "custom"
-	a.integrations.AgentModelPicker.selectModel(1)
-	a.integrations.AgentModelPicker.Draft.ReasoningEffort = "low"
-	tt.Frame()
-	require(t, tt.HasText("gpt-6.2-mini · low"), tt.Texts())
+	require(t, pollCalls == 1, "expected Try stage to poll even when window is inactive")
+	require(t, a.firstMemory.probe != nil && a.firstMemory.probe.progress.State == "queued", "expected queued progress captured while inactive")
+	require(t, a.firstMemory.probe.tryTimer != nil, "expected Go-side tryTimer armed for inactive polling without render frames")
 
-	clickProjectUI(t, tt, "验证并启用")
-	for i := 0; i < 3; i++ {
-		nextStartupUpdate(t, updates)()
+	// Preserving probe across restoreFirstMemoryGuide (when exiting Try -> Overview)
+	prevSince := a.firstMemory.since
+	a.firstMemory.path = cfgPath
+	a.firstMemory.store = "store-1"
+	prevProbe := a.firstMemory.probe
+	// Simulate same since restored
+	a.firstMemory = firstMemoryGuide{since: prevSince, path: cfgPath, store: "store-1", probe: prevProbe}
+	require(t, a.firstMemory.probe.progress.State == "queued", "expected probe state preserved")
+}
+
+func TestOnboardingReviewHidesExtractableHintWhenCLINotAvailable(t *testing.T) {
+	a := newTestHost(Config{
+		ConfigFile:     filepath.Join(t.TempDir(), "runtime.json"),
+		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
+	}, nil)
+	a.initialSetup = true
+	a.environment.RuntimeStarted = true
+	a.onboarding.Stage = onboardingStageReview
+	a.onboarding.WorkspacesLoaded = true
+	a.integrations = IntegrationState{
+		Loaded:            true,
+		ConnectionsLoaded: true,
+		GenerationLoaded:  true,
+		Connections: ConnectionsDirectory{
+			Connections: []AgentConnection{
+				{ID: "codex", Kind: "codex", Detected: true, Status: "not_connected", Profile: "~/.codex"},
+			},
+		},
+		// No AgentBridges available -> CLI cannot extract
+		Generation: GenerationDirectory{Revision: 1, AgentBridges: map[string]GenerationProfile{}},
 	}
+	tt := ui.NewTester(func(c *ui.Context) { a.ViewOnboarding(c) }, 1200, 820)
 	tt.Frame()
-
-	require(t, validated && activated, "expected full validate + activate pipeline")
-	requiref(t, savedProfile.AgentModelMode == "custom" && savedProfile.Model == "gpt-6.2-mini" && savedProfile.ReasoningEffort == "low",
-		"unexpected saved custom agent profile: %+v", savedProfile)
-	require(t, a.onboarding.ChainPhase == chainDone, "expected chainDone")
-	require(t, tt.HasText("完成进入 Memlane"), tt.Texts())
+	require(t, !tt.HasText("自动采集 · 按需召回 · 也可用于提炼"), tt.Texts())
+	require(t, tt.HasText("自动采集 · 按需召回"), tt.Texts())
 }
 
 func TestCaptureOnboardingScreenshots(t *testing.T) {
@@ -443,97 +581,109 @@ func TestCaptureOnboardingScreenshots(t *testing.T) {
 	}
 
 	sampleConnections := []AgentConnection{
+		{ID: "codex", Kind: "codex", Detected: true, HostVersion: "0.172.0", Status: "not_connected", Profile: "~/.codex"},
 		{ID: "trae_ide", Kind: "trae_ide", Detected: true, HostVersion: "3.4.24", Status: "not_connected", Profile: "~/.trae-cn"},
-		{ID: "codex", Kind: "codex", Detected: true, HostVersion: "26.1201.41126", Status: "not_connected", Profile: "~/.codex"},
+		{ID: "traex", Kind: "traex", Detected: true, HostVersion: "1.2.0", Status: "not_connected", NeedsHookRepair: true, Profile: "~/.trae"},
 		{ID: "pi", Kind: "pi", Detected: true, HostVersion: "0.84.1", Status: "not_connected", Profile: "~/.pi/agent"},
-		{ID: "traex", Kind: "traex", Detected: true, HostVersion: "0.219.0", Status: "not_connected", Profile: "~/.trae"},
-		{ID: "antigravity", Kind: "antigravity", Detected: true, HostVersion: "1.150.3.1601", Status: "not_connected", Profile: "~/.gemini/config"},
+		{ID: "antigravity", Kind: "antigravity", Detected: false, Status: "not_connected"},
 	}
 	samplePreviews := map[string]controlplane.ConnectionPreview{
-		"trae_ide":    {OK: true, Files: []string{"~/.trae-cn/hooks.json", "~/Library/Application Support/Trae CN/User/mcp.json"}, SkillPath: "~/.agents/skills/memlane-recall/SKILL.md"},
-		"codex":       {OK: true, Files: []string{"~/.codex/hooks.json", "~/.codex/config.toml"}, SkillPath: "~/.agents/skills/memlane-recall/SKILL.md"},
-		"pi":          {OK: true, Files: []string{"~/.pi/agent/extensions/memlane-cognee/index.ts", "~/.pi/agent/extensions/memlane-cognee/tools.ts"}, SkillPath: "~/.agents/skills/memlane-recall/SKILL.md"},
-		"traex":       {OK: true, Files: []string{"~/.trae/cli/hooks.json", "~/.trae/traecli.toml"}, SkillPath: "~/.agents/skills/memlane-recall/SKILL.md"},
-		"antigravity": {OK: true, Files: []string{"~/.gemini/config/hooks.json", "~/.gemini/config/mcp_config.json"}, SkillPath: "~/.agents/skills/memlane-recall/SKILL.md"},
+		"codex":    {OK: true, Files: []string{"~/.codex/hooks.json", "~/.codex/config.toml"}, SkillPath: "~/.agents/skills/memlane-recall/SKILL.md"},
+		"trae_ide": {OK: true, Files: []string{"~/.trae-cn/hooks.json"}, SkillPath: "~/.agents/skills/memlane-recall/SKILL.md"},
+		"traex":    {OK: true, Files: []string{"~/.trae/cli/hooks.json", "~/.trae/traecli.toml"}, SkillPath: "~/.agents/skills/memlane-recall/SKILL.md"},
+		"pi":       {OK: true, Files: []string{"~/.pi/agent/extensions/memlane/index.ts"}, SkillPath: "~/.agents/skills/memlane-recall/SKILL.md"},
+	}
+	sampleDiscovered := []api.DiscoveredWorkspace{
+		{Name: "memlane", Path: "/Users/demo/work/memlane", AgentKind: "codex", LastSource: "hook_session"},
+		{Name: "api-gateway", Path: "/Users/demo/work/api-gateway", AgentKind: "trae_ide", LastSource: "hook_session"},
+		{Name: "design-system", Path: "/Users/demo/work/design-system", AgentKind: "pi", LastSource: "host_history"},
+	}
+	sampleGen := GenerationDirectory{
+		Revision: 1,
+		Profiles: map[string][]GenerationRow{},
+		AgentBridges: map[string]GenerationProfile{
+			"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-5.1-codex"},
+			"traex": {Mode: "agent_bridge", BridgeKind: "traex", Model: "doubao-seed-code"},
+			"pi":    {Mode: "agent_bridge", BridgeKind: "pi", Model: "anthropic/claude-sonnet-4.5"},
+		},
+	}
+
+	makeBase := func(stage onboardingStage) *Controller {
+		h := newTestHost(Config{
+			ConfigFile:     filepath.Join(t.TempDir(), "runtime.json"),
+			ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
+		}, nil)
+		h.initialSetup = true
+		h.environment.RuntimeStarted = true
+		h.onboarding.Stage = stage
+		h.onboarding.WorkspacesLoaded = true
+		h.onboarding.Discovered = sampleDiscovered
+		h.integrations = IntegrationState{
+			Loaded:             true,
+			ConnectionsLoaded:  true,
+			GenerationLoaded:   true,
+			Connections:        ConnectionsDirectory{Connections: sampleConnections},
+			ConnectionPreviews: samplePreviews,
+			Generation:         sampleGen,
+		}
+		return h.Controller
 	}
 
 	for _, dark := range []bool{false, true} {
-		// 1a. Step 1: Connect agents (batch default selected)
-		aStep1 := newTestHost(Config{
-			ConfigFile:     filepath.Join(t.TempDir(), "runtime.json"),
-			ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
-		}, nil)
-		aStep1.initialSetup = true
-		aStep1.environment.RuntimeStarted = true
-		aStep1.integrations = IntegrationState{
-			Loaded:             true,
-			ConnectionsLoaded:  true,
-			Connections:        ConnectionsDirectory{Connections: sampleConnections},
-			ConnectionPreviews: samplePreviews,
-		}
-		save("onboarding-01-connect", aStep1.Controller, dark)
+		// 1. Scan page (completed)
+		save("onboarding-01-scan", makeBase(onboardingStageScan), dark)
 
-		// 1b. Step 1: Install paths expanded
-		aStep1Paths := newTestHost(Config{
-			ConfigFile:     filepath.Join(t.TempDir(), "runtime.json"),
-			ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
-		}, nil)
-		aStep1Paths.initialSetup = true
-		aStep1Paths.environment.RuntimeStarted = true
-		aStep1Paths.onboarding.ShowInstallPaths = true
-		aStep1Paths.integrations = IntegrationState{
-			Loaded:             true,
-			ConnectionsLoaded:  true,
-			Connections:        ConnectionsDirectory{Connections: sampleConnections},
-			ConnectionPreviews: samplePreviews,
-		}
-		save("onboarding-01-connect-paths", aStep1Paths.Controller, dark)
+		// 2. Review page (1-screen suggestions)
+		save("onboarding-02-review", makeBase(onboardingStageReview), dark)
 
-		// 2. Step 2: Generation model with custom model picker expanded
-		aStep2 := newTestHost(Config{
-			ConfigFile:     filepath.Join(t.TempDir(), "runtime.json"),
-			ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
-		}, nil)
-		aStep2.initialSetup = true
-		aStep2.environment.RuntimeStarted = true
-		aStep2.onboarding.Step = onboardingStepGeneration
-		aStep2.integrations = IntegrationState{
-			Loaded:              true,
-			ConnectionsLoaded:   true,
-			GenerationLoaded:    true,
-			Editor:              true,
-			ProfileID:           "agent-codex",
-			DraftMode:           "agent_bridge",
-			GenerationDraftMode: "agent_bridge",
-			BridgeKind:          "codex",
-			AgentModelMode:      "custom",
-			Model:               "gpt-6.2-mini",
-			ReasoningEffort:     "medium",
-			Connections: ConnectionsDirectory{
-				Connections: []AgentConnection{{ID: "codex", Kind: "codex", Detected: true, Status: "configured_pending_new_session"}},
+		// 3. Apply page (mixed ok + TRAE CN warn)
+		apCtrl := makeBase(onboardingStageApply)
+		apCtrl.onboarding.Apply = onboardingApplyState{
+			Done: true,
+			Items: []onboardingApplyItem{
+				{ID: "skill", Kind: "skill", Label: "安装 memlane-recall Skill", Sub: "~/.agents/skills/memlane-recall/SKILL.md", Status: applyOK},
+				{ID: "a-codex", Kind: "agent", Label: "连接 Codex", Sub: "备份并写入 ~/.codex/hooks.json · ~/.codex/config.toml", Status: applyOK},
+				{ID: "a-trae", Kind: "agent", Label: "连接 TRAE CN", Note: "⌘Q 完全退出并重启 TRAE CN，确认「设置 → Hooks → 全局开关」已开启后生效", Status: applyWarn},
+				{ID: "p-memlane", Kind: "project", Label: "加入 memlane", Sub: "~/work/memlane · 授权 4 个 Agent 读写", Status: applyOK},
+				{ID: "verify", Kind: "verify", Label: "验证 Codex CLI · gpt-5.1-codex", Note: "2.4 秒 · 结构化输出正常", Status: applyOK},
+				{ID: "enable", Kind: "enable", Label: "启用记忆提炼", Sub: "之后采集的对话会在后台自动整理", Status: applyOK},
 			},
-			AgentModelPicker: agentModelPicker{
-				ID: "agent-codex",
-				Draft: GenerationProfile{
-					Mode: "agent_bridge", BridgeKind: "codex", AgentModelMode: "custom",
-					Model: "gpt-6.2-mini", ReasoningEffort: "medium",
-				},
-				Models: []agentModelOption{
-					{Model: "gpt-6.2-astra", DisplayName: "GPT-6.2 Astra", Efforts: []string{"medium", "high", "xhigh"}, DefaultEffort: "high"},
-					{Model: "gpt-6.2-mini", DisplayName: "GPT-6.2 Mini", Efforts: []string{"low", "medium"}, DefaultEffort: "medium"},
-				},
-			},
-			Generation: GenerationDirectory{
-				Revision: 1,
-				Profiles: map[string][]GenerationRow{},
-				AgentBridges: map[string]GenerationProfile{
-					"codex":       {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-6.2-astra"},
-					"antigravity": {Mode: "agent_bridge", BridgeKind: "antigravity"},
-					"pi":          {Mode: "agent_bridge", BridgeKind: "pi", Model: "deepseek-flash", BridgeProvider: "deepseek"},
-					"traex":       {Mode: "agent_bridge", BridgeKind: "traex", Model: "GPT-6.2-Sol"},
+		}
+		save("onboarding-03-apply", apCtrl, dark)
+
+		// 4. Try page (cross-agent recalled Aha state)
+		tryCtrl := makeBase(onboardingStageTry)
+		tryCtrl.config.Projects = []Project{{ID: "proj-1", Name: "memlane", Dataset: "ds-1", Path: "/Users/demo/work/memlane"}}
+		tryCtrl.integrations.Connections.Connections = []AgentConnection{
+			{ID: "codex", Kind: "codex", Detected: true, Status: "configured_pending_new_session"},
+			{ID: "pi", Kind: "pi", Detected: true, Status: "configured_pending_new_session"},
+		}
+		tryCtrl.integrations.Generation.Active = &GenerationRef{ID: "agent-codex", Revision: 1}
+		tryCtrl.firstMemory = firstMemoryGuide{
+			since: time.Now().UTC().Add(-time.Minute),
+			probe: &firstMemoryProbe{
+				identity: tryCtrl.cachedBaseReadingIdentity(),
+				next:     time.Now().Add(time.Minute),
+				progress: api.FirstMemoryProgress{
+					State:              "ready",
+					ProjectID:          "proj-1",
+					DatasetID:          "ds-1",
+					SessionID:          "sess-1",
+					AgentID:            "codex",
+					AgentKind:          "codex",
+					DocID:              "doc-1",
+					DocTitle:           "预览服务统一使用 4317 端口",
+					DocPreview:         "本地预览服务固定用 4317 端口启动，不再使用 3000。",
+					DocCategory:        "项目约定",
+					Recalled:           true,
+					CrossAgentRecalled: true,
+					RecallCount:        1,
+					RecallAgentID:      "pi",
+					RecallAgentKind:    "pi",
+					RecallQuery:        "预览服务应该用哪个端口启动？",
 				},
 			},
 		}
-		save("onboarding-02-generation-picker", aStep2.Controller, dark)
+		save("onboarding-04-try-recalled", tryCtrl, dark)
 	}
 }

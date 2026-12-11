@@ -299,23 +299,28 @@ func TestAntigravityModelPickerPrefillsAndCustomizes(t *testing.T) {
 	tt.Frame()
 	requiref(t, p.Draft.ReasoningEffort == "low" && !tt.HasText("当前为高思考"), "expected low effort selected and warning cleared: %+v, %v", p.Draft, tt.Texts())
 
-	// 首装向导同样为 Antigravity CLI 解锁「自定义模型」并保持一致的预填。
+	// 首装向导 v2 提炼方式弹层同样为 Antigravity CLI 解锁「自定义模型」并保持一致的预填。
 	aOb := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
 	aOb.initialSetup = true
-	aOb.onboarding.Step = onboardingStepGeneration
+	aOb.environment.RuntimeStarted = true
+	aOb.onboarding.Stage = onboardingStageReview
 	aOb.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g}
 	aOb.selectGenerationProfile("agent-antigravity", GenerationRow{Profile: g.AgentBridges["antigravity"]})
+	aOb.openOnboardingProcSheet(false)
 	obUpdates := make(chan func(), 16)
 	aOb.dispatch = func(f func()) { obUpdates <- f }
 	aOb.client.HTTP = a.client.HTTP
 	ttOb := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { aOb.onboardingAgentCLISection(c, aOb.tokens(), false) })
+		ui.Column(c).Fill().Children(func() {
+			aOb.onboardingProcSheetCLIBody(c, aOb.tokens(), &aOb.onboarding.ProcDraft, aOb.onboardingAvailableCLIs())
+		})
 	}, 960, 720)
 	ttOb.Frame()
 	requiref(t, ttOb.HasText("Antigravity CLI") && ttOb.HasText("自定义模型"), "onboarding Antigravity CLI must unlock custom model button: %v", ttOb.Texts())
 	clickAndDrain(t, ttOb, obUpdates, "自定义模型：Antigravity CLI", func() bool { return !aOb.integrations.AgentModelPicker.Loading })
 	clickProjectUI(t, ttOb, "为提炼单独选择")
 	ttOb.Frame()
+	aOb.saveOnboardingProcSheet()
 	requiref(t, aOb.integrations.Model == "gemini-4-neon" && aOb.integrations.ReasoningEffort == "xhigh",
 		"onboarding sync did not prefill normalized Antigravity model/effort: model=%q effort=%q", aOb.integrations.Model, aOb.integrations.ReasoningEffort)
 }

@@ -2,31 +2,42 @@
 <html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8" />
-<title>Memlane 初始化向导重设计原型（2026-11-25）</title>
+<title>Memlane 首装引导原型 v2（2026-12-11）</title>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" href="../../../app/brand_icons/sidebar_brand.png" />
 <link rel="stylesheet" href="../visual-v4-prototype/tokens.css" />
 <link rel="stylesheet" href="onboarding.css" />
 </head>
 <body>
   <!-- 原型控制条（不属于设计） -->
-  <div class="proto-bar" id="protoBar">
-    <b>首装原型 · 模拟数据</b>
+  <div class="proto-bar" id="protoBar" aria-label="原型控制条（不属于设计）">
+    <b>首装原型 v2</b><span class="tag">控制条不属于设计 · 模拟数据</span>
     <label>外观 <select id="pTheme"><option value="light">浅色</option><option value="dark">深色</option></select></label>
     <label>跳转 <select id="pStage">
-      <option value="welcome">欢迎</option><option value="agents">① 选择 Agent</option><option value="env">② 准备环境</option>
-      <option value="connect">③ 接入 Agent</option><option value="process">④ 记忆提炼</option><option value="done">完成</option><option value="overview">总览</option>
+      <option value="scan">① 准备（扫描）</option><option value="review">② 确认</option><option value="apply">② 应用中</option>
+      <option value="try">③ 试一下</option><option value="app">主界面</option>
     </select></label>
-    <label>检测 <select id="pHosts"><option value="some">检测到 4 个</option><option value="none">一个都没有</option></select></label>
-    <label>环境 <select id="pEnv"><option value="missing">需安装</option><option value="ready">已复用就绪</option><option value="fail">安装失败</option></select></label>
+    <span class="sep"></span>
+    <label>本机引擎 <select id="pEngine"><option value="ready">已就绪</option><option value="starting">启动中</option><option value="fail">启动失败</option></select></label>
+    <label>Agent <select id="pHosts"><option value="some">检测到 4 个</option><option value="none">一个都没有</option></select></label>
     <label>提炼 CLI <select id="pCli"><option value="yes">已检测到</option><option value="none">未检测到</option></select></label>
-    <label>验证 <select id="pVerify"><option value="pass">通过</option><option value="slow">较慢后通过</option><option value="fail">失败</option></select></label>
-    <label>首条记忆 <select id="pProgress"><option value="waiting">待新会话</option><option value="session">已收到新会话</option><option value="captured">已采集</option><option value="queued">等待提炼</option><option value="processing">正在提炼</option><option value="publishing">正在写入</option><option value="ready">已生成</option><option value="no_memory">无可读记忆</option><option value="failed">提炼失败</option><option value="unavailable">读取失败</option></select></label>
+    <label>模型验证 <select id="pVerify"><option value="pass">通过</option><option value="slow">较慢后通过</option><option value="fail">失败</option></select></label>
+    <label>项目发现 <select id="pDiscover"><option value="some">发现 3 个</option><option value="none">未发现</option></select></label>
+    <label>首条记忆 <select id="pProgress">
+      <option value="waiting">待新会话</option><option value="session">已收到新会话</option><option value="captured">已采集</option>
+      <option value="queued">等待提炼</option><option value="processing">正在提炼</option><option value="publishing">正在写入</option>
+      <option value="ready">已生成</option><option value="recalled">已被另一个 Agent 召回</option>
+      <option value="no_memory">无可读记忆</option><option value="failed">提炼失败</option><option value="unavailable">读取失败</option>
+    </select></label>
+    <button id="pPlay" title="自动播放首条记忆的完整过程">▶ 播放首条记忆</button>
+    <span class="sep"></span>
     <label><input type="checkbox" id="pReduce" /> 减少动态效果</label>
+    <button id="pDrag" title="在确认页演示拖入文件夹的反馈">模拟拖入</button>
     <button id="pReset">重置</button>
   </div>
 
   <div class="stage-wrap" id="stageWrap">
-    <div class="win" id="win" role="application" aria-label="Memlane 初始化">
+    <div class="win" id="win" role="application" aria-label="Memlane 首次设置">
       <header class="ob-bar" id="obBar"></header>
       <main class="ob-body" id="obBody"></main>
       <footer class="ob-foot" id="obFoot"></footer>

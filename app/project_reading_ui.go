@@ -157,7 +157,10 @@ func (a *App) projectHeader(c *ui.Context) {
 				})
 			})
 		}
-		a.unifiedSearchTrigger(c)
+		searchWrap := ui.Box(c).Shrink(0).Children(func() {
+			a.unifiedSearchTrigger(c)
+		})
+		a.coachTargets.SearchTrigger = searchWrap.Bounds()
 	}).Height(titlebarH).Padding(0, sp4, 0, sp6).Background(tok.Bg).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).DragWindow()
 }
 

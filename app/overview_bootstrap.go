@@ -27,8 +27,10 @@ func FirstUseDays(clientStateFile, configFile string, now time.Time) (int, error
 	if json.Unmarshal(b, &state) != nil || state.Version != 1 || state.Zone == "" {
 		return 0, fmt.Errorf("初始化记录无效")
 	}
-	if _, err := time.Parse(time.RFC3339Nano, state.Completed); err != nil {
-		return 0, fmt.Errorf("初始化记录无效")
+	if state.Completed != "" {
+		if _, err := time.Parse(time.RFC3339Nano, state.Completed); err != nil {
+			return 0, fmt.Errorf("初始化记录无效")
+		}
 	}
 	first, err := time.Parse("2006-01-02", state.Date)
 	if err != nil {

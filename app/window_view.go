@@ -32,6 +32,7 @@ func (a *App) View(c *ui.Context) {
 	}
 	root.Children(func() {
 		a.viewContent(c)
+		a.viewCoachMarksOverlay(c)
 		a.settingsController.ViewDeferredToast(c, a.page == "设置")
 		a.searchDialog(c)
 		a.projectCreateDialog(c)

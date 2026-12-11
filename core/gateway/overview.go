@@ -339,13 +339,23 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 }
 
 type firstMemoryProgress struct {
-	State     string `json:"state"`
-	ProjectID string `json:"project_id,omitempty"`
-	DatasetID string `json:"dataset_id,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	UserID    string `json:"user_id,omitempty"`
-	AgentID   string `json:"agent_id,omitempty"`
-	DocID     string `json:"doc_id,omitempty"`
+	State              string `json:"state"`
+	ProjectID          string `json:"project_id,omitempty"`
+	DatasetID          string `json:"dataset_id,omitempty"`
+	SessionID          string `json:"session_id,omitempty"`
+	UserID             string `json:"user_id,omitempty"`
+	AgentID            string `json:"agent_id,omitempty"`
+	AgentKind          string `json:"agent_kind,omitempty"`
+	DocID              string `json:"doc_id,omitempty"`
+	DocTitle           string `json:"doc_title,omitempty"`
+	DocPreview         string `json:"doc_preview,omitempty"`
+	DocCategory        string `json:"doc_category,omitempty"`
+	Recalled           bool   `json:"recalled,omitempty"`
+	CrossAgentRecalled bool   `json:"cross_agent_recalled,omitempty"`
+	RecallCount        int    `json:"recall_count,omitempty"`
+	RecallAgentID      string `json:"recall_agent_id,omitempty"`
+	RecallAgentKind    string `json:"recall_agent_kind,omitempty"`
+	RecallQuery        string `json:"recall_query,omitempty"`
 }
 
 func (s *Server) firstMemory(w http.ResponseWriter, r *http.Request) {
@@ -375,12 +385,13 @@ func (p *firstMemoryProgress) read(ctx context.Context, tx *sql.Tx, since time.T
 	// The claim index narrows each status to the onboarding time window. Use
 	// admission time, not the host-supplied event timestamp or the last retry.
 	var created string
-	err := tx.QueryRowContext(ctx, `SELECT project.id,project.dataset_id,m.session_id,m.user_id,m.agent_id,`+captureAdmissionAt+`
+	err := tx.QueryRowContext(ctx, `SELECT project.id,project.dataset_id,m.session_id,m.user_id,m.agent_id,coalesce(a.kind,''),`+captureAdmissionAt+`
 		FROM messages m JOIN projects project ON project.id=m.project_id AND project.dataset_id=m.dataset_id
+		LEFT JOIN agents a ON a.id=m.agent_id
 		WHERE `+onboardingQA+` AND project.kind='project' AND project.status='active' AND project.is_protected=0
 		AND m.capture_phase<>'cancelled_project_removed' AND memlane_v30_sort(`+captureAdmissionAt+`)<=?
 		ORDER BY memlane_v30_sort(`+captureAdmissionAt+`) DESC,m.row_id LIMIT 1`, -since.UnixNano()).
-		Scan(&p.ProjectID, &p.DatasetID, &p.SessionID, &p.UserID, &p.AgentID, &created)
+		Scan(&p.ProjectID, &p.DatasetID, &p.SessionID, &p.UserID, &p.AgentID, &p.AgentKind, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		p.State = "waiting_session"
 		return nil
@@ -395,6 +406,9 @@ func (p *firstMemoryProgress) read(ctx context.Context, tx *sql.Tx, since time.T
 	err = p.readFirstLesson(ctx, tx, since)
 	if err == nil {
 		p.State = "ready"
+		if err := p.readRecallStatus(ctx, tx, since); err != nil {
+			return err
+		}
 		return nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -417,7 +431,8 @@ func (p *firstMemoryProgress) read(ctx context.Context, tx *sql.Tx, since time.T
 }
 
 func (p *firstMemoryProgress) readFirstLesson(ctx context.Context, tx *sql.Tx, since time.Time) error {
-	return tx.QueryRowContext(ctx, `SELECT project.id,d.dataset_id,d.session_id,qa.user_id,qa.agent_id,d.id
+	var body string
+	err := tx.QueryRowContext(ctx, `SELECT project.id,d.dataset_id,d.session_id,qa.user_id,qa.agent_id,coalesce(a.kind,''),d.id,d.title,d.content,d.category
 	FROM projects project JOIN memories d ON d.dataset_id=project.dataset_id
 	JOIN messages qa ON qa.row_id=(
 		SELECT m.row_id FROM messages m WHERE `+onboardingQA+`
@@ -428,6 +443,7 @@ func (p *firstMemoryProgress) readFirstLesson(ctx context.Context, tx *sql.Tx, s
 		AND (json_array_length(d.source_message_ids_json)=0 OR EXISTS (
 			SELECT 1 FROM json_each(d.source_message_ids_json) WHERE value=m.entry_id))
 		ORDER BY m.row_id LIMIT 1)
+	LEFT JOIN agents a ON a.id=qa.agent_id
 	WHERE project.kind='project' AND project.status='active' AND project.is_protected=0
 	AND d.kind IN ('memory','direct') AND d.lifecycle_state IN ('active','stale')
 	AND memlane_v30_sort(d.created_at)<=?1 AND d.session_id<>''
@@ -435,5 +451,81 @@ func (p *firstMemoryProgress) readFirstLesson(ctx context.Context, tx *sql.Tx, s
 		AND other.kind IN ('capture_qa','capture_trace') AND other.agent_id<>'' AND other.user_id<>''
 		AND (other.agent_id<>qa.agent_id OR other.user_id<>qa.user_id))
 	ORDER BY memlane_v30_sort(d.created_at) DESC,d.id LIMIT 1`, -since.UnixNano()).
-		Scan(&p.ProjectID, &p.DatasetID, &p.SessionID, &p.UserID, &p.AgentID, &p.DocID)
+		Scan(&p.ProjectID, &p.DatasetID, &p.SessionID, &p.UserID, &p.AgentID, &p.AgentKind, &p.DocID, &p.DocTitle, &body, &p.DocCategory)
+	if err != nil {
+		return err
+	}
+	p.DocPreview = compactFirstMemoryPreview(body)
+	return nil
+}
+
+func compactFirstMemoryPreview(raw string) string {
+	clean := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if clean == "" {
+		return ""
+	}
+	var lines []string
+	for _, line := range strings.Split(clean, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			lines = append(lines, t)
+			if len(lines) >= 2 {
+				break
+			}
+		}
+	}
+	joined := strings.Join(lines, " ")
+	runes := []rune(joined)
+	if len(runes) > 140 {
+		return string(runes[:140]) + "…"
+	}
+	return joined
+}
+
+func (p *firstMemoryProgress) readRecallStatus(ctx context.Context, tx *sql.Tx, since time.Time) error {
+	if p.DocID == "" || p.DatasetID == "" {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT e.subject_id,coalesce(a.kind,''),coalesce(json_extract(e.payload_json,'$.queries[0]'),'')
+		FROM ops_records e LEFT JOIN agents a ON a.id=e.subject_id
+		WHERE e.kind='recall_event' AND memlane_v30_sort(e.created_at)<=?1
+		AND EXISTS (
+			SELECT 1 FROM json_each(coalesce(json_extract(e.payload_json,'$.hits'),'[]')) h
+			WHERE json_extract(h.value,'$.document_id')=?2
+			AND memlane_catalog_identity(coalesce(json_extract(h.value,'$.dataset_id'),''))=memlane_catalog_identity(?3)
+		)
+		ORDER BY e.created_at DESC,e.subject_id,e.ref_id`, -since.UnixNano(), p.DocID, p.DatasetID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var agentID, agentKind, query string
+		if err := rows.Scan(&agentID, &agentKind, &query); err != nil {
+			return err
+		}
+		p.RecallCount++
+		p.Recalled = true
+		isCross := isCrossAgentRecall(p.AgentID, p.AgentKind, agentID, agentKind)
+		if isCross && !p.CrossAgentRecalled {
+			p.CrossAgentRecalled = true
+			p.RecallAgentID = agentID
+			p.RecallAgentKind = agentKind
+			p.RecallQuery = query
+		} else if p.RecallAgentID == "" {
+			p.RecallAgentID = agentID
+			p.RecallAgentKind = agentKind
+			p.RecallQuery = query
+		}
+	}
+	return rows.Err()
+}
+
+func isCrossAgentRecall(sourceAgentID, sourceKind, recallAgentID, recallKind string) bool {
+	if recallAgentID == "" {
+		return false
+	}
+	if sourceKind != "" && recallKind != "" {
+		return sourceKind != recallKind
+	}
+	return sourceAgentID != "" && recallAgentID != sourceAgentID
 }

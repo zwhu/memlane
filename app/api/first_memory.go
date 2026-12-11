@@ -7,15 +7,26 @@ import (
 	"time"
 )
 
-// FirstMemoryProgress identifies the captured session and, when published, its first readable memory.
+// FirstMemoryProgress identifies the captured session and, when published, its first readable memory
+// along with optional recall telemetry for the onboarding "try it" live monitor.
 type FirstMemoryProgress struct {
-	State     string `json:"state"`
-	ProjectID string `json:"project_id,omitempty"`
-	DatasetID string `json:"dataset_id,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	UserID    string `json:"user_id,omitempty"`
-	AgentID   string `json:"agent_id,omitempty"`
-	DocID     string `json:"doc_id,omitempty"`
+	State              string `json:"state"`
+	ProjectID          string `json:"project_id,omitempty"`
+	DatasetID          string `json:"dataset_id,omitempty"`
+	SessionID          string `json:"session_id,omitempty"`
+	UserID             string `json:"user_id,omitempty"`
+	AgentID            string `json:"agent_id,omitempty"`
+	AgentKind          string `json:"agent_kind,omitempty"`
+	DocID              string `json:"doc_id,omitempty"`
+	DocTitle           string `json:"doc_title,omitempty"`
+	DocPreview         string `json:"doc_preview,omitempty"`
+	DocCategory        string `json:"doc_category,omitempty"`
+	Recalled           bool   `json:"recalled,omitempty"`
+	CrossAgentRecalled bool   `json:"cross_agent_recalled,omitempty"`
+	RecallCount        int    `json:"recall_count,omitempty"`
+	RecallAgentID      string `json:"recall_agent_id,omitempty"`
+	RecallAgentKind    string `json:"recall_agent_kind,omitempty"`
+	RecallQuery        string `json:"recall_query,omitempty"`
 }
 
 func (c *Client) FirstMemoryProgress(ctx context.Context, since time.Time) (FirstMemoryProgress, error) {

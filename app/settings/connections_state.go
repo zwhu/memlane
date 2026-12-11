@@ -280,7 +280,7 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 	}
 	s.Loading, s.NextReceiptCheck = true, time.Now().Add(10*time.Second)
 	s.Request++
-	req, setupOnly := s.Request, a.config.GenerationSetupOnly
+	req, setupOnly, fetchConnections := s.Request, a.config.GenerationSetupOnly, !a.config.GenerationSetupOnly || a.initialSetup
 	var conns ConnectionsDirectory
 	var gen GenerationDirectory
 	var connErr, genErr error
@@ -292,7 +292,7 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 				go func() { defer wg.Done(); *dst = fn() }()
 			}
 		}
-		run(!setupOnly, &connErr, func() error { return apiCl.ControlConnections(ctx, true, &conns) })
+		run(fetchConnections, &connErr, func() error { return apiCl.ControlConnections(ctx, true, &conns) })
 		run(includeGeneration, &genErr, func() error { return apiCl.ControlGeneration(ctx, &gen) })
 		wg.Wait()
 		return nil
@@ -305,7 +305,7 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 			return
 		}
 		if clientErr != nil {
-			if !setupOnly {
+			if fetchConnections {
 				connErr = clientErr
 			}
 			if includeGeneration {
@@ -324,7 +324,7 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 		}
 		if connErr != nil {
 			a.captureReadFailed()
-		} else if !setupOnly {
+		} else if fetchConnections {
 			s.Connections, s.ConnectionsLoaded, s.Loaded = conns, true, true
 		}
 	})

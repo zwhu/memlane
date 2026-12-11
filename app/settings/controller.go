@@ -41,6 +41,9 @@ type Host struct {
 	ChooseProjectFolder     func() (string, error)
 	OpenExternalURL         func(string) error
 	RenderVersionUpdate     func(*ui.Context)
+	OnboardingExited        func(triggerCoach bool)
+	ReplayCoachMarks        func()
+	TotalKnowledgeCount     func() int
 }
 
 // Controller owns the settings and first-install state for one desktop window.
@@ -57,6 +60,9 @@ type Controller struct {
 	onboarding         onboardingState
 	firstMemory        firstMemoryGuide
 	setupDeferredMode  bool
+	starterHidden      bool
+	coachMarksDone     bool
+	sawOnboarding      bool
 	integrations       IntegrationState
 	access             ProjectAccessState
 	commonAccessScroll ui.ScrollState
@@ -75,10 +81,18 @@ func New(c Config, err error, host Host) *Controller {
 	}
 	if err != nil {
 		a.initialSetup = c.ConfigFile == "" || (c.FirstInstallDefault && errors.Is(err, os.ErrNotExist))
+		a.sawOnboarding = a.initialSetup
 	} else if c.FirstInstall != nil {
 		complete, _ := bootstrap.FirstInitializationComplete(c.ConfigFile)
 		a.initialSetup = !complete
+		a.sawOnboarding = a.initialSetup
 		a.restoreFirstMemoryGuide()
+		if hidden, hErr := bootstrap.StarterChecklistHidden(c.ConfigFile); hErr == nil {
+			a.starterHidden = hidden
+		}
+		if done, cErr := bootstrap.CoachMarksDone(c.ConfigFile); cErr == nil {
+			a.coachMarksDone = done
+		}
 		if !complete {
 			if deferred, deferErr := bootstrap.FirstSetupDeferred(c.ConfigFile); deferErr == nil && deferred {
 				a.initialSetup, a.setupDeferredMode = false, true
@@ -117,7 +131,7 @@ func (a *Controller) ViewCommonPermissions(c *ui.Context) { a.commonDatasetSetti
 func (a *Controller) ViewDeferredBanner(*ui.Context)      {}
 func (a *Controller) ViewRuntimeAlerts(*ui.Context)       {}
 func (a *Controller) ViewDeferredToast(*ui.Context, bool) {}
-func (a *Controller) OnboardingShortcuts(*ui.Context)     {}
+func (a *Controller) OnboardingShortcuts(c *ui.Context)   { a.onboardingShortcuts(c) }
 func (a *Controller) ViewFirstGeneration(c *ui.Context)   { a.generationSetupPage(c) }
 func (a *Controller) RefreshServiceMonitor()              { a.PollServiceMonitor(true) }
 func (a *Controller) EnableServicePolling(enabled bool)   { a.monitor.PollEnabled = enabled }

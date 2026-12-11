@@ -55,6 +55,7 @@ func (a *App) overviewNavigation(c *ui.Context) {
 			ui.Box(c.Key("sidebar-nav-bg")).Size(0, 0).Shrink(0).PassThrough().Children(func() {
 				ind = ui.Box(c.Key("sidebar-nav-indicator")).Margin(0, 0, 0, sp2).Width(sidebarW - 2*sp2).Height(rowHeight1).Radius(radius).Background(tok.AccentSoft).PassThrough()
 			})
+			var commonRect, profileRect, projectsRect ui.Rect
 			sb = ui.Sidebar(c.Key("main-sidebar"), &selected, func() {
 				themedEntry := func(wrapKey string, on bool, build func()) {
 					th := sidebarTheme
@@ -71,6 +72,11 @@ func (a *App) overviewNavigation(c *ui.Context) {
 							ico = solid
 						}
 						item := ui.SidebarItem(c.Key("nav-item-"+id), id, ico, label).Height(rowHeight1).Gap(sp2).Padding(0, sp2)
+						if id == "通用知识" {
+							commonRect = item.Bounds()
+						} else if id == "用户画像" {
+							profileRect = item.Bounds()
+						}
 						if on {
 							activeItem = item
 						}
@@ -81,7 +87,8 @@ func (a *App) overviewNavigation(c *ui.Context) {
 				navEntry("通用知识", "通用记忆", tok.SidebarCommon, tok.SolidCommon)
 				navEntry("用户画像", "用户画像", tok.SidebarProfile, tok.SolidProfile)
 
-				ui.Row(c).Padding(sp5, sp1, sp1, sp2).AlignItems(ui.Center).Gap(sp1).Children(func() {
+				ui.Box(c).Height(sp5).Shrink(0)
+				projHeader := ui.Row(c).Padding(0, sp1, sp1, sp2).AlignItems(ui.Center).Gap(sp1).Children(func() {
 					ui.Text(c, "项目").Font(fontUI).FontSize(fsCaption).FontWeight(550).TextColor(tok.Text3)
 					ui.Spacer(c)
 					allLabel := fmt.Sprintf("全部 %d", len(a.Config.Projects))
@@ -91,6 +98,7 @@ func (a *App) overviewNavigation(c *ui.Context) {
 					}).OnClick(a.openAllProjects)
 					a.projectAddMenu(c)
 				})
+				projectsRect = projHeader.Bounds()
 				labels := settings.ProjectLabels(a.Config.Projects)
 				for idx, proj := range a.Config.Projects {
 					if a.projectIsHidden(proj) {
@@ -106,6 +114,7 @@ func (a *App) overviewNavigation(c *ui.Context) {
 						item := ui.SidebarItem(c.Key("project-nav-"+p.ID), id, ico, middleProjectName(lbl)).
 							Label(lbl).Tooltip(p.Name+" · "+p.Path).MinHeight(rowHeight1).Height(rowHeight1).FillWidth().MinWidth(0).Gap(sp2).Padding(0, sp2)
 						a.projectVisibilityMenu(c, item, p)
+						projectsRect = coachRectUnion(projectsRect, item.Bounds())
 						if on {
 							activeItem = item
 						}
@@ -121,6 +130,8 @@ func (a *App) overviewNavigation(c *ui.Context) {
 				}
 				a.navigate(selected, 0)
 			})
+			a.coachTargets.CommonNav = coachRectUnion(commonRect, profileRect)
+			a.coachTargets.ProjectsSec = coachRectClamp(projectsRect, sb.Bounds())
 		})
 		active := activeItem
 		if selected == "设置" {
@@ -128,6 +139,8 @@ func (a *App) overviewNavigation(c *ui.Context) {
 		}
 		navSlide := ui.Animation{Spring: ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0}}
 		kitui.SyncSpringIndicator(c, ind, sb, active, &a.overviewState.LastNavIndY, kitui.SpringIndicatorOptions{ClipToHost: true, Animation: &navSlide})
+
+		a.sidebarStarterChecklist(c)
 
 		ui.Toolbar(c, func() {
 			on := a.page == "设置" && a.settingsOrigin == nil
@@ -154,6 +167,7 @@ func (a *App) overviewNavigation(c *ui.Context) {
 			overallDot, overallLabel := a.trayOverallServiceStatus()
 			svcBtn := ui.ButtonBase(c.Key("sidebar-service-status")).Role(ui.RoleButton).Label(overallLabel).Cursor(ui.CursorPointer).
 				Grow(1).MinWidth(0).Height(28).Padding(0, 4).Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Justify(ui.Start).Gap(sp2)
+			a.coachTargets.ServiceStatus = svcBtn.Bounds()
 			btnHovered, btnFocused := svcBtn.Hovered(), svcBtn.Focused()
 			svcBtn.Background(kitui.HoverColor(svcBtn, "svc-foot-bg", ui.Transparent, tok.Hover)).Children(func() {
 				kitui.StatusDot(c, &tok.Tokens, overallDot)

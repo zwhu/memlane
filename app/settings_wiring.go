@@ -51,6 +51,18 @@ func (a *App) settingsHost() settings.Host {
 			return errors.New("无法打开链接")
 		},
 		RenderVersionUpdate: a.versionUpdateSettings,
+		OnboardingExited: func(triggerCoach bool) {
+			if triggerCoach {
+				a.startCoachMarks()
+			}
+		},
+		ReplayCoachMarks: func() {
+			a.navigate("总览", 0)
+			a.startCoachMarks()
+		},
+		TotalKnowledgeCount: func() int {
+			return max(a.overviewState.V2TotalKnowledge, len(a.overviewState.Snapshot.Knowledge))
+		},
 	}
 }
 

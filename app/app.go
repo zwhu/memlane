@@ -120,6 +120,8 @@ type App struct {
 	authEpoch               uint64
 	monitor                 *settings.ServiceMonitorState
 	servicePopover          servicePopoverState
+	coachIndex              int
+	coachTargets            coachMarkTargets
 	trayPoll                *trayBackgroundPoller
 	foregroundPoll          *foregroundPoller
 	foregroundSilent        atomic.Bool
@@ -143,7 +145,7 @@ type v4MDKey struct {
 
 func New(c Config, err error) *App {
 	ensureAppLanguage()
-	a := &App{Config: c, Client: Client{Config: c}, page: "总览", kind: "知识"}
+	a := &App{Config: c, Client: Client{Config: c}, page: "总览", kind: "知识", coachIndex: -1}
 	// Cold-start entrance motion is armed atomically once overviewBootstrap
 	// delivers the real snapshot (~40-90ms), preventing un-animated flash or double play.
 	if c.GenerationSetupOnly {
