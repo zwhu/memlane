@@ -3,6 +3,7 @@ package native
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -548,5 +549,106 @@ func TestStrictHookRelevanceSmallCorpusChineseIDFCollapse(t *testing.T) {
 	must(t, err)
 	if len(out.Hits) == 0 || out.Hits[0].DocumentID != memID {
 		t.Fatalf("small-corpus Chinese L1 query failed (IDF collapse): want %s at rank 1, got %+v", memID, out.Hits)
+	}
+}
+
+func TestHistoricalArchiveOnlyQASearchAndGetItem(t *testing.T) {
+	e, db := openV30Test(t, nil)
+	ctx := t.Context()
+
+	seedImportedRow := func(entryID, sessionID, userID, auxKind, origin, question, answer string, indexFTS bool) int64 {
+		t.Helper()
+		payload, err := marshalJSON(map[string]any{
+			"content": map[string]any{
+				"question":   question,
+				"answer":     answer,
+				"session_id": sessionID,
+				"agent_id":   "codex",
+			},
+			"source_meta": map[string]any{
+				"session_id":   sessionID,
+				"context_date": "2026-12-02",
+			},
+		})
+		must(t, err)
+		metaMap := map[string]any{
+			"message_id":   "msg-" + sessionID,
+			"content_hash": contentHash(payload),
+		}
+		if origin != "" {
+			metaMap["capture_origin"] = origin
+		}
+		metaJSON, err := marshalJSON(metaMap)
+		must(t, err)
+
+		var rowID int64
+		tx, err := db.BeginTx(ctx, nil)
+		must(t, err)
+		err = tx.QueryRowContext(ctx, `INSERT INTO messages(
+			entry_id,capture_key,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,
+			kind,delivery_purpose,archive_state,auxiliary_kind,capture_phase,extract_phase,
+			payload_json,meta_json,event_at,updated_at
+		) VALUES(?,?,?,'d','d',?,'codex',?,'capture_qa','archive_only','available',?,'saved','not_required',?,?,'2026-12-02T10:00:00Z','2026-12-02T10:00:00Z')
+		RETURNING row_id`,
+			entryID, "ck-"+sessionID, "idem-"+sessionID, sessionID, userID, auxKind, payload, metaJSON,
+		).Scan(&rowID)
+		must(t, err)
+		if indexFTS {
+			must(t, engine.InsertQASearchChunksTx(ctx, tx, "d", rowID, question, answer, "2026-12-02T10:00:00.000000000Z"))
+		}
+		must(t, tx.Commit())
+		return rowID
+	}
+
+	// 1. Top-level historical archive_only QA + btw historical archive_only QA (indexed).
+	seedImportedRow("lh_top00000000000000000000000001", "sess-top", "local_history", "", engine.CaptureOriginHistoryImport,
+		"How did we configure ZstdArchiveWindowBudget in the historical rollout?",
+		"We set ZstdArchiveWindowBudget to 64 MiB for streaming replay.", true)
+	seedImportedRow("lh_btw00000000000000000000000002", "sess-btw", "local_history", "", engine.CaptureOriginHistoryImport,
+		"Quick /btw check on ZstdArchiveWindowBudget side effect?",
+		"Side chat confirmed ZstdArchiveWindowBudget leaves WAL untouched.", true)
+
+	// 2. Auxiliary codex_title row (even if accidentally indexed, search & GetItem must exclude auxiliary_kind<>'').
+	seedImportedRow("lh_aux00000000000000000000000003", "sess-aux", "local_history", "codex_title", engine.CaptureOriginHistoryImport,
+		"Generate title for ZstdArchiveWindowBudget",
+		"ZstdArchiveWindowBudget title", true)
+
+	// 3. Non-btw subagent row (entry_id='', 0 search_chunks).
+	seedImportedRow("", "sess-subagent", "local_history", "", engine.CaptureOriginHistoryImport,
+		"Subagent worker internal ZstdArchiveWindowBudget scratch",
+		"Worker scratchpad output", false)
+
+	// Search with empty UserID (standard desktop / hook scope) AND with non-empty UUID UserID (MCP agent with PrincipalID).
+	for _, scope := range []engine.Scope{
+		{DatasetID: "d", UserID: ""},
+		{DatasetID: "d", UserID: "550e8400-e29b-41d4-a716-446655440000"},
+	} {
+		res, err := e.Search(ctx, engine.SearchRequest{
+			Scopes: []engine.Scope{scope},
+			Query:  "ZstdArchiveWindowBudget",
+			Mode:   engine.SearchModeChunks,
+			Limit:  10,
+		})
+		must(t, err)
+		var gotIDs []string
+		for _, h := range res.Hits {
+			gotIDs = append(gotIDs, h.DocumentID)
+			if h.SourceType != engine.SearchSourceRawQA {
+				t.Fatalf("scope %+v hit %s SourceType = %q, want %q", scope, h.DocumentID, h.SourceType, engine.SearchSourceRawQA)
+			}
+		}
+		if len(gotIDs) != 2 || !slices.Contains(gotIDs, "rawqa:lh_top00000000000000000000000001") || !slices.Contains(gotIDs, "rawqa:lh_btw00000000000000000000000002") {
+			t.Fatalf("scope %+v got hits %v, want top-level + btw historical QAs only", scope, gotIDs)
+		}
+
+		item, err := e.GetItem(ctx, scope, "rawqa:lh_top00000000000000000000000001")
+		must(t, err)
+		if !strings.Contains(item.Content, "64 MiB") || item.Metadata["session_id"] != "sess-top" {
+			t.Fatalf("GetItem(%+v) = %+v", scope, item)
+		}
+
+		if _, err := e.GetItem(ctx, scope, "rawqa:lh_aux00000000000000000000000003"); !errors.Is(err, engine.ErrNotFound) {
+			t.Fatalf("expected auxiliary codex_title QA to be excluded from GetItem, got err=%v", err)
+		}
 	}
 }

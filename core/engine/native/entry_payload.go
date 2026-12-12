@@ -4,19 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
-)
 
-var (
-	sessionRequest      = regexp.MustCompile(`(?is)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
-	sessionIgnoredBlock = []*regexp.Regexp{
-		regexp.MustCompile(`(?is)<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>`),
-		regexp.MustCompile(`(?is)<ADDITIONAL_METADATA>.*$`),
-		regexp.MustCompile(`(?is)<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>`),
-		regexp.MustCompile(`(?is)<USER_SETTINGS_CHANGE>.*$`),
-		regexp.MustCompile(`(?i)</?USER_REQUEST>`),
-	}
+	"github.com/zwhu/memlane/core/engine"
 )
 
 func truncateRunes(text string, limit int) (string, bool) {
@@ -29,18 +19,10 @@ func truncateRunes(text string, limit int) (string, bool) {
 	return text, false
 }
 func cleanSessionLabel(raw string) string {
-	text := strings.TrimSpace(raw)
-	if m := sessionRequest.FindStringSubmatch(text); len(m) == 2 {
-		text = m[1]
-	}
-	for _, pattern := range sessionIgnoredBlock {
-		text = pattern.ReplaceAllString(text, "")
-	}
-	label, _ := truncateRunes(strings.TrimSpace(text), 120)
-	return label
+	return engine.CleanQATitle(raw)
 }
 func formatQA(entry map[string]any) string {
-	return "## Question\n\n" + field(entry, "question") + "\n\n## Answer\n\n" + field(entry, "answer")
+	return engine.FormatQABody(field(entry, "question"), field(entry, "answer"))
 }
 
 func parseEntryPayload(kind RawEntryKind, payload string) (map[string]any, error) {

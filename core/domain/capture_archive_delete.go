@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+
+	"github.com/zwhu/memlane/core/engine"
 )
 
 type CaptureArchiveScope struct {
@@ -39,9 +41,21 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
 		var existing, delivered, alternativeOwner bool
 		if err := tx.QueryRowContext(ctx, `SELECT count(*)>0,
-			coalesce(max(entry_id<>'' OR capture_phase IN ('claimed','failed','historical_unknown')
-				OR native_idem_key<>'' AND capture_phase='saved' AND delivery_purpose<>'archive_only'
-				OR archive_state<>'available'),0),
+			coalesce(max(
+				(coalesce(json_extract(meta_json,'$.capture_origin'),'')<>'history_import' AND (
+					entry_id<>'' OR native_idem_key<>'' AND capture_phase='saved' AND delivery_purpose<>'archive_only'
+				))
+				OR (coalesce(json_extract(meta_json,'$.capture_origin'),'')='history_import' AND (
+					delivery_purpose<>'archive_only' OR extract_phase<>'not_required'
+					OR (entry_id<>'' AND EXISTS(
+						SELECT 1 FROM memories mem
+						WHERE mem.dataset_id=messages.dataset_id AND mem.lifecycle_state<>'deleted'
+						  AND EXISTS(SELECT 1 FROM json_each(mem.source_message_ids_json) je WHERE je.value=messages.entry_id)
+					))
+				))
+				OR capture_phase IN ('claimed','failed','historical_unknown')
+				OR archive_state<>'available'
+			),0),
 			coalesce(max(coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),json_extract(payload_json,'$.engine_user_id'),'')<>''),0)
 			FROM messages WHERE `+unifiedArchiveScope+` AND archive_state NOT IN ('','deleted')`, a.args()...).
 			Scan(&existing, &delivered, &alternativeOwner); err != nil {
@@ -62,10 +76,27 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 				state = "needs_review"
 			}
 		}
-		datasets, err := queryStrings(ctx, tx, `SELECT DISTINCT dataset_id FROM messages WHERE `+unifiedArchiveScope+
-			` AND archive_state NOT IN ('','deleted')`, a.args()...)
-		if err != nil {
+		rowsByDataset := make(map[string][]int64)
+		var datasets []string
+		if err := queryEach(ctx, tx, func(row scanner) error {
+			var ds string
+			var rowID int64
+			if scanErr := row.Scan(&ds, &rowID); scanErr != nil {
+				return scanErr
+			}
+			if _, seen := rowsByDataset[ds]; !seen {
+				datasets = append(datasets, ds)
+			}
+			rowsByDataset[ds] = append(rowsByDataset[ds], rowID)
+			return nil
+		}, `SELECT dataset_id,row_id FROM messages WHERE `+unifiedArchiveScope+
+			` AND archive_state<>'' ORDER BY row_id`, a.args()...); err != nil {
 			return err
+		}
+		for _, dataset := range datasets {
+			if err := engine.DeleteQASearchChunksTx(ctx, tx, dataset, rowsByDataset[dataset]); err != nil {
+				return err
+			}
 		}
 		args := append([]any{state, NowUTCMicro()}, a.args()...)
 		if err := execSQL(ctx, tx, `UPDATE messages SET archive_state='deleted',payload_json='{}',updated_at=?2,
@@ -79,6 +110,11 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 		}
 		for _, dataset := range datasets {
 			if err := RecomputeSessionSummaryTx(ctx, tx, dataset, a.SessionID); err != nil {
+				return err
+			}
+			if err := execSQL(ctx, tx, `UPDATE sessions SET cache_cleanup_state=?
+				WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?`,
+				state, dataset, a.SessionID, a.AgentID, a.UserID); err != nil {
 				return err
 			}
 		}
@@ -112,6 +148,7 @@ func (s *Store) QueueArchivedQA(ctx context.Context, project string, a CaptureAr
 			var eligible, deferred bool
 			stamp := NowUTCMicro()
 			if err := tx.QueryRowContext(ctx, `SELECT length(cast(payload_json AS BLOB)),delivery_purpose='archive_only' AND auxiliary_kind=''
+				AND coalesce(json_extract(meta_json,'$.capture_origin'),'')<>'history_import'
 				AND coalesce(json_extract(meta_json,'$.manual_requested_at'),'')='' AND entry_id='',
 				`+unifiedArchiveDeferredQA+`
 				FROM messages WHERE `+unifiedArchiveScope+` AND row_id=? AND project_id=? AND archive_state='available' AND kind='capture_qa'`,
@@ -185,7 +222,7 @@ func (s *UnifiedStore) ReadArchivedSessionPage(ctx context.Context, scope Captur
 
 func ReadArchivedSessionPage(ctx context.Context, db sqlReader, scope CaptureArchiveScope, kind string, upper int64, limit, offset int) ([]ArchivedSessionMessage, error) {
 	return queryOptionalList(ctx, db, `SELECT `+unifiedArchiveMessageID+`,CAST(row_id AS TEXT),coalesce(entry_id,''),`+unifiedArchiveBody+`,
-		CASE WHEN kind<>'capture_qa' OR auxiliary_kind<>'' THEN ''
+		CASE WHEN kind<>'capture_qa' OR auxiliary_kind<>'' OR coalesce(json_extract(meta_json,'$.capture_origin'),'')='history_import' THEN ''
 			WHEN coalesce(json_extract(meta_json,'$.manual_requested_at'),'')<>'' THEN
 				CASE WHEN extract_phase IN ('awaiting_capture','debouncing','queued','retry_backoff','claimed','dispatched','engine_waiting','engine_started') THEN 'queued' ELSE '' END
 			WHEN delivery_purpose='archive_only' OR `+unifiedArchiveDeferredQA+` THEN 'available' ELSE '' END,auxiliary_kind`+unifiedArchiveRows+

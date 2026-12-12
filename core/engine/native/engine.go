@@ -385,7 +385,7 @@ func readItem(ctx context.Context, db sqliteutil.RowQueryer, scope engine.Scope,
 		var payload, session string
 		item := engine.Item{ID: id, DatasetID: scope.DatasetID, Kind: "raw_doc", MimeType: "text/markdown"}
 		err := db.QueryRowContext(ctx, `SELECT `+messageContentSQL+`,session_id,event_at,`+messageHashSQL+`
- FROM messages WHERE dataset_id=? AND kind='capture_qa' AND archive_state='available' AND entry_id=? AND `+scopedMessageUserSQL, scope.DatasetID, entry, scope.UserID, scope.UserID).Scan(&payload, &session, &item.CreatedAt, &item.ContentHash)
+ FROM messages WHERE dataset_id=? AND kind='capture_qa' AND archive_state='available' AND auxiliary_kind='' AND entry_id=? AND (`+scopedMessageUserSQL+` OR coalesce(json_extract(meta_json,'$.capture_origin'),'')='history_import')`, scope.DatasetID, entry, scope.UserID, scope.UserID).Scan(&payload, &session, &item.CreatedAt, &item.ContentHash)
 		if isMissing(err) {
 			return item, engine.ErrNotFound
 		}
@@ -554,7 +554,7 @@ func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) 
 
 	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		if entry, ok := strings.CutPrefix(id, RawQADocPrefix); ok {
-			row, err := sqliteutil.Value[int64](ctx, tx, "SELECT row_id FROM messages WHERE dataset_id=? AND entry_id=? AND kind='capture_qa' AND archive_state='available' AND "+scopedMessageUserSQL, scope.DatasetID, entry, scope.UserID, scope.UserID)
+			row, err := sqliteutil.Value[int64](ctx, tx, "SELECT row_id FROM messages WHERE dataset_id=? AND entry_id=? AND kind='capture_qa' AND archive_state='available' AND ("+scopedMessageUserSQL+" OR coalesce(json_extract(meta_json,'$.capture_origin'),'')='history_import')", scope.DatasetID, entry, scope.UserID, scope.UserID)
 			if isMissing(err) {
 				return engine.ErrNotFound
 			}
