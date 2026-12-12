@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+
+	"github.com/zwhu/memlane/core/wire"
 )
 
 const (
@@ -130,4 +132,13 @@ func (c *Client) ControlKnowledgeRecalls(ctx context.Context, datasetID, documen
 }
 func (c *Client) ControlRecallEvents(ctx context.Context, limit int, out any) error {
 	return c.RequestWithHeaders(ctx, http.MethodGet, "/api/knowledge/recall-events?limit="+strconv.Itoa(min(100, limit)), nil, nil, out, 0)
+}
+func (c *Client) ScanHistoryImports(ctx context.Context, req wire.HistoryImportScanRequest) (wire.HistoryImportScanResponse, error) {
+	return DoWithLimit[wire.HistoryImportScanResponse](ctx, c, http.MethodPost, "/api/history-imports/scan", req, SessionHistoryLimitBytes)
+}
+func (c *Client) RunHistoryImport(ctx context.Context, req wire.HistoryImportRunRequest) (wire.HistoryImportRunResponse, error) {
+	return DoWithLimit[wire.HistoryImportRunResponse](ctx, c, http.MethodPost, "/api/history-imports", req, SessionHistoryLimitBytes)
+}
+func (c *Client) GetHistoryImportStatus(ctx context.Context, projectID string) (wire.HistoryImportStatusResponse, error) {
+	return DoWithLimit[wire.HistoryImportStatusResponse](ctx, c, http.MethodGet, controlQueryPath("/api/history-imports/status", "project_id", projectID), nil, SessionHistoryLimitBytes)
 }

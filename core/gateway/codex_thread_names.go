@@ -19,13 +19,39 @@ type codexThreadKey struct {
 	ID      string
 }
 
-func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, search string) map[codexThreadKey]string {
+func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, search string, disc ...agents.DiscoveryOptions) map[codexThreadKey]string {
 	names := make(map[codexThreadKey]string)
 	if len(ids) == 0 && search == "" {
 		return names
 	}
 	profiles, err := domain.CodexTitleProfiles(ctx, db)
-	if err != nil || len(profiles) == 0 {
+	if err != nil {
+		return names
+	}
+	hasCodexAgent := false
+	for _, p := range profiles {
+		if p[0] == agents.HostCodex {
+			hasCodexAgent = true
+			break
+		}
+	}
+	if !hasCodexAgent && (len(ids[agents.HostCodex]) > 0 || (search != "" && len(disc) > 0 && (strings.TrimSpace(disc[0].Home) != "" || len(disc[0].RuntimeOverrides) > 0))) {
+		var d agents.DiscoveryOptions
+		if len(disc) > 0 {
+			d = disc[0]
+		}
+		if d.Home != "" && d.Environ == nil {
+			d.Environ = func(string) string { return "" }
+		}
+		defaultProfile := agents.ResolveHostRuntime(agents.HostCodex, d).ProfileDir
+		if defaultProfile == "" {
+			defaultProfile = agents.DefaultProfileDir(agents.HostCodex, d)
+		}
+		if defaultProfile != "" {
+			profiles = append(profiles, [2]string{agents.HostCodex, defaultProfile})
+		}
+	}
+	if len(profiles) == 0 {
 		return names
 	}
 	var projects map[string]string
@@ -71,7 +97,7 @@ func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, 
 	return names
 }
 
-func applyCodexThreadNames(ctx context.Context, db sqlRead, items []rawItem) {
+func applyCodexThreadNames(ctx context.Context, db sqlRead, items []rawItem, disc ...agents.DiscoveryOptions) {
 	var sessions []*rawItem
 	ids := map[string][]string{}
 	collect := func(item *rawItem) {
@@ -86,7 +112,7 @@ func applyCodexThreadNames(ctx context.Context, db sqlRead, items []rawItem) {
 			collect(&items[i].ChildrenPreview[j])
 		}
 	}
-	names := codexThreadNames(ctx, db, ids, "")
+	names := codexThreadNames(ctx, db, ids, "", disc...)
 	for _, item := range sessions {
 		key := codexThreadKey{domain.CatalogIdentityKey(item.DatasetID), item.AgentID, strings.TrimPrefix(item.SessionID, "codex_")}
 		if name := names[key]; name != "" {

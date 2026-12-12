@@ -381,6 +381,7 @@ func (s *Server) firstMemory(w http.ResponseWriter, r *http.Request) {
 }
 
 const onboardingQA = `m.kind='capture_qa' AND m.archive_state='available'
+AND coalesce(json_extract(m.meta_json,'$.capture_origin'),'')<>'history_import'
 AND m.auxiliary_kind='' AND coalesce(json_extract(m.meta_json,'$.archive_subagent_role'),'')=''
 AND coalesce(json_extract(m.meta_json,'$.archive_parent_id'),'')=''
 AND m.agent_id<>'' AND m.user_id<>'' AND m.session_id<>''`

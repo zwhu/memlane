@@ -168,6 +168,7 @@ type ProjectAccessState struct {
 	PermissionSaved                                  map[string]time.Time
 	SavingAccess, AccessErrors                       map[string]string
 	Queues                                           map[string]*ProjectQueueState
+	HistoryImports                                   map[string]*ProjectHistoryImportState
 }
 
 func (a *Controller) accessClient() (ProjectControlClient, bool) {

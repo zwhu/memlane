@@ -1,0 +1,282 @@
+package settings
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/core/wire"
+	kitui "github.com/zwhu/memlane/kit/ui"
+)
+
+// ProjectHistoryImportState tracks explicit two-step historical transcript scan
+// and archive-only import state for one project in the Project「管理」tab.
+type ProjectHistoryImportState struct {
+	ProjectID    string
+	DatasetID    string
+	RequestSeq   uint64
+	Scanning     bool
+	Importing    bool
+	ScanDone     bool
+	Preview      *wire.HistoryImportProjectPreview
+	LastRun      *wire.HistoryImportRunSummary
+	LastImported *wire.HistoryImportProjectResult
+	Error        string
+}
+
+func (a *Controller) projectHistoryImportState(p AccessProject) *ProjectHistoryImportState {
+	if a.access.HistoryImports == nil {
+		a.access.HistoryImports = make(map[string]*ProjectHistoryImportState)
+	}
+	st := a.access.HistoryImports[p.ID]
+	if st == nil || st.DatasetID != p.Dataset {
+		st = &ProjectHistoryImportState{
+			ProjectID: p.ID,
+			DatasetID: p.Dataset,
+		}
+		a.access.HistoryImports[p.ID] = st
+	}
+	return st
+}
+
+func formatHistoryImportError(err error, fallback string) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.IsConflict() {
+			return "已有历史会话导入任务正在执行，请稍后再试。"
+		}
+		if apiErr.IsUnauthorized() || apiErr.IsForbidden() {
+			return "本地管理连接凭据不可用，请检查服务状态后重试。"
+		}
+	}
+	return readableFailure(err.Error(), fallback)
+}
+
+func (a *Controller) scanProjectHistoryImport(p AccessProject) {
+	if p.ID == "" || p.Dataset == "" || p.IsProtected() || !a.canDispatch() {
+		return
+	}
+	control, ok := a.accessClient()
+	if !ok {
+		return
+	}
+	st := a.projectHistoryImportState(p)
+	if st.Scanning || st.Importing {
+		return
+	}
+	st.RequestSeq++
+	seq, projectID, datasetID := st.RequestSeq, p.ID, p.Dataset
+	st.Scanning = true
+	st.Error = ""
+
+	var scanResp wire.HistoryImportScanResponse
+	a.runControl(60*time.Second, control, func(ctx context.Context, apiCl *api.Client) error {
+		var err error
+		scanResp, err = apiCl.ScanHistoryImports(ctx, wire.HistoryImportScanRequest{ProjectID: projectID})
+		return err
+	}, func(err error) {
+		cur := a.access.HistoryImports[projectID]
+		if cur == nil || cur.DatasetID != datasetID || cur.RequestSeq != seq {
+			return
+		}
+		cur.Scanning = false
+		if !directoryHasExactProject(a.access.Directory.Projects, projectID, datasetID) {
+			delete(a.access.HistoryImports, projectID)
+			return
+		}
+		if err != nil {
+			cur.Error = formatHistoryImportError(err, "扫描本机历史会话失败，请稍后重试。")
+			return
+		}
+		cur.Error = ""
+		cur.ScanDone = true
+		preview := wire.HistoryImportProjectPreview{
+			ProjectID:   projectID,
+			ProjectName: p.Name,
+			DatasetID:   datasetID,
+		}
+		for _, item := range scanResp.MatchedProjects {
+			if item.ProjectID == projectID {
+				preview = item
+				break
+			}
+		}
+		cur.Preview = &preview
+	})
+}
+
+func (a *Controller) runProjectHistoryImport(p AccessProject) {
+	if p.ID == "" || p.Dataset == "" || p.IsProtected() || !a.canDispatch() {
+		return
+	}
+	control, ok := a.accessClient()
+	if !ok {
+		return
+	}
+	st := a.projectHistoryImportState(p)
+	if st.Scanning || st.Importing {
+		return
+	}
+	st.RequestSeq++
+	seq, projectID, datasetID := st.RequestSeq, p.ID, p.Dataset
+	st.Importing = true
+	st.Error = ""
+
+	var runResp wire.HistoryImportRunResponse
+	a.runControl(125*time.Second, control, func(ctx context.Context, apiCl *api.Client) error {
+		var err error
+		runResp, err = apiCl.RunHistoryImport(ctx, wire.HistoryImportRunRequest{
+			ProjectID: projectID,
+			Trigger:   "desktop_ui",
+		})
+		return err
+	}, func(err error) {
+		cur := a.access.HistoryImports[projectID]
+		if cur == nil || cur.DatasetID != datasetID || cur.RequestSeq != seq {
+			return
+		}
+		cur.Importing = false
+		if !directoryHasExactProject(a.access.Directory.Projects, projectID, datasetID) {
+			delete(a.access.HistoryImports, projectID)
+			return
+		}
+		if err != nil {
+			cur.Error = formatHistoryImportError(err, "导入历史会话失败，请稍后重试。")
+			return
+		}
+		cur.Error = ""
+		cur.ScanDone = false
+		cur.Preview = nil
+		runCopy := runResp.Run
+		cur.LastRun = &runCopy
+		var projRes *wire.HistoryImportProjectResult
+		for i := range runResp.Projects {
+			if runResp.Projects[i].ProjectID == projectID {
+				matched := runResp.Projects[i]
+				projRes = &matched
+				break
+			}
+		}
+		cur.LastImported = projRes
+		if a.host.InvalidateDataset != nil && datasetID != "" {
+			a.host.InvalidateDataset(datasetID)
+		}
+		a.RefreshProjectDirectory()
+	})
+}
+
+func formatHistoryPreviewSummary(preview wire.HistoryImportProjectPreview) string {
+	totalSessions := preview.NewSessions + preview.UpdatedSessions
+	if preview.NewQACount <= 0 && preview.NewTraceCount <= 0 {
+		return "未发现可导入的新增历史问答（已是最新）"
+	}
+	var parts []string
+	switch {
+	case preview.NewSessions > 0 && preview.UpdatedSessions > 0:
+		parts = append(parts, fmt.Sprintf("发现 %d 个会话（新增 %d · 增量 %d）", totalSessions, preview.NewSessions, preview.UpdatedSessions))
+	case preview.UpdatedSessions > 0:
+		parts = append(parts, fmt.Sprintf("发现 %d 个会话有增量记录", preview.UpdatedSessions))
+	default:
+		parts = append(parts, fmt.Sprintf("发现 %d 个可导入会话", max(1, totalSessions)))
+	}
+	parts = append(parts, fmt.Sprintf("共 %d 条问答", preview.NewQACount))
+	if preview.NewTraceCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d 条工具轨迹", preview.NewTraceCount))
+	}
+	return strings.Join(parts, "，")
+}
+
+func formatHistoryCompletedSummary(run wire.HistoryImportRunSummary, proj *wire.HistoryImportProjectResult) string {
+	sessions := run.SessionsTouched
+	qas := run.ImportedQACount
+	traces := run.ImportedTraceCount
+	if proj != nil {
+		sessions = proj.SessionsTouched
+		qas = proj.ImportedQACount
+		traces = proj.ImportedTraceCount
+	}
+	if qas <= 0 && traces <= 0 {
+		return "已完成核对，当前项目没有新增历史记录需要归档"
+	}
+	if traces > 0 {
+		return fmt.Sprintf("已归档 %d 个会话 · %d 条问答 · %d 条工具轨迹", max(1, sessions), qas, traces)
+	}
+	return fmt.Sprintf("已归档 %d 个会话 · %d 条问答", max(1, sessions), qas)
+}
+
+func (a *Controller) projectHistoryImportSection(c *ui.Context, p AccessProject) {
+	tok := a.tokens()
+	st := a.projectHistoryImportState(p)
+	_, hasControl := a.accessClient()
+
+	var statusText string
+	statusColor := tok.Text3
+	switch {
+	case st.Scanning:
+		statusText = "正在扫描本机历史会话…"
+	case st.Importing:
+		statusText = "正在归档会话原文并建立全文索引…"
+		statusColor = tok.Accent
+	case st.ScanDone && st.Preview != nil:
+		statusText = formatHistoryPreviewSummary(*st.Preview)
+		if st.Preview.NewQACount > 0 || st.Preview.NewTraceCount > 0 {
+			statusColor = tok.Text2
+		}
+	case st.LastRun != nil:
+		statusText = formatHistoryCompletedSummary(*st.LastRun, st.LastImported)
+		if st.LastRun.ImportedQACount > 0 || st.LastRun.ImportedTraceCount > 0 {
+			statusColor = tok.OK
+		}
+	}
+
+	var descExtra func()
+	if statusText != "" {
+		descExtra = func() {
+			kitui.Text(c, tok, statusText, kitui.RoleMeta).FontFeatures("tnum").TextColor(statusColor)
+		}
+	}
+
+	hasImportable := st.ScanDone && st.Preview != nil && (st.Preview.NewQACount > 0 || st.Preview.NewTraceCount > 0)
+
+	kitui.Group(c, tok, "历史对话导入", "", nil, func() {
+		kitui.Row(c, tok, kitui.RowOptions{
+			Key:       "project-history-import-row-" + p.ID,
+			Title:     "从本机 Agent 导入历史记录",
+			Desc:      "仅归档至本项目原始记录并支持全文搜索，不触发模型提炼",
+			DescExtra: descExtra,
+			Error:     st.Error,
+			Control: func() {
+				switch {
+				case st.Scanning:
+					kitui.SmallButton(c, tok, "扫描中…", nil, nil).Disabled(true)
+				case st.Importing:
+					kitui.SmallPrimaryButton(c, tok, "导入中…", nil).Disabled(true)
+				case hasImportable:
+					ui.Row(c).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
+						kitui.SmallButton(c, tok, "重新扫描", nil, func() {
+							a.scanProjectHistoryImport(p)
+						}).Disabled(!hasControl || a.access.Busy)
+						kitui.SmallPrimaryButton(c, tok, "导入归档", func() {
+							a.runProjectHistoryImport(p)
+						}).Disabled(!hasControl || a.access.Busy)
+					})
+				case st.ScanDone || st.LastRun != nil:
+					kitui.SmallButton(c, tok, "重新扫描", kitui.IconRefresh, func() {
+						a.scanProjectHistoryImport(p)
+					}).Disabled(!hasControl || a.access.Busy)
+				default:
+					kitui.SmallButton(c, tok, "扫描本机记录", kitui.IconRefresh, func() {
+						a.scanProjectHistoryImport(p)
+					}).Disabled(!hasControl || a.access.Busy)
+				}
+			},
+		})
+	})
+}

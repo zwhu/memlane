@@ -15,6 +15,8 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/recall"
+	"github.com/zwhu/memlane/core/hooks"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 const (
@@ -563,10 +565,26 @@ func (svc *DefaultArchiveService) loadAgentKinds(ctx context.Context) map[string
 	return out
 }
 
+func fallbackArchiveAgentKind(raw string) string {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	switch cleaned {
+	case "claude-code":
+		cleaned = agents.HostClaudeCode
+	case "trae-ide":
+		cleaned = agents.HostTraeIDE
+	case "agy":
+		cleaned = agents.HostAntigravity
+	}
+	if slices.Contains(agents.AllowedKinds(), cleaned) {
+		return cleaned
+	}
+	return hooks.CanonicalHost(raw)
+}
+
 func (tx archiveReadTx) response(ctx context.Context, project domain.Project, anchorType string, rows []archiveRow, lo, hi int, hasPrev, hasNext, reverse bool) (ReadArchiveResponse, error) {
 	messages := make([]ArchiveMessage, len(rows))
 	for i, r := range rows {
-		messages[i] = decodeArchiveMessage(r, lo <= i && i < hi, tx.traces, tx.agentKinds[r.agentID])
+		messages[i] = decodeArchiveMessage(r, lo <= i && i < hi, tx.traces, cmp.Or(tx.agentKinds[r.agentID], fallbackArchiveAgentKind(r.agentID)))
 	}
 	response := func(lo, hi int, truncated bool) ReadArchiveResponse {
 		resp := ReadArchiveResponse{

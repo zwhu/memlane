@@ -248,7 +248,7 @@ flowchart TD
 | `status` | 适用对象 | 写入时机与触发条件 | 典型 `error_code` | 排障语义与后续恢复动作 |
 | --- | --- | --- | --- | --- |
 | `running` | 水位 / 批次 | 开始解析或导入该源/批次时写入，`attempt_count` 递增，`payload_json.last_phase` 记录当前阶段 | `""` | 任务正在执行中；若守护进程异常退出导致重启后无对应内存活跃任务，`RecoverStaleHistoryImports` 自动将其收口为 `interrupted`。 |
-| `committed` | 水位 / 批次 | 源文件的有效轮次、`sessions` 汇总、FTS5 索引与新水位在同一 `WriteTx` 内全部原子提交成功（批次全部源文件无故障完成） | `""` | 正常完结态；下次扫描命中 `(FileSize, MtimeNS, HeadFingerprint)` 直接 O(1) 快跳。 |
+| `committed` / `succeeded` | 水位（`committed`）/ 批次（`succeeded`） | 源文件的有效轮次、`sessions` 汇总、FTS5 索引与新水位在同一 `WriteTx` 内全部原子提交成功（批次全部源文件无故障完成） | `""` | 正常完结态；下次扫描命中 `(FileSize, MtimeNS, HeadFingerprint)` 直接 O(1) 快跳。 |
 | `partial_failed` | 水位 / 批次 | 已成功提交有效轮次并推进水位，但文件内存在被跳过的损坏行、超限行或批次内部分源文件失败 | `malformed_jsonl_line` / `oversize_turn_skipped` / `privacy_filtered` / `partial_source_errors` | 有效数据已安全入库；可据 `error_code` 与 `payload_json` 中的诊断计数区分源格式瑕疵与局部文件读取失败。 |
 | `failed` | 水位 / 批次 | 在水位推进前发生不可恢复错误，事务回滚、原水位保持不前进 | `source_io_error` / `parse_header_invalid` / `sqlite_write_failed` | 本次未产生脏水位；修复文件权限或磁盘错误后重新执行导入即可从上一有效水位重试。 |
 | `rejected_conflict` | 水位 | 检测到源文件发生截断缩小（`size < resume_byte_offset`）或首/边界指纹失配（文件被重写而非追加） | `source_truncated` / `fingerprint_mismatch` | 记录冲突证据后触发 `ResetFromZero` 从偏移 `0` 归零重扫；重扫提交成功后更新为新的 `committed`（或 `partial_failed`）水位。 |
@@ -319,8 +319,8 @@ flowchart TD
 
 | 端点 | 方法与语义 | 核心请求参数 | 核心响应与行为契约 |
 | --- | --- | --- | --- |
-| `/api/history-imports/scan` | `POST` · 同步只读扫描预览（**零数据库写入**） | `project_id`（可选，限定单项目）、`agent_kinds`（可选，限定宿主列表） | 调用 `ScanSources` 发现本机源，经 `CanonicalWorkspacePath` + `ResolveGitWorktreeMainPath`（双向校验合法派生 Git Worktree 并映射回主仓路径，损坏或伪造 Worktree 一律 fail-closed）+ `MatchProjectByPath` 归属至活跃非保护项目，对比库内既有 `ops_records` 水位，返回 `matched_projects`（按项目与宿主拆分新增/增量会话数、预计新增问答与工具数、无变化快跳文件数）及 `unmatched_workspaces`（未关联路径、宿主列表与会话数）。 |
-| `/api/history-imports` | `POST` · 单飞导入执行 | `project_id`（可选，空表示全部活跃非保护项目）、`agent_kinds`（可选）、`include_tool_traces`（可选）、`discover_workspaces`（可选 `bool`） | 网关进程内单飞互斥保护（并发重入时拒绝或返回运行中状态）；逐源文件流式解析并按会话批次调用 `ImportHistoricalSessionBatch` 原子落库；当 `discover_workspaces = true` 时将磁盘真实存在的未关联工作区按 `source = 'host_history'` 登记至 `discovered_workspaces`；对每个发生写入的项目发布 `PublishEvent("session_updated", projectID, datasetID)` 驱动桌面端 SSE 实时刷新，并返回完整 `lh:run:<run_id>` 批次运行回执。 |
+| `/api/history-imports/scan` | `POST` · 同步只读扫描预览（**零数据库写入**） | `project_id`（可选，限定单项目）、`agent_kinds`（可选，限定宿主列表）、`include_tool_traces`（可选） | 调用 `ScanSources` 发现本机源，经 `CanonicalWorkspacePath` + `ResolveGitWorktreeMainPath`（双向校验合法派生 Git Worktree 并映射回主仓路径，损坏或伪造 Worktree 一律 fail-closed）+ `MatchProjectByPath` 归属至活跃非保护项目，对比库内既有 `ops_records` 水位，返回 `matched_projects`（按项目与宿主拆分新增/增量会话数、预计新增问答与工具数、无变化快跳文件数）及 `unmatched_workspaces`（未关联路径、宿主列表与会话数）。 |
+| `/api/history-imports` | `POST` · 单飞导入执行 | `project_id`（可选，空表示全部活跃非保护项目）、`agent_kinds`（可选）、`include_tool_traces`（可选）、`discover_workspaces`（可选 `bool`）、`trigger`（可选） | 网关进程内单飞互斥保护（并发重入时返回 `409`）；逐源文件流式解析并按会话批次调用 `ImportHistoricalSessionBatch` 原子落库；当 `discover_workspaces = true` 时将磁盘真实存在的未关联工作区按 `source = 'host_history'` 登记至 `discovered_workspaces`；对每个发生写入的项目发布 `PublishEvent("session_updated", projectID, datasetID)` 驱动桌面端 SSE 实时刷新，并返回完整 `lh:run:<run_id>` 批次运行回执。 |
 | `/api/history-imports/status` | `GET` · 运行态与最近回执查询 | `?project_id=<id>`（可选查询参数） | 返回当前正在执行的导入任务实时进度（若有），以及从 `ops_records`（`kind = 'legacy_history'`）读取的最近完成批次运行回执与按项目/宿主聚合的源水位统计。 |
 
 ### 6.2 Setup CLI 契约（`cmd/memlane setup history`）
@@ -328,8 +328,8 @@ flowchart TD
 为满足命令行自举、自动化回归验收与无 UI 后台守护场景，`cmd/memlane setup` 提供 `history` 子命令族：
 
 ```sh
-memlane setup history scan   [--config /绝对路径/runtime.json] [--project <id>] [--agent <kind>] [--json]
-memlane setup history import [--config /绝对路径/runtime.json] [--project <id>] [--agent <kind>] [--discover-workspaces] [--json]
+memlane setup history scan   [--config /绝对路径/runtime.json] [--project <id>] [--agent <kind>] [--include-traces] [--json]
+memlane setup history import [--config /绝对路径/runtime.json] [--project <id>] [--agent <kind>] [--include-traces] [--discover-workspaces] [--json]
 memlane setup history status [--config /绝对路径/runtime.json] [--project <id>] [--json]
 ```
 
