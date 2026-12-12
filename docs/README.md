@@ -21,6 +21,7 @@
 | [development.md](architecture/development.md) | 日常开发入口 `cmd/memlane dev`、统一门禁（`devtool.sh check` / `lint` / `diff-guard`）、运行配置与凭据隔离、多 Agent/Provider 调试及国内镜像源手工终端兜底 |
 | [agent-effective-model-contract-20261118.md](architecture/agent-effective-model-contract-20261118.md) | 多 Agent 有效模型读取、Bridge 与 Provider 互斥激活及调用契约 |
 | [Agent 会话采集规则设计](architecture/agent-capture-policy.md) | Codex 标题与摘要在原始会话中的标识、归档和提炼策略，以及其他宿主的接入规则。 |
+| [historical-session-import.md](architecture/historical-session-import.md) | 本机编码 Agent 历史会话归档导入架构与契约（四宿主流式解析、`ImportCursor` 增量断点水位、v31 零 DDL 同步 FTS5 索引、跨通道双层幂等去重与副作用隔离） |
 | [memory-extraction-pipeline.md](architecture/memory-extraction-pipeline.md) | 原生引擎的单趟零图谱会话提炼（Rejecter-Gate 拒收低价值噪音、`synonym_tokens` 索引、轨迹增强 `qa` 块与全证据三路裁决换版），附 Cognee 1.6.7 历史实现对照 |
 | [memory-flow-3d/](architecture/memory-flow-3d/) | 历史交互图解：Memlane × Cognee 3D / 2D 记忆流转动画（已退役 Cognee 架构参考） |
 
