@@ -344,6 +344,15 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithSchedule(ctx context.Context, m 
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		dedupTask, dedupPurpose, matchedHistory, histErr := reconcileLiveCaptureWithHistoryTx(ctx, tx, m, FormatUTCMicro(now))
+		if histErr != nil {
+			return histErr
+		}
+		if matchedHistory {
+			task = dedupTask
+			m.DeliveryPurpose = dedupPurpose
+			return nil
+		}
 		if m.AuxiliaryKind != "" || automatic && !acl.CanAutoProcess && (m.DeliveryPurpose == "qa" || m.DeliveryPurpose == "tool_evidence") {
 			m.DeliveryPurpose, m.ExtractPhase = "archive_only", "not_required"
 		}
@@ -539,6 +548,10 @@ func (s *UnifiedStore) ClampDeferredExtractions(ctx context.Context, policy Sess
 }
 
 func (s *Store) CaptureArchiveID(ctx context.Context, task, agent string) (string, error) {
+	if rawRowID, ok := strings.CutPrefix(task, historyDedupTaskPrefix); ok && strings.TrimSpace(rawRowID) != "" {
+		return queryRequiredScalar[string](ctx, s.Reader(), `SELECT cast(row_id AS TEXT) FROM messages
+			WHERE row_id=? AND archive_state='available'`, strings.TrimSpace(rawRowID))
+	}
 	return queryRequiredScalar[string](ctx, s.Reader(), `SELECT cast(row_id AS TEXT) FROM messages
 		WHERE task_id=? AND agent_id=? AND archive_state='available'`, task, agent)
 }

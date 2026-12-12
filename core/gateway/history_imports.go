@@ -258,12 +258,15 @@ func isEligibleHistoryProject(p domain.Project) bool {
 }
 
 func loadActiveHistoryProjects(ctx context.Context, store *domain.Store, requestedProjectID string) ([]domain.Project, map[string]domain.Project, error) {
-	if store == nil {
-		return nil, nil, domain.ErrInvalidArgument
-	}
 	requestedProjectID = strings.TrimSpace(requestedProjectID)
 	if requestedProjectID != "" && domain.IsProtectedProject(requestedProjectID, requestedProjectID) {
 		return nil, nil, domain.ErrProjectProtected
+	}
+	if store == nil {
+		if requestedProjectID != "" {
+			return nil, nil, domain.ErrNotFound
+		}
+		return nil, map[string]domain.Project{}, nil
 	}
 	all, err := store.ListProjects(ctx)
 	if err != nil {
@@ -294,6 +297,9 @@ func loadActiveHistoryProjects(ctx context.Context, store *domain.Store, request
 }
 
 func matchHistoryWorkspaceProject(ctx context.Context, store *domain.Store, activeByID map[string]domain.Project, rawWorkspace string) (domain.Project, bool) {
+	if store == nil {
+		return domain.Project{}, false
+	}
 	rawWorkspace = strings.TrimSpace(rawWorkspace)
 	if rawWorkspace == "" || !filepath.IsAbs(rawWorkspace) || strings.ContainsRune(rawWorkspace, 0) {
 		return domain.Project{}, false
@@ -871,9 +877,12 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 	if requestedProjectID != "" {
 		datasetFilter = activeByID[requestedProjectID].DatasetID
 	}
-	storedWMs, err := opts.Store.LoadHistoryWatermarks(ctx, datasetFilter, "")
-	if err != nil {
-		return wire.HistoryImportScanResponse{}, err
+	var storedWMs []domain.HistorySourceWatermark
+	if opts.Store != nil {
+		storedWMs, err = opts.Store.LoadHistoryWatermarks(ctx, datasetFilter, "")
+		if err != nil {
+			return wire.HistoryImportScanResponse{}, err
+		}
 	}
 	wmByKey := make(map[[2]string]domain.HistorySourceWatermark, len(storedWMs))
 	for _, wm := range storedWMs {
@@ -1002,7 +1011,8 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 		refID := domain.HistoryWatermarkRefID(src.SourcePath)
 		wm, hasWM := wmByKey[[2]string{proj.DatasetID, refID}]
 		var curPtr *history.ImportCursor
-		if hasWM && watermarkAllowsFastSkip(wm) {
+		needsTraceBackfill := req.IncludeToolTraces && hasWM && !wm.IncludeToolTraces
+		if hasWM && watermarkAllowsFastSkip(wm) && !needsTraceBackfill {
 			cur := historyWatermarkToCursor(wm)
 			if history.CursorMatchesUnchanged(src, cur) {
 				pa.preview.FilesUnchanged++
@@ -1096,7 +1106,7 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 	return resp, nil
 }
 
-func domainRunToWireSummary(run domain.HistoryImportRun, includeTraces bool) wire.HistoryImportRunSummary {
+func domainRunToWireSummary(run domain.HistoryImportRun) wire.HistoryImportRunSummary {
 	errs := make([]wire.HistoryImportSourceError, 0, len(run.SourceErrors))
 	for _, se := range run.SourceErrors {
 		errs = append(errs, wire.HistoryImportSourceError{
@@ -1112,7 +1122,7 @@ func domainRunToWireSummary(run domain.HistoryImportRun, includeTraces bool) wir
 		Trigger:                 run.Trigger,
 		RequestedProjectID:      run.RequestedProjectID,
 		RequestedAgentKinds:     slices.Clone(run.RequestedAgentKinds),
-		IncludeToolTraces:       includeTraces,
+		IncludeToolTraces:       run.IncludeToolTraces,
 		DiscoverWorkspaces:      run.DiscoverWorkspaces,
 		Status:                  run.Status,
 		Phase:                   run.Phase,
@@ -1159,6 +1169,9 @@ func ExecuteHistoryImport(ctx context.Context, opts HistoryImportOptions, req wi
 }
 
 func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptions, req wire.HistoryImportRunRequest) (wire.HistoryImportRunResponse, [][2]string, error) {
+	if opts.Store == nil {
+		return wire.HistoryImportRunResponse{}, nil, domain.ErrInvalidArgument
+	}
 	kinds, err := validateRequestedHistoryKinds(req.AgentKinds)
 	if err != nil {
 		return wire.HistoryImportRunResponse{}, nil, err
@@ -1188,6 +1201,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 		Trigger:             trigger,
 		RequestedProjectID:  requestedProjectID,
 		RequestedAgentKinds: kinds,
+		IncludeToolTraces:   req.IncludeToolTraces,
 		DiscoverWorkspaces:  req.DiscoverWorkspaces,
 		Status:              domain.HistoryStatusRunning,
 		Phase:               "scanning",
@@ -1200,7 +1214,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 	}
 	notifyProgress := func() {
 		if opts.OnProgress != nil {
-			opts.OnProgress(domainRunToWireSummary(run, req.IncludeToolTraces))
+			opts.OnProgress(domainRunToWireSummary(run))
 		}
 	}
 	notifyProgress()
@@ -1268,7 +1282,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 				run = saved
 			}
 			return wire.HistoryImportRunResponse{
-				Run:                 domainRunToWireSummary(run, req.IncludeToolTraces),
+				Run:                 domainRunToWireSummary(run),
 				Projects:            []wire.HistoryImportProjectResult{},
 				UnmatchedWorkspaces: buildUnmatchedSlice(unmatchedByPath),
 			}, nil, ctxErr
@@ -1371,7 +1385,8 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 		refID := domain.HistoryWatermarkRefID(src.SourcePath)
 		prevWM, hasWM := wmByKey[[2]string{proj.DatasetID, refID}]
 		var curPtr *history.ImportCursor
-		if hasWM && watermarkAllowsFastSkip(prevWM) {
+		needsTraceBackfill := req.IncludeToolTraces && hasWM && !prevWM.IncludeToolTraces
+		if hasWM && watermarkAllowsFastSkip(prevWM) && !needsTraceBackfill {
 			cur := historyWatermarkToCursor(prevWM)
 			if history.CursorMatchesUnchanged(src, cur) {
 				run.FilesUnchanged++
@@ -1444,6 +1459,12 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 
 		sessionID := cmp.Or(strings.TrimSpace(cand.meta.SessionID), strings.TrimSpace(src.SessionIDHint))
 		wmStatus, wmErrCode := watermarkErrorAndStatus(cand)
+		wmFiltered := cand.filtered
+		wmMalformed := cand.malformed
+		if curPtr != nil && !cand.diag.ResetFromZero {
+			wmFiltered += prevWM.FilteredCount
+			wmMalformed += prevWM.MalformedCount
+		}
 
 		nextWM := domain.HistorySourceWatermark{
 			DatasetID:           proj.DatasetID,
@@ -1466,11 +1487,12 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 			LastMessageID:       cand.nextCur.LastMessageID,
 			LastEventAt:         cand.nextCur.LastEventAt,
 			HasOpenTurn:         cand.nextCur.HasOpenTurn,
+			IncludeToolTraces:   req.IncludeToolTraces,
 			ImportedQACount:     prevWM.ImportedQACount,
 			ImportedTraceCount:  prevWM.ImportedTraceCount,
 			DedupSkippedCount:   prevWM.DedupSkippedCount,
-			FilteredCount:       prevWM.FilteredCount + cand.filtered,
-			MalformedCount:      prevWM.MalformedCount + cand.malformed,
+			FilteredCount:       wmFiltered,
+			MalformedCount:      wmMalformed,
 			LastRunID:           run.RunID,
 			LastPhase:           wmStatus,
 		}
@@ -1505,17 +1527,18 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 		}
 
 		batchRes, batchErr := opts.Store.ImportHistoricalSessionBatch(ctx, domain.HistorySessionBatchInput{
-			ProjectID:       proj.ID,
-			DatasetID:       proj.DatasetID,
-			SessionID:       sessionID,
-			AgentKind:       src.AgentKind,
-			Title:           title,
-			ParentSessionID: parentID,
-			SubagentRole:    subRole,
-			AuxiliaryKind:   sessionAux,
-			Turns:           cand.turns,
-			Traces:          cand.traces,
-			Watermark:       &nextWM,
+			ProjectID:                 proj.ID,
+			DatasetID:                 proj.DatasetID,
+			SessionID:                 sessionID,
+			AgentKind:                 src.AgentKind,
+			Title:                     title,
+			ParentSessionID:           parentID,
+			SubagentRole:              subRole,
+			AuxiliaryKind:             sessionAux,
+			Turns:                     cand.turns,
+			Traces:                    cand.traces,
+			Watermark:                 &nextWM,
+			AccumulateWatermarkCounts: true,
 		})
 		if batchErr != nil {
 			if batchRes.AbortedUnbind {
@@ -1543,17 +1566,8 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 			continue
 		}
 
-		// Update cumulative watermark counts with actual batch outcome in case multiple Turns deduplicated.
 		if batchRes.Watermark != nil {
-			updatedWM := *batchRes.Watermark
-			updatedWM.ImportedQACount = prevWM.ImportedQACount + batchRes.ImportedQACount
-			updatedWM.ImportedTraceCount = prevWM.ImportedTraceCount + batchRes.ImportedTraceCount
-			updatedWM.DedupSkippedCount = prevWM.DedupSkippedCount + batchRes.DedupSkippedCount
-			if savedWM, upErr := opts.Store.UpsertHistoryWatermark(ctx, updatedWM); upErr == nil {
-				wmByKey[[2]string{proj.DatasetID, refID}] = savedWM
-			} else {
-				wmByKey[[2]string{proj.DatasetID, refID}] = updatedWM
-			}
+			wmByKey[[2]string{proj.DatasetID, refID}] = *batchRes.Watermark
 		}
 
 		run.ImportedQACount += batchRes.ImportedQACount
@@ -1677,7 +1691,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 	}
 
 	return wire.HistoryImportRunResponse{
-		Run:                 domainRunToWireSummary(run, req.IncludeToolTraces),
+		Run:                 domainRunToWireSummary(run),
 		Projects:            projectList,
 		UnmatchedWorkspaces: unmatchedList,
 	}, touchedEvents, ctx.Err()
@@ -1685,10 +1699,22 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 
 // ReadHistoryImportStatus queries in-flight and persisted historical import run receipts and watermarks.
 func ReadHistoryImportStatus(ctx context.Context, store *domain.Store, projectID string, activeRun *wire.HistoryImportRunSummary) (wire.HistoryImportStatusResponse, error) {
-	if store == nil {
-		return wire.HistoryImportStatusResponse{}, domain.ErrInvalidArgument
-	}
 	projectID = strings.TrimSpace(projectID)
+	if store == nil {
+		if projectID != "" {
+			if domain.IsProtectedProject(projectID, projectID) {
+				return wire.HistoryImportStatusResponse{}, domain.ErrProjectProtected
+			}
+			return wire.HistoryImportStatusResponse{}, domain.ErrNotFound
+		}
+		return wire.HistoryImportStatusResponse{
+			Running:             false,
+			SupportedAgentKinds: history.SupportedKinds(),
+			LatestRuns:          []wire.HistoryImportRunSummary{},
+			WatermarkCount:      0,
+			Watermarks:          []wire.HistoryImportWatermarkSummary{},
+		}, nil
+	}
 	datasetFilter := ""
 	if projectID != "" {
 		_, byID, err := loadActiveHistoryProjects(ctx, store, projectID)
@@ -1698,13 +1724,13 @@ func ReadHistoryImportStatus(ctx context.Context, store *domain.Store, projectID
 		datasetFilter = byID[projectID].DatasetID
 	}
 
-	runs, err := store.LatestHistoryImportRuns(ctx, projectID, 10)
+	runs, err := store.LatestHistoryImportRuns(ctx, datasetFilter, 10)
 	if err != nil {
 		return wire.HistoryImportStatusResponse{}, err
 	}
 	latest := make([]wire.HistoryImportRunSummary, 0, len(runs))
 	for _, r := range runs {
-		latest = append(latest, domainRunToWireSummary(r, false))
+		latest = append(latest, domainRunToWireSummary(r))
 	}
 
 	watermarks, err := store.LoadHistoryWatermarks(ctx, datasetFilter, "")
@@ -1750,9 +1776,12 @@ func ReadHistoryImportStatus(ctx context.Context, store *domain.Store, projectID
 	})
 
 	running := activeRun != nil
-	if running && projectID != "" && activeRun.RequestedProjectID != "" && activeRun.RequestedProjectID != projectID {
-		activeRun = nil
-		running = false
+	if running && projectID != "" {
+		if (activeRun.RequestedProjectID != "" && activeRun.RequestedProjectID != projectID) ||
+			(activeRun.ScopeID != "" && activeRun.ScopeID != "global" && activeRun.ScopeID != datasetFilter) {
+			activeRun = nil
+			running = false
+		}
 	}
 
 	return wire.HistoryImportStatusResponse{

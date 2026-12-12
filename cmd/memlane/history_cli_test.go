@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -187,6 +189,9 @@ func TestSetupHistoryCLIOfflineOnlineAndNativeFTS(t *testing.T) {
 		ManagementToken:  mgmtTok,
 		AgentTokens:      map[string]string{"cli-agent": agentTok},
 		DiscoveryOptions: disc,
+		DaemonStatus: func(context.Context) map[string]any {
+			return map[string]any{"owner_pid": os.Getpid(), "phase": "ready", "state": "running", "services": []any{}}
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +203,22 @@ func TestSetupHistoryCLIOfflineOnlineAndNativeFTS(t *testing.T) {
 	t.Cleanup(func() { _ = gwSrv.Shutdown(context.Background()) })
 	liveURL := "http://" + addr
 	writeRuntimeJSON(liveURL)
+
+	procStarted, err := daemon.ProcessStartTime(ctx, os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownerLock.WriteRecord(daemon.OwnerRecord{
+		PID:        os.Getpid(),
+		Started:    procStarted,
+		Phase:      "ready",
+		ConfigPath: configPath,
+		StoreRoot:  storeRoot,
+		Endpoints:  []string{liveURL},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ownerLock.RemoveRecord() })
 
 	// Append a second turn to piPath and run online CLI import (routed via controlplane.Client because ownerLock is held).
 	appendedLines := append(piLines,
@@ -303,5 +324,184 @@ func TestSetupHistoryCLIOfflineOnlineAndNativeFTS(t *testing.T) {
 	})
 	if !strings.Contains(archiveText, "AcquireOwner") || !strings.Contains(archiveText, "controlplane.Client") || !strings.Contains(archiveText, "owner.go") {
 		t.Fatalf("MCP read_archive missed Q&A turns or tool trace: %s", archiveText)
+	}
+}
+
+func TestSetupHistoryCLIZeroWriteOfflineOwnerVerificationAndFailureExitCode(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	projectDir := filepath.Join(home, "work", "cli-r1-proj")
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	disc := agents.DiscoveryOptions{
+		Home:     home,
+		AppDirs:  []string{},
+		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+		Environ:  func(string) string { return "" },
+	}
+	prevOverride := historyCLIDiscoveryOverride
+	historyCLIDiscoveryOverride = &disc
+	t.Cleanup(func() { historyCLIDiscoveryOverride = prevOverride })
+
+	piPath := filepath.Join(home, ".pi", "agent", "sessions", "r1", "pi-r1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(piPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(piPath, []byte(strings.Join([]string{
+		`{"type":"session","version":3,"id":"pi-r1-sess","timestamp":"2026-12-12T10:00:00Z","cwd":"` + projectDir + `"}`,
+		`{"type":"message","id":"u1","timestamp":"2026-12-12T10:00:01Z","message":{"role":"user","content":"Hello zero write"}}`,
+		`{"type":"message","id":"a1","timestamp":"2026-12-12T10:00:02Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Zero disk write verified."}]}}`,
+	}, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runtimeRoot := t.TempDir()
+	emptyStoreRoot := filepath.Join(runtimeRoot, "empty-store")
+	if err := os.MkdirAll(emptyStoreRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(runtimeRoot, "mgmt.token")
+	if err := os.WriteFile(tokenFile, []byte("secret-management-token-do-not-leak-012345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(runtimeRoot, "runtime.json")
+	writeConfig := func(storeDir, gwURL string) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"engine":                "native",
+			"store_root":            storeDir,
+			"gateway_url":           gwURL,
+			"management_token_file": tokenFile,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(configPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConfig(emptyStoreRoot, "http://127.0.0.1:18798")
+
+	runCLI := func(args ...string) (int, string, string) {
+		t.Helper()
+		var outBuf, errBuf bytes.Buffer
+		code := runMain(ctx, append([]string{"setup", "history"}, args...), strings.NewReader(""), &outBuf, &errBuf)
+		return code, outBuf.String(), errBuf.String()
+	}
+
+	// 1. Offline scan & status on an empty store directory must create ZERO files (.service-owner, memlane.sqlite3, etc.).
+	code, outStr, errStr := runCLI("scan", "--config", configPath, "--json")
+	if code != 0 {
+		t.Fatalf("offline scan on empty store failed (code=%d): stderr=%s", code, errStr)
+	}
+	var emptyScan wire.HistoryImportScanResponse
+	if err := json.Unmarshal([]byte(outStr), &emptyScan); err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyScan.MatchedProjects) != 0 || len(emptyScan.UnmatchedWorkspaces) != 1 {
+		t.Fatalf("expected 0 matched projects and 1 unmatched workspace on empty store, got %+v", emptyScan)
+	}
+
+	code, outStr, errStr = runCLI("status", "--config", configPath, "--json")
+	if code != 0 {
+		t.Fatalf("offline status on empty store failed (code=%d): stderr=%s", code, errStr)
+	}
+	entries, err := os.ReadDir(emptyStoreRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("offline scan/status created unexpected files in empty store directory: %v", entries)
+	}
+
+	// 2. Unverified .service-owner lock (no valid daemon receipt) must NOT send ManagementToken to gateway_url!
+	var leakedAuthRequests atomic.Int32
+	trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			leakedAuthRequests.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"gateway_ok":true}`))
+	}))
+	t.Cleanup(trapSrv.Close)
+
+	lockedStoreRoot := filepath.Join(runtimeRoot, "locked-store")
+	if err := os.MkdirAll(lockedStoreRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bareLock, err := daemon.AcquireOwner(lockedStoreRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(lockedStoreRoot, trapSrv.URL)
+
+	code, _, errStr = runCLI("status", "--config", configPath, "--json")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when .service-owner is locked without verified daemon receipt")
+	}
+	if leakedAuthRequests.Load() != 0 {
+		t.Fatalf("ManagementToken was leaked over HTTP (%d requests) despite unverified owner lock!", leakedAuthRequests.Load())
+	}
+	_ = bareLock.Release()
+
+	// 3. Offline import where all changed sources fail (symlink transcript_full.jsonl rejected at parse time) must return exit code 1!
+	failStoreRoot := filepath.Join(runtimeRoot, "fail-store")
+	if err := os.MkdirAll(failStoreRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := domain.OpenUnifiedStore(filepath.Join(failStoreRoot, "memlane.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProject(ctx, domain.Project{
+		ID: "proj-fail", Name: "FailProj", DatasetID: "ds-fail", AutoCapture: true, Aliases: []string{projectDir},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.Remove(piPath)
+	if err := os.MkdirAll(agents.DefaultProfileDir(agents.HostAntigravity, disc), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agyDir := filepath.Join(home, ".gemini", "antigravity", "brain", "11111111-2222-4333-8444-555555555555", ".system_generated", "logs")
+	if err := os.MkdirAll(agyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	compactPath := filepath.Join(agyDir, "transcript.jsonl")
+	fullTarget := filepath.Join(home, "outside-full.jsonl")
+	if err := os.WriteFile(fullTarget, []byte(`{"step_index":1,"content":"secret"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(compactPath, []byte(strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","truncated_fields":["content"],"content":"<ADDITIONAL_METADATA>{\"cwd\":\"` + projectDir + `\"}</ADDITIONAL_METADATA>\nQuestion"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Answer"}`,
+	}, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fullTarget, filepath.Join(agyDir, "transcript_full.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	writeConfig(failStoreRoot, "http://127.0.0.1:18797")
+	code, outStr, errStr = runCLI("import", "--config", configPath, "--project", "proj-fail", "--json")
+	if code != 1 {
+		t.Fatalf("expected exit code 1 when import run status is failed, got code=%d stdout=%s stderr=%s", code, outStr, errStr)
+	}
+	var failedResp wire.HistoryImportRunResponse
+	if err := json.Unmarshal([]byte(outStr), &failedResp); err != nil {
+		t.Fatalf("expected valid JSON output even on failed run exit 1: %v (%s)", err, outStr)
+	}
+	if failedResp.Run.Status != domain.HistoryStatusFailed {
+		t.Fatalf("expected Run.Status=%q, got %+v", domain.HistoryStatusFailed, failedResp.Run)
+	}
+
+	// Also verify text-mode exit code 1 writes concise failure to stderr.
+	code, _, errStr = runCLI("import", "--config", configPath, "--project", "proj-fail")
+	if code != 1 || !strings.Contains(errStr, "failed") {
+		t.Fatalf("expected exit code 1 and stderr message in text mode, got code=%d stderr=%q", code, errStr)
 	}
 }

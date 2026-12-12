@@ -382,10 +382,7 @@ func consumeClaudeToolResults(content any, stamp string, endOff int64, open *cla
 		isErr := b["is_error"] == true
 		var errMsg string
 		if isErr {
-			errMsg = extractBlockText(resVal, false)
-			if len(errMsg) > 1000 {
-				errMsg = errMsg[:1000]
-			}
+			errMsg = truncateUTF8Bytes(extractBlockText(resVal, false), 1000)
 		}
 		status, classifiedErr := classifyToolResultStatus(agents.HostClaudeCode, call.Name, call.Params, resVal, isErr, errMsg)
 		open.ToolSummaries = append(open.ToolSummaries, ToolCallSummary{

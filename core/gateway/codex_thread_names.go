@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -17,6 +18,17 @@ type codexThreadKey struct {
 	Dataset string
 	Agent   string
 	ID      string
+}
+
+func hasUnregisteredCodexSession(ctx context.Context, db sqlRead) bool {
+	if db == nil {
+		return false
+	}
+	var exists int
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE status<>'deleted' AND agent_id='codex')`).Scan(&exists); err != nil {
+		return false
+	}
+	return exists != 0
 }
 
 func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, search string, disc ...agents.DiscoveryOptions) map[codexThreadKey]string {
@@ -35,12 +47,19 @@ func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, 
 			break
 		}
 	}
-	if !hasCodexAgent && (len(ids[agents.HostCodex]) > 0 || (search != "" && len(disc) > 0 && (strings.TrimSpace(disc[0].Home) != "" || len(disc[0].RuntimeOverrides) > 0))) {
+	if !hasCodexAgent && (len(ids[agents.HostCodex]) > 0 || (search != "" && hasUnregisteredCodexSession(ctx, db))) {
 		var d agents.DiscoveryOptions
 		if len(disc) > 0 {
 			d = disc[0]
 		}
-		if d.Home != "" && d.Environ == nil {
+		if strings.TrimSpace(d.Home) == "" && len(d.RuntimeOverrides) == 0 {
+			if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+				d.Home = home
+			}
+			if d.Environ == nil {
+				d.Environ = os.Getenv
+			}
+		} else if d.Environ == nil {
 			d.Environ = func(string) string { return "" }
 		}
 		defaultProfile := agents.ResolveHostRuntime(agents.HostCodex, d).ProfileDir

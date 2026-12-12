@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -619,5 +621,224 @@ func TestHistoryWatermarksRunReceiptsRecoveryAndProjectGuards(t *testing.T) {
 	must(t, err)
 	if unboundWM.Status != HistoryStatusAbortedUnbind || unboundWM.ErrorCode != "project_unbound" {
 		t.Fatalf("expected persisted aborted_unbind watermark, got %+v", unboundWM)
+	}
+}
+
+func TestHistoryImportReverseLiveCaptureDedupTombstoneAndSessionMerge(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+
+	must(t, s.UpsertProject(ctx, Project{
+		ID:          "proj-rev",
+		DatasetID:   "ds-rev",
+		Name:        "Reverse Dedup Project",
+		AutoCapture: true,
+		Aliases:     []string{"/tmp/memlane-rev-proj"},
+	}, 0))
+
+	// 1. Pre-connection historical import of a Pi session (resolved to agent_id="pi", user_id="local_history").
+	wm := HistorySourceWatermark{
+		SourcePath:        "/tmp/fake-pi/sessions/sess-merge.jsonl",
+		FileSize:          1024,
+		IncludeToolTraces: true,
+		ImportedQACount:   2,
+	}
+	batchRes, err := s.ImportHistoricalSessionBatch(ctx, HistorySessionBatchInput{
+		ProjectID:                 "proj-rev",
+		DatasetID:                 "ds-rev",
+		SessionID:                 "pi-sess-merge-1",
+		AgentKind:                 "pi",
+		Turns:                     []HistoryTurnInput{{MessageID: "pi-entry-1", TurnIndex: 0, Question: "Explain single-tx watermark counts", Answer: "AccumulateWatermarkCounts updates counts inside WriteTx."}},
+		Traces:                    []HistoryTraceInput{{CallID: "tc-rev-1", ToolName: "bash", Params: map[string]any{"command": "ls"}, Result: "ok"}},
+		Watermark:                 &wm,
+		AccumulateWatermarkCounts: true,
+	})
+	must(t, err)
+	if batchRes.UserID != HistoryLocalUserID || batchRes.Watermark == nil || batchRes.Watermark.ImportedQACount != 3 || batchRes.Watermark.ImportedTraceCount != 1 {
+		t.Fatalf("unexpected pre-connection batch result or accumulated watermark: %+v (wm=%+v)", batchRes, batchRes.Watermark)
+	}
+
+	// 2. Connect live Pi agent with Maintain ACL.
+	must(t, s.ConnectAgent(ctx, Agent{
+		ID:          "pi-live",
+		Name:        "pi-live",
+		Kind:        "pi",
+		PrincipalID: "principal-pi-1",
+	}))
+	maintain := AccessMaintain
+	must(t, s.SetACLOverride(ctx, ACLOverride{
+		TargetKind: "project",
+		TargetID:   "proj-rev",
+		AgentID:    "pi-live",
+		Access:     &maintain,
+	}))
+
+	// 3. Live Hook /ingest replays the already-imported Pi QA turn using a RANDOM UUID message_id:
+	//    Must deduplicate against history_import row (no duplicate insert, no inbox task) AND migrate local_history session to (pi-live, principal-pi-1).
+	replayPayload, _ := json.Marshal(map[string]any{
+		"content": map[string]any{
+			"question": "Explain single-tx watermark counts",
+			"answer":   "AccumulateWatermarkCounts updates counts inside WriteTx.",
+		},
+	})
+	replayMeta, _ := json.Marshal(map[string]any{"message_id": "random-live-uuid-001", "automatic": true})
+	newTask := "live-task-001"
+	gotTask, gotPurpose, err := s.EnqueueGatewayCaptureWithSchedule(ctx, UnifiedMessage{
+		TaskID:               newTask,
+		CaptureKey:           historyTupleDigest("pi-live", "ds-rev", "pi-sess-merge-1", "capture_qa", "random-live-uuid-001"),
+		NativeIdempotencyKey: historyTupleDigest("pi-live", "ds-rev", "pi-sess-merge-1", "capture_qa", "random-live-uuid-001"),
+		DatasetID:            "ds-rev",
+		ProjectID:            "proj-rev",
+		SessionID:            "pi-sess-merge-1",
+		AgentID:              "pi-live",
+		UserID:               "principal-pi-1",
+		Kind:                 "capture_qa",
+		DeliveryPurpose:      "qa",
+		ArchiveState:         "available",
+		ExtractPhase:         "awaiting_capture",
+		PayloadJSON:          string(replayPayload),
+		MetaJSON:             string(replayMeta),
+		EventAt:              NowUTCMicro(),
+	}, true, SessionExtractPolicy{})
+	must(t, err)
+	if gotTask == newTask || !strings.HasPrefix(gotTask, "lh_dedup:") || gotPurpose != "archive_only" {
+		t.Fatalf("expected reverse history dedup task, got task=%q purpose=%q", gotTask, gotPurpose)
+	}
+	archID, err := s.CaptureArchiveID(ctx, gotTask, "pi-live")
+	must(t, err)
+	if archID == "" {
+		t.Fatal("expected non-empty CaptureArchiveID for deduplicated historical row")
+	}
+
+	var qaMsgCount, pendingWorkCount, sessionRowCount int
+	must(t, s.Reader().QueryRowContext(ctx,
+		`SELECT count(*) FROM messages WHERE dataset_id='ds-rev' AND session_id='pi-sess-merge-1' AND kind='capture_qa'`).Scan(&qaMsgCount))
+	must(t, s.Reader().QueryRowContext(ctx,
+		`SELECT count(*) FROM messages WHERE dataset_id='ds-rev' AND task_id IS NOT NULL`).Scan(&pendingWorkCount))
+	must(t, s.Reader().QueryRowContext(ctx,
+		`SELECT count(*) FROM sessions WHERE dataset_id='ds-rev' AND session_id='pi-sess-merge-1' AND status<>'deleted'`).Scan(&sessionRowCount))
+	if qaMsgCount != 1 || pendingWorkCount != 0 || sessionRowCount != 1 {
+		t.Fatalf("expected 1 QA msg, 0 queued tasks, 1 merged session row; got qa=%d tasks=%d sessions=%d",
+			qaMsgCount, pendingWorkCount, sessionRowCount)
+	}
+
+	// 4. Live Hook /ingest sends a genuinely NEW turn in the same session -> merges into the same single sessions row!
+	turn2Payload, _ := json.Marshal(map[string]any{
+		"content": map[string]any{
+			"question": "What happens on turn 2 after connecting live hooks?",
+			"answer":   "Turn 2 merges cleanly into the single session summary row.",
+		},
+	})
+	turn2Meta, _ := json.Marshal(map[string]any{"message_id": "random-live-uuid-002", "automatic": true})
+	_, _, err = s.EnqueueGatewayCaptureWithSchedule(ctx, UnifiedMessage{
+		TaskID:               "live-task-002",
+		CaptureKey:           historyTupleDigest("pi-live", "ds-rev", "pi-sess-merge-1", "capture_qa", "random-live-uuid-002"),
+		NativeIdempotencyKey: historyTupleDigest("pi-live", "ds-rev", "pi-sess-merge-1", "capture_qa", "random-live-uuid-002"),
+		DatasetID:            "ds-rev",
+		ProjectID:            "proj-rev",
+		SessionID:            "pi-sess-merge-1",
+		AgentID:              "pi-live",
+		UserID:               "principal-pi-1",
+		Kind:                 "capture_qa",
+		DeliveryPurpose:      "qa",
+		ArchiveState:         "available",
+		ExtractPhase:         "awaiting_capture",
+		PayloadJSON:          string(turn2Payload),
+		MetaJSON:             string(turn2Meta),
+		EventAt:              NowUTCMicro(),
+	}, true, SessionExtractPolicy{})
+	must(t, err)
+
+	var mergedAgent, mergedUser string
+	var mergedQACount int
+	must(t, s.Reader().QueryRowContext(ctx,
+		`SELECT count(*), min(agent_id), min(user_id), sum(qa_count)
+		 FROM sessions WHERE dataset_id='ds-rev' AND session_id='pi-sess-merge-1' AND status<>'deleted'`).
+		Scan(&sessionRowCount, &mergedAgent, &mergedUser, &mergedQACount))
+	if sessionRowCount != 1 || mergedAgent != "pi-live" || mergedUser != "principal-pi-1" || mergedQACount != 2 {
+		t.Fatalf("expected 1 merged session (pi-live, principal-pi-1, qa=2), got rows=%d agent=%q user=%q qa=%d",
+			sessionRowCount, mergedAgent, mergedUser, mergedQACount)
+	}
+
+	// 5. Erase another imported historical session, then verify live /ingest replay (even with random UUID!) hits ErrConflict tombstone guard.
+	_, err = s.ImportHistoricalSessionBatch(ctx, HistorySessionBatchInput{
+		ProjectID: "proj-rev",
+		DatasetID: "ds-rev",
+		SessionID: "pi-sess-erased",
+		AgentKind: "pi",
+		Turns:     []HistoryTurnInput{{MessageID: "pi-erased-1", TurnIndex: 0, Question: "Secret erased question", Answer: "Secret erased answer"}},
+	})
+	must(t, err)
+	_, err = s.EraseCaptureArchive(ctx, CaptureArchiveScope{
+		DatasetID: "ds-rev",
+		SessionID: "pi-sess-erased",
+		AgentID:   "pi-live",
+		UserID:    "principal-pi-1",
+	})
+	must(t, err)
+
+	erasedPayload, _ := json.Marshal(map[string]any{
+		"content": map[string]any{
+			"question": "Secret erased question",
+			"answer":   "Secret erased answer",
+		},
+	})
+	erasedMeta, _ := json.Marshal(map[string]any{"message_id": "random-uuid-after-erase", "automatic": true})
+	_, _, err = s.EnqueueGatewayCaptureWithSchedule(ctx, UnifiedMessage{
+		TaskID:               "live-task-erased",
+		CaptureKey:           historyTupleDigest("pi-live", "ds-rev", "pi-sess-erased", "capture_qa", "random-uuid-after-erase"),
+		NativeIdempotencyKey: historyTupleDigest("pi-live", "ds-rev", "pi-sess-erased", "capture_qa", "random-uuid-after-erase"),
+		DatasetID:            "ds-rev",
+		ProjectID:            "proj-rev",
+		SessionID:            "pi-sess-erased",
+		AgentID:              "pi-live",
+		UserID:               "principal-pi-1",
+		Kind:                 "capture_qa",
+		DeliveryPurpose:      "qa",
+		ArchiveState:         "available",
+		ExtractPhase:         "awaiting_capture",
+		PayloadJSON:          string(erasedPayload),
+		MetaJSON:             string(erasedMeta),
+		EventAt:              NowUTCMicro(),
+	}, true, SessionExtractPolicy{})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict when live hook replays erased historical turn, got %v", err)
+	}
+}
+
+func TestOpenUnifiedStoreReadOnlyZeroSidecars(t *testing.T) {
+	storeDir := t.TempDir()
+	if err := os.Chmod(storeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(storeDir, "memlane.sqlite3")
+	rw, err := OpenUnifiedStore(dbPath)
+	must(t, err)
+	must(t, rw.UpsertProject(t.Context(), Project{
+		ID:        "proj-ro",
+		DatasetID: "ds-ro",
+		Name:      "RO Project",
+	}, 0))
+	must(t, rw.Close())
+
+	beforeEntries, err := os.ReadDir(storeDir)
+	must(t, err)
+
+	ro, err := OpenUnifiedStoreReadOnly(dbPath)
+	must(t, err)
+	projects, err := ro.ListProjects(t.Context())
+	must(t, err)
+	if len(projects) != 1 || projects[0].ID != "proj-ro" {
+		t.Fatalf("unexpected projects from read-only store: %+v", projects)
+	}
+	if wErr := ro.UpsertProject(t.Context(), Project{ID: "p2", DatasetID: "ds2", Name: "N2"}, 0); !errors.Is(wErr, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden on WriteTx against read-only store, got %v", wErr)
+	}
+	must(t, ro.Close())
+
+	afterEntries, err := os.ReadDir(storeDir)
+	must(t, err)
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("OpenUnifiedStoreReadOnly created unexpected sidecar files: before=%d after=%d", len(beforeEntries), len(afterEntries))
 	}
 }

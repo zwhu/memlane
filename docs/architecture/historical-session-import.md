@@ -217,8 +217,9 @@ flowchart TD
 
 ### 4.2 四项安全不变量
 
-1. **O(1) 免打开快跳（`CursorMatchesUnchanged`）**：
-   - 只要 `FileSize`、`MtimeNS` 与首 `4 KiB` `HeadFingerprint` 三者与已提交水位一致，即判定文件自上次处理后无任何新刷盘字节（即便 `HasOpenTurn == true`，在途轮次也尚未落盘新行），直接跳过打开与解析。
+1. **O(1) 免打开快跳（`CursorMatchesUnchanged`）与工具轨迹补录旁路**：
+   - 只要 `FileSize`、`MtimeNS` 与首 `4 KiB` `HeadFingerprint` 三者与已提交水位一致，且请求未要求升级补录工具轨迹（即不存在 `req.IncludeToolTraces == true && !wm.IncludeToolTraces`），即判定文件自上次处理后无任何新刷盘字节（即便 `HasOpenTurn == true`，在途轮次也尚未落盘新行），直接跳过打开与解析。
+   - 若此前仅执行过问答导入（水位记录 `include_tool_traces = false`），后续扫描或导入开启 `include_tool_traces = true` 时，自动旁路 O(1) 快跳并从偏移 `0` 流式重读该源：既有问答经双层去重原样跳过，缺失的工具轨迹则被无损补录，并在新提交水位上标记 `include_tool_traces = true`。
 2. **追加增长双指纹核验与 `Seek(ResumeByteOffset)`**：
    - 当 `src.FileSize > cur.ResumeByteOffset`（或 `MtimeNS` 更新）时，解析器先在偏移 `0` 读取头部 `<= 64 KiB`（恢复 `session_meta`、`cwd`、`forkPoint` 等跨整文件生效的会话上下文，并核验 `HeadFingerprint`），再定点读取 `[max(0, ResumeByteOffset-256) : ResumeByteOffset]` 核验 `BoundaryFingerprint`。
    - 这种设计同时兼容 `O_APPEND` 原地追加写盘与「保持历史前缀不变、整文件重写到临时文件再 `rename` 覆盖（inode 改变但内容仅尾部增长）」两类宿主落盘模式，验证通过后直接 `Seek(cur.ResumeByteOffset, io.SeekStart)` 读取增量尾部。
@@ -238,8 +239,8 @@ flowchart TD
 
 | 子类型 | `id` 主键格式 | `scope_id` | `subject_id` | `ref_id` | `payload_json` 核心载荷 |
 | --- | --- | --- | --- | --- | --- |
-| **源级增量水位**（Source Watermark） | `lh:wm:<dataset_id>:<ref_id>` | `<dataset_id>`（按不可变物理数据集隔离，项目解绑重建新 `dataset_id` 不误继承旧跳过水位） | `watermark:<agent_kind>`（如 `watermark:codex`） | `src:<sha256_hex(canonical_source_path + "\x00" + session_id)>` | `ImportCursor` 全字段 + `project_id`、`agent_id`、`session_id`、`imported_qa_count`、`imported_trace_count`、`dedup_skipped_count`、`filtered_count`、`malformed_count`、`last_run_id`、`last_phase` |
-| **批次运行回执**（Import Run Receipt） | `lh:run:<run_id>` | `<dataset_id>`（单项目导入）或 `global`（全活跃项目导入） | `run` | `<run_id>` | `run_id`、`trigger`、`requested_project_id`、`requested_agent_kinds`、`phase`、`started_at`、`finished_at`、`files_scanned`、`files_unchanged`、`sessions_touched`、`imported_qa_count`、`imported_trace_count`、`dedup_skipped_count`、`unmatched_workspace_count`、`failed_source_count`、`source_errors` |
+| **源级增量水位**（Source Watermark） | `lh:wm:<dataset_id>:<ref_id>` | `<dataset_id>`（按不可变物理数据集隔离，项目解绑重建新 `dataset_id` 不误继承旧跳过水位） | `watermark:<agent_kind>`（如 `watermark:codex`） | `src:<sha256_hex(canonical_source_path)>`（预留可选 `\x00<sub_key>` 子会话扩展键，保障未打开解析 `session_id` 前即可 O(1) 定位水位） | `ImportCursor` 全字段 + `project_id`、`agent_id`、`session_id`、`include_tool_traces`、`imported_qa_count`、`imported_trace_count`、`dedup_skipped_count`、`filtered_count`、`malformed_count`、`last_run_id`、`last_phase` |
+| **批次运行回执**（Import Run Receipt） | `lh:run:<run_id>` | `<dataset_id>`（单项目导入）或 `global`（全活跃项目导入） | `run` | `<run_id>` | `run_id`、`trigger`、`requested_project_id`、`requested_agent_kinds`、`include_tool_traces`、`discover_workspaces`、`phase`、`started_at`、`finished_at`、`files_scanned`、`files_unchanged`、`sessions_touched`、`imported_qa_count`、`imported_trace_count`、`dedup_skipped_count`、`unmatched_workspace_count`、`failed_source_count`、`source_errors` |
 
 > **只读扫描零落库红线**：`POST /api/history-imports/scan` 与 `memlane setup history scan` 仅只读查询既有 `ops_records` 水位进行增量比对，**绝不写入或更新**任何 `ops_records` 行。
 
@@ -247,12 +248,12 @@ flowchart TD
 
 | `status` | 适用对象 | 写入时机与触发条件 | 典型 `error_code` | 排障语义与后续恢复动作 |
 | --- | --- | --- | --- | --- |
-| `running` | 水位 / 批次 | 开始解析或导入该源/批次时写入，`attempt_count` 递增，`payload_json.last_phase` 记录当前阶段 | `""` | 任务正在执行中；若守护进程异常退出导致重启后无对应内存活跃任务，`RecoverStaleHistoryImports` 自动将其收口为 `interrupted`。 |
-| `committed` / `succeeded` | 水位（`committed`）/ 批次（`succeeded`） | 源文件的有效轮次、`sessions` 汇总、FTS5 索引与新水位在同一 `WriteTx` 内全部原子提交成功（批次全部源文件无故障完成） | `""` | 正常完结态；下次扫描命中 `(FileSize, MtimeNS, HeadFingerprint)` 直接 O(1) 快跳。 |
+| `running` | 批次（`lh:run:<run_id>`；`RecoverStaleHistoryImports` 同时覆盖水位与批次） | 批次导入启动时写入 `lh:run:<run_id>`（`attempt_count = 1`，`payload_json.phase` 记录当前阶段），源级水位则随各源结果单事务原子落盘 | `""` | 任务正在执行中；若守护进程异常退出导致重启后无对应内存活跃任务，`RecoverStaleHistoryImports` 自动将遗留的 `running` 批次与水位统一收口为 `interrupted`。 |
+| `committed` / `succeeded` | 水位（`committed`）/ 批次（`succeeded`） | 源文件的有效轮次、`sessions` 汇总、FTS5 索引与累计新水位在同一 `WriteTx` 内全部原子提交成功（批次全部源文件无故障完成） | `""` | 正常完结态；下次扫描命中 `(FileSize, MtimeNS, HeadFingerprint)` 直接 O(1) 快跳。 |
 | `partial_failed` | 水位 / 批次 | 已成功提交有效轮次并推进水位，但文件内存在被跳过的损坏行、超限行或批次内部分源文件失败 | `malformed_jsonl_line` / `oversize_turn_skipped` / `privacy_filtered` / `partial_source_errors` | 有效数据已安全入库；可据 `error_code` 与 `payload_json` 中的诊断计数区分源格式瑕疵与局部文件读取失败。 |
 | `failed` | 水位 / 批次 | 在水位推进前发生不可恢复错误，事务回滚、原水位保持不前进 | `source_io_error` / `parse_header_invalid` / `sqlite_write_failed` | 本次未产生脏水位；修复文件权限或磁盘错误后重新执行导入即可从上一有效水位重试。 |
 | `rejected_conflict` | 水位 | 检测到源文件发生截断缩小（`size < resume_byte_offset`）或首/边界指纹失配（文件被重写而非追加） | `source_truncated` / `fingerprint_mismatch` | 记录冲突证据后触发 `ResetFromZero` 从偏移 `0` 归零重扫；重扫提交成功后更新为新的 `committed`（或 `partial_failed`）水位。 |
-| `interrupted` | 水位 / 批次 | 进程崩溃或重启启动时发现遗留的孤儿 `running` 记录 | `daemon_restarted` | 证明前次执行在提交前中断；由于写事务具备原子性，下次导入直接按已落盘的旧水位安全续跑。 |
+| `interrupted` | 水位 / 批次 | 进程崩溃或重启启动时发现遗留的孤儿 `running` 记录 | `interrupted` | 证明前次执行在提交前中断；由于写事务具备原子性，下次导入直接按已落盘的旧水位安全续跑。 |
 | `cancelled` | 水位 / 批次 | 用户取消请求或网关优雅停机导致 `context.Context` 取消 | `context_cancelled` | 已提交的前序会话批次保留，未提交的当前会话事务回滚，下次可无缝续导。 |
 | `aborted_unbind` | 水位 / 批次 | 导入过程中目标项目被用户解绑移除、禁用或校验为非活跃项目 | `project_unbound` | `WriteTx` 内复核项目状态失败后立即中止写入，防止向已解绑数据集继续灌入历史记录。 |
 
@@ -271,7 +272,9 @@ flowchart TD
    - 预加载当前 `(dataset_id, session_id)` 下的既有消息索引，对每条待导入候选轮次依次执行两层匹配：
      - **Tier 1（确定性键 / `MessageID` 匹配）**：在 `(dataset_id, session_id, kind)` 内比对 `capture_key`、`native_idem_key` 或 `meta_json.$.message_id`。Codex、Claude Code 与带 `"antigravity-"` 前缀的 Antigravity 会话在此层即可精确命中实时采集记录。
      - **Tier 2（规范化内容指纹匹配）**：在同一 `(dataset_id, session_id, kind)` 内比对问答规范化内容摘要 `sha256(norm(cleanQuestion) + "\x00" + norm(answer))`，或工具轨迹标识（`call_id` / `(origin_function, params_sha256, event_at)`）。该层专门解决实时扩展采用随机轮次标识（如 `pi` 实时扩展每次生成 `turn = randomUUID()`）导致的跨通道 ID 不一致问题。
-   - **非破坏性跳过铁律**：凡命中 Tier 1 或 Tier 2 的既有记录，**仅递增 `dedup_skipped_count` 并原样跳过，严禁覆盖既有数据库行**——从而完整保留实时消息已有的 `delivery_purpose = 'qa'`、`extract_phase`（`queued` / `succeeded` 等）、`entry_id` 以及已从中提炼出的结构化 `memories`。
+   - **双向非破坏性去重与接入后会话合并**：
+     - *历史导入 → 既有实时消息*：凡命中 Tier 1 或 Tier 2 的既有记录，**仅递增 `dedup_skipped_count` 并原样跳过，严禁覆盖既有数据库行**——完整保留实时消息已有的 `delivery_purpose = 'qa'`、`extract_phase`（`queued` / `succeeded` 等）、`entry_id` 以及已提炼出的结构化 `memories`。
+     - *实时 Hook `/ingest` → 既有历史消息*：`EnqueueGatewayCaptureWithSchedule` 在 `capture_key` 未直接命中时，反向核对同会话内 `capture_origin = 'history_import'` 的 `message_id` 与问答/工具内容指纹（含 `meta_json` 持久化的 `qa_hash` / `trace_hash`）：命中 `archive_state = 'deleted'` 墓碑时直接返回 `409` 拒绝复活；命中 `archive_state = 'available'` 时按幂等已归档去重返回 `200`（不重复插入消息、不排队触发提炼）；若同宿主未接入前导入的历史会话后续接入 Agent 并续聊，写事务内自动将该会话既有 `user_id = 'local_history'` 记录迁移合并至实时 `(agent_id, user_id)` 主体，避免同一会话分裂为两条 `sessions` 汇总行。
 
 ### 5.3 `messages` 精确落库态与同步 7 列 FTS5 索引策略
 
@@ -333,8 +336,8 @@ memlane setup history import [--config /绝对路径/runtime.json] [--project <i
 memlane setup history status [--config /绝对路径/runtime.json] [--project <id>] [--json]
 ```
 
-- **在线接入网关优先路由**：当检测到当前运行配置对应的守护进程在线时，CLI 优先通过 `internal/controlplane.Client` 携带管理令牌调用在线接入网关的 `/api/history-imports/*` 接口。该策略彻底避免了 CLI 子进程与在线守护进程争抢 `memlane.sqlite3` 写锁，同时对正式安装运行包与日常开发配置（`.local/daily/runtime.json`）保持完全一致的行为，不受离线 `external_readonly` 保护分支误伤。
-- **离线持锁回退**：当后台守护未启动时，CLI 在获取单实例 `.service-owner` 独占锁并通过 `domain.ValidateStorePath` 校验单库版本后，在进程内直接打开 `UnifiedStore` 执行同一套扫描与 `ImportHistoricalSessionBatch` 逻辑，生成的 `messages`、`sessions`、`search_fts` 索引与 `ops_records` 水位与在线网关执行 100% 等价。
+- **在线接入网关校验与优先路由**：当 `.service-owner` 被持有时，CLI 先经 `daemon.VerifyOwnerRecord` 校验守护进程归属凭据与配置路径，并通过无鉴权 Loopback `/api/health` 核对 `owner_pid` 一致后，才通过 `internal/controlplane.Client` 携带管理令牌调用在线接入网关的 `/api/history-imports/*` 接口（若锁持有者无匹配守护回执则直接返回锁冲突错误，绝不向未知进程外发管理令牌）。该策略避免了 CLI 子进程与在线守护进程争抢 `memlane.sqlite3` 写锁，同时对正式安装运行包与日常开发配置（`.local/daily/runtime.json`）保持一致行为。
+- **离线零写入只读与持锁导入**：当后台守护未启动时，只读 `scan` 与 `status` 严格零落盘（不创建 `.service-owner`、不初始化或迁移不存在的 `memlane.sqlite3`、不生成 `-wal`/`-shm` 旁路文件）；`import` 则获取 `.service-owner` 独占锁并通过 `domain.ValidateStorePath` 校验单库版本后打开 `UnifiedStore` 执行 `ImportHistoricalSessionBatch`（当批次状态为 `failed`、`aborted_unbind`、`cancelled` 或 `interrupted` 时返回非零退出码 `1`）。
 
 ### 6.3 MyGo 桌面端交互与冷启动性能护栏
 

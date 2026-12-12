@@ -247,4 +247,118 @@ func TestOversizedLineDrainMalformedLinesAndSymlinkRejection(t *testing.T) {
 			t.Fatalf("expected error for symlink sibling transcript_full.jsonl")
 		}
 	})
+
+	t.Run("promptless Codex subagent openTurnStartOffset incremental resume", func(t *testing.T) {
+		rolloutPath := filepath.Join(dir, "rollout-2026-12-12T10-00-00-019b2222-3333-7444-8555-666677778888.jsonl")
+		hdrLines := strings.Join([]string{
+			`{"timestamp":"2026-12-12T10:00:00Z","type":"session_meta","payload":{"id":"019b2222-3333-7444-8555-666677778888","cwd":"/Users/dev/repo","source":{"subagent":{"thread_spawn":{"parent_thread_id":"019b1111-1111-7111-8111-111111111111","agent_role":"explorer"}}}}}`,
+			`{"timestamp":"2026-12-12T10:00:01Z","type":"turn_context","payload":{"cwd":"/Users/dev/repo"}}`,
+		}, "\n") + "\n"
+		commentaryLine := `{"timestamp":"2026-12-12T10:00:02Z","type":"event_msg","payload":{"turn_id":"sub-turn-1","type":"item_completed","item":{"type":"AgentMessage","phase":"commentary","content":[{"type":"output_text","text":"Inspecting unified_schema.sql..."}]}}}` + "\n"
+		callLine := `{"timestamp":"2026-12-12T10:00:03Z","type":"response_item","payload":{"type":"function_call","call_id":"sub-call-1","name":"exec_command","arguments":"{\"cmd\":\"ls core/domain\"}"}}` + "\n"
+
+		mustWriteFile(t, rolloutPath, hdrLines+commentaryLine+callLine)
+		src1 := statSourceFile(t, agents.HostCodex, rolloutPath)
+
+		var turns1 []ParsedTurn
+		res1, err := ParseFileStream(context.Background(), src1, ParseOptions{IncludeToolTraces: true}, ParseCallbacks{
+			OnTurn: func(pt ParsedTurn) error {
+				turns1 = append(turns1, pt)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("pass 1 ParseFileStream: %v", err)
+		}
+		if len(turns1) != 0 || !res1.NextCursor.HasOpenTurn || res1.NextCursor.NextTurnIndex != 0 {
+			t.Fatalf("expected open promptless subagent turn on pass 1, got turns=%d cursor=%+v", len(turns1), res1.NextCursor)
+		}
+		if res1.NextCursor.ResumeByteOffset != int64(len(hdrLines)) {
+			t.Fatalf("expected ResumeByteOffset=%d (start of commentary line), got %d", len(hdrLines), res1.NextCursor.ResumeByteOffset)
+		}
+
+		// Append tool output + final completion and resume from cursor.
+		completionTail := strings.Join([]string{
+			`{"timestamp":"2026-12-12T10:00:04Z","type":"response_item","payload":{"type":"function_call_output","call_id":"sub-call-1","output":"history_import.go"}}`,
+			`{"timestamp":"2026-12-12T10:00:05Z","type":"event_msg","payload":{"turn_id":"sub-turn-1","type":"task_complete","last_agent_message":"Subagent inspection complete."}}`,
+		}, "\n") + "\n"
+		mustWriteFile(t, rolloutPath, hdrLines+commentaryLine+callLine+completionTail)
+		src2 := statSourceFile(t, agents.HostCodex, rolloutPath)
+
+		var turns2 []ParsedTurn
+		var traces2 []ParsedToolTrace
+		res2, err := ParseFileStream(context.Background(), src2, ParseOptions{
+			Cursor:            &res1.NextCursor,
+			IncludeToolTraces: true,
+		}, ParseCallbacks{
+			OnTurn: func(pt ParsedTurn) error {
+				turns2 = append(turns2, pt)
+				return nil
+			},
+			OnTrace: func(tr ParsedToolTrace) error {
+				traces2 = append(traces2, tr)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("pass 2 ParseFileStream: %v", err)
+		}
+		if res2.Diagnostics.ResetFromZero {
+			t.Fatalf("expected incremental resume without ResetFromZero, got %+v", res2.Diagnostics)
+		}
+		if len(turns2) != 1 || turns2[0].Answer != "Subagent inspection complete." || len(traces2) != 1 {
+			t.Fatalf("expected 1 completed subagent turn and 1 trace on resume, got turns=%+v traces=%+v", turns2, traces2)
+		}
+		if res2.NextCursor.HasOpenTurn || res2.NextCursor.ResumeByteOffset != src2.FileSize {
+			t.Fatalf("expected closed cursor at EOF, got %+v (size=%d)", res2.NextCursor, src2.FileSize)
+		}
+	})
+
+	t.Run("multi-byte UTF-8 tool error truncation stays valid UTF-8", func(t *testing.T) {
+		longCJKError := strings.Repeat("错误排查", 120) // 1440 bytes; byte 1000 falls inside a 3-byte UTF-8 rune
+		claudePath := filepath.Join(dir, "claude-utf8-err.jsonl")
+		mustWriteFile(t, claudePath, strings.Join([]string{
+			`{"type":"user","sessionId":"claude-utf8","cwd":"/Users/dev/repo","uuid":"u1","timestamp":"2026-12-12T10:00:00Z","message":{"role":"user","content":"run check"}}`,
+			`{"type":"assistant","sessionId":"claude-utf8","cwd":"/Users/dev/repo","uuid":"a1","timestamp":"2026-12-12T10:00:01Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu-1","name":"Bash","input":{"command":"make"}}]}}`,
+			`{"type":"user","sessionId":"claude-utf8","cwd":"/Users/dev/repo","uuid":"u2","timestamp":"2026-12-12T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-1","is_error":true,"content":"` + longCJKError + `"}]}}`,
+			`{"type":"assistant","sessionId":"claude-utf8","cwd":"/Users/dev/repo","uuid":"a2","timestamp":"2026-12-12T10:00:03Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Handled error."}]}}`,
+		}, "\n")+"\n")
+
+		var claudeTraces []ParsedToolTrace
+		_, err := ParseFileStream(context.Background(), statSourceFile(t, agents.HostClaudeCode, claudePath), ParseOptions{IncludeToolTraces: true}, ParseCallbacks{
+			OnTrace: func(tr ParsedToolTrace) error {
+				claudeTraces = append(claudeTraces, tr)
+				return nil
+			},
+		})
+		if err != nil || len(claudeTraces) != 1 {
+			t.Fatalf("claude parse err=%v traces=%d", err, len(claudeTraces))
+		}
+		if len(claudeTraces[0].ErrorMessage) == 0 || len(claudeTraces[0].ErrorMessage) > 1000 || strings.ContainsRune(claudeTraces[0].ErrorMessage, '\uFFFD') {
+			t.Fatalf("expected valid truncated UTF-8 error in claude trace, len=%d", len(claudeTraces[0].ErrorMessage))
+		}
+
+		piPath := filepath.Join(dir, "pi-utf8-err.jsonl")
+		mustWriteFile(t, piPath, strings.Join([]string{
+			`{"type":"session","version":3,"id":"pi-utf8","timestamp":"2026-12-12T10:00:00Z","cwd":"/Users/dev/repo"}`,
+			`{"type":"message","id":"m1","timestamp":"2026-12-12T10:00:01Z","message":{"role":"user","content":"run check"}}`,
+			`{"type":"message","id":"m2","timestamp":"2026-12-12T10:00:02Z","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"tc-1","name":"bash","arguments":{"command":"make"}}]}}`,
+			`{"type":"message","id":"m3","timestamp":"2026-12-12T10:00:03Z","message":{"role":"toolResult","toolCallId":"tc-1","toolName":"bash","isError":true,"content":[{"type":"text","text":"` + longCJKError + `"}]}}`,
+			`{"type":"message","id":"m4","timestamp":"2026-12-12T10:00:04Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Handled error."}]}}`,
+		}, "\n")+"\n")
+
+		var piTraces []ParsedToolTrace
+		_, err = ParseFileStream(context.Background(), statSourceFile(t, agents.HostPi, piPath), ParseOptions{IncludeToolTraces: true}, ParseCallbacks{
+			OnTrace: func(tr ParsedToolTrace) error {
+				piTraces = append(piTraces, tr)
+				return nil
+			},
+		})
+		if err != nil || len(piTraces) != 1 {
+			t.Fatalf("pi parse err=%v traces=%d", err, len(piTraces))
+		}
+		if len(piTraces[0].ErrorMessage) == 0 || len(piTraces[0].ErrorMessage) > 1000 || strings.ContainsRune(piTraces[0].ErrorMessage, '\uFFFD') {
+			t.Fatalf("expected valid truncated UTF-8 error in pi trace, len=%d", len(piTraces[0].ErrorMessage))
+		}
+	})
 }

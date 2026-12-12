@@ -213,6 +213,16 @@ func (a *Controller) ClearProjectQueues(dataset string) {
 			resetProjectQueue(q)
 		}
 	}
+	for id, st := range a.access.HistoryImports {
+		if st == nil {
+			delete(a.access.HistoryImports, id)
+			continue
+		}
+		if dataset == "" || api.SameDataset(st.DatasetID, dataset) {
+			st.RequestSeq++
+			delete(a.access.HistoryImports, id)
+		}
+	}
 }
 func (a *Controller) invalidateReading(dataset string) {
 	if a.host.InvalidateDataset != nil {

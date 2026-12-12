@@ -335,16 +335,16 @@ func parseCodexStream(st *streamState) error {
 		return nil
 	}
 
-	recordAnswer := func(text, stamp, turnID string, endOff int64, commentary bool) {
+	recordAnswer := func(text, stamp, turnID string, startOff, endOff int64, commentary bool) {
 		if text == "" {
 			return
 		}
 		if open == nil {
-			if !isNonBTWSubagent(st.meta.ParentSessionID, st.meta.SubagentRole) || st.resumeOffset > 0 || st.nextTurnIndex > 0 {
+			if !isNonBTWSubagent(st.meta.ParentSessionID, st.meta.SubagentRole) || st.nextTurnIndex > 0 {
 				return
 			}
 			open = &codexOpenTurn{
-				StartOff:     endOff,
+				StartOff:     startOff,
 				PromptRole:   PromptRoleSystem,
 				PendingCalls: make(map[string]pendingToolCall),
 			}
@@ -462,7 +462,7 @@ func parseCodexStream(st *streamState) error {
 					}
 				case "assistant":
 					ans := extractBlockText(payload["content"], true)
-					recordAnswer(ans, normStamp, "", line.endOff, false)
+					recordAnswer(ans, normStamp, "", line.startOff, line.endOff, false)
 				}
 			case "function_call", "custom_tool_call":
 				callID := stringField(payload, "call_id", "id")
@@ -473,6 +473,13 @@ func parseCodexStream(st *streamState) error {
 				rawArgs := payload["arguments"]
 				if rawArgs == nil {
 					rawArgs = payload["input"]
+				}
+				if open == nil && isNonBTWSubagent(st.meta.ParentSessionID, st.meta.SubagentRole) && st.nextTurnIndex == 0 {
+					open = &codexOpenTurn{
+						StartOff:     line.startOff,
+						PromptRole:   PromptRoleSystem,
+						PendingCalls: make(map[string]pendingToolCall),
+					}
 				}
 				if open != nil && !open.Interrupted {
 					open.AnswerAfterLastTool = false
@@ -535,7 +542,7 @@ func parseCodexStream(st *streamState) error {
 			}
 		case "agent_message":
 			ans := cmp.Or(stringField(payload, "message", "text"), extractBlockText(payload["content"], true))
-			recordAnswer(ans, normStamp, turnID, line.endOff, false)
+			recordAnswer(ans, normStamp, turnID, line.startOff, line.endOff, false)
 		case "item_completed":
 			item, _ := payload["item"].(jsonObject)
 			if item == nil {
@@ -551,13 +558,13 @@ func parseCodexStream(st *streamState) error {
 				}
 			case "AgentMessage":
 				commentary := strings.EqualFold(stringField(item, "phase"), "commentary")
-				recordAnswer(extractBlockText(item["content"], true), normStamp, turnID, line.endOff, commentary)
+				recordAnswer(extractBlockText(item["content"], true), normStamp, turnID, line.startOff, line.endOff, commentary)
 			}
 		case "task_complete":
 			ans := stringField(payload, "last_agent_message")
 			doneStamp := cmp.Or(normalizeTimestamp(stringField(rec, "timestamp")), normStamp)
 			if ans != "" {
-				recordAnswer(ans, doneStamp, turnID, line.endOff, false)
+				recordAnswer(ans, doneStamp, turnID, line.startOff, line.endOff, false)
 			} else if open != nil && !open.Interrupted && open.Answer != "" {
 				open.TurnID = cmp.Or(open.TurnID, turnID)
 				open.AnswerAt = cmp.Or(open.AnswerAt, doneStamp)

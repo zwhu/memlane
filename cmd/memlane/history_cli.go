@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -87,7 +88,7 @@ func runSetupHistoryScan(ctx context.Context, args []string, stdout, stderr io.W
 		IncludeToolTraces: *includeTraces,
 	}
 	var resp wire.HistoryImportScanResponse
-	err := executeHistoryAction(ctx, *configPath,
+	err := executeHistoryAction(ctx, *configPath, true,
 		func(cp *controlplane.Client) error {
 			return cp.RequestWithHeaders(ctx, http.MethodPost, "/api/history-imports/scan", nil, req, &resp, 24<<20)
 		},
@@ -124,7 +125,7 @@ func runSetupHistoryImport(ctx context.Context, args []string, stdout, stderr io
 		Trigger:            "cli",
 	}
 	var resp wire.HistoryImportRunResponse
-	err := executeHistoryAction(ctx, *configPath,
+	err := executeHistoryAction(ctx, *configPath, false,
 		func(cp *controlplane.Client) error {
 			return cp.RequestWithHeaders(ctx, http.MethodPost, "/api/history-imports", nil, req, &resp, 24<<20)
 		},
@@ -137,7 +138,22 @@ func runSetupHistoryImport(ctx context.Context, args []string, stdout, stderr io
 	if err != nil {
 		return reportError(stderr, err)
 	}
-	return printResult(stdout, stderr, *jsonOut, formatHistoryRunText(resp), resp)
+	if code := printResult(stdout, stderr, *jsonOut, formatHistoryRunText(resp), resp); code != 0 {
+		return code
+	}
+	switch resp.Run.Status {
+	case domain.HistoryStatusFailed, domain.HistoryStatusAbortedUnbind, domain.HistoryStatusCancelled, domain.HistoryStatusInterrupted:
+		if !*jsonOut {
+			errCode := strings.TrimSpace(resp.Run.ErrorCode)
+			if errCode != "" {
+				_, _ = fmt.Fprintf(stderr, "memlane: history import %s (%s)\n", resp.Run.Status, errCode)
+			} else {
+				_, _ = fmt.Fprintf(stderr, "memlane: history import %s\n", resp.Run.Status)
+			}
+		}
+		return 1
+	}
+	return 0
 }
 
 func runSetupHistoryStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -151,7 +167,7 @@ func runSetupHistoryStatus(ctx context.Context, args []string, stdout, stderr io
 
 	pid := strings.TrimSpace(*projectID)
 	var resp wire.HistoryImportStatusResponse
-	err := executeHistoryAction(ctx, *configPath,
+	err := executeHistoryAction(ctx, *configPath, true,
 		func(cp *controlplane.Client) error {
 			endpoint := "/api/history-imports/status"
 			if pid != "" {
@@ -171,9 +187,33 @@ func runSetupHistoryStatus(ctx context.Context, args []string, stdout, stderr io
 	return printResult(stdout, stderr, *jsonOut, formatHistoryStatusText(resp), resp)
 }
 
+func verifyOnlineHistoryDaemon(ctx context.Context, cfg runtimeConfig, resolved resolvedRuntime) error {
+	inspection, err := daemon.InspectOwnerReadOnly(resolved.OwnerLockDir)
+	if err != nil {
+		return err
+	}
+	if !inspection.Locked || !inspection.HasReceipt {
+		return daemon.ErrOwnerLocked
+	}
+	owner, err := daemon.VerifyOwnerRecord(ctx, resolved.OwnerLockDir, cfg.Path)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.ManagementTokenFile) == "" {
+		return errors.New("runtime daemon is active, but management_token_file is missing in runtime configuration")
+	}
+	healthCfg := cfg
+	healthCfg.GatewayURL = resolved.GatewayURL
+	if !gatewayReadyForOwner(ctx, healthCfg, owner.PID) {
+		return fmt.Errorf("store owner is active (pid %d) but gateway is not ready: %w", owner.PID, daemon.ErrOwnerLocked)
+	}
+	return nil
+}
+
 func executeHistoryAction(
 	ctx context.Context,
 	rawConfigPath string,
+	readOnly bool,
 	onlineFn func(*controlplane.Client) error,
 	offlineFn func(gateway.HistoryImportOptions) error,
 ) error {
@@ -193,21 +233,60 @@ func executeHistoryAction(
 		})
 	}
 
-	inspection, err := daemon.InspectOwnerReadOnly(resolved.OwnerLockDir)
-	if err != nil {
-		return err
-	}
-	if inspection.Locked {
-		if strings.TrimSpace(cfg.ManagementTokenFile) == "" {
-			return errors.New("runtime daemon is active, but management_token_file is missing in runtime configuration")
+	if dirInfo, dirErr := os.Stat(resolved.OwnerLockDir); dirErr == nil && dirInfo.IsDir() {
+		inspection, inspErr := daemon.InspectOwnerReadOnly(resolved.OwnerLockDir)
+		if inspErr != nil {
+			return inspErr
 		}
-		return onlineFn(cpClient())
+		if inspection.Locked {
+			if err := verifyOnlineHistoryDaemon(ctx, cfg, resolved); err != nil {
+				return err
+			}
+			return onlineFn(cpClient())
+		}
+	} else if dirErr != nil && !errors.Is(dirErr, os.ErrNotExist) {
+		return dirErr
 	}
 
+	if err := domain.ValidateStorePath(ctx, cfg.StoreRoot, cfg.Path); err != nil {
+		return err
+	}
+
+	if readOnly {
+		if _, statErr := os.Lstat(resolved.GovernanceDBPath); errors.Is(statErr, os.ErrNotExist) {
+			return offlineFn(gateway.HistoryImportOptions{
+				Store:     nil,
+				Discovery: resolveHistoryCLIDiscovery(),
+			})
+		} else if statErr != nil {
+			return statErr
+		}
+		roStore, openErr := domain.OpenUnifiedStoreReadOnly(resolved.GovernanceDBPath)
+		if errors.Is(openErr, os.ErrNotExist) {
+			return offlineFn(gateway.HistoryImportOptions{
+				Store:     nil,
+				Discovery: resolveHistoryCLIDiscovery(),
+			})
+		}
+		if openErr != nil {
+			return openErr
+		}
+		defer func() {
+			_ = roStore.Close()
+		}()
+		return offlineFn(gateway.HistoryImportOptions{
+			Store:     roStore,
+			Discovery: resolveHistoryCLIDiscovery(),
+		})
+	}
+
+	if err := ensureNativeStoreRoot(resolved.OwnerLockDir); err != nil {
+		return err
+	}
 	ownerLock, lockErr := daemon.AcquireOwner(resolved.OwnerLockDir)
 	if errors.Is(lockErr, daemon.ErrOwnerLocked) {
-		if strings.TrimSpace(cfg.ManagementTokenFile) == "" {
-			return lockErr
+		if err := verifyOnlineHistoryDaemon(ctx, cfg, resolved); err != nil {
+			return err
 		}
 		return onlineFn(cpClient())
 	}

@@ -72,7 +72,7 @@ func (a *Controller) scanProjectHistoryImport(p AccessProject) {
 		return
 	}
 	st.RequestSeq++
-	seq, projectID, datasetID := st.RequestSeq, p.ID, p.Dataset
+	seq, authEpoch, projectID, datasetID := st.RequestSeq, a.authEpoch(), p.ID, p.Dataset
 	st.Scanning = true
 	st.Error = ""
 
@@ -87,12 +87,27 @@ func (a *Controller) scanProjectHistoryImport(p AccessProject) {
 			return
 		}
 		cur.Scanning = false
+		if a.authEpoch() != authEpoch {
+			cur.ScanDone = false
+			cur.Preview = nil
+			return
+		}
 		if !directoryHasExactProject(a.access.Directory.Projects, projectID, datasetID) {
 			delete(a.access.HistoryImports, projectID)
 			return
 		}
 		if err != nil {
-			cur.Error = formatHistoryImportError(err, "扫描本机历史会话失败，请稍后重试。")
+			errMsg := formatHistoryImportError(err, "扫描本机历史会话失败，请稍后重试。")
+			cur.ScanDone = false
+			cur.Preview = nil
+			if IsControlAuthDenied(err) {
+				a.invalidateReading("")
+				if !directoryHasExactProject(a.access.Directory.Projects, projectID, datasetID) {
+					return
+				}
+				cur = a.projectHistoryImportState(AccessProject{ID: projectID, Name: p.Name, Dataset: datasetID})
+			}
+			cur.Error = errMsg
 			return
 		}
 		cur.Error = ""
@@ -112,6 +127,19 @@ func (a *Controller) scanProjectHistoryImport(p AccessProject) {
 	})
 }
 
+func formatHistoryRunStatusError(run wire.HistoryImportRunSummary) string {
+	switch strings.TrimSpace(run.Status) {
+	case "failed":
+		return "导入历史会话失败，源文件不可读或写入中断，请稍后重试。"
+	case "aborted_unbind":
+		return "当前项目已解除关联或状态变更，导入已中止。"
+	case "cancelled", "interrupted":
+		return "历史会话导入已中断，请稍后重试。"
+	default:
+		return ""
+	}
+}
+
 func (a *Controller) runProjectHistoryImport(p AccessProject) {
 	if p.ID == "" || p.Dataset == "" || p.IsProtected() || !a.canDispatch() {
 		return
@@ -125,7 +153,7 @@ func (a *Controller) runProjectHistoryImport(p AccessProject) {
 		return
 	}
 	st.RequestSeq++
-	seq, projectID, datasetID := st.RequestSeq, p.ID, p.Dataset
+	seq, authEpoch, projectID, datasetID := st.RequestSeq, a.authEpoch(), p.ID, p.Dataset
 	st.Importing = true
 	st.Error = ""
 
@@ -143,19 +171,30 @@ func (a *Controller) runProjectHistoryImport(p AccessProject) {
 			return
 		}
 		cur.Importing = false
+		if a.authEpoch() != authEpoch {
+			cur.ScanDone = false
+			cur.Preview = nil
+			return
+		}
 		if !directoryHasExactProject(a.access.Directory.Projects, projectID, datasetID) {
 			delete(a.access.HistoryImports, projectID)
 			return
 		}
 		if err != nil {
-			cur.Error = formatHistoryImportError(err, "导入历史会话失败，请稍后重试。")
+			errMsg := formatHistoryImportError(err, "导入历史会话失败，请稍后重试。")
+			cur.ScanDone = false
+			cur.Preview = nil
+			if IsControlAuthDenied(err) {
+				a.invalidateReading("")
+				if !directoryHasExactProject(a.access.Directory.Projects, projectID, datasetID) {
+					return
+				}
+				cur = a.projectHistoryImportState(AccessProject{ID: projectID, Name: p.Name, Dataset: datasetID})
+			}
+			cur.Error = errMsg
 			return
 		}
-		cur.Error = ""
-		cur.ScanDone = false
-		cur.Preview = nil
 		runCopy := runResp.Run
-		cur.LastRun = &runCopy
 		var projRes *wire.HistoryImportProjectResult
 		for i := range runResp.Projects {
 			if runResp.Projects[i].ProjectID == projectID {
@@ -164,10 +203,16 @@ func (a *Controller) runProjectHistoryImport(p AccessProject) {
 				break
 			}
 		}
-		cur.LastImported = projRes
-		if a.host.InvalidateDataset != nil && datasetID != "" {
+		runErrMsg := formatHistoryRunStatusError(runCopy)
+		if a.host.InvalidateDataset != nil && datasetID != "" && (runCopy.ImportedQACount > 0 || runCopy.ImportedTraceCount > 0 || runErrMsg == "") {
 			a.host.InvalidateDataset(datasetID)
 		}
+		cur = a.projectHistoryImportState(AccessProject{ID: projectID, Name: p.Name, Dataset: datasetID})
+		cur.ScanDone = false
+		cur.Preview = nil
+		cur.LastRun = &runCopy
+		cur.LastImported = projRes
+		cur.Error = runErrMsg
 		a.RefreshProjectDirectory()
 	})
 }
@@ -193,7 +238,7 @@ func formatHistoryPreviewSummary(preview wire.HistoryImportProjectPreview) strin
 	return strings.Join(parts, "，")
 }
 
-func formatHistoryCompletedSummary(run wire.HistoryImportRunSummary, proj *wire.HistoryImportProjectResult) string {
+func formatHistoryCompletedSummary(run wire.HistoryImportRunSummary, proj *wire.HistoryImportProjectResult, tok *kitui.Tokens) (string, ui.Color) {
 	sessions := run.SessionsTouched
 	qas := run.ImportedQACount
 	traces := run.ImportedTraceCount
@@ -202,13 +247,36 @@ func formatHistoryCompletedSummary(run wire.HistoryImportRunSummary, proj *wire.
 		qas = proj.ImportedQACount
 		traces = proj.ImportedTraceCount
 	}
-	if qas <= 0 && traces <= 0 {
-		return "已完成核对，当前项目没有新增历史记录需要归档"
+	switch strings.TrimSpace(run.Status) {
+	case "failed", "aborted_unbind", "cancelled", "interrupted":
+		if qas <= 0 && traces <= 0 {
+			return "", tok.Text3
+		}
+		if traces > 0 {
+			return fmt.Sprintf("中断前已归档 %d 个会话 · %d 条问答 · %d 条工具轨迹", max(1, sessions), qas, traces), tok.Warning
+		}
+		return fmt.Sprintf("中断前已归档 %d 个会话 · %d 条问答", max(1, sessions), qas), tok.Warning
+	case "partial_failed":
+		skipped := run.FailedSourceCount + run.MalformedCount
+		if skipped <= 0 {
+			skipped = max(1, run.FilteredCount)
+		}
+		if qas <= 0 && traces <= 0 {
+			return fmt.Sprintf("已完成核对，跳过 %d 项异常源或隐私拦截记录", skipped), tok.Warning
+		}
+		if traces > 0 {
+			return fmt.Sprintf("已归档 %d 个会话 · %d 条问答 · %d 条工具轨迹（跳过 %d 项异常或拦截记录）", max(1, sessions), qas, traces, skipped), tok.Warning
+		}
+		return fmt.Sprintf("已归档 %d 个会话 · %d 条问答（跳过 %d 项异常或拦截记录）", max(1, sessions), qas, skipped), tok.Warning
+	default:
+		if qas <= 0 && traces <= 0 {
+			return "已完成核对，当前项目没有新增历史记录需要归档", tok.Text3
+		}
+		if traces > 0 {
+			return fmt.Sprintf("已归档 %d 个会话 · %d 条问答 · %d 条工具轨迹", max(1, sessions), qas, traces), tok.OK
+		}
+		return fmt.Sprintf("已归档 %d 个会话 · %d 条问答", max(1, sessions), qas), tok.OK
 	}
-	if traces > 0 {
-		return fmt.Sprintf("已归档 %d 个会话 · %d 条问答 · %d 条工具轨迹", max(1, sessions), qas, traces)
-	}
-	return fmt.Sprintf("已归档 %d 个会话 · %d 条问答", max(1, sessions), qas)
 }
 
 func (a *Controller) projectHistoryImportSection(c *ui.Context, p AccessProject) {
@@ -230,10 +298,7 @@ func (a *Controller) projectHistoryImportSection(c *ui.Context, p AccessProject)
 			statusColor = tok.Text2
 		}
 	case st.LastRun != nil:
-		statusText = formatHistoryCompletedSummary(*st.LastRun, st.LastImported)
-		if st.LastRun.ImportedQACount > 0 || st.LastRun.ImportedTraceCount > 0 {
-			statusColor = tok.OK
-		}
+		statusText, statusColor = formatHistoryCompletedSummary(*st.LastRun, st.LastImported, tok)
 	}
 
 	var descExtra func()

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zwhu/memlane/kit/agents"
 )
@@ -524,6 +525,27 @@ func rawStringField(in jsonObject, keys ...string) string {
 
 func normalizeWhitespace(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	var end int
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		end = i
+	}
+	_, size := utf8.DecodeRuneInString(s[end:])
+	if end+size <= maxBytes {
+		return s[:end+size]
+	}
+	return s[:end]
 }
 
 func hasAnyPrefix(text string, prefixes []string) bool {

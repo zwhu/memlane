@@ -74,6 +74,7 @@ type HistorySourceWatermark struct {
 	LastMessageID       string `json:"last_message_id,omitempty"`
 	LastEventAt         string `json:"last_event_at,omitempty"`
 	HasOpenTurn         bool   `json:"has_open_turn,omitempty"`
+	IncludeToolTraces   bool   `json:"include_tool_traces,omitempty"`
 
 	ImportedQACount    int    `json:"imported_qa_count"`
 	ImportedTraceCount int    `json:"imported_trace_count"`
@@ -103,6 +104,7 @@ type HistoryImportRun struct {
 	Trigger                 string                      `json:"trigger,omitempty"`
 	RequestedProjectID      string                      `json:"requested_project_id,omitempty"`
 	RequestedAgentKinds     []string                    `json:"requested_agent_kinds,omitempty"`
+	IncludeToolTraces       bool                        `json:"include_tool_traces,omitempty"`
 	DiscoverWorkspaces      bool                        `json:"discover_workspaces,omitempty"`
 	Status                  string                      `json:"status"`
 	Phase                   string                      `json:"phase,omitempty"`
@@ -159,19 +161,20 @@ type HistoryTraceInput struct {
 // HistorySessionBatchInput carries a batch of turns/traces for a single session
 // and an optional watermark to commit atomically in one WriteCoordinator transaction.
 type HistorySessionBatchInput struct {
-	ProjectID       string
-	DatasetID       string
-	SessionID       string
-	AgentKind       string
-	AgentID         string
-	UserID          string
-	Title           string
-	ParentSessionID string
-	SubagentRole    string
-	AuxiliaryKind   string
-	Turns           []HistoryTurnInput
-	Traces          []HistoryTraceInput
-	Watermark       *HistorySourceWatermark
+	ProjectID                 string
+	DatasetID                 string
+	SessionID                 string
+	AgentKind                 string
+	AgentID                   string
+	UserID                    string
+	Title                     string
+	ParentSessionID           string
+	SubagentRole              string
+	AuxiliaryKind             string
+	Turns                     []HistoryTurnInput
+	Traces                    []HistoryTraceInput
+	Watermark                 *HistorySourceWatermark
+	AccumulateWatermarkCounts bool
 }
 
 // HistorySessionBatchResult reports the atomic outcome of ImportHistoricalSessionBatch.
@@ -236,6 +239,18 @@ func validHistoryOpsStatus(status string) bool {
 	}
 }
 
+func normalizeHistoryAgentKind(raw string) string {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	switch cleaned {
+	case "claude-code", "claude":
+		return "claude_code"
+	case "agy":
+		return "antigravity"
+	default:
+		return cleaned
+	}
+}
+
 type historyWatermarkPayload struct {
 	RecordType          string `json:"record_type"`
 	ProjectID           string `json:"project_id,omitempty"`
@@ -254,6 +269,7 @@ type historyWatermarkPayload struct {
 	LastMessageID       string `json:"last_message_id,omitempty"`
 	LastEventAt         string `json:"last_event_at,omitempty"`
 	HasOpenTurn         bool   `json:"has_open_turn,omitempty"`
+	IncludeToolTraces   bool   `json:"include_tool_traces,omitempty"`
 	ImportedQACount     int    `json:"imported_qa_count"`
 	ImportedTraceCount  int    `json:"imported_trace_count"`
 	DedupSkippedCount   int    `json:"dedup_skipped_count"`
@@ -276,7 +292,7 @@ func scanHistoryWatermark(row scanner) (wm HistorySourceWatermark, err error) {
 		return wm, fmt.Errorf("decode history watermark payload: %w", jsonErr)
 	}
 	wm.ProjectID = p.ProjectID
-	wm.AgentKind = cmp.Or(p.AgentKind, strings.TrimPrefix(subjectID, historySubjectWatermarkPrefix))
+	wm.AgentKind = normalizeHistoryAgentKind(cmp.Or(p.AgentKind, strings.TrimPrefix(subjectID, historySubjectWatermarkPrefix)))
 	wm.AgentID = p.AgentID
 	wm.SessionID = p.SessionID
 	wm.SourcePath = p.SourcePath
@@ -291,6 +307,7 @@ func scanHistoryWatermark(row scanner) (wm HistorySourceWatermark, err error) {
 	wm.LastMessageID = p.LastMessageID
 	wm.LastEventAt = p.LastEventAt
 	wm.HasOpenTurn = p.HasOpenTurn
+	wm.IncludeToolTraces = p.IncludeToolTraces
 	wm.ImportedQACount = p.ImportedQACount
 	wm.ImportedTraceCount = p.ImportedTraceCount
 	wm.DedupSkippedCount = p.DedupSkippedCount
@@ -305,7 +322,7 @@ func scanHistoryWatermark(row scanner) (wm HistorySourceWatermark, err error) {
 // GetHistoryWatermark fetches a single source watermark by (datasetID, agentKind, sourcePath).
 func (s *UnifiedStore) GetHistoryWatermark(ctx context.Context, datasetID, agentKind, sourcePath string, subKey ...string) (HistorySourceWatermark, error) {
 	datasetID = strings.TrimSpace(datasetID)
-	agentKind = strings.TrimSpace(agentKind)
+	agentKind = normalizeHistoryAgentKind(agentKind)
 	canonPath := canonicalHistorySourcePath(sourcePath)
 	if err := requireIDs(datasetID, agentKind, canonPath); err != nil {
 		return HistorySourceWatermark{}, err
@@ -329,7 +346,7 @@ func (s *UnifiedStore) GetHistoryWatermark(ctx context.Context, datasetID, agent
 // LoadHistoryWatermarks lists stored source watermarks filtered by optional datasetID and agentKind.
 func (s *UnifiedStore) LoadHistoryWatermarks(ctx context.Context, datasetID, agentKind string) ([]HistorySourceWatermark, error) {
 	datasetID = strings.TrimSpace(datasetID)
-	agentKind = strings.TrimSpace(agentKind)
+	agentKind = normalizeHistoryAgentKind(agentKind)
 	subject := ""
 	if agentKind != "" {
 		subject = historySubjectWatermarkPrefix + agentKind
@@ -344,7 +361,7 @@ func (s *UnifiedStore) LoadHistoryWatermarks(ctx context.Context, datasetID, age
 
 func upsertHistoryWatermarkTx(ctx context.Context, tx *sql.Tx, wm HistorySourceWatermark, now string) (HistorySourceWatermark, error) {
 	wm.DatasetID = strings.TrimSpace(wm.DatasetID)
-	wm.AgentKind = strings.TrimSpace(wm.AgentKind)
+	wm.AgentKind = normalizeHistoryAgentKind(wm.AgentKind)
 	wm.SourcePath = canonicalHistorySourcePath(wm.SourcePath)
 	if err := requireIDs(wm.DatasetID, wm.AgentKind, wm.SourcePath); err != nil {
 		return HistorySourceWatermark{}, err
@@ -378,6 +395,7 @@ func upsertHistoryWatermarkTx(ctx context.Context, tx *sql.Tx, wm HistorySourceW
 		LastMessageID:       strings.TrimSpace(wm.LastMessageID),
 		LastEventAt:         strings.TrimSpace(wm.LastEventAt),
 		HasOpenTurn:         wm.HasOpenTurn,
+		IncludeToolTraces:   wm.IncludeToolTraces,
 		ImportedQACount:     wm.ImportedQACount,
 		ImportedTraceCount:  wm.ImportedTraceCount,
 		DedupSkippedCount:   wm.DedupSkippedCount,
@@ -431,6 +449,7 @@ type historyRunPayload struct {
 	Trigger                 string                      `json:"trigger,omitempty"`
 	RequestedProjectID      string                      `json:"requested_project_id,omitempty"`
 	RequestedAgentKinds     []string                    `json:"requested_agent_kinds,omitempty"`
+	IncludeToolTraces       bool                        `json:"include_tool_traces,omitempty"`
 	DiscoverWorkspaces      bool                        `json:"discover_workspaces,omitempty"`
 	Phase                   string                      `json:"phase,omitempty"`
 	StartedAt               string                      `json:"started_at,omitempty"`
@@ -467,6 +486,7 @@ func scanHistoryImportRun(row scanner) (run HistoryImportRun, err error) {
 	run.Trigger = p.Trigger
 	run.RequestedProjectID = p.RequestedProjectID
 	run.RequestedAgentKinds = p.RequestedAgentKinds
+	run.IncludeToolTraces = p.IncludeToolTraces
 	run.DiscoverWorkspaces = p.DiscoverWorkspaces
 	run.Phase = p.Phase
 	run.StartedAt = p.StartedAt
@@ -507,6 +527,7 @@ func (s *UnifiedStore) SaveHistoryImportRun(ctx context.Context, run HistoryImpo
 			Trigger:                 strings.TrimSpace(run.Trigger),
 			RequestedProjectID:      strings.TrimSpace(run.RequestedProjectID),
 			RequestedAgentKinds:     run.RequestedAgentKinds,
+			IncludeToolTraces:       run.IncludeToolTraces,
 			DiscoverWorkspaces:      run.DiscoverWorkspaces,
 			Phase:                   phase,
 			StartedAt:               started,
@@ -733,7 +754,7 @@ func firstMapValue(m map[string]any, keys ...string) any {
 func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in HistorySessionBatchInput) (HistorySessionBatchResult, error) {
 	datasetID := strings.TrimSpace(in.DatasetID)
 	sessionID := strings.TrimSpace(in.SessionID)
-	agentKind := strings.TrimSpace(in.AgentKind)
+	agentKind := normalizeHistoryAgentKind(in.AgentKind)
 	if err := requireIDs(datasetID, sessionID, agentKind); err != nil {
 		return HistorySessionBatchResult{}, err
 	}
@@ -866,10 +887,13 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 				wm := *in.Watermark
 				wm.DatasetID = datasetID
 				wm.ProjectID = proj.ID
-				wm.AgentKind = cmp.Or(strings.TrimSpace(wm.AgentKind), agentKind)
+				wm.AgentKind = cmp.Or(normalizeHistoryAgentKind(wm.AgentKind), agentKind)
 				wm.SessionID = cmp.Or(strings.TrimSpace(wm.SessionID), sessionID)
 				wm.Tombstoned = true
 				wm.Status = cmp.Or(strings.TrimSpace(wm.Status), HistoryStatusCommitted)
+				if in.AccumulateWatermarkCounts {
+					wm.DedupSkippedCount += res.DedupSkippedCount
+				}
 				savedWM, wmErr := upsertHistoryWatermarkTx(ctx, tx, wm, now)
 				if wmErr != nil {
 					return wmErr
@@ -1190,12 +1214,16 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			metaObj := map[string]any{
 				"capture_origin":        CaptureOriginHistoryImport,
 				"message_id":            storedMsgID,
+				"qa_hash":               exactH,
 				"payload_sha256":        payloadSHA,
 				"content_hash":          payloadSHA,
 				"context_date":          contextDate,
 				"archive_title":         archiveTitle,
 				"archive_parent_id":     effectiveParent,
 				"archive_subagent_role": effectiveRole,
+			}
+			if cleanH != exactH {
+				metaObj["qa_clean_hash"] = cleanH
 			}
 			rawMeta, mErr := json.Marshal(metaObj)
 			if mErr != nil {
@@ -1340,11 +1368,15 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			metaObj := map[string]any{
 				"capture_origin":        CaptureOriginHistoryImport,
 				"message_id":            traceIdent,
+				"trace_hash":            traceFP,
 				"payload_sha256":        payloadSHA,
 				"content_hash":          payloadSHA,
 				"context_date":          contextDate,
 				"archive_parent_id":     effectiveParent,
 				"archive_subagent_role": effectiveRole,
+			}
+			if callID != "" {
+				metaObj["call_id"] = callID
 			}
 			rawMeta, mErr := json.Marshal(metaObj)
 			if mErr != nil {
@@ -1401,10 +1433,15 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			wm := *in.Watermark
 			wm.DatasetID = datasetID
 			wm.ProjectID = proj.ID
-			wm.AgentKind = cmp.Or(strings.TrimSpace(wm.AgentKind), agentKind)
+			wm.AgentKind = cmp.Or(normalizeHistoryAgentKind(wm.AgentKind), agentKind)
 			wm.AgentID = cmp.Or(strings.TrimSpace(wm.AgentID), agentID)
 			wm.SessionID = cmp.Or(strings.TrimSpace(wm.SessionID), sessionID)
 			wm.Status = cmp.Or(strings.TrimSpace(wm.Status), HistoryStatusCommitted)
+			if in.AccumulateWatermarkCounts {
+				wm.ImportedQACount += res.ImportedQACount
+				wm.ImportedTraceCount += res.ImportedTraceCount
+				wm.DedupSkippedCount += res.DedupSkippedCount
+			}
 			savedWM, wmErr := upsertHistoryWatermarkTx(ctx, tx, wm, now)
 			if wmErr != nil {
 				return wmErr
@@ -1420,4 +1457,249 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 		return res, unboundErr
 	}
 	return res, nil
+}
+
+const historyDedupTaskPrefix = "lh_dedup:"
+
+func extractMessageIDFromMetaJSON(metaJSON string) string {
+	if strings.TrimSpace(metaJSON) == "" {
+		return ""
+	}
+	var meta map[string]any
+	if json.Unmarshal([]byte(metaJSON), &meta) != nil || meta == nil {
+		return ""
+	}
+	return strings.TrimSpace(mapStringField(meta, "message_id"))
+}
+
+// reconcileLiveCaptureWithHistoryTx implements reverse cross-channel deduplication,
+// user-erased tombstone protection, and pre-connection 'local_history' session merge
+// when a live POST /ingest capture arrives for a session with historical records.
+func reconcileLiveCaptureWithHistoryTx(ctx context.Context, tx *sql.Tx, m UnifiedMessage, now string) (dedupTask, dedupPurpose string, matched bool, err error) {
+	datasetID := strings.TrimSpace(m.DatasetID)
+	sessionID := strings.TrimSpace(m.SessionID)
+	if datasetID == "" || sessionID == "" || (m.Kind != "capture_qa" && m.Kind != "capture_trace") {
+		return "", "", false, nil
+	}
+
+	reqMsgID := extractMessageIDFromMetaJSON(m.MetaJSON)
+	inBody := unpackStoredMessageContent(m.PayloadJSON)
+	var inExactH, inCleanH, inCallID, inTraceFP string
+	switch m.Kind {
+	case "capture_qa":
+		if inBody != nil {
+			q := mapStringField(inBody, "question")
+			a := mapStringField(inBody, "answer")
+			if strings.TrimSpace(q) != "" || strings.TrimSpace(a) != "" {
+				inExactH, inCleanH = historyQAFingerprints(q, a)
+			}
+		}
+	case "capture_trace":
+		if inBody != nil {
+			inCallID = strings.TrimSpace(mapStringField(inBody, "call_id", "tool_call_id", "id"))
+			tool := mapStringField(inBody, "origin_function", "tool_name")
+			if strings.TrimSpace(tool) != "" {
+				params := firstMapValue(inBody, "method_params", "tool_input", "params", "arguments")
+				ret := firstMapValue(inBody, "method_return_value", "result", "output", "tool_output")
+				errText := mapStringField(inBody, "error_message")
+				inTraceFP = historyTraceFingerprint(tool, params, ret, errText)
+			}
+		}
+		if inCallID == "" && strings.HasPrefix(reqMsgID, "tool:") {
+			inCallID = strings.TrimSpace(strings.TrimPrefix(reqMsgID, "tool:"))
+		}
+	}
+
+	type historyCheckRow struct {
+		rowID         int64
+		agentID       string
+		userID        string
+		kind          string
+		archiveState  string
+		captureOrigin string
+		messageID     string
+		qaHash        string
+		qaCleanHash   string
+		traceHash     string
+		callID        string
+		payloadJSON   string
+	}
+	rows, err := queryOptionalList(ctx, tx,
+		`SELECT row_id, agent_id, user_id, kind, archive_state,
+		        coalesce(json_extract(meta_json,'$.capture_origin'),''),
+		        coalesce(json_extract(meta_json,'$.message_id'),''),
+		        coalesce(json_extract(meta_json,'$.qa_hash'),''),
+		        coalesce(json_extract(meta_json,'$.qa_clean_hash'),''),
+		        coalesce(json_extract(meta_json,'$.trace_hash'),''),
+		        coalesce(json_extract(meta_json,'$.call_id'),''),
+		        payload_json
+		 FROM messages WHERE dataset_id=? AND session_id=?
+		 ORDER BY row_id ASC`,
+		func(row scanner) (r historyCheckRow, scanErr error) {
+			scanErr = row.Scan(&r.rowID, &r.agentID, &r.userID, &r.kind, &r.archiveState,
+				&r.captureOrigin, &r.messageID, &r.qaHash, &r.qaCleanHash, &r.traceHash, &r.callID, &r.payloadJSON)
+			return
+		}, datasetID, sessionID)
+	if err != nil {
+		return "", "", false, err
+	}
+
+	var idAvailableRowID int64
+	idTombstoned := false
+	var fpAvailableRowID int64
+	fpTombstoned := false
+
+	for _, r := range rows {
+		if r.captureOrigin != CaptureOriginHistoryImport || r.kind != m.Kind {
+			continue
+		}
+		idMatch := reqMsgID != "" && r.messageID == reqMsgID
+		if !idMatch && m.Kind == "capture_trace" && inCallID != "" {
+			rowCID := cmp.Or(strings.TrimSpace(r.callID), strings.TrimSpace(strings.TrimPrefix(r.messageID, "tool:")))
+			if rowCID == "" && r.archiveState != "deleted" && r.payloadJSON != "" && r.payloadJSON != "{}" {
+				if rBody := unpackStoredMessageContent(r.payloadJSON); rBody != nil {
+					rowCID = strings.TrimSpace(mapStringField(rBody, "call_id", "tool_call_id", "id"))
+				}
+			}
+			idMatch = rowCID != "" && rowCID == inCallID
+		}
+
+		fpMatch := false
+		switch m.Kind {
+		case "capture_qa":
+			if inExactH != "" {
+				rExact, rClean := strings.TrimSpace(r.qaHash), strings.TrimSpace(r.qaCleanHash)
+				if rExact == "" && r.payloadJSON != "" && r.payloadJSON != "{}" {
+					if rBody := unpackStoredMessageContent(r.payloadJSON); rBody != nil {
+						rq := mapStringField(rBody, "question")
+						ra := mapStringField(rBody, "answer")
+						if strings.TrimSpace(rq) != "" || strings.TrimSpace(ra) != "" {
+							rExact, rClean = historyQAFingerprints(rq, ra)
+						}
+					}
+				}
+				if rExact != "" {
+					fpMatch = inExactH == rExact || inCleanH == rExact ||
+						(rClean != "" && (inExactH == rClean || inCleanH == rClean))
+				}
+			}
+		case "capture_trace":
+			if inTraceFP != "" {
+				rFP := strings.TrimSpace(r.traceHash)
+				if rFP == "" && r.payloadJSON != "" && r.payloadJSON != "{}" {
+					if rBody := unpackStoredMessageContent(r.payloadJSON); rBody != nil {
+						rt := mapStringField(rBody, "origin_function", "tool_name")
+						if strings.TrimSpace(rt) != "" {
+							rParams := firstMapValue(rBody, "method_params", "tool_input", "params", "arguments")
+							rRet := firstMapValue(rBody, "method_return_value", "result", "output", "tool_output")
+							rErr := mapStringField(rBody, "error_message")
+							rFP = historyTraceFingerprint(rt, rParams, rRet, rErr)
+						}
+					}
+				}
+				fpMatch = rFP != "" && inTraceFP == rFP
+			}
+		}
+
+		if idMatch {
+			if r.archiveState == "deleted" {
+				idTombstoned = true
+			} else if r.archiveState == "available" && idAvailableRowID == 0 {
+				idAvailableRowID = r.rowID
+			}
+		}
+		if fpMatch {
+			if r.archiveState == "available" && fpAvailableRowID == 0 {
+				fpAvailableRowID = r.rowID
+			} else if r.archiveState == "deleted" {
+				fpTombstoned = true
+			}
+		}
+	}
+
+	if idTombstoned || (idAvailableRowID == 0 && fpAvailableRowID == 0 && fpTombstoned) {
+		return "", "", false, ErrConflict
+	}
+	matchedRowID := cmp.Or(idAvailableRowID, fpAvailableRowID)
+
+	// Migrate pre-connection user_id='local_history' rows of the same host to (m.AgentID, m.UserID)
+	// inside the same WriteTx so resuming an imported session merges into one sessions summary row.
+	migratedMain := false
+	liveAgent := strings.TrimSpace(m.AgentID)
+	liveUser := strings.TrimSpace(m.UserID)
+	if liveAgent != "" && liveUser != "" && liveUser != HistoryLocalUserID {
+		var rawLiveKind string
+		_ = tx.QueryRowContext(ctx, `SELECT kind FROM agents WHERE id=?`, liveAgent).Scan(&rawLiveKind)
+		liveKind := normalizeHistoryAgentKind(rawLiveKind)
+
+		oldAgents := make(map[string]bool)
+		canMigrateAgent := func(oldAg string) bool {
+			oldAg = strings.TrimSpace(oldAg)
+			if oldAg == "" {
+				return false
+			}
+			if liveKind == "" || oldAg == liveAgent {
+				return true
+			}
+			return normalizeHistoryAgentKind(oldAg) == liveKind
+		}
+		for _, r := range rows {
+			if r.archiveState != "deleted" && r.userID == HistoryLocalUserID && canMigrateAgent(r.agentID) {
+				oldAgents[strings.TrimSpace(r.agentID)] = true
+			}
+		}
+		sessOldAgents, sErr := queryStrings(ctx, tx,
+			`SELECT DISTINCT agent_id FROM sessions
+			 WHERE dataset_id=? AND session_id=? AND user_id=? AND status<>'deleted'`,
+			datasetID, sessionID, HistoryLocalUserID)
+		if sErr != nil {
+			return "", "", false, sErr
+		}
+		for _, oldAg := range sessOldAgents {
+			if canMigrateAgent(oldAg) {
+				oldAgents[strings.TrimSpace(oldAg)] = true
+			}
+		}
+
+		for oldAg := range oldAgents {
+			childSIDs, cErr := queryStrings(ctx, tx,
+				`SELECT DISTINCT session_id FROM sessions
+				 WHERE dataset_id=? AND parent_session_id=? AND agent_id=? AND user_id=? AND status<>'deleted'`,
+				datasetID, sessionID, oldAg, HistoryLocalUserID)
+			if cErr != nil {
+				return "", "", false, cErr
+			}
+			targetSIDs := append([]string{sessionID}, childSIDs...)
+			for _, sid := range targetSIDs {
+				if err := execSQL(ctx, tx,
+					`UPDATE messages SET agent_id=?, user_id=?, updated_at=?
+					 WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state<>'deleted'`,
+					liveAgent, liveUser, now, datasetID, sid, oldAg, HistoryLocalUserID); err != nil {
+					return "", "", false, err
+				}
+				if err := execSQL(ctx, tx,
+					`DELETE FROM sessions
+					 WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND status<>'deleted'`,
+					datasetID, sid, oldAg, HistoryLocalUserID); err != nil {
+					return "", "", false, err
+				}
+			}
+			for _, childSID := range childSIDs {
+				if err := RecomputeSessionSummaryTx(ctx, tx, datasetID, childSID); err != nil {
+					return "", "", false, err
+				}
+			}
+			migratedMain = true
+		}
+	}
+
+	if matchedRowID > 0 {
+		if migratedMain {
+			if err := RecomputeSessionSummaryTx(ctx, tx, datasetID, sessionID); err != nil {
+				return "", "", false, err
+			}
+		}
+		return fmt.Sprintf("%s%d", historyDedupTaskPrefix, matchedRowID), "archive_only", true, nil
+	}
+	return "", "", false, nil
 }

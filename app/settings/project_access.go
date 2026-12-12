@@ -242,6 +242,14 @@ func (a *Controller) ApplyAccessDirectory(directory AccessDirectory) {
 	if a.access.RemoveTarget != nil && !a.access.RemoveBusy && !directoryHasExactProject(directory.Projects, a.access.RemoveTarget.ID, a.access.RemoveTarget.Dataset) {
 		a.clearProjectRemoveDialog()
 	}
+	for id, st := range a.access.HistoryImports {
+		if st == nil || !directoryHasExactProject(directory.Projects, id, st.DatasetID) {
+			if st != nil {
+				st.RequestSeq++
+			}
+			delete(a.access.HistoryImports, id)
+		}
+	}
 	previous := a.config
 	byID := make(map[string]Project, len(directory.Projects))
 	for _, r := range directory.Projects {

@@ -5213,4 +5213,29 @@ func TestGatewayWireParityHistoricalConversationImport(t *testing.T) {
 	if !strings.Contains(archiveJSON, "RolloutWatermarkToken") {
 		t.Fatalf("MCP read_archive missed historical Codex session turn: %s", archiveJSON)
 	}
+
+	// Step 5: Verify IncludeToolTraces backfill & GetHistoryImportStatus wire parity.
+	runTrace, err := client.RunHistoryImport(ctx, wire.HistoryImportRunRequest{
+		ProjectID:         "proj-parity",
+		IncludeToolTraces: true,
+	})
+	check(err)
+	if !runTrace.Run.IncludeToolTraces || runTrace.Run.ImportedQACount != 0 || runTrace.Run.DedupSkippedCount < 5 {
+		t.Fatalf("expected QA dedup during IncludeToolTraces backfill run, got %+v", runTrace.Run)
+	}
+
+	statusOut, err := client.GetHistoryImportStatus(ctx, "proj-parity")
+	check(err)
+	if statusOut.Running || statusOut.ProjectID != "proj-parity" || statusOut.WatermarkCount != 4 || len(statusOut.LatestRuns) < 3 {
+		t.Fatalf("unexpected GetHistoryImportStatus response: %+v", statusOut)
+	}
+	foundTraceFlaggedRun := false
+	for _, runSummary := range statusOut.LatestRuns {
+		if runSummary.RunID == runTrace.Run.RunID && runSummary.IncludeToolTraces {
+			foundTraceFlaggedRun = true
+		}
+	}
+	if !foundTraceFlaggedRun {
+		t.Fatalf("GetHistoryImportStatus lost persisted IncludeToolTraces=true on run %s: %+v", runTrace.Run.RunID, statusOut.LatestRuns)
+	}
 }

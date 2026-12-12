@@ -276,10 +276,7 @@ func parsePiStream(st *streamState) error {
 			isErr := msg["isError"] == true || msg["is_error"] == true
 			var errText string
 			if isErr {
-				errText = extractBlockText(resVal, false)
-				if len(errText) > 1000 {
-					errText = errText[:1000]
-				}
+				errText = truncateUTF8Bytes(extractBlockText(resVal, false), 1000)
 			}
 			status, classifiedErr := classifyToolResultStatus(agents.HostPi, toolName, params, resVal, isErr, errText)
 			traceMsgID := "tool:" + cmp.Or(callID, entryID)
