@@ -108,6 +108,6 @@ func TestStartLocalRuntimeUsesNativeHealthAndReusesOwner(t *testing.T) {
 }
 
 func TestNativeSetupDefaults(t *testing.T) {
-	requireEqual(t, DefaultVersion, "0.1.0-beta.5")
+	requireEqual(t, DefaultVersion, "0.1.0-beta.6")
 	requireTestf(t, len(ComponentIDs()) == 1 && ComponentIDs()[0] == "native-engine", "unexpected component IDs: %v", ComponentIDs())
 }
