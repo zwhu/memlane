@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"unicode"
+
+	"github.com/zwhu/memlane/core/engine"
 )
 
 func jsonList(value any) string {
@@ -15,63 +17,21 @@ func jsonList(value any) string {
 	return data
 }
 
-const maxChunkRunes = 1600
-
 // SplitChunks preserves source text, splitting at Markdown headings and bounding
 // large sections. Headings inside fenced blocks remain part of the code.
 func SplitChunks(text string) []ChunkRecord {
-	var chunks []ChunkRecord
-	var headings [6]string
-	var body strings.Builder
-	var fence string
-	flush := func() {
-		section := body.String()
-		if strings.TrimSpace(section) == "" {
-			return
-		}
-		body.Reset()
-		var path []string
-		for _, heading := range headings {
-			if heading != "" {
-				path = append(path, heading)
-			}
-		}
-		headingPath := strings.Join(path, " > ")
-		runes := []rune(section)
-		for len(runes) > 0 {
-			end := min(maxChunkRunes, len(runes))
-			if end < len(runes) {
-				for i := end - 1; i >= end/2; i-- {
-					if runes[i] == '\n' {
-						end = i + 1
-						break
-					}
-				}
-			}
-			chunks = append(chunks, ChunkRecord{ChunkIndex: len(chunks), HeadingPath: headingPath, Text: string(runes[:end])})
-			runes = runes[end:]
+	split := engine.SplitSearchChunks(text)
+	if len(split) == 0 {
+		return nil
+	}
+	chunks := make([]ChunkRecord, len(split))
+	for i, tc := range split {
+		chunks[i] = ChunkRecord{
+			ChunkIndex:  tc.Index,
+			HeadingPath: tc.HeadingPath,
+			Text:        tc.Text,
 		}
 	}
-	for line := range strings.SplitAfterSeq(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if fence != "" {
-			if strings.HasPrefix(trimmed, fence) && strings.Trim(trimmed, fence[:1]) == "" {
-				fence = ""
-			}
-		} else if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			n := len(trimmed) - len(strings.TrimLeft(trimmed, trimmed[:1]))
-			fence = trimmed[:n]
-		} else {
-			level := len(trimmed) - len(strings.TrimLeft(trimmed, "#"))
-			if level >= 1 && level <= 6 && level < len(trimmed) && trimmed[level] == ' ' {
-				flush()
-				headings[level-1] = strings.TrimSpace(strings.TrimRight(trimmed[level:], "#"))
-				clear(headings[level:])
-			}
-		}
-		body.WriteString(line)
-	}
-	flush()
 	return chunks
 }
 

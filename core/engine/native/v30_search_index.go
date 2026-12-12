@@ -56,6 +56,9 @@ func (r SearchIndexRepo) DeleteSourceTx(ctx context.Context, tx *sql.Tx, dataset
 	case "memory", "common", "direct", "file":
 		column = "memory_id"
 	case "qa":
+		if rowID, ok := source.(int64); ok {
+			return engine.DeleteQASearchChunksTx(ctx, tx, dataset, []int64{rowID})
+		}
 		column = "message_row_id"
 	default:
 		return fmt.Errorf("%w: search source kind", engine.ErrInvalidArgument)

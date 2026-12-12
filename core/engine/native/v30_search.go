@@ -363,7 +363,7 @@ WITH matches AS MATERIALIZED (
   EXISTS (SELECT 1 FROM memories sm WHERE sm.dataset_id=?2 AND sm.lifecycle_state='superseded' AND EXISTS (SELECT 1 FROM json_each(sm.source_message_ids_json) je WHERE je.value=q.entry_id)),
   ` + directCoverage + `
  FROM matches c CROSS JOIN messages q ON q.row_id=c.message_row_id
- WHERE q.kind='capture_qa' AND q.archive_state='available' AND q.delivery_purpose='qa' AND q.extract_result_unknown=0 AND coalesce(json_extract(q.meta_json,'$.session_end_result_unknown'),0)=0 AND q.entry_id<>'' AND (?3='' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''),q.user_id)=?3)
+ WHERE q.kind='capture_qa' AND q.archive_state='available' AND q.delivery_purpose IN ('qa','archive_only') AND q.auxiliary_kind='' AND q.extract_result_unknown=0 AND coalesce(json_extract(q.meta_json,'$.session_end_result_unknown'),0)=0 AND q.entry_id<>'' AND (?3='' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''),q.user_id)=?3 OR coalesce(json_extract(q.meta_json,'$.capture_origin'),'')='history_import')
 )
 SELECT id,kind,title,content,score*CASE lifecycle_state WHEN 'stale' THEN 0.75 ELSE 1 END,raw_relevance,direct_match,session_id,sources,
  effective_date,code_anchors_json,source_phrases_json,superseded_memory_exists,
