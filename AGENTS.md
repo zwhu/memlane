@@ -58,6 +58,6 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 全仓索引见 [docs/README.md](docs/README.md)，按任务主题按需查阅：
 
 - **产品与安装**：[产品定义](docs/product/product.md) · [Roadmap](docs/product/roadmap.md) · [内测安装指南](docs/product/beta-install-guide.md)
-- **架构与协议**：[架构总览](docs/architecture/overview.md) · [架构边界契约](docs/architecture/boundaries.md) · [开发说明](docs/architecture/development.md) · [MCP 工具](docs/architecture/mcp.md) · [提炼流水线](docs/architecture/memory-extraction-pipeline.md) · [采集规则](docs/architecture/agent-capture-policy.md) · [有效模型契约](docs/architecture/agent-effective-model-contract-20261118.md)
+- **架构与协议**：[架构总览](docs/architecture/overview.md) · [架构边界契约](docs/architecture/boundaries.md) · [开发说明](docs/architecture/development.md) · [MCP 工具](docs/architecture/mcp.md) · [提炼流水线](docs/architecture/memory-extraction-pipeline.md) · [采集规则](docs/architecture/agent-capture-policy.md) · [历史会话导入](docs/architecture/historical-session-import.md) · [有效模型契约](docs/architecture/agent-effective-model-contract-20261118.md)
 - **界面与动效**：[V4 视觉与交互规范](docs/design/visual-standards-v4-20261120.md) · [MyGo 动效契约](docs/design/motion-implementation.md) · [V4 原型](docs/design/visual-v4-prototype/) · [首装向导原型](docs/design/onboarding-prototype/)
 - **工程与复盘**：[工程规范](docs/engineering/workflow.md) · [架构治理](docs/engineering/architecture-governance-and-py-freeze.md) · [缺陷复盘汇总](docs/engineering/defect-postmortems.md)
