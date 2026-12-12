@@ -64,11 +64,108 @@ type UnifiedStore = Store
 type Store struct {
 	*WriteCoordinator
 	path            string
+	cleanupDir      string
 	publicationGate chan struct{}
 }
 
 func (s *UnifiedStore) Close() error {
-	return errors.Join(s.Reader().Close(), s.Writer().Close())
+	var errs []error
+	if r := s.Reader(); r != nil {
+		errs = append(errs, r.Close())
+	}
+	if w := s.Writer(); w != nil {
+		errs = append(errs, w.Close())
+	}
+	if s.cleanupDir != "" {
+		errs = append(errs, os.RemoveAll(s.cleanupDir))
+	}
+	return errors.Join(errs...)
+}
+
+// OpenUnifiedStoreReadOnly opens an existing Unified Schema store strictly
+// read-only without creating the database file, running schema migrations, or
+// creating -wal/-shm journal sidecars in the store directory.
+func OpenUnifiedStoreReadOnly(path string) (*UnifiedStore, error) {
+	ctx := context.Background()
+	path, err := privatesqlite.AbsolutePath(path)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := validateStoreLocation(filepath.Dir(path), "", false); err != nil {
+		return nil, err
+	}
+	if err := privatesqlite.CheckPath(path); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, ErrInvalidArgument
+	}
+	if jInfo, jErr := os.Lstat(path + "-journal"); jErr == nil && jInfo.Size() > 0 {
+		return nil, fmt.Errorf("database has a rollback journal: %w", ErrConflict)
+	} else if jErr != nil && !errors.Is(jErr, os.ErrNotExist) {
+		return nil, jErr
+	}
+
+	dsnPath := path
+	cleanupDir := ""
+	q := url.Values{
+		"mode":      {"ro"},
+		"immutable": {"1"},
+		"_pragma":   {"query_only=ON", "temp_store=MEMORY", "cache_size=-16384"},
+	}
+	if wal, walErr := os.Lstat(path + "-wal"); walErr == nil && wal.Size() > 0 {
+		q.Del("immutable")
+		if _, shmErr := os.Lstat(path + "-shm"); shmErr == nil {
+			q.Set("readonly_shm", "1")
+			q.Add("_pragma", "busy_timeout=5000")
+		} else if errors.Is(shmErr, os.ErrNotExist) {
+			dir, tmpErr := os.MkdirTemp("", "memlane-ro-")
+			if tmpErr != nil {
+				return nil, tmpErr
+			}
+			copyPath := filepath.Join(dir, "store.sqlite3")
+			for _, suffix := range []string{"", "-wal"} {
+				if cpErr := copyVersionProbeFile(path+suffix, copyPath+suffix); cpErr != nil {
+					_ = os.RemoveAll(dir)
+					return nil, cpErr
+				}
+			}
+			dsnPath = copyPath
+			cleanupDir = dir
+		} else {
+			return nil, shmErr
+		}
+	} else if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
+		return nil, walErr
+	}
+
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(dsnPath), RawQuery: q.Encode()}
+	reader, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		if cleanupDir != "" {
+			_ = os.RemoveAll(cleanupDir)
+		}
+		return nil, err
+	}
+	reader.SetMaxOpenConns(4)
+	if _, err := unifiedVersion(ctx, reader, false); err != nil {
+		closeErr := reader.Close()
+		var rmErr error
+		if cleanupDir != "" {
+			rmErr = os.RemoveAll(cleanupDir)
+		}
+		return nil, errors.Join(err, closeErr, rmErr)
+	}
+	return &Store{
+		WriteCoordinator: NewWriteCoordinator(nil, reader),
+		path:             path,
+		cleanupDir:       cleanupDir,
+		publicationGate:  make(chan struct{}, 1),
+	}, nil
 }
 
 func OpenUnifiedStore(path string) (*UnifiedStore, error) {
@@ -113,6 +210,9 @@ func OpenUnifiedStore(path string) (*UnifiedStore, error) {
 
 // Store mutations share a gate in addition to the SQLite writer transaction.
 func (s *Store) WriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	if s.Writer() == nil {
+		return fmt.Errorf("store opened read-only: %w", ErrForbidden)
+	}
 	select {
 	case s.publicationGate <- struct{}{}:
 		defer func() { <-s.publicationGate }()

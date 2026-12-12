@@ -56,4 +56,5 @@ flowchart LR
 - [本地开发与运维说明](development.md)
 - [Agent 有效模型读取与调用契约](agent-effective-model-contract-20261118.md)
 - [记忆提炼拆分、切块与冲突审查设计](memory-extraction-pipeline.md)
+- [本机历史会话归档导入架构与契约](historical-session-import.md)
 - [架构守护、全仓零 Python 与定时巡检](../engineering/architecture-governance-and-py-freeze.md)

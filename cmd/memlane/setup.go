@@ -26,6 +26,9 @@ func runSetup(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if args[0] == "uninstall" {
 		return runUninstall(ctx, args[1:], stdout, stderr)
 	}
+	if args[0] == "history" {
+		return runSetupHistory(ctx, args[1:], stdout, stderr)
+	}
 	if handled, code := setupcli.DispatchIO(ctx, args, runtimeassets.FS, bootstrap.DefaultVersion, stdout, stderr); handled {
 		return code
 	}

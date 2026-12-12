@@ -168,6 +168,7 @@ type ProjectAccessState struct {
 	PermissionSaved                                  map[string]time.Time
 	SavingAccess, AccessErrors                       map[string]string
 	Queues                                           map[string]*ProjectQueueState
+	HistoryImports                                   map[string]*ProjectHistoryImportState
 }
 
 func (a *Controller) accessClient() (ProjectControlClient, bool) {
@@ -240,6 +241,14 @@ func (a *Controller) ApplyAccessDirectory(directory AccessDirectory) {
 	a.access.Directory, a.access.Loaded = directory, true
 	if a.access.RemoveTarget != nil && !a.access.RemoveBusy && !directoryHasExactProject(directory.Projects, a.access.RemoveTarget.ID, a.access.RemoveTarget.Dataset) {
 		a.clearProjectRemoveDialog()
+	}
+	for id, st := range a.access.HistoryImports {
+		if st == nil || !directoryHasExactProject(directory.Projects, id, st.DatasetID) {
+			if st != nil {
+				st.RequestSeq++
+			}
+			delete(a.access.HistoryImports, id)
+		}
 	}
 	previous := a.config
 	byID := make(map[string]Project, len(directory.Projects))

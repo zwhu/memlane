@@ -74,7 +74,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	var refs []datasetRef
 	var matchedNames map[codexThreadKey]string
 	if in.Filter == "raw" || in.Filter == "all" {
-		matchedNames = codexThreadNames(ctx, s.store.Reader(), nil, in.Query)
+		matchedNames = codexThreadNames(ctx, s.store.Reader(), nil, in.Query, s.cfg.DiscoveryOptions)
 	}
 	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		var err error
@@ -102,7 +102,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	applyCodexThreadNames(ctx, s.store.Reader(), sessions)
+	applyCodexThreadNames(ctx, s.store.Reader(), sessions, s.cfg.DiscoveryOptions)
 	hits := []engine.SearchHit{}
 	if in.Semantic && len(refs) > 0 {
 		scopes := make([]engine.Scope, 0, len(refs))
@@ -414,6 +414,6 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	applyCodexThreadNames(ctx, s.store.Reader(), sessions)
+	applyCodexThreadNames(ctx, s.store.Reader(), sessions, s.cfg.DiscoveryOptions)
 	writeJSON(w, 200, map[string]any{"recent_searches": s.searches.recent(limit), "recent_items": items, "generation": catalogGeneration, "knowledge_items": items, "session_items": sessions})
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/settings"
+	"github.com/zwhu/memlane/core/wire"
 )
 
 // TestCaptureVisualCompareScreenshots renders 1200x820 @2x PNG snapshots across
@@ -294,13 +295,39 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		require(t, ttSt.HasText(toolEvidenceOff), "global tool settings are missing the recording policy")
 
 		projectSettings, _ := projectQueueFixture()
+		projectSettings.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777"}
+		projectSettings.syncSettingsTransport()
 		projectSettings.SetAppearancePreferenceForTest(dark)
 		ttProject := ui.NewTester(projectSettings.View, 1200, 820)
 		ttProject.SetDark(dark)
 		ttProject.Frame()
-		ttProject.Scroll(900, 650, 0, 580)
+		ttProject.Scroll(900, 650, 0, 680)
 		save("settings-project-tool-evidence", ttProject, dark)
 		require(t, ttProject.HasText(toolEvidenceOff), "project tool settings are missing the recording policy")
+		require(t, ttProject.HasText("历史对话导入") && ttProject.HasText("扫描本机记录"), "project settings are missing the history import section")
+
+		if len(projectSettings.access.Directory.Projects) > 0 {
+			proj0 := projectSettings.access.Directory.Projects[0]
+			if projectSettings.access.HistoryImports == nil {
+				projectSettings.access.HistoryImports = make(map[string]*settings.ProjectHistoryImportState)
+			}
+			projectSettings.access.HistoryImports[proj0.ID] = &settings.ProjectHistoryImportState{
+				ProjectID: proj0.ID,
+				DatasetID: proj0.Dataset,
+				ScanDone:  true,
+				Preview: &wire.HistoryImportProjectPreview{
+					ProjectID:       proj0.ID,
+					ProjectName:     proj0.Name,
+					DatasetID:       proj0.Dataset,
+					NewSessions:     2,
+					UpdatedSessions: 1,
+					NewQACount:      14,
+				},
+			}
+			ttProject.Frame()
+			save("settings-project-history-import-preview", ttProject, dark)
+			require(t, ttProject.HasText("导入归档"), "project history import preview is missing the confirm action")
+		}
 
 		st.access.SettingsSection = "服务"
 		tokenDir, err := filepath.EvalSymlinks(t.TempDir())

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -11,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/hooks"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 type rawItem struct {
@@ -201,7 +204,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	applyCodexThreadNames(ctx, s.store.Reader(), out.Items)
+	applyCodexThreadNames(ctx, s.store.Reader(), out.Items, s.cfg.DiscoveryOptions)
 	writeJSON(w, 200, out)
 }
 
@@ -345,7 +348,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	if catalogFound {
 		related[0].Label = history.Label
 		related[0].ChildrenPreview = subagents
-		applyCodexThreadNames(ctx, s.store.Reader(), related)
+		applyCodexThreadNames(ctx, s.store.Reader(), related, s.cfg.DiscoveryOptions)
 		history.Label = related[0].Label
 		if len(related) > 1 {
 			parentLabel, parentHostNamed = related[1].Label, related[1].HostNamed
@@ -414,7 +417,7 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, backfillRawSessionAgents(ctx, s.store.Reader(), items)) {
 		return
 	}
-	applyCodexThreadNames(ctx, s.store.Reader(), items)
+	applyCodexThreadNames(ctx, s.store.Reader(), items, s.cfg.DiscoveryOptions)
 	writeJSON(w, 200, items[0])
 }
 
@@ -558,10 +561,26 @@ func backfillSourceAgents(ctx context.Context, db sqlRead, sources []sessionAgen
 	}
 	for _, source := range sources {
 		if *source.id != "" && *source.kind == "" {
-			*source.kind = kinds[*source.id]
+			*source.kind = cmp.Or(kinds[*source.id], fallbackKnownHostKind(*source.id))
 		}
 	}
 	return nil
+}
+
+func fallbackKnownHostKind(raw string) string {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	switch cleaned {
+	case "claude-code":
+		cleaned = agents.HostClaudeCode
+	case "trae-ide":
+		cleaned = agents.HostTraeIDE
+	case "agy":
+		cleaned = agents.HostAntigravity
+	}
+	if slices.Contains(agents.AllowedKinds(), cleaned) {
+		return cleaned
+	}
+	return hooks.CanonicalHost(raw)
 }
 
 func resolveSourceAgents(ctx context.Context, db sqlRead, targets []sessionAgentFields, pairs [][3]string, inferSessionOwner bool) error {

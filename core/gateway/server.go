@@ -20,6 +20,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/agentauth"
+	"github.com/zwhu/memlane/core/wire"
 	"github.com/zwhu/memlane/kit/agents"
 )
 
@@ -97,6 +98,10 @@ type Server struct {
 
 	monitorHistory runtimeMonitorHistory
 	events         *eventBus
+
+	historyImportMu      sync.Mutex
+	historyImportStateMu sync.Mutex
+	activeHistoryRun     *wire.HistoryImportRunSummary
 }
 
 // agentHookErrorRecord holds only identifiers and fixed reason codes.
@@ -358,6 +363,9 @@ func (s *Server) routes() http.Handler {
 		{"DELETE /api/generation/profiles/{id}", s.removeProfile},
 		{"POST /api/generation/validate", s.validateProfileSync},
 		{"POST /api/generation/activate", s.activateProfile},
+		{"POST /api/history-imports/scan", s.historyImportsScan},
+		{"POST /api/history-imports", s.historyImportsRun},
+		{"GET /api/history-imports/status", s.historyImportsStatus},
 		{"POST /ingest", s.agentOnly(s.ingest)},
 		{"POST /recall", s.agentOnly(s.recall)},
 		{"POST /session-end", s.agentOnly(s.sessionEnd)},

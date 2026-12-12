@@ -30,6 +30,7 @@ import (
 	"github.com/zwhu/memlane/core/gateway/mcp"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/core/profiles"
+	"github.com/zwhu/memlane/core/wire"
 	"github.com/zwhu/memlane/kit/agents"
 )
 
@@ -4833,5 +4834,408 @@ func TestGatewayWireParityForgottenDetailAndVisibility(t *testing.T) {
 		if hit.DocumentID == "mem-old" {
 			t.Fatalf("Search semantic_hits leaked superseded memory mem-old: %+v", searchRes.SemanticHits)
 		}
+	}
+}
+
+type historyFTSWireEngine struct {
+	wireEngine
+	store *domain.UnifiedStore
+}
+
+func (e *historyFTSWireEngine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+	exact, words := engine.TokenizeLexical(req.Query)
+	terms := append(slices.Clone(exact), words...)
+	var matchParts []string
+	seen := make(map[string]bool)
+	for _, tok := range terms {
+		tok = strings.TrimSpace(tok)
+		if tok == "" || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		escaped := strings.ReplaceAll(tok, `"`, `""`)
+		matchParts = append(matchParts, `"`+escaped+`"`)
+	}
+	if len(matchParts) == 0 {
+		return engine.SearchResult{OK: true}, nil
+	}
+	ftsQuery := strings.Join(matchParts, " OR ")
+
+	var hits []engine.SearchHit
+	seenEntries := make(map[string]bool)
+	for _, scope := range req.Scopes {
+		rows, err := e.store.Reader().QueryContext(ctx, `
+			SELECT q.entry_id, q.dataset_id, q.session_id,
+			       coalesce(json_extract(q.meta_json,'$.archive_title'),''),
+			       c.content
+			FROM search_fts
+			JOIN search_chunks c ON c.chunk_rowid = search_fts.rowid
+			JOIN messages q ON q.dataset_id = c.dataset_id AND q.row_id = c.message_row_id
+			WHERE search_fts MATCH ?
+			  AND c.dataset_id = ?
+			  AND c.source_kind = 'qa'
+			  AND q.kind = 'capture_qa'
+			  AND q.archive_state = 'available'
+			  AND q.delivery_purpose IN ('qa','archive_only')
+			  AND q.auxiliary_kind = ''
+			  AND q.entry_id <> ''
+			  AND (? = '' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''), q.user_id) = ?
+			       OR coalesce(json_extract(q.meta_json,'$.capture_origin'),'') = 'history_import')
+			ORDER BY bm25(search_fts) ASC`,
+			ftsQuery, scope.DatasetID, scope.UserID, scope.UserID)
+		if err != nil {
+			return engine.SearchResult{}, err
+		}
+		for rows.Next() {
+			var entryID, ds, sid, title, snippet string
+			if scanErr := rows.Scan(&entryID, &ds, &sid, &title, &snippet); scanErr != nil {
+				_ = rows.Close()
+				return engine.SearchResult{}, scanErr
+			}
+			key := ds + "\x00" + entryID
+			if seenEntries[key] {
+				continue
+			}
+			seenEntries[key] = true
+			hits = append(hits, engine.SearchHit{
+				DocumentID: "rawqa:" + entryID,
+				DatasetID:  ds,
+				Title:      title,
+				Snippet:    snippet,
+				Score:      0.92,
+				NativeKind: "qa",
+				SourceType: engine.SearchSourceRawQA,
+				Metadata: map[string]any{
+					"native_kind":      "qa",
+					"session_id":       sid,
+					"source_entry_ids": []string{entryID},
+				},
+			})
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return engine.SearchResult{}, err
+		}
+		_ = rows.Close()
+	}
+	return engine.SearchResult{OK: true, Hits: hits}, nil
+}
+
+func TestGatewayWireParityHistoricalConversationImport(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile := func(p, body string) {
+		t.Helper()
+		check(os.MkdirAll(filepath.Dir(p), 0o700))
+		check(os.WriteFile(p, []byte(body), 0o600))
+	}
+
+	home := t.TempDir()
+	projectDir := filepath.Join(home, "work", "memlane-parity")
+	unmatchedDir := filepath.Join(home, "work", "unmatched-parity")
+	check(os.MkdirAll(projectDir, 0o700))
+	check(os.MkdirAll(unmatchedDir, 0o700))
+
+	const (
+		codexSessID = "11111111-aaaa-4111-8111-111111111111"
+		claudeSess  = "claude-parity-sess"
+		piSess      = "pi-parity-sess"
+		agyUUID     = "22222222-bbbb-4222-8222-222222222222"
+	)
+
+	// 1. Synthetic transcripts across all 4 supported v1 hosts (codex, claude_code, pi, antigravity) + 1 unmatched workspace.
+	codexPath := filepath.Join(home, ".codex", "sessions", "2026", "12", "12", "rollout-"+codexSessID+".jsonl")
+	writeFile(codexPath, strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-12T08:00:00Z","payload":{"id":"` + codexSessID + `","cwd":"` + projectDir + `","thread_source":"user"}}`,
+		`{"timestamp":"2026-12-12T08:01:00Z","type":"event_msg","payload":{"type":"user_message","turn_id":"cx-t1","message":"Explain Codex RolloutWatermarkToken persistence"}}`,
+		`{"timestamp":"2026-12-12T08:01:04Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"cx-t1","last_agent_message":"RolloutWatermarkToken persists cursor offsets in ops_records."}}`,
+	}, "\n")+"\n")
+
+	claudePath := filepath.Join(home, ".claude", "projects", "-work-memlane-parity", claudeSess+".jsonl")
+	writeFile(claudePath, strings.Join([]string{
+		`{"type":"user","uuid":"cl-u1","sessionId":"` + claudeSess + `","cwd":"` + projectDir + `","timestamp":"2026-12-12T09:00:00Z","message":{"role":"user","content":"Verify ClaudeSlugCwdCanonicalToken routing"}}`,
+		`{"type":"assistant","uuid":"cl-a1","timestamp":"2026-12-12T09:00:03Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"ClaudeSlugCwdCanonicalToken reads JSONL cwd directly without slug reversal."}]}}`,
+	}, "\n")+"\n")
+
+	piPath := filepath.Join(home, ".pi", "agent", "sessions", "parity", "pi-parity.jsonl")
+	piInitialLines := []string{
+		`{"type":"session","version":3,"id":"` + piSess + `","timestamp":"2026-12-12T10:00:00Z","cwd":"` + projectDir + `"}`,
+		`{"type":"message","id":"pi-u1","timestamp":"2026-12-12T10:01:00Z","message":{"role":"user","content":[{"type":"text","text":"Check PiArchiveOnlyDistillZeroToken invariant"}]}}`,
+		`{"type":"message","id":"pi-a1","timestamp":"2026-12-12T10:01:02Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"PiArchiveOnlyDistillZeroToken guarantees InboxPending stays zero."}]}}`,
+	}
+	writeFile(piPath, strings.Join(piInitialLines, "\n")+"\n")
+
+	check(os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o700))
+	agyTranscript := filepath.Join(home, ".gemini", "antigravity", "brain", agyUUID, ".system_generated", "logs", "transcript.jsonl")
+	writeFile(agyTranscript, strings.Join([]string{
+		`{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T11:00:00Z","content":"<USER_REQUEST>\nVerify AntigravityPrefixToken normalization\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n{\"workspace\":\"` + projectDir + `\"}\n</ADDITIONAL_METADATA>"}`,
+		`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-12T11:00:05Z","content":"AntigravityPrefixToken normalizes session IDs as antigravity-<uuid>."}`,
+	}, "\n")+"\n")
+
+	unmatchedPath := filepath.Join(home, ".claude", "projects", "-work-unmatched-parity", "unmatched.jsonl")
+	writeFile(unmatchedPath, strings.Join([]string{
+		`{"type":"user","uuid":"un-u1","sessionId":"unmatched-1","cwd":"` + unmatchedDir + `","timestamp":"2026-12-12T11:30:00Z","message":{"role":"user","content":"Unmatched prompt"}}`,
+		`{"type":"assistant","uuid":"un-a1","timestamp":"2026-12-12T11:30:02Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Unmatched reply"}]}}`,
+	}, "\n")+"\n")
+
+	storeDir := t.TempDir()
+	store, err := domain.OpenUnifiedStore(filepath.Join(storeDir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	check(store.UpsertProject(ctx, domain.Project{
+		ID: "proj-parity", Name: "ParityProject", DatasetID: "ds-parity", AutoCapture: true, Aliases: []string{projectDir},
+	}))
+
+	// Configure a Pi connection in waiting_session state to verify historical import never spoofs it to healthy.
+	const (
+		mgmtTok  = "wire-parity-history-import-mgmt-tok-32"
+		piKeyTok = "wire-parity-history-import-pi-agent-32"
+		mcpTok   = "wire-parity-history-import-mcp-agent-32"
+	)
+	piProfile := filepath.Join(home, ".pi", "agent")
+	piKeyFile := filepath.Join(storeDir, "pi.key")
+	writeFile(piKeyFile, piKeyTok)
+	_, err = hooks.InstallHostConfig(hooks.InstallOptions{
+		Host:       hooks.HostPi,
+		ProfileDir: piProfile,
+		HomeDir:    home,
+		GatewayURL: "http://127.0.0.1:18791",
+		KeyFile:    piKeyFile,
+		StoreRoot:  storeDir,
+		Apply:      true,
+	})
+	check(err)
+	check(store.UpsertAgent(ctx, domain.Agent{
+		ID:            "pi",
+		Name:          "pi",
+		Kind:          agents.HostPi,
+		HostProfile:   piProfile,
+		KeyFile:       piKeyFile,
+		DefaultAccess: domain.AccessMaintain,
+	}))
+	// Register an MCP agent with UUID PrincipalID to also verify v30_search user filter compatibility.
+	check(store.UpsertAgent(ctx, domain.Agent{
+		ID:            "mcp-caller",
+		Name:          "MCP Caller",
+		Kind:          agents.HostClaudeCode,
+		PrincipalID:   "33333333-cccc-4333-8333-333333333333",
+		DefaultAccess: domain.AccessRead,
+	}))
+
+	eng := &historyFTSWireEngine{store: store}
+	mcpSrv, err := mcp.NewServer(mcp.Config{Store: store, Engine: eng})
+	check(err)
+
+	srv, err := gateway.NewServer(gateway.Config{
+		Store:           store,
+		Engine:          eng,
+		MCPHandler:      mcpSrv.Handler(),
+		ManagementToken: mgmtTok,
+		AgentTokens:     map[string]string{"pi": piKeyTok, "mcp-caller": mcpTok},
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home:     home,
+			AppDirs:  []string{},
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+			Environ:  func(string) string { return "" },
+		},
+	})
+	check(err)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		check(srv.Shutdown(context.Background()))
+		ts.Close()
+	})
+
+	client, err := api.NewClient(api.Config{BaseURL: ts.URL, ManagementToken: mgmtTok})
+	check(err)
+
+	// Step 1: ScanHistoryImports -> 0 DB writes, matched preview counts for all 4 hosts, unmatched workspace preview.
+	scan1, err := client.ScanHistoryImports(ctx, wire.HistoryImportScanRequest{})
+	check(err)
+	if scan1.NewSessions != 4 || scan1.NewQACount != 4 || len(scan1.MatchedProjects) != 1 || len(scan1.MatchedProjects[0].Agents) != 4 {
+		t.Fatalf("unexpected initial scan preview across 4 hosts: %+v", scan1)
+	}
+	if len(scan1.UnmatchedWorkspaces) != 1 || scan1.UnmatchedWorkspaces[0].SessionCount != 1 {
+		t.Fatalf("unexpected unmatched workspace preview: %+v", scan1.UnmatchedWorkspaces)
+	}
+	var msgCount, opsCount int
+	check(store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages`).Scan(&msgCount))
+	check(store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM ops_records WHERE kind='legacy_history'`).Scan(&opsCount))
+	if msgCount != 0 || opsCount != 0 {
+		t.Fatalf("ScanHistoryImports performed DB writes: messages=%d legacy_history_ops=%d", msgCount, opsCount)
+	}
+
+	// Step 2: RunHistoryImport -> 4 sessions imported, InboxPending == 0, /api/connections waiting_session NOT spoofed.
+	run1, err := client.RunHistoryImport(ctx, wire.HistoryImportRunRequest{Trigger: "desktop_ui"})
+	check(err)
+	if run1.Run.Status != domain.HistoryStatusSucceeded || run1.Run.SessionsTouched != 4 || run1.Run.ImportedQACount != 4 {
+		t.Fatalf("unexpected RunHistoryImport result: %+v", run1.Run)
+	}
+	projView, err := client.GetProject(ctx, "proj-parity")
+	check(err)
+	if projView.Inbox.Pending != 0 || projView.Inbox.Processing != 0 {
+		t.Fatalf("archive-only historical import queued inbox distillation work: %+v", projView.Inbox)
+	}
+
+	var connResp struct {
+		Connections []struct {
+			ID      string `json:"instance_id"`
+			Kind    string `json:"kind"`
+			Status  string `json:"status"`
+			Capture *struct {
+				State string `json:"state"`
+			} `json:"capture"`
+		} `json:"connections"`
+	}
+	check(client.ControlConnections(ctx, true, &connResp))
+	foundPiWaiting := false
+	for _, c := range connResp.Connections {
+		if c.ID == "pi" {
+			if c.Capture == nil || c.Capture.State != "waiting_session" {
+				t.Fatalf("historical import spoofed pi connection capture state: %+v", c)
+			}
+			foundPiWaiting = true
+		}
+	}
+	if !foundPiWaiting {
+		t.Fatalf("pi connection row missing from /api/connections: %+v", connResp.Connections)
+	}
+
+	// Step 3: Re-run RunHistoryImport -> O(1) unchanged skip + 0 duplicates; append a new turn -> incremental resume imports only 1 turn.
+	run2, err := client.RunHistoryImport(ctx, wire.HistoryImportRunRequest{ProjectID: "proj-parity"})
+	check(err)
+	if run2.Run.FilesUnchanged != 4 || run2.Run.ImportedQACount != 0 || run2.Run.DedupSkippedCount != 0 {
+		t.Fatalf("expected O(1) fast skip of all 4 unchanged files, got %+v", run2.Run)
+	}
+
+	piAppended := append(piInitialLines,
+		`{"type":"message","id":"pi-u2","timestamp":"2026-12-12T10:05:00Z","message":{"role":"user","content":[{"type":"text","text":"Verify IncrementalCursorAppendToken resume"}]}}`,
+		`{"type":"message","id":"pi-a2","timestamp":"2026-12-12T10:05:03Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"IncrementalCursorAppendToken resumes at ResumeByteOffset without duplicating turn 1."}]}}`,
+	)
+	writeFile(piPath, strings.Join(piAppended, "\n")+"\n")
+
+	run3, err := client.RunHistoryImport(ctx, wire.HistoryImportRunRequest{ProjectID: "proj-parity"})
+	check(err)
+	if run3.Run.FilesUnchanged != 3 || run3.Run.ImportedQACount != 1 || run3.Run.SessionsTouched != 1 {
+		t.Fatalf("expected incremental resume of 1 new turn (3 unchanged files), got %+v", run3.Run)
+	}
+	check(store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE dataset_id='ds-parity'`).Scan(&msgCount))
+	if msgCount != 5 {
+		t.Fatalf("total messages in ds-parity = %d, want 5 (zero duplicates)", msgCount)
+	}
+
+	// Step 4a: Verify /api/projects/{id}/raw-records & /api/raw-records/session-history.
+	rawPage, err := client.ListRawRecords(ctx, api.RawRecordsOptions{ProjectID: "proj-parity", Limit: 20})
+	check(err)
+	if len(rawPage.Items) != 4 {
+		t.Fatalf("ListRawRecords items = %d, want 4: %+v", len(rawPage.Items), rawPage.Items)
+	}
+	var histPage map[string]any
+	check(client.ControlSessionHistory(ctx, "ds-parity", "antigravity-"+agyUUID, domain.HistoryLocalUserID, agents.HostAntigravity, "", 0, 0, 20, &histPage))
+	qasRaw, _ := histPage["qas"].([]any)
+	if len(qasRaw) != 1 {
+		t.Fatalf("expected 1 QA in antigravity session-history, got %+v", histPage)
+	}
+	qa0, _ := qasRaw[0].(map[string]any)
+	if ms, _ := qa0["manual_extract_state"].(string); ms != "" {
+		t.Fatalf("imported QA exposed manual_extract_state=%q, want empty", ms)
+	}
+
+	// Step 4b: Verify POST /api/search (⌘K Semantic:true FTS5 rawqa: hit with SessionID / AgentID / UserID jump fields).
+	searchOut, err := client.Search(ctx, api.SearchRequest{
+		Query:     "IncrementalCursorAppendToken",
+		ProjectID: "proj-parity",
+		Limit:     10,
+		Semantic:  true,
+	})
+	check(err)
+	foundRawQAHit := false
+	for _, hit := range searchOut.SemanticHits {
+		if strings.HasPrefix(hit.DocumentID, "rawqa:lh_") &&
+			hit.SessionID == piSess && hit.AgentID == "pi" && hit.UserID == "pi" {
+			foundRawQAHit = true
+		}
+	}
+	if !foundRawQAHit {
+		t.Fatalf("POST /api/search missed enriched rawqa:lh_ hit with jump fields: %+v", searchOut.SemanticHits)
+	}
+
+	// Step 4c: Verify MCP recall (raw_qa) & MCP read_archive across imported historical sessions.
+	callMCP := func(name string, args map[string]any) string {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		})
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+		check(rErr)
+		req.Header.Set("X-Api-Key", mcpTok)
+		req.Header.Set("Content-Type", "application/json")
+		res, dErr := ts.Client().Do(req)
+		check(dErr)
+		raw, _ := io.ReadAll(res.Body)
+		check(res.Body.Close())
+		var reply struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		check(json.Unmarshal(raw, &reply))
+		if reply.Result.IsError || len(reply.Result.Content) == 0 {
+			t.Fatalf("MCP %s error: %s", name, raw)
+		}
+		return reply.Result.Content[0].Text
+	}
+
+	recallJSON := callMCP("recall", map[string]any{
+		"project_id": "proj-parity",
+		"query":      "ClaudeSlugCwdCanonicalToken",
+	})
+	if !strings.Contains(recallJSON, `"raw_qa"`) || !strings.Contains(recallJSON, `"rawqa:lh_`) || !strings.Contains(recallJSON, claudeSess) {
+		t.Fatalf("MCP recall missed historical Claude raw_qa hit: %s", recallJSON)
+	}
+
+	archiveJSON := callMCP("read_archive", map[string]any{
+		"project_id": "proj-parity",
+		"session_id": codexSessID,
+	})
+	if !strings.Contains(archiveJSON, "RolloutWatermarkToken") {
+		t.Fatalf("MCP read_archive missed historical Codex session turn: %s", archiveJSON)
+	}
+
+	// Step 5: Verify IncludeToolTraces backfill & GetHistoryImportStatus wire parity.
+	runTrace, err := client.RunHistoryImport(ctx, wire.HistoryImportRunRequest{
+		ProjectID:         "proj-parity",
+		IncludeToolTraces: true,
+	})
+	check(err)
+	if !runTrace.Run.IncludeToolTraces || runTrace.Run.ImportedQACount != 0 || runTrace.Run.DedupSkippedCount < 5 {
+		t.Fatalf("expected QA dedup during IncludeToolTraces backfill run, got %+v", runTrace.Run)
+	}
+
+	statusOut, err := client.GetHistoryImportStatus(ctx, "proj-parity")
+	check(err)
+	if statusOut.Running || statusOut.ProjectID != "proj-parity" || statusOut.WatermarkCount != 4 || len(statusOut.LatestRuns) < 3 {
+		t.Fatalf("unexpected GetHistoryImportStatus response: %+v", statusOut)
+	}
+	foundTraceFlaggedRun := false
+	for _, runSummary := range statusOut.LatestRuns {
+		if runSummary.RunID == runTrace.Run.RunID && runSummary.IncludeToolTraces {
+			foundTraceFlaggedRun = true
+		}
+	}
+	if !foundTraceFlaggedRun {
+		t.Fatalf("GetHistoryImportStatus lost persisted IncludeToolTraces=true on run %s: %+v", runTrace.Run.RunID, statusOut.LatestRuns)
 	}
 }
