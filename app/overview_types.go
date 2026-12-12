@@ -31,7 +31,7 @@ type overviewViewState struct {
 	BucketCache, V2DayBuckets                                                                                  map[string]int
 	HeatmapCache                                                                                               []overviewHeatmapCell
 	HeatmapGrowStart, heatmapTapStart, heatmapRingStart, activityFetchedAt, V2LoadedAt, LastBootstrapAttemptAt time.Time
-	heatmapTapDay, heatmapRingPrevDay, V2RecallStartedAt                                                       string
+	heatmapTapDay, heatmapRingPrevDay, V2RecallStartedAt, ActiveExtraction                                     string
 	heatmapTapPending, heatmapRingPending                                                                      bool
 	LastNavIndY                                                                                                float32
 	V2Generation                                                                                               int64
@@ -73,11 +73,13 @@ type overviewFailureTechRecord struct {
 	StageLabel, StageRaw, ErrorClass, ReasonLabel string
 	IsParentWrapper                               bool
 	ID, Run, Parent, Dataset, Origin              string
+	ExtractMethod                                 string
 	CreatedUTC, StartedUTC, EndedUTC              string
 }
 
 type failureDetailModel struct {
 	EventKey, DialogTitle, OperationTitle, Project, ReasonLabel, ErrorClass, Summary, Hint string
+	ExtractMethod, ActiveExtraction, ConversationOrigin                                    string
 	StageLabel, StageRaw, LocalTime, Duration, EventUTC                                    string
 	ServiceEndpoint, ServiceCommit, LogDir                                                 string
 	Datasets                                                                               []string
@@ -87,14 +89,14 @@ type failureDetailModel struct {
 }
 
 type overviewHydration struct {
-	FirstUseDays, TotalKnowledge int
-	Snapshot                     overviewSnapshot
-	Generation                   int64
-	Buckets                      map[string]int
-	RecallStartedAt              string
-	Events, History              []overviewEvent
-	More, HistoryLoaded          bool
-	Projects                     []api.ProjectSummary
+	FirstUseDays, TotalKnowledge      int
+	Snapshot                          overviewSnapshot
+	Generation                        int64
+	Buckets                           map[string]int
+	RecallStartedAt, ActiveExtraction string
+	Events, History                   []overviewEvent
+	More, HistoryLoaded               bool
+	Projects                          []api.ProjectSummary
 }
 
 type overviewRecallGroup struct {

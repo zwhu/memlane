@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zwhu/memlane/core/wire"
 )
 
 // The overview activity feed must surface captures and honest extraction
@@ -120,5 +122,81 @@ func TestOverviewActivityFailedRunBindsLatestFailureTimestampStartAndErrorCode(t
 	}
 	if ext.StartedAt != "2026-12-07T16:59:05Z" {
 		t.Fatalf("started_at = %q, want 2026-12-07T16:59:05Z", ext.StartedAt)
+	}
+}
+
+func TestOverviewActivityAndInboxFailuresPersistAndProjectExtractionTarget(t *testing.T) {
+	s, store, fake := testServer(t, func(cfg *Config) { cfg.SessionExtractFallback = 24 * time.Hour })
+	ctx := t.Context()
+	// Seed an active TRAE CLI generation profile.
+	_, err := store.Writer().ExecContext(ctx, `
+		UPDATE model_profiles SET is_active=0 WHERE is_active=1;
+		INSERT INTO model_profiles(profile_id,revision,digest,name,mode,provider,endpoint,model,credential_ref,credential_version,bridge_kind,bridge_provider,agent_model_mode,reasoning_effort,is_active,is_next,removed,created_at)
+		VALUES('agent-traex',1,'d1','TRAE CLI','agent_bridge','','','DeepSeek-V4.1-Flash','',0,'traex','','custom','low',1,0,0,'2026-12-12T00:00:00Z');
+	`)
+	if err != nil {
+		t.Fatalf("seed active model profile: %v", err)
+	}
+	// Seed a legacy failed message WITHOUT extract_bridge_kind/extract_model.
+	_, err = store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions(dataset_id,session_id,agent_id,user_id,title,status,is_top_level,qa_count,trace_count,archive_msg_count,started_at,last_activity_at,sort_ts_desc_key,updated_at)
+		VALUES('ds','legacy-sess','antigravity','u1','Legacy','active',1,1,0,1,'2026-12-11T08:00:00Z','2026-12-11T08:08:00Z',memlane_v30_sort('2026-12-11T08:08:00Z'),'2026-12-11T08:08:00Z');
+		INSERT INTO messages(task_id,entry_id,dataset_id,project_id,session_id,agent_id,user_id,kind,archive_state,capture_phase,extract_phase,event_at,payload_json,meta_json,updated_at)
+		VALUES('legacy-task','legacy-e1','ds','p','legacy-sess','antigravity','u1','capture_qa','available','saved','failed_permanent','2026-12-11T08:00:00Z','{}','{"extract_error_code":"codex_timeout"}','2026-12-11T08:08:00Z');
+	`)
+	if err != nil {
+		t.Fatalf("seed legacy failure: %v", err)
+	}
+	// Trigger a brand-new extraction failure while active profile is traex / DeepSeek-V4.1-Flash.
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	fake.extractErr = errors.New("extract failed")
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"new-fail","message_id":"m1","user_id":"u1","kind":"capture_qa","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
+	processExpectedInboxWork(t, s)
+	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"new-fail"}`, http.StatusAccepted)
+	processExpectedInboxWork(t, s)
+
+	type bootstrapResp struct {
+		Runs             []activityRun           `json:"pipeline_runs"`
+		Inbox            InboxSummary            `json:"inbox"`
+		ActiveExtraction *wire.ExtractionSummary `json:"active_extraction"`
+	}
+	got := manageJSON[bootstrapResp](t, s, "GET", "/api/overview/bootstrap?activity_limit=20", "", http.StatusOK)
+	if got.ActiveExtraction == nil || got.ActiveExtraction.BridgeKind != "traex" || got.ActiveExtraction.Model != "DeepSeek-V4.1-Flash" {
+		t.Fatalf("active_extraction = %+v, want traex/DeepSeek-V4.1-Flash", got.ActiveExtraction)
+	}
+	var legacyRun, newRun *activityRun
+	for i := range got.Runs {
+		r := &got.Runs[i]
+		if r.Kind != "extraction" {
+			continue
+		}
+		if strings.Contains(r.ID, `"legacy-sess"`) {
+			legacyRun = r
+		} else if strings.Contains(r.ID, `"new-fail"`) {
+			newRun = r
+		}
+	}
+	if legacyRun == nil || newRun == nil {
+		t.Fatalf("expected both legacy and new extraction runs, got %+v", got.Runs)
+	}
+	if legacyRun.ExtractBridgeKind != "" || legacyRun.ExtractProvider != "" || legacyRun.ExtractModel != "" {
+		t.Fatalf("legacy failure must NOT fabricate extraction target: %+v", legacyRun)
+	}
+	if newRun.ExtractBridgeKind != "traex" || newRun.ExtractModel != "DeepSeek-V4.1-Flash" {
+		t.Fatalf("new failure must persist and project extraction target, got %+v", newRun)
+	}
+	var foundNewFailure, foundLegacyFailure bool
+	for _, f := range got.Inbox.RecentFailures {
+		if f.ID == "legacy-task" {
+			foundLegacyFailure = true
+			if f.ExtractBridgeKind != "" || f.ExtractModel != "" {
+				t.Fatalf("legacy inbox failure must not fabricate extraction target: %+v", f)
+			}
+		} else if f.ExtractBridgeKind == "traex" && f.ExtractModel == "DeepSeek-V4.1-Flash" {
+			foundNewFailure = true
+		}
+	}
+	if !foundLegacyFailure || !foundNewFailure {
+		t.Fatalf("inbox recent_failures missing expected legacy/new target records: %+v", got.Inbox.RecentFailures)
 	}
 }

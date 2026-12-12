@@ -15,6 +15,9 @@ func (a *overviewPage) OpenFailureDetail(ev overviewEvent, loc *time.Location) {
 	if a.Diagnostics != nil {
 		source = a.Diagnostics()
 	}
+	if source.ActiveExtraction == "" && v.ActiveExtraction != "" {
+		source.ActiveExtraction = v.ActiveExtraction
+	}
 	detail := BuildFailureDetail(ev, source, loc)
 	if v.ExpandedEvent != ev.Key {
 		v.CopiedEvent = ""
@@ -52,12 +55,17 @@ func (a *overviewPage) RenderFailureDialog(c *ui.Context) {
 			if detail.FailureCount > 1 {
 				countVal = fmt.Sprintf("%d 次", detail.FailureCount)
 			}
+			extractVal := ""
+			if detail.ExtractMethod != "" || detail.ActiveExtraction != "" || detail.StageRaw == "cognify" || detail.StageRaw == "cognify_pipeline" || detail.StageRaw == "memify" || detail.StageRaw == "memify_pipeline" {
+				extractVal = failureExtractionDisplay(detail.ExtractMethod, detail.ActiveExtraction)
+			}
 			kitui.SectionCard(c, tok, "fail-overview", "概览", "", nil, func() {
 				for _, kv := range []struct {
 					label, val string
 					mono       bool
 				}{
 					{"所属项目", detail.Project, false}, {"任务操作", detail.OperationTitle, false}, {"失败环节", stageVal, false},
+					{"提炼方式", extractVal, false}, {"对话来源", detail.ConversationOrigin, false},
 					{"发生时间", firstNonEmpty(detail.LocalTime, "时间未知"), true}, {"持续耗时", detail.Duration, false}, {"失败次数", countVal, false},
 				} {
 					if kv.val != "" {

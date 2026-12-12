@@ -83,6 +83,9 @@ func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) f
 		}
 		result.Snapshot, result.Buckets, result.Events, result.More = buildOverviewFromBootstrap(projects, resp, 50)
 		result.FirstUseDays, result.Generation, result.TotalKnowledge, result.RecallStartedAt = resp.FirstUseDays, resp.Generation, resp.TotalKnowledgeCount, resp.RecallStartedAt
+		if resp.ActiveExtraction != nil {
+			result.ActiveExtraction = formatExtractionMethod(resp.ActiveExtraction.BridgeKind, resp.ActiveExtraction.Provider, resp.ActiveExtraction.Model)
+		}
 		for _, project := range resp.Projects {
 			result.Projects = append(result.Projects, api.ProjectSummary{ProjectID: project.ProjectID, CatalogVersion: project.CatalogVersion})
 		}

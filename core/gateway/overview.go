@@ -33,8 +33,9 @@ type overviewSnapshot struct {
 	RecallStartedAt  string                   `json:"recall_started_at"`
 	PipelineRuns     []activityRun            `json:"pipeline_runs"`
 	PipelineRunsMore bool                     `json:"pipeline_runs_more"`
-	Searches         []searchEntry            `json:"recent_searches"`
-	Inbox            InboxSummary             `json:"inbox"`
+	Searches         []searchEntry           `json:"recent_searches"`
+	Inbox            InboxSummary            `json:"inbox"`
+	ActiveExtraction *wire.ExtractionSummary `json:"active_extraction,omitempty"`
 }
 
 func localZone(now time.Time) string {
@@ -334,6 +335,11 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	out.Inbox, err = s.inbox.Summary(ctx, "")
 	if writeDomainError(w, err) {
 		return
+	}
+	if prof, perr := s.store.ActiveGenerationProfile(ctx); perr == nil {
+		if bk, pv, m := strings.TrimSpace(prof.BridgeKind), strings.TrimSpace(prof.Provider), strings.TrimSpace(prof.Model); bk != "" || pv != "" || m != "" {
+			out.ActiveExtraction = &wire.ExtractionSummary{BridgeKind: bk, Provider: pv, Model: m}
+		}
 	}
 	writeJSON(w, 200, out)
 }

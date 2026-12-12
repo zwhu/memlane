@@ -163,9 +163,12 @@ type OverviewSnapshot struct {
 	RecallStats      []OverviewRecallStat `json:"recall_query_stats"`
 	RecallEventsMore bool                 `json:"recall_events_more"`
 	RecallStartedAt  string               `json:"recall_started_at"`
-	Searches         []SearchHistoryEntry `json:"recent_searches"`
-	Inbox            InboxSummary         `json:"inbox"`
+	Searches         []SearchHistoryEntry    `json:"recent_searches"`
+	Inbox            InboxSummary            `json:"inbox"`
+	ActiveExtraction *ExtractionSummary      `json:"active_extraction,omitempty"`
 }
+
+type ExtractionSummary = wire.ExtractionSummary
 
 type OverviewRecallHit struct {
 	DatasetID  string `json:"dataset_id"`

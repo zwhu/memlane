@@ -10,21 +10,24 @@ import (
 // The native store has no pipeline-run table, so capture and extraction
 // activity is projected from the session directory and its archived QA.
 type activityRun struct {
-	ID         string `json:"id"`
-	RunID      string `json:"pipeline_run_id"`
-	ParentID   string `json:"parent_operation_id"`
-	DatasetID  string `json:"dataset_id"`
-	Kind       string `json:"kind"`
-	Pipeline   string `json:"pipeline_name"`
-	Operation  string `json:"operation_name"`
-	Status     string `json:"status"`
-	Outcome    string `json:"outcome"`
-	Background bool   `json:"background"`
-	ErrorClass string `json:"error_class"`
-	Origin     string `json:"origin"`
-	CreatedAt  string `json:"created_at"`
-	StartedAt  string `json:"started_at"`
-	EndedAt    string `json:"ended_at"`
+	ID                string `json:"id"`
+	RunID             string `json:"pipeline_run_id"`
+	ParentID          string `json:"parent_operation_id"`
+	DatasetID         string `json:"dataset_id"`
+	Kind              string `json:"kind"`
+	Pipeline          string `json:"pipeline_name"`
+	Operation         string `json:"operation_name"`
+	Status            string `json:"status"`
+	Outcome           string `json:"outcome"`
+	Background        bool   `json:"background"`
+	ErrorClass        string `json:"error_class"`
+	Origin            string `json:"origin"`
+	ExtractBridgeKind string `json:"extract_bridge_kind,omitempty"`
+	ExtractProvider   string `json:"extract_provider,omitempty"`
+	ExtractModel      string `json:"extract_model,omitempty"`
+	CreatedAt         string `json:"created_at"`
+	StartedAt         string `json:"started_at"`
+	EndedAt           string `json:"ended_at"`
 }
 
 const activityExtractRunning = `('claimed','dispatched','engine_waiting','engine_started')`
@@ -38,10 +41,11 @@ const activityExtractDone = `('succeeded','reviewed_empty')`
 // extraction run yet.
 func (out *overviewSnapshot) loadActivityRuns(ctx context.Context, db sqlRead, limit int) error {
 	type sessionActivity struct {
-		dataset, session, agent, user, lastActivity string
-		stateRank                                   int
-		sortKey                                     int64
-		startedAt, errorCode                        string
+		dataset, session, agent, user, lastActivity     string
+		stateRank                                       int
+		sortKey                                         int64
+		startedAt, errorCode                            string
+		extractBridgeKind, extractProvider, extractModel string
 	}
 	rows, err := readRows(ctx, db, `WITH top AS (
 		SELECT s.dataset_id,s.session_id,s.agent_id,s.user_id,s.last_activity_at,s.sort_ts_desc_key
@@ -60,12 +64,16 @@ func (out *overviewSnapshot) loadActivityRuns(ctx context.Context, db sqlRead, l
 			END AS state_rank,
 			memlane_v30_sort(m.updated_at) AS sort_key,
 			coalesce(nullif(json_extract(m.meta_json,'$.extract_dispatched_at'),''),nullif(json_extract(m.meta_json,'$.extract_engine_started_at'),''),'') AS started_at,
-			coalesce(json_extract(m.meta_json,'$.extract_error_code'),'') AS error_code
+			coalesce(json_extract(m.meta_json,'$.extract_error_code'),'') AS error_code,
+			coalesce(json_extract(m.meta_json,'$.extract_bridge_kind'),'') AS extract_bridge_kind,
+			coalesce(json_extract(m.meta_json,'$.extract_provider'),'') AS extract_provider,
+			coalesce(json_extract(m.meta_json,'$.extract_model'),'') AS extract_model
 		FROM top t JOIN messages m ON m.dataset_id=t.dataset_id AND m.session_id=t.session_id AND m.agent_id=t.agent_id
 			AND m.user_id=t.user_id AND m.archive_state='available' AND m.kind='capture_qa' AND m.auxiliary_kind=''
 	),
 	ranked AS (
 		SELECT dataset_id,session_id,agent_id,user_id,state_rank,sort_key,started_at,error_code,
+			extract_bridge_kind,extract_provider,extract_model,
 			row_number() OVER (
 				PARTITION BY dataset_id,session_id,agent_id,user_id
 				ORDER BY state_rank ASC,sort_key ASC,(error_code='') ASC,row_id DESC
@@ -74,14 +82,16 @@ func (out *overviewSnapshot) loadActivityRuns(ctx context.Context, db sqlRead, l
 		WHERE state_rank>0
 	)
 	SELECT t.dataset_id,t.session_id,t.agent_id,t.user_id,t.last_activity_at,
-		coalesce(r.state_rank,0),coalesce(r.sort_key,0),coalesce(r.started_at,''),coalesce(r.error_code,'')
+		coalesce(r.state_rank,0),coalesce(r.sort_key,0),coalesce(r.started_at,''),coalesce(r.error_code,''),
+		coalesce(r.extract_bridge_kind,''),coalesce(r.extract_provider,''),coalesce(r.extract_model,'')
 	FROM top t LEFT JOIN ranked r ON r.dataset_id=t.dataset_id AND r.session_id=t.session_id
 		AND r.agent_id=t.agent_id AND r.user_id=t.user_id AND r.rn=1
 	ORDER BY t.sort_ts_desc_key,t.dataset_id,t.user_id,t.agent_id,t.session_id`, []any{limit + 1},
 		func(row rowScanner) (sessionActivity, error) {
 			var a sessionActivity
 			err := row.Scan(&a.dataset, &a.session, &a.agent, &a.user, &a.lastActivity,
-				&a.stateRank, &a.sortKey, &a.startedAt, &a.errorCode)
+				&a.stateRank, &a.sortKey, &a.startedAt, &a.errorCode,
+				&a.extractBridgeKind, &a.extractProvider, &a.extractModel)
 			return a, err
 		})
 	if err != nil {
@@ -122,6 +132,7 @@ func (out *overviewSnapshot) loadActivityRuns(ctx context.Context, db sqlRead, l
 			run.Status, run.Background = "result_unknown", true
 		case 3:
 			run.Status, run.Outcome, run.ErrorClass, run.EndedAt = "failed", "failed", a.errorCode, ts
+			run.ExtractBridgeKind, run.ExtractProvider, run.ExtractModel = a.extractBridgeKind, a.extractProvider, a.extractModel
 		case 4:
 			run.Status = "retrying"
 		case 5:

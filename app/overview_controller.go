@@ -189,6 +189,9 @@ func (a *overviewPage) applyBootstrap(data overviewHydration, err error, activit
 	v.Loaded, v.RawLoaded, v.Error, v.Snapshot = true, true, "", data.Snapshot
 	v.SnapshotVersion++
 	v.V2Generation, v.V2TotalKnowledge, v.V2DayBuckets, v.V2LoadedAt, v.V2RecallStartedAt = data.Generation, data.TotalKnowledge, data.Buckets, now, data.RecallStartedAt
+	if data.ActiveExtraction != "" {
+		v.ActiveExtraction = data.ActiveExtraction
+	}
 	if !wasLoaded {
 		a.StartEntrance(v.PageRun == 0)
 	}

@@ -288,8 +288,9 @@ type overviewBootstrapResponse struct {
 	PipelineRuns        []activityRow        `json:"pipeline_runs"`
 	PipelineRunsMore    bool                 `json:"pipeline_runs_more"`
 	RecallEvents        []RecallEvent        `json:"recall_events"`
-	RecallEventsMore    bool                 `json:"recall_events_more"`
-	RecallStartedAt     string               `json:"recall_started_at"`
+	RecallEventsMore    bool                   `json:"recall_events_more"`
+	RecallStartedAt     string                 `json:"recall_started_at"`
+	ActiveExtraction    *api.ExtractionSummary `json:"active_extraction,omitempty"`
 }
 
 func buildOverviewFromBootstrap(projects []Project, resp overviewBootstrapResponse, wantActivity int) (overviewSnapshot, map[string]int, []overviewEvent, bool) {

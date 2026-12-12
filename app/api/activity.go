@@ -7,9 +7,12 @@ import (
 )
 
 type ActivityRow struct {
-	ErrorClass string `json:"error_class"`
-	Origin     string `json:"origin"`
-	ID         string `json:"id"`
+	ErrorClass        string `json:"error_class"`
+	Origin            string `json:"origin"`
+	ExtractBridgeKind string `json:"extract_bridge_kind,omitempty"`
+	ExtractProvider   string `json:"extract_provider,omitempty"`
+	ExtractModel      string `json:"extract_model,omitempty"`
+	ID                string `json:"id"`
 	Run        string `json:"pipeline_run_id"`
 	Parent     string `json:"parent_operation_id"`
 	Dataset    string `json:"dataset_id"`

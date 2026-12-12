@@ -152,7 +152,19 @@ func (s *UnifiedStore) AdvanceGatewayExtraction(ctx context.Context, attempt, ph
 	})
 }
 
-func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []UnifiedGatewayWork, attempt, phase, code, detail string) error {
+// ExtractionTarget records the sanitized extraction CLI/provider and model used
+// for an extraction attempt. It never stores endpoints, URLs, or credentials.
+type ExtractionTarget struct {
+	BridgeKind string
+	Provider   string
+	Model      string
+}
+
+func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []UnifiedGatewayWork, attempt, phase, code, detail string, target ...ExtractionTarget) error {
+	var ext ExtractionTarget
+	if len(target) > 0 {
+		ext = target[0]
+	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().UTC()
 		stamp := FormatUTCMicro(now)
@@ -197,10 +209,15 @@ func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []Unifi
 			if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase=CASE WHEN ?='unknown' THEN extract_phase ELSE ? END,
 				extract_result_unknown=(?='unknown'), extract_ready_at=?, updated_at=?,
 				meta_json=json_patch(meta_json,json_object('extract_error_code',?,'extract_error',nullif(?,''),'extract_error_at',CASE WHEN ?<>'' THEN ? ELSE NULL END,
+					'extract_bridge_kind',CASE WHEN ?<>'' THEN nullif(?,'') ELSE NULL END,
+					'extract_provider',CASE WHEN ?<>'' THEN nullif(?,'') ELSE NULL END,
+					'extract_model',CASE WHEN ?<>'' THEN nullif(?,'') ELSE NULL END,
 					'extract_attempts', CASE WHEN ? THEN ? ELSE json_extract(meta_json,'$.extract_attempts') END))
 				WHERE row_id=? AND ((extract_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND extract_attempt_id=?)
 					OR (?='' AND extract_phase IN ('queued','retry_backoff') AND updated_at=?))`,
-				next, next, next, ready, stamp, code, detail, code, stamp, phase == "retry_backoff", tries, w.RowID, attempt, attempt, w.UpdatedAt); err != nil {
+				next, next, next, ready, stamp, code, detail, code, stamp,
+				code, ext.BridgeKind, code, ext.Provider, code, ext.Model,
+				phase == "retry_backoff", tries, w.RowID, attempt, attempt, w.UpdatedAt); err != nil {
 				return err
 			}
 		}

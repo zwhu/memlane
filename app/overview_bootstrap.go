@@ -73,9 +73,13 @@ func FromBootstrap(source api.OverviewSnapshot, projects []shell.ProjectRef) ove
 	activity := AggregateActivity(source.PipelineRuns, projects)
 	activityMore := len(activity) > overviewActivityLimit || source.PipelineRunsMore
 	events, more := MergeRecallActivity(activity[:min(len(activity), overviewActivityLimit)], recalls, projects, overviewActivityLimit)
+	var activeExtraction string
+	if source.ActiveExtraction != nil {
+		activeExtraction = formatExtractionMethod(source.ActiveExtraction.BridgeKind, source.ActiveExtraction.Provider, source.ActiveExtraction.Model)
+	}
 	return overviewHydration{
 		Snapshot: overviewSnapshot{Knowledge: items, Raw: source.TotalRaw}, TotalKnowledge: source.TotalKnowledge,
-		Buckets: buckets, RecallStartedAt: source.RecallStartedAt, Projects: source.Projects,
+		Buckets: buckets, RecallStartedAt: source.RecallStartedAt, ActiveExtraction: activeExtraction, Projects: source.Projects,
 		Events: events, More: more || activityMore || source.RecallEventsMore, History: SearchEvents(source.Searches), HistoryLoaded: true,
 	}
 }

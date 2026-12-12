@@ -513,7 +513,17 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	if decision.IncludeDiagnostic {
 		detail = formatExtractionDiagnostic(result, code, err)
 	}
-	persistErr := store.SettleGatewayExtraction(finish, work, attempt, phase, code, detail)
+	var target domain.ExtractionTarget
+	if code != "" {
+		if prof, perr := store.ActiveGenerationProfile(finish); perr == nil {
+			target = domain.ExtractionTarget{
+				BridgeKind: strings.TrimSpace(prof.BridgeKind),
+				Provider:   strings.TrimSpace(prof.Provider),
+				Model:      strings.TrimSpace(prof.Model),
+			}
+		}
+	}
+	persistErr := store.SettleGatewayExtraction(finish, work, attempt, phase, code, detail, target)
 	if persistErr == nil {
 		w.server.PublishEvent("queue_updated", item.ProjectID, item.DatasetID)
 	}
@@ -769,7 +779,12 @@ func safeDiagnosticCode(code string) bool {
 func inboxFailureViews(failures []domain.InboxFailureRow) []InboxFailure {
 	out := make([]InboxFailure, 0, len(failures))
 	for _, row := range failures {
-		f := InboxFailure{ID: row.ID, ProjectID: row.ProjectID, LastError: row.LastError, Attempts: row.Attempts, UpdatedAt: row.UpdatedAt, LastErrorAt: row.LastErrorAt, ExtractAttemptID: row.ExtractAttemptID, ExtractFailedPhase: row.ExtractFailedPhase}
+		f := InboxFailure{
+			ID: row.ID, ProjectID: row.ProjectID, LastError: row.LastError, Attempts: row.Attempts,
+			UpdatedAt: row.UpdatedAt, LastErrorAt: row.LastErrorAt,
+			ExtractAttemptID: row.ExtractAttemptID, ExtractFailedPhase: row.ExtractFailedPhase,
+			ExtractBridgeKind: row.ExtractBridgeKind, ExtractProvider: row.ExtractProvider, ExtractModel: row.ExtractModel,
+		}
 		archiveAvailable, saved := row.ArchiveAvailable, row.Saved
 		if f.LastError != "" {
 			f.LastError = sanitizeError(errors.New(f.LastError))

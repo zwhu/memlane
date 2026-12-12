@@ -114,16 +114,62 @@ func sanitizeInboxFailureDetail(code, lastErr string) string {
 	return t
 }
 
+func formatQueueExtractionMethod(bridgeKind, provider, model string) string {
+	host := ""
+	switch strings.ToLower(strings.TrimSpace(bridgeKind)) {
+	case "traex":
+		host = "TRAE CLI"
+	case "codex":
+		host = "Codex CLI"
+	case "pi":
+		host = "pi"
+	case "antigravity":
+		host = "Antigravity CLI"
+	}
+	if host == "" {
+		switch strings.ToLower(strings.TrimSpace(provider)) {
+		case "ollama":
+			host = "Ollama"
+		case "openai":
+			host = "OpenAI"
+		case "anthropic":
+			host = "Anthropic"
+		case "openai_compatible":
+			host = "OpenAI 兼容 API"
+		case "deepseek":
+			host = "DeepSeek"
+		case "openrouter":
+			host = "OpenRouter"
+		default:
+			host = strings.TrimSpace(firstNonEmptyText(bridgeKind, provider))
+		}
+	}
+	model = strings.TrimSpace(model)
+	switch {
+	case host != "" && model != "":
+		return host + " · " + model
+	case host != "":
+		return host
+	default:
+		return model
+	}
+}
+
 func formatInboxFailureUI(rawErr, lastErrorAt string, recent []api.InboxFailure) (headline, detail, tech string) {
 	headline, detail = readableFailure(rawErr, "采集记录暂未处理完成"), "点击右侧「一键重试」重新处理，或展开技术详情排查。"
 	var diag []string
 	if len(recent) > 0 {
 		f0 := recent[0]
 		headline, lastErrorAt, detail = firstNonEmptyText(f0.Summary, headline), firstNonEmptyText(lastErrorAt, f0.LastErrorAt), firstNonEmptyText(f0.NextAction, detail)
+		if method0 := formatQueueExtractionMethod(f0.ExtractBridgeKind, f0.ExtractProvider, f0.ExtractModel); method0 != "" {
+			detail = "提炼方式：" + method0 + " · " + detail
+		}
 		for _, f := range recent {
 			attempt := ternary(f.ExtractAttemptID != "", "\n提炼尝试 "+f.ExtractAttemptID+ternary(f.ExtractFailedPhase != "", " · "+f.ExtractFailedPhase, ""), "")
+			method := formatQueueExtractionMethod(f.ExtractBridgeKind, f.ExtractProvider, f.ExtractModel)
+			methodLine := ternary(method != "", "\n提炼方式："+method, "")
 			t := sanitizeInboxFailureDetail(f.ErrorCode, f.LastError)
-			diag = append(diag, fmt.Sprintf("%s · 尝试 %d 次 · %s%s\n%s", f.ID, f.Attempts, formatEventTimeLocal(f.LastErrorAt), attempt, t))
+			diag = append(diag, fmt.Sprintf("%s · 尝试 %d 次 · %s%s%s\n%s", f.ID, f.Attempts, formatEventTimeLocal(f.LastErrorAt), attempt, methodLine, t))
 		}
 	} else if rawErr != "" {
 		if strings.Contains(rawErr, "official_extract_failed") {

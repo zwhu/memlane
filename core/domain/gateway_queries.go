@@ -84,6 +84,7 @@ type InboxWorkSnapshot struct {
 
 type InboxFailureRow struct {
 	ID, ProjectID, LastError, UpdatedAt, LastErrorAt, ExtractAttemptID, ExtractFailedPhase string
+	ExtractBridgeKind, ExtractProvider, ExtractModel                                       string
 	Attempts                                                                               int
 	ArchiveAvailable, Saved                                                                bool
 }
@@ -182,11 +183,15 @@ func ReadInboxFailures(ctx context.Context, db sqlReader, project string) ([]Inb
 		coalesce(nullif(json_extract(meta_json,'$.extract_error'),''),nullif(json_extract(meta_json,'$.extract_error_code'),''),'processing_failed'),
 		max(coalesce(json_extract(meta_json,'$.extract_attempts'),0),coalesce(json_extract(meta_json,'$.capture_attempts'),0),1),
 		updated_at,coalesce(json_extract(meta_json,'$.extract_error_at'),updated_at),
-		archive_state='available',capture_phase='saved' AND archive_state<>'deleted',extract_attempt_id,extract_phase
+		archive_state='available',capture_phase='saved' AND archive_state<>'deleted',extract_attempt_id,extract_phase,
+		coalesce(json_extract(meta_json,'$.extract_bridge_kind'),''),
+		coalesce(json_extract(meta_json,'$.extract_provider'),''),
+		coalesce(json_extract(meta_json,'$.extract_model'),'')
 		FROM messages m WHERE (?1='' OR project_id=?1) AND `+unifiedWorkKnown+` AND `+unifiedWorkActive+`
 		AND (capture_phase='failed' OR extract_phase IN `+unifiedWorkFailed+` OR session_end_phase IN `+unifiedWorkFailed+`)
 		ORDER BY updated_at DESC,row_id LIMIT 20`, func(row scanner) (f InboxFailureRow, err error) {
-		err = row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt, &f.ArchiveAvailable, &f.Saved, &f.ExtractAttemptID, &f.ExtractFailedPhase)
+		err = row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt, &f.ArchiveAvailable, &f.Saved, &f.ExtractAttemptID, &f.ExtractFailedPhase,
+			&f.ExtractBridgeKind, &f.ExtractProvider, &f.ExtractModel)
 		return
 	}, project)
 }

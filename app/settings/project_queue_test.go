@@ -931,3 +931,21 @@ func TestFormatInboxFailureUISanitizesCodexModelFailed(t *testing.T) {
 	requiref(t, strings.Contains(h2, "本机 CLI") && !strings.Contains(t2, "codex_model_failed"),
 		"fallback formatInboxFailureUI = (%q, %q)", h2, t2)
 }
+
+func TestFormatInboxFailureUIShowsExtractionMethod(t *testing.T) {
+	_, detail, tech := formatInboxFailureUI("codex_timeout", "2026-12-12T08:08:00Z", []api.InboxFailure{
+		{
+			ID:                "TASK-1",
+			ErrorCode:         "codex_timeout",
+			Summary:           "等待模型提炼响应超时。原文已保存在本机",
+			NextAction:        "请稍后点击「一键重试」。",
+			LastError:         "codex_timeout",
+			ExtractBridgeKind: "traex",
+			ExtractModel:      "DeepSeek-V4.1-Flash",
+			Attempts:          1,
+			LastErrorAt:       "2026-12-12T08:08:00Z",
+		},
+	})
+	requiref(t, strings.Contains(detail, "提炼方式：TRAE CLI · DeepSeek-V4.1-Flash"), "detail missing extraction method: %q", detail)
+	requiref(t, strings.Contains(tech, "提炼方式：TRAE CLI · DeepSeek-V4.1-Flash"), "tech missing extraction method: %q", tech)
+}

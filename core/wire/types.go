@@ -40,6 +40,12 @@ type InboxWorkCounts struct {
 	ExtractionUnknown   int `json:"extraction_unknown"`
 }
 
+type ExtractionSummary struct {
+	BridgeKind string `json:"bridge_kind,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
+}
+
 type InboxFailure struct {
 	ID        string `json:"id"`
 	ProjectID string `json:"project_id"`
@@ -49,6 +55,9 @@ type InboxFailure struct {
 
 	ExtractAttemptID   string `json:"extract_attempt_id,omitempty"`
 	ExtractFailedPhase string `json:"extract_failed_phase,omitempty"`
+	ExtractBridgeKind  string `json:"extract_bridge_kind,omitempty"`
+	ExtractProvider    string `json:"extract_provider,omitempty"`
+	ExtractModel       string `json:"extract_model,omitempty"`
 	LastErrorAt        string `json:"last_error_at,omitempty"`
 	ErrorCode          string `json:"error_code,omitempty"`
 	Summary            string `json:"summary,omitempty"`
