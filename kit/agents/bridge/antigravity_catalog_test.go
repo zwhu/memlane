@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/zwhu/memlane/kit/agents"
@@ -112,56 +111,18 @@ func TestParseAntigravityModelsRejectsInvalidJSON(t *testing.T) {
 
 func TestListAntigravityModelOptions(t *testing.T) {
 	root := t.TempDir()
-	realHome, err := filepath.EvalSymlinks(root)
-	must(t, err)
 	agyConfig := filepath.Join(root, ".gemini", "config")
 	must(t, os.MkdirAll(agyConfig, 0o700))
 	testFile(t, filepath.Join(root, ".gemini", "antigravity-cli", "settings.json"), `{"model":"Gemini 4 Neon (XHigh)"}`, 0o600)
 
+	marker := filepath.Join(root, "agy-invoked")
 	exe := filepath.Join(root, "agy")
-	script := `#!/bin/sh
-set -eu
-if [ "$1" != "--output-format" ] || [ "$2" != "json" ] || [ "$3" != "models" ]; then
-  echo "bad args: $*" >&2
-  exit 11
-fi
-if [ "$HOME" != ` + shellQuote(realHome) + ` ]; then
-  echo "bad home: $HOME" >&2
-  exit 12
-fi
-if [ "$MEMLANE_PROCESSING_SESSION" != "1" ]; then
-  echo "missing MEMLANE_PROCESSING_SESSION" >&2
-  exit 13
-fi
-cwd=$(pwd -P)
-if [ "$cwd" = ` + shellQuote(realHome) + ` ]; then
-  echo "cwd not isolated: $cwd" >&2
-  exit 14
-fi
-echo "Loading models..." >&2
-printf '%s\n' '{"conversation_id":"","status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"gemini-4-neon-high","label":"Gemini 4 Neon (High)"},{"id":"gemini-4-neon-low","label":"Gemini 4 Neon (Low)"},{"id":"gemini-pro-orchestrator-neon","label":"Orchestrator (Neon)"}]}}}'
-`
+	script := "#!/bin/sh\n: > " + shellQuote(marker) + "\nexit 0\n"
 	testFile(t, exe, script, 0o700)
 
-	options, err := ListModelOptions(t.Context(), agents.HostAntigravity, exe, agyConfig)
-	must(t, err)
-	check(t, len(options) == 2, "options = %+v", options)
-	check(t, options[0].Model == "gemini-4-neon" && options[0].Provider == "" &&
-		options[0].DisplayName == "Gemini 4 Neon" &&
-		options[0].DefaultReasoningEffort == "high" &&
-		slices.Equal(options[0].ReasoningEfforts, []string{"low", "high"}),
-		"options[0] = %+v", options[0])
-	check(t, options[1].Model == "gemini-pro-orchestrator-neon" &&
-		options[1].DisplayName == "Orchestrator (Neon)" &&
-		len(options[1].ReasoningEfforts) == 0,
-		"options[1] = %+v", options[1])
-
-	// Process failure surfaces as antigravity_process_failed.
-	failExe := filepath.Join(root, "agy-fail")
-	testFile(t, failExe, "#!/bin/sh\necho 'Please sign in' >&2\nexit 1\n", 0o700)
-	_, err = ListModelOptions(t.Context(), agents.HostAntigravity, failExe, agyConfig)
-	requireBridgeError(t, err, "antigravity_process_failed")
-	if strings.Contains(err.Error(), "sign in") {
-		t.Fatalf("raw stderr leaked into error: %v", err)
+	_, err := ListModelOptions(t.Context(), agents.HostAntigravity, exe, agyConfig)
+	requireBridgeError(t, err, "unsupported_generation_bridge")
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("antigravity catalog disabled, but agy executable was invoked (marker err=%v)", statErr)
 	}
 }

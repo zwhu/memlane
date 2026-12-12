@@ -339,7 +339,8 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			if r.URL.Path == "/api/generation/agent-models" {
 				if r.URL.Query().Get("kind") == "antigravity" {
-					_, _ = w.Write([]byte(`{"models":[{"model":"gemini-4-neon","display_name":"Gemini 4 Neon","reasoning_efforts":["low","medium","high","xhigh"],"default_reasoning_effort":"high"},{"model":"gemini-4-carbon","display_name":"Gemini 4 Carbon","reasoning_efforts":["low","medium","high"],"default_reasoning_effort":"medium"},{"model":"gemini-pro-orchestrator-neon","display_name":"Orchestrator (Neon)","reasoning_efforts":[]},{"model":"claude-opus-5-5","display_name":"Claude Opus 5.5","reasoning_efforts":["low","medium","high"],"default_reasoning_effort":"low"}]}`))
+					t.Errorf("antigravity model catalog should not be requested")
+					http.Error(w, "disabled", http.StatusBadRequest)
 					return
 				}
 				_, _ = w.Write([]byte(`{"models":[{"model":"DeepSeek-V4.1-Flash","display_name":"DeepSeek-V4.1-Flash","reasoning_efforts":["low","medium","high","max"],"default_reasoning_effort":"max"}]}`))
@@ -407,9 +408,7 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		save("settings-generation-picker", ttFull, dark)
 
 		clickProjectUI(t, ttFull, "配置模型：agent-antigravity")
-		drainReading(t, stFullUpdates, func() bool { return !intFull.AgentModelPicker.Loading })
 		ttFull.Frame()
-		clickProjectUI(t, ttFull, "为提炼单独选择")
 		save("settings-generation-antigravity-picker", ttFull, dark)
 
 		clickProjectUI(t, ttFull, "模型 API")

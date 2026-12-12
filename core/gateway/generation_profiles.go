@@ -503,5 +503,5 @@ func detectBridgeDefaultsForKind(opts agents.DiscoveryOptions, kind string, cred
 }
 
 func hasAgentModelCatalog(kind string) bool {
-	return kind == agents.HostCodex || kind == agents.HostTraeX || kind == agents.HostPi || kind == agents.HostAntigravity
+	return kind == agents.HostCodex || kind == agents.HostTraeX || kind == agents.HostPi
 }

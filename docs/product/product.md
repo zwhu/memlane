@@ -61,7 +61,7 @@ Memlane 将获准采集的问答、工具轨迹以及离线提炼后的记忆与
 - **两层实时采集与提炼管线**：内容流采用两层模型（`Capture → Memory`），项目开启自动采集后由宿主经 `memlane hook` / `pi` / `/mcp` 实时上报至 Go 网关轻量收件箱并异步提炼写入记忆引擎；采集落盘不等待提炼完成，关闭采集时立即停止接收新采集，关闭提炼不取消已在途任务。
 - **三层检索与回读（L1 / L2 / L3）。** L1 首轮 Hook 走严格 FTS5 快查（普通编码轮次 0-token 静默，0 命中历史追问双门控输出 `<25` token 的 L2 提示），每次最多注入 5 条提炼记忆；L2 主动 MCP `recall` 支持主 `query` + `0–4` 条扩展词加权 RRF 融合检索活跃记忆与预留 `raw_qa` 兜底；L3 `read_archive` 按权限回读原始会话及其中保存的工具轨迹。[三层检索与 MCP](../architecture/mcp.md)
 - **单条隔离与异常重试**：新采集记录具备幂等键与单点事务落盘（`memlane.sqlite3`），单条异常只记录最近失败原因并支持一键重试，不阻塞其他已授权健康消息（详见 [架构边界契约](../architecture/boundaries.md)）。
-- **提炼模型互斥激活**：Agent 模型代理（复用宿主登录。Codex CLI、TRAE CLI、Antigravity CLI 和 pi 均可跟随宿主设置或为后台提炼单独选择模型与思考强度）与直连 LLM Provider / Ollama 允许配置并存，运行期有且仅有一个 `active`。查看、编辑或保存配置均不自动启用，仅经确认后的服务回执才更新唯一 `active`（见 [有效模型契约](../architecture/agent-effective-model-contract-20261118.md)）。未配置的模型采样/输出参数保持省略，用户显式填写的 `0` 必须保留。
+- **提炼模型互斥激活**：Agent 模型代理（复用宿主登录。Codex CLI、TRAE CLI 和 pi 可跟随宿主设置或为后台提炼单独选择模型与思考强度；Antigravity CLI 暂关闭模型目录拉取，默认跟随 CLI 设置）与直连 LLM Provider / Ollama 允许配置并存，运行期有且仅有一个 `active`。查看、编辑或保存配置均不自动启用，仅经确认后的服务回执才更新唯一 `active`（见 [有效模型契约](../architecture/agent-effective-model-contract-20261118.md)）。未配置的模型采样/输出参数保持省略，用户显式填写的 `0` 必须保留。
 
 ## 5. 依赖复用、安装确认与排障原则
 

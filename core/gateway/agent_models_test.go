@@ -139,24 +139,17 @@ func TestCustomModelEffortContributesToEngineIdentity(t *testing.T) {
 	}
 }
 
-func TestAntigravityCustomModelCatalogValidationAndActivation(t *testing.T) {
+func TestAntigravityModelCatalogTemporarilyDisabledFollowStillWorks(t *testing.T) {
 	home := t.TempDir()
-	realHome, err := filepath.EvalSymlinks(home)
-	must(t, err)
 	agyConfig := filepath.Join(home, ".gemini", "config")
 	agyCLI := filepath.Join(home, ".gemini", "antigravity-cli")
 	must(t, os.MkdirAll(agyConfig, 0o700))
 	must(t, os.MkdirAll(agyCLI, 0o700))
 	must(t, os.WriteFile(filepath.Join(agyCLI, "settings.json"), []byte(`{"model":"Gemini 4 Neon (XHigh)"}`), 0o600))
 
+	marker := filepath.Join(home, "agy-invoked")
 	exe := filepath.Join(home, "agy")
-	script := `#!/bin/sh
-set -eu
-[ "$1" = "--output-format" ] && [ "$2" = "json" ] && [ "$3" = "models" ] || exit 11
-[ "$HOME" = "` + realHome + `" ] || exit 12
-[ "$MEMLANE_PROCESSING_SESSION" = "1" ] || exit 13
-printf '%s\n' '{"conversation_id":"","status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"gemini-4-neon-high","label":"Gemini 4 Neon (High)"},{"id":"gemini-4-neon-xhigh","label":"Gemini 4 Neon (XHigh)"},{"id":"gemini-4-neon-low","label":"Gemini 4 Neon (Low)"},{"id":"gemini-pro-orchestrator-neon","label":"Orchestrator (Neon)"}]}}}'
-`
+	script := "#!/bin/sh\n: > '" + marker + "'\nexit 0\n"
 	must(t, os.WriteFile(exe, []byte(script), 0o700))
 
 	token := filepath.Join(home, "bridge.token")
@@ -179,51 +172,50 @@ printf '%s\n' '{"conversation_id":"","status":"SUCCESS","command":{"name":"model
 		}
 	})
 
-	list := decodeResponse[struct {
-		Models []bridge.ModelOption `json:"models"`
-	}](t, manage(t, s, "GET", "/api/generation/agent-models?kind=antigravity", "", http.StatusOK))
-	if len(list.Models) != 2 || list.Models[0].Model != "gemini-4-neon" || list.Models[0].DefaultReasoningEffort != "high" ||
-		list.Models[1].Model != "gemini-pro-orchestrator-neon" {
-		t.Fatalf("antigravity catalogue: %+v", list)
-	}
+	// Model catalog query for antigravity is rejected without invoking agy.
+	manage(t, s, "GET", "/api/generation/agent-models?kind=antigravity", "", http.StatusBadRequest)
 
+	// Directory omits antigravity from agent_catalog_kinds but preserves follow-CLI defaults/bridge.
 	directory := decodeResponse[struct {
 		Kinds    []string                          `json:"agent_catalog_kinds"`
 		Defaults map[string]agentModelDefaultsView `json:"agent_defaults"`
+		Bridges  map[string]agentBridgeProfileView `json:"agent_bridges"`
 	}](t, manage(t, s, "GET", "/api/generation", "", http.StatusOK))
-	if len(directory.Kinds) != 1 || directory.Kinds[0] != agents.HostAntigravity {
-		t.Fatalf("agent_catalog_kinds = %+v", directory.Kinds)
+	if len(directory.Kinds) != 0 {
+		t.Fatalf("agent_catalog_kinds = %+v, want empty", directory.Kinds)
 	}
 	if def := directory.Defaults[agents.HostAntigravity]; def.Model != "Gemini 4 Neon (XHigh)" || def.ReasoningEffort != "xhigh" {
 		t.Fatalf("antigravity defaults = %+v", def)
 	}
+	if br := directory.Bridges[agents.HostAntigravity]; br.Model != "Gemini 4 Neon (XHigh)" || br.BridgeKind != agents.HostAntigravity {
+		t.Fatalf("antigravity bridge = %+v", br)
+	}
 
+	// Follow-CLI profile can still be saved, validated, and activated.
 	saved := decodeResponse[generationView](t, manage(t, s, "PUT", "/api/generation/profiles/agent-antigravity",
-		`{"mode":"agent_bridge","bridge_kind":"antigravity","agent_model_mode":"custom","model":"gemini-4-neon","reasoning_effort":"low"}`, http.StatusOK))
-	const target = `{"profile":{"id":"agent-antigravity","revision":1}}`
-	manage(t, s, "POST", "/api/generation/activate", target, http.StatusConflict)
-	validated := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/generation/validate", target, http.StatusOK))
+		`{"mode":"agent_bridge","bridge_kind":"antigravity","model":"Gemini 4 Neon (XHigh)"}`, http.StatusOK))
+	const followTarget = `{"profile":{"id":"agent-antigravity","revision":1}}`
+	validated := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/generation/validate", followTarget, http.StatusOK))
 	if validated["status"] != "passed" {
-		t.Fatalf("antigravity validate: %+v", validated)
+		t.Fatalf("antigravity follow validate: %+v", validated)
 	}
-	snapshot := validated["agent_defaults"].(map[string]any)
-	if snapshot["model"] != "gemini-4-neon" || snapshot["provider"] != "google" || snapshot["reasoning_effort"] != "low" {
-		t.Fatalf("antigravity snapshot: %+v", snapshot)
-	}
-	manage(t, s, "POST", "/api/generation/activate", target, http.StatusOK)
+	manage(t, s, "POST", "/api/generation/activate", followTarget, http.StatusOK)
 	state, err := store.GetGenerationState(t.Context())
 	must(t, err)
 	active, err := store.GetGenerationProfile(t.Context(), state.ActiveProfileID, state.ActiveRevision)
 	must(t, err)
-	if active.Digest != saved.Digest || active.BridgeKind != agents.HostAntigravity || active.ReasoningEffort != "low" {
+	if active.Digest != saved.Digest || active.BridgeKind != agents.HostAntigravity || active.AgentModelMode != "" {
 		t.Fatalf("active antigravity profile: %+v", active)
 	}
 
-	// Unlisted effort tier is rejected during validation.
+	// Custom antigravity profile is rejected at validation without invoking agy.
 	manage(t, s, "PUT", "/api/generation/profiles/agent-antigravity",
-		`{"mode":"agent_bridge","bridge_kind":"antigravity","agent_model_mode":"custom","model":"gemini-4-neon","reasoning_effort":"max"}`, http.StatusOK)
+		`{"mode":"agent_bridge","bridge_kind":"antigravity","agent_model_mode":"custom","model":"gemini-4-neon","reasoning_effort":"low"}`, http.StatusOK)
 	rejected := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/generation/validate", `{"profile":{"id":"agent-antigravity","revision":2}}`, http.StatusOK))
-	if rejected["error_code"] != "agent_model_option_unavailable" {
-		t.Fatalf("unlisted antigravity effort: %+v", rejected)
+	if rejected["error_code"] != "agent_catalog_unavailable" {
+		t.Fatalf("disabled antigravity custom model: %+v", rejected)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("antigravity catalog disabled, but agy executable was invoked (marker err=%v)", statErr)
 	}
 }

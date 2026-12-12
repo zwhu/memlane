@@ -32,13 +32,16 @@ type agentModelPicker struct {
 }
 
 func supportsAgentModelPicker(kind string) bool {
-	return kind == "codex" || kind == "traex" || kind == "pi" || kind == "antigravity"
+	return kind == "codex" || kind == "traex" || kind == "pi"
 }
 func (g GenerationDirectory) hasAgentModelCatalog(kind string) bool {
 	return supportsAgentModelPicker(kind) && slices.Contains(g.AgentCatalogKinds, kind)
 }
 func (g GenerationDirectory) agentProfileAvailable(p GenerationProfile) bool {
 	_, follow := g.AgentBridges[p.BridgeKind]
+	if p.AgentModelMode == "custom" && !supportsAgentModelPicker(p.BridgeKind) {
+		return false
+	}
 	return follow || (p.AgentModelMode == "custom" && g.hasAgentModelCatalog(p.BridgeKind))
 }
 func generationBridgeLabel(kind string) string {
@@ -231,7 +234,7 @@ func (a *Controller) chooseGenerationSource(mode string) {
 	}
 	for _, grp := range generationWorkspaceGroups(s.Generation, mode, true) {
 		for _, item := range grp.Items {
-			if mode == "agent_bridge" && ((!s.availableProcessingBridge(item.Icon) && !s.Generation.hasAgentModelCatalog(item.Icon)) || !supportsAgentModelPicker(item.Icon)) {
+			if mode == "agent_bridge" && !s.availableProcessingBridge(item.Icon) && !s.Generation.hasAgentModelCatalog(item.Icon) {
 				continue
 			}
 			a.selectGenerationProfile(item.ID, item.Row)
@@ -299,6 +302,9 @@ func (p agentModelPicker) canApply(g GenerationDirectory) bool {
 		return false
 	}
 	if p.Draft.AgentModelMode == "custom" {
+		if !supportsAgentModelPicker(p.Draft.BridgeKind) {
+			return false
+		}
 		if i, ok := p.selectedModel(); p.Loading || p.Error != "" || !ok || (p.Draft.ReasoningEffort != "" && !slices.Contains(p.Models[i].Efforts, p.Draft.ReasoningEffort)) {
 			return false
 		}
@@ -338,21 +344,31 @@ func (a *Controller) toggleAgentModelPicker(id string, row GenerationRow) {
 	}
 	a.selectGenerationProfile(id, row)
 	p := &s.AgentModelPicker
-	p.ID, p.Draft, p.PrefillCLI = id, row.Profile, row.Profile.AgentModelMode != "custom"
+	canCustomize := supportsAgentModelPicker(row.Profile.BridgeKind)
+	p.ID, p.Draft, p.PrefillCLI = id, row.Profile, canCustomize && row.Profile.AgentModelMode != "custom"
 	s.ValidationOperation, s.Validation = "", GenerationValidation{}
-	if row.Profile.AgentModelMode != "custom" {
+	if !canCustomize {
+		p.Draft.AgentModelMode, p.Draft.ReasoningEffort = "", ""
+	}
+	if p.Draft.AgentModelMode != "custom" {
 		if d, ok := s.Generation.AgentBridges[row.Profile.BridgeKind]; ok {
 			p.Draft.Model, p.Draft.BridgeProvider = d.Model, d.BridgeProvider
-		} else {
+		} else if canCustomize {
 			actual := s.Generation.AgentDefaults[row.Profile.BridgeKind]
 			p.Draft.AgentModelMode, p.Draft.Model, p.Draft.BridgeProvider = "custom", actual.Model, ternary(row.Profile.BridgeKind == "pi", actual.Provider, "")
 		}
 	}
-	a.loadAgentModels()
+	if canCustomize {
+		a.loadAgentModels()
+	}
 }
 
 func (a *Controller) loadAgentModels() {
 	s, p := &a.integrations, &a.integrations.AgentModelPicker
+	if !supportsAgentModelPicker(p.Draft.BridgeKind) {
+		p.Loading, p.Error, p.Models = false, "", nil
+		return
+	}
 	client, ok := a.accessClient()
 	if !ok || !a.canDispatch() {
 		p.Error = "无法读取可用模型"
@@ -563,20 +579,20 @@ func (a *Controller) generationProfileRows(c *ui.Context) {
 			}
 			if isAgent {
 				kind := item.Icon
-				inline := supportsAgentModelPicker(kind)
-				available := s.availableProcessingBridge(kind) || (inline && s.Generation.hasAgentModelCatalog(kind))
+				canCustomize := supportsAgentModelPicker(kind)
+				available := s.availableProcessingBridge(kind) || (canCustomize && s.Generation.hasAgentModelCatalog(kind))
 				detail := item.Detail
-				if inline && row.Profile.AgentModelMode == "custom" {
+				if canCustomize && row.Profile.AgentModelMode == "custom" {
 					detail = "提炼专用 · " + agentSwitchModel(s.Generation, row.Profile)
 				}
-				if isActive && inline {
+				if isActive {
 					if active, ok := s.Generation.row(s.Generation.Active); ok {
 						detail = agentSwitchModel(s.Generation, active.Profile)
 					}
 				}
-				isOpen := inline && s.AgentModelPicker.ID == id && !s.AgentModelPicker.UsingSaved
-				reason := agentRowDisabledReason(inline, available, a.isDetectedProcessingCLI(kind))
-				rowDisabled := !inline || !available
+				isOpen := available && s.AgentModelPicker.ID == id && !s.AgentModelPicker.UsingSaved
+				reason := agentRowDisabledReason(true, available, a.isDetectedProcessingCLI(kind))
+				rowDisabled := !available
 				toggleRow := func() {
 					if !busy && !rowDisabled {
 						a.toggleAgentModelPicker(id, row)
@@ -603,14 +619,14 @@ func (a *Controller) generationProfileRows(c *ui.Context) {
 							switch {
 							case isActive:
 								kitui.Badge(c, tok, "使用中", "accent")
-							case !available || !inline:
+							case !available:
 								kitui.Text(c, tok, reason, kitui.RoleMeta).TextColor(tok.Text3).SingleLine()
 							case !s.Generation.agentProfileAvailable(row.Profile):
 								kitui.Text(c, tok, "请先配置", kitui.RoleMeta).TextColor(tok.Text3)
 							}
 							if !rowDisabled {
 								chev := ui.ButtonBase(c.Key("model-profile-toggle-"+id)).Role(ui.RoleButton).
-									Label(ternary(inline, "配置模型：", "配置提炼模型：")+id).
+									Label("配置模型："+id).
 									Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Radius(kitui.RadiusSmall).
 									Cursor(ui.CursorPointer).Disabled(busy).
 									Children(func() {
@@ -733,18 +749,23 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 		return
 	}
 	locked := busy || generationValidationActive(s.Validation)
+	canCustomize := supportsAgentModelPicker(p.Draft.BridgeKind)
 	insetCard(c, tok, "agent-model-picker-"+p.ID, "", kitui.Sp3, func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 			kitui.Text(c, tok, "模型设置", kitui.RoleBody).FontWeight(500).TextColor(tok.Text1)
 			ui.Spacer(c)
-			mode := ternary(p.Draft.AgentModelMode == "custom", 1, 0)
-			kitui.Segmented(c, tok, "agent-model-mode", "提炼模型设置", &mode, []string{"跟随 CLI 设置", "为提炼单独选择"}, func() {
-				if !locked {
-					p.Draft.AgentModelMode = ternary(mode == 1, "custom", "")
-				}
-			}).Disabled(locked)
+			if canCustomize {
+				mode := ternary(p.Draft.AgentModelMode == "custom", 1, 0)
+				kitui.Segmented(c, tok, "agent-model-mode", "提炼模型设置", &mode, []string{"跟随 CLI 设置", "为提炼单独选择"}, func() {
+					if !locked {
+						p.Draft.AgentModelMode = ternary(mode == 1, "custom", "")
+					}
+				}).Disabled(locked)
+			} else {
+				kitui.Text(c, tok, "跟随 CLI 设置", kitui.RoleMeta).TextColor(tok.Text3)
+			}
 		})
-		if p.Draft.AgentModelMode == "custom" {
+		if canCustomize && p.Draft.AgentModelMode == "custom" {
 			a.agentModelPickerFields(c, locked)
 			hint, warn := agentPickerEffortHint(s.Generation, p, false)
 			kitui.Text(c, tok, hint, kitui.RoleMeta).TextColor(ternary(warn, tok.Warning, tok.Text2))

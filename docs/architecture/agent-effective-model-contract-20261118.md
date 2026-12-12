@@ -8,7 +8,7 @@
 
 **跟随 CLI 设置。** 桥接请求在进入执行槽时读取宿主有效模型并冻结本次调用。Memlane 存储的型号用于引擎路由和历史记录。
 
-**为提炼单独选择。** Codex、TRAE、Antigravity CLI（agy）与 pi 的行内编辑器读取宿主账号可用的模型和各模型的思考强度。Codex/TRAE 使用 app-server 的 `model/list` 并遍历分页；Antigravity CLI 在保留真实 `HOME`（由 `~/.gemini/config` 推导）并隔离仓库外临时 `cwd` 与精简环境变量（含 `MEMLANE_PROCESSING_SESSION=1`）的前提下执行 `agy --output-format json models`（`--output-format json` 须置于 `models` 之前），将同族 `-<effort>` / ` (<Effort>)` 变体聚合为单个基础模型与排序后的思考强度档位（无档位项原样保留）；pi 在临时 RPC 会话中调用 `get_available_models`，逐个切到桥接支持的 DeepSeek/Ollama 模型后读取 `get_available_thinking_levels`。目录查询均不发送推理请求。
+**为提炼单独选择。** Codex、TRAE 与 pi 的行内编辑器读取宿主账号可用的模型和各模型的思考强度。Codex/TRAE 使用 app-server 的 `model/list` 并遍历分页；pi 在临时 RPC 会话中调用 `get_available_models`，逐个切到桥接支持的 DeepSeek/Ollama 模型后读取 `get_available_thinking_levels`。目录查询均不发送推理请求。Antigravity CLI（`agy`）的模型目录枚举（`agy --output-format json models`）与「为提炼单独选择」入口当前暂关闭，不主动调用 `agy` 获取模型列表，仅通过「跟随 CLI 设置」读取本地 `~/.gemini/antigravity-cli/settings.json` 并支持验证与启用。
 
 用户选择的型号、pi 的供应商与显式强度随提炼配置修订保存。选择「模型默认」时省略强度。验证先核对当前目录，再用目标配置进行结构化输出探测。只有经过验证的专用修订可以启用，切换沿用现有交接与结果核对流程。后台通过任务私有的 CLI 环境传入参数，用户在宿主中继续编程时沿用其原配置。模型或强度的单独修改都会改变配置摘要。
 

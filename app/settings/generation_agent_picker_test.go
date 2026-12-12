@@ -266,40 +266,38 @@ func TestAntigravityModelPickerPrefillsAndCustomizes(t *testing.T) {
 		})
 	}
 
-	// 端到端交互：在常规设置页点开 Antigravity CLI「配置」→ 切到「为提炼单独选择」→ 确认预填与高思考提示 → 降档到 low。
+	// 端到端交互：在常规设置页点开 Antigravity CLI → 仅展示「跟随 CLI 设置」与「验证并启用」，
+	// 不发起 /api/generation/agent-models 请求，也不展示「为提炼单独选择」或高思考降档引导。
 	root := t.TempDir()
 	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
 	g := agentModelPickerFixture()
 	g.AgentBridges["antigravity"] = GenerationProfile{Mode: "agent_bridge", BridgeKind: "antigravity", Model: "Gemini 4 Neon (XHigh)"}
 	g.AgentDefaults["antigravity"] = AgentModelDefaults{Model: "Gemini 4 Neon (XHigh)", Provider: "google", ReasoningEffort: "xhigh", ConfigurationSource: "agy_cli_settings"}
-	g.AgentCatalogKinds = []string{"codex", "pi", "traex", "antigravity"}
+	g.AgentCatalogKinds = []string{"codex", "pi", "traex"}
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g}
 	a.chooseGenerationSource("agent_bridge")
 	updates := make(chan func(), 16)
 	a.dispatch = func(f func()) { updates <- f }
+	catalogRequests := 0
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/api/generation/agent-models" && r.URL.Query().Get("kind") == "antigravity" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"models": catalog})
-			return
+		if r.Method == http.MethodGet && r.URL.Path == "/api/generation/agent-models" {
+			catalogRequests++
 		}
 		w.WriteHeader(http.StatusNotFound)
 	})}
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Children(func() { a.generationConfiguration(c) })
 	}, 1200, 820)
-	clickAndDrain(t, tt, updates, "配置模型：agent-antigravity", func() bool { return !a.integrations.AgentModelPicker.Loading })
-	clickProjectUI(t, tt, "为提炼单独选择")
+	clickProjectUI(t, tt, "配置模型：agent-antigravity")
 	tt.Frame()
 	p := &a.integrations.AgentModelPicker
-	requiref(t, p.Draft.Model == "gemini-4-neon" && p.Draft.ReasoningEffort == "xhigh", "expected prefilled gemini-4-neon/xhigh, got %+v", p.Draft)
-	requiref(t, tt.HasText("Gemini 4 Neon") && tt.HasText("极高（xhigh）") && tt.HasText("当前为高思考（xhigh）"), "missing prefilled Antigravity UI or warning: %v", tt.Texts())
+	requiref(t, catalogRequests == 0 && !p.Loading, "antigravity must not fetch agent models (requests=%d, loading=%v)", catalogRequests, p.Loading)
+	requiref(t, p.ID == "agent-antigravity" && p.Draft.AgentModelMode == "" && p.Draft.Model == "Gemini 4 Neon (XHigh)" && p.canApply(g),
+		"antigravity follow-CLI panel should remain applicable: %+v", p.Draft)
+	requiref(t, tt.HasText("跟随 CLI 设置") && tt.HasText("验证并启用") && !tt.HasText("为提炼单独选择") && !tt.HasText("可切换「为提炼单独选择」调低"),
+		"unexpected Antigravity follow-only UI: %v", tt.Texts())
 
-	clickProjectUI(t, tt, "极高（xhigh）")
-	clickProjectUI(t, tt, "低（low） · 推荐")
-	tt.Frame()
-	requiref(t, p.Draft.ReasoningEffort == "low" && !tt.HasText("当前为高思考"), "expected low effort selected and warning cleared: %+v, %v", p.Draft, tt.Texts())
-
-	// 首装向导 v2 提炼方式弹层同样为 Antigravity CLI 解锁「自定义模型」并保持一致的预填。
+	// 首装向导 v2 提炼方式弹层对 Antigravity CLI 隐藏「自定义模型」且保留默认跟随选择。
 	aOb := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
 	aOb.initialSetup = true
 	aOb.environment.RuntimeStarted = true
@@ -316,13 +314,11 @@ func TestAntigravityModelPickerPrefillsAndCustomizes(t *testing.T) {
 		})
 	}, 960, 720)
 	ttOb.Frame()
-	requiref(t, ttOb.HasText("Antigravity CLI") && ttOb.HasText("自定义模型"), "onboarding Antigravity CLI must unlock custom model button: %v", ttOb.Texts())
-	clickAndDrain(t, ttOb, obUpdates, "自定义模型：Antigravity CLI", func() bool { return !aOb.integrations.AgentModelPicker.Loading })
-	clickProjectUI(t, ttOb, "为提炼单独选择")
-	ttOb.Frame()
+	requiref(t, ttOb.HasText("Antigravity CLI") && !ttOb.HasText("自定义模型"), "onboarding Antigravity CLI must not offer custom model button: %v", ttOb.Texts())
 	aOb.saveOnboardingProcSheet()
-	requiref(t, aOb.integrations.Model == "gemini-4-neon" && aOb.integrations.ReasoningEffort == "xhigh",
-		"onboarding sync did not prefill normalized Antigravity model/effort: model=%q effort=%q", aOb.integrations.Model, aOb.integrations.ReasoningEffort)
+	requiref(t, aOb.integrations.BridgeKind == "antigravity" && aOb.integrations.AgentModelMode == "" && aOb.integrations.Model == "Gemini 4 Neon (XHigh)",
+		"onboarding sync should keep Antigravity follow-CLI default: kind=%q mode=%q model=%q", aOb.integrations.BridgeKind, aOb.integrations.AgentModelMode, aOb.integrations.Model)
+	requiref(t, catalogRequests == 0, "onboarding must not fetch Antigravity models (requests=%d)", catalogRequests)
 }
 
 func TestCaptureAgentModelPickerScreenshots(t *testing.T) {

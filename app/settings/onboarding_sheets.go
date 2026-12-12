@@ -298,6 +298,12 @@ func (a *Controller) onboardingProcSheetCLIBody(c *ui.Context, tok *kitui.Tokens
 						d.AgentModelMode = it.Row.Profile.AgentModelMode
 						d.Model = it.Row.Profile.Model
 						d.ReasoningEffort = it.Row.Profile.ReasoningEffort
+						if !canCustomize {
+							d.AgentModelMode, d.ReasoningEffort = "", ""
+							if def, ok := s.Generation.AgentBridges[it.Icon]; ok {
+								d.Model, d.BridgeProvider = def.Model, def.BridgeProvider
+							}
+						}
 					}
 				})
 				row.Children(func() {

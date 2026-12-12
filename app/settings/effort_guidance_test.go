@@ -103,7 +103,7 @@ func TestTimeoutFailureCardShowsDowngradeButtonOnlyForHighEffortControllableAgen
 		requiref(t, !tt.HasText("调低思考强度"), "must not show downgrade button when already off: %v", tt.Texts())
 	})
 
-	t.Run("high_effort_antigravity_shows_downgrade_button_and_opens_picker", func(t *testing.T) {
+	t.Run("high_effort_antigravity_stays_silent_while_catalog_disabled", func(t *testing.T) {
 		a, proj, q := makeController(
 			GenerationProfile{Mode: "agent_bridge", BridgeKind: "antigravity", Model: "Gemini 4 Neon (XHigh)"},
 			map[string]AgentModelDefaults{"antigravity": {Model: "Gemini 4 Neon (XHigh)", Provider: "google", ReasoningEffort: "xhigh"}},
@@ -114,13 +114,7 @@ func TestTimeoutFailureCardShowsDowngradeButtonOnlyForHighEffortControllableAgen
 			ui.Column(c).Fill().Children(func() { a.projectQueueSection(c, proj) })
 		}, 1000, 600)
 		tt.Frame()
-		requiref(t, tt.HasText("调低思考强度"), "expected downgrade button on high-effort antigravity timeout: %v", tt.Texts())
-		requiref(t, tt.HasText("当前开启了高思考（xhigh）"), "expected high-effort explanation for antigravity: %v", tt.Texts())
-
-		clickProjectUI(t, tt, "调低思考强度")
-		requiref(t, a.access.SettingsSection == "记忆提炼", "expected navigation to 记忆提炼, got %q", a.access.SettingsSection)
-		requiref(t, a.integrations.AgentModelPicker.ID == "agent-antigravity" && a.integrations.AgentModelPicker.Draft.AgentModelMode == "custom",
-			"expected inline custom picker opened for agent-antigravity, got %+v", a.integrations.AgentModelPicker)
+		requiref(t, !tt.HasText("调低思考强度"), "must not show downgrade button while Antigravity model picker is disabled: %v", tt.Texts())
 	})
 
 	t.Run("unknown_opaque_host_stays_silent", func(t *testing.T) {
