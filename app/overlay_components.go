@@ -29,12 +29,14 @@ func readingSplit(c *ui.Context, key string, width *float32, first, second func(
 
 // Official List owns selection, keyboard navigation, virtualization and scrolling.
 func (a *App) itemList(c *ui.Context, s *pane, common bool) {
-	emptyMsg := "此项目暂无" + a.kind
+	emptyMsg, emptyHint := "此项目暂无"+a.kind, ""
 	if common {
 		emptyMsg = "还没有通用记忆"
 		if a.commonCategoryFilter() != "" {
 			emptyMsg = "当前分类还没有记忆"
 		}
+	} else if a.kind == "原始记录" || a.kind == "会话" {
+		emptyHint = "在已连接的 Agent 中开启新会话，对话会自动记录"
 	}
 	listItem := s.Selected
 	if sourceSession(s) && s.SourceReturn == nil {
@@ -49,6 +51,7 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 		LoadingLabel: "正在读取原始记录…",
 		EmptyKey:     "raw-empty",
 		EmptyTitle:   emptyMsg,
+		EmptyHint:    emptyHint,
 		KeepRevealOn: s.Loading && s.RawRecall != nil,
 		SelectedIndex: func() int {
 			sel := -1

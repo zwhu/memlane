@@ -120,6 +120,7 @@ type App struct {
 	authEpoch               uint64
 	monitor                 *settings.ServiceMonitorState
 	servicePopover          servicePopoverState
+	forgottenPopover        forgottenReplacementPopoverState
 	coachIndex              int
 	coachTargets            coachMarkTargets
 	trayPoll                *trayBackgroundPoller

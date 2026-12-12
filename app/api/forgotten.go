@@ -17,18 +17,21 @@ type ForgottenMemory struct {
 // ForgottenMemoryDetail mirrors core/domain.ForgottenMemoryDetail returned by GET /api/projects/{id}/forgotten/{memory_id}.
 type ForgottenMemoryDetail struct {
 	ForgottenMemory
-	DatasetID         string `json:"dataset_id"`
-	Content           string `json:"content"`
-	MimeType          string `json:"mime_type"`
-	ContentHash       string `json:"content_hash,omitempty"`
-	EffectiveDate     string `json:"effective_date,omitempty"`
-	CreatedAt         string `json:"created_at,omitempty"`
-	UpdatedAt         string `json:"updated_at,omitempty"`
-	Category          string `json:"category,omitempty"`
-	LessonType        string `json:"lesson_type,omitempty"`
-	SupersededByTitle string `json:"superseded_by_title,omitempty"`
-	BytesTotal        int    `json:"bytes_total"`
-	Truncated         bool   `json:"truncated"`
+	DatasetID           string `json:"dataset_id"`
+	Content             string `json:"content"`
+	MimeType            string `json:"mime_type"`
+	ContentHash         string `json:"content_hash,omitempty"`
+	EffectiveDate       string `json:"effective_date,omitempty"`
+	CreatedAt           string `json:"created_at,omitempty"`
+	UpdatedAt           string `json:"updated_at,omitempty"`
+	Category            string `json:"category,omitempty"`
+	LessonType          string `json:"lesson_type,omitempty"`
+	SupersededByTitle   string `json:"superseded_by_title,omitempty"`
+	SupersededByContent string `json:"superseded_by_content,omitempty"`
+	SupersededByState   string `json:"superseded_by_state,omitempty"`
+	SupersededByDate    string `json:"superseded_by_date,omitempty"`
+	BytesTotal          int    `json:"bytes_total"`
+	Truncated           bool   `json:"truncated"`
 }
 
 // ForgottenMemoriesOptions specifies keyset pagination parameters for listing forgotten memories.

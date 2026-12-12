@@ -580,6 +580,9 @@ func (s *Server) getForgotten(w http.ResponseWriter, r *http.Request) {
 		writeEngineError(w, engine.ErrContentTooLarge)
 		return
 	}
+	if len(detail.SupersededByContent) > maxDocumentBody {
+		detail.SupersededByContent = ""
+	}
 	writeJSON(w, http.StatusOK, detail)
 }
 

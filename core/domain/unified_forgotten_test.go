@@ -105,7 +105,7 @@ INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,c
  ('doc:redirect:2','doc_redirect','ds1','old-missing-target','redirect','active','{"target_dataset_id":"ds1","target_doc_id":"ghost-id"}','2026-12-05T05:00:00Z','2026-12-05T05:00:00Z');`)
 	}))
 
-	// 1. Direct superseded_by_id with full metadata & replacement title.
+	// 1. Direct superseded_by_id with full metadata & replacement title/content/state/date.
 	detail, err := store.GetForgottenMemory(ctx, "ds1", "old-direct")
 	must(t, err)
 	wantContent := `# Old\nBody content`
@@ -115,23 +115,42 @@ INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,c
 		detail.EffectiveDate != "2026-12-01" || detail.CreatedAt != "2026-12-01T01:00:00Z" ||
 		detail.UpdatedAt != "2026-12-05T03:00:00Z" || detail.Category != "architecture" ||
 		detail.LessonType != "state" || detail.SupersededBy != "new-1" ||
-		detail.SupersededByTitle != "New Decision" || detail.BytesTotal != len(wantContent) ||
+		detail.SupersededByTitle != "New Decision" || detail.SupersededByContent != "new content" ||
+		detail.SupersededByState != "active" || detail.SupersededByDate != "2026-12-07" ||
+		detail.BytesTotal != len(wantContent) ||
 		detail.Truncated {
 		t.Fatalf("unexpected detail: %+v", detail)
 	}
 
-	// 2. Fallback via ops_records(kind='doc_redirect') resolves both id and title.
+	// 2. Fallback via ops_records(kind='doc_redirect') resolves id, title, content, state, and date.
 	redir, err := store.GetForgottenMemory(ctx, "ds1", "old-redirect")
 	must(t, err)
-	if redir.SupersededBy != "new-1" || redir.SupersededByTitle != "New Decision" || redir.Content != "redirected body" {
+	if redir.SupersededBy != "new-1" || redir.SupersededByTitle != "New Decision" ||
+		redir.SupersededByContent != "new content" || redir.SupersededByState != "active" ||
+		redir.SupersededByDate != "2026-12-07" || redir.Content != "redirected body" {
 		t.Fatalf("unexpected redirect detail: %+v", redir)
 	}
 
-	// 3. Missing replacement target leaves SupersededByTitle empty without failing.
+	// 3. Missing replacement target marks state as missing and leaves replacement title/content empty without failing.
 	orphan, err := store.GetForgottenMemory(ctx, "ds1", "old-missing-target")
 	must(t, err)
-	if orphan.SupersededBy != "ghost-id" || orphan.SupersededByTitle != "" || orphan.Content != "orphan body" {
+	if orphan.SupersededBy != "ghost-id" || orphan.SupersededByTitle != "" ||
+		orphan.SupersededByContent != "" || orphan.SupersededByState != "missing" ||
+		orphan.Content != "orphan body" {
 		t.Fatalf("unexpected orphan detail: %+v", orphan)
+	}
+
+	// 3b. Deleted replacement target marks state as deleted and never leaks deleted title/content.
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `INSERT INTO memories(
+ id,dataset_id,kind,lifecycle_state,superseded_by_id,category,lesson_type,state_key,title,content,content_hash,effective_date,sort_ts_desc_key,created_at,updated_at
+) VALUES ('old-to-deleted','ds1','memory','superseded','deleted-1','ops','rule','','Old To Deleted','body','h-od','2026-12-03',32,'2026-12-03T01:00:00Z','2026-12-05T05:00:00Z')`)
+	}))
+	delTarget, err := store.GetForgottenMemory(ctx, "ds1", "old-to-deleted")
+	must(t, err)
+	if delTarget.SupersededBy != "deleted-1" || delTarget.SupersededByState != "deleted" ||
+		delTarget.SupersededByTitle != "" || delTarget.SupersededByContent != "" {
+		t.Fatalf("deleted replacement leaked title or content: %+v", delTarget)
 	}
 
 	// 4. Non-superseded states, unknown id, and cross-dataset queries return ErrNotFound.

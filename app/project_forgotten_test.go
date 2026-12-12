@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 )
 
 func TestProjectForgottenBoxLegacy404DegradesCalmly(t *testing.T) {
@@ -141,7 +142,7 @@ func TestProjectForgottenBoxReadOnlyBrowseSwitchCopyAndRefresh(t *testing.T) {
 
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
-	assertHasText(t, tt, "旧结论：默认使用模型 A", "项目默认提炼模型曾设置为 A", "2026-11-18", "新结论：默认使用模型 B（mem-new）", "复制正文", "只读 · 已停止参与自动召回")
+	assertHasText(t, tt, "旧结论：默认使用模型 A", "项目默认提炼模型曾设置为 A", "2026-11-18", "新结论：默认使用模型 B", "复制正文", "只读 · 已停止参与自动召回")
 	for _, txt := range tt.Texts() {
 		requiref(t, !strings.Contains(txt, "恢复"), "forgotten box UI must not contain any restore action or copy: %q", txt)
 	}
@@ -155,7 +156,7 @@ func TestProjectForgottenBoxReadOnlyBrowseSwitchCopyAndRefresh(t *testing.T) {
 	a.selectForgottenMemory(fp, fp.Items[1])
 	drainReading(t, updates, func() bool { return fp.Selected != nil && fp.Selected.ID == "mem-port" && fp.Selected.BodyLoaded && !fp.Reading })
 	tt.Frame()
-	assertHasText(t, tt, "旧版网关端口 18080", "旧版本监听固定端口 18080", "2026-11-10", "动态本地端口分配（mem-port-new）")
+	assertHasText(t, tt, "旧版网关端口 18080", "旧版本监听固定端口 18080", "2026-11-10", "动态本地端口分配")
 	requiref(t, detailSecondCalls.Load() == 1, "expected 1 detail call for mem-port, got %d", detailSecondCalls.Load())
 
 	// 4. Switch to empty-body item -> shows empty-body message and hides copy button.
@@ -634,4 +635,136 @@ func TestProjectForgottenBoxCrossProjectSwitchFence(t *testing.T) {
 	// Project A's stale response must be fenced out, and Project B must show only Project B's content.
 	requiref(t, !fpA.Items[0].BodyLoaded && fpA.Items[0].Body == "", "stale Project A response bypassed fence: %+v", fpA.Items[0])
 	requiref(t, fpB.Selected != nil && fpB.Selected.ID == "mem-b" && fpB.Selected.Body == "项目B专属正文", "Project B pane polluted: %+v", fpB.Selected)
+}
+
+func TestProjectForgottenReplacementHoverPreviewAndNavigation(t *testing.T) {
+	var anchorQueried atomic.Value
+	a := New(Config{
+		Projects:       []Project{{ID: "p", Name: "Memlane", Dataset: "ds"}},
+		ProjectControl: readingControlConfig(t, "http://127.0.0.1:16549"),
+	}, nil)
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
+			_ = json.NewEncoder(w).Encode(AccessDirectory{
+				Revision: 1,
+				Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p/forgotten":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"sort_key": 300, "id": "mem-v1", "title": "v1 旧结论", "superseded_by_id": "mem-v2"},
+					{"sort_key": 200, "id": "mem-v2", "title": "v2 中间结论", "superseded_by_id": "mem-v3"},
+				},
+				"next_cursor": "",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p/forgotten/mem-v1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sort_key":              300,
+				"id":                    "mem-v1",
+				"dataset_id":            "ds",
+				"title":                 "v1 旧结论",
+				"content":               "第一版结论正文。",
+				"mime_type":             "text/markdown",
+				"effective_date":        "2026-12-01",
+				"superseded_by_id":      "mem-v2",
+				"superseded_by_title":   "v2 中间结论",
+				"superseded_by_content": "第二版中间结论完整正文。",
+				"superseded_by_state":   "superseded",
+				"superseded_by_date":    "2026-12-05",
+				"bytes_total":           21,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p/forgotten/mem-v2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sort_key":              200,
+				"id":                    "mem-v2",
+				"dataset_id":            "ds",
+				"title":                 "v2 中间结论",
+				"content":               "第二版中间结论完整正文。",
+				"mime_type":             "text/markdown",
+				"effective_date":        "2026-12-05",
+				"superseded_by_id":      "mem-v3",
+				"superseded_by_title":   "v3 当前生效结论",
+				"superseded_by_content": "第三版最终生效的完整新记忆内容（IdleTimeout 放宽至 25s）。",
+				"superseded_by_state":   "active",
+				"superseded_by_date":    "2026-12-11",
+				"bytes_total":           36,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/knowledge":
+			if anchor := r.URL.Query().Get("anchor_doc_id"); anchor != "" {
+				anchorQueried.Store(anchor)
+			}
+			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
+				Items: []api.CatalogItem{{
+					DocID:         "mem-v3",
+					DocumentID:    "mem-v3",
+					DatasetID:     "ds",
+					Title:         "v3 当前生效结论",
+					DocLabel:      "v3 当前生效结论",
+					EffectiveDate: "2026-12-11",
+					Kind:          "knowledge",
+					MemoryKind:    "memory",
+				}},
+				TotalFiltered: 1,
+				TotalCount:    1,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/knowledge/ds/mem-v3/body":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"document_id": "mem-v3",
+				"dataset_id":  "ds",
+				"content":     "第三版最终生效的完整新记忆内容（IdleTimeout 放宽至 25s）。",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})}
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+	a.RefreshProjectDirectory()
+	drainReading(t, updates, func() bool { return a.access.Loaded && !a.access.Loading })
+
+	a.page, a.kind, a.project = "知识", "遗忘盒子", 0
+	fp := a.state()
+	a.loadForgottenMemories(fp, false)
+	drainReading(t, updates, func() bool { return fp.Loaded && fp.Selected != nil && fp.Selected.BodyLoaded && !fp.Reading })
+
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.Frame()
+	assertHasText(t, tt, "v1 旧结论", "v2 中间结论", "（后续已更新）")
+
+	// 1. Hovering over 替代记忆 opens floating preview after 300ms HoverIntent delay.
+	linkRect, ok := tt.Find("查看替代记忆")
+	require(t, ok, "missing 查看替代记忆 button")
+	tt.Move(linkRect.X+linkRect.W/2, linkRect.Y+linkRect.H/2)
+	tt.Frame()
+	require(t, !a.forgottenPopover.PopoverOpen, "popover opened before 300ms hover intent delay")
+	drainReading(t, updates, func() bool { return a.forgottenPopover.PopoverOpen })
+	tt.Frame()
+	assertHasText(t, tt, "已遗忘 · 后续已更新", "第二版中间结论完整正文。", "在遗忘盒子中查看")
+
+	// 2. Clicking replacement whose state is superseded navigates in-place inside 遗忘盒子 to mem-v2.
+	clickProjectUI(t, tt, "查看替代记忆")
+	drainReading(t, updates, func() bool {
+		return fp.Selected != nil && fp.Selected.ID == "mem-v2" && fp.Selected.BodyLoaded && !fp.Reading
+	})
+	tt.Frame()
+	require(t, a.kind == "遗忘盒子" && !a.forgottenPopover.PopoverOpen, "expected in-place forgotten navigation and closed popover")
+	assertHasText(t, tt, "v2 中间结论", "v3 当前生效结论")
+
+	// 3. Hovering on mem-v2's active replacement previews full active memory body, and clicking jumps to 记忆 tab.
+	linkRect2, ok := tt.Find("查看替代记忆")
+	require(t, ok, "missing 查看替代记忆 button on mem-v2")
+	tt.Move(linkRect2.X+linkRect2.W/2, linkRect2.Y+linkRect2.H/2)
+	tt.Frame()
+	drainReading(t, updates, func() bool { return a.forgottenPopover.PopoverOpen })
+	tt.Frame()
+	assertHasText(t, tt, "新记忆", "2026-12-11", "第三版最终生效的完整新记忆内容（IdleTimeout 放宽至 25s）。", "在「记忆」中打开")
+
+	clickProjectUI(t, tt, "在「记忆」中打开")
+	kp := a.state()
+	drainReading(t, updates, func() bool { return a.kind == "知识" && kp.Loaded && !kp.Loading && kp.Selected != nil })
+	tt.Frame()
+	requiref(t, a.kind == "知识" && kp.Selected.ID == "mem-v3" && anchorQueried.Load() == "mem-v3",
+		"expected jump to active memory mem-v3 in 记忆 tab, got kind=%q selected=%+v anchor=%v", a.kind, kp.Selected, anchorQueried.Load())
 }

@@ -229,15 +229,7 @@ func (a *App) projectReading(c *ui.Context) {
 			body.Children(func() {
 				ui.Column(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).Shrink(0).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-						labels, selected := []string{"全部", "会话", "文档"}, 0
-						if a.kind == "会话" {
-							selected = 1
-						} else if a.kind == "文档" {
-							selected = 2
-						}
-						kitui.Segmented(c, &tok.Tokens, "raw-kind-seg", "原始记录筛选", &selected, labels, func() {
-							a.switchProjectKind([]string{"原始记录", "会话", "文档"}[selected])
-						})
+						homeText(c, "已保存的会话与工具轨迹", homeMeta).SingleLine().MinWidth(0)
 						ui.Spacer(c)
 						kitui.RefreshAction(c, &tok.Tokens, "刷新列表", func() { a.load(s) })
 					})

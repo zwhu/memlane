@@ -170,6 +170,9 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 					item.Date = prev.Date
 					if item.SourceDocument != "" && item.SourceDocument == prev.SourceDocument {
 						item.ParentTitle = prev.ParentTitle
+						item.SupersededByContent = prev.SupersededByContent
+						item.SupersededByState = prev.SupersededByState
+						item.SupersededByDate = prev.SupersededByDate
 					}
 				}
 				rows = append(rows, item)
@@ -200,6 +203,9 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 func (a *App) selectForgottenMemory(s *pane, item Item) {
 	if s == nil {
 		return
+	}
+	if s.Selected == nil || s.Selected.Key() != item.Key() {
+		a.closeForgottenReplacementPopover()
 	}
 	prevIdentity := a.readingIdentity
 	if !a.syncReadingIdentity() && (prevIdentity != "" || a.readingIdentity == "unavailable") {
@@ -266,6 +272,9 @@ func (a *App) selectForgottenMemory(s *pane, item Item) {
 				target.Date = detail.EffectiveDate
 				target.SourceDocument = orDefault(detail.SupersededBy, target.SourceDocument)
 				target.ParentTitle = detail.SupersededByTitle
+				target.SupersededByContent = detail.SupersededByContent
+				target.SupersededByState = detail.SupersededByState
+				target.SupersededByDate = detail.SupersededByDate
 			})
 		})
 	}()
@@ -372,11 +381,7 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 				kitui.KVRow(c, &tok.Tokens, "生效日期", i.Date, true, nil)
 			}
 			if i.SourceDocument != "" {
-				val, mono := i.SourceDocument, true
-				if title := strings.TrimSpace(i.ParentTitle); title != "" {
-					val, mono = title+"（"+i.SourceDocument+"）", false
-				}
-				kitui.KVRow(c, &tok.Tokens, "替代记忆", val, mono, nil)
+				a.renderForgottenReplacementRow(c, s, *i)
 			}
 		})
 	}
@@ -390,4 +395,222 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 		})
 	}
 	kitui.SplitReadingShell(c, &tok.Tokens, opts)
+}
+
+type forgottenReplacementPopoverState struct {
+	PopoverOpen, btnHover, panelHover bool
+	TargetKey                         string
+	Scroll                            ui.ScrollState
+	panelBounds                       ui.Rect
+	intent                            *kitui.HoverIntent
+}
+
+func (s *forgottenReplacementPopoverState) hoverIntent() *kitui.HoverIntent {
+	if s.intent == nil {
+		s.intent = kitui.DefaultHoverIntent()
+	}
+	return s.intent
+}
+
+func (a *App) closeForgottenReplacementPopover() {
+	if a.forgottenPopover.intent != nil {
+		a.forgottenPopover.intent.SetOpen(false)
+	}
+	a.forgottenPopover.PopoverOpen = false
+	a.forgottenPopover.btnHover = false
+	a.forgottenPopover.panelHover = false
+	a.forgottenPopover.Scroll.Y = 0
+}
+
+func (a *App) syncForgottenReplacementHover(targetKey string, btnHover, panelHover, btnFocus bool) {
+	p := &a.forgottenPopover
+	if p.TargetKey != targetKey {
+		a.closeForgottenReplacementPopover()
+		p.TargetKey = targetKey
+	}
+	intent := p.hoverIntent()
+	if intent.Open() != p.PopoverOpen {
+		intent.SetOpen(p.PopoverOpen)
+	}
+	p.btnHover, p.panelHover = btnHover, panelHover
+	var updateFn func(func())
+	if a.Update != nil {
+		updateFn = func(fn func()) {
+			a.Update(func() {
+				if fn != nil {
+					fn()
+				}
+				p.PopoverOpen = intent.Open()
+			})
+		}
+	}
+	intent.Sync(btnHover, panelHover, btnFocus, nil, p.panelBounds, updateFn)
+	p.PopoverOpen = intent.Open()
+}
+
+func (a *App) openForgottenReplacement(s *pane, i Item) {
+	a.closeForgottenReplacementPopover()
+	docID := strings.TrimSpace(i.SourceDocument)
+	if docID == "" || i.SupersededByState == "deleted" || i.SupersededByState == "missing" {
+		return
+	}
+	if i.SupersededByState == "superseded" {
+		if s == nil {
+			return
+		}
+		for _, row := range s.Items {
+			if row.ID == docID {
+				s.RevealItem = row.Key()
+				a.selectForgottenMemory(s, row)
+				return
+			}
+		}
+		stub := Item{
+			ID:           docID,
+			Dataset:      i.Dataset,
+			Kind:         "遗忘盒子",
+			Title:        orDefault(strings.TrimSpace(i.ParentTitle), docID),
+			ReadingState: "ready",
+		}
+		s.Items = append([]Item{stub}, s.Items...)
+		s.RevealItem = stub.Key()
+		a.selectForgottenMemory(s, stub)
+		return
+	}
+	proj, ok := a.current()
+	if !ok {
+		return
+	}
+	a.switchProjectKind("知识")
+	target := a.state()
+	target.Knowledge.CategoryFilter = ""
+	clearRecallFilter(target)
+	if _, hasControl := a.accessClient(); !hasControl {
+		for _, row := range target.Items {
+			if row.ID == docID {
+				target.RevealItem = row.Key()
+				a.selectItem(target, row)
+				return
+			}
+		}
+	}
+	doc := Document{ID: docID, Dataset: proj.Dataset, Name: strings.TrimSpace(i.ParentTitle)}
+	a.locateOverviewItem(target, Item{
+		ID:       docID,
+		Dataset:  proj.Dataset,
+		Kind:     "知识",
+		Title:    strings.TrimSpace(i.ParentTitle),
+		Document: &doc,
+	})
+}
+
+func (a *App) renderForgottenReplacementRow(c *ui.Context, s *pane, i Item) {
+	switch i.SupersededByState {
+	case "deleted":
+		kitui.KVRow(c, &tok.Tokens, "替代记忆", i.SourceDocument+"（已移除）", true, nil)
+		return
+	case "missing":
+		kitui.KVRow(c, &tok.Tokens, "替代记忆", i.SourceDocument, true, nil)
+		return
+	}
+	title := strings.TrimSpace(i.ParentTitle)
+	display, mono := title, false
+	if display == "" {
+		display, mono = i.SourceDocument, true
+	}
+	targetKey := i.Key() + "->" + i.SourceDocument
+	var anchor ui.Element
+	ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
+		kitui.Text(c, &tok.Tokens, "替代记忆", homeMeta).Shrink(0)
+		linkBtn := ui.ButtonBase(c.Key("fg-repl-link-" + targetKey)).Role(ui.RoleButton).
+			Label("查看替代记忆").Cursor(ui.CursorPointer).
+			Padding(2, 6).Margin(0, 0, 0, -6).Gap(sp1).Radius(radiusSmall).BorderWidth(0).
+			AlignItems(ui.Center).MinWidth(0)
+		btnHovered, btnFocused := linkBtn.Hovered(), linkBtn.Focused()
+		linkBtn.Background(kitui.HoverColor(linkBtn, "fg-repl-link-bg", ui.Transparent, tok.AccentSofter)).
+			OnClick(func() {
+				a.forgottenPopover.hoverIntent().MarkClicked()
+				a.openForgottenReplacement(s, i)
+			}).
+			Children(func() {
+				txt := ui.Text(c, display).FontSize(fsFootnote).TextColor(tok.Accent).SingleLine().MinWidth(0)
+				if mono {
+					txt.Font(fontMono).FontFeatures("tnum").FontWeight(400)
+				} else {
+					txt.Font(fontUI).FontWeight(500)
+				}
+				if i.SupersededByState == "superseded" {
+					homeText(c, "（后续已更新）", homeMeta).SingleLine().Shrink(0)
+				}
+				ui.Icon(c, kitui.IconChev).FontSize(12).TextColor(tok.Accent).Shrink(0)
+			})
+		anchor = linkBtn
+		a.syncForgottenReplacementHover(targetKey, btnHovered, a.forgottenPopover.panelHover, btnFocused)
+	})
+	a.renderForgottenReplacementPopover(c, anchor, targetKey, s, i)
+}
+
+func (a *App) renderForgottenReplacementPopover(c *ui.Context, anchor ui.Element, targetKey string, s *pane, i Item) {
+	if !a.forgottenPopover.PopoverOpen || a.forgottenPopover.TargetKey != targetKey {
+		return
+	}
+	panelHovered := false
+	ui.PopoverBase(c.Key("forgotten-replacement-popover"), anchor, &a.forgottenPopover.PopoverOpen, func(panel ui.Element) {
+		panel.AttachTo(anchor, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 8, 0).Width(440).Padding(0).Gap(0).
+			Radius(radiusPopover).Background(tok.BgElevated).Border(1, tok.Border).Shadow(0, 10, 28, 0, tok.ShadowLift).
+			Label("替代记忆预览").Transition(kitui.DialogTransition())
+		panelHovered = panel.Hovered() || panel.FocusWithin()
+		a.forgottenPopover.panelBounds = panel.Bounds()
+		panel.Children(func() {
+			ui.Row(c).FillWidth().Padding(sp2, sp3).Gap(sp2).AlignItems(ui.Center).
+				BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
+				if i.SupersededByState == "superseded" {
+					v4NeutralChip(c, "已遗忘 · 后续已更新", "")
+				} else {
+					kitui.AccentChip(c, &tok.Tokens, "新记忆", "")
+				}
+				if i.SupersededByDate != "" {
+					ui.Text(c, i.SupersededByDate).Font(fontMono).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
+				}
+				ui.Spacer(c)
+				shortID := i.SourceDocument
+				if len(shortID) > 8 {
+					shortID = strings.TrimRight(shortID[:8], "-")
+				}
+				ui.Text(c, shortID).Font(fontMono).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
+			})
+			ui.Scroll(c.Key("fg-repl-scroll-" + targetKey)).MaxHeight(300).FillWidth().TrackScroll(&a.forgottenPopover.Scroll).Children(func() {
+				ui.Column(c).FillWidth().Padding(sp3).Gap(sp2).Children(func() {
+					if title := strings.TrimSpace(i.ParentTitle); title != "" {
+						ui.Text(c, title).Font(fontUI).FontSize(fsBody).FontWeight(600).LineHeight(1.45).TextColor(tok.Text1)
+					}
+					body := strings.TrimSpace(i.SupersededByContent)
+					switch {
+					case body != "":
+						markdown.View(c.Key("fg-repl-body-"+targetKey), body, a.v4MarkdownOptions(fsFootnote))
+					case s.Reading && !i.BodyLoaded:
+						homeText(c, "正在读取新记忆内容…", homeMeta)
+					default:
+						homeText(c, "点击下方按钮打开查看完整正文。", homeMeta)
+					}
+				})
+			})
+			actionLabel := "在「记忆」中打开"
+			if i.SupersededByState == "superseded" {
+				actionLabel = "在遗忘盒子中查看"
+			}
+			ui.Row(c).FillWidth().Padding(sp2, sp3).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
+				goBtn := ui.ButtonBase(c.Key("fg-repl-open-" + targetKey)).Role(ui.RoleButton).Label(actionLabel).
+					Cursor(ui.CursorPointer).FillWidth().Height(28).Padding(0, sp2).Radius(radius).BorderWidth(0).
+					AlignItems(ui.Center).Justify(ui.SpaceBetween)
+				goBtn.Background(kitui.HoverColor(goBtn, "fg-repl-open-bg", ui.Transparent, tok.AccentSofter)).
+					OnClick(func() { a.openForgottenReplacement(s, i) }).
+					Children(func() {
+						ui.Text(c, actionLabel).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Accent).SingleLine()
+						ui.Icon(c, kitui.IconChev).FontSize(14).TextColor(tok.Accent).Shrink(0)
+					})
+			})
+		})
+	})
+	a.syncForgottenReplacementHover(targetKey, a.forgottenPopover.btnHover, panelHovered, false)
 }

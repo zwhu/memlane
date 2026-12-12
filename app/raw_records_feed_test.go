@@ -327,7 +327,17 @@ func TestRawRecordsUIParityAndMotionWithKnowledge(t *testing.T) {
 			emptyPane.Loading = false
 			emptyPane.Loaded = true
 			tt.Frame()
-			requiref(t, tt.HasText("此项目暂无原始记录"), "[%s] empty raw records missing V4 empty state message: %v", appearance, tt.Texts())
+			requiref(t, tt.HasText("此项目暂无原始记录") && tt.HasText("在已连接的 Agent 中开启新会话，对话会自动记录"),
+				"[%s] empty raw records missing V4 empty state message or hint: %v", appearance, tt.Texts())
+			requiref(t, !tt.HasText("文档") && tt.HasText("已保存的会话与工具轨迹"),
+				"[%s] raw records toolbar should omit retired segmented filter: %v", appearance, tt.Texts())
+
+			a.switchProjectKind("文档")
+			docPane := a.state()
+			docPane.Items, docPane.RawCatalog, docPane.Selected, docPane.Loading, docPane.Loaded = nil, nil, nil, false, true
+			tt.Frame()
+			requiref(t, tt.HasText("此项目暂无文档") && !tt.HasText("在已连接的 Agent 中开启新会话，对话会自动记录"),
+				"[%s] empty raw documents should not show session-only hint: %v", appearance, tt.Texts())
 
 			// 5. ReduceMotion settles immediately without crashing or leaving frames unrendered.
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true})

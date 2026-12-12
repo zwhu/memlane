@@ -133,6 +133,21 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ttPr := ui.NewTester(pr.View, 1200, 820)
 		save("project", ttPr, dark)
 
+		prEmpty := projectUIFixture()
+		prEmpty.SetAppearancePreferenceForTest(dark)
+		prEmpty.page = "知识"
+		prEmpty.kind = "知识"
+		kEmpty := prEmpty.state()
+		kEmpty.Items, kEmpty.Selected, kEmpty.Loading, kEmpty.Loaded = nil, nil, false, true
+		kEmpty.Knowledge.Initialized = true
+		ttPrEmpty := ui.NewTester(prEmpty.View, 1200, 820)
+		save("project-empty", ttPrEmpty, dark)
+
+		prEmpty.kind = "原始记录"
+		rEmpty := prEmpty.state()
+		rEmpty.Items, rEmpty.RawCatalog, rEmpty.Selected, rEmpty.Loading, rEmpty.Loaded = nil, nil, nil, false, true
+		save("project-raw-empty", ttPrEmpty, dark)
+
 		// 2a. Project Forgotten Box (populated + empty state)
 		fg := projectUIFixture()
 		fg.SetAppearancePreferenceForTest(dark)
@@ -144,13 +159,16 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		fgPane.Items = []Item{
 			{
 				ID: "mem-old-model", Dataset: "ds", Kind: "遗忘盒子",
-				Title:          "项目默认提炼模型使用 A（已由 B 替代）",
-				Date:           "2026-11-18",
-				SourceDocument: "mem-new-model",
-				ParentTitle:    "项目默认提炼模型升级为 B",
-				BodyLoaded:     true,
-				Body:           "早期约定在后台提炼时默认使用模型 A。\n\n后续团队切换为模型 B 并确认全量生效，因此本结论已自动收纳进遗忘盒子，停止参与普通快查与自动召回。",
-				ReadingState:   "ready",
+				Title:               "项目默认提炼模型使用 A（已由 B 替代）",
+				Date:                "2026-11-18",
+				SourceDocument:      "mem-new-model",
+				ParentTitle:         "项目默认提炼模型升级为 B，并将桥接空闲超时放宽至 25s",
+				SupersededByContent: "后台单趟提炼统一升级至模型 **B**，同时将 `kit/agents/bridge/model_catalog.go` 的 `IdleTimeout` 放宽至 `25s`、前端请求超时提升至 `35s`，消除 `model/list` 12s 返回导致的 `503` 中断。",
+				SupersededByState:   "active",
+				SupersededByDate:    "2026-12-11",
+				BodyLoaded:          true,
+				Body:                "早期约定在后台提炼时默认使用模型 A。\n\n后续团队切换为模型 B 并确认全量生效，因此本结论已自动收纳进遗忘盒子，停止参与普通快查与自动召回。",
+				ReadingState:        "ready",
 			},
 			{
 				ID: "mem-old-port", Dataset: "ds", Kind: "遗忘盒子",
@@ -162,6 +180,11 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		fgPane.Selected = &fgPane.Items[0]
 		ttFg := ui.NewTester(fg.View, 1200, 820)
 		save("project-forgotten", ttFg, dark)
+		fg.forgottenPopover.TargetKey = fgPane.Items[0].Key() + "->" + fgPane.Items[0].SourceDocument
+		fg.forgottenPopover.PopoverOpen = true
+		fg.forgottenPopover.hoverIntent().SetOpen(true)
+		save("project-forgotten-hover", ttFg, dark)
+		fg.closeForgottenReplacementPopover()
 		fgPane.Items = nil
 		fgPane.Selected = nil
 		save("project-forgotten-empty", ttFg, dark)

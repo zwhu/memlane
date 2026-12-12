@@ -542,12 +542,22 @@ func (a *Controller) StarterChecklistItems(hasAnyMemory bool) []StarterChecklist
 	}
 }
 
-func (a *Controller) ShouldShowStarterChecklist(hasAnyMemory bool) bool {
+func (a *Controller) ShouldShowStarterChecklist(hasAnyMemory, overviewLoaded bool) bool {
 	if a.starterHidden {
 		return false
 	}
 	if a.config.FirstInstall == nil && !a.setupDeferredMode && !a.sawOnboarding {
 		return false
+	}
+	stillInFirstSetup := a.config.FirstInstall != nil && a.config.FirstInstall.Setup
+	if !stillInFirstSetup && !a.setupDeferredMode && !a.sawOnboarding {
+		firstDone := hasAnyMemory || (a.firstMemory.probe != nil && a.firstMemory.probe.progress.State == "ready")
+		if (!a.onboardingHasConnectedAgent() && !a.integrations.ConnectionsLoaded) ||
+			(!a.onboardingAnyProjectJoined() && !a.access.Loaded) ||
+			(!a.onboardingGenerationActivated() && !a.integrations.Loaded) ||
+			(!firstDone && !overviewLoaded) {
+			return false
+		}
 	}
 	items := a.StarterChecklistItems(hasAnyMemory)
 	done := 0

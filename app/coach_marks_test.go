@@ -101,6 +101,20 @@ func TestSidebarStarterChecklistVisibilityAndRouting(t *testing.T) {
 	require(t, tt.HasText("确认一下，就可以开始"), tt.Texts())
 }
 
+func TestSidebarStarterChecklistNoColdStartFlashWhenSetupCompleted(t *testing.T) {
+	a := overviewSelectedAFixture(t)
+	a.Config.FirstInstall = &bootstrap.FirstInstallation{Schema: 1, StoreID: "store-1", Setup: false}
+	a.syncSettingsTransport()
+	// Cold-start Frame 1: overview, connections, and generation have not loaded yet.
+	a.overviewState.Loaded = false
+	a.overviewState.V2TotalKnowledge = 0
+	a.overviewState.Snapshot.Knowledge = nil
+
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.Frame()
+	requiref(t, !tt.HasText("开始使用"), "completed setup must not flash 开始使用 before cold-start states load: %v", tt.Texts())
+}
+
 func TestCaptureOnboardingMainContinuityScreenshots(t *testing.T) {
 	outDir := os.Getenv("MEMLANE_CAPTURE_ONBOARDING_DIR")
 	if outDir == "" {

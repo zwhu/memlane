@@ -171,6 +171,7 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 			drainReading(t, updates, func() bool { return empty.Loaded })
 			tt.Frame()
 			assertVisible("此项目暂无记忆")
+			assertVisible("Agent 新会话中的经验与约定会自动提炼到这里")
 			require(t, !(tt.HasText("正在读取记忆…") || empty.Knowledge.ListEnter != 0), "empty project retained its loading state or started a row entrance")
 
 			clickProjectUI(t, tt, "重试项目")

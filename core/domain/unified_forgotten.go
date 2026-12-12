@@ -18,18 +18,21 @@ type ForgottenMemory struct {
 
 type ForgottenMemoryDetail struct {
 	ForgottenMemory
-	DatasetID         string `json:"dataset_id"`
-	Content           string `json:"content"`
-	MimeType          string `json:"mime_type"`
-	ContentHash       string `json:"content_hash,omitempty"`
-	EffectiveDate     string `json:"effective_date,omitempty"`
-	CreatedAt         string `json:"created_at,omitempty"`
-	UpdatedAt         string `json:"updated_at,omitempty"`
-	Category          string `json:"category,omitempty"`
-	LessonType        string `json:"lesson_type,omitempty"`
-	SupersededByTitle string `json:"superseded_by_title,omitempty"`
-	BytesTotal        int    `json:"bytes_total"`
-	Truncated         bool   `json:"truncated"`
+	DatasetID           string `json:"dataset_id"`
+	Content             string `json:"content"`
+	MimeType            string `json:"mime_type"`
+	ContentHash         string `json:"content_hash,omitempty"`
+	EffectiveDate       string `json:"effective_date,omitempty"`
+	CreatedAt           string `json:"created_at,omitempty"`
+	UpdatedAt           string `json:"updated_at,omitempty"`
+	Category            string `json:"category,omitempty"`
+	LessonType          string `json:"lesson_type,omitempty"`
+	SupersededByTitle   string `json:"superseded_by_title,omitempty"`
+	SupersededByContent string `json:"superseded_by_content,omitempty"`
+	SupersededByState   string `json:"superseded_by_state,omitempty"`
+	SupersededByDate    string `json:"superseded_by_date,omitempty"`
+	BytesTotal          int    `json:"bytes_total"`
+	Truncated           bool   `json:"truncated"`
 }
 
 const forgottenDetailSQL = `WITH target AS (
@@ -46,11 +49,12 @@ const forgottenDetailSQL = `WITH target AS (
 )
 SELECT t.sort_ts_desc_key,t.id,t.title,t.superseded_by_id,t.dataset_id,t.content,t.content_hash,
  t.effective_date,t.created_at,t.updated_at,t.category,t.lesson_type,
- coalesce((
-  SELECT s.title FROM memories s
-  WHERE s.dataset_id=t.dataset_id AND s.id=t.superseded_by_id AND t.superseded_by_id<>''
- ),'')
-FROM target t`
+ CASE WHEN s.lifecycle_state='deleted' THEN '' ELSE coalesce(s.title,'') END,
+ CASE WHEN s.lifecycle_state='deleted' THEN '' ELSE coalesce(s.content,'') END,
+ CASE WHEN t.superseded_by_id='' THEN '' WHEN s.id IS NULL THEN 'missing' ELSE s.lifecycle_state END,
+ CASE WHEN s.lifecycle_state='deleted' THEN '' ELSE coalesce(s.effective_date,'') END
+FROM target t
+LEFT JOIN memories s ON s.dataset_id=t.dataset_id AND s.id=t.superseded_by_id AND t.superseded_by_id<>''`
 
 func (s *UnifiedStore) GetForgottenMemory(ctx context.Context, datasetID, memoryID string) (ForgottenMemoryDetail, error) {
 	if datasetID == "" || memoryID == "" {
@@ -71,6 +75,9 @@ func (s *UnifiedStore) GetForgottenMemory(ctx context.Context, datasetID, memory
 			&detail.Category,
 			&detail.LessonType,
 			&detail.SupersededByTitle,
+			&detail.SupersededByContent,
+			&detail.SupersededByState,
+			&detail.SupersededByDate,
 		)
 		if err != nil {
 			return ForgottenMemoryDetail{}, rowError(err)

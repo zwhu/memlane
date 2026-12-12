@@ -48,6 +48,7 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		a.overviewPageController().StartEntrance(false)
 	}
 	a.epoch++
+	a.closeForgottenReplacementPopover()
 	for _, p := range a.panes {
 		p.RawRecall = nil
 		p.Knowledge.RecallFilter = nil

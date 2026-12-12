@@ -51,6 +51,7 @@ func (a *App) switchProjectKind(kind string) {
 	if a.kind == kind {
 		return
 	}
+	a.closeForgottenReplacementPopover()
 	oldKind, old := a.kind, a.state()
 	a.clearInlineSource(old)
 	cancelPaneLoad(old)

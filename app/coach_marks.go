@@ -182,7 +182,7 @@ func (a *App) sidebarStarterChecklist(c *ui.Context) {
 		return
 	}
 	hasAnyMemory := a.overviewState.V2TotalKnowledge > 0 || len(a.overviewState.Snapshot.Knowledge) > 0
-	if !a.settingsController.ShouldShowStarterChecklist(hasAnyMemory) {
+	if !a.settingsController.ShouldShowStarterChecklist(hasAnyMemory, a.overviewState.Loaded) {
 		return
 	}
 	items := a.settingsController.StarterChecklistItems(hasAnyMemory)

@@ -66,6 +66,7 @@ func (a *App) invalidateProjectUI(dataset string) {
 // InvalidateReading withdraws cached content and fences in-flight callbacks on the UI thread.
 func (a *App) InvalidateReading(dataset string) {
 	a.authEpoch++
+	a.closeForgottenReplacementPopover()
 	for s, floor := range a.overviewSourceFloor {
 		if paneMatchesDataset(s, dataset) {
 			delete(a.overviewSourceFloor, s)
@@ -181,6 +182,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 func clearUnavailableItem(item *Item) {
 	item.Body, item.BodyLoaded, item.BodyTruncated, item.Detail = "", false, false, nil
 	item.Preview, item.PreviewTruncated, item.SessionSummary, item.ParentTitle = "", false, "", ""
+	item.SupersededByContent, item.SupersededByState, item.SupersededByDate = "", "", ""
 	item.Subagents, item.SubagentsHasMore, item.SubagentsNextCursor, item.SubagentTotalCount, item.SubagentsLoading = nil, false, "", 0, false
 	item.RecallStats, item.ReadingState, item.ReadingError = nil, "unavailable", "内容不可用"
 	if item.Document != nil {

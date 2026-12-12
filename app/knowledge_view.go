@@ -176,16 +176,16 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 }
 
 func (a *App) knowledgeList(c *ui.Context, s *pane) {
-	emptyLabel := "此项目暂无记忆"
+	emptyLabel, emptyHint := "此项目暂无记忆", "Agent 新会话中的经验与约定会自动提炼到这里"
 	if len(s.Knowledge.RecallFilter) > 0 {
-		emptyLabel = "本次召回的记忆暂不可用"
+		emptyLabel, emptyHint = "本次召回的记忆暂不可用", ""
 	} else if s.Knowledge.CategoryFilter != "" {
-		emptyLabel = "没有符合筛选条件的记忆"
+		emptyLabel, emptyHint = "没有符合筛选条件的记忆", ""
 	}
 	run := s.Knowledge.ListEnter
 	a.renderReadingList(c, s, readingListSpec{
 		ListKey: "knowledge-list-" + a.routeKey(), ThemeKey: fmt.Sprintf("knowledge-list-content-%d", run),
-		ListLabel: "记忆列表", LoadingLabel: "正在读取记忆…", EmptyKey: "knowledge-empty", EmptyTitle: emptyLabel,
+		ListLabel: "记忆列表", LoadingLabel: "正在读取记忆…", EmptyKey: "knowledge-empty", EmptyTitle: emptyLabel, EmptyHint: emptyHint,
 		EnterRun: run, UseColdStart: true, SkeletonCount: 5, CompactSkeletonPad: true,
 		SelectedIndex: func() int {
 			sel := s.Selected

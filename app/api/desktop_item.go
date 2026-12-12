@@ -69,6 +69,7 @@ type Item struct {
 	SourceEntryIDs                                                                                      []string
 	CommonCategory                                                                                      string
 	ParentTitle                                                                                         string
+	SupersededByContent, SupersededByState, SupersededByDate                                            string
 	ID, Dataset, Kind, Title, Date, Preview, Body, Source, SourceAgent, SourceAgentKind, SourceUser, SourceDocument string
 	Document                                                                                            *Document
 	Session                                                                                             *Session
