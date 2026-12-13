@@ -34,6 +34,9 @@ func fetchLatestRelease(ctx context.Context, client *http.Client, apiURL, curren
 
 // CheckForUpdates manually queries GitHub Releases (including beta prereleases) without modifying installed binaries.
 func (a *App) CheckForUpdates() {
+	if a.OnCheckForUpdatesFn != nil {
+		a.OnCheckForUpdatesFn()
+	}
 	if a.updateCheck.Checking || a.Update == nil {
 		return
 	}

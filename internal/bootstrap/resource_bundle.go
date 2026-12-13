@@ -5,11 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
+	"sync"
 
 	"github.com/zwhu/memlane/internal/runtimeassets"
 )
@@ -83,4 +87,103 @@ func RuntimeHashFromDir(dir string) (string, bool) {
 		return "", false
 	}
 	return match[1], true
+}
+
+// FileSHA256 streams the file at path and returns its lowercase hex SHA-256 digest.
+func FileSHA256(filePath string) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+var (
+	currentExeOnce sync.Once
+	currentExePath string
+	currentExeHash string
+	currentExeErr  error
+)
+
+func loadCurrentExecutableIdentity() {
+	currentExeOnce.Do(func() {
+		exe, err := os.Executable()
+		if err != nil {
+			currentExeErr = err
+			return
+		}
+		resolved, err := filepath.EvalSymlinks(exe)
+		if err != nil {
+			resolved = filepath.Clean(exe)
+		}
+		hash, err := FileSHA256(resolved)
+		if err != nil {
+			currentExePath = resolved
+			currentExeErr = err
+			return
+		}
+		currentExePath, currentExeHash = resolved, hash
+	})
+}
+
+// CurrentExecutablePath returns the resolved real path of the running executable.
+func CurrentExecutablePath() (string, error) {
+	loadCurrentExecutableIdentity()
+	return currentExePath, currentExeErr
+}
+
+// CurrentExecutableHash returns the cached SHA-256 hex digest of the running executable.
+func CurrentExecutableHash() (string, error) {
+	loadCurrentExecutableIdentity()
+	return currentExeHash, currentExeErr
+}
+
+// IsEphemeralExecutable reports whether executable resides in a temporary or go-build directory.
+func IsEphemeralExecutable(executable string) bool {
+	cleaned := filepath.Clean(executable)
+	for part := range strings.SplitSeq(cleaned, string(filepath.Separator)) {
+		if strings.HasPrefix(part, "go-build") || strings.HasPrefix(part, "memlane-task-") {
+			return true
+		}
+	}
+	tmp := filepath.Clean(os.TempDir())
+	if tmp != "" && strings.HasPrefix(cleaned, tmp+string(filepath.Separator)) {
+		return true
+	}
+	resolvedTmp, tmpErr := filepath.EvalSymlinks(tmp)
+	resolvedExe, exeErr := filepath.EvalSymlinks(cleaned)
+	return tmpErr == nil && exeErr == nil &&
+		strings.HasPrefix(filepath.Clean(resolvedExe), filepath.Clean(resolvedTmp)+string(filepath.Separator))
+}
+
+// isAppBundleExecutable reports whether path has the macOS .app/Contents/MacOS/<bin> layout.
+func isAppBundleExecutable(executable string) bool {
+	if !filepath.IsAbs(executable) {
+		return false
+	}
+	cleaned := filepath.Clean(executable)
+	macos := filepath.Dir(cleaned)
+	contents := filepath.Dir(macos)
+	bundle := filepath.Dir(contents)
+	return filepath.Base(macos) == "MacOS" &&
+		filepath.Base(contents) == "Contents" &&
+		strings.HasSuffix(filepath.Base(bundle), ".app")
+}
+
+// IsManagedAppBundleExecutable reports whether executable is a non-ephemeral macOS .app bundle binary.
+func IsManagedAppBundleExecutable(executable string) bool {
+	return isAppBundleExecutable(executable) && !IsEphemeralExecutable(executable)
+}
+
+// AppBundleRootFromExecutable returns the enclosing *.app directory if executable is inside Contents/MacOS.
+func AppBundleRootFromExecutable(executable string) (string, bool) {
+	if !isAppBundleExecutable(executable) {
+		return "", false
+	}
+	return filepath.Dir(filepath.Dir(filepath.Dir(filepath.Clean(executable)))), true
 }

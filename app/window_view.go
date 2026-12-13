@@ -87,6 +87,7 @@ func (a *App) mainShell(c *ui.Context) {
 				}
 				a.externalStoreStoppedBanner(c)
 				a.serviceDualStateBanner(c)
+				a.diskUpdateBanner(c)
 				switch a.page {
 				case "用户画像":
 					a.userProfilesPage(c)

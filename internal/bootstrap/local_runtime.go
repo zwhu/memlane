@@ -20,9 +20,10 @@ const DefaultVersion = "0.1.0-beta.6"
 func ComponentIDs() []string { return []string{"native-engine"} }
 
 type LocalRuntimeStatus struct {
-	State  string `json:"state"`
-	Plan   Plan   `json:"plan"`
-	Detail string `json:"detail,omitempty"`
+	State        string `json:"state"`
+	Plan         Plan   `json:"plan"`
+	Detail       string `json:"detail,omitempty"`
+	StaleRuntime bool   `json:"stale_runtime,omitempty"`
 }
 
 // InspectLocalRuntime checks the live owner before inspecting offline dependencies.
@@ -34,6 +35,12 @@ func InspectLocalRuntime(ctx context.Context, configPath, executable string, ass
 	if existing {
 		state, err := inspectLiveLocalRuntime(ctx, configPath, config)
 		if err != nil || state.State != "stopped" {
+			if err == nil && state.State == "ready" && assets != nil {
+				if owner, ownerErr := InspectOwnerRuntimeStatusForExecutable(ctx, configPath, options.Root, executable, assets); ownerErr == nil &&
+					owner.StaleVersionDetected && !owner.DeveloperCheckout && owner.OwnerPhase != "starting" {
+					state.StaleRuntime = true
+				}
+			}
 			return state, err
 		}
 	}
@@ -173,6 +180,22 @@ func startLocalRuntime(ctx context.Context, configPath, executable string, asset
 		}
 		switch state.State {
 		case "ready":
+			if assets != nil {
+				owner, ownerErr := InspectOwnerRuntimeStatusForExecutable(ctx, configPath, options.Root, executable, assets)
+				if ownerErr == nil && owner.StaleVersionDetected && !owner.DeveloperCheckout &&
+					owner.OwnerPhase != "starting" && owner.OwnerFingerprint != "" {
+					prepared, prepErr := prepareRuntimeBinding(ctx, configPath, executable, assets, options, config, existing, true)
+					if prepErr != nil {
+						return prepErr
+					}
+					if err := RestartStaleRuntimeOwnerDetached(ctx, prepared, owner.OwnerFingerprint, assets); err != nil {
+						if errors.Is(err, daemon.ErrOwnerFingerprintMismatch) {
+							return daemon.ErrOwnerBusy
+						}
+						return err
+					}
+				}
+			}
 			return nil
 		case "starting":
 			return waitFirstRuntime(ctx, &FirstRuntimeHandle{storeRoot: config.Root, configPath: configPath}, defaultFirstRuntimeOptions().readyPollInterval)

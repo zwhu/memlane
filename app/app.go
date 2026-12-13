@@ -94,9 +94,12 @@ type App struct {
 	HideTrayFlyoutFn      func()
 	SyncTrayIconFn        func()
 	QuitAppFn             func(stopServices bool)
+	RelaunchAppFn         func()
+	OnCheckForUpdatesFn   func()
 	appearance            appearanceState
 	desktopPrefs          desktopPreferencesState
 	updateCheck           updateCheckState
+	diskUpdatePending     bool
 
 	motionRuns struct {
 		projectList  uint64
@@ -206,4 +209,33 @@ func parsePaneRoute(key string) (appRoute, bool) {
 
 func (a *App) currentRoute() appRoute {
 	return appRoute{Page: a.page, Project: a.project, Kind: a.kind}
+}
+
+// SetDiskUpdatePending toggles the top restart banner shown when an updated
+// app binary is written to disk while the user has unsaved work in progress.
+func (a *App) SetDiskUpdatePending(pending bool) {
+	if a == nil {
+		return
+	}
+	a.diskUpdatePending = pending
+}
+
+// DiskUpdatePending reports whether the disk-update restart banner is active.
+func (a *App) DiskUpdatePending() bool {
+	return a != nil && a.diskUpdatePending
+}
+
+// HasPendingUserWork reports whether unsaved drafts or in-progress mutations
+// should defer automatic relaunch to the manual top-bar confirmation banner.
+func (a *App) HasPendingUserWork() bool {
+	if a == nil {
+		return false
+	}
+	if a.projectCreate.Open || a.commonEdit.Open || a.commonEdit.Busy || a.commonEdit.HasDraft() {
+		return true
+	}
+	if a.settingsController != nil && a.settingsController.HasPendingUserWork() {
+		return true
+	}
+	return false
 }

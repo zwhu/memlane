@@ -123,8 +123,34 @@ func (a *Controller) CurrentConfig() Config                     { return a.confi
 func (a *Controller) UseFirstGenerationView() bool {
 	return a.config.GenerationSetupOnly && !a.setupDeferredMode
 }
-func (a *Controller) InitialSetup() bool                  { return a.initialSetup }
-func (a *Controller) SetupOnlyRuntime() bool              { return a.config.GenerationSetupOnly }
+func (a *Controller) InitialSetup() bool     { return a.initialSetup }
+func (a *Controller) SetupOnlyRuntime() bool { return a.config.GenerationSetupOnly }
+
+// HasPendingUserWork reports whether the user has an active setup flow,
+// unsaved settings draft, or in-flight mutation/validation that should block
+// automatic app relaunch on disk binary updates.
+func (a *Controller) HasPendingUserWork() bool {
+	if a == nil {
+		return false
+	}
+	if a.initialSetup || a.onboarding.Apply.Running || a.onboarding.ProcSheetOpen {
+		return true
+	}
+	if a.environment.Busy || a.access.Busy || a.access.RemoveBusy {
+		return true
+	}
+	s := &a.integrations
+	if s.Busy || s.GenerationProviderDialog || s.DeleteOpen || s.AgentModelPicker.ID != "" {
+		return true
+	}
+	if s.ValidationOperation != "" && generationValidationActive(s.Validation) {
+		return true
+	}
+	if s.Editor && s.Saved != nil && !s.cleanSaved() {
+		return true
+	}
+	return false
+}
 func (a *Controller) SetSection(section string)           { a.access.SettingsSection = section }
 func (a *Controller) ViewGlobal(c *ui.Context)            { a.globalSettingsPage(c) }
 func (a *Controller) ViewCommonPermissions(c *ui.Context) { a.commonDatasetSettings(c) }

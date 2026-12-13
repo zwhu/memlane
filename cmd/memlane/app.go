@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -257,18 +258,28 @@ func runApp(args []string, stderr io.Writer) int {
 	}
 	defer instanceLock.Release()
 	cfg.FirstInstallDefault = firstDefault
+	exePath, _ := os.Executable()
+	diskWatcher := newDiskBinaryWatcher(exePath)
+	var relaunchAfterQuit atomic.Bool
 	desktop := app.New(cfg, cmp.Or(pathError, err))
 	mygo.Theme.SetSource(appearanceSource(configuration, desktop.AppearancePreference()))
 	desktop.ApplyAppearanceSource = func(mode string) {
 		mygo.Theme.SetSource(themeSourceForMode(mode))
 	}
 	mygo.App.OnReady(func() {
-		openDesktop(desktop, configuration, firstDefault, instanceLock != nil, *config != "" || resolved.Engine == "native")
+		openDesktop(desktop, configuration, firstDefault, instanceLock != nil, *config != "" || resolved.Engine == "native", diskWatcher, &relaunchAfterQuit)
 	})
-	return reportError(stderr, mygo.App.Run())
+	runErr := mygo.App.Run()
+	_ = instanceLock.Release()
+	if runErr == nil && relaunchAfterQuit.Load() && diskWatcher != nil {
+		if err := spawnRelaunchedApp(diskWatcher.Path(), configuration, args); err != nil {
+			log.Printf("自重启新版应用失败：%v", err)
+		}
+	}
+	return reportError(stderr, runErr)
 }
 
-func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInstance, explicitConfig bool) {
+func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInstance, explicitConfig bool, diskWatcher *diskBinaryWatcher, relaunchAfterQuit *atomic.Bool) {
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:         "Memlane",
 		Width:         1200,
@@ -384,6 +395,39 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 		}
 	}
 
+	var relaunchStarted atomic.Bool
+	var diskCheckRunning atomic.Bool
+	triggerRelaunch := func() {
+		if !relaunchStarted.CompareAndSwap(false, true) {
+			return
+		}
+		if relaunchAfterQuit != nil {
+			relaunchAfterQuit.Store(true)
+		}
+		quitCoord.RequestQuit(true)
+	}
+	checkDiskBinaryUpdate := func() {
+		if diskWatcher == nil || relaunchStarted.Load() || !diskCheckRunning.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer diskCheckRunning.Store(false)
+			if !diskWatcher.CheckDiskChanged() {
+				return
+			}
+			desktop.Update(func() {
+				if relaunchStarted.Load() {
+					return
+				}
+				if !desktop.HasPendingUserWork() {
+					triggerRelaunch()
+					return
+				}
+				desktop.SetDiskUpdatePending(true)
+			})
+		}()
+	}
+
 	// Revalidate reading credentials and flush withdrawn UI state before revealing a retained window.
 	showMainWindow := func(action func()) {
 		win.Update(func() {
@@ -396,6 +440,7 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 			win.Show()
 			win.Focus()
 		})
+		checkDiskBinaryUpdate()
 	}
 
 	if tray != nil {
@@ -452,6 +497,8 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 	desktop.ReadOpenAtLoginFn = mygo.App.OpenAtLogin
 	desktop.SetOpenAtLoginFn = mygo.App.SetOpenAtLogin
 	desktop.QuitAppFn = quitCoord.RequestQuit
+	desktop.RelaunchAppFn = triggerRelaunch
+	desktop.OnCheckForUpdatesFn = checkDiskBinaryUpdate
 
 	desktop.ChooseDiagnosticPath = func() (string, error) {
 		return mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: win, Title: "导出安装诊断", DefaultPath: "Memlane-diagnostic.zip", ButtonLabel: "导出", Filters: []mygo.FileFilter{{Name: "ZIP", Extensions: []string{"zip"}}}})
@@ -471,6 +518,7 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 			desktop.SetWindowActive(true)
 			desktop.OnWindowFocus()
 		})
+		checkDiskBinaryUpdate()
 	})
 	win.OnBlur(func() { win.Update(func() { desktop.SetWindowActive(false) }) })
 	win.OnHide(func() { win.Update(func() { desktop.SetWindowHidden(true) }) })
@@ -487,6 +535,8 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 	mygo.App.OnActivate(func(visible bool) {
 		if !visible || !win.IsVisible() {
 			desktop.ShowMainWindowFn()
+		} else {
+			checkDiskBinaryUpdate()
 		}
 	})
 	if firstDefault {

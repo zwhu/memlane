@@ -44,6 +44,7 @@ func TestDaemonOwnerConfigUsesSingleReceipt(t *testing.T) {
 	var meta bootstrap.RuntimeOwnerMetadata
 	require(t, json.Unmarshal(record.Metadata, &meta))
 	if meta.ResourcesDir != filepath.Join(store, cfg.ResourcesDir) || meta.ResourcesHash != "0123456789abcdef" ||
+		meta.ExecutablePath == "" || len(meta.ExecutableHash) != 64 ||
 		meta.RuntimeConfig != cfg.Path || meta.GenerationMode != cfg.GenerationMode ||
 		meta.GenerationReference == nil || *meta.GenerationReference != *cfg.GenerationReference {
 		t.Fatalf("owner metadata lost on round-trip: %+v", meta)

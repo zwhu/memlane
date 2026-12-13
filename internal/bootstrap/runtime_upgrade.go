@@ -15,23 +15,31 @@ import (
 )
 
 type OwnerRuntimeStatus struct {
-	State                string              `json:"state"`
-	OwnerLocked          bool                `json:"owner_locked"`
-	HasReceipt           bool                `json:"has_receipt"`
-	OwnerPID             int                 `json:"owner_pid,omitempty"`
-	OwnerStarted         string              `json:"owner_started,omitempty"`
-	OwnerPhase           string              `json:"owner_phase,omitempty"`
-	OwnerFingerprint     string              `json:"owner_fingerprint,omitempty"`
-	RunningRuntimeDir    string              `json:"running_runtime_dir,omitempty"`
-	RunningRuntimeHash   string              `json:"running_runtime_hash,omitempty"`
-	BundledRuntimeHash   string              `json:"bundled_runtime_hash,omitempty"`
-	StaleVersionDetected bool                `json:"stale_version_detected"`
-	DeveloperCheckout    bool                `json:"developer_checkout,omitempty"`
-	Record               *daemon.OwnerRecord `json:"-"`
+	State                 string              `json:"state"`
+	OwnerLocked           bool                `json:"owner_locked"`
+	HasReceipt            bool                `json:"has_receipt"`
+	OwnerPID              int                 `json:"owner_pid,omitempty"`
+	OwnerStarted          string              `json:"owner_started,omitempty"`
+	OwnerPhase            string              `json:"owner_phase,omitempty"`
+	OwnerFingerprint      string              `json:"owner_fingerprint,omitempty"`
+	RunningRuntimeDir     string              `json:"running_runtime_dir,omitempty"`
+	RunningRuntimeHash    string              `json:"running_runtime_hash,omitempty"`
+	BundledRuntimeHash    string              `json:"bundled_runtime_hash,omitempty"`
+	RunningExecutablePath string              `json:"running_executable_path,omitempty"`
+	RunningExecutableHash string              `json:"running_executable_hash,omitempty"`
+	CurrentExecutableHash string              `json:"current_executable_hash,omitempty"`
+	StaleVersionDetected  bool                `json:"stale_version_detected"`
+	DeveloperCheckout     bool                `json:"developer_checkout,omitempty"`
+	Record                *daemon.OwnerRecord `json:"-"`
 }
 
-// InspectOwnerRuntimeStatus compares the verified owner with bundled assets without writing files.
+// InspectOwnerRuntimeStatus compares the verified owner with bundled assets and the current managed binary without writing files.
 func InspectOwnerRuntimeStatus(ctx context.Context, configPath, componentRoot string, assets fs.FS) (OwnerRuntimeStatus, error) {
+	return InspectOwnerRuntimeStatusForExecutable(ctx, configPath, componentRoot, "", assets)
+}
+
+// InspectOwnerRuntimeStatusForExecutable compares the verified owner with bundled assets and the target executable without writing files.
+func InspectOwnerRuntimeStatusForExecutable(ctx context.Context, configPath, componentRoot, executable string, assets fs.FS) (OwnerRuntimeStatus, error) {
 	root, err := ComponentRoot(componentRoot)
 	if err != nil {
 		return OwnerRuntimeStatus{}, err
@@ -43,11 +51,57 @@ func InspectOwnerRuntimeStatus(ctx context.Context, configPath, componentRoot st
 			return OwnerRuntimeStatus{}, err
 		}
 	}
-	return inspectOwnerRuntimeStatus(ctx, configPath, filepath.Join(root, "installation"), bundledHash)
+	expectedExeHash, requireExeMatch := resolveExpectedExecutableHash(executable, configPath)
+	return inspectOwnerRuntimeStatus(ctx, configPath, filepath.Join(root, "installation"), bundledHash, expectedExeHash, requireExeMatch)
 }
 
-func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot, bundledHash string) (OwnerRuntimeStatus, error) {
-	status := OwnerRuntimeStatus{BundledRuntimeHash: bundledHash}
+func resolveExpectedExecutableHash(executable, configPath string) (hash string, requireMatch bool) {
+	if strings.TrimSpace(executable) == "" {
+		exePath, err := CurrentExecutablePath()
+		if err != nil || !IsManagedAppBundleExecutable(exePath) {
+			return "", false
+		}
+		exeHash, err := CurrentExecutableHash()
+		if err != nil {
+			return "", false
+		}
+		return exeHash, true
+	}
+	cleaned := filepath.Clean(executable)
+	if isGoBuildExecutable(cleaned) {
+		return "", false
+	}
+	if IsEphemeralExecutable(cleaned) && (configPath == "" || !IsEphemeralExecutable(configPath)) {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		resolved = cleaned
+	}
+	exeHash, err := FileSHA256(resolved)
+	if err != nil {
+		return "", false
+	}
+	if isAppBundleExecutable(cleaned) {
+		return exeHash, true
+	}
+	return exeHash, false
+}
+
+func isGoBuildExecutable(executable string) bool {
+	for part := range strings.SplitSeq(filepath.Clean(executable), string(filepath.Separator)) {
+		if strings.HasPrefix(part, "go-build") {
+			return true
+		}
+	}
+	return false
+}
+
+func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot, bundledHash, expectedExeHash string, requireExeMatch bool) (OwnerRuntimeStatus, error) {
+	status := OwnerRuntimeStatus{
+		BundledRuntimeHash:    bundledHash,
+		CurrentExecutableHash: expectedExeHash,
+	}
 	config, err := loadFirstRuntimeConfig(configPath)
 	if err != nil {
 		return status, err
@@ -81,8 +135,11 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 		status.OwnerPID, status.OwnerStarted, status.OwnerPhase = rec.PID, rec.Started, rec.Phase
 		status.OwnerFingerprint, status.Record = fingerprint, &rec
 		detectOwnerRuntime(&status, installationRoot, rec)
-		status.StaleVersionDetected = !status.DeveloperCheckout && bundledHash != "" &&
-			status.RunningRuntimeHash != "" && status.RunningRuntimeHash != bundledHash
+		resourcesStale := bundledHash != "" && status.RunningRuntimeHash != "" && status.RunningRuntimeHash != bundledHash
+		executableStale := expectedExeHash != "" && status.RunningRuntimeHash != "" &&
+			((requireExeMatch && status.RunningExecutableHash != expectedExeHash) ||
+				(!requireExeMatch && status.RunningExecutableHash != "" && status.RunningExecutableHash != expectedExeHash))
+		status.StaleVersionDetected = !status.DeveloperCheckout && (resourcesStale || executableStale)
 		switch {
 		case status.StaleVersionDetected:
 			status.State = "stale_runtime"
@@ -97,7 +154,12 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 
 func detectOwnerRuntime(status *OwnerRuntimeStatus, root string, rec daemon.OwnerRecord) {
 	var meta RuntimeOwnerMetadata
-	if json.Unmarshal(rec.Metadata, &meta) != nil || !filepath.IsAbs(meta.ResourcesDir) {
+	if json.Unmarshal(rec.Metadata, &meta) != nil {
+		return
+	}
+	status.RunningExecutablePath = meta.ExecutablePath
+	status.RunningExecutableHash = meta.ExecutableHash
+	if !filepath.IsAbs(meta.ResourcesDir) {
 		return
 	}
 	resolved, err := filepath.EvalSymlinks(meta.ResourcesDir)
@@ -153,7 +215,8 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 	} else if !managed {
 		return nil, errors.New("restart requires a prepared managed runtime generation")
 	}
-	status, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash)
+	expectedExeHash, requireExeMatch := resolveExpectedExecutableHash(prepared.Executable, prepared.ConfigPath)
+	status, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash, expectedExeHash, requireExeMatch)
 	if err != nil {
 		return nil, err
 	}
@@ -191,17 +254,24 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 	if err != nil {
 		return handle, err
 	}
-	post, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash)
+	post, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash, expectedExeHash, requireExeMatch)
 	if err != nil {
 		return handle, fmt.Errorf("verify restarted runtime generation: %w", err)
 	}
-	return handle, verifyRestartedRuntimeGeneration(post, bundledHash)
+	return handle, verifyRestartedRuntimeGenerationWithExecutable(post, bundledHash, expectedExeHash, requireExeMatch)
 }
 
 func verifyRestartedRuntimeGeneration(post OwnerRuntimeStatus, bundledHash string) error {
+	return verifyRestartedRuntimeGenerationWithExecutable(post, bundledHash, "", false)
+}
+
+func verifyRestartedRuntimeGenerationWithExecutable(post OwnerRuntimeStatus, bundledHash, expectedExeHash string, requireExeMatch bool) error {
 	if !post.OwnerLocked || !post.HasReceipt || post.State != "ready" || post.StaleVersionDetected ||
 		post.DeveloperCheckout || post.RunningRuntimeHash != bundledHash {
 		return fmt.Errorf("restarted runtime generation mismatch: state=%s running=%q want=%q", post.State, post.RunningRuntimeHash, bundledHash)
+	}
+	if expectedExeHash != "" && (requireExeMatch || post.RunningExecutableHash != "") && post.RunningExecutableHash != expectedExeHash {
+		return fmt.Errorf("restarted runtime executable mismatch: running=%q want=%q", post.RunningExecutableHash, expectedExeHash)
 	}
 	return nil
 }

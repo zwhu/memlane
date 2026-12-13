@@ -455,7 +455,14 @@ func (a *Controller) InspectOwnerRuntimeStatusAsync() {
 			s.Loaded, s.Status = true, status
 			switch status.State {
 			case "ready":
-				s.RuntimeStarted, s.Error = true, ""
+				if status.StaleRuntime {
+					s.RuntimeStarted = false
+					if !s.AutoStartAttempted {
+						a.ensureLocalRuntimeStarted()
+					}
+				} else {
+					s.RuntimeStarted, s.Error = true, ""
+				}
 			case "stopped":
 				s.RuntimeStarted = false
 				if !s.AutoStartAttempted {

@@ -178,3 +178,19 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 		kitui.SmallButton(c, &tok.Tokens, "重新检查", kitui.IconRefresh, a.health).Disabled(a.monitor.Polling)
 	})
 }
+
+func (a *App) diskUpdateBanner(c *ui.Context) {
+	if !a.diskUpdatePending {
+		return
+	}
+	renderDualStateBanner(c, "disk-update-pending", "warn",
+		"检测到新版本已写入磁盘",
+		"重启应用以切换至新版客户端与后台服务，未保存的修改请先保存或完成。",
+		func() {
+			kitui.SmallPrimaryButton(c, &tok.Tokens, "立即重启生效", func() {
+				if a.RelaunchAppFn != nil {
+					a.RelaunchAppFn()
+				}
+			})
+		})
+}

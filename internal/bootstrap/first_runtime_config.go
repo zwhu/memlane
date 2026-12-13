@@ -60,6 +60,8 @@ type firstRuntimeConfig struct {
 type RuntimeOwnerMetadata struct {
 	ResourcesDir        string                    `json:"resources_dir,omitempty"`
 	ResourcesHash       string                    `json:"resources_hash,omitempty"`
+	ExecutablePath      string                    `json:"executable_path,omitempty"`
+	ExecutableHash      string                    `json:"executable_hash,omitempty"`
 	RuntimeConfig       string                    `json:"runtime_config,omitempty"`
 	GenerationMode      string                    `json:"generation_mode,omitempty"`
 	GenerationReference *FirstGenerationReference `json:"generation_reference,omitempty"`
@@ -242,7 +244,7 @@ func writeFirstRuntimeConfig(configPath string, store StoreResult) error {
 		"completion_url": gateway, "completion_token_file": completionToken, "management_token_file": managementToken, "gateway_url": gateway,
 		"generation_file": filepath.Join(root, "generation.json"), "generation_mode": "unconfigured", "model": "",
 		"client_state_file": filepath.Join(root, "app-state.json"),
-		"projects": []any{},
+		"projects":          []any{},
 		"common_datasets": []any{map[string]any{
 			"id":         domain.DefaultCommonID,
 			"name":       domain.DefaultCommonName,
@@ -285,7 +287,6 @@ func ensurePrivateToken(path string) error {
 	rand.Read(secret[:])
 	return atomicPrivateFile(path, []byte(base64.RawURLEncoding.EncodeToString(secret[:])))
 }
-
 
 func validateManagedResourcePath(path string) error {
 	if !filepath.IsAbs(path) {

@@ -376,6 +376,58 @@ func TestInspectOwnerRuntimeStatusAutoStartsStoppedDaemon(t *testing.T) {
 	require(t, a.environment.RuntimeStarted, "expected RuntimeStarted=true after auto-start")
 }
 
+func TestInspectOwnerRuntimeStatusAutoReplacesStaleDaemon(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "runtime.json")
+	a := newTestHost(Config{
+		ConfigFile:     cfgPath,
+		FirstInstall:   &bootstrap.FirstInstallation{Schema: 1, StoreID: "0123456789abcdef0123456789abcdef"},
+		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
+	}, nil)
+	a.initialSetup = false
+
+	var hotSwapped bool
+	a.environment.inspectRuntimeHook = func(context.Context, string) (bootstrap.LocalRuntimeStatus, error) {
+		return bootstrap.LocalRuntimeStatus{State: "ready", StaleRuntime: true}, nil
+	}
+	a.environment.startRuntimeHook = func(_ context.Context, path string) (Config, error) {
+		hotSwapped = true
+		return a.config, nil
+	}
+	updates := make(chan func(), 16)
+	a.dispatch = func(fn func()) { updates <- fn }
+
+	a.InspectOwnerRuntimeStatusAsync()
+	nextStartupUpdate(t, updates)()
+	nextStartupUpdate(t, updates)()
+	require(t, hotSwapped, "expected stale_runtime local daemon to be auto hot-swapped on launch")
+	require(t, a.environment.RuntimeStarted, "expected RuntimeStarted=true after hot-swap")
+}
+
+func TestHasPendingUserWork(t *testing.T) {
+	a := newTestHost(Config{
+		ConfigFile:     filepath.Join(t.TempDir(), "runtime.json"),
+		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
+	}, nil)
+	a.initialSetup = false
+	require(t, !a.HasPendingUserWork(), "expected clean idle controller to have no pending work")
+
+	a.onboarding.Apply.Running = true
+	require(t, a.HasPendingUserWork(), "expected running onboarding apply to block auto-relaunch")
+	a.onboarding.Apply.Running = false
+
+	a.integrations.GenerationProviderDialog = true
+	require(t, a.HasPendingUserWork(), "expected open provider dialog to block auto-relaunch")
+	a.integrations.GenerationProviderDialog = false
+
+	a.integrations.ValidationOperation = "op-1"
+	a.integrations.Validation = GenerationValidation{Status: "running"}
+	require(t, a.HasPendingUserWork(), "expected active validation to block auto-relaunch")
+	a.integrations.ValidationOperation = ""
+	a.integrations.Validation = GenerationValidation{}
+
+	require(t, !a.HasPendingUserWork(), "expected controller to return to idle")
+}
+
 func TestOnboardingHeaderRespectsTrafficLightSafeArea(t *testing.T) {
 	a := newTestHost(Config{
 		ConfigFile:     filepath.Join(t.TempDir(), "runtime.json"),

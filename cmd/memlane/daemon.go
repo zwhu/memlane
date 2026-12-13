@@ -249,12 +249,12 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 		Config: gateway.Config{
 			ManagementToken: management, GatewayURL: cfg.GatewayURL, DiscoverHostWorkspaces: true,
 			BridgeTokenFile: cfg.CompletionTokenFile, OutputLanguage: cfg.OutputLanguage,
-			BridgeEndpoint: strings.TrimRight(cfg.GatewayURL, "/") + "/v1",
+			BridgeEndpoint:          strings.TrimRight(cfg.GatewayURL, "/") + "/v1",
 			InboxWorkers:            4,
 			SessionExtractIdle:      30 * time.Minute,
 			SessionExtractFallback:  2 * time.Hour,
 			SessionExtractBatchSize: 12,
-			ProbeRuntime:   map[string]any{"output_language": cfg.OutputLanguage},
+			ProbeRuntime:            map[string]any{"output_language": cfg.OutputLanguage},
 		},
 	}
 	if exe, err := os.Executable(); err == nil && filepath.IsAbs(exe) && !isEphemeralExecutable(exe) {
@@ -344,7 +344,16 @@ func ensureNativeStoreRoot(root string) error {
 
 func daemonOwnerConfig(cfg runtimeConfig) daemon.OwnerSessionConfig {
 	config := daemon.OwnerSessionConfig{StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, Endpoints: []string{cfg.GatewayURL}}
+	exePath, _ := bootstrap.CurrentExecutablePath()
+	exeHash, _ := bootstrap.CurrentExecutableHash()
 	if cfg.First == nil {
+		if exePath != "" || exeHash != "" {
+			config.OwnerMetadata = bootstrap.RuntimeOwnerMetadata{
+				ExecutablePath: exePath,
+				ExecutableHash: exeHash,
+				RuntimeConfig:  cfg.Path,
+			}.Encode()
+		}
 		return config
 	}
 	if cfg.First.Setup {
@@ -354,8 +363,9 @@ func daemonOwnerConfig(cfg runtimeConfig) daemon.OwnerSessionConfig {
 	resourcesDir := cfg.localPath(firstNonempty(cfg.ResourcesDir, cfg.EngineWorkDir))
 	hash, _ := bootstrap.RuntimeHashFromDir(resourcesDir)
 	config.OwnerMetadata = bootstrap.RuntimeOwnerMetadata{
-		ResourcesDir: resourcesDir, ResourcesHash: hash, RuntimeConfig: cfg.Path,
-		GenerationMode: cfg.GenerationMode, GenerationReference: cfg.GenerationReference,
+		ResourcesDir: resourcesDir, ResourcesHash: hash,
+		ExecutablePath: exePath, ExecutableHash: exeHash,
+		RuntimeConfig: cfg.Path, GenerationMode: cfg.GenerationMode, GenerationReference: cfg.GenerationReference,
 	}.Encode()
 	if cfg.CompletionURL != "" && cfg.CompletionURL != cfg.GatewayURL {
 		config.Endpoints = append(config.Endpoints, cfg.CompletionURL)

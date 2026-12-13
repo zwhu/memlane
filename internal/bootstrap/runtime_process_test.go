@@ -88,10 +88,20 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 
 	resources, _ := os.Getwd()
 	hash, _ := RuntimeHashFromDir(resources)
+	meta := RuntimeOwnerMetadata{ResourcesDir: resources, ResourcesHash: hash}
+	if exeHash := os.Getenv("MEMLANE_BOOTSTRAP_EXECUTABLE_HASH"); exeHash != "" {
+		meta.ExecutableHash = exeHash
+		meta.ExecutablePath = os.Getenv("MEMLANE_BOOTSTRAP_EXECUTABLE_PATH")
+	} else if exePath := os.Getenv("MEMLANE_BOOTSTRAP_HASH_FILE"); exePath != "" {
+		if digest, err := FileSHA256(exePath); err == nil {
+			meta.ExecutableHash = digest
+			meta.ExecutablePath = exePath
+		}
+	}
 	sessionCfg := daemon.OwnerSessionConfig{
 		StoreRoot: storeRoot, ConfigPath: configPath, PhaseOnReady: "first_install_setup",
 		Endpoints:     []string{"http://" + serviceAddr, "http://" + controlAddr},
-		OwnerMetadata: (RuntimeOwnerMetadata{ResourcesDir: resources, ResourcesHash: hash}).Encode(),
+		OwnerMetadata: meta.Encode(),
 		LogLimitBytes: 256, MonitorInterval: 40 * time.Millisecond,
 	}
 	ConfigureLauncherLogs(&sessionCfg)
