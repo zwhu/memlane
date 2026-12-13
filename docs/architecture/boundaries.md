@@ -187,5 +187,7 @@ WHERE capture_key = ? AND capture_key <> '';
 以下通用能力已落入零业务依赖的 `kit/*` 分层，**现阶段保持接口干净与 `arch_guard_test.go` 零业务依赖红线，不提前拆仓**：
 
 - **`kit/ui`**：MyGo 桌面自绘基础组件、双外观令牌、动效原语、虚拟列表、托盘与窗口框架。
+- **`kit/cjk`**：基于 `purego` 惰性直调 macOS CoreFoundation `CFStringTokenizer`（`zh-Hans`）的零业务中文分词底座与非 `darwin` 纯 Go 回退。
+- **`kit/llm`**：仅依赖 Go 标准库的直连 LLM HTTP 传输客户端（OpenAI-compatible / Anthropic / Ollama）。
 - **`kit/agents`**：各家 Coding Agent 自动检测、版本识别、受管配置预览与原子读写、2A CLI 模型代理封装（`kit/agents/bridge`：`BridgeDriver` 注册表与 `FaultClass`）。
 - **`kit/daemon`**：macOS 单实例独占锁、单进程守护与进程组生命周期管理、日志截尾与退出策略。
