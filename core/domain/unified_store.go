@@ -144,7 +144,7 @@ func OpenUnifiedStoreReadOnly(path string) (*UnifiedStore, error) {
 	}
 
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(dsnPath), RawQuery: q.Encode()}
-	reader, err := sql.Open("sqlite", dsn.String())
+	reader, err := privatesqlite.OpenPool("readonly", dsn.String())
 	if err != nil {
 		if cleanupDir != "" {
 			_ = os.RemoveAll(cleanupDir)
@@ -213,6 +213,7 @@ func (s *Store) WriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if s.Writer() == nil {
 		return fmt.Errorf("store opened read-only: %w", ErrForbidden)
 	}
+	waitStart := time.Now()
 	select {
 	case s.publicationGate <- struct{}{}:
 		defer func() { <-s.publicationGate }()
@@ -221,6 +222,9 @@ func (s *Store) WriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if privatesqlite.CurrentSQLLogger() != nil {
+		ctx = privatesqlite.WithTxGateWait(ctx, time.Since(waitStart))
 	}
 	return s.WriteCoordinator.WriteTx(ctx, fn)
 }
@@ -257,7 +261,7 @@ func probeUnifiedDatabase(path string, read func(*sql.DB) error) error {
 		return err
 	}
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: query}
-	db, err := sql.Open("sqlite", dsn.String())
+	db, err := privatesqlite.OpenPool("probe", dsn.String())
 	if err != nil {
 		return err
 	}
@@ -302,7 +306,7 @@ func openUnifiedReader(path string) (*sql.DB, error) {
 		"busy_timeout=5000", "temp_store=MEMORY", "cache_size=-16384",
 	}}
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: q.Encode()}
-	db, err := sql.Open("sqlite", dsn.String())
+	db, err := privatesqlite.OpenPool("reader", dsn.String())
 	if err != nil {
 		return nil, err
 	}

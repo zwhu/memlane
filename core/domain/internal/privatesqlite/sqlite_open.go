@@ -56,11 +56,13 @@ func Open(path string, immediate bool, additionalPragmas ...string) (*sql.DB, er
 	for _, pragma := range additionalPragmas {
 		q.Add("_pragma", pragma)
 	}
+	pool := "rw"
 	if immediate {
 		q.Set("_txlock", "immediate")
+		pool = "writer"
 	}
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(absPath), RawQuery: q.Encode()}
-	db, err := sql.Open("sqlite", dsn.String())
+	db, err := OpenPool(pool, dsn.String())
 	if err != nil {
 		return nil, fmt.Errorf("open SQLite: %w", err)
 	}

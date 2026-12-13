@@ -187,6 +187,26 @@ func OpenStore(path string) (*Store, error) { return OpenUnifiedStore(path) }
 
 func (s *Store) DB() *sql.DB { return s.Writer() }
 
+type (
+	SQLLogMode   = privatesqlite.SQLLogMode
+	SQLLogConfig = privatesqlite.SQLLogConfig
+	SQLLogger    = privatesqlite.SQLLogger
+)
+
+const (
+	SQLLogOff               = privatesqlite.SQLLogOff
+	SQLLogFolded            = privatesqlite.SQLLogFolded
+	SQLLogRaw               = privatesqlite.SQLLogRaw
+	DefaultSQLSlowThreshold = privatesqlite.DefaultSQLSlowThreshold
+)
+
+func NewSQLLogger(cfg SQLLogConfig) *SQLLogger { return privatesqlite.NewSQLLogger(cfg) }
+func SetSQLLogger(l *SQLLogger) *SQLLogger     { return privatesqlite.SetSQLLogger(l) }
+
+func WithBackgroundPoll(ctx context.Context, tag string) context.Context {
+	return privatesqlite.WithBackgroundPoll(ctx, tag)
+}
+
 var transact = privatesqlite.Transact
 
 func OpenPrivateSQLite(path string) (*sql.DB, error) {
@@ -212,6 +232,7 @@ func (c *WriteCoordinator) Writer() *sql.DB { return c.writer }
 func (c *WriteCoordinator) Reader() *sql.DB { return c.reader }
 
 func (c *WriteCoordinator) WriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	waitStart := time.Now()
 	select {
 	case c.token <- struct{}{}:
 		defer func() { <-c.token }()
@@ -220,6 +241,9 @@ func (c *WriteCoordinator) WriteTx(ctx context.Context, fn func(*sql.Tx) error) 
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("wait for unified write transaction: %w", err)
+	}
+	if privatesqlite.CurrentSQLLogger() != nil {
+		ctx = privatesqlite.WithTxGateWait(ctx, time.Since(waitStart))
 	}
 	return transact(ctx, c.writer, nil, fn)
 }

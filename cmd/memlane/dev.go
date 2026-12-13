@@ -239,7 +239,7 @@ func spawnDevCommand(cfg runtimeConfig, command string) (*exec.Cmd, error) {
 	}
 	return daemon.SpawnDetached(daemon.SpawnOptions{
 		Command: executable, Args: []string{command, "--config", cfg.Path},
-		Env: detachedEnv(os.Environ()), LogPath: filepath.Join(cfg.StoreRoot, "logs", command+".log"),
+		Env: withDevMarkerEnv(detachedEnv(os.Environ())), LogPath: filepath.Join(cfg.StoreRoot, "logs", command+".log"),
 	})
 }
 

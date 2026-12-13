@@ -205,6 +205,13 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 		return err
 	}
 	defer func() { err = errors.Join(err, owner.Stop()) }()
+	currentExe, _ := os.Executable()
+	sqlLogMode, sqlSlowThreshold := resolveDaemonSQLLogMode(cfg, os.Getenv, currentExe)
+	stopSQLLog, err := startDaemonSQLLogger(cfg.StoreRoot, sqlLogMode, sqlSlowThreshold)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, stopSQLLog()) }()
 	var store *domain.Store
 	var stack *GatewayStack
 	var tokenPath string

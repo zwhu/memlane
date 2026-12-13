@@ -387,7 +387,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	defer w.active.Store(false)
 	store := w.store
 	w.deliveryMu.Lock()
-	work, err := store.NextGatewayWork(ctx)
+	work, err := store.NextGatewayWork(domain.WithBackgroundPoll(ctx, "inbox_next_work"))
 	var delivered bool
 	if err == nil && len(work) > 0 && work[0].CapturePhase == "pending" {
 		delivered, err = w.deliver(ctx, work[0], false)
