@@ -59,7 +59,9 @@ func searchSourceEntryIDs(raw string) []string {
 func searchSourcePhrases(raw string) []string {
 	var phrases []SourcePhrase
 	if json.Unmarshal([]byte(raw), &phrases) == nil && len(phrases) > 0 {
-		return extractPhraseStrings(phrases)
+		if extracted := extractPhraseStrings(phrases); len(extracted) > 0 {
+			return extracted
+		}
 	}
 	var plain []string
 	if json.Unmarshal([]byte(raw), &plain) == nil {
@@ -105,6 +107,9 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	for _, term := range append(query.Terms, query.ExactTerms...) {
 		match += " OR {title synonym_tokens}:" + ftsLiteral(term)
 	}
+	for _, phrase := range query.BoostPhrases {
+		match += " OR {fts_tokens phrase_fts_tokens}:" + ftsLiteral(phrase)
+	}
 	out, err = e.searchMatch(ctx, req, out, match, coverage)
 	if err == nil && len(out.Hits) == 0 && query.ChunkFallbackMatch != "" && query.ChunkMatch != "" && coverage == nil {
 		return e.searchMatch(ctx, req, out, query.ChunkFallbackMatch, nil)
@@ -123,7 +128,7 @@ flex-basis content-type go.mod go.sum package.json`)
 // genericQueryTerms are generic single-word programming, CLI, and decoy tokens
 // that do not count toward the non-generic multi-term threshold in strict L1 recall.
 var genericQueryTerms = wordSet(`
-配置 状态 测试 连接 超时 代码 实现 函数 接口 请求 参数 返回 文件 命令 设置 使用
+配置 状态 测试 连接 超时 代码 实现 函数 接口 请求 参数 返回 文件 命令 设置 使用 处理
 config status test timeout error
 go git curl css sql sqlite sq lite http https json yaml toml xml html
 nginx docker redis postgres mysql node npm python bash shell
@@ -265,23 +270,40 @@ func (s strictCoverage) keeps(exactTokens, wordTokens, title, synonyms string, r
 	}
 	needNonGeneric := min(2, len(s.nonGeneric))
 
-	primarySet := make(map[string]bool)
-	for _, w := range slices.Concat(strings.Fields(wordTokens), titleWords) {
+	wordFields := strings.Fields(wordTokens)
+	primarySet := make(map[string]bool, len(wordFields)+len(titleWords))
+	for _, w := range wordFields {
 		primarySet[w] = true
 	}
+	for _, w := range titleWords {
+		primarySet[w] = true
+	}
+	primaryBag := " " + strings.Join(wordFields, " ") + " | " + strings.Join(titleWords, " ") + " "
+
+	synFields := strings.Fields(synonyms)
 	_, synWords := lexical.Tokenize(synonyms)
-	synSet := make(map[string]bool, len(synWords))
+	synSet := make(map[string]bool, len(synFields)+len(synWords))
+	for _, w := range synFields {
+		synSet[w] = true
+	}
 	for _, w := range synWords {
 		synSet[w] = true
 	}
+	synBag := " " + strings.Join(synFields, " ") + " | " + strings.Join(synWords, " ") + " "
 
 	totalMatched := 0
 	primaryMatched := 0
 	synonymMatched := 0
 	nonGenericMatched := 0
 	for _, term := range s.terms {
-		inPrimary := primarySet[term]
-		inSyn := synSet[term]
+		var inPrimary, inSyn bool
+		if strings.ContainsRune(term, ' ') {
+			inPrimary = strings.Contains(primaryBag, " "+term+" ")
+			inSyn = strings.Contains(synBag, " "+term+" ")
+		} else {
+			inPrimary = primarySet[term]
+			inSyn = synSet[term]
+		}
 		if !inPrimary && !inSyn {
 			continue
 		}
@@ -333,15 +355,27 @@ type searchRow struct {
 //	?4 = session filter
 //	?5 = JSON array of allowed kinds
 //	?6 = JSON array of requested node_sets
-func searchMatchSQL(withCoverage bool) string {
+func searchMatchSQL(withCoverage, withNodeSets bool) string {
 	// Coverage columns are only materialized for strict hook recall; every other
 	// caller selects constant empty strings and keeps its original SQL plan and scores.
 	directCoverage := "'' AS cov_exact,'' AS cov_words,'' AS cov_title,'' AS cov_synonyms"
 	if withCoverage {
-		directCoverage = "c.exact_tokens||' '||c.phrase_exact_tokens AS cov_exact,c.fts_tokens||' '||c.phrase_fts_tokens AS cov_words,c.title AS cov_title,c.synonym_tokens AS cov_synonyms"
+		directCoverage = "c.exact_tokens||' '||c.phrase_exact_tokens AS cov_exact,c.fts_tokens||' | '||c.phrase_fts_tokens AS cov_words,c.title AS cov_title,c.synonym_tokens AS cov_synonyms"
+	}
+	qaMetaExpr := "'{}'"
+	nodeSetsFilter := ` AND (?6 IS NOT NULL OR 1=1)`
+	if withNodeSets {
+		qaMetaExpr = `json_patch(CASE WHEN json_type(q.payload_json,'$.source_meta')='object' THEN json_extract(q.payload_json,'$.source_meta') ELSE '{}' END, ` + strings.ReplaceAll(messageContentSQL, "payload_json", "q.payload_json") + `)`
+		nodeSetsFilter = ` AND (coalesce(json_array_length(?6),0)=0 OR EXISTS (
+ SELECT 1 FROM (SELECT 1) WHERE 1=1 ` + recallNodeSets + `
+))`
 	}
 	return `
-WITH matches AS MATERIALIZED (
+WITH superseded_entries AS MATERIALIZED (
+ SELECT DISTINCT je.value AS entry_id
+ FROM memories sm, json_each(sm.source_message_ids_json) je
+ WHERE sm.dataset_id=?2 AND sm.lifecycle_state='superseded' AND json_array_length(sm.source_message_ids_json)>0
+), matches AS MATERIALIZED (
  SELECT c.*, ` + weightedBM25SQL + ` AS relevance FROM search_fts JOIN search_chunks c ON c.chunk_rowid=search_fts.rowid
  WHERE search_fts MATCH ?1 AND c.dataset_id=?2 AND c.lifecycle_state IN ('active','stale')
 ), candidates AS (
@@ -355,12 +389,12 @@ WITH matches AS MATERIALIZED (
  WHERE m.lifecycle_state IN ('active','stale') AND m.kind IN ('memory','direct','common','file')
  UNION ALL
  SELECT q.entry_id,'qa',c.title,c.content,'active',q.session_id,
-  json_patch(CASE WHEN json_type(q.payload_json,'$.source_meta')='object' THEN json_extract(q.payload_json,'$.source_meta') ELSE '{}' END, ` + strings.ReplaceAll(messageContentSQL, "payload_json", "q.payload_json") + `),
+  ` + qaMetaExpr + `,
   ` + rawQAScorePrior + ` * (1.0 + c.relevance),
   c.relevance AS raw_relevance,
   true,json_array(q.entry_id),
   '','[]','[]',
-  EXISTS (SELECT 1 FROM memories sm WHERE sm.dataset_id=?2 AND sm.lifecycle_state='superseded' AND EXISTS (SELECT 1 FROM json_each(sm.source_message_ids_json) je WHERE je.value=q.entry_id)),
+  EXISTS (SELECT 1 FROM superseded_entries se WHERE se.entry_id=q.entry_id),
   ` + directCoverage + `
  FROM matches c CROSS JOIN messages q ON q.row_id=c.message_row_id
  WHERE q.kind='capture_qa' AND q.archive_state='available' AND q.delivery_purpose IN ('qa','archive_only') AND q.auxiliary_kind='' AND q.extract_result_unknown=0 AND coalesce(json_extract(q.meta_json,'$.session_end_result_unknown'),0)=0 AND q.entry_id<>'' AND (?3='' OR coalesce(nullif(json_extract(q.meta_json,'$.engine_user_id'),''),q.user_id)=?3 OR coalesce(json_extract(q.meta_json,'$.capture_origin'),'')='history_import')
@@ -369,10 +403,7 @@ SELECT id,kind,title,content,score*CASE lifecycle_state WHEN 'stale' THEN 0.75 E
  effective_date,code_anchors_json,source_phrases_json,superseded_memory_exists,
  cov_exact,cov_words,cov_title,cov_synonyms
 FROM candidates WHERE (?4='' OR session_id=?4)
-AND (coalesce(json_array_length(?5),0)=0 OR kind IN (SELECT value FROM json_each(?5)))
-AND (coalesce(json_array_length(?6),0)=0 OR EXISTS (
- SELECT 1 FROM (SELECT 1) WHERE 1=1 ` + recallNodeSets + `
-))
+AND (coalesce(json_array_length(?5),0)=0 OR kind IN (SELECT value FROM json_each(?5)))` + nodeSetsFilter + `
 ORDER BY 5 DESC,id`
 }
 
@@ -383,7 +414,7 @@ func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out 
 	}
 	seen := map[[2]string]engine.SearchHit{}
 	session, kinds, tags := recallSessionFilter(req.Filters), jsonList(recallKinds(req.Filters.Kind)), jsonList(req.Filters.NodeSets)
-	querySQL := searchMatchSQL(coverage != nil)
+	querySQL := searchMatchSQL(coverage != nil, len(req.Filters.NodeSets) > 0)
 	var rows []searchRow
 	err := e.readTx(ctx, func(tx *sql.Tx) error {
 		for _, scope := range req.Scopes {

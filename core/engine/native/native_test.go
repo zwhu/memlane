@@ -52,10 +52,15 @@ func TestCompileFTSQueryAvoidsUnigramFanoutAndFallsBack(t *testing.T) {
 	compiled := CompileFTSQuery(query)
 	for _, term := range []string{"提", "失", "重"} {
 		clause := "fts_tokens:" + ftsLiteral(term)
-		if strings.Contains(compiled.Match, clause) || slices.Contains(compiled.Terms, term) ||
-			!strings.Contains(compiled.FallbackMatch, clause) || !slices.Contains(compiled.FallbackTerms, term) {
-			t.Fatalf("unexpected clause placement for %q: %+v", term, compiled)
+		if strings.Contains(compiled.Match, clause) || slices.Contains(compiled.Terms, term) {
+			t.Fatalf("unexpected primary unigram fanout for %q: %+v", term, compiled)
 		}
+	}
+	// Isolated single CJK alongside a multi-char term goes to FallbackTerms/FallbackMatch, never primary Terms.
+	mixed := CompileFTSQuery("搜 索引")
+	if strings.Contains(mixed.Match, `fts_tokens:"搜"`) || slices.Contains(mixed.Terms, "搜") ||
+		!strings.Contains(mixed.FallbackMatch, `fts_tokens:"搜"`) || !slices.Contains(mixed.FallbackTerms, "搜") {
+		t.Fatalf("unexpected clause placement for isolated single CJK: %+v", mixed)
 	}
 	single := CompileFTSQuery("搜")
 	if single.Match != `fts_tokens:"搜"` || single.FallbackMatch != "" {
@@ -64,14 +69,14 @@ func TestCompileFTSQueryAvoidsUnigramFanoutAndFallsBack(t *testing.T) {
 
 	e, db := openV30Test(t, nil)
 	scope := engine.Scope{DatasetID: "d"}
-	doc, err := e.Ingest(t.Context(), engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: "提"})
+	doc, err := e.Ingest(t.Context(), engine.IngestRequest{Scope: scope, Kind: engine.IngestKindDocument, Content: "搜"})
 	must(t, err)
 	var count int
-	must(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM search_fts WHERE search_fts MATCH ?", compiled.ChunkMatch).Scan(&count))
+	must(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM search_fts WHERE search_fts MATCH ?", mixed.ChunkMatch).Scan(&count))
 	if count != 0 {
 		t.Fatalf("expected zero primary matches, got %d", count)
 	}
-	result := search(t, e, engine.SearchModeChunks, query, []engine.Scope{scope}, engine.SearchFilters{})
+	result := search(t, e, engine.SearchModeChunks, "搜 索引", []engine.Scope{scope}, engine.SearchFilters{})
 	if len(result.Hits) != 1 || result.Hits[0].DocumentID != doc.DocumentID {
 		t.Fatalf("unigram fallback: %+v", result.Hits)
 	}

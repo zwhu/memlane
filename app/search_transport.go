@@ -10,7 +10,7 @@ import (
 
 func searchHitText(i Item, query string) (string, string) {
 	title, preview := searchRowText(i)
-	if i.SearchMatch != "关键词匹配" || preview == "" {
+	if strings.TrimSpace(query) == "" || preview == "" {
 		return title, preview
 	}
 	return title, HitExcerpt(preview, query)

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/zwhu/memlane/kit/cjk"
 )
 
 const (
@@ -45,6 +47,23 @@ var (
 		regexp.MustCompile(`(?is)<USER_SETTINGS_CHANGE>.*$`),
 		regexp.MustCompile(`(?i)</?USER_REQUEST>`),
 	}
+
+	cjkPureParticles = map[string]bool{
+		"的": true, "了": true, "吗": true, "呢": true, "吧": true,
+		"啊": true, "呀": true, "嘛": true, "哦": true, "嗯": true,
+	}
+
+	cjkIndexSubwordStopwords = map[string]bool{
+		"我们": true, "你们": true, "这个": true, "那个": true, "的是": true,
+		"可以": true, "一个": true, "什么": true, "如何": true, "进行": true,
+		"以及": true, "时候": true, "今天": true, "明天": true, "中午": true,
+		"晚上": true, "怎么": true, "为什么": true, "请问": true, "帮我": true,
+		"一下": true, "有没有": true, "是不是": true, "怎么样": true, "怎样": true,
+		"什么样": true, "需要": true, "应该": true, "已经": true, "还是": true,
+		"或者": true, "因为": true, "所以": true, "但是": true, "如果": true,
+		"问题": true, "方法": true, "东西": true, "吃什么": true, "好吗": true,
+		"你好": true, "谢谢": true, "哪些": true, "几个": true,
+	}
 )
 
 // NormalizeLexicalText folds fullwidth ASCII punctuation, lowercases runes, and
@@ -60,41 +79,113 @@ func NormalizeLexicalText(text string) string {
 
 // IsCJK reports whether r belongs to Han, Hiragana, Katakana, or Hangul scripts.
 func IsCJK(r rune) bool {
-	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)
+	return cjk.IsCJK(r)
 }
 
-// TokenizeLexical extracts hex-encoded exact code/path identifiers (mlid<hex>)
-// alongside normalized camelCase subwords and CJK unigrams/bigrams.
-func TokenizeLexical(text string) (exact, words []string) {
-	// Preserve case until camelCase boundaries have been located.
-	text = strings.Map(func(r rune) rune {
+// SegmentCJKWords segments a CJK string into natural word tokens.
+func SegmentCJKWords(text string) []string {
+	return cjk.SegmentWords(text)
+}
+
+// IsPureCJKParticle reports whether word is a pure grammatical/modal particle
+// stripped from the natural-position token stream.
+func IsPureCJKParticle(word string) bool {
+	return cjkPureParticles[word]
+}
+
+func isNumericASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// FoldFullwidthASCII converts fullwidth ASCII characters (！..～) to halfwidth
+// while preserving original letter casing for camelCase splitting.
+func FoldFullwidthASCII(text string) string {
+	return strings.Map(func(r rune) rune {
 		if r >= '！' && r <= '～' {
 			return r - ('！' - '!')
 		}
 		return r
 	}, text)
-	for _, identifier := range qaAsciiIdentifier.FindAllString(text, -1) {
+}
+
+// ExtractASCIIIdentifiers extracts compound code/path identifiers as mlid<hex>
+// exact tokens alongside normalized camelCase/separator subwords. When
+// filterCompoundShort is true (query time), pure-numeric or 1-character ASCII
+// subwords derived from compound identifiers (e.g. "2" from "gemma-2") are
+// omitted while standalone numbers (e.g. "429") are preserved.
+func ExtractASCIIIdentifiers(folded string, filterCompoundShort bool) (exact, words []string) {
+	for _, identifier := range qaAsciiIdentifier.FindAllString(folded, -1) {
 		normalized := NormalizeLexicalText(identifier)
 		split := qaAcronymBoundary.ReplaceAllString(identifier, "${1} ${2}")
 		subwords := strings.FieldsFunc(qaCamelBoundary.ReplaceAllString(split, "${1} ${2}"), func(r rune) bool {
 			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 		})
-		if len(subwords) > 1 || strings.ContainsAny(identifier, "$_.-/") ||
-			strings.ContainsAny(normalized, "0123456789") && strings.ContainsAny(normalized, "abcdefghijklmnopqrstuvwxyz") {
+		isCompound := len(subwords) > 1 || strings.ContainsAny(identifier, "$_.-/") ||
+			(strings.ContainsAny(normalized, "0123456789") && strings.ContainsAny(normalized, "abcdefghijklmnopqrstuvwxyz"))
+		if isCompound {
 			exact = append(exact, "mlid"+hex.EncodeToString([]byte(normalized)))
 		}
 		for _, word := range subwords {
-			words = append(words, NormalizeLexicalText(word))
+			nsw := NormalizeLexicalText(word)
+			if nsw == "" {
+				continue
+			}
+			if filterCompoundShort && isCompound && (isNumericASCII(nsw) || len(nsw) <= 1) {
+				continue
+			}
+			words = append(words, nsw)
 		}
 	}
-	for _, run := range strings.FieldsFunc(text, func(r rune) bool { return !IsCJK(r) }) {
-		chars := []rune(run)
-		for i, r := range chars {
-			if i+1 < len(chars) {
-				words = append(words, string(chars[i:i+2]))
+	return exact, words
+}
+
+// TokenizeLexical extracts hex-encoded exact code/path identifiers (mlid<hex>)
+// alongside normalized camelCase subwords and natural-order CJK word tokens.
+// Pure modal particles are stripped while meaningful single-char CJK words and
+// OOV characters retain their natural sequential positions; deduplicated
+// internal 2-grams of >=3-char CJK words are appended after the "__sub__"
+// sentinel so substring recall never disrupts primary token adjacency.
+func TokenizeLexical(text string) (exact, words []string) {
+	folded := FoldFullwidthASCII(text)
+	exact, words = ExtractASCIIIdentifiers(folded, false)
+	var tailSubwords []string
+	var seenSub map[string]bool
+	for _, run := range strings.FieldsFunc(folded, func(r rune) bool { return !IsCJK(r) }) {
+		for _, seg := range cjk.SegmentWords(run) {
+			seg = strings.TrimSpace(seg)
+			if seg == "" || cjkPureParticles[seg] {
+				continue
 			}
-			words = append(words, string(r))
+			words = append(words, seg)
+			runes := []rune(seg)
+			if len(runes) >= 3 && !cjkIndexSubwordStopwords[seg] {
+				for i := 0; i+1 < len(runes); i++ {
+					bg := string(runes[i : i+2])
+					if cjkIndexSubwordStopwords[bg] {
+						continue
+					}
+					if seenSub == nil {
+						seenSub = make(map[string]bool)
+					}
+					if !seenSub[bg] {
+						seenSub[bg] = true
+						tailSubwords = append(tailSubwords, bg)
+					}
+				}
+			}
 		}
+	}
+	if len(tailSubwords) > 0 {
+		words = append(words, "__sub__")
+		words = append(words, tailSubwords...)
 	}
 	return exact, words
 }

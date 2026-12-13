@@ -15,13 +15,15 @@ type CompiledFTSQuery struct {
 	FallbackTerms      []string
 	Terms              []string
 	ExactTerms         []string
+	BoostPhrases       []string
 }
 
 func ftsLiteral(term string) string { return `"` + strings.ReplaceAll(term, `"`, `""`) + `"` }
 
 var ftsStopwords = wordSet(`我们 你们 这个 那个 的是 可以 一个 什么 如何 进行
 以及 时候 今天 明天 中午 晚上 怎么 为什么 请问 帮我
-一下 有没有 是不是 需要 应该 已经 还是 或者 因为 所以
+一下 有没有 是不是 怎么样 怎样 什么样 哪些 几个 看看 多少
+需要 应该 已经 还是 或者 因为 所以
 但是 如果 问题 方法 东西 吃什么 好吗 你好 谢谢
 
 the is are was were what how why when where
@@ -30,22 +32,119 @@ that for from have has had about just need want
 check works work you your and but not all any
 some there here`)
 
+// queryColloquialStripper strips ONLY unambiguous multi-char colloquial
+// question/request phrases before CJK segmentation. Single-char modal particles
+// (的/了/吗/呢/...) are intentionally NOT stripped before segmentation so words
+// like 了解, 目的, 的确 stay intact and particles are filtered post-segmentation.
+var queryColloquialStripper = strings.NewReplacer(
+	"为什么", " ",
+	"有没有", " ",
+	"是不是", " ",
+	"怎么样", " ",
+	"怎么", " ",
+	"如何", " ",
+	"请问", " ",
+	"帮我", " ",
+	"一下", " ",
+	"什么", " ",
+)
+
+// cjkModifierPrefixes are single-char negation/modifier prefixes that, when
+// leading a >=3-char run of OOV single CJK characters (e.g. 不+防+抖), boost
+// adjacency via BoostPhrases without inflating primary L1 required Terms.
+var cjkModifierPrefixes = wordSet(`不 去 无 非 未 零`)
+
 func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
-	exact, words := lexical.Tokenize(rawQuery)
-	var single, informative []string
-	for _, word := range uniqueStrings(words) {
-		if ftsStopwords[word] {
-			continue
+	folded := lexical.FoldFullwidthASCII(rawQuery)
+	exact, asciiWords := lexical.ExtractQueryASCII(folded)
+	informative := append([]string{}, asciiWords...)
+	var single []string
+	var boostPhrases []string
+
+	cleaned := queryColloquialStripper.Replace(folded)
+	for _, run := range strings.FieldsFunc(cleaned, func(r rune) bool { return !lexical.IsCJK(r) }) {
+		rawSegs := lexical.SegmentCJKWords(run)
+		var subClauses [][]string
+		var cur []string
+		for _, seg := range rawSegs {
+			seg = strings.TrimSpace(seg)
+			if seg == "" || lexical.IsPureCJKParticle(seg) || ftsStopwords[seg] {
+				if len(cur) > 0 {
+					subClauses = append(subClauses, cur)
+					cur = nil
+				}
+				continue
+			}
+			cur = append(cur, seg)
 		}
-		r, n := utf8.DecodeRuneInString(word)
-		if n == len(word) && lexical.IsCJK(r) {
-			single = append(single, word)
-		} else {
-			informative = append(informative, word)
+		if len(cur) > 0 {
+			subClauses = append(subClauses, cur)
+		}
+
+		for _, clause := range subClauses {
+			n := len(clause)
+			isSingle := make([]bool, n)
+			for i, tok := range clause {
+				isSingle[i] = utf8.RuneCountInString(tok) == 1
+			}
+			// 1. Multi-char primary terms & consecutive OOV single-char positional phrases.
+			for i := 0; i < n; {
+				if !isSingle[i] {
+					informative = append(informative, clause[i])
+					i++
+					continue
+				}
+				j := i
+				for j < n && isSingle[j] {
+					j++
+				}
+				switch j - i {
+				case 1:
+					single = append(single, clause[i])
+					if i > 0 && !isSingle[i-1] {
+						boostPhrases = append(boostPhrases, clause[i-1]+" "+clause[i])
+					}
+					if i+1 < n && !isSingle[i+1] {
+						boostPhrases = append(boostPhrases, clause[i]+" "+clause[i+1])
+					}
+				case 2:
+					informative = append(informative, clause[i]+" "+clause[i+1])
+				default:
+					start := i
+					if cjkModifierPrefixes[clause[i]] {
+						boostPhrases = append(boostPhrases, clause[i]+" "+clause[i+1])
+						start = i + 1
+					}
+					for k := start; k+1 < j; k++ {
+						informative = append(informative, clause[k]+" "+clause[k+1])
+					}
+				}
+				i = j
+			}
+			// 2. Full clause phrase boost when 2 <= |T| <= 6.
+			if n >= 2 && n <= 6 {
+				boostPhrases = append(boostPhrases, strings.Join(clause, " "))
+			}
 		}
 	}
-	terms, fallbackTerms := sampleFTSTerms(informative), sampleFTSTerms(single)
-	if len(terms) == 0 && len(exact) == 0 {
+
+	var filteredInf, filteredSingle []string
+	for _, word := range uniqueStrings(informative) {
+		if !strings.ContainsRune(word, ' ') && ftsStopwords[word] {
+			continue
+		}
+		filteredInf = append(filteredInf, word)
+	}
+	for _, s := range uniqueStrings(single) {
+		if ftsStopwords[s] {
+			continue
+		}
+		filteredSingle = append(filteredSingle, s)
+	}
+	boostPhrases = uniqueStrings(boostPhrases)
+
+	terms, fallbackTerms := sampleFTSTerms(filteredInf), sampleFTSTerms(filteredSingle)
+	if len(terms) == 0 && len(exact) == 0 && len(boostPhrases) == 0 {
 		terms, fallbackTerms = fallbackTerms, nil
 	}
 	exact = uniqueStrings(exact)
@@ -55,6 +154,7 @@ func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 		ChunkMatch:         ftsMatch("{exact_tokens phrase_exact_tokens}", "{fts_tokens phrase_fts_tokens}", exact, terms),
 		Terms:              terms,
 		ExactTerms:         exact,
+		BoostPhrases:       boostPhrases,
 		FallbackMatch:      ftsMatch("", "fts_tokens", nil, fallbackTerms),
 		ChunkFallbackMatch: ftsMatch("", "{fts_tokens phrase_fts_tokens}", nil, fallbackTerms),
 		FallbackTerms:      fallbackTerms,

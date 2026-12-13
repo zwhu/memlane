@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -155,8 +157,25 @@ func readAPIResults(ctx context.Context, client searchClient, request api.Search
 }
 
 func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets map[string]bool) []Item {
-	var out []Item
-	byDocument := make(map[[2]string]int)
+	type rankedItem struct {
+		item  Item
+		docID string
+		tier  int     // 0: BM25-scored FTS hit, 1: unscored catalog match, 2: unscored FTS hit
+		score float64 // descending within tier 0
+		order int     // original arrival order for stable tie-breaks
+	}
+	var entries []rankedItem
+	findExisting := func(dataset, docID string) int {
+		if docID == "" {
+			return -1
+		}
+		for idx := range entries {
+			if entries[idx].docID == docID && api.SameDataset(entries[idx].item.Dataset, dataset) {
+				return idx
+			}
+		}
+		return -1
+	}
 	for _, row := range resp.Items {
 		i := mapCatalogItem(row.CatalogItem)
 		if !datasetAllowed(allowedDatasets, i.Dataset) || i.ID == "" {
@@ -169,18 +188,22 @@ func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets ma
 			}
 		}
 		i.SearchMatch = "关键词匹配"
-		if i.SourceDocument != "" {
-			byDocument[[2]string{i.Dataset, i.SourceDocument}] = len(out)
-		}
-		out = append(out, i)
+		docID := cmp.Or(i.SourceDocument, i.ID)
+		entries = append(entries, rankedItem{item: i, docID: docID, tier: 1, order: len(entries)})
 	}
 	for _, hit := range resp.SemanticHits {
 		if !datasetAllowed(allowedDatasets, hit.DatasetID) || hit.DocumentID == "" {
 			continue
 		}
-		if index, found := byDocument[[2]string{hit.DatasetID, hit.DocumentID}]; found {
-			if out[index].Preview == "" {
-				out[index].Preview = hit.Snippet
+		if index := findExisting(hit.DatasetID, hit.DocumentID); index >= 0 {
+			if entries[index].item.Preview == "" {
+				entries[index].item.Preview = hit.Snippet
+			}
+			if hit.Score > 0 {
+				entries[index].tier = 0
+				if hit.Score > entries[index].score {
+					entries[index].score = hit.Score
+				}
 			}
 			continue
 		}
@@ -188,8 +211,24 @@ func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets ma
 		if KeywordMatch(i.Title, i.Preview, query) {
 			i.SearchMatch = "关键词匹配"
 		}
-		byDocument[[2]string{i.Dataset, i.ID}] = len(out)
-		out = append(out, i)
+		tier := 2
+		if hit.Score > 0 {
+			tier = 0
+		}
+		entries = append(entries, rankedItem{item: i, docID: i.ID, tier: tier, score: hit.Score, order: len(entries)})
+	}
+	slices.SortStableFunc(entries, func(a, b rankedItem) int {
+		if c := cmp.Compare(a.tier, b.tier); c != 0 {
+			return c
+		}
+		if a.tier == 0 && a.score != b.score {
+			return cmp.Compare(b.score, a.score)
+		}
+		return cmp.Compare(a.order, b.order)
+	})
+	out := make([]Item, len(entries))
+	for i, e := range entries {
+		out[i] = e.item
 	}
 	return out
 }

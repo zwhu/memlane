@@ -441,12 +441,12 @@ func TestV30SearchExplainQueryPlanGuard(t *testing.T) {
 		t.Helper()
 		for _, withCoverage := range []bool{false, true} {
 			label := fmt.Sprintf("%s/search/coverage=%v", phase, withCoverage)
-			plan := explainQueryPlan(t, db, searchMatchSQL(withCoverage),
+			plan := explainQueryPlan(t, db, searchMatchSQL(withCoverage, false),
 				`"quartz"`, scope.DatasetID, scope.UserID, "", "[]", "[]")
 			assertSearchEQP(t, label, plan)
 
 			filteredLabel := label + "/filtered"
-			filteredPlan := explainQueryPlan(t, db, searchMatchSQL(withCoverage),
+			filteredPlan := explainQueryPlan(t, db, searchMatchSQL(withCoverage, true),
 				`"quartz"`, scope.DatasetID, scope.UserID, "sess-0", `["memory","qa"]`, `["alpha"]`)
 			assertSearchEQP(t, filteredLabel, filteredPlan)
 		}

@@ -130,7 +130,7 @@ func (a *searchPageController) RenderDialog(c *ui.Context) {
 				stat := ""
 				switch {
 				case s.Loading && len(rows) > 0:
-					stat = "正在补充语义与全文结果…"
+					stat = "正在检索全文结果…"
 				case s.Loading:
 					stat = "搜索中…"
 				case q != "" && s.Loaded && s.Submitted == signature && len(rows) > 0:
@@ -140,7 +140,7 @@ func (a *searchPageController) RenderDialog(c *ui.Context) {
 							kw++
 						}
 					}
-					stat = fmt.Sprintf("关键词匹配 %d · 语义相关 %d", kw, len(rows)-kw)
+					stat = fmt.Sprintf("关键词匹配 %d · 全文相关 %d", kw, len(rows)-kw)
 				case q == "" && s.Loaded && s.Submitted == signature && len(rows) > 0:
 					stat = fmt.Sprintf("最近 %d 项", len(rows))
 				}
@@ -348,7 +348,7 @@ func (a *searchPageController) targetProject() (shell.ProjectRef, bool) {
 
 func resultText(i Item, query string) (string, string) {
 	title, preview := CleanMarkdownText(stripSearchWrapperPrefixes(i.Title)), CleanMarkdownText(stripSearchWrapperPrefixes(i.Preview))
-	if i.SearchMatch == "关键词匹配" {
+	if strings.TrimSpace(query) != "" && preview != "" {
 		preview = HitExcerpt(preview, query)
 	}
 	if looksLikeBareUUID(title) || title == "" {

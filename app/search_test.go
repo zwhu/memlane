@@ -384,3 +384,54 @@ func TestFormatSearchErrorHumanizedMessages(t *testing.T) {
 		t.Fatalf("APIFetcher 504 publication = %+v", pub)
 	}
 }
+
+func TestSearchCJKSegmentationHighlightAndExcerpt(t *testing.T) {
+	// Unspaced Chinese query matches segmented body text & centers excerpt.
+	if !KeywordMatch("检索架构", "基于 FTS5 的全文检索与实现方案", "全文检索实现") {
+		t.Fatal("KeywordMatch failed for unspaced Chinese query 全文检索实现")
+	}
+	if !KeywordMatch("检索架构", "基于 FTS5 的全文检索与实现方案", "FTS5全文检索") {
+		t.Fatal("KeywordMatch failed for mixed ASCII+CJK query FTS5全文检索")
+	}
+	preview := strings.Repeat("前导背景说明文字", 15) + "核心基于 FTS5 的全文检索与实现方案" + strings.Repeat("后续补充说明内容", 25)
+	excerpt := HitExcerpt(preview, "全文检索实现")
+	if !strings.HasPrefix(excerpt, "…") || !strings.HasSuffix(excerpt, "…") || !strings.Contains(excerpt, "全文检索") {
+		t.Fatalf("HitExcerpt did not center around CJK hit: %q", excerpt)
+	}
+	terms := queryTerms("全文检索实现")
+	spans := HighlightSpans(ui.Span{Text: "基于 FTS5 的全文检索与实现"}, terms, ui.Hex("#ffeebb"))
+	var highlighted, joined string
+	for _, sp := range spans {
+		joined += sp.Text
+		if sp.Radius > 0 {
+			highlighted += sp.Text
+		}
+	}
+	if joined != "基于 FTS5 的全文检索与实现" || !strings.Contains(highlighted, "全文") || !strings.Contains(highlighted, "实现") {
+		t.Fatalf("HighlightSpans CJK = joined:%q highlighted:%q (terms=%v)", joined, highlighted, terms)
+	}
+}
+
+func TestMapSearchResponseRanksBM25AboveUnscoredCatalog(t *testing.T) {
+	allowed := map[string]bool{"ds": true}
+	resp := api.SearchResponse{
+		Items: []api.SearchItem{
+			{CatalogItem: api.CatalogItem{DatasetID: "ds", DocID: "cat-only", DocumentID: "cat-only", Kind: "knowledge", Title: "最新但无 BM25 分数"}},
+			{CatalogItem: api.CatalogItem{DatasetID: "ds", DocID: "both-doc", DocumentID: "both-doc", Kind: "knowledge", Title: "合并条目"}},
+		},
+		SemanticHits: []api.SearchHit{
+			{DatasetID: "ds", DocumentID: "fts-top", Title: "高分 FTS 命中", Snippet: "精确命中正文", Score: 18.5},
+			{DatasetID: "ds", DocumentID: "both-doc", Title: "合并条目", Snippet: "带正文摘要的高分命中", Score: 12.0},
+		},
+	}
+	got := MapSearchResponse(resp, "精确命中", allowed)
+	if len(got) != 3 {
+		t.Fatalf("MapSearchResponse len = %d, want 3: %+v", len(got), got)
+	}
+	if got[0].ID != "fts-top" || got[1].ID != "both-doc" || got[2].ID != "cat-only" {
+		t.Fatalf("unexpected ranking order: got [%s, %s, %s], want [fts-top, both-doc, cat-only]", got[0].ID, got[1].ID, got[2].ID)
+	}
+	if got[1].Preview != "带正文摘要的高分命中" {
+		t.Fatalf("merged catalog+FTS item lost snippet: %+v", got[1])
+	}
+}

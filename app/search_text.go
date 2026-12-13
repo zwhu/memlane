@@ -1,12 +1,14 @@
 package app
 
 import (
-	"github.com/egoist/mygo/ui"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/kit/cjk"
 )
 
 var searchWrapperPrefixRe = regexp.MustCompile(`^(?:Lesson-Type:\s*\S+|State-Key:\s*\S+|(?:#\s*)?Session learning \(session [^\s)]+\)|Session ID:\s*\S+)\s*`)
@@ -39,9 +41,13 @@ func looksLikeBareUUID(s string) bool {
 }
 
 // foldText gives simple Unicode case equivalents one representation, including
-// forms such as the two lowercase Greek sigmas that ToLower leaves distinct.
+// forms such as the two lowercase Greek sigmas that ToLower leaves distinct,
+// and folds fullwidth ASCII punctuation/letters to halfwidth 1-to-1 by rune.
 func foldText(text string) string {
 	return strings.Map(func(r rune) rune {
+		if r >= '！' && r <= '～' {
+			r -= '！' - '!'
+		}
 		if r < utf8.RuneSelf {
 			return unicode.ToLower(r)
 		}
@@ -53,7 +59,113 @@ func foldText(text string) string {
 	}, text)
 }
 
-func queryTerms(query string) []string { return strings.Fields(foldText(query)) }
+var searchPureCJKParticles = map[string]bool{
+	"的": true, "了": true, "吗": true, "呢": true, "吧": true,
+	"啊": true, "呀": true, "嘛": true, "哦": true, "嗯": true,
+}
+
+var searchColloquialStopwords = map[string]bool{
+	"为什么": true, "有没有": true, "是不是": true, "怎么样": true, "怎样": true,
+	"怎么": true, "如何": true, "请问": true, "帮我": true, "一下": true, "什么": true,
+}
+
+var searchColloquialStripper = strings.NewReplacer(
+	"为什么", " ",
+	"有没有", " ",
+	"是不是", " ",
+	"怎么样", " ",
+	"怎么", " ",
+	"如何", " ",
+	"请问", " ",
+	"帮我", " ",
+	"一下", " ",
+	"什么", " ",
+)
+
+func queryTerms(query string) []string {
+	folded := foldText(query)
+	cleaned := searchColloquialStripper.Replace(folded)
+	fields := strings.Fields(cleaned)
+	if len(fields) == 0 {
+		fields = strings.Fields(folded)
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	var all, primary []string
+	seenAll := make(map[string]bool, len(fields)*2)
+	seenPrimary := make(map[string]bool, len(fields)*2)
+	addAll := func(term string) {
+		if term != "" && !seenAll[term] {
+			seenAll[term] = true
+			all = append(all, term)
+		}
+	}
+	addPrimary := func(term string) {
+		addAll(term)
+		if term != "" && !seenPrimary[term] {
+			seenPrimary[term] = true
+			primary = append(primary, term)
+		}
+	}
+	for _, field := range fields {
+		if !strings.ContainsFunc(field, cjk.IsCJK) {
+			addPrimary(field)
+			continue
+		}
+		runes := []rune(field)
+		for i := 0; i < len(runes); {
+			if !cjk.IsCJK(runes[i]) {
+				j := i + 1
+				for j < len(runes) && !cjk.IsCJK(runes[j]) {
+					j++
+				}
+				addPrimary(string(runes[i:j]))
+				i = j
+				continue
+			}
+			j := i + 1
+			for j < len(runes) && cjk.IsCJK(runes[j]) {
+				j++
+			}
+			segs := cjk.SegmentWords(string(runes[i:j]))
+			var singleRun []string
+			flushSingles := func() {
+				if len(singleRun) == 0 {
+					return
+				}
+				if len(singleRun) >= 2 {
+					merged := strings.Join(singleRun, "")
+					if !searchColloquialStopwords[merged] {
+						addPrimary(merged)
+					}
+				} else {
+					addAll(singleRun[0])
+				}
+				singleRun = singleRun[:0]
+			}
+			for _, seg := range segs {
+				seg = strings.TrimSpace(seg)
+				if seg == "" || searchPureCJKParticles[seg] || searchColloquialStopwords[seg] {
+					flushSingles()
+					continue
+				}
+				if utf8.RuneCountInString(seg) == 1 {
+					singleRun = append(singleRun, seg)
+					continue
+				}
+				flushSingles()
+				addPrimary(seg)
+			}
+			flushSingles()
+			i = j
+		}
+	}
+	if len(primary) > 0 {
+		return primary
+	}
+	return all
+}
 
 func KeywordMatch(title, body, query string) bool {
 	terms := queryTerms(query)
@@ -71,14 +183,14 @@ func KeywordMatch(title, body, query string) bool {
 
 func HitExcerpt(preview, query string) string {
 	folded := foldText(preview)
+	runes := []rune(preview)
 	for _, term := range queryTerms(query) {
 		start := strings.Index(folded, term)
 		if start < 0 {
 			continue
 		}
-		runes := []rune(preview)
-		hit := utf8.RuneCountInString(folded[:start])
-		end := hit + utf8.RuneCountInString(term)
+		hit := min(utf8.RuneCountInString(folded[:start]), len(runes))
+		end := min(len(runes), hit+utf8.RuneCountInString(term))
 		from := min(wordStart(runes, max(0, hit-50)), hit)
 		to := wordEnd(runes, min(len(runes), end+130), end)
 		text := string(runes[from:to])
@@ -99,6 +211,9 @@ func HighlightSpans(sp ui.Span, lowerTerms []string, markBg ui.Color) []ui.Span 
 		return []ui.Span{sp}
 	}
 	source, folded := []rune(sp.Text), []rune(foldText(sp.Text))
+	if len(source) != len(folded) {
+		return []ui.Span{sp}
+	}
 	terms := make([][]rune, 0, len(lowerTerms))
 	for _, term := range lowerTerms {
 		if term != "" {

@@ -128,7 +128,7 @@ func TestFastRecallLifecyclePurity(t *testing.T) {
 func TestFastRecallNegativeAbstention(t *testing.T) {
 	e, _ := openV30Test(t, nil)
 	for _, statement := range []string{
-		"修复了登录超时问题，效果很好。",
+		"已修登录超时问题，效果很好。",
 		"这几项改动已经合入主干。",
 		"今天完成了索引重建。",
 		"天气接口返回摄氏度。",

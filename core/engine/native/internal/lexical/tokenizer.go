@@ -6,8 +6,24 @@ func NormalizeText(text string) string {
 	return engine.NormalizeLexicalText(text)
 }
 
+func FoldFullwidthASCII(text string) string {
+	return engine.FoldFullwidthASCII(text)
+}
+
 func Tokenize(text string) (exact, words []string) {
 	return engine.TokenizeLexical(text)
+}
+
+func ExtractQueryASCII(folded string) (exact, words []string) {
+	return engine.ExtractASCIIIdentifiers(folded, true)
+}
+
+func SegmentCJKWords(text string) []string {
+	return engine.SegmentCJKWords(text)
+}
+
+func IsPureCJKParticle(word string) bool {
+	return engine.IsPureCJKParticle(word)
 }
 
 func IsCJK(r rune) bool {
