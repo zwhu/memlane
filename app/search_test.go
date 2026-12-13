@@ -410,6 +410,26 @@ func TestSearchCJKSegmentationHighlightAndExcerpt(t *testing.T) {
 	if joined != "基于 FTS5 的全文检索与实现" || !strings.Contains(highlighted, "全文") || !strings.Contains(highlighted, "实现") {
 		t.Fatalf("HighlightSpans CJK = joined:%q highlighted:%q (terms=%v)", joined, highlighted, terms)
 	}
+
+	// Punctuated Chinese queries must never emit raw punctuation into queryTerms or break KeywordMatch.
+	for _, tc := range []struct {
+		query string
+		body  string
+	}{
+		{"如何防抖？", "输入框使用 150ms 防抖避免重复请求"},
+		{"全文检索，实现", "基于 FTS5 的全文检索与实现方案"},
+		{"“默认不快查”", "普通 Hook 链路默认不快查，仅首轮触发"},
+	} {
+		gotTerms := queryTerms(tc.query)
+		for _, term := range gotTerms {
+			if term == "," || term == "?" || term == "，" || term == "？" || term == "“" || term == "”" {
+				t.Fatalf("queryTerms(%q) leaked punctuation %q: %v", tc.query, term, gotTerms)
+			}
+		}
+		if !KeywordMatch("", tc.body, tc.query) {
+			t.Fatalf("KeywordMatch failed for punctuated query %q (terms=%v) against %q", tc.query, gotTerms, tc.body)
+		}
+	}
 }
 
 func TestMapSearchResponseRanksBM25AboveUnscoredCatalog(t *testing.T) {

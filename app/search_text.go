@@ -82,6 +82,18 @@ var searchColloquialStripper = strings.NewReplacer(
 	"什么", " ",
 )
 
+func trimSearchNonCJK(s string) string {
+	trimmed := strings.TrimFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	if trimmed == "" || !strings.ContainsFunc(trimmed, func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}) {
+		return ""
+	}
+	return trimmed
+}
+
 func queryTerms(query string) []string {
 	folded := foldText(query)
 	cleaned := searchColloquialStripper.Replace(folded)
@@ -110,7 +122,9 @@ func queryTerms(query string) []string {
 	}
 	for _, field := range fields {
 		if !strings.ContainsFunc(field, cjk.IsCJK) {
-			addPrimary(field)
+			if tok := trimSearchNonCJK(field); tok != "" {
+				addPrimary(tok)
+			}
 			continue
 		}
 		runes := []rune(field)
@@ -120,7 +134,9 @@ func queryTerms(query string) []string {
 				for j < len(runes) && !cjk.IsCJK(runes[j]) {
 					j++
 				}
-				addPrimary(string(runes[i:j]))
+				if tok := trimSearchNonCJK(string(runes[i:j])); tok != "" {
+					addPrimary(tok)
+				}
 				i = j
 				continue
 			}

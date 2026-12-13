@@ -123,6 +123,17 @@ func TestArm4TokenizeLexicalAndQueryCompilation(t *testing.T) {
 	if !slices.Contains(qNeg.BoostPhrases, "不 防") {
 		t.Fatalf("expected '不 防' in BoostPhrases, got %v", qNeg.BoostPhrases)
 	}
+
+	// 9. Long multi-clause Chinese prompts must bound BoostPhrases to <= 12.
+	longQuery := strings.Join([]string{
+		"全文检索实现", "工具轨迹开关", "默认不快查", "有没有去图谱", "历史对话导入",
+		"归档同步机制", "缓存失效策略", "并发写入加锁", "单库原子迁移", "模型切换验证",
+		"权限拦截审计", "索引重建校验", "桌面弹窗渲染", "快捷键焦点管理", "代理超时重试",
+	}, "，")
+	qLong := CompileFTSQuery(longQuery)
+	if len(qLong.BoostPhrases) > 12 {
+		t.Fatalf("BoostPhrases exceeded cap 12: got %d (%v)", len(qLong.BoostPhrases), qLong.BoostPhrases)
+	}
 }
 
 func TestArm4EndToEndSearchAndV31Reindex(t *testing.T) {

@@ -435,7 +435,8 @@ func hitSourceEntries(hit api.SearchHit) []string {
 
 func mapSemanticHit(hit api.SearchHit) Item {
 	i := Item{ID: hit.DocumentID, Dataset: hit.DatasetID, SourceDocument: hit.DocumentID,
-		Title: readableCatalogTitle(hit.Title), Preview: hit.Snippet, SearchMatch: "正文/关联命中"}
+		Title: readableCatalogTitle(hit.Title), Preview: hit.Snippet, SearchMatch: "正文/关联命中",
+		Date: metaText(hit.Metadata, "effective_date")}
 	switch classifyHit(hit) {
 	case "qa":
 		i.Kind = KindRawQA

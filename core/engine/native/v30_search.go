@@ -128,7 +128,7 @@ flex-basis content-type go.mod go.sum package.json`)
 // genericQueryTerms are generic single-word programming, CLI, and decoy tokens
 // that do not count toward the non-generic multi-term threshold in strict L1 recall.
 var genericQueryTerms = wordSet(`
-配置 状态 测试 连接 超时 代码 实现 函数 接口 请求 参数 返回 文件 命令 设置 使用 处理
+配置 状态 测试 连接 超时 代码 实现 函数 接口 请求 参数 返回 文件 命令 设置 使用 处理 问题 方法 时间
 config status test timeout error
 go git curl css sql sqlite sq lite http https json yaml toml xml html
 nginx docker redis postgres mysql node npm python bash shell

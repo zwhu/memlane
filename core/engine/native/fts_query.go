@@ -54,11 +54,17 @@ var queryColloquialStripper = strings.NewReplacer(
 // adjacency via BoostPhrases without inflating primary L1 required Terms.
 var cjkModifierPrefixes = wordSet(`不 去 无 非 未 零`)
 
+// cjkFallbackNouns are generic nouns excluded from primary Terms (so they never
+// inflate L1 required coverage on queries like "防抖问题") but retained in
+// FallbackTerms so non-strict fallback / compact_restore still recalls them.
+var cjkFallbackNouns = wordSet(`问题 方法`)
+
 func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 	folded := lexical.FoldFullwidthASCII(rawQuery)
 	exact, asciiWords := lexical.ExtractQueryASCII(folded)
 	informative := append([]string{}, asciiWords...)
 	var single []string
+	var fallbackNouns []string
 	var boostPhrases []string
 
 	cleaned := queryColloquialStripper.Replace(folded)
@@ -69,6 +75,9 @@ func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 		for _, seg := range rawSegs {
 			seg = strings.TrimSpace(seg)
 			if seg == "" || lexical.IsPureCJKParticle(seg) || ftsStopwords[seg] {
+				if cjkFallbackNouns[seg] {
+					fallbackNouns = append(fallbackNouns, seg)
+				}
 				if len(cur) > 0 {
 					subClauses = append(subClauses, cur)
 					cur = nil
@@ -141,7 +150,11 @@ func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 		}
 		filteredSingle = append(filteredSingle, s)
 	}
-	boostPhrases = uniqueStrings(boostPhrases)
+	for _, noun := range uniqueStrings(fallbackNouns) {
+		filteredSingle = append(filteredSingle, noun)
+	}
+	filteredSingle = uniqueStrings(filteredSingle)
+	boostPhrases = sampleFTSTerms(uniqueStrings(boostPhrases))
 
 	terms, fallbackTerms := sampleFTSTerms(filteredInf), sampleFTSTerms(filteredSingle)
 	if len(terms) == 0 && len(exact) == 0 && len(boostPhrases) == 0 {
