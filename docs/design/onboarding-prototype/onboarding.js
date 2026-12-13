@@ -73,15 +73,15 @@
   const EFFORTS = ["跟随默认", "低", "中", "高"];
   // 本机 Agent 近期对话 / 历史中出现过的项目（对齐 app/project_create.go discoveredWorkspaces）
   const DISCOVERED = [
-    { id: "memlane", name: "memlane", path: "~/work/memlane", agent: "codex", src: "近期对话", when: "2 小时前" },
-    { id: "api-gateway", name: "api-gateway", path: "~/work/api-gateway", agent: "trae_ide", src: "近期对话", when: "昨天" },
-    { id: "design-system", name: "design-system", path: "~/work/design-system", agent: "pi", src: "本机历史", when: "3 天前" },
+    { id: "memlane", name: "memlane", path: "~/work/memlane", agent: "codex", src: "近期对话", when: "2 小时前", histSess: 316, histQA: 956 },
+    { id: "api-gateway", name: "api-gateway", path: "~/work/api-gateway", agent: "trae_ide", src: "近期对话", when: "昨天", histSess: 128, histQA: 410 },
+    { id: "design-system", name: "design-system", path: "~/work/design-system", agent: "pi", src: "本机历史", when: "3 天前", histSess: 64, histQA: 192 },
   ];
   const PICK_POOL = ["~/work/side-notes", "~/code/infra-terraform", "~/work/mobile-app", "~/work/data-pipeline"];
   const ORDER = ["waiting", "session", "captured", "queued", "processing", "publishing", "ready", "recalled"];
 
-  const P = { theme: "light", engine: "ready", hosts: "some", cli: "yes", verify: "pass", discover: "some", progress: "waiting", reduce: false };
-  let S, timers = [], playTimer = null, lastKey = null, seen = new Set();
+  const P = { theme: "light", engine: "ready", hosts: "some", cli: "yes", verify: "pass", discover: "some", history: "off", progress: "waiting", reduce: false };
+  let S, timers = [], playTimer = null, histTimer = null, lastKey = null, seen = new Set();
   // 只在元素第一次出现时播放入场动效：整页重绘不会让已出现的勾、事件、卡片反复弹跳
   const fx = k => seen.has(k) ? "" : (seen.add(k), " fx");
 
@@ -89,9 +89,10 @@
     return {
       stage: "scan", engine: "idle", scanned: 0,
       agentsOn: new Set(), projects: [], projOn: new Set(), fresh: null, over: false, picks: 0,
+      historyOn: P.history === "on", historyJob: null,
       proc: { mode: null, cli: null, cfg: {}, api: { provider: "OpenAI", ...PROVIDERS.OpenAI, key: "", temp: "", maxTok: "" } },
       apply: null,
-      applied: { agents: new Set(), projects: new Set(), proc: null, skill: false },
+      applied: { agents: new Set(), projects: new Set(), historyProjects: new Set(), proc: null, skill: false },
       tryAgent: null, view: "overview", coach: -1, guideHidden: false, starterHidden: false, sheet: null,
     };
   }
@@ -113,12 +114,60 @@
     return "";
   }
   const procSig = () => S.proc.mode ? JSON.stringify([S.proc.mode, S.proc.cli, S.proc.cfg[S.proc.cli], S.proc.mode === "provider" ? S.proc.api : null]) : "";
-  const pending = () => ({
-    agents: detected().filter(a => S.agentsOn.has(a.id) && !S.applied.agents.has(a.id)),
-    projects: S.projects.filter(p => S.projOn.has(p.id) && !S.applied.projects.has(p.id)),
-    proc: !!S.proc.mode && (!S.applied.proc || S.applied.proc.sig !== procSig()),
-  });
-  const hasPending = () => { const p = pending(); return p.agents.length || p.projects.length || p.proc; };
+  const historyTargets = () => S.projects.filter(p => (S.projOn.has(p.id) || S.applied.projects.has(p.id)) && !S.applied.historyProjects.has(p.id));
+  const pending = () => {
+    const hTargets = S.historyOn ? historyTargets() : [];
+    return {
+      agents: detected().filter(a => S.agentsOn.has(a.id) && !S.applied.agents.has(a.id)),
+      projects: S.projects.filter(p => S.projOn.has(p.id) && !S.applied.projects.has(p.id)),
+      history: hTargets,
+      proc: !!S.proc.mode && (!S.applied.proc || S.applied.proc.sig !== procSig()),
+    };
+  };
+  const hasPending = () => { const p = pending(); return p.agents.length || p.projects.length || p.history.length || p.proc; };
+  function startHistoryJob(projectIDs, instant = false) {
+    clearInterval(histTimer);
+    const list = S.projects.filter(p => projectIDs.includes(p.id));
+    projectIDs.forEach(id => S.applied.historyProjects.add(id));
+    S.historyOn = false;
+    const totalSessions = list.reduce((n, p) => n + (p.histSess || 180), 0) || 316;
+    const totalQA = list.reduce((n, p) => n + (p.histQA || 520), 0) || 956;
+    if (instant) {
+      S.historyJob = { status: "done", doneSessions: totalSessions, totalSessions, doneQA: totalQA, totalQA, hidden: false };
+      return;
+    }
+    const initSess = Math.min(totalSessions, Math.max(12, Math.round(totalSessions * 0.08)));
+    S.historyJob = {
+      status: "running",
+      doneSessions: initSess,
+      totalSessions,
+      doneQA: Math.round(totalQA * (initSess / totalSessions)),
+      totalQA,
+      hidden: false,
+    };
+    histTimer = setInterval(() => {
+      const j = S.historyJob;
+      if (!j || j.status !== "running") { clearInterval(histTimer); return; }
+      const step = Math.max(18, Math.round(j.totalSessions * 0.14));
+      j.doneSessions = Math.min(j.totalSessions, j.doneSessions + step);
+      j.doneQA = Math.round(j.totalQA * (j.doneSessions / j.totalSessions));
+      if (j.doneSessions >= j.totalSessions) {
+        j.status = "done";
+        clearInterval(histTimer);
+      }
+      const apIt = S.apply?.items.find(x => x.kind === "history");
+      if (apIt) {
+        apIt.st = j.status === "done" ? "ok" : "bg";
+        apIt.note = historyApplyNote(j);
+      }
+      if (["apply", "app"].includes(S.stage)) render();
+    }, P.reduce ? 600 : 1200);
+  }
+  function historyApplyNote(j = S.historyJob) {
+    if (!j) return "已在守护进程后台启动异步归档";
+    if (j.status === "done") return `已归档 ${j.totalSessions} 个会话 · ${j.totalQA} 条问答（支持 ⌘K 搜索）`;
+    return `已归档 ${j.doneSessions} / ${j.totalSessions} 个会话 · 约需几分钟，无需在此等待`;
+  }
   const pIdx = () => ORDER.indexOf(P.progress);
   const tryAgent = () => appliedAgents().find(a => a.id === S.tryAgent) || appliedAgents()[0] || null;
   const recallAgent = () => { const t = tryAgent(); return appliedAgents().find(a => a !== t && a.id !== "trae_ide") || appliedAgents().find(a => a !== t) || t; };
@@ -281,6 +330,30 @@
         <div class="gr-ctrl"><button class="btn btn--sm" data-act="procSheet">选择…</button></div></div>`;
     }
     const over = S.over;
+    const hTargets = historyTargets();
+    const hJobRunning = S.historyJob?.status === "running";
+    let histRow;
+    if (!on) {
+      histRow = `<div class="gr is-dim is-click" data-act="toggleHistory" style="--i:${S.projects.length + 2}">
+        <div class="gr-ic tile">${I.clock}</div>
+        <div class="gr-main"><div class="gr-title">同时导入本机已有的历史对话<span class="badge">默认关闭</span></div>
+          <div class="gr-desc">先勾选要加入的项目 · 会话较多时约需几分钟，也可进入后在项目「管理」中按需导入</div></div>
+        <div class="gr-ctrl"><span class="switch"></span></div></div>`;
+    } else if (!hTargets.length && S.historyJob) {
+      histRow = `<div class="gr" style="--i:${S.projects.length + 2}">
+        <div class="gr-ic tile">${I.clock}</div>
+        <div class="gr-main"><div class="gr-title">本机历史对话导入</div>
+          <div class="gr-desc">${esc(historyApplyNote())}</div></div>
+        <div class="gr-ctrl">${hJobRunning ? `<span class="badge badge--accent"><span class="spinner" style="width:10px;height:10px;border-width:1.5px"></span>后台运行中</span>` : `<span class="gr-state"><span class="dot ok"></span>已归档</span>`}</div></div>`;
+    } else {
+      histRow = `<div class="entry" style="--i:${S.projects.length + 2}">
+        <div class="gr is-click" data-act="toggleHistory" tabindex="0" role="switch" aria-checked="${S.historyOn}">
+          <div class="gr-ic tile">${I.clock}</div>
+          <div class="gr-main"><div class="gr-title">同时导入所选项目的本机历史对话<span class="badge${S.historyOn ? " badge--warn" : ""}">${S.historyOn ? "约需几分钟 · 后台导入" : "默认关闭"}</span></div>
+            <div class="gr-desc">归档 Codex、TRAE CLI、Claude Code、pi、Antigravity 已有会话供全文搜索，不消耗模型额度</div></div>
+          <div class="gr-ctrl"><span class="switch${S.historyOn ? " on" : ""}"></span></div></div>
+        ${S.historyOn ? `<div class="hist-warn${fx("hist-warn")}" role="note">${I.clock}<div><b>历史会话较多时约需几分钟，将在后台导入</b>仅在本地归档会话原文并建立全文索引，不调用大模型。点「应用」后交给守护进程在后台处理，不会阻塞向导；也可保持关闭，稍后在项目「管理」中按需导入。</div></div>` : ""}</div>`;
+    }
     return `<div class="col">
       <h1 class="h1">${anyApplied ? "检查或补齐设置" : "确认一下，就可以开始"}</h1>
       <p class="lead">已经按这台 Mac 的情况填好建议。<b>只有项目需要你亲自勾选</b>——Memlane 不会读取你没选的目录。</p>
@@ -291,6 +364,7 @@
           <div class="gr gr-drop${over ? " is-over" : ""}" id="dropRow" style="--i:${S.projects.length + 1}"><div class="gr-ic">${over ? I.download : I.folderPlus}</div>
             <div class="gr-main"><div class="gr-title">${over ? "松开以添加文件夹" : "添加其他文件夹"}</div><div class="gr-desc">${over ? "一次一个，加入后可在项目「管理」中改名" : "或把文件夹拖到这里"}</div></div>
             <div class="gr-ctrl"><button class="btn btn--sm" data-act="pickFolder">选择…</button></div></div>
+          ${histRow}
         </div>
         <p class="note">${I.lock}<span>加入后，已连接的 Agent 默认可读写该项目的记忆；随时可在项目「管理」中改为只读或关闭。</span></p></section>
 
@@ -311,6 +385,9 @@
     p.agents.forEach(a => items.push({ id: "a-" + a.id, kind: "agent", ref: a.id, label: `连接 ${a.name}`, sub: `备份并写入 ${a.files.join(" · ")}` }));
     const nAgents = new Set([...S.applied.agents, ...p.agents.map(a => a.id)]).size;
     p.projects.forEach(pr => items.push({ id: "p-" + pr.id, kind: "project", ref: pr.id, label: `加入 ${pr.name}`, sub: `${pr.path} · 授权 ${nAgents} 个 Agent 读写` }));
+    if (p.history.length) {
+      items.push({ id: "history", kind: "history", refs: p.history.map(x => x.id), label: "导入所选项目的本机历史对话", sub: "转入守护进程后台异步归档并建立全文索引（零模型调用）" });
+    }
     if (p.proc) {
       items.push({ id: "verify", kind: "verify", label: `验证 ${procLabel()}`, sub: "发送一次测试请求，检查连通性与结构化输出" });
       items.push({ id: "enable", kind: "enable", label: "启用记忆提炼", sub: "之后采集的对话会在后台自动整理" });
@@ -341,8 +418,9 @@
       }
       if (it.kind === "project") { S.applied.projects.add(it.ref); S.projOn.delete(it.ref); it.st = "ok"; }
       if (it.kind === "enable") { S.applied.proc = { sig: procSig(), label: procLabel() }; it.st = "ok"; }
+      if (it.kind === "history") { startHistoryJob(it.refs); it.st = "bg"; it.note = historyApplyNote(); }
       ap.i++; render(); later(nextItem, 160);
-    }, it.kind === "agent" ? 620 : 420);
+    }, it.kind === "agent" ? 620 : it.kind === "history" ? 260 : 420);
   }
   function verifyItem(it) {
     const ap = S.apply;
@@ -390,17 +468,21 @@
   function pageApply() {
     const ap = S.apply;
     if (!ap) return `<div class="col narrow"><h1 class="h1">没有需要应用的改动</h1></div>`;
-    const okN = ap.items.filter(x => ["ok", "warn", "skip"].includes(x.st)).length;
+    const okN = ap.items.filter(x => ["ok", "warn", "skip", "bg"].includes(x.st)).length;
     const warnN = ap.items.filter(x => x.st === "warn").length;
+    const hasBg = ap.items.some(x => x.st === "bg");
     const title = ap.failed ? "提炼验证没有通过" : ap.done ? "设置好了" : "正在应用设置";
     const lead = ap.failed ? "其他设置已经生效，不受影响。换一种提炼方式或稍后再配都可以。"
-      : ap.done ? (warnN ? `有 ${warnN} 项需要你稍后顺手处理，不影响继续。` : "接下来花一分钟，亲眼看看它怎么工作。")
+      : ap.done ? (hasBg ? "历史对话正在守护进程后台导入（会话较多时约需几分钟），现在就可以直接继续。" : warnN ? `有 ${warnN} 项需要你稍后顺手处理，不影响继续。` : "接下来花一分钟，亲眼看看它怎么工作。")
       : "每一步都在本机完成，改动前自动备份原配置。";
     const row = (it, i) => {
       const f = fx(`ap-${it.id}-${it.st}`);
-      const st = it.st === "run" ? `<span class="st"><span class="spinner"></span></span>` : it.st === "ok" ? `<span class="st ok${f}">${I.check}</span>`
+      const st = it.st === "run" ? `<span class="st"><span class="spinner"></span></span>`
+        : it.st === "bg" ? `<span class="st bg${f}"><span class="spinner"></span></span>`
+        : it.st === "ok" ? `<span class="st ok${f}">${I.check}</span>`
         : it.st === "warn" ? `<span class="st warn${f}">${I.bang}</span>` : it.st === "fail" ? `<span class="st fail${f}">${I.x}</span>` : `<span class="st wait"></span>`;
-      const right = it.kind === "verify" && ["run", "fail"].includes(it.st) ? `<span class="t-sec" id="verifyT">${it.t.toFixed(1)} 秒</span>` : "";
+      const right = it.kind === "verify" && ["run", "fail"].includes(it.st) ? `<span class="t-sec" id="verifyT">${it.t.toFixed(1)} 秒</span>`
+        : it.st === "bg" ? `<span class="badge badge--accent">后台运行中</span>` : "";
       const desc = it.note ? `<div class="gr-desc${it.st === "warn" ? " warn" : ""}">${esc(it.note)}</div>` : `<div class="gr-desc${it.kind === "skill" || it.kind === "agent" ? " mono" : ""}">${esc(it.sub)}</div>`;
       const slow = it.kind === "verify" && it.st === "run" && it.t >= 15 ? `<div class="apply-slow">模型响应较慢，仍在等待结构化输出。<button class="btn btn--sm" data-act="stopVerify">停止验证</button></div>` : "";
       const err = it.err ? `<div class="apply-err${fx("err" + it.err)}" role="alert"><b>${it.err.startsWith("已停止") ? "已停止" : "验证未通过"}</b>${esc(it.err)}
@@ -535,11 +617,16 @@
       const guide = showGuide ? (ready
         ? `<div class="banner${fx("bn-ready")}">${I.check}<span class="txt"><b>第一条记忆已生成</b> · 换个 Agent 问「${esc(RECALL_Q)}」看看</span><button class="btn btn--sm" data-act="viewMemory">查看记忆</button><button class="btn btn--sm btn--ghost" data-act="hideGuide">收起</button></div>`
         : `<div class="banner${fx("bn-wait")}"><span class="dot run" style="margin:0 3px"></span><span class="txt"><b>正在等待 ${esc(a.name)} 的新会话</b> · 在 ${esc(pjs[0].name)} 里发一句约定试试</span><button class="btn btn--sm" data-go="try">回到试一下</button><button class="btn btn--sm btn--ghost" data-act="hideGuide">收起</button></div>`) : "";
-      const sessions = i >= 1 ? (i >= 7 ? 2 : 1) : 0;
+      const hj = S.historyJob;
+      const histBanner = hj && !hj.hidden ? (hj.status === "running"
+        ? `<div class="banner${fx("bn-hist")}"><span class="spinner" style="width:12px;height:12px;border-width:1.5px;margin:0 1px"></span><span class="txt"><b>后台正在异步导入历史对话</b> · 已归档 ${hj.doneSessions} / ${hj.totalSessions} 个会话（关掉窗口也会继续）</span><button class="btn btn--sm btn--ghost" data-act="hideHist">收起</button></div>`
+        : `<div class="banner${fx("bn-hist-done")}">${I.check}<span class="txt"><b>本机历史对话已归档完成</b> · 共 ${hj.totalSessions} 个会话（${hj.totalQA} 条问答），可用 ⌘K 全文检索</span><button class="btn btn--sm btn--ghost" data-act="hideHist">收起</button></div>`) : "";
+      const liveSessions = i >= 1 ? (i >= 7 ? 2 : 1) : 0;
+      const sessions = liveSessions + (hj ? hj.doneSessions : 0);
       const W = 52;
-      const heat = Array.from({ length: W * 7 }, (_, k) => `<i class="${k === W * 7 - 3 && sessions ? (ready ? "h2" : "h1") : ""}"></i>`).join("");
+      const heat = Array.from({ length: W * 7 }, (_, k) => `<i class="${k === W * 7 - 3 && liveSessions ? (ready ? "h2" : "h1") : ""}"></i>`).join("");
       main = `<div class="main-bar"><h2>总览</h2><span class="search-chip" id="searchChip">${I.search}搜索记忆与原始记录<span class="kbd-chip">⌘K</span></span></div>
-        <div class="main-body"><div class="main-col">${guide}
+        <div class="main-body"><div class="main-col">${guide}${histBanner}
           <div class="stats"><div class="stat"><span>项目</span><b>${pjs.length}</b></div><div class="stat"><span>项目记忆</span><b>${ready ? 1 : 0}</b></div>
             <div class="stat"><span>原始记录</span><b>${sessions}</b></div><div class="stat"><span>遗忘盒子</span><b>0</b></div></div>
           <div class="ov-sec"><h3>采集活动<span>近 52 周</span></h3><div class="heat" aria-hidden="true">${heat}</div></div>
@@ -592,6 +679,7 @@
       const parts = [];
       if (p.agents.length) parts.push(`连接 ${p.agents.length} 个 Agent`);
       if (p.projects.length) parts.push(`加入 ${p.projects.length} 个项目`);
+      if (p.history.length) parts.push("后台异步导入历史对话");
       if (p.proc) parts.push(`用 ${procLabel()} 提炼`);
       const noProj = !S.projOn.size && !S.applied.projects.size;
       hint = parts.length ? `将${parts.join("，")}${noProj ? " · 未选项目时不会采集任何对话" : ""}` : (S.applied.agents.size || S.applied.projects.size ? "没有新的改动" : "选择项目或打开 Agent 后即可应用");
@@ -600,10 +688,11 @@
         : `<button class="btn btn--primary" disabled>应用</button>`;
     } else if (st === "apply") {
       const ap = S.apply;
+      const hasBg = ap?.items.some(x => x.st === "bg");
       left = `<button class="btn btn--ghost" data-go="review" ${ap?.running ? "disabled" : ""}>返回修改</button>`;
       if (ap?.running) { const cur = ap.items[ap.i]; hint = `<span class="spinner"></span>正在${esc(cur?.label || "应用")}…`; right = `<button class="btn btn--primary" disabled>正在应用…</button>`; }
       else if (ap?.failed) { hint = "其他设置已生效"; right = `<button class="btn" data-act="skipVerify">稍后再配，继续</button><button class="btn btn--primary" data-act="retryVerify">重试验证 <span class="kbd">↵</span></button>`; }
-      else { hint = "原配置已备份到 " + BACKUP_DIR; right = `<button class="btn btn--primary" data-go="try">下一步：试一下 <span class="kbd">↵</span></button>`; }
+      else { hint = hasBg ? "历史对话正在后台导入，不影响现在试用或关窗" : "原配置已备份到 " + BACKUP_DIR; right = `<button class="btn btn--primary" data-go="try">下一步：试一下 <span class="kbd">↵</span></button>`; }
     } else if (st === "try") {
       const i = pIdx();
       left = "";
@@ -765,6 +854,16 @@
       case "redetect": toast("已重新检测本机 Agent", false); break;
       case "pickFolder": toast("（原型）已打开系统文件夹选择器", false); later(() => addFolder(nextPick()), 600); break;
       case "filesSheet": openSheet("files"); break;
+      case "toggleHistory": {
+        const hasSelectedProj = S.projOn.size > 0 || S.applied.projects.size > 0;
+        if (!hasSelectedProj) { toast("请先在上方勾选至少一个要加入的项目", false); break; }
+        S.historyOn = !S.historyOn;
+        P.history = S.historyOn ? "on" : "off";
+        if ($("#pHistory")) $("#pHistory").value = P.history;
+        render();
+        break;
+      }
+      case "hideHist": if (S.historyJob) { S.historyJob.hidden = true; render(); } break;
       case "procSheet": openSheet("proc", { fromApply: S.stage === "apply" }); break;
       case "closeSheet": closeSheet(); break;
       case "dadv": S.sheet.draft.adv = !S.sheet.draft.adv; renderLayer(); break;
@@ -857,27 +956,32 @@
     const q = new URLSearchParams();
     if (P.theme !== "light") q.set("theme", P.theme);
     if (S.stage !== "scan") q.set("stage", S.stage);
-    for (const [k, d] of [["engine", "ready"], ["hosts", "some"], ["cli", "yes"], ["verify", "pass"], ["discover", "some"], ["progress", "waiting"]]) if (P[k] !== d) q.set(k, P[k]);
+    for (const [k, d] of [["engine", "ready"], ["hosts", "some"], ["cli", "yes"], ["verify", "pass"], ["discover", "some"], ["history", "off"], ["progress", "waiting"]]) if (P[k] !== d) q.set(k, P[k]);
     if (P.reduce) q.set("reduce", "1");
     const s = q.toString();
     history.replaceState(null, "", s ? `?${s}` : location.pathname);
   }
   // 直达某一阶段时，按「之前阶段已按建议完成」预置状态
   function reset(stage = "scan") {
-    clearTimers(); clearInterval(playTimer);
+    clearTimers(); clearInterval(playTimer); clearInterval(histTimer);
     S = fresh(); lastKey = null; seen = new Set();
     seedProjects();
     if (stage === "scan") { render(); bootEngine(); return; }
     S.engine = P.engine === "fail" ? "fail" : "ready"; S.scanned = 4; applyDefaults();
-    if (stage === "review") return go("review");
+    if (stage === "review") {
+      if (P.history === "on" && S.projects.length) S.projOn.add(S.projects[0].id);
+      return go("review");
+    }
     S.projects.slice(0, 2).forEach(p => S.projOn.add(p.id));
     if (!S.projects.length) { S.projects.push({ id: "m-memlane", name: "memlane", path: "~/work/memlane", agent: null }); S.projOn.add("m-memlane"); }
     if (stage === "apply") return runApply();
     // try / app：直接视为已应用完成
     detected().forEach(a => { S.applied.agents.add(a.id); S.agentsOn.delete(a.id); });
-    [...S.projOn].forEach(id => S.applied.projects.add(id)); S.projOn.clear();
+    const joinedIDs = [...S.projOn];
+    joinedIDs.forEach(id => S.applied.projects.add(id)); S.projOn.clear();
     if (S.applied.agents.size) S.applied.skill = true;
     if (S.proc.mode) S.applied.proc = { sig: procSig(), label: procLabel() };
+    if (P.history === "on" && joinedIDs.length) startHistoryJob(joinedIDs);
     if (stage === "app") S.coach = 0;
     go(stage);
   }
@@ -890,6 +994,7 @@
   P.cli = pick("cli", ["yes", "none"], "yes");
   P.verify = pick("verify", ["pass", "slow", "fail"], "pass");
   P.discover = pick("discover", ["some", "none"], "some");
+  P.history = pick("history", ["off", "on"], "off");
   P.progress = pick("progress", [...$("#pProgress").options].map(o => o.value), "waiting");
   P.reduce = params.get("reduce") === "1" || (!params.has("reduce") && matchMedia("(prefers-reduced-motion: reduce)").matches);
 
@@ -900,11 +1005,20 @@
   bind("#pCli", "cli", () => reset(S.stage === "scan" ? "scan" : "review"));
   bind("#pVerify", "verify", () => syncURL());
   bind("#pDiscover", "discover", () => reset(S.stage === "scan" ? "scan" : "review"));
+  bind("#pHistory", "history", () => {
+    if (S.stage === "review") {
+      if (P.history === "on" && !S.projOn.size && !S.applied.projects.size && S.projects.length) S.projOn.add(S.projects[0].id);
+      S.historyOn = P.history === "on";
+      render();
+    } else {
+      reset(S.stage);
+    }
+  });
   bind("#pProgress", "progress", () => { clearInterval(playTimer); render(); });
   $("#pReduce").checked = P.reduce;
   $("#pReduce").onchange = ev => { P.reduce = ev.target.checked; applyProto(); syncURL(); };
   $("#pStage").onchange = ev => reset(ev.target.value);
-  $("#pReset").onclick = () => { P.progress = "waiting"; $("#pProgress").value = "waiting"; reset("scan"); };
+  $("#pReset").onclick = () => { P.progress = "waiting"; $("#pProgress").value = "waiting"; P.history = "off"; $("#pHistory").value = "off"; reset("scan"); };
   $("#pDrag").onclick = simulateDrag;
   $("#pPlay").onclick = play;
   window.addEventListener("resize", fit);

@@ -137,12 +137,12 @@ type CodexConnection struct {
 type AccessDirectory struct {
 	ToolEvidence    ToolEvidenceSettings `json:"tool_evidence"`
 	Revision        int64                `json:"revision"`
-	Defaults        ProjectPolicy     `json:"defaults"`
-	Agents          []AccessAgent     `json:"agents"`
-	Projects        []AccessProject   `json:"projects"`
-	Common          *AccessProject    `json:"common"`
-	Bindings        []ProjectBinding  `json:"bindings"`
-	CodexConnection *CodexConnection  `json:"codex_connection"`
+	Defaults        ProjectPolicy        `json:"defaults"`
+	Agents          []AccessAgent        `json:"agents"`
+	Projects        []AccessProject      `json:"projects"`
+	Common          *AccessProject       `json:"common"`
+	Bindings        []ProjectBinding     `json:"bindings"`
+	CodexConnection *CodexConnection     `json:"codex_connection"`
 }
 type ProjectControlClient struct {
 	Config ProjectControlConfig
@@ -245,6 +245,7 @@ func (a *Controller) ApplyAccessDirectory(directory AccessDirectory) {
 	for id, st := range a.access.HistoryImports {
 		if st == nil || !directoryHasExactProject(directory.Projects, id, st.DatasetID) {
 			if st != nil {
+				st.stopPoll()
 				st.RequestSeq++
 			}
 			delete(a.access.HistoryImports, id)
@@ -377,6 +378,7 @@ func (a *Controller) CommonAccessLabel() string {
 	}
 	return fmt.Sprintf("Agent 权限 · %d/%d 只读", readable, len(dir.Agents))
 }
+
 // AgentDisplayName 是 AgentLabel 的历史入口，保留给既有调用方；新代码请直接用 AgentLabel / AccessAgentLabel。
 func AgentDisplayName(name string) string { return AgentLabel(name) }
 func accessTierDesc(access string) string {

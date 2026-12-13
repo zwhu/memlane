@@ -178,6 +178,11 @@ button:focus-visible, [tabindex]:focus-visible, select:focus-visible, input:focu
 
 /* ---------- ② 确认 ---------- */
 .proc-row .gr-title { font-weight: 500; }
+.hist-warn { margin: -2px var(--s4) var(--s3) calc(var(--s4) + 24px + var(--s3)); padding: var(--s2) var(--s3); border-radius: var(--radius); background: color-mix(in srgb, var(--warning) 11%, transparent); border: 1px solid color-mix(in srgb, var(--warning) 26%, transparent); font-size: var(--fs-footnote); line-height: 1.55; color: var(--text-2); display: flex; gap: var(--s2); align-items: flex-start; }
+.hist-warn.fx { animation: rowIn var(--dur-snappy) var(--ease-snappy) both; }
+.hist-warn svg { width: 14px; height: 14px; flex: none; margin-top: 2px; color: var(--warning); }
+.hist-warn b { display: block; color: var(--warning); font-weight: 600; margin-bottom: 1px; }
+.st.bg { background: var(--accent-soft); color: var(--accent); }
 
 /* ---------- ③ 应用 ---------- */
 .apply-head { display: flex; align-items: center; gap: var(--s3); }

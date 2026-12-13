@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -25,8 +26,8 @@ import (
 )
 
 type Config struct {
-	Store             *domain.Store
-	Engine            engine.MemoryEngine
+	Store                   *domain.Store
+	Engine                  engine.MemoryEngine
 	Models                  engine.ModelController
 	CompletionHandler       http.Handler
 	MCPHandler              http.Handler
@@ -102,6 +103,12 @@ type Server struct {
 	historyImportMu      sync.Mutex
 	historyImportStateMu sync.Mutex
 	activeHistoryRun     *wire.HistoryImportRunSummary
+	historyBgMu          sync.Mutex
+	historyBgStopping    bool
+	historyBgCtx         context.Context
+	historyBgCancel      context.CancelFunc
+	historyBgWG          sync.WaitGroup
+	historyBgActive      atomic.Int32
 }
 
 // agentHookErrorRecord holds only identifiers and fixed reason codes.
@@ -250,6 +257,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}); ok {
 		setter.SetAuthenticator(auth)
 	}
+	historyBgCtx, historyBgCancel := context.WithCancel(context.Background())
 	s := &Server{
 		store:             store,
 		cfg:               cfg,
@@ -258,6 +266,8 @@ func NewServer(cfg Config) (*Server, error) {
 		since:             time.Now(),
 		activeValidations: make(map[string]*activeValidation),
 		events:            newEventBus(),
+		historyBgCtx:      historyBgCtx,
+		historyBgCancel:   historyBgCancel,
 	}
 	s.inbox = &InboxWorker{cfg: cfg, store: store, wake: make(chan struct{}, cfg.InboxWorkers), server: s}
 	if _, err := s.ensureDefaultCommon(context.Background()); err != nil {
@@ -558,13 +568,56 @@ func (s *Server) ListenAndServeLoopback(ctx context.Context, addr string) error 
 	return s.shutdown(stopCtx, l)
 }
 
+func (s *Server) tryStartBackgroundHistoryImport() (context.Context, bool) {
+	s.historyBgMu.Lock()
+	defer s.historyBgMu.Unlock()
+	if s.historyBgStopping || (s.historyBgCtx != nil && s.historyBgCtx.Err() != nil) {
+		return nil, false
+	}
+	s.historyBgActive.Add(1)
+	s.historyBgWG.Add(1)
+	if s.historyBgCtx == nil {
+		return context.Background(), true
+	}
+	return s.historyBgCtx, true
+}
+
+func (s *Server) stopBackgroundHistoryImports(ctx context.Context) error {
+	s.historyBgMu.Lock()
+	s.historyBgStopping = true
+	if s.historyBgCancel != nil {
+		s.historyBgCancel()
+	}
+	active := s.historyBgActive.Load()
+	s.historyBgMu.Unlock()
+	if active == 0 {
+		s.historyBgWG.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		s.historyBgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return errors.Join(ErrWorkersStillActive, ctx.Err())
+	}
+}
+
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	l := s.listener
 	s.mu.Unlock()
 	if l == nil {
 		s.events.Close()
-		return errors.Join(waitActiveValidations(ctx, s.beginValidationShutdown()), s.inbox.Stop(ctx))
+		return errors.Join(
+			waitActiveValidations(ctx, s.beginValidationShutdown()),
+			s.stopBackgroundHistoryImports(ctx),
+			s.inbox.Stop(ctx),
+		)
 	}
 	return s.shutdown(ctx, l)
 }
@@ -580,27 +633,34 @@ func (s *Server) shutdown(ctx context.Context, l *loopback) error {
 	}
 	s.events.Close()
 	active := s.beginValidationShutdown()
+	s.historyBgMu.Lock()
+	s.historyBgStopping = true
+	if s.historyBgCancel != nil {
+		s.historyBgCancel()
+	}
+	s.historyBgMu.Unlock()
 	httpErr := l.http.Shutdown(ctx)
 	valErr := waitActiveValidations(ctx, active)
+	histErr := s.stopBackgroundHistoryImports(ctx)
 	inboxErr := s.inbox.Stop(ctx)
 	l.cancel()
 	if l.anchorDone != nil {
 		select {
 		case <-l.anchorDone:
 		case <-ctx.Done():
-			return errors.Join(ctx.Err(), httpErr, inboxErr, valErr)
+			return errors.Join(ctx.Err(), httpErr, inboxErr, valErr, histErr)
 		}
 	}
 	if httpErr != nil || inboxErr != nil {
-		return errors.Join(httpErr, inboxErr, valErr)
+		return errors.Join(httpErr, inboxErr, valErr, histErr)
 	}
 	select {
 	case <-l.done:
 	case <-ctx.Done():
-		return errors.Join(ctx.Err(), valErr)
+		return errors.Join(ctx.Err(), valErr, histErr)
 	}
 	s.mu.Lock()
 	s.listener = nil
 	s.mu.Unlock()
-	return errors.Join(l.err, valErr)
+	return errors.Join(l.err, valErr, histErr)
 }

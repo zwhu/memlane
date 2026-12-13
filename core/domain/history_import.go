@@ -96,38 +96,54 @@ type HistorySourceErrorSummary struct {
 	Count     int    `json:"count"`
 }
 
+// HistoryImportProjectSummary persists per-project totals inside a batch import run receipt.
+type HistoryImportProjectSummary struct {
+	ProjectID          string `json:"project_id"`
+	ProjectName        string `json:"project_name"`
+	DatasetID          string `json:"dataset_id"`
+	FilesScanned       int    `json:"files_scanned"`
+	FilesUnchanged     int    `json:"files_unchanged"`
+	SessionsTouched    int    `json:"sessions_touched"`
+	ImportedQACount    int    `json:"imported_qa_count"`
+	ImportedTraceCount int    `json:"imported_trace_count"`
+	DedupSkippedCount  int    `json:"dedup_skipped_count"`
+	FilteredCount      int    `json:"filtered_count"`
+}
+
 // HistoryImportRun persists batch/run execution receipts in ops_records (kind='legacy_history').
 type HistoryImportRun struct {
-	RunID                   string                      `json:"run_id"`
-	ScopeID                 string                      `json:"scope_id,omitempty"`
-	ProjectID               string                      `json:"project_id,omitempty"`
-	Trigger                 string                      `json:"trigger,omitempty"`
-	RequestedProjectID      string                      `json:"requested_project_id,omitempty"`
-	RequestedAgentKinds     []string                    `json:"requested_agent_kinds,omitempty"`
-	IncludeToolTraces       bool                        `json:"include_tool_traces,omitempty"`
-	DiscoverWorkspaces      bool                        `json:"discover_workspaces,omitempty"`
-	Status                  string                      `json:"status"`
-	Phase                   string                      `json:"phase,omitempty"`
-	ErrorCode               string                      `json:"error_code,omitempty"`
-	AttemptCount            int                         `json:"attempt_count"`
-	StartedAt               string                      `json:"started_at,omitempty"`
-	FinishedAt              string                      `json:"finished_at,omitempty"`
-	FilesScanned            int                         `json:"files_scanned"`
-	FilesUnchanged          int                         `json:"files_unchanged"`
-	SessionsTouched         int                         `json:"sessions_touched"`
-	ImportedQACount         int                         `json:"imported_qa_count"`
-	ImportedTraceCount      int                         `json:"imported_trace_count"`
-	DedupSkippedCount       int                         `json:"dedup_skipped_count"`
-	FilteredCount           int                         `json:"filtered_count"`
-	MalformedCount          int                         `json:"malformed_count"`
-	UnmatchedWorkspaceCount int                         `json:"unmatched_workspace_count"`
-	DiscoveredRecordedCount int                         `json:"discovered_recorded_count"`
-	FailedSourceCount       int                         `json:"failed_source_count"`
-	TouchedProjectIDs       []string                    `json:"touched_project_ids,omitempty"`
-	TouchedDatasetIDs       []string                    `json:"touched_dataset_ids,omitempty"`
-	SourceErrors            []HistorySourceErrorSummary `json:"source_errors,omitempty"`
-	CreatedAt               string                      `json:"created_at,omitempty"`
-	UpdatedAt               string                      `json:"updated_at,omitempty"`
+	RunID                   string                        `json:"run_id"`
+	ScopeID                 string                        `json:"scope_id,omitempty"`
+	ProjectID               string                        `json:"project_id,omitempty"`
+	Trigger                 string                        `json:"trigger,omitempty"`
+	RequestedProjectID      string                        `json:"requested_project_id,omitempty"`
+	RequestedProjectIDs     []string                      `json:"requested_project_ids,omitempty"`
+	RequestedAgentKinds     []string                      `json:"requested_agent_kinds,omitempty"`
+	IncludeToolTraces       bool                          `json:"include_tool_traces,omitempty"`
+	DiscoverWorkspaces      bool                          `json:"discover_workspaces,omitempty"`
+	Status                  string                        `json:"status"`
+	Phase                   string                        `json:"phase,omitempty"`
+	ErrorCode               string                        `json:"error_code,omitempty"`
+	AttemptCount            int                           `json:"attempt_count"`
+	StartedAt               string                        `json:"started_at,omitempty"`
+	FinishedAt              string                        `json:"finished_at,omitempty"`
+	FilesScanned            int                           `json:"files_scanned"`
+	FilesUnchanged          int                           `json:"files_unchanged"`
+	SessionsTouched         int                           `json:"sessions_touched"`
+	ImportedQACount         int                           `json:"imported_qa_count"`
+	ImportedTraceCount      int                           `json:"imported_trace_count"`
+	DedupSkippedCount       int                           `json:"dedup_skipped_count"`
+	FilteredCount           int                           `json:"filtered_count"`
+	MalformedCount          int                           `json:"malformed_count"`
+	UnmatchedWorkspaceCount int                           `json:"unmatched_workspace_count"`
+	DiscoveredRecordedCount int                           `json:"discovered_recorded_count"`
+	FailedSourceCount       int                           `json:"failed_source_count"`
+	TouchedProjectIDs       []string                      `json:"touched_project_ids,omitempty"`
+	TouchedDatasetIDs       []string                      `json:"touched_dataset_ids,omitempty"`
+	Projects                []HistoryImportProjectSummary `json:"projects,omitempty"`
+	SourceErrors            []HistorySourceErrorSummary   `json:"source_errors,omitempty"`
+	CreatedAt               string                        `json:"created_at,omitempty"`
+	UpdatedAt               string                        `json:"updated_at,omitempty"`
 }
 
 // HistoryTurnInput describes one parsed historical user/assistant Q&A turn.
@@ -443,31 +459,33 @@ func (s *UnifiedStore) UpsertHistoryWatermark(ctx context.Context, wm HistorySou
 }
 
 type historyRunPayload struct {
-	RecordType              string                      `json:"record_type"`
-	RunID                   string                      `json:"run_id"`
-	ProjectID               string                      `json:"project_id,omitempty"`
-	Trigger                 string                      `json:"trigger,omitempty"`
-	RequestedProjectID      string                      `json:"requested_project_id,omitempty"`
-	RequestedAgentKinds     []string                    `json:"requested_agent_kinds,omitempty"`
-	IncludeToolTraces       bool                        `json:"include_tool_traces,omitempty"`
-	DiscoverWorkspaces      bool                        `json:"discover_workspaces,omitempty"`
-	Phase                   string                      `json:"phase,omitempty"`
-	StartedAt               string                      `json:"started_at,omitempty"`
-	FinishedAt              string                      `json:"finished_at,omitempty"`
-	FilesScanned            int                         `json:"files_scanned"`
-	FilesUnchanged          int                         `json:"files_unchanged"`
-	SessionsTouched         int                         `json:"sessions_touched"`
-	ImportedQACount         int                         `json:"imported_qa_count"`
-	ImportedTraceCount      int                         `json:"imported_trace_count"`
-	DedupSkippedCount       int                         `json:"dedup_skipped_count"`
-	FilteredCount           int                         `json:"filtered_count"`
-	MalformedCount          int                         `json:"malformed_count"`
-	UnmatchedWorkspaceCount int                         `json:"unmatched_workspace_count"`
-	DiscoveredRecordedCount int                         `json:"discovered_recorded_count"`
-	FailedSourceCount       int                         `json:"failed_source_count"`
-	TouchedProjectIDs       []string                    `json:"touched_project_ids,omitempty"`
-	TouchedDatasetIDs       []string                    `json:"touched_dataset_ids,omitempty"`
-	SourceErrors            []HistorySourceErrorSummary `json:"source_errors,omitempty"`
+	RecordType              string                        `json:"record_type"`
+	RunID                   string                        `json:"run_id"`
+	ProjectID               string                        `json:"project_id,omitempty"`
+	Trigger                 string                        `json:"trigger,omitempty"`
+	RequestedProjectID      string                        `json:"requested_project_id,omitempty"`
+	RequestedProjectIDs     []string                      `json:"requested_project_ids,omitempty"`
+	RequestedAgentKinds     []string                      `json:"requested_agent_kinds,omitempty"`
+	IncludeToolTraces       bool                          `json:"include_tool_traces,omitempty"`
+	DiscoverWorkspaces      bool                          `json:"discover_workspaces,omitempty"`
+	Phase                   string                        `json:"phase,omitempty"`
+	StartedAt               string                        `json:"started_at,omitempty"`
+	FinishedAt              string                        `json:"finished_at,omitempty"`
+	FilesScanned            int                           `json:"files_scanned"`
+	FilesUnchanged          int                           `json:"files_unchanged"`
+	SessionsTouched         int                           `json:"sessions_touched"`
+	ImportedQACount         int                           `json:"imported_qa_count"`
+	ImportedTraceCount      int                           `json:"imported_trace_count"`
+	DedupSkippedCount       int                           `json:"dedup_skipped_count"`
+	FilteredCount           int                           `json:"filtered_count"`
+	MalformedCount          int                           `json:"malformed_count"`
+	UnmatchedWorkspaceCount int                           `json:"unmatched_workspace_count"`
+	DiscoveredRecordedCount int                           `json:"discovered_recorded_count"`
+	FailedSourceCount       int                           `json:"failed_source_count"`
+	TouchedProjectIDs       []string                      `json:"touched_project_ids,omitempty"`
+	TouchedDatasetIDs       []string                      `json:"touched_dataset_ids,omitempty"`
+	Projects                []HistoryImportProjectSummary `json:"projects,omitempty"`
+	SourceErrors            []HistorySourceErrorSummary   `json:"source_errors,omitempty"`
 }
 
 const historyRunSelectCols = `scope_id,ref_id,status,error_code,attempt_count,payload_json,created_at,updated_at`
@@ -485,6 +503,7 @@ func scanHistoryImportRun(row scanner) (run HistoryImportRun, err error) {
 	run.ProjectID = p.ProjectID
 	run.Trigger = p.Trigger
 	run.RequestedProjectID = p.RequestedProjectID
+	run.RequestedProjectIDs = p.RequestedProjectIDs
 	run.RequestedAgentKinds = p.RequestedAgentKinds
 	run.IncludeToolTraces = p.IncludeToolTraces
 	run.DiscoverWorkspaces = p.DiscoverWorkspaces
@@ -504,6 +523,7 @@ func scanHistoryImportRun(row scanner) (run HistoryImportRun, err error) {
 	run.FailedSourceCount = p.FailedSourceCount
 	run.TouchedProjectIDs = p.TouchedProjectIDs
 	run.TouchedDatasetIDs = p.TouchedDatasetIDs
+	run.Projects = p.Projects
 	run.SourceErrors = p.SourceErrors
 	return run, nil
 }
@@ -526,6 +546,7 @@ func (s *UnifiedStore) SaveHistoryImportRun(ctx context.Context, run HistoryImpo
 			ProjectID:               strings.TrimSpace(run.ProjectID),
 			Trigger:                 strings.TrimSpace(run.Trigger),
 			RequestedProjectID:      strings.TrimSpace(run.RequestedProjectID),
+			RequestedProjectIDs:     run.RequestedProjectIDs,
 			RequestedAgentKinds:     run.RequestedAgentKinds,
 			IncludeToolTraces:       run.IncludeToolTraces,
 			DiscoverWorkspaces:      run.DiscoverWorkspaces,
@@ -545,6 +566,7 @@ func (s *UnifiedStore) SaveHistoryImportRun(ctx context.Context, run HistoryImpo
 			FailedSourceCount:       run.FailedSourceCount,
 			TouchedProjectIDs:       run.TouchedProjectIDs,
 			TouchedDatasetIDs:       run.TouchedDatasetIDs,
+			Projects:                run.Projects,
 			SourceErrors:            run.SourceErrors,
 		}
 		rawPayload, err := json.Marshal(payload)
@@ -586,7 +608,8 @@ func (s *UnifiedStore) GetHistoryImportRun(ctx context.Context, runID string) (H
 
 // LatestHistoryImportRuns lists recent import run receipts ordered by newest first.
 // When filterScopeOrProject is non-empty, runs matching scope_id, project_id,
-// requested_project_id, or touched_project_ids / touched_dataset_ids are returned.
+// requested_project_id, requested_project_ids, touched_project_ids, touched_dataset_ids,
+// or projects[*].dataset_id/project_id are returned.
 func (s *UnifiedStore) LatestHistoryImportRuns(ctx context.Context, filterScopeOrProject string, limit int) ([]HistoryImportRun, error) {
 	filter := strings.TrimSpace(filterScopeOrProject)
 	return queryList(ctx, s.Reader(), scanHistoryImportRun,
@@ -595,13 +618,41 @@ func (s *UnifiedStore) LatestHistoryImportRuns(ctx context.Context, filterScopeO
 		   AND (?='' OR scope_id=?
 		        OR coalesce(json_extract(payload_json,'$.project_id'),'')=?
 		        OR coalesce(json_extract(payload_json,'$.requested_project_id'),'')=?
+		        OR (json_type(payload_json,'$.requested_project_ids')='array'
+		            AND EXISTS(SELECT 1 FROM json_each(payload_json,'$.requested_project_ids') WHERE value=?))
 		        OR (json_type(payload_json,'$.touched_project_ids')='array'
 		            AND EXISTS(SELECT 1 FROM json_each(payload_json,'$.touched_project_ids') WHERE value=?))
 		        OR (json_type(payload_json,'$.touched_dataset_ids')='array'
-		            AND EXISTS(SELECT 1 FROM json_each(payload_json,'$.touched_dataset_ids') WHERE value=?)))
+		            AND EXISTS(SELECT 1 FROM json_each(payload_json,'$.touched_dataset_ids') WHERE value=?))
+		        OR (json_type(payload_json,'$.projects')='array'
+		            AND EXISTS(SELECT 1 FROM json_each(payload_json,'$.projects')
+		                       WHERE json_extract(value,'$.dataset_id')=? OR json_extract(value,'$.project_id')=?)))
 		 ORDER BY created_at DESC, id DESC LIMIT ?`,
 		OpsKindLegacyHistory, historySubjectRunPrefix,
-		filter, filter, filter, filter, filter, filter, pageLimit(limit))
+		filter, filter, filter, filter, filter, filter, filter, filter, filter, pageLimit(limit))
+}
+
+// LatestHistoryImportRunsForDataset lists recent import run receipts strictly scoped
+// to the immutable datasetID (matching single-project scope_id, touched_dataset_ids,
+// or multi-project run.projects[*].dataset_id so recreated projects with a new dataset_id
+// never inherit stale runs while zero-new projects in a multi-project run still match).
+func (s *UnifiedStore) LatestHistoryImportRunsForDataset(ctx context.Context, datasetID string, limit int) ([]HistoryImportRun, error) {
+	ds := strings.TrimSpace(datasetID)
+	if ds == "" {
+		return s.LatestHistoryImportRuns(ctx, "", limit)
+	}
+	return queryList(ctx, s.Reader(), scanHistoryImportRun,
+		`SELECT `+historyRunSelectCols+` FROM ops_records
+		 WHERE kind=? AND subject_id=?
+		   AND (scope_id=?
+		        OR (scope_id='global' AND json_type(payload_json,'$.touched_dataset_ids')='array'
+		            AND EXISTS(SELECT 1 FROM json_each(payload_json,'$.touched_dataset_ids') WHERE value=?))
+		        OR (scope_id='global' AND json_type(payload_json,'$.projects')='array'
+		            AND EXISTS(SELECT 1 FROM json_each(payload_json,'$.projects')
+		                       WHERE json_extract(value,'$.dataset_id')=?)))
+		 ORDER BY created_at DESC, id DESC LIMIT ?`,
+		OpsKindLegacyHistory, historySubjectRunPrefix,
+		ds, ds, ds, pageLimit(limit))
 }
 
 // RecoverStaleHistoryImports transitions orphaned 'running' historical import

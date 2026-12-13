@@ -219,6 +219,7 @@ func (a *Controller) ClearProjectQueues(dataset string) {
 			continue
 		}
 		if dataset == "" || api.SameDataset(st.DatasetID, dataset) {
+			st.stopPoll()
 			st.RequestSeq++
 			delete(a.access.HistoryImports, id)
 		}

@@ -231,7 +231,7 @@ func (s *Server) scanHostWorkspaceHistory(ctx context.Context, extraProfiles map
 			return nil
 		}
 		switch kind {
-		case agents.HostCodex, agents.HostClaudeCode, agents.HostPi:
+		case agents.HostCodex, agents.HostTraeX, agents.HostClaudeCode, agents.HostPi, agents.HostAntigravity:
 			override := opts.RuntimeOverrides[kind]
 			if override.ProfileDir == "" {
 				override.ProfileDir = agents.DefaultProfileDir(kind, opts)

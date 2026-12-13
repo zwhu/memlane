@@ -33,18 +33,19 @@ var (
 	ErrInvalidSource    = errors.New("invalid historical transcript source")
 )
 
-// SupportedKinds returns the deterministic v1 plain-JSONL local agent kinds
-// in canonical discovery order.
+// SupportedKinds returns the deterministic local agent kinds supported by
+// historical import in canonical discovery order.
 func SupportedKinds() []AgentKind {
 	return []AgentKind{
 		agents.HostCodex,
+		agents.HostTraeX,
 		agents.HostClaudeCode,
 		agents.HostPi,
 		agents.HostAntigravity,
 	}
 }
 
-// IsSupportedKind reports whether kind is supported by v1 historical import.
+// IsSupportedKind reports whether kind is supported by historical import.
 func IsSupportedKind(kind AgentKind) bool {
 	return slices.Contains(SupportedKinds(), NormalizeAgentKind(kind))
 }
@@ -53,6 +54,8 @@ func IsSupportedKind(kind AgentKind) bool {
 func NormalizeAgentKind(raw string) AgentKind {
 	cleaned := strings.ToLower(strings.TrimSpace(raw))
 	switch cleaned {
+	case "trae-cli", "traecli":
+		return agents.HostTraeX
 	case "claude-code":
 		return agents.HostClaudeCode
 	case "agy":

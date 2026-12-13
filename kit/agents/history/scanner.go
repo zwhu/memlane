@@ -84,7 +84,9 @@ func ScanSources(ctx context.Context, opts ScanOptions) ([]SourceFile, error) {
 			)
 			switch kind {
 			case agents.HostCodex:
-				found, err = scanCodexProfile(ctx, profile, opts.IncludeSubagent, wsCheck, &seenFiles)
+				found, err = scanCodexProfile(ctx, agents.HostCodex, profile, opts.IncludeSubagent, wsCheck, &seenFiles)
+			case agents.HostTraeX:
+				found, err = scanCodexProfile(ctx, agents.HostTraeX, profile, opts.IncludeSubagent, wsCheck, &seenFiles)
 			case agents.HostClaudeCode:
 				found, err = scanClaudeProfile(ctx, profile, opts.IncludeSubagent, wsCheck, &seenFiles)
 			case agents.HostPi:
@@ -144,6 +146,21 @@ func collectCandidateProfiles(kind AgentKind, disc agents.DiscoveryOptions, extr
 		if NormalizeAgentKind(k) == kind {
 			raw = append(raw, list...)
 		}
+	}
+	if kind == agents.HostTraeX {
+		var expanded []string
+		for _, candidate := range raw {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" {
+				continue
+			}
+			cleaned := filepath.Clean(trimmed)
+			expanded = append(expanded, cleaned)
+			if filepath.Base(cleaned) != "cli" {
+				expanded = append(expanded, filepath.Join(cleaned, "cli"))
+			}
+		}
+		raw = expanded
 	}
 
 	var (

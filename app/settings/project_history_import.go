@@ -14,18 +14,36 @@ import (
 )
 
 // ProjectHistoryImportState tracks explicit two-step historical transcript scan
-// and archive-only import state for one project in the Project「管理」tab.
+// and daemon-managed asynchronous archive-only import state for one project in the Project「管理」tab.
 type ProjectHistoryImportState struct {
-	ProjectID    string
-	DatasetID    string
-	RequestSeq   uint64
-	Scanning     bool
-	Importing    bool
-	ScanDone     bool
-	Preview      *wire.HistoryImportProjectPreview
-	LastRun      *wire.HistoryImportRunSummary
-	LastImported *wire.HistoryImportProjectResult
-	Error        string
+	ProjectID     string
+	DatasetID     string
+	RequestSeq    uint64
+	Scanning      bool
+	Importing     bool
+	ScanDone      bool
+	StatusChecked bool
+	Preview       *wire.HistoryImportProjectPreview
+	ActiveRun     *wire.HistoryImportRunSummary
+	LastRun       *wire.HistoryImportRunSummary
+	LastImported  *wire.HistoryImportProjectResult
+	Error         string
+
+	pollTimer    *time.Timer
+	pollGen      uint64
+	pollInFlight bool
+}
+
+func (st *ProjectHistoryImportState) stopPoll() {
+	if st == nil {
+		return
+	}
+	st.pollGen++
+	if st.pollTimer != nil {
+		st.pollTimer.Stop()
+		st.pollTimer = nil
+	}
+	st.pollInFlight = false
 }
 
 func (a *Controller) projectHistoryImportState(p AccessProject) *ProjectHistoryImportState {
@@ -34,6 +52,9 @@ func (a *Controller) projectHistoryImportState(p AccessProject) *ProjectHistoryI
 	}
 	st := a.access.HistoryImports[p.ID]
 	if st == nil || st.DatasetID != p.Dataset {
+		if st != nil {
+			st.stopPoll()
+		}
 		st = &ProjectHistoryImportState{
 			ProjectID: p.ID,
 			DatasetID: p.Dataset,
@@ -152,16 +173,20 @@ func (a *Controller) runProjectHistoryImport(p AccessProject) {
 	if st.Scanning || st.Importing {
 		return
 	}
+	st.stopPoll()
 	st.RequestSeq++
 	seq, authEpoch, projectID, datasetID := st.RequestSeq, a.authEpoch(), p.ID, p.Dataset
 	st.Importing = true
+	st.StatusChecked = true
+	st.ActiveRun = nil
 	st.Error = ""
 
 	var runResp wire.HistoryImportRunResponse
-	a.runControl(125*time.Second, control, func(ctx context.Context, apiCl *api.Client) error {
+	a.runControl(30*time.Second, control, func(ctx context.Context, apiCl *api.Client) error {
 		var err error
 		runResp, err = apiCl.RunHistoryImport(ctx, wire.HistoryImportRunRequest{
 			ProjectID: projectID,
+			Async:     true,
 			Trigger:   "desktop_ui",
 		})
 		return err
@@ -170,17 +195,21 @@ func (a *Controller) runProjectHistoryImport(p AccessProject) {
 		if cur == nil || cur.DatasetID != datasetID || cur.RequestSeq != seq {
 			return
 		}
-		cur.Importing = false
 		if a.authEpoch() != authEpoch {
+			cur.Importing = false
+			cur.ActiveRun = nil
 			cur.ScanDone = false
 			cur.Preview = nil
 			return
 		}
 		if !directoryHasExactProject(a.access.Directory.Projects, projectID, datasetID) {
+			cur.stopPoll()
 			delete(a.access.HistoryImports, projectID)
 			return
 		}
 		if err != nil {
+			cur.Importing = false
+			cur.ActiveRun = nil
 			errMsg := formatHistoryImportError(err, "导入历史会话失败，请稍后重试。")
 			cur.ScanDone = false
 			cur.Preview = nil
@@ -195,6 +224,17 @@ func (a *Controller) runProjectHistoryImport(p AccessProject) {
 			return
 		}
 		runCopy := runResp.Run
+		if runResp.Accepted || runCopy.Status == "running" {
+			cur.Importing = true
+			cur.ScanDone = false
+			cur.Preview = nil
+			cur.ActiveRun = &runCopy
+			cur.Error = ""
+			a.scheduleProjectHistoryImportPoll(projectID, datasetID, seq, 1500*time.Millisecond)
+			return
+		}
+		cur.Importing = false
+		cur.ActiveRun = nil
 		var projRes *wire.HistoryImportProjectResult
 		for i := range runResp.Projects {
 			if runResp.Projects[i].ProjectID == projectID {
@@ -208,11 +248,190 @@ func (a *Controller) runProjectHistoryImport(p AccessProject) {
 			a.host.InvalidateDataset(datasetID)
 		}
 		cur = a.projectHistoryImportState(AccessProject{ID: projectID, Name: p.Name, Dataset: datasetID})
+		cur.StatusChecked = true
 		cur.ScanDone = false
 		cur.Preview = nil
 		cur.LastRun = &runCopy
 		cur.LastImported = projRes
 		cur.Error = runErrMsg
+		a.RefreshProjectDirectory()
+	})
+}
+
+func (a *Controller) syncProjectHistoryImportStatusOnce(p AccessProject) {
+	if p.ID == "" || p.Dataset == "" || p.IsProtected() || !a.canDispatch() {
+		return
+	}
+	control, ok := a.accessClient()
+	if !ok {
+		return
+	}
+	st := a.projectHistoryImportState(p)
+	if st.StatusChecked || st.Scanning || st.Importing {
+		return
+	}
+	st.StatusChecked = true
+	seq, authEpoch, projectID, datasetID := st.RequestSeq, a.authEpoch(), p.ID, p.Dataset
+
+	var status wire.HistoryImportStatusResponse
+	a.runControl(10*time.Second, control, func(ctx context.Context, apiCl *api.Client) error {
+		var err error
+		status, err = apiCl.GetHistoryImportStatus(ctx, projectID)
+		return err
+	}, func(err error) {
+		cur := a.access.HistoryImports[projectID]
+		if cur == nil || cur.DatasetID != datasetID || cur.RequestSeq != seq || a.authEpoch() != authEpoch {
+			return
+		}
+		if err != nil || cur.Scanning || cur.Importing {
+			return
+		}
+		if !directoryHasExactProject(a.access.Directory.Projects, projectID, datasetID) {
+			cur.stopPoll()
+			delete(a.access.HistoryImports, projectID)
+			return
+		}
+		if status.Running && status.ActiveRun != nil {
+			activeCopy := *status.ActiveRun
+			cur.Importing = true
+			cur.ActiveRun = &activeCopy
+			cur.Error = ""
+			a.scheduleProjectHistoryImportPoll(projectID, datasetID, seq, 1500*time.Millisecond)
+		}
+	})
+}
+
+func (a *Controller) scheduleProjectHistoryImportPoll(projectID, datasetID string, seq uint64, delay time.Duration) {
+	cur := a.access.HistoryImports[projectID]
+	if cur == nil || cur.DatasetID != datasetID || cur.RequestSeq != seq || !cur.Importing || !a.canDispatch() || a.windowIsHidden() {
+		return
+	}
+	if delay < 1500*time.Millisecond {
+		delay = 1500 * time.Millisecond
+	}
+	if cur.pollTimer != nil {
+		cur.pollTimer.Stop()
+		cur.pollTimer = nil
+	}
+	cur.pollGen++
+	gen := cur.pollGen
+	cur.pollTimer = time.AfterFunc(delay, func() {
+		if !a.canDispatch() {
+			return
+		}
+		a.dispatch(func() {
+			st := a.access.HistoryImports[projectID]
+			if st == nil || st.DatasetID != datasetID || st.RequestSeq != seq || st.pollGen != gen {
+				return
+			}
+			st.pollTimer = nil
+			a.pollProjectHistoryImportStatus(projectID, datasetID, seq, gen)
+		})
+	})
+}
+
+func (a *Controller) pollProjectHistoryImportStatus(projectID, datasetID string, seq, gen uint64) {
+	cur := a.access.HistoryImports[projectID]
+	if cur == nil || cur.DatasetID != datasetID || cur.RequestSeq != seq || cur.pollGen != gen || !cur.Importing || cur.pollInFlight || a.windowIsHidden() || !a.canDispatch() {
+		return
+	}
+	control, ok := a.accessClient()
+	if !ok {
+		return
+	}
+	authEpoch := a.authEpoch()
+	cur.pollInFlight = true
+	var status wire.HistoryImportStatusResponse
+	a.runControl(10*time.Second, control, func(ctx context.Context, apiCl *api.Client) error {
+		var err error
+		status, err = apiCl.GetHistoryImportStatus(ctx, projectID)
+		return err
+	}, func(err error) {
+		st := a.access.HistoryImports[projectID]
+		if st == nil || st.DatasetID != datasetID || st.RequestSeq != seq || st.pollGen != gen {
+			return
+		}
+		st.pollInFlight = false
+		if a.authEpoch() != authEpoch {
+			st.Importing = false
+			st.ActiveRun = nil
+			return
+		}
+		if !directoryHasExactProject(a.access.Directory.Projects, projectID, datasetID) {
+			st.stopPoll()
+			delete(a.access.HistoryImports, projectID)
+			return
+		}
+		if !st.Importing {
+			return
+		}
+		if err != nil {
+			if !a.windowIsHidden() {
+				a.scheduleProjectHistoryImportPoll(projectID, datasetID, seq, 2*time.Second)
+			}
+			return
+		}
+		if status.Running && status.ActiveRun != nil {
+			activeCopy := *status.ActiveRun
+			st.ActiveRun = &activeCopy
+			if !a.windowIsHidden() {
+				a.scheduleProjectHistoryImportPoll(projectID, datasetID, seq, 1500*time.Millisecond)
+			}
+			return
+		}
+
+		// Daemon background import finished.
+		prevRunID := ""
+		if st.ActiveRun != nil {
+			prevRunID = st.ActiveRun.RunID
+		}
+		st.stopPoll()
+		var finished *wire.HistoryImportRunSummary
+		for i := range status.LatestRuns {
+			if prevRunID != "" && status.LatestRuns[i].RunID == prevRunID {
+				r := status.LatestRuns[i]
+				finished = &r
+				break
+			}
+		}
+		if finished == nil && prevRunID == "" && len(status.LatestRuns) > 0 {
+			r := status.LatestRuns[0]
+			finished = &r
+		}
+		var (
+			projRes   *wire.HistoryImportProjectResult
+			runErrMsg string
+		)
+		if finished != nil {
+			runErrMsg = formatHistoryRunStatusError(*finished)
+			for i := range finished.Projects {
+				if finished.Projects[i].ProjectID == projectID {
+					matched := finished.Projects[i]
+					projRes = &matched
+					break
+				}
+			}
+			if projRes == nil && finished.ProjectID != projectID {
+				projRes = &wire.HistoryImportProjectResult{
+					ProjectID: projectID,
+					DatasetID: datasetID,
+				}
+			}
+		}
+		// InvalidateDataset triggers ClearProjectQueues(datasetID) which prunes HistoryImports[projectID].
+		// Always invalidate first, then re-hydrate HistoryImports[projectID] with the final receipt.
+		if a.host.InvalidateDataset != nil && datasetID != "" {
+			a.host.InvalidateDataset(datasetID)
+		}
+		st = a.projectHistoryImportState(AccessProject{ID: projectID, Dataset: datasetID})
+		st.StatusChecked = true
+		st.Importing = false
+		st.ActiveRun = nil
+		st.ScanDone = false
+		st.Preview = nil
+		st.LastRun = finished
+		st.LastImported = projRes
+		st.Error = runErrMsg
 		a.RefreshProjectDirectory()
 	})
 }
@@ -283,6 +502,12 @@ func (a *Controller) projectHistoryImportSection(c *ui.Context, p AccessProject)
 	tok := a.tokens()
 	st := a.projectHistoryImportState(p)
 	_, hasControl := a.accessClient()
+	if hasControl && !st.StatusChecked && !st.Scanning && !st.Importing && !a.windowIsHidden() {
+		a.syncProjectHistoryImportStatusOnce(p)
+	}
+	if st.Importing && st.pollTimer == nil && !st.pollInFlight && !a.windowIsHidden() {
+		a.scheduleProjectHistoryImportPoll(st.ProjectID, st.DatasetID, st.RequestSeq, 1500*time.Millisecond)
+	}
 
 	var statusText string
 	statusColor := tok.Text3
@@ -290,7 +515,12 @@ func (a *Controller) projectHistoryImportSection(c *ui.Context, p AccessProject)
 	case st.Scanning:
 		statusText = "正在扫描本机历史会话…"
 	case st.Importing:
-		statusText = "正在归档会话原文并建立全文索引…"
+		if st.ActiveRun != nil {
+			statusText = fmt.Sprintf("正在后台归档：已处理 %d 个会话 · %d 条问答（会话较多时约需几分钟，关掉窗口也会继续）…",
+				st.ActiveRun.SessionsTouched, st.ActiveRun.ImportedQACount)
+		} else {
+			statusText = "正在后台归档会话原文并建立全文索引（会话较多时约需几分钟，关掉窗口也会继续）…"
+		}
 		statusColor = tok.Accent
 	case st.ScanDone && st.Preview != nil:
 		statusText = formatHistoryPreviewSummary(*st.Preview)

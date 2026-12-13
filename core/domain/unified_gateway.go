@@ -758,6 +758,9 @@ func (s *UnifiedStore) RecoverGatewayWork(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, _, err := s.RecoverStaleHistoryImports(ctx, ""); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -116,7 +116,7 @@ var hostSpecs = []hostDefinition{
 			InstallCommand: "curl -fsSL https://lf-cdn.trae.com.cn/obj/trae-com-cn/pkg/cli/install.sh | bash",
 			DocsURL:        "https://www.trae.cn/",
 		},
-		hookFile: "cli/hooks.json", extraTrustState: "cli/traecli.toml",
+		hookFile: "cli/hooks.json", extraTrustState: "cli/traecli.toml", profileHistory: "sessions",
 		model: modelSpec{config: "traecli.toml", provider: "trae", modelKey: "model", authFile: "cli/auth.json",
 			sessionDir: "cli", sessionEnv: []string{"TRAE_THREAD_ID", "TRAE_SESSION_ID", "CODEX_THREAD_ID"}},
 	},

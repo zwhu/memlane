@@ -3953,11 +3953,11 @@ func TestGatewayWireParityForgottenBox(t *testing.T) {
 
 type cuaFixesWireEngine struct {
 	wireEngine
-	mu          sync.Mutex
-	ingested    []engine.IngestRequest
-	docs        map[string]engine.Item
-	searchHits  []engine.SearchHit
-	nextDocNum  int
+	mu         sync.Mutex
+	ingested   []engine.IngestRequest
+	docs       map[string]engine.Item
+	searchHits []engine.SearchHit
+	nextDocNum int
 }
 
 func (e *cuaFixesWireEngine) Ingest(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
@@ -5237,5 +5237,189 @@ func TestGatewayWireParityHistoricalConversationImport(t *testing.T) {
 	}
 	if !foundTraceFlaggedRun {
 		t.Fatalf("GetHistoryImportStatus lost persisted IncludeToolTraces=true on run %s: %+v", runTrace.Run.RunID, statusOut.LatestRuns)
+	}
+}
+
+func TestGatewayWireParityAsyncHistoryImportMultiProject(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	home := t.TempDir()
+	wsA := filepath.Join(home, "work", "proj-a")
+	wsB := filepath.Join(home, "work", "proj-b")
+	wsC := filepath.Join(home, "work", "proj-c")
+	wsZero := filepath.Join(home, "work", "proj-zero")
+	for _, dir := range []string{wsA, wsB, wsC, wsZero} {
+		check(os.MkdirAll(dir, 0o700))
+	}
+
+	// Seed Codex JSONL sessions for proj-a, proj-b, and proj-c (proj-zero has 0 sessions).
+	writeCodexSess := func(dir, name, sessID, cwd, q, a string) {
+		t.Helper()
+		check(os.MkdirAll(dir, 0o700))
+		lines := []string{
+			fmt.Sprintf(`{"type":"session_meta","timestamp":"2026-12-13T01:00:00Z","payload":{"id":%q,"cwd":%q}}`, sessID, cwd),
+			fmt.Sprintf(`{"type":"event_msg","timestamp":"2026-12-13T01:00:01Z","payload":{"type":"user_message","turn_id":"t1","message":%q}}`, q),
+			fmt.Sprintf(`{"type":"event_msg","timestamp":"2026-12-13T01:00:02Z","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":%q}}`, a),
+		}
+		check(os.WriteFile(filepath.Join(dir, name), []byte(strings.Join(lines, "\n")+"\n"), 0o600))
+	}
+	sessDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "13")
+	writeCodexSess(sessDir, "rollout-a.jsonl", "aaaaaaaa-1111-4111-8111-111111111111", wsA, "Question for A", "Answer for A")
+	writeCodexSess(sessDir, "rollout-b.jsonl", "bbbbbbbb-2222-4222-8222-222222222222", wsB, "Question for B", "Answer for B")
+	writeCodexSess(sessDir, "rollout-c.jsonl", "cccccccc-3333-4333-8333-333333333333", wsC, "Question for C", "Answer for C")
+
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	projA := domain.Project{ID: "proj-a", Name: "Proj A", DatasetID: "11111111-1111-4111-8111-aaaaaaaaaaaa", Aliases: []string{wsA}}
+	projB := domain.Project{ID: "proj-b", Name: "Proj B", DatasetID: "22222222-2222-4222-8222-bbbbbbbbbbbb", Aliases: []string{wsB}}
+	projC := domain.Project{ID: "proj-c", Name: "Proj C", DatasetID: "33333333-3333-4333-8333-cccccccccccc", Aliases: []string{wsC}}
+	projZero := domain.Project{ID: "proj-zero", Name: "Proj Zero", DatasetID: "44444444-4444-4444-8444-dddddddddddd", Aliases: []string{wsZero}}
+	for _, p := range []domain.Project{projA, projB, projC, projZero} {
+		check(store.UpsertProject(ctx, p))
+	}
+
+	const token = "wire-parity-async-history-import-token-32"
+	server, err := gateway.NewServer(gateway.Config{
+		Store:           store,
+		Engine:          wireEngine{},
+		ManagementToken: token,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home:    home,
+			Environ: func(string) string { return "" },
+		},
+	})
+	check(err)
+	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
+
+	const base = "http://127.0.0.1:61258"
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	client, err := api.NewClient(api.Config{BaseURL: base, ManagementToken: token, HTTPClient: httpClient})
+	check(err)
+
+	// Wire parity contract: POST /api/projects must decode directly into flat settings.AccessProject with non-empty ID & Dataset.
+	wsCreated := filepath.Join(home, "work", "proj-created-wire")
+	check(os.MkdirAll(wsCreated, 0o700))
+	var dirBefore settings.AccessDirectory
+	check(client.ControlProjects(ctx, &dirBefore))
+	var createdProj settings.AccessProject
+	check(client.ControlCreateProject(ctx, dirBefore.Revision, "Proj Created", wsCreated, "", nil, &createdProj))
+	if strings.TrimSpace(createdProj.ID) == "" || strings.TrimSpace(createdProj.Dataset) == "" {
+		t.Fatalf("expected flat POST /api/projects response to decode into settings.AccessProject with ID & Dataset, got %+v", createdProj)
+	}
+
+	// R1-02: Explicit empty project_ids, blank entry, protected common, and unknown project ID must be rejected synchronously.
+	assertStatus := func(req wire.HistoryImportRunRequest, wantStatus int) {
+		t.Helper()
+		_, err := client.RunHistoryImport(ctx, req)
+		if err == nil {
+			t.Fatalf("expected HTTP %d for req=%+v, got nil", wantStatus, req)
+		}
+		var apiErr *api.APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != wantStatus {
+			t.Fatalf("expected HTTP %d for req=%+v, got %v", wantStatus, req, err)
+		}
+	}
+	assertStatus(wire.HistoryImportRunRequest{ProjectIDs: []string{""}, Async: true}, http.StatusBadRequest)
+	assertStatus(wire.HistoryImportRunRequest{ProjectIDs: []string{domain.DefaultCommonID}, Async: true}, http.StatusForbidden)
+	assertStatus(wire.HistoryImportRunRequest{ProjectIDs: []string{"proj-missing"}, Async: true}, http.StatusNotFound)
+	// Also test raw JSON {"project_ids":[],"async":true} directly.
+	rawReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/history-imports", strings.NewReader(`{"project_ids":[],"async":true}`))
+	check(err)
+	rawReq.Header.Set("Authorization", "Bearer "+token)
+	rawReq.Header.Set("Content-Type", "application/json")
+	rawResp, err := httpClient.Do(rawReq)
+	check(err)
+	_ = rawResp.Body.Close()
+	if rawResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for explicit empty project_ids [], got %d", rawResp.StatusCode)
+	}
+
+	// Start async import restricted to [proj-a, proj-b, proj-zero].
+	runResp, err := client.RunHistoryImport(ctx, wire.HistoryImportRunRequest{
+		ProjectIDs: []string{projA.ID, projB.ID, projZero.ID},
+		Async:      true,
+		Trigger:    "onboarding",
+	})
+	check(err)
+	if !runResp.Accepted || runResp.Run.Status != "running" || runResp.Run.RunID == "" {
+		t.Fatalf("expected Accepted=true & running status, got %+v", runResp)
+	}
+
+	// Poll status until finished.
+	var finalStatus wire.HistoryImportStatusResponse
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := client.GetHistoryImportStatus(ctx, "")
+		check(err)
+		if !st.Running {
+			finalStatus = st
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if finalStatus.Running || len(finalStatus.LatestRuns) == 0 {
+		t.Fatalf("async history import did not finish in time: %+v", finalStatus)
+	}
+	var matchedRun *wire.HistoryImportRunSummary
+	for i := range finalStatus.LatestRuns {
+		if finalStatus.LatestRuns[i].RunID == runResp.Run.RunID {
+			r := finalStatus.LatestRuns[i]
+			matchedRun = &r
+			break
+		}
+	}
+	if matchedRun == nil || matchedRun.Status != "succeeded" {
+		t.Fatalf("expected succeeded run %s, got %+v", runResp.Run.RunID, finalStatus.LatestRuns)
+	}
+	if matchedRun.ImportedQACount != 2 || matchedRun.SessionsTouched != 2 {
+		t.Fatalf("expected 2 sessions / 2 QA imported for [proj-a, proj-b, proj-zero], got %+v", matchedRun)
+	}
+
+	// R1-04: Single-project status for proj-zero (0 new records in multi-project run) must still return this run
+	// AND carry per-project breakdown so proj-zero sees 0 imported (not global 2).
+	stZero, err := client.GetHistoryImportStatus(ctx, projZero.ID)
+	check(err)
+	var zeroRun *wire.HistoryImportRunSummary
+	for i := range stZero.LatestRuns {
+		if stZero.LatestRuns[i].RunID == runResp.Run.RunID {
+			r := stZero.LatestRuns[i]
+			zeroRun = &r
+			break
+		}
+	}
+	if zeroRun == nil {
+		t.Fatalf("expected single-project status for zero-new proj-zero to include run %s, got %+v", runResp.Run.RunID, stZero.LatestRuns)
+	}
+	foundZeroProjRes := false
+	for _, pr := range zeroRun.Projects {
+		if pr.ProjectID == projZero.ID {
+			foundZeroProjRes = true
+			if pr.ImportedQACount != 0 || pr.SessionsTouched != 0 {
+				t.Fatalf("expected zero counts for proj-zero breakdown, got %+v", pr)
+			}
+		}
+	}
+	if !foundZeroProjRes {
+		t.Fatalf("expected per-project breakdown for proj-zero in run.Projects, got %+v", zeroRun.Projects)
+	}
+
+	// Verify proj-c (not in ProjectIDs) has ZERO imported records and does NOT see this run!
+	stC, err := client.GetHistoryImportStatus(ctx, projC.ID)
+	check(err)
+	if stC.WatermarkCount != 0 || len(stC.LatestRuns) != 0 {
+		t.Fatalf("expected zero watermarks and zero runs for excluded proj-c, got %+v", stC)
+	}
+	var countC int
+	check(store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE dataset_id=?`, projC.DatasetID).Scan(&countC))
+	if countC != 0 {
+		t.Fatalf("expected zero messages in excluded proj-c, got %d", countC)
 	}
 }

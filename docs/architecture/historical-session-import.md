@@ -50,7 +50,7 @@
 ```mermaid
 flowchart TD
     subgraph HostFS["本机宿主目录 (O_NOFOLLOW 只读 / ReadHostSessionDB)"]
-        Codex["Codex (sessions/*.jsonl + state_N.sqlite)"]
+        Codex["Codex / TRAE CLI (sessions/*.jsonl + state_N.sqlite + thread_history_N.sqlite)"]
         Claude["Claude Code (projects/{slug}/*.jsonl)"]
         Pi["Pi (sessions/{slug}/*.jsonl)"]
         Agy["Antigravity (transcript.jsonl + transcript_full.jsonl + conversation_summaries.db)"]
@@ -125,16 +125,17 @@ flowchart TD
 ### 3.1 只读无副作用访问红线
 
 - **防符号链接与物理身份去重**：所有宿主转录文件均通过 `agents.OpenVerifiedRegularFile`（`O_RDONLY | O_NOFOLLOW`）打开并核验常规文件属性，拒绝符号链接替换与特殊设备阻塞；扫描阶段使用 `agents.FileIdentitySet` 按 `(Device, Inode)` 去重，防止软硬链接或重复登记的自定义 Profile 重复导入同一物理文件。
-- **宿主 SQLite 零副文件污染**：读取宿主自有的 SQLite 数据库（Codex `state_<N>.sqlite`、Antigravity `conversation_summaries.db` 与 `conversations/<id>.db`）必须统一经由 `agents.ReadHostSessionDB` 以只读快照方式访问，**严禁**在宿主目录创建或改写 `-wal` / `-shm` 文件。
+- **宿主 SQLite 零副文件污染**：读取宿主自有的 SQLite 数据库（Codex / TRAE CLI 的 `state_<N>.sqlite` 与 `thread_history_<N>.sqlite`、Antigravity `conversation_summaries.db` 与 `conversations/<id>.db`）必须统一经由 `agents.ReadHostSessionDB` 以只读零拷贝方式访问（`mode=ro&query_only=ON`，关闭态 WAL 使用 `immutable=1`），**严禁**拷贝百 MiB 宿主库或在宿主目录创建/改写 `-wal` / `-shm` 文件。
 - **内部探针会话剔除**：扫描器自动跳过 Memlane 自身运行 Agent 模型代理或用户画像探针产生的临时内部会话（如路径命中 `agents.WorkspacePathFilter` 排除的临时/系统/凭据目录，或携带 `memlane-profile-` / `memlane-bridge` 标识的会话）。
 
-### 3.2 v1 原生支持宿主矩阵（4 类纯文本 JSONL 宿主）
+### 3.2 v1 原生支持宿主矩阵（5 类宿主：JSONL + 分页 SQLite 双轨）
 
-`kit/agents/history.SupportedKinds()` 在 v1 原生支持以下 4 类具备稳定本地纯文本 JSONL 转录结构的编码 Agent（同时覆盖默认配置根目录、环境变量覆盖及用户在 `hook-binding.json` / `agents` 表中登记的自定义 `--profile` 目录）：
+`kit/agents/history.SupportedKinds()` 原生支持以下 5 类编码 Agent（同时覆盖默认配置根目录、环境变量覆盖及用户在 `hook-binding.json` / `agents` 表中登记的自定义 `--profile` 目录；`NormalizeAgentKind` 支持 `"trae-cli"` / `"traecli"` → `"traex"`、`"claude-code"` → `"claude_code"`、`"agy"` → `"antigravity"`）：
 
 | `AgentKind` | 本地配置根与会话源路径 | 工作区与标题解析来源 | 实时 Hook 对齐与特殊解析规则 |
 | --- | --- | --- | --- |
-| **`codex`** | `~/.codex`（`$CODEX_HOME`）：`<profile>/sessions/YYYY/MM/DD/*.jsonl` + `<profile>/state_<N>.sqlite` | JSONL `session_meta` / 事件 `cwd`；`ReadCodexThreadNames` 读取 `threads(id, name, cwd)` 补齐线程标题 | 会话 ID 用原始线程 ID；`thread_source == "tui_side_chat"` + `forked_from_id` 识别为 `subagent_role = "btw"`；`thread_source == "subagent"` 或 `source.subagent.thread_spawn.parent_thread_id` 提取父会话与子角色（按非 `"default"` 的 `agent_role` → 非 `"root"` 的 `base(agent_path)` → `agent_nickname` → `"subagent"` 归一化，伪 `"btw"` 清洗为 `"subagent"`）；普通分叉按 `forkPoint` 跳过分叉前记录（`timestamp < forkPoint`）；子代理 `encrypted_content` 脱敏为 `[Payload encrypted by Codex host]`；过滤 `<environment_context`、`# AGENTS.md instructions` 等宿主注入前缀及 `turn_aborted` 轮次；`MessageID` 对齐 `<turn_id>` / `"turn:" + itemID` / `hashedTurnID`。 |
+| **`codex`** | `~/.codex`（`$CODEX_HOME`）：`<profile>/sessions/YYYY/MM/DD/*.jsonl` + `<profile>/state_<N>.sqlite` + `<profile>/thread_history_<N>.sqlite` | JSONL `session_meta` / 事件 `cwd`；`state_<N>.sqlite` `threads(id, name/title, cwd, updated_at_ms)` 与可选 `thread_spawn_edges` | **JSONL + 分页 SQLite 双轨**：① `sessions/**/*.jsonl` 轨按原流式规则解析；② 当存在 `state_<N>.sqlite` 与 `thread_history_<N>.sqlite`（新版 `history_mode = 'paginated'` 迁移后删除旧 `.jsonl`）时，`ScanSources` 仅只读查询 `state_<N>.sqlite` 索引（**绝不打开 `thread_history_<N>.sqlite`**），生成确定性源 `<thread_history_N.sqlite>#thread=<thread_id>` 并用 `updated_at_ms` 派生 `FileSize`/`MtimeNS`/`HeadFingerprint` 以兼容 O(1) 快跳与项目路径预过滤；`ParseFileStream` 仅对命中目标项目的线程按 `thread_id` 定点查询 `thread_turns`（仅闭合 `status = 'completed'`）与 `thread_items`（`ORDER BY rollout_ordinal ASC, updated_at_ordinal ASC`），抽取 `userMessage`、`final_agent_item_id` 对应 `agentMessage` 及 `commandExecution`/`fileChange`/`mcpToolCall`/`dynamicToolCall`/`collabAgentToolCall` 工具轨迹；子代理 `encrypted_content` 脱敏为 `[Payload encrypted by Codex host]`，`MessageID` 对齐 `<turn_id>`，与 JSONL 及实时 Hook 100% 幂等去重合并。 |
+| **`traex`** | `~/.trae`（`$TRAE_HOME` / `$TRAECLI_HOME`）及其子目录 `<profile>/cli`：`<dir>/sessions/**/*.jsonl` + `<dir>/state_<N>.sqlite` + `<dir>/thread_history_<N>.sqlite` | 与 `codex` 同构：同时覆盖 `<profile>` 与 `<profile>/cli` 的 JSONL 与 `state_<N>.sqlite` | 完整复用 `codex` 双轨（JSONL + 分页 SQLite）流式解析、辅助会话分类与 `MessageID = <turn_id>` 幂等对齐契约。 |
 | **`claude_code`** | `~/.claude`（`$CLAUDE_CONFIG_DIR`）：`<profile>/projects/<slug>/*.jsonl` | **严格取自 JSONL 行内 `"cwd"` 字段**（绝不对有损编码的目录 `<slug>` 做反向路径猜测） | 会话 ID 用原始会话 UUID；跳过 `isMeta`、`isCompactSummary`、`isSidechain`、`forkedFrom` 及 `[Request interrupted by user` 中断轮次；将 `assistant` 的 `tool_use` 与后续 `user` 的 `tool_result` 配对还原工具调用摘要与独立轨迹，直至非工具完成态回复（如 `end_turn`）闭合本轮；确定性 `MessageID` 采用 `"turn:" + userUUID`（缺失时回退确定性哈希）。 |
 | **`pi`** | `~/.pi/agent`（`$PI_CODING_AGENT_DIR`）：`<profile>/sessions/<slug>/*.jsonl` | 首行 `{"type":"session","id":...,"cwd":...}` 头记录 | 流式读取 `type: "message"` 条目，跳过扩展注入的 `role == "custom"`（如 `memlane-cognee-context`）；中间 `stopReason == "toolUse"` 步骤配对 `toolCall` 与 `toolResult` 并保持轮次开启，仅在 `assistant` 达到 `stopReason == "stop"`（或最终非工具回复）时闭合整轮问答；确定性 `MessageID` 采用 `"turn:" + entryID`（与实时随机轮次 UUID 的交叠由存储层 Tier 2 内容指纹去重兜底）。 |
 | **`antigravity`** | 配置根 `~/.gemini/config`，数据根为同级 `<gemini>/antigravity`：`brain/<id>/.system_generated/logs/transcript.jsonl` + `transcript_full.jsonl` + `conversation_summaries.db` | 主取 `conversation_summaries.workspace_uris` 与 `title`（子会话缺失工作区时继承父会话；多根工作区无法唯一归属时 fail-closed 跳过） | **会话 ID 强制加前缀 `"antigravity-" + convUUID`**（父会话 ID 同加该前缀），与实时 `normalizeAntigravitySessionID` 严格对齐；扫描前 64 条头部 `SYSTEM_MESSAGE`（忽略 `[swarm] new board message` 通知）、`brain/<parent>/.system_generated/swarm/members.json` 及可选 `conversations/<id>.db`（`trajectory_type = 22` `/btw` 侧问）解析父会话与角色；剥离 `<USER_REQUEST>`、`<ADDITIONAL_METADATA>`、`<USER_SETTINGS_CHANGE>` 包装标签，跳过 `USER_CANCELED` 或非 `DONE` 步骤；确定性 `MessageID` 为 `turn:<convUUID>:<userStep>:<modelStep>`；当 `truncated_fields` 非空时，对同目录 `transcript_full.jsonl` 执行按需第二趟流式点查反截断（仅驻留目标 `step_index` 集合，内存开销 `O(被截断轮次数)`，不受实时 Hook `1 MiB` 尾部窗口限制）。 |
@@ -146,7 +147,6 @@ flowchart TD
 
 | `HostKind` | v1 决策 | 暂缓原因 | 后续准入条件 |
 | --- | --- | --- | --- |
-| **`traex`** | 暂缓（v1.1 候选） | 虽为 Codex 派生 CLI，但 `kit/agents/discovery.go` 尚未配置 `profileHistory`，且仓内无实测夹具锁定 `~/.trae/sessions` 与 `~/.trae/cli/sessions` 的真实落盘路径 | 补齐真机落盘目录契约夹具后，直接复用 Codex 流式解析器接入 |
 | **`trae_ide`** | 暂缓 | 会话保存在 Electron `globalStorage` / `workspaceStorage` 私有存储（实时采集通过受管 `.trae-cn/hooks.json` 上报），无稳定公开转录文件格式 | 待宿主提供稳定转录导出或公开本地 schema 契约后再评估 |
 | **`cursor`** | 暂缓 | 会话保存在 Electron `state.vscdb` 内部 KV 二进制/JSON 块（`composerData` / `bubbleId`），跨版本 schema 易变且无仓内夹具 | 同上 |
 | **`opencode`** | 暂缓 | 会话存储位于 `~/.config/opencode` 之外的 XDG Data 多文件/SQLite 目录，路径与版本格式待冻结 | 明确跨平台 XDG 数据根与稳定表/文件契约后纳入 |
@@ -164,7 +164,7 @@ flowchart TD
 ```go
 package history
 
-type AgentKind = string // "codex" | "claude_code" | "pi" | "antigravity"
+type AgentKind = string // "codex" | "traex" | "claude_code" | "pi" | "antigravity"
 
 func SupportedKinds() []AgentKind
 func ScanSources(ctx context.Context, opts ScanOptions) ([]SourceFile, error)
@@ -240,7 +240,7 @@ flowchart TD
 | 子类型 | `id` 主键格式 | `scope_id` | `subject_id` | `ref_id` | `payload_json` 核心载荷 |
 | --- | --- | --- | --- | --- | --- |
 | **源级增量水位**（Source Watermark） | `lh:wm:<dataset_id>:<ref_id>` | `<dataset_id>`（按不可变物理数据集隔离，项目解绑重建新 `dataset_id` 不误继承旧跳过水位） | `watermark:<agent_kind>`（如 `watermark:codex`） | `src:<sha256_hex(canonical_source_path)>`（预留可选 `\x00<sub_key>` 子会话扩展键，保障未打开解析 `session_id` 前即可 O(1) 定位水位） | `ImportCursor` 全字段 + `project_id`、`agent_id`、`session_id`、`include_tool_traces`、`imported_qa_count`、`imported_trace_count`、`dedup_skipped_count`、`filtered_count`、`malformed_count`、`last_run_id`、`last_phase` |
-| **批次运行回执**（Import Run Receipt） | `lh:run:<run_id>` | `<dataset_id>`（单项目导入）或 `global`（全活跃项目导入） | `run` | `<run_id>` | `run_id`、`trigger`、`requested_project_id`、`requested_agent_kinds`、`include_tool_traces`、`discover_workspaces`、`phase`、`started_at`、`finished_at`、`files_scanned`、`files_unchanged`、`sessions_touched`、`imported_qa_count`、`imported_trace_count`、`dedup_skipped_count`、`unmatched_workspace_count`、`failed_source_count`、`source_errors` |
+| **批次运行回执**（Import Run Receipt） | `lh:run:<run_id>` | `<dataset_id>`（单项目导入）或 `global`（全活跃项目或多项目导入） | `run` | `<run_id>` | `run_id`、`trigger`、`requested_project_id`、`requested_project_ids`、`requested_agent_kinds`、`include_tool_traces`、`discover_workspaces`、`phase`、`started_at`、`finished_at`、`files_scanned`、`files_unchanged`、`sessions_touched`、`imported_qa_count`、`imported_trace_count`、`dedup_skipped_count`、`filtered_count`、`malformed_count`、`unmatched_workspace_count`、`failed_source_count`、`touched_project_ids`、`touched_dataset_ids`、`projects`、`source_errors` |
 
 > **只读扫描零落库红线**：`POST /api/history-imports/scan` 与 `memlane setup history scan` 仅只读查询既有 `ops_records` 水位进行增量比对，**绝不写入或更新**任何 `ops_records` 行。
 
@@ -322,9 +322,9 @@ flowchart TD
 
 | 端点 | 方法与语义 | 核心请求参数 | 核心响应与行为契约 |
 | --- | --- | --- | --- |
-| `/api/history-imports/scan` | `POST` · 同步只读扫描预览（**零数据库写入**） | `project_id`（可选，限定单项目）、`agent_kinds`（可选，限定宿主列表）、`include_tool_traces`（可选） | 调用 `ScanSources` 发现本机源，经 `CanonicalWorkspacePath` + `ResolveGitWorktreeMainPath`（双向校验合法派生 Git Worktree 并映射回主仓路径，损坏或伪造 Worktree 一律 fail-closed）+ `MatchProjectByPath` 归属至活跃非保护项目，对比库内既有 `ops_records` 水位，返回 `matched_projects`（按项目与宿主拆分新增/增量会话数、预计新增问答与工具数、无变化快跳文件数）及 `unmatched_workspaces`（未关联路径、宿主列表与会话数）。 |
-| `/api/history-imports` | `POST` · 单飞导入执行 | `project_id`（可选，空表示全部活跃非保护项目）、`agent_kinds`（可选）、`include_tool_traces`（可选）、`discover_workspaces`（可选 `bool`）、`trigger`（可选） | 网关进程内单飞互斥保护（并发重入时返回 `409`）；逐源文件流式解析并按会话批次调用 `ImportHistoricalSessionBatch` 原子落库；当 `discover_workspaces = true` 时将磁盘真实存在的未关联工作区按 `source = 'host_history'` 登记至 `discovered_workspaces`；对每个发生写入的项目发布 `PublishEvent("session_updated", projectID, datasetID)` 驱动桌面端 SSE 实时刷新，并返回完整 `lh:run:<run_id>` 批次运行回执。 |
-| `/api/history-imports/status` | `GET` · 运行态与最近回执查询 | `?project_id=<id>`（可选查询参数） | 返回当前正在执行的导入任务实时进度（若有），以及从 `ops_records`（`kind = 'legacy_history'`）读取的最近完成批次运行回执与按项目/宿主聚合的源水位统计。 |
+| `/api/history-imports/scan` | `POST` · 同步只读扫描预览（**零数据库写入**） | `project_id`（可选，单项目）、`project_ids`（可选 `[]string`，与 `project_id` 合并去重限定目标项目集合；传无效/受保护 ID 返回 `404`/`403`）、`agent_kinds`（可选，限定宿主列表）、`include_tool_traces`（可选） | 调用 `ScanSources` 发现本机源，经 `CanonicalWorkspacePath` + `ResolveGitWorktreeMainPath`（双向校验合法派生 Git Worktree 并映射回主仓路径，损坏或伪造 Worktree 一律 fail-closed）+ `MatchProjectByPath` 归属至活跃非保护项目，对比库内既有 `ops_records` 水位，返回 `matched_projects`（按项目与宿主拆分新增/增量会话数、预计新增问答与工具数、无变化快跳文件数）及 `unmatched_workspaces`（未关联路径、宿主列表与会话数）。 |
+| `/api/history-imports` | `POST` · 单飞导入执行（支持同步 `200` 与守护进程异步 `202`） | `project_id` / `project_ids`（可选，均空表示全部活跃非保护项目）、`agent_kinds`（可选）、`include_tool_traces`（可选）、`discover_workspaces`（可选 `bool`）、`async`（可选 `bool`，默认 `false` 同步返回 `200 OK`；设为 `true` 时先同步校验参数与目标项目并尝试单飞锁，立即持久化 `running` 回执后交由守护进程后台 goroutine 执行并返回 `202 Accepted` + `accepted: true`）、`trigger`（可选） | 网关进程内单飞互斥保护（并发重入时返回 `409 history_import_running`）；后台任务绑定 `Server` 生命周期 `context` 与 `WaitGroup`（桌面端关窗不中断守护进程继续导入，`Server.Shutdown` 时优雅取消并等待当前单会话短事务退出收口为 `cancelled`）；每完成一个发生写入的项目即时发布 `PublishEvent("session_updated", projectID, datasetID)` 驱动桌面端 SSE 实时刷新。 |
+| `/api/history-imports/status` | `GET` · 运行态与最近回执查询 | `?project_id=<id>`（可选查询参数） | 返回当前正在执行的导入任务实时进度（若有且覆盖目标 `project_id`，含多项目 `requested_project_ids` 命中判断），以及从 `ops_records`（`kind = 'legacy_history'`）读取的最近完成批次运行回执与按项目/宿主聚合的源水位统计。 |
 
 ### 6.2 Setup CLI 契约（`cmd/memlane setup history`）
 
@@ -341,8 +341,10 @@ memlane setup history status [--config /绝对路径/runtime.json] [--project <i
 
 ### 6.3 MyGo 桌面端交互与冷启动性能护栏
 
-- **项目级两步显式交互**：在桌面端项目页「管理」标签页（`app/settings`，位于「工具轨迹提炼」与「危险操作」分组之间）提供遵循 V4 视觉规范的「历史对话导入」分组：
+- **首装向导可选后台异步导入（默认关闭）**：在首装向导确认页「项目」分组底部提供「同时导入所选项目的本机历史对话」开关行（默认关闭，中性徽标 `默认关闭`；未选项目时置灰并点击提示先勾选项目；开启后展开温和 `Warning` 提示说明耗时约需几分钟、零模型调用且后台不阻塞）。应用阶段执行到历史导入项时以 `async: true` 与 `project_ids` 交由守护进程异步接管，该项置为 `后台运行中` 并立即完成向导应用，让用户直接进入「试一下」或关闭窗口，同时以 `1.5s` 间隔轮询进度并在完成后翻转为完成态与刷新数据集。
+- **项目「管理」页两步显式异步交互与状态接力**：在桌面端项目页「管理」标签页（`app/settings`，位于「工具轨迹提炼」与「危险操作」分组之间）提供遵循 V4 视觉规范的「历史对话导入」分组：
   1. 行标题为「从本机 Agent 导入历史记录」，副标题明确提示「仅归档至本项目原始记录并支持全文搜索，不触发模型提炼」；
-  2. 用户点击「扫描本机记录」触发当前项目范围的 `POST /api/history-imports/scan`，行内即时展示可导入的新增/更新会话数与问答条数预览（无新增内容时提示已是最新）；
-  3. 用户确认后点击「导入归档」触发当前项目的 `POST /api/history-imports`，完成后内联展示导入回执计数并刷新项目视图。
-- **冷启动零开销硬门禁（`ML008–ML012`）**：严格遵守桌面端渲染与冷启动规范，禁止在 `Draw` / `View` 渲染回调内执行任何文件或网络 I/O（`ML010` / `ML011`），禁止低于 `500ms` 的高频轮询（`ML009`），且**严禁**在 `App.Start()` 或首页 `/api/overview/bootstrap`（`ML012`）阶段自动发起历史会话扫描或状态请求，确保客户端首屏冷启动帧预算零回退。
+  2. 打开项目「管理」页时按需触发单次非阻塞 `GET /api/history-imports/status?project_id=<id>` 检查：若守护进程正在执行覆盖该项目的导入（如刚从首装启动），自动接力进入异步进度轮询；
+  3. 用户点击「扫描本机记录」触发当前项目范围的 `POST /api/history-imports/scan`，行内即时展示可导入的新增/更新会话数与问答条数预览（无新增内容时提示已是最新）；
+  4. 用户确认后点击「导入归档」以 `async: true` 启动守护进程后台异步导入，并以 `>= 1.5s` 间隔轮询实时展示已处理会话与问答计数（关窗仍继续执行），完成后自动展示回执并刷新数据集。
+- **冷启动零开销硬门禁（`ML008–ML012`）**：严格遵守桌面端渲染与冷启动规范，禁止在 `Draw` / `View` 渲染回调内执行任何文件或网络 I/O（`ML010` / `ML011`），禁止低于 `500ms` 的高频轮询（`ML009`，历史导入轮询固定 `>= 1500ms`），且**严禁**在 `App.Start()` 或首页 `/api/overview/bootstrap`（`ML012`）阶段自动发起历史会话扫描或状态请求，确保客户端首屏冷启动帧预算零回退。

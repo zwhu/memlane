@@ -50,13 +50,14 @@ type codexMetaEnvelope struct {
 
 func scanCodexProfile(
 	ctx context.Context,
+	agentKind AgentKind,
 	profileDir string,
 	includeSubagent bool,
 	wsFilter workspaceProbeFilter,
 	seenFiles *agents.FileIdentitySet,
 ) ([]SourceFile, error) {
 	sessionsRoot := filepath.Join(profileDir, "sessions")
-	var candidates []SourceFile
+	var jsonlCandidates []SourceFile
 	err := walkRegularJSONLFiles(ctx, sessionsRoot, func(filePath, _ string) error {
 		src, head, ok := inspectSourceHeader(filePath, seenFiles)
 		if !ok {
@@ -69,52 +70,75 @@ func scanCodexProfile(
 		if wsFilter.excludes(hdr.WorkspacePath) {
 			return nil
 		}
-		src.AgentKind = agents.HostCodex
+		src.AgentKind = agentKind
 		src.ProfileDir = profileDir
 		src.SessionIDHint = hdr.SessionID
 		src.ParentSessionIDHint = hdr.ParentSessionID
 		src.SubagentRoleHint = hdr.SubagentRole
 		src.WorkspacePath = hdr.WorkspacePath
 		src.StartedAtHint = hdr.StartedAt
-		candidates = append(candidates, src)
+		jsonlCandidates = append(jsonlCandidates, src)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if len(candidates) == 0 {
-		return nil, nil
+
+	// Read state_<N>.sqlite once to both enrich JSONL candidates and emit paginated SQLite thread sources.
+	var stateRows []codexStateThreadRow
+	if stateDB := agents.LatestVersionedSQLite(profileDir, "state_"); stateDB != "" && verifyNoSymlinkBetween(profileDir, stateDB) == nil {
+		rows, stateErr := readCodexStateThreads(ctx, stateDB)
+		if stateErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		} else {
+			stateRows = rows
+		}
 	}
 
-	ids := make([]string, 0, len(candidates))
-	for _, c := range candidates {
-		if c.SessionIDHint != "" {
-			ids = append(ids, c.SessionIDHint)
+	if len(jsonlCandidates) > 0 && len(stateRows) > 0 {
+		byID := make(map[string]codexStateThreadRow, len(stateRows))
+		for _, r := range stateRows {
+			byID[r.ID] = r
 		}
-	}
-	if len(ids) > 0 {
-		if names, nameErr := agents.ReadCodexThreadNames(ctx, profileDir, ids, ""); nameErr == nil && len(names) > 0 {
-			byID := make(map[string]agents.CodexThreadName, len(names))
-			for _, n := range names {
-				byID[n.ID] = n
-			}
-			filtered := candidates[:0]
-			for _, c := range candidates {
-				if meta, found := byID[c.SessionIDHint]; found {
-					c.TitleHint = strings.TrimSpace(meta.Name)
-					if c.WorkspacePath == "" {
-						c.WorkspacePath = cleanAbsPath(meta.Workspace)
-					}
-					if wsFilter.excludes(c.WorkspacePath) {
-						continue
+		filtered := jsonlCandidates[:0]
+		for _, c := range jsonlCandidates {
+			if row, found := byID[c.SessionIDHint]; found {
+				if title := cmp.Or(strings.TrimSpace(row.Name), strings.TrimSpace(row.Title)); title != "" {
+					c.TitleHint = title
+				}
+				if c.WorkspacePath == "" {
+					c.WorkspacePath = cleanAbsPath(row.CWD)
+				}
+				if c.ParentSessionIDHint == "" {
+					parentID, subRole := resolveCodexSQLiteLineage(row)
+					if parentID != "" {
+						c.ParentSessionIDHint = parentID
+						c.SubagentRoleHint = cmp.Or(c.SubagentRoleHint, subRole)
 					}
 				}
-				filtered = append(filtered, c)
+				if !includeSubagent && isNonBTWSubagent(c.ParentSessionIDHint, c.SubagentRoleHint) {
+					continue
+				}
+				if wsFilter.excludes(c.WorkspacePath) {
+					continue
+				}
 			}
-			candidates = filtered
+			filtered = append(filtered, c)
 		}
+		jsonlCandidates = filtered
 	}
-	return candidates, nil
+
+	sqliteSources, sqlErr := buildCodexPaginatedSQLiteSources(ctx, agentKind, profileDir, includeSubagent, wsFilter, stateRows)
+	if sqlErr != nil {
+		return nil, sqlErr
+	}
+	// Emit paginated SQLite sources before JSONL sources so historical turns precede continued JSONL turns.
+	out := make([]SourceFile, 0, len(sqliteSources)+len(jsonlCandidates))
+	out = append(out, sqliteSources...)
+	out = append(out, jsonlCandidates...)
+	return out, nil
 }
 
 func parseCodexHeaderBytes(head []byte, filePath string) codexHeaderInfo {

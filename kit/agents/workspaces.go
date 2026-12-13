@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -63,7 +66,9 @@ func DiscoverHostWorkspacesForProfiles(ctx context.Context, opts DiscoveryOption
 			}
 		}
 		def := hostDefinitions[kind]
-		if def.profileHistory != "" {
+		if kind == HostAntigravity {
+			scanAntigravityWorkspaceHistory(ctx, opts, extraProfiles[kind], add)
+		} else if def.profileHistory != "" {
 			scanProfileWorkspaceHistory(ctx, opts, kind, extraProfiles[kind], add)
 		} else if opts.Home != "" && len(def.editorStorage) > 0 {
 			scanEditorWorkspaceHistory(ctx, opts.Home, def.editorStorage, add)
@@ -112,6 +117,20 @@ func scanProfileWorkspaceHistory(ctx context.Context, opts DiscoveryOptions, kin
 		return
 	}
 	profiles := append([]string{profileDir(def.HostSpec, opts)}, extraProfiles...)
+	if def.Kind == HostTraeX {
+		var expanded []string
+		for _, p := range profiles {
+			if p == "" {
+				continue
+			}
+			cleaned := filepath.Clean(p)
+			expanded = append(expanded, cleaned)
+			if filepath.Base(cleaned) != "cli" {
+				expanded = append(expanded, filepath.Join(cleaned, "cli"))
+			}
+		}
+		profiles = expanded
+	}
 	seen := make(map[string]bool, len(profiles))
 	var identities FileIdentitySet
 	for _, profile := range profiles {
@@ -178,8 +197,235 @@ func scanCodexWorkspaceHistory(ctx context.Context, profile, history string, add
 	if ctx.Err() != nil {
 		return
 	}
-	config, _ := readConfig(filepath.Join(profile, "config.toml"), 512<<10, ParseTOML)
-	addWorkspaceProjects(ctx, object(config["projects"]), add)
+	scanCodexStateDBWorkspaces(ctx, profile, add)
+	if ctx.Err() != nil {
+		return
+	}
+	for _, cfgName := range []string{"config.toml", "traecli.toml"} {
+		config, err := readConfig(filepath.Join(profile, cfgName), 512<<10, ParseTOML)
+		if err == nil {
+			addWorkspaceProjects(ctx, object(config["projects"]), add)
+		}
+	}
+}
+
+// LatestVersionedSQLite finds the highest-numbered `<prefix><N>.sqlite` file
+// directly inside dir (for example `state_5.sqlite` or `thread_history_2.sqlite`).
+func LatestVersionedSQLite(dir, prefix string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var bestPath string
+	bestVer := -1
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		part, ok := strings.CutPrefix(name, prefix)
+		if !ok {
+			continue
+		}
+		part, ok = strings.CutSuffix(part, ".sqlite")
+		if !ok || part == "" {
+			continue
+		}
+		v, err := strconv.Atoi(part)
+		if err != nil || v <= bestVer {
+			continue
+		}
+		bestVer = v
+		bestPath = filepath.Join(dir, name)
+	}
+	return bestPath
+}
+
+func scanCodexStateDBWorkspaces(ctx context.Context, profile string, add func(string, string)) {
+	dbPath := LatestVersionedSQLite(profile, "state_")
+	if dbPath == "" || ctx.Err() != nil {
+		return
+	}
+	type row struct {
+		cwd string
+		ts  string
+	}
+	rows, err := ReadHostSessionDB(dbPath, func(db *sql.DB) ([]row, error) {
+		cols, cErr := hostSQLiteColumns(ctx, db, "threads")
+		if cErr != nil || !slices.Contains(cols, "cwd") {
+			return nil, cErr
+		}
+		tsExpr := "''"
+		orderExpr := ""
+		switch {
+		case slices.Contains(cols, "updated_at_ms"):
+			tsExpr = "coalesce(cast(updated_at_ms as text), '')"
+			orderExpr = " ORDER BY updated_at_ms DESC"
+		case slices.Contains(cols, "updated_at"):
+			tsExpr = "coalesce(cast(updated_at as text), '')"
+			orderExpr = " ORDER BY updated_at DESC"
+		}
+		query := fmt.Sprintf("SELECT coalesce(cwd, ''), %s FROM threads WHERE coalesce(cwd, '') <> ''%s LIMIT 120", tsExpr, orderExpr)
+		sqlRows, qErr := db.QueryContext(ctx, query)
+		if qErr != nil {
+			return nil, qErr
+		}
+		defer sqlRows.Close()
+		var out []row
+		for sqlRows.Next() {
+			var cwd, rawTS string
+			if err := sqlRows.Scan(&cwd, &rawTS); err != nil {
+				return nil, err
+			}
+			out = append(out, row{cwd: strings.TrimSpace(cwd), ts: parseHostTimestamp(rawTS)})
+		}
+		return out, sqlRows.Err()
+	})
+	if err != nil {
+		return
+	}
+	for _, r := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		if r.cwd != "" {
+			add(r.cwd, r.ts)
+		}
+	}
+}
+
+func scanAntigravityWorkspaceHistory(ctx context.Context, opts DiscoveryOptions, extraProfiles []string, add func(string, string)) {
+	def := hostDefinitions[HostAntigravity]
+	if def == nil || ctx.Err() != nil {
+		return
+	}
+	profiles := append([]string{profileDir(def.HostSpec, opts)}, extraProfiles...)
+	seenDBs := make(map[string]bool)
+	var identities FileIdentitySet
+	for _, profile := range profiles {
+		if ctx.Err() != nil {
+			return
+		}
+		profile = strings.TrimSpace(profile)
+		if profile == "" {
+			continue
+		}
+		cleaned := filepath.Clean(profile)
+		candidates := []string{
+			filepath.Join(filepath.Dir(cleaned), "antigravity", "conversation_summaries.db"),
+			filepath.Join(cleaned, "conversation_summaries.db"),
+		}
+		for _, dbPath := range candidates {
+			if ctx.Err() != nil {
+				return
+			}
+			if seenDBs[dbPath] {
+				continue
+			}
+			seenDBs[dbPath] = true
+			info, err := os.Stat(dbPath)
+			if err != nil || !info.Mode().IsRegular() || !identities.Add(info) {
+				continue
+			}
+			scanAntigravitySummaryDBWorkspaces(ctx, dbPath, add)
+		}
+	}
+}
+
+func scanAntigravitySummaryDBWorkspaces(ctx context.Context, dbPath string, add func(string, string)) {
+	type row struct {
+		uris string
+		ts   string
+	}
+	rows, err := ReadHostSessionDB(dbPath, func(db *sql.DB) ([]row, error) {
+		cols, cErr := hostSQLiteColumns(ctx, db, "conversation_summaries")
+		if cErr != nil || !slices.Contains(cols, "workspace_uris") {
+			return nil, cErr
+		}
+		tsExpr := "''"
+		orderExpr := ""
+		if slices.Contains(cols, "last_modified_time") {
+			tsExpr = "coalesce(cast(last_modified_time as text), '')"
+			orderExpr = " ORDER BY last_modified_time DESC"
+		}
+		query := fmt.Sprintf("SELECT coalesce(workspace_uris, ''), %s FROM conversation_summaries WHERE coalesce(workspace_uris, '') <> ''%s LIMIT 120", tsExpr, orderExpr)
+		sqlRows, qErr := db.QueryContext(ctx, query)
+		if qErr != nil {
+			return nil, qErr
+		}
+		defer sqlRows.Close()
+		var out []row
+		for sqlRows.Next() {
+			var uris, rawTS string
+			if err := sqlRows.Scan(&uris, &rawTS); err != nil {
+				return nil, err
+			}
+			out = append(out, row{uris: strings.TrimSpace(uris), ts: parseHostTimestamp(rawTS)})
+		}
+		return out, sqlRows.Err()
+	})
+	if err != nil {
+		return
+	}
+	for _, r := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		var items []string
+		if strings.HasPrefix(r.uris, "[") {
+			_ = json.Unmarshal([]byte(r.uris), &items)
+		} else if r.uris != "" {
+			items = []string{r.uris}
+		}
+		for _, item := range items {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			p := workspaceURIPath(item)
+			if p == "" && filepath.IsAbs(item) {
+				p = item
+			}
+			if p != "" {
+				add(p, r.ts)
+			}
+		}
+	}
+}
+
+func hostSQLiteColumns(ctx context.Context, db *sql.DB, table string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var name string
+		var cid, typ, notNull, dflt, pk any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols = append(cols, name)
+	}
+	return cols, rows.Err()
+}
+
+func parseHostTimestamp(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts.UTC().Format(time.RFC3339)
+	}
+	if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+		if n >= 1_000_000_000_000 {
+			return time.UnixMilli(n).UTC().Format(time.RFC3339)
+		}
+		return time.Unix(n, 0).UTC().Format(time.RFC3339)
+	}
+	return ""
 }
 
 func addWorkspaceProjects[V any](ctx context.Context, projects map[string]V, add func(string, string)) {

@@ -149,10 +149,39 @@ func (a *Controller) onboardingProcSummaryLabel() string {
 	}
 }
 
+func (a *Controller) onboardingHistoryTargetPaths() []string {
+	ob := &a.onboarding
+	var paths []string
+	for _, cand := range a.onboardingProjectCandidates() {
+		if !cand.Joined && strings.TrimSpace(cand.Path) != "" && ob.SelectedProjects[cand.Path] && !ob.HistoryImportedPaths[cand.Path] {
+			paths = append(paths, cand.Path)
+		}
+	}
+	return paths
+}
+
+func (a *Controller) onboardingHistoryStatusNote() string {
+	ob := &a.onboarding
+	if ob.HistoryJobDone {
+		if ob.HistoryJobQA > 0 {
+			return fmt.Sprintf("已归档 %d 个会话 · %d 条问答（支持 ⌘K 搜索）", max(1, ob.HistoryJobSessions), ob.HistoryJobQA)
+		}
+		return "已完成历史会话核对归档（支持 ⌘K 搜索）"
+	}
+	if ob.HistoryJobRunning {
+		if ob.HistoryJobQA > 0 {
+			return fmt.Sprintf("已归档 %d 个会话 · %d 条问答 · 约需几分钟，无需在此等待", ob.HistoryJobSessions, ob.HistoryJobQA)
+		}
+		return fmt.Sprintf("已归档 %d 个会话 · 约需几分钟，无需在此等待", ob.HistoryJobSessions)
+	}
+	return "已在守护进程后台启动异步归档"
+}
+
 func (a *Controller) onboardingReviewSummary() (string, bool) {
 	pendingAgents := a.onboardingSelectedPendingAgents()
 	pendingProjects := a.onboardingSelectedPendingProjects()
 	procPending := a.onboardingProcPending()
+	historyPending := a.onboarding.ImportHistory && len(a.onboardingHistoryTargetPaths()) > 0
 
 	var parts []string
 	if len(pendingAgents) > 0 {
@@ -165,6 +194,9 @@ func (a *Controller) onboardingReviewSummary() (string, bool) {
 		if lbl := a.onboardingProcSummaryLabel(); lbl != "" {
 			parts = append(parts, "用 "+lbl+" 提炼")
 		}
+	}
+	if historyPending {
+		parts = append(parts, "后台异步导入历史对话")
 	}
 	noProject := len(pendingProjects) == 0 && !a.onboardingAnyProjectJoined()
 	if len(parts) > 0 {
@@ -409,6 +441,9 @@ func (a *Controller) onboardingReviewBody(c *ui.Context, tok *kitui.Tokens) {
 					a.addOnboardingManualFolder(files[0])
 				}
 			}
+
+			// Optional background historical conversation import row (default OFF)
+			a.onboardingReviewHistoryRow(c, tok)
 		})
 		ui.Row(c.Key("ob-proj-note")).Margin(kitui.Sp2, 0, 0, 0).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, onboardingLockIcon).FontSize(12).TextColor(tok.Text3).Shrink(0)
@@ -527,6 +562,111 @@ func (a *Controller) onboardingReviewBody(c *ui.Context, tok *kitui.Tokens) {
 		// --- Section 3: Memory Extraction (single summary row + "更改…") ---
 		onboardingSectionHeader(c, tok, "记忆提炼", "在后台把对话整理成可召回的记忆", nil)
 		a.onboardingReviewProcCard(c, tok)
+	})
+}
+
+func onboardingBadgePill(c *ui.Context, tok *kitui.Tokens, text string, bg, fg ui.Color) {
+	ui.Row(c).Height(20).Padding(0, 6).Radius(kitui.RadiusSmall).Background(bg).
+		AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+		ui.Text(c, text).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(500).TextColor(fg).SingleLine()
+	})
+}
+
+func (a *Controller) onboardingReviewHistoryRow(c *ui.Context, tok *kitui.Tokens) {
+	ob := &a.onboarding
+	hTargets := a.onboardingHistoryTargetPaths()
+
+	if len(hTargets) == 0 && (ob.HistoryJobRunning || ob.HistoryJobDone) {
+		ui.Row(c.Key("ob-proj-history-status")).FillWidth().MinHeight(48).Padding(kitui.Sp2, kitui.Sp4).
+			AlignItems(ui.Center).Gap(kitui.Sp3).Children(func() {
+			onboardingIconTile(c, tok, onboardingClockIcon)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, "本机历史对话导入").Font(kitui.FontUI).FontSize(kitui.FSBody).FontWeight(500).TextColor(tok.Text1).SingleLine()
+				ui.Text(c, a.onboardingHistoryStatusNote()).Font(kitui.FontUI).FontSize(kitui.FSCaption).TextColor(tok.Text3).LineHeight(1.45)
+			})
+			if ob.HistoryJobRunning {
+				ui.Row(c).Height(22).Padding(0, kitui.Sp2).Radius(kitui.RadiusSmall).Background(tok.AccentSoft).
+					AlignItems(ui.Center).Gap(5).Shrink(0).Children(func() {
+					kitui.Spinner(c, tok)
+					ui.Text(c, "后台运行中").Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(500).TextColor(tok.Accent).SingleLine()
+				})
+			} else {
+				ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+					kitui.StatusDot(c, tok, "ok")
+					ui.Text(c, "已归档").Font(kitui.FontUI).FontSize(kitui.FSFootnote).TextColor(tok.Text2).SingleLine()
+				})
+			}
+		})
+		return
+	}
+
+	if len(hTargets) == 0 {
+		row := ui.Row(c.Key("ob-proj-history")).FillWidth().MinHeight(48).Padding(kitui.Sp2, kitui.Sp4).
+			AlignItems(ui.Center).Gap(kitui.Sp3).Opacity(0.55).Cursor(ui.CursorPointer).
+			OnClick(func() {
+				a.showOnboardingToast("请先在上方勾选至少一个要加入的项目", false)
+			})
+		row.Children(func() {
+			onboardingIconTile(c, tok, onboardingClockIcon)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
+					ui.Text(c, "同时导入本机已有的历史对话").Font(kitui.FontUI).FontSize(kitui.FSBody).FontWeight(500).TextColor(tok.Text1).SingleLine()
+					onboardingBadgePill(c, tok, "默认关闭", tok.Fill2, tok.Text3)
+				})
+				ui.Text(c, "先勾选要加入的项目 · 会话较多时约需几分钟，也可进入后在项目「管理」中按需导入").
+					Font(kitui.FontUI).FontSize(kitui.FSCaption).TextColor(tok.Text3).LineHeight(1.45)
+			})
+			swVal := false
+			kitui.Switch(c, tok, "ob-sw-history-disabled", &swVal, "", func() {
+				a.showOnboardingToast("请先在上方勾选至少一个要加入的项目", false)
+			}).Disabled(true).Label("同时导入本机已有的历史对话")
+		})
+		return
+	}
+
+	ui.Column(c.Key("ob-proj-history-entry")).FillWidth().Gap(0).Children(func() {
+		row := ui.Row(c.Key("ob-proj-history")).FillWidth().MinHeight(48).Padding(kitui.Sp2, kitui.Sp4).
+			AlignItems(ui.Center).Gap(kitui.Sp3).Cursor(ui.CursorPointer)
+		row.Background(kitui.HoverColor(row, "ob-hist-bg", ui.Transparent, tok.Hover)).
+			OnClick(func() {
+				ob.ImportHistory = !ob.ImportHistory
+			})
+		row.Children(func() {
+			onboardingIconTile(c, tok, onboardingClockIcon)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
+					ui.Text(c, "同时导入所选项目的本机历史对话").Font(kitui.FontUI).FontSize(kitui.FSBody).FontWeight(500).TextColor(tok.Text1).SingleLine()
+					if ob.ImportHistory {
+						onboardingBadgePill(c, tok, "约需几分钟 · 后台导入", tok.Warning.Alpha(0.14), tok.Warning)
+					} else {
+						onboardingBadgePill(c, tok, "默认关闭", tok.Fill2, tok.Text3)
+					}
+				})
+				ui.Text(c, "归档 Codex、TRAE CLI、Claude Code、pi、Antigravity 已有会话供全文搜索，不消耗模型额度").
+					Font(kitui.FontUI).FontSize(kitui.FSCaption).TextColor(tok.Text3).LineHeight(1.45)
+			})
+			swVal := ob.ImportHistory
+			kitui.Switch(c, tok, "ob-sw-history", &swVal, "", func() {
+				ob.ImportHistory = swVal
+			}).Label("同时导入所选项目的本机历史对话")
+		})
+
+		if ob.ImportHistory {
+			ui.Box(c.Key("ob-proj-history-warn")).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+36).Children(func() {
+				ui.Row(c).FillWidth().Padding(kitui.Sp2, kitui.Sp3).Gap(kitui.Sp2).Radius(kitui.Radius).
+					Background(tok.Warning.Alpha(0.10)).Border(1, tok.Warning.Alpha(0.24)).AlignItems(ui.Start).Children(func() {
+					ui.Box(c).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
+						ui.Icon(c, onboardingClockIcon).FontSize(13).TextColor(tok.Warning)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Text(c, "历史会话较多时约需几分钟，将在后台导入").
+							Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(600).TextColor(tok.Text1).LineHeight(1.45)
+						ui.Text(c, "仅在本地归档会话原文并建立全文索引，不调用大模型。点「应用」后交给守护进程在后台处理，不会阻塞向导；也可保持关闭，稍后在项目「管理」中按需导入。").
+							Font(kitui.FontUI).FontSize(kitui.FSCaption).TextColor(tok.Text2).LineHeight(1.55)
+					})
+				})
+			})
+		}
 	})
 }
 

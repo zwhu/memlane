@@ -188,7 +188,7 @@ func TestOnboardingReviewFilesSheetAndApplySequence(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			createdProjects = append(createdProjects, body.Workspace)
 			revision++
-			_ = writeJSON(w, map[string]any{"project": AccessProject{ID: "proj-1", Name: projName, Dataset: "ds-1", Aliases: []string{body.Workspace}}})
+			_ = writeJSON(w, AccessProject{ID: "proj-1", Name: projName, Dataset: "ds-1", Aliases: []string{body.Workspace}})
 		case r.Method == http.MethodPut && r.URL.Path == "/api/generation/profiles/agent-codex":
 			_ = writeJSON(w, map[string]any{"result": GenerationRef{ID: "agent-codex", Revision: 2}})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/generation/validate":

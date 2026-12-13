@@ -90,6 +90,11 @@ func TestProjectHistoryImportTwoStepUIAndGenerationGuard(t *testing.T) {
 					ImportedQACount: 3,
 				}},
 			})
+		case "/api/history-imports/status":
+			_ = json.NewEncoder(w).Encode(wire.HistoryImportStatusResponse{
+				Running:   false,
+				ProjectID: "p",
+			})
 		case "/api/projects":
 			_ = json.NewEncoder(w).Encode(a.access.Directory)
 		default:
@@ -97,11 +102,12 @@ func TestProjectHistoryImportTwoStepUIAndGenerationGuard(t *testing.T) {
 		}
 	})}
 
-	// Cold-start / initial Project「管理」render must fire ZERO /api/history-imports/* requests.
+	// Cold-start / initial Project「管理」render must fire ZERO scan/import requests (only one-shot status sync).
 	a.OpenProjectManagement("p")
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Scroll(900, 650, 0, 700)
 	tt.Frame()
+	drainUpdates()
 	if scanCalls.Load() != 0 || importCalls.Load() != 0 {
 		t.Fatalf("unexpected cold-start history requests: scan=%d import=%d", scanCalls.Load(), importCalls.Load())
 	}
@@ -234,6 +240,11 @@ func TestProjectHistoryImportFailureStatusAuthWithdrawalAndDirectoryCleanup(t *t
 					},
 				})
 			}
+		case "/api/history-imports/status":
+			_ = json.NewEncoder(w).Encode(wire.HistoryImportStatusResponse{
+				Running:   false,
+				ProjectID: "p",
+			})
 		case "/api/projects":
 			_ = json.NewEncoder(w).Encode(a.access.Directory)
 		default:

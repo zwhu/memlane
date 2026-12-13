@@ -56,16 +56,16 @@ func mustJSONLine(t *testing.T, v any) string {
 }
 
 func TestSupportedKindsAndNormalization(t *testing.T) {
-	want := []AgentKind{agents.HostCodex, agents.HostClaudeCode, agents.HostPi, agents.HostAntigravity}
+	want := []AgentKind{agents.HostCodex, agents.HostTraeX, agents.HostClaudeCode, agents.HostPi, agents.HostAntigravity}
 	if got := SupportedKinds(); !slices.Equal(got, want) {
 		t.Fatalf("SupportedKinds() = %v, want %v", got, want)
 	}
-	for _, kind := range []string{"codex", "claude_code", "claude-code", "pi", "antigravity", "AGY"} {
+	for _, kind := range []string{"codex", "traex", "trae-cli", "traecli", "claude_code", "claude-code", "pi", "antigravity", "AGY"} {
 		if !IsSupportedKind(kind) {
 			t.Errorf("IsSupportedKind(%q) = false, want true", kind)
 		}
 	}
-	for _, deferred := range []string{"cursor", "trae_ide", "traex", "opencode", "unknown", ""} {
+	for _, deferred := range []string{"cursor", "trae_ide", "opencode", "unknown", ""} {
 		if IsSupportedKind(deferred) {
 			t.Errorf("IsSupportedKind(%q) = true, want false", deferred)
 		}

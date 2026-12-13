@@ -64,6 +64,7 @@ type onboardingApplyStatus string
 const (
 	applyWait onboardingApplyStatus = "wait"
 	applyRun  onboardingApplyStatus = "run"
+	applyBg   onboardingApplyStatus = "bg"
 	applyOK   onboardingApplyStatus = "ok"
 	applyWarn onboardingApplyStatus = "warn"
 	applyFail onboardingApplyStatus = "fail"
@@ -72,8 +73,9 @@ const (
 
 type onboardingApplyItem struct {
 	ID        string
-	Kind      string // "skill", "agent", "project", "verify", "enable"
+	Kind      string // "skill", "agent", "project", "verify", "enable", "history"
 	Ref       string
+	Refs      []string
 	Label     string
 	Sub       string
 	Note      string
@@ -84,13 +86,14 @@ type onboardingApplyItem struct {
 }
 
 type onboardingApplyState struct {
-	Run     uint64
-	Items   []onboardingApplyItem
-	Current int
-	Running bool
-	Done    bool
-	Failed  bool
-	Cancel  context.CancelFunc
+	Run             uint64
+	Items           []onboardingApplyItem
+	Current         int
+	Running         bool
+	Done            bool
+	Failed          bool
+	CreatedProjects map[string]string // clean path -> newly created ProjectID in this Apply run
+	Cancel          context.CancelFunc
 }
 
 type onboardingProcSheetDraft struct {
@@ -132,6 +135,18 @@ type onboardingState struct {
 	ProcChosen    bool
 	ProcConfirmed bool
 	ProcSkipMode  bool
+
+	// History import (Stage 2: Review -> Stage 2b: Apply background handoff)
+	ImportHistory        bool // default false
+	HistoryJobRunning    bool
+	HistoryJobDone       bool
+	HistoryJobRunID      string
+	HistoryJobSessions   int
+	HistoryJobQA         int
+	HistoryImportedPaths map[string]bool
+	historyPollTimer     *time.Timer
+	historyPollGen       uint64
+	historyPollInFlight  bool
 
 	// Apply execution (Stage 2b: Apply)
 	Apply onboardingApplyState
@@ -277,6 +292,18 @@ func (a *Controller) onboardingNeedsRuntime() bool {
 	return a.config.ProjectControl == nil || a.environment.Busy || (a.config.FirstInstall != nil && !a.environment.RuntimeStarted)
 }
 
+func (ob *onboardingState) stopHistoryPoll() {
+	if ob == nil {
+		return
+	}
+	ob.historyPollGen++
+	if ob.historyPollTimer != nil {
+		ob.historyPollTimer.Stop()
+		ob.historyPollTimer = nil
+	}
+	ob.historyPollInFlight = false
+}
+
 func (a *Controller) cancelOnboardingApply() {
 	ap := &a.onboarding.Apply
 	if ap.Cancel != nil {
@@ -285,6 +312,7 @@ func (a *Controller) cancelOnboardingApply() {
 	}
 	ap.Run++
 	ap.Running = false
+	a.onboarding.stopHistoryPoll()
 }
 
 // --- Runtime bootstrap ---
@@ -618,6 +646,10 @@ func onboardingStatusCircle(c *ui.Context, tok *kitui.Tokens, state string) {
 		ui.Box(c).Size(18, 18).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 			kitui.Spinner(c, tok)
 		})
+	case "bg":
+		ui.Box(c).Size(18, 18).Radius(9).Shrink(0).Background(tok.AccentSoft).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			kitui.Spinner(c, tok)
+		})
 	case "ok":
 		ui.Box(c).Size(18, 18).Radius(9).Shrink(0).Background(tok.OK.Alpha(0.14)).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 			ui.Icon(c, kitui.IconCheck).FontSize(11).TextColor(tok.OK)
@@ -791,7 +823,18 @@ func (a *Controller) onboardingFooter(c *ui.Context, tok *kitui.Tokens, stage on
 				case ap.Failed:
 					ui.Text(c, "其他设置已生效").Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine()
 				default:
-					ui.Text(c, "原配置已备份到 "+onboardingBackupDir).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine()
+					hasBg := false
+					for _, it := range ap.Items {
+						if it.Status == applyBg {
+							hasBg = true
+							break
+						}
+					}
+					footHint := "原配置已备份到 " + onboardingBackupDir
+					if hasBg {
+						footHint = "历史对话正在后台导入，不影响现在试用或关窗"
+					}
+					ui.Text(c, footHint).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine()
 				}
 			})
 			switch {
@@ -915,7 +958,7 @@ func (a *Controller) initialSetupShell(c *ui.Context) {
 					a.onboardingTryBody(c, tok)
 				})
 			default:
-				ui.Scroll(c.Key("onboarding-body-"+string(stage))).Grow(1).MinHeight(0).FillWidth().TrackScroll(&a.onboarding.Scroll).
+				ui.Scroll(c.Key("onboarding-body-" + string(stage))).Grow(1).MinHeight(0).FillWidth().TrackScroll(&a.onboarding.Scroll).
 					Background(tok.Bg).Children(func() {
 					colW := onboardingColWidth
 					padTop := kitui.Sp8

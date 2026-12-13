@@ -3,6 +3,7 @@ package wire
 // HistoryImportScanRequest configures a read-only local agent history scan preview.
 type HistoryImportScanRequest struct {
 	ProjectID         string   `json:"project_id,omitempty"`
+	ProjectIDs        []string `json:"project_ids,omitempty"`
 	AgentKinds        []string `json:"agent_kinds,omitempty"`
 	IncludeToolTraces bool     `json:"include_tool_traces,omitempty"`
 }
@@ -62,9 +63,11 @@ type HistoryImportScanResponse struct {
 // HistoryImportRunRequest configures an archive-only historical conversation import run.
 type HistoryImportRunRequest struct {
 	ProjectID          string   `json:"project_id,omitempty"`
+	ProjectIDs         []string `json:"project_ids,omitempty"`
 	AgentKinds         []string `json:"agent_kinds,omitempty"`
 	IncludeToolTraces  bool     `json:"include_tool_traces,omitempty"`
 	DiscoverWorkspaces bool     `json:"discover_workspaces,omitempty"`
+	Async              bool     `json:"async,omitempty"`
 	Trigger            string   `json:"trigger,omitempty"`
 }
 
@@ -77,35 +80,37 @@ type HistoryImportSourceError struct {
 
 // HistoryImportRunSummary mirrors a persisted or in-flight historical import run receipt.
 type HistoryImportRunSummary struct {
-	RunID                   string                     `json:"run_id"`
-	ScopeID                 string                     `json:"scope_id,omitempty"`
-	ProjectID               string                     `json:"project_id,omitempty"`
-	Trigger                 string                     `json:"trigger,omitempty"`
-	RequestedProjectID      string                     `json:"requested_project_id,omitempty"`
-	RequestedAgentKinds     []string                   `json:"requested_agent_kinds,omitempty"`
-	IncludeToolTraces       bool                       `json:"include_tool_traces,omitempty"`
-	DiscoverWorkspaces      bool                       `json:"discover_workspaces,omitempty"`
-	Status                  string                     `json:"status"`
-	Phase                   string                     `json:"phase,omitempty"`
-	ErrorCode               string                     `json:"error_code,omitempty"`
-	AttemptCount            int                        `json:"attempt_count"`
-	StartedAt               string                     `json:"started_at,omitempty"`
-	FinishedAt              string                     `json:"finished_at,omitempty"`
-	FilesScanned            int                        `json:"files_scanned"`
-	FilesUnchanged          int                        `json:"files_unchanged"`
-	SessionsTouched         int                        `json:"sessions_touched"`
-	ImportedQACount         int                        `json:"imported_qa_count"`
-	ImportedTraceCount      int                        `json:"imported_trace_count"`
-	DedupSkippedCount       int                        `json:"dedup_skipped_count"`
-	FilteredCount           int                        `json:"filtered_count"`
-	MalformedCount          int                        `json:"malformed_count"`
-	UnmatchedWorkspaceCount int                        `json:"unmatched_workspace_count"`
-	DiscoveredRecordedCount int                        `json:"discovered_recorded_count"`
-	FailedSourceCount       int                        `json:"failed_source_count"`
-	TouchedProjectIDs       []string                   `json:"touched_project_ids,omitempty"`
-	TouchedDatasetIDs       []string                   `json:"touched_dataset_ids,omitempty"`
-	SourceErrors            []HistoryImportSourceError `json:"source_errors,omitempty"`
-	UpdatedAt               string                     `json:"updated_at,omitempty"`
+	RunID                   string                       `json:"run_id"`
+	ScopeID                 string                       `json:"scope_id,omitempty"`
+	ProjectID               string                       `json:"project_id,omitempty"`
+	Trigger                 string                       `json:"trigger,omitempty"`
+	RequestedProjectID      string                       `json:"requested_project_id,omitempty"`
+	RequestedProjectIDs     []string                     `json:"requested_project_ids,omitempty"`
+	RequestedAgentKinds     []string                     `json:"requested_agent_kinds,omitempty"`
+	IncludeToolTraces       bool                         `json:"include_tool_traces,omitempty"`
+	DiscoverWorkspaces      bool                         `json:"discover_workspaces,omitempty"`
+	Status                  string                       `json:"status"`
+	Phase                   string                       `json:"phase,omitempty"`
+	ErrorCode               string                       `json:"error_code,omitempty"`
+	AttemptCount            int                          `json:"attempt_count"`
+	StartedAt               string                       `json:"started_at,omitempty"`
+	FinishedAt              string                       `json:"finished_at,omitempty"`
+	FilesScanned            int                          `json:"files_scanned"`
+	FilesUnchanged          int                          `json:"files_unchanged"`
+	SessionsTouched         int                          `json:"sessions_touched"`
+	ImportedQACount         int                          `json:"imported_qa_count"`
+	ImportedTraceCount      int                          `json:"imported_trace_count"`
+	DedupSkippedCount       int                          `json:"dedup_skipped_count"`
+	FilteredCount           int                          `json:"filtered_count"`
+	MalformedCount          int                          `json:"malformed_count"`
+	UnmatchedWorkspaceCount int                          `json:"unmatched_workspace_count"`
+	DiscoveredRecordedCount int                          `json:"discovered_recorded_count"`
+	FailedSourceCount       int                          `json:"failed_source_count"`
+	TouchedProjectIDs       []string                     `json:"touched_project_ids,omitempty"`
+	TouchedDatasetIDs       []string                     `json:"touched_dataset_ids,omitempty"`
+	Projects                []HistoryImportProjectResult `json:"projects,omitempty"`
+	SourceErrors            []HistoryImportSourceError   `json:"source_errors,omitempty"`
+	UpdatedAt               string                       `json:"updated_at,omitempty"`
 }
 
 // HistoryImportProjectResult summarizes archive-only historical records imported into one project.
@@ -122,8 +127,9 @@ type HistoryImportProjectResult struct {
 	FilteredCount      int    `json:"filtered_count"`
 }
 
-// HistoryImportRunResponse returns the completed batch run receipt and per-project totals.
+// HistoryImportRunResponse returns the accepted or completed batch run receipt and per-project totals.
 type HistoryImportRunResponse struct {
+	Accepted            bool                         `json:"accepted,omitempty"`
 	Run                 HistoryImportRunSummary      `json:"run"`
 	Projects            []HistoryImportProjectResult `json:"projects"`
 	UnmatchedWorkspaces []HistoryUnmatchedWorkspace  `json:"unmatched_workspaces"`

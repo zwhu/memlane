@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/core/wire"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 	kitui "github.com/zwhu/memlane/kit/ui"
@@ -80,6 +83,18 @@ func (a *Controller) buildOnboardingApplyItems() []onboardingApplyItem {
 			Status: applyWait,
 		})
 	}
+	if a.onboarding.ImportHistory {
+		if hTargets := a.onboardingHistoryTargetPaths(); len(hTargets) > 0 {
+			items = append(items, onboardingApplyItem{
+				ID:     "history",
+				Kind:   "history",
+				Refs:   hTargets,
+				Label:  "导入所选项目的本机历史对话",
+				Sub:    "转入守护进程后台异步归档并建立全文索引（零模型调用）",
+				Status: applyWait,
+			})
+		}
+	}
 	if procPending {
 		items = append(items,
 			onboardingApplyItem{
@@ -119,6 +134,7 @@ func (a *Controller) startOnboardingApply() {
 	ap.Running = true
 	ap.Done = false
 	ap.Failed = false
+	ap.CreatedProjects = make(map[string]string)
 	a.onboarding.Stage = onboardingStageApply
 	a.onboarding.Scroll.Y = 0
 	a.ensureOnboardingFirstMemorySince()
@@ -285,7 +301,32 @@ func (a *Controller) runOnboardingApplySequence(ctx context.Context, run uint64,
 			_ = skillDone
 
 		case "project":
-			a.applyOnboardingProjectItem(ctx, run, idx, item.Ref, apiCl)
+			if pid := a.applyOnboardingProjectItem(ctx, run, idx, item.Ref, apiCl); pid != "" {
+				cleanRef := filepath.Clean(strings.TrimSpace(item.Ref))
+				recCh := make(chan struct{})
+				a.dispatch(func() {
+					if a.onboarding.Apply.Run == run {
+						setMap(&a.onboarding.Apply.CreatedProjects, cleanRef, pid)
+					}
+					close(recCh)
+				})
+				<-recCh
+			}
+
+		case "history":
+			var createdSnap map[string]string
+			snapCh := make(chan struct{})
+			a.dispatch(func() {
+				if a.onboarding.Apply.Run == run && len(a.onboarding.Apply.CreatedProjects) > 0 {
+					createdSnap = make(map[string]string, len(a.onboarding.Apply.CreatedProjects))
+					for k, v := range a.onboarding.Apply.CreatedProjects {
+						createdSnap[k] = v
+					}
+				}
+				close(snapCh)
+			})
+			<-snapCh
+			a.applyOnboardingHistoryItem(ctx, run, idx, item.Refs, createdSnap, apiCl)
 
 		case "verify":
 			ref, dir, ok := a.applyOnboardingVerifyItem(ctx, run, idx, client, apiCl)
@@ -401,7 +442,7 @@ func (a *Controller) applyOnboardingAgentItem(ctx context.Context, run uint64, i
 	})
 }
 
-func (a *Controller) applyOnboardingProjectItem(ctx context.Context, run uint64, idx int, path string, apiCl *api.Client) {
+func (a *Controller) applyOnboardingProjectItem(ctx context.Context, run uint64, idx int, path string, apiCl *api.Client) string {
 	var name string
 	var rev int64
 	ch := make(chan struct{})
@@ -425,9 +466,8 @@ func (a *Controller) applyOnboardingProjectItem(ctx context.Context, run uint64,
 	if err := apiCl.ControlProjects(ctx, &curDir); err == nil {
 		rev = curDir.Revision
 	}
-	var created struct {
-		Project AccessProject `json:"project"`
-	}
+	// Gateway POST /api/projects returns a flat top-level AccessProject JSON.
+	var created AccessProject
 	if err := apiCl.ControlCreateProject(ctx, rev, name, path, "", nil, &created); err != nil {
 		msg := ControlUserError(err)
 		a.dispatch(func() {
@@ -436,10 +476,28 @@ func (a *Controller) applyOnboardingProjectItem(ctx context.Context, run uint64,
 				a.onboarding.Apply.Items[idx].Note = "加入失败：" + msg
 			}
 		})
-		return
+		return ""
 	}
 	var updatedDir AccessDirectory
 	dirErr := apiCl.ControlProjects(ctx, &updatedDir)
+	createdID := strings.TrimSpace(created.ID)
+	if createdID == "" && dirErr == nil {
+		cleanTarget := filepath.Clean(strings.TrimSpace(path))
+		for _, proj := range updatedDir.Projects {
+			if proj.ID == "" || proj.IsProtected() {
+				continue
+			}
+			for _, al := range proj.Aliases {
+				if alTrim := strings.TrimSpace(al); alTrim != "" && filepath.Clean(alTrim) == cleanTarget {
+					createdID = strings.TrimSpace(proj.ID)
+					break
+				}
+			}
+			if createdID != "" {
+				break
+			}
+		}
+	}
 	a.dispatch(func() {
 		if a.onboarding.Apply.Run != run {
 			return
@@ -450,6 +508,7 @@ func (a *Controller) applyOnboardingProjectItem(ctx context.Context, run uint64,
 		}
 		a.onboarding.Apply.Items[idx].Status = applyOK
 	})
+	return createdID
 }
 
 func (a *Controller) applyOnboardingVerifyItem(ctx context.Context, run uint64, idx int, client ProjectControlClient, apiCl *api.Client) (GenerationRef, GenerationDirectory, bool) {
@@ -639,6 +698,226 @@ func (a *Controller) applyOnboardingEnableItem(ctx context.Context, run uint64, 
 	return true
 }
 
+func (a *Controller) applyOnboardingHistoryItem(ctx context.Context, run uint64, idx int, targetPaths []string, createdProjects map[string]string, apiCl *api.Client) {
+	var (
+		projectIDs    []string
+		importedPaths []string
+	)
+	for _, rawPath := range targetPaths {
+		trimmed := strings.TrimSpace(rawPath)
+		if trimmed == "" {
+			continue
+		}
+		clean := filepath.Clean(trimmed)
+		if pid := strings.TrimSpace(createdProjects[clean]); pid != "" {
+			if !slices.Contains(projectIDs, pid) {
+				projectIDs = append(projectIDs, pid)
+			}
+			importedPaths = append(importedPaths, rawPath)
+		}
+	}
+
+	if len(projectIDs) == 0 {
+		a.dispatch(func() {
+			if a.onboarding.Apply.Run != run {
+				return
+			}
+			a.onboarding.Apply.Items[idx].Status = applyWarn
+			a.onboarding.Apply.Items[idx].Note = "未找到本次新加入的目标项目，稍后可在项目「管理」中按需导入"
+		})
+		return
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	resp, err := apiCl.RunHistoryImport(reqCtx, wire.HistoryImportRunRequest{
+		ProjectIDs: projectIDs,
+		Async:      true,
+		Trigger:    "onboarding",
+	})
+	cancel()
+
+	if err != nil {
+		var apiErr *api.APIError
+		note := "未能启动后台导入：" + formatHistoryImportError(err, "请稍后在项目「管理」中重试")
+		if errors.As(err, &apiErr) && apiErr.IsConflict() {
+			note = "守护进程已有历史导入正在运行，稍后可在项目「管理」中查看进度"
+		}
+		a.dispatch(func() {
+			if a.onboarding.Apply.Run != run {
+				return
+			}
+			a.onboarding.Apply.Items[idx].Status = applyWarn
+			a.onboarding.Apply.Items[idx].Note = note
+		})
+		return
+	}
+
+	a.dispatch(func() {
+		if a.onboarding.Apply.Run != run {
+			return
+		}
+		ob := &a.onboarding
+		for _, p := range importedPaths {
+			setMap(&ob.HistoryImportedPaths, p, true)
+		}
+		ob.ImportHistory = false
+		ob.HistoryJobRunID = resp.Run.RunID
+		ob.HistoryJobSessions = resp.Run.SessionsTouched
+		ob.HistoryJobQA = resp.Run.ImportedQACount
+
+		if resp.Accepted || resp.Run.Status == "running" {
+			ob.HistoryJobRunning = true
+			ob.HistoryJobDone = false
+			ob.Apply.Items[idx].Status = applyBg
+			ob.Apply.Items[idx].Note = "已归档 0 个会话 · 约需几分钟，无需在此等待"
+			a.scheduleOnboardingHistoryPoll(1500 * time.Millisecond)
+			return
+		}
+
+		ob.HistoryJobRunning = false
+		ob.HistoryJobDone = true
+		if errMsg := formatHistoryRunStatusError(resp.Run); errMsg != "" {
+			ob.Apply.Items[idx].Status = applyWarn
+			ob.Apply.Items[idx].Note = errMsg
+		} else {
+			ob.Apply.Items[idx].Status = applyOK
+			ob.Apply.Items[idx].Note = a.onboardingHistoryStatusNote()
+		}
+		if a.host.InvalidateDataset != nil {
+			for _, ds := range resp.Run.TouchedDatasetIDs {
+				if ds != "" {
+					a.host.InvalidateDataset(ds)
+				}
+			}
+		}
+	})
+}
+
+func (a *Controller) scheduleOnboardingHistoryPoll(delay time.Duration) {
+	ob := &a.onboarding
+	if !ob.HistoryJobRunning || !a.canDispatch() || a.windowIsHidden() {
+		return
+	}
+	if delay < 1500*time.Millisecond {
+		delay = 1500 * time.Millisecond
+	}
+	if ob.historyPollTimer != nil {
+		ob.historyPollTimer.Stop()
+		ob.historyPollTimer = nil
+	}
+	ob.historyPollGen++
+	gen := ob.historyPollGen
+	ob.historyPollTimer = time.AfterFunc(delay, func() {
+		if !a.canDispatch() {
+			return
+		}
+		a.dispatch(func() {
+			if a.onboarding.historyPollGen != gen {
+				return
+			}
+			a.onboarding.historyPollTimer = nil
+			a.pollOnboardingHistoryStatus(gen)
+		})
+	})
+}
+
+func (a *Controller) pollOnboardingHistoryStatus(gen uint64) {
+	ob := &a.onboarding
+	if !ob.HistoryJobRunning || ob.historyPollGen != gen || ob.historyPollInFlight || a.windowIsHidden() || !a.canDispatch() {
+		return
+	}
+	control, ok := a.accessClient()
+	if !ok {
+		return
+	}
+	authEpoch := a.authEpoch()
+	ob.historyPollInFlight = true
+	a.goTimeout(10*time.Second, func(ctx context.Context) func() {
+		var status wire.HistoryImportStatusResponse
+		apiCl, err := control.apiClient()
+		if err == nil {
+			status, err = apiCl.GetHistoryImportStatus(ctx, "")
+		}
+		return func() {
+			ob := &a.onboarding
+			if ob.historyPollGen != gen {
+				return
+			}
+			ob.historyPollInFlight = false
+			if a.authEpoch() != authEpoch {
+				ob.HistoryJobRunning = false
+				ob.stopHistoryPoll()
+				return
+			}
+			if !ob.HistoryJobRunning {
+				return
+			}
+			if err != nil {
+				if !a.windowIsHidden() {
+					a.scheduleOnboardingHistoryPoll(2 * time.Second)
+				}
+				return
+			}
+			if status.Running && status.ActiveRun != nil {
+				ob.HistoryJobSessions = status.ActiveRun.SessionsTouched
+				ob.HistoryJobQA = status.ActiveRun.ImportedQACount
+				for i := range ob.Apply.Items {
+					if ob.Apply.Items[i].Kind == "history" {
+						ob.Apply.Items[i].Status = applyBg
+						ob.Apply.Items[i].Note = a.onboardingHistoryStatusNote()
+					}
+				}
+				if !a.windowIsHidden() {
+					a.scheduleOnboardingHistoryPoll(1500 * time.Millisecond)
+				}
+				return
+			}
+
+			// Background job finished.
+			ob.HistoryJobRunning = false
+			ob.HistoryJobDone = true
+			var finished *wire.HistoryImportRunSummary
+			for i := range status.LatestRuns {
+				if ob.HistoryJobRunID != "" && status.LatestRuns[i].RunID == ob.HistoryJobRunID {
+					r := status.LatestRuns[i]
+					finished = &r
+					break
+				}
+			}
+			if finished == nil && ob.HistoryJobRunID == "" && len(status.LatestRuns) > 0 {
+				r := status.LatestRuns[0]
+				finished = &r
+			}
+			finalStatus := applyOK
+			if finished != nil {
+				ob.HistoryJobSessions = finished.SessionsTouched
+				ob.HistoryJobQA = finished.ImportedQACount
+				if formatHistoryRunStatusError(*finished) != "" {
+					finalStatus = applyWarn
+				}
+				if a.host.InvalidateDataset != nil {
+					for _, ds := range finished.TouchedDatasetIDs {
+						if ds != "" {
+							a.host.InvalidateDataset(ds)
+						}
+					}
+				}
+			}
+			note := a.onboardingHistoryStatusNote()
+			if finished != nil && finalStatus == applyWarn {
+				note = firstNonEmptyText(formatHistoryRunStatusError(*finished), note)
+			}
+			for i := range ob.Apply.Items {
+				if ob.Apply.Items[i].Kind == "history" {
+					ob.Apply.Items[i].Status = finalStatus
+					ob.Apply.Items[i].Note = note
+				}
+			}
+			a.RefreshProjectDirectory()
+		}
+	})
+}
+
 func (a *Controller) onboardingApplyBody(c *ui.Context, tok *kitui.Tokens) {
 	ap := &a.onboarding.Apply
 	if len(ap.Items) == 0 {
@@ -648,14 +927,21 @@ func (a *Controller) onboardingApplyBody(c *ui.Context, tok *kitui.Tokens) {
 	if ap.Running {
 		c.After(500 * time.Millisecond)
 	}
+	if a.onboarding.HistoryJobRunning && a.onboarding.historyPollTimer == nil && !a.onboarding.historyPollInFlight && !a.windowIsHidden() {
+		a.scheduleOnboardingHistoryPoll(1500 * time.Millisecond)
+	}
 
 	doneCount, warnCount := 0, 0
+	hasBg := false
 	for _, it := range ap.Items {
-		if it.Status == applyOK || it.Status == applyWarn || it.Status == applySkip {
+		if it.Status == applyOK || it.Status == applyWarn || it.Status == applySkip || it.Status == applyBg {
 			doneCount++
 		}
 		if it.Status == applyWarn {
 			warnCount++
+		}
+		if it.Status == applyBg {
+			hasBg = true
 		}
 	}
 	title := "正在应用设置"
@@ -665,7 +951,9 @@ func (a *Controller) onboardingApplyBody(c *ui.Context, tok *kitui.Tokens) {
 		lead = "其他设置已经生效，不受影响。换一种提炼方式或稍后再配都可以。"
 	} else if ap.Done {
 		title = "设置好了"
-		if warnCount > 0 {
+		if hasBg {
+			lead = "历史对话正在守护进程后台导入（会话较多时约需几分钟），现在就可以直接继续。"
+		} else if warnCount > 0 {
 			lead = fmt.Sprintf("有 %d 项需要你稍后顺手处理，不影响继续。", warnCount)
 		} else {
 			lead = "接下来花一分钟，亲眼看看它怎么工作。"
@@ -702,7 +990,7 @@ func (a *Controller) onboardingApplyBody(c *ui.Context, tok *kitui.Tokens) {
 					elapsed = time.Since(it.StartedAt)
 				}
 
-				ui.Column(c.Key("ob-apply-entry-"+it.ID)).FillWidth().Gap(0).Children(func() {
+				ui.Column(c.Key("ob-apply-entry-" + it.ID)).FillWidth().Gap(0).Children(func() {
 					row := ui.Row(c.Key("ob-apply-row-"+it.ID)).FillWidth().MinHeight(48).Padding(kitui.Sp2, kitui.Sp4).
 						AlignItems(ui.Center).Gap(kitui.Sp3)
 					if dimmed {
@@ -727,6 +1015,8 @@ func (a *Controller) onboardingApplyBody(c *ui.Context, tok *kitui.Tokens) {
 						if it.Kind == "verify" && (it.Status == applyRun || it.Status == applyFail) {
 							ui.Text(c, fmt.Sprintf("%.1f 秒", elapsed.Seconds())).
 								Font(kitui.FontMono).FontSize(kitui.FSCaption).FontFeatures("tnum").TextColor(tok.Text3).Shrink(0).SingleLine()
+						} else if it.Status == applyBg {
+							onboardingBadgePill(c, tok, "后台运行中", tok.AccentSoft, tok.Accent)
 						}
 					})
 

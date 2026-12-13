@@ -73,6 +73,12 @@ func ParseFileStream(ctx context.Context, src SourceFile, opts ParseOptions, cb 
 	if !filepath.IsAbs(sourcePath) {
 		return ParseResult{}, fmt.Errorf("%w: non-absolute path %q", ErrInvalidSource, src.SourcePath)
 	}
+	if kind == agents.HostCodex || kind == agents.HostTraeX {
+		if dbPath, threadID, ok := splitSQLiteThreadSourcePath(sourcePath); ok {
+			src.AgentKind = kind
+			return parseCodexSQLiteThread(ctx, src, dbPath, threadID, opts, cb)
+		}
+	}
 	f, info, err := openRegularNoFollow(sourcePath)
 	if err != nil {
 		return ParseResult{}, err
@@ -135,24 +141,24 @@ func ParseFileStream(ctx context.Context, src SourceFile, opts ParseOptions, cb 
 	src.HeadFingerprint = headSum
 
 	st := &streamState{
-		ctx:               ctx,
-		src:               src,
-		file:              f,
-		headBytes:         headBytes,
-		opts:              opts,
-		cb:                cb,
-		maxLineBytes:      maxLine,
-		resumeOffset:      resumeOffset,
-		committedOffset:   resumeOffset,
-		nextTurnIndex:     baseTurnIndex,
-		lastMessageID:     prevLastMsgID,
-		lastEventAt:       prevLastEvent,
-		diagnostics:       ParseDiagnostics{ResetFromZero: resetFromZero},
+		ctx:             ctx,
+		src:             src,
+		file:            f,
+		headBytes:       headBytes,
+		opts:            opts,
+		cb:              cb,
+		maxLineBytes:    maxLine,
+		resumeOffset:    resumeOffset,
+		committedOffset: resumeOffset,
+		nextTurnIndex:   baseTurnIndex,
+		lastMessageID:   prevLastMsgID,
+		lastEventAt:     prevLastEvent,
+		diagnostics:     ParseDiagnostics{ResetFromZero: resetFromZero},
 	}
 
 	var parseErr error
 	switch kind {
-	case agents.HostCodex:
+	case agents.HostCodex, agents.HostTraeX:
 		parseErr = parseCodexStream(st)
 	case agents.HostClaudeCode:
 		parseErr = parseClaudeStream(st)
