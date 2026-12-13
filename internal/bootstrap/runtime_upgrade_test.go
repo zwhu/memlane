@@ -39,8 +39,15 @@ func TestFileSHA256AndAppBundleHelpers(t *testing.T) {
 	requireTest(t, !isAppBundleExecutable("/usr/local/bin/memlane"), "unexpected non-.app path")
 	bundleRoot, ok := AppBundleRootFromExecutable("/Applications/Memlane.app/Contents/MacOS/Memlane")
 	requireTestf(t, ok && bundleRoot == "/Applications/Memlane.app", "bundleRoot=%q ok=%v", bundleRoot, ok)
-	requireTest(t, !IsManagedAppBundleExecutable(filepath.Join(dir, "Memlane.app/Contents/MacOS/Memlane")),
+	tempBundleExe := filepath.Join(dir, "Memlane.app/Contents/MacOS/Memlane")
+	requireTest(t, !IsManagedAppBundleExecutable(tempBundleExe),
 		"expected tempdir .app bundle to be treated as ephemeral")
+	requireTest(t, IsManagedAppBundleForConfig(tempBundleExe, filepath.Join(dir, "runtime.json")),
+		"expected tempdir .app bundle with tempdir config to qualify for isolated E2E")
+	requireTest(t, !IsManagedAppBundleForConfig(tempBundleExe, "/Users/demo/Library/Application Support/Memlane/runtime.json"),
+		"expected tempdir .app bundle never to qualify for host production config")
+	requireTest(t, !IsManagedAppBundleForConfig(filepath.Join(dir, "go-build123/Memlane.app/Contents/MacOS/Memlane"), filepath.Join(dir, "runtime.json")),
+		"expected go-build artifact never to qualify")
 }
 
 func TestInspectOwnerRuntimeStatusLegacyBeta6AndBinaryHashUpgrade(t *testing.T) {
@@ -108,10 +115,21 @@ func TestInspectOwnerRuntimeStatusLegacyBeta6AndBinaryHashUpgrade(t *testing.T) 
 		requireTestf(t, status.State == "stale_runtime" && status.StaleVersionDetected,
 			"expected stale_runtime when executable hash changed, got %+v", status)
 
+		// Unrelated non-.app binary at a different path must NOT mark the running .app daemon stale.
 		plainStatus, err := InspectOwnerRuntimeStatusForExecutable(t.Context(), prepared.ConfigPath, component, plainExe, assets)
 		requireNoError(t, err)
-		requireTestf(t, plainStatus.State == "stale_runtime" && plainStatus.StaleVersionDetected,
-			"expected stale_runtime when recorded executable hash differs from target, got %+v", plainStatus)
+		requireTestf(t, plainStatus.State == "ready" && !plainStatus.StaleVersionDetected,
+			"expected unrelated non-.app binary not to mark .app owner stale, got %+v", plainStatus)
+
+		// In-place overwrite of the same non-.app binary path must still be detected as stale.
+		writeRecord(RuntimeOwnerMetadata{
+			ResourcesDir: runtimeDir, ResourcesHash: bundledHash,
+			ExecutablePath: plainExe, ExecutableHash: strings.Repeat("a", 64),
+		})
+		samePlainStatus, err := InspectOwnerRuntimeStatusForExecutable(t.Context(), prepared.ConfigPath, component, plainExe, assets)
+		requireNoError(t, err)
+		requireTestf(t, samePlainStatus.State == "stale_runtime" && samePlainStatus.StaleVersionDetected,
+			"expected in-place overwrite of same non-.app binary to be stale, got %+v", samePlainStatus)
 	})
 
 	t.Run("matching executable_hash and resources_hash is ready", func(t *testing.T) {

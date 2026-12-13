@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/internal/bootstrap"
+	"github.com/zwhu/memlane/kit/daemon"
 )
 
 func TestDaemonOwnerConfigRecordsExecutableIdentityWithoutFirstInstall(t *testing.T) {
@@ -29,17 +30,17 @@ func TestDiskBinaryWatcherDetectsInPlaceReplacement(t *testing.T) {
 	require(t, os.MkdirAll(filepath.Dir(exe), 0o700))
 	require(t, os.WriteFile(exe, []byte("memlane-v1"), 0o700))
 
-	// Tempdir .app paths are ephemeral so production constructor disables watching.
-	if w := newDiskBinaryWatcher(exe); w != nil {
-		t.Fatalf("expected ephemeral path watcher to be nil, got %+v", w)
+	// Tempdir .app paths must be disabled for host production configs, but enabled for matching tempdir configs.
+	if w := newDiskBinaryWatcher(exe, "/Users/demo/Library/Application Support/Memlane/runtime.json"); w != nil {
+		t.Fatalf("expected ephemeral .app watcher for host config to be nil, got %+v", w)
 	}
-	if w := newDiskBinaryWatcher("/usr/local/bin/memlane"); w != nil {
+	if w := newDiskBinaryWatcher("/usr/local/bin/memlane", filepath.Join(dir, "runtime.json")); w != nil {
 		t.Fatalf("expected non-.app path watcher to be nil, got %+v", w)
 	}
 
-	watcher := newDiskBinaryWatcherForPath(exe)
+	watcher := newDiskBinaryWatcher(exe, filepath.Join(dir, "runtime.json"))
 	if watcher == nil {
-		t.Fatal("expected watcher for existing file")
+		t.Fatal("expected watcher for isolated tempdir .app bundle with tempdir config")
 	}
 	if watcher.CheckDiskChanged() {
 		t.Fatal("unchanged file reported changed")
@@ -74,14 +75,20 @@ func TestBuildRelaunchSpawnOptions(t *testing.T) {
 	}
 
 	bundleArgsOpt := buildRelaunchSpawnOptions("/Applications/Memlane.app/Contents/MacOS/Memlane", cfgPath, []string{"--config", "/tmp/rt.json"})
-	if !slices.Contains(bundleArgsOpt.Args, "--config") || !slices.Contains(bundleArgsOpt.Args, "/tmp/rt.json") ||
+	wantArgsTail := []string{"/Applications/Memlane.app", "app", "--config", "/tmp/rt.json"}
+	if len(bundleArgsOpt.Args) < len(wantArgsTail) ||
+		!slices.Equal(bundleArgsOpt.Args[len(bundleArgsOpt.Args)-len(wantArgsTail):], wantArgsTail) ||
 		!strings.Contains(bundleArgsOpt.Args[1], "--args") || !filepath.IsAbs(bundleArgsOpt.LogPath) {
 		t.Fatalf("unexpected bundle relaunch options with args: %+v", bundleArgsOpt)
 	}
 
+	// Fallback log path when configPath is empty must satisfy daemon.OpenPrivateLog (even when TMPDIR is /tmp).
 	rawOpt := buildRelaunchSpawnOptions("/opt/memlane/bin/memlane", "", []string{"--config", "/tmp/rt.json"})
 	if rawOpt.Command != "/bin/sh" || !slices.Contains(rawOpt.Args, "/opt/memlane/bin/memlane") ||
 		!slices.Contains(rawOpt.Args, "app") || !filepath.IsAbs(rawOpt.LogPath) {
 		t.Fatalf("unexpected raw relaunch options: %+v", rawOpt)
 	}
+	logFile, err := daemon.OpenPrivateLog(rawOpt.LogPath)
+	require(t, err)
+	require(t, logFile.Close())
 }

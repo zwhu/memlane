@@ -143,6 +143,17 @@ func CurrentExecutableHash() (string, error) {
 	return currentExeHash, currentExeErr
 }
 
+// isBuildArtifactExecutable reports whether executable is a transient go-build compiler artifact.
+func isBuildArtifactExecutable(executable string) bool {
+	cleaned := filepath.Clean(executable)
+	for part := range strings.SplitSeq(cleaned, string(filepath.Separator)) {
+		if strings.HasPrefix(part, "go-build") {
+			return true
+		}
+	}
+	return false
+}
+
 // IsEphemeralExecutable reports whether executable resides in a temporary or go-build directory.
 func IsEphemeralExecutable(executable string) bool {
 	cleaned := filepath.Clean(executable)
@@ -178,6 +189,20 @@ func isAppBundleExecutable(executable string) bool {
 // IsManagedAppBundleExecutable reports whether executable is a non-ephemeral macOS .app bundle binary.
 func IsManagedAppBundleExecutable(executable string) bool {
 	return isAppBundleExecutable(executable) && !IsEphemeralExecutable(executable)
+}
+
+// IsManagedAppBundleForConfig reports whether executable is a managed macOS .app bundle binary
+// eligible to manage configPath. Non-ephemeral bundles always qualify; bundles inside os.TempDir()
+// qualify only when configPath also resides in os.TempDir() (excluding go-build/memlane-task artifacts),
+// preventing ephemeral test bundles from disturbing host production instances.
+func IsManagedAppBundleForConfig(executable, configPath string) bool {
+	if !isAppBundleExecutable(executable) || isBuildArtifactExecutable(executable) {
+		return false
+	}
+	if !IsEphemeralExecutable(executable) {
+		return true
+	}
+	return strings.TrimSpace(configPath) != "" && IsEphemeralExecutable(configPath)
 }
 
 // AppBundleRootFromExecutable returns the enclosing *.app directory if executable is inside Contents/MacOS.

@@ -234,6 +234,9 @@ func (a *App) HasPendingUserWork() bool {
 	if a.projectCreate.Open || a.commonEdit.Open || a.commonEdit.Busy || a.commonEdit.HasDraft() {
 		return true
 	}
+	if a.userProfiles.Open || a.userProfiles.Busy || a.userProfiles.DeleteOpen || a.userProfiles.Draft != "" {
+		return true
+	}
 	if a.settingsController != nil && a.settingsController.HasPendingUserWork() {
 		return true
 	}

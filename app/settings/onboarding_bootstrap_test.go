@@ -425,6 +425,22 @@ func TestHasPendingUserWork(t *testing.T) {
 	a.integrations.ValidationOperation = ""
 	a.integrations.Validation = GenerationValidation{}
 
+	a.access.RemoveOpen = true
+	require(t, a.HasPendingUserWork(), "expected open project removal dialog to block auto-relaunch")
+	a.access.RemoveOpen = false
+
+	a.access.HistoryImports = map[string]*ProjectHistoryImportState{"proj-1": {Importing: true}}
+	require(t, a.HasPendingUserWork(), "expected active history import to block auto-relaunch")
+	a.access.HistoryImports = nil
+
+	a.integrations.GenerationAgentApply = true
+	require(t, a.HasPendingUserWork(), "expected in-flight generation agent apply to block auto-relaunch")
+	a.integrations.GenerationAgentApply = false
+
+	a.config.GenerationSetupOnly = true
+	require(t, a.HasPendingUserWork(), "expected first-generation setup view to block auto-relaunch")
+	a.config.GenerationSetupOnly = false
+
 	require(t, !a.HasPendingUserWork(), "expected controller to return to idle")
 }
 

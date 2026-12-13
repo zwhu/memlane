@@ -133,14 +133,19 @@ func (a *Controller) HasPendingUserWork() bool {
 	if a == nil {
 		return false
 	}
-	if a.initialSetup || a.onboarding.Apply.Running || a.onboarding.ProcSheetOpen {
+	if a.initialSetup || a.UseFirstGenerationView() || a.onboarding.Apply.Running || a.onboarding.ProcSheetOpen {
 		return true
 	}
-	if a.environment.Busy || a.access.Busy || a.access.RemoveBusy {
+	if a.environment.Busy || a.access.Busy || a.access.RemoveOpen || a.access.RemoveBusy {
 		return true
+	}
+	for _, st := range a.access.HistoryImports {
+		if st != nil && (st.Scanning || st.Importing) {
+			return true
+		}
 	}
 	s := &a.integrations
-	if s.Busy || s.GenerationProviderDialog || s.DeleteOpen || s.AgentModelPicker.ID != "" {
+	if s.Busy || s.GenerationAgentApply || s.GenerationProviderDialog || s.DeleteOpen || s.AgentModelPicker.ID != "" {
 		return true
 	}
 	if s.ValidationOperation != "" && generationValidationActive(s.Validation) {

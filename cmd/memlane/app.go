@@ -259,7 +259,7 @@ func runApp(args []string, stderr io.Writer) int {
 	defer instanceLock.Release()
 	cfg.FirstInstallDefault = firstDefault
 	exePath, _ := os.Executable()
-	diskWatcher := newDiskBinaryWatcher(exePath)
+	diskWatcher := newDiskBinaryWatcher(exePath, configuration)
 	var relaunchAfterQuit atomic.Bool
 	desktop := app.New(cfg, cmp.Or(pathError, err))
 	mygo.Theme.SetSource(appearanceSource(configuration, desktop.AppearancePreference()))

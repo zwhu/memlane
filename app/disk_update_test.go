@@ -66,6 +66,24 @@ func TestAppHasPendingUserWorkAndCheckForUpdatesHook(t *testing.T) {
 	}
 	a.commonEdit.Open = false
 
+	a.userProfiles.Open = true
+	if !a.HasPendingUserWork() {
+		t.Fatal("expected open user profile import dialog to count as pending work")
+	}
+	a.userProfiles.Open = false
+
+	a.userProfiles.Draft = "unsaved profile draft"
+	if !a.HasPendingUserWork() {
+		t.Fatal("expected unsaved user profile draft to count as pending work")
+	}
+	a.userProfiles.Draft = ""
+
+	a.userProfiles.DeleteOpen = true
+	if !a.HasPendingUserWork() {
+		t.Fatal("expected open user profile delete dialog to count as pending work")
+	}
+	a.userProfiles.DeleteOpen = false
+
 	var hookCalled bool
 	a.OnCheckForUpdatesFn = func() { hookCalled = true }
 	a.CheckForUpdates()

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/zwhu/memlane/internal/bootstrap"
@@ -18,10 +20,10 @@ type diskBinaryWatcher struct {
 }
 
 // newDiskBinaryWatcher records the initial stat and SHA-256 of a managed .app
-// bundle executable so wake-up events can detect in-place disk replacement
-// without background polling.
-func newDiskBinaryWatcher(exePath string) *diskBinaryWatcher {
-	if !bootstrap.IsManagedAppBundleExecutable(exePath) {
+// bundle executable for configPath so wake-up events can detect in-place disk
+// replacement without background polling.
+func newDiskBinaryWatcher(exePath, configPath string) *diskBinaryWatcher {
+	if !bootstrap.IsManagedAppBundleForConfig(exePath, configPath) {
 		return nil
 	}
 	return newDiskBinaryWatcherForPath(exePath)
@@ -33,7 +35,16 @@ func newDiskBinaryWatcherForPath(exePath string) *diskBinaryWatcher {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil
 	}
-	hash, err := bootstrap.FileSHA256(cleaned)
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		resolved = cleaned
+	}
+	var hash string
+	if curPath, curErr := bootstrap.CurrentExecutablePath(); curErr == nil && curPath == resolved {
+		hash, err = bootstrap.CurrentExecutableHash()
+	} else {
+		hash, err = bootstrap.FileSHA256(cleaned)
+	}
 	if err != nil || hash == "" {
 		return nil
 	}
@@ -84,10 +95,16 @@ func (w *diskBinaryWatcher) CheckDiskChanged() bool {
 }
 
 func relaunchLogPath(configPath string) string {
-	if configPath != "" && filepath.IsAbs(configPath) {
-		return filepath.Join(filepath.Dir(configPath), "runtime-logs", "relaunch.log")
+	if trimmed := strings.TrimSpace(configPath); trimmed != "" {
+		if absCfg, err := filepath.Abs(trimmed); err == nil {
+			return filepath.Join(filepath.Dir(absCfg), "runtime-logs", "relaunch.log")
+		}
 	}
-	return filepath.Join(os.TempDir(), "memlane-relaunch.log")
+	tmp := os.TempDir()
+	if resolved, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = resolved
+	}
+	return filepath.Join(filepath.Clean(tmp), fmt.Sprintf("memlane-relaunch-%d", os.Getuid()), "relaunch.log")
 }
 
 func buildRelaunchSpawnOptions(exePath, configPath string, origArgs []string) daemon.SpawnOptions {
@@ -96,7 +113,11 @@ func buildRelaunchSpawnOptions(exePath, configPath string, origArgs []string) da
 	if bundleRoot, ok := bootstrap.AppBundleRootFromExecutable(cleaned); ok {
 		args := []string{"-c", `sleep 0.4; exec /usr/bin/open -n "$1"`, "_", bundleRoot}
 		if len(origArgs) > 0 {
-			args = append([]string{"-c", `bundle="$1"; shift; sleep 0.4; exec /usr/bin/open -n "$bundle" --args "$@"`, "_", bundleRoot}, origArgs...)
+			appArgs := origArgs
+			if appArgs[0] != "app" {
+				appArgs = append([]string{"app"}, origArgs...)
+			}
+			args = append([]string{"-c", `bundle="$1"; shift; sleep 0.4; exec /usr/bin/open -n "$bundle" --args "$@"`, "_", bundleRoot}, appArgs...)
 		}
 		return daemon.SpawnOptions{
 			Command: "/bin/sh",
@@ -106,7 +127,11 @@ func buildRelaunchSpawnOptions(exePath, configPath string, origArgs []string) da
 			LogPath: logPath,
 		}
 	}
-	args := append([]string{"-c", `sleep 0.4; exec "$@"`, "_", cleaned, "app"}, origArgs...)
+	appArgs := origArgs
+	if len(appArgs) == 0 || appArgs[0] != "app" {
+		appArgs = append([]string{"app"}, origArgs...)
+	}
+	args := append([]string{"-c", `sleep 0.4; exec "$@"`, "_", cleaned}, appArgs...)
 	return daemon.SpawnOptions{
 		Command: "/bin/sh",
 		Args:    args,
@@ -117,6 +142,12 @@ func buildRelaunchSpawnOptions(exePath, configPath string, origArgs []string) da
 }
 
 func spawnRelaunchedApp(exePath, configPath string, origArgs []string) error {
-	_, err := daemon.SpawnDetached(buildRelaunchSpawnOptions(exePath, configPath, origArgs))
-	return err
+	cmd, err := daemon.SpawnDetached(buildRelaunchSpawnOptions(exePath, configPath, origArgs))
+	if err != nil {
+		return err
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
 }

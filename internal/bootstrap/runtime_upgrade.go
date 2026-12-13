@@ -51,53 +51,46 @@ func InspectOwnerRuntimeStatusForExecutable(ctx context.Context, configPath, com
 			return OwnerRuntimeStatus{}, err
 		}
 	}
-	expectedExeHash, requireExeMatch := resolveExpectedExecutableHash(executable, configPath)
-	return inspectOwnerRuntimeStatus(ctx, configPath, filepath.Join(root, "installation"), bundledHash, expectedExeHash, requireExeMatch)
+	expectedExePath, expectedExeHash, requireExeMatch := resolveExpectedExecutableHash(executable, configPath)
+	return inspectOwnerRuntimeStatus(ctx, configPath, filepath.Join(root, "installation"), bundledHash, expectedExePath, expectedExeHash, requireExeMatch)
 }
 
-func resolveExpectedExecutableHash(executable, configPath string) (hash string, requireMatch bool) {
+func resolveExpectedExecutableHash(executable, configPath string) (resolvedPath, hash string, requireMatch bool) {
 	if strings.TrimSpace(executable) == "" {
 		exePath, err := CurrentExecutablePath()
-		if err != nil || !IsManagedAppBundleExecutable(exePath) {
-			return "", false
+		if err != nil || !IsManagedAppBundleForConfig(exePath, configPath) {
+			return "", "", false
 		}
 		exeHash, err := CurrentExecutableHash()
 		if err != nil {
-			return "", false
+			return "", "", false
 		}
-		return exeHash, true
+		return exePath, exeHash, true
 	}
 	cleaned := filepath.Clean(executable)
-	if isGoBuildExecutable(cleaned) {
-		return "", false
+	if isBuildArtifactExecutable(cleaned) {
+		return "", "", false
 	}
-	if IsEphemeralExecutable(cleaned) && (configPath == "" || !IsEphemeralExecutable(configPath)) {
-		return "", false
+	if IsEphemeralExecutable(cleaned) && (strings.TrimSpace(configPath) == "" || !IsEphemeralExecutable(configPath)) {
+		return "", "", false
 	}
 	resolved, err := filepath.EvalSymlinks(cleaned)
 	if err != nil {
 		resolved = cleaned
 	}
-	exeHash, err := FileSHA256(resolved)
+	var exeHash string
+	if curPath, curErr := CurrentExecutablePath(); curErr == nil && curPath == resolved {
+		exeHash, err = CurrentExecutableHash()
+	} else {
+		exeHash, err = FileSHA256(resolved)
+	}
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
-	if isAppBundleExecutable(cleaned) {
-		return exeHash, true
-	}
-	return exeHash, false
+	return resolved, exeHash, IsManagedAppBundleForConfig(cleaned, configPath)
 }
 
-func isGoBuildExecutable(executable string) bool {
-	for part := range strings.SplitSeq(filepath.Clean(executable), string(filepath.Separator)) {
-		if strings.HasPrefix(part, "go-build") {
-			return true
-		}
-	}
-	return false
-}
-
-func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot, bundledHash, expectedExeHash string, requireExeMatch bool) (OwnerRuntimeStatus, error) {
+func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot, bundledHash, expectedExePath, expectedExeHash string, requireExeMatch bool) (OwnerRuntimeStatus, error) {
 	status := OwnerRuntimeStatus{
 		BundledRuntimeHash:    bundledHash,
 		CurrentExecutableHash: expectedExeHash,
@@ -136,9 +129,11 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 		status.OwnerFingerprint, status.Record = fingerprint, &rec
 		detectOwnerRuntime(&status, installationRoot, rec)
 		resourcesStale := bundledHash != "" && status.RunningRuntimeHash != "" && status.RunningRuntimeHash != bundledHash
+		sameExecutablePath := expectedExePath != "" && status.RunningExecutablePath != "" &&
+			canonicalRuntimePath(status.RunningExecutablePath) == canonicalRuntimePath(expectedExePath)
 		executableStale := expectedExeHash != "" && status.RunningRuntimeHash != "" &&
 			((requireExeMatch && status.RunningExecutableHash != expectedExeHash) ||
-				(!requireExeMatch && status.RunningExecutableHash != "" && status.RunningExecutableHash != expectedExeHash))
+				(!requireExeMatch && sameExecutablePath && status.RunningExecutableHash != "" && status.RunningExecutableHash != expectedExeHash))
 		status.StaleVersionDetected = !status.DeveloperCheckout && (resourcesStale || executableStale)
 		switch {
 		case status.StaleVersionDetected:
@@ -215,8 +210,8 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 	} else if !managed {
 		return nil, errors.New("restart requires a prepared managed runtime generation")
 	}
-	expectedExeHash, requireExeMatch := resolveExpectedExecutableHash(prepared.Executable, prepared.ConfigPath)
-	status, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash, expectedExeHash, requireExeMatch)
+	expectedExePath, expectedExeHash, requireExeMatch := resolveExpectedExecutableHash(prepared.Executable, prepared.ConfigPath)
+	status, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash, expectedExePath, expectedExeHash, requireExeMatch)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +249,7 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 	if err != nil {
 		return handle, err
 	}
-	post, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash, expectedExeHash, requireExeMatch)
+	post, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash, expectedExePath, expectedExeHash, requireExeMatch)
 	if err != nil {
 		return handle, fmt.Errorf("verify restarted runtime generation: %w", err)
 	}
