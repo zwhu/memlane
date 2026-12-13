@@ -94,10 +94,7 @@ func OpenWithHandles(ctx context.Context, cfg Config, handles engine.SQLiteHandl
 	if err := e.verifyFTS(ctx); err != nil {
 		return nil, err
 	}
-	if err := e.ensureV31SynonymReindex(ctx); err != nil {
-		return nil, err
-	}
-	if err := e.ensureV31Arm4FTSReindex(ctx); err != nil {
+	if err := e.ensureSearchIndexVersion(ctx); err != nil {
 		return nil, err
 	}
 	state, err := e.LoadRuntimeState(ctx)
@@ -673,174 +670,187 @@ func enrichQASearchChunkTx(ctx context.Context, tx *sql.Tx, ds, entryID string, 
 	}, body)
 }
 
-const v31SynonymReindexReceiptID = "config:v31_synonym_reindex"
+const (
+	currentSearchIndexVersion  = 2
+	searchIndexVersionRecordID = "config:search_index_version"
+	searchIndexVersionRefID    = "search_index_version"
+)
 
-func (e *Engine) ensureV31SynonymReindex(ctx context.Context) error {
-	hasOps, err := sqliteutil.Value[bool](ctx, e.store.Reader(),
-		`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_records')`)
-	if err != nil || !hasOps {
+func commitSearchIndexVersionTx(ctx context.Context, tx *sql.Tx) error {
+	stamp := nowText()
+	if err := sqliteutil.Exec(ctx, tx, `INSERT INTO ops_records(
+ id,kind,scope_id,subject_id,ref_id,status,schema_ver,payload_json,created_at,updated_at)
+ VALUES(?,'app_config','native_engine','',?,'committed',?,'{}',?,?)
+ ON CONFLICT(id) DO UPDATE SET status='committed',schema_ver=excluded.schema_ver,updated_at=excluded.updated_at
+ ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET status='committed',schema_ver=excluded.schema_ver,updated_at=excluded.updated_at`,
+		searchIndexVersionRecordID, searchIndexVersionRefID, currentSearchIndexVersion, stamp, stamp); err != nil {
 		return err
 	}
-	done, err := sqliteutil.Value[bool](ctx, e.store.Reader(),
-		`SELECT EXISTS(SELECT 1 FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='v31_synonym_reindex' AND status='committed')`)
-	if err != nil || done {
+	return sqliteutil.Exec(ctx, tx, `DELETE FROM ops_records
+ WHERE kind='app_config' AND scope_id='native_engine' AND subject_id=''
+ AND ref_id IN ('v31_synonym_reindex','v31_arm4_fts_reindex')`)
+}
+
+func (e *Engine) ensureSearchIndexVersion(ctx context.Context) error {
+	var ver int
+	err := e.store.Reader().QueryRowContext(ctx,
+		`SELECT schema_ver FROM ops_records
+ WHERE kind='app_config' AND scope_id='native_engine' AND subject_id=''
+ AND ref_id=? AND status='committed'`, searchIndexVersionRefID).Scan(&ver)
+	if err == nil && ver >= currentSearchIndexVersion {
+		return nil
+	}
+	if err != nil && !isMissing(err) {
+		if strings.Contains(err.Error(), "no such table: ops_records") {
+			return nil
+		}
 		return err
 	}
-	hasCandidates, err := sqliteutil.Value[bool](ctx, e.store.Reader(),
-		`SELECT EXISTS(SELECT 1 FROM memories WHERE kind IN ('memory','common','direct','file') AND lifecycle_state IN ('active','stale') AND json_type(search_terms_json)='array' AND json_array_length(search_terms_json) > 0)`)
-	if err != nil || !hasCandidates {
-		return err
-	}
+
 	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		committed, err := sqliteutil.Value[bool](ctx, tx,
-			`SELECT EXISTS(SELECT 1 FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='v31_synonym_reindex' AND status='committed')`)
-		if err != nil || committed {
+		var curVer int
+		err := tx.QueryRowContext(ctx,
+			`SELECT schema_ver FROM ops_records
+ WHERE kind='app_config' AND scope_id='native_engine' AND subject_id=''
+ AND ref_id=? AND status='committed'`, searchIndexVersionRefID).Scan(&curVer)
+		if err == nil && curVer >= currentSearchIndexVersion {
+			return nil
+		}
+		if err != nil && !isMissing(err) {
 			return err
 		}
-		type reindexRow struct {
-			dataset, id, kind, lifecycle, title, content, rawTerms, rawPhrases string
+
+		// Smooth transition for dev stores that already completed the legacy Arm 4
+		// FTS reindex (which already recomputed synonym_tokens and Arm 4 tokens).
+		if isMissing(err) {
+			hasArm4, err := sqliteutil.Value[bool](ctx, tx,
+				`SELECT EXISTS(SELECT 1 FROM ops_records
+ WHERE kind='app_config' AND scope_id='native_engine' AND subject_id=''
+ AND ref_id='v31_arm4_fts_reindex' AND status='committed')`)
+			if err != nil {
+				return err
+			}
+			if hasArm4 {
+				return commitSearchIndexVersionTx(ctx, tx)
+			}
 		}
-		rows, err := sqliteutil.Query(ctx, tx, func(r *sql.Rows) (reindexRow, error) {
-			var out reindexRow
-			err := r.Scan(&out.dataset, &out.id, &out.kind, &out.lifecycle, &out.title, &out.content, &out.rawTerms, &out.rawPhrases)
-			return out, err
-		}, `SELECT dataset_id,id,kind,lifecycle_state,title,content,search_terms_json,source_phrases_json
- FROM memories
- WHERE kind IN ('memory','common','direct','file')
- AND lifecycle_state IN ('active','stale')
- AND json_type(search_terms_json)='array'
- AND json_array_length(search_terms_json) > 0`)
+
+		hasChunks, err := sqliteutil.Value[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM search_chunks)`)
 		if err != nil {
 			return err
 		}
-		for _, m := range rows {
-			var terms []string
-			if err := json.Unmarshal([]byte(m.rawTerms), &terms); err != nil {
-				continue
-			}
-			var phraseObjs []SourcePhrase
-			var phrases []string
-			if err := json.Unmarshal([]byte(m.rawPhrases), &phraseObjs); err == nil {
-				phrases = extractPhraseStrings(phraseObjs)
-			} else {
-				_ = json.Unmarshal([]byte(m.rawPhrases), &phrases)
-			}
-			if err := removeMemoryIndexes(ctx, tx, m.dataset, m.id); err != nil {
-				return err
-			}
-			if err := indexMemory(ctx, tx, m.dataset, m.id, m.kind, m.title, m.content, terms, phrases); err != nil {
-				return err
-			}
-			if m.lifecycle == "stale" {
-				if err := sqliteutil.Exec(ctx, tx, `UPDATE search_chunks SET lifecycle_state='stale' WHERE dataset_id=? AND memory_id=?`, m.dataset, m.id); err != nil {
-					return err
-				}
-			}
-		}
-		stamp := nowText()
-		return sqliteutil.Exec(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
- VALUES(?,'app_config','native_engine','','v31_synonym_reindex','committed','{}',?,?)
- ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>''
- DO UPDATE SET status='committed',updated_at=excluded.updated_at`,
-			v31SynonymReindexReceiptID, stamp, stamp)
-	})
-}
-
-const v31Arm4FTSReindexReceiptID = "config:v31_arm4_fts_reindex"
-
-func (e *Engine) ensureV31Arm4FTSReindex(ctx context.Context) error {
-	hasOps, err := sqliteutil.Value[bool](ctx, e.store.Reader(),
-		`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_records')`)
-	if err != nil || !hasOps {
-		return err
-	}
-	done, err := sqliteutil.Value[bool](ctx, e.store.Reader(),
-		`SELECT EXISTS(SELECT 1 FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='v31_arm4_fts_reindex' AND status='committed')`)
-	if err != nil || done {
-		return err
-	}
-	hasChunks, err := sqliteutil.Value[bool](ctx, e.store.Reader(),
-		`SELECT EXISTS(SELECT 1 FROM search_chunks)`)
-	if err != nil || !hasChunks {
-		return err
-	}
-	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		committed, err := sqliteutil.Value[bool](ctx, tx,
-			`SELECT EXISTS(SELECT 1 FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='v31_arm4_fts_reindex' AND status='committed')`)
-		if err != nil || committed {
+		hasUnindexedMemories, err := sqliteutil.Value[bool](ctx, tx,
+			`SELECT EXISTS(SELECT 1 FROM memories m
+ WHERE m.kind IN ('memory','common','direct','file')
+ AND m.lifecycle_state IN ('active','stale')
+ AND NOT EXISTS(SELECT 1 FROM search_chunks sc WHERE sc.dataset_id=m.dataset_id AND sc.memory_id=m.id))`)
+		if err != nil {
 			return err
 		}
-		type chunkReindexRow struct {
-			chunkRowID  int64
-			hasMemory   bool
-			title       string
-			headingPath string
-			content     string
-			rawPhrases  string
-			rawTerms    string
+		if !hasChunks && !hasUnindexedMemories {
+			return commitSearchIndexVersionTx(ctx, tx)
 		}
-		rows, err := sqliteutil.Query(ctx, tx, func(r *sql.Rows) (chunkReindexRow, error) {
-			var out chunkReindexRow
-			var memID sql.NullString
-			err := r.Scan(&out.chunkRowID, &memID, &out.title, &out.headingPath, &out.content, &out.rawPhrases, &out.rawTerms)
-			out.hasMemory = memID.Valid && memID.String != ""
-			return out, err
-		}, `SELECT c.chunk_rowid, c.memory_id, c.title, c.heading_path, c.content,
+
+		if hasChunks {
+			type chunkReindexRow struct {
+				chunkRowID  int64
+				hasMemory   bool
+				title       string
+				headingPath string
+				content     string
+				rawPhrases  string
+				rawTerms    string
+			}
+			rows, err := sqliteutil.Query(ctx, tx, func(r *sql.Rows) (chunkReindexRow, error) {
+				var out chunkReindexRow
+				var memID sql.NullString
+				err := r.Scan(&out.chunkRowID, &memID, &out.title, &out.headingPath, &out.content, &out.rawPhrases, &out.rawTerms)
+				out.hasMemory = memID.Valid && memID.String != ""
+				return out, err
+			}, `SELECT c.chunk_rowid, c.memory_id, c.title, c.heading_path, c.content,
  coalesce(m.source_phrases_json, ''), coalesce(m.search_terms_json, '')
  FROM search_chunks c
  LEFT JOIN memories m ON m.dataset_id=c.dataset_id AND m.id=c.memory_id`)
-		if err != nil {
-			return err
-		}
-		updMem, err := tx.PrepareContext(ctx, `UPDATE search_chunks
+			if err != nil {
+				return err
+			}
+			updMem, err := tx.PrepareContext(ctx, `UPDATE search_chunks
  SET exact_tokens=?, fts_tokens=?, phrase_exact_tokens=?, phrase_fts_tokens=?, synonym_tokens=?
  WHERE chunk_rowid=?`)
-		if err != nil {
-			return err
-		}
-		defer updMem.Close()
-		updOther, err := tx.PrepareContext(ctx, `UPDATE search_chunks
+			if err != nil {
+				return err
+			}
+			defer updMem.Close()
+			updOther, err := tx.PrepareContext(ctx, `UPDATE search_chunks
  SET exact_tokens=?, fts_tokens=?
  WHERE chunk_rowid=?`)
-		if err != nil {
-			return err
-		}
-		defer updOther.Close()
+			if err != nil {
+				return err
+			}
+			defer updOther.Close()
 
-		for _, row := range rows {
-			exactTokens, ftsTokens := TokenizeForIndex(row.content, row.title, row.headingPath)
-			if row.hasMemory {
-				var phraseExact, phraseFTS, synTokens string
-				if phrases := searchSourcePhrases(row.rawPhrases); len(phrases) > 0 {
-					phraseExact, phraseFTS = TokenizeForIndex(strings.Join(phrases, "\n"), "", "")
-				}
-				var rawTerms []string
-				if row.rawTerms != "" && json.Unmarshal([]byte(row.rawTerms), &rawTerms) == nil && len(rawTerms) > 0 {
-					if filtered := filterSearchTerms(rawTerms, row.title, row.content); len(filtered) > 0 {
-						synExact, synFTS := TokenizeForIndex(strings.Join(filtered, "\n"), "", "")
-						synTokens = joinNonEmptyTokens(synExact, synFTS)
+			for _, row := range rows {
+				exactTokens, ftsTokens := TokenizeForIndex(row.content, row.title, row.headingPath)
+				if row.hasMemory {
+					var phraseExact, phraseFTS, synTokens string
+					if phrases := searchSourcePhrases(row.rawPhrases); len(phrases) > 0 {
+						phraseExact, phraseFTS = TokenizeForIndex(strings.Join(phrases, "\n"), "", "")
 					}
-				}
-				if _, err := updMem.ExecContext(ctx, exactTokens, ftsTokens, phraseExact, phraseFTS, synTokens, row.chunkRowID); err != nil {
-					return err
-				}
-			} else {
-				if _, err := updOther.ExecContext(ctx, exactTokens, ftsTokens, row.chunkRowID); err != nil {
-					return err
+					var rawTerms []string
+					if row.rawTerms != "" && json.Unmarshal([]byte(row.rawTerms), &rawTerms) == nil && len(rawTerms) > 0 {
+						if filtered := filterSearchTerms(rawTerms, row.title, row.content); len(filtered) > 0 {
+							synExact, synFTS := TokenizeForIndex(strings.Join(filtered, "\n"), "", "")
+							synTokens = joinNonEmptyTokens(synExact, synFTS)
+						}
+					}
+					if _, err := updMem.ExecContext(ctx, exactTokens, ftsTokens, phraseExact, phraseFTS, synTokens, row.chunkRowID); err != nil {
+						return err
+					}
+				} else {
+					if _, err := updOther.ExecContext(ctx, exactTokens, ftsTokens, row.chunkRowID); err != nil {
+						return err
+					}
 				}
 			}
 		}
+
+		if hasUnindexedMemories {
+			type missingMemRow struct {
+				dataset, id, kind, lifecycle, title, content, rawTerms, rawPhrases string
+			}
+			missingRows, err := sqliteutil.Query(ctx, tx, func(r *sql.Rows) (missingMemRow, error) {
+				var out missingMemRow
+				err := r.Scan(&out.dataset, &out.id, &out.kind, &out.lifecycle, &out.title, &out.content, &out.rawTerms, &out.rawPhrases)
+				return out, err
+			}, `SELECT m.dataset_id,m.id,m.kind,m.lifecycle_state,m.title,m.content,m.search_terms_json,m.source_phrases_json
+ FROM memories m
+ WHERE m.kind IN ('memory','common','direct','file')
+ AND m.lifecycle_state IN ('active','stale')
+ AND NOT EXISTS(SELECT 1 FROM search_chunks sc WHERE sc.dataset_id=m.dataset_id AND sc.memory_id=m.id)`)
+			if err != nil {
+				return err
+			}
+			for _, m := range missingRows {
+				var terms []string
+				_ = json.Unmarshal([]byte(m.rawTerms), &terms)
+				phrases := searchSourcePhrases(m.rawPhrases)
+				if err := indexMemory(ctx, tx, m.dataset, m.id, m.kind, m.title, m.content, terms, phrases); err != nil {
+					return err
+				}
+				if m.lifecycle == "stale" {
+					if err := sqliteutil.Exec(ctx, tx, `UPDATE search_chunks SET lifecycle_state='stale' WHERE dataset_id=? AND memory_id=?`, m.dataset, m.id); err != nil {
+						return err
+					}
+				}
+			}
+		}
+
 		if err := sqliteutil.Exec(ctx, tx, `INSERT INTO search_fts(search_fts) VALUES('rebuild')`); err != nil {
 			return err
 		}
 		if err := (SearchIndexRepo{}).VerifyIntegrityTx(ctx, tx); err != nil {
 			return err
 		}
-		stamp := nowText()
-		return sqliteutil.Exec(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
- VALUES(?,'app_config','native_engine','','v31_arm4_fts_reindex','committed','{}',?,?)
- ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>''
- DO UPDATE SET status='committed',updated_at=excluded.updated_at`,
-			v31Arm4FTSReindexReceiptID, stamp, stamp)
+		return commitSearchIndexVersionTx(ctx, tx)
 	})
 }

@@ -147,6 +147,14 @@ func TestArm4EndToEndSearchAndV31Reindex(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = eng.Close() })
 
+	// 1. Fresh empty store must immediately commit search_index_version=2 so
+	// subsequent writes + restart never trigger a redundant full-table rebuild.
+	var initVer int
+	if err := handles.Reader().QueryRowContext(ctx,
+		`SELECT schema_ver FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='search_index_version' AND status='committed'`).Scan(&initVer); err != nil || initVer != currentSearchIndexVersion {
+		t.Fatalf("fresh store search_index_version = %d (want %d), err=%v", initVer, currentSearchIndexVersion, err)
+	}
+
 	ds := "ds-arm4"
 	if err := handles.WriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO projects(dataset_id,id,kind,name,created_at,updated_at) VALUES(?,'p-arm4','project','Arm4','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')`, ds)
@@ -236,25 +244,71 @@ func TestArm4EndToEndSearchAndV31Reindex(t *testing.T) {
 		t.Fatalf("node_sets=model query 429 = %+v err=%v", res.Hits, err)
 	}
 
-	// Simulate a pre-Arm4 v31 store by corrupting search_chunks tokens and deleting the reindex receipt,
-	// then reopen with OpenWithHandles and verify atomic rebuild + integrity + receipt.
+	// Verify fresh store + ingested chunks reopen is a zero-rebuild no-op.
 	if err := eng.Close(); err != nil {
 		t.Fatalf("close engine: %v", err)
 	}
 	if err := handles.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE search_chunks SET synonym_tokens='fresh_sentinel' WHERE memory_id=?`, idFast)
+		return err
+	}); err != nil {
+		t.Fatalf("mark fresh sentinel: %v", err)
+	}
+	engFreshReopen, err := OpenWithHandles(ctx, Config{}, handles)
+	if err != nil {
+		t.Fatalf("fresh reopen OpenWithHandles: %v", err)
+	}
+	var freshSentinel string
+	if err := handles.Reader().QueryRowContext(ctx, `SELECT synonym_tokens FROM search_chunks WHERE memory_id=? LIMIT 1`, idFast).Scan(&freshSentinel); err != nil || freshSentinel != "fresh_sentinel" {
+		t.Fatalf("fresh store reopen unexpectedly rebuilt chunks: synonym_tokens=%q err=%v", freshSentinel, err)
+	}
+
+	// Seed a QA chunk with tool-trace phrase tokens, mark one memory chunk stale,
+	// downgrade search_index_version to 1 alongside legacy receipts, and corrupt tokens
+	// to simulate a pre-v2 store.
+	qaRes, err := engFreshReopen.Ingest(ctx, engine.IngestRequest{
+		Scope: engine.Scope{DatasetID: ds},
+		Kind:  engine.IngestKindCaptureQA,
+		SourceMeta: engine.SourceMeta{
+			SessionID: "sess-arm4-qa",
+		},
+		Content: map[string]any{"question": "为什么不快查", "answer": "普通对话默认不快查。"},
+	})
+	if err != nil {
+		t.Fatalf("Ingest QA: %v", err)
+	}
+	if err := engFreshReopen.Close(); err != nil {
+		t.Fatalf("close fresh reopen engine: %v", err)
+	}
+
+	if err := handles.WriteTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE memories SET source_phrases_json='["默认不快查原话"]' WHERE id=?`, idFast); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE search_chunks SET exact_tokens='legacy', fts_tokens='legacy_old', phrase_fts_tokens='legacy_phrase'`); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE memories SET lifecycle_state='stale' WHERE id=?`, idGraph); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE search_chunks SET lifecycle_state='stale' WHERE memory_id=?`, idGraph); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE search_chunks SET exact_tokens='legacy', fts_tokens='legacy_old', phrase_fts_tokens='legacy_phrase' WHERE memory_id IS NOT NULL`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE search_chunks SET exact_tokens='legacy_qa', fts_tokens='legacy_qa', phrase_exact_tokens='trace_exact_keep', phrase_fts_tokens='trace_fts_keep' WHERE source_kind='qa'`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO search_fts(search_fts) VALUES('rebuild')`); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM ops_records WHERE ref_id='v31_arm4_fts_reindex'`)
+		if _, err := tx.ExecContext(ctx, `UPDATE ops_records SET schema_ver=1 WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='search_index_version'`); err != nil {
+			return err
+		}
+		stamp := nowText()
+		_, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+			VALUES('config:v31_synonym_reindex','app_config','native_engine','','v31_synonym_reindex','committed','{}',?,?)`, stamp, stamp)
 		return err
 	}); err != nil {
-		t.Fatalf("simulate legacy v31 index: %v", err)
+		t.Fatalf("simulate legacy v1 index: %v", err)
 	}
 
 	eng2, err := OpenWithHandles(ctx, Config{}, handles)
@@ -263,17 +317,22 @@ func TestArm4EndToEndSearchAndV31Reindex(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = eng2.Close() })
 
-	// Verify receipt committed.
-	var receiptStatus string
+	// Verify search_index_version upgraded to 2 and legacy receipts cleaned up.
+	var upgradedVer, legacyCount int
 	if err := handles.Reader().QueryRowContext(ctx,
-		`SELECT status FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='v31_arm4_fts_reindex'`).Scan(&receiptStatus); err != nil || receiptStatus != "committed" {
-		t.Fatalf("v31_arm4_fts_reindex receipt = %q, err=%v", receiptStatus, err)
+		`SELECT schema_ver FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='search_index_version' AND status='committed'`).Scan(&upgradedVer); err != nil || upgradedVer != currentSearchIndexVersion {
+		t.Fatalf("upgraded search_index_version = %d (want %d), err=%v", upgradedVer, currentSearchIndexVersion, err)
+	}
+	if err := handles.Reader().QueryRowContext(ctx,
+		`SELECT count(*) FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id IN ('v31_synonym_reindex','v31_arm4_fts_reindex')`).Scan(&legacyCount); err != nil || legacyCount != 0 {
+		t.Fatalf("legacy reindex receipts were not cleaned up: count=%d err=%v", legacyCount, err)
 	}
 	if err := eng2.VerifySearchIndexIntegrity(ctx); err != nil {
 		t.Fatalf("VerifySearchIndexIntegrity after reindex: %v", err)
 	}
 
-	// Verify memory chunk tokens & phrase_fts_tokens were rebuilt with Arm 4 tokenizer.
+	// Verify memory chunk tokens & phrase_fts_tokens were rebuilt with Arm 4 tokenizer,
+	// stale lifecycle_state was preserved, and QA trace phrase_*_tokens were preserved.
 	var rebuiltFTS, rebuiltPhrase string
 	if err := handles.Reader().QueryRowContext(ctx,
 		`SELECT fts_tokens, phrase_fts_tokens FROM search_chunks WHERE memory_id=? LIMIT 1`, idFast).Scan(&rebuiltFTS, &rebuiltPhrase); err != nil {
@@ -281,6 +340,21 @@ func TestArm4EndToEndSearchAndV31Reindex(t *testing.T) {
 	}
 	if strings.Contains(rebuiltFTS, "legacy_old") || strings.Contains(rebuiltPhrase, "legacy_phrase") || rebuiltPhrase == "" {
 		t.Fatalf("chunk was not rebuilt: fts=%q phrase=%q", rebuiltFTS, rebuiltPhrase)
+	}
+	var graphLifecycle string
+	if err := handles.Reader().QueryRowContext(ctx,
+		`SELECT lifecycle_state FROM search_chunks WHERE memory_id=? LIMIT 1`, idGraph).Scan(&graphLifecycle); err != nil || graphLifecycle != "stale" {
+		t.Fatalf("stale memory chunk lifecycle_state = %q (want stale), err=%v", graphLifecycle, err)
+	}
+	var qaFTS, qaPhraseExact, qaPhraseFTS string
+	if err := handles.Reader().QueryRowContext(ctx,
+		`SELECT sc.fts_tokens, sc.phrase_exact_tokens, sc.phrase_fts_tokens
+		 FROM search_chunks sc JOIN messages m ON m.row_id=sc.message_row_id
+		 WHERE sc.source_kind='qa' AND m.entry_id=? LIMIT 1`, qaRes.EntryID).Scan(&qaFTS, &qaPhraseExact, &qaPhraseFTS); err != nil {
+		t.Fatalf("query rebuilt QA chunk: %v", err)
+	}
+	if strings.Contains(qaFTS, "legacy_qa") || qaPhraseExact != "trace_exact_keep" || qaPhraseFTS != "trace_fts_keep" {
+		t.Fatalf("QA chunk rebuild broke tokens or trace phrases: fts=%q phraseExact=%q phraseFTS=%q", qaFTS, qaPhraseExact, qaPhraseFTS)
 	}
 
 	// Search works immediately after automatic reindex.
@@ -291,5 +365,44 @@ func TestArm4EndToEndSearchAndV31Reindex(t *testing.T) {
 	})
 	if err != nil || len(res.Hits) == 0 || res.Hits[0].DocumentID != idFast {
 		t.Fatalf("search after reindex = %+v err=%v", res.Hits, err)
+	}
+
+	// Verify smooth transition from legacy v31_arm4_fts_reindex receipt: zero rebuild,
+	// writes search_index_version=2, and cleans up legacy receipts.
+	if err := eng2.Close(); err != nil {
+		t.Fatalf("close eng2: %v", err)
+	}
+	if err := handles.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND ref_id='search_index_version'`); err != nil {
+			return err
+		}
+		stamp := nowText()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+			VALUES('config:v31_arm4_fts_reindex','app_config','native_engine','','v31_arm4_fts_reindex','committed','{}',?,?),
+			      ('config:v31_synonym_reindex','app_config','native_engine','','v31_synonym_reindex','committed','{}',?,?)`, stamp, stamp, stamp, stamp); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE search_chunks SET synonym_tokens='arm4_smooth_sentinel' WHERE memory_id=?`, idFast)
+		return err
+	}); err != nil {
+		t.Fatalf("simulate legacy arm4 dev store: %v", err)
+	}
+	eng3, err := OpenWithHandles(ctx, Config{}, handles)
+	if err != nil {
+		t.Fatalf("smooth transition OpenWithHandles: %v", err)
+	}
+	t.Cleanup(func() { _ = eng3.Close() })
+	var smoothVer, smoothLegacy int
+	var smoothSentinel string
+	if err := handles.Reader().QueryRowContext(ctx,
+		`SELECT schema_ver FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='search_index_version' AND status='committed'`).Scan(&smoothVer); err != nil || smoothVer != currentSearchIndexVersion {
+		t.Fatalf("smooth transition search_index_version = %d (want %d), err=%v", smoothVer, currentSearchIndexVersion, err)
+	}
+	if err := handles.Reader().QueryRowContext(ctx,
+		`SELECT count(*) FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id IN ('v31_synonym_reindex','v31_arm4_fts_reindex')`).Scan(&smoothLegacy); err != nil || smoothLegacy != 0 {
+		t.Fatalf("smooth transition did not clean legacy receipts: count=%d err=%v", smoothLegacy, err)
+	}
+	if err := handles.Reader().QueryRowContext(ctx, `SELECT synonym_tokens FROM search_chunks WHERE memory_id=? LIMIT 1`, idFast).Scan(&smoothSentinel); err != nil || smoothSentinel != "arm4_smooth_sentinel" {
+		t.Fatalf("smooth transition unexpectedly rebuilt chunks: synonym_tokens=%q err=%v", smoothSentinel, err)
 	}
 }

@@ -167,7 +167,7 @@ func TestV30SessionPublicationPartialAndReplay(t *testing.T) {
 		t.Fatalf("published search terms %+v %v", hits, err)
 	}
 	var callbacks, commits int
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FILTER (WHERE kind='app_config'),count(*) FILTER (WHERE kind='extract_group_run') FROM ops_records").Scan(&callbacks, &commits); err != nil || callbacks != 1 || commits != 1 {
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FILTER (WHERE kind='app_config' AND scope_id=''),count(*) FILTER (WHERE kind='extract_group_run') FROM ops_records").Scan(&callbacks, &commits); err != nil || callbacks != 1 || commits != 1 {
 		t.Fatalf("callbacks %d commits %d: %v", callbacks, commits, err)
 	}
 	req.AttemptID = "retry"
@@ -495,8 +495,10 @@ func TestOpenWithHandlesReindexesV30SynonymTokensOnce(t *testing.T) {
 		'gateway retry policy','gateway retry policy',
 		'inbox_worker.go config exponential_backoff_alias','inbox worker go config exponential backoff alias','',?)`, stamp)))
 	must(t, testError(db.ExecContext(ctx, `INSERT INTO search_fts(search_fts) VALUES('rebuild')`)))
+	// Remove the empty-store version watermark to simulate a pre-v2 legacy store.
+	must(t, testError(db.ExecContext(ctx, `DELETE FROM ops_records WHERE kind='app_config' AND scope_id='native_engine' AND ref_id='search_index_version'`)))
 
-	// Re-open engine on the same handles: one-time v31 synonym re-index must run.
+	// Re-open engine on the same handles: one-pass search_index_version=2 re-index must run.
 	reopened, err := OpenWithHandles(ctx, Config{}, e.store)
 	must(t, err)
 	t.Cleanup(func() { must(t, reopened.Close()) })
@@ -517,11 +519,11 @@ func TestOpenWithHandlesReindexesV30SynonymTokensOnce(t *testing.T) {
 		t.Fatalf("generic decoy term 'config' was not filtered from synonym_tokens: %q", syn)
 	}
 
-	var receiptCount int
-	must(t, db.QueryRowContext(ctx, `SELECT count(*) FROM ops_records
-		WHERE kind='app_config' AND scope_id='native_engine' AND ref_id='v31_synonym_reindex' AND status='committed'`).Scan(&receiptCount))
-	if receiptCount != 1 {
-		t.Fatalf("v31_synonym_reindex receipt count = %d, want 1", receiptCount)
+	var indexVer int
+	must(t, db.QueryRowContext(ctx, `SELECT schema_ver FROM ops_records
+		WHERE kind='app_config' AND scope_id='native_engine' AND subject_id='' AND ref_id='search_index_version' AND status='committed'`).Scan(&indexVer))
+	if indexVer != currentSearchIndexVersion {
+		t.Fatalf("search_index_version schema_ver = %d, want %d", indexVer, currentSearchIndexVersion)
 	}
 
 	// Second reopen must be a fast no-op (does not overwrite manual marker).
@@ -531,6 +533,6 @@ func TestOpenWithHandlesReindexesV30SynonymTokensOnce(t *testing.T) {
 	t.Cleanup(func() { must(t, reopened2.Close()) })
 	must(t, db.QueryRowContext(ctx, `SELECT synonym_tokens FROM search_chunks WHERE dataset_id='d' AND memory_id='mem-v30'`).Scan(&syn))
 	if syn != "sentinel_unchanged" {
-		t.Fatalf("second OpenWithHandles unexpectedly re-indexed after receipt was committed: %q", syn)
+		t.Fatalf("second OpenWithHandles unexpectedly re-indexed after version watermark was committed: %q", syn)
 	}
 }
