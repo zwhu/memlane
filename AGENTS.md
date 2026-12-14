@@ -35,6 +35,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 | 初始化 Go 工具链 | `sh scripts/bootstrap.sh` |
 | 启动日常服务与 UI（默认 `.local/daily/runtime.json`） | `sh scripts/go.sh run ./cmd/memlane dev start --config /绝对路径/runtime.json` |
 | 后台控制（仅后台 / 状态 / 开窗 / 停止 / 恢复） | `sh scripts/go.sh run ./cmd/memlane dev {start --no-ui \| status \| open \| stop \| recover} --config /绝对路径/runtime.json` |
+| 本机 SQL 耗时报告与慢查询巡检门禁 | `sh scripts/go.sh run ./cmd/memlane dev sql-report [--check] [--all-sessions] --config /绝对路径/runtime.json` |
 | 改动感知门禁（开发与审改） | `sh scripts/devtool.sh check --changed`（另支持 `--staged` / `--pre-push`） |
 | 全量 / 发版门禁（冻结后单一节点） | `sh scripts/devtool.sh check --full` / `sh scripts/devtool.sh check --release` |
 | 静态门禁（`ML*`）与增量架构门禁（`DG*`） | `sh scripts/devtool.sh lint`、`sh scripts/devtool.sh diff-guard` |

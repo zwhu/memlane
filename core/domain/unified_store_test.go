@@ -161,7 +161,7 @@ func TestUnifiedDDL(t *testing.T) {
 		{"SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%'", 9},
 		{"SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type='virtual' AND name='search_fts'", 1},
 		{"SELECT count(*) FROM sqlite_schema WHERE type IN ('view','trigger')", 0},
-		{"SELECT count(*) FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL", 28},
+		{"SELECT count(*) FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL", 29},
 	} {
 		var got int
 		must(t, db.QueryRow(tc.query).Scan(&got))
@@ -657,9 +657,9 @@ PRAGMA user_version = 30;
 
 	// Verify legacy tool_graph messages (capture_trace queued/unknown/archive_only + document) were normalized.
 	type msgCheck struct {
-		rowID      int64
-		wantPhase  string
-		wantKeep   string
+		rowID     int64
+		wantPhase string
+		wantKeep  string
 	}
 	for _, tc := range []msgCheck{
 		{rowID: 43, wantPhase: "reviewed_empty", wantKeep: "yes"},

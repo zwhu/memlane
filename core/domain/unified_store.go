@@ -583,6 +583,40 @@ func checkForeignKeys(ctx context.Context, conn *sql.Conn) error {
 	return rows.Err()
 }
 
+const upgradeV31MessageWorkIndexesSQL = `
+DROP INDEX IF EXISTS idx_messages_extract_claim;
+CREATE INDEX idx_messages_extract_claim
+    ON messages(capture_phase, extract_phase, row_id ASC, extract_ready_at, dataset_id, session_id, agent_id, user_id, kind)
+    WHERE capture_phase IN ('pending','claimed','failed')
+       OR extract_phase NOT IN ('not_required','succeeded','reviewed_empty','in_session_committed','cancelled_project_removed','historical_unknown')
+       OR session_end_phase IN ('debouncing','queued','claimed','dispatched','engine_waiting','engine_started','retry_backoff','failed_permanent','paused_config_error','evidence_rejected')
+       OR extract_result_unknown = 1
+       OR coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0) <> 0;
+DROP INDEX IF EXISTS idx_messages_project_work;
+CREATE INDEX idx_messages_project_work
+    ON messages(project_id, updated_at DESC, row_id ASC, dataset_id, capture_phase, extract_phase, session_end_phase, extract_result_unknown)
+    WHERE capture_phase IN ('pending','claimed','failed')
+       OR extract_phase NOT IN ('not_required','succeeded','reviewed_empty','in_session_committed','cancelled_project_removed','historical_unknown')
+       OR session_end_phase IN ('debouncing','queued','claimed','dispatched','engine_waiting','engine_started','retry_backoff','failed_permanent','paused_config_error','evidence_rejected')
+       OR extract_result_unknown = 1
+       OR coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0) <> 0;
+DROP INDEX IF EXISTS idx_messages_saved_stats;
+CREATE INDEX idx_messages_saved_stats
+    ON messages(
+        capture_phase,
+        project_id,
+        dataset_id,
+        (coalesce(json_extract(meta_json,'$.capture_origin'),'') <> 'history_import'),
+        agent_id,
+        user_id,
+        session_id,
+        (entry_id <> ''),
+        coalesce(nullif(json_extract(meta_json,'$.capture_phase_at'),''),updated_at),
+        coalesce(nullif(json_extract(meta_json,'$.receipt_updated_at'),''),updated_at)
+    )
+    WHERE capture_phase = 'saved';
+`
+
 // InitUnifiedSchema initializes an empty database or upgrades a v30 database through the configured writer.
 func InitUnifiedSchema(ctx context.Context, writer *sql.DB) error {
 	version, err := unifiedVersion(ctx, writer, true)
@@ -602,13 +636,25 @@ func InitUnifiedSchema(ctx context.Context, writer *sql.DB) error {
 		if version == UnifiedSchemaVersion {
 			covering, err := queryScalar[bool](ctx, tx, `SELECT EXISTS(
  SELECT 1 FROM pragma_index_info('idx_memories_superseded') WHERE name='superseded_by_id')`)
-			if err != nil || covering {
+			if err != nil {
 				return err
 			}
-			return execSQL(ctx, tx, `DROP INDEX IF EXISTS idx_memories_superseded;
+			if !covering {
+				if err := execSQL(ctx, tx, `DROP INDEX IF EXISTS idx_memories_superseded;
  CREATE INDEX idx_memories_superseded
  ON memories(dataset_id, sort_ts_desc_key ASC, id ASC, title, superseded_by_id, lifecycle_state)
- WHERE lifecycle_state='superseded';`)
+ WHERE lifecycle_state='superseded';`); err != nil {
+					return err
+				}
+			}
+			msgIndexesCurrent, err := queryScalar[bool](ctx, tx, `SELECT
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_messages_saved_stats')
+ AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_messages_extract_claim' AND instr(sql,'session_end_result_unknown')>0)
+ AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_messages_project_work' AND instr(sql,'failed_permanent')>0)`)
+			if err != nil || msgIndexesCurrent {
+				return err
+			}
+			return execSQL(ctx, tx, upgradeV31MessageWorkIndexesSQL)
 		}
 		if err := execSQL(ctx, tx, unifiedSchema); err != nil {
 			return err

@@ -59,15 +59,21 @@ type MonitorProjectQueue struct {
 }
 
 func (s *UnifiedStore) MonitorProjectQueues(ctx context.Context) ([]MonitorProjectQueue, error) {
-	return queryOptionalList(ctx, s.Reader(), `SELECT p.id,p.dataset_id,
-		count(*) FILTER(WHERE m.capture_phase='pending' OR (`+unifiedWorkKnown+` AND
-			(m.extract_phase IN `+unifiedWorkQueued+` OR m.session_end_phase IN `+unifiedWorkQueued+`))),
-		count(*) FILTER(WHERE m.capture_phase='claimed' OR (`+unifiedWorkKnown+` AND
-			(m.extract_phase IN `+unifiedWorkRunning+` OR m.session_end_phase IN `+unifiedWorkRunning+`))),
-		count(*) FILTER(WHERE `+unifiedWorkKnown+` AND
-			(m.capture_phase='failed' OR m.extract_phase IN `+unifiedWorkFailed+` OR m.session_end_phase IN `+unifiedWorkFailed+`)),
-		0,0 FROM projects p LEFT JOIN messages m ON m.dataset_id=p.dataset_id AND m.project_id=p.id
-		WHERE p.kind='project' AND p.status='active' GROUP BY p.dataset_id ORDER BY p.name,p.id`, func(row scanner) (MonitorProjectQueue, error) {
+	return queryOptionalList(ctx, s.Reader(), `WITH active_work AS (
+		SELECT m.project_id, m.dataset_id,
+			count(*) FILTER(WHERE m.capture_phase='pending' OR (`+unifiedWorkKnown+` AND
+				(m.extract_phase IN `+unifiedWorkQueued+` OR m.session_end_phase IN `+unifiedWorkQueued+`))) AS pending,
+			count(*) FILTER(WHERE m.capture_phase='claimed' OR (`+unifiedWorkKnown+` AND
+				(m.extract_phase IN `+unifiedWorkRunning+` OR m.session_end_phase IN `+unifiedWorkRunning+`))) AS processing,
+			count(*) FILTER(WHERE `+unifiedWorkKnown+` AND
+				(m.capture_phase='failed' OR m.extract_phase IN `+unifiedWorkFailed+` OR m.session_end_phase IN `+unifiedWorkFailed+`)) AS failed
+		FROM messages m
+		WHERE m.project_id >= '' AND `+unifiedWorkIndexWhere+`
+		GROUP BY m.project_id, m.dataset_id
+	)
+	SELECT p.id,p.dataset_id,coalesce(w.pending,0),coalesce(w.processing,0),coalesce(w.failed,0),0,0
+	FROM projects p LEFT JOIN active_work w ON w.project_id=p.id AND w.dataset_id=p.dataset_id
+	WHERE p.kind='project' AND p.status='active' ORDER BY p.name,p.id`, func(row scanner) (MonitorProjectQueue, error) {
 		var queue MonitorProjectQueue
 		err := row.Scan(&queue.ProjectID, &queue.DatasetID, &queue.Pending, &queue.Processing, &queue.Failed, &queue.PublishPending, &queue.PublishFailed)
 		return queue, err
@@ -123,22 +129,38 @@ const unifiedWorkKnown = `extract_result_unknown=0 AND coalesce(json_extract(met
 
 const unifiedWorkActive = `EXISTS(SELECT 1 FROM projects p WHERE p.id=m.project_id AND p.dataset_id=m.dataset_id AND p.status='active')`
 
+// unifiedWorkIndexWhere matches the partial index predicate of idx_messages_extract_claim
+// and idx_messages_project_work so SQLite's theorem prover always unlocks index scans.
+const unifiedWorkIndexWhere = `(m.capture_phase IN ('pending','claimed','failed')
+	OR m.extract_phase NOT IN ('not_required','succeeded','reviewed_empty','in_session_committed','cancelled_project_removed','historical_unknown')
+	OR m.session_end_phase IN ('debouncing','queued','claimed','dispatched','engine_waiting','engine_started','retry_backoff','failed_permanent','paused_config_error','evidence_rejected')
+	OR m.extract_result_unknown = 1
+	OR coalesce(json_extract(m.meta_json,'$.session_end_result_unknown'),0) <> 0)`
+
 const unifiedWorkRunning = `('claimed','dispatched','engine_waiting','engine_started')`
 
 const unifiedWorkQueued = `('queued','debouncing','retry_backoff')`
 
 const unifiedWorkFailed = `('failed_permanent','paused_config_error','evidence_rejected')`
 
+func unifiedProjectWorkFilter(project string) (string, []any) {
+	if project == "" {
+		return "m.project_id >= ''", nil
+	}
+	return "m.project_id = ?", []any{project}
+}
+
 func (s *UnifiedStore) RetryableInboxWork(ctx context.Context, project string) ([]string, []string, error) {
-	where := ` FROM messages m WHERE (?1='' OR project_id=?1) AND ` + unifiedWorkKnown + ` AND ` + unifiedWorkActive + `
+	projFilter, args := unifiedProjectWorkFilter(project)
+	where := ` FROM messages m WHERE ` + projFilter + ` AND ` + unifiedWorkIndexWhere + ` AND ` + unifiedWorkKnown + ` AND ` + unifiedWorkActive + `
 		AND coalesce(json_extract(meta_json,'$.extract_error_code'),'') NOT IN ('unsupported_capability','engine_session_scope_requires_review')`
-	tasks, err := queryStrings(ctx, s.Reader(), `SELECT task_id`+where+` AND task_id IS NOT NULL AND
-		(capture_phase='failed' OR (kind='document' AND extract_phase IN `+unifiedWorkFailed+`)) ORDER BY event_at,row_id`, project)
+	tasks, err := queryStrings(ctx, s.Reader(), `SELECT task_id`+where+` AND +m.task_id IS NOT NULL AND
+		(capture_phase='failed' OR (kind='document' AND extract_phase IN `+unifiedWorkFailed+`)) ORDER BY event_at,row_id`, args...)
 	if err != nil {
 		return nil, nil, err
 	}
 	batches, err := queryStrings(ctx, s.Reader(), `SELECT DISTINCT extract_batch_id`+where+` AND extract_batch_id<>''
-		AND kind<>'document' AND (extract_phase IN `+unifiedWorkFailed+` OR session_end_phase IN `+unifiedWorkFailed+`) ORDER BY extract_batch_id`, project)
+		AND kind<>'document' AND (extract_phase IN `+unifiedWorkFailed+` OR session_end_phase IN `+unifiedWorkFailed+`) ORDER BY extract_batch_id`, args...)
 	return tasks, batches, err
 }
 
@@ -147,14 +169,26 @@ func (s *UnifiedStore) ReadInboxWorkSnapshot(ctx context.Context, project string
 }
 
 func ReadInboxWorkSnapshot(ctx context.Context, db sqlReader, project string) (out InboxWorkSnapshot, err error) {
-	err = db.QueryRowContext(ctx, `WITH work AS(
-		SELECT m.*, `+unifiedWorkKnown+` AS known, extract_phase IN `+unifiedWorkRunning+` AS running,
-		session_end_phase IN `+unifiedWorkQueued+` AS end_pending,session_end_phase IN `+unifiedWorkRunning+` AS end_running
-		FROM messages m WHERE (?1='' OR project_id=?1) AND `+unifiedWorkActive+`
+	projFilter := "m.project_id >= ''"
+	savedProjFilter := ""
+	var args []any
+	if project != "" {
+		projFilter = "m.project_id = ?1"
+		savedProjFilter = " AND p.id = ?1"
+		args = []any{project}
+	}
+	err = db.QueryRowContext(ctx, `WITH work AS (
+		SELECT m.capture_phase, m.extract_phase, m.session_end_phase, m.extract_batch_id, m.archive_state, m.meta_json,
+			`+unifiedWorkKnown+` AS known,
+			m.extract_phase IN `+unifiedWorkRunning+` AS running,
+			m.session_end_phase IN `+unifiedWorkQueued+` AS end_pending,
+			m.session_end_phase IN `+unifiedWorkRunning+` AS end_running
+		FROM messages m
+		WHERE `+projFilter+` AND `+unifiedWorkIndexWhere+` AND `+unifiedWorkActive+`
 	) SELECT
 		count(*) FILTER(WHERE known AND (capture_phase='pending' OR extract_phase IN `+unifiedWorkQueued+` OR end_pending)),
 		count(*) FILTER(WHERE known AND (capture_phase='claimed' OR running OR end_running)),
-		count(*) FILTER(WHERE capture_phase='saved'),
+		(SELECT count(*) FROM projects p CROSS JOIN messages m ON m.capture_phase='saved' AND m.project_id=p.id AND m.dataset_id=p.dataset_id WHERE p.status='active'`+savedProjFilter+`),
 		count(*) FILTER(WHERE known AND (capture_phase='failed' OR extract_phase IN `+unifiedWorkFailed+` OR session_end_phase IN `+unifiedWorkFailed+`)),
 		count(*) FILTER(WHERE known AND end_pending),
 		count(*) FILTER(WHERE known AND end_running),
@@ -168,7 +202,7 @@ func ReadInboxWorkSnapshot(ctx context.Context, db sqlReader, project string) (o
 		count(DISTINCT extract_batch_id) FILTER(WHERE known AND running AND extract_batch_id<>''),
 		count(*) FILTER(WHERE known AND running AND extract_batch_id<>''),
 		count(*) FILTER(WHERE known AND running AND extract_batch_id='')
-		FROM work`, project).Scan(&out.Pending, &out.Processing, &out.Succeeded, &out.Failed,
+		FROM work`, args...).Scan(&out.Pending, &out.Processing, &out.Succeeded, &out.Failed,
 		&out.FlushPending, &out.FlushProcessing, &out.FlushFailed, &out.Unconfirmed, &out.Checked, &out.CheckedArchived,
 		&out.CapturePending, &out.CaptureProcessing, &out.ExtractionPending, &out.ExtractionBatches, &out.ExtractionRecords, &out.ExtractionUnbatched)
 	return
@@ -179,6 +213,7 @@ func (s *UnifiedStore) ReadInboxFailures(ctx context.Context, project string) ([
 }
 
 func ReadInboxFailures(ctx context.Context, db sqlReader, project string) ([]InboxFailureRow, error) {
+	projFilter, args := unifiedProjectWorkFilter(project)
 	return queryOptionalList(ctx, db, `SELECT coalesce(task_id,nullif(extract_batch_id,''),CAST(row_id AS TEXT)),project_id,
 		coalesce(nullif(json_extract(meta_json,'$.extract_error'),''),nullif(json_extract(meta_json,'$.extract_error_code'),''),'processing_failed'),
 		max(coalesce(json_extract(meta_json,'$.extract_attempts'),0),coalesce(json_extract(meta_json,'$.capture_attempts'),0),1),
@@ -187,13 +222,13 @@ func ReadInboxFailures(ctx context.Context, db sqlReader, project string) ([]Inb
 		coalesce(json_extract(meta_json,'$.extract_bridge_kind'),''),
 		coalesce(json_extract(meta_json,'$.extract_provider'),''),
 		coalesce(json_extract(meta_json,'$.extract_model'),'')
-		FROM messages m WHERE (?1='' OR project_id=?1) AND `+unifiedWorkKnown+` AND `+unifiedWorkActive+`
+		FROM messages m WHERE `+projFilter+` AND `+unifiedWorkIndexWhere+` AND `+unifiedWorkKnown+` AND `+unifiedWorkActive+`
 		AND (capture_phase='failed' OR extract_phase IN `+unifiedWorkFailed+` OR session_end_phase IN `+unifiedWorkFailed+`)
-		ORDER BY updated_at DESC,row_id LIMIT 20`, func(row scanner) (f InboxFailureRow, err error) {
+		ORDER BY updated_at DESC,row_id ASC LIMIT 20`, func(row scanner) (f InboxFailureRow, err error) {
 		err = row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt, &f.ArchiveAvailable, &f.Saved, &f.ExtractAttemptID, &f.ExtractFailedPhase,
 			&f.ExtractBridgeKind, &f.ExtractProvider, &f.ExtractModel)
 		return
-	}, project)
+	}, args...)
 }
 
 func (s *UnifiedStore) RawSessionDirectory() string { return unifiedRawSessionDirectory }

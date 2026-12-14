@@ -207,6 +207,10 @@ func WithBackgroundPoll(ctx context.Context, tag string) context.Context {
 	return privatesqlite.WithBackgroundPoll(ctx, tag)
 }
 
+func WithBackgroundStatusPoll(ctx context.Context, tag string) context.Context {
+	return privatesqlite.WithBackgroundStatusPoll(ctx, tag)
+}
+
 var transact = privatesqlite.Transact
 
 func OpenPrivateSQLite(path string) (*sql.DB, error) {

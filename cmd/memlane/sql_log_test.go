@@ -203,4 +203,46 @@ func TestDaemonDevWritesPrivateSQLLogAcrossDomainAndNativeEngine(t *testing.T) {
 			t.Fatalf("bound value %q leaked into sql.log:\n%s", forbidden, content)
 		}
 	}
+
+	// Verify built-in `memlane dev sql-report` and `--check` on the generated sql.log.
+	var repOut, repErr strings.Builder
+	if code := runDev(ctx, []string{"sql-report", "--log", sqlLogPath, "--check"}, &repOut, &repErr); code != 0 {
+		t.Fatalf("dev sql-report --check failed (code=%d, stderr=%s):\n%s\nraw log:\n%s", code, repErr.String(), repOut.String(), content)
+	}
+	if !strings.Contains(repOut.String(), "SQL CHECK PASSED") || !strings.Contains(repOut.String(), "Top Cumulative SQLite Time") {
+		t.Fatalf("unexpected sql-report human output:\n%s", repOut.String())
+	}
+
+	// Verify `--check` fails with exit code 1 when a slow query exceeds --max-slow=0.
+	syntheticLog := filepath.Join(t.TempDir(), "slow-sample.log")
+	sample := strings.Join([]string{
+		`2026/12/13 22:00:00.000000 event=sql_logger status=started pid=111 mode=folded slow_threshold_ms=50.000 db=memlane.sqlite3`,
+		`2026/12/13 22:00:01.000000 event=sql pool=reader tx=0 op=SELECT slow=true elapsed_ms=88.500 open_ms=88.400 cursor_ms=88.550 rows=0 args=1 qid=deadbeef caller=old_query.go:10 sql="SELECT * FROM old_slow"`,
+		`2026/12/13 22:05:00.000000 event=sql_logger status=started pid=222 mode=folded slow_threshold_ms=50.000 db=memlane.sqlite3`,
+		`2026/12/13 22:05:01.000000 event=sql_def qid=abcd1234 op=SELECT caller=fast_query.go:20 sql="SELECT count(*) FROM projects"`,
+		`2026/12/13 22:05:01.000100 event=sql_poll_folded tag=gateway_monitor pool=reader op=SELECT count=12 total_ms=2.400 avg_ms=0.200 max_ms=0.350 rows_total=12 qid=abcd1234 caller=fast_query.go:20`,
+	}, "\n") + "\n"
+	require(t, os.WriteFile(syntheticLog, []byte(sample), 0o600))
+
+	// Latest session (pid=222) has 0 slow queries -> --check passes!
+	repOut.Reset()
+	repErr.Reset()
+	if code := runDev(ctx, []string{"sql-report", "--log", syntheticLog, "--check", "--json"}, &repOut, &repErr); code != 0 {
+		t.Fatalf("latest session --check should pass, got code=%d stderr=%s out=%s", code, repErr.String(), repOut.String())
+	}
+	var parsed sqlPerfReport
+	require(t, json.Unmarshal([]byte(repOut.String()), &parsed))
+	if parsed.Summary.SessionPID != 222 || parsed.Summary.TotalExecutions != 12 || parsed.Summary.SlowQueries != 0 {
+		t.Fatalf("unexpected latest-session report summary: %+v", parsed.Summary)
+	}
+	if len(parsed.ByTotalMS) != 1 || !strings.Contains(parsed.ByTotalMS[0].SQLPreview, "SELECT count(*) FROM projects") {
+		t.Fatalf("expected qid definition resolved in report, got: %+v", parsed.ByTotalMS)
+	}
+
+	// --all-sessions includes pid=111's slow=true query -> --check exits 1!
+	repOut.Reset()
+	repErr.Reset()
+	if code := runDev(ctx, []string{"sql-report", "--log", syntheticLog, "--all-sessions", "--check"}, &repOut, &repErr); code != 1 {
+		t.Fatalf("--all-sessions --check should exit 1 on slow query, got code=%d:\n%s", code, repOut.String())
+	}
 }

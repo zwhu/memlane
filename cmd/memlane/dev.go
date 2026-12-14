@@ -28,10 +28,13 @@ import (
 
 func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return reportError(stderr, errors.New("usage: memlane dev <start|status|open|stop|recover|sync-hooks> [flags]"))
+		return reportError(stderr, errors.New("usage: memlane dev <start|status|open|stop|recover|sync-hooks|sql-report> [flags]"))
 	}
-	if args[0] == "sync-hooks" {
+	switch args[0] {
+	case "sync-hooks":
 		return runDevSyncHooks(args[1:], stdout, stderr)
+	case "sql-report":
+		return runDevSQLReport(args[1:], stdout, stderr)
 	}
 	flags := commandFlags("dev "+args[0], stderr)
 	path := flags.String("config", "", "runtime configuration")
@@ -80,11 +83,12 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 type devRuntimeStatus struct {
-	EngineOK    bool   `json:"engine_ok"`
-	GatewayOK   bool   `json:"gateway_ok"`
-	Healthy     bool   `json:"healthy"`
-	OwnerLocked bool   `json:"owner_locked"`
-	Status      string `json:"status"`
+	EngineOK    bool              `json:"engine_ok"`
+	GatewayOK   bool              `json:"gateway_ok"`
+	Healthy     bool              `json:"healthy"`
+	OwnerLocked bool              `json:"owner_locked"`
+	Status      string            `json:"status"`
+	SQLLog      *devSQLLogSummary `json:"sql_log,omitempty"`
 }
 
 func devStatus(ctx context.Context, cfg runtimeConfig, owner daemon.OwnerInspection) devRuntimeStatus {
@@ -104,6 +108,7 @@ func devStatus(ctx context.Context, cfg runtimeConfig, owner daemon.OwnerInspect
 	return devRuntimeStatus{
 		Status: firstNonempty(status, "ready"), Healthy: gatewayOK,
 		GatewayOK: gatewayOK, EngineOK: engineOK, OwnerLocked: true,
+		SQLLog: inspectDevSQLLogHealth(cfg.StoreRoot, pid),
 	}
 }
 

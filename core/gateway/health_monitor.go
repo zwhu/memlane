@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	daemonkit "github.com/zwhu/memlane/kit/daemon"
 )
@@ -217,7 +218,7 @@ func monitorISO(t time.Time) string {
 }
 
 func (s *Server) monitor(w http.ResponseWriter, req *http.Request) {
-	ctx := req.Context()
+	ctx := domain.WithBackgroundStatusPoll(req.Context(), "gateway_monitor")
 	inbox, err := s.inbox.Summary(ctx, "")
 	if writeDomainError(w, err) {
 		return
@@ -323,7 +324,7 @@ func (s *Server) monitor(w http.ResponseWriter, req *http.Request) {
 }
 
 func (s *Server) health(w http.ResponseWriter, req *http.Request) {
-	ctx := req.Context()
+	ctx := domain.WithBackgroundStatusPoll(req.Context(), "gateway_health")
 	inbox, err := s.inbox.Summary(ctx, "")
 	if writeDomainError(w, err) {
 		return

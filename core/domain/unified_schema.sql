@@ -1,5 +1,5 @@
 -- Memlane Unified SQLite Schema (v31 — 9 narrow business tables + 1 unified FTS5 | 0 views | 0 triggers)
--- 9 narrow business tables (max 25 cols) + 1 unified FTS5 | 0 views | 0 triggers | 28 indexes
+-- 9 narrow business tables (max 25 cols) + 1 unified FTS5 | 0 views | 0 triggers | 29 indexes
 -- ============================================================================
 
 -- 1. projects (24 cols): 以不可变 dataset_id 为主键 + 活跃逻辑 id 偏唯一索引（闭环 P1-1：同 project_id 换新 dataset_id 重建零主键/外键冲突，旧解绑记忆完整保留且旧 ACL 绝不复活）
@@ -215,16 +215,33 @@ CREATE INDEX IF NOT EXISTS idx_messages_entry_id
 CREATE INDEX IF NOT EXISTS idx_messages_session_timeline
     ON messages(dataset_id, session_id, agent_id, user_id, archive_state, kind, event_at, row_id);
 CREATE INDEX IF NOT EXISTS idx_messages_extract_claim
-    ON messages(extract_phase, extract_ready_at, dataset_id, session_id, event_at)
-    WHERE extract_phase NOT IN ('not_required','succeeded','reviewed_empty','in_session_committed','cancelled_project_removed')
-       OR session_end_phase IN ('debouncing','queued','claimed','dispatched','engine_waiting','engine_started','retry_backoff')
-       OR extract_result_unknown = 1;
-CREATE INDEX IF NOT EXISTS idx_messages_project_work
-    ON messages(project_id, capture_phase, extract_phase, extract_result_unknown, updated_at DESC)
+    ON messages(capture_phase, extract_phase, row_id ASC, extract_ready_at, dataset_id, session_id, agent_id, user_id, kind)
     WHERE capture_phase IN ('pending','claimed','failed')
-       OR extract_phase NOT IN ('not_required','succeeded','reviewed_empty','in_session_committed','cancelled_project_removed')
-       OR session_end_phase IN ('debouncing','queued','claimed','dispatched','engine_waiting','engine_started','retry_backoff')
-       OR extract_result_unknown = 1;
+       OR extract_phase NOT IN ('not_required','succeeded','reviewed_empty','in_session_committed','cancelled_project_removed','historical_unknown')
+       OR session_end_phase IN ('debouncing','queued','claimed','dispatched','engine_waiting','engine_started','retry_backoff','failed_permanent','paused_config_error','evidence_rejected')
+       OR extract_result_unknown = 1
+       OR coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0) <> 0;
+CREATE INDEX IF NOT EXISTS idx_messages_project_work
+    ON messages(project_id, updated_at DESC, row_id ASC, dataset_id, capture_phase, extract_phase, session_end_phase, extract_result_unknown)
+    WHERE capture_phase IN ('pending','claimed','failed')
+       OR extract_phase NOT IN ('not_required','succeeded','reviewed_empty','in_session_committed','cancelled_project_removed','historical_unknown')
+       OR session_end_phase IN ('debouncing','queued','claimed','dispatched','engine_waiting','engine_started','retry_backoff','failed_permanent','paused_config_error','evidence_rejected')
+       OR extract_result_unknown = 1
+       OR coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0) <> 0;
+CREATE INDEX IF NOT EXISTS idx_messages_saved_stats
+    ON messages(
+        capture_phase,
+        project_id,
+        dataset_id,
+        (coalesce(json_extract(meta_json,'$.capture_origin'),'') <> 'history_import'),
+        agent_id,
+        user_id,
+        session_id,
+        (entry_id <> ''),
+        coalesce(nullif(json_extract(meta_json,'$.capture_phase_at'),''),updated_at),
+        coalesce(nullif(json_extract(meta_json,'$.receipt_updated_at'),''),updated_at)
+    )
+    WHERE capture_phase = 'saved';
 
 -- 7. memories (25 cols): ON DELETE RESTRICT (软解绑保留记忆!) + 与真实游标完全对齐的零临时排序索引
 --    meta_json 确定键: {doc_name, doc_label, mime_type, root_id, source_path, source_mtime_ns, last_seen_gen,

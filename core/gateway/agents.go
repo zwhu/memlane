@@ -212,23 +212,23 @@ type hookErrorView struct {
 }
 
 type connectionView struct {
-	ID                  string                      `json:"instance_id"`
-	Kind                string                      `json:"kind"`
-	Status              string                      `json:"status"`
-	Detected            bool                        `json:"detected"`
-	Registered          bool                        `json:"agent_registered"`
-	Version             string                      `json:"host_version,omitempty"`
-	Profile             string                      `json:"profile,omitempty"`
-	NewSessions         int                         `json:"new_sessions"`
-	NeedsHookRepair     bool                        `json:"needs_hook_repair"`
-	NeedsHookTrust      bool                        `json:"needs_hook_trust,omitempty"`
-	UntrustedHookCount  int                         `json:"untrusted_hook_count,omitempty"`
-	ModifiedHookCount   int                         `json:"modified_hook_count,omitempty"`
-	DisabledHookCount   int                         `json:"disabled_hook_count,omitempty"`
-	UntrustedHookEvents []string                    `json:"untrusted_hook_events,omitempty"`
-	LastReceiptAt       float64                     `json:"last_receipt_at,omitempty"`
-	PluginVersion       string                      `json:"plugin_version,omitempty"`
-	EnvironmentVerified bool                        `json:"environment_verified,omitempty"`
+	ID                  string                  `json:"instance_id"`
+	Kind                string                  `json:"kind"`
+	Status              string                  `json:"status"`
+	Detected            bool                    `json:"detected"`
+	Registered          bool                    `json:"agent_registered"`
+	Version             string                  `json:"host_version,omitempty"`
+	Profile             string                  `json:"profile,omitempty"`
+	NewSessions         int                     `json:"new_sessions"`
+	NeedsHookRepair     bool                    `json:"needs_hook_repair"`
+	NeedsHookTrust      bool                    `json:"needs_hook_trust,omitempty"`
+	UntrustedHookCount  int                     `json:"untrusted_hook_count,omitempty"`
+	ModifiedHookCount   int                     `json:"modified_hook_count,omitempty"`
+	DisabledHookCount   int                     `json:"disabled_hook_count,omitempty"`
+	UntrustedHookEvents []string                `json:"untrusted_hook_events,omitempty"`
+	LastReceiptAt       float64                 `json:"last_receipt_at,omitempty"`
+	PluginVersion       string                  `json:"plugin_version,omitempty"`
+	EnvironmentVerified bool                    `json:"environment_verified,omitempty"`
 	Capture             *connectionCaptureState `json:"capture,omitempty"`
 	LastHookError       *hookErrorView          `json:"last_hook_error,omitempty"`
 }
@@ -372,10 +372,10 @@ func (s *Server) loadCaptureActivity(ctx context.Context) (map[string]captureAct
 	}
 	rows, err := readRows(ctx, s.store.Reader(),
 		`SELECT 0, agent_id, count(DISTINCT session_id), count(*), coalesce(max(coalesce(nullif(json_extract(meta_json,'$.capture_phase_at'),''),updated_at)),'')
-		 FROM messages WHERE agent_id<>'' AND capture_phase='saved' AND coalesce(json_extract(meta_json,'$.capture_origin'),'')<>'history_import' GROUP BY agent_id
+		 FROM messages WHERE agent_id<>'' AND capture_phase='saved' AND (coalesce(json_extract(meta_json,'$.capture_origin'),'') <> 'history_import') = 1 GROUP BY agent_id
 		 UNION ALL
 		 SELECT 1, user_id, count(DISTINCT session_id), count(*), coalesce(max(coalesce(nullif(json_extract(meta_json,'$.receipt_updated_at'),''),updated_at)),'')
-		 FROM messages WHERE capture_phase='saved' AND entry_id<>'' AND coalesce(json_extract(meta_json,'$.capture_origin'),'')<>'history_import' GROUP BY user_id`, nil,
+		 FROM messages WHERE capture_phase='saved' AND (entry_id <> '') = 1 AND (coalesce(json_extract(meta_json,'$.capture_origin'),'') <> 'history_import') = 1 GROUP BY user_id`, nil,
 		func(row rowScanner) (activityRow, error) {
 			var r activityRow
 			var updated string
@@ -417,9 +417,9 @@ func (s *Server) projectLastSavedAt(ctx context.Context, a domain.Agent, p domai
 	var inboxAt, receiptAt string
 	err := s.store.Reader().QueryRowContext(ctx, `SELECT
 		(SELECT coalesce(max(coalesce(nullif(json_extract(meta_json,'$.capture_phase_at'),''),updated_at)),'') FROM messages
-		 WHERE agent_id=? AND project_id=? AND capture_phase='saved' AND coalesce(json_extract(meta_json,'$.capture_origin'),'')<>'history_import'),
+		 WHERE capture_phase='saved' AND project_id=? AND agent_id=? AND (coalesce(json_extract(meta_json,'$.capture_origin'),'') <> 'history_import') = 1),
 		(SELECT coalesce(max(coalesce(nullif(json_extract(meta_json,'$.receipt_updated_at'),''),updated_at)),'') FROM messages
-		 WHERE capture_phase='saved' AND entry_id<>'' AND coalesce(json_extract(meta_json,'$.capture_origin'),'')<>'history_import'
+		 WHERE capture_phase='saved' AND (entry_id <> '') = 1 AND (coalesce(json_extract(meta_json,'$.capture_origin'),'') <> 'history_import') = 1
 		   AND (agent_id=? OR (
 		     agent_id='' AND user_id<>'' AND (user_id=? OR (
 		       ?<>'' AND user_id=? AND NOT EXISTS (
@@ -428,7 +428,7 @@ func (s *Server) projectLastSavedAt(ctx context.Context, a domain.Agent, p domai
 		     ))
 		   ))
 		   AND (project_id=? OR (project_id='' AND dataset_id<>'' AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))))`,
-		a.ID, p.ID, a.ID, a.ID, a.PrincipalID, a.PrincipalID, a.ID, a.PrincipalID, p.ID, p.DatasetID).Scan(&inboxAt, &receiptAt)
+		p.ID, a.ID, a.ID, a.ID, a.PrincipalID, a.PrincipalID, a.ID, a.PrincipalID, p.ID, p.DatasetID).Scan(&inboxAt, &receiptAt)
 	if err != nil {
 		return 0, err
 	}

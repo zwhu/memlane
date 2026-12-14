@@ -3,14 +3,18 @@ package privatesqlite
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,9 +30,10 @@ type SQLLogMode int
 const (
 	SQLLogOff SQLLogMode = iota
 	// SQLLogFolded logs all writes, transactions, errors, slow queries, and
-	// business reads while folding fast 0-row background poll reads into periodic summaries.
+	// business reads while deduplicating repeated SQL text via event=sql_def,
+	// folding fast background polls, and folding multi-row prepared batch loops inside transactions.
 	SQLLogFolded
-	// SQLLogRaw logs 100% of SQL operations without folding background polls.
+	// SQLLogRaw logs 100% of SQL operations inline without folding.
 	SQLLogRaw
 )
 
@@ -46,7 +51,7 @@ func (m SQLLogMode) String() string {
 const (
 	DefaultSQLSlowThreshold     = 50 * time.Millisecond
 	DefaultSQLPollFlushInterval = 60 * time.Second
-	maxLoggedSQLBytes           = 4096
+	maxLoggedSQLBytes           = 8192
 	maxSummarySQLBytes          = 140
 	sqlLogTimeLayout            = "2006/01/02 15:04:05.000000"
 )
@@ -66,6 +71,7 @@ type foldedPollKey struct {
 	tag  string
 	pool string
 	op   string
+	qid  string
 }
 
 type foldedPollStat struct {
@@ -73,7 +79,37 @@ type foldedPollStat struct {
 	count       int64
 	totalDur    time.Duration
 	maxDur      time.Duration
+	rowsTotal   int64
 	caller      string
+	compacted   string
+}
+
+type txBatchKey struct {
+	qid string
+	op  string
+}
+
+type txBatchStat struct {
+	order        int
+	qid          string
+	op           string
+	count        int64
+	totalDur     time.Duration
+	maxDur       time.Duration
+	openDur      time.Duration
+	cursorDur    time.Duration
+	hasCursor    bool
+	rowsTotal    int64
+	hasRows      bool
+	affectedSum  int64
+	hasAffected  bool
+	argCount     int
+	caller       string
+	compactedSQL string
+}
+
+type fileStatter interface {
+	Stat() (os.FileInfo, error)
 }
 
 // SQLLogger records SQLite statements and transactions without bound parameter values.
@@ -87,9 +123,12 @@ type SQLLogger struct {
 
 	txSeq atomic.Uint64
 
-	mu     sync.Mutex
-	closed bool
-	polls  map[foldedPollKey]*foldedPollStat
+	mu           sync.Mutex
+	closed       bool
+	polls        map[foldedPollKey]*foldedPollStat
+	knownQIDs    map[string]struct{}
+	lastStatAt   time.Time
+	lastFileSize int64
 }
 
 // NewSQLLogger builds a SQL logger with safe defaults.
@@ -118,6 +157,7 @@ func NewSQLLogger(cfg SQLLogConfig) *SQLLogger {
 		onError:       cfg.OnError,
 		now:           time.Now,
 		polls:         make(map[foldedPollKey]*foldedPollStat),
+		knownQIDs:     make(map[string]struct{}),
 	}
 }
 
@@ -130,6 +170,64 @@ func formatDurationMS(d time.Duration) string {
 }
 func formatTimestamp(t time.Time) string { return t.Format(sqlLogTimeLayout) }
 
+func sqlQueryID(compacted string) string {
+	sum := sha256.Sum256([]byte(compacted))
+	return hex.EncodeToString(sum[:4])
+}
+
+// detectLogTruncationLocked clears knownQIDs if live-inode log rotation truncated sql.log.
+func (l *SQLLogger) detectLogTruncationLocked(now time.Time) {
+	st, ok := l.w.(fileStatter)
+	if !ok {
+		return
+	}
+	if !l.lastStatAt.IsZero() && now.Sub(l.lastStatAt) < time.Second {
+		return
+	}
+	l.lastStatAt = now
+	info, err := st.Stat()
+	if err != nil {
+		return
+	}
+	size := info.Size()
+	if size < l.lastFileSize {
+		clear(l.knownQIDs)
+	}
+	l.lastFileSize = size
+}
+
+func (l *SQLLogger) ensureSQLDefLocked(now time.Time, qid, op, caller, compacted string) {
+	if l.mode != SQLLogFolded || qid == "" {
+		return
+	}
+	l.detectLogTruncationLocked(now)
+	if _, exists := l.knownQIDs[qid]; exists {
+		return
+	}
+	l.knownQIDs[qid] = struct{}{}
+	var b strings.Builder
+	b.Grow(96 + len(compacted))
+	b.WriteString(formatTimestamp(now))
+	b.WriteString(" event=sql_def qid=")
+	b.WriteString(qid)
+	b.WriteString(" op=")
+	b.WriteString(op)
+	if caller != "" {
+		b.WriteString(" caller=")
+		b.WriteString(caller)
+	}
+	b.WriteString(" sql=")
+	b.WriteString(strconv.Quote(compacted))
+	b.WriteByte('\n')
+	n, _ := io.WriteString(l.w, b.String())
+	l.lastFileSize += int64(n)
+}
+
+func (l *SQLLogger) writeRawLocked(line string) {
+	n, _ := io.WriteString(l.w, line)
+	l.lastFileSize += int64(n)
+}
+
 // WriteBanner writes a lifecycle event line (such as logger startup) to sql.log.
 func (l *SQLLogger) WriteBanner(fields string) {
 	if l == nil {
@@ -140,7 +238,7 @@ func (l *SQLLogger) WriteBanner(fields string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.closed {
-		_, _ = io.WriteString(l.w, line)
+		l.writeRawLocked(line)
 	}
 }
 
@@ -180,8 +278,9 @@ func (l *SQLLogger) flushKeyLocked(now time.Time, key foldedPollKey) {
 		delete(l.polls, key)
 		return
 	}
+	l.ensureSQLDefLocked(now, key.qid, key.op, stat.caller, stat.compacted)
 	avg := time.Duration(int64(stat.totalDur) / stat.count)
-	line := fmt.Sprintf("%s event=sql_poll_folded tag=%s pool=%s op=%s count=%d total_ms=%s avg_ms=%s max_ms=%s caller=%s\n",
+	line := fmt.Sprintf("%s event=sql_poll_folded tag=%s pool=%s op=%s count=%d total_ms=%s avg_ms=%s max_ms=%s rows_total=%d qid=%s caller=%s\n",
 		formatTimestamp(now),
 		sanitizeToken(key.tag),
 		sanitizeToken(key.pool),
@@ -190,10 +289,20 @@ func (l *SQLLogger) flushKeyLocked(now time.Time, key foldedPollKey) {
 		formatDurationMS(stat.totalDur),
 		formatDurationMS(avg),
 		formatDurationMS(stat.maxDur),
+		stat.rowsTotal,
+		key.qid,
 		stat.caller,
 	)
-	_, _ = io.WriteString(l.w, line)
+	l.writeRawLocked(line)
 	delete(l.polls, key)
+}
+
+func (l *SQLLogger) flushTagLocked(now time.Time, tag string) {
+	for key := range l.polls {
+		if key.tag == tag {
+			l.flushKeyLocked(now, key)
+		}
+	}
 }
 
 func (l *SQLLogger) flushAllLocked(now time.Time) {
@@ -203,23 +312,25 @@ func (l *SQLLogger) flushAllLocked(now time.Time) {
 }
 
 type sqlEvent struct {
-	pool         string
-	txID         uint64
-	op           string
-	prepared     bool
-	pollTag      string
-	execDur      time.Duration
-	openDur      time.Duration
-	cursorDur    time.Duration
-	hasCursor    bool
-	rows         int64
-	hasRows      bool
-	rowsAffected int64
-	hasAffected  bool
-	argCount     int
-	caller       string
-	query        string
-	err          error
+	pool           string
+	tx             *txState
+	txID           uint64
+	op             string
+	prepared       bool
+	pollTag        string
+	pollFoldAnyRow bool
+	execDur        time.Duration
+	openDur        time.Duration
+	cursorDur      time.Duration
+	hasCursor      bool
+	rows           int64
+	hasRows        bool
+	rowsAffected   int64
+	hasAffected    bool
+	argCount       int
+	caller         string
+	query          string
+	err            error
 }
 
 func (l *SQLLogger) logStatement(ev sqlEvent) {
@@ -229,14 +340,17 @@ func (l *SQLLogger) logStatement(ev sqlEvent) {
 	now := l.now()
 	op := sanitizeToken(cmp.Or(ev.op, classifySQLOp(ev.query)))
 	slow := l.isSlow(ev.execDur) || (ev.hasCursor && l.isSlow(ev.cursorDur))
-	pollKey := foldedPollKey{tag: ev.pollTag, pool: ev.pool, op: op}
+	compacted := compactSQL(ev.query, maxLoggedSQLBytes)
+	qid := sqlQueryID(compacted)
+	pollKey := foldedPollKey{tag: ev.pollTag, pool: ev.pool, op: op, qid: qid}
 
-	if l.mode == SQLLogFolded && ev.pollTag != "" && ev.err == nil && !slow && ev.hasRows && ev.rows == 0 && op == "SELECT" {
+	if l.mode == SQLLogFolded && ev.pollTag != "" && ev.txID == 0 && ev.err == nil && !slow && ev.hasRows && op == "SELECT" &&
+		(ev.pollFoldAnyRow || ev.rows == 0) {
 		l.mu.Lock()
 		if !l.closed {
 			stat := l.polls[pollKey]
 			if stat == nil {
-				stat = &foldedPollStat{windowStart: now, caller: ev.caller}
+				stat = &foldedPollStat{windowStart: now, caller: ev.caller, compacted: compacted}
 				l.polls[pollKey] = stat
 			}
 			stat.count++
@@ -244,6 +358,7 @@ func (l *SQLLogger) logStatement(ev sqlEvent) {
 			if ev.execDur > stat.maxDur {
 				stat.maxDur = ev.execDur
 			}
+			stat.rowsTotal += ev.rows
 			if stat.caller == "" {
 				stat.caller = ev.caller
 			}
@@ -255,11 +370,48 @@ func (l *SQLLogger) logStatement(ev sqlEvent) {
 		return
 	}
 
-	compacted := compactSQL(ev.query, maxLoggedSQLBytes)
-	errCode := classifySQLError(ev.err)
+	// Fold repeated fast prepared statements inside an active transaction and flush
+	// them cleanly before any unfolded statement or COMMIT/ROLLBACK.
+	if l.mode == SQLLogFolded && ev.prepared && ev.tx != nil && ev.txID > 0 && ev.err == nil && !slow && ev.pollTag == "" {
+		ev.tx.recordPreparedFast(qid, op, ev, compacted)
+		return
+	}
 
+	var priorBatches []*txBatchStat
+	if ev.tx != nil && ev.txID > 0 {
+		priorBatches = ev.tx.drainBatches()
+	}
+
+	errCode := classifySQLError(ev.err)
+	inlineSQL := l.mode == SQLLogRaw || slow || errCode != ""
+	line := formatStatementLine(now, ev, op, qid, compacted, slow, errCode, inlineSQL)
+
+	l.mu.Lock()
+	if !l.closed {
+		if len(priorBatches) > 0 {
+			l.writeTxBatchesLocked(now, ev.pool, ev.txID, priorBatches)
+		}
+		if ev.pollTag != "" {
+			l.flushTagLocked(now, ev.pollTag)
+		}
+		if !inlineSQL {
+			l.ensureSQLDefLocked(now, qid, op, ev.caller, compacted)
+		}
+		l.writeRawLocked(line)
+	}
+	l.mu.Unlock()
+
+	if errCode != "" && l.onError != nil {
+		head := compactSQL(ev.query, maxSummarySQLBytes)
+		summary := fmt.Sprintf("sql error pool=%s tx=%d op=%s elapsed_ms=%s args=%d err_code=%s caller=%s sql_head=%s",
+			sanitizeToken(ev.pool), ev.txID, op, formatDurationMS(ev.execDur), ev.argCount, errCode, cmp.Or(ev.caller, "unknown"), strconv.Quote(head))
+		l.onError(summary)
+	}
+}
+
+func formatStatementLine(now time.Time, ev sqlEvent, op, qid, compacted string, slow bool, errCode string, inlineSQL bool) string {
 	var b strings.Builder
-	b.Grow(160 + len(compacted))
+	b.Grow(168 + len(compacted))
 	b.WriteString(formatTimestamp(now))
 	b.WriteString(" event=sql pool=")
 	b.WriteString(sanitizeToken(ev.pool))
@@ -296,6 +448,10 @@ func (l *SQLLogger) logStatement(ev sqlEvent) {
 	}
 	b.WriteString(" args=")
 	b.WriteString(strconv.Itoa(ev.argCount))
+	if qid != "" {
+		b.WriteString(" qid=")
+		b.WriteString(qid)
+	}
 	if errCode != "" {
 		b.WriteString(" err_code=")
 		b.WriteString(errCode)
@@ -304,26 +460,12 @@ func (l *SQLLogger) logStatement(ev sqlEvent) {
 		b.WriteString(" caller=")
 		b.WriteString(ev.caller)
 	}
-	b.WriteString(" sql=")
-	b.WriteString(strconv.Quote(compacted))
+	if inlineSQL {
+		b.WriteString(" sql=")
+		b.WriteString(strconv.Quote(compacted))
+	}
 	b.WriteByte('\n')
-	line := b.String()
-
-	l.mu.Lock()
-	if !l.closed {
-		if ev.pollTag != "" {
-			l.flushKeyLocked(now, pollKey)
-		}
-		_, _ = io.WriteString(l.w, line)
-	}
-	l.mu.Unlock()
-
-	if errCode != "" && l.onError != nil {
-		head := compactSQL(ev.query, maxSummarySQLBytes)
-		summary := fmt.Sprintf("sql error pool=%s tx=%d op=%s elapsed_ms=%s args=%d err_code=%s caller=%s sql_head=%s",
-			sanitizeToken(ev.pool), ev.txID, op, formatDurationMS(ev.execDur), ev.argCount, errCode, cmp.Or(ev.caller, "unknown"), strconv.Quote(head))
-		l.onError(summary)
-	}
+	return b.String()
 }
 
 type txEvent struct {
@@ -337,6 +479,7 @@ type txEvent struct {
 	endDur   time.Duration
 	holdDur  time.Duration
 	stmts    int64
+	batches  []*txBatchStat
 	caller   string
 	err      error
 }
@@ -389,7 +532,8 @@ func (l *SQLLogger) logTx(ev txEvent) {
 
 	l.mu.Lock()
 	if !l.closed {
-		_, _ = io.WriteString(l.w, line)
+		l.writeTxBatchesLocked(now, ev.pool, ev.txID, ev.batches)
+		l.writeRawLocked(line)
 	}
 	l.mu.Unlock()
 
@@ -401,6 +545,80 @@ func (l *SQLLogger) logTx(ev txEvent) {
 		summary := fmt.Sprintf("sql tx error pool=%s tx=%d op=%s elapsed_ms=%s gate_wait_ms=%s stmts=%d err_code=%s caller=%s",
 			sanitizeToken(ev.pool), ev.txID, ev.op, formatDurationMS(dur), formatDurationMS(ev.gateWait), ev.stmts, errCode, cmp.Or(ev.caller, "unknown"))
 		l.onError(summary)
+	}
+}
+
+func (l *SQLLogger) flushOrphanTxBatches(pool string, txID uint64, batches []*txBatchStat) {
+	if l == nil || len(batches) == 0 {
+		return
+	}
+	now := l.now()
+	l.mu.Lock()
+	if !l.closed {
+		l.writeTxBatchesLocked(now, pool, txID, batches)
+	}
+	l.mu.Unlock()
+}
+
+func (l *SQLLogger) writeTxBatchesLocked(now time.Time, pool string, txID uint64, batches []*txBatchStat) {
+	for _, batch := range batches {
+		l.ensureSQLDefLocked(now, batch.qid, batch.op, batch.caller, batch.compactedSQL)
+		if batch.count == 1 {
+			singleLine := formatStatementLine(now, sqlEvent{
+				pool:         pool,
+				txID:         txID,
+				op:           batch.op,
+				prepared:     true,
+				execDur:      batch.totalDur,
+				openDur:      batch.openDur,
+				cursorDur:    batch.cursorDur,
+				hasCursor:    batch.hasCursor,
+				rows:         batch.rowsTotal,
+				hasRows:      batch.hasRows,
+				rowsAffected: batch.affectedSum,
+				hasAffected:  batch.hasAffected,
+				argCount:     batch.argCount,
+				caller:       batch.caller,
+			}, batch.op, batch.qid, batch.compactedSQL, false, "", false)
+			l.writeRawLocked(singleLine)
+			continue
+		}
+		avg := time.Duration(int64(batch.totalDur) / batch.count)
+		var bb strings.Builder
+		bb.Grow(168)
+		bb.WriteString(formatTimestamp(now))
+		bb.WriteString(" event=sql_batch_tx pool=")
+		bb.WriteString(sanitizeToken(pool))
+		bb.WriteString(" tx=")
+		bb.WriteString(strconv.FormatUint(txID, 10))
+		bb.WriteString(" op=")
+		bb.WriteString(batch.op)
+		bb.WriteString(" prep=true count=")
+		bb.WriteString(strconv.FormatInt(batch.count, 10))
+		bb.WriteString(" total_ms=")
+		bb.WriteString(formatDurationMS(batch.totalDur))
+		bb.WriteString(" avg_ms=")
+		bb.WriteString(formatDurationMS(avg))
+		bb.WriteString(" max_ms=")
+		bb.WriteString(formatDurationMS(batch.maxDur))
+		if batch.hasRows {
+			bb.WriteString(" rows_total=")
+			bb.WriteString(strconv.FormatInt(batch.rowsTotal, 10))
+		}
+		if batch.hasAffected {
+			bb.WriteString(" rows_affected=")
+			bb.WriteString(strconv.FormatInt(batch.affectedSum, 10))
+		}
+		bb.WriteString(" args=")
+		bb.WriteString(strconv.Itoa(batch.argCount))
+		bb.WriteString(" qid=")
+		bb.WriteString(batch.qid)
+		if batch.caller != "" {
+			bb.WriteString(" caller=")
+			bb.WriteString(batch.caller)
+		}
+		bb.WriteByte('\n')
+		l.writeRawLocked(bb.String())
 	}
 }
 
@@ -420,9 +638,25 @@ func CurrentSQLLogger() *SQLLogger {
 type backgroundPollKey struct{}
 type txGateWaitKey struct{}
 
-// WithBackgroundPoll tags ctx as a periodic background polling query so 0-row
-// fast reads can be folded in SQLLogFolded mode.
+type backgroundPollTagValue struct {
+	tag        string
+	foldAnyRow bool
+}
+
+// WithBackgroundPoll tags ctx as a periodic work-queue poll so 0-row fast reads
+// are folded in SQLLogFolded mode while non-empty work claims log immediately.
 func WithBackgroundPoll(ctx context.Context, tag string) context.Context {
+	return withBackgroundPoll(ctx, tag, false)
+}
+
+// WithBackgroundStatusPoll tags ctx as a periodic status/health refresh so fast
+// reads are folded into periodic summaries regardless of row count, while slow
+// or failing queries still log immediately in full.
+func WithBackgroundStatusPoll(ctx context.Context, tag string) context.Context {
+	return withBackgroundPoll(ctx, tag, true)
+}
+
+func withBackgroundPoll(ctx context.Context, tag string, foldAnyRow bool) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -430,15 +664,18 @@ func WithBackgroundPoll(ctx context.Context, tag string) context.Context {
 	if tag == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, backgroundPollKey{}, tag)
+	return context.WithValue(ctx, backgroundPollKey{}, backgroundPollTagValue{tag: tag, foldAnyRow: foldAnyRow})
 }
 
-func backgroundPollTag(ctx context.Context) string {
+func backgroundPollInfo(ctx context.Context) (string, bool) {
 	if ctx == nil {
-		return ""
+		return "", false
 	}
-	tag, _ := ctx.Value(backgroundPollKey{}).(string)
-	return tag
+	v, ok := ctx.Value(backgroundPollKey{}).(backgroundPollTagValue)
+	if !ok {
+		return "", false
+	}
+	return v.tag, v.foldAnyRow
 }
 
 // WithTxGateWait records time spent waiting for a Go-level write gate before BeginTx.
@@ -487,6 +724,8 @@ func (c *tracingConnector) Connect(ctx context.Context) (driver.Conn, error) {
 
 type txState struct {
 	id        uint64
+	logger    *SQLLogger
+	pool      string
 	startWall time.Time
 	beginDur  time.Duration
 	gateWait  time.Duration
@@ -494,6 +733,63 @@ type txState struct {
 	caller    string
 	stmts     atomic.Int64
 	sqlDurNs  atomic.Int64
+
+	batchMu  sync.Mutex
+	batchSeq int
+	batches  map[txBatchKey]*txBatchStat
+}
+
+func (s *txState) recordPreparedFast(qid, op string, ev sqlEvent, compacted string) {
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	if s.batches == nil {
+		s.batches = make(map[txBatchKey]*txBatchStat, 2)
+	}
+	key := txBatchKey{qid: qid, op: op}
+	stat := s.batches[key]
+	if stat == nil {
+		s.batchSeq++
+		stat = &txBatchStat{
+			order:        s.batchSeq,
+			qid:          qid,
+			op:           op,
+			openDur:      ev.openDur,
+			cursorDur:    ev.cursorDur,
+			hasCursor:    ev.hasCursor,
+			hasRows:      ev.hasRows,
+			hasAffected:  ev.hasAffected,
+			argCount:     ev.argCount,
+			caller:       ev.caller,
+			compactedSQL: compacted,
+		}
+		s.batches[key] = stat
+	}
+	stat.count++
+	stat.totalDur += ev.execDur
+	if ev.execDur > stat.maxDur {
+		stat.maxDur = ev.execDur
+	}
+	if ev.hasRows {
+		stat.rowsTotal += ev.rows
+	}
+	if ev.hasAffected {
+		stat.affectedSum += ev.rowsAffected
+	}
+}
+
+func (s *txState) drainBatches() []*txBatchStat {
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	if len(s.batches) == 0 {
+		return nil
+	}
+	out := make([]*txBatchStat, 0, len(s.batches))
+	for _, stat := range s.batches {
+		out = append(out, stat)
+	}
+	clear(s.batches)
+	slices.SortFunc(out, func(a, b *txBatchStat) int { return cmp.Compare(a.order, b.order) })
+	return out
 }
 
 type tracedConn struct {
@@ -528,8 +824,18 @@ func (c *tracedConn) Ping(ctx context.Context) error {
 	return nil
 }
 
+func (c *tracedConn) clearActiveTx() {
+	tx := c.activeTx.Swap(nil)
+	if tx == nil || tx.logger == nil {
+		return
+	}
+	if batches := tx.drainBatches(); len(batches) > 0 {
+		tx.logger.flushOrphanTxBatches(tx.pool, tx.id, batches)
+	}
+}
+
 func (c *tracedConn) ResetSession(ctx context.Context) error {
-	c.activeTx.Store(nil)
+	c.clearActiveTx()
 	if sr, ok := c.conn.(driver.SessionResetter); ok {
 		return sr.ResetSession(ctx)
 	}
@@ -544,7 +850,7 @@ func (c *tracedConn) IsValid() bool {
 }
 
 func (c *tracedConn) Close() error {
-	c.activeTx.Store(nil)
+	c.clearActiveTx()
 	return c.conn.Close()
 }
 
@@ -572,9 +878,10 @@ func (c *tracedConn) PrepareContext(ctx context.Context, query string) (driver.S
 	if logger != nil {
 		dur := logger.now().Sub(start)
 		if err != nil || logger.isSlow(dur) {
-			_, txID := c.currentTxID()
+			tx, txID := c.currentTxID()
 			logger.logStatement(sqlEvent{
 				pool:    c.pool,
+				tx:      tx,
 				txID:    txID,
 				op:      "PREPARE",
 				execDur: dur,
@@ -629,6 +936,8 @@ func (c *tracedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver
 	}
 	state := &txState{
 		id:        logger.nextTxID(),
+		logger:    logger,
+		pool:      c.pool,
 		startWall: start,
 		beginDur:  beginDur,
 		gateWait:  gateWait,
@@ -660,15 +969,18 @@ func (c *tracedConn) ExecContext(ctx context.Context, query string, args []drive
 		tx.stmts.Add(1)
 		tx.sqlDurNs.Add(int64(dur))
 	}
+	pollTag, foldAny := backgroundPollInfo(ctx)
 	ev := sqlEvent{
-		pool:     c.pool,
-		txID:     txID,
-		pollTag:  backgroundPollTag(ctx),
-		execDur:  dur,
-		argCount: len(args),
-		caller:   caller,
-		query:    query,
-		err:      err,
+		pool:           c.pool,
+		tx:             tx,
+		txID:           txID,
+		pollTag:        pollTag,
+		pollFoldAnyRow: foldAny,
+		execDur:        dur,
+		argCount:       len(args),
+		caller:         caller,
+		query:          query,
+		err:            err,
 	}
 	if err == nil && res != nil {
 		if n, affErr := res.RowsAffected(); affErr == nil {
@@ -697,24 +1009,27 @@ func (c *tracedConn) QueryContext(ctx context.Context, query string, args []driv
 	}
 	openDur := logger.now().Sub(start)
 	tx, txID := c.currentTxID()
+	pollTag, foldAny := backgroundPollInfo(ctx)
 	if err != nil {
 		if tx != nil {
 			tx.stmts.Add(1)
 			tx.sqlDurNs.Add(int64(openDur))
 		}
 		logger.logStatement(sqlEvent{
-			pool:     c.pool,
-			txID:     txID,
-			pollTag:  backgroundPollTag(ctx),
-			execDur:  openDur,
-			argCount: len(args),
-			caller:   caller,
-			query:    query,
-			err:      err,
+			pool:           c.pool,
+			tx:             tx,
+			txID:           txID,
+			pollTag:        pollTag,
+			pollFoldAnyRow: foldAny,
+			execDur:        openDur,
+			argCount:       len(args),
+			caller:         caller,
+			query:          query,
+			err:            err,
 		})
 		return nil, err
 	}
-	return newTracedRows(rows, logger, c.pool, tx, txID, false, backgroundPollTag(ctx), start, openDur, len(args), caller, query), nil
+	return newTracedRows(rows, logger, c.pool, tx, txID, false, pollTag, foldAny, start, openDur, len(args), caller, query), nil
 }
 
 type tracedStmt struct {
@@ -783,16 +1098,19 @@ func (s *tracedStmt) ExecContext(ctx context.Context, args []driver.NamedValue) 
 		tx.stmts.Add(1)
 		tx.sqlDurNs.Add(int64(dur))
 	}
+	pollTag, foldAny := backgroundPollInfo(ctx)
 	ev := sqlEvent{
-		pool:     s.conn.pool,
-		txID:     txID,
-		prepared: true,
-		pollTag:  backgroundPollTag(ctx),
-		execDur:  dur,
-		argCount: len(args),
-		caller:   caller,
-		query:    s.query,
-		err:      err,
+		pool:           s.conn.pool,
+		tx:             tx,
+		txID:           txID,
+		prepared:       true,
+		pollTag:        pollTag,
+		pollFoldAnyRow: foldAny,
+		execDur:        dur,
+		argCount:       len(args),
+		caller:         caller,
+		query:          s.query,
+		err:            err,
 	}
 	if err == nil && res != nil {
 		if n, affErr := res.RowsAffected(); affErr == nil {
@@ -824,40 +1142,44 @@ func (s *tracedStmt) QueryContext(ctx context.Context, args []driver.NamedValue)
 	rows, err := queryStmt()
 	openDur := logger.now().Sub(start)
 	tx, txID := s.conn.currentTxID()
+	pollTag, foldAny := backgroundPollInfo(ctx)
 	if err != nil {
 		if tx != nil {
 			tx.stmts.Add(1)
 			tx.sqlDurNs.Add(int64(openDur))
 		}
 		logger.logStatement(sqlEvent{
-			pool:     s.conn.pool,
-			txID:     txID,
-			prepared: true,
-			pollTag:  backgroundPollTag(ctx),
-			execDur:  openDur,
-			argCount: len(args),
-			caller:   caller,
-			query:    s.query,
-			err:      err,
+			pool:           s.conn.pool,
+			tx:             tx,
+			txID:           txID,
+			prepared:       true,
+			pollTag:        pollTag,
+			pollFoldAnyRow: foldAny,
+			execDur:        openDur,
+			argCount:       len(args),
+			caller:         caller,
+			query:          s.query,
+			err:            err,
 		})
 		return nil, err
 	}
-	return newTracedRows(rows, logger, s.conn.pool, tx, txID, true, backgroundPollTag(ctx), start, openDur, len(args), caller, s.query), nil
+	return newTracedRows(rows, logger, s.conn.pool, tx, txID, true, pollTag, foldAny, start, openDur, len(args), caller, s.query), nil
 }
 
 type tracedRows struct {
-	rows      driver.Rows
-	logger    *SQLLogger
-	pool      string
-	tx        *txState
-	txID      uint64
-	prepared  bool
-	pollTag   string
-	startWall time.Time
-	openDur   time.Duration
-	argCount  int
-	caller    string
-	query     string
+	rows           driver.Rows
+	logger         *SQLLogger
+	pool           string
+	tx             *txState
+	txID           uint64
+	prepared       bool
+	pollTag        string
+	pollFoldAnyRow bool
+	startWall      time.Time
+	openDur        time.Duration
+	argCount       int
+	caller         string
+	query          string
 
 	sqlDurNs atomic.Int64
 	rowCount atomic.Int64
@@ -884,6 +1206,7 @@ func newTracedRows(
 	txID uint64,
 	prepared bool,
 	pollTag string,
+	pollFoldAnyRow bool,
 	startWall time.Time,
 	openDur time.Duration,
 	argCount int,
@@ -891,18 +1214,19 @@ func newTracedRows(
 	query string,
 ) *tracedRows {
 	tr := &tracedRows{
-		rows:      rows,
-		logger:    logger,
-		pool:      pool,
-		tx:        tx,
-		txID:      txID,
-		prepared:  prepared,
-		pollTag:   pollTag,
-		startWall: startWall,
-		openDur:   openDur,
-		argCount:  argCount,
-		caller:    caller,
-		query:     query,
+		rows:           rows,
+		logger:         logger,
+		pool:           pool,
+		tx:             tx,
+		txID:           txID,
+		prepared:       prepared,
+		pollTag:        pollTag,
+		pollFoldAnyRow: pollFoldAnyRow,
+		startWall:      startWall,
+		openDur:        openDur,
+		argCount:       argCount,
+		caller:         caller,
+		query:          query,
 	}
 	tr.sqlDurNs.Store(int64(openDur))
 	return tr
@@ -944,20 +1268,22 @@ func (r *tracedRows) Close() error {
 			r.tx.sqlDurNs.Add(int64(totalSQL))
 		}
 		r.logger.logStatement(sqlEvent{
-			pool:      r.pool,
-			txID:      r.txID,
-			prepared:  r.prepared,
-			pollTag:   r.pollTag,
-			execDur:   totalSQL,
-			openDur:   r.openDur,
-			cursorDur: cursorDur,
-			hasCursor: true,
-			rows:      r.rowCount.Load(),
-			hasRows:   true,
-			argCount:  r.argCount,
-			caller:    r.caller,
-			query:     r.query,
-			err:       finalErr,
+			pool:           r.pool,
+			tx:             r.tx,
+			txID:           r.txID,
+			prepared:       r.prepared,
+			pollTag:        r.pollTag,
+			pollFoldAnyRow: r.pollFoldAnyRow,
+			execDur:        totalSQL,
+			openDur:        r.openDur,
+			cursorDur:      cursorDur,
+			hasCursor:      true,
+			rows:           r.rowCount.Load(),
+			hasRows:        true,
+			argCount:       r.argCount,
+			caller:         r.caller,
+			query:          r.query,
+			err:            finalErr,
 		})
 	})
 	return closeErr
@@ -1024,8 +1350,9 @@ func (t *tracedTx) finish(op string, opStart time.Time, err error) {
 	end := t.logger.now()
 	endDur := end.Sub(opStart)
 	holdDur := end.Sub(t.state.startWall)
-	t.conn.activeTx.CompareAndSwap(t.state, nil)
 	t.once.Do(func() {
+		batches := t.state.drainBatches()
+		t.conn.activeTx.CompareAndSwap(t.state, nil)
 		t.logger.logTx(txEvent{
 			pool:     t.conn.pool,
 			txID:     t.state.id,
@@ -1037,6 +1364,7 @@ func (t *tracedTx) finish(op string, opStart time.Time, err error) {
 			endDur:   endDur,
 			holdDur:  holdDur,
 			stmts:    t.state.stmts.Load(),
+			batches:  batches,
 			caller:   t.state.caller,
 			err:      err,
 		})
@@ -1075,13 +1403,15 @@ func resolveSQLCaller() string {
 
 func isSQLHelperFrame(slashFile, fn string) bool {
 	if strings.HasSuffix(slashFile, "/core/domain/store.go") {
-		// Generic query/exec/tx wrappers live in store.go; skip them to surface the business site.
 		return !strings.HasSuffix(fn, ".ensureAppConfig")
 	}
 	if strings.HasSuffix(slashFile, "/core/domain/unified_store.go") && strings.HasSuffix(fn, ".WriteTx") {
 		return true
 	}
 	if strings.HasSuffix(slashFile, "/core/engine/native/engine.go") && strings.HasSuffix(fn, ".readTx") {
+		return true
+	}
+	if strings.HasSuffix(slashFile, "/core/gateway/http_helpers.go") && strings.Contains(fn, ".readRows") {
 		return true
 	}
 	return false
@@ -1129,7 +1459,6 @@ func compactSQL(query string, maxBytes int) string {
 			return truncateUTF8Safe(b.String(), maxBytes) + fmt.Sprintf(" ...[truncated total=%dB]", len(query))
 		}
 		ch := query[i]
-		// Line comment: -- ... \n
 		if ch == '-' && i+1 < len(query) && query[i+1] == '-' {
 			i += 2
 			for i < len(query) && query[i] != '\n' {
@@ -1138,7 +1467,6 @@ func compactSQL(query string, maxBytes int) string {
 			writeSpace()
 			continue
 		}
-		// Block comment: /* ... */
 		if ch == '/' && i+1 < len(query) && query[i+1] == '*' {
 			i += 2
 			for i+1 < len(query) && (query[i] != '*' || query[i+1] != '/') {
@@ -1152,7 +1480,6 @@ func compactSQL(query string, maxBytes int) string {
 			writeSpace()
 			continue
 		}
-		// Quoted identifier or string literal: '...', "...", `...`
 		if ch == '\'' || ch == '"' || ch == '`' {
 			flushSpace()
 			quote := ch
@@ -1219,18 +1546,15 @@ func classifySQLOp(query string) string {
 		i = skipSQLTrivia(query, n)
 	}
 	for i < len(query) {
-		// CTE name
 		cteName, n := readSQLWord(query, i)
 		if cteName == "" {
 			break
 		}
 		i = skipSQLTrivia(query, n)
-		// Optional column list: (col1, col2, ...)
 		if i < len(query) && query[i] == '(' {
 			i = skipBalancedParens(query, i)
 			i = skipSQLTrivia(query, i)
 		}
-		// Expect AS [[NOT] MATERIALIZED] (...)
 		kw, n := readSQLWord(query, i)
 		if !strings.EqualFold(kw, "AS") {
 			return strings.ToUpper(cteName)

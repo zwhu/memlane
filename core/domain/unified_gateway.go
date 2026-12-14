@@ -44,44 +44,97 @@ func (s *UnifiedStore) GatewayDeliveryForTask(ctx context.Context, task string) 
 	return s.nextGatewayWork(ctx, 0, task)
 }
 
+const unifiedSessionNoUnknown = `NOT EXISTS (
+	SELECT 1 FROM messages u
+	WHERE u.dataset_id=m.dataset_id AND u.session_id=m.session_id AND u.agent_id=m.agent_id AND u.user_id=m.user_id
+		AND u.archive_state<>'deleted'
+		AND (u.extract_result_unknown=1 OR coalesce(json_extract(u.meta_json,'$.session_end_result_unknown'),0)=1)
+)`
+
 func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64, task string) ([]UnifiedGatewayWork, error) {
-	return queryOptionalList(ctx, s.Reader(), `WITH eligible AS NOT MATERIALIZED (
-		SELECT m.*, (`+unifiedGatewayExtractable+`) AS ready_to_extract,
+	now := NowUTCMicro()
+	var (
+		firstIDSQL string
+		args       []any
+	)
+	switch {
+	case task != "" && deliveredRow != 0:
+		return nil, nil
+	case task != "":
+		firstIDSQL = `SELECT m.row_id AS id FROM messages m
+			WHERE m.task_id=?2 AND m.archive_state<>'deleted'
+				AND m.capture_phase='pending' AND m.entry_id=''
+				AND ` + unifiedWorkKnown + ` AND ` + unifiedSessionNoUnknown + `
+			ORDER BY m.row_id ASC LIMIT 1`
+		args = []any{now, task}
+	case deliveredRow > 0:
+		firstIDSQL = `SELECT m.row_id AS id FROM messages m
+			WHERE m.row_id=?2 AND m.archive_state<>'deleted' AND +m.task_id IS NOT NULL
+				AND m.capture_phase='saved' AND (` + unifiedGatewayExtractable + `) AND m.kind<>'capture_trace'
+				AND (m.extract_ready_at='' OR m.extract_ready_at<=?1)
+				AND ` + unifiedWorkKnown + ` AND ` + unifiedSessionNoUnknown + `
+			LIMIT 1`
+		args = []any{now, deliveredRow}
+	default:
+		firstIDSQL = `SELECT id FROM (
+			SELECT 0 AS prio, m.row_id AS id FROM messages m
+			WHERE ` + unifiedWorkIndexWhere + `
+				AND m.capture_phase='pending' AND m.extract_phase>=''
+				AND m.entry_id='' AND m.archive_state<>'deleted' AND +m.task_id IS NOT NULL
+				AND ` + unifiedWorkKnown + ` AND ` + unifiedSessionNoUnknown + `
+			UNION ALL
+			SELECT 1 AS prio, m.row_id AS id FROM messages m
+			WHERE ` + unifiedWorkIndexWhere + `
+				AND m.capture_phase='saved' AND (` + unifiedGatewayExtractable + `)
+				AND m.kind<>'capture_trace' AND m.archive_state<>'deleted' AND +m.task_id IS NOT NULL
+				AND (m.extract_ready_at='' OR m.extract_ready_at<=?1)
+				AND ` + unifiedWorkKnown + ` AND ` + unifiedSessionNoUnknown + `
+		) ORDER BY prio ASC, id ASC LIMIT 1`
+		args = []any{now}
+	}
+
+	return queryOptionalList(ctx, s.Reader(), `WITH first_id AS MATERIALIZED (`+firstIDSQL+`),
+	first AS MATERIALIZED (
+		SELECT m.*, (m.extract_phase IN ('queued','retry_backoff')) AS ready_to_extract,
 			coalesce(json_extract(m.meta_json,'$.engine_user_id'),json_extract(m.payload_json,'$.engine_user_id'),'') AS engine_user,
 			coalesce(json_extract(m.meta_json,'$.extract_mode'),json_extract(m.payload_json,'$.extract_mode'),'') AS extract_mode,
 			coalesce(json_extract(m.meta_json,'$.automatic'),1) AS automatic,
 			coalesce(json_extract(m.meta_json,'$.explicit_remember'),0) AS explicit_remember
-		FROM messages m WHERE `+unifiedWorkKnown+`
-		AND (m.capture_phase='pending' OR m.extract_ready_at='' OR m.extract_ready_at<=?)
-		AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.dataset_id=m.dataset_id AND u.session_id=m.session_id AND u.agent_id=m.agent_id AND u.user_id=m.user_id AND u.archive_state<>'deleted'
-			AND (u.extract_result_unknown=1 OR coalesce(json_extract(u.meta_json,'$.session_end_result_unknown'),0)=1))
-	), first AS (
-		SELECT * FROM eligible WHERE archive_state<>'deleted' AND task_id IS NOT NULL
-		AND (?3='' OR (task_id=?3 AND capture_phase='pending'))
-		AND ((?2=0 AND capture_phase='pending' AND entry_id='') OR (capture_phase='saved' AND ready_to_extract AND (?2=0 OR row_id=?2)
-			AND kind<>'capture_trace'))
-		ORDER BY (capture_phase='pending') DESC,row_id LIMIT 1)
-		SELECT m.row_id,m.updated_at,m.task_id,m.dataset_id,m.project_id,m.session_id,m.agent_id,m.user_id,
-		m.kind,m.native_idem_key,m.capture_phase,m.delivery_purpose,m.payload_json,m.entry_id,
-		coalesce(json_extract(m.meta_json,'$.document_id'),''),coalesce(json_extract(m.meta_json,'$.content_hash'),''),
-		m.automatic,m.explicit_remember,m.engine_user,m.extract_mode
-		FROM eligible m JOIN first f ON m.row_id=f.row_id OR
-		(f.capture_phase='saved' AND f.kind='capture_qa' AND m.dataset_id=f.dataset_id
-				AND m.session_id=f.session_id AND m.agent_id=f.agent_id AND m.user_id=f.user_id
-		AND (m.engine_user,m.explicit_remember,m.extract_mode,m.automatic)=(f.engine_user,f.explicit_remember,f.extract_mode,f.automatic)
-		AND m.archive_state='available' AND m.task_id IS NOT NULL AND m.capture_phase='saved'
-		AND (m.kind='capture_qa' AND m.ready_to_extract OR
-			f.kind='capture_qa' AND m.kind='capture_trace' AND m.delivery_purpose='tool_evidence'
-			AND (m.ready_to_extract OR (m.extract_phase IN ('not_required','reviewed_empty') AND m.extract_attempt_id=''))
-			AND m.event_at<=(SELECT max(q.event_at) FROM eligible q
-				WHERE q.dataset_id=f.dataset_id AND q.session_id=f.session_id AND q.agent_id=f.agent_id AND q.user_id=f.user_id
-				AND q.kind='capture_qa' AND q.capture_phase='saved' AND q.ready_to_extract AND q.archive_state='available'
-				AND (q.engine_user,q.explicit_remember,q.extract_mode,q.automatic)=(f.engine_user,f.explicit_remember,f.extract_mode,f.automatic))))
-		ORDER BY m.event_at,m.row_id`, func(row scanner) (w UnifiedGatewayWork, err error) {
+		FROM first_id fid
+		CROSS JOIN messages m ON m.row_id=fid.id
+	),
+	eligible AS MATERIALIZED (
+		SELECT m.*, (m.extract_phase IN ('queued','retry_backoff')) AS ready_to_extract,
+			coalesce(json_extract(m.meta_json,'$.engine_user_id'),json_extract(m.payload_json,'$.engine_user_id'),'') AS engine_user,
+			coalesce(json_extract(m.meta_json,'$.extract_mode'),json_extract(m.payload_json,'$.extract_mode'),'') AS extract_mode,
+			coalesce(json_extract(m.meta_json,'$.automatic'),1) AS automatic,
+			coalesce(json_extract(m.meta_json,'$.explicit_remember'),0) AS explicit_remember
+		FROM first fst
+		CROSS JOIN messages m ON m.dataset_id=fst.dataset_id AND m.session_id=fst.session_id AND m.agent_id=fst.agent_id AND m.user_id=fst.user_id
+		WHERE m.extract_result_unknown=0 AND coalesce(json_extract(m.meta_json,'$.session_end_result_unknown'),0)=0
+			AND (m.capture_phase='pending' OR m.extract_ready_at='' OR m.extract_ready_at<=?1)
+	)
+	SELECT el.row_id,el.updated_at,el.task_id,el.dataset_id,el.project_id,el.session_id,el.agent_id,el.user_id,
+		el.kind,el.native_idem_key,el.capture_phase,el.delivery_purpose,el.payload_json,el.entry_id,
+		coalesce(json_extract(el.meta_json,'$.document_id'),''),coalesce(json_extract(el.meta_json,'$.content_hash'),''),
+		el.automatic,el.explicit_remember,el.engine_user,el.extract_mode
+	FROM first fst
+	CROSS JOIN eligible el
+	WHERE el.row_id=fst.row_id OR
+		(fst.capture_phase='saved' AND fst.kind='capture_qa'
+		AND (el.engine_user,el.explicit_remember,el.extract_mode,el.automatic)=(fst.engine_user,fst.explicit_remember,fst.extract_mode,fst.automatic)
+		AND el.archive_state='available' AND +el.task_id IS NOT NULL AND el.capture_phase='saved'
+		AND (el.kind='capture_qa' AND el.ready_to_extract OR
+			fst.kind='capture_qa' AND el.kind='capture_trace' AND el.delivery_purpose='tool_evidence'
+			AND (el.ready_to_extract OR (el.extract_phase IN ('not_required','reviewed_empty') AND el.extract_attempt_id=''))
+			AND el.event_at<=(SELECT max(elq.event_at) FROM eligible elq
+				WHERE elq.kind='capture_qa' AND elq.capture_phase='saved' AND elq.ready_to_extract AND elq.archive_state='available'
+				AND (elq.engine_user,elq.explicit_remember,elq.extract_mode,elq.automatic)=(fst.engine_user,fst.explicit_remember,fst.extract_mode,fst.automatic))))
+	ORDER BY el.event_at,el.row_id`, func(row scanner) (w UnifiedGatewayWork, err error) {
 		err = row.Scan(&w.RowID, &w.UpdatedAt, &w.TaskID, &w.DatasetID, &w.ProjectID, &w.SessionID, &w.AgentID, &w.UserID,
 			&w.Kind, &w.NativeIdempotencyKey, &w.CapturePhase, &w.DeliveryPurpose, &w.PayloadJSON, &w.EntryID, &w.DocumentID, &w.ContentHash, &w.Automatic, &w.ExplicitRemember, &w.EngineUserID, &w.ExtractMode)
 		return
-	}, NowUTCMicro(), deliveredRow, task)
+	}, args...)
 }
 
 func (s *UnifiedStore) FinishGatewayDelivery(ctx context.Context, w UnifiedGatewayWork, entry, doc, hash string) error {

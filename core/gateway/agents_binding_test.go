@@ -1,12 +1,17 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
@@ -233,5 +238,92 @@ func TestDynamicHookBindingGatewayDiagnostics(t *testing.T) {
 	row = fetchCodex(t)
 	if !row.NeedsHookRepair || row.Capture == nil || row.Capture.State != "needs_hook_repair" || row.Capture.Reason != "hook_binding_mismatch" {
 		t.Fatalf("V1 mismatched static hook should report hook_binding_mismatch, got %+v capture=%+v", row, row.Capture)
+	}
+}
+
+func TestAgentCaptureActivityQueriesUseSavedStatsCoveringIndex(t *testing.T) {
+	ctx := t.Context()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	srv, err := NewServer(Config{
+		Store:           store,
+		Engine:          &fakeEngine{},
+		ManagementToken: "agent-saved-stats-mgmt-token-24bytes",
+		GatewayURL:      "http://127.0.0.1:18799",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := domain.NewSQLLogger(domain.SQLLogConfig{
+		Writer:        &logBuf,
+		Mode:          domain.SQLLogRaw,
+		SlowThreshold: time.Second,
+	})
+	prev := domain.SetSQLLogger(logger)
+	t.Cleanup(func() {
+		domain.SetSQLLogger(prev)
+		_ = logger.Close()
+	})
+
+	if _, _, err := srv.loadCaptureActivity(ctx); err != nil {
+		t.Fatalf("loadCaptureActivity: %v", err)
+	}
+	if _, err := srv.projectLastSavedAt(ctx, domain.Agent{ID: "codex-1", PrincipalID: "u1"}, domain.Project{ID: "proj-1", DatasetID: "ds-1"}); err != nil {
+		t.Fatalf("projectLastSavedAt: %v", err)
+	}
+
+	var queries []string
+	for line := range strings.SplitSeq(logBuf.String(), "\n") {
+		if !strings.Contains(line, " event=sql ") {
+			continue
+		}
+		if idx := strings.Index(line, ` sql="`); idx >= 0 {
+			if q, qErr := strconv.Unquote(line[idx+5:]); qErr == nil && strings.Contains(q, "FROM messages") {
+				queries = append(queries, q)
+			}
+		}
+	}
+	if len(queries) < 2 {
+		t.Fatalf("captured %d messages queries, want >=2:\n%s", len(queries), logBuf.String())
+	}
+
+	for i, q := range queries {
+		nArgs := strings.Count(q, "?")
+		args := make([]any, nArgs)
+		for j := range args {
+			args[j] = fmt.Sprintf("arg-%d", j)
+		}
+		rows, err := store.Reader().QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN [%d] failed: %v\nSQL: %s", i, err, q)
+		}
+		var details []string
+		hitCovering := false
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				_ = rows.Close()
+				t.Fatal(err)
+			}
+			details = append(details, detail)
+			if strings.TrimSpace(detail) == "SCAN messages" {
+				_ = rows.Close()
+				t.Fatalf("query [%d] regressed to full table scan (%q):\n%s\nplan: %v", i, detail, q, details)
+			}
+			if strings.Contains(detail, "COVERING INDEX idx_messages_saved_stats") {
+				hitCovering = true
+			}
+		}
+		_ = rows.Close()
+		if !hitCovering {
+			t.Fatalf("query [%d] did not use COVERING INDEX idx_messages_saved_stats:\n%s\nplan: %v", i, q, details)
+		}
 	}
 }
