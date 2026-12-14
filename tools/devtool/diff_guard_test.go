@@ -60,7 +60,7 @@ func TestDiffGuardTierAClassification(t *testing.T) {
 		items string
 	}{
 		{true, "kit/ui/a.go app/a.go core/a.go cmd/a.go internal/a.go tools/devtool/a.go tools/devtool/release/a.go"},
-		{false, "tools/devtool/a_test.go core/a_test.go docs/a.go scripts/mod.py arch_guard_test.go runtime_assets.go tools/other/a.go"},
+		{false, "tools/devtool/a_test.go core/a_test.go docs/a.go scripts/mod.sh arch_guard_test.go runtime_assets.go tools/other/a.go"},
 	} {
 		for _, path := range strings.Fields(paths.items) {
 			expect(t, isTierAProduction(path) == paths.want, "%s: Tier A should be %t", path, paths.want)
@@ -188,32 +188,23 @@ func TestDiffGuardImportParsingAndAddedLines(t *testing.T) {
 	require(t, !(len(report.Blocks) != 0 || len(report.Audits) != 1), "unchanged import affected: %+v", report)
 }
 
-func TestDiffGuardPythonFreezeAndScope(t *testing.T) {
-	root := devtoolRepo(t, map[string]string{"scripts/mod.py": "pass\n"})
+func TestDiffGuardScope(t *testing.T) {
+	root := devtoolRepo(t, map[string]string{"scripts/mod.sh": "#!/bin/sh\n"})
 	paths := []string{
-		"app/new.py", "cmd/new.py", "core/new.py", "engine/new.py", "engines/new.py",
-		"internal/new.py", "kit/new.py", "new.py", "scripts/test_mod.py", "web/new.py", "scripts/diff_guard.py",
-		"scripts/hack.PY", "Mixed.Py",
+		"scripts/test_mod.sh", "web/new.js", "new.txt", "kit/new.go", "scripts/diff_guard.sh",
 	}
 	for _, rel := range paths {
-		writeTestFile(t, root, rel, "pass\n")
-	}
-	for _, opts := range []guardOptions{
-		{},
-		{AllowNewPy: []string{"*"}},
-		{AllowNewPy: []string{"app/", "scripts/*.py", "web/", "cmd/new.py", "core/*"}},
-	} {
-		report := guardForTest(t, root, opts)
-		require(t, len(report.Blocks) == len(paths), "allow-new-py %v: blocks %+v", opts.AllowNewPy, report.Blocks)
-		for _, rel := range paths {
-			expect(t, guardHasBlock(report, "DG005", rel, 1) || guardHasAudit(report, "approved_new_py", rel, 1), "allow-new-py %v: expected DG005 for %s", opts.AllowNewPy, rel)
+		content := "ok\n"
+		if strings.HasSuffix(rel, ".go") {
+			content = "package sample\n"
 		}
+		writeTestFile(t, root, rel, content)
 	}
-	report := guardForTest(t, root, guardOptions{Lock: []string{"scripts/test_mod.py", "web/"}, Allow: []string{"scripts/", "kit/*.py"}})
-	for _, rel := range []string{"scripts/test_mod.py", "web/new.py", "new.py"} {
+	report := guardForTest(t, root, guardOptions{Lock: []string{"scripts/test_mod.sh", "web/"}, Allow: []string{"scripts/", "kit/*.go"}})
+	for _, rel := range []string{"scripts/test_mod.sh", "web/new.js", "new.txt"} {
 		expect(t, guardHasBlock(report, "DG004", rel, 1), "scope block missing: %s", rel)
 	}
-	for _, rel := range []string{"kit/new.py", "scripts/diff_guard.py"} {
+	for _, rel := range []string{"kit/new.go", "scripts/diff_guard.sh"} {
 		expect(t, !guardHasBlock(report, "DG004", rel, 1), "scope rejected: %s", rel)
 	}
 }

@@ -3,7 +3,6 @@
   "official_source": "/absolute/fixed/upstream/source",
   "official_archive": "/absolute/fixed/upstream/archive.tar.gz",
   "service_commit": "ec6f40859e5f2df9e7862dde27d580ac3268ed43",
-  "python": "/absolute/existing/python",
   "service_url": "http://127.0.0.1:61255",
   "token_file": "/absolute/private/official.token",
   "service_environment_file": "/absolute/private/service-environment.json",

@@ -78,7 +78,7 @@ See the [architecture overview](docs/architecture/overview.md) and [architecture
 
 ## Building from source
 
-Memlane is built in pure Go with **zero `.py` files**. Engineering commands use the Go standard library in [`tools/devtool/`](tools/devtool/) and thin POSIX shell wrappers. Non-Go feature code lives only in the [pi TypeScript extension](core/hooks/assets/pi/) and [static website](web/website/).
+Memlane is built in pure Go. Engineering commands use the Go standard library in [`tools/devtool/`](tools/devtool/) and thin POSIX shell wrappers. Non-Go feature code lives only in the [pi TypeScript extension](core/hooks/assets/pi/) and [static website](web/website/).
 
 ```sh
 sh scripts/bootstrap.sh

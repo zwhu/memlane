@@ -1154,7 +1154,7 @@ func TestContractConnectionsReturnsRichCaptureAndProfileState(t *testing.T) {
 		t.Fatalf("unexpected agent-codex connection row: %+v", codexRow)
 	}
 
-	// agent-trae: legacy trae_ide_hook.py + saved receipt -> healthy, environment_verified, needs_hook_repair=true.
+	// agent-trae: legacy trae_ide hook + saved receipt -> healthy, environment_verified, needs_hook_repair=true.
 	traeRow := byID["agent-trae"]
 	traeCap, _ := traeRow["capture"].(map[string]any)
 	if traeRow["status"] != "configured_pending_new_session" || traeRow["detected"] != true ||

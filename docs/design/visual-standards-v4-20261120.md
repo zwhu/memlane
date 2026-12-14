@@ -300,7 +300,7 @@
 
 启用「融合 H1 · 暖褐满幅探头左歪抱石」海獭品牌体系（详见 [assets/branding/README.md](../../assets/branding/README.md)）：
 
-- 应用主图标：`assets/branding/memlane-icon.png`（`1024×1024`，打包与 `scripts/dev.py` 自动同步生成 `AppIcon.icns`）；单色海獭矢量参考标志：`assets/branding/memlane-mark.svg`。
+- 应用主图标：`assets/branding/memlane-icon.png`（`1024×1024`，打包与 `cmd/memlane dev` 自动同步生成 `AppIcon.icns`）；单色海獭矢量参考标志：`assets/branding/memlane-mark.svg`。
 - 桌面端内嵌资产：D1 透明抠图品牌图标 `internal/simpledesktop/brand_icons/sidebar_brand.png`（侧栏 `20×20` / 托盘弹层 `18×18`）与 5 套 H1-C 状态栏海獭剪影 `tray_*.png`（`32×32 @2x`）。
 
 ## 9. 验收方法

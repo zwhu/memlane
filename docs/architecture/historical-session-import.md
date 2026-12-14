@@ -45,7 +45,7 @@
 
 ## 2. 分层架构与端到端数据流
 
-历史会话导入严格遵循仓库三段单向分层契约（由 [arch_guard_test.go](../../tools/devtool/arch_guard_test.go) 与 [diff_guard.go](../../tools/devtool/diff_guard.go) `DG005` / `DG006` 机械守护）：
+历史会话导入严格遵循仓库三段单向分层契约（由 [arch_guard_test.go](../../tools/devtool/arch_guard_test.go) 与 [diff_guard.go](../../tools/devtool/diff_guard.go) `DG006` 机械守护）：
 
 ```mermaid
 flowchart TD

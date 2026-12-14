@@ -19,7 +19,7 @@ import (
 func TestFirstRuntimeLauncherEnvUsesNativeSettings(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("PATH", "/usr/bin:/bin")
-	t.Setenv("PYTHONDONTWRITEBYTECODE", "1")
+	t.Setenv("MEMLANE_LEGACY_ENV", "1")
 	t.Setenv("MEMLANE_RUNTIME_RESOURCES", "/legacy/resources")
 
 	want := []string{

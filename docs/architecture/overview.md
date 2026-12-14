@@ -1,7 +1,7 @@
 # Memlane 系统架构总览
 
 
-Memlane 是面向程序员的 macOS 记忆客户端。`cmd/memlane` 将**记忆引擎（原生 Go 引擎）**、**接入网关**与**Agent 模型代理**收口为纯 Go 单二进制。产品运行时零 Python、Cognee、uv、venv，全仓含 `0` 个 `.py` 文件，业务沿用 `Capture → Memory` 两层模型。术语见 [CONTEXT.md](../../CONTEXT.md)，硬性约束见[架构边界契约](boundaries.md)。
+Memlane 是面向程序员的 macOS 记忆客户端。`cmd/memlane` 将**记忆引擎（原生 Go 引擎）**、**接入网关**与**Agent 模型代理**收口为纯 Go 单二进制，无外部解释器或虚拟环境依赖，业务沿用 `Capture → Memory` 两层模型。术语见 [CONTEXT.md](../../CONTEXT.md)，硬性约束见[架构边界契约](boundaries.md)。
 
 ```mermaid
 flowchart LR
@@ -19,7 +19,7 @@ flowchart LR
 
 ## 分层与源码包映射
 
-三段分层为通用底座、Go 领域与应用、最小非 Go 区。依赖与语言边界由 [arch_guard_test.go](../../tools/devtool/arch_guard_test.go) 和 [diff_guard.go](../../tools/devtool/diff_guard.go) 的 `DG005`、`DG006` 守护。
+三段分层为通用底座、Go 领域与应用、最小非 Go 区。依赖与模块边界由 [arch_guard_test.go](../../tools/devtool/arch_guard_test.go) 和 [diff_guard.go](../../tools/devtool/diff_guard.go) 的 `DG006` 守护。
 
 | 分层 / 包 | 核心职责 | 关键源码入口 |
 | --- | --- | --- |
@@ -57,4 +57,4 @@ flowchart LR
 - [Agent 有效模型读取与调用契约](agent-effective-model-contract-20261118.md)
 - [记忆提炼拆分、切块与冲突审查设计](memory-extraction-pipeline.md)
 - [本机历史会话归档导入架构与契约](historical-session-import.md)
-- [架构守护、全仓零 Python 与定时巡检](../engineering/architecture-governance-and-py-freeze.md)
+- [架构守护与定时巡检规划](../engineering/architecture-governance.md)

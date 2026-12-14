@@ -128,7 +128,7 @@ func TestCheckDiffGuardForwarding(t *testing.T) {
 			expect(t, !(root != r.root || staged != tc.staged || base != tc.base), "git arguments %q %t %q", root, staged, base)
 			return map[string]string{"docs/guide.md": "M"}, nil
 		}
-		scope := []string{"--lock", "app/*", "--lock", "kit/", "--allow", "docs/", "--allow-new-py", "scripts/new.py", "--allow-contract", "core/hooks/contract_test.go"}
+		scope := []string{"--lock", "app/*", "--lock", "kit/", "--allow", "docs/", "--allow-contract", "core/hooks/contract_test.go"}
 		plan := checkPlanForTest(t, r, append(tc.flags, scope...)...)
 		want := append([]string{r.selfExe, "diff-guard"}, append(tc.want, scope...)...)
 		require(t, !(calls != 1 || len(plan.Stages) != 1 || !slices.Equal(checkCommands(plan)["diff_guard"].Command, want)), "plan %+v", plan)
@@ -282,19 +282,19 @@ func awaitTest[T any](t *testing.T, ch <-chan T) T {
 }
 
 func TestCheckGitStatusDeletionsAndUntrackedRespectIndex(t *testing.T) {
-	root := devtoolRepo(t, map[string]string{"old.py": "pass", "change.go": "package sample\n"})
-	devtoolGit(t, root, "rm", "old.py")
+	root := devtoolRepo(t, map[string]string{"old.txt": "old", "change.go": "package sample\n"})
+	devtoolGit(t, root, "rm", "old.txt")
 	writeTestFile(t, root, "staged file.md", "new")
 	devtoolGit(t, root, "add", "staged file.md")
 	writeTestFile(t, root, "change.go", "package sample\nvar Changed bool\n")
-	writeTestFile(t, root, "new space.py", "pass")
+	writeTestFile(t, root, "new space.txt", "new")
 	for _, tc := range []struct {
 		staged bool
 		base   string
 		want   map[string]string
 	}{
-		{true, "", map[string]string{"old.py": "D", "staged file.md": "A"}},
-		{false, "HEAD", map[string]string{"old.py": "D", "staged file.md": "A", "change.go": "M", "new space.py": "A"}},
+		{true, "", map[string]string{"old.txt": "D", "staged file.md": "A"}},
+		{false, "HEAD", map[string]string{"old.txt": "D", "staged file.md": "A", "change.go": "M", "new space.txt": "A"}},
 	} {
 		got, err := collectGitChanges(root, tc.staged, tc.base)
 		require(t, err == nil && maps.Equal(got, tc.want), "staged %t: %v, %v", tc.staged, got, err)

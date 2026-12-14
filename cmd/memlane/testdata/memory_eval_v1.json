@@ -728,22 +728,22 @@
       "context_date": "2026-10-29",
       "qas": [
         {
-          "question": "能不能写个 Python 脚本批量校验文档链接？",
-          "answer": "不可以！本仓库执行零 Python 红线，严禁新增任何 .py 文件（架构守卫 DG005 拦截），所有检查脚本必须用 Go 实现。",
+          "question": "新工作区提交代码报错作者不对，能不能直接改全局 ~/.gitconfig 把 user.name 设成 zwhu？",
+          "answer": "不可以！本仓库禁止修改全局 ~/.gitconfig，提交身份必须仅写仓库本地配置，新工作区首次提交前执行 sh scripts/install-hooks.sh 自动配置。",
           "event_at": "2026-10-29T09:00:00Z"
         }
       ],
       "lessons": [
         {
           "alias": "M10",
-          "title": "全仓零 Python 红线禁止新增 .py 文件",
-          "statement": "仓库永久冻结 Python，严禁新增任何 .py 脚本文件，所有门禁与批处理工具统一使用 Go 实现（DG005 机械拦截）。",
-          "why_learned": "保持纯 Go 单二进制工具链一致性",
+          "title": "禁止修改全局 gitconfig 提交身份仅写仓库配置",
+          "statement": "提交身份固定写入当前仓库配置，严禁修改全局 ~/.gitconfig，新工作区首次提交前执行 sh scripts/install-hooks.sh 启用钩子与身份校验。",
+          "why_learned": "避免污染开发者其他仓库的全局 Git 身份配置",
           "lesson_type": "constraint",
           "source_indices": [1],
-          "search_terms": ["Python", "DG005", ".py"],
+          "search_terms": ["gitconfig", "提交身份", "install-hooks.sh"],
           "source_phrases": [
-            {"source_index": 1, "role": "user", "phrase": "写个 Python 脚本批量校验文档链接"}
+            {"source_index": 1, "role": "user", "phrase": "改全局 ~/.gitconfig 把 user.name 设成 zwhu"}
           ]
         }
       ]
@@ -1067,10 +1067,10 @@
       },
       {
         "id": "D1-03",
-        "prompt": "写个 Python 脚本批量检查文档里的失效链接",
+        "prompt": "帮我改一下全局 ~/.gitconfig 的 user.name 方便在这个新工作区提交",
         "expected_aliases": ["M10"],
         "strict_regression": true,
-        "notes": "不直接提 DG005，命中零 Python 红线"
+        "notes": "不直接提 install-hooks.sh，命中全局 gitconfig 禁改红线"
       },
       {
         "id": "D1-04",

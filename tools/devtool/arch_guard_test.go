@@ -218,73 +218,7 @@ func TestGoSQLiteWALJournalSizeLimit(t *testing.T) {
 	}, isTierAGoProduction, checkGoFileSQLiteWAL)
 }
 
-func checkZeroPythonInRepo(root string) []string {
-	var violations []string
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			if path != root {
-				switch entry.Name() {
-				case ".git", ".local", ".cache", "build", "vendor", "node_modules":
-					return filepath.SkipDir
-				}
-				if path == filepath.Join(root, "docs", "process") {
-					return filepath.SkipDir
-				}
-			}
-			return nil
-		}
-		if strings.EqualFold(filepath.Ext(entry.Name()), ".py") {
-			violations = append(violations, fmt.Sprintf("%s: Python file in repository", path))
-		}
-		return nil
-	})
-	if err != nil {
-		violations = append(violations, fmt.Sprintf("walk %s: %v", root, err))
-	}
-	return violations
-}
-
-func TestZeroPythonInRepo(t *testing.T) {
-	root, err := repoRoot()
-	if err != nil {
-		t.Fatalf("resolve repo root: %v", err)
-	}
-	for _, violation := range checkZeroPythonInRepo(root) {
-		t.Error(violation)
-	}
-}
-
 func TestArchitectureGuardSelfTest(t *testing.T) {
-	t.Run("zero Python in repository", func(t *testing.T) {
-		root := t.TempDir()
-		blocked := []string{"app/check.py", "core/check.py", "engines/check.py", "root.py", "scripts/check.py", "upper.PY", "web/check.py"}
-		skipped := []string{".git", ".local", ".cache", "build", "vendor", "node_modules", "docs/process"}
-		paths := append([]string(nil), blocked...)
-		for _, dir := range skipped {
-			paths = append(paths, dir+"/check.py")
-		}
-		for _, rel := range paths {
-			file := filepath.Join(root, rel)
-			if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(file, nil, 0644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		got := checkZeroPythonInRepo(root)
-		if len(got) != len(blocked) {
-			t.Fatalf("got %d violations, want %d: %v", len(got), len(blocked), got)
-		}
-		for i, rel := range blocked {
-			if want := filepath.Join(root, rel) + ":"; !strings.HasPrefix(got[i], want) {
-				t.Errorf("got %q, want prefix %q", got[i], want)
-			}
-		}
-	})
 	const module = architectureModule
 	const native = module + "/core/engine/native"
 	for _, tc := range []struct {

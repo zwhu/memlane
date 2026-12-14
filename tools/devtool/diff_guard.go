@@ -46,9 +46,9 @@ type guardReport struct {
 }
 
 type guardOptions struct {
-	Staged                                 bool
-	BaseRef                                string
-	Lock, Allow, AllowNewPy, AllowContract []string
+	Staged                     bool
+	BaseRef                    string
+	Lock, Allow, AllowContract []string
 }
 
 type guardPattern struct {
@@ -56,10 +56,9 @@ type guardPattern struct {
 	values *[]string
 }
 
-func (opts *guardOptions) guardPatterns() [4]guardPattern {
-	return [4]guardPattern{
-		{"--lock", &opts.Lock}, {"--allow", &opts.Allow},
-		{"--allow-new-py", &opts.AllowNewPy}, {"--allow-contract", &opts.AllowContract},
+func (opts *guardOptions) guardPatterns() [3]guardPattern {
+	return [3]guardPattern{
+		{"--lock", &opts.Lock}, {"--allow", &opts.Allow}, {"--allow-contract", &opts.AllowContract},
 	}
 }
 
@@ -82,9 +81,9 @@ func isProtectedContractPath(rel string) bool {
 // managedHostAssetDigestRegistry maps embedded host assets that rely on legacy
 // SHA-256 allowlists for safe in-place upgrades to the Go file storing those digests.
 var managedHostAssetDigestRegistry = map[string]string{
-	"core/hooks/assets/pi/index.ts":                     "core/hooks/pi.go",
-	"core/hooks/assets/pi/tools.ts":                     "core/hooks/pi.go",
-	"core/hooks/assets/pi/LICENSE.pi-cognee":            "core/hooks/pi.go",
+	"core/hooks/assets/pi/index.ts":                    "core/hooks/pi.go",
+	"core/hooks/assets/pi/tools.ts":                    "core/hooks/pi.go",
+	"core/hooks/assets/pi/LICENSE.pi-cognee":           "core/hooks/pi.go",
 	"core/hooks/assets/skills/memlane-recall/SKILL.md": "core/hooks/install_skill.go",
 }
 
@@ -507,9 +506,6 @@ func diffGuard(root string, opts guardOptions) (guardReport, error) {
 		}
 		if len(opts.Allow) > 0 && !matchesGuardPatterns(rel, opts.Allow, false) {
 			report.block("DG004", rel, 1, fmt.Sprintf("改动越界：文件不在允许范围 (--allow %s) 内", strings.Join(opts.Allow, ", ")))
-		}
-		if status == "A" && strings.EqualFold(filepath.Ext(rel), ".py") {
-			report.block("DG005", rel, 1, "全仓已实现零 Python，禁止新增 .py 文件")
 		}
 		waived := matchesGuardPatterns(rel, opts.AllowContract, true)
 		if status == "D" {

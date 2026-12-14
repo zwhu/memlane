@@ -52,7 +52,7 @@ Codex 提炼通过官方 app-server，每次请求新建临时线程。TRAE 的�
 
 Codex 画像使用官方 `exec --ignore-user-config` 后显式传入所需模型参数（并按命名 profile 合并 `features`/`memories`），保持原 home 与原生记忆可读；Antigravity 画像与 pi 画像均统一经 `kit/agents` `ReadModelDefaults` 读取有效模型，前者在临时隔离 git 工作区中通过 `agy --output-format json --mode plan --model <model> --disable-slash-commands --sandbox --print=...` 配合 `PreToolUse` 工具拒绝钩子执行，后者沿用原配置与结构化适配不固定替代模型；TraeX home 与 CLI home 分别指向选定目录及其 `cli` 子目录。画像运行器（`core/profiles`）启动子进程前剥离 `LLM_*`、`OPENAI_*`、`ANTHROPIC_*`、`GEMINI_*`、`OLLAMA_*`、`FALLBACK_*`、`COGNEE_*` 与 `MEMLANE_PROJECT_*` 环境变量，杜绝跨通道环境污染。
 
-直连 Provider 仍由用户明确选择模型，与 Agent 继承规则分开。采样/输出参数共用 `engines/cognee/llm_config.py` 的 `native_llm_configuration` / `native_llm_kwargs`；未配置保持未配置，显式 0 保留，不继承前一配置环境。
+直连 Provider 仍由用户明确选择模型，与 Agent 继承规则分开。采样/输出参数统一由 `core/engine/native/model.go` 与 `core/engine/native/completer.go` 规范化；未配置保持未配置，显式 0 保留，不继承前一配置环境。
 
 ## 状态与错误
 
@@ -61,11 +61,11 @@ Codex 画像使用官方 `exec --ignore-user-config` 后显式传入所需模型
 提炼时收到 Codex 明确的模型缺失回执，项目管理会提示「Codex 找不到当前提炼模型」，并提供「打开提炼设置」入口。打开设置只导航到记忆提炼页。为提炼单独选择模型时，如果原型号已从 Agent 的可选列表移除，编辑器显示原型号，由用户选择替代型号并确认启用。之后可回到项目管理点「一键重试」，使用已保存的原文重新提炼。
 
 **统一启动、防脑裂门控与热切换状态机契约（2026-11-27 同步）**：
-- **Store 单一真相与 `expectedDigest` 防脑裂门控**：`core/gateway/inbox_worker.go` 的 `expectedDigest()` 严禁向引擎调用 `ModelStatus`/`Health` 取回引擎自身 digest 反向背书；必须仅基于 `core/domain`（`memlane.sqlite3`）已提交的 `active` 配置按与 `engines/cognee/llm_config.py:compute_model_digest` 一致的规范计算预期 digest，并核查 `startup_error == ""` 且 `generation_handoffs` 中无在途 `applying`/`result_unknown` 交接。若无有效 `active`、启动应用失败或存在未核实交接，后台必须暂停 `Extract`（保留收件箱任务为 `pending` 待核实后自动恢复，不丢失数据、不使用未确认模型）。在 `agent_bridge` 启用 `FollowAgentDefaults: true` 时，预期 digest 按 Store 中已提交的 `active` 路由配置计算，不因本机 CLI 默认模型切换而误判卡死。
-- **启动应用唯一 `operation_id` 与失败可见性**：`cmd/memlane/daemon.go` 调用 `Server.ApplyActiveGeneration` 时不再静默吞错放行；每次启动应用生成唯一 `operation_id`（`startup-<random>`），避免引擎存活期重放不同配置撞 `engines/cognee/handoff.py` 的 `409 operation_id_conflict`。启动应用失败时持久化并内存记录 `startup_error`，同步暂停提炼并在 `GET /api/generation` 如实暴露。
+- **Store 单一真相与 `expectedDigest` 防脑裂门控**：`core/gateway/inbox_worker.go` 的 `expectedDigest()` 严禁向引擎调用 `ModelStatus`/`Health` 取回引擎自身 digest 反向背书；必须仅基于 `core/domain`（`memlane.sqlite3`）已提交的 `active` 配置按统一规范计算预期 digest，并核查 `startup_error == ""` 且 `generation_handoffs` 中无在途 `applying`/`result_unknown` 交接。若无有效 `active`、启动应用失败或存在未核实交接，后台必须暂停 `Extract`（保留收件箱任务为 `pending` 待核实后自动恢复，不丢失数据、不使用未确认模型）。在 `agent_bridge` 启用 `FollowAgentDefaults: true` 时，预期 digest 按 Store 中已提交的 `active` 路由配置计算，不因本机 CLI 默认模型切换而误判卡死。
+- **启动应用唯一 `operation_id` 与失败可见性**：`cmd/memlane/daemon.go` 调用 `Server.ApplyActiveGeneration` 时不再静默吞错放行；每次启动应用生成唯一 `operation_id`（`startup-<random>`），避免引擎存活期重放不同配置撞 `409 operation_id_conflict`。启动应用失败时持久化并内存记录 `startup_error`，同步暂停提炼并在 `GET /api/generation` 如实暴露。
 - **热切换传输错误与引擎明确拒绝分离及自动核对**：`core/gateway/generation_handoff.go` 区分引擎明确拒绝（4xx 或结构化 `ok=false`/`applied=false`，落 `failed` / `not_applied`）与通信超时/断连/5xx 传输错误（落 `result_unknown` / `unknown`，原因 `model_apply_unconfirmed`，保留原已提交 `active` 不擅自篡改）。网关对 `result_unknown`/`applying` 交接提供自动与按需核对（reconcile，带退避防抖）：向引擎查询 `ModelStatus` 并与目标/原配置的 Store 预期 digest 比对，确认命中目标则原子提交 `active`、清理 `startup_error`、置 `applied` 并唤醒收件箱；确认仍为原配置则置 `failed`/`not_applied` 并恢复提炼；否则继续暂停并保留 `result_unknown`。
 - **桌面端统一 handoff 语义**：`app/settings/generation_activation.go` 的 `switchAgentBridge()` 统一接入标准 handoff 状态机，严禁对 `unknown`/`applying` 误报「切换未生效，仍使用原模型」；当存在 `applying` 或 `unknown` 交接（包括 `GET /v1/generation` 返回的 `active_handoff`）时，设置页明确呈现 **「正在确认使用的模型」** 并锁定重复切换，直至核对收敛。
-- **运行期热切换资源隔离**：`engines/cognee/handoff.py` 同步清理/恢复 `litellm.model_cost` 注册、Ollama `register_verified_schema` 的 `restore()` 回调及 Cognee `CHUNKS_PER_BATCH` 缓存；桌面端（`integrations.go`、`generation_workspace.go`）在任意保存错误或表单切换时清零 `GenerationAgentApply`，杜绝残留误触发切换。
+- **运行期热切换资源隔离**：原生模型控制（`core/engine/native/model.go`）在切换时隔离旧配置、回退项与凭据；桌面端（`integrations.go`、`generation_workspace.go`）在任意保存错误或表单切换时清零 `GenerationAgentApply`，杜绝残留误触发切换。
 
 画像主界面只保留自动导入、手动导入及已有文档。失败显示脱敏原生错误与退出码；不以泛化提示代替实际错误，不保存原始 stderr。重试保留原操作元数据；保存结果未知先核对，不能重复生成。
 
@@ -89,7 +89,7 @@ pi 临时会话覆盖、独立运行的 TraeX 原生后台记忆默认模型问�
 
 Agent 模型代理（`agent_bridge`）和直连 Provider 允许同时配置，但实际记忆提炼只能二选一：唯一 `active` 引用决定执行，`next` 仅表示待切换候选，不是第二执行者。切换遵循现有排空、验证、提交及失败保留协议；不创建按方式分别的 active。初始化与设置共用 `generationConfiguration`，浏览、编辑或保存草稿不能启用、切换或重发请求。
 
-统一 `generationProfileGroups` 投影：Agent 模型代理以 Agent 身份为主标题、实时模型及显式参数为详情；Provider 以供应商+地址分组、下列各模型。分组不合并配置、认证或修订。UI 方式互斥、默认参数、模型独立编辑及不同地址不混组由 Go 行为回归测试（`generation_presentation_test.go`、`integrations_test.go` 等）保障。现行静态门禁 `sh scripts/devtool.sh lint`（`tools/devtool/lint.go`）包含 `ML008–ML012` 和 `ML018`，覆盖 UI 性能及正式文档路径约束。历史 Python 规则 `ML001–ML003`、`ML006`、`ML007` 随纯 Go 迁移退役。模型参数与超时契约继续由 Go 回归测试守护（`sh scripts/go.sh test ./core/... ./kit/agents/...`）。
+统一 `generationProfileGroups` 投影：Agent 模型代理以 Agent 身份为主标题、实时模型及显式参数为详情；Provider 以供应商+地址分组、下列各模型。分组不合并配置、认证或修订。UI 方式互斥、默认参数、模型独立编辑及不同地址不混组由 Go 行为回归测试（`generation_presentation_test.go`、`integrations_test.go` 等）保障。现行静态门禁 `sh scripts/devtool.sh lint`（`tools/devtool/lint.go`）包含 `ML008–ML012` 和 `ML018`，覆盖 UI 性能及正式文档路径约束。模型参数与超时契约继续由 Go 回归测试守护（`sh scripts/go.sh test ./core/... ./kit/agents/...`）。
 
 最新真实 Codex 调用使用会话6.1/medium/fast并通过；真实画像自动导入完成，官方库重新读取19058字节并匹配文档引用。Native实窗核对两个导入操作与保存文档，以及查看Provider页签时当前执行仍为Agent模型代理。相关执行记录保留失败轮次和历史6.2结果。
 

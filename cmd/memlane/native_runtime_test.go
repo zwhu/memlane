@@ -132,7 +132,7 @@ func TestResolveNativeRuntime(t *testing.T) {
 	}
 
 	defaultPath := writeNativeRuntime(t, config, map[string]any{
-		"python": 42, "engine_url": false, "service_url": []string{"ignored"},
+		"legacy_field": 42, "engine_url": false, "service_url": []string{"ignored"},
 		"engine_config": map[string]any{"ignored": true},
 	})
 	defaultCfg, err := readRuntime(defaultPath)
@@ -331,7 +331,7 @@ func TestNativeDaemonLoopback(t *testing.T) {
 	root := filepath.Join(dir, "store")
 	path := writeNativeRuntime(t, filepath.Join(dir, "runtime.json"), map[string]any{
 		"engine": "native", "store_root": root, "gateway_url": url, "management_token_file": token,
-		"engine_config": "nonexistent-python-runtime.json",
+		"engine_config": "nonexistent-legacy-runtime.json",
 	})
 	cfg, err := readRuntime(path)
 	require(t, err)

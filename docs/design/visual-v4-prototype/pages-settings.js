@@ -107,11 +107,9 @@
   ];
 
   const ENV_ITEMS = [
-    { id: "uv", name: "uv", version: "0.7.8", path: "~/.local/bin/uv", state: "ok", statusText: "可用" },
-    { id: "python", name: "Python", version: "3.12.9", path: "~/.local/share/uv/python/cpython-3.12.9", state: "ok", statusText: "可用" },
-    { id: "cognee", name: "Cognee 源码", version: "1.6.7 (ec6f408) · SHA256 已校验", path: ".local/daily/engine-components/cognee-1.6.7", state: "ok", statusText: "可用" },
-    { id: "embedding", name: "向量模型", version: "BAAI/bge-small-zh-v1.5", path: ".local/daily/model-cache/bge-small-zh-v1.5", state: "ok", statusText: "可用" },
-    { id: "plugin", name: "Agent 插件", version: "memlane-hook 1.6.7", path: ".local/daily/plugins", state: "ok", statusText: "可用" },
+    { id: "binary", name: "Memlane 单二进制", version: "Go 1.27 · darwin/arm64", path: "/Applications/Memlane.app/Contents/MacOS/Memlane", state: "ok", statusText: "可用" },
+    { id: "store", name: "原生记忆库", version: "SQLite WAL + FTS5", path: "~/.memlane/library-native/memlane.sqlite3", state: "ok", statusText: "可用" },
+    { id: "plugin", name: "Agent 接入", version: "memlane hook", path: "~/.memlane/hooks", state: "ok", statusText: "可用" },
   ];
 
   const AGENT_ORDER = ["gemini", "codex", "claude", "cursor", "opencode", "pi"];

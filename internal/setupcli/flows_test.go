@@ -197,16 +197,16 @@ func TestRepairStaleDaemonStagesNativeResourcesWithoutChangingConfig(t *testing.
 			f.owner.State, f.owner.StaleVersionDetected = "stale_runtime", true
 			f.writeConfig()
 			before := readTestFile(t, f.config)
-			python := filepath.Join(f.root, "test-python")
+			legacyBin := filepath.Join(f.root, "test-legacy-bin")
 			probe := filepath.Join(f.root, "runtime-probe-called")
-			writeFile(t, python, []byte("#!/bin/sh\n: > \"$(/usr/bin/dirname \"$0\")/runtime-probe-called\"\nexit 1\n"))
-			requireNoError(t, os.Chmod(python, 0700))
+			writeFile(t, legacyBin, []byte("#!/bin/sh\n: > \"$(/usr/bin/dirname \"$0\")/runtime-probe-called\"\nexit 1\n"))
+			requireNoError(t, os.Chmod(legacyBin, 0700))
 			requireNoError(t, bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: f.root}, f.config))
 			matches, err := filepath.Glob(filepath.Join(f.root, "installation", "selection-*.json"))
 			failIf(t, err != nil || len(matches) != 1, "selection file glob = %v, %v", matches, err)
 			var selDoc map[string]any
 			requireNoError(t, json.Unmarshal(readTestFile(t, matches[0]), &selDoc))
-			selDoc["python"] = python
+			selDoc["legacy_bin"] = legacyBin
 			selDoc["uv"] = "/legacy/uv"
 			selBytes, err := json.MarshalIndent(selDoc, "", "  ")
 			requireNoError(t, err)

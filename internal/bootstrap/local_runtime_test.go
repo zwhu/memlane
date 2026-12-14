@@ -46,7 +46,7 @@ func TestPrepareAndOpenNativeLocalRuntime(t *testing.T) {
 		doc["resources_dir"] != prepared.Resources || doc["gateway_url"] == "" || doc["gateway_url"] != doc["completion_url"] {
 		t.Fatalf("unexpected runtime configuration: %v", doc)
 	}
-	for _, name := range []string{"python", "official_source", "official_archive", "service_environment_file", "service_url", "engine_url"} {
+	for _, name := range []string{"official_source", "official_archive", "service_environment_file", "service_url", "engine_url"} {
 		if _, present := doc[name]; present {
 			t.Fatalf("runtime configuration contains %s", name)
 		}
@@ -68,7 +68,7 @@ func TestPrepareAndOpenNativeLocalRuntime(t *testing.T) {
 	requireTestf(t, err == nil && refreshed.Resources == staged.Resources, "refresh = %+v, %v", refreshed, err)
 	binding, err := loadFirstRuntimeConfig(config)
 	requireTestf(t, err == nil && binding.ResourcesDir == staged.Resources, "daemon resource binding = %q, %v", binding.ResourcesDir, err)
-	doc["python"] = "/legacy/venv/bin/python"
+	doc["legacy_runtime"] = "/legacy/runtime"
 	doc["official_source"] = "/legacy/source"
 	legacyBytes, err := json.MarshalIndent(doc, "", "  ")
 	requireNoError(t, err)

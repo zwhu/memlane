@@ -7,9 +7,8 @@
 ## 打开方式
 
 ```sh
-cd docs/design/visual-v4-prototype
-python3 -m http.server 18790 --bind 127.0.0.1
-# 浏览器打开 http://127.0.0.1:18790/
+open docs/design/visual-v4-prototype/index.html
+# 或使用任意本机静态文件服务器预览该目录
 ```
 
 顶部深色条是原型控制，不属于设计。它提供以下操作：切换浅色／深色／跟随系统；切换总览／项目页；项目页在**卡片**与**三栏**两种布局间切换对比；模拟一次新记忆入库；重放入场动画；打开「减少动态效果」。也可以用 URL 参数直接打开，例如 `?theme=dark&page=project&layout=three`。

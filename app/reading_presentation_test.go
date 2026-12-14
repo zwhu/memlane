@@ -170,7 +170,7 @@ func TestKnowledgeBasisReader(t *testing.T) {
 	i.Document.Metadata["lesson_type"] = "state"
 	i.Document.Metadata["state_key"] = "test-baseline"
 	i.Document.Name = ""
-	i.Title = "python3 -m unittest -v passes 4 tests with 0 failures"
+	i.Title = "go test -v ./core/... passes 4 tests with 0 failures"
 	i.Body = i.Title
 	s.Items = []Item{*i}
 	tt := ui.NewTester(a.View, 1200, 820)

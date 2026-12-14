@@ -16,7 +16,7 @@
 | 文档 | 说明 |
 | --- | --- |
 | [overview.md](architecture/overview.md) | 现行系统分层、Go 单二进制与内嵌原生引擎的源码映射、三层会话检索与核心数据流 |
-| [boundaries.md](architecture/boundaries.md) | 现行生效架构边界契约（Go 单二进制收口、内嵌原生引擎与全仓零 `.py`、方案 C `memlane hook` 与受管配置边界、5 原语 `MemoryEngine`、`kit/*` 跨 App 复用边界与机械门禁） |
+| [boundaries.md](architecture/boundaries.md) | 现行生效架构边界契约（Go 单二进制收口、内嵌原生引擎、方案 C `memlane hook` 与受管配置边界、5 原语 `MemoryEngine`、`kit/*` 跨 App 复用边界与机械门禁） |
 | [mcp.md](architecture/mcp.md) | 三层会话检索（L1 Hook 严格快查 / L2 MCP `recall` 多同义词召回 / L3 `read_archive` 深读）、MCP 五项工具与权限边界 |
 | [development.md](architecture/development.md) | 日常开发入口 `cmd/memlane dev`、统一门禁（`devtool.sh check` / `lint` / `diff-guard`）、运行配置与凭据隔离、多 Agent/Provider 调试及国内镜像源手工终端兜底 |
 | [agent-effective-model-contract-20261118.md](architecture/agent-effective-model-contract-20261118.md) | 多 Agent 有效模型读取、Bridge 与 Provider 互斥激活及调用契约 |
@@ -49,7 +49,7 @@
 | [macos-updater-20261119.md](research/macos-updater-20261119.md) | macOS 应用更新机制调研与方案建议 |
 | [trae-ide-memory-processing-20261119.md](research/trae-ide-memory-processing-20261119.md) | TRAE IDE 场景下记忆整理模型执行入口调研 |
 | [native-first-screen-performance-20261122.md](research/native-first-screen-performance-20261122.md) | Native 客户端首屏 20× 性能基线拆解、启动并发风暴归因与优化路线研究 |
-| [install-dependency-slimming-20261125.md](research/install-dependency-slimming-20261125.md) | 历史调研，记录 Cognee/Python 时代的安装依赖与体积 |
+| [install-dependency-slimming-20261125.md](research/install-dependency-slimming-20261125.md) | 历史调研，记录早期 Cognee 时代的安装依赖与体积 |
 | [docker-deployment-architecture-20261125.md](research/docker-deployment-architecture-20261125.md) | 本机/远程 Docker 部署边界选型、安全穿透、数据卷锁语义与分阶段落地路线图 |
 | [消息与采集状态设计图解](research/message-capture-design-20261130.html) · [历史缺陷与现场对账](research/message-capture-status-20261130.md) · [重构讨论记录](research/message-capture-status-20261130.md#discussion-record) | 分层与表关系、字段及 DDL、消息 JSON、入库与恢复时序，以及项目页和托盘计数。相关设计遵循[数据库状态字段准则](architecture/boundaries.md#database-state-rules)。 |
 
@@ -58,7 +58,7 @@
 | 文档 | 说明 |
 | --- | --- |
 | [workflow.md](engineering/workflow.md) | 工程执行节奏、任务分级与垂直切片、双审 2+1 收敛、Go/MyGo 检查、Level 0/1/2a/2b 发版门禁、模型参数留证契约、“四次失败停止”规则与文档生命周期清理标准 |
-| [architecture-governance-and-py-freeze.md](engineering/architecture-governance-and-py-freeze.md) | 架构守护硬门禁（`DG002–DG007`、`arch_guard_test.go`、`ML008–ML012` 与 `ML018`）、Wave 0–4 收口状态及定时 Loop 巡检规划 |
+| [architecture-governance.md](engineering/architecture-governance.md) | 架构守护硬门禁（`DG002–DG004`、`DG006–DG008`、`arch_guard_test.go`、`ML008–ML012` 与 `ML018`）、Wave 0–4 收口状态及定时 Loop 巡检规划 |
 | [管理页核对提炼结果超时](engineering/project-extraction-reconcile-timeout-20261130.md) | 项目级重试的引入与漏验原因、历史提炼回执的判断依据，以及长提炼期间 22 条原记录的日常实窗验收 |
 | [个人库位置与迁移](engineering/database-location-todo.md) | 历史迁移与回滚、原生默认库及旧库保护 |
 | [单库 v31 DDL](../core/domain/unified_schema.sql) | Unified Schema v31：9 张窄业务表 + 1 张统一 `search_fts` FTS5（0 视图 / 0 触发器；v30 无损自动升级） |

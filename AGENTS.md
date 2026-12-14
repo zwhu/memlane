@@ -6,7 +6,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 
 ## 1. 硬红线（不可违背）
 
-- **单向分层与零 Python**：`kit/*` 零业务、`core/*` 无 UI、`core/engine` 与 `core/domain` 解耦、`tools/devtool/` 仅用 Go 标准库、全仓禁新增 `.py`（`arch_guard_test.go` + `DG005`/`DG006` 机械拦截）。
+- **单向分层与工具隔离**：`kit/*` 零业务、`core/*` 无 UI、`core/engine` 与 `core/domain` 解耦、`tools/devtool/` 仅用 Go 标准库并与产品代码双向隔离（`arch_guard_test.go` + `DG006` 机械拦截）。
 - **单一日常库与历史库保护**：日常运行、UI 与真机验收共用运行配置中的同一原生单库（默认 `~/.memlane/library-native/memlane.sqlite3`，Unified Schema v31，9 张窄业务表 + 1 张统一 `search_fts` FTS5，0 视图 / 0 触发器；打开 v30 库时自动原子无损升级至 v31）。旧 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的历史库及 `<v30` 旧库只读保护，原生启动拒绝打开（v30 前在线/离线迁移代码已退役）。
 - **磁盘门禁与 `build/` 保护**：受管任务经 `sh scripts/devtool.sh task -- <cmd>` 至少保留 `50 GiB`（运行中低于 `55 GiB` 自动停止；独立 `.app` 阈值 `2 GiB` / 告警 `5 GiB`）。**禁止清空 `build/`**（`disk-space` 依赖 `build/disk-cleanup/`；清理旧运行包前须核对运行中 daemon/helper 依赖，未知则保留，见 [11-11 事故](docs/engineering/runtime-package-cleanup-incident-20261111.md)）。
 - **隐私、发版与提交身份**：运行配置、凭据与真实库留在 `.local/`，严禁提交；除非用户明确要求，不构建 DMG 或执行签名、公证、更新与 helper 安装。提交身份固定为 `zwhu <331946763@qq.com>`（仅写仓库配置，不改全局 `~/.gitconfig`），新工作区首次提交前执行 `sh scripts/install-hooks.sh`。
@@ -60,4 +60,4 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 - **产品与安装**：[产品定义](docs/product/product.md) · [Roadmap](docs/product/roadmap.md) · [内测安装指南](docs/product/beta-install-guide.md)
 - **架构与协议**：[架构总览](docs/architecture/overview.md) · [架构边界契约](docs/architecture/boundaries.md) · [开发说明](docs/architecture/development.md) · [MCP 工具](docs/architecture/mcp.md) · [提炼流水线](docs/architecture/memory-extraction-pipeline.md) · [采集规则](docs/architecture/agent-capture-policy.md) · [历史会话导入](docs/architecture/historical-session-import.md) · [有效模型契约](docs/architecture/agent-effective-model-contract-20261118.md)
 - **界面与动效**：[V4 视觉与交互规范](docs/design/visual-standards-v4-20261120.md) · [MyGo 动效契约](docs/design/motion-implementation.md) · [V4 原型](docs/design/visual-v4-prototype/) · [首装向导原型](docs/design/onboarding-prototype/)
-- **工程与复盘**：[工程规范](docs/engineering/workflow.md) · [架构治理](docs/engineering/architecture-governance-and-py-freeze.md) · [缺陷复盘汇总](docs/engineering/defect-postmortems.md)
+- **工程与复盘**：[工程规范](docs/engineering/workflow.md) · [架构治理](docs/engineering/architecture-governance.md) · [缺陷复盘汇总](docs/engineering/defect-postmortems.md)

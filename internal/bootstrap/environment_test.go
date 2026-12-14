@@ -50,7 +50,7 @@ func TestSelectionPersistence(t *testing.T) {
 			requireMissing(t, filepath.Join(opts.Root, "installation/installation.json"))
 			writeBootstrapTestJSON(t, file, map[string]any{
 				"schema": 1, "binding": selectionBinding(config), "selected_agents_configured": true,
-				"selected_agents": []string{"codex", "antigravity"}, "python": "/existing/venv/bin/python",
+				"selected_agents": []string{"codex", "antigravity"}, "legacy_runtime": "/existing/legacy/bin",
 				"uv": "/existing/uv", "source": "/existing/source", "archive": "/existing/archive",
 				"model_cache": "/existing/model", "plugin": "/existing/plugin",
 			})
@@ -68,7 +68,7 @@ func TestSelectionPersistence(t *testing.T) {
 			requireSelection(t, opts.Root, config, true, "codex", "antigravity")
 			var doc map[string]json.RawMessage
 			requireNoError(t, json.Unmarshal(readTestFile(t, file), &doc))
-			doc["python"] = json.RawMessage(`"/usr/bin/python3"`)
+			doc["legacy_runtime"] = json.RawMessage(`"/usr/local/bin/legacy"`)
 			doc["uv"] = json.RawMessage(`"/usr/local/bin/uv"`)
 			doc["future_field"] = json.RawMessage(`{"value":9007199254740993}`)
 			writeBootstrapTestJSON(t, file, doc)

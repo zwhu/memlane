@@ -518,7 +518,7 @@ func TestHookTrustCountsCommandsInMixedGroup(t *testing.T) {
 				"/other/binary hook " + host + " Stop --gateway-url http://localhost:18174 --key-file /tmp/k",
 				"/bin/memlane hook pi Stop --gateway-url http://localhost:18174 --key-file /tmp/k",
 			}
-			users = append(users, "/old/memlane-cognee/scripts/hook.py Stop", "/old/memlane-hook Stop")
+			users = append(users, "/old/memlane-cognee/scripts/hook.sh Stop", "/old/memlane-hook Stop")
 			managed := []string{
 				"/bin/memlane hook " + host + " Stop --gateway-url http://localhost:18174 --key-file /tmp/k",
 				"/bin/memlane hook " + host + " Stop",

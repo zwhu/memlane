@@ -308,8 +308,8 @@ func TestFailureDetailRedactsServiceAndLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(logs, "official.log"), []byte(`2026-11-13T03:34:38Z [ERROR] BrokenPipeError
-File "/runtime/main.py", line 22, in run
-File "/runtime/main.py", line 22, in run private-trailing-payload
+goroutine 1 [running]: /runtime/daemon.go:22
+goroutine 1 [running]: /runtime/daemon.go:22 private-trailing-payload
 Authorization: Bearer secret-log-token
 Question: private-session-body
 `), 0600); err != nil {

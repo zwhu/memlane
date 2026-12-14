@@ -118,9 +118,9 @@ func TestPrepareRuntimeResourcesPreservesEmbeddedFiles(t *testing.T) {
 		return nil
 	}))
 	assets := nativeTestAssets()
-	assets["unexpected.py"] = &fstest.MapFile{Data: []byte("# unexpected")}
+	assets["unexpected-link"] = &fstest.MapFile{Mode: fs.ModeSymlink, Data: []byte("target")}
 	_, err = PrepareRuntimeResources(t.Context(), root, assets)
-	requireTest(t, err != nil, "accepted Python asset")
+	requireTest(t, err != nil, "accepted non-regular asset")
 }
 
 func verifyPreparedRuntimeResources(destination string, assets fs.FS) bool {

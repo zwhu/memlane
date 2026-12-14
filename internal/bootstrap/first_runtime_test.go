@@ -333,7 +333,7 @@ func TestAttachedExternalOwnerShutdownStopsVerifiedOwnerAndRefusesForeign(t *tes
 	})
 
 	// Launch an external owner process (simulating a prior Memlane.app session that kept
-	// services alive on quit, or an external dev.py owner holding .service-owner).
+	// services alive on quit, or an external dev owner holding .service-owner).
 	extCmd := exec.Command(fix.wrapperPath)
 	extCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := extCmd.Start(); err != nil {

@@ -39,7 +39,7 @@ sh scripts/go.sh run ./cmd/memlane setup doctor --json
 
 ## 统一门禁与静态检查
 
-Phase C Stage 2 已删除全部 16 个 Python 文件，全仓含 `0` 个 `.py` 文件。[独立工程工具](../../tools/devtool/) 仅依赖 Go 标准库，由 [bootstrap.sh](../../scripts/bootstrap.sh) 和 [devtool.sh](../../scripts/devtool.sh) 提供薄 POSIX sh 入口。
+[独立工程工具](../../tools/devtool/) 仅依赖 Go 标准库，由 [bootstrap.sh](../../scripts/bootstrap.sh) 和 [devtool.sh](../../scripts/devtool.sh) 提供薄 POSIX sh 入口。
 
 ```sh
 sh scripts/bootstrap.sh
@@ -53,15 +53,11 @@ sh scripts/go.sh test ./tools/devtool/...
 
 - [check.go](../../tools/devtool/check.go) 支持 `--changed`、`--staged`、`--pre-push`、`--full`、`--release`。审改使用 `--changed`，冻结后由单一节点执行 `--full`，候选发版使用 `--release`。全量检查含静态门禁、Go vet/test（自动包含工程工具单测）和 pi 扩展检查，发版另跑 `TestReleaseContractSmoke`。
 - [lint.go](../../tools/devtool/lint.go) 执行 `ML008–ML012`（动效、性能与首页冷启动）和 `ML018`（正式文档隔离）。[lint_gate_test.go](../../tools/devtool/lint_gate_test.go) 直接调用 `lintRepo` 随 `go test ./...` 执行。
-- [diff_guard.go](../../tools/devtool/diff_guard.go) 执行 `DG002–DG007`。`DG005` 无条件阻断全仓新增 `.py`，`DG006` 使用 Go AST 检查分层与工具隔离并禁用旧引擎导入，`DG007` 保护契约测试与 golden 样本。
-- [arch_guard_test.go](../../tools/devtool/arch_guard_test.go) 运行 `TestArchitectureImportBoundaries`（含工程工具标准库约束与产品隔离）、`TestGoSQLiteWALJournalSizeLimit` 和 `TestZeroPythonInRepo`。
+- [diff_guard.go](../../tools/devtool/diff_guard.go) 执行 `DG002–DG004`、`DG006–DG008`。`DG006` 使用 Go AST 检查分层与工具隔离并禁用旧引擎导入，`DG007` 保护契约测试与 golden 样本。
+- [arch_guard_test.go](../../tools/devtool/arch_guard_test.go) 运行 `TestArchitectureImportBoundaries`（含工程工具标准库约束与产品隔离）和 `TestGoSQLiteWALJournalSizeLimit`。
 - [go.sh](../../scripts/go.sh) 通过 `go-exec` 应用磁盘守卫。任意受管任务使用 `sh scripts/devtool.sh task -- <cmd>`，磁盘清理使用 `sh scripts/devtool.sh disk-space`。
 
 完整任务分级、双审收敛与发版验收门禁见 [工程规范](../engineering/workflow.md)。
-
-### 全仓零 Python 守卫
-
-根架构测试扫描全仓源码，跳过本地缓存、构建产物与第三方依赖目录。`DG005` 对所有目录新增的 `.py` 文件无条件阻断，无豁免。
 
 ## `runtime.json` 与凭据隔离
 
@@ -92,9 +88,9 @@ sh scripts/go.sh test ./tools/devtool/...
 
 ## 纯 Go 首启与发版验证
 
-安装后的 App 与 CLI 复用同一启动路径，通过 `core/domain.ValidateStorePath` 只读校验库路径与版本（历史旧库与带 Cognee 标记的目录只读保护，拒绝打开）。通过两步首装向导（`app/settings/onboarding.go`）或 `start --json` 创建或打开原生统一单库 `memlane.sqlite3`（Unified Schema v31，打开 v30 库自动原子无损升级），以 `doctor --json` 和 `/api/health` 核对网关与引擎状态。产品运行时零 Python、Cognee、uv、venv。
+安装后的 App 与 CLI 复用同一启动路径，通过 `core/domain.ValidateStorePath` 只读校验库路径与版本（历史旧库与带 Cognee 标记的目录只读保护，拒绝打开）。通过两步首装向导（`app/settings/onboarding.go`）或 `start --json` 创建或打开原生统一单库 `memlane.sqlite3`（Unified Schema v31，打开 v30 库自动原子无损升级），以 `doctor --json` 和 `/api/health` 核对网关与引擎状态。
 
-Stage 2 发版入口为 `sh scripts/devtool.sh build-release`，官网物料入口为 `sh scripts/devtool.sh prepare-release-site`。[发版构建](../../tools/devtool/build_release.go)校验 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、Info.plist 与 codesign，运行随包 CLI 的 `verify_packaged_cli_doctor`（`doctor --json`）及 Level 0 `TestReleaseContractSmoke`，并复核 DMG 与 `SHA256SUMS.txt`。发行包已移除 Cognee/Python、图谱 Web 资源及首装归档，原 `--check-first-store-resources` Python 探针已退役。官网物料实现见 [prepare_release_site.go](../../tools/devtool/prepare_release_site.go)。完整发版要求见[首装发版门禁](../engineering/workflow.md#首装发版门禁)。
+发版入口为 `sh scripts/devtool.sh build-release`，官网物料入口为 `sh scripts/devtool.sh prepare-release-site`。[发版构建](../../tools/devtool/build_release.go)校验 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、Info.plist 与 codesign，运行随包 CLI 的 `verify_packaged_cli_doctor`（`doctor --json`）及 Level 0 `TestReleaseContractSmoke`，并复核 DMG 与 `SHA256SUMS.txt`。发行包为纯 Go 单二进制，不含历史 Cognee 运行时、图谱 Web 资源及首装归档。官网物料实现见 [prepare_release_site.go](../../tools/devtool/prepare_release_site.go)。完整发版要求见[首装发版门禁](../engineering/workflow.md#首装发版门禁)。
 
 ## v31 单库与记忆生命周期
 

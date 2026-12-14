@@ -100,7 +100,7 @@ func TestInstallAllHosts(t *testing.T) {
 						t.Fatalf("empty Pi extension asset %s", name)
 					}
 				}
-				if got := readConfig(t, binding); strings.Contains(got, "python") || !strings.Contains(got, "token_file") {
+				if got := readConfig(t, binding); !strings.Contains(got, "gateway_url") || !strings.Contains(got, "token_file") {
 					t.Fatal(got)
 				}
 				requireResult(UninstallHostConfig(opts)).ok(t)

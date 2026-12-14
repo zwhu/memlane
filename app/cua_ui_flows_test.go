@@ -30,7 +30,7 @@ func TestNativeMemoryPresentationAndDirectDocumentDeduplicatesH1(t *testing.T) {
 		SourceEntryIDs: []string{"entry-42"},
 		EffectiveDate:  "2026-12-06",
 	}, "")
-	lessonItem.Body = "Memlane 桌面端采用纯 Go + MyGo 原生界面，且全仓严禁新增 Python。"
+	lessonItem.Body = "Memlane 桌面端采用纯 Go + MyGo 原生界面，单二进制直连本地网关。"
 	lessonItem.BodyLoaded = true
 	p := itemPresentation(lessonItem)
 	requiref(t, !p.Unrecognized && p.VisibleBody == lessonItem.Body, "native lesson marked unrecognized: %+v", p)

@@ -19,11 +19,6 @@ open docs/architecture/memory-flow-3d/2d.html      # 2D Canvas 版（零 WebGL�
 # 直接以深空科技发光风打开（URL 参数或锚点均可）
 # file:///.../docs/architecture/memory-flow-3d/index.html?theme=space
 # file:///.../docs/architecture/memory-flow-3d/2d.html?theme=space
-
-# 方式 2：本地静态服务打开
-python3 -m http.server 18796 --bind 127.0.0.1
-# 3D 版：http://127.0.0.1:18796/docs/architecture/memory-flow-3d/
-# 2D 版：http://127.0.0.1:18796/docs/architecture/memory-flow-3d/2d.html
 ```
 
 支持 URL 锚点直达指定风格、时间或章节，例如 `#theme=space&t=41.8`（深空分词翻牌特写）或 `#c=7`（大模型抽图）。
@@ -53,7 +48,7 @@ python3 -m http.server 18796 --bind 127.0.0.1
 ## 与工程实现的口径说明
 
 - **存入两条线的合并展示**：Cognee 1.6.7 `improve()` 真实执行顺序为阶段 2 `persist_session_qa` 先对原话做切分/抽图，阶段 5 `distill_sessions` 再由大模型提炼经验条目并同样走切分/抽图；动画为避免重复演示两条相同流水线，将「提炼炉」前置并让原话砖与经验晶体并排前进。
-- **召回路径说明**：后半段展示的是 Cognee 官方混合检索的完整原理（`HYBRID_COMPLETION + only_context=True`，零 LLM 生成回答，同时联合 LanceDB 向量与 Ladybug 图关系）；Memlane 当前 `/recall` 封装（[engine_api.py](../../../engines/cognee/engine_api.py)）为追求亚秒级响应默认使用 `SearchType.CHUNKS`（查向量段落并附带图库冲突状态）。
+- **召回路径说明**：后半段展示的是 Cognee 官方混合检索的完整原理（`HYBRID_COMPLETION + only_context=True`，零 LLM 生成回答，同时联合 LanceDB 向量与 Ladybug 图关系）；早期 `/recall` 封装为追求亚秒级响应默认使用 `SearchType.CHUNKS`（查向量段落并附带图库冲突状态）。
 
 ## 目录文件与第三方资源说明
 

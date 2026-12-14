@@ -383,7 +383,7 @@ func (r checkRunner) run(args []string) int {
 
 func runCheck(args []string) int {
 	if slices.Contains(args, "--help") || slices.Contains(args, "-h") {
-		fmt.Println("usage: devtool check [--changed [BASE_REF] | --staged | --pre-push | --full | --release [--app PATH]] [--race-pkg PKG] [--lock PAT] [--allow PAT] [--allow-new-py PAT] [--allow-contract PAT] [--jobs N] [--dry-run] [--json]")
+		fmt.Println("usage: devtool check [--changed [BASE_REF] | --staged | --pre-push | --full | --release [--app PATH]] [--race-pkg PKG] [--lock PAT] [--allow PAT] [--allow-contract PAT] [--jobs N] [--dry-run] [--json]")
 		return 0
 	}
 	return inRepo(func(root string) int {

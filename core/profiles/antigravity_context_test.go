@@ -58,7 +58,7 @@ func TestCollectAntigravityContextFiltersNoiseAndExtractsUserRequests(t *testing
 		`{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n1\n</USER_REQUEST>"}`,
 		`{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n这里有 api_key=sk-secret-123 不应进入画像\n</USER_REQUEST>"}`,
 		`{"source":"SYSTEM","type":"USER_INPUT","content":"<USER_REQUEST>\n系统注入不应被采集为用户的原话\n</USER_REQUEST>"}`,
-		`{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n帮我用纯 Go 实现，不要新增 Python 脚本，改完跑实机验收\n</USER_REQUEST>"}`,
+		`{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n帮我用纯 Go 实现，不要引入外部运行时依赖，改完跑实机验收\n</USER_REQUEST>"}`,
 	}
 	noError(t, os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600))
 
@@ -68,7 +68,7 @@ func TestCollectAntigravityContextFiltersNoiseAndExtractsUserRequests(t *testing
 		"`~/work/AI/memlane`：1 次主会话",
 		"用户画像体验优化",
 		"你自己用cua来走一遍页面，看看用户体验，非常差",
-		"帮我用纯 Go 实现，不要新增 Python 脚本，改完跑实机验收",
+		"帮我用纯 Go 实现，不要引入外部运行时依赖，改完跑实机验收",
 	} {
 		failIf(t, !strings.Contains(got, want), "expected context to contain %q, got:\n%s", want, got)
 	}

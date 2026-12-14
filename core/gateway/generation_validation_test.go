@@ -324,7 +324,7 @@ func TestStartupApplyFailurePausesExtractionUntilRecovered(t *testing.T) {
 	}
 }
 
-func TestComputeApplyModelDigestMatchesPythonCanonicalJSON(t *testing.T) {
+func TestComputeApplyModelDigestCanonicalJSON(t *testing.T) {
 	cases := []struct {
 		name string
 		cfg  map[string]any

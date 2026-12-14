@@ -22,7 +22,7 @@ func projectUIFixture() *App {
 	a.page = "知识"
 	a.monitor.EngineStatus = "已连接"
 	d := Document{ID: "k", Dataset: "ds", Name: "Development runtime configuration", Created: "2026-11-12T16:56:00Z", Metadata: map[string]any{"node_set": []any{"session_learnings:s"}, "session_id": "s"}}
-	i := Item{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Title: "docs/development.md documents config/daily-runtime.example.json fields, credential separation, shared official identity, and source-development startup, shutdown, and window reopening through scripts/dev.py.", Date: d.Created, Document: &d, BodyLoaded: true, Body: strings.Repeat("A readable paragraph about local development and credentials.\n\n", 18), Source: "s"}
+	i := Item{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Title: "docs/architecture/development.md documents runtime.json fields, credential separation, shared daemon identity, and source-development startup, shutdown, and window reopening through cmd/memlane dev.", Date: d.Created, Document: &d, BodyLoaded: true, Body: strings.Repeat("A readable paragraph about local development and credentials.\n\n", 18), Source: "s"}
 	s := a.state()
 	s.Knowledge.Initialized = true
 	s.Items = []Item{i}
@@ -230,7 +230,7 @@ func TestProjectLongTitleSearchKeyboardAndStateFixtures(t *testing.T) {
 			s.Knowledge.Detail = true
 			i := s.Items[0]
 			i.Document.Name = i.Title
-			i.Body = "A readable local development guide.\n\n## Startup\n\nUse the existing launcher to reopen the application.\n\n```sh\npython3 scripts/dev.py open\n```"
+			i.Body = "A readable local development guide.\n\n## Startup\n\nUse the existing launcher to reopen the application.\n\n```sh\nsh scripts/go.sh run ./cmd/memlane dev open\n```"
 			s.Items[0] = i
 			s.Selected = &i
 			for n := 2; n < 13; n++ {

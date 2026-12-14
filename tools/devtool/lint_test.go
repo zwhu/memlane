@@ -97,11 +97,10 @@ func TestLintScanRootsAndExclusions(t *testing.T) {
 	root := t.TempDir()
 	requireLintClean(t, root)
 	putFiles(t, root, map[string]string{
-		"scripts/test_unrelated.py":  "anything",
+		"scripts/unrelated.sh":       "anything",
 		"kit/ui/test_motion_test.go": "c.AnimationFrame()",
 		"app/test_model_test.go":     "c.AnimationFrame()",
 		"app/.local/file.go":         "c.AnimationFrame()",
-		"kit/ui/__pycache__/file.go": "c.AnimationFrame()",
 		"docs/README.md":             "docs/process/notes.md",
 		"docs/process/notes.md":      "docs/process/notes.md",
 		"docs/archive/notes.md":      "docs/process/notes.md",

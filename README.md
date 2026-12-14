@@ -75,7 +75,7 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 ## 从源码构建
 
-Memlane 采用纯 Go 构建，全仓 **0 个 `.py` 文件**。工程命令由仅依赖 Go 标准库的 [`tools/devtool/`](tools/devtool/) 与薄 POSIX sh 包装器驱动。非 Go 功能代码仅位于 [pi TypeScript 扩展](core/hooks/assets/pi/) 与 [静态官网](web/website/)。
+Memlane 采用纯 Go 构建，工程命令由仅依赖 Go 标准库的 [`tools/devtool/`](tools/devtool/) 与薄 POSIX sh 包装器驱动。非 Go 功能代码仅位于 [pi TypeScript 扩展](core/hooks/assets/pi/) 与 [静态官网](web/website/)。
 
 ```sh
 sh scripts/bootstrap.sh

@@ -54,7 +54,7 @@ try {
     gateway_url: `http://127.0.0.1:${server.address().port}`, token_file: tokenFile,
   }));
   for (const file of ['index.ts', 'tools.ts']) {
-    assert.doesNotMatch(await readFile(join(extensionDir, file), 'utf8'), /child_process|\bspawn\b|agent_memory_adapter\.py/);
+    assert.doesNotMatch(await readFile(join(extensionDir, file), 'utf8'), /child_process|\bspawn\b/);
   }
   const { loadExtensions } = await import(pathToFileURL(join(packageRoot, 'dist/core/extensions/loader.js')).href);
   const loaded = await loadExtensions([join(extensionDir, 'index.ts')], process.env.HOME);

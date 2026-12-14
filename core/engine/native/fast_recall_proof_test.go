@@ -178,7 +178,7 @@ func TestFastRecallDecoyPromptsZeroFalsePositives(t *testing.T) {
 		{Title: "SQLite WAL 限额", Statement: "开启 SQLite WAL 模式时必须显式设置 PRAGMA journal_size_limit。", Type: "constraint", SearchTerms: []string{"日志体积上限"}},
 		{Title: "HTTP 客户端超时配置", Statement: "直连 provider 的 http.Client 使用响应头超时，不设固定总超时。", Type: "convention", SearchTerms: []string{"模型调用超时策略"}},
 		{Title: "Git 提交身份规范", Statement: "新工作区执行 git config user.name 设置仓库级提交身份，禁止改全局配置。", Type: "convention", SearchTerms: []string{"仓库提交作者"}},
-		{Title: "前端构建产物校验", Statement: "web/website 静态官网构建不依赖 package.json 外部运行时，go.mod 保持零 Python。", Type: "constraint", SearchTerms: []string{"静态站点零依赖"}},
+		{Title: "前端构建产物校验", Statement: "web/website 静态官网构建不依赖 package.json 外部运行时，保持纯静态零外部依赖。", Type: "constraint", SearchTerms: []string{"静态站点零依赖"}},
 		{Title: "MyGo 布局规则", Statement: "桌面端原生布局使用弹性容器，避免 CSS 样式硬编码与 flex 闪烁。", Type: "convention", SearchTerms: []string{"原生桌面排版"}},
 		{Title: "代理探针错误码", Statement: "curl 本地健康探针返回 content-type application/json，errors.Is 判断超时。", Type: "convention", SearchTerms: []string{"本地探针响应"}},
 	} {

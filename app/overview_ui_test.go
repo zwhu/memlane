@@ -628,9 +628,8 @@ func TestOverviewFailureReportIncludesEvidenceWithoutSensitiveLogPayloads(t *tes
 	root := t.TempDir()
 	os.Mkdir(filepath.Join(root, "logs"), 0700)
 	log := `2026-11-13T03:34:38.830027 [ERROR] Recall endpoint error BrokenPipeError
-Traceback (most recent call last):
-  File "/runtime/multiprocessing/util.py", line 442, in _flush_std_streams
-    sys.stderr.flush()
+goroutine 1 [running]:
+  /runtime/daemon/flush.go:442 +0x2a
 Authorization: Bearer secret-log-token
 Question: private-session-text
 BrokenPipeError: private-error-payload
@@ -814,8 +813,8 @@ func TestProjectMiddleNamesAndKnowledgePreview(t *testing.T) {
 	a := middleProjectName("memlane-ollama-thinking-coding-model-a")
 	b := middleProjectName("memlane-ollama-thinking-coding-model-b")
 	require(t, !(a == b || !strings.HasSuffix(a, "del-a") || !strings.Contains(a, "…")), "project suffix identity was lost")
-	require(t, knowledgePreview("python3 -m unittest -v passes 4 tests with 0 failures") == "python3 -m unittest -v passes 4 tests with 0 failures", "test output was rewritten")
-	item := Item{Kind: "知识", Title: "python3 -m unittest -v passes 4 tests with 0 failures"}
+	require(t, knowledgePreview("go test -v ./core/... passes 4 tests with 0 failures") == "go test -v ./core/... passes 4 tests with 0 failures", "test output was rewritten")
+	item := Item{Kind: "知识", Title: "go test -v ./core/... passes 4 tests with 0 failures"}
 	require(t, projectDisplayTitle(item) == "", "list preview became a fabricated detail title")
 }
 

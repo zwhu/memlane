@@ -177,7 +177,7 @@ func TestServiceMonitorDisplaysRedactedLogsAndHookErrors(t *testing.T) {
 				InstanceID: "antigravity-1",
 				Kind:       "antigravity",
 				At:         1795155000,
-				Script:     "store-user-prompt.py",
+				Script:     "memlane-hook",
 				ErrorType:  "NotReady",
 				Reason:     "existing_conversation_not_captured",
 			}},
@@ -598,7 +598,6 @@ func TestExternalStoreBannerAndCopyAcrossAppearances(t *testing.T) {
 			tt.SetDark(theme.dark)
 			tt.Frame()
 			assertHasText(t, tt, "外部托管记忆库服务尚未运行", "缺少 first_install 托管标记", "不会自动启动或接管", "sh scripts/go.sh run ./cmd/memlane dev start --no-ui", "sh scripts/go.sh run ./cmd/memlane dev recover", "重新检查连接", "复制启动命令", "复制恢复命令")
-			requiref(t, !(tt.HasText("scripts/dev.py")), "retired scripts/dev.py must not appear in banner: %v", tt.Texts())
 			for _, copyAction := range []struct{ action, command string }{
 				{"启动", "sh scripts/go.sh run ./cmd/memlane dev start --no-ui --config '/synthetic/O'\"'\"'Brien runtime.json'"},
 				{"恢复", "sh scripts/go.sh run ./cmd/memlane dev recover --config '/synthetic/O'\"'\"'Brien runtime.json'"},

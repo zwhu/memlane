@@ -39,7 +39,7 @@ T2/T3 双独立审核与 Swarm 审波流程封装为 **Antigravity（`agy`）专
 
 | 级别 | A 类生产核心代码 | B 类测试与验收脚手架 | C 类文档与规范 |
 | --- | --- | --- | --- |
-| **P0（硬阻断，不可豁免）** | 安全/ACL/凭据泄露；破坏 `.local/daily` 或清空 `build/`；违反原生引擎隔离、历史库只读保护或全仓零 `.py` 红线；数据丢失/死锁/孤儿进程失控；编译或主流程不可用；违反现行 ML 或 DG 硬门禁 | 破坏宿主运行环境或登录态（误删 `Trae CN`/`Memlane` 目录或日常库）；泄露凭据到日志/仓库；硬编码吞失败致明确假绿 | 引导违背红线的危险命令；正式文档违规引用本地过程目录（触发 `ML018`） |
+| **P0（硬阻断，不可豁免）** | 安全/ACL/凭据泄露；破坏 `.local/daily` 或清空 `build/`；违反原生引擎隔离或历史库只读保护红线；数据丢失/死锁/孤儿进程失控；编译或主流程不可用；违反现行 ML 或 DG 硬门禁 | 破坏宿主运行环境或登录态（误删 `Trae CN`/`Memlane` 目录或日常库）；泄露凭据到日志/仓库；硬编码吞失败致明确假绿 | 引导违背红线的危险命令；正式文档违规引用本地过程目录（触发 `ML018`） |
 | **P1（阻断本轮）** | 真实场景可复现的功能正确性缺陷、并发/状态机竞态、协议/退出码偏差、资源/WAL 泄漏、错误吞噬、模型参数补默认值或丢显式 `0`、画像总超时 | **仅允许 4 类且必须给出真实（非合成 mock）触发路径**：① **假绿风险**（断言缺失/永真/过度 mock）；② **掩盖真实产品缺陷**（吞非零退出码/测错版本或二进制）；③ **环境污染/状态串扰**（未隔离 `$TMPDIR`/`HOME`/残留进程）；④ **凭据泄露/越权写入** | 接口/参数/退出码文档与现行实现直接矛盾且会误导调用 |
 | **P2（记录不阻断，禁拉新轮）** | 命名风格、可读性、非热路径微优化、极端不可达防御分支 | **一律强制归 P2**：仅合成 mock 序列才出现的轮询/重试边角；对上轮新增防御代码的“防御套防御”次生挑刺；测试 helper 重构或文案润色 | 措辞润色、排版微调 |
 
@@ -84,7 +84,7 @@ UI组件保持稳定Key，异步结果核对项目／配置代次和当前操作
 
 ## 首装发版门禁
 
-1. **随包 doctor 与 Level 0 本地 30 秒无 Mock 契约冒烟。** [构建脚本](../../tools/devtool/build_release.go)校验许可证、Info.plist 与 codesign。验签后由 `verify_packaged_cli_doctor` 在临时隔离环境运行 `Memlane doctor --json`，要求退出码 `10`、`schema_version == 1`、`stderr` 为空、无凭据泄露且耗时小于 5 秒。[Level 0 契约冒烟](../../cmd/memlane/release_smoke_test.go)以真实纯 Go 二进制验证冷态基线、锁竞争、鉴权、优雅停服及日常库和真实 HOME 隔离，也可通过 `sh scripts/devtool.sh check --release` 触发。检查失败阻断发版与校验和产出，`--skip-contract-smoke` 显式记录 `status="skipped"`，发版门禁拒收。发行包零运行时 Python 与图谱 Web 资源，首装归档及 Python 资源探针已退役。
+1. **随包 doctor 与 Level 0 本地 30 秒无 Mock 契约冒烟。** [构建脚本](../../tools/devtool/build_release.go)校验许可证、Info.plist 与 codesign。验签后由 `verify_packaged_cli_doctor` 在临时隔离环境运行 `Memlane doctor --json`，要求退出码 `10`、`schema_version == 1`、`stderr` 为空、无凭据泄露且耗时小于 5 秒。[Level 0 契约冒烟](../../cmd/memlane/release_smoke_test.go)以真实纯 Go 二进制验证冷态基线、锁竞争、鉴权、优雅停服及日常库和真实 HOME 隔离，也可通过 `sh scripts/devtool.sh check --release` 触发。检查失败阻断发版与校验和产出，`--skip-contract-smoke` 显式记录 `status="skipped"`，发版门禁拒收。发行包为纯 Go 单二进制，不含历史图谱 Web 资源与首装归档。
 2. **双场景 / 三快照 UTM Level 1 自动化门禁（Codex + TRAE CN，纯 CLI 非交互）。** 每个发布候选记录提交与 `.app` 可执行文件 SHA256。所有 UTM 执行先经环境守卫并发运行 3 秒 Fail-Fast 前置探针（DNS/代理/磁盘/宿主登录态 JWT），任一不通过立即以 `exit 31` 中止（明确归属环境阻断，不计入「同一产品缺陷 4 次失败停止」计数）；同时受硬编码不可触碰保护白名单与运行前后哨兵 `HostStateSentinel` 守卫，任何误删或截断宿主登录态/业务数据立报 `exit 32`；同版本热复用须校验可执行文件流式 SHA256 与运行资源指纹，版本不一致报 `exit 33`。禁止 `clean-install`/`half-installed`/`beta2-upgrade` 跨场景复用已初始化热库。按以下两组场景验收：
    - **场景 1 · 净室首装与已有第三方 Hooks。** 在 `clean-codex-traecn` 和 `dirty-hooks-preexisting` 快照分别通过首页或 `start --json` 直接启动随包二进制。核对随包资源、默认原生统一单库（`memlane.sqlite3`）和网关及引擎健康。对 Codex 和 TRAE CN 分别执行 `connect --dry-run` 预览与 `--apply` 接入，检查 TRAE CN 的 `hooks.json` 严格采用 `SessionStart`、`UserPromptSubmit`、`PostToolUse`、`Stop` 四个事件，清除空键并保留第三方配置。真实新会话前，两者的 `verify --stage connection` 均须返回 `11`。发版至少留证一次无预热库的纯 Go 首次启动。
    - **场景 2 · 半装中断恢复与 `beta.2` 升级自愈。** 验证首次准备中断后可以重入，成功后重复启动沿用同一库及服务实例。在 `stuck-beta2-upgrade` 快照中，以当前候选包覆盖安装到仍运行旧版后台的环境，确认 `doctor` 检出 `stale_version_detected=true` 与 `components.complete=true`。依次预览并执行 `repair stale-daemon`、`repair pending-ops`（证据充分的 409 解锁，歧义样本返回 `40` 并保留回执）、`repair trae-hooks`（6→4 事件原子迁移并清理空键）。要求 `verify --stage setup --expect-runtime-current` 返回 `0`，确认旧 Cognee 库仍受只读保护，原生库独立初始化。最后用 `stop --apply --owner-fingerprint <OWNER_FINGERPRINT>` 优雅停服，确认服务锁释放且 `setup uninstall --host <宿主> --dry-run` 预览通过。
@@ -98,7 +98,7 @@ Codex App Server 宣布在同一回合重试时，模型代理等待该回合最
 
 ### 模型参数契约（2026-11-18，用户明确要求桥接与直连都防复发）
 
-- 静态门禁：`sh scripts/devtool.sh lint` 执行 `ML008–ML012` 与 `ML018`，`sh scripts/devtool.sh diff-guard` 执行 `DG002–DG007`。违规输出文件、行号与规则编号并以非零退出。Go 全量测试覆盖工程工具，定向回归使用 `sh scripts/go.sh test ./tools/devtool/...`。Stage 2 根测试联动与守卫范围见[开发说明](../architecture/development.md#全仓零-python-守卫)。
+- 静态门禁：`sh scripts/devtool.sh lint` 执行 `ML008–ML012` 与 `ML018`，`sh scripts/devtool.sh diff-guard` 执行 `DG002–DG004`、`DG006–DG008`。违规输出文件、行号与规则编号并以非零退出。Go 全量测试覆盖工程工具，定向回归使用 `sh scripts/go.sh test ./tools/devtool/...`。门禁与守卫范围见[开发说明](../architecture/development.md#统一门禁与静态检查)。
 
 - Memlane 未配置的采样/输出参数保持未配置，不补成显式0、1或其他默认值；不得把SDK已有默认行为改成客户端显式参数。桥接模式不开放温度等不受支持字段；直连用户显式填写的0必须保留。
 - 启动、验证与在线切换使用同一份原生提炼配置契约，由 [model.go](../../core/engine/native/model.go) 与 [completer.go](../../core/engine/native/completer.go) 承接。各次操作隔离旧配置、回退项与凭据。

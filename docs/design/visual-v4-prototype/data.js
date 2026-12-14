@@ -33,14 +33,14 @@ window.MEMLANE_DATA = (() => {
 
   const M = (id, project, agent, cat, recall, date, body, source) => ({ id, project, agent, cat, recall, date, body, source, rule: rules[cat] });
   const memories = [
-    M("m1", "memlane", "gemini", "项目状态", 1, "今天", "`engine/python/antigravity_hook_policy.py` 和 `engine/python/antigravity_plugin.py` 原子写入权限为 `0600`、仅含元数据的 `last-hook-error.json`，由 `engine/python/antigravity_connection.py` 转交 `internal/simpledesktop/agent_capture_ui.go` 展示，不放宽 Hook 策略。", "来源会话 · Antigravity · 今天 19:12"),
-    M("m2", "memlane", "gemini", "代码位置与关联", 0, "今天", "`engine/python/lesson_provenance_patch.py` 在 `.local/daily/engine-components/` 下生成 Cognee 源码副本，中文提炼提示词和服务端补丁只应用于副本，不修改原始安装。", "来源会话 · Antigravity · 今天 18:40"),
-    M("m3", "memlane", "gemini", "踩坑经验", 48, "今天", "`internal/simpledesktop/overview_ui_test.go` 的 `overviewFixture` 直接执行 `a.Update` 回调时与后台刷新发生数据竞争 → 同步回调可通过 `-race` 检查。", "来源会话 · Antigravity · 今天 17:55"),
-    M("m4", "memlane", "codex", "代码位置与关联", 1, "今天", "`engine/python/antigravity_hook_policy.py` 将 `COGNEE_SESSION_PREFIX` 设为 `codex`，匹配 `engine/python/connection_capture.py` 查询 ID 的 `codex_` 前缀；`codex_antigravity-` 前缀的历史会话仍按旧规则归档。", "来源会话 · Codex · 今天 16:20"),
-    M("m5", "memlane", "codex", "项目状态", 0, "今天", "应用入口接入 `internal/supervisor`，`internal/bootstrap/first_runtime.go` 将首次运行的进程、日志和轮询交由其管理，同时保留 `bootstrap` 公开 API、`.service-owner` 兼容性和 `scripts/dev.py` 开发流程。", "来源会话 · Codex · 今天 15:02"),
-    M("m6", "memlane", "gemini", "代码位置与关联", 0, "今天", "`scripts/dev.py` 日常模式启动 `internal/simpledesktop` 和三个回环服务：`engine/python/official_service_dev.py` 是知识与图谱的唯一数据源，`engine/python/project_control_server.py` 负责项目映射和访问控制，Agent 模型代理独立运行。", "来源会话 · Antigravity · 今天 14:31"),
-    M("m7", "memlane", "claude", "项目约定", 12, "今天", "未配置的模型选项保持未配置，不补客户端显式采样／输出默认值；用户显式填写的 `0` 必须保留。启动、验证和切换统一使用 `generation_config.native_llm_configuration`。", "来源会话 · Claude Code · 今天 11:08"),
-    M("m8", "memlane", "codex", "约束条件", 5, "昨天", "开发阶段至少保留 50 GiB 可用空间；所有验收／组件准备经 `python3 scripts/task.py -- <命令>` 执行，运行中余量低于 55 GiB 停止受管任务，禁止清空 `build/`。", "来源会话 · Codex · 昨天 21:40"),
+    M("m1", "memlane", "gemini", "项目状态", 1, "今天", "`core/hooks/antigravity.go` 原子写入权限为 `0600`、仅含元数据的 `last-hook-error.json`，由 `core/gateway/connections.go` 转交 `app/settings/` 展示，不放宽 Hook 策略。", "来源会话 · Antigravity · 今天 19:12"),
+    M("m2", "memlane", "gemini", "代码位置与关联", 0, "今天", "`core/engine/native/extract.go` 将会话提炼与中文提示词收口在原生单库事务内执行，提交后立即可检索，不修改外部宿主配置。", "来源会话 · Antigravity · 今天 18:40"),
+    M("m3", "memlane", "gemini", "踩坑经验", 48, "今天", "`app/overview_ui_test.go` 的 `overviewFixture` 直接执行 `a.Update` 回调时与后台刷新发生数据竞争 → 同步回调可通过 `-race` 检查。", "来源会话 · Antigravity · 今天 17:55"),
+    M("m4", "memlane", "codex", "代码位置与关联", 1, "今天", "`core/hooks/codex.go` 规范化会话前缀以匹配 `core/gateway/hooks.go` 的采集查询 ID；旧前缀历史会话仍按既有规则归档。", "来源会话 · Codex · 今天 16:20"),
+    M("m5", "memlane", "codex", "项目状态", 0, "今天", "应用入口接入 `kit/daemon`，`internal/bootstrap/first_runtime.go` 将首次运行的进程、日志和轮询交由其管理，同时保留 `bootstrap` 公开 API、`.service-owner` 兼容性和 `cmd/memlane dev` 开发流程。", "来源会话 · Codex · 今天 15:02"),
+    M("m6", "memlane", "gemini", "代码位置与关联", 0, "今天", "`cmd/memlane dev` 日常模式启动 MyGo 原生桌面端与单进程守护：`core/engine/native` 承接原生记忆提炼与检索，`core/gateway` 负责项目映射、访问控制与 Agent 模型代理。", "来源会话 · Antigravity · 今天 14:31"),
+    M("m7", "memlane", "claude", "项目约定", 12, "今天", "未配置的模型选项保持未配置，不补客户端显式采样／输出默认值；用户显式填写的 `0` 必须保留。启动、验证和切换统一使用 `core/engine/native/model.go`。", "来源会话 · Claude Code · 今天 11:08"),
+    M("m8", "memlane", "codex", "约束条件", 5, "昨天", "开发阶段至少保留 50 GiB 可用空间；所有验收／组件准备经 `sh scripts/devtool.sh task -- <命令>` 执行，运行中余量低于 55 GiB 停止受管任务，禁止清空 `build/`。", "来源会话 · Codex · 昨天 21:40"),
     M("m9", "memlane", "claude", "踩坑经验", 3, "昨天", "MyGo 自绘循环在窗口遮挡时仍请求 `AnimationFrame()` 会持续占用 CPU；改为只在确有运动时请求下一帧，减少动态效果开启时直接跳到终态。", "来源会话 · Claude Code · 昨天 18:02"),
     M("m10", "memlane", "gemini", "代码变更", 0, "11月18日", "`internal/simpledesktop/knowledge_waterfall.go` 卡片高度改为按正文行数与字段数预估，`cardHeight` 缓存宽度变化前的结果，避免瀑布流重排时跳动。", "来源会话 · Antigravity · 11月18日"),
     M("m11", "memlane", "codex", "其他", 0, "11月17日", "设置页按「记忆提炼 → Agent 与模型 → 服务」组织，列表卡片外用 `Segmented` 切换提炼来源，编辑与确认使用 `Modal`。", "来源会话 · Codex · 11月17日"),
@@ -58,8 +58,8 @@ window.MEMLANE_DATA = (() => {
       summary: "确认 `last-hook-error.json` 使用 `0600` 原子写入，不放宽 Hook 策略并在 UI 呈现元数据摘要。",
       turns: 14, date: "今天 19:12",
       messages: [
-        { role: "user", text: "检查 `antigravity_hook_policy.py` 在写入 `last-hook-error.json` 时是否保证 `0600` 权限与原子替换。" },
-        { role: "assistant", text: "已定位到写入点，改用临时文件 `os.open(..., 0o600)` + `os.replace`，并确保不记录正文内容只保留错误码与时间戳。", tools: [{ name: "read_file", summary: "engine/python/antigravity_hook_policy.py", ok: true }, { name: "edit_file", summary: "改为 0600 原子写入", ok: true }] },
+        { role: "user", text: "检查 `core/hooks/antigravity.go` 在写入 `last-hook-error.json` 时是否保证 `0600` 权限与原子替换。" },
+        { role: "assistant", text: "已定位到写入点，改用临时文件 `0o600` + `os.Rename` 原子替换，并确保不记录正文内容只保留错误码与时间戳。", tools: [{ name: "read_file", summary: "core/hooks/antigravity.go", ok: true }, { name: "edit_file", summary: "改为 0600 原子写入", ok: true }] },
       ],
     },
     {
@@ -120,14 +120,14 @@ window.MEMLANE_DATA = (() => {
 - 涉及删除运行包、修改本机配置或覆盖已有知识时，先列出影响范围并等待明确确认。
 
 ## 个人身份
-- 长期从事 macOS 本地优先桌面工具与全栈工程开发，同时维护 Go、Python 与前端交互系统。
+- 长期从事 macOS 本地优先桌面工具与全栈工程开发，同时维护 Go、TypeScript 与前端交互系统。
 
 ## 职业经历
 - 具有多语言客户端架构重构与多 Coding Agent 接入编排经验，重视工程闭环与可回溯证据。
 
 ## 核心项目
-- 正在推进 **Memlane**（MyGo Native 桌面端 + 官方 Cognee 1.6.7 引擎），重点落地 V4 视觉与动效体系（帧耗时 \`< 16ms\`、切页堆内存 \`<= 25 MiB\`）。
-- 在 \`engine/python/cognee_extension_gateway.py\` 外置网关层维护电脑级多 Agent 接入与队列隔离。
+- 正在推进 **Memlane**（纯 Go 单二进制 + MyGo Native 桌面端），重点落地 V4 视觉与动效体系（帧耗时 \`< 16ms\`、切页堆内存 \`<= 25 MiB\`）。
+- 在 \`core/gateway/\` 接入网关层维护电脑级多 Agent 接入与队列隔离。
 - 维护原生守护进程稳定性：单实例 \`flock\` 锁、活 inode 20 MiB 日志截尾脱敏与防抖健康检查。
 
 ## 通用偏好
@@ -149,16 +149,16 @@ window.MEMLANE_DATA = (() => {
 - Keep responses concise and report exact file paths and command output.
 
 ## Codebase Habits
-- Prefers zero-dependency static gates (\`scripts/lint.py\`, rules \`ML001\`–\`ML017\`) to guard model parameter boundaries, env isolation, and UI perf budgets.
-- Runs all managed tasks through \`python3 scripts/task.py -- <cmd>\` to respect the 50/55 GiB disk watermark.
-- Explicitly forbids cleaning \`build/\`, especially \`build/p3-prototype\`.
+- Prefers zero-dependency static gates (\`tools/devtool/lint.go\`, rules \`ML008\`–\`ML018\`) to guard UI perf budgets and formal doc boundaries.
+- Runs all managed tasks through \`sh scripts/devtool.sh task -- <cmd>\` to respect the 50/55 GiB disk watermark.
+- Explicitly forbids cleaning \`build/\`, especially \`build/disk-cleanup/\`.
 
 \`\`\`bash
-python3 scripts/task.py -- python3 scripts/lint.py
+sh scripts/devtool.sh task -- sh scripts/devtool.sh lint
 \`\`\`
 
 ## Active Projects
-- **memlane**: macOS native memory client with MyGo UI (\`internal/simpledesktop/\`), native supervisor (\`internal/supervisor/\`), and external Python control plane.`,
+- **memlane**: macOS native memory client built as a single Go binary with MyGo UI (\`app/\`), single-process daemon (\`kit/daemon/\`), and local Go gateway (\`core/gateway/\`).`,
     },
     {
       id: "prof-claude",
@@ -202,7 +202,7 @@ python3 scripts/task.py -- python3 scripts/lint.py
       method: "manual",
       canGenerate: false,
       updated: "2026-11-15",
-      body: `你是一位偏爱本地优先架构与原生工具体验的全栈工程师，日常在 Go、Python 与 TypeScript 之间切换，对信息架构的清晰度和长期可维护性要求很高。
+      body: `你是一位偏爱本地优先架构与原生工具体验的全栈工程师，日常在 Go 与 TypeScript 之间切换，对信息架构的清晰度和长期可维护性要求很高。
 
 - 讨论设计方案时喜欢直接看到*权衡与取舍依据*，对空泛铺垫容忍度低。
 - 写文档偏好结构化的小节、清晰的边界说明和可直接落地的检查项。
@@ -291,7 +291,7 @@ Disk: free=118.4GiB | threshold=55GiB`,
 
   /* 首次启动合成步骤与依赖（Q7：供 pages-setup.js 使用） */
   const setupSteps = [
-    { id: "env", title: "环境检查", desc: "Python、磁盘空间与回环端口" },
+    { id: "env", title: "环境检查", desc: "本地目录、磁盘空间与回环端口" },
     { id: "engine", title: "安装记忆引擎", desc: "官方 Cognee 1.6.7 源码校验与虚拟环境" },
     { id: "model", title: "配置记忆提炼", desc: "选择用已连接的 Agent 提炼或直接调用模型 API" },
     { id: "agents", title: "接入编码 Agent", desc: "自动发现本机 Coding Agents 并写入受管凭据" },
@@ -348,7 +348,7 @@ Disk: free=118.4GiB | threshold=55GiB`,
             diagCode: "RECEIPT_PARTIAL_PENDING",
             safetyNote: "状态未知的消息不会自动重发，避免写入重复记忆；请核对下方本地摘要后再决定是否补交。",
             messages: [
-              { index: 1, kind: "用户指令", status: "pending", summary: "检查 `antigravity_hook_policy.py` 写入 `last-hook-error.json` 时是否保证 `0600` 权限与原子替换。" },
+              { index: 1, kind: "用户指令", status: "pending", summary: "检查 `core/hooks/antigravity.go` 写入 `last-hook-error.json` 时是否保证 `0600` 权限与原子替换。" },
               { index: 2, kind: "助手结论", status: "unknown", summary: "已改用 `os.open(..., 0o600)` 配合 `os.replace` 原子写入，只记录错误码与时间戳，不落盘会话正文。该条因回执超时处于未知状态，请在项目记忆中核对后再补交。" },
               { index: 3, kind: "工具调用", status: "filtered", summary: "`read_file` 与 `edit_file` 原始输出超过阈值，已按脱敏规则压缩为元数据摘要。" },
             ],
@@ -409,7 +409,7 @@ Disk: free=118.4GiB | threshold=55GiB`,
           title: "Cognee 1.6.7 外置网关边界核对记录",
           date: "今天 18:10",
           status: "排队中",
-          body: "复核 `engine/python/cognee_extension_gateway.py` 与 `official_service_dev.py` 的启动 SHA256 校验，确保 ACL 门禁、召回合并、Diff/日期注入与收据溯源全部保留在外置层，不触碰上游源码。",
+          body: "复核 `core/gateway/server.go` 与 `core/engine/native/engine.go` 的启动校验，确保 ACL 门禁、召回合并、日期锁定与收据溯源全部在本地单库事务内完成。",
         },
       ],
     },
@@ -550,16 +550,16 @@ Disk: free=118.4GiB | threshold=55GiB`,
       codeEnabled: false,
       pendingHint: "有 2 份文档尚未提炼进图谱 · 可在「管理」查看",
       nodes: [
-        { id: "n-cognee", label: "Cognee 1.6.7 引擎", source: "架构文档", x: 390, y: 210, color: "#7C86E8", docTitle: "official_service_dev.py 与唯一数据源边界", docId: "m6" },
-        { id: "n-gateway", label: "外置扩展网关", source: "架构文档", x: 245, y: 155, color: "#5FA8F5", docTitle: "cognee_extension_gateway.py 零侵入扩展层", docId: "m6" },
-        { id: "n-control", label: "项目接入网关", source: "Codex 会话", x: 240, y: 290, color: "#5FA8F5", docTitle: "project_control_server.py 项目映射与 ACL", docId: "m6" },
-        { id: "n-supervisor", label: "internal/supervisor", source: "Codex 会话", x: 115, y: 245, color: "#3FBF73", docTitle: "首次运行守护进程接入 internal/supervisor", docId: "m5" },
+        { id: "n-cognee", label: "原生记忆引擎", source: "架构文档", x: 390, y: 210, color: "#7C86E8", docTitle: "core/engine/native/engine.go 与单库存储边界", docId: "m6" },
+        { id: "n-gateway", label: "宿主接入网关", source: "架构文档", x: 245, y: 155, color: "#5FA8F5", docTitle: "core/gateway/hooks.go 统一事件转发层", docId: "m6" },
+        { id: "n-control", label: "控制面服务", source: "Codex 会话", x: 240, y: 290, color: "#5FA8F5", docTitle: "core/gateway/server.go 项目映射与 ACL", docId: "m6" },
+        { id: "n-supervisor", label: "kit/daemon", source: "Codex 会话", x: 115, y: 245, color: "#3FBF73", docTitle: "首次运行守护进程接入 kit/daemon", docId: "m5" },
         { id: "n-hook", label: "Antigravity Hook 策略", source: "Antigravity 会话", x: 145, y: 105, color: "#E5A93C", docTitle: "last-hook-error.json 0600 原子写入", docId: "m1" },
-        { id: "n-prefix", label: "COGNEE_SESSION_PREFIX", source: "Codex 会话", x: 345, y: 90, color: "#E5A93C", docTitle: "会话 ID 前缀匹配与历史归档规则", docId: "m4" },
+        { id: "n-prefix", label: "会话前缀映射", source: "Codex 会话", x: 345, y: 90, color: "#E5A93C", docTitle: "会话 ID 前缀匹配与历史归档规则", docId: "m4" },
         { id: "n-mygo", label: "MyGo Native 桌面端", source: "Claude 会话", x: 540, y: 155, color: "#B084F7", docTitle: "AnimationFrame 按需渲染与 ReduceMotion", docId: "m9" },
         { id: "n-overview", label: "overviewFixture 竞态修复", source: "Antigravity 会话", x: 645, y: 105, color: "#EF6363", docTitle: "a.Update 同步回调通过 -race 检查", docId: "m3" },
-        { id: "n-llm", label: "native_llm_configuration", source: "Claude 会话", x: 545, y: 290, color: "#3FBF73", docTitle: "模型参数未配置保持省略、0 必须保留", docId: "m7" },
-        { id: "n-disk", label: "50/55 GiB 磁盘门禁", source: "Codex 会话", x: 395, y: 340, color: "#E5A93C", docTitle: "scripts/task.py 磁盘水位与 build/ 保护", docId: "m8" },
+        { id: "n-llm", label: "原生模型配置契约", source: "Claude 会话", x: 545, y: 290, color: "#3FBF73", docTitle: "模型参数未配置保持省略、0 必须保留", docId: "m7" },
+        { id: "n-disk", label: "50/55 GiB 磁盘门禁", source: "Codex 会话", x: 395, y: 340, color: "#E5A93C", docTitle: "devtool task 磁盘水位与 build/ 保护", docId: "m8" },
       ],
       links: [
         ["n-gateway", "n-cognee"],

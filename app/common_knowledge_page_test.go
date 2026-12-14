@@ -343,7 +343,7 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 				w.WriteHeader(409)
 				return
 			}
-			// Enforce project_control.py common_read_only contract: only "access" in {"none","read"}.
+			// Enforce gateway common_read_only contract: only "access" in {"none","read"}.
 			accessVal, ok := input.Fields["access"].(string)
 			if len(input.Fields) != 1 || !ok || (accessVal != "none" && accessVal != "read") {
 				t.Errorf("invalid common override fields (must be access-only none|read): %+v", input.Fields)

@@ -73,7 +73,7 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 	}
 
 	forbidden := []string{
-		"engines/", "engine/python/", "engine/agents/opencode/", "engine/patches/",
+		"engines/", "engine/agents/opencode/", "engine/patches/",
 		"scripts/", "deps/cognee-rs/", "web/official-graph/",
 	}
 	for _, name := range []string{
@@ -92,9 +92,6 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 			if strings.HasPrefix(name, prefix) {
 				t.Errorf("forbidden asset embedded: %s", name)
 			}
-		}
-		if strings.HasSuffix(name, ".py") {
-			t.Errorf("Python file embedded: %s", name)
 		}
 		return nil
 	}); err != nil {

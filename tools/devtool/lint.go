@@ -223,7 +223,7 @@ func lintRepo(root string) ([]lintViolation, error) {
 			rel = filepath.ToSlash(rel)
 			switch {
 			case entry.IsDir():
-				if slices.Contains([]string{".local", "__pycache__"}, entry.Name()) || rel == "docs/process" || rel == "docs/archive" {
+				if entry.Name() == ".local" || rel == "docs/process" || rel == "docs/archive" {
 					return filepath.SkipDir
 				}
 			case !entry.Type().IsRegular():

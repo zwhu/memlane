@@ -201,7 +201,7 @@ func TestUserProfileV4UnifiedMarkdownFormatsAndVerbatimCopy(t *testing.T) {
 		},
 		{
 			name:     "english-headings-and-code-block",
-			body:     "# User Profile\n\n## Engineering Stack\n\nPrefers Go and Python tooling:\n\n```go\npackage main\nfunc main() {}\n```\n",
+			body:     "# User Profile\n\n## Engineering Stack\n\nPrefers Go and TypeScript tooling:\n\n```go\npackage main\nfunc main() {}\n```\n",
 			expected: []string{"User Profile", "Engineering Stack", "package main"},
 		},
 		{

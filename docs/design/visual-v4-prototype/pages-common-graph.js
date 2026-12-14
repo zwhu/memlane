@@ -86,7 +86,7 @@
         { id: "n5", label: "simpledesktop V4", source: "桌面端 UI", x: 590, y: 310, color: "#FBBF24", docTitle: "MyGo 自绘循环与 V4 动效", docId: "m9" },
         { id: "n6", label: "generation_config", source: "模型契约", x: 440, y: 350, color: "#A78BFA", docTitle: "native_llm_configuration 统一透传", docId: "m7" },
         { id: "n7", label: "official-store", source: "存储层", x: 430, y: 95, color: "#38BDF8", docTitle: "LanceDB 与 Ladybug 唯一真相", docId: "m6" },
-        { id: "n8", label: "task.py 磁盘门禁", source: "工程约束", x: 690, y: 230, color: "#FB7185", docTitle: "50/55 GiB 磁盘水位保护", docId: "m8" },
+        { id: "n8", label: "devtool 磁盘门禁", source: "工程约束", x: 690, y: 230, color: "#FB7185", docTitle: "50/55 GiB 磁盘水位保护", docId: "m8" },
       ],
       links: [
         ["n1", "n2"], ["n1", "n3"], ["n1", "n4"], ["n1", "n5"],
@@ -111,9 +111,9 @@
       nodes: [
         { id: "c1", label: `${name}/main`, source: "入口文件", x: 430, y: 130, color: "#60A5FA", docTitle: `cmd/${name}/main.go`, docId: "" },
         { id: "c2", label: "http_transport.go", source: "传输层", x: 290, y: 230, color: "#34D399", docTitle: "internal/simpledesktop/http_transport.go", docId: "" },
-        { id: "c3", label: "project_control_server.py", source: "接入网关", x: 560, y: 220, color: "#818CF8", docTitle: "engine/python/project_control_server.py", docId: "m6" },
-        { id: "c4", label: "cognee_extension_gateway.py", source: "外置网关", x: 430, y: 310, color: "#F472B6", docTitle: "engine/python/cognee_extension_gateway.py", docId: "m6" },
-        { id: "c5", label: "provenance_store.py", source: "存储模块", x: 640, y: 325, color: "#38BDF8", docTitle: "engine/python/provenance_store.py", docId: "m2" },
+        { id: "c3", label: "server.go", source: "接入网关", x: 560, y: 220, color: "#818CF8", docTitle: "core/gateway/server.go", docId: "m6" },
+        { id: "c4", label: "hooks.go", source: "宿主转发", x: 430, y: 310, color: "#F472B6", docTitle: "core/gateway/hooks.go", docId: "m6" },
+        { id: "c5", label: "unified_store.go", source: "存储模块", x: 640, y: 325, color: "#38BDF8", docTitle: "core/domain/unified_store.go", docId: "m2" },
         { id: "c6", label: "overview_ui.go", source: "视图控制器", x: 250, y: 340, color: "#FBBF24", docTitle: "internal/simpledesktop/overview_ui.go", docId: "m3" },
       ],
       links: [

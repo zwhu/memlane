@@ -76,7 +76,7 @@ func perfFixture(t *testing.T) *App {
 				"session_date": day,
 			},
 		}
-		body := fmt.Sprintf("`app/perf_%d.go` 与 `engine/python/module_%d.py` 在 **批量预读** 时保持行高稳定。", n, n)
+		body := fmt.Sprintf("`app/perf_%d.go` 与 `core/gateway/module_%d.go` 在 **批量预读** 时保持行高稳定。", n, n)
 		items = append(items, Item{
 			ID:           d.ID,
 			Dataset:      d.Dataset,

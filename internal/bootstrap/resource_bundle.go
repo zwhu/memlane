@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -54,7 +53,7 @@ func readRuntimeBundle(ctx context.Context, assets fs.FS) ([]runtimeAsset, strin
 		if asset.directory {
 			hash.Write([]byte(name + "/\x00"))
 		} else {
-			if !entry.Type().IsRegular() || path.Ext(name) == ".py" {
+			if !entry.Type().IsRegular() {
 				return fmt.Errorf("unexpected runtime asset: %s", name)
 			}
 			asset.data, err = fs.ReadFile(assets, name)

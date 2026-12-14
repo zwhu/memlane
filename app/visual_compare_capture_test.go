@@ -711,7 +711,7 @@ func TestCaptureReadingAndTrayScreenshots(t *testing.T) {
 		ls.Knowledge.HasPrev = true
 		ls.Knowledge.TotalFiltered = 126
 		ls.Items = []Item{
-			{ID: "d3af674c", Dataset: "ds", Kind: "知识", Title: "只读沙箱中，zsh here-document 无法创建临时文件", Body: "只读沙箱中，zsh here-document 无法创建临时文件 → `python3 -B -c` 可直接传入脚本读取 `.local/daily/runtime.json`。", BodyLoaded: true, Date: "2026-11-28", SourceAgent: "codex", Document: &Document{ID: "d3af674c", Dataset: "ds", Metadata: map[string]any{"category": "code_change"}}},
+			{ID: "d3af674c", Dataset: "ds", Kind: "知识", Title: "只读沙箱中，zsh here-document 无法创建临时文件", Body: "只读沙箱中，zsh here-document 无法创建临时文件 → 可改用管道或 `jq` 直接读取 `.local/daily/runtime.json`。", BodyLoaded: true, Date: "2026-11-28", SourceAgent: "codex", Document: &Document{ID: "d3af674c", Dataset: "ds", Metadata: map[string]any{"category": "code_change"}}},
 			{ID: "0910f9b2", Dataset: "ds", Kind: "知识", Title: "session_flush_jobs.attempts 统计认领而非失败", Body: "head:core/domain/capture.go 中的 session_flush_jobs.attempts 统计认领而非失败，恢复回队或取消不会递减。", BodyLoaded: true, Date: "2026-11-28", SourceAgent: "codex", Document: &Document{ID: "0910f9b2", Dataset: "ds", Metadata: map[string]any{"category": "code_change"}}},
 		}
 		ls.Selected = &ls.Items[0]

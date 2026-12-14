@@ -244,7 +244,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"--cli"}, {"--cli", "unknown"}, {"--cli", "-AppleLanguages"}, {"doctor", "--unknown"}, {"doctor", "garbage"},
-		{"--cli", "install", "--plan"}, {"--cli", "__install-worker"}, {"start", "--plan"}, {"start", "--python", "/usr/bin/python3"}, {"start", "--config", "relative"},
+		{"--cli", "install", "--plan"}, {"--cli", "__install-worker"}, {"start", "--plan"}, {"start", "--legacy-bin", "/usr/local/bin/legacy"}, {"start", "--config", "relative"},
 		{"repair", "bogus"}, {"repair"}, {"repair", "stale-owner", "stale-daemon"}, {"repair", "pending-ops", "--apply"},
 		{"repair", "upgrade", "--dry-run"},
 		{"connect", "--agent", "bogus"}, {"connect"}, {"connect", "--agent", "pi", "--phase", "bogus"},
