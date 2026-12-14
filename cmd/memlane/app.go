@@ -257,8 +257,10 @@ func runApp(args []string, stderr io.Writer) int {
 		return 0
 	}
 	defer instanceLock.Release()
+	defer attachAppRuntimeLog(configuration, stderr)()
 	cfg.FirstInstallDefault = firstDefault
 	exePath, _ := os.Executable()
+	log.Printf("桌面应用启动：pid=%d exe=%s config=%s", os.Getpid(), exePath, configuration)
 	diskWatcher := newDiskBinaryWatcher(exePath, configuration)
 	var relaunchAfterQuit atomic.Bool
 	desktop := app.New(cfg, cmp.Or(pathError, err))
@@ -272,6 +274,7 @@ func runApp(args []string, stderr io.Writer) int {
 	runErr := mygo.App.Run()
 	_ = instanceLock.Release()
 	if runErr == nil && relaunchAfterQuit.Load() && diskWatcher != nil {
+		log.Printf("旧版应用已退出，正在拉起磁盘新版应用：path=%s", diskWatcher.Path())
 		if err := spawnRelaunchedApp(diskWatcher.Path(), configuration, args); err != nil {
 			log.Printf("自重启新版应用失败：%v", err)
 		}
@@ -395,38 +398,16 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 		}
 	}
 
-	var relaunchStarted atomic.Bool
-	var diskCheckRunning atomic.Bool
-	triggerRelaunch := func() {
-		if !relaunchStarted.CompareAndSwap(false, true) {
-			return
-		}
-		if relaunchAfterQuit != nil {
-			relaunchAfterQuit.Store(true)
-		}
-		quitCoord.RequestQuit(true)
+	diskUpdate := &diskUpdateCoordinator{
+		watcher:           diskWatcher,
+		relaunchAfterQuit: relaunchAfterQuit,
+		updateUI:          func(fn func()) { desktop.Update(fn) },
+		setPending:        desktop.SetDiskUpdatePending,
+		requestQuit:       quitCoord.RequestQuit,
+		logf:              log.Printf,
 	}
-	checkDiskBinaryUpdate := func() {
-		if diskWatcher == nil || relaunchStarted.Load() || !diskCheckRunning.CompareAndSwap(false, true) {
-			return
-		}
-		go func() {
-			defer diskCheckRunning.Store(false)
-			if !diskWatcher.CheckDiskChanged() {
-				return
-			}
-			desktop.Update(func() {
-				if relaunchStarted.Load() {
-					return
-				}
-				if !desktop.HasPendingUserWork() {
-					triggerRelaunch()
-					return
-				}
-				desktop.SetDiskUpdatePending(true)
-			})
-		}()
-	}
+	triggerRelaunch := diskUpdate.TriggerRelaunch
+	checkDiskBinaryUpdate := diskUpdate.CheckAsync
 
 	// Revalidate reading credentials and flush withdrawn UI state before revealing a retained window.
 	showMainWindow := func(action func()) {

@@ -126,6 +126,12 @@ func (a *Controller) UseFirstGenerationView() bool {
 func (a *Controller) InitialSetup() bool     { return a.initialSetup }
 func (a *Controller) SetupOnlyRuntime() bool { return a.config.GenerationSetupOnly }
 
+// LocalRuntimeStarting reports whether the managed local runtime is currently
+// being inspected or auto-started before initial directory hydration finishes.
+func (a *Controller) LocalRuntimeStarting() bool {
+	return a.environment.Busy || (a.environment.Loading && !a.environment.OwnerStatusChecked)
+}
+
 // HasPendingUserWork reports whether the user has an active setup flow,
 // unsaved settings draft, or in-flight mutation/validation that should block
 // automatic app relaunch on disk binary updates.

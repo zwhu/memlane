@@ -2,10 +2,13 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/kit/daemon"
@@ -92,6 +95,104 @@ func (w *diskBinaryWatcher) CheckDiskChanged() bool {
 	}
 	w.initialInfo = info
 	return false
+}
+
+const appRuntimeLogLimitBytes int64 = 4 * 1024 * 1024
+
+func appLogPath(configPath string) string {
+	if trimmed := strings.TrimSpace(configPath); trimmed != "" {
+		if absCfg, err := filepath.Abs(trimmed); err == nil {
+			return filepath.Join(filepath.Dir(absCfg), "runtime-logs", "app.log")
+		}
+	}
+	return ""
+}
+
+func attachAppRuntimeLog(configPath string, stderr io.Writer) func() {
+	path := appLogPath(configPath)
+	if path == "" {
+		return func() {}
+	}
+	_ = (*daemon.LogRedactor)(nil).TrimServiceLog(path, appRuntimeLogLimitBytes)
+	file, err := daemon.OpenPrivateLog(path)
+	if err != nil {
+		return func() {}
+	}
+	prev := log.Writer()
+	if stderr != nil {
+		log.SetOutput(io.MultiWriter(stderr, file))
+	} else {
+		log.SetOutput(file)
+	}
+	return func() {
+		log.SetOutput(prev)
+		_ = file.Close()
+	}
+}
+
+type diskUpdateCoordinator struct {
+	watcher           *diskBinaryWatcher
+	relaunchAfterQuit *atomic.Bool
+	updateUI          func(func())
+	setPending        func(bool)
+	requestQuit       func(stopServices bool)
+	logf              func(string, ...any)
+
+	relaunchStarted atomic.Bool
+	checkRunning    atomic.Bool
+	updateLogged    atomic.Bool
+}
+
+func (c *diskUpdateCoordinator) TriggerRelaunch() {
+	if c == nil || !c.relaunchStarted.CompareAndSwap(false, true) {
+		return
+	}
+	if c.relaunchAfterQuit != nil {
+		c.relaunchAfterQuit.Store(true)
+	}
+	if c.logf != nil && c.watcher != nil {
+		c.logf("触发应用重启以加载磁盘新版二进制（保留后台服务由新版热替换）：path=%s", c.watcher.Path())
+	}
+	// Keep the running local daemon alive across app relaunch so the new UI
+	// hydrates immediately on launch and hot-swaps a stale daemon in place.
+	if c.requestQuit != nil {
+		c.requestQuit(false)
+	}
+}
+
+func (c *diskUpdateCoordinator) CheckAsync() {
+	if c == nil || c.watcher == nil || c.relaunchStarted.Load() || !c.checkRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer c.checkRunning.Store(false)
+		c.checkSync()
+	}()
+}
+
+func (c *diskUpdateCoordinator) checkSync() {
+	if c == nil || c.watcher == nil || c.relaunchStarted.Load() {
+		return
+	}
+	if !c.watcher.CheckDiskChanged() {
+		return
+	}
+	if c.logf != nil && c.updateLogged.CompareAndSwap(false, true) {
+		c.logf("检测到磁盘应用二进制已更新，展示顶部重启生效横幅：path=%s", c.watcher.Path())
+	}
+	apply := func() {
+		if c.relaunchStarted.Load() {
+			return
+		}
+		if c.setPending != nil {
+			c.setPending(true)
+		}
+	}
+	if c.updateUI != nil {
+		c.updateUI(apply)
+		return
+	}
+	apply()
 }
 
 func relaunchLogPath(configPath string) string {

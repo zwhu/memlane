@@ -137,6 +137,20 @@ func renderDualStateBanner(c *ui.Context, key, dotState, headline, subline strin
 	})
 }
 
+func (a *App) localRuntimeStartingBanner(c *ui.Context) {
+	if a.access.Loaded || !a.settingsController.LocalRuntimeStarting() {
+		return
+	}
+	renderLocalRuntimeStartingBanner(c)
+}
+
+func renderLocalRuntimeStartingBanner(c *ui.Context) {
+	renderDualStateBanner(c, "local-runtime-starting", "run",
+		"正在启动本地记忆服务",
+		"服务就绪后会自动加载项目与记忆数据。",
+		nil)
+}
+
 func (a *App) serviceDualStateBanner(c *ui.Context) {
 	if a.isExternalManagedStoreStopped() {
 		return

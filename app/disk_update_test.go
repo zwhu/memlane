@@ -131,5 +131,30 @@ func TestCaptureDiskUpdateBannerScreenshots(t *testing.T) {
 		if err := f.Close(); err != nil {
 			t.Fatalf("close %s: %v", path, err)
 		}
+
+		// Also capture the local-runtime-starting banner in light/dark @2x.
+		st := ui.NewTester(func(c *ui.Context) {
+			applyAppearance(tc.dark)
+			ui.Themed(c, homeTheme).Fill().Background(tok.Bg).Children(func() {
+				renderLocalRuntimeStartingBanner(c)
+			})
+		}, 1200, 120)
+		st.SetScale(2)
+		st.SetDark(tc.dark)
+		st.SetPreferences(ui.Preferences{ReduceMotion: true})
+		st.Frame()
+		st.Frame()
+		stPath := filepath.Join(outDir, "local-runtime-starting-banner-"+tc.suffix+".png")
+		sf, err := os.Create(stPath)
+		if err != nil {
+			t.Fatalf("create %s: %v", stPath, err)
+		}
+		if err := png.Encode(sf, st.Image()); err != nil {
+			_ = sf.Close()
+			t.Fatalf("encode %s: %v", stPath, err)
+		}
+		if err := sf.Close(); err != nil {
+			t.Fatalf("close %s: %v", stPath, err)
+		}
 	}
 }

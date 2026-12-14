@@ -98,8 +98,9 @@ type App struct {
 	OnCheckForUpdatesFn   func()
 	appearance            appearanceState
 	desktopPrefs          desktopPreferencesState
-	updateCheck           updateCheckState
-	diskUpdatePending     bool
+	updateCheck                  updateCheckState
+	diskUpdatePending            bool
+	overviewPendingAfterRecovery bool
 
 	motionRuns struct {
 		projectList  uint64

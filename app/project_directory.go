@@ -107,6 +107,13 @@ func (a *App) reconcileProjectReading(oldProjects, oldCommon []Project) {
 			a.closeUnifiedSearch()
 		}
 	}
+	if a.overviewPendingAfterRecovery && a.access.Loaded {
+		a.overviewPendingAfterRecovery = false
+		if !a.windowHidden && a.page == "总览" && a.Update != nil && !a.isExternalManagedStoreStopped() &&
+			a.overviewState.ScopeKey != a.overviewScope() {
+			a.loadOverview(true)
+		}
+	}
 }
 
 type projectVisibilityState struct {

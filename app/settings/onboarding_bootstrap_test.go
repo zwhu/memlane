@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -384,6 +385,10 @@ func TestInspectOwnerRuntimeStatusAutoReplacesStaleDaemon(t *testing.T) {
 		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
 	}, nil)
 	a.initialSetup = false
+	a.access.Loaded = true
+	a.config.Projects = []Project{{ID: "p-existing", Name: "Memlane", Dataset: "ds-existing"}}
+	var runtimeReadyCalls int
+	a.host.RuntimeReady = func() { runtimeReadyCalls++ }
 
 	var hotSwapped bool
 	a.environment.inspectRuntimeHook = func(context.Context, string) (bootstrap.LocalRuntimeStatus, error) {
@@ -391,7 +396,9 @@ func TestInspectOwnerRuntimeStatusAutoReplacesStaleDaemon(t *testing.T) {
 	}
 	a.environment.startRuntimeHook = func(_ context.Context, path string) (Config, error) {
 		hotSwapped = true
-		return a.config, nil
+		reloaded := a.config
+		reloaded.Projects = nil // simulate runtime.json having empty projects list
+		return reloaded, nil
 	}
 	updates := make(chan func(), 16)
 	a.dispatch = func(fn func()) { updates <- fn }
@@ -401,6 +408,87 @@ func TestInspectOwnerRuntimeStatusAutoReplacesStaleDaemon(t *testing.T) {
 	nextStartupUpdate(t, updates)()
 	require(t, hotSwapped, "expected stale_runtime local daemon to be auto hot-swapped on launch")
 	require(t, a.environment.RuntimeStarted, "expected RuntimeStarted=true after hot-swap")
+	require(t, runtimeReadyCalls == 0, "expected hot-swap on already-hydrated app not to reset cold-start RuntimeReady")
+	require(t, len(a.config.Projects) == 1 && a.config.Projects[0].ID == "p-existing", "expected hot-swap to preserve already-loaded projects")
+}
+
+func TestDirectoryFailureTriggersImmediateLocalRuntimeAutoStart(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "runtime.json")
+	tokenPath := filepath.Join(t.TempDir(), "management.token")
+	requireNoErr(t, os.WriteFile(tokenPath, []byte("test-management-token-0123456789abcdef"), 0o600))
+
+	var (
+		daemonRunning atomic.Bool
+		inspectCalls  atomic.Int32
+		startCalls    atomic.Int32
+		startRelease  = make(chan struct{})
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/projects" {
+			_ = writeJSON(w, AccessDirectory{
+				Revision: 1,
+				Projects: []AccessProject{{ID: "p1", Name: "Memlane", Dataset: "ds1", Status: "verified"}},
+			})
+			return
+		}
+		_ = writeJSON(w, map[string]any{})
+	}))
+	defer server.Close()
+
+	stoppedCfg := Config{
+		ConfigFile:   cfgPath,
+		FirstInstall: &bootstrap.FirstInstallation{Schema: 1, StoreID: "0123456789abcdef0123456789abcdef"},
+		ProjectControl: &ProjectControlConfig{
+			URL:                 "http://127.0.0.1:1",
+			ManagementTokenFile: tokenPath,
+		},
+	}
+	readyCfg := stoppedCfg
+	readyCfg.ProjectControl = &ProjectControlConfig{
+		URL:                 server.URL,
+		ManagementTokenFile: tokenPath,
+	}
+
+	a := newTestHost(stoppedCfg, nil)
+	a.initialSetup = false
+	a.client.HTTP = server.Client()
+	a.environment.inspectRuntimeHook = func(context.Context, string) (bootstrap.LocalRuntimeStatus, error) {
+		inspectCalls.Add(1)
+		if daemonRunning.Load() {
+			return bootstrap.LocalRuntimeStatus{State: "ready"}, nil
+		}
+		return bootstrap.LocalRuntimeStatus{State: "stopped"}, nil
+	}
+	a.environment.startRuntimeHook = func(_ context.Context, _ string) (Config, error) {
+		startCalls.Add(1)
+		<-startRelease
+		daemonRunning.Store(true)
+		return readyCfg, nil
+	}
+	updates := make(chan func(), 32)
+	a.dispatch = func(fn func()) { updates <- fn }
+
+	// Step 1: initial RefreshProjectDirectory fails against stopped daemon.
+	// Must immediately trigger InspectOwnerRuntimeStatusAsync without waiting for any 5s fallback timer.
+	a.RefreshProjectDirectory()
+	nextStartupUpdate(t, updates)()
+	require(t, a.LocalRuntimeStarting(), "expected LocalRuntimeStarting=true immediately after cold-start directory failure")
+
+	// Step 2: inspect returns stopped -> immediately enters ensureLocalRuntimeStarted and clears transient error.
+	nextStartupUpdate(t, updates)()
+	require(t, inspectCalls.Load() == 1, "expected immediate runtime inspection")
+	require(t, a.LocalRuntimeStarting(), "expected LocalRuntimeStarting=true while local daemon is starting")
+	require(t, a.access.DirectoryError == "", "expected transient DirectoryError cleared while auto-starting local daemon")
+
+	// Step 3: daemon becomes ready -> ensureLocalRuntimeStarted finishes, restarts directory load, hydrates projects.
+	close(startRelease)
+	for !a.access.Loaded {
+		nextStartupUpdate(t, updates)()
+	}
+	require(t, startCalls.Load() == 1, "expected local daemon auto-start to run once")
+	require(t, a.environment.RuntimeStarted, "expected RuntimeStarted=true after auto-start")
+	require(t, !a.LocalRuntimeStarting(), "expected LocalRuntimeStarting=false once daemon is ready")
+	require(t, len(a.config.Projects) == 1 && a.config.Projects[0].ID == "p1", "expected project directory hydrated after daemon start")
 }
 
 func TestHasPendingUserWork(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -383,8 +384,12 @@ func (a *Controller) ensureLocalRuntimeStarted() {
 		return
 	}
 	s.Busy, s.AutoStartAttempted, s.Error = true, true, ""
+	if !a.access.Loaded {
+		a.access.DirectoryError = ""
+	}
 	config := a.config
 	wasInitial := a.initialSetup
+	log.Printf("本地后台服务未运行或版本已更新，正在启动/热替换本地服务：config=%s", config.ConfigFile)
 	go func() {
 		baseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -395,9 +400,23 @@ func (a *Controller) ensureLocalRuntimeStarted() {
 			s.Busy = false
 			if err != nil {
 				s.Error = bootstrap.RedactInstallerText(err.Error())
+				log.Printf("自动启动/热替换本地服务失败：%s", s.Error)
+				if !a.access.Loaded && a.access.DirectoryError == "" {
+					a.access.DirectoryError = s.Error
+				}
 				return
 			}
+			log.Printf("本地后台服务已就绪：config=%s", loaded.ConfigFile)
 			s.Loaded, s.RuntimeStarted, s.OwnerStatusChecked, s.Error = true, true, true, ""
+			alreadyHydrated := !wasInitial && !a.initialSetup && a.access.Loaded
+			if alreadyHydrated {
+				if len(loaded.Projects) == 0 && len(a.config.Projects) > 0 {
+					loaded.Projects = slices.Clone(a.config.Projects)
+				}
+				if len(loaded.Common) == 0 && len(a.config.Common) > 0 {
+					loaded.Common = slices.Clone(a.config.Common)
+				}
+			}
 			a.setConfig(loaded)
 			if a.host.RuntimeConfigLoaded != nil {
 				a.host.RuntimeConfigLoaded(loaded)
@@ -410,6 +429,12 @@ func (a *Controller) ensureLocalRuntimeStarted() {
 				a.RefreshIntegrations()
 				a.RefreshProjectDirectory()
 				a.loadOnboardingDiscoveredWorkspaces()
+				return
+			}
+			if alreadyHydrated {
+				a.RefreshProjectDirectory()
+				a.RefreshIntegrations()
+				a.RefreshServiceMonitor()
 				return
 			}
 			a.Start()

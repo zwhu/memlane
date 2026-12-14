@@ -21,6 +21,9 @@ func (a *App) settingsHost() settings.Host {
 		RuntimeConfigLoaded: func(Config) {
 			a.configError = ""
 			a.overviewFirstUse = overviewFirstUseState{}
+			if !a.access.Loaded {
+				a.overviewPendingAfterRecovery = true
+			}
 			a.loadProjectVisibility()
 		},
 		RuntimeReady: a.startRuntime,

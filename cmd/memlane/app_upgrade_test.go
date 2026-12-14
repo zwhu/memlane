@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,4 +95,87 @@ func TestBuildRelaunchSpawnOptions(t *testing.T) {
 	logFile, err := daemon.OpenPrivateLog(rawOpt.LogPath)
 	require(t, err)
 	require(t, logFile.Close())
+}
+
+func TestDiskUpdateCoordinatorShowsBannerAndKeepsDaemonOnRelaunch(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "Memlane.app", "Contents", "MacOS", "Memlane")
+	require(t, os.MkdirAll(filepath.Dir(exe), 0o700))
+	require(t, os.WriteFile(exe, []byte("memlane-v1"), 0o700))
+
+	watcher := newDiskBinaryWatcher(exe, filepath.Join(dir, "runtime.json"))
+	if watcher == nil {
+		t.Fatal("expected disk watcher")
+	}
+
+	var (
+		relaunchAfterQuit atomic.Bool
+		pendingSet        int
+		quitCalls         int
+		stopServicesArg   = true
+		logs              []string
+	)
+	coord := &diskUpdateCoordinator{
+		watcher:           watcher,
+		relaunchAfterQuit: &relaunchAfterQuit,
+		setPending: func(pending bool) {
+			if pending {
+				pendingSet++
+			}
+		},
+		requestQuit: func(stopServices bool) {
+			quitCalls++
+			stopServicesArg = stopServices
+		},
+		logf: func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		},
+	}
+
+	// No change yet: neither banner nor quit.
+	coord.checkSync()
+	if pendingSet != 0 || quitCalls != 0 || relaunchAfterQuit.Load() {
+		t.Fatalf("unexpected action before change: pending=%d quit=%d relaunch=%v", pendingSet, quitCalls, relaunchAfterQuit.Load())
+	}
+
+	// Replace binary on disk: must surface banner instead of silently killing the foreground window.
+	staged := exe + ".new"
+	require(t, os.WriteFile(staged, []byte("memlane-v2"), 0o700))
+	require(t, os.Rename(staged, exe))
+	coord.checkSync()
+	coord.checkSync()
+	if pendingSet != 2 || quitCalls != 0 || relaunchAfterQuit.Load() {
+		t.Fatalf("disk update must show banner without silent quit: pending=%d quit=%d relaunch=%v", pendingSet, quitCalls, relaunchAfterQuit.Load())
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected deduplicated detection log, got %v", logs)
+	}
+
+	// User confirms relaunch: must keep background daemon alive (stopServices=false) and be idempotent.
+	coord.TriggerRelaunch()
+	coord.TriggerRelaunch()
+	if !relaunchAfterQuit.Load() || quitCalls != 1 || stopServicesArg {
+		t.Fatalf("expected idempotent relaunch with stopServices=false, got relaunch=%v quitCalls=%d stopServices=%v",
+			relaunchAfterQuit.Load(), quitCalls, stopServicesArg)
+	}
+}
+
+func TestAttachAppRuntimeLogWritesPrivateLog(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "runtime.json")
+	var stderr bytes.Buffer
+	cleanup := attachAppRuntimeLog(cfgPath, &stderr)
+	log.Printf("app-runtime-log-smoke-marker")
+	cleanup()
+
+	logPath := appLogPath(cfgPath)
+	info, err := os.Stat(logPath)
+	require(t, err)
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions for %s, got %o", logPath, info.Mode().Perm())
+	}
+	data, err := os.ReadFile(logPath)
+	require(t, err)
+	if !strings.Contains(string(data), "app-runtime-log-smoke-marker") || !strings.Contains(stderr.String(), "app-runtime-log-smoke-marker") {
+		t.Fatalf("expected marker in both app.log and stderr, file=%q stderr=%q", string(data), stderr.String())
+	}
 }

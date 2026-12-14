@@ -627,3 +627,35 @@ func TestOnWindowFocusDebouncesAsyncIntegrationRefresh(t *testing.T) {
 	require(t, a.settingsController.IntegrationState().Request == 2, "focus at the debounce boundary did not refresh")
 	waitRequest()
 }
+
+func TestColdStartLoadingStateHidesTransientEmptyAndShowsStartingBanner(t *testing.T) {
+	dirRelease := make(chan struct{})
+	defer close(dirRelease)
+	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/projects":
+			<-dirRelease
+			_ = json.NewEncoder(w).Encode(AccessDirectory{
+				Revision: 1, Projects: []AccessProject{{ID: "p", Name: "Memlane", Dataset: "ds", Status: "verified"}},
+			})
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	a := New(Config{ServiceURL: coldStartTestURL, ProjectControl: &ProjectControlConfig{
+		URL: coldStartTestURL, ManagementTokenFile: p1TestTokenFile(t),
+	}}, nil)
+	a.Client.HTTP = &http.Client{Transport: transport}
+	defer a.cancelOverviewRequests()
+	defer a.cancelAndResetPanes()
+	updates := make(chan func(), 32)
+	a.Update = func(fn func()) { updates <- fn }
+
+	a.Start()
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+	requiref(t, tt.HasText("正在读取记忆"), "expected loading skeleton while directory is loading, texts=%v", tt.Texts())
+	requiref(t, !tt.HasText("记忆尚未载入") && !tt.HasText("记忆读取失败") && !tt.HasText("暂无记忆"),
+		"must not masquerade initial loading as empty or error, texts=%v", tt.Texts())
+}

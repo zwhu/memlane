@@ -218,6 +218,13 @@ func (a *Controller) RefreshProjectDirectory() {
 			if IsControlAuthDenied(err) || ReadingUnavailable(err) {
 				a.invalidateReading("")
 			}
+			// Cold start against a stopped local daemon must not wait for the
+			// deferred startup fallback timer before inspecting and starting it.
+			if !a.access.Loaded && !IsControlAuthDenied(err) &&
+				a.config.FirstInstall != nil && a.config.ConfigFile != "" &&
+				!a.environment.OwnerStatusChecked && !a.environment.Loading && !a.environment.Busy {
+				a.InspectOwnerRuntimeStatusAsync()
+			}
 			return
 		}
 		a.access.DirectoryError = ""

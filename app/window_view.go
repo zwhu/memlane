@@ -57,7 +57,10 @@ func (a *App) viewContent(c *ui.Context) {
 	}
 	if !a.windowHidden && a.page == "总览" && a.Update != nil {
 		if a.Config.ProjectControl != nil && !a.access.Loaded {
-			if a.access.DirectoryError != "" {
+			if a.access.Loading || a.settingsController.LocalRuntimeStarting() {
+				a.overviewState.Loading, a.overviewState.ActivityLoading = true, true
+				a.overviewState.Error, a.overviewState.ActivityError = "", ""
+			} else if a.access.DirectoryError != "" {
 				a.overviewState.Loading, a.overviewState.ActivityLoading = false, false
 				a.overviewState.Error = a.access.DirectoryError
 			}
@@ -86,6 +89,7 @@ func (a *App) mainShell(c *ui.Context) {
 					return
 				}
 				a.externalStoreStoppedBanner(c)
+				a.localRuntimeStartingBanner(c)
 				a.serviceDualStateBanner(c)
 				a.diskUpdateBanner(c)
 				switch a.page {
