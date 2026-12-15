@@ -146,3 +146,54 @@ func TestProjectRelativeReadPathResolvesGitWorktree(t *testing.T) {
 		t.Fatalf("worktree path projection = (%q, %v), want (docs/guide.md, true)", got, ok)
 	}
 }
+
+func TestProjectRelativeReadPathForSessionDeletedAntigravityWorktree(t *testing.T) {
+	mainRepo := filepath.Join(t.TempDir(), "memlane")
+	if err := os.MkdirAll(filepath.Join(mainRepo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "AGENTS.md"), []byte("# agents\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aliases := CanonicalProjectAliases([]string{mainRepo})
+
+	// Deleted worktree matching session UUID across all 4 Antigravity prefixes.
+	wtFile := "/Users/dev/.gemini/antigravity/worktrees/4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6/swarm-worker-1/docs/deleted_legacy.md"
+	for _, sid := range []string{
+		"4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+		"antigravity-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+		"antigravity_4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+		"agy-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+		"agy_4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+	} {
+		got, ok := ProjectRelativeReadPathForSession(wtFile, "", aliases, sid)
+		if !ok || got != "docs/deleted_legacy.md" {
+			t.Fatalf("sid=%q matching conv-uuid worktree = (%q, %v), want (docs/deleted_legacy.md, true)", sid, got, ok)
+		}
+	}
+
+	// Relative path with deleted worktree cwd matching session UUID.
+	wtCWD := "/Users/dev/.gemini/antigravity/worktrees/4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6/swarm-worker-1"
+	got, ok := ProjectRelativeReadPathForSession("AGENTS.md", wtCWD, aliases, "4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6")
+	if !ok || got != "AGENTS.md" {
+		t.Fatalf("relative path in matching deleted worktree = (%q, %v), want (AGENTS.md, true)", got, ok)
+	}
+
+	// Cross-session deleted worktree MUST be rejected even when AGENTS.md exists in mainRepo!
+	if rel, ok := ProjectRelativeReadPathForSession("AGENTS.md", wtCWD, aliases, "other-session"); ok {
+		t.Fatalf("expected cross-session deleted worktree AGENTS.md rejected, got (%q, true)", rel)
+	}
+	if rel, ok := ProjectRelativeReadPathForSession(wtFile, "", aliases); ok {
+		t.Fatalf("expected deleted worktree with empty sessionIDs rejected, got (%q, true)", rel)
+	}
+
+	// Sensitive path inside deleted worktree MUST still be rejected.
+	if rel, ok := ProjectRelativeReadPathForSession(wtCWD+"/.env.local", "", aliases, "antigravity-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6"); ok {
+		t.Fatalf("expected sensitive path in worktree to be rejected, got %q", rel)
+	}
+
+	// Unrelated conv-uuid + non-existent file rejected when sessionIDs provided.
+	if rel, ok := ProjectRelativeReadPathForSession("/Users/dev/.gemini/antigravity/worktrees/other-uuid/slug/nonexistent.md", "", aliases, "antigravity-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6"); ok {
+		t.Fatalf("expected unrelated worktree non-existent file to be rejected, got %q", rel)
+	}
+}

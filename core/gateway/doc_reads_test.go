@@ -144,7 +144,7 @@ func TestLiveTurnReadsDocReadsAPIFilterAndArchiveErase(t *testing.T) {
 	// - "docs/architecture/boundaries.md" (exists_on_disk=true, late_or_post_error_turn_count=1)
 	// - "CONTEXT.md" (exists_on_disk=false, root_session_count=1)
 	// - "docs/architecture/unread.md" (exists_on_disk=true, root_session_count=0)
-	// - "docs/process/scratch.md" excluded!
+	// - "docs/process/scratch.md" is no longer hardcoded-excluded (CE-10 universal discovery)
 	docRespRaw := manageJSON[map[string]any](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads", "", http.StatusOK)
 	rawItems, _ := json.Marshal(docRespRaw["items"])
 	var items []docReadItem
@@ -153,8 +153,8 @@ func TestLiveTurnReadsDocReadsAPIFilterAndArchiveErase(t *testing.T) {
 	for _, it := range items {
 		byPath[it.Path] = it
 	}
-	if _, leaked := byPath["docs/process/scratch.md"]; leaked {
-		t.Fatal("docs/process/scratch.md must be excluded from doc-reads")
+	if scratchItem, ok := byPath["docs/process/scratch.md"]; !ok || !scratchItem.ExistsOnDisk {
+		t.Fatalf("expected docs/process/scratch.md discovered under universal CE-10 rules, got ok=%v item=%+v", ok, scratchItem)
 	}
 	if agentsItem, ok := byPath["AGENTS.md"]; !ok || !agentsItem.ExistsOnDisk || agentsItem.RootSessionCount != 1 || agentsItem.EarlyTurnCount != 1 || agentsItem.LateOrPostErrorTurnCount != 0 {
 		t.Fatalf("unexpected AGENTS.md item: %+v (all=%+v)", agentsItem, items)
@@ -190,23 +190,26 @@ func TestLiveTurnReadsDocReadsAPIFilterAndArchiveErase(t *testing.T) {
 }
 
 func TestDocReadsManagerSingleflightAndNonGitWalk(t *testing.T) {
-	// 1. Non-Git bounded walk skips docs/process and symlinks.
+	// 1. Non-Git bounded walk skips hard-excluded dirs (.git, node_modules) and symlinks,
+	// while keeping ordinary docs (no hardcoded docs/process exclusion).
 	dir := t.TempDir()
 	must(t, os.MkdirAll(filepath.Join(dir, "docs", "process"), 0o755))
 	must(t, os.MkdirAll(filepath.Join(dir, "node_modules", "pkg"), 0o755))
+	must(t, os.MkdirAll(filepath.Join(dir, ".git"), 0o755))
 	must(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("# hi\n"), 0o644))
 	must(t, os.WriteFile(filepath.Join(dir, "docs", "process", "draft.md"), []byte("# draft\n"), 0o644))
 	must(t, os.WriteFile(filepath.Join(dir, "node_modules", "pkg", "README.md"), []byte("# dep\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(dir, ".git", "notes.md"), []byte("# git\n"), 0o644))
 	must(t, os.Symlink(filepath.Join(dir, "README.md"), filepath.Join(dir, "LINK.md")))
 
 	canon, onDisk, truncated := enumerateProjectDocs(t.Context(), dir)
 	if truncated {
 		t.Fatal("unexpected truncation on small directory")
 	}
-	if !onDisk["README.md"] || canon["readme.md"] != "README.md" {
-		t.Fatalf("expected README.md, got onDisk=%v canon=%v", onDisk, canon)
+	if !onDisk["README.md"] || canon["readme.md"] != "README.md" || !onDisk["docs/process/draft.md"] {
+		t.Fatalf("expected README.md and docs/process/draft.md, got onDisk=%v canon=%v", onDisk, canon)
 	}
-	if onDisk["docs/process/draft.md"] || onDisk["node_modules/pkg/README.md"] || onDisk["LINK.md"] {
+	if onDisk["node_modules/pkg/README.md"] || onDisk[".git/notes.md"] || onDisk["LINK.md"] {
 		t.Fatalf("unexpected excluded/symlink file in onDisk=%v", onDisk)
 	}
 
@@ -547,8 +550,8 @@ func TestDocReads91DayBucketsSessionsEndpointAndRecallsRecorded(t *testing.T) {
 		t.Fatalf("paginated post-upgrade session_recalls_recorded = %v, want true", histNewPage["session_recalls_recorded"])
 	}
 
-	// 4. Verify /doc-reads/sessions rejects non-doc / docs/process / sensitive paths with 400.
-	for _, badPath := range []string{"docs/process/draft.md", "core/gateway/doc_reads.go", ".env", "../secret.md"} {
+	// 4. Verify /doc-reads/sessions rejects non-doc / .git / sensitive paths with 400.
+	for _, badPath := range []string{".git/notes.md", "core/gateway/doc_reads.go", ".env", "../secret.md"} {
 		manage(t, s, http.MethodGet, "/api/projects/p-doc/doc-reads/sessions?path="+badPath, "", http.StatusBadRequest)
 	}
 
@@ -616,7 +619,7 @@ func TestDocReadsProjectDocsCancelledContextNoCachePoison(t *testing.T) {
 	// 1. Call projectDocs with an already-cancelled context (simulating a cancelled L2 request).
 	cancelledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, _, _ = s.docReads.projectDocs(cancelledCtx, "ds-doc", []string{repoDir})
+	_ = s.docReads.projectDocs(cancelledCtx, "ds-doc", []string{repoDir})
 
 	// 2. Subsequent normal L1 /doc-reads must NOT see a poisoned empty/truncated disk cache.
 	resp := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads", "", http.StatusOK)
@@ -632,4 +635,251 @@ func TestDocReadsProjectDocsCancelledContextNoCachePoison(t *testing.T) {
 			t.Fatalf("expected %s exists_on_disk=true after cancelled ctx, got ok=%v item=%+v", want, ok, it)
 		}
 	}
+}
+
+func TestDocReadsThreeTierGitIgnoreDirsSummaryAndRefresh(t *testing.T) {
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+
+	// Create tracked, agent-rule ignored, normal ignored, and nested-git files.
+	must(t, os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte(".trae/\nCLAUDE.local.md\nignored-notes/\nnested-repo/\n"), 0o644))
+	must(t, os.MkdirAll(filepath.Join(repoDir, "docs", "sub"), 0o755))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "a.md"), []byte("# a\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "b.md"), []byte("# b\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "sub", "c.md"), []byte("# c\n"), 0o644))
+	must(t, os.MkdirAll(filepath.Join(repoDir, ".trae", "rules"), 0o755))
+	must(t, os.WriteFile(filepath.Join(repoDir, ".trae", "rules", "coding.md"), []byte("# rule\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "CLAUDE.local.md"), []byte("# local claude\n"), 0o644))
+	must(t, os.MkdirAll(filepath.Join(repoDir, "ignored-notes"), 0o755))
+	must(t, os.WriteFile(filepath.Join(repoDir, "ignored-notes", "hit.md"), []byte("# hit\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "ignored-notes", "sibling.md"), []byte("# sib\n"), 0o644))
+	must(t, os.MkdirAll(filepath.Join(repoDir, "nested-repo", ".git"), 0o755))
+	must(t, os.WriteFile(filepath.Join(repoDir, "nested-repo", "README.md"), []byte("# nested\n"), 0o644))
+	runGit("add", ".gitignore", "docs/a.md", "docs/b.md", "docs/sub/c.md")
+	runGit("commit", "-m", "init")
+
+	s, store := seedDocReadsTestEnv(t, repoDir)
+	ctx := t.Context()
+	nowUTC := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	s.docReads.now = func() time.Time { return nowUTC }
+
+	// Step 1: Before any reads, agent-rule ignored docs (.trae/rules/coding.md, CLAUDE.local.md)
+	// MUST be discovered with git_ignored=true; normal ignored dir (ignored-notes/) MUST NOT
+	// be scanned yet; nested-repo/ MUST be skipped.
+	resp0 := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads?tz_offset_min=0", "", http.StatusOK)
+	byPath0 := make(map[string]docReadItem, len(resp0.Items))
+	for _, it := range resp0.Items {
+		byPath0[it.Path] = it
+	}
+	if it, ok := byPath0[".trae/rules/coding.md"]; !ok || !it.ExistsOnDisk || !it.GitIgnored {
+		t.Fatalf("expected .trae/rules/coding.md discovered with git_ignored=true, got ok=%v item=%+v", ok, it)
+	}
+	if it, ok := byPath0["CLAUDE.local.md"]; !ok || !it.ExistsOnDisk || !it.GitIgnored {
+		t.Fatalf("expected CLAUDE.local.md discovered with git_ignored=true, got ok=%v item=%+v", ok, it)
+	}
+	if _, leaked := byPath0["ignored-notes/hit.md"]; leaked {
+		t.Fatalf("ignored-notes/hit.md must not be scanned when 0 reads exist")
+	}
+	if _, leaked := byPath0["nested-repo/README.md"]; leaked {
+		t.Fatalf("nested-repo/README.md must be excluded (nested .git)")
+	}
+	if !slices.Contains(resp0.IgnoredRoots, "ignored-notes") {
+		t.Fatalf("expected ignored_roots to contain ignored-notes, got %v", resp0.IgnoredRoots)
+	}
+
+	// Step 2: Seed a single session reading docs/a.md, docs/b.md, docs/sub/c.md, AND ignored-notes/hit.md today.
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		nowStr := nowUTC.Format(time.RFC3339)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO messages(
+			entry_id,capture_key,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,
+			kind,delivery_purpose,archive_state,auxiliary_kind,capture_phase,extract_phase,session_end_phase,
+			extract_result_unknown,extract_batch_id,extract_attempt_id,extract_ready_at,
+			payload_json,meta_json,event_at,updated_at
+		) VALUES('e-t1','ck-t1','ck-t1','ds-doc','p-doc','sess-multi','ag-1','u-1',
+			'capture_qa','archive_only','available','','saved','not_required','',0,'','','',
+			'{"content":{"question":"read docs","answer":"done"}}',
+			'{"read_paths":["docs/a.md","docs/b.md","docs/sub/c.md","ignored-notes/hit.md"]}',?,?)`, nowStr, nowStr); err != nil {
+			return err
+		}
+		return domain.RecomputeSessionSummaryTx(ctx, tx, "ds-doc", "sess-multi")
+	}))
+	s.BumpDocReadsGen("ds-doc")
+
+	resp1 := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads?tz_offset_min=0", "", http.StatusOK)
+	byPath1 := make(map[string]docReadItem, len(resp1.Items))
+	for _, it := range resp1.Items {
+		byPath1[it.Path] = it
+	}
+	// Once ignored-notes/hit.md is read, both hit.md (read=1) and sibling.md (bounded discovery) appear with git_ignored=true.
+	if it, ok := byPath1["ignored-notes/hit.md"]; !ok || !it.ExistsOnDisk || !it.GitIgnored || it.RootSessionCount != 1 {
+		t.Fatalf("unexpected ignored-notes/hit.md: ok=%v item=%+v", ok, it)
+	}
+	if it, ok := byPath1["ignored-notes/sibling.md"]; !ok || !it.ExistsOnDisk || !it.GitIgnored || it.RootSessionCount != 0 {
+		t.Fatalf("unexpected ignored-notes/sibling.md: ok=%v item=%+v", ok, it)
+	}
+	// Verify dirs[] deduplicated session counts: same session read 3 files under docs/, so docs count MUST be 1 (not 3).
+	dirByPath := make(map[string]docReadDirSummary, len(resp1.Dirs))
+	for _, d := range resp1.Dirs {
+		dirByPath[d.Path] = d
+	}
+	docsDir, ok := dirByPath["docs"]
+	if !ok {
+		t.Fatalf("expected docs in dirs[], got %+v", resp1.Dirs)
+	}
+	if docsDir.RootSessionCount != 1 || docsDir.Sessions30d != 1 || docsDir.Sessions90d != 1 || len(docsDir.DailySessions) != 91 || docsDir.DailySessions[90] != 1 {
+		t.Fatalf("expected deduplicated docs dir summary count=1, got %+v", docsDir)
+	}
+	if docsDir.GitIgnored {
+		t.Fatalf("expected docs dir git_ignored=false, got true")
+	}
+	if subDir, ok := dirByPath["docs/sub"]; !ok || subDir.RootSessionCount != 1 || subDir.Sessions30d != 1 {
+		t.Fatalf("expected docs/sub dir summary count=1, got ok=%v dir=%+v", ok, subDir)
+	}
+	if igDir, ok := dirByPath["ignored-notes"]; !ok || !igDir.GitIgnored || igDir.RootSessionCount != 1 {
+		t.Fatalf("expected ignored-notes dir summary git_ignored=true count=1, got ok=%v dir=%+v", ok, igDir)
+	}
+
+	// Step 3: Add a new doc on disk within the 30s TTL; normal GET returns cached result,
+	// while ?refresh=1 calls BumpDocReadsGen and immediately returns the newly added file.
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "brand_new.md"), []byte("# new\n"), 0o644))
+	cachedResp := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads?tz_offset_min=0", "", http.StatusOK)
+	for _, it := range cachedResp.Items {
+		if it.Path == "docs/brand_new.md" {
+			t.Fatalf("expected cached response within TTL not to contain docs/brand_new.md yet")
+		}
+	}
+	refreshedResp := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads?tz_offset_min=0&refresh=1", "", http.StatusOK)
+	foundNew := false
+	for _, it := range refreshedResp.Items {
+		if it.Path == "docs/brand_new.md" && it.ExistsOnDisk {
+			foundNew = true
+			break
+		}
+	}
+	if !foundNew {
+		t.Fatalf("expected ?refresh=1 to discover docs/brand_new.md immediately, got %+v", refreshedResp.Items)
+	}
+}
+
+func TestDocReadsDirRootKeyDedupAndGitIgnoreAncestorFolding(t *testing.T) {
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+
+	// Pattern: docs/process/* + !docs/process/README.md + .DS_Store;
+	// node_modules is intentionally NOT in .gitignore to verify Tier-1 hard exclusion on --others!
+	must(t, os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("docs/process/*\n!docs/process/README.md\n.DS_Store\n"), 0o644))
+	must(t, os.MkdirAll(filepath.Join(repoDir, "docs", "process", "2026-12-15-foo"), 0o755))
+	must(t, os.MkdirAll(filepath.Join(repoDir, "docs", "process", "2026-12-15-bar"), 0o755))
+	must(t, os.MkdirAll(filepath.Join(repoDir, "node_modules", "pkg"), 0o755))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "a.md"), []byte("# a\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "b.md"), []byte("# b\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "c.md"), []byte("# c\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "process", "README.md"), []byte("# readme\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "process", "2026-12-15-foo", "plan.md"), []byte("# plan\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "process", "2026-12-15-bar", "other.md"), []byte("# other\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, ".DS_Store"), []byte("junk"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "node_modules", "pkg", "README.md"), []byte("# dep\n"), 0o644))
+	runGit("add", ".gitignore", "docs/a.md", "docs/b.md", "docs/c.md", "docs/process/README.md")
+	runGit("commit", "-m", "init")
+
+	s, store := seedDocReadsTestEnv(t, repoDir)
+	ctx := t.Context()
+	nowUTC := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	s.docReads.now = func() time.Time { return nowUTC }
+	nowStr := nowUTC.Format(time.RFC3339)
+
+	// Seed 1 parent session + 2 active subagent sessions reading docs/a.md, docs/b.md, docs/c.md today,
+	// plus reading docs/process/2026-12-15-foo/plan.md AND historical .worktrees/x/AGENTS.md.
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		seedSess := func(sid, parentSID, rootSID string, isTop int, readPathsJSON string) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO messages(
+				entry_id,capture_key,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,
+				kind,delivery_purpose,archive_state,auxiliary_kind,capture_phase,extract_phase,session_end_phase,
+				extract_result_unknown,extract_batch_id,extract_attempt_id,extract_ready_at,
+				payload_json,meta_json,event_at,updated_at
+			) VALUES(?,?,?,'ds-doc','p-doc',?,'ag-1','u-1',
+				'capture_qa','archive_only','available','','saved','not_required','',0,'','','',
+				'{"content":{"question":"q","answer":"a"}}',?,?,?)`,
+				"e-"+sid, "ck-"+sid, "ck-"+sid, sid, readPathsJSON, nowStr, nowStr); err != nil {
+				return err
+			}
+			if err := domain.RecomputeSessionSummaryTx(ctx, tx, "ds-doc", sid); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx,
+				`UPDATE sessions SET parent_session_id=?, root_session_id=?, is_top_level=? WHERE dataset_id='ds-doc' AND session_id=?`,
+				parentSID, rootSID, isTop, sid)
+			return err
+		}
+		if err := seedSess("root-1", "", "root-1", 1, `{"read_paths":["docs/a.md","docs/process/2026-12-15-foo/plan.md",".worktrees/x/AGENTS.md"]}`); err != nil {
+			return err
+		}
+		if err := seedSess("sub-1", "root-1", "root-1", 0, `{"read_paths":["docs/b.md"]}`); err != nil {
+			return err
+		}
+		return seedSess("sub-2", "root-1", "root-1", 0, `{"read_paths":["docs/c.md"]}`)
+	}))
+
+	resp := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads?tz_offset_min=0", "", http.StatusOK)
+
+	// 1. Verify [P1-1]: dirs["docs"] deduplicates parent + 2 subagents by rootKey -> all counts == 1.
+	dirByPath := make(map[string]docReadDirSummary, len(resp.Dirs))
+	for _, d := range resp.Dirs {
+		dirByPath[d.Path] = d
+	}
+	docsDir, ok := dirByPath["docs"]
+	if !ok {
+		t.Fatalf("expected docs in dirs[], got %+v", resp.Dirs)
+	}
+	if docsDir.RootSessionCount != 1 || docsDir.Sessions30d != 1 || docsDir.Sessions90d != 1 || docsDir.DailySessions[90] != 1 {
+		t.Fatalf("expected dirs[docs] deduplicated by rootKey == 1, got %+v", docsDir)
+	}
+
+	// 2. Verify [P1-2A]: docs/process/* + !docs/process/README.md folds to ignoredRoot "docs/process",
+	// discovers sibling 2026-12-15-bar/other.md, marks dirs["docs/process"].GitIgnored=true,
+	// keeps tracked README.md GitIgnored=false, and excludes .DS_Store from ignored_roots.
+	if !slices.Contains(resp.IgnoredRoots, "docs/process") {
+		t.Fatalf("expected ignored_roots to contain folded docs/process, got %v", resp.IgnoredRoots)
+	}
+	if slices.Contains(resp.IgnoredRoots, ".DS_Store") {
+		t.Fatalf("ignored_roots must not contain non-doc .DS_Store, got %v", resp.IgnoredRoots)
+	}
+	if procDir, ok := dirByPath["docs/process"]; !ok || !procDir.GitIgnored {
+		t.Fatalf("expected dirs[docs/process].GitIgnored=true, got ok=%v dir=%+v", ok, procDir)
+	}
+	byPath := make(map[string]docReadItem, len(resp.Items))
+	for _, it := range resp.Items {
+		byPath[it.Path] = it
+	}
+	if readme, ok := byPath["docs/process/README.md"]; !ok || !readme.ExistsOnDisk || readme.GitIgnored {
+		t.Fatalf("expected tracked docs/process/README.md GitIgnored=false, got ok=%v item=%+v", ok, readme)
+	}
+	if other, ok := byPath["docs/process/2026-12-15-bar/other.md"]; !ok || !other.ExistsOnDisk || !other.GitIgnored {
+		t.Fatalf("expected sibling ignored doc docs/process/2026-12-15-bar/other.md discovered with GitIgnored=true, got ok=%v item=%+v", ok, other)
+	}
+
+	// 3. Verify [P1-2B]: untracked node_modules and historical .worktrees are hard-excluded in L1 and L2.
+	if _, leaked := byPath["node_modules/pkg/README.md"]; leaked {
+		t.Fatal("untracked node_modules/pkg/README.md must be hard-excluded")
+	}
+	if _, leaked := byPath[".worktrees/x/AGENTS.md"]; leaked {
+		t.Fatal("historical .worktrees/x/AGENTS.md must be hard-excluded")
+	}
+	manage(t, s, http.MethodGet, "/api/projects/p-doc/doc-reads/sessions?path=.worktrees/x/AGENTS.md", "", http.StatusBadRequest)
 }
