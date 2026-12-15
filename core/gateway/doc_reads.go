@@ -153,6 +153,9 @@ func (m *docReadsManager) bump(datasetID string) {
 }
 
 func (m *docReadsManager) projectDocs(ctx context.Context, datasetID string, aliases []string) (map[string]string, map[string]bool, bool) {
+	if ctx.Err() != nil {
+		return map[string]string{}, map[string]bool{}, false
+	}
 	now := m.clock()
 	m.mu.Lock()
 	curGen := m.gens[datasetID]
@@ -163,9 +166,11 @@ func (m *docReadsManager) projectDocs(ctx context.Context, datasetID string, ali
 	}
 	m.mu.Unlock()
 
-	canon, onDisk, trunc := enumerateProjectDocsForAliases(ctx, aliases)
+	enumCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), docReadsFlightTimeout)
+	defer cancel()
+	canon, onDisk, trunc := enumerateProjectDocsForAliases(enumCtx, aliases)
 	m.mu.Lock()
-	if m.gens[datasetID] == curGen {
+	if enumCtx.Err() == nil && m.gens[datasetID] == curGen {
 		if m.diskDocs == nil {
 			m.diskDocs = make(map[string]cachedProjectDocsEntry)
 		}
