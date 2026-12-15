@@ -1062,9 +1062,9 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 							if isZero {
 								nameColor, nameWeight = tok.Text2, 400
 							}
-							lineBudget := max(22, 36-r.Depth*2)
+							lineBudget := max(18, 30-r.Depth*2)
 							if n.Item != nil && !n.Item.ExistsOnDisk {
-								lineBudget = max(16, lineBudget-7)
+								lineBudget = max(14, lineBudget-7)
 							}
 							nameDisplay := n.Name
 							preDisplay := ""
@@ -1072,16 +1072,20 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 								nameDisplay = middleEllipsisPath(n.Name, lineBudget)
 							} else {
 								if len([]rune(n.Name)) > lineBudget-10 {
-									nameDisplay = middleEllipsisPath(n.Name, max(14, lineBudget-10))
+									nameDisplay = middleEllipsisPath(n.Name, max(12, lineBudget-10))
 								}
 								preBudget := max(10, lineBudget-len([]rune(nameDisplay)))
 								preDisplay = fitPrefixSegments(n.Pre, preBudget)
 							}
+							nameShrink := float32(1)
+							if len([]rune(nameDisplay)) <= 16 {
+								nameShrink = 0
+							}
 							ui.Row(c).Grow(1).MinWidth(0).Clip().FillHeight().Padding(0, 0, 0, indent+18).AlignItems(ui.Center).Gap(0).Tooltip(filePath).Children(func() {
 								if preDisplay != "" {
-									ui.Text(c, preDisplay).Font(fontMono).FontSize(12.5).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(20).MinWidth(0)
+									ui.Text(c, preDisplay).Font(fontMono).FontSize(12.5).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(1).MinWidth(0)
 								}
-								ui.Text(c, nameDisplay).Font(fontMono).FontSize(12.5).FontWeight(nameWeight).TextColor(nameColor).SingleLine().Shrink(1).MinWidth(0)
+								ui.Text(c, nameDisplay).Font(fontMono).FontSize(12.5).FontWeight(nameWeight).TextColor(nameColor).SingleLine().Shrink(nameShrink).MinWidth(0)
 								if n.Item != nil && !n.Item.ExistsOnDisk {
 									ui.Text(c, " · 已不在仓库").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text4).SingleLine().Shrink(0)
 								}

@@ -722,8 +722,20 @@ func TestDocReadsL1LongFilenameNoOverlapAndCountRightAligned(t *testing.T) {
 	if tt.HasText("…/") {
 		t.Fatalf("expanded .agents/skills/ rendered anonymous '…/' prefix; texts=%v", tt.Texts())
 	}
-	if !tt.HasText("verify-continuous-scenarios/") && !tt.HasText("verify-") {
-		t.Fatalf("expanded .agents/skills/ lost verify-continuous-scenarios prefix; texts=%v", tt.Texts())
+	foundVerifyPrefix, foundExactSkill := false, false
+	for _, txt := range tt.Texts() {
+		if strings.HasPrefix(txt, "verify-") && strings.HasSuffix(txt, "/") {
+			foundVerifyPrefix = true
+		}
+		if txt == "SKILL.md" {
+			foundExactSkill = true
+		}
+	}
+	if !foundVerifyPrefix {
+		t.Fatalf("expanded .agents/skills/ lost verify-* trailing '/' prefix; texts=%v", tt.Texts())
+	}
+	if !foundExactSkill {
+		t.Fatalf("expanded .agents/skills/ truncated SKILL.md filename; texts=%v", tt.Texts())
 	}
 	// Check that no rendered text in the long filename row intrudes into the heatmap strip (starts at 11-16 tick X).
 	tickRect, ok := tt.Find("11-16")
