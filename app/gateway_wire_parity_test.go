@@ -5950,30 +5950,27 @@ func TestGatewayWireParityStep2DocReadsAndSessionReadPaths(t *testing.T) {
 	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
 	check(err)
 
-	// 1. Wait for H1 startup backfill to complete and verify docs/removed.md appears in doc-reads with exists_on_disk=false.
-	var docResp api.ProjectDocReadsResponse
-	for range 40 {
-		docResp, err = apiClient.ProjectDocReads(ctx, projectID, 0)
-		check(err)
-		foundRemoved := false
-		for _, it := range docResp.Items {
-			if it.Path == "docs/removed.md" && !it.ExistsOnDisk {
-				foundRemoved = true
-			}
-		}
-		if foundRemoved {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	// 1. Verify lazy H1 backfill on real gateway.NewServer surfaces docs/removed.md (exists_on_disk=false, 91-day buckets)
+	// and docs/unread.md (exists_on_disk=true, 0 reads).
+	docResp, err := apiClient.ProjectDocReads(ctx, projectID, 0)
+	check(err)
+	if docResp.TodayDate == "" || docResp.ActiveSessions30d < 1 || docResp.ActiveSessions90d < 1 {
+		t.Fatalf("V3 doc-reads missing today_date or active_sessions counts: %+v", docResp)
 	}
-	foundRemoved := false
+	foundRemoved, foundUnread := false, false
 	for _, it := range docResp.Items {
-		if it.Path == "docs/removed.md" && !it.ExistsOnDisk {
+		if len(it.DailySessions) != 91 {
+			t.Fatalf("doc-reads item %q daily_sessions len=%d, want 91", it.Path, len(it.DailySessions))
+		}
+		if it.Path == "docs/removed.md" && !it.ExistsOnDisk && it.Sessions30d == 1 && it.Sessions90d == 1 {
 			foundRemoved = true
 		}
+		if it.Path == "docs/unread.md" && it.ExistsOnDisk && it.Sessions30d == 0 {
+			foundUnread = true
+		}
 	}
-	if !foundRemoved {
-		t.Fatalf("H1 startup backfill did not surface docs/removed.md in doc-reads: %+v", docResp.Items)
+	if !foundRemoved || !foundUnread {
+		t.Fatalf("V3 doc-reads missing removed/unread items: removed=%v unread=%v items=%+v", foundRemoved, foundUnread, docResp.Items)
 	}
 
 	// 2. Realtime /ingest: read AGENTS.md -> failed command -> post-error read docs/guide.md -> capture_qa.
@@ -5995,6 +5992,46 @@ func TestGatewayWireParityStep2DocReadsAndSessionReadPaths(t *testing.T) {
 	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-live-1","kind":"capture_trace","content":{"origin_function":"run_command","status":"error","method_params":{"command":"go test ./..."}}}`, projectID))
 	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-live-1","kind":"capture_trace","content":{"origin_function":"read_file","status":"success","method_params":{"path":%q}}}`, projectID, filepath.Join(repoDir, "docs", "guide.md")))
 	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-live-1","kind":"capture_qa","message_id":"live-qa-1","content":{"question":"核对实时文档读取","answer":"已完成核对"}}`, projectID))
+
+	// 2b. Direct real-gateway wire parity for L2 /doc-reads/sessions (day filter + non-doc .go 400 rejection)
+	// and session_recalls_recorded (legacy pre-feature=false vs live post-feature=true).
+	todayUTC := time.Now().UTC().Format(time.DateOnly)
+	sessResp, err := apiClient.ProjectDocReadSessions(ctx, projectID, api.ProjectDocReadSessionsOptions{
+		Path:        "AGENTS.md",
+		From:        todayUTC,
+		To:          todayUTC,
+		TZOffsetMin: 0,
+		Limit:       30,
+	})
+	check(err)
+	if sessResp.Total != 1 || len(sessResp.Items) != 1 || sessResp.Items[0].SessionID != "sess-live-1" || len(sessResp.Items[0].ReadTurns) != 1 || sessResp.Items[0].ReadTurns[0] != 1 {
+		t.Fatalf("real gateway /doc-reads/sessions day filter mismatch: %+v", sessResp)
+	}
+	_, nonDocErr := apiClient.ProjectDocReadSessions(ctx, projectID, api.ProjectDocReadSessionsOptions{
+		Path:        "main.go",
+		TZOffsetMin: 0,
+	})
+	var nonDocAPIErr *api.APIError
+	if !errors.As(nonDocErr, &nonDocAPIErr) || nonDocAPIErr.Status != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for non-doc path main.go, got err=%v", nonDocErr)
+	}
+	// Seed session_recall_tracking_started_at between legacy baseTime (2026-12-14) and live now, then verify both sessions.
+	_, err = store.Writer().ExecContext(ctx, `
+		INSERT INTO ops_records (id, kind, scope_id, subject_id, status, payload_json, created_at, updated_at)
+		VALUES ('app:feature:session_recall_tracking_started_at', 'app_config', '', '', 'active', ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json`,
+		`{"started_at":"2026-12-15T00:00:00Z"}`, "2026-12-15T00:00:00Z", "2026-12-15T00:00:00Z")
+	check(err)
+	legacyHist, err := apiClient.RawSessionHistory(ctx, api.SessionHistoryOptions{DatasetID: datasetID, SessionID: "sess-legacy-h1", UserID: userID, AgentID: agentID})
+	check(err)
+	if legacyHist.SessionRecallsRecorded {
+		t.Fatalf("expected pre-feature sess-legacy-h1 to decode session_recalls_recorded=false")
+	}
+	liveHist, err := apiClient.RawSessionHistory(ctx, api.SessionHistoryOptions{DatasetID: datasetID, SessionID: "sess-live-1", UserID: userID, AgentID: agentID})
+	check(err)
+	if !liveHist.SessionRecallsRecorded {
+		t.Fatalf("expected post-feature sess-live-1 to decode session_recalls_recorded=true")
+	}
 
 	// Import Pi history first, then downgrade its watermark read_paths_ver to 0 (and clear its read_paths)
 	// to simulate a legacy watermark needing on-demand enrich_read_paths.

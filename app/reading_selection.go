@@ -36,7 +36,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	sameSelected := s.Selected != nil && s.Selected.Key() == i.Key() && matchesSessionItem(*s.Selected, i)
 	keepSessionTab := !human && sameSelected && i.Session != nil
 	if !keepSessionTab {
-		s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = nil, false, false, 0
+		s.SourcePage, s.HighlightReadPath, s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = nil, "", false, false, 0
 	}
 	s.SubagentParent, s.SubagentParentPage, s.History, s.SourceReturn, s.Error = nil, nil, nil, nil, ""
 	if !keepSessionTab {

@@ -230,7 +230,7 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 
 	// Drill down L2 -> L3 by clicking session row.
 	clickProjectUI(t, tt, "核对模块边界约束")
-	drainReading(t, updates, func() bool { return !st.L3Loading && st.L3SessionPage != nil })
+	drainReading(t, updates, func() bool { return !st.L3Loading && st.L3Pane.SourcePage != nil })
 	tt.Frame()
 	if st.Level != 3 || st.L3Pane.HighlightReadPath != "core/AGENTS.md" {
 		t.Fatalf("expected L3 with HighlightReadPath=core/AGENTS.md, got level=%d hl=%q", st.Level, st.L3Pane.HighlightReadPath)
@@ -247,10 +247,75 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 	if st.Level != 2 {
 		t.Fatalf("Esc from L3 did not return to L2: level=%d", st.Level)
 	}
-	tt.Key(0, ui.KeyEscape)
+	// Re-clicking active「文档读取」tab from L2 returns to L1.
+	clickProjectUI(t, tt, "文档读取")
 	tt.Frame()
 	if st.Level != 1 {
-		t.Fatalf("Esc from L2 did not return to L1: level=%d", st.Level)
+		t.Fatalf("re-clicking active 文档读取 tab from L2 did not return to L1: level=%d", st.Level)
+	}
+
+	// Re-enter L2 -> L3 -> click「在原始记录中打开 ›」-> verify async load preserves Selected & HighlightReadPath.
+	clickProjectUI(t, tt, "core/AGENTS.md")
+	drainReading(t, updates, func() bool { return st.SessionsLoaded && !st.SessionsLoading })
+	tt.Frame()
+	clickProjectUI(t, tt, "核对模块边界约束")
+	drainReading(t, updates, func() bool { return !st.L3Loading && st.L3Pane.SourcePage != nil })
+	tt.Frame()
+	clickProjectUI(t, tt, "在原始记录中打开 ›")
+	rawPane := a.state()
+	drainReading(t, updates, func() bool { return rawPane.Loaded && !rawPane.Loading && !rawPane.Reading })
+	if a.kind != "原始记录" || rawPane.Selected == nil || rawPane.Selected.ID != sessionID || rawPane.SourcePage == nil || rawPane.HighlightReadPath != "core/AGENTS.md" || rawPane.Error != "" {
+		t.Fatalf("在原始记录中打开 › did not survive async load: kind=%q sel=%+v page=%v hl=%q err=%q",
+			a.kind, rawPane.Selected, rawPane.SourcePage != nil, rawPane.HighlightReadPath, rawPane.Error)
+	}
+	// Selecting another session clears HighlightReadPath.
+	a.selectReadingItem(rawPane, Item{ID: "sess-other", Dataset: datasetID, Kind: "会话", Session: &Session{ID: "sess-other", Dataset: datasetID}}, true)
+	if rawPane.HighlightReadPath != "" {
+		t.Fatalf("selecting another session did not clear HighlightReadPath: %q", rawPane.HighlightReadPath)
+	}
+}
+
+func TestIsProjectDocReadPathAndNonDocReadPathsStayCopyOnly(t *testing.T) {
+	for _, okPath := range []string{"AGENTS.md", "core/AGENTS.md", "docs/guide.mdx", ".agent/skills/demo/SKILL.md", "CLAUDE.md", "CONTEXT.md"} {
+		if !isProjectDocReadPath(okPath) {
+			t.Errorf("isProjectDocReadPath(%q) = false, want true", okPath)
+		}
+	}
+	for _, badPath := range []string{"", "main.go", "docs/process/draft.md", "sub/docs/process/x.md", "../outside.md", "/etc/passwd.md", ".env", "config/secret.yaml"} {
+		if isProjectDocReadPath(badPath) {
+			t.Errorf("isProjectDocReadPath(%q) = true, want false", badPath)
+		}
+	}
+	// Session with only .go reads shows "没有读取项目文档" in top summary row.
+	a := projectUIFixture()
+	sessItem := Item{
+		ID: "sess-go-only", Dataset: "ds", Kind: "会话", Title: "纯代码阅读",
+		Session: &Session{ID: "sess-go-only", Dataset: "ds", ArchiveBacked: true},
+	}
+	page := &SessionHistoryPage{
+		Paging: true,
+		SessionDetail: SessionDetail{
+			Session:                *sessItem.Session,
+			Label:                  "纯代码阅读",
+			Count:                  1,
+			SessionRecallsRecorded: true,
+			QAs: []QA{{
+				ID:        "q1",
+				Question:  "看下 main.go",
+				Answer:    "看完了",
+				ReadPaths: []string{"cmd/memlane/main.go", "docs/process/scratch.md"},
+			}},
+		},
+	}
+	p := &pane{Selected: &sessItem, SourcePage: page}
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).FillWidth().Children(func() {
+			a.renderSessionRecallsStrip(c, p, sessItem, page)
+		})
+	}, 720, 200)
+	tt.Frame()
+	if !tt.HasText("没有读取项目文档") {
+		t.Fatalf("session reading only .go and docs/process/* should show 没有读取项目文档: %v", tt.Texts())
 	}
 }
 

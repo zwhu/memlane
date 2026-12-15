@@ -149,6 +149,7 @@ func scrubPaneState(s *pane, matchKey, matchListKey func(string) bool, matchItem
 	clearItemsIf(s.Items, matchItem)
 	if s.Selected != nil && matchItem(*s.Selected) {
 		s.Selected = nil
+		s.HighlightReadPath = ""
 		return true
 	}
 	return false
@@ -162,6 +163,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 	if paneMatchesDataset(s, dataset) {
 		s.request++
 		s.RawRecall, s.RawNextCursor, s.ForgottenNextCursor, s.ForgottenMeta = nil, "", "", nil
+		s.HighlightReadPath = ""
 		s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = "", "", false
 		resetCommonPagination(s)
 	}

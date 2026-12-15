@@ -22,20 +22,23 @@ type projectDocReadsState struct {
 	Resp                 api.ProjectDocReadsResponse
 	RangeDays            int  // 30 or 90
 	SortAsc              bool // false = 会话 ↓ (default, high→low), true = 会话 ↑ (low→high, unread first)
+	WavePending          bool
 	WaveStart            time.Time
 	WaveRun              uint64
 
-	Level        int // 1 = matrix, 2 = single file, 3 = session turn
-	L1Scroll     ui.ScrollState
-	L2Scroll     ui.ScrollState
-	L1FocusedIdx int
-	L1FlashPath  string
-	L1FlashStart time.Time
+	Level          int // 1 = matrix, 2 = single file, 3 = session turn
+	L1Scroll       ui.ScrollState
+	L2Scroll       ui.ScrollState
+	L1FocusedIdx   int
+	L1FlashPath    string
+	L1FlashPending bool
+	L1FlashStart   time.Time
 
 	SelectedPath        string
 	SelectedBucketFrom  string
 	SelectedBucketTo    string
 	SelectedBucketLabel string
+	L2WavePending       bool
 	L2WaveStart         time.Time
 	L2WaveRun           uint64
 	SessionsSeq         uint64
@@ -48,8 +51,6 @@ type projectDocReadsState struct {
 	Sessions            []api.ProjectDocReadSessionItem
 
 	SelectedSession *api.ProjectDocReadSessionItem
-	L3SessionItem   *Item
-	L3SessionPage   *SessionHistoryPage
 	L3Loading       bool
 	L3Error         string
 	L3Seq           uint64
@@ -129,13 +130,27 @@ func (a *App) docReadsStateFor(p Project) *projectDocReadsState {
 	return st
 }
 
+func resetDocReadsL3(st *projectDocReadsState) {
+	if st == nil {
+		return
+	}
+	cancelPaneRead(&st.L3Pane)
+	st.L3Pane.readRequest++
+	st.L3Seq++
+	st.SelectedSession = nil
+	st.L3Loading = false
+	st.L3Error = ""
+	st.L3AutoExpanded = false
+	st.L3Pane = pane{readRequest: st.L3Pane.readRequest, Tools: map[string]bool{}}
+}
+
 func (a *App) invalidateDocReads(dataset string) {
 	for id, st := range a.docReads {
 		if st == nil || dataset == "" || api.SameDataset(st.DatasetID, dataset) {
 			if st != nil {
+				resetDocReadsL3(st)
 				st.LoadSeq++
 				st.SessionsSeq++
-				st.L3Seq++
 			}
 			delete(a.docReads, id)
 		}
@@ -171,13 +186,17 @@ func (a *App) loadProjectDocReads(p Project, force bool) {
 			}
 			cur.Loading = false
 			if err != nil {
+				if readingAuthDenied(err) {
+					a.InvalidateReading(datasetID)
+					return
+				}
 				cur.Error = "读取文档统计失败：" + err.Error()
 				return
 			}
 			cur.Error = ""
 			cur.Loaded = true
 			cur.Resp = resp
-			cur.WaveStart = time.Now()
+			cur.WavePending = true
 			cur.WaveRun++
 		})
 	}()
@@ -213,6 +232,7 @@ func (a *App) loadDocReadSessions(st *projectDocReadsState, p Project, appendMor
 		st.SessionsAppending = true
 	} else {
 		st.SessionsLoading = true
+		st.SessionsAppending = false
 		st.SessionsError = ""
 	}
 	go func() {
@@ -229,6 +249,10 @@ func (a *App) loadDocReadSessions(st *projectDocReadsState, p Project, appendMor
 			cur.SessionsLoading = false
 			cur.SessionsAppending = false
 			if err != nil {
+				if readingAuthDenied(err) {
+					a.InvalidateReading(datasetID)
+					return
+				}
 				cur.SessionsError = "读取会话列表失败：" + err.Error()
 				return
 			}
@@ -247,16 +271,14 @@ func (a *App) loadDocReadSessions(st *projectDocReadsState, p Project, appendMor
 
 func (a *App) openDocReadLevel2(p Project, filePath, from, to, bucketLabel string) {
 	st := a.docReadsStateFor(p)
+	resetDocReadsL3(st)
 	st.Level = 2
 	st.SelectedPath = filePath
 	st.SelectedBucketFrom = from
 	st.SelectedBucketTo = to
 	st.SelectedBucketLabel = bucketLabel
-	st.SelectedSession = nil
-	st.L3SessionItem = nil
-	st.L3SessionPage = nil
 	st.L2Scroll.Y = 0
-	st.L2WaveStart = time.Now()
+	st.L2WavePending = true
 	st.L2WaveRun++
 	st.Sessions = nil
 	st.SessionsLoaded = false
@@ -273,6 +295,7 @@ func (a *App) openDocReadLevel3(st *projectDocReadsState, p Project, sess api.Pr
 	if !hasControl {
 		return
 	}
+	resetDocReadsL3(st)
 	sessCopy := sess
 	st.Level = 3
 	st.SelectedSession = &sessCopy
@@ -280,10 +303,6 @@ func (a *App) openDocReadLevel3(st *projectDocReadsState, p Project, sess api.Pr
 	seq, authEpoch, projectID, datasetID := st.L3Seq, a.authEpoch, p.ID, p.Dataset
 	st.L3Loading = true
 	st.L3Error = ""
-	st.L3SessionItem = nil
-	st.L3SessionPage = nil
-	st.L3AutoExpanded = false
-	st.L3Pane = pane{Tools: map[string]bool{}}
 
 	reqItem := Item{
 		ID:      sess.SessionID,
@@ -312,12 +331,14 @@ func (a *App) openDocReadLevel3(st *projectDocReadsState, p Project, sess api.Pr
 			}
 			cur.L3Loading = false
 			if err != nil {
+				if readingAuthDenied(err) {
+					a.InvalidateReading(datasetID)
+					return
+				}
 				cur.L3Error = "读取会话详情失败：" + err.Error()
 				return
 			}
 			cur.L3Error = ""
-			cur.L3SessionItem = &item
-			cur.L3SessionPage = page
 			cur.L3Pane.Selected = &item
 			cur.L3Pane.SourcePage = page
 			cur.L3Pane.HighlightReadPath = cur.SelectedPath
@@ -372,6 +393,26 @@ func (a *App) openDocReadsForPath(datasetID, filePath string) {
 	}
 }
 
+func (a *App) docReadsReturnToL1() bool {
+	if a.page != "知识" || a.kind != "文档读取" {
+		return false
+	}
+	p, ok := a.current()
+	if !ok {
+		return false
+	}
+	st := a.docReadsStateFor(p)
+	if st.Level <= 1 {
+		return false
+	}
+	resetDocReadsL3(st)
+	st.L1FlashPath = st.SelectedPath
+	st.L1FlashPending = st.L1FlashPath != ""
+	st.Level = 1
+	st.SelectedPath = ""
+	return true
+}
+
 func (a *App) docReadsStepBack() bool {
 	if a.page != "知识" || a.kind != "文档读取" {
 		return false
@@ -383,8 +424,12 @@ func (a *App) docReadsStepBack() bool {
 	st := a.docReadsStateFor(p)
 	switch st.Level {
 	case 3:
+		if st.L3Pane.SubagentParent != nil {
+			a.returnToParentSession(&st.L3Pane)
+			return true
+		}
+		resetDocReadsL3(st)
 		st.Level = 2
-		st.SelectedSession = nil
 		return true
 	case 2:
 		if st.SelectedBucketFrom != "" {
@@ -392,11 +437,7 @@ func (a *App) docReadsStepBack() bool {
 			a.loadDocReadSessions(st, p, false)
 			return true
 		}
-		st.L1FlashPath = st.SelectedPath
-		st.L1FlashStart = time.Now()
-		st.Level = 1
-		st.SelectedPath = ""
-		return true
+		return a.docReadsReturnToL1()
 	}
 	return false
 }
@@ -562,6 +603,29 @@ func sortDocReadMatrixItems(items []api.ProjectDocReadItem, rangeDays int, sortA
 func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsState) {
 	today := parseDocReadsToday(st.Resp.TodayDate)
 	rangeDays := st.RangeDays
+	reduceMotion := c.Preferences().ReduceMotion
+	if st.WavePending {
+		st.WavePending = false
+		if reduceMotion {
+			st.WaveStart = time.Time{}
+		} else {
+			st.WaveStart = c.Now()
+		}
+	}
+	if st.L1FlashPending {
+		st.L1FlashPending = false
+		if reduceMotion {
+			st.L1FlashPath = ""
+			st.L1FlashStart = time.Time{}
+		} else {
+			st.L1FlashStart = c.Now()
+		}
+	}
+	if st.L1FlashPath != "" {
+		if reduceMotion || st.L1FlashStart.IsZero() || c.Now().Sub(st.L1FlashStart) >= 700*time.Millisecond {
+			st.L1FlashPath = ""
+		}
+	}
 
 	var matrixItems []api.ProjectDocReadItem
 	activeCount := 0
@@ -697,12 +761,23 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 				row := ui.Row(c.Key(rowKey)).FillWidth().Height(46).Padding(0, sp6).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).
 					AlignItems(ui.Center).Gap(sp4).Cursor(ui.CursorPointer)
 				bg := ui.Transparent
-				if st.L1FlashPath == it.Path && time.Since(st.L1FlashStart) < 700*time.Millisecond {
-					bg = tok.AccentSofter
-				} else if row.Hovered() {
+				if row.Hovered() {
 					bg = tok.Hover
 				}
 				row.Background(bg)
+				if st.L1FlashPath == it.Path && !reduceMotion && !st.L1FlashStart.IsZero() {
+					flashStart := st.L1FlashStart
+					flashCol := tok.AccentSofter
+					row.Draw(func(painter *ui.Painter, r ui.Rect) {
+						elapsed, active := kitui.HeatmapWaveElapsed(c, painter, flashStart, 700*time.Millisecond)
+						if active {
+							alpha := max(0, 1-float32(elapsed/0.7))
+							if alpha > 0.01 {
+								painter.Fill(r, flashCol.Alpha(alpha), 0)
+							}
+						}
+					})
+				}
 				row.Children(func() {
 					// Col 1: Identity-segment filename + dir
 					nameColor, nameWeight := tok.Text1, 500
@@ -798,7 +873,7 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 						})
 						cntColor := tok.Text1
 						if isZero {
-							cntColor = tok.Text3
+							cntColor = tok.Text4
 						}
 						ui.Text(c, fmt.Sprintf("%d", cnt)).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(cntColor).FontFeatures("tnum").SingleLine().Grow(1)
 						if row.Hovered() {
@@ -833,6 +908,14 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsState) {
 	today := parseDocReadsToday(st.Resp.TodayDate)
 	rangeDays := st.RangeDays
+	if st.L2WavePending {
+		st.L2WavePending = false
+		if c.Preferences().ReduceMotion {
+			st.L2WaveStart = time.Time{}
+		} else {
+			st.L2WaveStart = c.Now()
+		}
+	}
 	var matchedItem api.ProjectDocReadItem
 	for _, it := range st.Resp.Items {
 		if it.Path == st.SelectedPath {
@@ -858,10 +941,7 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 		// 36px Breadcrumb
 		ui.Row(c).FillWidth().Height(listHeaderH).Shrink(0).Padding(0, sp6).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(sp2).Children(func() {
 			kitui.GhostButton(c, &tok.Tokens, "‹ 文档读取", nil, func() {
-				st.L1FlashPath = st.SelectedPath
-				st.L1FlashStart = time.Now()
-				st.Level = 1
-				st.SelectedPath = ""
+				a.docReadsReturnToL1()
 			})
 			ui.Text(c, "/").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3).SingleLine()
 			ui.Text(c, name).Font(fontMono).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().MinWidth(0)
@@ -877,13 +957,15 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 						ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
 							ui.Text(c, name).Font(fontMono).FontSize(fsHeading).FontWeight(600).TextColor(tok.Text1).SingleLine()
 							subPath := matchedItem.Path
+							subFont := fontMono
 							if dir == "项目根目录" {
 								subPath = "项目根目录"
+								subFont = fontUI
 							}
 							if !matchedItem.ExistsOnDisk {
 								subPath += " · 已不在仓库"
 							}
-							ui.Text(c, subPath).Font(fontMono).FontSize(fsCaption).TextColor(tok.Text3).SingleLine()
+							ui.Text(c, subPath).Font(subFont).FontSize(fsCaption).TextColor(tok.Text3).SingleLine()
 						})
 						pathCopy := matchedItem.Path
 						kitui.OutlineButton(c, &tok.Tokens, "复制路径", readingCopy, func() {
@@ -1123,47 +1205,66 @@ func ternaryString(cond bool, a, b string) string {
 
 func (a *App) renderDocReadsL3(c *ui.Context, p Project, st *projectDocReadsState) {
 	name, _ := docIdentityNameAndDir(st.SelectedPath)
+	l3Pane := &st.L3Pane
 	sessTitle := "会话详情"
-	if st.SelectedSession != nil && strings.TrimSpace(st.SelectedSession.Title) != "" {
+	if l3Pane.Selected != nil {
+		if t := projectDisplayTitle(*l3Pane.Selected); t != "" {
+			sessTitle = t
+		}
+	} else if st.SelectedSession != nil && strings.TrimSpace(st.SelectedSession.Title) != "" {
 		sessTitle = strings.TrimSpace(st.SelectedSession.Title)
 	}
 	ui.Column(c.Key("doc-reads-l3-"+p.ID)).Fill().Background(tok.Bg).Children(func() {
 		// 36px Breadcrumb + "在原始记录中打开 ›"
 		ui.Row(c).FillWidth().Height(listHeaderH).Shrink(0).Padding(0, sp6).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(sp2).Children(func() {
 			kitui.GhostButton(c, &tok.Tokens, "‹ 文档读取", nil, func() {
-				st.L1FlashPath = st.SelectedPath
-				st.L1FlashStart = time.Now()
-				st.Level = 1
-				st.SelectedPath = ""
-				st.SelectedSession = nil
+				a.docReadsReturnToL1()
 			})
 			ui.Text(c, "/").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3).SingleLine()
 			kitui.GhostButton(c, &tok.Tokens, name, nil, func() {
+				resetDocReadsL3(st)
 				st.Level = 2
-				st.SelectedSession = nil
 			})
 			ui.Text(c, "/").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3).SingleLine()
 			ui.Text(c, sessTitle).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().Grow(1).MinWidth(0)
-			if st.L3SessionItem != nil {
-				itemCopy := *st.L3SessionItem
-				pageCopy := st.L3SessionPage
+			if l3Pane.Selected != nil && l3Pane.SourcePage != nil {
+				itemCopy := *l3Pane.Selected
+				pageCopy := l3Pane.SourcePage
+				var parentCopy *Item
+				if l3Pane.SubagentParent != nil {
+					pc := *l3Pane.SubagentParent
+					parentCopy = &pc
+				}
+				parentPageCopy := l3Pane.SubagentParentPage
 				highlightPath := st.SelectedPath
 				kitui.TextButton(c, &tok.Tokens, "在原始记录中打开 ›", func() {
 					a.navigateKind("知识", a.project, "原始记录")
 					rawPane := a.state()
+					cancelPaneRead(rawPane)
+					rawPane.readRequest++
+					rawPane.Reading = false
 					rawPane.Selected = &itemCopy
 					rawPane.SourcePage = pageCopy
+					rawPane.SubagentParent = parentCopy
+					rawPane.SubagentParentPage = parentPageCopy
 					rawPane.HighlightReadPath = highlightPath
+					rawPane.SessionTools = l3Pane.SessionTools
+					rawPane.SessionSubagents = l3Pane.SessionSubagents
+					rawPane.Error = ""
 					if rawPane.Tools == nil {
 						rawPane.Tools = map[string]bool{}
 					}
-					for k, v := range st.L3Pane.Tools {
+					for k, v := range l3Pane.Tools {
 						if v {
 							rawPane.Tools[k] = true
 						}
 					}
-					if !containsReadingItem(rawPane.Items, itemCopy.Key()) {
-						rawPane.Items = append([]Item{itemCopy}, rawPane.Items...)
+					pinItem := itemCopy
+					if parentCopy != nil {
+						pinItem = *parentCopy
+					}
+					if !containsReadingItem(rawPane.Items, pinItem.Key()) {
+						rawPane.Items = append([]Item{pinItem}, rawPane.Items...)
 					}
 					rawPane.RevealItem = "__highlight_read__"
 				}).FontSize(fsCaption).Shrink(0)
@@ -1176,16 +1277,16 @@ func (a *App) renderDocReadsL3(c *ui.Context, p Project, st *projectDocReadsStat
 			})
 			return
 		}
-		if st.L3Loading || st.L3SessionItem == nil || st.L3SessionPage == nil {
+		if st.L3Loading || l3Pane.Selected == nil || l3Pane.SourcePage == nil {
 			ui.Column(c).FillWidth().Padding(sp6).Children(func() {
 				ui.Text(c, "正在加载会话原文…").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3)
 			})
 			return
 		}
-		item := *st.L3SessionItem
-		l3Pane := &st.L3Pane
+		item := *l3Pane.Selected
 		ui.Column(c).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Center).Padding(sp5, sp6, 0, sp6).Children(func() {
 			ui.Column(c).Grow(1).MinHeight(0).FillWidth().MaxWidth(readerMaxW).Children(func() {
+				a.subagentContext(c, l3Pane, item)
 				// Session header meta + title + two summary rows + QA/Trace controls
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Padding(0, 0, sp2, 0).Children(func() {
 					agentLogo(c, recentAgentIcon(item), 18).Shrink(0)
@@ -1201,13 +1302,28 @@ func (a *App) renderDocReadsL3(c *ui.Context, p Project, st *projectDocReadsStat
 				if title := projectDisplayTitle(item); title != "" {
 					homeText(c, title, homeHeading).FontSize(fsTitle).LineHeight(1.35).Margin(0, 0, sp2, 0)
 				}
-				a.sessionHistoryControls(c, l3Pane, item)
+				if l3Pane.Error != "" {
+					homeText(c, "内容未刷新 · "+l3Pane.Error, homeMeta).Margin(0, 0, sp2, 0)
+				}
+				if !sessionHistoryMissing(item) || len(item.Subagents) > 0 {
+					a.sessionHistoryControls(c, l3Pane, item)
+				}
+				if sessionHistoryMissing(item) && !l3Pane.SessionSubagents {
+					ui.Column(c).FillWidth().Padding(sp4, 0, 0, 0).Gap(sp2).Children(func() {
+						homeText(c, sessionHistoryUnavailable(item.Detail.HistoryMissingReason), homeBody)
+					})
+					return
+				}
 				scrollKey := item.Key()
-				if l3Pane.SessionTools {
+				if l3Pane.SessionSubagents {
+					scrollKey += "/subagents"
+				} else if l3Pane.SessionTools {
 					scrollKey += "/tools"
 				}
+				scroll := projectDetailScroll(l3Pane, scrollKey)
+				a.checkSessionAutoLoad(l3Pane, item, scroll)
 				rows := buildSessionDetailRows(a, l3Pane, item, true)
-				a.renderDetailRowList(c, l3Pane, item, scrollKey, projectDetailScroll(l3Pane, scrollKey), rows)
+				a.renderDetailRowList(c, l3Pane, item, scrollKey, scroll, rows)
 			})
 		})
 	})

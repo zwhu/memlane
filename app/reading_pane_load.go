@@ -128,7 +128,7 @@ func (a *App) load(s *pane) {
 			if s.SourceReturn != nil && sourceSession(s) && !containsReadingItem(rows, s.Selected.Key()) {
 				rows = append([]Item{*s.Selected}, rows...)
 			}
-			if rawFeed && more && s.RawRecall == nil && s.Selected != nil && s.Selected.Session != nil && s.SourcePage != nil {
+			if rawFeed && (more || s.HighlightReadPath != "") && s.RawRecall == nil && s.Selected != nil && s.Selected.Session != nil && s.SourcePage != nil {
 				if s.SubagentParent != nil {
 					if !containsReadingItem(rows, s.SubagentParent.Key()) {
 						rows = append([]Item{*s.SubagentParent}, rows...)
@@ -203,13 +203,13 @@ func (a *App) load(s *pane) {
 				}
 				for _, i := range rows {
 					if i.Key() == targetKey {
-						if refreshing && s.SubagentParent == nil && (!s.Selected.BodyLoaded || s.Selected.Session != nil) {
+						if refreshing && s.SubagentParent == nil && s.HighlightReadPath == "" && (!s.Selected.BodyLoaded || s.Selected.Session != nil) {
 							a.selectReadingItem(s, i, false)
 						}
 						return
 					}
 				}
-				if q == "" && (!refreshing || !s.Selected.BodyLoaded) {
+				if q == "" && s.HighlightReadPath == "" && (!refreshing || !s.Selected.BodyLoaded) {
 					s.Selected, s.SubagentParent, s.SubagentParentPage, s.SessionSubagents = nil, nil, nil, false
 					s.Error = "选中内容已不在当前页面，请重新选择"
 				}

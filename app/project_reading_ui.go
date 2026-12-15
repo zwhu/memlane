@@ -268,23 +268,59 @@ func (a *App) projectTabs(c *ui.Context) {
 	case a.kind != "知识":
 		selected = 1
 	}
-	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, []string{"记忆", "原始记录", "文档读取", "遗忘盒子", "管理"}, func() {
+	labels := []string{"记忆", "原始记录", "文档读取", "遗忘盒子", "管理"}
+	activateTab := func(idx int) {
 		a.projectUI.InfoOpen = false
-		if selected != 0 && a.page == "知识" && a.kind == "知识" {
+		if idx != 0 && a.page == "知识" && a.kind == "知识" {
 			a.clearInlineSource(a.state())
 		}
-		switch selected {
+		switch idx {
 		case 0:
 			a.switchProjectKind("知识")
 		case 1:
 			a.switchProjectKind("原始记录")
 		case 2:
+			if a.page == "知识" && a.kind == "文档读取" {
+				a.docReadsReturnToL1()
+				return
+			}
 			a.switchProjectKind("文档读取")
 		case 3:
 			a.switchProjectKind("遗忘盒子")
 		case 4:
 			a.openProjectSettings(a.project)
 		}
+	}
+	if a.page == "知识" && a.kind == "文档读取" {
+		if p, ok := a.current(); ok {
+			if st := a.docReads[p.ID]; st != nil && st.Level > 1 {
+				tabH := listHeaderH - 1
+				ui.Row(c.Key("project-view-tabs-deep")).Label("项目视图").Height(tabH).Gap(sp5).AlignItems(ui.Stretch).Shrink(0).Children(func() {
+					for idx, text := range labels {
+						i := idx
+						tab := ui.ButtonBase(c.Key(fmt.Sprintf("project-view-tab-deep-%d", i))).Role(ui.RoleTab).Label(text).
+							Cursor(ui.CursorPointer).Height(tabH).Padding(0, 0).AlignItems(ui.Center).FocusRing(false).BorderWidth(0)
+						color, weight := tok.Text2, 400
+						if i == selected {
+							color, weight = tok.Text1, 550
+							accentCol := tok.Accent
+							tab.DrawOver(func(p *ui.Painter, r ui.Rect) {
+								p.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 2, W: r.W, H: 2}, accentCol, 1)
+							})
+						} else if tab.Hovered() {
+							color = tok.Text1
+						}
+						tab.Children(func() {
+							ui.Text(c, text).Font(fontUI).FontSize(fsBody).FontWeight(weight).TextColor(color).SingleLine()
+						}).OnClick(func() { activateTab(i) })
+					}
+				})
+				return
+			}
+		}
+	}
+	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, labels, func() {
+		activateTab(selected)
 	})
 }
 

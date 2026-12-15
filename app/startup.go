@@ -172,5 +172,6 @@ func (a *App) schedulePostFirstFrameStartup(skipLoginRefresh bool) {
 
 func (a *App) cancelAndResetPanes() {
 	a.startupDeferred.stopAllTimers()
+	a.invalidateDocReads("")
 	a.readingController.cancelAndResetPanes()
 }

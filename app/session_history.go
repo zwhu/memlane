@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -334,6 +335,7 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 			if len(page.SessionRecalls) == 0 && len(prev.SessionRecalls) > 0 {
 				page.SessionRecalls = prev.SessionRecalls
 			}
+			page.SessionRecallsRecorded = page.SessionRecallsRecorded || prev.SessionRecallsRecorded
 			page.QAOffset, page.TraceOffset = 0, 0
 		}
 		mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
@@ -592,7 +594,7 @@ func sessionRecallAdoptionLabel(h api.SessionRecallHit) (string, ui.Color) {
 		return "✓ 读过它提到的文件", tok.Accent
 	}
 	if h.HitKind == "raw_qa" {
-		return "历史问答", tok.Text3
+		return "历史问答", tok.Text4
 	}
 	if h.LifecycleState == "deleted" {
 		return "已删除", tok.Text3
@@ -651,13 +653,57 @@ func (a *App) openSessionRecallHit(s *pane, hit api.SessionRecallHit) {
 	}, origin)
 }
 
+func isSensitiveReadPath(cleaned string) bool {
+	lower := strings.ToLower(cleaned)
+	name := path.Base(lower)
+	switch name {
+	case "credentials", ".secret", ".secrets", "secret", "secrets", ".env", ".env.local", ".env.production", ".env.development":
+		return true
+	}
+	if strings.HasPrefix(name, ".env.") {
+		return true
+	}
+	ext := path.Ext(name)
+	switch ext {
+	case ".secret", ".secrets", ".pem", ".key", ".p12", ".pfx", ".jks":
+		return true
+	}
+	if strings.Contains(name, "secret") {
+		switch ext {
+		case ".json", ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg", ".env", ".txt", ".properties":
+			return true
+		}
+	}
+	return false
+}
+
+// isProjectDocReadPath mirrors core/gateway/doc_reads.go:isProjectDocPath 1:1.
+func isProjectDocReadPath(rel string) bool {
+	cleaned := strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/")), "./")
+	if cleaned == "" || strings.HasPrefix(cleaned, "/") || strings.Contains(cleaned, "..") || isSensitiveReadPath(cleaned) {
+		return false
+	}
+	lower := strings.ToLower(cleaned)
+	if lower == "docs/process" || strings.HasPrefix(lower, "docs/process/") || strings.Contains(lower, "/docs/process/") {
+		return false
+	}
+	if strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".mdx") {
+		return true
+	}
+	switch strings.ToLower(path.Base(lower)) {
+	case "agents.md", "claude.md", "context.md", "skill.md":
+		return true
+	}
+	return false
+}
+
 func aggregateSessionReadPaths(qas []QA) (direct []string, subagentOnly []string) {
 	directSeen := map[string]struct{}{}
 	subSeen := map[string]struct{}{}
 	for _, q := range qas {
 		for _, p := range q.ReadPaths {
 			trimmed := strings.TrimSpace(p)
-			if trimmed == "" {
+			if !isProjectDocReadPath(trimmed) {
 				continue
 			}
 			key := strings.ToLower(trimmed)
@@ -670,7 +716,7 @@ func aggregateSessionReadPaths(qas []QA) (direct []string, subagentOnly []string
 	for _, q := range qas {
 		for _, p := range q.SubagentReadPaths {
 			trimmed := strings.TrimSpace(p)
-			if trimmed == "" {
+			if !isProjectDocReadPath(trimmed) {
 				continue
 			}
 			key := strings.ToLower(trimmed)
@@ -686,11 +732,16 @@ func aggregateSessionReadPaths(qas []QA) (direct []string, subagentOnly []string
 	return direct, subagentOnly
 }
 
-func (a *App) renderSessionFileRow(c *ui.Context, key, dataset, path, highlightPath string) {
-	pathCopy := path
+func (a *App) renderSessionFileRow(c *ui.Context, key, dataset, filePath, highlightPath string) {
+	pathCopy := filePath
+	isDoc := isProjectDocReadPath(pathCopy)
 	name, dir := docIdentityNameAndDir(pathCopy)
 	highlighted := highlightPath != "" && strings.EqualFold(strings.TrimSpace(pathCopy), strings.TrimSpace(highlightPath))
-	btn := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(pathCopy).Tooltip("在「文档读取」中查看").
+	tip := "复制路径"
+	if isDoc {
+		tip = "在「文档读取」中查看"
+	}
+	btn := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(pathCopy).Tooltip(tip).
 		Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
 	if highlighted {
 		btn.Background(tok.AccentSofter)
@@ -714,13 +765,20 @@ func (a *App) renderSessionFileRow(c *ui.Context, key, dataset, path, highlightP
 		} else {
 			ui.Spacer(c)
 		}
-		chevColor := tok.Text3
-		if btn.Hovered() || highlighted {
-			chevColor = tok.Accent
+		if isDoc {
+			chevColor := tok.Text3
+			if btn.Hovered() || highlighted {
+				chevColor = tok.Accent
+			}
+			ui.Icon(c, kitui.IconChev).FontSize(11).TextColor(chevColor).Shrink(0)
 		}
-		ui.Icon(c, kitui.IconChev).FontSize(11).TextColor(chevColor).Shrink(0)
 	}).OnClick(func() {
-		a.openDocReadsForPath(dataset, pathCopy)
+		if isDoc {
+			a.openDocReadsForPath(dataset, pathCopy)
+			return
+		}
+		c.WriteClipboard(pathCopy)
+		a.copyFeedback("路径")
 	})
 }
 
@@ -733,12 +791,13 @@ func (a *App) renderSessionRecallsStrip(c *ui.Context, s *pane, item Item, page 
 		// Row 1: Recall summary
 		if len(recalls) == 0 {
 			ui.Row(c.Key("session-recalls-empty-"+item.Key())).FillWidth().Height(36).Padding(0, sp2).Gap(sp2).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(tok.Text3).Shrink(0)
 				if !page.SessionRecallsRecorded {
-					ui.Text(c, "召回记忆").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(0)
+					ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(tok.Text4).Shrink(0)
+					ui.Text(c, "召回记忆").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text4).SingleLine().Shrink(0)
 					ui.Spacer(c)
-					ui.Text(c, "该会话早于召回记录功能，未记录").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(0)
+					ui.Text(c, "该会话早于召回记录功能，未记录").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text4).SingleLine().Shrink(0)
 				} else {
+					ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(tok.Text3).Shrink(0)
 					ui.Text(c, "本场没有召回记忆").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine().Grow(1).MinWidth(0)
 				}
 			})
