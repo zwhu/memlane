@@ -68,3 +68,87 @@ func TestCaptureFilterChecksShellCommandsAroundBenignPatch(t *testing.T) {
 		}
 	}
 }
+
+func TestIsSensitiveCapturePath(t *testing.T) {
+	blocked := []string{
+		".env",
+		"config/.env.production",
+		"~/.aws/credentials",
+		"/Users/alice/.aws/config",
+		"sub/credentials",
+		"credentials.json",
+		".ssh/config",
+		"~/.ssh/id_rsa",
+		"/home/dev/.kube/config",
+		".gnupg/secring.gpg",
+		".npmrc",
+		".pypirc",
+		".netrc",
+		"certs/server.pem",
+		"certs/private.key",
+		"config/client_secret.json",
+		"deploy/secrets.yaml",
+		".secret",
+		".secrets",
+		"config/jwt.secret",
+		"config/api.secrets",
+		"secret",
+		"secrets",
+	}
+	for _, p := range blocked {
+		if !IsSensitiveCapturePath(p) {
+			t.Errorf("IsSensitiveCapturePath(%q) = false, want true", p)
+		}
+	}
+	allowed := []string{
+		"",
+		"AGENTS.md",
+		"docs/architecture/boundaries.md",
+		"core/hooks/secret_scanner_test.go",
+		"core/hooks/capture_filter.go",
+		"docs/secrets.md",
+		"pkg/auth/credentials_loader.go",
+		"scripts/devtool.sh",
+		"scripts/check-secret-hygiene",
+	}
+	for _, p := range allowed {
+		if IsSensitiveCapturePath(p) {
+			t.Errorf("IsSensitiveCapturePath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestEvaluateCaptureFilterDoesNotBlockBenignSecretShellCommands(t *testing.T) {
+	for _, cmd := range []string{
+		`git commit -m "fix secret scanner bug"`,
+		`sh scripts/go.sh test ./core/hooks -run TestFindSecret`,
+		`git checkout -b fix/secret-redaction`,
+		`git log -S secret`,
+		`go test ./pkg/credentials`,
+		`go test ./pkg/secrets`,
+	} {
+		got := EvaluateCaptureFilter(CaptureFilterInput{
+			Host: HostCodex,
+			Kind: "capture_trace",
+			Content: map[string]any{
+				"origin_function": "Bash",
+				"method_params":   map[string]any{"command": cmd},
+			},
+		})
+		if got.Blocked {
+			t.Errorf("EvaluateCaptureFilter(%q) unexpectedly blocked: %+v", cmd, got)
+		}
+	}
+	// Sensitive dot-directory access via shell is still blocked.
+	got := EvaluateCaptureFilter(CaptureFilterInput{
+		Host: HostCodex,
+		Kind: "capture_trace",
+		Content: map[string]any{
+			"origin_function": "Bash",
+			"method_params":   map[string]any{"command": "cat ~/.aws/credentials"},
+		},
+	})
+	if !got.Blocked || got.Category != "sensitive_path" {
+		t.Errorf("expected ~/.aws/credentials shell command to be blocked, got %+v", got)
+	}
+}

@@ -627,10 +627,16 @@ type distillOutput struct {
 
 func scanRawEntry(rows *sql.Rows) (RawEntryRow, error) {
 	var row RawEntryRow
-	var payload string
-	err := rows.Scan(&row.ID, &row.DatasetID, &row.SessionID, &row.UserID, &row.AgentID, &row.Kind, &row.DeliveryPurpose, &row.ContentHash, &payload, &row.ContextDate, &row.CreatedAt)
+	var payload, readPathsJSON string
+	err := rows.Scan(&row.ID, &row.DatasetID, &row.SessionID, &row.UserID, &row.AgentID, &row.Kind, &row.DeliveryPurpose, &row.ContentHash, &payload, &row.ContextDate, &readPathsJSON, &row.CreatedAt)
 	if err == nil {
 		row.Payload, err = parseEntryPayload(row.Kind, payload)
+	}
+	if err == nil && readPathsJSON != "" && readPathsJSON != "[]" {
+		var paths []string
+		if json.Unmarshal([]byte(readPathsJSON), &paths) == nil && len(paths) > 0 {
+			row.MetaReadPaths = paths
+		}
 	}
 	return row, err
 }
@@ -686,7 +692,9 @@ func (e *Engine) readSessionEntries(ctx context.Context, req engine.ExtractReque
 	return sqliteutil.Query(ctx, e.store.Reader(), scanRawEntry, `SELECT entry_id,dataset_id,session_id,`+messageUserSQL+`,agent_id,
  CASE kind WHEN 'capture_qa' THEN 'qa' ELSE 'trace' END,delivery_purpose,
  `+messageHashSQL+`,`+messageContentSQL+`,
- coalesce(json_extract(meta_json,'$.context_date'),''),event_at
+ coalesce(json_extract(meta_json,'$.context_date'),''),
+ CASE kind WHEN 'capture_qa' THEN coalesce(json_extract(meta_json,'$.read_paths'),'[]') ELSE '[]' END,
+ event_at
  FROM messages WHERE dataset_id=? AND (? OR session_id IN (SELECT value FROM json_each(?))) AND `+scopedMessageUserSQL+` AND archive_state='available'
  AND capture_phase='saved' AND entry_id<>'' AND kind IN ('capture_qa','capture_trace')
  AND (kind<>'capture_trace' OR delivery_purpose<>'archive_only')
@@ -754,10 +762,11 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 		turns := BuildTurns(entries)
 		qaEnrichment := make(map[string][]string)
 		for _, turn := range turns {
-			if turn.QAEntryID != "" && len(turn.Traces) > 0 {
-				if phrases := extractTraceEnrichmentPhrases(turn.Traces); len(phrases) > 0 {
-					qaEnrichment[turn.QAEntryID] = phrases
-				}
+			if turn.QAEntryID == "" {
+				continue
+			}
+			if phrases := mergeQAEnrichmentPhrases(extractTraceEnrichmentPhrases(turn.Traces), turn.MetaReadPaths); len(phrases) > 0 {
+				qaEnrichment[turn.QAEntryID] = phrases
 			}
 		}
 		var windows []BudgetWindow

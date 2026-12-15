@@ -178,3 +178,88 @@ func TestQAFTSTokenizationChunkingAndTxLifecycle(t *testing.T) {
 		t.Fatalf("expected surviving row 12 FTS hit, got %d", row12Hits)
 	}
 }
+
+func TestAppendQASearchPhrasesTxPreservesExistingAndMaintainsFTSIntegrity(t *testing.T) {
+	db := openQAFTSTestDB(t)
+	ctx := t.Context()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No-op when row has no search_chunks yet.
+	if err := engine.AppendQASearchPhrasesTx(ctx, tx, "ds-1", 11, []string{"docs/architecture/boundaries.md"}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("AppendQASearchPhrasesTx missing row: %v", err)
+	}
+	if err := engine.InsertQASearchChunksTx(ctx, tx, "ds-1", 11, "Fix WAL bug", "Updated store code", "2026-12-01T00:00:00Z"); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("InsertQASearchChunksTx: %v", err)
+	}
+	// Seed an existing trace phrase (simulating prior extraction enrichment).
+	if err := engine.AppendQASearchPhrasesTx(ctx, tx, "ds-1", 11, []string{"trace_error_sentinel"}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("AppendQASearchPhrasesTx trace phrase: %v", err)
+	}
+	// Append read_paths phrases without wiping trace phrase or title/content.
+	if err := engine.AppendQASearchPhrasesTx(ctx, tx, "ds-1", 11, []string{"docs/architecture/boundaries.md", "AGENTS.md"}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("AppendQASearchPhrasesTx read_paths: %v", err)
+	}
+	// Idempotent re-append with identical phrases should be a no-op and keep integrity intact.
+	if err := engine.AppendQASearchPhrasesTx(ctx, tx, "ds-1", 11, []string{"docs/architecture/boundaries.md"}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("AppendQASearchPhrasesTx idempotent: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("FTS integrity check failed: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT title, content, phrase_exact_tokens, phrase_fts_tokens
+		FROM search_chunks WHERE dataset_id='ds-1' AND source_kind='qa' AND message_row_id=11
+		ORDER BY ordinal`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var combinedContent strings.Builder
+	chunkCount := 0
+	for rows.Next() {
+		var title, content, phraseExact, phraseFTS string
+		if err := rows.Scan(&title, &content, &phraseExact, &phraseFTS); err != nil {
+			t.Fatal(err)
+		}
+		chunkCount++
+		if title != "Fix WAL bug" {
+			t.Fatalf("title mutated: %q", title)
+		}
+		combinedContent.WriteString(content)
+		for _, want := range []string{"trace", "sentinel", "boundaries", "agents"} {
+			if !strings.Contains(" "+phraseFTS+" ", " "+want+" ") {
+				t.Fatalf("missing token %q in phrase_fts_tokens=%q", want, phraseFTS)
+			}
+		}
+		if phraseExact == "" {
+			t.Fatalf("expected non-empty phrase_exact_tokens")
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if chunkCount != 2 || !strings.Contains(combinedContent.String(), "Updated store code") {
+		t.Fatalf("unexpected chunks=%d combinedContent=%q", chunkCount, combinedContent.String())
+	}
+	for _, query := range []string{"sentinel", "boundaries"} {
+		var hits int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM search_fts WHERE search_fts MATCH ?`, query).Scan(&hits); err != nil {
+			t.Fatal(err)
+		}
+		if hits != chunkCount {
+			t.Fatalf("FTS MATCH %q = %d, want %d", query, hits, chunkCount)
+		}
+	}
+}

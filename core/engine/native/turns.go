@@ -22,6 +22,7 @@ type RawEntryRow struct {
 	ContentHash                               string
 	Payload                                   map[string]any
 	ContextDate                               string
+	MetaReadPaths                             []string
 
 	CreatedAt string
 }
@@ -30,6 +31,7 @@ type Turn struct {
 	QAEntryID, Request, FinalAnswer, Feedback, ContextDate string
 	Start, End                                             time.Time
 	Traces                                                 []RawEntryRow
+	MetaReadPaths                                          []string
 }
 
 type TracePhase string
@@ -108,7 +110,16 @@ func BuildTurns(rows []RawEntryRow) []Turn {
 		if start.IsZero() && len(turns) > 0 {
 			start = turns[len(turns)-1].End
 		}
-		turns = append(turns, Turn{QAEntryID: row.ID, Request: field(p, "question"), FinalAnswer: field(p, "answer"), Feedback: field(p, "feedback"), ContextDate: row.ContextDate, Start: start, End: eventTime(row)})
+		turns = append(turns, Turn{
+			QAEntryID:     row.ID,
+			Request:       field(p, "question"),
+			FinalAnswer:   field(p, "answer"),
+			Feedback:      field(p, "feedback"),
+			ContextDate:   row.ContextDate,
+			Start:         start,
+			End:           eventTime(row),
+			MetaReadPaths: row.MetaReadPaths,
+		})
 	}
 	return groupSortedTraces(turns, traces)
 }
@@ -744,6 +755,37 @@ func extractTraceEnrichmentPhrases(traces []RawEntryRow) []string {
 				}
 			}
 		}
+	}
+	return out
+}
+
+// mergeQAEnrichmentPhrases merges trace enrichment phrases with the QA row's
+// recorded meta_json.read_paths in encounter order, deduplicating by normalized
+// text and enforcing maxQAEnrichmentPhrases so re-extraction never drops
+// read_paths phrases from QA FTS5 chunks.
+func mergeQAEnrichmentPhrases(tracePhrases, readPaths []string) []string {
+	if len(tracePhrases) == 0 && len(readPaths) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(tracePhrases)+len(readPaths))
+	var out []string
+	add := func(val string) {
+		val = strings.TrimSpace(val)
+		if val == "" || len(out) >= maxQAEnrichmentPhrases {
+			return
+		}
+		key := NormalizeText(val)
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, val)
+	}
+	for _, phrase := range tracePhrases {
+		add(phrase)
+	}
+	for _, rawPath := range readPaths {
+		add(cleanRepoRelativePath(rawPath))
 	}
 	return out
 }
