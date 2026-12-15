@@ -105,13 +105,17 @@ type App struct {
 	overviewPendingAfterRecovery bool
 
 	motionRuns struct {
-		projectList  uint64
-		rawPage      uint64
-		rawList      uint64
-		docScrollKey string
-		docEnter     uint64
-		docBodyKey   string
-		docBodyFade  uint64
+		projectList     uint64
+		rawPage         uint64
+		rawList         uint64
+		forgottenPage   uint64
+		forgottenList   uint64
+		forgottenDetail uint64
+		mgmtPage        uint64
+		docScrollKey    string
+		docEnter        uint64
+		docBodyKey      string
+		docBodyFade     uint64
 	}
 	poseEnter               poseEnterTracker
 	projectCreate           projectCreateState

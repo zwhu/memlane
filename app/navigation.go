@@ -130,6 +130,7 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	if page == "知识" && a.kind == "文档读取" {
 		if p, ok := a.current(); ok {
 			st := a.docReadsStateFor(p)
+			st.EnterRun++
 			if !st.Loaded && !st.Loading {
 				a.loadProjectDocReads(p, false)
 			} else if st.Loaded && st.Stale && !st.Loading {
@@ -138,11 +139,18 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		}
 		return
 	}
-	if page != "总览" && page != "设置" && page != "用户画像" && !(page == "知识" && a.kind == "管理") {
+	if page == "知识" && a.kind == "管理" {
+		a.motionRuns.mgmtPage++
+		return
+	}
+	if page != "总览" && page != "设置" && page != "用户画像" {
 		s := a.state()
 		if page == "知识" && a.kind == "知识" {
 			a.requestKnowledgeFeed(s, knowledgeKeepRange)
 		} else if page == "知识" && a.kind == "遗忘盒子" {
+			a.motionRuns.forgottenPage++
+			a.motionRuns.forgottenList++
+			a.motionRuns.forgottenDetail++
 			a.loadForgottenMemories(s, false)
 		} else {
 			if page == "知识" && a.kind != "知识" && a.kind != "管理" {

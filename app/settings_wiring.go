@@ -141,6 +141,9 @@ func (a *App) openProjectSettings(index int) {
 	if index < 0 || index >= len(a.Config.Projects) {
 		return
 	}
+	if !(a.page == "知识" && a.kind == "管理" && a.project == index) {
+		a.motionRuns.mgmtPage++
+	}
 	id, origin := a.Config.Projects[index].ID, a.readingLocation()
 	a.navigateKind("知识", index, "管理")
 	a.access.OpenProject, a.settingsOrigin, a.access.RevealQueueProject = id, origin, ""

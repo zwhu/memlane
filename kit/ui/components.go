@@ -151,6 +151,10 @@ func horizontalIndicatorKey(kind, key string, labels []string) string {
 }
 
 func UnderlineTabs(c *mygoui.Context, tok *Tokens, key, label string, selected *int, labels []string, onChange func()) mygoui.Element {
+	return UnderlineTabsWithReselect(c, tok, key, label, selected, labels, onChange, nil)
+}
+
+func UnderlineTabsWithReselect(c *mygoui.Context, tok *Tokens, key, label string, selected *int, labels []string, onChange func(), onReselect func(int)) mygoui.Element {
 	tabH := ListHeaderH - 1
 	parts := mygoui.TabsBase(c.Key(key), selected, len(labels))
 	list := parts.List.Label(label).Height(tabH).Gap(Sp5).AlignItems(mygoui.Stretch).Shrink(0)
@@ -158,13 +162,17 @@ func UnderlineTabs(c *mygoui.Context, tok *Tokens, key, label string, selected *
 	anyInteractive := list.Hovered()
 	list.Children(func() {
 		for idx, text := range labels {
-			tab := parts.Tab(idx).Cursor(mygoui.CursorPointer).Height(tabH).Padding(0, 0).AlignItems(mygoui.Center).FocusRing(false)
+			i := idx
+			tab := parts.Tab(i).Cursor(mygoui.CursorPointer).Height(tabH).Padding(0, 0).AlignItems(mygoui.Center).FocusRing(false)
 			if tab.Hovered() || tab.Focused() {
 				anyInteractive = true
 			}
 			color, weight := tok.Text2, 400
-			if idx == *selected {
+			if i == *selected {
 				color, weight, activeTab = tok.Text1, 550, tab
+				if onReselect != nil {
+					tab.OnClick(func() { onReselect(i) })
+				}
 			} else if tab.Hovered() {
 				color = tok.Text1
 			}

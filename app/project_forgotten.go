@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -179,6 +180,10 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 				rows = append(rows, item)
 			}
 			s.Items, s.ForgottenMeta = rows, meta
+			if !silent {
+				a.motionRuns.forgottenList++
+				a.motionRuns.forgottenDetail++
+			}
 			if len(rows) == 0 {
 				stopForgottenDetailRead(s)
 				s.Selected = nil
@@ -310,25 +315,36 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 			renderReadingErrorRow(c, s.Error, "重试读取", func() { a.loadForgottenMemories(s, false) })
 		},
 		ListBody: func() {
-			a.renderReadingList(c, s, readingListSpec{
-				ListKey: "forgotten-list-" + a.routeKey(), ThemeKey: "forgotten-list-content",
-				ListLabel: "遗忘盒子列表", LoadingLabel: "正在读取遗忘盒子…", EmptyKey: "forgotten-empty", EmptyTitle: "暂无已遗忘记忆",
-				Gap: sp1, SkeletonCount: 4, CompactSkeletonPad: true,
-				RowLabel: func(n int) string { return s.Items[n].Title },
-				RenderRow: func(n int) {
-					i := s.Items[n]
-					kitui.MetaListCard(c, &tok.Tokens, kitui.MetaListCardOptions{
-						Key:       "fitem-" + i.Key(),
-						TitleSlot: func() { kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 500, 1.5, tok.Text1).MaxLines(2) },
-						Badges: func() {
-							v4NeutralChip(c, "已遗忘", "记忆状态：已遗忘")
-							if i.SourceDocument != "" {
-								homeText(c, "已被新结论替代", homeMeta).SingleLine().MinWidth(0)
-							}
-						},
-					})
-				},
-				OnSelect: func(n int) { a.projectUI.InfoOpen = false; a.selectForgottenMemory(s, s.Items[n]) },
+			body := ui.Column(c.Key(fmt.Sprintf("forgotten-list-body-%d", a.motionRuns.forgottenPage))).Grow(1).MinHeight(0).FillWidth()
+			a.poseEnter.PageEnter(c, body, "forgotten-list-body", a.motionRuns.forgottenPage)
+			body.Children(func() {
+				a.renderReadingList(c, s, readingListSpec{
+					ListKey: "forgotten-list-" + a.routeKey(), ThemeKey: "forgotten-list-content",
+					ListLabel: "遗忘盒子列表", LoadingLabel: "正在读取遗忘盒子…", EmptyKey: "forgotten-empty", EmptyTitle: "暂无已遗忘记忆",
+					Gap: sp1, SkeletonCount: 4, CompactSkeletonPad: true,
+					RowLabel: func(n int) string { return s.Items[n].Title },
+					RenderRow: func(n int) {
+						i := s.Items[n]
+						card := kitui.MetaListCard(c, &tok.Tokens, kitui.MetaListCardOptions{
+							Key:       "fitem-" + i.Key(),
+							TitleSlot: func() { kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 500, 1.5, tok.Text1).MaxLines(2) },
+							Badges: func() {
+								v4NeutralChip(c, "已遗忘", "记忆状态：已遗忘")
+								if i.SourceDocument != "" {
+									homeText(c, "已被新结论替代", homeMeta).SingleLine().MinWidth(0)
+								}
+							},
+						})
+						if n < 8 {
+							a.poseEnter.StaggerEnter(c, card, "fitem-"+i.Key(), n, a.motionRuns.forgottenList, !s.ForgottenAppending)
+						}
+					},
+					OnSelect: func(n int) {
+						a.projectUI.InfoOpen = false
+						a.motionRuns.forgottenDetail++
+						a.selectForgottenMemory(s, s.Items[n])
+					},
+				})
 			})
 		},
 		ListFooterLabel: "遗忘盒子加载状态",
@@ -339,11 +355,21 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 		DetailFooterLabel: "遗忘盒子阅读栏",
 	}
 	if s.Selected == nil {
-		opts.DetailFooter = func() { homeText(c, "只读查看 · 已停止参与自动召回", homeMeta) }
-		if s.Loaded && len(s.Items) == 0 && s.Error == "" {
-			opts.DetailEmpty, opts.DetailEmptyTitle, opts.DetailEmptyHint = true, "遗忘盒子为空", "被新结论完整替代的旧记忆会收纳在这里，供只读查阅，不再参与自动召回。"
-		} else if s.Loaded || !s.Loading || s.Error != "" {
-			opts.DetailEmpty, opts.DetailEmptyTitle, opts.DetailEmptyHint = true, "选择一条已遗忘记忆", s.Error
+		opts.DetailPane = func() {
+			emptyTitle, emptyHint := "选择一条已遗忘记忆", s.Error
+			if s.Loaded && len(s.Items) == 0 && s.Error == "" {
+				emptyTitle, emptyHint = "遗忘盒子为空", "被新结论完整替代的旧记忆会收纳在这里，供只读查阅，不再参与自动召回。"
+			}
+			ui.Column(c.Key("forgotten-detail-panel")).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
+				fadeHost := ui.Column(c.Key(fmt.Sprintf("forgotten-detail-empty-%d", a.motionRuns.forgottenDetail))).Grow(1).MinHeight(0).FillWidth()
+				a.poseEnter.ContentFade(c, fadeHost, "forgotten-detail-fade", a.motionRuns.forgottenDetail)
+				fadeHost.Children(func() {
+					kitui.EmptyState(c, &tok.Tokens, "forgotten-detail-empty-state", emptyTitle, emptyHint)
+				})
+				kitui.PaneFooter(c, &tok.Tokens, "遗忘盒子阅读栏", func() {
+					homeText(c, "只读查看 · 已停止参与自动召回", homeMeta)
+				})
+			})
 		}
 		kitui.SplitReadingShell(c, &tok.Tokens, opts)
 		return
@@ -366,34 +392,38 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 		homeText(c, i.Title, homeHeading).FontSize(fsTitle).LineHeight(1.35).MinWidth(0).MaxLines(4)
 	}
 	opts.DetailBody = func() {
-		switch {
-		case i.BodyLoaded && i.ReadingState == "ready":
-			if strings.TrimSpace(i.Body) != "" {
-				markdown.View(c.Key("forgotten-body-"+key), i.Body, a.v4MarkdownOptions(fsReading))
-			} else {
-				ui.Text(c, "该已遗忘记忆暂无正文内容。").Font(fontUI).FontSize(fsReading).LineHeight(1.8).TextColor(tok.Text2)
-			}
-		case i.ReadingState == "error":
-			kitui.AlertBanner(c, &tok.Tokens, "forgotten-detail-err-"+key, "danger", "正文读取失败", orDefault(i.ReadingError, "请稍后重试读取"), func() {
-				kitui.SmallButton(c, &tok.Tokens, "重试读取", nil, func() {
-					a.selectForgottenMemory(s, *i)
+		fadeHost := ui.Column(c.Key(fmt.Sprintf("forgotten-detail-body-%s-%d", key, a.motionRuns.forgottenDetail))).FillWidth().Gap(sp3)
+		a.poseEnter.ContentFade(c, fadeHost, "forgotten-detail-fade", a.motionRuns.forgottenDetail)
+		fadeHost.Children(func() {
+			switch {
+			case i.BodyLoaded && i.ReadingState == "ready":
+				if strings.TrimSpace(i.Body) != "" {
+					markdown.View(c.Key("forgotten-body-"+key), i.Body, a.v4MarkdownOptions(fsReading))
+				} else {
+					ui.Text(c, "该已遗忘记忆暂无正文内容。").Font(fontUI).FontSize(fsReading).LineHeight(1.8).TextColor(tok.Text2)
+				}
+			case i.ReadingState == "error":
+				kitui.AlertBanner(c, &tok.Tokens, "forgotten-detail-err-"+key, "danger", "正文读取失败", orDefault(i.ReadingError, "请稍后重试读取"), func() {
+					kitui.SmallButton(c, &tok.Tokens, "重试读取", nil, func() {
+						a.selectForgottenMemory(s, *i)
+					})
 				})
-			})
-		case i.ReadingState == "unavailable":
-			kitui.AlertBanner(c, &tok.Tokens, "forgotten-detail-unavail-"+key, "warn", "内容暂不可用", orDefault(i.ReadingError, "该记忆已不在遗忘盒子中，请刷新列表"), func() {
-				kitui.SmallButton(c, &tok.Tokens, "刷新列表", nil, func() {
-					a.loadForgottenMemories(s, false)
+			case i.ReadingState == "unavailable":
+				kitui.AlertBanner(c, &tok.Tokens, "forgotten-detail-unavail-"+key, "warn", "内容暂不可用", orDefault(i.ReadingError, "该记忆已不在遗忘盒子中，请刷新列表"), func() {
+					kitui.SmallButton(c, &tok.Tokens, "刷新列表", nil, func() {
+						a.loadForgottenMemories(s, false)
+					})
 				})
+			}
+			renderDetailSection(c, "", sp4, func() {
+				kitui.KVRow(c, &tok.Tokens, "记忆标识", i.ID, true, nil)
+				if i.Date != "" {
+					kitui.KVRow(c, &tok.Tokens, "生效日期", i.Date, true, nil)
+				}
+				if i.SourceDocument != "" {
+					a.renderForgottenReplacementRow(c, s, *i)
+				}
 			})
-		}
-		renderDetailSection(c, "", sp4, func() {
-			kitui.KVRow(c, &tok.Tokens, "记忆标识", i.ID, true, nil)
-			if i.Date != "" {
-				kitui.KVRow(c, &tok.Tokens, "生效日期", i.Date, true, nil)
-			}
-			if i.SourceDocument != "" {
-				a.renderForgottenReplacementRow(c, s, *i)
-			}
 		})
 	}
 	_, canCopy := CopyBody(i.Body, i.BodyLoaded && i.ReadingState == "ready" && strings.TrimSpace(i.Body) != "", i.ReadingState == "unavailable")

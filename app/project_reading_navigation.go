@@ -63,6 +63,7 @@ func (a *App) switchProjectKind(kind string) {
 	n.RawRecall = nil
 	switch kind {
 	case "管理":
+		a.motionRuns.mgmtPage++
 		if p, ok := a.current(); ok {
 			a.access.OpenProject = p.ID
 		}
@@ -71,11 +72,15 @@ func (a *App) switchProjectKind(kind string) {
 		a.requestKnowledgeFeed(n, knowledgeKeepRange)
 		return
 	case "遗忘盒子":
+		a.motionRuns.forgottenPage++
+		a.motionRuns.forgottenList++
+		a.motionRuns.forgottenDetail++
 		a.loadForgottenMemories(n, false)
 		return
 	case "文档读取":
 		if p, ok := a.current(); ok {
 			st := a.docReadsStateFor(p)
+			st.EnterRun++
 			if !st.Loaded && !st.Loading {
 				a.loadProjectDocReads(p, false)
 			} else if st.Loaded && st.Stale && !st.Loading {

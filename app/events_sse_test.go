@@ -697,7 +697,7 @@ func TestEventStreamSessionUpdatedRefreshesDocReadsSilentlyAndRefreshParam(t *te
 	st := a.docReadsStateFor(a.Config.Projects[0])
 	drainReading(t, updates, func() bool { return st.Loaded && !st.Loading })
 	st.TreeOpen = map[string]string{"": "all", "docs": "full"}
-	st.TreeInitialized = true
+	st.TreeUserTouched = true
 	st.L1Scroll.Y = 88
 	st.WavePending = false
 

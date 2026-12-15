@@ -608,3 +608,225 @@ func TestDocReadTreeRule1CompressionTailFoldAndSort(t *testing.T) {
 		t.Fatalf("asc sort did not put README.md before AGENTS.md while keeping files before dirs: %+v, %+v", rowsAsc[0].Node, rowsAsc[1].Node)
 	}
 }
+
+func TestDocReadsTreeUserTouchedAutoExpandOnSSERefillAndRespectsManualCollapse(t *testing.T) {
+	stage := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/capabilities":
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
+		case "/api/projects/p-touch/doc-reads":
+			daily := make([]int, 91)
+			cnt := 0
+			if stage > 0 {
+				cnt = 5
+				daily[90] = 5
+			}
+			writeJSON(w, api.ProjectDocReadsResponse{
+				ProjectID:         "p-touch",
+				DatasetID:         "ds-touch",
+				TodayDate:         "2026-12-15",
+				ActiveSessions30d: 10,
+				Dirs:              []api.ProjectDocReadDir{{Path: "docs", Sessions30d: cnt, DailySessions: daily}},
+				Items:             []api.ProjectDocReadItem{{Path: "docs/guide.md", ExistsOnDisk: true, Sessions30d: cnt, DailySessions: daily}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{
+		ServiceURL:     srv.URL,
+		ProjectControl: readingControlConfig(t, srv.URL),
+		Projects:       []Project{{ID: "p-touch", Name: "TouchProj", Path: "/tmp/touch", Dataset: "ds-touch"}},
+	}, nil)
+	a.access.Loaded = true
+	a.access.Next = time.Now().Add(time.Hour)
+	a.monitor.EngineStatus = "已连接"
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+
+	a.navigateKind("知识", 0, "文档读取")
+	st := a.docReadsStateFor(a.Config.Projects[0])
+	drainReading(t, updates, func() bool { return st.Loaded && !st.Loading })
+	if st.TreeOpen["docs"] != "" {
+		t.Fatalf("0-read docs/ should stay collapsed initially, got %v", st.TreeOpen)
+	}
+
+	// Stage 1: SSE brings real non-zero reads while !TreeUserTouched -> docs/ auto-expands!
+	stage = 1
+	a.handleGatewayEvent(api.GatewayEvent{Kind: "session_updated", ProjectID: "p-touch", DatasetID: "ds-touch"})
+	drainReading(t, updates, func() bool { return !st.Loading && st.Resp.Items[0].Sessions30d == 5 })
+	if st.TreeOpen["docs"] == "" {
+		t.Fatalf("expected docs/ to auto-expand when SSE delivers non-zero reads while !TreeUserTouched; treeOpen=%v", st.TreeOpen)
+	}
+
+	// User manually collapses docs/ -> TreeUserTouched=true -> subsequent SSE must respect manual collapse!
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.Frame()
+	clickProjectUI(t, tt, "docs/")
+	if !st.TreeUserTouched || st.TreeOpen["docs"] != "" {
+		t.Fatalf("manual collapse should set TreeUserTouched=true and close docs/: touched=%v open=%v", st.TreeUserTouched, st.TreeOpen)
+	}
+	stage = 2
+	a.handleGatewayEvent(api.GatewayEvent{Kind: "session_updated", ProjectID: "p-touch", DatasetID: "ds-touch"})
+	drainReading(t, updates, func() bool { return !st.Loading })
+	if st.TreeOpen["docs"] != "" {
+		t.Fatalf("SSE after manual collapse must keep docs/ collapsed, got %v", st.TreeOpen)
+	}
+}
+
+func TestDocReadsL1LongFilenameNoOverlapAndCountRightAligned(t *testing.T) {
+	daily := make([]int, 91)
+	daily[90] = 9
+	a := New(Config{
+		Projects: []Project{{ID: "p-long", Name: "LongProj", Path: "/tmp/long", Dataset: "ds-long"}},
+	}, nil)
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+	a.navigateKind("知识", 0, "文档读取")
+	st := a.docReadsStateFor(a.Config.Projects[0])
+	st.Loaded = true
+	st.Loading = false
+	st.Resp = api.ProjectDocReadsResponse{
+		ProjectID:         "p-long",
+		DatasetID:         "ds-long",
+		TodayDate:         "2026-12-15",
+		ActiveSessions30d: 100,
+		Dirs: []api.ProjectDocReadDir{
+			{Path: "docs", Sessions30d: 9, DailySessions: daily},
+			{Path: "docs/engineering", Sessions30d: 9, DailySessions: daily},
+		},
+		Items: []api.ProjectDocReadItem{
+			{Path: "AGENTS.md", ExistsOnDisk: true, Sessions30d: 45, DailySessions: daily},
+			{Path: "docs/a.md", ExistsOnDisk: true, Sessions30d: 2, DailySessions: daily},
+			{Path: "docs/engineering/runtime-package-cleanup-incident-20261111.md", ExistsOnDisk: false, Sessions30d: 9, DailySessions: daily},
+			{Path: "docs/engineering/workflow.md", ExistsOnDisk: true, Sessions30d: 7, DailySessions: daily},
+		},
+	}
+	st.TreeOpen = map[string]string{"": "all", "docs": "full", "docs/engineering": "full"}
+	st.TreeUserTouched = true
+
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.Frame()
+	// Check that no rendered text in the long filename row intrudes into the heatmap strip (starts at 11-16 tick X).
+	tickRect, ok := tt.Find("11-16")
+	if !ok {
+		t.Fatalf("missing 11-16 axis tick; texts=%v", tt.Texts())
+	}
+	goneRect, ok := tt.Find(" · 已不在仓库")
+	if !ok {
+		t.Fatalf("missing removed suffix for long filename; texts=%v", tt.Texts())
+	}
+	if goneRect.X+goneRect.W > tickRect.X {
+		t.Fatalf("long filename row intruded into heatmap strip: suffix right=%.1f > heat start=%.1f", goneRect.X+goneRect.W, tickRect.X)
+	}
+	// Check right-alignment of count numbers (45 vs 7) under right edge of right column.
+	r45, ok45 := tt.Find("45")
+	r7, ok7 := tt.Find("7")
+	if !ok45 || !ok7 {
+		t.Fatalf("missing session counts 45 (%v) or 7 (%v)", ok45, ok7)
+	}
+	diff := (r45.X + r45.W) - (r7.X + r7.W)
+	if diff < -1.5 || diff > 1.5 {
+		t.Fatalf("count right edges not aligned: 45 right=%.1f, 7 right=%.1f", r45.X+r45.W, r7.X+r7.W)
+	}
+}
+
+func TestProjectFiveTabsUnifiedTransitionMotionAndIdleZeroCPU(t *testing.T) {
+	a := projectUIFixture()
+	a.access.Loaded = true
+	a.access.Next = time.Now().Add(time.Hour)
+	a.access.Directory = settings.AccessDirectory{
+		Projects: []settings.AccessProject{{ID: a.Config.Projects[0].ID, Name: a.Config.Projects[0].Name, Dataset: a.Config.Projects[0].Dataset}},
+	}
+	q := a.settingsController.ProjectQueue(a.access.Directory.Projects[0])
+	q.Loaded = true
+	q.Next = time.Now().Add(time.Hour)
+	// Seed docReads and forgotten panes so transitions render cleanly without network.
+	daily := make([]int, 91)
+	daily[90] = 3
+	stDoc := a.docReadsStateFor(a.Config.Projects[0])
+	stDoc.Loaded = true
+	stDoc.Resp = api.ProjectDocReadsResponse{
+		ProjectID:         a.Config.Projects[0].ID,
+		DatasetID:         a.Config.Projects[0].Dataset,
+		TodayDate:         "2026-12-15",
+		ActiveSessions30d: 10,
+		Items:             []api.ProjectDocReadItem{{Path: "AGENTS.md", ExistsOnDisk: true, Sessions30d: 3, DailySessions: daily}},
+	}
+	// Seed raw records and forgotten panes with loaded items so idle-settle checks measure
+	// transition motion (empty states intentionally run ambient floating blocks).
+	a.page, a.kind = "知识", "原始记录"
+	rPane := a.state()
+	rawSess := Item{ID: "sess-1", Dataset: a.Config.Projects[0].Dataset, Kind: "会话", Title: "示例会话", BodyLoaded: true, Session: &Session{ID: "sess-1", Dataset: a.Config.Projects[0].Dataset}}
+	rPane.Loaded, rPane.Items, rPane.Selected = true, []Item{rawSess}, &rawSess
+	a.page, a.kind = "知识", "遗忘盒子"
+	fPane := a.state()
+	fItem := Item{ID: "f-1", Dataset: a.Config.Projects[0].Dataset, Kind: "遗忘盒子", Title: "已遗忘旧结论", Body: "旧内容", BodyLoaded: true, ReadingState: "ready"}
+	fPane.Loaded, fPane.Items, fPane.Selected = true, []Item{fItem}, &fItem
+	a.page, a.kind = "知识", "知识"
+
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.Frame()
+	// Settle initial frames.
+	for range 80 {
+		tt.Advance(20 * time.Millisecond)
+		tt.Frame()
+	}
+
+	checkTabTransition := func(tabLabel string) {
+		t.Helper()
+		clickProjectUI(t, tt, tabLabel)
+		if !tt.FramePending() {
+			t.Fatalf("switching to tab %q did not trigger transition animation frame", tabLabel)
+		}
+		for range 100 {
+			tt.Advance(20 * time.Millisecond)
+			tt.Frame()
+			if !tt.FramePending() {
+				break
+			}
+		}
+		if tt.FramePending() {
+			t.Fatalf("tab %q transition did not settle to 0%% idle CPU after 2s", tabLabel)
+		}
+	}
+
+	checkTabTransition("原始记录")
+	checkTabTransition("文档读取")
+	// Drill into L2 inside 文档读取, then switch directly to 遗忘盒子 — must keep unified UnderlineTabs + animate!
+	a.openDocReadLevel2(a.Config.Projects[0], "AGENTS.md", "", "", "")
+	tt.Frame()
+	if stDoc.Level != 2 {
+		t.Fatalf("expected L2 inside 文档读取")
+	}
+	// Check tab transition for 遗忘盒子 in both empty state (animates on enter) and populated state (settles to 0% idle CPU).
+	clickProjectUI(t, tt, "遗忘盒子")
+	if !tt.FramePending() {
+		t.Fatalf("switching to empty 遗忘盒子 did not trigger transition animation frame")
+	}
+	// Now populate 遗忘盒子 directly (simulating loaded data) and verify it settles to 0% idle CPU.
+	fPane = a.state()
+	fPane.Loaded, fPane.Loading, fPane.Items, fPane.Selected = true, false, []Item{fItem}, &fItem
+	tt.Frame()
+	for range 100 {
+		tt.Advance(20 * time.Millisecond)
+		tt.Frame()
+		if !tt.FramePending() {
+			break
+		}
+	}
+	if tt.FramePending() {
+		t.Fatalf("populated 遗忘盒子 transition did not settle to 0%% idle CPU after 2s")
+	}
+	checkTabTransition("管理")
+	checkTabTransition("文档读取")
+	// Re-clicking active 文档读取 tab while on L2 returns to L1 via UnderlineTabsWithReselect!
+	clickProjectUI(t, tt, "文档读取")
+	tt.Frame()
+	if stDoc.Level != 1 {
+		t.Fatalf("re-clicking active 文档读取 tab from L2 did not return to L1: level=%d", stDoc.Level)
+	}
+}

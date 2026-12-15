@@ -144,10 +144,7 @@ func buildDocReadTree(resp api.ProjectDocReadsResponse, rangeDays int) *docReadT
 		for !k.IsFile && len(k.Children) == 1 {
 			only := k.Children[0]
 			if only.IsFile {
-				// Rule 1: never flatten top-level dirs into root files, and only flatten
-				// a single-file leaf subdir once (only.Pre == "") so parent dir chains
-				// like .agent/skills/ remain intact above dual-code-review/SKILL.md.
-				if !allowFileFlatten || only.Pre != "" {
+				if !allowFileFlatten {
 					break
 				}
 				only.Pre = k.Name + "/" + only.Pre
@@ -162,8 +159,9 @@ func buildDocReadTree(resp api.ProjectDocReadsResponse, rangeDays int) *docReadT
 		return k
 	}
 
-	var convert func(r *rawNode, isRoot bool) *docReadTreeNode
-	convert = func(r *rawNode, isRoot bool) *docReadTreeNode {
+	var convert func(r *rawNode, depth int) *docReadTreeNode
+	convert = func(r *rawNode, depth int) *docReadTreeNode {
+		isRoot := depth == 0
 		if r.item != nil && len(r.kids) == 0 {
 			cnt, _ := itemRangeStats(*r.item, rangeDays)
 			readDocs := 0
@@ -191,12 +189,19 @@ func buildDocReadTree(resp api.ProjectDocReadsResponse, rangeDays int) *docReadT
 		}
 		if r.item != nil {
 			// Rare case: path is both a file and a directory prefix; keep file as direct child.
-			leaf := convert(&rawNode{name: r.name, path: r.path, item: r.item, ignored: r.ignored}, false)
+			leaf := convert(&rawNode{name: r.name, path: r.path, item: r.item, ignored: r.ignored}, depth+1)
 			node.Children = append(node.Children, leaf)
 		}
+		// Rule 1:
+		// - depth == 0 (repo root): never flatten top-level subdirs into root files.
+		// - depth == 1 with only 1 child dir: don't flatten that child dir into a file so
+		//   single-chain dirs like .agent/skills/ merge at top level above dual-code-review/SKILL.md.
+		// - depth >= 2 (or depth == 1 with siblings): allow flattening single-file subtrees
+		//   including multi-level single-file chains like routes/user/profile/README.md.
+		allowFileFlatten := depth >= 2 || (depth == 1 && (len(r.kids) > 1 || r.item != nil))
 		for _, childRaw := range r.kids {
-			child := convert(childRaw, false)
-			child = compress(child, !isRoot)
+			child := convert(childRaw, depth+1)
+			child = compress(child, allowFileFlatten)
 			node.Children = append(node.Children, child)
 		}
 		// Aggregate total/read counts and fallback session metrics.
@@ -248,7 +253,7 @@ func buildDocReadTree(resp api.ProjectDocReadsResponse, rangeDays int) *docReadT
 		return node
 	}
 
-	root := convert(rawRoot, true)
+	root := convert(rawRoot, 0)
 	// Ensure compressed directory chains re-bind to their final compressed path in dirMap.
 	var rebindDirs func(n *docReadTreeNode)
 	rebindDirs = func(n *docReadTreeNode) {
@@ -361,6 +366,11 @@ func layoutDocReadDir(n *docReadTreeNode, treeOpen map[string]string, rangeDays 
 			if docTreeNodeSessions(k, rangeDays) > 0 {
 				moreRead++
 			}
+		}
+		// In ascending mode (会话 ↑), keep the top "N 篇未被读取" row independent so it is
+		// never swallowed into the bottom "其余 M 项" row.
+		if sortAsc && foldZero {
+			return docReadDirLayout{Shown: shown, MoreCount: more, MoreReadCount: moreRead, ZeroCount: len(zeroFiles)}
 		}
 		totalMore := more
 		if foldZero {

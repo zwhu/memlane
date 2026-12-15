@@ -24,9 +24,11 @@ type projectDocReadsState struct {
 	RangeDays            int  // 30 or 90
 	SortAsc              bool // false = 会话 ↓ (default, high→low), true = 会话 ↑ (low→high, unread first)
 	TreeOpen             map[string]string
-	TreeInitialized      bool
+	TreeUserTouched      bool
 	Stale                bool
 	SilentRefreshPending bool
+	SilentRetryTimer     *time.Timer
+	EnterRun             uint64
 	WavePending          bool
 	WaveStart            time.Time
 	WaveRun              uint64
@@ -153,6 +155,10 @@ func (a *App) invalidateDocReads(dataset string) {
 	for id, st := range a.docReads {
 		if st == nil || dataset == "" || api.SameDataset(st.DatasetID, dataset) {
 			if st != nil {
+				if st.SilentRetryTimer != nil {
+					st.SilentRetryTimer.Stop()
+					st.SilentRetryTimer = nil
+				}
 				resetDocReadsL3(st)
 				st.LoadSeq++
 				st.SessionsSeq++
@@ -191,6 +197,10 @@ func (a *App) loadProjectDocReadsInternal(p Project, forceRefresh, silent bool) 
 	st.Loading = true
 	st.Stale = false
 	st.SilentRefreshPending = false
+	if st.SilentRetryTimer != nil {
+		st.SilentRetryTimer.Stop()
+		st.SilentRetryTimer = nil
+	}
 	if !silent {
 		st.Error = ""
 	}
@@ -214,12 +224,35 @@ func (a *App) loadProjectDocReadsInternal(p Project, forceRefresh, silent bool) 
 				if !silent || !cur.Loaded {
 					cur.Error = "读取文档统计失败：" + err.Error()
 				}
+				if cur.SilentRefreshPending {
+					cur.SilentRefreshPending = false
+					cur.Stale = true
+					retrySeq := cur.LoadSeq
+					cur.SilentRetryTimer = time.AfterFunc(2*time.Second, func() {
+						if a.Update == nil {
+							return
+						}
+						a.Update(func() {
+							st2 := a.docReads[projectID]
+							if st2 == nil || st2.DatasetID != datasetID || st2.LoadSeq != retrySeq || a.authEpoch != authEpoch {
+								return
+							}
+							st2.SilentRetryTimer = nil
+							if st2.Stale && !st2.Loading {
+								a.refreshDocReadsIfVisible(projectID, datasetID)
+							}
+						})
+					})
+				}
 				return
 			}
 			cur.Error = ""
 			wasLoaded := cur.Loaded
 			cur.Loaded = true
 			cur.Resp = resp
+			if !cur.TreeUserTouched {
+				cur.TreeOpen = autoExpandDocReadTree(buildDocReadTree(resp, cur.RangeDays), cur.RangeDays, cur.SortAsc)
+			}
 			if !silent || !wasLoaded {
 				cur.WavePending = true
 				cur.WaveRun++
@@ -260,6 +293,10 @@ func (a *App) refreshDocReadsIfVisible(projectID, datasetID string) {
 		(projectID != "" && p.ID == projectID) ||
 		(datasetID != "" && api.SameDataset(p.Dataset, datasetID)) {
 		st := a.docReadsStateFor(p)
+		if st.Loading {
+			st.SilentRefreshPending = true
+			return
+		}
 		if st.Loaded {
 			a.loadProjectDocReadsSilent(p)
 		} else {
@@ -339,6 +376,7 @@ func (a *App) openDocReadLevel2(p Project, filePath, from, to, bucketLabel strin
 	st := a.docReadsStateFor(p)
 	resetDocReadsL3(st)
 	st.Level = 2
+	st.EnterRun++
 	st.SelectedPath = filePath
 	st.SelectedBucketFrom = from
 	st.SelectedBucketTo = to
@@ -364,6 +402,7 @@ func (a *App) openDocReadLevel3(st *projectDocReadsState, p Project, sess api.Pr
 	resetDocReadsL3(st)
 	sessCopy := sess
 	st.Level = 3
+	st.EnterRun++
 	st.SelectedSession = &sessCopy
 	st.L3Seq++
 	seq, authEpoch, projectID, datasetID := st.L3Seq, a.authEpoch, p.ID, p.Dataset
@@ -475,6 +514,7 @@ func (a *App) docReadsReturnToL1() bool {
 	st.L1FlashPath = st.SelectedPath
 	st.L1FlashPending = st.L1FlashPath != ""
 	st.Level = 1
+	st.EnterRun++
 	st.SelectedPath = ""
 	return true
 }
@@ -496,6 +536,7 @@ func (a *App) docReadsStepBack() bool {
 		}
 		resetDocReadsL3(st)
 		st.Level = 2
+		st.EnterRun++
 		return true
 	case 2:
 		if st.SelectedBucketFrom != "" {
@@ -624,14 +665,18 @@ func (a *App) docReadsPage(c *ui.Context) {
 	} else if st.Loaded && st.Stale && !st.Loading {
 		a.loadProjectDocReadsSilent(p)
 	}
-	switch st.Level {
-	case 3:
-		a.renderDocReadsL3(c, p, st)
-	case 2:
-		a.renderDocReadsL2(c, p, st)
-	default:
-		a.renderDocReadsL1(c, p, st)
-	}
+	body := ui.Column(c.Key(fmt.Sprintf("doc-reads-body-%s-L%d-%d", p.ID, st.Level, st.EnterRun))).Grow(1).MinHeight(0).FillWidth()
+	a.poseEnter.PageEnter(c, body, "doc-reads-body-"+p.ID, st.EnterRun)
+	body.Children(func() {
+		switch st.Level {
+		case 3:
+			a.renderDocReadsL3(c, p, st)
+		case 2:
+			a.renderDocReadsL2(c, p, st)
+		default:
+			a.renderDocReadsL1(c, p, st)
+		}
+	})
 }
 
 func sortDocReadMatrixItems(items []api.ProjectDocReadItem, rangeDays int, sortAsc bool) {
@@ -696,9 +741,8 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 	}
 
 	root := buildDocReadTree(st.Resp, rangeDays)
-	if st.Loaded && !st.TreeInitialized {
+	if st.Loaded && !st.TreeUserTouched && st.TreeOpen == nil {
 		st.TreeOpen = autoExpandDocReadTree(root, rangeDays, st.SortAsc)
-		st.TreeInitialized = true
 	}
 	if st.TreeOpen == nil {
 		st.TreeOpen = map[string]string{"": "all"}
@@ -751,6 +795,9 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 				}
 				if st.RangeDays != next {
 					st.RangeDays = next
+					if !st.TreeUserTouched && st.Loaded {
+						st.TreeOpen = autoExpandDocReadTree(buildDocReadTree(st.Resp, next), next, st.SortAsc)
+					}
 					st.WavePending = true
 					st.WaveRun++
 				}
@@ -816,7 +863,7 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 					return
 				}
 
-				drawTopDivider := func(row ui.Element, idx int, r docReadTreeRow, prev docReadTreeRow) {
+				drawTopDivider := func(row ui.Element, idx int, r docReadTreeRow, prev docReadTreeRow, prevHovered bool) {
 					if idx == 0 {
 						return
 					}
@@ -826,13 +873,13 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 					}
 					divCol := tok.Border
 					row.Draw(func(painter *ui.Painter, rect ui.Rect) {
-						if !row.Hovered() && rect.W > insetLeft+sp3 {
+						if !row.Hovered() && !prevHovered && rect.W > insetLeft+sp3 {
 							painter.Fill(ui.Rect{X: rect.X + insetLeft, Y: rect.Y, W: rect.W - insetLeft - sp3, H: 1}, divCol, 0)
 						}
 					})
 				}
 
-				renderHeatAndCount := func(rowIdx int, row ui.Element, rowKey string, n *docReadTreeNode, isFolder bool) {
+				renderHeatAndCount := func(rowIdx int, row ui.Element, rowKey string, n *docReadTreeNode, isFolder bool) (hoverIdxOut int, bucketsOut []docReadBucket) {
 					cnt := docTreeNodeSessions(n, rangeDays)
 					isZero := cnt == 0
 					buckets := buildDocReadBuckets(n.DailySessions, today, rangeDays)
@@ -857,17 +904,6 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 							tipName += "/"
 						}
 						canvas.Tooltip(fmt.Sprintf("%s\n%s · %d 场会话读取", tipName, b.Label, b.Count))
-					}
-					if !isFolder {
-						filePath := n.Path
-						canvas.OnClick(func() {
-							if hoverIdx >= 0 {
-								b := buckets[hoverIdx]
-								a.openDocReadLevel2(p, filePath, b.From, b.To, b.Label)
-								return
-							}
-							a.openDocReadLevel2(p, filePath, "", "", "")
-						})
 					}
 					waveStart := st.WaveStart
 					canvas.Draw(func(painter *ui.Painter, rect ui.Rect) {
@@ -901,16 +937,12 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 						}
 					})
 
-					// Col 3: Coverage bar (nodeSessions / activeSess) + count + hover chevron
+					// Col 3: Coverage bar (nodeSessions / activeSess) + right-aligned count + hover chevron
 					denom := max(1, activeSess)
 					cov := min(1.0, float64(cnt)/float64(denom))
 					pct := int(cov*100 + 0.5)
 					covTip := fmt.Sprintf("%d 场会话中有 %d 场读过（%d%%）", activeSess, cnt, pct)
 					barArea := ui.Row(c).Width(rightColW).Shrink(0).AlignItems(ui.Center).Gap(10).Tooltip(covTip)
-					if !isFolder {
-						filePath := n.Path
-						barArea.Cursor(ui.CursorPointer).OnClick(func() { a.openDocReadLevel2(p, filePath, "", "", "") })
-					}
 					barArea.Children(func() {
 						barMaxW := float32(84)
 						barW := float32(0)
@@ -930,15 +962,19 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 						if isZero {
 							cntColor, cntWeight = tok.Text4, 400
 						}
-						ui.Text(c, fmt.Sprintf("%d", cnt)).Font(fontUI).FontSize(fsBody).FontWeight(cntWeight).TextColor(cntColor).FontFeatures("tnum").SingleLine().Grow(1)
+						ui.Row(c).Grow(1).MinWidth(0).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, fmt.Sprintf("%d", cnt)).Font(fontUI).FontSize(fsBody).FontWeight(cntWeight).TextColor(cntColor).FontFeatures("tnum").SingleLine()
+						})
 						if !isFolder && row.Hovered() {
 							ui.Icon(c, kitui.IconChev).FontSize(12).TextColor(tok.Text4).Shrink(0)
 						} else {
 							ui.Box(c).Size(12, 12).Shrink(0)
 						}
 					})
+					return hoverIdx, buckets
 				}
 
+				prevHovered := false
 				for idx, r := range rows {
 					var prev docReadTreeRow
 					if idx > 0 {
@@ -957,29 +993,20 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 						if row.Hovered() {
 							row.Background(tok.Hover)
 						}
-						drawTopDivider(row, idx, r, prev)
+						drawTopDivider(row, idx, r, prev, prevHovered)
+						prevHovered = row.Hovered()
 						dirPath := n.Path
-						dirNode := n
 						toggleDir := func() {
+							st.TreeUserTouched = true
 							if st.TreeOpen[dirPath] != "" {
 								delete(st.TreeOpen, dirPath)
 							} else {
-								nonZero := 0
-								for _, k := range dirNode.Children {
-									if docTreeNodeSessions(k, rangeDays) > 0 {
-										nonZero++
-									}
-								}
-								if nonZero > docTreeNormLimit {
-									st.TreeOpen[dirPath] = "peek"
-								} else {
-									st.TreeOpen[dirPath] = "full"
-								}
+								st.TreeOpen[dirPath] = "normal"
 							}
 						}
 						row.OnClick(toggleDir)
 						row.Children(func() {
-							ui.Row(c).Grow(1).MinWidth(180).Padding(0, 0, 0, indent).AlignItems(ui.Center).Gap(6).Children(func() {
+							ui.Row(c).Grow(1).MinWidth(0).Clip().FillHeight().Padding(0, 0, 0, indent).AlignItems(ui.Center).Gap(6).Children(func() {
 								ico := kitui.IconChev
 								if isOpen {
 									ico = kitui.IconDown
@@ -990,7 +1017,7 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 									if isZero {
 										nameColor, nameWeight = tok.Text2, 500
 									}
-									ui.Text(c, n.Name+"/").Font(fontMono).FontSize(12.5).FontWeight(nameWeight).TextColor(nameColor).SingleLine()
+									ui.Text(c, n.Name+"/").Font(fontMono).FontSize(12.5).FontWeight(nameWeight).TextColor(nameColor).SingleLine().MinWidth(0)
 									ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
 										ui.Text(c, fmt.Sprintf("%d / %d 篇被读取", n.ReadDocs, n.TotalDocs)).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
 										if n.GitIgnored {
@@ -1012,7 +1039,8 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 						if row.Hovered() {
 							row.Background(tok.Hover)
 						}
-						drawTopDivider(row, idx, r, prev)
+						drawTopDivider(row, idx, r, prev, prevHovered)
+						prevHovered = row.Hovered()
 						if st.L1FlashPath == n.Path && !reduceMotion && !st.L1FlashStart.IsZero() {
 							flashStart := st.L1FlashStart
 							flashCol := tok.AccentSofter
@@ -1027,24 +1055,37 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 							})
 						}
 						filePath := n.Path
+						hoverIdx := -1
+						var rowBuckets []docReadBucket
 						row.Children(func() {
 							nameColor, nameWeight := tok.Text1, 500
 							if isZero {
 								nameColor, nameWeight = tok.Text2, 400
 							}
-							ui.Row(c).Grow(1).MinWidth(180).Padding(0, 0, 0, indent+18).AlignItems(ui.Center).Gap(0).Tooltip(filePath).OnClick(func() {
-								a.openDocReadLevel2(p, filePath, "", "", "")
-							}).Children(func() {
+							maxNameRunes := max(18, 34-r.Depth*2)
+							if n.Item != nil && !n.Item.ExistsOnDisk {
+								maxNameRunes = max(14, maxNameRunes-7)
+							}
+							nameDisplay := middleEllipsisPath(n.Name, maxNameRunes)
+							ui.Row(c).Grow(1).MinWidth(0).Clip().FillHeight().Padding(0, 0, 0, indent+18).AlignItems(ui.Center).Gap(0).Tooltip(filePath).Children(func() {
 								if n.Pre != "" {
-									preDisplay := fitPrefixSegments(n.Pre, 24)
-									ui.Text(c, preDisplay).Font(fontMono).FontSize(12.5).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(1).MinWidth(0)
+									preDisplay := fitPrefixSegments(n.Pre, max(8, 22-r.Depth*2))
+									ui.Text(c, preDisplay).Font(fontMono).FontSize(12.5).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(20).MinWidth(0)
 								}
-								ui.Text(c, n.Name).Font(fontMono).FontSize(12.5).FontWeight(nameWeight).TextColor(nameColor).SingleLine().Shrink(0)
+								ui.Text(c, nameDisplay).Font(fontMono).FontSize(12.5).FontWeight(nameWeight).TextColor(nameColor).SingleLine().Shrink(1).MinWidth(0)
 								if n.Item != nil && !n.Item.ExistsOnDisk {
 									ui.Text(c, " · 已不在仓库").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text4).SingleLine().Shrink(0)
 								}
 							})
-							renderHeatAndCount(idx, row, rowKey, n, false)
+							hoverIdx, rowBuckets = renderHeatAndCount(idx, row, rowKey, n, false)
+						})
+						row.OnClick(func() {
+							if hoverIdx >= 0 && hoverIdx < len(rowBuckets) {
+								b := rowBuckets[hoverIdx]
+								a.openDocReadLevel2(p, filePath, b.From, b.To, b.Label)
+								return
+							}
+							a.openDocReadLevel2(p, filePath, "", "", "")
 						})
 
 					case docRowTailZero:
@@ -1057,7 +1098,8 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 						if row.Hovered() {
 							row.Background(tok.Hover)
 						}
-						drawTopDivider(row, idx, r, prev)
+						drawTopDivider(row, idx, r, prev, prevHovered)
+						prevHovered = row.Hovered()
 						row.Children(func() {
 							col := tok.Text3
 							if row.Hovered() {
@@ -1068,6 +1110,7 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 								ui.Text(c, label).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(col).FontFeatures("tnum").SingleLine()
 							})
 						}).OnClick(func() {
+							st.TreeUserTouched = true
 							st.TreeOpen[parentPath+"#zero"] = "open"
 						})
 
@@ -1084,7 +1127,8 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 						if row.Hovered() {
 							row.Background(tok.Hover)
 						}
-						drawTopDivider(row, idx, r, prev)
+						drawTopDivider(row, idx, r, prev, prevHovered)
+						prevHovered = row.Hovered()
 						row.Children(func() {
 							col := tok.Text3
 							if row.Hovered() {
@@ -1095,6 +1139,7 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 								ui.Text(c, label).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(col).FontFeatures("tnum").SingleLine()
 							})
 						}).OnClick(func() {
+							st.TreeUserTouched = true
 							st.TreeOpen[parentPath] = "all"
 						})
 					}
@@ -1216,14 +1261,13 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 						return
 					}
 
-					// Top peak label above bar chart reference line
+					// 112px self-drawn Bar Chart (peak label sits cleanly in topPad=18px top-right)
+					chartBox := ui.Box(c.Key("doc-l2-bars-"+matchedItem.Path)).FillWidth().Height(112).Cursor(ui.CursorPointer)
 					if maxBar > 0 {
-						ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-							ui.Text(c, fmt.Sprintf("%d 场", maxBar)).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text4).FontFeatures("tnum").SingleLine()
+						chartBox.Children(func() {
+							ui.Text(c, fmt.Sprintf("%d 场", maxBar)).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text4).FontFeatures("tnum").Absolute().Top(0).Right(0).SingleLine()
 						})
 					}
-					// 112px self-drawn Bar Chart
-					chartBox := ui.Box(c.Key("doc-l2-bars-"+matchedItem.Path)).FillWidth().Height(112).Cursor(ui.CursorPointer)
 					barBounds := chartBox.Bounds()
 					hoverBar := -1
 					if px, py, ok := chartBox.PointerPosition(); ok && barBounds.W > 0 && px >= 0 && py >= 0 && py <= 112 && len(buckets) > 0 {

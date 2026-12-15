@@ -291,36 +291,12 @@ func (a *App) projectTabs(c *ui.Context) {
 			a.openProjectSettings(a.project)
 		}
 	}
-	if a.page == "知识" && a.kind == "文档读取" {
-		if p, ok := a.current(); ok {
-			if st := a.docReads[p.ID]; st != nil && st.Level > 1 {
-				tabH := listHeaderH - 1
-				ui.Row(c.Key("project-view-tabs-deep")).Label("项目视图").Height(tabH).Gap(sp5).AlignItems(ui.Stretch).Shrink(0).Children(func() {
-					for idx, text := range labels {
-						i := idx
-						tab := ui.ButtonBase(c.Key(fmt.Sprintf("project-view-tab-deep-%d", i))).Role(ui.RoleTab).Label(text).
-							Cursor(ui.CursorPointer).Height(tabH).Padding(0, 0).AlignItems(ui.Center).FocusRing(false).BorderWidth(0)
-						color, weight := tok.Text2, 400
-						if i == selected {
-							color, weight = tok.Text1, 550
-							accentCol := tok.Accent
-							tab.DrawOver(func(p *ui.Painter, r ui.Rect) {
-								p.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 2, W: r.W, H: 2}, accentCol, 1)
-							})
-						} else if tab.Hovered() {
-							color = tok.Text1
-						}
-						tab.Children(func() {
-							ui.Text(c, text).Font(fontUI).FontSize(fsBody).FontWeight(weight).TextColor(color).SingleLine()
-						}).OnClick(func() { activateTab(i) })
-					}
-				})
-				return
-			}
-		}
-	}
-	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, labels, func() {
+	kitui.UnderlineTabsWithReselect(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, labels, func() {
 		activateTab(selected)
+	}, func(idx int) {
+		if idx == 2 && a.page == "知识" && a.kind == "文档读取" {
+			a.docReadsReturnToL1()
+		}
 	})
 }
 
@@ -328,7 +304,11 @@ func (a *App) projectReading(c *ui.Context) {
 	if a.kind == "管理" {
 		ui.Column(c.Key("project-management-page")).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
 			a.projectNavigation(c)
-			a.settingsController.ViewProject(c, a.access.OpenProject)
+			body := ui.Column(c.Key(fmt.Sprintf("project-management-body-%d", a.motionRuns.mgmtPage))).Grow(1).MinHeight(0).FillWidth()
+			a.poseEnter.PageEnter(c, body, "project-management-body", a.motionRuns.mgmtPage)
+			body.Children(func() {
+				a.settingsController.ViewProject(c, a.access.OpenProject)
+			})
 		})
 		return
 	}
