@@ -82,6 +82,7 @@ func (s *Server) historyImportOptions() HistoryImportOptions {
 			s.historyImportStateMu.Unlock()
 		},
 		OnProjectTouched: func(projectID, datasetID string) {
+			s.BumpDocReadsGen(datasetID)
 			s.PublishEvent("session_updated", projectID, datasetID)
 		},
 	}
@@ -147,6 +148,7 @@ func (s *Server) historyImportsRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, item := range touched {
+			s.BumpDocReadsGen(item[1])
 			s.PublishEvent("session_updated", item[0], item[1])
 		}
 		writeJSON(w, http.StatusOK, resp)

@@ -33,10 +33,6 @@ const (
 	// conversation import watermarks and run receipts in Unified Schema v31.
 	OpsKindLegacyHistory = "legacy_history"
 
-	// MaxTurnReadPaths bounds the unique repo-relative read paths persisted per
-	// QA turn in messages.meta_json.read_paths (overflow counted in read_paths_truncated).
-	MaxTurnReadPaths = 64
-
 	// HistoryReadPathsVersion is the current watermark read_paths extraction schema version.
 	HistoryReadPathsVersion = 1
 

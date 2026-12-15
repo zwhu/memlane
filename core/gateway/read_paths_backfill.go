@@ -71,6 +71,7 @@ func (s *Server) runTraceReadPathsBackfillOnce(ctx context.Context) (touchedData
 		}
 		if touched {
 			touchedDatasets = append(touchedDatasets, proj.DatasetID)
+			s.BumpDocReadsGen(proj.DatasetID)
 		}
 	}
 

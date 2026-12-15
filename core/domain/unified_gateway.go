@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/zwhu/memlane/core/engine"
 )
 
 func (s *UnifiedStore) GatewayAccess(ctx context.Context, project, dataset, agent string) (EffectiveACL, int, error) {
@@ -1238,28 +1236,19 @@ func mergeMessageReadPathsTx(ctx context.Context, tx *sql.Tx, datasetID string, 
 	if rowID <= 0 || delta.Empty() {
 		return false, nil
 	}
-	var existingMeta string
-	err := tx.QueryRowContext(ctx, `SELECT meta_json FROM messages
-		WHERE row_id=? AND dataset_id=? AND kind=? AND archive_state='available'`, rowID, datasetID, kind).Scan(&existingMeta)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	nextMeta, added, changed := MergeReadPathMetaJSON(existingMeta, delta)
-	if !changed {
-		return false, nil
-	}
-	if err := execSQL(ctx, tx, `UPDATE messages SET meta_json=? WHERE row_id=?`, nextMeta, rowID); err != nil {
-		return false, err
-	}
-	if kind == "capture_qa" && len(added) > 0 {
-		if err := engine.AppendQASearchPhrasesTx(ctx, tx, datasetID, rowID, added); err != nil {
+	if kind != "" {
+		var matchedKind string
+		err := tx.QueryRowContext(ctx, `SELECT kind FROM messages
+			WHERE row_id=? AND dataset_id=? AND kind=? AND archive_state='available'`, rowID, datasetID, kind).Scan(&matchedKind)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
 			return false, err
 		}
 	}
-	return true, nil
+	_, changed, err := MergeMessageReadPathsTx(ctx, tx, datasetID, rowID, delta.ReadPaths, delta.PostErrorReadPaths, delta.ReadPathsTruncated, delta.SubagentReadPaths)
+	return changed, err
 }
 
 // AppendTrailingReadPaths merges trailing read paths on /session-end without

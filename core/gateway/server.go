@@ -276,6 +276,11 @@ func NewServer(cfg Config) (*Server, error) {
 		log.Printf("gateway default common dataset not bound: %v", err)
 	}
 	s.handler = s.routes()
+	go func() {
+		if _, err := s.runTraceReadPathsBackfillOnce(s.historyBgCtx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("gateway trace read_paths backfill: %s", sanitizeError(err))
+		}
+	}()
 	return s, nil
 }
 
