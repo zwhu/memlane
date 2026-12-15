@@ -37,14 +37,6 @@ func (a *App) settingsHost() settings.Host {
 				}
 			}
 		},
-		OpenProjectRawWithReadPath: func(projectID, readPath string) {
-			for index, project := range a.Config.Projects {
-				if project.ID == projectID {
-					a.openProjectRawWithReadPath(index, readPath)
-					return
-				}
-			}
-		},
 		BaseReadingIdentity:     a.cachedBaseReadingIdentity,
 		ReadingPolicyChanged:    a.SetReadingPolicyRevision,
 		InvalidateDataset:       a.InvalidateReading,

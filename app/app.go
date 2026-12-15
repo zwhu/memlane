@@ -56,7 +56,7 @@ type pane struct {
 	RevealItem                     string
 	SourcePage                     *SessionHistoryPage
 	SourceReturn                   *readingLocation
-	ReadPathFilter                 string
+	HighlightReadPath              string
 	SessionTools                   bool
 	SessionSubagents               bool
 	SubagentParent                 *Item
@@ -78,6 +78,7 @@ type App struct {
 	userProfiles          userProfilesState
 	layout                appLayoutState
 	projectUI             projectReadingState
+	docReads              map[string]*projectDocReadsState
 	settingsOrigin        *readingLocation
 	access                *settings.ProjectAccessState
 	commonEdit            commonEditorState

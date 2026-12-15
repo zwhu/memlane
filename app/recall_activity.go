@@ -235,7 +235,6 @@ func (a *App) openRecalledQA(event RecallEvent, dataset string) {
 		}
 		a.navigateKind("知识", index, "原始记录")
 		s := a.state()
-		s.ReadPathFilter = ""
 		recall.Dataset = p.Dataset
 		recall.InitialListRequest = s.request
 		recall.UnavailableOnly = len(recall.Sessions) == 0

@@ -357,7 +357,8 @@ func knowledgeRecallLabel(c *ui.Context, i Item) {
 	}
 	v4RecallChip(c, i)
 	if sub := knowledgeDetailAdoptionSubtext(i.RecallStats); sub != "" {
-		homeText(c, sub, homeMeta).FontFeatures("tnum").SingleLine().Shrink(0)
+		_, tip := knowledgeCardRecall(i)
+		homeText(c, sub, homeMeta).FontFeatures("tnum").SingleLine().Shrink(0).Tooltip(tip)
 	}
 }
 
@@ -365,7 +366,7 @@ func knowledgeDetailAdoptionSubtext(st *KnowledgeRecallStats) string {
 	if st == nil || !st.HasFileAnchors || st.AdoptedSessions <= 0 {
 		return ""
 	}
-	return fmt.Sprintf("· %d 场会话读改关联文件", st.AdoptedSessions)
+	return fmt.Sprintf("· %d 场会话用到", st.AdoptedSessions)
 }
 
 func knowledgeCardRecall(i Item) (string, string) {

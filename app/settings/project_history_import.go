@@ -29,6 +29,14 @@ type ProjectHistoryImportState struct {
 	LastImported  *wire.HistoryImportProjectResult
 	Error         string
 
+	LegacyWatermarks int
+	LegacyChecked    bool
+	Enriching        bool
+	EnrichSeq        uint64
+	EnrichDone       bool
+	EnrichedSessions int
+	EnrichError      string
+
 	pollTimer    *time.Timer
 	pollGen      uint64
 	pollInFlight bool
@@ -498,12 +506,115 @@ func formatHistoryCompletedSummary(run wire.HistoryImportRunSummary, proj *wire.
 	}
 }
 
+func (a *Controller) checkLegacyDocReadsOnce(p AccessProject) {
+	if p.ID == "" || p.Dataset == "" || p.IsProtected() || !a.canDispatch() {
+		return
+	}
+	control, ok := a.accessClient()
+	if !ok {
+		return
+	}
+	st := a.projectHistoryImportState(p)
+	if st.LegacyChecked {
+		return
+	}
+	st.LegacyChecked = true
+	authEpoch, projectID, datasetID := a.authEpoch(), p.ID, p.Dataset
+	_, tzOffSec := time.Now().Zone()
+	tzOffsetMin := tzOffSec / 60
+	var resp api.ProjectDocReadsResponse
+	a.runControl(15*time.Second, control, func(ctx context.Context, apiCl *api.Client) error {
+		var err error
+		resp, err = apiCl.ProjectDocReads(ctx, projectID, tzOffsetMin)
+		return err
+	}, func(err error) {
+		if err != nil || a.authEpoch() != authEpoch {
+			return
+		}
+		cur := a.access.HistoryImports[projectID]
+		if cur == nil || cur.DatasetID != datasetID {
+			return
+		}
+		cur.LegacyWatermarks = resp.LegacyWatermarksWithoutReadPaths
+	})
+}
+
+func (a *Controller) runEnrichReadPaths(p AccessProject) {
+	if p.ID == "" || p.Dataset == "" || p.IsProtected() || !a.canDispatch() {
+		return
+	}
+	control, ok := a.accessClient()
+	if !ok {
+		return
+	}
+	st := a.projectHistoryImportState(p)
+	if st.Enriching || st.Importing {
+		return
+	}
+	st.EnrichSeq++
+	seq, authEpoch, projectID, datasetID := st.EnrichSeq, a.authEpoch(), p.ID, p.Dataset
+	st.Enriching = true
+	st.EnrichDone = false
+	st.EnrichError = ""
+
+	var runResp wire.HistoryImportRunResponse
+	a.runControl(120*time.Second, control, func(ctx context.Context, apiCl *api.Client) error {
+		var err error
+		runResp, err = apiCl.RunHistoryImport(ctx, wire.HistoryImportRunRequest{
+			ProjectID:       projectID,
+			EnrichReadPaths: true,
+			Async:           false,
+			Trigger:         "desktop_ui",
+		})
+		return err
+	}, func(err error) {
+		cur := a.access.HistoryImports[projectID]
+		if cur == nil || cur.DatasetID != datasetID || cur.EnrichSeq != seq {
+			return
+		}
+		cur.Enriching = false
+		if a.authEpoch() != authEpoch {
+			return
+		}
+		if err != nil {
+			cur.EnrichError = formatHistoryImportError(err, "补齐历史会话的文件读取失败，请稍后重试。")
+			return
+		}
+		if runErr := formatHistoryRunStatusError(runResp.Run); runErr != "" {
+			cur.EnrichError = runErr
+			return
+		}
+		touched := runResp.Run.SessionsTouched
+		for _, pr := range runResp.Projects {
+			if pr.ProjectID == projectID {
+				touched = pr.SessionsTouched
+				break
+			}
+		}
+		if touched <= 0 {
+			touched = cur.LegacyWatermarks
+		}
+		if a.host.InvalidateDataset != nil && datasetID != "" {
+			a.host.InvalidateDataset(datasetID)
+		}
+		cur = a.projectHistoryImportState(AccessProject{ID: projectID, Name: p.Name, Dataset: datasetID})
+		cur.LegacyChecked = true
+		cur.EnrichedSessions = touched
+		cur.LegacyWatermarks = 0
+		cur.EnrichDone = true
+		cur.EnrichError = ""
+	})
+}
+
 func (a *Controller) projectHistoryImportSection(c *ui.Context, p AccessProject) {
 	tok := a.tokens()
 	st := a.projectHistoryImportState(p)
 	_, hasControl := a.accessClient()
 	if hasControl && !st.StatusChecked && !st.Scanning && !st.Importing && !a.windowIsHidden() {
 		a.syncProjectHistoryImportStatusOnce(p)
+	}
+	if hasControl && !st.LegacyChecked && !a.windowIsHidden() {
+		a.checkLegacyDocReadsOnce(p)
 	}
 	if st.Importing && st.pollTimer == nil && !st.pollInFlight && !a.windowIsHidden() {
 		a.scheduleProjectHistoryImportPoll(st.ProjectID, st.DatasetID, st.RequestSeq, 1500*time.Millisecond)
@@ -573,5 +684,32 @@ func (a *Controller) projectHistoryImportSection(c *ui.Context, p AccessProject)
 				}
 			},
 		})
+		if st.LegacyWatermarks > 0 || st.Enriching || st.EnrichDone {
+			enrichDesc := fmt.Sprintf("%d 场早前导入的会话还没有读取记录，补齐后计入「文档读取」。", st.LegacyWatermarks)
+			if st.EnrichDone {
+				enrichDesc = "已完成早前导入会话的文件读取记录补齐，并计入「文档读取」。"
+			}
+			kitui.Row(c, tok, kitui.RowOptions{
+				Key:   "project-history-enrich-read-paths-row-" + p.ID,
+				Title: "补齐历史会话的文件读取",
+				Desc:  enrichDesc,
+				Error: st.EnrichError,
+				Control: func() {
+					switch {
+					case st.Enriching:
+						kitui.SmallPrimaryButton(c, tok, "正在补齐…", nil).Disabled(true)
+					case st.EnrichDone:
+						ui.Row(c).AlignItems(ui.Center).Gap(kitui.Sp2).Shrink(0).Children(func() {
+							ui.Box(c).Size(7, 7).Radius(4).Background(tok.OK).Shrink(0)
+							ui.Text(c, fmt.Sprintf("已补齐 %d 场", st.EnrichedSessions)).Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(500).TextColor(tok.OK).FontFeatures("tnum").SingleLine()
+						})
+					default:
+						kitui.SmallButton(c, tok, "开始补齐", nil, func() {
+							a.runEnrichReadPaths(p)
+						}).Disabled(!hasControl || a.access.Busy || st.Importing)
+					}
+				},
+			})
+		}
 	})
 }

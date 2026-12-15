@@ -354,7 +354,7 @@ func (a *App) openSourceRecord(origin *pane, knowledge, session Item, page *Sess
 	s := a.state()
 	cancelPaneRead(s)
 	s.readRequest++
-	s.SourceReturn, s.History, s.SubagentParent, s.SubagentParentPage, s.ReadPathFilter = location, []Item{knowledge}, nil, nil, ""
+	s.SourceReturn, s.History, s.SubagentParent, s.SubagentParentPage = location, []Item{knowledge}, nil, nil
 	s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents, s.Reading, s.Error = &session, page, subagentDefaultTools(session, page), false, false, ""
 	if !containsReadingItem(s.Items, session.Key()) {
 		s.Items = append([]Item{session}, s.Items...)
@@ -566,9 +566,9 @@ func sessionRecallSummary(recalls []api.SessionRecallHit) string {
 		}
 	}
 	if adopted > 0 {
-		return fmt.Sprintf("本次会话：召回 %d 条记忆（%d 条已采纳）", total, adopted)
+		return fmt.Sprintf("召回 %d 条 · %d 条被用到", total, adopted)
 	}
-	return fmt.Sprintf("本次会话：召回 %d 条记忆", total)
+	return fmt.Sprintf("召回 %d 条", total)
 }
 
 func sessionRecallHitTitle(h api.SessionRecallHit) string {
@@ -584,15 +584,20 @@ func sessionRecallHitTitle(h api.SessionRecallHit) string {
 	return "未命名记忆"
 }
 
-func sessionRecallAdoptionLabel(status string) (string, ui.Color) {
-	switch status {
+func sessionRecallAdoptionLabel(h api.SessionRecallHit) (string, ui.Color) {
+	switch h.AdoptionStatus {
 	case "edit":
-		return "本会话已改关联文件", tok.OK
+		return "✓ 改过它提到的文件", tok.OK
 	case "read":
-		return "本会话已读关联文件", tok.Accent
-	default:
-		return "", ui.Color{}
+		return "✓ 读过它提到的文件", tok.Accent
 	}
+	if h.HitKind == "raw_qa" {
+		return "历史问答", tok.Text3
+	}
+	if h.LifecycleState == "deleted" {
+		return "已删除", tok.Text3
+	}
+	return "未用到", tok.Text3
 }
 
 func (a *App) openSessionRecallHit(s *pane, hit api.SessionRecallHit) {
@@ -646,99 +651,197 @@ func (a *App) openSessionRecallHit(s *pane, hit api.SessionRecallHit) {
 	}, origin)
 }
 
-func isProjectMarkdownDocPath(p string) bool {
-	rel := strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(p, "\\", "/")), "./")
-	lower := strings.ToLower(rel)
-	if lower == "" || lower == "docs/process" || strings.HasPrefix(lower, "docs/process/") || strings.Contains(lower, "/docs/process/") {
-		return false
-	}
-	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".mdx")
-}
-
-func countSessionDocReads(qas []QA) int {
-	seen := map[string]struct{}{}
+func aggregateSessionReadPaths(qas []QA) (direct []string, subagentOnly []string) {
+	directSeen := map[string]struct{}{}
+	subSeen := map[string]struct{}{}
 	for _, q := range qas {
 		for _, p := range q.ReadPaths {
-			if isProjectMarkdownDocPath(p) {
-				seen[strings.ToLower(strings.TrimSpace(p))] = struct{}{}
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" {
+				continue
 			}
-		}
-		for _, p := range q.SubagentReadPaths {
-			if isProjectMarkdownDocPath(p) {
-				seen[strings.ToLower(strings.TrimSpace(p))] = struct{}{}
+			key := strings.ToLower(trimmed)
+			if _, ok := directSeen[key]; !ok {
+				directSeen[key] = struct{}{}
+				direct = append(direct, trimmed)
 			}
 		}
 	}
-	return len(seen)
+	for _, q := range qas {
+		for _, p := range q.SubagentReadPaths {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(trimmed)
+			if _, ok := directSeen[key]; ok {
+				continue
+			}
+			if _, ok := subSeen[key]; !ok {
+				subSeen[key] = struct{}{}
+				subagentOnly = append(subagentOnly, trimmed)
+			}
+		}
+	}
+	return direct, subagentOnly
+}
+
+func (a *App) renderSessionFileRow(c *ui.Context, key, dataset, path, highlightPath string) {
+	pathCopy := path
+	name, dir := docIdentityNameAndDir(pathCopy)
+	highlighted := highlightPath != "" && strings.EqualFold(strings.TrimSpace(pathCopy), strings.TrimSpace(highlightPath))
+	btn := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(pathCopy).Tooltip("在「文档读取」中查看").
+		Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+	if highlighted {
+		btn.Background(tok.AccentSofter)
+	} else {
+		btn.Background(kitui.HoverColor(btn, "file-row-bg-"+key, ui.Transparent, tok.Hover))
+	}
+	btn.Children(func() {
+		nameColor := tok.Text1
+		nameWeight := 400
+		if highlighted {
+			nameColor = tok.Accent
+			nameWeight = 500
+		}
+		ui.Text(c, name).Font(fontMono).FontSize(fsCaption).FontWeight(nameWeight).TextColor(nameColor).SingleLine().Shrink(0)
+		if dir != "" {
+			dirColor := tok.Text3
+			if highlighted {
+				dirColor = tok.Accent
+			}
+			ui.Text(c, dir).Font(fontMono).FontSize(fsCaption).FontWeight(400).TextColor(dirColor).SingleLine().Grow(1).MinWidth(0)
+		} else {
+			ui.Spacer(c)
+		}
+		chevColor := tok.Text3
+		if btn.Hovered() || highlighted {
+			chevColor = tok.Accent
+		}
+		ui.Icon(c, kitui.IconChev).FontSize(11).TextColor(chevColor).Shrink(0)
+	}).OnClick(func() {
+		a.openDocReadsForPath(dataset, pathCopy)
+	})
 }
 
 func (a *App) renderSessionRecallsStrip(c *ui.Context, s *pane, item Item, page *SessionHistoryPage) {
 	recalls := page.SessionRecalls
-	docCount := countSessionDocReads(page.QAs)
-	if len(recalls) == 0 && docCount == 0 {
-		return
-	}
-	if len(recalls) == 0 {
-		ui.Row(c.Key("session-doc-footprint-"+item.Key())).FillWidth().Margin(sp2, 0, sp1, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp2, sp2, sp1, sp2).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, fmt.Sprintf("本次会话读取 %d 篇项目文档", docCount)).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
-		})
-		return
-	}
-	toggleKey := "__session_recalls__/" + item.Key()
-	expanded := s.Tools != nil && s.Tools[toggleKey]
-	summary := sessionRecallSummary(recalls)
-	if docCount > 0 {
-		summary += fmt.Sprintf(" · 读取 %d 篇项目文档", docCount)
-	}
-	ui.Column(c).FillWidth().Margin(sp2, 0, sp1, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp2, 0, sp1, 0).Gap(sp1).Children(func() {
-		head := ui.ButtonBase(c.Key("session-recalls-toggle-"+item.Key())).Role(ui.RoleButton).Label(summary).
-			Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
-		head.Background(kitui.HoverColor(head, "session-recalls-head-"+item.Key(), ui.Transparent, tok.Hover))
-		head.Children(func() {
-			ico := kitui.IconChev
-			if expanded {
-				ico = kitui.IconDown
-			}
-			ui.Icon(c, ico).FontSize(12).TextColor(tok.Text3).Shrink(0)
-			ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text2).FontFeatures("tnum").SingleLine().Grow(1).MinWidth(0)
-		}).OnClick(func() {
-			if s.Tools == nil {
-				s.Tools = map[string]bool{}
-			}
-			s.Tools[toggleKey] = !s.Tools[toggleKey]
-		})
-		if !expanded {
-			return
-		}
-		ui.Column(c).FillWidth().Padding(0, 0, sp1, sp4).Gap(sp1).Children(func() {
-			for _, hit := range recalls {
-				h := hit
-				title := sessionRecallHitTitle(h)
-				adoptLabel, adoptColor := sessionRecallAdoptionLabel(h.AdoptionStatus)
-				rowKey := "session-recall-row-" + item.Key() + "-" + h.DatasetID + "-" + h.DocumentID
-				disabled := h.LifecycleState == "deleted" || (h.HitKind == "raw_qa" && strings.TrimSpace(h.SessionID) == "")
-				btn := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Label(title).
-					Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
-				if disabled {
-					btn.Disabled(true).Background(ui.Transparent)
+	directPaths, subagentOnlyPaths := aggregateSessionReadPaths(page.QAs)
+	totalFiles := len(directPaths) + len(subagentOnlyPaths)
+
+	ui.Column(c.Key("session-summary-strip-"+item.Key())).FillWidth().Margin(sp2, 0, sp2, 0).BorderWidth(1, 0, 1, 0).BorderColor(tok.Border).Children(func() {
+		// Row 1: Recall summary
+		if len(recalls) == 0 {
+			ui.Row(c.Key("session-recalls-empty-"+item.Key())).FillWidth().Height(36).Padding(0, sp2).Gap(sp2).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(tok.Text3).Shrink(0)
+				if !page.SessionRecallsRecorded {
+					ui.Text(c, "召回记忆").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(0)
+					ui.Spacer(c)
+					ui.Text(c, "该会话早于召回记录功能，未记录").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(0)
 				} else {
-					btn.Background(kitui.HoverColor(btn, "session-recall-bg-"+rowKey, ui.Transparent, tok.Hover))
+					ui.Text(c, "本场没有召回记忆").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine().Grow(1).MinWidth(0)
 				}
-				btn.Children(func() {
-					titleColor := tok.Text1
-					if disabled || h.LifecycleState == "superseded" {
-						titleColor = tok.Text3
+			})
+		} else {
+			toggleKey := "__session_recalls__/" + item.Key()
+			expanded := s.Tools != nil && s.Tools[toggleKey]
+			summary := sessionRecallSummary(recalls)
+			head := ui.ButtonBase(c.Key("session-recalls-toggle-"+item.Key())).Role(ui.RoleButton).Label(summary).
+				Cursor(ui.CursorPointer).FillWidth().Height(36).Padding(0, sp2).Gap(sp2).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+			head.Background(kitui.HoverColor(head, "session-recalls-head-"+item.Key(), ui.Transparent, tok.Hover))
+			head.Children(func() {
+				ico := kitui.IconChev
+				if expanded {
+					ico = kitui.IconDown
+				}
+				ui.Icon(c, ico).FontSize(11).TextColor(tok.Text3).Shrink(0)
+				ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(tok.Text2).Shrink(0)
+				ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text2).FontFeatures("tnum").SingleLine().Grow(1).MinWidth(0)
+				ui.Icon(c, kitui.IconInfo).FontSize(13).TextColor(tok.Text3).Shrink(0).
+					Tooltip("「被用到」表示本场会话中 Agent 读取或修改过该记忆提到的代码或文档路径。")
+			}).OnClick(func() {
+				if s.Tools == nil {
+					s.Tools = map[string]bool{}
+				}
+				s.Tools[toggleKey] = !s.Tools[toggleKey]
+			})
+			if expanded {
+				ui.Column(c).FillWidth().Padding(0, sp1, sp2, sp4).Gap(2).Children(func() {
+					for _, hit := range recalls {
+						h := hit
+						title := sessionRecallHitTitle(h)
+						adoptLabel, adoptColor := sessionRecallAdoptionLabel(h)
+						rowKey := "session-recall-row-" + item.Key() + "-" + h.DatasetID + "-" + h.DocumentID
+						disabled := h.LifecycleState == "deleted" || (h.HitKind == "raw_qa" && strings.TrimSpace(h.SessionID) == "")
+						btn := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Label(title).
+							Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+						if disabled {
+							btn.Disabled(true).Background(ui.Transparent)
+						} else {
+							btn.Background(kitui.HoverColor(btn, "session-recall-bg-"+rowKey, ui.Transparent, tok.Hover))
+						}
+						btn.Children(func() {
+							titleColor := tok.Text1
+							if disabled || h.LifecycleState == "superseded" {
+								titleColor = tok.Text3
+							}
+							ui.Text(c, title).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(titleColor).SingleLine().Grow(1).MinWidth(0)
+							if h.LifecycleState == "superseded" {
+								ui.Text(c, "已入遗忘盒子").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine().Shrink(0)
+							}
+							if adoptLabel != "" {
+								ui.Text(c, adoptLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(adoptColor).SingleLine().Shrink(0)
+							}
+						}).OnClick(func() { a.openSessionRecallHit(s, h) })
 					}
-					ui.Text(c, title).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(titleColor).SingleLine().Grow(1).MinWidth(0)
-					if h.LifecycleState == "superseded" {
-						ui.Text(c, "已入遗忘盒子").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine().Shrink(0)
-					} else if disabled {
-						ui.Text(c, "已删除").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine().Shrink(0)
+				})
+			}
+		}
+
+		// Row 2: Document reads summary (hairline separated)
+		ui.Column(c.Key("session-reads-wrap-"+item.Key())).FillWidth().BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
+			if totalFiles == 0 {
+				ui.Row(c.Key("session-reads-empty-"+item.Key())).FillWidth().Height(36).Padding(0, sp2).Gap(sp2).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, kitui.IconDoc).FontSize(13).TextColor(tok.Text3).Shrink(0)
+					ui.Text(c, "没有读取项目文档").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine().Grow(1).MinWidth(0)
+				})
+				return
+			}
+			readsKey := "__session_reads__/" + item.Key()
+			expanded := s.Tools != nil && s.Tools[readsKey]
+			summary := fmt.Sprintf("读取 %d 个文件", totalFiles)
+			if len(subagentOnlyPaths) > 0 {
+				summary += fmt.Sprintf(" · 含子会话 %d 个", len(subagentOnlyPaths))
+			}
+			head := ui.ButtonBase(c.Key("session-reads-toggle-"+item.Key())).Role(ui.RoleButton).Label(summary).
+				Cursor(ui.CursorPointer).FillWidth().Height(36).Padding(0, sp2).Gap(sp2).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+			head.Background(kitui.HoverColor(head, "session-reads-head-"+item.Key(), ui.Transparent, tok.Hover))
+			head.Children(func() {
+				ico := kitui.IconChev
+				if expanded {
+					ico = kitui.IconDown
+				}
+				ui.Icon(c, ico).FontSize(11).TextColor(tok.Text3).Shrink(0)
+				ui.Icon(c, kitui.IconDoc).FontSize(13).TextColor(tok.Text2).Shrink(0)
+				ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text2).FontFeatures("tnum").SingleLine().Grow(1).MinWidth(0)
+			}).OnClick(func() {
+				if s.Tools == nil {
+					s.Tools = map[string]bool{}
+				}
+				s.Tools[readsKey] = !s.Tools[readsKey]
+			})
+			if expanded {
+				ui.Column(c).FillWidth().Padding(0, sp1, sp2, sp4).Gap(2).Children(func() {
+					for _, p := range directPaths {
+						a.renderSessionFileRow(c, "session-read-d-"+item.Key()+"-"+p, item.Dataset, p, s.HighlightReadPath)
 					}
-					if adoptLabel != "" {
-						ui.Text(c, adoptLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(adoptColor).SingleLine().Shrink(0)
+					if len(subagentOnlyPaths) > 0 {
+						ui.Text(c, "子会话读取").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).Padding(sp1, sp2, 0, sp2).SingleLine()
+						for _, p := range subagentOnlyPaths {
+							a.renderSessionFileRow(c, "session-read-s-"+item.Key()+"-"+p, item.Dataset, p, s.HighlightReadPath)
+						}
 					}
-				}).OnClick(func() { a.openSessionRecallHit(s, h) })
+				})
 			}
 		})
 	})

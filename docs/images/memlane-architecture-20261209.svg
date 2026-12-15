@@ -196,8 +196,8 @@
     <text x="56" y="435" class="mono" font-size="9.5" fill="#64748B">overview · search · tray_flyout</text>
 
     <rect x="272" y="334" width="212" height="110" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
-    <text x="284" y="356" class="mono" font-size="11.5" font-weight="700" fill="#3730A3">app/ 项目四标签与画像</text>
-    <text x="284" y="378" class="sans" font-size="11" fill="#334155">• 记忆｜原始记录｜遗忘盒子｜管理</text>
+    <text x="284" y="356" class="mono" font-size="11.5" font-weight="700" fill="#3730A3">app/ 项目五标签与画像</text>
+    <text x="284" y="378" class="sans" font-size="11" fill="#334155">• 记忆｜原始记录｜文档读取｜遗忘盒子｜管理</text>
     <text x="284" y="398" class="sans" font-size="11" fill="#334155">• 通用记忆与独立用户画像页</text>
     <text x="284" y="418" class="sans" font-size="11" fill="#334155">• 溯源跳转原文 · 撤权即时撤回</text>
     <text x="284" y="435" class="mono" font-size="9.5" fill="#64748B">reading · forgotten · profiles</text>

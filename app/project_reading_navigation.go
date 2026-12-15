@@ -56,11 +56,11 @@ func (a *App) switchProjectKind(kind string) {
 	a.clearInlineSource(old)
 	cancelPaneLoad(old)
 	cancelPaneRead(old)
-	old.RawRecall, old.ReadPathFilter, old.Knowledge.ListEnter, old.Loading, old.Reading = nil, "", 0, false, false
+	old.RawRecall, old.Knowledge.ListEnter, old.Loading, old.Reading = nil, 0, false, false
 	a.epoch++
 	a.kind, a.projectUI.InfoOpen = kind, false
 	n := a.state()
-	n.RawRecall, n.ReadPathFilter = nil, ""
+	n.RawRecall = nil
 	switch kind {
 	case "管理":
 		if p, ok := a.current(); ok {
@@ -72,6 +72,14 @@ func (a *App) switchProjectKind(kind string) {
 		return
 	case "遗忘盒子":
 		a.loadForgottenMemories(n, false)
+		return
+	case "文档读取":
+		if p, ok := a.current(); ok {
+			st := a.docReadsStateFor(p)
+			if !st.Loaded && !st.Loading {
+				a.loadProjectDocReads(p, false)
+			}
+		}
 		return
 	}
 	if isRawRecordKind(kind) {

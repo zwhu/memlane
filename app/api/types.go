@@ -318,27 +318,61 @@ type RawItem struct {
 }
 
 type RawRecordsOptions struct {
-	ProjectID, Kind, UserID, AgentID, Cursor, Direction, AnchorDocID, ReadPath string
-	Limit                                                                      int
+	ProjectID, Kind, UserID, AgentID, Cursor, Direction, AnchorDocID string
+	Limit                                                            int
 }
 
 type ProjectDocReadItem struct {
-	Path                     string `json:"path"`
-	RootSessionCount         int    `json:"root_session_count"`
-	TopLevelSessionCount     int    `json:"top_level_session_count"`
-	SubagentSessionCount     int    `json:"subagent_session_count"`
-	EarlyTurnCount           int    `json:"early_turn_count"`
-	LateOrPostErrorTurnCount int    `json:"late_or_post_error_turn_count"`
-	LastReadAt               string `json:"last_read_at,omitempty"`
-	ExistsOnDisk             bool   `json:"exists_on_disk"`
+	Path             string `json:"path"`
+	ExistsOnDisk     bool   `json:"exists_on_disk"`
+	RootSessionCount int    `json:"root_session_count,omitempty"`
+	DailySessions    []int  `json:"daily_sessions"`
+	Sessions30d      int    `json:"sessions_30d"`
+	Sessions90d      int    `json:"sessions_90d"`
+	LastReadAt30d    string `json:"last_read_at_30d,omitempty"`
+	LastReadAt90d    string `json:"last_read_at_90d,omitempty"`
 }
 
 type ProjectDocReadsResponse struct {
 	ProjectID                        string               `json:"project_id"`
 	DatasetID                        string               `json:"dataset_id"`
+	TodayDate                        string               `json:"today_date"`
+	ActiveSessions30d                int                  `json:"active_sessions_30d"`
+	ActiveSessions90d                int                  `json:"active_sessions_90d"`
 	DiskTruncated                    bool                 `json:"disk_truncated"`
 	LegacyWatermarksWithoutReadPaths int                  `json:"legacy_watermarks_without_read_paths,omitempty"`
 	Items                            []ProjectDocReadItem `json:"items"`
+}
+
+type ProjectDocReadSessionsOptions struct {
+	Path        string
+	From        string
+	To          string
+	TZOffsetMin int
+	Limit       int
+	Cursor      string
+}
+
+type ProjectDocReadSessionItem struct {
+	ID              string `json:"id"`
+	DatasetID       string `json:"dataset_id"`
+	SessionID       string `json:"session_id"`
+	AgentID         string `json:"agent_id"`
+	UserID          string `json:"user_id"`
+	Agent           string `json:"agent"`
+	Title           string `json:"title"`
+	IsSubagent      bool   `json:"is_subagent,omitempty"`
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	ReadTurns       []int  `json:"read_turns,omitempty"`
+	ViaSubagent     bool   `json:"via_subagent,omitempty"`
+	LastReadAt      string `json:"last_read_at,omitempty"`
+}
+
+type ProjectDocReadSessionsResponse struct {
+	Path       string                      `json:"path"`
+	Total      int                         `json:"total"`
+	NextCursor string                      `json:"next_cursor,omitempty"`
+	Items      []ProjectDocReadSessionItem `json:"items"`
 }
 
 type RawRecordsPage struct {

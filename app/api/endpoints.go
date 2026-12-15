@@ -46,7 +46,7 @@ func (opts KnowledgePageOptions) query() url.Values {
 
 func (opts RawRecordsOptions) query() url.Values {
 	q := queryStrings("project_id", opts.ProjectID, "kind", opts.Kind, "user_id", opts.UserID, "agent_id", opts.AgentID,
-		"cursor", opts.Cursor, "direction", opts.Direction, "anchor_doc_id", opts.AnchorDocID, "read_path", opts.ReadPath)
+		"cursor", opts.Cursor, "direction", opts.Direction, "anchor_doc_id", opts.AnchorDocID)
 	setPositive(q, "limit", opts.Limit)
 	return q
 }
@@ -115,8 +115,17 @@ func (c *Client) ListRawRecords(ctx context.Context, opts RawRecordsOptions) (Ra
 	return requestValue[RawRecordsPage](ctx, c, http.MethodGet, "/api/raw-records", opts.query(), nil)
 }
 
-func (c *Client) ProjectDocReads(ctx context.Context, projectID string) (ProjectDocReadsResponse, error) {
-	return requestValue[ProjectDocReadsResponse](ctx, c, http.MethodGet, projectPath(projectID)+"/doc-reads", nil, nil)
+func (c *Client) ProjectDocReads(ctx context.Context, projectID string, tzOffsetMin int) (ProjectDocReadsResponse, error) {
+	q := url.Values{}
+	q.Set("tz_offset_min", strconv.Itoa(tzOffsetMin))
+	return requestValue[ProjectDocReadsResponse](ctx, c, http.MethodGet, projectPath(projectID)+"/doc-reads", q, nil)
+}
+
+func (c *Client) ProjectDocReadSessions(ctx context.Context, projectID string, opts ProjectDocReadSessionsOptions) (ProjectDocReadSessionsResponse, error) {
+	q := queryStrings("path", opts.Path, "from", opts.From, "to", opts.To, "cursor", opts.Cursor)
+	q.Set("tz_offset_min", strconv.Itoa(opts.TZOffsetMin))
+	setPositive(q, "limit", opts.Limit)
+	return requestValue[ProjectDocReadSessionsResponse](ctx, c, http.MethodGet, projectPath(projectID)+"/doc-reads/sessions", q, nil)
 }
 
 func (c *Client) ListSessionChildren(ctx context.Context, projectID, sessionID string, opts RawRecordsOptions) (RawRecordsPage, error) {

@@ -295,7 +295,7 @@ func TestProjectReadingTabsOmitRetiredGraphTab(t *testing.T) {
 	for _, wh := range [][2]int{{1200, 820}, {1440, 900}} {
 		a := projectUIFixture()
 		tt := ui.NewTester(a.View, wh[0], wh[1])
-		for _, tab := range []string{"记忆", "原始记录", "遗忘盒子", "管理"} {
+		for _, tab := range []string{"记忆", "原始记录", "文档读取", "遗忘盒子", "管理"} {
 			requiref(t, tt.HasText(tab), "missing project tab %q", tab)
 		}
 		require(t, !tt.HasText("图谱"), "retired graph tab should not be shown")

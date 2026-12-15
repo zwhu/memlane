@@ -339,8 +339,57 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 	}
 }
 
+func knowledgeRecallUsageLines(st *KnowledgeRecallStats) (string, string, bool) {
+	if st == nil {
+		return "", "", false
+	}
+	if st.Count <= 0 {
+		return "尚未被召回。", "", true
+	}
+	line1 := fmt.Sprintf("被召回 %d 次 · 自动 %d · 主动 %d", st.Count, st.AutoCount, st.ExplicitCount)
+	if !st.HasFileAnchors {
+		return line1, "这条记忆不含文件路径，无法判断会话是否用到了它。", true
+	}
+	if st.AdoptedSessions > 0 {
+		line2 := fmt.Sprintf("其中 %d 场会话随后读取或修改了它提到的文件（读 %d 场 · 改 %d 场）", st.AdoptedSessions, st.AdoptedReads, st.AdoptedEdits)
+		if st.LastAdoptedAt != "" {
+			line2 += "，最近一次 " + displayDate(st.LastAdoptedAt) + "。"
+		} else {
+			line2 += "。"
+		}
+		return line1, line2, false
+	}
+	return line1, "召回后，还没有会话读取或修改它提到的文件。", true
+}
+
+func knowledgeRecallUsageSection(c *ui.Context, i Item) {
+	if i.Kind != "知识" || i.RecallStats == nil || !i.RecallStats.DetailLoaded {
+		return
+	}
+	line1, line2, line2Muted := knowledgeRecallUsageLines(i.RecallStats)
+	if line1 == "" {
+		return
+	}
+	ui.Column(c.Key("knowledge-recall-usage-"+i.Key())).FillWidth().Margin(sp4, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp4, 0, 0, 0).Gap(sp2).Children(func() {
+		ui.Text(c, "召回与使用").Font(fontUI).FontSize(fsFootnote).FontWeight(550).TextColor(tok.Text1).SingleLine()
+		l1Color := tok.Text2
+		if i.RecallStats.Count <= 0 {
+			l1Color = tok.Text3
+		}
+		ui.Text(c, line1).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(l1Color).FontFeatures("tnum")
+		if line2 != "" {
+			l2Color := tok.Text2
+			if line2Muted {
+				l2Color = tok.Text3
+			}
+			ui.Text(c, line2).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(l2Color).FontFeatures("tnum")
+		}
+	})
+}
+
 func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 	knowledgeBasis(c, *i)
+	knowledgeRecallUsageSection(c, *i)
 	if i.Source != "" || i.SourceDocument != "" {
 		ui.Row(c).FillWidth().Margin(sp4, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp4, 0, 0, 0).Gap(sp3).AlignItems(ui.Center).Children(func() {
 			if i.Source != "" && i.SourceDocument == "" && recentAgentIcon(*i) != kitui.IconDoc {

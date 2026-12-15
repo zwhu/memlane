@@ -95,11 +95,8 @@ func (c ProjectControlClient) readingBody(ctx context.Context, dataset, id strin
 		return body, err
 	})
 }
-func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor string, readPath ...string) (api.RawRecordsPage, error) {
+func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor string) (api.RawRecordsPage, error) {
 	opts := api.RawRecordsOptions{ProjectID: project, Kind: RawKind(kind), Cursor: cursor, Limit: RawBatchSize}
-	if len(readPath) > 0 {
-		opts.ReadPath = strings.TrimSpace(readPath[0])
-	}
 	return withAPIClient(c, func(cl *api.Client) (api.RawRecordsPage, error) { return cl.ListRawRecords(ctx, opts) })
 }
 func (c ProjectControlClient) rawChildren(ctx context.Context, project, _, session, user, agent, cursor string) (api.RawRecordsPage, error) {

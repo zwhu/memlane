@@ -1,0 +1,351 @@
+package app
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/app/settings"
+)
+
+func TestDocIdentityNameAndDir(t *testing.T) {
+	cases := []struct {
+		path     string
+		wantName string
+		wantDir  string
+	}{
+		{"AGENTS.md", "AGENTS.md", "项目根目录"},
+		{"core/AGENTS.md", "core/AGENTS.md", "项目根目录"},
+		{".agent/skills/dual-code-review/SKILL.md", "dual-code-review/SKILL.md", ".agent/skills/"},
+		{"docs/architecture/boundaries.md", "boundaries.md", "docs/architecture/"},
+		{"README.md", "README.md", "项目根目录"},
+		{"packages/ui/README.md", "ui/README.md", "packages/"},
+	}
+	for _, tc := range cases {
+		gotName, gotDir := docIdentityNameAndDir(tc.path)
+		if gotName != tc.wantName || gotDir != tc.wantDir {
+			t.Errorf("docIdentityNameAndDir(%q) = (%q, %q), want (%q, %q)", tc.path, gotName, gotDir, tc.wantName, tc.wantDir)
+		}
+	}
+	if got := middleEllipsisPath("a/b/c/d/e/f/g/h/very-long-directory-segment", 24); !strings.Contains(got, "…") || len([]rune(got)) > 24 {
+		t.Fatalf("middleEllipsisPath did not elide middle cleanly: %q", got)
+	}
+}
+
+func TestSortDocReadMatrixItemsDescAndAsc(t *testing.T) {
+	items := []api.ProjectDocReadItem{
+		{Path: "docs/older.md", ExistsOnDisk: true, RootSessionCount: 2, Sessions30d: 0, Sessions90d: 2, LastReadAt90d: "2026-10-20T10:00:00Z"},
+		{Path: "core/AGENTS.md", ExistsOnDisk: true, RootSessionCount: 12, Sessions30d: 12, Sessions90d: 12, LastReadAt30d: "2026-12-15T10:00:00Z"},
+		{Path: "docs/unread.md", ExistsOnDisk: true, RootSessionCount: 0, Sessions30d: 0, Sessions90d: 0},
+		{Path: "docs/removed.md", ExistsOnDisk: false, RootSessionCount: 1, Sessions30d: 1, Sessions90d: 1, LastReadAt30d: "2026-12-12T10:00:00Z"},
+		{Path: "docs/arch.md", ExistsOnDisk: true, RootSessionCount: 3, Sessions30d: 3, Sessions90d: 3, LastReadAt30d: "2026-12-14T10:00:00Z"},
+	}
+
+	desc := append([]api.ProjectDocReadItem(nil), items...)
+	sortDocReadMatrixItems(desc, 30, false)
+	wantDesc := []string{"core/AGENTS.md", "docs/arch.md", "docs/removed.md", "docs/older.md", "docs/unread.md"}
+	for i, want := range wantDesc {
+		if desc[i].Path != want {
+			t.Fatalf("desc[%d] = %q, want %q (all=%+v)", i, desc[i].Path, want, desc)
+		}
+	}
+
+	asc := append([]api.ProjectDocReadItem(nil), items...)
+	sortDocReadMatrixItems(asc, 30, true)
+	// Unread all-time (docs/unread.md) pinned before previously-read-in-90d (docs/older.md), then ascending counts.
+	wantAsc := []string{"docs/unread.md", "docs/older.md", "docs/removed.md", "docs/arch.md", "core/AGENTS.md"}
+	for i, want := range wantAsc {
+		if asc[i].Path != want {
+			t.Fatalf("asc[%d] = %q, want %q (all=%+v)", i, asc[i].Path, want, asc)
+		}
+	}
+}
+
+func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
+	const (
+		projectID = "proj-v3"
+		datasetID = "proj-v3-ds"
+		sessionID = "sess-v3-1"
+	)
+	daily12 := make([]int, 91)
+	daily12[90] = 5
+	daily12[89] = 4
+	daily12[85] = 3
+	daily3 := make([]int, 91)
+	daily3[88] = 2
+	daily3[80] = 1
+	dailyZero := make([]int, 91)
+	dailyOlder := make([]int, 91)
+	dailyOlder[20] = 2
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/capabilities":
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
+		case r.URL.Path == "/api/projects/"+projectID+"/doc-reads":
+			writeJSON(w, api.ProjectDocReadsResponse{
+				ProjectID:                        projectID,
+				DatasetID:                        datasetID,
+				TodayDate:                        "2026-12-15",
+				ActiveSessions30d:                15,
+				ActiveSessions90d:                22,
+				LegacyWatermarksWithoutReadPaths: 4,
+				Items: []api.ProjectDocReadItem{
+					{Path: "core/AGENTS.md", ExistsOnDisk: true, RootSessionCount: 12, DailySessions: daily12, Sessions30d: 12, Sessions90d: 12, LastReadAt30d: "2026-12-15T09:00:00Z", LastReadAt90d: "2026-12-15T09:00:00Z"},
+					{Path: "docs/architecture/boundaries.md", ExistsOnDisk: true, RootSessionCount: 3, DailySessions: daily3, Sessions30d: 3, Sessions90d: 3, LastReadAt30d: "2026-12-13T09:00:00Z", LastReadAt90d: "2026-12-13T09:00:00Z"},
+					{Path: "docs/unread.md", ExistsOnDisk: true, RootSessionCount: 0, DailySessions: dailyZero, Sessions30d: 0, Sessions90d: 0},
+					{Path: "docs/older.md", ExistsOnDisk: true, RootSessionCount: 2, DailySessions: dailyOlder, Sessions30d: 0, Sessions90d: 2, LastReadAt90d: "2026-10-05T09:00:00Z"},
+				},
+			})
+		case r.URL.Path == "/api/projects/"+projectID+"/doc-reads/sessions":
+			writeJSON(w, api.ProjectDocReadSessionsResponse{
+				Path:  r.URL.Query().Get("path"),
+				Total: 1,
+				Items: []api.ProjectDocReadSessionItem{{
+					ID:         sessionID,
+					DatasetID:  datasetID,
+					SessionID:  sessionID,
+					UserID:     "codex-v3",
+					AgentID:    "codex-v3",
+					Agent:      "codex",
+					Title:      "核对模块边界约束",
+					ReadTurns:  []int{1},
+					LastReadAt: "2026-12-15T09:00:00Z",
+				}},
+			})
+		case r.URL.Path == "/api/raw-records/session-history":
+			avail := true
+			writeJSON(w, SessionHistoryPage{
+				Paging: true,
+				Limit:  20,
+				SessionDetail: SessionDetail{
+					Session: Session{
+						ID: sessionID, Dataset: datasetID, User: "codex-v3", Agent: "codex-v3", AgentKind: "codex",
+						ArchiveBacked: true, Updated: "2026-12-15T09:00:00Z",
+					},
+					Label:                  "核对模块边界约束",
+					Count:                  1,
+					HistoryAvailable:       &avail,
+					SessionRecallsRecorded: true,
+					QAs: []QA{{
+						ID:                "qa-1",
+						ArchiveID:         "arch-1",
+						Question:          "检查 core/AGENTS.md 里的分层约束",
+						Answer:            "已核对完成。",
+						ReadPaths:         []string{"core/AGENTS.md"},
+						SubagentReadPaths: []string{"docs/architecture/boundaries.md"},
+					}},
+				},
+			})
+		case r.URL.Path == "/api/raw-records":
+			writeJSON(w, api.RawRecordsPage{Items: []api.RawItem{{
+				Kind: "session", SessionID: sessionID, DatasetID: datasetID, UserID: "codex-v3", AgentID: "codex-v3",
+				Label: "核对模块边界约束", ArchiveBacked: true, LastActivityAt: "2026-12-15T09:00:00Z",
+			}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{
+		ServiceURL:     srv.URL,
+		ProjectControl: readingControlConfig(t, srv.URL),
+		Projects:       []Project{{ID: projectID, Name: "V3Proj", Path: "/tmp/v3", Dataset: datasetID}},
+	}, nil)
+	a.access.Loaded = true
+	a.access.Directory = settings.AccessDirectory{
+		Projects: []settings.AccessProject{{ID: projectID, Name: "V3Proj", Dataset: datasetID, Aliases: []string{"/tmp/v3"}}},
+	}
+	a.access.Next = time.Now().Add(time.Hour)
+	a.monitor.EngineStatus = "已连接"
+	updates := make(chan func(), 128)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+
+	a.navigateKind("知识", 0, "文档读取")
+	st := a.docReadsStateFor(a.Config.Projects[0])
+	tt := ui.NewTester(a.View, 1280, 900)
+	tt.Frame()
+	drainReading(t, updates, func() bool { return st.Loaded && !st.Loading })
+	tt.Frame()
+
+	// L1: flat matrix includes 0-read unread.md without bottom collapsible drawer, plus sort toggle 会话 ↓.
+	for _, want := range []string{"文档读取", "项目文档与 Skill", "会话 ↓", "core/AGENTS.md", "unread.md", "4 场历史会话尚未补齐读取记录 ›"} {
+		if !tt.HasText(want) {
+			t.Fatalf("L1 doc-reads missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+	if tt.HasText("近 30 天未被读取") {
+		t.Fatalf("L1 doc-reads must not render retired zero-read collapsible drawer: %v", tt.Texts())
+	}
+
+	// Verify sort order toggling: 会话 ↓ -> 会话 ↑ pins unread.md ahead of core/AGENTS.md and resets scroll.
+	st.L1Scroll.Y = 120
+	clickProjectUI(t, tt, "会话 ↓")
+	if !st.SortAsc || st.L1Scroll.Y != 0 {
+		t.Fatalf("clicking 会话 ↓ did not switch to ascending sort & reset scroll: sortAsc=%v scrollY=%v", st.SortAsc, st.L1Scroll.Y)
+	}
+	tt.Frame()
+	if !tt.HasText("会话 ↑") {
+		t.Fatalf("expected 会话 ↑ label after toggling sort: %v", tt.Texts())
+	}
+	texts := tt.Texts()
+	idxUnread, idxAgents := -1, -1
+	for i, s := range texts {
+		if s == "unread.md" && idxUnread < 0 {
+			idxUnread = i
+		}
+		if s == "core/AGENTS.md" && idxAgents < 0 {
+			idxAgents = i
+		}
+	}
+	if idxUnread < 0 || idxAgents < 0 || idxUnread > idxAgents {
+		t.Fatalf("ascending sort did not pin unread.md (%d) before core/AGENTS.md (%d)", idxUnread, idxAgents)
+	}
+
+	// Toggle back to 会话 ↓.
+	clickProjectUI(t, tt, "会话 ↑")
+	if st.SortAsc {
+		t.Fatalf("clicking 会话 ↑ did not restore descending sort")
+	}
+
+	// Drill down L1 -> L2 by clicking core/AGENTS.md.
+	clickProjectUI(t, tt, "core/AGENTS.md")
+	drainReading(t, updates, func() bool { return st.SessionsLoaded && !st.SessionsLoading })
+	tt.Frame()
+	if st.Level != 2 || st.SelectedPath != "core/AGENTS.md" {
+		t.Fatalf("expected L2 for core/AGENTS.md, got level=%d path=%q", st.Level, st.SelectedPath)
+	}
+	for _, want := range []string{"‹ 文档读取", "核对模块边界约束", "第 1 轮"} {
+		if !tt.HasText(want) {
+			t.Fatalf("L2 missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// Drill down L2 -> L3 by clicking session row.
+	clickProjectUI(t, tt, "核对模块边界约束")
+	drainReading(t, updates, func() bool { return !st.L3Loading && st.L3SessionPage != nil })
+	tt.Frame()
+	if st.Level != 3 || st.L3Pane.HighlightReadPath != "core/AGENTS.md" {
+		t.Fatalf("expected L3 with HighlightReadPath=core/AGENTS.md, got level=%d hl=%q", st.Level, st.L3Pane.HighlightReadPath)
+	}
+	for _, want := range []string{"在原始记录中打开 ›", "本场没有召回记忆", "读取 2 个文件 · 含子会话 1 个"} {
+		if !tt.HasText(want) {
+			t.Fatalf("L3 session reading missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// Esc steps back L3 -> L2 -> L1.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if st.Level != 2 {
+		t.Fatalf("Esc from L3 did not return to L2: level=%d", st.Level)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if st.Level != 1 {
+		t.Fatalf("Esc from L2 did not return to L1: level=%d", st.Level)
+	}
+}
+
+func TestSessionSummaryPreFeatureNotRecordedAndKnowledgeRecallUsage4States(t *testing.T) {
+	// 1. Pre-feature session (SessionRecallsRecorded=false, 0 recalls) shows muted non-expandable row.
+	a := projectUIFixture()
+	sessItem := Item{
+		ID: "sess-old", Dataset: "ds", Kind: "会话", Title: "旧会话",
+		Session: &Session{ID: "sess-old", Dataset: "ds", ArchiveBacked: true},
+	}
+	page := &SessionHistoryPage{
+		Paging: true,
+		SessionDetail: SessionDetail{
+			Session:                *sessItem.Session,
+			Label:                  "旧会话",
+			Count:                  1,
+			SessionRecallsRecorded: false,
+			QAs: []QA{{
+				ID:                "q1",
+				Question:          "读一下",
+				Answer:            "好的",
+				ReadPaths:         []string{"AGENTS.md"},
+				PostErrorReadPaths: []string{"AGENTS.md"},
+				SubagentReadPaths: []string{"docs/sub.md"},
+			}},
+		},
+	}
+	p := &pane{Selected: &sessItem, SourcePage: page}
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).FillWidth().Children(func() {
+			a.renderSessionRecallsStrip(c, p, sessItem, page)
+		})
+	}, 720, 320)
+	tt.Frame()
+	if !tt.HasText("召回记忆") || !tt.HasText("该会话早于召回记录功能，未记录") {
+		t.Fatalf("pre-feature session missing unrecorded recall notice: %v", tt.Texts())
+	}
+	if !tt.HasText("读取 2 个文件 · 含子会话 1 个") {
+		t.Fatalf("session summary missing reads row with subagent count: %v", tt.Texts())
+	}
+	// Expand reads row and verify subagent heading & zero Step 3 tags.
+	clickProjectUI(t, tt, "读取 2 个文件 · 含子会话 1 个")
+	if !tt.HasText("AGENTS.md") || !tt.HasText("子会话读取") || !tt.HasText("sub.md") {
+		t.Fatalf("expanded reads row missing files or subagent heading: %v", tt.Texts())
+	}
+	if tt.HasText("报错后补读") {
+		t.Fatalf("session reads row must not show Step 3 报错后补读 tag: %v", tt.Texts())
+	}
+
+	// 2. Knowledge detail 4-state「召回与使用」copy.
+	cases := []struct {
+		name      string
+		st        *KnowledgeRecallStats
+		wantL1    string
+		wantL2Sub string
+	}{
+		{
+			name:      "anchored_adopted",
+			st:        &KnowledgeRecallStats{DetailLoaded: true, Count: 48, AutoCount: 41, ExplicitCount: 7, HasFileAnchors: true, AdoptedSessions: 12, AdoptedReads: 10, AdoptedEdits: 4, LastAdoptedAt: "2026-12-15T15:50:00Z"},
+			wantL1:    "被召回 48 次 · 自动 41 · 主动 7",
+			wantL2Sub: "其中 12 场会话随后读取或修改了它提到的文件（读 10 场 · 改 4 场）",
+		},
+		{
+			name:      "anchored_unadopted",
+			st:        &KnowledgeRecallStats{DetailLoaded: true, Count: 5, AutoCount: 4, ExplicitCount: 1, HasFileAnchors: true},
+			wantL1:    "被召回 5 次 · 自动 4 · 主动 1",
+			wantL2Sub: "召回后，还没有会话读取或修改它提到的文件。",
+		},
+		{
+			name:      "no_file_anchors",
+			st:        &KnowledgeRecallStats{DetailLoaded: true, Count: 3, AutoCount: 3, ExplicitCount: 0, HasFileAnchors: false},
+			wantL1:    "被召回 3 次 · 自动 3 · 主动 0",
+			wantL2Sub: "这条记忆不含文件路径，无法判断会话是否用到了它。",
+		},
+		{
+			name:      "never_recalled",
+			st:        &KnowledgeRecallStats{DetailLoaded: true, Count: 0},
+			wantL1:    "尚未被召回。",
+			wantL2Sub: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			it := Item{ID: "m-" + tc.name, Dataset: "ds", Kind: "知识", RecallStats: tc.st}
+			ttSec := ui.NewTester(func(c *ui.Context) {
+				knowledgeRecallUsageSection(c, it)
+			}, 720, 200)
+			ttSec.Frame()
+			if !ttSec.HasText("召回与使用") || !ttSec.HasText(tc.wantL1) {
+				t.Fatalf("%s missing heading or line1 %q: %v", tc.name, tc.wantL1, ttSec.Texts())
+			}
+			if tc.wantL2Sub != "" && !ttSec.HasText(tc.wantL2Sub) {
+				t.Fatalf("%s missing line2 %q: %v", tc.name, tc.wantL2Sub, ttSec.Texts())
+			}
+		})
+	}
+	_ = json.Marshal
+}

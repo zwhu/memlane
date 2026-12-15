@@ -38,7 +38,6 @@ type readingLocation struct {
 	SessionSubagentParentPage                              *SessionHistoryPage
 	SessionItems                                           []Item
 	SessionRawNextCursor                                   string
-	SessionReadPathFilter                                  string
 	SessionMore                                            bool
 	SessionLoaded                                          bool
 }
@@ -59,7 +58,6 @@ func (a *App) captureSessionRecallOrigin(s *pane) *readingLocation {
 			loc.SessionSubagentParent = &parentCopy
 		}
 		loc.SessionSubagentParentPage = s.SubagentParentPage
-		loc.SessionReadPathFilter = s.ReadPathFilter
 		if s.Loaded {
 			loc.SessionLoaded = true
 			loc.SessionMore = s.More
@@ -134,7 +132,6 @@ func (a *App) restoreReadingLocation(v *readingLocation) {
 			s.SubagentParent = nil
 		}
 		s.SubagentParentPage = v.SessionSubagentParentPage
-		s.ReadPathFilter = v.SessionReadPathFilter
 		if v.SessionLoaded {
 			s.Items = slices.Clone(v.SessionItems)
 			s.More = v.SessionMore
@@ -263,13 +260,15 @@ func (a *App) projectTabs(c *ui.Context) {
 	selected := 0
 	switch {
 	case a.kind == "管理" || (a.page == "设置" && a.settingsOrigin != nil):
-		selected = 3
+		selected = 4
 	case a.kind == "遗忘盒子":
+		selected = 3
+	case a.kind == "文档读取":
 		selected = 2
 	case a.kind != "知识":
 		selected = 1
 	}
-	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, []string{"记忆", "原始记录", "遗忘盒子", "管理"}, func() {
+	kitui.UnderlineTabs(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, []string{"记忆", "原始记录", "文档读取", "遗忘盒子", "管理"}, func() {
 		a.projectUI.InfoOpen = false
 		if selected != 0 && a.page == "知识" && a.kind == "知识" {
 			a.clearInlineSource(a.state())
@@ -280,8 +279,10 @@ func (a *App) projectTabs(c *ui.Context) {
 		case 1:
 			a.switchProjectKind("原始记录")
 		case 2:
-			a.switchProjectKind("遗忘盒子")
+			a.switchProjectKind("文档读取")
 		case 3:
+			a.switchProjectKind("遗忘盒子")
+		case 4:
 			a.openProjectSettings(a.project)
 		}
 	})
@@ -292,6 +293,13 @@ func (a *App) projectReading(c *ui.Context) {
 		ui.Column(c.Key("project-management-page")).Fill().Background(tok.Bg).Children(func() {
 			a.projectNavigation(c)
 			a.settingsController.ViewProject(c, a.access.OpenProject)
+		})
+		return
+	}
+	if a.kind == "文档读取" {
+		ui.Column(c.Key("project-doc-reads-page")).Fill().Background(tok.Bg).Children(func() {
+			a.projectNavigation(c)
+			a.docReadsPage(c)
 		})
 		return
 	}
@@ -319,9 +327,6 @@ func (a *App) projectReading(c *ui.Context) {
 					})
 					if s.RawRecall != nil {
 						a.rawRecallBanner(c, s)
-					}
-					if s.ReadPathFilter != "" {
-						a.rawReadPathFilterBanner(c, s)
 					}
 					if s.Error != "" {
 						ui.Row(c).FillWidth().Padding(sp1, 0, 0, 0).Gap(sp2).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -378,27 +383,5 @@ func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 			}
 			kitui.TextButton(c, &tok.Tokens, "关闭", func() { s.RawRecall = nil })
 		})
-	})
-}
-
-func (a *App) setRawReadPathFilter(s *pane, path string) {
-	if s == nil {
-		return
-	}
-	cancelPaneLoad(s)
-	cancelPaneRead(s)
-	s.readRequest++
-	s.ReadPathFilter = path
-	s.RawNextCursor, s.More, s.RawAppending, s.RawRecall = "", false, false, nil
-	s.History, s.SourceReturn, s.RawCatalog = nil, nil, nil
-	s.SubagentParent, s.SubagentParentPage, s.SessionSubagents, s.Error = nil, nil, false, ""
-	s.Selected, s.SourcePage, s.Reading, s.ListScroll.Y = nil, nil, false, 0
-	a.load(s)
-}
-
-func (a *App) rawReadPathFilterBanner(c *ui.Context, s *pane) {
-	ui.Row(c.Key("raw-read-path-filter-banner")).FillWidth().Shrink(0).Padding(sp2, sp3).Radius(radius).Background(tok.AccentSofter).AlignItems(ui.Center).Gap(sp2).Children(func() {
-		ui.Text(c, "筛选：读取 "+s.ReadPathFilter).Font(fontMono).FontSize(fsCaption).FontWeight(500).TextColor(tok.Accent).SingleLine().Grow(1).MinWidth(0)
-		kitui.TextButton(c, &tok.Tokens, "清除筛选", func() { a.setRawReadPathFilter(s, "") }).Shrink(0)
 	})
 }

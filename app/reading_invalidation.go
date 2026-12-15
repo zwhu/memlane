@@ -61,6 +61,7 @@ func (a *App) invalidateProjectUI(dataset string) {
 		a.projectUI.DeleteTarget, a.projectUI.DeleteBusy, a.projectUI.DeleteError, a.projectUI.ArchiveCleanup = nil, false, "", ""
 		a.projectUI.DeleteGeneration++
 	}
+	a.invalidateDocReads(dataset)
 }
 
 // InvalidateReading withdraws cached content and fences in-flight callbacks on the UI thread.
@@ -160,7 +161,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 	s.Knowledge.Appending, s.Knowledge.Prepending, s.RawAppending, s.ForgottenAppending = false, false, false, false
 	if paneMatchesDataset(s, dataset) {
 		s.request++
-		s.RawRecall, s.ReadPathFilter, s.RawNextCursor, s.ForgottenNextCursor, s.ForgottenMeta = nil, "", "", "", nil
+		s.RawRecall, s.RawNextCursor, s.ForgottenNextCursor, s.ForgottenMeta = nil, "", "", nil
 		s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = "", "", false
 		resetCommonPagination(s)
 	}

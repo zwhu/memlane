@@ -62,7 +62,7 @@ var onboardingCoachMarks = []coachMarkStep{
 		Key:   "projects",
 		Dir:   "left",
 		Title: "每个项目一份记忆",
-		Text:  "项目页分「记忆｜原始记录｜遗忘盒子｜管理」。被推翻或过时的结论自动移入遗忘盒子，只读保留，不再干扰检索。",
+		Text:  "项目页分「记忆｜原始记录｜文档读取｜遗忘盒子｜管理」。被推翻或过时的结论自动移入遗忘盒子，只读保留，不再干扰检索。",
 		Rect:  func(t coachMarkTargets) ui.Rect { return t.ProjectsSec },
 	},
 	{

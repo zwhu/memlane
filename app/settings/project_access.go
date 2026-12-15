@@ -169,7 +169,6 @@ type ProjectAccessState struct {
 	SavingAccess, AccessErrors                       map[string]string
 	Queues                                           map[string]*ProjectQueueState
 	HistoryImports                                   map[string]*ProjectHistoryImportState
-	DocReads                                         map[string]*ProjectDocReadsState
 }
 
 func (a *Controller) accessClient() (ProjectControlClient, bool) {
@@ -257,15 +256,6 @@ func (a *Controller) ApplyAccessDirectory(directory AccessDirectory) {
 				st.RequestSeq++
 			}
 			delete(a.access.HistoryImports, id)
-		}
-	}
-	for id, st := range a.access.DocReads {
-		if st == nil || !directoryHasExactProject(directory.Projects, id, st.DatasetID) {
-			if st != nil {
-				st.LoadSeq++
-				st.EnrichSeq++
-			}
-			delete(a.access.DocReads, id)
 		}
 	}
 	previous := a.config

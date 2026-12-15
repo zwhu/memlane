@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -329,7 +330,7 @@ func TestRawRecordsUIParityAndMotionWithKnowledge(t *testing.T) {
 			tt.Frame()
 			requiref(t, tt.HasText("此项目暂无原始记录") && tt.HasText("在已连接的 Agent 中开启新会话，对话会自动记录"),
 				"[%s] empty raw records missing V4 empty state message or hint: %v", appearance, tt.Texts())
-			requiref(t, !tt.HasText("文档") && tt.HasText("已保存的会话与工具轨迹"),
+			requiref(t, !slices.Contains(tt.Texts(), "文档") && tt.HasText("已保存的会话与工具轨迹"),
 				"[%s] raw records toolbar should omit retired segmented filter: %v", appearance, tt.Texts())
 
 			a.switchProjectKind("文档")

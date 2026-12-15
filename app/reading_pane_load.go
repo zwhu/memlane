@@ -32,7 +32,7 @@ func (a *App) load(s *pane) {
 	refreshing := s.Loaded
 	s.Loading, s.Error = true, ""
 	p, ok := a.current()
-	page, kind, offset, q, readPath := a.page, a.kind, s.Offset, s.Query, s.ReadPathFilter
+	page, kind, offset, q := a.page, a.kind, s.Offset, s.Query
 	rawFeed, category, commonPageIdx := page == "知识" && isRawRecordKind(kind) && q == "", a.commonCategoryFilter(), s.CommonPageIndex
 	var commonOpts api.KnowledgePageOptions
 	if commonPageIdx >= 0 && commonPageIdx < len(s.CommonNav) {
@@ -94,7 +94,7 @@ func (a *App) load(s *pane) {
 			}
 			usedV2Raw = true
 			var resp api.RawRecordsPage
-			if resp, err = control.rawPage(ctx, p.ID, kind, "", readPath); err == nil {
+			if resp, err = control.rawPage(ctx, p.ID, kind, ""); err == nil {
 				rows, err = rawRecordsToItems(p.Dataset, resp)
 				more, rawCacheReady, v2RawNextCursor = resp.HasMore, true, resp.NextCursor
 			}
@@ -128,7 +128,7 @@ func (a *App) load(s *pane) {
 			if s.SourceReturn != nil && sourceSession(s) && !containsReadingItem(rows, s.Selected.Key()) {
 				rows = append([]Item{*s.Selected}, rows...)
 			}
-			if rawFeed && more && s.RawRecall == nil && s.ReadPathFilter == "" && s.Selected != nil && s.Selected.Session != nil && s.SourcePage != nil {
+			if rawFeed && more && s.RawRecall == nil && s.Selected != nil && s.Selected.Session != nil && s.SourcePage != nil {
 				if s.SubagentParent != nil {
 					if !containsReadingItem(rows, s.SubagentParent.Key()) {
 						rows = append([]Item{*s.SubagentParent}, rows...)
@@ -227,11 +227,11 @@ func (a *App) appendRawRecords(s *pane) {
 		return
 	}
 	s.RawAppending = true
-	fence, cursor, kind, readPath := a.captureLoadFence(s), s.RawNextCursor, a.kind, s.ReadPathFilter
+	fence, cursor, kind := a.captureLoadFence(s), s.RawNextCursor, a.kind
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		resp, err := control.rawPage(ctx, p.ID, kind, cursor, readPath)
+		resp, err := control.rawPage(ctx, p.ID, kind, cursor)
 		var mapped []Item
 		if err == nil {
 			mapped, err = rawRecordsToItems(p.Dataset, resp)

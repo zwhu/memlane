@@ -5654,7 +5654,7 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 		ui.Row(c).Gap(8).Children(func() { knowledgeRecallLabel(c, anchoredItem) })
 	}, 600, 80)
 	ttChip.Frame()
-	if !ttChip.HasText("召回 3") || !ttChip.HasText("· 1 场会话读改关联文件") {
+	if !ttChip.HasText("召回 3") || !ttChip.HasText("· 1 场会话用到") {
 		t.Fatalf("memory detail recall chip missing adoption subtext: %v", ttChip.Texts())
 	}
 	conceptItem := Item{ID: "mem-concept", Dataset: datasetID, Kind: "知识", RecallStats: conceptStats}
@@ -5662,7 +5662,7 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 		ui.Row(c).Gap(8).Children(func() { knowledgeRecallLabel(c, conceptItem) })
 	}, 600, 80)
 	ttConcept.Frame()
-	if !ttConcept.HasText("召回 1") || ttConcept.HasText("场会话读改关联文件") {
+	if !ttConcept.HasText("召回 1") || ttConcept.HasText("场会话用到") {
 		t.Fatalf("concept memory recall chip should not show adoption subtext: %v", ttConcept.Texts())
 	}
 
@@ -5688,12 +5688,15 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 	})
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
-	const wantSummary = "本次会话：召回 5 条记忆（1 条已采纳）"
+	const wantSummary = "召回 5 条 · 1 条被用到"
 	if !tt.HasText(wantSummary) {
 		t.Fatalf("session detail missing recall summary strip %q; texts=%v", wantSummary, tt.Texts())
 	}
+	if !tt.HasText("没有读取项目文档") {
+		t.Fatalf("session detail missing empty reads summary row; texts=%v", tt.Texts())
+	}
 	clickProjectUI(t, tt, wantSummary)
-	for _, wantText := range []string{"锚点记忆标题", "本会话已改关联文件", "已换版旧记忆", "已入遗忘盒子", "已删除记忆", "通用规范", "历史问答片段"} {
+	for _, wantText := range []string{"锚点记忆标题", "✓ 改过它提到的文件", "已换版旧记忆", "已入遗忘盒子", "已删除记忆", "通用规范", "历史问答片段"} {
 		if !tt.HasText(wantText) {
 			t.Fatalf("expanded session recalls missing %q; texts=%v", wantText, tt.Texts())
 		}
@@ -5950,11 +5953,11 @@ func TestGatewayWireParityStep2DocReadsAndSessionReadPaths(t *testing.T) {
 	// 1. Wait for H1 startup backfill to complete and verify docs/removed.md appears in doc-reads with exists_on_disk=false.
 	var docResp api.ProjectDocReadsResponse
 	for range 40 {
-		docResp, err = apiClient.ProjectDocReads(ctx, projectID)
+		docResp, err = apiClient.ProjectDocReads(ctx, projectID, 0)
 		check(err)
 		foundRemoved := false
 		for _, it := range docResp.Items {
-			if it.Path == "docs/removed.md" && it.RootSessionCount == 1 && !it.ExistsOnDisk {
+			if it.Path == "docs/removed.md" && !it.ExistsOnDisk {
 				foundRemoved = true
 			}
 		}
@@ -5965,7 +5968,7 @@ func TestGatewayWireParityStep2DocReadsAndSessionReadPaths(t *testing.T) {
 	}
 	foundRemoved := false
 	for _, it := range docResp.Items {
-		if it.Path == "docs/removed.md" && it.RootSessionCount == 1 && !it.ExistsOnDisk {
+		if it.Path == "docs/removed.md" && !it.ExistsOnDisk {
 			foundRemoved = true
 		}
 	}
@@ -6037,77 +6040,54 @@ func TestGatewayWireParityStep2DocReadsAndSessionReadPaths(t *testing.T) {
 	}
 	tt := ui.NewTester(a.View, 1200, 900)
 	tt.Frame()
-	if !tt.HasText("本次会话读取 2 篇项目文档") {
-		t.Fatalf("session detail missing Context Footprint doc summary: %v", tt.Texts())
+	if !tt.HasText("读取 2 个文件") {
+		t.Fatalf("session detail missing top reads summary row: %v", tt.Texts())
 	}
-	const wantTurnRP = "读取 2 个文件 · AGENTS.md, docs/guide.md · 含报错后补读"
+	const wantTurnRP = "读取 2 个文件 · AGENTS.md、guide.md"
 	if !tt.HasText(wantTurnRP) {
 		t.Fatalf("session detail missing per-turn read_paths summary %q: %v", wantTurnRP, tt.Texts())
 	}
+	if tt.HasText("含报错后补读") {
+		t.Fatalf("V3 UI must not show Step 3 post-error label: %v", tt.Texts())
+	}
 	clickProjectUI(t, tt, wantTurnRP)
-	if !tt.HasText("AGENTS.md") || !tt.HasText("docs/guide.md") || !tt.HasText("报错后补读") {
+	if !tt.HasText("AGENTS.md") || !tt.HasText("guide.md") {
 		t.Fatalf("expanded per-turn read_paths missing path details: %v", tt.Texts())
 	}
+	if tt.HasText("报错后补读") {
+		t.Fatalf("V3 expanded read_paths must not show Step 3 报错后补读 tag: %v", tt.Texts())
+	}
+	// Clicking AGENTS.md jumps to「文档读取」tab L2 for AGENTS.md.
+	clickProjectUI(t, tt, "AGENTS.md")
+	stDoc := a.docReads[projectID]
+	if a.page != "知识" || a.kind != "文档读取" || stDoc == nil || stDoc.Level != 2 || stDoc.SelectedPath != "AGENTS.md" {
+		t.Fatalf("clicking file row did not jump to 文档读取 L2: page=%q kind=%q st=%+v", a.page, a.kind, stDoc)
+	}
 
-	// 4. Open Project「管理」: verify doc-reads group (常读文档 / 0 次读取文档 / 已移除),
-	// click AGENTS.md -> OpenProjectRawWithReadPath -> 清除筛选,
-	// then trigger「补齐历史文件读取记录」and verify immediate doc-reads refresh.
+	// 4. Open Project「管理」: verify「补齐历史会话的文件读取」row inside 历史对话导入 without manual scan,
+	// trigger「开始补齐」, and verify completion badge.
 	a.openProjectSettings(0)
-	// Also run project history scan so legacy_watermarks_without_read_paths > 0 surfaces the enrich button.
 	a.settingsController.OpenProjectManagement(projectID)
 	ttTall := ui.NewTester(a.View, 1200, 1800)
 	ttTall.Frame()
 	drainReading(t, updates, func() bool {
-		st := a.access.DocReads[projectID]
-		return st != nil && st.Loaded && !st.Loading
+		st := a.access.HistoryImports[projectID]
+		return st != nil && st.LegacyChecked && st.LegacyWatermarks > 0
 	})
 	ttTall.Frame()
-	for _, wantText := range []string{"项目文档与 Skill 触达", "常读文档 (3)", "0 次读取文档 (1)", "AGENTS.md", "docs/removed.md", "已移除"} {
-		if !ttTall.HasText(wantText) {
-			t.Fatalf("project management doc-reads missing %q; texts=%v", wantText, ttTall.Texts())
-		}
+	if !ttTall.HasText("补齐历史会话的文件读取") || !ttTall.HasText("开始补齐") {
+		t.Fatalf("expected 补齐历史会话的文件读取 row in project management; texts=%v", ttTall.Texts())
 	}
-	// Toggle to 0 次读取文档 (1) -> verify docs/unread.md.
-	clickProjectUI(t, ttTall, "0 次读取文档 (1)")
-	if !ttTall.HasText("docs/unread.md") || !ttTall.HasText("未读取") {
-		t.Fatalf("0 次读取文档 tab missing docs/unread.md: %v", ttTall.Texts())
+	if ttTall.HasText("项目文档与 Skill 触达") {
+		t.Fatalf("retired V1 doc-reads table must not appear in project management: %v", ttTall.Texts())
 	}
-	// Toggle back to 常读文档 (3) and click AGENTS.md -> jumps to 原始记录 with read_path filter!
-	clickProjectUI(t, ttTall, "常读文档 (3)")
-	clickProjectUI(t, ttTall, "AGENTS.md")
-	rawPane = a.state()
+	clickProjectUI(t, ttTall, "开始补齐")
 	drainReading(t, updates, func() bool {
-		return rawPane.Loaded && !rawPane.Loading && !rawPane.Reading
-	})
-	if a.page != "知识" || a.kind != "原始记录" || rawPane.ReadPathFilter != "AGENTS.md" || len(rawPane.Items) != 1 || rawPane.Items[0].ID != "sess-live-1" {
-		t.Fatalf("OpenProjectRawWithReadPath failed: page=%q kind=%q filter=%q items=%+v", a.page, a.kind, rawPane.ReadPathFilter, rawPane.Items)
-	}
-	tt.Frame()
-	if !tt.HasText("筛选：读取 AGENTS.md") || !tt.HasText("清除筛选") {
-		t.Fatalf("raw records missing read_path filter banner: %v", tt.Texts())
-	}
-	clickProjectUI(t, tt, "清除筛选")
-	drainReading(t, updates, func() bool {
-		return rawPane.Loaded && !rawPane.Loading && !rawPane.Reading
-	})
-	if rawPane.ReadPathFilter != "" || len(rawPane.Items) < 3 {
-		t.Fatalf("clearing read_path filter did not restore full session list: filter=%q len=%d", rawPane.ReadPathFilter, len(rawPane.Items))
-	}
-
-	// Trigger on-demand enrich_read_paths directly via doc-reads' legacy_watermarks_without_read_paths
-	// WITHOUT requiring the user to manually click「扫描本机记录」first!
-	a.openProjectSettings(0)
-	ttTall.Frame()
-	if !ttTall.HasText("补齐历史文件读取记录") {
-		t.Fatalf("expected 补齐历史文件读取记录 button directly from doc-reads without manual scan; texts=%v", ttTall.Texts())
-	}
-	clickProjectUI(t, ttTall, "补齐历史文件读取记录")
-	drainReading(t, updates, func() bool {
-		st := a.access.DocReads[projectID]
-		return st != nil && !st.Enriching && !st.Loading && st.EnrichMsg != "" && st.Resp.LegacyWatermarksWithoutReadPaths == 0
+		st := a.access.HistoryImports[projectID]
+		return st != nil && !st.Enriching && st.EnrichDone
 	})
 	ttTall.Frame()
-	if !ttTall.HasText("常读文档 (4)") || !ttTall.HasText("0 次读取文档 (0)") || ttTall.HasText("补齐历史文件读取记录") {
-		t.Fatalf("doc-reads did not refresh or hide enrich button after enrich_read_paths: %v", ttTall.Texts())
+	if !ttTall.HasText("已补齐 1 场") || ttTall.HasText("开始补齐") {
+		t.Fatalf("enrich_read_paths did not update management row to completed state: %v", ttTall.Texts())
 	}
 }

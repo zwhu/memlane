@@ -75,14 +75,15 @@ type SessionRecallHit struct {
 
 type SessionDetail struct {
 	Session
-	Label                string             `json:"label"`
-	QAs                  []QA               `json:"qas"`
-	Traces               []Trace            `json:"traces"`
-	SessionRecalls       []SessionRecallHit `json:"session_recalls,omitempty"`
-	Count                int                `json:"msg_count"`
-	ToolCount            int                `json:"tool_calls"`
-	HistoryAvailable     *bool              `json:"history_available,omitempty"`
-	HistoryMissingReason string             `json:"history_missing_reason,omitempty"`
+	Label                  string             `json:"label"`
+	QAs                    []QA               `json:"qas"`
+	Traces                 []Trace            `json:"traces"`
+	SessionRecalls         []SessionRecallHit `json:"session_recalls,omitempty"`
+	SessionRecallsRecorded bool               `json:"session_recalls_recorded"`
+	Count                  int                `json:"msg_count"`
+	ToolCount              int                `json:"tool_calls"`
+	HistoryAvailable       *bool              `json:"history_available,omitempty"`
+	HistoryMissingReason   string             `json:"history_missing_reason,omitempty"`
 }
 type Item struct {
 	RecallStats                                                                                         *KnowledgeRecallStats
