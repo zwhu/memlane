@@ -1,6 +1,7 @@
 package app
 
 import (
+	"strings"
 	"time"
 )
 
@@ -24,6 +25,14 @@ func (a *App) current() (Project, bool) {
 }
 func (a *App) navigate(page string, index int) { a.navigateKind(page, index, "") }
 func (a *App) navigateKind(page string, index int, kind string) {
+	a.navigateKindWithReadPath(page, index, kind, "")
+}
+
+func (a *App) openProjectRawWithReadPath(index int, readPath string) {
+	a.navigateKindWithReadPath("知识", index, "原始记录", strings.TrimSpace(readPath))
+}
+
+func (a *App) navigateKindWithReadPath(page string, index int, kind, readPath string) {
 	a.cancelOverviewRecall()
 	a.commonPage.MenuOpen = false
 	a.projectUI.InfoOpen = false
@@ -51,6 +60,7 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	a.closeForgottenReplacementPopover()
 	for _, p := range a.panes {
 		p.RawRecall = nil
+		p.ReadPathFilter = ""
 		p.Knowledge.RecallFilter = nil
 		p.Knowledge.RecallAgentID = ""
 		p.Knowledge.RecallEventID = ""
@@ -129,6 +139,13 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	}
 	if page != "总览" && page != "设置" && page != "用户画像" && !(page == "知识" && a.kind == "管理") {
 		s := a.state()
+		if readPath != "" && page == "知识" && isRawRecordKind(a.kind) {
+			s.ReadPathFilter = readPath
+			s.RawNextCursor, s.More, s.RawAppending, s.RawCatalog = "", false, false, nil
+			s.History, s.SourceReturn, s.SubagentParent, s.SubagentParentPage, s.SessionSubagents = nil, nil, nil, nil, false
+			s.Selected, s.SourcePage, s.ListScroll.Y, s.Error = nil, nil, 0, ""
+			s.readRequest++
+		}
 		if page == "知识" && a.kind == "知识" {
 			a.requestKnowledgeFeed(s, knowledgeKeepRange)
 		} else if page == "知识" && a.kind == "遗忘盒子" {

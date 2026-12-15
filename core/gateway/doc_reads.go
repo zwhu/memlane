@@ -42,10 +42,11 @@ type docReadItem struct {
 }
 
 type docReadsResponse struct {
-	ProjectID     string        `json:"project_id"`
-	DatasetID     string        `json:"dataset_id"`
-	DiskTruncated bool          `json:"disk_truncated"`
-	Items         []docReadItem `json:"items"`
+	ProjectID                        string        `json:"project_id"`
+	DatasetID                        string        `json:"dataset_id"`
+	DiskTruncated                    bool          `json:"disk_truncated"`
+	LegacyWatermarksWithoutReadPaths int           `json:"legacy_watermarks_without_read_paths,omitempty"`
+	Items                            []docReadItem `json:"items"`
 }
 
 type docReadsCacheEntry struct {
@@ -391,7 +392,15 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project) (
 		_ = getAgg(diskPath)
 	}
 
+	var legacyWatermarks int
 	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM ops_records
+			WHERE scope_id=? AND kind='legacy_history' AND subject_id LIKE 'watermark:%'
+			AND coalesce(json_extract(payload_json,'$.tombstoned'),0)=0
+			AND coalesce(json_extract(payload_json,'$.read_paths_ver'),0)<?`,
+			p.DatasetID, domain.HistoryReadPathsVersion).Scan(&legacyWatermarks); err != nil {
+			return err
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT m.session_id, m.agent_id, m.user_id, m.kind, m.event_at,
 			coalesce(json_extract(m.meta_json,'$.read_paths'),'[]'),
 			coalesce(json_extract(m.meta_json,'$.post_error_read_paths'),'[]'),
@@ -509,9 +518,10 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project) (
 		return cmp.Compare(a.Path, b.Path)
 	})
 	return docReadsResponse{
-		ProjectID:     p.ID,
-		DatasetID:     p.DatasetID,
-		DiskTruncated: diskTruncated,
-		Items:         items,
+		ProjectID:                        p.ID,
+		DatasetID:                        p.DatasetID,
+		DiskTruncated:                    diskTruncated,
+		LegacyWatermarksWithoutReadPaths: legacyWatermarks,
+		Items:                            items,
 	}, nil
 }

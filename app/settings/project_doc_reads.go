@@ -11,19 +11,23 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
+const docReadsCollapsedLimit = 20
+
 // ProjectDocReadsState holds per-project document & skill reach telemetry
 // displayed in the Project「管理」page.
 type ProjectDocReadsState struct {
-	ProjectID  string
-	DatasetID  string
-	RequestSeq uint64
-	Loading    bool
-	Loaded     bool
-	Enriching  bool
-	EnrichMsg  string
-	Tab        int // 0 = 常读文档, 1 = 0 次读取文档
-	Resp       api.ProjectDocReadsResponse
-	Error      string
+	ProjectID string
+	DatasetID string
+	LoadSeq   uint64
+	EnrichSeq uint64
+	Loading   bool
+	Loaded    bool
+	Enriching bool
+	EnrichMsg string
+	Tab       int // 0 = 常读文档, 1 = 0 次读取文档
+	Expanded  bool
+	Resp      api.ProjectDocReadsResponse
+	Error     string
 }
 
 func (a *Controller) projectDocReadsState(p AccessProject) *ProjectDocReadsState {
@@ -53,8 +57,8 @@ func (a *Controller) loadProjectDocReads(p AccessProject, force bool) {
 	if !force && (st.Loading || st.Loaded) {
 		return
 	}
-	st.RequestSeq++
-	seq, authEpoch, projectID, datasetID := st.RequestSeq, a.authEpoch(), p.ID, p.Dataset
+	st.LoadSeq++
+	seq, authEpoch, projectID, datasetID := st.LoadSeq, a.authEpoch(), p.ID, p.Dataset
 	st.Loading = true
 	st.Error = ""
 
@@ -65,7 +69,7 @@ func (a *Controller) loadProjectDocReads(p AccessProject, force bool) {
 		return err
 	}, func(err error) {
 		cur := a.access.DocReads[projectID]
-		if cur == nil || cur.DatasetID != datasetID || cur.RequestSeq != seq {
+		if cur == nil || cur.DatasetID != datasetID || cur.LoadSeq != seq {
 			return
 		}
 		cur.Loading = false
@@ -100,11 +104,12 @@ func (a *Controller) runProjectEnrichReadPaths(p AccessProject) {
 		return
 	}
 	st := a.projectDocReadsState(p)
-	if st.Enriching {
+	histSt := a.access.HistoryImports[p.ID]
+	if st.Enriching || a.access.Busy || (histSt != nil && (histSt.Importing || histSt.Scanning)) {
 		return
 	}
-	st.RequestSeq++
-	seq, authEpoch, projectID, datasetID := st.RequestSeq, a.authEpoch(), p.ID, p.Dataset
+	st.EnrichSeq++
+	seq, authEpoch, projectID, datasetID := st.EnrichSeq, a.authEpoch(), p.ID, p.Dataset
 	st.Enriching = true
 	st.EnrichMsg = ""
 	st.Error = ""
@@ -120,7 +125,7 @@ func (a *Controller) runProjectEnrichReadPaths(p AccessProject) {
 		return err
 	}, func(err error) {
 		cur := a.access.DocReads[projectID]
-		if cur == nil || cur.DatasetID != datasetID || cur.RequestSeq != seq {
+		if cur == nil || cur.DatasetID != datasetID || cur.EnrichSeq != seq {
 			return
 		}
 		cur.Enriching = false
@@ -131,10 +136,20 @@ func (a *Controller) runProjectEnrichReadPaths(p AccessProject) {
 			cur.Error = formatHistoryImportError(err, "补齐历史文件读取记录失败，请稍后重试。")
 			return
 		}
+		if statusErr := formatHistoryRunStatusError(runResp.Run); statusErr != "" {
+			cur.Error = statusErr
+			return
+		}
+		if (runResp.Run.EnrichedTurnCount > 0 || runResp.Run.ImportedQACount > 0) && a.host.InvalidateDataset != nil {
+			a.host.InvalidateDataset(datasetID)
+		}
+		cur = a.projectDocReadsState(p)
 		cur.Error = ""
 		cur.EnrichMsg = fmt.Sprintf("已补齐 %d 场会话 / %d 轮文件读取记录", runResp.Run.EnrichedSessions, runResp.Run.EnrichedTurnCount)
 		a.loadProjectDocReads(p, true)
-		a.scanProjectHistoryImport(p)
+		if a.access.HistoryImports[projectID] != nil {
+			a.scanProjectHistoryImport(p)
+		}
 	})
 }
 
@@ -155,8 +170,10 @@ func (a *Controller) projectDocReadsSection(c *ui.Context, p AccessProject) {
 	}
 
 	histSt := a.access.HistoryImports[p.ID]
-	showEnrich := histSt != nil && histSt.Preview != nil &&
-		(histSt.Preview.LegacyWatermarksWithoutReadPaths > 0 || histSt.Preview.EnrichableSessions > 0)
+	busy := st.Enriching || a.access.Busy || (histSt != nil && (histSt.Importing || histSt.Scanning))
+	showEnrich := st.Enriching ||
+		st.Resp.LegacyWatermarksWithoutReadPaths > 0 ||
+		(histSt != nil && histSt.Preview != nil && (histSt.Preview.LegacyWatermarksWithoutReadPaths > 0 || histSt.Preview.EnrichableSessions > 0))
 
 	subtitle := "统计各编码会话直接读取的项目文档与 Skill"
 	if st.Loaded {
@@ -171,11 +188,11 @@ func (a *Controller) projectDocReadsSection(c *ui.Context, p AccessProject) {
 			if showEnrich {
 				kitui.SmallButton(c, tok, ternary(st.Enriching, "补齐中…", "补齐历史文件读取记录"), nil, func() {
 					a.runProjectEnrichReadPaths(p)
-				}).Disabled(st.Enriching)
+				}).Disabled(busy)
 			}
 			kitui.SmallButton(c, tok, "刷新", kitui.IconRefresh, func() {
 				a.loadProjectDocReads(p, true)
-			}).Disabled(st.Loading)
+			}).Disabled(st.Loading || busy)
 		})
 	}
 
@@ -199,7 +216,7 @@ func (a *Controller) projectDocReadsSection(c *ui.Context, p AccessProject) {
 			kitui.Segmented(c, tok, "doc-reads-seg-"+p.ID, "文档触达分类", &st.Tab, []string{
 				fmt.Sprintf("常读文档 (%d)", len(readItems)),
 				fmt.Sprintf("0 次读取文档 (%d)", len(unreadItems)),
-			}, nil)
+			}, func() { st.Expanded = false })
 			ui.Spacer(c)
 		})
 
@@ -213,7 +230,11 @@ func (a *Controller) projectDocReadsSection(c *ui.Context, p AccessProject) {
 			paddedMetaRow(c, tok, emptyMsg, tok.Text3)
 			return
 		}
-		for _, item := range active {
+		visible := active
+		if !st.Expanded && len(visible) > docReadsCollapsedLimit {
+			visible = visible[:docReadsCollapsedLimit]
+		}
+		for _, item := range visible {
 			doc := item
 			tip := fmt.Sprintf("主会话 %d / 子会话 %d · 首轮主动读 %d / 后续或报错后读 %d",
 				doc.TopLevelSessionCount, doc.SubagentSessionCount, doc.EarlyTurnCount, doc.LateOrPostErrorTurnCount)
@@ -245,6 +266,15 @@ func (a *Controller) projectDocReadsSection(c *ui.Context, p AccessProject) {
 				if doc.RootSessionCount > 0 && a.host.OpenProjectRawWithReadPath != nil {
 					a.host.OpenProjectRawWithReadPath(p.ID, doc.Path)
 				}
+			})
+		}
+		if len(active) > docReadsCollapsedLimit {
+			label := fmt.Sprintf("展开全部 (%d)", len(active))
+			if st.Expanded {
+				label = "收起"
+			}
+			ui.Row(c.Key("doc-reads-more-"+p.ID)).FillWidth().Padding(kitui.Sp2, kitui.Sp4).AlignItems(ui.Center).Children(func() {
+				kitui.TextButton(c, tok, label, func() { st.Expanded = !st.Expanded })
 			})
 		}
 	})

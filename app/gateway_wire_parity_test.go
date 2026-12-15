@@ -6094,28 +6094,20 @@ func TestGatewayWireParityStep2DocReadsAndSessionReadPaths(t *testing.T) {
 		t.Fatalf("clearing read_path filter did not restore full session list: filter=%q len=%d", rawPane.ReadPathFilter, len(rawPane.Items))
 	}
 
-	// Trigger on-demand enrich_read_paths via API & UI button -> immediately refreshes doc-reads cache (BumpDocReadsGen).
+	// Trigger on-demand enrich_read_paths directly via doc-reads' legacy_watermarks_without_read_paths
+	// WITHOUT requiring the user to manually click「扫描本机记录」first!
 	a.openProjectSettings(0)
 	ttTall.Frame()
-	scanBtn := "扫描本机记录"
-	if ttTall.HasText(scanBtn) {
-		clickProjectUI(t, ttTall, scanBtn)
-		drainReading(t, updates, func() bool {
-			hst := a.access.HistoryImports[projectID]
-			return hst != nil && hst.ScanDone && !hst.Scanning
-		})
-	}
-	ttTall.Frame()
 	if !ttTall.HasText("补齐历史文件读取记录") {
-		t.Fatalf("expected 补齐历史文件读取记录 button when legacy_watermarks_without_read_paths > 0; texts=%v", ttTall.Texts())
+		t.Fatalf("expected 补齐历史文件读取记录 button directly from doc-reads without manual scan; texts=%v", ttTall.Texts())
 	}
 	clickProjectUI(t, ttTall, "补齐历史文件读取记录")
 	drainReading(t, updates, func() bool {
 		st := a.access.DocReads[projectID]
-		return st != nil && !st.Enriching && !st.Loading && st.EnrichMsg != ""
+		return st != nil && !st.Enriching && !st.Loading && st.EnrichMsg != "" && st.Resp.LegacyWatermarksWithoutReadPaths == 0
 	})
 	ttTall.Frame()
-	if !ttTall.HasText("常读文档 (4)") || !ttTall.HasText("0 次读取文档 (0)") {
-		t.Fatalf("doc-reads did not refresh immediately after enrich_read_paths: %v", ttTall.Texts())
+	if !ttTall.HasText("常读文档 (4)") || !ttTall.HasText("0 次读取文档 (0)") || ttTall.HasText("补齐历史文件读取记录") {
+		t.Fatalf("doc-reads did not refresh or hide enrich button after enrich_read_paths: %v", ttTall.Texts())
 	}
 }

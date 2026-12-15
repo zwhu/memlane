@@ -38,6 +38,7 @@ type readingLocation struct {
 	SessionSubagentParentPage                              *SessionHistoryPage
 	SessionItems                                           []Item
 	SessionRawNextCursor                                   string
+	SessionReadPathFilter                                  string
 	SessionMore                                            bool
 	SessionLoaded                                          bool
 }
@@ -58,6 +59,7 @@ func (a *App) captureSessionRecallOrigin(s *pane) *readingLocation {
 			loc.SessionSubagentParent = &parentCopy
 		}
 		loc.SessionSubagentParentPage = s.SubagentParentPage
+		loc.SessionReadPathFilter = s.ReadPathFilter
 		if s.Loaded {
 			loc.SessionLoaded = true
 			loc.SessionMore = s.More
@@ -132,6 +134,7 @@ func (a *App) restoreReadingLocation(v *readingLocation) {
 			s.SubagentParent = nil
 		}
 		s.SubagentParentPage = v.SessionSubagentParentPage
+		s.ReadPathFilter = v.SessionReadPathFilter
 		if v.SessionLoaded {
 			s.Items = slices.Clone(v.SessionItems)
 			s.More = v.SessionMore
@@ -384,10 +387,12 @@ func (a *App) setRawReadPathFilter(s *pane, path string) {
 	}
 	cancelPaneLoad(s)
 	cancelPaneRead(s)
+	s.readRequest++
 	s.ReadPathFilter = path
 	s.RawNextCursor, s.More, s.RawAppending, s.RawRecall = "", false, false, nil
+	s.History, s.SourceReturn, s.RawCatalog = nil, nil, nil
 	s.SubagentParent, s.SubagentParentPage, s.SessionSubagents, s.Error = nil, nil, false, ""
-	s.Selected, s.SourcePage, s.Reading = nil, nil, false
+	s.Selected, s.SourcePage, s.Reading, s.ListScroll.Y = nil, nil, false, 0
 	a.load(s)
 }
 

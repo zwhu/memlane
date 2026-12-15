@@ -262,7 +262,8 @@ func (a *Controller) ApplyAccessDirectory(directory AccessDirectory) {
 	for id, st := range a.access.DocReads {
 		if st == nil || !directoryHasExactProject(directory.Projects, id, st.DatasetID) {
 			if st != nil {
-				st.RequestSeq++
+				st.LoadSeq++
+				st.EnrichSeq++
 			}
 			delete(a.access.DocReads, id)
 		}

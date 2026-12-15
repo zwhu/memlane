@@ -265,7 +265,8 @@ func (a *Controller) ClearProjectQueues(dataset string) {
 	for id, st := range a.access.DocReads {
 		if st == nil || dataset == "" || api.SameDataset(st.DatasetID, dataset) {
 			if st != nil {
-				st.RequestSeq++
+				st.LoadSeq++
+				st.EnrichSeq++
 			}
 			delete(a.access.DocReads, id)
 		}

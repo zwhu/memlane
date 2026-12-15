@@ -192,7 +192,7 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 			rpExpanded := s.Tools != nil && s.Tools[rpKey]
 			rows = append(rows, detailRow{
 				kind:             detailRowQAReadPaths,
-				key:              fmt.Sprintf("rp:%s:%t", qBase, rpExpanded),
+				key:              fmt.Sprintf("rp:%s:%t:%d:%d", qBase, rpExpanded, len(q.ReadPaths), len(q.SubagentReadPaths)),
 				toolKey:          rpKey,
 				expanded:         rpExpanded,
 				qaReadPaths:      q.ReadPaths,
@@ -484,7 +484,7 @@ func (a *App) renderQAReadPathsRow(c *ui.Context, s *pane, r detailRow) {
 			if r.expanded {
 				ico = kitui.IconDown
 			}
-			ui.Icon(c, ico).FontSize(11).TextColor(tok.Text3).Shrink(0)
+			ui.Icon(c, ico).FontSize(fsCaption).TextColor(tok.Text3).Shrink(0)
 			ui.Text(c, summary).Font(fontMono).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).SingleLine().Grow(1).MinWidth(0)
 		}).OnClick(func() {
 			if s.Tools == nil {
@@ -500,7 +500,7 @@ func (a *App) renderQAReadPathsRow(c *ui.Context, s *pane, r detailRow) {
 				pathCopy := p
 				rowKey := "qa-rp-item-" + rpKey + "-" + prefix + "-" + pathCopy
 				btn := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Label(pathCopy).
-					Cursor(ui.CursorPointer).FillWidth().Padding(2, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+					Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
 				btn.Background(kitui.HoverColor(btn, "qa-rp-bg-"+rowKey, ui.Transparent, tok.Hover))
 				btn.Children(func() {
 					ui.Text(c, pathCopy).Font(fontMono).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text2).SingleLine().Grow(1).MinWidth(0)

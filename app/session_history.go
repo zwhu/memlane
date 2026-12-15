@@ -354,7 +354,7 @@ func (a *App) openSourceRecord(origin *pane, knowledge, session Item, page *Sess
 	s := a.state()
 	cancelPaneRead(s)
 	s.readRequest++
-	s.SourceReturn, s.History, s.SubagentParent, s.SubagentParentPage = location, []Item{knowledge}, nil, nil
+	s.SourceReturn, s.History, s.SubagentParent, s.SubagentParentPage, s.ReadPathFilter = location, []Item{knowledge}, nil, nil, ""
 	s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents, s.Reading, s.Error = &session, page, subagentDefaultTools(session, page), false, false, ""
 	if !containsReadingItem(s.Items, session.Key()) {
 		s.Items = append([]Item{session}, s.Items...)
@@ -647,8 +647,12 @@ func (a *App) openSessionRecallHit(s *pane, hit api.SessionRecallHit) {
 }
 
 func isProjectMarkdownDocPath(p string) bool {
-	lower := strings.ToLower(strings.TrimSpace(p))
-	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".mdc")
+	rel := strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(p, "\\", "/")), "./")
+	lower := strings.ToLower(rel)
+	if lower == "" || lower == "docs/process" || strings.HasPrefix(lower, "docs/process/") || strings.Contains(lower, "/docs/process/") {
+		return false
+	}
+	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".mdx")
 }
 
 func countSessionDocReads(qas []QA) int {

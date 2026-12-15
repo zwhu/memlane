@@ -128,7 +128,7 @@ func (a *App) load(s *pane) {
 			if s.SourceReturn != nil && sourceSession(s) && !containsReadingItem(rows, s.Selected.Key()) {
 				rows = append([]Item{*s.Selected}, rows...)
 			}
-			if rawFeed && more && s.RawRecall == nil && s.Selected != nil && s.Selected.Session != nil && s.SourcePage != nil {
+			if rawFeed && more && s.RawRecall == nil && s.ReadPathFilter == "" && s.Selected != nil && s.Selected.Session != nil && s.SourcePage != nil {
 				if s.SubagentParent != nil {
 					if !containsReadingItem(rows, s.SubagentParent.Key()) {
 						rows = append([]Item{*s.SubagentParent}, rows...)

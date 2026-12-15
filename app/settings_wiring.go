@@ -40,8 +40,7 @@ func (a *App) settingsHost() settings.Host {
 		OpenProjectRawWithReadPath: func(projectID, readPath string) {
 			for index, project := range a.Config.Projects {
 				if project.ID == projectID {
-					a.navigateKind("知识", index, "原始记录")
-					a.setRawReadPathFilter(a.state(), readPath)
+					a.openProjectRawWithReadPath(index, readPath)
 					return
 				}
 			}

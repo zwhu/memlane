@@ -56,11 +56,11 @@ func (a *App) switchProjectKind(kind string) {
 	a.clearInlineSource(old)
 	cancelPaneLoad(old)
 	cancelPaneRead(old)
-	old.RawRecall, old.Knowledge.ListEnter, old.Loading, old.Reading = nil, 0, false, false
+	old.RawRecall, old.ReadPathFilter, old.Knowledge.ListEnter, old.Loading, old.Reading = nil, "", 0, false, false
 	a.epoch++
 	a.kind, a.projectUI.InfoOpen = kind, false
 	n := a.state()
-	n.RawRecall = nil
+	n.RawRecall, n.ReadPathFilter = nil, ""
 	switch kind {
 	case "管理":
 		if p, ok := a.current(); ok {

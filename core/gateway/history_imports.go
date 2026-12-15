@@ -2023,6 +2023,9 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 
 		if batchRes.Watermark != nil {
 			wmByKey[[2]string{proj.DatasetID, refID}] = *batchRes.Watermark
+			if needsReadPathsEnrich && batchRes.Watermark.ReadPathsVersion > prevWM.ReadPathsVersion {
+				touchedSet[proj.ID] = proj.DatasetID
+			}
 		}
 
 		run.ImportedQACount += batchRes.ImportedQACount

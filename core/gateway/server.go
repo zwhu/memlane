@@ -276,11 +276,17 @@ func NewServer(cfg Config) (*Server, error) {
 		log.Printf("gateway default common dataset not bound: %v", err)
 	}
 	s.handler = s.routes()
-	go func() {
-		if _, err := s.runTraceReadPathsBackfillOnce(s.historyBgCtx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("gateway trace read_paths backfill: %s", sanitizeError(err))
-		}
-	}()
+	if bgCtx, ok := s.tryStartBackgroundHistoryImport(); ok {
+		go func() {
+			defer func() {
+				s.historyBgActive.Add(-1)
+				s.historyBgWG.Done()
+			}()
+			if _, err := s.runTraceReadPathsBackfillOnce(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("gateway trace read_paths backfill: %s", sanitizeError(err))
+			}
+		}()
+	}
 	return s, nil
 }
 
@@ -600,6 +606,7 @@ func (s *Server) stopBackgroundHistoryImports(ctx context.Context) error {
 	s.historyBgMu.Unlock()
 	if active == 0 {
 		s.historyBgWG.Wait()
+		traceReadPathsBackfillLocks.Delete(s.store)
 		return nil
 	}
 	done := make(chan struct{})
@@ -609,6 +616,7 @@ func (s *Server) stopBackgroundHistoryImports(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		traceReadPathsBackfillLocks.Delete(s.store)
 		return nil
 	case <-ctx.Done():
 		return errors.Join(ErrWorkersStillActive, ctx.Err())

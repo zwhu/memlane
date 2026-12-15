@@ -160,7 +160,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 	s.Knowledge.Appending, s.Knowledge.Prepending, s.RawAppending, s.ForgottenAppending = false, false, false, false
 	if paneMatchesDataset(s, dataset) {
 		s.request++
-		s.RawRecall, s.RawNextCursor, s.ForgottenNextCursor, s.ForgottenMeta = nil, "", "", nil
+		s.RawRecall, s.ReadPathFilter, s.RawNextCursor, s.ForgottenNextCursor, s.ForgottenMeta = nil, "", "", "", nil
 		s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = "", "", false
 		resetCommonPagination(s)
 	}

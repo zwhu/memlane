@@ -334,10 +334,11 @@ type ProjectDocReadItem struct {
 }
 
 type ProjectDocReadsResponse struct {
-	ProjectID     string               `json:"project_id"`
-	DatasetID     string               `json:"dataset_id"`
-	DiskTruncated bool                 `json:"disk_truncated"`
-	Items         []ProjectDocReadItem `json:"items"`
+	ProjectID                        string               `json:"project_id"`
+	DatasetID                        string               `json:"dataset_id"`
+	DiskTruncated                    bool                 `json:"disk_truncated"`
+	LegacyWatermarksWithoutReadPaths int                  `json:"legacy_watermarks_without_read_paths,omitempty"`
+	Items                            []ProjectDocReadItem `json:"items"`
 }
 
 type RawRecordsPage struct {
