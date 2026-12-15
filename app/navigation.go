@@ -127,7 +127,18 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	if page == "通用知识" {
 		a.kind = "知识"
 	}
-	if page != "总览" && page != "设置" && page != "用户画像" && !(page == "知识" && (a.kind == "管理" || a.kind == "文档读取")) {
+	if page == "知识" && a.kind == "文档读取" {
+		if p, ok := a.current(); ok {
+			st := a.docReadsStateFor(p)
+			if !st.Loaded && !st.Loading {
+				a.loadProjectDocReads(p, false)
+			} else if st.Loaded && st.Stale && !st.Loading {
+				a.loadProjectDocReadsSilent(p)
+			}
+		}
+		return
+	}
+	if page != "总览" && page != "设置" && page != "用户画像" && !(page == "知识" && a.kind == "管理") {
 		s := a.state()
 		if page == "知识" && a.kind == "知识" {
 			a.requestKnowledgeFeed(s, knowledgeKeepRange)

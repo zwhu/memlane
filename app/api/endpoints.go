@@ -116,8 +116,15 @@ func (c *Client) ListRawRecords(ctx context.Context, opts RawRecordsOptions) (Ra
 }
 
 func (c *Client) ProjectDocReads(ctx context.Context, projectID string, tzOffsetMin int) (ProjectDocReadsResponse, error) {
+	return c.ProjectDocReadsWithRefresh(ctx, projectID, tzOffsetMin, false)
+}
+
+func (c *Client) ProjectDocReadsWithRefresh(ctx context.Context, projectID string, tzOffsetMin int, forceRefresh bool) (ProjectDocReadsResponse, error) {
 	q := url.Values{}
 	q.Set("tz_offset_min", strconv.Itoa(tzOffsetMin))
+	if forceRefresh {
+		q.Set("refresh", "1")
+	}
 	return requestValue[ProjectDocReadsResponse](ctx, c, http.MethodGet, projectPath(projectID)+"/doc-reads", q, nil)
 }
 

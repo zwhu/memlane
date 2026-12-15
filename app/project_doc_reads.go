@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/app/settings"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -22,6 +23,10 @@ type projectDocReadsState struct {
 	Resp                 api.ProjectDocReadsResponse
 	RangeDays            int  // 30 or 90
 	SortAsc              bool // false = 会话 ↓ (default, high→low), true = 会话 ↑ (low→high, unread first)
+	TreeOpen             map[string]string
+	TreeInitialized      bool
+	Stale                bool
+	SilentRefreshPending bool
 	WavePending          bool
 	WaveStart            time.Time
 	WaveRun              uint64
@@ -86,7 +91,7 @@ func docIdentityNameAndDir(rawPath string) (name, dir string) {
 		parentDir = strings.TrimSuffix(parentDir, "/")
 		name = parentName + "/" + base
 		if parentDir == "" {
-			return name, "项目根目录"
+			return name, dirPart + "/"
 		}
 		return name, parentDir + "/"
 	}
@@ -158,6 +163,14 @@ func (a *App) invalidateDocReads(dataset string) {
 }
 
 func (a *App) loadProjectDocReads(p Project, force bool) {
+	a.loadProjectDocReadsInternal(p, force, false)
+}
+
+func (a *App) loadProjectDocReadsSilent(p Project) {
+	a.loadProjectDocReadsInternal(p, false, true)
+}
+
+func (a *App) loadProjectDocReadsInternal(p Project, forceRefresh, silent bool) {
 	if p.ID == "" || p.Dataset == "" || a.Update == nil {
 		return
 	}
@@ -166,18 +179,26 @@ func (a *App) loadProjectDocReads(p Project, force bool) {
 		return
 	}
 	st := a.docReadsStateFor(p)
-	if !force && (st.Loading || st.Loaded) {
+	if silent && st.Loading {
+		st.SilentRefreshPending = true
+		return
+	}
+	if !forceRefresh && !silent && (st.Loading || (st.Loaded && !st.Stale)) {
 		return
 	}
 	st.LoadSeq++
 	seq, authEpoch, projectID, datasetID, tzOff := st.LoadSeq, a.authEpoch, p.ID, p.Dataset, localTZOffsetMin()
 	st.Loading = true
-	st.Error = ""
+	st.Stale = false
+	st.SilentRefreshPending = false
+	if !silent {
+		st.Error = ""
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		resp, err := withAPIClient(control, func(cl *api.Client) (api.ProjectDocReadsResponse, error) {
-			return cl.ProjectDocReads(ctx, projectID, tzOff)
+			return cl.ProjectDocReadsWithRefresh(ctx, projectID, tzOff, forceRefresh)
 		})
 		a.Update(func() {
 			cur := a.docReads[projectID]
@@ -190,16 +211,61 @@ func (a *App) loadProjectDocReads(p Project, force bool) {
 					a.InvalidateReading(datasetID)
 					return
 				}
-				cur.Error = "读取文档统计失败：" + err.Error()
+				if !silent || !cur.Loaded {
+					cur.Error = "读取文档统计失败：" + err.Error()
+				}
 				return
 			}
 			cur.Error = ""
+			wasLoaded := cur.Loaded
 			cur.Loaded = true
 			cur.Resp = resp
-			cur.WavePending = true
-			cur.WaveRun++
+			if !silent || !wasLoaded {
+				cur.WavePending = true
+				cur.WaveRun++
+			}
+			if cur.Level == 2 && cur.SelectedPath != "" && silent {
+				a.loadDocReadSessions(cur, p, false)
+			}
+			if cur.SilentRefreshPending {
+				cur.SilentRefreshPending = false
+				a.loadProjectDocReadsSilent(p)
+			}
 		})
 	}()
+}
+
+func (a *App) markDocReadsStale(projectID, datasetID string) {
+	for _, st := range a.docReads {
+		if st == nil {
+			continue
+		}
+		if (projectID == "" && datasetID == "") ||
+			(projectID != "" && st.ProjectID == projectID) ||
+			(datasetID != "" && api.SameDataset(st.DatasetID, datasetID)) {
+			st.Stale = true
+		}
+	}
+}
+
+func (a *App) refreshDocReadsIfVisible(projectID, datasetID string) {
+	if a.page != "知识" || a.kind != "文档读取" {
+		return
+	}
+	p, ok := a.current()
+	if !ok {
+		return
+	}
+	if (projectID == "" && datasetID == "") ||
+		(projectID != "" && p.ID == projectID) ||
+		(datasetID != "" && api.SameDataset(p.Dataset, datasetID)) {
+		st := a.docReadsStateFor(p)
+		if st.Loaded {
+			a.loadProjectDocReadsSilent(p)
+		} else {
+			a.loadProjectDocReads(p, false)
+		}
+	}
 }
 
 func (a *App) loadDocReadSessions(st *projectDocReadsState, p Project, appendMore bool) {
@@ -555,6 +621,8 @@ func (a *App) docReadsPage(c *ui.Context) {
 	st := a.docReadsStateFor(p)
 	if !st.Loaded && !st.Loading && st.Error == "" {
 		a.loadProjectDocReads(p, false)
+	} else if st.Loaded && st.Stale && !st.Loading {
+		a.loadProjectDocReadsSilent(p)
 	}
 	switch st.Level {
 	case 3:
@@ -627,41 +695,37 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 		}
 	}
 
-	var matrixItems []api.ProjectDocReadItem
-	activeCount := 0
-	maxSessions := 1
-	for _, it := range st.Resp.Items {
-		cnt, _ := itemRangeStats(it, rangeDays)
-		if cnt > 0 {
-			matrixItems = append(matrixItems, it)
-			activeCount++
-			if cnt > maxSessions {
-				maxSessions = cnt
-			}
-		} else if it.ExistsOnDisk {
-			matrixItems = append(matrixItems, it)
-		}
+	root := buildDocReadTree(st.Resp, rangeDays)
+	if st.Loaded && !st.TreeInitialized {
+		st.TreeOpen = autoExpandDocReadTree(root, rangeDays, st.SortAsc)
+		st.TreeInitialized = true
 	}
-	sortDocReadMatrixItems(matrixItems, rangeDays, st.SortAsc)
+	if st.TreeOpen == nil {
+		st.TreeOpen = map[string]string{"": "all"}
+	}
+	rows := flattenDocReadTree(root, st.TreeOpen, rangeDays, st.SortAsc)
 
-	totalDocs := len(matrixItems)
+	totalDocs := root.TotalDocs
+	activeCount := root.ReadDocs
 	activeSess := st.Resp.ActiveSessions30d
 	if rangeDays == 90 {
 		activeSess = st.Resp.ActiveSessions90d
 	}
 
 	const heatBandW float32 = 417
-	const rightColW float32 = 148
+	const rightColW float32 = 160
 
 	ui.Column(c.Key("doc-reads-l1-"+p.ID)).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
-		// Header row
-		ui.Row(c).FillWidth().Shrink(0).Padding(sp4, sp6, sp3, sp6).AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Text(c, "项目文档与 Skill").Font(fontUI).FontSize(fsBody).FontWeight(600).TextColor(tok.Text1).SingleLine().Shrink(0)
-			ui.Box(c).Size(18, 18).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-				Tooltip("一场会话读过即计 1 次；范围是 Git 跟踪的 .md / .mdx、AGENTS.md、SKILL.md，不含 docs/process/").
-				Children(func() {
-					ui.Icon(c, readingInfo).FontSize(13).TextColor(tok.Text3)
-				})
+		// Header row (.fx-head: Padding 20, 24, 12, 24)
+		ui.Row(c).FillWidth().Shrink(0).Padding(sp5, sp6, sp3, sp6).AlignItems(ui.Center).Gap(sp3).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+				ui.Text(c, "项目文档与 Skill").Font(fontUI).FontSize(fsBody).FontWeight(600).TextColor(tok.Text1).SingleLine().Shrink(0)
+				ui.Box(c).Size(16, 16).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+					Tooltip("同一场会话多次读取同一文档计 1 次；涵盖项目内的 Markdown 文档、Agent 规则与 Skill 文件").
+					Children(func() {
+						ui.Icon(c, readingInfo).FontSize(13).TextColor(tok.Text4)
+					})
+			})
 			caption := fmt.Sprintf("近 %d 天 · %d 篇中 %d 篇被读取", rangeDays, totalDocs, activeCount)
 			if st.Loading && !st.Loaded {
 				caption = "正在加载文档读取矩阵…"
@@ -669,10 +733,10 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 			ui.Text(c, caption).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine().Shrink(0)
 			ui.Spacer(c)
 			// Legend: 少 ▢▢▢▢▢ 多
-			ui.Row(c).AlignItems(ui.Center).Gap(3).Shrink(0).Margin(0, sp3, 0, 0).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(3).Shrink(0).Margin(0, sp2, 0, 0).Children(func() {
 				ui.Text(c, "少").Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3).SingleLine().Margin(0, sp1, 0, 0)
 				for lvl := range 5 {
-					ui.Box(c).Size(10, 10).Radius(2).Background(tok.Heat[lvl]).Shrink(0)
+					ui.Box(c).Size(9, 9).Radius(2).Background(tok.Heat[lvl]).Shrink(0)
 				}
 				ui.Text(c, "多").Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3).SingleLine().Margin(0, 0, 0, sp1)
 			})
@@ -687,113 +751,91 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 				}
 				if st.RangeDays != next {
 					st.RangeDays = next
-					st.WaveStart = c.Now()
+					st.WavePending = true
 					st.WaveRun++
 				}
 			})
 		})
 
-		// Axis row
+		// Axis row (.fx-axis: outer horizontal padding sp6, inner padding 0 sp3 6 sp3, inset divider)
 		axisBuckets := buildDocReadBuckets(nil, today, rangeDays)
-		ui.Row(c).FillWidth().Shrink(0).Padding(0, sp6, sp2, sp6).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(sp4).Children(func() {
-			ui.Text(c, "文件").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).SingleLine().Grow(1).MinWidth(180)
-			ui.Box(c).Width(heatBandW).Height(16).Shrink(0).Children(func() {
-				step := float32(14)
-				if rangeDays == 90 {
-					step = 32
-				}
-				for i, b := range axisBuckets {
-					if b.Tick == "" {
-						continue
+		ui.Column(c).FillWidth().Shrink(0).Padding(0, sp6, 0, sp6).Children(func() {
+			ui.Row(c).FillWidth().Height(26).Padding(0, sp3, 6, sp3).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.End).Gap(sp6).Children(func() {
+				ui.Text(c, "文档").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).SingleLine().Grow(1).MinWidth(180)
+				ui.Box(c).Width(heatBandW).Height(13).Shrink(0).Children(func() {
+					step := float32(14)
+					if rangeDays == 90 {
+						step = 32
 					}
-					lbl := ui.Text(c, b.Tick).Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3).FontFeatures("tnum").Absolute().Top(0).SingleLine()
-					if i == len(axisBuckets)-1 {
-						lbl.Right(0)
-					} else {
-						lbl.Left(float32(i) * step)
+					for i, b := range axisBuckets {
+						if b.Tick == "" {
+							continue
+						}
+						lbl := ui.Text(c, b.Tick).Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3).FontFeatures("tnum").Absolute().Top(0).SingleLine()
+						if i == len(axisBuckets)-1 {
+							lbl.Right(0)
+						} else {
+							lbl.Left(float32(i) * step)
+						}
 					}
-				}
-			})
-			ui.Row(c).Width(rightColW).Shrink(0).Justify(ui.End).Children(func() {
-				sortLabel := "会话 ↓"
-				if st.SortAsc {
-					sortLabel = "会话 ↑"
-				}
-				sortBtn := ui.ButtonBase(c.Key("doc-reads-sort-"+p.ID)).Role(ui.RoleButton).Label(sortLabel).
-					Tooltip("切换按会话数正排 / 倒排").Cursor(ui.CursorPointer).
-					Padding(2, sp2).Radius(radiusSmall).BorderWidth(0).Shrink(0)
-				sortBtn.Background(kitui.HoverColor(sortBtn, "doc-reads-sort-bg-"+p.ID, ui.Transparent, tok.Hover))
-				sortBtn.Children(func() {
-					col := tok.Text3
-					if sortBtn.Hovered() {
-						col = tok.Text1
+				})
+				ui.Row(c).Width(rightColW).Shrink(0).Justify(ui.End).Padding(0, 22, 0, 0).Children(func() {
+					sortLabel := "会话 ↓"
+					if st.SortAsc {
+						sortLabel = "会话 ↑"
 					}
-					ui.Text(c, sortLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(col).SingleLine()
-				}).OnClick(func() {
-					st.SortAsc = !st.SortAsc
-					st.L1Scroll.Y = 0
+					sortBtn := ui.ButtonBase(c.Key("doc-reads-sort-"+p.ID)).Role(ui.RoleButton).Label(sortLabel).
+						Tooltip("切换按会话数正排 / 倒排").Cursor(ui.CursorPointer).
+						Padding(2, sp2).Radius(radiusSmall).BorderWidth(0).Shrink(0)
+					sortBtn.Background(kitui.HoverColor(sortBtn, "doc-reads-sort-bg-"+p.ID, ui.Transparent, tok.Hover))
+					sortBtn.Children(func() {
+						col := tok.Text3
+						if sortBtn.Hovered() {
+							col = tok.Text1
+						}
+						ui.Text(c, sortLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(col).SingleLine()
+					}).OnClick(func() {
+						st.SortAsc = !st.SortAsc
+						st.L1Scroll.Y = 0
+					})
 				})
 			})
 		})
 
-		// Body scroll
+		// Body scroll (.fx-scroll: Padding sp1 sp6 sp4 sp6)
 		ui.Scroll(c.Key("doc-reads-l1-scroll-"+p.ID)).Grow(1).MinHeight(0).FillWidth().TrackScroll(&st.L1Scroll).Children(func() {
-			if st.Error != "" {
-				ui.Column(c).FillWidth().Padding(sp6).Gap(sp2).Children(func() {
-					ui.Text(c, st.Error).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Danger)
-				})
-				return
-			}
-			if st.Loaded && len(matrixItems) == 0 {
-				kitui.EmptyState(c, &tok.Tokens, "doc-reads-empty-"+p.ID, "暂无项目文档读取记录", "Agent 在编码会话中读取仓库 .md / SKILL.md 文件后，将在此处展示读取热力矩阵。")
-				return
-			}
-			renderRow := func(rowIdx int, item api.ProjectDocReadItem, isZero bool) {
-				it := item
-				cnt, _ := itemRangeStats(it, rangeDays)
-				buckets := buildDocReadBuckets(it.DailySessions, today, rangeDays)
-				name, dir := docIdentityNameAndDir(it.Path)
-				dirDisplay := middleEllipsisPath(dir, 36)
-				if !it.ExistsOnDisk {
-					dirDisplay += " · 已不在仓库"
-				}
-				rowKey := fmt.Sprintf("doc-matrix-row-%s-%s", p.ID, it.Path)
-				row := ui.Row(c.Key(rowKey)).FillWidth().Height(46).Padding(0, sp6).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).
-					AlignItems(ui.Center).Gap(sp4).Cursor(ui.CursorPointer)
-				bg := ui.Transparent
-				if row.Hovered() {
-					bg = tok.Hover
-				}
-				row.Background(bg)
-				if st.L1FlashPath == it.Path && !reduceMotion && !st.L1FlashStart.IsZero() {
-					flashStart := st.L1FlashStart
-					flashCol := tok.AccentSofter
-					row.Draw(func(painter *ui.Painter, r ui.Rect) {
-						elapsed, active := kitui.HeatmapWaveElapsed(c, painter, flashStart, 700*time.Millisecond)
-						if active {
-							alpha := max(0, 1-float32(elapsed/0.7))
-							if alpha > 0.01 {
-								painter.Fill(r, flashCol.Alpha(alpha), 0)
-							}
-						}
+			ui.Column(c).FillWidth().Padding(sp1, sp6, sp4, sp6).Children(func() {
+				if st.Error != "" {
+					ui.Column(c).FillWidth().Padding(sp6).Gap(sp2).Children(func() {
+						ui.Text(c, st.Error).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Danger)
 					})
+					return
 				}
-				row.Children(func() {
-					// Col 1: Identity-segment filename + dir
-					nameColor, nameWeight := tok.Text1, 500
-					if isZero {
-						nameColor, nameWeight = tok.Text2, 400
+				if st.Loaded && len(rows) == 0 {
+					kitui.EmptyState(c, &tok.Tokens, "doc-reads-empty-"+p.ID, "暂无项目文档读取记录", "Agent 在编码会话中读取仓库文档、规则或 Skill 文件后，将在此处展示读取热力矩阵。")
+					return
+				}
+
+				drawTopDivider := func(row ui.Element, idx int, r docReadTreeRow, prev docReadTreeRow) {
+					if idx == 0 {
+						return
 					}
-					ui.Column(c).Grow(1).MinWidth(180).Gap(2).Tooltip(it.Path).Children(func() {
-						ui.Text(c, name).Font(fontMono).FontSize(fsFootnote).FontWeight(nameWeight).TextColor(nameColor).SingleLine()
-						dirFont := fontMono
-						if dir == "项目根目录" {
-							dirFont = fontUI
+					insetLeft := float32(sp3)
+					if prev.Kind == docRowFile && (r.Kind == docRowFile || r.Kind == docRowTailZero || r.Kind == docRowTailMore) {
+						insetLeft += float32(r.Depth * 16)
+					}
+					divCol := tok.Border
+					row.Draw(func(painter *ui.Painter, rect ui.Rect) {
+						if !row.Hovered() && rect.W > insetLeft+sp3 {
+							painter.Fill(ui.Rect{X: rect.X + insetLeft, Y: rect.Y, W: rect.W - insetLeft - sp3, H: 1}, divCol, 0)
 						}
-						ui.Text(c, dirDisplay).Font(dirFont).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).SingleLine()
-					}).OnClick(func() {
-						a.openDocReadLevel2(p, it.Path, "", "", "")
 					})
+				}
+
+				renderHeatAndCount := func(rowIdx int, row ui.Element, rowKey string, n *docReadTreeNode, isFolder bool) {
+					cnt := docTreeNodeSessions(n, rangeDays)
+					isZero := cnt == 0
+					buckets := buildDocReadBuckets(n.DailySessions, today, rangeDays)
 
 					// Col 2: Self-drawn heatmap strip Painter
 					canvas := ui.Box(c.Key("doc-heat-"+rowKey)).Size(heatBandW, 20).Shrink(0).Cursor(ui.CursorPointer)
@@ -810,26 +852,32 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 					}
 					if hoverIdx >= 0 {
 						b := buckets[hoverIdx]
-						canvas.Tooltip(fmt.Sprintf("%s\n%s · %d 场会话读取", name, b.Label, b.Count))
-					}
-					canvas.OnClick(func() {
-						if hoverIdx >= 0 {
-							b := buckets[hoverIdx]
-							a.openDocReadLevel2(p, it.Path, b.From, b.To, b.Label)
-							return
+						tipName := n.Name
+						if isFolder {
+							tipName += "/"
 						}
-						a.openDocReadLevel2(p, it.Path, "", "", "")
-					})
+						canvas.Tooltip(fmt.Sprintf("%s\n%s · %d 场会话读取", tipName, b.Label, b.Count))
+					}
+					if !isFolder {
+						filePath := n.Path
+						canvas.OnClick(func() {
+							if hoverIdx >= 0 {
+								b := buckets[hoverIdx]
+								a.openDocReadLevel2(p, filePath, b.From, b.To, b.Label)
+								return
+							}
+							a.openDocReadLevel2(p, filePath, "", "", "")
+						})
+					}
 					waveStart := st.WaveStart
-					reduceMotion := c.Preferences().ReduceMotion
-					canvas.Draw(func(painter *ui.Painter, r ui.Rect) {
+					canvas.Draw(func(painter *ui.Painter, rect ui.Rect) {
 						rowDelay := float64(min(rowIdx, 12)) * 0.014
 						totalDur := time.Duration(len(buckets))*7*time.Millisecond + 450*time.Millisecond + time.Duration(min(rowIdx, 12))*14*time.Millisecond
 						elapsed, waving := float64(0), false
 						if !reduceMotion {
 							elapsed, waving = kitui.HeatmapWaveElapsed(c, painter, waveStart, totalDur)
 						}
-						cy := r.Y + (r.H-11)/2
+						cy := rect.Y + (rect.H-11)/2
 						for i, b := range buckets {
 							scale := float32(1)
 							if waving {
@@ -842,7 +890,7 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 							if scale <= 0.02 {
 								continue
 							}
-							x := r.X + float32(i)*step
+							x := rect.X + float32(i)*step
 							lvl := docReadHeatLevel(b.Count, rangeDays)
 							sw, sh := cellW*scale, 11*scale
 							sx, sy := x+(cellW-sw)/2, cy+(11-sh)/2
@@ -853,47 +901,210 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 						}
 					})
 
-					// Col 3: Proportional bar + session count + hover chevron
-					barArea := ui.Row(c).Width(rightColW).Shrink(0).AlignItems(ui.Center).Gap(sp2).Cursor(ui.CursorPointer)
-					barArea.OnClick(func() { a.openDocReadLevel2(p, it.Path, "", "", "") })
+					// Col 3: Coverage bar (nodeSessions / activeSess) + count + hover chevron
+					denom := max(1, activeSess)
+					cov := min(1.0, float64(cnt)/float64(denom))
+					pct := int(cov*100 + 0.5)
+					covTip := fmt.Sprintf("%d 场会话中有 %d 场读过（%d%%）", activeSess, cnt, pct)
+					barArea := ui.Row(c).Width(rightColW).Shrink(0).AlignItems(ui.Center).Gap(10).Tooltip(covTip)
+					if !isFolder {
+						filePath := n.Path
+						barArea.Cursor(ui.CursorPointer).OnClick(func() { a.openDocReadLevel2(p, filePath, "", "", "") })
+					}
 					barArea.Children(func() {
 						barMaxW := float32(84)
 						barW := float32(0)
-						if cnt > 0 && maxSessions > 0 {
-							barW = max(4, barMaxW*float32(cnt)/float32(maxSessions))
+						if cnt > 0 {
+							barW = max(3, barMaxW*float32(cov))
 						}
 						ui.Box(c).Width(barMaxW).Height(4).Shrink(0).Children(func() {
 							if barW > 0 {
-								barColor := tok.Heat[2]
+								barColor := tok.Accent.Alpha(0.5)
 								if row.Hovered() {
-									barColor = tok.Accent
+									barColor = tok.Accent.Alpha(0.85)
 								}
 								ui.Box(c).Width(barW).Height(4).Radius(2).Background(barColor)
 							}
 						})
-						cntColor := tok.Text1
+						cntColor, cntWeight := tok.Text1, 500
 						if isZero {
-							cntColor = tok.Text4
+							cntColor, cntWeight = tok.Text4, 400
 						}
-						ui.Text(c, fmt.Sprintf("%d", cnt)).Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(cntColor).FontFeatures("tnum").SingleLine().Grow(1)
-						if row.Hovered() {
-							ui.Icon(c, kitui.IconChev).FontSize(12).TextColor(tok.Text3).Shrink(0)
+						ui.Text(c, fmt.Sprintf("%d", cnt)).Font(fontUI).FontSize(fsBody).FontWeight(cntWeight).TextColor(cntColor).FontFeatures("tnum").SingleLine().Grow(1)
+						if !isFolder && row.Hovered() {
+							ui.Icon(c, kitui.IconChev).FontSize(12).TextColor(tok.Text4).Shrink(0)
 						} else {
 							ui.Box(c).Size(12, 12).Shrink(0)
 						}
 					})
-				})
-			}
+				}
 
-			for idx, it := range matrixItems {
-				cnt, _ := itemRangeStats(it, rangeDays)
-				renderRow(idx, it, cnt == 0)
-			}
+				for idx, r := range rows {
+					var prev docReadTreeRow
+					if idx > 0 {
+						prev = rows[idx-1]
+					}
+					indent := float32(r.Depth * 16)
+					switch r.Kind {
+					case docRowFolder:
+						n := r.Node
+						cnt := docTreeNodeSessions(n, rangeDays)
+						isZero := cnt == 0
+						isOpen := st.TreeOpen[n.Path] != ""
+						rowKey := fmt.Sprintf("doc-tree-dir-%s-%s", p.ID, n.Path)
+						row := ui.Row(c.Key(rowKey)).FillWidth().Height(46).Padding(0, sp3).Radius(radius).
+							AlignItems(ui.Center).Gap(sp6).Cursor(ui.CursorPointer)
+						if row.Hovered() {
+							row.Background(tok.Hover)
+						}
+						drawTopDivider(row, idx, r, prev)
+						dirPath := n.Path
+						dirNode := n
+						toggleDir := func() {
+							if st.TreeOpen[dirPath] != "" {
+								delete(st.TreeOpen, dirPath)
+							} else {
+								nonZero := 0
+								for _, k := range dirNode.Children {
+									if docTreeNodeSessions(k, rangeDays) > 0 {
+										nonZero++
+									}
+								}
+								if nonZero > docTreeNormLimit {
+									st.TreeOpen[dirPath] = "peek"
+								} else {
+									st.TreeOpen[dirPath] = "full"
+								}
+							}
+						}
+						row.OnClick(toggleDir)
+						row.Children(func() {
+							ui.Row(c).Grow(1).MinWidth(180).Padding(0, 0, 0, indent).AlignItems(ui.Center).Gap(6).Children(func() {
+								ico := kitui.IconChev
+								if isOpen {
+									ico = kitui.IconDown
+								}
+								ui.Icon(c, ico).FontSize(12).TextColor(tok.Text3).Shrink(0)
+								ui.Column(c).Grow(1).MinWidth(0).Gap(2).Tooltip(n.Path + "/").Children(func() {
+									nameColor, nameWeight := tok.Text1, 600
+									if isZero {
+										nameColor, nameWeight = tok.Text2, 500
+									}
+									ui.Text(c, n.Name+"/").Font(fontMono).FontSize(12.5).FontWeight(nameWeight).TextColor(nameColor).SingleLine()
+									ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
+										ui.Text(c, fmt.Sprintf("%d / %d 篇被读取", n.ReadDocs, n.TotalDocs)).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
+										if n.GitIgnored {
+											ui.Text(c, "· Git 忽略").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text4).SingleLine()
+										}
+									})
+								})
+							})
+							renderHeatAndCount(idx, row, rowKey, n, true)
+						})
+
+					case docRowFile:
+						n := r.Node
+						cnt := docTreeNodeSessions(n, rangeDays)
+						isZero := cnt == 0
+						rowKey := fmt.Sprintf("doc-tree-file-%s-%s", p.ID, n.Path)
+						row := ui.Row(c.Key(rowKey)).FillWidth().Height(34).Padding(0, sp3).Radius(radius).
+							AlignItems(ui.Center).Gap(sp6).Cursor(ui.CursorPointer)
+						if row.Hovered() {
+							row.Background(tok.Hover)
+						}
+						drawTopDivider(row, idx, r, prev)
+						if st.L1FlashPath == n.Path && !reduceMotion && !st.L1FlashStart.IsZero() {
+							flashStart := st.L1FlashStart
+							flashCol := tok.AccentSofter
+							row.Draw(func(painter *ui.Painter, rect ui.Rect) {
+								elapsed, active := kitui.HeatmapWaveElapsed(c, painter, flashStart, 700*time.Millisecond)
+								if active {
+									alpha := max(0, 1-float32(elapsed/0.7))
+									if alpha > 0.01 {
+										painter.Fill(rect, flashCol.Alpha(alpha), radius)
+									}
+								}
+							})
+						}
+						filePath := n.Path
+						row.Children(func() {
+							nameColor, nameWeight := tok.Text1, 500
+							if isZero {
+								nameColor, nameWeight = tok.Text2, 400
+							}
+							ui.Row(c).Grow(1).MinWidth(180).Padding(0, 0, 0, indent+18).AlignItems(ui.Center).Gap(0).Tooltip(filePath).OnClick(func() {
+								a.openDocReadLevel2(p, filePath, "", "", "")
+							}).Children(func() {
+								if n.Pre != "" {
+									preDisplay := fitPrefixSegments(n.Pre, 24)
+									ui.Text(c, preDisplay).Font(fontMono).FontSize(12.5).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(1).MinWidth(0)
+								}
+								ui.Text(c, n.Name).Font(fontMono).FontSize(12.5).FontWeight(nameWeight).TextColor(nameColor).SingleLine().Shrink(0)
+								if n.Item != nil && !n.Item.ExistsOnDisk {
+									ui.Text(c, " · 已不在仓库").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text4).SingleLine().Shrink(0)
+								}
+							})
+							renderHeatAndCount(idx, row, rowKey, n, false)
+						})
+
+					case docRowTailZero:
+						parentPath := r.ParentPath
+						label := fmt.Sprintf("%d 篇未被读取", r.ZeroCount)
+						rowKey := fmt.Sprintf("doc-tree-zero-%s-%s", p.ID, parentPath)
+						row := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Label(label).
+							FillWidth().Height(30).Padding(0, sp3).Radius(radius).BorderWidth(0).
+							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+						if row.Hovered() {
+							row.Background(tok.Hover)
+						}
+						drawTopDivider(row, idx, r, prev)
+						row.Children(func() {
+							col := tok.Text3
+							if row.Hovered() {
+								col = tok.Text1
+							}
+							ui.Row(c).Padding(0, 0, 0, indent+18).AlignItems(ui.Center).Gap(4).Children(func() {
+								ui.Icon(c, kitui.IconChev).FontSize(11).TextColor(col).Shrink(0)
+								ui.Text(c, label).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(col).FontFeatures("tnum").SingleLine()
+							})
+						}).OnClick(func() {
+							st.TreeOpen[parentPath+"#zero"] = "open"
+						})
+
+					case docRowTailMore:
+						parentPath := r.ParentPath
+						label := fmt.Sprintf("其余 %d 项 · 均未被读取", r.MoreCount)
+						if r.MoreReadCount > 0 {
+							label = fmt.Sprintf("其余 %d 项 · %d 项被读取", r.MoreCount, r.MoreReadCount)
+						}
+						rowKey := fmt.Sprintf("doc-tree-more-%s-%s", p.ID, parentPath)
+						row := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Label(label).
+							FillWidth().Height(30).Padding(0, sp3).Radius(radius).BorderWidth(0).
+							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+						if row.Hovered() {
+							row.Background(tok.Hover)
+						}
+						drawTopDivider(row, idx, r, prev)
+						row.Children(func() {
+							col := tok.Text3
+							if row.Hovered() {
+								col = tok.Text1
+							}
+							ui.Row(c).Padding(0, 0, 0, indent+18).AlignItems(ui.Center).Gap(4).Children(func() {
+								ui.Icon(c, kitui.IconChev).FontSize(11).TextColor(col).Shrink(0)
+								ui.Text(c, label).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(col).FontFeatures("tnum").SingleLine()
+							})
+						}).OnClick(func() {
+							st.TreeOpen[parentPath] = "all"
+						})
+					}
+				}
+			})
 		})
 
 		// Footer (48px)
 		ui.Row(c).FillWidth().Height(48).Shrink(0).Padding(0, sp6).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(sp3).Children(func() {
-			footerSummary := fmt.Sprintf("%d / %d 篇被读取 · 来自 %d 场会话", activeCount, totalDocs, activeSess)
+			footerSummary := fmt.Sprintf("%d / %d 篇被读取 · 来自 %d 场会话 · 当前显示 %d 行", activeCount, totalDocs, activeSess, len(rows))
 			ui.Text(c, footerSummary).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
 			ui.Spacer(c)
 			if st.Resp.LegacyWatermarksWithoutReadPaths > 0 {
@@ -939,12 +1150,12 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 
 	ui.Column(c.Key("doc-reads-l2-"+p.ID+"-"+st.SelectedPath)).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
 		// 36px Breadcrumb
-		ui.Row(c).FillWidth().Height(listHeaderH).Shrink(0).Padding(0, sp6).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(sp2).Children(func() {
+		ui.Row(c).FillWidth().Height(listHeaderH).Shrink(0).Padding(0, sp4, 0, 10).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(2).Children(func() {
 			kitui.GhostButton(c, &tok.Tokens, "‹ 文档读取", nil, func() {
 				a.docReadsReturnToL1()
-			})
-			ui.Text(c, "/").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3).SingleLine()
-			ui.Text(c, name).Font(fontMono).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().MinWidth(0)
+			}).FontWeight(400).TextColor(tok.Text2)
+			ui.Text(c, "/").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text4).Padding(0, 2).SingleLine()
+			ui.Text(c, name).Font(fontMono).FontSize(12.5).FontWeight(600).TextColor(tok.Text1).Padding(0, 6).SingleLine().MinWidth(0)
 			ui.Spacer(c)
 		})
 
@@ -974,13 +1185,15 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 						}).Shrink(0)
 					})
 
-					// Single-line meta (NO KPI boxes)
-					metaLine := fmt.Sprintf("近 %d 天被 %d 场会话读取", rangeDays, sessionsCount)
-					if lastRead != "" {
-						metaLine += " · 最近一次 " + displayDate(lastRead)
-					}
-					ui.Row(c).FillWidth().Padding(0, 0, sp3, 0).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-						ui.Text(c, metaLine).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text2).FontFeatures("tnum").SingleLine()
+					// Single-line meta (NO KPI boxes; bold session count matching Opus V4 .fd-meta b)
+					ui.Row(c).FillWidth().Padding(0, 0, sp4, 0).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(0).Children(func() {
+						ui.Text(c, fmt.Sprintf("近 %d 天被 ", rangeDays)).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
+						ui.Text(c, fmt.Sprintf("%d", sessionsCount)).Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Text1).FontFeatures("tnum").SingleLine()
+						ui.Text(c, " 场会话读取").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine()
+						if lastRead != "" {
+							ui.Text(c, " · ").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text4).SingleLine()
+							ui.Text(c, "最近一次 "+displayDate(lastRead)).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
+						}
 					})
 
 					if sessionsCount == 0 && len(st.Sessions) == 0 && !st.SessionsLoading {
@@ -1003,6 +1216,12 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 						return
 					}
 
+					// Top peak label above bar chart reference line
+					if maxBar > 0 {
+						ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+							ui.Text(c, fmt.Sprintf("%d 场", maxBar)).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text4).FontFeatures("tnum").SingleLine()
+						})
+					}
 					// 112px self-drawn Bar Chart
 					chartBox := ui.Box(c.Key("doc-l2-bars-"+matchedItem.Path)).FillWidth().Height(112).Cursor(ui.CursorPointer)
 					barBounds := chartBox.Bounds()
@@ -1098,17 +1317,13 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 						ui.Spacer(c)
 						ui.Text(c, midTick).Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3).FontFeatures("tnum")
 						ui.Spacer(c)
-						if maxBar > 0 {
-							ui.Text(c, fmt.Sprintf("峰值 %d 场 · %s", maxBar, lastTick)).Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3).FontFeatures("tnum")
-						} else {
-							ui.Text(c, lastTick).Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3).FontFeatures("tnum")
-						}
+						ui.Text(c, lastTick).Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3).FontFeatures("tnum")
 					})
 
 					// Sessions section header + date filter pill
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Padding(sp2, 0, 0, 0).Children(func() {
-						ui.Text(c, "读取它的会话").Font(fontUI).FontSize(fsBody).FontWeight(600).TextColor(tok.Text1).SingleLine()
-						ui.Text(c, fmt.Sprintf("%d 场", st.SessionsTotal)).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
+						ui.Text(c, "读取它的会话").Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Text1).SingleLine()
+						ui.Text(c, fmt.Sprintf("%d 场", st.SessionsTotal)).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
 						if st.SelectedBucketLabel != "" {
 							pill := ui.ButtonBase(c.Key("doc-l2-filter-pill")).Role(ui.RoleButton).Label(st.SelectedBucketLabel + " ×").
 								Cursor(ui.CursorPointer).Height(24).Padding(0, sp2).Radius(radiusSmall).BorderWidth(1).BorderColor(tok.Accent).Background(tok.AccentSofter).
@@ -1172,7 +1387,10 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 }
 
 func formatDocReadSessionMeta(sess api.ProjectDocReadSessionItem) string {
-	agentName := orDefault(strings.TrimSpace(sess.Agent), "Agent")
+	agentName := settings.AgentLabel(strings.TrimSpace(sess.Agent))
+	if agentName == "" {
+		agentName = "Agent"
+	}
 	var turnDesc string
 	if len(sess.ReadTurns) > 0 {
 		parts := make([]string, 0, len(sess.ReadTurns))

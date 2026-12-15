@@ -78,6 +78,8 @@ func (a *App) switchProjectKind(kind string) {
 			st := a.docReadsStateFor(p)
 			if !st.Loaded && !st.Loading {
 				a.loadProjectDocReads(p, false)
+			} else if st.Loaded && st.Stale && !st.Loading {
+				a.loadProjectDocReadsSilent(p)
 			}
 		}
 		return

@@ -684,14 +684,14 @@ func isProjectDocReadPath(rel string) bool {
 		return false
 	}
 	lower := strings.ToLower(cleaned)
-	if lower == "docs/process" || strings.HasPrefix(lower, "docs/process/") || strings.Contains(lower, "/docs/process/") {
+	if lower == ".git" || strings.HasPrefix(lower, ".git/") || strings.Contains(lower, "/.git/") {
 		return false
 	}
-	if strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".mdx") {
+	if strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".mdx") || strings.HasSuffix(lower, ".mdc") {
 		return true
 	}
 	switch strings.ToLower(path.Base(lower)) {
-	case "agents.md", "claude.md", "context.md", "skill.md":
+	case "agents.md", "claude.md", "context.md", "skill.md", ".cursorrules":
 		return true
 	}
 	return false

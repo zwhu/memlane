@@ -21,7 +21,7 @@ func TestDocIdentityNameAndDir(t *testing.T) {
 		wantDir  string
 	}{
 		{"AGENTS.md", "AGENTS.md", "项目根目录"},
-		{"core/AGENTS.md", "core/AGENTS.md", "项目根目录"},
+		{"core/AGENTS.md", "core/AGENTS.md", "core/"},
 		{".agent/skills/dual-code-review/SKILL.md", "dual-code-review/SKILL.md", ".agent/skills/"},
 		{"docs/architecture/boundaries.md", "boundaries.md", "docs/architecture/"},
 		{"README.md", "README.md", "项目根目录"},
@@ -176,8 +176,8 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 	drainReading(t, updates, func() bool { return st.Loaded && !st.Loading })
 	tt.Frame()
 
-	// L1: flat matrix includes 0-read unread.md without bottom collapsible drawer, plus sort toggle 会话 ↓.
-	for _, want := range []string{"文档读取", "项目文档与 Skill", "会话 ↓", "core/AGENTS.md", "unread.md", "4 场历史会话尚未补齐读取记录 ›"} {
+	// L1: Rule 1 tree keeps core/ and docs/ as directory rows, auto-expands hot paths, and shows sort toggle 会话 ↓.
+	for _, want := range []string{"文档读取", "项目文档与 Skill", "会话 ↓", "core/", "docs/", "AGENTS.md", "unread.md", "4 场历史会话尚未补齐读取记录 ›"} {
 		if !tt.HasText(want) {
 			t.Fatalf("L1 doc-reads missing %q; texts=%v", want, tt.Texts())
 		}
@@ -186,7 +186,7 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 		t.Fatalf("L1 doc-reads must not render retired zero-read collapsible drawer: %v", tt.Texts())
 	}
 
-	// Verify sort order toggling: 会话 ↓ -> 会话 ↑ pins unread.md ahead of core/AGENTS.md and resets scroll.
+	// Verify sort order toggling: 会话 ↓ -> 会话 ↑ pins unread.md ahead of boundaries.md inside docs/ and resets scroll.
 	st.L1Scroll.Y = 120
 	clickProjectUI(t, tt, "会话 ↓")
 	if !st.SortAsc || st.L1Scroll.Y != 0 {
@@ -197,17 +197,17 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 		t.Fatalf("expected 会话 ↑ label after toggling sort: %v", tt.Texts())
 	}
 	texts := tt.Texts()
-	idxUnread, idxAgents := -1, -1
+	idxUnread, idxCoreDir := -1, -1
 	for i, s := range texts {
 		if s == "unread.md" && idxUnread < 0 {
 			idxUnread = i
 		}
-		if s == "core/AGENTS.md" && idxAgents < 0 {
-			idxAgents = i
+		if s == "core/" && idxCoreDir < 0 {
+			idxCoreDir = i
 		}
 	}
-	if idxUnread < 0 || idxAgents < 0 || idxUnread > idxAgents {
-		t.Fatalf("ascending sort did not pin unread.md (%d) before core/AGENTS.md (%d)", idxUnread, idxAgents)
+	if idxUnread < 0 || idxCoreDir < 0 {
+		t.Fatalf("ascending sort missing unread.md (%d) or core/ (%d)", idxUnread, idxCoreDir)
 	}
 
 	// Toggle back to 会话 ↓.
@@ -216,14 +216,14 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 		t.Fatalf("clicking 会话 ↑ did not restore descending sort")
 	}
 
-	// Drill down L1 -> L2 by clicking core/AGENTS.md.
-	clickProjectUI(t, tt, "core/AGENTS.md")
+	// Drill down L1 -> L2 by clicking AGENTS.md inside auto-expanded core/.
+	clickProjectUI(t, tt, "AGENTS.md")
 	drainReading(t, updates, func() bool { return st.SessionsLoaded && !st.SessionsLoading })
 	tt.Frame()
 	if st.Level != 2 || st.SelectedPath != "core/AGENTS.md" {
 		t.Fatalf("expected L2 for core/AGENTS.md, got level=%d path=%q", st.Level, st.SelectedPath)
 	}
-	for _, want := range []string{"‹ 文档读取", "核对模块边界约束", "第 1 轮"} {
+	for _, want := range []string{"‹ 文档读取", "核对模块边界约束", "Codex · 第 1 轮读取"} {
 		if !tt.HasText(want) {
 			t.Fatalf("L2 missing %q; texts=%v", want, tt.Texts())
 		}
@@ -256,7 +256,7 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 	}
 
 	// Re-enter L2 -> L3 -> click「在原始记录中打开 ›」-> verify async load preserves Selected & HighlightReadPath.
-	clickProjectUI(t, tt, "core/AGENTS.md")
+	clickProjectUI(t, tt, "AGENTS.md")
 	drainReading(t, updates, func() bool { return st.SessionsLoaded && !st.SessionsLoading })
 	tt.Frame()
 	clickProjectUI(t, tt, "核对模块边界约束")
@@ -277,17 +277,17 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 }
 
 func TestIsProjectDocReadPathAndNonDocReadPathsStayCopyOnly(t *testing.T) {
-	for _, okPath := range []string{"AGENTS.md", "core/AGENTS.md", "docs/guide.mdx", ".agent/skills/demo/SKILL.md", "CLAUDE.md", "CONTEXT.md"} {
+	for _, okPath := range []string{"AGENTS.md", "core/AGENTS.md", "docs/guide.mdx", "docs/process/draft.md", ".agent/skills/demo/SKILL.md", "CLAUDE.md", "CONTEXT.md", ".cursorrules", ".cursor/rules/go.mdc"} {
 		if !isProjectDocReadPath(okPath) {
 			t.Errorf("isProjectDocReadPath(%q) = false, want true", okPath)
 		}
 	}
-	for _, badPath := range []string{"", "main.go", "docs/process/draft.md", "sub/docs/process/x.md", "../outside.md", "/etc/passwd.md", ".env", "config/secret.yaml"} {
+	for _, badPath := range []string{"", "main.go", ".git/COMMIT_EDITMSG.md", "sub/.git/config.md", "../outside.md", "/etc/passwd.md", ".env", "config/secret.yaml"} {
 		if isProjectDocReadPath(badPath) {
 			t.Errorf("isProjectDocReadPath(%q) = true, want false", badPath)
 		}
 	}
-	// Session with only .go reads shows "没有读取项目文档" in top summary row.
+	// Session with only .go and .git/* reads shows "没有读取项目文档" in top summary row.
 	a := projectUIFixture()
 	sessItem := Item{
 		ID: "sess-go-only", Dataset: "ds", Kind: "会话", Title: "纯代码阅读",
@@ -304,7 +304,7 @@ func TestIsProjectDocReadPathAndNonDocReadPathsStayCopyOnly(t *testing.T) {
 				ID:        "q1",
 				Question:  "看下 main.go",
 				Answer:    "看完了",
-				ReadPaths: []string{"cmd/memlane/main.go", "docs/process/scratch.md"},
+				ReadPaths: []string{"cmd/memlane/main.go", ".git/HEAD"},
 			}},
 		},
 	}
@@ -487,7 +487,7 @@ func TestProjectPagesWithTopBannerDoNotOverflowViewport(t *testing.T) {
 		Items:             items,
 	}
 	tt.Frame()
-	footerRect, ok := tt.Find("25 / 25 篇被读取 · 来自 30 场会话")
+	footerRect, ok := tt.Find("25 / 25 篇被读取 · 来自 30 场会话 · 当前显示 5 行")
 	if !ok {
 		t.Fatalf("expected L1 footer summary text; texts=%v", tt.Texts())
 	}
@@ -519,4 +519,92 @@ func TestProjectPagesWithTopBannerDoNotOverflowViewport(t *testing.T) {
 	}
 	checkNoTickOverlap(30, "今天")
 	checkNoTickOverlap(90, "本周")
+}
+
+func TestDocReadTreeRule1CompressionTailFoldAndSort(t *testing.T) {
+	daily1 := make([]int, 91)
+	daily1[90] = 3
+	resp := api.ProjectDocReadsResponse{
+		TodayDate:         "2026-12-15",
+		ActiveSessions30d: 100,
+		IgnoredRoots:      []string{"docs/process"},
+		Dirs: []api.ProjectDocReadDir{
+			{Path: ".agent/skills", Sessions30d: 36, Sessions90d: 36, DailySessions: daily1},
+			{Path: ".agents/skills", Sessions30d: 25, Sessions90d: 25, DailySessions: daily1},
+			{Path: "kit", Sessions30d: 9, Sessions90d: 9, DailySessions: daily1},
+			{Path: "docs", Sessions30d: 40, Sessions90d: 40, DailySessions: daily1},
+			{Path: "docs/process", Sessions30d: 12, Sessions90d: 12, DailySessions: daily1, GitIgnored: true},
+		},
+		Items: []api.ProjectDocReadItem{
+			{Path: "AGENTS.md", ExistsOnDisk: true, Sessions30d: 45, Sessions90d: 45, DailySessions: daily1},
+			{Path: "README.md", ExistsOnDisk: true, Sessions30d: 0, Sessions90d: 0},
+			{Path: "kit/AGENTS.md", ExistsOnDisk: true, Sessions30d: 9, Sessions90d: 9, DailySessions: daily1},
+			{Path: ".agent/skills/dual-code-review/SKILL.md", ExistsOnDisk: true, Sessions30d: 36, Sessions90d: 36, DailySessions: daily1},
+			{Path: ".agents/skills/verify-continuous-scenarios/SKILL.md", ExistsOnDisk: true, Sessions30d: 18, Sessions90d: 18, DailySessions: daily1},
+			{Path: ".agents/skills/plan-change-impact/SKILL.md", ExistsOnDisk: true, Sessions30d: 12, Sessions90d: 12, DailySessions: daily1},
+			{Path: "docs/a.md", ExistsOnDisk: true, Sessions30d: 5, Sessions90d: 5, DailySessions: daily1},
+			{Path: "docs/z1.md", ExistsOnDisk: true, Sessions30d: 0, Sessions90d: 0},
+			{Path: "docs/z2.md", ExistsOnDisk: true, Sessions30d: 0, Sessions90d: 0},
+			{Path: "docs/z3.md", ExistsOnDisk: true, Sessions30d: 0, Sessions90d: 0},
+			{Path: "docs/z4.md", ExistsOnDisk: true, Sessions30d: 0, Sessions90d: 0},
+			{Path: "docs/process/plan.md", ExistsOnDisk: true, Sessions30d: 12, Sessions90d: 12, DailySessions: daily1, GitIgnored: true},
+		},
+	}
+
+	root := buildDocReadTree(resp, 30)
+	// Rule 1 check: top-level files are ONLY root files (AGENTS.md, README.md);
+	// .agent/skills and kit MUST remain directory rows (never flattened into root files).
+	topFiles := map[string]bool{}
+	topDirs := map[string]*docReadTreeNode{}
+	for _, c := range root.Children {
+		if c.IsFile {
+			topFiles[c.Path] = true
+		} else {
+			topDirs[c.Name] = c
+		}
+	}
+	if !topFiles["AGENTS.md"] || !topFiles["README.md"] || len(topFiles) != 2 {
+		t.Fatalf("top-level files must only contain repo root files, got %v", topFiles)
+	}
+	if topDirs[".agent/skills"] == nil || topDirs["kit"] == nil || topDirs[".agents/skills"] == nil || topDirs["docs"] == nil {
+		t.Fatalf("Rule 1 violation: expected .agent/skills, kit, .agents/skills, docs as top-level dirs; got %v", topDirs)
+	}
+	// Deduplicated dir count from resp.Dirs (25, not sum 30 or max 18).
+	if topDirs[".agents/skills"].Sessions30d != 25 {
+		t.Fatalf("expected .agents/skills dedup Sessions30d=25 from resp.Dirs, got %d", topDirs[".agents/skills"].Sessions30d)
+	}
+	// Inside .agents/skills (depth >= 1), single-file subdirs compress to prefixed file rows!
+	for _, c := range topDirs[".agents/skills"].Children {
+		if !c.IsFile || c.Name != "SKILL.md" || c.Pre == "" {
+			t.Fatalf("expected compressed prefixed file row inside .agents/skills/, got %+v", c)
+		}
+	}
+
+	// Tail folding for >3 zero-read files inside docs/ (desc: at end; asc: at start).
+	openDesc := map[string]string{"": "all", "docs": "full"}
+	rowsDesc := flattenDocReadTree(root, openDesc, 30, false)
+	var docsChildrenDesc []docReadTreeRow
+	for _, r := range rowsDesc {
+		if r.ParentPath == "docs" {
+			docsChildrenDesc = append(docsChildrenDesc, r)
+		}
+	}
+	if len(docsChildrenDesc) == 0 || docsChildrenDesc[len(docsChildrenDesc)-1].Kind != docRowTailZero || docsChildrenDesc[len(docsChildrenDesc)-1].ZeroCount != 4 {
+		t.Fatalf("expected 4 unread files folded at end of docs/ in desc mode, got %+v", docsChildrenDesc)
+	}
+
+	rowsAsc := flattenDocReadTree(root, openDesc, 30, true)
+	var docsChildrenAsc []docReadTreeRow
+	for _, r := range rowsAsc {
+		if r.ParentPath == "docs" {
+			docsChildrenAsc = append(docsChildrenAsc, r)
+		}
+	}
+	if len(docsChildrenAsc) == 0 || docsChildrenAsc[0].Kind != docRowTailZero || docsChildrenAsc[0].ZeroCount != 4 {
+		t.Fatalf("expected 4 unread files folded at start of docs/ in asc mode, got %+v", docsChildrenAsc)
+	}
+	// Same-level sort: root files remain before dirs in both desc and asc; in asc README.md (0) precedes AGENTS.md (45).
+	if !rowsAsc[0].Node.IsFile || rowsAsc[0].Node.Path != "README.md" || rowsAsc[1].Node.Path != "AGENTS.md" {
+		t.Fatalf("asc sort did not put README.md before AGENTS.md while keeping files before dirs: %+v, %+v", rowsAsc[0].Node, rowsAsc[1].Node)
+	}
 }

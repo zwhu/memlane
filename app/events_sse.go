@@ -178,6 +178,8 @@ func (a *App) handleGatewayEvent(ev api.GatewayEvent) {
 				a.load(s)
 			}
 		}
+		a.markDocReadsStale(ev.ProjectID, ev.DatasetID)
+		a.refreshDocReadsIfVisible(ev.ProjectID, ev.DatasetID)
 	case "queue_updated":
 		// Extraction progress changes the queue before/while new memories land;
 		// treat it as a hint that visible memory lists and overview may be stale.
@@ -217,6 +219,8 @@ func (a *App) handleGatewayResync(_ api.EventResync) {
 	a.RefreshProjectDirectory()
 	a.RefreshVisibleStatus(now)
 	a.refreshCurrentKnowledgeOrForgottenPane()
+	a.markDocReadsStale("", "")
+	a.refreshDocReadsIfVisible("", "")
 }
 
 // refreshAfterSilentEvents runs once when a backgrounded window becomes active
@@ -234,4 +238,6 @@ func (a *App) refreshAfterSilentEvents() {
 		a.refreshOverviewIfDue(time.Now())
 	}
 	a.refreshCurrentKnowledgeOrForgottenPane()
+	a.markDocReadsStale("", "")
+	a.refreshDocReadsIfVisible("", "")
 }

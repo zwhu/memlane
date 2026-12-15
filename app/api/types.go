@@ -331,6 +331,16 @@ type ProjectDocReadItem struct {
 	Sessions90d      int    `json:"sessions_90d"`
 	LastReadAt30d    string `json:"last_read_at_30d,omitempty"`
 	LastReadAt90d    string `json:"last_read_at_90d,omitempty"`
+	GitIgnored       bool   `json:"git_ignored,omitempty"`
+}
+
+type ProjectDocReadDir struct {
+	Path             string `json:"path"`
+	DailySessions    []int  `json:"daily_sessions"`
+	Sessions30d      int    `json:"sessions_30d"`
+	Sessions90d      int    `json:"sessions_90d"`
+	RootSessionCount int    `json:"root_session_count"`
+	GitIgnored       bool   `json:"git_ignored,omitempty"`
 }
 
 type ProjectDocReadsResponse struct {
@@ -341,6 +351,8 @@ type ProjectDocReadsResponse struct {
 	ActiveSessions90d                int                  `json:"active_sessions_90d"`
 	DiskTruncated                    bool                 `json:"disk_truncated"`
 	LegacyWatermarksWithoutReadPaths int                  `json:"legacy_watermarks_without_read_paths,omitempty"`
+	IgnoredRoots                     []string             `json:"ignored_roots,omitempty"`
+	Dirs                             []ProjectDocReadDir  `json:"dirs,omitempty"`
 	Items                            []ProjectDocReadItem `json:"items"`
 }
 

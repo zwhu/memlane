@@ -652,3 +652,83 @@ func TestSessionUpdatedSSEPreservesToolsAndSubagentsTab(t *testing.T) {
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading && historyCalls.Load() > beforeCalls })
 	requiref(t, s.SessionSubagents && !s.SessionTools, "session_updated must preserve SessionSubagents=true")
 }
+
+func TestEventStreamSessionUpdatedRefreshesDocReadsSilentlyAndRefreshParam(t *testing.T) {
+	var (
+		docCalls     atomic.Int32
+		refreshCalls atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/capabilities":
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
+		case "/api/projects/p-1/doc-reads":
+			n := docCalls.Add(1)
+			if r.URL.Query().Get("refresh") == "1" {
+				refreshCalls.Add(1)
+			}
+			daily := make([]int, 91)
+			daily[90] = int(n)
+			writeJSON(w, api.ProjectDocReadsResponse{
+				ProjectID:         "p-1",
+				DatasetID:         "ds-1",
+				TodayDate:         "2026-12-15",
+				ActiveSessions30d: int(n) * 10,
+				Items: []api.ProjectDocReadItem{
+					{Path: "AGENTS.md", ExistsOnDisk: true, DailySessions: daily, Sessions30d: int(n)},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{
+		ServiceURL:     srv.URL,
+		ProjectControl: readingControlConfig(t, srv.URL),
+		Projects:       []Project{{ID: "p-1", Name: "Proj", Path: "/tmp/p1", Dataset: "ds-1"}},
+	}, nil)
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+
+	a.navigateKind("知识", 0, "文档读取")
+	st := a.docReadsStateFor(a.Config.Projects[0])
+	drainReading(t, updates, func() bool { return st.Loaded && !st.Loading })
+	st.TreeOpen = map[string]string{"": "all", "docs": "full"}
+	st.TreeInitialized = true
+	st.L1Scroll.Y = 88
+	st.WavePending = false
+
+	// 1. SSE session_updated triggers silent refresh without refresh=1, preserving TreeOpen, L1Scroll.Y, and !WavePending.
+	before := docCalls.Load()
+	a.handleGatewayEvent(api.GatewayEvent{Kind: "session_updated", ProjectID: "p-1", DatasetID: "ds-1"})
+	drainReading(t, updates, func() bool { return !st.Loading && docCalls.Load() > before })
+	if refreshCalls.Load() != 0 {
+		t.Fatalf("silent SSE refresh must not send refresh=1, got %d", refreshCalls.Load())
+	}
+	if st.TreeOpen["docs"] != "full" || st.L1Scroll.Y != 88 || st.WavePending {
+		t.Fatalf("silent SSE refresh clobbered UI state: treeOpen=%v scrollY=%v wavePending=%v", st.TreeOpen, st.L1Scroll.Y, st.WavePending)
+	}
+	if st.Resp.ActiveSessions30d != 20 {
+		t.Fatalf("expected updated ActiveSessions30d=20 after silent SSE refresh, got %d", st.Resp.ActiveSessions30d)
+	}
+
+	// 2. Background silent event -> refreshAfterSilentEvents refreshes visible 文档读取 tab.
+	a.silentEventStale.Store(true)
+	before = docCalls.Load()
+	a.refreshAfterSilentEvents()
+	drainReading(t, updates, func() bool { return !st.Loading && docCalls.Load() > before })
+	if st.Resp.ActiveSessions30d != 30 {
+		t.Fatalf("expected updated ActiveSessions30d=30 after foreground resume, got %d", st.Resp.ActiveSessions30d)
+	}
+
+	// 3. Manual force refresh sends ?refresh=1 and arms WavePending.
+	before = docCalls.Load()
+	a.loadProjectDocReads(a.Config.Projects[0], true)
+	drainReading(t, updates, func() bool { return !st.Loading && docCalls.Load() > before })
+	if refreshCalls.Load() != 1 || !st.WavePending {
+		t.Fatalf("manual refresh expected refreshCalls=1 and WavePending=true, got calls=%d wavePending=%v", refreshCalls.Load(), st.WavePending)
+	}
+}
