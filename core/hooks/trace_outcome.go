@@ -152,7 +152,7 @@ func IsSelfCaptureTool(name string) bool {
 
 func IsShellTraceTool(name string) bool {
 	switch traceName(name) {
-	case "bash", "shell", "exec_command", "run_command", "terminal":
+	case "bash", "shell", "exec_command", "run_command", "terminal", "commandexecution":
 		return true
 	}
 	return false

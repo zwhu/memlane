@@ -15,15 +15,19 @@ import (
 )
 
 type sessionQA struct {
-	AuxiliaryKind      string `json:"auxiliary_kind,omitempty"`
-	ManualExtractState string `json:"manual_extract_state,omitempty"`
-	ArchiveID          string `json:"archive_id,omitempty"`
-	EntryID            string `json:"entry_id,omitempty"`
-	ID                 string `json:"qa_id"`
-	Question           string `json:"question"`
-	Answer             string `json:"answer"`
-	QuestionTruncated  bool   `json:"question_truncated"`
-	AnswerTruncated    bool   `json:"answer_truncated"`
+	AuxiliaryKind      string   `json:"auxiliary_kind,omitempty"`
+	ManualExtractState string   `json:"manual_extract_state,omitempty"`
+	ArchiveID          string   `json:"archive_id,omitempty"`
+	EntryID            string   `json:"entry_id,omitempty"`
+	ID                 string   `json:"qa_id"`
+	Question           string   `json:"question"`
+	Answer             string   `json:"answer"`
+	QuestionTruncated  bool     `json:"question_truncated"`
+	AnswerTruncated    bool     `json:"answer_truncated"`
+	ReadPaths          []string `json:"read_paths,omitempty"`
+	PostErrorReadPaths []string `json:"post_error_read_paths,omitempty"`
+	SubagentReadPaths  []string `json:"subagent_read_paths,omitempty"`
+	ReadPathsTruncated int      `json:"read_paths_truncated,omitempty"`
 }
 
 type sessionTrace struct {
@@ -96,6 +100,16 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 		if err != nil {
 			return err
 		}
+		var qaArchiveIDs []string
+		for _, row := range qaRows {
+			if row.ArchiveID != "" {
+				qaArchiveIDs = append(qaArchiveIDs, row.ArchiveID)
+			}
+		}
+		qaMetaByID, err := domain.ReadArchivedSessionQAMeta(ctx, tx, scope, qaArchiveIDs)
+		if err != nil {
+			return err
+		}
 		for _, row := range qaRows {
 			var content struct {
 				Question string `json:"question"`
@@ -103,10 +117,21 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 			}
 			// A malformed field in one message must not hide the session.
 			_ = json.Unmarshal([]byte(row.Body), &content)
+			var qaMeta struct {
+				ReadPaths          []string `json:"read_paths"`
+				PostErrorReadPaths []string `json:"post_error_read_paths"`
+				SubagentReadPaths  []string `json:"subagent_read_paths"`
+				ReadPathsTruncated int      `json:"read_paths_truncated"`
+			}
+			if rawMeta := qaMetaByID[row.ArchiveID]; rawMeta != "" {
+				_ = json.Unmarshal([]byte(rawMeta), &qaMeta)
+			}
 			question, answer := truncateRunes(content.Question, 16000), truncateRunes(content.Answer, 16000)
 			out.QAs = append(out.QAs, sessionQA{
 				ID: row.ID, ArchiveID: row.ArchiveID, EntryID: row.EntryID, ManualExtractState: row.ManualState, AuxiliaryKind: row.AuxiliaryKind,
 				Question: question, Answer: answer, QuestionTruncated: question != content.Question, AnswerTruncated: answer != content.Answer,
+				ReadPaths: qaMeta.ReadPaths, PostErrorReadPaths: qaMeta.PostErrorReadPaths,
+				SubagentReadPaths: qaMeta.SubagentReadPaths, ReadPathsTruncated: qaMeta.ReadPathsTruncated,
 			})
 		}
 		traceRows, err := domain.ReadArchivedSessionPage(ctx, tx, scope, "capture_trace", upper, limit, traceOffset)
@@ -426,6 +451,10 @@ func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 		s.inbox.deliveryMu.Lock()
 		defer s.inbox.deliveryMu.Unlock()
 		state, err = s.store.EraseCaptureArchive(ctx, scope)
+		if err == nil {
+			s.turnReads.clearSession(scope.AgentID, scope.SessionID, scope.DatasetID)
+			s.BumpDocReadsGen(scope.DatasetID)
+		}
 		if err == nil && state == "pending" {
 			s.inbox.Notify()
 		}

@@ -8,8 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zwhu/memlane/core/engine"
 )
 
 func (s *UnifiedStore) GatewayAccess(ctx context.Context, project, dataset, agent string) (EffectiveACL, int, error) {
@@ -386,11 +390,19 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithSchedule(ctx context.Context, m 
 		}
 		var same bool
 		var archiveState string
-		err = tx.QueryRowContext(ctx, `SELECT task_id, delivery_purpose, archive_state, dataset_id=? AND kind=? AND json_extract(payload_json,'$.content')=json_extract(?,'$.content')
-			FROM messages WHERE capture_key=?`, m.DatasetID, m.Kind, m.PayloadJSON, m.CaptureKey).Scan(&task, &m.DeliveryPurpose, &archiveState, &same)
+		var existingRowID int64
+		err = tx.QueryRowContext(ctx, `SELECT row_id, task_id, delivery_purpose, archive_state, dataset_id=? AND kind=? AND json_extract(payload_json,'$.content')=json_extract(?,'$.content')
+			FROM messages WHERE capture_key=?`, m.DatasetID, m.Kind, m.PayloadJSON, m.CaptureKey).Scan(&existingRowID, &task, &m.DeliveryPurpose, &archiveState, &same)
 		if err == nil {
 			if !same || archiveState == "deleted" {
 				return ErrConflict
+			}
+			if archiveState == "available" && m.Kind == "capture_qa" {
+				if delta := extractReadPathDeltaFromMeta(m.MetaJSON); !delta.Empty() {
+					if _, mergeErr := mergeMessageReadPathsTx(ctx, tx, m.DatasetID, existingRowID, "capture_qa", delta); mergeErr != nil {
+						return mergeErr
+					}
+				}
 			}
 			return nil
 		}
@@ -404,6 +416,30 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithSchedule(ctx context.Context, m 
 		if matchedHistory {
 			task = dedupTask
 			m.DeliveryPurpose = dedupPurpose
+			if m.Kind == "capture_qa" {
+				if delta := extractReadPathDeltaFromMeta(m.MetaJSON); !delta.Empty() {
+					var histRowID int64
+					if rawRowID, ok := strings.CutPrefix(dedupTask, historyDedupTaskPrefix); ok {
+						parsed, parseErr := strconv.ParseInt(strings.TrimSpace(rawRowID), 10, 64)
+						if parseErr != nil || parsed <= 0 {
+							return ErrConflict
+						}
+						histRowID = parsed
+					} else {
+						rowErr := tx.QueryRowContext(ctx, `SELECT row_id FROM messages
+							WHERE dataset_id=? AND task_id=? AND kind='capture_qa' AND archive_state='available' LIMIT 1`,
+							m.DatasetID, dedupTask).Scan(&histRowID)
+						if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
+							return rowErr
+						}
+					}
+					if histRowID > 0 {
+						if _, mergeErr := mergeMessageReadPathsTx(ctx, tx, m.DatasetID, histRowID, "capture_qa", delta); mergeErr != nil {
+							return mergeErr
+						}
+					}
+				}
+			}
 			return nil
 		}
 		if m.AuxiliaryKind != "" || automatic && !acl.CanAutoProcess && (m.DeliveryPurpose == "qa" || m.DeliveryPurpose == "tool_evidence") {
@@ -1052,4 +1088,295 @@ func scanUserProfile(row scanner) (UserProfile, error) {
 		&p.Document.DataID, &p.Previous.DatasetID, &p.Previous.DataID, &p.ContentHash, &p.StartedAt, &p.UpdatedAt, &p.ProgressJSON,
 		&p.ExtraJSON)
 	return p, rowError(err)
+}
+
+func extractReadPathDeltaFromMeta(metaJSON string) ReadPathDelta {
+	if strings.TrimSpace(metaJSON) == "" {
+		return ReadPathDelta{}
+	}
+	var parsed struct {
+		ReadPaths          []string `json:"read_paths"`
+		PostErrorReadPaths []string `json:"post_error_read_paths"`
+		SubagentReadPaths  []string `json:"subagent_read_paths"`
+		ReadPathsTruncated int      `json:"read_paths_truncated"`
+	}
+	if json.Unmarshal([]byte(metaJSON), &parsed) != nil {
+		return ReadPathDelta{}
+	}
+	return ReadPathDelta{
+		ReadPaths:          parsed.ReadPaths,
+		PostErrorReadPaths: parsed.PostErrorReadPaths,
+		SubagentReadPaths:  parsed.SubagentReadPaths,
+		ReadPathsTruncated: max(0, parsed.ReadPathsTruncated),
+	}
+}
+
+func jsonStringSlice(raw any) []string {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if s, ok := item.(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func jsonNonNegativeInt(raw any) int {
+	switch v := raw.(type) {
+	case float64:
+		if v > 0 {
+			return int(v)
+		}
+	case int:
+		if v > 0 {
+			return v
+		}
+	case int64:
+		if v > 0 {
+			return int(v)
+		}
+	}
+	return 0
+}
+
+func mergeCappedReadPathSlice(existing, incoming []string, limit int) (merged, added []string, overflow int) {
+	merged = make([]string, 0, min(limit, len(existing)+len(incoming)))
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	for _, p := range existing {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		merged = append(merged, p)
+	}
+	for _, p := range incoming {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		if len(merged) < limit {
+			merged = append(merged, p)
+			added = append(added, p)
+		} else {
+			overflow++
+		}
+	}
+	return merged, added, overflow
+}
+
+// MergeReadPathMetaJSON performs an order-preserving deduplicated union of
+// delta into existingMetaJSON under MaxTurnReadPaths (64), returning the new
+// JSON string, the newly added paths (for FTS phrase append), and whether any
+// field changed.
+func MergeReadPathMetaJSON(existingMetaJSON string, delta ReadPathDelta) (mergedJSON string, newlyAdded []string, changed bool) {
+	if delta.Empty() {
+		return existingMetaJSON, nil, false
+	}
+	meta := map[string]any{}
+	if strings.TrimSpace(existingMetaJSON) != "" {
+		if err := json.Unmarshal([]byte(existingMetaJSON), &meta); err != nil || meta == nil {
+			meta = map[string]any{}
+		}
+	}
+
+	curRead := jsonStringSlice(meta["read_paths"])
+	curPostErr := jsonStringSlice(meta["post_error_read_paths"])
+	curSub := jsonStringSlice(meta["subagent_read_paths"])
+	curTrunc := jsonNonNegativeInt(meta["read_paths_truncated"])
+
+	mergedRead, addedRead, overflowRead := mergeCappedReadPathSlice(curRead, delta.ReadPaths, MaxTurnReadPaths)
+	mergedPostErr, addedPostErr, _ := mergeCappedReadPathSlice(curPostErr, delta.PostErrorReadPaths, MaxTurnReadPaths)
+	mergedSub, addedSub, _ := mergeCappedReadPathSlice(curSub, delta.SubagentReadPaths, MaxTurnReadPaths)
+	nextTrunc := curTrunc + max(0, delta.ReadPathsTruncated) + overflowRead
+
+	if len(addedRead) == 0 && len(addedPostErr) == 0 && len(addedSub) == 0 && nextTrunc == curTrunc {
+		return existingMetaJSON, nil, false
+	}
+
+	if len(mergedRead) > 0 {
+		meta["read_paths"] = mergedRead
+	}
+	if len(mergedPostErr) > 0 {
+		meta["post_error_read_paths"] = mergedPostErr
+	}
+	if len(mergedSub) > 0 {
+		meta["subagent_read_paths"] = mergedSub
+	}
+	if nextTrunc > 0 {
+		meta["read_paths_truncated"] = nextTrunc
+	}
+
+	encoded, err := json.Marshal(meta)
+	if err != nil {
+		return existingMetaJSON, nil, false
+	}
+	for _, group := range [][]string{addedRead, addedPostErr, addedSub} {
+		for _, p := range group {
+			if !slices.Contains(newlyAdded, p) {
+				newlyAdded = append(newlyAdded, p)
+			}
+		}
+	}
+	return string(encoded), newlyAdded, true
+}
+
+func mergeMessageReadPathsTx(ctx context.Context, tx *sql.Tx, datasetID string, rowID int64, kind string, delta ReadPathDelta) (bool, error) {
+	if rowID <= 0 || delta.Empty() {
+		return false, nil
+	}
+	var existingMeta string
+	err := tx.QueryRowContext(ctx, `SELECT meta_json FROM messages
+		WHERE row_id=? AND dataset_id=? AND kind=? AND archive_state='available'`, rowID, datasetID, kind).Scan(&existingMeta)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	nextMeta, added, changed := MergeReadPathMetaJSON(existingMeta, delta)
+	if !changed {
+		return false, nil
+	}
+	if err := execSQL(ctx, tx, `UPDATE messages SET meta_json=? WHERE row_id=?`, nextMeta, rowID); err != nil {
+		return false, err
+	}
+	if kind == "capture_qa" && len(added) > 0 {
+		if err := engine.AppendQASearchPhrasesTx(ctx, tx, datasetID, rowID, added); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// AppendTrailingReadPaths merges trailing read paths on /session-end without
+// inserting any new message row:
+//  1. latest available capture_qa of the session;
+//  2. otherwise latest available capture_trace of the 0-QA session;
+//  3. otherwise latest available capture_qa of the session's parent_session_id
+//     (written to subagent_read_paths).
+//
+// Returns (true, nil) if any carrier row was updated.
+func (s *UnifiedStore) AppendTrailingReadPaths(ctx context.Context, datasetID, sessionID, agentID, userID, parentSessionID string, delta ReadPathDelta) (bool, error) {
+	if datasetID == "" || sessionID == "" || agentID == "" || delta.Empty() {
+		return false, nil
+	}
+	var updated bool
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		// 1. Latest available capture_qa in this session.
+		var rowID int64
+		err := tx.QueryRowContext(ctx, `SELECT row_id FROM messages
+			WHERE dataset_id=? AND session_id=? AND agent_id=? AND archive_state='available' AND kind='capture_qa'
+			ORDER BY CASE WHEN user_id=? THEN 0 ELSE 1 END, event_at DESC, row_id DESC LIMIT 1`,
+			datasetID, sessionID, agentID, userID).Scan(&rowID)
+		if err == nil {
+			updated, err = mergeMessageReadPathsTx(ctx, tx, datasetID, rowID, "capture_qa", delta)
+			return err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+
+		// 2. 0-QA session: latest available capture_trace in this session.
+		err = tx.QueryRowContext(ctx, `SELECT row_id FROM messages
+			WHERE dataset_id=? AND session_id=? AND agent_id=? AND archive_state='available' AND kind='capture_trace'
+			ORDER BY CASE WHEN user_id=? THEN 0 ELSE 1 END, event_at DESC, row_id DESC LIMIT 1`,
+			datasetID, sessionID, agentID, userID).Scan(&rowID)
+		if err == nil {
+			updated, err = mergeMessageReadPathsTx(ctx, tx, datasetID, rowID, "capture_trace", delta)
+			return err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+
+		// 3. 0-QA, 0-trace subagent: merge into parent session's latest capture_qa subagent_read_paths.
+		parentSID := strings.TrimSpace(parentSessionID)
+		if parentSID == "" {
+			err = tx.QueryRowContext(ctx, `SELECT parent_session_id FROM sessions
+				WHERE dataset_id=? AND session_id=? AND agent_id=? AND status<>'deleted' AND parent_session_id<>''
+				ORDER BY CASE WHEN user_id=? THEN 0 ELSE 1 END LIMIT 1`,
+				datasetID, sessionID, agentID, userID).Scan(&parentSID)
+			if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(parentSID) == "" {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		err = tx.QueryRowContext(ctx, `SELECT row_id FROM messages
+			WHERE dataset_id=? AND session_id=? AND agent_id=? AND archive_state='available' AND kind='capture_qa'
+			ORDER BY CASE WHEN user_id=? THEN 0 ELSE 1 END, event_at DESC, row_id DESC LIMIT 1`,
+			datasetID, parentSID, agentID, userID).Scan(&rowID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		subDelta := ReadPathDelta{SubagentReadPaths: delta.ReadPaths}
+		if len(subDelta.SubagentReadPaths) == 0 {
+			subDelta.SubagentReadPaths = delta.SubagentReadPaths
+		}
+		updated, err = mergeMessageReadPathsTx(ctx, tx, datasetID, rowID, "capture_qa", subDelta)
+		return err
+	})
+	return updated, err
+}
+
+// LookupParentSessionID returns the non-deleted parent_session_id for a session,
+// if recorded in the sessions table.
+func (s *UnifiedStore) LookupParentSessionID(ctx context.Context, datasetID, sessionID, agentID string) string {
+	if datasetID == "" || sessionID == "" || agentID == "" {
+		return ""
+	}
+	var parentID string
+	_ = s.Reader().QueryRowContext(ctx, `SELECT parent_session_id FROM sessions
+		WHERE dataset_id=? AND session_id=? AND agent_id=? AND status<>'deleted' AND parent_session_id<>''
+		LIMIT 1`, datasetID, sessionID, agentID).Scan(&parentID)
+	return strings.TrimSpace(parentID)
+}
+
+// ReadArchivedSessionQAMeta returns a map of archive_id (row_id string) -> meta_json
+// for the given QA archive IDs inside scope.
+func ReadArchivedSessionQAMeta(ctx context.Context, db sqlReader, scope CaptureArchiveScope, archiveIDs []string) (map[string]string, error) {
+	if len(archiveIDs) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(archiveIDs)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT CAST(row_id AS TEXT), meta_json
+		FROM messages
+		WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+		  AND archive_state='available' AND kind='capture_qa'
+		  AND CAST(row_id AS TEXT) IN (SELECT value FROM json_each(?))`,
+		scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string, len(archiveIDs))
+	for rows.Next() {
+		var id, meta string
+		if err := rows.Scan(&id, &meta); err != nil {
+			return nil, err
+		}
+		out[id] = meta
+	}
+	return out, rows.Err()
 }

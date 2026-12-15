@@ -136,3 +136,16 @@ func TestTraceOutcomePreservesEventTimeAndToolSpelling(t *testing.T) {
 			o.CallID != "tool-1" || o.GeneratedTime || fields["method_return_value"] != in["tool_response"],
 		"event projection changed host values: %+v", o)
 }
+
+func TestIsShellTraceToolRecognizesCommandExecution(t *testing.T) {
+	for _, name := range []string{"bash", "shell", "exec_command", "run_command", "terminal", "commandExecution", "commandexecution"} {
+		if !IsShellTraceTool(name) {
+			t.Errorf("IsShellTraceTool(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"read_file", "exec", "grep", ""} {
+		if IsShellTraceTool(name) {
+			t.Errorf("IsShellTraceTool(%q) = true, want false", name)
+		}
+	}
+}

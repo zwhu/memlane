@@ -4,6 +4,24 @@ import "github.com/zwhu/memlane/core/wire"
 
 const RememberCaptureOrigin = "mcp_remember"
 
+// MaxTurnReadPaths bounds the number of unique repo-relative read paths
+// persisted per QA turn in messages.meta_json.
+const MaxTurnReadPaths = 64
+
+// ReadPathDelta carries deduplicated repo-relative read paths to merge into a
+// message's meta_json on insert, deduplicated update, or trailing flush.
+type ReadPathDelta struct {
+	ReadPaths          []string
+	PostErrorReadPaths []string
+	SubagentReadPaths  []string
+	ReadPathsTruncated int
+}
+
+// Empty reports whether d contains no read-path telemetry to record.
+func (d ReadPathDelta) Empty() bool {
+	return len(d.ReadPaths) == 0 && len(d.PostErrorReadPaths) == 0 && len(d.SubagentReadPaths) == 0 && d.ReadPathsTruncated <= 0
+}
+
 type CaptureReceipt struct {
 	CaptureKey, UserID, DatasetID, SessionID, MessageID, PayloadSHA256, EntryType, EntryID string
 	BaselineCount                                                                          *int

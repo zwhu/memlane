@@ -158,7 +158,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_parent
 --      archive_parent_id, archive_subagent_role, auxiliary_turn_id, auxiliary_stop_hash,
 --      auxiliary_answer_hash, auxiliary_question_hash, baseline_count, document_id, task_aliases:[string],
 --      last_outcome, output_doc_ids:[string],
---      in_session_receipt_id, in_session_fallback_attempt_id}
+--      in_session_receipt_id, in_session_fallback_attempt_id,
+--      read_paths:[string], post_error_read_paths:[string], subagent_read_paths:[string], read_paths_truncated}
 CREATE TABLE IF NOT EXISTS messages (
     row_id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id                TEXT NULL,

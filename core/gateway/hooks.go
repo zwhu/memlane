@@ -9,6 +9,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -928,6 +929,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	automatic := !manualCapture(r, req.Mode)
 	acl, ok := s.authorizeHookCapture(w, r, p, agent, "ingest", !automatic)
 	if !ok {
+		s.turnReads.clearAgentDataset(agent.ID, p.DatasetID)
 		return
 	}
 	if req.Kind == "" {
@@ -965,6 +967,11 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		prompt, found := s.prompts.last(agent.ID, req.SessionID)
 		turn := firstNonEmptyString(req.TurnID, stringField(fields, "turn_id"))
 		if !found || !slices.Contains(prompt.DatasetIDs, p.DatasetID) || turn != "" && prompt.TurnID != "" && prompt.TurnID != turn {
+			if found && turn != "" && prompt.TurnID != "" && prompt.TurnID != turn {
+				s.turnReads.discardTurnSlotOnly(agent.ID, req.SessionID, p.DatasetID, turn)
+			} else {
+				s.turnReads.discardTurn(agent.ID, req.SessionID, p.DatasetID, turn)
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_missing_question",
 				"project_id": p.ID, "dataset_id": p.DatasetID})
 			return
@@ -1001,6 +1008,28 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		// recalled memory's anchored file is low-signal for capture, yet it is
 		// exactly the evidence that the memory was used.
 		s.observeAnchorAdoption(ctx, agent, p, adoptionSID, normalized, command)
+		if p.AutoCapture && acl.CanCapture {
+			if req.ParentSessionID != "" {
+				s.turnReads.recordParentSession(agent.ID, req.SessionID, p.DatasetID, req.ParentSessionID)
+			}
+			traceTurnID := firstNonEmptyString(req.TurnID, stringField(normalized, "turn_id"))
+			if adoptionTraceFailed(normalized) {
+				s.turnReads.recordError(agent.ID, req.SessionID, p.DatasetID, traceTurnID)
+			} else {
+				aliases := s.cachedProjectAliases(p)
+				defaultCWD := ""
+				if ws := strings.TrimSpace(req.Workspace); filepath.IsAbs(ws) {
+					defaultCWD = ws
+				} else if len(aliases) == 1 && tracepolicy.IsDirectReadTool(tracepolicy.ToolName(normalized)) {
+					defaultCWD = aliases[0]
+				}
+				if readPaths := tracepolicy.ExtractTraceDirectReadPaths(normalized, command, defaultCWD, func(rawPath, cwd string) (string, bool) {
+					return domain.ProjectRelativeReadPath(rawPath, cwd, aliases)
+				}); len(readPaths) > 0 {
+					s.turnReads.recordReads(agent.ID, req.SessionID, p.DatasetID, traceTurnID, readPaths)
+				}
+			}
+		}
 		if automatic {
 			defaults, err := store.GetRegistryDefaults(ctx)
 			if writeDomainError(w, err) {
@@ -1029,24 +1058,57 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		}
 		fields = tracepolicy.RetainWithCommand(normalized, command)
 	}
+	qaTurnID := ""
+	if req.Kind == engine.IngestKindCaptureQA {
+		qaTurnID = firstNonEmptyString(req.TurnID, stringField(fields, "turn_id"))
+	}
 	if s.filterCapture(w, ctx, req, agent, p, content) {
+		if req.Kind == engine.IngestKindCaptureQA {
+			s.turnReads.discardTurn(agent.ID, req.SessionID, p.DatasetID, qaTurnID)
+		}
 		return
 	}
 	if s.filterCapture(w, ctx, credentials, agent, p, []any{req.SourceMeta.ExternalMetadata, req.SourceMeta.ContextDate, req.SourceMeta.NodeSet, req.UserID, req.ParentSessionID, req.SubagentRole, req.SessionID, req.MessageID}) {
+		if req.Kind == engine.IngestKindCaptureQA {
+			s.turnReads.discardTurn(agent.ID, req.SessionID, p.DatasetID, qaTurnID)
+		}
 		return
 	}
 	req.Content, err = json.Marshal(content)
 	if writeDomainError(w, err) {
+		if req.Kind == engine.IngestKindCaptureQA {
+			s.turnReads.discardTurn(agent.ID, req.SessionID, p.DatasetID, qaTurnID)
+		}
 		return
 	}
 	req.EngineUserID = ""
-	task, key, purpose, deduplicated, err := s.enqueueCapture(ctx, req, agent, p, fields, automatic, false)
+	var readDelta domain.ReadPathDelta
+	if req.Kind == engine.IngestKindCaptureQA {
+		if req.auxiliaryKind != "" {
+			known, err := s.store.KnownCaptureSource(ctx, p.DatasetID, req.SessionID)
+			if writeDomainError(w, err) {
+				return
+			}
+			if known || req.ParentSessionID != "" || req.SubagentRole != "" {
+				req.auxiliaryKind = ""
+			}
+		}
+		if req.auxiliaryKind != "" || !p.AutoCapture || !acl.CanCapture {
+			s.turnReads.discardTurn(agent.ID, req.SessionID, p.DatasetID, qaTurnID)
+		} else {
+			readDelta = s.turnReads.consumeTurn(agent.ID, req.SessionID, p.DatasetID, qaTurnID)
+		}
+	}
+	task, key, purpose, deduplicated, err := s.enqueueCaptureWithReads(ctx, req, agent, p, fields, automatic, false, readDelta)
 	if errors.Is(err, domain.ErrConflict) {
 		writeError(w, http.StatusConflict, "capture_conflict", "capture key already has different content")
 		return
 	}
 	if writeDomainError(w, err) {
 		return
+	}
+	if !readDelta.Empty() {
+		s.BumpDocReadsGen(p.DatasetID)
 	}
 	s.clearHookErrorForProjectAgent(p.ID, agent.ID)
 	status := http.StatusAccepted
@@ -1096,6 +1158,11 @@ func (s *Server) touchSessionExtractSchedule(ctx context.Context, dataset, sessi
 
 func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent domain.Agent, p domain.Project,
 	fields map[string]any, automatic, explicit bool) (task, key, purpose string, deduplicated bool, err error) {
+	return s.enqueueCaptureWithReads(ctx, req, agent, p, fields, automatic, explicit, domain.ReadPathDelta{})
+}
+
+func (s *Server) enqueueCaptureWithReads(ctx context.Context, req captureRequest, agent domain.Agent, p domain.Project,
+	fields map[string]any, automatic, explicit bool, readDelta domain.ReadPathDelta) (task, key, purpose string, deduplicated bool, err error) {
 	req.SourceMeta.SessionID = req.SessionID
 	if req.Kind == engine.IngestKindDocument {
 		if req.archiveSession {
@@ -1133,6 +1200,20 @@ func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent d
 	}
 	if title, ok := fields["question"].(string); req.Kind == engine.IngestKindCaptureQA && ok && strings.TrimSpace(title) != "" {
 		metadata["archive_title"] = strings.TrimSpace(title)
+	}
+	if req.Kind == engine.IngestKindCaptureQA && !readDelta.Empty() {
+		if len(readDelta.ReadPaths) > 0 {
+			metadata["read_paths"] = readDelta.ReadPaths
+		}
+		if len(readDelta.PostErrorReadPaths) > 0 {
+			metadata["post_error_read_paths"] = readDelta.PostErrorReadPaths
+		}
+		if len(readDelta.SubagentReadPaths) > 0 {
+			metadata["subagent_read_paths"] = readDelta.SubagentReadPaths
+		}
+		if readDelta.ReadPathsTruncated > 0 {
+			metadata["read_paths_truncated"] = readDelta.ReadPathsTruncated
+		}
 	}
 	purpose = "qa"
 	switch req.Kind {
@@ -1226,6 +1307,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 	manual := manualCapture(r, req.Mode)
 	acl, ok := s.authorizeHookCapture(w, r, p, agent, "session_end", manual)
 	if !ok {
+		s.turnReads.clearAgentDataset(agent.ID, p.DatasetID)
 		return
 	}
 	userID := firstNonEmptyString(agent.PrincipalID, agent.ID)
@@ -1247,6 +1329,20 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 	s.prompts.clear(agent.ID, req.SessionID)
 	s.firstRecall.clear(agent.ID, req.SessionID, p.DatasetID)
 	s.adoption.clear(agent.ID, req.SessionID, p.DatasetID)
+	if trailing, cachedParentSID := s.turnReads.consumeSession(agent.ID, req.SessionID, p.DatasetID); !trailing.Empty() && p.AutoCapture && acl.CanCapture {
+		updated, appendErr := s.store.AppendTrailingReadPaths(ctx, p.DatasetID, req.SessionID, agent.ID, userID, cachedParentSID, trailing)
+		if appendErr == nil && updated {
+			s.BumpDocReadsGen(p.DatasetID)
+		} else if appendErr == nil && !updated && len(trailing.ReadPaths) > 0 {
+			parentSID := cachedParentSID
+			if parentSID == "" {
+				parentSID = s.store.LookupParentSessionID(ctx, p.DatasetID, req.SessionID, agent.ID)
+			}
+			if parentSID != "" && s.turnReads.hasActiveSession(agent.ID, parentSID, p.DatasetID) {
+				s.turnReads.recordSubagentReads(agent.ID, parentSID, p.DatasetID, trailing.ReadPaths)
+			}
+		}
+	}
 	flushStatus := "skipped"
 	if manual || acl.CanAutoProcess {
 		// v30 releases deferred QA in place. Report whether this session end releases
