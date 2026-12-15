@@ -939,6 +939,81 @@ func decodeAntigravityToolArgs(args map[string]any) map[string]any {
 	return out
 }
 
+func trimAntigravityToolCalls(calls []agyToolCall) []agyToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]agyToolCall, len(calls))
+	for i, tc := range calls {
+		trimmed := agyToolCall{
+			ID:   tc.ID,
+			Name: tc.Name,
+		}
+		if len(tc.Args) > 0 && !isExcludedNonReadTool(tc.Name) && !isSelfCaptureTool(tc.Name) {
+			var kept map[string]any
+			for k, v := range tc.Args {
+				if !isRelevantCandidateArgKey(k) {
+					continue
+				}
+				if kept == nil {
+					kept = make(map[string]any, 4)
+				}
+				kept[k] = v
+			}
+			trimmed.Args = kept
+		}
+		out[i] = trimmed
+	}
+	return out
+}
+
+func isAntigravityGenericError(rec agyRecord) bool {
+	if strings.EqualFold(rec.Status, "ERROR") || strings.EqualFold(rec.Status, "INVALID") {
+		return true
+	}
+	trimmed := strings.TrimSpace(rec.Content)
+	if trimmed == "" {
+		return false
+	}
+	linesChecked := 0
+	sawNonMetaLine := false
+	for line := range strings.SplitSeq(trimmed, "\n") {
+		if linesChecked >= 16 {
+			break
+		}
+		cur := strings.TrimSpace(line)
+		if cur == "" {
+			continue
+		}
+		linesChecked++
+		lower := strings.ToLower(cur)
+		// Stop immediately at file or command stdout body delimiters.
+		if strings.HasPrefix(lower, "showing lines ") ||
+			strings.HasPrefix(lower, "partial read (") ||
+			lower == "command output:" ||
+			lower == "output:" {
+			return false
+		}
+		// Skip Antigravity timestamp and truncation wrapper headers.
+		if strings.HasPrefix(lower, "created at:") ||
+			strings.HasPrefix(lower, "completed at:") ||
+			strings.HasPrefix(lower, "the tool's output was truncated") ||
+			strings.HasPrefix(lower, "here is a preview") {
+			continue
+		}
+		if code, matched := matchExitCodeHeaderLine(lower); matched {
+			return code != 0
+		}
+		if !sawNonMetaLine {
+			sawNonMetaLine = true
+			if strings.HasPrefix(lower, "error:") || strings.HasPrefix(lower, "error invalid tool call") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type agyToolOutcome struct {
 	IsError bool
 }
@@ -1112,13 +1187,16 @@ func parseAntigravityStream(st *streamState) error {
 		if st.meta.WorkspacePath == "" && rec.Content != "" {
 			if ws := extractAntigravityMetadataWorkspace(rec.Content); ws != "" {
 				st.meta.WorkspacePath = ws
+				st.currentCWD = ws
+				if open == nil {
+					st.committedCWD = ws
+				}
 			}
 		}
 
 		if rec.Source == "MODEL" && rec.Type == "GENERIC" {
 			if activeToolStep != nil {
-				isErr := strings.EqualFold(rec.Status, "ERROR") || isExplicitErrorText(rec.Content)
-				activeToolStep.Outcomes = append(activeToolStep.Outcomes, agyToolOutcome{IsError: isErr})
+				activeToolStep.Outcomes = append(activeToolStep.Outcomes, agyToolOutcome{IsError: isAntigravityGenericError(rec)})
 			}
 			continue
 		}
@@ -1131,6 +1209,7 @@ func parseAntigravityStream(st *streamState) error {
 			if open != nil {
 				queueOpen(true)
 			}
+			st.openTurnPreCWD = cmp.Or(st.currentCWD, st.meta.WorkspacePath)
 			open = &agyOpenTurn{
 				StartOff:  line.startOff,
 				ChildMode: false,
@@ -1148,6 +1227,7 @@ func parseAntigravityStream(st *streamState) error {
 				switch {
 				case open == nil:
 					flushOrphans()
+					st.openTurnPreCWD = cmp.Or(st.currentCWD, st.meta.WorkspacePath)
 					open = &agyOpenTurn{
 						StartOff:           line.startOff,
 						ChildMode:          true,
@@ -1156,6 +1236,7 @@ func parseAntigravityStream(st *streamState) error {
 					}
 				case open.BestAnswer != nil:
 					queueOpen(false)
+					st.openTurnPreCWD = cmp.Or(st.currentCWD, st.meta.WorkspacePath)
 					open = &agyOpenTurn{
 						StartOff:           line.startOff,
 						ChildMode:          true,
@@ -1183,9 +1264,9 @@ func parseAntigravityStream(st *streamState) error {
 			if len(rec.ToolCalls) > 0 || needsFullTools {
 				step := &agyToolStep{
 					StepIndex:          rec.StepIndex,
-					ToolCalls:          rec.ToolCalls,
+					ToolCalls:          trimAntigravityToolCalls(rec.ToolCalls),
 					NeedsFullToolCalls: needsFullTools,
-					CWD:                st.meta.WorkspacePath,
+					CWD:                cmp.Or(st.currentCWD, st.meta.WorkspacePath),
 				}
 				activeToolStep = step
 				if open != nil {
@@ -1245,14 +1326,11 @@ func parseAntigravityStream(st *streamState) error {
 		if open.BestAnswer != nil && open.TerminalAtEOF && !open.HasInProgress && !st.partialTail {
 			queueOpen(false)
 		} else {
+			// Hold back in-flight open turn for cursor replay; do not spill its
+			// partial candidates into TrailingReadCandidates (prevents cross-turn
+			// duplication when the cursor resumes from open.StartOff).
 			st.hasOpenTurn = true
 			st.openTurnStartOffset = open.StartOff
-			if len(open.ToolSteps) > 0 {
-				batches = append(batches, agyStepBatch{
-					pendingIdx: -1,
-					steps:      open.ToolSteps,
-				})
-			}
 		}
 	}
 
@@ -1314,6 +1392,7 @@ func parseAntigravityStream(st *streamState) error {
 func resolveAntigravityReadCandidates(st *streamState, pending []agyPendingTurn, batches []agyStepBatch) {
 	for _, batch := range batches {
 		isTrailing := batch.pendingIdx < 0 || batch.pendingIdx >= len(pending)
+		seenError := false
 		addCandidate := func(cand RawReadCandidate) {
 			if isTrailing {
 				st.appendTrailingReadCandidates([]RawReadCandidate{cand})
@@ -1330,8 +1409,14 @@ func resolveAntigravityReadCandidates(st *streamState, pending []agyPendingTurn,
 
 			if m == 0 {
 				if anyErr {
-					st.seenError = true
+					seenError = true
 				}
+				continue
+			}
+
+			// Without any completed GENERIC outcome records (k == 0), never treat
+			// cancelled or unexecuted tool calls as completed successful reads.
+			if k == 0 {
 				continue
 			}
 
@@ -1341,11 +1426,11 @@ func resolveAntigravityReadCandidates(st *streamState, pending []agyPendingTurn,
 						continue
 					}
 					if step.Outcomes[i].IsError {
-						st.seenError = true
+						seenError = true
 						continue
 					}
 					decoded := decodeAntigravityToolArgs(tc.Args)
-					if cand, ok := extractRawReadCandidate(tc.Name, decoded, fallbackCWD, st.seenError); ok {
+					if cand, ok := extractRawReadCandidate(tc.Name, decoded, fallbackCWD, seenError); ok {
 						addCandidate(cand)
 					}
 				}
@@ -1354,24 +1439,18 @@ func resolveAntigravityReadCandidates(st *streamState, pending []agyPendingTurn,
 
 			// Mismatched ToolCalls vs GENERIC outcomes count.
 			if anyErr {
-				// Conservatively skip all candidates in this step and mark session error.
-				st.seenError = true
+				// Conservatively skip all candidates in this step and mark turn error.
+				seenError = true
 				continue
 			}
-			limit := m
-			if k > 0 {
-				limit = min(k, m)
-			} else if isTrailing {
-				// Unclosed trailing step with zero GENERIC records has no completed tool outcomes.
-				continue
-			}
+			limit := min(k, m)
 			for i := range limit {
 				tc := step.ToolCalls[i]
 				if isSelfCaptureTool(tc.Name) {
 					continue
 				}
 				decoded := decodeAntigravityToolArgs(tc.Args)
-				if cand, ok := extractRawReadCandidate(tc.Name, decoded, fallbackCWD, st.seenError); ok {
+				if cand, ok := extractRawReadCandidate(tc.Name, decoded, fallbackCWD, seenError); ok {
 					addCandidate(cand)
 				}
 			}
@@ -1479,7 +1558,7 @@ func untruncateAntigravityPendingTurns(ctx context.Context, src SourceFile, maxL
 				if json.Unmarshal(line.raw, &rec) == nil {
 					foundFull[idx] = rec
 					if needTools {
-						foundToolCalls[idx] = rec.ToolCalls
+						foundToolCalls[idx] = trimAntigravityToolCalls(rec.ToolCalls)
 					}
 				}
 			}
@@ -1489,7 +1568,7 @@ func untruncateAntigravityPendingTurns(ctx context.Context, src SourceFile, maxL
 		if _, exists := foundToolCalls[idx]; !exists {
 			var tcRec agyToolCallsOnlyRecord
 			if json.Unmarshal(line.raw, &tcRec) == nil {
-				foundToolCalls[idx] = tcRec.ToolCalls
+				foundToolCalls[idx] = trimAntigravityToolCalls(tcRec.ToolCalls)
 			}
 		}
 	}

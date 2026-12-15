@@ -130,6 +130,7 @@ type claudeOpenTurn struct {
 	AnswerAfterLastTool  bool
 	StreamingStopPending bool
 	Interrupted          bool
+	SeenError            bool
 	PendingCalls         map[string]pendingToolCall
 	ToolSummaries        []ToolCallSummary
 	Traces               []ParsedToolTrace
@@ -148,7 +149,7 @@ func parseClaudeStream(st *streamState) error {
 
 	var (
 		open       *claudeOpenTurn
-		currentCWD = st.meta.WorkspacePath
+		currentCWD = cmp.Or(st.currentCWD, st.meta.WorkspacePath)
 	)
 
 	commitOpen := func() error {
@@ -156,6 +157,7 @@ func parseClaudeStream(st *streamState) error {
 			return nil
 		}
 		defer func() { open = nil }()
+		st.committedCWD = cmp.Or(currentCWD, st.meta.WorkspacePath)
 		if open.Interrupted || open.Question == "" || open.Answer == "" {
 			st.appendTrailingReadCandidates(open.ReadCandidates)
 			return st.emitTraces(open.Traces)
@@ -214,6 +216,10 @@ func parseClaudeStream(st *streamState) error {
 		lineCWD := cleanAbsPath(stringField(rec, "cwd"))
 		if lineCWD != "" {
 			currentCWD = lineCWD
+			st.currentCWD = lineCWD
+			if open == nil {
+				st.committedCWD = lineCWD
+			}
 			if st.meta.WorkspacePath == "" {
 				st.meta.WorkspacePath = lineCWD
 			}
@@ -313,6 +319,7 @@ func parseClaudeStream(st *streamState) error {
 		}
 
 		userUUID := stringField(rec, "uuid")
+		st.openTurnPreCWD = cmp.Or(currentCWD, st.meta.WorkspacePath)
 		open = &claudeOpenTurn{
 			StartOff:     line.startOff,
 			UserUUID:     userUUID,
@@ -335,7 +342,7 @@ func parseClaudeStream(st *streamState) error {
 				return err
 			}
 		} else {
-			st.appendTrailingReadCandidates(open.ReadCandidates)
+			// Hold back in-flight open turn for cursor replay; do not spill into TrailingReadCandidates.
 			st.hasOpenTurn = true
 			st.openTurnStartOffset = open.StartOff
 		}
@@ -415,9 +422,9 @@ func consumeClaudeToolResults(st *streamState, content any, stamp string, endOff
 			EventAt:       cmp.Or(stamp, call.EventAt),
 			EndByteOffset: endOff,
 		})
-		if status == ToolStatusError {
-			st.seenError = true
-		} else if cand, ok := extractRawReadCandidate(call.Name, call.Params, cmp.Or(call.CWD, fallbackCWD), st.seenError); ok {
+		if isToolCallErrorForReadCandidate(call.Name, status, resVal) {
+			open.SeenError = true
+		} else if cand, ok := extractRawReadCandidate(call.Name, call.Params, cmp.Or(call.CWD, fallbackCWD), open.SeenError); ok {
 			open.ReadCandidates = appendRawReadCandidate(open.ReadCandidates, cand)
 		}
 	}

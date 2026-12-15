@@ -29,7 +29,7 @@ type jsonObject = map[string]any
 
 const (
 	interruptedMarker     = "[Request interrupted by user"
-	maxTurnReadCandidates = 128
+	maxTurnReadCandidates = 512
 )
 
 var (
@@ -108,6 +108,7 @@ func ParseFileStream(ctx context.Context, src SourceFile, opts ParseOptions, cb 
 		baseTurnIndex int
 		prevLastMsgID string
 		prevLastEvent string
+		prevCWD       string
 		resetFromZero bool
 	)
 	if cur := opts.Cursor; cur != nil {
@@ -131,6 +132,7 @@ func ParseFileStream(ctx context.Context, src SourceFile, opts ParseOptions, cb 
 			baseTurnIndex = max(0, cur.NextTurnIndex)
 			prevLastMsgID = cur.LastMessageID
 			prevLastEvent = cur.LastEventAt
+			prevCWD = cleanAbsPath(cur.CurrentCWD)
 		} else if cur.ResumeByteOffset > 0 || cur.FileSize > 0 || cur.HeadFingerprint != "" {
 			resetFromZero = true
 		}
@@ -157,6 +159,8 @@ func ParseFileStream(ctx context.Context, src SourceFile, opts ParseOptions, cb 
 		nextTurnIndex:   baseTurnIndex,
 		lastMessageID:   prevLastMsgID,
 		lastEventAt:     prevLastEvent,
+		currentCWD:      prevCWD,
+		committedCWD:    prevCWD,
 		diagnostics:     ParseDiagnostics{ResetFromZero: resetFromZero},
 	}
 
@@ -182,8 +186,10 @@ func ParseFileStream(ctx context.Context, src SourceFile, opts ParseOptions, cb 
 
 	safeResume := st.committedOffset
 	hasOpen := st.hasOpenTurn || st.partialTail
+	cursorCWD := cmp.Or(st.currentCWD, st.committedCWD, st.meta.WorkspacePath)
 	if st.hasOpenTurn && st.openTurnStartOffset >= resumeOffset && st.openTurnStartOffset <= st.committedOffset {
 		safeResume = st.openTurnStartOffset
+		cursorCWD = cmp.Or(st.openTurnPreCWD, st.committedCWD, st.meta.WorkspacePath)
 	}
 	if safeResume < 0 {
 		safeResume = 0
@@ -219,6 +225,7 @@ func ParseFileStream(ctx context.Context, src SourceFile, opts ParseOptions, cb 
 			NextTurnIndex:       st.nextTurnIndex,
 			LastMessageID:       st.lastMessageID,
 			LastEventAt:         cmp.Or(st.lastEventAt, st.meta.LastEventAt),
+			CurrentCWD:          cursorCWD,
 			HasOpenTurn:         hasOpen,
 		},
 		Diagnostics: st.diagnostics,
@@ -236,6 +243,7 @@ type streamState struct {
 	resumeOffset        int64
 	committedOffset     int64
 	openTurnStartOffset int64
+	openTurnPreCWD      string
 	hasOpenTurn         bool
 	partialTail         bool
 	meta                ParsedSessionMeta
@@ -244,7 +252,8 @@ type streamState struct {
 	nextTraceIndex      int
 	lastMessageID       string
 	lastEventAt         string
-	seenError           bool
+	currentCWD          string
+	committedCWD        string
 	diagnostics         ParseDiagnostics
 }
 
@@ -252,14 +261,21 @@ func (st *streamState) initMeta(sessionID, parentID, role, workspace, title, sta
 	if strings.EqualFold(parentID, sessionID) {
 		parentID, role = "", ""
 	}
+	resolvedWS := cmp.Or(cleanAbsPath(workspace), cleanAbsPath(st.src.WorkspacePath), st.currentCWD)
 	st.meta = ParsedSessionMeta{
 		AgentKind:       st.src.AgentKind,
 		SessionID:       cmp.Or(strings.TrimSpace(sessionID), strings.TrimSpace(st.src.SessionIDHint), stemSessionID(st.src.SourcePath)),
 		ParentSessionID: cmp.Or(strings.TrimSpace(parentID), strings.TrimSpace(st.src.ParentSessionIDHint)),
 		SubagentRole:    cmp.Or(strings.TrimSpace(role), strings.TrimSpace(st.src.SubagentRoleHint)),
-		WorkspacePath:   cmp.Or(cleanAbsPath(workspace), cleanAbsPath(st.src.WorkspacePath)),
+		WorkspacePath:   resolvedWS,
 		HostTitle:       cmp.Or(strings.TrimSpace(title), strings.TrimSpace(st.src.TitleHint)),
 		StartedAt:       normalizeTimestamp(cmp.Or(startedAt, st.src.StartedAtHint)),
+	}
+	if st.currentCWD == "" {
+		st.currentCWD = resolvedWS
+	}
+	if st.committedCWD == "" {
+		st.committedCWD = st.currentCWD
 	}
 	if strings.EqualFold(st.meta.ParentSessionID, st.meta.SessionID) {
 		st.meta.ParentSessionID = ""
@@ -839,7 +855,7 @@ func isSelfCaptureTool(name string) bool {
 
 func isShellToolName(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "bash", "shell", "exec_command", "run_command", "terminal":
+	case "bash", "shell", "shell_command", "exec_command", "run_command", "terminal", "commandexecution":
 		return true
 	default:
 		return false
@@ -895,7 +911,7 @@ func classifyToolResultStatus(hostKind, toolName string, params map[string]any, 
 			return ToolStatusSuccess, ""
 		}
 	}
-	if hostKind == agents.HostCodex && isShellToolName(toolName) {
+	if (hostKind == agents.HostCodex || hostKind == agents.HostTraeX) && isShellToolName(toolName) {
 		return ToolStatusUnknown, ""
 	}
 	return ToolStatusSuccess, ""
@@ -913,6 +929,16 @@ func extractErrorField(v any) string {
 }
 
 func parseStructuredExitCode(obj jsonObject) (int, bool) {
+	if code, ok := parseExitCodeField(obj); ok {
+		return code, true
+	}
+	if meta, ok := obj["metadata"].(jsonObject); ok {
+		return parseExitCodeField(meta)
+	}
+	return 0, false
+}
+
+func parseExitCodeField(obj jsonObject) (int, bool) {
 	for _, key := range []string{"exit_code", "exitCode"} {
 		switch v := obj[key].(type) {
 		case float64:
@@ -943,15 +969,22 @@ func isBenignExitOneCommand(params map[string]any) bool {
 }
 
 func (st *streamState) appendTrailingReadCandidates(cands []RawReadCandidate) {
-	for _, cand := range cands {
-		if len(st.meta.TrailingReadCandidates) >= maxTurnReadCandidates {
-			return
-		}
-		st.meta.TrailingReadCandidates = append(st.meta.TrailingReadCandidates, cand)
-	}
+	st.meta.TrailingReadCandidates = appendTrailingCandidatesBounded(st.meta.TrailingReadCandidates, cands)
+}
+
+func sameReadCandidateKey(a, b RawReadCandidate) bool {
+	return a.ToolName == b.ToolName &&
+		a.Command == b.Command &&
+		a.CWD == b.CWD &&
+		slices.Equal(a.PathArgs, b.PathArgs)
 }
 
 func appendRawReadCandidate(dst []RawReadCandidate, cand RawReadCandidate) []RawReadCandidate {
+	for _, existing := range dst {
+		if sameReadCandidateKey(existing, cand) {
+			return dst
+		}
+	}
 	if len(dst) >= maxTurnReadCandidates {
 		return dst
 	}
@@ -960,10 +993,7 @@ func appendRawReadCandidate(dst []RawReadCandidate, cand RawReadCandidate) []Raw
 
 func appendTrailingCandidatesBounded(dst []RawReadCandidate, cands []RawReadCandidate) []RawReadCandidate {
 	for _, cand := range cands {
-		if len(dst) >= maxTurnReadCandidates {
-			return dst
-		}
-		dst = append(dst, cand)
+		dst = appendRawReadCandidate(dst, cand)
 	}
 	return dst
 }
@@ -995,6 +1025,15 @@ var (
 		"commandline",
 		"input",
 	}
+	rawCandidateExecCommandKeys = []string{
+		"command",
+		"cmd",
+		"command_line",
+		"commandline",
+		"code",
+		"script",
+		"input",
+	}
 	rawCandidateCWDKeys = []string{
 		"cwd",
 		"workdir",
@@ -1005,9 +1044,42 @@ var (
 	}
 )
 
+func isExcludedNonReadTool(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(lower, "mcp__"); ok {
+		if _, tool, found := strings.Cut(rest, "__"); found && tool != "" {
+			lower = tool
+		}
+	}
+	if idx := strings.LastIndexAny(lower, ".:/"); idx >= 0 && idx+1 < len(lower) {
+		lower = lower[idx+1:]
+	}
+	switch lower {
+	case "edit", "edit_file", "multi_edit", "multiedit",
+		"write", "write_file", "write_to_file",
+		"replace_file_content", "multi_replace_file_content",
+		"filechange", "apply_patch", "delete_file",
+		"grep", "grep_search", "glob", "find_by_name", "list_dir":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRelevantCandidateArgKey(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	return slices.Contains(rawCandidatePathKeys, lk) ||
+		slices.Contains(rawCandidatePathSliceKeys, lk) ||
+		slices.Contains(rawCandidateExecCommandKeys, lk) ||
+		slices.Contains(rawCandidateCWDKeys, lk)
+}
+
 func extractRawReadCandidate(toolName string, params map[string]any, fallbackCWD string, afterError bool) (RawReadCandidate, bool) {
 	toolName = strings.TrimSpace(toolName)
-	if toolName == "" || isSelfCaptureTool(toolName) || len(params) == 0 {
+	if toolName == "" || isSelfCaptureTool(toolName) || isExcludedNonReadTool(toolName) || len(params) == 0 {
 		return RawReadCandidate{}, false
 	}
 
@@ -1051,8 +1123,12 @@ func extractRawReadCandidate(toolName string, params map[string]any, fallbackCWD
 		}
 	}
 
+	cmdKeys := rawCandidateCommandKeys
+	if strings.EqualFold(toolName, "exec") {
+		cmdKeys = rawCandidateExecCommandKeys
+	}
 	var command string
-	for _, key := range rawCandidateCommandKeys {
+	for _, key := range cmdKeys {
 		val, exists := lower[key]
 		if !exists || val == nil {
 			continue
@@ -1064,12 +1140,14 @@ func extractRawReadCandidate(toolName string, params map[string]any, fallbackCWD
 			}
 			continue
 		}
-		if key == "input" {
+		if key == "input" || key == "code" || key == "script" {
 			continue
 		}
 		if parts := stringSliceValue(val); len(parts) > 0 {
-			command = strings.Join(parts, " ")
-			break
+			if formatted := formatCommandFromArgv(parts); formatted != "" {
+				command = formatted
+				break
+			}
 		}
 	}
 
@@ -1094,6 +1172,30 @@ func extractRawReadCandidate(toolName string, params map[string]any, fallbackCWD
 		CWD:        cmp.Or(paramCWD, cleanAbsPath(fallbackCWD)),
 		AfterError: afterError,
 	}, true
+}
+
+func formatCommandFromArgv(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	if len(parts) == 3 {
+		base := path.Base(parts[0])
+		if (base == "sh" || base == "bash" || base == "zsh") && (parts[1] == "-c" || parts[1] == "-lc") {
+			return strings.TrimSpace(parts[2])
+		}
+	}
+	formatted := make([]string, 0, len(parts))
+	for _, arg := range parts {
+		if !strings.ContainsAny(arg, " \t\n\r'\"") {
+			formatted = append(formatted, arg)
+			continue
+		}
+		if strings.ContainsAny(arg, "'\x00\n\r") {
+			return ""
+		}
+		formatted = append(formatted, "'"+arg+"'")
+	}
+	return strings.Join(formatted, " ")
 }
 
 func stringSliceValue(raw any) []string {
@@ -1121,29 +1223,92 @@ func stringSliceValue(raw any) []string {
 	}
 }
 
-func isPlainTextToolError(result any) bool {
+func isToolCallErrorForReadCandidate(toolName, status string, result any) bool {
+	if status == ToolStatusError {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(toolName), "exec") {
+		return isExecResultError(result)
+	}
+	if status == ToolStatusSuccess {
+		// Never sniff body text when structured status already confirmed success
+		// or when a non-shell read tool returned without a host error flag.
+		return false
+	}
+	// status == ToolStatusUnknown (e.g., Codex/TraeX plain-text shell output).
+	if isShellToolName(toolName) {
+		return isShellPlainTextError(result)
+	}
+	return false
+}
+
+func isExecResultError(result any) bool {
 	switch v := result.(type) {
 	case string:
-		return isExplicitErrorText(v)
-	case jsonObject:
-		if s, ok := v["output"].(string); ok {
-			return isExplicitErrorText(s)
+		trimmed := strings.TrimSpace(v)
+		if strings.HasPrefix(strings.ToLower(trimmed), "script failed") {
+			return true
+		}
+		return isShellPlainTextError(trimmed)
+	case []any:
+		for _, item := range v {
+			var txt string
+			switch b := item.(type) {
+			case string:
+				txt = b
+			case jsonObject:
+				txt, _ = b["text"].(string)
+			}
+			trimmed := strings.TrimSpace(txt)
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(trimmed), "script failed") {
+				return true
+			}
+			if strings.HasPrefix(trimmed, "{") {
+				if obj, ok := decodeJSONLine([]byte(trimmed)); ok {
+					if obj["is_error"] == true || obj["isError"] == true {
+						return true
+					}
+					st := strings.ToLower(stringField(obj, "status"))
+					if st == "error" || st == "failed" || st == "rejected" {
+						return true
+					}
+					if code, hasCode := parseStructuredExitCode(obj); hasCode && code != 0 {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
 }
 
-func isExplicitErrorText(content string) bool {
-	trimmed := strings.TrimSpace(content)
+func isShellPlainTextError(result any) bool {
+	var text string
+	switch v := result.(type) {
+	case string:
+		text = v
+	case jsonObject:
+		if _, hasCode := parseStructuredExitCode(v); hasCode {
+			return false
+		}
+		if v["is_error"] == false || v["isError"] == false {
+			return false
+		}
+		s, _ := v["output"].(string)
+		text = s
+	default:
+		return false
+	}
+	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return false
 	}
-	if strings.HasPrefix(trimmed, "Error:") || strings.HasPrefix(trimmed, "ERROR:") {
-		return true
-	}
 	linesChecked := 0
 	for line := range strings.SplitSeq(trimmed, "\n") {
-		if linesChecked >= 4 {
+		if linesChecked >= 12 {
 			break
 		}
 		cur := strings.TrimSpace(line)
@@ -1152,20 +1317,73 @@ func isExplicitErrorText(content string) bool {
 		}
 		linesChecked++
 		lower := strings.ToLower(cur)
-		for _, prefix := range []string{
-			"command exited with code ",
-			"process exited with code ",
-			"exit code: ",
-			"exit status ",
-		} {
-			if rest, ok := strings.CutPrefix(lower, prefix); ok {
-				if code, parsed := parseLeadingInt(rest); parsed {
-					return code != 0
-				}
-			}
+		if lower == "output:" || lower == "command output:" ||
+			strings.HasPrefix(lower, "showing lines ") ||
+			strings.HasPrefix(lower, "partial read (") {
+			break
+		}
+		if code, matched := matchExitCodeHeaderLine(lower); matched {
+			return code != 0
+		}
+	}
+	// Check trailing non-empty line for hosts (e.g. TraeX Bash) that append "Exit code <N>" at the end.
+	lastLine := lastNonEmptyLine(trimmed)
+	if lastLine != "" {
+		if code, matched := matchExactExitCodeTrailer(strings.ToLower(lastLine)); matched {
+			return code != 0
 		}
 	}
 	return false
+}
+
+func matchExitCodeHeaderLine(lower string) (int, bool) {
+	for _, prefix := range []string{
+		"command exited with code ",
+		"process exited with code ",
+		"exit code: ",
+		"exit status ",
+	} {
+		if rest, ok := strings.CutPrefix(lower, prefix); ok {
+			if code, parsed := parseLeadingInt(rest); parsed {
+				return code, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func matchExactExitCodeTrailer(lower string) (int, bool) {
+	for _, prefix := range []string{
+		"exit code: ",
+		"exit code ",
+		"command exited with code ",
+		"process exited with code ",
+		"exit status ",
+	} {
+		if rest, ok := strings.CutPrefix(lower, prefix); ok {
+			rest = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "."))
+			if n, err := strconv.Atoi(rest); err == nil {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func lastNonEmptyLine(s string) string {
+	idx := len(s)
+	for idx > 0 {
+		nl := strings.LastIndexByte(s[:idx], '\n')
+		line := strings.TrimSpace(s[nl+1 : idx])
+		if line != "" {
+			return line
+		}
+		if nl < 0 {
+			break
+		}
+		idx = nl
+	}
+	return ""
 }
 
 func parseLeadingInt(s string) (int, bool) {

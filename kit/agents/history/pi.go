@@ -80,6 +80,7 @@ type piOpenTurn struct {
 	AnswerEndOff        int64
 	AnswerAfterLastTool bool
 	Interrupted         bool
+	SeenError           bool
 	PendingCalls        map[string]pendingToolCall
 	ToolSummaries       []ToolCallSummary
 	Traces              []ParsedToolTrace
@@ -209,6 +210,7 @@ func parsePiStream(st *streamState) error {
 					open = nil
 				}
 			}
+			st.openTurnPreCWD = cmp.Or(st.currentCWD, st.meta.WorkspacePath)
 			open = &piOpenTurn{
 				StartOff:     line.startOff,
 				EntryID:      entryID,
@@ -302,9 +304,9 @@ func parsePiStream(st *streamState) error {
 				EventAt:       callStamp,
 				EndByteOffset: line.endOff,
 			})
-			if status == ToolStatusError {
-				st.seenError = true
-			} else if cand, ok := extractRawReadCandidate(toolName, params, st.meta.WorkspacePath, st.seenError); ok {
+			if isToolCallErrorForReadCandidate(toolName, status, resVal) {
+				open.SeenError = true
+			} else if cand, ok := extractRawReadCandidate(toolName, params, st.meta.WorkspacePath, open.SeenError); ok {
 				open.ReadCandidates = appendRawReadCandidate(open.ReadCandidates, cand)
 			}
 		}
@@ -323,7 +325,7 @@ func parsePiStream(st *streamState) error {
 				return err
 			}
 		} else {
-			st.appendTrailingReadCandidates(open.ReadCandidates)
+			// Hold back in-flight open turn for cursor replay; do not spill into TrailingReadCandidates.
 			st.hasOpenTurn = true
 			st.openTurnStartOffset = open.StartOff
 		}

@@ -107,6 +107,7 @@ type ImportCursor struct {
 	NextTurnIndex       int       `json:"next_turn_index"`
 	LastMessageID       string    `json:"last_message_id,omitempty"`
 	LastEventAt         string    `json:"last_event_at,omitempty"`
+	CurrentCWD          string    `json:"current_cwd,omitempty"`
 	HasOpenTurn         bool      `json:"has_open_turn,omitempty"`
 }
 
@@ -151,8 +152,12 @@ type ParsedSessionMeta struct {
 	SubagentRole           string             `json:"subagent_role,omitempty"`
 	WorkspacePath          string             `json:"workspace_path,omitempty"`
 	HostTitle              string             `json:"host_title,omitempty"`
-	StartedAt              string             `json:"started_at,omitempty"`
-	LastEventAt            string             `json:"last_event_at,omitempty"`
+	StartedAt       string `json:"started_at,omitempty"`
+	LastEventAt     string `json:"last_event_at,omitempty"`
+	// TrailingReadCandidates holds completed non-error read candidates from
+	// explicitly interrupted/aborted turns or orphan tool calls outside closed
+	// turns. Because cb.OnMeta may fire before EOF, callers should read this
+	// slice from ParseResult.Meta returned by ParseFileStream.
 	TrailingReadCandidates []RawReadCandidate `json:"trailing_read_candidates,omitempty"`
 }
 

@@ -447,7 +447,6 @@ func parseCodexSQLiteThread(
 		lastMessageID  string
 		lastEventAt    string
 		hasOpenTurn    bool
-		seenError      bool
 		diag           ParseDiagnostics
 	)
 	emitMeta := func() error {
@@ -476,6 +475,7 @@ func parseCodexSQLiteThread(
 			return ParseResult{}, err
 		}
 		diag.LinesRead++
+		seenError := false
 		if !strings.EqualFold(turn.Status, "completed") {
 			hasOpenTurn = true
 			for _, it := range itemsByTurn[turn.TurnID] {
@@ -492,10 +492,10 @@ func parseCodexSQLiteThread(
 				switch itemType {
 				case "commandexecution", "filechange", "mcptoolcall", "dynamictoolcall", "collabagenttoolcall":
 					tr, _, ok := parseSQLiteCodexToolItem(kind, itemType, it, obj)
-					if !ok {
+					if !ok || !isSQLiteToolItemCompleted(obj, tr) {
 						continue
 					}
-					if tr.Status == ToolStatusError || isPlainTextToolError(tr.Result) {
+					if isToolCallErrorForReadCandidate(tr.ToolName, tr.Status, tr.Result) {
 						seenError = true
 						continue
 					}
@@ -566,7 +566,10 @@ func parseCodexSQLiteThread(
 				if ok {
 					toolSummaries = append(toolSummaries, summary)
 					traces = append(traces, tr)
-					if tr.Status == ToolStatusError || isPlainTextToolError(tr.Result) {
+					if !isSQLiteToolItemCompleted(obj, tr) {
+						continue
+					}
+					if isToolCallErrorForReadCandidate(tr.ToolName, tr.Status, tr.Result) {
 						seenError = true
 					} else if cand, ok := extractRawReadCandidate(tr.ToolName, tr.Params, meta.WorkspacePath, seenError); ok {
 						readCandidates = appendRawReadCandidate(readCandidates, cand)
@@ -687,6 +690,20 @@ func extractSQLiteAgentMessageText(obj jsonObject) string {
 		return "[Payload encrypted by Codex host]"
 	}
 	return ""
+}
+
+func isSQLiteToolItemCompleted(obj jsonObject, tr ParsedToolTrace) bool {
+	rawStatus := strings.ToLower(strings.TrimSpace(stringField(obj, "status")))
+	switch rawStatus {
+	case "inprogress", "in_progress", "pending", "running", "queued":
+		return false
+	case "completed", "succeeded", "success", "ok", "failed", "error", "declined":
+		return true
+	case "":
+		return tr.Result != nil || tr.Status == ToolStatusError
+	default:
+		return tr.Result != nil || tr.Status == ToolStatusError
+	}
 }
 
 func parseSQLiteCodexToolItem(agentKind AgentKind, lowerType string, it sqliteItemRow, obj jsonObject) (ParsedToolTrace, ToolCallSummary, bool) {
