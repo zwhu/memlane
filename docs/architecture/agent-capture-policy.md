@@ -174,3 +174,12 @@ Go Hook 跳过 Memlane、Cognee 的自录工具。网关在身份、项目、权
 | 既有记录需要重新标注 | 根据已核实的项目、主体、会话、轮次和原文指纹回填 | 不同主体、混合会话、已清除原文、已发生的提炼 |
 
 新规则随附宿主版本、实际输入、应命中与应保留普通问答的对照样本。未知宿主和未知格式沿用现有采集策略。权限、幂等、持久化与队列仍由统一网关和业务库处理。
+
+## 轮次直读文件足迹（`read_paths` · Model-B）
+
+成功执行的文件读取调用（原生直读工具与无重定向/复合符的字面量只读 Shell 命令 `cat`/`nl`/`head`/`tail`/`bat`/`sed -n`）属于低信号轨迹，**不插入独立 `capture_trace` 行**，改为在网关 `turnReadTracker` 中按 `(agentID, sessionID, datasetID)`（及可选 `turn_id` 子槽）暂存，并于该轮 `capture_qa` 落盘或去重命中时原子并入 `messages.meta_json`：
+
+- **准入边界**：`read_paths` 仅受项目自动采集开关与主体采集权限（`p.AutoCapture == 1 && acl.CanCapture`）门控，**不受 `tool_evidence`（工具轨迹参与提炼）开关影响**；关闭自动采集时零记录、零落盘。
+- **仓内规范化与敏感路径剔除**：裸相对路径须经可信绝对 `cwd` 锚定，统一经 `domain.ProjectRelativeReadPath` 解析软链与 Git Worktree 主仓映射并校验位于当前项目别名内；同时经 `hooks.IsSensitiveCapturePath` 剔除凭据、私钥及 `.aws/`/`.ssh/`/`.kube/`/`.gnupg/` 等敏感路径。
+- **确定键与 64 条上限**：在 `messages.meta_json` 持久化 `read_paths`（本轮去重直读路径，上限 `64`）、`post_error_read_paths`（同轮遇失败调用后首次读取的路径）、`subagent_read_paths`（0-QA/0-Trace 子会话尾随读取并入父会话）与 `read_paths_truncated`（超出 64 条的溢出计数）。`/session-end` 尾随读取零新行并入本会话最新可用 `capture_qa`（或 0-QA 子会话最新 `capture_trace`/父会话 `capture_qa`），冲突/墓碑/隐私阻断终态立即清空当前槽以防串轮；`EraseCaptureArchive` 同步 `json_remove` 上述 4 键。
+- **索引与触达查询**：新增路径经 `engine.AppendQASearchPhrasesTx` 增量并入既有 QA `search_chunks` 短语列（不覆盖正文与既有 `trace` 短语），`GET /api/projects/{id}/doc-reads` 与 `GET /api/raw-records?read_path=` 基于此单一事实源聚合文档触达并通过单调代次缓存实时失效。

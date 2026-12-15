@@ -32,15 +32,19 @@ type Session struct {
 	NestingDepth    int    `json:"nesting_depth,omitempty"`
 }
 type QA struct {
-	AuxiliaryKind      string `json:"auxiliary_kind,omitempty"`
-	ManualExtractState string `json:"manual_extract_state,omitempty"`
-	ArchiveID          string `json:"archive_id,omitempty"`
-	EntryID            string `json:"entry_id,omitempty"`
-	ID                 string `json:"qa_id"`
-	Question           string `json:"question"`
-	Answer             string `json:"answer"`
-	QuestionTruncated  bool   `json:"question_truncated"`
-	AnswerTruncated    bool   `json:"answer_truncated"`
+	AuxiliaryKind      string   `json:"auxiliary_kind,omitempty"`
+	ManualExtractState string   `json:"manual_extract_state,omitempty"`
+	ArchiveID          string   `json:"archive_id,omitempty"`
+	EntryID            string   `json:"entry_id,omitempty"`
+	ID                 string   `json:"qa_id"`
+	Question           string   `json:"question"`
+	Answer             string   `json:"answer"`
+	QuestionTruncated  bool     `json:"question_truncated"`
+	AnswerTruncated    bool     `json:"answer_truncated"`
+	ReadPaths          []string `json:"read_paths,omitempty"`
+	PostErrorReadPaths []string `json:"post_error_read_paths,omitempty"`
+	SubagentReadPaths  []string `json:"subagent_read_paths,omitempty"`
+	ReadPathsTruncated int      `json:"read_paths_truncated,omitempty"`
 }
 type Trace struct {
 	ArchiveID string          `json:"archive_id,omitempty"`

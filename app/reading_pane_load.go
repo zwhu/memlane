@@ -32,7 +32,7 @@ func (a *App) load(s *pane) {
 	refreshing := s.Loaded
 	s.Loading, s.Error = true, ""
 	p, ok := a.current()
-	page, kind, offset, q := a.page, a.kind, s.Offset, s.Query
+	page, kind, offset, q, readPath := a.page, a.kind, s.Offset, s.Query, s.ReadPathFilter
 	rawFeed, category, commonPageIdx := page == "知识" && isRawRecordKind(kind) && q == "", a.commonCategoryFilter(), s.CommonPageIndex
 	var commonOpts api.KnowledgePageOptions
 	if commonPageIdx >= 0 && commonPageIdx < len(s.CommonNav) {
@@ -94,7 +94,7 @@ func (a *App) load(s *pane) {
 			}
 			usedV2Raw = true
 			var resp api.RawRecordsPage
-			if resp, err = control.rawPage(ctx, p.ID, kind, ""); err == nil {
+			if resp, err = control.rawPage(ctx, p.ID, kind, "", readPath); err == nil {
 				rows, err = rawRecordsToItems(p.Dataset, resp)
 				more, rawCacheReady, v2RawNextCursor = resp.HasMore, true, resp.NextCursor
 			}
@@ -227,11 +227,11 @@ func (a *App) appendRawRecords(s *pane) {
 		return
 	}
 	s.RawAppending = true
-	fence, cursor, kind := a.captureLoadFence(s), s.RawNextCursor, a.kind
+	fence, cursor, kind, readPath := a.captureLoadFence(s), s.RawNextCursor, a.kind, s.ReadPathFilter
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		resp, err := control.rawPage(ctx, p.ID, kind, cursor)
+		resp, err := control.rawPage(ctx, p.ID, kind, cursor, readPath)
 		var mapped []Item
 		if err == nil {
 			mapped, err = rawRecordsToItems(p.Dataset, resp)

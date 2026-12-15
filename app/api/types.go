@@ -318,8 +318,26 @@ type RawItem struct {
 }
 
 type RawRecordsOptions struct {
-	ProjectID, Kind, UserID, AgentID, Cursor, Direction, AnchorDocID string
-	Limit                                                            int
+	ProjectID, Kind, UserID, AgentID, Cursor, Direction, AnchorDocID, ReadPath string
+	Limit                                                                      int
+}
+
+type ProjectDocReadItem struct {
+	Path                     string `json:"path"`
+	RootSessionCount         int    `json:"root_session_count"`
+	TopLevelSessionCount     int    `json:"top_level_session_count"`
+	SubagentSessionCount     int    `json:"subagent_session_count"`
+	EarlyTurnCount           int    `json:"early_turn_count"`
+	LateOrPostErrorTurnCount int    `json:"late_or_post_error_turn_count"`
+	LastReadAt               string `json:"last_read_at,omitempty"`
+	ExistsOnDisk             bool   `json:"exists_on_disk"`
+}
+
+type ProjectDocReadsResponse struct {
+	ProjectID     string               `json:"project_id"`
+	DatasetID     string               `json:"dataset_id"`
+	DiskTruncated bool                 `json:"disk_truncated"`
+	Items         []ProjectDocReadItem `json:"items"`
 }
 
 type RawRecordsPage struct {

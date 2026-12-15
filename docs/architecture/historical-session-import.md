@@ -142,6 +142,7 @@ flowchart TD
 
 - **跨宿主通用纯媒体提问归一**：仅含图片或附件而无文本的提问统一按 `core/hooks` 规范生成 `[图片]`、`[图片 ×N]`、`[附件]`、`[附件 ×N]` 占位文本，保证会话标题提取与全文索引行为一致。
 - **工具轨迹解析对齐**：当开启工具轨迹解析（`IncludeToolTraces`）时，工具轨迹统一映射为 `MessageID = "tool:" + CallID`，结果状态按宿主明确错误、结构化退出码与高信号规则归一为 `"success"` | `"error"` | `"unknown"`。
+- **零业务 `RawReadCandidates` 提取（解耦 `IncludeToolTraces`）**：五类宿主流式解析器在单趟扫描中独立收集每轮及尾随/中断未闭合成功工具调用的 `RawReadCandidates` / `TrailingReadCandidates`（保留轮内报错前后 `AfterError` 时序与三级 `CWD` 回退；Antigravity 对双重引号参数解包并对 `truncated_fields` 含 `tool_calls` 的中间步按 `step_index` 窄解 `transcript_full.jsonl`），再由 `core/gateway/tracepolicy` 与 `core/domain.ProjectRelativeReadPath` 统一过滤为仓内相对路径。
 
 ### 3.3 暂缓宿主与后续准入条件
 
@@ -273,8 +274,9 @@ flowchart TD
      - **Tier 1（确定性键 / `MessageID` 匹配）**：在 `(dataset_id, session_id, kind)` 内比对 `capture_key`、`native_idem_key` 或 `meta_json.$.message_id`。Codex、Claude Code 与带 `"antigravity-"` 前缀的 Antigravity 会话在此层即可精确命中实时采集记录。
      - **Tier 2（规范化内容指纹匹配）**：在同一 `(dataset_id, session_id, kind)` 内比对问答规范化内容摘要 `sha256(norm(cleanQuestion) + "\x00" + norm(answer))`，或工具轨迹标识（`call_id` / `(origin_function, params_sha256, event_at)`）。该层专门解决实时扩展采用随机轮次标识（如 `pi` 实时扩展每次生成 `turn = randomUUID()`）导致的跨通道 ID 不一致问题。
    - **双向非破坏性去重与接入后会话合并**：
-     - *历史导入 → 既有实时消息*：凡命中 Tier 1 或 Tier 2 的既有记录，**仅递增 `dedup_skipped_count` 并原样跳过，严禁覆盖既有数据库行**——完整保留实时消息已有的 `delivery_purpose = 'qa'`、`extract_phase`（`queued` / `succeeded` 等）、`entry_id` 以及已提炼出的结构化 `memories`。
-     - *实时 Hook `/ingest` → 既有历史消息*：`EnqueueGatewayCaptureWithSchedule` 在 `capture_key` 未直接命中时，反向核对同会话内 `capture_origin = 'history_import'` 的 `message_id` 与问答/工具内容指纹（含 `meta_json` 持久化的 `qa_hash` / `trace_hash`）：命中 `archive_state = 'deleted'` 墓碑时直接返回 `409` 拒绝复活；命中 `archive_state = 'available'` 时按幂等已归档去重返回 `200`（不重复插入消息、不排队触发提炼）；若同宿主未接入前导入的历史会话后续接入 Agent 并续聊，写事务内自动将该会话既有 `user_id = 'local_history'` 记录迁移合并至实时 `(agent_id, user_id)` 主体，避免同一会话分裂为两条 `sessions` 汇总行。
+     - *历史导入 → 既有实时消息*：凡命中 Tier 1 或 Tier 2 的既有记录，**仅递增 `dedup_skipped_count` 并原样跳过，严禁覆盖既有数据库行**——完整保留实时消息已有的 `delivery_purpose = 'qa'`、`extract_phase`（`queued` / `succeeded` 等）、`entry_id` 以及已提炼出的结构化 `memories`。当在同 `(dataset_id, session_id, agent_id)` 且 `archive_state = 'available'` 下通过 **Tier 1 唯一 `row_id`** 命中既有行且存在新增 `read_paths` 时，执行 **H2 `Enrich-on-Dedup`**：经 `MergeMessageReadPathsTx` 仅原子保序并集更新 `meta_json.{read_paths, post_error_read_paths, subagent_read_paths, read_paths_truncated}` 与 `AppendQASearchPhrasesTx`，**绝不修改 `capture_phase` / `extract_phase` / `updated_at`、绝不触发重提炼**（Tier 2 模糊指纹与墓碑行一律禁补）。
+     - *H1 库内旧成功读 Trace 自回填与 H3 水位版本（`read_paths_ver: 1`）*：网关启动后台单飞执行一次幂等 H1 迁移（`ops_records` `app:migration:read_paths_from_traces_v1`），按同会话四元组单调 `row_id` 序将既有成功直读 `capture_trace` 路径归并至对应可用 `capture_qa`（不删改原 `capture_trace`）；源水位记录 `read_paths_ver: 1`，常规 `scan` 保持 O(1) 快跳并汇报 `legacy_watermarks_without_read_paths`，当用户按需触发 `enrich_read_paths: true` 时仅对 `read_paths_ver < 1` 源从头流式重扫补齐并升级水位至 `1`，完成后刷新 `doc-reads` 缓存。
+     - *实时 Hook `/ingest` → 既有历史消息*：`EnqueueGatewayCaptureWithSchedule` 在 `capture_key` 未直接命中时，反向核对同会话内 `capture_origin = 'history_import'` 的 `message_id` 与问答/工具内容指纹（含 `meta_json` 持久化的 `qa_hash` / `trace_hash`）：命中 `archive_state = 'deleted'` 墓碑时直接返回 `409` 拒绝复活；命中 `archive_state = 'available'` 时按幂等已归档去重返回 `200`（不重复插入消息、不排队触发提炼，并同步并集更新本轮 `read_paths`）；若同宿主未接入前导入的历史会话后续接入 Agent 并续聊，写事务内自动将该会话既有 `user_id = 'local_history'` 记录迁移合并至实时 `(agent_id, user_id)` 主体，避免同一会话分裂为两条 `sessions` 汇总行。
 
 ### 5.3 `messages` 精确落库态与同步 7 列 FTS5 索引策略
 

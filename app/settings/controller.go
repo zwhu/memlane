@@ -32,8 +32,9 @@ type Host struct {
 	RuntimeConfigLoaded     func(Config)
 	RuntimeReady            func()
 	ProjectsChanged         func(previous, current Config)
-	EditProject             func(projectID string)
-	OpenProjectManagement   func(projectID string)
+	EditProject                func(projectID string)
+	OpenProjectManagement      func(projectID string)
+	OpenProjectRawWithReadPath func(projectID, readPath string)
 	BaseReadingIdentity     func() string
 	ReadingPolicyChanged    func(revision string)
 	InvalidateDataset       func(datasetID string)
@@ -259,6 +260,14 @@ func (a *Controller) ClearProjectQueues(dataset string) {
 			st.stopPoll()
 			st.RequestSeq++
 			delete(a.access.HistoryImports, id)
+		}
+	}
+	for id, st := range a.access.DocReads {
+		if st == nil || dataset == "" || api.SameDataset(st.DatasetID, dataset) {
+			if st != nil {
+				st.RequestSeq++
+			}
+			delete(a.access.DocReads, id)
 		}
 	}
 }

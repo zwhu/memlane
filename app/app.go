@@ -56,6 +56,7 @@ type pane struct {
 	RevealItem                     string
 	SourcePage                     *SessionHistoryPage
 	SourceReturn                   *readingLocation
+	ReadPathFilter                 string
 	SessionTools                   bool
 	SessionSubagents               bool
 	SubagentParent                 *Item

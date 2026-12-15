@@ -192,6 +192,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 			a.projectToolEvidenceSettings(c, p)
 			if !p.IsProtected() {
 				a.projectHistoryImportSection(c, p)
+				a.projectDocReadsSection(c, p)
 				a.projectRemoveSection(c, p)
 			}
 		})

@@ -231,6 +231,8 @@ func (a *App) readFullSessionMessage(s *pane, item Item, id, kind string) {
 					for n := range page.QAs {
 						if page.QAs[n].ArchiveID == id {
 							full.ID, full.ArchiveID, full.EntryID, full.ManualExtractState = page.QAs[n].ID, id, page.QAs[n].EntryID, page.QAs[n].ManualExtractState
+							full.ReadPaths, full.PostErrorReadPaths, full.SubagentReadPaths, full.ReadPathsTruncated =
+								page.QAs[n].ReadPaths, page.QAs[n].PostErrorReadPaths, page.QAs[n].SubagentReadPaths, page.QAs[n].ReadPathsTruncated
 							page.QAs[n] = full
 						}
 					}
@@ -644,13 +646,46 @@ func (a *App) openSessionRecallHit(s *pane, hit api.SessionRecallHit) {
 	}, origin)
 }
 
-func (a *App) renderSessionRecallsStrip(c *ui.Context, s *pane, item Item, recalls []api.SessionRecallHit) {
+func isProjectMarkdownDocPath(p string) bool {
+	lower := strings.ToLower(strings.TrimSpace(p))
+	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".mdc")
+}
+
+func countSessionDocReads(qas []QA) int {
+	seen := map[string]struct{}{}
+	for _, q := range qas {
+		for _, p := range q.ReadPaths {
+			if isProjectMarkdownDocPath(p) {
+				seen[strings.ToLower(strings.TrimSpace(p))] = struct{}{}
+			}
+		}
+		for _, p := range q.SubagentReadPaths {
+			if isProjectMarkdownDocPath(p) {
+				seen[strings.ToLower(strings.TrimSpace(p))] = struct{}{}
+			}
+		}
+	}
+	return len(seen)
+}
+
+func (a *App) renderSessionRecallsStrip(c *ui.Context, s *pane, item Item, page *SessionHistoryPage) {
+	recalls := page.SessionRecalls
+	docCount := countSessionDocReads(page.QAs)
+	if len(recalls) == 0 && docCount == 0 {
+		return
+	}
 	if len(recalls) == 0 {
+		ui.Row(c.Key("session-doc-footprint-"+item.Key())).FillWidth().Margin(sp2, 0, sp1, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp2, sp2, sp1, sp2).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, fmt.Sprintf("本次会话读取 %d 篇项目文档", docCount)).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
+		})
 		return
 	}
 	toggleKey := "__session_recalls__/" + item.Key()
 	expanded := s.Tools != nil && s.Tools[toggleKey]
 	summary := sessionRecallSummary(recalls)
+	if docCount > 0 {
+		summary += fmt.Sprintf(" · 读取 %d 篇项目文档", docCount)
+	}
 	ui.Column(c).FillWidth().Margin(sp2, 0, sp1, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp2, 0, sp1, 0).Gap(sp1).Children(func() {
 		head := ui.ButtonBase(c.Key("session-recalls-toggle-"+item.Key())).Role(ui.RoleButton).Label(summary).
 			Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
@@ -710,7 +745,7 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 	if page == nil {
 		return false
 	}
-	a.renderSessionRecallsStrip(c, s, item, page.SessionRecalls)
+	a.renderSessionRecallsStrip(c, s, item, page)
 	subTotal, hasSubs := max(item.SubagentTotalCount, len(item.Subagents)), len(item.Subagents) > 0
 	if !hasSubs {
 		s.SessionSubagents = false

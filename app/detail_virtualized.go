@@ -32,6 +32,7 @@ const (
 	detailRowSessionEmpty
 	detailRowQAPrompt
 	detailRowQAAnswer
+	detailRowQAReadPaths
 	detailRowTraceHeader
 	detailRowTraceBody
 	detailRowSubagentIntro
@@ -45,6 +46,8 @@ type detailRow struct {
 	manualExtractState                           string
 	trace                                        Trace
 	child                                        Item
+	qaReadPaths, qaPostErrorPaths, qaSubagentPaths []string
+	qaTruncated                                  int
 	expanded, first, last, truncated             bool
 	showLoadFull, codeSplit, recalled, sourceAnchor, empty bool
 }
@@ -182,6 +185,20 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 				kind: detailRowQAAnswer, key: fmt.Sprintf("%s:%d", aBase, idx), text: ch,
 				first: idx == 0, last: idx == len(aChunks)-1, truncated: q.AnswerTruncated,
 				messageID: q.ArchiveID, manualExtractState: q.ManualExtractState,
+			})
+		}
+		if len(q.ReadPaths) > 0 || len(q.SubagentReadPaths) > 0 {
+			rpKey := i.Key() + "/rp/" + qBase
+			rpExpanded := s.Tools != nil && s.Tools[rpKey]
+			rows = append(rows, detailRow{
+				kind:             detailRowQAReadPaths,
+				key:              fmt.Sprintf("rp:%s:%t", qBase, rpExpanded),
+				toolKey:          rpKey,
+				expanded:         rpExpanded,
+				qaReadPaths:      q.ReadPaths,
+				qaPostErrorPaths: q.PostErrorReadPaths,
+				qaSubagentPaths:  q.SubagentReadPaths,
+				qaTruncated:      q.ReadPathsTruncated,
 			})
 		}
 	}
@@ -334,6 +351,8 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 				}
 			}
 		}).Gap(sp2)
+	case detailRowQAReadPaths:
+		a.renderQAReadPathsRow(c, s, r)
 	case detailRowTraceHeader:
 		t, padOut, bwBot := r.trace, sp2, float32(1)
 		if r.expanded {
@@ -418,4 +437,91 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 	case detailRowSessionFooter:
 		detailWrap(c, sp1, sp3, func() { a.sessionLoadMore(c, s, i) })
 	}
+}
+
+func qaReadPathsSummary(readPaths, postErrorPaths, subagentPaths []string, truncated int) string {
+	var all []string
+	seen := map[string]struct{}{}
+	for _, list := range [][]string{readPaths, subagentPaths} {
+		for _, p := range list {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				all = append(all, p)
+			}
+		}
+	}
+	previewCount := min(3, len(all))
+	preview := strings.Join(all[:previewCount], ", ")
+	if len(all) > previewCount {
+		preview += ", …"
+	}
+	summary := fmt.Sprintf("读取 %d 个文件 · %s", len(all), preview)
+	if len(subagentPaths) > 0 {
+		summary += fmt.Sprintf(" · 含 %d 个子会话读取", len(subagentPaths))
+	}
+	if len(postErrorPaths) > 0 {
+		summary += " · 含报错后补读"
+	}
+	if truncated > 0 {
+		summary += fmt.Sprintf(" · +%d 已截断", truncated)
+	}
+	return summary
+}
+
+func (a *App) renderQAReadPathsRow(c *ui.Context, s *pane, r detailRow) {
+	summary := qaReadPathsSummary(r.qaReadPaths, r.qaPostErrorPaths, r.qaSubagentPaths, r.qaTruncated)
+	postErrSet := make(map[string]bool, len(r.qaPostErrorPaths))
+	for _, p := range r.qaPostErrorPaths {
+		postErrSet[p] = true
+	}
+	detailWrap(c, 0, sp3, func() {
+		rpKey := r.toolKey
+		head := ui.ButtonBase(c.Key("qa-rp-toggle-"+rpKey)).Role(ui.RoleButton).Label(summary).
+			Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+		head.Background(kitui.HoverColor(head, "qa-rp-head-"+rpKey, ui.Transparent, tok.Hover))
+		head.Children(func() {
+			ico := kitui.IconChev
+			if r.expanded {
+				ico = kitui.IconDown
+			}
+			ui.Icon(c, ico).FontSize(11).TextColor(tok.Text3).Shrink(0)
+			ui.Text(c, summary).Font(fontMono).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).SingleLine().Grow(1).MinWidth(0)
+		}).OnClick(func() {
+			if s.Tools == nil {
+				s.Tools = map[string]bool{}
+			}
+			s.Tools[rpKey] = !s.Tools[rpKey]
+		})
+		if !r.expanded {
+			return
+		}
+		ui.Column(c).FillWidth().Padding(sp1, 0, 0, sp4).Gap(sp1).Children(func() {
+			renderPath := func(prefix, p, tag string, tagColor ui.Color) {
+				pathCopy := p
+				rowKey := "qa-rp-item-" + rpKey + "-" + prefix + "-" + pathCopy
+				btn := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Label(pathCopy).
+					Cursor(ui.CursorPointer).FillWidth().Padding(2, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+				btn.Background(kitui.HoverColor(btn, "qa-rp-bg-"+rowKey, ui.Transparent, tok.Hover))
+				btn.Children(func() {
+					ui.Text(c, pathCopy).Font(fontMono).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text2).SingleLine().Grow(1).MinWidth(0)
+					if tag != "" {
+						ui.Text(c, tag).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tagColor).SingleLine().Shrink(0)
+					}
+				}).OnClick(func() {
+					c.WriteClipboard(pathCopy)
+					a.copyFeedback("路径")
+				})
+			}
+			for _, p := range r.qaReadPaths {
+				if postErrSet[p] {
+					renderPath("d", p, "报错后补读", tok.Warning)
+				} else {
+					renderPath("d", p, "", ui.Color{})
+				}
+			}
+			for _, p := range r.qaSubagentPaths {
+				renderPath("s", p, "子会话", tok.Text3)
+			}
+		})
+	})
 }

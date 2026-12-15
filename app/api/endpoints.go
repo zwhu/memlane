@@ -46,7 +46,7 @@ func (opts KnowledgePageOptions) query() url.Values {
 
 func (opts RawRecordsOptions) query() url.Values {
 	q := queryStrings("project_id", opts.ProjectID, "kind", opts.Kind, "user_id", opts.UserID, "agent_id", opts.AgentID,
-		"cursor", opts.Cursor, "direction", opts.Direction, "anchor_doc_id", opts.AnchorDocID)
+		"cursor", opts.Cursor, "direction", opts.Direction, "anchor_doc_id", opts.AnchorDocID, "read_path", opts.ReadPath)
 	setPositive(q, "limit", opts.Limit)
 	return q
 }
@@ -113,6 +113,10 @@ func (c *Client) DeleteKnowledgeDocument(ctx context.Context, ds, doc string) er
 
 func (c *Client) ListRawRecords(ctx context.Context, opts RawRecordsOptions) (RawRecordsPage, error) {
 	return requestValue[RawRecordsPage](ctx, c, http.MethodGet, "/api/raw-records", opts.query(), nil)
+}
+
+func (c *Client) ProjectDocReads(ctx context.Context, projectID string) (ProjectDocReadsResponse, error) {
+	return requestValue[ProjectDocReadsResponse](ctx, c, http.MethodGet, projectPath(projectID)+"/doc-reads", nil, nil)
 }
 
 func (c *Client) ListSessionChildren(ctx context.Context, projectID, sessionID string, opts RawRecordsOptions) (RawRecordsPage, error) {

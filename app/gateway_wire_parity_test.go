@@ -5847,3 +5847,275 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 			a.state().Selected, a.state().SubagentParent, a.state().SourcePage != nil, a.state().Error, a.searchUI.Open)
 	}
 }
+
+func TestGatewayWireParityStep2DocReadsAndSessionReadPaths(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "repo")
+	check(os.MkdirAll(filepath.Join(repoDir, "docs"), 0o700))
+	check(os.WriteFile(filepath.Join(repoDir, "AGENTS.md"), []byte("# Agents\n"), 0o600))
+	check(os.WriteFile(filepath.Join(repoDir, "docs", "guide.md"), []byte("# Guide\n"), 0o600))
+	check(os.WriteFile(filepath.Join(repoDir, "docs", "unread.md"), []byte("# Unread\n"), 0o600))
+
+	// Prepare a Pi transcript under temp Home/.pi/agent for on-demand enrich_read_paths verification.
+	piSessDir := filepath.Join(dir, ".pi", "agent", "sessions", "repo")
+	check(os.MkdirAll(piSessDir, 0o700))
+	piFile := filepath.Join(piSessDir, "sess-pi-hist.jsonl")
+	piLines := strings.Join([]string{
+		fmt.Sprintf(`{"type":"session","id":"sess-pi-hist","cwd":%q,"timestamp":"2026-12-14T10:00:00Z"}`, repoDir),
+		`{"type":"message","id":"m1","timestamp":"2026-12-14T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":"阅读未读文档"}]}}`,
+		`{"type":"message","id":"m2","timestamp":"2026-12-14T10:00:02Z","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"docs/unread.md"}}]}}`,
+		`{"type":"message","id":"m3","timestamp":"2026-12-14T10:00:03Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"# Unread"}]}}`,
+		`{"type":"message","id":"m4","timestamp":"2026-12-14T10:00:04Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"已阅读 docs/unread.md"}]}}`,
+	}, "\n") + "\n"
+	check(os.WriteFile(piFile, []byte(piLines), 0o600))
+
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	const (
+		token      = "wire-parity-step2-management-token"
+		agentToken = "wire-parity-step2-agent-token"
+		projectID  = "proj-step2"
+		datasetID  = "proj-step2-ds"
+		agentID    = "codex-step2"
+		userID     = "codex-step2"
+	)
+	tokenFile := filepath.Join(dir, "management.token")
+	check(os.WriteFile(tokenFile, []byte(token), 0o600))
+
+	check(store.UpsertProject(ctx, domain.Project{
+		ID: projectID, Name: "Step2Proj", DatasetID: datasetID, DatasetName: "step2",
+		Aliases: []string{repoDir}, Status: "verified", DesiredRevision: 1, AutoCapture: true,
+	}))
+	check(store.UpsertAgent(ctx, domain.Agent{
+		ID: agentID, Kind: "codex", Name: "Codex", DefaultAccess: domain.AccessMaintain,
+	}))
+
+	// Pre-seed a legacy successful read capture_trace + capture_qa for docs/removed.md (not on disk)
+	// BEFORE gateway.NewServer so H1 startup backfill runs automatically.
+	baseTime := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "legacy-tr-1", UserID: userID, DatasetID: datasetID, SessionID: "sess-legacy-h1",
+			MessageID: "legacy-tr-1", PayloadSHA256: "legacy-tr-1", EntryType: "capture_trace", Status: "pending",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ID: "legacy-tr-1", ProjectID: projectID, DatasetID: datasetID, AgentID: agentID,
+			SessionID: "sess-legacy-h1", MessageID: "legacy-tr-1", CaptureKey: "legacy-tr-1", Kind: "capture_trace",
+			PayloadJSON: fmt.Sprintf(`{"origin_function":"read_file","status":"success","method_params":{"path":%q}}`, filepath.Join(repoDir, "docs", "removed.md")),
+		},
+		Archive: &domain.CaptureArchiveInput{EventAt: domain.FormatUTCNS(baseTime), DeliveryPurpose: "archive_only"},
+	})
+	check(err)
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "legacy-qa-1", UserID: userID, DatasetID: datasetID, SessionID: "sess-legacy-h1",
+			MessageID: "legacy-qa-1", PayloadSHA256: "legacy-qa-1", EntryType: "capture_qa", Status: "pending",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ID: "legacy-qa-1", ProjectID: projectID, DatasetID: datasetID, AgentID: agentID,
+			SessionID: "sess-legacy-h1", MessageID: "legacy-qa-1", CaptureKey: "legacy-qa-1", Kind: "capture_qa",
+			PayloadJSON: `{"question":"旧会话检查已移除文档","answer":"已核对"}`,
+		},
+		Archive: &domain.CaptureArchiveInput{EventAt: domain.FormatUTCNS(baseTime.Add(time.Second)), Title: "旧会话检查已移除文档", DeliveryPurpose: "qa"},
+	})
+	check(err)
+
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: wireEngine{}, ManagementToken: token,
+		AgentTokens: map[string]string{agentID: agentToken},
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home:    dir,
+			Kinds:   []string{"pi"},
+			Environ: func(string) string { return "" },
+		},
+	})
+	check(err)
+	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
+
+	const gatewayURL = "http://127.0.0.1:61292"
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
+	check(err)
+
+	// 1. Wait for H1 startup backfill to complete and verify docs/removed.md appears in doc-reads with exists_on_disk=false.
+	var docResp api.ProjectDocReadsResponse
+	for range 40 {
+		docResp, err = apiClient.ProjectDocReads(ctx, projectID)
+		check(err)
+		foundRemoved := false
+		for _, it := range docResp.Items {
+			if it.Path == "docs/removed.md" && it.RootSessionCount == 1 && !it.ExistsOnDisk {
+				foundRemoved = true
+			}
+		}
+		if foundRemoved {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	foundRemoved := false
+	for _, it := range docResp.Items {
+		if it.Path == "docs/removed.md" && it.RootSessionCount == 1 && !it.ExistsOnDisk {
+			foundRemoved = true
+		}
+	}
+	if !foundRemoved {
+		t.Fatalf("H1 startup backfill did not surface docs/removed.md in doc-reads: %+v", docResp.Items)
+	}
+
+	// 2. Realtime /ingest: read AGENTS.md -> failed command -> post-error read docs/guide.md -> capture_qa.
+	postIngest := func(body string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+"/ingest", strings.NewReader(body))
+		check(err)
+		req.Header.Set("Authorization", "Bearer "+agentToken)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := httpClient.Do(req)
+		check(err)
+		raw, _ := io.ReadAll(res.Body)
+		check(res.Body.Close())
+		if res.StatusCode != 200 && res.StatusCode != 202 {
+			t.Fatalf("POST /ingest status %d: %s", res.StatusCode, string(raw))
+		}
+	}
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-live-1","kind":"capture_trace","content":{"origin_function":"read_file","status":"success","method_params":{"path":%q}}}`, projectID, filepath.Join(repoDir, "AGENTS.md")))
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-live-1","kind":"capture_trace","content":{"origin_function":"run_command","status":"error","method_params":{"command":"go test ./..."}}}`, projectID))
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-live-1","kind":"capture_trace","content":{"origin_function":"read_file","status":"success","method_params":{"path":%q}}}`, projectID, filepath.Join(repoDir, "docs", "guide.md")))
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-live-1","kind":"capture_qa","message_id":"live-qa-1","content":{"question":"核对实时文档读取","answer":"已完成核对"}}`, projectID))
+
+	// Import Pi history first, then downgrade its watermark read_paths_ver to 0 (and clear its read_paths)
+	// to simulate a legacy watermark needing on-demand enrich_read_paths.
+	_, err = apiClient.RunHistoryImport(ctx, wire.HistoryImportRunRequest{ProjectIDs: []string{projectID}, Async: false})
+	check(err)
+	_, err = store.Writer().ExecContext(ctx, `UPDATE messages SET meta_json=json_remove(meta_json,'$.read_paths','$.post_error_read_paths') WHERE dataset_id=? AND session_id='sess-pi-hist'`, datasetID)
+	check(err)
+	_, err = store.Writer().ExecContext(ctx, `UPDATE ops_records SET payload_json=json_set(payload_json,'$.read_paths_ver',0) WHERE kind='legacy_history' AND scope_id=? AND subject_id LIKE 'watermark:%'`, datasetID)
+	check(err)
+
+	// 3. Render real MyGo App: verify session detail Context Footprint + collapsible per-turn read_paths.
+	a := New(Config{
+		ServiceURL:     gatewayURL,
+		ProjectControl: &ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile},
+		Projects:       []Project{{ID: projectID, Name: "Step2Proj", Path: repoDir, Dataset: datasetID}},
+	}, nil)
+	a.Client.HTTP = httpClient
+	a.syncSettingsTransport()
+	a.access.Loaded = true
+	a.access.Directory = settings.AccessDirectory{
+		Projects: []settings.AccessProject{{ID: projectID, Name: "Step2Proj", Dataset: datasetID, Aliases: []string{repoDir}}},
+	}
+	a.access.Next = time.Now().Add(time.Hour)
+	a.monitor.EngineStatus = "已连接"
+	updates := make(chan func(), 128)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+
+	a.navigateKind("知识", 0, "原始记录")
+	rawPane := a.state()
+	drainReading(t, updates, func() bool {
+		return rawPane.Loaded && !rawPane.Loading && !rawPane.Reading && rawPane.Selected != nil && rawPane.SourcePage != nil
+	})
+	// Select sess-live-1 if not already first.
+	for _, it := range rawPane.Items {
+		if it.ID == "sess-live-1" {
+			a.selectReadingItem(rawPane, it, false)
+			drainReading(t, updates, func() bool {
+				return !rawPane.Reading && rawPane.Selected != nil && rawPane.Selected.ID == "sess-live-1" && rawPane.SourcePage != nil
+			})
+			break
+		}
+	}
+	tt := ui.NewTester(a.View, 1200, 900)
+	tt.Frame()
+	if !tt.HasText("本次会话读取 2 篇项目文档") {
+		t.Fatalf("session detail missing Context Footprint doc summary: %v", tt.Texts())
+	}
+	const wantTurnRP = "读取 2 个文件 · AGENTS.md, docs/guide.md · 含报错后补读"
+	if !tt.HasText(wantTurnRP) {
+		t.Fatalf("session detail missing per-turn read_paths summary %q: %v", wantTurnRP, tt.Texts())
+	}
+	clickProjectUI(t, tt, wantTurnRP)
+	if !tt.HasText("AGENTS.md") || !tt.HasText("docs/guide.md") || !tt.HasText("报错后补读") {
+		t.Fatalf("expanded per-turn read_paths missing path details: %v", tt.Texts())
+	}
+
+	// 4. Open Project「管理」: verify doc-reads group (常读文档 / 0 次读取文档 / 已移除),
+	// click AGENTS.md -> OpenProjectRawWithReadPath -> 清除筛选,
+	// then trigger「补齐历史文件读取记录」and verify immediate doc-reads refresh.
+	a.openProjectSettings(0)
+	// Also run project history scan so legacy_watermarks_without_read_paths > 0 surfaces the enrich button.
+	a.settingsController.OpenProjectManagement(projectID)
+	ttTall := ui.NewTester(a.View, 1200, 1800)
+	ttTall.Frame()
+	drainReading(t, updates, func() bool {
+		st := a.access.DocReads[projectID]
+		return st != nil && st.Loaded && !st.Loading
+	})
+	ttTall.Frame()
+	for _, wantText := range []string{"项目文档与 Skill 触达", "常读文档 (3)", "0 次读取文档 (1)", "AGENTS.md", "docs/removed.md", "已移除"} {
+		if !ttTall.HasText(wantText) {
+			t.Fatalf("project management doc-reads missing %q; texts=%v", wantText, ttTall.Texts())
+		}
+	}
+	// Toggle to 0 次读取文档 (1) -> verify docs/unread.md.
+	clickProjectUI(t, ttTall, "0 次读取文档 (1)")
+	if !ttTall.HasText("docs/unread.md") || !ttTall.HasText("未读取") {
+		t.Fatalf("0 次读取文档 tab missing docs/unread.md: %v", ttTall.Texts())
+	}
+	// Toggle back to 常读文档 (3) and click AGENTS.md -> jumps to 原始记录 with read_path filter!
+	clickProjectUI(t, ttTall, "常读文档 (3)")
+	clickProjectUI(t, ttTall, "AGENTS.md")
+	rawPane = a.state()
+	drainReading(t, updates, func() bool {
+		return rawPane.Loaded && !rawPane.Loading && !rawPane.Reading
+	})
+	if a.page != "知识" || a.kind != "原始记录" || rawPane.ReadPathFilter != "AGENTS.md" || len(rawPane.Items) != 1 || rawPane.Items[0].ID != "sess-live-1" {
+		t.Fatalf("OpenProjectRawWithReadPath failed: page=%q kind=%q filter=%q items=%+v", a.page, a.kind, rawPane.ReadPathFilter, rawPane.Items)
+	}
+	tt.Frame()
+	if !tt.HasText("筛选：读取 AGENTS.md") || !tt.HasText("清除筛选") {
+		t.Fatalf("raw records missing read_path filter banner: %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "清除筛选")
+	drainReading(t, updates, func() bool {
+		return rawPane.Loaded && !rawPane.Loading && !rawPane.Reading
+	})
+	if rawPane.ReadPathFilter != "" || len(rawPane.Items) < 3 {
+		t.Fatalf("clearing read_path filter did not restore full session list: filter=%q len=%d", rawPane.ReadPathFilter, len(rawPane.Items))
+	}
+
+	// Trigger on-demand enrich_read_paths via API & UI button -> immediately refreshes doc-reads cache (BumpDocReadsGen).
+	a.openProjectSettings(0)
+	ttTall.Frame()
+	scanBtn := "扫描本机记录"
+	if ttTall.HasText(scanBtn) {
+		clickProjectUI(t, ttTall, scanBtn)
+		drainReading(t, updates, func() bool {
+			hst := a.access.HistoryImports[projectID]
+			return hst != nil && hst.ScanDone && !hst.Scanning
+		})
+	}
+	ttTall.Frame()
+	if !ttTall.HasText("补齐历史文件读取记录") {
+		t.Fatalf("expected 补齐历史文件读取记录 button when legacy_watermarks_without_read_paths > 0; texts=%v", ttTall.Texts())
+	}
+	clickProjectUI(t, ttTall, "补齐历史文件读取记录")
+	drainReading(t, updates, func() bool {
+		st := a.access.DocReads[projectID]
+		return st != nil && !st.Enriching && !st.Loading && st.EnrichMsg != ""
+	})
+	ttTall.Frame()
+	if !ttTall.HasText("常读文档 (4)") || !ttTall.HasText("0 次读取文档 (0)") {
+		t.Fatalf("doc-reads did not refresh immediately after enrich_read_paths: %v", ttTall.Texts())
+	}
+}

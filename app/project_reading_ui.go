@@ -317,6 +317,9 @@ func (a *App) projectReading(c *ui.Context) {
 					if s.RawRecall != nil {
 						a.rawRecallBanner(c, s)
 					}
+					if s.ReadPathFilter != "" {
+						a.rawReadPathFilterBanner(c, s)
+					}
 					if s.Error != "" {
 						ui.Row(c).FillWidth().Padding(sp1, 0, 0, 0).Gap(sp2).AlignItems(ui.Center).Shrink(0).Children(func() {
 							homeText(c, "读取未完成 · "+s.Error, homeMeta).MaxLines(2)
@@ -372,5 +375,25 @@ func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 			}
 			kitui.TextButton(c, &tok.Tokens, "关闭", func() { s.RawRecall = nil })
 		})
+	})
+}
+
+func (a *App) setRawReadPathFilter(s *pane, path string) {
+	if s == nil {
+		return
+	}
+	cancelPaneLoad(s)
+	cancelPaneRead(s)
+	s.ReadPathFilter = path
+	s.RawNextCursor, s.More, s.RawAppending, s.RawRecall = "", false, false, nil
+	s.SubagentParent, s.SubagentParentPage, s.SessionSubagents, s.Error = nil, nil, false, ""
+	s.Selected, s.SourcePage, s.Reading = nil, nil, false
+	a.load(s)
+}
+
+func (a *App) rawReadPathFilterBanner(c *ui.Context, s *pane) {
+	ui.Row(c.Key("raw-read-path-filter-banner")).FillWidth().Shrink(0).Padding(sp2, sp3).Radius(radius).Background(tok.AccentSofter).AlignItems(ui.Center).Gap(sp2).Children(func() {
+		ui.Text(c, "筛选：读取 "+s.ReadPathFilter).Font(fontMono).FontSize(fsCaption).FontWeight(500).TextColor(tok.Accent).SingleLine().Grow(1).MinWidth(0)
+		kitui.TextButton(c, &tok.Tokens, "清除筛选", func() { a.setRawReadPathFilter(s, "") }).Shrink(0)
 	})
 }
