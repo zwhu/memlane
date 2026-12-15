@@ -116,10 +116,11 @@ func rawItemsWithPreviews(items []rawItem) iter.Seq[*rawItem] {
 func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	project, parent, kind := projectParam(r, q), r.PathValue("sid"), q.Get("kind")
+	readPath := strings.TrimPrefix(strings.TrimSpace(q.Get("read_path")), "./")
 	if kind == "" {
 		kind = "all"
 	}
-	if parent != "" {
+	if parent != "" || readPath != "" {
 		kind = "session"
 	}
 	if kind != "all" && kind != "session" && kind != "document" {
@@ -183,10 +184,26 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 						args = append(args, userID)
 					}
 				}
+			} else if readPath != "" {
+				readPathLower := strings.ToLower(readPath)
+				source += ` AND EXISTS (
+					SELECT 1 FROM messages m
+					LEFT JOIN sessions s2
+					  ON s2.dataset_id=m.dataset_id AND s2.session_id=m.session_id
+					 AND s2.agent_id=m.agent_id AND s2.user_id=m.user_id AND s2.status<>'deleted'
+					WHERE m.dataset_id=x.dataset_id AND m.archive_state='available'
+					  AND (m.session_id=x.session_id OR coalesce(s2.root_session_id,'')=x.session_id)
+					  AND (
+					    EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(m.meta_json,'$.read_paths'),'[]')) je WHERE lower(je.value)=?)
+					    OR EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(m.meta_json,'$.post_error_read_paths'),'[]')) je WHERE lower(je.value)=?)
+					    OR EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(m.meta_json,'$.subagent_read_paths'),'[]')) je WHERE lower(je.value)=?)
+					  )
+				)`
+				args = append(args, readPathLower, readPathLower, readPathLower)
 			}
 		}
 		opts, err := newPageOptions(q, cursorBinding{Endpoint: r.URL.Path, Dataset: tupleDigest(cursorDatasets...), Sort: "date",
-			Filter: tupleDigest(kind, parent, q.Get("user_id"), q.Get("agent_id"))})
+			Filter: tupleDigest(kind, parent, q.Get("user_id"), q.Get("agent_id"), strings.ToLower(readPath))})
 		if err != nil {
 			return err
 		}

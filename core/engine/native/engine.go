@@ -510,6 +510,7 @@ func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, ki
 		}
 		var row int64
 		var eligible bool
+		var readPathsJSON string
 		err = tx.QueryRowContext(ctx, `INSERT INTO messages(entry_id,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,kind,delivery_purpose,capture_phase,payload_json,meta_json,event_at,updated_at)
  VALUES(?,?,?,?,?,?,?,?,?,'saved',?,json_object('content_hash',?,'context_date',?),?,?)
  ON CONFLICT(dataset_id,kind,native_idem_key) WHERE native_idem_key<>'' DO UPDATE SET
@@ -517,7 +518,7 @@ func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, ki
  meta_json=json_patch(messages.meta_json,excluded.meta_json),updated_at=excluded.updated_at
  WHERE messages.entry_id='' AND messages.archive_state='available' AND messages.session_id=excluded.session_id
  AND messages.agent_id=excluded.agent_id AND coalesce(json_extract(messages.meta_json,'$.engine_user_id'),messages.user_id)=excluded.user_id
- RETURNING row_id, delivery_purpose='qa' AND extract_result_unknown=0 AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0`, id, key, ds, project, session, agent, req.Scope.UserID, req.Kind, purpose, payload, hash, req.SourceMeta.ContextDate, stamp, stamp).Scan(&row, &eligible)
+ RETURNING row_id, delivery_purpose='qa' AND extract_result_unknown=0 AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0, coalesce(json_extract(meta_json,'$.read_paths'),'[]')`, id, key, ds, project, session, agent, req.Scope.UserID, req.Kind, purpose, payload, hash, req.SourceMeta.ContextDate, stamp, stamp).Scan(&row, &eligible, &readPathsJSON)
 		if isMissing(err) {
 			return engine.ErrConflict
 		}
@@ -528,6 +529,12 @@ func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, ki
 		enrichment, err := recentTurnTraceEnrichmentTx(ctx, tx, ds, session, agent, req.Scope.UserID, row)
 		if err != nil {
 			return err
+		}
+		if readPathsJSON != "" && readPathsJSON != "[]" {
+			var readPaths []string
+			if json.Unmarshal([]byte(readPathsJSON), &readPaths) == nil && len(readPaths) > 0 {
+				enrichment = mergeQAEnrichmentPhrases(enrichment, readPaths)
+			}
 		}
 		return indexText(ctx, tx, SearchIndexChunk{
 			ChunkRecord:  ChunkRecord{DatasetID: ds, Kind: "qa", Title: title, SourcePhrases: enrichment},

@@ -371,6 +371,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 		s.reconcileHookErrorsForProject(ctx, p)
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
+	s.BumpDocReadsGen(p.DatasetID)
 	s.PublishEvent("project_updated", p.ID, p.DatasetID)
 	s.getProject(w, r)
 }
@@ -441,18 +442,22 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	expectedDS := strings.TrimSpace(r.URL.Query().Get("dataset_id"))
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	if expectedDS != "" {
-		p, err := s.store.GetProject(r.Context(), id)
-		if writeDomainError(w, err) {
-			return
-		}
-		if domain.CanonicalUUID(p.DatasetID) != domain.CanonicalUUID(expectedDS) {
+	var deletedDatasetID string
+	if p, err := s.store.GetProject(r.Context(), id); err == nil {
+		deletedDatasetID = p.DatasetID
+		if expectedDS != "" && domain.CanonicalUUID(p.DatasetID) != domain.CanonicalUUID(expectedDS) {
 			writeDomainError(w, domain.ErrConflict)
 			return
 		}
+	} else if expectedDS != "" {
+		writeDomainError(w, err)
+		return
 	}
 	if writeDomainError(w, s.store.DeleteProject(r.Context(), id)) {
 		return
+	}
+	if deletedDatasetID != "" {
+		s.BumpDocReadsGen(deletedDatasetID)
 	}
 	s.clearHookErrorsForProject(id)
 	s.PublishEvent("project_updated", id, "")

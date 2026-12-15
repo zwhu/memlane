@@ -74,6 +74,8 @@ type Server struct {
 	prompts      pendingPromptStore
 	firstRecall  firstRecallStore
 	adoption     anchorAdoptionTracker
+	turnReads    turnReadTracker
+	docReads     docReadsManager
 	since        time.Time
 	mu           sync.Mutex
 	listener     *loopback
@@ -320,6 +322,7 @@ func (s *Server) routes() http.Handler {
 		{"POST /api/projects/{id}/reconcile-extractions", s.projectRetryHandler(s.inbox.reconcileUnknownExtractions, true)},
 		{"POST /api/projects/{id}/dismiss-extraction-reminder", s.dismissProjectExtractionReminder},
 		{"GET /api/projects/{id}/knowledge", s.knowledge},
+		{"GET /api/projects/{id}/doc-reads", s.projectDocReads},
 		{"GET /api/datasets/{ds}/documents/{doc}", s.document},
 		{"GET /api/datasets/{ds}/documents/{doc}/body", s.document},
 		{"GET /api/projects/{id}/raw-records", s.rawRecords},
