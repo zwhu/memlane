@@ -211,49 +211,123 @@ func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
 	dataset, doc := q.Get("dataset_id"), q.Get("document_id")
-	if writeDomainError(w, s.managedDataset(ctx, dataset)) {
+	if err := s.managedDataset(ctx, dataset); err != nil {
+		common, cErr := s.store.GetCommonConfig(ctx)
+		if cErr != nil || common.DatasetID == "" || domain.CatalogIdentityKey(common.DatasetID) != domain.CatalogIdentityKey(dataset) {
+			writeDomainError(w, err)
+			return
+		}
+	}
+	if strings.HasSuffix(r.Pattern, "/recall-counts") {
+		type count struct {
+			DocumentID string `json:"document_id"`
+			Count      int64  `json:"count"`
+			Last       string `json:"last_recalled_at"`
+		}
+		var since string
+		var items []count
+		err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),'') FROM ops_records WHERE kind='recall_event'`).Scan(&since); err != nil {
+				return err
+			}
+			var err error
+			items, err = readRows(ctx, tx, `SELECT id,recall_total,coalesce(json_extract(meta_json,'$.last_recalled_at'),'')
+				FROM memories WHERE dataset_id=?1 AND (?2='' OR id=?2) AND lifecycle_state<>'deleted'
+				UNION ALL
+				SELECT subject_id,coalesce(json_extract(payload_json,'$.total_hits'),0),coalesce(json_extract(payload_json,'$.last_recalled_at'),'')
+				FROM ops_records o WHERE kind='recall_count' AND scope_id=?1 AND (?2='' OR subject_id=?2)
+				AND NOT EXISTS(SELECT 1 FROM memories WHERE dataset_id=o.scope_id AND id=o.subject_id)
+				ORDER BY 1`, []any{dataset, doc}, func(row rowScanner) (count, error) {
+				var c count
+				err := row.Scan(&c.DocumentID, &c.Count, &c.Last)
+				return c, err
+			})
+			return err
+		})
+		if writeDomainError(w, err) {
+			return
+		}
+		writeJSON(w, 200, map[string]any{"started_at": since, "items": items})
 		return
 	}
-	type count struct {
-		DocumentID string `json:"document_id"`
-		Count      int64  `json:"count"`
-		Last       string `json:"last_recalled_at"`
+	type detailCount struct {
+		DocumentID      string `json:"document_id"`
+		Count           int64  `json:"count"`
+		AutoCount       int64  `json:"auto_count"`
+		ExplicitCount   int64  `json:"explicit_count"`
+		Last            string `json:"last_recalled_at"`
+		HasFileAnchors  bool   `json:"has_file_anchors"`
+		AdoptedSessions int64  `json:"adopted_sessions"`
+		AdoptedReads    int64  `json:"adopted_reads"`
+		AdoptedEdits    int64  `json:"adopted_edits"`
+		LastAdoptedAt   string `json:"last_adopted_at"`
+		StartedAt       string `json:"started_at"`
 	}
-	var since string
-	var items []count
+	result := detailCount{DocumentID: doc}
 	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),'') FROM ops_records WHERE kind='recall_event'`).Scan(&since); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),'') FROM ops_records WHERE kind='recall_event'`).Scan(&result.StartedAt); err != nil {
 			return err
 		}
-		var err error
-		items, err = readRows(ctx, tx, `SELECT id,recall_total,coalesce(json_extract(meta_json,'$.last_recalled_at'),'')
-			FROM memories WHERE dataset_id=?1 AND (?2='' OR id=?2) AND lifecycle_state<>'deleted'
-			UNION ALL
-			SELECT subject_id,coalesce(json_extract(payload_json,'$.total_hits'),0),coalesce(json_extract(payload_json,'$.last_recalled_at'),'')
-			FROM ops_records o WHERE kind='recall_count' AND scope_id=?1 AND (?2='' OR subject_id=?2)
-			AND NOT EXISTS(SELECT 1 FROM memories WHERE dataset_id=o.scope_id AND id=o.subject_id)
-			ORDER BY 1`, []any{dataset, doc}, func(row rowScanner) (count, error) {
-			var c count
-			err := row.Scan(&c.DocumentID, &c.Count, &c.Last)
-			return c, err
-		})
+		if doc == "" {
+			return nil
+		}
+		var kind, title, content, anchorsJSON string
+		err := tx.QueryRowContext(ctx, `SELECT id,kind,title,content,coalesce(code_anchors_json,'[]'),
+			recall_total,
+			coalesce(json_extract(meta_json,'$.recall_auto'),0),
+			coalesce(json_extract(meta_json,'$.recall_explicit'),0),
+			coalesce(json_extract(meta_json,'$.last_recalled_at'),''),
+			coalesce(json_extract(meta_json,'$.recall_adopted_sessions'),0),
+			coalesce(json_extract(meta_json,'$.recall_adopted_reads'),0),
+			coalesce(json_extract(meta_json,'$.recall_adopted_edits'),0),
+			coalesce(json_extract(meta_json,'$.last_adopted_at'),'')
+			FROM memories WHERE dataset_id=?1 AND id=?2 AND lifecycle_state<>'deleted'`, dataset, doc).Scan(
+			&result.DocumentID, &kind, &title, &content, &anchorsJSON,
+			&result.Count, &result.AutoCount, &result.ExplicitCount, &result.Last,
+			&result.AdoptedSessions, &result.AdoptedReads, &result.AdoptedEdits, &result.LastAdoptedAt,
+		)
+		if err == nil {
+			result.HasFileAnchors = memoryHasFileAnchors(kind, title, content, anchorsJSON, result.AdoptedSessions)
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `SELECT subject_id,
+			coalesce(json_extract(payload_json,'$.total_hits'),0),
+			coalesce(json_extract(payload_json,'$.auto_hits'),0),
+			coalesce(json_extract(payload_json,'$.explicit_hits'),0),
+			coalesce(json_extract(payload_json,'$.last_recalled_at'),'')
+			FROM ops_records WHERE kind='recall_count' AND scope_id=?1 AND subject_id=?2 AND ref_id='count'`, dataset, doc).Scan(
+			&result.DocumentID, &result.Count, &result.AutoCount, &result.ExplicitCount, &result.Last,
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
 		return err
 	})
 	if writeDomainError(w, err) {
 		return
 	}
-	if strings.HasSuffix(r.Pattern, "/recall-counts") {
-		writeJSON(w, 200, map[string]any{"started_at": since, "items": items})
-		return
+	writeJSON(w, 200, result)
+}
+
+func memoryHasFileAnchors(kind, title, content, anchorsJSON string, adoptedSessions int64) bool {
+	if kind == "common" {
+		return false
 	}
-	result := count{DocumentID: doc}
-	if len(items) == 1 {
-		result = items[0]
+	if adoptedSessions > 0 {
+		return true
 	}
-	writeJSON(w, 200, struct {
-		count
-		StartedAt string `json:"started_at"`
-	}{result, since})
+	var anchors []codeAnchor
+	if strings.TrimSpace(anchorsJSON) != "" && json.Unmarshal([]byte(anchorsJSON), &anchors) == nil {
+		for _, anchor := range anchors {
+			if validAnchorPath(anchor.Path) {
+				return true
+			}
+		}
+	}
+	return len(anchorPathTokens(title+"\n"+content, nil)) > 0
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {

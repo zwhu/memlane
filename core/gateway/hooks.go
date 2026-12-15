@@ -813,6 +813,13 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		Channel: req.Channel,
 		Queries: recall.CanonicalAuditQueries(query, expandedQueries),
 	}
+	if sid := strings.TrimSpace(req.SessionID); sid != "" && canTrackSession {
+		event.SessionID = sid
+		event.UserID = firstNonEmptyString(sessionUserID, agent.PrincipalID, agent.ID)
+	}
+	if len(scopeDatasets) == 1 {
+		event.ProjectDatasetID = scopeDatasets[0]
+	}
 	for _, hit := range hits {
 		event.Hits = append(event.Hits, domain.RecallHit{DatasetID: hit.DatasetID, DocumentID: hit.DocumentID})
 	}
@@ -822,7 +829,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		resp["event_id"] = event.EventID
 	}
 	if sid := strings.TrimSpace(req.SessionID); sid != "" && canTrackSession && len(hits) > 0 {
-		s.registerAnchorAdoption(ctx, agent.ID, sid, scopeDatasets, hits)
+		s.registerAnchorAdoption(ctx, agent.ID, sid, event.EventID, scopeDatasets, hits)
 	}
 	resp["hits"], resp["context"], resp["partial"] = hits, contextText, out.Partial
 	if len(out.ScopeErrors) > 0 {

@@ -329,6 +329,9 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 			if !okQA || !okTr {
 				return
 			}
+			if len(page.SessionRecalls) == 0 && len(prev.SessionRecalls) > 0 {
+				page.SessionRecalls = prev.SessionRecalls
+			}
 			page.QAOffset, page.TraceOffset = 0, 0
 		}
 		mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
@@ -553,11 +556,139 @@ func (a *App) sourceContext(c *ui.Context, s *pane) {
 	})
 }
 
+func sessionRecallSummary(recalls []api.SessionRecallHit) string {
+	total, adopted := len(recalls), 0
+	for _, h := range recalls {
+		if h.AdoptionStatus == "read" || h.AdoptionStatus == "edit" {
+			adopted++
+		}
+	}
+	if adopted > 0 {
+		return fmt.Sprintf("本次会话：召回 %d 条记忆（%d 条已采纳）", total, adopted)
+	}
+	return fmt.Sprintf("本次会话：召回 %d 条记忆", total)
+}
+
+func sessionRecallHitTitle(h api.SessionRecallHit) string {
+	if h.HitKind == "raw_qa" {
+		return "历史问答片段"
+	}
+	if t := strings.TrimSpace(h.Title); t != "" {
+		return t
+	}
+	return h.DocumentID
+}
+
+func sessionRecallAdoptionLabel(status string) (string, ui.Color) {
+	switch status {
+	case "edit":
+		return "本会话已改关联文件", tok.OK
+	case "read":
+		return "本会话已读关联文件", tok.Accent
+	default:
+		return "", ui.Color{}
+	}
+}
+
+func (a *App) openSessionRecallHit(hit api.SessionRecallHit) {
+	if hit.LifecycleState == "deleted" || hit.DatasetID == "" || hit.DocumentID == "" {
+		return
+	}
+	origin := a.readingLocation()
+	if hit.HitKind == "raw_qa" {
+		_ = a.openReadingResult(Item{ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: KindRawQA}, origin)
+		return
+	}
+	title := sessionRecallHitTitle(hit)
+	if hit.LifecycleState == "superseded" {
+		for idx, p := range a.Config.Projects {
+			if api.SameDataset(p.Dataset, hit.DatasetID) {
+				a.navigateKind("知识", idx, "遗忘盒子")
+				target := a.state()
+				it := Item{ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: "遗忘盒子", Title: title}
+				a.searchOrigin, a.searchPane, a.searchAnchor = origin, target, &it
+				a.selectForgottenMemory(target, it)
+				return
+			}
+		}
+		return
+	}
+	_ = a.openReadingResult(Item{
+		ID:       hit.DocumentID,
+		Dataset:  hit.DatasetID,
+		Kind:     "知识",
+		Title:    title,
+		Document: &Document{ID: hit.DocumentID, Dataset: hit.DatasetID, Name: title},
+	}, origin)
+}
+
+func (a *App) renderSessionRecallsStrip(c *ui.Context, s *pane, item Item, recalls []api.SessionRecallHit) {
+	if len(recalls) == 0 {
+		return
+	}
+	toggleKey := "__session_recalls__/" + item.Key()
+	expanded := s.Tools != nil && s.Tools[toggleKey]
+	summary := sessionRecallSummary(recalls)
+	ui.Column(c).FillWidth().Margin(sp2, 0, sp1, 0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Padding(sp2, 0, sp1, 0).Gap(sp1).Children(func() {
+		head := ui.ButtonBase(c.Key("session-recalls-toggle-"+item.Key())).Role(ui.RoleButton).Label(summary).
+			Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+		head.Background(kitui.HoverColor(head, "session-recalls-head-"+item.Key(), ui.Transparent, tok.Hover))
+		head.Children(func() {
+			ico := kitui.IconChev
+			if expanded {
+				ico = kitui.IconDown
+			}
+			ui.Icon(c, ico).FontSize(12).TextColor(tok.Text3).Shrink(0)
+			ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text2).FontFeatures("tnum").SingleLine().Grow(1).MinWidth(0)
+		}).OnClick(func() {
+			if s.Tools == nil {
+				s.Tools = map[string]bool{}
+			}
+			s.Tools[toggleKey] = !s.Tools[toggleKey]
+		})
+		if !expanded {
+			return
+		}
+		ui.Column(c).FillWidth().Padding(0, 0, sp1, sp4).Gap(sp1).Children(func() {
+			for _, hit := range recalls {
+				h := hit
+				title := sessionRecallHitTitle(h)
+				adoptLabel, adoptColor := sessionRecallAdoptionLabel(h.AdoptionStatus)
+				rowKey := "session-recall-row-" + item.Key() + "-" + h.DatasetID + "-" + h.DocumentID
+				disabled := h.LifecycleState == "deleted"
+				btn := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Label(title).
+					Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+				if disabled {
+					btn.Disabled(true).Background(ui.Transparent)
+				} else {
+					btn.Background(kitui.HoverColor(btn, "session-recall-bg-"+rowKey, ui.Transparent, tok.Hover))
+				}
+				btn.Children(func() {
+					titleColor := tok.Text1
+					if disabled || h.LifecycleState == "superseded" {
+						titleColor = tok.Text3
+					}
+					ui.Text(c, title).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(titleColor).SingleLine().Grow(1).MinWidth(0)
+					if h.LifecycleState == "superseded" {
+						ui.Text(c, "已入遗忘盒子").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine().Shrink(0)
+					} else if h.LifecycleState == "deleted" {
+						ui.Text(c, "已删除").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine().Shrink(0)
+					}
+					if adoptLabel != "" {
+						ui.Text(c, adoptLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(adoptColor).SingleLine().Shrink(0)
+					}
+				}).OnClick(func() { a.openSessionRecallHit(h) })
+			}
+		})
+	})
+}
+
 func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 	page := sessionHistoryFor(s, item)
 	if page == nil {
 		return false
 	}
+	a.renderSessionRecallsStrip(c, s, item, page.SessionRecalls)
 	subTotal, hasSubs := max(item.SubagentTotalCount, len(item.Subagents)), len(item.Subagents) > 0
 	if !hasSubs {
 		s.SessionSubagents = false

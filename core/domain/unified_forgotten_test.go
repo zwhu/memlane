@@ -185,3 +185,25 @@ INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,c
 		})
 	}
 }
+
+func TestRestoreForgottenMemoryTransfersAdoptionCounts(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,lifecycle_state,superseded_by_id,recall_total,meta_json,created_at,updated_at,sort_ts_desc_key)
+		VALUES
+		('old-v1','d','memory','Old v1','body','h1','superseded','new-v2',1,'{"recall_auto":1,"recall_rev":1,"recall_adopted_sessions":1,"recall_adopted_reads":1,"recall_adopted_edits":0,"last_adopted_at":"2026-12-10T01:00:00.000000Z"}','2026-12-10T00:00:00Z','2026-12-10T00:00:00Z',100),
+		('new-v2','d','memory','New v2','body2','h2','active',NULL,3,'{"recall_auto":2,"recall_explicit":1,"recall_rev":3,"recall_adopted_sessions":2,"recall_adopted_reads":1,"recall_adopted_edits":2,"last_adopted_at":"2026-12-15T02:00:00.000000Z"}','2026-12-15T00:00:00Z','2026-12-15T00:00:00Z',50)`))
+
+	must(t, s.RestoreForgottenMemory(ctx, "d", "old-v1", func(context.Context, *sql.Tx, string, string, []string) error { return nil }))
+
+	winner, err := s.RecallCount(ctx, "d", "old-v1")
+	must(t, err)
+	if winner.TotalHits != 4 || winner.AdoptedSessions != 3 || winner.AdoptedReads != 2 || winner.AdoptedEdits != 2 || winner.LastAdoptedAt != "2026-12-15T02:00:00.000000Z" {
+		t.Fatalf("winner recall/adoption not merged: %+v", winner)
+	}
+	loser, err := s.RecallCount(ctx, "d", "new-v2")
+	must(t, err)
+	if loser.TotalHits != 0 || loser.AdoptedSessions != 0 || loser.AdoptedReads != 0 || loser.AdoptedEdits != 0 || loser.LastAdoptedAt != "" {
+		t.Fatalf("loser recall/adoption not cleared: %+v", loser)
+	}
+}

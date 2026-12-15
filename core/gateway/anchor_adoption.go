@@ -37,6 +37,7 @@ const (
 type adoptionMemory struct {
 	anchors []string
 	turn    int // session QA turn count at the latest registration
+	eventID string
 	// Per-session credit state: never reset by re-registration, so one session
 	// counts at most once toward recall_adopted_sessions/_reads/_edits.
 	session, read, edit bool
@@ -86,9 +87,14 @@ func (a *anchorAdoptionTracker) lookupLocked(agentID, sessionID, datasetID strin
 // register opens (or refreshes) the observation window for recalled memories
 // and their repo-relative anchor paths.
 func (a *anchorAdoptionTracker) register(agentID, sessionID, datasetID string, anchors map[string][]string) {
+	a.registerWithEvent(agentID, sessionID, datasetID, "", anchors)
+}
+
+func (a *anchorAdoptionTracker) registerWithEvent(agentID, sessionID, datasetID, eventID string, anchors map[string][]string) {
 	if len(anchors) == 0 {
 		return
 	}
+	eventID = strings.TrimSpace(eventID)
 	filtered := make(map[string][]string, len(anchors))
 	for id, rawPaths := range anchors {
 		id = strings.TrimSpace(id)
@@ -138,6 +144,9 @@ func (a *anchorAdoptionTracker) register(agentID, sessionID, datasetID string, a
 			sess.memories[id] = mem
 		}
 		mem.anchors, mem.turn = paths, sess.turns
+		if eventID != "" {
+			mem.eventID = eventID
+		}
 	}
 	for len(a.order) > maxAdoptionSessions {
 		delete(a.sessions, a.order[0])
@@ -204,7 +213,13 @@ func (a *anchorAdoptionTracker) observe(agentID, sessionID, datasetID string, pa
 		if sess.turns-mem.turn > adoptionTurnBudget || !mem.touchedBy(paths) {
 			continue
 		}
-		in := domain.AnchorAdoptionInput{DatasetID: key.datasetID, DocumentID: id, AdoptedAt: domain.FormatUTCMicro(now)}
+		in := domain.AnchorAdoptionInput{
+			DatasetID:  key.datasetID,
+			DocumentID: id,
+			AgentID:    key.agentID,
+			EventID:    mem.eventID,
+			AdoptedAt:  domain.FormatUTCMicro(now),
+		}
 		switch {
 		case edit && !mem.edit:
 			in.AddEdit, mem.edit = true, true
@@ -478,7 +493,7 @@ func (s *Server) observeAnchorAdoption(ctx context.Context, agent domain.Agent, 
 // memories in the session's project datasets. Anchors come from the bound
 // code_anchors_json plus path-shaped tokens in the hit text, so freshly
 // distilled memories work before the periodic anchor check binds them.
-func (s *Server) registerAnchorAdoption(ctx context.Context, agentID, sessionID string, datasets []string, hits []engine.SearchHit) {
+func (s *Server) registerAnchorAdoption(ctx context.Context, agentID, sessionID, eventID string, datasets []string, hits []engine.SearchHit) {
 	byDataset := map[string][]engine.SearchHit{}
 	for _, hit := range hits {
 		if hit.DocumentID == "" || strings.HasPrefix(hit.DocumentID, "rawqa:") || !slices.Contains(datasets, hit.DatasetID) {
@@ -492,21 +507,25 @@ func (s *Server) registerAnchorAdoption(ctx context.Context, agentID, sessionID 
 			ids = append(ids, hit.DocumentID)
 		}
 		bound := map[string][]string{}
+		contents := map[string]string{}
 		rawIDs, _ := json.Marshal(ids)
-		rows, err := s.store.Reader().QueryContext(ctx, `SELECT id,code_anchors_json FROM memories
- WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?)) AND json_array_length(code_anchors_json)>0`, dataset, string(rawIDs))
+		rows, err := s.store.Reader().QueryContext(ctx, `SELECT id,code_anchors_json,content FROM memories
+ WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))`, dataset, string(rawIDs))
 		if err != nil {
 			log.Printf("gateway anchor adoption anchors: %s", sanitizeError(err))
 		} else {
 			for rows.Next() {
-				var id, raw string
-				var anchors []codeAnchor
-				if rows.Scan(&id, &raw) != nil || json.Unmarshal([]byte(raw), &anchors) != nil {
+				var id, raw, content string
+				if rows.Scan(&id, &raw, &content) != nil {
 					continue
 				}
-				for _, anchor := range anchors {
-					if validAnchorPath(anchor.Path) && !slices.Contains(bound[id], anchor.Path) {
-						bound[id] = append(bound[id], anchor.Path)
+				contents[id] = content
+				var anchors []codeAnchor
+				if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &anchors) == nil {
+					for _, anchor := range anchors {
+						if validAnchorPath(anchor.Path) && !slices.Contains(bound[id], anchor.Path) {
+							bound[id] = append(bound[id], anchor.Path)
+						}
 					}
 				}
 			}
@@ -518,7 +537,11 @@ func (s *Server) registerAnchorAdoption(ctx context.Context, agentID, sessionID 
 		register := map[string][]string{}
 		for _, hit := range group {
 			paths := bound[hit.DocumentID]
-			for _, token := range anchorPathTokens(hit.Title+" "+hit.Snippet, nil) {
+			text := hit.Title + "\n" + hit.Snippet
+			if full, ok := contents[hit.DocumentID]; ok && full != "" {
+				text = hit.Title + "\n" + full
+			}
+			for _, token := range anchorPathTokens(text, nil) {
 				if !slices.Contains(paths, token) {
 					paths = append(paths, token)
 				}
@@ -527,6 +550,6 @@ func (s *Server) registerAnchorAdoption(ctx context.Context, agentID, sessionID 
 				register[hit.DocumentID] = paths[:min(len(paths), maxAdoptionAnchors)]
 			}
 		}
-		s.adoption.register(agentID, sessionID, dataset, register)
+		s.adoption.registerWithEvent(agentID, sessionID, dataset, eventID, register)
 	}
 }

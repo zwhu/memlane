@@ -36,12 +36,24 @@ type sessionTrace struct {
 	Error     string          `json:"error_message"`
 }
 
+type sessionRecallHit struct {
+	DatasetID      string `json:"dataset_id"`
+	DocumentID     string `json:"document_id"`
+	HitKind        string `json:"hit_kind"`
+	Title          string `json:"title,omitempty"`
+	LifecycleState string `json:"lifecycle_state,omitempty"`
+	AdoptionStatus string `json:"adoption_status"`
+	RecalledAt     string `json:"recalled_at,omitempty"`
+	Channel        string `json:"channel,omitempty"`
+}
+
 type sessionHistoryResult struct {
-	Label     string
-	MsgCount  int
-	ToolCalls int
-	QAs       []sessionQA
-	Traces    []sessionTrace
+	Label          string
+	MsgCount       int
+	ToolCalls      int
+	QAs            []sessionQA
+	Traces         []sessionTrace
+	SessionRecalls []sessionRecallHit
 }
 
 func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (sessionHistoryResult, string, error) {
@@ -109,9 +121,146 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 			}
 			out.Traces = append(out.Traces, item)
 		}
+		if qaOffset == 0 && traceOffset == 0 {
+			recalls, err := loadSessionRecalls(ctx, tx, sess)
+			if err != nil {
+				return err
+			}
+			out.SessionRecalls = recalls
+		}
 		return nil
 	})
 	return out, s.cursors.encode(binding, []string{strconv.FormatInt(upper, 10)}), err
+}
+
+func adoptionStatusRank(status string) int {
+	switch status {
+	case "edit":
+		return 2
+	case "read":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func loadSessionRecalls(ctx context.Context, tx *sql.Tx, sess rawItem) ([]sessionRecallHit, error) {
+	if strings.TrimSpace(sess.SessionID) == "" || strings.TrimSpace(sess.AgentID) == "" {
+		return nil, nil
+	}
+	type eventRow struct {
+		payloadJSON string
+		createdAt   string
+	}
+	rows, err := readRows(ctx, tx, `SELECT payload_json,created_at FROM ops_records
+		WHERE kind='recall_event' AND (scope_id=?1 OR scope_id='') AND subject_id=?2
+		AND json_extract(payload_json,'$.session_id')=?3
+		ORDER BY created_at ASC, id ASC`, []any{sess.DatasetID, sess.AgentID, sess.SessionID}, func(row rowScanner) (eventRow, error) {
+		var r eventRow
+		err := row.Scan(&r.payloadJSON, &r.createdAt)
+		return r, err
+	})
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	var out []sessionRecallHit
+	index := map[[2]string]int{}
+	for _, r := range rows {
+		var payload struct {
+			Channel string `json:"channel"`
+			UserID  string `json:"user_id"`
+			Hits    []struct {
+				DatasetID  string `json:"dataset_id"`
+				DocumentID string `json:"document_id"`
+			} `json:"hits"`
+			AdoptedReads []string `json:"adopted_reads"`
+			AdoptedEdits []string `json:"adopted_edits"`
+		}
+		if json.Unmarshal([]byte(r.payloadJSON), &payload) != nil {
+			continue
+		}
+		if uid := strings.TrimSpace(payload.UserID); uid != "" && sess.UserID != "" && uid != sess.UserID {
+			continue
+		}
+		reads := make(map[string]bool, len(payload.AdoptedReads))
+		for _, id := range payload.AdoptedReads {
+			reads[id] = true
+		}
+		edits := make(map[string]bool, len(payload.AdoptedEdits))
+		for _, id := range payload.AdoptedEdits {
+			edits[id] = true
+		}
+		for _, h := range payload.Hits {
+			ds, doc := strings.TrimSpace(h.DatasetID), strings.TrimSpace(h.DocumentID)
+			if ds == "" || doc == "" {
+				continue
+			}
+			status := "none"
+			if edits[doc] {
+				status = "edit"
+			} else if reads[doc] {
+				status = "read"
+			}
+			key := [2]string{ds, doc}
+			if idx, ok := index[key]; ok {
+				if adoptionStatusRank(status) > adoptionStatusRank(out[idx].AdoptionStatus) {
+					out[idx].AdoptionStatus = status
+				}
+				if r.createdAt > out[idx].RecalledAt {
+					out[idx].RecalledAt = r.createdAt
+				}
+				if out[idx].Channel == "" && payload.Channel != "" {
+					out[idx].Channel = payload.Channel
+				}
+				continue
+			}
+			hitKind := "memory"
+			if strings.HasPrefix(doc, "rawqa:") {
+				hitKind = "raw_qa"
+			}
+			index[key] = len(out)
+			out = append(out, sessionRecallHit{
+				DatasetID:      ds,
+				DocumentID:     doc,
+				HitKind:        hitKind,
+				AdoptionStatus: status,
+				RecalledAt:     r.createdAt,
+				Channel:        payload.Channel,
+			})
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	byDataset := map[string][]string{}
+	for _, hit := range out {
+		if hit.HitKind == "memory" {
+			byDataset[hit.DatasetID] = append(byDataset[hit.DatasetID], hit.DocumentID)
+		}
+	}
+	for ds, ids := range byDataset {
+		rawIDs, _ := json.Marshal(ids)
+		memRows, err := tx.QueryContext(ctx, `SELECT id,title,lifecycle_state FROM memories
+			WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))`, ds, string(rawIDs))
+		if err != nil {
+			return nil, err
+		}
+		for memRows.Next() {
+			var id, title, state string
+			if memRows.Scan(&id, &title, &state) == nil {
+				if idx, ok := index[[2]string{ds, id}]; ok {
+					out[idx].Title = title
+					out[idx].LifecycleState = state
+				}
+			}
+		}
+		memErr := memRows.Err()
+		memRows.Close()
+		if memErr != nil {
+			return nil, memErr
+		}
+	}
+	return out, nil
 }
 
 type archivedSessionQA struct {

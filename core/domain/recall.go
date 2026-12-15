@@ -15,6 +15,7 @@ type RecallHit struct{ DatasetID, DocumentID string }
 
 type RecallEventInput struct {
 	AgentID, EventID, Channel, ReceivedAt string
+	ProjectDatasetID, SessionID, UserID   string
 	Hits                                  []RecallHit
 	Queries                               []string // Canonical primary and expansion terms, when expansion was used.
 }
@@ -35,6 +36,7 @@ type RecallDocCount struct {
 // touch, AddRead/AddEdit only on the first read/edit touch in that session.
 type AnchorAdoptionInput struct {
 	DatasetID, DocumentID        string
+	AgentID, EventID             string
 	AddSession, AddRead, AddEdit bool
 	AdoptedAt                    string
 }
@@ -146,15 +148,23 @@ func (s *UnifiedStore) recordUnifiedRecall(ctx context.Context, in RecallEventIn
 	for _, h := range hits {
 		eventHits = append(eventHits, map[string]string{"dataset_id": h.DatasetID, "document_id": h.DocumentID})
 	}
-	payload, err := json.Marshal(map[string]any{"channel": in.Channel, "request_hash": hash, "query_hit_count": len(hits), "queries": in.Queries, "hits": eventHits})
+	payloadMap := map[string]any{"channel": in.Channel, "request_hash": hash, "query_hit_count": len(hits), "queries": in.Queries, "hits": eventHits}
+	if sid := strings.TrimSpace(in.SessionID); sid != "" {
+		payloadMap["session_id"] = sid
+	}
+	if uid := strings.TrimSpace(in.UserID); uid != "" {
+		payloadMap["user_id"] = uid
+	}
+	payload, err := json.Marshal(payloadMap)
 	if err != nil {
 		return false, err
 	}
+	scopeID := strings.TrimSpace(in.ProjectDatasetID)
 	now := defaultText(in.ReceivedAt, NowUTCMicro())
 	inserted := false
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
 		existing, err := queryScalar[string](ctx, tx, `SELECT coalesce(json_extract(payload_json,'$.request_hash'),'') FROM ops_records
-			WHERE kind='recall_event' AND scope_id='' AND subject_id=? AND ref_id=?`, in.AgentID, in.EventID)
+			WHERE id='recall:event:'||json_array(?,?) AND kind='recall_event'`, in.AgentID, in.EventID)
 		if err == nil {
 			if existing != hash {
 				return ErrConflict
@@ -164,8 +174,8 @@ func (s *UnifiedStore) recordUnifiedRecall(ctx context.Context, in RecallEventIn
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,subject_id,ref_id,status,payload_json,created_at,updated_at)
-			VALUES('recall:event:'||json_array(?,?),'recall_event',?,?,'committed',?,?,?)`, in.AgentID, in.EventID, in.AgentID, in.EventID, string(payload), now, now); err != nil {
+		if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+			VALUES('recall:event:'||json_array(?,?),'recall_event',?,?,?,'committed',?,?,?)`, in.AgentID, in.EventID, scopeID, in.AgentID, in.EventID, string(payload), now, now); err != nil {
 			return err
 		}
 		for _, hit := range hits {
@@ -225,10 +235,66 @@ func (s *UnifiedStore) RecordMemoryAnchorAdoption(ctx context.Context, in Anchor
 		'$.recall_rev',coalesce(json_extract(meta_json,'$.recall_rev'),0)+1,
 		'$.last_adopted_at',max(coalesce(json_extract(meta_json,'$.last_adopted_at'),''),?)) WHERE dataset_id=? AND id=? AND lifecycle_state IN ('active','stale')`,
 			in.AddSession, in.AddRead, in.AddEdit, at, in.DatasetID, in.DocumentID)
+		if err != nil {
+			return err
+		}
 		updated = n > 0
-		return err
+		if !updated || (!in.AddRead && !in.AddEdit) {
+			return nil
+		}
+		agentID, eventID := strings.TrimSpace(in.AgentID), strings.TrimSpace(in.EventID)
+		if agentID == "" || eventID == "" {
+			return nil
+		}
+		return appendRecallEventAdoptionTx(ctx, tx, agentID, eventID, in.DocumentID, in.AddRead, in.AddEdit, at)
 	})
 	return updated && err == nil, err
+}
+
+func appendRecallEventAdoptionTx(ctx context.Context, tx *sql.Tx, agentID, eventID, docID string, addRead, addEdit bool, at string) error {
+	var rawPayload string
+	err := tx.QueryRowContext(ctx, `SELECT payload_json FROM ops_records WHERE id='recall:event:'||json_array(?,?) AND kind='recall_event'`, agentID, eventID).Scan(&rawPayload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(rawPayload), &payload); err != nil || payload == nil {
+		return nil
+	}
+	changed := false
+	appendUnique := func(field string) {
+		var list []string
+		if existing, ok := payload[field].([]any); ok {
+			for _, v := range existing {
+				if text, ok := v.(string); ok && text != "" {
+					list = append(list, text)
+				}
+			}
+		}
+		if !slices.Contains(list, docID) {
+			list = append(list, docID)
+			payload[field] = list
+			changed = true
+		}
+	}
+	if addRead {
+		appendUnique("adopted_reads")
+	}
+	if addEdit {
+		appendUnique("adopted_edits")
+	}
+	if !changed {
+		return nil
+	}
+	nextPayload, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return execSQL(ctx, tx, `UPDATE ops_records SET payload_json=?,updated_at=? WHERE id='recall:event:'||json_array(?,?) AND kind='recall_event'`,
+		string(nextPayload), at, agentID, eventID)
 }
 
 func (s *UnifiedStore) RecallCount(ctx context.Context, dataset, id string) (RecallDocCount, error) {

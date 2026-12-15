@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -327,5 +329,81 @@ func TestAdoptionRelPathCanonicalizesSymlinks(t *testing.T) {
 	got := adoptionRelPath(filepath.Join(symRoot, "core", "gateway", "hooks.go"), []string{canonRoot})
 	if got != "core/gateway/hooks.go" {
 		t.Fatalf("adoptionRelPath via symlink = %q, want %q", got, "core/gateway/hooks.go")
+	}
+}
+
+func TestAnchorAdoptionFullContentRegistrationAndRecallsEndpoint(t *testing.T) {
+	s, store, fake := testServer(t, nil)
+	grantTestProject(t, s, domain.AccessMaintain)
+	enableToolEvidence(t, store)
+	project, err := store.GetProject(t.Context(), "p")
+	must(t, err)
+	root := project.Aliases[0]
+
+	// Seed 3 memories:
+	// 1. Project memory whose file path only appears in full content tail (Snippet omits it).
+	// 2. Pure conceptual project memory (no path in title/content/anchors).
+	// 3. Common memory that mentions a path (must still report has_file_anchors=false).
+	_, err = store.Writer().ExecContext(t.Context(), `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,code_anchors_json,lifecycle_state,meta_json,created_at,updated_at)
+		VALUES
+		('m-tail','ds','memory','Tail path memory','Leading summary without paths.\n...\nSee core/gateway/tail_anchor.go for details.','h1','[]','active','{}','',''),
+		('m-concept','ds','memory','Pure concept','Always prefer simple explicit error handling.','h2','[]','active','{}','',''),
+		('m-common','common','common','Common note','Mentions core/gateway/tail_anchor.go in common memory.','h3','[]','active','{}','','')`)
+	must(t, err)
+
+	// Recall m-tail with a truncated Snippet that does NOT contain the path.
+	adoptionRecall(t, s, fake, "sess-tail", engine.SearchHit{
+		DatasetID:  "ds",
+		DocumentID: "m-tail",
+		Title:      "Tail path memory",
+		Snippet:    "Leading summary without paths.",
+	})
+
+	// Verify recall_event recorded session_id and project scope_id.
+	var scopeID, sid string
+	must(t, store.Reader().QueryRowContext(t.Context(), `SELECT scope_id,coalesce(json_extract(payload_json,'$.session_id'),'')
+		FROM ops_records WHERE kind='recall_event' AND subject_id='agent' ORDER BY created_at DESC LIMIT 1`).Scan(&scopeID, &sid))
+	if scopeID != "ds" || sid != "sess-tail" {
+		t.Fatalf("recall_event scope/session = (%q,%q), want (ds,sess-tail)", scopeID, sid)
+	}
+
+	// Reading the tail-anchored file credits adoption in both memories.meta_json and recall_event payload_json.
+	readBody := fmt.Sprintf(`{"project_id":"p","session_id":"sess-tail","kind":"capture_trace",
+		"content":{"origin_function":"read_file","status":"success","method_params":{"Path":%q}}}`,
+		filepath.Join(root, "core", "gateway", "tail_anchor.go"))
+	checkTraceSkip(t, s, readBody, traceSkipLowSignal)
+	wantAdoption(t, store, "m-tail", 1, 1, 0)
+
+	var readsJSON string
+	must(t, store.Reader().QueryRowContext(t.Context(), `SELECT coalesce(json_extract(payload_json,'$.adopted_reads'),'')
+		FROM ops_records WHERE kind='recall_event' AND subject_id='agent' ORDER BY created_at DESC LIMIT 1`).Scan(&readsJSON))
+	if readsJSON != `["m-tail"]` {
+		t.Fatalf("recall_event adopted_reads = %q, want [\"m-tail\"]", readsJSON)
+	}
+
+	// Query GET /api/knowledge/recalls for each memory and verify has_file_anchors + counts.
+	queryRecall := func(ds, doc string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/knowledge/recalls?dataset_id="+ds+"&document_id="+doc, nil)
+		req.Header.Set("Authorization", "Bearer "+s.cfg.ManagementToken)
+		rec := recordTestRequest(s.Handler(), req)
+		if rec.Code != 200 {
+			t.Fatalf("GET /api/knowledge/recalls (%s/%s) status %d: %s", ds, doc, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		must(t, json.Unmarshal(rec.Body.Bytes(), &out))
+		return out
+	}
+	tailResp := queryRecall("ds", "m-tail")
+	if tailResp["has_file_anchors"] != true || tailResp["count"] != float64(1) || tailResp["explicit_count"] != float64(1) || tailResp["adopted_sessions"] != float64(1) || tailResp["adopted_reads"] != float64(1) {
+		t.Fatalf("m-tail /api/knowledge/recalls = %+v", tailResp)
+	}
+	conceptResp := queryRecall("ds", "m-concept")
+	if conceptResp["has_file_anchors"] != false {
+		t.Fatalf("m-concept has_file_anchors = %v, want false", conceptResp["has_file_anchors"])
+	}
+	commonResp := queryRecall("common", "m-common")
+	if commonResp["has_file_anchors"] != false {
+		t.Fatalf("m-common has_file_anchors = %v, want false", commonResp["has_file_anchors"])
 	}
 }

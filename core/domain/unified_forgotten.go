@@ -198,14 +198,19 @@ func (s *UnifiedStore) RestoreForgottenMemory(ctx context.Context, datasetID, me
 
 func transferForgottenRecall(ctx context.Context, tx *sql.Tx, dataset, from, to string) error {
 	var total, auto, explicit, rev int
-	var last string
-	err := tx.QueryRowContext(ctx, `SELECT coalesce(sum(total),0),coalesce(sum(auto),0),coalesce(sum(explicit),0),coalesce(sum(rev),0),coalesce(max(last),'')
+	var adoptedSessions, adoptedReads, adoptedEdits int
+	var last, lastAdopted string
+	err := tx.QueryRowContext(ctx, `SELECT coalesce(sum(total),0),coalesce(sum(auto),0),coalesce(sum(explicit),0),coalesce(sum(rev),0),coalesce(max(last),''),
+ coalesce(sum(adopted_sessions),0),coalesce(sum(adopted_reads),0),coalesce(sum(adopted_edits),0),coalesce(max(last_adopted),'')
  FROM (
  SELECT recall_total AS total,json_extract(meta_json,'$.recall_auto') AS auto,json_extract(meta_json,'$.recall_explicit') AS explicit,
- json_extract(meta_json,'$.recall_rev') AS rev,json_extract(meta_json,'$.last_recalled_at') AS last FROM memories WHERE dataset_id=? AND id=?
+ json_extract(meta_json,'$.recall_rev') AS rev,json_extract(meta_json,'$.last_recalled_at') AS last,
+ json_extract(meta_json,'$.recall_adopted_sessions') AS adopted_sessions,json_extract(meta_json,'$.recall_adopted_reads') AS adopted_reads,
+ json_extract(meta_json,'$.recall_adopted_edits') AS adopted_edits,json_extract(meta_json,'$.last_adopted_at') AS last_adopted FROM memories WHERE dataset_id=? AND id=?
  UNION ALL SELECT json_extract(payload_json,'$.total_hits'),json_extract(payload_json,'$.auto_hits'),json_extract(payload_json,'$.explicit_hits'),
- json_extract(payload_json,'$.rev'),json_extract(payload_json,'$.last_recalled_at') FROM ops_records
- WHERE kind='recall_count' AND scope_id=? AND subject_id=? AND ref_id='count')`, dataset, from, dataset, from).Scan(&total, &auto, &explicit, &rev, &last)
+ json_extract(payload_json,'$.rev'),json_extract(payload_json,'$.last_recalled_at'),0,0,0,'' FROM ops_records
+ WHERE kind='recall_count' AND scope_id=? AND subject_id=? AND ref_id='count')`, dataset, from, dataset, from).Scan(
+		&total, &auto, &explicit, &rev, &last, &adoptedSessions, &adoptedReads, &adoptedEdits, &lastAdopted)
 	if err != nil {
 		return err
 	}
@@ -213,12 +218,17 @@ func transferForgottenRecall(ctx context.Context, tx *sql.Tx, dataset, from, to 
  '$.recall_auto',coalesce(json_extract(meta_json,'$.recall_auto'),0)+?,
  '$.recall_explicit',coalesce(json_extract(meta_json,'$.recall_explicit'),0)+?,
  '$.recall_rev',coalesce(json_extract(meta_json,'$.recall_rev'),0)+?,
- '$.last_recalled_at',max(coalesce(json_extract(meta_json,'$.last_recalled_at'),''),?))
- WHERE dataset_id=? AND id=?`, total, auto, explicit, rev, last, dataset, to); err != nil {
+ '$.last_recalled_at',max(coalesce(json_extract(meta_json,'$.last_recalled_at'),''),?),
+ '$.recall_adopted_sessions',coalesce(json_extract(meta_json,'$.recall_adopted_sessions'),0)+?,
+ '$.recall_adopted_reads',coalesce(json_extract(meta_json,'$.recall_adopted_reads'),0)+?,
+ '$.recall_adopted_edits',coalesce(json_extract(meta_json,'$.recall_adopted_edits'),0)+?,
+ '$.last_adopted_at',max(coalesce(json_extract(meta_json,'$.last_adopted_at'),''),?))
+ WHERE dataset_id=? AND id=?`, total, auto, explicit, rev, last, adoptedSessions, adoptedReads, adoptedEdits, lastAdopted, dataset, to); err != nil {
 		return err
 	}
 	if err := execSQL(ctx, tx, `UPDATE memories SET recall_total=0,
- meta_json=json_remove(meta_json,'$.recall_auto','$.recall_explicit','$.recall_rev','$.last_recalled_at')
+ meta_json=json_remove(meta_json,'$.recall_auto','$.recall_explicit','$.recall_rev','$.last_recalled_at',
+  '$.recall_adopted_sessions','$.recall_adopted_reads','$.recall_adopted_edits','$.last_adopted_at')
  WHERE dataset_id=? AND id=?`, dataset, from); err != nil {
 		return err
 	}

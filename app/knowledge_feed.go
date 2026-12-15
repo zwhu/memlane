@@ -351,23 +351,50 @@ func (c ProjectControlClient) knowledgeRecall(ctx context.Context, i Item) (*Kno
 }
 
 func knowledgeRecallLabel(c *ui.Context, i Item) {
-	if i.Kind == "知识" {
-		v4RecallChip(c, i)
+	if i.Kind != "知识" {
+		return
 	}
+	v4RecallChip(c, i)
+	if sub := knowledgeDetailAdoptionSubtext(i.RecallStats); sub != "" {
+		homeText(c, sub, homeMeta).FontFeatures("tnum").SingleLine().Shrink(0)
+	}
+}
+
+func knowledgeDetailAdoptionSubtext(st *KnowledgeRecallStats) string {
+	if st == nil || !st.HasFileAnchors || st.AdoptedSessions <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("· %d 场会话读改关联文件", st.AdoptedSessions)
 }
 
 func knowledgeCardRecall(i Item) (string, string) {
 	if i.RecallStats == nil {
 		return "召回 —", "已记录的检索命中次数尚未读到，请稍后重试。"
 	}
+	st := i.RecallStats
 	tip := "已记录的检索命中次数（仅统计已落账的 Agent 检索命中，人工阅读不计入；统计写入失败不阻断召回）。"
-	if i.RecallStats.StartedAt != "" {
-		tip += "自 " + displayDate(i.RecallStats.StartedAt) + " 起记录，旧历史不补算。"
+	if st.AutoCount > 0 || st.ExplicitCount > 0 {
+		tip += fmt.Sprintf(" 自动 %d 次 / 主动 %d 次。", st.AutoCount, st.ExplicitCount)
 	}
-	if i.RecallStats.LastRecalledAt != "" {
-		tip += " 最近命中：" + displayDate(i.RecallStats.LastRecalledAt)
+	if st.HasFileAnchors {
+		if st.AdoptedSessions > 0 {
+			tip += fmt.Sprintf(" 已在 %d 场自动召回会话中读取或修改关联文件（读 %d 场 / 改 %d 场）。", st.AdoptedSessions, st.AdoptedReads, st.AdoptedEdits)
+			if st.LastAdoptedAt != "" {
+				tip += " 最近采纳：" + displayDate(st.LastAdoptedAt) + "。"
+			}
+		} else {
+			tip += " 含仓库文件锚点，暂未观测到关联文件读写采纳。"
+		}
+	} else {
+		tip += " 不含单仓文件路径锚点，不统计文件读写采纳。"
 	}
-	return fmt.Sprintf("召回 %d", i.RecallStats.Count), tip
+	if st.StartedAt != "" {
+		tip += " 自 " + displayDate(st.StartedAt) + " 起记录，旧历史不补算。"
+	}
+	if st.LastRecalledAt != "" {
+		tip += " 最近命中：" + displayDate(st.LastRecalledAt)
+	}
+	return fmt.Sprintf("召回 %d", st.Count), tip
 }
 
 func (a *App) syncProjectCatalogVersion(projectID, datasetID, catalogVersion string) {

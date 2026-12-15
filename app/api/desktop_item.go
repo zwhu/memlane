@@ -52,15 +52,27 @@ type Trace struct {
 	Result    json.RawMessage `json:"method_return_value"`
 	Error     string          `json:"error_message"`
 }
+type SessionRecallHit struct {
+	DatasetID      string `json:"dataset_id"`
+	DocumentID     string `json:"document_id"`
+	HitKind        string `json:"hit_kind"`
+	Title          string `json:"title,omitempty"`
+	LifecycleState string `json:"lifecycle_state,omitempty"`
+	AdoptionStatus string `json:"adoption_status"`
+	RecalledAt     string `json:"recalled_at,omitempty"`
+	Channel        string `json:"channel,omitempty"`
+}
+
 type SessionDetail struct {
 	Session
-	Label                string  `json:"label"`
-	QAs                  []QA    `json:"qas"`
-	Traces               []Trace `json:"traces"`
-	Count                int     `json:"msg_count"`
-	ToolCount            int     `json:"tool_calls"`
-	HistoryAvailable     *bool   `json:"history_available,omitempty"`
-	HistoryMissingReason string  `json:"history_missing_reason,omitempty"`
+	Label                string             `json:"label"`
+	QAs                  []QA               `json:"qas"`
+	Traces               []Trace            `json:"traces"`
+	SessionRecalls       []SessionRecallHit `json:"session_recalls,omitempty"`
+	Count                int                `json:"msg_count"`
+	ToolCount            int                `json:"tool_calls"`
+	HistoryAvailable     *bool              `json:"history_available,omitempty"`
+	HistoryMissingReason string             `json:"history_missing_reason,omitempty"`
 }
 type Item struct {
 	RecallStats                                                                                         *KnowledgeRecallStats
@@ -86,9 +98,16 @@ type Item struct {
 }
 
 type KnowledgeRecallStats struct {
-	Count          int64  `json:"count"`
-	LastRecalledAt string `json:"last_recalled_at"`
-	StartedAt      string `json:"started_at"`
+	Count           int64  `json:"count"`
+	AutoCount       int64  `json:"auto_count"`
+	ExplicitCount   int64  `json:"explicit_count"`
+	LastRecalledAt  string `json:"last_recalled_at"`
+	StartedAt       string `json:"started_at"`
+	HasFileAnchors  bool   `json:"has_file_anchors"`
+	AdoptedSessions int64  `json:"adopted_sessions"`
+	AdoptedReads    int64  `json:"adopted_reads"`
+	AdoptedEdits    int64  `json:"adopted_edits"`
+	LastAdoptedAt   string `json:"last_adopted_at"`
 }
 
 func (i Item) Key() string {
