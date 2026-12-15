@@ -1,0 +1,289 @@
+package gateway
+
+import (
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/wire"
+	"github.com/zwhu/memlane/kit/agents"
+)
+
+func TestTraceReadPathsBackfillOnceRowIDOrderAndIdempotent(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := domain.OpenStore(filepath.Join(tmp, "memlane.sqlite3"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertProject(ctx, domain.Project{
+		ID:        "proj-h1",
+		DatasetID: "ds-h1",
+		Name:      "H1 Repo",
+		Aliases:   []string{projDir},
+	}, 0); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	// Insert traces & QAs with intentionally scrambled event_at timestamps to prove
+	// H1 orders strictly by monotonic row_id within (dataset_id, session_id, agent_id, user_id).
+	var qa1RowID, qa2RowID int64
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		ins := func(ck, kind, payload, eventAt string) (int64, error) {
+			var id int64
+			err := tx.QueryRowContext(ctx,
+				`INSERT INTO messages(
+					task_id,entry_id,capture_key,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,
+					kind,delivery_purpose,archive_state,auxiliary_kind,capture_phase,extract_phase,session_end_phase,
+					extract_result_unknown,extract_batch_id,extract_attempt_id,extract_ready_at,
+					payload_json,meta_json,event_at,updated_at
+				) VALUES(NULL,?,?,?,'ds-h1','proj-h1','sess-h1','agent-1','user-1',?,'archive_only','available','','saved','not_required','',0,'','','',?,'{}',?,?)
+				RETURNING row_id`,
+				"e_"+ck, ck, ck, kind, payload, eventAt, eventAt).Scan(&id)
+			return id, err
+		}
+
+		// Row 1: successful read_file AGENTS.md (belongs to QA 1)
+		if _, err := ins("t1", "capture_trace", `{"content":{"origin_function":"read_file","status":"ok","method_params":{"path":"AGENTS.md"}}}`, "2026-12-01T10:05:00Z"); err != nil {
+			return err
+		}
+		// Row 2: failed command -> sets seenErrInTurn for QA 1
+		if _, err := ins("t2", "capture_trace", `{"content":{"origin_function":"run_command","status":"error","error_message":"exit 1","method_params":{"command":"cat bad.md"}}}`, "2026-12-01T10:04:00Z"); err != nil {
+			return err
+		}
+		// Row 3: successful shell cat CONTEXT.md after error -> post_error_read_paths for QA 1
+		if _, err := ins("t3", "capture_trace", `{"content":{"origin_function":"bash","status":"ok","method_params":{"command":"cat CONTEXT.md","cwd":"`+projDir+`"}}}`, "2026-12-01T10:03:00Z"); err != nil {
+			return err
+		}
+		// Row 4: QA 1 (with existing FTS trace phrase that must be preserved!)
+		var err error
+		qa1RowID, err = ins("qa1", "capture_qa", `{"content":{"question":"First Q","answer":"First A"}}`, "2026-12-01T10:01:00Z")
+		if err != nil {
+			return err
+		}
+		if err := engine.InsertQASearchChunksTx(ctx, tx, "ds-h1", qa1RowID, "First Q", "First A", "2026-12-01T10:01:00Z"); err != nil {
+			return err
+		}
+		if err := engine.AppendQASearchPhrasesTx(ctx, tx, "ds-h1", qa1RowID, []string{"KEEP_OLD_TRACE_TOKEN"}); err != nil {
+			return err
+		}
+		// Row 5: QA 2
+		qa2RowID, err = ins("qa2", "capture_qa", `{"content":{"question":"Second Q","answer":"Second A"}}`, "2026-12-01T10:02:00Z")
+		if err != nil {
+			return err
+		}
+		// Row 6: trailing trace after last QA -> must attach to QA 2!
+		if _, err := ins("t4", "capture_trace", `{"content":{"origin_function":"read_file","status":"ok","method_params":{"path":"docs/product/roadmap.md"}}}`, "2026-12-01T10:00:00Z"); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed messages: %v", err)
+	}
+
+	srv := &Server{store: store}
+	touched, err := srv.runTraceReadPathsBackfillOnce(ctx)
+	if err != nil {
+		t.Fatalf("runTraceReadPathsBackfillOnce: %v", err)
+	}
+	if !slices.Equal(touched, []string{"ds-h1"}) {
+		t.Fatalf("touchedDatasets = %v, want [ds-h1]", touched)
+	}
+
+	// Verify QA 1 read_paths, post_error_read_paths, and FTS preservation.
+	var meta1Raw string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT meta_json FROM messages WHERE row_id=?`, qa1RowID).Scan(&meta1Raw); err != nil {
+		t.Fatalf("query qa1: %v", err)
+	}
+	var meta1 struct {
+		ReadPaths          []string `json:"read_paths"`
+		PostErrorReadPaths []string `json:"post_error_read_paths"`
+	}
+	if err := json.Unmarshal([]byte(meta1Raw), &meta1); err != nil {
+		t.Fatalf("unmarshal qa1 meta: %v", err)
+	}
+	if !slices.Equal(meta1.ReadPaths, []string{"AGENTS.md", "CONTEXT.md"}) {
+		t.Fatalf("qa1 read_paths = %v, want [AGENTS.md CONTEXT.md]", meta1.ReadPaths)
+	}
+	if !slices.Equal(meta1.PostErrorReadPaths, []string{"CONTEXT.md"}) {
+		t.Fatalf("qa1 post_error_read_paths = %v, want [CONTEXT.md]", meta1.PostErrorReadPaths)
+	}
+
+	var phraseExact string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT phrase_exact_tokens FROM search_chunks WHERE dataset_id='ds-h1' AND source_kind='qa' AND message_row_id=? LIMIT 1`,
+		qa1RowID).Scan(&phraseExact); err != nil {
+		t.Fatalf("query qa1 search_chunks: %v", err)
+	}
+	wantOldExact, _ := engine.TokenizeLexical("KEEP_OLD_TRACE_TOKEN")
+	wantNewExact, _ := engine.TokenizeLexical("AGENTS.md")
+	if len(wantOldExact) == 0 || len(wantNewExact) == 0 ||
+		!strings.Contains(phraseExact, wantOldExact[0]) || !strings.Contains(phraseExact, wantNewExact[0]) {
+		t.Fatalf("qa1 phrase_exact_tokens = %q, want both %q and %q", phraseExact, wantOldExact, wantNewExact)
+	}
+
+	// Verify QA 2 received trailing docs/product/roadmap.md.
+	var meta2Raw string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT meta_json FROM messages WHERE row_id=?`, qa2RowID).Scan(&meta2Raw); err != nil {
+		t.Fatalf("query qa2: %v", err)
+	}
+	var meta2 struct {
+		ReadPaths []string `json:"read_paths"`
+	}
+	if err := json.Unmarshal([]byte(meta2Raw), &meta2); err != nil {
+		t.Fatalf("unmarshal qa2 meta: %v", err)
+	}
+	if !slices.Equal(meta2.ReadPaths, []string{"docs/product/roadmap.md"}) {
+		t.Fatalf("qa2 read_paths = %v, want [docs/product/roadmap.md]", meta2.ReadPaths)
+	}
+
+	// Original capture_trace rows must still be untouched (4 rows).
+	var traceCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE kind='capture_trace'`).Scan(&traceCount); err != nil {
+		t.Fatalf("count traces: %v", err)
+	}
+	if traceCount != 4 {
+		t.Fatalf("traceCount = %d, want 4", traceCount)
+	}
+
+	// Second call must be an O(1) idempotent no-op via ops_records marker.
+	touched2, err := srv.runTraceReadPathsBackfillOnce(ctx)
+	if err != nil {
+		t.Fatalf("second runTraceReadPathsBackfillOnce: %v", err)
+	}
+	if len(touched2) != 0 {
+		t.Fatalf("second call should be no-op, got touched=%v", touched2)
+	}
+}
+
+func TestHistoryImportsOnDemandEnrichReadPathsWatermarkUpgrade(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	projDir := filepath.Join(home, "work", "memlane-h3")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := domain.OpenStore(filepath.Join(home, "memlane.sqlite3"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertProject(ctx, domain.Project{
+		ID:        "proj-h3",
+		DatasetID: "ds-h3",
+		Name:      "H3 Repo",
+		Aliases:   []string{projDir},
+	}, 0); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	// Write a Codex transcript with a direct read_file tool call.
+	const sessID = "22222222-3333-4444-8555-666666666666"
+	rolloutPath := filepath.Join(home, ".codex", "sessions", "2026", "12", "15", "rollout-"+sessID+".jsonl")
+	transcript := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-15T10:00:00Z","payload":{"id":"` + sessID + `","cwd":"` + projDir + `"}}`,
+		`{"timestamp":"2026-12-15T10:00:01Z","type":"event_msg","payload":{"type":"user_message","turn_id":"turn-h3-1","message":"Check AGENTS"}}`,
+		`{"timestamp":"2026-12-15T10:00:02Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"Read","arguments":"{\"file_path\":\"AGENTS.md\"}"}}`,
+		`{"timestamp":"2026-12-15T10:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}`,
+		`{"timestamp":"2026-12-15T10:00:04Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-h3-1","last_agent_message":"Checked AGENTS.md."}}`,
+	}, "\n") + "\n"
+	writeHistoryTestFile(t, rolloutPath, transcript)
+
+	opts := HistoryImportOptions{
+		Store: store,
+		Discovery: agents.DiscoveryOptions{
+			Home:    home,
+			Environ: func(string) string { return "" },
+		},
+	}
+
+	// 1. Run normal import first, then downgrade the watermark to ReadPathsVersion=0
+	//    and clear read_paths on the QA row to simulate a pre-Step-2 legacy database.
+	if _, err := ExecuteHistoryImport(ctx, opts, wire.HistoryImportRunRequest{ProjectID: "proj-h3"}); err != nil {
+		t.Fatalf("initial ExecuteHistoryImport: %v", err)
+	}
+	wms, err := store.LoadHistoryWatermarks(ctx, "ds-h3", agents.HostCodex)
+	if err != nil || len(wms) != 1 {
+		t.Fatalf("LoadHistoryWatermarks: len=%d err=%v", len(wms), err)
+	}
+	legacyWM := wms[0]
+	legacyWM.ReadPathsVersion = 0
+	if _, err := store.UpsertHistoryWatermark(ctx, legacyWM); err != nil {
+		t.Fatalf("downgrade watermark: %v", err)
+	}
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE messages SET meta_json=json_remove(meta_json,'$.read_paths','$.post_error_read_paths') WHERE dataset_id='ds-h3'`)
+		return err
+	}); err != nil {
+		t.Fatalf("clear read_paths: %v", err)
+	}
+
+	// 2. Normal scan (EnrichReadPaths: false) MUST stay O(1) fast-skip AND report LegacyWatermarksWithoutReadPaths=1!
+	scanFast, err := ScanHistoryImports(ctx, opts, wire.HistoryImportScanRequest{ProjectID: "proj-h3"})
+	if err != nil {
+		t.Fatalf("normal scan: %v", err)
+	}
+	if scanFast.FilesUnchanged != 1 || scanFast.LegacyWatermarksWithoutReadPaths != 1 || scanFast.EnrichableTurnCount != 0 {
+		t.Fatalf("unexpected normal scan result: unchanged=%d legacyWM=%d enrichable=%d",
+			scanFast.FilesUnchanged, scanFast.LegacyWatermarksWithoutReadPaths, scanFast.EnrichableTurnCount)
+	}
+
+	// 3. On-demand scan (EnrichReadPaths: true) streams from byte 0 and reports EnrichableSessions=1, EnrichableTurnCount=1!
+	scanEnrich, err := ScanHistoryImports(ctx, opts, wire.HistoryImportScanRequest{
+		ProjectID:       "proj-h3",
+		EnrichReadPaths: true,
+	})
+	if err != nil {
+		t.Fatalf("enrich scan: %v", err)
+	}
+	if scanEnrich.EnrichableSessions != 1 || scanEnrich.EnrichableTurnCount != 1 {
+		t.Fatalf("unexpected enrich scan result: sessions=%d turns=%d",
+			scanEnrich.EnrichableSessions, scanEnrich.EnrichableTurnCount)
+	}
+
+	// 4. ExecuteHistoryImport with EnrichReadPaths=true enriches the existing QA row and upgrades watermark to version 1!
+	runResp, err := ExecuteHistoryImport(ctx, opts, wire.HistoryImportRunRequest{
+		ProjectID:       "proj-h3",
+		EnrichReadPaths: true,
+	})
+	if err != nil {
+		t.Fatalf("enrich run: %v", err)
+	}
+	if runResp.Run.EnrichedSessions != 1 || runResp.Run.EnrichedTurnCount != 1 || runResp.Run.ImportedQACount != 0 {
+		t.Fatalf("unexpected enrich run summary: %+v", runResp.Run)
+	}
+
+	var readPathsRaw string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT coalesce(json_extract(meta_json,'$.read_paths'),'[]') FROM messages WHERE dataset_id='ds-h3' AND kind='capture_qa' LIMIT 1`).
+		Scan(&readPathsRaw); err != nil {
+		t.Fatalf("query enriched read_paths: %v", err)
+	}
+	if !slices.Equal(domain.DecodeJSONStringSlice(readPathsRaw), []string{"AGENTS.md"}) {
+		t.Fatalf("enriched read_paths = %s, want [AGENTS.md]", readPathsRaw)
+	}
+
+	// 5. Subsequent scan sees ReadPathsVersion == 1 -> LegacyWatermarksWithoutReadPaths == 0 and O(1) fast-skip!
+	scanAfter, err := ScanHistoryImports(ctx, opts, wire.HistoryImportScanRequest{ProjectID: "proj-h3"})
+	if err != nil {
+		t.Fatalf("post-enrich scan: %v", err)
+	}
+	if scanAfter.FilesUnchanged != 1 || scanAfter.LegacyWatermarksWithoutReadPaths != 0 {
+		t.Fatalf("unexpected post-enrich scan: unchanged=%d legacyWM=%d",
+			scanAfter.FilesUnchanged, scanAfter.LegacyWatermarksWithoutReadPaths)
+	}
+}

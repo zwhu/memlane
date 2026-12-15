@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +31,13 @@ const (
 	// OpsKindLegacyHistory is the pre-provisioned ops_records kind for historical
 	// conversation import watermarks and run receipts in Unified Schema v31.
 	OpsKindLegacyHistory = "legacy_history"
+
+	// MaxTurnReadPaths bounds the unique repo-relative read paths persisted per
+	// QA turn in messages.meta_json.read_paths (overflow counted in read_paths_truncated).
+	MaxTurnReadPaths = 64
+
+	// HistoryReadPathsVersion is the current watermark read_paths extraction schema version.
+	HistoryReadPathsVersion = 1
 
 	HistoryStatusPending          = "pending"
 	HistoryStatusRunning          = "running"
@@ -73,8 +81,10 @@ type HistorySourceWatermark struct {
 	NextTurnIndex       int    `json:"next_turn_index"`
 	LastMessageID       string `json:"last_message_id,omitempty"`
 	LastEventAt         string `json:"last_event_at,omitempty"`
+	CurrentCWD          string `json:"current_cwd,omitempty"`
 	HasOpenTurn         bool   `json:"has_open_turn,omitempty"`
 	IncludeToolTraces   bool   `json:"include_tool_traces,omitempty"`
+	ReadPathsVersion    int    `json:"read_paths_ver,omitempty"`
 
 	ImportedQACount    int    `json:"imported_qa_count"`
 	ImportedTraceCount int    `json:"imported_trace_count"`
@@ -106,6 +116,8 @@ type HistoryImportProjectSummary struct {
 	SessionsTouched    int    `json:"sessions_touched"`
 	ImportedQACount    int    `json:"imported_qa_count"`
 	ImportedTraceCount int    `json:"imported_trace_count"`
+	EnrichedSessions   int    `json:"enriched_sessions,omitempty"`
+	EnrichedTurnCount  int    `json:"enriched_turn_count,omitempty"`
 	DedupSkippedCount  int    `json:"dedup_skipped_count"`
 	FilteredCount      int    `json:"filtered_count"`
 }
@@ -120,6 +132,7 @@ type HistoryImportRun struct {
 	RequestedProjectIDs     []string                      `json:"requested_project_ids,omitempty"`
 	RequestedAgentKinds     []string                      `json:"requested_agent_kinds,omitempty"`
 	IncludeToolTraces       bool                          `json:"include_tool_traces,omitempty"`
+	EnrichReadPaths         bool                          `json:"enrich_read_paths,omitempty"`
 	DiscoverWorkspaces      bool                          `json:"discover_workspaces,omitempty"`
 	Status                  string                        `json:"status"`
 	Phase                   string                        `json:"phase,omitempty"`
@@ -132,6 +145,8 @@ type HistoryImportRun struct {
 	SessionsTouched         int                           `json:"sessions_touched"`
 	ImportedQACount         int                           `json:"imported_qa_count"`
 	ImportedTraceCount      int                           `json:"imported_trace_count"`
+	EnrichedSessions        int                           `json:"enriched_sessions,omitempty"`
+	EnrichedTurnCount       int                           `json:"enriched_turn_count,omitempty"`
 	DedupSkippedCount       int                           `json:"dedup_skipped_count"`
 	FilteredCount           int                           `json:"filtered_count"`
 	MalformedCount          int                           `json:"malformed_count"`
@@ -148,17 +163,20 @@ type HistoryImportRun struct {
 
 // HistoryTurnInput describes one parsed historical user/assistant Q&A turn.
 type HistoryTurnInput struct {
-	MessageID     string
-	TurnID        string
-	TurnIndex     int
-	Question      string
-	Answer        string
-	PromptAt      string
-	EventAt       string
-	ContextDate   string
-	AuxiliaryKind string
-	ExtraContent  map[string]any
-	ExtraMeta     map[string]any
+	MessageID          string
+	TurnID             string
+	TurnIndex          int
+	Question           string
+	Answer             string
+	PromptAt           string
+	EventAt            string
+	ContextDate        string
+	AuxiliaryKind      string
+	ReadPaths          []string
+	PostErrorReadPaths []string
+	ReadPathsTruncated int
+	ExtraContent       map[string]any
+	ExtraMeta          map[string]any
 }
 
 // HistoryTraceInput describes one parsed historical tool invocation trace.
@@ -177,20 +195,23 @@ type HistoryTraceInput struct {
 // HistorySessionBatchInput carries a batch of turns/traces for a single session
 // and an optional watermark to commit atomically in one WriteCoordinator transaction.
 type HistorySessionBatchInput struct {
-	ProjectID                 string
-	DatasetID                 string
-	SessionID                 string
-	AgentKind                 string
-	AgentID                   string
-	UserID                    string
-	Title                     string
-	ParentSessionID           string
-	SubagentRole              string
-	AuxiliaryKind             string
-	Turns                     []HistoryTurnInput
-	Traces                    []HistoryTraceInput
-	Watermark                 *HistorySourceWatermark
-	AccumulateWatermarkCounts bool
+	ProjectID                  string
+	DatasetID                  string
+	SessionID                  string
+	AgentKind                  string
+	AgentID                    string
+	UserID                     string
+	Title                      string
+	ParentSessionID            string
+	SubagentRole               string
+	AuxiliaryKind              string
+	Turns                      []HistoryTurnInput
+	Traces                     []HistoryTraceInput
+	TrailingReadPaths          []string
+	TrailingPostErrorReadPaths []string
+	TrailingReadPathsTruncated int
+	Watermark                  *HistorySourceWatermark
+	AccumulateWatermarkCounts  bool
 }
 
 // HistorySessionBatchResult reports the atomic outcome of ImportHistoricalSessionBatch.
@@ -203,6 +224,7 @@ type HistorySessionBatchResult struct {
 	ImportedQACount    int
 	ImportedTraceCount int
 	IndexedQACount     int
+	EnrichedTurnCount  int
 	DedupSkippedCount  int
 	TombstoneSkipped   bool
 	AbortedUnbind      bool
@@ -284,8 +306,10 @@ type historyWatermarkPayload struct {
 	NextTurnIndex       int    `json:"next_turn_index"`
 	LastMessageID       string `json:"last_message_id,omitempty"`
 	LastEventAt         string `json:"last_event_at,omitempty"`
+	CurrentCWD          string `json:"current_cwd,omitempty"`
 	HasOpenTurn         bool   `json:"has_open_turn,omitempty"`
 	IncludeToolTraces   bool   `json:"include_tool_traces,omitempty"`
+	ReadPathsVersion    int    `json:"read_paths_ver,omitempty"`
 	ImportedQACount     int    `json:"imported_qa_count"`
 	ImportedTraceCount  int    `json:"imported_trace_count"`
 	DedupSkippedCount   int    `json:"dedup_skipped_count"`
@@ -322,8 +346,10 @@ func scanHistoryWatermark(row scanner) (wm HistorySourceWatermark, err error) {
 	wm.NextTurnIndex = p.NextTurnIndex
 	wm.LastMessageID = p.LastMessageID
 	wm.LastEventAt = p.LastEventAt
+	wm.CurrentCWD = p.CurrentCWD
 	wm.HasOpenTurn = p.HasOpenTurn
 	wm.IncludeToolTraces = p.IncludeToolTraces
+	wm.ReadPathsVersion = p.ReadPathsVersion
 	wm.ImportedQACount = p.ImportedQACount
 	wm.ImportedTraceCount = p.ImportedTraceCount
 	wm.DedupSkippedCount = p.DedupSkippedCount
@@ -410,8 +436,10 @@ func upsertHistoryWatermarkTx(ctx context.Context, tx *sql.Tx, wm HistorySourceW
 		NextTurnIndex:       wm.NextTurnIndex,
 		LastMessageID:       strings.TrimSpace(wm.LastMessageID),
 		LastEventAt:         strings.TrimSpace(wm.LastEventAt),
+		CurrentCWD:          strings.TrimSpace(wm.CurrentCWD),
 		HasOpenTurn:         wm.HasOpenTurn,
 		IncludeToolTraces:   wm.IncludeToolTraces,
+		ReadPathsVersion:    wm.ReadPathsVersion,
 		ImportedQACount:     wm.ImportedQACount,
 		ImportedTraceCount:  wm.ImportedTraceCount,
 		DedupSkippedCount:   wm.DedupSkippedCount,
@@ -467,6 +495,7 @@ type historyRunPayload struct {
 	RequestedProjectIDs     []string                      `json:"requested_project_ids,omitempty"`
 	RequestedAgentKinds     []string                      `json:"requested_agent_kinds,omitempty"`
 	IncludeToolTraces       bool                          `json:"include_tool_traces,omitempty"`
+	EnrichReadPaths         bool                          `json:"enrich_read_paths,omitempty"`
 	DiscoverWorkspaces      bool                          `json:"discover_workspaces,omitempty"`
 	Phase                   string                        `json:"phase,omitempty"`
 	StartedAt               string                        `json:"started_at,omitempty"`
@@ -476,6 +505,8 @@ type historyRunPayload struct {
 	SessionsTouched         int                           `json:"sessions_touched"`
 	ImportedQACount         int                           `json:"imported_qa_count"`
 	ImportedTraceCount      int                           `json:"imported_trace_count"`
+	EnrichedSessions        int                           `json:"enriched_sessions,omitempty"`
+	EnrichedTurnCount       int                           `json:"enriched_turn_count,omitempty"`
 	DedupSkippedCount       int                           `json:"dedup_skipped_count"`
 	FilteredCount           int                           `json:"filtered_count"`
 	MalformedCount          int                           `json:"malformed_count"`
@@ -506,6 +537,7 @@ func scanHistoryImportRun(row scanner) (run HistoryImportRun, err error) {
 	run.RequestedProjectIDs = p.RequestedProjectIDs
 	run.RequestedAgentKinds = p.RequestedAgentKinds
 	run.IncludeToolTraces = p.IncludeToolTraces
+	run.EnrichReadPaths = p.EnrichReadPaths
 	run.DiscoverWorkspaces = p.DiscoverWorkspaces
 	run.Phase = p.Phase
 	run.StartedAt = p.StartedAt
@@ -515,6 +547,8 @@ func scanHistoryImportRun(row scanner) (run HistoryImportRun, err error) {
 	run.SessionsTouched = p.SessionsTouched
 	run.ImportedQACount = p.ImportedQACount
 	run.ImportedTraceCount = p.ImportedTraceCount
+	run.EnrichedSessions = p.EnrichedSessions
+	run.EnrichedTurnCount = p.EnrichedTurnCount
 	run.DedupSkippedCount = p.DedupSkippedCount
 	run.FilteredCount = p.FilteredCount
 	run.MalformedCount = p.MalformedCount
@@ -549,6 +583,7 @@ func (s *UnifiedStore) SaveHistoryImportRun(ctx context.Context, run HistoryImpo
 			RequestedProjectIDs:     run.RequestedProjectIDs,
 			RequestedAgentKinds:     run.RequestedAgentKinds,
 			IncludeToolTraces:       run.IncludeToolTraces,
+			EnrichReadPaths:         run.EnrichReadPaths,
 			DiscoverWorkspaces:      run.DiscoverWorkspaces,
 			Phase:                   phase,
 			StartedAt:               started,
@@ -558,6 +593,8 @@ func (s *UnifiedStore) SaveHistoryImportRun(ctx context.Context, run HistoryImpo
 			SessionsTouched:         run.SessionsTouched,
 			ImportedQACount:         run.ImportedQACount,
 			ImportedTraceCount:      run.ImportedTraceCount,
+			EnrichedSessions:        run.EnrichedSessions,
+			EnrichedTurnCount:       run.EnrichedTurnCount,
 			DedupSkippedCount:       run.DedupSkippedCount,
 			FilteredCount:           run.FilteredCount,
 			MalformedCount:          run.MalformedCount,
@@ -798,6 +835,367 @@ func firstMapValue(m map[string]any, keys ...string) any {
 	return nil
 }
 
+// HistoryTurnIdentity returns the deterministic Tier-1 identity strings and
+// Tier-2 content hashes for one historical QA turn, shared between read-only
+// scan preview and atomic import.
+func HistoryTurnIdentity(turn HistoryTurnInput, idx int) (turnIdent, rawMsgID, exactHash, cleanHash string) {
+	exactHash, cleanHash = historyQAFingerprints(turn.Question, turn.Answer)
+	turnOrder := turn.TurnIndex
+	if turnOrder == 0 && idx > 0 {
+		turnOrder = idx
+	}
+	rawMsgID = strings.TrimSpace(turn.MessageID)
+	turnIdent = cmp.Or(rawMsgID, strings.TrimSpace(turn.TurnID), fmt.Sprintf("turn:%d:%s", turnOrder, exactHash[:16]))
+	return turnIdent, rawMsgID, exactHash, cleanHash
+}
+
+// HistoryTier1Row describes one existing message row in (dataset_id, session_id)
+// for deterministic Tier-1 identity matching shared by scan and import.
+type HistoryTier1Row struct {
+	RowID         int64
+	AgentID       string
+	Kind          string
+	ArchiveState  string
+	CaptureKey    string
+	NativeIdemKey string
+	MessageID     string
+	ReadPaths     []string
+}
+
+// HistoryTier1Matcher resolves an incoming historical QA turn to a unique
+// existing available row_id within the exact same (dataset_id, session_id, agent_id)
+// via Tier-1 keys only (capture_key, liveHookKey, native_idem_key, meta_json.message_id).
+// Ambiguous (>1 row), cross-agent, tombstoned (deleted), and Tier-2 hash matches
+// are strictly excluded.
+type HistoryTier1Matcher struct {
+	datasetID string
+	sessionID string
+	agentID   string
+	byKey     map[string][]int64
+	byMsgID   map[string][]int64
+	rowsByID  map[int64]HistoryTier1Row
+}
+
+// NewHistoryTier1Matcher builds a deterministic Tier-1 matcher scoped strictly
+// to available capture_qa rows matching (datasetID, sessionID, agentID).
+func NewHistoryTier1Matcher(datasetID, sessionID, agentID string, rows []HistoryTier1Row) *HistoryTier1Matcher {
+	m := &HistoryTier1Matcher{
+		datasetID: strings.TrimSpace(datasetID),
+		sessionID: strings.TrimSpace(sessionID),
+		agentID:   strings.TrimSpace(agentID),
+		byKey:     make(map[string][]int64),
+		byMsgID:   make(map[string][]int64),
+		rowsByID:  make(map[int64]HistoryTier1Row),
+	}
+	appendUnique := func(dst map[string][]int64, key string, rowID int64) {
+		key = strings.TrimSpace(key)
+		if key == "" || rowID <= 0 {
+			return
+		}
+		if !slices.Contains(dst[key], rowID) {
+			dst[key] = append(dst[key], rowID)
+		}
+	}
+	for _, r := range rows {
+		if r.RowID <= 0 || r.Kind != "capture_qa" || r.ArchiveState != "available" {
+			continue
+		}
+		if strings.TrimSpace(r.AgentID) != m.agentID {
+			continue
+		}
+		m.rowsByID[r.RowID] = r
+		appendUnique(m.byKey, r.CaptureKey, r.RowID)
+		appendUnique(m.byKey, r.NativeIdemKey, r.RowID)
+		appendUnique(m.byMsgID, r.MessageID, r.RowID)
+	}
+	return m
+}
+
+// MatchUniqueQA returns the single available capture_qa row_id matching the
+// Tier-1 keys for (turnIdent, rawMsgID), or unique=false if 0 or >1 rows match.
+func (m *HistoryTier1Matcher) MatchUniqueQA(turnIdent, rawMsgID string) (rowID int64, existingReadPaths []string, unique bool) {
+	if m == nil || m.datasetID == "" || m.sessionID == "" || m.agentID == "" {
+		return 0, nil, false
+	}
+	turnIdent = strings.TrimSpace(turnIdent)
+	rawMsgID = strings.TrimSpace(rawMsgID)
+	if turnIdent == "" && rawMsgID == "" {
+		return 0, nil, false
+	}
+	ck := historyTupleDigest("legacy_history", m.datasetID, m.agentID, m.sessionID, "capture_qa", turnIdent)
+	liveCK := ""
+	if rawMsgID != "" {
+		liveCK = historyTupleDigest(m.agentID, m.datasetID, m.sessionID, "capture_qa", rawMsgID)
+	}
+
+	var matched int64
+	ambiguous := false
+	consider := func(ids []int64) {
+		for _, id := range ids {
+			if id <= 0 {
+				continue
+			}
+			if matched == 0 {
+				matched = id
+			} else if matched != id {
+				ambiguous = true
+				return
+			}
+		}
+	}
+	consider(m.byKey[ck])
+	if !ambiguous && liveCK != "" {
+		consider(m.byKey[liveCK])
+	}
+	if !ambiguous && rawMsgID != "" {
+		consider(m.byMsgID[rawMsgID])
+	}
+	if !ambiguous && turnIdent != "" && turnIdent != rawMsgID {
+		consider(m.byMsgID[turnIdent])
+	}
+	if ambiguous || matched == 0 {
+		return 0, nil, false
+	}
+	row, ok := m.rowsByID[matched]
+	if !ok {
+		return 0, nil, false
+	}
+	return matched, row.ReadPaths, true
+}
+
+// HasNewReadPaths reports whether incoming contains at least one valid path
+// not already present in existing and existing still has capacity below MaxTurnReadPaths.
+func HasNewReadPaths(existing, incoming []string) bool {
+	if len(incoming) == 0 || len(existing) >= MaxTurnReadPaths {
+		return false
+	}
+	seen := make(map[string]struct{}, len(existing))
+	for _, p := range existing {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			seen[trimmed] = struct{}{}
+		}
+	}
+	for _, p := range incoming {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; !exists {
+			return true
+		}
+	}
+	return false
+}
+
+// DecodeJSONStringSlice parses a JSON array of strings (e.g. from json_extract).
+func DecodeJSONStringSlice(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil
+	}
+	var out []string
+	if json.Unmarshal([]byte(raw), &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func extractMetaStringSlice(raw any) []string {
+	switch v := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if trimmed := strings.TrimSpace(item); trimmed != "" && !slices.Contains(out, trimmed) {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" && !slices.Contains(out, trimmed) {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func extractMetaInt(raw any) int {
+	switch v := raw.(type) {
+	case float64:
+		if v > 0 {
+			return int(v)
+		}
+	case int:
+		if v > 0 {
+			return v
+		}
+	case int64:
+		if v > 0 {
+			return int(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			return int(n)
+		}
+	}
+	return 0
+}
+
+func mergeBoundedReadPathList(existing, incoming []string) (merged, newlyAdded []string, overflow int) {
+	merged = make([]string, 0, min(MaxTurnReadPaths, len(existing)+len(incoming)))
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	for _, p := range existing {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		if len(merged) < MaxTurnReadPaths {
+			merged = append(merged, trimmed)
+		}
+	}
+	for _, p := range incoming {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		if len(merged) < MaxTurnReadPaths {
+			merged = append(merged, trimmed)
+			newlyAdded = append(newlyAdded, trimmed)
+		} else {
+			overflow++
+		}
+	}
+	return merged, newlyAdded, overflow
+}
+
+// MergeMessageReadPathsTx atomically unions read_paths / post_error_read_paths /
+// subagent_read_paths / read_paths_truncated into an existing available message's
+// meta_json without modifying capture_phase, extract_phase, delivery_purpose, or
+// updated_at, and appends newly added paths to search_chunks + search_fts when
+// QA chunks exist for rowID.
+func MergeMessageReadPathsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	datasetID string,
+	rowID int64,
+	readPaths, postErrorPaths []string,
+	extraTruncated int,
+	subagentPaths []string,
+) (addedPaths []string, changed bool, err error) {
+	datasetID = strings.TrimSpace(datasetID)
+	if tx == nil || datasetID == "" || rowID <= 0 {
+		return nil, false, ErrInvalidArgument
+	}
+	if len(readPaths) == 0 && len(postErrorPaths) == 0 && extraTruncated <= 0 && len(subagentPaths) == 0 {
+		return nil, false, nil
+	}
+
+	var metaRaw string
+	err = tx.QueryRowContext(ctx,
+		`SELECT coalesce(meta_json,'{}') FROM messages WHERE row_id=? AND dataset_id=? AND archive_state='available'`,
+		rowID, datasetID).Scan(&metaRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	var meta map[string]any
+	if strings.TrimSpace(metaRaw) != "" {
+		_ = json.Unmarshal([]byte(metaRaw), &meta)
+	}
+	if meta == nil {
+		meta = make(map[string]any)
+	}
+
+	existingRead := extractMetaStringSlice(meta["read_paths"])
+	existingPostErr := extractMetaStringSlice(meta["post_error_read_paths"])
+	existingSubagent := extractMetaStringSlice(meta["subagent_read_paths"])
+	existingTrunc := extractMetaInt(meta["read_paths_truncated"])
+
+	mergedRead, addedRead, readOverflow := mergeBoundedReadPathList(existingRead, readPaths)
+	mergedSubagent, addedSubagent, subOverflow := mergeBoundedReadPathList(existingSubagent, subagentPaths)
+
+	// Only mark a path as post_error_read_paths if it was newly added in this merge
+	// (never retroactively re-label a path that was already read before an error).
+	addedReadSet := make(map[string]struct{}, len(addedRead))
+	for _, p := range addedRead {
+		addedReadSet[p] = struct{}{}
+	}
+	var candidatePostErr []string
+	for _, p := range postErrorPaths {
+		trimmed := strings.TrimSpace(p)
+		if _, isNew := addedReadSet[trimmed]; isNew {
+			candidatePostErr = append(candidatePostErr, trimmed)
+		}
+	}
+	mergedPostErr, addedPostErr, _ := mergeBoundedReadPathList(existingPostErr, candidatePostErr)
+
+	totalTrunc := existingTrunc + readOverflow + subOverflow
+	if extraTruncated > 0 {
+		if len(existingRead) == 0 && len(existingSubagent) == 0 {
+			totalTrunc += extraTruncated
+		} else {
+			totalTrunc = max(totalTrunc, extraTruncated)
+		}
+	}
+	if len(addedRead) == 0 && len(addedSubagent) == 0 && len(addedPostErr) == 0 && totalTrunc == existingTrunc {
+		return nil, false, nil
+	}
+
+	if len(mergedRead) > 0 {
+		meta["read_paths"] = mergedRead
+	}
+	if len(mergedPostErr) > 0 {
+		meta["post_error_read_paths"] = mergedPostErr
+	}
+	if len(mergedSubagent) > 0 {
+		meta["subagent_read_paths"] = mergedSubagent
+	}
+	if totalTrunc > 0 {
+		meta["read_paths_truncated"] = totalTrunc
+	}
+
+	updatedMeta, err := json.Marshal(meta)
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE messages SET meta_json=? WHERE row_id=? AND dataset_id=? AND archive_state='available'`,
+		string(updatedMeta), rowID, datasetID); err != nil {
+		return nil, false, err
+	}
+
+	addedPaths = make([]string, 0, len(addedRead)+len(addedSubagent))
+	addedPaths = append(addedPaths, addedRead...)
+	for _, p := range addedSubagent {
+		if !slices.Contains(addedPaths, p) {
+			addedPaths = append(addedPaths, p)
+		}
+	}
+	if len(addedPaths) > 0 {
+		if err := engine.AppendQASearchPhrasesTx(ctx, tx, datasetID, rowID, addedPaths); err != nil {
+			return nil, false, err
+		}
+	}
+	return addedPaths, true, nil
+}
+
 // ImportHistoricalSessionBatch atomically deduplicates and persists a batch of
 // historical conversation Q&A turns and tool traces into Unified Schema v31 as
 // archive_only records, indexes top-level/btw Q&A into search_chunks + search_fts,
@@ -895,17 +1293,20 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			captureKey    string
 			nativeIdemKey string
 			messageID     string
+			readPathsRaw  string
 			payloadJSON   string
 			eventAt       string
 		}
 		existingMsgs, err := queryOptionalList(ctx, tx,
 			`SELECT row_id, agent_id, user_id, kind, archive_state, capture_key, native_idem_key,
-			        coalesce(json_extract(meta_json,'$.message_id'),''), payload_json, event_at
+			        coalesce(json_extract(meta_json,'$.message_id'),''),
+			        coalesce(json_extract(meta_json,'$.read_paths'),'[]'),
+			        payload_json, event_at
 			 FROM messages WHERE dataset_id=? AND session_id=?
 			 ORDER BY row_id ASC`,
 			func(row scanner) (r existingMsgRow, scanErr error) {
 				scanErr = row.Scan(&r.rowID, &r.agentID, &r.userID, &r.kind, &r.archiveState,
-					&r.captureKey, &r.nativeIdemKey, &r.messageID, &r.payloadJSON, &r.eventAt)
+					&r.captureKey, &r.nativeIdemKey, &r.messageID, &r.readPathsRaw, &r.payloadJSON, &r.eventAt)
 				return
 			}, datasetID, sessionID)
 		if err != nil {
@@ -1148,6 +1549,21 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			return queryScalar[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM messages WHERE capture_key=?)`, key)
 		}
 
+		tier1Rows := make([]HistoryTier1Row, 0, len(existingMsgs))
+		for _, m := range existingMsgs {
+			tier1Rows = append(tier1Rows, HistoryTier1Row{
+				RowID:         m.rowID,
+				AgentID:       m.agentID,
+				Kind:          m.kind,
+				ArchiveState:  m.archiveState,
+				CaptureKey:    m.captureKey,
+				NativeIdemKey: m.nativeIdemKey,
+				MessageID:     m.messageID,
+				ReadPaths:     DecodeJSONStringSlice(m.readPathsRaw),
+			})
+		}
+		tier1Matcher := NewHistoryTier1Matcher(datasetID, sessionID, agentID, tier1Rows)
+
 		isIndexableSession := (effectiveParent == "" && effectiveRole == "") || strings.EqualFold(effectiveRole, "btw")
 		sessionTitle := strings.TrimSpace(in.Title)
 		sessionAux := strings.TrimSpace(in.AuxiliaryKind)
@@ -1157,13 +1573,7 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			if strings.TrimSpace(turn.Question) == "" && strings.TrimSpace(turn.Answer) == "" {
 				continue
 			}
-			exactH, cleanH := historyQAFingerprints(turn.Question, turn.Answer)
-			turnOrder := turn.TurnIndex
-			if turnOrder == 0 && idx > 0 {
-				turnOrder = idx
-			}
-			rawMsgID := strings.TrimSpace(turn.MessageID)
-			turnIdent := cmp.Or(rawMsgID, strings.TrimSpace(turn.TurnID), fmt.Sprintf("turn:%d:%s", turnOrder, exactH[:16]))
+			turnIdent, rawMsgID, exactH, cleanH := HistoryTurnIdentity(turn, idx)
 			captureKey := historyTupleDigest("legacy_history", datasetID, agentID, sessionID, "capture_qa", turnIdent)
 			liveHookKey := ""
 			if rawMsgID != "" {
@@ -1171,12 +1581,13 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			}
 
 			// Tier 1 check: capture_key (historical or live-hook), native_idem_key, or meta_json.message_id.
-			dup := seenCaptureKeys[captureKey] ||
+			tier1Dup := seenCaptureKeys[captureKey] ||
 				(liveHookKey != "" && seenCaptureKeys[liveHookKey]) ||
 				seenNativeIdem[[2]string{"capture_qa", captureKey}] ||
 				(liveHookKey != "" && seenNativeIdem[[2]string{"capture_qa", liveHookKey}]) ||
 				(rawMsgID != "" && seenMessageIDs[[2]string{"capture_qa", rawMsgID}]) ||
 				seenMessageIDs[[2]string{"capture_qa", turnIdent}]
+			dup := tier1Dup
 			if !dup {
 				globalCollision, gErr := captureKeyExistsGlobal(captureKey)
 				if gErr != nil {
@@ -1199,6 +1610,23 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			}
 			if dup {
 				res.DedupSkippedCount++
+				// H2 Enrich-on-Dedup: strictly limited to a unique Tier-1 available
+				// capture_qa row_id within the exact same (dataset_id, session_id, agent_id).
+				// Tier-2 hash hits, cross-dataset collisions, and tombstones are never enriched.
+				if tier1Dup && (len(turn.ReadPaths) > 0 || turn.ReadPathsTruncated > 0) {
+					if matchedRowID, _, unique := tier1Matcher.MatchUniqueQA(turnIdent, rawMsgID); unique {
+						_, changed, enrichErr := MergeMessageReadPathsTx(
+							ctx, tx, datasetID, matchedRowID,
+							turn.ReadPaths, turn.PostErrorReadPaths, turn.ReadPathsTruncated, nil,
+						)
+						if enrichErr != nil {
+							return enrichErr
+						}
+						if changed {
+							res.EnrichedTurnCount++
+						}
+					}
+				}
 				continue
 			}
 
@@ -1276,6 +1704,33 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			if cleanH != exactH {
 				metaObj["qa_clean_hash"] = cleanH
 			}
+			mergedRead, _, readOverflow := mergeBoundedReadPathList(nil, turn.ReadPaths)
+			var mergedPostErr []string
+			if len(mergedRead) > 0 && len(turn.PostErrorReadPaths) > 0 {
+				readSet := make(map[string]struct{}, len(mergedRead))
+				for _, p := range mergedRead {
+					readSet[p] = struct{}{}
+				}
+				var filteredPost []string
+				for _, p := range turn.PostErrorReadPaths {
+					if trimmed := strings.TrimSpace(p); trimmed != "" {
+						if _, ok := readSet[trimmed]; ok {
+							filteredPost = append(filteredPost, trimmed)
+						}
+					}
+				}
+				mergedPostErr, _, _ = mergeBoundedReadPathList(nil, filteredPost)
+			}
+			totalTrunc := readOverflow + max(0, turn.ReadPathsTruncated)
+			if len(mergedRead) > 0 {
+				metaObj["read_paths"] = mergedRead
+			}
+			if len(mergedPostErr) > 0 {
+				metaObj["post_error_read_paths"] = mergedPostErr
+			}
+			if totalTrunc > 0 {
+				metaObj["read_paths_truncated"] = totalTrunc
+			}
 			rawMeta, mErr := json.Marshal(metaObj)
 			if mErr != nil {
 				return mErr
@@ -1298,6 +1753,11 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			if shouldIndexQA {
 				if ftsErr := engine.InsertQASearchChunksTx(ctx, tx, datasetID, rowID, turn.Question, turn.Answer, now); ftsErr != nil {
 					return ftsErr
+				}
+				if len(mergedRead) > 0 {
+					if ftsErr := engine.AppendQASearchPhrasesTx(ctx, tx, datasetID, rowID, mergedRead); ftsErr != nil {
+						return ftsErr
+					}
 				}
 				res.IndexedQACount++
 			}
@@ -1454,6 +1914,53 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 				seenTraceCallIDs[callID] = true
 			}
 			res.ImportedTraceCount++
+		}
+
+		// 7.5. Zero-new-row trailing read attribution: merge into latest available
+		// capture_qa of this session; for 0-QA subagents fall back to latest available
+		// capture_trace or parent session's latest capture_qa.subagent_read_paths.
+		if len(in.TrailingReadPaths) > 0 || in.TrailingReadPathsTruncated > 0 {
+			var targetRowID int64
+			isParentSubagent := false
+			err := tx.QueryRowContext(ctx,
+				`SELECT row_id FROM messages
+				 WHERE dataset_id=? AND session_id=? AND agent_id=? AND kind='capture_qa' AND archive_state='available'
+				 ORDER BY row_id DESC LIMIT 1`,
+				datasetID, sessionID, agentID).Scan(&targetRowID)
+			if errors.Is(err, sql.ErrNoRows) {
+				err = tx.QueryRowContext(ctx,
+					`SELECT row_id FROM messages
+					 WHERE dataset_id=? AND session_id=? AND agent_id=? AND kind='capture_trace' AND archive_state='available'
+					 ORDER BY row_id DESC LIMIT 1`,
+					datasetID, sessionID, agentID).Scan(&targetRowID)
+				if errors.Is(err, sql.ErrNoRows) && effectiveParent != "" {
+					err = tx.QueryRowContext(ctx,
+						`SELECT row_id FROM messages
+						 WHERE dataset_id=? AND session_id=? AND kind='capture_qa' AND archive_state='available'
+						 ORDER BY row_id DESC LIMIT 1`,
+						datasetID, effectiveParent).Scan(&targetRowID)
+					if err == nil && targetRowID > 0 {
+						isParentSubagent = true
+					}
+				}
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if targetRowID > 0 {
+				var changed bool
+				if isParentSubagent {
+					_, changed, err = MergeMessageReadPathsTx(ctx, tx, datasetID, targetRowID, nil, nil, 0, in.TrailingReadPaths)
+				} else {
+					_, changed, err = MergeMessageReadPathsTx(ctx, tx, datasetID, targetRowID, in.TrailingReadPaths, in.TrailingPostErrorReadPaths, in.TrailingReadPathsTruncated, nil)
+				}
+				if err != nil {
+					return err
+				}
+				if changed {
+					res.EnrichedTurnCount++
+				}
+			}
 		}
 
 		// 8. Recompute session summary once for this session batch.

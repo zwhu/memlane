@@ -219,6 +219,7 @@ func (s *Server) historyImportsRun(w http.ResponseWriter, r *http.Request) {
 		RequestedProjectIDs: slices.Clone(requestedProjectIDs),
 		RequestedAgentKinds: kinds,
 		IncludeToolTraces:   req.IncludeToolTraces,
+		EnrichReadPaths:     req.EnrichReadPaths,
 		DiscoverWorkspaces:  req.DiscoverWorkspaces,
 		Status:              domain.HistoryStatusRunning,
 		Phase:               "scanning",
@@ -542,6 +543,7 @@ func historyWatermarkToCursor(wm domain.HistorySourceWatermark) history.ImportCu
 		NextTurnIndex:       wm.NextTurnIndex,
 		LastMessageID:       wm.LastMessageID,
 		LastEventAt:         wm.LastEventAt,
+		CurrentCWD:          wm.CurrentCWD,
 		HasOpenTurn:         wm.HasOpenTurn,
 	}
 }
@@ -604,17 +606,75 @@ func buildUnmatchedSlice(byPath map[string]*unmatchedAcc) []wire.HistoryUnmatche
 	return out
 }
 
-type parsedHistoryCandidate struct {
-	meta      history.ParsedSessionMeta
-	nextCur   history.ImportCursor
-	diag      history.ParseDiagnostics
-	turns     []domain.HistoryTurnInput
-	traces    []domain.HistoryTraceInput
-	filtered  int
-	malformed int
+type projectReadPathContext struct {
+	projector  tracepolicy.PathProjector
+	singleRoot string
 }
 
-func parseAndFilterHistorySource(ctx context.Context, src history.SourceFile, cur *history.ImportCursor, includeTraces bool) (parsedHistoryCandidate, error) {
+func buildProjectReadPathContext(proj domain.Project) *projectReadPathContext {
+	canonical := domain.CanonicalProjectAliases(proj.Aliases)
+	if len(canonical) == 0 {
+		return nil
+	}
+	singleRoot := ""
+	if len(canonical) == 1 {
+		singleRoot = canonical[0]
+	}
+	return &projectReadPathContext{
+		projector: func(rawPath, cwd string) (string, bool) {
+			return domain.ProjectRelativeReadPath(rawPath, cwd, canonical)
+		},
+		singleRoot: singleRoot,
+	}
+}
+
+func projectRawReadCandidates(cands []history.RawReadCandidate, pctx *projectReadPathContext) (readPaths, postErrorPaths []string, truncated int) {
+	if pctx == nil || pctx.projector == nil || len(cands) == 0 {
+		return nil, nil, 0
+	}
+	seen := make(map[string]struct{}, min(len(cands), domain.MaxTurnReadPaths))
+	for _, c := range cands {
+		dc := tracepolicy.DirectReadCandidate{
+			ToolName: c.ToolName,
+			Command:  c.Command,
+			PathArgs: c.PathArgs,
+			CWD:      c.CWD,
+		}
+		if strings.TrimSpace(dc.CWD) == "" && pctx.singleRoot != "" && tracepolicy.IsDirectReadTool(dc.ToolName) {
+			dc.CWD = pctx.singleRoot
+		}
+		for _, rel := range tracepolicy.ExtractCandidateDirectReadPaths(dc, pctx.projector) {
+			if _, dup := seen[rel]; dup {
+				continue
+			}
+			seen[rel] = struct{}{}
+			if len(readPaths) < domain.MaxTurnReadPaths {
+				readPaths = append(readPaths, rel)
+				if c.AfterError {
+					postErrorPaths = append(postErrorPaths, rel)
+				}
+			} else {
+				truncated++
+			}
+		}
+	}
+	return readPaths, postErrorPaths, truncated
+}
+
+type parsedHistoryCandidate struct {
+	meta                       history.ParsedSessionMeta
+	nextCur                    history.ImportCursor
+	diag                       history.ParseDiagnostics
+	turns                      []domain.HistoryTurnInput
+	traces                     []domain.HistoryTraceInput
+	trailingReadPaths          []string
+	trailingPostErrorReadPaths []string
+	trailingReadPathsTruncated int
+	filtered                   int
+	malformed                  int
+}
+
+func parseAndFilterHistorySource(ctx context.Context, src history.SourceFile, cur *history.ImportCursor, includeTraces bool, pctx *projectReadPathContext) (parsedHistoryCandidate, error) {
 	var out parsedHistoryCandidate
 	res, err := history.ParseFileStream(ctx, src, history.ParseOptions{
 		Cursor:            cur,
@@ -648,16 +708,20 @@ func parseAndFilterHistorySource(ctx context.Context, src history.SourceFile, cu
 			if t.ToolCount > 0 || len(t.ToolSummary) > 0 {
 				extraContent = map[string]any{"tool_count": max(t.ToolCount, len(t.ToolSummary))}
 			}
+			readPaths, postErrPaths, truncated := projectRawReadCandidates(t.RawReadCandidates, pctx)
 			out.turns = append(out.turns, domain.HistoryTurnInput{
-				MessageID:     t.MessageID,
-				TurnID:        t.TurnID,
-				TurnIndex:     t.TurnIndex,
-				Question:      t.Question,
-				Answer:        t.Answer,
-				PromptAt:      t.PromptAt,
-				EventAt:       cmp.Or(t.AnswerAt, t.PromptAt),
-				AuxiliaryKind: auxKind,
-				ExtraContent:  extraContent,
+				MessageID:          t.MessageID,
+				TurnID:             t.TurnID,
+				TurnIndex:          t.TurnIndex,
+				Question:           t.Question,
+				Answer:             t.Answer,
+				PromptAt:           t.PromptAt,
+				EventAt:            cmp.Or(t.AnswerAt, t.PromptAt),
+				AuxiliaryKind:      auxKind,
+				ReadPaths:          readPaths,
+				PostErrorReadPaths: postErrPaths,
+				ReadPathsTruncated: truncated,
+				ExtraContent:       extraContent,
 			})
 			return nil
 		},
@@ -707,18 +771,22 @@ func parseAndFilterHistorySource(ctx context.Context, src history.SourceFile, cu
 	out.nextCur = res.NextCursor
 	out.diag = res.Diagnostics
 	out.malformed = res.Diagnostics.MalformedLinesSkipped + res.Diagnostics.OversizedLinesSkipped
+	out.trailingReadPaths, out.trailingPostErrorReadPaths, out.trailingReadPathsTruncated = projectRawReadCandidates(res.Meta.TrailingReadCandidates, pctx)
 	return out, nil
 }
 
 type readOnlySessionDedupSnapshot struct {
-	exists      bool
-	tombstoned  bool
-	agentID     string
-	captureKeys map[string]bool
-	messageIDs  map[[2]string]bool
-	callIDs     map[string]bool
-	qaHashes    map[string]int
-	traceHashes map[string]int
+	exists                     bool
+	tombstoned                 bool
+	agentID                    string
+	captureKeys                map[string]bool
+	messageIDs                 map[[2]string]bool
+	callIDs                    map[string]bool
+	qaHashes                   map[string]int
+	traceHashes                map[string]int
+	tier1Matcher               *domain.HistoryTier1Matcher
+	latestAvailableQARowID     int64
+	latestAvailableQAReadPaths []string
 }
 
 func sha256Hex(raw string) string {
@@ -809,24 +877,44 @@ func loadReadOnlySessionSnapshot(ctx context.Context, db *sql.DB, datasetID, ses
 	_ = sessRows.Close()
 
 	msgRows, err := db.QueryContext(ctx,
-		`SELECT agent_id, kind, archive_state, capture_key, native_idem_key, coalesce(json_extract(meta_json,'$.message_id'),''), payload_json
+		`SELECT row_id, agent_id, kind, archive_state, capture_key, native_idem_key,
+		        coalesce(json_extract(meta_json,'$.message_id'),''),
+		        coalesce(json_extract(meta_json,'$.read_paths'),'[]'),
+		        payload_json
 		 FROM messages WHERE dataset_id=? AND session_id=? ORDER BY row_id ASC`,
 		datasetID, sessionID)
 	if err != nil {
 		return snap, err
 	}
+	var tier1Rows []domain.HistoryTier1Row
 	for msgRows.Next() {
-		var agID, kind, arch, ck, idem, mid, payload string
-		if scanErr := msgRows.Scan(&agID, &kind, &arch, &ck, &idem, &mid, &payload); scanErr != nil {
+		var rowID int64
+		var agID, kind, arch, ck, idem, mid, readPathsRaw, payload string
+		if scanErr := msgRows.Scan(&rowID, &agID, &kind, &arch, &ck, &idem, &mid, &readPathsRaw, &payload); scanErr != nil {
 			_ = msgRows.Close()
 			return snap, scanErr
 		}
+		readPaths := domain.DecodeJSONStringSlice(readPathsRaw)
+		tier1Rows = append(tier1Rows, domain.HistoryTier1Row{
+			RowID:         rowID,
+			AgentID:       agID,
+			Kind:          kind,
+			ArchiveState:  arch,
+			CaptureKey:    ck,
+			NativeIdemKey: idem,
+			MessageID:     mid,
+			ReadPaths:     readPaths,
+		})
 		if arch == "deleted" {
 			hasDeleted = true
 		} else if arch == "available" {
 			hasAvailable = true
 			if snap.agentID == "" && strings.TrimSpace(agID) != "" {
 				snap.agentID = strings.TrimSpace(agID)
+			}
+			if kind == "capture_qa" {
+				snap.latestAvailableQARowID = rowID
+				snap.latestAvailableQAReadPaths = readPaths
 			}
 		}
 		if ck != "" {
@@ -904,24 +992,19 @@ func loadReadOnlySessionSnapshot(ctx context.Context, db *sql.DB, datasetID, ses
 
 	snap.tombstoned = hasDeleted && !hasAvailable
 	snap.exists = hasAvailable
+	snap.tier1Matcher = domain.NewHistoryTier1Matcher(datasetID, sessionID, snap.agentID, tier1Rows)
 	return snap, nil
 }
 
-func countNewPreviewItems(datasetID, sessionID string, snap *readOnlySessionDedupSnapshot, cand parsedHistoryCandidate) (newQA, newTraces, dedupSkipped int) {
+func countNewPreviewItems(datasetID, sessionID string, snap *readOnlySessionDedupSnapshot, cand parsedHistoryCandidate) (newQA, newTraces, dedupSkipped, enrichableTurns int) {
 	if snap.tombstoned {
-		return 0, 0, len(cand.turns) + len(cand.traces)
+		return 0, 0, len(cand.turns) + len(cand.traces), 0
 	}
 	for idx, turn := range cand.turns {
 		if strings.TrimSpace(turn.Question) == "" && strings.TrimSpace(turn.Answer) == "" {
 			continue
 		}
-		eh, uh := qaPreviewHashes(turn.Question, turn.Answer)
-		turnOrder := turn.TurnIndex
-		if turnOrder == 0 && idx > 0 {
-			turnOrder = idx
-		}
-		rawMsgID := strings.TrimSpace(turn.MessageID)
-		turnIdent := cmp.Or(rawMsgID, strings.TrimSpace(turn.TurnID), fmt.Sprintf("turn:%d:%s", turnOrder, eh[:16]))
+		turnIdent, rawMsgID, eh, uh := domain.HistoryTurnIdentity(turn, idx)
 		ck := tupleDigest("legacy_history", datasetID, snap.agentID, sessionID, "capture_qa", turnIdent)
 		liveCK := ""
 		if rawMsgID != "" {
@@ -945,6 +1028,11 @@ func countNewPreviewItems(datasetID, sessionID string, snap *readOnlySessionDedu
 		}
 		if dup {
 			dedupSkipped++
+			if len(turn.ReadPaths) > 0 {
+				if _, existingPaths, unique := snap.tier1Matcher.MatchUniqueQA(turnIdent, rawMsgID); unique && domain.HasNewReadPaths(existingPaths, turn.ReadPaths) {
+					enrichableTurns++
+				}
+			}
 			continue
 		}
 		snap.captureKeys[ck] = true
@@ -1000,7 +1088,10 @@ func countNewPreviewItems(datasetID, sessionID string, snap *readOnlySessionDedu
 		snap.traceHashes[fp]++
 		newTraces++
 	}
-	return newQA, newTraces, dedupSkipped
+	if len(cand.trailingReadPaths) > 0 && snap.latestAvailableQARowID > 0 && domain.HasNewReadPaths(snap.latestAvailableQAReadPaths, cand.trailingReadPaths) {
+		enrichableTurns++
+	}
+	return newQA, newTraces, dedupSkipped, enrichableTurns
 }
 
 // ScanHistoryImports performs a 100% read-only local transcript discovery and
@@ -1061,28 +1152,32 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 	}
 
 	type projAcc struct {
-		proj        domain.Project
-		preview     wire.HistoryImportProjectPreview
-		agents      map[string]*wire.HistoryImportAgentPreview
-		newSess     map[string]bool
-		updatedSess map[string]bool
-		snapshots   map[string]*readOnlySessionDedupSnapshot
+		proj           domain.Project
+		readPathCtx    *projectReadPathContext
+		preview        wire.HistoryImportProjectPreview
+		agents         map[string]*wire.HistoryImportAgentPreview
+		newSess        map[string]bool
+		updatedSess    map[string]bool
+		enrichableSess map[string]bool
+		snapshots      map[string]*readOnlySessionDedupSnapshot
 	}
 	projAccs := make(map[string]*projAcc, len(activeProjects))
 	getProjAcc := func(p domain.Project) *projAcc {
 		acc, ok := projAccs[p.ID]
 		if !ok {
 			acc = &projAcc{
-				proj: p,
+				proj:        p,
+				readPathCtx: buildProjectReadPathContext(p),
 				preview: wire.HistoryImportProjectPreview{
 					ProjectID:   p.ID,
 					ProjectName: p.Name,
 					DatasetID:   p.DatasetID,
 				},
-				agents:      make(map[string]*wire.HistoryImportAgentPreview),
-				newSess:     make(map[string]bool),
-				updatedSess: make(map[string]bool),
-				snapshots:   make(map[string]*readOnlySessionDedupSnapshot),
+				agents:         make(map[string]*wire.HistoryImportAgentPreview),
+				newSess:        make(map[string]bool),
+				updatedSess:    make(map[string]bool),
+				enrichableSess: make(map[string]bool),
+				snapshots:      make(map[string]*readOnlySessionDedupSnapshot),
 			}
 			projAccs[p.ID] = acc
 		}
@@ -1113,7 +1208,7 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 		ws := strings.TrimSpace(src.WorkspacePath)
 		if ws == "" {
 			// Rare fallback when cwd appeared past the 64 KiB header peek.
-			if cand, parseErr := parseAndFilterHistorySource(ctx, src, nil, false); parseErr == nil {
+			if cand, parseErr := parseAndFilterHistorySource(ctx, src, nil, false, nil); parseErr == nil {
 				ws = strings.TrimSpace(cand.meta.WorkspacePath)
 				src.WorkspacePath = ws
 			}
@@ -1188,7 +1283,14 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 		wm, hasWM := wmByKey[[2]string{proj.DatasetID, refID}]
 		var curPtr *history.ImportCursor
 		needsTraceBackfill := req.IncludeToolTraces && hasWM && !wm.IncludeToolTraces
-		if hasWM && watermarkAllowsFastSkip(wm) && !needsTraceBackfill {
+		isLegacyWM := hasWM && wm.ReadPathsVersion < domain.HistoryReadPathsVersion
+		if isLegacyWM {
+			pa.preview.LegacyWatermarksWithoutReadPaths++
+			ag.LegacyWatermarksWithoutReadPaths++
+			resp.LegacyWatermarksWithoutReadPaths++
+		}
+		needsReadPathsEnrich := req.EnrichReadPaths && isLegacyWM
+		if hasWM && watermarkAllowsFastSkip(wm) && !needsTraceBackfill && !needsReadPathsEnrich {
 			cur := historyWatermarkToCursor(wm)
 			if history.CursorMatchesUnchanged(src, cur) {
 				pa.preview.FilesUnchanged++
@@ -1201,7 +1303,7 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 			}
 		}
 
-		cand, parseErr := parseAndFilterHistorySource(ctx, src, curPtr, req.IncludeToolTraces)
+		cand, parseErr := parseAndFilterHistorySource(ctx, src, curPtr, req.IncludeToolTraces, pa.readPathCtx)
 		if parseErr != nil {
 			continue
 		}
@@ -1209,7 +1311,7 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 		ag.FilteredCount += cand.filtered
 
 		sessionID := cmp.Or(strings.TrimSpace(cand.meta.SessionID), strings.TrimSpace(src.SessionIDHint))
-		if sessionID == "" || (len(cand.turns) == 0 && len(cand.traces) == 0) {
+		if sessionID == "" || (len(cand.turns) == 0 && len(cand.traces) == 0 && len(cand.trailingReadPaths) == 0) {
 			continue
 		}
 		snap, ok := pa.snapshots[sessionID]
@@ -1224,15 +1326,31 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 			snap = &loadedSnap
 			pa.snapshots[sessionID] = snap
 		}
-		newQA, newTraces, dedup := countNewPreviewItems(proj.DatasetID, sessionID, snap, cand)
+		newQA, newTraces, dedup, enrichableTurns := countNewPreviewItems(proj.DatasetID, sessionID, snap, cand)
 		pa.preview.NewQACount += newQA
 		pa.preview.NewTraceCount += newTraces
 		pa.preview.DedupSkippedCount += dedup
+		pa.preview.EnrichableTurnCount += enrichableTurns
 		ag.NewQACount += newQA
 		ag.NewTraceCount += newTraces
 		ag.DedupSkippedCount += dedup
+		ag.EnrichableTurnCount += enrichableTurns
 		resp.NewQACount += newQA
 		resp.NewTraceCount += newTraces
+		resp.EnrichableTurnCount += enrichableTurns
+
+		if enrichableTurns > 0 {
+			agentSessKey := src.AgentKind + "\x00" + sessionID
+			if !pa.enrichableSess[sessionID] {
+				pa.enrichableSess[sessionID] = true
+				pa.preview.EnrichableSessions++
+				resp.EnrichableSessions++
+			}
+			if !pa.enrichableSess[agentSessKey] {
+				pa.enrichableSess[agentSessKey] = true
+				ag.EnrichableSessions++
+			}
+		}
 
 		if newQA > 0 || newTraces > 0 {
 			agentSessKey := src.AgentKind + "\x00" + sessionID
@@ -1302,6 +1420,8 @@ func domainRunToWireSummary(run domain.HistoryImportRun) wire.HistoryImportRunSu
 			SessionsTouched:    p.SessionsTouched,
 			ImportedQACount:    p.ImportedQACount,
 			ImportedTraceCount: p.ImportedTraceCount,
+			EnrichedSessions:   p.EnrichedSessions,
+			EnrichedTurnCount:  p.EnrichedTurnCount,
 			DedupSkippedCount:  p.DedupSkippedCount,
 			FilteredCount:      p.FilteredCount,
 		})
@@ -1315,6 +1435,7 @@ func domainRunToWireSummary(run domain.HistoryImportRun) wire.HistoryImportRunSu
 		RequestedProjectIDs:     slices.Clone(run.RequestedProjectIDs),
 		RequestedAgentKinds:     slices.Clone(run.RequestedAgentKinds),
 		IncludeToolTraces:       run.IncludeToolTraces,
+		EnrichReadPaths:         run.EnrichReadPaths,
 		DiscoverWorkspaces:      run.DiscoverWorkspaces,
 		Status:                  run.Status,
 		Phase:                   run.Phase,
@@ -1327,6 +1448,8 @@ func domainRunToWireSummary(run domain.HistoryImportRun) wire.HistoryImportRunSu
 		SessionsTouched:         run.SessionsTouched,
 		ImportedQACount:         run.ImportedQACount,
 		ImportedTraceCount:      run.ImportedTraceCount,
+		EnrichedSessions:        run.EnrichedSessions,
+		EnrichedTurnCount:       run.EnrichedTurnCount,
 		DedupSkippedCount:       run.DedupSkippedCount,
 		FilteredCount:           run.FilteredCount,
 		MalformedCount:          run.MalformedCount,
@@ -1430,6 +1553,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 			RequestedProjectIDs: slices.Clone(requestedProjectIDs),
 			RequestedAgentKinds: kinds,
 			IncludeToolTraces:   req.IncludeToolTraces,
+			EnrichReadPaths:     req.EnrichReadPaths,
 			DiscoverWorkspaces:  req.DiscoverWorkspaces,
 			Status:              domain.HistoryStatusRunning,
 			Phase:               "scanning",
@@ -1523,7 +1647,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 		}
 		ws := strings.TrimSpace(src.WorkspacePath)
 		if ws == "" {
-			if cand, pErr := parseAndFilterHistorySource(ctx, src, nil, false); pErr == nil {
+			if cand, pErr := parseAndFilterHistorySource(ctx, src, nil, false, nil); pErr == nil {
 				ws = strings.TrimSpace(cand.meta.WorkspacePath)
 				src.WorkspacePath = ws
 			}
@@ -1584,22 +1708,26 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 	notifyProgress()
 
 	type projRunAcc struct {
-		proj     domain.Project
-		res      wire.HistoryImportProjectResult
-		sessions map[string]bool
+		proj             domain.Project
+		readPathCtx      *projectReadPathContext
+		res              wire.HistoryImportProjectResult
+		sessions         map[string]bool
+		enrichedSessions map[string]bool
 	}
 	projResults := make(map[string]*projRunAcc, len(activeProjects))
 	getProjRes := func(p domain.Project) *projRunAcc {
 		pr, ok := projResults[p.ID]
 		if !ok {
 			pr = &projRunAcc{
-				proj: p,
+				proj:        p,
+				readPathCtx: buildProjectReadPathContext(p),
 				res: wire.HistoryImportProjectResult{
 					ProjectID:   p.ID,
 					ProjectName: p.Name,
 					DatasetID:   p.DatasetID,
 				},
-				sessions: make(map[string]bool),
+				sessions:         make(map[string]bool),
+				enrichedSessions: make(map[string]bool),
 			}
 			projResults[p.ID] = pr
 		}
@@ -1623,6 +1751,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 		}
 	}
 	touchedSessionsGlobal := make(map[string]bool)
+	enrichedSessionsGlobal := make(map[string]bool)
 	changedSourcesAttempted := 0
 	abortedTargetProject := false
 	lastProjID := ""
@@ -1647,7 +1776,8 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 		prevWM, hasWM := wmByKey[[2]string{proj.DatasetID, refID}]
 		var curPtr *history.ImportCursor
 		needsTraceBackfill := req.IncludeToolTraces && hasWM && !prevWM.IncludeToolTraces
-		if hasWM && watermarkAllowsFastSkip(prevWM) && !needsTraceBackfill {
+		needsReadPathsEnrich := req.EnrichReadPaths && hasWM && prevWM.ReadPathsVersion < domain.HistoryReadPathsVersion
+		if hasWM && watermarkAllowsFastSkip(prevWM) && !needsTraceBackfill && !needsReadPathsEnrich {
 			cur := historyWatermarkToCursor(prevWM)
 			if history.CursorMatchesUnchanged(src, cur) {
 				run.FilesUnchanged++
@@ -1679,7 +1809,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 			curPtr = nil
 		}
 
-		cand, parseErr := parseAndFilterHistorySource(ctx, src, curPtr, req.IncludeToolTraces)
+		cand, parseErr := parseAndFilterHistorySource(ctx, src, curPtr, req.IncludeToolTraces, pr.readPathCtx)
 		if parseErr != nil {
 			if isContextCancelErr(ctx, parseErr) {
 				run.Status = domain.HistoryStatusCancelled
@@ -1753,8 +1883,10 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 			NextTurnIndex:       cand.nextCur.NextTurnIndex,
 			LastMessageID:       cand.nextCur.LastMessageID,
 			LastEventAt:         cand.nextCur.LastEventAt,
+			CurrentCWD:          cand.nextCur.CurrentCWD,
 			HasOpenTurn:         cand.nextCur.HasOpenTurn,
 			IncludeToolTraces:   req.IncludeToolTraces,
+			ReadPathsVersion:    domain.HistoryReadPathsVersion,
 			ImportedQACount:     prevWM.ImportedQACount,
 			ImportedTraceCount:  prevWM.ImportedTraceCount,
 			DedupSkippedCount:   prevWM.DedupSkippedCount,
@@ -1764,7 +1896,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 			LastPhase:           wmStatus,
 		}
 
-		if sessionID == "" || (len(cand.turns) == 0 && len(cand.traces) == 0) {
+		if sessionID == "" || (len(cand.turns) == 0 && len(cand.traces) == 0 && len(cand.trailingReadPaths) == 0) {
 			if savedWM, upErr := opts.Store.UpsertHistoryWatermark(ctx, nextWM); upErr == nil {
 				wmByKey[[2]string{proj.DatasetID, refID}] = savedWM
 			} else {
@@ -1794,18 +1926,21 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 		}
 
 		batchRes, batchErr := opts.Store.ImportHistoricalSessionBatch(ctx, domain.HistorySessionBatchInput{
-			ProjectID:                 proj.ID,
-			DatasetID:                 proj.DatasetID,
-			SessionID:                 sessionID,
-			AgentKind:                 src.AgentKind,
-			Title:                     title,
-			ParentSessionID:           parentID,
-			SubagentRole:              subRole,
-			AuxiliaryKind:             sessionAux,
-			Turns:                     cand.turns,
-			Traces:                    cand.traces,
-			Watermark:                 &nextWM,
-			AccumulateWatermarkCounts: true,
+			ProjectID:                  proj.ID,
+			DatasetID:                  proj.DatasetID,
+			SessionID:                  sessionID,
+			AgentKind:                  src.AgentKind,
+			Title:                      title,
+			ParentSessionID:            parentID,
+			SubagentRole:               subRole,
+			AuxiliaryKind:              sessionAux,
+			Turns:                      cand.turns,
+			Traces:                     cand.traces,
+			TrailingReadPaths:          cand.trailingReadPaths,
+			TrailingPostErrorReadPaths: cand.trailingPostErrorReadPaths,
+			TrailingReadPathsTruncated: cand.trailingReadPathsTruncated,
+			Watermark:                  &nextWM,
+			AccumulateWatermarkCounts:  true,
 		})
 		if batchErr != nil {
 			if isContextCancelErr(ctx, batchErr) {
@@ -1845,10 +1980,25 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 
 		run.ImportedQACount += batchRes.ImportedQACount
 		run.ImportedTraceCount += batchRes.ImportedTraceCount
+		run.EnrichedTurnCount += batchRes.EnrichedTurnCount
 		run.DedupSkippedCount += batchRes.DedupSkippedCount
 		pr.res.ImportedQACount += batchRes.ImportedQACount
 		pr.res.ImportedTraceCount += batchRes.ImportedTraceCount
+		pr.res.EnrichedTurnCount += batchRes.EnrichedTurnCount
 		pr.res.DedupSkippedCount += batchRes.DedupSkippedCount
+
+		if batchRes.EnrichedTurnCount > 0 {
+			touchedSet[proj.ID] = proj.DatasetID
+			if !pr.enrichedSessions[sessionID] {
+				pr.enrichedSessions[sessionID] = true
+				pr.res.EnrichedSessions++
+			}
+			gKey := proj.DatasetID + "\x00" + sessionID
+			if !enrichedSessionsGlobal[gKey] {
+				enrichedSessionsGlobal[gKey] = true
+				run.EnrichedSessions++
+			}
+		}
 
 		if batchRes.ImportedQACount > 0 || batchRes.ImportedTraceCount > 0 {
 			touchedSet[proj.ID] = proj.DatasetID
@@ -1974,6 +2124,8 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 				SessionsTouched:    item.SessionsTouched,
 				ImportedQACount:    item.ImportedQACount,
 				ImportedTraceCount: item.ImportedTraceCount,
+				EnrichedSessions:   item.EnrichedSessions,
+				EnrichedTurnCount:  item.EnrichedTurnCount,
 				DedupSkippedCount:  item.DedupSkippedCount,
 				FilteredCount:      item.FilteredCount,
 			})
