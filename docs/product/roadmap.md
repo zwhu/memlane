@@ -101,3 +101,8 @@
   - 优先考虑**两阶段渐进扩词**（首屏先出 FTS5，后台异步由用户 Agent 生成 2–4 个同义词/双语/符号查询并经 `Publication` 流式补齐结果）；
   - 较重的 **Top-K 语义重排/去噪** 或 **多跳 Agentic 深度查找**（挂只读 `recall` + `read_archive`）仅作显式触发，不替代瞬时检索，亦不将全库原始记录直接灌入模型上下文；
   - 同步理顺搜索结果命中标签，区分「关键词命中」「分词/正文命中」与「Agent 语义扩展」。[搜索控制流](../../app/search_controller.go) · [搜索面板](../../app/search_palette.go) · [网关搜索](../../core/gateway/search_reading_graph.go) · [多路扩词融合](../../core/gateway/recall/recall.go) · [模型桥接执行器](../../core/gateway/completion/executor.go)
+
+### 项目文档与路由写作反哺（2026-12-15）
+
+- **背景与暂缓边界**：仓库内的项目文档（`AGENTS.md`、`docs/**/*.md`、`SKILL.md`）由宿主按入口路由描述与文件读取工具按需打开，与 Memlane 会话记忆的 FTS5 词法召回属于两条不同物理链路。如何基于真实会话证据回答「怎么改写文档或入口路由能让 Agent 召回率与采纳率更高」，交互形态与判定口径尚未定型，待召回采纳可见性与会话文件读取路径记录落地、积累真实分布后再行设计。
+- [ ] 探索基于真实会话时序（如首轮主动前置读取 vs 报错或追问后滞后补读、先读后错、同模块长期零读）反哺 `AGENTS.md` 路由表、`SKILL.md` 触发描述与文档精简的轻量反馈方式；不预设静态 Markdown 打分器，也不在后台隐式调用模型点评用户文档。[锚点采纳反馈](../../core/gateway/anchor_adoption.go) · [网关采集准入](../../core/gateway/hooks.go) · [历史会话导入](../../core/gateway/history_imports.go)
