@@ -111,6 +111,11 @@ type Server struct {
 	historyBgCancel      context.CancelFunc
 	historyBgWG          sync.WaitGroup
 	historyBgActive      atomic.Int32
+
+	traceBackfillMu         sync.Mutex
+	traceBackfillDone       atomic.Bool
+	recallTrackingStartedMu sync.Mutex
+	recallTrackingStartedAt string
 }
 
 // agentHookErrorRecord holds only identifiers and fixed reason codes.
@@ -276,17 +281,6 @@ func NewServer(cfg Config) (*Server, error) {
 		log.Printf("gateway default common dataset not bound: %v", err)
 	}
 	s.handler = s.routes()
-	if bgCtx, ok := s.tryStartBackgroundHistoryImport(); ok {
-		go func() {
-			defer func() {
-				s.historyBgActive.Add(-1)
-				s.historyBgWG.Done()
-			}()
-			if _, err := s.runTraceReadPathsBackfillOnce(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
-				log.Printf("gateway trace read_paths backfill: %s", sanitizeError(err))
-			}
-		}()
-	}
 	return s, nil
 }
 
@@ -334,6 +328,7 @@ func (s *Server) routes() http.Handler {
 		{"POST /api/projects/{id}/dismiss-extraction-reminder", s.dismissProjectExtractionReminder},
 		{"GET /api/projects/{id}/knowledge", s.knowledge},
 		{"GET /api/projects/{id}/doc-reads", s.projectDocReads},
+		{"GET /api/projects/{id}/doc-reads/sessions", s.projectDocReadSessions},
 		{"GET /api/datasets/{ds}/documents/{doc}", s.document},
 		{"GET /api/datasets/{ds}/documents/{doc}/body", s.document},
 		{"GET /api/projects/{id}/raw-records", s.rawRecords},
@@ -550,6 +545,18 @@ func (s *Server) start(addr string) (string, *loopback, error) {
 		defer close(l.anchorDone)
 		s.runAnchorChecks(ctx)
 	}()
+	if bgCtx, ok := s.tryStartBackgroundHistoryImport(); ok {
+		go func() {
+			defer func() {
+				s.historyBgActive.Add(-1)
+				s.historyBgWG.Done()
+			}()
+			if _, err := s.runTraceReadPathsBackfillOnce(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("gateway trace read_paths backfill: %s", sanitizeError(err))
+			}
+			_, _ = s.ensureSessionRecallTrackingStartedAt(bgCtx)
+		}()
+	}
 	go func() {
 		if err := l.http.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			l.err = err
@@ -606,7 +613,6 @@ func (s *Server) stopBackgroundHistoryImports(ctx context.Context) error {
 	s.historyBgMu.Unlock()
 	if active == 0 {
 		s.historyBgWG.Wait()
-		traceReadPathsBackfillLocks.Delete(s.store)
 		return nil
 	}
 	done := make(chan struct{})
@@ -616,7 +622,6 @@ func (s *Server) stopBackgroundHistoryImports(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
-		traceReadPathsBackfillLocks.Delete(s.store)
 		return nil
 	case <-ctx.Done():
 		return errors.Join(ErrWorkersStillActive, ctx.Err())
