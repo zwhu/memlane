@@ -1384,3 +1384,181 @@ func TestCaptureDocReadsVisualCheckScreenshots(t *testing.T) {
 		a.cancelAndResetPanes()
 	}
 }
+
+func TestDocReadsR1ReviewP1Regressions(t *testing.T) {
+	const (
+		projectID = "proj-r1-reg"
+		datasetID = "proj-r1-reg-ds"
+	)
+	docReadsGate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/capabilities":
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
+		case "/api/projects/" + projectID + "/doc-reads":
+			<-docReadsGate
+			daily := make([]int, 91)
+			daily[90] = 6
+			daily[88] = 6
+			writeJSON(w, api.ProjectDocReadsResponse{
+				ProjectID:         projectID,
+				DatasetID:         datasetID,
+				TodayDate:         "2026-12-15",
+				ActiveSessions30d: 15,
+				ActiveSessions90d: 25,
+				Items: []api.ProjectDocReadItem{
+					{Path: "core/AGENTS.md", ExistsOnDisk: true, RootSessionCount: 12, DailySessions: daily, Sessions30d: 12, Sessions90d: 16, LastReadAt30d: "2026-12-15T09:00:00Z"},
+				},
+			})
+		case "/api/projects/" + projectID + "/doc-reads/sessions":
+			writeJSON(w, api.ProjectDocReadSessionsResponse{
+				Path:  r.URL.Query().Get("path"),
+				Total: 1,
+				Items: []api.ProjectDocReadSessionItem{{
+					ID: "sess-sub", DatasetID: datasetID, SessionID: "sess-sub",
+					UserID: "agy", AgentID: "agy", Agent: "antigravity",
+					Title: "子会话：核对分层", ReadTurns: []int{4}, IsSubagent: true, LastReadAt: "2026-12-15T09:00:00Z",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{
+		ServiceURL:     srv.URL,
+		ProjectControl: readingControlConfig(t, srv.URL),
+		Projects:       []Project{{ID: projectID, Name: "Memlane", Path: "/tmp/r1", Dataset: datasetID}},
+	}, nil)
+	a.access.Loaded = true
+	a.access.Next = time.Now().Add(time.Hour)
+	a.monitor.EngineStatus = "已连接"
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+
+	// 1. P1-5 (R1-B2): openDocReadsForPath with "./Core/AGENTS.md" before st.Resp finishes must NOT render 复制分析 Prompt
+	// (preventing fake 0-hit prompt copy), and once st.Resp arrives must match "core/AGENTS.md" case-insensitively!
+	a.openDocReadsForPath(datasetID, "./Core/AGENTS.md")
+	p := a.Config.Projects[0]
+	st := a.docReadsStateFor(p)
+	if st.SelectedPath != "Core/AGENTS.md" {
+		t.Fatalf("openDocReadsForPath did not normalize leading ./ prefix: got %q", st.SelectedPath)
+	}
+	drainReading(t, updates, func() bool { return st.SessionsLoaded && !st.SessionsLoading })
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+	if st.Loaded || !st.Loading {
+		t.Fatalf("expected doc-reads matrix still loading before gate release: loaded=%v loading=%v", st.Loaded, st.Loading)
+	}
+	if tt.HasText(docReadPromptButtonLabel) {
+		t.Fatalf("L2 must gate %q while st.Resp is still loading; texts=%v", docReadPromptButtonLabel, tt.Texts())
+	}
+
+	close(docReadsGate)
+	drainReading(t, updates, func() bool { return st.Loaded && !st.Loading })
+	tt.Frame()
+	if !tt.HasText(docReadPromptButtonLabel) {
+		t.Fatalf("L2 missing %q after st.Resp finished loading; texts=%v", docReadPromptButtonLabel, tt.Texts())
+	}
+	clickProjectUI(t, tt, docReadPromptButtonLabel)
+	tt.Frame()
+	l2Prompt := tt.Clipboard()
+	if !strings.Contains(l2Prompt, "`core/AGENTS.md`") || !strings.Contains(l2Prompt, "12 / 15 场读文档会话（80.0%）") {
+		t.Fatalf("L2 normalized path match failed for ./Core/AGENTS.md:\n%s", l2Prompt)
+	}
+
+	// 2. P1-6 (R1-B3): L3 subagent -> "< 返回主会话" must NOT leak initial subagent's IsSubagent or ReadTurns into parent prompt.
+	avail := true
+	parentRaw := Item{
+		ID: "sess-root", Dataset: datasetID, Kind: "会话", Title: "主控会话：架构巡检",
+		Date: "2026-12-15T09:00:00Z",
+		Session: &Session{
+			ID: "sess-root", Dataset: datasetID, User: "agy", Agent: "agy", AgentKind: "antigravity",
+			ArchiveBacked: true, IsSubagent: false,
+		},
+	}
+	parentItem, parentPage := sessionItemFromHistoryPage(parentRaw, SessionHistoryPage{
+		Paging: true, Limit: 20,
+		SessionDetail: SessionDetail{
+			Session: *parentRaw.Session, Label: parentRaw.Title, Count: 1, HistoryAvailable: &avail, SessionRecallsRecorded: true,
+			QAs: []QA{{ID: "q-root", ArchiveID: "a-root", Question: "派发子代理检查分层约束", Answer: "已派发。"}},
+		},
+	})
+	subRaw := Item{
+		ID: "sess-sub", Dataset: datasetID, Kind: "会话", Title: "子会话：核对分层",
+		Date: "2026-12-15T09:05:00Z", ParentTitle: parentRaw.Title,
+		Session: &Session{
+			ID: "sess-sub", Dataset: datasetID, User: "agy", Agent: "agy", AgentKind: "antigravity",
+			ArchiveBacked: true, IsSubagent: true, ParentSessionID: "sess-root",
+		},
+	}
+	subItem, subPage := sessionItemFromHistoryPage(subRaw, SessionHistoryPage{
+		Paging: true, Limit: 20, ParentLabel: parentRaw.Title,
+		SessionDetail: SessionDetail{
+			Session: *subRaw.Session, Label: subRaw.Title, Count: 1, HistoryAvailable: &avail, SessionRecallsRecorded: true,
+			QAs: []QA{{ID: "q-sub", ArchiveID: "a-sub", Question: "检查 core/AGENTS.md", Answer: "完成。", ReadPaths: []string{"core/AGENTS.md"}}},
+		},
+	})
+	st.Level = 3
+	st.SelectedPath = "core/AGENTS.md"
+	st.SelectedSession = &st.Sessions[0] // SessionID="sess-sub", IsSubagent=true, ReadTurns=[4]
+	st.PromptCopiedKey, st.PromptCopiedAt = "", time.Time{}
+	st.L3Pane = pane{
+		Selected:           &subItem,
+		SourcePage:         subPage,
+		SubagentParent:     &parentItem,
+		SubagentParentPage: parentPage,
+		HighlightReadPath:  "core/AGENTS.md",
+		Tools:              map[string]bool{},
+	}
+	tt.Frame()
+	clickProjectUI(t, tt, "返回主会话")
+	tt.Frame()
+	if st.L3Pane.Selected == nil || st.L3Pane.Selected.ID != "sess-root" {
+		t.Fatalf("clicking 返回主会话 did not switch L3Pane.Selected to sess-root: %+v", st.L3Pane.Selected)
+	}
+	clickProjectUI(t, tt, docReadPromptButtonLabel)
+	tt.Frame()
+	parentPrompt := tt.Clipboard()
+	if !strings.Contains(parentPrompt, "会话：《主控会话：架构巡检》（Agent：Gemini App）") || strings.Contains(parentPrompt, "Gemini App · 子会话") {
+		t.Fatalf("parent session L3 prompt leaked stale IsSubagent from SelectedSession:\n%s", parentPrompt)
+	}
+	if strings.Contains(parentPrompt, "第 4 轮读取") || !strings.Contains(parentPrompt, "命中方式：当前加载轮次未见显式读取记录") {
+		t.Fatalf("parent session L3 prompt leaked stale ReadTurns=[4] from SelectedSession:\n%s", parentPrompt)
+	}
+
+	// 3. P1-4b (R1-A1): failed subagent load inside L3 renders error + 返回主会话 (never hangs on "正在加载会话原文…"),
+	// single-item revocation withdraws L3 body & prompt button immediately, and invalidateDocReads scrubs PromptCopiedKey.
+	st.L3Pane.SubagentParent = &parentItem
+	st.L3Pane.SubagentParentPage = parentPage
+	st.L3Pane.Selected = &subItem
+	st.L3Pane.SourcePage = nil
+	st.L3Pane.Reading = false
+	st.L3Pane.Error = "读取子会话失败：403 Forbidden"
+	tt.Frame()
+	if !tt.HasText("读取子会话失败：403 Forbidden") || tt.HasText("正在加载会话原文…") || tt.HasText(docReadPromptButtonLabel) {
+		t.Fatalf("failed subagent load in L3 must render error immediately and hide prompt button; texts=%v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "返回主会话")
+	tt.Frame()
+	if !tt.HasText("主控会话：架构巡检") || !tt.HasText(docReadPromptButtonLabel) {
+		t.Fatalf("clicking 返回主会话 from failed subagent state did not recover parent session; texts=%v", tt.Texts())
+	}
+
+	// Single-item revocation from another view scrubs L3Pane and renders revocation error immediately.
+	a.unavailableReadingItem(parentItem)
+	tt.Frame()
+	if !tt.HasText("内容已失效或无权读取，请刷新") || tt.HasText("正在加载会话原文…") || tt.HasText(docReadPromptButtonLabel) || tt.HasText("派发子代理检查分层约束") {
+		t.Fatalf("unavailableReadingItem must withdraw L3 body & prompt button and render revocation error; texts=%v", tt.Texts())
+	}
+
+	st.PromptCopiedKey = "L2:core/AGENTS.md"
+	st.PromptCopiedAt = time.Now()
+	a.invalidateDocReads(datasetID)
+	if st.PromptCopiedKey != "" || !st.PromptCopiedAt.IsZero() {
+		t.Fatalf("invalidateDocReads did not clear PromptCopiedKey/PromptCopiedAt: key=%q at=%v", st.PromptCopiedKey, st.PromptCopiedAt)
+	}
+}

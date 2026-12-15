@@ -174,6 +174,9 @@ func (a *App) invalidateDocReads(dataset string) {
 					st.SilentRetryTimer.Stop()
 					st.SilentRetryTimer = nil
 				}
+				invalidateReadingPane(&st.L3Pane, dataset)
+				st.PromptCopiedKey = ""
+				st.PromptCopiedAt = time.Time{}
 				resetDocReadsL3(st)
 				st.LoadSeq++
 				st.SessionsSeq++
@@ -500,7 +503,7 @@ func (a *App) openDocReadLevel3(st *projectDocReadsState, p Project, sess api.Pr
 
 // openDocReadsForPath switches to the project's 「文档读取」 tab and drills directly into Level 2 for filePath.
 func (a *App) openDocReadsForPath(datasetID, filePath string) {
-	filePath = strings.TrimSpace(filePath)
+	filePath = docReadNormalizeRelPath(filePath)
 	if filePath == "" {
 		return
 	}
@@ -1204,17 +1207,19 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 			st.L2WaveStart = c.Now()
 		}
 	}
+	selectedNorm := docReadNormalizeRelPath(st.SelectedPath)
 	var matchedItem api.ProjectDocReadItem
 	for _, it := range st.Resp.Items {
-		if it.Path == st.SelectedPath {
+		if strings.EqualFold(docReadNormalizeRelPath(it.Path), selectedNorm) {
 			matchedItem = it
 			break
 		}
 	}
 	if matchedItem.Path == "" {
-		matchedItem.Path = st.SelectedPath
+		matchedItem.Path = orDefault(selectedNorm, strings.TrimSpace(st.SelectedPath))
 		matchedItem.ExistsOnDisk = true
 	}
+	canCopyL2Prompt := st.Loaded && !st.Loading && st.Error == "" && matchedItem.Path != ""
 	name, dir := docIdentityNameAndDir(matchedItem.Path)
 	sessionsCount, lastRead := itemRangeStats(matchedItem, rangeDays)
 	buckets := buildDocReadBuckets(matchedItem.DailySessions, today, rangeDays)
@@ -1256,7 +1261,7 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 							ui.Text(c, subPath).Font(subFont).FontSize(fsCaption).TextColor(tok.Text3).SingleLine()
 						})
 						ui.Row(c).AlignItems(ui.Center).Gap(sp2).Shrink(0).Children(func() {
-							if st.Error == "" && matchedItem.Path != "" {
+							if canCopyL2Prompt {
 								copyKey := "L2:" + matchedItem.Path
 								copied := docReadPromptCopiedActive(c, st, copyKey)
 								if copied {
@@ -1268,6 +1273,9 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 								}
 								itemSnap := matchedItem
 								kitui.OutlineButton(c, &tok.Tokens, btnText, btnIcon, func() {
+									if !st.Loaded || st.Loading || st.Error != "" {
+										return
+									}
 									prompt := buildDocReadL2AnalysisPrompt(p, st, itemSnap)
 									c.WriteClipboard(prompt)
 									st.PromptCopiedKey, st.PromptCopiedAt = copyKey, c.Now()
@@ -1304,7 +1312,7 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 								a.loadDocReadSessions(st, p, false)
 							}
 						}
-						if st.Error == "" && matchedItem.Path != "" {
+						if canCopyL2Prompt {
 							hint += "也可点击右上角「复制分析 Prompt」，粘贴到编码 Agent 排查未命中原因。"
 						}
 						ui.Column(c).FillWidth().AlignItems(ui.Center).Gap(sp3).Children(func() {
@@ -1545,8 +1553,10 @@ func (a *App) renderDocReadsL3(c *ui.Context, p Project, st *projectDocReadsStat
 			}).Font(fontMono).FontWeight(400).TextColor(tok.Text2)
 			ui.Text(c, "/").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text4).SingleLine()
 			ui.Text(c, sessTitle).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).Padding(0, sp1).SingleLine().Grow(1).MinWidth(0)
-			if st.L3Error == "" && !st.L3Loading && l3Pane.Selected != nil && l3Pane.SourcePage != nil &&
-				l3Pane.Selected.ReadingState != "unavailable" && (!sessionHistoryMissing(*l3Pane.Selected) || len(l3Pane.Selected.Subagents) > 0) {
+			canCopyL3Prompt := st.L3Error == "" && l3Pane.Error == "" && !st.L3Loading && !l3Pane.Reading &&
+				l3Pane.Selected != nil && l3Pane.SourcePage != nil &&
+				l3Pane.Selected.ReadingState != "unavailable" && (!sessionHistoryMissing(*l3Pane.Selected) || len(l3Pane.Selected.Subagents) > 0)
+			if canCopyL3Prompt {
 				copyKey := "L3:" + st.SelectedPath + ":" + l3Pane.Selected.Key()
 				copied := docReadPromptCopiedActive(c, st, copyKey)
 				if copied {
@@ -1571,7 +1581,19 @@ func (a *App) renderDocReadsL3(c *ui.Context, p Project, st *projectDocReadsStat
 			})
 			return
 		}
-		if st.L3Loading || l3Pane.Selected == nil || l3Pane.SourcePage == nil {
+		if !st.L3Loading && (l3Pane.Selected == nil || (l3Pane.SourcePage == nil && (l3Pane.Error != "" || !l3Pane.Reading))) {
+			errMsg := orDefault(strings.TrimSpace(l3Pane.Error), "内容已失效或无权读取，请刷新")
+			ui.Column(c).FillWidth().Padding(sp6).Gap(sp3).Children(func() {
+				ui.Text(c, errMsg).Font(fontUI).FontSize(fsFootnote).TextColor(tok.Danger)
+				if l3Pane.SubagentParent != nil {
+					kitui.OutlineButton(c, &tok.Tokens, "返回主会话", readingBack, func() {
+						a.returnToParentSession(l3Pane)
+					}).AlignSelf(ui.Start)
+				}
+			})
+			return
+		}
+		if st.L3Loading || l3Pane.SourcePage == nil {
 			ui.Column(c).FillWidth().Padding(sp6).Children(func() {
 				ui.Text(c, "正在加载会话原文…").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3)
 			})
@@ -1820,18 +1842,25 @@ func buildDocReadL3AnalysisPrompt(p Project, st *projectDocReadsState) string {
 		}
 		page = st.L3Pane.SourcePage
 	}
+	sameInitialSession := st != nil && st.SelectedSession != nil && (item.ID == "" || st.SelectedSession.SessionID == item.ID)
+
 	sessTitle := strings.TrimSpace(projectDisplayTitle(item))
-	if sessTitle == "" && st != nil && st.SelectedSession != nil {
+	if sessTitle == "" && sameInitialSession {
 		sessTitle = strings.TrimSpace(st.SelectedSession.Title)
 	}
 	sessTitle = orDefault(sessTitle, "未命名会话")
 
 	agentLabel := strings.TrimSpace(sessionSourceAgentDisplay(item))
-	if agentLabel == "" && st != nil && st.SelectedSession != nil {
+	if agentLabel == "" && sameInitialSession {
 		agentLabel = strings.TrimSpace(settings.AgentLabel(strings.TrimSpace(st.SelectedSession.Agent)))
 	}
 	agentLabel = orDefault(agentLabel, "Agent")
-	isSubagent := (item.Session != nil && item.Session.IsSubagent) || (st != nil && st.SelectedSession != nil && st.SelectedSession.IsSubagent)
+	isSubagent := false
+	if item.Session != nil {
+		isSubagent = item.Session.IsSubagent
+	} else if sameInitialSession {
+		isSubagent = st.SelectedSession.IsSubagent
+	}
 	if isSubagent && !strings.Contains(agentLabel, "子会话") {
 		agentLabel += " · 子会话"
 	}
@@ -1927,8 +1956,9 @@ func buildDocReadL3AnalysisPrompt(p Project, st *projectDocReadsState) string {
 		}
 	}
 
-	fallbackTurnDesc := "已读取"
-	if st != nil && st.SelectedSession != nil {
+	fallbackTurnDesc := "当前加载轮次未见显式读取记录"
+	if sameInitialSession {
+		fallbackTurnDesc = "已读取"
 		if len(st.SelectedSession.ReadTurns) > 0 {
 			parts := make([]string, 0, len(st.SelectedSession.ReadTurns))
 			for _, n := range st.SelectedSession.ReadTurns {
