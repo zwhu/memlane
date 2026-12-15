@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -6126,5 +6127,172 @@ func TestGatewayWireParityStep2DocReadsAndSessionReadPaths(t *testing.T) {
 	ttTall.Frame()
 	if !ttTall.HasText("已补齐 1 场") || ttTall.HasText("开始补齐") {
 		t.Fatalf("enrich_read_paths did not update management row to completed state: %v", ttTall.Texts())
+	}
+}
+
+func TestGatewayWireParityWave6DocReadsTreeDirsIgnoredAndRefresh(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "repo-w6")
+	check(os.MkdirAll(filepath.Join(repoDir, ".agent", "skills", "dual-code-review"), 0o755))
+	check(os.MkdirAll(filepath.Join(repoDir, "docs", "process"), 0o755))
+	check(os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("docs/process/*\n!docs/process/README.md\n"), 0o644))
+	check(os.WriteFile(filepath.Join(repoDir, "AGENTS.md"), []byte("# Root Agents\n"), 0o644))
+	check(os.WriteFile(filepath.Join(repoDir, ".agent", "skills", "dual-code-review", "SKILL.md"), []byte("# Dual Review Skill\n"), 0o644))
+	check(os.WriteFile(filepath.Join(repoDir, "docs", "process", "README.md"), []byte("# Process README\n"), 0o644))
+	check(os.WriteFile(filepath.Join(repoDir, "docs", "process", "plan.md"), []byte("# Ignored Plan\n"), 0o644))
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init", "-q")
+	runGit("config", "user.name", "test")
+	runGit("config", "user.email", "test@example.com")
+	runGit("add", ".gitignore", "AGENTS.md", ".agent/skills/dual-code-review/SKILL.md", "docs/process/README.md")
+	runGit("commit", "-q", "-m", "init")
+
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	const (
+		token      = "wire-parity-w6-mgmt-token"
+		agentToken = "wire-parity-w6-agent-token"
+		projectID  = "proj-w6"
+		datasetID  = "proj-w6-ds"
+		agentID    = "codex-w6"
+		userID     = "codex-w6"
+	)
+	tokenFile := filepath.Join(dir, "management.token")
+	check(os.WriteFile(tokenFile, []byte(token), 0o600))
+	check(store.UpsertProject(ctx, domain.Project{
+		ID: projectID, Name: "Wave6Proj", DatasetID: datasetID, DatasetName: "wave6",
+		Aliases: []string{repoDir}, Status: "verified", DesiredRevision: 1, AutoCapture: true,
+	}))
+	check(store.UpsertAgent(ctx, domain.Agent{
+		ID: agentID, Kind: "codex", Name: "Codex", DefaultAccess: domain.AccessMaintain,
+	}))
+
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: wireEngine{}, ManagementToken: token,
+		AgentTokens: map[string]string{agentID: agentToken},
+	})
+	check(err)
+	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
+
+	const gatewayURL = "http://127.0.0.1:61296"
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
+	check(err)
+
+	// Ingest 1 root session reading AGENTS.md + docs/process/plan.md, plus 1 subagent session reading
+	// .agent/skills/dual-code-review/SKILL.md + docs/process/README.md — both belong to root "sess-root-1",
+	// so directory-level dedup counts under docs/ and docs/process/ MUST equal 1 (not 2!).
+	postIngest := func(body string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+"/ingest", strings.NewReader(body))
+		check(err)
+		req.Header.Set("Authorization", "Bearer "+agentToken)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := httpClient.Do(req)
+		check(err)
+		raw, _ := io.ReadAll(res.Body)
+		check(res.Body.Close())
+		if res.StatusCode != 200 && res.StatusCode != 202 {
+			t.Fatalf("POST /ingest status %d: %s", res.StatusCode, string(raw))
+		}
+	}
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-root-1","kind":"capture_trace","content":{"origin_function":"read_file","status":"success","method_params":{"path":%q}}}`, projectID, filepath.Join(repoDir, "AGENTS.md")))
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-root-1","kind":"capture_trace","content":{"origin_function":"read_file","status":"success","method_params":{"path":%q}}}`, projectID, filepath.Join(repoDir, "docs", "process", "plan.md")))
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-root-1","kind":"capture_qa","message_id":"w6-root-qa","content":{"question":"检查文档与草稿","answer":"已核对"}}`, projectID))
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-sub-1","parent_session_id":"sess-root-1","subagent_role":"reviewer","kind":"capture_trace","content":{"origin_function":"read_file","status":"success","method_params":{"path":%q}}}`, projectID, filepath.Join(repoDir, ".agent", "skills", "dual-code-review", "SKILL.md")))
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-sub-1","parent_session_id":"sess-root-1","subagent_role":"reviewer","kind":"capture_trace","content":{"origin_function":"read_file","status":"success","method_params":{"path":%q}}}`, projectID, filepath.Join(repoDir, "docs", "process", "README.md")))
+	postIngest(fmt.Sprintf(`{"project_id":%q,"session_id":"sess-sub-1","parent_session_id":"sess-root-1","subagent_role":"reviewer","kind":"capture_qa","message_id":"w6-sub-qa","content":{"question":"子会话读取 Skill 与说明","answer":"完成"}}`, projectID))
+
+	// 1. Decode real gateway ProjectDocReadsWithRefresh(..., false): verify Dirs dedup, IgnoredRoots, and GitIgnored flags.
+	resp1, err := apiClient.ProjectDocReadsWithRefresh(ctx, projectID, 0, false)
+	check(err)
+	if !slices.Contains(resp1.IgnoredRoots, "docs/process") {
+		t.Fatalf("expected IgnoredRoots to contain docs/process, got %v", resp1.IgnoredRoots)
+	}
+	dirByPath := map[string]api.ProjectDocReadDir{}
+	for _, d := range resp1.Dirs {
+		dirByPath[d.Path] = d
+	}
+	dpDir, okDP := dirByPath["docs/process"]
+	if !okDP || dpDir.Sessions30d != 1 || len(dpDir.DailySessions) != 91 || !dpDir.GitIgnored {
+		t.Fatalf("expected docs/process dedup dir Sessions30d=1 len=91 GitIgnored=true, got ok=%v dir=%+v", okDP, dpDir)
+	}
+	docsDir, okDocs := dirByPath["docs"]
+	if !okDocs || docsDir.Sessions30d != 1 {
+		t.Fatalf("expected docs dedup dir Sessions30d=1 (parent+subagent collapsed to root), got ok=%v dir=%+v", okDocs, docsDir)
+	}
+	itemByPath := map[string]api.ProjectDocReadItem{}
+	for _, it := range resp1.Items {
+		itemByPath[it.Path] = it
+	}
+	if it, ok := itemByPath["docs/process/README.md"]; !ok || it.GitIgnored {
+		t.Fatalf("expected negated !docs/process/README.md to have GitIgnored=false, got ok=%v item=%+v", ok, it)
+	}
+	if it, ok := itemByPath["docs/process/plan.md"]; !ok || !it.GitIgnored {
+		t.Fatalf("expected ignored docs/process/plan.md to have GitIgnored=true, got ok=%v item=%+v", ok, it)
+	}
+
+	// 2. Drive real MyGo UI to render L1 Rule-1 directory tree from real gateway response.
+	a := New(Config{
+		ServiceURL:     gatewayURL,
+		ProjectControl: &ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile},
+		Projects:       []Project{{ID: projectID, Name: "Wave6Proj", Path: repoDir, Dataset: datasetID}},
+	}, nil)
+	a.Client.HTTP = httpClient
+	a.syncSettingsTransport()
+	a.access.Loaded = true
+	a.access.Next = time.Now().Add(time.Hour)
+	a.monitor.EngineStatus = "已连接"
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+
+	a.navigateKind("知识", 0, "文档读取")
+	st := a.docReadsStateFor(a.Config.Projects[0])
+	drainReading(t, updates, func() bool { return st.Loaded && !st.Loading })
+	tt := ui.NewTester(a.View, 1280, 900)
+	tt.Frame()
+	for _, want := range []string{"AGENTS.md", ".agent/skills/", "docs/", "process/", "· Git 忽略"} {
+		if !tt.HasText(want) {
+			t.Fatalf("L1 tree from real gateway missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 3. Create a new markdown doc on disk: cached call (refresh=false) stays on 30s cache,
+	// while manual refresh (refresh=true -> ?refresh=1) immediately busts cache and surfaces the new doc!
+	check(os.WriteFile(filepath.Join(repoDir, "NEW_GUIDE.md"), []byte("# New Guide\n"), 0o644))
+	respCached, err := apiClient.ProjectDocReadsWithRefresh(ctx, projectID, 0, false)
+	check(err)
+	if len(respCached.Items) != len(resp1.Items) {
+		t.Fatalf("expected 30s cache hit without refresh=1: got %d items, want %d", len(respCached.Items), len(resp1.Items))
+	}
+	respFresh, err := apiClient.ProjectDocReadsWithRefresh(ctx, projectID, 0, true)
+	check(err)
+	foundNew := false
+	for _, it := range respFresh.Items {
+		if it.Path == "NEW_GUIDE.md" && it.ExistsOnDisk {
+			foundNew = true
+			break
+		}
+	}
+	if !foundNew {
+		t.Fatalf("expected refresh=1 to bust 30s cache and include NEW_GUIDE.md; items=%+v", respFresh.Items)
 	}
 }

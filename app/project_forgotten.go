@@ -326,7 +326,7 @@ func (a *App) forgottenPage(c *ui.Context, s *pane) {
 					RenderRow: func(n int) {
 						i := s.Items[n]
 						card := kitui.MetaListCard(c, &tok.Tokens, kitui.MetaListCardOptions{
-							Key:       "fitem-" + i.Key(),
+							Key:       fmt.Sprintf("fitem-%d-%s", a.motionRuns.forgottenList, i.Key()),
 							TitleSlot: func() { kitui.InlineMarkdown(c, &tok.Tokens, i.Title, fsFootnote, 500, 1.5, tok.Text1).MaxLines(2) },
 							Badges: func() {
 								v4NeutralChip(c, "已遗忘", "记忆状态：已遗忘")

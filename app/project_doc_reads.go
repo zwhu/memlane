@@ -662,7 +662,7 @@ func (a *App) docReadsPage(c *ui.Context) {
 	st := a.docReadsStateFor(p)
 	if !st.Loaded && !st.Loading && st.Error == "" {
 		a.loadProjectDocReads(p, false)
-	} else if st.Loaded && st.Stale && !st.Loading {
+	} else if st.Loaded && st.Stale && !st.Loading && st.SilentRetryTimer == nil {
 		a.loadProjectDocReadsSilent(p)
 	}
 	body := ui.Column(c.Key(fmt.Sprintf("doc-reads-body-%s-L%d-%d", p.ID, st.Level, st.EnterRun))).Grow(1).MinHeight(0).FillWidth()
@@ -1486,6 +1486,7 @@ func (a *App) renderDocReadsL3(c *ui.Context, p Project, st *projectDocReadsStat
 			kitui.GhostButton(c, &tok.Tokens, name, nil, func() {
 				resetDocReadsL3(st)
 				st.Level = 2
+				st.EnterRun++
 			})
 			ui.Text(c, "/").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3).SingleLine()
 			ui.Text(c, sessTitle).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text1).SingleLine().Grow(1).MinWidth(0)
