@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/gateway/tracepolicy"
@@ -16,11 +16,15 @@ import (
 
 const traceReadPathsBackfillMigrationID = "app:migration:read_paths_from_traces_v1"
 
-var traceReadPathsBackfillLocks sync.Map // *domain.Store -> *sync.Mutex
-
-func traceBackfillStoreLock(store *domain.Store) *sync.Mutex {
-	mu, _ := traceReadPathsBackfillLocks.LoadOrStore(store, &sync.Mutex{})
-	return mu.(*sync.Mutex)
+// ensureTraceReadPathsBackfill lazily guarantees H1 backfill has executed at
+// least once for this Server (O(1) atomic fast-path after completion).
+func (s *Server) ensureTraceReadPathsBackfill(ctx context.Context) {
+	if s == nil || s.store == nil || s.traceBackfillDone.Load() {
+		return
+	}
+	if _, err := s.runTraceReadPathsBackfillOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		log.Printf("gateway trace read_paths backfill: %s", sanitizeError(err))
+	}
 }
 
 // runTraceReadPathsBackfillOnce performs a one-time idempotent H1 backfill of
@@ -39,13 +43,16 @@ func (s *Server) runTraceReadPathsBackfillOnce(ctx context.Context) (touchedData
 		return nil, err
 	}
 
-	mu := traceBackfillStoreLock(s.store)
-	mu.Lock()
-	defer mu.Unlock()
+	s.traceBackfillMu.Lock()
+	defer s.traceBackfillMu.Unlock()
 
+	if s.traceBackfillDone.Load() {
+		return nil, nil
+	}
 	if done, checkErr := isTraceReadPathsBackfillDone(ctx, s.store); checkErr != nil {
 		return nil, checkErr
 	} else if done {
+		s.traceBackfillDone.Store(true)
 		return nil, nil
 	}
 
@@ -78,6 +85,7 @@ func (s *Server) runTraceReadPathsBackfillOnce(ctx context.Context) (touchedData
 	if err := markTraceReadPathsBackfillDone(ctx, s.store, len(touchedDatasets)); err != nil {
 		return touchedDatasets, err
 	}
+	s.traceBackfillDone.Store(true)
 	return touchedDatasets, nil
 }
 

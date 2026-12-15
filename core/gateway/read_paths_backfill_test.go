@@ -407,3 +407,32 @@ func TestHistoryImportsIncrementalLegacyWatermarkPreservesVersionAndTraceFlag(t 
 	}
 }
 
+func TestNewServerZeroBackgroundGoroutineNoShutdownRace(t *testing.T) {
+	// Verify NewServer spawns zero background goroutines (no TempDir -wal/-shm
+	// cleanup race or sql: database is closed when callers never call Shutdown).
+	for i := range 20 {
+		dir := t.TempDir()
+		store, err := domain.OpenStore(filepath.Join(dir, "store.sqlite3"))
+		if err != nil {
+			t.Fatalf("iter %d open store: %v", i, err)
+		}
+		srv, err := NewServer(Config{
+			Store:           store,
+			Engine:          newFakeEngine(),
+			ManagementToken: testManagement,
+		})
+		if err != nil {
+			_ = store.Close()
+			t.Fatalf("iter %d NewServer: %v", i, err)
+		}
+		if srv.historyBgActive.Load() != 0 {
+			_ = store.Close()
+			t.Fatalf("iter %d: NewServer spawned background work (active=%d)", i, srv.historyBgActive.Load())
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("iter %d close store: %v", i, err)
+		}
+	}
+}
+
+

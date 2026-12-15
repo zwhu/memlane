@@ -419,8 +419,9 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		"page_limit":        limit,
 		"qa_more":           qaOffset+len(history.QAs) < history.MsgCount,
 		"trace_more":        traceOffset+len(history.Traces) < history.ToolCalls,
-		"parent_label":      parentLabel,
-		"subagents":         subagents,
+		"parent_label":            parentLabel,
+		"subagents":               subagents,
+		"session_recalls_recorded": history.SessionRecallsRecorded,
 	}
 	if historyAvailable && len(history.SessionRecalls) > 0 {
 		resp["session_recalls"] = history.SessionRecalls

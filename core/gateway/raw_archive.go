@@ -59,12 +59,13 @@ type sessionRecallHit struct {
 }
 
 type sessionHistoryResult struct {
-	Label          string
-	MsgCount       int
-	ToolCalls      int
-	QAs            []sessionQA
-	Traces         []sessionTrace
-	SessionRecalls []sessionRecallHit
+	Label                  string
+	MsgCount               int
+	ToolCalls              int
+	QAs                    []sessionQA
+	Traces                 []sessionTrace
+	SessionRecalls         []sessionRecallHit
+	SessionRecallsRecorded bool
 }
 
 func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (sessionHistoryResult, string, error) {
@@ -83,6 +84,7 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 		}
 	}
 	scope := sess.archiveScope()
+	var latestEventAt string
 	err = snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		if cursor == "" {
 			var err error
@@ -159,10 +161,92 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 				return err
 			}
 			out.SessionRecalls = recalls
+			_ = tx.QueryRowContext(ctx, `SELECT coalesce(max(event_at),'') FROM messages
+				WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='available'`,
+				scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID).Scan(&latestEventAt)
 		}
 		return nil
 	})
+	if err == nil && qaOffset == 0 && traceOffset == 0 {
+		if len(out.SessionRecalls) > 0 {
+			out.SessionRecallsRecorded = true
+		} else {
+			if sess.LastActivityAt > latestEventAt {
+				latestEventAt = sess.LastActivityAt
+			}
+			if sess.StartedAt > latestEventAt {
+				latestEventAt = sess.StartedAt
+			}
+			if startedAt, startErr := s.ensureSessionRecallTrackingStartedAt(ctx); startErr == nil && startedAt != "" && latestEventAt != "" && latestEventAt >= startedAt {
+				out.SessionRecallsRecorded = true
+			}
+		}
+	}
 	return out, s.cursors.encode(binding, []string{strconv.FormatInt(upper, 10)}), err
+}
+
+const sessionRecallTrackingStartedConfigID = "app:feature:session_recall_tracking_started_at"
+
+func (s *Server) ensureSessionRecallTrackingStartedAt(ctx context.Context) (string, error) {
+	if s == nil || s.store == nil {
+		return "", nil
+	}
+	s.recallTrackingStartedMu.Lock()
+	defer s.recallTrackingStartedMu.Unlock()
+	if s.recallTrackingStartedAt != "" {
+		return s.recallTrackingStartedAt, nil
+	}
+	readStored := func() (string, bool, error) {
+		var started string
+		err := s.store.Reader().QueryRowContext(ctx,
+			`SELECT coalesce(json_extract(payload_json,'$.started_at'),'') FROM ops_records WHERE id=? AND kind='app_config'`,
+			sessionRecallTrackingStartedConfigID).Scan(&started)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, err
+		}
+		started = strings.TrimSpace(started)
+		return started, started != "", nil
+	}
+	if stored, ok, err := readStored(); err != nil {
+		return "", err
+	} else if ok {
+		s.recallTrackingStartedAt = stored
+		return stored, nil
+	}
+
+	nowUTC := domain.NowUTCMicro()
+	startedAt := nowUTC
+	var earliest string
+	if err := s.store.Reader().QueryRowContext(ctx,
+		`SELECT coalesce(min(created_at),'') FROM ops_records WHERE kind='recall_event' AND subject_id<>''`).Scan(&earliest); err == nil {
+		earliest = strings.TrimSpace(earliest)
+		if earliest != "" && earliest < startedAt {
+			startedAt = earliest
+		}
+	}
+	payload, err := json.Marshal(map[string]any{"started_at": startedAt})
+	if err != nil {
+		return "", err
+	}
+	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, execErr := tx.ExecContext(ctx,
+			`INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,attempt_count,schema_ver,payload_json,created_at,updated_at)
+			 VALUES(?,'app_config','global','',?,'succeeded','',1,1,?,?,?)
+			 ON CONFLICT(id) DO NOTHING`,
+			sessionRecallTrackingStartedConfigID, sessionRecallTrackingStartedConfigID, string(payload), nowUTC, nowUTC)
+		return execErr
+	}); err != nil {
+		return "", err
+	}
+	if stored, ok, err := readStored(); err == nil && ok {
+		s.recallTrackingStartedAt = stored
+		return stored, nil
+	}
+	s.recallTrackingStartedAt = startedAt
+	return startedAt, nil
 }
 
 func adoptionStatusRank(status string) int {

@@ -367,3 +367,162 @@ func TestZeroQAZeroTraceSubagentFlushesToParentSubagentReadPaths(t *testing.T) {
 		t.Fatalf("parent subagent_read_paths = %v, want [AGENTS.md]", gotSub)
 	}
 }
+
+func TestDocReadsGitUntrackedAndDeletedFilesOnDisk(t *testing.T) {
+	repoDir := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(repoDir, "AGENTS.md"), []byte("# agents\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "REMOVED.md"), []byte("# removed\n"), 0o644))
+
+	gitRun := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	gitRun("init")
+	gitRun("add", "AGENTS.md", "REMOVED.md")
+
+	// Create a new untracked .md file (not git added) and remove REMOVED.md from disk (not git committed).
+	must(t, os.WriteFile(filepath.Join(repoDir, "NEW_UNTRACKED.md"), []byte("# new\n"), 0o644))
+	must(t, os.Remove(filepath.Join(repoDir, "REMOVED.md")))
+
+	s, _ := seedDocReadsTestEnv(t, repoDir)
+	resp := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads", "", http.StatusOK)
+	byPath := make(map[string]docReadItem, len(resp.Items))
+	for _, it := range resp.Items {
+		byPath[it.Path] = it
+	}
+	if it, ok := byPath["NEW_UNTRACKED.md"]; !ok || !it.ExistsOnDisk {
+		t.Fatalf("expected untracked NEW_UNTRACKED.md exists_on_disk=true, got ok=%v item=%+v", ok, it)
+	}
+	if it, ok := byPath["REMOVED.md"]; ok && it.ExistsOnDisk {
+		t.Fatalf("expected disk-deleted REMOVED.md exists_on_disk=false, got %+v", it)
+	}
+	if it, ok := byPath["AGENTS.md"]; !ok || !it.ExistsOnDisk {
+		t.Fatalf("expected AGENTS.md exists_on_disk=true, got ok=%v item=%+v", ok, it)
+	}
+}
+
+func TestDocReads91DayBucketsSessionsEndpointAndRecallsRecorded(t *testing.T) {
+	repoDir := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(repoDir, "AGENTS.md"), []byte("# agents\n"), 0o644))
+	s, store := seedDocReadsTestEnv(t, repoDir)
+	ctx := t.Context()
+
+	// Fix clock to 2026-12-15 10:00:00 UTC (18:00:00 +08:00).
+	fixedNow := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	s.docReads.now = func() time.Time { return fixedNow }
+
+	// Seed 3 sessions across different days + turn indices + subagent_read_paths:
+	// - s-today: 2026-12-15 (today, bucket 90), turns 1 & 3 read AGENTS.md, turn 2 does not.
+	// - s-35d:   2026-11-10 (35 days ago, bucket 55, outside 30d but inside 90d), reads AGENTS.md via subagent_read_paths.
+	// - s-old:   2026-01-01 (pre-upgrade, outside 90d), 0 recalls -> session_recalls_recorded=false.
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		inserts := []struct {
+			sid, title, eventAt, meta string
+		}{
+			{"s-today", "Today Session", "2026-12-15T01:00:00Z", `{"archive_title":"Today Session","read_paths":["AGENTS.md"]}`},
+			{"s-today", "Today Session", "2026-12-15T02:00:00Z", `{"archive_title":"Today Session"}`},
+			{"s-today", "Today Session", "2026-12-15T03:00:00Z", `{"archive_title":"Today Session","read_paths":["agents.md"]}`},
+			{"s-35d", "35d Session", "2026-11-10T05:00:00Z", `{"archive_title":"35d Session","subagent_read_paths":["AGENTS.md"]}`},
+			{"s-old", "Legacy Pre-Upgrade", "2026-01-01T00:00:00Z", `{"archive_title":"Legacy Pre-Upgrade"}`},
+		}
+		for i, ins := range inserts {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO messages(
+				entry_id,dataset_id,project_id,session_id,agent_id,user_id,kind,delivery_purpose,
+				archive_state,capture_phase,extract_phase,payload_json,meta_json,event_at,updated_at
+			) VALUES(
+				?,'ds-doc','p-doc',?,'ag-1','u-1','capture_qa','archive_only',
+				'available','saved','not_required',
+				'{"question":"Q","answer":"A"}',?,?,?
+			)`, fmt.Sprintf("e-%d", i), ins.sid, ins.meta, ins.eventAt, ins.eventAt); err != nil {
+				return err
+			}
+		}
+		for _, sid := range []string{"s-today", "s-35d", "s-old"} {
+			if err := domain.RecomputeSessionSummaryTx(ctx, tx, "ds-doc", sid); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	// 1. Verify GET /api/projects/p-doc/doc-reads?tz_offset_min=480
+	docResp := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads?tz_offset_min=480", "", http.StatusOK)
+	if docResp.TodayDate != "2026-12-15" {
+		t.Fatalf("today_date = %q, want 2026-12-15", docResp.TodayDate)
+	}
+	if docResp.ActiveSessions30d != 1 || docResp.ActiveSessions90d != 2 {
+		t.Fatalf("active sessions = (30d:%d, 90d:%d), want (1, 2)", docResp.ActiveSessions30d, docResp.ActiveSessions90d)
+	}
+	if len(docResp.Items) != 1 || docResp.Items[0].Path != "AGENTS.md" {
+		t.Fatalf("unexpected items: %+v", docResp.Items)
+	}
+	it := docResp.Items[0]
+	if len(it.DailySessions) != 91 {
+		t.Fatalf("daily_sessions len = %d, want 91", len(it.DailySessions))
+	}
+	if it.Sessions30d != 1 || it.Sessions90d != 2 {
+		t.Fatalf("item sessions = (30d:%d, 90d:%d), want (1, 2)", it.Sessions30d, it.Sessions90d)
+	}
+	if it.DailySessions[90] != 1 || it.DailySessions[90-35] != 1 {
+		t.Fatalf("unexpected daily buckets: today=%d d-35=%d", it.DailySessions[90], it.DailySessions[90-35])
+	}
+
+	// 2. Verify GET /api/projects/p-doc/doc-reads/sessions matches daily bucket 1:1 and computes exact read_turns!
+	sessAll := manageJSON[docReadSessionsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads/sessions?path=agents.md&tz_offset_min=480", "", http.StatusOK)
+	if sessAll.Path != "AGENTS.md" || sessAll.Total != 2 || len(sessAll.Items) != 2 {
+		t.Fatalf("doc-reads/sessions all = %+v", sessAll)
+	}
+	if sessAll.Items[0].SessionID != "s-today" || !slices.Equal(sessAll.Items[0].ReadTurns, []int{1, 3}) || sessAll.Items[0].ViaSubagent {
+		t.Fatalf("unexpected s-today item: %+v", sessAll.Items[0])
+	}
+	if sessAll.Items[1].SessionID != "s-35d" || len(sessAll.Items[1].ReadTurns) != 0 || !sessAll.Items[1].ViaSubagent {
+		t.Fatalf("unexpected s-35d item: %+v", sessAll.Items[1])
+	}
+
+	// Filter by exact day 2026-12-15 -> must equal DailySessions[90] == 1.
+	sessToday := manageJSON[docReadSessionsResponse](t, s, http.MethodGet,
+		"/api/projects/p-doc/doc-reads/sessions?path=AGENTS.md&from=2026-12-15&to=2026-12-15&tz_offset_min=480", "", http.StatusOK)
+	if sessToday.Total != it.DailySessions[90] || len(sessToday.Items) != 1 || sessToday.Items[0].SessionID != "s-today" {
+		t.Fatalf("day filter mismatch: total=%d bucket=%d items=%+v", sessToday.Total, it.DailySessions[90], sessToday.Items)
+	}
+
+	// Pagination with limit=1.
+	page1 := manageJSON[docReadSessionsResponse](t, s, http.MethodGet,
+		"/api/projects/p-doc/doc-reads/sessions?path=AGENTS.md&limit=1", "", http.StatusOK)
+	if page1.Total != 2 || len(page1.Items) != 1 || page1.NextCursor != "1" {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	page2 := manageJSON[docReadSessionsResponse](t, s, http.MethodGet,
+		"/api/projects/p-doc/doc-reads/sessions?path=AGENTS.md&limit=1&cursor=1", "", http.StatusOK)
+	if page2.Total != 2 || len(page2.Items) != 1 || page2.NextCursor != "" || page2.Items[0].SessionID != "s-35d" {
+		t.Fatalf("page2 = %+v", page2)
+	}
+
+	// 3. Verify session_recalls_recorded distinguishes pre-upgrade vs post-upgrade sessions.
+	histOld := manageJSON[map[string]any](t, s, http.MethodGet,
+		"/api/raw-records/session-history?dataset_id=ds-doc&session_id=s-old&user_id=u-1&agent_id=ag-1", "", http.StatusOK)
+	if histOld["session_recalls_recorded"] != false {
+		t.Fatalf("pre-upgrade session s-old session_recalls_recorded = %v, want false", histOld["session_recalls_recorded"])
+	}
+	// Seed a new session with event_at >= now (after started_at) and 0 recalls -> session_recalls_recorded=true.
+	futureTS := domain.FormatUTCMicro(time.Now().UTC().Add(time.Minute))
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO messages(
+			entry_id,dataset_id,project_id,session_id,agent_id,user_id,kind,delivery_purpose,
+			archive_state,capture_phase,extract_phase,payload_json,meta_json,event_at,updated_at
+		) VALUES(
+			'e-new','ds-doc','p-doc','s-new','ag-1','u-1','capture_qa','archive_only',
+			'available','saved','not_required','{"question":"Q","answer":"A"}','{}',?,?
+		)`, futureTS, futureTS); err != nil {
+			return err
+		}
+		return domain.RecomputeSessionSummaryTx(ctx, tx, "ds-doc", "s-new")
+	}))
+	histNew := manageJSON[map[string]any](t, s, http.MethodGet,
+		"/api/raw-records/session-history?dataset_id=ds-doc&session_id=s-new&user_id=u-1&agent_id=ag-1", "", http.StatusOK)
+	if histNew["session_recalls_recorded"] != true {
+		t.Fatalf("post-upgrade session s-new session_recalls_recorded = %v, want true", histNew["session_recalls_recorded"])
+	}
+}
