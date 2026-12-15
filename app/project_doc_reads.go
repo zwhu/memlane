@@ -479,7 +479,7 @@ func buildDocReadBuckets(daily []int, today time.Time, rangeDays int) []docReadB
 			tick := ""
 			if w == 12 {
 				tick = "本周"
-			} else if w%3 == 0 {
+			} else if w%3 == 0 && w <= len(buckets)-4 {
 				tick = fromDay.Format("01-02")
 			}
 			buckets[w] = docReadBucket{
@@ -501,7 +501,7 @@ func buildDocReadBuckets(daily []int, today time.Time, rangeDays int) []docReadB
 		tick := ""
 		if i == 29 {
 			tick = "今天"
-		} else if i%7 == 0 {
+		} else if i%7 == 0 && i <= len(buckets)-6 {
 			tick = day.Format("01-02")
 		}
 		buckets[i] = docReadBucket{
@@ -653,7 +653,7 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 	const heatBandW float32 = 417
 	const rightColW float32 = 148
 
-	ui.Column(c.Key("doc-reads-l1-"+p.ID)).Fill().Background(tok.Bg).Children(func() {
+	ui.Column(c.Key("doc-reads-l1-"+p.ID)).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
 		// Header row
 		ui.Row(c).FillWidth().Shrink(0).Padding(sp4, sp6, sp3, sp6).AlignItems(ui.Center).Gap(sp2).Children(func() {
 			ui.Text(c, "项目文档与 Skill").Font(fontUI).FontSize(fsBody).FontWeight(600).TextColor(tok.Text1).SingleLine().Shrink(0)
@@ -937,7 +937,7 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 		}
 	}
 
-	ui.Column(c.Key("doc-reads-l2-"+p.ID+"-"+st.SelectedPath)).Fill().Background(tok.Bg).Children(func() {
+	ui.Column(c.Key("doc-reads-l2-"+p.ID+"-"+st.SelectedPath)).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
 		// 36px Breadcrumb
 		ui.Row(c).FillWidth().Height(listHeaderH).Shrink(0).Padding(0, sp6).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(sp2).Children(func() {
 			kitui.GhostButton(c, &tok.Tokens, "‹ 文档读取", nil, func() {
@@ -1214,7 +1214,7 @@ func (a *App) renderDocReadsL3(c *ui.Context, p Project, st *projectDocReadsStat
 	} else if st.SelectedSession != nil && strings.TrimSpace(st.SelectedSession.Title) != "" {
 		sessTitle = strings.TrimSpace(st.SelectedSession.Title)
 	}
-	ui.Column(c.Key("doc-reads-l3-"+p.ID)).Fill().Background(tok.Bg).Children(func() {
+	ui.Column(c.Key("doc-reads-l3-"+p.ID)).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
 		// 36px Breadcrumb + "在原始记录中打开 ›"
 		ui.Row(c).FillWidth().Height(listHeaderH).Shrink(0).Padding(0, sp6).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(sp2).Children(func() {
 			kitui.GhostButton(c, &tok.Tokens, "‹ 文档读取", nil, func() {

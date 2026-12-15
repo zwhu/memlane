@@ -16,7 +16,7 @@ func (a *overviewPage) RenderHome(c *ui.Context) {
 		midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
 		c.After(max(midnight.Sub(now), 500*time.Millisecond))
 	}
-	ui.Column(c).Fill().AlignItems(ui.Center).Children(func() {
+	ui.Column(c).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Center).Children(func() {
 		page := ui.Column(c.Key(fmt.Sprintf("overview-page-%d", v.PageRun))).Grow(1).MinHeight(0).FillWidth().MaxWidth(1040).Padding(0, sp8).Font(kitui.FontUI).FontWeight(400)
 		a.pageEnter(c, page, "overview-page", v.PageRun)
 		page.Children(func() {

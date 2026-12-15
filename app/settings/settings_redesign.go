@@ -30,7 +30,7 @@ func (a *Controller) globalSettingsPage(c *ui.Context) {
 			kitui.UnderlineTabs(c, tok, "settings-tabs", "设置分类", &selected, tabs, func() { a.access.SettingsSection = tabs[selected] })
 		})
 	})
-	ui.Scroll(c.Key("global-settings-"+a.access.SettingsSection)).Grow(1).MinHeight(0).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
+	ui.Scroll(c.Key("global-settings-"+a.access.SettingsSection)).Grow(1).MinHeight(0).FillWidth().Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
 		kitui.GroupWrap(c, func() {
 			switch a.access.SettingsSection {
 			case "Agent 连接":
@@ -119,7 +119,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 	tok := a.tokens()
 	idx := slices.IndexFunc(a.access.Directory.Projects, func(row AccessProject) bool { return row.ID == a.access.OpenProject })
 	if idx < 0 {
-		ui.Scroll(c.Key("project-settings-unloaded")).Grow(1).MinHeight(0).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
+		ui.Scroll(c.Key("project-settings-unloaded")).Grow(1).MinHeight(0).FillWidth().Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
 			kitui.GroupWrap(c, func() {
 				kitui.Group(c, tok, "项目设置", "", nil, func() {
 					kitui.Row(c, tok, kitui.RowOptions{
@@ -137,7 +137,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 	}
 	p := a.access.Directory.Projects[idx]
 	q := a.ProjectQueue(p)
-	ui.Scroll(c.Key("project-settings-"+p.ID)).Grow(1).MinHeight(0).TrackScroll(&q.Scroll).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
+	ui.Scroll(c.Key("project-settings-"+p.ID)).Grow(1).MinHeight(0).FillWidth().TrackScroll(&q.Scroll).Padding(kitui.Sp6, kitui.Sp8, kitui.Sp10, kitui.Sp8).Background(tok.Bg).Children(func() {
 		kitui.GroupWrap(c, func() {
 			a.projectQueueSection(c, p)
 			kitui.Group(c, tok, "项目信息", "", nil, func() {

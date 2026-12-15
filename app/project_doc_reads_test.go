@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -413,4 +414,109 @@ func TestSessionSummaryPreFeatureNotRecordedAndKnowledgeRecallUsage4States(t *te
 		})
 	}
 	_ = json.Marshal
+}
+
+func TestProjectPagesWithTopBannerDoNotOverflowViewport(t *testing.T) {
+	const (
+		projectID = "proj-banner"
+		datasetID = "proj-banner-ds"
+		winW      = 1200
+		winH      = 820
+	)
+	a := New(Config{
+		Projects: []Project{{ID: projectID, Name: "BannerProj", Path: "/tmp/banner-proj", Dataset: datasetID}},
+	}, nil)
+	a.access.Loaded = true
+	a.access.Directory = settings.AccessDirectory{
+		Projects: []settings.AccessProject{{ID: projectID, Name: "BannerProj", Dataset: datasetID, Aliases: []string{"/tmp/banner-proj"}}},
+		Agents:   []settings.AccessAgent{{ID: "codex", Name: "Codex", Kind: "codex"}},
+	}
+	a.access.Next = time.Now().Add(time.Hour)
+	// Trigger top serviceDualStateBanner (~64px height).
+	a.monitor.ControlReachable = true
+	a.monitor.State = "degraded"
+	a.monitor.EngineStatus = "异常"
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+
+	// 1. Project「管理」page with top banner: must not overflow 820px viewport, and scrolling to bottom reveals 移除项目 button cleanly.
+	a.openProjectSettings(0)
+	tt := ui.NewTester(a.View, winW, winH)
+	tt.Frame()
+	if !tt.HasText("继续接收新消息，暂缓启动新提炼任务。") {
+		t.Fatalf("expected top serviceDualStateBanner to be rendered; texts=%v", tt.Texts())
+	}
+	// Scroll project management to bottom and verify bottom danger action is completely inside viewport.
+	q := a.settingsController.ProjectQueue(a.access.Directory.Projects[0])
+	q.Scroll.Y = 1e6
+	tt.Frame()
+	removeBtn, ok := tt.Find("移除项目")
+	if !ok {
+		t.Fatalf("expected 移除项目 button in project management page; texts=%v", tt.Texts())
+	}
+	if removeBtn.Y < 0 || removeBtn.Y+removeBtn.H > winH {
+		t.Fatalf("移除项目 button clipped outside viewport [0,%d]: bounds=%+v", winH, removeBtn)
+	}
+
+	// 2. Project「文档读取」L1 with 25 docs and top banner: 48px footer must be fully inside viewport,
+	// and date axis ticks must not overlap "今天" (30d) or "本周" (90d).
+	items := make([]api.ProjectDocReadItem, 0, 25)
+	daily := make([]int, 91)
+	daily[90] = 2
+	for i := range 25 {
+		items = append(items, api.ProjectDocReadItem{
+			Path:             fmt.Sprintf("docs/doc-%02d.md", i+1),
+			ExistsOnDisk:     true,
+			RootSessionCount: 25 - i,
+			DailySessions:    daily,
+			Sessions30d:      25 - i,
+			Sessions90d:      25 - i,
+			LastReadAt30d:    "2026-12-15T10:00:00Z",
+			LastReadAt90d:    "2026-12-15T10:00:00Z",
+		})
+	}
+	a.navigateKind("知识", 0, "文档读取")
+	st := a.docReadsStateFor(a.Config.Projects[0])
+	st.Loaded = true
+	st.Loading = false
+	st.Resp = api.ProjectDocReadsResponse{
+		ProjectID:         projectID,
+		DatasetID:         datasetID,
+		TodayDate:         "2026-12-15",
+		ActiveSessions30d: 30,
+		ActiveSessions90d: 30,
+		Items:             items,
+	}
+	tt.Frame()
+	footerRect, ok := tt.Find("25 / 25 篇被读取 · 来自 30 场会话")
+	if !ok {
+		t.Fatalf("expected L1 footer summary text; texts=%v", tt.Texts())
+	}
+	if footerRect.Y < 0 || footerRect.Y+footerRect.H > winH {
+		t.Fatalf("L1 footer clipped outside viewport [0,%d]: bounds=%+v", winH, footerRect)
+	}
+
+	checkNoTickOverlap := func(rangeDays int, endLabel string) {
+		t.Helper()
+		st.RangeDays = rangeDays
+		tt.Frame()
+		endRect, ok := tt.Find(endLabel)
+		if !ok {
+			t.Fatalf("range %dd missing end tick %q", rangeDays, endLabel)
+		}
+		today := parseDocReadsToday(st.Resp.TodayDate)
+		for _, b := range buildDocReadBuckets(nil, today, rangeDays) {
+			if b.Tick == "" || b.Tick == endLabel {
+				continue
+			}
+			tickRect, ok := tt.Find(b.Tick)
+			if !ok {
+				continue
+			}
+			if tickRect.X+tickRect.W > endRect.X-4 {
+				t.Fatalf("range %dd tick %q (%+v) overlaps/crowds %q (%+v)", rangeDays, b.Tick, tickRect, endLabel, endRect)
+			}
+		}
+	}
+	checkNoTickOverlap(30, "今天")
+	checkNoTickOverlap(90, "本周")
 }

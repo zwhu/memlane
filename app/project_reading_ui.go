@@ -326,14 +326,14 @@ func (a *App) projectTabs(c *ui.Context) {
 
 func (a *App) projectReading(c *ui.Context) {
 	if a.kind == "管理" {
-		ui.Column(c.Key("project-management-page")).Fill().Background(tok.Bg).Children(func() {
+		ui.Column(c.Key("project-management-page")).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
 			a.projectNavigation(c)
 			a.settingsController.ViewProject(c, a.access.OpenProject)
 		})
 		return
 	}
 	if a.kind == "文档读取" {
-		ui.Column(c.Key("project-doc-reads-page")).Fill().Background(tok.Bg).Children(func() {
+		ui.Column(c.Key("project-doc-reads-page")).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
 			a.projectNavigation(c)
 			a.docReadsPage(c)
 		})
