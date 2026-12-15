@@ -107,6 +107,7 @@ type ImportCursor struct {
 	NextTurnIndex       int       `json:"next_turn_index"`
 	LastMessageID       string    `json:"last_message_id,omitempty"`
 	LastEventAt         string    `json:"last_event_at,omitempty"`
+	CurrentCWD          string    `json:"current_cwd,omitempty"`
 	HasOpenTurn         bool      `json:"has_open_turn,omitempty"`
 }
 
@@ -132,16 +133,32 @@ type ParseOptions struct {
 	MaxLineBytes      int64
 }
 
+// RawReadCandidate captures raw file-read or shell-command arguments from a
+// completed, non-error tool call inside a transcript turn, before project-level
+// workspace alias projection in core/.
+type RawReadCandidate struct {
+	ToolName   string   `json:"tool_name"`
+	Command    string   `json:"command,omitempty"`
+	PathArgs   []string `json:"path_args,omitempty"`
+	CWD        string   `json:"cwd,omitempty"`
+	AfterError bool     `json:"after_error,omitempty"`
+}
+
 // ParsedSessionMeta captures normalized session-level identity and lineage.
 type ParsedSessionMeta struct {
-	AgentKind       AgentKind `json:"agent_kind"`
-	SessionID       string    `json:"session_id"`
-	ParentSessionID string    `json:"parent_session_id,omitempty"`
-	SubagentRole    string    `json:"subagent_role,omitempty"`
-	WorkspacePath   string    `json:"workspace_path,omitempty"`
-	HostTitle       string    `json:"host_title,omitempty"`
-	StartedAt       string    `json:"started_at,omitempty"`
-	LastEventAt     string    `json:"last_event_at,omitempty"`
+	AgentKind              AgentKind          `json:"agent_kind"`
+	SessionID              string             `json:"session_id"`
+	ParentSessionID        string             `json:"parent_session_id,omitempty"`
+	SubagentRole           string             `json:"subagent_role,omitempty"`
+	WorkspacePath          string             `json:"workspace_path,omitempty"`
+	HostTitle              string             `json:"host_title,omitempty"`
+	StartedAt       string `json:"started_at,omitempty"`
+	LastEventAt     string `json:"last_event_at,omitempty"`
+	// TrailingReadCandidates holds completed non-error read candidates from
+	// explicitly interrupted/aborted turns or orphan tool calls outside closed
+	// turns. Because cb.OnMeta may fire before EOF, callers should read this
+	// slice from ParseResult.Meta returned by ParseFileStream.
+	TrailingReadCandidates []RawReadCandidate `json:"trailing_read_candidates,omitempty"`
 }
 
 // ToolCallSummary summarizes one tool invocation inside a QA turn.
@@ -153,17 +170,18 @@ type ToolCallSummary struct {
 
 // ParsedTurn represents one completed, non-interrupted Q&A pair.
 type ParsedTurn struct {
-	TurnIndex     int               `json:"turn_index"`
-	TurnID        string            `json:"turn_id,omitempty"`
-	MessageID     string            `json:"message_id"`
-	PromptRole    string            `json:"prompt_role"`
-	Question      string            `json:"question"`
-	Answer        string            `json:"answer"`
-	PromptAt      string            `json:"prompt_at,omitempty"`
-	AnswerAt      string            `json:"answer_at,omitempty"`
-	ToolCount     int               `json:"tool_count,omitempty"`
-	ToolSummary   []ToolCallSummary `json:"tool_summary,omitempty"`
-	EndByteOffset int64             `json:"end_byte_offset"`
+	TurnIndex         int                `json:"turn_index"`
+	TurnID            string             `json:"turn_id,omitempty"`
+	MessageID         string             `json:"message_id"`
+	PromptRole        string             `json:"prompt_role"`
+	Question          string             `json:"question"`
+	Answer            string             `json:"answer"`
+	PromptAt          string             `json:"prompt_at,omitempty"`
+	AnswerAt          string             `json:"answer_at,omitempty"`
+	ToolCount         int                `json:"tool_count,omitempty"`
+	ToolSummary       []ToolCallSummary  `json:"tool_summary,omitempty"`
+	RawReadCandidates []RawReadCandidate `json:"raw_read_candidates,omitempty"`
+	EndByteOffset     int64              `json:"end_byte_offset"`
 }
 
 // ParsedToolTrace represents an optional standalone tool trace record.

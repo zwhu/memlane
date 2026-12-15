@@ -130,9 +130,11 @@ type claudeOpenTurn struct {
 	AnswerAfterLastTool  bool
 	StreamingStopPending bool
 	Interrupted          bool
+	SeenError            bool
 	PendingCalls         map[string]pendingToolCall
 	ToolSummaries        []ToolCallSummary
 	Traces               []ParsedToolTrace
+	ReadCandidates       []RawReadCandidate
 }
 
 func parseClaudeStream(st *streamState) error {
@@ -145,14 +147,19 @@ func parseClaudeStream(st *streamState) error {
 		return err
 	}
 
-	var open *claudeOpenTurn
+	var (
+		open       *claudeOpenTurn
+		currentCWD = cmp.Or(st.currentCWD, st.meta.WorkspacePath)
+	)
 
 	commitOpen := func() error {
 		if open == nil {
 			return nil
 		}
 		defer func() { open = nil }()
+		st.committedCWD = cmp.Or(currentCWD, st.meta.WorkspacePath)
 		if open.Interrupted || open.Question == "" || open.Answer == "" {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			return st.emitTraces(open.Traces)
 		}
 		var msgID string
@@ -162,16 +169,17 @@ func parseClaudeStream(st *streamState) error {
 			msgID = hashedTurnID(st.meta.SessionID, open.PromptAt, open.Question, open.Answer)
 		}
 		turn := ParsedTurn{
-			TurnID:        open.UserUUID,
-			MessageID:     msgID,
-			PromptRole:    PromptRoleUser,
-			Question:      open.Question,
-			Answer:        open.Answer,
-			PromptAt:      open.PromptAt,
-			AnswerAt:      cmp.Or(open.AnswerAt, open.PromptAt),
-			ToolCount:     len(open.ToolSummaries),
-			ToolSummary:   open.ToolSummaries,
-			EndByteOffset: open.AnswerEndOff,
+			TurnID:            open.UserUUID,
+			MessageID:         msgID,
+			PromptRole:        PromptRoleUser,
+			Question:          open.Question,
+			Answer:            open.Answer,
+			PromptAt:          open.PromptAt,
+			AnswerAt:          cmp.Or(open.AnswerAt, open.PromptAt),
+			ToolCount:         len(open.ToolSummaries),
+			ToolSummary:       open.ToolSummaries,
+			RawReadCandidates: open.ReadCandidates,
+			EndByteOffset:     open.AnswerEndOff,
 		}
 		return st.emitTurn(turn, open.Traces)
 	}
@@ -205,9 +213,15 @@ func parseClaudeStream(st *streamState) error {
 		}
 		st.committedOffset = line.endOff
 
-		if st.meta.WorkspacePath == "" {
-			if cwd := cleanAbsPath(stringField(rec, "cwd")); cwd != "" {
-				st.meta.WorkspacePath = cwd
+		lineCWD := cleanAbsPath(stringField(rec, "cwd"))
+		if lineCWD != "" {
+			currentCWD = lineCWD
+			st.currentCWD = lineCWD
+			if open == nil {
+				st.committedCWD = lineCWD
+			}
+			if st.meta.WorkspacePath == "" {
+				st.meta.WorkspacePath = lineCWD
 			}
 		}
 		recType := stringField(rec, "type")
@@ -230,7 +244,7 @@ func parseClaudeStream(st *streamState) error {
 				continue
 			}
 			text := extractBlockText(content, true)
-			toolUses := extractClaudeToolUses(content, normStamp)
+			toolUses := extractClaudeToolUses(content, normStamp, cmp.Or(lineCWD, currentCWD, st.meta.WorkspacePath))
 			stopReason := ""
 			hasNullStop := false
 			if msg != nil {
@@ -265,12 +279,14 @@ func parseClaudeStream(st *streamState) error {
 
 		// recType == "user"
 		if open != nil {
-			consumeClaudeToolResults(content, normStamp, line.endOff, open)
+			consumeClaudeToolResults(st, content, normStamp, line.endOff, cmp.Or(lineCWD, currentCWD, st.meta.WorkspacePath), open)
 		}
 		rawText := extractBlockText(content, false)
 		if strings.HasPrefix(rawText, interruptedMarker) {
 			if open != nil {
 				open.Interrupted = true
+				st.appendTrailingReadCandidates(open.ReadCandidates)
+				open.ReadCandidates = nil
 				if err := st.emitTraces(open.Traces); err != nil {
 					return err
 				}
@@ -294,6 +310,7 @@ func parseClaudeStream(st *streamState) error {
 					return err
 				}
 			} else {
+				st.appendTrailingReadCandidates(open.ReadCandidates)
 				if err := st.emitTraces(open.Traces); err != nil {
 					return err
 				}
@@ -302,6 +319,7 @@ func parseClaudeStream(st *streamState) error {
 		}
 
 		userUUID := stringField(rec, "uuid")
+		st.openTurnPreCWD = cmp.Or(currentCWD, st.meta.WorkspacePath)
 		open = &claudeOpenTurn{
 			StartOff:     line.startOff,
 			UserUUID:     userUUID,
@@ -314,6 +332,7 @@ func parseClaudeStream(st *streamState) error {
 	st.partialTail = lr.partialTail
 	if open != nil {
 		if open.Interrupted {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			if err := st.emitTraces(open.Traces); err != nil {
 				return err
 			}
@@ -323,6 +342,7 @@ func parseClaudeStream(st *streamState) error {
 				return err
 			}
 		} else {
+			// Hold back in-flight open turn for cursor replay; do not spill into TrailingReadCandidates.
 			st.hasOpenTurn = true
 			st.openTurnStartOffset = open.StartOff
 		}
@@ -330,7 +350,7 @@ func parseClaudeStream(st *streamState) error {
 	return nil
 }
 
-func extractClaudeToolUses(content any, stamp string) []pendingToolCall {
+func extractClaudeToolUses(content any, stamp, cwd string) []pendingToolCall {
 	blocks, ok := content.([]any)
 	if !ok {
 		return nil
@@ -351,12 +371,13 @@ func extractClaudeToolUses(content any, stamp string) []pendingToolCall {
 			Name:    name,
 			Params:  coerceParamsMap(b["input"]),
 			EventAt: stamp,
+			CWD:     cwd,
 		})
 	}
 	return out
 }
 
-func consumeClaudeToolResults(content any, stamp string, endOff int64, open *claudeOpenTurn) {
+func consumeClaudeToolResults(st *streamState, content any, stamp string, endOff int64, fallbackCWD string, open *claudeOpenTurn) {
 	blocks, ok := content.([]any)
 	if !ok {
 		return
@@ -401,5 +422,10 @@ func consumeClaudeToolResults(content any, stamp string, endOff int64, open *cla
 			EventAt:       cmp.Or(stamp, call.EventAt),
 			EndByteOffset: endOff,
 		})
+		if isToolCallErrorForReadCandidate(call.Name, status, resVal) {
+			open.SeenError = true
+		} else if cand, ok := extractRawReadCandidate(call.Name, call.Params, cmp.Or(call.CWD, fallbackCWD), open.SeenError); ok {
+			open.ReadCandidates = appendRawReadCandidate(open.ReadCandidates, cand)
+		}
 	}
 }

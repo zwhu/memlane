@@ -255,6 +255,7 @@ type pendingToolCall struct {
 	Name    string
 	Params  map[string]any
 	EventAt string
+	CWD     string
 }
 
 type codexOpenTurn struct {
@@ -270,9 +271,11 @@ type codexOpenTurn struct {
 	AnswerAfterLastTool bool
 	CommentaryOnly      bool
 	Interrupted         bool
+	SeenError           bool
 	PendingCalls        map[string]pendingToolCall
 	ToolSummaries       []ToolCallSummary
 	Traces              []ParsedToolTrace
+	ReadCandidates      []RawReadCandidate
 }
 
 func parseCodexStream(st *streamState) error {
@@ -284,14 +287,21 @@ func parseCodexStream(st *streamState) error {
 		return err
 	}
 
-	var open *codexOpenTurn
+	var (
+		open                 *codexOpenTurn
+		currentCWD           = cmp.Or(st.currentCWD, st.meta.WorkspacePath)
+		trailingPendingCalls = make(map[string]pendingToolCall)
+		trailingSeenError    bool
+	)
 
 	commitOpen := func(endOff int64) error {
 		if open == nil {
 			return nil
 		}
 		defer func() { open = nil }()
+		st.committedCWD = cmp.Or(currentCWD, st.meta.WorkspacePath)
 		if open.Interrupted || open.Answer == "" {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			return st.emitTraces(open.Traces)
 		}
 		question := open.Question
@@ -301,6 +311,7 @@ func parseCodexStream(st *streamState) error {
 			promptRole = PromptRoleSystem
 		}
 		if question == "" {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			return st.emitTraces(open.Traces)
 		}
 		msgID := codexTurnMessageID(st.meta.SessionID, open.TurnID, open.ItemID, open.PromptAt, question, open.Answer)
@@ -308,16 +319,17 @@ func parseCodexStream(st *streamState) error {
 			endOff = open.AnswerEndOff
 		}
 		turn := ParsedTurn{
-			TurnID:        open.TurnID,
-			MessageID:     msgID,
-			PromptRole:    promptRole,
-			Question:      question,
-			Answer:        open.Answer,
-			PromptAt:      open.PromptAt,
-			AnswerAt:      cmp.Or(open.AnswerAt, open.PromptAt),
-			ToolCount:     len(open.ToolSummaries),
-			ToolSummary:   open.ToolSummaries,
-			EndByteOffset: endOff,
+			TurnID:            open.TurnID,
+			MessageID:         msgID,
+			PromptRole:        promptRole,
+			Question:          question,
+			Answer:            open.Answer,
+			PromptAt:          open.PromptAt,
+			AnswerAt:          cmp.Or(open.AnswerAt, open.PromptAt),
+			ToolCount:         len(open.ToolSummaries),
+			ToolSummary:       open.ToolSummaries,
+			RawReadCandidates: open.ReadCandidates,
+			EndByteOffset:     endOff,
 		}
 		return st.emitTurn(turn, open.Traces)
 	}
@@ -341,12 +353,15 @@ func parseCodexStream(st *streamState) error {
 					return err
 				}
 			} else {
+				st.appendTrailingReadCandidates(open.ReadCandidates)
 				if err := st.emitTraces(open.Traces); err != nil {
 					return err
 				}
 				open = nil
 			}
 		}
+		st.openTurnPreCWD = cmp.Or(currentCWD, st.meta.WorkspacePath)
+		trailingSeenError = false
 		open = &codexOpenTurn{
 			StartOff:     startOff,
 			PromptRole:   role,
@@ -367,6 +382,7 @@ func parseCodexStream(st *streamState) error {
 			if !isNonBTWSubagent(st.meta.ParentSessionID, st.meta.SubagentRole) || st.nextTurnIndex > 0 {
 				return
 			}
+			st.openTurnPreCWD = cmp.Or(currentCWD, st.meta.WorkspacePath)
 			open = &codexOpenTurn{
 				StartOff:     startOff,
 				PromptRole:   PromptRoleSystem,
@@ -425,6 +441,13 @@ func parseCodexStream(st *streamState) error {
 				if st.meta.WorkspacePath == "" && hdr.WorkspacePath != "" {
 					st.meta.WorkspacePath = hdr.WorkspacePath
 				}
+				if currentCWD == "" && hdr.WorkspacePath != "" {
+					currentCWD = hdr.WorkspacePath
+					st.currentCWD = currentCWD
+					if open == nil {
+						st.committedCWD = currentCWD
+					}
+				}
 				if st.meta.ParentSessionID == "" && hdr.ParentSessionID != "" {
 					st.meta.ParentSessionID = hdr.ParentSessionID
 					st.meta.SubagentRole = hdr.SubagentRole
@@ -432,8 +455,17 @@ func parseCodexStream(st *streamState) error {
 			}
 			continue
 		case "turn_context":
-			if payload, _ := rec["payload"].(jsonObject); payload != nil && st.meta.WorkspacePath == "" {
-				st.meta.WorkspacePath = cleanAbsPath(stringField(payload, "cwd"))
+			if payload, _ := rec["payload"].(jsonObject); payload != nil {
+				if cwd := cleanAbsPath(stringField(payload, "cwd")); cwd != "" {
+					currentCWD = cwd
+					st.currentCWD = cwd
+					if open == nil {
+						st.committedCWD = cwd
+					}
+					if st.meta.WorkspacePath == "" {
+						st.meta.WorkspacePath = cwd
+					}
+				}
 			}
 			continue
 		case "event_msg", "response_item":
@@ -498,7 +530,9 @@ func parseCodexStream(st *streamState) error {
 				if rawArgs == nil {
 					rawArgs = payload["input"]
 				}
+				callCWD := cmp.Or(currentCWD, st.meta.WorkspacePath)
 				if open == nil && isNonBTWSubagent(st.meta.ParentSessionID, st.meta.SubagentRole) && st.nextTurnIndex == 0 {
+					st.openTurnPreCWD = callCWD
 					open = &codexOpenTurn{
 						StartOff:     line.startOff,
 						PromptRole:   PromptRoleSystem,
@@ -513,12 +547,39 @@ func parseCodexStream(st *streamState) error {
 							Name:    name,
 							Params:  coerceParamsMap(rawArgs),
 							EventAt: normStamp,
+							CWD:     callCWD,
 						}
+					}
+				} else if open == nil && callID != "" {
+					trailingPendingCalls[callID] = pendingToolCall{
+						CallID:  callID,
+						Name:    name,
+						Params:  coerceParamsMap(rawArgs),
+						EventAt: normStamp,
+						CWD:     callCWD,
 					}
 				}
 			case "function_call_output", "custom_tool_call_output":
 				callID := stringField(payload, "call_id", "id")
-				if open == nil || callID == "" {
+				if callID == "" {
+					continue
+				}
+				if open == nil {
+					call, exists := trailingPendingCalls[callID]
+					if !exists {
+						continue
+					}
+					delete(trailingPendingCalls, callID)
+					if isSelfCaptureTool(call.Name) {
+						continue
+					}
+					output := decodeMaybeJSONValue(payload["output"])
+					status, _ := classifyToolResultStatus(st.src.AgentKind, call.Name, call.Params, output, false, "")
+					if isToolCallErrorForReadCandidate(call.Name, status, output) {
+						trailingSeenError = true
+					} else if cand, ok := extractRawReadCandidate(call.Name, call.Params, cmp.Or(call.CWD, currentCWD, st.meta.WorkspacePath), trailingSeenError); ok {
+						st.appendTrailingReadCandidates([]RawReadCandidate{cand})
+					}
 					continue
 				}
 				call, exists := open.PendingCalls[callID]
@@ -530,7 +591,7 @@ func parseCodexStream(st *streamState) error {
 					continue
 				}
 				output := decodeMaybeJSONValue(payload["output"])
-				status, errMsg := classifyToolResultStatus(agents.HostCodex, call.Name, call.Params, output, false, "")
+				status, errMsg := classifyToolResultStatus(st.src.AgentKind, call.Name, call.Params, output, false, "")
 				open.ToolSummaries = append(open.ToolSummaries, ToolCallSummary{
 					CallID:   callID,
 					ToolName: call.Name,
@@ -547,6 +608,11 @@ func parseCodexStream(st *streamState) error {
 					EventAt:       cmp.Or(normStamp, call.EventAt),
 					EndByteOffset: line.endOff,
 				})
+				if isToolCallErrorForReadCandidate(call.Name, status, output) {
+					open.SeenError = true
+				} else if cand, ok := extractRawReadCandidate(call.Name, call.Params, cmp.Or(call.CWD, currentCWD, st.meta.WorkspacePath), open.SeenError); ok {
+					open.ReadCandidates = appendRawReadCandidate(open.ReadCandidates, cand)
+				}
 			}
 			continue
 		}
@@ -604,6 +670,8 @@ func parseCodexStream(st *streamState) error {
 		case "turn_aborted":
 			if open != nil {
 				open.Interrupted = true
+				st.appendTrailingReadCandidates(open.ReadCandidates)
+				open.ReadCandidates = nil
 				if err := st.emitTraces(open.Traces); err != nil {
 					return err
 				}
@@ -615,6 +683,7 @@ func parseCodexStream(st *streamState) error {
 	st.partialTail = lr.partialTail
 	if open != nil {
 		if open.Interrupted {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			if err := st.emitTraces(open.Traces); err != nil {
 				return err
 			}
@@ -624,6 +693,7 @@ func parseCodexStream(st *streamState) error {
 				return err
 			}
 		} else {
+			// Hold back in-flight open turn for cursor replay; do not spill into TrailingReadCandidates.
 			st.hasOpenTurn = true
 			st.openTurnStartOffset = open.StartOff
 		}

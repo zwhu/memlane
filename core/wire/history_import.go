@@ -6,35 +6,42 @@ type HistoryImportScanRequest struct {
 	ProjectIDs        []string `json:"project_ids,omitempty"`
 	AgentKinds        []string `json:"agent_kinds,omitempty"`
 	IncludeToolTraces bool     `json:"include_tool_traces,omitempty"`
+	EnrichReadPaths   bool     `json:"enrich_read_paths,omitempty"`
 }
 
 // HistoryImportAgentPreview summarizes incremental scan counts for one agent kind inside a matched project.
 type HistoryImportAgentPreview struct {
-	AgentKind         string `json:"agent_kind"`
-	FilesScanned      int    `json:"files_scanned"`
-	FilesUnchanged    int    `json:"files_unchanged"`
-	NewSessions       int    `json:"new_sessions"`
-	UpdatedSessions   int    `json:"updated_sessions"`
-	NewQACount        int    `json:"new_qa_count"`
-	NewTraceCount     int    `json:"new_trace_count,omitempty"`
-	DedupSkippedCount int    `json:"dedup_skipped_count,omitempty"`
-	FilteredCount     int    `json:"filtered_count,omitempty"`
+	AgentKind                        string `json:"agent_kind"`
+	FilesScanned                     int    `json:"files_scanned"`
+	FilesUnchanged                   int    `json:"files_unchanged"`
+	NewSessions                      int    `json:"new_sessions"`
+	UpdatedSessions                  int    `json:"updated_sessions"`
+	NewQACount                       int    `json:"new_qa_count"`
+	NewTraceCount                    int    `json:"new_trace_count,omitempty"`
+	DedupSkippedCount                int    `json:"dedup_skipped_count,omitempty"`
+	FilteredCount                    int    `json:"filtered_count,omitempty"`
+	EnrichableSessions               int    `json:"enrichable_sessions,omitempty"`
+	EnrichableTurnCount              int    `json:"enrichable_turn_count,omitempty"`
+	LegacyWatermarksWithoutReadPaths int    `json:"legacy_watermarks_without_read_paths,omitempty"`
 }
 
 // HistoryImportProjectPreview summarizes incremental scan counts for one active non-protected project.
 type HistoryImportProjectPreview struct {
-	ProjectID         string                      `json:"project_id"`
-	ProjectName       string                      `json:"project_name"`
-	DatasetID         string                      `json:"dataset_id"`
-	FilesScanned      int                         `json:"files_scanned"`
-	FilesUnchanged    int                         `json:"files_unchanged"`
-	NewSessions       int                         `json:"new_sessions"`
-	UpdatedSessions   int                         `json:"updated_sessions"`
-	NewQACount        int                         `json:"new_qa_count"`
-	NewTraceCount     int                         `json:"new_trace_count,omitempty"`
-	DedupSkippedCount int                         `json:"dedup_skipped_count,omitempty"`
-	FilteredCount     int                         `json:"filtered_count,omitempty"`
-	Agents            []HistoryImportAgentPreview `json:"agents,omitempty"`
+	ProjectID                        string                      `json:"project_id"`
+	ProjectName                      string                      `json:"project_name"`
+	DatasetID                        string                      `json:"dataset_id"`
+	FilesScanned                     int                         `json:"files_scanned"`
+	FilesUnchanged                   int                         `json:"files_unchanged"`
+	NewSessions                      int                         `json:"new_sessions"`
+	UpdatedSessions                  int                         `json:"updated_sessions"`
+	NewQACount                       int                         `json:"new_qa_count"`
+	NewTraceCount                    int                         `json:"new_trace_count,omitempty"`
+	DedupSkippedCount                int                         `json:"dedup_skipped_count,omitempty"`
+	FilteredCount                    int                         `json:"filtered_count,omitempty"`
+	EnrichableSessions               int                         `json:"enrichable_sessions,omitempty"`
+	EnrichableTurnCount              int                         `json:"enrichable_turn_count,omitempty"`
+	LegacyWatermarksWithoutReadPaths int                         `json:"legacy_watermarks_without_read_paths,omitempty"`
+	Agents                           []HistoryImportAgentPreview `json:"agents,omitempty"`
 }
 
 // HistoryUnmatchedWorkspace summarizes local agent sessions belonging to an unlinked workspace directory.
@@ -48,16 +55,19 @@ type HistoryUnmatchedWorkspace struct {
 
 // HistoryImportScanResponse reports the read-only preview of local historical conversations.
 type HistoryImportScanResponse struct {
-	SupportedAgentKinds []string                      `json:"supported_agent_kinds"`
-	ProjectID           string                        `json:"project_id,omitempty"`
-	FilesScanned        int                           `json:"files_scanned"`
-	FilesUnchanged      int                           `json:"files_unchanged"`
-	NewSessions         int                           `json:"new_sessions"`
-	UpdatedSessions     int                           `json:"updated_sessions"`
-	NewQACount          int                           `json:"new_qa_count"`
-	NewTraceCount       int                           `json:"new_trace_count,omitempty"`
-	MatchedProjects     []HistoryImportProjectPreview `json:"matched_projects"`
-	UnmatchedWorkspaces []HistoryUnmatchedWorkspace   `json:"unmatched_workspaces"`
+	SupportedAgentKinds              []string                      `json:"supported_agent_kinds"`
+	ProjectID                        string                        `json:"project_id,omitempty"`
+	FilesScanned                     int                           `json:"files_scanned"`
+	FilesUnchanged                   int                           `json:"files_unchanged"`
+	NewSessions                      int                           `json:"new_sessions"`
+	UpdatedSessions                  int                           `json:"updated_sessions"`
+	NewQACount                       int                           `json:"new_qa_count"`
+	NewTraceCount                    int                           `json:"new_trace_count,omitempty"`
+	EnrichableSessions               int                           `json:"enrichable_sessions,omitempty"`
+	EnrichableTurnCount              int                           `json:"enrichable_turn_count,omitempty"`
+	LegacyWatermarksWithoutReadPaths int                           `json:"legacy_watermarks_without_read_paths,omitempty"`
+	MatchedProjects                  []HistoryImportProjectPreview `json:"matched_projects"`
+	UnmatchedWorkspaces              []HistoryUnmatchedWorkspace   `json:"unmatched_workspaces"`
 }
 
 // HistoryImportRunRequest configures an archive-only historical conversation import run.
@@ -66,6 +76,7 @@ type HistoryImportRunRequest struct {
 	ProjectIDs         []string `json:"project_ids,omitempty"`
 	AgentKinds         []string `json:"agent_kinds,omitempty"`
 	IncludeToolTraces  bool     `json:"include_tool_traces,omitempty"`
+	EnrichReadPaths    bool     `json:"enrich_read_paths,omitempty"`
 	DiscoverWorkspaces bool     `json:"discover_workspaces,omitempty"`
 	Async              bool     `json:"async,omitempty"`
 	Trigger            string   `json:"trigger,omitempty"`
@@ -88,6 +99,7 @@ type HistoryImportRunSummary struct {
 	RequestedProjectIDs     []string                     `json:"requested_project_ids,omitempty"`
 	RequestedAgentKinds     []string                     `json:"requested_agent_kinds,omitempty"`
 	IncludeToolTraces       bool                         `json:"include_tool_traces,omitempty"`
+	EnrichReadPaths         bool                         `json:"enrich_read_paths,omitempty"`
 	DiscoverWorkspaces      bool                         `json:"discover_workspaces,omitempty"`
 	Status                  string                       `json:"status"`
 	Phase                   string                       `json:"phase,omitempty"`
@@ -100,6 +112,8 @@ type HistoryImportRunSummary struct {
 	SessionsTouched         int                          `json:"sessions_touched"`
 	ImportedQACount         int                          `json:"imported_qa_count"`
 	ImportedTraceCount      int                          `json:"imported_trace_count"`
+	EnrichedSessions        int                          `json:"enriched_sessions,omitempty"`
+	EnrichedTurnCount       int                          `json:"enriched_turn_count,omitempty"`
 	DedupSkippedCount       int                          `json:"dedup_skipped_count"`
 	FilteredCount           int                          `json:"filtered_count"`
 	MalformedCount          int                          `json:"malformed_count"`
@@ -123,6 +137,8 @@ type HistoryImportProjectResult struct {
 	SessionsTouched    int    `json:"sessions_touched"`
 	ImportedQACount    int    `json:"imported_qa_count"`
 	ImportedTraceCount int    `json:"imported_trace_count"`
+	EnrichedSessions   int    `json:"enriched_sessions,omitempty"`
+	EnrichedTurnCount  int    `json:"enriched_turn_count,omitempty"`
 	DedupSkippedCount  int    `json:"dedup_skipped_count"`
 	FilteredCount      int    `json:"filtered_count"`
 }
