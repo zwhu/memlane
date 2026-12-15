@@ -435,4 +435,132 @@ func TestNewServerZeroBackgroundGoroutineNoShutdownRace(t *testing.T) {
 	}
 }
 
+func TestLocalTranscriptReadPathsBackfillOnce(t *testing.T) {
+	ctx := t.Context()
+	homeDir := t.TempDir()
+	projDir := filepath.Join(homeDir, "work", "repo")
+	must(t, os.MkdirAll(filepath.Join(projDir, "docs"), 0o755))
+	must(t, os.WriteFile(filepath.Join(projDir, "AGENTS.md"), []byte("# agents\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(projDir, "docs", "guide.md"), []byte("# guide\n"), 0o644))
+
+	// Create isolated fake Claude Code home with two local JSONL transcripts:
+	// 1. "sess-live-1": already exists in sessions (pre-upgrade live session with 0 legacy_history watermarks),
+	//    reads AGENTS.md directly AND reads docs/guide.md from a deleted Antigravity Swarm worktree path.
+	// 2. "sess-unarchived-99": NOT in sessions -> MUST NOT be imported!
+	claudeProjDir := filepath.Join(homeDir, ".claude", "projects", "-tmp-repo")
+	must(t, os.MkdirAll(claudeProjDir, 0o755))
+
+	deletedWTPath := filepath.Join(homeDir, ".gemini", "antigravity", "worktrees", "sess-live-1", "swarm-worker-1", "docs", "guide.md")
+	liveJSONL := strings.Join([]string{
+		`{"type":"user","sessionId":"sess-live-1","cwd":` + jsonString(projDir) + `,"uuid":"u-1","timestamp":"2026-12-10T09:00:00Z","message":{"role":"user","content":"Check AGENTS and guide"}}`,
+		`{"type":"assistant","sessionId":"sess-live-1","cwd":` + jsonString(projDir) + `,"uuid":"a-1","timestamp":"2026-12-10T09:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"Read","input":{"file_path":` + jsonString(filepath.Join(projDir, "AGENTS.md")) + `}},{"type":"tool_use","id":"call-2","name":"Read","input":{"file_path":` + jsonString(deletedWTPath) + `}}]}}`,
+		`{"type":"user","sessionId":"sess-live-1","cwd":` + jsonString(projDir) + `,"uuid":"u-1-res","timestamp":"2026-12-10T09:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"# agents"},{"type":"tool_result","tool_use_id":"call-2","content":"# guide"}]}}`,
+		`{"type":"assistant","sessionId":"sess-live-1","cwd":` + jsonString(projDir) + `,"uuid":"a-2","timestamp":"2026-12-10T09:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Checked both docs."}]}}`,
+	}, "\n") + "\n"
+	must(t, os.WriteFile(filepath.Join(claudeProjDir, "sess-live-1.jsonl"), []byte(liveJSONL), 0o644))
+
+	unarchivedJSONL := strings.Join([]string{
+		`{"type":"user","sessionId":"sess-unarchived-99","cwd":` + jsonString(projDir) + `,"uuid":"u-99","timestamp":"2026-12-10T10:00:00Z","message":{"role":"user","content":"Should not import"}}`,
+		`{"type":"assistant","sessionId":"sess-unarchived-99","cwd":` + jsonString(projDir) + `,"uuid":"a-99","timestamp":"2026-12-10T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Never imported"}]}}`,
+	}, "\n") + "\n"
+	must(t, os.WriteFile(filepath.Join(claudeProjDir, "sess-unarchived-99.jsonl"), []byte(unarchivedJSONL), 0o644))
+
+	store, err := domain.OpenStore(filepath.Join(homeDir, "memlane.sqlite3"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	must(t, store.UpsertProject(ctx, domain.Project{
+		ID:        "proj-lt",
+		DatasetID: "ds-lt",
+		Name:      "LT Repo",
+		Aliases:   []string{projDir},
+	}, 0))
+
+	// Seed pre-upgrade live session (0 legacy_history watermarks, 1 capture_qa row with empty read_paths).
+	var qaRowID int64
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO messages(
+				task_id,entry_id,capture_key,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,
+				kind,delivery_purpose,archive_state,auxiliary_kind,capture_phase,extract_phase,session_end_phase,
+				extract_result_unknown,extract_batch_id,extract_attempt_id,extract_ready_at,
+				payload_json,meta_json,event_at,updated_at
+			) VALUES(NULL,'e-lt-1','ck-lt-1','ck-lt-1','ds-lt','proj-lt','sess-live-1','claude-code','u-1',
+				'capture_qa','archive_only','available','','saved','not_required','',0,'','','',
+				'{"content":{"question":"Check AGENTS and guide","answer":"Checked both docs."}}',
+				'{}','2026-12-10T09:00:05Z','2026-12-10T09:00:05Z')
+			RETURNING row_id`).Scan(&qaRowID); err != nil {
+			return err
+		}
+		if err := engine.InsertQASearchChunksTx(ctx, tx, "ds-lt", qaRowID, "Check AGENTS and guide", "Checked both docs.", "2026-12-10T09:00:05Z"); err != nil {
+			return err
+		}
+		return domain.RecomputeSessionSummaryTx(ctx, tx, "ds-lt", "sess-live-1")
+	}))
+
+	srv, err := NewServer(Config{
+		Store:           store,
+		Engine:          newFakeEngine(),
+		ManagementToken: testManagement,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home:    homeDir,
+			Environ: func(string) string { return "" },
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	touched, err := srv.runLocalTranscriptReadPathsBackfillOnce(ctx)
+	if err != nil {
+		t.Fatalf("runLocalTranscriptReadPathsBackfillOnce: %v", err)
+	}
+	if !slices.Equal(touched, []string{"ds-lt"}) {
+		t.Fatalf("touchedDatasets = %v, want [ds-lt]", touched)
+	}
+
+	// Verify existing live QA row received BOTH AGENTS.md and deleted-worktree docs/guide.md.
+	var metaRaw string
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT meta_json FROM messages WHERE row_id=?`, qaRowID).Scan(&metaRaw))
+	var meta struct {
+		ReadPaths []string `json:"read_paths"`
+	}
+	must(t, json.Unmarshal([]byte(metaRaw), &meta))
+	if !slices.Equal(meta.ReadPaths, []string{"AGENTS.md", "docs/guide.md"}) {
+		t.Fatalf("qa read_paths = %v, want [AGENTS.md docs/guide.md]", meta.ReadPaths)
+	}
+
+	// Verify ZERO new sessions were silently imported (sess-unarchived-99 must NOT exist).
+	var sessionCount int
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM sessions`).Scan(&sessionCount))
+	if sessionCount != 1 {
+		t.Fatalf("sessions count = %d, want 1 (must never silently import unarchived sessions)", sessionCount)
+	}
+	var msgCount int
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages`).Scan(&msgCount))
+	if msgCount != 1 {
+		t.Fatalf("messages count = %d, want 1 (must never insert new messages)", msgCount)
+	}
+
+	// Verify idempotency: second run is a no-op and migration key is recorded in ops_records.
+	var status string
+	must(t, store.Reader().QueryRowContext(ctx,
+		`SELECT status FROM ops_records WHERE kind='app_config' AND subject_id=?`,
+		localTranscriptReadPathsBackfillMigrationID).Scan(&status))
+	if status != "succeeded" {
+		t.Fatalf("migration status = %q, want succeeded", status)
+	}
+	touched2, err := srv.runLocalTranscriptReadPathsBackfillOnce(ctx)
+	if err != nil || len(touched2) != 0 {
+		t.Fatalf("second run: touched=%v err=%v, want empty/nil", touched2, err)
+	}
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
 

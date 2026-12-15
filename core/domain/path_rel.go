@@ -2,6 +2,7 @@ package domain
 
 import (
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -160,4 +161,98 @@ func resolvePathWithSymlinkParents(baseAbs, relOrAbs string) string {
 		}
 	}
 	return CanonicalWorkspacePath(cur)
+}
+
+const antigravityWorktreesMarker = "/.gemini/antigravity/worktrees/"
+
+// ProjectRelativeReadPathForSession extends ProjectRelativeReadPath with a safe
+// fallback for historical Antigravity Swarm worktree paths whose directories
+// were already removed (`<home>/.gemini/antigravity/worktrees/<conv-uuid>/<slug>/<rel>`).
+// When the caller has already verified the session belongs to the target project,
+// `<rel>` is accepted if `<conv-uuid>` matches one of sessionIDs (stripping any
+// "antigravity-" prefix) or `<rel>` exists under canonicalAliases (or when
+// sessionIDs is empty), and `<rel>` passes ValidRepoRelativePath + non-sensitive.
+func ProjectRelativeReadPathForSession(rawPath, cwd string, canonicalAliases []string, sessionIDs ...string) (string, bool) {
+	if rel, ok := ProjectRelativeReadPath(rawPath, cwd, canonicalAliases); ok {
+		return rel, true
+	}
+	if len(canonicalAliases) == 0 {
+		return "", false
+	}
+	cleaned := strings.TrimSpace(rawPath)
+	if cleaned == "" || strings.ContainsAny(cleaned, "\x00\r\n") {
+		return "", false
+	}
+	if len(cleaned) >= len("file://") && strings.EqualFold(cleaned[:len("file://")], "file://") {
+		rest := strings.TrimSpace(cleaned[len("file://"):])
+		if len(rest) >= len("localhost/") && strings.EqualFold(rest[:len("localhost/")], "localhost/") {
+			rest = rest[len("localhost"):]
+		}
+		if !filepath.IsAbs(rest) {
+			return "", false
+		}
+		cleaned = rest
+	}
+	cleaned = readPathLineHashSuffix.ReplaceAllString(cleaned, "")
+	cleaned = readPathLineColonSuffix.ReplaceAllString(strings.TrimSuffix(cleaned, ":"), "")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" || cleaned == "-" || strings.HasPrefix(cleaned, "~") || strings.HasPrefix(cleaned, "$") {
+		return "", false
+	}
+
+	absPath := cleaned
+	if !filepath.IsAbs(absPath) {
+		cwd = strings.TrimSpace(cwd)
+		if cwd == "" || !filepath.IsAbs(cwd) || strings.ContainsAny(cwd, "\x00\r\n") ||
+			strings.HasPrefix(cwd, "~") || strings.HasPrefix(cwd, "$") {
+			return "", false
+		}
+		absPath = filepath.Join(cwd, absPath)
+	}
+	slashPath := filepath.ToSlash(filepath.Clean(absPath))
+	idx := strings.Index(slashPath, antigravityWorktreesMarker)
+	if idx < 0 {
+		return "", false
+	}
+	rest := slashPath[idx+len(antigravityWorktreesMarker):]
+	convUUID, afterConv, ok1 := strings.Cut(rest, "/")
+	slug, rel, ok2 := strings.Cut(afterConv, "/")
+	if !ok1 || !ok2 || convUUID == "" || slug == "" || rel == "" {
+		return "", false
+	}
+	if !ValidRepoRelativePath(rel) || hooks.IsSensitiveCapturePath(rel) {
+		return "", false
+	}
+
+	hasSessionFilter := false
+	matchedSession := false
+	for _, sid := range sessionIDs {
+		sid = strings.TrimSpace(sid)
+		if sid == "" {
+			continue
+		}
+		hasSessionFilter = true
+		stripped := strings.TrimPrefix(strings.ToLower(sid), "antigravity-")
+		if strings.EqualFold(convUUID, sid) || strings.EqualFold(convUUID, stripped) {
+			matchedSession = true
+			break
+		}
+	}
+	if hasSessionFilter && !matchedSession {
+		// Allow when the file genuinely exists in one of the project's canonical roots.
+		exists := false
+		for _, alias := range canonicalAliases {
+			if alias == "" || !filepath.IsAbs(alias) {
+				continue
+			}
+			if _, err := os.Lstat(filepath.Join(alias, filepath.FromSlash(rel))); err == nil {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			return "", false
+		}
+	}
+	return rel, true
 }

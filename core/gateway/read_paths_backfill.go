@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"slices"
 	"strings"
@@ -12,9 +14,13 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/gateway/tracepolicy"
 	"github.com/zwhu/memlane/core/hooks"
+	"github.com/zwhu/memlane/kit/agents/history"
 )
 
-const traceReadPathsBackfillMigrationID = "app:migration:read_paths_from_traces_v1"
+const (
+	traceReadPathsBackfillMigrationID           = "app:migration:read_paths_from_traces_v1"
+	localTranscriptReadPathsBackfillMigrationID = "app:migration:read_paths_from_local_transcripts_v1"
+)
 
 // ensureTraceReadPathsBackfill lazily guarantees H1 backfill has executed at
 // least once for this Server (O(1) atomic fast-path after completion).
@@ -399,4 +405,555 @@ func hasNonZeroExitCodeMap(m map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// runLocalTranscriptReadPathsBackfillOnce performs a one-time idempotent
+// background backfill for pre-upgrade live sessions (which have 0
+// legacy_history watermarks) by reading local 5-host transcripts ONLY for
+// sessions already present in the sessions table (status<>'deleted') and
+// merging extracted read_paths into existing available capture_qa rows.
+// It NEVER imports new sessions or inserts new messages/sessions rows.
+func (s *Server) runLocalTranscriptReadPathsBackfillOnce(ctx context.Context) (touchedDatasets []string, err error) {
+	if s == nil || s.store == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.localTranscriptBackfillMu.Lock()
+	defer s.localTranscriptBackfillMu.Unlock()
+
+	if s.localTranscriptBackfillDone.Load() {
+		return nil, nil
+	}
+	if done, checkErr := isLocalTranscriptReadPathsBackfillDone(ctx, s.store); checkErr != nil {
+		return nil, checkErr
+	} else if done {
+		s.localTranscriptBackfillDone.Store(true)
+		return nil, nil
+	}
+
+	// Fast empty-DB short-circuit (<1ms, zero disk scan).
+	var activeSessionCount int
+	if err := s.store.Reader().QueryRowContext(ctx,
+		`SELECT count(*) FROM sessions WHERE status<>'deleted'`).Scan(&activeSessionCount); err != nil {
+		return nil, err
+	}
+	if activeSessionCount == 0 {
+		if err := markLocalTranscriptReadPathsBackfillDone(ctx, s.store, 0); err != nil {
+			return nil, err
+		}
+		s.localTranscriptBackfillDone.Store(true)
+		return nil, nil
+	}
+
+	projects, err := s.store.ListProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	projectByDataset := make(map[string]domain.Project, len(projects))
+	canonicalByDataset := make(map[string][]string, len(projects))
+	for _, proj := range projects {
+		if !isEligibleHistoryProject(proj) {
+			continue
+		}
+		canon := domain.CanonicalProjectAliases(proj.Aliases)
+		if len(canon) == 0 {
+			continue
+		}
+		projectByDataset[proj.DatasetID] = proj
+		canonicalByDataset[proj.DatasetID] = canon
+	}
+	if len(projectByDataset) == 0 {
+		if err := markLocalTranscriptReadPathsBackfillDone(ctx, s.store, 0); err != nil {
+			return nil, err
+		}
+		s.localTranscriptBackfillDone.Store(true)
+		return nil, nil
+	}
+
+	type existingSessionRef struct {
+		datasetID       string
+		projectID       string
+		sessionID       string
+		agentID         string
+		userID          string
+		parentSessionID string
+		rootSessionID   string
+	}
+	sessionsByID := make(map[string][]existingSessionRef)
+	rows, err := s.store.Reader().QueryContext(ctx,
+		`SELECT dataset_id, session_id, agent_id, user_id, coalesce(parent_session_id,''), coalesce(root_session_id,'')
+		 FROM sessions
+		 WHERE status<>'deleted'`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var ds, sid, aid, uid, psid, rsid string
+		if scanErr := rows.Scan(&ds, &sid, &aid, &uid, &psid, &rsid); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		proj, ok := projectByDataset[ds]
+		if !ok {
+			continue
+		}
+		sid = strings.TrimSpace(sid)
+		if sid == "" {
+			continue
+		}
+		sessionsByID[sid] = append(sessionsByID[sid], existingSessionRef{
+			datasetID:       ds,
+			projectID:       proj.ID,
+			sessionID:       sid,
+			agentID:         aid,
+			userID:          uid,
+			parentSessionID: strings.TrimSpace(psid),
+			rootSessionID:   strings.TrimSpace(rsid),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if len(sessionsByID) == 0 {
+		if err := markLocalTranscriptReadPathsBackfillDone(ctx, s.store, 0); err != nil {
+			return nil, err
+		}
+		s.localTranscriptBackfillDone.Store(true)
+		return nil, nil
+	}
+
+	sources, err := history.ScanSources(ctx, history.ScanOptions{
+		IncludeSubagent: true,
+		Discovery:       s.cfg.DiscoveryOptions,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	touchedSet := make(map[string]string) // datasetID -> projectID
+	for _, src := range sources {
+		if err := ctx.Err(); err != nil {
+			return touchedDatasets, err
+		}
+		sidHint := strings.TrimSpace(src.SessionIDHint)
+		parentHint := strings.TrimSpace(src.ParentSessionIDHint)
+		directMatches := sessionsByID[sidHint]
+		parentMatches := sessionsByID[parentHint]
+		if len(directMatches) == 0 && len(parentMatches) == 0 {
+			continue
+		}
+
+		// Group matched targets by dataset so we parse once per dataset with that
+		// dataset's canonical project aliases + session IDs (supporting deleted
+		// Antigravity Swarm worktree paths).
+		type datasetTargets struct {
+			datasetID string
+			projectID string
+			direct    []existingSessionRef
+			parents   []existingSessionRef
+		}
+		byDataset := make(map[string]*datasetTargets)
+		addTarget := func(ref existingSessionRef, isDirect bool) {
+			dt := byDataset[ref.datasetID]
+			if dt == nil {
+				dt = &datasetTargets{datasetID: ref.datasetID, projectID: ref.projectID}
+				byDataset[ref.datasetID] = dt
+			}
+			if isDirect {
+				dt.direct = append(dt.direct, ref)
+			} else {
+				dt.parents = append(dt.parents, ref)
+			}
+		}
+		for _, ref := range directMatches {
+			addTarget(ref, true)
+		}
+		for _, ref := range parentMatches {
+			addTarget(ref, false)
+		}
+
+		for _, dt := range byDataset {
+			if err := ctx.Err(); err != nil {
+				return touchedDatasets, err
+			}
+			canon := canonicalByDataset[dt.datasetID]
+			if len(canon) == 0 {
+				continue
+			}
+			sessionIDs := make([]string, 0, 4+len(dt.direct)+len(dt.parents))
+			appendSID := func(id string) {
+				id = strings.TrimSpace(id)
+				if id != "" && !slices.Contains(sessionIDs, id) {
+					sessionIDs = append(sessionIDs, id)
+				}
+			}
+			appendSID(sidHint)
+			appendSID(parentHint)
+			for _, ref := range dt.direct {
+				appendSID(ref.sessionID)
+				appendSID(ref.parentSessionID)
+				appendSID(ref.rootSessionID)
+			}
+			for _, ref := range dt.parents {
+				appendSID(ref.sessionID)
+				appendSID(ref.parentSessionID)
+				appendSID(ref.rootSessionID)
+			}
+
+			pctx := buildSessionReadPathContext(canon, sessionIDs...)
+			parsed, parseErr := parseAndFilterHistorySource(ctx, src, nil, false, pctx)
+			if parseErr != nil {
+				continue
+			}
+
+			hasAnyPaths := len(parsed.trailingReadPaths) > 0
+			if !hasAnyPaths {
+				for _, t := range parsed.turns {
+					if len(t.ReadPaths) > 0 || len(t.PostErrorReadPaths) > 0 || t.ReadPathsTruncated > 0 {
+						hasAnyPaths = true
+						break
+					}
+				}
+			}
+			if !hasAnyPaths {
+				continue
+			}
+
+			datasetChanged := false
+
+			// Case A: Direct session matches -> enrich existing available capture_qa rows.
+			for _, ref := range dt.direct {
+				changed, mergeErr := backfillDirectSessionLocalTranscript(ctx, s.store, dt.datasetID, ref.sessionID, ref.agentID, ref.userID, parsed)
+				if mergeErr != nil {
+					return touchedDatasets, mergeErr
+				}
+				if changed {
+					datasetChanged = true
+				}
+			}
+
+			// Case B: 0-QA subagent (or subagent whose own session has no capture_qa rows)
+			// -> merge read paths into parent session's latest available capture_qa subagent_read_paths.
+			if len(parsed.turns) == 0 && len(parsed.trailingReadPaths) > 0 {
+				parentRefs := dt.parents
+				if len(parentRefs) == 0 {
+					for _, ref := range dt.direct {
+						if ref.parentSessionID != "" {
+							for _, pref := range sessionsByID[ref.parentSessionID] {
+								if pref.datasetID == dt.datasetID {
+									parentRefs = append(parentRefs, pref)
+								}
+							}
+						}
+					}
+				}
+				for _, pref := range parentRefs {
+					changed, mergeErr := backfillSubagentToParentQA(ctx, s.store, dt.datasetID, pref.sessionID, pref.agentID, pref.userID, parsed.trailingReadPaths)
+					if mergeErr != nil {
+						return touchedDatasets, mergeErr
+					}
+					if changed {
+						datasetChanged = true
+					}
+				}
+			} else if len(dt.direct) == 0 && len(dt.parents) > 0 {
+				subPaths := collectAllParsedReadPaths(parsed)
+				if len(subPaths) > 0 {
+					for _, pref := range dt.parents {
+						changed, mergeErr := backfillSubagentToParentQA(ctx, s.store, dt.datasetID, pref.sessionID, pref.agentID, pref.userID, subPaths)
+						if mergeErr != nil {
+							return touchedDatasets, mergeErr
+						}
+						if changed {
+							datasetChanged = true
+						}
+					}
+				}
+			}
+
+			if datasetChanged {
+				touchedSet[dt.datasetID] = dt.projectID
+			}
+		}
+	}
+
+	for ds, projID := range touchedSet {
+		touchedDatasets = append(touchedDatasets, ds)
+		s.BumpDocReadsGen(ds)
+		s.PublishEvent("session_updated", projID, ds)
+	}
+	slices.Sort(touchedDatasets)
+
+	if err := markLocalTranscriptReadPathsBackfillDone(ctx, s.store, len(touchedDatasets)); err != nil {
+		return touchedDatasets, err
+	}
+	s.localTranscriptBackfillDone.Store(true)
+	return touchedDatasets, nil
+}
+
+func buildSessionReadPathContext(canonicalAliases []string, sessionIDs ...string) *projectReadPathContext {
+	if len(canonicalAliases) == 0 {
+		return nil
+	}
+	singleRoot := ""
+	if len(canonicalAliases) == 1 {
+		singleRoot = canonicalAliases[0]
+	}
+	sids := slices.Clone(sessionIDs)
+	return &projectReadPathContext{
+		projector: func(rawPath, cwd string) (string, bool) {
+			return domain.ProjectRelativeReadPathForSession(rawPath, cwd, canonicalAliases, sids...)
+		},
+		singleRoot: singleRoot,
+	}
+}
+
+func collectAllParsedReadPaths(parsed parsedHistoryCandidate) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(paths []string) {
+		for _, p := range paths {
+			if len(out) >= domain.MaxTurnReadPaths {
+				return
+			}
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	for _, t := range parsed.turns {
+		add(t.ReadPaths)
+	}
+	add(parsed.trailingReadPaths)
+	return out
+}
+
+func backfillDirectSessionLocalTranscript(ctx context.Context, store *domain.Store, datasetID, sessionID, agentID, userID string, parsed parsedHistoryCandidate) (bool, error) {
+	rows, err := store.Reader().QueryContext(ctx,
+		`SELECT row_id, agent_id, kind, archive_state,
+		        coalesce(capture_key,''),
+		        coalesce(native_idem_key,''),
+		        coalesce(json_extract(meta_json,'$.message_id'),''),
+		        coalesce(json_extract(meta_json,'$.read_paths'),'[]'),
+		        payload_json
+		 FROM messages
+		 WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+		   AND archive_state='available' AND kind='capture_qa'
+		 ORDER BY event_at ASC, row_id ASC`,
+		datasetID, sessionID, agentID, userID)
+	if err != nil {
+		return false, err
+	}
+	var tier1Rows []domain.HistoryTier1Row
+	qaHashToRowIDs := make(map[string][]int64)
+	var latestQARowID int64
+	for rows.Next() {
+		var (
+			rowID                                        int64
+			rowAgentID, kind, archiveState               string
+			captureKey, nativeIdem, msgID, readPathsJSON string
+			payloadJSON                                  string
+		)
+		if scanErr := rows.Scan(&rowID, &rowAgentID, &kind, &archiveState, &captureKey, &nativeIdem, &msgID, &readPathsJSON, &payloadJSON); scanErr != nil {
+			_ = rows.Close()
+			return false, scanErr
+		}
+		latestQARowID = rowID
+		tier1Rows = append(tier1Rows, domain.HistoryTier1Row{
+			RowID:         rowID,
+			AgentID:       rowAgentID,
+			Kind:          kind,
+			ArchiveState:  archiveState,
+			CaptureKey:    captureKey,
+			NativeIdemKey: nativeIdem,
+			MessageID:     msgID,
+			ReadPaths:     domain.DecodeJSONStringSlice(readPathsJSON),
+		})
+		var top map[string]any
+		if json.Unmarshal([]byte(payloadJSON), &top) == nil && top != nil {
+			body, _ := top["content"].(map[string]any)
+			if body == nil {
+				body = top
+			}
+			q, _ := body["question"].(string)
+			a, _ := body["answer"].(string)
+			if q != "" || a != "" {
+				hRaw, hUnwrapped := qaPreviewHashes(q, a)
+				if !slices.Contains(qaHashToRowIDs[hRaw], rowID) {
+					qaHashToRowIDs[hRaw] = append(qaHashToRowIDs[hRaw], rowID)
+				}
+				if hUnwrapped != hRaw && !slices.Contains(qaHashToRowIDs[hUnwrapped], rowID) {
+					qaHashToRowIDs[hUnwrapped] = append(qaHashToRowIDs[hUnwrapped], rowID)
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+
+	if len(tier1Rows) == 0 {
+		return false, nil
+	}
+
+	matcher := domain.NewHistoryTier1Matcher(datasetID, sessionID, agentID, tier1Rows)
+	type pendingMerge struct {
+		rowID      int64
+		readPaths  []string
+		postErr    []string
+		truncated  int
+	}
+	var merges []pendingMerge
+	mergeIdx := make(map[int64]int)
+	addMerge := func(rowID int64, rp, pe []string, trunc int) {
+		if rowID <= 0 || (len(rp) == 0 && len(pe) == 0 && trunc <= 0) {
+			return
+		}
+		if idx, exists := mergeIdx[rowID]; exists {
+			m := &merges[idx]
+			for _, p := range rp {
+				if !slices.Contains(m.readPaths, p) {
+					m.readPaths = append(m.readPaths, p)
+				}
+			}
+			for _, p := range pe {
+				if !slices.Contains(m.postErr, p) {
+					m.postErr = append(m.postErr, p)
+				}
+			}
+			m.truncated += trunc
+			return
+		}
+		mergeIdx[rowID] = len(merges)
+		merges = append(merges, pendingMerge{
+			rowID:     rowID,
+			readPaths: slices.Clone(rp),
+			postErr:   slices.Clone(pe),
+			truncated: trunc,
+		})
+	}
+
+	for _, turn := range parsed.turns {
+		if len(turn.ReadPaths) == 0 && len(turn.PostErrorReadPaths) == 0 && turn.ReadPathsTruncated == 0 {
+			continue
+		}
+		turnIdent := cmp.Or(strings.TrimSpace(turn.TurnID), strings.TrimSpace(turn.MessageID), fmt.Sprintf("turn-%d", turn.TurnIndex))
+		rowID, _, unique := matcher.MatchUniqueQA(turnIdent, turn.MessageID)
+		if !unique || rowID <= 0 {
+			hRaw, hUnwrapped := qaPreviewHashes(turn.Question, turn.Answer)
+			if ids := qaHashToRowIDs[hRaw]; len(ids) == 1 {
+				rowID = ids[0]
+			} else if ids := qaHashToRowIDs[hUnwrapped]; len(ids) == 1 {
+				rowID = ids[0]
+			} else {
+				rowID = 0
+			}
+		}
+		if rowID > 0 {
+			addMerge(rowID, turn.ReadPaths, turn.PostErrorReadPaths, turn.ReadPathsTruncated)
+		}
+	}
+	if len(parsed.trailingReadPaths) > 0 && latestQARowID > 0 {
+		addMerge(latestQARowID, parsed.trailingReadPaths, parsed.trailingPostErrorReadPaths, parsed.trailingReadPathsTruncated)
+	}
+	if len(merges) == 0 {
+		return false, nil
+	}
+
+	anyChanged := false
+	err = store.WriteTx(ctx, func(tx *sql.Tx) error {
+		for _, m := range merges {
+			_, changed, mergeErr := domain.MergeMessageReadPathsTx(ctx, tx, datasetID, m.rowID, m.readPaths, m.postErr, m.truncated, nil)
+			if mergeErr != nil {
+				return mergeErr
+			}
+			if changed {
+				anyChanged = true
+			}
+		}
+		return nil
+	})
+	return anyChanged, err
+}
+
+func backfillSubagentToParentQA(ctx context.Context, store *domain.Store, datasetID, parentSessionID, parentAgentID, parentUserID string, subPaths []string) (bool, error) {
+	if len(subPaths) == 0 {
+		return false, nil
+	}
+	var parentQARowID int64
+	err := store.Reader().QueryRowContext(ctx,
+		`SELECT row_id FROM messages
+		 WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+		   AND archive_state='available' AND kind='capture_qa'
+		 ORDER BY event_at DESC, row_id DESC
+		 LIMIT 1`,
+		datasetID, parentSessionID, parentAgentID, parentUserID).Scan(&parentQARowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var changed bool
+	err = store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var mergeErr error
+		_, changed, mergeErr = domain.MergeMessageReadPathsTx(ctx, tx, datasetID, parentQARowID, nil, nil, 0, subPaths)
+		return mergeErr
+	})
+	return changed, err
+}
+
+func isLocalTranscriptReadPathsBackfillDone(ctx context.Context, store *domain.Store) (bool, error) {
+	var status string
+	err := store.Reader().QueryRowContext(ctx,
+		`SELECT status FROM ops_records WHERE (id=? OR subject_id=?) AND kind='app_config' LIMIT 1`,
+		localTranscriptReadPathsBackfillMigrationID, localTranscriptReadPathsBackfillMigrationID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.EqualFold(strings.TrimSpace(status), "succeeded"), nil
+}
+
+func markLocalTranscriptReadPathsBackfillDone(ctx context.Context, store *domain.Store, touchedCount int) error {
+	now := domain.NowUTCMicro()
+	payload, err := json.Marshal(map[string]any{
+		"migration":        localTranscriptReadPathsBackfillMigrationID,
+		"touched_datasets": touchedCount,
+		"completed_at":     now,
+	})
+	if err != nil {
+		return err
+	}
+	return store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, execErr := tx.ExecContext(ctx,
+			`INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,attempt_count,schema_ver,payload_json,created_at,updated_at)
+			 VALUES(?,'app_config','global',?,?,'succeeded','',1,1,?,?,?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   subject_id=excluded.subject_id,
+			   status='succeeded',
+			   error_code='',
+			   payload_json=excluded.payload_json,
+			   updated_at=excluded.updated_at`,
+			localTranscriptReadPathsBackfillMigrationID,
+			localTranscriptReadPathsBackfillMigrationID,
+			localTranscriptReadPathsBackfillMigrationID,
+			string(payload), now, now)
+		return execErr
+	})
 }

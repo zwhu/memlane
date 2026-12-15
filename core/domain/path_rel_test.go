@@ -146,3 +146,38 @@ func TestProjectRelativeReadPathResolvesGitWorktree(t *testing.T) {
 		t.Fatalf("worktree path projection = (%q, %v), want (docs/guide.md, true)", got, ok)
 	}
 }
+
+func TestProjectRelativeReadPathForSessionDeletedAntigravityWorktree(t *testing.T) {
+	mainRepo := filepath.Join(t.TempDir(), "memlane")
+	if err := os.MkdirAll(filepath.Join(mainRepo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "AGENTS.md"), []byte("# agents\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aliases := CanonicalProjectAliases([]string{mainRepo})
+
+	// Deleted worktree matching session UUID (with antigravity- prefix stripped).
+	wtFile := "/Users/dev/.gemini/antigravity/worktrees/4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6/swarm-worker-1/docs/deleted_legacy.md"
+	got, ok := ProjectRelativeReadPathForSession(wtFile, "", aliases, "antigravity-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6")
+	if !ok || got != "docs/deleted_legacy.md" {
+		t.Fatalf("matching conv-uuid worktree = (%q, %v), want (docs/deleted_legacy.md, true)", got, ok)
+	}
+
+	// Relative path with deleted worktree cwd.
+	wtCWD := "/Users/dev/.gemini/antigravity/worktrees/4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6/swarm-worker-1"
+	got, ok = ProjectRelativeReadPathForSession("AGENTS.md", wtCWD, aliases, "other-session")
+	if !ok || got != "AGENTS.md" {
+		t.Fatalf("existing file in main repo via deleted worktree = (%q, %v), want (AGENTS.md, true)", got, ok)
+	}
+
+	// Sensitive path inside deleted worktree MUST still be rejected.
+	if rel, ok := ProjectRelativeReadPathForSession(wtCWD+"/.env.local", "", aliases, "antigravity-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6"); ok {
+		t.Fatalf("expected sensitive path in worktree to be rejected, got %q", rel)
+	}
+
+	// Unrelated conv-uuid + non-existent file rejected when sessionIDs provided.
+	if rel, ok := ProjectRelativeReadPathForSession("/Users/dev/.gemini/antigravity/worktrees/other-uuid/slug/nonexistent.md", "", aliases, "antigravity-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6"); ok {
+		t.Fatalf("expected unrelated worktree non-existent file to be rejected, got %q", rel)
+	}
+}

@@ -112,10 +112,12 @@ type Server struct {
 	historyBgWG          sync.WaitGroup
 	historyBgActive      atomic.Int32
 
-	traceBackfillMu         sync.Mutex
-	traceBackfillDone       atomic.Bool
-	recallTrackingStartedMu sync.Mutex
-	recallTrackingStartedAt string
+	traceBackfillMu             sync.Mutex
+	traceBackfillDone           atomic.Bool
+	localTranscriptBackfillMu   sync.Mutex
+	localTranscriptBackfillDone atomic.Bool
+	recallTrackingStartedMu     sync.Mutex
+	recallTrackingStartedAt     string
 }
 
 // agentHookErrorRecord holds only identifiers and fixed reason codes.
@@ -554,6 +556,9 @@ func (s *Server) start(addr string) (string, *loopback, error) {
 			_, _ = s.ensureSessionRecallTrackingStartedAt(bgCtx)
 			if _, err := s.runTraceReadPathsBackfillOnce(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("gateway trace read_paths backfill: %s", sanitizeError(err))
+			}
+			if _, err := s.runLocalTranscriptReadPathsBackfillOnce(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("gateway local transcript read_paths backfill: %s", sanitizeError(err))
 			}
 		}()
 	}
