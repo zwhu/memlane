@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/gateway/mcp"
@@ -161,28 +162,41 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 				return err
 			}
 			out.SessionRecalls = recalls
-			_ = tx.QueryRowContext(ctx, `SELECT coalesce(max(event_at),'') FROM messages
-				WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='available'`,
-				scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID).Scan(&latestEventAt)
 		}
+		_ = tx.QueryRowContext(ctx, `SELECT coalesce(max(event_at),'') FROM messages
+			WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='available'`,
+			scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID).Scan(&latestEventAt)
 		return nil
 	})
-	if err == nil && qaOffset == 0 && traceOffset == 0 {
+	if err == nil {
 		if len(out.SessionRecalls) > 0 {
 			out.SessionRecallsRecorded = true
 		} else {
-			if sess.LastActivityAt > latestEventAt {
-				latestEventAt = sess.LastActivityAt
-			}
-			if sess.StartedAt > latestEventAt {
-				latestEventAt = sess.StartedAt
-			}
-			if startedAt, startErr := s.ensureSessionRecallTrackingStartedAt(ctx); startErr == nil && startedAt != "" && latestEventAt != "" && latestEventAt >= startedAt {
-				out.SessionRecallsRecorded = true
+			latestTS, hasLatest := maxParsedEventTime(latestEventAt, sess.LastActivityAt, sess.StartedAt)
+			if startedAt, startErr := s.ensureSessionRecallTrackingStartedAt(ctx); startErr == nil && startedAt != "" && hasLatest {
+				if startedTS, ok := parseGatewayEventTime(startedAt); ok && !latestTS.Before(startedTS) {
+					out.SessionRecallsRecorded = true
+				}
 			}
 		}
 	}
 	return out, s.cursors.encode(binding, []string{strconv.FormatInt(upper, 10)}), err
+}
+
+func maxParsedEventTime(stamps ...string) (time.Time, bool) {
+	var best time.Time
+	hasBest := false
+	for _, raw := range stamps {
+		ts, ok := parseGatewayEventTime(raw)
+		if !ok {
+			continue
+		}
+		if !hasBest || ts.After(best) {
+			best = ts
+			hasBest = true
+		}
+	}
+	return best, hasBest
 }
 
 const sessionRecallTrackingStartedConfigID = "app:feature:session_recall_tracking_started_at"
@@ -219,12 +233,18 @@ func (s *Server) ensureSessionRecallTrackingStartedAt(ctx context.Context) (stri
 
 	nowUTC := domain.NowUTCMicro()
 	startedAt := nowUTC
+	startedTS, hasStartedTS := parseGatewayEventTime(startedAt)
 	var earliest string
 	if err := s.store.Reader().QueryRowContext(ctx,
-		`SELECT coalesce(min(created_at),'') FROM ops_records WHERE kind='recall_event' AND subject_id<>''`).Scan(&earliest); err == nil {
+		`SELECT coalesce(min(created_at),'') FROM ops_records
+		 WHERE kind='recall_event' AND coalesce(json_extract(payload_json,'$.session_id'),'')<>''`).Scan(&earliest); err == nil {
 		earliest = strings.TrimSpace(earliest)
-		if earliest != "" && earliest < startedAt {
-			startedAt = earliest
+		if earliest != "" {
+			if earliestTS, ok := parseGatewayEventTime(earliest); ok && (!hasStartedTS || earliestTS.Before(startedTS)) {
+				startedAt = earliest
+			} else if !ok && earliest < startedAt {
+				startedAt = earliest
+			}
 		}
 	}
 	payload, err := json.Marshal(map[string]any{"started_at": startedAt})

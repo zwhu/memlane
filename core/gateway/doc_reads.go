@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/hooks"
 )
 
@@ -100,6 +101,14 @@ type cachedAliasesEntry struct {
 	canon []string
 }
 
+type cachedProjectDocsEntry struct {
+	gen          uint64
+	expiresAt    time.Time
+	canonicalMap map[string]string
+	onDisk       map[string]bool
+	truncated    bool
+}
+
 type docReadsManager struct {
 	mu       sync.Mutex
 	now      func() time.Time
@@ -107,6 +116,7 @@ type docReadsManager struct {
 	cache    map[string]docReadsCacheEntry
 	inflight map[string]*docReadsFlight
 	aliases  map[string]cachedAliasesEntry
+	diskDocs map[string]cachedProjectDocsEntry
 }
 
 func (m *docReadsManager) clock() time.Time {
@@ -139,6 +149,36 @@ func (m *docReadsManager) bump(datasetID string) {
 		}
 	}
 	delete(m.aliases, datasetID)
+	delete(m.diskDocs, datasetID)
+}
+
+func (m *docReadsManager) projectDocs(ctx context.Context, datasetID string, aliases []string) (map[string]string, map[string]bool, bool) {
+	now := m.clock()
+	m.mu.Lock()
+	curGen := m.gens[datasetID]
+	if entry, ok := m.diskDocs[datasetID]; ok && entry.gen == curGen && now.Before(entry.expiresAt) {
+		canon, onDisk, trunc := entry.canonicalMap, entry.onDisk, entry.truncated
+		m.mu.Unlock()
+		return canon, onDisk, trunc
+	}
+	m.mu.Unlock()
+
+	canon, onDisk, trunc := enumerateProjectDocsForAliases(ctx, aliases)
+	m.mu.Lock()
+	if m.gens[datasetID] == curGen {
+		if m.diskDocs == nil {
+			m.diskDocs = make(map[string]cachedProjectDocsEntry)
+		}
+		m.diskDocs[datasetID] = cachedProjectDocsEntry{
+			gen:          curGen,
+			expiresAt:    m.clock().Add(docReadsDiskTTL),
+			canonicalMap: canon,
+			onDisk:       onDisk,
+			truncated:    trunc,
+		}
+	}
+	m.mu.Unlock()
+	return canon, onDisk, trunc
 }
 
 func (m *docReadsManager) canonicalAliases(datasetID string, rawAliases []string) []string {
@@ -481,8 +521,104 @@ func (s *Server) projectDocAliases(p domain.Project) []string {
 	return aliases
 }
 
+func eventTimeAfter(candidate, current string) bool {
+	if candidate == "" {
+		return false
+	}
+	if current == "" {
+		return true
+	}
+	cTS, cOK := parseGatewayEventTime(candidate)
+	curTS, curOK := parseGatewayEventTime(current)
+	if cOK && curOK {
+		if !cTS.Equal(curTS) {
+			return cTS.After(curTS)
+		}
+	}
+	return candidate > current
+}
+
+func compareEventTimeDesc(a, b string) int {
+	aTS, aOK := parseGatewayEventTime(a)
+	bTS, bOK := parseGatewayEventTime(b)
+	if aOK && bOK {
+		if aTS.After(bTS) {
+			return -1
+		}
+		if bTS.After(aTS) {
+			return 1
+		}
+	}
+	return cmp.Compare(b, a)
+}
+
+// resolveOpenableDocReadSession enforces a single shared session-attribution
+// contract between L1 (doc-reads) and L2 (doc-reads/sessions):
+//  1. If the message's own sessions row exists: skip if deleted or codex_title,
+//     otherwise attribute to s.session_id.
+//  2. Else if an archive_parent_id sessions row exists: skip if deleted or
+//     codex_title, otherwise attribute to its root_session_id (viaParent=true).
+//  3. Otherwise no openable sessions row exists -> skip.
+func resolveOpenableDocReadSession(
+	sExists int, sStatus, sAuxKind, sID string,
+	psExists int, psStatus, psAuxKind, psID, psRootID string,
+) (targetSessionID string, viaParent bool, ok bool) {
+	if sExists != 0 {
+		if sStatus == "deleted" || sAuxKind == "codex_title" {
+			return "", false, false
+		}
+		return sID, false, true
+	}
+	if psExists != 0 {
+		if psStatus == "deleted" || psAuxKind == "codex_title" {
+			return "", false, false
+		}
+		return cmp.Or(psRootID, psID), true, true
+	}
+	return "", false, false
+}
+
+func cleanDocReadSessionTitle(rawTitle, sessionID, agentName string, isSubagent, hostNamed bool) string {
+	title := strings.TrimSpace(rawTitle)
+	if !hostNamed && title != "" {
+		title = engine.UnwrapQAPrompt(title)
+		title = strings.Join(strings.Fields(title), " ")
+		title = truncateRunes(title, 64)
+	}
+	if title == "" || title == strings.TrimSpace(sessionID) {
+		prefix := docReadAgentDisplayName(agentName)
+		if isSubagent {
+			return prefix + " 子会话"
+		}
+		return prefix + " 会话"
+	}
+	return title
+}
+
+func docReadAgentDisplayName(agentName string) string {
+	switch strings.ToLower(strings.TrimSpace(agentName)) {
+	case "codex":
+		return "Codex"
+	case "claude", "claude-code", "claude_code":
+		return "Claude Code"
+	case "antigravity":
+		return "Antigravity"
+	case "pi":
+		return "Pi"
+	case "trae-cli", "traex":
+		return "TraeX"
+	case "trae-ide", "trae":
+		return "Trae IDE"
+	default:
+		if trimmed := strings.TrimSpace(agentName); trimmed != "" {
+			return trimmed
+		}
+		return "Agent"
+	}
+}
+
 func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, loc *time.Location, todayLocal time.Time) (docReadsResponse, error) {
-	canonicalMap, onDisk, diskTruncated := enumerateProjectDocsForAliases(ctx, s.projectDocAliases(p))
+	canonicalMap, onDisk, diskTruncated := s.docReads.projectDocs(ctx, p.DatasetID, s.projectDocAliases(p))
 
 	type docAgg struct {
 		path                     string
@@ -546,9 +682,13 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 			coalesce(json_extract(m.meta_json,'$.read_paths'),'[]'),
 			coalesce(json_extract(m.meta_json,'$.post_error_read_paths'),'[]'),
 			coalesce(json_extract(m.meta_json,'$.subagent_read_paths'),'[]'),
+			CASE WHEN s.session_id IS NOT NULL THEN 1 ELSE 0 END AS s_exists,
+			coalesce(s.status,''), coalesce(s.auxiliary_kind,''),
 			coalesce(nullif(s.root_session_id,''), m.session_id),
 			coalesce(s.is_top_level, 1),
-			CASE WHEN s.session_id IS NOT NULL THEN 1 ELSE 0 END AS has_session_row,
+			CASE WHEN ps.session_id IS NOT NULL THEN 1 ELSE 0 END AS ps_exists,
+			coalesce(ps.status,''), coalesce(ps.auxiliary_kind,''),
+			coalesce(ps.session_id,''), coalesce(nullif(ps.root_session_id,''), coalesce(ps.session_id,'')),
 			CASE WHEN m.kind='capture_qa' THEN EXISTS(
 				SELECT 1 FROM messages m2
 				WHERE m2.dataset_id=m.dataset_id AND m2.session_id=m.session_id
@@ -559,7 +699,11 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 		FROM messages m
 		LEFT JOIN sessions s
 		  ON s.dataset_id=m.dataset_id AND s.session_id=m.session_id
-		 AND s.agent_id=m.agent_id AND s.user_id=m.user_id AND s.status<>'deleted'
+		 AND s.agent_id=m.agent_id AND s.user_id=m.user_id
+		LEFT JOIN sessions ps
+		  ON ps.dataset_id=m.dataset_id
+		 AND ps.session_id=coalesce(json_extract(m.meta_json,'$.archive_parent_id'),'')
+		 AND ps.agent_id=m.agent_id AND ps.user_id=m.user_id
 		WHERE m.dataset_id=? AND m.archive_state='available'
 		  AND (json_array_length(m.meta_json,'$.read_paths')>0
 		    OR json_array_length(m.meta_json,'$.post_error_read_paths')>0
@@ -570,18 +714,30 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 		defer rows.Close()
 
 		for rows.Next() {
-			var sessionID, agentID, userID, kind, eventAt, readJSON, postErrJSON, subJSON, rootSessionID string
-			var isTopLevel, hasSessionRow, isLaterTurn int
-			if err := rows.Scan(&sessionID, &agentID, &userID, &kind, &eventAt, &readJSON, &postErrJSON, &subJSON, &rootSessionID, &isTopLevel, &hasSessionRow, &isLaterTurn); err != nil {
+			var sessionID, agentID, userID, kind, eventAt, readJSON, postErrJSON, subJSON string
+			var sExists, isTopLevel, psExists, isLaterTurn int
+			var sStatus, sAuxKind, rootSessionID, psStatus, psAuxKind, psID, psRootID string
+			if err := rows.Scan(
+				&sessionID, &agentID, &userID, &kind, &eventAt, &readJSON, &postErrJSON, &subJSON,
+				&sExists, &sStatus, &sAuxKind, &rootSessionID, &isTopLevel,
+				&psExists, &psStatus, &psAuxKind, &psID, &psRootID, &isLaterTurn,
+			); err != nil {
 				return err
 			}
-			targetSessionID := sessionID
-			if hasSessionRow == 0 && rootSessionID != "" {
-				targetSessionID = rootSessionID
+			targetSessionID, viaParent, ok := resolveOpenableDocReadSession(
+				sExists, sStatus, sAuxKind, sessionID,
+				psExists, psStatus, psAuxKind, psID, psRootID,
+			)
+			if !ok {
+				continue
 			}
 			openableSessKey := targetSessionID + "\x00" + agentID + "\x00" + userID
-			rootKey := rootSessionID + "\x00" + agentID + "\x00" + userID
-			sessKey := sessionID + "\x00" + agentID + "\x00" + userID
+			effectiveRoot := rootSessionID
+			if viaParent {
+				effectiveRoot = targetSessionID
+			}
+			rootKey := effectiveRoot + "\x00" + agentID + "\x00" + userID
+			sessKey := targetSessionID + "\x00" + agentID + "\x00" + userID
 
 			daysAgo := -1
 			if evTime, ok := parseGatewayEventTime(eventAt); ok {
@@ -598,13 +754,13 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 				agg.dailySets[bucket][openableSessKey] = struct{}{}
 				agg.sessions90d[openableSessKey] = struct{}{}
 				activeSessions90d[openableSessKey] = struct{}{}
-				if eventAt > agg.lastReadAt90d {
+				if eventTimeAfter(eventAt, agg.lastReadAt90d) {
 					agg.lastReadAt90d = eventAt
 				}
 				if daysAgo < 30 {
 					agg.sessions30d[openableSessKey] = struct{}{}
 					activeSessions30d[openableSessKey] = struct{}{}
-					if eventAt > agg.lastReadAt30d {
+					if eventTimeAfter(eventAt, agg.lastReadAt30d) {
 						agg.lastReadAt30d = eventAt
 					}
 				}
@@ -634,12 +790,12 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 				}
 				seenTurnPath[agg.path] = struct{}{}
 				agg.rootSessions[rootKey] = struct{}{}
-				if isTopLevel != 0 {
+				if !viaParent && isTopLevel != 0 {
 					agg.topLevelSessions[sessKey] = struct{}{}
 				} else {
 					agg.subagentSessions[sessKey] = struct{}{}
 				}
-				if kind == "capture_qa" {
+				if kind == "capture_qa" && !viaParent {
 					_, isPostErr := postErrSet[strings.ToLower(agg.path)]
 					if isLaterTurn == 0 && !isPostErr {
 						agg.earlyTurnCount++
@@ -647,7 +803,7 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 						agg.lateOrPostErrorTurnCount++
 					}
 				}
-				if eventAt > agg.lastReadAt {
+				if eventTimeAfter(eventAt, agg.lastReadAt) {
 					agg.lastReadAt = eventAt
 				}
 				recordWindowHit(agg)
@@ -660,7 +816,7 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 				}
 				agg.rootSessions[rootKey] = struct{}{}
 				agg.subagentSessions["sub:"+sessKey] = struct{}{}
-				if eventAt > agg.lastReadAt {
+				if eventTimeAfter(eventAt, agg.lastReadAt) {
 					agg.lastReadAt = eventAt
 				}
 				recordWindowHit(agg)
@@ -704,7 +860,7 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 		if c := cmp.Compare(b.RootSessionCount, a.RootSessionCount); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(b.LastReadAt, a.LastReadAt); c != 0 {
+		if c := compareEventTimeDesc(a.LastReadAt, b.LastReadAt); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Path, b.Path)
@@ -742,7 +898,7 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 	}
 	q := r.URL.Query()
 	reqPath := strings.TrimPrefix(strings.TrimSpace(filepath.ToSlash(q.Get("path"))), "./")
-	if reqPath == "" {
+	if !isProjectDocPath(reqPath) {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
@@ -773,7 +929,7 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 		offset = parsed
 	}
 
-	canonicalMap, _, _ := enumerateProjectDocsForAliases(ctx, s.projectDocAliases(p))
+	canonicalMap, _, _ := s.docReads.projectDocs(ctx, p.DatasetID, s.projectDocAliases(p))
 	targetLower := strings.ToLower(reqPath)
 	displayPath := reqPath
 	if mapped, ok := canonicalMap[targetLower]; ok {
@@ -798,12 +954,19 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 		rows, err := tx.QueryContext(ctx, `SELECT m.row_id, m.session_id, m.agent_id, m.user_id, m.kind, m.event_at,
 			coalesce(json_extract(m.meta_json,'$.read_paths'),'[]'),
 			coalesce(json_extract(m.meta_json,'$.subagent_read_paths'),'[]'),
-			coalesce(nullif(s.root_session_id,''), m.session_id),
-			CASE WHEN s.session_id IS NOT NULL THEN 1 ELSE 0 END AS has_session_row
+			CASE WHEN s.session_id IS NOT NULL THEN 1 ELSE 0 END AS s_exists,
+			coalesce(s.status,''), coalesce(s.auxiliary_kind,''),
+			CASE WHEN ps.session_id IS NOT NULL THEN 1 ELSE 0 END AS ps_exists,
+			coalesce(ps.status,''), coalesce(ps.auxiliary_kind,''),
+			coalesce(ps.session_id,''), coalesce(nullif(ps.root_session_id,''), coalesce(ps.session_id,''))
 		FROM messages m
 		LEFT JOIN sessions s
 		  ON s.dataset_id=m.dataset_id AND s.session_id=m.session_id
-		 AND s.agent_id=m.agent_id AND s.user_id=m.user_id AND s.status<>'deleted'
+		 AND s.agent_id=m.agent_id AND s.user_id=m.user_id
+		LEFT JOIN sessions ps
+		  ON ps.dataset_id=m.dataset_id
+		 AND ps.session_id=coalesce(json_extract(m.meta_json,'$.archive_parent_id'),'')
+		 AND ps.agent_id=m.agent_id AND ps.user_id=m.user_id
 		WHERE m.dataset_id=? AND m.archive_state='available'
 		  AND (json_array_length(m.meta_json,'$.read_paths')>0
 		    OR json_array_length(m.meta_json,'$.subagent_read_paths')>0)
@@ -815,10 +978,21 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 
 		for rows.Next() {
 			var rowID int64
-			var sessionID, agentID, userID, kind, eventAt, readJSON, subJSON, rootSessionID string
-			var hasSessionRow int
-			if err := rows.Scan(&rowID, &sessionID, &agentID, &userID, &kind, &eventAt, &readJSON, &subJSON, &rootSessionID, &hasSessionRow); err != nil {
+			var sessionID, agentID, userID, kind, eventAt, readJSON, subJSON string
+			var sExists, psExists int
+			var sStatus, sAuxKind, psStatus, psAuxKind, psID, psRootID string
+			if err := rows.Scan(
+				&rowID, &sessionID, &agentID, &userID, &kind, &eventAt, &readJSON, &subJSON,
+				&sExists, &sStatus, &sAuxKind, &psExists, &psStatus, &psAuxKind, &psID, &psRootID,
+			); err != nil {
 				return err
+			}
+			targetSessionID, viaParent, ok := resolveOpenableDocReadSession(
+				sExists, sStatus, sAuxKind, sessionID,
+				psExists, psStatus, psAuxKind, psID, psRootID,
+			)
+			if !ok {
+				continue
 			}
 			if fromDate != "" || toDate != "" {
 				evTime, ok := parseGatewayEventTime(eventAt)
@@ -858,20 +1032,16 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 				continue
 			}
 
-			targetSessionID := sessionID
-			if hasSessionRow == 0 && rootSessionID != "" {
-				targetSessionID = rootSessionID
-			}
 			sk := sessionKey{sessionID: targetSessionID, agentID: agentID, userID: userID}
 			h, ok := hitsByKey[sk]
 			if !ok {
 				h = &sessionHit{key: sk, hitQARowIDs: make(map[int64]struct{})}
 				hitsByKey[sk] = h
 			}
-			if eventAt > h.lastReadAt {
+			if eventTimeAfter(eventAt, h.lastReadAt) {
 				h.lastReadAt = eventAt
 			}
-			if matchedDirect && kind == "capture_qa" && targetSessionID == sessionID {
+			if matchedDirect && !viaParent && kind == "capture_qa" && targetSessionID == sessionID {
 				h.hitQARowIDs[rowID] = struct{}{}
 			} else {
 				h.hitViaSubagent = true
@@ -881,7 +1051,7 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 			return err
 		}
 
-		// Populate session metadata and exact 1-based capture_qa turn numbers.
+		// Populate session metadata for matched openable sessions.
 		for _, h := range hitsByKey {
 			var title, parentSID, subRole string
 			var isTopLevel int
@@ -899,13 +1069,13 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Sort all matched sessions deterministically before pagination.
+	// Sort all matched sessions deterministically by parsed timestamp before pagination.
 	allHits := make([]*sessionHit, 0, len(hitsByKey))
 	for _, h := range hitsByKey {
 		allHits = append(allHits, h)
 	}
 	slices.SortFunc(allHits, func(a, b *sessionHit) int {
-		if c := cmp.Compare(b.lastReadAt, a.lastReadAt); c != 0 {
+		if c := compareEventTimeDesc(a.lastReadAt, b.lastReadAt); c != 0 {
 			return c
 		}
 		if c := cmp.Compare(a.key.sessionID, b.key.sessionID); c != 0 {
@@ -981,8 +1151,9 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 	items := make([]docReadSessionItem, len(pageHits))
 	for i, h := range pageHits {
 		ri := rawItems[i]
-		title := cmp.Or(strings.TrimSpace(ri.Label), strings.TrimSpace(ri.Title), h.key.sessionID)
 		agentName := cmp.Or(strings.TrimSpace(ri.AgentKind), h.key.agentID)
+		rawTitle := cmp.Or(strings.TrimSpace(ri.Label), strings.TrimSpace(ri.Title))
+		title := cleanDocReadSessionTitle(rawTitle, h.key.sessionID, agentName, h.isSubagent, ri.HostNamed)
 		turns := pageTurns[i]
 		viaSub := len(turns) == 0 && h.hitViaSubagent
 		items[i] = docReadSessionItem{
